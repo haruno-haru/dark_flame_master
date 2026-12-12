@@ -1,0 +1,116 @@
+defmodule DarkFlameMaster.Types do
+  @moduledoc """
+  Type and shape conversion utilities between `Nx` tensors and Mojo 1.2 `DType`/`Scalar` types.
+  """
+
+  @type nx_type :: {atom(), pos_integer()}
+
+  @spec mojo_dtype(nx_type()) :: String.t()
+  def mojo_dtype({:f, 32}), do: "DType.float32"
+  def mojo_dtype({:f, 64}), do: "DType.float64"
+  def mojo_dtype({:s, 8}), do: "DType.int8"
+  def mojo_dtype({:s, 16}), do: "DType.int16"
+  def mojo_dtype({:s, 32}), do: "DType.int32"
+  def mojo_dtype({:s, 64}), do: "DType.int64"
+  def mojo_dtype({:u, 8}), do: "DType.uint8"
+  def mojo_dtype({:u, 16}), do: "DType.uint16"
+  def mojo_dtype({:u, 32}), do: "DType.uint32"
+  def mojo_dtype({:u, 64}), do: "DType.uint64"
+
+  def mojo_dtype(other) do
+    raise ArgumentError, "unsupported Nx type for Mojo codegen: #{inspect(other)}"
+  end
+
+  @spec mojo_scalar(nx_type()) :: String.t()
+  def mojo_scalar({:f, 32}), do: "Float32"
+  def mojo_scalar({:f, 64}), do: "Float64"
+  def mojo_scalar({:s, 8}), do: "Int8"
+  def mojo_scalar({:s, 16}), do: "Int16"
+  def mojo_scalar({:s, 32}), do: "Int32"
+  def mojo_scalar({:s, 64}), do: "Int64"
+  def mojo_scalar({:u, 8}), do: "UInt8"
+  def mojo_scalar({:u, 16}), do: "UInt16"
+  def mojo_scalar({:u, 32}), do: "UInt32"
+  def mojo_scalar({:u, 64}), do: "UInt64"
+
+  def mojo_scalar(other) do
+    raise ArgumentError, "unsupported Nx type for Mojo codegen: #{inspect(other)}"
+  end
+
+  @spec byte_width(nx_type()) :: pos_integer()
+  def byte_width({_kind, bits}), do: div(bits, 8)
+
+  @spec float_type?(nx_type()) :: boolean()
+  def float_type?({:f, _}), do: true
+  def float_type?(_), do: false
+
+  @spec signed_int_type?(nx_type()) :: boolean()
+  def signed_int_type?({:s, _}), do: true
+  def signed_int_type?(_), do: false
+
+  @spec validate_target_type!(nx_type(), :cpu | :gpu) :: :ok
+  def validate_target_type!({:f, 64}, :gpu) do
+    case :os.type() do
+      {:unix, :darwin} ->
+        raise ArgumentError,
+              "Metal GPU does not support f64 tensors; cast inputs/constants to f32 or use target: :cpu"
+
+      _ ->
+        :ok
+    end
+  end
+
+  def validate_target_type!(type, _target) do
+    _ = mojo_dtype(type)
+    :ok
+  end
+
+  @spec shape_size(tuple()) :: non_neg_integer()
+  def shape_size(shape) when is_tuple(shape) do
+    shape
+    |> Tuple.to_list()
+    |> Enum.reduce(1, &*/2)
+  end
+
+  @spec byte_size(tuple(), nx_type()) :: non_neg_integer()
+  def byte_size(shape, type), do: shape_size(shape) * byte_width(type)
+
+  @spec row_major_strides(tuple()) :: [non_neg_integer()]
+  def row_major_strides(shape) when is_tuple(shape) do
+    dims = Tuple.to_list(shape)
+
+    dims
+    |> Enum.reverse()
+    |> Enum.reduce({1, []}, fn dim, {stride, acc} ->
+      {stride * max(dim, 1), [stride | acc]}
+    end)
+    |> elem(1)
+  end
+
+  @spec format_literal(number() | atom(), nx_type()) :: String.t()
+  def format_literal(:infinity, {:f, _} = type),
+    do: "#{mojo_scalar(type)}(1.0) / #{mojo_scalar(type)}(0.0)"
+
+  def format_literal(:neg_infinity, {:f, _} = type),
+    do: "#{mojo_scalar(type)}(-1.0) / #{mojo_scalar(type)}(0.0)"
+
+  def format_literal(:nan, {:f, _} = type),
+    do: "#{mojo_scalar(type)}(0.0) / #{mojo_scalar(type)}(0.0)"
+
+  def format_literal(val, {:f, _} = type) when is_number(val) do
+    "#{mojo_scalar(type)}(#{Float.to_string(val * 1.0)})"
+  end
+
+  def format_literal(val, type) when is_integer(val) do
+    "#{mojo_scalar(type)}(#{Integer.to_string(val)})"
+  end
+
+  def format_literal(val, type) when is_float(val) do
+    "#{mojo_scalar(type)}(#{Integer.to_string(trunc(val))})"
+  end
+
+  @spec format_simd_literal(number() | atom(), nx_type(), String.t()) :: String.t()
+  def format_simd_literal(val, type, width_var) do
+    "SIMD[#{mojo_dtype(type)}, #{width_var}](#{format_literal(val, type)})"
+  end
+end

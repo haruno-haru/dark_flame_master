@@ -1,0 +1,160 @@
+defmodule DarkFlameMaster do
+  @moduledoc """
+  AOT Mojo 1.2 compiler and `Nx.Defn.Compiler` for Elixir.
+
+  Lowers `Nx.defn` expression graphs into fused Mojo 1.2 source code, compiles it AOT into
+  content-cached native shared libraries, and executes them zero-copy through a minimal C NIF
+  across multi-core CPU SIMD and GPU accelerators (Apple Silicon Metal, NVIDIA CUDA, AMD ROCm).
+
+  ## Usage with `Nx.defn`
+
+      Nx.Defn.jit_apply(&MyModule.my_fn/1, [x], compiler: DarkFlameMaster)
+      Nx.Defn.jit_apply(&MyModule.my_fn/1, [x], compiler: DarkFlameMaster, target: :gpu)
+
+  ## Inspecting Generated Mojo Code
+
+      IO.puts(DarkFlameMaster.to_mojo(&MyModule.my_fn/1, [Nx.template({1024}, :f32)]))
+
+  ## Direct Custom Mojo AOT Kernels
+
+      {:ok, kernel} = DarkFlameMaster.compile_mojo(mojo_source, symbol: "my_kernel")
+      {:ok, [out_tensor]} = DarkFlameMaster.run_mojo(kernel, [x_tensor], [{{1024}, :f32}])
+  """
+
+  @behaviour Nx.Defn.Compiler
+
+  import Nx.Defn, only: [deftransform: 2]
+
+  alias DarkFlameMaster.{Codegen, Compiler, CustomKernel, GPU, Graph, Kernel, Toolchain, Types}
+
+  ## Nx.Defn.Compiler delegation so `compiler: DarkFlameMaster` works directly
+
+  @impl true
+  defdelegate __partitions_options__(opts), to: Compiler
+
+  @impl true
+  defdelegate __to_backend__(opts), to: Compiler
+
+  @impl true
+  defdelegate __jit__(key, vars, fun, args_list, opts), to: Compiler
+
+  @impl true
+  defdelegate __compile__(key, vars, fun, opts), to: Compiler
+
+  ## Public Inspection & Direct Mojo AOT APIs
+
+  @doc """
+  Traces `fun` with `args` (tensors or `Nx.template/2`) and returns the generated Mojo 1.2 source
+  code without compiling it.
+
+  Options:
+    * `:target` - `:cpu` (default) or `:gpu`
+  """
+  @spec to_mojo(function(), list(), keyword()) :: String.t()
+  def to_mojo(fun, args, opts \\ []) when is_function(fun) and is_list(args) do
+    expr = Nx.Defn.debug_expr_apply(fun, args)
+    expr |> Graph.from_expr(opts) |> Codegen.generate()
+  end
+
+  @doc """
+  Traces `fun` with `args` and returns the lowered fused `%DarkFlameMaster.Graph{}` IR.
+  """
+  @spec to_graph(function(), list(), keyword()) :: Graph.t()
+  def to_graph(fun, args, opts \\ []) when is_function(fun) and is_list(args) do
+    expr = Nx.Defn.debug_expr_apply(fun, args)
+    Graph.from_expr(expr, opts)
+  end
+
+  @doc """
+  Compiles arbitrary Mojo 1.2 source code AOT into a cached native shared library and loads the
+  exported C-ABI symbol.
+  """
+  @spec compile_mojo(String.t(), keyword()) :: {:ok, Kernel.t()} | {:error, String.t()}
+  defdelegate compile_mojo(source, opts \\ []), to: Kernel, as: :compile
+
+  @doc """
+  Invokes a compiled `%DarkFlameMaster.Kernel{}` with `%Nx.Tensor{}` or raw binary inputs.
+
+  Each entry in `output_specs` may be:
+    * `{shape, nx_type}` (e.g. `{{1024}, :f32}` or `{{32, 64}, {:f, 32}}`) - wraps the zero-copy
+      output binary as an `%Nx.Tensor{}`
+    * `byte_size` (non-negative integer) - returns the raw output binary directly
+  """
+  @spec run_mojo(Kernel.t(), [Nx.Tensor.t() | binary()], [{tuple(), term()} | non_neg_integer()]) ::
+          {:ok, [Nx.Tensor.t() | binary()]} | {:error, integer() | binary()}
+  def run_mojo(%Kernel{} = kernel, inputs, output_specs)
+      when is_list(inputs) and is_list(output_specs) do
+    in_bins =
+      Enum.map(inputs, fn
+        bin when is_binary(bin) ->
+          bin
+
+        %Nx.Tensor{vectorized_axes: [], data: %Nx.BinaryBackend{state: bin}} ->
+          bin
+
+        %Nx.Tensor{} = t ->
+          t |> Nx.devectorize() |> Nx.to_binary()
+      end)
+
+    parsed_specs =
+      Enum.map(output_specs, fn
+        size when is_integer(size) and size >= 0 ->
+          {:binary, size}
+
+        {shape, type} when is_tuple(shape) ->
+          nx_type = Nx.Type.normalize!(type)
+          {:tensor, shape, nx_type, Types.byte_size(shape, nx_type)}
+      end)
+
+    out_sizes =
+      Enum.map(parsed_specs, fn
+        {:binary, size} -> size
+        {:tensor, _shape, _type, bytes} -> bytes
+      end)
+
+    with {:ok, raw_outs} <- Kernel.invoke(kernel, in_bins, out_sizes) do
+      wrapped =
+        Enum.zip_with(parsed_specs, raw_outs, fn
+          {:binary, _size}, bin ->
+            bin
+
+          {:tensor, shape, nx_type, _bytes}, bin ->
+            %Nx.Tensor{
+              type: nx_type,
+              shape: shape,
+              names: List.duplicate(nil, tuple_size(shape)),
+              data: %Nx.BinaryBackend{state: bin}
+            }
+        end)
+
+      {:ok, wrapped}
+    end
+  end
+
+  @doc """
+  Embeds a hand-written Mojo 1.2 CPU/GPU kernel directly inside an `Nx.defn` computation graph.
+
+  See `DarkFlameMaster.CustomKernel.mojo_kernel/2` for full options and examples.
+  """
+  deftransform mojo_kernel(inputs, opts) do
+    CustomKernel.do_mojo_kernel(inputs, opts)
+  end
+
+  @doc """
+  Returns the installed Mojo toolchain version.
+  """
+  @spec mojo_version() :: {:ok, String.t()} | {:error, String.t()}
+  defdelegate mojo_version(), to: Toolchain
+
+  @doc """
+  Synchronizes all pending asynchronous work on the persistent GPU stream.
+  """
+  @spec sync() :: :ok | {:error, term()}
+  defdelegate sync(), to: GPU
+
+  @doc """
+  Clears the in-memory ETS cache of loaded kernel references.
+  """
+  @spec clear_cache() :: :ok
+  defdelegate clear_cache(), to: Kernel
+end

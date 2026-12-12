@@ -1,0 +1,249 @@
+defmodule DarkFlameMaster.Compiler do
+  @moduledoc """
+  `Nx.Defn.Compiler` implementation that lowers `Nx.Defn.Expr` computation graphs into fused
+  Mojo 1.2 kernels, compiles them AOT into native shared libraries, and executes them zero-copy
+  via `DarkFlameMaster.NIF` on CPU (SIMD + multi-core pthreads) or GPU (persistent `DeviceContext`
+  + device-resident `DarkFlameMaster.Backend` buffers).
+  """
+
+  @behaviour Nx.Defn.Compiler
+
+  alias DarkFlameMaster.{Backend, Codegen, GPU, Graph, Kernel, NIF}
+  alias Nx.Defn.Composite
+
+  @impl true
+  def __partitions_options__(opts) do
+    List.duplicate(opts, Keyword.get(opts, :max_concurrency, 1))
+  end
+
+  @impl true
+  def __to_backend__(opts) do
+    case Keyword.get(opts, :target, :cpu) do
+      :gpu -> {Backend, [device: :gpu]}
+      _ -> {Nx.BinaryBackend, []}
+    end
+  end
+
+  @impl true
+  def __jit__(key, vars, fun, args_list, opts) do
+    __compile__(key, vars, fun, opts).(args_list)
+  end
+
+  @impl true
+  def __compile__(_key, vars, fun, opts) do
+    target = Keyword.get(opts, :target, :cpu)
+    composite_expr = fun.(vars)
+    graph = Graph.from_expr(composite_expr, Keyword.put(opts, :target, target))
+    source = Codegen.generate(graph)
+
+    case target do
+      :cpu -> compile_cpu(graph, source, opts)
+      :gpu -> compile_gpu(graph, source, opts)
+    end
+  end
+
+  ## CPU Execution Path
+
+  defp compile_cpu(graph, source, opts) do
+    threads = Keyword.get(opts, :threads, 0)
+    symbol = if graph.parallel_range_eligible?, do: "dfm_entry_range", else: "dfm_entry"
+
+    compile_opts =
+      opts
+      |> Keyword.put(:target, :cpu)
+      |> Keyword.put(:symbol, symbol)
+      |> Keyword.put(:parallel_range?, graph.parallel_range_eligible?)
+
+    kernel =
+      case Kernel.compile(source, compile_opts) do
+        {:ok, k} -> k
+        {:error, reason} -> raise RuntimeError, reason
+      end
+
+    output_sizes = Enum.map(graph.outputs, & &1.bytes)
+
+    fn args_list ->
+      Enum.map(args_list, fn params ->
+        execute_cpu(graph, kernel, params, output_sizes, threads)
+      end)
+    end
+  end
+
+  defp execute_cpu(graph, kernel, params, output_sizes, threads) do
+    input_bins =
+      Enum.map(graph.inputs, fn
+        %{kind: :embedded, binary: bin} ->
+          bin
+
+        %{kind: :param, param_idx: idx} ->
+          params |> fetch_param_tensor!(idx) |> tensor_to_binary()
+      end)
+
+    result =
+      if kernel.parallel_range? do
+        [out] = graph.outputs
+        Kernel.invoke_parallel(kernel, input_bins, output_sizes, out.size, threads)
+      else
+        Kernel.invoke(kernel, input_bins, output_sizes)
+      end
+
+    case result do
+      {:ok, out_bins} ->
+        wrap_binary_outputs(graph.output_template, out_bins)
+
+      {:error, code} ->
+        raise RuntimeError, "Mojo CPU kernel execution failed with error: #{inspect(code)}"
+    end
+  end
+
+  ## Persistent GPU Execution Path
+
+  defp compile_gpu(graph, source, opts) do
+    sync? = Keyword.get(opts, :sync, true)
+    do_sync = if sync?, do: 1, else: 0
+    output_backend = Keyword.get(opts, :output_backend, :auto)
+
+    gpu_kernel =
+      case GPU.compile_kernel(source, opts) do
+        {:ok, entry} -> entry
+        {:error, reason} -> raise RuntimeError, "Mojo GPU compilation failed: #{inspect(reason)}"
+      end
+
+    # Pre-upload any embedded closure tensors (e.g. weights) to GPU memory ONCE at compile time
+    embedded_gpu_bufs =
+      graph.inputs
+      |> Enum.filter(&(&1.kind == :embedded))
+      |> Map.new(fn inp ->
+        {:ok, buf_ref} = NIF.gpu_from_binary(gpu_kernel.ctx, inp.binary)
+        {inp.slot, buf_ref}
+      end)
+
+    output_sizes = Enum.map(graph.outputs, & &1.bytes)
+
+    fn args_list ->
+      Enum.map(args_list, fn params ->
+        execute_gpu(
+          graph,
+          gpu_kernel,
+          embedded_gpu_bufs,
+          params,
+          output_sizes,
+          do_sync,
+          output_backend
+        )
+      end)
+    end
+  end
+
+  defp execute_gpu(
+         graph,
+         gpu_kernel,
+         embedded_gpu_bufs,
+         params,
+         output_sizes,
+         do_sync,
+         output_backend
+       ) do
+    param_tensors =
+      for inp <- graph.inputs, inp.kind == :param, into: %{} do
+        {inp.slot, fetch_param_tensor!(params, inp.param_idx)}
+      end
+
+    any_device_input? =
+      Enum.any?(param_tensors, fn {_slot, %Nx.Tensor{data: data}} ->
+        match?(%Backend{}, data)
+      end)
+
+    return_device? =
+      case output_backend do
+        Backend -> true
+        Nx.BinaryBackend -> false
+        :auto -> any_device_input?
+      end
+
+    if return_device? do
+      # Zero-copy device-resident hot path: inputs on DarkFlameMaster.Backend pass straight through,
+      # embedded weights reuse compile-time GPU buffers, outputs stay resident on GPU.
+      dev_in_refs =
+        Enum.map(graph.inputs, fn
+          %{kind: :embedded, slot: slot} ->
+            Map.fetch!(embedded_gpu_bufs, slot)
+
+          %{kind: :param, slot: slot} ->
+            case Map.fetch!(param_tensors, slot) do
+              %Nx.Tensor{vectorized_axes: [], data: %Backend{ref: ref}} ->
+                ref
+
+              other ->
+                {:ok, ref} = NIF.gpu_from_binary(gpu_kernel.ctx, tensor_to_binary(other))
+                ref
+            end
+        end)
+
+      case NIF.gpu_invoke_device(
+             gpu_kernel.ctx,
+             gpu_kernel.ref,
+             dev_in_refs,
+             output_sizes,
+             do_sync
+           ) do
+        {:ok, out_buf_refs} ->
+          {container, []} =
+            Composite.traverse(graph.output_template, out_buf_refs, fn template, [ref | rest] ->
+              tensor = %{template | data: %Backend{ref: ref, device: :gpu}, donatable?: false}
+              {tensor, rest}
+            end)
+
+          container
+
+        {:error, reason} ->
+          raise RuntimeError, "Mojo GPU kernel execution failed: #{inspect(reason)}"
+      end
+    else
+      # Host BinaryBackend I/O path (still reuses persistent DeviceContext, cached Metal pipelines,
+      # and pre-allocated temp buffers).
+      in_bins =
+        Enum.map(graph.inputs, fn
+          %{kind: :embedded, binary: bin} -> bin
+          %{kind: :param, slot: slot} -> param_tensors |> Map.fetch!(slot) |> tensor_to_binary()
+        end)
+
+      case NIF.gpu_invoke_host(gpu_kernel.ctx, gpu_kernel.ref, in_bins, output_sizes) do
+        {:ok, out_bins} ->
+          wrap_binary_outputs(graph.output_template, out_bins)
+
+        {:error, reason} ->
+          raise RuntimeError, "Mojo GPU host-bridged execution failed: #{inspect(reason)}"
+      end
+    end
+  end
+
+  defp fetch_param_tensor!(params, idx) do
+    case Enum.fetch!(params, idx).() do
+      %Nx.Tensor{data: %Nx.Defn.Expr{}} = tensor ->
+        raise ArgumentError,
+              "cannot pass a tensor expression as argument to defn, got: #{inspect(tensor)}"
+
+      %Nx.Tensor{} = tensor ->
+        tensor
+    end
+  end
+
+  defp wrap_binary_outputs(template, out_bins) do
+    {container, []} =
+      Composite.traverse(template, out_bins, fn tmpl, [bin | rest] ->
+        tensor = %{tmpl | data: %Nx.BinaryBackend{state: bin}, donatable?: false}
+        {tensor, rest}
+      end)
+
+    container
+  end
+
+  defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Nx.BinaryBackend{state: bin}}) do
+    bin
+  end
+
+  defp tensor_to_binary(%Nx.Tensor{} = tensor) do
+    tensor |> Nx.devectorize() |> Nx.to_binary()
+  end
+end
