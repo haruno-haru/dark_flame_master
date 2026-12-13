@@ -11,7 +11,15 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     container:
       image: hexpm/elixir:1.17.3-erlang-25.3.2.21-ubuntu-jammy-20261110
     env:
@@ -20,13 +28,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install cross-compilers
+      - name: Install build tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends \
-            build-essential \
-            gcc g++ \
-            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          apt-get install -y --no-install-recommends build-essential
 
       - name: Fetch dependencies
         run: |
@@ -34,7 +39,7 @@ jobs:
           mix local.rebar --force
           mix deps.get
 
-      - name: Precompile NIFs (nif-2.16 baseline)
+      - name: Precompile NIF (nif-2.16 baseline)
         run: |
           export ELIXIR_MAKE_CACHE_DIR="$(pwd)/cache"
           mkdir -p "${ELIXIR_MAKE_CACHE_DIR}"
@@ -44,7 +49,7 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: precompiled-linux
+          name: precompiled-linux-${{ matrix.arch }}
           path: |
             cache/*.tar.gz
             cache/*.sha256
@@ -72,7 +77,7 @@ jobs:
       - name: Fetch dependencies
         run: mix deps.get
 
-      - name: Precompile NIFs (nif-2.16 baseline)
+      - name: Precompile NIF (nif-2.16 baseline)
         run: |
           export ELIXIR_MAKE_CACHE_DIR="$(pwd)/cache"
           mkdir -p "${ELIXIR_MAKE_CACHE_DIR}"
@@ -82,7 +87,7 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: precompiled-macos
+          name: precompiled-macos-aarch64
           path: |
             cache/*.tar.gz
             cache/*.sha256
