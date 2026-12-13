@@ -4,14 +4,15 @@ An AOT Mojo 1.2 compiler and `Nx.Defn.Compiler` for Elixir.
 
 `DarkFlameMaster` lowers `Nx.defn` expression DAGs into fused Mojo 1.2 kernels, compiles them AOT into content-addressed native shared libraries (`.dylib` / `.so`), and executes them zero-copy through a minimal C NIF across multi-core CPU SIMD and GPU accelerators (Apple Silicon Metal, NVIDIA CUDA, AMD ROCm).
 
-## Architecture
+## How It Works
 
-1. **Graph Lowering & Kernel Fusion (`DarkFlameMaster.Graph`)**: Lowers `%Nx.Defn.Expr{}` into a deterministic SSA IR with explicit broadcast and type-promotion nodes, elides pure `reshape`/`squeeze` copies into zero-cost view aliases, fuses consecutive elementwise chains, folds post-MatMul bias/residual/activation chains into `linalg.matmul` epilogues, and automatically recognizes GPU `RMSNorm`/`L2Norm`, masked/scaled `Softmax`, and causal/bidirectional `FlashAttention` patterns.
-2. **Mojo 1.2 Code Generation (`DarkFlameMaster.Codegen.CPU` / `GPU`)**:
-   - **CPU**: Emits `std.algorithm.vectorize` SIMD loops, C-driven multi-core POSIX thread fan-out (`dfm_entry_range`), and MAX `linalg.matmul` / `linalg.bmm`.
-   - **GPU**: Emits persistent `max.gpu.host.DeviceContext` modules with pre-allocated `_DfmGpuState` scratch buffers, 128-bit `float4` vectorized elementwise & transpose kernels, shared-memory block-parallel reductions / register-cached `RMSNorm` / online `exp2` `Softmax`, hardware-tuned `linalg.matmul` with fused epilogues, and `nn.attention.gpu.mha.flash_attention`.
-3. **AOT Compilation & Caching (`DarkFlameMaster.Toolchain` / `Kernel` / `GPU`)**: Invokes `mojo build --emit shared-lib` with SHA-256 disk caching and ETS-cached loaded kernel handles.
-4. **Zero-Copy C NIF & Device Backend (`c_src/dfm_nif.c`, `DarkFlameMaster.Backend`)**: Standard `<erl_nif.h>` loader managing persistent GPU contexts, pooled buffers, and device-resident `Nx.Backend` tensors. On Apple Silicon unified memory, page-aligned `wrap_host_memory` buffers enable cached CPU `memcpy` uploads and zero-copy `enif_make_resource_binary` host readbacks, with automatic fallback to `enqueue_copy_from`/`enqueue_copy_to` on discrete GPUs.
+```text
+Nx.defn -> SSA IR + Fusion -> Mojo Source -> AOT Shared Lib -> C NIF
+```
+
+- **Graph Fusion & Dynamic Dimensions**: Lowers `Nx.defn` graphs into SSA IR, elides view copies, fuses elementwise chains, MatMul epilogues, `RMSNorm`, `Softmax`, and `FlashAttention`, and supports symbolic dynamic dimensions via `DarkFlameMaster.compile/3` and `DarkFlameMaster.jit/2`.
+- **Native Mojo Codegen & Inline Custom Kernels**: Generates multi-core CPU SIMD and GPU (Apple Silicon Metal, NVIDIA CUDA, AMD ROCm) Mojo code, and lets you drop raw `~MOJO` kernels directly into `Nx.defn` via `mojo_kernel/2` with Elixir `file:line` compiler error mapping.
+- **AOT Cache & Always-Portable Runtime**: Builds self-contained, relative-rpath shared libraries (`@loader_path` / `$ORIGIN` plus bundled Mojo runtime libraries) via `mojo build --emit shared-lib`, supports precompilation into `priv/dfm_kernels` via `mix dfm.compile`, and runs through a minimal C NIF with device-resident `DarkFlameMaster.Backend` tensors.
 
 ## Usage
 
@@ -44,12 +45,12 @@ IO.puts(DarkFlameMaster.to_mojo(&MyKernels.gelu/1, [Nx.template({1_000_000}, :f3
 
 ### Inline Custom Mojo Kernels Inside `Nx.defn`
 
-Embed hand-written Mojo 1.2 GPU/CPU kernels directly inside any `Nx.defn` via `DarkFlameMaster.mojo_kernel/2` (powered by `Nx.block/4`). They compile into the same AOT shared library and run on the same GPU stream with zero host transfers, while an optional `:fallback` lets `EMLX` or `Nx.Defn.Evaluator` run the exact same `defn`:
+Embed hand-written Mojo GPU/CPU kernels directly inside any `Nx.defn` via `mojo_kernel/2` and the raw `~MOJO` sigil (or `use DarkFlameMaster` to import both). Add the optional `g` modifier (`~MOJO"""..."""g`) for inline GPU kernels or `c` (`~MOJO"""..."""c`) for standalone Mojo blocks to run a fast native build-host syntax and type check at `mix compile` time (no linker or GPU hardware required, SHA-256 cached, errors mapped back to Elixir `file:line`):
 
 ```elixir
 defmodule MyCustomOps do
   import Nx.Defn
-  import DarkFlameMaster.CustomKernel
+  use DarkFlameMaster
 
   defn scale_relu(x, bias) do
     n = Nx.size(x)
@@ -57,18 +58,21 @@ defmodule MyCustomOps do
 
     mojo_kernel([x, bias],
       output: Nx.template(Nx.shape(x), :f32),
-      grid_dim: div(n + 255, 256),
+      grid_dim: {:ceil_div, n, 256},
       block_dim: 256,
-      gpu: """
+      dynamic_args: [n, cols],
+      gpu: ~MOJO"""
       def scale_relu_gpu(
           inp: Pointer[Float32, MutAnyOrigin],
           b: Pointer[Float32, MutAnyOrigin],
           dst: Pointer[Float32, MutAnyOrigin],
+          n: Int64,
+          cols: Int64,
       ):
           var i = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if i < #{n}:
-              dst[unsafe_offset=i] = max(inp[unsafe_offset=i] + b[unsafe_offset=i % #{cols}], Float32(0.0))
-      """,
+          if i < Int(n):
+              dst[unsafe_offset=i] = max(inp[unsafe_offset=i] + b[unsafe_offset=i % Int(cols)], Float32(0.0))
+      """g,
       fallback: fn a, b_in -> Nx.max(Nx.add(a, b_in), 0.0) end
     )
   end
@@ -78,7 +82,9 @@ end
 ### Direct Custom Mojo AOT Kernels
 
 ```elixir
-source = """
+import DarkFlameMaster.Sigil
+
+source = ~MOJO"""
 from std.ffi import c_int
 
 @export("scale_add")
@@ -91,17 +97,42 @@ def scale_add(
     for i in range(8):
         dst[unsafe_offset=i] = x[unsafe_offset=i] * Float32(3.0) + Float32(1.5)
     return 0
-"""
+"""c
 
 {:ok, kernel} = DarkFlameMaster.compile_mojo(source, symbol: "scale_add")
 {:ok, [out]} = DarkFlameMaster.run_mojo(kernel, [x], [{{8}, :f32}])
+```
+
+### Ahead-of-Time Precompilation (`mix dfm.compile`)
+
+Declare `@dfm_aot` targets in any module using `DarkFlameMaster` (or via `config :dark_flame_master, aot: [...]`), then run `mix dfm.compile` to build portable shared libraries, runtime libraries, and `manifest.etf` into `priv/dfm_kernels` for zero-cold-start releases without requiring `mojo` in production:
+
+```elixir
+defmodule MyModel do
+  use DarkFlameMaster
+  import Nx.Defn
+
+  @dfm_aot {:forward, [DarkFlameMaster.dyn({{:dyn, :seq}, 2048}, :f32)], target: :gpu}
+
+  defn forward(x), do: Nx.sigmoid(x)
+end
+```
+
+```sh
+mix dfm.compile
+```
+
+Point production releases at the precompiled directory:
+
+```elixir
+config :dark_flame_master, precompiled_dir: {:my_app, "priv/dfm_kernels"}
 ```
 
 ## Requirements
 
 - Elixir `~> 1.17` / Erlang/OTP (tested on OTP 28)
 - C compiler (`cc` / `clang` / `gcc`) for the one-time C NIF loader build
-- Mojo `>= 1.2.0` (and `max` for GPU targets; on macOS, Xcode with `MetalToolchain`)
+- Mojo `>= 1.2.0` (and `max` for GPU targets; on macOS, Xcode with `MetalToolchain`; newer Apple Silicon GPUs require Mojo 1.4 / MAX 27.1+, available via Modular's nightly channel)
 
 ## Running Tests & Benchmarks
 
