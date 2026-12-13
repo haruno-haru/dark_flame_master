@@ -139,11 +139,36 @@ Point production releases at the precompiled directory:
 config :dark_flame_master, precompiled_dir: {:my_app, "priv/dfm_kernels"}
 ```
 
-## Requirements
+## Requirements & Mojo Setup
 
-- Elixir `~> 1.17` / Erlang/OTP (tested on OTP 28)
-- C compiler (`cc` / `clang` / `gcc`) for the one-time C NIF loader build
-- Mojo `>= 1.2.0` (and `max` for GPU targets; on macOS, Xcode with `MetalToolchain`; newer Apple Silicon GPUs require Mojo 1.4 / MAX 27.1+, available via Modular's nightly channel)
+- Elixir `~> 1.17` / Erlang/OTP `>= 25` (tested on OTP 28/29)
+- C compiler/linker (`cc` / `clang` / `gcc`) for building the NIF from source and linking Mojo shared libraries
+- Mojo `>= 1.2.0` and `max` (Linux `x86_64` / `aarch64` with `glibc >= 2.34`, or macOS Apple Silicon)
+
+### Installing Mojo & MAX (Linux and macOS)
+
+Install into `~/.local/share/mojo-venv` (auto-discovered by `DarkFlameMaster` without modifying `PATH`):
+
+```sh
+python3 -m venv ~/.local/share/mojo-venv
+~/.local/share/mojo-venv/bin/pip install mojo max
+```
+
+- **Linux**: install build tools (`sudo apt-get install build-essential` on Ubuntu/Debian) and NVIDIA CUDA or AMD ROCm drivers for GPU targets.
+- **macOS (Apple Silicon)**: install Xcode and the Metal shader compiler once for GPU targets:
+
+```sh
+xcodebuild -downloadComponent MetalToolchain
+```
+
+- **Newer Apple Silicon GPUs not yet in Mojo's stable release**: install Mojo 1.4 / MAX 27.1+ via Modular's nightly index:
+
+```sh
+~/.local/share/mojo-venv/bin/pip install --pre mojo max \
+  --extra-index-url https://whl.modular.com/nightly/simple/
+```
+
+To point at another installation instead of auto-discovery (`PATH`, `~/.local/bin/mojo`, `~/.local/share/mojo-venv/bin/mojo`), set `DFM_MOJO_PATH` or `config :dark_flame_master, mojo_path: "/path/to/mojo"`.
 
 ## Running Tests & Benchmarks
 
