@@ -12,7 +12,6 @@ defmodule DarkFlameMaster.Dynamic do
   """
 
   alias DarkFlameMaster.{
-    Application,
     Backend,
     Codegen,
     Coordinator,
@@ -62,13 +61,9 @@ defmodule DarkFlameMaster.Dynamic do
         false
 
       _impl ->
-        try do
-          Nx.Container.reduce(container, false, fn elem, acc ->
-            acc or contains_dyn?(elem)
-          end)
-        rescue
-          _ -> false
-        end
+        Nx.Container.reduce(container, false, fn elem, acc ->
+          acc or contains_dyn?(elem)
+        end)
     end
   end
 
@@ -215,23 +210,18 @@ defmodule DarkFlameMaster.Dynamic do
     shape_key = build_jit_shape_key(runtime_args, dyn_map)
     cache_key = {:dfm_jit, fun, shape_key, cache_opts}
 
-    case {force?, lookup_jit_cache(cache_key)} do
-      {false, compiled} when is_function(compiled) ->
+    if force? do
+      Coordinator.single_flight(cache_key, fn ->
+        template_args = build_jit_template_args(runtime_args, dyn_map)
+        compiled = compile(fun, template_args, compile_opts)
+        Coordinator.cache_put(cache_key, compiled)
         compiled
-
-      _ ->
-        Coordinator.single_flight(cache_key, fn ->
-          case {force?, lookup_jit_cache(cache_key)} do
-            {false, compiled} when is_function(compiled) ->
-              compiled
-
-            _ ->
-              template_args = build_jit_template_args(runtime_args, dyn_map)
-              compiled = compile(fun, template_args, compile_opts)
-              store_jit_cache(cache_key, compiled)
-              compiled
-          end
-        end)
+      end)
+    else
+      Coordinator.cache_fetch_or_store(cache_key, fn ->
+        template_args = build_jit_template_args(runtime_args, dyn_map)
+        {:store, compile(fun, template_args, compile_opts)}
+      end)
     end
   end
 
@@ -387,29 +377,6 @@ defmodule DarkFlameMaster.Dynamic do
 
       put_elem(acc, ax, {:dyn, sym_name})
     end)
-  end
-
-  defp lookup_jit_cache(key) do
-    table = Application.cache_table()
-
-    if :ets.whereis(table) != :undefined do
-      case :ets.lookup(table, key) do
-        [{^key, val}] -> val
-        [] -> nil
-      end
-    else
-      nil
-    end
-  end
-
-  defp store_jit_cache(key, val) do
-    table = Application.cache_table()
-
-    if :ets.whereis(table) != :undefined do
-      :ets.insert(table, {key, val})
-    end
-
-    :ok
   end
 
   ## Schema Analysis & Runtime Argument Extraction

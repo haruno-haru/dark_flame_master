@@ -408,6 +408,44 @@ defmodule DarkFlameMasterTest do
       assert {:error, _} = DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 0.26.2.0")
       assert {:error, _} = DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 1.1.0")
     end
+
+    test "Kernel.clear_cache clears only loaded CPU kernels while DarkFlameMaster.clear_cache clears all cached entries" do
+      cpu_key = {:loaded_kernel, "/tmp/test_cpu_kernel", "sym", :raw}
+      jit_key = {:dfm_jit, :test_sentinel_fn, {}, {}}
+      :ok = DarkFlameMaster.Coordinator.cache_put(cpu_key, :cpu_entry)
+      :ok = DarkFlameMaster.Coordinator.cache_put(jit_key, :jit_entry)
+
+      :ok = DarkFlameMaster.Kernel.clear_cache()
+      assert :miss == DarkFlameMaster.Coordinator.cache_get(cpu_key)
+      assert {:ok, :jit_entry} == DarkFlameMaster.Coordinator.cache_get(jit_key)
+
+      :ok = DarkFlameMaster.clear_cache()
+      assert :miss == DarkFlameMaster.Coordinator.cache_get(jit_key)
+    end
+
+    test "GPU.isolated links its worker to the caller and propagates exceptions cleanly" do
+      assert_raise RuntimeError, "isolated boom", fn ->
+        DarkFlameMaster.GPU.isolated(fn -> raise "isolated boom" end)
+      end
+
+      parent = self()
+
+      caller =
+        spawn(fn ->
+          DarkFlameMaster.GPU.isolated(fn ->
+            send(parent, {:worker_pid, self()})
+
+            receive do
+              :never -> :ok
+            end
+          end)
+        end)
+
+      assert_receive {:worker_pid, worker_pid}, 2_000
+      mon = Process.monitor(worker_pid)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^mon, :process, ^worker_pid, :killed}, 2_000
+    end
   end
 
   describe "Nx.Defn CPU SIMD backend" do

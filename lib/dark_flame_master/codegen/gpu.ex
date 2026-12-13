@@ -229,9 +229,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         Enum.reduce(intervals, {[], 0}, fn {key, b, d, bytes}, {acc, peak} ->
           active =
-            acc
-            |> Enum.filter(fn {_k, ob, od, _off, _sz} -> ob <= d and od >= b end)
-            |> Enum.map(fn {_k, _ob, _od, off, sz} -> {off, off + sz} end)
+            for({_k, ob, od, off, sz} <- acc, ob <= d and od >= b, do: {off, off + sz})
             |> Enum.sort()
 
           off = find_free_offset(active, 0, bytes)

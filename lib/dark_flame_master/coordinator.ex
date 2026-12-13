@@ -7,6 +7,7 @@ defmodule DarkFlameMaster.Coordinator do
   alias DarkFlameMaster.NIF
 
   @runtime_table :dark_flame_master_runtime_state
+  @cache_table :dark_flame_master_kernel_cache
 
   @oom_cooldown_ms 200
   @oom_collector_timeout_ms 150
@@ -53,18 +54,11 @@ defmodule DarkFlameMaster.Coordinator do
   """
   @spec single_flight(term(), (-> term())) :: term()
   def single_flight(key, fun) when is_function(fun, 0) do
-    if Process.whereis(__MODULE__) != nil do
-      case GenServer.call(__MODULE__, {:single_flight, key, fun}, :infinity) do
-        {:__dfm_reraise__, kind, reason, stack} -> :erlang.raise(kind, reason, stack)
-        value -> value
-      end
-    else
-      fun.()
-    end
+    call_or_reraise({:single_flight, key, fun}, fun)
   end
 
   @doc """
-  Looks up `key` in the Coordinator-owned `:protected` ETS table (lock-free read).
+  Looks up `key` in the Coordinator-owned `:protected` runtime ETS table (lock-free read).
 
   On miss, serializes concurrent callers via single-flight; when `fun.()` returns
   `{:store, value}`, `Coordinator` persists `{key, value}` before replying `value`, whereas
@@ -73,23 +67,46 @@ defmodule DarkFlameMaster.Coordinator do
   """
   @spec fetch_or_store(term(), (-> {:store, term()} | {:skip, term()})) :: term()
   def fetch_or_store(key, fun) when is_function(fun, 0) do
-    case lookup_runtime(key) do
-      {:ok, value} ->
-        value
+    fetch_or_store_in(@runtime_table, key, fun)
+  end
 
-      :miss ->
-        if Process.whereis(__MODULE__) != nil do
-          case GenServer.call(__MODULE__, {:fetch_or_store, key, fun}, :infinity) do
-            {:__dfm_reraise__, kind, reason, stack} -> :erlang.raise(kind, reason, stack)
-            value -> value
-          end
-        else
-          case fun.() do
-            {:store, value} -> value
-            {:skip, value} -> value
-          end
-        end
-    end
+  @doc """
+  Looks up `key` in the Coordinator-owned `:protected` kernel/JIT cache table (lock-free read).
+  """
+  @spec cache_get(term()) :: {:ok, term()} | :miss
+  def cache_get(key), do: lookup_ets(@cache_table, key)
+
+  @doc """
+  Inserts `{key, value}` into the Coordinator-owned `:protected` kernel/JIT cache table.
+  """
+  @spec cache_put(term(), term()) :: :ok
+  def cache_put(key, value) do
+    call_coordinator({:cache_put, key, value}, fn -> :ok end)
+  end
+
+  @doc """
+  Looks up `key` in the kernel/JIT cache table (lock-free read), serializing misses via
+  single-flight and storing `{:store, value}` results in the `:protected` cache table.
+  """
+  @spec cache_fetch_or_store(term(), (-> {:store, term()} | {:skip, term()})) :: term()
+  def cache_fetch_or_store(key, fun) when is_function(fun, 0) do
+    fetch_or_store_in(@cache_table, key, fun)
+  end
+
+  @doc """
+  Clears all entries from the kernel/JIT cache table without disturbing runtime singletons.
+  """
+  @spec clear_cache() :: :ok
+  def clear_cache do
+    call_coordinator(:clear_cache, fn -> :ok end)
+  end
+
+  @doc """
+  Deletes all kernel/JIT cache entries whose key is a tuple starting with `tag`.
+  """
+  @spec clear_cache_tag(atom()) :: :ok
+  def clear_cache_tag(tag) when is_atom(tag) do
+    call_coordinator({:clear_cache_tag, tag}, fn -> :ok end)
   end
 
   @doc """
@@ -101,12 +118,10 @@ defmodule DarkFlameMaster.Coordinator do
   @spec reclaim_oom(reference(), non_neg_integer()) :: :ok
   def reclaim_oom(gpu_ctx, needed_bytes \\ 0)
       when is_reference(gpu_ctx) and is_integer(needed_bytes) and needed_bytes >= 0 do
-    if Process.whereis(__MODULE__) != nil do
-      GenServer.call(__MODULE__, {:reclaim_oom, gpu_ctx, needed_bytes}, :infinity)
-    else
+    call_coordinator({:reclaim_oom, gpu_ctx, needed_bytes}, fn ->
       _ = run_disposable_collector(gpu_ctx, needed_bytes)
       :ok
-    end
+    end)
   end
 
   ## GenServer Callbacks
@@ -114,6 +129,7 @@ defmodule DarkFlameMaster.Coordinator do
   @impl true
   def init(:ok) do
     :ets.new(@runtime_table, [:named_table, :protected, :set, read_concurrency: true])
+    :ets.new(@cache_table, [:named_table, :protected, :set, read_concurrency: true])
 
     {:ok,
      %{
@@ -127,66 +143,37 @@ defmodule DarkFlameMaster.Coordinator do
   end
 
   @impl true
-  def handle_call({:fetch_or_store, key, fun}, from, state) do
-    case lookup_runtime(key) do
+  def handle_call({:cache_put, key, value}, _from, state) do
+    :ets.insert(@cache_table, {key, value})
+    {:reply, :ok, state}
+  end
+
+  def handle_call(:clear_cache, _from, state) do
+    :ets.delete_all_objects(@cache_table)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:clear_cache_tag, tag}, _from, state) do
+    match_spec = [
+      {{:"$1", :_}, [{:andalso, {:is_tuple, :"$1"}, {:==, {:element, 1, :"$1"}, tag}}], [true]}
+    ]
+
+    :ets.select_delete(@cache_table, match_spec)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:fetch_or_store, table, key, fun}, from, state) do
+    case lookup_ets(table, key) do
       {:ok, value} ->
         {:reply, value, state}
 
       :miss ->
-        case Map.get(state.in_flight, key) do
-          nil ->
-            {_pid, ref} =
-              spawn_monitor(fn ->
-                res =
-                  try do
-                    {:ok, fun.()}
-                  catch
-                    kind, reason -> {:raised, kind, reason, __STACKTRACE__}
-                  end
-
-                exit({:fetch_or_store_done, res})
-              end)
-
-            state = %{
-              state
-              | in_flight: Map.put(state.in_flight, key, [from]),
-                worker_refs: Map.put(state.worker_refs, ref, key)
-            }
-
-            {:noreply, state}
-
-          waiters ->
-            {:noreply, %{state | in_flight: Map.put(state.in_flight, key, [from | waiters])}}
-        end
+        enqueue_worker({table, key}, fun, {:store_done, table, key}, from, state)
     end
   end
 
   def handle_call({:single_flight, key, fun}, from, state) do
-    case Map.get(state.in_flight, key) do
-      nil ->
-        {_pid, ref} =
-          spawn_monitor(fn ->
-            res =
-              try do
-                {:ok, fun.()}
-              catch
-                kind, reason -> {:raised, kind, reason, __STACKTRACE__}
-              end
-
-            exit({:single_flight_done, res})
-          end)
-
-        state = %{
-          state
-          | in_flight: Map.put(state.in_flight, key, [from]),
-            worker_refs: Map.put(state.worker_refs, ref, key)
-        }
-
-        {:noreply, state}
-
-      waiters ->
-        {:noreply, %{state | in_flight: Map.put(state.in_flight, key, [from | waiters])}}
-    end
+    enqueue_worker({:single_flight, key}, fun, :single_flight_done, from, state)
   end
 
   def handle_call({:reclaim_oom, gpu_ctx, needed_bytes}, from, state) do
@@ -252,8 +239,8 @@ defmodule DarkFlameMaster.Coordinator do
       {nil, _} ->
         {:noreply, state}
 
-      {key, worker_refs} ->
-        {waiters, in_flight} = Map.pop(state.in_flight, key, [])
+      {flight_key, worker_refs} ->
+        {waiters, in_flight} = Map.pop(state.in_flight, flight_key, [])
 
         reply =
           case reason do
@@ -263,14 +250,14 @@ defmodule DarkFlameMaster.Coordinator do
             {:single_flight_done, {:raised, kind, err, stack}} ->
               {:raised, kind, err, stack}
 
-            {:fetch_or_store_done, {:ok, {:store, val}}} ->
-              :ets.insert(@runtime_table, {key, val})
+            {{:store_done, table, key}, {:ok, {:store, val}}} ->
+              :ets.insert(table, {key, val})
               {:ok, val}
 
-            {:fetch_or_store_done, {:ok, {:skip, val}}} ->
+            {{:store_done, _table, _key}, {:ok, {:skip, val}}} ->
               {:ok, val}
 
-            {:fetch_or_store_done, {:raised, kind, err, stack}} ->
+            {{:store_done, _table, _key}, {:raised, kind, err, stack}} ->
               {:raised, kind, err, stack}
 
             other ->
@@ -295,9 +282,73 @@ defmodule DarkFlameMaster.Coordinator do
     {:noreply, state}
   end
 
-  defp lookup_runtime(key) do
-    if :ets.whereis(@runtime_table) != :undefined do
-      case :ets.lookup(@runtime_table, key) do
+  defp enqueue_worker(flight_key, fun, done_tag, from, state) do
+    case Map.get(state.in_flight, flight_key) do
+      nil ->
+        {_pid, ref} =
+          spawn_monitor(fn ->
+            res =
+              try do
+                {:ok, fun.()}
+              catch
+                kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+              end
+
+            exit({done_tag, res})
+          end)
+
+        state = %{
+          state
+          | in_flight: Map.put(state.in_flight, flight_key, [from]),
+            worker_refs: Map.put(state.worker_refs, ref, flight_key)
+        }
+
+        {:noreply, state}
+
+      waiters ->
+        {:noreply, %{state | in_flight: Map.put(state.in_flight, flight_key, [from | waiters])}}
+    end
+  end
+
+  defp fetch_or_store_in(table, key, fun) do
+    case lookup_ets(table, key) do
+      {:ok, value} ->
+        value
+
+      :miss ->
+        call_or_reraise({:fetch_or_store, table, key, fun}, fn ->
+          case fun.() do
+            {:store, value} -> value
+            {:skip, value} -> value
+          end
+        end)
+    end
+  end
+
+  defp call_or_reraise(msg, fallback_fun) do
+    case call_coordinator(msg, fallback_fun) do
+      {:__dfm_reraise__, kind, reason, stack} -> :erlang.raise(kind, reason, stack)
+      value -> value
+    end
+  end
+
+  defp call_coordinator(msg, fallback_fun) do
+    case Process.whereis(__MODULE__) do
+      nil ->
+        fallback_fun.()
+
+      pid ->
+        try do
+          GenServer.call(pid, msg, :infinity)
+        catch
+          :exit, {:noproc, _} -> fallback_fun.()
+        end
+    end
+  end
+
+  defp lookup_ets(table, key) do
+    if :ets.whereis(table) != :undefined do
+      case :ets.lookup(table, key) do
         [{^key, val}] -> {:ok, val}
         [] -> :miss
       end

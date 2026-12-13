@@ -184,7 +184,7 @@ defmodule DarkFlameMaster.Toolchain do
     try do
       Application.app_dir(app, rel)
     rescue
-      _ -> nil
+      ArgumentError -> nil
     end
   end
 
@@ -213,7 +213,7 @@ defmodule DarkFlameMaster.Toolchain do
             _ -> nil
           end
         rescue
-          _ -> nil
+          ArgumentError -> nil
         end
 
       {:error, _} ->
@@ -262,11 +262,7 @@ defmodule DarkFlameMaster.Toolchain do
       :ok
     end
 
-    if Process.whereis(Coordinator) != nil do
-      Coordinator.single_flight({:manifest_write, manifest_file}, run)
-    else
-      run.()
-    end
+    Coordinator.single_flight({:manifest_write, manifest_file}, run)
   end
 
   defp precompiled_manifest(opts) do
@@ -488,11 +484,7 @@ defmodule DarkFlameMaster.Toolchain do
             end
           end
 
-          if Process.whereis(Coordinator) != nil do
-            Coordinator.single_flight({:compile_shared_lib, lib_path}, build_fn)
-          else
-            build_fn.()
-          end
+          Coordinator.single_flight({:compile_shared_lib, lib_path}, build_fn)
         end
 
       with {:ok, result} <- build_result do
@@ -938,7 +930,7 @@ defmodule DarkFlameMaster.Toolchain do
       _ -> nil
     end
   rescue
-    _ -> nil
+    ErlangError -> nil
   end
 
   @doc """
@@ -996,11 +988,7 @@ defmodule DarkFlameMaster.Toolchain do
       :ok
     end
 
-    if Process.whereis(Coordinator) != nil do
-      Coordinator.single_flight({:stage_runtime_libs, target_dir}, run)
-    else
-      run.()
-    end
+    Coordinator.single_flight({:stage_runtime_libs, target_dir}, run)
   end
 
   defp copy_lib_if_missing!(src, target_dir) do

@@ -3,7 +3,7 @@ defmodule DarkFlameMaster.Kernel do
   Represents an AOT-compiled Mojo shared library loaded into the BEAM via `DarkFlameMaster.NIF`.
   """
 
-  alias DarkFlameMaster.{Application, GPU, Mojo, NIF, Toolchain}
+  alias DarkFlameMaster.{Coordinator, GPU, Mojo, NIF, Toolchain}
 
   @enforce_keys [:ref, :path, :symbol, :hash, :target, :source]
   defstruct [
@@ -55,8 +55,8 @@ defmodule DarkFlameMaster.Kernel do
          {:ok, _cpu_ctx} <- maybe_cpu_ctx(needs_cpu_ctx?, opts) do
       cache_key = {:loaded_kernel, build.path, symbol, abi_kind}
 
-      case {force?, lookup_cache(cache_key)} do
-        {false, %__MODULE__{} = kernel} ->
+      case {force?, Coordinator.cache_get(cache_key)} do
+        {false, {:ok, %__MODULE__{} = kernel}} ->
           {:ok, %{kernel | cached: true}}
 
         _ ->
@@ -74,7 +74,7 @@ defmodule DarkFlameMaster.Kernel do
                 needs_cpu_ctx?: needs_cpu_ctx?
               }
 
-              store_cache(cache_key, kernel)
+              Coordinator.cache_put(cache_key, kernel)
               {:ok, kernel}
 
             {:error, reason} ->
@@ -131,43 +131,14 @@ defmodule DarkFlameMaster.Kernel do
   end
 
   @doc """
-  Clears the in-memory loaded kernel ETS cache.
+  Clears loaded CPU kernel entries from the in-memory cache.
   """
   @spec clear_cache() :: :ok
   def clear_cache do
-    table = Application.cache_table()
-
-    if :ets.whereis(table) != :undefined do
-      :ets.delete_all_objects(table)
-    end
-
-    :ok
+    Coordinator.clear_cache_tag(:loaded_kernel)
   end
 
   defp maybe_cpu_ctx(false, _opts), do: {:ok, nil}
   defp maybe_cpu_ctx(true, opts), do: GPU.cpu_context(opts)
   defp maybe_cpu_ctx(needs_ctx?), do: maybe_cpu_ctx(needs_ctx?, [])
-
-  defp lookup_cache(key) do
-    table = Application.cache_table()
-
-    if :ets.whereis(table) != :undefined do
-      case :ets.lookup(table, key) do
-        [{^key, val}] -> val
-        [] -> nil
-      end
-    else
-      nil
-    end
-  end
-
-  defp store_cache(key, val) do
-    table = Application.cache_table()
-
-    if :ets.whereis(table) != :undefined do
-      :ets.insert(table, {key, val})
-    end
-
-    :ok
-  end
 end

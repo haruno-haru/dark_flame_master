@@ -5,7 +5,7 @@ defmodule DarkFlameMaster.GPU do
   kernel instances.
   """
 
-  alias DarkFlameMaster.{Application, Coordinator, NIF, Toolchain}
+  alias DarkFlameMaster.{Coordinator, NIF, Toolchain}
   alias DarkFlameMaster.GPU.OutOfMemoryError
 
   defp runtime_source(opts) do
@@ -373,42 +373,31 @@ defmodule DarkFlameMaster.GPU do
   """
   @spec isolated((-> result)) :: result when result: var
   def isolated(fun) when is_function(fun, 0) do
-    parent = self()
-    tag = make_ref()
-
-    {pid, mon} =
-      spawn_monitor(fn ->
-        result =
-          try do
-            {:ok, fun.()}
-          catch
-            kind, reason -> {:raised, kind, reason, __STACKTRACE__}
-          end
-
-        send(parent, {tag, result})
+    %Task{pid: pid, ref: ref} =
+      Task.async(fn ->
+        try do
+          {:ok, fun.()}
+        catch
+          kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+        end
       end)
 
-    receive do
-      {^tag, {:ok, value}} ->
-        receive do
-          {:DOWN, ^mon, :process, ^pid, _} -> :ok
-        after
-          1_000 -> Process.demonitor(mon, [:flush])
-        end
+    result =
+      receive do
+        {^ref, value} ->
+          receive do
+            {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+          end
 
-        value
+          value
 
-      {^tag, {:raised, kind, reason, stack}} ->
-        receive do
-          {:DOWN, ^mon, :process, ^pid, _} -> :ok
-        after
-          1_000 -> Process.demonitor(mon, [:flush])
-        end
+        {:DOWN, ^ref, :process, ^pid, reason} ->
+          exit(reason)
+      end
 
-        :erlang.raise(kind, reason, stack)
-
-      {:DOWN, ^mon, :process, ^pid, reason} ->
-        exit(reason)
+    case result do
+      {:ok, value} -> value
+      {:raised, kind, reason, stack} -> :erlang.raise(kind, reason, stack)
     end
   end
 
@@ -434,8 +423,8 @@ defmodule DarkFlameMaster.GPU do
          {:ok, build} <- Toolchain.compile_shared_lib(source, Keyword.put(opts, :target, :gpu)) do
       cache_key = {:loaded_gpu_kernel, build.path}
 
-      case {force?, lookup_cache(cache_key)} do
-        {false, %{ref: ref} = entry} when is_reference(ref) ->
+      case {force?, Coordinator.cache_get(cache_key)} do
+        {false, {:ok, %{ref: ref} = entry}} when is_reference(ref) ->
           {:ok, %{entry | cached: true}}
 
         _ ->
@@ -448,7 +437,7 @@ defmodule DarkFlameMaster.GPU do
               cached: build.cached
             }
 
-            store_cache(cache_key, entry)
+            Coordinator.cache_put(cache_key, entry)
             {:ok, entry}
           end
       end
@@ -515,28 +504,5 @@ defmodule DarkFlameMaster.GPU do
       other ->
         other
     end
-  end
-
-  defp lookup_cache(key) do
-    table = Application.cache_table()
-
-    if :ets.whereis(table) != :undefined do
-      case :ets.lookup(table, key) do
-        [{^key, val}] -> val
-        [] -> nil
-      end
-    else
-      nil
-    end
-  end
-
-  defp store_cache(key, val) do
-    table = Application.cache_table()
-
-    if :ets.whereis(table) != :undefined do
-      :ets.insert(table, {key, val})
-    end
-
-    :ok
   end
 end

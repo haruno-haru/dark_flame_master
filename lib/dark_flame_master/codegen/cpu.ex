@@ -164,9 +164,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
           "    _ = dims_ptr\n    _ = num_dims"
 
         idxs ->
-          (["    _ = num_dims"] ++
-             Enum.map(idxs, fn i -> "    var _dim_#{i} = dims_ptr[unsafe_offset=#{i}]" end))
-          |> Enum.join("\n")
+          "    _ = num_dims\n" <>
+            Enum.map_join(idxs, "\n", fn i ->
+              "    var _dim_#{i} = dims_ptr[unsafe_offset=#{i}]"
+            end)
       end
 
     size_expr = SymDim.to_mojo_int(st.size)

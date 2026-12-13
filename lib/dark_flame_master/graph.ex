@@ -1787,12 +1787,10 @@ defmodule DarkFlameMaster.Graph do
     sub_order_set = MapSet.new(sub.order)
 
     owned_out_buffers =
-      sub_outputs
-      |> Enum.uniq_by(& &1.node_id)
-      |> Enum.filter(&MapSet.member?(sub_order_set, &1.node_id))
-      |> Enum.map(fn o ->
+      for o <- Enum.uniq_by(sub_outputs, & &1.node_id),
+          MapSet.member?(sub_order_set, o.node_id) do
         %{node_id: o.node_id, shape: o.shape, type: o.type, size: o.size, bytes: o.bytes}
-      end)
+      end
 
     local_buffers =
       (temp_buffers ++ owned_out_buffers)

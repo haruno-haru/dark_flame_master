@@ -249,7 +249,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   end
 
   defp cache_file_count do
-    dir = Path.join(System.tmp_dir!(), "dark_flame_master_cache")
+    dir = DarkFlameMaster.Toolchain.cache_dir()
 
     case File.ls(dir) do
       {:ok, entries} -> length(entries)

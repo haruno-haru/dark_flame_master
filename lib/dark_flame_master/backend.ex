@@ -10,7 +10,6 @@ defmodule DarkFlameMaster.Backend do
   @behaviour Nx.Backend
 
   alias DarkFlameMaster.{Coordinator, CustomKernel, Dynamic, GPU, Types}
-  alias DarkFlameMaster.Application, as: DfmApp
   alias DarkFlameMaster.GPU.OutOfMemoryError
   alias Nx.Tensor, as: T
 
@@ -769,73 +768,33 @@ defmodule DarkFlameMaster.Backend do
 
   defp fetch_or_compile_unary(op, in_type, out_type, device) do
     key = {:dfm_eager_unary, op, in_type, out_type, device}
-    table = DfmApp.cache_table()
 
-    case :ets.lookup(table, key) do
-      [{^key, compiled}] ->
-        compiled
+    Coordinator.cache_fetch_or_store(key, fn ->
+      fun = fn x ->
+        out_tmpl = %T{type: out_type, shape: x.shape, names: [nil]}
+        apply(Nx.Defn.Expr, op, [out_tmpl, x])
+      end
 
-      [] ->
-        Coordinator.single_flight(key, fn ->
-          case :ets.lookup(table, key) do
-            [{^key, compiled}] ->
-              compiled
+      tmpl = DarkFlameMaster.dyn({{:dyn, :n}}, in_type)
 
-            [] ->
-              fun = fn x ->
-                out_tmpl = %T{type: out_type, shape: x.shape, names: [nil]}
-                apply(Nx.Defn.Expr, op, [out_tmpl, x])
-              end
-
-              tmpl = DarkFlameMaster.dyn({{:dyn, :n}}, in_type)
-
-              compiled =
-                Dynamic.compile(fun, [tmpl],
-                  target: device,
-                  output_backend: __MODULE__
-                )
-
-              :ets.insert(table, {key, compiled})
-              compiled
-          end
-        end)
-    end
+      {:store, Dynamic.compile(fun, [tmpl], target: device, output_backend: __MODULE__)}
+    end)
   end
 
   defp fetch_or_compile_binary(op, t1_type, t2_type, out_type, device) do
     key = {:dfm_eager_binary, op, t1_type, t2_type, out_type, device}
-    table = DfmApp.cache_table()
 
-    case :ets.lookup(table, key) do
-      [{^key, compiled}] ->
-        compiled
+    Coordinator.cache_fetch_or_store(key, fn ->
+      fun = fn a, b ->
+        out_tmpl = %T{type: out_type, shape: a.shape, names: [nil]}
+        apply(Nx.Defn.Expr, op, [out_tmpl, a, b])
+      end
 
-      [] ->
-        Coordinator.single_flight(key, fn ->
-          case :ets.lookup(table, key) do
-            [{^key, compiled}] ->
-              compiled
+      tmpl1 = DarkFlameMaster.dyn({{:dyn, :n}}, t1_type)
+      tmpl2 = DarkFlameMaster.dyn({{:dyn, :n}}, t2_type)
 
-            [] ->
-              fun = fn a, b ->
-                out_tmpl = %T{type: out_type, shape: a.shape, names: [nil]}
-                apply(Nx.Defn.Expr, op, [out_tmpl, a, b])
-              end
-
-              tmpl1 = DarkFlameMaster.dyn({{:dyn, :n}}, t1_type)
-              tmpl2 = DarkFlameMaster.dyn({{:dyn, :n}}, t2_type)
-
-              compiled =
-                Dynamic.compile(fun, [tmpl1, tmpl2],
-                  target: device,
-                  output_backend: __MODULE__
-                )
-
-              :ets.insert(table, {key, compiled})
-              compiled
-          end
-        end)
-    end
+      {:store, Dynamic.compile(fun, [tmpl1, tmpl2], target: device, output_backend: __MODULE__)}
+    end)
   end
 
   defp flatten_tensor_view(%T{} = t, size) do

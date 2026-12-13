@@ -28,6 +28,7 @@ defmodule DarkFlameMaster do
   alias DarkFlameMaster.{
     Codegen,
     Compiler,
+    Coordinator,
     CustomKernel,
     Dynamic,
     DynamicTemplate,
@@ -246,8 +247,8 @@ defmodule DarkFlameMaster do
   defdelegate sync(), to: GPU
 
   @doc """
-  Clears the in-memory ETS cache of loaded kernel references.
+  Clears the in-memory ETS cache of compiled kernels and JIT closures.
   """
   @spec clear_cache() :: :ok
-  defdelegate clear_cache(), to: Kernel
+  defdelegate clear_cache(), to: Coordinator
 end
