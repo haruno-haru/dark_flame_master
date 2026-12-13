@@ -12,8 +12,10 @@ defmodule DarkFlameMaster.Dynamic do
   """
 
   alias DarkFlameMaster.{
+    Application,
     Backend,
     Codegen,
+    Coordinator,
     CustomKernel,
     DynamicTemplate,
     GPU,
@@ -125,6 +127,289 @@ defmodule DarkFlameMaster.Dynamic do
 
     {:arity, arity} = Function.info(fun, :arity)
     wrap_arity(arity, executor)
+  end
+
+  @doc """
+  Returns a cached, zero-macro JIT wrapper around `fun` backed by `DarkFlameMaster.compile/3`.
+
+  Caches compiled closures in ETS keyed strictly by static argument shapes/types (never storing
+  weight tensor buffers), erasing any axes declared in `:dynamic` into symbolic dimensions so
+  varying dynamic sizes reuse the exact same compiled Mojo kernel with zero recompilation.
+
+  Each entry in `:dynamic` may be:
+    * `{arg_idx, axis, sym_name}` - marks `axis` (0-based or negative) of argument `arg_idx` as `{:dyn, sym_name}`
+    * `{arg_idx, path, axis, sym_name}` - marks `axis` of a tensor nested under `path` (list of map keys / tuple indices) inside argument `arg_idx`
+  """
+  @spec jit(function(), keyword()) :: function()
+  def jit(fun, opts \\ []) when is_function(fun) and is_list(opts) do
+    {:arity, arity} = Function.info(fun, :arity)
+    dyn_specs = Keyword.get(opts, :dynamic, [])
+    dyn_map = parse_dynamic_specs!(dyn_specs, arity)
+    compile_opts = Keyword.delete(opts, :dynamic)
+    cache_opts = normalize_jit_cache_opts(compile_opts)
+    force? = Keyword.get(compile_opts, :force, false)
+
+    executor = fn runtime_args ->
+      compiled =
+        fetch_or_compile_jit(fun, runtime_args, dyn_map, compile_opts, cache_opts, force?)
+
+      apply(compiled, runtime_args)
+    end
+
+    wrap_arity(arity, executor)
+  end
+
+  @doc """
+  Compiles (or retrieves from the static-shape ETS cache) `fun` for `args` and invokes it
+  immediately. See `jit/2` for `:dynamic` and compiler options.
+  """
+  @spec jit_apply(function(), list(), keyword()) :: Nx.Container.t()
+  def jit_apply(fun, args, opts \\ [])
+      when is_function(fun) and is_list(args) and is_list(opts) do
+    apply(jit(fun, opts), args)
+  end
+
+  ## Zero-Macro JIT Caching Helpers
+
+  defp parse_dynamic_specs!(specs, arity) when is_list(specs) do
+    Enum.reduce(specs, %{}, fn spec, acc ->
+      {arg_idx, path, axis, sym_name} =
+        case spec do
+          {a, ax, name} when is_integer(a) and is_integer(ax) and is_atom(name) ->
+            {a, [], ax, name}
+
+          {a, p, ax, name}
+          when is_integer(a) and is_list(p) and is_integer(ax) and is_atom(name) ->
+            {a, p, ax, name}
+
+          other ->
+            raise ArgumentError,
+                  "invalid :dynamic entry #{inspect(other)}; expected {arg_idx, axis, sym_name} or {arg_idx, path, axis, sym_name}"
+        end
+
+      if arg_idx < 0 or arg_idx >= arity do
+        raise ArgumentError,
+              "invalid :dynamic arg_idx #{arg_idx} for function of arity #{arity}"
+      end
+
+      Map.update(acc, {arg_idx, path}, [{axis, sym_name}], &[{axis, sym_name} | &1])
+    end)
+    |> Map.new(fn {k, list} -> {k, Enum.reverse(list)} end)
+  end
+
+  defp parse_dynamic_specs!(other, _arity) do
+    raise ArgumentError, "expected :dynamic to be a list, got: #{inspect(other)}"
+  end
+
+  defp normalize_jit_cache_opts(opts) do
+    {
+      Keyword.get(opts, :target, :cpu),
+      Keyword.get(opts, :sync, true),
+      Keyword.get(opts, :output_backend, :auto),
+      Keyword.get(opts, :threads, 0),
+      Keyword.get(opts, :fuse_matmul_epilogue, Keyword.get(opts, :target, :cpu) == :gpu)
+    }
+  end
+
+  defp fetch_or_compile_jit(fun, runtime_args, dyn_map, compile_opts, cache_opts, force?) do
+    shape_key = build_jit_shape_key(runtime_args, dyn_map)
+    cache_key = {:dfm_jit, fun, shape_key, cache_opts}
+
+    case {force?, lookup_jit_cache(cache_key)} do
+      {false, compiled} when is_function(compiled) ->
+        compiled
+
+      _ ->
+        Coordinator.single_flight(cache_key, fn ->
+          case {force?, lookup_jit_cache(cache_key)} do
+            {false, compiled} when is_function(compiled) ->
+              compiled
+
+            _ ->
+              template_args = build_jit_template_args(runtime_args, dyn_map)
+              compiled = compile(fun, template_args, compile_opts)
+              store_jit_cache(cache_key, compiled)
+              compiled
+          end
+        end)
+    end
+  end
+
+  defp build_jit_shape_key(runtime_args, dyn_map) do
+    {keys_rev, matched} =
+      runtime_args
+      |> Enum.with_index()
+      |> Enum.reduce({[], MapSet.new()}, fn {arg, idx}, {acc, seen} ->
+        if non_container_arg?(arg) do
+          {[{:static_arg, arg} | acc], seen}
+        else
+          {node_key, seen} = extract_key_node(arg, idx, [], dyn_map, seen)
+          {[node_key | acc], seen}
+        end
+      end)
+
+    if map_size(dyn_map) != MapSet.size(matched) do
+      unmatched =
+        dyn_map
+        |> Map.keys()
+        |> Enum.reject(&MapSet.member?(matched, &1))
+
+      raise ArgumentError,
+            "unmatched :dynamic target(s) #{inspect(unmatched)} for given runtime arguments"
+    end
+
+    Enum.reverse(keys_rev)
+  end
+
+  defp extract_key_node(%Nx.Tensor{} = t, arg_idx, path, dyn_map, seen) do
+    devect = Nx.devectorize(t)
+    loc = {arg_idx, path}
+
+    case Map.get(dyn_map, loc) do
+      nil ->
+        {{:t, devect.shape, devect.type}, seen}
+
+      axis_specs ->
+        {{:d, apply_dyn_axes!(devect.shape, axis_specs, arg_idx, path), devect.type},
+         MapSet.put(seen, loc)}
+    end
+  end
+
+  defp extract_key_node(num, arg_idx, path, dyn_map, seen)
+       when is_number(num) or is_struct(num, Complex) do
+    if Map.has_key?(dyn_map, {arg_idx, path}) do
+      raise ArgumentError, "cannot mark scalar argument #{arg_idx} at #{inspect(path)} as dynamic"
+    end
+
+    t = Nx.to_tensor(num)
+    {{:t, t.shape, t.type}, seen}
+  end
+
+  defp extract_key_node(tuple, arg_idx, path, dyn_map, seen) when is_tuple(tuple) do
+    {list_rev, seen} =
+      tuple
+      |> Tuple.to_list()
+      |> Enum.with_index()
+      |> Enum.reduce({[], seen}, fn {el, i}, {acc, s} ->
+        {k, s} = extract_key_node(el, arg_idx, path ++ [i], dyn_map, s)
+        {[k | acc], s}
+      end)
+
+    {list_rev |> Enum.reverse() |> List.to_tuple(), seen}
+  end
+
+  defp extract_key_node(map, arg_idx, path, dyn_map, seen)
+       when is_map(map) and not is_struct(map) do
+    {list_rev, seen} =
+      map
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.reduce({[], seen}, fn k, {acc, s} ->
+        {nk, s} = extract_key_node(Map.fetch!(map, k), arg_idx, path ++ [k], dyn_map, s)
+        {[{k, nk} | acc], s}
+      end)
+
+    {Enum.reverse(list_rev), seen}
+  end
+
+  defp extract_key_node(%mod{} = struct, arg_idx, path, dyn_map, seen) do
+    {_, {_, leaves_rev, seen}} =
+      Nx.Container.traverse(struct, {0, [], seen}, fn el, {i, acc, s} ->
+        {k, s} = extract_key_node(el, arg_idx, path ++ [i], dyn_map, s)
+        {el, {i + 1, [k | acc], s}}
+      end)
+
+    {{:struct, mod, Enum.reverse(leaves_rev)}, seen}
+  end
+
+  defp build_jit_template_args(runtime_args, dyn_map) do
+    runtime_args
+    |> Enum.with_index()
+    |> Enum.map(fn {arg, idx} ->
+      if non_container_arg?(arg) do
+        arg
+      else
+        build_template_node(arg, idx, [], dyn_map)
+      end
+    end)
+  end
+
+  defp build_template_node(%Nx.Tensor{} = t, arg_idx, path, dyn_map) do
+    devect = Nx.devectorize(t)
+
+    case Map.get(dyn_map, {arg_idx, path}) do
+      nil ->
+        Nx.to_template(devect)
+
+      axis_specs ->
+        sym_shape = apply_dyn_axes!(devect.shape, axis_specs, arg_idx, path)
+        opts = if Enum.any?(devect.names, &(&1 != nil)), do: [names: devect.names], else: []
+        DynamicTemplate.new(sym_shape, devect.type, opts)
+    end
+  end
+
+  defp build_template_node(num, _arg_idx, _path, _dyn_map)
+       when is_number(num) or is_struct(num, Complex) do
+    num |> Nx.to_tensor() |> Nx.to_template()
+  end
+
+  defp build_template_node(tuple, arg_idx, path, dyn_map) when is_tuple(tuple) do
+    tuple
+    |> Tuple.to_list()
+    |> Enum.with_index()
+    |> Enum.map(fn {el, i} -> build_template_node(el, arg_idx, path ++ [i], dyn_map) end)
+    |> List.to_tuple()
+  end
+
+  defp build_template_node(map, arg_idx, path, dyn_map) when is_map(map) and not is_struct(map) do
+    Map.new(map, fn {k, v} -> {k, build_template_node(v, arg_idx, path ++ [k], dyn_map)} end)
+  end
+
+  defp build_template_node(%_mod{} = struct, arg_idx, path, dyn_map) do
+    {res, _} =
+      Nx.Container.traverse(struct, 0, fn el, i ->
+        {build_template_node(el, arg_idx, path ++ [i], dyn_map), i + 1}
+      end)
+
+    res
+  end
+
+  defp apply_dyn_axes!(shape, axis_specs, arg_idx, path) do
+    rank = tuple_size(shape)
+
+    Enum.reduce(axis_specs, shape, fn {raw_ax, sym_name}, acc ->
+      ax = if raw_ax < 0, do: rank + raw_ax, else: raw_ax
+
+      if ax < 0 or ax >= rank do
+        raise ArgumentError,
+              "invalid :dynamic axis #{raw_ax} for rank-#{rank} tensor at arg #{arg_idx} path #{inspect(path)}"
+      end
+
+      put_elem(acc, ax, {:dyn, sym_name})
+    end)
+  end
+
+  defp lookup_jit_cache(key) do
+    table = Application.cache_table()
+
+    if :ets.whereis(table) != :undefined do
+      case :ets.lookup(table, key) do
+        [{^key, val}] -> val
+        [] -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  defp store_jit_cache(key, val) do
+    table = Application.cache_table()
+
+    if :ets.whereis(table) != :undefined do
+      :ets.insert(table, {key, val})
+    end
+
+    :ok
   end
 
   ## Schema Analysis & Runtime Argument Extraction

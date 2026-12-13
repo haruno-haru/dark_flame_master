@@ -692,4 +692,106 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     :ok = GPU.sync()
     :ok = GPU.clear_cache()
   end
+
+  ## 6. Zero-Macro DarkFlameMaster.jit/2 and jit_apply/3
+
+  test "DarkFlameMaster.jit/2 caches polymorphically by static dims and reuses kernels across dynamic dims" do
+    forward = DarkFlameMaster.jit(&llama_block/2, target: :gpu, dynamic: [{0, 0, :seq}])
+
+    # Static configuration A: d_model = 128, d_ff = 256
+    w128 = build_llama_weights(128, 256)
+    x128_a = rand_tensor({17, 128}, 5101)
+
+    assert_all_close(
+      forward.(x128_a, w128),
+      Nx.Defn.jit_apply(&llama_block/2, [x128_a, w128]),
+      5.0e-3
+    )
+
+    files_after_128 = cache_file_count()
+
+    for seq <- [1, 33, 129] do
+      x = rand_tensor({seq, 128}, 5100 + seq)
+      assert_all_close(forward.(x, w128), Nx.Defn.jit_apply(&llama_block/2, [x, w128]), 5.0e-3)
+    end
+
+    assert cache_file_count() == files_after_128
+
+    # Static configuration B: d_model = 256, d_ff = 512 (compiles a second polymorphic specialization)
+    w256 = build_llama_weights(256, 512)
+    x256_a = rand_tensor({3, 256}, 5203)
+
+    assert_all_close(
+      forward.(x256_a, w256),
+      Nx.Defn.jit_apply(&llama_block/2, [x256_a, w256]),
+      5.0e-3
+    )
+
+    files_after_256 = cache_file_count()
+
+    for seq <- [1, 33] do
+      x = rand_tensor({seq, 256}, 5200 + seq)
+      assert_all_close(forward.(x, w256), Nx.Defn.jit_apply(&llama_block/2, [x, w256]), 5.0e-3)
+    end
+
+    assert cache_file_count() == files_after_256
+  end
+
+  test "DarkFlameMaster.jit_apply/3 supports nested container paths, negative axes, validation, and concurrent single-flight" do
+    dyn = [{0, [:x], -2, :q}, {0, [:past], 0, :past}, {1, 0, :q}]
+
+    for {past, q} <- [{1, 1}, {17, 5}, {64, 13}] do
+      state = %{x: rand_tensor({q, 16}, 5300 + q), past: rand_tensor({past, 16}, 5400 + past)}
+      delta = rand_tensor({q, 16}, 5500 + q)
+
+      {got_y, got_cache} =
+        DarkFlameMaster.jit_apply(&container_in_tuple_out/2, [state, delta],
+          target: :gpu,
+          dynamic: dyn
+        )
+
+      {exp_y, exp_cache} = Nx.Defn.jit_apply(&container_in_tuple_out/2, [state, delta])
+      assert_all_close(got_y, exp_y, 1.0e-5)
+      assert_all_close(got_cache, exp_cache, 1.0e-5)
+    end
+
+    # Validation errors on bad :dynamic spec
+    assert_raise ArgumentError, ~r/arg_idx/, fn ->
+      DarkFlameMaster.jit(&container_in_tuple_out/2, dynamic: [{5, 0, :q}])
+    end
+
+    assert_raise ArgumentError, ~r/unmatched :dynamic/, fn ->
+      state = %{x: rand_tensor({4, 16}, 5601), past: rand_tensor({4, 16}, 5602)}
+      delta = rand_tensor({4, 16}, 5603)
+
+      DarkFlameMaster.jit_apply(&container_in_tuple_out/2, [state, delta],
+        target: :cpu,
+        dynamic: [{0, [:missing_key], 0, :q}]
+      )
+    end
+
+    # Concurrent cold-start single-flight across 8 BEAM tasks with varying M
+    w = rand_tensor({64, 96}, 5701)
+    b = rand_tensor({96}, 5702)
+    DarkFlameMaster.clear_cache()
+
+    tasks =
+      for m <- [1, 17, 33, 64, 5, 129, 3, 48] do
+        Task.async(fn ->
+          x = rand_tensor({m, 64}, 5800 + m)
+
+          got =
+            DarkFlameMaster.jit_apply(&matmul_bias_silu/3, [x, w, b],
+              target: :gpu,
+              dynamic: [{0, 0, :m}]
+            )
+
+          exp = Nx.Defn.jit_apply(&matmul_bias_silu/3, [x, w, b])
+          assert_all_close(got, exp, 3.0e-3)
+          :ok
+        end)
+      end
+
+    assert Enum.all?(Task.await_many(tasks, 60_000), &(&1 == :ok))
+  end
 end

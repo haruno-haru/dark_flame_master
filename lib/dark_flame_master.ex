@@ -86,6 +86,38 @@ defmodule DarkFlameMaster do
   end
 
   @doc """
+  Returns a cached, zero-macro JIT wrapper around `fun` backed by `compile/3`.
+
+  Caches compiled kernels in ETS keyed strictly by static argument shapes and dtypes,
+  erasing any axes declared in `:dynamic` into symbolic dimensions so varying dynamic sizes
+  reuse the same compiled Mojo kernel with zero recompilation.
+
+  ## Examples
+
+      forward = DarkFlameMaster.jit(&MyModel.llama_block/2, target: :gpu, dynamic: [{0, 0, :seq}])
+      out_17 = forward.(x_17, weights)
+      out_512 = forward.(x_512, weights)
+
+  Options:
+    * `:dynamic` - list of `{arg_idx, axis, sym_name}` or `{arg_idx, path, axis, sym_name}` entries
+    * All options accepted by `compile/3` (`:target`, `:sync`, `:output_backend`, `:threads`)
+  """
+  @spec jit(function(), keyword()) :: function()
+  def jit(fun, opts \\ []) when is_function(fun) and is_list(opts) do
+    Dynamic.jit(fun, opts)
+  end
+
+  @doc """
+  Compiles (or retrieves from the static-shape ETS cache) `fun` for `args` and invokes it
+  immediately. See `jit/2` for options.
+  """
+  @spec jit_apply(function(), list(), keyword()) :: Nx.Container.t()
+  def jit_apply(fun, args, opts \\ [])
+      when is_function(fun) and is_list(args) and is_list(opts) do
+    Dynamic.jit_apply(fun, args, opts)
+  end
+
+  @doc """
   Traces `fun` with `args` (tensors, `Nx.template/2`, or `DarkFlameMaster.dyn/2`) and returns
   the generated Mojo 1.2 source code without compiling it.
 
