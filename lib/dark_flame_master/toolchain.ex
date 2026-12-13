@@ -3,6 +3,8 @@ defmodule DarkFlameMaster.Toolchain do
   Manages discovery, AOT compilation, caching, and rpath normalization for the Mojo toolchain.
   """
 
+  alias DarkFlameMaster.Coordinator
+
   @default_cache_subdir "dfm_cache"
 
   @doc """
@@ -118,30 +120,49 @@ defmodule DarkFlameMaster.Toolchain do
       if not force? and File.regular?(lib_path) do
         {:ok, %{path: lib_path, cached: true, hash: hash, source_path: src_path}}
       else
-        tmp_lib =
-          Path.join(
-            dir,
-            "libdfm_#{hash}_#{:erlang.unique_integer([:positive])}#{shared_lib_ext()}"
-          )
+        Coordinator.single_flight({:compile_shared_lib, lib_path}, fn ->
+          if not force? and File.regular?(lib_path) do
+            {:ok, %{path: lib_path, cached: true, hash: hash, source_path: src_path}}
+          else
+            tmp_src =
+              Path.join(
+                dir,
+                "dfm_#{hash}_#{:erlang.unique_integer([:positive])}.mojo"
+              )
 
-        File.write!(src_path, source)
+            tmp_lib =
+              Path.join(
+                dir,
+                "libdfm_#{hash}_#{:erlang.unique_integer([:positive])}#{shared_lib_ext()}"
+              )
 
-        env = build_env(target)
-        args = ["build", src_path, "--emit", "shared-lib", "-o", tmp_lib]
+            File.write!(tmp_src, source)
+            File.rename!(tmp_src, src_path)
 
-        {output, status} = System.cmd(mojo, args, env: env, stderr_to_stdout: true)
+            env = build_env(target)
+            args = ["build", src_path, "--emit", "shared-lib", "-o", tmp_lib]
 
-        if status == 0 do
-          if portable? do
-            normalize_rpath!(tmp_lib, mojo)
+            {output, status} = System.cmd(mojo, args, env: env, stderr_to_stdout: true)
+
+            if status == 0 do
+              if portable? do
+                normalize_rpath!(tmp_lib, mojo)
+              end
+
+              File.rename!(tmp_lib, lib_path)
+              {:ok, %{path: lib_path, cached: false, hash: hash, source_path: src_path}}
+            else
+              File.rm(tmp_lib)
+
+              hint =
+                if String.contains?(output, "unable to find suitable c compiler"),
+                  do: "\nHint: install gcc or clang so `mojo build --emit shared-lib` can link.",
+                  else: ""
+
+              {:error, "mojo build failed (status #{status}):\n#{output}#{hint}"}
+            end
           end
-
-          File.rename!(tmp_lib, lib_path)
-          {:ok, %{path: lib_path, cached: false, hash: hash, source_path: src_path}}
-        else
-          File.rm(tmp_lib)
-          {:error, "mojo build failed (status #{status}):\n#{output}"}
-        end
+        end)
       end
     end
   end

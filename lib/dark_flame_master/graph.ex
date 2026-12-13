@@ -4,7 +4,7 @@ defmodule DarkFlameMaster.Graph do
   Mojo 1.2 CPU SIMD and GPU code generation.
   """
 
-  alias DarkFlameMaster.{CustomKernel, Types}
+  alias DarkFlameMaster.{CustomKernel, SymDim, Types}
   alias Nx.Defn.{Composite, Expr}
 
   @unary_ops [
@@ -63,6 +63,8 @@ defmodule DarkFlameMaster.Graph do
     :nodes,
     :stages,
     :temp_buffers,
+    dynamic_dims: [],
+    domain_guards: [],
     parallel_range_eligible?: false
   ]
 
@@ -77,6 +79,17 @@ defmodule DarkFlameMaster.Graph do
   """
   @spec from_expr(Nx.Container.t(), keyword()) :: t()
   def from_expr(composite_expr, opts \\ []) do
+    composite_expr
+    |> lower_dag(opts)
+    |> optimize_and_fuse(opts)
+  end
+
+  @doc """
+  Lowers an `Nx.Defn.Expr` composite output into a raw pre-fusion DAG map suitable for
+  symbolic shape unification before fusion and code generation.
+  """
+  @spec lower_dag(Nx.Container.t(), keyword()) :: map()
+  def lower_dag(composite_expr, opts \\ []) do
     target = Keyword.get(opts, :target, :cpu)
 
     {expr_leaves, output_template} = extract_outputs(composite_expr)
@@ -118,29 +131,59 @@ defmodule DarkFlameMaster.Graph do
         }
       end)
 
-    {stages, temp_buffers} = build_fused_stages(state.nodes, order, inputs, outputs)
-    {stages, temp_buffers} = elide_view_stages(stages, state.nodes, temp_buffers, outputs)
+    %{
+      target: target,
+      inputs: inputs,
+      outputs: outputs,
+      output_ids: output_ids,
+      output_template: output_template,
+      nodes: state.nodes,
+      order: order,
+      dynamic_dims: [],
+      domain_guards: []
+    }
+  end
+
+  @doc """
+  Runs stage partitioning, view-alias elision, matmul-epilogue fusion, and GPU high-level
+  pattern fusion on a lowered (static or symbolic) DAG map.
+  """
+  @spec optimize_and_fuse(map(), keyword()) :: t()
+  def optimize_and_fuse(dag, opts \\ []) do
+    target = dag.target
+    nodes = dag.nodes
+    order = dag.order
+    inputs = dag.inputs
+    outputs = dag.outputs
+    output_template = dag.output_template
+    dynamic_dims = Map.get(dag, :dynamic_dims, [])
+    domain_guards = Map.get(dag, :domain_guards, [])
+
+    {stages, temp_buffers} = build_fused_stages(nodes, order, inputs, outputs)
+    {stages, temp_buffers} = elide_view_stages(stages, nodes, temp_buffers, outputs)
 
     fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
 
     {stages, temp_buffers} =
       if fuse_matmul? do
-        fuse_matmul_epilogues(stages, state.nodes, temp_buffers, outputs)
+        fuse_matmul_epilogues(stages, nodes, temp_buffers, outputs)
       else
         {stages, temp_buffers}
       end
 
     {stages, temp_buffers} =
       if target == :gpu do
-        fuse_gpu_patterns(stages, state.nodes, inputs, temp_buffers, outputs)
+        fuse_gpu_patterns(stages, nodes, inputs, temp_buffers, outputs)
       else
         {stages, temp_buffers}
       end
 
+    stage_guards = collect_stage_guards(stages)
+
     parallel_range_eligible? =
       case {target, stages, outputs} do
-        {:cpu, [{:fused_elem, st}], [out]} when out.node_id == st.out_node and st.size > 0 ->
-          true
+        {:cpu, [{:fused_elem, st}], [out]} when out.node_id == st.out_node ->
+          not SymDim.static_eq?(st.size, 0)
 
         _ ->
           false
@@ -151,11 +194,45 @@ defmodule DarkFlameMaster.Graph do
       inputs: inputs,
       outputs: outputs,
       output_template: output_template,
-      nodes: state.nodes,
+      nodes: nodes,
       stages: stages,
       temp_buffers: temp_buffers,
+      dynamic_dims: dynamic_dims,
+      domain_guards: Enum.uniq(domain_guards ++ stage_guards),
       parallel_range_eligible?: parallel_range_eligible?
     }
+  end
+
+  defp collect_stage_guards(stages) do
+    Enum.flat_map(stages, fn
+      {:flash_attention, st} ->
+        if not SymDim.always_positive?(st.seq),
+          do: [{:gte, st.seq, 1, "FlashAttention sequence length must be >= 1"}],
+          else: []
+
+      {:softmax, st} ->
+        if not SymDim.always_positive?(st.cols),
+          do: [{:gte, st.cols, 1, "Softmax reduction axis must be >= 1"}],
+          else: []
+
+      {:rms_norm, st} ->
+        if not SymDim.always_positive?(st.cols),
+          do: [{:gte, st.cols, 1, "RMSNorm axis must be >= 1"}],
+          else: []
+
+      {:reduce, st} ->
+        in_dims = Tuple.to_list(st.input_shape)
+
+        red_size =
+          st.axes |> Enum.map(&Enum.at(in_dims, &1)) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        if not SymDim.static_int?(red_size) and not SymDim.always_positive?(red_size),
+          do: [{:gte, red_size, 1, "Reduction axis size must be >= 1"}],
+          else: []
+
+      _ ->
+        []
+    end)
   end
 
   defp extract_outputs(composite_expr) do
@@ -762,7 +839,7 @@ defmodule DarkFlameMaster.Graph do
             [cid] = node.args
             child = Map.fetch!(nodes, cid)
 
-            if child.op == :constant or child.shape == node.shape do
+            if child.op in [:constant, :sym_constant] or child.shape == node.shape do
               acc
             else
               MapSet.put(acc, cid)
@@ -837,7 +914,7 @@ defmodule DarkFlameMaster.Graph do
           else
             node = Map.fetch!(nodes, nid)
 
-            if node.op in [:constant, :iota, :eye] do
+            if node.op in [:constant, :sym_constant, :iota, :eye] do
               c
             else
               Map.update(c, nid, 1, &(&1 + 1))
@@ -1031,10 +1108,11 @@ defmodule DarkFlameMaster.Graph do
           [cid] = node.args
           child = Map.fetch!(nodes, cid)
 
-          child.op == :constant or Types.shape_size(child.shape) == 1 or
+          child.op in [:constant, :sym_constant] or
+            SymDim.static_eq?(Types.shape_size(child.shape), 1) or
             Types.shape_size(child.shape) == stage_size
 
-        :constant ->
+        op when op in [:constant, :sym_constant] ->
           true
 
         _ ->
@@ -1114,7 +1192,7 @@ defmodule DarkFlameMaster.Graph do
       {{:dot, dot_st}, dot_idx} ->
         dot_out = dot_st.out_node
 
-        if simple_float_gemm?(dot_st) and dot_st.size > 0 and
+        if simple_float_gemm?(dot_st) and not SymDim.static_eq?(dot_st.size, 0) and
              not MapSet.member?(output_ids, dot_out) and
              Map.get(consumer_counts, dot_out, 0) == 1 do
           Enum.find_value(indexed, fn
@@ -1197,7 +1275,7 @@ defmodule DarkFlameMaster.Graph do
                 true ->
                   ext = Map.fetch!(nodes, arg_id)
                   sz = Types.shape_size(ext.shape)
-                  sz == 1 or sz == m * n
+                  SymDim.static_eq?(sz, 1) or sz == SymDim.mul(m, n)
               end
             end)
         end
@@ -1206,10 +1284,10 @@ defmodule DarkFlameMaster.Graph do
 
   defp epilogue_broadcast_compatible?(child, axes, m, n, dot_out, scope_ids) do
     cond do
-      child.op == :constant -> true
+      child.op in [:constant, :sym_constant] -> true
       child.id == dot_out -> true
       MapSet.member?(scope_ids, child.id) -> child.shape == {m, n}
-      Types.shape_size(child.shape) == 1 -> true
+      SymDim.static_eq?(Types.shape_size(child.shape), 1) -> true
       child.shape == {m, n} -> true
       # 1D column bias {N} broadcast along axis 1, or {1, N} along [0, 1]
       child.shape == {n} and axes == [1] -> true
@@ -1341,9 +1419,15 @@ defmodule DarkFlameMaster.Graph do
         rank = tuple_size(red.input_shape)
         last_ax = rank - 1
         cols = elem(red.input_shape, last_ax)
-        rows = div(Types.shape_size(red.input_shape), max(cols, 1))
 
-        if red.axes == [last_ax] and cols >= 16 and rows >= 1 and
+        rows =
+          red.input_shape
+          |> Tuple.to_list()
+          |> List.delete_at(last_ax)
+          |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        if red.axes == [last_ax] and SymDim.static_gte?(cols, 16) and
+             not SymDim.static_eq?(rows, 0) and
              not MapSet.member?(output_ids, red.input) and
              not MapSet.member?(output_ids, red.out_node) and
              Map.get(consumers, red.input, 0) == 1 and
@@ -1570,10 +1654,17 @@ defmodule DarkFlameMaster.Graph do
         rank = tuple_size(rmax.input_shape)
         last_ax = rank - 1
         cols = elem(rmax.input_shape, last_ax)
-        rows = div(Types.shape_size(rmax.input_shape), max(cols, 1))
-        src_id = rmax.input
 
-        if rmax.axes == [last_ax] and cols >= 16 and rows >= 1 and
+        rows =
+          rmax.input_shape
+          |> Tuple.to_list()
+          |> List.delete_at(last_ax)
+          |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        src_id = rmax.input
+        cols_ok? = SymDim.static_gte?(cols, 16) or not SymDim.static_int?(cols)
+
+        if rmax.axes == [last_ax] and cols_ok? and not SymDim.static_eq?(rows, 0) and
              not MapSet.member?(output_ids, rmax.out_node) and
              Map.get(consumers, rmax.out_node, 0) == 1 do
           with {{:fused_elem, exp_st}, exp_idx} <-
@@ -1882,91 +1973,97 @@ defmodule DarkFlameMaster.Graph do
     embedded_by_node = Map.new(Enum.filter(inputs, &(&1.kind == :embedded)), &{&1.node_id, &1})
 
     Enum.find_value(indexed, fn
-      {{:softmax, %{out_shape: {h, s, s}, type: {:f, 32}} = sm}, sm_idx} when s >= 32 ->
-        with true <- not MapSet.member?(output_ids, sm.input),
-             true <- not MapSet.member?(output_ids, sm.out_node),
-             true <- Map.get(consumers, sm.input, 0) == 1,
-             true <- Map.get(consumers, sm.out_node, 0) == 1,
-             {{:dot, qk_dot}, qk_idx} <- find_stage_producing(indexed, sm.input),
-             true <- sdpa_qk_bmm?(qk_dot, h, s),
-             d = elem(qk_dot.lhs_shape, 2),
-             true <- d in [32, 64, 128],
-             {{:dot, pv_dot}, pv_idx} <- find_sole_consumer_stage(indexed, sm.out_node, sm_idx),
-             true <- sdpa_pv_bmm?(pv_dot, sm.out_node, h, s, d),
-             {:ok, mask_kind, mask_drop_idxs, mask_drop_temps} <-
-               classify_attention_mask(sm, s, indexed, embedded_by_node, output_ids, consumers) do
-          scale = sm.scale || 1.0
+      {{:softmax, %{out_shape: {h, s, s}, type: {:f, 32}} = sm}, sm_idx} ->
+        s_ok? = SymDim.static_gte?(s, 32) or not SymDim.static_int?(s)
 
-          # Check if standard [S, H, D] <-> [H, S, D] Q/K/V/Out transposes can be absorbed completely!
-          case try_absorb_shd_transposes(
-                 indexed,
-                 qk_dot,
-                 pv_dot,
-                 pv_idx,
-                 h,
-                 s,
-                 d,
-                 output_ids,
-                 consumers
-               ) do
-            {:ok, q_shd, k_shd, v_shd, out_node, out_shape, rep_idx, tr_drop_idxs, tr_drop_temps} ->
-              fused =
-                {:flash_attention,
-                 %{
-                   id: rep_idx,
-                   out_node: out_node,
-                   layout: :shd,
-                   q: q_shd,
-                   k: k_shd,
-                   v: v_shd,
-                   heads: h,
-                   seq: s,
-                   head_dim: d,
-                   scale: scale * 1.0,
-                   mask_kind: mask_kind,
-                   out_shape: out_shape,
-                   type: {:f, 32},
-                   size: h * s * d
-                 }}
+        if SymDim.static_int?(h) and s_ok? do
+          with true <- not MapSet.member?(output_ids, sm.input),
+               true <- not MapSet.member?(output_ids, sm.out_node),
+               true <- Map.get(consumers, sm.input, 0) == 1,
+               true <- Map.get(consumers, sm.out_node, 0) == 1,
+               {{:dot, qk_dot}, qk_idx} <- find_stage_producing(indexed, sm.input),
+               true <- sdpa_qk_bmm?(qk_dot, h, s),
+               d = elem(qk_dot.lhs_shape, 2),
+               true <- d in [32, 64, 128],
+               {{:dot, pv_dot}, pv_idx} <- find_sole_consumer_stage(indexed, sm.out_node, sm_idx),
+               true <- sdpa_pv_bmm?(pv_dot, sm.out_node, h, s, d),
+               {:ok, mask_kind, mask_drop_idxs, mask_drop_temps} <-
+                 classify_attention_mask(sm, s, indexed, embedded_by_node, output_ids, consumers) do
+            scale = sm.scale || 1.0
+            fa_size = SymDim.mul(SymDim.mul(h, s), d)
 
-              %{
-                indices: mask_drop_idxs ++ tr_drop_idxs ++ [qk_idx, sm_idx, pv_idx],
-                replace_idx: rep_idx,
-                stage: fused,
-                drop_temps:
-                  mask_drop_temps ++
-                    tr_drop_temps ++ [qk_dot.out_node, sm.out_node, pv_dot.out_node]
-              }
+            # Check if standard [S, H, D] <-> [H, S, D] Q/K/V/Out transposes can be absorbed completely!
+            case try_absorb_shd_transposes(
+                   indexed,
+                   qk_dot,
+                   pv_dot,
+                   pv_idx,
+                   h,
+                   s,
+                   d,
+                   output_ids,
+                   consumers
+                 ) do
+              {:ok, q_shd, k_shd, v_shd, out_node, out_shape, rep_idx, tr_drop_idxs,
+               tr_drop_temps} ->
+                fused =
+                  {:flash_attention,
+                   %{
+                     id: rep_idx,
+                     out_node: out_node,
+                     layout: :shd,
+                     q: q_shd,
+                     k: k_shd,
+                     v: v_shd,
+                     heads: h,
+                     seq: s,
+                     head_dim: d,
+                     scale: scale * 1.0,
+                     mask_kind: mask_kind,
+                     out_shape: out_shape,
+                     type: {:f, 32},
+                     size: fa_size
+                   }}
 
-            :none ->
-              fused =
-                {:flash_attention,
-                 %{
-                   id: pv_idx,
-                   out_node: pv_dot.out_node,
-                   layout: :hsd,
-                   q: qk_dot.lhs,
-                   k: qk_dot.rhs,
-                   v: pv_dot.rhs,
-                   heads: h,
-                   seq: s,
-                   head_dim: d,
-                   scale: scale * 1.0,
-                   mask_kind: mask_kind,
-                   out_shape: pv_dot.out_shape,
-                   type: {:f, 32},
-                   size: h * s * d
-                 }}
+                %{
+                  indices: mask_drop_idxs ++ tr_drop_idxs ++ [qk_idx, sm_idx, pv_idx],
+                  replace_idx: rep_idx,
+                  stage: fused,
+                  drop_temps:
+                    mask_drop_temps ++
+                      tr_drop_temps ++ [qk_dot.out_node, sm.out_node, pv_dot.out_node]
+                }
 
-              %{
-                indices: mask_drop_idxs ++ [qk_idx, sm_idx],
-                replace_idx: pv_idx,
-                stage: fused,
-                drop_temps: mask_drop_temps ++ [qk_dot.out_node, sm.out_node]
-              }
+              :none ->
+                fused =
+                  {:flash_attention,
+                   %{
+                     id: pv_idx,
+                     out_node: pv_dot.out_node,
+                     layout: :hsd,
+                     q: qk_dot.lhs,
+                     k: qk_dot.rhs,
+                     v: pv_dot.rhs,
+                     heads: h,
+                     seq: s,
+                     head_dim: d,
+                     scale: scale * 1.0,
+                     mask_kind: mask_kind,
+                     out_shape: pv_dot.out_shape,
+                     type: {:f, 32},
+                     size: fa_size
+                   }}
+
+                %{
+                  indices: mask_drop_idxs ++ [qk_idx, sm_idx],
+                  replace_idx: pv_idx,
+                  stage: fused,
+                  drop_temps: mask_drop_temps ++ [qk_dot.out_node, sm.out_node]
+                }
+            end
+          else
+            _ -> nil
           end
-        else
-          _ -> nil
         end
 
       _ ->
@@ -2009,7 +2106,7 @@ defmodule DarkFlameMaster.Graph do
       Map.has_key?(embedded, mask_id) ->
         inp = Map.fetch!(embedded, mask_id)
 
-        if inp.type == {:u, 8} and causal_mask_binary?(inp.binary, s) do
+        if inp.type == {:u, 8} and SymDim.static_int?(s) and causal_mask_binary?(inp.binary, s) do
           {:ok, :causal, [], []}
         else
           :error
@@ -2084,7 +2181,7 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp causal_mask_binary?(bin, s) when byte_size(bin) == s * s do
+  defp causal_mask_binary?(bin, s) when is_integer(s) and byte_size(bin) == s * s do
     Enum.all?(0..(s - 1), fn r ->
       row_off = r * s
       ones = r + 1

@@ -65,26 +65,19 @@ defmodule DarkFlameMaster.Types do
     :ok
   end
 
-  @spec shape_size(tuple()) :: non_neg_integer()
+  @spec shape_size(tuple()) :: DarkFlameMaster.SymDim.t()
   def shape_size(shape) when is_tuple(shape) do
-    shape
-    |> Tuple.to_list()
-    |> Enum.reduce(1, &*/2)
+    DarkFlameMaster.SymDim.shape_size(shape)
   end
 
-  @spec byte_size(tuple(), nx_type()) :: non_neg_integer()
-  def byte_size(shape, type), do: shape_size(shape) * byte_width(type)
+  @spec byte_size(tuple(), nx_type()) :: DarkFlameMaster.SymDim.t()
+  def byte_size(shape, type) when is_tuple(shape) do
+    DarkFlameMaster.SymDim.byte_size(shape, type)
+  end
 
-  @spec row_major_strides(tuple()) :: [non_neg_integer()]
+  @spec row_major_strides(tuple()) :: [DarkFlameMaster.SymDim.t()]
   def row_major_strides(shape) when is_tuple(shape) do
-    dims = Tuple.to_list(shape)
-
-    dims
-    |> Enum.reverse()
-    |> Enum.reduce({1, []}, fn dim, {stride, acc} ->
-      {stride * max(dim, 1), [stride | acc]}
-    end)
-    |> elem(1)
+    DarkFlameMaster.SymDim.row_major_strides(shape)
   end
 
   @spec format_literal(number() | atom(), nx_type()) :: String.t()

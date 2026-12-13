@@ -25,7 +25,18 @@ defmodule DarkFlameMaster do
 
   import Nx.Defn, only: [deftransform: 2]
 
-  alias DarkFlameMaster.{Codegen, Compiler, CustomKernel, GPU, Graph, Kernel, Toolchain, Types}
+  alias DarkFlameMaster.{
+    Codegen,
+    Compiler,
+    CustomKernel,
+    Dynamic,
+    DynamicTemplate,
+    GPU,
+    Graph,
+    Kernel,
+    Toolchain,
+    Types
+  }
 
   ## Nx.Defn.Compiler delegation so `compiler: DarkFlameMaster` works directly
 
@@ -44,25 +55,61 @@ defmodule DarkFlameMaster do
   ## Public Inspection & Direct Mojo AOT APIs
 
   @doc """
-  Traces `fun` with `args` (tensors or `Nx.template/2`) and returns the generated Mojo 1.2 source
-  code without compiling it.
+  Creates a dynamic tensor template for semi-dynamic compilation via `DarkFlameMaster.compile/3`.
+
+  ## Examples
+
+      x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, 2048}, :f32)
+      compiled = DarkFlameMaster.compile(&MyModel.forward/2, [x_tmpl, weights], target: :gpu)
+      out_17 = compiled.(x_17, weights)
+      out_512 = compiled.(x_512, weights)
+  """
+  @spec dyn(tuple(), term(), keyword()) :: DynamicTemplate.t()
+  def dyn(shape, type, opts \\ []) do
+    DynamicTemplate.new(shape, type, opts)
+  end
+
+  @doc """
+  Compiles `fun` once for the static and dynamic shapes described in `template_args` and returns
+  a direct-NIF closure of matching arity that executes arbitrary runtime dynamic dimensions
+  without `Nx.Defn` re-tracing or Mojo recompilation.
+
+  Options:
+    * `:target` - `:cpu` (default) or `:gpu`
+    * `:sync` - whether GPU invocations synchronize before returning (default `true`)
+    * `:output_backend` - `:auto` (default), `DarkFlameMaster.Backend`, or `Nx.BinaryBackend`
+    * `:threads` - CPU worker thread count for parallel range kernels (default `0`, auto)
+  """
+  @spec compile(function(), list(), keyword()) :: function()
+  def compile(fun, template_args, opts \\ []) when is_function(fun) and is_list(template_args) do
+    Dynamic.compile(fun, template_args, opts)
+  end
+
+  @doc """
+  Traces `fun` with `args` (tensors, `Nx.template/2`, or `DarkFlameMaster.dyn/2`) and returns
+  the generated Mojo 1.2 source code without compiling it.
 
   Options:
     * `:target` - `:cpu` (default) or `:gpu`
   """
   @spec to_mojo(function(), list(), keyword()) :: String.t()
   def to_mojo(fun, args, opts \\ []) when is_function(fun) and is_list(args) do
-    expr = Nx.Defn.debug_expr_apply(fun, args)
-    expr |> Graph.from_expr(opts) |> Codegen.generate()
+    fun |> to_graph(args, opts) |> Codegen.generate()
   end
 
   @doc """
-  Traces `fun` with `args` and returns the lowered fused `%DarkFlameMaster.Graph{}` IR.
+  Traces `fun` with `args` (tensors, `Nx.template/2`, or `DarkFlameMaster.dyn/2`) and returns
+  the lowered fused `%DarkFlameMaster.Graph{}` IR.
   """
   @spec to_graph(function(), list(), keyword()) :: Graph.t()
   def to_graph(fun, args, opts \\ []) when is_function(fun) and is_list(args) do
-    expr = Nx.Defn.debug_expr_apply(fun, args)
-    Graph.from_expr(expr, opts)
+    if Dynamic.has_dynamic_templates?(args) do
+      {graph, _schema} = Dynamic.build_graph(fun, args, opts)
+      graph
+    else
+      expr = Nx.Defn.debug_expr_apply(fun, args)
+      Graph.from_expr(expr, opts)
+    end
   end
 
   @doc """

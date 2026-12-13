@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.Backend do
   @moduledoc """
-  Device-resident GPU `Nx.Backend` backed by persistent Mojo `DeviceBuffer` resources managed
-  by the BEAM garbage collector.
+  Device-resident GPU `Nx.Backend` backed by persistent refcounted Mojo `DeviceBuffer`
+  NIF resources.
 
   Tensors allocated on `DarkFlameMaster.Backend` stay resident in GPU memory across compiled
   `DarkFlameMaster` `Nx.defn` invocations with zero host-to-device or device-to-host copies.
@@ -10,6 +10,7 @@ defmodule DarkFlameMaster.Backend do
   @behaviour Nx.Backend
 
   alias DarkFlameMaster.{CustomKernel, GPU, Types}
+  alias DarkFlameMaster.GPU.OutOfMemoryError
   alias Nx.Tensor, as: T
 
   @enforce_keys [:ref]
@@ -27,8 +28,14 @@ defmodule DarkFlameMaster.Backend do
     Types.validate_target_type!(type, :gpu)
 
     case GPU.from_binary(binary) do
-      {:ok, ref} -> %{out | data: %__MODULE__{ref: ref, device: :gpu}}
-      {:error, reason} -> raise RuntimeError, "GPU upload failed: #{inspect(reason)}"
+      {:ok, ref} ->
+        %{out | data: %__MODULE__{ref: ref, device: :gpu}}
+
+      {:error, %OutOfMemoryError{} = err} ->
+        raise err
+
+      {:error, reason} ->
+        raise RuntimeError, "GPU upload failed: #{inspect(reason)}"
     end
   end
 
@@ -39,6 +46,9 @@ defmodule DarkFlameMaster.Backend do
     case GPU.to_binary(ref) do
       {:ok, bin} ->
         if byte_limit < byte_size(bin), do: binary_part(bin, 0, byte_limit), else: bin
+
+      {:error, :buffer_deallocated} ->
+        raise ArgumentError, "cannot read from a deallocated DarkFlameMaster.Backend tensor"
 
       {:error, reason} ->
         raise RuntimeError, "GPU download failed: #{inspect(reason)}"
@@ -64,13 +74,14 @@ defmodule DarkFlameMaster.Backend do
   end
 
   def backend_transfer(%T{} = tensor, backend, backend_options) do
-    backend_copy(tensor, backend, backend_options)
+    transferred = backend_copy(tensor, backend, backend_options)
+    backend_deallocate(tensor)
+    transferred
   end
 
   @impl true
-  def backend_deallocate(%T{}) do
-    # Memory is deterministically reclaimed by the NIF resource destructor when GC collects the ref.
-    :ok
+  def backend_deallocate(%T{data: %__MODULE__{ref: ref}}) do
+    GPU.deallocate(ref)
   end
 
   @impl true
@@ -187,8 +198,14 @@ defmodule DarkFlameMaster.Backend do
 
   defp full_binary(%T{data: %__MODULE__{ref: ref}}) do
     case GPU.to_binary(ref) do
-      {:ok, bin} -> bin
-      {:error, reason} -> raise RuntimeError, "GPU download failed: #{inspect(reason)}"
+      {:ok, bin} ->
+        bin
+
+      {:error, :buffer_deallocated} ->
+        raise ArgumentError, "cannot read from a deallocated DarkFlameMaster.Backend tensor"
+
+      {:error, reason} ->
+        raise RuntimeError, "GPU download failed: #{inspect(reason)}"
     end
   end
 

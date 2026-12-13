@@ -4,7 +4,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
   multi-core range partitioning (`dfm_entry_range`).
   """
 
-  alias DarkFlameMaster.{Graph, Types}
+  alias DarkFlameMaster.{Graph, SymDim, Types}
   alias DarkFlameMaster.Codegen.Ops
 
   @spec generate(Graph.t()) :: String.t()
@@ -16,11 +16,29 @@ defmodule DarkFlameMaster.Codegen.CPU do
     uses_bmm? = uses_linalg_bmm?(graph)
     uses_tile_tensor? = uses_matmul? or uses_bmm?
 
+    body_code =
+      if graph.parallel_range_eligible? do
+        emit_parallel_range_body(graph)
+      else
+        emit_multistage_body(graph)
+      end
+
+    uses_coord? = uses_fused_matmul? or String.contains?(body_code, "Coord(")
+    uses_idx? = String.contains?(body_code, "Idx[")
+
     layout_import =
       cond do
-        uses_fused_matmul? -> "from layout import TileTensor, row_major, Coord"
-        uses_tile_tensor? -> "from layout import TileTensor, row_major"
-        true -> nil
+        uses_tile_tensor? and uses_coord? and uses_idx? ->
+          "from layout import TileTensor, row_major, Coord, Idx"
+
+        uses_tile_tensor? and uses_coord? ->
+          "from layout import TileTensor, row_major, Coord"
+
+        uses_tile_tensor? ->
+          "from layout import TileTensor, row_major"
+
+        true ->
+          nil
       end
 
     custom_imports =
@@ -30,10 +48,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
         _ -> []
       end)
 
+    needs_cpu_ctx? = needs_cpu_ctx?(graph)
+
     imports =
       Ops.merge_mojo_imports(
         [
           "from std.ffi import c_int",
+          if(needs_cpu_ctx?, do: "from max.gpu.host import DeviceContext"),
           if(needs_vectorize?, do: "from std.sys.info import simd_width_of"),
           if(needs_vectorize?, do: "from std.algorithm import vectorize"),
           layout_import,
@@ -43,11 +64,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
         ] ++ custom_imports
       )
 
-    if graph.parallel_range_eligible? do
-      emit_parallel_range_module(graph, imports)
-    else
-      emit_multistage_module(graph, imports)
-    end
+    imports <> "\n\n" <> body_code
   end
 
   defp needs_vectorize?(graph) do
@@ -62,6 +79,15 @@ defmodule DarkFlameMaster.Codegen.CPU do
       _ ->
         false
     end)
+  end
+
+  @doc """
+  Returns true when the compiled CPU module requires a persistent `DeviceContext(api="cpu")`
+  handle (used by `linalg.matmul` and `linalg.bmm.batched_matmul`).
+  """
+  @spec needs_cpu_ctx?(Graph.t()) :: boolean()
+  def needs_cpu_ctx?(%Graph{} = graph) do
+    uses_linalg_matmul?(graph) or uses_linalg_bmm?(graph)
   end
 
   defp uses_linalg_matmul?(graph) do
@@ -88,7 +114,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   ## Single-stage parallel range fast path (multi-core pthread fan-out + per-core SIMD)
 
-  defp emit_parallel_range_module(graph, imports) do
+  defp emit_parallel_range_body(graph) do
     [{:fused_elem, st}] = graph.stages
     [out] = graph.outputs
     out_scalar = Types.mojo_scalar(st.type)
@@ -111,16 +137,43 @@ defmodule DarkFlameMaster.Codegen.CPU do
         emit_fused_scalar_range(st, graph.nodes, "start_idx", "end_idx")
       end
 
-    """
-    #{imports}
+    range_dim_header =
+      case Ops.used_dim_indices(body) do
+        [] ->
+          "    _ = dims_ptr\n    _ = num_dims"
 
+        idxs ->
+          (["    _ = num_dims"] ++
+             Enum.map(idxs, fn i -> "    var _dim_#{i} = dims_ptr[unsafe_offset=#{i}]" end))
+          |> Enum.join("\n")
+      end
+
+    size_expr = SymDim.to_mojo_int(st.size)
+
+    entry_dim_header =
+      case Ops.used_dim_indices(size_expr) do
+        [] ->
+          ""
+
+        idxs ->
+          Enum.map_join(idxs, "\n", fn i ->
+            "    var _dim_#{i} = dims_ptr[unsafe_offset=#{i}]"
+          end) <> "\n"
+      end
+
+    """
     @export("dfm_entry_range")
     def dfm_entry_range(
         inputs: Pointer[UInt64, MutAnyOrigin],
         outputs: Pointer[UInt64, MutAnyOrigin],
         start_idx: Int64,
         end_idx: Int64,
+        cpu_ctx_addr: UInt64,
+        dims_ptr: Pointer[Int64, MutAnyOrigin],
+        num_dims: Int64,
     ) abi("C") -> c_int:
+        _ = cpu_ctx_addr
+    #{range_dim_header}
     #{input_bindings}
     #{out_binding}
         var s = Int(start_idx)
@@ -132,14 +185,17 @@ defmodule DarkFlameMaster.Codegen.CPU do
     def dfm_entry(
         inputs: Pointer[UInt64, MutAnyOrigin],
         outputs: Pointer[UInt64, MutAnyOrigin],
+        cpu_ctx_addr: UInt64,
+        dims_ptr: Pointer[Int64, MutAnyOrigin],
+        num_dims: Int64,
     ) abi("C") -> c_int:
-        return dfm_entry_range(inputs, outputs, Int64(0), Int64(#{st.size}))
+    #{entry_dim_header}    return dfm_entry_range(inputs, outputs, Int64(0), Int64(#{size_expr}), cpu_ctx_addr, dims_ptr, num_dims)
     """
   end
 
   ## General multi-stage CPU module
 
-  defp emit_multistage_module(graph, imports) do
+  defp emit_multistage_body(graph) do
     buf_map = build_buffer_map(graph)
 
     input_bindings =
@@ -169,7 +225,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       Enum.map_join(graph.temp_buffers, "\n", fn tmp ->
         sc = Types.mojo_scalar(tmp.type)
         fill = Types.format_literal(0, tmp.type)
-        cnt = max(tmp.size, 1)
+        cnt = SymDim.to_mojo_int(SymDim.max_one(tmp.size))
 
         """
             var _tmp_list_#{tmp.node_id} = List[#{sc}](length=#{cnt}, fill=#{fill})
@@ -194,7 +250,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
         if is_input? or earlier_same? do
           [
             """
-                for _i in range(#{out.size}):
+                for _i in range(#{SymDim.to_mojo_int(out.size)}):
                     out_#{out.slot}[unsafe_offset=_i] = b_#{out.node_id}[unsafe_offset=_i]
             """
             |> String.trim_trailing()
@@ -211,7 +267,14 @@ defmodule DarkFlameMaster.Codegen.CPU do
         "    _ = _tmp_list_#{tmp.node_id}^"
       end)
 
-    sections =
+    cpu_ctx_binding =
+      if needs_cpu_ctx?(graph) do
+        "    var _cpu_ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(cpu_ctx_addr))"
+      else
+        "    _ = cpu_ctx_addr"
+      end
+
+    body_sections =
       [
         input_bindings,
         output_bindings,
@@ -222,6 +285,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
         temp_keepalives
       ]
       |> Enum.reject(&(&1 == ""))
+
+    dim_header =
+      case body_sections |> Enum.join("\n") |> Ops.used_dim_indices() do
+        [] ->
+          ["    _ = dims_ptr", "    _ = num_dims"]
+
+        idxs ->
+          ["    _ = num_dims"] ++
+            Enum.map(idxs, fn i -> "    var _dim_#{i} = dims_ptr[unsafe_offset=#{i}]" end)
+      end
+
+    sections =
+      ([cpu_ctx_binding] ++ dim_header ++ body_sections)
       |> Enum.join("\n")
 
     custom_defs =
@@ -237,11 +313,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end)
       |> Enum.join("\n\n")
 
-    header =
-      [imports, custom_defs]
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n\n")
-
     uses_raising? =
       uses_linalg_matmul?(graph) or uses_linalg_bmm?(graph) or
         Enum.any?(graph.stages, fn
@@ -249,39 +320,46 @@ defmodule DarkFlameMaster.Codegen.CPU do
           _ -> false
         end)
 
-    if uses_raising? do
-      indented =
-        sections
-        |> String.split("\n")
-        |> Enum.map_join("\n", &("    " <> &1))
+    entry_fn =
+      if uses_raising? do
+        indented =
+          sections
+          |> String.split("\n")
+          |> Enum.map_join("\n", &("    " <> &1))
 
-      """
-      #{header}
+        """
+        @export("dfm_entry")
+        def dfm_entry(
+            inputs: Pointer[UInt64, MutAnyOrigin],
+            outputs: Pointer[UInt64, MutAnyOrigin],
+            cpu_ctx_addr: UInt64,
+            dims_ptr: Pointer[Int64, MutAnyOrigin],
+            num_dims: Int64,
+        ) abi("C") -> c_int:
+            try:
+        #{indented}
+                return 0
+            except:
+                return -1
+        """
+      else
+        """
+        @export("dfm_entry")
+        def dfm_entry(
+            inputs: Pointer[UInt64, MutAnyOrigin],
+            outputs: Pointer[UInt64, MutAnyOrigin],
+            cpu_ctx_addr: UInt64,
+            dims_ptr: Pointer[Int64, MutAnyOrigin],
+            num_dims: Int64,
+        ) abi("C") -> c_int:
+        #{sections}
+            return 0
+        """
+      end
 
-      @export("dfm_entry")
-      def dfm_entry(
-          inputs: Pointer[UInt64, MutAnyOrigin],
-          outputs: Pointer[UInt64, MutAnyOrigin],
-      ) abi("C") -> c_int:
-          try:
-      #{indented}
-              return 0
-          except:
-              return -1
-      """
-    else
-      """
-      #{header}
-
-      @export("dfm_entry")
-      def dfm_entry(
-          inputs: Pointer[UInt64, MutAnyOrigin],
-          outputs: Pointer[UInt64, MutAnyOrigin],
-      ) abi("C") -> c_int:
-      #{sections}
-          return 0
-      """
-    end
+    [custom_defs, entry_fn]
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n\n")
   end
 
   defp build_buffer_map(graph) do
@@ -298,10 +376,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
   defp emit_stage({:fused_elem, st}, all_nodes, _buf_map) do
     out_dtype = Types.mojo_dtype(st.type)
 
-    if st.size == 0 do
+    if SymDim.static_eq?(st.size, 0) do
       "    # stage #{st.id}: empty fused elementwise"
     else
-      header = "    # stage #{st.id}: fused elementwise (size=#{st.size}, simd=#{st.simd?})"
+      header = "    # stage #{st.id}: fused elementwise (simd=#{st.simd?})"
 
       body =
         if st.simd? do
@@ -350,9 +428,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_stage({:custom_kernel, st}, _all_nodes, _buf_map) do
     kname = "_dfm_custom_cpu_#{st.id}_#{st.spec.cpu_symbol}"
-    ptr_args = Enum.map_join(st.inputs ++ st.outputs, ", ", &"b_#{&1}")
+    dyn_args = Enum.map(st.spec.dynamic_args, &SymDim.to_mojo_i64/1)
+    call_args = Enum.join(Enum.map(st.inputs ++ st.outputs, &"b_#{&1}") ++ dyn_args, ", ")
     label = st.spec.name || st.spec.cpu_symbol
-    "    # stage #{st.id}: custom Mojo CPU kernel (#{label})\n    #{kname}(#{ptr_args})"
+    "    # stage #{st.id}: custom Mojo CPU kernel (#{label})\n    #{kname}(#{call_args})"
   end
 
   ## Fused Elementwise (SIMD & Scalar)
@@ -385,13 +464,15 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_fused_simd_fixed(st, all_nodes, out_dtype) do
     {stmts, out_var} = emit_fused_body_stmts(st, all_nodes, "width", "idx", "        ")
+    size_e = SymDim.to_mojo_int(st.size)
 
     """
         comptime nelts_#{st.id} = simd_width_of[#{out_dtype}]()
         def _stage_#{st.id}[width: Int](idx: Int) {imm}:
     #{stmts}
             b_#{st.out_node}.unsafe_store[width=width](idx, #{out_var})
-        vectorize[nelts_#{st.id}](#{st.size}, _stage_#{st.id})
+        if #{size_e} > 0:
+            vectorize[nelts_#{st.id}](#{size_e}, _stage_#{st.id})
     """
     |> String.trim_trailing()
   end
@@ -400,7 +481,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     {stmts, out_var} = emit_fused_body_stmts(st, all_nodes, nil, "idx", "        ")
 
     """
-        for idx in range(#{st.size}):
+        for idx in range(#{SymDim.to_mojo_int(st.size)}):
     #{stmts}
             b_#{st.out_node}[unsafe_offset=idx] = #{out_var}
     """
@@ -427,7 +508,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
         expr =
           cond do
-            Types.shape_size(node.shape) == 1 and st.size > 1 ->
+            SymDim.static_eq?(Types.shape_size(node.shape), 1) ->
               v = "b_#{eid}[unsafe_offset=0]"
               if width, do: "SIMD[#{Types.mojo_dtype(node.type)}, #{width}](#{v})", else: v
 
@@ -465,7 +546,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     kept_strides = Types.row_major_strides(List.to_tuple(kept_dims))
     red_dims = Enum.map(red_axes, &Enum.at(in_dims, &1))
     red_strides = Types.row_major_strides(List.to_tuple(red_dims))
-    red_size = Enum.reduce(red_dims, 1, &*/2)
+    red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
 
     out_dtype = Types.mojo_dtype(st.type)
 
@@ -478,19 +559,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     header = "    # stage #{st.id}: reduce #{st.op} axes=#{inspect(red_axes)}"
 
-    if red_size == 0 do
+    if SymDim.static_eq?(red_size, 0) do
       init = reduce_identity(st.op, st.type)
 
       """
       #{header}
-          for _o in range(#{st.size}):
+          for _o in range(#{SymDim.to_mojo_int(st.size)}):
               b_#{st.out_node}[unsafe_offset=_o] = #{init}
       """
       |> String.trim_trailing()
     else
       {base_expr, elem_idx_expr} =
         if contiguous_suffix? do
-          {"_o * #{red_size}", "_base + _r"}
+          {"_o * #{SymDim.to_mojo_int(red_size)}", "_base + _r"}
         else
           base_terms =
             kept_axes
@@ -498,7 +579,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
             |> Enum.map(fn {ax, k_pos} ->
               c = Ops.coord_expr("_o", k_pos, kept_dims, kept_strides)
               s = Enum.at(in_strides, ax)
-              if s == 1, do: c, else: "(#{c}) * #{s}"
+              if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
             end)
 
           base = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
@@ -509,7 +590,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
             |> Enum.map(fn {ax, r_pos} ->
               c = Ops.coord_expr("_r", r_pos, red_dims, red_strides)
               s = Enum.at(in_strides, ax)
-              if s == 1, do: c, else: "(#{c}) * #{s}"
+              if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
             end)
 
           red_off = if red_terms == [], do: "0", else: Enum.join(red_terms, " + ")
@@ -522,10 +603,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
       """
       #{header}
-          for _o in range(#{st.size}):
+          for _o in range(#{SymDim.to_mojo_int(st.size)}):
               var _base = #{base_expr}
               var _acc = #{first_val}
-              for _r in range(1, #{red_size}):
+              for _r in range(1, #{SymDim.to_mojo_int(red_size)}):
                   #{update}
               b_#{st.out_node}[unsafe_offset=_o] = _acc
       """
@@ -535,8 +616,33 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp reduce_identity(:sum, type), do: Types.format_literal(0, type)
   defp reduce_identity(:product, type), do: Types.format_literal(1, type)
-  defp reduce_identity(:reduce_max, type), do: Types.format_literal(0, type)
-  defp reduce_identity(:reduce_min, type), do: Types.format_literal(0, type)
+
+  defp reduce_identity(:reduce_max, {:f, bits}) do
+    sc = Types.mojo_scalar({:f, bits})
+    "#{sc}(-1.0e38)"
+  end
+
+  defp reduce_identity(:reduce_max, {:bf, 16}), do: "BFloat16(-3.0e38)"
+  defp reduce_identity(:reduce_max, {:u, bits}), do: Types.format_literal(0, {:u, bits})
+  defp reduce_identity(:reduce_max, {:s, 8}), do: "Int8(-128)"
+  defp reduce_identity(:reduce_max, {:s, 16}), do: "Int16(-32768)"
+  defp reduce_identity(:reduce_max, {:s, 32}), do: "Int32(-2147483648)"
+  defp reduce_identity(:reduce_max, {:s, 64}), do: "Int64(-9223372036854775807)"
+
+  defp reduce_identity(:reduce_min, {:f, bits}) do
+    sc = Types.mojo_scalar({:f, bits})
+    "#{sc}(1.0e38)"
+  end
+
+  defp reduce_identity(:reduce_min, {:bf, 16}), do: "BFloat16(3.0e38)"
+  defp reduce_identity(:reduce_min, {:u, 8}), do: "UInt8(255)"
+  defp reduce_identity(:reduce_min, {:u, 16}), do: "UInt16(65535)"
+  defp reduce_identity(:reduce_min, {:u, 32}), do: "UInt32(4294967295)"
+  defp reduce_identity(:reduce_min, {:u, 64}), do: "UInt64(18446744073709551615)"
+  defp reduce_identity(:reduce_min, {:s, 8}), do: "Int8(127)"
+  defp reduce_identity(:reduce_min, {:s, 16}), do: "Int16(32767)"
+  defp reduce_identity(:reduce_min, {:s, 32}), do: "Int32(2147483647)"
+  defp reduce_identity(:reduce_min, {:s, 64}), do: "Int64(9223372036854775807)"
 
   defp reduce_update(:sum, acc, v), do: "#{acc} += #{v}"
   defp reduce_update(:product, acc, v), do: "#{acc} *= #{v}"
@@ -551,7 +657,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       st.lhs_type == st.type and st.rhs_type == st.type
   end
 
-  defp simple_float_gemm?(st), do: simple_gemm?(st) and st.type == {:f, 32}
+  defp simple_float_gemm?(st), do: simple_gemm?(st) and st.type in [{:f, 32}, {:f, 64}]
 
   defp batched_gemm?(st) do
     r1 = tuple_size(st.lhs_shape)
@@ -565,20 +671,45 @@ defmodule DarkFlameMaster.Codegen.CPU do
       st.lhs_type == st.type and st.rhs_type == st.type
   end
 
-  defp batched_float_gemm?(st), do: batched_gemm?(st) and st.type == {:f, 32}
+  defp batched_float_gemm?(st), do: batched_gemm?(st) and st.type in [{:f, 32}, {:f, 64}]
+
+  defp guard_cpu_block(block, exprs) do
+    needed =
+      exprs
+      |> Enum.reject(&SymDim.always_positive?/1)
+      |> Enum.uniq()
+
+    case needed do
+      [] ->
+        block
+
+      list ->
+        cond_str = Enum.map_join(list, " and ", fn e -> "#{SymDim.to_mojo_int(e)} > 0" end)
+
+        indented =
+          block
+          |> String.split("\n")
+          |> Enum.map_join("\n", &("    " <> &1))
+
+        "    if #{cond_str}:\n#{indented}"
+    end
+  end
 
   defp emit_linalg_gemm_2d(st) do
     {m, k} = st.lhs_shape
     {_k, n} = st.rhs_shape
 
-    """
-        # stage #{st.id}: MAX linalg.matmul CPU (#{m}x#{k}) @ (#{k}x#{n})
-        var _ta_#{st.id} = TileTensor(b_#{st.lhs}, row_major[#{m}, #{k}]())
-        var _tb_#{st.id} = TileTensor(b_#{st.rhs}, row_major[#{k}, #{n}]())
-        var _tc_#{st.id} = TileTensor(b_#{st.out_node}, row_major[#{m}, #{n}]())
-        matmul[target="cpu"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id})
-    """
-    |> String.trim_trailing()
+    block =
+      """
+          var _ta_#{st.id} = TileTensor(b_#{st.lhs}, #{SymDim.to_mojo_row_major([m, k])})
+          var _tb_#{st.id} = TileTensor(b_#{st.rhs}, #{SymDim.to_mojo_row_major([k, n])})
+          var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+          matmul[target="cpu"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])
+      """
+      |> String.trim_trailing()
+      |> guard_cpu_block([m, k, n])
+
+    "    # stage #{st.id}: MAX linalg.matmul CPU\n" <> block
   end
 
   defp emit_linalg_gemm_2d_fused(st, all_nodes) do
@@ -589,17 +720,17 @@ defmodule DarkFlameMaster.Codegen.CPU do
     ptr_fn = fn id -> "b_#{id}" end
     {_captured_ids, ep_fn_code} = Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "    ")
 
-    header =
-      "    # stage #{st.id}: MAX linalg.matmul + fused epilogue CPU (#{m}x#{k}) @ (#{k}x#{n})"
+    header = "    # stage #{st.id}: MAX linalg.matmul + fused epilogue CPU"
 
     call_block =
       """
-          var _ta_#{st.id} = TileTensor(b_#{dot.lhs}, row_major[#{m}, #{k}]())
-          var _tb_#{st.id} = TileTensor(b_#{dot.rhs}, row_major[#{k}, #{n}]())
-          var _tc_#{st.id} = TileTensor(b_#{st.out_node}, row_major[#{m}, #{n}]())
-          matmul[target="cpu", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id})
+          var _ta_#{st.id} = TileTensor(b_#{dot.lhs}, #{SymDim.to_mojo_row_major([m, k])})
+          var _tb_#{st.id} = TileTensor(b_#{dot.rhs}, #{SymDim.to_mojo_row_major([k, n])})
+          var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+          matmul[target="cpu", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])
       """
       |> String.trim_trailing()
+      |> guard_cpu_block([m, k, n])
 
     Enum.join([header, ep_fn_code, call_block], "\n")
   end
@@ -608,19 +739,22 @@ defmodule DarkFlameMaster.Codegen.CPU do
     dims1 = Tuple.to_list(st.lhs_shape)
     dims2 = Tuple.to_list(st.rhs_shape)
     nb = length(st.b1)
-    batch_total = dims1 |> Enum.take(nb) |> Enum.reduce(1, &*/2)
+    batch_total = dims1 |> Enum.take(nb) |> Enum.reduce(1, &SymDim.mul(&2, &1))
     m = Enum.at(dims1, nb)
     k = Enum.at(dims1, nb + 1)
     n = Enum.at(dims2, nb + 1)
 
-    """
-        # stage #{st.id}: MAX linalg.bmm CPU (#{batch_total} x #{m}x#{k} @ #{k}x#{n})
-        var _ta_#{st.id} = TileTensor(b_#{st.lhs}, row_major[#{batch_total}, #{m}, #{k}]())
-        var _tb_#{st.id} = TileTensor(b_#{st.rhs}, row_major[#{batch_total}, #{k}, #{n}]())
-        var _tc_#{st.id} = TileTensor(b_#{st.out_node}, row_major[#{batch_total}, #{m}, #{n}]())
-        batched_matmul[target="cpu"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id})
-    """
-    |> String.trim_trailing()
+    block =
+      """
+          var _ta_#{st.id} = TileTensor(b_#{st.lhs}, #{SymDim.to_mojo_row_major([batch_total, m, k])})
+          var _tb_#{st.id} = TileTensor(b_#{st.rhs}, #{SymDim.to_mojo_row_major([batch_total, k, n])})
+          var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([batch_total, m, n])})
+          batched_matmul[target="cpu"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])
+      """
+      |> String.trim_trailing()
+      |> guard_cpu_block([batch_total, m, k, n])
+
+    "    # stage #{st.id}: MAX linalg.bmm CPU\n" <> block
   end
 
   defp emit_gemm_2d(st) do
@@ -628,23 +762,28 @@ defmodule DarkFlameMaster.Codegen.CPU do
     {_k, n} = st.rhs_shape
     dtype = Types.mojo_dtype(st.type)
     zero = Types.format_literal(0, st.type)
+    m_e = SymDim.to_mojo_int(m)
+    k_e = SymDim.to_mojo_int(k)
+    n_e = SymDim.to_mojo_int(n)
+    mn_e = SymDim.to_mojo_int(SymDim.mul(m, n))
 
     """
-        # stage #{st.id}: 2D SIMD GEMM (#{m}x#{k}) @ (#{k}x#{n})
+        # stage #{st.id}: 2D SIMD GEMM
         comptime nelts_#{st.id} = simd_width_of[#{dtype}]()
-        for _idx in range(#{m * n}):
+        for _idx in range(#{mn_e}):
             b_#{st.out_node}[unsafe_offset=_idx] = #{zero}
-        for _i in range(#{m}):
-            var _c_row = _i * #{n}
-            var _a_row = _i * #{k}
-            for _k in range(#{k}):
-                var _a_ik = b_#{st.lhs}[unsafe_offset=_a_row + _k]
-                var _b_row = _k * #{n}
-                def _gemm_#{st.id}[width: Int](_j: Int) {imm}:
-                    var _c = b_#{st.out_node}.unsafe_load[width=width](_c_row + _j)
-                    var _b = b_#{st.rhs}.unsafe_load[width=width](_b_row + _j)
-                    b_#{st.out_node}.unsafe_store[width=width](_c_row + _j, _c + _a_ik * _b)
-                vectorize[nelts_#{st.id}](#{n}, _gemm_#{st.id})
+        if #{n_e} > 0:
+            for _i in range(#{m_e}):
+                var _c_row = _i * #{n_e}
+                var _a_row = _i * #{k_e}
+                for _k in range(#{k_e}):
+                    var _a_ik = b_#{st.lhs}[unsafe_offset=_a_row + _k]
+                    var _b_row = _k * #{n_e}
+                    def _gemm_#{st.id}[width: Int](_j: Int) {imm}:
+                        var _c = b_#{st.out_node}.unsafe_load[width=width](_c_row + _j)
+                        var _b = b_#{st.rhs}.unsafe_load[width=width](_b_row + _j)
+                        b_#{st.out_node}.unsafe_store[width=width](_c_row + _j, _c + _a_ik * _b)
+                    vectorize[nelts_#{st.id}](#{n_e}, _gemm_#{st.id})
     """
     |> String.trim_trailing()
   end
@@ -653,33 +792,42 @@ defmodule DarkFlameMaster.Codegen.CPU do
     dims1 = Tuple.to_list(st.lhs_shape)
     dims2 = Tuple.to_list(st.rhs_shape)
     nb = length(st.b1)
-    batch_total = dims1 |> Enum.take(nb) |> Enum.reduce(1, &*/2)
+    batch_total = dims1 |> Enum.take(nb) |> Enum.reduce(1, &SymDim.mul(&2, &1))
     m = Enum.at(dims1, nb)
     k = Enum.at(dims1, nb + 1)
     n = Enum.at(dims2, nb + 1)
     dtype = Types.mojo_dtype(st.type)
     zero = Types.format_literal(0, st.type)
+    b_e = SymDim.to_mojo_int(batch_total)
+    m_e = SymDim.to_mojo_int(m)
+    k_e = SymDim.to_mojo_int(k)
+    n_e = SymDim.to_mojo_int(n)
+    mk_e = SymDim.to_mojo_int(SymDim.mul(m, k))
+    kn_e = SymDim.to_mojo_int(SymDim.mul(k, n))
+    mn_e = SymDim.to_mojo_int(SymDim.mul(m, n))
+    bmn_e = SymDim.to_mojo_int(SymDim.mul(batch_total, SymDim.mul(m, n)))
 
     """
-        # stage #{st.id}: Batched SIMD GEMM (#{batch_total} x #{m}x#{k} @ #{k}x#{n})
+        # stage #{st.id}: Batched SIMD GEMM
         comptime nelts_#{st.id} = simd_width_of[#{dtype}]()
-        for _idx in range(#{batch_total * m * n}):
+        for _idx in range(#{bmn_e}):
             b_#{st.out_node}[unsafe_offset=_idx] = #{zero}
-        for _b in range(#{batch_total}):
-            var _a_base = _b * #{m * k}
-            var _b_base = _b * #{k * n}
-            var _c_base = _b * #{m * n}
-            for _i in range(#{m}):
-                var _c_row = _c_base + _i * #{n}
-                var _a_row = _a_base + _i * #{k}
-                for _k in range(#{k}):
-                    var _a_ik = b_#{st.lhs}[unsafe_offset=_a_row + _k]
-                    var _b_row = _b_base + _k * #{n}
-                    def _bgemm_#{st.id}[width: Int](_j: Int) {imm}:
-                        var _c = b_#{st.out_node}.unsafe_load[width=width](_c_row + _j)
-                        var _bv = b_#{st.rhs}.unsafe_load[width=width](_b_row + _j)
-                        b_#{st.out_node}.unsafe_store[width=width](_c_row + _j, _c + _a_ik * _bv)
-                    vectorize[nelts_#{st.id}](#{n}, _bgemm_#{st.id})
+        if #{n_e} > 0:
+            for _b in range(#{b_e}):
+                var _a_base = _b * #{mk_e}
+                var _b_base = _b * #{kn_e}
+                var _c_base = _b * #{mn_e}
+                for _i in range(#{m_e}):
+                    var _c_row = _c_base + _i * #{n_e}
+                    var _a_row = _a_base + _i * #{k_e}
+                    for _k in range(#{k_e}):
+                        var _a_ik = b_#{st.lhs}[unsafe_offset=_a_row + _k]
+                        var _b_row = _b_base + _k * #{n_e}
+                        def _bgemm_#{st.id}[width: Int](_j: Int) {imm}:
+                            var _c = b_#{st.out_node}.unsafe_load[width=width](_c_row + _j)
+                            var _bv = b_#{st.rhs}.unsafe_load[width=width](_b_row + _j)
+                            b_#{st.out_node}.unsafe_store[width=width](_c_row + _j, _c + _a_ik * _bv)
+                        vectorize[nelts_#{st.id}](#{n_e}, _bgemm_#{st.id})
     """
     |> String.trim_trailing()
   end
@@ -700,7 +848,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     c_dims = Enum.map(st.c1, &Enum.at(dims1, &1))
     c_strides = Types.row_major_strides(List.to_tuple(c_dims))
-    c_size = Enum.reduce(c_dims, 1, &*/2)
+    c_size = Enum.reduce(c_dims, 1, &SymDim.mul(&2, &1))
 
     lhs_base_terms =
       Enum.with_index(st.b1, fn ax, out_ax ->
@@ -749,12 +897,12 @@ defmodule DarkFlameMaster.Codegen.CPU do
           "(b_#{st.rhs}[unsafe_offset=_r_base + #{join_terms.(rhs_k_terms)}]).cast[#{out_dtype}]()"
 
     """
-        # stage #{st.id}: General dot contraction (out_size=#{st.size}, contract=#{c_size})
-        for _o in range(#{st.size}):
+        # stage #{st.id}: General dot contraction
+        for _o in range(#{SymDim.to_mojo_int(st.size)}):
             var _l_base = #{join_terms.(lhs_base_terms)}
             var _r_base = #{join_terms.(rhs_base_terms)}
             var _acc = #{zero}
-            for _k in range(#{c_size}):
+            for _k in range(#{SymDim.to_mojo_int(c_size)}):
                 _acc += #{lhs_val} * #{rhs_val}
             b_#{st.out_node}[unsafe_offset=_o] = _acc
     """
@@ -780,7 +928,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     """
         # stage #{st.id}: transpose axes=#{inspect(st.axes)}
-        for _o in range(#{st.size}):
+        for _o in range(#{SymDim.to_mojo_int(st.size)}):
             b_#{st.out_node}[unsafe_offset=_o] = b_#{st.input}[unsafe_offset=#{src_expr}]
     """
     |> String.trim_trailing()
@@ -800,27 +948,35 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
         coord =
           cond do
-            start == 0 and step == 1 -> c
-            start == 0 -> "(#{c}) * #{step}"
-            step == 1 -> "(#{start} + (#{c}))"
-            true -> "(#{start} + (#{c}) * #{step})"
+            SymDim.static_eq?(start, 0) and SymDim.static_eq?(step, 1) ->
+              c
+
+            SymDim.static_eq?(start, 0) ->
+              "(#{c}) * #{SymDim.to_mojo_int(step)}"
+
+            SymDim.static_eq?(step, 1) ->
+              "(#{SymDim.to_mojo_int(start)} + (#{c}))"
+
+            true ->
+              "(#{SymDim.to_mojo_int(start)} + (#{c}) * #{SymDim.to_mojo_int(step)})"
           end
 
-        if in_stride == 1, do: coord, else: "(#{coord}) * #{in_stride}"
+        if SymDim.static_eq?(in_stride, 1),
+          do: coord,
+          else: "(#{coord}) * #{SymDim.to_mojo_int(in_stride)}"
       end)
 
     src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
 
     """
-        # stage #{st.id}: slice starts=#{inspect(st.starts)} strides=#{inspect(st.strides)}
-        for _o in range(#{st.size}):
+        # stage #{st.id}: slice
+        for _o in range(#{SymDim.to_mojo_int(st.size)}):
             b_#{st.out_node}[unsafe_offset=_o] = b_#{st.input}[unsafe_offset=#{src_expr}]
     """
     |> String.trim_trailing()
   end
 
   defp emit_concatenate(st) do
-    out_dims = Tuple.to_list(st.out_shape)
     out_strides = Types.row_major_strides(st.out_shape)
     axis = st.axis
     out_dtype = Types.mojo_dtype(st.type)
@@ -835,9 +991,17 @@ defmodule DarkFlameMaster.Codegen.CPU do
         dst_terms =
           Enum.with_index(in_dims, fn _d, ax ->
             c = Ops.coord_expr("_i", ax, in_dims, in_strides)
-            shifted = if ax == axis and axis_offset > 0, do: "(#{c} + #{axis_offset})", else: c
+
+            shifted =
+              if ax == axis and not SymDim.static_eq?(axis_offset, 0),
+                do: "(#{c} + #{SymDim.to_mojo_int(axis_offset)})",
+                else: c
+
             os = Enum.at(out_strides, ax)
-            if os == 1, do: shifted, else: "(#{shifted}) * #{os}"
+
+            if SymDim.static_eq?(os, 1),
+              do: shifted,
+              else: "(#{shifted}) * #{SymDim.to_mojo_int(os)}"
           end)
 
         dst_expr = if dst_terms == [], do: "0", else: Enum.join(dst_terms, " + ")
@@ -849,20 +1013,22 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
         block =
           """
-              for _i in range(#{in_size}):
+              for _i in range(#{SymDim.to_mojo_int(in_size)}):
                   b_#{st.out_node}[unsafe_offset=#{dst_expr}] = #{val_expr}
           """
           |> String.trim_trailing()
 
-        {block, axis_offset + axis_len}
+        {block, SymDim.add(axis_offset, axis_len)}
       end)
 
-    "    # stage #{st.id}: concatenate axis=#{axis} out_dims=#{inspect(out_dims)}\n" <>
-      Enum.join(blocks, "\n")
+    "    # stage #{st.id}: concatenate axis=#{axis}\n" <> Enum.join(blocks, "\n")
   end
 
   defp term_for_coord(idx_var, ax, dims, strides, target_stride) do
     c = Ops.coord_expr(idx_var, ax, dims, strides)
-    if target_stride == 1, do: c, else: "(#{c}) * #{target_stride}"
+
+    if SymDim.static_eq?(target_stride, 1),
+      do: c,
+      else: "(#{c}) * #{SymDim.to_mojo_int(target_stride)}"
   end
 end

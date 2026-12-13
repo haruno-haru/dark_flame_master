@@ -1,15 +1,35 @@
 defmodule DarkFlameMaster.GPU do
   @moduledoc """
-  Manages the singleton persistent Mojo GPU `DeviceContext` runtime, device-resident GPU
-  buffers, and cached persistent GPU kernel instances.
+  Manages singleton persistent Mojo CPU and GPU `DeviceContext` runtimes, device-resident GPU
+  buffers, VRAM governance and OOM recovery, safe BEAM reclamation helpers, and cached GPU
+  kernel instances.
   """
 
-  alias DarkFlameMaster.{Application, NIF, Toolchain}
+  alias DarkFlameMaster.{Application, Coordinator, NIF, Toolchain}
+  alias DarkFlameMaster.GPU.OutOfMemoryError
 
-  @gpu_runtime_source """
+  @runtime_source """
   from std.ffi import c_int
   from std.memory import alloc, Layout
   from max.gpu.host import DeviceContext, DeviceBuffer
+
+  @export("dfm_cpu_ctx_create")
+  def dfm_cpu_ctx_create() abi("C") -> UInt64:
+      try:
+          var p = alloc(Layout[DeviceContext](count=1)).unsafe_leak()
+          p.unsafe_write(DeviceContext(api="cpu"))
+          return UInt64(Int(p))
+      except:
+          return UInt64(0)
+
+  @export("dfm_cpu_ctx_destroy")
+  def dfm_cpu_ctx_destroy(ctx_addr: UInt64) abi("C") -> c_int:
+      if ctx_addr == 0:
+          return 0
+      var p = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+      p.unsafe_deinit_pointee()
+      p.unsafe_free()
+      return 0
 
   @export("dfm_gpu_ctx_create")
   def dfm_gpu_ctx_create() abi("C") -> UInt64:
@@ -34,6 +54,21 @@ defmodule DarkFlameMaster.GPU do
       try:
           var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
           ctx[].synchronize()
+          return 0
+      except:
+          return -1
+
+  @export("dfm_gpu_mem_info")
+  def dfm_gpu_mem_info(
+      ctx_addr: UInt64,
+      out_free: Pointer[Int64, MutAnyOrigin],
+      out_total: Pointer[Int64, MutAnyOrigin],
+  ) abi("C") -> c_int:
+      try:
+          var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+          var info = ctx[].get_memory_info()
+          out_free[unsafe_offset=0] = Int64(info[0])
+          out_total[unsafe_offset=0] = Int64(info[1])
           return 0
       except:
           return -1
@@ -69,7 +104,8 @@ defmodule DarkFlameMaster.GPU do
           p.unsafe_write(ctx[].enqueue_create_buffer[DType.uint8](sz))
           if nbytes > 0:
               var src = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
-              p[].enqueue_copy_from(src)
+              var view = DeviceBuffer[DType.uint8](ctx[], p[].unsafe_ptr(), Int(nbytes), owning=False)
+              view.enqueue_copy_from(src)
               ctx[].synchronize()
           return UInt64(Int(p))
       except:
@@ -82,7 +118,8 @@ defmodule DarkFlameMaster.GPU do
           var buf = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
           if nbytes > 0:
               var src = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
-              buf[].enqueue_copy_from(src)
+              var view = DeviceBuffer[DType.uint8](ctx[], buf[].unsafe_ptr(), Int(nbytes), owning=False)
+              view.enqueue_copy_from(src)
               if do_sync != 0:
                   ctx[].synchronize()
           return 0
@@ -96,7 +133,8 @@ defmodule DarkFlameMaster.GPU do
           var buf = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
           if nbytes > 0:
               var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
-              buf[].enqueue_copy_to(dst)
+              var view = DeviceBuffer[DType.uint8](ctx[], buf[].unsafe_ptr(), Int(nbytes), owning=False)
+              view.enqueue_copy_to(dst)
               ctx[].synchronize()
           return 0
       except:
@@ -112,9 +150,42 @@ defmodule DarkFlameMaster.GPU do
       return 0
   """
 
+  ## Persistent CPU & GPU Contexts
+
+  @doc """
+  Returns the singleton persistent Mojo CPU `DeviceContext(api="cpu")` NIF resource.
+
+  Initializing a persistent CPU `DeviceContext` enables cross-platform `linalg.matmul` and
+  `batched_matmul` on both Linux (aarch64/x86_64) and macOS when loaded via `dlopen`.
+  """
+  @spec cpu_context(keyword()) :: {:ok, reference()} | {:error, String.t()}
+  def cpu_context(opts \\ []) do
+    key = {__MODULE__, :singleton_cpu_ctx}
+
+    case :persistent_term.get(key, nil) do
+      ref when is_reference(ref) ->
+        {:ok, ref}
+
+      nil ->
+        Coordinator.single_flight(key, fn ->
+          case :persistent_term.get(key, nil) do
+            ref when is_reference(ref) ->
+              {:ok, ref}
+
+            nil ->
+              with {:ok, build} <- compile_runtime_lib(opts),
+                   {:ok, ctx_ref} <- NIF.cpu_init_runtime(build.path) do
+                :persistent_term.put(key, ctx_ref)
+                {:ok, ctx_ref}
+              end
+          end
+        end)
+    end
+  end
+
   @doc """
   Returns the singleton persistent GPU `DeviceContext` NIF resource, compiling and loading the
-  Mojo GPU runtime shared library lazily on first use.
+  Mojo runtime shared library lazily on first use.
   """
   @spec context(keyword()) :: {:ok, reference()} | {:error, String.t()}
   def context(opts \\ []) do
@@ -125,12 +196,19 @@ defmodule DarkFlameMaster.GPU do
         {:ok, ref}
 
       nil ->
-        with {:ok, build} <-
-               Toolchain.compile_shared_lib(@gpu_runtime_source, Keyword.put(opts, :target, :gpu)),
-             {:ok, ctx_ref} <- NIF.gpu_init_runtime(build.path) do
-          :persistent_term.put(key, ctx_ref)
-          {:ok, ctx_ref}
-        end
+        Coordinator.single_flight(key, fn ->
+          case :persistent_term.get(key, nil) do
+            ref when is_reference(ref) ->
+              {:ok, ref}
+
+            nil ->
+              with {:ok, build} <- compile_runtime_lib(opts),
+                   {:ok, ctx_ref} <- NIF.gpu_init_runtime(build.path) do
+                :persistent_term.put(key, ctx_ref)
+                {:ok, ctx_ref}
+              end
+          end
+        end)
     end
   end
 
@@ -148,13 +226,15 @@ defmodule DarkFlameMaster.GPU do
     end
   end
 
+  ## Buffer I/O & Execution with Automatic OOM Recovery
+
   @doc """
-  Uploads a host binary into a persistent GPU device buffer.
+  Uploads a host binary into a persistent GPU device buffer, returning its NIF resource reference.
   """
   @spec from_binary(binary(), keyword()) :: {:ok, reference()} | {:error, term()}
   def from_binary(bin, opts \\ []) when is_binary(bin) do
     with {:ok, ctx} <- context(opts) do
-      NIF.gpu_from_binary(ctx, bin)
+      with_oom_recovery(ctx, fn -> NIF.gpu_from_binary(ctx, bin) end)
     end
   end
 
@@ -169,6 +249,60 @@ defmodule DarkFlameMaster.GPU do
   end
 
   @doc """
+  Explicitly detaches and retires a GPU buffer handle immediately without waiting for BEAM GC.
+  Safe even when zero-copy `to_binary/2` binaries or concurrent kernel invocations still pin it.
+  """
+  @spec deallocate(reference()) :: :ok | :already_deallocated
+  def deallocate(buf_ref) when is_reference(buf_ref) do
+    NIF.gpu_deallocate(buf_ref)
+  end
+
+  @doc """
+  Invokes a compiled GPU kernel on device buffers (or mixed device buffers + raw host binaries)
+  with automatic BEAM GC OOM recovery.
+  """
+  @spec invoke_device(
+          reference(),
+          reference(),
+          [reference() | binary()],
+          [non_neg_integer()],
+          non_neg_integer(),
+          tuple(),
+          integer()
+        ) :: {:ok, [reference()]} | {:error, term()}
+  def invoke_device(ctx, kernel_ref, inputs, out_sizes, scratch_bytes, dims_tuple, do_sync) do
+    with_oom_recovery(ctx, fn ->
+      NIF.gpu_invoke_device(
+        ctx,
+        kernel_ref,
+        inputs,
+        out_sizes,
+        scratch_bytes,
+        dims_tuple,
+        do_sync
+      )
+    end)
+  end
+
+  @doc """
+  Invokes a compiled GPU kernel on host binaries (host-bridged execution) with automatic
+  BEAM GC OOM recovery.
+  """
+  @spec invoke_host(
+          reference(),
+          reference(),
+          [binary()],
+          [non_neg_integer()],
+          non_neg_integer(),
+          tuple()
+        ) :: {:ok, [binary()]} | {:error, term()}
+  def invoke_host(ctx, kernel_ref, in_bins, out_sizes, scratch_bytes, dims_tuple) do
+    with_oom_recovery(ctx, fn ->
+      NIF.gpu_invoke_host(ctx, kernel_ref, in_bins, out_sizes, scratch_bytes, dims_tuple)
+    end)
+  end
+
+  @doc """
   Synchronizes all pending asynchronous work on the persistent GPU stream.
   """
   @spec sync(keyword()) :: :ok | {:error, term()}
@@ -178,9 +312,120 @@ defmodule DarkFlameMaster.GPU do
     end
   end
 
+  ## VRAM Governance, Telemetry & Safe Deterministic Scope Helpers
+
   @doc """
-  Compiles and loads a persistent GPU Mojo kernel (with disk + ETS caching), running
-  `dfm_gpu_init` once to pre-allocate intermediate GPU buffers.
+  Returns current GPU VRAM accounting and device memory telemetry.
+  """
+  @spec memory_info(keyword()) :: map()
+  def memory_info(opts \\ []) do
+    ctx = context!(opts)
+    NIF.gpu_memory_info(ctx)
+  end
+
+  @doc """
+  Synchronizes any pending async GPU work and frees all idle pooled buffers and idle scratch.
+  """
+  @spec clear_cache(keyword()) :: :ok
+  def clear_cache(opts \\ []) do
+    ctx = context!(opts)
+    NIF.gpu_clear_cache(ctx)
+  end
+
+  @doc """
+  Resets the tracked peak GPU VRAM watermark to the current live allocation size.
+  """
+  @spec reset_peak_memory(keyword()) :: :ok
+  def reset_peak_memory(opts \\ []) do
+    ctx = context!(opts)
+    NIF.gpu_reset_peak_memory(ctx)
+  end
+
+  @doc """
+  Sets the soft GPU VRAM limit in bytes enforced before triggering OOM recovery.
+  """
+  @spec set_memory_limit(pos_integer(), keyword()) :: :ok
+  def set_memory_limit(limit_bytes, opts \\ [])
+      when is_integer(limit_bytes) and limit_bytes > 0 do
+    ctx = context!(opts)
+    NIF.gpu_set_memory_limit(ctx, limit_bytes)
+  end
+
+  @doc """
+  Sets the maximum idle buffer pool cache size in bytes and trims excess cached buffers.
+  """
+  @spec set_cache_limit(non_neg_integer(), keyword()) :: :ok
+  def set_cache_limit(limit_bytes, opts \\ [])
+      when is_integer(limit_bytes) and limit_bytes >= 0 do
+    ctx = context!(opts)
+    NIF.gpu_set_cache_limit(ctx, limit_bytes)
+  end
+
+  @doc """
+  Runs `fun` and immediately triggers a full garbage collection on the calling process on exit,
+  reclaiming all unreachable intermediate GPU tensors using BEAM's exact root-set tracer.
+  """
+  @spec with_reclaim((-> result)) :: result when result: var
+  def with_reclaim(fun) when is_function(fun, 0) do
+    try do
+      fun.()
+    after
+      :erlang.garbage_collect(self())
+    end
+  end
+
+  @doc """
+  Runs `fun` inside a linked ephemeral BEAM process and returns its result.
+
+  GPU tensor handles copy across the process boundary in O(1) without copying GPU memory,
+  while every unreachable intermediate buffer dies deterministically the instant `fun` returns
+  or raises.
+  """
+  @spec isolated((-> result)) :: result when result: var
+  def isolated(fun) when is_function(fun, 0) do
+    parent = self()
+    tag = make_ref()
+
+    {pid, mon} =
+      spawn_monitor(fn ->
+        result =
+          try do
+            {:ok, fun.()}
+          catch
+            kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+          end
+
+        send(parent, {tag, result})
+      end)
+
+    receive do
+      {^tag, {:ok, value}} ->
+        receive do
+          {:DOWN, ^mon, :process, ^pid, _} -> :ok
+        after
+          1_000 -> Process.demonitor(mon, [:flush])
+        end
+
+        value
+
+      {^tag, {:raised, kind, reason, stack}} ->
+        receive do
+          {:DOWN, ^mon, :process, ^pid, _} -> :ok
+        after
+          1_000 -> Process.demonitor(mon, [:flush])
+        end
+
+        :erlang.raise(kind, reason, stack)
+
+      {:DOWN, ^mon, :process, ^pid, reason} ->
+        exit(reason)
+    end
+  end
+
+  ## Kernel Compilation & Caching
+
+  @doc """
+  Compiles and loads a persistent GPU Mojo kernel (with disk + ETS caching).
   """
   @spec compile_kernel(String.t(), keyword()) ::
           {:ok,
@@ -217,6 +462,49 @@ defmodule DarkFlameMaster.GPU do
             {:ok, entry}
           end
       end
+    end
+  end
+
+  ## Internal Helpers
+
+  defp compile_runtime_lib(opts) do
+    Toolchain.compile_shared_lib(@runtime_source, Keyword.put(opts, :target, :gpu))
+  end
+
+  defp with_oom_recovery(ctx, op_fun) do
+    case op_fun.() do
+      {:error, {:oom_hard, needed}} ->
+        {:error, OutOfMemoryError.new(needed, NIF.gpu_memory_info(ctx))}
+
+      {:error, {:oom_retry, _needed}} ->
+        # First attempt: synchronous caller GC (zero mailbox pollution) + retry
+        :erlang.garbage_collect(self())
+
+        case op_fun.() do
+          {:error, {:oom_retry, needed2}} ->
+            # Fallback: single-flight disposable cross-process collector (50 ms hard timeout, early-stop) + retry
+            Coordinator.reclaim_oom(ctx, needed2)
+
+            case op_fun.() do
+              {:error, {:oom_retry, needed3}} ->
+                {:error, OutOfMemoryError.new(needed3, NIF.gpu_memory_info(ctx))}
+
+              {:error, {:oom_hard, needed3}} ->
+                {:error, OutOfMemoryError.new(needed3, NIF.gpu_memory_info(ctx))}
+
+              other ->
+                other
+            end
+
+          {:error, {:oom_hard, needed2}} ->
+            {:error, OutOfMemoryError.new(needed2, NIF.gpu_memory_info(ctx))}
+
+          other ->
+            other
+        end
+
+      other ->
+        other
     end
   end
 

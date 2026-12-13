@@ -56,14 +56,20 @@ defmodule DarkFlameMaster.CustomKernel do
     :cpu,
     :cpu_symbol,
     :cpu_raises?,
+    dynamic_args: [],
     imports: [],
     has_fallback?: false
   ]
 
-  @type dim ::
+  @type dim_elem ::
           pos_integer()
-          | {pos_integer(), pos_integer()}
-          | {pos_integer(), pos_integer(), pos_integer()}
+          | {:ceil_div, integer() | DarkFlameMaster.SymDim.t(), pos_integer()}
+          | DarkFlameMaster.SymDim.t()
+
+  @type dim ::
+          dim_elem()
+          | {dim_elem(), dim_elem()}
+          | {dim_elem(), dim_elem(), dim_elem()}
 
   @type t :: %__MODULE__{
           name: String.t() | nil,
@@ -77,6 +83,7 @@ defmodule DarkFlameMaster.CustomKernel do
           cpu: String.t() | nil,
           cpu_symbol: String.t() | nil,
           cpu_raises?: boolean(),
+          dynamic_args: [integer() | DarkFlameMaster.SymDim.t()],
           imports: [String.t()],
           has_fallback?: boolean()
         }
@@ -101,6 +108,9 @@ defmodule DarkFlameMaster.CustomKernel do
       * `:cpu` - Mojo 1.2 CPU function source receiving input pointers followed by output pointers.
       * `:cpu_symbol` - Name of the CPU function (auto-detected from the first `def <name>(` in `:cpu` if omitted).
       * `:imports` - Optional list of extra Mojo import lines (e.g., `["from max.gpu import barrier"]`).
+      * `:dynamic_args` - Optional list of integer runtime dimension arguments passed as trailing `Int64`
+        parameters to both `:gpu` and `:cpu` custom kernels (enabling symbolic dynamic shapes with
+        `DarkFlameMaster.compile/3`). `:grid_dim` also accepts `{:ceil_div, count, block_size}`.
       * `:fallback` - Optional Elixir/Nx function with arity `length(inputs)` used by non-DFM compilers
         (`EMLX`, `Nx.Defn.Evaluator`) or when compiling for a target without custom Mojo code.
       * `:name` - Optional human-readable label for IR inspection and generated Mojo comments.
@@ -157,6 +167,13 @@ defmodule DarkFlameMaster.CustomKernel do
       |> Enum.map(&String.trim/1)
       |> Enum.reject(&(&1 == ""))
 
+    dynamic_args = Keyword.get(opts, :dynamic_args, [])
+
+    unless is_list(dynamic_args) and Enum.all?(dynamic_args, &is_integer/1) do
+      raise ArgumentError,
+            "mojo_kernel/2 :dynamic_args must be a list of integers, got: #{inspect(dynamic_args)}"
+    end
+
     spec = %__MODULE__{
       name: Keyword.get(opts, :name),
       output_template: output,
@@ -169,6 +186,7 @@ defmodule DarkFlameMaster.CustomKernel do
       cpu: cpu_src,
       cpu_symbol: cpu_symbol,
       cpu_raises?: cpu_raises?,
+      dynamic_args: dynamic_args,
       imports: imports,
       has_fallback?: is_function(fallback)
     }

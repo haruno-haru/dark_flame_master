@@ -3,7 +3,7 @@ defmodule DarkFlameMaster.Kernel do
   Represents an AOT-compiled Mojo shared library loaded into the BEAM via `DarkFlameMaster.NIF`.
   """
 
-  alias DarkFlameMaster.{Application, NIF, Toolchain}
+  alias DarkFlameMaster.{Application, GPU, NIF, Toolchain}
 
   @enforce_keys [:ref, :path, :symbol, :hash, :target, :source]
   defstruct [
@@ -14,7 +14,8 @@ defmodule DarkFlameMaster.Kernel do
     :target,
     :source,
     cached: false,
-    parallel_range?: false
+    parallel_range?: false,
+    needs_cpu_ctx?: false
   ]
 
   @type t :: %__MODULE__{
@@ -25,7 +26,8 @@ defmodule DarkFlameMaster.Kernel do
           target: :cpu | :gpu,
           source: String.t(),
           cached: boolean(),
-          parallel_range?: boolean()
+          parallel_range?: boolean(),
+          needs_cpu_ctx?: boolean()
         }
 
   @doc """
@@ -37,17 +39,20 @@ defmodule DarkFlameMaster.Kernel do
     symbol = Keyword.get(opts, :symbol, "dfm_entry")
     target = Keyword.get(opts, :target, :cpu)
     parallel_range? = Keyword.get(opts, :parallel_range?, false)
+    needs_cpu_ctx? = Keyword.get(opts, :needs_cpu_ctx?, false)
+    default_abi = if parallel_range?, do: :range, else: :raw
+    abi_kind = Keyword.get(opts, :abi, default_abi)
     force? = Keyword.get(opts, :force, false)
 
     with {:ok, build} <- Toolchain.compile_shared_lib(source, opts) do
-      cache_key = {:loaded_kernel, build.path, symbol}
+      cache_key = {:loaded_kernel, build.path, symbol, abi_kind}
 
       case {force?, lookup_cache(cache_key)} do
         {false, %__MODULE__{} = kernel} ->
           {:ok, %{kernel | cached: true}}
 
         _ ->
-          case NIF.load_kernel(build.path, symbol) do
+          case NIF.load_kernel(build.path, symbol, abi_kind) do
             {:ok, ref} ->
               kernel = %__MODULE__{
                 ref: ref,
@@ -57,7 +62,8 @@ defmodule DarkFlameMaster.Kernel do
                 target: target,
                 source: source,
                 cached: build.cached,
-                parallel_range?: parallel_range?
+                parallel_range?: parallel_range?,
+                needs_cpu_ctx?: needs_cpu_ctx?
               }
 
               store_cache(cache_key, kernel)
@@ -72,12 +78,15 @@ defmodule DarkFlameMaster.Kernel do
   end
 
   @doc """
-  Invokes a loaded kernel with zero-copy input binaries and output byte sizes.
+  Invokes a loaded CPU kernel with zero-copy input binaries, output byte sizes, and optional
+  dynamic dimensions tuple.
   """
-  @spec invoke(t(), [binary()], [non_neg_integer()]) ::
+  @spec invoke(t(), [binary()], [non_neg_integer()], tuple()) ::
           {:ok, [binary()]} | {:error, integer() | binary()}
-  def invoke(%__MODULE__{ref: ref}, inputs, output_sizes) do
-    NIF.invoke_kernel(ref, inputs, output_sizes)
+  def invoke(%__MODULE__{ref: ref, needs_cpu_ctx?: needs_ctx?}, inputs, output_sizes, dims \\ {}) do
+    with {:ok, cpu_ctx} <- maybe_cpu_ctx(needs_ctx?) do
+      NIF.invoke_kernel(cpu_ctx, ref, inputs, output_sizes, dims)
+    end
   end
 
   @doc """
@@ -88,11 +97,29 @@ defmodule DarkFlameMaster.Kernel do
           [binary()],
           [non_neg_integer()],
           non_neg_integer(),
-          non_neg_integer()
+          non_neg_integer(),
+          tuple()
         ) ::
           {:ok, [binary()]} | {:error, integer() | binary()}
-  def invoke_parallel(%__MODULE__{ref: ref}, inputs, output_sizes, total_items, num_threads \\ 0) do
-    NIF.invoke_parallel_range(ref, inputs, output_sizes, total_items, num_threads)
+  def invoke_parallel(
+        %__MODULE__{ref: ref, needs_cpu_ctx?: needs_ctx?},
+        inputs,
+        output_sizes,
+        total_items,
+        num_threads \\ 0,
+        dims \\ {}
+      ) do
+    with {:ok, cpu_ctx} <- maybe_cpu_ctx(needs_ctx?) do
+      NIF.invoke_parallel_range(
+        cpu_ctx,
+        ref,
+        inputs,
+        output_sizes,
+        total_items,
+        num_threads,
+        dims
+      )
+    end
   end
 
   @doc """
@@ -108,6 +135,9 @@ defmodule DarkFlameMaster.Kernel do
 
     :ok
   end
+
+  defp maybe_cpu_ctx(false), do: {:ok, nil}
+  defp maybe_cpu_ctx(true), do: GPU.cpu_context()
 
   defp lookup_cache(key) do
     table = Application.cache_table()

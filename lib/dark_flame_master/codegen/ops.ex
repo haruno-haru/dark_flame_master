@@ -3,7 +3,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
   Shared Mojo 1.2 expression and indexing emitters used by both CPU and GPU backends.
   """
 
-  alias DarkFlameMaster.Types
+  alias DarkFlameMaster.{SymDim, Types}
 
   @math_import_map %{
     exp: "exp",
@@ -118,6 +118,18 @@ defmodule DarkFlameMaster.Codegen.Ops do
   end
 
   @doc """
+  Extracts sorted unique dynamic dimension indices (`_dim_0`, `_dim_1`, ...) referenced in a
+  generated Mojo code snippet.
+  """
+  @spec used_dim_indices(String.t()) :: [non_neg_integer()]
+  def used_dim_indices(code) when is_binary(code) do
+    Regex.scan(~r/\b_dim_(\d+)\b/, code)
+    |> Enum.map(fn [_, digits] -> String.to_integer(digits) end)
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  @doc """
   Emits a Mojo 1.2 `elementwise_compute_lambda_fn` closure for a fused `:dot_fused` stage.
 
   `ptr_fn.(node_id)` returns the raw `Pointer` variable name captured by the epilogue.
@@ -153,7 +165,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
         node = Map.fetch!(all_nodes, eid)
 
         expr =
-          if Types.shape_size(node.shape) == 1 do
+          if SymDim.static_eq?(Types.shape_size(node.shape), 1) do
             "SIMD[#{Types.mojo_dtype(node.type)}, width](#{ptr_fn.(eid)}[unsafe_offset=0])"
           else
             "#{ptr_fn.(eid)}.unsafe_load[width=width](_flat)"
@@ -175,10 +187,13 @@ defmodule DarkFlameMaster.Codegen.Ops do
                 child.op == :constant ->
                   Types.format_simd_literal(child.value, node.type, "width")
 
+                child.op == :sym_constant ->
+                  emit_sym_constant(child.const_spec, node.type, "width")
+
                 cid == dot_out or MapSet.member?(scope_ids, cid) ->
                   "v_#{cid}"
 
-                Types.shape_size(child.shape) == 1 ->
+                SymDim.static_eq?(Types.shape_size(child.shape), 1) ->
                   "SIMD[#{cdt}, width](#{ptr_fn.(cid)}[unsafe_offset=0])"
 
                 child.shape == {m, n} ->
@@ -212,18 +227,23 @@ defmodule DarkFlameMaster.Codegen.Ops do
       [
         if(uses_row?, do: "#{body_indent}var _row = Int(idx[0].value())"),
         if(uses_col?, do: "#{body_indent}var _col = Int(idx[1].value())"),
-        if(uses_flat?, do: "#{body_indent}var _flat = _row * #{n} + _col")
+        if(uses_flat?, do: "#{body_indent}var _flat = _row * #{SymDim.to_mojo_int(n)} + _col")
       ]
       |> Enum.reject(&is_nil/1)
 
+    full_body = Enum.join(coord_lines ++ compute_lines, "\n")
+    captured_dims = used_dim_indices(full_body)
+
+    capture_names =
+      Enum.map(captured_ids, ptr_fn) ++ Enum.map(captured_dims, &"_dim_#{&1}")
+
     capture_decorator =
-      case captured_ids do
+      case capture_names do
         [] ->
           nil
 
-        ids ->
-          names = Enum.map_join(ids, ", ", ptr_fn)
-          "#{indent}@__copy_capture(#{names})"
+        names ->
+          "#{indent}@__copy_capture(#{Enum.join(names, ", ")})"
       end
 
     fn_lines =
@@ -258,6 +278,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
       :constant ->
         lit(node.value, node.type, width)
 
+      :sym_constant ->
+        emit_sym_constant(node.const_spec, node.type, width)
+
       :iota ->
         emit_iota(node.shape, node.axis, node.type, idx_var)
 
@@ -276,7 +299,10 @@ defmodule DarkFlameMaster.Codegen.Ops do
           child.op == :constant ->
             lit(child.value, node.type, width)
 
-          Types.shape_size(child.shape) == 1 ->
+          child.op == :sym_constant ->
+            emit_sym_constant(child.const_spec, node.type, width)
+
+          SymDim.static_eq?(Types.shape_size(child.shape), 1) ->
             val = "#{buf_fn.(cid)}[unsafe_offset=0]"
             if width, do: "SIMD[#{dtype}, #{width}](#{val})", else: val
 
@@ -464,17 +490,17 @@ defmodule DarkFlameMaster.Codegen.Ops do
       |> Enum.flat_map(fn {out_ax, src_ax} ->
         src_dim = Enum.at(src_dims, src_ax)
 
-        if src_dim <= 1 do
+        if SymDim.static_lte?(src_dim, 1) do
           []
         else
           coord = coord_expr(idx_var, out_ax, out_dims, out_strides)
           src_stride = Enum.at(src_strides, src_ax)
 
           term =
-            if src_stride == 1 do
+            if SymDim.static_eq?(src_stride, 1) do
               coord
             else
-              "(#{coord}) * #{src_stride}"
+              "(#{coord}) * #{SymDim.to_mojo_int(src_stride)}"
             end
 
           [term]
@@ -490,24 +516,35 @@ defmodule DarkFlameMaster.Codegen.Ops do
   @doc """
   Generates coordinate expression `(idx // stride[ax]) % dim[ax]` for flat index `idx_var`.
   """
-  @spec coord_expr(String.t(), non_neg_integer(), [non_neg_integer()], [non_neg_integer()]) ::
-          String.t()
+  @spec coord_expr(String.t(), non_neg_integer(), [SymDim.t()], [SymDim.t()]) :: String.t()
   def coord_expr(idx_var, ax, dims, strides) do
     dim = Enum.at(dims, ax)
     stride = Enum.at(strides, ax)
 
     shifted =
-      if stride == 1 do
+      if SymDim.static_eq?(stride, 1) do
         idx_var
       else
-        "(#{idx_var} // #{stride})"
+        "(#{idx_var} // #{SymDim.to_mojo_int(stride)})"
       end
 
     if ax == 0 do
       shifted
     else
-      "(#{shifted} % #{dim})"
+      "(#{shifted} % #{SymDim.to_mojo_int(dim)})"
     end
+  end
+
+  defp emit_sym_constant({:poly, expr}, type, width) do
+    scalar = "#{Types.mojo_scalar(type)}(#{SymDim.to_mojo_int(expr)})"
+    if width, do: "SIMD[#{Types.mojo_dtype(type)}, #{width}](#{scalar})", else: scalar
+  end
+
+  defp emit_sym_constant({:inv, num, den_sym}, type, width) do
+    num_lit = Types.format_literal(num, type)
+    den_expr = "#{Types.mojo_scalar(type)}(#{SymDim.to_mojo_int(den_sym)})"
+    scalar = "(#{num_lit} / #{den_expr})"
+    if width, do: "SIMD[#{Types.mojo_dtype(type)}, #{width}](#{scalar})", else: scalar
   end
 
   defp emit_iota(shape, nil, type, idx_var) do
