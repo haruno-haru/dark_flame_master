@@ -478,7 +478,7 @@ defmodule DarkFlameMaster.NxOpsConformanceTest do
         {pooled, Nx.argmax(sorted, axis: 1)}
       end
 
-      for target <- [:cpu, :gpu] do
+      for target <- default_targets() do
         compiled =
           DarkFlameMaster.compile(
             fun,
@@ -504,7 +504,7 @@ defmodule DarkFlameMaster.NxOpsConformanceTest do
 
   describe "DarkFlameMaster.Backend eager Mojo dispatch (CPU and GPU)" do
     test "executes eager Nx ops natively on CPU and GPU backends with zero silent fallback" do
-      for device <- [:cpu, :gpu] do
+      for device <- default_targets() do
         opts = [device: device]
 
         a =

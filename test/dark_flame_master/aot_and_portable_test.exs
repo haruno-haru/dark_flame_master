@@ -109,7 +109,70 @@ defmodule DarkFlameMaster.AotAndPortableTest do
     end
   end
 
-  test "AOT.precompile builds portable priv artifacts and executes without mojo installed" do
+  test "AOT.precompile builds portable CPU and raw ~MOJO artifacts and executes without mojo installed" do
+    out_dir = fresh_temp_dir("dfm_aot_cpu_prebuilt")
+
+    specs = [
+      {AotSampleModel, :cpu_silu, [Nx.template({16}, :f32)], [target: :cpu]},
+      {:mojo, AotSampleModel.raw_add_two_source(), [symbol: "aot_add_two"]}
+    ]
+
+    {:ok, summary} = AOT.precompile(specs, output_dir: out_dir)
+    assert summary.output_dir == out_dir
+    assert length(summary.artifacts) == 2
+    assert summary.compiled == 2
+    assert summary.cached == 0
+
+    manifest = Toolchain.read_manifest(out_dir)
+    assert is_map(manifest)
+    assert map_size(manifest.entries) == 2
+    assert Path.wildcard(Path.join(out_dir, "*.mojo")) == []
+
+    {:ok, warm_summary} = AOT.precompile(specs, output_dir: out_dir)
+    assert warm_summary.compiled == 0
+    assert warm_summary.cached == 2
+
+    prev_mojo = get_env(:mojo_path)
+    prev_pre = get_env(:precompiled_dir)
+    prev_cache = get_env(:cache_dir)
+    empty_cache = fresh_temp_dir("dfm_empty_cpu_cache")
+
+    put_env(:mojo_path, :disabled)
+    put_env(:precompiled_dir, out_dir)
+    put_env(:cache_dir, empty_cache)
+
+    table = Application.cache_table()
+    if :ets.whereis(table) != :undefined, do: :ets.delete_all_objects(table)
+
+    try do
+      assert {:error, _} = Toolchain.find_mojo()
+
+      {:ok, raw_k} =
+        DarkFlameMaster.compile_mojo(AotSampleModel.raw_add_two_source(), symbol: "aot_add_two")
+
+      x4 = Nx.tensor([1.0, 2.0, -3.0, 4.5], type: :f32)
+      {:ok, [raw_out]} = DarkFlameMaster.run_mojo(raw_k, [x4], [{{4}, :f32}])
+      assert Nx.all_close(raw_out, Nx.add(x4, 2.0), atol: 1.0e-5) |> Nx.to_number() == 1
+
+      x16 = Nx.linspace(-2.0, 2.0, n: 16, type: :f32)
+
+      cpu_out =
+        Nx.Defn.jit_apply(&AotSampleModel.cpu_silu/1, [x16],
+          compiler: DarkFlameMaster,
+          target: :cpu
+        )
+
+      expected_cpu = Nx.Defn.jit_apply(&AotSampleModel.cpu_silu/1, [x16])
+      assert Nx.all_close(cpu_out, expected_cpu, atol: 1.0e-5) |> Nx.to_number() == 1
+    after
+      restore_env(:mojo_path, prev_mojo)
+      restore_env(:precompiled_dir, prev_pre)
+      restore_env(:cache_dir, prev_cache)
+    end
+  end
+
+  @tag :gpu
+  test "AOT.precompile builds portable priv artifacts including GPU kernels and executes without mojo installed" do
     out_dir = fresh_temp_dir("dfm_aot_prebuilt")
     specs = AotSampleModel.__dfm_aot__()
     assert length(specs) == 3

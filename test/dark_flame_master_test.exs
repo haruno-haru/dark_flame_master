@@ -548,6 +548,7 @@ defmodule DarkFlameMasterTest do
   end
 
   describe "Nx.Defn GPU backend (Apple Silicon Metal / CUDA / ROCm)" do
+    @describetag :gpu
     test "executes fused SiLU, GELU, Softmax, and RMSNorm on GPU" do
       key = Nx.Random.key(99)
       {x, _key} = Nx.Random.normal(key, shape: {32, 128}, type: :f32)
@@ -901,14 +902,13 @@ defmodule DarkFlameMasterTest do
   end
 
   describe "inline custom Mojo kernels inside Nx.defn (Nx.block escape hatch)" do
-    test "fuses single-output custom Mojo GPU and CPU kernels inline with surrounding Nx.defn ops" do
+    test "fuses single-output custom Mojo CPU kernel inline with surrounding Nx.defn ops" do
       key = Nx.Random.key(8080)
       {x, key} = Nx.Random.normal(key, shape: {16, 64}, type: :f32)
       {bias, _key} = Nx.Random.normal(key, shape: {64}, type: :f32)
 
       expected = eval_ref(&MathKernels.custom_affine_chain/2, [x, bias])
 
-      # CPU custom kernel path
       cpu_graph =
         DarkFlameMaster.to_graph(
           &MathKernels.custom_affine_chain/2,
@@ -922,8 +922,16 @@ defmodule DarkFlameMasterTest do
         eval_dfm(&MathKernels.custom_affine_chain/2, [x, bias], target: :cpu),
         expected
       )
+    end
 
-      # GPU custom kernel path (both host-bridged and device-resident)
+    @tag :gpu
+    test "fuses single-output custom Mojo GPU kernel inline with surrounding Nx.defn ops" do
+      key = Nx.Random.key(8080)
+      {x, key} = Nx.Random.normal(key, shape: {16, 64}, type: :f32)
+      {bias, _key} = Nx.Random.normal(key, shape: {64}, type: :f32)
+
+      expected = eval_ref(&MathKernels.custom_affine_chain/2, [x, bias])
+
       assert_all_close(
         eval_dfm(&MathKernels.custom_affine_chain/2, [x, bias], target: :gpu),
         expected
@@ -936,7 +944,7 @@ defmodule DarkFlameMasterTest do
       assert_all_close(Nx.backend_copy(out_gpu, Nx.BinaryBackend), expected)
     end
 
-    test "supports multi-output custom Mojo GPU kernel (joint Q/K RoPE) with automatic CPU fallback" do
+    test "lowers GPU-only multi-output custom Mojo kernel through automatic CPU fallback" do
       key = Nx.Random.key(8081)
       seq = 32
       heads = 4
@@ -951,7 +959,6 @@ defmodule DarkFlameMasterTest do
 
       {ref_q, ref_k} = eval_ref(&MathKernels.fused_rope_qk/4, [q, k, cos_t, sin_t])
 
-      # GPU executes the single multi-output custom Mojo kernel
       gpu_graph =
         DarkFlameMaster.to_graph(
           &MathKernels.fused_rope_qk/4,
@@ -966,20 +973,47 @@ defmodule DarkFlameMasterTest do
 
       assert [{:custom_kernel, %{outputs: [_, _]}}] = gpu_graph.stages
 
-      {gpu_q, gpu_k} = eval_dfm(&MathKernels.fused_rope_qk/4, [q, k, cos_t, sin_t], target: :gpu)
-      assert_all_close(gpu_q, ref_q, atol: 1.0e-5)
-      assert_all_close(gpu_k, ref_k, atol: 1.0e-5)
-
       # CPU has no :cpu Mojo source -> automatically lowers the :fallback Nx graph cleanly!
       {cpu_q, cpu_k} = eval_dfm(&MathKernels.fused_rope_qk/4, [q, k, cos_t, sin_t], target: :cpu)
       assert_all_close(cpu_q, ref_q, atol: 1.0e-5)
       assert_all_close(cpu_k, ref_k, atol: 1.0e-5)
     end
 
-    test "namespaces duplicate custom Mojo symbols, supports gpu_launch, no-fallback errors, and built-in Nx.Block ops" do
+    @tag :gpu
+    test "executes multi-output custom Mojo GPU kernel (joint Q/K RoPE)" do
+      key = Nx.Random.key(8081)
+      seq = 32
+      heads = 4
+      hd = 64
+      half = div(hd, 2)
+
+      {q, key} = Nx.Random.normal(key, shape: {seq, heads, hd}, type: :f32)
+      {k, key} = Nx.Random.normal(key, shape: {seq, heads, hd}, type: :f32)
+      {angles, _key} = Nx.Random.normal(key, shape: {seq, half}, type: :f32)
+      cos_t = Nx.cos(angles)
+      sin_t = Nx.sin(angles)
+
+      {ref_q, ref_k} = eval_ref(&MathKernels.fused_rope_qk/4, [q, k, cos_t, sin_t])
+      {gpu_q, gpu_k} = eval_dfm(&MathKernels.fused_rope_qk/4, [q, k, cos_t, sin_t], target: :gpu)
+      assert_all_close(gpu_q, ref_q, atol: 1.0e-5)
+      assert_all_close(gpu_k, ref_k, atol: 1.0e-5)
+    end
+
+    test "raises clearly for no-fallback GPU-only kernel on CPU and runs Nx.Block.LogicalNot on CPU" do
       x = Nx.tensor([-2.0, -0.5, 0.0, 1.5, 4.0, 8.0], type: :f32)
 
-      # Repeated identical Mojo function name `my_op` + explicit `gpu_launch`
+      assert_raise ArgumentError, ~r/has no :cpu implementation and no :fallback/, fn ->
+        eval_dfm(&MathKernels.gpu_only_no_fallback/1, [x], target: :cpu)
+      end
+
+      lnot_fn = fn t -> Nx.logical_not(Nx.greater(t, 0.0)) end
+      assert_all_close(eval_dfm(lnot_fn, [x], target: :cpu), eval_ref(lnot_fn, [x]))
+    end
+
+    @tag :gpu
+    test "namespaces duplicate custom Mojo symbols, supports gpu_launch, no-fallback GPU kernel, and Nx.Block ops on GPU" do
+      x = Nx.tensor([-2.0, -0.5, 0.0, 1.5, 4.0, 8.0], type: :f32)
+
       expected = eval_ref(&MathKernels.repeated_and_launch_custom/1, [x])
 
       assert_all_close(
@@ -987,19 +1021,12 @@ defmodule DarkFlameMasterTest do
         expected
       )
 
-      # GPU-only kernel with NO :fallback works on GPU and raises clearly on CPU
       assert_all_close(
         eval_dfm(&MathKernels.gpu_only_no_fallback/1, [x], target: :gpu),
         Nx.negate(x)
       )
 
-      assert_raise ArgumentError, ~r/has no :cpu implementation and no :fallback/, fn ->
-        eval_dfm(&MathKernels.gpu_only_no_fallback/1, [x], target: :cpu)
-      end
-
-      # Built-in Nx.Block.LogicalNot works seamlessly on both CPU and GPU
       lnot_fn = fn t -> Nx.logical_not(Nx.greater(t, 0.0)) end
-      assert_all_close(eval_dfm(lnot_fn, [x], target: :cpu), eval_ref(lnot_fn, [x]))
       assert_all_close(eval_dfm(lnot_fn, [x], target: :gpu), eval_ref(lnot_fn, [x]))
     end
   end

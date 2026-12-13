@@ -15,11 +15,26 @@ defmodule DarkFlameMaster.Case do
   end
 
   @doc """
+  Returns `true` unless `:gpu` tests are excluded from the current ExUnit run.
+  """
+  def gpu_tests_enabled? do
+    :gpu not in List.wrap(ExUnit.configuration()[:exclude])
+  end
+
+  @doc """
+  Returns `[:cpu, :gpu]` when GPU tests are enabled, or `[:cpu]` when `:gpu` is excluded.
+  """
+  def default_targets do
+    if gpu_tests_enabled?(), do: [:cpu, :gpu], else: [:cpu]
+  end
+
+  @doc """
   Evaluates `fun` with `args` under `Nx.Defn.Evaluator` (`Nx.BinaryBackend`) and asserts that
-  `DarkFlameMaster` matches on each target in `opts[:targets]` (default `[:cpu, :gpu]`).
+  `DarkFlameMaster` matches on each target in `opts[:targets]` (default `default_targets/0`).
   """
   def assert_dfm_matches_evaluator(fun, args, opts \\ []) do
-    targets = Keyword.get(opts, :targets, [:cpu, :gpu])
+    requested = Keyword.get(opts, :targets, default_targets())
+    targets = if gpu_tests_enabled?(), do: requested, else: Enum.reject(requested, &(&1 == :gpu))
     atol = Keyword.get(opts, :atol, 1.0e-5)
     rtol = Keyword.get(opts, :rtol, 1.0e-5)
     equal_nan = Keyword.get(opts, :equal_nan, true)

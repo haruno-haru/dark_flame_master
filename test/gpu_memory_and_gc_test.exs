@@ -57,20 +57,23 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
     end
   end
 
-  setup do
-    orig = GPU.memory_info()
+  setup context do
+    if context[:gpu] do
+      orig = GPU.memory_info()
 
-    on_exit(fn ->
-      GPU.set_memory_limit(orig.memory_limit)
-      GPU.set_cache_limit(orig.cache_limit)
-      :erlang.garbage_collect(self())
-      GPU.clear_cache()
-    end)
+      on_exit(fn ->
+        GPU.set_memory_limit(orig.memory_limit)
+        GPU.set_cache_limit(orig.cache_limit)
+        :erlang.garbage_collect(self())
+        GPU.clear_cache()
+      end)
+    end
 
     :ok
   end
 
   describe "pure NIF resource backend and real-VRAM OOM reclamation" do
+    @describetag :gpu
     test "uses a pure NIF resource backend without fake binary bloat and supports hashing, inspection, and serialization" do
       # 4 MiB tensors
       t1 = Nx.iota({1024, 1024}, type: :f32, backend: Backend)
@@ -163,6 +166,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
   end
 
   describe "zero-copy to_binary pin safety and explicit backend_deallocate / backend_transfer" do
+    @describetag :gpu
     test "extracted binary and backend_transfer survive explicit deallocate and same-bucket overwrite" do
       n = 256 * 1024
       src_bin = for i <- 0..(n - 1), into: <<>>, do: <<i * 1.0::float-32-native>>
@@ -197,6 +201,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
   end
 
   describe "async GPU submission fence safety" do
+    @describetag :gpu
     test "deallocating and overwriting same-bucket inputs right after sync: false launch never corrupts output" do
       compiled =
         Nx.Defn.compile(
@@ -240,6 +245,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
   end
 
   describe "GenServer mailbox hygiene, OOM budget, and rollback" do
+    @describetag :gpu
     test "triggers zero unexpected messages in strict GenServer across memory limit pressure" do
       GPU.set_memory_limit(64 * 1024 * 1024)
       GPU.set_cache_limit(8 * 1024 * 1024)
@@ -294,6 +300,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
   end
 
   describe "safe scope helpers, mixed host+GPU inputs, and concurrent stress" do
+    @describetag :gpu
     test "GPU.with_reclaim/1 and GPU.isolated/1 preserve arbitrary returns and reclaim intermediates" do
       :erlang.garbage_collect(self())
       GPU.clear_cache()

@@ -3,6 +3,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
   import Nx.Defn
   import DarkFlameMaster.CustomKernel
+  import DarkFlameMaster.Case, only: [default_targets: 0]
 
   alias DarkFlameMaster.{Backend, GPU, SymDim}
 
@@ -303,7 +304,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   ## 2. Boundary Sweep Across [1..512] with Zero Recompilation (GPU + CPU)
 
   test "fused elementwise + broadcast + dynamic Nx.mean matches BinaryBackend across 12 boundary dims with zero recompilation" do
-    for target <- [:cpu, :gpu] do
+    for target <- default_targets() do
       for cols <- [17, 64] do
         x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, cols}, :f32)
         b_tmpl = Nx.template({cols}, :f32)
@@ -334,7 +335,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     b = rand_tensor({96}, 402)
     x_tmpl = DarkFlameMaster.dyn({{:dyn, :m}, 64}, :f32)
 
-    for target <- [:cpu, :gpu] do
+    for target <- default_targets() do
       compiled = DarkFlameMaster.compile(&matmul_bias_silu/3, [x_tmpl, w, b], target: target)
       before_files = cache_file_count()
 
@@ -355,7 +356,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     adj_tmpl = DarkFlameMaster.dyn({{:dyn, :n}, {:dyn, :n}}, :f32)
     h_tmpl = DarkFlameMaster.dyn({{:dyn, :n}, 48}, :f32)
 
-    for target <- [:cpu, :gpu] do
+    for target <- default_targets() do
       compiled = DarkFlameMaster.compile(&gcn_layer/4, [adj_tmpl, h_tmpl, w, b], target: target)
       before_files = cache_file_count()
 
@@ -375,7 +376,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     q_tmpl = DarkFlameMaster.dyn({{:dyn, :b}, {:dyn, :s}, 32}, :f32)
     kt_tmpl = DarkFlameMaster.dyn({{:dyn, :b}, 32, {:dyn, :s}}, :f32)
 
-    for target <- [:cpu, :gpu] do
+    for target <- default_targets() do
       compiled = DarkFlameMaster.compile(&batched_qk/2, [q_tmpl, kt_tmpl], target: target)
 
       for {b, s} <- [{1, 1}, {2, 17}, {5, 33}, {3, 64}] do
@@ -390,6 +391,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
   ## 3. Real-World Workloads: Llama-3 Block, Custom RoPE+Attention, SDPA :hsd, Dynamic Softmax, KV-Cache
 
+  @tag :gpu
   test "Llama-3 Transformer Block fuses RMSNorm + FlashAttention :shd + MatMul epilogue and matches BinaryBackend across [1..256]" do
     d_model = 128
     d_ff = 256
@@ -429,6 +431,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     assert cache_file_count() == before_files
   end
 
+  @tag :gpu
   test "custom Mojo GPU fused_rope_qk with :dynamic_args + {:ceil_div, ...} and FlashAttention matches fallback reference" do
     n_heads = 4
     head_dim = 32
@@ -461,6 +464,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     assert cache_file_count() == before_files
   end
 
+  @tag :gpu
   test "SDPA :hsd layout (causal and non-causal) uses dynamic FlashAttention scratch and matches BinaryBackend across [1..129]" do
     h = 4
     d = 32
@@ -501,6 +505,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     end
   end
 
+  @tag :gpu
   test "standalone dynamic-cols GPU softmax matches BinaryBackend across [1..300]" do
     x_tmpl = DarkFlameMaster.dyn({{:dyn, :rows}, {:dyn, :cols}}, :f32)
     graph = DarkFlameMaster.to_graph(&dynamic_softmax_rows/1, [x_tmpl], target: :gpu)
@@ -520,7 +525,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     past_tmpl = DarkFlameMaster.dyn({4, {:dyn, :past}, 32}, :f32)
     new_tmpl = DarkFlameMaster.dyn({4, {:dyn, :q}, 32}, :f32)
 
-    for target <- [:cpu, :gpu] do
+    for target <- default_targets() do
       compiled =
         DarkFlameMaster.compile(&kv_cache_concat/2, [past_tmpl, new_tmpl], target: target)
 
@@ -541,7 +546,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
     delta_tmpl = DarkFlameMaster.dyn({{:dyn, :q}, 16}, :f32)
 
-    for target <- [:cpu, :gpu] do
+    for target <- default_targets() do
       compiled =
         DarkFlameMaster.compile(&container_in_tuple_out/2, [state_tmpl, delta_tmpl],
           target: target
@@ -567,7 +572,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     table = rand_tensor({256, 32}, 2500)
     x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, 32}, :f32)
 
-    for target <- [:cpu, :gpu] do
+    for target <- default_targets() do
       compiled = DarkFlameMaster.compile(&slice_table_add/2, [x_tmpl, table], target: target)
 
       for seq <- [1, 17, 256] do
@@ -593,7 +598,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   test "derived zero-size slice (seq - 1 at seq = 1) succeeds safely and negative slice (seq - 4 at seq = 1) is rejected" do
     x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, 32}, :f32)
 
-    for target <- [:cpu, :gpu] do
+    for target <- default_targets() do
       c_minus_1 = DarkFlameMaster.compile(&shift_minus_one/1, [x_tmpl], target: target)
 
       # seq = 1 -> derived {0, 32} empty tensor (must not crash Metal with grid_dim=0!)
@@ -646,6 +651,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
   ## 5. 16-Process Concurrent Oscillating-Shape Stress Test (sync: true and sync: false)
 
+  @tag :gpu
   test "16 concurrent BEAM tasks hammer one dynamic GPU Llama-3 block with oscillating shapes under sync: true and sync: false" do
     d_model = 128
     d_ff = 256
@@ -695,6 +701,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
   ## 6. Zero-Macro DarkFlameMaster.jit/2 and jit_apply/3
 
+  @tag :gpu
   test "DarkFlameMaster.jit/2 caches polymorphically by static dims and reuses kernels across dynamic dims" do
     forward = DarkFlameMaster.jit(&llama_block/2, target: :gpu, dynamic: [{0, 0, :seq}])
 
@@ -737,6 +744,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     assert cache_file_count() == files_after_256
   end
 
+  @tag :gpu
   test "DarkFlameMaster.jit_apply/3 supports nested container paths, negative axes, validation, and concurrent single-flight" do
     dyn = [{0, [:x], -2, :q}, {0, [:past], 0, :past}, {1, 0, :q}]
 

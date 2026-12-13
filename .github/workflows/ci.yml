@@ -1,0 +1,136 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  elixir-1-17-baseline:
+    runs-on: ubuntu-latest
+    container:
+      image: hexpm/elixir:1.17.3-erlang-25.3.2.21-ubuntu-jammy-20261110
+    env:
+      MIX_ENV: test
+      DFM_CHECK_MOJO: "0"
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential
+
+      - name: Fetch dependencies and compile
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get
+          mix compile --warnings-as-errors
+
+      - name: Verify NIF precompiler configuration
+        run: mix test test/dark_flame_master/nif_precompiler_test.exs
+
+  test-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: hexpm/elixir:1.20.5-erlang-28.5.0.10-ubuntu-noble-20261120.1
+    env:
+      MIX_ENV: test
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build tools and Python
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            libedit2 \
+            libgomp1 \
+            libzstd1 \
+            python3 \
+            python3-pip \
+            python3-venv
+
+      - name: Cache pip downloads
+        uses: actions/cache@v6
+        with:
+          path: /root/.cache/pip
+          key: pip-mojo-max-linux-${{ matrix.arch }}-v1
+
+      - name: Install Mojo and MAX
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --prefer-binary mojo max
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/mojo --version
+
+      - name: Fetch dependencies
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get
+
+      - name: Check formatting
+        if: matrix.arch == 'x86_64'
+        run: mix format --check-formatted
+
+      - name: Compile with warnings as errors
+        run: mix compile --warnings-as-errors
+
+      - name: Run CPU test suite
+        run: mix test --exclude gpu
+
+  test-macos:
+    runs-on: macos-15
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+          elixir-version: "1.20"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/pip
+          key: pip-mojo-max-macos-arm64-v1
+
+      - name: Install Mojo and MAX
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --prefer-binary mojo max
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/mojo --version
+
+      - name: Fetch dependencies
+        run: mix deps.get
+
+      - name: Compile with warnings as errors
+        run: mix compile --warnings-as-errors
+
+      - name: Run CPU test suite
+        run: mix test --exclude gpu

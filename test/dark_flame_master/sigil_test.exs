@@ -350,7 +350,36 @@ defmodule DarkFlameMaster.SigilTest do
     assert Nx.all_close(out, expected, atol: 1.0e-5) |> Nx.to_number() == 1
   end
 
-  test "use DarkFlameMaster imports ~MOJO and mojo_kernel and runs accurately on GPU and CPU" do
+  test "use DarkFlameMaster imports ~MOJO and mojo_kernel and runs accurately on CPU" do
+    x = Nx.tensor([[-2.0, -0.5, 1.0, 3.0], [0.25, -4.0, 2.5, -1.0]], type: :f32)
+    bias = Nx.tensor([1.0, 0.5, -2.0, 0.25], type: :f32)
+
+    expected = Nx.Defn.jit_apply(&UsingModuleOps.scale_relu/2, [x, bias])
+
+    cpu_out =
+      Nx.Defn.jit_apply(&UsingModuleOps.scale_relu/2, [x, bias],
+        compiler: DarkFlameMaster,
+        target: :cpu
+      )
+
+    assert Nx.all_close(cpu_out, expected, atol: 1.0e-5) |> Nx.to_number() == 1
+
+    compiled_cpu =
+      DarkFlameMaster.compile(
+        &UsingModuleOps.scale_relu/2,
+        [DarkFlameMaster.dyn({{:dyn, :rows}, 4}, :f32), Nx.template({4}, :f32)],
+        target: :cpu
+      )
+
+    x_dyn = Nx.linspace(-3.0, 3.0, n: 28, type: :f32) |> Nx.reshape({7, 4})
+    dyn_expected = Nx.Defn.jit_apply(&UsingModuleOps.scale_relu/2, [x_dyn, bias])
+    dyn_out = compiled_cpu.(x_dyn, bias)
+
+    assert Nx.all_close(dyn_out, dyn_expected, atol: 1.0e-5) |> Nx.to_number() == 1
+  end
+
+  @tag :gpu
+  test "use DarkFlameMaster imports ~MOJO and mojo_kernel and runs accurately on GPU" do
     x = Nx.tensor([[-2.0, -0.5, 1.0, 3.0], [0.25, -4.0, 2.5, -1.0]], type: :f32)
     bias = Nx.tensor([1.0, 0.5, -2.0, 0.25], type: :f32)
 
@@ -362,16 +391,8 @@ defmodule DarkFlameMaster.SigilTest do
         target: :gpu
       )
 
-    cpu_out =
-      Nx.Defn.jit_apply(&UsingModuleOps.scale_relu/2, [x, bias],
-        compiler: DarkFlameMaster,
-        target: :cpu
-      )
-
     assert Nx.all_close(gpu_out, expected, atol: 1.0e-5) |> Nx.to_number() == 1
-    assert Nx.all_close(cpu_out, expected, atol: 1.0e-5) |> Nx.to_number() == 1
 
-    # Also verify dynamic compilation with ~MOJO + dynamic_args
     compiled_gpu =
       DarkFlameMaster.compile(
         &UsingModuleOps.scale_relu/2,
@@ -401,7 +422,23 @@ defmodule DarkFlameMaster.SigilTest do
     assert msg =~ "sigil_test.exs:#{expected_line}"
   end
 
-  test "inline mojo_kernel maps GPU, CPU, and gpu_launch Mojo build errors to exact Elixir file:line" do
+  test "inline mojo_kernel maps CPU Mojo build error to exact Elixir file:line" do
+    x = Nx.iota({16}, type: :f32)
+    cpu_expected_line = line_of_marker!("inline_cpu_compile_error_marker")
+
+    cpu_err =
+      assert_raise RuntimeError, fn ->
+        Nx.Defn.jit_apply(&UsingModuleOps.broken_inline_cpu/1, [x],
+          compiler: DarkFlameMaster,
+          target: :cpu
+        )
+      end
+
+    assert Exception.message(cpu_err) =~ "sigil_test.exs:#{cpu_expected_line}"
+  end
+
+  @tag :gpu
+  test "inline mojo_kernel maps GPU and gpu_launch Mojo build errors to exact Elixir file:line" do
     x = Nx.iota({16}, type: :f32)
 
     gpu_expected_line = line_of_marker!("inline_gpu_compile_error_marker")
@@ -416,18 +453,6 @@ defmodule DarkFlameMaster.SigilTest do
 
     assert Exception.message(gpu_err) =~ "sigil_test.exs:#{gpu_expected_line}"
 
-    cpu_expected_line = line_of_marker!("inline_cpu_compile_error_marker")
-
-    cpu_err =
-      assert_raise RuntimeError, fn ->
-        Nx.Defn.jit_apply(&UsingModuleOps.broken_inline_cpu/1, [x],
-          compiler: DarkFlameMaster,
-          target: :cpu
-        )
-      end
-
-    assert Exception.message(cpu_err) =~ "sigil_test.exs:#{cpu_expected_line}"
-
     launch_expected_line = line_of_marker!("inline_gpu_launch_error_marker")
 
     launch_err =
@@ -441,6 +466,7 @@ defmodule DarkFlameMaster.SigilTest do
     assert Exception.message(launch_err) =~ "sigil_test.exs:#{launch_expected_line}"
   end
 
+  @tag :gpu
   test "dynamic compile maps inline mojo_kernel GPU build error to exact Elixir file:line" do
     gpu_expected_line = line_of_marker!("inline_gpu_compile_error_marker")
 
