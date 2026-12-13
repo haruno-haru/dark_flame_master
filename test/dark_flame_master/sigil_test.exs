@@ -1,0 +1,495 @@
+defmodule DarkFlameMaster.SigilTest do
+  use ExUnit.Case
+
+  import DarkFlameMaster.Sigil
+
+  alias DarkFlameMaster.Mojo
+
+  defmodule UsingModuleOps do
+    import Nx.Defn
+    use DarkFlameMaster
+
+    defn scale_relu(x, bias) do
+      n = Nx.size(x)
+      cols = Nx.axis_size(x, -1)
+
+      mojo_kernel([x, bias],
+        name: "scale_relu_sigil",
+        output: Nx.template(Nx.shape(x), :f32),
+        grid_dim: {:ceil_div, n, 256},
+        block_dim: 256,
+        dynamic_args: [n, cols],
+        gpu: ~MOJO"""
+        def scale_relu_gpu(
+            inp: Pointer[Float32, MutAnyOrigin],
+            b: Pointer[Float32, MutAnyOrigin],
+            dst: Pointer[Float32, MutAnyOrigin],
+            n: Int64,
+            cols: Int64,
+        ):
+            # Mojo comment and raw literal token #{not_interpolated}
+            var i = Int(block_idx.x * block_dim.x + thread_idx.x)
+            if i < Int(n):
+                dst[unsafe_offset=i] = max(inp[unsafe_offset=i] + b[unsafe_offset=i % Int(cols)], Float32(0.0))
+        """,
+        cpu: ~MOJO"""
+        def scale_relu_cpu(
+            inp: Pointer[Float32, MutAnyOrigin],
+            b: Pointer[Float32, MutAnyOrigin],
+            dst: Pointer[Float32, MutAnyOrigin],
+            n: Int64,
+            cols: Int64,
+        ):
+            for i in range(Int(n)):
+                dst[unsafe_offset=i] = max(inp[unsafe_offset=i] + b[unsafe_offset=i % Int(cols)], Float32(0.0))
+        """,
+        fallback: fn a, b_in -> Nx.max(Nx.add(a, b_in), 0.0) end
+      )
+    end
+
+    defn broken_inline_gpu(x) do
+      n = Nx.size(x)
+
+      mojo_kernel([x],
+        name: "broken_inline_gpu",
+        output: Nx.template(Nx.shape(x), :f32),
+        grid_dim: {:ceil_div, n, 256},
+        block_dim: 256,
+        dynamic_args: [n],
+        gpu: ~MOJO"""
+        def broken_inline_gpu(
+            inp: Pointer[Float32, MutAnyOrigin],
+            dst: Pointer[Float32, MutAnyOrigin],
+            n: Int64,
+        ):
+            var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
+            var mismatch: Int = "inline_gpu_compile_error_marker"
+            if idx < Int(n):
+                dst[unsafe_offset=idx] = inp[unsafe_offset=idx] + Float32(mismatch)
+        """
+      )
+    end
+
+    defn broken_inline_cpu(x) do
+      n = Nx.size(x)
+
+      mojo_kernel([x],
+        name: "broken_inline_cpu",
+        output: Nx.template(Nx.shape(x), :f32),
+        dynamic_args: [n],
+        cpu: ~MOJO"""
+        def broken_inline_cpu(
+            inp: Pointer[Float32, MutAnyOrigin],
+            dst: Pointer[Float32, MutAnyOrigin],
+            n: Int64,
+        ):
+            var mismatch: Int = "inline_cpu_compile_error_marker"
+            for idx in range(Int(n)):
+                dst[unsafe_offset=idx] = inp[unsafe_offset=idx] + Float32(mismatch)
+        """
+      )
+    end
+
+    defn broken_inline_gpu_launch(x) do
+      n = Nx.size(x)
+
+      mojo_kernel([x],
+        name: "broken_inline_gpu_launch",
+        output: Nx.template(Nx.shape(x), :f32),
+        dynamic_args: [n],
+        gpu: ~MOJO"""
+        def ok_gpu_body(
+            inp: Pointer[Float32, MutAnyOrigin],
+            dst: Pointer[Float32, MutAnyOrigin],
+            n: Int64,
+        ):
+            var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
+            if idx < Int(n):
+                dst[unsafe_offset=idx] = inp[unsafe_offset=idx]
+        """,
+        gpu_launch: ~MOJO"""
+        var launch_err: Int = "inline_gpu_launch_error_marker"
+        ctx[].enqueue_function[ok_gpu_body](in_0, out_0, dyn_0, grid_dim=1, block_dim=32)
+        """
+      )
+    end
+
+    defn broken_leading_blank_line_cpu(x) do
+      n = Nx.size(x)
+
+      mojo_kernel([x],
+        name: "broken_leading_blank_cpu",
+        output: Nx.template(Nx.shape(x), :f32),
+        dynamic_args: [n],
+        cpu: ~MOJO"""
+
+        def broken_leading_blank_cpu(
+            inp: Pointer[Float32, MutAnyOrigin],
+            dst: Pointer[Float32, MutAnyOrigin],
+            n: Int64,
+        ):
+            var bad: Int = "leading_blank_cpu_error_marker"
+            for idx in range(Int(n)):
+                dst[unsafe_offset=idx] = inp[unsafe_offset=idx] + Float32(bad)
+        """
+      )
+    end
+  end
+
+  defp line_of_marker!(marker) do
+    __ENV__.file
+    |> File.read!()
+    |> String.split("\n")
+    |> Enum.with_index(1)
+    |> Enum.find_value(fn {line, idx} ->
+      if String.contains?(line, marker) and not String.contains?(line, "line_of_marker!") do
+        idx
+      end
+    end)
+  end
+
+  test "~MOJO heredoc preserves raw comments, interpolation syntax, and backslashes verbatim" do
+    mojo = ~MOJO"""
+    # Mojo comment with #{not_interpolated}
+    var escaped = "line1\nline2\\path"
+    """
+
+    assert %Mojo{} = mojo
+
+    assert mojo.code ==
+             "# Mojo comment with \#{not_interpolated}\nvar escaped = \"line1\\nline2\\\\path\"\n"
+
+    assert Mojo.to_code(mojo) == mojo.code
+    assert Mojo.to_code("plain mojo") == "plain mojo"
+    assert to_string(mojo) == mojo.code
+  end
+
+  test "~MOJO captures exact file and starting line for heredoc and single-line delimiters" do
+    heredoc = ~MOJO"""
+    # sigil_heredoc_first_line_marker
+    var x = 1
+    """
+
+    single_line = ~MOJO(var y = 2 # sigil_single_line_marker)
+
+    assert heredoc.file == __ENV__.file
+    assert heredoc.line == line_of_marker!("sigil_heredoc_first_line_marker")
+
+    assert single_line.file == __ENV__.file
+    assert single_line.line == line_of_marker!("sigil_single_line_marker")
+    assert to_string(single_line) == "var y = 2 # sigil_single_line_marker"
+  end
+
+  test "~MOJO raises ArgumentError when given unsupported modifiers" do
+    assert_raise ArgumentError, ~r/invalid ~MOJO modifier/, fn ->
+      Code.eval_string("""
+      import DarkFlameMaster.Sigil
+      ~MOJO(var x = 1)i
+      """)
+    end
+
+    assert_raise ArgumentError, ~r/invalid ~MOJO modifier/, fn ->
+      Code.eval_string("""
+      import DarkFlameMaster.Sigil
+      ~MOJO\"\"\"
+      var x = 1
+      \"\"\"abc
+      """)
+    end
+  end
+
+  test "~MOJO c and g modifiers perform compile-time native checks and map errors to Elixir file:line" do
+    checked_standalone = ~MOJO"""
+    from std.ffi import c_int
+
+    @export("checked_ok")
+    def checked_ok(x: c_int) abi("C") -> c_int:
+        return x + 1
+    """c
+
+    assert %Mojo{code: code, file: file} = checked_standalone
+    assert file == __ENV__.file
+    assert code =~ "checked_ok"
+
+    checked_gpu = ~MOJO"""
+    def checked_gpu_kernel(
+        inp: Pointer[Float32, MutAnyOrigin],
+        dst: Pointer[Float32, MutAnyOrigin],
+        n: Int64,
+    ):
+        var i = Int(block_idx.x * block_dim.x + thread_idx.x)
+        if i < Int(n):
+            dst[unsafe_offset=i] = inp[unsafe_offset=i] + Float32(1.0)
+    """g
+
+    assert %Mojo{code: gpu_code} = checked_gpu
+    assert gpu_code =~ "checked_gpu_kernel"
+
+    checked_cg = ~MOJO"""
+    def checked_cg_kernel(dst: Pointer[Float32, MutAnyOrigin]):
+        var i = Int(block_idx.x * block_dim.x + thread_idx.x)
+        dst[unsafe_offset=i] = Float32(0.0)
+    """cg
+
+    assert %Mojo{code: cg_code} = checked_cg
+    assert cg_code =~ "checked_cg_kernel"
+
+    err_c =
+      assert_raise CompileError, fn ->
+        Code.eval_string(
+          """
+          import DarkFlameMaster.Sigil
+          ~MOJO\"\"\"
+          def bad_standalone(x: Int) -> Int:
+              return "wrong_type"
+          \"\"\"c
+          """,
+          [],
+          file: "lib/check_standalone_fixture.ex",
+          line: 10
+        )
+      end
+
+    assert err_c.file == "lib/check_standalone_fixture.ex"
+    assert err_c.line == 13
+    assert err_c.description =~ "lib/check_standalone_fixture.ex:13"
+
+    err_g =
+      assert_raise CompileError, fn ->
+        Code.eval_string(
+          """
+          import DarkFlameMaster.Sigil
+          ~MOJO\"\"\"
+          def bad_gpu_kernel(dst: Pointer[Float32, MutAnyOrigin]):
+              var i = Int(block_idx.x * block_dim.x + thread_idx.x)
+              dst[unsafe_offset=i] = missing_symbol_xyz
+          \"\"\"g
+          """,
+          [],
+          file: "lib/check_gpu_fixture.ex",
+          line: 20
+        )
+      end
+
+    assert err_g.file == "lib/check_gpu_fixture.ex"
+    assert err_g.line == 24
+    assert err_g.description =~ "lib/check_gpu_fixture.ex:24"
+
+    # DFM_CHECK_MOJO=0 disables compile-time checking cleanly.
+    prev = System.get_env("DFM_CHECK_MOJO")
+    System.put_env("DFM_CHECK_MOJO", "0")
+
+    try do
+      {val, _} =
+        Code.eval_string("""
+        import DarkFlameMaster.Sigil
+        ~MOJO\"\"\"
+        def unchecked_bad() -> Int:
+            return "ignored_when_disabled"
+        \"\"\"c
+        """)
+
+      assert %Mojo{code: c_str} = val
+      assert c_str =~ "unchecked_bad"
+    after
+      if prev == nil,
+        do: System.delete_env("DFM_CHECK_MOJO"),
+        else: System.put_env("DFM_CHECK_MOJO", prev)
+    end
+  end
+
+  test "Mojo.map_error_lines rewrites mapped lines and leaves unmapped lines intact" do
+    snippet = %Mojo{
+      code: "def foo():\n    var x: Int = \"bad\"\n",
+      file: "lib/example.ex",
+      line: 40
+    }
+
+    generated =
+      "from std.ffi import c_int\n\ndef foo():\n    var x: Int = \"bad\"\n\ndef bar():\n    pass\n"
+
+    src_path = Path.join(System.tmp_dir!(), "unit_test_fixture.mojo")
+
+    error_msg = """
+    #{src_path}:1:1: error: boilerplate error
+    #{src_path}:4:18: error: cannot convert string to Int
+    #{src_path}:3: error: header note
+    #{src_path}:6:5: error: after snippet
+    """
+
+    mapped = Mojo.map_error_lines(error_msg, generated, src_path, [{snippet, 3}])
+
+    assert mapped =~ "#{src_path}:1:1: error: boilerplate error"
+    assert mapped =~ "lib/example.ex:41 (mojo:4:18): error: cannot convert string to Int"
+    assert mapped =~ "lib/example.ex:40 (mojo:3): error: header note"
+    assert mapped =~ "#{src_path}:6:5: error: after snippet"
+  end
+
+  test "compile_mojo accepts ~MOJO and executes accurately on CPU" do
+    source = ~MOJO"""
+    from std.ffi import c_int
+
+    @export("sigil_scale_add")
+    def sigil_scale_add(
+        inputs: Pointer[UInt64, MutAnyOrigin],
+        outputs: Pointer[UInt64, MutAnyOrigin],
+    ) abi("C") -> c_int:
+        var x = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(inputs[unsafe_offset=0]))
+        var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(outputs[unsafe_offset=0]))
+        for i in range(8):
+            dst[unsafe_offset=i] = x[unsafe_offset=i] * Float32(3.0) + Float32(1.5)
+        return 0
+    """
+
+    assert {:ok, kernel} = DarkFlameMaster.compile_mojo(source, symbol: "sigil_scale_add")
+    x = Nx.tensor([0.0, 1.0, -2.0, 3.5, 4.0, -0.5, 2.0, 10.0], type: :f32)
+    assert {:ok, [out]} = DarkFlameMaster.run_mojo(kernel, [x], [{{8}, :f32}])
+
+    expected = Nx.add(Nx.multiply(x, 3.0), 1.5)
+    assert Nx.all_close(out, expected, atol: 1.0e-5) |> Nx.to_number() == 1
+  end
+
+  test "use DarkFlameMaster imports ~MOJO and mojo_kernel and runs accurately on GPU and CPU" do
+    x = Nx.tensor([[-2.0, -0.5, 1.0, 3.0], [0.25, -4.0, 2.5, -1.0]], type: :f32)
+    bias = Nx.tensor([1.0, 0.5, -2.0, 0.25], type: :f32)
+
+    expected = Nx.Defn.jit_apply(&UsingModuleOps.scale_relu/2, [x, bias])
+
+    gpu_out =
+      Nx.Defn.jit_apply(&UsingModuleOps.scale_relu/2, [x, bias],
+        compiler: DarkFlameMaster,
+        target: :gpu
+      )
+
+    cpu_out =
+      Nx.Defn.jit_apply(&UsingModuleOps.scale_relu/2, [x, bias],
+        compiler: DarkFlameMaster,
+        target: :cpu
+      )
+
+    assert Nx.all_close(gpu_out, expected, atol: 1.0e-5) |> Nx.to_number() == 1
+    assert Nx.all_close(cpu_out, expected, atol: 1.0e-5) |> Nx.to_number() == 1
+
+    # Also verify dynamic compilation with ~MOJO + dynamic_args
+    compiled_gpu =
+      DarkFlameMaster.compile(
+        &UsingModuleOps.scale_relu/2,
+        [DarkFlameMaster.dyn({{:dyn, :rows}, 4}, :f32), Nx.template({4}, :f32)],
+        target: :gpu
+      )
+
+    x_dyn = Nx.linspace(-3.0, 3.0, n: 28, type: :f32) |> Nx.reshape({7, 4})
+    dyn_expected = Nx.Defn.jit_apply(&UsingModuleOps.scale_relu/2, [x_dyn, bias])
+    dyn_out = compiled_gpu.(x_dyn, bias)
+
+    assert Nx.all_close(dyn_out, dyn_expected, atol: 1.0e-5) |> Nx.to_number() == 1
+  end
+
+  test "direct compile_mojo maps Mojo compiler error line back to exact Elixir file:line" do
+    broken = ~MOJO"""
+    from std.ffi import c_int
+
+    @export("broken_direct_sigil")
+    def broken_direct_sigil() abi("C") -> c_int:
+        var bad: Int = "direct_compile_error_marker"
+        return c_int(bad)
+    """
+
+    expected_line = line_of_marker!("direct_compile_error_marker")
+    assert {:error, msg} = DarkFlameMaster.compile_mojo(broken, symbol: "broken_direct_sigil")
+    assert msg =~ "sigil_test.exs:#{expected_line}"
+  end
+
+  test "inline mojo_kernel maps GPU, CPU, and gpu_launch Mojo build errors to exact Elixir file:line" do
+    x = Nx.iota({16}, type: :f32)
+
+    gpu_expected_line = line_of_marker!("inline_gpu_compile_error_marker")
+
+    gpu_err =
+      assert_raise RuntimeError, fn ->
+        Nx.Defn.jit_apply(&UsingModuleOps.broken_inline_gpu/1, [x],
+          compiler: DarkFlameMaster,
+          target: :gpu
+        )
+      end
+
+    assert Exception.message(gpu_err) =~ "sigil_test.exs:#{gpu_expected_line}"
+
+    cpu_expected_line = line_of_marker!("inline_cpu_compile_error_marker")
+
+    cpu_err =
+      assert_raise RuntimeError, fn ->
+        Nx.Defn.jit_apply(&UsingModuleOps.broken_inline_cpu/1, [x],
+          compiler: DarkFlameMaster,
+          target: :cpu
+        )
+      end
+
+    assert Exception.message(cpu_err) =~ "sigil_test.exs:#{cpu_expected_line}"
+
+    launch_expected_line = line_of_marker!("inline_gpu_launch_error_marker")
+
+    launch_err =
+      assert_raise RuntimeError, fn ->
+        Nx.Defn.jit_apply(&UsingModuleOps.broken_inline_gpu_launch/1, [x],
+          compiler: DarkFlameMaster,
+          target: :gpu
+        )
+      end
+
+    assert Exception.message(launch_err) =~ "sigil_test.exs:#{launch_expected_line}"
+  end
+
+  test "dynamic compile maps inline mojo_kernel GPU build error to exact Elixir file:line" do
+    gpu_expected_line = line_of_marker!("inline_gpu_compile_error_marker")
+
+    err =
+      assert_raise RuntimeError, fn ->
+        DarkFlameMaster.compile(
+          &UsingModuleOps.broken_inline_gpu/1,
+          [DarkFlameMaster.dyn({{:dyn, :n}}, :f32)],
+          target: :gpu
+        )
+      end
+
+    assert Exception.message(err) =~ "sigil_test.exs:#{gpu_expected_line}"
+  end
+
+  test "leading blank lines inside ~MOJO still map inline kernel build errors accurately" do
+    x = Nx.iota({8}, type: :f32)
+    expected_line = line_of_marker!("leading_blank_cpu_error_marker")
+
+    err =
+      assert_raise RuntimeError, fn ->
+        Nx.Defn.jit_apply(&UsingModuleOps.broken_leading_blank_line_cpu/1, [x],
+          compiler: DarkFlameMaster,
+          target: :cpu
+        )
+      end
+
+    assert Exception.message(err) =~ "sigil_test.exs:#{expected_line}"
+  end
+
+  test "mojo_kernel rejects invalid source option types and use DarkFlameMaster composes cleanly with import" do
+    assert_raise ArgumentError, ~r/must be a String or %DarkFlameMaster\.Mojo\{\}/, fn ->
+      DarkFlameMaster.CustomKernel.do_mojo_kernel([Nx.template({4}, :f32)],
+        output: Nx.template({4}, :f32),
+        gpu: 123
+      )
+    end
+
+    {result, _bindings} =
+      Code.eval_string("""
+      defmodule DarkFlameMaster.SigilTest.CombinedImports do
+        use DarkFlameMaster
+        import DarkFlameMaster.Sigil
+
+        def sample, do: ~MOJO(var ok = 1)
+      end
+
+      DarkFlameMaster.SigilTest.CombinedImports.sample()
+      """)
+
+    assert %Mojo{code: "var ok = 1"} = result
+  end
+end

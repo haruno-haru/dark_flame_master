@@ -3,7 +3,7 @@ defmodule DarkFlameMaster.Kernel do
   Represents an AOT-compiled Mojo shared library loaded into the BEAM via `DarkFlameMaster.NIF`.
   """
 
-  alias DarkFlameMaster.{Application, GPU, NIF, Toolchain}
+  alias DarkFlameMaster.{Application, GPU, Mojo, NIF, Toolchain}
 
   @enforce_keys [:ref, :path, :symbol, :hash, :target, :source]
   defstruct [
@@ -31,11 +31,18 @@ defmodule DarkFlameMaster.Kernel do
         }
 
   @doc """
-  Compiles Mojo source code into a shared library (with disk and in-memory caching) and loads
-  the requested C-ABI symbol.
+  Compiles Mojo source code (a string or `%DarkFlameMaster.Mojo{}`) into a shared library
+  (with disk and in-memory caching) and loads the requested C-ABI symbol.
   """
-  @spec compile(String.t(), keyword()) :: {:ok, t()} | {:error, String.t()}
-  def compile(source, opts \\ []) when is_binary(source) do
+  @spec compile(String.t() | Mojo.t(), keyword()) :: {:ok, t()} | {:error, String.t()}
+  def compile(source, opts \\ [])
+
+  def compile(%Mojo{} = mojo, opts) do
+    opts = Keyword.update(opts, :source_origins, [mojo], &[mojo | &1])
+    compile(mojo.code, opts)
+  end
+
+  def compile(source, opts) when is_binary(source) do
     symbol = Keyword.get(opts, :symbol, "dfm_entry")
     target = Keyword.get(opts, :target, :cpu)
     parallel_range? = Keyword.get(opts, :parallel_range?, false)

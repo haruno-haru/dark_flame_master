@@ -34,9 +34,23 @@ defmodule DarkFlameMaster do
     GPU,
     Graph,
     Kernel,
+    Mojo,
     Toolchain,
     Types
   }
+
+  @doc """
+  Imports `DarkFlameMaster.Sigil` (`~MOJO`) and `DarkFlameMaster.CustomKernel` (`mojo_kernel/2`),
+  and registers the accumulating `@dfm_aot` module attribute discovered by `mix dfm.compile`.
+  """
+  defmacro __using__(_opts) do
+    quote do
+      import DarkFlameMaster.Sigil, only: [sigil_MOJO: 2]
+      import DarkFlameMaster.CustomKernel, only: [mojo_kernel: 2]
+      Module.register_attribute(__MODULE__, :dfm_aot, accumulate: true)
+      @before_compile DarkFlameMaster.AOT
+    end
+  end
 
   ## Nx.Defn.Compiler delegation so `compiler: DarkFlameMaster` works directly
 
@@ -145,10 +159,10 @@ defmodule DarkFlameMaster do
   end
 
   @doc """
-  Compiles arbitrary Mojo 1.2 source code AOT into a cached native shared library and loads the
-  exported C-ABI symbol.
+  Compiles arbitrary Mojo 1.2 source code (a raw binary or `%DarkFlameMaster.Mojo{}` from
+  `~MOJO`) AOT into a cached native shared library and loads the exported C-ABI symbol.
   """
-  @spec compile_mojo(String.t(), keyword()) :: {:ok, Kernel.t()} | {:error, String.t()}
+  @spec compile_mojo(String.t() | Mojo.t(), keyword()) :: {:ok, Kernel.t()} | {:error, String.t()}
   defdelegate compile_mojo(source, opts \\ []), to: Kernel, as: :compile
 
   @doc """

@@ -481,10 +481,29 @@ defmodule DarkFlameMaster.GPU do
     end
   end
 
+  @doc false
+  @spec precompile_runtime(keyword()) ::
+          {:ok,
+           %{
+             path: String.t(),
+             cached: boolean(),
+             hash: String.t(),
+             source_path: String.t() | nil
+           }}
+          | {:error, String.t()}
+  def precompile_runtime(opts \\ []) do
+    compile_runtime_lib(opts)
+  end
+
   ## Internal Helpers
 
   defp compile_runtime_lib(opts) do
-    Toolchain.compile_shared_lib(runtime_source(), Keyword.put(opts, :target, :gpu))
+    runtime_opts =
+      opts
+      |> Keyword.delete(:source_origins)
+      |> Keyword.put(:target, :gpu)
+
+    Toolchain.compile_shared_lib(runtime_source(), runtime_opts)
   end
 
   defp with_oom_recovery(ctx, op_fun) do

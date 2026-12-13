@@ -1438,6 +1438,8 @@ defmodule DarkFlameMaster.Dynamic do
     symbol = if graph.parallel_range_eligible?, do: "dfm_entry_range", else: "dfm_entry"
     needs_cpu_ctx? = Codegen.CPU.needs_cpu_ctx?(graph)
 
+    source_origins = CustomKernel.source_origins(graph)
+
     compile_opts =
       opts
       |> Keyword.put(:target, :cpu)
@@ -1445,6 +1447,7 @@ defmodule DarkFlameMaster.Dynamic do
       |> Keyword.put(:abi, if(graph.parallel_range_eligible?, do: :range, else: :entry))
       |> Keyword.put(:parallel_range?, graph.parallel_range_eligible?)
       |> Keyword.put(:needs_cpu_ctx?, needs_cpu_ctx?)
+      |> maybe_put_source_origins(source_origins)
 
     kernel =
       case Kernel.compile(source, compile_opts) do
@@ -1520,11 +1523,18 @@ defmodule DarkFlameMaster.Dynamic do
     do_sync = if sync?, do: 1, else: 0
     output_backend = Keyword.get(opts, :output_backend, :auto)
     scratch_bytes_expr = Codegen.GPU.scratch_bytes(graph)
+    gpu_compile_opts = maybe_put_source_origins(opts, CustomKernel.source_origins(graph))
 
     gpu_kernel =
-      case GPU.compile_kernel(source, opts) do
-        {:ok, entry} -> entry
-        {:error, reason} -> raise RuntimeError, "Mojo GPU compilation failed: #{inspect(reason)}"
+      case GPU.compile_kernel(source, gpu_compile_opts) do
+        {:ok, entry} ->
+          entry
+
+        {:error, reason} when is_binary(reason) ->
+          raise RuntimeError, "Mojo GPU compilation failed:\n#{reason}"
+
+        {:error, reason} ->
+          raise RuntimeError, "Mojo GPU compilation failed: #{inspect(reason)}"
       end
 
     embedded_gpu_bufs =
@@ -1878,6 +1888,12 @@ defmodule DarkFlameMaster.Dynamic do
 
   defp tensor_to_binary(%Nx.Tensor{} = tensor) do
     tensor |> Nx.devectorize() |> Nx.to_binary()
+  end
+
+  defp maybe_put_source_origins(opts, []), do: opts
+
+  defp maybe_put_source_origins(opts, origins) do
+    Keyword.update(opts, :source_origins, origins, &(origins ++ &1))
   end
 
   defp wrap_arity(0, f), do: fn -> f.([]) end

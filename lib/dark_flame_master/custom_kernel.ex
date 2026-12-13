@@ -43,17 +43,22 @@ defmodule DarkFlameMaster.CustomKernel do
 
   import Nx.Defn, only: [deftransform: 2]
 
+  alias DarkFlameMaster.{Graph, Mojo}
+
   @enforce_keys [:output_template]
   defstruct [
     :name,
     :output_template,
     :gpu,
+    :gpu_origin,
     :gpu_symbol,
     :gpu_launch,
+    :gpu_launch_origin,
     :grid_dim,
     :block_dim,
     :shared_mem_bytes,
     :cpu,
+    :cpu_origin,
     :cpu_symbol,
     :cpu_raises?,
     dynamic_args: [],
@@ -75,12 +80,15 @@ defmodule DarkFlameMaster.CustomKernel do
           name: String.t() | nil,
           output_template: Nx.Container.t(),
           gpu: String.t() | nil,
+          gpu_origin: Mojo.t() | nil,
           gpu_symbol: String.t() | nil,
           gpu_launch: String.t() | nil,
+          gpu_launch_origin: Mojo.t() | nil,
           grid_dim: dim() | nil,
           block_dim: dim() | nil,
           shared_mem_bytes: non_neg_integer() | nil,
           cpu: String.t() | nil,
+          cpu_origin: Mojo.t() | nil,
           cpu_symbol: String.t() | nil,
           cpu_raises?: boolean(),
           dynamic_args: [integer() | DarkFlameMaster.SymDim.t()],
@@ -130,9 +138,9 @@ defmodule DarkFlameMaster.CustomKernel do
         raise ArgumentError,
               "mojo_kernel/2 requires an :output Nx.template (or tuple of templates)"
 
-    gpu_src = Keyword.get(opts, :gpu)
-    gpu_launch = Keyword.get(opts, :gpu_launch)
-    cpu_src = Keyword.get(opts, :cpu)
+    {gpu_src, gpu_origin} = validate_source_opt(opts, :gpu)
+    {gpu_launch, gpu_launch_origin} = validate_source_opt(opts, :gpu_launch)
+    {cpu_src, cpu_origin} = validate_source_opt(opts, :cpu)
     fallback = Keyword.get(opts, :fallback)
 
     if is_nil(gpu_src) and is_nil(gpu_launch) and is_nil(cpu_src) do
@@ -178,12 +186,15 @@ defmodule DarkFlameMaster.CustomKernel do
       name: Keyword.get(opts, :name),
       output_template: output,
       gpu: gpu_src,
+      gpu_origin: gpu_origin,
       gpu_symbol: gpu_symbol,
       gpu_launch: gpu_launch,
+      gpu_launch_origin: gpu_launch_origin,
       grid_dim: Keyword.get(opts, :grid_dim),
       block_dim: Keyword.get(opts, :block_dim),
       shared_mem_bytes: Keyword.get(opts, :shared_mem_bytes),
       cpu: cpu_src,
+      cpu_origin: cpu_origin,
       cpu_symbol: cpu_symbol,
       cpu_raises?: cpu_raises?,
       dynamic_args: dynamic_args,
@@ -226,6 +237,58 @@ defmodule DarkFlameMaster.CustomKernel do
 
   def supports_target?(%__MODULE__{cpu: c}, :cpu),
     do: is_binary(c)
+
+  @doc false
+  @spec source_origins(Graph.t()) :: [Mojo.t()]
+  def source_origins(%Graph{target: :gpu} = graph) do
+    specs =
+      graph
+      |> Graph.all_stages()
+      |> Enum.flat_map(fn
+        {:custom_kernel, %{spec: %__MODULE__{} = spec}} -> [spec]
+        _ -> []
+      end)
+
+    gpu_origins =
+      Enum.flat_map(specs, fn
+        %{gpu_origin: %Mojo{} = origin} -> [origin]
+        _ -> []
+      end)
+
+    launch_origins =
+      Enum.flat_map(specs, fn
+        %{gpu_launch_origin: %Mojo{} = origin} -> [origin]
+        _ -> []
+      end)
+
+    gpu_origins ++ launch_origins
+  end
+
+  def source_origins(%Graph{target: :cpu} = graph) do
+    graph
+    |> Graph.all_stages()
+    |> Enum.flat_map(fn
+      {:custom_kernel, %{spec: %__MODULE__{cpu_origin: %Mojo{} = origin}}} -> [origin]
+      _ -> []
+    end)
+  end
+
+  defp validate_source_opt(opts, key) do
+    case Keyword.get(opts, key) do
+      nil ->
+        {nil, nil}
+
+      %Mojo{code: code} = mojo when is_binary(code) ->
+        {code, mojo}
+
+      src when is_binary(src) ->
+        {src, nil}
+
+      other ->
+        raise ArgumentError,
+              "mojo_kernel/2 #{inspect(key)} must be a String or %DarkFlameMaster.Mojo{}, got: #{inspect(other)}"
+    end
+  end
 
   defp extract_first_def_name!(source, key) do
     case Regex.run(~r/^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\(\[]/m, source) do
