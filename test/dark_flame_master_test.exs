@@ -306,15 +306,20 @@ defmodule DarkFlameMasterTest do
           target: :gpu
         )
 
-      if DarkFlameMaster.Toolchain.mojo_v14?() do
-        if :os.type() == {:unix, :darwin} do
+      cond do
+        DarkFlameMaster.Toolchain.apple_fallback_gpu?() ->
+          assert gpu_mojo =~ "enqueue_apple_matmul_8x8["
           assert gpu_mojo =~ "def _gpu_stage_0_ep("
-        else
+
+        DarkFlameMaster.Toolchain.mojo_v14?() and :os.type() == {:unix, :darwin} ->
+          assert gpu_mojo =~ "def _gpu_stage_0_ep("
+
+        DarkFlameMaster.Toolchain.mojo_v14?() ->
           assert gpu_mojo =~ "_ep_0, ctx[]"
-        end
-      else
-        assert gpu_mojo =~ "elementwise_compute_lambda_fn=_ep_"
-        assert gpu_mojo =~ "@__copy_capture("
+
+        true ->
+          assert gpu_mojo =~ "elementwise_compute_lambda_fn=_ep_"
+          assert gpu_mojo =~ "@__copy_capture("
       end
 
       # Default CPU target keeps matmul unfused so MAX hits vendor BLAS/AMX, while explicit opt-in fuses.
@@ -346,6 +351,8 @@ defmodule DarkFlameMasterTest do
       Apple Silicon GPU:
         apple-m1         - Apple M1
         apple-m1-metal4  - Apple M1 (Metal 4.0 / macOS 26+)
+        apple-m4         - Apple M4
+        apple-m4-metal4  - Apple M4 (Metal 4.0 / macOS 26+)
         apple-m5         - Apple M5
         apple-m5-metal4  - Apple M5 (Metal 4.0 / macOS 26+)
       """
@@ -367,6 +374,24 @@ defmodule DarkFlameMasterTest do
                supported,
                25
              ) == "apple-m5"
+
+      assert DarkFlameMaster.Toolchain.resolve_apple_silicon_fallback(
+               "Apple A18 Pro",
+               supported,
+               26
+             ) == "apple-m4-metal4"
+
+      assert DarkFlameMaster.Toolchain.resolve_apple_silicon_fallback(
+               "Apple A18 Pro",
+               supported,
+               25
+             ) == "apple-m4"
+
+      assert DarkFlameMaster.Toolchain.resolve_apple_silicon_fallback(
+               "Apple A18 Pro",
+               supported <> "  apple-a18-metal4 - Apple A18\n",
+               26
+             ) == nil
     end
 
     test "validate_mojo_version accepts SemVer >= 1.2 and rejects legacy CalVer 25.x and pre-1.2" do

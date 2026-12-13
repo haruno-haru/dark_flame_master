@@ -27,6 +27,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_bmm? = uses_linalg_bmm?(graph)
     uses_fa? = uses_flash_attention?(graph)
     fa_masks = flash_attention_masks(graph)
+    apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?()
     uses_tile_tensor? = uses_matmul? or uses_bmm? or uses_fa?
     uses_smem? = uses_shared_memory?(graph)
     uses_atomic? = uses_atomic?(graph)
@@ -39,7 +40,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.unzip()
 
     launches_blob = Enum.join(launch_stmts, "\n")
-    uses_coord? = uses_fused_matmul? or String.contains?(launches_blob, "Coord(")
+    uses_apple_8x8? = String.contains?(launches_blob, "enqueue_apple_matmul_8x8[")
+    uses_apple_fb_kernel? = String.contains?(launches_blob, "_dfm_apple_gemm_fb[")
+
+    uses_coord? =
+      (uses_fused_matmul? and not apple_fb?) or String.contains?(launches_blob, "Coord(")
+
     uses_idx? = String.contains?(launches_blob, "Idx[")
 
     layout_import =
@@ -83,9 +89,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
           gpu_import,
           if(uses_smem?, do: "from max.gpu.memory import AddressSpace"),
           layout_import,
-          if(uses_matmul?, do: "from linalg.matmul import matmul"),
-          if(uses_bmm?, do: "from linalg.bmm import batched_matmul"),
-          if(uses_fa?, do: "from nn.attention.gpu.mha import flash_attention"),
+          if(uses_apple_8x8?,
+            do: "from linalg.matmul.gpu.apple import enqueue_apple_matmul_8x8"
+          ),
+          if(uses_matmul? and not apple_fb?, do: "from linalg.matmul import matmul"),
+          if(uses_bmm? and not apple_fb?, do: "from linalg.bmm import batched_matmul"),
+          if(uses_fa? and not apple_fb?, do: "from nn.attention.gpu.mha import flash_attention"),
+          if(uses_fa? and apple_fb?, do: "from nn.attention.gpu.mha import mha_gpu_naive"),
           if(fa_masks != [],
             do: "from nn.attention.mha_mask import #{Enum.join(fa_masks, ", ")}"
           ),
@@ -96,8 +106,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ] ++ custom_imports
       )
 
+    apple_fb_kernel = if uses_apple_fb_kernel?, do: emit_apple_gemm_fb_kernel(), else: ""
+
     kernels_code =
-      kernel_defs
+      ([apple_fb_kernel] ++ kernel_defs)
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n\n")
 
@@ -3414,6 +3426,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
     mask_ctor = if st.mask_kind == :causal, do: "CausalMask()", else: "NullMask()"
     scale_lit = Types.format_literal(st.scale, {:f, 32})
     layout = SymDim.to_mojo_row_major([1, st.seq, st.heads, st.head_dim])
+    s_e = SymDim.to_mojo_int(st.seq)
+    h_e = SymDim.to_mojo_int(st.heads)
+    d_e = SymDim.to_mojo_int(st.head_dim)
+
+    fa_call =
+      if DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
+        "mha_gpu_naive(_faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, _fao_#{st.id}, #{scale_lit}, 1, #{s_e}, #{s_e}, #{h_e}, #{d_e}, 1, ctx[])"
+      else
+        "flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])"
+      end
 
     launch =
       """
@@ -3421,7 +3443,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _fak_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.k}.unsafe_ptr())), #{layout})
               var _fav_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.v}.unsafe_ptr())), #{layout})
               var _fao_#{st.id} = TileTensor(d_#{st.out_node}, #{layout})
-              flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])
+              #{fa_call}
       """
       |> String.trim_trailing()
       |> guard_launch([st.seq])
@@ -3519,6 +3541,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     total_cnt = SymDim.to_mojo_int(SymDim.max_one(total))
 
+    h_e = SymDim.to_mojo_int(h)
+    d_e = SymDim.to_mojo_int(d)
+
+    fa_call =
+      if DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
+        "mha_gpu_naive(_faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, _fao_#{st.id}, #{scale_lit}, 1, #{s_e}, #{s_e}, #{h_e}, #{d_e}, 1, ctx[])"
+      else
+        "flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])"
+      end
+
     launch =
       """
               var _dfaq_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(q_off)}).unsafe_bitcast[Float32](), #{total_cnt}, owning=False)
@@ -3528,11 +3560,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
               ctx[].enqueue_function[#{k_hsd_to_shd}](#{Enum.join(a1_q, ", ")}, grid_dim=#{grid_vec}, block_dim=#{@block_1d})
               ctx[].enqueue_function[#{k_hds_to_shd}](#{Enum.join(a2, ", ")}, grid_dim=#{grid_sc}, block_dim=#{@block_1d})
               ctx[].enqueue_function[#{k_hsd_to_shd}](#{Enum.join(a1_v, ", ")}, grid_dim=#{grid_vec}, block_dim=#{@block_1d})
-              var _faq_#{st.id} = TileTensor(_dfaq_#{st.id}, #{layout})
-              var _fak_#{st.id} = TileTensor(_dfak_#{st.id}, #{layout})
-              var _fav_#{st.id} = TileTensor(_dfav_#{st.id}, #{layout})
+              var _faq_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(_dfaq_#{st.id}.unsafe_ptr())), #{layout})
+              var _fak_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(_dfak_#{st.id}.unsafe_ptr())), #{layout})
+              var _fav_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(_dfav_#{st.id}.unsafe_ptr())), #{layout})
               var _fao_#{st.id} = TileTensor(_dfao_#{st.id}, #{layout})
-              flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])
+              #{fa_call}
               ctx[].enqueue_function[#{k_shd_to_hsd}](#{Enum.join(a3, ", ")}, grid_dim=#{grid_vec}, block_dim=#{@block_1d})
       """
       |> String.trim_trailing()
@@ -3828,20 +3860,99 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp batched_float_gemm?(st), do: batched_gemm?(st) and st.type in [{:f, 32}, {:f, 64}]
 
+  defp emit_apple_gemm_fb_kernel do
+    """
+    def _dfm_apple_gemm_fb[dtype: DType](
+        a: Pointer[Scalar[dtype], MutAnyOrigin],
+        b: Pointer[Scalar[dtype], MutAnyOrigin],
+        c: Pointer[Scalar[dtype], MutAnyOrigin],
+        m: Int64,
+        n: Int64,
+        k: Int64,
+    ):
+        var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
+        var total = Int(m) * Int(n)
+        if idx < total:
+            var row = idx // Int(n)
+            var col = idx % Int(n)
+            var acc = Scalar[dtype](0)
+            var a_base = row * Int(k)
+            for kk in range(Int(k)):
+                acc += a[unsafe_offset=a_base + kk] * b[unsafe_offset=kk * Int(n) + col]
+            c[unsafe_offset=idx] = acc
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_apple_fallback_matmul_call(id, dt, sc, a_buf, b_buf, c_buf, m, n, k, indent) do
+    m_e = SymDim.to_mojo_int(m)
+    n_e = SymDim.to_mojo_int(n)
+    k_e = SymDim.to_mojo_int(k)
+
+    call_8x8 = fn ind ->
+      """
+      #{ind}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+      #{ind}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
+      #{ind}var _tc_#{id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
+      #{ind}enqueue_apple_matmul_8x8[transpose_b=False](_tc_#{id}, _ta_#{id}, _tb_#{id}, #{m_e}, #{n_e}, #{k_e}, ctx[])
+      """
+      |> String.trim_trailing()
+    end
+
+    call_fb = fn ind ->
+      "#{ind}ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)"
+    end
+
+    cond do
+      is_integer(m) and is_integer(n) and is_integer(k) ->
+        if m > 1 and n > 1 and k >= 16 and rem(k, 16) == 0 do
+          call_8x8.(indent)
+        else
+          call_fb.(indent)
+        end
+
+      true ->
+        """
+        #{indent}if (#{m_e}) > 1 and (#{n_e}) > 1 and (#{k_e}) >= 16 and ((#{k_e}) % 16 == 0):
+        #{call_8x8.(indent <> "    ")}
+        #{indent}else:
+        #{call_fb.(indent <> "    ")}
+        """
+        |> String.trim_trailing()
+    end
+  end
+
   defp emit_linalg_gemm_2d(st) do
     {m, k} = st.lhs_shape
     {_k, n} = st.rhs_shape
+    dt = Types.mojo_dtype(st.type)
     sc = Types.mojo_scalar(st.type)
 
     launch =
-      """
-              var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-              var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
-              var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-              #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])", else: "matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"}
-      """
-      |> String.trim_trailing()
-      |> guard_launch([m, k, n])
+      if DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
+        emit_apple_fallback_matmul_call(
+          st.id,
+          dt,
+          sc,
+          "d_#{st.lhs}",
+          "d_#{st.rhs}",
+          "d_#{st.out_node}",
+          m,
+          n,
+          k,
+          "        "
+        )
+        |> guard_launch([m, k, n])
+      else
+        """
+                var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
+                var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+                #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])", else: "matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"}
+        """
+        |> String.trim_trailing()
+        |> guard_launch([m, k, n])
+      end
 
     {"", launch}
   end
@@ -3852,14 +3963,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {_k, n} = dot.rhs_shape
     sc = Types.mojo_scalar(dot.type)
     v14? = DarkFlameMaster.Toolchain.mojo_v14?()
+    apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?()
 
     ptr_fn = fn id -> "_ep#{st.id}_p_#{id}" end
     {captured_ids, ep_fn_code} = Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "        ")
 
     # On macOS Metal with Mojo >= 1.4, runtime host_args closures do not bind captured
-    # external MTLBuffer pointers as resident resources. Pure/constant epilogues still fuse
-    # directly into matmul, while external-buffer epilogues run in-place right after matmul.
-    if v14? and :os.type() == {:unix, :darwin} and captured_ids != [] do
+    # external MTLBuffer pointers as resident resources. Fallback Apple Silicon GPUs also
+    # dispatch directly via enqueue_apple_matmul_8x8 followed by the in-place epilogue kernel.
+    if apple_fb? or (v14? and :os.type() == {:unix, :darwin} and captured_ids != []) do
       {_, mm_launch} = emit_linalg_gemm_2d(%{dot | id: st.id, out_node: st.out_node})
       {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
       {ep_kernel, mm_launch <> "\n" <> ep_launch}
@@ -4019,8 +4131,39 @@ defmodule DarkFlameMaster.Codegen.GPU do
     mk_bytes = SymDim.to_mojo_int(SymDim.mul(mk, bw))
     kn_bytes = SymDim.to_mojo_int(SymDim.mul(kn, bw))
     mn_bytes = SymDim.to_mojo_int(SymDim.mul(mn, bw))
+    mk_cnt = SymDim.to_mojo_int(SymDim.max_one(mk))
+    kn_cnt = SymDim.to_mojo_int(SymDim.max_one(kn))
     mn_cnt = SymDim.to_mojo_int(SymDim.max_one(mn))
     b_e = SymDim.to_mojo_int(batch_total)
+    apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?()
+
+    apple_loop_block = fn indent ->
+      mm_call =
+        emit_apple_fallback_matmul_call(
+          "#{st.id}_b",
+          dt,
+          sc,
+          "_va_#{st.id}",
+          "_vb_#{st.id}",
+          "_vc_#{st.id}",
+          m,
+          n,
+          k,
+          indent <> "    "
+        )
+
+      """
+      #{indent}var _ba_#{st.id} = Int(d_#{st.lhs}.unsafe_ptr())
+      #{indent}var _bb_#{st.id} = Int(d_#{st.rhs}.unsafe_ptr())
+      #{indent}var _bc_#{st.id} = Int(d_#{st.out_node}.unsafe_ptr())
+      #{indent}for _bi_#{st.id} in range(#{b_e}):
+      #{indent}    var _va_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{mk_cnt}, owning=False)
+      #{indent}    var _vb_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{kn_cnt}, owning=False)
+      #{indent}    var _vc_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)
+      #{mm_call}
+      """
+      |> String.trim_trailing()
+    end
 
     loop_block = fn indent ->
       """
@@ -4048,6 +4191,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     launch =
       cond do
+        apple_fb? ->
+          apple_loop_block.("        ")
+
         dynamic_batch_float_gemm?(st) ->
           """
                   if #{b_e} <= 64:

@@ -809,42 +809,80 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
+  @doc """
+  Returns `true` on macOS when the host Apple Silicon GPU is not natively listed in Mojo's
+  accelerator table and therefore uses a fallback `--target-accelerator` target.
+  """
+  @spec apple_fallback_gpu?() :: boolean()
+  def apple_fallback_gpu? do
+    case :os.type() do
+      {:unix, :darwin} ->
+        case find_mojo() do
+          {:ok, mojo} -> resolve_darwin_fallback_accelerator(mojo) != nil
+          _ -> false
+        end
+
+      _ ->
+        false
+    end
+  end
+
   @doc false
   def resolve_apple_silicon_fallback(brand_string, supported_output, macos_major) do
-    with [_, gen_str] <- Regex.run(~r/Apple\s+M(\d+)/i, brand_string),
-         {gen, ""} <- Integer.parse(gen_str) do
-      supported =
-        Regex.scan(~r/\b(apple-m(\d+)(?:-metal4)?)\b/, supported_output)
-        |> Enum.map(fn [_, name, n_str] -> {String.to_integer(n_str), name} end)
+    supported =
+      Regex.scan(~r/\b(apple-m(\d+)(?:-metal4)?)\b/, supported_output)
+      |> Enum.map(fn [_, name, n_str] -> {String.to_integer(n_str), name} end)
 
+    if supported == [] do
+      nil
+    else
       supported_gens = supported |> Enum.map(&elem(&1, 0)) |> MapSet.new()
+      names = supported |> Enum.map(&elem(&1, 1)) |> MapSet.new()
+      max_gen = supported |> Enum.map(&elem(&1, 0)) |> Enum.max()
 
       cond do
-        MapSet.member?(supported_gens, gen) ->
-          nil
+        match = Regex.run(~r/Apple\s+M(\d+)/i, brand_string) ->
+          [_, gen_str] = match
+          {gen, ""} = Integer.parse(gen_str)
 
-        supported == [] ->
-          nil
-
-        true ->
-          max_gen = supported |> Enum.map(&elem(&1, 0)) |> Enum.max()
-
-          if gen > max_gen do
-            names = supported |> Enum.map(&elem(&1, 1)) |> MapSet.new()
-            metal4 = "apple-m#{max_gen}-metal4"
-            base = "apple-m#{max_gen}"
-
-            cond do
-              macos_major >= 26 and MapSet.member?(names, metal4) -> metal4
-              MapSet.member?(names, base) -> base
-              true -> nil
-            end
+          if not MapSet.member?(supported_gens, gen) and gen > max_gen do
+            pick_apple_target(max_gen, names, macos_major)
           else
             nil
           end
+
+        match = Regex.run(~r/Apple\s+A(\d+)/i, brand_string) ->
+          [_, gen_str] = match
+          {a_gen, ""} = Integer.parse(gen_str)
+
+          if Regex.match?(~r/\bapple-a#{a_gen}(?:-metal4)?\b/, supported_output) do
+            nil
+          else
+            # Map Apple A-series GPU generations to their M-series equivalent (A14->M1, A18->M4, A19->M5).
+            desired = max(1, min(max_gen, a_gen - 14))
+
+            chosen =
+              supported_gens
+              |> Enum.filter(&(&1 <= desired))
+              |> Enum.max(fn -> Enum.min(supported_gens) end)
+
+            pick_apple_target(chosen, names, macos_major)
+          end
+
+        true ->
+          nil
       end
-    else
-      _ -> nil
+    end
+  end
+
+  defp pick_apple_target(gen, names, macos_major) do
+    metal4 = "apple-m#{gen}-metal4"
+    base = "apple-m#{gen}"
+
+    cond do
+      macos_major >= 26 and MapSet.member?(names, metal4) -> metal4
+      MapSet.member?(names, base) -> base
+      true -> nil
     end
   end
 
