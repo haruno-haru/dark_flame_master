@@ -1,10 +1,10 @@
 defmodule DarkFlameMaster.SigilTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import ExUnit.CaptureIO
   import DarkFlameMaster.Sigil
 
-  alias DarkFlameMaster.{Mojo, Toolchain}
+  alias DarkFlameMaster.{Mojo, Sigil, Toolchain}
 
   defmodule UsingModuleOps do
     import Nx.Defn
@@ -276,27 +276,28 @@ defmodule DarkFlameMaster.SigilTest do
     assert err_g.line == 24
     assert err_g.description =~ "lib/check_gpu_fixture.ex:24"
 
-    # DFM_CHECK_MOJO=0 disables compile-time checking cleanly.
-    prev = System.get_env("DFM_CHECK_MOJO")
-    System.put_env("DFM_CHECK_MOJO", "0")
+    # Disabling compile-time checks skips invalid snippets cleanly (via env override and config).
+    unchecked_code = """
+    def unchecked_bad() -> Int:
+        return "ignored_when_disabled"
+    """
 
-    try do
-      {val, _} =
-        Code.eval_string("""
-        import DarkFlameMaster.Sigil
-        ~MOJO\"\"\"
-        def unchecked_bad() -> Int:
-            return "ignored_when_disabled"
-        \"\"\"c
-        """)
+    unchecked_mojo = %Mojo{
+      code: unchecked_code,
+      file: "lib/check_disabled_fixture.ex",
+      line: 1
+    }
 
-      assert %Mojo{code: c_str} = val
-      assert c_str =~ "unchecked_bad"
-    after
-      if prev == nil,
-        do: System.delete_env("DFM_CHECK_MOJO"),
-        else: System.put_env("DFM_CHECK_MOJO", prev)
-    end
+    assert :ok == Toolchain.check_source(unchecked_mojo, :standalone, env_check: "0")
+
+    val =
+      expand_heredoc(unchecked_code, ~c"c", "lib/check_disabled_fixture.ex", 1,
+        env_check: nil,
+        mojo_sigils: [check: false]
+      )
+
+    assert %Mojo{code: c_str} = val
+    assert c_str =~ "unchecked_bad"
   end
 
   test "Mojo.map_error_lines rewrites mapped lines and leaves unmapped lines intact" do
@@ -520,285 +521,290 @@ defmodule DarkFlameMaster.SigilTest do
     assert %Mojo{code: "var ok = 1"} = result
   end
 
-  defp with_app_env(key, value, fun) do
-    prev = Application.fetch_env(:dark_flame_master, key)
-    Application.put_env(:dark_flame_master, key, value)
-
-    try do
-      fun.()
-    after
-      case prev do
-        {:ok, old} -> Application.put_env(:dark_flame_master, key, old)
-        :error -> Application.delete_env(:dark_flame_master, key)
-      end
-    end
-  end
-
-  defp with_check_env(value, fun) do
-    prev = System.get_env("DFM_CHECK_MOJO")
-
-    if value == nil do
-      System.delete_env("DFM_CHECK_MOJO")
-    else
-      System.put_env("DFM_CHECK_MOJO", value)
-    end
-
-    try do
-      fun.()
-    after
-      if prev == nil do
-        System.delete_env("DFM_CHECK_MOJO")
-      else
-        System.put_env("DFM_CHECK_MOJO", prev)
-      end
-    end
+  defp expand_heredoc(code, modifiers, file, line, opts) do
+    caller = %{__ENV__ | file: file, line: line}
+    ast = Sigil.expand_mojo(code, [delimiter: "\"\"\""], modifiers, caller, opts)
+    {val, _} = Code.eval_quoted(ast)
+    val
   end
 
   test "Toolchain.mojo_sigils_config normalizes options and rejects invalid configuration" do
-    with_check_env(nil, fn ->
-      assert Toolchain.mojo_sigils_config() == %{
-               check: [:cpu, :gpu],
-               on_error: :raise,
-               on_missing_mojo: :raise,
-               prelude: %{cpu: [], gpu: []},
-               cache: true
-             }
+    assert Toolchain.mojo_sigils_config(env_check: nil) == %{
+             check: [:cpu, :gpu],
+             on_error: :raise,
+             on_missing_mojo: :raise,
+             prelude: %{cpu: [], gpu: []},
+             cache: true
+           }
 
-      assert Toolchain.mojo_sigils_config(
-               mojo_sigils: [
-                 check: :cpu,
-                 on_error: :warn,
-                 on_missing_mojo: :ignore,
-                 prelude: "from std.math import exp\n",
-                 cache: false
-               ]
-             ) == %{
-               check: [:cpu],
+    assert Toolchain.mojo_sigils_config(
+             env_check: nil,
+             mojo_sigils: [
+               check: :cpu,
                on_error: :warn,
                on_missing_mojo: :ignore,
-               prelude: %{cpu: ["from std.math import exp"], gpu: ["from std.math import exp"]},
+               prelude: "from std.math import exp\n",
                cache: false
-             }
+             ]
+           ) == %{
+             check: [:cpu],
+             on_error: :warn,
+             on_missing_mojo: :ignore,
+             prelude: %{cpu: ["from std.math import exp"], gpu: ["from std.math import exp"]},
+             cache: false
+           }
 
-      assert Toolchain.mojo_sigils_config(
-               mojo_sigils: [
-                 check: false,
-                 prelude: [gpu: ["from std.math import exp"]]
-               ]
-             ) == %{
-               check: [],
-               on_error: :raise,
-               on_missing_mojo: :raise,
-               prelude: %{cpu: [], gpu: ["from std.math import exp"]},
-               cache: true
-             }
+    assert Toolchain.mojo_sigils_config(
+             env_check: nil,
+             mojo_sigils: [
+               check: false,
+               prelude: [gpu: ["from std.math import exp"]]
+             ]
+           ) == %{
+             check: [],
+             on_error: :raise,
+             on_missing_mojo: :raise,
+             prelude: %{cpu: [], gpu: ["from std.math import exp"]},
+             cache: true
+           }
 
-      assert_raise ArgumentError, ~r/unknown :mojo_sigils option/, fn ->
-        Toolchain.mojo_sigils_config(mojo_sigils: [bogus: true])
-      end
+    assert_raise ArgumentError, ~r/unknown :mojo_sigils option/, fn ->
+      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [bogus: true])
+    end
 
-      assert_raise ArgumentError, ~r/invalid :mojo_sigils :check target/, fn ->
-        Toolchain.mojo_sigils_config(mojo_sigils: [check: [:tpu]])
-      end
+    assert_raise ArgumentError, ~r/invalid :mojo_sigils :check target/, fn ->
+      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [check: [:tpu]])
+    end
 
-      assert_raise ArgumentError, ~r/invalid :mojo_sigils :on_error/, fn ->
-        Toolchain.mojo_sigils_config(mojo_sigils: [on_error: :ignore])
-      end
+    assert_raise ArgumentError, ~r/invalid :mojo_sigils :on_error/, fn ->
+      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [on_error: :ignore])
+    end
 
-      assert_raise ArgumentError, ~r/invalid :mojo_sigils :on_missing_mojo/, fn ->
-        Toolchain.mojo_sigils_config(mojo_sigils: [on_missing_mojo: :crash])
-      end
+    assert_raise ArgumentError, ~r/invalid :mojo_sigils :on_missing_mojo/, fn ->
+      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [on_missing_mojo: :crash])
+    end
 
-      assert_raise ArgumentError, ~r/invalid :mojo_sigils :cache/, fn ->
-        Toolchain.mojo_sigils_config(mojo_sigils: [cache: :yes])
-      end
+    assert_raise ArgumentError, ~r/invalid :mojo_sigils :cache/, fn ->
+      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [cache: :yes])
+    end
 
-      assert_raise ArgumentError, ~r/invalid :mojo_sigils :prelude key/, fn ->
-        Toolchain.mojo_sigils_config(mojo_sigils: [prelude: [tpu: ["import foo"]]])
-      end
-    end)
+    assert_raise ArgumentError, ~r/invalid :mojo_sigils :prelude key/, fn ->
+      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [prelude: [tpu: ["import foo"]]])
+    end
 
-    with_check_env("bogus_target", fn ->
-      assert_raise ArgumentError, ~r/invalid DFM_CHECK_MOJO target/, fn ->
-        Toolchain.mojo_sigils_config()
-      end
-    end)
+    assert_raise ArgumentError, ~r/invalid DFM_CHECK_MOJO target/, fn ->
+      Toolchain.mojo_sigils_config(env_check: "bogus_target")
+    end
   end
 
   test "mojo_sigils :check scopes compile-time checks by target and DFM_CHECK_MOJO overrides it" do
-    broken_c = """
-    import DarkFlameMaster.Sigil
-    ~MOJO\"\"\"
+    broken_c_code = """
     def broken_scoped_c() -> Int:
         return "not_an_int"
-    \"\"\"c
     """
 
-    broken_g = """
-    import DarkFlameMaster.Sigil
-    ~MOJO\"\"\"
+    broken_g_code = """
     def broken_scoped_g(dst: Pointer[Float32, MutAnyOrigin]):
         var i = Int(block_idx.x * block_dim.x + thread_idx.x)
         dst[unsafe_offset=i] = undefined_gpu_ident
-    \"\"\"g
     """
 
-    with_check_env(nil, fn ->
-      with_app_env(:mojo_sigils, [check: [:cpu]], fn ->
-        assert_raise CompileError, fn -> Code.eval_string(broken_c) end
-        {%Mojo{}, _} = Code.eval_string(broken_g)
-      end)
+    assert_raise CompileError, fn ->
+      expand_heredoc(broken_c_code, ~c"c", "lib/scoped_c.ex", 1,
+        env_check: nil,
+        mojo_sigils: [check: [:cpu]]
+      )
+    end
 
-      with_app_env(:mojo_sigils, [check: [:gpu]], fn ->
-        {%Mojo{}, _} = Code.eval_string(broken_c)
-        assert_raise CompileError, fn -> Code.eval_string(broken_g) end
-      end)
+    assert %Mojo{} =
+             expand_heredoc(broken_g_code, ~c"g", "lib/scoped_g.ex", 1,
+               env_check: nil,
+               mojo_sigils: [check: [:cpu]]
+             )
 
-      with_app_env(:mojo_sigils, [check: false], fn ->
-        {%Mojo{}, _} = Code.eval_string(broken_c)
-        {%Mojo{}, _} = Code.eval_string(broken_g)
-      end)
-    end)
+    assert %Mojo{} =
+             expand_heredoc(broken_c_code, ~c"c", "lib/scoped_c.ex", 1,
+               env_check: nil,
+               mojo_sigils: [check: [:gpu]]
+             )
 
-    # DFM_CHECK_MOJO overrides application config.
-    with_app_env(:mojo_sigils, [check: [:cpu]], fn ->
-      with_check_env("gpu", fn ->
-        {%Mojo{}, _} = Code.eval_string(broken_c)
-        assert_raise CompileError, fn -> Code.eval_string(broken_g) end
-      end)
-    end)
+    assert_raise CompileError, fn ->
+      expand_heredoc(broken_g_code, ~c"g", "lib/scoped_g.ex", 1,
+        env_check: nil,
+        mojo_sigils: [check: [:gpu]]
+      )
+    end
+
+    assert %Mojo{} =
+             expand_heredoc(broken_c_code, ~c"c", "lib/scoped_c.ex", 1,
+               env_check: nil,
+               mojo_sigils: [check: false]
+             )
+
+    assert %Mojo{} =
+             expand_heredoc(broken_g_code, ~c"g", "lib/scoped_g.ex", 1,
+               env_check: nil,
+               mojo_sigils: [check: false]
+             )
+
+    # DFM_CHECK_MOJO overrides :mojo_sigils :check configuration.
+    broken_c_mojo = %Mojo{code: broken_c_code, file: "lib/check_override_c.ex", line: 1}
+    broken_g_mojo = %Mojo{code: broken_g_code, file: "lib/check_override_g.ex", line: 1}
+
+    assert Toolchain.mojo_sigils_config(mojo_sigils: [check: [:cpu]], env_check: "gpu").check == [
+             :gpu
+           ]
+
+    assert Toolchain.mojo_sigils_config(mojo_sigils: [check: [:cpu]], env_check: "0").check == []
+
+    assert Toolchain.mojo_sigils_config(mojo_sigils: [check: [:cpu]], env_check: "all").check == [
+             :cpu,
+             :gpu
+           ]
+
+    assert Toolchain.mojo_sigils_config(mojo_sigils: [check: [:cpu]], env_check: "cpu,gpu").check ==
+             [:cpu, :gpu]
+
+    assert :ok ==
+             Toolchain.check_source(broken_c_mojo, :standalone,
+               mojo_sigils: [check: [:cpu]],
+               env_check: "gpu"
+             )
+
+    assert {:error, _} =
+             Toolchain.check_source(broken_g_mojo, :gpu_kernel,
+               mojo_sigils: [check: [:cpu]],
+               env_check: "gpu"
+             )
+
+    assert :ok ==
+             Toolchain.check_source(broken_c_mojo, :standalone,
+               mojo_sigils: [check: [:cpu]],
+               env_check: "0"
+             )
+
+    assert :ok ==
+             Toolchain.check_source(broken_g_mojo, :gpu_kernel,
+               mojo_sigils: [check: [:cpu]],
+               env_check: "0"
+             )
   end
 
   test "mojo_sigils :on_error :warn emits warning with mapped Elixir file:line instead of raising" do
-    with_check_env(nil, fn ->
-      with_app_env(:mojo_sigils, [check: [:cpu], on_error: :warn], fn ->
-        stderr =
-          capture_io(:stderr, fn ->
-            {val, _} =
-              Code.eval_string(
-                """
-                import DarkFlameMaster.Sigil
-                ~MOJO\"\"\"
-                def warn_only_broken() -> Int:
-                    return "wrong_type_warn"
-                \"\"\"c
-                """,
-                [],
-                file: "lib/warn_fixture.ex",
-                line: 30
-              )
+    warn_code = """
+    def warn_only_broken() -> Int:
+        return "wrong_type_warn"
+    """
 
-            assert %Mojo{code: code} = val
-            assert code =~ "warn_only_broken"
-          end)
+    stderr =
+      capture_io(:stderr, fn ->
+        val =
+          expand_heredoc(warn_code, ~c"c", "lib/warn_fixture.ex", 31,
+            env_check: nil,
+            mojo_sigils: [check: [:cpu], on_error: :warn]
+          )
 
-        assert stderr =~ "Mojo compile-time check warning:"
-        assert stderr =~ "lib/warn_fixture.ex:33"
+        assert %Mojo{code: code} = val
+        assert code =~ "warn_only_broken"
       end)
-    end)
+
+    assert stderr =~ "Mojo compile-time check warning:"
+    assert stderr =~ "lib/warn_fixture.ex:33"
   end
 
   test "mojo_sigils :on_missing_mojo supports :ignore, :warn, and :raise when mojo is unavailable" do
-    src = """
-    import DarkFlameMaster.Sigil
-    ~MOJO\"\"\"
+    code = """
     def missing_toolchain_test() -> Int:
         return 1
-    \"\"\"c
     """
 
-    with_check_env(nil, fn ->
-      with_app_env(:mojo_path, :disabled, fn ->
-        with_app_env(:mojo_sigils, [check: [:cpu], on_missing_mojo: :ignore, cache: false], fn ->
-          stderr =
-            capture_io(:stderr, fn ->
-              {%Mojo{code: code}, _} = Code.eval_string(src)
-              assert code =~ "missing_toolchain_test"
-            end)
+    stderr_ignore =
+      capture_io(:stderr, fn ->
+        %Mojo{code: out} =
+          expand_heredoc(code, ~c"c", "lib/missing_mojo.ex", 1,
+            env_check: nil,
+            mojo_path: :disabled,
+            mojo_sigils: [check: [:cpu], on_missing_mojo: :ignore, cache: false]
+          )
 
-          assert stderr == ""
-        end)
-
-        with_app_env(:mojo_sigils, [check: [:cpu], on_missing_mojo: :warn, cache: false], fn ->
-          stderr =
-            capture_io(:stderr, fn ->
-              {%Mojo{code: code}, _} = Code.eval_string(src)
-              assert code =~ "missing_toolchain_test"
-            end)
-
-          assert stderr =~ "Mojo compile-time check warning:"
-          assert stderr =~ "mojo toolchain disabled"
-        end)
-
-        with_app_env(:mojo_sigils, [check: [:cpu], on_missing_mojo: :raise, cache: false], fn ->
-          err = assert_raise CompileError, fn -> Code.eval_string(src) end
-          assert err.description =~ "mojo toolchain disabled"
-        end)
+        assert out =~ "missing_toolchain_test"
       end)
-    end)
+
+    assert stderr_ignore == ""
+
+    stderr_warn =
+      capture_io(:stderr, fn ->
+        %Mojo{code: out} =
+          expand_heredoc(code, ~c"c", "lib/missing_mojo.ex", 1,
+            env_check: nil,
+            mojo_path: :disabled,
+            mojo_sigils: [check: [:cpu], on_missing_mojo: :warn, cache: false]
+          )
+
+        assert out =~ "missing_toolchain_test"
+      end)
+
+    assert stderr_warn =~ "Mojo compile-time check warning:"
+    assert stderr_warn =~ "mojo toolchain disabled"
+
+    err =
+      assert_raise CompileError, fn ->
+        expand_heredoc(code, ~c"c", "lib/missing_mojo.ex", 1,
+          env_check: nil,
+          mojo_path: :disabled,
+          mojo_sigils: [check: [:cpu], on_missing_mojo: :raise, cache: false]
+        )
+      end
+
+    assert err.description =~ "mojo toolchain disabled"
   end
 
   test "mojo_sigils :prelude injects target-specific imports and preserves exact Elixir line mapping" do
-    with_check_env(nil, fn ->
-      with_app_env(
-        :mojo_sigils,
-        [
-          check: [:cpu, :gpu],
-          prelude: [
-            cpu: ["from std.math import sqrt"],
-            gpu: ["from std.math import exp"]
-          ]
-        ],
-        fn ->
-          {gpu_mojo, _} =
-            Code.eval_string("""
-            import DarkFlameMaster.Sigil
-            ~MOJO\"\"\"
-            def prelude_exp_kernel(dst: Pointer[Float32, MutAnyOrigin]):
-                var i = Int(block_idx.x * block_dim.x + thread_idx.x)
-                dst[unsafe_offset=i] = exp(Float32(1.0))
-            \"\"\"g
-            """)
+    prelude_opts = [
+      env_check: nil,
+      mojo_sigils: [
+        check: [:cpu, :gpu],
+        prelude: [
+          cpu: ["from std.math import sqrt"],
+          gpu: ["from std.math import exp"]
+        ]
+      ]
+    ]
 
-          assert %Mojo{code: gpu_code} = gpu_mojo
-          assert gpu_code =~ "prelude_exp_kernel"
+    gpu_code_in = """
+    def prelude_exp_kernel(dst: Pointer[Float32, MutAnyOrigin]):
+        var i = Int(block_idx.x * block_dim.x + thread_idx.x)
+        dst[unsafe_offset=i] = exp(Float32(1.0))
+    """
 
-          {cpu_mojo, _} =
-            Code.eval_string("""
-            import DarkFlameMaster.Sigil
-            ~MOJO\"\"\"
-            def prelude_sqrt_fn(x: Float32) -> Float32:
-                return sqrt(x)
-            \"\"\"c
-            """)
+    gpu_mojo = expand_heredoc(gpu_code_in, ~c"g", "lib/prelude_ok.ex", 1, prelude_opts)
+    assert %Mojo{code: gpu_code} = gpu_mojo
+    assert gpu_code =~ "prelude_exp_kernel"
 
-          assert %Mojo{code: cpu_code} = cpu_mojo
-          assert cpu_code =~ "prelude_sqrt_fn"
+    cpu_code_in = """
+    def prelude_sqrt_fn(x: Float32) -> Float32:
+        return sqrt(x)
+    """
 
-          # Verify error line mapping accounts for the extra prelude line offset.
-          err =
-            assert_raise CompileError, fn ->
-              Code.eval_string(
-                """
-                import DarkFlameMaster.Sigil
-                ~MOJO\"\"\"
-                def prelude_err_kernel(dst: Pointer[Float32, MutAnyOrigin]):
-                    var i = Int(block_idx.x * block_dim.x + thread_idx.x)
-                    dst[unsafe_offset=i] = exp(missing_prelude_arg)
-                \"\"\"g
-                """,
-                [],
-                file: "lib/prelude_err_fixture.ex",
-                line: 50
-              )
-            end
+    cpu_mojo = expand_heredoc(cpu_code_in, ~c"c", "lib/prelude_ok.ex", 1, prelude_opts)
+    assert %Mojo{code: cpu_code} = cpu_mojo
+    assert cpu_code =~ "prelude_sqrt_fn"
 
-          assert err.file == "lib/prelude_err_fixture.ex"
-          assert err.line == 54
-          assert err.description =~ "lib/prelude_err_fixture.ex:54"
-        end
-      )
-    end)
+    # Verify error line mapping accounts for the extra prelude line offset.
+    err_code_in = """
+    def prelude_err_kernel(dst: Pointer[Float32, MutAnyOrigin]):
+        var i = Int(block_idx.x * block_dim.x + thread_idx.x)
+        dst[unsafe_offset=i] = exp(missing_prelude_arg)
+    """
+
+    err =
+      assert_raise CompileError, fn ->
+        expand_heredoc(err_code_in, ~c"g", "lib/prelude_err_fixture.ex", 51, prelude_opts)
+      end
+
+    assert err.file == "lib/prelude_err_fixture.ex"
+    assert err.line == 54
+    assert err.description =~ "lib/prelude_err_fixture.ex:54"
   end
 
   test "mojo_sigils :cache controls whether SHA-256 pass stamps are persisted" do
@@ -817,24 +823,24 @@ defmodule DarkFlameMaster.SigilTest do
         line: 1
       }
 
-      with_check_env(nil, fn ->
-        assert :ok ==
-                 Toolchain.check_source(mojo, :standalone,
-                   cache_dir: tmp_dir,
-                   mojo_sigils: [check: [:cpu], cache: false]
-                 )
+      assert :ok ==
+               Toolchain.check_source(mojo, :standalone,
+                 cache_dir: tmp_dir,
+                 env_check: nil,
+                 mojo_sigils: [check: [:cpu], cache: false]
+               )
 
-        assert File.ls!(Path.join(tmp_dir, "checks")) == []
+      assert File.ls!(Path.join(tmp_dir, "checks")) == []
 
-        assert :ok ==
-                 Toolchain.check_source(mojo, :standalone,
-                   cache_dir: tmp_dir,
-                   mojo_sigils: [check: [:cpu], cache: true]
-                 )
+      assert :ok ==
+               Toolchain.check_source(mojo, :standalone,
+                 cache_dir: tmp_dir,
+                 env_check: nil,
+                 mojo_sigils: [check: [:cpu], cache: true]
+               )
 
-        stamps = File.ls!(Path.join(tmp_dir, "checks"))
-        assert Enum.any?(stamps, &String.starts_with?(&1, "ok_"))
-      end)
+      stamps = File.ls!(Path.join(tmp_dir, "checks"))
+      assert Enum.any?(stamps, &String.starts_with?(&1, "ok_"))
     after
       File.rm_rf(tmp_dir)
     end

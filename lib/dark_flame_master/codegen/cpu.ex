@@ -7,8 +7,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
   alias DarkFlameMaster.{Graph, SymDim, Types}
   alias DarkFlameMaster.Codegen.Ops
 
-  @spec generate(Graph.t()) :: String.t()
-  def generate(%Graph{} = graph) do
+  @spec generate(Graph.t(), keyword()) :: String.t()
+  def generate(%Graph{} = graph, opts \\ []) do
     math_imports = Ops.required_math_imports(graph)
     bit_imports = Ops.required_bit_imports(graph)
     uses_bitcast? = Ops.uses_bitcast?(graph)
@@ -18,12 +18,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
     uses_fused_matmul? = uses_fused_matmul?(graph)
     uses_bmm? = uses_linalg_bmm?(graph)
     uses_tile_tensor? = uses_matmul? or uses_bmm?
+    v14? = DarkFlameMaster.Toolchain.mojo_v14?(opts)
 
     body_code =
       if graph.parallel_range_eligible? do
         emit_parallel_range_body(graph)
       else
-        emit_multistage_body(graph)
+        emit_multistage_body(graph, v14?)
       end
 
     uses_coord? = uses_fused_matmul? or String.contains?(body_code, "Coord(")
@@ -52,7 +53,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end)
 
     needs_cpu_ctx? = needs_cpu_ctx?(graph)
-    v14? = DarkFlameMaster.Toolchain.mojo_v14?()
 
     imports =
       Ops.merge_mojo_imports(
@@ -216,7 +216,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   ## General multi-stage CPU module
 
-  defp emit_multistage_body(graph) do
+  defp emit_multistage_body(graph, v14?) do
     buf_map = build_buffer_map(graph)
 
     input_bindings =
@@ -257,7 +257,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     stage_blocks =
       Enum.map_join(graph.stages, "\n\n", fn stage ->
-        emit_stage(stage, graph.nodes, buf_map)
+        emit_stage(stage, graph.nodes, buf_map, v14?)
       end)
 
     # Copy any output that directly aliases an input or duplicates an earlier output
@@ -394,7 +394,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   ## Stage Emitters
 
-  defp emit_stage({:fused_elem, st}, all_nodes, _buf_map) do
+  defp emit_stage({:fused_elem, st}, all_nodes, _buf_map, _v14?) do
     out_dtype = Types.mojo_dtype(st.type)
 
     if SymDim.static_eq?(st.size, 0) do
@@ -413,101 +413,101 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
-  defp emit_stage({:view_alias, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:view_alias, st}, _all_nodes, _buf_map, _v14?) do
     "    # stage #{st.id}: zero-copy view alias -> b_#{st.src}\n    var b_#{st.out_node} = b_#{st.src}"
   end
 
-  defp emit_stage({:reduce, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:reduce, st}, _all_nodes, _buf_map, _v14?) do
     emit_reduce(st)
   end
 
-  defp emit_stage({:arg_reduce, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:arg_reduce, st}, _all_nodes, _buf_map, _v14?) do
     emit_arg_reduce(st)
   end
 
-  defp emit_stage({:custom_reduce, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:custom_reduce, st}, _all_nodes, _buf_map, _v14?) do
     emit_custom_reduce(st)
   end
 
-  defp emit_stage({:window_reduce, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:window_reduce, st}, _all_nodes, _buf_map, _v14?) do
     emit_window_reduce(st)
   end
 
-  defp emit_stage({:custom_window_reduce, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:custom_window_reduce, st}, _all_nodes, _buf_map, _v14?) do
     emit_custom_window_reduce(st)
   end
 
-  defp emit_stage({:window_scatter, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:window_scatter, st}, _all_nodes, _buf_map, _v14?) do
     emit_window_scatter(st)
   end
 
-  defp emit_stage({:sort, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:sort, st}, _all_nodes, _buf_map, _v14?) do
     emit_sort(st)
   end
 
-  defp emit_stage({:conv, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:conv, st}, _all_nodes, _buf_map, _v14?) do
     emit_conv(st)
   end
 
-  defp emit_stage({:triangular_solve, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:triangular_solve, st}, _all_nodes, _buf_map, _v14?) do
     emit_triangular_solve(st)
   end
 
-  defp emit_stage({:dot, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:dot, st}, _all_nodes, _buf_map, v14?) do
     cond do
-      simple_float_gemm?(st) -> emit_linalg_gemm_2d(st)
-      batched_float_gemm?(st) -> emit_linalg_batched_gemm(st)
+      simple_float_gemm?(st) -> emit_linalg_gemm_2d(st, v14?)
+      batched_float_gemm?(st) -> emit_linalg_batched_gemm(st, v14?)
       simple_gemm?(st) -> emit_gemm_2d(st)
       batched_gemm?(st) -> emit_batched_gemm(st)
       true -> emit_general_dot(st)
     end
   end
 
-  defp emit_stage({:dot_fused, st}, all_nodes, _buf_map) do
-    emit_linalg_gemm_2d_fused(st, all_nodes)
+  defp emit_stage({:dot_fused, st}, all_nodes, _buf_map, v14?) do
+    emit_linalg_gemm_2d_fused(st, all_nodes, v14?)
   end
 
-  defp emit_stage({:transpose, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:transpose, st}, _all_nodes, _buf_map, _v14?) do
     emit_transpose(st)
   end
 
-  defp emit_stage({:slice, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:slice, st}, _all_nodes, _buf_map, _v14?) do
     emit_slice(st)
   end
 
-  defp emit_stage({:put_slice, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:put_slice, st}, _all_nodes, _buf_map, _v14?) do
     emit_put_slice(st)
   end
 
-  defp emit_stage({:reverse, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:reverse, st}, _all_nodes, _buf_map, _v14?) do
     emit_reverse(st)
   end
 
-  defp emit_stage({:pad, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:pad, st}, _all_nodes, _buf_map, _v14?) do
     emit_pad(st)
   end
 
-  defp emit_stage({:gather, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:gather, st}, _all_nodes, _buf_map, _v14?) do
     emit_gather(st)
   end
 
-  defp emit_stage({:indexed_scatter, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:indexed_scatter, st}, _all_nodes, _buf_map, _v14?) do
     emit_indexed_scatter(st)
   end
 
-  defp emit_stage({:concatenate, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:concatenate, st}, _all_nodes, _buf_map, _v14?) do
     emit_concatenate(st)
   end
 
-  defp emit_stage({:cond, st}, all_nodes, buf_map) do
-    emit_cond(st, all_nodes, buf_map)
+  defp emit_stage({:cond, st}, all_nodes, buf_map, v14?) do
+    emit_cond(st, all_nodes, buf_map, v14?)
   end
 
-  defp emit_stage({:while, st}, all_nodes, buf_map) do
-    emit_while(st, all_nodes, buf_map)
+  defp emit_stage({:while, st}, all_nodes, buf_map, v14?) do
+    emit_while(st, all_nodes, buf_map, v14?)
   end
 
-  defp emit_stage({:custom_kernel, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:custom_kernel, st}, _all_nodes, _buf_map, _v14?) do
     kname = "_dfm_custom_cpu_#{st.id}_#{st.spec.cpu_symbol}"
     dyn_args = Enum.map(st.spec.dynamic_args, &SymDim.to_mojo_i64/1)
     call_args = Enum.join(Enum.map(st.inputs ++ st.outputs, &"b_#{&1}") ++ dyn_args, ", ")
@@ -1404,7 +1404,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
-  defp emit_linalg_gemm_2d(st) do
+  defp emit_linalg_gemm_2d(st, v14?) do
     {m, k} = st.lhs_shape
     {_k, n} = st.rhs_shape
 
@@ -1413,7 +1413,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           var _ta_#{st.id} = TileTensor(b_#{st.lhs}, #{SymDim.to_mojo_row_major([m, k])})
           var _tb_#{st.id} = TileTensor(b_#{st.rhs}, #{SymDim.to_mojo_row_major([k, n])})
           var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-          #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])", else: "matmul[target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])"}
+          #{if v14?, do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])", else: "matmul[target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])"}
       """
       |> String.trim_trailing()
       |> guard_cpu_block([m, k, n])
@@ -1421,13 +1421,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
     "    # stage #{st.id}: MAX linalg.matmul CPU\n" <> block
   end
 
-  defp emit_linalg_gemm_2d_fused(st, all_nodes) do
+  defp emit_linalg_gemm_2d_fused(st, all_nodes, v14?) do
     dot = st.dot
     {m, k} = dot.lhs_shape
     {_k, n} = dot.rhs_shape
 
     ptr_fn = fn id -> "b_#{id}" end
-    {_captured_ids, ep_fn_code} = Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "    ")
+    {_captured_ids, ep_fn_code} = Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "    ", v14?)
 
     header = "    # stage #{st.id}: MAX linalg.matmul + fused epilogue CPU"
 
@@ -1436,7 +1436,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           var _ta_#{st.id} = TileTensor(b_#{dot.lhs}, #{SymDim.to_mojo_row_major([m, k])})
           var _tb_#{st.id} = TileTensor(b_#{dot.rhs}, #{SymDim.to_mojo_row_major([k, n])})
           var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-          #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _ep_#{st.id}, _cpu_ctx[])", else: "matmul[target=\"cpu\", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])"}
+          #{if v14?, do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _ep_#{st.id}, _cpu_ctx[])", else: "matmul[target=\"cpu\", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])"}
       """
       |> String.trim_trailing()
       |> guard_cpu_block([m, k, n])
@@ -1444,7 +1444,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     Enum.join([header, ep_fn_code, call_block], "\n")
   end
 
-  defp emit_linalg_batched_gemm(st) do
+  defp emit_linalg_batched_gemm(st, v14?) do
     dims1 = Tuple.to_list(st.lhs_shape)
     dims2 = Tuple.to_list(st.rhs_shape)
     nb = length(st.b1)
@@ -1458,7 +1458,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           var _ta_#{st.id} = TileTensor(b_#{st.lhs}, #{SymDim.to_mojo_row_major([batch_total, m, k])})
           var _tb_#{st.id} = TileTensor(b_#{st.rhs}, #{SymDim.to_mojo_row_major([batch_total, k, n])})
           var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([batch_total, m, n])})
-          #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])", else: "batched_matmul[target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"}
+          #{if v14?, do: "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])", else: "batched_matmul[target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"}
       """
       |> String.trim_trailing()
       |> guard_cpu_block([batch_total, m, k, n])
@@ -2048,26 +2048,26 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   ## Control Flow (:cond and :while)
 
-  defp emit_cond(st, all_nodes, buf_map) do
+  defp emit_cond(st, all_nodes, buf_map, v14?) do
     header = "    # stage #{st.id}: cond (#{length(st.clauses)} clause(s))"
-    body = emit_cond_chain(st.clauses, st.else_sub, st.outputs, all_nodes, buf_map, 0)
+    body = emit_cond_chain(st.clauses, st.else_sub, st.outputs, all_nodes, buf_map, v14?, 0)
     header <> "\n" <> body
   end
 
-  defp emit_cond_chain([], else_sub, out_ids, all_nodes, buf_map, depth) do
+  defp emit_cond_chain([], else_sub, out_ids, all_nodes, buf_map, v14?, depth) do
     pad = String.duplicate("    ", depth)
-    branch_code = emit_cpu_subgraph(else_sub, out_ids, all_nodes, buf_map)
+    branch_code = emit_cpu_subgraph(else_sub, out_ids, all_nodes, buf_map, v14?)
     indent_block(branch_code, pad)
   end
 
-  defp emit_cond_chain([clause | rest], else_sub, out_ids, all_nodes, buf_map, depth) do
+  defp emit_cond_chain([clause | rest], else_sub, out_ids, all_nodes, buf_map, v14?, depth) do
     pad = String.duplicate("    ", depth)
     [pred_id] = clause.pred_sub.output_ids
     pred_node = Map.fetch!(all_nodes, pred_id)
     pred_zero = Types.format_literal(0, pred_node.type)
 
     pred_allocs = emit_cpu_local_allocs(clause.pred_sub.local_buffers)
-    pred_stages = emit_cpu_stage_list(clause.pred_sub.stages, all_nodes, buf_map)
+    pred_stages = emit_cpu_stage_list(clause.pred_sub.stages, all_nodes, buf_map, v14?)
     pred_keepalives = emit_cpu_local_keepalives(clause.pred_sub.local_buffers)
 
     pred_code =
@@ -2080,8 +2080,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
-    then_code = emit_cpu_subgraph(clause.branch_sub, out_ids, all_nodes, buf_map)
-    else_code = emit_cond_chain(rest, else_sub, out_ids, all_nodes, buf_map, depth + 1)
+    then_code = emit_cpu_subgraph(clause.branch_sub, out_ids, all_nodes, buf_map, v14?)
+    else_code = emit_cond_chain(rest, else_sub, out_ids, all_nodes, buf_map, v14?, depth + 1)
 
     [
       indent_block(pred_code, pad),
@@ -2094,7 +2094,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     |> Enum.join("\n")
   end
 
-  defp emit_while(st, all_nodes, buf_map) do
+  defp emit_while(st, all_nodes, buf_map, v14?) do
     [cond_out_id] = st.cond_sub.output_ids
     cond_node = Map.fetch!(all_nodes, cond_out_id)
     cond_zero = Types.format_literal(0, cond_node.type)
@@ -2115,8 +2115,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
-    cond_stages = emit_cpu_stage_list(st.cond_sub.stages, all_nodes, buf_map)
-    body_stages = emit_cpu_stage_list(st.body_sub.stages, all_nodes, buf_map)
+    cond_stages = emit_cpu_stage_list(st.cond_sub.stages, all_nodes, buf_map, v14?)
+    body_stages = emit_cpu_stage_list(st.body_sub.stages, all_nodes, buf_map, v14?)
 
     step_copies =
       Enum.zip(st.body_sub.output_ids, st.state_ids)
@@ -2160,9 +2160,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
     |> Enum.join("\n")
   end
 
-  defp emit_cpu_subgraph(sub, target_out_ids, all_nodes, buf_map) do
+  defp emit_cpu_subgraph(sub, target_out_ids, all_nodes, buf_map, v14?) do
     allocs = emit_cpu_local_allocs(sub.local_buffers)
-    stages = emit_cpu_stage_list(sub.stages, all_nodes, buf_map)
+    stages = emit_cpu_stage_list(sub.stages, all_nodes, buf_map, v14?)
 
     copies =
       Enum.zip(sub.output_ids, target_out_ids)
@@ -2184,8 +2184,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
-  defp emit_cpu_stage_list(stages, all_nodes, buf_map) do
-    Enum.map_join(stages, "\n", &emit_stage(&1, all_nodes, buf_map))
+  defp emit_cpu_stage_list(stages, all_nodes, buf_map, v14?) do
+    Enum.map_join(stages, "\n", &emit_stage(&1, all_nodes, buf_map, v14?))
   end
 
   defp emit_cpu_local_allocs(buffers) do

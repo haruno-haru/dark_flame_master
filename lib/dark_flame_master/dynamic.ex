@@ -111,7 +111,7 @@ defmodule DarkFlameMaster.Dynamic do
     target = Keyword.get(opts, :target, :cpu)
     opts = Keyword.put(opts, :target, target)
     {graph, schema} = build_graph(fun, template_args, opts)
-    source = Codegen.generate(graph)
+    source = Codegen.generate(graph, opts)
 
     executor =
       case target do

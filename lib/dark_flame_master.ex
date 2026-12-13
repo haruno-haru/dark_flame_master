@@ -140,7 +140,7 @@ defmodule DarkFlameMaster do
   """
   @spec to_mojo(function(), list(), keyword()) :: String.t()
   def to_mojo(fun, args, opts \\ []) when is_function(fun) and is_list(args) do
-    fun |> to_graph(args, opts) |> Codegen.generate()
+    fun |> to_graph(args, opts) |> Codegen.generate(opts)
   end
 
   @doc """

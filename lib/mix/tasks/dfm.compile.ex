@@ -35,7 +35,10 @@ defmodule Mix.Tasks.Dfm.Compile do
   ]
 
   @impl Mix.Task
-  def run(argv) do
+  def run(argv), do: run(argv, [])
+
+  @doc false
+  def run(argv, opts) when is_list(opts) do
     {parsed, _rest, invalid} = OptionParser.parse(argv, strict: @switches)
 
     if invalid != [] do
@@ -45,7 +48,7 @@ defmodule Mix.Tasks.Dfm.Compile do
     Mix.Task.run("app.start")
 
     app = Mix.Project.config()[:app]
-    specs = AOT.discover_specs(app)
+    specs = AOT.discover_specs(app, opts)
 
     output_dir =
       parsed[:out] ||

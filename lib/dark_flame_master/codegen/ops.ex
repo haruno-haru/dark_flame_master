@@ -442,7 +442,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
   `ptr_fn.(node_id)` returns the raw `Pointer` variable name captured by the epilogue.
   """
-  def emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, indent) do
+  def emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, indent, v14? \\ nil) do
     dot = st.dot
     ep = st.epilogue
     {m, n} = dot.out_shape
@@ -554,8 +554,10 @@ defmodule DarkFlameMaster.Codegen.Ops do
           "#{indent}@__copy_capture(#{Enum.join(names, ", ")})"
       end
 
+    v14? = if is_boolean(v14?), do: v14?, else: DarkFlameMaster.Toolchain.mojo_v14?()
+
     fn_lines =
-      if DarkFlameMaster.Toolchain.mojo_v14?() do
+      if v14? do
         [
           "#{indent}@__allow_legacy_any_origin_fields",
           "#{indent}@inline(.always)",

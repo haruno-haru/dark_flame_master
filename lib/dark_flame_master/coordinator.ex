@@ -6,6 +6,8 @@ defmodule DarkFlameMaster.Coordinator do
 
   alias DarkFlameMaster.NIF
 
+  @runtime_table :dark_flame_master_runtime_state
+
   @oom_cooldown_ms 200
   @oom_collector_timeout_ms 150
   @oom_batch_size 64
@@ -62,6 +64,35 @@ defmodule DarkFlameMaster.Coordinator do
   end
 
   @doc """
+  Looks up `key` in the Coordinator-owned `:protected` ETS table (lock-free read).
+
+  On miss, serializes concurrent callers via single-flight; when `fun.()` returns
+  `{:store, value}`, `Coordinator` persists `{key, value}` before replying `value`, whereas
+  `{:skip, value}` replies without caching. Falls back to direct execution if `Coordinator`
+  is not running.
+  """
+  @spec fetch_or_store(term(), (-> {:store, term()} | {:skip, term()})) :: term()
+  def fetch_or_store(key, fun) when is_function(fun, 0) do
+    case lookup_runtime(key) do
+      {:ok, value} ->
+        value
+
+      :miss ->
+        if Process.whereis(__MODULE__) != nil do
+          case GenServer.call(__MODULE__, {:fetch_or_store, key, fun}, :infinity) do
+            {:__dfm_reraise__, kind, reason, stack} -> :erlang.raise(kind, reason, stack)
+            value -> value
+          end
+        else
+          case fun.() do
+            {:store, value} -> value
+            {:skip, value} -> value
+          end
+        end
+    end
+  end
+
+  @doc """
   Runs at most one cross-process emergency GPU VRAM GC sweep across the node (deduplicated
   with a cooldown so concurrent OOM callers never stampede). Uses a short-lived disposable
   collector process with a hard timeout so no user mailbox is ever polluted and Dirty NIFs
@@ -82,6 +113,8 @@ defmodule DarkFlameMaster.Coordinator do
 
   @impl true
   def init(:ok) do
+    :ets.new(@runtime_table, [:named_table, :protected, :set, read_concurrency: true])
+
     {:ok,
      %{
        in_flight: %{},
@@ -94,6 +127,40 @@ defmodule DarkFlameMaster.Coordinator do
   end
 
   @impl true
+  def handle_call({:fetch_or_store, key, fun}, from, state) do
+    case lookup_runtime(key) do
+      {:ok, value} ->
+        {:reply, value, state}
+
+      :miss ->
+        case Map.get(state.in_flight, key) do
+          nil ->
+            {_pid, ref} =
+              spawn_monitor(fn ->
+                res =
+                  try do
+                    {:ok, fun.()}
+                  catch
+                    kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+                  end
+
+                exit({:fetch_or_store_done, res})
+              end)
+
+            state = %{
+              state
+              | in_flight: Map.put(state.in_flight, key, [from]),
+                worker_refs: Map.put(state.worker_refs, ref, key)
+            }
+
+            {:noreply, state}
+
+          waiters ->
+            {:noreply, %{state | in_flight: Map.put(state.in_flight, key, [from | waiters])}}
+        end
+    end
+  end
+
   def handle_call({:single_flight, key, fun}, from, state) do
     case Map.get(state.in_flight, key) do
       nil ->
@@ -196,6 +263,16 @@ defmodule DarkFlameMaster.Coordinator do
             {:single_flight_done, {:raised, kind, err, stack}} ->
               {:raised, kind, err, stack}
 
+            {:fetch_or_store_done, {:ok, {:store, val}}} ->
+              :ets.insert(@runtime_table, {key, val})
+              {:ok, val}
+
+            {:fetch_or_store_done, {:ok, {:skip, val}}} ->
+              {:ok, val}
+
+            {:fetch_or_store_done, {:raised, kind, err, stack}} ->
+              {:raised, kind, err, stack}
+
             other ->
               {:raised, :exit, other, []}
           end
@@ -216,6 +293,17 @@ defmodule DarkFlameMaster.Coordinator do
 
   def handle_info(_msg, state) do
     {:noreply, state}
+  end
+
+  defp lookup_runtime(key) do
+    if :ets.whereis(@runtime_table) != :undefined do
+      case :ets.lookup(@runtime_table, key) do
+        [{^key, val}] -> {:ok, val}
+        [] -> :miss
+      end
+    else
+      :miss
+    end
   end
 
   ## Disposable Cross-Process Collector

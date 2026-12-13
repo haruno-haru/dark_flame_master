@@ -7,11 +7,12 @@ defmodule DarkFlameMaster.Codegen do
   alias DarkFlameMaster.Graph
   alias DarkFlameMaster.Codegen.{CPU, GPU}
 
-  @spec generate(Graph.t()) :: String.t()
-  def generate(%Graph{target: :cpu} = graph), do: CPU.generate(graph)
-  def generate(%Graph{target: :gpu} = graph), do: GPU.generate(graph)
+  @spec generate(Graph.t(), keyword()) :: String.t()
+  def generate(graph, opts \\ [])
+  def generate(%Graph{target: :cpu} = graph, opts), do: CPU.generate(graph, opts)
+  def generate(%Graph{target: :gpu} = graph, opts), do: GPU.generate(graph, opts)
 
-  def generate(%Graph{target: other}) do
+  def generate(%Graph{target: other}, _opts) do
     raise ArgumentError,
           "unsupported DarkFlameMaster target #{inspect(other)}; expected :cpu or :gpu"
   end

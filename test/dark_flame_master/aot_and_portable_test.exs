@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.AotAndPortableTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
-  alias DarkFlameMaster.{AOT, Application, Toolchain}
+  alias DarkFlameMaster.{AOT, Toolchain}
 
   defmodule AotSampleModel do
     import Nx.Defn
@@ -132,43 +132,32 @@ defmodule DarkFlameMaster.AotAndPortableTest do
     assert warm_summary.compiled == 0
     assert warm_summary.cached == 2
 
-    prev_mojo = get_env(:mojo_path)
-    prev_pre = get_env(:precompiled_dir)
-    prev_cache = get_env(:cache_dir)
     empty_cache = fresh_temp_dir("dfm_empty_cpu_cache")
+    offline_opts = [mojo_path: :disabled, precompiled_dir: out_dir, cache_dir: empty_cache]
 
-    put_env(:mojo_path, :disabled)
-    put_env(:precompiled_dir, out_dir)
-    put_env(:cache_dir, empty_cache)
+    assert {:error, _} = Toolchain.find_mojo(offline_opts)
 
-    table = Application.cache_table()
-    if :ets.whereis(table) != :undefined, do: :ets.delete_all_objects(table)
+    {:ok, raw_k} =
+      DarkFlameMaster.compile_mojo(
+        AotSampleModel.raw_add_two_source(),
+        Keyword.put(offline_opts, :symbol, "aot_add_two")
+      )
 
-    try do
-      assert {:error, _} = Toolchain.find_mojo()
+    x4 = Nx.tensor([1.0, 2.0, -3.0, 4.5], type: :f32)
+    {:ok, [raw_out]} = DarkFlameMaster.run_mojo(raw_k, [x4], [{{4}, :f32}])
+    assert Nx.all_close(raw_out, Nx.add(x4, 2.0), atol: 1.0e-5) |> Nx.to_number() == 1
 
-      {:ok, raw_k} =
-        DarkFlameMaster.compile_mojo(AotSampleModel.raw_add_two_source(), symbol: "aot_add_two")
+    x16 = Nx.linspace(-2.0, 2.0, n: 16, type: :f32)
 
-      x4 = Nx.tensor([1.0, 2.0, -3.0, 4.5], type: :f32)
-      {:ok, [raw_out]} = DarkFlameMaster.run_mojo(raw_k, [x4], [{{4}, :f32}])
-      assert Nx.all_close(raw_out, Nx.add(x4, 2.0), atol: 1.0e-5) |> Nx.to_number() == 1
+    cpu_out =
+      Nx.Defn.jit_apply(
+        &AotSampleModel.cpu_silu/1,
+        [x16],
+        [compiler: DarkFlameMaster, target: :cpu] ++ offline_opts
+      )
 
-      x16 = Nx.linspace(-2.0, 2.0, n: 16, type: :f32)
-
-      cpu_out =
-        Nx.Defn.jit_apply(&AotSampleModel.cpu_silu/1, [x16],
-          compiler: DarkFlameMaster,
-          target: :cpu
-        )
-
-      expected_cpu = Nx.Defn.jit_apply(&AotSampleModel.cpu_silu/1, [x16])
-      assert Nx.all_close(cpu_out, expected_cpu, atol: 1.0e-5) |> Nx.to_number() == 1
-    after
-      restore_env(:mojo_path, prev_mojo)
-      restore_env(:precompiled_dir, prev_pre)
-      restore_env(:cache_dir, prev_cache)
-    end
+    expected_cpu = Nx.Defn.jit_apply(&AotSampleModel.cpu_silu/1, [x16])
+    assert Nx.all_close(cpu_out, expected_cpu, atol: 1.0e-5) |> Nx.to_number() == 1
   end
 
   @tag :gpu
@@ -195,87 +184,64 @@ defmodule DarkFlameMaster.AotAndPortableTest do
     assert warm_summary.compiled == 0
     assert warm_summary.cached == 4
 
-    # Simulate a Mojo-less production environment: disable mojo executable, point precompiled_dir
-    # at out_dir, clear loaded kernel ETS cache, and execute CPU, dynamic GPU, and raw kernels!
-    prev_mojo = get_env(:mojo_path)
-    prev_pre = get_env(:precompiled_dir)
-    prev_cache = get_env(:cache_dir)
+    # Simulate a Mojo-less production environment via explicit options (zero global env mutation).
     empty_cache = fresh_temp_dir("dfm_empty_cache")
+    offline_opts = [mojo_path: :disabled, precompiled_dir: out_dir, cache_dir: empty_cache]
 
-    put_env(:mojo_path, :disabled)
-    put_env(:precompiled_dir, out_dir)
-    put_env(:cache_dir, empty_cache)
+    assert {:error, _} = Toolchain.find_mojo(offline_opts)
 
-    table = Application.cache_table()
-    if :ets.whereis(table) != :undefined, do: :ets.delete_all_objects(table)
+    # 1. Raw standalone ~MOJO kernel without mojo installed
+    {:ok, raw_k} =
+      DarkFlameMaster.compile_mojo(
+        AotSampleModel.raw_add_two_source(),
+        Keyword.put(offline_opts, :symbol, "aot_add_two")
+      )
 
-    try do
-      assert {:error, _} = Toolchain.find_mojo()
+    x4 = Nx.tensor([1.0, 2.0, -3.0, 4.5], type: :f32)
+    {:ok, [raw_out]} = DarkFlameMaster.run_mojo(raw_k, [x4], [{{4}, :f32}])
+    assert Nx.all_close(raw_out, Nx.add(x4, 2.0), atol: 1.0e-5) |> Nx.to_number() == 1
 
-      # 1. Raw standalone ~MOJO kernel without mojo installed
-      {:ok, raw_k} =
-        DarkFlameMaster.compile_mojo(AotSampleModel.raw_add_two_source(), symbol: "aot_add_two")
+    # 2. Static CPU Nx.defn without mojo installed
+    x16 = Nx.linspace(-2.0, 2.0, n: 16, type: :f32)
 
-      x4 = Nx.tensor([1.0, 2.0, -3.0, 4.5], type: :f32)
-      {:ok, [raw_out]} = DarkFlameMaster.run_mojo(raw_k, [x4], [{{4}, :f32}])
-      assert Nx.all_close(raw_out, Nx.add(x4, 2.0), atol: 1.0e-5) |> Nx.to_number() == 1
+    cpu_out =
+      Nx.Defn.jit_apply(
+        &AotSampleModel.cpu_silu/1,
+        [x16],
+        [compiler: DarkFlameMaster, target: :cpu] ++ offline_opts
+      )
 
-      # 2. Static CPU Nx.defn without mojo installed
-      x16 = Nx.linspace(-2.0, 2.0, n: 16, type: :f32)
+    expected_cpu = Nx.Defn.jit_apply(&AotSampleModel.cpu_silu/1, [x16])
+    assert Nx.all_close(cpu_out, expected_cpu, atol: 1.0e-5) |> Nx.to_number() == 1
 
-      cpu_out =
-        Nx.Defn.jit_apply(&AotSampleModel.cpu_silu/1, [x16],
-          compiler: DarkFlameMaster,
-          target: :cpu
-        )
+    # 3. Dynamic GPU Nx.defn with inline ~MOJO kernel across multiple unseen seq lengths
+    compiled_gpu =
+      DarkFlameMaster.compile(
+        &AotSampleModel.dyn_bias_relu/2,
+        [DarkFlameMaster.dyn({{:dyn, :seq}, 8}, :f32), Nx.template({8}, :f32)],
+        [target: :gpu] ++ offline_opts
+      )
 
-      expected_cpu = Nx.Defn.jit_apply(&AotSampleModel.cpu_silu/1, [x16])
-      assert Nx.all_close(cpu_out, expected_cpu, atol: 1.0e-5) |> Nx.to_number() == 1
+    bias = Nx.tensor([-1.0, 0.5, -0.25, 2.0, 0.0, -3.0, 1.5, 0.25], type: :f32)
 
-      # 3. Dynamic GPU Nx.defn with inline ~MOJO kernel across multiple unseen seq lengths
-      compiled_gpu =
-        DarkFlameMaster.compile(
-          &AotSampleModel.dyn_bias_relu/2,
-          [DarkFlameMaster.dyn({{:dyn, :seq}, 8}, :f32), Nx.template({8}, :f32)],
-          target: :gpu
-        )
-
-      bias = Nx.tensor([-1.0, 0.5, -0.25, 2.0, 0.0, -3.0, 1.5, 0.25], type: :f32)
-
-      for seq <- [3, 11] do
-        x_seq = Nx.linspace(-2.0, 2.0, n: seq * 8, type: :f32) |> Nx.reshape({seq, 8})
-        got = compiled_gpu.(x_seq, bias)
-        expected = Nx.Defn.jit_apply(&AotSampleModel.dyn_bias_relu/2, [x_seq, bias])
-        assert Nx.all_close(got, expected, atol: 1.0e-5) |> Nx.to_number() == 1
-      end
-    after
-      restore_env(:mojo_path, prev_mojo)
-      restore_env(:precompiled_dir, prev_pre)
-      restore_env(:cache_dir, prev_cache)
+    for seq <- [3, 11] do
+      x_seq = Nx.linspace(-2.0, 2.0, n: seq * 8, type: :f32) |> Nx.reshape({seq, 8})
+      got = compiled_gpu.(x_seq, bias)
+      expected = Nx.Defn.jit_apply(&AotSampleModel.dyn_bias_relu/2, [x_seq, bias])
+      assert Nx.all_close(got, expected, atol: 1.0e-5) |> Nx.to_number() == 1
     end
   end
 
   test "mix dfm.compile task precompiles configured AOT specs into --out directory" do
     out_dir = fresh_temp_dir("dfm_mix_task_out")
-    prev_aot = get_env(:aot)
 
-    put_env(:aot, [
-      {:mojo, AotSampleModel.raw_add_two_source(), symbol: "aot_add_two"}
-    ])
+    Mix.Tasks.Dfm.Compile.run(
+      ["--out", out_dir, "--clean"],
+      aot: [{:mojo, AotSampleModel.raw_add_two_source(), symbol: "aot_add_two"}]
+    )
 
-    try do
-      Mix.Tasks.Dfm.Compile.run(["--out", out_dir, "--clean"])
-      manifest = Toolchain.read_manifest(out_dir)
-      assert is_map(manifest)
-      assert map_size(manifest.entries) == 1
-    after
-      restore_env(:aot, prev_aot)
-    end
+    manifest = Toolchain.read_manifest(out_dir)
+    assert is_map(manifest)
+    assert map_size(manifest.entries) == 1
   end
-
-  defp get_env(key), do: Elixir.Application.get_env(:dark_flame_master, key, :__unset__)
-  defp put_env(key, val), do: Elixir.Application.put_env(:dark_flame_master, key, val)
-
-  defp restore_env(key, :__unset__), do: Elixir.Application.delete_env(:dark_flame_master, key)
-  defp restore_env(key, val), do: Elixir.Application.put_env(:dark_flame_master, key, val)
 end

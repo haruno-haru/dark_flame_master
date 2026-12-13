@@ -16,8 +16,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
   @tile_2d 16
   @vec_width 4
 
-  @spec generate(Graph.t()) :: String.t()
-  def generate(%Graph{} = graph) do
+  @spec generate(Graph.t(), keyword()) :: String.t()
+  def generate(%Graph{} = graph, opts \\ []) do
     math_imports = Ops.required_math_imports(graph)
     bit_imports = Ops.required_bit_imports(graph)
     uses_bitcast? = Ops.uses_bitcast?(graph)
@@ -27,7 +27,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_bmm? = uses_linalg_bmm?(graph)
     uses_fa? = uses_flash_attention?(graph)
     fa_masks = flash_attention_masks(graph)
-    apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?()
+    v14? = DarkFlameMaster.Toolchain.mojo_v14?(opts)
+    apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
+    cg_ctx = %{v14?: v14?, apple_fb?: apple_fb?}
     uses_tile_tensor? = uses_matmul? or uses_bmm? or uses_fa?
     uses_smem? = uses_shared_memory?(graph)
     uses_atomic? = uses_atomic?(graph)
@@ -36,7 +38,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {kernel_defs, launch_stmts} =
       graph.stages
-      |> Enum.map(&emit_stage_kernel(&1, graph.nodes, scratch))
+      |> Enum.map(&emit_stage_kernel(&1, graph.nodes, scratch, cg_ctx))
       |> Enum.unzip()
 
     launches_blob = Enum.join(launch_stmts, "\n")
@@ -684,7 +686,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   ## Stage Kernel Emitters
 
-  defp emit_stage_kernel({:fused_elem, st}, all_nodes, _scratch) do
+  defp emit_stage_kernel({:fused_elem, st}, all_nodes, _scratch, _cg_ctx) do
     cond do
       SymDim.static_eq?(st.size, 0) ->
         {"", ""}
@@ -698,7 +700,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp emit_stage_kernel({:view_alias, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:view_alias, st}, _all_nodes, _scratch, _cg_ctx) do
     dt = Types.mojo_dtype(st.type)
     cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
 
@@ -708,19 +710,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {"", launch}
   end
 
-  defp emit_stage_kernel({:rms_norm, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:rms_norm, st}, _all_nodes, _scratch, _cg_ctx) do
     emit_gpu_rms_norm(st)
   end
 
-  defp emit_stage_kernel({:softmax, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:softmax, st}, _all_nodes, _scratch, _cg_ctx) do
     emit_gpu_softmax(st)
   end
 
-  defp emit_stage_kernel({:flash_attention, st}, _all_nodes, scratch) do
-    emit_gpu_flash_attention(st, scratch)
+  defp emit_stage_kernel({:flash_attention, st}, _all_nodes, scratch, cg_ctx) do
+    emit_gpu_flash_attention(st, scratch, cg_ctx)
   end
 
-  defp emit_stage_kernel({:reduce, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:reduce, st}, _all_nodes, _scratch, _cg_ctx) do
     in_dims = Tuple.to_list(st.input_shape)
     red_size = st.axes |> Enum.map(&Enum.at(in_dims, &1)) |> Enum.reduce(1, &SymDim.mul(&2, &1))
 
@@ -739,93 +741,93 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp emit_stage_kernel({:arg_reduce, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:arg_reduce, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_arg_reduce(st)
   end
 
-  defp emit_stage_kernel({:custom_reduce, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:custom_reduce, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_custom_reduce(st)
   end
 
-  defp emit_stage_kernel({:window_reduce, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:window_reduce, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_window_reduce(st)
   end
 
-  defp emit_stage_kernel({:custom_window_reduce, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:custom_window_reduce, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_custom_window_reduce(st)
   end
 
-  defp emit_stage_kernel({:window_scatter, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:window_scatter, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_window_scatter(st)
   end
 
-  defp emit_stage_kernel({:sort, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:sort, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_sort(st)
   end
 
-  defp emit_stage_kernel({:conv, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:conv, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_conv(st)
   end
 
-  defp emit_stage_kernel({:triangular_solve, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:triangular_solve, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_triangular_solve(st)
   end
 
-  defp emit_stage_kernel({:dot, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:dot, st}, _all_nodes, _scratch, cg_ctx) do
     cond do
-      simple_float_gemm?(st) -> emit_linalg_gemm_2d(st)
-      batched_float_gemm?(st) -> emit_linalg_batched_gemm(st)
+      simple_float_gemm?(st) -> emit_linalg_gemm_2d(st, cg_ctx)
+      batched_float_gemm?(st) -> emit_linalg_batched_gemm(st, cg_ctx)
       simple_gemm?(st) -> emit_gpu_gemm_2d_fallback(st)
       batched_gemm?(st) -> emit_gpu_batched_gemm_fallback(st)
       true -> emit_gpu_general_dot(st)
     end
   end
 
-  defp emit_stage_kernel({:dot_fused, st}, all_nodes, _scratch) do
-    emit_linalg_gemm_2d_fused(st, all_nodes)
+  defp emit_stage_kernel({:dot_fused, st}, all_nodes, _scratch, cg_ctx) do
+    emit_linalg_gemm_2d_fused(st, all_nodes, cg_ctx)
   end
 
-  defp emit_stage_kernel({:transpose, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:transpose, st}, _all_nodes, _scratch, _cg_ctx) do
     emit_gpu_transpose(st)
   end
 
-  defp emit_stage_kernel({:slice, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:slice, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_slice(st)
   end
 
-  defp emit_stage_kernel({:put_slice, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:put_slice, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_put_slice(st)
   end
 
-  defp emit_stage_kernel({:reverse, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:reverse, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_reverse(st)
   end
 
-  defp emit_stage_kernel({:pad, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:pad, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_pad(st)
   end
 
-  defp emit_stage_kernel({:gather, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:gather, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_gather(st)
   end
 
-  defp emit_stage_kernel({:indexed_scatter, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:indexed_scatter, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_indexed_scatter(st)
   end
 
-  defp emit_stage_kernel({:concatenate, st}, _all_nodes, _scratch) do
+  defp emit_stage_kernel({:concatenate, st}, _all_nodes, _scratch, _cg_ctx) do
     emit_gpu_concatenate(st)
   end
 
-  defp emit_stage_kernel({:cond, st}, all_nodes, scratch) do
-    emit_gpu_cond(st, all_nodes, scratch)
+  defp emit_stage_kernel({:cond, st}, all_nodes, scratch, cg_ctx) do
+    emit_gpu_cond(st, all_nodes, scratch, cg_ctx)
   end
 
-  defp emit_stage_kernel({:while, st}, all_nodes, scratch) do
-    emit_gpu_while(st, all_nodes, scratch)
+  defp emit_stage_kernel({:while, st}, all_nodes, scratch, cg_ctx) do
+    emit_gpu_while(st, all_nodes, scratch, cg_ctx)
   end
 
-  defp emit_stage_kernel({:custom_kernel, st}, all_nodes, _scratch) do
+  defp emit_stage_kernel({:custom_kernel, st}, all_nodes, _scratch, _cg_ctx) do
     emit_gpu_custom_kernel(st, all_nodes)
   end
 
@@ -3422,7 +3424,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp emit_gpu_flash_attention(%{layout: :shd} = st, _scratch) do
+  defp emit_gpu_flash_attention(%{layout: :shd} = st, _scratch, %{apple_fb?: apple_fb?}) do
     mask_ctor = if st.mask_kind == :causal, do: "CausalMask()", else: "NullMask()"
     scale_lit = Types.format_literal(st.scale, {:f, 32})
     layout = SymDim.to_mojo_row_major([1, st.seq, st.heads, st.head_dim])
@@ -3431,7 +3433,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     d_e = SymDim.to_mojo_int(st.head_dim)
 
     fa_call =
-      if DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
+      if apple_fb? do
         "mha_gpu_naive(_faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, _fao_#{st.id}, #{scale_lit}, 1, #{s_e}, #{s_e}, #{h_e}, #{d_e}, 1, ctx[])"
       else
         "flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])"
@@ -3451,7 +3453,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {"", launch}
   end
 
-  defp emit_gpu_flash_attention(%{layout: :hsd} = st, scratch) do
+  defp emit_gpu_flash_attention(%{layout: :hsd} = st, scratch, %{apple_fb?: apple_fb?}) do
     # Input layout: q [H, S, D], k_t [H, D, S], v [H, S, D] -> out [H, S, D]
     {q_off, k_off, v_off, o_off} = Map.fetch!(scratch.fa_offsets, st.id)
     mask_ctor = if st.mask_kind == :causal, do: "CausalMask()", else: "NullMask()"
@@ -3545,7 +3547,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     d_e = SymDim.to_mojo_int(d)
 
     fa_call =
-      if DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
+      if apple_fb? do
         "mha_gpu_naive(_faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, _fao_#{st.id}, #{scale_lit}, 1, #{s_e}, #{s_e}, #{h_e}, #{d_e}, 1, ctx[])"
       else
         "flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])"
@@ -3922,14 +3924,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp emit_linalg_gemm_2d(st) do
+  defp emit_linalg_gemm_2d(st, %{v14?: v14?, apple_fb?: apple_fb?}) do
     {m, k} = st.lhs_shape
     {_k, n} = st.rhs_shape
     dt = Types.mojo_dtype(st.type)
     sc = Types.mojo_scalar(st.type)
 
     launch =
-      if DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
+      if apple_fb? do
         emit_apple_fallback_matmul_call(
           st.id,
           dt,
@@ -3948,7 +3950,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
                 var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
                 var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-                #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])", else: "matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"}
+                #{if v14?, do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])", else: "matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"}
         """
         |> String.trim_trailing()
         |> guard_launch([m, k, n])
@@ -3957,22 +3959,22 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {"", launch}
   end
 
-  defp emit_linalg_gemm_2d_fused(st, all_nodes) do
+  defp emit_linalg_gemm_2d_fused(st, all_nodes, %{v14?: v14?, apple_fb?: apple_fb?} = cg_ctx) do
     dot = st.dot
     {m, k} = dot.lhs_shape
     {_k, n} = dot.rhs_shape
     sc = Types.mojo_scalar(dot.type)
-    v14? = DarkFlameMaster.Toolchain.mojo_v14?()
-    apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?()
 
     ptr_fn = fn id -> "_ep#{st.id}_p_#{id}" end
-    {captured_ids, ep_fn_code} = Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "        ")
+
+    {captured_ids, ep_fn_code} =
+      Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "        ", v14?)
 
     # On macOS Metal with Mojo >= 1.4, runtime host_args closures do not bind captured
     # external MTLBuffer pointers as resident resources. Fallback Apple Silicon GPUs also
     # dispatch directly via enqueue_apple_matmul_8x8 followed by the in-place epilogue kernel.
     if apple_fb? or (v14? and :os.type() == {:unix, :darwin} and captured_ids != []) do
-      {_, mm_launch} = emit_linalg_gemm_2d(%{dot | id: st.id, out_node: st.out_node})
+      {_, mm_launch} = emit_linalg_gemm_2d(%{dot | id: st.id, out_node: st.out_node}, cg_ctx)
       {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
       {ep_kernel, mm_launch <> "\n" <> ep_launch}
     else
@@ -4113,7 +4115,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kernel, launch}
   end
 
-  defp emit_linalg_batched_gemm(st) do
+  defp emit_linalg_batched_gemm(st, %{v14?: v14?, apple_fb?: apple_fb?}) do
     dims1 = Tuple.to_list(st.lhs_shape)
     dims2 = Tuple.to_list(st.rhs_shape)
     nb = length(st.b1)
@@ -4135,7 +4137,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kn_cnt = SymDim.to_mojo_int(SymDim.max_one(kn))
     mn_cnt = SymDim.to_mojo_int(SymDim.max_one(mn))
     b_e = SymDim.to_mojo_int(batch_total)
-    apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?()
 
     apple_loop_block = fn indent ->
       mm_call =
@@ -4174,7 +4175,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       #{indent}    var _va_#{st.id} = Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes})
       #{indent}    var _vb_#{st.id} = Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes})
       #{indent}    var _vc_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)
-      #{indent}    #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "matmul(TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major([k, n])}), ctx[])", else: "matmul[target=\"gpu\"](TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major([k, n])}), ctx[])"}
+      #{indent}    #{if v14?, do: "matmul(TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major([k, n])}), ctx[])", else: "matmul[target=\"gpu\"](TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major([k, n])}), ctx[])"}
       """
       |> String.trim_trailing()
     end
@@ -4184,7 +4185,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       #{indent}var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, m, k])})
       #{indent}var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, k, n])})
       #{indent}var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([batch_total, m, n])})
-      #{indent}#{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])", else: "batched_matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])"}
+      #{indent}#{if v14?, do: "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])", else: "batched_matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])"}
       """
       |> String.trim_trailing()
     end
@@ -4439,30 +4440,32 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   ## GPU Control Flow (:cond and :while)
 
-  defp emit_gpu_cond(st, all_nodes, scratch) do
+  defp emit_gpu_cond(st, all_nodes, scratch, cg_ctx) do
     {kernels, launch} =
-      emit_gpu_cond_chain(st.clauses, st.else_sub, st.outputs, all_nodes, scratch, 0)
+      emit_gpu_cond_chain(st.clauses, st.else_sub, st.outputs, all_nodes, scratch, cg_ctx, 0)
 
     {kernels |> Enum.reject(&(&1 == "")) |> Enum.join("\n\n"), launch}
   end
 
-  defp emit_gpu_cond_chain([], else_sub, out_ids, all_nodes, scratch, depth) do
+  defp emit_gpu_cond_chain([], else_sub, out_ids, all_nodes, scratch, cg_ctx, depth) do
     pad = String.duplicate("    ", depth)
-    {k_list, branch_launch} = emit_gpu_subgraph(else_sub, out_ids, all_nodes, scratch)
+    {k_list, branch_launch} = emit_gpu_subgraph(else_sub, out_ids, all_nodes, scratch, cg_ctx)
     {k_list, indent_gpu_block(branch_launch, pad)}
   end
 
-  defp emit_gpu_cond_chain([clause | rest], else_sub, out_ids, all_nodes, scratch, depth) do
+  defp emit_gpu_cond_chain([clause | rest], else_sub, out_ids, all_nodes, scratch, cg_ctx, depth) do
     pad = String.duplicate("    ", depth)
     [pred_id] = clause.pred_sub.output_ids
     pred_node = Map.fetch!(all_nodes, pred_id)
     pred_zero = Types.format_literal(0, pred_node.type)
 
-    {pk_list, p_launch} = emit_gpu_stage_list(clause.pred_sub.stages, all_nodes, scratch)
-    {bk_list, b_launch} = emit_gpu_subgraph(clause.branch_sub, out_ids, all_nodes, scratch)
+    {pk_list, p_launch} = emit_gpu_stage_list(clause.pred_sub.stages, all_nodes, scratch, cg_ctx)
+
+    {bk_list, b_launch} =
+      emit_gpu_subgraph(clause.branch_sub, out_ids, all_nodes, scratch, cg_ctx)
 
     {ek_list, e_launch} =
-      emit_gpu_cond_chain(rest, else_sub, out_ids, all_nodes, scratch, depth + 1)
+      emit_gpu_cond_chain(rest, else_sub, out_ids, all_nodes, scratch, cg_ctx, depth + 1)
 
     pred_read =
       """
@@ -4487,13 +4490,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {pk_list ++ bk_list ++ ek_list, launch}
   end
 
-  defp emit_gpu_while(st, all_nodes, scratch) do
+  defp emit_gpu_while(st, all_nodes, scratch, cg_ctx) do
     [cond_out_id] = st.cond_sub.output_ids
     cond_node = Map.fetch!(all_nodes, cond_out_id)
     cond_zero = Types.format_literal(0, cond_node.type)
 
-    {ck_list, cond_launch} = emit_gpu_stage_list(st.cond_sub.stages, all_nodes, scratch)
-    {bk_list, body_launch} = emit_gpu_stage_list(st.body_sub.stages, all_nodes, scratch)
+    {ck_list, cond_launch} = emit_gpu_stage_list(st.cond_sub.stages, all_nodes, scratch, cg_ctx)
+    {bk_list, body_launch} = emit_gpu_stage_list(st.body_sub.stages, all_nodes, scratch, cg_ctx)
 
     init_copies =
       Enum.zip(st.init_ids, st.state_ids)
@@ -4556,8 +4559,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kernels, launch}
   end
 
-  defp emit_gpu_subgraph(sub, target_out_ids, all_nodes, scratch) do
-    {k_list, stage_launch} = emit_gpu_stage_list(sub.stages, all_nodes, scratch)
+  defp emit_gpu_subgraph(sub, target_out_ids, all_nodes, scratch, cg_ctx) do
+    {k_list, stage_launch} = emit_gpu_stage_list(sub.stages, all_nodes, scratch, cg_ctx)
 
     copies =
       Enum.zip(sub.output_ids, target_out_ids)
@@ -4580,10 +4583,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {k_list, launch}
   end
 
-  defp emit_gpu_stage_list(stages, all_nodes, scratch) do
+  defp emit_gpu_stage_list(stages, all_nodes, scratch, cg_ctx) do
     {k_list, l_list} =
       stages
-      |> Enum.map(&emit_stage_kernel(&1, all_nodes, scratch))
+      |> Enum.map(&emit_stage_kernel(&1, all_nodes, scratch, cg_ctx))
       |> Enum.unzip()
 
     {k_list, l_list |> Enum.reject(&(&1 == "")) |> Enum.join("\n")}

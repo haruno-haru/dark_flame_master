@@ -39,22 +39,27 @@ defmodule DarkFlameMaster.Sigil do
   check when modified with `c` (standalone/CPU) or `g` / `cg` (inline GPU kernel).
   """
   defmacro sigil_MOJO({:<<>>, meta, [code]}, modifiers) when is_binary(code) do
+    expand_mojo(code, meta, modifiers, __CALLER__, [])
+  end
+
+  @doc false
+  def expand_mojo(code, meta, modifiers, caller, opts \\ []) when is_binary(code) do
     check_mode = parse_modifiers!(modifiers)
 
     heredoc? =
       Keyword.has_key?(meta, :indentation) or
         Keyword.get(meta, :delimiter) in ["\"\"\"", "'''"]
 
-    start_line = if heredoc?, do: __CALLER__.line + 1, else: __CALLER__.line
+    start_line = if heredoc?, do: caller.line + 1, else: caller.line
 
     mojo = %Mojo{
       code: code,
-      file: __CALLER__.file,
+      file: caller.file,
       line: start_line
     }
 
     if check_mode != nil do
-      case Toolchain.check_source(mojo, check_mode) do
+      case Toolchain.check_source(mojo, check_mode, opts) do
         :ok ->
           :ok
 
@@ -63,7 +68,7 @@ defmodule DarkFlameMaster.Sigil do
 
           IO.warn(
             "Mojo compile-time check warning:\n#{reason}",
-            Macro.Env.stacktrace(%{__CALLER__ | line: err_line})
+            Macro.Env.stacktrace(%{caller | line: err_line})
           )
 
         {:error, reason} ->

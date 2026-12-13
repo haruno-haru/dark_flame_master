@@ -36,7 +36,7 @@ defmodule DarkFlameMaster.Compiler do
     target = Keyword.get(opts, :target, :cpu)
     composite_expr = fun.(vars)
     graph = Graph.from_expr(composite_expr, Keyword.put(opts, :target, target))
-    source = Codegen.generate(graph)
+    source = Codegen.generate(graph, opts)
 
     case target do
       :cpu -> compile_cpu(graph, source, opts)

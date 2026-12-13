@@ -51,7 +51,8 @@ defmodule DarkFlameMaster.Kernel do
     abi_kind = Keyword.get(opts, :abi, default_abi)
     force? = Keyword.get(opts, :force, false)
 
-    with {:ok, build} <- Toolchain.compile_shared_lib(source, opts) do
+    with {:ok, build} <- Toolchain.compile_shared_lib(source, opts),
+         {:ok, _cpu_ctx} <- maybe_cpu_ctx(needs_cpu_ctx?, opts) do
       cache_key = {:loaded_kernel, build.path, symbol, abi_kind}
 
       case {force?, lookup_cache(cache_key)} do
@@ -143,8 +144,9 @@ defmodule DarkFlameMaster.Kernel do
     :ok
   end
 
-  defp maybe_cpu_ctx(false), do: {:ok, nil}
-  defp maybe_cpu_ctx(true), do: GPU.cpu_context()
+  defp maybe_cpu_ctx(false, _opts), do: {:ok, nil}
+  defp maybe_cpu_ctx(true, opts), do: GPU.cpu_context(opts)
+  defp maybe_cpu_ctx(needs_ctx?), do: maybe_cpu_ctx(needs_ctx?, [])
 
   defp lookup_cache(key) do
     table = Application.cache_table()

@@ -23,11 +23,17 @@ defmodule DarkFlameMaster.Toolchain do
   @doc """
   Locates the `mojo` executable.
   """
-  @spec find_mojo() :: {:ok, String.t()} | {:error, String.t()}
-  def find_mojo do
-    case Application.get_env(:dark_flame_master, :mojo_path) do
+  @spec find_mojo(keyword()) :: {:ok, String.t()} | {:error, String.t()}
+  def find_mojo(opts \\ []) do
+    configured =
+      case Keyword.fetch(opts, :mojo_path) do
+        {:ok, val} -> val
+        :error -> Application.get_env(:dark_flame_master, :mojo_path)
+      end
+
+    case configured do
       :disabled ->
-        {:error, "mojo toolchain disabled via :dark_flame_master, :mojo_path"}
+        {:error, "mojo toolchain disabled via :mojo_path"}
 
       explicit when is_binary(explicit) and explicit != "" ->
         if File.regular?(explicit) do
@@ -67,50 +73,43 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   @doc """
-  Returns the Mojo version string, cached in `:persistent_term`.
+  Returns the Mojo version string, cached in `DarkFlameMaster.Coordinator`.
   """
-  @spec mojo_version() :: {:ok, String.t()} | {:error, String.t()}
-  def mojo_version do
-    with {:ok, mojo} <- find_mojo() do
-      key = {__MODULE__, :mojo_version, mojo}
+  @spec mojo_version(keyword()) :: {:ok, String.t()} | {:error, String.t()}
+  def mojo_version(opts \\ []) do
+    with {:ok, mojo} <- find_mojo(opts) do
+      Coordinator.fetch_or_store({__MODULE__, :mojo_version, mojo}, fn ->
+        {out, status} = System.cmd(mojo, ["--version"], stderr_to_stdout: true)
 
-      case :persistent_term.get(key, nil) do
-        nil ->
-          {out, status} = System.cmd(mojo, ["--version"], stderr_to_stdout: true)
+        if status == 0 do
+          version =
+            out
+            |> String.split("\n", trim: true)
+            |> List.last()
+            |> String.trim()
 
-          if status == 0 do
-            version =
-              out
-              |> String.split("\n", trim: true)
-              |> List.last()
-              |> String.trim()
-
-            :persistent_term.put(key, version)
-            {:ok, version}
-          else
-            {:error, "failed to query mojo version: #{out}"}
-          end
-
-        version ->
-          {:ok, version}
-      end
+          {:store, {:ok, version}}
+        else
+          {:skip, {:error, "failed to query mojo version: #{out}"}}
+        end
+      end)
     end
   end
 
   @doc """
-  Returns the `{major, minor}` version tuple parsed from `mojo_version/0`.
+  Returns the `{major, minor}` version tuple parsed from `mojo_version/1`.
 
   When the `mojo` executable is not installed (for example in a precompiled production release),
   falls back to the `mojo_semver` recorded in `precompiled_dir/1`'s `manifest.etf`, or `{1, 2}`.
   """
-  @spec mojo_semver() :: {non_neg_integer(), non_neg_integer()}
-  def mojo_semver do
-    case mojo_version() do
+  @spec mojo_semver(keyword()) :: {non_neg_integer(), non_neg_integer()}
+  def mojo_semver(opts \\ []) do
+    case mojo_version(opts) do
       {:ok, ver} ->
         parse_semver(ver)
 
       {:error, _} ->
-        case precompiled_manifest([]) do
+        case precompiled_manifest(opts) do
           %{mojo_semver: {maj, min}} when is_integer(maj) and is_integer(min) ->
             {maj, min}
 
@@ -130,9 +129,9 @@ defmodule DarkFlameMaster.Toolchain do
   @doc """
   Returns `true` when the active Mojo toolchain (or precompiled manifest) is 1.4 or newer.
   """
-  @spec mojo_v14?() :: boolean()
-  def mojo_v14? do
-    {maj, min} = mojo_semver()
+  @spec mojo_v14?(keyword()) :: boolean()
+  def mojo_v14?(opts \\ []) do
+    {maj, min} = mojo_semver(opts)
     maj >= 1 and maj < 20 and {maj, min} >= {1, 4}
   end
 
@@ -230,23 +229,32 @@ defmodule DarkFlameMaster.Toolchain do
           :cpu | :gpu,
           String.t(),
           String.t(),
-          {non_neg_integer(), non_neg_integer()}
+          {non_neg_integer(), non_neg_integer()},
+          boolean()
         ) :: :ok
-  def record_manifest_entry(dir, target, source, lib_path, semver)
-      when is_binary(dir) and target in [:cpu, :gpu] and is_binary(source) and is_binary(lib_path) do
+  def record_manifest_entry(dir, target, source, lib_path, semver, apple_fallback_gpu? \\ false)
+      when is_binary(dir) and target in [:cpu, :gpu] and is_binary(source) and is_binary(lib_path) and
+             is_boolean(apple_fallback_gpu?) do
     File.mkdir_p!(dir)
     key = source_key(target, source)
     filename = Path.basename(lib_path)
     manifest_file = Path.join(dir, @manifest_filename)
 
     run = fn ->
-      existing = read_manifest(dir) || %{version: 1, mojo_semver: semver, entries: %{}}
+      existing =
+        read_manifest(dir) ||
+          %{
+            version: 1,
+            mojo_semver: semver,
+            apple_fallback_gpu: apple_fallback_gpu?,
+            entries: %{}
+          }
 
-      updated = %{
+      updated =
         existing
-        | mojo_semver: semver,
-          entries: Map.put(existing.entries, key, filename)
-      }
+        |> Map.put(:mojo_semver, semver)
+        |> Map.put(:apple_fallback_gpu, apple_fallback_gpu?)
+        |> Map.put(:entries, Map.put(existing.entries, key, filename))
 
       tmp = Path.join(dir, ".#{@manifest_filename}.#{:erlang.unique_integer([:positive])}.tmp")
       File.write!(tmp, :erlang.term_to_binary(updated))
@@ -344,7 +352,7 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   def compile_shared_lib(source, opts) when is_binary(source) do
-    aot_ctx = Process.get(:dfm_aot_build)
+    aot_ctx = Keyword.get(opts, :aot_build)
     target = Keyword.get(opts, :target, :cpu)
 
     force? =
@@ -383,8 +391,8 @@ defmodule DarkFlameMaster.Toolchain do
   defp do_compile_shared_lib(source, target, force?, source_origins, aot_ctx, opts) do
     dir = cache_dir(opts)
 
-    with {:ok, mojo} <- find_mojo(),
-         {:ok, version} <- mojo_version(),
+    with {:ok, mojo} <- find_mojo(opts),
+         {:ok, version} <- mojo_version(opts),
          :ok <- validate_mojo_version(version, mojo) do
       accel = target_accelerator(target, mojo, opts)
       semver = parse_semver(version)
@@ -489,7 +497,14 @@ defmodule DarkFlameMaster.Toolchain do
 
       with {:ok, result} <- build_result do
         if is_map(aot_ctx) do
-          record_manifest_entry(dir, target, source, result.path, semver)
+          record_manifest_entry(
+            dir,
+            target,
+            source,
+            result.path,
+            semver,
+            apple_fallback_gpu?(opts)
+          )
         end
 
         {:ok, result}
@@ -523,12 +538,12 @@ defmodule DarkFlameMaster.Toolchain do
     target = if mode == :gpu_kernel, do: :gpu, else: :cpu
 
     if target in cfg.check do
-      case find_mojo() do
+      case find_mojo(opts) do
         {:error, reason} ->
           handle_missing_mojo(reason, cfg.on_missing_mojo)
 
         {:ok, mojo_bin} ->
-          with {:ok, version} <- mojo_version(),
+          with {:ok, version} <- mojo_version(opts),
                :ok <- validate_mojo_version(version, mojo_bin) do
             run_frontend_check(mojo, mojo_bin, version, mode, target, cfg, opts)
           else
@@ -579,7 +594,7 @@ defmodule DarkFlameMaster.Toolchain do
     end
 
     check_opt =
-      case env_check_override() do
+      case env_check_override(opts) do
         :unset -> Keyword.get(merged, :check, [:cpu, :gpu])
         override -> override
       end
@@ -662,33 +677,37 @@ defmodule DarkFlameMaster.Toolchain do
   defp handle_missing_mojo(reason, :warn), do: {:warn, reason}
   defp handle_missing_mojo(reason, :raise), do: {:error, reason}
 
-  defp env_check_override do
-    case System.get_env("DFM_CHECK_MOJO") do
-      nil ->
-        :unset
+  defp env_check_override(opts) do
+    raw =
+      case Keyword.fetch(opts, :env_check) do
+        {:ok, val} -> val
+        :error -> System.get_env("DFM_CHECK_MOJO")
+      end
 
-      "" ->
-        :unset
+    parse_check_env(raw)
+  end
 
-      val ->
-        case String.downcase(String.trim(val)) do
-          v when v in ["0", "false", "no", "none"] ->
-            []
+  defp parse_check_env(nil), do: :unset
+  defp parse_check_env(""), do: :unset
 
-          v when v in ["1", "true", "yes", "all"] ->
-            [:cpu, :gpu]
+  defp parse_check_env(val) when is_binary(val) do
+    case String.downcase(String.trim(val)) do
+      v when v in ["0", "false", "no", "none"] ->
+        []
 
-          other ->
-            other
-            |> String.split(",", trim: true)
-            |> Enum.map(&String.trim/1)
-            |> Enum.map(fn
-              "cpu" -> :cpu
-              "gpu" -> :gpu
-              bad -> raise ArgumentError, "invalid DFM_CHECK_MOJO target: #{inspect(bad)}"
-            end)
-            |> Enum.uniq()
-        end
+      v when v in ["1", "true", "yes", "all"] ->
+        [:cpu, :gpu]
+
+      other ->
+        other
+        |> String.split(",", trim: true)
+        |> Enum.map(&String.trim/1)
+        |> Enum.map(fn
+          "cpu" -> :cpu
+          "gpu" -> :gpu
+          bad -> raise ArgumentError, "invalid DFM_CHECK_MOJO target: #{inspect(bad)}"
+        end)
+        |> Enum.uniq()
     end
   end
 
@@ -813,13 +832,19 @@ defmodule DarkFlameMaster.Toolchain do
   Returns `true` on macOS when the host Apple Silicon GPU is not natively listed in Mojo's
   accelerator table and therefore uses a fallback `--target-accelerator` target.
   """
-  @spec apple_fallback_gpu?() :: boolean()
-  def apple_fallback_gpu? do
+  @spec apple_fallback_gpu?(keyword()) :: boolean()
+  def apple_fallback_gpu?(opts \\ []) do
     case :os.type() do
       {:unix, :darwin} ->
-        case find_mojo() do
-          {:ok, mojo} -> resolve_darwin_fallback_accelerator(mojo) != nil
-          _ -> false
+        case find_mojo(opts) do
+          {:ok, mojo} ->
+            resolve_darwin_fallback_accelerator(mojo) != nil
+
+          _ ->
+            case precompiled_manifest(opts) do
+              %{apple_fallback_gpu: fb} when is_boolean(fb) -> fb
+              _ -> false
+            end
         end
 
       _ ->
@@ -887,17 +912,9 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   defp resolve_darwin_fallback_accelerator(mojo) do
-    key = {__MODULE__, :darwin_fallback_accel, mojo}
-
-    case :persistent_term.get(key, :not_cached) do
-      :not_cached ->
-        result = compute_darwin_fallback_accelerator(mojo)
-        :persistent_term.put(key, result)
-        result
-
-      cached ->
-        cached
-    end
+    Coordinator.fetch_or_store({__MODULE__, :darwin_fallback_accel, mojo}, fn ->
+      {:store, compute_darwin_fallback_accelerator(mojo)}
+    end)
   end
 
   defp compute_darwin_fallback_accelerator(mojo) do

@@ -8,8 +8,8 @@ defmodule DarkFlameMaster.GPU do
   alias DarkFlameMaster.{Application, Coordinator, NIF, Toolchain}
   alias DarkFlameMaster.GPU.OutOfMemoryError
 
-  defp runtime_source do
-    v14? = Toolchain.mojo_v14?()
+  defp runtime_source(opts) do
+    v14? = Toolchain.mojo_v14?(opts)
 
     cpu_ctx_imports =
       if v14? do
@@ -176,27 +176,14 @@ defmodule DarkFlameMaster.GPU do
   """
   @spec cpu_context(keyword()) :: {:ok, reference()} | {:error, String.t()}
   def cpu_context(opts \\ []) do
-    key = {__MODULE__, :singleton_cpu_ctx}
-
-    case :persistent_term.get(key, nil) do
-      ref when is_reference(ref) ->
-        {:ok, ref}
-
-      nil ->
-        Coordinator.single_flight(key, fn ->
-          case :persistent_term.get(key, nil) do
-            ref when is_reference(ref) ->
-              {:ok, ref}
-
-            nil ->
-              with {:ok, build} <- compile_runtime_lib(opts),
-                   {:ok, ctx_ref} <- NIF.cpu_init_runtime(build.path) do
-                :persistent_term.put(key, ctx_ref)
-                {:ok, ctx_ref}
-              end
-          end
-        end)
-    end
+    Coordinator.fetch_or_store({__MODULE__, :singleton_cpu_ctx}, fn ->
+      with {:ok, build} <- compile_runtime_lib(opts),
+           {:ok, ctx_ref} <- NIF.cpu_init_runtime(build.path) do
+        {:store, {:ok, ctx_ref}}
+      else
+        error -> {:skip, error}
+      end
+    end)
   end
 
   @doc """
@@ -205,27 +192,14 @@ defmodule DarkFlameMaster.GPU do
   """
   @spec context(keyword()) :: {:ok, reference()} | {:error, String.t()}
   def context(opts \\ []) do
-    key = {__MODULE__, :singleton_ctx}
-
-    case :persistent_term.get(key, nil) do
-      ref when is_reference(ref) ->
-        {:ok, ref}
-
-      nil ->
-        Coordinator.single_flight(key, fn ->
-          case :persistent_term.get(key, nil) do
-            ref when is_reference(ref) ->
-              {:ok, ref}
-
-            nil ->
-              with {:ok, build} <- compile_runtime_lib(opts),
-                   {:ok, ctx_ref} <- NIF.gpu_init_runtime(build.path) do
-                :persistent_term.put(key, ctx_ref)
-                {:ok, ctx_ref}
-              end
-          end
-        end)
-    end
+    Coordinator.fetch_or_store({__MODULE__, :singleton_ctx}, fn ->
+      with {:ok, build} <- compile_runtime_lib(opts),
+           {:ok, ctx_ref} <- NIF.gpu_init_runtime(build.path) do
+        {:store, {:ok, ctx_ref}}
+      else
+        error -> {:skip, error}
+      end
+    end)
   end
 
   @doc """
@@ -503,7 +477,7 @@ defmodule DarkFlameMaster.GPU do
       |> Keyword.delete(:source_origins)
       |> Keyword.put(:target, :gpu)
 
-    Toolchain.compile_shared_lib(runtime_source(), runtime_opts)
+    Toolchain.compile_shared_lib(runtime_source(opts), runtime_opts)
   end
 
   defp with_oom_recovery(ctx, op_fun) do

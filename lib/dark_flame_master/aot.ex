@@ -98,32 +98,22 @@ defmodule DarkFlameMaster.AOT do
 
     File.mkdir_p!(output_dir)
 
-    prev_ctx = Process.get(:dfm_aot_build)
-
-    Process.put(:dfm_aot_build, %{
+    aot_ctx = %{
       output_dir: output_dir,
       force: force?,
       target_accelerator: target_accel
-    })
+    }
 
-    try do
-      normalized = expand_specs(specs)
-      do_precompile_all(normalized, output_dir)
-    after
-      if is_nil(prev_ctx) do
-        Process.delete(:dfm_aot_build)
-      else
-        Process.put(:dfm_aot_build, prev_ctx)
-      end
-    end
+    normalized = expand_specs(specs)
+    do_precompile_all(normalized, aot_ctx)
   end
 
   @doc """
   Discovers all `__dfm_aot__/0` specifications exported by loaded modules of `otp_app` plus
-  any globally configured `Application.get_env(:dark_flame_master, :aot, [])` entries.
+  any configured `:aot` entries (from `opts[:aot]` or `Application.get_env(:dark_flame_master, :aot, [])`).
   """
-  @spec discover_specs(atom() | nil) :: [term()]
-  def discover_specs(otp_app \\ nil) do
+  @spec discover_specs(atom() | nil, keyword()) :: [term()]
+  def discover_specs(otp_app \\ nil, opts \\ []) do
     app_modules =
       case otp_app do
         app when is_atom(app) and not is_nil(app) ->
@@ -146,14 +136,19 @@ defmodule DarkFlameMaster.AOT do
         end
       end)
 
-    config_specs = Application.get_env(:dark_flame_master, :aot, []) |> List.wrap()
+    config_specs =
+      case Keyword.fetch(opts, :aot) do
+        {:ok, explicit} -> List.wrap(explicit)
+        :error -> Application.get_env(:dark_flame_master, :aot, []) |> List.wrap()
+      end
+
     expand_specs(module_specs ++ config_specs)
   end
 
-  defp do_precompile_all(specs, output_dir) do
+  defp do_precompile_all(specs, aot_ctx) do
     result =
       Enum.reduce_while(specs, {:ok, [], false}, fn spec, {:ok, acc, needs_rt?} ->
-        case compile_spec(spec) do
+        case compile_spec(spec, aot_ctx) do
           {:ok, artifact, spec_needs_rt?} ->
             {:cont, {:ok, [artifact | acc], needs_rt? or spec_needs_rt?}}
 
@@ -165,7 +160,7 @@ defmodule DarkFlameMaster.AOT do
     with {:ok, artifacts_rev, needs_rt?} <- result do
       artifacts_rev =
         if needs_rt? do
-          case GPU.precompile_runtime([]) do
+          case GPU.precompile_runtime(aot_build: aot_ctx) do
             {:ok, rt_build} ->
               [
                 %{
@@ -192,7 +187,7 @@ defmodule DarkFlameMaster.AOT do
 
       {:ok,
        %{
-         output_dir: output_dir,
+         output_dir: aot_ctx.output_dir,
          compiled: compiled_count,
          cached: cached_count,
          artifacts: artifacts
@@ -202,7 +197,7 @@ defmodule DarkFlameMaster.AOT do
     {:aot_runtime_error, reason} -> {:error, reason}
   end
 
-  defp compile_spec({:mojo, source, spec_opts}) do
+  defp compile_spec({:mojo, source, spec_opts}, aot_ctx) do
     target = Keyword.get(spec_opts, :target, :cpu)
     code = Mojo.to_code(source)
     origins = if match?(%Mojo{}, source), do: [source], else: []
@@ -211,6 +206,7 @@ defmodule DarkFlameMaster.AOT do
     compile_opts =
       spec_opts
       |> Keyword.put(:target, target)
+      |> Keyword.put(:aot_build, aot_ctx)
       |> then(fn o -> if origins == [], do: o, else: Keyword.put(o, :source_origins, origins) end)
 
     with {:ok, build} <- Toolchain.compile_shared_lib(code, compile_opts) do
@@ -226,15 +222,16 @@ defmodule DarkFlameMaster.AOT do
     end
   end
 
-  defp compile_spec({fun, template_args, spec_opts}) when is_function(fun) do
+  defp compile_spec({fun, template_args, spec_opts}, aot_ctx) when is_function(fun) do
     target = Keyword.get(spec_opts, :target, :cpu)
     opts = Keyword.put(spec_opts, :target, target)
     {graph, _schema} = Dynamic.build_graph(fun, template_args, opts)
-    source = Codegen.generate(graph)
+    source = Codegen.generate(graph, opts)
     origins = CustomKernel.source_origins(graph)
 
     compile_opts =
       opts
+      |> Keyword.put(:aot_build, aot_ctx)
       |> then(fn o -> if origins == [], do: o, else: Keyword.put(o, :source_origins, origins) end)
 
     needs_rt? = target == :gpu or Codegen.CPU.needs_cpu_ctx?(graph)
@@ -253,13 +250,13 @@ defmodule DarkFlameMaster.AOT do
     end
   end
 
-  defp compile_spec({mod, fun_name, template_args, spec_opts})
+  defp compile_spec({mod, fun_name, template_args, spec_opts}, aot_ctx)
        when is_atom(mod) and is_atom(fun_name) and is_list(template_args) do
     fun = Function.capture(mod, fun_name, length(template_args))
-    compile_spec({fun, template_args, spec_opts})
+    compile_spec({fun, template_args, spec_opts}, aot_ctx)
   end
 
-  defp compile_spec(other) do
+  defp compile_spec(other, _aot_ctx) do
     {:error, "unsupported AOT spec: #{inspect(other)}"}
   end
 
