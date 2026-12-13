@@ -22,7 +22,6 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 dark_flame_master-*.tar
 
-
 # Compiled native NIF artifacts and object files.
 /priv/*.so
 /priv/*.dylib

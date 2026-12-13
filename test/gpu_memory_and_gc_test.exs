@@ -316,6 +316,10 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
                <<1.0::float-32-native, 2.0::float-32-native, 3.0::float-32-native,
                  4.0::float-32-native>>
 
+      GPU.clear_cache()
+      # The two 2 MiB dead intermediates were already reclaimed; only keep1/keep2 remain.
+      assert GPU.memory_info().live_bytes - base < 256 * 1024
+
       assert :ok == Nx.backend_deallocate(t1)
       assert :ok == Nx.backend_deallocate(t2)
 
@@ -336,6 +340,8 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
         end)
       end
 
+      # Collect unreachable zero-copy to_binary/to_flat_list pin binaries on this process heap.
+      :erlang.garbage_collect(self())
       GPU.clear_cache()
       assert GPU.memory_info().live_bytes == base
     end

@@ -1,0 +1,86 @@
+defmodule DarkFlameMaster.Case do
+  @moduledoc """
+  ExUnit test case template importing `Nx.Testing` and differential verification helpers
+  comparing `DarkFlameMaster` (CPU and GPU Mojo kernels) against `Nx.Defn.Evaluator`
+  (`Nx.BinaryBackend`).
+  """
+
+  use ExUnit.CaseTemplate
+
+  using do
+    quote do
+      import DarkFlameMaster.Case
+      import Nx.Testing
+    end
+  end
+
+  @doc """
+  Evaluates `fun` with `args` under `Nx.Defn.Evaluator` (`Nx.BinaryBackend`) and asserts that
+  `DarkFlameMaster` matches on each target in `opts[:targets]` (default `[:cpu, :gpu]`).
+  """
+  def assert_dfm_matches_evaluator(fun, args, opts \\ []) do
+    targets = Keyword.get(opts, :targets, [:cpu, :gpu])
+    atol = Keyword.get(opts, :atol, 1.0e-5)
+    rtol = Keyword.get(opts, :rtol, 1.0e-5)
+    equal_nan = Keyword.get(opts, :equal_nan, true)
+
+    ref = eval_reference(fun, args)
+
+    for target <- targets do
+      got = Nx.Defn.jit_apply(fun, args, compiler: DarkFlameMaster, target: target)
+      assert_container_matches(got, ref, atol, rtol, equal_nan)
+    end
+  end
+
+  @doc """
+  Evaluates `fun` with `args` using `Nx.Defn.Evaluator` on `Nx.BinaryBackend`.
+  """
+  def eval_reference(fun, args) do
+    prev = Nx.default_backend()
+    Nx.default_backend(Nx.BinaryBackend)
+
+    try do
+      host_args =
+        Enum.map(args, fn
+          %Nx.Tensor{} = t -> Nx.backend_copy(t, Nx.BinaryBackend)
+          other -> other
+        end)
+
+      Nx.Defn.jit_apply(fun, host_args, compiler: Nx.Defn.Evaluator)
+    after
+      Nx.default_backend(prev)
+    end
+  end
+
+  defp assert_container_matches(got, ref, atol, rtol, equal_nan)
+       when is_tuple(got) and is_tuple(ref) do
+    ExUnit.Assertions.assert(tuple_size(got) == tuple_size(ref))
+
+    Enum.zip(Tuple.to_list(got), Tuple.to_list(ref))
+    |> Enum.each(fn {g, r} -> assert_container_matches(g, r, atol, rtol, equal_nan) end)
+  end
+
+  defp assert_container_matches(%Nx.Tensor{} = got, %Nx.Tensor{} = ref, atol, rtol, equal_nan) do
+    ExUnit.Assertions.assert(
+      got.type == ref.type,
+      "type mismatch: #{inspect(got.type)} != #{inspect(ref.type)}"
+    )
+
+    ExUnit.Assertions.assert(
+      got.shape == ref.shape,
+      "shape mismatch: #{inspect(got.shape)} != #{inspect(ref.shape)}"
+    )
+
+    if elem(ref.type, 0) in [:f, :bf] do
+      eff_tol = if elem(ref.type, 1) == 16, do: max(atol, 1.0e-2), else: atol
+
+      Nx.Testing.assert_all_close(got, ref,
+        atol: eff_tol,
+        rtol: max(rtol, eff_tol),
+        equal_nan: equal_nan
+      )
+    else
+      Nx.Testing.assert_equal(got, ref)
+    end
+  end
+end

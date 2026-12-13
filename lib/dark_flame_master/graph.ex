@@ -20,15 +20,28 @@ defmodule DarkFlameMaster.Graph do
     :sin,
     :cos,
     :tan,
+    :asin,
+    :acos,
+    :atan,
     :sinh,
     :cosh,
     :tanh,
+    :asinh,
+    :acosh,
+    :atanh,
     :sigmoid,
     :erf,
+    :erfc,
+    :erf_inv,
     :ceil,
     :floor,
     :round,
-    :sign
+    :sign,
+    :is_nan,
+    :is_infinity,
+    :bitwise_not,
+    :count_leading_zeros,
+    :population_count
   ]
 
   @binary_ops [
@@ -37,10 +50,16 @@ defmodule DarkFlameMaster.Graph do
     :multiply,
     :divide,
     :pow,
+    :atan2,
     :max,
     :min,
     :remainder,
     :quotient,
+    :bitwise_and,
+    :bitwise_or,
+    :bitwise_xor,
+    :left_shift,
+    :right_shift,
     :equal,
     :not_equal,
     :greater,
@@ -52,8 +71,32 @@ defmodule DarkFlameMaster.Graph do
     :logical_xor
   ]
 
-  @reduce_ops [:sum, :product, :reduce_max, :reduce_min]
-  @barrier_ops [:dot, :transpose, :slice, :concatenate, :custom_kernel | @reduce_ops]
+  @reduce_ops [:sum, :product, :reduce_max, :reduce_min, :all, :any]
+  @arg_reduce_ops [:argmax, :argmin]
+  @window_reduce_ops [:window_sum, :window_product, :window_max, :window_min]
+  @window_scatter_ops [:window_scatter_max, :window_scatter_min]
+  @sort_ops [:sort, :argsort]
+
+  @barrier_ops [
+    :dot,
+    :conv,
+    :triangular_solve,
+    :transpose,
+    :slice,
+    :put_slice,
+    :concatenate,
+    :reverse,
+    :pad,
+    :gather,
+    :indexed_add,
+    :indexed_put,
+    :custom_reduce,
+    :custom_window_reduce,
+    :cond,
+    :while,
+    :custom_kernel
+    | @reduce_ops ++ @arg_reduce_ops ++ @window_reduce_ops ++ @window_scatter_ops ++ @sort_ops
+  ]
 
   defstruct [
     :target,
@@ -73,6 +116,33 @@ defmodule DarkFlameMaster.Graph do
   def unary_ops, do: @unary_ops
   def binary_ops, do: @binary_ops
   def reduce_ops, do: @reduce_ops
+
+  @doc """
+  Recursively yields all stages in `graph` (including stages nested inside `:cond` and `:while`
+  subgraphs).
+  """
+  @spec all_stages(t()) :: [tuple()]
+  def all_stages(%__MODULE__{stages: stages}) do
+    flatten_stages(stages)
+  end
+
+  defp flatten_stages(stages) do
+    Enum.flat_map(stages, fn
+      {:cond, st} = stage ->
+        nested =
+          Enum.flat_map(st.clauses, fn c ->
+            flatten_stages(c.pred_sub.stages) ++ flatten_stages(c.branch_sub.stages)
+          end) ++ flatten_stages(st.else_sub.stages)
+
+        [stage | nested]
+
+      {:while, st} = stage ->
+        [stage | flatten_stages(st.cond_sub.stages) ++ flatten_stages(st.body_sub.stages)]
+
+      stage ->
+        [stage]
+    end)
+  end
 
   @doc """
   Lowers an `Nx.Defn.Expr` composite output into a fused `%DarkFlameMaster.Graph{}`.
@@ -159,7 +229,7 @@ defmodule DarkFlameMaster.Graph do
     dynamic_dims = Map.get(dag, :dynamic_dims, [])
     domain_guards = Map.get(dag, :domain_guards, [])
 
-    {stages, temp_buffers} = build_fused_stages(nodes, order, inputs, outputs)
+    {stages, temp_buffers} = build_fused_stages(nodes, order, inputs, outputs, target, opts)
     {stages, temp_buffers} = elide_view_stages(stages, nodes, temp_buffers, outputs)
 
     fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
@@ -177,6 +247,8 @@ defmodule DarkFlameMaster.Graph do
       else
         {stages, temp_buffers}
       end
+
+    {stages, _next_stage_id} = renumber_all_stages(stages, 0)
 
     stage_guards = collect_stage_guards(stages)
 
@@ -249,6 +321,25 @@ defmodule DarkFlameMaster.Graph do
 
   defp lower_expr(%Nx.Tensor{data: %Expr{op: :metadata, args: [inner, _meta]}}, state) do
     lower_expr(inner, state)
+  end
+
+  defp lower_expr(
+         %Nx.Tensor{
+           data: %Expr{
+             op: :elem,
+             args: [%Nx.Tensor{data: %Expr{op: :metadata, args: [inner, _meta]}}, idx]
+           }
+         },
+         state
+       ) do
+    leaf =
+      if is_tuple(inner) do
+        elem(inner, idx)
+      else
+        inner |> List.wrap() |> Composite.flatten_list() |> Enum.fetch!(idx)
+      end
+
+    lower_expr(leaf, state)
   end
 
   defp lower_expr(%Nx.Tensor{data: %Expr{id: eid}} = tensor, state) do
@@ -367,15 +458,24 @@ defmodule DarkFlameMaster.Graph do
   @compare_ops [:equal, :not_equal, :greater, :less, :greater_equal, :less_equal]
   @logical_ops [:logical_and, :logical_or, :logical_xor]
 
+  @unary_preserve_input_type_ops [:is_nan, :is_infinity]
+
   defp lower_node(%Nx.Tensor{data: %Expr{id: eid, op: op, args: [child]}} = t, state)
        when op in @unary_ops do
     {cid, state} = lower_expr(child, state)
-    {cid, state} = ensure_type(cid, t.type, state)
+
+    {cid, state} =
+      if op in @unary_preserve_input_type_ops do
+        {cid, state}
+      else
+        ensure_type(cid, t.type, state)
+      end
+
     add_node(eid, %{op: op, args: [cid], shape: t.shape, type: t.type}, state)
   end
 
   defp lower_node(%Nx.Tensor{data: %Expr{id: eid, op: op, args: [child]}} = t, state)
-       when op in [:as_type, :reshape] do
+       when op in [:as_type, :bitcast, :reshape] do
     {cid, state} = lower_expr(child, state)
     add_node(eid, %{op: op, args: [cid], shape: t.shape, type: t.type}, state)
   end
@@ -476,6 +576,251 @@ defmodule DarkFlameMaster.Graph do
     )
   end
 
+  defp lower_node(%Nx.Tensor{data: %Expr{id: eid, op: op, args: [child, opts]}} = t, state)
+       when op in @arg_reduce_ops do
+    {cid, state} = lower_expr(child, state)
+    child_node = Map.fetch!(state.nodes, cid)
+    rank = tuple_size(child_node.shape)
+
+    axes =
+      case Keyword.get(opts, :axis) do
+        nil -> Enum.to_list(0..(rank - 1)//1)
+        ax -> [normalize_axis(ax, rank)]
+      end
+
+    keep_axes = Keyword.get(opts, :keep_axis, false)
+    tie_break = Keyword.get(opts, :tie_break, :low)
+
+    add_node(
+      eid,
+      %{
+        op: op,
+        axes: axes,
+        keep_axes: keep_axes,
+        tie_break: tie_break,
+        args: [cid],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: :reduce, args: [child, acc, opts, fun_expr]}} = t,
+         state
+       ) do
+    {cid, state} = lower_expr(child, state)
+    {cid, state} = ensure_type(cid, t.type, state)
+    {aid, state} = lower_expr(acc, state)
+    {aid, state} = ensure_type(aid, t.type, state)
+    child_node = Map.fetch!(state.nodes, cid)
+    rank = tuple_size(child_node.shape)
+
+    axes =
+      case Keyword.get(opts, :axes) do
+        nil -> Enum.to_list(0..(rank - 1)//1)
+        list -> Enum.map(list, &normalize_axis(&1, rank)) |> Enum.uniq() |> Enum.sort()
+      end
+
+    keep_axes = Keyword.get(opts, :keep_axes, false)
+    reducer = lower_scalar_fun(fun_expr, t.type, state.target)
+
+    add_node(
+      eid,
+      %{
+        op: :custom_reduce,
+        axes: axes,
+        keep_axes: keep_axes,
+        reducer: reducer,
+        args: [cid, aid],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{
+           data: %Expr{id: eid, op: op, args: [child, window_dims, opts]}
+         } = t,
+         state
+       )
+       when op in @window_reduce_ops do
+    {cid, state} = lower_expr(child, state)
+    rank = tuple_size(t.shape)
+    strides = Keyword.get(opts, :strides, List.duplicate(1, rank))
+    padding = Keyword.get(opts, :padding, List.duplicate({0, 0}, rank))
+    dilations = Keyword.get(opts, :window_dilations, List.duplicate(1, rank))
+
+    add_node(
+      eid,
+      %{
+        op: op,
+        window_dims: Tuple.to_list(window_dims),
+        strides: strides,
+        padding: padding,
+        window_dilations: dilations,
+        args: [cid],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{
+           data: %Expr{
+             id: eid,
+             op: :window_reduce,
+             args: [child, acc, window_dims, opts, fun_expr]
+           }
+         } = t,
+         state
+       ) do
+    {cid, state} = lower_expr(child, state)
+    {cid, state} = ensure_type(cid, t.type, state)
+    {aid, state} = lower_expr(acc, state)
+    {aid, state} = ensure_type(aid, t.type, state)
+    rank = tuple_size(t.shape)
+    strides = Keyword.get(opts, :strides, List.duplicate(1, rank))
+    padding = Keyword.get(opts, :padding, List.duplicate({0, 0}, rank))
+    dilations = Keyword.get(opts, :window_dilations, List.duplicate(1, rank))
+    reducer = lower_scalar_fun(fun_expr, t.type, state.target)
+
+    add_node(
+      eid,
+      %{
+        op: :custom_window_reduce,
+        window_dims: Tuple.to_list(window_dims),
+        strides: strides,
+        padding: padding,
+        window_dilations: dilations,
+        reducer: reducer,
+        args: [cid, aid],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{
+           data: %Expr{
+             id: eid,
+             op: op,
+             args: [child, source, init_val, window_dims, opts]
+           }
+         } = t,
+         state
+       )
+       when op in @window_scatter_ops do
+    {cid, state} = lower_expr(child, state)
+    {sid, state} = lower_expr(source, state)
+    {sid, state} = ensure_type(sid, t.type, state)
+    {iid, state} = lower_expr(init_val, state)
+    {iid, state} = ensure_type(iid, t.type, state)
+    rank = tuple_size(t.shape)
+    strides = Keyword.get(opts, :strides, List.duplicate(1, rank))
+    padding = Keyword.get(opts, :padding, List.duplicate({0, 0}, rank))
+
+    add_node(
+      eid,
+      %{
+        op: op,
+        window_dims: Tuple.to_list(window_dims),
+        strides: strides,
+        padding: padding,
+        args: [cid, sid, iid],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: op, args: [child, opts]}} = t,
+         state
+       )
+       when op in @sort_ops do
+    {cid, state} = lower_expr(child, state)
+    rank = tuple_size(t.shape)
+    axis = normalize_axis(Keyword.get(opts, :axis, rank - 1), rank)
+    direction = Keyword.get(opts, :direction, :asc)
+
+    add_node(
+      eid,
+      %{
+        op: op,
+        axis: axis,
+        direction: direction,
+        args: [cid],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: :conv, args: [inp, kernel, opts]}} = t,
+         state
+       ) do
+    {iid, state} = lower_expr(inp, state)
+    {kid, state} = lower_expr(kernel, state)
+    rank = tuple_size(t.shape)
+    spatial = rank - 2
+    default_perm = Enum.to_list(0..(rank - 1)//1)
+
+    add_node(
+      eid,
+      %{
+        op: :conv,
+        strides: Keyword.get(opts, :strides, List.duplicate(1, spatial)),
+        padding: Keyword.get(opts, :padding, List.duplicate({0, 0}, spatial)),
+        input_dilation: Keyword.get(opts, :input_dilation, List.duplicate(1, spatial)),
+        kernel_dilation: Keyword.get(opts, :kernel_dilation, List.duplicate(1, spatial)),
+        feature_group_size: Keyword.get(opts, :feature_group_size, 1),
+        batch_group_size: Keyword.get(opts, :batch_group_size, 1),
+        input_permutation: Keyword.get(opts, :input_permutation, default_perm),
+        kernel_permutation: Keyword.get(opts, :kernel_permutation, default_perm),
+        output_permutation: Keyword.get(opts, :output_permutation, default_perm),
+        args: [iid, kid],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: :triangular_solve, args: [a, b, opts]}} = t,
+         state
+       ) do
+    {aid, state} = lower_expr(a, state)
+    {aid, state} = ensure_type(aid, t.type, state)
+    {bid, state} = lower_expr(b, state)
+    {bid, state} = ensure_type(bid, t.type, state)
+
+    add_node(
+      eid,
+      %{
+        op: :triangular_solve,
+        lower: !!Keyword.get(opts, :lower, true),
+        left_side: !!Keyword.get(opts, :left_side, true),
+        transform_a: Keyword.get(opts, :transform_a, :none),
+        args: [aid, bid],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
   defp lower_node(
          %Nx.Tensor{data: %Expr{id: eid, op: :dot, args: [t1, c1, b1, t2, c2, b2]}} = t,
          state
@@ -505,20 +850,82 @@ defmodule DarkFlameMaster.Graph do
          %Nx.Tensor{data: %Expr{id: eid, op: :slice, args: [child, starts, lengths, strides]}} = t,
          state
        ) do
-    unless Enum.all?(starts, &is_integer/1) do
-      raise ArgumentError, "DarkFlameMaster currently requires static integer slice start indices"
-    end
-
     {cid, state} = lower_expr(child, state)
+
+    {start_specs, dyn_ids_rev, state} =
+      Enum.reduce(starts, {[], [], state}, fn s, {specs, d_ids, st} ->
+        cond do
+          is_integer(s) ->
+            {[{:static, s} | specs], d_ids, st}
+
+          match?(%Nx.Tensor{data: %Expr{op: :constant, args: [v]}} when is_integer(v), s) ->
+            %Nx.Tensor{data: %Expr{args: [v]}} = s
+            {[{:clamped_static, v} | specs], d_ids, st}
+
+          match?(%Nx.Tensor{}, s) ->
+            {sid, st} = lower_expr(s, st)
+            {[{:dynamic, sid} | specs], [sid | d_ids], st}
+
+          true ->
+            raise ArgumentError, "unsupported slice start index: #{inspect(s)}"
+        end
+      end)
+
+    start_specs = Enum.reverse(start_specs)
+    dyn_ids = dyn_ids_rev |> Enum.reverse() |> Enum.uniq()
 
     add_node(
       eid,
       %{
         op: :slice,
-        starts: starts,
+        starts: start_specs,
         lengths: lengths,
         strides: strides,
-        args: [cid],
+        args: [cid | dyn_ids],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: :put_slice, args: [target, starts, slice]}} = t,
+         state
+       ) do
+    {tid, state} = lower_expr(target, state)
+    {tid, state} = ensure_type(tid, t.type, state)
+    {slid, state} = lower_expr(slice, state)
+    {slid, state} = ensure_type(slid, t.type, state)
+
+    {start_specs, dyn_ids_rev, state} =
+      Enum.reduce(starts, {[], [], state}, fn s, {specs, d_ids, st} ->
+        cond do
+          is_integer(s) ->
+            {[{:static, s} | specs], d_ids, st}
+
+          match?(%Nx.Tensor{data: %Expr{op: :constant, args: [v]}} when is_integer(v), s) ->
+            %Nx.Tensor{data: %Expr{args: [v]}} = s
+            {[{:static, v} | specs], d_ids, st}
+
+          match?(%Nx.Tensor{}, s) ->
+            {sid, st} = lower_expr(s, st)
+            {[{:dynamic, sid} | specs], [sid | d_ids], st}
+
+          true ->
+            raise ArgumentError, "unsupported put_slice start index: #{inspect(s)}"
+        end
+      end)
+
+    start_specs = Enum.reverse(start_specs)
+    dyn_ids = dyn_ids_rev |> Enum.reverse() |> Enum.uniq()
+
+    add_node(
+      eid,
+      %{
+        op: :put_slice,
+        starts: start_specs,
+        args: [tid, slid | dyn_ids],
         shape: t.shape,
         type: t.type
       },
@@ -530,7 +937,12 @@ defmodule DarkFlameMaster.Graph do
          %Nx.Tensor{data: %Expr{id: eid, op: :concatenate, args: [tensors, axis]}} = t,
          state
        ) do
-    {cids, state} = Enum.map_reduce(tensors, state, &lower_expr/2)
+    {cids, state} =
+      Enum.map_reduce(tensors, state, fn child, st ->
+        {cid, st} = lower_expr(child, st)
+        ensure_type(cid, t.type, st)
+      end)
+
     rank = tuple_size(t.shape)
 
     add_node(
@@ -542,6 +954,125 @@ defmodule DarkFlameMaster.Graph do
         shape: t.shape,
         type: t.type
       },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: :stack, args: [tensors, axis]}} = t,
+         state
+       ) do
+    rank = tuple_size(t.shape)
+    norm_axis = normalize_axis(axis, rank)
+
+    {cids, state} =
+      Enum.map_reduce(tensors, state, fn child, st ->
+        {cid, st} = lower_expr(child, st)
+        {cid, st} = ensure_type(cid, t.type, st)
+        cnode = Map.fetch!(st.nodes, cid)
+        expanded_shape = Tuple.insert_at(cnode.shape, norm_axis, 1)
+        nid = st.next_id
+
+        rnode = %{
+          id: nid,
+          op: :reshape,
+          args: [cid],
+          shape: expanded_shape,
+          type: t.type
+        }
+
+        st = %{
+          st
+          | next_id: nid + 1,
+            nodes: Map.put(st.nodes, nid, rnode),
+            order: [nid | st.order]
+        }
+
+        {nid, st}
+      end)
+
+    add_node(
+      eid,
+      %{
+        op: :concatenate,
+        axis: norm_axis,
+        args: cids,
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: :reverse, args: [child, axes]}} = t,
+         state
+       ) do
+    {cid, state} = lower_expr(child, state)
+    rank = tuple_size(t.shape)
+    norm_axes = axes |> Enum.map(&normalize_axis(&1, rank)) |> Enum.uniq() |> Enum.sort()
+
+    add_node(
+      eid,
+      %{op: :reverse, axes: norm_axes, args: [cid], shape: t.shape, type: t.type},
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: :pad, args: [child, pad_value, padding_config]}} = t,
+         state
+       ) do
+    {cid, state} = lower_expr(child, state)
+    {cid, state} = ensure_type(cid, t.type, state)
+    {pid, state} = lower_expr(pad_value, state)
+    {pid, state} = ensure_type(pid, t.type, state)
+
+    add_node(
+      eid,
+      %{
+        op: :pad,
+        padding_config: padding_config,
+        args: [cid, pid],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: :gather, args: [child, indices, opts]}} = t,
+         state
+       ) do
+    {cid, state} = lower_expr(child, state)
+    {iid, state} = lower_expr(indices, state)
+    rank = tuple_size(Map.fetch!(state.nodes, cid).shape)
+    axes = opts |> Keyword.fetch!(:axes) |> Enum.map(&normalize_axis(&1, rank))
+
+    add_node(
+      eid,
+      %{op: :gather, axes: axes, args: [cid, iid], shape: t.shape, type: t.type},
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: op, args: [target, indices, updates, opts]}} = t,
+         state
+       )
+       when op in [:indexed_add, :indexed_put] do
+    {tid, state} = lower_expr(target, state)
+    {tid, state} = ensure_type(tid, t.type, state)
+    {iid, state} = lower_expr(indices, state)
+    {uid, state} = lower_expr(updates, state)
+    {uid, state} = ensure_type(uid, t.type, state)
+    rank = tuple_size(t.shape)
+    axes = opts |> Keyword.fetch!(:axes) |> Enum.map(&normalize_axis(&1, rank))
+
+    add_node(
+      eid,
+      %{op: op, axes: axes, args: [tid, iid, uid], shape: t.shape, type: t.type},
       state
     )
   end
@@ -679,6 +1210,87 @@ defmodule DarkFlameMaster.Graph do
     {out_id, put_in(state.expr_to_id[eid], out_id)}
   end
 
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: :cond, args: [clauses, last]}} = t,
+         state
+       ) do
+    {[out_id], state} = lower_cond_group(eid, clauses, last, [t], state)
+    {out_id, put_in(state.expr_to_id[eid], out_id)}
+  end
+
+  defp lower_node(
+         %Nx.Tensor{
+           data: %Expr{
+             id: eid,
+             op: :elem,
+             args: [
+               %Nx.Tensor{
+                 data: %Expr{id: cond_eid, op: :cond, args: [clauses, last]}
+               },
+               elem_idx
+             ]
+           }
+         },
+         state
+       ) do
+    {out_ids, state} =
+      case Map.fetch(state.block_tuple_outputs, cond_eid) do
+        {:ok, cached_ids} ->
+          {cached_ids, state}
+
+        :error ->
+          last_leaves = expr_to_leaf_list(last)
+          {ids, state} = lower_cond_group(cond_eid, clauses, last, last_leaves, state)
+          {ids, put_in(state.block_tuple_outputs[cond_eid], ids)}
+      end
+
+    out_id = Enum.fetch!(out_ids, elem_idx)
+    {out_id, put_in(state.expr_to_id[eid], out_id)}
+  end
+
+  defp lower_node(
+         %Nx.Tensor{
+           data: %Expr{id: eid, op: :while, args: [initial, arg, condition, body]}
+         } = t,
+         state
+       ) do
+    {[out_id], state} = lower_while_group(eid, initial, arg, condition, body, [t], state)
+    {out_id, put_in(state.expr_to_id[eid], out_id)}
+  end
+
+  defp lower_node(
+         %Nx.Tensor{
+           data: %Expr{
+             id: eid,
+             op: :elem,
+             args: [
+               %Nx.Tensor{
+                 data: %Expr{id: while_eid, op: :while, args: [initial, arg, condition, body]}
+               },
+               elem_idx
+             ]
+           }
+         },
+         state
+       ) do
+    {out_ids, state} =
+      case Map.fetch(state.block_tuple_outputs, while_eid) do
+        {:ok, cached_ids} ->
+          {cached_ids, state}
+
+        :error ->
+          init_leaves = expr_to_leaf_list(initial)
+
+          {ids, state} =
+            lower_while_group(while_eid, initial, arg, condition, body, init_leaves, state)
+
+          {ids, put_in(state.block_tuple_outputs[while_eid], ids)}
+      end
+
+    out_id = Enum.fetch!(out_ids, elem_idx)
+    {out_id, put_in(state.expr_to_id[eid], out_id)}
+  end
+
   defp lower_node(%Nx.Tensor{data: %Expr{op: op}} = t, _state) do
     raise ArgumentError,
           "unsupported Nx.Defn.Expr operation #{inspect(op)} for shape #{inspect(t.shape)} type #{inspect(t.type)}"
@@ -709,6 +1321,245 @@ defmodule DarkFlameMaster.Graph do
     override = arg_ids |> Enum.with_index() |> Map.new(fn {id, pos} -> {pos, id} end)
     {ids, state} = Enum.map_reduce(tuple_list, %{state | param_override: override}, &lower_expr/2)
     {ids, %{state | param_override: prev_override}}
+  end
+
+  defp lower_scalar_fun(
+         %Nx.Tensor{data: %Expr{op: :fun, args: [[p0, p1], body, _mfa]}},
+         out_type,
+         target
+       ) do
+    sub_state = %{
+      target: target,
+      next_id: 2,
+      expr_to_id: %{p0.data.id => 0, p1.data.id => 1},
+      nodes: %{
+        0 => %{id: 0, op: :fun_arg, slot: 0, args: [], shape: {}, type: p0.type},
+        1 => %{id: 1, op: :fun_arg, slot: 1, args: [], shape: {}, type: p1.type}
+      },
+      order: [],
+      param_slot: %{},
+      param_override: %{0 => 0, 1 => 1},
+      block_tuple_outputs: %{},
+      embedded_slot: %{},
+      inputs: []
+    }
+
+    {res_id, sub_state} = lower_expr(body, sub_state)
+    {res_id, sub_state} = ensure_type(res_id, out_type, sub_state)
+
+    if sub_state.inputs != [] do
+      raise ArgumentError,
+            "DarkFlameMaster custom reduce/window_reduce functions must only depend on scalar arguments and constants"
+    end
+
+    ordered_nodes =
+      sub_state.order
+      |> Enum.reverse()
+      |> Enum.map(&Map.fetch!(sub_state.nodes, &1))
+
+    %{nodes: ordered_nodes, all_nodes: sub_state.nodes, out_node: res_id}
+  end
+
+  defp expr_to_leaf_list(expr) when is_tuple(expr), do: Tuple.to_list(expr)
+  defp expr_to_leaf_list(%Nx.Tensor{} = t), do: [t]
+
+  defp lower_cond_group(group_eid, clauses, last, out_templates, state) do
+    Enum.each(out_templates, &Types.validate_target_type!(&1.type, state.target))
+    out_types = Enum.map(out_templates, & &1.type)
+
+    {lowered_clauses, state} =
+      Enum.map_reduce(clauses, state, fn {pred_expr, branch_expr}, st ->
+        {pred_sub, st} = lower_subgraph([pred_expr], nil, st)
+        branch_leaves = expr_to_leaf_list(branch_expr)
+        {branch_sub, st} = lower_subgraph(branch_leaves, out_types, st)
+        {%{pred_sub: pred_sub, branch_sub: branch_sub}, st}
+      end)
+
+    last_leaves = expr_to_leaf_list(last)
+    {else_sub, state} = lower_subgraph(last_leaves, out_types, state)
+
+    captured_ids =
+      (Enum.flat_map(lowered_clauses, fn c ->
+         c.pred_sub.external_ids ++ c.branch_sub.external_ids
+       end) ++ else_sub.external_ids)
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    k = length(out_templates)
+    base_id = state.next_id
+    all_out_ids = Enum.to_list(base_id..(base_id + k - 1))
+
+    state =
+      out_templates
+      |> Enum.with_index()
+      |> Enum.reduce(state, fn {leaf, idx}, acc ->
+        nid = base_id + idx
+
+        node = %{
+          id: nid,
+          op: :cond,
+          group_id: group_eid,
+          output_index: idx,
+          output_ids: all_out_ids,
+          clauses: lowered_clauses,
+          else_sub: else_sub,
+          args: captured_ids,
+          shape: leaf.shape,
+          type: leaf.type
+        }
+
+        %{
+          acc
+          | next_id: nid + 1,
+            nodes: Map.put(acc.nodes, nid, node),
+            order: [nid | acc.order]
+        }
+      end)
+
+    {all_out_ids, state}
+  end
+
+  defp lower_while_group(group_eid, initial, _arg, condition, body, out_templates, state) do
+    Enum.each(out_templates, &Types.validate_target_type!(&1.type, state.target))
+    init_leaves = expr_to_leaf_list(initial)
+    body_leaves = expr_to_leaf_list(body)
+    out_types = Enum.map(out_templates, & &1.type)
+
+    {init_ids, state} =
+      Enum.zip(init_leaves, out_types)
+      |> Enum.map_reduce(state, fn {leaf, typ}, st ->
+        {id, st} = lower_expr(leaf, st)
+        ensure_type(id, typ, st)
+      end)
+
+    k = length(out_templates)
+    state_base = state.next_id
+    state_ids = Enum.to_list(state_base..(state_base + k - 1))
+
+    state =
+      out_templates
+      |> Enum.with_index()
+      |> Enum.reduce(state, fn {leaf, idx}, acc ->
+        sid = state_base + idx
+
+        snode = %{
+          id: sid,
+          op: :loop_state,
+          args: [],
+          shape: leaf.shape,
+          type: leaf.type
+        }
+
+        %{acc | next_id: sid + 1, nodes: Map.put(acc.nodes, sid, snode)}
+      end)
+
+    prev_override = state.param_override
+    prev_expr_to_id = state.expr_to_id
+    loop_override = state_ids |> Enum.with_index() |> Map.new(fn {sid, idx} -> {idx, sid} end)
+    loop_state = %{state | param_override: loop_override, expr_to_id: %{}}
+
+    {cond_sub, loop_state} = lower_subgraph([condition], nil, loop_state)
+    {body_sub, loop_state} = lower_subgraph(body_leaves, out_types, loop_state)
+
+    state = %{loop_state | param_override: prev_override, expr_to_id: prev_expr_to_id}
+    state_id_set = MapSet.new(state_ids)
+
+    extra_external =
+      (cond_sub.external_ids ++ body_sub.external_ids)
+      |> Enum.reject(&MapSet.member?(state_id_set, &1))
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    captured_ids = Enum.uniq(init_ids ++ extra_external)
+
+    out_base = state.next_id
+    all_out_ids = Enum.to_list(out_base..(out_base + k - 1))
+
+    state =
+      out_templates
+      |> Enum.with_index()
+      |> Enum.reduce(state, fn {leaf, idx}, acc ->
+        nid = out_base + idx
+
+        node = %{
+          id: nid,
+          op: :while,
+          group_id: group_eid,
+          output_index: idx,
+          output_ids: all_out_ids,
+          init_ids: init_ids,
+          state_ids: state_ids,
+          cond_sub: cond_sub,
+          body_sub: body_sub,
+          args: captured_ids,
+          shape: leaf.shape,
+          type: leaf.type
+        }
+
+        %{
+          acc
+          | next_id: nid + 1,
+            nodes: Map.put(acc.nodes, nid, node),
+            order: [nid | acc.order]
+        }
+      end)
+
+    {all_out_ids, state}
+  end
+
+  defp lower_subgraph(leaves, target_types, parent_state) do
+    sub_init = %{
+      parent_state
+      | order: [],
+        block_tuple_outputs: %{}
+    }
+
+    {out_ids, sub_done} =
+      case target_types do
+        nil ->
+          Enum.map_reduce(leaves, sub_init, &lower_expr/2)
+
+        types ->
+          Enum.zip(leaves, types)
+          |> Enum.map_reduce(sub_init, fn {leaf, typ}, st ->
+            {id, st} = lower_expr(leaf, st)
+            ensure_type(id, typ, st)
+          end)
+      end
+
+    raw_order = Enum.reverse(sub_done.order)
+
+    # Separate newly created root inputs (:parameter / :embedded_tensor) from subgraph-local nodes
+    {new_root_inputs, sub_order} =
+      Enum.split_with(raw_order, fn nid ->
+        Map.fetch!(sub_done.nodes, nid).op in [:parameter, :embedded_tensor]
+      end)
+
+    sub_order_set = MapSet.new(sub_order)
+
+    external_ids =
+      (Enum.flat_map(sub_order, fn nid -> Map.fetch!(sub_done.nodes, nid).args end) ++ out_ids)
+      |> Enum.reject(&MapSet.member?(sub_order_set, &1))
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    sub = %{
+      order: sub_order,
+      output_ids: out_ids,
+      external_ids: external_ids
+    }
+
+    updated_parent = %{
+      parent_state
+      | next_id: sub_done.next_id,
+        nodes: sub_done.nodes,
+        param_slot: sub_done.param_slot,
+        embedded_slot: sub_done.embedded_slot,
+        inputs: sub_done.inputs,
+        order: Enum.reverse(new_root_inputs) ++ parent_state.order
+    }
+
+    {sub, updated_parent}
   end
 
   defp add_node(eid, attrs, state) do
@@ -820,7 +1671,7 @@ defmodule DarkFlameMaster.Graph do
 
   ## Fusion & Stage Partitioning
 
-  defp build_fused_stages(nodes, order, inputs, outputs) do
+  defp build_fused_stages(nodes, order, inputs, outputs, target, opts) do
     input_ids = MapSet.new(inputs, & &1.node_id)
     output_ids = MapSet.new(outputs, & &1.node_id)
 
@@ -862,12 +1713,12 @@ defmodule DarkFlameMaster.Graph do
           not MapSet.member?(materialized, nid) or MapSet.member?(input_ids, nid) ->
             {acc, idx}
 
-          node.op == :custom_kernel and node.output_index != 0 ->
-            # Secondary outputs of a multi-output custom kernel are produced by output_index 0's stage.
+          node.op in [:custom_kernel, :cond, :while] and node.output_index != 0 ->
+            # Secondary outputs of a multi-output op are produced by output_index 0's stage.
             {acc, idx}
 
           true ->
-            stage = build_stage(idx, nid, nodes, materialized)
+            stage = build_stage(idx, nid, nodes, materialized, target, opts)
             {[stage | acc], idx + 1}
         end
       end)
@@ -894,6 +1745,105 @@ defmodule DarkFlameMaster.Graph do
       end)
 
     {stages, temp_buffers}
+  end
+
+  defp build_subgraph_ir(sub, nodes, target, opts) do
+    sub_inputs =
+      Enum.map(sub.external_ids, fn nid ->
+        node = Map.fetch!(nodes, nid)
+        %{node_id: nid, shape: node.shape, type: node.type}
+      end)
+
+    sub_outputs =
+      sub.output_ids
+      |> Enum.with_index()
+      |> Enum.map(fn {nid, slot} ->
+        node = Map.fetch!(nodes, nid)
+
+        %{
+          slot: slot,
+          node_id: nid,
+          shape: node.shape,
+          type: node.type,
+          size: Types.shape_size(node.shape),
+          bytes: Types.byte_size(node.shape, node.type)
+        }
+      end)
+
+    {stages, temp_buffers} =
+      build_fused_stages(nodes, sub.order, sub_inputs, sub_outputs, target, opts)
+
+    {stages, temp_buffers} = elide_view_stages(stages, nodes, temp_buffers, sub_outputs)
+
+    fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
+
+    {stages, temp_buffers} =
+      if fuse_matmul? do
+        fuse_matmul_epilogues(stages, nodes, temp_buffers, sub_outputs)
+      else
+        {stages, temp_buffers}
+      end
+
+    sub_order_set = MapSet.new(sub.order)
+
+    owned_out_buffers =
+      sub_outputs
+      |> Enum.uniq_by(& &1.node_id)
+      |> Enum.filter(&MapSet.member?(sub_order_set, &1.node_id))
+      |> Enum.map(fn o ->
+        %{node_id: o.node_id, shape: o.shape, type: o.type, size: o.size, bytes: o.bytes}
+      end)
+
+    local_buffers =
+      (temp_buffers ++ owned_out_buffers)
+      |> Enum.uniq_by(& &1.node_id)
+
+    %{
+      stages: stages,
+      local_buffers: local_buffers,
+      output_ids: sub.output_ids,
+      external_ids: sub.external_ids
+    }
+  end
+
+  defp renumber_all_stages(stages, next_id) do
+    Enum.map_reduce(stages, next_id, fn
+      {:cond, st}, id ->
+        my_id = id
+
+        {clauses, id} =
+          Enum.map_reduce(st.clauses, id + 1, fn c, acc_id ->
+            {p_stages, acc_id} = renumber_all_stages(c.pred_sub.stages, acc_id)
+            {b_stages, acc_id} = renumber_all_stages(c.branch_sub.stages, acc_id)
+
+            {%{
+               c
+               | pred_sub: %{c.pred_sub | stages: p_stages},
+                 branch_sub: %{c.branch_sub | stages: b_stages}
+             }, acc_id}
+          end)
+
+        {e_stages, id} = renumber_all_stages(st.else_sub.stages, id)
+
+        {{:cond,
+          %{st | id: my_id, clauses: clauses, else_sub: %{st.else_sub | stages: e_stages}}}, id}
+
+      {:while, st}, id ->
+        my_id = id
+        {c_stages, id} = renumber_all_stages(st.cond_sub.stages, id + 1)
+        {b_stages, id} = renumber_all_stages(st.body_sub.stages, id)
+
+        {{:while,
+          %{
+            st
+            | id: my_id,
+              cond_sub: %{st.cond_sub | stages: c_stages},
+              body_sub: %{st.body_sub | stages: b_stages}
+          }}, id}
+
+      {kind, st}, id ->
+        {{kind, Map.put(st, :id, id)}, id + 1}
+    end)
   end
 
   defp materialize_shared_fusable(nodes, order, input_ids, materialized) do
@@ -954,10 +1904,61 @@ defmodule DarkFlameMaster.Graph do
     end)
   end
 
-  defp build_stage(stage_id, nid, nodes, materialized) do
+  defp build_stage(stage_id, nid, nodes, materialized, target, opts) do
     node = Map.fetch!(nodes, nid)
 
     case node.op do
+      :cond ->
+        clauses =
+          Enum.map(node.clauses, fn c ->
+            %{
+              pred_sub: build_subgraph_ir(c.pred_sub, nodes, target, opts),
+              branch_sub: build_subgraph_ir(c.branch_sub, nodes, target, opts)
+            }
+          end)
+
+        else_sub = build_subgraph_ir(node.else_sub, nodes, target, opts)
+
+        {:cond,
+         %{
+           id: stage_id,
+           out_node: nid,
+           outputs: node.output_ids,
+           inputs: node.args,
+           clauses: clauses,
+           else_sub: else_sub
+         }}
+
+      :while ->
+        cond_sub = build_subgraph_ir(node.cond_sub, nodes, target, opts)
+        body_sub = build_subgraph_ir(node.body_sub, nodes, target, opts)
+
+        state_buffers =
+          Enum.map(node.state_ids, fn sid ->
+            sn = Map.fetch!(nodes, sid)
+
+            %{
+              node_id: sid,
+              shape: sn.shape,
+              type: sn.type,
+              size: Types.shape_size(sn.shape),
+              bytes: Types.byte_size(sn.shape, sn.type)
+            }
+          end)
+
+        {:while,
+         %{
+           id: stage_id,
+           out_node: nid,
+           outputs: node.output_ids,
+           inputs: node.args,
+           init_ids: node.init_ids,
+           state_ids: node.state_ids,
+           state_buffers: state_buffers,
+           cond_sub: cond_sub,
+           body_sub: body_sub
+         }}
+
       op when op in @reduce_ops ->
         [src_id] = node.args
         src = Map.fetch!(nodes, src_id)
@@ -972,6 +1973,180 @@ defmodule DarkFlameMaster.Graph do
            input_type: src.type,
            axes: node.axes,
            keep_axes: node.keep_axes,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      op when op in @arg_reduce_ops ->
+        [src_id] = node.args
+        src = Map.fetch!(nodes, src_id)
+
+        {:arg_reduce,
+         %{
+           id: stage_id,
+           out_node: nid,
+           op: op,
+           input: src_id,
+           input_shape: src.shape,
+           input_type: src.type,
+           axes: node.axes,
+           keep_axes: node.keep_axes,
+           tie_break: node.tie_break,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :custom_reduce ->
+        [src_id, acc_id] = node.args
+        src = Map.fetch!(nodes, src_id)
+
+        {:custom_reduce,
+         %{
+           id: stage_id,
+           out_node: nid,
+           input: src_id,
+           acc: acc_id,
+           input_shape: src.shape,
+           axes: node.axes,
+           keep_axes: node.keep_axes,
+           reducer: node.reducer,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      op when op in @window_reduce_ops ->
+        [src_id] = node.args
+        src = Map.fetch!(nodes, src_id)
+
+        {:window_reduce,
+         %{
+           id: stage_id,
+           out_node: nid,
+           op: op,
+           input: src_id,
+           input_shape: src.shape,
+           input_type: src.type,
+           window_dims: node.window_dims,
+           strides: node.strides,
+           padding: node.padding,
+           window_dilations: node.window_dilations,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :custom_window_reduce ->
+        [src_id, acc_id] = node.args
+        src = Map.fetch!(nodes, src_id)
+
+        {:custom_window_reduce,
+         %{
+           id: stage_id,
+           out_node: nid,
+           input: src_id,
+           acc: acc_id,
+           input_shape: src.shape,
+           window_dims: node.window_dims,
+           strides: node.strides,
+           padding: node.padding,
+           window_dilations: node.window_dilations,
+           reducer: node.reducer,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      op when op in @window_scatter_ops ->
+        [src_id, grad_id, init_id] = node.args
+        src = Map.fetch!(nodes, src_id)
+        grad = Map.fetch!(nodes, grad_id)
+
+        {:window_scatter,
+         %{
+           id: stage_id,
+           out_node: nid,
+           op: op,
+           input: src_id,
+           source: grad_id,
+           init_value: init_id,
+           input_shape: src.shape,
+           input_type: src.type,
+           source_shape: grad.shape,
+           window_dims: node.window_dims,
+           strides: node.strides,
+           padding: node.padding,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      op when op in @sort_ops ->
+        [src_id] = node.args
+        src = Map.fetch!(nodes, src_id)
+
+        {:sort,
+         %{
+           id: stage_id,
+           out_node: nid,
+           op: op,
+           input: src_id,
+           input_shape: src.shape,
+           input_type: src.type,
+           axis: node.axis,
+           direction: node.direction,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :conv ->
+        [iid, kid] = node.args
+        inp = Map.fetch!(nodes, iid)
+        ker = Map.fetch!(nodes, kid)
+
+        {:conv,
+         %{
+           id: stage_id,
+           out_node: nid,
+           input: iid,
+           kernel: kid,
+           input_shape: inp.shape,
+           kernel_shape: ker.shape,
+           input_type: inp.type,
+           kernel_type: ker.type,
+           strides: node.strides,
+           padding: node.padding,
+           input_dilation: node.input_dilation,
+           kernel_dilation: node.kernel_dilation,
+           feature_group_size: node.feature_group_size,
+           batch_group_size: node.batch_group_size,
+           input_permutation: node.input_permutation,
+           kernel_permutation: node.kernel_permutation,
+           output_permutation: node.output_permutation,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :triangular_solve ->
+        [aid, bid] = node.args
+        a_node = Map.fetch!(nodes, aid)
+        b_node = Map.fetch!(nodes, bid)
+
+        {:triangular_solve,
+         %{
+           id: stage_id,
+           out_node: nid,
+           a: aid,
+           b: bid,
+           a_shape: a_node.shape,
+           b_shape: b_node.shape,
+           lower: node.lower,
+           left_side: node.left_side,
+           transform_a: node.transform_a,
            out_shape: node.shape,
            type: node.type,
            size: Types.shape_size(node.shape)
@@ -1018,8 +2193,11 @@ defmodule DarkFlameMaster.Graph do
          }}
 
       :slice ->
-        [src_id] = node.args
+        [src_id | dyn_start_ids] = node.args
         src = Map.fetch!(nodes, src_id)
+
+        dyn_start_types =
+          Map.new(dyn_start_ids, fn sid -> {sid, Map.fetch!(nodes, sid).type} end)
 
         {:slice,
          %{
@@ -1028,8 +2206,109 @@ defmodule DarkFlameMaster.Graph do
            input: src_id,
            input_shape: src.shape,
            starts: node.starts,
+           dyn_start_ids: dyn_start_ids,
+           dyn_start_types: dyn_start_types,
            lengths: node.lengths,
            strides: node.strides,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :put_slice ->
+        [target_id, slice_id | dyn_start_ids] = node.args
+        target = Map.fetch!(nodes, target_id)
+        sl = Map.fetch!(nodes, slice_id)
+
+        dyn_start_types =
+          Map.new(dyn_start_ids, fn sid -> {sid, Map.fetch!(nodes, sid).type} end)
+
+        {:put_slice,
+         %{
+           id: stage_id,
+           out_node: nid,
+           target: target_id,
+           slice: slice_id,
+           target_shape: target.shape,
+           slice_shape: sl.shape,
+           starts: node.starts,
+           dyn_start_ids: dyn_start_ids,
+           dyn_start_types: dyn_start_types,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :reverse ->
+        [src_id] = node.args
+        src = Map.fetch!(nodes, src_id)
+
+        {:reverse,
+         %{
+           id: stage_id,
+           out_node: nid,
+           input: src_id,
+           input_shape: src.shape,
+           axes: node.axes,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :pad ->
+        [src_id, pad_id] = node.args
+        src = Map.fetch!(nodes, src_id)
+
+        {:pad,
+         %{
+           id: stage_id,
+           out_node: nid,
+           input: src_id,
+           pad_value: pad_id,
+           input_shape: src.shape,
+           padding_config: node.padding_config,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :gather ->
+        [src_id, idx_id] = node.args
+        src = Map.fetch!(nodes, src_id)
+        idx = Map.fetch!(nodes, idx_id)
+
+        {:gather,
+         %{
+           id: stage_id,
+           out_node: nid,
+           input: src_id,
+           indices: idx_id,
+           input_shape: src.shape,
+           indices_shape: idx.shape,
+           indices_type: idx.type,
+           axes: node.axes,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      op when op in [:indexed_add, :indexed_put] ->
+        [target_id, idx_id, upd_id] = node.args
+        idx = Map.fetch!(nodes, idx_id)
+        upd = Map.fetch!(nodes, upd_id)
+
+        {:indexed_scatter,
+         %{
+           id: stage_id,
+           out_node: nid,
+           op: op,
+           target: target_id,
+           indices: idx_id,
+           updates: upd_id,
+           indices_shape: idx.shape,
+           indices_type: idx.type,
+           updates_shape: upd.shape,
+           axes: node.axes,
            out_shape: node.shape,
            type: node.type,
            size: Types.shape_size(node.shape)
@@ -1224,6 +2503,14 @@ defmodule DarkFlameMaster.Graph do
   defp stage_input_ids({:fused_elem, st}), do: st.inputs
   defp stage_input_ids({:view_alias, st}), do: [st.src]
   defp stage_input_ids({:reduce, st}), do: [st.input]
+  defp stage_input_ids({:arg_reduce, st}), do: [st.input]
+  defp stage_input_ids({:custom_reduce, st}), do: [st.input, st.acc]
+  defp stage_input_ids({:window_reduce, st}), do: [st.input]
+  defp stage_input_ids({:custom_window_reduce, st}), do: [st.input, st.acc]
+  defp stage_input_ids({:window_scatter, st}), do: [st.input, st.source, st.init_value]
+  defp stage_input_ids({:sort, st}), do: [st.input]
+  defp stage_input_ids({:conv, st}), do: [st.input, st.kernel]
+  defp stage_input_ids({:triangular_solve, st}), do: [st.a, st.b]
   defp stage_input_ids({:dot, st}), do: [st.lhs, st.rhs]
 
   defp stage_input_ids({:dot_fused, st}),
@@ -1235,8 +2522,15 @@ defmodule DarkFlameMaster.Graph do
   defp stage_input_ids({:softmax, st}), do: if(st.mask, do: [st.input, st.mask], else: [st.input])
   defp stage_input_ids({:flash_attention, st}), do: [st.q, st.k, st.v]
   defp stage_input_ids({:transpose, st}), do: [st.input]
-  defp stage_input_ids({:slice, st}), do: [st.input]
+  defp stage_input_ids({:slice, st}), do: [st.input | st.dyn_start_ids]
+  defp stage_input_ids({:put_slice, st}), do: [st.target, st.slice | st.dyn_start_ids]
+  defp stage_input_ids({:reverse, st}), do: [st.input]
+  defp stage_input_ids({:pad, st}), do: [st.input, st.pad_value]
+  defp stage_input_ids({:gather, st}), do: [st.input, st.indices]
+  defp stage_input_ids({:indexed_scatter, st}), do: [st.target, st.indices, st.updates]
   defp stage_input_ids({:concatenate, st}), do: Enum.map(st.inputs, & &1.id)
+  defp stage_input_ids({:cond, st}), do: st.inputs
+  defp stage_input_ids({:while, st}), do: st.inputs
   defp stage_input_ids({:custom_kernel, st}), do: st.inputs
 
   defp simple_float_gemm?(st) do

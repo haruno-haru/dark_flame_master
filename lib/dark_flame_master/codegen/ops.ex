@@ -6,24 +6,40 @@ defmodule DarkFlameMaster.Codegen.Ops do
   alias DarkFlameMaster.{SymDim, Types}
 
   @math_import_map %{
-    exp: "exp",
-    expm1: "expm1",
-    log: "log",
-    log1p: "log1p",
-    sqrt: "sqrt",
-    rsqrt: "rsqrt",
-    cbrt: "cbrt",
-    sin: "sin",
-    cos: "cos",
-    tan: "tan",
-    sinh: "sinh",
-    cosh: "cosh",
-    tanh: "tanh",
-    sigmoid: "exp",
-    erf: "erf",
-    ceil: "ceil",
-    floor: "floor",
-    round: "round"
+    exp: ["exp"],
+    expm1: ["expm1"],
+    log: ["log"],
+    log1p: ["log1p"],
+    sqrt: ["sqrt"],
+    rsqrt: ["rsqrt"],
+    cbrt: ["cbrt"],
+    sin: ["sin"],
+    cos: ["cos"],
+    tan: ["tan"],
+    asin: ["asin"],
+    acos: ["acos"],
+    atan: ["atan"],
+    atan2: ["atan2"],
+    sinh: ["sinh"],
+    cosh: ["cosh"],
+    tanh: ["tanh"],
+    asinh: ["asinh"],
+    acosh: ["acosh"],
+    atanh: ["atanh"],
+    sigmoid: ["exp"],
+    erf: ["erf"],
+    erfc: ["erfc"],
+    erf_inv: ["log", "sqrt", "erf", "exp", "isnan"],
+    ceil: ["ceil"],
+    floor: ["floor"],
+    round: ["trunc", "isnan", "isinf"],
+    is_nan: ["isnan"],
+    is_infinity: ["isinf"]
+  }
+
+  @bit_import_map %{
+    count_leading_zeros: "count_leading_zeros",
+    population_count: "pop_count"
   }
 
   @doc """
@@ -31,23 +47,33 @@ defmodule DarkFlameMaster.Codegen.Ops do
   """
   @spec required_math_imports(DarkFlameMaster.Graph.t()) :: [String.t()]
   def required_math_imports(graph) do
-    graph.stages
+    all_nodes = graph.nodes
+
+    DarkFlameMaster.Graph.all_stages(graph)
     |> Enum.flat_map(fn
       {:fused_elem, st} ->
-        Enum.flat_map(st.nodes, fn node ->
-          case Map.fetch(@math_import_map, node.op) do
-            {:ok, sym} -> [sym]
-            :error -> []
-          end
-        end)
+        Enum.flat_map(st.nodes, &node_math_imports(&1, all_nodes))
 
       {:dot_fused, st} ->
-        Enum.flat_map(st.epilogue.nodes, fn node ->
-          case Map.fetch(@math_import_map, node.op) do
-            {:ok, sym} -> [sym]
-            :error -> []
-          end
-        end)
+        Enum.flat_map(st.epilogue.nodes, &node_math_imports(&1, all_nodes))
+
+      {:reduce, %{op: op, type: type}} when op in [:reduce_max, :reduce_min] ->
+        if Types.float_type?(type), do: ["isnan"], else: []
+
+      {:arg_reduce, %{input_type: type}} ->
+        if Types.float_type?(type), do: ["isnan"], else: []
+
+      {:window_reduce, %{op: op, type: type}} when op in [:window_max, :window_min] ->
+        if Types.float_type?(type), do: ["isnan"], else: []
+
+      {:sort, %{input_type: type}} ->
+        if Types.float_type?(type), do: ["isnan"], else: []
+
+      {:custom_reduce, %{reducer: red}} ->
+        Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes))
+
+      {:custom_window_reduce, %{reducer: red}} ->
+        Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes))
 
       {:softmax, _st} ->
         ["exp2"]
@@ -60,6 +86,288 @@ defmodule DarkFlameMaster.Codegen.Ops do
     end)
     |> Enum.uniq()
     |> Enum.sort()
+  end
+
+  defp node_math_imports(%{op: :is_nan, args: [cid]}, all_nodes) do
+    if Types.float_type?(Map.fetch!(all_nodes, cid).type), do: ["isnan"], else: []
+  end
+
+  defp node_math_imports(%{op: :is_infinity, args: [cid]}, all_nodes) do
+    if Types.float_type?(Map.fetch!(all_nodes, cid).type), do: ["isinf"], else: []
+  end
+
+  defp node_math_imports(%{op: op, type: type}, _all_nodes) when op in [:max, :min, :sign] do
+    if Types.float_type?(type), do: ["isnan"], else: []
+  end
+
+  defp node_math_imports(%{op: :remainder, type: type}, _all_nodes) do
+    if Types.float_type?(type), do: ["trunc", "isnan", "isinf"], else: []
+  end
+
+  defp node_math_imports(%{op: :round, type: type}, _all_nodes) do
+    if Types.float_type?(type), do: ["trunc", "isnan", "isinf"], else: []
+  end
+
+  defp node_math_imports(%{op: op}, _all_nodes) do
+    Map.get(@math_import_map, op, [])
+  end
+
+  @doc """
+  Collects the sorted list of `std.bit` symbols needed by all stages in a graph.
+  """
+  @spec required_bit_imports(DarkFlameMaster.Graph.t()) :: [String.t()]
+  def required_bit_imports(graph) do
+    DarkFlameMaster.Graph.all_stages(graph)
+    |> Enum.flat_map(fn
+      {:fused_elem, st} ->
+        Enum.flat_map(st.nodes, fn n ->
+          case Map.fetch(@bit_import_map, n.op) do
+            {:ok, sym} -> [sym]
+            :error -> []
+          end
+        end)
+
+      {:dot_fused, st} ->
+        Enum.flat_map(st.epilogue.nodes, fn n ->
+          case Map.fetch(@bit_import_map, n.op) do
+            {:ok, sym} -> [sym]
+            :error -> []
+          end
+        end)
+
+      {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
+        Enum.flat_map(red.nodes, fn n ->
+          case Map.fetch(@bit_import_map, n.op) do
+            {:ok, sym} -> [sym]
+            :error -> []
+          end
+        end)
+
+      _ ->
+        []
+    end)
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  @doc """
+  Returns true when any stage in `graph` uses `std.memory.bitcast`.
+  """
+  @spec uses_bitcast?(DarkFlameMaster.Graph.t()) :: boolean()
+  def uses_bitcast?(graph) do
+    Enum.any?(DarkFlameMaster.Graph.all_stages(graph), fn
+      {:fused_elem, st} ->
+        Enum.any?(st.nodes, &(&1.op == :bitcast))
+
+      {:dot_fused, st} ->
+        Enum.any?(st.epilogue.nodes, &(&1.op == :bitcast))
+
+      {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
+        Enum.any?(red.nodes, &(&1.op == :bitcast))
+
+      _ ->
+        false
+    end)
+  end
+
+  @doc """
+  Emits shared Mojo helper functions required by ops in `graph` (only emitting helpers actually
+  referenced by the graph).
+  """
+  @spec helper_definitions(DarkFlameMaster.Graph.t()) :: String.t()
+  def helper_definitions(graph) do
+    needed = collect_needed_helpers(graph)
+
+    [
+      if(:erfinv in needed, do: erfinv_helper_def()),
+      if(:round in needed, do: round_helper_def()),
+      if(:sdiv in needed, do: sdiv_helper_def()),
+      if(:srem in needed, do: srem_helper_def()),
+      if(:frem in needed, do: frem_helper_def()),
+      if(:fmax in needed, do: fmax_helper_def()),
+      if(:fmin in needed, do: fmin_helper_def()),
+      if(:fsign in needed, do: fsign_helper_def())
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join("\n\n")
+  end
+
+  defp collect_needed_helpers(graph) do
+    DarkFlameMaster.Graph.all_stages(graph)
+    |> Enum.flat_map(fn
+      {:fused_elem, st} ->
+        Enum.flat_map(st.nodes, &node_helpers/1)
+
+      {:dot_fused, st} ->
+        Enum.flat_map(st.epilogue.nodes, &node_helpers/1)
+
+      {:reduce, %{op: :reduce_max, type: type}} ->
+        if Types.float_type?(type), do: [:fmax], else: []
+
+      {:reduce, %{op: :reduce_min, type: type}} ->
+        if Types.float_type?(type), do: [:fmin], else: []
+
+      {:window_reduce, %{op: :window_max, type: type}} ->
+        if Types.float_type?(type), do: [:fmax], else: []
+
+      {:window_reduce, %{op: :window_min, type: type}} ->
+        if Types.float_type?(type), do: [:fmin], else: []
+
+      {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
+        Enum.flat_map(red.nodes, &node_helpers/1)
+
+      _ ->
+        []
+    end)
+    |> Enum.uniq()
+  end
+
+  defp node_helpers(%{op: :erf_inv}), do: [:erfinv]
+  defp node_helpers(%{op: :round, type: t}), do: if(Types.float_type?(t), do: [:round], else: [])
+
+  defp node_helpers(%{op: :quotient, type: t}),
+    do: if(Types.signed_int_type?(t), do: [:sdiv], else: [])
+
+  defp node_helpers(%{op: :remainder, type: t}) do
+    cond do
+      Types.float_type?(t) -> [:frem]
+      Types.signed_int_type?(t) -> [:srem]
+      true -> []
+    end
+  end
+
+  defp node_helpers(%{op: :max, type: t}), do: if(Types.float_type?(t), do: [:fmax], else: [])
+  defp node_helpers(%{op: :min, type: t}), do: if(Types.float_type?(t), do: [:fmin], else: [])
+  defp node_helpers(%{op: :sign, type: t}), do: if(Types.float_type?(t), do: [:fsign], else: [])
+  defp node_helpers(_), do: []
+
+  defp erfinv_helper_def do
+    """
+    @inline(.always)
+    def _dfm_erfinv_core[work_dt: DType, W: SIMDLength](xf: SIMD[work_dt, W]) -> SIMD[work_dt, W] where work_dt.is_floating_point():
+        var ax = abs(xf)
+        var safe_one_minus = max((Scalar[work_dt](1.0) - xf) * (Scalar[work_dt](1.0) + xf), Scalar[work_dt](1.0e-37))
+        var w = -log(safe_one_minus)
+        var small = w.lt(Scalar[work_dt](5.0))
+        var ws = w - Scalar[work_dt](2.5)
+        var p_small = SIMD[work_dt, W](2.81022636e-08)
+        p_small = p_small * ws + Scalar[work_dt](3.43273939e-07)
+        p_small = p_small * ws - Scalar[work_dt](3.5233877e-06)
+        p_small = p_small * ws - Scalar[work_dt](4.39150654e-06)
+        p_small = p_small * ws + Scalar[work_dt](0.00021858087)
+        p_small = p_small * ws - Scalar[work_dt](0.00125372503)
+        p_small = p_small * ws - Scalar[work_dt](0.00417768164)
+        p_small = p_small * ws + Scalar[work_dt](0.246640727)
+        p_small = p_small * ws + Scalar[work_dt](1.50140941)
+        var wl = sqrt(max(w, Scalar[work_dt](1.0))) - Scalar[work_dt](3.0)
+        var p_large = SIMD[work_dt, W](-0.000200214257)
+        p_large = p_large * wl + Scalar[work_dt](0.000100950558)
+        p_large = p_large * wl + Scalar[work_dt](0.00134934322)
+        p_large = p_large * wl - Scalar[work_dt](0.00367342844)
+        p_large = p_large * wl + Scalar[work_dt](0.00573950773)
+        p_large = p_large * wl - Scalar[work_dt](0.0076224613)
+        p_large = p_large * wl + Scalar[work_dt](0.00943887047)
+        p_large = p_large * wl + Scalar[work_dt](1.00167406)
+        p_large = p_large * wl + Scalar[work_dt](2.83297682)
+        var y = xf * small.select(p_small, p_large)
+        comptime inv_sqrt_pi = Scalar[work_dt](0.886226925452758013649)
+        comptime if work_dt == DType.float64:
+            for _ in range(2):
+                var err = erf(y) - xf
+                y = y - err * inv_sqrt_pi * exp(y * y)
+        else:
+            var err = erf(y) - xf
+            y = y - err * inv_sqrt_pi * exp(y * y)
+        var inf = SIMD[work_dt, W](1.0) / SIMD[work_dt, W](0.0)
+        var nan = SIMD[work_dt, W](0.0) / SIMD[work_dt, W](0.0)
+        var res = ax.gt(Scalar[work_dt](1.0)).select(nan, ax.eq(Scalar[work_dt](1.0)).select(xf * inf, y))
+        return isnan(xf).select(nan, res)
+
+    @inline(.always)
+    def _dfm_erfinv[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        comptime if dt == DType.float64:
+            return _dfm_erfinv_core(x.cast[DType.float64]()).cast[dt]()
+        else:
+            return _dfm_erfinv_core(x.cast[DType.float32]()).cast[dt]()
+    """
+    |> String.trim_trailing()
+  end
+
+  defp round_helper_def do
+    """
+    @inline(.always)
+    def _dfm_round[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var t = trunc(x)
+        var frac = abs(x - t)
+        var inc = frac.ge(Scalar[dt](0.5)).select(
+            x.lt(Scalar[dt](0.0)).select(SIMD[dt, W](-1.0), SIMD[dt, W](1.0)),
+            SIMD[dt, W](0.0),
+        )
+        return isnan(x).select(x, isinf(x).select(x, t + inc))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp sdiv_helper_def do
+    """
+    @inline(.always)
+    def _dfm_sdiv[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_signed():
+        var q = a // b
+        var r = a % b
+        var adj = (r.ne(SIMD[dt, W](0)) & ((a ^ b).lt(SIMD[dt, W](0)))).cast[dt]()
+        return q + adj
+    """
+    |> String.trim_trailing()
+  end
+
+  defp srem_helper_def do
+    """
+    @inline(.always)
+    def _dfm_srem[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_signed():
+        var r = a % b
+        var fix = r.ne(SIMD[dt, W](0)) & ((a ^ b).lt(SIMD[dt, W](0)))
+        return r - fix.select(b, SIMD[dt, W](0))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp frem_helper_def do
+    """
+    @inline(.always)
+    def _dfm_frem[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var inf_res = isnan(a).select(a, isinf(a).select(a - a, a))
+        return isinf(b).select(inf_res, a - trunc(a / b) * b)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp fmax_helper_def do
+    """
+    @inline(.always)
+    def _dfm_fmax[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        return (isnan(a) | isnan(b)).select(a + b, max(a, b))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp fmin_helper_def do
+    """
+    @inline(.always)
+    def _dfm_fmin[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        return (isnan(a) | isnan(b)).select(a + b, min(a, b))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp fsign_helper_def do
+    """
+    @inline(.always)
+    def _dfm_fsign[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var z = SIMD[dt, W](0.0)
+        var s = x.gt(z).cast[dt]() - x.lt(z).cast[dt]()
+        return isnan(x).select(x, x.eq(z).select(x, s))
+    """
+    |> String.trim_trailing()
   end
 
   @doc """
@@ -329,6 +637,18 @@ defmodule DarkFlameMaster.Codegen.Ops do
           "(#{val}).cast[#{dtype}]()"
         end
 
+      :bitcast ->
+        [cid] = node.args
+        child = Map.fetch!(all_nodes, cid)
+        val = ref_fn.(cid)
+
+        if child.type == node.type do
+          val
+        else
+          w = width || "1"
+          "bitcast[#{dtype}, #{w}](#{val})"
+        end
+
       :negate ->
         [cid] = node.args
         "-(#{ref_fn.(cid)})"
@@ -337,16 +657,72 @@ defmodule DarkFlameMaster.Codegen.Ops do
         [cid] = node.args
         "abs(#{ref_fn.(cid)})"
 
+      :bitwise_not ->
+        [cid] = node.args
+        "~(#{ref_fn.(cid)})"
+
+      :count_leading_zeros ->
+        [cid] = node.args
+        "count_leading_zeros(#{ref_fn.(cid)})"
+
+      :population_count ->
+        [cid] = node.args
+        "pop_count(#{ref_fn.(cid)})"
+
+      :is_nan ->
+        [cid] = node.args
+        child = Map.fetch!(all_nodes, cid)
+
+        if Types.float_type?(child.type) do
+          "isnan(#{ref_fn.(cid)}).cast[DType.uint8]()"
+        else
+          lit(0, {:u, 8}, width)
+        end
+
+      :is_infinity ->
+        [cid] = node.args
+        child = Map.fetch!(all_nodes, cid)
+
+        if Types.float_type?(child.type) do
+          "isinf(#{ref_fn.(cid)}).cast[DType.uint8]()"
+        else
+          lit(0, {:u, 8}, width)
+        end
+
       :sigmoid ->
         [cid] = node.args
         one = lit(1.0, node.type, width)
         "(#{one} / (#{one} + exp(-(#{ref_fn.(cid)}))))"
 
+      :erf_inv ->
+        [cid] = node.args
+        "_dfm_erfinv(#{ref_fn.(cid)})"
+
+      :round ->
+        [cid] = node.args
+
+        if Types.float_type?(node.type) do
+          "_dfm_round(#{ref_fn.(cid)})"
+        else
+          ref_fn.(cid)
+        end
+
       :sign ->
         [cid] = node.args
         v = ref_fn.(cid)
-        zero = lit(0, node.type, width)
-        "((#{v}).gt(#{zero}).cast[#{dtype}]() - (#{v}).lt(#{zero}).cast[#{dtype}]())"
+
+        cond do
+          Types.float_type?(node.type) ->
+            "_dfm_fsign(#{v})"
+
+          Types.signed_int_type?(node.type) ->
+            zero = lit(0, node.type, width)
+            "((#{v}).gt(#{zero}).cast[#{dtype}]() - (#{v}).lt(#{zero}).cast[#{dtype}]())"
+
+          true ->
+            zero = lit(0, node.type, width)
+            "(#{v}).gt(#{zero}).cast[#{dtype}]()"
+        end
 
       op
       when op in [
@@ -360,13 +736,19 @@ defmodule DarkFlameMaster.Codegen.Ops do
              :sin,
              :cos,
              :tan,
+             :asin,
+             :acos,
+             :atan,
              :sinh,
              :cosh,
              :tanh,
+             :asinh,
+             :acosh,
+             :atanh,
              :erf,
+             :erfc,
              :ceil,
-             :floor,
-             :round
+             :floor
            ] ->
         [cid] = node.args
         "#{op}(#{ref_fn.(cid)})"
@@ -402,21 +784,70 @@ defmodule DarkFlameMaster.Codegen.Ops do
             "((#{lv}) ** (#{ref_fn.(r)}))"
         end
 
+      :atan2 ->
+        [l, r] = node.args
+        "atan2(#{ref_fn.(l)}, #{ref_fn.(r)})"
+
       :max ->
         [l, r] = node.args
-        "max(#{ref_fn.(l)}, #{ref_fn.(r)})"
+
+        if Types.float_type?(node.type) do
+          "_dfm_fmax(#{ref_fn.(l)}, #{ref_fn.(r)})"
+        else
+          "max(#{ref_fn.(l)}, #{ref_fn.(r)})"
+        end
 
       :min ->
         [l, r] = node.args
-        "min(#{ref_fn.(l)}, #{ref_fn.(r)})"
+
+        if Types.float_type?(node.type) do
+          "_dfm_fmin(#{ref_fn.(l)}, #{ref_fn.(r)})"
+        else
+          "min(#{ref_fn.(l)}, #{ref_fn.(r)})"
+        end
 
       :remainder ->
         [l, r] = node.args
-        "((#{ref_fn.(l)}) % (#{ref_fn.(r)}))"
+
+        cond do
+          Types.float_type?(node.type) ->
+            "_dfm_frem(#{ref_fn.(l)}, #{ref_fn.(r)})"
+
+          Types.signed_int_type?(node.type) ->
+            "_dfm_srem(#{ref_fn.(l)}, #{ref_fn.(r)})"
+
+          true ->
+            "((#{ref_fn.(l)}) % (#{ref_fn.(r)}))"
+        end
 
       :quotient ->
         [l, r] = node.args
-        "((#{ref_fn.(l)}) // (#{ref_fn.(r)}))"
+
+        if Types.signed_int_type?(node.type) do
+          "_dfm_sdiv(#{ref_fn.(l)}, #{ref_fn.(r)})"
+        else
+          "((#{ref_fn.(l)}) // (#{ref_fn.(r)}))"
+        end
+
+      :bitwise_and ->
+        [l, r] = node.args
+        "((#{ref_fn.(l)}) & (#{ref_fn.(r)}))"
+
+      :bitwise_or ->
+        [l, r] = node.args
+        "((#{ref_fn.(l)}) | (#{ref_fn.(r)}))"
+
+      :bitwise_xor ->
+        [l, r] = node.args
+        "((#{ref_fn.(l)}) ^ (#{ref_fn.(r)}))"
+
+      :left_shift ->
+        [l, r] = node.args
+        "((#{ref_fn.(l)}) << (#{ref_fn.(r)}))"
+
+      :right_shift ->
+        [l, r] = node.args
+        "((#{ref_fn.(l)}) >> (#{ref_fn.(r)}))"
 
       :equal ->
         [l, r] = node.args
@@ -424,7 +855,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
       :not_equal ->
         [l, r] = node.args
-        "(#{ref_fn.(l)}).ne(#{ref_fn.(r)}).cast[DType.uint8]()"
+        "(~((#{ref_fn.(l)}).eq(#{ref_fn.(r)}))).cast[DType.uint8]()"
 
       :greater ->
         [l, r] = node.args
@@ -572,4 +1003,156 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
   defp lit(val, type, nil), do: Types.format_literal(val, type)
   defp lit(val, type, width), do: Types.format_simd_literal(val, type, width)
+
+  @doc """
+  Emits inline scalar Mojo statements evaluating a lowered `:fun` reducer body with arguments
+  `elem_var` (parameter 0) and `acc_var` (parameter 1), returning `{stmts_str, out_var}`.
+  """
+  @spec emit_reducer_stmts(map(), String.t(), String.t(), String.t()) :: {String.t(), String.t()}
+  def emit_reducer_stmts(reducer, elem_var, acc_var, indent) do
+    ref_fn = fn
+      0 -> elem_var
+      1 -> acc_var
+      id -> "_rf_#{id}"
+    end
+
+    buf_fn = fn id -> "_rf_#{id}" end
+
+    stmts =
+      Enum.map(reducer.nodes, fn node ->
+        expr = emit_node_expr(node, reducer.all_nodes, nil, "0", ref_fn, buf_fn)
+        "#{indent}var _rf_#{node.id} = #{expr}"
+      end)
+
+    out_var =
+      case reducer.out_node do
+        0 -> elem_var
+        1 -> acc_var
+        id -> "_rf_#{id}"
+      end
+
+    {Enum.join(stmts, "\n"), out_var}
+  end
+
+  @doc """
+  Emits an O(L log L), O(1)-memory in-place heapsort along a 1D slice starting at `base_expr`
+  with element stride `axis_stride` and length `axis_len`.
+
+  For `:argsort`, tie-breaking on the original index guarantees 100% stable sorting (including
+  across multiple NaNs) with zero auxiliary memory allocation on both CPU and GPU.
+  """
+  def emit_heapsort_body(st, in_buf, out_buf, base_expr, axis_stride, axis_len, indent) do
+    stride_s = "(#{SymDim.to_mojo_int(axis_stride)})"
+    len_s = SymDim.to_mojo_int(axis_len)
+    out_sc = Types.mojo_scalar(st.type)
+    is_float? = Types.float_type?(st.input_type)
+
+    val_lt = fn a, b ->
+      case {is_float?, st.direction} do
+        {true, :asc} ->
+          "((not isnan(#{a})) and (isnan(#{b}) or (#{a} < #{b})))"
+
+        {true, :desc} ->
+          "((isnan(#{a}) and (not isnan(#{b}))) or ((not isnan(#{a})) and (not isnan(#{b})) and (#{a} > #{b})))"
+
+        {false, :asc} ->
+          "(#{a} < #{b})"
+
+        {false, :desc} ->
+          "(#{a} > #{b})"
+      end
+    end
+
+    val_eq = fn a, b ->
+      if is_float?,
+        do: "((isnan(#{a}) and isnan(#{b})) or (#{a} == #{b}))",
+        else: "(#{a} == #{b})"
+    end
+
+    init_stmt =
+      case st.op do
+        :sort ->
+          """
+          #{indent}for _k in range(#{len_s}):
+          #{indent}    #{out_buf}[unsafe_offset=_base + _k * #{stride_s}] = #{in_buf}[unsafe_offset=_base + _k * #{stride_s}]
+          """
+          |> String.trim_trailing()
+
+        :argsort ->
+          """
+          #{indent}for _k in range(#{len_s}):
+          #{indent}    #{out_buf}[unsafe_offset=_base + _k * #{stride_s}] = #{out_sc}(_k)
+          """
+          |> String.trim_trailing()
+      end
+
+    cmp_block = fn idx_a, idx_b, res_var, ind ->
+      case st.op do
+        :sort ->
+          """
+          #{ind}var _va_#{res_var} = #{out_buf}[unsafe_offset=_base + (#{idx_a}) * #{stride_s}]
+          #{ind}var _vb_#{res_var} = #{out_buf}[unsafe_offset=_base + (#{idx_b}) * #{stride_s}]
+          #{ind}var #{res_var} = #{val_lt.("_va_#{res_var}", "_vb_#{res_var}")}
+          """
+          |> String.trim_trailing()
+
+        :argsort ->
+          """
+          #{ind}var _ia_#{res_var} = Int(#{out_buf}[unsafe_offset=_base + (#{idx_a}) * #{stride_s}])
+          #{ind}var _ib_#{res_var} = Int(#{out_buf}[unsafe_offset=_base + (#{idx_b}) * #{stride_s}])
+          #{ind}var _va_#{res_var} = #{in_buf}[unsafe_offset=_base + _ia_#{res_var} * #{stride_s}]
+          #{ind}var _vb_#{res_var} = #{in_buf}[unsafe_offset=_base + _ib_#{res_var} * #{stride_s}]
+          #{ind}var #{res_var} = #{val_lt.("_va_#{res_var}", "_vb_#{res_var}")} or (#{val_eq.("_va_#{res_var}", "_vb_#{res_var}")} and (_ia_#{res_var} < _ib_#{res_var}))
+          """
+          |> String.trim_trailing()
+      end
+    end
+
+    sift_lines = fn root_init, bound_expr, ind ->
+      ind2 = ind <> "    "
+      ind3 = ind2 <> "    "
+
+      """
+      #{ind}var _root = #{root_init}
+      #{ind}while True:
+      #{ind2}var _child = 2 * _root + 1
+      #{ind2}if _child >= #{bound_expr}:
+      #{ind3}break
+      #{ind2}var _swap = _root
+      #{cmp_block.("_swap", "_child", "_c1", ind2)}
+      #{ind2}if _c1:
+      #{ind3}_swap = _child
+      #{ind2}if _child + 1 < #{bound_expr}:
+      #{cmp_block.("_swap", "_child + 1", "_c2", ind3)}
+      #{ind3}if _c2:
+      #{ind3}    _swap = _child + 1
+      #{ind2}if _swap == _root:
+      #{ind3}break
+      #{ind2}var _tmp = #{out_buf}[unsafe_offset=_base + _root * #{stride_s}]
+      #{ind2}#{out_buf}[unsafe_offset=_base + _root * #{stride_s}] = #{out_buf}[unsafe_offset=_base + _swap * #{stride_s}]
+      #{ind2}#{out_buf}[unsafe_offset=_base + _swap * #{stride_s}] = _tmp
+      #{ind2}_root = _swap
+      """
+      |> String.trim_trailing()
+    end
+
+    """
+    #{indent}var _base = #{base_expr}
+    #{indent}var _len = #{len_s}
+    #{init_stmt}
+    #{indent}if _len > 1:
+    #{indent}    var _start = (_len // 2) - 1
+    #{indent}    while _start >= 0:
+    #{sift_lines.("_start", "_len", indent <> "        ")}
+    #{indent}        _start -= 1
+    #{indent}    var _end = _len - 1
+    #{indent}    while _end > 0:
+    #{indent}        var _swp = #{out_buf}[unsafe_offset=_base]
+    #{indent}        #{out_buf}[unsafe_offset=_base] = #{out_buf}[unsafe_offset=_base + _end * #{stride_s}]
+    #{indent}        #{out_buf}[unsafe_offset=_base + _end * #{stride_s}] = _swp
+    #{sift_lines.("0", "_end", indent <> "        ")}
+    #{indent}        _end -= 1
+    """
+    |> String.trim_trailing()
+  end
 end

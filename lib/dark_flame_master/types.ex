@@ -6,6 +6,8 @@ defmodule DarkFlameMaster.Types do
   @type nx_type :: {atom(), pos_integer()}
 
   @spec mojo_dtype(nx_type()) :: String.t()
+  def mojo_dtype({:f, 16}), do: "DType.float16"
+  def mojo_dtype({:bf, 16}), do: "DType.bfloat16"
   def mojo_dtype({:f, 32}), do: "DType.float32"
   def mojo_dtype({:f, 64}), do: "DType.float64"
   def mojo_dtype({:s, 8}), do: "DType.int8"
@@ -22,6 +24,8 @@ defmodule DarkFlameMaster.Types do
   end
 
   @spec mojo_scalar(nx_type()) :: String.t()
+  def mojo_scalar({:f, 16}), do: "Float16"
+  def mojo_scalar({:bf, 16}), do: "BFloat16"
   def mojo_scalar({:f, 32}), do: "Float32"
   def mojo_scalar({:f, 64}), do: "Float64"
   def mojo_scalar({:s, 8}), do: "Int8"
@@ -42,6 +46,7 @@ defmodule DarkFlameMaster.Types do
 
   @spec float_type?(nx_type()) :: boolean()
   def float_type?({:f, _}), do: true
+  def float_type?({:bf, _}), do: true
   def float_type?(_), do: false
 
   @spec signed_int_type?(nx_type()) :: boolean()
@@ -81,16 +86,16 @@ defmodule DarkFlameMaster.Types do
   end
 
   @spec format_literal(number() | atom(), nx_type()) :: String.t()
-  def format_literal(:infinity, {:f, _} = type),
+  def format_literal(:infinity, {kind, _} = type) when kind in [:f, :bf],
     do: "#{mojo_scalar(type)}(1.0) / #{mojo_scalar(type)}(0.0)"
 
-  def format_literal(:neg_infinity, {:f, _} = type),
+  def format_literal(:neg_infinity, {kind, _} = type) when kind in [:f, :bf],
     do: "#{mojo_scalar(type)}(-1.0) / #{mojo_scalar(type)}(0.0)"
 
-  def format_literal(:nan, {:f, _} = type),
+  def format_literal(:nan, {kind, _} = type) when kind in [:f, :bf],
     do: "#{mojo_scalar(type)}(0.0) / #{mojo_scalar(type)}(0.0)"
 
-  def format_literal(val, {:f, _} = type) when is_number(val) do
+  def format_literal(val, {kind, _} = type) when kind in [:f, :bf] and is_number(val) do
     "#{mojo_scalar(type)}(#{Float.to_string(val * 1.0)})"
   end
 

@@ -48,6 +48,7 @@ defmodule DarkFlameMaster.Compiler do
 
   defp compile_cpu(graph, source, opts) do
     threads = Keyword.get(opts, :threads, 0)
+    output_backend = Keyword.get(opts, :output_backend, :auto)
     symbol = if graph.parallel_range_eligible?, do: "dfm_entry_range", else: "dfm_entry"
     needs_cpu_ctx? = Codegen.CPU.needs_cpu_ctx?(graph)
 
@@ -69,19 +70,36 @@ defmodule DarkFlameMaster.Compiler do
 
     fn args_list ->
       Enum.map(args_list, fn params ->
-        execute_cpu(graph, kernel, params, output_sizes, threads)
+        execute_cpu(graph, kernel, params, output_sizes, threads, output_backend)
       end)
     end
   end
 
-  defp execute_cpu(graph, kernel, params, output_sizes, threads) do
+  defp execute_cpu(graph, kernel, params, output_sizes, threads, output_backend) do
+    param_tensors =
+      for inp <- graph.inputs, inp.kind == :param, into: %{} do
+        {inp.slot, fetch_param_tensor!(params, inp.param_idx)}
+      end
+
+    any_cpu_backend_input? =
+      Enum.any?(param_tensors, fn {_slot, %Nx.Tensor{data: data}} ->
+        match?(%Backend{device: :cpu}, data)
+      end)
+
+    return_dfm_cpu? =
+      case output_backend do
+        Backend -> true
+        Nx.BinaryBackend -> false
+        :auto -> any_cpu_backend_input?
+      end
+
     input_bins =
       Enum.map(graph.inputs, fn
         %{kind: :embedded, binary: bin} ->
           bin
 
-        %{kind: :param, param_idx: idx} ->
-          params |> fetch_param_tensor!(idx) |> tensor_to_binary()
+        %{kind: :param, slot: slot} ->
+          param_tensors |> Map.fetch!(slot) |> tensor_to_binary()
       end)
 
     result =
@@ -94,7 +112,11 @@ defmodule DarkFlameMaster.Compiler do
 
     case result do
       {:ok, out_bins} ->
-        wrap_binary_outputs(graph.output_template, out_bins)
+        if return_dfm_cpu? do
+          wrap_cpu_backend_outputs(graph.output_template, out_bins)
+        else
+          wrap_binary_outputs(graph.output_template, out_bins)
+        end
 
       {:error, code} ->
         raise RuntimeError, "Mojo CPU kernel execution failed with error: #{inspect(code)}"
@@ -162,7 +184,7 @@ defmodule DarkFlameMaster.Compiler do
 
     any_device_input? =
       Enum.any?(param_tensors, fn {_slot, %Nx.Tensor{data: data}} ->
-        match?(%Backend{}, data)
+        match?(%Backend{device: :gpu}, data)
       end)
 
     return_device? =
@@ -183,7 +205,7 @@ defmodule DarkFlameMaster.Compiler do
 
           %{kind: :param, slot: slot} ->
             case Map.fetch!(param_tensors, slot) do
-              %Nx.Tensor{vectorized_axes: [], data: %Backend{ref: ref}} ->
+              %Nx.Tensor{vectorized_axes: [], data: %Backend{device: :gpu, ref: ref}} ->
                 ref
 
               other ->
@@ -271,7 +293,21 @@ defmodule DarkFlameMaster.Compiler do
     container
   end
 
+  defp wrap_cpu_backend_outputs(template, out_bins) do
+    {container, []} =
+      Composite.traverse(template, out_bins, fn tmpl, [bin | rest] ->
+        tensor = %{tmpl | data: %Backend{ref: bin, device: :cpu}, donatable?: false}
+        {tensor, rest}
+      end)
+
+    container
+  end
+
   defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Nx.BinaryBackend{state: bin}}) do
+    bin
+  end
+
+  defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Backend{device: :cpu, ref: bin}}) do
     bin
   end
 

@@ -770,7 +770,33 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp verify_static_node_attrs!(nb, no) do
-    for key <- [:axes, :keep_axes, :c1, :b1, :c2, :b2, :axis, :param_idx] do
+    for key <- [
+          :axes,
+          :keep_axes,
+          :tie_break,
+          :padding_config,
+          :window_dims,
+          :strides,
+          :padding,
+          :window_dilations,
+          :input_dilation,
+          :kernel_dilation,
+          :feature_group_size,
+          :batch_group_size,
+          :input_permutation,
+          :kernel_permutation,
+          :output_permutation,
+          :direction,
+          :lower,
+          :left_side,
+          :transform_a,
+          :c1,
+          :b1,
+          :c2,
+          :b2,
+          :axis,
+          :param_idx
+        ] do
       if Map.get(nb, key) != Map.get(no, key) do
         raise ArgumentError,
               "dynamic compilation failed: attribute #{inspect(key)} changed across probe shapes " <>
@@ -832,7 +858,7 @@ defmodule DarkFlameMaster.Dynamic do
           end
         end
 
-      op when op in @unary_ops or op == :as_type ->
+      op when op in @unary_ops or op in [:as_type, :bitcast] ->
         [cid] = base.args
         sym_shape = Map.fetch!(sym_nodes, cid).shape
         {%{base | shape: sym_shape}, []}
@@ -860,8 +886,8 @@ defmodule DarkFlameMaster.Dynamic do
         out_shape = base.axes |> Enum.map(&elem(child_shape, &1)) |> List.to_tuple()
         {%{base | shape: out_shape}, []}
 
-      op when op in @reduce_ops ->
-        [cid] = base.args
+      op when op in @reduce_ops or op in [:argmax, :argmin, :custom_reduce] ->
+        [cid | _] = base.args
         child_shape = Map.fetch!(sym_nodes, cid).shape
         red_set = MapSet.new(base.axes)
 
@@ -878,6 +904,76 @@ defmodule DarkFlameMaster.Dynamic do
           end)
 
         {%{base | shape: List.to_tuple(out_axes)}, []}
+
+      op
+      when op in [
+             :window_sum,
+             :window_product,
+             :window_max,
+             :window_min,
+             :custom_window_reduce
+           ] ->
+        out_shape = solve_shape_axes!(probe_nodes, points, op)
+        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
+
+      op when op in [:window_scatter_max, :window_scatter_min, :sort, :argsort] ->
+        [cid | _] = base.args
+        sym_shape = Map.fetch!(sym_nodes, cid).shape
+        {%{base | shape: sym_shape}, []}
+
+      :conv ->
+        out_shape = solve_shape_axes!(probe_nodes, points, :conv)
+        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
+
+      :triangular_solve ->
+        [_aid, bid] = base.args
+        sym_shape = Map.fetch!(sym_nodes, bid).shape
+        {%{base | shape: sym_shape}, []}
+
+      :reverse ->
+        [cid] = base.args
+        sym_shape = Map.fetch!(sym_nodes, cid).shape
+        {%{base | shape: sym_shape}, []}
+
+      :pad ->
+        [cid, _pid] = base.args
+        in_shape = Map.fetch!(sym_nodes, cid).shape
+
+        out_axes =
+          in_shape
+          |> Tuple.to_list()
+          |> Enum.zip(base.padding_config)
+          |> Enum.map(fn {d, {low, high, interior}} ->
+            if SymDim.static_eq?(d, 0) do
+              max(0, low + high)
+            else
+              d
+              |> SymDim.mul(interior + 1)
+              |> SymDim.add(low + high - interior)
+            end
+          end)
+
+        out_shape = List.to_tuple(out_axes)
+        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
+
+      :put_slice ->
+        [tid | _] = base.args
+        sym_shape = Map.fetch!(sym_nodes, tid).shape
+        {%{base | shape: sym_shape}, []}
+
+      :gather ->
+        [cid, iid] = base.args
+        in_dims = Tuple.to_list(Map.fetch!(sym_nodes, cid).shape)
+        idx_dims = Tuple.to_list(Map.fetch!(sym_nodes, iid).shape)
+        batch_dims = Enum.drop(idx_dims, -1)
+        rem_axes = Enum.to_list(0..(length(in_dims) - 1)//1) -- base.axes
+        rem_dims = Enum.map(rem_axes, &Enum.at(in_dims, &1))
+        {%{base | shape: List.to_tuple(batch_dims ++ rem_dims)}, []}
+
+      op when op in [:indexed_add, :indexed_put] ->
+        [tid | _] = base.args
+        sym_shape = Map.fetch!(sym_nodes, tid).shape
+        {%{base | shape: sym_shape}, []}
 
       :dot ->
         [lid, rid] = base.args
@@ -934,18 +1030,17 @@ defmodule DarkFlameMaster.Dynamic do
         {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
 
       :slice ->
-        [cid] = base.args
+        [cid | _dyn_ids] = base.args
         in_shape = Map.fetch!(sym_nodes, cid).shape
         rank = tuple_size(in_shape)
 
         {starts, lengths, strides, out_axes, slice_guards} =
           Enum.reduce(0..(rank - 1)//1, {[], [], [], [], []}, fn ax,
                                                                  {st_a, len_a, str_a, out_a, g_a} ->
-            start_vals = Enum.map(probe_nodes, &Enum.at(&1.starts, ax))
+            base_start = Enum.at(base.starts, ax)
             len_vals = Enum.map(probe_nodes, &Enum.at(&1.lengths, ax))
             stride_vals = Enum.map(probe_nodes, &Enum.at(&1.strides, ax))
 
-            start_sym = solve_int_or_raise!(start_vals, points, "slice start on axis #{ax}")
             len_sym = solve_int_or_raise!(len_vals, points, "slice length on axis #{ax}")
             stride_sym = solve_int_or_raise!(stride_vals, points, "slice stride on axis #{ax}")
 
@@ -957,20 +1052,50 @@ defmodule DarkFlameMaster.Dynamic do
             out_ax = SymDim.ceil_div(len_sym, stride_sym)
             in_ax = elem(in_shape, ax)
 
-            guards =
-              [
-                if(
-                  not SymDim.always_positive?(start_sym) and not SymDim.static_gte?(start_sym, 0),
-                  do: {:gte, start_sym, 0, "slice start on axis #{ax} must be >= 0"}
-                ),
-                if(not SymDim.always_positive?(len_sym) and not SymDim.static_gte?(len_sym, 0),
-                  do: {:gte, len_sym, 0, "slice length on axis #{ax} must be >= 0"}
-                ),
-                slice_upper_guard(start_sym, len_sym, in_ax, ax)
-              ]
-              |> Enum.reject(&is_nil/1)
+            {start_spec, guards} =
+              case base_start do
+                {:static, _} ->
+                  start_vals =
+                    Enum.map(probe_nodes, fn pn ->
+                      {:static, v} = Enum.at(pn.starts, ax)
+                      v
+                    end)
 
-            {[start_sym | st_a], [len_sym | len_a], [stride_sym | str_a], [out_ax | out_a],
+                  start_sym = solve_int_or_raise!(start_vals, points, "slice start on axis #{ax}")
+
+                  gs =
+                    [
+                      if(
+                        not SymDim.always_positive?(start_sym) and
+                          not SymDim.static_gte?(start_sym, 0),
+                        do: {:gte, start_sym, 0, "slice start on axis #{ax} must be >= 0"}
+                      ),
+                      if(
+                        not SymDim.always_positive?(len_sym) and
+                          not SymDim.static_gte?(len_sym, 0),
+                        do: {:gte, len_sym, 0, "slice length on axis #{ax} must be >= 0"}
+                      ),
+                      slice_upper_guard(start_sym, len_sym, in_ax, ax)
+                    ]
+                    |> Enum.reject(&is_nil/1)
+
+                  {{:static, start_sym}, gs}
+
+                other ->
+                  gs =
+                    [
+                      if(
+                        not SymDim.always_positive?(len_sym) and
+                          not SymDim.static_gte?(len_sym, 0),
+                        do: {:gte, len_sym, 0, "slice length on axis #{ax} must be >= 0"}
+                      )
+                    ]
+                    |> Enum.reject(&is_nil/1)
+
+                  {other, gs}
+              end
+
+            {[start_spec | st_a], [len_sym | len_a], [stride_sym | str_a], [out_ax | out_a],
              Enum.reverse(guards, g_a)}
           end)
 
@@ -1309,6 +1434,7 @@ defmodule DarkFlameMaster.Dynamic do
 
   defp build_cpu_executor(graph, schema, source, opts) do
     threads = Keyword.get(opts, :threads, 0)
+    output_backend = Keyword.get(opts, :output_backend, :auto)
     symbol = if graph.parallel_range_eligible?, do: "dfm_entry_range", else: "dfm_entry"
     needs_cpu_ctx? = Codegen.CPU.needs_cpu_ctx?(graph)
 
@@ -1332,6 +1458,22 @@ defmodule DarkFlameMaster.Dynamic do
 
       output_shapes = Enum.map(graph.outputs, &SymDim.eval_shape(&1.shape, dims_tuple))
       output_sizes = Enum.map(graph.outputs, &SymDim.eval(&1.bytes, dims_tuple))
+
+      any_cpu_backend_input? =
+        Enum.any?(graph.inputs, fn
+          %{kind: :param, param_idx: idx} ->
+            match?(%Nx.Tensor{data: %Backend{device: :cpu}}, elem(param_tensors, idx))
+
+          _ ->
+            false
+        end)
+
+      return_dfm_cpu? =
+        case output_backend do
+          Backend -> true
+          Nx.BinaryBackend -> false
+          :auto -> any_cpu_backend_input?
+        end
 
       input_bins =
         Enum.map(graph.inputs, fn
@@ -1361,7 +1503,11 @@ defmodule DarkFlameMaster.Dynamic do
 
       case result do
         {:ok, out_bins} ->
-          wrap_binary_outputs(graph.output_template, output_shapes, out_bins)
+          if return_dfm_cpu? do
+            wrap_cpu_backend_outputs(graph.output_template, output_shapes, out_bins)
+          else
+            wrap_binary_outputs(graph.output_template, output_shapes, out_bins)
+          end
 
         {:error, code} ->
           raise RuntimeError, "Mojo CPU kernel execution failed with error: #{inspect(code)}"
@@ -1403,7 +1549,7 @@ defmodule DarkFlameMaster.Dynamic do
       any_device_input? =
         Enum.any?(graph.inputs, fn
           %{kind: :param, param_idx: idx} ->
-            match?(%Nx.Tensor{data: %Backend{}}, elem(param_tensors, idx))
+            match?(%Nx.Tensor{data: %Backend{device: :gpu}}, elem(param_tensors, idx))
 
           _ ->
             false
@@ -1424,7 +1570,7 @@ defmodule DarkFlameMaster.Dynamic do
 
             %{kind: :param, param_idx: idx} ->
               case elem(param_tensors, idx) do
-                %Nx.Tensor{vectorized_axes: [], data: %Backend{ref: ref}} -> ref
+                %Nx.Tensor{vectorized_axes: [], data: %Backend{device: :gpu, ref: ref}} -> ref
                 other -> tensor_to_binary(other)
               end
           end)
@@ -1690,6 +1836,22 @@ defmodule DarkFlameMaster.Dynamic do
     container
   end
 
+  defp wrap_cpu_backend_outputs(template, shapes, out_bins) do
+    {container, []} =
+      Composite.traverse(template, Enum.zip(shapes, out_bins), fn tmpl, [{shape, bin} | rest] ->
+        tensor = %{
+          tmpl
+          | shape: shape,
+            data: %Backend{ref: bin, device: :cpu},
+            donatable?: false
+        }
+
+        {tensor, rest}
+      end)
+
+    container
+  end
+
   defp wrap_device_outputs(template, shapes, out_refs) do
     {container, []} =
       Composite.traverse(template, Enum.zip(shapes, out_refs), fn tmpl, [{shape, ref} | rest] ->
@@ -1707,6 +1869,10 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Nx.BinaryBackend{state: bin}}) do
+    bin
+  end
+
+  defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Backend{device: :cpu, ref: bin}}) do
     bin
   end
 

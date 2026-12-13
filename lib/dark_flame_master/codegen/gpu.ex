@@ -19,6 +19,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
   @spec generate(Graph.t()) :: String.t()
   def generate(%Graph{} = graph) do
     math_imports = Ops.required_math_imports(graph)
+    bit_imports = Ops.required_bit_imports(graph)
+    uses_bitcast? = Ops.uses_bitcast?(graph)
+    helper_defs = Ops.helper_definitions(graph)
     uses_matmul? = uses_linalg_matmul?(graph)
     uses_fused_matmul? = uses_fused_matmul?(graph)
     uses_bmm? = uses_linalg_bmm?(graph)
@@ -26,6 +29,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     fa_masks = flash_attention_masks(graph)
     uses_tile_tensor? = uses_matmul? or uses_bmm? or uses_fa?
     uses_smem? = uses_shared_memory?(graph)
+    uses_atomic? = uses_atomic?(graph)
 
     scratch = scratch_layout(graph)
 
@@ -64,7 +68,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         else: "from max.gpu import block_idx, block_dim, thread_idx"
 
     custom_imports =
-      graph.stages
+      Graph.all_stages(graph)
       |> Enum.flat_map(fn
         {:custom_kernel, %{spec: spec}} -> spec.imports
         _ -> []
@@ -85,6 +89,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           if(fa_masks != [],
             do: "from nn.attention.mha_mask import #{Enum.join(fa_masks, ", ")}"
           ),
+          if(uses_bitcast?, do: "from std.memory import bitcast"),
+          if(uses_atomic?, do: "from std.atomic import Atomic"),
+          if(bit_imports != [], do: "from std.bit import #{Enum.join(bit_imports, ", ")}"),
           if(math_imports != [], do: "from std.math import #{Enum.join(math_imports, ", ")}")
         ] ++ custom_imports
       )
@@ -97,7 +104,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     state_struct = emit_state_struct()
     lifecycle_fns = emit_lifecycle_entry(graph, launch_stmts, scratch)
 
-    [imports, kernels_code, state_struct, lifecycle_fns]
+    [imports, helper_defs, kernels_code, state_struct, lifecycle_fns]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
   end
@@ -169,6 +176,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
         {{:temp, tmp.node_id}, b, max(b, d), bytes}
       end)
 
+    nested_intervals =
+      graph.stages
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {stage, idx} ->
+        stage
+        |> collect_stage_nested_buffers()
+        |> Enum.map(fn buf ->
+          raw_bytes = SymDim.mul(SymDim.max_one(buf.size), Types.byte_width(buf.type))
+          bytes = SymDim.align_up(raw_bytes, 256)
+          {{:temp, buf.node_id}, idx, idx, bytes}
+        end)
+      end)
+
     fa_intervals =
       graph.stages
       |> Enum.with_index()
@@ -184,7 +204,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           []
       end)
 
-    all_intervals = temp_intervals ++ fa_intervals
+    all_intervals = temp_intervals ++ nested_intervals ++ fa_intervals
 
     all_static? =
       Enum.all?(all_intervals, fn {_k, _b, _d, bytes} -> SymDim.static_int?(bytes) end)
@@ -297,11 +317,26 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_writes({:softmax, st}), do: [st.out_node]
   defp stage_writes({:flash_attention, st}), do: [st.out_node]
   defp stage_writes({:reduce, st}), do: [st.out_node]
+  defp stage_writes({:arg_reduce, st}), do: [st.out_node]
+  defp stage_writes({:custom_reduce, st}), do: [st.out_node]
+  defp stage_writes({:window_reduce, st}), do: [st.out_node]
+  defp stage_writes({:custom_window_reduce, st}), do: [st.out_node]
+  defp stage_writes({:window_scatter, st}), do: [st.out_node]
+  defp stage_writes({:sort, st}), do: [st.out_node]
+  defp stage_writes({:conv, st}), do: [st.out_node]
+  defp stage_writes({:triangular_solve, st}), do: [st.out_node]
   defp stage_writes({:dot, st}), do: [st.out_node]
   defp stage_writes({:dot_fused, st}), do: [st.out_node]
   defp stage_writes({:transpose, st}), do: [st.out_node]
   defp stage_writes({:slice, st}), do: [st.out_node]
+  defp stage_writes({:put_slice, st}), do: [st.out_node]
+  defp stage_writes({:reverse, st}), do: [st.out_node]
+  defp stage_writes({:pad, st}), do: [st.out_node]
+  defp stage_writes({:gather, st}), do: [st.out_node]
+  defp stage_writes({:indexed_scatter, st}), do: [st.out_node]
   defp stage_writes({:concatenate, st}), do: [st.out_node]
+  defp stage_writes({:cond, st}), do: st.outputs
+  defp stage_writes({:while, st}), do: st.outputs
   defp stage_writes({:custom_kernel, st}), do: st.outputs
 
   defp stage_reads({:fused_elem, st}), do: st.inputs
@@ -310,6 +345,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_reads({:softmax, st}), do: [st.input | if(st.mask, do: [st.mask], else: [])]
   defp stage_reads({:flash_attention, st}), do: [st.q, st.k, st.v]
   defp stage_reads({:reduce, st}), do: [st.input]
+  defp stage_reads({:arg_reduce, st}), do: [st.input]
+  defp stage_reads({:custom_reduce, st}), do: [st.input, st.acc]
+  defp stage_reads({:window_reduce, st}), do: [st.input]
+  defp stage_reads({:custom_window_reduce, st}), do: [st.input, st.acc]
+  defp stage_reads({:window_scatter, st}), do: [st.input, st.source, st.init_value]
+  defp stage_reads({:sort, st}), do: [st.input]
+  defp stage_reads({:conv, st}), do: [st.input, st.kernel]
+  defp stage_reads({:triangular_solve, st}), do: [st.a, st.b]
   defp stage_reads({:dot, st}), do: [st.lhs, st.rhs]
 
   defp stage_reads({:dot_fused, st}) do
@@ -318,12 +361,39 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp stage_reads({:transpose, st}), do: [st.input]
-  defp stage_reads({:slice, st}), do: [st.input]
+  defp stage_reads({:slice, st}), do: [st.input | st.dyn_start_ids]
+  defp stage_reads({:put_slice, st}), do: [st.target, st.slice | st.dyn_start_ids]
+  defp stage_reads({:reverse, st}), do: [st.input]
+  defp stage_reads({:pad, st}), do: [st.input, st.pad_value]
+  defp stage_reads({:gather, st}), do: [st.input, st.indices]
+  defp stage_reads({:indexed_scatter, st}), do: [st.target, st.indices, st.updates]
   defp stage_reads({:concatenate, st}), do: Enum.map(st.inputs, & &1.id)
+  defp stage_reads({:cond, st}), do: st.inputs
+  defp stage_reads({:while, st}), do: st.inputs
   defp stage_reads({:custom_kernel, st}), do: st.inputs
 
+  defp collect_stage_nested_buffers({:cond, st}) do
+    subs =
+      Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
+
+    subs
+    |> Enum.flat_map(&collect_sub_buffers/1)
+    |> Enum.uniq_by(& &1.node_id)
+  end
+
+  defp collect_stage_nested_buffers({:while, st}) do
+    (st.state_buffers ++ collect_sub_buffers(st.cond_sub) ++ collect_sub_buffers(st.body_sub))
+    |> Enum.uniq_by(& &1.node_id)
+  end
+
+  defp collect_stage_nested_buffers(_), do: []
+
+  defp collect_sub_buffers(sub) do
+    sub.local_buffers ++ Enum.flat_map(sub.stages, &collect_stage_nested_buffers/1)
+  end
+
   defp uses_linalg_matmul?(graph) do
-    Enum.any?(graph.stages, fn
+    Enum.any?(Graph.all_stages(graph), fn
       {:dot, st} ->
         simple_float_gemm?(st) or fast_loop_batched_gemm?(st) or dynamic_batch_float_gemm?(st)
 
@@ -336,14 +406,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp uses_fused_matmul?(graph) do
-    Enum.any?(graph.stages, fn
+    Enum.any?(Graph.all_stages(graph), fn
       {:dot_fused, _} -> true
       _ -> false
     end)
   end
 
   defp uses_linalg_bmm?(graph) do
-    Enum.any?(graph.stages, fn
+    Enum.any?(Graph.all_stages(graph), fn
       {:dot, st} ->
         batched_float_gemm?(st) and
           (not fast_loop_batched_gemm?(st) or dynamic_batch_float_gemm?(st))
@@ -354,11 +424,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp uses_flash_attention?(graph) do
-    Enum.any?(graph.stages, &match?({:flash_attention, _}, &1))
+    Enum.any?(Graph.all_stages(graph), &match?({:flash_attention, _}, &1))
   end
 
   defp flash_attention_masks(graph) do
-    graph.stages
+    Graph.all_stages(graph)
     |> Enum.flat_map(fn
       {:flash_attention, %{mask_kind: :causal}} -> ["CausalMask"]
       {:flash_attention, %{mask_kind: :none}} -> ["NullMask"]
@@ -397,11 +467,24 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp uses_shared_memory?(graph) do
-    Enum.any?(graph.stages, fn
+    Enum.any?(Graph.all_stages(graph), fn
       {:softmax, _} -> true
       {:rms_norm, _} -> true
       {:reduce, st} -> block_parallel_reduce?(st)
       _ -> false
+    end)
+  end
+
+  defp uses_atomic?(graph) do
+    Enum.any?(Graph.all_stages(graph), fn
+      {:indexed_scatter, %{op: :indexed_add, type: type}} ->
+        type in [{:f, 32}, {:s, 32}, {:u, 32}]
+
+      {:window_scatter, %{type: type}} ->
+        type in [{:f, 32}, {:s, 32}, {:u, 32}]
+
+      _ ->
+        false
     end)
   end
 
@@ -476,8 +559,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "        _ = scratch_addr"
       end
 
+    all_scratch_bufs =
+      (graph.temp_buffers ++ Enum.flat_map(graph.stages, &collect_stage_nested_buffers/1))
+      |> Enum.uniq_by(& &1.node_id)
+
     temp_views =
-      Enum.map_join(graph.temp_buffers, "\n", fn tmp ->
+      Enum.map_join(all_scratch_bufs, "\n", fn tmp ->
         dt = Types.mojo_dtype(tmp.type)
         sc = Types.mojo_scalar(tmp.type)
         cnt = SymDim.to_mojo_int(SymDim.max_one(tmp.size))
@@ -622,9 +709,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp emit_stage_kernel({:reduce, st}, _all_nodes, _scratch) do
+    in_dims = Tuple.to_list(st.input_shape)
+    red_size = st.axes |> Enum.map(&Enum.at(in_dims, &1)) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
     cond do
       SymDim.static_eq?(st.size, 0) ->
         {"", ""}
+
+      SymDim.static_eq?(red_size, 0) ->
+        emit_gpu_reduce_empty(st)
 
       block_parallel_reduce?(st) ->
         emit_gpu_reduce_block(st)
@@ -632,6 +725,38 @@ defmodule DarkFlameMaster.Codegen.GPU do
       true ->
         emit_gpu_reduce_scalar(st)
     end
+  end
+
+  defp emit_stage_kernel({:arg_reduce, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_arg_reduce(st)
+  end
+
+  defp emit_stage_kernel({:custom_reduce, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_custom_reduce(st)
+  end
+
+  defp emit_stage_kernel({:window_reduce, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_window_reduce(st)
+  end
+
+  defp emit_stage_kernel({:custom_window_reduce, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_custom_window_reduce(st)
+  end
+
+  defp emit_stage_kernel({:window_scatter, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_window_scatter(st)
+  end
+
+  defp emit_stage_kernel({:sort, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_sort(st)
+  end
+
+  defp emit_stage_kernel({:conv, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_conv(st)
+  end
+
+  defp emit_stage_kernel({:triangular_solve, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_triangular_solve(st)
   end
 
   defp emit_stage_kernel({:dot, st}, _all_nodes, _scratch) do
@@ -653,11 +778,39 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp emit_stage_kernel({:slice, st}, _all_nodes, _scratch) do
-    emit_gpu_slice(st)
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_slice(st)
+  end
+
+  defp emit_stage_kernel({:put_slice, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_put_slice(st)
+  end
+
+  defp emit_stage_kernel({:reverse, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_reverse(st)
+  end
+
+  defp emit_stage_kernel({:pad, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_pad(st)
+  end
+
+  defp emit_stage_kernel({:gather, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_gather(st)
+  end
+
+  defp emit_stage_kernel({:indexed_scatter, st}, _all_nodes, _scratch) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_indexed_scatter(st)
   end
 
   defp emit_stage_kernel({:concatenate, st}, _all_nodes, _scratch) do
     emit_gpu_concatenate(st)
+  end
+
+  defp emit_stage_kernel({:cond, st}, all_nodes, scratch) do
+    emit_gpu_cond(st, all_nodes, scratch)
+  end
+
+  defp emit_stage_kernel({:while, st}, all_nodes, scratch) do
+    emit_gpu_while(st, all_nodes, scratch)
   end
 
   defp emit_stage_kernel({:custom_kernel, st}, all_nodes, _scratch) do
@@ -702,9 +855,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
     out_dtype = Types.mojo_dtype(st.type)
     in_sc = Types.mojo_scalar(st.input_type)
     out_sc = Types.mojo_scalar(st.type)
+    zero_in = Types.format_literal(0, st.input_type)
 
     cast_elem = fn expr ->
-      if st.input_type == st.type, do: expr, else: "(#{expr}).cast[#{out_dtype}]()"
+      cond do
+        st.op in [:all, :any] -> "(UInt8(1) if (#{expr}) != #{zero_in} else UInt8(0))"
+        st.input_type == st.type -> expr
+        true -> "(#{expr}).cast[#{out_dtype}]()"
+      end
     end
 
     first_val = cast_elem.("b_in[unsafe_offset=_base + _tid]")
@@ -712,10 +870,27 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     update =
       case st.op do
-        :sum -> "_acc += #{next_val}"
-        :product -> "_acc *= #{next_val}"
-        :reduce_max -> "_acc = max(_acc, #{next_val})"
-        :reduce_min -> "_acc = min(_acc, #{next_val})"
+        :sum ->
+          "_acc += #{next_val}"
+
+        :product ->
+          "_acc *= #{next_val}"
+
+        :all ->
+          "_acc = _acc & #{next_val}"
+
+        :any ->
+          "_acc = _acc | #{next_val}"
+
+        :reduce_max ->
+          if Types.float_type?(st.type),
+            do: "_acc = _dfm_fmax(_acc, #{next_val})",
+            else: "_acc = max(_acc, #{next_val})"
+
+        :reduce_min ->
+          if Types.float_type?(st.type),
+            do: "_acc = _dfm_fmin(_acc, #{next_val})",
+            else: "_acc = min(_acc, #{next_val})"
       end
 
     combine =
@@ -726,11 +901,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
         :product ->
           "_smem[unsafe_offset=_tid] = _smem[unsafe_offset=_tid] * _smem[unsafe_offset=_tid + _s]"
 
+        :all ->
+          "_smem[unsafe_offset=_tid] = _smem[unsafe_offset=_tid] & _smem[unsafe_offset=_tid + _s]"
+
+        :any ->
+          "_smem[unsafe_offset=_tid] = _smem[unsafe_offset=_tid] | _smem[unsafe_offset=_tid + _s]"
+
         :reduce_max ->
-          "_smem[unsafe_offset=_tid] = max(_smem[unsafe_offset=_tid], _smem[unsafe_offset=_tid + _s])"
+          if Types.float_type?(st.type) do
+            "_smem[unsafe_offset=_tid] = _dfm_fmax(_smem[unsafe_offset=_tid], _smem[unsafe_offset=_tid + _s])"
+          else
+            "_smem[unsafe_offset=_tid] = max(_smem[unsafe_offset=_tid], _smem[unsafe_offset=_tid + _s])"
+          end
 
         :reduce_min ->
-          "_smem[unsafe_offset=_tid] = min(_smem[unsafe_offset=_tid], _smem[unsafe_offset=_tid + _s])"
+          if Types.float_type?(st.type) do
+            "_smem[unsafe_offset=_tid] = _dfm_fmin(_smem[unsafe_offset=_tid], _smem[unsafe_offset=_tid + _s])"
+          else
+            "_smem[unsafe_offset=_tid] = min(_smem[unsafe_offset=_tid], _smem[unsafe_offset=_tid + _s])"
+          end
       end
 
     kernel =
@@ -785,9 +974,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
     out_dtype = Types.mojo_dtype(st.type)
     in_sc = Types.mojo_scalar(st.input_type)
     out_sc = Types.mojo_scalar(st.type)
+    zero_in = Types.format_literal(0, st.input_type)
 
     cast_elem = fn expr ->
-      if st.input_type == st.type, do: expr, else: "(#{expr}).cast[#{out_dtype}]()"
+      cond do
+        st.op in [:all, :any] -> "(UInt8(1) if (#{expr}) != #{zero_in} else UInt8(0))"
+        st.input_type == st.type -> expr
+        true -> "(#{expr}).cast[#{out_dtype}]()"
+      end
     end
 
     contiguous_suffix? =
@@ -826,10 +1020,27 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     update =
       case st.op do
-        :sum -> "_acc += #{next_val}"
-        :product -> "_acc *= #{next_val}"
-        :reduce_max -> "_acc = max(_acc, #{next_val})"
-        :reduce_min -> "_acc = min(_acc, #{next_val})"
+        :sum ->
+          "_acc += #{next_val}"
+
+        :product ->
+          "_acc *= #{next_val}"
+
+        :all ->
+          "_acc = _acc & #{next_val}"
+
+        :any ->
+          "_acc = _acc | #{next_val}"
+
+        :reduce_max ->
+          if Types.float_type?(st.type),
+            do: "_acc = _dfm_fmax(_acc, #{next_val})",
+            else: "_acc = max(_acc, #{next_val})"
+
+        :reduce_min ->
+          if Types.float_type?(st.type),
+            do: "_acc = _dfm_fmin(_acc, #{next_val})",
+            else: "_acc = min(_acc, #{next_val})"
       end
 
     body =
@@ -868,6 +1079,1020 @@ defmodule DarkFlameMaster.Codegen.GPU do
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
       |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_reduce_empty(st) do
+    kname = "_gpu_stage_#{st.id}"
+    out_sc = Types.mojo_scalar(st.type)
+    init = gpu_reduce_identity(st.op, st.type)
+
+    body =
+      """
+          var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+          if _o < #{SymDim.to_mojo_int(st.size)}:
+              b_out[unsafe_offset=_o] = #{init}
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(
+        ["    b_out: Pointer[#{out_sc}, MutAnyOrigin],"],
+        ["d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp gpu_reduce_identity(:sum, type), do: Types.format_literal(0, type)
+  defp gpu_reduce_identity(:product, type), do: Types.format_literal(1, type)
+  defp gpu_reduce_identity(:all, _type), do: "UInt8(1)"
+  defp gpu_reduce_identity(:any, _type), do: "UInt8(0)"
+
+  defp gpu_reduce_identity(:reduce_max, {kind, _} = type) when kind in [:f, :bf],
+    do: Types.format_literal(:neg_infinity, type)
+
+  defp gpu_reduce_identity(:reduce_max, {:u, bits}), do: Types.format_literal(0, {:u, bits})
+  defp gpu_reduce_identity(:reduce_max, {:s, 8}), do: "Int8(-128)"
+  defp gpu_reduce_identity(:reduce_max, {:s, 16}), do: "Int16(-32768)"
+  defp gpu_reduce_identity(:reduce_max, {:s, 32}), do: "Int32(-2147483648)"
+  defp gpu_reduce_identity(:reduce_max, {:s, 64}), do: "Int64(-9223372036854775807)"
+
+  defp gpu_reduce_identity(:reduce_min, {kind, _} = type) when kind in [:f, :bf],
+    do: Types.format_literal(:infinity, type)
+
+  defp gpu_reduce_identity(:reduce_min, {:u, 8}), do: "UInt8(255)"
+  defp gpu_reduce_identity(:reduce_min, {:u, 16}), do: "UInt16(65535)"
+  defp gpu_reduce_identity(:reduce_min, {:u, 32}), do: "UInt32(4294967295)"
+  defp gpu_reduce_identity(:reduce_min, {:u, 64}), do: "UInt64(18446744073709551615)"
+  defp gpu_reduce_identity(:reduce_min, {:s, 8}), do: "Int8(127)"
+  defp gpu_reduce_identity(:reduce_min, {:s, 16}), do: "Int16(32767)"
+  defp gpu_reduce_identity(:reduce_min, {:s, 32}), do: "Int32(2147483647)"
+  defp gpu_reduce_identity(:reduce_min, {:s, 64}), do: "Int64(9223372036854775807)"
+
+  defp emit_gpu_arg_reduce(st) do
+    kname = "_gpu_stage_#{st.id}"
+    in_dims = Tuple.to_list(st.input_shape)
+    rank = length(in_dims)
+    in_strides = Types.row_major_strides(st.input_shape)
+    red_axes = st.axes
+    kept_axes = Enum.to_list(0..(rank - 1)//1) -- red_axes
+
+    kept_dims = Enum.map(kept_axes, &Enum.at(in_dims, &1))
+    kept_strides = Types.row_major_strides(List.to_tuple(kept_dims))
+    red_dims = Enum.map(red_axes, &Enum.at(in_dims, &1))
+    red_strides = Types.row_major_strides(List.to_tuple(red_dims))
+    red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
+
+    in_sc = Types.mojo_scalar(st.input_type)
+    out_sc = Types.mojo_scalar(st.type)
+
+    body =
+      if SymDim.static_eq?(red_size, 0) do
+        """
+            var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+            if _o < #{SymDim.to_mojo_int(st.size)}:
+                b_out[unsafe_offset=_o] = #{out_sc}(0)
+        """
+        |> String.trim_trailing()
+      else
+        contiguous_suffix? =
+          red_axes == Enum.to_list((rank - length(red_axes))..(rank - 1)//1)
+
+        {base_expr, elem_idx_expr} =
+          if contiguous_suffix? do
+            {"_o * #{SymDim.to_mojo_int(red_size)}", "_base + _r"}
+          else
+            base_terms =
+              kept_axes
+              |> Enum.with_index()
+              |> Enum.map(fn {ax, k_pos} ->
+                c = Ops.coord_expr("_o", k_pos, kept_dims, kept_strides)
+                s = Enum.at(in_strides, ax)
+                if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+              end)
+
+            base = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
+
+            red_terms =
+              red_axes
+              |> Enum.with_index()
+              |> Enum.map(fn {ax, r_pos} ->
+                c = Ops.coord_expr("_r", r_pos, red_dims, red_strides)
+                s = Enum.at(in_strides, ax)
+                if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+              end)
+
+            red_off = if red_terms == [], do: "0", else: Enum.join(red_terms, " + ")
+            {base, "_base + #{red_off}"}
+          end
+
+        rel =
+          case {st.op, st.tie_break} do
+            {:argmax, :low} -> "_v > _best_val"
+            {:argmax, :high} -> "_v >= _best_val"
+            {:argmin, :low} -> "_v < _best_val"
+            {:argmin, :high} -> "_v <= _best_val"
+          end
+
+        cmp_cond =
+          if Types.float_type?(st.input_type),
+            do: "isnan(_v) or (not isnan(_best_val) and #{rel})",
+            else: rel
+
+        """
+            var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+            if _o < #{SymDim.to_mojo_int(st.size)}:
+                var _base = #{base_expr}
+                var _best_val = b_in[unsafe_offset=_base]
+                var _best_idx = 0
+                for _r in range(1, #{SymDim.to_mojo_int(red_size)}):
+                    var _v = b_in[unsafe_offset=#{elem_idx_expr}]
+                    if #{cmp_cond}:
+                        _best_val = _v
+                        _best_idx = _r
+                b_out[unsafe_offset=_o] = #{out_sc}(_best_idx)
+        """
+        |> String.trim_trailing()
+      end
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_custom_reduce(st) do
+    kname = "_gpu_stage_#{st.id}"
+    sc = Types.mojo_scalar(st.type)
+    in_dims = Tuple.to_list(st.input_shape)
+    rank = length(in_dims)
+    in_strides = Types.row_major_strides(st.input_shape)
+    red_axes = st.axes
+    kept_axes = Enum.to_list(0..(rank - 1)//1) -- red_axes
+
+    kept_dims = Enum.map(kept_axes, &Enum.at(in_dims, &1))
+    kept_strides = Types.row_major_strides(List.to_tuple(kept_dims))
+    red_dims = Enum.map(red_axes, &Enum.at(in_dims, &1))
+    red_strides = Types.row_major_strides(List.to_tuple(red_dims))
+    red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
+
+    contiguous_suffix? =
+      red_axes == Enum.to_list((rank - length(red_axes))..(rank - 1)//1)
+
+    {base_expr, elem_idx_expr} =
+      if contiguous_suffix? do
+        {"_o * #{SymDim.to_mojo_int(red_size)}", "_base + _r"}
+      else
+        base_terms =
+          kept_axes
+          |> Enum.with_index()
+          |> Enum.map(fn {ax, k_pos} ->
+            c = Ops.coord_expr("_o", k_pos, kept_dims, kept_strides)
+            s = Enum.at(in_strides, ax)
+            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+          end)
+
+        base = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
+
+        red_terms =
+          red_axes
+          |> Enum.with_index()
+          |> Enum.map(fn {ax, r_pos} ->
+            c = Ops.coord_expr("_r", r_pos, red_dims, red_strides)
+            s = Enum.at(in_strides, ax)
+            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+          end)
+
+        red_off = if red_terms == [], do: "0", else: Enum.join(red_terms, " + ")
+        {base, "_base + #{red_off}"}
+      end
+
+    {red_stmts, out_var} = Ops.emit_reducer_stmts(st.reducer, "_elem", "_acc", "            ")
+
+    body =
+      """
+          var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+          if _o < #{SymDim.to_mojo_int(st.size)}:
+              var _base = #{base_expr}
+              var _acc = b_acc[unsafe_offset=0]
+              for _r in range(#{SymDim.to_mojo_int(red_size)}):
+                  var _elem = b_in[unsafe_offset=#{elem_idx_expr}]
+      #{red_stmts}
+                  _acc = #{out_var}
+              b_out[unsafe_offset=_o] = _acc
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_acc: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.acc}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_window_reduce(st) do
+    kname = "_gpu_stage_#{st.id}"
+    in_sc = Types.mojo_scalar(st.input_type)
+    out_sc = Types.mojo_scalar(st.type)
+    out_dtype = Types.mojo_dtype(st.type)
+    in_dims = Tuple.to_list(st.input_shape)
+    out_dims = Tuple.to_list(st.out_shape)
+    in_strides = Types.row_major_strides(st.input_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    win_dims = st.window_dims
+    win_strides = Types.row_major_strides(List.to_tuple(win_dims))
+    win_size = Enum.reduce(win_dims, 1, &(&1 * &2))
+    rank = length(out_dims)
+
+    base_op =
+      case st.op do
+        :window_sum -> :sum
+        :window_product -> :product
+        :window_max -> :reduce_max
+        :window_min -> :reduce_min
+      end
+
+    init = gpu_reduce_identity(base_op, st.type)
+
+    coord_decls =
+      Enum.map(0..(rank - 1)//1, fn ax ->
+        c = Ops.coord_expr("_o", ax, out_dims, out_strides)
+        stride = Enum.at(st.strides, ax)
+        {pad_lo, _pad_hi} = Enum.at(st.padding, ax)
+        "        var _wb_#{ax} = (#{c}) * #{stride} - (#{pad_lo})"
+      end)
+
+    win_lines =
+      Enum.flat_map(0..(rank - 1)//1, fn ax ->
+        wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
+        dil = Enum.at(st.window_dilations, ax)
+        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+        in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+        pos_expr = if dil == 1, do: "_wb_#{ax} + (#{wc})", else: "_wb_#{ax} + (#{wc}) * #{dil}"
+
+        [
+          "            var _ip_#{ax} = #{pos_expr}",
+          "            if _ip_#{ax} < 0 or _ip_#{ax} >= #{in_d}:",
+          "                _in_b = False",
+          "            else:",
+          "                _src += _ip_#{ax} * #{in_s}"
+        ]
+      end)
+
+    val_expr =
+      if st.input_type == st.type,
+        do: "b_in[unsafe_offset=_src]",
+        else: "(b_in[unsafe_offset=_src]).cast[#{out_dtype}]()"
+
+    update_stmt =
+      case base_op do
+        :sum ->
+          "_acc += _wval"
+
+        :product ->
+          "_acc *= _wval"
+
+        :reduce_max ->
+          if(Types.float_type?(st.type),
+            do: "_acc = _dfm_fmax(_acc, _wval)",
+            else: "_acc = max(_acc, _wval)"
+          )
+
+        :reduce_min ->
+          if(Types.float_type?(st.type),
+            do: "_acc = _dfm_fmin(_acc, _wval)",
+            else: "_acc = min(_acc, _wval)"
+          )
+      end
+
+    body =
+      ([
+         "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
+         "    if _o < #{SymDim.to_mojo_int(st.size)}:"
+       ] ++
+         coord_decls ++
+         [
+           "        var _acc = #{init}",
+           "        for _w in range(#{win_size}):",
+           "            var _in_b = True",
+           "            var _src = 0"
+         ] ++
+         win_lines ++
+         [
+           "            var _wval = #{val_expr} if _in_b else #{init}",
+           "            #{update_stmt}",
+           "        b_out[unsafe_offset=_o] = _acc"
+         ])
+      |> Enum.join("\n")
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_custom_window_reduce(st) do
+    kname = "_gpu_stage_#{st.id}"
+    sc = Types.mojo_scalar(st.type)
+    in_dims = Tuple.to_list(st.input_shape)
+    out_dims = Tuple.to_list(st.out_shape)
+    in_strides = Types.row_major_strides(st.input_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    win_dims = st.window_dims
+    win_strides = Types.row_major_strides(List.to_tuple(win_dims))
+    win_size = Enum.reduce(win_dims, 1, &(&1 * &2))
+    rank = length(out_dims)
+
+    coord_decls =
+      Enum.map(0..(rank - 1)//1, fn ax ->
+        c = Ops.coord_expr("_o", ax, out_dims, out_strides)
+        stride = Enum.at(st.strides, ax)
+        {pad_lo, _pad_hi} = Enum.at(st.padding, ax)
+        "        var _wb_#{ax} = (#{c}) * #{stride} - (#{pad_lo})"
+      end)
+
+    win_lines =
+      Enum.flat_map(0..(rank - 1)//1, fn ax ->
+        wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
+        dil = Enum.at(st.window_dilations, ax)
+        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+        in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+        pos_expr = if dil == 1, do: "_wb_#{ax} + (#{wc})", else: "_wb_#{ax} + (#{wc}) * #{dil}"
+
+        [
+          "            var _ip_#{ax} = #{pos_expr}",
+          "            if _ip_#{ax} < 0 or _ip_#{ax} >= #{in_d}:",
+          "                _in_b = False",
+          "            else:",
+          "                _src += _ip_#{ax} * #{in_s}"
+        ]
+      end)
+
+    {red_stmts, out_var} = Ops.emit_reducer_stmts(st.reducer, "_elem", "_acc", "            ")
+
+    body =
+      ([
+         "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
+         "    if _o < #{SymDim.to_mojo_int(st.size)}:",
+         "        var _init = b_acc[unsafe_offset=0]"
+       ] ++
+         coord_decls ++
+         [
+           "        var _acc = _init",
+           "        for _w in range(#{win_size}):",
+           "            var _in_b = True",
+           "            var _src = 0"
+         ] ++
+         win_lines ++
+         [
+           "            var _elem = b_in[unsafe_offset=_src] if _in_b else _init",
+           red_stmts,
+           "            _acc = #{out_var}",
+           "        b_out[unsafe_offset=_o] = _acc"
+         ])
+      |> Enum.join("\n")
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_acc: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.acc}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_window_scatter(st) do
+    fill_kname = "_gpu_stage_#{st.id}_fill"
+    scat_kname = "_gpu_stage_#{st.id}_wscat"
+    in_sc = Types.mojo_scalar(st.input_type)
+    out_sc = Types.mojo_scalar(st.type)
+    in_dtype = Types.mojo_dtype(st.input_type)
+    out_dims = Tuple.to_list(st.out_shape)
+    src_dims = Tuple.to_list(st.source_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    src_strides = Types.row_major_strides(st.source_shape)
+    src_size = Types.shape_size(st.source_shape)
+    win_dims = st.window_dims
+    win_strides = Types.row_major_strides(List.to_tuple(win_dims))
+    win_size = Enum.reduce(win_dims, 1, &(&1 * &2))
+    rank = length(out_dims)
+
+    fill_body =
+      """
+          var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+          if _o < #{SymDim.to_mojo_int(st.size)}:
+              b_out[unsafe_offset=_o] = b_init[unsafe_offset=0]
+      """
+      |> String.trim_trailing()
+
+    {fill_params, fill_args} =
+      with_dim_params(
+        [
+          "    b_init: Pointer[#{out_sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.init_value}", "d_#{st.out_node}"],
+        fill_body
+      )
+
+    fill_kernel =
+      """
+      def #{fill_kname}(
+      #{Enum.join(fill_params, "\n")}
+      ):
+      #{fill_body}
+      """
+      |> String.trim_trailing()
+
+    fill_grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    fill_launch =
+      "        ctx[].enqueue_function[#{fill_kname}](#{Enum.join(fill_args, ", ")}, grid_dim=#{fill_grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    init_as_in =
+      if st.input_type == st.type,
+        do: "b_init[unsafe_offset=0]",
+        else: "(b_init[unsafe_offset=0]).cast[#{in_dtype}]()"
+
+    cmp_op = if st.op == :window_scatter_max, do: ">=", else: "<="
+    use_atomic? = st.type in [{:f, 32}, {:s, 32}, {:u, 32}]
+
+    {scat_body, scat_grid, scat_block, scat_guards} =
+      if use_atomic? do
+        anchor_decls =
+          Enum.map(0..(rank - 1)//1, fn ax ->
+            c = Ops.coord_expr("_s", ax, src_dims, src_strides)
+            stride = Enum.at(st.strides, ax)
+            {pad_lo, _pad_hi} = Enum.at(st.padding, ax)
+            "        var _wb_#{ax} = (#{c}) * #{stride} - (#{pad_lo})"
+          end)
+
+        win_lines =
+          Enum.flat_map(0..(rank - 1)//1, fn ax ->
+            wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
+            out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
+            out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+
+            [
+              "            var _ip_#{ax} = _wb_#{ax} + (#{wc})",
+              "            if _ip_#{ax} < 0 or _ip_#{ax} >= #{out_d}:",
+              "                _in_b = False",
+              "            else:",
+              "                _flat += _ip_#{ax} * #{out_s}"
+            ]
+          end)
+
+        body =
+          ([
+             "    var _s = Int(block_idx.x * block_dim.x + thread_idx.x)",
+             "    if _s < #{SymDim.to_mojo_int(src_size)}:",
+             "        var _init_in = #{init_as_in}"
+           ] ++
+             anchor_decls ++
+             [
+               "        var _best_val = _init_in",
+               "        var _best_flat = 0",
+               "        var _best_in_b = False",
+               "        for _w in range(#{win_size}):",
+               "            var _in_b = True",
+               "            var _flat = 0"
+             ] ++
+             win_lines ++
+             [
+               "            var _v = b_in[unsafe_offset=_flat] if _in_b else _init_in",
+               "            if _w == 0 or _v #{cmp_op} _best_val:",
+               "                _best_val = _v",
+               "                _best_flat = _flat",
+               "                _best_in_b = _in_b",
+               "        if _best_in_b:",
+               "            _ = Atomic.fetch_add(b_out.unsafe_offset(_best_flat), b_src[unsafe_offset=_s])"
+             ])
+          |> Enum.join("\n")
+
+        {body, SymDim.to_mojo_int(SymDim.ceil_div(src_size, @block_1d)), @block_1d, [src_size]}
+      else
+        anchor_decls =
+          Enum.map(0..(rank - 1)//1, fn ax ->
+            c = Ops.coord_expr("_s", ax, src_dims, src_strides)
+            stride = Enum.at(st.strides, ax)
+            {pad_lo, _pad_hi} = Enum.at(st.padding, ax)
+            "            var _wb_#{ax} = (#{c}) * #{stride} - (#{pad_lo})"
+          end)
+
+        win_lines =
+          Enum.flat_map(0..(rank - 1)//1, fn ax ->
+            wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
+            out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
+            out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+
+            [
+              "                var _ip_#{ax} = _wb_#{ax} + (#{wc})",
+              "                if _ip_#{ax} < 0 or _ip_#{ax} >= #{out_d}:",
+              "                    _in_b = False",
+              "                else:",
+              "                    _flat += _ip_#{ax} * #{out_s}"
+            ]
+          end)
+
+        body =
+          ([
+             "    if Int(block_idx.x * block_dim.x + thread_idx.x) == 0:",
+             "        var _init_in = #{init_as_in}",
+             "        for _s in range(#{SymDim.to_mojo_int(src_size)}):"
+           ] ++
+             anchor_decls ++
+             [
+               "            var _best_val = _init_in",
+               "            var _best_flat = 0",
+               "            var _best_in_b = False",
+               "            for _w in range(#{win_size}):",
+               "                var _in_b = True",
+               "                var _flat = 0"
+             ] ++
+             win_lines ++
+             [
+               "                var _v = b_in[unsafe_offset=_flat] if _in_b else _init_in",
+               "                if _w == 0 or _v #{cmp_op} _best_val:",
+               "                    _best_val = _v",
+               "                    _best_flat = _flat",
+               "                    _best_in_b = _in_b",
+               "            if _best_in_b:",
+               "                b_out[unsafe_offset=_best_flat] += b_src[unsafe_offset=_s]"
+             ])
+          |> Enum.join("\n")
+
+        {body, "1", 1, [src_size]}
+      end
+
+    {scat_params, scat_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+          "    b_src: Pointer[#{out_sc}, MutAnyOrigin],",
+          "    b_init: Pointer[#{out_sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.source}", "d_#{st.init_value}", "d_#{st.out_node}"],
+        scat_body
+      )
+
+    scat_kernel =
+      """
+      def #{scat_kname}(
+      #{Enum.join(scat_params, "\n")}
+      ):
+      #{scat_body}
+      """
+      |> String.trim_trailing()
+
+    scat_launch =
+      "        ctx[].enqueue_function[#{scat_kname}](#{Enum.join(scat_args, ", ")}, grid_dim=#{scat_grid}, block_dim=#{scat_block})"
+      |> guard_launch(scat_guards)
+
+    {fill_kernel <> "\n\n" <> scat_kernel, fill_launch <> "\n" <> scat_launch}
+  end
+
+  defp emit_gpu_sort(st) do
+    kname = "_gpu_stage_#{st.id}"
+    in_sc = Types.mojo_scalar(st.input_type)
+    out_sc = Types.mojo_scalar(st.type)
+    dims = Tuple.to_list(st.input_shape)
+    strides = Types.row_major_strides(st.input_shape)
+    rank = length(dims)
+    axis = st.axis
+    axis_len = Enum.at(dims, axis)
+    axis_stride = Enum.at(strides, axis)
+
+    other_axes = Enum.to_list(0..(rank - 1)//1) -- [axis]
+    other_dims = Enum.map(other_axes, &Enum.at(dims, &1))
+    other_strides = Types.row_major_strides(List.to_tuple(other_dims))
+    outer_size = Types.shape_size(List.to_tuple(other_dims))
+
+    base_terms =
+      other_axes
+      |> Enum.with_index()
+      |> Enum.map(fn {ax, pos} ->
+        c = Ops.coord_expr("_s", pos, other_dims, other_strides)
+        s = Enum.at(strides, ax)
+        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+      end)
+
+    base_expr = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
+
+    sort_body =
+      Ops.emit_heapsort_body(st, "b_in", "b_out", base_expr, axis_stride, axis_len, "        ")
+
+    body =
+      """
+          var _s = Int(block_idx.x * block_dim.x + thread_idx.x)
+          if _s < #{SymDim.to_mojo_int(outer_size)}:
+      #{sort_body}
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(outer_size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([outer_size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_conv(st) do
+    kname = "_gpu_stage_#{st.id}"
+    in_sc = Types.mojo_scalar(st.input_type)
+    ker_sc = Types.mojo_scalar(st.kernel_type)
+    out_sc = Types.mojo_scalar(st.type)
+    out_dtype = Types.mojo_dtype(st.type)
+    zero = Types.format_literal(0, st.type)
+
+    in_dims = Tuple.to_list(st.input_shape)
+    ker_dims = Tuple.to_list(st.kernel_shape)
+    out_dims = Tuple.to_list(st.out_shape)
+    in_strides = Types.row_major_strides(st.input_shape)
+    ker_strides = Types.row_major_strides(st.kernel_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    rank = length(out_dims)
+    spatial = rank - 2
+
+    [in_n_ax, in_c_ax | in_sp_axes] = st.input_permutation
+    [ker_o_ax, ker_i_ax | ker_sp_axes] = st.kernel_permutation
+    [out_n_ax, out_c_ax | out_sp_axes] = st.output_permutation
+
+    c_out = Enum.at(ker_dims, ker_o_ax)
+    c_in_g = Enum.at(ker_dims, ker_i_ax)
+    n_out = Enum.at(out_dims, out_n_ax)
+    ker_sp_dims = Enum.map(ker_sp_axes, &Enum.at(ker_dims, &1))
+    ker_sp_strides = Types.row_major_strides(List.to_tuple(ker_sp_dims))
+    ker_sp_size = Enum.reduce(ker_sp_dims, 1, &SymDim.mul(&2, &1))
+
+    fg = st.feature_group_size
+    bg = st.batch_group_size
+
+    n_out_coord = Ops.coord_expr("_o", out_n_ax, out_dims, out_strides)
+    co_coord = Ops.coord_expr("_o", out_c_ax, out_dims, out_strides)
+
+    group_lines =
+      cond do
+        bg > 1 ->
+          [
+            "        var _co_per_bg = #{SymDim.to_mojo_int(c_out)} // #{bg}",
+            "        var _bg_idx = _co // _co_per_bg",
+            "        var _n_in = _bg_idx * #{SymDim.to_mojo_int(n_out)} + _n_out",
+            "        var _ci_base = 0"
+          ]
+
+        fg > 1 ->
+          [
+            "        var _co_per_fg = #{SymDim.to_mojo_int(c_out)} // #{fg}",
+            "        var _fg_idx = _co // _co_per_fg",
+            "        var _n_in = _n_out",
+            "        var _ci_base = _fg_idx * #{SymDim.to_mojo_int(c_in_g)}"
+          ]
+
+        true ->
+          [
+            "        var _n_in = _n_out",
+            "        var _ci_base = 0"
+          ]
+      end
+
+    out_sp_decls =
+      Enum.map(0..(spatial - 1)//1, fn d ->
+        c = Ops.coord_expr("_o", Enum.at(out_sp_axes, d), out_dims, out_strides)
+        stride = Enum.at(st.strides, d)
+        {pad_lo, _pad_hi} = Enum.at(st.padding, d)
+        "        var _ob_#{d} = (#{c}) * #{stride} - (#{pad_lo})"
+      end)
+
+    in_n_s = SymDim.to_mojo_int(Enum.at(in_strides, in_n_ax))
+    in_c_s = SymDim.to_mojo_int(Enum.at(in_strides, in_c_ax))
+    ker_o_s = SymDim.to_mojo_int(Enum.at(ker_strides, ker_o_ax))
+    ker_i_s = SymDim.to_mojo_int(Enum.at(ker_strides, ker_i_ax))
+
+    sp_loop_lines =
+      Enum.flat_map(0..(spatial - 1)//1, fn d ->
+        kc = Ops.coord_expr("_ks", d, ker_sp_dims, ker_sp_strides)
+        kdil = Enum.at(st.kernel_dilation, d)
+        idil = Enum.at(st.input_dilation, d)
+        in_ax = Enum.at(in_sp_axes, d)
+        ker_ax = Enum.at(ker_sp_axes, d)
+        in_d = SymDim.to_mojo_int(Enum.at(in_dims, in_ax))
+        in_s = SymDim.to_mojo_int(Enum.at(in_strides, in_ax))
+        ker_s = SymDim.to_mojo_int(Enum.at(ker_strides, ker_ax))
+        pos = if kdil == 1, do: "_ob_#{d} + _kc_#{d}", else: "_ob_#{d} + _kc_#{d} * #{kdil}"
+
+        k_line = "            var _kc_#{d} = #{kc}"
+        k_off = "            _k_sp += _kc_#{d} * #{ker_s}"
+
+        if idil == 1 do
+          [
+            k_line,
+            k_off,
+            "            var _ip_#{d} = #{pos}",
+            "            if _ip_#{d} < 0 or _ip_#{d} >= #{in_d}:",
+            "                _in_b = False",
+            "            else:",
+            "                _i_sp += _ip_#{d} * #{in_s}"
+          ]
+        else
+          [
+            k_line,
+            k_off,
+            "            var _ip_#{d} = #{pos}",
+            "            if _ip_#{d} < 0 or (_ip_#{d} % #{idil}) != 0 or (_ip_#{d} // #{idil}) >= #{in_d}:",
+            "                _in_b = False",
+            "            else:",
+            "                _i_sp += (_ip_#{d} // #{idil}) * #{in_s}"
+          ]
+        end
+      end)
+
+    in_val =
+      if st.input_type == st.type,
+        do: "b_in[unsafe_offset=_i_base + _i_sp + _ci_g * #{in_c_s}]",
+        else: "(b_in[unsafe_offset=_i_base + _i_sp + _ci_g * #{in_c_s}]).cast[#{out_dtype}]()"
+
+    ker_val =
+      if st.kernel_type == st.type,
+        do: "b_ker[unsafe_offset=_k_base + _k_sp + _ci_g * #{ker_i_s}]",
+        else: "(b_ker[unsafe_offset=_k_base + _k_sp + _ci_g * #{ker_i_s}]).cast[#{out_dtype}]()"
+
+    body =
+      ([
+         "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
+         "    if _o < #{SymDim.to_mojo_int(st.size)}:",
+         "        var _n_out = #{n_out_coord}",
+         "        var _co = #{co_coord}"
+       ] ++
+         group_lines ++
+         out_sp_decls ++
+         [
+           "        var _i_base = _n_in * #{in_n_s} + _ci_base * #{in_c_s}",
+           "        var _k_base = _co * #{ker_o_s}",
+           "        var _acc = #{zero}",
+           "        for _ks in range(#{SymDim.to_mojo_int(ker_sp_size)}):",
+           "            var _in_b = True",
+           "            var _i_sp = 0",
+           "            var _k_sp = 0"
+         ] ++
+         sp_loop_lines ++
+         [
+           "            if _in_b:",
+           "                for _ci_g in range(#{SymDim.to_mojo_int(c_in_g)}):",
+           "                    _acc += #{in_val} * #{ker_val}",
+           "        b_out[unsafe_offset=_o] = _acc"
+         ])
+      |> Enum.join("\n")
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+          "    b_ker: Pointer[#{ker_sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.kernel}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_triangular_solve(st) do
+    kname = "_gpu_stage_#{st.id}"
+    sc = Types.mojo_scalar(st.type)
+    a_dims = Tuple.to_list(st.a_shape)
+    b_dims = Tuple.to_list(st.b_shape)
+    a_rank = length(a_dims)
+    b_rank = length(b_dims)
+    m = List.last(a_dims)
+    batch_dims = Enum.take(a_dims, a_rank - 2)
+    num_batches = Types.shape_size(List.to_tuple(batch_dims))
+    b_is_2d? = b_rank == a_rank
+
+    opt_left = st.left_side
+    opt_lower = st.lower
+    opt_trans_a = st.transform_a == :transpose
+
+    transpose_a? = opt_left == opt_trans_a
+    reverse_a? = opt_left == (opt_lower == opt_trans_a)
+    transpose_b? = not opt_left and b_is_2d?
+    reverse_b? = reverse_a?
+
+    n_cols =
+      cond do
+        not b_is_2d? -> 1
+        opt_left -> List.last(b_dims)
+        true -> Enum.at(b_dims, b_rank - 2)
+      end
+
+    total_cols = SymDim.mul(num_batches, n_cols)
+    m_s = SymDim.to_mojo_int(m)
+    n_s = SymDim.to_mojo_int(n_cols)
+
+    ri = fn var -> if reverse_a?, do: "(#{m_s} - 1 - #{var})", else: var end
+
+    a_off = fn i_var, j_var ->
+      if transpose_a?,
+        do: "_a_base + #{ri.(j_var)} * #{m_s} + #{ri.(i_var)}",
+        else: "_a_base + #{ri.(i_var)} * #{m_s} + #{ri.(j_var)}"
+    end
+
+    ri_b = fn var -> if reverse_b?, do: "(#{m_s} - 1 - #{var})", else: var end
+
+    bx_off = fn i_var ->
+      cond do
+        not b_is_2d? -> "_b_base + #{ri_b.(i_var)}"
+        transpose_b? -> "_b_base + _col * #{m_s} + #{ri_b.(i_var)}"
+        true -> "_b_base + #{ri_b.(i_var)} * #{n_s} + _col"
+      end
+    end
+
+    b_batch_stride =
+      if b_is_2d?, do: SymDim.to_mojo_int(SymDim.mul(m, n_cols)), else: m_s
+
+    body =
+      """
+          var _bc = Int(block_idx.x * block_dim.x + thread_idx.x)
+          if _bc < #{SymDim.to_mojo_int(total_cols)}:
+              var _batch = _bc // #{n_s}
+              var _col = _bc % #{n_s}
+              var _a_base = _batch * #{m_s} * #{m_s}
+              var _b_base = _batch * #{b_batch_stride}
+              for _i in range(#{m_s}):
+                  var _sum = b_b[unsafe_offset=#{bx_off.("_i")}]
+                  for _j in range(_i):
+                      _sum -= b_a[unsafe_offset=#{a_off.("_i", "_j")}] * b_out[unsafe_offset=#{bx_off.("_j")}]
+                  b_out[unsafe_offset=#{bx_off.("_i")}] = _sum / b_a[unsafe_offset=#{a_off.("_i", "_i")}]
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_a: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_b: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.a}", "d_#{st.b}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(total_cols, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([total_cols])
 
     {kernel, launch}
   end
@@ -977,34 +2202,236 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     sc = Types.mojo_scalar(st.type)
     out_dims = Tuple.to_list(st.out_shape)
+    in_dims = Tuple.to_list(st.input_shape)
     out_strides = Types.row_major_strides(st.out_shape)
     in_strides = Types.row_major_strides(st.input_shape)
+
+    {start_decls, start_exprs} =
+      st.starts
+      |> Enum.with_index()
+      |> Enum.map(fn {spec, ax} ->
+        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+        len = SymDim.to_mojo_int(Enum.at(st.lengths, ax))
+        max_s = "max(0, #{in_d} - #{len})"
+
+        case spec do
+          {:static, s} ->
+            {nil, {:static, s}}
+
+          {:clamped_static, v} ->
+            var = "_sl_#{ax}"
+            {"        var #{var} = min(max(#{v}, 0), #{max_s})", {:var, var}}
+
+          {:dynamic, sid} ->
+            var = "_sl_#{ax}"
+
+            {"        var #{var} = min(max(Int(b_s_#{sid}[unsafe_offset=0]), 0), #{max_s})",
+             {:var, var}}
+        end
+      end)
+      |> Enum.unzip()
 
     src_terms =
       Enum.with_index(out_dims, fn _dim, ax ->
         c = Ops.coord_expr("_o", ax, out_dims, out_strides)
-        start = Enum.at(st.starts, ax)
         step = Enum.at(st.strides, ax)
         in_stride = Enum.at(in_strides, ax)
 
         coord =
-          cond do
-            SymDim.static_eq?(start, 0) and SymDim.static_eq?(step, 1) ->
-              c
+          case Enum.at(start_exprs, ax) do
+            {:static, s} ->
+              cond do
+                SymDim.static_eq?(s, 0) and SymDim.static_eq?(step, 1) -> c
+                SymDim.static_eq?(s, 0) -> "(#{c}) * #{SymDim.to_mojo_int(step)}"
+                SymDim.static_eq?(step, 1) -> "(#{SymDim.to_mojo_int(s)} + (#{c}))"
+                true -> "(#{SymDim.to_mojo_int(s)} + (#{c}) * #{SymDim.to_mojo_int(step)})"
+              end
 
-            SymDim.static_eq?(start, 0) ->
-              "(#{c}) * #{SymDim.to_mojo_int(step)}"
-
-            SymDim.static_eq?(step, 1) ->
-              "(#{SymDim.to_mojo_int(start)} + (#{c}))"
-
-            true ->
-              "(#{SymDim.to_mojo_int(start)} + (#{c}) * #{SymDim.to_mojo_int(step)})"
+            {:var, var} ->
+              if SymDim.static_eq?(step, 1),
+                do: "(#{var} + (#{c}))",
+                else: "(#{var} + (#{c}) * #{SymDim.to_mojo_int(step)})"
           end
 
         if SymDim.static_eq?(in_stride, 1),
           do: coord,
           else: "(#{coord}) * #{SymDim.to_mojo_int(in_stride)}"
+      end)
+
+    src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
+    decls = Enum.reject(start_decls, &is_nil/1)
+
+    body =
+      ([
+         "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
+         "    if _o < #{SymDim.to_mojo_int(st.size)}:"
+       ] ++
+         decls ++
+         ["        b_out[unsafe_offset=_o] = b_in[unsafe_offset=#{src_expr}]"])
+      |> Enum.join("\n")
+
+    dyn_params =
+      Enum.map(st.dyn_start_ids, fn sid ->
+        ssc = Types.mojo_scalar(Map.fetch!(st.dyn_start_types, sid))
+        "    b_s_#{sid}: Pointer[#{ssc}, MutAnyOrigin],"
+      end)
+
+    dyn_args = Enum.map(st.dyn_start_ids, &"d_#{&1}")
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+        ] ++ dyn_params,
+        ["d_#{st.input}", "d_#{st.out_node}"] ++ dyn_args,
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_put_slice(st) do
+    kname = "_gpu_stage_#{st.id}"
+    sc = Types.mojo_scalar(st.type)
+    out_dims = Tuple.to_list(st.out_shape)
+    slice_dims = Tuple.to_list(st.slice_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    slice_strides = Types.row_major_strides(st.slice_shape)
+    rank = length(out_dims)
+
+    body =
+      if rank == 0 do
+        """
+            var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+            if _o == 0:
+                b_out[unsafe_offset=0] = b_slice[unsafe_offset=0]
+        """
+        |> String.trim_trailing()
+      else
+        start_decls =
+          st.starts
+          |> Enum.with_index()
+          |> Enum.map(fn {spec, ax} ->
+            td = SymDim.to_mojo_int(Enum.at(out_dims, ax))
+            sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
+            max_s = "max(0, #{td} - #{sd})"
+
+            raw =
+              case spec do
+                {:static, v} -> Integer.to_string(v)
+                {:dynamic, sid} -> "Int(b_s_#{sid}[unsafe_offset=0])"
+              end
+
+            "        var _ps_#{ax} = min(max(#{raw}, 0), #{max_s})"
+          end)
+
+        coord_decls =
+          Enum.map(0..(rank - 1)//1, fn ax ->
+            c = Ops.coord_expr("_o", ax, out_dims, out_strides)
+            "        var _c_#{ax} = #{c}"
+          end)
+
+        in_cond =
+          Enum.map_join(0..(rank - 1)//1, " and ", fn ax ->
+            sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
+            "(_c_#{ax} >= _ps_#{ax} and _c_#{ax} < _ps_#{ax} + #{sd})"
+          end)
+
+        sl_terms =
+          Enum.map(0..(rank - 1)//1, fn ax ->
+            ss = Enum.at(slice_strides, ax)
+            diff = "(_c_#{ax} - _ps_#{ax})"
+            if SymDim.static_eq?(ss, 1), do: diff, else: "#{diff} * #{SymDim.to_mojo_int(ss)}"
+          end)
+
+        sl_expr = Enum.join(sl_terms, " + ")
+
+        ([
+           "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
+           "    if _o < #{SymDim.to_mojo_int(st.size)}:"
+         ] ++
+           start_decls ++
+           coord_decls ++
+           [
+             "        if #{in_cond}:",
+             "            b_out[unsafe_offset=_o] = b_slice[unsafe_offset=#{sl_expr}]",
+             "        else:",
+             "            b_out[unsafe_offset=_o] = b_target[unsafe_offset=_o]"
+           ])
+        |> Enum.join("\n")
+      end
+
+    dyn_params =
+      Enum.map(st.dyn_start_ids, fn sid ->
+        ssc = Types.mojo_scalar(Map.fetch!(st.dyn_start_types, sid))
+        "    b_s_#{sid}: Pointer[#{ssc}, MutAnyOrigin],"
+      end)
+
+    dyn_args = Enum.map(st.dyn_start_ids, &"d_#{&1}")
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_target: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_slice: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+        ] ++ dyn_params,
+        ["d_#{st.target}", "d_#{st.slice}", "d_#{st.out_node}"] ++ dyn_args,
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_reverse(st) do
+    kname = "_gpu_stage_#{st.id}"
+    sc = Types.mojo_scalar(st.type)
+    dims = Tuple.to_list(st.out_shape)
+    strides = Types.row_major_strides(st.out_shape)
+    rev_set = MapSet.new(st.axes)
+
+    src_terms =
+      dims
+      |> Enum.with_index()
+      |> Enum.map(fn {d, ax} ->
+        c = Ops.coord_expr("_o", ax, dims, strides)
+
+        coord =
+          if MapSet.member?(rev_set, ax), do: "(#{SymDim.to_mojo_int(d)} - 1 - (#{c}))", else: c
+
+        s = Enum.at(strides, ax)
+        if SymDim.static_eq?(s, 1), do: coord, else: "(#{coord}) * #{SymDim.to_mojo_int(s)}"
       end)
 
     src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
@@ -1043,6 +2470,370 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> guard_launch([st.size])
 
     {kernel, launch}
+  end
+
+  defp emit_gpu_pad(st) do
+    kname = "_gpu_stage_#{st.id}"
+    sc = Types.mojo_scalar(st.type)
+    out_dims = Tuple.to_list(st.out_shape)
+    in_dims = Tuple.to_list(st.input_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    in_strides = Types.row_major_strides(st.input_shape)
+    rank = length(out_dims)
+
+    body =
+      if rank == 0 do
+        """
+            var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+            if _o == 0:
+                b_out[unsafe_offset=0] = b_in[unsafe_offset=0]
+        """
+        |> String.trim_trailing()
+      else
+        axis_lines =
+          st.padding_config
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {{low, _high, interior}, ax} ->
+            c = Ops.coord_expr("_o", ax, out_dims, out_strides)
+            in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+            in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+
+            if interior == 0 do
+              [
+                "        var _pd_#{ax} = (#{c}) - (#{low})",
+                "        if _pd_#{ax} < 0 or _pd_#{ax} >= #{in_d}:",
+                "            _in_bounds = False",
+                "        else:",
+                "            _src_flat += _pd_#{ax} * #{in_s}"
+              ]
+            else
+              step = interior + 1
+
+              [
+                "        var _pd_#{ax} = (#{c}) - (#{low})",
+                "        if _pd_#{ax} < 0 or (_pd_#{ax} % #{step}) != 0 or (_pd_#{ax} // #{step}) >= #{in_d}:",
+                "            _in_bounds = False",
+                "        else:",
+                "            _src_flat += (_pd_#{ax} // #{step}) * #{in_s}"
+              ]
+            end
+          end)
+
+        ([
+           "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
+           "    if _o < #{SymDim.to_mojo_int(st.size)}:",
+           "        var _in_bounds = True",
+           "        var _src_flat = 0"
+         ] ++
+           axis_lines ++
+           [
+             "        if _in_bounds:",
+             "            b_out[unsafe_offset=_o] = b_in[unsafe_offset=_src_flat]",
+             "        else:",
+             "            b_out[unsafe_offset=_o] = b_pad[unsafe_offset=0]"
+           ])
+        |> Enum.join("\n")
+      end
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_pad: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.pad_value}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_gather(st) do
+    kname = "_gpu_stage_#{st.id}"
+    sc = Types.mojo_scalar(st.type)
+    idx_sc = Types.mojo_scalar(st.indices_type)
+    in_dims = Tuple.to_list(st.input_shape)
+    in_strides = Types.row_major_strides(st.input_shape)
+    k = length(st.axes)
+    rem_axes = Enum.to_list(0..(length(in_dims) - 1)//1) -- st.axes
+    rem_dims = Enum.map(rem_axes, &Enum.at(in_dims, &1))
+    rem_strides = Types.row_major_strides(List.to_tuple(rem_dims))
+    slice_elems = Types.shape_size(List.to_tuple(rem_dims))
+
+    batch_expr =
+      if SymDim.static_eq?(slice_elems, 1),
+        do: "_o",
+        else: "_o // #{SymDim.to_mojo_int(slice_elems)}"
+
+    rem_expr =
+      if rem_axes == [],
+        do: nil,
+        else: "_o % #{SymDim.to_mojo_int(slice_elems)}"
+
+    idx_lines =
+      st.axes
+      |> Enum.with_index()
+      |> Enum.map(fn {ax, j} ->
+        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+        in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+
+        "        var _gi_#{j} = min(max(Int(b_idx[unsafe_offset=_batch * #{k} + #{j}]), 0), max(0, #{in_d} - 1))\n        _src_flat += _gi_#{j} * #{in_s}"
+      end)
+
+    rem_lines =
+      rem_axes
+      |> Enum.with_index()
+      |> Enum.map(fn {ax, r_pos} ->
+        c = Ops.coord_expr("_rem", r_pos, rem_dims, rem_strides)
+        in_s = Enum.at(in_strides, ax)
+
+        if SymDim.static_eq?(in_s, 1),
+          do: "        _src_flat += #{c}",
+          else: "        _src_flat += (#{c}) * #{SymDim.to_mojo_int(in_s)}"
+      end)
+
+    body =
+      ([
+         "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
+         "    if _o < #{SymDim.to_mojo_int(st.size)}:",
+         "        var _batch = #{batch_expr}",
+         if(rem_expr, do: "        var _rem = #{rem_expr}"),
+         "        var _src_flat = 0"
+       ] ++
+         idx_lines ++
+         rem_lines ++
+         ["        b_out[unsafe_offset=_o] = b_in[unsafe_offset=_src_flat]"])
+      |> Enum.reject(&is_nil/1)
+      |> Enum.join("\n")
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_idx: Pointer[#{idx_sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.indices}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_indexed_scatter(st) do
+    copy_kname = "_gpu_stage_#{st.id}_copy"
+    scat_kname = "_gpu_stage_#{st.id}_scat"
+    sc = Types.mojo_scalar(st.type)
+    idx_sc = Types.mojo_scalar(st.indices_type)
+    out_dims = Tuple.to_list(st.out_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    k = length(st.axes)
+    n_updates = elem(st.indices_shape, 0)
+    rem_axes = Enum.to_list(0..(length(out_dims) - 1)//1) -- st.axes
+    rem_dims = Enum.map(rem_axes, &Enum.at(out_dims, &1))
+    rem_strides = Types.row_major_strides(List.to_tuple(rem_dims))
+    slice_elems = Types.shape_size(List.to_tuple(rem_dims))
+    total_updates = SymDim.mul(n_updates, slice_elems)
+
+    copy_body =
+      """
+          var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+          if _o < #{SymDim.to_mojo_int(st.size)}:
+              b_out[unsafe_offset=_o] = b_target[unsafe_offset=_o]
+      """
+      |> String.trim_trailing()
+
+    {copy_params, copy_args} =
+      with_dim_params(
+        [
+          "    b_target: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.target}", "d_#{st.out_node}"],
+        copy_body
+      )
+
+    copy_kernel =
+      """
+      def #{copy_kname}(
+      #{Enum.join(copy_params, "\n")}
+      ):
+      #{copy_body}
+      """
+      |> String.trim_trailing()
+
+    copy_grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+    copy_launch =
+      "        ctx[].enqueue_function[#{copy_kname}](#{Enum.join(copy_args, ", ")}, grid_dim=#{copy_grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    rem_terms =
+      rem_axes
+      |> Enum.with_index()
+      |> Enum.map(fn {ax, r_pos} ->
+        c = Ops.coord_expr("_r", r_pos, rem_dims, rem_strides)
+        s = Enum.at(out_strides, ax)
+        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+      end)
+
+    rem_off = if rem_terms == [], do: "0", else: Enum.join(rem_terms, " + ")
+
+    use_atomic? = st.op == :indexed_add and st.type in [{:f, 32}, {:s, 32}, {:u, 32}]
+
+    {scat_body, scat_grid, scat_guards} =
+      if use_atomic? do
+        u_expr =
+          if SymDim.static_eq?(slice_elems, 1),
+            do: "_t",
+            else: "_t // #{SymDim.to_mojo_int(slice_elems)}"
+
+        r_expr =
+          if SymDim.static_eq?(slice_elems, 1),
+            do: "0",
+            else: "_t % #{SymDim.to_mojo_int(slice_elems)}"
+
+        idx_lines =
+          st.axes
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {ax, j} ->
+            out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
+            out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+
+            [
+              "        var _si_#{j} = Int(b_idx[unsafe_offset=_u * #{k} + #{j}])",
+              "        if _si_#{j} < 0 or _si_#{j} >= #{out_d}:",
+              "            _ok = False",
+              "        else:",
+              "            _base += _si_#{j} * #{out_s}"
+            ]
+          end)
+
+        body =
+          ([
+             "    var _t = Int(block_idx.x * block_dim.x + thread_idx.x)",
+             "    if _t < #{SymDim.to_mojo_int(total_updates)}:",
+             "        var _u = #{u_expr}",
+             "        var _r = #{r_expr}",
+             "        var _ok = True",
+             "        var _base = 0"
+           ] ++
+             idx_lines ++
+             [
+               "        if _ok:",
+               "            var _dst = _base + #{rem_off}",
+               "            _ = Atomic.fetch_add(b_out.unsafe_offset(_dst), b_upd[unsafe_offset=_t])"
+             ])
+          |> Enum.join("\n")
+
+        {body, SymDim.to_mojo_int(SymDim.ceil_div(total_updates, @block_1d)), [total_updates]}
+      else
+        idx_lines =
+          st.axes
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {ax, j} ->
+            out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
+            out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+
+            [
+              "            var _si_#{j} = Int(b_idx[unsafe_offset=_u * #{k} + #{j}])",
+              "            if _si_#{j} < 0 or _si_#{j} >= #{out_d}:",
+              "                _ok = False",
+              "            else:",
+              "                _base += _si_#{j} * #{out_s}"
+            ]
+          end)
+
+        upd_idx =
+          if SymDim.static_eq?(slice_elems, 1),
+            do: "_u",
+            else: "_u * #{SymDim.to_mojo_int(slice_elems)} + _r"
+
+        write_stmt =
+          case st.op do
+            :indexed_add ->
+              "                b_out[unsafe_offset=_base + _rem_off] += b_upd[unsafe_offset=#{upd_idx}]"
+
+            :indexed_put ->
+              "                b_out[unsafe_offset=_base + _rem_off] = b_upd[unsafe_offset=#{upd_idx}]"
+          end
+
+        body =
+          ([
+             "    var _r = Int(block_idx.x * block_dim.x + thread_idx.x)",
+             "    if _r < #{SymDim.to_mojo_int(slice_elems)}:",
+             "        var _rem_off = #{rem_off}",
+             "        for _u in range(#{SymDim.to_mojo_int(n_updates)}):",
+             "            var _ok = True",
+             "            var _base = 0"
+           ] ++
+             idx_lines ++
+             [
+               "            if _ok:",
+               write_stmt
+             ])
+          |> Enum.join("\n")
+
+        {body, SymDim.to_mojo_int(SymDim.ceil_div(slice_elems, @block_1d)),
+         [n_updates, slice_elems]}
+      end
+
+    {scat_params, scat_args} =
+      with_dim_params(
+        [
+          "    b_idx: Pointer[#{idx_sc}, MutAnyOrigin],",
+          "    b_upd: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.indices}", "d_#{st.updates}", "d_#{st.out_node}"],
+        scat_body
+      )
+
+    scat_kernel =
+      """
+      def #{scat_kname}(
+      #{Enum.join(scat_params, "\n")}
+      ):
+      #{scat_body}
+      """
+      |> String.trim_trailing()
+
+    scat_launch =
+      "        ctx[].enqueue_function[#{scat_kname}](#{Enum.join(scat_args, ", ")}, grid_dim=#{scat_grid}, block_dim=#{@block_1d})"
+      |> guard_launch(scat_guards)
+
+    {copy_kernel <> "\n\n" <> scat_kernel, copy_launch <> "\n" <> scat_launch}
   end
 
   defp emit_gpu_concatenate(st) do
@@ -1626,9 +3417,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     launch =
       """
-              var _faq_#{st.id} = TileTensor(d_#{st.q}, #{layout})
-              var _fak_#{st.id} = TileTensor(d_#{st.k}, #{layout})
-              var _fav_#{st.id} = TileTensor(d_#{st.v}, #{layout})
+              var _faq_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.q}.unsafe_ptr())), #{layout})
+              var _fak_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.k}.unsafe_ptr())), #{layout})
+              var _fav_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.v}.unsafe_ptr())), #{layout})
               var _fao_#{st.id} = TileTensor(d_#{st.out_node}, #{layout})
               flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])
       """
@@ -2021,7 +3812,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       st.lhs_type == st.type and st.rhs_type == st.type
   end
 
-  defp simple_float_gemm?(st), do: simple_gemm?(st) and Types.float_type?(st.type)
+  defp simple_float_gemm?(st), do: simple_gemm?(st) and st.type in [{:f, 32}, {:f, 64}]
 
   defp batched_gemm?(st) do
     r1 = tuple_size(st.lhs_shape)
@@ -2035,16 +3826,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
       st.lhs_type == st.type and st.rhs_type == st.type
   end
 
-  defp batched_float_gemm?(st), do: batched_gemm?(st) and Types.float_type?(st.type)
+  defp batched_float_gemm?(st), do: batched_gemm?(st) and st.type in [{:f, 32}, {:f, 64}]
 
   defp emit_linalg_gemm_2d(st) do
     {m, k} = st.lhs_shape
     {_k, n} = st.rhs_shape
+    sc = Types.mojo_scalar(st.type)
 
     launch =
       """
-              var _ta_#{st.id} = TileTensor(d_#{st.lhs}, #{SymDim.to_mojo_row_major([m, k])})
-              var _tb_#{st.id} = TileTensor(d_#{st.rhs}, #{SymDim.to_mojo_row_major([k, n])})
+              var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+              var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
               var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
               matmul[target="gpu"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])
       """
@@ -2058,6 +3850,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     dot = st.dot
     {m, k} = dot.lhs_shape
     {_k, n} = dot.rhs_shape
+    sc = Types.mojo_scalar(dot.type)
 
     ptr_fn = fn id -> "_ep#{st.id}_p_#{id}" end
     {captured_ids, ep_fn_code} = Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "        ")
@@ -2069,8 +3862,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     call_block =
       """
-              var _ta_#{st.id} = TileTensor(d_#{dot.lhs}, #{SymDim.to_mojo_row_major([m, k])})
-              var _tb_#{st.id} = TileTensor(d_#{dot.rhs}, #{SymDim.to_mojo_row_major([k, n])})
+              var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+              var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
               var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
               matmul[target="gpu", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])
       """
@@ -2103,8 +3896,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
     mk_bytes = SymDim.to_mojo_int(SymDim.mul(mk, bw))
     kn_bytes = SymDim.to_mojo_int(SymDim.mul(kn, bw))
     mn_bytes = SymDim.to_mojo_int(SymDim.mul(mn, bw))
-    mk_cnt = SymDim.to_mojo_int(SymDim.max_one(mk))
-    kn_cnt = SymDim.to_mojo_int(SymDim.max_one(kn))
     mn_cnt = SymDim.to_mojo_int(SymDim.max_one(mn))
     b_e = SymDim.to_mojo_int(batch_total)
 
@@ -2114,8 +3905,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       #{indent}var _bb_#{st.id} = Int(d_#{st.rhs}.unsafe_ptr())
       #{indent}var _bc_#{st.id} = Int(d_#{st.out_node}.unsafe_ptr())
       #{indent}for _bi_#{st.id} in range(#{b_e}):
-      #{indent}    var _va_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{mk_cnt}, owning=False)
-      #{indent}    var _vb_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{kn_cnt}, owning=False)
+      #{indent}    var _va_#{st.id} = Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes})
+      #{indent}    var _vb_#{st.id} = Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes})
       #{indent}    var _vc_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)
       #{indent}    matmul[target="gpu"](TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major([k, n])}), ctx[])
       """
@@ -2124,8 +3915,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     bmm_block = fn indent ->
       """
-      #{indent}var _ta_#{st.id} = TileTensor(d_#{st.lhs}, #{SymDim.to_mojo_row_major([batch_total, m, k])})
-      #{indent}var _tb_#{st.id} = TileTensor(d_#{st.rhs}, #{SymDim.to_mojo_row_major([batch_total, k, n])})
+      #{indent}var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, m, k])})
+      #{indent}var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, k, n])})
       #{indent}var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([batch_total, m, n])})
       #{indent}batched_matmul[target="gpu"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])
       """
@@ -2375,5 +4166,180 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> guard_launch([st.size])
 
     {kernel, launch}
+  end
+
+  ## GPU Control Flow (:cond and :while)
+
+  defp emit_gpu_cond(st, all_nodes, scratch) do
+    {kernels, launch} =
+      emit_gpu_cond_chain(st.clauses, st.else_sub, st.outputs, all_nodes, scratch, 0)
+
+    {kernels |> Enum.reject(&(&1 == "")) |> Enum.join("\n\n"), launch}
+  end
+
+  defp emit_gpu_cond_chain([], else_sub, out_ids, all_nodes, scratch, depth) do
+    pad = String.duplicate("    ", depth)
+    {k_list, branch_launch} = emit_gpu_subgraph(else_sub, out_ids, all_nodes, scratch)
+    {k_list, indent_gpu_block(branch_launch, pad)}
+  end
+
+  defp emit_gpu_cond_chain([clause | rest], else_sub, out_ids, all_nodes, scratch, depth) do
+    pad = String.duplicate("    ", depth)
+    [pred_id] = clause.pred_sub.output_ids
+    pred_node = Map.fetch!(all_nodes, pred_id)
+    pred_zero = Types.format_literal(0, pred_node.type)
+
+    {pk_list, p_launch} = emit_gpu_stage_list(clause.pred_sub.stages, all_nodes, scratch)
+    {bk_list, b_launch} = emit_gpu_subgraph(clause.branch_sub, out_ids, all_nodes, scratch)
+
+    {ek_list, e_launch} =
+      emit_gpu_cond_chain(rest, else_sub, out_ids, all_nodes, scratch, depth + 1)
+
+    pred_read =
+      """
+              var _gpred_#{pred_id} = #{pred_zero}
+              d_#{pred_id}.enqueue_copy_to(Pointer(to=_gpred_#{pred_id}))
+              ctx[].synchronize()
+      """
+      |> String.trim_trailing()
+
+    launch =
+      [
+        indent_gpu_block(p_launch, pad),
+        indent_gpu_block(pred_read, pad),
+        "#{pad}        if _gpred_#{pred_id} != #{pred_zero}:",
+        indent_gpu_block(b_launch, pad <> "    "),
+        "#{pad}        else:",
+        e_launch
+      ]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    {pk_list ++ bk_list ++ ek_list, launch}
+  end
+
+  defp emit_gpu_while(st, all_nodes, scratch) do
+    [cond_out_id] = st.cond_sub.output_ids
+    cond_node = Map.fetch!(all_nodes, cond_out_id)
+    cond_zero = Types.format_literal(0, cond_node.type)
+
+    {ck_list, cond_launch} = emit_gpu_stage_list(st.cond_sub.stages, all_nodes, scratch)
+    {bk_list, body_launch} = emit_gpu_stage_list(st.body_sub.stages, all_nodes, scratch)
+
+    init_copies =
+      Enum.zip(st.init_ids, st.state_ids)
+      |> Enum.map(fn {init_id, sid} ->
+        node = Map.fetch!(all_nodes, sid)
+        emit_gpu_d2d_copy(init_id, sid, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    step_copies =
+      Enum.zip(st.body_sub.output_ids, st.state_ids)
+      |> Enum.map(fn {bout_id, sid} ->
+        node = Map.fetch!(all_nodes, sid)
+        emit_gpu_d2d_copy(bout_id, sid, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    out_copies =
+      Enum.zip(st.state_ids, st.outputs)
+      |> Enum.map(fn {sid, oid} ->
+        node = Map.fetch!(all_nodes, oid)
+        emit_gpu_d2d_copy(sid, oid, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    cond_read =
+      """
+                  var _wcond_#{st.id} = #{cond_zero}
+                  d_#{cond_out_id}.enqueue_copy_to(Pointer(to=_wcond_#{st.id}))
+                  ctx[].synchronize()
+                  if _wcond_#{st.id} == #{cond_zero}:
+                      break
+      """
+      |> String.trim_trailing()
+
+    loop_body =
+      [
+        indent_gpu_block(cond_launch, "    "),
+        cond_read,
+        indent_gpu_block(body_launch, "    "),
+        indent_gpu_block(step_copies, "    ")
+      ]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    launch =
+      [
+        init_copies,
+        "        while True:",
+        loop_body,
+        out_copies
+      ]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    kernels = (ck_list ++ bk_list) |> Enum.reject(&(&1 == "")) |> Enum.join("\n\n")
+    {kernels, launch}
+  end
+
+  defp emit_gpu_subgraph(sub, target_out_ids, all_nodes, scratch) do
+    {k_list, stage_launch} = emit_gpu_stage_list(sub.stages, all_nodes, scratch)
+
+    copies =
+      Enum.zip(sub.output_ids, target_out_ids)
+      |> Enum.map(fn {src_id, dst_id} ->
+        node = Map.fetch!(all_nodes, dst_id)
+        emit_gpu_d2d_copy(src_id, dst_id, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    launch =
+      [stage_launch, copies]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+      |> case do
+        "" -> "        pass"
+        code -> code
+      end
+
+    {k_list, launch}
+  end
+
+  defp emit_gpu_stage_list(stages, all_nodes, scratch) do
+    {k_list, l_list} =
+      stages
+      |> Enum.map(&emit_stage_kernel(&1, all_nodes, scratch))
+      |> Enum.unzip()
+
+    {k_list, l_list |> Enum.reject(&(&1 == "")) |> Enum.join("\n")}
+  end
+
+  defp emit_gpu_d2d_copy(same_id, same_id, _size), do: ""
+
+  defp emit_gpu_d2d_copy(src_id, dst_id, size) do
+    if SymDim.static_eq?(size, 0) do
+      ""
+    else
+      "        d_#{dst_id}.enqueue_copy_from(d_#{src_id})"
+      |> guard_launch([size])
+    end
+  end
+
+  defp indent_gpu_block("", _prefix), do: ""
+  defp indent_gpu_block(code, ""), do: code
+
+  defp indent_gpu_block(code, prefix) do
+    code
+    |> String.split("\n")
+    |> Enum.map_join("\n", fn
+      "" -> ""
+      line -> prefix <> line
+    end)
   end
 end

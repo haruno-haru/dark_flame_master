@@ -10,6 +10,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
   @spec generate(Graph.t()) :: String.t()
   def generate(%Graph{} = graph) do
     math_imports = Ops.required_math_imports(graph)
+    bit_imports = Ops.required_bit_imports(graph)
+    uses_bitcast? = Ops.uses_bitcast?(graph)
+    helper_defs = Ops.helper_definitions(graph)
     needs_vectorize? = needs_vectorize?(graph)
     uses_matmul? = uses_linalg_matmul?(graph)
     uses_fused_matmul? = uses_fused_matmul?(graph)
@@ -42,7 +45,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end
 
     custom_imports =
-      graph.stages
+      Graph.all_stages(graph)
       |> Enum.flat_map(fn
         {:custom_kernel, %{spec: spec}} -> spec.imports
         _ -> []
@@ -60,15 +63,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
           layout_import,
           if(uses_matmul?, do: "from linalg.matmul import matmul"),
           if(uses_bmm?, do: "from linalg.bmm import batched_matmul"),
+          if(uses_bitcast?, do: "from std.memory import bitcast"),
+          if(bit_imports != [], do: "from std.bit import #{Enum.join(bit_imports, ", ")}"),
           if(math_imports != [], do: "from std.math import #{Enum.join(math_imports, ", ")}")
         ] ++ custom_imports
       )
 
-    imports <> "\n\n" <> body_code
+    [imports, helper_defs, body_code]
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n\n")
   end
 
   defp needs_vectorize?(graph) do
-    Enum.any?(graph.stages, fn
+    Enum.any?(Graph.all_stages(graph), fn
       {:fused_elem, st} ->
         st.simd?
 
@@ -91,7 +98,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
   end
 
   defp uses_linalg_matmul?(graph) do
-    Enum.any?(graph.stages, fn
+    Enum.any?(Graph.all_stages(graph), fn
       {:dot, st} -> simple_float_gemm?(st)
       {:dot_fused, _} -> true
       _ -> false
@@ -99,14 +106,14 @@ defmodule DarkFlameMaster.Codegen.CPU do
   end
 
   defp uses_fused_matmul?(graph) do
-    Enum.any?(graph.stages, fn
+    Enum.any?(Graph.all_stages(graph), fn
       {:dot_fused, _} -> true
       _ -> false
     end)
   end
 
   defp uses_linalg_bmm?(graph) do
-    Enum.any?(graph.stages, fn
+    Enum.any?(Graph.all_stages(graph), fn
       {:dot, st} -> batched_float_gemm?(st)
       _ -> false
     end)
@@ -301,7 +308,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       |> Enum.join("\n")
 
     custom_defs =
-      graph.stages
+      Graph.all_stages(graph)
       |> Enum.flat_map(fn
         {:custom_kernel, %{id: id, spec: %{cpu: cpu_src, cpu_symbol: sym}}}
         when is_binary(cpu_src) ->
@@ -315,7 +322,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     uses_raising? =
       uses_linalg_matmul?(graph) or uses_linalg_bmm?(graph) or
-        Enum.any?(graph.stages, fn
+        Enum.any?(Graph.all_stages(graph), fn
           {:custom_kernel, %{spec: %{cpu_raises?: true}}} -> true
           _ -> false
         end)
@@ -400,6 +407,38 @@ defmodule DarkFlameMaster.Codegen.CPU do
     emit_reduce(st)
   end
 
+  defp emit_stage({:arg_reduce, st}, _all_nodes, _buf_map) do
+    emit_arg_reduce(st)
+  end
+
+  defp emit_stage({:custom_reduce, st}, _all_nodes, _buf_map) do
+    emit_custom_reduce(st)
+  end
+
+  defp emit_stage({:window_reduce, st}, _all_nodes, _buf_map) do
+    emit_window_reduce(st)
+  end
+
+  defp emit_stage({:custom_window_reduce, st}, _all_nodes, _buf_map) do
+    emit_custom_window_reduce(st)
+  end
+
+  defp emit_stage({:window_scatter, st}, _all_nodes, _buf_map) do
+    emit_window_scatter(st)
+  end
+
+  defp emit_stage({:sort, st}, _all_nodes, _buf_map) do
+    emit_sort(st)
+  end
+
+  defp emit_stage({:conv, st}, _all_nodes, _buf_map) do
+    emit_conv(st)
+  end
+
+  defp emit_stage({:triangular_solve, st}, _all_nodes, _buf_map) do
+    emit_triangular_solve(st)
+  end
+
   defp emit_stage({:dot, st}, _all_nodes, _buf_map) do
     cond do
       simple_float_gemm?(st) -> emit_linalg_gemm_2d(st)
@@ -422,8 +461,36 @@ defmodule DarkFlameMaster.Codegen.CPU do
     emit_slice(st)
   end
 
+  defp emit_stage({:put_slice, st}, _all_nodes, _buf_map) do
+    emit_put_slice(st)
+  end
+
+  defp emit_stage({:reverse, st}, _all_nodes, _buf_map) do
+    emit_reverse(st)
+  end
+
+  defp emit_stage({:pad, st}, _all_nodes, _buf_map) do
+    emit_pad(st)
+  end
+
+  defp emit_stage({:gather, st}, _all_nodes, _buf_map) do
+    emit_gather(st)
+  end
+
+  defp emit_stage({:indexed_scatter, st}, _all_nodes, _buf_map) do
+    emit_indexed_scatter(st)
+  end
+
   defp emit_stage({:concatenate, st}, _all_nodes, _buf_map) do
     emit_concatenate(st)
+  end
+
+  defp emit_stage({:cond, st}, all_nodes, buf_map) do
+    emit_cond(st, all_nodes, buf_map)
+  end
+
+  defp emit_stage({:while, st}, all_nodes, buf_map) do
+    emit_while(st, all_nodes, buf_map)
   end
 
   defp emit_stage({:custom_kernel, st}, _all_nodes, _buf_map) do
@@ -549,9 +616,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
     red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
 
     out_dtype = Types.mojo_dtype(st.type)
+    zero_in = Types.format_literal(0, st.input_type)
 
     cast_elem = fn expr ->
-      if st.input_type == st.type, do: expr, else: "(#{expr}).cast[#{out_dtype}]()"
+      cond do
+        st.op in [:all, :any] ->
+          "(UInt8(1) if (#{expr}) != #{zero_in} else UInt8(0))"
+
+        st.input_type == st.type ->
+          expr
+
+        true ->
+          "(#{expr}).cast[#{out_dtype}]()"
+      end
     end
 
     contiguous_suffix? =
@@ -599,7 +676,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
       first_val = cast_elem.("b_#{st.input}[unsafe_offset=_base]")
       next_val = cast_elem.("b_#{st.input}[unsafe_offset=#{elem_idx_expr}]")
-      update = reduce_update(st.op, "_acc", next_val)
+      update = reduce_update(st.op, "_acc", next_val, st.type)
 
       """
       #{header}
@@ -616,25 +693,21 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp reduce_identity(:sum, type), do: Types.format_literal(0, type)
   defp reduce_identity(:product, type), do: Types.format_literal(1, type)
+  defp reduce_identity(:all, _type), do: "UInt8(1)"
+  defp reduce_identity(:any, _type), do: "UInt8(0)"
 
-  defp reduce_identity(:reduce_max, {:f, bits}) do
-    sc = Types.mojo_scalar({:f, bits})
-    "#{sc}(-1.0e38)"
-  end
+  defp reduce_identity(:reduce_max, {kind, _} = type) when kind in [:f, :bf],
+    do: Types.format_literal(:neg_infinity, type)
 
-  defp reduce_identity(:reduce_max, {:bf, 16}), do: "BFloat16(-3.0e38)"
   defp reduce_identity(:reduce_max, {:u, bits}), do: Types.format_literal(0, {:u, bits})
   defp reduce_identity(:reduce_max, {:s, 8}), do: "Int8(-128)"
   defp reduce_identity(:reduce_max, {:s, 16}), do: "Int16(-32768)"
   defp reduce_identity(:reduce_max, {:s, 32}), do: "Int32(-2147483648)"
   defp reduce_identity(:reduce_max, {:s, 64}), do: "Int64(-9223372036854775807)"
 
-  defp reduce_identity(:reduce_min, {:f, bits}) do
-    sc = Types.mojo_scalar({:f, bits})
-    "#{sc}(1.0e38)"
-  end
+  defp reduce_identity(:reduce_min, {kind, _} = type) when kind in [:f, :bf],
+    do: Types.format_literal(:infinity, type)
 
-  defp reduce_identity(:reduce_min, {:bf, 16}), do: "BFloat16(3.0e38)"
   defp reduce_identity(:reduce_min, {:u, 8}), do: "UInt8(255)"
   defp reduce_identity(:reduce_min, {:u, 16}), do: "UInt16(65535)"
   defp reduce_identity(:reduce_min, {:u, 32}), do: "UInt32(4294967295)"
@@ -644,10 +717,632 @@ defmodule DarkFlameMaster.Codegen.CPU do
   defp reduce_identity(:reduce_min, {:s, 32}), do: "Int32(2147483647)"
   defp reduce_identity(:reduce_min, {:s, 64}), do: "Int64(9223372036854775807)"
 
-  defp reduce_update(:sum, acc, v), do: "#{acc} += #{v}"
-  defp reduce_update(:product, acc, v), do: "#{acc} *= #{v}"
-  defp reduce_update(:reduce_max, acc, v), do: "#{acc} = max(#{acc}, #{v})"
-  defp reduce_update(:reduce_min, acc, v), do: "#{acc} = min(#{acc}, #{v})"
+  defp reduce_update(:sum, acc, v, _type), do: "#{acc} += #{v}"
+  defp reduce_update(:product, acc, v, _type), do: "#{acc} *= #{v}"
+  defp reduce_update(:all, acc, v, _type), do: "#{acc} = #{acc} & #{v}"
+  defp reduce_update(:any, acc, v, _type), do: "#{acc} = #{acc} | #{v}"
+
+  defp reduce_update(:reduce_max, acc, v, type) do
+    if Types.float_type?(type),
+      do: "#{acc} = _dfm_fmax(#{acc}, #{v})",
+      else: "#{acc} = max(#{acc}, #{v})"
+  end
+
+  defp reduce_update(:reduce_min, acc, v, type) do
+    if Types.float_type?(type),
+      do: "#{acc} = _dfm_fmin(#{acc}, #{v})",
+      else: "#{acc} = min(#{acc}, #{v})"
+  end
+
+  defp emit_arg_reduce(st) do
+    in_dims = Tuple.to_list(st.input_shape)
+    rank = length(in_dims)
+    in_strides = Types.row_major_strides(st.input_shape)
+    red_axes = st.axes
+    kept_axes = Enum.to_list(0..(rank - 1)//1) -- red_axes
+
+    kept_dims = Enum.map(kept_axes, &Enum.at(in_dims, &1))
+    kept_strides = Types.row_major_strides(List.to_tuple(kept_dims))
+    red_dims = Enum.map(red_axes, &Enum.at(in_dims, &1))
+    red_strides = Types.row_major_strides(List.to_tuple(red_dims))
+    red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
+    out_sc = Types.mojo_scalar(st.type)
+
+    header = "    # stage #{st.id}: #{st.op} axes=#{inspect(red_axes)} tie_break=#{st.tie_break}"
+
+    if SymDim.static_eq?(red_size, 0) do
+      """
+      #{header}
+          for _o in range(#{SymDim.to_mojo_int(st.size)}):
+              b_#{st.out_node}[unsafe_offset=_o] = #{out_sc}(0)
+      """
+      |> String.trim_trailing()
+    else
+      contiguous_suffix? =
+        red_axes == Enum.to_list((rank - length(red_axes))..(rank - 1)//1)
+
+      {base_expr, elem_idx_expr} =
+        if contiguous_suffix? do
+          {"_o * #{SymDim.to_mojo_int(red_size)}", "_base + _r"}
+        else
+          base_terms =
+            kept_axes
+            |> Enum.with_index()
+            |> Enum.map(fn {ax, k_pos} ->
+              c = Ops.coord_expr("_o", k_pos, kept_dims, kept_strides)
+              s = Enum.at(in_strides, ax)
+              if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+            end)
+
+          base = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
+
+          red_terms =
+            red_axes
+            |> Enum.with_index()
+            |> Enum.map(fn {ax, r_pos} ->
+              c = Ops.coord_expr("_r", r_pos, red_dims, red_strides)
+              s = Enum.at(in_strides, ax)
+              if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+            end)
+
+          red_off = if red_terms == [], do: "0", else: Enum.join(red_terms, " + ")
+          {base, "_base + #{red_off}"}
+        end
+
+      cmp_cond = arg_reduce_cmp(st.op, st.tie_break, st.input_type, "_v", "_best_val")
+
+      """
+      #{header}
+          for _o in range(#{SymDim.to_mojo_int(st.size)}):
+              var _base = #{base_expr}
+              var _best_val = b_#{st.input}[unsafe_offset=_base]
+              var _best_idx = 0
+              for _r in range(1, #{SymDim.to_mojo_int(red_size)}):
+                  var _v = b_#{st.input}[unsafe_offset=#{elem_idx_expr}]
+                  if #{cmp_cond}:
+                      _best_val = _v
+                      _best_idx = _r
+              b_#{st.out_node}[unsafe_offset=_o] = #{out_sc}(_best_idx)
+      """
+      |> String.trim_trailing()
+    end
+  end
+
+  defp arg_reduce_cmp(op, tie_break, input_type, v, best) do
+    rel =
+      case {op, tie_break} do
+        {:argmax, :low} -> "#{v} > #{best}"
+        {:argmax, :high} -> "#{v} >= #{best}"
+        {:argmin, :low} -> "#{v} < #{best}"
+        {:argmin, :high} -> "#{v} <= #{best}"
+      end
+
+    if Types.float_type?(input_type) do
+      "isnan(#{v}) or (not isnan(#{best}) and #{rel})"
+    else
+      rel
+    end
+  end
+
+  defp emit_custom_reduce(st) do
+    in_dims = Tuple.to_list(st.input_shape)
+    rank = length(in_dims)
+    in_strides = Types.row_major_strides(st.input_shape)
+    red_axes = st.axes
+    kept_axes = Enum.to_list(0..(rank - 1)//1) -- red_axes
+
+    kept_dims = Enum.map(kept_axes, &Enum.at(in_dims, &1))
+    kept_strides = Types.row_major_strides(List.to_tuple(kept_dims))
+    red_dims = Enum.map(red_axes, &Enum.at(in_dims, &1))
+    red_strides = Types.row_major_strides(List.to_tuple(red_dims))
+    red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
+
+    contiguous_suffix? =
+      red_axes == Enum.to_list((rank - length(red_axes))..(rank - 1)//1)
+
+    {base_expr, elem_idx_expr} =
+      if contiguous_suffix? do
+        {"_o * #{SymDim.to_mojo_int(red_size)}", "_base + _r"}
+      else
+        base_terms =
+          kept_axes
+          |> Enum.with_index()
+          |> Enum.map(fn {ax, k_pos} ->
+            c = Ops.coord_expr("_o", k_pos, kept_dims, kept_strides)
+            s = Enum.at(in_strides, ax)
+            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+          end)
+
+        base = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
+
+        red_terms =
+          red_axes
+          |> Enum.with_index()
+          |> Enum.map(fn {ax, r_pos} ->
+            c = Ops.coord_expr("_r", r_pos, red_dims, red_strides)
+            s = Enum.at(in_strides, ax)
+            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+          end)
+
+        red_off = if red_terms == [], do: "0", else: Enum.join(red_terms, " + ")
+        {base, "_base + #{red_off}"}
+      end
+
+    {red_stmts, out_var} = Ops.emit_reducer_stmts(st.reducer, "_elem", "_acc", "            ")
+
+    """
+        # stage #{st.id}: custom reduce axes=#{inspect(red_axes)}
+        var _init_#{st.id} = b_#{st.acc}[unsafe_offset=0]
+        for _o in range(#{SymDim.to_mojo_int(st.size)}):
+            var _base = #{base_expr}
+            var _acc = _init_#{st.id}
+            for _r in range(#{SymDim.to_mojo_int(red_size)}):
+                var _elem = b_#{st.input}[unsafe_offset=#{elem_idx_expr}]
+    #{red_stmts}
+                _acc = #{out_var}
+            b_#{st.out_node}[unsafe_offset=_o] = _acc
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_window_reduce(st) do
+    in_dims = Tuple.to_list(st.input_shape)
+    out_dims = Tuple.to_list(st.out_shape)
+    in_strides = Types.row_major_strides(st.input_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    win_dims = st.window_dims
+    win_strides = Types.row_major_strides(List.to_tuple(win_dims))
+    win_size = Enum.reduce(win_dims, 1, &(&1 * &2))
+    rank = length(out_dims)
+    out_dtype = Types.mojo_dtype(st.type)
+
+    base_op =
+      case st.op do
+        :window_sum -> :sum
+        :window_product -> :product
+        :window_max -> :reduce_max
+        :window_min -> :reduce_min
+      end
+
+    init = reduce_identity(base_op, st.type)
+
+    coord_decls =
+      Enum.map(0..(rank - 1)//1, fn ax ->
+        c = Ops.coord_expr("_o", ax, out_dims, out_strides)
+        stride = Enum.at(st.strides, ax)
+        {pad_lo, _pad_hi} = Enum.at(st.padding, ax)
+        "        var _wb_#{ax} = (#{c}) * #{stride} - (#{pad_lo})"
+      end)
+
+    win_lines =
+      Enum.flat_map(0..(rank - 1)//1, fn ax ->
+        wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
+        dil = Enum.at(st.window_dilations, ax)
+        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+        in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+        pos_expr = if dil == 1, do: "_wb_#{ax} + (#{wc})", else: "_wb_#{ax} + (#{wc}) * #{dil}"
+
+        [
+          "            var _ip_#{ax} = #{pos_expr}",
+          "            if _ip_#{ax} < 0 or _ip_#{ax} >= #{in_d}:",
+          "                _in_b = False",
+          "            else:",
+          "                _src += _ip_#{ax} * #{in_s}"
+        ]
+      end)
+
+    val_expr =
+      if st.input_type == st.type,
+        do: "b_#{st.input}[unsafe_offset=_src]",
+        else: "(b_#{st.input}[unsafe_offset=_src]).cast[#{out_dtype}]()"
+
+    update_stmt = reduce_update(base_op, "_acc", "_wval", st.type)
+
+    ([
+       "    # stage #{st.id}: #{st.op}",
+       "    for _o in range(#{SymDim.to_mojo_int(st.size)}):"
+     ] ++
+       coord_decls ++
+       [
+         "        var _acc = #{init}",
+         "        for _w in range(#{win_size}):",
+         "            var _in_b = True",
+         "            var _src = 0"
+       ] ++
+       win_lines ++
+       [
+         "            var _wval = #{val_expr} if _in_b else #{init}",
+         "            #{update_stmt}",
+         "        b_#{st.out_node}[unsafe_offset=_o] = _acc"
+       ])
+    |> Enum.join("\n")
+  end
+
+  defp emit_custom_window_reduce(st) do
+    in_dims = Tuple.to_list(st.input_shape)
+    out_dims = Tuple.to_list(st.out_shape)
+    in_strides = Types.row_major_strides(st.input_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    win_dims = st.window_dims
+    win_strides = Types.row_major_strides(List.to_tuple(win_dims))
+    win_size = Enum.reduce(win_dims, 1, &(&1 * &2))
+    rank = length(out_dims)
+
+    coord_decls =
+      Enum.map(0..(rank - 1)//1, fn ax ->
+        c = Ops.coord_expr("_o", ax, out_dims, out_strides)
+        stride = Enum.at(st.strides, ax)
+        {pad_lo, _pad_hi} = Enum.at(st.padding, ax)
+        "        var _wb_#{ax} = (#{c}) * #{stride} - (#{pad_lo})"
+      end)
+
+    win_lines =
+      Enum.flat_map(0..(rank - 1)//1, fn ax ->
+        wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
+        dil = Enum.at(st.window_dilations, ax)
+        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+        in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+        pos_expr = if dil == 1, do: "_wb_#{ax} + (#{wc})", else: "_wb_#{ax} + (#{wc}) * #{dil}"
+
+        [
+          "            var _ip_#{ax} = #{pos_expr}",
+          "            if _ip_#{ax} < 0 or _ip_#{ax} >= #{in_d}:",
+          "                _in_b = False",
+          "            else:",
+          "                _src += _ip_#{ax} * #{in_s}"
+        ]
+      end)
+
+    {red_stmts, out_var} = Ops.emit_reducer_stmts(st.reducer, "_elem", "_acc", "            ")
+
+    ([
+       "    # stage #{st.id}: custom window_reduce",
+       "    var _init_#{st.id} = b_#{st.acc}[unsafe_offset=0]",
+       "    for _o in range(#{SymDim.to_mojo_int(st.size)}):"
+     ] ++
+       coord_decls ++
+       [
+         "        var _acc = _init_#{st.id}",
+         "        for _w in range(#{win_size}):",
+         "            var _in_b = True",
+         "            var _src = 0"
+       ] ++
+       win_lines ++
+       [
+         "            var _elem = b_#{st.input}[unsafe_offset=_src] if _in_b else _init_#{st.id}",
+         red_stmts,
+         "            _acc = #{out_var}",
+         "        b_#{st.out_node}[unsafe_offset=_o] = _acc"
+       ])
+    |> Enum.join("\n")
+  end
+
+  defp emit_window_scatter(st) do
+    out_dims = Tuple.to_list(st.out_shape)
+    src_dims = Tuple.to_list(st.source_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    src_strides = Types.row_major_strides(st.source_shape)
+    src_size = Types.shape_size(st.source_shape)
+    win_dims = st.window_dims
+    win_strides = Types.row_major_strides(List.to_tuple(win_dims))
+    win_size = Enum.reduce(win_dims, 1, &(&1 * &2))
+    rank = length(out_dims)
+    in_dtype = Types.mojo_dtype(st.input_type)
+
+    init_as_in =
+      if st.input_type == st.type,
+        do: "_init_#{st.id}",
+        else: "(_init_#{st.id}).cast[#{in_dtype}]()"
+
+    anchor_decls =
+      Enum.map(0..(rank - 1)//1, fn ax ->
+        c = Ops.coord_expr("_s", ax, src_dims, src_strides)
+        stride = Enum.at(st.strides, ax)
+        {pad_lo, _pad_hi} = Enum.at(st.padding, ax)
+        "        var _wb_#{ax} = (#{c}) * #{stride} - (#{pad_lo})"
+      end)
+
+    win_lines =
+      Enum.flat_map(0..(rank - 1)//1, fn ax ->
+        wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
+        out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
+        out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+
+        [
+          "            var _ip_#{ax} = _wb_#{ax} + (#{wc})",
+          "            if _ip_#{ax} < 0 or _ip_#{ax} >= #{out_d}:",
+          "                _in_b = False",
+          "            else:",
+          "                _flat += _ip_#{ax} * #{out_s}"
+        ]
+      end)
+
+    cmp_op = if st.op == :window_scatter_max, do: ">=", else: "<="
+
+    ([
+       "    # stage #{st.id}: #{st.op}",
+       "    var _init_#{st.id} = b_#{st.init_value}[unsafe_offset=0]",
+       "    var _init_in_#{st.id} = #{init_as_in}",
+       "    for _i in range(#{SymDim.to_mojo_int(st.size)}):",
+       "        b_#{st.out_node}[unsafe_offset=_i] = _init_#{st.id}",
+       "    for _s in range(#{SymDim.to_mojo_int(src_size)}):"
+     ] ++
+       anchor_decls ++
+       [
+         "        var _best_val = _init_in_#{st.id}",
+         "        var _best_flat = 0",
+         "        var _best_in_b = False",
+         "        for _w in range(#{win_size}):",
+         "            var _in_b = True",
+         "            var _flat = 0"
+       ] ++
+       win_lines ++
+       [
+         "            var _v = b_#{st.input}[unsafe_offset=_flat] if _in_b else _init_in_#{st.id}",
+         "            if _w == 0 or _v #{cmp_op} _best_val:",
+         "                _best_val = _v",
+         "                _best_flat = _flat",
+         "                _best_in_b = _in_b",
+         "        if _best_in_b:",
+         "            b_#{st.out_node}[unsafe_offset=_best_flat] += b_#{st.source}[unsafe_offset=_s]"
+       ])
+    |> Enum.join("\n")
+  end
+
+  defp emit_sort(st) do
+    dims = Tuple.to_list(st.input_shape)
+    strides = Types.row_major_strides(st.input_shape)
+    rank = length(dims)
+    axis = st.axis
+    axis_len = Enum.at(dims, axis)
+    axis_stride = Enum.at(strides, axis)
+
+    other_axes = Enum.to_list(0..(rank - 1)//1) -- [axis]
+    other_dims = Enum.map(other_axes, &Enum.at(dims, &1))
+    other_strides = Types.row_major_strides(List.to_tuple(other_dims))
+    outer_size = Types.shape_size(List.to_tuple(other_dims))
+
+    base_terms =
+      other_axes
+      |> Enum.with_index()
+      |> Enum.map(fn {ax, pos} ->
+        c = Ops.coord_expr("_s", pos, other_dims, other_strides)
+        s = Enum.at(strides, ax)
+        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+      end)
+
+    base_expr = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
+
+    body =
+      Ops.emit_heapsort_body(
+        st,
+        "b_#{st.input}",
+        "b_#{st.out_node}",
+        base_expr,
+        axis_stride,
+        axis_len,
+        "        "
+      )
+
+    """
+        # stage #{st.id}: #{st.op} axis=#{axis} dir=#{st.direction}
+        for _s in range(#{SymDim.to_mojo_int(outer_size)}):
+    #{body}
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_conv(st) do
+    in_dims = Tuple.to_list(st.input_shape)
+    ker_dims = Tuple.to_list(st.kernel_shape)
+    out_dims = Tuple.to_list(st.out_shape)
+    in_strides = Types.row_major_strides(st.input_shape)
+    ker_strides = Types.row_major_strides(st.kernel_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    rank = length(out_dims)
+    spatial = rank - 2
+    out_dtype = Types.mojo_dtype(st.type)
+    zero = Types.format_literal(0, st.type)
+
+    [in_n_ax, in_c_ax | in_sp_axes] = st.input_permutation
+    [ker_o_ax, ker_i_ax | ker_sp_axes] = st.kernel_permutation
+    [out_n_ax, out_c_ax | out_sp_axes] = st.output_permutation
+
+    c_out = Enum.at(ker_dims, ker_o_ax)
+    c_in_g = Enum.at(ker_dims, ker_i_ax)
+    n_out = Enum.at(out_dims, out_n_ax)
+    ker_sp_dims = Enum.map(ker_sp_axes, &Enum.at(ker_dims, &1))
+    ker_sp_strides = Types.row_major_strides(List.to_tuple(ker_sp_dims))
+    ker_sp_size = Enum.reduce(ker_sp_dims, 1, &SymDim.mul(&2, &1))
+
+    fg = st.feature_group_size
+    bg = st.batch_group_size
+
+    n_out_coord = Ops.coord_expr("_o", out_n_ax, out_dims, out_strides)
+    co_coord = Ops.coord_expr("_o", out_c_ax, out_dims, out_strides)
+
+    group_lines =
+      cond do
+        bg > 1 ->
+          [
+            "        var _co_per_bg = #{SymDim.to_mojo_int(c_out)} // #{bg}",
+            "        var _bg_idx = _co // _co_per_bg",
+            "        var _n_in = _bg_idx * #{SymDim.to_mojo_int(n_out)} + _n_out",
+            "        var _ci_base = 0"
+          ]
+
+        fg > 1 ->
+          [
+            "        var _co_per_fg = #{SymDim.to_mojo_int(c_out)} // #{fg}",
+            "        var _fg_idx = _co // _co_per_fg",
+            "        var _n_in = _n_out",
+            "        var _ci_base = _fg_idx * #{SymDim.to_mojo_int(c_in_g)}"
+          ]
+
+        true ->
+          [
+            "        var _n_in = _n_out",
+            "        var _ci_base = 0"
+          ]
+      end
+
+    out_sp_decls =
+      Enum.map(0..(spatial - 1)//1, fn d ->
+        c = Ops.coord_expr("_o", Enum.at(out_sp_axes, d), out_dims, out_strides)
+        stride = Enum.at(st.strides, d)
+        {pad_lo, _pad_hi} = Enum.at(st.padding, d)
+        "        var _ob_#{d} = (#{c}) * #{stride} - (#{pad_lo})"
+      end)
+
+    in_n_s = SymDim.to_mojo_int(Enum.at(in_strides, in_n_ax))
+    in_c_s = SymDim.to_mojo_int(Enum.at(in_strides, in_c_ax))
+    ker_o_s = SymDim.to_mojo_int(Enum.at(ker_strides, ker_o_ax))
+    ker_i_s = SymDim.to_mojo_int(Enum.at(ker_strides, ker_i_ax))
+
+    sp_loop_lines =
+      Enum.flat_map(0..(spatial - 1)//1, fn d ->
+        kc = Ops.coord_expr("_ks", d, ker_sp_dims, ker_sp_strides)
+        kdil = Enum.at(st.kernel_dilation, d)
+        idil = Enum.at(st.input_dilation, d)
+        in_ax = Enum.at(in_sp_axes, d)
+        ker_ax = Enum.at(ker_sp_axes, d)
+        in_d = SymDim.to_mojo_int(Enum.at(in_dims, in_ax))
+        in_s = SymDim.to_mojo_int(Enum.at(in_strides, in_ax))
+        ker_s = SymDim.to_mojo_int(Enum.at(ker_strides, ker_ax))
+        pos = if kdil == 1, do: "_ob_#{d} + _kc_#{d}", else: "_ob_#{d} + _kc_#{d} * #{kdil}"
+
+        k_line = "            var _kc_#{d} = #{kc}"
+        k_off = "            _k_sp += _kc_#{d} * #{ker_s}"
+
+        if idil == 1 do
+          [
+            k_line,
+            k_off,
+            "            var _ip_#{d} = #{pos}",
+            "            if _ip_#{d} < 0 or _ip_#{d} >= #{in_d}:",
+            "                _in_b = False",
+            "            else:",
+            "                _i_sp += _ip_#{d} * #{in_s}"
+          ]
+        else
+          [
+            k_line,
+            k_off,
+            "            var _ip_#{d} = #{pos}",
+            "            if _ip_#{d} < 0 or (_ip_#{d} % #{idil}) != 0 or (_ip_#{d} // #{idil}) >= #{in_d}:",
+            "                _in_b = False",
+            "            else:",
+            "                _i_sp += (_ip_#{d} // #{idil}) * #{in_s}"
+          ]
+        end
+      end)
+
+    in_val =
+      if st.input_type == st.type,
+        do: "b_#{st.input}[unsafe_offset=_i_base + _i_sp + _ci * #{in_c_s}]",
+        else:
+          "(b_#{st.input}[unsafe_offset=_i_base + _i_sp + _ci * #{in_c_s}]).cast[#{out_dtype}]()"
+
+    ker_val =
+      if st.kernel_type == st.type,
+        do: "b_#{st.kernel}[unsafe_offset=_k_base + _k_sp + _ci_g * #{ker_i_s}]",
+        else:
+          "(b_#{st.kernel}[unsafe_offset=_k_base + _k_sp + _ci_g * #{ker_i_s}]).cast[#{out_dtype}]()"
+
+    ([
+       "    # stage #{st.id}: conv",
+       "    for _o in range(#{SymDim.to_mojo_int(st.size)}):",
+       "        var _n_out = #{n_out_coord}",
+       "        var _co = #{co_coord}"
+     ] ++
+       group_lines ++
+       out_sp_decls ++
+       [
+         "        var _i_base = _n_in * #{in_n_s} + _ci_base * #{in_c_s}",
+         "        var _k_base = _co * #{ker_o_s}",
+         "        var _acc = #{zero}",
+         "        for _ks in range(#{SymDim.to_mojo_int(ker_sp_size)}):",
+         "            var _in_b = True",
+         "            var _i_sp = 0",
+         "            var _k_sp = 0"
+       ] ++
+       sp_loop_lines ++
+       [
+         "            if _in_b:",
+         "                for _ci_g in range(#{SymDim.to_mojo_int(c_in_g)}):",
+         "                    var _ci = _ci_g",
+         "                    _acc += #{in_val} * #{ker_val}",
+         "        b_#{st.out_node}[unsafe_offset=_o] = _acc"
+       ])
+    |> Enum.join("\n")
+  end
+
+  defp emit_triangular_solve(st) do
+    a_dims = Tuple.to_list(st.a_shape)
+    b_dims = Tuple.to_list(st.b_shape)
+    a_rank = length(a_dims)
+    b_rank = length(b_dims)
+    m = List.last(a_dims)
+    batch_dims = Enum.take(a_dims, a_rank - 2)
+    num_batches = Types.shape_size(List.to_tuple(batch_dims))
+    b_is_2d? = b_rank == a_rank
+
+    opt_left = st.left_side
+    opt_lower = st.lower
+    opt_trans_a = st.transform_a == :transpose
+
+    transpose_a? = opt_left == opt_trans_a
+    reverse_a? = opt_left == (opt_lower == opt_trans_a)
+    transpose_b? = not opt_left and b_is_2d?
+    reverse_b? = reverse_a?
+
+    n_cols =
+      cond do
+        not b_is_2d? -> 1
+        opt_left -> List.last(b_dims)
+        true -> Enum.at(b_dims, b_rank - 2)
+      end
+
+    total_cols = SymDim.mul(num_batches, n_cols)
+    m_s = SymDim.to_mojo_int(m)
+    n_s = SymDim.to_mojo_int(n_cols)
+
+    ri = fn var -> if reverse_a?, do: "(#{m_s} - 1 - #{var})", else: var end
+
+    a_off = fn i_var, j_var ->
+      if transpose_a?,
+        do: "_a_base + #{ri.(j_var)} * #{m_s} + #{ri.(i_var)}",
+        else: "_a_base + #{ri.(i_var)} * #{m_s} + #{ri.(j_var)}"
+    end
+
+    ri_b = fn var -> if reverse_b?, do: "(#{m_s} - 1 - #{var})", else: var end
+
+    bx_off = fn i_var ->
+      cond do
+        not b_is_2d? -> "_b_base + #{ri_b.(i_var)}"
+        transpose_b? -> "_b_base + _col * #{m_s} + #{ri_b.(i_var)}"
+        true -> "_b_base + #{ri_b.(i_var)} * #{n_s} + _col"
+      end
+    end
+
+    b_batch_stride =
+      if b_is_2d?, do: SymDim.to_mojo_int(SymDim.mul(m, n_cols)), else: m_s
+
+    """
+        # stage #{st.id}: triangular_solve
+        for _bc in range(#{SymDim.to_mojo_int(total_cols)}):
+            var _batch = _bc // #{n_s}
+            var _col = _bc % #{n_s}
+            var _a_base = _batch * #{m_s} * #{m_s}
+            var _b_base = _batch * #{b_batch_stride}
+            for _i in range(#{m_s}):
+                var _sum = b_#{st.b}[unsafe_offset=#{bx_off.("_i")}]
+                for _j in range(_i):
+                    _sum -= b_#{st.a}[unsafe_offset=#{a_off.("_i", "_j")}] * b_#{st.out_node}[unsafe_offset=#{bx_off.("_j")}]
+                b_#{st.out_node}[unsafe_offset=#{bx_off.("_i")}] = _sum / b_#{st.a}[unsafe_offset=#{a_off.("_i", "_i")}]
+    """
+    |> String.trim_trailing()
+  end
 
   ## Dot / MatMul
 
@@ -936,29 +1631,55 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_slice(st) do
     out_dims = Tuple.to_list(st.out_shape)
+    in_dims = Tuple.to_list(st.input_shape)
     out_strides = Types.row_major_strides(st.out_shape)
     in_strides = Types.row_major_strides(st.input_shape)
+
+    {start_preambles, start_exprs} =
+      st.starts
+      |> Enum.with_index()
+      |> Enum.map(fn {spec, ax} ->
+        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+        len = SymDim.to_mojo_int(Enum.at(st.lengths, ax))
+        max_s = "max(0, #{in_d} - #{len})"
+
+        case spec do
+          {:static, s} ->
+            {nil, {:static, s}}
+
+          {:clamped_static, v} ->
+            var = "_sl_#{st.id}_#{ax}"
+            {"    var #{var} = min(max(#{v}, 0), #{max_s})", {:var, var}}
+
+          {:dynamic, sid} ->
+            var = "_sl_#{st.id}_#{ax}"
+
+            {"    var #{var} = min(max(Int(b_#{sid}[unsafe_offset=0]), 0), #{max_s})",
+             {:var, var}}
+        end
+      end)
+      |> Enum.unzip()
 
     src_terms =
       Enum.with_index(out_dims, fn _dim, ax ->
         c = Ops.coord_expr("_o", ax, out_dims, out_strides)
-        start = Enum.at(st.starts, ax)
         step = Enum.at(st.strides, ax)
         in_stride = Enum.at(in_strides, ax)
 
         coord =
-          cond do
-            SymDim.static_eq?(start, 0) and SymDim.static_eq?(step, 1) ->
-              c
+          case Enum.at(start_exprs, ax) do
+            {:static, s} ->
+              cond do
+                SymDim.static_eq?(s, 0) and SymDim.static_eq?(step, 1) -> c
+                SymDim.static_eq?(s, 0) -> "(#{c}) * #{SymDim.to_mojo_int(step)}"
+                SymDim.static_eq?(step, 1) -> "(#{SymDim.to_mojo_int(s)} + (#{c}))"
+                true -> "(#{SymDim.to_mojo_int(s)} + (#{c}) * #{SymDim.to_mojo_int(step)})"
+              end
 
-            SymDim.static_eq?(start, 0) ->
-              "(#{c}) * #{SymDim.to_mojo_int(step)}"
-
-            SymDim.static_eq?(step, 1) ->
-              "(#{SymDim.to_mojo_int(start)} + (#{c}))"
-
-            true ->
-              "(#{SymDim.to_mojo_int(start)} + (#{c}) * #{SymDim.to_mojo_int(step)})"
+            {:var, var} ->
+              if SymDim.static_eq?(step, 1),
+                do: "(#{var} + (#{c}))",
+                else: "(#{var} + (#{c}) * #{SymDim.to_mojo_int(step)})"
           end
 
         if SymDim.static_eq?(in_stride, 1),
@@ -967,13 +1688,300 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end)
 
     src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
+    preamble = start_preambles |> Enum.reject(&is_nil/1) |> Enum.join("\n")
+
+    lines =
+      [
+        "    # stage #{st.id}: slice",
+        if(preamble != "", do: preamble),
+        "    for _o in range(#{SymDim.to_mojo_int(st.size)}):",
+        "        b_#{st.out_node}[unsafe_offset=_o] = b_#{st.input}[unsafe_offset=#{src_expr}]"
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    Enum.join(lines, "\n")
+  end
+
+  defp emit_put_slice(st) do
+    out_dims = Tuple.to_list(st.out_shape)
+    slice_dims = Tuple.to_list(st.slice_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    slice_strides = Types.row_major_strides(st.slice_shape)
+    rank = length(out_dims)
+
+    if rank == 0 do
+      """
+          # stage #{st.id}: put_slice (scalar)
+          b_#{st.out_node}[unsafe_offset=0] = b_#{st.slice}[unsafe_offset=0]
+      """
+      |> String.trim_trailing()
+    else
+      start_decls =
+        st.starts
+        |> Enum.with_index()
+        |> Enum.map(fn {spec, ax} ->
+          td = SymDim.to_mojo_int(Enum.at(out_dims, ax))
+          sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
+          max_s = "max(0, #{td} - #{sd})"
+
+          raw =
+            case spec do
+              {:static, v} -> Integer.to_string(v)
+              {:dynamic, sid} -> "Int(b_#{sid}[unsafe_offset=0])"
+            end
+
+          "    var _ps_#{st.id}_#{ax} = min(max(#{raw}, 0), #{max_s})"
+        end)
+
+      coord_decls =
+        Enum.map(0..(rank - 1)//1, fn ax ->
+          c = Ops.coord_expr("_o", ax, out_dims, out_strides)
+          "        var _c_#{ax} = #{c}"
+        end)
+
+      in_cond =
+        Enum.map_join(0..(rank - 1)//1, " and ", fn ax ->
+          sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
+          "(_c_#{ax} >= _ps_#{st.id}_#{ax} and _c_#{ax} < _ps_#{st.id}_#{ax} + #{sd})"
+        end)
+
+      sl_terms =
+        Enum.map(0..(rank - 1)//1, fn ax ->
+          ss = Enum.at(slice_strides, ax)
+          diff = "(_c_#{ax} - _ps_#{st.id}_#{ax})"
+          if SymDim.static_eq?(ss, 1), do: diff, else: "#{diff} * #{SymDim.to_mojo_int(ss)}"
+        end)
+
+      sl_expr = Enum.join(sl_terms, " + ")
+
+      (["    # stage #{st.id}: put_slice"] ++
+         start_decls ++
+         [
+           "    for _o in range(#{SymDim.to_mojo_int(st.size)}):"
+         ] ++
+         coord_decls ++
+         [
+           "        if #{in_cond}:",
+           "            b_#{st.out_node}[unsafe_offset=_o] = b_#{st.slice}[unsafe_offset=#{sl_expr}]",
+           "        else:",
+           "            b_#{st.out_node}[unsafe_offset=_o] = b_#{st.target}[unsafe_offset=_o]"
+         ])
+      |> Enum.join("\n")
+    end
+  end
+
+  defp emit_reverse(st) do
+    dims = Tuple.to_list(st.out_shape)
+    strides = Types.row_major_strides(st.out_shape)
+    rev_set = MapSet.new(st.axes)
+
+    src_terms =
+      dims
+      |> Enum.with_index()
+      |> Enum.map(fn {d, ax} ->
+        c = Ops.coord_expr("_o", ax, dims, strides)
+
+        coord =
+          if MapSet.member?(rev_set, ax), do: "(#{SymDim.to_mojo_int(d)} - 1 - (#{c}))", else: c
+
+        s = Enum.at(strides, ax)
+        if SymDim.static_eq?(s, 1), do: coord, else: "(#{coord}) * #{SymDim.to_mojo_int(s)}"
+      end)
+
+    src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
 
     """
-        # stage #{st.id}: slice
+        # stage #{st.id}: reverse axes=#{inspect(st.axes)}
         for _o in range(#{SymDim.to_mojo_int(st.size)}):
             b_#{st.out_node}[unsafe_offset=_o] = b_#{st.input}[unsafe_offset=#{src_expr}]
     """
     |> String.trim_trailing()
+  end
+
+  defp emit_pad(st) do
+    out_dims = Tuple.to_list(st.out_shape)
+    in_dims = Tuple.to_list(st.input_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    in_strides = Types.row_major_strides(st.input_shape)
+    rank = length(out_dims)
+
+    if rank == 0 do
+      """
+          # stage #{st.id}: pad (scalar)
+          b_#{st.out_node}[unsafe_offset=0] = b_#{st.input}[unsafe_offset=0]
+      """
+      |> String.trim_trailing()
+    else
+      axis_lines =
+        st.padding_config
+        |> Enum.with_index()
+        |> Enum.flat_map(fn {{low, _high, interior}, ax} ->
+          c = Ops.coord_expr("_o", ax, out_dims, out_strides)
+          in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+          in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+
+          if interior == 0 do
+            [
+              "        var _pd_#{ax} = (#{c}) - (#{low})",
+              "        if _pd_#{ax} < 0 or _pd_#{ax} >= #{in_d}:",
+              "            _in_bounds = False",
+              "        else:",
+              "            _src_flat += _pd_#{ax} * #{in_s}"
+            ]
+          else
+            step = interior + 1
+
+            [
+              "        var _pd_#{ax} = (#{c}) - (#{low})",
+              "        if _pd_#{ax} < 0 or (_pd_#{ax} % #{step}) != 0 or (_pd_#{ax} // #{step}) >= #{in_d}:",
+              "            _in_bounds = False",
+              "        else:",
+              "            _src_flat += (_pd_#{ax} // #{step}) * #{in_s}"
+            ]
+          end
+        end)
+
+      ([
+         "    # stage #{st.id}: pad",
+         "    var _pv_#{st.id} = b_#{st.pad_value}[unsafe_offset=0]",
+         "    for _o in range(#{SymDim.to_mojo_int(st.size)}):",
+         "        var _in_bounds = True",
+         "        var _src_flat = 0"
+       ] ++
+         axis_lines ++
+         [
+           "        if _in_bounds:",
+           "            b_#{st.out_node}[unsafe_offset=_o] = b_#{st.input}[unsafe_offset=_src_flat]",
+           "        else:",
+           "            b_#{st.out_node}[unsafe_offset=_o] = _pv_#{st.id}"
+         ])
+      |> Enum.join("\n")
+    end
+  end
+
+  defp emit_gather(st) do
+    in_dims = Tuple.to_list(st.input_shape)
+    in_strides = Types.row_major_strides(st.input_shape)
+    k = length(st.axes)
+    rem_axes = Enum.to_list(0..(length(in_dims) - 1)//1) -- st.axes
+    rem_dims = Enum.map(rem_axes, &Enum.at(in_dims, &1))
+    rem_strides = Types.row_major_strides(List.to_tuple(rem_dims))
+    slice_elems = Types.shape_size(List.to_tuple(rem_dims))
+
+    batch_expr =
+      if SymDim.static_eq?(slice_elems, 1),
+        do: "_o",
+        else: "_o // #{SymDim.to_mojo_int(slice_elems)}"
+
+    rem_expr =
+      if rem_axes == [],
+        do: nil,
+        else: "_o % #{SymDim.to_mojo_int(slice_elems)}"
+
+    idx_lines =
+      st.axes
+      |> Enum.with_index()
+      |> Enum.map(fn {ax, j} ->
+        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+        in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+
+        "        var _gi_#{j} = min(max(Int(b_#{st.indices}[unsafe_offset=_batch * #{k} + #{j}]), 0), max(0, #{in_d} - 1))\n        _src_flat += _gi_#{j} * #{in_s}"
+      end)
+
+    rem_lines =
+      rem_axes
+      |> Enum.with_index()
+      |> Enum.map(fn {ax, r_pos} ->
+        c = Ops.coord_expr("_rem", r_pos, rem_dims, rem_strides)
+        in_s = Enum.at(in_strides, ax)
+
+        if SymDim.static_eq?(in_s, 1),
+          do: "        _src_flat += #{c}",
+          else: "        _src_flat += (#{c}) * #{SymDim.to_mojo_int(in_s)}"
+      end)
+
+    ([
+       "    # stage #{st.id}: gather axes=#{inspect(st.axes)}",
+       "    for _o in range(#{SymDim.to_mojo_int(st.size)}):",
+       "        var _batch = #{batch_expr}",
+       if(rem_expr, do: "        var _rem = #{rem_expr}"),
+       "        var _src_flat = 0"
+     ] ++
+       idx_lines ++
+       rem_lines ++
+       [
+         "        b_#{st.out_node}[unsafe_offset=_o] = b_#{st.input}[unsafe_offset=_src_flat]"
+       ])
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join("\n")
+  end
+
+  defp emit_indexed_scatter(st) do
+    out_dims = Tuple.to_list(st.out_shape)
+    out_strides = Types.row_major_strides(st.out_shape)
+    k = length(st.axes)
+    n_updates = elem(st.indices_shape, 0)
+    rem_axes = Enum.to_list(0..(length(out_dims) - 1)//1) -- st.axes
+    rem_dims = Enum.map(rem_axes, &Enum.at(out_dims, &1))
+    rem_strides = Types.row_major_strides(List.to_tuple(rem_dims))
+    slice_elems = Types.shape_size(List.to_tuple(rem_dims))
+
+    idx_lines =
+      st.axes
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {ax, j} ->
+        out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
+        out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+
+        [
+          "        var _si_#{j} = Int(b_#{st.indices}[unsafe_offset=_u * #{k} + #{j}])",
+          "        if _si_#{j} < 0 or _si_#{j} >= #{out_d}:",
+          "            _ok = False",
+          "        else:",
+          "            _base += _si_#{j} * #{out_s}"
+        ]
+      end)
+
+    rem_terms =
+      rem_axes
+      |> Enum.with_index()
+      |> Enum.map(fn {ax, r_pos} ->
+        c = Ops.coord_expr("_r", r_pos, rem_dims, rem_strides)
+        s = Enum.at(out_strides, ax)
+        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+      end)
+
+    rem_off = if rem_terms == [], do: "0", else: Enum.join(rem_terms, " + ")
+
+    upd_idx =
+      if SymDim.static_eq?(slice_elems, 1),
+        do: "_u",
+        else: "_u * #{SymDim.to_mojo_int(slice_elems)} + _r"
+
+    write_stmt =
+      case st.op do
+        :indexed_add ->
+          "                b_#{st.out_node}[unsafe_offset=_base + #{rem_off}] += b_#{st.updates}[unsafe_offset=#{upd_idx}]"
+
+        :indexed_put ->
+          "                b_#{st.out_node}[unsafe_offset=_base + #{rem_off}] = b_#{st.updates}[unsafe_offset=#{upd_idx}]"
+      end
+
+    ([
+       "    # stage #{st.id}: #{st.op} axes=#{inspect(st.axes)}",
+       "    for _i in range(#{SymDim.to_mojo_int(st.size)}):",
+       "        b_#{st.out_node}[unsafe_offset=_i] = b_#{st.target}[unsafe_offset=_i]",
+       "    for _u in range(#{SymDim.to_mojo_int(n_updates)}):",
+       "        var _ok = True",
+       "        var _base = 0"
+     ] ++
+       idx_lines ++
+       [
+         "        if _ok:",
+         "            for _r in range(#{SymDim.to_mojo_int(slice_elems)}):",
+         write_stmt
+       ])
+    |> Enum.join("\n")
   end
 
   defp emit_concatenate(st) do
@@ -1022,6 +2030,195 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end)
 
     "    # stage #{st.id}: concatenate axis=#{axis}\n" <> Enum.join(blocks, "\n")
+  end
+
+  ## Control Flow (:cond and :while)
+
+  defp emit_cond(st, all_nodes, buf_map) do
+    header = "    # stage #{st.id}: cond (#{length(st.clauses)} clause(s))"
+    body = emit_cond_chain(st.clauses, st.else_sub, st.outputs, all_nodes, buf_map, 0)
+    header <> "\n" <> body
+  end
+
+  defp emit_cond_chain([], else_sub, out_ids, all_nodes, buf_map, depth) do
+    pad = String.duplicate("    ", depth)
+    branch_code = emit_cpu_subgraph(else_sub, out_ids, all_nodes, buf_map)
+    indent_block(branch_code, pad)
+  end
+
+  defp emit_cond_chain([clause | rest], else_sub, out_ids, all_nodes, buf_map, depth) do
+    pad = String.duplicate("    ", depth)
+    [pred_id] = clause.pred_sub.output_ids
+    pred_node = Map.fetch!(all_nodes, pred_id)
+    pred_zero = Types.format_literal(0, pred_node.type)
+
+    pred_allocs = emit_cpu_local_allocs(clause.pred_sub.local_buffers)
+    pred_stages = emit_cpu_stage_list(clause.pred_sub.stages, all_nodes, buf_map)
+    pred_keepalives = emit_cpu_local_keepalives(clause.pred_sub.local_buffers)
+
+    pred_code =
+      [
+        pred_allocs,
+        pred_stages,
+        "    var _cpred_#{pred_id} = b_#{pred_id}[unsafe_offset=0] != #{pred_zero}",
+        pred_keepalives
+      ]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    then_code = emit_cpu_subgraph(clause.branch_sub, out_ids, all_nodes, buf_map)
+    else_code = emit_cond_chain(rest, else_sub, out_ids, all_nodes, buf_map, depth + 1)
+
+    [
+      indent_block(pred_code, pad),
+      "#{pad}    if _cpred_#{pred_id}:",
+      indent_block(then_code, pad <> "    "),
+      "#{pad}    else:",
+      else_code
+    ]
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n")
+  end
+
+  defp emit_while(st, all_nodes, buf_map) do
+    [cond_out_id] = st.cond_sub.output_ids
+    cond_node = Map.fetch!(all_nodes, cond_out_id)
+    cond_zero = Types.format_literal(0, cond_node.type)
+
+    all_bufs =
+      (st.state_buffers ++ st.cond_sub.local_buffers ++ st.body_sub.local_buffers)
+      |> Enum.uniq_by(& &1.node_id)
+
+    allocs = emit_cpu_local_allocs(all_bufs)
+    keepalives = emit_cpu_local_keepalives(all_bufs)
+
+    init_copies =
+      Enum.zip(st.init_ids, st.state_ids)
+      |> Enum.map(fn {init_id, sid} ->
+        node = Map.fetch!(all_nodes, sid)
+        emit_cpu_buf_copy(init_id, sid, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    cond_stages = emit_cpu_stage_list(st.cond_sub.stages, all_nodes, buf_map)
+    body_stages = emit_cpu_stage_list(st.body_sub.stages, all_nodes, buf_map)
+
+    step_copies =
+      Enum.zip(st.body_sub.output_ids, st.state_ids)
+      |> Enum.map(fn {bout_id, sid} ->
+        node = Map.fetch!(all_nodes, sid)
+        emit_cpu_buf_copy(bout_id, sid, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    out_copies =
+      Enum.zip(st.state_ids, st.outputs)
+      |> Enum.map(fn {sid, oid} ->
+        node = Map.fetch!(all_nodes, oid)
+        emit_cpu_buf_copy(sid, oid, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    loop_body =
+      [
+        indent_block(cond_stages, "    "),
+        "        if b_#{cond_out_id}[unsafe_offset=0] == #{cond_zero}:",
+        "            break",
+        indent_block(body_stages, "    "),
+        indent_block(step_copies, "    ")
+      ]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    [
+      "    # stage #{st.id}: while (#{length(st.state_ids)} state tensor(s))",
+      allocs,
+      init_copies,
+      "    while True:",
+      loop_body,
+      out_copies,
+      keepalives
+    ]
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n")
+  end
+
+  defp emit_cpu_subgraph(sub, target_out_ids, all_nodes, buf_map) do
+    allocs = emit_cpu_local_allocs(sub.local_buffers)
+    stages = emit_cpu_stage_list(sub.stages, all_nodes, buf_map)
+
+    copies =
+      Enum.zip(sub.output_ids, target_out_ids)
+      |> Enum.map(fn {src_id, dst_id} ->
+        node = Map.fetch!(all_nodes, dst_id)
+        emit_cpu_buf_copy(src_id, dst_id, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    keepalives = emit_cpu_local_keepalives(sub.local_buffers)
+
+    [allocs, stages, copies, keepalives]
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("\n")
+    |> case do
+      "" -> "    pass"
+      code -> code
+    end
+  end
+
+  defp emit_cpu_stage_list(stages, all_nodes, buf_map) do
+    Enum.map_join(stages, "\n", &emit_stage(&1, all_nodes, buf_map))
+  end
+
+  defp emit_cpu_local_allocs(buffers) do
+    Enum.map_join(buffers, "\n", fn tmp ->
+      sc = Types.mojo_scalar(tmp.type)
+      fill = Types.format_literal(0, tmp.type)
+      cnt = SymDim.to_mojo_int(SymDim.max_one(tmp.size))
+
+      """
+          var _tmp_list_#{tmp.node_id} = List[#{sc}](length=#{cnt}, fill=#{fill})
+          var b_#{tmp.node_id} = Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(_tmp_list_#{tmp.node_id}.unsafe_ptr()))
+      """
+      |> String.trim_trailing()
+    end)
+  end
+
+  defp emit_cpu_local_keepalives(buffers) do
+    Enum.map_join(buffers, "\n", fn tmp ->
+      "    _ = _tmp_list_#{tmp.node_id}^"
+    end)
+  end
+
+  defp emit_cpu_buf_copy(same_id, same_id, _size), do: ""
+
+  defp emit_cpu_buf_copy(src_id, dst_id, size) do
+    if SymDim.static_eq?(size, 0) do
+      ""
+    else
+      """
+          for _cp in range(#{SymDim.to_mojo_int(size)}):
+              b_#{dst_id}[unsafe_offset=_cp] = b_#{src_id}[unsafe_offset=_cp]
+      """
+      |> String.trim_trailing()
+    end
+  end
+
+  defp indent_block("", _prefix), do: ""
+
+  defp indent_block(code, ""), do: code
+
+  defp indent_block(code, prefix) do
+    code
+    |> String.split("\n")
+    |> Enum.map_join("\n", fn
+      "" -> ""
+      line -> prefix <> line
+    end)
   end
 
   defp term_for_coord(idx_var, ax, dims, strides, target_stride) do
