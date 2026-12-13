@@ -143,15 +143,29 @@ config :dark_flame_master, precompiled_dir: {:my_app, "priv/dfm_kernels"}
 
 - Elixir `~> 1.17` / Erlang/OTP `>= 25` (tested on OTP 28/29)
 - C compiler/linker (`cc` / `clang` / `gcc`) for building the NIF from source and linking Mojo shared libraries
-- Mojo `>= 1.2.0` and `max` (Linux `x86_64` / `aarch64` with `glibc >= 2.34`, or macOS Apple Silicon)
+- Python `3.10`-`3.14` (only to install the Mojo/MAX wheels; note macOS's built-in `/usr/bin/python3` is `3.9` and will fail or fall back to legacy Mojo `25.x`)
+- Mojo `>= 1.2.0` and `max >= 26.7.0` (Linux `x86_64` / `aarch64` with `glibc >= 2.34`, or macOS Apple Silicon)
 
 ### Installing Mojo & MAX (Linux and macOS)
 
-Install into `~/.local/share/mojo-venv` (auto-discovered by `DarkFlameMaster` without modifying `PATH`):
+Install into `~/.local/share/mojo-venv` (auto-discovered by `DarkFlameMaster` without modifying `PATH`). Using `uv` (recommended, provisions Python 3.12 automatically):
 
 ```sh
-python3 -m venv ~/.local/share/mojo-venv
-~/.local/share/mojo-venv/bin/pip install mojo max
+uv venv --python 3.12 ~/.local/share/mojo-venv
+uv pip install --python ~/.local/share/mojo-venv/bin/python "mojo>=1.2.0" "max>=26.7.0"
+```
+
+Or with an existing Python `3.10`-`3.14` binary (do not use macOS's built-in `/usr/bin/python3` 3.9):
+
+```sh
+python3.12 -m venv ~/.local/share/mojo-venv
+~/.local/share/mojo-venv/bin/pip install "mojo>=1.2.0" "max>=26.7.0"
+```
+
+Verify the installed version (`Mojo 1.2.x` or `1.4.x`, not legacy `25.x`):
+
+```sh
+~/.local/share/mojo-venv/bin/mojo --version
 ```
 
 - **Linux**: install build tools (`sudo apt-get install build-essential` on Ubuntu/Debian) and NVIDIA CUDA or AMD ROCm drivers for GPU targets.
@@ -164,7 +178,8 @@ xcodebuild -downloadComponent MetalToolchain
 - **Newer Apple Silicon GPUs not yet in Mojo's stable release**: install Mojo 1.4 / MAX 27.1+ via Modular's nightly index:
 
 ```sh
-~/.local/share/mojo-venv/bin/pip install --pre mojo max \
+uv pip install --python ~/.local/share/mojo-venv/bin/python --prerelease=allow \
+  "mojo>=1.4.0.dev0" "max>=27.1.0.dev0" \
   --extra-index-url https://whl.modular.com/nightly/simple/
 ```
 

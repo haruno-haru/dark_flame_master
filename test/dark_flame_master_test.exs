@@ -368,6 +368,21 @@ defmodule DarkFlameMasterTest do
                25
              ) == "apple-m5"
     end
+
+    test "validate_mojo_version accepts SemVer >= 1.2 and rejects legacy CalVer 25.x and pre-1.2" do
+      assert :ok == DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 1.2.0 (abcdef)")
+      assert :ok == DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 1.4.0.dev2026121305")
+      assert :ok == DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 2.0.0")
+
+      assert {:error, msg_calver} =
+               DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 25.4.0 (fbeca2fa)")
+
+      assert msg_calver =~ "unsupported Mojo version"
+      assert msg_calver =~ "Python 3.10-3.14"
+
+      assert {:error, _} = DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 0.26.2.0")
+      assert {:error, _} = DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 1.1.0")
+    end
   end
 
   describe "Nx.Defn CPU SIMD backend" do

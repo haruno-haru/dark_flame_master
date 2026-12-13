@@ -132,7 +132,28 @@ defmodule DarkFlameMaster.Toolchain do
   """
   @spec mojo_v14?() :: boolean()
   def mojo_v14? do
-    mojo_semver() >= {1, 4}
+    {maj, min} = mojo_semver()
+    maj >= 1 and maj < 20 and {maj, min} >= {1, 4}
+  end
+
+  @doc """
+  Validates that a `mojo --version` string satisfies `>= 1.2.0` and is not a legacy
+  calendar-versioned release (such as Mojo `25.x`, which pip falls back to under Python 3.9).
+  """
+  @spec validate_mojo_version(String.t(), String.t() | nil) :: :ok | {:error, String.t()}
+  def validate_mojo_version(version, mojo_path \\ nil) when is_binary(version) do
+    {maj, min} = parse_semver(version)
+
+    if maj >= 1 and maj < 20 and {maj, min} >= {1, 2} do
+      :ok
+    else
+      at = if is_binary(mojo_path), do: " at #{mojo_path}", else: ""
+
+      {:error,
+       "unsupported Mojo version #{inspect(version)}#{at}; DarkFlameMaster requires Mojo >= 1.2.0 " <>
+         "and MAX >= 26.7.0 (Python 3.10-3.14; macOS default /usr/bin/python3 is 3.9 and falls back to legacy Mojo 25.x). " <>
+         ~s(Reinstall with Python 3.12: `pip install "mojo>=1.2.0" "max>=26.7.0"`)}
+    end
   end
 
   @doc """
@@ -363,7 +384,8 @@ defmodule DarkFlameMaster.Toolchain do
     dir = cache_dir(opts)
 
     with {:ok, mojo} <- find_mojo(),
-         {:ok, version} <- mojo_version() do
+         {:ok, version} <- mojo_version(),
+         :ok <- validate_mojo_version(version, mojo) do
       accel = target_accelerator(target, mojo, opts)
       semver = parse_semver(version)
 
@@ -506,12 +528,11 @@ defmodule DarkFlameMaster.Toolchain do
           handle_missing_mojo(reason, cfg.on_missing_mojo)
 
         {:ok, mojo_bin} ->
-          case mojo_version() do
-            {:error, reason} ->
-              handle_check_failure(reason, cfg.on_error)
-
-            {:ok, version} ->
-              run_frontend_check(mojo, mojo_bin, version, mode, target, cfg, opts)
+          with {:ok, version} <- mojo_version(),
+               :ok <- validate_mojo_version(version, mojo_bin) do
+            run_frontend_check(mojo, mojo_bin, version, mode, target, cfg, opts)
+          else
+            {:error, reason} -> handle_check_failure(reason, cfg.on_error)
           end
       end
     else
