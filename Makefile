@@ -32,6 +32,7 @@ endif
 .PHONY: all clean
 
 all: $(NIF_SO)
+	@:
 
 $(PRIV_DIR):
 	mkdir -p $(PRIV_DIR)
