@@ -109,3 +109,5 @@ def scale_add(
 mix test
 mix run benchmarks/bench.exs
 ```
+
+See [BENCHMARKS.md](BENCHMARKS.md) for benchmark results against `EMLX`.

@@ -1,0 +1,78 @@
+# Benchmarks
+
+All measurements below were collected on an **Apple Silicon host** (12-core CPU, 12-core GPU, 24 GB unified memory, macOS) using `EMLX 0.6.0` (`libmlx 0.32.4`), `Nx 1.1.0`, `Elixir 1.20.4` / `OTP 29`, and `Mojo 1.4.0.dev2026121305` (`MAX 27.1.0.dev2026121305`).
+
+All GPU timings keep inputs and weights device-resident (`EMLX.Backend` vs `DarkFlameMaster.Backend`) with strict per-iteration synchronization, unless marked `+D2H` (full host `Nx.BinaryBackend` round-trip). Every workload is verified numerically against `EMLX`.
+
+## Core Kernels (`benchmarks/vs_emlx.exs`)
+
+| Workload | EMLX CPU | DFM CPU | EMLX GPU | DFM GPU | EMLX + D2H | DFM + D2H | Max Err |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fused GELU (4M f32) | 1.11 ms | 0.44 ms | 0.40 ms | 0.39 ms | 0.78 ms | 0.88 ms | 4.8e-7 |
+| Fused 8-op Chain (4M f32) | 1.08 ms | 1.37 ms | 0.78 ms | 0.63 ms | 1.84 ms | 1.25 ms | 1.5e-6 |
+| Softmax (512x1024) | 0.35 ms | 1.38 ms | 0.37 ms | 0.17 ms | 0.29 ms | 0.25 ms | 3.4e-8 |
+| RMSNorm (512x1024) | 0.31 ms | 0.43 ms | 0.25 ms | 0.21 ms | 0.31 ms | 0.24 ms | 3.3e-6 |
+| MatMul (1024x1024) | 0.94 ms | 1.01 ms | 0.29 ms | 0.43 ms | 0.71 ms | 0.56 ms | 1.2e-1 |
+| MLP + Softmax (256x1024) | 0.56 ms | 0.86 ms | 0.50 ms | 0.34 ms | 0.54 ms | 0.34 ms | 1.1e-3 |
+
+## Production Workloads (`benchmarks/production_vs_emlx.exs`)
+
+| Production Workload | GFLOPs | EMLX GPU | DFM GPU | EMLX TF/s | DFM TF/s | DFM / EMLX | Mean Err | Max Err |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Llama-3 Block (512x2048, 16h) | 54.8 | 6.03 ms | 7.76 ms | 9.09 | 7.06 | 0.78x | 2.0e-4 | 2.1e-3 |
+| 6-Layer Llama Stack (256x1024) | 41.1 | 5.45 ms | 4.72 ms | 7.54 | 8.69 | 1.15x | 1.3e-3 | 8.2e-3 |
+| 4-Layer Deep GCN (2048x1024) | 51.5 | 4.95 ms | 6.03 ms | 10.42 | 8.54 | 0.82x | 1.2e-4 | 1.4e-3 |
+| 16K Retrieval + Softmax (512x16384) | 25.8 | 4.03 ms | 4.16 ms | 6.40 | 6.19 | 0.97x | 1.5e-11 | 6.5e-9 |
+| Causal SDPA (32h x 1024 x 128) | 17.2 | 10.34 ms | 7.41 ms | 1.66 | 2.32 | 1.40x | 7.8e-6 | 8.3e-4 |
+| Custom Mojo Q/K RoPE (512x16x128) | 0.0 | 0.94 ms | 0.32 ms | 0.01 | 0.02 | 2.90x | 6.3e-9 | 2.4e-7 |
+| Llama-3 + Custom RoPE (512x2048) | 54.8 | 7.53 ms | 7.58 ms | 7.27 | 7.23 | 0.99x | 2.1e-4 | 2.1e-3 |
+
+## Symbolic Dynamic Dimensions & Serving (`benchmarks/dynamic_vs_static_vs_emlx.exs`)
+
+### Llama-3-3B Block (D=2048, FFN=5632, 16h x 128)
+
+One dynamic compilation (`13.2 s` cold build) serves all sequence lengths with zero recompilations:
+
+| Seq Len | EMLX GPU | DFM Static | DFM Dynamic | DFM JIT | Dyn / EMLX | JIT / EMLX | Dyn / Static | Mean Err | Max Err |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S=1 | 1.719 ms | 1.769 ms | 1.593 ms | 1.605 ms | 1.08x | 1.07x | 1.11x | 3.6e-4 | 1.5e-3 |
+| S=17 | 1.892 ms | 1.752 ms | 1.525 ms | 1.545 ms | 1.24x | 1.22x | 1.15x | 3.7e-4 | 2.6e-3 |
+| S=64 | 1.868 ms | 1.688 ms | 1.594 ms | 1.595 ms | 1.17x | 1.17x | 1.06x | 3.4e-4 | 2.3e-3 |
+| S=129 | 3.162 ms | 2.684 ms | 2.678 ms | 2.707 ms | 1.18x | 1.17x | 1.00x | 3.1e-4 | 2.1e-3 |
+| S=512 | 5.874 ms | 7.157 ms | 7.418 ms | 7.387 ms | 0.79x | 0.80x | 0.96x | 2.5e-4 | 2.3e-3 |
+
+### Variable-Length Serving Stream (30 Unseen Sequence Lengths in `[1..512]`)
+
+| Mode | Total Time (30 requests) | Avg / Request | Relative Speed |
+| --- | ---: | ---: | --- |
+| EMLX (30 unseen shapes, cold Nx trace) | 120.952 ms | 4.032 ms | 1.00x |
+| EMLX (30 shapes, warm Nx cache) | 97.907 ms | 3.264 ms | 1.24x |
+| DFM Dynamic `compile/3` (0 retraces) | 112.391 ms | 3.746 ms | 1.08x vs cold EMLX (0.87x vs warm) |
+| DFM Dynamic `jit/2` (0 retraces) | 106.497 ms | 3.550 ms | 1.14x vs cold EMLX (0.92x vs warm) |
+
+### Llama-3-3B + Custom Mojo `fused_rope_qk` + FlashAttention
+
+| Seq Len | EMLX GPU (fallback) | DFM Dyn + RoPE | Speedup | Mean Err | Max Err |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| S=1 | 2.798 ms | 1.720 ms | 1.63x | 3.5e-4 | 1.7e-3 |
+| S=17 | 1.780 ms | 1.597 ms | 1.11x | 3.7e-4 | 2.3e-3 |
+| S=129 | 2.927 ms | 2.752 ms | 1.06x | 3.1e-4 | 2.5e-3 |
+| S=512 | 5.971 ms | 8.036 ms | 0.74x | 2.5e-4 | 2.2e-3 |
+
+### Dense GCN Layer (D=1024, Dynamic M & K MatMul + Epilogue + RMSNorm)
+
+| Nodes N | EMLX GPU | DFM Dynamic | DFM JIT | Dyn / EMLX | Mean Err | Max Err |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| N=64 | 0.444 ms | 0.321 ms | 0.259 ms | 1.39x | 1.9e-8 | 4.8e-7 |
+| N=257 | 0.587 ms | 0.349 ms | 0.240 ms | 1.68x | 1.7e-8 | 7.2e-7 |
+| N=512 | 0.411 ms | 0.312 ms | 0.318 ms | 1.32x | 1.8e-8 | 9.5e-7 |
+| N=1024 | 0.653 ms | 0.612 ms | 0.623 ms | 1.07x | 1.6e-8 | 7.2e-7 |
+| N=2048 | 1.438 ms | 1.527 ms | 1.536 ms | 0.94x | 1.6e-8 | 9.5e-7 |
+
+## Reproducing
+
+```sh
+elixir benchmarks/vs_emlx.exs
+elixir benchmarks/production_vs_emlx.exs
+elixir benchmarks/dynamic_vs_static_vs_emlx.exs
+```
