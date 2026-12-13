@@ -52,12 +52,15 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end)
 
     needs_cpu_ctx? = needs_cpu_ctx?(graph)
+    v14? = DarkFlameMaster.Toolchain.mojo_v14?()
 
     imports =
       Ops.merge_mojo_imports(
         [
           "from std.ffi import c_int",
           if(needs_cpu_ctx?, do: "from max.gpu.host import DeviceContext"),
+          if(needs_cpu_ctx? and v14?, do: "from std.sys import CompilationTarget"),
+          if(needs_cpu_ctx? and v14?, do: "from std.sys.info import _current_target"),
           if(needs_vectorize?, do: "from std.sys.info import simd_width_of"),
           if(needs_vectorize?, do: "from std.algorithm import vectorize"),
           layout_import,
@@ -69,7 +72,18 @@ defmodule DarkFlameMaster.Codegen.CPU do
         ] ++ custom_imports
       )
 
-    [imports, helper_defs, body_code]
+    cpu_ctx_alias =
+      if needs_cpu_ctx? do
+        if v14? do
+          "comptime _DfmCpuCtx = DeviceContext[CompilationTarget[_mlir_value=_current_target()]()]"
+        else
+          "comptime _DfmCpuCtx = DeviceContext[]"
+        end
+      else
+        ""
+      end
+
+    [imports, cpu_ctx_alias, helper_defs, body_code]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
   end
@@ -276,7 +290,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     cpu_ctx_binding =
       if needs_cpu_ctx?(graph) do
-        "    var _cpu_ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(cpu_ctx_addr))"
+        "    var _cpu_ctx = Pointer[_DfmCpuCtx, MutAnyOrigin](unsafe_from_address=Int(cpu_ctx_addr))"
       else
         "    _ = cpu_ctx_addr"
       end
@@ -1399,7 +1413,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           var _ta_#{st.id} = TileTensor(b_#{st.lhs}, #{SymDim.to_mojo_row_major([m, k])})
           var _tb_#{st.id} = TileTensor(b_#{st.rhs}, #{SymDim.to_mojo_row_major([k, n])})
           var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-          matmul[target="cpu"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])
+          #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])", else: "matmul[target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])"}
       """
       |> String.trim_trailing()
       |> guard_cpu_block([m, k, n])
@@ -1422,7 +1436,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           var _ta_#{st.id} = TileTensor(b_#{dot.lhs}, #{SymDim.to_mojo_row_major([m, k])})
           var _tb_#{st.id} = TileTensor(b_#{dot.rhs}, #{SymDim.to_mojo_row_major([k, n])})
           var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-          matmul[target="cpu", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])
+          #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _ep_#{st.id}, _cpu_ctx[])", else: "matmul[target=\"cpu\", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])"}
       """
       |> String.trim_trailing()
       |> guard_cpu_block([m, k, n])
@@ -1444,7 +1458,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           var _ta_#{st.id} = TileTensor(b_#{st.lhs}, #{SymDim.to_mojo_row_major([batch_total, m, k])})
           var _tb_#{st.id} = TileTensor(b_#{st.rhs}, #{SymDim.to_mojo_row_major([batch_total, k, n])})
           var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([batch_total, m, n])})
-          batched_matmul[target="cpu"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])
+          #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])", else: "batched_matmul[target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"}
       """
       |> String.trim_trailing()
       |> guard_cpu_block([batch_total, m, k, n])

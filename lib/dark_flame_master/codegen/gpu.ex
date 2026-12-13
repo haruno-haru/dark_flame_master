@@ -502,7 +502,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     struct _DfmGpuState(Movable):
         var _dummy: Int64
 
-        def __init__(out self, ctx: DeviceContext) raises:
+        def __init__(out self, ctx: DeviceContext[]) raises:
             _ = ctx
             self._dummy = 0
     """
@@ -633,7 +633,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     @export("dfm_gpu_init")
     def dfm_gpu_init(ctx_addr: UInt64) abi("C") -> UInt64:
         try:
-            var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
             var p = alloc(Layout[_DfmGpuState](count=1)).unsafe_leak()
             p.unsafe_write(_DfmGpuState(ctx[]))
             return UInt64(Int(p))
@@ -652,7 +652,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         do_sync: c_int,
     ) abi("C") -> c_int:
         try:
-            var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
             var st = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
     #{exec_body}
             return 0
@@ -3838,7 +3838,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
               var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
               var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-              matmul[target="gpu"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])
+              #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])", else: "matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"}
       """
       |> String.trim_trailing()
       |> guard_launch([m, k, n])
@@ -3851,31 +3851,154 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {m, k} = dot.lhs_shape
     {_k, n} = dot.rhs_shape
     sc = Types.mojo_scalar(dot.type)
+    v14? = DarkFlameMaster.Toolchain.mojo_v14?()
 
     ptr_fn = fn id -> "_ep#{st.id}_p_#{id}" end
     {captured_ids, ep_fn_code} = Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "        ")
 
-    ptr_binds =
-      Enum.map_join(captured_ids, "\n", fn id ->
-        "        var #{ptr_fn.(id)} = d_#{id}.unsafe_ptr()"
+    # On macOS Metal with Mojo >= 1.4, runtime host_args closures do not bind captured
+    # external MTLBuffer pointers as resident resources. Pure/constant epilogues still fuse
+    # directly into matmul, while external-buffer epilogues run in-place right after matmul.
+    if v14? and :os.type() == {:unix, :darwin} and captured_ids != [] do
+      {_, mm_launch} = emit_linalg_gemm_2d(%{dot | id: st.id, out_node: st.out_node})
+      {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
+      {ep_kernel, mm_launch <> "\n" <> ep_launch}
+    else
+      ptr_binds =
+        Enum.map_join(captured_ids, "\n", fn id ->
+          "        var #{ptr_fn.(id)} = d_#{id}.unsafe_ptr()"
+        end)
+
+      mm_call =
+        if v14? do
+          "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _ep_#{st.id}, ctx[])"
+        else
+          "matmul[target=\"gpu\", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+        end
+
+      call_block =
+        """
+                var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
+                var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+                #{mm_call}
+        """
+        |> String.trim_trailing()
+
+      launch =
+        [ptr_binds, ep_fn_code, call_block]
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.join("\n")
+        |> guard_launch([m, k, n])
+
+      {"", launch}
+    end
+  end
+
+  defp emit_inplace_epilogue_kernel(st, all_nodes) do
+    dot_out = st.dot.out_node
+    ep = st.epilogue
+    kname = "_gpu_stage_#{st.id}_ep"
+    ext_inputs = Enum.reject(ep.inputs, &(&1 == dot_out))
+
+    base_params =
+      Enum.map(ext_inputs, fn id ->
+        sc = Types.mojo_scalar(Map.fetch!(all_nodes, id).type)
+        "    b_#{id}: Pointer[#{sc}, MutAnyOrigin],"
+      end) ++
+        ["    b_#{st.out_node}: Pointer[#{Types.mojo_scalar(st.type)}, MutAnyOrigin],"]
+
+    scope_ids = MapSet.new(ep.nodes, & &1.id)
+    buf_fn = fn id -> if id == dot_out, do: "b_#{st.out_node}", else: "b_#{id}" end
+    ref_fn = fn id -> "v_#{id}" end
+
+    direct_ext =
+      ep.nodes
+      |> Enum.flat_map(fn node ->
+        if node.op == :broadcast, do: [], else: node.args
+      end)
+      |> Enum.filter(&(not MapSet.member?(scope_ids, &1)))
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    vec4? =
+      ep.simd? and SymDim.divisible_by?(ep.size, @vec_width) and
+        (not SymDim.static_int?(ep.size) or SymDim.static_gte?(ep.size, @vec_width))
+
+    {w_str, step_expr, grid, ext_loads, store_stmt} =
+      if vec4? do
+        w = Integer.to_string(@vec_width)
+        {:ok, n_vecs} = SymDim.div_exact(ep.size, @vec_width)
+
+        loads =
+          Enum.map(direct_ext, fn eid ->
+            node = Map.fetch!(all_nodes, eid)
+            p = buf_fn.(eid)
+
+            expr =
+              if SymDim.static_eq?(Types.shape_size(node.shape), 1) do
+                "SIMD[#{Types.mojo_dtype(node.type)}, #{w}](#{p}[unsafe_offset=0])"
+              else
+                "#{p}.unsafe_load[width=#{w}](idx)"
+              end
+
+            "        var v_#{eid} = #{expr}"
+          end)
+
+        {w, " * #{@vec_width}", SymDim.to_mojo_int(SymDim.ceil_div(n_vecs, @block_1d)), loads,
+         "        b_#{st.out_node}.unsafe_store[width=#{w}](idx, v_#{st.out_node})"}
+      else
+        loads =
+          Enum.map(direct_ext, fn eid ->
+            node = Map.fetch!(all_nodes, eid)
+            p = buf_fn.(eid)
+
+            expr =
+              if SymDim.static_eq?(Types.shape_size(node.shape), 1) do
+                "#{p}[unsafe_offset=0]"
+              else
+                "#{p}[unsafe_offset=idx]"
+              end
+
+            "        var v_#{eid} = #{expr}"
+          end)
+
+        {nil, "", SymDim.to_mojo_int(SymDim.ceil_div(ep.size, @block_1d)), loads,
+         "        b_#{st.out_node}[unsafe_offset=idx] = v_#{st.out_node}"}
+      end
+
+    node_stmts =
+      Enum.map(ep.nodes, fn node ->
+        expr = Ops.emit_node_expr(node, all_nodes, w_str, "idx", ref_fn, buf_fn)
+        "        var v_#{node.id} = #{expr}"
       end)
 
-    call_block =
+    body =
       """
-              var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-              var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
-              var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-              matmul[target="gpu", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])
+          var idx = Int(block_idx.x * block_dim.x + thread_idx.x)#{step_expr}
+          if idx < #{SymDim.to_mojo_int(ep.size)}:
+      #{Enum.join(ext_loads ++ node_stmts, "\n")}
+      #{store_stmt}
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(base_params, Enum.map(ext_inputs ++ [st.out_node], &"d_#{&1}"), body)
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
       """
       |> String.trim_trailing()
 
     launch =
-      [ptr_binds, ep_fn_code, call_block]
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n")
-      |> guard_launch([m, k, n])
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([ep.size])
 
-    {"", launch}
+    {kernel, launch}
   end
 
   defp emit_linalg_batched_gemm(st) do
@@ -3908,7 +4031,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       #{indent}    var _va_#{st.id} = Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes})
       #{indent}    var _vb_#{st.id} = Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes})
       #{indent}    var _vc_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)
-      #{indent}    matmul[target="gpu"](TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major([k, n])}), ctx[])
+      #{indent}    #{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "matmul(TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major([k, n])}), ctx[])", else: "matmul[target=\"gpu\"](TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major([k, n])}), ctx[])"}
       """
       |> String.trim_trailing()
     end
@@ -3918,7 +4041,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       #{indent}var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, m, k])})
       #{indent}var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, k, n])})
       #{indent}var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([batch_total, m, n])})
-      #{indent}batched_matmul[target="gpu"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])
+      #{indent}#{if DarkFlameMaster.Toolchain.mojo_v14?(), do: "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])", else: "batched_matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])"}
       """
       |> String.trim_trailing()
     end

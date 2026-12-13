@@ -306,8 +306,16 @@ defmodule DarkFlameMasterTest do
           target: :gpu
         )
 
-      assert gpu_mojo =~ "elementwise_compute_lambda_fn=_ep_"
-      assert gpu_mojo =~ "@__copy_capture("
+      if DarkFlameMaster.Toolchain.mojo_v14?() do
+        if :os.type() == {:unix, :darwin} do
+          assert gpu_mojo =~ "def _gpu_stage_0_ep("
+        else
+          assert gpu_mojo =~ "_ep_0, ctx[]"
+        end
+      else
+        assert gpu_mojo =~ "elementwise_compute_lambda_fn=_ep_"
+        assert gpu_mojo =~ "@__copy_capture("
+      end
 
       # Default CPU target keeps matmul unfused so MAX hits vendor BLAS/AMX, while explicit opt-in fuses.
       cpu_default_graph =
@@ -324,8 +332,41 @@ defmodule DarkFlameMasterTest do
           fuse_matmul_epilogue: true
         )
 
-      assert cpu_fused_mojo =~ "elementwise_compute_lambda_fn=_ep_"
-      assert cpu_fused_mojo =~ "@__copy_capture("
+      if DarkFlameMaster.Toolchain.mojo_v14?() do
+        assert cpu_fused_mojo =~ "_ep_0, _cpu_ctx[]"
+        assert cpu_fused_mojo =~ ") {imm} -> SIMD[_dtype, width]:"
+      else
+        assert cpu_fused_mojo =~ "elementwise_compute_lambda_fn=_ep_"
+        assert cpu_fused_mojo =~ "@__copy_capture("
+      end
+    end
+
+    test "resolves fallback Apple Silicon accelerator target when host exceeds Mojo table" do
+      supported = """
+      Apple Silicon GPU:
+        apple-m1         - Apple M1
+        apple-m1-metal4  - Apple M1 (Metal 4.0 / macOS 26+)
+        apple-m5         - Apple M5
+        apple-m5-metal4  - Apple M5 (Metal 4.0 / macOS 26+)
+      """
+
+      assert DarkFlameMaster.Toolchain.resolve_apple_silicon_fallback(
+               "Apple M5",
+               supported,
+               26
+             ) == nil
+
+      assert DarkFlameMaster.Toolchain.resolve_apple_silicon_fallback(
+               "Apple M9",
+               supported,
+               27
+             ) == "apple-m5-metal4"
+
+      assert DarkFlameMaster.Toolchain.resolve_apple_silicon_fallback(
+               "Apple M9",
+               supported,
+               25
+             ) == "apple-m5"
     end
   end
 

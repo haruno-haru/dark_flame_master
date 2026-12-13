@@ -8,147 +8,163 @@ defmodule DarkFlameMaster.GPU do
   alias DarkFlameMaster.{Application, Coordinator, NIF, Toolchain}
   alias DarkFlameMaster.GPU.OutOfMemoryError
 
-  @runtime_source """
-  from std.ffi import c_int
-  from std.memory import alloc, Layout
-  from max.gpu.host import DeviceContext, DeviceBuffer
+  defp runtime_source do
+    v14? = Toolchain.mojo_v14?()
 
-  @export("dfm_cpu_ctx_create")
-  def dfm_cpu_ctx_create() abi("C") -> UInt64:
-      try:
-          var p = alloc(Layout[DeviceContext](count=1)).unsafe_leak()
-          p.unsafe_write(DeviceContext(api="cpu"))
-          return UInt64(Int(p))
-      except:
-          return UInt64(0)
+    cpu_ctx_imports =
+      if v14? do
+        """
+        from std.sys import CompilationTarget
+        from std.sys.info import _current_target
+        comptime _DfmCpuCtx = DeviceContext[CompilationTarget[_mlir_value=_current_target()]()]
+        """
+      else
+        "comptime _DfmCpuCtx = DeviceContext[]"
+      end
 
-  @export("dfm_cpu_ctx_destroy")
-  def dfm_cpu_ctx_destroy(ctx_addr: UInt64) abi("C") -> c_int:
-      if ctx_addr == 0:
-          return 0
-      var p = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-      p.unsafe_deinit_pointee()
-      p.unsafe_free()
-      return 0
+    """
+    from std.ffi import c_int
+    from std.memory import alloc, Layout
+    from max.gpu.host import DeviceContext, DeviceBuffer
+    #{cpu_ctx_imports}
 
-  @export("dfm_gpu_ctx_create")
-  def dfm_gpu_ctx_create() abi("C") -> UInt64:
-      try:
-          var p = alloc(Layout[DeviceContext](count=1)).unsafe_leak()
-          p.unsafe_write(DeviceContext())
-          return UInt64(Int(p))
-      except:
-          return UInt64(0)
+    @export("dfm_cpu_ctx_create")
+    def dfm_cpu_ctx_create() abi("C") -> UInt64:
+        try:
+            var p = alloc(Layout[_DfmCpuCtx](count=1)).unsafe_leak()
+            p.unsafe_write(_DfmCpuCtx(api="cpu"))
+            return UInt64(Int(p))
+        except:
+            return UInt64(0)
 
-  @export("dfm_gpu_ctx_destroy")
-  def dfm_gpu_ctx_destroy(ctx_addr: UInt64) abi("C") -> c_int:
-      if ctx_addr == 0:
-          return 0
-      var p = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-      p.unsafe_deinit_pointee()
-      p.unsafe_free()
-      return 0
+    @export("dfm_cpu_ctx_destroy")
+    def dfm_cpu_ctx_destroy(ctx_addr: UInt64) abi("C") -> c_int:
+        if ctx_addr == 0:
+            return 0
+        var p = Pointer[_DfmCpuCtx, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+        p.unsafe_deinit_pointee()
+        p.unsafe_free()
+        return 0
 
-  @export("dfm_gpu_ctx_sync")
-  def dfm_gpu_ctx_sync(ctx_addr: UInt64) abi("C") -> c_int:
-      try:
-          var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-          ctx[].synchronize()
-          return 0
-      except:
-          return -1
+    @export("dfm_gpu_ctx_create")
+    def dfm_gpu_ctx_create() abi("C") -> UInt64:
+        try:
+            var p = alloc(Layout[DeviceContext[]](count=1)).unsafe_leak()
+            p.unsafe_write(DeviceContext())
+            return UInt64(Int(p))
+        except:
+            return UInt64(0)
 
-  @export("dfm_gpu_mem_info")
-  def dfm_gpu_mem_info(
-      ctx_addr: UInt64,
-      out_free: Pointer[Int64, MutAnyOrigin],
-      out_total: Pointer[Int64, MutAnyOrigin],
-  ) abi("C") -> c_int:
-      try:
-          var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-          var info = ctx[].get_memory_info()
-          out_free[unsafe_offset=0] = Int64(info[0])
-          out_total[unsafe_offset=0] = Int64(info[1])
-          return 0
-      except:
-          return -1
+    @export("dfm_gpu_ctx_destroy")
+    def dfm_gpu_ctx_destroy(ctx_addr: UInt64) abi("C") -> c_int:
+        if ctx_addr == 0:
+            return 0
+        var p = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+        p.unsafe_deinit_pointee()
+        p.unsafe_free()
+        return 0
 
-  @export("dfm_gpu_buf_alloc")
-  def dfm_gpu_buf_alloc(ctx_addr: UInt64, nbytes: Int64) abi("C") -> UInt64:
-      try:
-          var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-          var sz = Int(nbytes) if nbytes > 0 else 1
-          var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
-          p.unsafe_write(ctx[].enqueue_create_buffer[DType.uint8](sz))
-          return UInt64(Int(p))
-      except:
-          return UInt64(0)
+    @export("dfm_gpu_ctx_sync")
+    def dfm_gpu_ctx_sync(ctx_addr: UInt64) abi("C") -> c_int:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            ctx[].synchronize()
+            return 0
+        except:
+            return -1
 
-  @export("dfm_gpu_buf_wrap_host")
-  def dfm_gpu_buf_wrap_host(ctx_addr: UInt64, host_addr: UInt64, nbytes: Int64) abi("C") -> UInt64:
-      try:
-          var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-          var hptr = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
-          var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
-          p.unsafe_write(ctx[].wrap_host_memory[DType.uint8](hptr, Int(nbytes)))
-          return UInt64(Int(p))
-      except:
-          return UInt64(0)
+    @export("dfm_gpu_mem_info")
+    def dfm_gpu_mem_info(
+        ctx_addr: UInt64,
+        out_free: Pointer[Int64, MutAnyOrigin],
+        out_total: Pointer[Int64, MutAnyOrigin],
+    ) abi("C") -> c_int:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var info = ctx[].get_memory_info()
+            out_free[unsafe_offset=0] = Int64(info[0])
+            out_total[unsafe_offset=0] = Int64(info[1])
+            return 0
+        except:
+            return -1
 
-  @export("dfm_gpu_buf_from_host")
-  def dfm_gpu_buf_from_host(ctx_addr: UInt64, host_addr: UInt64, nbytes: Int64) abi("C") -> UInt64:
-      try:
-          var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-          var sz = Int(nbytes) if nbytes > 0 else 1
-          var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
-          p.unsafe_write(ctx[].enqueue_create_buffer[DType.uint8](sz))
-          if nbytes > 0:
-              var src = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
-              var view = DeviceBuffer[DType.uint8](ctx[], p[].unsafe_ptr(), Int(nbytes), owning=False)
-              view.enqueue_copy_from(src)
-              ctx[].synchronize()
-          return UInt64(Int(p))
-      except:
-          return UInt64(0)
+    @export("dfm_gpu_buf_alloc")
+    def dfm_gpu_buf_alloc(ctx_addr: UInt64, nbytes: Int64) abi("C") -> UInt64:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var sz = Int(nbytes) if nbytes > 0 else 1
+            var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
+            p.unsafe_write(ctx[].enqueue_create_buffer[DType.uint8](sz))
+            return UInt64(Int(p))
+        except:
+            return UInt64(0)
 
-  @export("dfm_gpu_buf_upload")
-  def dfm_gpu_buf_upload(ctx_addr: UInt64, buf_addr: UInt64, host_addr: UInt64, nbytes: Int64, do_sync: c_int) abi("C") -> c_int:
-      try:
-          var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-          var buf = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
-          if nbytes > 0:
-              var src = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
-              var view = DeviceBuffer[DType.uint8](ctx[], buf[].unsafe_ptr(), Int(nbytes), owning=False)
-              view.enqueue_copy_from(src)
-              if do_sync != 0:
-                  ctx[].synchronize()
-          return 0
-      except:
-          return -1
+    @export("dfm_gpu_buf_wrap_host")
+    def dfm_gpu_buf_wrap_host(ctx_addr: UInt64, host_addr: UInt64, nbytes: Int64) abi("C") -> UInt64:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var hptr = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
+            var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
+            p.unsafe_write(ctx[].wrap_host_memory[DType.uint8](hptr, Int(nbytes)))
+            return UInt64(Int(p))
+        except:
+            return UInt64(0)
 
-  @export("dfm_gpu_buf_to_host")
-  def dfm_gpu_buf_to_host(ctx_addr: UInt64, buf_addr: UInt64, host_addr: UInt64, nbytes: Int64) abi("C") -> c_int:
-      try:
-          var ctx = Pointer[DeviceContext, MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-          var buf = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
-          if nbytes > 0:
-              var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
-              var view = DeviceBuffer[DType.uint8](ctx[], buf[].unsafe_ptr(), Int(nbytes), owning=False)
-              view.enqueue_copy_to(dst)
-              ctx[].synchronize()
-          return 0
-      except:
-          return -1
+    @export("dfm_gpu_buf_from_host")
+    def dfm_gpu_buf_from_host(ctx_addr: UInt64, host_addr: UInt64, nbytes: Int64) abi("C") -> UInt64:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var sz = Int(nbytes) if nbytes > 0 else 1
+            var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
+            p.unsafe_write(ctx[].enqueue_create_buffer[DType.uint8](sz))
+            if nbytes > 0:
+                var src = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
+                var view = DeviceBuffer[DType.uint8](ctx[], p[].unsafe_ptr(), Int(nbytes), owning=False)
+                view.enqueue_copy_from(src)
+                ctx[].synchronize()
+            return UInt64(Int(p))
+        except:
+            return UInt64(0)
 
-  @export("dfm_gpu_buf_destroy")
-  def dfm_gpu_buf_destroy(buf_addr: UInt64) abi("C") -> c_int:
-      if buf_addr == 0:
-          return 0
-      var p = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
-      p.unsafe_deinit_pointee()
-      p.unsafe_free()
-      return 0
-  """
+    @export("dfm_gpu_buf_upload")
+    def dfm_gpu_buf_upload(ctx_addr: UInt64, buf_addr: UInt64, host_addr: UInt64, nbytes: Int64, do_sync: c_int) abi("C") -> c_int:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var buf = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
+            if nbytes > 0:
+                var src = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
+                var view = DeviceBuffer[DType.uint8](ctx[], buf[].unsafe_ptr(), Int(nbytes), owning=False)
+                view.enqueue_copy_from(src)
+                if do_sync != 0:
+                    ctx[].synchronize()
+            return 0
+        except:
+            return -1
+
+    @export("dfm_gpu_buf_to_host")
+    def dfm_gpu_buf_to_host(ctx_addr: UInt64, buf_addr: UInt64, host_addr: UInt64, nbytes: Int64) abi("C") -> c_int:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var buf = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
+            if nbytes > 0:
+                var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
+                var view = DeviceBuffer[DType.uint8](ctx[], buf[].unsafe_ptr(), Int(nbytes), owning=False)
+                view.enqueue_copy_to(dst)
+                ctx[].synchronize()
+            return 0
+        except:
+            return -1
+
+    @export("dfm_gpu_buf_destroy")
+    def dfm_gpu_buf_destroy(buf_addr: UInt64) abi("C") -> c_int:
+        if buf_addr == 0:
+            return 0
+        var p = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
+        p.unsafe_deinit_pointee()
+        p.unsafe_free()
+        return 0
+    """
+  end
 
   ## Persistent CPU & GPU Contexts
 
@@ -468,7 +484,7 @@ defmodule DarkFlameMaster.GPU do
   ## Internal Helpers
 
   defp compile_runtime_lib(opts) do
-    Toolchain.compile_shared_lib(@runtime_source, Keyword.put(opts, :target, :gpu))
+    Toolchain.compile_shared_lib(runtime_source(), Keyword.put(opts, :target, :gpu))
   end
 
   defp with_oom_recovery(ctx, op_fun) do

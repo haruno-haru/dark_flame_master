@@ -555,14 +555,24 @@ defmodule DarkFlameMaster.Codegen.Ops do
       end
 
     fn_lines =
-      [
-        "#{indent}@__parameter",
-        "#{indent}@inline(.always)",
-        capture_decorator,
-        "#{indent}def _ep_#{st.id}[_dtype: DType, width: SIMDLength, *, alignment: Int = 1](",
-        "#{body_indent}idx: Coord, val: SIMD[_dtype, width]",
-        "#{indent}) capturing -> SIMD[_dtype, width]:"
-      ]
+      if DarkFlameMaster.Toolchain.mojo_v14?() do
+        [
+          "#{indent}@__allow_legacy_any_origin_fields",
+          "#{indent}@inline(.always)",
+          "#{indent}def _ep_#{st.id}[_dtype: DType, width: SIMDLength, *, alignment: Int = 1](",
+          "#{body_indent}idx: Coord, val: SIMD[_dtype, width]",
+          "#{indent}) {imm} -> SIMD[_dtype, width]:"
+        ]
+      else
+        [
+          "#{indent}@__parameter",
+          "#{indent}@inline(.always)",
+          capture_decorator,
+          "#{indent}def _ep_#{st.id}[_dtype: DType, width: SIMDLength, *, alignment: Int = 1](",
+          "#{body_indent}idx: Coord, val: SIMD[_dtype, width]",
+          "#{indent}) capturing -> SIMD[_dtype, width]:"
+        ]
+      end
       |> Enum.reject(&is_nil/1)
 
     return_line = "#{body_indent}return (v_#{ep.out_node}).cast[_dtype]()"

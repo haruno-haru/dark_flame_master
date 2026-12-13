@@ -64,6 +64,43 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   @doc """
+  Returns the `{major, minor}` version tuple parsed from `mojo_version/0`, defaulting to `{1, 2}`.
+  """
+  @spec mojo_semver() :: {non_neg_integer(), non_neg_integer()}
+  def mojo_semver do
+    key = {__MODULE__, :mojo_semver}
+
+    case :persistent_term.get(key, nil) do
+      {maj, min} ->
+        {maj, min}
+
+      nil ->
+        parsed =
+          case mojo_version() do
+            {:ok, ver} ->
+              case Regex.run(~r/\b(\d+)\.(\d+)/, ver) do
+                [_, maj, min] -> {String.to_integer(maj), String.to_integer(min)}
+                _ -> {1, 2}
+              end
+
+            _ ->
+              {1, 2}
+          end
+
+        :persistent_term.put(key, parsed)
+        parsed
+    end
+  end
+
+  @doc """
+  Returns `true` when the active Mojo toolchain is 1.4 or newer (MAX 27.x APIs).
+  """
+  @spec mojo_v14?() :: boolean()
+  def mojo_v14? do
+    mojo_semver() >= {1, 4}
+  end
+
+  @doc """
   Returns the on-disk cache directory for compiled Mojo shared libraries.
   """
   @spec cache_dir(keyword()) :: String.t()
@@ -94,6 +131,7 @@ defmodule DarkFlameMaster.Toolchain do
 
   Options:
     * `:target` - `:cpu` (default) or `:gpu`
+    * `:target_accelerator` - explicit `--target-accelerator` string passed to `mojo build`
     * `:cache_dir` - override cache directory
     * `:force` - bypass cache and recompile (default `false`)
     * `:portable_rpath` - rewrite rpath to `@loader_path` / `$ORIGIN` and copy Mojo runtime libs (default `false`)
@@ -109,8 +147,16 @@ defmodule DarkFlameMaster.Toolchain do
 
     with {:ok, mojo} <- find_mojo(),
          {:ok, version} <- mojo_version() do
+      accel = target_accelerator(target, mojo, opts)
+
+      hash_input =
+        case accel do
+          nil -> [version, "|", Atom.to_string(target), "|", source]
+          a -> [version, "|", Atom.to_string(target), "|", a, "|", source]
+        end
+
       hash =
-        :crypto.hash(:sha256, [version, "|", Atom.to_string(target), "|", source])
+        :crypto.hash(:sha256, hash_input)
         |> Base.encode16(case: :lower)
         |> binary_part(0, 24)
 
@@ -140,7 +186,8 @@ defmodule DarkFlameMaster.Toolchain do
             File.rename!(tmp_src, src_path)
 
             env = build_env(target)
-            args = ["build", src_path, "--emit", "shared-lib", "-o", tmp_lib]
+            accel_args = if accel, do: ["--target-accelerator", accel], else: []
+            args = ["build", src_path, "--emit", "shared-lib"] ++ accel_args ++ ["-o", tmp_lib]
 
             {output, status} = System.cmd(mojo, args, env: env, stderr_to_stdout: true)
 
@@ -155,9 +202,16 @@ defmodule DarkFlameMaster.Toolchain do
               File.rm(tmp_lib)
 
               hint =
-                if String.contains?(output, "unable to find suitable c compiler"),
-                  do: "\nHint: install gcc or clang so `mojo build --emit shared-lib` can link.",
-                  else: ""
+                cond do
+                  String.contains?(output, "unable to find suitable c compiler") ->
+                    "\nHint: install gcc or clang so `mojo build --emit shared-lib` can link."
+
+                  String.contains?(output, "missing Metal Toolchain") ->
+                    "\nHint: run `xcodebuild -downloadComponent MetalToolchain` to install the Metal compiler."
+
+                  true ->
+                    ""
+                end
 
               {:error, "mojo build failed (status #{status}):\n#{output}#{hint}"}
             end
@@ -165,6 +219,112 @@ defmodule DarkFlameMaster.Toolchain do
         end)
       end
     end
+  end
+
+  @doc """
+  Resolves an explicit or fallback `--target-accelerator` flag for GPU builds.
+
+  Returns `nil` when Mojo's native host accelerator detection should be used directly.
+  On macOS, if the host Apple Silicon generation is newer than the newest generation in
+  `mojo build --print-supported-accelerators`, falls back to the highest supported
+  Apple Silicon accelerator target (preferring `-metal4` on macOS 26+).
+  """
+  @spec target_accelerator(:cpu | :gpu, String.t(), keyword()) :: String.t() | nil
+  def target_accelerator(:cpu, _mojo, _opts), do: nil
+
+  def target_accelerator(:gpu, mojo, opts) do
+    explicit =
+      Keyword.get(opts, :target_accelerator) ||
+        Application.get_env(:dark_flame_master, :target_accelerator) ||
+        System.get_env("DFM_TARGET_ACCELERATOR")
+
+    case explicit do
+      val when is_binary(val) and val != "" ->
+        val
+
+      _ ->
+        case :os.type() do
+          {:unix, :darwin} -> resolve_darwin_fallback_accelerator(mojo)
+          _ -> nil
+        end
+    end
+  end
+
+  @doc false
+  def resolve_apple_silicon_fallback(brand_string, supported_output, macos_major) do
+    with [_, gen_str] <- Regex.run(~r/Apple\s+M(\d+)/i, brand_string),
+         {gen, ""} <- Integer.parse(gen_str) do
+      supported =
+        Regex.scan(~r/\b(apple-m(\d+)(?:-metal4)?)\b/, supported_output)
+        |> Enum.map(fn [_, name, n_str] -> {String.to_integer(n_str), name} end)
+
+      supported_gens = supported |> Enum.map(&elem(&1, 0)) |> MapSet.new()
+
+      cond do
+        MapSet.member?(supported_gens, gen) ->
+          nil
+
+        supported == [] ->
+          nil
+
+        true ->
+          max_gen = supported |> Enum.map(&elem(&1, 0)) |> Enum.max()
+
+          if gen > max_gen do
+            names = supported |> Enum.map(&elem(&1, 1)) |> MapSet.new()
+            metal4 = "apple-m#{max_gen}-metal4"
+            base = "apple-m#{max_gen}"
+
+            cond do
+              macos_major >= 26 and MapSet.member?(names, metal4) -> metal4
+              MapSet.member?(names, base) -> base
+              true -> nil
+            end
+          else
+            nil
+          end
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  defp resolve_darwin_fallback_accelerator(mojo) do
+    key = {__MODULE__, :darwin_fallback_accel, mojo}
+
+    case :persistent_term.get(key, :not_cached) do
+      :not_cached ->
+        result = compute_darwin_fallback_accelerator(mojo)
+        :persistent_term.put(key, result)
+        result
+
+      cached ->
+        cached
+    end
+  end
+
+  defp compute_darwin_fallback_accelerator(mojo) do
+    with {brand, 0} <- System.cmd("sysctl", ["-n", "machdep.cpu.brand_string"]),
+         {supported_out, 0} <-
+           System.cmd(mojo, ["build", "--print-supported-accelerators"], stderr_to_stdout: true) do
+      macos_major =
+        case System.cmd("sw_vers", ["-productVersion"]) do
+          {ver, 0} ->
+            case ver |> String.trim() |> String.split(".") |> hd() |> Integer.parse() do
+              {major, _} -> major
+              _ -> 0
+            end
+
+          _ ->
+            0
+        end
+
+      resolve_apple_silicon_fallback(String.trim(brand), supported_out, macos_major)
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
   end
 
   @doc """
