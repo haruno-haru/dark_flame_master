@@ -1,0 +1,95 @@
+name: precompile
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    env:
+      MIX_ENV: prod
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "25.3"
+          elixir-version: "1.17"
+
+      - name: Install cross-compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            gcc g++ \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+
+      - name: Fetch dependencies
+        run: mix deps.get
+
+      - name: Precompile NIFs (nif-2.16 baseline)
+        run: |
+          export ELIXIR_MAKE_CACHE_DIR="$(pwd)/cache"
+          mkdir -p "${ELIXIR_MAKE_CACHE_DIR}"
+          mix elixir_make.precompile
+          ls -la "${ELIXIR_MAKE_CACHE_DIR}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: precompiled-linux
+          path: |
+            cache/*.tar.gz
+            cache/*.sha256
+
+      - name: Upload release assets
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            cache/*.tar.gz
+            cache/*.sha256
+
+  macos:
+    runs-on: macos-14
+    env:
+      MIX_ENV: prod
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "25.3"
+          elixir-version: "1.17"
+
+      - name: Fetch dependencies
+        run: mix deps.get
+
+      - name: Precompile NIFs (nif-2.16 baseline)
+        run: |
+          export ELIXIR_MAKE_CACHE_DIR="$(pwd)/cache"
+          mkdir -p "${ELIXIR_MAKE_CACHE_DIR}"
+          mix elixir_make.precompile
+          ls -la "${ELIXIR_MAKE_CACHE_DIR}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: precompiled-macos
+          path: |
+            cache/*.tar.gz
+            cache/*.sha256
+
+      - name: Upload release assets
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            cache/*.tar.gz
+            cache/*.sha256

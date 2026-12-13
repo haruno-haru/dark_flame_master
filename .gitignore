@@ -27,6 +27,10 @@ dark_flame_master-*.tar
 /priv/*.dylib
 *.o
 
+# Precompiled NIF cache and release checksums.
+/cache/
+/checksum.exs
+
 # OS metadata.
 .DS_Store
 
