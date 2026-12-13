@@ -103,6 +103,17 @@ def scale_add(
 {:ok, [out]} = DarkFlameMaster.run_mojo(kernel, [x], [{{8}, :f32}])
 ```
 
+Compile-time `~MOJO` checks (`c` / `g`) can be scoped or customized in config (overridable via `DFM_CHECK_MOJO=0|cpu|gpu|all`):
+
+```elixir
+config :dark_flame_master,
+  mojo_sigils: [
+    check: [:cpu, :gpu],     # true | :all | [:cpu] | [:gpu] | false
+    on_error: :raise,        # :raise | :warn
+    on_missing_mojo: :raise  # :raise | :warn | :ignore
+  ]
+```
+
 ### Ahead-of-Time Precompilation (`mix dfm.compile`)
 
 Declare `@dfm_aot` targets in any module using `DarkFlameMaster` (or via `config :dark_flame_master, aot: [...]`), then run `mix dfm.compile` to build portable shared libraries, runtime libraries, and `manifest.etf` into `priv/dfm_kernels` for zero-cold-start releases without requiring `mojo` in production:

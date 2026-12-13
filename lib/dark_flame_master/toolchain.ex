@@ -480,82 +480,283 @@ defmodule DarkFlameMaster.Toolchain do
   block using `mojo build -O0 --emit llvm` (no linker, no GPU hardware required, SHA-256 cached).
 
   Modes:
-    * `:standalone` - checks `mojo.code` verbatim (used by `~MOJO\"\"\"...\"\"\"c`)
-    * `:gpu_kernel` - prepends the standard inline GPU kernel prelude imports before checking
-      (used by `~MOJO\"\"\"...\"\"\"g` and `~MOJO\"\"\"...\"\"\"cg`)
+    * `:standalone` (`:cpu` target) - checks `mojo.code` verbatim (used by `~MOJO\"\"\"...\"\"\"c`)
+    * `:gpu_kernel` (`:gpu` target) - prepends the standard inline GPU kernel prelude imports
+      before checking (used by `~MOJO\"\"\"...\"\"\"g` and `~MOJO\"\"\"...\"\"\"cg`)
 
-  Can be bypassed in Mojo-less build environments via `DFM_CHECK_MOJO=0` or
-  `config :dark_flame_master, check_mojo_sigils: false`.
+  Controlled via `config :dark_flame_master, mojo_sigils: [...]`:
+    * `:check` - `true | :all | [:cpu, :gpu]` (default), `[:cpu]`, `[:gpu]`, or `false | []`
+    * `:on_error` - `:raise` (default) or `:warn`
+    * `:on_missing_mojo` - `:raise` (default), `:warn`, or `:ignore`
+    * `:prelude` - extra Mojo import lines (`[String.t()]` or `[cpu: [...], gpu: [...]]`)
+    * `:cache` - whether to cache SHA-256 pass stamps (`true` default, or `false`)
+
+  `DFM_CHECK_MOJO` (`0`/`false`, `cpu`, `gpu`, `all`) overrides `:check`.
   """
-  @spec check_source(Mojo.t(), :standalone | :gpu_kernel, keyword()) :: :ok | {:error, String.t()}
+  @spec check_source(Mojo.t(), :standalone | :gpu_kernel, keyword()) ::
+          :ok | {:warn, String.t()} | {:error, String.t()}
   def check_source(%Mojo{} = mojo, mode, opts \\ [])
       when mode in [:standalone, :gpu_kernel] do
-    if check_mojo_sigils_enabled?() do
-      with {:ok, mojo_bin} <- find_mojo(),
-           {:ok, version} <- mojo_version() do
-        {check_src, start_line} =
-          case mode do
-            :standalone ->
-              {mojo.code, 1}
+    cfg = mojo_sigils_config(opts)
+    target = if mode == :gpu_kernel, do: :gpu, else: :cpu
 
-            :gpu_kernel ->
-              prelude_lines = length(String.split(@gpu_check_prelude, "\n")) - 1
-              {@gpu_check_prelude <> mojo.code, prelude_lines + 1}
+    if target in cfg.check do
+      case find_mojo() do
+        {:error, reason} ->
+          handle_missing_mojo(reason, cfg.on_missing_mojo)
+
+        {:ok, mojo_bin} ->
+          case mojo_version() do
+            {:error, reason} ->
+              handle_check_failure(reason, cfg.on_error)
+
+            {:ok, version} ->
+              run_frontend_check(mojo, mojo_bin, version, mode, target, cfg, opts)
           end
-
-        checks_dir = Path.join(cache_dir(opts), "checks")
-        File.mkdir_p!(checks_dir)
-
-        hash =
-          :crypto.hash(:sha256, [version, "|", Atom.to_string(mode), "|", check_src])
-          |> Base.encode16(case: :lower)
-          |> binary_part(0, 24)
-
-        stamp_path = Path.join(checks_dir, "ok_#{hash}")
-
-        if File.regular?(stamp_path) do
-          :ok
-        else
-          uid = :erlang.unique_integer([:positive])
-          tmp_src = Path.join(checks_dir, "chk_#{hash}_#{uid}.mojo")
-          tmp_ll = Path.join(checks_dir, "chk_#{hash}_#{uid}.ll")
-
-          try do
-            File.write!(tmp_src, check_src)
-
-            {output, status} =
-              System.cmd(mojo_bin, ["build", "-O0", "--emit", "llvm", tmp_src, "-o", tmp_ll],
-                stderr_to_stdout: true
-              )
-
-            if status == 0 do
-              tmp_stamp = Path.join(checks_dir, ".ok_#{hash}_#{uid}.tmp")
-              File.write!(tmp_stamp, "")
-              File.rename!(tmp_stamp, stamp_path)
-              :ok
-            else
-              mapped = Mojo.map_error_lines(output, check_src, tmp_src, [{mojo, start_line}])
-              {:error, mapped}
-            end
-          after
-            File.rm(tmp_src)
-            File.rm(tmp_ll)
-          end
-        end
       end
     else
       :ok
     end
   end
 
-  defp check_mojo_sigils_enabled? do
-    case System.get_env("DFM_CHECK_MOJO") do
-      v when v in ["0", "false", "FALSE", "no", "NO"] ->
-        false
+  @mojo_sigils_keys [:check, :on_error, :on_missing_mojo, :prelude, :cache]
 
-      _ ->
-        Application.get_env(:dark_flame_master, :check_mojo_sigils, true) != false
+  @doc """
+  Returns the normalized `:mojo_sigils` compile-time checking configuration.
+  """
+  @spec mojo_sigils_config(keyword()) :: %{
+          check: [:cpu | :gpu],
+          on_error: :raise | :warn,
+          on_missing_mojo: :raise | :warn | :ignore,
+          prelude: %{cpu: [String.t()], gpu: [String.t()]},
+          cache: boolean()
+        }
+  def mojo_sigils_config(opts \\ []) do
+    app_cfg = Application.get_env(:dark_flame_master, :mojo_sigils, [])
+    opt_cfg = Keyword.get(opts, :mojo_sigils, [])
+
+    unless Keyword.keyword?(app_cfg) do
+      raise ArgumentError,
+            "invalid :dark_flame_master, :mojo_sigils config #{inspect(app_cfg)}; expected a keyword list"
     end
+
+    unless Keyword.keyword?(opt_cfg) do
+      raise ArgumentError,
+            "invalid :mojo_sigils option #{inspect(opt_cfg)}; expected a keyword list"
+    end
+
+    merged = Keyword.merge(app_cfg, opt_cfg)
+
+    case Keyword.keys(merged) -- @mojo_sigils_keys do
+      [] ->
+        :ok
+
+      unknown ->
+        raise ArgumentError,
+              "unknown :mojo_sigils option(s): #{inspect(Enum.uniq(unknown))}; " <>
+                "supported keys are #{inspect(@mojo_sigils_keys)}"
+    end
+
+    check_opt =
+      case env_check_override() do
+        :unset -> Keyword.get(merged, :check, [:cpu, :gpu])
+        override -> override
+      end
+
+    %{
+      check: normalize_check_targets(check_opt),
+      on_error: normalize_on_error(Keyword.get(merged, :on_error, :raise)),
+      on_missing_mojo: normalize_on_missing_mojo(Keyword.get(merged, :on_missing_mojo, :raise)),
+      prelude: normalize_prelude(Keyword.get(merged, :prelude, [])),
+      cache: normalize_cache(Keyword.get(merged, :cache, true))
+    }
+  end
+
+  defp run_frontend_check(mojo, mojo_bin, version, mode, target, cfg, opts) do
+    base_prelude = if mode == :gpu_kernel, do: @gpu_check_prelude, else: ""
+    extra_lines = Map.fetch!(cfg.prelude, target)
+
+    extra_prelude =
+      case extra_lines do
+        [] -> ""
+        lines -> Enum.join(lines, "\n") <> "\n"
+      end
+
+    full_prelude = base_prelude <> extra_prelude
+
+    prelude_line_count =
+      if full_prelude == "", do: 0, else: length(String.split(full_prelude, "\n")) - 1
+
+    check_src = full_prelude <> mojo.code
+    start_line = prelude_line_count + 1
+
+    checks_dir = Path.join(cache_dir(opts), "checks")
+    File.mkdir_p!(checks_dir)
+
+    hash =
+      :crypto.hash(:sha256, [version, "|", Atom.to_string(mode), "|", check_src])
+      |> Base.encode16(case: :lower)
+      |> binary_part(0, 24)
+
+    stamp_path = Path.join(checks_dir, "ok_#{hash}")
+
+    if cfg.cache and File.regular?(stamp_path) do
+      :ok
+    else
+      uid = :erlang.unique_integer([:positive])
+      tmp_src = Path.join(checks_dir, "chk_#{hash}_#{uid}.mojo")
+      tmp_ll = Path.join(checks_dir, "chk_#{hash}_#{uid}.ll")
+
+      try do
+        File.write!(tmp_src, check_src)
+
+        {output, status} =
+          System.cmd(mojo_bin, ["build", "-O0", "--emit", "llvm", tmp_src, "-o", tmp_ll],
+            stderr_to_stdout: true
+          )
+
+        if status == 0 do
+          if cfg.cache do
+            tmp_stamp = Path.join(checks_dir, ".ok_#{hash}_#{uid}.tmp")
+            File.write!(tmp_stamp, "")
+            File.rename!(tmp_stamp, stamp_path)
+          end
+
+          :ok
+        else
+          mapped = Mojo.map_error_lines(output, check_src, tmp_src, [{mojo, start_line}])
+          handle_check_failure(mapped, cfg.on_error)
+        end
+      after
+        File.rm(tmp_src)
+        File.rm(tmp_ll)
+      end
+    end
+  end
+
+  defp handle_check_failure(reason, :warn), do: {:warn, reason}
+  defp handle_check_failure(reason, :raise), do: {:error, reason}
+
+  defp handle_missing_mojo(_reason, :ignore), do: :ok
+  defp handle_missing_mojo(reason, :warn), do: {:warn, reason}
+  defp handle_missing_mojo(reason, :raise), do: {:error, reason}
+
+  defp env_check_override do
+    case System.get_env("DFM_CHECK_MOJO") do
+      nil ->
+        :unset
+
+      "" ->
+        :unset
+
+      val ->
+        case String.downcase(String.trim(val)) do
+          v when v in ["0", "false", "no", "none"] ->
+            []
+
+          v when v in ["1", "true", "yes", "all"] ->
+            [:cpu, :gpu]
+
+          other ->
+            other
+            |> String.split(",", trim: true)
+            |> Enum.map(&String.trim/1)
+            |> Enum.map(fn
+              "cpu" -> :cpu
+              "gpu" -> :gpu
+              bad -> raise ArgumentError, "invalid DFM_CHECK_MOJO target: #{inspect(bad)}"
+            end)
+            |> Enum.uniq()
+        end
+    end
+  end
+
+  defp normalize_check_targets(val) when val in [true, :all], do: [:cpu, :gpu]
+  defp normalize_check_targets(val) when val in [false, nil, []], do: []
+  defp normalize_check_targets(:cpu), do: [:cpu]
+  defp normalize_check_targets(:gpu), do: [:gpu]
+
+  defp normalize_check_targets(list) when is_list(list) do
+    Enum.each(list, fn
+      t when t in [:cpu, :gpu] ->
+        :ok
+
+      other ->
+        raise ArgumentError,
+              "invalid :mojo_sigils :check target #{inspect(other)}; expected :cpu or :gpu"
+    end)
+
+    Enum.uniq(list)
+  end
+
+  defp normalize_check_targets(other) do
+    raise ArgumentError,
+          "invalid :mojo_sigils :check value #{inspect(other)}; expected true, false, :all, or a list of :cpu/:gpu"
+  end
+
+  defp normalize_on_error(v) when v in [:raise, :warn], do: v
+
+  defp normalize_on_error(other) do
+    raise ArgumentError,
+          "invalid :mojo_sigils :on_error value #{inspect(other)}; expected :raise or :warn"
+  end
+
+  defp normalize_on_missing_mojo(v) when v in [:raise, :warn, :ignore], do: v
+
+  defp normalize_on_missing_mojo(other) do
+    raise ArgumentError,
+          "invalid :mojo_sigils :on_missing_mojo value #{inspect(other)}; expected :raise, :warn, or :ignore"
+  end
+
+  defp normalize_cache(v) when is_boolean(v), do: v
+
+  defp normalize_cache(other) do
+    raise ArgumentError,
+          "invalid :mojo_sigils :cache value #{inspect(other)}; expected a boolean"
+  end
+
+  defp normalize_prelude([]), do: %{cpu: [], gpu: []}
+
+  defp normalize_prelude(str) when is_binary(str) do
+    lines = normalize_prelude_lines(str)
+    %{cpu: lines, gpu: lines}
+  end
+
+  defp normalize_prelude(list) when is_list(list) do
+    if Keyword.keyword?(list) do
+      case Keyword.keys(list) -- [:cpu, :gpu] do
+        [] ->
+          %{
+            cpu: list |> Keyword.get(:cpu, []) |> normalize_prelude_lines(),
+            gpu: list |> Keyword.get(:gpu, []) |> normalize_prelude_lines()
+          }
+
+        unknown ->
+          raise ArgumentError,
+                "invalid :mojo_sigils :prelude key(s) #{inspect(Enum.uniq(unknown))}; expected :cpu and/or :gpu"
+      end
+    else
+      lines = normalize_prelude_lines(list)
+      %{cpu: lines, gpu: lines}
+    end
+  end
+
+  defp normalize_prelude(other) do
+    raise ArgumentError,
+          "invalid :mojo_sigils :prelude value #{inspect(other)}; expected a string, list of strings, or [cpu: [...], gpu: [...]]"
+  end
+
+  defp normalize_prelude_lines(str) when is_binary(str), do: [String.trim_trailing(str)]
+
+  defp normalize_prelude_lines(list) when is_list(list) do
+    Enum.map(list, fn
+      s when is_binary(s) -> String.trim_trailing(s)
+      other -> raise ArgumentError, "invalid :mojo_sigils :prelude entry: #{inspect(other)}"
+    end)
+  end
+
+  defp normalize_prelude_lines(other) do
+    raise ArgumentError, "invalid :mojo_sigils :prelude entry: #{inspect(other)}"
   end
 
   @doc """

@@ -12,22 +12,23 @@ defmodule DarkFlameMaster.Sigil do
     * no modifier (`~MOJO\"\"\"...\"\"\"`) - pure raw source with zero compile-time overhead
     * `c` (`~MOJO\"\"\"...\"\"\"c`) - runs a fast native build-host syntax and static type check
       via `mojo build -O0 --emit llvm` (no linker or GPU hardware required, SHA-256 cached)
-      and raises a `CompileError` pointing at the originating Elixir `file:line` on failure
+      for standalone/CPU Mojo blocks
     * `g` or `cg` (`~MOJO\"\"\"...\"\"\"g`) - same native build-host compile-time check with the
       standard inline `mojo_kernel/2` GPU prelude imports (`block_idx`, `block_dim`,
       `thread_idx`, `barrier`, `AddressSpace`, `stack_allocation`) prepended automatically
 
-  Compile-time checks can be skipped in Mojo-less build environments via `DFM_CHECK_MOJO=0`
-  or `config :dark_flame_master, check_mojo_sigils: false`.
+  ## Configuration
 
-  ## Examples
+      config :dark_flame_master,
+        mojo_sigils: [
+          check: [:cpu, :gpu],       # true | :all | [:cpu] | [:gpu] | false | []
+          on_error: :raise,          # :raise | :warn
+          on_missing_mojo: :raise,   # :raise | :warn | :ignore
+          prelude: [],               # ["from std.math import exp"] or [cpu: [...], gpu: [...]]
+          cache: true                # SHA-256 stamp cache
+        ]
 
-      import DarkFlameMaster.Sigil
-
-      src = ~MOJO\"\"\"
-      def add_one(x: Float32) -> Float32:
-          return x + Float32(1.0)
-      \"\"\"c
+  `DFM_CHECK_MOJO` (`0`, `cpu`, `gpu`, `all`) overrides `:check`.
   """
 
   alias DarkFlameMaster.{Mojo, Toolchain}
@@ -35,7 +36,7 @@ defmodule DarkFlameMaster.Sigil do
   @doc """
   Captures a raw Mojo source block and its originating Elixir file and line number into a
   `%DarkFlameMaster.Mojo{}` struct, optionally running a native compile-time syntax and type
-  check when modified with `c` (standalone) or `g` / `cg` (inline GPU kernel).
+  check when modified with `c` (standalone/CPU) or `g` / `cg` (inline GPU kernel).
   """
   defmacro sigil_MOJO({:<<>>, meta, [code]}, modifiers) when is_binary(code) do
     check_mode = parse_modifiers!(modifiers)
@@ -56,6 +57,14 @@ defmodule DarkFlameMaster.Sigil do
       case Toolchain.check_source(mojo, check_mode) do
         :ok ->
           :ok
+
+        {:warn, reason} ->
+          err_line = extract_error_line(reason, mojo.file, start_line)
+
+          IO.warn(
+            "Mojo compile-time check warning:\n#{reason}",
+            Macro.Env.stacktrace(%{__CALLER__ | line: err_line})
+          )
 
         {:error, reason} ->
           err_line = extract_error_line(reason, mojo.file, start_line)
