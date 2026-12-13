@@ -1722,6 +1722,9 @@ static ERL_NIF_TERM nif_gpu_load_kernel(ErlNifEnv *env, int argc, const ERL_NIF_
     }
 
     pthread_mutex_lock(&c->exec_lock);
+    if (c->pending_async) {
+        gpu_sync_locked(c);
+    }
     uint64_t state_addr = init_fn(c->ctx_addr);
     pthread_mutex_unlock(&c->exec_lock);
 
@@ -2336,7 +2339,7 @@ static ERL_NIF_TERM nif_gpu_invoke_host(ErlNifEnv *env, int argc, const ERL_NIF_
                 gpu_sync_locked(c);
             }
         } else {
-            rc = k->exec_fn(c->ctx_addr, k->state_addr, c->scratch_addr, dev_ins, dev_outs, dims_ptr, num_dims, 0);
+            rc = k->exec_fn(c->ctx_addr, k->state_addr, c->scratch_addr, dev_ins, dev_outs, dims_ptr, num_dims, 1);
             if (rc == 0) {
                 int copied_any = 0;
                 for (unsigned j = 0; j < out_len; j++) {

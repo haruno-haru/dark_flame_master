@@ -115,7 +115,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n\n")
 
-    state_struct = emit_state_struct()
+    precompile_kernels = extract_precompile_kernels(launches_blob, kernels_code)
+    fa_stage_ids = flash_attention_stage_ids(graph)
+    state_struct = emit_state_struct(precompile_kernels, fa_stage_ids)
     lifecycle_fns = emit_lifecycle_entry(graph, launch_stmts, scratch)
 
     [imports, helper_defs, kernels_code, state_struct, lifecycle_fns]
@@ -509,14 +511,68 @@ defmodule DarkFlameMaster.Codegen.GPU do
     not SymDim.static_eq?(st.size, 0) and contiguous_suffix? and SymDim.static_gte?(red_size, 32)
   end
 
-  defp emit_state_struct do
+  defp flash_attention_stage_ids(graph) do
+    Graph.all_stages(graph)
+    |> Enum.flat_map(fn
+      {:flash_attention, st} -> [st.id]
+      _ -> []
+    end)
+    |> Enum.uniq()
+  end
+
+  defp extract_precompile_kernels(launches_blob, kernels_code) do
+    defined_names =
+      Regex.scan(~r/^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\[(]/m, kernels_code)
+      |> MapSet.new(fn [_, name] -> name end)
+
+    Regex.scan(~r/enqueue_function\[([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?)\]\(/, launches_blob)
+    |> Enum.map(fn [_, expr] -> expr end)
+    |> Enum.uniq()
+    |> Enum.filter(fn expr ->
+      base = expr |> String.split("[", parts: 2) |> hd()
+      MapSet.member?(defined_names, base)
+    end)
+  end
+
+  defp emit_state_struct(precompile_kernels, fa_stage_ids) do
+    precompile_lines =
+      case precompile_kernels do
+        [] ->
+          "        _ = ctx"
+
+        kernels ->
+          "        if ctx.api() == \"hip\":\n" <>
+            Enum.map_join(kernels, "\n", fn k ->
+              "            _ = ctx.compile_function[#{k}]()"
+            end)
+      end
+
+    fa_fields =
+      Enum.map_join(fa_stage_ids, "\n", fn id ->
+        "    var _fa_warmed_#{id}: Bool"
+      end)
+
+    fa_inits =
+      Enum.map_join(fa_stage_ids, "\n", fn id ->
+        "        self._fa_warmed_#{id} = False"
+      end)
+
+    fields_block =
+      ["    var _dummy: Int64", fa_fields]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    init_block =
+      [precompile_lines, "        self._dummy = 0", fa_inits]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
     """
     struct _DfmGpuState(Movable):
-        var _dummy: Int64
+    #{fields_block}
 
         def __init__(out self, ctx: DeviceContext[]) raises:
-            _ = ctx
-            self._dummy = 0
+    #{init_block}
     """
     |> String.trim_trailing()
   end
@@ -3434,7 +3490,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
       if apple_fb? do
         "mha_gpu_naive(_faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, _fao_#{st.id}, #{scale_lit}, 1, #{s_e}, #{s_e}, #{h_e}, #{d_e}, 1, ctx[])"
       else
-        "flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])"
+        """
+        if ctx[].api() == "hip":
+                    ctx[].synchronize()
+                    if not st[]._fa_warmed_#{st.id}:
+                        flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])
+                        ctx[].synchronize()
+                        st[]._fa_warmed_#{st.id} = True
+                flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])
+                if ctx[].api() == "hip":
+                    ctx[].synchronize()
+        """
+        |> String.trim_trailing()
       end
 
     launch =
@@ -3548,7 +3615,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
       if apple_fb? do
         "mha_gpu_naive(_faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, _fao_#{st.id}, #{scale_lit}, 1, #{s_e}, #{s_e}, #{h_e}, #{d_e}, 1, ctx[])"
       else
-        "flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])"
+        """
+        if ctx[].api() == "hip":
+                    ctx[].synchronize()
+                    if not st[]._fa_warmed_#{st.id}:
+                        flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])
+                        ctx[].synchronize()
+                        st[]._fa_warmed_#{st.id} = True
+                flash_attention(_fao_#{st.id}, _faq_#{st.id}, _fak_#{st.id}, _fav_#{st.id}, #{mask_ctor}, #{scale_lit}, ctx[])
+                if ctx[].api() == "hip":
+                    ctx[].synchronize()
+        """
+        |> String.trim_trailing()
       end
 
     launch =
@@ -3948,6 +4026,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
                 var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
                 var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+                if ctx[].api() == "hip":
+                    ctx[].synchronize()
                 #{if v14?, do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])", else: "matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"}
         """
         |> String.trim_trailing()
@@ -3993,6 +4073,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
                 var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([k, n])})
                 var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+                if ctx[].api() == "hip":
+                    ctx[].synchronize()
                 #{mm_call}
         """
         |> String.trim_trailing()
@@ -4166,6 +4248,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     loop_block = fn indent ->
       """
+      #{indent}if ctx[].api() == "hip":
+      #{indent}    ctx[].synchronize()
       #{indent}var _ba_#{st.id} = Int(d_#{st.lhs}.unsafe_ptr())
       #{indent}var _bb_#{st.id} = Int(d_#{st.rhs}.unsafe_ptr())
       #{indent}var _bc_#{st.id} = Int(d_#{st.out_node}.unsafe_ptr())
@@ -4180,6 +4264,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     bmm_block = fn indent ->
       """
+      #{indent}if ctx[].api() == "hip":
+      #{indent}    ctx[].synchronize()
       #{indent}var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, m, k])})
       #{indent}var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, k, n])})
       #{indent}var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([batch_total, m, n])})

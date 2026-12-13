@@ -95,6 +95,8 @@ defmodule DarkFlameMaster.GPU do
             var sz = Int(nbytes) if nbytes > 0 else 1
             var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
             p.unsafe_write(ctx[].enqueue_create_buffer[DType.uint8](sz))
+            if ctx[].api() == "hip":
+                ctx[].synchronize()
             return UInt64(Int(p))
         except:
             return UInt64(0)
@@ -420,6 +422,7 @@ defmodule DarkFlameMaster.GPU do
     force? = Keyword.get(opts, :force, false)
 
     with {:ok, ctx} <- context(opts),
+         :ok <- NIF.gpu_sync(ctx),
          {:ok, build} <- Toolchain.compile_shared_lib(source, Keyword.put(opts, :target, :gpu)) do
       cache_key = {:loaded_gpu_kernel, build.path}
 
