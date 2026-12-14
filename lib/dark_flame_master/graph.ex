@@ -4,6 +4,7 @@ defmodule DarkFlameMaster.Graph do
   Mojo 1.2 CPU SIMD and GPU code generation.
   """
 
+  alias DarkFlameMaster.Codegen.Ops
   alias DarkFlameMaster.{CustomKernel, Quantization, SymDim, Types}
   alias Nx.Defn.{Composite, Expr}
 
@@ -258,14 +259,18 @@ defmodule DarkFlameMaster.Graph do
     {stages, temp_buffers} =
       fuse_high_level_patterns(stages, nodes, inputs, temp_buffers, outputs, target)
 
+    {stages, temp_buffers} =
+      fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
+
     {stages, _next_stage_id} = renumber_all_stages(stages, 0)
 
     stage_guards = collect_stage_guards(stages)
 
     parallel_range_eligible? =
       case {target, stages, outputs} do
-        {:cpu, [{:fused_elem, st}], [out]} when out.node_id == st.out_node ->
-          not SymDim.static_eq?(st.size, 0)
+        {:cpu, [{:fused_elem, st}], [out]} ->
+          Map.get(st, :out_nodes, [st.out_node]) == [out.node_id] and
+            not SymDim.static_eq?(st.size, 0)
 
         _ ->
           false
@@ -502,12 +507,42 @@ defmodule DarkFlameMaster.Graph do
   defp lower_node(%Nx.Tensor{data: %Expr{id: eid, op: op, args: [child]}} = t, state)
        when op in [:as_type, :bitcast, :reshape] do
     {cid, state} = lower_expr(child, state)
-    add_node(eid, %{op: op, args: [cid], shape: t.shape, type: t.type}, state)
+    cnode = Map.fetch!(state.nodes, cid)
+
+    cond do
+      op == :reshape and cnode.op == :constant and Types.shape_size(t.shape) == 1 ->
+        add_node(
+          eid,
+          %{op: :constant, value: cnode.value, args: [], shape: t.shape, type: t.type},
+          state
+        )
+
+      op == :as_type and cnode.op == :constant and is_integer(cnode.value) and
+        Types.shape_size(t.shape) == 1 and int_fits_type?(cnode.value, t.type) ->
+        add_node(
+          eid,
+          %{op: :constant, value: cnode.value, args: [], shape: t.shape, type: t.type},
+          state
+        )
+
+      true ->
+        add_node(eid, %{op: op, args: [cid], shape: t.shape, type: t.type}, state)
+    end
   end
 
   defp lower_node(%Nx.Tensor{data: %Expr{id: eid, op: :squeeze, args: [child, axes]}} = t, state) do
     {cid, state} = lower_expr(child, state)
-    add_node(eid, %{op: :squeeze, axes: axes, args: [cid], shape: t.shape, type: t.type}, state)
+    cnode = Map.fetch!(state.nodes, cid)
+
+    if cnode.op == :constant and Types.shape_size(t.shape) == 1 do
+      add_node(
+        eid,
+        %{op: :constant, value: cnode.value, args: [], shape: t.shape, type: t.type},
+        state
+      )
+    else
+      add_node(eid, %{op: :squeeze, axes: axes, args: [cid], shape: t.shape, type: t.type}, state)
+    end
   end
 
   defp lower_node(
@@ -515,7 +550,21 @@ defmodule DarkFlameMaster.Graph do
          state
        ) do
     {cid, state} = lower_expr(child, state)
-    add_node(eid, %{op: :broadcast, axes: axes, args: [cid], shape: t.shape, type: t.type}, state)
+    cnode = Map.fetch!(state.nodes, cid)
+
+    if cnode.op == :constant and Types.shape_size(t.shape) == 1 do
+      add_node(
+        eid,
+        %{op: :constant, value: cnode.value, args: [], shape: t.shape, type: t.type},
+        state
+      )
+    else
+      add_node(
+        eid,
+        %{op: :broadcast, axes: axes, args: [cid], shape: t.shape, type: t.type},
+        state
+      )
+    end
   end
 
   defp lower_node(
@@ -552,7 +601,16 @@ defmodule DarkFlameMaster.Graph do
           {lid, rid, state}
       end
 
-    add_node(eid, %{op: op, args: [lid, rid], shape: t.shape, type: t.type}, state)
+    lnode = Map.fetch!(state.nodes, lid)
+    rnode = Map.fetch!(state.nodes, rid)
+
+    case try_fold_const_int_binop(op, lnode, rnode, t.shape, t.type) do
+      {:ok, val} ->
+        add_node(eid, %{op: :constant, value: val, args: [], shape: t.shape, type: t.type}, state)
+
+      :no ->
+        add_node(eid, %{op: op, args: [lid, rid], shape: t.shape, type: t.type}, state)
+    end
   end
 
   defp lower_node(%Nx.Tensor{data: %Expr{id: eid, op: :select, args: [a, b, c]}} = t, state) do
@@ -901,43 +959,49 @@ defmodule DarkFlameMaster.Graph do
          %Nx.Tensor{data: %Expr{id: eid, op: :slice, args: [child, starts, lengths, strides]}} = t,
          state
        ) do
-    {cid, state} = lower_expr(child, state)
+    case try_fold_const_scalar_slice(child, starts, lengths, strides, t.shape, t.type) do
+      {:ok, val} ->
+        add_node(eid, %{op: :constant, value: val, args: [], shape: t.shape, type: t.type}, state)
 
-    {start_specs, dyn_ids_rev, state} =
-      Enum.reduce(starts, {[], [], state}, fn s, {specs, d_ids, st} ->
-        cond do
-          is_integer(s) ->
-            {[{:static, s} | specs], d_ids, st}
+      :no ->
+        {cid, state} = lower_expr(child, state)
 
-          match?(%Nx.Tensor{data: %Expr{op: :constant, args: [v]}} when is_integer(v), s) ->
-            %Nx.Tensor{data: %Expr{args: [v]}} = s
-            {[{:clamped_static, v} | specs], d_ids, st}
+        {start_specs, dyn_ids_rev, state} =
+          Enum.reduce(starts, {[], [], state}, fn s, {specs, d_ids, st} ->
+            cond do
+              is_integer(s) ->
+                {[{:static, s} | specs], d_ids, st}
 
-          match?(%Nx.Tensor{}, s) ->
-            {sid, st} = lower_expr(s, st)
-            {[{:dynamic, sid} | specs], [sid | d_ids], st}
+              match?(%Nx.Tensor{data: %Expr{op: :constant, args: [v]}} when is_integer(v), s) ->
+                %Nx.Tensor{data: %Expr{args: [v]}} = s
+                {[{:clamped_static, v} | specs], d_ids, st}
 
-          true ->
-            raise ArgumentError, "unsupported slice start index: #{inspect(s)}"
-        end
-      end)
+              match?(%Nx.Tensor{}, s) ->
+                {sid, st} = lower_expr(s, st)
+                {[{:dynamic, sid} | specs], [sid | d_ids], st}
 
-    start_specs = Enum.reverse(start_specs)
-    dyn_ids = dyn_ids_rev |> Enum.reverse() |> Enum.uniq()
+              true ->
+                raise ArgumentError, "unsupported slice start index: #{inspect(s)}"
+            end
+          end)
 
-    add_node(
-      eid,
-      %{
-        op: :slice,
-        starts: start_specs,
-        lengths: lengths,
-        strides: strides,
-        args: [cid | dyn_ids],
-        shape: t.shape,
-        type: t.type
-      },
-      state
-    )
+        start_specs = Enum.reverse(start_specs)
+        dyn_ids = dyn_ids_rev |> Enum.reverse() |> Enum.uniq()
+
+        add_node(
+          eid,
+          %{
+            op: :slice,
+            starts: start_specs,
+            lengths: lengths,
+            strides: strides,
+            args: [cid | dyn_ids],
+            shape: t.shape,
+            type: t.type
+          },
+          state
+        )
+    end
   end
 
   defp lower_node(
@@ -1886,7 +1950,7 @@ defmodule DarkFlameMaster.Graph do
             [cid] = node.args
             child = Map.fetch!(nodes, cid)
 
-            if child.op in [:constant, :sym_constant] or child.shape == node.shape do
+            if child.op in [:constant, :sym_constant] do
               acc
             else
               MapSet.put(acc, cid)
@@ -1982,6 +2046,9 @@ defmodule DarkFlameMaster.Graph do
       else
         {stages, temp_buffers}
       end
+
+    {stages, temp_buffers} =
+      fuse_multi_output_elem_stages(stages, nodes, temp_buffers, sub_outputs)
 
     sub_order_set = MapSet.new(sub.order)
 
@@ -2757,7 +2824,8 @@ defmodule DarkFlameMaster.Graph do
 
             child.op in [:constant, :sym_constant] or
               SymDim.static_eq?(Types.shape_size(child.shape), 1) or
-              Types.shape_size(child.shape) == stage_size
+              (Ops.contiguous_identity_broadcast?(child.shape, node.shape, node.axes) and
+                 Types.shape_size(node.shape) == stage_size)
 
           op when op in [:constant, :sym_constant] ->
             true
@@ -3209,9 +3277,9 @@ defmodule DarkFlameMaster.Graph do
     cond do
       child.op in [:constant, :sym_constant] -> true
       child.id == dot_out -> true
-      MapSet.member?(scope_ids, child.id) -> child.shape == {m, n}
+      MapSet.member?(scope_ids, child.id) -> child.shape == {m, n} and axes == [0, 1]
       SymDim.static_eq?(Types.shape_size(child.shape), 1) -> true
-      child.shape == {m, n} -> true
+      child.shape == {m, n} and axes == [0, 1] -> true
       # 1D column bias {N} broadcast along axis 1, or {1, N} along [0, 1]
       child.shape == {n} and axes == [1] -> true
       child.shape == {1, n} and axes == [0, 1] -> true
@@ -3305,7 +3373,34 @@ defmodule DarkFlameMaster.Graph do
     remaining_temps =
       Enum.reject(temp_buffers, fn tmp -> MapSet.member?(elim3, tmp.node_id) end)
 
-    {renumbered, remaining_temps}
+    existing_temp_ids = MapSet.new(remaining_temps, & &1.node_id)
+    input_ids = MapSet.new(inputs, & &1.node_id)
+
+    promoted_temps =
+      renumbered
+      |> Enum.flat_map(fn
+        {:view_alias, _} -> []
+        stage -> stage_output_ids(stage)
+      end)
+      |> Enum.uniq()
+      |> Enum.reject(fn oid ->
+        MapSet.member?(output_ids, oid) or
+          MapSet.member?(existing_temp_ids, oid) or
+          MapSet.member?(input_ids, oid)
+      end)
+      |> Enum.map(fn oid ->
+        node = Map.fetch!(nodes, oid)
+
+        %{
+          node_id: oid,
+          shape: node.shape,
+          type: node.type,
+          size: Types.shape_size(node.shape),
+          bytes: Types.byte_size(node.shape, node.type)
+        }
+      end)
+
+    {renumbered, remaining_temps ++ promoted_temps}
   end
 
   defp fuse_rms_norm_stages(stages, nodes, output_ids, elim) do
@@ -5130,4 +5225,390 @@ defmodule DarkFlameMaster.Graph do
   end
 
   defp try_absorb_layout_transposes(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _), do: :none
+
+  ## Scalar Constant Folding Helpers
+
+  defp int_fits_type?(val, {:u, bits}) when is_integer(val),
+    do: val >= 0 and val < Bitwise.bsl(1, bits)
+
+  defp int_fits_type?(val, {:s, bits}) when is_integer(val) do
+    half = Bitwise.bsl(1, bits - 1)
+    val >= -half and val < half
+  end
+
+  defp int_fits_type?(_, _), do: false
+
+  defp try_fold_const_int_binop(
+         op,
+         %{op: :constant, value: a},
+         %{op: :constant, value: b},
+         shape,
+         type
+       )
+       when op in [:add, :subtract, :multiply] and is_integer(a) and is_integer(b) do
+    if Types.shape_size(shape) == 1 do
+      res =
+        case op do
+          :add -> a + b
+          :subtract -> a - b
+          :multiply -> a * b
+        end
+
+      if int_fits_type?(res, type), do: {:ok, res}, else: :no
+    else
+      :no
+    end
+  end
+
+  defp try_fold_const_int_binop(_, _, _, _, _), do: :no
+
+  defp try_fold_const_scalar_slice(
+         %Nx.Tensor{data: %Expr{op: :tensor, args: [eager]}},
+         starts,
+         lengths,
+         strides,
+         out_shape,
+         out_type
+       ) do
+    if Types.shape_size(out_shape) == 1 and
+         not Types.complex_type?(out_type) and
+         out_type not in [{:f, 8}, {:f8_e4m3fn, 8}] do
+      eager = Nx.devectorize(eager)
+
+      if Nx.size(eager) <= 65_536 do
+        static_starts =
+          Enum.reduce_while(Enum.with_index(starts), [], fn {s, ax}, acc ->
+            raw =
+              cond do
+                is_integer(s) ->
+                  s
+
+                match?(%Nx.Tensor{data: %Expr{op: :constant, args: [v]}} when is_integer(v), s) ->
+                  %Nx.Tensor{data: %Expr{args: [v]}} = s
+                  v
+
+                true ->
+                  nil
+              end
+
+            if is_integer(raw) do
+              dim = elem(eager.shape, ax)
+              len = Enum.at(lengths, ax)
+              stride = Enum.at(strides, ax)
+              needed = (len - 1) * stride + 1
+              clamped = raw |> max(0) |> min(max(dim - needed, 0))
+              {:cont, [clamped | acc]}
+            else
+              {:halt, :dynamic}
+            end
+          end)
+
+        case static_starts do
+          :dynamic ->
+            :no
+
+          rev ->
+            val =
+              eager
+              |> Nx.slice(Enum.reverse(rev), lengths, strides: strides)
+              |> Nx.reshape({})
+              |> Nx.to_number()
+
+            if is_integer(val) or is_float(val), do: {:ok, val}, else: :no
+        end
+      else
+        :no
+      end
+    else
+      :no
+    end
+  end
+
+  defp try_fold_const_scalar_slice(_, _, _, _, _, _), do: :no
+
+  ## Multi-Output Elementwise Stage Fusion
+
+  @max_fused_elem_buffers 20
+  @max_fused_elem_nodes 250
+
+  defp fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs) do
+    output_ids = MapSet.new(outputs, & &1.node_id)
+    {fused_stages, dropped_temps} = fuse_elem_fixpoint(stages, nodes, output_ids, MapSet.new())
+
+    temp_buffers =
+      Enum.reject(temp_buffers, fn tb -> MapSet.member?(dropped_temps, tb.node_id) end)
+
+    {fused_stages, temp_buffers}
+  end
+
+  defp fuse_elem_fixpoint(stages, nodes, output_ids, dropped) do
+    {next_stages, next_dropped} = do_fuse_elem_stages(stages, nodes, output_ids, dropped)
+
+    if length(next_stages) < length(stages) do
+      fuse_elem_fixpoint(next_stages, nodes, output_ids, next_dropped)
+    else
+      {next_stages, next_dropped}
+    end
+  end
+
+  defp do_fuse_elem_stages([], _nodes, _output_ids, dropped), do: {[], dropped}
+
+  defp do_fuse_elem_stages([{:fused_elem, st1} = head | rest], nodes, output_ids, dropped) do
+    if SymDim.static_eq?(st1.size, 0) do
+      {tail_stages, dropped} = do_fuse_elem_stages(rest, nodes, output_ids, dropped)
+      {[head | tail_stages], dropped}
+    else
+      st1_outs = Map.get(st1, :out_nodes, [st1.out_node])
+      st1_out_set = MapSet.new(st1_outs)
+
+      case find_and_merge_elem_partner(
+             st1,
+             st1_outs,
+             st1_out_set,
+             rest,
+             nodes,
+             output_ids,
+             [],
+             [],
+             st1_out_set
+           ) do
+        {:merged, before_mids, merged_st, after_mids, tail, new_dropped} ->
+          dropped = MapSet.union(dropped, new_dropped)
+
+          {rest_stages, dropped} =
+            do_fuse_elem_stages(
+              [{:fused_elem, merged_st} | after_mids ++ tail],
+              nodes,
+              output_ids,
+              dropped
+            )
+
+          {before_mids ++ rest_stages, dropped}
+
+        :none ->
+          {tail_stages, dropped} = do_fuse_elem_stages(rest, nodes, output_ids, dropped)
+          {[head | tail_stages], dropped}
+      end
+    end
+  end
+
+  defp do_fuse_elem_stages([head | rest], nodes, output_ids, dropped) do
+    {tail_stages, dropped} = do_fuse_elem_stages(rest, nodes, output_ids, dropped)
+    {[head | tail_stages], dropped}
+  end
+
+  defp find_and_merge_elem_partner(
+         _st1,
+         _st1_outs,
+         _st1_out_set,
+         [],
+         _nodes,
+         _output_ids,
+         _before_rev,
+         _after_rev,
+         _blocked_writes
+       ),
+       do: :none
+
+  defp find_and_merge_elem_partner(
+         st1,
+         st1_outs,
+         st1_out_set,
+         [stage | tail],
+         nodes,
+         output_ids,
+         before_rev,
+         after_rev,
+         blocked_writes
+       ) do
+    kind = elem(stage, 0)
+
+    cond do
+      kind in [:cond, :while, :custom_kernel] ->
+        :none
+
+      kind == :fused_elem ->
+        {:fused_elem, st2} = stage
+        after_writes = MapSet.difference(blocked_writes, st1_out_set)
+        st2_in_set = MapSet.new(st2.inputs)
+
+        if MapSet.disjoint?(st2_in_set, after_writes) and
+             elem_stages_mergeable?(st1, st1_out_set, st2) do
+          after_mids = Enum.reverse(after_rev)
+
+          case try_build_merged_elem_stage(
+                 st1,
+                 st1_outs,
+                 st2,
+                 after_mids ++ tail,
+                 nodes,
+                 output_ids
+               ) do
+            {:ok, merged_st, new_dropped} ->
+              {:merged, Enum.reverse(before_rev), merged_st, after_mids, tail, new_dropped}
+
+            :too_large ->
+              advance_elem_scan(
+                st1,
+                st1_outs,
+                st1_out_set,
+                stage,
+                tail,
+                nodes,
+                output_ids,
+                before_rev,
+                after_rev,
+                blocked_writes
+              )
+          end
+        else
+          advance_elem_scan(
+            st1,
+            st1_outs,
+            st1_out_set,
+            stage,
+            tail,
+            nodes,
+            output_ids,
+            before_rev,
+            after_rev,
+            blocked_writes
+          )
+        end
+
+      true ->
+        advance_elem_scan(
+          st1,
+          st1_outs,
+          st1_out_set,
+          stage,
+          tail,
+          nodes,
+          output_ids,
+          before_rev,
+          after_rev,
+          blocked_writes
+        )
+    end
+  end
+
+  defp advance_elem_scan(
+         st1,
+         st1_outs,
+         st1_out_set,
+         stage,
+         tail,
+         nodes,
+         output_ids,
+         before_rev,
+         after_rev,
+         blocked_writes
+       ) do
+    reads = MapSet.new(stage_input_ids(stage))
+
+    if MapSet.disjoint?(reads, blocked_writes) do
+      find_and_merge_elem_partner(
+        st1,
+        st1_outs,
+        st1_out_set,
+        tail,
+        nodes,
+        output_ids,
+        [stage | before_rev],
+        after_rev,
+        blocked_writes
+      )
+    else
+      writes = MapSet.new(stage_output_ids(stage))
+
+      find_and_merge_elem_partner(
+        st1,
+        st1_outs,
+        st1_out_set,
+        tail,
+        nodes,
+        output_ids,
+        before_rev,
+        [stage | after_rev],
+        MapSet.union(blocked_writes, writes)
+      )
+    end
+  end
+
+  defp elem_stages_mergeable?(st1, st1_out_set, st2) do
+    st1.size == st2.size and
+      st1.simd? == st2.simd? and
+      not SymDim.static_eq?(st2.size, 0) and
+      (Enum.any?(st2.inputs, &MapSet.member?(st1_out_set, &1)) or
+         not MapSet.disjoint?(MapSet.new(st1.inputs), MapSet.new(st2.inputs))) and
+      not Enum.any?(st2.nodes, fn
+        %{op: :broadcast, args: [cid]} -> MapSet.member?(st1_out_set, cid)
+        _ -> false
+      end)
+  end
+
+  defp try_build_merged_elem_stage(st1, st1_outs, st2, remaining_stages, nodes, output_ids) do
+    merged_nodes =
+      (st1.nodes ++ st2.nodes)
+      |> Enum.uniq_by(& &1.id)
+      |> Enum.sort_by(& &1.id)
+
+    if length(merged_nodes) > @max_fused_elem_nodes do
+      :too_large
+    else
+      scope_ids = MapSet.new(merged_nodes, & &1.id)
+
+      merged_inputs =
+        MapSet.new(st1.inputs ++ st2.inputs)
+        |> MapSet.difference(scope_ids)
+        |> MapSet.to_list()
+        |> Enum.sort()
+
+      st2_outs = Map.get(st2, :out_nodes, [st2.out_node])
+      all_outs = Enum.uniq(st1_outs ++ st2_outs)
+
+      future_reads =
+        Enum.reduce(remaining_stages, MapSet.new(), fn s, acc ->
+          Enum.reduce(stage_input_ids(s), acc, &MapSet.put(&2, &1))
+        end)
+
+      live_outs =
+        case Enum.filter(all_outs, fn oid ->
+               MapSet.member?(output_ids, oid) or MapSet.member?(future_reads, oid)
+             end) do
+          [] -> [st2.out_node]
+          non_empty -> non_empty
+        end
+
+      if length(merged_inputs) + length(live_outs) > @max_fused_elem_buffers do
+        :too_large
+      else
+        dead_outs = MapSet.difference(MapSet.new(all_outs), MapSet.new(live_outs))
+
+        widest_type =
+          live_outs
+          |> Enum.map(&Map.fetch!(nodes, &1).type)
+          |> Enum.max_by(&Types.byte_width/1)
+
+        merged_st =
+          st1
+          |> Map.put(:out_node, List.last(live_outs))
+          |> Map.put(:out_nodes, live_outs)
+          |> Map.put(:type, widest_type)
+          |> Map.put(:nodes, merged_nodes)
+          |> Map.put(:inputs, merged_inputs)
+
+        {:ok, merged_st, dead_outs}
+      end
+    end
+  end
+
+  defp stage_output_ids({:fused_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
+  defp stage_output_ids({:eigh, st}), do: st.outputs
+  defp stage_output_ids({:svd, st}), do: st.outputs
+  defp stage_output_ids({:quant_quantize, st}), do: st.outputs
+  defp stage_output_ids({:cond, st}), do: st.outputs
+  defp stage_output_ids({:while, st}), do: st.outputs
+  defp stage_output_ids({:custom_kernel, st}), do: st.outputs
+  defp stage_output_ids({_kind, %{out_node: oid}}), do: [oid]
 end

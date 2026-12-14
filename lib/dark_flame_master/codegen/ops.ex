@@ -932,7 +932,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
                 SymDim.static_eq?(Types.shape_size(child.shape), 1) ->
                   "SIMD[#{cdt}, width](#{ptr_fn.(cid)}[unsafe_offset=0])"
 
-                child.shape == {m, n} ->
+                child.shape == {m, n} and node.axes == [0, 1] ->
                   "#{ptr_fn.(cid)}.unsafe_load[width=width](_flat)"
 
                 (child.shape == {n} and node.axes == [1]) or
@@ -1058,12 +1058,16 @@ defmodule DarkFlameMaster.Codegen.Ops do
             val = "#{buf_fn.(cid)}[unsafe_offset=0]"
             if width, do: "SIMD[#{dtype}, #{width}](#{val})", else: val
 
-          child.shape == node.shape ->
+          contiguous_identity_broadcast?(child.shape, node.shape, node.axes) ->
             if width do
               "#{buf_fn.(cid)}.unsafe_load[width=#{width}](#{idx_var})"
             else
               "#{buf_fn.(cid)}[unsafe_offset=#{idx_var}]"
             end
+
+          width != nil ->
+            raise ArgumentError,
+                  "non-contiguous broadcast #{inspect(child.shape)} -> #{inspect(node.shape)} (axes=#{inspect(node.axes)}) cannot be emitted in SIMD mode"
 
           true ->
             src_idx = emit_broadcast_index(idx_var, node.shape, child.shape, node.axes)
@@ -1473,6 +1477,40 @@ defmodule DarkFlameMaster.Codegen.Ops do
         end
 
       "(((#{c_ref.(l)}).ne(#{zl})) #{sym} ((#{c_ref.(r)}).ne(#{zr}))).cast[DType.uint8]()"
+    end
+  end
+
+  @doc """
+  Returns true when broadcasting `src_shape` into `out_shape` along `axes` is a contiguous
+  row-major identity (same total element count and all non-unit axes mapped in strictly
+  ascending order without permutation).
+  """
+  @spec contiguous_identity_broadcast?(tuple(), tuple(), [non_neg_integer()]) :: boolean()
+  def contiguous_identity_broadcast?(src_shape, out_shape, axes) do
+    if Types.shape_size(src_shape) == Types.shape_size(out_shape) do
+      src_dims = Tuple.to_list(src_shape)
+      out_dims = Tuple.to_list(out_shape)
+
+      non_unit_axes =
+        src_dims
+        |> Enum.zip(axes)
+        |> Enum.flat_map(fn {d, ax} ->
+          if SymDim.static_eq?(d, 1) do
+            []
+          else
+            [{d, ax}]
+          end
+        end)
+
+      {ok?, _prev} =
+        Enum.reduce(non_unit_axes, {true, -1}, fn {d, ax}, {acc, prev} ->
+          out_d = Enum.at(out_dims, ax)
+          {acc and ax > prev and out_d == d, ax}
+        end)
+
+      ok?
+    else
+      false
     end
   end
 

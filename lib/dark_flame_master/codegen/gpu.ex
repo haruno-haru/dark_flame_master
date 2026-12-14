@@ -849,7 +849,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp stage_writes({:fused_elem, st}), do: [st.out_node]
+  defp stage_writes({:fused_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
   defp stage_writes({:view_alias, _st}), do: []
   defp stage_writes({:rms_norm, st}), do: [st.out_node]
   defp stage_writes({:softmax, st}), do: [st.out_node]
@@ -7724,13 +7724,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_fused_elem_vec4(st, all_nodes) do
     kname = "_gpu_stage_#{st.id}"
     w_str = Integer.to_string(@vec_width)
+    out_nodes = Map.get(st, :out_nodes, [st.out_node])
 
     base_params =
-      Enum.map(st.inputs, fn id ->
+      Enum.map(st.inputs ++ out_nodes, fn id ->
         sc = Types.mojo_scalar(Map.fetch!(all_nodes, id).type)
         "    b_#{id}: Pointer[#{sc}, MutAnyOrigin],"
-      end) ++
-        ["    b_#{st.out_node}: Pointer[#{Types.mojo_scalar(st.type)}, MutAnyOrigin],"]
+      end)
 
     scope_ids = MapSet.new(st.nodes, & &1.id)
     buf_fn = fn id -> "b_#{id}" end
@@ -7765,6 +7765,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "        var v_#{node.id} = #{expr}"
       end)
 
+    store_stmts =
+      Enum.map(out_nodes, fn oid ->
+        "        b_#{oid}.unsafe_store[width=#{w_str}](idx, v_#{oid})"
+      end)
+
     {:ok, n_vecs} = SymDim.div_exact(st.size, @vec_width)
     grid = SymDim.to_mojo_int(SymDim.ceil_div(n_vecs, @block_1d))
 
@@ -7772,13 +7777,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
           var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}
           if idx < #{SymDim.to_mojo_int(st.size)}:
-      #{Enum.join(ext_loads ++ node_stmts, "\n")}
-              b_#{st.out_node}.unsafe_store[width=#{w_str}](idx, v_#{st.out_node})
+      #{Enum.join(ext_loads ++ node_stmts ++ store_stmts, "\n")}
       """
       |> String.trim_trailing()
 
     {params, call_args} =
-      with_dim_params(base_params, Enum.map(st.inputs ++ [st.out_node], &"d_#{&1}"), body)
+      with_dim_params(base_params, Enum.map(st.inputs ++ out_nodes, &"d_#{&1}"), body)
 
     kernel =
       """
@@ -7798,13 +7802,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_fused_elem_scalar(st, all_nodes) do
     kname = "_gpu_stage_#{st.id}"
+    out_nodes = Map.get(st, :out_nodes, [st.out_node])
 
     base_params =
-      Enum.map(st.inputs, fn id ->
+      Enum.map(st.inputs ++ out_nodes, fn id ->
         sc = Types.mojo_scalar(Map.fetch!(all_nodes, id).type)
         "    b_#{id}: Pointer[#{sc}, MutAnyOrigin],"
-      end) ++
-        ["    b_#{st.out_node}: Pointer[#{Types.mojo_scalar(st.type)}, MutAnyOrigin],"]
+      end)
 
     scope_ids = MapSet.new(st.nodes, & &1.id)
     buf_fn = fn id -> "b_#{id}" end
@@ -7839,22 +7843,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "        var v_#{node.id} = #{expr}"
       end)
 
+    store_stmts =
+      Enum.map(out_nodes, fn oid ->
+        "        b_#{oid}[unsafe_offset=idx] = v_#{oid}"
+      end)
+
     grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     body =
       """
           var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
           if idx < #{SymDim.to_mojo_int(st.size)}:
-      #{Enum.join(ext_loads ++ node_stmts, "\n")}
-              b_#{st.out_node}[unsafe_offset=idx] = v_#{st.out_node}
+      #{Enum.join(ext_loads ++ node_stmts ++ store_stmts, "\n")}
       """
       |> String.trim_trailing()
 
     {params, call_args} =
       with_dim_params(
         base_params,
-        Enum.map(st.inputs, &dev_arg(&1, Map.fetch!(all_nodes, &1).type)) ++
-          [dev_arg(st.out_node, st.type)],
+        Enum.map(st.inputs ++ out_nodes, &dev_arg(&1, Map.fetch!(all_nodes, &1).type)),
         body
       )
 

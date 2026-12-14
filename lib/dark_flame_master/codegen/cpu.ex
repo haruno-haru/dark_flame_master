@@ -1018,8 +1018,15 @@ defmodule DarkFlameMaster.Codegen.CPU do
   ## Fused Elementwise (SIMD & Scalar)
 
   defp emit_fused_simd_range(st, all_nodes, _out_dtype, _start_var, _end_var) do
-    {stmts, out_var} = emit_fused_body_stmts(st, all_nodes, "width", "idx", "        ")
+    {stmts, _out_var} = emit_fused_body_stmts(st, all_nodes, "width", "idx", "        ")
     simd_dtype = Types.mojo_dtype(Types.compute_type(st.type))
+
+    stores =
+      st
+      |> Map.get(:out_nodes, [st.out_node])
+      |> Enum.map_join("\n", fn oid ->
+        "        b_#{oid}.unsafe_store[width=width](idx, v_#{oid})"
+      end)
 
     """
         comptime nelts_#{st.id} = simd_width_of[#{simd_dtype}]()
@@ -1027,33 +1034,47 @@ defmodule DarkFlameMaster.Codegen.CPU do
         def _stage_#{st.id}[width: Int](_off: Int) {imm}:
             var idx = s + _off
     #{stmts}
-            b_#{st.out_node}.unsafe_store[width=width](idx, #{out_var})
+    #{stores}
         vectorize[nelts_#{st.id}](count_#{st.id}, _stage_#{st.id})
     """
     |> String.trim_trailing()
   end
 
   defp emit_fused_scalar_range(st, all_nodes, _start_var, _end_var) do
-    {stmts, out_var} = emit_fused_body_stmts(st, all_nodes, nil, "idx", "        ")
+    {stmts, _out_var} = emit_fused_body_stmts(st, all_nodes, nil, "idx", "        ")
+
+    stores =
+      st
+      |> Map.get(:out_nodes, [st.out_node])
+      |> Enum.map_join("\n", fn oid ->
+        "        b_#{oid}[unsafe_offset=idx] = v_#{oid}"
+      end)
 
     """
         for idx in range(s, e):
     #{stmts}
-            b_#{st.out_node}[unsafe_offset=idx] = #{out_var}
+    #{stores}
     """
     |> String.trim_trailing()
   end
 
   defp emit_fused_simd_fixed(st, all_nodes, _out_dtype) do
-    {stmts, out_var} = emit_fused_body_stmts(st, all_nodes, "width", "idx", "        ")
+    {stmts, _out_var} = emit_fused_body_stmts(st, all_nodes, "width", "idx", "        ")
     size_e = SymDim.to_mojo_int(st.size)
     simd_dtype = Types.mojo_dtype(Types.compute_type(st.type))
+
+    stores =
+      st
+      |> Map.get(:out_nodes, [st.out_node])
+      |> Enum.map_join("\n", fn oid ->
+        "        b_#{oid}.unsafe_store[width=width](idx, v_#{oid})"
+      end)
 
     """
         comptime nelts_#{st.id} = simd_width_of[#{simd_dtype}]()
         def _stage_#{st.id}[width: Int](idx: Int) {imm}:
     #{stmts}
-            b_#{st.out_node}.unsafe_store[width=width](idx, #{out_var})
+    #{stores}
         if #{size_e} > 0:
             vectorize[nelts_#{st.id}](#{size_e}, _stage_#{st.id})
     """
@@ -1061,12 +1082,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
   end
 
   defp emit_fused_scalar_fixed(st, all_nodes) do
-    {stmts, out_var} = emit_fused_body_stmts(st, all_nodes, nil, "idx", "        ")
+    {stmts, _out_var} = emit_fused_body_stmts(st, all_nodes, nil, "idx", "        ")
+
+    stores =
+      st
+      |> Map.get(:out_nodes, [st.out_node])
+      |> Enum.map_join("\n", fn oid ->
+        "        b_#{oid}[unsafe_offset=idx] = v_#{oid}"
+      end)
 
     """
         for idx in range(#{SymDim.to_mojo_int(st.size)}):
     #{stmts}
-            b_#{st.out_node}[unsafe_offset=idx] = #{out_var}
+    #{stores}
     """
     |> String.trim_trailing()
   end
