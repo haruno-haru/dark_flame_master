@@ -920,21 +920,26 @@ defmodule DarkFlameMaster.Codegen.GPU do
     red_size = st.axes |> Enum.map(&Enum.at(in_dims, &1)) |> Enum.reduce(1, &SymDim.mul(&2, &1))
     tpb = prev_pow2(min(256, red_size))
 
-    out_dtype = Types.mojo_dtype(st.type)
+    acc_type = Types.compute_type(st.type)
+    in_ct = Types.compute_type(st.input_type)
     in_sc = Types.mojo_scalar(st.input_type)
     out_sc = Types.mojo_scalar(st.type)
-    zero_in = Types.format_literal(0, st.input_type)
+    acc_sc = Types.mojo_scalar(acc_type)
+    zero_in = Types.format_literal(0, in_ct)
 
     cast_elem = fn expr ->
       cond do
-        st.op in [:all, :any] -> "(UInt8(1) if (#{expr}) != #{zero_in} else UInt8(0))"
-        st.input_type == st.type -> expr
-        true -> "(#{expr}).cast[#{out_dtype}]()"
+        st.op in [:all, :any] ->
+          "(UInt8(1) if (#{Types.to_compute(expr, st.input_type)}) != #{zero_in} else UInt8(0))"
+
+        true ->
+          Types.cast_expr(expr, st.input_type, acc_type)
       end
     end
 
     first_val = cast_elem.("b_in[unsafe_offset=_base + _tid]")
     next_val = cast_elem.("b_in[unsafe_offset=_base + _r]")
+    out_val = Types.from_compute("_smem[unsafe_offset=0]", st.type)
 
     update =
       case st.op do
@@ -999,7 +1004,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _o = Int(block_idx.x)
           var _tid = Int(thread_idx.x)
           var _base = _o * #{red_size}
-          var _smem = stack_allocation[#{tpb}, #{out_sc}, address_space=AddressSpace.SHARED]()
+          var _smem = stack_allocation[#{tpb}, #{acc_sc}, address_space=AddressSpace.SHARED]()
           var _acc = #{first_val}
           var _r = _tid + #{tpb}
           while _r < #{red_size}:
@@ -1014,7 +1019,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               barrier()
               _s //= 2
           if _tid == 0:
-              b_out[unsafe_offset=_o] = _smem[unsafe_offset=0]
+              b_out[unsafe_offset=_o] = #{out_val}
       """
       |> String.trim_trailing()
 
@@ -1039,16 +1044,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
     red_strides = Types.row_major_strides(List.to_tuple(red_dims))
     red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
 
-    out_dtype = Types.mojo_dtype(st.type)
+    acc_type = Types.compute_type(st.type)
+    in_ct = Types.compute_type(st.input_type)
     in_sc = Types.mojo_scalar(st.input_type)
     out_sc = Types.mojo_scalar(st.type)
-    zero_in = Types.format_literal(0, st.input_type)
+    zero_in = Types.format_literal(0, in_ct)
 
     cast_elem = fn expr ->
       cond do
-        st.op in [:all, :any] -> "(UInt8(1) if (#{expr}) != #{zero_in} else UInt8(0))"
-        st.input_type == st.type -> expr
-        true -> "(#{expr}).cast[#{out_dtype}]()"
+        st.op in [:all, :any] ->
+          "(UInt8(1) if (#{Types.to_compute(expr, st.input_type)}) != #{zero_in} else UInt8(0))"
+
+        true ->
+          Types.cast_expr(expr, st.input_type, acc_type)
       end
     end
 
@@ -1111,6 +1119,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
             else: "_acc = min(_acc, #{next_val})"
       end
 
+    out_val = Types.from_compute("_acc", st.type)
+
     body =
       """
           var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
@@ -1119,7 +1129,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _acc = #{first_val}
               for _r in range(1, #{SymDim.to_mojo_int(red_size)}):
                   #{update}
-              b_out[unsafe_offset=_o] = _acc
+              b_out[unsafe_offset=_o] = #{out_val}
       """
       |> String.trim_trailing()
 
@@ -1194,7 +1204,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp gpu_reduce_identity(:all, _type), do: "UInt8(1)"
   defp gpu_reduce_identity(:any, _type), do: "UInt8(0)"
 
-  defp gpu_reduce_identity(:reduce_max, {kind, _} = type) when kind in [:f, :bf],
+  defp gpu_reduce_identity(:reduce_max, {kind, _} = type) when kind in [:f, :bf, :f8_e4m3fn],
     do: Types.format_literal(:neg_infinity, type)
 
   defp gpu_reduce_identity(:reduce_max, {:u, bits}), do: Types.format_literal(0, {:u, bits})
@@ -1203,7 +1213,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp gpu_reduce_identity(:reduce_max, {:s, 32}), do: "Int32(-2147483648)"
   defp gpu_reduce_identity(:reduce_max, {:s, 64}), do: "Int64(-9223372036854775807)"
 
-  defp gpu_reduce_identity(:reduce_min, {kind, _} = type) when kind in [:f, :bf],
+  defp gpu_reduce_identity(:reduce_min, {kind, _} = type) when kind in [:f, :bf, :f8_e4m3fn],
     do: Types.format_literal(:infinity, type)
 
   defp gpu_reduce_identity(:reduce_min, {:u, 8}), do: "UInt8(255)"
@@ -1285,14 +1295,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
             do: "isnan(_v) or (not isnan(_best_val) and #{rel})",
             else: rel
 
+        first_arg = Types.to_compute("b_in[unsafe_offset=_base]", st.input_type)
+        next_arg = Types.to_compute("b_in[unsafe_offset=#{elem_idx_expr}]", st.input_type)
+
         """
             var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
             if _o < #{SymDim.to_mojo_int(st.size)}:
                 var _base = #{base_expr}
-                var _best_val = b_in[unsafe_offset=_base]
+                var _best_val = #{first_arg}
                 var _best_idx = 0
                 for _r in range(1, #{SymDim.to_mojo_int(red_size)}):
-                    var _v = b_in[unsafe_offset=#{elem_idx_expr}]
+                    var _v = #{next_arg}
                     if #{cmp_cond}:
                         _best_val = _v
                         _best_idx = _r
@@ -1424,7 +1437,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     in_sc = Types.mojo_scalar(st.input_type)
     out_sc = Types.mojo_scalar(st.type)
-    out_dtype = Types.mojo_dtype(st.type)
+    acc_type = Types.compute_type(st.type)
     in_dims = Tuple.to_list(st.input_shape)
     out_dims = Tuple.to_list(st.out_shape)
     in_strides = Types.row_major_strides(st.input_shape)
@@ -1442,7 +1455,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         :window_min -> :reduce_min
       end
 
-    init = gpu_reduce_identity(base_op, st.type)
+    init = gpu_reduce_identity(base_op, acc_type)
 
     coord_decls =
       Enum.map(0..(rank - 1)//1, fn ax ->
@@ -1469,10 +1482,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ]
       end)
 
-    val_expr =
-      if st.input_type == st.type,
-        do: "b_in[unsafe_offset=_src]",
-        else: "(b_in[unsafe_offset=_src]).cast[#{out_dtype}]()"
+    val_expr = Types.cast_expr("b_in[unsafe_offset=_src]", st.input_type, acc_type)
+    out_val = Types.from_compute("_acc", st.type)
 
     update_stmt =
       case base_op do
@@ -1483,13 +1494,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "_acc *= _wval"
 
         :reduce_max ->
-          if(Types.float_type?(st.type),
+          if(Types.float_type?(acc_type),
             do: "_acc = _dfm_fmax(_acc, _wval)",
             else: "_acc = max(_acc, _wval)"
           )
 
         :reduce_min ->
-          if(Types.float_type?(st.type),
+          if(Types.float_type?(acc_type),
             do: "_acc = _dfm_fmin(_acc, _wval)",
             else: "_acc = min(_acc, _wval)"
           )
@@ -1511,7 +1522,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          [
            "            var _wval = #{val_expr} if _in_b else #{init}",
            "            #{update_stmt}",
-           "        b_out[unsafe_offset=_o] = _acc"
+           "        b_out[unsafe_offset=_o] = #{out_val}"
          ])
       |> Enum.join("\n")
 
@@ -1638,7 +1649,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     scat_kname = "_gpu_stage_#{st.id}_wscat"
     in_sc = Types.mojo_scalar(st.input_type)
     out_sc = Types.mojo_scalar(st.type)
-    in_dtype = Types.mojo_dtype(st.input_type)
+    in_ct = Types.compute_type(st.input_type)
     out_dims = Tuple.to_list(st.out_shape)
     src_dims = Tuple.to_list(st.source_shape)
     out_strides = Types.row_major_strides(st.out_shape)
@@ -1682,10 +1693,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
       "        ctx[].enqueue_function[#{fill_kname}](#{Enum.join(fill_args, ", ")}, grid_dim=#{fill_grid}, block_dim=#{@block_1d})"
       |> guard_launch([st.size])
 
-    init_as_in =
-      if st.input_type == st.type,
-        do: "b_init[unsafe_offset=0]",
-        else: "(b_init[unsafe_offset=0]).cast[#{in_dtype}]()"
+    init_as_in = Types.cast_expr("b_init[unsafe_offset=0]", st.type, in_ct)
+    in_elem = Types.to_compute("b_in[unsafe_offset=_flat]", st.input_type)
+
+    wscat_add =
+      if Types.fp8_type?(st.type) do
+        sum_e =
+          "(#{Types.to_compute("b_out[unsafe_offset=_best_flat]", st.type)} + #{Types.to_compute("b_src[unsafe_offset=_s]", st.type)})"
+
+        "                b_out[unsafe_offset=_best_flat] = #{Types.from_compute(sum_e, st.type)}"
+      else
+        "                b_out[unsafe_offset=_best_flat] += b_src[unsafe_offset=_s]"
+      end
 
     cmp_op = if st.op == :window_scatter_max, do: ">=", else: "<="
     use_atomic? = st.type in [{:f, 32}, {:s, 32}, {:u, 32}]
@@ -1732,7 +1751,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
              ] ++
              win_lines ++
              [
-               "            var _v = b_in[unsafe_offset=_flat] if _in_b else _init_in",
+               "            var _v = #{in_elem} if _in_b else _init_in",
                "            if _w == 0 or _v #{cmp_op} _best_val:",
                "                _best_val = _v",
                "                _best_flat = _flat",
@@ -1784,13 +1803,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
              ] ++
              win_lines ++
              [
-               "                var _v = b_in[unsafe_offset=_flat] if _in_b else _init_in",
+               "                var _v = #{in_elem} if _in_b else _init_in",
                "                if _w == 0 or _v #{cmp_op} _best_val:",
                "                    _best_val = _v",
                "                    _best_flat = _flat",
                "                    _best_in_b = _in_b",
                "            if _best_in_b:",
-               "                b_out[unsafe_offset=_best_flat] += b_src[unsafe_offset=_s]"
+               wscat_add
              ])
           |> Enum.join("\n")
 
@@ -1896,8 +1915,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     in_sc = Types.mojo_scalar(st.input_type)
     ker_sc = Types.mojo_scalar(st.kernel_type)
     out_sc = Types.mojo_scalar(st.type)
-    out_dtype = Types.mojo_dtype(st.type)
-    zero = Types.format_literal(0, st.type)
+    acc_type = Types.compute_type(st.type)
+    zero = Types.format_literal(0, acc_type)
 
     in_dims = Tuple.to_list(st.input_shape)
     ker_dims = Tuple.to_list(st.kernel_shape)
@@ -2002,14 +2021,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end)
 
     in_val =
-      if st.input_type == st.type,
-        do: "b_in[unsafe_offset=_i_base + _i_sp + _ci_g * #{in_c_s}]",
-        else: "(b_in[unsafe_offset=_i_base + _i_sp + _ci_g * #{in_c_s}]).cast[#{out_dtype}]()"
+      Types.cast_expr(
+        "b_in[unsafe_offset=_i_base + _i_sp + _ci_g * #{in_c_s}]",
+        st.input_type,
+        acc_type
+      )
 
     ker_val =
-      if st.kernel_type == st.type,
-        do: "b_ker[unsafe_offset=_k_base + _k_sp + _ci_g * #{ker_i_s}]",
-        else: "(b_ker[unsafe_offset=_k_base + _k_sp + _ci_g * #{ker_i_s}]).cast[#{out_dtype}]()"
+      Types.cast_expr(
+        "b_ker[unsafe_offset=_k_base + _k_sp + _ci_g * #{ker_i_s}]",
+        st.kernel_type,
+        acc_type
+      )
+
+    out_val = Types.from_compute("_acc", st.type)
 
     body =
       ([
@@ -2034,7 +2059,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
            "            if _in_b:",
            "                for _ci_g in range(#{SymDim.to_mojo_int(c_in_g)}):",
            "                    _acc += #{in_val} * #{ker_val}",
-           "        b_out[unsafe_offset=_o] = _acc"
+           "        b_out[unsafe_offset=_o] = #{out_val}"
          ])
       |> Enum.join("\n")
 
@@ -2120,6 +2145,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     b_batch_stride =
       if b_is_2d?, do: SymDim.to_mojo_int(SymDim.mul(m, n_cols)), else: m_s
 
+    b_load = Types.to_compute("b_b[unsafe_offset=#{bx_off.("_i")}]", st.type)
+    a_ij = Types.to_compute("b_a[unsafe_offset=#{a_off.("_i", "_j")}]", st.type)
+    x_j = Types.to_compute("b_out[unsafe_offset=#{bx_off.("_j")}]", st.type)
+    a_ii = Types.to_compute("b_a[unsafe_offset=#{a_off.("_i", "_i")}]", st.type)
+    x_i = Types.from_compute("_sum / #{a_ii}", st.type)
+
     body =
       """
           var _bc = Int(block_idx.x * block_dim.x + thread_idx.x)
@@ -2129,10 +2160,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _a_base = _batch * #{m_s} * #{m_s}
               var _b_base = _batch * #{b_batch_stride}
               for _i in range(#{m_s}):
-                  var _sum = b_b[unsafe_offset=#{bx_off.("_i")}]
+                  var _sum = #{b_load}
                   for _j in range(_i):
-                      _sum -= b_a[unsafe_offset=#{a_off.("_i", "_j")}] * b_out[unsafe_offset=#{bx_off.("_j")}]
-                  b_out[unsafe_offset=#{bx_off.("_i")}] = _sum / b_a[unsafe_offset=#{a_off.("_i", "_i")}]
+                      _sum -= #{a_ij} * #{x_j}
+                  b_out[unsafe_offset=#{bx_off.("_i")}] = #{x_i}
       """
       |> String.trim_trailing()
 
@@ -2851,7 +2882,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
         write_stmt =
           case st.op do
             :indexed_add ->
-              "                b_out[unsafe_offset=_base + _rem_off] += b_upd[unsafe_offset=#{upd_idx}]"
+              if Types.fp8_type?(st.type) do
+                sum_e =
+                  "(#{Types.to_compute("b_out[unsafe_offset=_base + _rem_off]", st.type)} + #{Types.to_compute("b_upd[unsafe_offset=#{upd_idx}]", st.type)})"
+
+                "                b_out[unsafe_offset=_base + _rem_off] = #{Types.from_compute(sum_e, st.type)}"
+              else
+                "                b_out[unsafe_offset=_base + _rem_off] += b_upd[unsafe_offset=#{upd_idx}]"
+              end
 
             :indexed_put ->
               "                b_out[unsafe_offset=_base + _rem_off] = b_upd[unsafe_offset=#{upd_idx}]"
@@ -2907,7 +2945,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_gpu_concatenate(st) do
     out_strides = Types.row_major_strides(st.out_shape)
     axis = st.axis
-    out_dtype = Types.mojo_dtype(st.type)
     out_sc = Types.mojo_scalar(st.type)
 
     {pairs, _} =
@@ -2938,11 +2975,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           end)
 
         dst_expr = if dst_terms == [], do: "0", else: Enum.join(dst_terms, " + ")
-
-        val_expr =
-          if inp.type == st.type,
-            do: "b_in[unsafe_offset=_i]",
-            else: "(b_in[unsafe_offset=_i]).cast[#{out_dtype}]()"
+        val_expr = Types.cast_expr("b_in[unsafe_offset=_i]", inp.type, st.type)
 
         body =
           """
@@ -4304,10 +4337,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {_k, n} = st.rhs_shape
     kname = "_gpu_stage_#{st.id}"
     sc = Types.mojo_scalar(st.type)
-    zero = Types.format_literal(0, st.type)
+    acc_type = Types.compute_type(st.type)
+    zero = Types.format_literal(0, acc_type)
     m_e = SymDim.to_mojo_int(m)
     k_e = SymDim.to_mojo_int(k)
     n_e = SymDim.to_mojo_int(n)
+    a_val = Types.to_compute("a[unsafe_offset=a_row + kk]", st.type)
+    b_val = Types.to_compute("b[unsafe_offset=kk * #{n_e} + col]", st.type)
+    c_val = Types.from_compute("acc", st.type)
 
     body =
       """
@@ -4317,8 +4354,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var acc = #{zero}
               var a_row = row * #{k_e}
               for kk in range(#{k_e}):
-                  acc += a[unsafe_offset=a_row + kk] * b[unsafe_offset=kk * #{n_e} + col]
-              c[unsafe_offset=row * #{n_e} + col] = acc
+                  acc += #{a_val} * #{b_val}
+              c[unsafe_offset=row * #{n_e} + col] = #{c_val}
       """
       |> String.trim_trailing()
 
@@ -4362,7 +4399,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     n = Enum.at(dims2, nb + 1)
     kname = "_gpu_stage_#{st.id}"
     sc = Types.mojo_scalar(st.type)
-    zero = Types.format_literal(0, st.type)
+    acc_type = Types.compute_type(st.type)
+    zero = Types.format_literal(0, acc_type)
     b_e = SymDim.to_mojo_int(batch_total)
     m_e = SymDim.to_mojo_int(m)
     k_e = SymDim.to_mojo_int(k)
@@ -4370,6 +4408,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     mk_e = SymDim.to_mojo_int(SymDim.mul(m, k))
     kn_e = SymDim.to_mojo_int(SymDim.mul(k, n))
     mn_e = SymDim.to_mojo_int(SymDim.mul(m, n))
+    a_val = Types.to_compute("a[unsafe_offset=a_row + kk]", st.type)
+    b_val = Types.to_compute("b[unsafe_offset=b_base + kk * #{n_e} + col]", st.type)
+    c_val = Types.from_compute("acc", st.type)
 
     body =
       """
@@ -4381,8 +4422,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var a_row = batch * #{mk_e} + row * #{k_e}
               var b_base = batch * #{kn_e}
               for kk in range(#{k_e}):
-                  acc += a[unsafe_offset=a_row + kk] * b[unsafe_offset=b_base + kk * #{n_e} + col]
-              c[unsafe_offset=batch * #{mn_e} + row * #{n_e} + col] = acc
+                  acc += #{a_val} * #{b_val}
+              c[unsafe_offset=batch * #{mn_e} + row * #{n_e} + col] = #{c_val}
       """
       |> String.trim_trailing()
 
@@ -4464,21 +4505,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
       l -> Enum.join(l, " + ")
     end
 
-    out_dtype = Types.mojo_dtype(st.type)
-    zero = Types.format_literal(0, st.type)
+    acc_type = Types.compute_type(st.type)
+    zero = Types.format_literal(0, acc_type)
     l_sc = Types.mojo_scalar(st.lhs_type)
     r_sc = Types.mojo_scalar(st.rhs_type)
     o_sc = Types.mojo_scalar(st.type)
 
     l_val =
-      if st.lhs_type == st.type,
-        do: "a[unsafe_offset=_l_base + #{join.(lhs_k_terms)}]",
-        else: "(a[unsafe_offset=_l_base + #{join.(lhs_k_terms)}]).cast[#{out_dtype}]()"
+      Types.cast_expr("a[unsafe_offset=_l_base + #{join.(lhs_k_terms)}]", st.lhs_type, acc_type)
 
     r_val =
-      if st.rhs_type == st.type,
-        do: "b[unsafe_offset=_r_base + #{join.(rhs_k_terms)}]",
-        else: "(b[unsafe_offset=_r_base + #{join.(rhs_k_terms)}]).cast[#{out_dtype}]()"
+      Types.cast_expr("b[unsafe_offset=_r_base + #{join.(rhs_k_terms)}]", st.rhs_type, acc_type)
+
+    c_val = Types.from_compute("_acc", st.type)
 
     body =
       """
@@ -4489,7 +4528,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _acc = #{zero}
               for _k in range(#{SymDim.to_mojo_int(c_size)}):
                   _acc += #{l_val} * #{r_val}
-              c[unsafe_offset=_o] = _acc
+              c[unsafe_offset=_o] = #{c_val}
       """
       |> String.trim_trailing()
 
@@ -4542,6 +4581,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     [pred_id] = clause.pred_sub.output_ids
     pred_node = Map.fetch!(all_nodes, pred_id)
     pred_zero = Types.format_literal(0, pred_node.type)
+    pred_ct = Types.compute_type(pred_node.type)
+    pred_cmp_zero = Types.format_literal(0, pred_ct)
+    pred_cmp_val = Types.to_compute("_gpred_#{pred_id}", pred_node.type)
 
     {pk_list, p_launch} = emit_gpu_stage_list(clause.pred_sub.stages, all_nodes, scratch, cg_ctx)
 
@@ -4563,7 +4605,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       [
         indent_gpu_block(p_launch, pad),
         indent_gpu_block(pred_read, pad),
-        "#{pad}        if _gpred_#{pred_id} != #{pred_zero}:",
+        "#{pad}        if #{pred_cmp_val} != #{pred_cmp_zero}:",
         indent_gpu_block(b_launch, pad <> "    "),
         "#{pad}        else:",
         e_launch
@@ -4578,6 +4620,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     [cond_out_id] = st.cond_sub.output_ids
     cond_node = Map.fetch!(all_nodes, cond_out_id)
     cond_zero = Types.format_literal(0, cond_node.type)
+    cond_ct = Types.compute_type(cond_node.type)
+    cond_cmp_zero = Types.format_literal(0, cond_ct)
+    cond_cmp_val = Types.to_compute("_wcond_#{st.id}", cond_node.type)
 
     {ck_list, cond_launch} = emit_gpu_stage_list(st.cond_sub.stages, all_nodes, scratch, cg_ctx)
     {bk_list, body_launch} = emit_gpu_stage_list(st.body_sub.stages, all_nodes, scratch, cg_ctx)
@@ -4614,7 +4659,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   var _wcond_#{st.id} = #{cond_zero}
                   d_#{cond_out_id}.enqueue_copy_to(Pointer(to=_wcond_#{st.id}))
                   ctx[].synchronize()
-                  if _wcond_#{st.id} == #{cond_zero}:
+                  if #{cond_cmp_val} == #{cond_cmp_zero}:
                       break
       """
       |> String.trim_trailing()

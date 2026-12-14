@@ -86,16 +86,28 @@ defmodule DarkFlameMaster.Case do
       "shape mismatch: #{inspect(got.shape)} != #{inspect(ref.shape)}"
     )
 
-    if elem(ref.type, 0) in [:f, :bf] do
-      eff_tol = if elem(ref.type, 1) == 16, do: max(atol, 1.0e-2), else: atol
+    cond do
+      ref.type in [{:f, 8}, {:f8_e4m3fn, 8}] ->
+        eff_atol = max(atol, 0.25)
+        eff_rtol = max(rtol, if(ref.type == {:f, 8}, do: 0.25, else: 0.15))
 
-      Nx.Testing.assert_all_close(got, ref,
-        atol: eff_tol,
-        rtol: max(rtol, eff_tol),
-        equal_nan: equal_nan
-      )
-    else
-      Nx.Testing.assert_equal(got, ref)
+        Nx.Testing.assert_all_close(Nx.as_type(got, :f32), Nx.as_type(ref, :f32),
+          atol: eff_atol,
+          rtol: eff_rtol,
+          equal_nan: equal_nan
+        )
+
+      elem(ref.type, 0) in [:f, :bf, :c] ->
+        eff_tol = if elem(ref.type, 1) == 16, do: max(atol, 1.0e-2), else: atol
+
+        Nx.Testing.assert_all_close(got, ref,
+          atol: eff_tol,
+          rtol: max(rtol, eff_tol),
+          equal_nan: equal_nan
+        )
+
+      true ->
+        Nx.Testing.assert_equal(got, ref)
     end
   end
 end

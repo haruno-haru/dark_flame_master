@@ -49,41 +49,43 @@ defmodule DarkFlameMaster.Codegen.Ops do
   def required_math_imports(graph) do
     all_nodes = graph.nodes
 
-    DarkFlameMaster.Graph.all_stages(graph)
-    |> Enum.flat_map(fn
-      {:fused_elem, st} ->
-        Enum.flat_map(st.nodes, &node_math_imports(&1, all_nodes))
+    e5m2_imports = if graph_uses_e5m2?(graph), do: ["isnan"], else: []
 
-      {:dot_fused, st} ->
-        Enum.flat_map(st.epilogue.nodes, &node_math_imports(&1, all_nodes))
+    (e5m2_imports ++
+       Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
+         {:fused_elem, st} ->
+           Enum.flat_map(st.nodes, &node_math_imports(&1, all_nodes))
 
-      {:reduce, %{op: op, type: type}} when op in [:reduce_max, :reduce_min] ->
-        if Types.float_type?(type), do: ["isnan"], else: []
+         {:dot_fused, st} ->
+           Enum.flat_map(st.epilogue.nodes, &node_math_imports(&1, all_nodes))
 
-      {:arg_reduce, %{input_type: type}} ->
-        if Types.float_type?(type), do: ["isnan"], else: []
+         {:reduce, %{op: op, type: type}} when op in [:reduce_max, :reduce_min] ->
+           if Types.float_type?(type), do: ["isnan"], else: []
 
-      {:window_reduce, %{op: op, type: type}} when op in [:window_max, :window_min] ->
-        if Types.float_type?(type), do: ["isnan"], else: []
+         {:arg_reduce, %{input_type: type}} ->
+           if Types.float_type?(type), do: ["isnan"], else: []
 
-      {:sort, %{input_type: type}} ->
-        if Types.float_type?(type), do: ["isnan"], else: []
+         {:window_reduce, %{op: op, type: type}} when op in [:window_max, :window_min] ->
+           if Types.float_type?(type), do: ["isnan"], else: []
 
-      {:custom_reduce, %{reducer: red}} ->
-        Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes))
+         {:sort, %{input_type: type}} ->
+           if Types.float_type?(type), do: ["isnan"], else: []
 
-      {:custom_window_reduce, %{reducer: red}} ->
-        Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes))
+         {:custom_reduce, %{reducer: red}} ->
+           Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes))
 
-      {:softmax, _st} ->
-        ["exp2"]
+         {:custom_window_reduce, %{reducer: red}} ->
+           Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes))
 
-      {:rms_norm, _st} ->
-        ["rsqrt"]
+         {:softmax, _st} ->
+           ["exp2"]
 
-      _ ->
-        []
-    end)
+         {:rms_norm, _st} ->
+           ["rsqrt"]
+
+         _ ->
+           []
+       end))
     |> Enum.uniq()
     |> Enum.sort()
   end
@@ -155,19 +157,31 @@ defmodule DarkFlameMaster.Codegen.Ops do
   """
   @spec uses_bitcast?(DarkFlameMaster.Graph.t()) :: boolean()
   def uses_bitcast?(graph) do
-    Enum.any?(DarkFlameMaster.Graph.all_stages(graph), fn
-      {:fused_elem, st} ->
-        Enum.any?(st.nodes, &(&1.op == :bitcast))
+    graph_uses_e5m2?(graph) or
+      Enum.any?(DarkFlameMaster.Graph.all_stages(graph), fn
+        {:fused_elem, st} ->
+          Enum.any?(st.nodes, &(&1.op == :bitcast))
 
-      {:dot_fused, st} ->
-        Enum.any?(st.epilogue.nodes, &(&1.op == :bitcast))
+        {:dot_fused, st} ->
+          Enum.any?(st.epilogue.nodes, &(&1.op == :bitcast))
 
-      {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
-        Enum.any?(red.nodes, &(&1.op == :bitcast))
+        {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
+          Enum.any?(red.nodes, &(&1.op == :bitcast))
 
-      _ ->
-        false
-    end)
+        _ ->
+          false
+      end)
+  end
+
+  defp graph_uses_e5m2?(graph) do
+    Enum.any?(Map.values(graph.nodes), &(&1.type == {:f, 8})) or
+      Enum.any?(DarkFlameMaster.Graph.all_stages(graph), fn
+        {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
+          Enum.any?(Map.values(red.all_nodes), &(&1.type == {:f, 8}))
+
+        _ ->
+          false
+      end)
   end
 
   @doc """
@@ -179,6 +193,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     needed = collect_needed_helpers(graph)
 
     [
+      if(:f32_to_e5m2 in needed, do: f32_to_e5m2_helper_def()),
       if(:erfinv in needed, do: erfinv_helper_def()),
       if(:round in needed, do: round_helper_def()),
       if(:sdiv in needed, do: sdiv_helper_def()),
@@ -193,32 +208,34 @@ defmodule DarkFlameMaster.Codegen.Ops do
   end
 
   defp collect_needed_helpers(graph) do
-    DarkFlameMaster.Graph.all_stages(graph)
-    |> Enum.flat_map(fn
-      {:fused_elem, st} ->
-        Enum.flat_map(st.nodes, &node_helpers/1)
+    e5m2_helpers = if graph_uses_e5m2?(graph), do: [:f32_to_e5m2], else: []
 
-      {:dot_fused, st} ->
-        Enum.flat_map(st.epilogue.nodes, &node_helpers/1)
+    (e5m2_helpers ++
+       Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
+         {:fused_elem, st} ->
+           Enum.flat_map(st.nodes, &node_helpers/1)
 
-      {:reduce, %{op: :reduce_max, type: type}} ->
-        if Types.float_type?(type), do: [:fmax], else: []
+         {:dot_fused, st} ->
+           Enum.flat_map(st.epilogue.nodes, &node_helpers/1)
 
-      {:reduce, %{op: :reduce_min, type: type}} ->
-        if Types.float_type?(type), do: [:fmin], else: []
+         {:reduce, %{op: :reduce_max, type: type}} ->
+           if Types.float_type?(type), do: [:fmax], else: []
 
-      {:window_reduce, %{op: :window_max, type: type}} ->
-        if Types.float_type?(type), do: [:fmax], else: []
+         {:reduce, %{op: :reduce_min, type: type}} ->
+           if Types.float_type?(type), do: [:fmin], else: []
 
-      {:window_reduce, %{op: :window_min, type: type}} ->
-        if Types.float_type?(type), do: [:fmin], else: []
+         {:window_reduce, %{op: :window_max, type: type}} ->
+           if Types.float_type?(type), do: [:fmax], else: []
 
-      {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
-        Enum.flat_map(red.nodes, &node_helpers/1)
+         {:window_reduce, %{op: :window_min, type: type}} ->
+           if Types.float_type?(type), do: [:fmin], else: []
 
-      _ ->
-        []
-    end)
+         {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
+           Enum.flat_map(red.nodes, &node_helpers/1)
+
+         _ ->
+           []
+       end))
     |> Enum.uniq()
   end
 
@@ -240,6 +257,19 @@ defmodule DarkFlameMaster.Codegen.Ops do
   defp node_helpers(%{op: :min, type: t}), do: if(Types.float_type?(t), do: [:fmin], else: [])
   defp node_helpers(%{op: :sign, type: t}), do: if(Types.float_type?(t), do: [:fsign], else: [])
   defp node_helpers(_), do: []
+
+  defp f32_to_e5m2_helper_def do
+    """
+    @inline(.always)
+    def _dfm_f32_to_e5m2[W: SIMDLength](x: SIMD[DType.float32, W]) -> SIMD[DType.float8_e5m2, W]:
+        var base = bitcast[DType.uint8, W](x.cast[DType.float8_e5m2]())
+        var pinf = x.ge(Scalar[DType.float32](61440.0)).select(SIMD[DType.uint8, W](0x7C), base)
+        var ninf = x.le(Scalar[DType.float32](-61440.0)).select(SIMD[DType.uint8, W](0xFC), pinf)
+        var res = isnan(x).select(SIMD[DType.uint8, W](0x7E), ninf)
+        return bitcast[DType.float8_e5m2, W](res)
+    """
+    |> String.trim_trailing()
+  end
 
   defp erfinv_helper_def do
     """
@@ -593,6 +623,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
   def emit_node_expr(node, all_nodes, width, idx_var, ref_fn, buf_fn) do
     dtype = Types.mojo_dtype(node.type)
     scalar = Types.mojo_scalar(node.type)
+    ct = Types.compute_type(node.type)
+    c_ref = fn id -> Types.to_compute(ref_fn.(id), Map.fetch!(all_nodes, id).type) end
+    wrap_out = fn expr -> Types.from_compute(expr, node.type) end
 
     case node.op do
       :constant ->
@@ -641,13 +674,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
       :as_type ->
         [cid] = node.args
         child = Map.fetch!(all_nodes, cid)
-        val = ref_fn.(cid)
-
-        if child.type == node.type do
-          val
-        else
-          "(#{val}).cast[#{dtype}]()"
-        end
+        Types.cast_expr(ref_fn.(cid), child.type, node.type)
 
       :bitcast ->
         [cid] = node.args
@@ -663,11 +690,11 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
       :negate ->
         [cid] = node.args
-        "-(#{ref_fn.(cid)})"
+        wrap_out.("-(#{c_ref.(cid)})")
 
       :abs ->
         [cid] = node.args
-        "abs(#{ref_fn.(cid)})"
+        wrap_out.("abs(#{c_ref.(cid)})")
 
       :bitwise_not ->
         [cid] = node.args
@@ -686,7 +713,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
         child = Map.fetch!(all_nodes, cid)
 
         if Types.float_type?(child.type) do
-          "isnan(#{ref_fn.(cid)}).cast[DType.uint8]()"
+          "isnan(#{c_ref.(cid)}).cast[DType.uint8]()"
         else
           lit(0, {:u, 8}, width)
         end
@@ -696,36 +723,36 @@ defmodule DarkFlameMaster.Codegen.Ops do
         child = Map.fetch!(all_nodes, cid)
 
         if Types.float_type?(child.type) do
-          "isinf(#{ref_fn.(cid)}).cast[DType.uint8]()"
+          "isinf(#{c_ref.(cid)}).cast[DType.uint8]()"
         else
           lit(0, {:u, 8}, width)
         end
 
       :sigmoid ->
         [cid] = node.args
-        one = lit(1.0, node.type, width)
-        "(#{one} / (#{one} + exp(-(#{ref_fn.(cid)}))))"
+        one = lit(1.0, ct, width)
+        wrap_out.("(#{one} / (#{one} + exp(-(#{c_ref.(cid)}))))")
 
       :erf_inv ->
         [cid] = node.args
-        "_dfm_erfinv(#{ref_fn.(cid)})"
+        wrap_out.("_dfm_erfinv(#{c_ref.(cid)})")
 
       :round ->
         [cid] = node.args
 
         if Types.float_type?(node.type) do
-          "_dfm_round(#{ref_fn.(cid)})"
+          wrap_out.("_dfm_round(#{c_ref.(cid)})")
         else
           ref_fn.(cid)
         end
 
       :sign ->
         [cid] = node.args
-        v = ref_fn.(cid)
+        v = c_ref.(cid)
 
         cond do
           Types.float_type?(node.type) ->
-            "_dfm_fsign(#{v})"
+            wrap_out.("_dfm_fsign(#{v})")
 
           Types.signed_int_type?(node.type) ->
             zero = lit(0, node.type, width)
@@ -763,48 +790,51 @@ defmodule DarkFlameMaster.Codegen.Ops do
              :floor
            ] ->
         [cid] = node.args
-        "#{op}(#{ref_fn.(cid)})"
+        wrap_out.("#{op}(#{c_ref.(cid)})")
 
       :add ->
         [l, r] = node.args
-        "((#{ref_fn.(l)}) + (#{ref_fn.(r)}))"
+        wrap_out.("((#{c_ref.(l)}) + (#{c_ref.(r)}))")
 
       :subtract ->
         [l, r] = node.args
-        "((#{ref_fn.(l)}) - (#{ref_fn.(r)}))"
+        wrap_out.("((#{c_ref.(l)}) - (#{c_ref.(r)}))")
 
       :multiply ->
         [l, r] = node.args
-        "((#{ref_fn.(l)}) * (#{ref_fn.(r)}))"
+        wrap_out.("((#{c_ref.(l)}) * (#{c_ref.(r)}))")
 
       :divide ->
         [l, r] = node.args
-        "((#{ref_fn.(l)}) / (#{ref_fn.(r)}))"
+        wrap_out.("((#{c_ref.(l)}) / (#{c_ref.(r)}))")
 
       :pow ->
         [l, r] = node.args
-        lv = ref_fn.(l)
+        lv = c_ref.(l)
 
-        case Map.fetch!(all_nodes, r) do
-          %{op: :constant, value: v} when v == 2 or v == 2.0 ->
-            "((#{lv}) * (#{lv}))"
+        expr =
+          case Map.fetch!(all_nodes, r) do
+            %{op: :constant, value: v} when v == 2 or v == 2.0 ->
+              "((#{lv}) * (#{lv}))"
 
-          %{op: :constant, value: v} when v == 3 or v == 3.0 ->
-            "((#{lv}) * (#{lv}) * (#{lv}))"
+            %{op: :constant, value: v} when v == 3 or v == 3.0 ->
+              "((#{lv}) * (#{lv}) * (#{lv}))"
 
-          _ ->
-            "((#{lv}) ** (#{ref_fn.(r)}))"
-        end
+            _ ->
+              "((#{lv}) ** (#{c_ref.(r)}))"
+          end
+
+        wrap_out.(expr)
 
       :atan2 ->
         [l, r] = node.args
-        "atan2(#{ref_fn.(l)}, #{ref_fn.(r)})"
+        wrap_out.("atan2(#{c_ref.(l)}, #{c_ref.(r)})")
 
       :max ->
         [l, r] = node.args
 
         if Types.float_type?(node.type) do
-          "_dfm_fmax(#{ref_fn.(l)}, #{ref_fn.(r)})"
+          wrap_out.("_dfm_fmax(#{c_ref.(l)}, #{c_ref.(r)})")
         else
           "max(#{ref_fn.(l)}, #{ref_fn.(r)})"
         end
@@ -813,7 +843,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
         [l, r] = node.args
 
         if Types.float_type?(node.type) do
-          "_dfm_fmin(#{ref_fn.(l)}, #{ref_fn.(r)})"
+          wrap_out.("_dfm_fmin(#{c_ref.(l)}, #{c_ref.(r)})")
         else
           "min(#{ref_fn.(l)}, #{ref_fn.(r)})"
         end
@@ -823,7 +853,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
         cond do
           Types.float_type?(node.type) ->
-            "_dfm_frem(#{ref_fn.(l)}, #{ref_fn.(r)})"
+            wrap_out.("_dfm_frem(#{c_ref.(l)}, #{c_ref.(r)})")
 
           Types.signed_int_type?(node.type) ->
             "_dfm_srem(#{ref_fn.(l)}, #{ref_fn.(r)})"
@@ -863,54 +893,54 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
       :equal ->
         [l, r] = node.args
-        "(#{ref_fn.(l)}).eq(#{ref_fn.(r)}).cast[DType.uint8]()"
+        "(#{c_ref.(l)}).eq(#{c_ref.(r)}).cast[DType.uint8]()"
 
       :not_equal ->
         [l, r] = node.args
-        "(~((#{ref_fn.(l)}).eq(#{ref_fn.(r)}))).cast[DType.uint8]()"
+        "(~((#{c_ref.(l)}).eq(#{c_ref.(r)}))).cast[DType.uint8]()"
 
       :greater ->
         [l, r] = node.args
-        "(#{ref_fn.(l)}).gt(#{ref_fn.(r)}).cast[DType.uint8]()"
+        "(#{c_ref.(l)}).gt(#{c_ref.(r)}).cast[DType.uint8]()"
 
       :less ->
         [l, r] = node.args
-        "(#{ref_fn.(l)}).lt(#{ref_fn.(r)}).cast[DType.uint8]()"
+        "(#{c_ref.(l)}).lt(#{c_ref.(r)}).cast[DType.uint8]()"
 
       :greater_equal ->
         [l, r] = node.args
-        "(#{ref_fn.(l)}).ge(#{ref_fn.(r)}).cast[DType.uint8]()"
+        "(#{c_ref.(l)}).ge(#{c_ref.(r)}).cast[DType.uint8]()"
 
       :less_equal ->
         [l, r] = node.args
-        "(#{ref_fn.(l)}).le(#{ref_fn.(r)}).cast[DType.uint8]()"
+        "(#{c_ref.(l)}).le(#{c_ref.(r)}).cast[DType.uint8]()"
 
       :logical_and ->
         [l, r] = node.args
-        zl = lit(0, Map.fetch!(all_nodes, l).type, width)
-        zr = lit(0, Map.fetch!(all_nodes, r).type, width)
-        "(((#{ref_fn.(l)}).ne(#{zl})) & ((#{ref_fn.(r)}).ne(#{zr}))).cast[DType.uint8]()"
+        zl = lit(0, Types.compute_type(Map.fetch!(all_nodes, l).type), width)
+        zr = lit(0, Types.compute_type(Map.fetch!(all_nodes, r).type), width)
+        "(((#{c_ref.(l)}).ne(#{zl})) & ((#{c_ref.(r)}).ne(#{zr}))).cast[DType.uint8]()"
 
       :logical_or ->
         [l, r] = node.args
-        zl = lit(0, Map.fetch!(all_nodes, l).type, width)
-        zr = lit(0, Map.fetch!(all_nodes, r).type, width)
-        "(((#{ref_fn.(l)}).ne(#{zl})) | ((#{ref_fn.(r)}).ne(#{zr}))).cast[DType.uint8]()"
+        zl = lit(0, Types.compute_type(Map.fetch!(all_nodes, l).type), width)
+        zr = lit(0, Types.compute_type(Map.fetch!(all_nodes, r).type), width)
+        "(((#{c_ref.(l)}).ne(#{zl})) | ((#{c_ref.(r)}).ne(#{zr}))).cast[DType.uint8]()"
 
       :logical_xor ->
         [l, r] = node.args
-        zl = lit(0, Map.fetch!(all_nodes, l).type, width)
-        zr = lit(0, Map.fetch!(all_nodes, r).type, width)
-        "(((#{ref_fn.(l)}).ne(#{zl})) ^ ((#{ref_fn.(r)}).ne(#{zr}))).cast[DType.uint8]()"
+        zl = lit(0, Types.compute_type(Map.fetch!(all_nodes, l).type), width)
+        zr = lit(0, Types.compute_type(Map.fetch!(all_nodes, r).type), width)
+        "(((#{c_ref.(l)}).ne(#{zl})) ^ ((#{c_ref.(r)}).ne(#{zr}))).cast[DType.uint8]()"
 
       :select ->
         [p, t, f] = node.args
-        zp = lit(0, Map.fetch!(all_nodes, p).type, width)
-        "(#{ref_fn.(p)}).ne(#{zp}).select(#{ref_fn.(t)}, #{ref_fn.(f)})"
+        zp = lit(0, Types.compute_type(Map.fetch!(all_nodes, p).type), width)
+        wrap_out.("(#{c_ref.(p)}).ne(#{zp}).select(#{c_ref.(t)}, #{c_ref.(f)})")
 
       :clip ->
         [x, lo, hi] = node.args
-        "min(max(#{ref_fn.(x)}, #{ref_fn.(lo)}), #{ref_fn.(hi)})"
+        wrap_out.("min(max(#{c_ref.(x)}, #{c_ref.(lo)}), #{c_ref.(hi)})")
 
       other ->
         raise ArgumentError, "unsupported fused op in Mojo codegen: #{inspect(other)} (#{scalar})"
@@ -979,27 +1009,31 @@ defmodule DarkFlameMaster.Codegen.Ops do
   end
 
   defp emit_sym_constant({:poly, expr}, type, width) do
-    scalar = "#{Types.mojo_scalar(type)}(#{SymDim.to_mojo_int(expr)})"
+    ct = Types.compute_type(type)
+    scalar = Types.from_compute("#{Types.mojo_scalar(ct)}(#{SymDim.to_mojo_int(expr)})", type)
     if width, do: "SIMD[#{Types.mojo_dtype(type)}, #{width}](#{scalar})", else: scalar
   end
 
   defp emit_sym_constant({:inv, num, den_sym}, type, width) do
-    num_lit = Types.format_literal(num, type)
-    den_expr = "#{Types.mojo_scalar(type)}(#{SymDim.to_mojo_int(den_sym)})"
-    scalar = "(#{num_lit} / #{den_expr})"
+    ct = Types.compute_type(type)
+    num_lit = Types.format_literal(num, ct)
+    den_expr = "#{Types.mojo_scalar(ct)}(#{SymDim.to_mojo_int(den_sym)})"
+    scalar = Types.from_compute("(#{num_lit} / #{den_expr})", type)
     if width, do: "SIMD[#{Types.mojo_dtype(type)}, #{width}](#{scalar})", else: scalar
   end
 
   defp emit_iota(shape, nil, type, idx_var) do
     _ = shape
-    "#{Types.mojo_scalar(type)}(#{idx_var})"
+    ct = Types.compute_type(type)
+    Types.from_compute("#{Types.mojo_scalar(ct)}(#{idx_var})", type)
   end
 
   defp emit_iota(shape, axis, type, idx_var) do
     dims = Tuple.to_list(shape)
     strides = Types.row_major_strides(shape)
     coord = coord_expr(idx_var, axis, dims, strides)
-    "#{Types.mojo_scalar(type)}(#{coord})"
+    ct = Types.compute_type(type)
+    Types.from_compute("#{Types.mojo_scalar(ct)}(#{coord})", type)
   end
 
   defp emit_eye(shape, type, idx_var) do
@@ -1101,19 +1135,43 @@ defmodule DarkFlameMaster.Codegen.Ops do
     cmp_block = fn idx_a, idx_b, res_var, ind ->
       case st.op do
         :sort ->
+          va_expr =
+            Types.to_compute(
+              "#{out_buf}[unsafe_offset=_base + (#{idx_a}) * #{stride_s}]",
+              st.input_type
+            )
+
+          vb_expr =
+            Types.to_compute(
+              "#{out_buf}[unsafe_offset=_base + (#{idx_b}) * #{stride_s}]",
+              st.input_type
+            )
+
           """
-          #{ind}var _va_#{res_var} = #{out_buf}[unsafe_offset=_base + (#{idx_a}) * #{stride_s}]
-          #{ind}var _vb_#{res_var} = #{out_buf}[unsafe_offset=_base + (#{idx_b}) * #{stride_s}]
+          #{ind}var _va_#{res_var} = #{va_expr}
+          #{ind}var _vb_#{res_var} = #{vb_expr}
           #{ind}var #{res_var} = #{val_lt.("_va_#{res_var}", "_vb_#{res_var}")}
           """
           |> String.trim_trailing()
 
         :argsort ->
+          va_expr =
+            Types.to_compute(
+              "#{in_buf}[unsafe_offset=_base + _ia_#{res_var} * #{stride_s}]",
+              st.input_type
+            )
+
+          vb_expr =
+            Types.to_compute(
+              "#{in_buf}[unsafe_offset=_base + _ib_#{res_var} * #{stride_s}]",
+              st.input_type
+            )
+
           """
           #{ind}var _ia_#{res_var} = Int(#{out_buf}[unsafe_offset=_base + (#{idx_a}) * #{stride_s}])
           #{ind}var _ib_#{res_var} = Int(#{out_buf}[unsafe_offset=_base + (#{idx_b}) * #{stride_s}])
-          #{ind}var _va_#{res_var} = #{in_buf}[unsafe_offset=_base + _ia_#{res_var} * #{stride_s}]
-          #{ind}var _vb_#{res_var} = #{in_buf}[unsafe_offset=_base + _ib_#{res_var} * #{stride_s}]
+          #{ind}var _va_#{res_var} = #{va_expr}
+          #{ind}var _vb_#{res_var} = #{vb_expr}
           #{ind}var #{res_var} = #{val_lt.("_va_#{res_var}", "_vb_#{res_var}")} or (#{val_eq.("_va_#{res_var}", "_vb_#{res_var}")} and (_ia_#{res_var} < _ib_#{res_var}))
           """
           |> String.trim_trailing()
