@@ -11,7 +11,7 @@ Nx.defn -> SSA IR + Fusion -> Mojo Source -> AOT Shared Lib -> C NIF
 ```
 
 - **Graph Fusion & Dynamic Dimensions**: Lowers `Nx.defn` graphs into SSA IR, elides view copies, fuses elementwise chains, MatMul epilogues, `RMSNorm`, `Softmax`, and `FlashAttention`, and supports symbolic dynamic dimensions via `DarkFlameMaster.compile/3` and `DarkFlameMaster.jit/2`.
-- **Native Mojo Codegen & Inline Custom Kernels**: Generates multi-core CPU SIMD and GPU (Apple Silicon Metal, NVIDIA CUDA, AMD ROCm) Mojo code, and lets you drop raw `~MOJO` kernels directly into `Nx.defn` via `mojo_kernel/2` with Elixir `file:line` compiler error mapping.
+- **Native Mojo Codegen & Inline Custom Kernels**: Generates multi-core CPU SIMD and multi-GPU (`device_id`, Apple Silicon Metal, NVIDIA CUDA, AMD ROCm) Mojo code across standard dtypes plus FP8 (`:f8_e4m3fn`, `:f8`), complex (`:c64`, `:c128`), native FFT, and single-kernel `eigh`/`svd`, and lets you drop raw `~MOJO` kernels directly into `Nx.defn` via `mojo_kernel/2` with Elixir `file:line` compiler error mapping.
 - **AOT Cache & Always-Portable Runtime**: Builds self-contained, relative-rpath shared libraries (`@loader_path` / `$ORIGIN` plus bundled Mojo runtime libraries) via `mojo build --emit shared-lib`, supports precompilation into `priv/dfm_kernels` via `mix dfm.compile`, and runs through a minimal C NIF with device-resident `DarkFlameMaster.Backend` tensors.
 
 ## Usage
@@ -33,7 +33,7 @@ x = Nx.linspace(-3.0, 3.0, n: 1_000_000, type: :f32)
 # Multi-core CPU SIMD
 y_cpu = Nx.Defn.jit_apply(&MyKernels.gelu/1, [x], compiler: DarkFlameMaster, target: :cpu)
 
-# GPU (Apple Silicon Metal / NVIDIA CUDA / AMD ROCm)
+# GPU (Apple Silicon Metal / NVIDIA CUDA / AMD ROCm; pass device_id: 1 for multi-GPU)
 y_gpu = Nx.Defn.jit_apply(&MyKernels.gelu/1, [x], compiler: DarkFlameMaster, target: :gpu)
 ```
 

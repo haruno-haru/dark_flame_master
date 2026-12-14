@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Multi-GPU device enumeration (`DarkFlameMaster.gpu_devices/0`, `DarkFlameMaster.gpu_device_count/0`), per-device runtime contexts, and explicit `device_id` selection across compiler options, `DarkFlameMaster.Backend`, and `DarkFlameMaster.GPU`.
+- Native FP8 (`:f8_e4m3fn` and `:f8` E5M2) dtype support across CPU SIMD and GPU kernels with Float32 accumulation and exact IEEE E5M2 infinity/NaN preservation.
+- Complex (`:c64` on CPU/GPU and `:c128` on CPU and non-Metal GPUs) dtype support across elementwise arithmetic, transcendentals, reductions, dot/conv, data movement, control flow, and `Nx.Random.uniform`.
+- Native CPU and GPU 1D/2D/real FFT kernels (`Nx.fft`, `Nx.ifft`, `Nx.fft2`, `Nx.ifft2`, `Nx.rfft`, `Nx.irfft`) using shared-memory Radix-2, global-memory Radix-2, Bluestein Chirp-Z, and parallel DFT.
+- Native single-kernel CPU and GPU `Nx.LinAlg.eigh` (real symmetric and complex Hermitian) and `Nx.LinAlg.svd` (real rectangular/square, full and reduced), unlocking fast GPU execution for `matrix_rank`, `pinv`, and `least_squares`.
 - Apache-2.0 `LICENSE`, `ex_doc` documentation configuration, and `CHANGELOG.md`.
 - Precompiled NIF distribution configuration via `cc_precompiler` (OTP NIF 2.16 baseline) and GitHub Actions CI/precompile workflows.
 - Apple A-series and unrecognized Apple Silicon GPU fallback accelerator resolution (`Apple A->M` mapping, direct Metal 8x8 matmul, and `mha_gpu_naive` attention dispatch).
