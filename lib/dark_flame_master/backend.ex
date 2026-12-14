@@ -56,7 +56,10 @@ defmodule DarkFlameMaster.Backend do
     :erf_inv,
     :acos,
     :asin,
-    :atan
+    :atan,
+    :conjugate,
+    :real,
+    :imag
   ]
 
   @binary_ops [
@@ -87,9 +90,6 @@ defmodule DarkFlameMaster.Backend do
   ]
 
   @unsupported_complex_ops [
-    conjugate: 2,
-    real: 2,
-    imag: 2,
     fft: 3,
     ifft: 3
   ]

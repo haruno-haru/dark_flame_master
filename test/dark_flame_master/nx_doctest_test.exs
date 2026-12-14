@@ -13,14 +13,9 @@ defmodule DarkFlameMaster.NxDoctestTest do
     :ok
   end
 
-  # Complex types (c64/c128), f8/f8_e4m3fn, FFT, and raw pointer IPC are not yet implemented.
+  # FFT (pending), sub-byte dtypes (u2/u4/s2/s4), and raw pointer IPC are not yet implemented.
   @not_supported [
     :moduledoc,
-    complex: 2,
-    conjugate: 1,
-    real: 1,
-    imag: 1,
-    phase: 1,
     fft: 2,
     ifft: 2,
     fft2: 2,
@@ -29,13 +24,10 @@ defmodule DarkFlameMaster.NxDoctestTest do
     irfft: 2,
     from_pointer: 4,
     to_pointer: 2,
-    # Doctests that include complex/f8/sub-byte examples alongside real ones (real equivalents verified in NxOpsConformanceTest)
+    # Doctests that include sub-byte (u2/u4/s2/s4) examples alongside standard types
     as_type: 2,
     bit_size: 1,
     bitcast: 2,
-    conv: 3,
-    is_nan: 1,
-    is_infinity: 1,
     sigil_MAT: 2,
     sigil_VEC: 2,
     tensor: 2,

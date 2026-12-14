@@ -20,6 +20,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   def generate(%Graph{} = graph, opts \\ []) do
     math_imports = Ops.required_math_imports(graph)
     bit_imports = Ops.required_bit_imports(graph)
+    complex_imports = Ops.required_complex_imports(graph)
     uses_bitcast? = Ops.uses_bitcast?(graph)
     helper_defs = Ops.helper_definitions(graph)
     uses_matmul? = uses_linalg_matmul?(graph)
@@ -104,6 +105,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           if(uses_bitcast?, do: "from std.memory import bitcast"),
           if(uses_atomic?, do: "from std.atomic import Atomic"),
           if(bit_imports != [], do: "from std.bit import #{Enum.join(bit_imports, ", ")}"),
+          if(complex_imports != [],
+            do: "from std.complex import #{Enum.join(complex_imports, ", ")}"
+          ),
           if(math_imports != [], do: "from std.math import #{Enum.join(math_imports, ", ")}")
         ] ++ custom_imports
       )
@@ -580,9 +584,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_lifecycle_entry(graph, launch_stmts, scratch) do
     in_views =
       Enum.map_join(graph.inputs, "\n", fn inp ->
-        dt = Types.mojo_dtype(inp.type)
-        sc = Types.mojo_scalar(inp.type)
-        cnt = SymDim.to_mojo_int(SymDim.max_one(inp.size))
+        dt = Types.buffer_dtype(inp.type)
+        sc = Types.buffer_scalar(inp.type)
+        cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(inp.size), inp.type))
 
         """
                 var _raw_in_#{inp.node_id} = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(dev_ins[unsafe_offset=#{inp.slot}]))
@@ -593,9 +597,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     out_views =
       Enum.map_join(graph.outputs, "\n", fn out ->
-        dt = Types.mojo_dtype(out.type)
-        sc = Types.mojo_scalar(out.type)
-        cnt = SymDim.to_mojo_int(SymDim.max_one(out.size))
+        dt = Types.buffer_dtype(out.type)
+        sc = Types.buffer_scalar(out.type)
+        cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(out.size), out.type))
 
         """
                 var _raw_out_#{out.slot} = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(dev_outs[unsafe_offset=#{out.slot}]))
@@ -609,9 +613,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.uniq_by(& &1.node_id)
       |> Enum.reject(fn out -> Enum.any?(graph.inputs, &(&1.node_id == out.node_id)) end)
       |> Enum.map_join("\n", fn out ->
-        dt = Types.mojo_dtype(out.type)
-        sc = Types.mojo_scalar(out.type)
-        cnt = SymDim.to_mojo_int(SymDim.max_one(out.size))
+        dt = Types.buffer_dtype(out.type)
+        sc = Types.buffer_scalar(out.type)
+        cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(out.size), out.type))
 
         "        var d_#{out.node_id} = DeviceBuffer[#{dt}](ctx[], _raw_out_#{out.slot}[].unsafe_ptr().unsafe_bitcast[#{sc}](), #{cnt}, owning=False)"
       end)
@@ -633,9 +637,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     temp_views =
       Enum.map_join(all_scratch_bufs, "\n", fn tmp ->
-        dt = Types.mojo_dtype(tmp.type)
-        sc = Types.mojo_scalar(tmp.type)
-        cnt = SymDim.to_mojo_int(SymDim.max_one(tmp.size))
+        dt = Types.buffer_dtype(tmp.type)
+        sc = Types.buffer_scalar(tmp.type)
+        cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(tmp.size), tmp.type))
         off = SymDim.to_mojo_int(Map.fetch!(scratch.temp_offsets, tmp.node_id))
 
         "        var d_#{tmp.node_id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{off}).unsafe_bitcast[#{sc}](), #{cnt}, owning=False)"
@@ -755,8 +759,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp emit_stage_kernel({:view_alias, st}, _all_nodes, _scratch, _cg_ctx) do
-    dt = Types.mojo_dtype(st.type)
-    cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+    dt = Types.buffer_dtype(st.type)
+    cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(st.size), st.type))
 
     launch =
       "        var d_#{st.out_node} = DeviceBuffer[#{dt}](ctx[], d_#{st.src}.unsafe_ptr(), #{cnt}, owning=False)"
@@ -885,6 +889,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
     emit_gpu_custom_kernel(st, all_nodes)
   end
 
+  defp dev_arg(id, type) do
+    if Types.complex_type?(type) do
+      sc = Types.mojo_scalar(type)
+      "Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{id}.unsafe_ptr()))"
+    else
+      "d_#{id}"
+    end
+  end
+
   defp with_dim_params(base_params, base_args, body_code) do
     dims = Ops.used_dim_indices(body_code)
     dim_params = Enum.map(dims, fn i -> "    _dim_#{i}: Int64," end)
@@ -929,6 +942,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     cast_elem = fn expr ->
       cond do
+        st.op in [:all, :any] and Types.complex_type?(st.input_type) ->
+          cz = Types.format_literal(0, Types.complex_component_type(st.input_type))
+          "(UInt8(1) if ((#{expr}).re != #{cz} or (#{expr}).im != #{cz}) else UInt8(0))"
+
         st.op in [:all, :any] ->
           "(UInt8(1) if (#{Types.to_compute(expr, st.input_type)}) != #{zero_in} else UInt8(0))"
 
@@ -944,10 +961,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     update =
       case st.op do
         :sum ->
-          "_acc += #{next_val}"
+          "_acc = _acc + #{next_val}"
 
         :product ->
-          "_acc *= #{next_val}"
+          "_acc = _acc * #{next_val}"
 
         :all ->
           "_acc = _acc & #{next_val}"
@@ -1024,7 +1041,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     launch =
-      "        ctx[].enqueue_function[#{kname}](d_#{st.input}, d_#{st.out_node}, grid_dim=#{SymDim.to_mojo_int(st.size)}, block_dim=#{tpb})"
+      "        ctx[].enqueue_function[#{kname}](#{dev_arg(st.input, st.input_type)}, #{dev_arg(st.out_node, st.type)}, grid_dim=#{SymDim.to_mojo_int(st.size)}, block_dim=#{tpb})"
       |> guard_launch([st.size])
 
     {kernel, launch}
@@ -1052,6 +1069,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     cast_elem = fn expr ->
       cond do
+        st.op in [:all, :any] and Types.complex_type?(st.input_type) ->
+          cz = Types.format_literal(0, Types.complex_component_type(st.input_type))
+          "(UInt8(1) if ((#{expr}).re != #{cz} or (#{expr}).im != #{cz}) else UInt8(0))"
+
         st.op in [:all, :any] ->
           "(UInt8(1) if (#{Types.to_compute(expr, st.input_type)}) != #{zero_in} else UInt8(0))"
 
@@ -1097,10 +1118,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     update =
       case st.op do
         :sum ->
-          "_acc += #{next_val}"
+          "_acc = _acc + #{next_val}"
 
         :product ->
-          "_acc *= #{next_val}"
+          "_acc = _acc * #{next_val}"
 
         :all ->
           "_acc = _acc & #{next_val}"
@@ -1139,7 +1160,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.input}", "d_#{st.out_node}"],
+        [dev_arg(st.input, st.input_type), dev_arg(st.out_node, st.type)],
         body
       )
 
@@ -1177,7 +1198,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {params, call_args} =
       with_dim_params(
         ["    b_out: Pointer[#{out_sc}, MutAnyOrigin],"],
-        ["d_#{st.out_node}"],
+        [dev_arg(st.out_node, st.type)],
         body
       )
 
@@ -1411,7 +1432,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_acc: Pointer[#{sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.input}", "d_#{st.acc}", "d_#{st.out_node}"],
+        [dev_arg(st.input, st.type), dev_arg(st.acc, st.type), dev_arg(st.out_node, st.type)],
         body
       )
 
@@ -1488,10 +1509,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     update_stmt =
       case base_op do
         :sum ->
-          "_acc += _wval"
+          "_acc = _acc + _wval"
 
         :product ->
-          "_acc *= _wval"
+          "_acc = _acc * _wval"
 
         :reduce_max ->
           if(Types.float_type?(acc_type),
@@ -1532,7 +1553,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.input}", "d_#{st.out_node}"],
+        [dev_arg(st.input, st.input_type), dev_arg(st.out_node, st.type)],
         body
       )
 
@@ -1622,7 +1643,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_acc: Pointer[#{sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.input}", "d_#{st.acc}", "d_#{st.out_node}"],
+        [dev_arg(st.input, st.type), dev_arg(st.acc, st.type), dev_arg(st.out_node, st.type)],
         body
       )
 
@@ -1674,7 +1695,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_init: Pointer[#{out_sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.init_value}", "d_#{st.out_node}"],
+        [dev_arg(st.init_value, st.type), dev_arg(st.out_node, st.type)],
         fill_body
       )
 
@@ -1703,7 +1724,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         "                b_out[unsafe_offset=_best_flat] = #{Types.from_compute(sum_e, st.type)}"
       else
-        "                b_out[unsafe_offset=_best_flat] += b_src[unsafe_offset=_s]"
+        "                b_out[unsafe_offset=_best_flat] = b_out[unsafe_offset=_best_flat] + b_src[unsafe_offset=_s]"
       end
 
     cmp_op = if st.op == :window_scatter_max, do: ">=", else: "<="
@@ -1824,7 +1845,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_init: Pointer[#{out_sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.input}", "d_#{st.source}", "d_#{st.init_value}", "d_#{st.out_node}"],
+        [
+          dev_arg(st.input, st.input_type),
+          dev_arg(st.source, st.type),
+          dev_arg(st.init_value, st.type),
+          dev_arg(st.out_node, st.type)
+        ],
         scat_body
       )
 
@@ -2058,7 +2084,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          [
            "            if _in_b:",
            "                for _ci_g in range(#{SymDim.to_mojo_int(c_in_g)}):",
-           "                    _acc += #{in_val} * #{ker_val}",
+           "                    _acc = _acc + #{in_val} * #{ker_val}",
            "        b_out[unsafe_offset=_o] = #{out_val}"
          ])
       |> Enum.join("\n")
@@ -2070,7 +2096,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_ker: Pointer[#{ker_sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.input}", "d_#{st.kernel}", "d_#{st.out_node}"],
+        [
+          dev_arg(st.input, st.input_type),
+          dev_arg(st.kernel, st.kernel_type),
+          dev_arg(st.out_node, st.type)
+        ],
         body
       )
 
@@ -2162,7 +2192,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               for _i in range(#{m_s}):
                   var _sum = #{b_load}
                   for _j in range(_i):
-                      _sum -= #{a_ij} * #{x_j}
+                      _sum = _sum - #{a_ij} * #{x_j}
                   b_out[unsafe_offset=#{bx_off.("_i")}] = #{x_i}
       """
       |> String.trim_trailing()
@@ -2174,7 +2204,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_b: Pointer[#{sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.a}", "d_#{st.b}", "d_#{st.out_node}"],
+        [dev_arg(st.a, st.type), dev_arg(st.b, st.type), dev_arg(st.out_node, st.type)],
         body
       )
 
@@ -2219,7 +2249,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     last_out = List.last(out_dims)
 
     vec4_inner? =
-      rank >= 2 and List.last(st.axes) == rank - 1 and
+      not Types.complex_type?(st.type) and
+        rank >= 2 and List.last(st.axes) == rank - 1 and
         SymDim.static_int?(last_out) and rem(last_out, @vec_width) == 0 and
         SymDim.divisible_by?(st.size, @vec_width) and not SymDim.static_eq?(st.size, 0)
 
@@ -2274,7 +2305,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             "    b_in: Pointer[#{sc}, MutAnyOrigin],",
             "    b_out: Pointer[#{sc}, MutAnyOrigin],"
           ],
-          ["d_#{st.input}", "d_#{st.out_node}"],
+          [dev_arg(st.input, st.type), dev_arg(st.out_node, st.type)],
           body
         )
 
@@ -2383,7 +2414,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_in: Pointer[#{sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
         ] ++ dyn_params,
-        ["d_#{st.input}", "d_#{st.out_node}"] ++ dyn_args,
+        [dev_arg(st.input, st.type), dev_arg(st.out_node, st.type)] ++ dyn_args,
         body
       )
 
@@ -2491,7 +2522,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_slice: Pointer[#{sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
         ] ++ dyn_params,
-        ["d_#{st.target}", "d_#{st.slice}", "d_#{st.out_node}"] ++ dyn_args,
+        [
+          dev_arg(st.target, st.type),
+          dev_arg(st.slice, st.type),
+          dev_arg(st.out_node, st.type)
+        ] ++ dyn_args,
         body
       )
 
@@ -2549,7 +2584,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_in: Pointer[#{sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.input}", "d_#{st.out_node}"],
+        [dev_arg(st.input, st.type), dev_arg(st.out_node, st.type)],
         body
       )
 
@@ -2641,7 +2676,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_pad: Pointer[#{sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.input}", "d_#{st.pad_value}", "d_#{st.out_node}"],
+        [
+          dev_arg(st.input, st.type),
+          dev_arg(st.pad_value, st.type),
+          dev_arg(st.out_node, st.type)
+        ],
         body
       )
 
@@ -2728,7 +2767,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_idx: Pointer[#{idx_sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.input}", "d_#{st.indices}", "d_#{st.out_node}"],
+        [dev_arg(st.input, st.type), "d_#{st.indices}", dev_arg(st.out_node, st.type)],
         body
       )
 
@@ -2779,7 +2818,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_target: Pointer[#{sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.target}", "d_#{st.out_node}"],
+        [dev_arg(st.target, st.type), dev_arg(st.out_node, st.type)],
         copy_body
       )
 
@@ -2888,7 +2927,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
                 "                b_out[unsafe_offset=_base + _rem_off] = #{Types.from_compute(sum_e, st.type)}"
               else
-                "                b_out[unsafe_offset=_base + _rem_off] += b_upd[unsafe_offset=#{upd_idx}]"
+                "                b_out[unsafe_offset=_base + _rem_off] = b_out[unsafe_offset=_base + _rem_off] + b_upd[unsafe_offset=#{upd_idx}]"
               end
 
             :indexed_put ->
@@ -2922,7 +2961,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_upd: Pointer[#{sc}, MutAnyOrigin],",
           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.indices}", "d_#{st.updates}", "d_#{st.out_node}"],
+        ["d_#{st.indices}", dev_arg(st.updates, st.type), dev_arg(st.out_node, st.type)],
         scat_body
       )
 
@@ -2991,7 +3030,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
               "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
             ],
-            ["d_#{inp.id}", "d_#{st.out_node}"],
+            [dev_arg(inp.id, inp.type), dev_arg(st.out_node, st.type)],
             body
           )
 
@@ -3699,8 +3738,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
       if is_binary(spec.gpu_launch) do
         view_bind = fn var_name, nid ->
           node = Map.fetch!(all_nodes, nid)
-          dt = Types.mojo_dtype(node.type)
-          cnt = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(node.shape)))
+          dt = Types.buffer_dtype(node.type)
+
+          cnt =
+            SymDim.to_mojo_int(
+              Types.buffer_elem_count(SymDim.max_one(Types.shape_size(node.shape)), node.type)
+            )
 
           "            var #{var_name} = DeviceBuffer[#{dt}](ctx[], d_#{nid}.unsafe_ptr(), #{cnt}, owning=False)"
         end
@@ -3741,7 +3784,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
         )
       else
         dyn_args = Enum.map(spec.dynamic_args, &SymDim.to_mojo_i64/1)
-        dev_args = Enum.join(Enum.map(st.inputs ++ st.outputs, &"d_#{&1}") ++ dyn_args, ", ")
+
+        buf_args =
+          Enum.map(st.inputs ++ st.outputs, fn nid ->
+            dev_arg(nid, Map.fetch!(all_nodes, nid).type)
+          end)
+
+        dev_args = Enum.join(buf_args ++ dyn_args, ", ")
         {grid_str, grid_exprs} = format_gpu_dim(spec.grid_dim)
         {block_str, _block_exprs} = format_gpu_dim(spec.block_dim)
 
@@ -3929,7 +3978,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     {params, call_args} =
-      with_dim_params(base_params, Enum.map(st.inputs ++ [st.out_node], &"d_#{&1}"), body)
+      with_dim_params(
+        base_params,
+        Enum.map(st.inputs, &dev_arg(&1, Map.fetch!(all_nodes, &1).type)) ++
+          [dev_arg(st.out_node, st.type)],
+        body
+      )
 
     kernel =
       """
@@ -4354,7 +4408,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var acc = #{zero}
               var a_row = row * #{k_e}
               for kk in range(#{k_e}):
-                  acc += #{a_val} * #{b_val}
+                  acc = acc + #{a_val} * #{b_val}
               c[unsafe_offset=row * #{n_e} + col] = #{c_val}
       """
       |> String.trim_trailing()
@@ -4366,7 +4420,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b: Pointer[#{sc}, MutAnyOrigin],",
           "    c: Pointer[#{sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.lhs}", "d_#{st.rhs}", "d_#{st.out_node}"],
+        [dev_arg(st.lhs, st.type), dev_arg(st.rhs, st.type), dev_arg(st.out_node, st.type)],
         body
       )
 
@@ -4422,7 +4476,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var a_row = batch * #{mk_e} + row * #{k_e}
               var b_base = batch * #{kn_e}
               for kk in range(#{k_e}):
-                  acc += #{a_val} * #{b_val}
+                  acc = acc + #{a_val} * #{b_val}
               c[unsafe_offset=batch * #{mn_e} + row * #{n_e} + col] = #{c_val}
       """
       |> String.trim_trailing()
@@ -4434,7 +4488,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b: Pointer[#{sc}, MutAnyOrigin],",
           "    c: Pointer[#{sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.lhs}", "d_#{st.rhs}", "d_#{st.out_node}"],
+        [dev_arg(st.lhs, st.type), dev_arg(st.rhs, st.type), dev_arg(st.out_node, st.type)],
         body
       )
 
@@ -4527,7 +4581,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _r_base = #{join.(rhs_base_terms)}
               var _acc = #{zero}
               for _k in range(#{SymDim.to_mojo_int(c_size)}):
-                  _acc += #{l_val} * #{r_val}
+                  _acc = _acc + #{l_val} * #{r_val}
               c[unsafe_offset=_o] = #{c_val}
       """
       |> String.trim_trailing()
@@ -4539,7 +4593,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b: Pointer[#{r_sc}, MutAnyOrigin],",
           "    c: Pointer[#{o_sc}, MutAnyOrigin],"
         ],
-        ["d_#{st.lhs}", "d_#{st.rhs}", "d_#{st.out_node}"],
+        [
+          dev_arg(st.lhs, st.lhs_type),
+          dev_arg(st.rhs, st.rhs_type),
+          dev_arg(st.out_node, st.type)
+        ],
         body
       )
 
@@ -4580,10 +4638,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     pad = String.duplicate("    ", depth)
     [pred_id] = clause.pred_sub.output_ids
     pred_node = Map.fetch!(all_nodes, pred_id)
-    pred_zero = Types.format_literal(0, pred_node.type)
-    pred_ct = Types.compute_type(pred_node.type)
-    pred_cmp_zero = Types.format_literal(0, pred_ct)
-    pred_cmp_val = Types.to_compute("_gpred_#{pred_id}", pred_node.type)
+
+    {pred_read, truthy_cond, _falsy_cond} =
+      emit_gpu_pred_read("_gpred_#{pred_id}", pred_id, pred_node.type, "        ")
 
     {pk_list, p_launch} = emit_gpu_stage_list(clause.pred_sub.stages, all_nodes, scratch, cg_ctx)
 
@@ -4593,19 +4650,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {ek_list, e_launch} =
       emit_gpu_cond_chain(rest, else_sub, out_ids, all_nodes, scratch, cg_ctx, depth + 1)
 
-    pred_read =
-      """
-              var _gpred_#{pred_id} = #{pred_zero}
-              d_#{pred_id}.enqueue_copy_to(Pointer(to=_gpred_#{pred_id}))
-              ctx[].synchronize()
-      """
-      |> String.trim_trailing()
-
     launch =
       [
         indent_gpu_block(p_launch, pad),
         indent_gpu_block(pred_read, pad),
-        "#{pad}        if #{pred_cmp_val} != #{pred_cmp_zero}:",
+        "#{pad}        if #{truthy_cond}:",
         indent_gpu_block(b_launch, pad <> "    "),
         "#{pad}        else:",
         e_launch
@@ -4619,10 +4668,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_gpu_while(st, all_nodes, scratch, cg_ctx) do
     [cond_out_id] = st.cond_sub.output_ids
     cond_node = Map.fetch!(all_nodes, cond_out_id)
-    cond_zero = Types.format_literal(0, cond_node.type)
-    cond_ct = Types.compute_type(cond_node.type)
-    cond_cmp_zero = Types.format_literal(0, cond_ct)
-    cond_cmp_val = Types.to_compute("_wcond_#{st.id}", cond_node.type)
+
+    {cond_read_lines, _truthy_cond, falsy_cond} =
+      emit_gpu_pred_read("_wcond_#{st.id}", cond_out_id, cond_node.type, "            ")
 
     {ck_list, cond_launch} = emit_gpu_stage_list(st.cond_sub.stages, all_nodes, scratch, cg_ctx)
     {bk_list, body_launch} = emit_gpu_stage_list(st.body_sub.stages, all_nodes, scratch, cg_ctx)
@@ -4656,10 +4704,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     cond_read =
       """
-                  var _wcond_#{st.id} = #{cond_zero}
-                  d_#{cond_out_id}.enqueue_copy_to(Pointer(to=_wcond_#{st.id}))
-                  ctx[].synchronize()
-                  if #{cond_cmp_val} == #{cond_cmp_zero}:
+      #{cond_read_lines}
+                  if #{falsy_cond}:
                       break
       """
       |> String.trim_trailing()
@@ -4686,6 +4732,41 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     kernels = (ck_list ++ bk_list) |> Enum.reject(&(&1 == "")) |> Enum.join("\n\n")
     {kernels, launch}
+  end
+
+  defp emit_gpu_pred_read(var_name, buf_id, type, indent) do
+    zero = Types.format_literal(0, type)
+
+    if Types.complex_type?(type) do
+      comp_type = Types.complex_component_type(type)
+      comp_sc = Types.mojo_scalar(comp_type)
+      comp_zero = Types.format_literal(0, comp_type)
+
+      read =
+        """
+        #{indent}var #{var_name} = #{zero}
+        #{indent}d_#{buf_id}.enqueue_copy_to(Pointer[#{comp_sc}, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=#{var_name}))))
+        #{indent}ctx[].synchronize()
+        """
+        |> String.trim_trailing()
+
+      {read, "(#{var_name}.re != #{comp_zero} or #{var_name}.im != #{comp_zero})",
+       "(#{var_name}.re == #{comp_zero} and #{var_name}.im == #{comp_zero})"}
+    else
+      ct = Types.compute_type(type)
+      cmp_zero = Types.format_literal(0, ct)
+      cmp_val = Types.to_compute(var_name, type)
+
+      read =
+        """
+        #{indent}var #{var_name} = #{zero}
+        #{indent}d_#{buf_id}.enqueue_copy_to(Pointer(to=#{var_name}))
+        #{indent}ctx[].synchronize()
+        """
+        |> String.trim_trailing()
+
+      {read, "#{cmp_val} != #{cmp_zero}", "#{cmp_val} == #{cmp_zero}"}
+    end
   end
 
   defp emit_gpu_subgraph(sub, target_out_ids, all_nodes, scratch, cg_ctx) do

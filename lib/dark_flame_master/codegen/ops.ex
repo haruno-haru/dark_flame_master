@@ -42,6 +42,108 @@ defmodule DarkFlameMaster.Codegen.Ops do
     population_count: "pop_count"
   }
 
+  @complex_helper_deps %{
+    cexp: [],
+    clog: [],
+    csqrt: [],
+    ccbrt: [],
+    cpow: [:cexp, :clog],
+    csin: [],
+    ccos: [],
+    ctan: [],
+    csinh: [],
+    ccosh: [],
+    ctanh: [],
+    casin: [:clog, :csqrt],
+    cacos: [:clog, :csqrt],
+    catan: [:clog],
+    casinh: [:clog, :csqrt],
+    cacosh: [:clog, :csqrt],
+    catanh: [:clog],
+    csigmoid: [:cexp],
+    cexpm1: [:cexp],
+    clog1p: [:clog],
+    crsqrt: [:csqrt],
+    csign: []
+  }
+
+  @complex_helper_math %{
+    cexp: ["exp", "cos", "sin"],
+    clog: ["log", "atan2"],
+    csqrt: ["sqrt"],
+    ccbrt: ["cbrt", "atan2", "cos", "sin"],
+    cpow: [],
+    csin: ["sin", "cos", "sinh", "cosh"],
+    ccos: ["sin", "cos", "sinh", "cosh"],
+    ctan: ["sin", "cos", "tanh"],
+    csinh: ["sinh", "cosh", "sin", "cos"],
+    ccosh: ["sinh", "cosh", "sin", "cos"],
+    ctanh: ["tanh", "sin", "cos"],
+    casin: [],
+    cacos: [],
+    catan: [],
+    casinh: [],
+    cacosh: [],
+    catanh: [],
+    csigmoid: [],
+    cexpm1: [],
+    clog1p: [],
+    crsqrt: [],
+    csign: []
+  }
+
+  @complex_helper_order [
+    :cexp,
+    :clog,
+    :csqrt,
+    :ccbrt,
+    :cpow,
+    :csin,
+    :ccos,
+    :ctan,
+    :csinh,
+    :ccosh,
+    :ctanh,
+    :casin,
+    :cacos,
+    :catan,
+    :casinh,
+    :cacosh,
+    :catanh,
+    :csigmoid,
+    :cexpm1,
+    :clog1p,
+    :crsqrt,
+    :csign
+  ]
+
+  @doc """
+  Collects the sorted list of `std.complex` symbols required by all stages in `graph`.
+  """
+  @spec required_complex_imports(DarkFlameMaster.Graph.t()) :: [String.t()]
+  def required_complex_imports(graph) do
+    types =
+      (Map.values(graph.nodes) ++
+         Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
+           {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
+             Map.values(red.all_nodes)
+
+           _ ->
+             []
+         end))
+      |> Enum.map(& &1.type)
+
+    needed = collect_needed_helpers(graph)
+    uses_simd? = Enum.any?(needed, &Map.has_key?(@complex_helper_deps, &1))
+
+    [
+      if({:c, 64} in types, do: "ComplexFloat32"),
+      if({:c, 128} in types, do: "ComplexFloat64"),
+      if(uses_simd?, do: "ComplexSIMD")
+    ]
+    |> Enum.reject(&is_nil/1)
+  end
+
   @doc """
   Collects the sorted list of `std.math` symbols needed by all stages in a graph.
   """
@@ -51,7 +153,13 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
     e5m2_imports = if graph_uses_e5m2?(graph), do: ["isnan"], else: []
 
+    complex_helper_math_imports =
+      graph
+      |> collect_needed_helpers()
+      |> Enum.flat_map(&Map.get(@complex_helper_math, &1, []))
+
     (e5m2_imports ++
+       complex_helper_math_imports ++
        Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
          {:fused_elem, st} ->
            Enum.flat_map(st.nodes, &node_math_imports(&1, all_nodes))
@@ -91,11 +199,13 @@ defmodule DarkFlameMaster.Codegen.Ops do
   end
 
   defp node_math_imports(%{op: :is_nan, args: [cid]}, all_nodes) do
-    if Types.float_type?(Map.fetch!(all_nodes, cid).type), do: ["isnan"], else: []
+    t = Map.fetch!(all_nodes, cid).type
+    if Types.float_type?(t) or Types.complex_type?(t), do: ["isnan"], else: []
   end
 
   defp node_math_imports(%{op: :is_infinity, args: [cid]}, all_nodes) do
-    if Types.float_type?(Map.fetch!(all_nodes, cid).type), do: ["isinf"], else: []
+    t = Map.fetch!(all_nodes, cid).type
+    if Types.float_type?(t) or Types.complex_type?(t), do: ["isinf"], else: []
   end
 
   defp node_math_imports(%{op: op, type: type}, _all_nodes) when op in [:max, :min, :sign] do
@@ -109,6 +219,8 @@ defmodule DarkFlameMaster.Codegen.Ops do
   defp node_math_imports(%{op: :round, type: type}, _all_nodes) do
     if Types.float_type?(type), do: ["trunc", "isnan", "isinf"], else: []
   end
+
+  defp node_math_imports(%{op: _op, type: {:c, _}}, _all_nodes), do: []
 
   defp node_math_imports(%{op: op}, _all_nodes) do
     Map.get(@math_import_map, op, [])
@@ -191,18 +303,26 @@ defmodule DarkFlameMaster.Codegen.Ops do
   @spec helper_definitions(DarkFlameMaster.Graph.t()) :: String.t()
   def helper_definitions(graph) do
     needed = collect_needed_helpers(graph)
+    needed_set = MapSet.new(needed)
 
-    [
-      if(:f32_to_e5m2 in needed, do: f32_to_e5m2_helper_def()),
-      if(:erfinv in needed, do: erfinv_helper_def()),
-      if(:round in needed, do: round_helper_def()),
-      if(:sdiv in needed, do: sdiv_helper_def()),
-      if(:srem in needed, do: srem_helper_def()),
-      if(:frem in needed, do: frem_helper_def()),
-      if(:fmax in needed, do: fmax_helper_def()),
-      if(:fmin in needed, do: fmin_helper_def()),
-      if(:fsign in needed, do: fsign_helper_def())
+    base_defs = [
+      if(MapSet.member?(needed_set, :f32_to_e5m2), do: f32_to_e5m2_helper_def()),
+      if(MapSet.member?(needed_set, :erfinv), do: erfinv_helper_def()),
+      if(MapSet.member?(needed_set, :round), do: round_helper_def()),
+      if(MapSet.member?(needed_set, :sdiv), do: sdiv_helper_def()),
+      if(MapSet.member?(needed_set, :srem), do: srem_helper_def()),
+      if(MapSet.member?(needed_set, :frem), do: frem_helper_def()),
+      if(MapSet.member?(needed_set, :fmax), do: fmax_helper_def()),
+      if(MapSet.member?(needed_set, :fmin), do: fmin_helper_def()),
+      if(MapSet.member?(needed_set, :fsign), do: fsign_helper_def())
     ]
+
+    complex_defs =
+      for h <- @complex_helper_order, MapSet.member?(needed_set, h) do
+        complex_helper_def(h)
+      end
+
+    (base_defs ++ complex_defs)
     |> Enum.reject(&is_nil/1)
     |> Enum.join("\n\n")
   end
@@ -210,35 +330,72 @@ defmodule DarkFlameMaster.Codegen.Ops do
   defp collect_needed_helpers(graph) do
     e5m2_helpers = if graph_uses_e5m2?(graph), do: [:f32_to_e5m2], else: []
 
-    (e5m2_helpers ++
-       Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
-         {:fused_elem, st} ->
-           Enum.flat_map(st.nodes, &node_helpers/1)
+    direct =
+      (e5m2_helpers ++
+         Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
+           {:fused_elem, st} ->
+             Enum.flat_map(st.nodes, &node_helpers/1)
 
-         {:dot_fused, st} ->
-           Enum.flat_map(st.epilogue.nodes, &node_helpers/1)
+           {:dot_fused, st} ->
+             Enum.flat_map(st.epilogue.nodes, &node_helpers/1)
 
-         {:reduce, %{op: :reduce_max, type: type}} ->
-           if Types.float_type?(type), do: [:fmax], else: []
+           {:reduce, %{op: :reduce_max, type: type}} ->
+             if Types.float_type?(type), do: [:fmax], else: []
 
-         {:reduce, %{op: :reduce_min, type: type}} ->
-           if Types.float_type?(type), do: [:fmin], else: []
+           {:reduce, %{op: :reduce_min, type: type}} ->
+             if Types.float_type?(type), do: [:fmin], else: []
 
-         {:window_reduce, %{op: :window_max, type: type}} ->
-           if Types.float_type?(type), do: [:fmax], else: []
+           {:window_reduce, %{op: :window_max, type: type}} ->
+             if Types.float_type?(type), do: [:fmax], else: []
 
-         {:window_reduce, %{op: :window_min, type: type}} ->
-           if Types.float_type?(type), do: [:fmin], else: []
+           {:window_reduce, %{op: :window_min, type: type}} ->
+             if Types.float_type?(type), do: [:fmin], else: []
 
-         {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
-           Enum.flat_map(red.nodes, &node_helpers/1)
+           {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
+             Enum.flat_map(red.nodes, &node_helpers/1)
 
-         _ ->
-           []
-       end))
-    |> Enum.uniq()
+           _ ->
+             []
+         end))
+      |> Enum.uniq()
+
+    expand_helper_deps(direct, MapSet.new())
+    |> MapSet.to_list()
   end
 
+  defp expand_helper_deps([], acc), do: acc
+
+  defp expand_helper_deps([h | rest], acc) do
+    if MapSet.member?(acc, h) do
+      expand_helper_deps(rest, acc)
+    else
+      deps = Map.get(@complex_helper_deps, h, [])
+      expand_helper_deps(deps ++ rest, MapSet.put(acc, h))
+    end
+  end
+
+  defp node_helpers(%{op: :exp, type: {:c, _}}), do: [:cexp]
+  defp node_helpers(%{op: :expm1, type: {:c, _}}), do: [:cexpm1]
+  defp node_helpers(%{op: :log, type: {:c, _}}), do: [:clog]
+  defp node_helpers(%{op: :log1p, type: {:c, _}}), do: [:clog1p]
+  defp node_helpers(%{op: :sqrt, type: {:c, _}}), do: [:csqrt]
+  defp node_helpers(%{op: :rsqrt, type: {:c, _}}), do: [:crsqrt]
+  defp node_helpers(%{op: :cbrt, type: {:c, _}}), do: [:ccbrt]
+  defp node_helpers(%{op: :pow, type: {:c, _}}), do: [:cpow]
+  defp node_helpers(%{op: :sin, type: {:c, _}}), do: [:csin]
+  defp node_helpers(%{op: :cos, type: {:c, _}}), do: [:ccos]
+  defp node_helpers(%{op: :tan, type: {:c, _}}), do: [:ctan]
+  defp node_helpers(%{op: :sinh, type: {:c, _}}), do: [:csinh]
+  defp node_helpers(%{op: :cosh, type: {:c, _}}), do: [:ccosh]
+  defp node_helpers(%{op: :tanh, type: {:c, _}}), do: [:ctanh]
+  defp node_helpers(%{op: :asin, type: {:c, _}}), do: [:casin]
+  defp node_helpers(%{op: :acos, type: {:c, _}}), do: [:cacos]
+  defp node_helpers(%{op: :atan, type: {:c, _}}), do: [:catan]
+  defp node_helpers(%{op: :asinh, type: {:c, _}}), do: [:casinh]
+  defp node_helpers(%{op: :acosh, type: {:c, _}}), do: [:cacosh]
+  defp node_helpers(%{op: :atanh, type: {:c, _}}), do: [:catanh]
+  defp node_helpers(%{op: :sigmoid, type: {:c, _}}), do: [:csigmoid]
+  defp node_helpers(%{op: :sign, type: {:c, _}}), do: [:csign]
   defp node_helpers(%{op: :erf_inv}), do: [:erfinv]
   defp node_helpers(%{op: :round, type: t}), do: if(Types.float_type?(t), do: [:round], else: [])
 
@@ -396,6 +553,230 @@ defmodule DarkFlameMaster.Codegen.Ops do
         var z = SIMD[dt, W](0.0)
         var s = x.gt(z).cast[dt]() - x.lt(z).cast[dt]()
         return isnan(x).select(x, x.eq(z).select(x, s))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:cexp) do
+    """
+    @inline(.always)
+    def _dfm_cexp[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var e = exp(z.re)
+        return ComplexSIMD[dt, 1](e * cos(z.im), e * sin(z.im))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:clog) do
+    """
+    @inline(.always)
+    def _dfm_clog[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        return ComplexSIMD[dt, 1](log(z.norm()), atan2(z.im, z.re))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:csqrt) do
+    """
+    @inline(.always)
+    def _dfm_csqrt[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var r = z.norm()
+        var re = sqrt(max((r + z.re) * Scalar[dt](0.5), Scalar[dt](0.0)))
+        var im_mag = sqrt(max((r - z.re) * Scalar[dt](0.5), Scalar[dt](0.0)))
+        var im = -im_mag if z.im < Scalar[dt](0.0) else im_mag
+        return ComplexSIMD[dt, 1](re, im)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:ccbrt) do
+    """
+    @inline(.always)
+    def _dfm_ccbrt[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var r = cbrt(z.norm())
+        var th = atan2(z.im, z.re) / Scalar[dt](3.0)
+        return ComplexSIMD[dt, 1](r * cos(th), r * sin(th))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:cpow) do
+    """
+    @inline(.always)
+    def _dfm_cpow[dt: DType](z: ComplexSIMD[dt, 1], w: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        if z.re == Scalar[dt](0.0) and z.im == Scalar[dt](0.0):
+            if w.re == Scalar[dt](0.0) and w.im == Scalar[dt](0.0):
+                return ComplexSIMD[dt, 1](1.0, 0.0)
+            return ComplexSIMD[dt, 1](0.0, 0.0)
+        return _dfm_cexp(w * _dfm_clog(z))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:csin) do
+    """
+    @inline(.always)
+    def _dfm_csin[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        return ComplexSIMD[dt, 1](sin(z.re) * cosh(z.im), cos(z.re) * sinh(z.im))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:ccos) do
+    """
+    @inline(.always)
+    def _dfm_ccos[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        return ComplexSIMD[dt, 1](cos(z.re) * cosh(z.im), -sin(z.re) * sinh(z.im))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:ctan) do
+    """
+    @inline(.always)
+    def _dfm_ctan[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var ty = tanh(z.im)
+        var num = ComplexSIMD[dt, 1](sin(z.re), cos(z.re) * ty)
+        var den = ComplexSIMD[dt, 1](cos(z.re), -sin(z.re) * ty)
+        return num / den
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:csinh) do
+    """
+    @inline(.always)
+    def _dfm_csinh[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        return ComplexSIMD[dt, 1](sinh(z.re) * cos(z.im), cosh(z.re) * sin(z.im))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:ccosh) do
+    """
+    @inline(.always)
+    def _dfm_ccosh[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        return ComplexSIMD[dt, 1](cosh(z.re) * cos(z.im), sinh(z.re) * sin(z.im))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:ctanh) do
+    """
+    @inline(.always)
+    def _dfm_ctanh[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var tx = tanh(z.re)
+        var num = ComplexSIMD[dt, 1](tx * cos(z.im), sin(z.im))
+        var den = ComplexSIMD[dt, 1](cos(z.im), tx * sin(z.im))
+        return num / den
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:casin) do
+    """
+    @inline(.always)
+    def _dfm_casin[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var ii = ComplexSIMD[dt, 1](0.0, 1.0)
+        return (-ii) * _dfm_clog(ii * z + _dfm_csqrt(ComplexSIMD[dt, 1](1.0, 0.0) - z * z))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:cacos) do
+    """
+    @inline(.always)
+    def _dfm_cacos[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var ii = ComplexSIMD[dt, 1](0.0, 1.0)
+        return (-ii) * _dfm_clog(z + _dfm_csqrt(z * z - ComplexSIMD[dt, 1](1.0, 0.0)))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:catan) do
+    """
+    @inline(.always)
+    def _dfm_catan[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var ii = ComplexSIMD[dt, 1](0.0, 1.0)
+        var one = ComplexSIMD[dt, 1](1.0, 0.0)
+        return ComplexSIMD[dt, 1](0.0, 0.5) * (_dfm_clog(one - ii * z) - _dfm_clog(one + ii * z))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:casinh) do
+    """
+    @inline(.always)
+    def _dfm_casinh[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        return _dfm_clog(z + _dfm_csqrt(z * z + ComplexSIMD[dt, 1](1.0, 0.0)))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:cacosh) do
+    """
+    @inline(.always)
+    def _dfm_cacosh[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        return _dfm_clog(z + _dfm_csqrt(z * z - ComplexSIMD[dt, 1](1.0, 0.0)))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:catanh) do
+    """
+    @inline(.always)
+    def _dfm_catanh[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var one = ComplexSIMD[dt, 1](1.0, 0.0)
+        return ComplexSIMD[dt, 1](0.5, 0.0) * _dfm_clog((one + z) / (one - z))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:csigmoid) do
+    """
+    @inline(.always)
+    def _dfm_csigmoid[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var one = ComplexSIMD[dt, 1](1.0, 0.0)
+        return one / (one + _dfm_cexp(-z))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:cexpm1) do
+    """
+    @inline(.always)
+    def _dfm_cexpm1[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        return _dfm_cexp(z) - ComplexSIMD[dt, 1](1.0, 0.0)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:clog1p) do
+    """
+    @inline(.always)
+    def _dfm_clog1p[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        return _dfm_clog(ComplexSIMD[dt, 1](1.0, 0.0) + z)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:crsqrt) do
+    """
+    @inline(.always)
+    def _dfm_crsqrt[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        return ComplexSIMD[dt, 1](1.0, 0.0) / _dfm_csqrt(z)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp complex_helper_def(:csign) do
+    """
+    @inline(.always)
+    def _dfm_csign[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var r = z.norm()
+        if r == Scalar[dt](0.0):
+            return ComplexSIMD[dt, 1](0.0, 0.0)
+        return ComplexSIMD[dt, 1](z.re / r, z.im / r)
     """
     |> String.trim_trailing()
   end
@@ -621,8 +1002,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
   * `buf_fn.(node_id)` returns the Mojo pointer variable name for a materialized buffer.
   """
   def emit_node_expr(node, all_nodes, width, idx_var, ref_fn, buf_fn) do
-    dtype = Types.mojo_dtype(node.type)
     scalar = Types.mojo_scalar(node.type)
+    complex? = Types.complex_type?(node.type)
+    dtype = if complex?, do: nil, else: Types.mojo_dtype(node.type)
     ct = Types.compute_type(node.type)
     c_ref = fn id -> Types.to_compute(ref_fn.(id), Map.fetch!(all_nodes, id).type) end
     wrap_out = fn expr -> Types.from_compute(expr, node.type) end
@@ -688,13 +1070,31 @@ defmodule DarkFlameMaster.Codegen.Ops do
           "bitcast[#{dtype}, #{w}](#{val})"
         end
 
+      :conjugate ->
+        [cid] = node.args
+        "(#{ref_fn.(cid)}).conj()"
+
+      :real ->
+        [cid] = node.args
+        "(#{ref_fn.(cid)}).re"
+
+      :imag ->
+        [cid] = node.args
+        "(#{ref_fn.(cid)}).im"
+
       :negate ->
         [cid] = node.args
         wrap_out.("-(#{c_ref.(cid)})")
 
       :abs ->
         [cid] = node.args
-        wrap_out.("abs(#{c_ref.(cid)})")
+        child = Map.fetch!(all_nodes, cid)
+
+        if Types.complex_type?(child.type) do
+          "(#{ref_fn.(cid)}).norm()"
+        else
+          wrap_out.("abs(#{c_ref.(cid)})")
+        end
 
       :bitwise_not ->
         [cid] = node.args
@@ -712,26 +1112,43 @@ defmodule DarkFlameMaster.Codegen.Ops do
         [cid] = node.args
         child = Map.fetch!(all_nodes, cid)
 
-        if Types.float_type?(child.type) do
-          "isnan(#{c_ref.(cid)}).cast[DType.uint8]()"
-        else
-          lit(0, {:u, 8}, width)
+        cond do
+          Types.complex_type?(child.type) ->
+            v = ref_fn.(cid)
+            "(UInt8(1) if (isnan((#{v}).re) or isnan((#{v}).im)) else UInt8(0))"
+
+          Types.float_type?(child.type) ->
+            "isnan(#{c_ref.(cid)}).cast[DType.uint8]()"
+
+          true ->
+            lit(0, {:u, 8}, width)
         end
 
       :is_infinity ->
         [cid] = node.args
         child = Map.fetch!(all_nodes, cid)
 
-        if Types.float_type?(child.type) do
-          "isinf(#{c_ref.(cid)}).cast[DType.uint8]()"
-        else
-          lit(0, {:u, 8}, width)
+        cond do
+          Types.complex_type?(child.type) ->
+            v = ref_fn.(cid)
+            "(UInt8(1) if (isinf((#{v}).re) or isinf((#{v}).im)) else UInt8(0))"
+
+          Types.float_type?(child.type) ->
+            "isinf(#{c_ref.(cid)}).cast[DType.uint8]()"
+
+          true ->
+            lit(0, {:u, 8}, width)
         end
 
       :sigmoid ->
         [cid] = node.args
-        one = lit(1.0, ct, width)
-        wrap_out.("(#{one} / (#{one} + exp(-(#{c_ref.(cid)}))))")
+
+        if complex? do
+          "_dfm_csigmoid(#{ref_fn.(cid)})"
+        else
+          one = lit(1.0, ct, width)
+          wrap_out.("(#{one} / (#{one} + exp(-(#{c_ref.(cid)}))))")
+        end
 
       :erf_inv ->
         [cid] = node.args
@@ -751,6 +1168,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
         v = c_ref.(cid)
 
         cond do
+          complex? ->
+            "_dfm_csign(#{v})"
+
           Types.float_type?(node.type) ->
             wrap_out.("_dfm_fsign(#{v})")
 
@@ -790,7 +1210,12 @@ defmodule DarkFlameMaster.Codegen.Ops do
              :floor
            ] ->
         [cid] = node.args
-        wrap_out.("#{op}(#{c_ref.(cid)})")
+
+        if complex? do
+          "_dfm_c#{op}(#{ref_fn.(cid)})"
+        else
+          wrap_out.("#{op}(#{c_ref.(cid)})")
+        end
 
       :add ->
         [l, r] = node.args
@@ -819,6 +1244,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
             %{op: :constant, value: v} when v == 3 or v == 3.0 ->
               "((#{lv}) * (#{lv}) * (#{lv}))"
+
+            _ when complex? ->
+              "_dfm_cpow(#{lv}, #{c_ref.(r)})"
 
             _ ->
               "((#{lv}) ** (#{c_ref.(r)}))"
@@ -893,11 +1321,27 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
       :equal ->
         [l, r] = node.args
-        "(#{c_ref.(l)}).eq(#{c_ref.(r)}).cast[DType.uint8]()"
+        lt = Map.fetch!(all_nodes, l).type
+
+        if Types.complex_type?(lt) do
+          lv = ref_fn.(l)
+          rv = ref_fn.(r)
+          "(UInt8(1) if ((#{lv}).re == (#{rv}).re and (#{lv}).im == (#{rv}).im) else UInt8(0))"
+        else
+          "(#{c_ref.(l)}).eq(#{c_ref.(r)}).cast[DType.uint8]()"
+        end
 
       :not_equal ->
         [l, r] = node.args
-        "(~((#{c_ref.(l)}).eq(#{c_ref.(r)}))).cast[DType.uint8]()"
+        lt = Map.fetch!(all_nodes, l).type
+
+        if Types.complex_type?(lt) do
+          lv = ref_fn.(l)
+          rv = ref_fn.(r)
+          "(UInt8(1) if ((#{lv}).re != (#{rv}).re or (#{lv}).im != (#{rv}).im) else UInt8(0))"
+        else
+          "(~((#{c_ref.(l)}).eq(#{c_ref.(r)}))).cast[DType.uint8]()"
+        end
 
       :greater ->
         [l, r] = node.args
@@ -917,26 +1361,31 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
       :logical_and ->
         [l, r] = node.args
-        zl = lit(0, Types.compute_type(Map.fetch!(all_nodes, l).type), width)
-        zr = lit(0, Types.compute_type(Map.fetch!(all_nodes, r).type), width)
-        "(((#{c_ref.(l)}).ne(#{zl})) & ((#{c_ref.(r)}).ne(#{zr}))).cast[DType.uint8]()"
+        emit_logical_binop(:and, l, r, all_nodes, width, c_ref)
 
       :logical_or ->
         [l, r] = node.args
-        zl = lit(0, Types.compute_type(Map.fetch!(all_nodes, l).type), width)
-        zr = lit(0, Types.compute_type(Map.fetch!(all_nodes, r).type), width)
-        "(((#{c_ref.(l)}).ne(#{zl})) | ((#{c_ref.(r)}).ne(#{zr}))).cast[DType.uint8]()"
+        emit_logical_binop(:or, l, r, all_nodes, width, c_ref)
 
       :logical_xor ->
         [l, r] = node.args
-        zl = lit(0, Types.compute_type(Map.fetch!(all_nodes, l).type), width)
-        zr = lit(0, Types.compute_type(Map.fetch!(all_nodes, r).type), width)
-        "(((#{c_ref.(l)}).ne(#{zl})) ^ ((#{c_ref.(r)}).ne(#{zr}))).cast[DType.uint8]()"
+        emit_logical_binop(:xor, l, r, all_nodes, width, c_ref)
 
       :select ->
         [p, t, f] = node.args
-        zp = lit(0, Types.compute_type(Map.fetch!(all_nodes, p).type), width)
-        wrap_out.("(#{c_ref.(p)}).ne(#{zp}).select(#{c_ref.(t)}, #{c_ref.(f)})")
+        pt = Map.fetch!(all_nodes, p).type
+
+        cond do
+          complex? ->
+            "(#{ref_fn.(t)} if #{nonzero_bool_expr(c_ref.(p), pt)} else #{ref_fn.(f)})"
+
+          Types.complex_type?(pt) ->
+            wrap_out.("(#{c_ref.(t)} if #{nonzero_bool_expr(c_ref.(p), pt)} else #{c_ref.(f)})")
+
+          true ->
+            zp = lit(0, Types.compute_type(pt), width)
+            wrap_out.("(#{c_ref.(p)}).ne(#{zp}).select(#{c_ref.(t)}, #{c_ref.(f)})")
+        end
 
       :clip ->
         [x, lo, hi] = node.args
@@ -944,6 +1393,47 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
       other ->
         raise ArgumentError, "unsupported fused op in Mojo codegen: #{inspect(other)} (#{scalar})"
+    end
+  end
+
+  defp nonzero_bool_expr(expr, {:c, _} = type) do
+    z = Types.format_literal(0.0, Types.complex_component_type(type))
+    "((#{expr}).re != #{z} or (#{expr}).im != #{z})"
+  end
+
+  defp nonzero_bool_expr(expr, type) do
+    z = Types.format_literal(0, Types.compute_type(type))
+    "((#{expr}) != #{z})"
+  end
+
+  defp emit_logical_binop(op, l, r, all_nodes, width, c_ref) do
+    lt = Map.fetch!(all_nodes, l).type
+    rt = Map.fetch!(all_nodes, r).type
+
+    if Types.complex_type?(lt) or Types.complex_type?(rt) do
+      lb = nonzero_bool_expr(c_ref.(l), lt)
+      rb = nonzero_bool_expr(c_ref.(r), rt)
+
+      cond_expr =
+        case op do
+          :and -> "(#{lb} and #{rb})"
+          :or -> "(#{lb} or #{rb})"
+          :xor -> "(#{lb} != #{rb})"
+        end
+
+      "(UInt8(1) if #{cond_expr} else UInt8(0))"
+    else
+      zl = lit(0, Types.compute_type(lt), width)
+      zr = lit(0, Types.compute_type(rt), width)
+
+      sym =
+        case op do
+          :and -> "&"
+          :or -> "|"
+          :xor -> "^"
+        end
+
+      "(((#{c_ref.(l)}).ne(#{zl})) #{sym} ((#{c_ref.(r)}).ne(#{zr}))).cast[DType.uint8]()"
     end
   end
 
@@ -1008,10 +1498,23 @@ defmodule DarkFlameMaster.Codegen.Ops do
     end
   end
 
+  defp emit_sym_constant({:poly, expr}, {:c, _} = type, _width) do
+    comp = Types.complex_component_type(type)
+
+    "#{Types.mojo_scalar(type)}(#{Types.mojo_scalar(comp)}(#{SymDim.to_mojo_int(expr)}), #{Types.format_literal(0.0, comp)})"
+  end
+
   defp emit_sym_constant({:poly, expr}, type, width) do
     ct = Types.compute_type(type)
     scalar = Types.from_compute("#{Types.mojo_scalar(ct)}(#{SymDim.to_mojo_int(expr)})", type)
     if width, do: "SIMD[#{Types.mojo_dtype(type)}, #{width}](#{scalar})", else: scalar
+  end
+
+  defp emit_sym_constant({:inv, num, den_sym}, {:c, _} = type, _width) do
+    comp = Types.complex_component_type(type)
+    num_lit = Types.format_literal(num, comp)
+    den_expr = "#{Types.mojo_scalar(comp)}(#{SymDim.to_mojo_int(den_sym)})"
+    "#{Types.mojo_scalar(type)}((#{num_lit} / #{den_expr}), #{Types.format_literal(0.0, comp)})"
   end
 
   defp emit_sym_constant({:inv, num, den_sym}, type, width) do
@@ -1022,10 +1525,26 @@ defmodule DarkFlameMaster.Codegen.Ops do
     if width, do: "SIMD[#{Types.mojo_dtype(type)}, #{width}](#{scalar})", else: scalar
   end
 
+  defp emit_iota(shape, nil, {:c, _} = type, idx_var) do
+    _ = shape
+    comp = Types.complex_component_type(type)
+
+    "#{Types.mojo_scalar(type)}(#{Types.mojo_scalar(comp)}(#{idx_var}), #{Types.format_literal(0.0, comp)})"
+  end
+
   defp emit_iota(shape, nil, type, idx_var) do
     _ = shape
     ct = Types.compute_type(type)
     Types.from_compute("#{Types.mojo_scalar(ct)}(#{idx_var})", type)
+  end
+
+  defp emit_iota(shape, axis, {:c, _} = type, idx_var) do
+    dims = Tuple.to_list(shape)
+    strides = Types.row_major_strides(shape)
+    coord = coord_expr(idx_var, axis, dims, strides)
+    comp = Types.complex_component_type(type)
+
+    "#{Types.mojo_scalar(type)}(#{Types.mojo_scalar(comp)}(#{coord}), #{Types.format_literal(0.0, comp)})"
   end
 
   defp emit_iota(shape, axis, type, idx_var) do

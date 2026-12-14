@@ -39,6 +39,9 @@ defmodule DarkFlameMaster.Graph do
     :sign,
     :is_nan,
     :is_infinity,
+    :conjugate,
+    :real,
+    :imag,
     :bitwise_not,
     :count_leading_zeros,
     :population_count
@@ -458,14 +461,15 @@ defmodule DarkFlameMaster.Graph do
   @compare_ops [:equal, :not_equal, :greater, :less, :greater_equal, :less_equal]
   @logical_ops [:logical_and, :logical_or, :logical_xor]
 
-  @unary_preserve_input_type_ops [:is_nan, :is_infinity]
+  @unary_preserve_input_type_ops [:is_nan, :is_infinity, :real, :imag]
 
   defp lower_node(%Nx.Tensor{data: %Expr{id: eid, op: op, args: [child]}} = t, state)
        when op in @unary_ops do
     {cid, state} = lower_expr(child, state)
+    child_type = Map.fetch!(state.nodes, cid).type
 
     {cid, state} =
-      if op in @unary_preserve_input_type_ops do
+      if op in @unary_preserve_input_type_ops or (op == :abs and Types.complex_type?(child_type)) do
         {cid, state}
       else
         ensure_type(cid, t.type, state)
@@ -2377,24 +2381,28 @@ defmodule DarkFlameMaster.Graph do
 
   defp simd_compatible?(scope_nodes, nodes, stage_size) do
     Enum.all?(scope_nodes, fn node ->
-      case node.op do
-        op when op in [:iota, :eye] ->
-          false
+      not Types.complex_type?(node.type) and
+        Enum.all?(node.args, fn aid ->
+          not Types.complex_type?(Map.fetch!(nodes, aid).type)
+        end) and
+        case node.op do
+          op when op in [:iota, :eye] ->
+            false
 
-        :broadcast ->
-          [cid] = node.args
-          child = Map.fetch!(nodes, cid)
+          :broadcast ->
+            [cid] = node.args
+            child = Map.fetch!(nodes, cid)
 
-          child.op in [:constant, :sym_constant] or
-            SymDim.static_eq?(Types.shape_size(child.shape), 1) or
-            Types.shape_size(child.shape) == stage_size
+            child.op in [:constant, :sym_constant] or
+              SymDim.static_eq?(Types.shape_size(child.shape), 1) or
+              Types.shape_size(child.shape) == stage_size
 
-        op when op in [:constant, :sym_constant] ->
-          true
+          op when op in [:constant, :sym_constant] ->
+            true
 
-        _ ->
-          true
-      end
+          _ ->
+            true
+        end
     end)
   end
 

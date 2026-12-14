@@ -20,12 +20,7 @@ defmodule DarkFlameMaster.NxRandomDoctestTest do
   ]
 
   @not_supported_doctests [
-    :moduledoc,
-    # Complex uniform/normal require c64/c128
-    uniform: 2,
-    uniform: 4,
-    uniform_split: 2,
-    uniform_split: 4
+    :moduledoc
   ]
 
   doctest Nx.Random, except: @rounding_error_doctests ++ @not_supported_doctests

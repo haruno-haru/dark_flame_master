@@ -11,6 +11,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
   def generate(%Graph{} = graph, opts \\ []) do
     math_imports = Ops.required_math_imports(graph)
     bit_imports = Ops.required_bit_imports(graph)
+    complex_imports = Ops.required_complex_imports(graph)
     uses_bitcast? = Ops.uses_bitcast?(graph)
     helper_defs = Ops.helper_definitions(graph)
     needs_vectorize? = needs_vectorize?(graph)
@@ -68,6 +69,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
           if(uses_bmm?, do: "from linalg.bmm import batched_matmul"),
           if(uses_bitcast?, do: "from std.memory import bitcast"),
           if(bit_imports != [], do: "from std.bit import #{Enum.join(bit_imports, ", ")}"),
+          if(complex_imports != [],
+            do: "from std.complex import #{Enum.join(complex_imports, ", ")}"
+          ),
           if(math_imports != [], do: "from std.math import #{Enum.join(math_imports, ", ")}")
         ] ++ custom_imports
       )
@@ -139,7 +143,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
     [{:fused_elem, st}] = graph.stages
     [out] = graph.outputs
     out_scalar = Types.mojo_scalar(st.type)
-    out_dtype = Types.mojo_dtype(st.type)
 
     input_bindings =
       Enum.map_join(graph.inputs, "\n", fn inp ->
@@ -153,7 +156,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     body =
       if st.simd? do
-        emit_fused_simd_range(st, graph.nodes, out_dtype, "start_idx", "end_idx")
+        emit_fused_simd_range(st, graph.nodes, Types.mojo_dtype(st.type), "start_idx", "end_idx")
       else
         emit_fused_scalar_range(st, graph.nodes, "start_idx", "end_idx")
       end
@@ -396,8 +399,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
   ## Stage Emitters
 
   defp emit_stage({:fused_elem, st}, all_nodes, _buf_map, _v14?) do
-    out_dtype = Types.mojo_dtype(st.type)
-
     if SymDim.static_eq?(st.size, 0) do
       "    # stage #{st.id}: empty fused elementwise"
     else
@@ -405,7 +406,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
       body =
         if st.simd? do
-          emit_fused_simd_fixed(st, all_nodes, out_dtype)
+          emit_fused_simd_fixed(st, all_nodes, Types.mojo_dtype(st.type))
         else
           emit_fused_scalar_fixed(st, all_nodes)
         end
@@ -634,11 +635,15 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     acc_type = Types.compute_type(st.type)
     in_ct = Types.compute_type(st.input_type)
-    zero_in = Types.format_literal(0, in_ct)
 
     cast_elem = fn expr ->
       cond do
+        st.op in [:all, :any] and Types.complex_type?(st.input_type) ->
+          z = Types.format_literal(0.0, Types.complex_component_type(st.input_type))
+          "(UInt8(1) if ((#{expr}).re != #{z} or (#{expr}).im != #{z}) else UInt8(0))"
+
         st.op in [:all, :any] ->
+          zero_in = Types.format_literal(0, in_ct)
           "(UInt8(1) if (#{Types.to_compute(expr, st.input_type)}) != #{zero_in} else UInt8(0))"
 
         true ->
@@ -733,8 +738,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
   defp reduce_identity(:reduce_min, {:s, 32}), do: "Int32(2147483647)"
   defp reduce_identity(:reduce_min, {:s, 64}), do: "Int64(9223372036854775807)"
 
-  defp reduce_update(:sum, acc, v, _type), do: "#{acc} += #{v}"
-  defp reduce_update(:product, acc, v, _type), do: "#{acc} *= #{v}"
+  defp reduce_update(:sum, acc, v, _type), do: "#{acc} = #{acc} + #{v}"
+  defp reduce_update(:product, acc, v, _type), do: "#{acc} = #{acc} * #{v}"
   defp reduce_update(:all, acc, v, _type), do: "#{acc} = #{acc} & #{v}"
   defp reduce_update(:any, acc, v, _type), do: "#{acc} = #{acc} | #{v}"
 
@@ -1297,7 +1302,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
          "            if _in_b:",
          "                for _ci_g in range(#{SymDim.to_mojo_int(c_in_g)}):",
          "                    var _ci = _ci_g",
-         "                    _acc += #{in_val} * #{ker_val}",
+         "                    _acc = _acc + #{in_val} * #{ker_val}",
          "        b_#{st.out_node}[unsafe_offset=_o] = #{out_val}"
        ])
     |> Enum.join("\n")
@@ -1370,7 +1375,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
             for _i in range(#{m_s}):
                 var _sum = #{b_load}
                 for _j in range(_i):
-                    _sum -= #{a_ij} * #{x_j}
+                    _sum = _sum - #{a_ij} * #{x_j}
                 b_#{st.out_node}[unsafe_offset=#{bx_off.("_i")}] = #{x_i}
     """
     |> String.trim_trailing()
@@ -1382,7 +1387,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     tuple_size(st.lhs_shape) == 2 and tuple_size(st.rhs_shape) == 2 and
       st.c1 == [1] and st.b1 == [] and st.c2 == [0] and st.b2 == [] and
       st.lhs_type == st.type and st.rhs_type == st.type and
-      not Types.fp8_type?(st.type)
+      not Types.fp8_type?(st.type) and not Types.complex_type?(st.type)
   end
 
   defp simple_float_gemm?(st), do: simple_gemm?(st) and st.type in [{:f, 32}, {:f, 64}]
@@ -1397,7 +1402,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       st.b2 == st.b1 and
       st.c1 == [r1 - 1] and st.c2 == [r2 - 2] and
       st.lhs_type == st.type and st.rhs_type == st.type and
-      not Types.fp8_type?(st.type)
+      not Types.fp8_type?(st.type) and not Types.complex_type?(st.type)
   end
 
   defp batched_float_gemm?(st), do: batched_gemm?(st) and st.type in [{:f, 32}, {:f, 64}]
@@ -1636,7 +1641,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
             var _r_base = #{join_terms.(rhs_base_terms)}
             var _acc = #{zero}
             for _k in range(#{SymDim.to_mojo_int(c_size)}):
-                _acc += #{lhs_val} * #{rhs_val}
+                _acc = _acc + #{lhs_val} * #{rhs_val}
             b_#{st.out_node}[unsafe_offset=_o] = #{out_val}
     """
     |> String.trim_trailing()
@@ -2005,7 +2010,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
             "                b_#{st.out_node}[unsafe_offset=_base + #{rem_off}] = #{Types.from_compute(sum_e, st.type)}"
           else
-            "                b_#{st.out_node}[unsafe_offset=_base + #{rem_off}] += b_#{st.updates}[unsafe_offset=#{upd_idx}]"
+            "                b_#{st.out_node}[unsafe_offset=_base + #{rem_off}] = b_#{st.out_node}[unsafe_offset=_base + #{rem_off}] + b_#{st.updates}[unsafe_offset=#{upd_idx}]"
           end
 
         :indexed_put ->
@@ -2090,9 +2095,17 @@ defmodule DarkFlameMaster.Codegen.CPU do
     pad = String.duplicate("    ", depth)
     [pred_id] = clause.pred_sub.output_ids
     pred_node = Map.fetch!(all_nodes, pred_id)
-    pred_ct = Types.compute_type(pred_node.type)
-    pred_zero = Types.format_literal(0, pred_ct)
-    pred_val = Types.to_compute("b_#{pred_id}[unsafe_offset=0]", pred_node.type)
+
+    pred_expr =
+      if Types.complex_type?(pred_node.type) do
+        z = Types.format_literal(0.0, Types.complex_component_type(pred_node.type))
+        "(b_#{pred_id}[unsafe_offset=0].re != #{z} or b_#{pred_id}[unsafe_offset=0].im != #{z})"
+      else
+        pred_ct = Types.compute_type(pred_node.type)
+        pred_zero = Types.format_literal(0, pred_ct)
+        pred_val = Types.to_compute("b_#{pred_id}[unsafe_offset=0]", pred_node.type)
+        "#{pred_val} != #{pred_zero}"
+      end
 
     pred_allocs = emit_cpu_local_allocs(clause.pred_sub.local_buffers)
     pred_stages = emit_cpu_stage_list(clause.pred_sub.stages, all_nodes, buf_map, v14?)
@@ -2102,7 +2115,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       [
         pred_allocs,
         pred_stages,
-        "    var _cpred_#{pred_id} = #{pred_val} != #{pred_zero}",
+        "    var _cpred_#{pred_id} = #{pred_expr}",
         pred_keepalives
       ]
       |> Enum.reject(&(&1 == ""))
@@ -2125,9 +2138,18 @@ defmodule DarkFlameMaster.Codegen.CPU do
   defp emit_while(st, all_nodes, buf_map, v14?) do
     [cond_out_id] = st.cond_sub.output_ids
     cond_node = Map.fetch!(all_nodes, cond_out_id)
-    cond_ct = Types.compute_type(cond_node.type)
-    cond_zero = Types.format_literal(0, cond_ct)
-    cond_val = Types.to_compute("b_#{cond_out_id}[unsafe_offset=0]", cond_node.type)
+
+    cond_break_expr =
+      if Types.complex_type?(cond_node.type) do
+        z = Types.format_literal(0.0, Types.complex_component_type(cond_node.type))
+
+        "(b_#{cond_out_id}[unsafe_offset=0].re == #{z} and b_#{cond_out_id}[unsafe_offset=0].im == #{z})"
+      else
+        cond_ct = Types.compute_type(cond_node.type)
+        cond_zero = Types.format_literal(0, cond_ct)
+        cond_val = Types.to_compute("b_#{cond_out_id}[unsafe_offset=0]", cond_node.type)
+        "#{cond_val} == #{cond_zero}"
+      end
 
     all_bufs =
       (st.state_buffers ++ st.cond_sub.local_buffers ++ st.body_sub.local_buffers)
@@ -2169,7 +2191,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     loop_body =
       [
         indent_block(cond_stages, "    "),
-        "        if #{cond_val} == #{cond_zero}:",
+        "        if #{cond_break_expr}:",
         "            break",
         indent_block(body_stages, "    "),
         indent_block(step_copies, "    ")
