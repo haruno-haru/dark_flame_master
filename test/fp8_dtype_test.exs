@@ -17,11 +17,10 @@ defmodule DarkFlameMaster.FP8DtypeTest do
         ref_t = Nx.tensor(unquote(special_vals), type: type, backend: Nx.BinaryBackend)
         ref_bin = Nx.to_binary(ref_t)
 
-        cpu_t = Nx.from_binary(ref_bin, type, backend: {Backend, device: :cpu})
-        assert Nx.to_binary(cpu_t) == ref_bin
-
-        gpu_t = Nx.from_binary(ref_bin, type, backend: {Backend, device: :gpu})
-        assert Nx.to_binary(gpu_t) == ref_bin
+        for dev <- default_targets() do
+          t = Nx.from_binary(ref_bin, type, backend: {Backend, device: dev})
+          assert Nx.to_binary(t) == ref_bin
+        end
 
         # Bitcast fp8 <-> u8
         assert_dfm_matches_evaluator(fn x -> Nx.bitcast(x, :u8) end, [ref_t],
@@ -168,7 +167,7 @@ defmodule DarkFlameMaster.FP8DtypeTest do
         )
 
         # Eager DarkFlameMaster.Backend on both CPU and GPU
-        for dev <- [:cpu, :gpu] do
+        for dev <- default_targets() do
           bt = Nx.backend_copy(m, {Backend, device: dev})
           res = Nx.add(bt, Nx.tensor(1.0, type: type, backend: {Backend, device: dev}))
           assert %Backend{device: ^dev} = res.data
@@ -177,7 +176,7 @@ defmodule DarkFlameMaster.FP8DtypeTest do
         end
 
         # Semi-dynamic compilation with FP8
-        for target <- [:cpu, :gpu] do
+        for target <- default_targets() do
           compiled =
             DarkFlameMaster.compile(
               fn x ->

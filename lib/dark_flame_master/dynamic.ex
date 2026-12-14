@@ -646,12 +646,7 @@ defmodule DarkFlameMaster.Dynamic do
     verify_structural_equivalence!(dag_base, rest_dags)
 
     {sym_nodes, guards_rev} =
-      Enum.reduce(dag_base.order, {%{}, []}, fn nid, {nodes_acc, guards_acc} ->
-        probe_nodes = Enum.map(dags, &Map.fetch!(&1.nodes, nid))
-        {sym_node, new_guards} = unify_node(probe_nodes, points, nodes_acc, schema)
-        verify_node_shape!(sym_node, probe_nodes, points)
-        {Map.put(nodes_acc, nid, sym_node), Enum.reverse(new_guards, guards_acc)}
-      end)
+      unify_order_list(dag_base.order, dags, points, %{}, [], schema)
 
     inputs =
       Enum.map(dag_base.inputs, fn inp ->
@@ -687,6 +682,67 @@ defmodule DarkFlameMaster.Dynamic do
     }
   end
 
+  defp unify_order_list(order, dags, points, nodes_acc, guards_acc, schema) do
+    Enum.reduce(order, {nodes_acc, guards_acc}, fn nid, {n_acc, g_acc} ->
+      probe_nodes = Enum.map(dags, &Map.fetch!(&1.nodes, nid))
+      base = hd(probe_nodes)
+
+      case base.op do
+        :cond ->
+          {n_acc, g_acc} =
+            if base.output_index == 0 do
+              subs =
+                Enum.flat_map(base.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++
+                  [base.else_sub]
+
+              Enum.reduce(subs, {n_acc, g_acc}, fn sub, {na, ga} ->
+                unify_order_list(sub.order, dags, points, na, ga, schema)
+              end)
+            else
+              {n_acc, g_acc}
+            end
+
+          out_shape =
+            Map.fetch!(n_acc, Enum.at(base.else_sub.output_ids, base.output_index)).shape
+
+          sym_node = %{base | shape: out_shape}
+          verify_node_shape!(sym_node, probe_nodes, points)
+          {Map.put(n_acc, nid, sym_node), g_acc}
+
+        :while ->
+          {n_acc, g_acc} =
+            if base.output_index == 0 do
+              n_acc =
+                Enum.zip(base.state_ids, base.init_ids)
+                |> Enum.reduce(n_acc, fn {sid, init_id}, na ->
+                  s_probe = Enum.map(dags, &Map.fetch!(&1.nodes, sid))
+                  s_base = hd(s_probe)
+                  init_shape = Map.fetch!(na, init_id).shape
+                  sym_s = %{s_base | shape: init_shape}
+                  verify_node_shape!(sym_s, s_probe, points)
+                  Map.put(na, sid, sym_s)
+                end)
+
+              Enum.reduce([base.cond_sub, base.body_sub], {n_acc, g_acc}, fn sub, {na, ga} ->
+                unify_order_list(sub.order, dags, points, na, ga, schema)
+              end)
+            else
+              {n_acc, g_acc}
+            end
+
+          out_shape = Map.fetch!(n_acc, Enum.at(base.init_ids, base.output_index)).shape
+          sym_node = %{base | shape: out_shape}
+          verify_node_shape!(sym_node, probe_nodes, points)
+          {Map.put(n_acc, nid, sym_node), g_acc}
+
+        _ ->
+          {sym_node, new_guards} = unify_node(probe_nodes, points, n_acc, schema)
+          verify_node_shape!(sym_node, probe_nodes, points)
+          {Map.put(n_acc, nid, sym_node), Enum.reverse(new_guards, g_acc)}
+      end
+    end)
+  end
+
   defp verify_structural_equivalence!(dag_base, rest_dags) do
     output_id_set = MapSet.new(dag_base.output_ids)
 
@@ -698,25 +754,7 @@ defmodule DarkFlameMaster.Dynamic do
                 "(host Elixir control flow such as if/case/cond cannot depend on dynamic dimensions)"
       end
 
-      Enum.each(dag_base.order, fn nid ->
-        nb = Map.fetch!(dag_base.nodes, nid)
-        no = Map.fetch!(dag.nodes, nid)
-
-        same_type? =
-          nb.type == no.type or
-            (nb.op == :constant and no.op == :constant and
-               not MapSet.member?(output_id_set, nid) and
-               integer_type?(nb.type) and integer_type?(no.type))
-
-        if nb.op != no.op or not same_type? or nb.args != no.args or
-             tuple_size(nb.shape) != tuple_size(no.shape) do
-          raise ArgumentError,
-                "dynamic compilation failed at node #{nid}: op/type/rank changed across probe shapes " <>
-                  "(#{inspect(nb.op)}/#{inspect(nb.type)} vs #{inspect(no.op)}/#{inspect(no.type)})"
-        end
-
-        verify_static_node_attrs!(nb, no)
-      end)
+      verify_order_equivalence!(dag_base.order, dag_base, dag, output_id_set)
 
       Enum.zip(dag_base.inputs, dag.inputs)
       |> Enum.each(fn {ib, io} ->
@@ -732,6 +770,71 @@ defmodule DarkFlameMaster.Dynamic do
         end
       end)
     end)
+  end
+
+  defp verify_order_equivalence!(order, dag_base, dag, output_id_set) do
+    Enum.each(order, fn nid ->
+      nb = Map.fetch!(dag_base.nodes, nid)
+      no = Map.fetch!(dag.nodes, nid)
+
+      same_type? =
+        nb.type == no.type or
+          (nb.op == :constant and no.op == :constant and
+             not MapSet.member?(output_id_set, nid) and
+             integer_type?(nb.type) and integer_type?(no.type))
+
+      if nb.op != no.op or not same_type? or nb.args != no.args or
+           tuple_size(nb.shape) != tuple_size(no.shape) do
+        raise ArgumentError,
+              "dynamic compilation failed at node #{nid}: op/type/rank changed across probe shapes " <>
+                "(#{inspect(nb.op)}/#{inspect(nb.type)} vs #{inspect(no.op)}/#{inspect(no.type)})"
+      end
+
+      verify_static_node_attrs!(nb, no)
+
+      case nb.op do
+        :cond when nb.output_index == 0 ->
+          if length(nb.clauses) != length(no.clauses) do
+            raise ArgumentError,
+                  "dynamic compilation failed at cond node #{nid}: clause count changed across probe shapes"
+          end
+
+          sub_pairs =
+            [
+              {nb.else_sub, no.else_sub}
+              | Enum.zip(nb.clauses, no.clauses)
+                |> Enum.flat_map(fn {cb, co} ->
+                  [{cb.pred_sub, co.pred_sub}, {cb.branch_sub, co.branch_sub}]
+                end)
+            ]
+
+          Enum.each(sub_pairs, fn {sb, so} ->
+            verify_subgraph_equivalence!(sb, so, dag_base, dag, output_id_set)
+          end)
+
+        :while when nb.output_index == 0 ->
+          if nb.state_ids != no.state_ids or nb.init_ids != no.init_ids do
+            raise ArgumentError,
+                  "dynamic compilation failed at while node #{nid}: loop state structure changed across probe shapes"
+          end
+
+          verify_subgraph_equivalence!(nb.cond_sub, no.cond_sub, dag_base, dag, output_id_set)
+          verify_subgraph_equivalence!(nb.body_sub, no.body_sub, dag_base, dag, output_id_set)
+
+        _ ->
+          :ok
+      end
+    end)
+  end
+
+  defp verify_subgraph_equivalence!(sb, so, dag_base, dag, output_id_set) do
+    if sb.order != so.order or sb.output_ids != so.output_ids or
+         sb.external_ids != so.external_ids do
+      raise ArgumentError,
+            "dynamic compilation failed: control-flow subgraph structure changed across probe shapes"
+    end
+
+    verify_order_equivalence!(sb.order, dag_base, dag, output_id_set)
   end
 
   defp verify_static_node_attrs!(%{op: :custom_kernel, spec: sb}, %{op: :custom_kernel, spec: so}) do

@@ -115,7 +115,7 @@ defmodule DarkFlameMaster.FFTTest do
         |> Nx.fft(axis: 2, length: 5)
         |> Nx.transpose(axes: [2, 0, 1])
 
-      for target <- [:cpu, :gpu] do
+      for target <- default_targets() do
         got =
           Nx.Defn.jit(fn b -> Nx.fft(b, axis: 0, length: 5) end,
             compiler: DarkFlameMaster,
@@ -162,7 +162,7 @@ defmodule DarkFlameMaster.FFTTest do
       x = Nx.tensor([1.0, 1.0, 0.0, 0.0], type: :f32, backend: Nx.BinaryBackend)
       expected = Nx.fft(x)
 
-      for dev <- [:cpu, :gpu] do
+      for dev <- default_targets() do
         bx = Nx.backend_copy(x, {Backend, device: dev})
         bf = Nx.fft(bx)
         assert %Backend{device: ^dev} = bf.data
@@ -190,7 +190,7 @@ defmodule DarkFlameMaster.FFTTest do
     end
 
     test "symbolic dynamic batch and dynamic FFT length work on CPU and GPU" do
-      for target <- [:cpu, :gpu] do
+      for target <- default_targets() do
         compiled =
           Dynamic.compile(
             fn x -> Nx.ifft(Nx.fft(x)) end,

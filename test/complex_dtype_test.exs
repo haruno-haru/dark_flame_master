@@ -39,11 +39,10 @@ defmodule DarkFlameMaster.ComplexDtypeTest do
       bin = Nx.to_binary(z)
       assert byte_size(bin) == 4 * 8
 
-      cpu_t = Nx.from_binary(bin, :c64, backend: {Backend, device: :cpu})
-      assert Nx.to_binary(cpu_t) == bin
-
-      gpu_t = Nx.from_binary(bin, :c64, backend: {Backend, device: :gpu})
-      assert Nx.to_binary(gpu_t) == bin
+      for dev <- default_targets() do
+        t = Nx.from_binary(bin, :c64, backend: {Backend, device: dev})
+        assert Nx.to_binary(t) == bin
+      end
 
       r = Nx.tensor([1.0, -2.0, 0.5, 3.0], type: :f32)
       im = Nx.tensor([2.0, 4.0, -1.5, 0.0], type: :f32)
@@ -122,7 +121,7 @@ defmodule DarkFlameMaster.ComplexDtypeTest do
           Nx.divide(sign_in, Nx.abs(sign_in))
         )
 
-      for target <- [:cpu, :gpu] do
+      for target <- default_targets() do
         got = Nx.Defn.jit(&Nx.sign/1, compiler: DarkFlameMaster, target: target).(sign_in)
         assert_all_close(got, expected_sign, atol: 1.0e-5, rtol: 1.0e-5)
       end
@@ -344,7 +343,7 @@ defmodule DarkFlameMaster.ComplexDtypeTest do
       )
 
       # Eager DarkFlameMaster.Backend on CPU and GPU
-      for dev <- [:cpu, :gpu] do
+      for dev <- default_targets() do
         bm1 = Nx.backend_copy(m1, {Backend, device: dev})
         bres = Nx.add(Nx.conjugate(bm1), Complex.new(1.0, -1.0))
         assert %Backend{device: ^dev} = bres.data
@@ -352,19 +351,14 @@ defmodule DarkFlameMaster.ComplexDtypeTest do
       end
 
       # Dynamic symbolic dimension compilation with c64
-      dyn_cpu =
-        Dynamic.compile(
-          fn x -> Nx.add(Nx.conjugate(x), Complex.new(1.0, -1.0)) end,
-          [DarkFlameMaster.dyn({{:dyn, :n}, 2}, :c64)],
-          target: :cpu
-        )
-
-      dyn_gpu =
-        Dynamic.compile(
-          fn x -> Nx.add(Nx.conjugate(x), Complex.new(1.0, -1.0)) end,
-          [DarkFlameMaster.dyn({{:dyn, :n}, 2}, :c64)],
-          target: :gpu
-        )
+      dyn_fns =
+        for target <- default_targets() do
+          Dynamic.compile(
+            fn x -> Nx.add(Nx.conjugate(x), Complex.new(1.0, -1.0)) end,
+            [DarkFlameMaster.dyn({{:dyn, :n}, 2}, :c64)],
+            target: target
+          )
+        end
 
       for rows <- [1, 3, 5] do
         inp =
@@ -374,8 +368,10 @@ defmodule DarkFlameMaster.ComplexDtypeTest do
           )
 
         expected = Nx.add(Nx.conjugate(inp), Complex.new(1.0, -1.0))
-        assert_all_close(dyn_cpu.(inp), expected, atol: 1.0e-5, rtol: 1.0e-5)
-        assert_all_close(dyn_gpu.(inp), expected, atol: 1.0e-5, rtol: 1.0e-5)
+
+        for dyn_fn <- dyn_fns do
+          assert_all_close(dyn_fn.(inp), expected, atol: 1.0e-5, rtol: 1.0e-5)
+        end
       end
     end
 

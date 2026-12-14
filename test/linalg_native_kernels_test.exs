@@ -52,7 +52,7 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
         batch_axes = Enum.to_list(0..(batch_rank - 1)//1)
         eye = Nx.broadcast(Nx.eye(n, type: :f32), a.shape)
 
-        for target <- [:cpu, :gpu] do
+        for target <- default_targets() do
           {w, v} = Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, target: target).(a)
           assert_all_close(w, ref_w, atol: 1.0e-4, rtol: 1.0e-4)
 
@@ -81,7 +81,7 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
       {ref_w, _} = Nx.Defn.jit_apply(&Nx.LinAlg.eigh/1, [h64], compiler: Nx.Defn.Evaluator)
       eye64 = Nx.eye(3, type: :c64)
 
-      for target <- [:cpu, :gpu] do
+      for target <- default_targets() do
         {w, v} = Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, target: target).(h64)
         assert_all_close(w, ref_w, atol: 1.0e-4, rtol: 1.0e-4)
 
@@ -173,7 +173,7 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
         batch_axes = Enum.to_list(0..(batch_rank - 1)//1)
         batch_shape = a.shape |> Tuple.to_list() |> Enum.take(batch_rank)
 
-        for target <- [:cpu, :gpu] do
+        for target <- default_targets() do
           {res_full, res_thin} =
             Nx.Defn.jit(
               fn x ->
@@ -246,7 +246,7 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
       # Eager Backend on CPU and GPU
       sym = Nx.tensor([[4.0, 1.0], [1.0, 3.0]], type: :f32, backend: Nx.BinaryBackend)
 
-      for dev <- [:cpu, :gpu] do
+      for dev <- default_targets() do
         bsym = Nx.backend_copy(sym, {Backend, device: dev})
         {w, v} = Nx.LinAlg.eigh(bsym)
         assert %Backend{device: ^dev} = w.data
@@ -273,7 +273,7 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
       assert_all_close(Nx.dot(Nx.multiply(u64, s64), vt64), tall64, atol: 1.0e-11, rtol: 1.0e-11)
 
       # Dynamic batch compilation for eigh and svd on CPU and GPU
-      for target <- [:cpu, :gpu] do
+      for target <- default_targets() do
         dyn_eigh =
           Dynamic.compile(&Nx.LinAlg.eigh/1, [DarkFlameMaster.dyn({{:dyn, :b}, 3, 3}, :f32)],
             target: target

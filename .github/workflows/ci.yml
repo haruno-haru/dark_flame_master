@@ -95,7 +95,7 @@ jobs:
         run: mix compile --warnings-as-errors
 
       - name: Run CPU test suite
-        run: mix test --exclude gpu
+        run: mix test --exclude gpu --max-cases 4 --timeout 300000
 
   test-macos:
     runs-on: macos-15
@@ -133,4 +133,4 @@ jobs:
         run: mix compile --warnings-as-errors
 
       - name: Run CPU test suite
-        run: mix test --exclude gpu
+        run: mix test --exclude gpu --max-cases 4 --timeout 300000

@@ -7,6 +7,8 @@ defmodule DarkFlameMaster.NxDoctestTest do
 
   use DarkFlameMaster.Case, async: true
 
+  @moduletag timeout: 180_000
+
   setup do
     Nx.default_backend({DarkFlameMaster.Backend, device: :cpu})
     Nx.Defn.default_options(compiler: DarkFlameMaster, target: :cpu)

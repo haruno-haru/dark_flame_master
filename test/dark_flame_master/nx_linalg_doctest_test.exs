@@ -62,7 +62,7 @@ defmodule DarkFlameMaster.NxLinAlgDoctestTest do
       {_ref_u, ref_s, _ref_vt} =
         Nx.Defn.jit_apply(&Nx.LinAlg.svd/1, [sym], compiler: Nx.Defn.Evaluator)
 
-      for target <- [:cpu, :gpu] do
+      for target <- default_targets() do
         {w, v} = Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, target: target).(sym)
         assert_all_close(w, ref_w, atol: 1.0e-4, rtol: 1.0e-4)
         recon_eigh = Nx.dot(Nx.multiply(v, w), Nx.transpose(v))
