@@ -68,14 +68,7 @@ defmodule DarkFlameMaster.SymDim do
 
   @type var_power :: {non_neg_integer(), pos_integer()}
   @type term_entry :: {integer(), [var_power()]}
-  @type t ::
-          integer()
-          | %__MODULE__{terms: [term_entry()]}
-          | Div.t()
-          | Max1.t()
-          | Align.t()
-          | Sum.t()
-          | Prod.t()
+  @type t :: integer() | %__MODULE__{terms: [term_entry()]} | struct()
 
   ## Constructors & Normalization
 

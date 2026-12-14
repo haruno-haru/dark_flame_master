@@ -9,6 +9,9 @@ defmodule DarkFlameMaster.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       description: "An AOT Mojo compiler and Nx.Defn.Compiler for Elixir.",
+      source_url: "https://github.com/haruno-haru/dark_flame_master",
+      homepage_url: "https://github.com/haruno-haru/dark_flame_master",
+      docs: docs(),
       compilers: [:elixir_make] ++ Mix.compilers(),
       make_targets: ["all"],
       make_clean: ["clean"],
@@ -55,8 +58,68 @@ defmodule DarkFlameMaster.MixProject do
 
   defp package do
     [
-      files: ["lib", "c_src/dfm_nif.c", "Makefile", "mix.exs", "README.md", "checksum.exs"],
-      links: %{"GitHub" => "https://github.com/haruno-haru/dark_flame_master"}
+      licenses: ["Apache-2.0"],
+      files: [
+        "lib",
+        "c_src/dfm_nif.c",
+        "Makefile",
+        "mix.exs",
+        "README.md",
+        "BENCHMARKS.md",
+        "CHANGELOG.md",
+        "LICENSE",
+        "checksum.exs"
+      ],
+      links: %{
+        "GitHub" => "https://github.com/haruno-haru/dark_flame_master",
+        "Changelog" => "https://github.com/haruno-haru/dark_flame_master/blob/main/CHANGELOG.md"
+      }
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      source_ref: "v0.1.0",
+      source_url: "https://github.com/haruno-haru/dark_flame_master",
+      extras: [
+        "README.md": [title: "Overview"],
+        "BENCHMARKS.md": [title: "Benchmarks"],
+        "CHANGELOG.md": [title: "Changelog"],
+        LICENSE: [title: "License"]
+      ],
+      groups_for_modules: [
+        "Core API": [
+          DarkFlameMaster,
+          DarkFlameMaster.Backend,
+          DarkFlameMaster.Compiler,
+          DarkFlameMaster.Dynamic,
+          DarkFlameMaster.DynamicTemplate
+        ],
+        "GPU & Runtime": [
+          DarkFlameMaster.GPU,
+          DarkFlameMaster.GPU.OutOfMemoryError,
+          DarkFlameMaster.Kernel,
+          DarkFlameMaster.NIF
+        ],
+        "Custom Mojo & AOT": [
+          DarkFlameMaster.Sigil,
+          DarkFlameMaster.Mojo,
+          DarkFlameMaster.CustomKernel,
+          DarkFlameMaster.AOT,
+          DarkFlameMaster.Toolchain,
+          Mix.Tasks.Dfm.Compile
+        ],
+        "IR & Codegen": [
+          DarkFlameMaster.Graph,
+          DarkFlameMaster.SymDim,
+          DarkFlameMaster.Types,
+          DarkFlameMaster.Codegen,
+          DarkFlameMaster.Codegen.CPU,
+          DarkFlameMaster.Codegen.GPU,
+          DarkFlameMaster.Codegen.Ops
+        ]
+      ]
     ]
   end
 
@@ -64,7 +127,8 @@ defmodule DarkFlameMaster.MixProject do
     [
       {:nx, "~> 1.1"},
       {:elixir_make, "~> 0.10", runtime: false},
-      {:cc_precompiler, "~> 0.1.11", runtime: false}
+      {:cc_precompiler, "~> 0.1.11", runtime: false},
+      {:ex_doc, ">= 0.0.0", only: :dev, runtime: false}
     ]
   end
 end

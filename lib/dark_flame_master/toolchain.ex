@@ -73,7 +73,7 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   @doc """
-  Returns the Mojo version string, cached in `DarkFlameMaster.Coordinator`.
+  Returns the Mojo version string, cached by the supervised runtime coordinator.
   """
   @spec mojo_version(keyword()) :: {:ok, String.t()} | {:error, String.t()}
   def mojo_version(opts \\ []) do
