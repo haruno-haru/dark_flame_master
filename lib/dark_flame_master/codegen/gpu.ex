@@ -9622,23 +9622,26 @@ defmodule DarkFlameMaster.Codegen.GPU do
     m_e = SymDim.to_mojo_int(st.m)
     n_e = SymDim.to_mojo_int(st.n)
     k_e = SymDim.to_mojo_int(st.k)
-    gx_e = "((#{n_e}) + 7) // 8"
 
     gemv_call = fn bm, m_expr, indent ->
+      nr =
+        cond do
+          bm > 1 -> 1
+          st.bits == 4 and SymDim.static_int?(st.n) and st.n >= 8192 -> 4
+          true -> 2
+        end
+
+      rpb = 4 * nr
+      gx_e = "((#{n_e}) + #{rpb - 1}) // #{rpb}"
       gy_e = if bm == 1, do: "1", else: "((#{m_expr}) + #{bm - 1}) // #{bm}"
 
-      "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{st.group_size}, #{has_bias}, 2, #{bm}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, d_#{st.out_node}, Int32(#{m_expr}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+      "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{st.group_size}, #{has_bias}, #{nr}, #{bm}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, d_#{st.out_node}, Int32(#{m_expr}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
     end
 
     launch =
       cond do
         not quant_matmul_uses_dequant_mm?(st) ->
-          bm =
-            cond do
-              SymDim.static_int?(st.m) and st.m == 1 -> 1
-              SymDim.static_int?(st.m) and st.m == 2 -> 2
-              true -> 4
-            end
+          bm = if SymDim.static_int?(st.m) and st.m == 1, do: 1, else: 4
 
           gemv_call.(bm, m_e, "        ")
           |> guard_launch([st.m, st.n, st.k])
@@ -10067,87 +10070,157 @@ defmodule DarkFlameMaster.Codegen.GPU do
         comptime BLOCK = 128
         comptime NWARPS = BLOCK // WARP_SIZE
         comptime WARP_ITERS = 4 // NWARPS
-        comptime G_SHIFT = Int32(5) if GROUP_SIZE == 32 else (Int32(6) if GROUP_SIZE == 64 else Int32(7))
+        comptime WG_SHIFT = Int32(2) if GROUP_SIZE == 32 else (Int32(3) if GROUP_SIZE == 64 else Int32(4))
+        comptime SH0 = SIMD[DType.uint32, 4](0, 4, 8, 12)
+        comptime SH1 = SIMD[DType.uint32, 4](16, 20, 24, 28)
+        comptime M4 = SIMD[DType.uint32, 4](0xF)
+
         var tid = Int32(thread_idx.x)
         var lane = tid % Int32(WARP_SIZE)
         var warp_id = tid // Int32(WARP_SIZE)
-        var m_base = Int32(block_idx.y) * Int32(BM)
-        var k_bytes = k_in >> Int32(1)
+        var k_words = k_in >> Int32(3)
         var num_groups = k_in // Int32(GROUP_SIZE)
-        var wb_ptr = w_ptr.unsafe_bitcast[UInt8]()
 
-        comptime for w_iter in range(WARP_ITERS):
-            var warp_slot = warp_id + Int32(w_iter * NWARPS)
-            var row_base = (Int32(block_idx.x) * Int32(4) + warp_slot) * Int32(NR)
-            if row_base < n_out:
-                var acc = StaticTuple[Float32, BM * NR](Float32(0.0))
-                var k_off = lane << Int32(5)
-                while k_off < k_in:
-                    var b_off = k_off >> Int32(1)
-                    var g_idx = k_off >> G_SHIFT
+        comptime if BM == 1:
+            comptime for w_iter in range(WARP_ITERS):
+                var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                var row_base = (Int32(block_idx.x) * Int32(4) + warp_slot) * Int32(NR)
+                if row_base < n_out:
+                    var a0 = Float32(0.0)
+                    var a1 = Float32(0.0)
+                    var a2 = Float32(0.0)
+                    var a3 = Float32(0.0)
+                    var w_idx = lane
+                    while w_idx < k_words:
+                        var k_off = Int(w_idx << Int32(3))
+                        var g_idx = w_idx >> WG_SHIFT
+                        var x0 = x_ptr.unsafe_load[width=4](k_off).cast[DType.float32]()
+                        var x1 = x_ptr.unsafe_load[width=4](k_off + 4).cast[DType.float32]()
+                        var xsum = (x0 + x1).reduce_add()
 
-                    var xe0 = StaticTuple[SIMD[XT, 8], BM](SIMD[XT, 8](0))
-                    var xo0 = StaticTuple[SIMD[XT, 8], BM](SIMD[XT, 8](0))
-                    var xe1 = StaticTuple[SIMD[XT, 8], BM](SIMD[XT, 8](0))
-                    var xo1 = StaticTuple[SIMD[XT, 8], BM](SIMD[XT, 8](0))
-                    var xsum = StaticTuple[Float32, BM](Float32(0.0))
+                        var wd0 = w_ptr[unsafe_offset=Int(row_base * k_words + w_idx)]
+                        var q0a = ((SIMD[DType.uint32, 4](wd0) >> SH0) & M4).cast[DType.float32]()
+                        var q0b = ((SIMD[DType.uint32, 4](wd0) >> SH1) & M4).cast[DType.float32]()
+                        var g0 = Int(row_base * num_groups + g_idx)
+                        var s0 = Float32(s_ptr[unsafe_offset=g0])
+                        var dot0 = (x0 * q0a + x1 * q0b).reduce_add()
+                        comptime if HAS_BIAS:
+                            a0 += s0 * dot0 + Float32(b_ptr[unsafe_offset=g0]) * xsum
+                        else:
+                            a0 += s0 * (dot0 - Float32(8.0) * xsum)
 
-                    comptime for bm in range(BM):
-                        var m = m_base + Int32(bm)
-                        if m < m_total:
-                            var base_x = Int(m * k_in + k_off)
-                            var v0 = x_ptr.unsafe_load[width=8](base_x)
-                            var v1 = x_ptr.unsafe_load[width=8](base_x + 8)
-                            var v2 = x_ptr.unsafe_load[width=8](base_x + 16)
-                            var v3 = x_ptr.unsafe_load[width=8](base_x + 24)
-                            var d0 = v0.deinterleave()
-                            var d1 = v1.deinterleave()
-                            var d2 = v2.deinterleave()
-                            var d3 = v3.deinterleave()
-                            xe0[bm] = d0[0].join(d1[0])
-                            xo0[bm] = d0[1].join(d1[1])
-                            xe1[bm] = d2[0].join(d3[0])
-                            xo1[bm] = d2[1].join(d3[1])
-                            xsum[bm] = (
-                                (v0.cast[DType.float32]() + v1.cast[DType.float32]())
-                                + (v2.cast[DType.float32]() + v3.cast[DType.float32]())
-                            ).reduce_add()
-
-                    comptime for nr in range(NR):
-                        var row = row_base + Int32(nr)
-                        if row < n_out:
-                            var bw16 = wb_ptr.unsafe_load[width=16](Int(row * k_bytes + b_off))
-                            var b0 = bw16.slice[8]()
-                            var b1 = bw16.slice[8, offset=8]()
-                            var lo0 = (b0 & SIMD[DType.uint8, 8](0x0F)).cast[DType.float32]()
-                            var hi0 = (b0 >> SIMD[DType.uint8, 8](4)).cast[DType.float32]()
-                            var lo1 = (b1 & SIMD[DType.uint8, 8](0x0F)).cast[DType.float32]()
-                            var hi1 = (b1 >> SIMD[DType.uint8, 8](4)).cast[DType.float32]()
-                            var g_off = Int(row * num_groups + g_idx)
-                            var sc = Float32(s_ptr[unsafe_offset=g_off])
-                            var bi = Float32(0.0)
-                            comptime if HAS_BIAS:
-                                bi = Float32(b_ptr[unsafe_offset=g_off])
-                            comptime for bm in range(BM):
-                                var dot_q = (
-                                    (xe0[bm].cast[DType.float32]() * lo0 + xo0[bm].cast[DType.float32]() * hi0)
-                                    + (xe1[bm].cast[DType.float32]() * lo1 + xo1[bm].cast[DType.float32]() * hi1)
-                                ).reduce_add()
+                        comptime if NR >= 2:
+                            var r1 = row_base + Int32(1)
+                            if r1 < n_out:
+                                var wd1 = w_ptr[unsafe_offset=Int(r1 * k_words + w_idx)]
+                                var q1a = ((SIMD[DType.uint32, 4](wd1) >> SH0) & M4).cast[DType.float32]()
+                                var q1b = ((SIMD[DType.uint32, 4](wd1) >> SH1) & M4).cast[DType.float32]()
+                                var g1 = Int(r1 * num_groups + g_idx)
+                                var s1 = Float32(s_ptr[unsafe_offset=g1])
+                                var dot1 = (x0 * q1a + x1 * q1b).reduce_add()
                                 comptime if HAS_BIAS:
-                                    acc[bm * NR + nr] += sc * dot_q + bi * xsum[bm]
+                                    a1 += s1 * dot1 + Float32(b_ptr[unsafe_offset=g1]) * xsum
                                 else:
-                                    acc[bm * NR + nr] += sc * (dot_q - Float32(8.0) * xsum[bm])
+                                    a1 += s1 * (dot1 - Float32(8.0) * xsum)
 
-                    k_off += Int32(WARP_SIZE * 32)
+                        comptime if NR >= 4:
+                            var r2 = row_base + Int32(2)
+                            if r2 < n_out:
+                                var wd2 = w_ptr[unsafe_offset=Int(r2 * k_words + w_idx)]
+                                var q2a = ((SIMD[DType.uint32, 4](wd2) >> SH0) & M4).cast[DType.float32]()
+                                var q2b = ((SIMD[DType.uint32, 4](wd2) >> SH1) & M4).cast[DType.float32]()
+                                var g2 = Int(r2 * num_groups + g_idx)
+                                var s2 = Float32(s_ptr[unsafe_offset=g2])
+                                var dot2 = (x0 * q2a + x1 * q2b).reduce_add()
+                                comptime if HAS_BIAS:
+                                    a2 += s2 * dot2 + Float32(b_ptr[unsafe_offset=g2]) * xsum
+                                else:
+                                    a2 += s2 * (dot2 - Float32(8.0) * xsum)
+                            var r3 = row_base + Int32(3)
+                            if r3 < n_out:
+                                var wd3 = w_ptr[unsafe_offset=Int(r3 * k_words + w_idx)]
+                                var q3a = ((SIMD[DType.uint32, 4](wd3) >> SH0) & M4).cast[DType.float32]()
+                                var q3b = ((SIMD[DType.uint32, 4](wd3) >> SH1) & M4).cast[DType.float32]()
+                                var g3 = Int(r3 * num_groups + g_idx)
+                                var s3 = Float32(s_ptr[unsafe_offset=g3])
+                                var dot3 = (x0 * q3a + x1 * q3b).reduce_add()
+                                comptime if HAS_BIAS:
+                                    a3 += s3 * dot3 + Float32(b_ptr[unsafe_offset=g3]) * xsum
+                                else:
+                                    a3 += s3 * (dot3 - Float32(8.0) * xsum)
 
-                comptime for bm in range(BM):
-                    var m = m_base + Int32(bm)
-                    if m < m_total:
-                        comptime for nr in range(NR):
-                            var row = row_base + Int32(nr)
-                            var total = warp_sum(acc[bm * NR + nr])
-                            if lane == 0 and row < n_out:
-                                out_ptr[unsafe_offset=Int(m * n_out + row)] = Scalar[OT](total)
+                        w_idx += Int32(WARP_SIZE)
+
+                    var t0 = warp_sum(a0)
+                    if lane == 0:
+                        out_ptr[unsafe_offset=Int(row_base)] = Scalar[OT](t0)
+                    comptime if NR >= 2:
+                        var t1 = warp_sum(a1)
+                        if lane == 0 and row_base + Int32(1) < n_out:
+                            out_ptr[unsafe_offset=Int(row_base + Int32(1))] = Scalar[OT](t1)
+                    comptime if NR >= 4:
+                        var t2 = warp_sum(a2)
+                        var t3 = warp_sum(a3)
+                        if lane == 0 and row_base + Int32(2) < n_out:
+                            out_ptr[unsafe_offset=Int(row_base + Int32(2))] = Scalar[OT](t2)
+                        if lane == 0 and row_base + Int32(3) < n_out:
+                            out_ptr[unsafe_offset=Int(row_base + Int32(3))] = Scalar[OT](t3)
+        else:
+            var m_base = Int32(block_idx.y) * Int32(4)
+            comptime for w_iter in range(WARP_ITERS):
+                var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                if row < n_out:
+                    var a0 = Float32(0.0)
+                    var a1 = Float32(0.0)
+                    var a2 = Float32(0.0)
+                    var a3 = Float32(0.0)
+                    var w_idx = lane
+                    while w_idx < k_words:
+                        var k_off = w_idx << Int32(3)
+                        var g_idx = w_idx >> WG_SHIFT
+                        var wd = w_ptr[unsafe_offset=Int(row * k_words + w_idx)]
+                        var g_off = Int(row * num_groups + g_idx)
+                        var sc = Float32(s_ptr[unsafe_offset=g_off])
+                        var q0 = ((SIMD[DType.uint32, 4](wd) >> SH0) & M4).cast[DType.float32]()
+                        var q1 = ((SIMD[DType.uint32, 4](wd) >> SH1) & M4).cast[DType.float32]()
+                        var w0: SIMD[DType.float32, 4]
+                        var w1: SIMD[DType.float32, 4]
+                        comptime if HAS_BIAS:
+                            var bi = Float32(b_ptr[unsafe_offset=g_off])
+                            w0 = q0 * sc + bi
+                            w1 = q1 * sc + bi
+                        else:
+                            w0 = (q0 - Float32(8.0)) * sc
+                            w1 = (q1 - Float32(8.0)) * sc
+
+                        if m_base < m_total:
+                            var bx = Int(m_base * k_in + k_off)
+                            a0 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                        if m_base + Int32(1) < m_total:
+                            var bx = Int((m_base + Int32(1)) * k_in + k_off)
+                            a1 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                        if m_base + Int32(2) < m_total:
+                            var bx = Int((m_base + Int32(2)) * k_in + k_off)
+                            a2 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                        if m_base + Int32(3) < m_total:
+                            var bx = Int((m_base + Int32(3)) * k_in + k_off)
+                            a3 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                        w_idx += Int32(WARP_SIZE)
+
+                    var t0 = warp_sum(a0)
+                    var t1 = warp_sum(a1)
+                    var t2 = warp_sum(a2)
+                    var t3 = warp_sum(a3)
+                    if lane == 0:
+                        if m_base < m_total:
+                            out_ptr[unsafe_offset=Int(m_base * n_out + row)] = Scalar[OT](t0)
+                        if m_base + Int32(1) < m_total:
+                            out_ptr[unsafe_offset=Int((m_base + Int32(1)) * n_out + row)] = Scalar[OT](t1)
+                        if m_base + Int32(2) < m_total:
+                            out_ptr[unsafe_offset=Int((m_base + Int32(2)) * n_out + row)] = Scalar[OT](t2)
+                        if m_base + Int32(3) < m_total:
+                            out_ptr[unsafe_offset=Int((m_base + Int32(3)) * n_out + row)] = Scalar[OT](t3)
     """
     |> String.trim_trailing()
   end
@@ -10179,63 +10252,109 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var tid = Int32(thread_idx.x)
         var lane = tid % Int32(WARP_SIZE)
         var warp_id = tid // Int32(WARP_SIZE)
-        var m_base = Int32(block_idx.y) * Int32(BM)
         var num_groups = k_in // Int32(GROUP_SIZE)
         var wb_ptr = w_ptr.unsafe_bitcast[UInt8]()
 
-        comptime for w_iter in range(WARP_ITERS):
-            var warp_slot = warp_id + Int32(w_iter * NWARPS)
-            var row_base = (Int32(block_idx.x) * Int32(4) + warp_slot) * Int32(NR)
-            if row_base < n_out:
-                var acc = StaticTuple[Float32, BM * NR](Float32(0.0))
-                var k_off = lane << Int32(4)
-                while k_off < k_in:
-                    var g_idx = k_off >> G_SHIFT
+        comptime if BM == 1:
+            comptime for w_iter in range(WARP_ITERS):
+                var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                var row_base = (Int32(block_idx.x) * Int32(4) + warp_slot) * Int32(NR)
+                if row_base < n_out:
+                    var a0 = Float32(0.0)
+                    var a1 = Float32(0.0)
+                    var k_off = lane << Int32(3)
+                    while k_off < k_in:
+                        var g_idx = k_off >> G_SHIFT
+                        var x0 = x_ptr.unsafe_load[width=4](Int(k_off)).cast[DType.float32]()
+                        var x1 = x_ptr.unsafe_load[width=4](Int(k_off + 4)).cast[DType.float32]()
+                        var xsum = (x0 + x1).reduce_add()
 
-                    var xv0 = StaticTuple[SIMD[XT, 8], BM](SIMD[XT, 8](0))
-                    var xv1 = StaticTuple[SIMD[XT, 8], BM](SIMD[XT, 8](0))
-                    var xsum = StaticTuple[Float32, BM](Float32(0.0))
+                        var q0a = wb_ptr.unsafe_load[width=4](Int(row_base * k_in + k_off)).cast[DType.float32]()
+                        var q0b = wb_ptr.unsafe_load[width=4](Int(row_base * k_in + k_off + 4)).cast[DType.float32]()
+                        var g0 = Int(row_base * num_groups + g_idx)
+                        var s0 = Float32(s_ptr[unsafe_offset=g0])
+                        var dot0 = (x0 * q0a + x1 * q0b).reduce_add()
+                        comptime if HAS_BIAS:
+                            a0 += s0 * dot0 + Float32(b_ptr[unsafe_offset=g0]) * xsum
+                        else:
+                            a0 += s0 * (dot0 - Float32(128.0) * xsum)
 
-                    comptime for bm in range(BM):
-                        var m = m_base + Int32(bm)
-                        if m < m_total:
-                            var base_x = Int(m * k_in + k_off)
-                            var v0 = x_ptr.unsafe_load[width=8](base_x)
-                            var v1 = x_ptr.unsafe_load[width=8](base_x + 8)
-                            xv0[bm] = v0
-                            xv1[bm] = v1
-                            xsum[bm] = (v0.cast[DType.float32]() + v1.cast[DType.float32]()).reduce_add()
-
-                    comptime for nr in range(NR):
-                        var row = row_base + Int32(nr)
-                        if row < n_out:
-                            var bw16 = wb_ptr.unsafe_load[width=16](Int(row * k_in + k_off))
-                            var q0 = bw16.slice[8]().cast[DType.float32]()
-                            var q1 = bw16.slice[8, offset=8]().cast[DType.float32]()
-                            var g_off = Int(row * num_groups + g_idx)
-                            var sc = Float32(s_ptr[unsafe_offset=g_off])
-                            var bi = Float32(0.0)
-                            comptime if HAS_BIAS:
-                                bi = Float32(b_ptr[unsafe_offset=g_off])
-                            comptime for bm in range(BM):
-                                var dot_q = (
-                                    xv0[bm].cast[DType.float32]() * q0 + xv1[bm].cast[DType.float32]() * q1
-                                ).reduce_add()
+                        comptime if NR >= 2:
+                            var r1 = row_base + Int32(1)
+                            if r1 < n_out:
+                                var q1a = wb_ptr.unsafe_load[width=4](Int(r1 * k_in + k_off)).cast[DType.float32]()
+                                var q1b = wb_ptr.unsafe_load[width=4](Int(r1 * k_in + k_off + 4)).cast[DType.float32]()
+                                var g1 = Int(r1 * num_groups + g_idx)
+                                var s1 = Float32(s_ptr[unsafe_offset=g1])
+                                var dot1 = (x0 * q1a + x1 * q1b).reduce_add()
                                 comptime if HAS_BIAS:
-                                    acc[bm * NR + nr] += sc * dot_q + bi * xsum[bm]
+                                    a1 += s1 * dot1 + Float32(b_ptr[unsafe_offset=g1]) * xsum
                                 else:
-                                    acc[bm * NR + nr] += sc * (dot_q - Float32(128.0) * xsum[bm])
+                                    a1 += s1 * (dot1 - Float32(128.0) * xsum)
 
-                    k_off += Int32(WARP_SIZE * 16)
+                        k_off += Int32(WARP_SIZE * 8)
 
-                comptime for bm in range(BM):
-                    var m = m_base + Int32(bm)
-                    if m < m_total:
-                        comptime for nr in range(NR):
-                            var row = row_base + Int32(nr)
-                            var total = warp_sum(acc[bm * NR + nr])
-                            if lane == 0 and row < n_out:
-                                out_ptr[unsafe_offset=Int(m * n_out + row)] = Scalar[OT](total)
+                    var t0 = warp_sum(a0)
+                    if lane == 0:
+                        out_ptr[unsafe_offset=Int(row_base)] = Scalar[OT](t0)
+                    comptime if NR >= 2:
+                        var t1 = warp_sum(a1)
+                        if lane == 0 and row_base + Int32(1) < n_out:
+                            out_ptr[unsafe_offset=Int(row_base + Int32(1))] = Scalar[OT](t1)
+        else:
+            var m_base = Int32(block_idx.y) * Int32(4)
+            comptime for w_iter in range(WARP_ITERS):
+                var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                if row < n_out:
+                    var a0 = Float32(0.0)
+                    var a1 = Float32(0.0)
+                    var a2 = Float32(0.0)
+                    var a3 = Float32(0.0)
+                    var k_off = lane << Int32(3)
+                    while k_off < k_in:
+                        var g_idx = k_off >> G_SHIFT
+                        var g_off = Int(row * num_groups + g_idx)
+                        var sc = Float32(s_ptr[unsafe_offset=g_off])
+                        var q0 = wb_ptr.unsafe_load[width=4](Int(row * k_in + k_off)).cast[DType.float32]()
+                        var q1 = wb_ptr.unsafe_load[width=4](Int(row * k_in + k_off + 4)).cast[DType.float32]()
+                        var w0: SIMD[DType.float32, 4]
+                        var w1: SIMD[DType.float32, 4]
+                        comptime if HAS_BIAS:
+                            var bi = Float32(b_ptr[unsafe_offset=g_off])
+                            w0 = q0 * sc + bi
+                            w1 = q1 * sc + bi
+                        else:
+                            w0 = (q0 - Float32(128.0)) * sc
+                            w1 = (q1 - Float32(128.0)) * sc
+
+                        if m_base < m_total:
+                            var bx = Int(m_base * k_in + k_off)
+                            a0 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                        if m_base + Int32(1) < m_total:
+                            var bx = Int((m_base + Int32(1)) * k_in + k_off)
+                            a1 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                        if m_base + Int32(2) < m_total:
+                            var bx = Int((m_base + Int32(2)) * k_in + k_off)
+                            a2 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                        if m_base + Int32(3) < m_total:
+                            var bx = Int((m_base + Int32(3)) * k_in + k_off)
+                            a3 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                        k_off += Int32(WARP_SIZE * 8)
+
+                    var t0 = warp_sum(a0)
+                    var t1 = warp_sum(a1)
+                    var t2 = warp_sum(a2)
+                    var t3 = warp_sum(a3)
+                    if lane == 0:
+                        if m_base < m_total:
+                            out_ptr[unsafe_offset=Int(m_base * n_out + row)] = Scalar[OT](t0)
+                        if m_base + Int32(1) < m_total:
+                            out_ptr[unsafe_offset=Int((m_base + Int32(1)) * n_out + row)] = Scalar[OT](t1)
+                        if m_base + Int32(2) < m_total:
+                            out_ptr[unsafe_offset=Int((m_base + Int32(2)) * n_out + row)] = Scalar[OT](t2)
+                        if m_base + Int32(3) < m_total:
+                            out_ptr[unsafe_offset=Int((m_base + Int32(3)) * n_out + row)] = Scalar[OT](t3)
     """
     |> String.trim_trailing()
   end
