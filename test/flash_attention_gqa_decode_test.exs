@@ -1,0 +1,778 @@
+defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
+  use ExUnit.Case, async: false
+
+  import Nx.Defn
+
+  alias DarkFlameMaster.Codegen
+
+  defnp softmax_last(x) do
+    m = Nx.reduce_max(x, axes: [-1], keep_axes: true)
+    e = Nx.exp(Nx.subtract(x, m))
+    Nx.divide(e, Nx.sum(e, axes: [-1], keep_axes: true))
+  end
+
+  defnp mha_4d_bhsd_causal(q, k, v) do
+    {_b, _h, s, d} = Nx.shape(q)
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q, [3], [0, 1], k, [3], [0, 1]), scale)
+    rows = Nx.iota({s, s}, axis: 0)
+    cols = Nx.iota({s, s}, axis: 1)
+    mask = Nx.less_equal(cols, rows)
+    fill = Nx.Constants.neg_infinity(Nx.type(scores))
+    masked = Nx.select(Nx.broadcast(mask, Nx.shape(scores), axes: [2, 3]), scores, fill)
+    probs = softmax_last(masked)
+    Nx.dot(probs, [3], [0, 1], v, [2], [0, 1])
+  end
+
+  defnp mha_4d_bhsd_bidir(q, kt, v) do
+    {_b, _h, _s, d} = Nx.shape(q)
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q, [3], [0, 1], kt, [2], [0, 1]), scale)
+    probs = softmax_last(scores)
+    Nx.dot(probs, [3], [0, 1], v, [2], [0, 1])
+  end
+
+  defnp mha_4d_bshd_causal(q_bshd, k_bshd, v_bshd) do
+    {_b, s, _h, d} = Nx.shape(q_bshd)
+    q = Nx.transpose(q_bshd, axes: [0, 2, 1, 3])
+    k = Nx.transpose(k_bshd, axes: [0, 2, 1, 3])
+    v = Nx.transpose(v_bshd, axes: [0, 2, 1, 3])
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q, [3], [0, 1], k, [3], [0, 1]), scale)
+    rows = Nx.iota({s, s}, axis: 0)
+    cols = Nx.iota({s, s}, axis: 1)
+    mask = Nx.less_equal(cols, rows)
+    fill = Nx.Constants.neg_infinity(Nx.type(scores))
+    masked = Nx.select(Nx.broadcast(mask, Nx.shape(scores), axes: [2, 3]), scores, fill)
+    probs = softmax_last(masked)
+    Nx.dot(probs, [3], [0, 1], v, [2], [0, 1]) |> Nx.transpose(axes: [0, 2, 1, 3])
+  end
+
+  defnp gqa_4d_repeat_causal(q, k, v) do
+    {b, hkv, skv, d} = Nx.shape(k)
+    hq = elem(Nx.shape(q), 1)
+    sq = elem(Nx.shape(q), 2)
+    g = div(hq, hkv)
+
+    k_rep =
+      k |> Nx.new_axis(2) |> Nx.broadcast({b, hkv, g, skv, d}) |> Nx.reshape({b, hq, skv, d})
+
+    v_rep =
+      v |> Nx.new_axis(2) |> Nx.broadcast({b, hkv, g, skv, d}) |> Nx.reshape({b, hq, skv, d})
+
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q, [3], [0, 1], k_rep, [3], [0, 1]), scale)
+    rows = Nx.iota({sq, skv}, axis: 0)
+    cols = Nx.iota({sq, skv}, axis: 1)
+    mask = Nx.less_equal(cols, rows)
+    fill = Nx.Constants.neg_infinity(Nx.type(scores))
+    masked = Nx.select(Nx.broadcast(mask, Nx.shape(scores), axes: [2, 3]), scores, fill)
+    probs = softmax_last(masked)
+    Nx.dot(probs, [3], [0, 1], v_rep, [2], [0, 1])
+  end
+
+  defnp gqa_4d_bshd_repeat_causal(q_bshd, k_bshd, v_bshd) do
+    {b, skv, hkv, d} = Nx.shape(k_bshd)
+    hq = elem(Nx.shape(q_bshd), 2)
+    sq = elem(Nx.shape(q_bshd), 1)
+    g = div(hq, hkv)
+
+    q = Nx.transpose(q_bshd, axes: [0, 2, 1, 3])
+    k = Nx.transpose(k_bshd, axes: [0, 2, 1, 3])
+    v = Nx.transpose(v_bshd, axes: [0, 2, 1, 3])
+
+    k_rep =
+      k |> Nx.new_axis(2) |> Nx.broadcast({b, hkv, g, skv, d}) |> Nx.reshape({b, hq, skv, d})
+
+    v_rep =
+      v |> Nx.new_axis(2) |> Nx.broadcast({b, hkv, g, skv, d}) |> Nx.reshape({b, hq, skv, d})
+
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q, [3], [0, 1], k_rep, [3], [0, 1]), scale)
+    rows = Nx.iota({sq, skv}, axis: 0)
+    cols = Nx.iota({sq, skv}, axis: 1)
+    mask = Nx.less_equal(cols, rows)
+    fill = Nx.Constants.neg_infinity(Nx.type(scores))
+    masked = Nx.select(Nx.broadcast(mask, Nx.shape(scores), axes: [2, 3]), scores, fill)
+    probs = softmax_last(masked)
+    Nx.dot(probs, [3], [0, 1], v_rep, [2], [0, 1]) |> Nx.transpose(axes: [0, 2, 1, 3])
+  end
+
+  defnp bumblebee_bshd_gqa_causal(q_bshd, k_bshd, v_bshd) do
+    {b, skv, hkv, d} = Nx.shape(k_bshd)
+    hq = elem(Nx.shape(q_bshd), 2)
+    sq = elem(Nx.shape(q_bshd), 1)
+    g = div(hq, hkv)
+
+    # Bumblebee repeats KV in BSHD layout BEFORE transposing to BHSD for Nx.dot
+    k_rep =
+      k_bshd
+      |> Nx.reshape({b, skv, hkv, 1, d})
+      |> Nx.broadcast({b, skv, hkv, g, d})
+      |> Nx.reshape({b, skv, hq, d})
+
+    v_rep =
+      v_bshd
+      |> Nx.reshape({b, skv, hkv, 1, d})
+      |> Nx.broadcast({b, skv, hkv, g, d})
+      |> Nx.reshape({b, skv, hq, d})
+
+    q = Nx.transpose(q_bshd, axes: [0, 2, 1, 3])
+    k = Nx.transpose(k_rep, axes: [0, 2, 1, 3])
+    v = Nx.transpose(v_rep, axes: [0, 2, 1, 3])
+
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q, [3], [0, 1], k, [3], [0, 1]), scale)
+    rows = Nx.iota({sq, skv}, axis: 0)
+    cols = Nx.iota({sq, skv}, axis: 1)
+    mask = Nx.less_equal(cols, rows)
+    fill = Nx.Constants.neg_infinity(Nx.type(scores))
+    masked = Nx.select(Nx.broadcast(mask, Nx.shape(scores), axes: [2, 3]), scores, fill)
+    probs = softmax_last(masked)
+    Nx.dot(probs, [3], [0, 1], v, [2], [0, 1]) |> Nx.transpose(axes: [0, 2, 1, 3])
+  end
+
+  defnp gqa_5d_native_causal(q, k, v) do
+    {b, hkv, skv, d} = Nx.shape(k)
+    hq = elem(Nx.shape(q), 1)
+    sq = elem(Nx.shape(q), 2)
+    g = div(hq, hkv)
+    q5 = Nx.reshape(q, {b, hkv, g, sq, d})
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q5, [4], [0, 1], k, [3], [0, 1]), scale)
+    rows = Nx.iota({sq, skv}, axis: 0)
+    cols = Nx.iota({sq, skv}, axis: 1)
+    mask = Nx.less_equal(cols, rows)
+    fill = Nx.Constants.neg_infinity(Nx.type(scores))
+    masked = Nx.select(Nx.broadcast(mask, Nx.shape(scores), axes: [3, 4]), scores, fill)
+    probs = softmax_last(masked)
+    Nx.dot(probs, [4], [0, 1], v, [2], [0, 1]) |> Nx.reshape({b, hq, sq, d})
+  end
+
+  defnp gqa_4d_mixed_f32_softmax(q, k, v) do
+    {b, hkv, skv, d} = Nx.shape(k)
+    hq = elem(Nx.shape(q), 1)
+    sq = elem(Nx.shape(q), 2)
+    g = div(hq, hkv)
+
+    k_rep =
+      k |> Nx.new_axis(2) |> Nx.broadcast({b, hkv, g, skv, d}) |> Nx.reshape({b, hq, skv, d})
+
+    v_rep =
+      v |> Nx.new_axis(2) |> Nx.broadcast({b, hkv, g, skv, d}) |> Nx.reshape({b, hq, skv, d})
+
+    scale = Nx.rsqrt(Nx.as_type(d, :f32))
+    scores = Nx.dot(q, [3], [0, 1], k_rep, [3], [0, 1]) |> Nx.as_type(:f32) |> Nx.multiply(scale)
+    rows = Nx.iota({sq, skv}, axis: 0)
+    cols = Nx.iota({sq, skv}, axis: 1)
+    mask = Nx.less_equal(cols, rows)
+    masked = Nx.select(Nx.broadcast(mask, Nx.shape(scores), axes: [2, 3]), scores, -1.0e9)
+    probs = softmax_last(masked) |> Nx.as_type(Nx.type(q))
+    Nx.dot(probs, [3], [0, 1], v_rep, [2], [0, 1])
+  end
+
+  defnp mqa_4d_bcast_bidir(q, k, v) do
+    {b, hq, _sq, d} = Nx.shape(q)
+    skv = elem(Nx.shape(k), 2)
+    k_rep = Nx.broadcast(k, {b, hq, skv, d})
+    v_rep = Nx.broadcast(v, {b, hq, skv, d})
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q, [3], [0, 1], k_rep, [3], [0, 1]), scale)
+    probs = softmax_last(scores)
+    Nx.dot(probs, [3], [0, 1], v_rep, [2], [0, 1])
+  end
+
+  defnp gqa_chunked_prefill_causal(q, k, v) do
+    {b, hkv, skv, d} = Nx.shape(k)
+    hq = elem(Nx.shape(q), 1)
+    sq = elem(Nx.shape(q), 2)
+    g = div(hq, hkv)
+    q5 = Nx.reshape(q, {b, hkv, g, sq, d})
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q5, [4], [0, 1], k, [3], [0, 1]), scale)
+    rows = Nx.iota({sq, skv}, axis: 0)
+    cols = Nx.iota({sq, skv}, axis: 1)
+    mask = Nx.less_equal(cols, Nx.add(rows, skv - sq))
+    fill = Nx.Constants.neg_infinity(Nx.type(scores))
+    masked = Nx.select(Nx.broadcast(mask, Nx.shape(scores), axes: [3, 4]), scores, fill)
+    probs = softmax_last(masked)
+    Nx.dot(probs, [4], [0, 1], v, [2], [0, 1]) |> Nx.reshape({b, hq, sq, d})
+  end
+
+  defnp gqa_decode_unmasked(q, k, v) do
+    {b, hkv, _skv, d} = Nx.shape(k)
+    hq = elem(Nx.shape(q), 1)
+    sq = elem(Nx.shape(q), 2)
+    g = div(hq, hkv)
+    q5 = Nx.reshape(q, {b, hkv, g, sq, d})
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q5, [4], [0, 1], k, [3], [0, 1]), scale)
+    probs = softmax_last(scores)
+    Nx.dot(probs, [4], [0, 1], v, [2], [0, 1]) |> Nx.reshape({b, hq, sq, d})
+  end
+
+  defnp gqa_decode_bshd_unmasked(q_bshd, k_bshd, v_bshd) do
+    {b, skv, hkv, d} = Nx.shape(k_bshd)
+    hq = elem(Nx.shape(q_bshd), 2)
+    g = div(hq, hkv)
+    q = Nx.transpose(q_bshd, axes: [0, 2, 1, 3])
+    k = Nx.transpose(k_bshd, axes: [0, 2, 1, 3])
+    v = Nx.transpose(v_bshd, axes: [0, 2, 1, 3])
+
+    k_rep =
+      k |> Nx.new_axis(2) |> Nx.broadcast({b, hkv, g, skv, d}) |> Nx.reshape({b, hq, skv, d})
+
+    v_rep =
+      v |> Nx.new_axis(2) |> Nx.broadcast({b, hkv, g, skv, d}) |> Nx.reshape({b, hq, skv, d})
+
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q, [3], [0, 1], k_rep, [3], [0, 1]), scale)
+    probs = softmax_last(scores)
+    Nx.dot(probs, [3], [0, 1], v_rep, [2], [0, 1]) |> Nx.transpose(axes: [0, 2, 1, 3])
+  end
+
+  defnp gqa_decode_masked(q, k, v, valid_mask) do
+    {b, hkv, _skv, d} = Nx.shape(k)
+    hq = elem(Nx.shape(q), 1)
+    sq = elem(Nx.shape(q), 2)
+    g = div(hq, hkv)
+    q5 = Nx.reshape(q, {b, hkv, g, sq, d})
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q5, [4], [0, 1], k, [3], [0, 1]), scale)
+    fill = Nx.Constants.neg_infinity(Nx.type(scores))
+    m_bcast = Nx.broadcast(valid_mask, Nx.shape(scores))
+    masked = Nx.select(m_bcast, scores, fill)
+    probs = softmax_last(masked)
+    Nx.dot(probs, [4], [0, 1], v, [2], [0, 1]) |> Nx.reshape({b, hq, sq, d})
+  end
+
+  defnp mha_4d_runtime_mask(q, k, v, rt_mask) do
+    {_b, _h, _s, d} = Nx.shape(q)
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q, [3], [0, 1], k, [3], [0, 1]), scale)
+    fill = Nx.Constants.neg_infinity(Nx.type(scores))
+    masked = Nx.select(Nx.broadcast(rt_mask, Nx.shape(scores)), scores, fill)
+    probs = softmax_last(masked)
+    Nx.dot(probs, [3], [0, 1], v, [2], [0, 1])
+  end
+
+  defp rand_normal(key, mean, std, shape, dtype) do
+    {t, next_key} = Nx.Random.normal(key, mean, std, shape: shape, type: :f32)
+    {Nx.as_type(t, dtype), next_key}
+  end
+
+  defp ref_eval(fun, args) do
+    f32_args =
+      Enum.map(args, fn t ->
+        if Nx.type(t) in [{:f, 16}, {:bf, 16}], do: Nx.as_type(t, :f32), else: t
+      end)
+
+    Nx.Defn.jit_apply(fun, f32_args, compiler: Nx.Defn.Evaluator)
+  end
+
+  defp assert_close(actual, expected, tol) do
+    a = actual |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
+    e = expected |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
+    diff = a |> Nx.subtract(e) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+    assert diff <= tol, "expected max abs diff <= #{tol}, got #{diff}"
+  end
+
+  describe "4D FlashAttention, GQA/MQA, and FlashDecoding graph fusion & codegen" do
+    test "fuses 4D MHA, GQA repeat_kv, MQA broadcast, 5D GQA, mixed f32 softmax, and BSHD absorption" do
+      q = Nx.template({2, 16, 64, 64}, :f16)
+      k_mha = Nx.template({2, 16, 64, 64}, :f16)
+      k_gqa = Nx.template({2, 4, 64, 64}, :f16)
+      k_mqa = Nx.template({2, 1, 64, 64}, :f16)
+
+      # 4D MHA BHSD causal
+      g_mha = DarkFlameMaster.to_graph(&mha_4d_bhsd_causal/3, [q, k_mha, k_mha], target: :gpu)
+
+      assert [
+               {:flash_attention,
+                %{
+                  batch: 2,
+                  heads: 16,
+                  kv_heads: 16,
+                  seq: 64,
+                  kv_seq: 64,
+                  layout: :bhsd,
+                  mask_kind: :causal
+                }}
+             ] = g_mha.stages
+
+      # 4D MHA BSHD absorbs all 4 transposes
+      q_bs = Nx.template({2, 64, 16, 64}, :f16)
+      k_bs = Nx.template({2, 64, 16, 64}, :f16)
+      g_bshd = DarkFlameMaster.to_graph(&mha_4d_bshd_causal/3, [q_bs, k_bs, k_bs], target: :gpu)
+
+      assert [
+               {:flash_attention,
+                %{batch: 2, heads: 16, kv_heads: 16, layout: :bshd, mask_kind: :causal}}
+             ] = g_bshd.stages
+
+      # 4D GQA repeat_kv completely absorbs repeat broadcasts
+      g_gqa = DarkFlameMaster.to_graph(&gqa_4d_repeat_causal/3, [q, k_gqa, k_gqa], target: :gpu)
+
+      assert [
+               {:flash_attention,
+                %{batch: 2, heads: 16, kv_heads: 4, layout: :bhsd, mask_kind: :causal}}
+             ] = g_gqa.stages
+
+      # 4D GQA BSHD absorbs both repeat_kv and all 4 transposes
+      k_bs_gqa = Nx.template({2, 64, 4, 64}, :f16)
+
+      g_gqa_bs =
+        DarkFlameMaster.to_graph(&gqa_4d_bshd_repeat_causal/3, [q_bs, k_bs_gqa, k_bs_gqa],
+          target: :gpu
+        )
+
+      assert [
+               {:flash_attention,
+                %{batch: 2, heads: 16, kv_heads: 4, layout: :bshd, mask_kind: :causal}}
+             ] = g_gqa_bs.stages
+
+      # Bumblebee direct-BSHD Nx.dot(..., [0, 2]) + BSHD repeat_kv fuses zero-transpose
+      g_bb =
+        DarkFlameMaster.to_graph(&bumblebee_bshd_gqa_causal/3, [q_bs, k_bs_gqa, k_bs_gqa],
+          target: :gpu
+        )
+
+      assert [
+               {:flash_attention,
+                %{
+                  batch: 2,
+                  heads: 16,
+                  kv_heads: 4,
+                  layout: :bshd,
+                  k_layout: :bshd,
+                  mask_kind: :causal
+                }}
+             ] = g_bb.stages
+
+      # 5D native GQA fuses and absorbs leading/trailing reshapes
+      g_5d = DarkFlameMaster.to_graph(&gqa_5d_native_causal/3, [q, k_gqa, k_gqa], target: :gpu)
+
+      assert [
+               {:flash_attention,
+                %{
+                  batch: 2,
+                  heads: 16,
+                  kv_heads: 4,
+                  layout: :bhsd,
+                  mask_kind: :causal,
+                  out_shape: {2, 16, 64, 64}
+                }}
+             ] = g_5d.stages
+
+      # Mixed-precision f32 softmax fuses into f16 FlashAttention
+      g_mix =
+        DarkFlameMaster.to_graph(&gqa_4d_mixed_f32_softmax/3, [q, k_gqa, k_gqa], target: :gpu)
+
+      assert [
+               {:flash_attention,
+                %{batch: 2, heads: 16, kv_heads: 4, type: {:f, 16}, mask_kind: :causal}}
+             ] = g_mix.stages
+
+      # MQA direct broadcast absorbs K/V expansion
+      g_mqa = DarkFlameMaster.to_graph(&mqa_4d_bcast_bidir/3, [q, k_mqa, k_mqa], target: :gpu)
+
+      assert [
+               {:flash_attention, %{batch: 2, heads: 16, kv_heads: 1, mask_kind: :none}}
+             ] = g_mqa.stages
+    end
+
+    test "fuses chunked prefill and KV-cache decode (short, split-K, masked, non-standard D) and rejects arbitrary prefill masks" do
+      # Chunked prefill Sq=32, Skv=128 shifted bottom-right causal mask
+      qc = Nx.template({2, 8, 32, 64}, :bf16)
+      kc = Nx.template({2, 2, 128, 64}, :bf16)
+
+      g_chunk =
+        DarkFlameMaster.to_graph(&gqa_chunked_prefill_causal/3, [qc, kc, kc], target: :gpu)
+
+      assert [
+               {:flash_attention,
+                %{batch: 2, heads: 8, kv_heads: 2, seq: 32, kv_seq: 128, mask_kind: :causal}}
+             ] = g_chunk.stages
+
+      # Short-context decode Skv=64 emits single-split decode with zero combine kernel
+      qd_s = Nx.template({1, 16, 1, 80}, :f16)
+      kd_s = Nx.template({1, 4, 64, 80}, :f16)
+      g_dec_s = DarkFlameMaster.to_graph(&gqa_decode_unmasked/3, [qd_s, kd_s, kd_s], target: :gpu)
+      assert [{:flash_attention, %{seq: 1, kv_seq: 64, head_dim: 80}}] = g_dec_s.stages
+      src_s = Codegen.GPU.generate(g_dec_s)
+      assert src_s =~ "_dfm_gpu_flash_decode_split["
+      refute src_s =~ "_dfm_gpu_flash_decode_combine["
+      refute src_s =~ "flash_attention("
+
+      # Long-context masked decode Skv=512 emits Split-K decode + combine + batched kv_mask
+      qd_l = Nx.template({2, 16, 1, 128}, :f16)
+      kd_l = Nx.template({2, 4, 512, 128}, :f16)
+      md_b = Nx.template({2, 1, 1, 1, 512}, :u8)
+
+      g_dec_m =
+        DarkFlameMaster.to_graph(&gqa_decode_masked/4, [qd_l, kd_l, kd_l, md_b], target: :gpu)
+
+      assert [
+               {:flash_attention,
+                %{
+                  seq: 1,
+                  kv_seq: 512,
+                  heads: 16,
+                  kv_heads: 4,
+                  mask_kind: :kv_mask,
+                  mask_batched?: true
+                }}
+             ] = g_dec_m.stages
+
+      src_m = Codegen.GPU.generate(g_dec_m)
+      assert src_m =~ "_dfm_gpu_flash_decode_split["
+      assert src_m =~ "_dfm_gpu_flash_decode_combine["
+
+      # Arbitrary runtime 4D prefill mask MUST NOT unsafely fuse to FlashAttention
+      q4 = Nx.template({2, 4, 64, 64}, :f32)
+      rt_m = Nx.template({2, 1, 64, 64}, :u8)
+      g_rt = DarkFlameMaster.to_graph(&mha_4d_runtime_mask/4, [q4, q4, q4, rt_m], target: :gpu)
+      refute Enum.any?(g_rt.stages, &match?({:flash_attention, _}, &1))
+    end
+  end
+
+  describe "4D FlashAttention and GQA/MQA GPU execution" do
+    for {dt, tol} <- [{:f32, 1.5e-3}, {:f16, 0.015}, {:bf16, 0.05}] do
+      @tag :gpu
+      test "4D MHA and MQA match reference (#{dt})" do
+        dt = unquote(dt)
+        tol = unquote(tol)
+        key = Nx.Random.key(901)
+
+        # 4D MHA BHSD causal + BSHD causal + BHDS bidir
+        {q, key} = rand_normal(key, 0.0, 0.35, {2, 8, 64, 64}, dt)
+        {k, key} = rand_normal(key, 0.0, 0.35, {2, 8, 64, 64}, dt)
+        {v, key} = rand_normal(key, 0.0, 0.35, {2, 8, 64, 64}, dt)
+
+        out_bhsd =
+          Nx.Defn.jit_apply(&mha_4d_bhsd_causal/3, [q, k, v],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_bhsd, ref_eval(&mha_4d_bhsd_causal/3, [q, k, v]), tol)
+
+        kt = Nx.transpose(k, axes: [0, 1, 3, 2])
+
+        out_bidir =
+          Nx.Defn.jit_apply(&mha_4d_bhsd_bidir/3, [q, kt, v],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_bidir, ref_eval(&mha_4d_bhsd_bidir/3, [q, kt, v]), tol)
+
+        q_bs = Nx.transpose(q, axes: [0, 2, 1, 3])
+        k_bs = Nx.transpose(k, axes: [0, 2, 1, 3])
+        v_bs = Nx.transpose(v, axes: [0, 2, 1, 3])
+
+        out_bshd =
+          Nx.Defn.jit_apply(&mha_4d_bshd_causal/3, [q_bs, k_bs, v_bs],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_bshd, ref_eval(&mha_4d_bshd_causal/3, [q_bs, k_bs, v_bs]), tol)
+
+        # 4D MQA
+        {qg, key} = rand_normal(key, 0.0, 0.35, {2, 16, 64, 64}, dt)
+        {km, key} = rand_normal(key, 0.0, 0.35, {2, 1, 64, 64}, dt)
+        {vm, _key} = rand_normal(key, 0.0, 0.35, {2, 1, 64, 64}, dt)
+
+        out_mqa =
+          Nx.Defn.jit_apply(&mqa_4d_bcast_bidir/3, [qg, km, vm],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_mqa, ref_eval(&mqa_4d_bcast_bidir/3, [qg, km, vm]), tol)
+      end
+
+      @tag :gpu
+      test "4D GQA and chunked prefill match reference (#{dt})" do
+        dt = unquote(dt)
+        tol = unquote(tol)
+        key = Nx.Random.key(905)
+
+        # 4D GQA (repeat_kv, 5D native, BSHD)
+        {qg, key} = rand_normal(key, 0.0, 0.35, {2, 16, 64, 64}, dt)
+        {kg, key} = rand_normal(key, 0.0, 0.35, {2, 4, 64, 64}, dt)
+        {vg, key} = rand_normal(key, 0.0, 0.35, {2, 4, 64, 64}, dt)
+
+        out_gqa_rep =
+          Nx.Defn.jit_apply(&gqa_4d_repeat_causal/3, [qg, kg, vg],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        ref_gqa = ref_eval(&gqa_4d_repeat_causal/3, [qg, kg, vg])
+        assert_close(out_gqa_rep, ref_gqa, tol)
+
+        out_gqa_5d =
+          Nx.Defn.jit_apply(&gqa_5d_native_causal/3, [qg, kg, vg],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_gqa_5d, ref_gqa, tol)
+
+        qg_bs = Nx.transpose(qg, axes: [0, 2, 1, 3])
+        kg_bs = Nx.transpose(kg, axes: [0, 2, 1, 3])
+        vg_bs = Nx.transpose(vg, axes: [0, 2, 1, 3])
+
+        out_gqa_bs =
+          Nx.Defn.jit_apply(&gqa_4d_bshd_repeat_causal/3, [qg_bs, kg_bs, vg_bs],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_gqa_bs, Nx.transpose(ref_gqa, axes: [0, 2, 1, 3]), tol)
+
+        out_bb =
+          Nx.Defn.jit_apply(&bumblebee_bshd_gqa_causal/3, [qg_bs, kg_bs, vg_bs],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_bb, Nx.transpose(ref_gqa, axes: [0, 2, 1, 3]), tol)
+
+        # Chunked prefill GQA (Sq=32, Skv=128, shifted bottom-right causal)
+        {qc, key} = rand_normal(key, 0.0, 0.35, {2, 8, 32, 64}, dt)
+        {kc, key} = rand_normal(key, 0.0, 0.35, {2, 2, 128, 64}, dt)
+        {vc, _key} = rand_normal(key, 0.0, 0.35, {2, 2, 128, 64}, dt)
+
+        out_chunk =
+          Nx.Defn.jit_apply(&gqa_chunked_prefill_causal/3, [qc, kc, vc],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_chunk, ref_eval(&gqa_chunked_prefill_causal/3, [qc, kc, vc]), tol)
+      end
+    end
+
+    @tag :gpu
+    test "mixed-precision f32 softmax GQA and non-causal 4D runtime mask match reference" do
+      key = Nx.Random.key(902)
+      {qg, key} = rand_normal(key, 0.0, 0.35, {2, 16, 64, 64}, :f16)
+      {kg, key} = rand_normal(key, 0.0, 0.35, {2, 4, 64, 64}, :f16)
+      {vg, key} = rand_normal(key, 0.0, 0.35, {2, 4, 64, 64}, :f16)
+
+      out_mix =
+        Nx.Defn.jit_apply(&gqa_4d_mixed_f32_softmax/3, [qg, kg, vg],
+          compiler: DarkFlameMaster,
+          target: :gpu
+        )
+
+      assert Nx.type(out_mix) == {:f, 16}
+      assert_close(out_mix, ref_eval(&gqa_4d_repeat_causal/3, [qg, kg, vg]), 0.015)
+
+      # Non-causal upper-triangular 4D runtime mask (stays on generalized masked softmax)
+      {q4, key} = rand_normal(key, 0.0, 0.35, {2, 4, 64, 64}, :f32)
+      {k4, key} = rand_normal(key, 0.0, 0.35, {2, 4, 64, 64}, :f32)
+      {v4, _key} = rand_normal(key, 0.0, 0.35, {2, 4, 64, 64}, :f32)
+      rows = Nx.iota({64, 64}, axis: 0)
+      cols = Nx.iota({64, 64}, axis: 1)
+      upper0 = Nx.greater_equal(cols, rows)
+      upper1 = Nx.less_equal(cols, rows)
+      rt_mask = Nx.stack([upper0, upper1]) |> Nx.reshape({2, 1, 64, 64})
+
+      out_rt =
+        Nx.Defn.jit_apply(&mha_4d_runtime_mask/4, [q4, k4, v4, rt_mask],
+          compiler: DarkFlameMaster,
+          target: :gpu
+        )
+
+      assert_close(out_rt, ref_eval(&mha_4d_runtime_mask/4, [q4, k4, v4, rt_mask]), 1.5e-3)
+    end
+  end
+
+  describe "KV-Cache FlashDecoding GPU execution" do
+    for {dt, tol} <- [{:f32, 5.0e-4}, {:f16, 0.01}, {:bf16, 0.04}] do
+      @tag :gpu
+      test "GQA short, Split-K, BSHD, and BHDS decode match reference (#{dt})" do
+        dt = unquote(dt)
+        tol = unquote(tol)
+        key = Nx.Random.key(910)
+
+        # 1. Short-context single-split decode (Skv=64, D=80 non-standard head dim)
+        {qs, key} = rand_normal(key, 0.0, 0.4, {2, 16, 1, 80}, dt)
+        {ks, key} = rand_normal(key, 0.0, 0.4, {2, 4, 64, 80}, dt)
+        {vs, key} = rand_normal(key, 0.0, 0.4, {2, 4, 64, 80}, dt)
+
+        out_s =
+          Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [qs, ks, vs],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_s, ref_eval(&gqa_decode_unmasked/3, [qs, ks, vs]), tol)
+
+        # 2. Long-context Split-K decode (Skv=512, D=128) in BHSD, BSHD, and BHDS
+        {ql, key} = rand_normal(key, 0.0, 0.35, {2, 16, 1, 128}, dt)
+        {kl, key} = rand_normal(key, 0.0, 0.35, {2, 4, 512, 128}, dt)
+        {vl, key} = rand_normal(key, 0.0, 0.35, {2, 4, 512, 128}, dt)
+
+        ref_l = ref_eval(&gqa_decode_unmasked/3, [ql, kl, vl])
+
+        out_l =
+          Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [ql, kl, vl],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_l, ref_l, tol)
+
+        ql_bs = Nx.transpose(ql, axes: [0, 2, 1, 3])
+        kl_bs = Nx.transpose(kl, axes: [0, 2, 1, 3])
+        vl_bs = Nx.transpose(vl, axes: [0, 2, 1, 3])
+
+        out_l_bs =
+          Nx.Defn.jit_apply(&gqa_decode_bshd_unmasked/3, [ql_bs, kl_bs, vl_bs],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_l_bs, Nx.transpose(ref_l, axes: [0, 2, 1, 3]), tol)
+
+        # Pre-transposed K^T (:bhds) decode
+        {qm, key} = rand_normal(key, 0.0, 0.35, {2, 8, 1, 64}, dt)
+        {km_t, key} = rand_normal(key, 0.0, 0.35, {2, 8, 64, 256}, dt)
+        {vm_l, _key} = rand_normal(key, 0.0, 0.35, {2, 8, 256, 64}, dt)
+
+        out_bhds =
+          Nx.Defn.jit_apply(&mha_4d_bhsd_bidir/3, [qm, km_t, vm_l],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_bhds, ref_eval(&mha_4d_bhsd_bidir/3, [qm, km_t, vm_l]), tol)
+      end
+
+      @tag :gpu
+      test "speculative causal and masked KV-cache decode match reference (#{dt})" do
+        dt = unquote(dt)
+        tol = unquote(tol)
+        key = Nx.Random.key(915)
+
+        # 1. Speculative multi-token decode (Sq=4, Skv=256, shifted causal)
+        {qsp, key} = rand_normal(key, 0.0, 0.35, {2, 8, 4, 64}, dt)
+        {ksp, key} = rand_normal(key, 0.0, 0.35, {2, 2, 256, 64}, dt)
+        {vsp, key} = rand_normal(key, 0.0, 0.35, {2, 2, 256, 64}, dt)
+
+        out_sp =
+          Nx.Defn.jit_apply(&gqa_chunked_prefill_causal/3, [qsp, ksp, vsp],
+            compiler: DarkFlameMaster,
+            target: :gpu
+          )
+
+        assert_close(out_sp, ref_eval(&gqa_chunked_prefill_causal/3, [qsp, ksp, vsp]), tol)
+
+        # 2. Static pre-allocated KV-cache decode with shared and per-batch dynamic valid masks
+        {ql, key} = rand_normal(key, 0.0, 0.35, {2, 16, 1, 128}, dt)
+        {kl, key} = rand_normal(key, 0.0, 0.35, {2, 4, 512, 128}, dt)
+        {vl, _key} = rand_normal(key, 0.0, 0.35, {2, 4, 512, 128}, dt)
+
+        fn_shared =
+          DarkFlameMaster.compile(
+            &gqa_decode_masked/4,
+            [
+              Nx.template({2, 16, 1, 128}, dt),
+              Nx.template({2, 4, 512, 128}, dt),
+              Nx.template({2, 4, 512, 128}, dt),
+              Nx.template({1, 1, 1, 1, 512}, :u8)
+            ],
+            target: :gpu
+          )
+
+        shared_mask = Nx.less(Nx.iota({512}), 219) |> Nx.reshape({1, 1, 1, 1, 512})
+
+        assert_close(
+          fn_shared.(ql, kl, vl, shared_mask),
+          ref_eval(&gqa_decode_masked/4, [ql, kl, vl, shared_mask]),
+          tol
+        )
+
+        fn_masked =
+          DarkFlameMaster.compile(
+            &gqa_decode_masked/4,
+            [
+              Nx.template({2, 16, 1, 128}, dt),
+              Nx.template({2, 4, 512, 128}, dt),
+              Nx.template({2, 4, 512, 128}, dt),
+              Nx.template({2, 1, 1, 1, 512}, :u8)
+            ],
+            target: :gpu
+          )
+
+        for {len0, len1} <- [{17, 311}, {1, 512}] do
+          idx = Nx.iota({512})
+          m0 = Nx.less(idx, len0)
+          m1 = Nx.less(idx, len1)
+          vmask = Nx.stack([m0, m1]) |> Nx.reshape({2, 1, 1, 1, 512})
+          out_m = fn_masked.(ql, kl, vl, vmask)
+          assert_close(out_m, ref_eval(&gqa_decode_masked/4, [ql, kl, vl, vmask]), tol)
+        end
+      end
+    end
+
+    @tag :gpu
+    test "D=256 Gemma-style decode and dynamic-shape prefill/decode work on GPU" do
+      key = Nx.Random.key(920)
+      {q256, key} = rand_normal(key, 0.0, 0.25, {1, 8, 1, 256}, :f16)
+      {k256, key} = rand_normal(key, 0.0, 0.25, {1, 2, 384, 256}, :f16)
+      {v256, key} = rand_normal(key, 0.0, 0.25, {1, 2, 384, 256}, :f16)
+
+      out_256 =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q256, k256, v256],
+          compiler: DarkFlameMaster,
+          target: :gpu
+        )
+
+      assert_close(out_256, ref_eval(&gqa_decode_unmasked/3, [q256, k256, v256]), 0.015)
+
+      # Dynamic B and S for 4D GQA prefill
+      dyn_q = DarkFlameMaster.dyn({{:dyn, :b}, 8, {:dyn, :s}, 64}, :f16)
+      dyn_kv = DarkFlameMaster.dyn({{:dyn, :b}, 2, {:dyn, :s}, 64}, :f16)
+
+      fn_prefill =
+        DarkFlameMaster.compile(&gqa_5d_native_causal/3, [dyn_q, dyn_kv, dyn_kv], target: :gpu)
+
+      for {b, s} <- [{1, 64}, {3, 96}] do
+        {qb, key} = rand_normal(key, 0.0, 0.35, {b, 8, s, 64}, :f16)
+        {kb, key} = rand_normal(key, 0.0, 0.35, {b, 2, s, 64}, :f16)
+        {vb, _} = rand_normal(key, 0.0, 0.35, {b, 2, s, 64}, :f16)
+
+        assert_close(
+          fn_prefill.(qb, kb, vb),
+          ref_eval(&gqa_5d_native_causal/3, [qb, kb, vb]),
+          0.015
+        )
+      end
+
+      # Dynamic Skv for KV-cache decode (exercises both single-split Skv=64 and Split-K Skv=512 on one binary!)
+      dyn_dq = DarkFlameMaster.dyn({{:dyn, :b}, 16, 1, 128}, :f16)
+      dyn_dkv = DarkFlameMaster.dyn({{:dyn, :b}, 4, {:dyn, :skv}, 128}, :f16)
+
+      fn_decode =
+        DarkFlameMaster.compile(&gqa_decode_unmasked/3, [dyn_dq, dyn_dkv, dyn_dkv], target: :gpu)
+
+      for {b, skv} <- [{1, 64}, {2, 512}] do
+        {qb, key} = rand_normal(key, 0.0, 0.35, {b, 16, 1, 128}, :f16)
+        {kb, key} = rand_normal(key, 0.0, 0.35, {b, 4, skv, 128}, :f16)
+        {vb, _} = rand_normal(key, 0.0, 0.35, {b, 4, skv, 128}, :f16)
+
+        assert_close(
+          fn_decode.(qb, kb, vb),
+          ref_eval(&gqa_decode_unmasked/3, [qb, kb, vb]),
+          0.015
+        )
+      end
+    end
+  end
+end

@@ -284,9 +284,18 @@ defmodule DarkFlameMaster.Graph do
   defp collect_stage_guards(stages) do
     Enum.flat_map(stages, fn
       {:flash_attention, st} ->
-        if not SymDim.always_positive?(st.seq),
-          do: [{:gte, st.seq, 1, "FlashAttention sequence length must be >= 1"}],
-          else: []
+        [
+          if(not SymDim.always_positive?(st.seq),
+            do: {:gte, st.seq, 1, "FlashAttention sequence length must be >= 1"}
+          ),
+          if(not SymDim.always_positive?(st.kv_seq),
+            do: {:gte, st.kv_seq, 1, "FlashAttention KV sequence length must be >= 1"}
+          ),
+          if(not SymDim.always_positive?(st.batch),
+            do: {:gte, st.batch, 1, "FlashAttention batch size must be >= 1"}
+          )
+        ]
+        |> Enum.reject(&is_nil/1)
 
       {:softmax, st} ->
         if not SymDim.always_positive?(st.cols),
@@ -2820,7 +2829,10 @@ defmodule DarkFlameMaster.Graph do
     do: if(st.gamma, do: [st.input, st.gamma], else: [st.input])
 
   defp stage_input_ids({:softmax, st}), do: if(st.mask, do: [st.input, st.mask], else: [st.input])
-  defp stage_input_ids({:flash_attention, st}), do: [st.q, st.k, st.v]
+
+  defp stage_input_ids({:flash_attention, st}),
+    do: if(st.mask, do: [st.q, st.k, st.v, st.mask], else: [st.q, st.k, st.v])
+
   defp stage_input_ids({:transpose, st}), do: [st.input]
   defp stage_input_ids({:slice, st}), do: [st.input | st.dyn_start_ids]
   defp stage_input_ids({:put_slice, st}), do: [st.target, st.slice | st.dyn_start_ids]
@@ -3277,11 +3289,13 @@ defmodule DarkFlameMaster.Graph do
                  find_reduce_consumer(indexed, exp_st.out_node, :sum, last_ax, t, exp_idx),
                true <- not MapSet.member?(output_ids, rsum.out_node),
                true <- Map.get(consumers, rsum.out_node, 0) == 1,
-               {{:fused_elem, %{type: ^t} = div_st}, div_idx} <-
+               {{:fused_elem, %{type: out_t} = div_st}, div_idx} <-
                  find_sole_consumer_stage(indexed, rsum.out_node, rsum_idx),
-               true <- match_div_sum_stage?(div_st, exp_st.out_node, rsum.out_node) do
-            # Optionally fold an upstream sole-consumer scale + causal mask stage right into softmax!
-            {in_id, scale, mask_id, mask_shape, mask_fill, extra_drop_idx, extra_drop_temp} =
+               true <- out_t == t or (t == {:f, 32} and out_t in [{:f, 16}, {:bf, 16}]),
+               true <- match_div_sum_stage?(div_st, exp_st.out_node, rsum.out_node, out_t != t) do
+            # Optionally fold an upstream sole-consumer scale + mask stage right into softmax!
+            {in_id, scale, mask_id, mask_shape, mask_mode, mask_fill, extra_drop_idx,
+             extra_drop_temp} =
               maybe_match_pre_mask_stage(
                 indexed,
                 src_id,
@@ -3298,14 +3312,16 @@ defmodule DarkFlameMaster.Graph do
                  id: div_st.id,
                  out_node: div_st.out_node,
                  input: in_id,
+                 input_type: t,
                  scale: scale,
                  mask: mask_id,
                  mask_shape: mask_shape,
+                 mask_mode: mask_mode,
                  mask_fill: mask_fill,
                  rows: rows,
                  cols: cols,
                  out_shape: div_st.shape,
-                 type: t,
+                 type: out_t,
                  size: div_st.size
                }}
 
@@ -3337,10 +3353,20 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp match_div_sum_stage?(%{nodes: st_nodes, out_node: out_id}, exp_id, sum_id) do
+  defp match_div_sum_stage?(%{nodes: st_nodes, out_node: out_id}, exp_id, sum_id, has_cast?) do
     smap = Map.new(st_nodes, &{&1.id, &1})
 
-    with %{op: :divide, args: [^exp_id, sb_id]} <- Map.get(smap, out_id),
+    div_id =
+      if has_cast? do
+        case Map.get(smap, out_id) do
+          %{op: :as_type, args: [inner_id]} -> inner_id
+          _ -> nil
+        end
+      else
+        out_id
+      end
+
+    with %{op: :divide, args: [^exp_id, sb_id]} <- Map.get(smap, div_id),
          %{op: :broadcast, args: [^sum_id]} <- Map.get(smap, sb_id) do
       true
     else
@@ -3362,43 +3388,40 @@ defmodule DarkFlameMaster.Graph do
       case find_stage_producing(indexed, src_id) do
         {{:fused_elem, pre_st}, pre_idx} ->
           case match_scale_mask_stage(pre_st, input_shape, dtype, all_nodes) do
-            {:ok, x_id, scale, mask_id, mask_shape, fill_val} ->
-              {x_id, scale, mask_id, mask_shape, fill_val, [pre_idx], [src_id]}
+            {:ok, x_id, scale, mask_id, mask_shape, mask_mode, fill_val} ->
+              {x_id, scale, mask_id, mask_shape, mask_mode, fill_val, [pre_idx], [src_id]}
 
             :error ->
-              {src_id, nil, nil, nil, nil, [], []}
+              {src_id, nil, nil, nil, nil, nil, [], []}
           end
 
         _ ->
-          {src_id, nil, nil, nil, nil, [], []}
+          {src_id, nil, nil, nil, nil, nil, [], []}
       end
     else
-      {src_id, nil, nil, nil, nil, [], []}
+      {src_id, nil, nil, nil, nil, nil, [], []}
     end
   end
 
   defp match_scale_mask_stage(%{nodes: st_nodes, out_node: out_id}, out_shape, dtype, all_nodes) do
     smap = Map.new(st_nodes, &{&1.id, &1})
-    rank = tuple_size(out_shape)
-    cols = elem(out_shape, rank - 1)
-    seq_rows = if rank >= 2, do: elem(out_shape, rank - 2), else: 1
 
     case Map.get(smap, out_id) do
       %{op: :select, args: [mask_expr_id, true_id, false_id]} ->
         with {:ok, fill_val} <- eval_const_node(false_id, smap),
-             {:ok, mask_id, mask_shape} <-
-               extract_mask_input(mask_expr_id, out_shape, seq_rows, cols, smap, all_nodes),
+             {:ok, mask_id, mask_shape, mask_mode} <-
+               extract_mask_input(mask_expr_id, out_shape, smap, all_nodes),
              {:ok, x_id, scale} <-
                extract_optional_scale(true_id, smap, all_nodes, out_shape, dtype) do
           norm_fill = if fill_val == :neg_infinity, do: :neg_infinity, else: fill_val * 1.0
-          {:ok, x_id, scale, mask_id, mask_shape, norm_fill}
+          {:ok, x_id, scale, mask_id, mask_shape, mask_mode, norm_fill}
         else
           _ -> :error
         end
 
-      %{op: :multiply} ->
+      %{op: op} when op in [:multiply, :divide] ->
         case extract_optional_scale(out_id, smap, all_nodes, out_shape, dtype) do
-          {:ok, x_id, scale} when is_number(scale) -> {:ok, x_id, scale, nil, nil, nil}
+          {:ok, x_id, scale} when is_number(scale) -> {:ok, x_id, scale, nil, nil, nil, nil}
           _ -> :error
         end
 
@@ -3407,7 +3430,7 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp extract_mask_input(expr_id, out_shape, seq_rows, cols, smap, all_nodes) do
+  defp extract_mask_input(expr_id, out_shape, smap, all_nodes) do
     {mid, axes} =
       case Map.get(smap, expr_id) do
         %{op: :broadcast, args: [cid], axes: ax} -> {cid, ax}
@@ -3418,28 +3441,72 @@ defmodule DarkFlameMaster.Graph do
     if is_integer(mid) do
       mnode = Map.fetch!(all_nodes, mid)
 
-      valid_shape? =
-        mnode.type == {:u, 8} and
-          cond do
-            mnode.shape == out_shape ->
-              true
-
-            tuple_size(out_shape) == 3 and mnode.shape == {1, seq_rows, cols} and
-                axes == [0, 1, 2] ->
-              true
-
-            tuple_size(out_shape) == 3 and mnode.shape == {seq_rows, cols} and axes == [1, 2] ->
-              true
-
-            true ->
-              false
-          end
-
-      if valid_shape?, do: {:ok, mid, mnode.shape}, else: :error
+      if mnode.type == {:u, 8} do
+        case classify_mask_broadcast(mnode.shape, axes, out_shape) do
+          {:ok, mode} -> {:ok, mid, mnode.shape, mode}
+          :error -> :error
+        end
+      else
+        :error
+      end
     else
       :error
     end
   end
+
+  defp classify_mask_broadcast(mshape, :direct, out_shape) when mshape == out_shape,
+    do: {:ok, :full}
+
+  defp classify_mask_broadcast(mshape, _axes, out_shape) when mshape == out_shape,
+    do: {:ok, :full}
+
+  defp classify_mask_broadcast(mshape, axes, out_shape) when is_list(axes) do
+    rank = tuple_size(out_shape)
+    mdims = Tuple.to_list(mshape)
+
+    if rank >= 2 and length(mdims) == length(axes) and axes == Enum.sort(axes) do
+      cols = elem(out_shape, rank - 1)
+      seq_rows = elem(out_shape, rank - 2)
+      batch = elem(out_shape, 0)
+
+      # Map each target axis to the mask dim that lands on it (default 1 for broadcast-inserted axes)
+      mapped = Map.new(Enum.zip(axes, mdims))
+      c_dim = Map.get(mapped, rank - 1, 1)
+      s_dim = Map.get(mapped, rank - 2, 1)
+      b_dim = Map.get(mapped, 0, 1)
+
+      non_unit_axes =
+        mapped
+        |> Enum.filter(fn {_ax, dim} -> not SymDim.static_eq?(dim, 1) end)
+        |> Enum.map(&elem(&1, 0))
+        |> Enum.sort()
+
+      cond do
+        c_dim != cols ->
+          :error
+
+        non_unit_axes == [rank - 1] ->
+          {:ok, :col}
+
+        non_unit_axes == [rank - 2, rank - 1] and s_dim == seq_rows ->
+          {:ok, :seq_col}
+
+        rank >= 3 and non_unit_axes == [0, rank - 1] and b_dim == batch ->
+          {:ok, :batch_col}
+
+        rank >= 4 and non_unit_axes == [0, rank - 2, rank - 1] and b_dim == batch and
+            s_dim == seq_rows ->
+          {:ok, :batch_seq_col}
+
+        true ->
+          :error
+      end
+    else
+      :error
+    end
+  end
+
+  defp classify_mask_broadcast(_, _, _), do: :error
 
   defp extract_optional_scale(expr_id, smap, all_nodes, out_shape, dtype) do
     case Map.get(smap, expr_id) do
@@ -3470,6 +3537,18 @@ defmodule DarkFlameMaster.Graph do
 
           true ->
             :error
+        end
+
+      %{op: :divide, args: [a, b]} ->
+        if is_nil(Map.get(smap, a)) do
+          with {:ok, denom} when is_number(denom) and denom != 0 <- eval_const_node(b, smap),
+               %{shape: ^out_shape, type: ^dtype} <- Map.fetch!(all_nodes, a) do
+            {:ok, a, 1.0 / denom}
+          else
+            _ -> :error
+          end
+        else
+          :error
         end
 
       _ ->
@@ -3584,104 +3663,32 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp find_flash_attention_match(stages, _nodes, inputs, output_ids, consumers) do
+  defp find_flash_attention_match(stages, nodes, inputs, output_ids, consumers) do
     indexed = Enum.with_index(stages)
     embedded_by_node = Map.new(Enum.filter(inputs, &(&1.kind == :embedded)), &{&1.node_id, &1})
 
     Enum.find_value(indexed, fn
-      {{:softmax, %{out_shape: {h, s, s}, type: t} = sm}, sm_idx} when t in @fast_float_types ->
-        s_ok? = SymDim.static_gte?(s, 32) or not SymDim.static_int?(s)
+      {{:softmax, %{type: sm_t} = sm}, sm_idx} when sm_t in @fast_float_types ->
+        case parse_sdpa_softmax_shape(sm.out_shape) do
+          {:ok, rank_kind, b, h_q, gqa5, s_q, s_kv} ->
+            match_flash_attention_candidate(
+              sm,
+              sm_idx,
+              rank_kind,
+              b,
+              h_q,
+              gqa5,
+              s_q,
+              s_kv,
+              indexed,
+              nodes,
+              embedded_by_node,
+              output_ids,
+              consumers
+            )
 
-        if SymDim.static_int?(h) and s_ok? do
-          with true <- not MapSet.member?(output_ids, sm.input),
-               true <- not MapSet.member?(output_ids, sm.out_node),
-               true <- Map.get(consumers, sm.input, 0) == 1,
-               true <- Map.get(consumers, sm.out_node, 0) == 1,
-               {{:dot, qk_dot}, qk_idx} <- find_stage_producing(indexed, sm.input),
-               {:ok, d, k_layout} <- match_sdpa_qk_bmm(qk_dot, h, s, t),
-               true <- d in [32, 64, 128],
-               {{:dot, pv_dot}, pv_idx} <- find_sole_consumer_stage(indexed, sm.out_node, sm_idx),
-               true <- sdpa_pv_bmm?(pv_dot, sm.out_node, h, s, d, t),
-               {:ok, mask_kind, mask_drop_idxs, mask_drop_temps} <-
-                 classify_attention_mask(sm, s, indexed, embedded_by_node, output_ids, consumers) do
-            scale = sm.scale || 1.0
-            fa_size = SymDim.mul(SymDim.mul(h, s), d)
-
-            # Check if standard [S, H, D] <-> [H, S, D] Q/K/V/Out transposes can be absorbed completely!
-            case try_absorb_shd_transposes(
-                   indexed,
-                   qk_dot,
-                   pv_dot,
-                   pv_idx,
-                   h,
-                   s,
-                   d,
-                   k_layout,
-                   output_ids,
-                   consumers
-                 ) do
-              {:ok, q_shd, k_shd, v_shd, out_node, out_shape, rep_idx, tr_drop_idxs,
-               tr_drop_temps} ->
-                fused =
-                  {:flash_attention,
-                   %{
-                     id: rep_idx,
-                     out_node: out_node,
-                     layout: :shd,
-                     k_layout: :shd,
-                     q: q_shd,
-                     k: k_shd,
-                     v: v_shd,
-                     heads: h,
-                     seq: s,
-                     head_dim: d,
-                     scale: scale * 1.0,
-                     mask_kind: mask_kind,
-                     out_shape: out_shape,
-                     type: t,
-                     size: fa_size
-                   }}
-
-                %{
-                  indices: mask_drop_idxs ++ tr_drop_idxs ++ [qk_idx, sm_idx, pv_idx],
-                  replace_idx: rep_idx,
-                  stage: fused,
-                  drop_temps:
-                    mask_drop_temps ++
-                      tr_drop_temps ++ [qk_dot.out_node, sm.out_node, pv_dot.out_node]
-                }
-
-              :none ->
-                fused =
-                  {:flash_attention,
-                   %{
-                     id: pv_idx,
-                     out_node: pv_dot.out_node,
-                     layout: :hsd,
-                     k_layout: k_layout,
-                     q: qk_dot.lhs,
-                     k: qk_dot.rhs,
-                     v: pv_dot.rhs,
-                     heads: h,
-                     seq: s,
-                     head_dim: d,
-                     scale: scale * 1.0,
-                     mask_kind: mask_kind,
-                     out_shape: pv_dot.out_shape,
-                     type: t,
-                     size: fa_size
-                   }}
-
-                %{
-                  indices: mask_drop_idxs ++ [qk_idx, sm_idx],
-                  replace_idx: pv_idx,
-                  stage: fused,
-                  drop_temps: mask_drop_temps ++ [qk_dot.out_node, sm.out_node]
-                }
-            end
-          else
-            _ -> nil
-          end
+          :error ->
+            nil
         end
 
       _ ->
@@ -3689,43 +3696,857 @@ defmodule DarkFlameMaster.Graph do
     end)
   end
 
-  defp match_sdpa_qk_bmm(st, h, s, t) do
+  defp parse_sdpa_softmax_shape({h_q, s_q, s_kv}) do
+    if SymDim.static_int?(h_q) and h_q >= 1 do
+      {:ok, :d3, 1, h_q, nil, s_q, s_kv}
+    else
+      :error
+    end
+  end
+
+  defp parse_sdpa_softmax_shape({b, h_q, s_q, s_kv}) do
+    if SymDim.static_int?(h_q) and h_q >= 1 do
+      {:ok, :d4, b, h_q, nil, s_q, s_kv}
+    else
+      :error
+    end
+  end
+
+  defp parse_sdpa_softmax_shape({b, h_kv, g, s_q, s_kv}) do
+    if SymDim.static_int?(h_kv) and h_kv >= 1 and SymDim.static_int?(g) and g >= 1 do
+      {:ok, :d5, b, h_kv * g, {h_kv, g}, s_q, s_kv}
+    else
+      :error
+    end
+  end
+
+  defp parse_sdpa_softmax_shape(_), do: :error
+
+  defp match_flash_attention_candidate(
+         sm,
+         sm_idx,
+         rank_kind,
+         b,
+         h_q,
+         gqa5,
+         s_q,
+         s_kv,
+         indexed,
+         nodes,
+         embedded_by_node,
+         output_ids,
+         consumers
+       ) do
+    s_kv_ok? = SymDim.static_gte?(s_kv, 32) or not SymDim.static_int?(s_kv)
+    s_q_ok? = SymDim.static_gte?(s_q, 1) or not SymDim.static_int?(s_q)
+
+    with true <- s_kv_ok? and s_q_ok?,
+         true <- not MapSet.member?(output_ids, sm.input),
+         true <- not MapSet.member?(output_ids, sm.out_node),
+         true <- Map.get(consumers, sm.input, 0) == 1,
+         true <- Map.get(consumers, sm.out_node, 0) == 1,
+         {:ok, qk_dot, qk_idx, fa_type, pre_scale, pre_mask, pre_mask_shape, pre_mask_mode,
+          pre_mask_fill, pre_drop_idxs, pre_drop_temps} <-
+           resolve_sdpa_qk_producer(sm, indexed, nodes, output_ids, consumers),
+         {:ok, d, k_layout, h_kv_dot} <-
+           match_sdpa_qk_bmm(qk_dot, rank_kind, b, h_q, gqa5, s_q, s_kv, fa_type),
+         {:ok, pv_dot, pv_idx, post_drop_idxs, post_drop_temps} <-
+           resolve_sdpa_pv_consumer(
+             sm,
+             sm_idx,
+             fa_type,
+             indexed,
+             output_ids,
+             consumers
+           ),
+         true <-
+           sdpa_pv_bmm?(pv_dot, rank_kind, b, h_q, gqa5, s_q, s_kv, d, k_layout, fa_type),
+         mask_info = %{
+           mask: pre_mask || sm.mask,
+           mask_shape: pre_mask_shape || sm.mask_shape,
+           mask_mode: pre_mask_mode || Map.get(sm, :mask_mode),
+           mask_fill: pre_mask_fill || sm.mask_fill
+         },
+         {:ok, mask_kind, mask_node, mask_shape, mask_batched?, mask_drop_idxs, mask_drop_temps} <-
+           classify_attention_mask(
+             mask_info,
+             s_q,
+             s_kv,
+             d,
+             indexed,
+             embedded_by_node,
+             output_ids,
+             consumers
+           ),
+         true <- sdpa_dims_supported?(s_q, s_kv, d, mask_kind) do
+      scale = (sm.scale || 1.0) * (pre_scale || 1.0)
+      fa_size = SymDim.mul(SymDim.mul(SymDim.mul(b, h_q), s_q), d)
+
+      # For 4D: optionally absorb repeat_kv (GQA/MQA) on K and V in BHSD layout
+      {k_id, v_id, h_kv, rep_drop_idxs, rep_drop_temps} =
+        if rank_kind == :d4 and k_layout == :bhsd do
+          try_absorb_repeat_kv(
+            indexed,
+            nodes,
+            qk_dot.rhs,
+            pv_dot.rhs,
+            b,
+            h_q,
+            s_kv,
+            d,
+            :bhsd,
+            output_ids,
+            consumers
+          )
+        else
+          {qk_dot.rhs, pv_dot.rhs, h_kv_dot, [], []}
+        end
+
+      # For 5D GQA: optionally unwrap leading Q reshape {B,Hq,Sq,D}->{B,Hkv,G,Sq,D}
+      # and absorb trailing output reshape {B,Hkv,G,Sq,D}->{B,Hq,Sq,D}
+      {q_id, out_node, out_shape, rep_idx, shape5_drop_idxs, shape5_drop_temps} =
+        if rank_kind == :d5 do
+          unwrap_gqa_5d_views(
+            indexed,
+            nodes,
+            qk_dot.lhs,
+            pv_dot.out_node,
+            pv_dot.out_shape,
+            pv_idx,
+            b,
+            h_q,
+            s_q,
+            d,
+            output_ids,
+            consumers
+          )
+        else
+          {qk_dot.lhs, pv_dot.out_node, pv_dot.out_shape, pv_idx, [], []}
+        end
+
+      base_drop_idxs =
+        Enum.uniq(
+          pre_drop_idxs ++
+            post_drop_idxs ++
+            mask_drop_idxs ++
+            rep_drop_idxs ++
+            shape5_drop_idxs ++ [qk_idx, sm_idx]
+        )
+
+      base_drop_temps =
+        Enum.uniq(
+          pre_drop_temps ++
+            post_drop_temps ++
+            mask_drop_temps ++
+            rep_drop_temps ++
+            shape5_drop_temps ++ [qk_dot.out_node, sm.out_node]
+        )
+
+      case try_absorb_layout_transposes(
+             rank_kind,
+             indexed,
+             q_id,
+             k_id,
+             v_id,
+             out_node,
+             out_shape,
+             rep_idx,
+             b,
+             h_q,
+             h_kv,
+             s_q,
+             s_kv,
+             d,
+             k_layout,
+             output_ids,
+             consumers
+           ) do
+        {:ok, abs_layout, q_in, k_in, v_in, final_out, final_shape, final_rep_idx, tr_drop_idxs,
+         tr_drop_temps} ->
+          # Also absorb Bumblebee-style BSHD repeat_kv performed BEFORE transpose([0, 2, 1, 3])
+          {final_k, final_v, final_h_kv, bshd_rep_idxs, bshd_rep_temps} =
+            if abs_layout == :bshd and h_kv == h_q do
+              try_absorb_repeat_kv(
+                indexed,
+                nodes,
+                k_in,
+                v_in,
+                b,
+                h_q,
+                s_kv,
+                d,
+                :bshd,
+                output_ids,
+                consumers
+              )
+            else
+              {k_in, v_in, h_kv, [], []}
+            end
+
+          fused =
+            {:flash_attention,
+             %{
+               id: final_rep_idx,
+               out_node: final_out,
+               layout: abs_layout,
+               k_layout: abs_layout,
+               q: q_in,
+               k: final_k,
+               v: final_v,
+               batch: b,
+               heads: h_q,
+               kv_heads: final_h_kv,
+               seq: s_q,
+               kv_seq: s_kv,
+               head_dim: d,
+               scale: scale * 1.0,
+               mask_kind: mask_kind,
+               mask: mask_node,
+               mask_shape: mask_shape,
+               mask_batched?: mask_batched?,
+               out_shape: final_shape,
+               type: fa_type,
+               size: fa_size
+             }}
+
+          %{
+            indices: Enum.uniq(base_drop_idxs ++ tr_drop_idxs ++ bshd_rep_idxs ++ [rep_idx]),
+            replace_idx: final_rep_idx,
+            stage: fused,
+            drop_temps:
+              Enum.uniq(base_drop_temps ++ tr_drop_temps ++ bshd_rep_temps ++ [out_node])
+          }
+
+        :none ->
+          base_layout = if rank_kind == :d3, do: :hsd, else: :bhsd
+
+          fused =
+            {:flash_attention,
+             %{
+               id: rep_idx,
+               out_node: out_node,
+               layout: base_layout,
+               k_layout: k_layout,
+               q: q_id,
+               k: k_id,
+               v: v_id,
+               batch: b,
+               heads: h_q,
+               kv_heads: h_kv,
+               seq: s_q,
+               kv_seq: s_kv,
+               head_dim: d,
+               scale: scale * 1.0,
+               mask_kind: mask_kind,
+               mask: mask_node,
+               mask_shape: mask_shape,
+               mask_batched?: mask_batched?,
+               out_shape: out_shape,
+               type: fa_type,
+               size: fa_size
+             }}
+
+          %{
+            indices: Enum.reject(base_drop_idxs, &(&1 == rep_idx)),
+            replace_idx: rep_idx,
+            stage: fused,
+            drop_temps: Enum.reject(base_drop_temps, &(&1 == out_node))
+          }
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  defp decode_min_vec(d) when is_integer(d) do
     cond do
-      match?({^h, ^s, _}, st.lhs_shape) and
-        match?({^h, _, ^s}, st.rhs_shape) and
+      d <= 32 -> 1
+      d <= 64 -> 2
+      d <= 128 -> 4
+      true -> 8
+    end
+  end
+
+  defp sdpa_decode_eligible?(s_q, s_kv, d) do
+    SymDim.static_int?(s_q) and s_q >= 1 and s_q <= 8 and
+      (SymDim.static_gte?(s_kv, 32) or not SymDim.static_int?(s_kv)) and
+      is_integer(d) and d >= 8 and d <= 256 and rem(d, decode_min_vec(d)) == 0
+  end
+
+  defp sdpa_dims_supported?(s_q, s_kv, d, :kv_mask) do
+    sdpa_decode_eligible?(s_q, s_kv, d)
+  end
+
+  defp sdpa_dims_supported?(s_q, s_kv, d, mask_kind) do
+    causal_order_ok? =
+      mask_kind != :causal or s_q == s_kv or
+        (SymDim.static_int?(s_q) and SymDim.static_int?(s_kv) and s_q <= s_kv)
+
+    cond do
+      not causal_order_ok? ->
+        false
+
+      sdpa_decode_eligible?(s_q, s_kv, d) ->
+        true
+
+      d in [32, 64, 128] and (SymDim.static_gte?(s_kv, 32) or not SymDim.static_int?(s_kv)) ->
+        # For square self-attention, require S >= 32 (or dynamic) to avoid tiny-tensor overhead
+        if s_q == s_kv,
+          do: SymDim.static_gte?(s_q, 32) or not SymDim.static_int?(s_q),
+          else: true
+
+      true ->
+        false
+    end
+  end
+
+  defp resolve_sdpa_qk_producer(sm, indexed, all_nodes, output_ids, consumers) do
+    sm_in_t = Map.get(sm, :input_type, sm.type)
+
+    case find_stage_producing(indexed, sm.input) do
+      {{:dot, qk_dot}, qk_idx} when qk_dot.type == sm_in_t and qk_dot.type == sm.type ->
+        {:ok, qk_dot, qk_idx, sm.type, nil, nil, nil, nil, nil, [], []}
+
+      # Mixed-precision f16/bf16 QK -> [scale] -> as_type(:f32) -> [scale] -> [select mask] -> softmax(:f32 [-> f16/bf16])
+      {{:fused_elem, pre_st}, pre_idx} when sm_in_t == {:f, 32} ->
+        with true <- not MapSet.member?(output_ids, pre_st.out_node),
+             true <- Map.get(consumers, pre_st.out_node, 0) == 1,
+             {:ok, src_id, src_t, pre_scale, mask_id, mask_shape, mask_mode, mask_fill} <-
+               match_mixed_pre_softmax_stage(pre_st, sm.out_shape, sm.mask != nil, all_nodes),
+             true <- sm.type in [{:f, 32}, src_t],
+             true <- not MapSet.member?(output_ids, src_id),
+             true <- Map.get(consumers, src_id, 0) == 1,
+             {{:dot, qk_dot}, qk_idx} <- find_stage_producing(indexed, src_id),
+             true <- qk_dot.type == src_t do
+          {:ok, qk_dot, qk_idx, src_t, pre_scale, mask_id, mask_shape, mask_mode, mask_fill,
+           [pre_idx], [pre_st.out_node]}
+        else
+          _ -> :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp match_mixed_pre_softmax_stage(
+         %{nodes: st_nodes, out_node: out_id},
+         out_shape,
+         sm_has_mask?,
+         all_nodes
+       ) do
+    smap = Map.new(st_nodes, &{&1.id, &1})
+
+    case Map.get(smap, out_id) do
+      %{op: :select, args: [mask_expr_id, true_id, false_id]} when not sm_has_mask? ->
+        with {:ok, fill_val} <- eval_const_node(false_id, smap),
+             {:ok, mask_id, mask_shape, mask_mode} <-
+               extract_mask_input(mask_expr_id, out_shape, smap, all_nodes),
+             {:ok, x_id, src_t, scale} <-
+               extract_mixed_scale_and_cast(true_id, smap, all_nodes, out_shape) do
+          norm_fill = if fill_val == :neg_infinity, do: :neg_infinity, else: fill_val * 1.0
+          {:ok, x_id, src_t, scale, mask_id, mask_shape, mask_mode, norm_fill}
+        else
+          _ -> :error
+        end
+
+      _ ->
+        case extract_mixed_scale_and_cast(out_id, smap, all_nodes, out_shape) do
+          {:ok, x_id, src_t, scale} -> {:ok, x_id, src_t, scale, nil, nil, nil, nil}
+          _ -> :error
+        end
+    end
+  end
+
+  defp extract_mixed_scale_and_cast(expr_id, smap, all_nodes, out_shape) do
+    # Unwrap optional outer scale in f32, then mandatory as_type(f16/bf16 -> f32), then optional inner scale
+    {inner_id, s_outer} = unwrap_const_scale(expr_id, smap)
+
+    case Map.get(smap, inner_id) do
+      %{op: :as_type, args: [cast_src], type: {:f, 32}} ->
+        {raw_id, s_inner} = unwrap_const_scale(cast_src, smap)
+
+        if is_nil(Map.get(smap, raw_id)) do
+          case Map.fetch!(all_nodes, raw_id) do
+            %{shape: ^out_shape, type: src_t} when src_t in [{:f, 16}, {:bf, 16}] ->
+              scale =
+                cond do
+                  is_number(s_outer) and is_number(s_inner) -> s_outer * s_inner
+                  is_number(s_outer) -> s_outer
+                  is_number(s_inner) -> s_inner
+                  true -> nil
+                end
+
+              {:ok, raw_id, src_t, scale}
+
+            _ ->
+              :error
+          end
+        else
+          :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp unwrap_const_scale(expr_id, smap) do
+    case Map.get(smap, expr_id) do
+      %{op: :multiply, args: [a, b]} ->
+        case eval_const_node(b, smap) do
+          {:ok, s} when is_number(s) ->
+            {a, s * 1.0}
+
+          _ ->
+            case eval_const_node(a, smap) do
+              {:ok, s} when is_number(s) -> {b, s * 1.0}
+              _ -> {expr_id, nil}
+            end
+        end
+
+      %{op: :divide, args: [a, b]} ->
+        case eval_const_node(b, smap) do
+          {:ok, d} when is_number(d) and d != 0 -> {a, 1.0 / d}
+          _ -> {expr_id, nil}
+        end
+
+      _ ->
+        {expr_id, nil}
+    end
+  end
+
+  defp resolve_sdpa_pv_consumer(sm, sm_idx, fa_type, indexed, output_ids, consumers) do
+    if fa_type == sm.type do
+      case find_sole_consumer_stage(indexed, sm.out_node, sm_idx) do
+        {{:dot, pv_dot}, pv_idx} when pv_dot.lhs == sm.out_node ->
+          {:ok, pv_dot, pv_idx, [], []}
+
+        _ ->
+          :error
+      end
+    else
+      # Expect sole-consumer as_type(f32 -> fa_type) feeding pv_dot
+      with {{:fused_elem, %{nodes: [%{op: :as_type, args: [src], type: ^fa_type}]} = cast_st},
+            cast_idx} <- find_sole_consumer_stage(indexed, sm.out_node, sm_idx),
+           true <- src == sm.out_node,
+           true <- not MapSet.member?(output_ids, cast_st.out_node),
+           true <- Map.get(consumers, cast_st.out_node, 0) == 1,
+           {{:dot, pv_dot}, pv_idx} <-
+             find_sole_consumer_stage(indexed, cast_st.out_node, cast_idx),
+           true <- pv_dot.lhs == cast_st.out_node do
+        {:ok, pv_dot, pv_idx, [cast_idx], [cast_st.out_node]}
+      else
+        _ -> :error
+      end
+    end
+  end
+
+  defp match_sdpa_qk_bmm(st, :d3, 1, h_q, nil, s_q, s_kv, t) do
+    cond do
+      match?({^h_q, ^s_q, _}, st.lhs_shape) and
+        match?({^h_q, _, ^s_kv}, st.rhs_shape) and
         elem(st.lhs_shape, 2) == elem(st.rhs_shape, 1) and
         st.b1 == [0] and st.b2 == [0] and st.c1 == [2] and st.c2 == [1] and
         st.type == t and st.lhs_type == t and st.rhs_type == t ->
-        {:ok, elem(st.lhs_shape, 2), :hds}
+        {:ok, elem(st.lhs_shape, 2), :hds, h_q}
 
-      match?({^h, ^s, _}, st.lhs_shape) and
-        match?({^h, ^s, _}, st.rhs_shape) and
+      match?({^h_q, ^s_q, _}, st.lhs_shape) and
+        match?({^h_q, ^s_kv, _}, st.rhs_shape) and
         elem(st.lhs_shape, 2) == elem(st.rhs_shape, 2) and
         st.b1 == [0] and st.b2 == [0] and st.c1 == [2] and st.c2 == [2] and
         st.type == t and st.lhs_type == t and st.rhs_type == t ->
-        {:ok, elem(st.lhs_shape, 2), :hsd}
+        {:ok, elem(st.lhs_shape, 2), :hsd, h_q}
 
       true ->
         :error
     end
   end
 
-  defp sdpa_pv_bmm?(st, probs_id, h, s, d, t) do
-    st.lhs == probs_id and
-      st.lhs_shape == {h, s, s} and
-      st.rhs_shape == {h, s, d} and
-      st.out_shape == {h, s, d} and
+  defp match_sdpa_qk_bmm(st, :d4, b, h_q, nil, s_q, s_kv, t) do
+    cond do
+      match?({^b, ^h_q, ^s_q, _}, st.lhs_shape) and
+        match?({^b, ^h_q, _, ^s_kv}, st.rhs_shape) and
+        elem(st.lhs_shape, 3) == elem(st.rhs_shape, 2) and
+        st.b1 == [0, 1] and st.b2 == [0, 1] and st.c1 == [3] and st.c2 == [2] and
+        st.type == t and st.lhs_type == t and st.rhs_type == t ->
+        {:ok, elem(st.lhs_shape, 3), :bhds, h_q}
+
+      match?({^b, ^h_q, ^s_q, _}, st.lhs_shape) and
+        match?({^b, ^h_q, ^s_kv, _}, st.rhs_shape) and
+        elem(st.lhs_shape, 3) == elem(st.rhs_shape, 3) and
+        st.b1 == [0, 1] and st.b2 == [0, 1] and st.c1 == [3] and st.c2 == [3] and
+        st.type == t and st.lhs_type == t and st.rhs_type == t ->
+        {:ok, elem(st.lhs_shape, 3), :bhsd, h_q}
+
+      true ->
+        :error
+    end
+  end
+
+  defp match_sdpa_qk_bmm(st, :d5, b, _h_q, {h_kv, g}, s_q, s_kv, t) do
+    cond do
+      match?({^b, ^h_kv, ^g, ^s_q, _}, st.lhs_shape) and
+        match?({^b, ^h_kv, _, ^s_kv}, st.rhs_shape) and
+        elem(st.lhs_shape, 4) == elem(st.rhs_shape, 2) and
+        st.b1 == [0, 1] and st.b2 == [0, 1] and st.c1 == [4] and st.c2 == [2] and
+        st.type == t and st.lhs_type == t and st.rhs_type == t ->
+        {:ok, elem(st.lhs_shape, 4), :bhds, h_kv}
+
+      match?({^b, ^h_kv, ^g, ^s_q, _}, st.lhs_shape) and
+        match?({^b, ^h_kv, ^s_kv, _}, st.rhs_shape) and
+        elem(st.lhs_shape, 4) == elem(st.rhs_shape, 3) and
+        st.b1 == [0, 1] and st.b2 == [0, 1] and st.c1 == [4] and st.c2 == [3] and
+        st.type == t and st.lhs_type == t and st.rhs_type == t ->
+        {:ok, elem(st.lhs_shape, 4), :bhsd, h_kv}
+
+      true ->
+        :error
+    end
+  end
+
+  defp sdpa_pv_bmm?(st, :d3, 1, h_q, nil, s_q, s_kv, d, _k_layout, t) do
+    st.lhs_shape == {h_q, s_q, s_kv} and
+      st.rhs_shape == {h_q, s_kv, d} and
+      st.out_shape == {h_q, s_q, d} and
       st.b1 == [0] and st.b2 == [0] and st.c1 == [2] and st.c2 == [1] and
       st.type == t and st.lhs_type == t and st.rhs_type == t
   end
 
-  defp classify_attention_mask(%{mask: nil}, _s, _indexed, _embedded, _output_ids, _consumers) do
-    {:ok, :none, [], []}
+  defp sdpa_pv_bmm?(st, :d4, b, h_q, nil, s_q, s_kv, d, _k_layout, t) do
+    st.lhs_shape == {b, h_q, s_q, s_kv} and
+      st.rhs_shape == {b, h_q, s_kv, d} and
+      st.out_shape == {b, h_q, s_q, d} and
+      st.b1 == [0, 1] and st.b2 == [0, 1] and st.c1 == [3] and st.c2 == [2] and
+      st.type == t and st.lhs_type == t and st.rhs_type == t
+  end
+
+  defp sdpa_pv_bmm?(st, :d5, b, _h_q, {h_kv, g}, s_q, s_kv, d, _k_layout, t) do
+    st.lhs_shape == {b, h_kv, g, s_q, s_kv} and
+      st.rhs_shape == {b, h_kv, s_kv, d} and
+      st.out_shape == {b, h_kv, g, s_q, d} and
+      st.b1 == [0, 1] and st.b2 == [0, 1] and st.c1 == [4] and st.c2 == [2] and
+      st.type == t and st.lhs_type == t and st.rhs_type == t
+  end
+
+  defp try_absorb_repeat_kv(
+         indexed,
+         nodes,
+         k_id,
+         v_id,
+         b,
+         h_q,
+         s_kv,
+         d,
+         k_layout,
+         output_ids,
+         consumers
+       ) do
+    shared? = k_id == v_id
+    req_c = if shared?, do: 2, else: 1
+
+    with {:ok, raw_k, h_kv, k_idxs, k_temps} <-
+           match_repeat_kv_chain(
+             indexed,
+             nodes,
+             k_id,
+             b,
+             h_q,
+             s_kv,
+             d,
+             k_layout,
+             req_c,
+             output_ids,
+             consumers
+           ),
+         {:ok, raw_v, ^h_kv, v_idxs, v_temps} <-
+           if(shared?,
+             do: {:ok, raw_k, h_kv, [], []},
+             else:
+               match_repeat_kv_chain(
+                 indexed,
+                 nodes,
+                 v_id,
+                 b,
+                 h_q,
+                 s_kv,
+                 d,
+                 k_layout,
+                 1,
+                 output_ids,
+                 consumers
+               )
+           ) do
+      {raw_k, raw_v, h_kv, Enum.uniq(k_idxs ++ v_idxs), Enum.uniq(k_temps ++ v_temps)}
+    else
+      _ -> {k_id, v_id, h_q, [], []}
+    end
+  end
+
+  defp repeat_kv_shapes(:bhsd, b, h_q, h_kv, g, s_kv, d) do
+    {{b, h_q, s_kv, d}, {b, h_kv, s_kv, d}, {b, h_kv, 1, s_kv, d}, {b, h_kv, g, s_kv, d}}
+  end
+
+  defp repeat_kv_shapes(:bshd, b, h_q, h_kv, g, s_kv, d) do
+    {{b, s_kv, h_q, d}, {b, s_kv, h_kv, d}, {b, s_kv, h_kv, 1, d}, {b, s_kv, h_kv, g, d}}
+  end
+
+  defp match_repeat_kv_chain(
+         indexed,
+         nodes,
+         id,
+         b,
+         h_q,
+         s_kv,
+         d,
+         k_layout,
+         req_consumers,
+         output_ids,
+         consumers
+       ) do
+    {exp_shape, mqa_raw_shape, _, _} = repeat_kv_shapes(k_layout, b, h_q, 1, h_q, s_kv, d)
+
+    if not MapSet.member?(output_ids, id) and Map.get(consumers, id, 0) == req_consumers do
+      {bcast_stage_id, va_out_idxs} =
+        case find_stage_producing(indexed, id) do
+          {{:view_alias, %{src: src, shape: ^exp_shape}}, va_idx} ->
+            if not MapSet.member?(output_ids, src) and Map.get(consumers, src, 0) == 1 do
+              {src, [va_idx]}
+            else
+              {id, []}
+            end
+
+          _ ->
+            {id, []}
+        end
+
+      case find_stage_producing(indexed, bcast_stage_id) do
+        # Pattern 1: MQA direct broadcast
+        {{:fused_elem,
+          %{
+            nodes: [
+              %{op: :broadcast, args: [raw_id], shape: ^exp_shape, axes: [0, 1, 2, 3]}
+            ],
+            out_node: fe_out
+          }}, fe_idx} ->
+          case Map.fetch!(nodes, raw_id) do
+            %{shape: ^mqa_raw_shape} ->
+              {:ok, raw_id, 1, va_out_idxs ++ [fe_idx], [fe_out]}
+
+            _ ->
+              :error
+          end
+
+        # Pattern 2: GQA view_alias(5D unit group) -> fused_elem([broadcast, reshape])
+        {{:fused_elem,
+          %{
+            nodes: [
+              %{
+                op: :broadcast,
+                id: b_id,
+                args: [mid_id],
+                shape: bcast_shape,
+                axes: [0, 1, 2, 3, 4]
+              },
+              %{op: :reshape, args: [b_id], shape: ^exp_shape}
+            ],
+            out_node: fe_out
+          }}, fe_idx} ->
+          with {:ok, h_kv, unit_shape, raw_shape} <-
+                 parse_gqa_bcast_shape(k_layout, bcast_shape, b, h_q, s_kv, d) do
+            unwrap_repeat_kv_new_axis(
+              indexed,
+              nodes,
+              mid_id,
+              h_kv,
+              unit_shape,
+              raw_shape,
+              va_out_idxs ++ [fe_idx],
+              [fe_out],
+              output_ids,
+              consumers
+            )
+          else
+            _ -> :error
+          end
+
+        # Pattern 3: GQA fused_elem([reshape(new_axis), broadcast, reshape])
+        {{:fused_elem,
+          %{
+            nodes: [
+              %{op: :reshape, id: r1_id, args: [raw_id], shape: unit_shape},
+              %{
+                op: :broadcast,
+                id: b_id,
+                args: [r1_id],
+                shape: bcast_shape,
+                axes: [0, 1, 2, 3, 4]
+              },
+              %{op: :reshape, args: [b_id], shape: ^exp_shape}
+            ],
+            out_node: fe_out
+          }}, fe_idx} ->
+          with {:ok, h_kv, ^unit_shape, raw_shape} <-
+                 parse_gqa_bcast_shape(k_layout, bcast_shape, b, h_q, s_kv, d),
+               %{shape: ^raw_shape} <- Map.fetch!(nodes, raw_id) do
+            {:ok, raw_id, h_kv, va_out_idxs ++ [fe_idx], [fe_out]}
+          else
+            _ -> :error
+          end
+
+        # Pattern 4: GQA broadcast-only fused_elem followed by view_alias reshape
+        {{:fused_elem,
+          %{
+            nodes: [
+              %{op: :broadcast, args: [mid_id], shape: bcast_shape, axes: [0, 1, 2, 3, 4]}
+            ],
+            out_node: fe_out
+          }}, fe_idx}
+        when va_out_idxs != [] ->
+          with {:ok, h_kv, unit_shape, raw_shape} <-
+                 parse_gqa_bcast_shape(k_layout, bcast_shape, b, h_q, s_kv, d) do
+            unwrap_repeat_kv_new_axis(
+              indexed,
+              nodes,
+              mid_id,
+              h_kv,
+              unit_shape,
+              raw_shape,
+              va_out_idxs ++ [fe_idx],
+              [fe_out],
+              output_ids,
+              consumers
+            )
+          else
+            _ -> :error
+          end
+
+        _ ->
+          :error
+      end
+    else
+      :error
+    end
+  end
+
+  defp parse_gqa_bcast_shape(:bhsd, {b, h_kv, g, s_kv, d}, b, h_q, s_kv, d)
+       when is_integer(h_kv) and is_integer(g) and h_kv * g == h_q do
+    {:ok, h_kv, {b, h_kv, 1, s_kv, d}, {b, h_kv, s_kv, d}}
+  end
+
+  defp parse_gqa_bcast_shape(:bshd, {b, s_kv, h_kv, g, d}, b, h_q, s_kv, d)
+       when is_integer(h_kv) and is_integer(g) and h_kv * g == h_q do
+    {:ok, h_kv, {b, s_kv, h_kv, 1, d}, {b, s_kv, h_kv, d}}
+  end
+
+  defp parse_gqa_bcast_shape(_, _, _, _, _, _), do: :error
+
+  defp unwrap_repeat_kv_new_axis(
+         indexed,
+         nodes,
+         mid_id,
+         h_kv,
+         unit_shape,
+         raw_shape,
+         drop_idxs,
+         drop_temps,
+         output_ids,
+         consumers
+       ) do
+    case find_stage_producing(indexed, mid_id) do
+      {{:view_alias, %{src: raw_id, shape: ^unit_shape}}, va_idx} ->
+        case Map.fetch!(nodes, raw_id) do
+          %{shape: ^raw_shape} ->
+            if not MapSet.member?(output_ids, mid_id) and Map.get(consumers, mid_id, 0) == 1 do
+              {:ok, raw_id, h_kv, [va_idx | drop_idxs], drop_temps}
+            else
+              {:ok, raw_id, h_kv, drop_idxs, drop_temps}
+            end
+
+          _ ->
+            :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp unwrap_gqa_5d_views(
+         indexed,
+         nodes,
+         q5_id,
+         out5_id,
+         out5_shape,
+         pv_idx,
+         b,
+         h_q,
+         s_q,
+         d,
+         output_ids,
+         consumers
+       ) do
+    {q_id, q_drops} =
+      case find_stage_producing(indexed, q5_id) do
+        {{:view_alias, %{src: q4_id}}, va_idx} ->
+          case Map.fetch!(nodes, q4_id) do
+            %{shape: {^b, ^h_q, ^s_q, ^d}} ->
+              if not MapSet.member?(output_ids, q5_id) and Map.get(consumers, q5_id, 0) == 1 do
+                {q4_id, [va_idx]}
+              else
+                {q4_id, []}
+              end
+
+            _ ->
+              {q5_id, []}
+          end
+
+        _ ->
+          {q5_id, []}
+      end
+
+    # Check if pv_dot output is immediately reshaped to {b, h_q, s_q, d}
+    {out_id, out_shape, rep_idx, out_drops, out_temps} =
+      if not MapSet.member?(output_ids, out5_id) and Map.get(consumers, out5_id, 0) == 1 do
+        case find_sole_consumer_stage(indexed, out5_id, pv_idx) do
+          {{:view_alias, %{out_node: r_out, shape: {^b, ^h_q, ^s_q, ^d}}}, r_idx} ->
+            {r_out, {b, h_q, s_q, d}, r_idx, [pv_idx], [out5_id]}
+
+          {{:fused_elem,
+            %{
+              nodes: [%{op: :reshape, args: [^out5_id], shape: {^b, ^h_q, ^s_q, ^d}}],
+              out_node: r_out
+            }}, r_idx} ->
+            {r_out, {b, h_q, s_q, d}, r_idx, [pv_idx], [out5_id]}
+
+          _ ->
+            {out5_id, out5_shape, pv_idx, [], []}
+        end
+      else
+        {out5_id, out5_shape, pv_idx, [], []}
+      end
+
+    {q_id, out_id, out_shape, rep_idx, q_drops ++ out_drops, out_temps}
   end
 
   defp classify_attention_mask(
-         %{mask: mask_id, mask_fill: fill},
-         s,
+         %{mask: nil},
+         _s_q,
+         _s_kv,
+         _d,
+         _indexed,
+         _embedded,
+         _output_ids,
+         _consumers
+       ) do
+    {:ok, :none, nil, nil, false, [], []}
+  end
+
+  defp classify_attention_mask(
+         %{mask: mask_id, mask_shape: mask_shape, mask_mode: mask_mode, mask_fill: fill},
+         s_q,
+         s_kv,
+         d,
          indexed,
          embedded,
          output_ids,
@@ -3733,26 +4554,42 @@ defmodule DarkFlameMaster.Graph do
        )
        when fill == :neg_infinity or (is_number(fill) and fill <= -1.0e4) do
     cond do
-      # Case 1: Compile-time embedded mask tensor; verify every byte is exact lower-triangular (c <= r)
+      # Case 1: Compile-time embedded mask tensor; verify every byte is exact bottom-right causal
       Map.has_key?(embedded, mask_id) ->
         inp = Map.fetch!(embedded, mask_id)
 
-        if inp.type == {:u, 8} and SymDim.static_int?(s) and causal_mask_binary?(inp.binary, s) do
-          {:ok, :causal, [], []}
+        if inp.type == {:u, 8} and SymDim.static_int?(s_q) and SymDim.static_int?(s_kv) and
+             s_q <= s_kv and causal_mask_binary?(inp.binary, s_q, s_kv) do
+          {:ok, :causal, nil, nil, false, [], []}
         else
-          :error
+          # Embedded KV-cache valid mask for decode
+          if mask_mode in [:col, :batch_col] and sdpa_decode_eligible?(s_q, s_kv, d) do
+            {:ok, :kv_mask, mask_id, mask_shape, mask_mode == :batch_col, [], []}
+          else
+            :error
+          end
         end
 
-      # Case 2: Mask produced inline via Nx.iota(axis: 1) <= Nx.iota(axis: 0)
+      # Case 2: Runtime KV-cache valid-length mask for FlashDecoding (Sq <= 8)
+      mask_mode in [:col, :batch_col] and sdpa_decode_eligible?(s_q, s_kv, d) ->
+        {:ok, :kv_mask, mask_id, mask_shape, mask_mode == :batch_col, [], []}
+
+      # Case 3: Mask produced inline via Nx.iota(axis: c) <= Nx.iota(axis: r) [+ (s_kv - s_q)]
       true ->
-        match_iota_causal_mask(mask_id, s, indexed, output_ids, consumers)
+        case match_iota_causal_mask(mask_id, s_q, s_kv, indexed, output_ids, consumers) do
+          {:ok, :causal, drop_idxs, drop_temps} ->
+            {:ok, :causal, nil, nil, false, drop_idxs, drop_temps}
+
+          :error ->
+            :error
+        end
     end
   end
 
-  defp classify_attention_mask(_, _, _, _, _, _), do: :error
+  defp classify_attention_mask(_, _, _, _, _, _, _, _), do: :error
 
-  defp match_iota_causal_mask(mask_id, s, indexed, output_ids, consumers) do
-    # Follow optional view_alias ({S, S} -> {1, S, S})
+  defp match_iota_causal_mask(mask_id, s_q, s_kv, indexed, output_ids, consumers) do
+    # Follow optional view_alias ({Sq, Skv} -> {1, Sq, Skv} / {1, 1, Sq, Skv})
     {raw_id, alias_idxs, alias_temps} =
       case find_stage_producing(indexed, mask_id) do
         {{:view_alias, va}, va_idx} ->
@@ -3768,7 +4605,7 @@ defmodule DarkFlameMaster.Graph do
 
     case find_stage_producing(indexed, raw_id) do
       {{:fused_elem, mst}, mst_idx} ->
-        if iota_causal_stage?(mst, s) do
+        if iota_causal_stage?(mst, s_q, s_kv) do
           {drop_idxs, drop_temps} =
             if not MapSet.member?(output_ids, raw_id) and Map.get(consumers, raw_id, 0) == 1 do
               {alias_idxs ++ [mst_idx], alias_temps ++ [raw_id]}
@@ -3786,79 +4623,194 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp iota_causal_stage?(%{nodes: st_nodes, out_node: out_id, shape: shape}, s) do
+  defp iota_causal_stage?(%{nodes: st_nodes, out_node: out_id, shape: shape}, s_q, s_kv) do
     smap = Map.new(st_nodes, &{&1.id, &1})
     rank = tuple_size(shape)
-    valid_shape? = shape == {s, s} or shape == {1, s, s}
+
+    valid_shape? =
+      shape in [
+        {s_q, s_kv},
+        {1, s_q, s_kv},
+        {1, 1, s_q, s_kv},
+        {1, 1, 1, s_q, s_kv}
+      ]
 
     if valid_shape? and rank >= 2 do
       r_ax = rank - 2
       c_ax = rank - 1
 
-      case Map.get(smap, out_id) do
-        %{op: :less_equal, args: [l, r]} ->
-          match?(%{op: :iota, axis: ^c_ax}, Map.get(smap, l)) and
-            match?(%{op: :iota, axis: ^r_ax}, Map.get(smap, r))
+      expected_off =
+        cond do
+          s_q == s_kv -> 0
+          is_integer(s_q) and is_integer(s_kv) and s_q < s_kv -> s_kv - s_q
+          true -> nil
+        end
 
-        %{op: :greater_equal, args: [l, r]} ->
-          match?(%{op: :iota, axis: ^r_ax}, Map.get(smap, l)) and
-            match?(%{op: :iota, axis: ^c_ax}, Map.get(smap, r))
+      if is_integer(expected_off) do
+        case Map.get(smap, out_id) do
+          %{op: :less_equal, args: [l, r]} ->
+            match_shifted_iota_le?(l, r, c_ax, r_ax, expected_off, smap)
 
-        _ ->
-          false
+          %{op: :greater_equal, args: [l, r]} ->
+            match_shifted_iota_le?(r, l, c_ax, r_ax, expected_off, smap)
+
+          _ ->
+            false
+        end
+      else
+        false
       end
     else
       false
     end
   end
 
-  defp causal_mask_binary?(bin, s) when is_integer(s) and byte_size(bin) == s * s do
-    Enum.all?(0..(s - 1), fn r ->
-      row_off = r * s
-      ones = r + 1
-      zeros = s - ones
+  defp match_shifted_iota_le?(col_id, row_id, c_ax, r_ax, 0, smap) do
+    match?(%{op: :iota, axis: ^c_ax}, Map.get(smap, col_id)) and
+      match?(%{op: :iota, axis: ^r_ax}, Map.get(smap, row_id))
+  end
+
+  defp match_shifted_iota_le?(col_id, row_id, c_ax, r_ax, off, smap) when off > 0 do
+    # Either col <= row + off, or col - off <= row
+    (match?(%{op: :iota, axis: ^c_ax}, Map.get(smap, col_id)) and
+       match_iota_plus_const?(row_id, r_ax, off, smap)) or
+      (match?(%{op: :iota, axis: ^r_ax}, Map.get(smap, row_id)) and
+         match_iota_minus_const?(col_id, c_ax, off, smap))
+  end
+
+  defp match_iota_plus_const?(id, ax, off, smap) do
+    case Map.get(smap, id) do
+      %{op: :add, args: [a, b]} ->
+        (match?(%{op: :iota, axis: ^ax}, Map.get(smap, a)) and
+           match?({:ok, v} when v == off * 1.0, eval_const_node(b, smap))) or
+          (match?(%{op: :iota, axis: ^ax}, Map.get(smap, b)) and
+             match?({:ok, v} when v == off * 1.0, eval_const_node(a, smap)))
+
+      _ ->
+        false
+    end
+  end
+
+  defp match_iota_minus_const?(id, ax, off, smap) do
+    case Map.get(smap, id) do
+      %{op: :subtract, args: [a, b]} ->
+        match?(%{op: :iota, axis: ^ax}, Map.get(smap, a)) and
+          match?({:ok, v} when v == off * 1.0, eval_const_node(b, smap))
+
+      _ ->
+        false
+    end
+  end
+
+  defp causal_mask_binary?(bin, s_q, s_kv)
+       when is_integer(s_q) and is_integer(s_kv) and s_q <= s_kv and byte_size(bin) == s_q * s_kv do
+    off = s_kv - s_q
+
+    Enum.all?(0..(s_q - 1), fn r ->
+      row_off = r * s_kv
+      ones = r + 1 + off
+      zeros = s_kv - ones
 
       :binary.part(bin, row_off, ones) == :binary.copy(<<1>>, ones) and
         (zeros == 0 or :binary.part(bin, row_off + ones, zeros) == :binary.copy(<<0>>, zeros))
     end)
   end
 
-  defp causal_mask_binary?(_, _), do: false
+  defp causal_mask_binary?(_, _, _), do: false
 
-  defp try_absorb_shd_transposes(
+  defp try_absorb_layout_transposes(
+         :d3,
          indexed,
-         qk_dot,
-         pv_dot,
-         pv_idx,
+         q_id,
+         k_id,
+         v_id,
+         out_node,
+         _out_shape,
+         rep_idx,
+         1,
          h,
-         s,
+         h,
+         s_q,
+         s_kv,
          d,
          k_layout,
          output_ids,
          consumers
        ) do
     k_axes = if k_layout == :hsd, do: [1, 0, 2], else: [1, 2, 0]
+    kv_shared? = k_id == v_id
+    kv_req = if kv_shared?, do: 2, else: 1
 
-    with true <- not MapSet.member?(output_ids, qk_dot.lhs),
-         true <- not MapSet.member?(output_ids, qk_dot.rhs),
-         true <- not MapSet.member?(output_ids, pv_dot.rhs),
-         true <- not MapSet.member?(output_ids, pv_dot.out_node),
-         true <- Map.get(consumers, qk_dot.lhs, 0) == 1,
-         true <- Map.get(consumers, qk_dot.rhs, 0) == 1,
-         true <- Map.get(consumers, pv_dot.rhs, 0) == 1,
-         true <- Map.get(consumers, pv_dot.out_node, 0) == 1,
-         {{:transpose, %{input_shape: {^s, ^h, ^d}, axes: [1, 0, 2]} = q_tr}, q_idx} <-
-           find_stage_producing(indexed, qk_dot.lhs),
-         {{:transpose, %{input_shape: {^s, ^h, ^d}, axes: ^k_axes} = k_tr}, k_idx} <-
-           find_stage_producing(indexed, qk_dot.rhs),
-         {{:transpose, %{input_shape: {^s, ^h, ^d}, axes: [1, 0, 2]} = v_tr}, v_idx} <-
-           find_stage_producing(indexed, pv_dot.rhs),
-         {{:transpose, %{input_shape: {^h, ^s, ^d}, axes: [1, 0, 2]} = o_tr}, o_idx} <-
-           find_sole_consumer_stage(indexed, pv_dot.out_node, pv_idx) do
-      {:ok, q_tr.input, k_tr.input, v_tr.input, o_tr.out_node, o_tr.out_shape, o_idx,
-       [q_idx, k_idx, v_idx], [q_tr.out_node, k_tr.out_node, v_tr.out_node]}
+    with true <- not MapSet.member?(output_ids, q_id),
+         true <- not MapSet.member?(output_ids, k_id),
+         true <- not MapSet.member?(output_ids, v_id),
+         true <- not MapSet.member?(output_ids, out_node),
+         true <- Map.get(consumers, q_id, 0) == 1,
+         true <- Map.get(consumers, k_id, 0) == kv_req,
+         true <- Map.get(consumers, v_id, 0) == kv_req,
+         true <- Map.get(consumers, out_node, 0) == 1,
+         {{:transpose, %{input_shape: {^s_q, ^h, ^d}, axes: [1, 0, 2]} = q_tr}, q_idx} <-
+           find_stage_producing(indexed, q_id),
+         {{:transpose, %{input_shape: {^s_kv, ^h, ^d}, axes: ^k_axes} = k_tr}, k_idx} <-
+           find_stage_producing(indexed, k_id),
+         {{:transpose, %{input_shape: {^s_kv, ^h, ^d}, axes: [1, 0, 2]} = v_tr}, v_idx} <-
+           find_stage_producing(indexed, v_id),
+         {{:transpose, %{input_shape: {^h, ^s_q, ^d}, axes: [1, 0, 2]} = o_tr}, o_idx} <-
+           find_sole_consumer_stage(indexed, out_node, rep_idx) do
+      {:ok, :shd, q_tr.input, k_tr.input, v_tr.input, o_tr.out_node, o_tr.out_shape, o_idx,
+       Enum.uniq([q_idx, k_idx, v_idx]), Enum.uniq([q_tr.out_node, k_tr.out_node, v_tr.out_node])}
     else
       _ -> :none
     end
   end
+
+  defp try_absorb_layout_transposes(
+         rank_kind,
+         indexed,
+         q_id,
+         k_id,
+         v_id,
+         out_node,
+         out_shape,
+         rep_idx,
+         b,
+         h_q,
+         h_kv,
+         s_q,
+         s_kv,
+         d,
+         k_layout,
+         output_ids,
+         consumers
+       )
+       when rank_kind in [:d4, :d5] do
+    k_axes = if k_layout == :bhsd, do: [0, 2, 1, 3], else: [0, 2, 3, 1]
+    kv_shared? = k_id == v_id
+    kv_req = if kv_shared?, do: 2, else: 1
+
+    with true <- out_shape == {b, h_q, s_q, d},
+         true <- not MapSet.member?(output_ids, q_id),
+         true <- not MapSet.member?(output_ids, k_id),
+         true <- not MapSet.member?(output_ids, v_id),
+         true <- not MapSet.member?(output_ids, out_node),
+         true <- Map.get(consumers, q_id, 0) == 1,
+         true <- Map.get(consumers, k_id, 0) == kv_req,
+         true <- Map.get(consumers, v_id, 0) == kv_req,
+         true <- Map.get(consumers, out_node, 0) == 1,
+         {{:transpose, %{input_shape: {^b, ^s_q, ^h_q, ^d}, axes: [0, 2, 1, 3]} = q_tr}, q_idx} <-
+           find_stage_producing(indexed, q_id),
+         {{:transpose, %{input_shape: {^b, ^s_kv, ^h_kv, ^d}, axes: ^k_axes} = k_tr}, k_idx} <-
+           find_stage_producing(indexed, k_id),
+         {{:transpose, %{input_shape: {^b, ^s_kv, ^h_kv, ^d}, axes: [0, 2, 1, 3]} = v_tr}, v_idx} <-
+           find_stage_producing(indexed, v_id),
+         {{:transpose, %{input_shape: {^b, ^h_q, ^s_q, ^d}, axes: [0, 2, 1, 3]} = o_tr}, o_idx} <-
+           find_sole_consumer_stage(indexed, out_node, rep_idx) do
+      {:ok, :bshd, q_tr.input, k_tr.input, v_tr.input, o_tr.out_node, o_tr.out_shape, o_idx,
+       Enum.uniq([q_idx, k_idx, v_idx]), Enum.uniq([q_tr.out_node, k_tr.out_node, v_tr.out_node])}
+    else
+      _ -> :none
+    end
+  end
+
+  defp try_absorb_layout_transposes(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _), do: :none
 end

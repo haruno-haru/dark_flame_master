@@ -2166,23 +2166,45 @@ defmodule DarkFlameMaster.Codegen.CPU do
   defp emit_cpu_softmax(st) do
     rows_e = SymDim.to_mojo_int(st.rows)
     cols_e = SymDim.to_mojo_int(st.cols)
+    in_t = Map.get(st, :input_type, st.type)
     t = st.type
     fill_num = if st.mask_fill == :neg_infinity, do: -3.4028234e38, else: st.mask_fill
 
     mask_base_line =
       if st.mask do
-        if st.mask_shape == st.out_shape do
-          "        var _mbase = _base"
-        else
-          seq_rows = elem(st.out_shape, tuple_size(st.out_shape) - 2)
-          "        var _mbase = (_r % #{SymDim.to_mojo_int(seq_rows)}) * _cols_#{st.id}"
+        case Map.get(st, :mask_mode) do
+          :full ->
+            "        var _mbase = _base"
+
+          :col ->
+            "        var _mbase = 0"
+
+          :batch_col ->
+            b = elem(st.out_shape, 0)
+            {:ok, per_batch} = SymDim.div_exact(st.rows, b)
+            "        var _mbase = (_r // #{SymDim.to_mojo_int(per_batch)}) * _cols_#{st.id}"
+
+          :batch_seq_col ->
+            b = elem(st.out_shape, 0)
+            seq_rows = elem(st.out_shape, tuple_size(st.out_shape) - 2)
+            {:ok, per_batch} = SymDim.div_exact(st.rows, b)
+
+            "        var _mbase = ((_r // #{SymDim.to_mojo_int(per_batch)}) * #{SymDim.to_mojo_int(seq_rows)} + (_r % #{SymDim.to_mojo_int(seq_rows)})) * _cols_#{st.id}"
+
+          _ ->
+            if st.mask_shape == st.out_shape do
+              "        var _mbase = _base"
+            else
+              seq_rows = elem(st.out_shape, tuple_size(st.out_shape) - 2)
+              "        var _mbase = (_r % #{SymDim.to_mojo_int(seq_rows)}) * _cols_#{st.id}"
+            end
         end
       else
         nil
       end
 
     load_vec = fn off_expr ->
-      loaded = cpu_f32_load_vec("b_#{st.input}", "_base + #{off_expr}", "_W_#{st.id}", t)
+      loaded = cpu_f32_load_vec("b_#{st.input}", "_base + #{off_expr}", "_W_#{st.id}", in_t)
 
       raw =
         if st.scale do
@@ -2201,7 +2223,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
 
     load_scalar = fn off_expr ->
-      loaded = cpu_f32_load_scalar("b_#{st.input}", "_base + #{off_expr}", t)
+      loaded = cpu_f32_load_scalar("b_#{st.input}", "_base + #{off_expr}", in_t)
 
       raw =
         if st.scale do
