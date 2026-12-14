@@ -138,7 +138,11 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
     cpu_fft_uses_c128? =
       graph.target == :cpu and
-        Enum.any?(DarkFlameMaster.Graph.all_stages(graph), &match?({:fft, _}, &1))
+        Enum.any?(DarkFlameMaster.Graph.all_stages(graph), fn
+          {:fft, _} -> true
+          {:eigh, st} -> Types.complex_type?(st.evecs_type)
+          _ -> false
+        end)
 
     [
       if({:c, 64} in types, do: "ComplexFloat32"),
@@ -197,6 +201,12 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
          {:fft, _st} ->
            ["sin", "cos"]
+
+         {:eigh, _st} ->
+           ["sqrt"]
+
+         {:svd, _st} ->
+           ["sqrt"]
 
          _ ->
            []

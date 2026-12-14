@@ -317,6 +317,18 @@ defmodule DarkFlameMaster.Backend do
     end
   end
 
+  def block(%Nx.Block.LinAlg.Eigh{} = spec, output, [tensor], fun) do
+    {device, _device_id} = target = infer_target([tensor])
+    Types.validate_target_type!(tensor.type, device)
+    jit_op(target, fn t -> Nx.block(spec, [t], output, fun) end, [tensor])
+  end
+
+  def block(%Nx.Block.LinAlg.SVD{} = spec, output, [tensor], fun) do
+    {device, _device_id} = target = infer_target([tensor])
+    Types.validate_target_type!(tensor.type, device)
+    jit_op(target, fn t -> Nx.block(spec, [t], output, fun) end, [tensor])
+  end
+
   def block(struct, _output, args, fun) do
     apply(fun, [struct | args])
   end

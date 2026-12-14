@@ -88,8 +88,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end
 
     fft_helpers = if uses_fft?(graph), do: emit_cpu_fft_helpers(), else: ""
+    linalg_helpers = emit_cpu_linalg_helpers(graph)
 
-    [imports, cpu_ctx_alias, helper_defs, fft_helpers, body_code]
+    [imports, cpu_ctx_alias, helper_defs, fft_helpers, linalg_helpers, body_code]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
   end
@@ -141,6 +142,315 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp uses_fft?(graph) do
     Enum.any?(Graph.all_stages(graph), &match?({:fft, _}, &1))
+  end
+
+  defp emit_cpu_linalg_helpers(graph) do
+    stages = Graph.all_stages(graph)
+
+    uses_eigh_real? =
+      Enum.any?(stages, fn
+        {:eigh, st} -> not Types.complex_type?(st.evecs_type)
+        _ -> false
+      end)
+
+    uses_eigh_complex? =
+      Enum.any?(stages, fn
+        {:eigh, st} -> Types.complex_type?(st.evecs_type)
+        _ -> false
+      end)
+
+    uses_svd? = Enum.any?(stages, &match?({:svd, _}, &1))
+
+    [
+      if(uses_eigh_real?, do: emit_cpu_eigh_real_helper()),
+      if(uses_eigh_complex?, do: emit_cpu_eigh_complex_helper()),
+      if(uses_svd?, do: emit_cpu_svd_real_helper())
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join("\n\n")
+  end
+
+  defp emit_cpu_eigh_real_helper do
+    """
+    def _dfm_cpu_eigh_real(
+        mut a: List[Float64],
+        mut w: List[Float64],
+        mut v: List[Float64],
+        n: Int,
+        max_sweeps: Int,
+    ):
+        for i in range(n):
+            for j in range(n):
+                v[i * n + j] = Float64(1.0) if i == j else Float64(0.0)
+        comptime _TINY = Float64(1.0e-15)
+        for _sweep in range(max_sweeps):
+            var changed = False
+            for p in range(n):
+                for q in range(p + 1, n):
+                    var apq = a[p * n + q]
+                    var abs_apq = abs(apq)
+                    var app = a[p * n + p]
+                    var aqq = a[q * n + q]
+                    var scale = abs(app) + abs(aqq)
+                    if abs_apq <= _TINY * (scale if scale > Float64(1.0) else Float64(1.0)):
+                        continue
+                    changed = True
+                    var tau = (aqq - app) / (Float64(2.0) * apq)
+                    var t = (
+                        Float64(1.0) / (tau + sqrt(Float64(1.0) + tau * tau))
+                        if tau >= Float64(0.0)
+                        else Float64(-1.0) / (-tau + sqrt(Float64(1.0) + tau * tau))
+                    )
+                    var c = Float64(1.0) / sqrt(Float64(1.0) + t * t)
+                    var s = t * c
+                    for k in range(n):
+                        if k != p and k != q:
+                            var akp = a[k * n + p]
+                            var akq = a[k * n + q]
+                            var nkp = c * akp - s * akq
+                            var nkq = s * akp + c * akq
+                            a[k * n + p] = nkp
+                            a[p * n + k] = nkp
+                            a[k * n + q] = nkq
+                            a[q * n + k] = nkq
+                        var vkp = v[k * n + p]
+                        var vkq = v[k * n + q]
+                        v[k * n + p] = c * vkp - s * vkq
+                        v[k * n + q] = s * vkp + c * vkq
+                    a[p * n + p] = app - t * apq
+                    a[q * n + q] = aqq + t * apq
+                    a[p * n + q] = Float64(0.0)
+                    a[q * n + p] = Float64(0.0)
+            if not changed:
+                break
+        for i in range(n):
+            w[i] = a[i * n + i]
+        for i in range(n):
+            var best = i
+            var best_abs = abs(w[i])
+            var best_val = w[i]
+            for j in range(i + 1, n):
+                var cur_abs = abs(w[j])
+                var cur_val = w[j]
+                if cur_abs > best_abs or (cur_abs == best_abs and cur_val > best_val):
+                    best = j
+                    best_abs = cur_abs
+                    best_val = cur_val
+            if best != i:
+                var tw = w[i]
+                w[i] = w[best]
+                w[best] = tw
+                for k in range(n):
+                    var tv = v[k * n + i]
+                    v[k * n + i] = v[k * n + best]
+                    v[k * n + best] = tv
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_eigh_complex_helper do
+    """
+    def _dfm_cpu_eigh_complex(
+        mut a: List[ComplexFloat64],
+        mut w: List[Float64],
+        mut v: List[ComplexFloat64],
+        n: Int,
+        max_sweeps: Int,
+    ):
+        for i in range(n):
+            for j in range(n):
+                v[i * n + j] = (
+                    ComplexFloat64(Float64(1.0), Float64(0.0))
+                    if i == j
+                    else ComplexFloat64(Float64(0.0), Float64(0.0))
+                )
+        comptime _TINY = Float64(1.0e-15)
+        for _sweep in range(max_sweeps):
+            var changed = False
+            for p in range(n):
+                for q in range(p + 1, n):
+                    var apq = a[p * n + q]
+                    var r = apq.norm()
+                    var app = a[p * n + p].re
+                    var aqq = a[q * n + q].re
+                    var scale = abs(app) + abs(aqq)
+                    if r <= _TINY * (scale if scale > Float64(1.0) else Float64(1.0)):
+                        continue
+                    changed = True
+                    var u_re = apq.re / r
+                    var u_im = apq.im / r
+                    var tau = (aqq - app) / (Float64(2.0) * r)
+                    var t = (
+                        Float64(1.0) / (tau + sqrt(Float64(1.0) + tau * tau))
+                        if tau >= Float64(0.0)
+                        else Float64(-1.0) / (-tau + sqrt(Float64(1.0) + tau * tau))
+                    )
+                    var c = Float64(1.0) / sqrt(Float64(1.0) + t * t)
+                    var s = t * c
+                    var cc = ComplexFloat64(c, Float64(0.0))
+                    var su = ComplexFloat64(s * u_re, s * u_im)
+                    var suc = ComplexFloat64(s * u_re, -s * u_im)
+                    for k in range(n):
+                        if k != p and k != q:
+                            var akp = a[k * n + p]
+                            var akq = a[k * n + q]
+                            var nkp = cc * akp - suc * akq
+                            var nkq = su * akp + cc * akq
+                            a[k * n + p] = nkp
+                            a[p * n + k] = nkp.conj()
+                            a[k * n + q] = nkq
+                            a[q * n + k] = nkq.conj()
+                        var vkp = v[k * n + p]
+                        var vkq = v[k * n + q]
+                        v[k * n + p] = cc * vkp - suc * vkq
+                        v[k * n + q] = su * vkp + cc * vkq
+                    a[p * n + p] = ComplexFloat64(app - t * r, Float64(0.0))
+                    a[q * n + q] = ComplexFloat64(aqq + t * r, Float64(0.0))
+                    a[p * n + q] = ComplexFloat64(Float64(0.0), Float64(0.0))
+                    a[q * n + p] = ComplexFloat64(Float64(0.0), Float64(0.0))
+            if not changed:
+                break
+        for i in range(n):
+            w[i] = a[i * n + i].re
+        for i in range(n):
+            var best = i
+            var best_abs = abs(w[i])
+            var best_val = w[i]
+            for j in range(i + 1, n):
+                var cur_abs = abs(w[j])
+                var cur_val = w[j]
+                if cur_abs > best_abs or (cur_abs == best_abs and cur_val > best_val):
+                    best = j
+                    best_abs = cur_abs
+                    best_val = cur_val
+            if best != i:
+                var tw = w[i]
+                w[i] = w[best]
+                w[best] = tw
+                for k in range(n):
+                    var tv = v[k * n + i]
+                    v[k * n + i] = v[k * n + best]
+                    v[k * n + best] = tv
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_svd_real_helper do
+    """
+    def _dfm_cpu_svd_real(
+        mut u_work: List[Float64],
+        mut s_out: List[Float64],
+        mut v_work: List[Float64],
+        rows: Int,
+        cols: Int,
+        u_cols: Int,
+        max_sweeps: Int,
+    ):
+        for i in range(cols):
+            for j in range(cols):
+                v_work[i * cols + j] = Float64(1.0) if i == j else Float64(0.0)
+        comptime _TOL = Float64(1.0e-14)
+        for _sweep in range(max_sweeps):
+            var changed = False
+            for p in range(cols):
+                for q in range(p + 1, cols):
+                    var alpha = Float64(0.0)
+                    var beta = Float64(0.0)
+                    var gamma = Float64(0.0)
+                    for r in range(rows):
+                        var wp = u_work[r * u_cols + p]
+                        var wq = u_work[r * u_cols + q]
+                        alpha += wp * wp
+                        beta += wq * wq
+                        gamma += wp * wq
+                    if alpha == Float64(0.0) or beta == Float64(0.0):
+                        continue
+                    if abs(gamma) <= _TOL * sqrt(alpha * beta):
+                        continue
+                    changed = True
+                    var zeta = (beta - alpha) / (Float64(2.0) * gamma)
+                    var t = (
+                        Float64(1.0) / (zeta + sqrt(Float64(1.0) + zeta * zeta))
+                        if zeta >= Float64(0.0)
+                        else Float64(-1.0) / (-zeta + sqrt(Float64(1.0) + zeta * zeta))
+                    )
+                    var c = Float64(1.0) / sqrt(Float64(1.0) + t * t)
+                    var s = t * c
+                    for r in range(rows):
+                        var wp = u_work[r * u_cols + p]
+                        var wq = u_work[r * u_cols + q]
+                        u_work[r * u_cols + p] = c * wp - s * wq
+                        u_work[r * u_cols + q] = s * wp + c * wq
+                    for r in range(cols):
+                        var vp = v_work[r * cols + p]
+                        var vq = v_work[r * cols + q]
+                        v_work[r * cols + p] = c * vp - s * vq
+                        v_work[r * cols + q] = s * vp + c * vq
+            if not changed:
+                break
+        for c in range(cols):
+            var sq = Float64(0.0)
+            for r in range(rows):
+                var v = u_work[r * u_cols + c]
+                sq += v * v
+            s_out[c] = sqrt(sq)
+        for i in range(cols):
+            var best = i
+            var best_s = s_out[i]
+            for j in range(i + 1, cols):
+                if s_out[j] > best_s:
+                    best = j
+                    best_s = s_out[j]
+            if best != i:
+                var ts = s_out[i]
+                s_out[i] = s_out[best]
+                s_out[best] = ts
+                for r in range(rows):
+                    var tu = u_work[r * u_cols + i]
+                    u_work[r * u_cols + i] = u_work[r * u_cols + best]
+                    u_work[r * u_cols + best] = tu
+                for r in range(cols):
+                    var tv = v_work[r * cols + i]
+                    v_work[r * cols + i] = v_work[r * cols + best]
+                    v_work[r * cols + best] = tv
+        var r_rank = 0
+        for c in range(cols):
+            if s_out[c] > Float64(1.0e-30):
+                var inv_s = Float64(1.0) / s_out[c]
+                for r in range(rows):
+                    u_work[r * u_cols + c] = u_work[r * u_cols + c] * inv_s
+                r_rank += 1
+            else:
+                s_out[c] = Float64(0.0)
+        for c in range(r_rank, u_cols):
+            var best_b = 0
+            var best_sq = Float64(1.0e300)
+            for b in range(rows):
+                var rsq = Float64(0.0)
+                for j in range(c):
+                    var u_bj = u_work[b * u_cols + j]
+                    rsq += u_bj * u_bj
+                if rsq < best_sq:
+                    best_sq = rsq
+                    best_b = b
+            for r in range(rows):
+                u_work[r * u_cols + c] = Float64(1.0) if r == best_b else Float64(0.0)
+            for _pass in range(2):
+                for j in range(c):
+                    var proj = Float64(0.0)
+                    for r in range(rows):
+                        proj += u_work[r * u_cols + j] * u_work[r * u_cols + c]
+                    for r in range(rows):
+                        u_work[r * u_cols + c] = u_work[r * u_cols + c] - proj * u_work[r * u_cols + j]
+            var nrm_sq = Float64(0.0)
+            for r in range(rows):
+                var val = u_work[r * u_cols + c]
+                nrm_sq += val * val
+            var inv_n = Float64(1.0) / sqrt(nrm_sq)
+            for r in range(rows):
+                u_work[r * u_cols + c] = u_work[r * u_cols + c] * inv_n
+    """
+    |> String.trim_trailing()
   end
 
   defp emit_cpu_fft_helpers do
@@ -567,6 +877,14 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_stage({:fft, st}, _all_nodes, _buf_map, _v14?) do
     emit_fft(st)
+  end
+
+  defp emit_stage({:eigh, st}, _all_nodes, _buf_map, _v14?) do
+    emit_eigh(st)
+  end
+
+  defp emit_stage({:svd, st}, _all_nodes, _buf_map, _v14?) do
+    emit_svd(st)
   end
 
   defp emit_stage({:dot, st}, _all_nodes, _buf_map, v14?) do
@@ -1570,6 +1888,139 @@ defmodule DarkFlameMaster.Codegen.CPU do
                   _dfm_cpu_fft_1d(_fft_in_#{st.id}, _fft_out_#{st.id}, _fft_n_#{st.id}, #{is_inv}, #{eps_lit})
                   for _k in range(_fft_n_#{st.id}):
                       b_#{st.out_node}[unsafe_offset=_out_base + _k * #{out_stride_e}] = #{out_elem}
+      """
+      |> String.trim_trailing()
+    end
+  end
+
+  defp emit_eigh(st) do
+    if SymDim.static_eq?(st.size, 0) do
+      "    # stage #{st.id}: eigh (empty)"
+    else
+      dims = Tuple.to_list(st.input_shape)
+      rank = length(dims)
+      n = List.last(dims)
+      batch_dims = Enum.take(dims, rank - 2)
+      num_batches = Types.shape_size(List.to_tuple(batch_dims))
+      n_e = SymDim.to_mojo_int(n)
+      batches_e = SymDim.to_mojo_int(num_batches)
+      max_sweeps = min(max(st.max_iter, 1), 64)
+      complex? = Types.complex_type?(st.evecs_type)
+      work_type = if complex?, do: {:c, 128}, else: {:f, 64}
+      work_sc = Types.mojo_scalar(work_type)
+      work_zero = Types.format_literal(0, work_type)
+      helper = if complex?, do: "_dfm_cpu_eigh_complex", else: "_dfm_cpu_eigh_real"
+
+      in_elem =
+        Types.cast_expr("b_#{st.input}[unsafe_offset=_a_base + _idx]", st.input_type, work_type)
+
+      w_store = Types.cast_expr("_ew_#{st.id}[_i]", {:f, 64}, st.evals_type)
+      v_store = Types.cast_expr("_ev_#{st.id}[_idx]", work_type, st.evecs_type)
+
+      """
+          # stage #{st.id}: eigh
+          var _en_#{st.id} = #{n_e}
+          if _en_#{st.id} > 0:
+              var _enn_#{st.id} = _en_#{st.id} * _en_#{st.id}
+              var _ea_#{st.id} = List[#{work_sc}](length=_enn_#{st.id}, fill=#{work_zero})
+              var _ew_#{st.id} = List[Float64](length=_en_#{st.id}, fill=Float64(0.0))
+              var _ev_#{st.id} = List[#{work_sc}](length=_enn_#{st.id}, fill=#{work_zero})
+              for _b in range(#{batches_e}):
+                  var _a_base = _b * _enn_#{st.id}
+                  var _w_base = _b * _en_#{st.id}
+                  for _idx in range(_enn_#{st.id}):
+                      _ea_#{st.id}[_idx] = #{in_elem}
+                  #{helper}(_ea_#{st.id}, _ew_#{st.id}, _ev_#{st.id}, _en_#{st.id}, #{max_sweeps})
+                  for _i in range(_en_#{st.id}):
+                      b_#{st.evals_node}[unsafe_offset=_w_base + _i] = #{w_store}
+                  for _idx in range(_enn_#{st.id}):
+                      b_#{st.evecs_node}[unsafe_offset=_a_base + _idx] = #{v_store}
+      """
+      |> String.trim_trailing()
+    end
+  end
+
+  defp emit_svd(st) do
+    if SymDim.static_eq?(st.size, 0) do
+      "    # stage #{st.id}: svd (empty)"
+    else
+      dims = Tuple.to_list(st.input_shape)
+      rank = length(dims)
+      m = Enum.at(dims, rank - 2)
+      n = Enum.at(dims, rank - 1)
+      batch_dims = Enum.take(dims, rank - 2)
+      num_batches = Types.shape_size(List.to_tuple(batch_dims))
+
+      m_e = SymDim.to_mojo_int(m)
+      n_e = SymDim.to_mojo_int(n)
+      batches_e = SymDim.to_mojo_int(num_batches)
+      max_sweeps = min(max(st.max_iter, 1), 64)
+      full_str = if st.full_matrices?, do: "True", else: "False"
+
+      in_elem =
+        Types.cast_expr(
+          "b_#{st.input}[unsafe_offset=_a_base + _r * _sn_#{st.id} + _c]",
+          st.input_type,
+          {:f, 64}
+        )
+
+      in_elem_t =
+        Types.cast_expr(
+          "b_#{st.input}[unsafe_offset=_a_base + _c * _sn_#{st.id} + _r]",
+          st.input_type,
+          {:f, 64}
+        )
+
+      s_store = Types.cast_expr("_ss_#{st.id}[_i]", {:f, 64}, st.type)
+      u_store_nt = Types.cast_expr("_su_#{st.id}[_r * _uc_#{st.id} + _c]", {:f, 64}, st.type)
+      vt_store_nt = Types.cast_expr("_sv_#{st.id}[_c * _cols_#{st.id} + _r]", {:f, 64}, st.type)
+      u_store_t = Types.cast_expr("_sv_#{st.id}[_r * _cols_#{st.id} + _c]", {:f, 64}, st.type)
+      vt_store_t = Types.cast_expr("_su_#{st.id}[_c * _uc_#{st.id} + _r]", {:f, 64}, st.type)
+
+      """
+          # stage #{st.id}: svd
+          var _sm_#{st.id} = #{m_e}
+          var _sn_#{st.id} = #{n_e}
+          if _sm_#{st.id} > 0 and _sn_#{st.id} > 0:
+              var _trans_#{st.id} = _sm_#{st.id} < _sn_#{st.id}
+              var _rows_#{st.id} = _sn_#{st.id} if _trans_#{st.id} else _sm_#{st.id}
+              var _cols_#{st.id} = _sm_#{st.id} if _trans_#{st.id} else _sn_#{st.id}
+              var _uc_#{st.id} = _rows_#{st.id} if #{full_str} else _cols_#{st.id}
+              var _u_out_cols_#{st.id} = _sm_#{st.id} if #{full_str} else _cols_#{st.id}
+              var _vt_out_rows_#{st.id} = _sn_#{st.id} if #{full_str} else _cols_#{st.id}
+              var _su_#{st.id} = List[Float64](length=_rows_#{st.id} * _uc_#{st.id}, fill=Float64(0.0))
+              var _ss_#{st.id} = List[Float64](length=_cols_#{st.id}, fill=Float64(0.0))
+              var _sv_#{st.id} = List[Float64](length=_cols_#{st.id} * _cols_#{st.id}, fill=Float64(0.0))
+              for _b in range(#{batches_e}):
+                  var _a_base = _b * _sm_#{st.id} * _sn_#{st.id}
+                  var _u_base = _b * _sm_#{st.id} * _u_out_cols_#{st.id}
+                  var _s_base = _b * _cols_#{st.id}
+                  var _vt_base = _b * _vt_out_rows_#{st.id} * _sn_#{st.id}
+                  if not _trans_#{st.id}:
+                      for _r in range(_rows_#{st.id}):
+                          for _c in range(_cols_#{st.id}):
+                              _su_#{st.id}[_r * _uc_#{st.id} + _c] = #{in_elem}
+                  else:
+                      for _r in range(_rows_#{st.id}):
+                          for _c in range(_cols_#{st.id}):
+                              _su_#{st.id}[_r * _uc_#{st.id} + _c] = #{in_elem_t}
+                  _dfm_cpu_svd_real(_su_#{st.id}, _ss_#{st.id}, _sv_#{st.id}, _rows_#{st.id}, _cols_#{st.id}, _uc_#{st.id}, #{max_sweeps})
+                  for _i in range(_cols_#{st.id}):
+                      b_#{st.s_node}[unsafe_offset=_s_base + _i] = #{s_store}
+                  if not _trans_#{st.id}:
+                      for _r in range(_sm_#{st.id}):
+                          for _c in range(_u_out_cols_#{st.id}):
+                              b_#{st.u_node}[unsafe_offset=_u_base + _r * _u_out_cols_#{st.id} + _c] = #{u_store_nt}
+                      for _r in range(_vt_out_rows_#{st.id}):
+                          for _c in range(_sn_#{st.id}):
+                              b_#{st.vt_node}[unsafe_offset=_vt_base + _r * _sn_#{st.id} + _c] = #{vt_store_nt}
+                  else:
+                      for _r in range(_sm_#{st.id}):
+                          for _c in range(_u_out_cols_#{st.id}):
+                              b_#{st.u_node}[unsafe_offset=_u_base + _r * _u_out_cols_#{st.id} + _c] = #{u_store_t}
+                      for _r in range(_vt_out_rows_#{st.id}):
+                          for _c in range(_sn_#{st.id}):
+                              b_#{st.vt_node}[unsafe_offset=_vt_base + _r * _sn_#{st.id} + _c] = #{vt_store_t}
       """
       |> String.trim_trailing()
     end

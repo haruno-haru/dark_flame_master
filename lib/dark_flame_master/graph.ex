@@ -86,6 +86,8 @@ defmodule DarkFlameMaster.Graph do
     :triangular_solve,
     :fft,
     :ifft,
+    :eigh,
+    :svd,
     :transpose,
     :slice,
     :put_slice,
@@ -1236,6 +1238,78 @@ defmodule DarkFlameMaster.Graph do
                         "DarkFlameMaster custom Mojo kernel #{inspect(label)} has no #{inspect(state.target)} implementation and no :fallback"
               end
 
+            %Nx.Block.LinAlg.Eigh{} = spec ->
+              Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
+              [w_leaf, v_leaf] = tuple_list
+              base_id = state.next_id
+              all_out_ids = [base_id, base_id + 1]
+
+              state =
+                [w_leaf, v_leaf]
+                |> Enum.with_index()
+                |> Enum.reduce(state, fn {leaf, idx}, acc ->
+                  nid = base_id + idx
+
+                  node = %{
+                    id: nid,
+                    op: :eigh,
+                    max_iter: spec.max_iter,
+                    eps: spec.eps * 1.0,
+                    group_id: block_eid,
+                    output_index: idx,
+                    output_ids: all_out_ids,
+                    args: arg_ids,
+                    shape: leaf.shape,
+                    type: leaf.type
+                  }
+
+                  %{
+                    acc
+                    | next_id: nid + 1,
+                      nodes: Map.put(acc.nodes, nid, node),
+                      order: [nid | acc.order]
+                  }
+                end)
+
+              state = put_in(state.block_tuple_outputs[block_eid], all_out_ids)
+              {all_out_ids, state}
+
+            %Nx.Block.LinAlg.SVD{} = spec ->
+              Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
+              [u_leaf, s_leaf, vt_leaf] = tuple_list
+              base_id = state.next_id
+              all_out_ids = [base_id, base_id + 1, base_id + 2]
+
+              state =
+                [u_leaf, s_leaf, vt_leaf]
+                |> Enum.with_index()
+                |> Enum.reduce(state, fn {leaf, idx}, acc ->
+                  nid = base_id + idx
+
+                  node = %{
+                    id: nid,
+                    op: :svd,
+                    max_iter: spec.max_iter,
+                    full_matrices?: !!spec.full_matrices?,
+                    group_id: block_eid,
+                    output_index: idx,
+                    output_ids: all_out_ids,
+                    args: arg_ids,
+                    shape: leaf.shape,
+                    type: leaf.type
+                  }
+
+                  %{
+                    acc
+                    | next_id: nid + 1,
+                      nodes: Map.put(acc.nodes, nid, node),
+                      order: [nid | acc.order]
+                  }
+                end)
+
+              state = put_in(state.block_tuple_outputs[block_eid], all_out_ids)
+              {all_out_ids, state}
+
             _other_nx_block ->
               {ids, state} = lower_inlined_block_tuple(tuple_list, arg_ids, state)
               state = put_in(state.block_tuple_outputs[block_eid], ids)
@@ -1750,7 +1824,7 @@ defmodule DarkFlameMaster.Graph do
           not MapSet.member?(materialized, nid) or MapSet.member?(input_ids, nid) ->
             {acc, idx}
 
-          node.op in [:custom_kernel, :cond, :while] and node.output_index != 0 ->
+          node.op in [:custom_kernel, :eigh, :svd, :cond, :while] and node.output_index != 0 ->
             # Secondary outputs of a multi-output op are produced by output_index 0's stage.
             {acc, idx}
 
@@ -2207,6 +2281,58 @@ defmodule DarkFlameMaster.Graph do
            size: Types.shape_size(node.shape)
          }}
 
+      :eigh ->
+        [in_id] = node.args
+        in_node = Map.fetch!(nodes, in_id)
+        [w_id, v_id] = node.output_ids
+        w_node = Map.fetch!(nodes, w_id)
+        v_node = Map.fetch!(nodes, v_id)
+
+        {:eigh,
+         %{
+           id: stage_id,
+           out_node: w_id,
+           outputs: [w_id, v_id],
+           evals_node: w_id,
+           evecs_node: v_id,
+           input: in_id,
+           input_shape: in_node.shape,
+           input_type: in_node.type,
+           evals_type: w_node.type,
+           evecs_type: v_node.type,
+           max_iter: node.max_iter,
+           eps: node.eps,
+           size: Types.shape_size(v_node.shape)
+         }}
+
+      :svd ->
+        [in_id] = node.args
+        in_node = Map.fetch!(nodes, in_id)
+        [u_id, s_id, vt_id] = node.output_ids
+        u_node = Map.fetch!(nodes, u_id)
+        s_node = Map.fetch!(nodes, s_id)
+        vt_node = Map.fetch!(nodes, vt_id)
+
+        {:svd,
+         %{
+           id: stage_id,
+           out_node: u_id,
+           outputs: [u_id, s_id, vt_id],
+           u_node: u_id,
+           s_node: s_id,
+           vt_node: vt_id,
+           input: in_id,
+           input_shape: in_node.shape,
+           input_type: in_node.type,
+           u_shape: u_node.shape,
+           s_shape: s_node.shape,
+           vt_shape: vt_node.shape,
+           type: u_node.type,
+           max_iter: node.max_iter,
+           full_matrices?: node.full_matrices?,
+           size: Types.shape_size(in_node.shape)
+         }}
+
       :dot ->
         [lid, rid] = node.args
         lhs = Map.fetch!(nodes, lid)
@@ -2571,6 +2697,8 @@ defmodule DarkFlameMaster.Graph do
   defp stage_input_ids({:conv, st}), do: [st.input, st.kernel]
   defp stage_input_ids({:triangular_solve, st}), do: [st.a, st.b]
   defp stage_input_ids({:fft, st}), do: [st.input]
+  defp stage_input_ids({:eigh, st}), do: [st.input]
+  defp stage_input_ids({:svd, st}), do: [st.input]
   defp stage_input_ids({:dot, st}), do: [st.lhs, st.rhs]
 
   defp stage_input_ids({:dot_fused, st}),

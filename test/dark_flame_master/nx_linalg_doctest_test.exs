@@ -53,21 +53,43 @@ defmodule DarkFlameMaster.NxLinAlgDoctestTest do
       assert_dfm_matches_evaluator(&Nx.LinAlg.determinant/1, [spd], atol: 1.0e-4, rtol: 1.0e-4)
     end
 
-    test "eigh, svd, norm, matrix_power, matrix_rank, pinv, least_squares match Nx.Defn.Evaluator" do
+    test "eigh, svd, norm, matrix_power, matrix_rank, pinv, least_squares match Nx.Defn.Evaluator on CPU and GPU" do
       sym = Nx.tensor([[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.5]], type: :f32)
       b = Nx.tensor([1.0, 2.0, 3.0], type: :f32)
 
-      assert_dfm_matches_evaluator(&Nx.LinAlg.eigh/1, [sym],
-        targets: [:cpu],
-        atol: 1.0e-4,
-        rtol: 1.0e-4
-      )
+      {ref_w, _ref_v} = Nx.Defn.jit_apply(&Nx.LinAlg.eigh/1, [sym], compiler: Nx.Defn.Evaluator)
 
-      assert_dfm_matches_evaluator(&Nx.LinAlg.svd/1, [sym],
-        targets: [:cpu],
-        atol: 1.0e-4,
-        rtol: 1.0e-4
-      )
+      {_ref_u, ref_s, _ref_vt} =
+        Nx.Defn.jit_apply(&Nx.LinAlg.svd/1, [sym], compiler: Nx.Defn.Evaluator)
+
+      for target <- [:cpu, :gpu] do
+        {w, v} = Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, target: target).(sym)
+        assert_all_close(w, ref_w, atol: 1.0e-4, rtol: 1.0e-4)
+        recon_eigh = Nx.dot(Nx.multiply(v, w), Nx.transpose(v))
+        assert_all_close(recon_eigh, sym, atol: 1.0e-4, rtol: 1.0e-4)
+
+        assert_all_close(Nx.dot(Nx.transpose(v), v), Nx.eye(3, type: :f32),
+          atol: 1.0e-4,
+          rtol: 1.0e-4
+        )
+
+        {u, s, vt} =
+          Nx.Defn.jit(&Nx.LinAlg.svd/1, compiler: DarkFlameMaster, target: target).(sym)
+
+        assert_all_close(s, ref_s, atol: 1.0e-4, rtol: 1.0e-4)
+        recon_svd = Nx.dot(Nx.multiply(u, s), vt)
+        assert_all_close(recon_svd, sym, atol: 1.0e-4, rtol: 1.0e-4)
+
+        assert_all_close(Nx.dot(Nx.transpose(u), u), Nx.eye(3, type: :f32),
+          atol: 1.0e-4,
+          rtol: 1.0e-4
+        )
+
+        assert_all_close(Nx.dot(vt, Nx.transpose(vt)), Nx.eye(3, type: :f32),
+          atol: 1.0e-4,
+          rtol: 1.0e-4
+        )
+      end
 
       assert_dfm_matches_evaluator(&Nx.LinAlg.norm/1, [sym],
         targets: [:cpu, :gpu],
@@ -82,19 +104,19 @@ defmodule DarkFlameMaster.NxLinAlgDoctestTest do
       )
 
       assert_dfm_matches_evaluator(&Nx.LinAlg.matrix_rank/1, [sym],
-        targets: [:cpu],
+        targets: [:cpu, :gpu],
         atol: 1.0e-4,
         rtol: 1.0e-4
       )
 
       assert_dfm_matches_evaluator(&Nx.LinAlg.pinv/1, [sym],
-        targets: [:cpu],
+        targets: [:cpu, :gpu],
         atol: 1.0e-3,
         rtol: 1.0e-3
       )
 
       assert_dfm_matches_evaluator(&Nx.LinAlg.least_squares/2, [sym, b],
-        targets: [:cpu],
+        targets: [:cpu, :gpu],
         atol: 1.0e-3,
         rtol: 1.0e-3
       )

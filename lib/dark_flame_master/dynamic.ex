@@ -764,6 +764,8 @@ defmodule DarkFlameMaster.Dynamic do
           :b2,
           :axis,
           :eps,
+          :max_iter,
+          :full_matrices?,
           :param_idx
         ] do
       if Map.get(nb, key) != Map.get(no, key) do
@@ -903,6 +905,10 @@ defmodule DarkFlameMaster.Dynamic do
         out_shape = solve_shape_axes!(probe_nodes, points, op)
         fft_len = elem(out_shape, base.axis)
         {%{base | shape: out_shape, fft_length: fft_len}, axis_nonneg_guards(out_shape)}
+
+      op when op in [:eigh, :svd] ->
+        out_shape = solve_shape_axes!(probe_nodes, points, op)
+        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
 
       :reverse ->
         [cid] = base.args
