@@ -1,8 +1,8 @@
 defmodule DarkFlameMaster.GPU do
   @moduledoc """
-  Manages singleton persistent Mojo CPU and GPU `DeviceContext` runtimes, device-resident GPU
-  buffers, VRAM governance and OOM recovery, safe BEAM reclamation helpers, and cached GPU
-  kernel instances.
+  Manages persistent Mojo CPU and per-device GPU `DeviceContext` runtimes, device discovery,
+  device-resident GPU buffers, VRAM governance and OOM recovery, safe BEAM reclamation helpers,
+  and cached GPU kernel instances.
   """
 
   alias DarkFlameMaster.{Coordinator, NIF, Toolchain}
@@ -46,14 +46,53 @@ defmodule DarkFlameMaster.GPU do
         p.unsafe_free()
         return 0
 
+    def _copy_cstr(s: String, dst: Pointer[UInt8, MutAnyOrigin], cap: Int64):
+        if cap <= 0:
+            return
+        var bs = s.as_bytes()
+        var n = len(bs)
+        var max_n = Int(cap) - 1
+        if n > max_n:
+            n = max_n
+        for i in range(n):
+            dst[unsafe_offset=i] = bs[i]
+        dst[unsafe_offset=n] = 0
+
+    @export("dfm_gpu_device_count")
+    def dfm_gpu_device_count() abi("C") -> c_int:
+        try:
+            return c_int(DeviceContext.number_of_devices())
+        except:
+            return c_int(0)
+
     @export("dfm_gpu_ctx_create")
-    def dfm_gpu_ctx_create() abi("C") -> UInt64:
+    def dfm_gpu_ctx_create(device_id: c_int) abi("C") -> UInt64:
+        if device_id < 0:
+            return UInt64(0)
         try:
             var p = alloc(Layout[DeviceContext[]](count=1)).unsafe_leak()
-            p.unsafe_write(DeviceContext())
+            p.unsafe_write(DeviceContext(device_id=Int(device_id)))
             return UInt64(Int(p))
         except:
             return UInt64(0)
+
+    @export("dfm_gpu_ctx_info")
+    def dfm_gpu_ctx_info(
+        ctx_addr: UInt64,
+        out_name: Pointer[UInt8, MutAnyOrigin],
+        name_cap: Int64,
+        out_api: Pointer[UInt8, MutAnyOrigin],
+        api_cap: Int64,
+        out_id: Pointer[c_int, MutAnyOrigin],
+    ) abi("C") -> c_int:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            _copy_cstr(ctx[].name(), out_name, name_cap)
+            _copy_cstr(ctx[].api(), out_api, api_cap)
+            out_id[unsafe_offset=0] = c_int(ctx[].id())
+            return 0
+        except:
+            return -1
 
     @export("dfm_gpu_ctx_destroy")
     def dfm_gpu_ctx_destroy(ctx_addr: UInt64) abi("C") -> c_int:
@@ -189,14 +228,40 @@ defmodule DarkFlameMaster.GPU do
   end
 
   @doc """
-  Returns the singleton persistent GPU `DeviceContext` NIF resource, compiling and loading the
-  Mojo runtime shared library lazily on first use.
+  Returns the number of GPU devices exposed by the Mojo runtime on the host accelerator API.
+  """
+  @spec device_count(keyword()) :: {:ok, non_neg_integer()} | {:error, String.t()}
+  def device_count(opts \\ []) do
+    with {:ok, build} <- compile_runtime_lib(opts) do
+      NIF.gpu_device_count(build.path)
+    end
+  end
+
+  @doc """
+  Returns the number of GPU devices or raises on runtime initialization failure.
+  """
+  @spec device_count!(keyword()) :: non_neg_integer()
+  def device_count!(opts \\ []) do
+    case device_count(opts) do
+      {:ok, count} ->
+        count
+
+      {:error, reason} ->
+        raise RuntimeError, "failed to query GPU device count: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Returns the persistent GPU `DeviceContext` NIF resource for `:device_id` (default `0`),
+  compiling and loading the Mojo runtime shared library lazily on first use.
   """
   @spec context(keyword()) :: {:ok, reference()} | {:error, String.t()}
   def context(opts \\ []) do
-    Coordinator.fetch_or_store({__MODULE__, :singleton_ctx}, fn ->
+    device_id = device_id_from_opts!(opts)
+
+    Coordinator.fetch_or_store({__MODULE__, :ctx, device_id}, fn ->
       with {:ok, build} <- compile_runtime_lib(opts),
-           {:ok, ctx_ref} <- NIF.gpu_init_runtime(build.path) do
+           {:ok, ctx_ref} <- NIF.gpu_init_runtime(build.path, device_id) do
         {:store, {:ok, ctx_ref}}
       else
         error -> {:skip, error}
@@ -205,7 +270,42 @@ defmodule DarkFlameMaster.GPU do
   end
 
   @doc """
-  Returns the singleton persistent GPU `DeviceContext` resource or raises on failure.
+  Returns metadata for the GPU selected by `:device_id` (default `0`):
+  `%{id, name, api, unified_memory, total_vram}`.
+  """
+  @spec device_info(keyword()) :: {:ok, map()} | {:error, term()}
+  def device_info(opts \\ []) do
+    with {:ok, ctx} <- context(opts) do
+      {:ok, NIF.gpu_ctx_info(ctx)}
+    end
+  end
+
+  @doc """
+  Returns metadata for all available GPU devices (`0..(device_count - 1)`).
+  """
+  @spec devices(keyword()) :: {:ok, [map()]} | {:error, term()}
+  def devices(opts \\ []) do
+    with {:ok, count} <- device_count(opts) do
+      if count == 0 do
+        {:ok, []}
+      else
+        Enum.reduce_while(0..(count - 1), {:ok, []}, fn id, {:ok, acc} ->
+          case device_info(Keyword.put(opts, :device_id, id)) do
+            {:ok, info} -> {:cont, {:ok, [info | acc]}}
+            {:error, reason} -> {:halt, {:error, reason}}
+          end
+        end)
+        |> case do
+          {:ok, list} -> {:ok, Enum.reverse(list)}
+          error -> error
+        end
+      end
+    end
+  end
+
+  @doc """
+  Returns the persistent GPU `DeviceContext` resource for `:device_id` (default `0`) or raises
+  on failure.
   """
   @spec context!(keyword()) :: reference()
   def context!(opts \\ []) do
@@ -413,6 +513,7 @@ defmodule DarkFlameMaster.GPU do
            %{
              ctx: reference(),
              ref: reference(),
+             device_id: non_neg_integer(),
              path: String.t(),
              hash: String.t(),
              cached: boolean()
@@ -420,11 +521,12 @@ defmodule DarkFlameMaster.GPU do
           | {:error, term()}
   def compile_kernel(source, opts \\ []) when is_binary(source) do
     force? = Keyword.get(opts, :force, false)
+    device_id = device_id_from_opts!(opts)
 
     with {:ok, ctx} <- context(opts),
          :ok <- NIF.gpu_sync(ctx),
          {:ok, build} <- Toolchain.compile_shared_lib(source, Keyword.put(opts, :target, :gpu)) do
-      cache_key = {:loaded_gpu_kernel, build.path}
+      cache_key = {:loaded_gpu_kernel, device_id, build.path}
 
       case {force?, Coordinator.cache_get(cache_key)} do
         {false, {:ok, %{ref: ref} = entry}} when is_reference(ref) ->
@@ -435,6 +537,7 @@ defmodule DarkFlameMaster.GPU do
             entry = %{
               ctx: ctx,
               ref: kref,
+              device_id: device_id,
               path: build.path,
               hash: build.hash,
               cached: build.cached
@@ -463,10 +566,22 @@ defmodule DarkFlameMaster.GPU do
 
   ## Internal Helpers
 
+  defp device_id_from_opts!(opts) do
+    device_id = Keyword.get(opts, :device_id, 0)
+
+    unless is_integer(device_id) and device_id >= 0 do
+      raise ArgumentError,
+            "invalid :device_id option: #{inspect(device_id)}, expected a non-negative integer"
+    end
+
+    device_id
+  end
+
   defp compile_runtime_lib(opts) do
     runtime_opts =
       opts
       |> Keyword.delete(:source_origins)
+      |> Keyword.delete(:device_id)
       |> Keyword.put(:target, :gpu)
 
     Toolchain.compile_shared_lib(runtime_source(opts), runtime_opts)

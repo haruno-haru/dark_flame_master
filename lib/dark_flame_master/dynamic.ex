@@ -199,6 +199,7 @@ defmodule DarkFlameMaster.Dynamic do
   defp normalize_jit_cache_opts(opts) do
     {
       Keyword.get(opts, :target, :cpu),
+      Keyword.get(opts, :device_id, 0),
       Keyword.get(opts, :sync, true),
       Keyword.get(opts, :output_backend, :auto),
       Keyword.get(opts, :threads, 0),
@@ -1540,6 +1541,8 @@ defmodule DarkFlameMaster.Dynamic do
         end
 
       if return_device? do
+        device_id = gpu_kernel.device_id
+
         dev_inputs =
           Enum.map(graph.inputs, fn
             %{kind: :embedded, slot: slot} ->
@@ -1547,8 +1550,18 @@ defmodule DarkFlameMaster.Dynamic do
 
             %{kind: :param, param_idx: idx} ->
               case elem(param_tensors, idx) do
-                %Nx.Tensor{vectorized_axes: [], data: %Backend{device: :gpu, ref: ref}} -> ref
-                other -> tensor_to_binary(other)
+                %Nx.Tensor{
+                  vectorized_axes: [],
+                  data: %Backend{device: :gpu, device_id: ^device_id, ref: ref}
+                } ->
+                  ref
+
+                %Nx.Tensor{data: %Backend{device: :gpu, device_id: other_id}} ->
+                  raise ArgumentError,
+                        "GPU tensor on device #{other_id} cannot be passed to a kernel compiled for device #{device_id}"
+
+                other ->
+                  tensor_to_binary(other)
               end
           end)
 
@@ -1562,13 +1575,17 @@ defmodule DarkFlameMaster.Dynamic do
                do_sync
              ) do
           {:ok, out_handles} ->
-            wrap_device_outputs(graph.output_template, output_shapes, out_handles)
+            wrap_device_outputs(graph.output_template, output_shapes, out_handles, device_id)
 
           {:error, %OutOfMemoryError{} = err} ->
             raise err
 
           {:error, :buffer_deallocated} ->
             raise ArgumentError, "cannot execute GPU kernel with a deallocated input tensor"
+
+          {:error, :device_mismatch} ->
+            raise ArgumentError,
+                  "GPU tensor device mismatch when executing kernel compiled for device #{device_id}"
 
           {:error, reason} ->
             raise RuntimeError, "Mojo GPU kernel execution failed: #{inspect(reason)}"
@@ -1819,7 +1836,7 @@ defmodule DarkFlameMaster.Dynamic do
         tensor = %{
           tmpl
           | shape: shape,
-            data: %Backend{ref: bin, device: :cpu},
+            data: %Backend{ref: bin, device: :cpu, device_id: nil},
             donatable?: false
         }
 
@@ -1829,13 +1846,13 @@ defmodule DarkFlameMaster.Dynamic do
     container
   end
 
-  defp wrap_device_outputs(template, shapes, out_refs) do
+  defp wrap_device_outputs(template, shapes, out_refs, device_id) do
     {container, []} =
       Composite.traverse(template, Enum.zip(shapes, out_refs), fn tmpl, [{shape, ref} | rest] ->
         tensor = %{
           tmpl
           | shape: shape,
-            data: %Backend{ref: ref, device: :gpu},
+            data: %Backend{ref: ref, device: :gpu, device_id: device_id},
             donatable?: false
         }
 

@@ -53,16 +53,23 @@ defmodule DarkFlameMaster.NIF do
 
   ## Persistent GPU Runtime, Memory Governance & Device Buffer NIFs
 
-  @spec gpu_init_runtime(binary()) :: {:ok, reference()} | {:error, binary()}
-  def gpu_init_runtime(_rt_lib_path), do: :erlang.nif_error(:nif_not_loaded)
+  @spec gpu_device_count(binary()) :: {:ok, non_neg_integer()} | {:error, binary()}
+  def gpu_device_count(_rt_lib_path), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_init_runtime(binary(), non_neg_integer()) :: {:ok, reference()} | {:error, binary()}
+  def gpu_init_runtime(_rt_lib_path, _device_id), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_ctx_info(reference()) :: map()
+  def gpu_ctx_info(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_from_binary(reference(), binary()) ::
-          {:ok, {reference(), binary() | nil}}
+          {:ok, reference()}
           | {:error, {:oom_hard | :oom_retry, non_neg_integer()} | integer() | binary()}
   def gpu_from_binary(_gpu_ctx, _binary), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_to_binary(reference(), reference()) ::
-          {:ok, binary()} | {:error, :buffer_deallocated | integer() | binary()}
+          {:ok, binary()}
+          | {:error, :buffer_deallocated | :device_mismatch | integer() | binary()}
   def gpu_to_binary(_gpu_ctx, _gpu_buf), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_buf_size(reference()) :: non_neg_integer()
@@ -101,10 +108,11 @@ defmodule DarkFlameMaster.NIF do
           tuple(),
           integer()
         ) ::
-          {:ok, [{reference(), binary() | nil}]}
+          {:ok, [reference()]}
           | {:error,
              {:oom_hard | :oom_retry, non_neg_integer()}
              | :buffer_deallocated
+             | :device_mismatch
              | integer()
              | binary()}
   def gpu_invoke_device(
@@ -127,7 +135,8 @@ defmodule DarkFlameMaster.NIF do
           tuple()
         ) ::
           {:ok, [binary()]}
-          | {:error, {:oom_hard | :oom_retry, non_neg_integer()} | integer() | binary()}
+          | {:error,
+             {:oom_hard | :oom_retry, non_neg_integer()} | :device_mismatch | integer() | binary()}
   def gpu_invoke_host(_gpu_ctx, _gpu_kernel, _in_bins, _out_sizes, _scratch_bytes, _dims_tuple),
     do: :erlang.nif_error(:nif_not_loaded)
 end

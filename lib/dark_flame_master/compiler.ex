@@ -21,7 +21,7 @@ defmodule DarkFlameMaster.Compiler do
   @impl true
   def __to_backend__(opts) do
     case Keyword.get(opts, :target, :cpu) do
-      :gpu -> {Backend, [device: :gpu]}
+      :gpu -> {Backend, [device: :gpu, device_id: Keyword.get(opts, :device_id, 0)]}
       _ -> {Nx.BinaryBackend, []}
     end
   end
@@ -205,6 +205,8 @@ defmodule DarkFlameMaster.Compiler do
       end
 
     if return_device? do
+      device_id = gpu_kernel.device_id
+
       # Zero-copy device-resident hot path: inputs on DarkFlameMaster.Backend pass straight through,
       # embedded weights reuse compile-time GPU buffers, and any mixed host binaries upload into
       # pooled transient GPU buffers inside the NIF with zero throwaway BEAM resources.
@@ -215,8 +217,15 @@ defmodule DarkFlameMaster.Compiler do
 
           %{kind: :param, slot: slot} ->
             case Map.fetch!(param_tensors, slot) do
-              %Nx.Tensor{vectorized_axes: [], data: %Backend{device: :gpu, ref: ref}} ->
+              %Nx.Tensor{
+                vectorized_axes: [],
+                data: %Backend{device: :gpu, device_id: ^device_id, ref: ref}
+              } ->
                 ref
+
+              %Nx.Tensor{data: %Backend{device: :gpu, device_id: other_id}} ->
+                raise ArgumentError,
+                      "GPU tensor on device #{other_id} cannot be passed to a kernel compiled for device #{device_id}"
 
               other ->
                 tensor_to_binary(other)
@@ -237,7 +246,7 @@ defmodule DarkFlameMaster.Compiler do
             Composite.traverse(graph.output_template, out_refs, fn template, [ref | rest] ->
               tensor = %{
                 template
-                | data: %Backend{ref: ref, device: :gpu},
+                | data: %Backend{ref: ref, device: :gpu, device_id: device_id},
                   donatable?: false
               }
 
@@ -251,6 +260,10 @@ defmodule DarkFlameMaster.Compiler do
 
         {:error, :buffer_deallocated} ->
           raise ArgumentError, "cannot execute GPU kernel with a deallocated input tensor"
+
+        {:error, :device_mismatch} ->
+          raise ArgumentError,
+                "GPU tensor device mismatch when executing kernel compiled for device #{device_id}"
 
         {:error, reason} ->
           raise RuntimeError, "Mojo GPU kernel execution failed: #{inspect(reason)}"
@@ -306,7 +319,12 @@ defmodule DarkFlameMaster.Compiler do
   defp wrap_cpu_backend_outputs(template, out_bins) do
     {container, []} =
       Composite.traverse(template, out_bins, fn tmpl, [bin | rest] ->
-        tensor = %{tmpl | data: %Backend{ref: bin, device: :cpu}, donatable?: false}
+        tensor = %{
+          tmpl
+          | data: %Backend{ref: bin, device: :cpu, device_id: nil},
+            donatable?: false
+        }
+
         {tensor, rest}
       end)
 

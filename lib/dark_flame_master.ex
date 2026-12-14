@@ -91,6 +91,7 @@ defmodule DarkFlameMaster do
 
   Options:
     * `:target` - `:cpu` (default) or `:gpu`
+    * `:device_id` - GPU device index when `target: :gpu` (default `0`)
     * `:sync` - whether GPU invocations synchronize before returning (default `true`)
     * `:output_backend` - `:auto` (default), `DarkFlameMaster.Backend`, or `Nx.BinaryBackend`
     * `:threads` - CPU worker thread count for parallel range kernels (default `0`, auto)
@@ -115,7 +116,7 @@ defmodule DarkFlameMaster do
 
   Options:
     * `:dynamic` - list of `{arg_idx, axis, sym_name}` or `{arg_idx, path, axis, sym_name}` entries
-    * All options accepted by `compile/3` (`:target`, `:sync`, `:output_backend`, `:threads`)
+    * All options accepted by `compile/3` (`:target`, `:device_id`, `:sync`, `:output_backend`, `:threads`)
   """
   @spec jit(function(), keyword()) :: function()
   def jit(fun, opts \\ []) when is_function(fun) and is_list(opts) do
@@ -241,10 +242,23 @@ defmodule DarkFlameMaster do
   defdelegate mojo_version(), to: Toolchain
 
   @doc """
-  Synchronizes all pending asynchronous work on the persistent GPU stream.
+  Returns the number of GPU devices exposed by the Mojo runtime on the host accelerator API.
   """
-  @spec sync() :: :ok | {:error, term()}
-  defdelegate sync(), to: GPU
+  @spec gpu_device_count(keyword()) :: {:ok, non_neg_integer()} | {:error, String.t()}
+  defdelegate gpu_device_count(opts \\ []), to: GPU, as: :device_count
+
+  @doc """
+  Returns metadata (`%{id, name, api, unified_memory, total_vram}`) for all available GPU devices.
+  """
+  @spec gpu_devices(keyword()) :: {:ok, [map()]} | {:error, term()}
+  defdelegate gpu_devices(opts \\ []), to: GPU, as: :devices
+
+  @doc """
+  Synchronizes all pending asynchronous work on the persistent GPU stream for `:device_id`
+  (default `0`).
+  """
+  @spec sync(keyword()) :: :ok | {:error, term()}
+  defdelegate sync(opts \\ []), to: GPU
 
   @doc """
   Clears the in-memory ETS cache of compiled kernels and JIT closures.

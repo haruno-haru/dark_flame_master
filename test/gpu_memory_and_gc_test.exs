@@ -81,7 +81,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
 
       assert %Backend{ref: ref1, device: :gpu} = t1.data
       assert is_reference(ref1)
-      assert Enum.sort(Map.keys(t1.data)) == [:__struct__, :device, :ref]
+      assert Enum.sort(Map.keys(t1.data)) == [:__struct__, :device, :device_id, :ref]
 
       # Serialized handle stays tiny (pure NIF resource reference, no kilobytes of fake zero padding)
       encoded = :erlang.term_to_binary(t1)

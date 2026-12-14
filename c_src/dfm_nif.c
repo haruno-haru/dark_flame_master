@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -35,7 +36,16 @@ typedef int32_t (*dfm_range_fn)(
 typedef uint64_t (*dfm_cpu_ctx_create_fn)(void);
 typedef int32_t (*dfm_cpu_ctx_destroy_fn)(uint64_t ctx_addr);
 
-typedef uint64_t (*dfm_gpu_ctx_create_fn)(void);
+typedef int32_t (*dfm_gpu_device_count_fn)(void);
+typedef uint64_t (*dfm_gpu_ctx_create_fn)(int32_t device_id);
+typedef int32_t (*dfm_gpu_ctx_info_fn)(
+    uint64_t ctx_addr,
+    char *out_name,
+    int64_t name_cap,
+    char *out_api,
+    int64_t api_cap,
+    int32_t *out_id
+);
 typedef int32_t (*dfm_gpu_ctx_destroy_fn)(uint64_t ctx_addr);
 typedef int32_t (*dfm_gpu_ctx_sync_fn)(uint64_t ctx_addr);
 typedef int32_t (*dfm_gpu_mem_info_fn)(uint64_t ctx_addr, int64_t *out_free, int64_t *out_total);
@@ -128,6 +138,10 @@ struct DfmGpuCtx {
     dfm_gpu_buf_upload_fn buf_upload;
     dfm_gpu_buf_to_host_fn buf_to_host;
     dfm_gpu_buf_destroy_fn buf_destroy;
+
+    int32_t device_id;
+    char device_name[128];
+    char device_api[32];
 
     int unified_mem;
     int64_t page_size;
@@ -713,14 +727,18 @@ static int on_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
 
 /* ---------------- Common Term Helpers ---------------- */
 
-static ERL_NIF_TERM make_error_binary(ErlNifEnv *env, const char *msg) {
-    size_t len = msg ? strlen(msg) : 0;
+static ERL_NIF_TERM make_cstr_binary(ErlNifEnv *env, const char *s) {
+    size_t len = s ? strlen(s) : 0;
     ERL_NIF_TERM bin_term;
     unsigned char *buf = enif_make_new_binary(env, len, &bin_term);
     if (buf && len > 0) {
-        memcpy(buf, msg, len);
+        memcpy(buf, s, len);
     }
-    return enif_make_tuple2(env, enif_make_atom(env, "error"), bin_term);
+    return bin_term;
+}
+
+static ERL_NIF_TERM make_error_binary(ErlNifEnv *env, const char *msg) {
+    return enif_make_tuple2(env, enif_make_atom(env, "error"), make_cstr_binary(env, msg));
 }
 
 static ERL_NIF_TERM make_oom_error(ErlNifEnv *env, int is_hard, int64_t needed_bytes) {
@@ -1223,7 +1241,7 @@ static ERL_NIF_TERM nif_invoke_parallel_range(ErlNifEnv *env, int argc, const ER
 
 /* ---------------- Persistent GPU Runtime & Resource NIFs ---------------- */
 
-static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+static ERL_NIF_TERM nif_gpu_device_count(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     if (argc != 1) {
         return enif_make_badarg(env);
     }
@@ -1244,7 +1262,45 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
         return make_error_binary(env, err ? err : "failed to dlopen GPU runtime");
     }
 
+    dfm_gpu_device_count_fn count_fn = (dfm_gpu_device_count_fn)dlsym(rt, "dfm_gpu_device_count");
+    if (!count_fn) {
+        dlclose(rt);
+        return make_error_binary(env, "missing dfm_gpu_device_count symbol in GPU runtime library");
+    }
+
+    int32_t count = count_fn();
+    dlclose(rt);
+    if (count < 0) {
+        count = 0;
+    }
+    return enif_make_tuple2(env, enif_make_atom(env, "ok"), enif_make_int(env, count));
+}
+
+static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 2) {
+        return enif_make_badarg(env);
+    }
+    ErlNifBinary path_bin;
+    int device_id = 0;
+    if (!enif_inspect_binary(env, argv[0], &path_bin) ||
+        !enif_get_int(env, argv[1], &device_id) || device_id < 0) {
+        return enif_make_badarg(env);
+    }
+    char *path = bin_to_cstr(&path_bin);
+    if (!path) {
+        return make_error_binary(env, "out of memory");
+    }
+
+    dlerror();
+    void *rt = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    free(path);
+    if (!rt) {
+        const char *err = dlerror();
+        return make_error_binary(env, err ? err : "failed to dlopen GPU runtime");
+    }
+
     dfm_gpu_ctx_create_fn ctx_create = (dfm_gpu_ctx_create_fn)dlsym(rt, "dfm_gpu_ctx_create");
+    dfm_gpu_ctx_info_fn ctx_info = (dfm_gpu_ctx_info_fn)dlsym(rt, "dfm_gpu_ctx_info");
     dfm_gpu_ctx_destroy_fn ctx_destroy = (dfm_gpu_ctx_destroy_fn)dlsym(rt, "dfm_gpu_ctx_destroy");
     dfm_gpu_ctx_sync_fn ctx_sync = (dfm_gpu_ctx_sync_fn)dlsym(rt, "dfm_gpu_ctx_sync");
     dfm_gpu_mem_info_fn mem_info = (dfm_gpu_mem_info_fn)dlsym(rt, "dfm_gpu_mem_info");
@@ -1260,10 +1316,12 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
         return make_error_binary(env, "missing required symbols in GPU runtime library");
     }
 
-    uint64_t ctx_addr = ctx_create();
+    uint64_t ctx_addr = ctx_create((int32_t)device_id);
     if (ctx_addr == 0) {
         dlclose(rt);
-        return make_error_binary(env, "failed to create GPU DeviceContext");
+        char msg[128];
+        snprintf(msg, sizeof(msg), "failed to create GPU DeviceContext for device %d", device_id);
+        return make_error_binary(env, msg);
     }
 
     DfmGpuCtx *c = (DfmGpuCtx *)enif_alloc_resource(DFM_GPU_CTX_TYPE, sizeof(DfmGpuCtx));
@@ -1276,6 +1334,20 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     memset(c, 0, sizeof(DfmGpuCtx));
     c->rt_handle = rt;
     c->ctx_addr = ctx_addr;
+    c->device_id = (int32_t)device_id;
+    snprintf(c->device_name, sizeof(c->device_name), "gpu:%d", device_id);
+    snprintf(c->device_api, sizeof(c->device_api), "unknown");
+    if (ctx_info != NULL) {
+        int32_t reported_id = (int32_t)device_id;
+        if (ctx_info(ctx_addr, c->device_name, (int64_t)sizeof(c->device_name),
+                     c->device_api, (int64_t)sizeof(c->device_api), &reported_id) == 0) {
+            c->device_name[sizeof(c->device_name) - 1] = '\0';
+            c->device_api[sizeof(c->device_api) - 1] = '\0';
+            if (reported_id >= 0) {
+                c->device_id = reported_id;
+            }
+        }
+    }
     pthread_mutex_init(&c->exec_lock, NULL);
     pthread_mutex_init(&c->retire_lock, NULL);
     c->ctx_destroy = ctx_destroy;
@@ -1334,6 +1406,37 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     ERL_NIF_TERM term = enif_make_resource(env, c);
     enif_release_resource(c);
     return enif_make_tuple2(env, enif_make_atom(env, "ok"), term);
+}
+
+static ERL_NIF_TERM nif_gpu_ctx_info(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) {
+        return enif_make_badarg(env);
+    }
+    DfmGpuCtx *c = NULL;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&c) || !c || !c->ctx_addr) {
+        return enif_make_badarg(env);
+    }
+
+    ERL_NIF_TERM keys[5] = {
+        enif_make_atom(env, "id"),
+        enif_make_atom(env, "name"),
+        enif_make_atom(env, "api"),
+        enif_make_atom(env, "unified_memory"),
+        enif_make_atom(env, "total_vram")
+    };
+    ERL_NIF_TERM vals[5] = {
+        enif_make_int(env, c->device_id),
+        make_cstr_binary(env, c->device_name),
+        make_cstr_binary(env, c->device_api),
+        enif_make_atom(env, c->unified_mem ? "true" : "false"),
+        enif_make_int64(env, c->total_vram)
+    };
+
+    ERL_NIF_TERM map;
+    if (!enif_make_map_from_arrays(env, keys, vals, 5, &map)) {
+        return make_error_binary(env, "failed to construct device info map");
+    }
+    return map;
 }
 
 static ERL_NIF_TERM nif_gpu_from_binary(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -1420,8 +1523,11 @@ static ERL_NIF_TERM nif_gpu_to_binary(ErlNifEnv *env, int argc, const ERL_NIF_TE
     DfmGpuCtx *c = NULL;
     DfmGpuBuf *b = NULL;
     if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&c) || !c || !c->ctx_addr ||
-        !enif_get_resource(env, argv[1], DFM_GPU_BUF_TYPE, (void **)&b) || !b || b->ctx != c) {
+        !enif_get_resource(env, argv[1], DFM_GPU_BUF_TYPE, (void **)&b) || !b) {
         return enif_make_badarg(env);
+    }
+    if (b->ctx != c) {
+        return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "device_mismatch"));
     }
 
     /* Atomically pin backing under retire_lock to eliminate TOCTOU UAF vs backend_deallocate. */
@@ -1653,7 +1759,10 @@ static ERL_NIF_TERM nif_gpu_memory_info(ErlNifEnv *env, int argc, const ERL_NIF_
     int64_t cache_limit = atomic_load_explicit(&c->cache_limit, memory_order_relaxed);
     uint64_t alloc_seq = atomic_load_explicit(&c->alloc_seq, memory_order_relaxed);
 
-    ERL_NIF_TERM keys[12] = {
+    ERL_NIF_TERM keys[15] = {
+        enif_make_atom(env, "device_id"),
+        enif_make_atom(env, "device_name"),
+        enif_make_atom(env, "device_api"),
         enif_make_atom(env, "live_bytes"),
         enif_make_atom(env, "retired_bytes"),
         enif_make_atom(env, "pending_retire_bytes"),
@@ -1667,7 +1776,10 @@ static ERL_NIF_TERM nif_gpu_memory_info(ErlNifEnv *env, int argc, const ERL_NIF_
         enif_make_atom(env, "unified_memory"),
         enif_make_atom(env, "alloc_seq")
     };
-    ERL_NIF_TERM vals[12] = {
+    ERL_NIF_TERM vals[15] = {
+        enif_make_int(env, c->device_id),
+        make_cstr_binary(env, c->device_name),
+        make_cstr_binary(env, c->device_api),
         enif_make_int64(env, live_bytes),
         enif_make_int64(env, retired_bytes),
         enif_make_int64(env, pending_retire_bytes),
@@ -1683,7 +1795,7 @@ static ERL_NIF_TERM nif_gpu_memory_info(ErlNifEnv *env, int argc, const ERL_NIF_
     };
 
     ERL_NIF_TERM map;
-    if (!enif_make_map_from_arrays(env, keys, vals, 12, &map)) {
+    if (!enif_make_map_from_arrays(env, keys, vals, 15, &map)) {
         return make_error_binary(env, "failed to construct memory info map");
     }
     return map;
@@ -1772,6 +1884,9 @@ static ERL_NIF_TERM nif_gpu_invoke_device(ErlNifEnv *env, int argc, const ERL_NI
         !enif_get_int(env, argv[6], &do_sync)) {
         return enif_make_badarg(env);
     }
+    if (k->ctx != c) {
+        return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "device_mismatch"));
+    }
 
     int64_t dims_stack[16];
     int64_t *dims_ptr = NULL;
@@ -1816,14 +1931,19 @@ static ERL_NIF_TERM nif_gpu_invoke_device(ErlNifEnv *env, int argc, const ERL_NI
     ERL_NIF_TERM cur = argv[2], head;
     int badarg = 0;
     int deallocated = 0;
+    int device_mismatch = 0;
 
     pthread_mutex_lock(&c->retire_lock);
     for (unsigned i = 0; i < in_len; i++) {
         enif_get_list_cell(env, cur, &head, &cur);
         DfmGpuBuf *b = NULL;
         if (enif_get_resource(env, head, DFM_GPU_BUF_TYPE, (void **)&b)) {
-            if (!b || b->ctx != c) {
+            if (!b) {
                 badarg = 1;
+                break;
+            }
+            if (b->ctx != c) {
+                device_mismatch = 1;
                 break;
             }
             if (b->backing == NULL) {
@@ -1840,7 +1960,7 @@ static ERL_NIF_TERM nif_gpu_invoke_device(ErlNifEnv *env, int argc, const ERL_NI
             break;
         }
     }
-    if (badarg || deallocated) {
+    if (badarg || deallocated || device_mismatch) {
         for (unsigned i = 0; i < in_len; i++) {
             if (pinned_ins[i] != NULL) {
                 backing_unref_locked(c, pinned_ins[i]);
@@ -1853,7 +1973,7 @@ static ERL_NIF_TERM nif_gpu_invoke_device(ErlNifEnv *env, int argc, const ERL_NI
     if (badarg) {
         goto cleanup_badarg;
     }
-    if (deallocated) {
+    if (device_mismatch || deallocated) {
         goto cleanup_return_err;
     }
 
@@ -2142,7 +2262,11 @@ cleanup_return_err:
     free(in_addrs); free(pinned_ins); free(in_is_bin); free(in_bins);
     free(transient_hosts); free(transient_allocs);
     free(out_addrs); free(out_hosts); free(out_sizes); free(out_allocs); free(out_terms);
-    return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "buffer_deallocated"));
+    return enif_make_tuple2(
+        env,
+        enif_make_atom(env, "error"),
+        enif_make_atom(env, device_mismatch ? "device_mismatch" : "buffer_deallocated")
+    );
 
 cleanup_badarg:
     if (dims_ptr && dims_ptr != dims_stack) free(dims_ptr);
@@ -2173,6 +2297,9 @@ static ERL_NIF_TERM nif_gpu_invoke_host(ErlNifEnv *env, int argc, const ERL_NIF_
         !enif_get_resource(env, argv[1], DFM_GPU_KERNEL_TYPE, (void **)&k) || !k || !k->exec_fn ||
         !enif_get_int64(env, argv[4], &scratch_bytes) || scratch_bytes < 0) {
         return enif_make_badarg(env);
+    }
+    if (k->ctx != c) {
+        return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "device_mismatch"));
     }
 
     int64_t dims_stack[16];
@@ -2400,7 +2527,9 @@ static ErlNifFunc nif_funcs[] = {
     {"load_kernel", 3, nif_load_kernel, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"invoke_kernel", 5, nif_invoke_kernel, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"invoke_parallel_range", 7, nif_invoke_parallel_range, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"gpu_init_runtime", 1, nif_gpu_init_runtime, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"gpu_device_count", 1, nif_gpu_device_count, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"gpu_init_runtime", 2, nif_gpu_init_runtime, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"gpu_ctx_info", 1, nif_gpu_ctx_info, 0},
     {"gpu_from_binary", 2, nif_gpu_from_binary, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"gpu_to_binary", 2, nif_gpu_to_binary, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"gpu_buf_size", 1, nif_gpu_buf_size, 0},
