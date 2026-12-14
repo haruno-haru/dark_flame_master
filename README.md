@@ -10,8 +10,8 @@ An AOT Mojo 1.2 compiler and `Nx.Defn.Compiler` for Elixir.
 Nx.defn -> SSA IR + Fusion -> Mojo Source -> AOT Shared Lib -> C NIF
 ```
 
-- **Graph Fusion & Dynamic Dimensions**: Lowers `Nx.defn` graphs into SSA IR, elides view copies, fuses elementwise chains, MatMul epilogues, `RMSNorm`, `Softmax`, and `FlashAttention`, and supports symbolic dynamic dimensions via `DarkFlameMaster.compile/3` and `DarkFlameMaster.jit/2`.
-- **Native Mojo Codegen & Inline Custom Kernels**: Generates multi-core CPU SIMD and multi-GPU (`device_id`, Apple Silicon Metal, NVIDIA CUDA, AMD ROCm) Mojo code across standard dtypes plus FP8 (`:f8_e4m3fn`, `:f8`), complex (`:c64`, `:c128`), native FFT, and single-kernel `eigh`/`svd`, and lets you drop raw `~MOJO` kernels directly into `Nx.defn` via `mojo_kernel/2` with Elixir `file:line` compiler error mapping.
+- **Graph Fusion & Dynamic Dimensions**: Lowers `Nx.defn` graphs into SSA IR, elides view copies, fuses multi-output elementwise chains, MatMul epilogues, `RMSNorm`, masked `Softmax`, 3D/4D/5D GQA `FlashAttention` + Split-K `FlashDecoding`, and W4A16/W8A16 quantized MatMul, with symbolic dynamic dimensions via `DarkFlameMaster.compile/3` and `DarkFlameMaster.jit/2`.
+- **Native Mojo Codegen & Inline Custom Kernels**: Generates multi-core CPU SIMD and multi-GPU (`device_id`, Apple Silicon Metal, NVIDIA CUDA, AMD ROCm) Mojo code across `f32`/`f16`/`bf16`/integers, FP8 (`:f8_e4m3fn`, `:f8`), complex (`:c64`, `:c128`), GPU Conv/Transpose, native FFT, and single-kernel `eigh`/`svd`, plus inline `~MOJO` kernels inside `Nx.defn` via `mojo_kernel/2` with Elixir `file:line` compiler error mapping.
 - **AOT Cache & Always-Portable Runtime**: Builds self-contained, relative-rpath shared libraries (`@loader_path` / `$ORIGIN` plus bundled Mojo runtime libraries) via `mojo build --emit shared-lib`, supports precompilation into `priv/dfm_kernels` via `mix dfm.compile`, and runs through a minimal C NIF with device-resident `DarkFlameMaster.Backend` tensors.
 
 ## Usage
@@ -35,6 +35,17 @@ y_cpu = Nx.Defn.jit_apply(&MyKernels.gelu/1, [x], compiler: DarkFlameMaster, tar
 
 # GPU (Apple Silicon Metal / NVIDIA CUDA / AMD ROCm; pass device_id: 1 for multi-GPU)
 y_gpu = Nx.Defn.jit_apply(&MyKernels.gelu/1, [x], compiler: DarkFlameMaster, target: :gpu)
+```
+
+### Group-Wise Quantization (W4A16 / W8A16)
+
+Pack linear weights into MLX-compatible 4-bit or 8-bit `DarkFlameMaster.QuantizedWeight` (`Nx.Container`) structs and execute fused register-dequantized GEMV (decode) or chunked hardware MatMul (prefill) directly inside `Nx.defn`:
+
+```elixir
+alias DarkFlameMaster.Quantization
+
+qw = Quantization.quantize(w_f16, bits: 4, group_size: 64, mode: :affine)
+y = Nx.Defn.jit_apply(&Quantization.matmul/2, [x_f16, qw], compiler: DarkFlameMaster, target: :gpu)
 ```
 
 ### Inspect Generated Mojo 1.2 Source
@@ -184,6 +195,12 @@ uv pip install --python ~/.local/share/mojo-venv/bin/python --prerelease=allow \
 ```
 
 To point at another installation instead of auto-discovery (`PATH`, `~/.local/bin/mojo`, `~/.local/share/mojo-venv/bin/mojo`), set `DFM_MOJO_PATH` or `config :dark_flame_master, mojo_path: "/path/to/mojo"`.
+
+## Platform Support & Known Limitations
+
+- **Tested**: macOS (`aarch64` CPU and Metal GPU), Linux (`x86_64` and `aarch64` CPU).
+- **Experimental**: NVIDIA CUDA, AMD ROCm, and multi-GPU (`device_id >= 1`) are cross-compiled and not yet runtime-tested on physical hardware.
+- **Unsupported**: `Nx.from_pointer/5`, `Nx.to_pointer/2`, `Nx.runtime_call/3`, `Nx.Defn.Kernel.print_value/2`, sub-byte integer dtypes (`:u2`, `:u4`, `:s2`, `:s4`), and `f64`/`c128` on Metal GPUs (supported on CPU).
 
 ## Running Tests & Benchmarks
 
