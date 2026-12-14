@@ -28,8 +28,25 @@ defmodule DarkFlameMaster.Codegen.CPU do
         emit_multistage_body(graph, v14?)
       end
 
+    uses_cast_helpers? =
+      String.contains?(body_code, "_dfm_cpu_cast_pair_to_f32[") or
+        String.contains?(body_code, "_dfm_cpu_cast_from_f32[") or
+        String.contains?(body_code, "_dfm_cpu_cast_to_f32_serial[") or
+        String.contains?(body_code, "_dfm_cpu_cast_from_f32_serial[")
+
+    cast_helpers = if uses_cast_helpers?, do: emit_cpu_f16_cast_helpers(), else: ""
+    all_cpu_code = cast_helpers <> "\n" <> body_code
+
+    needs_cpu_ctx? = needs_cpu_ctx?(graph)
     uses_coord? = uses_fused_matmul? or String.contains?(body_code, "Coord(")
     uses_idx? = String.contains?(body_code, "Idx[")
+    uses_parallelize? = String.contains?(all_cpu_code, "parallelize(")
+
+    uses_compilation_target? =
+      (needs_cpu_ctx? and v14?) or String.contains?(body_code, "CompilationTarget.")
+
+    needs_vectorize? = needs_vectorize? or String.contains?(all_cpu_code, "vectorize[")
+    needs_simd_width? = needs_vectorize? or String.contains?(all_cpu_code, "simd_width_of[")
 
     layout_import =
       cond do
@@ -53,17 +70,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
         _ -> []
       end)
 
-    needs_cpu_ctx? = needs_cpu_ctx?(graph)
+    uses_alloc? = String.contains?(body_code, "alloc(Layout[Float32]")
 
     imports =
       Ops.merge_mojo_imports(
         [
           "from std.ffi import c_int",
           if(needs_cpu_ctx?, do: "from max.gpu.host import DeviceContext"),
-          if(needs_cpu_ctx? and v14?, do: "from std.sys import CompilationTarget"),
+          if(uses_alloc?, do: "from std.memory import alloc, Layout"),
+          if(uses_compilation_target?, do: "from std.sys import CompilationTarget"),
           if(needs_cpu_ctx? and v14?, do: "from std.sys.info import _current_target"),
-          if(needs_vectorize?, do: "from std.sys.info import simd_width_of"),
+          if(needs_simd_width?, do: "from std.sys.info import simd_width_of"),
           if(needs_vectorize?, do: "from std.algorithm import vectorize"),
+          if(uses_parallelize?, do: "from max.algorithm import parallelize"),
           layout_import,
           if(uses_matmul?, do: "from linalg.matmul import matmul"),
           if(uses_bmm?, do: "from linalg.bmm import batched_matmul"),
@@ -90,7 +109,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     fft_helpers = if uses_fft?(graph), do: emit_cpu_fft_helpers(), else: ""
     linalg_helpers = emit_cpu_linalg_helpers(graph)
 
-    [imports, cpu_ctx_alias, helper_defs, fft_helpers, linalg_helpers, body_code]
+    [imports, cpu_ctx_alias, helper_defs, cast_helpers, fft_helpers, linalg_helpers, body_code]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
   end
@@ -111,18 +130,32 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   @doc """
   Returns true when the compiled CPU module requires a persistent `DeviceContext(api="cpu")`
-  handle (used by `linalg.matmul` and `linalg.bmm.batched_matmul`).
+  handle (used by `linalg.matmul`, `linalg.bmm.batched_matmul`, and `max.algorithm.parallelize`).
   """
   @spec needs_cpu_ctx?(Graph.t()) :: boolean()
   def needs_cpu_ctx?(%Graph{} = graph) do
-    uses_linalg_matmul?(graph) or uses_linalg_bmm?(graph)
+    uses_linalg_matmul?(graph) or uses_linalg_bmm?(graph) or uses_fused_cpu_parallel?(graph)
+  end
+
+  defp uses_fused_cpu_parallel?(graph) do
+    Enum.any?(Graph.all_stages(graph), fn
+      {:rms_norm, _} -> true
+      {:softmax, _} -> true
+      _ -> false
+    end)
   end
 
   defp uses_linalg_matmul?(graph) do
     Enum.any?(Graph.all_stages(graph), fn
-      {:dot, st} -> simple_float_gemm?(st)
-      {:dot_fused, _} -> true
-      _ -> false
+      {:dot, st} ->
+        simple_float_gemm?(st) or
+          (batched_float_gemm?(st) and st.type in [{:f, 16}, {:bf, 16}])
+
+      {:dot_fused, _} ->
+        true
+
+      _ ->
+        false
     end)
   end
 
@@ -901,6 +934,14 @@ defmodule DarkFlameMaster.Codegen.CPU do
     emit_linalg_gemm_2d_fused(st, all_nodes, v14?)
   end
 
+  defp emit_stage({:rms_norm, st}, _all_nodes, _buf_map, _v14?) do
+    emit_cpu_rms_norm(st)
+  end
+
+  defp emit_stage({:softmax, st}, _all_nodes, _buf_map, _v14?) do
+    emit_cpu_softmax(st)
+  end
+
   defp emit_stage({:transpose, st}, _all_nodes, _buf_map, _v14?) do
     emit_transpose(st)
   end
@@ -1065,7 +1106,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
     red_strides = Types.row_major_strides(List.to_tuple(red_dims))
     red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
 
-    acc_type = Types.compute_type(st.type)
+    acc_type =
+      if st.op in [:sum, :product] and st.type in [{:f, 16}, {:bf, 16}],
+        do: {:f, 32},
+        else: Types.compute_type(st.type)
+
     in_ct = Types.compute_type(st.input_type)
 
     cast_elem = fn expr ->
@@ -1129,7 +1174,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       first_val = cast_elem.("b_#{st.input}[unsafe_offset=_base]")
       next_val = cast_elem.("b_#{st.input}[unsafe_offset=#{elem_idx_expr}]")
       update = reduce_update(st.op, "_acc", next_val, acc_type)
-      out_val = Types.from_compute("_acc", st.type)
+      out_val = Types.cast_expr("_acc", acc_type, st.type)
 
       """
       #{header}
@@ -2026,6 +2071,322 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
+  ## Fused Multi-Core SIMD CPU RMSNorm & Softmax
+
+  defp cpu_f32_load_vec(ptr, off, w_expr, {:f, 32}),
+    do: "#{ptr}.unsafe_load[width=#{w_expr}](#{off})"
+
+  defp cpu_f32_load_vec(ptr, off, w_expr, _type),
+    do: "#{ptr}.unsafe_load[width=#{w_expr}](#{off}).cast[DType.float32]()"
+
+  defp cpu_f32_load_scalar(ptr, off, {:f, 32}),
+    do: "#{ptr}[unsafe_offset=#{off}]"
+
+  defp cpu_f32_load_scalar(ptr, off, _type),
+    do: "#{ptr}[unsafe_offset=#{off}].cast[DType.float32]()"
+
+  defp cpu_f32_to_out(expr, {:f, 32}), do: expr
+  defp cpu_f32_to_out(expr, type), do: "(#{expr}).cast[#{Types.mojo_dtype(type)}]()"
+
+  defp emit_cpu_rms_norm(st) do
+    rows_e = SymDim.to_mojo_int(st.rows)
+    cols_e = SymDim.to_mojo_int(st.cols)
+    denom_lit = Types.format_literal(st.denom, {:f, 32})
+    eps_lit = Types.format_literal(st.eps, {:f, 32})
+    t = st.type
+
+    scale_vec =
+      if st.gamma do
+        cpu_f32_to_out(
+          "_v * _inv * #{cpu_f32_load_vec("b_#{st.gamma}", "_c", "_W_#{st.id}", t)}",
+          t
+        )
+      else
+        cpu_f32_to_out("_v * _inv", t)
+      end
+
+    scale_scalar =
+      if st.gamma do
+        cpu_f32_to_out("_v * _inv * #{cpu_f32_load_scalar("b_#{st.gamma}", "_c", t)}", t)
+      else
+        cpu_f32_to_out("_v * _inv", t)
+      end
+
+    row_body =
+      """
+              var _base = _r * _cols_#{st.id}
+              var _sq_v = SIMD[DType.float32, _W_#{st.id}](0.0)
+              var _c = 0
+              while _c + _W_#{st.id} <= _cols_#{st.id}:
+                  var _v = #{cpu_f32_load_vec("b_#{st.input}", "_base + _c", "_W_#{st.id}", t)}
+                  _sq_v += _v * _v
+                  _c += _W_#{st.id}
+              var _sq = _sq_v.reduce_add()
+              while _c < _cols_#{st.id}:
+                  var _v = #{cpu_f32_load_scalar("b_#{st.input}", "_base + _c", t)}
+                  _sq += _v * _v
+                  _c += 1
+              var _inv = rsqrt(_sq / #{denom_lit} + #{eps_lit})
+              _c = 0
+              while _c + _W_#{st.id} <= _cols_#{st.id}:
+                  var _v = #{cpu_f32_load_vec("b_#{st.input}", "_base + _c", "_W_#{st.id}", t)}
+                  b_#{st.out_node}.unsafe_store[width=_W_#{st.id}](_base + _c, #{scale_vec})
+                  _c += _W_#{st.id}
+              while _c < _cols_#{st.id}:
+                  var _v = #{cpu_f32_load_scalar("b_#{st.input}", "_base + _c", t)}
+                  b_#{st.out_node}[unsafe_offset=_base + _c] = #{scale_scalar}
+                  _c += 1
+      """
+      |> String.trim_trailing()
+
+    """
+        # stage #{st.id}: fused CPU RMSNorm
+        var _rows_#{st.id} = #{rows_e}
+        var _cols_#{st.id} = #{cols_e}
+        if _rows_#{st.id} > 0 and _cols_#{st.id} > 0:
+            comptime _W_#{st.id} = simd_width_of[DType.float32]() * 2
+            def _rms_range_#{st.id}(_rs: Int, _re: Int) {imm}:
+                for _r in range(_rs, _re):
+    #{indent_cpu_lines(row_body, "        ")}
+            if _rows_#{st.id} >= 32:
+                var _chunks_#{st.id} = min(16, max(1, _rows_#{st.id} // 8))
+                var _csize_#{st.id} = (_rows_#{st.id} + _chunks_#{st.id} - 1) // _chunks_#{st.id}
+                def _rms_w_#{st.id}(_t: Int) {imm}:
+                    var _rs = _t * _csize_#{st.id}
+                    var _re = min(_rows_#{st.id}, _rs + _csize_#{st.id})
+                    if _rs < _re:
+                        _rms_range_#{st.id}(_rs, _re)
+                parallelize(_rms_w_#{st.id}, _chunks_#{st.id})
+            else:
+                _rms_range_#{st.id}(0, _rows_#{st.id})
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_softmax(st) do
+    rows_e = SymDim.to_mojo_int(st.rows)
+    cols_e = SymDim.to_mojo_int(st.cols)
+    t = st.type
+    fill_num = if st.mask_fill == :neg_infinity, do: -3.4028234e38, else: st.mask_fill
+
+    mask_base_line =
+      if st.mask do
+        if st.mask_shape == st.out_shape do
+          "        var _mbase = _base"
+        else
+          seq_rows = elem(st.out_shape, tuple_size(st.out_shape) - 2)
+          "        var _mbase = (_r % #{SymDim.to_mojo_int(seq_rows)}) * _cols_#{st.id}"
+        end
+      else
+        nil
+      end
+
+    load_vec = fn off_expr ->
+      loaded = cpu_f32_load_vec("b_#{st.input}", "_base + #{off_expr}", "_W_#{st.id}", t)
+
+      raw =
+        if st.scale do
+          "(#{loaded} * #{Types.format_literal(st.scale, {:f, 32})})"
+        else
+          loaded
+        end
+
+      if st.mask do
+        fill = Types.format_simd_literal(fill_num, {:f, 32}, "_W_#{st.id}")
+
+        "b_#{st.mask}.unsafe_load[width=_W_#{st.id}](_mbase + #{off_expr}).ne(UInt8(0)).select(#{raw}, #{fill})"
+      else
+        raw
+      end
+    end
+
+    load_scalar = fn off_expr ->
+      loaded = cpu_f32_load_scalar("b_#{st.input}", "_base + #{off_expr}", t)
+
+      raw =
+        if st.scale do
+          "(#{loaded} * #{Types.format_literal(st.scale, {:f, 32})})"
+        else
+          loaded
+        end
+
+      if st.mask do
+        fill = Types.format_literal(fill_num, {:f, 32})
+        "(#{raw} if b_#{st.mask}[unsafe_offset=_mbase + #{off_expr}] != UInt8(0) else #{fill})"
+      else
+        raw
+      end
+    end
+
+    row_lines =
+      [
+        "        var _base = _r * _cols_#{st.id}",
+        mask_base_line,
+        "        var _mx_v = SIMD[DType.float32, _W_#{st.id}](-3.4028234e38)",
+        "        var _c = 0",
+        "        while _c + _W_#{st.id} <= _cols_#{st.id}:",
+        "            _mx_v = max(_mx_v, #{load_vec.("_c")})",
+        "            _c += _W_#{st.id}",
+        "        var _mx = _mx_v.reduce_max()",
+        "        while _c < _cols_#{st.id}:",
+        "            _mx = max(_mx, #{load_scalar.("_c")})",
+        "            _c += 1",
+        "        var _s_v = SIMD[DType.float32, _W_#{st.id}](0.0)",
+        "        _c = 0",
+        "        while _c + _W_#{st.id} <= _cols_#{st.id}:",
+        "            var _e = exp2((#{load_vec.("_c")} - _mx) * _LOG2E_#{st.id})",
+        "            _s_v += _e",
+        "            b_#{st.out_node}.unsafe_store[width=_W_#{st.id}](_base + _c, #{cpu_f32_to_out("_e", t)})",
+        "            _c += _W_#{st.id}",
+        "        var _s = _s_v.reduce_add()",
+        "        while _c < _cols_#{st.id}:",
+        "            var _e = exp2((#{load_scalar.("_c")} - _mx) * _LOG2E_#{st.id})",
+        "            _s += _e",
+        "            b_#{st.out_node}[unsafe_offset=_base + _c] = #{cpu_f32_to_out("_e", t)}",
+        "            _c += 1",
+        "        var _inv = Float32(1.0) / _s",
+        "        _c = 0",
+        "        while _c + _W_#{st.id} <= _cols_#{st.id}:",
+        "            var _e = #{cpu_f32_load_vec("b_#{st.out_node}", "_base + _c", "_W_#{st.id}", t)}",
+        "            b_#{st.out_node}.unsafe_store[width=_W_#{st.id}](_base + _c, #{cpu_f32_to_out("_e * _inv", t)})",
+        "            _c += _W_#{st.id}",
+        "        while _c < _cols_#{st.id}:",
+        "            var _e = #{cpu_f32_load_scalar("b_#{st.out_node}", "_base + _c", t)}",
+        "            b_#{st.out_node}[unsafe_offset=_base + _c] = #{cpu_f32_to_out("_e * _inv", t)}",
+        "            _c += 1"
+      ]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.join("\n")
+
+    """
+        # stage #{st.id}: fused CPU Softmax
+        var _rows_#{st.id} = #{rows_e}
+        var _cols_#{st.id} = #{cols_e}
+        if _rows_#{st.id} > 0 and _cols_#{st.id} > 0:
+            comptime _W_#{st.id} = simd_width_of[DType.float32]() * 2
+            comptime _LOG2E_#{st.id} = Float32(1.4426950408889634)
+            def _sm_range_#{st.id}(_rs: Int, _re: Int) {imm}:
+                for _r in range(_rs, _re):
+    #{indent_cpu_lines(row_lines, "        ")}
+            if _rows_#{st.id} >= 32:
+                var _chunks_#{st.id} = min(16, max(1, _rows_#{st.id} // 8))
+                var _csize_#{st.id} = (_rows_#{st.id} + _chunks_#{st.id} - 1) // _chunks_#{st.id}
+                def _sm_w_#{st.id}(_t: Int) {imm}:
+                    var _rs = _t * _csize_#{st.id}
+                    var _re = min(_rows_#{st.id}, _rs + _csize_#{st.id})
+                    if _rs < _re:
+                        _sm_range_#{st.id}(_rs, _re)
+                parallelize(_sm_w_#{st.id}, _chunks_#{st.id})
+            else:
+                _sm_range_#{st.id}(0, _rows_#{st.id})
+    """
+    |> String.trim_trailing()
+  end
+
+  defp indent_cpu_lines(block, prefix) do
+    block
+    |> String.split("\n")
+    |> Enum.map_join("\n", fn
+      "" -> ""
+      line -> prefix <> line
+    end)
+  end
+
+  defp emit_cpu_f16_cast_helpers do
+    """
+    def _dfm_cpu_cast_pair_to_f32[dt: DType](
+        src_a: Pointer[Scalar[dt], MutAnyOrigin],
+        dst_a: Pointer[Float32, MutAnyOrigin],
+        na: Int,
+        src_b: Pointer[Scalar[dt], MutAnyOrigin],
+        dst_b: Pointer[Float32, MutAnyOrigin],
+        nb: Int,
+    ):
+        comptime W = simd_width_of[DType.float32]() * 2
+        var total = na + nb
+        var chunks = min(16, max(1, total // 8192))
+        var csz = ((total + chunks - 1) // chunks + W - 1) // W * W
+        def worker(t: Int) {imm}:
+            var s = t * csz
+            var e = min(total, s + csz)
+            if s < na:
+                var ae = min(na, e)
+                var i = s
+                while i + W <= ae:
+                    dst_a.unsafe_store[width=W](i, src_a.unsafe_load[width=W](i).cast[DType.float32]())
+                    i += W
+                while i < ae:
+                    dst_a[unsafe_offset=i] = src_a[unsafe_offset=i].cast[DType.float32]()
+                    i += 1
+            if e > na:
+                var bs = max(0, s - na)
+                var be = e - na
+                var i = bs
+                while i + W <= be:
+                    dst_b.unsafe_store[width=W](i, src_b.unsafe_load[width=W](i).cast[DType.float32]())
+                    i += W
+                while i < be:
+                    dst_b[unsafe_offset=i] = src_b[unsafe_offset=i].cast[DType.float32]()
+                    i += 1
+        if chunks > 1:
+            parallelize(worker, chunks)
+        else:
+            worker(0)
+
+    def _dfm_cpu_cast_from_f32[dt: DType](
+        src: Pointer[Float32, MutAnyOrigin],
+        dst: Pointer[Scalar[dt], MutAnyOrigin],
+        n: Int,
+    ):
+        comptime W = simd_width_of[DType.float32]() * 2
+        var chunks = min(16, max(1, n // 8192))
+        var csz = ((n + chunks - 1) // chunks + W - 1) // W * W
+        def worker(t: Int) {imm}:
+            var s = t * csz
+            var e = min(n, s + csz)
+            var i = s
+            while i + W <= e:
+                dst.unsafe_store[width=W](i, src.unsafe_load[width=W](i).cast[dt]())
+                i += W
+            while i < e:
+                dst[unsafe_offset=i] = src[unsafe_offset=i].cast[dt]()
+                i += 1
+        if chunks > 1:
+            parallelize(worker, chunks)
+        else:
+            worker(0)
+
+    def _dfm_cpu_cast_to_f32_serial[dt: DType](
+        src: Pointer[Scalar[dt], MutAnyOrigin],
+        dst: Pointer[Float32, MutAnyOrigin],
+        n: Int,
+    ):
+        comptime W = simd_width_of[DType.float32]() * 2
+        var i = 0
+        while i + W <= n:
+            dst.unsafe_store[width=W](i, src.unsafe_load[width=W](i).cast[DType.float32]())
+            i += W
+        while i < n:
+            dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]()
+            i += 1
+
+    def _dfm_cpu_cast_from_f32_serial[dt: DType](
+        src: Pointer[Float32, MutAnyOrigin],
+        dst: Pointer[Scalar[dt], MutAnyOrigin],
+        n: Int,
+    ):
+        comptime W = simd_width_of[DType.float32]() * 2
+        var i = 0
+        while i + W <= n:
+            dst.unsafe_store[width=W](i, src.unsafe_load[width=W](i).cast[dt]())
+            i += W
+        while i < n:
+            dst[unsafe_offset=i] = src[unsafe_offset=i].cast[dt]()
+            i += 1
+    """
+    |> String.trim_trailing()
+  end
+
   ## Dot / MatMul
 
   defp simple_gemm?(st) do
@@ -2035,7 +2396,14 @@ defmodule DarkFlameMaster.Codegen.CPU do
       not Types.fp8_type?(st.type) and not Types.complex_type?(st.type)
   end
 
-  defp simple_float_gemm?(st), do: simple_gemm?(st) and st.type in [{:f, 32}, {:f, 64}]
+  defp simple_transpose_b?(st), do: st.c2 == [1]
+
+  defp simple_float_gemm?(st) do
+    tuple_size(st.lhs_shape) == 2 and tuple_size(st.rhs_shape) == 2 and
+      st.c1 == [1] and st.b1 == [] and st.c2 in [[0], [1]] and st.b2 == [] and
+      st.lhs_type == st.type and st.rhs_type == st.type and
+      st.type in [{:f, 32}, {:f, 64}, {:f, 16}, {:bf, 16}]
+  end
 
   defp batched_gemm?(st) do
     r1 = tuple_size(st.lhs_shape)
@@ -2050,7 +2418,20 @@ defmodule DarkFlameMaster.Codegen.CPU do
       not Types.fp8_type?(st.type) and not Types.complex_type?(st.type)
   end
 
-  defp batched_float_gemm?(st), do: batched_gemm?(st) and st.type in [{:f, 32}, {:f, 64}]
+  defp batched_transpose_b?(st), do: st.c2 == [tuple_size(st.rhs_shape) - 1]
+
+  defp batched_float_gemm?(st) do
+    r1 = tuple_size(st.lhs_shape)
+    r2 = tuple_size(st.rhs_shape)
+    nb = length(st.b1)
+
+    r1 >= 3 and r1 == r2 and nb == r1 - 2 and
+      st.b1 == Enum.to_list(0..(nb - 1)//1) and
+      st.b2 == st.b1 and
+      st.c1 == [r1 - 1] and st.c2 in [[r2 - 2], [r2 - 1]] and
+      st.lhs_type == st.type and st.rhs_type == st.type and
+      st.type in [{:f, 32}, {:f, 64}, {:f, 16}, {:bf, 16}]
+  end
 
   defp guard_cpu_block(block, exprs) do
     needed =
@@ -2074,19 +2455,126 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
+  defp cpu_matmul_call(v14?, transpose_b?, tc, ta, tb, ep_fn \\ nil) do
+    cond do
+      v14? and transpose_b? and ep_fn ->
+        "matmul[transpose_b=True](#{tc}, #{ta}, #{tb}, #{ep_fn}, _cpu_ctx[])"
+
+      v14? and ep_fn ->
+        "matmul(#{tc}, #{ta}, #{tb}, #{ep_fn}, _cpu_ctx[])"
+
+      v14? and transpose_b? ->
+        "matmul[transpose_b=True](#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
+
+      v14? ->
+        "matmul(#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
+
+      transpose_b? and ep_fn ->
+        "matmul[transpose_b=True, target=\"cpu\", elementwise_compute_lambda_fn=#{ep_fn}](#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
+
+      ep_fn ->
+        "matmul[target=\"cpu\", elementwise_compute_lambda_fn=#{ep_fn}](#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
+
+      transpose_b? ->
+        "matmul[transpose_b=True, target=\"cpu\"](#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
+
+      true ->
+        "matmul[target=\"cpu\"](#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
+    end
+  end
+
+  defp static_apple_amx_choice(dims) do
+    if Enum.all?(dims, &is_integer/1) do
+      macs = Enum.reduce(dims, 1, &(&1 * &2))
+      if macs >= 262_144, do: :amx_only, else: :direct_only
+    else
+      :runtime_dispatch
+    end
+  end
+
   defp emit_linalg_gemm_2d(st, v14?) do
     {m, k} = st.lhs_shape
-    {_k, n} = st.rhs_shape
+    transpose_b? = simple_transpose_b?(st)
+    n = if transpose_b?, do: elem(st.rhs_shape, 0), else: elem(st.rhs_shape, 1)
+    b_dims = if transpose_b?, do: [n, k], else: [k, n]
 
-    block =
+    direct_call =
+      cpu_matmul_call(v14?, transpose_b?, "_tc_#{st.id}", "_ta_#{st.id}", "_tb_#{st.id}")
+
+    direct_body = fn ind ->
       """
-          var _ta_#{st.id} = TileTensor(b_#{st.lhs}, #{SymDim.to_mojo_row_major([m, k])})
-          var _tb_#{st.id} = TileTensor(b_#{st.rhs}, #{SymDim.to_mojo_row_major([k, n])})
-          var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-          #{if v14?, do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])", else: "matmul[target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])"}
+      #{ind}var _ta_#{st.id} = TileTensor(b_#{st.lhs}, #{SymDim.to_mojo_row_major([m, k])})
+      #{ind}var _tb_#{st.id} = TileTensor(b_#{st.rhs}, #{SymDim.to_mojo_row_major(b_dims)})
+      #{ind}var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+      #{ind}#{direct_call}
       """
       |> String.trim_trailing()
-      |> guard_cpu_block([m, k, n])
+    end
+
+    block =
+      if st.type in [{:f, 16}, {:bf, 16}] do
+        dt = Types.mojo_dtype(st.type)
+        m_e = SymDim.to_mojo_int(m)
+        n_e = SymDim.to_mojo_int(n)
+        k_e = SymDim.to_mojo_int(k)
+        mk_e = SymDim.to_mojo_int(SymDim.mul(m, k))
+        kn_e = SymDim.to_mojo_int(SymDim.mul(k, n))
+        mn_e = SymDim.to_mojo_int(SymDim.mul(m, n))
+
+        f32_call =
+          cpu_matmul_call(v14?, transpose_b?, "_tcf_#{st.id}", "_taf_#{st.id}", "_tbf_#{st.id}")
+
+        amx_body = fn ind ->
+          """
+          #{ind}var _af_#{st.id} = alloc(Layout[Float32](count=#{mk_e})).unsafe_leak()
+          #{ind}var _bf_#{st.id} = alloc(Layout[Float32](count=#{kn_e})).unsafe_leak()
+          #{ind}var _cf_#{st.id} = alloc(Layout[Float32](count=#{mn_e})).unsafe_leak()
+          #{ind}var _ap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_af_#{st.id}))
+          #{ind}var _bp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_bf_#{st.id}))
+          #{ind}var _cp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cf_#{st.id}))
+          #{ind}_dfm_cpu_cast_pair_to_f32[#{dt}](b_#{st.lhs}, _ap_#{st.id}, #{mk_e}, b_#{st.rhs}, _bp_#{st.id}, #{kn_e})
+          #{ind}var _taf_#{st.id} = TileTensor(_ap_#{st.id}, #{SymDim.to_mojo_row_major([m, k])})
+          #{ind}var _tbf_#{st.id} = TileTensor(_bp_#{st.id}, #{SymDim.to_mojo_row_major(b_dims)})
+          #{ind}var _tcf_#{st.id} = TileTensor(_cp_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
+          #{ind}#{f32_call}
+          #{ind}_dfm_cpu_cast_from_f32[#{dt}](_cp_#{st.id}, b_#{st.out_node}, #{mn_e})
+          #{ind}_af_#{st.id}.unsafe_free()
+          #{ind}_bf_#{st.id}.unsafe_free()
+          #{ind}_cf_#{st.id}.unsafe_free()
+          """
+          |> String.trim_trailing()
+        end
+
+        case static_apple_amx_choice([m, n, k]) do
+          :direct_only ->
+            direct_body.("    ")
+
+          :amx_only ->
+            """
+                comptime if CompilationTarget.is_macos() and CompilationTarget.is_apple_silicon():
+            #{amx_body.("        ")}
+                else:
+            #{direct_body.("        ")}
+            """
+            |> String.trim_trailing()
+
+          :runtime_dispatch ->
+            """
+                comptime if CompilationTarget.is_macos() and CompilationTarget.is_apple_silicon():
+                    if (#{m_e}) * (#{n_e}) * (#{k_e}) >= 262144:
+            #{amx_body.("            ")}
+                    else:
+            #{direct_body.("            ")}
+                else:
+            #{direct_body.("        ")}
+            """
+            |> String.trim_trailing()
+        end
+        |> guard_cpu_block([m, k, n])
+      else
+        direct_body.("    ")
+        |> guard_cpu_block([m, k, n])
+      end
 
     "    # stage #{st.id}: MAX linalg.matmul CPU\n" <> block
   end
@@ -2094,22 +2582,106 @@ defmodule DarkFlameMaster.Codegen.CPU do
   defp emit_linalg_gemm_2d_fused(st, all_nodes, v14?) do
     dot = st.dot
     {m, k} = dot.lhs_shape
-    {_k, n} = dot.rhs_shape
+    transpose_b? = simple_transpose_b?(dot)
+    n = if transpose_b?, do: elem(dot.rhs_shape, 0), else: elem(dot.rhs_shape, 1)
+    b_dims = if transpose_b?, do: [n, k], else: [k, n]
 
     ptr_fn = fn id -> "b_#{id}" end
     {_captured_ids, ep_fn_code} = Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "    ", v14?)
 
+    direct_call =
+      cpu_matmul_call(
+        v14?,
+        transpose_b?,
+        "_tc_#{st.id}",
+        "_ta_#{st.id}",
+        "_tb_#{st.id}",
+        "_ep_#{st.id}"
+      )
+
+    direct_body = fn ind ->
+      """
+      #{ind}var _ta_#{st.id} = TileTensor(b_#{dot.lhs}, #{SymDim.to_mojo_row_major([m, k])})
+      #{ind}var _tb_#{st.id} = TileTensor(b_#{dot.rhs}, #{SymDim.to_mojo_row_major(b_dims)})
+      #{ind}var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+      #{ind}#{direct_call}
+      """
+      |> String.trim_trailing()
+    end
+
     header = "    # stage #{st.id}: MAX linalg.matmul + fused epilogue CPU"
 
     call_block =
-      """
-          var _ta_#{st.id} = TileTensor(b_#{dot.lhs}, #{SymDim.to_mojo_row_major([m, k])})
-          var _tb_#{st.id} = TileTensor(b_#{dot.rhs}, #{SymDim.to_mojo_row_major([k, n])})
-          var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-          #{if v14?, do: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _ep_#{st.id}, _cpu_ctx[])", else: "matmul[target=\"cpu\", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _cpu_ctx[])"}
-      """
-      |> String.trim_trailing()
-      |> guard_cpu_block([m, k, n])
+      if dot.type in [{:f, 16}, {:bf, 16}] do
+        dt = Types.mojo_dtype(dot.type)
+        m_e = SymDim.to_mojo_int(m)
+        n_e = SymDim.to_mojo_int(n)
+        k_e = SymDim.to_mojo_int(k)
+        mk_e = SymDim.to_mojo_int(SymDim.mul(m, k))
+        kn_e = SymDim.to_mojo_int(SymDim.mul(k, n))
+        mn_e = SymDim.to_mojo_int(SymDim.mul(m, n))
+
+        f32_call =
+          cpu_matmul_call(
+            v14?,
+            transpose_b?,
+            "_tcf_#{st.id}",
+            "_taf_#{st.id}",
+            "_tbf_#{st.id}",
+            "_ep_#{st.id}"
+          )
+
+        amx_body = fn ind ->
+          """
+          #{ind}var _af_#{st.id} = alloc(Layout[Float32](count=#{mk_e})).unsafe_leak()
+          #{ind}var _bf_#{st.id} = alloc(Layout[Float32](count=#{kn_e})).unsafe_leak()
+          #{ind}var _cf_#{st.id} = alloc(Layout[Float32](count=#{mn_e})).unsafe_leak()
+          #{ind}var _ap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_af_#{st.id}))
+          #{ind}var _bp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_bf_#{st.id}))
+          #{ind}var _cp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cf_#{st.id}))
+          #{ind}_dfm_cpu_cast_pair_to_f32[#{dt}](b_#{dot.lhs}, _ap_#{st.id}, #{mk_e}, b_#{dot.rhs}, _bp_#{st.id}, #{kn_e})
+          #{ind}var _taf_#{st.id} = TileTensor(_ap_#{st.id}, #{SymDim.to_mojo_row_major([m, k])})
+          #{ind}var _tbf_#{st.id} = TileTensor(_bp_#{st.id}, #{SymDim.to_mojo_row_major(b_dims)})
+          #{ind}var _tcf_#{st.id} = TileTensor(_cp_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
+          #{ind}#{f32_call}
+          #{ind}_dfm_cpu_cast_from_f32[#{dt}](_cp_#{st.id}, b_#{st.out_node}, #{mn_e})
+          #{ind}_af_#{st.id}.unsafe_free()
+          #{ind}_bf_#{st.id}.unsafe_free()
+          #{ind}_cf_#{st.id}.unsafe_free()
+          """
+          |> String.trim_trailing()
+        end
+
+        case static_apple_amx_choice([m, n, k]) do
+          :direct_only ->
+            direct_body.("    ")
+
+          :amx_only ->
+            """
+                comptime if CompilationTarget.is_macos() and CompilationTarget.is_apple_silicon():
+            #{amx_body.("        ")}
+                else:
+            #{direct_body.("        ")}
+            """
+            |> String.trim_trailing()
+
+          :runtime_dispatch ->
+            """
+                comptime if CompilationTarget.is_macos() and CompilationTarget.is_apple_silicon():
+                    if (#{m_e}) * (#{n_e}) * (#{k_e}) >= 262144:
+            #{amx_body.("            ")}
+                    else:
+            #{direct_body.("            ")}
+                else:
+            #{direct_body.("        ")}
+            """
+            |> String.trim_trailing()
+        end
+        |> guard_cpu_block([m, k, n])
+      else
+        direct_body.("    ")
+        |> guard_cpu_block([m, k, n])
+      end
 
     Enum.join([header, ep_fn_code, call_block], "\n")
   end
@@ -2118,20 +2690,183 @@ defmodule DarkFlameMaster.Codegen.CPU do
     dims1 = Tuple.to_list(st.lhs_shape)
     dims2 = Tuple.to_list(st.rhs_shape)
     nb = length(st.b1)
+    transpose_b? = batched_transpose_b?(st)
     batch_total = dims1 |> Enum.take(nb) |> Enum.reduce(1, &SymDim.mul(&2, &1))
     m = Enum.at(dims1, nb)
     k = Enum.at(dims1, nb + 1)
-    n = Enum.at(dims2, nb + 1)
+    n = if transpose_b?, do: Enum.at(dims2, nb), else: Enum.at(dims2, nb + 1)
+    b_dims = if transpose_b?, do: [batch_total, n, k], else: [batch_total, k, n]
 
-    block =
+    bmm_call =
+      cond do
+        v14? and transpose_b? ->
+          "batched_matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"
+
+        v14? ->
+          "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"
+
+        transpose_b? ->
+          "batched_matmul[transpose_b=True, target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"
+
+        true ->
+          "batched_matmul[target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"
+      end
+
+    direct_body = fn ind ->
       """
-          var _ta_#{st.id} = TileTensor(b_#{st.lhs}, #{SymDim.to_mojo_row_major([batch_total, m, k])})
-          var _tb_#{st.id} = TileTensor(b_#{st.rhs}, #{SymDim.to_mojo_row_major([batch_total, k, n])})
-          var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([batch_total, m, n])})
-          #{if v14?, do: "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])", else: "batched_matmul[target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"}
+      #{ind}var _ta_#{st.id} = TileTensor(b_#{st.lhs}, #{SymDim.to_mojo_row_major([batch_total, m, k])})
+      #{ind}var _tb_#{st.id} = TileTensor(b_#{st.rhs}, #{SymDim.to_mojo_row_major(b_dims)})
+      #{ind}var _tc_#{st.id} = TileTensor(b_#{st.out_node}, #{SymDim.to_mojo_row_major([batch_total, m, n])})
+      #{ind}#{bmm_call}
       """
       |> String.trim_trailing()
-      |> guard_cpu_block([batch_total, m, k, n])
+    end
+
+    block =
+      if st.type in [{:f, 16}, {:bf, 16}] do
+        dt = Types.mojo_dtype(st.type)
+        sc = Types.mojo_scalar(st.type)
+        b_e = SymDim.to_mojo_int(batch_total)
+        m_e = SymDim.to_mojo_int(m)
+        n_e = SymDim.to_mojo_int(n)
+        k_e = SymDim.to_mojo_int(k)
+        mk_e = SymDim.to_mojo_int(SymDim.mul(m, k))
+        kn_e = SymDim.to_mojo_int(SymDim.mul(k, n))
+        mn_e = SymDim.to_mojo_int(SymDim.mul(m, n))
+        b_dims_2d = if transpose_b?, do: [n, k], else: [k, n]
+
+        mm_no_ctx =
+          cond do
+            v14? and transpose_b? ->
+              "matmul[transpose_b=True](_tcf, _taf, _tbf)"
+
+            v14? ->
+              "matmul(_tcf, _taf, _tbf)"
+
+            transpose_b? ->
+              "matmul[transpose_b=True, target=\"cpu\"](_tcf, _taf, _tbf)"
+
+            true ->
+              "matmul[target=\"cpu\"](_tcf, _taf, _tbf)"
+          end
+
+        mm_with_ctx =
+          cpu_matmul_call(v14?, transpose_b?, "_tcf_#{st.id}", "_taf_#{st.id}", "_tbf_#{st.id}")
+
+        amx_par_body = fn ind ->
+          """
+          #{ind}var _pa_#{st.id} = Int(b_#{st.lhs})
+          #{ind}var _pb_#{st.id} = Int(b_#{st.rhs})
+          #{ind}var _pc_#{st.id} = Int(b_#{st.out_node})
+          #{ind}var _nw_#{st.id} = min(#{b_e}, 8)
+          #{ind}var _err_#{st.id} = alloc(Layout[Int32](count=1)).unsafe_leak()
+          #{ind}_err_#{st.id}[0] = 0
+          #{ind}def _bmm_w_#{st.id}(_w: Int) {imm}:
+          #{ind}    var _af = alloc(Layout[Float32](count=#{mk_e})).unsafe_leak()
+          #{ind}    var _bf = alloc(Layout[Float32](count=#{kn_e})).unsafe_leak()
+          #{ind}    var _cf = alloc(Layout[Float32](count=#{mn_e})).unsafe_leak()
+          #{ind}    var _ap = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_af))
+          #{ind}    var _bp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_bf))
+          #{ind}    var _cp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cf))
+          #{ind}    var _s = (_w * (#{b_e})) // _nw_#{st.id}
+          #{ind}    var _e = ((_w + 1) * (#{b_e})) // _nw_#{st.id}
+          #{ind}    for _bi in range(_s, _e):
+          #{ind}        _dfm_cpu_cast_to_f32_serial[#{dt}](Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pa_#{st.id} + _bi * (#{mk_e}) * 2), _ap, #{mk_e})
+          #{ind}        _dfm_cpu_cast_to_f32_serial[#{dt}](Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pb_#{st.id} + _bi * (#{kn_e}) * 2), _bp, #{kn_e})
+          #{ind}        var _taf = TileTensor(_ap, #{SymDim.to_mojo_row_major([m, k])})
+          #{ind}        var _tbf = TileTensor(_bp, #{SymDim.to_mojo_row_major(b_dims_2d)})
+          #{ind}        var _tcf = TileTensor(_cp, #{SymDim.to_mojo_row_major([m, n])})
+          #{ind}        try:
+          #{ind}            #{mm_no_ctx}
+          #{ind}        except:
+          #{ind}            _err_#{st.id}[0] = 1
+          #{ind}        _dfm_cpu_cast_from_f32_serial[#{dt}](_cp, Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pc_#{st.id} + _bi * (#{mn_e}) * 2), #{mn_e})
+          #{ind}    _af.unsafe_free()
+          #{ind}    _bf.unsafe_free()
+          #{ind}    _cf.unsafe_free()
+          #{ind}parallelize(_bmm_w_#{st.id}, _nw_#{st.id})
+          #{ind}var _failed_#{st.id} = _err_#{st.id}[0]
+          #{ind}_err_#{st.id}.unsafe_free()
+          #{ind}if _failed_#{st.id} != 0:
+          #{ind}    raise Error("CPU batched matmul failed")
+          """
+          |> String.trim_trailing()
+        end
+
+        amx_seq_body = fn ind ->
+          """
+          #{ind}var _pa_#{st.id} = Int(b_#{st.lhs})
+          #{ind}var _pb_#{st.id} = Int(b_#{st.rhs})
+          #{ind}var _pc_#{st.id} = Int(b_#{st.out_node})
+          #{ind}var _af_#{st.id} = alloc(Layout[Float32](count=#{mk_e})).unsafe_leak()
+          #{ind}var _bf_#{st.id} = alloc(Layout[Float32](count=#{kn_e})).unsafe_leak()
+          #{ind}var _cf_#{st.id} = alloc(Layout[Float32](count=#{mn_e})).unsafe_leak()
+          #{ind}var _ap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_af_#{st.id}))
+          #{ind}var _bp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_bf_#{st.id}))
+          #{ind}var _cp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cf_#{st.id}))
+          #{ind}var _taf_#{st.id} = TileTensor(_ap_#{st.id}, #{SymDim.to_mojo_row_major([m, k])})
+          #{ind}var _tbf_#{st.id} = TileTensor(_bp_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)})
+          #{ind}var _tcf_#{st.id} = TileTensor(_cp_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
+          #{ind}for _bi_#{st.id} in range(#{b_e}):
+          #{ind}    _dfm_cpu_cast_pair_to_f32[#{dt}](Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pa_#{st.id} + _bi_#{st.id} * (#{mk_e}) * 2), _ap_#{st.id}, #{mk_e}, Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pb_#{st.id} + _bi_#{st.id} * (#{kn_e}) * 2), _bp_#{st.id}, #{kn_e})
+          #{ind}    #{mm_with_ctx}
+          #{ind}    _dfm_cpu_cast_from_f32[#{dt}](_cp_#{st.id}, Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pc_#{st.id} + _bi_#{st.id} * (#{mn_e}) * 2), #{mn_e})
+          #{ind}_af_#{st.id}.unsafe_free()
+          #{ind}_bf_#{st.id}.unsafe_free()
+          #{ind}_cf_#{st.id}.unsafe_free()
+          """
+          |> String.trim_trailing()
+        end
+
+        amx_body = fn ind ->
+          cond do
+            is_integer(batch_total) and batch_total >= 4 ->
+              amx_par_body.(ind)
+
+            is_integer(batch_total) ->
+              amx_seq_body.(ind)
+
+            true ->
+              """
+              #{ind}if (#{b_e}) >= 4:
+              #{amx_par_body.(ind <> "    ")}
+              #{ind}else:
+              #{amx_seq_body.(ind <> "    ")}
+              """
+              |> String.trim_trailing()
+          end
+        end
+
+        case static_apple_amx_choice([batch_total, m, n, k]) do
+          :direct_only ->
+            direct_body.("    ")
+
+          :amx_only ->
+            """
+                comptime if CompilationTarget.is_macos() and CompilationTarget.is_apple_silicon():
+            #{amx_body.("        ")}
+                else:
+            #{direct_body.("        ")}
+            """
+            |> String.trim_trailing()
+
+          :runtime_dispatch ->
+            """
+                comptime if CompilationTarget.is_macos() and CompilationTarget.is_apple_silicon():
+                    if (#{b_e}) * (#{m_e}) * (#{n_e}) * (#{k_e}) >= 262144:
+            #{amx_body.("            ")}
+                    else:
+            #{direct_body.("            ")}
+                else:
+            #{direct_body.("        ")}
+            """
+            |> String.trim_trailing()
+        end
+        |> guard_cpu_block([batch_total, m, k, n])
+      else
+        direct_body.("    ")
+        |> guard_cpu_block([batch_total, m, k, n])
+      end
 
     "    # stage #{st.id}: MAX linalg.bmm CPU\n" <> block
   end

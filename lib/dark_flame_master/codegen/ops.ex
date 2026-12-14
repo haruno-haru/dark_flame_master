@@ -1163,8 +1163,14 @@ defmodule DarkFlameMaster.Codegen.Ops do
         if complex? do
           "_dfm_csigmoid(#{ref_fn.(cid)})"
         else
-          one = lit(1.0, ct, width)
-          wrap_out.("(#{one} / (#{one} + exp(-(#{c_ref.(cid)}))))")
+          if ct in [{:f, 16}, {:bf, 16}] do
+            one = lit(1.0, {:f, 32}, width)
+            v32 = "(#{c_ref.(cid)}).cast[DType.float32]()"
+            "(#{one} / (#{one} + exp(-(#{v32})))).cast[#{dtype}]()"
+          else
+            one = lit(1.0, ct, width)
+            wrap_out.("(#{one} / (#{one} + exp(-(#{c_ref.(cid)}))))")
+          end
         end
 
       :erf_inv ->
@@ -1202,10 +1208,34 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
       op
       when op in [
-             :exp,
              :expm1,
-             :log,
              :log1p,
+             :sinh,
+             :cosh,
+             :tanh,
+             :asinh,
+             :acosh,
+             :atanh,
+             :erf,
+             :erfc
+           ] ->
+        [cid] = node.args
+
+        cond do
+          complex? ->
+            "_dfm_c#{op}(#{ref_fn.(cid)})"
+
+          ct in [{:f, 16}, {:bf, 16}] ->
+            "#{op}((#{c_ref.(cid)}).cast[DType.float32]()).cast[#{dtype}]()"
+
+          true ->
+            wrap_out.("#{op}(#{c_ref.(cid)})")
+        end
+
+      op
+      when op in [
+             :exp,
+             :log,
              :sqrt,
              :rsqrt,
              :cbrt,
@@ -1215,14 +1245,6 @@ defmodule DarkFlameMaster.Codegen.Ops do
              :asin,
              :acos,
              :atan,
-             :sinh,
-             :cosh,
-             :tanh,
-             :asinh,
-             :acosh,
-             :atanh,
-             :erf,
-             :erfc,
              :ceil,
              :floor
            ] ->

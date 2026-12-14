@@ -132,7 +132,7 @@ defmodule DarkFlameMaster.Compiler do
     sync? = Keyword.get(opts, :sync, true)
     do_sync = if sync?, do: 1, else: 0
     output_backend = Keyword.get(opts, :output_backend, :auto)
-    scratch_bytes = Codegen.GPU.scratch_bytes(graph)
+    scratch_bytes = Codegen.GPU.scratch_bytes(graph, opts)
     gpu_compile_opts = maybe_put_source_origins(opts, CustomKernel.source_origins(graph))
 
     gpu_kernel =
