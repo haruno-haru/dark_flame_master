@@ -23,15 +23,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     complex_imports = Ops.required_complex_imports(graph)
     uses_bitcast? = Ops.uses_bitcast?(graph)
     helper_defs = Ops.helper_definitions(graph)
-    uses_matmul? = uses_linalg_matmul?(graph)
-    uses_fused_matmul? = uses_fused_matmul?(graph)
-    uses_bmm? = uses_linalg_bmm?(graph)
     uses_fa? = uses_flash_attention?(graph)
     fa_masks = flash_attention_masks(graph)
     v14? = DarkFlameMaster.Toolchain.mojo_v14?(opts)
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
-    cg_ctx = %{v14?: v14?, apple_fb?: apple_fb?}
-    uses_tile_tensor? = uses_matmul? or uses_bmm? or uses_fa?
+    allow_tf32? = Keyword.get(opts, :allow_tf32, true)
+    cg_ctx = %{v14?: v14?, apple_fb?: apple_fb?, allow_tf32?: allow_tf32?}
     uses_smem? = uses_shared_memory?(graph)
     uses_atomic? = uses_atomic?(graph)
 
@@ -43,24 +40,71 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.unzip()
 
     launches_blob = Enum.join(launch_stmts, "\n")
-    kernels_blob = Enum.join(kernel_defs, "\n")
+
+    helper_kernels =
+      [
+        if(String.contains?(launches_blob, "_dfm_apple_gemm_fb["),
+          do: emit_apple_gemm_fb_kernel()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_transpose_tiled["),
+          do: emit_gpu_transpose_tiled_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_conv_ker_oihw_to_rscf["),
+          do: emit_gpu_conv_ker_oihw_to_rscf_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_conv_nhwc_im2col["),
+          do: emit_gpu_conv_nhwc_im2col_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_fp8_to_f16["),
+          do: emit_gpu_fp8_to_f16_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_fp8_to_f32["),
+          do: emit_gpu_fp8_to_f32_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_f16_to_out["),
+          do: emit_gpu_f16_to_out_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_f16_to_e5m2]"),
+          do: emit_gpu_f16_to_e5m2_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_bf16_to_out["),
+          do: emit_gpu_bf16_to_out_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_bf16_to_e5m2]"),
+          do: emit_gpu_bf16_to_e5m2_helper()
+        )
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    kernels_code =
+      (helper_kernels ++ kernel_defs)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n\n")
+
     uses_apple_8x8? = String.contains?(launches_blob, "enqueue_apple_matmul_8x8[")
-    uses_apple_fb_kernel? = String.contains?(launches_blob, "_dfm_apple_gemm_fb[")
+    uses_apple_mm? = String.contains?(launches_blob, "enqueue_apple_matmul[")
+    uses_apple_conv2d? = String.contains?(launches_blob, "enqueue_apple_conv2d[")
+    uses_conv_im2col_params? = String.contains?(launches_blob, "ConvIm2colParams(")
+    uses_conv_gpu? = String.contains?(launches_blob, "conv_gpu[")
+    uses_index_list? = String.contains?(launches_blob, "IndexList[")
     uses_mha_naive? = String.contains?(launches_blob, "mha_gpu_naive(")
     uses_accel_arch? = String.contains?(launches_blob, "_accelerator_arch()")
-    uses_smem? = uses_smem? or String.contains?(kernels_blob, "stack_allocation[")
+    uses_smem? = uses_smem? or String.contains?(kernels_code, "stack_allocation[")
+    uses_tile_tensor? = String.contains?(launches_blob, "TileTensor(")
+
+    uses_matmul_fn? = Regex.match?(~r/(?<![A-Za-z0-9_])matmul[\[(]/, launches_blob)
+    uses_bmm_fn? = String.contains?(launches_blob, "batched_matmul")
 
     math_imports =
       (math_imports ++
-         if(String.contains?(kernels_blob, "exp2("), do: ["exp2"], else: []) ++
-         if(String.contains?(kernels_blob, "iota["), do: ["iota"], else: []))
+         if(String.contains?(kernels_code, "exp2("), do: ["exp2"], else: []) ++
+         if(String.contains?(kernels_code, "iota["), do: ["iota"], else: []))
       |> Enum.uniq()
       |> Enum.sort()
 
-    uses_coord? =
-      (uses_fused_matmul? and not apple_fb?) or String.contains?(launches_blob, "Coord(")
+    uses_coord? = Regex.match?(~r/\bCoord\b/, launches_blob)
 
-    uses_idx? = String.contains?(launches_blob, "Idx[")
+    uses_idx? = String.contains?(launches_blob, "Idx[") or String.contains?(launches_blob, "Idx(")
 
     layout_import =
       cond do
@@ -76,6 +120,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
         true ->
           nil
       end
+
+    apple_mm_syms =
+      [
+        if(uses_apple_8x8?, do: "enqueue_apple_matmul_8x8"),
+        if(uses_apple_mm?, do: "enqueue_apple_matmul"),
+        if(uses_apple_conv2d?, do: "enqueue_apple_conv2d")
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    apple_mm_import =
+      if apple_mm_syms != [],
+        do: "from linalg.matmul.gpu.apple import #{Enum.join(apple_mm_syms, ", ")}",
+        else: nil
 
     memory_import =
       if uses_smem?,
@@ -118,12 +175,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
           gpu_import,
           if(uses_smem?, do: "from max.gpu.memory import AddressSpace"),
           if(uses_accel_arch?, do: "from std.sys.info import _accelerator_arch"),
+          if(uses_index_list?, do: "from std.utils import IndexList"),
           layout_import,
-          if(uses_apple_8x8?,
-            do: "from linalg.matmul.gpu.apple import enqueue_apple_matmul_8x8"
+          apple_mm_import,
+          if(uses_conv_im2col_params?,
+            do: "from linalg.matmul.gpu.apple.matmul_kernel import ConvIm2colParams"
           ),
-          if(uses_matmul? and not apple_fb?, do: "from linalg.matmul import matmul"),
-          if(uses_bmm? and not apple_fb?, do: "from linalg.bmm import batched_matmul"),
+          if(uses_conv_gpu?, do: "from nn.conv.conv import conv_gpu"),
+          if(uses_matmul_fn?, do: "from linalg.matmul import matmul"),
+          if(uses_bmm_fn?, do: "from linalg.bmm import batched_matmul"),
           mha_import,
           if(fa_masks != [] and not apple_fb?,
             do: "from nn.attention.mha_mask import #{Enum.join(fa_masks, ", ")}"
@@ -137,13 +197,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
           if(math_imports != [], do: "from std.math import #{Enum.join(math_imports, ", ")}")
         ] ++ custom_imports
       )
-
-    apple_fb_kernel = if uses_apple_fb_kernel?, do: emit_apple_gemm_fb_kernel(), else: ""
-
-    kernels_code =
-      ([apple_fb_kernel] ++ kernel_defs)
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n\n")
 
     precompile_kernels = extract_precompile_kernels(launches_blob, kernels_code)
     fa_stage_ids = flash_attention_stage_ids(graph)
@@ -171,10 +224,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
           fa_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
           fft_offsets: %{optional(integer()) => {SymDim.t(), SymDim.t(), pos_integer()}},
           linalg_offsets: %{optional(integer()) => {SymDim.t(), SymDim.t(), SymDim.t()}},
+          conv_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
+          fp8_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
           total_bytes: SymDim.t()
         }
   def scratch_layout(%Graph{} = graph, opts \\ []) do
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
+    allow_tf32? = Keyword.get(opts, :allow_tf32, true)
 
     alias_map =
       for {:view_alias, st} <- graph.stages, into: %{} do
@@ -288,8 +344,22 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.with_index()
       |> Enum.flat_map(fn {stage, idx} -> collect_stage_linalg_intervals(stage, idx) end)
 
+    conv_intervals =
+      graph.stages
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {stage, idx} ->
+        collect_stage_conv_intervals(stage, idx, apple_fb?, allow_tf32?)
+      end)
+
+    fp8_intervals =
+      graph.stages
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {stage, idx} -> collect_stage_fp8_intervals(stage, idx) end)
+
     all_intervals =
-      temp_intervals ++ nested_intervals ++ fa_intervals ++ fft_intervals ++ linalg_intervals
+      temp_intervals ++
+        nested_intervals ++
+        fa_intervals ++ fft_intervals ++ linalg_intervals ++ conv_intervals ++ fp8_intervals
 
     all_static? =
       Enum.all?(all_intervals, fn {_k, _b, _d, bytes} -> SymDim.static_int?(bytes) end)
@@ -381,14 +451,145 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end)
       |> Map.new()
 
+    conv_offsets =
+      for {{:conv, sid, tag}, _b, _d, off, _sz} <- placed, reduce: %{} do
+        acc -> Map.update(acc, sid, %{tag => off}, &Map.put(&1, tag, off))
+      end
+
+    fp8_offsets =
+      for {{:fp8, sid, tag}, _b, _d, off, _sz} <- placed, reduce: %{} do
+        acc -> Map.update(acc, sid, %{tag => off}, &Map.put(&1, tag, off))
+      end
+
     %{
       temp_offsets: temp_offsets,
       fa_offsets: fa_offsets,
       fft_offsets: fft_offsets,
       linalg_offsets: linalg_offsets,
+      conv_offsets: conv_offsets,
+      fp8_offsets: fp8_offsets,
       total_bytes: total_bytes
     }
   end
+
+  defp collect_stage_conv_intervals({:conv, st}, idx, apple_fb?, allow_tf32?) do
+    case conv_strategy(st, apple_fb?, allow_tf32?) do
+      {:pointwise_1x1, info} ->
+        bw = Types.byte_width(st.type)
+
+        if info.in_nchw? and info.out_nchw? and SymDim.static_int?(info.n_out) and
+             info.n_out <= 64 do
+          []
+        else
+          x_sz = Types.shape_size(st.input_shape)
+          y_sz = st.size
+          x_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(x_sz), bw), 256)
+          y_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(y_sz), bw), 256)
+
+          [
+            if(info.in_nchw?, do: {{:conv, st.id, :x}, idx, idx, x_bytes}),
+            if(info.out_nchw?, do: {{:conv, st.id, :y}, idx, idx, y_bytes})
+          ]
+          |> Enum.reject(&is_nil/1)
+        end
+
+      {kind, info} when kind in [:implicit_gemm, :apple_fb_im2col] ->
+        bw = Types.byte_width(st.type)
+        x_sz = Types.shape_size(st.input_shape)
+        k_sz = Types.shape_size(st.kernel_shape)
+        y_sz = st.size
+        x_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(x_sz), bw), 256)
+        k_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(k_sz), bw), 256)
+        y_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(y_sz), bw), 256)
+
+        col_entry =
+          if kind == :apple_fb_im2col do
+            col_elems =
+              if info.col_batched? do
+                SymDim.mul(SymDim.mul(info.n_out, info.out_hw), info.k_dim)
+              else
+                SymDim.mul(info.out_hw, info.k_dim)
+              end
+
+            col_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(col_elems), bw), 256)
+            {{:conv, st.id, :col}, idx, idx, col_bytes}
+          else
+            nil
+          end
+
+        [
+          if(info.in_nchw?, do: {{:conv, st.id, :x}, idx, idx, x_bytes}),
+          if(info.needs_k_scratch?, do: {{:conv, st.id, :k}, idx, idx, k_bytes}),
+          if(info.out_nchw?, do: {{:conv, st.id, :y}, idx, idx, y_bytes}),
+          col_entry
+        ]
+        |> Enum.reject(&is_nil/1)
+
+      _ ->
+        []
+    end
+  end
+
+  defp collect_stage_conv_intervals({:cond, st}, idx, apple_fb?, allow_tf32?) do
+    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
+
+    Enum.flat_map(subs, fn sub ->
+      Enum.flat_map(sub.stages, &collect_stage_conv_intervals(&1, idx, apple_fb?, allow_tf32?))
+    end)
+  end
+
+  defp collect_stage_conv_intervals({:while, st}, idx, apple_fb?, allow_tf32?) do
+    Enum.flat_map(
+      st.cond_sub.stages ++ st.body_sub.stages,
+      &collect_stage_conv_intervals(&1, idx, apple_fb?, allow_tf32?)
+    )
+  end
+
+  defp collect_stage_conv_intervals(_stage, _idx, _apple_fb?, _allow_tf32?), do: []
+
+  defp collect_stage_fp8_intervals({:dot, st}, idx) do
+    if (simple_fp8_gemm?(st) or batched_fp8_gemm?(st)) and not SymDim.static_eq?(st.size, 0) do
+      work_bw = if st.type == {:f, 32}, do: 4, else: 2
+      a_sz = Types.shape_size(st.lhs_shape)
+      b_sz = Types.shape_size(st.rhs_shape)
+      a_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(a_sz), work_bw), 256)
+      b_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(b_sz), work_bw), 256)
+
+      c_entry =
+        if st.type in [{:f, 16}, {:f, 32}] do
+          nil
+        else
+          c_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), 2), 256)
+          {{:fp8, st.id, :c}, idx, idx, c_bytes}
+        end
+
+      [
+        {{:fp8, st.id, :a}, idx, idx, a_bytes},
+        {{:fp8, st.id, :b}, idx, idx, b_bytes},
+        c_entry
+      ]
+      |> Enum.reject(&is_nil/1)
+    else
+      []
+    end
+  end
+
+  defp collect_stage_fp8_intervals({:cond, st}, idx) do
+    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
+
+    Enum.flat_map(subs, fn sub ->
+      Enum.flat_map(sub.stages, &collect_stage_fp8_intervals(&1, idx))
+    end)
+  end
+
+  defp collect_stage_fp8_intervals({:while, st}, idx) do
+    Enum.flat_map(
+      st.cond_sub.stages ++ st.body_sub.stages,
+      &collect_stage_fp8_intervals(&1, idx)
+    )
+  end
+
+  defp collect_stage_fp8_intervals(_stage, _idx), do: []
 
   defp collect_stage_linalg_intervals({:eigh, st}, idx) do
     if SymDim.static_eq?(st.size, 0) do
@@ -621,37 +822,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp collect_sub_buffers(sub) do
     sub.local_buffers ++ Enum.flat_map(sub.stages, &collect_stage_nested_buffers/1)
-  end
-
-  defp uses_linalg_matmul?(graph) do
-    Enum.any?(Graph.all_stages(graph), fn
-      {:dot, st} ->
-        simple_float_gemm?(st) or fast_loop_batched_gemm?(st) or dynamic_batch_float_gemm?(st)
-
-      {:dot_fused, _} ->
-        true
-
-      _ ->
-        false
-    end)
-  end
-
-  defp uses_fused_matmul?(graph) do
-    Enum.any?(Graph.all_stages(graph), fn
-      {:dot_fused, _} -> true
-      _ -> false
-    end)
-  end
-
-  defp uses_linalg_bmm?(graph) do
-    Enum.any?(Graph.all_stages(graph), fn
-      {:dot, st} ->
-        batched_float_gemm?(st) and
-          (not fast_loop_batched_gemm?(st) or dynamic_batch_float_gemm?(st))
-
-      _ ->
-        false
-    end)
   end
 
   defp uses_flash_attention?(graph) do
@@ -1039,8 +1209,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_sort(st)
   end
 
-  defp emit_stage_kernel({:conv, st}, _all_nodes, _scratch, _cg_ctx) do
-    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_conv(st)
+  defp emit_stage_kernel({:conv, st}, _all_nodes, scratch, cg_ctx) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_conv(st, scratch, cg_ctx)
   end
 
   defp emit_stage_kernel({:triangular_solve, st}, _all_nodes, _scratch, _cg_ctx) do
@@ -1059,10 +1229,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_svd(st, scratch)
   end
 
-  defp emit_stage_kernel({:dot, st}, _all_nodes, _scratch, cg_ctx) do
+  defp emit_stage_kernel({:dot, st}, _all_nodes, scratch, cg_ctx) do
     cond do
       simple_float_gemm?(st) -> emit_linalg_gemm_2d(st, cg_ctx)
       batched_float_gemm?(st) -> emit_linalg_batched_gemm(st, cg_ctx)
+      simple_fp8_gemm?(st) -> emit_gpu_fp8_gemm_2d(st, scratch, cg_ctx)
+      batched_fp8_gemm?(st) -> emit_gpu_fp8_batched_gemm(st, scratch, cg_ctx)
       simple_gemm?(st) -> emit_gpu_gemm_2d_fallback(st)
       batched_gemm?(st) -> emit_gpu_batched_gemm_fallback(st)
       true -> emit_gpu_general_dot(st)
@@ -1738,7 +1910,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end)
 
     val_expr = Types.cast_expr("b_in[unsafe_offset=_src]", st.input_type, acc_type)
-    out_val = Types.from_compute("_acc", st.type)
+    out_val = Types.cast_expr("_acc", acc_type, st.type)
 
     update_stmt =
       case base_op do
@@ -2170,12 +2342,888 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kernel, launch}
   end
 
-  defp emit_gpu_conv(st) do
+  defp emit_gpu_conv_ker_oihw_to_rscf_helper do
+    """
+    def _dfm_gpu_conv_ker_oihw_to_rscf[dtype: DType](
+        src: Pointer[Scalar[dtype], MutAnyOrigin],
+        dst: Pointer[Scalar[dtype], MutAnyOrigin],
+        co: Int64,
+        ci: Int64,
+        rs: Int64,
+    ):
+        var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
+        var total = Int(co) * Int(ci) * Int(rs)
+        if idx < total:
+            var c_o = idx % Int(co)
+            var tmp = idx // Int(co)
+            var c_i = tmp % Int(ci)
+            var sp = tmp // Int(ci)
+            dst[unsafe_offset=idx] = src[unsafe_offset=(c_o * Int(ci) + c_i) * Int(rs) + sp]
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_conv_nhwc_im2col_helper do
+    """
+    def _dfm_gpu_conv_nhwc_im2col[dtype: DType](
+        inp: Pointer[Scalar[dtype], MutAnyOrigin],
+        col: Pointer[Scalar[dtype], MutAnyOrigin],
+        n_start: Int64,
+        n_cnt: Int64,
+        h_in: Int64,
+        w_in: Int64,
+        ci: Int64,
+        r_k: Int64,
+        s_k: Int64,
+        oh: Int64,
+        ow: Int64,
+        sh: Int64,
+        sw: Int64,
+        ph: Int64,
+        pw: Int64,
+    ):
+        var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
+        var total = Int(n_cnt) * Int(oh) * Int(ow) * Int(r_k) * Int(s_k) * Int(ci)
+        if idx < total:
+            var c_i = idx % Int(ci)
+            var t1 = idx // Int(ci)
+            var ks = t1 % Int(s_k)
+            var t2 = t1 // Int(s_k)
+            var kr = t2 % Int(r_k)
+            var m = t2 // Int(r_k)
+            var o_w = m % Int(ow)
+            var t3 = m // Int(ow)
+            var o_h = t3 % Int(oh)
+            var n = Int(n_start) + (t3 // Int(oh))
+            var ih = o_h * Int(sh) - Int(ph) + kr
+            var iw = o_w * Int(sw) - Int(pw) + ks
+            var v = Scalar[dtype](0)
+            if ih >= 0 and ih < Int(h_in) and iw >= 0 and iw < Int(w_in):
+                v = inp[unsafe_offset=((n * Int(h_in) + ih) * Int(w_in) + iw) * Int(ci) + c_i]
+            col[unsafe_offset=idx] = v
+    """
+    |> String.trim_trailing()
+  end
+
+  defp conv_strategy(st, apple_fb?, allow_tf32?) do
+    in_dims = Tuple.to_list(st.input_shape)
+    ker_dims = Tuple.to_list(st.kernel_shape)
+    out_dims = Tuple.to_list(st.out_shape)
+    rank = length(out_dims)
+    spatial = rank - 2
+
+    [_in_n_ax, in_c_ax | in_sp_axes] = st.input_permutation
+    [ker_o_ax, ker_i_ax | ker_sp_axes] = st.kernel_permutation
+    [out_n_ax, _out_c_ax | out_sp_axes] = st.output_permutation
+
+    n_out = Enum.at(out_dims, out_n_ax)
+    c_in_total = Enum.at(in_dims, in_c_ax)
+    c_out = Enum.at(ker_dims, ker_o_ax)
+    c_in_g = Enum.at(ker_dims, ker_i_ax)
+    in_sp_dims = Enum.map(in_sp_axes, &Enum.at(in_dims, &1))
+    ker_sp_dims = Enum.map(ker_sp_axes, &Enum.at(ker_dims, &1))
+    out_sp_dims = Enum.map(out_sp_axes, &Enum.at(out_dims, &1))
+
+    fg = st.feature_group_size
+    bg = st.batch_group_size
+
+    nchw_perm = Enum.to_list(0..(rank - 1)//1)
+    nhwc_perm = [0, rank - 1 | Enum.to_list(1..(rank - 2)//1)]
+    hwio_perm = [rank - 1, rank - 2 | Enum.to_list(0..(rank - 3)//1)]
+
+    in_nchw? = st.input_permutation == nchw_perm
+    in_nhwc? = st.input_permutation == nhwc_perm
+    out_nchw? = st.output_permutation == nchw_perm
+    out_nhwc? = st.output_permutation == nhwc_perm
+    ker_oihw? = st.kernel_permutation == nchw_perm
+    ker_ohwi? = st.kernel_permutation == nhwc_perm
+    ker_hwio? = st.kernel_permutation == hwio_perm
+
+    fast_float? =
+      st.type in [{:f, 32}, {:f, 16}, {:bf, 16}] and
+        st.input_type == st.type and st.kernel_type == st.type and
+        not SymDim.static_eq?(st.size, 0)
+
+    ker_sp_prod = Enum.reduce(ker_sp_dims, 1, &SymDim.mul(&2, &1))
+    total_macs = SymDim.mul(st.size, SymDim.mul(c_in_g, ker_sp_prod))
+
+    # Keep tiny f32 convolutions on the exact single-kernel IEEE Float32 path (faster and avoids TF32 rounding)
+    tiny_f32_conv? =
+      st.type == {:f, 32} and SymDim.static_int?(total_macs) and total_macs < 65_536
+
+    pointwise_1x1? =
+      fast_float? and not tiny_f32_conv? and spatial in [1, 2, 3] and fg == 1 and bg == 1 and
+        Enum.all?(ker_sp_dims, &SymDim.static_eq?(&1, 1)) and
+        Enum.all?(st.strides, &(&1 == 1)) and
+        Enum.all?(st.padding, &(&1 == {0, 0})) and
+        Enum.all?(st.kernel_dilation, &(&1 == 1)) and
+        Enum.all?(st.input_dilation, &(&1 == 1)) and
+        (in_nchw? or in_nhwc?) and (out_nchw? or out_nhwc?) and
+        (ker_oihw? or ker_ohwi?)
+
+    depthwise_2d? =
+      if fast_float? and spatial == 2 and fg > 1 and bg == 1 and
+           SymDim.static_eq?(c_in_g, 1) and SymDim.static_eq?(c_out, fg) and
+           SymDim.static_eq?(c_in_total, fg) and
+           st.input_dilation == [1, 1] and
+           in_nchw? and out_nchw? and ker_oihw? do
+        [r, s] = ker_sp_dims
+        [sh, sw] = st.strides
+        [dh, dw] = st.kernel_dilation
+
+        if SymDim.static_int?(r) and SymDim.static_int?(s) and r * s <= 64 do
+          tile_in_h = 7 * sh + (r - 1) * dh + 1
+          tile_in_w = 31 * sw + (s - 1) * dw + 1
+          tile_in_h * tile_in_w <= 4096
+        else
+          false
+        end
+      else
+        false
+      end
+
+    implicit_ok? =
+      fast_float? and not tiny_f32_conv? and (allow_tf32? or st.type != {:f, 32}) and
+        spatial in [1, 2] and fg == 1 and bg == 1 and
+        Enum.all?(st.input_dilation, &(&1 == 1)) and
+        Enum.all?(st.kernel_dilation, &(&1 == 1)) and
+        Enum.all?(st.padding, fn {lo, hi} -> lo == hi and lo >= 0 end) and
+        Enum.all?(ker_sp_dims, &SymDim.static_int?/1) and
+        SymDim.static_int?(c_in_total) and SymDim.static_int?(c_out) and
+        (in_nchw? or in_nhwc?) and (out_nchw? or out_nhwc?) and
+        (ker_oihw? or ker_ohwi? or ker_hwio?)
+
+    cond do
+      pointwise_1x1? ->
+        sp_size = Enum.reduce(out_sp_dims, 1, &SymDim.mul(&2, &1))
+
+        {:pointwise_1x1,
+         %{
+           n_out: n_out,
+           c_in: c_in_total,
+           c_out: c_out,
+           sp_size: sp_size,
+           in_nchw?: in_nchw?,
+           out_nchw?: out_nchw?
+         }}
+
+      depthwise_2d? ->
+        [h_in, w_in] = in_sp_dims
+        [r, s] = ker_sp_dims
+        [oh, ow] = out_sp_dims
+        [sh, sw] = st.strides
+        [dh, dw] = st.kernel_dilation
+        [{ph, _}, {pw, _}] = st.padding
+
+        {:depthwise_2d,
+         %{
+           n_out: n_out,
+           c: c_out,
+           h_in: h_in,
+           w_in: w_in,
+           r: r,
+           s: s,
+           oh: oh,
+           ow: ow,
+           sh: sh,
+           sw: sw,
+           dh: dh,
+           dw: dw,
+           ph: ph,
+           pw: pw
+         }}
+
+      implicit_ok? ->
+        {h_in, w_in, r, s, oh, ow, sh, sw, ph, pw} =
+          if spatial == 1 do
+            [w] = in_sp_dims
+            [ks] = ker_sp_dims
+            [o_w] = out_sp_dims
+            [s_w] = st.strides
+            [{p_w, _}] = st.padding
+            {1, w, 1, ks, 1, o_w, 1, s_w, 0, p_w}
+          else
+            [h, w] = in_sp_dims
+            [kr, ks] = ker_sp_dims
+            [o_h, o_w] = out_sp_dims
+            [s_h, s_w] = st.strides
+            [{p_h, _}, {p_w, _}] = st.padding
+            {h, w, kr, ks, o_h, o_w, s_h, s_w, p_h, p_w}
+          end
+
+        in_hw = SymDim.mul(h_in, w_in)
+        out_hw = SymDim.mul(oh, ow)
+        k_dim = r * s * c_in_total
+
+        ker_layout =
+          cond do
+            ker_ohwi? -> :ohwi
+            ker_hwio? -> :hwio
+            true -> :oihw
+          end
+
+        col_batched? =
+          SymDim.static_int?(n_out) and SymDim.static_int?(out_hw) and
+            n_out * out_hw * k_dim <= 33_554_432
+
+        info = %{
+          n_out: n_out,
+          c_in: c_in_total,
+          c_out: c_out,
+          h_in: h_in,
+          w_in: w_in,
+          r: r,
+          s: s,
+          oh: oh,
+          ow: ow,
+          sh: sh,
+          sw: sw,
+          ph: ph,
+          pw: pw,
+          in_hw: in_hw,
+          out_hw: out_hw,
+          k_dim: k_dim,
+          in_nchw?: in_nchw?,
+          out_nchw?: out_nchw?,
+          ker_layout: ker_layout,
+          needs_k_scratch?: not (apple_fb? and ker_layout == :ohwi),
+          col_batched?: col_batched?
+        }
+
+        if apple_fb?, do: {:apple_fb_im2col, info}, else: {:implicit_gemm, info}
+
+      true ->
+        :fallback
+    end
+  end
+
+  defp emit_gpu_conv(st, scratch, %{apple_fb?: apple_fb?, allow_tf32?: allow_tf32?} = cg_ctx) do
+    case conv_strategy(st, apple_fb?, allow_tf32?) do
+      {:pointwise_1x1, info} -> emit_gpu_conv_pointwise_1x1(st, info, scratch, cg_ctx)
+      {:depthwise_2d, info} -> emit_gpu_conv_depthwise_2d(st, info)
+      {:implicit_gemm, info} -> emit_gpu_conv_implicit_gemm(st, info, scratch)
+      {:apple_fb_im2col, info} -> emit_gpu_conv_apple_fb_im2col(st, info, scratch)
+      :fallback -> emit_gpu_conv_fallback(st)
+    end
+  end
+
+  defp emit_gpu_conv_pointwise_1x1(
+         st,
+         info,
+         scratch,
+         %{v14?: v14?, apple_fb?: apple_fb?, allow_tf32?: allow_tf32?}
+       ) do
+    dt = Types.mojo_dtype(st.type)
+    sc = Types.mojo_scalar(st.type)
+    bw = Types.byte_width(st.type)
+    strict_f32? = not allow_tf32? and st.type == {:f, 32}
+    n = info.n_out
+    ci = info.c_in
+    co = info.c_out
+    sp = info.sp_size
+
+    if info.in_nchw? and info.out_nchw? and SymDim.static_int?(n) and n <= 64 do
+      # Zero-transpose NCHW 1x1 conv: per-batch ker[CO, CI] @ x_n[CI, SP] -> out_n[CO, SP]
+      x_stride_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(ci, sp), bw))
+      y_stride_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(co, sp), bw))
+      x_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(ci, sp)))
+      y_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(co, sp)))
+
+      loop_body =
+        if apple_fb? or strict_f32? do
+          mm =
+            if strict_f32? do
+              emit_strict_f32_matmul_call(
+                "#{st.id}_1x1",
+                "d_#{st.kernel}",
+                "_cx_#{st.id}",
+                "_cy_#{st.id}",
+                co,
+                sp,
+                ci,
+                false,
+                v14?,
+                apple_fb?,
+                "            "
+              )
+            else
+              emit_apple_fallback_matmul_call(
+                "#{st.id}_1x1",
+                dt,
+                sc,
+                "d_#{st.kernel}",
+                "_cx_#{st.id}",
+                "_cy_#{st.id}",
+                co,
+                sp,
+                ci,
+                false,
+                "            "
+              )
+            end
+
+          """
+                  var _cxb_#{st.id} = Int(d_#{st.input}.unsafe_ptr())
+                  var _cyb_#{st.id} = Int(d_#{st.out_node}.unsafe_ptr())
+                  for _cn_#{st.id} in range(#{n}):
+                      var _cx_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_cxb_#{st.id} + _cn_#{st.id} * #{x_stride_bytes}), #{x_cnt}, owning=False)
+                      var _cy_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_cyb_#{st.id} + _cn_#{st.id} * #{y_stride_bytes}), #{y_cnt}, owning=False)
+          #{mm}
+          """
+          |> String.trim_trailing()
+        else
+          mm_call =
+            if v14?,
+              do: "matmul(_tcy_#{st.id}, _tck_#{st.id}, _tcx_#{st.id}, ctx[])",
+              else: "matmul[target=\"gpu\"](_tcy_#{st.id}, _tck_#{st.id}, _tcx_#{st.id}, ctx[])"
+
+          """
+                  var _tck_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.kernel}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, ci])})
+                  var _cxb_#{st.id} = Int(d_#{st.input}.unsafe_ptr())
+                  var _cyb_#{st.id} = Int(d_#{st.out_node}.unsafe_ptr())
+                  if ctx[].api() == "hip":
+                      ctx[].synchronize()
+                  for _cn_#{st.id} in range(#{n}):
+                      var _tcx_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=_cxb_#{st.id} + _cn_#{st.id} * #{x_stride_bytes}), #{SymDim.to_mojo_row_major([ci, sp])})
+                      var _cy_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_cyb_#{st.id} + _cn_#{st.id} * #{y_stride_bytes}), #{y_cnt}, owning=False)
+                      var _tcy_#{st.id} = TileTensor(_cy_#{st.id}, #{SymDim.to_mojo_row_major([co, sp])})
+                      #{mm_call}
+          """
+          |> String.trim_trailing()
+        end
+
+      {"", guard_launch(loop_body, [n, ci, co, sp])}
+    else
+      # Single GEMM in NHWC: x[N*SP, CI] @ ker[CO, CI]^T -> y[N*SP, CO]
+      offs = Map.get(scratch.conv_offsets, st.id, %{})
+      nsp = SymDim.mul(n, sp)
+      x_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+      y_tot = SymDim.to_mojo_int(SymDim.max_one(st.size))
+
+      {pre_lines, x_buf} =
+        if info.in_nchw? do
+          x_off = SymDim.to_mojo_int(Map.fetch!(offs, :x))
+
+          lines = [
+            "        var _cx_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{x_off}).unsafe_bitcast[#{sc}](), #{x_tot}, owning=False)",
+            emit_tiled_transpose_launch(st.type, "d_#{st.input}", "_cx_#{st.id}", n, ci, sp)
+          ]
+
+          {lines, "_cx_#{st.id}"}
+        else
+          {[], "d_#{st.input}"}
+        end
+
+      {y_decl, y_buf, post_lines} =
+        if info.out_nchw? do
+          y_off = SymDim.to_mojo_int(Map.fetch!(offs, :y))
+
+          {
+            [
+              "        var _cy_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{y_off}).unsafe_bitcast[#{sc}](), #{y_tot}, owning=False)"
+            ],
+            "_cy_#{st.id}",
+            [emit_tiled_transpose_launch(st.type, "_cy_#{st.id}", "d_#{st.out_node}", n, sp, co)]
+          }
+        else
+          {[], "d_#{st.out_node}", []}
+        end
+
+      mm_lines =
+        cond do
+          strict_f32? ->
+            [
+              emit_strict_f32_matmul_call(
+                "#{st.id}_1x1",
+                x_buf,
+                "d_#{st.kernel}",
+                y_buf,
+                nsp,
+                co,
+                ci,
+                true,
+                v14?,
+                apple_fb?,
+                "        "
+              )
+            ]
+
+          apple_fb? ->
+            [
+              emit_apple_fallback_matmul_call(
+                "#{st.id}_1x1",
+                dt,
+                sc,
+                x_buf,
+                "d_#{st.kernel}",
+                y_buf,
+                nsp,
+                co,
+                ci,
+                true,
+                "        "
+              )
+            ]
+
+          true ->
+            mm_call =
+              if v14?,
+                do:
+                  "matmul[transpose_b=True](_tcy_#{st.id}, _tcx_#{st.id}, _tck_#{st.id}, ctx[])",
+                else:
+                  "matmul[transpose_b=True, target=\"gpu\"](_tcy_#{st.id}, _tcx_#{st.id}, _tck_#{st.id}, ctx[])"
+
+            [
+              "        var _tcx_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{x_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([nsp, ci])})",
+              "        var _tck_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.kernel}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, ci])})",
+              "        var _tcy_#{st.id} = TileTensor(#{y_buf}, #{SymDim.to_mojo_row_major([nsp, co])})",
+              "        if ctx[].api() == \"hip\":",
+              "            ctx[].synchronize()",
+              "        #{mm_call}"
+            ]
+        end
+
+      launch =
+        (pre_lines ++ y_decl ++ mm_lines ++ post_lines)
+        |> Enum.join("\n")
+        |> guard_launch([n, ci, co, sp])
+
+      {"", launch}
+    end
+  end
+
+  defp emit_gpu_conv_depthwise_2d(st, info) do
+    kname = "_gpu_stage_#{st.id}_dw"
+    sc = Types.mojo_scalar(st.type)
+    dt = Types.mojo_dtype(st.type)
+    r = info.r
+    s = info.s
+    rs = r * s
+    sh = info.sh
+    sw = info.sw
+    dh = info.dh
+    dw = info.dw
+    ph = info.ph
+    pw = info.pw
+    tile_in_h = 7 * sh + (r - 1) * dh + 1
+    tile_in_w = 31 * sw + (s - 1) * dw + 1
+    smem_elems = tile_in_h * tile_in_w
+
+    nc = SymDim.mul(info.n_out, info.c)
+    c_e = SymDim.to_mojo_int(info.c)
+    h_in_e = SymDim.to_mojo_int(info.h_in)
+    w_in_e = SymDim.to_mojo_int(info.w_in)
+    oh_e = SymDim.to_mojo_int(info.oh)
+    ow_e = SymDim.to_mojo_int(info.ow)
+    gx = SymDim.to_mojo_int(SymDim.ceil_div(info.ow, 32))
+    gy = SymDim.to_mojo_int(SymDim.ceil_div(info.oh, 8))
+    nc_e = SymDim.to_mojo_int(nc)
+
+    fold_z? = not (SymDim.static_int?(nc) and nc <= 65_535)
+
+    {nc_by_lines, grid_expr} =
+      if fold_z? do
+        {
+          """
+              var _gy_all = Int(block_idx.y)
+              var _gy = #{gy}
+              var _nc = _gy_all // _gy
+              var _by = _gy_all % _gy
+          """
+          |> String.trim_trailing(),
+          "(#{gx}, (#{gy}) * (#{nc_e}))"
+        }
+      else
+        {
+          """
+              var _nc = Int(block_idx.z)
+              var _by = Int(block_idx.y)
+          """
+          |> String.trim_trailing(),
+          "(#{gx}, #{gy}, #{nc_e})"
+        }
+      end
+
+    body =
+      """
+          var _smem = stack_allocation[#{smem_elems}, Float32, address_space=AddressSpace.SHARED]()
+          var _kw = stack_allocation[#{rs}, Float32, address_space=AddressSpace.SHARED]()
+      #{nc_by_lines}
+          var _bx = Int(block_idx.x)
+          var _c = _nc % #{c_e}
+          var _tx = Int(thread_idx.x)
+          var _ty = Int(thread_idx.y)
+          var _tid = _ty * 32 + _tx
+          if _tid < #{rs}:
+              _kw[unsafe_offset=_tid] = b_ker[unsafe_offset=_c * #{rs} + _tid].cast[DType.float32]()
+          var _h_lim = #{h_in_e}
+          var _w_lim = #{w_in_e}
+          var _oh_lim = #{oh_e}
+          var _ow_lim = #{ow_e}
+          var _h0 = _by * #{8 * sh} - #{ph}
+          var _w0 = _bx * #{32 * sw} - #{pw}
+          var _in_plane = _nc * _h_lim * _w_lim
+          var _idx = _tid
+          while _idx < #{smem_elems}:
+              var _sy = _idx // #{tile_in_w}
+              var _sx = _idx % #{tile_in_w}
+              var _iy = _h0 + _sy
+              var _ix = _w0 + _sx
+              var _v = Float32(0.0)
+              if _iy >= 0 and _iy < _h_lim and _ix >= 0 and _ix < _w_lim:
+                  _v = b_in[unsafe_offset=_in_plane + _iy * _w_lim + _ix].cast[DType.float32]()
+              _smem[unsafe_offset=_idx] = _v
+              _idx += 256
+          barrier()
+          var _oy = _by * 8 + _ty
+          var _ox = _bx * 32 + _tx
+          if _oy < _oh_lim and _ox < _ow_lim:
+              var _acc = Float32(0.0)
+              for _kr in range(#{r}):
+                  for _ks in range(#{s}):
+                      _acc += _smem[unsafe_offset=(_ty * #{sh} + _kr * #{dh}) * #{tile_in_w} + (_tx * #{sw} + _ks * #{dw})] * _kw[unsafe_offset=_kr * #{s} + _ks]
+              b_out[unsafe_offset=_nc * _oh_lim * _ow_lim + _oy * _ow_lim + _ox] = _acc.cast[#{dt}]()
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_ker: Pointer[#{sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.kernel}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid_expr}, block_dim=(32, 8))"
+      |> guard_launch([info.n_out, info.c, info.oh, info.ow])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_conv_implicit_gemm(st, info, scratch) do
+    dt = Types.mojo_dtype(st.type)
+    sc = Types.mojo_scalar(st.type)
+    offs = Map.get(scratch.conv_offsets, st.id, %{})
+    n = info.n_out
+    ci = info.c_in
+    co = info.c_out
+    r = info.r
+    s = info.s
+    rs = r * s
+    k_dim = info.k_dim
+    x_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+    k_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
+    y_tot = SymDim.to_mojo_int(SymDim.max_one(st.size))
+    n_out_hw = SymDim.mul(n, info.out_hw)
+
+    {x_pre, x_nhwc_buf} =
+      if info.in_nchw? do
+        x_off = SymDim.to_mojo_int(Map.fetch!(offs, :x))
+
+        lines = [
+          "        var _cx_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{x_off}).unsafe_bitcast[#{sc}](), #{x_tot}, owning=False)",
+          emit_tiled_transpose_launch(st.type, "d_#{st.input}", "_cx_#{st.id}", n, ci, info.in_hw)
+        ]
+
+        {lines, "_cx_#{st.id}"}
+      else
+        {[], "d_#{st.input}"}
+      end
+
+    {y_decl, y_nhwc_buf, y_post} =
+      if info.out_nchw? do
+        y_off = SymDim.to_mojo_int(Map.fetch!(offs, :y))
+
+        {
+          [
+            "        var _cy_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{y_off}).unsafe_bitcast[#{sc}](), #{y_tot}, owning=False)"
+          ],
+          "_cy_#{st.id}",
+          [
+            emit_tiled_transpose_launch(
+              st.type,
+              "_cy_#{st.id}",
+              "d_#{st.out_node}",
+              n,
+              info.out_hw,
+              co
+            )
+          ]
+        }
+      else
+        {[], "d_#{st.out_node}", []}
+      end
+
+    k_off = SymDim.to_mojo_int(Map.fetch!(offs, :k))
+
+    k_decl =
+      "            var _ck_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{k_off}).unsafe_bitcast[#{sc}](), #{k_tot}, owning=False)"
+
+    # Apple GPU branch: OHWI kernel [CO, R*S*CI] + enqueue_apple_conv2d
+    {apple_k_prep, apple_k_buf} =
+      case info.ker_layout do
+        :ohwi ->
+          {"", "d_#{st.kernel}"}
+
+        :oihw ->
+          {k_decl <>
+             "\n" <>
+             emit_tiled_transpose_launch(
+               st.type,
+               "d_#{st.kernel}",
+               "_ck_#{st.id}",
+               co,
+               ci,
+               rs,
+               "            "
+             ), "_ck_#{st.id}"}
+
+        :hwio ->
+          {k_decl <>
+             "\n" <>
+             emit_tiled_transpose_launch(
+               st.type,
+               "d_#{st.kernel}",
+               "_ck_#{st.id}",
+               1,
+               k_dim,
+               co,
+               "            "
+             ), "_ck_#{st.id}"}
+      end
+
+    # NVIDIA / AMD branch: RSCF kernel [R, S, CI, CO] + conv_gpu(filter_is_fcrs=False)
+    {non_apple_k_prep, non_apple_k_buf} =
+      case info.ker_layout do
+        :hwio ->
+          {"", "d_#{st.kernel}"}
+
+        :ohwi ->
+          {k_decl <>
+             "\n" <>
+             emit_tiled_transpose_launch(
+               st.type,
+               "d_#{st.kernel}",
+               "_ck_#{st.id}",
+               1,
+               co,
+               k_dim,
+               "            "
+             ), "_ck_#{st.id}"}
+
+        :oihw ->
+          k_grid = SymDim.to_mojo_int(SymDim.ceil_div(co * k_dim, @block_1d))
+
+          {k_decl <>
+             "\n            ctx[].enqueue_function[_dfm_gpu_conv_ker_oihw_to_rscf[#{dt}]](d_#{st.kernel}, _ck_#{st.id}, Int64(#{co}), Int64(#{ci}), Int64(#{rs}), grid_dim=#{k_grid}, block_dim=#{@block_1d})",
+           "_ck_#{st.id}"}
+      end
+
+    h_in_e = SymDim.to_mojo_int(info.h_in)
+    w_in_e = SymDim.to_mojo_int(info.w_in)
+    oh_e = SymDim.to_mojo_int(info.oh)
+    ow_e = SymDim.to_mojo_int(info.ow)
+
+    dispatch_block =
+      """
+              comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
+      #{if apple_k_prep != "", do: apple_k_prep <> "\n", else: ""}            var _cp_#{st.id} = ConvIm2colParams(Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{ci}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.sh}), Int32(#{info.sw}))
+                  var _ctx_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{x_nhwc_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, info.h_in, info.w_in, ci])})
+                  var _ctk_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{apple_k_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, k_dim])})
+                  var _cty_#{st.id} = TileTensor(#{y_nhwc_buf}, #{SymDim.to_mojo_row_major([n_out_hw, co])})
+                  enqueue_apple_conv2d[in_type=#{dt}, c_type=#{dt}](_cty_#{st.id}, _ctx_#{st.id}, _ctk_#{st.id}, _cp_#{st.id}, ctx[])
+              else:
+      #{if non_apple_k_prep != "", do: non_apple_k_prep <> "\n", else: ""}            var _ctx_#{st.id} = TileTensor(#{x_nhwc_buf}, #{SymDim.to_mojo_row_major([n, info.h_in, info.w_in, ci])})
+                  var _ctk_#{st.id} = TileTensor(#{non_apple_k_buf}, #{SymDim.to_mojo_row_major([r, s, ci, co])})
+                  var _cty_#{st.id} = TileTensor(#{y_nhwc_buf}, #{SymDim.to_mojo_row_major([n, info.oh, info.ow, co])})
+                  conv_gpu[input_type=#{dt}, filter_type=#{dt}, output_type=#{dt}, filter_is_fcrs=False](_ctx_#{st.id}, _ctk_#{st.id}, _cty_#{st.id}, IndexList[2](#{info.sh}, #{info.sw}), IndexList[2](1, 1), IndexList[4](#{info.ph}, #{info.ph}, #{info.pw}, #{info.pw}), 1, ctx[])
+      """
+      |> String.trim_trailing()
+
+    launch =
+      (x_pre ++ y_decl ++ [dispatch_block] ++ y_post)
+      |> Enum.join("\n")
+      |> guard_launch([n, info.h_in, info.w_in, info.oh, info.ow])
+
+    {"", launch}
+  end
+
+  defp emit_gpu_conv_apple_fb_im2col(st, info, scratch) do
+    dt = Types.mojo_dtype(st.type)
+    sc = Types.mojo_scalar(st.type)
+    bw = Types.byte_width(st.type)
+    offs = Map.get(scratch.conv_offsets, st.id, %{})
+    n = info.n_out
+    ci = info.c_in
+    co = info.c_out
+    r = info.r
+    s = info.s
+    rs = r * s
+    k_dim = info.k_dim
+    x_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+    k_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
+    y_tot = SymDim.to_mojo_int(SymDim.max_one(st.size))
+    h_in_e = SymDim.to_mojo_int(info.h_in)
+    w_in_e = SymDim.to_mojo_int(info.w_in)
+    oh_e = SymDim.to_mojo_int(info.oh)
+    ow_e = SymDim.to_mojo_int(info.ow)
+
+    {x_pre, x_nhwc_buf} =
+      if info.in_nchw? do
+        x_off = SymDim.to_mojo_int(Map.fetch!(offs, :x))
+
+        lines = [
+          "        var _cx_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{x_off}).unsafe_bitcast[#{sc}](), #{x_tot}, owning=False)",
+          emit_tiled_transpose_launch(st.type, "d_#{st.input}", "_cx_#{st.id}", n, ci, info.in_hw)
+        ]
+
+        {lines, "_cx_#{st.id}"}
+      else
+        {[], "d_#{st.input}"}
+      end
+
+    {k_pre, k_ohwi_buf} =
+      case info.ker_layout do
+        :ohwi ->
+          {[], "d_#{st.kernel}"}
+
+        :oihw ->
+          k_off = SymDim.to_mojo_int(Map.fetch!(offs, :k))
+
+          lines = [
+            "        var _ck_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{k_off}).unsafe_bitcast[#{sc}](), #{k_tot}, owning=False)",
+            emit_tiled_transpose_launch(st.type, "d_#{st.kernel}", "_ck_#{st.id}", co, ci, rs)
+          ]
+
+          {lines, "_ck_#{st.id}"}
+
+        :hwio ->
+          k_off = SymDim.to_mojo_int(Map.fetch!(offs, :k))
+
+          lines = [
+            "        var _ck_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{k_off}).unsafe_bitcast[#{sc}](), #{k_tot}, owning=False)",
+            emit_tiled_transpose_launch(st.type, "d_#{st.kernel}", "_ck_#{st.id}", 1, k_dim, co)
+          ]
+
+          {lines, "_ck_#{st.id}"}
+      end
+
+    {y_decl, y_nhwc_buf, y_post} =
+      if info.out_nchw? do
+        y_off = SymDim.to_mojo_int(Map.fetch!(offs, :y))
+
+        {
+          [
+            "        var _cy_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{y_off}).unsafe_bitcast[#{sc}](), #{y_tot}, owning=False)"
+          ],
+          "_cy_#{st.id}",
+          [
+            emit_tiled_transpose_launch(
+              st.type,
+              "_cy_#{st.id}",
+              "d_#{st.out_node}",
+              n,
+              info.out_hw,
+              co
+            )
+          ]
+        }
+      else
+        {[], "d_#{st.out_node}", []}
+      end
+
+    col_off = SymDim.to_mojo_int(Map.fetch!(offs, :col))
+
+    core_lines =
+      if info.col_batched? do
+        m_all = SymDim.mul(n, info.out_hw)
+        col_elems = SymDim.mul(m_all, k_dim)
+        col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
+        col_grid = SymDim.to_mojo_int(SymDim.ceil_div(col_elems, @block_1d))
+
+        mm =
+          emit_apple_fallback_matmul_call(
+            "#{st.id}_im2col",
+            dt,
+            sc,
+            "_ccol_#{st.id}",
+            k_ohwi_buf,
+            y_nhwc_buf,
+            m_all,
+            co,
+            k_dim,
+            true,
+            "        "
+          )
+
+        [
+          "        var _ccol_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{col_off}).unsafe_bitcast[#{sc}](), #{col_cnt}, owning=False)",
+          "        ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int64(0), Int64(#{SymDim.to_mojo_int(n)}), Int64(#{h_in_e}), Int64(#{w_in_e}), Int64(#{ci}), Int64(#{r}), Int64(#{s}), Int64(#{oh_e}), Int64(#{ow_e}), Int64(#{info.sh}), Int64(#{info.sw}), Int64(#{info.ph}), Int64(#{info.pw}), grid_dim=#{col_grid}, block_dim=#{@block_1d})",
+          mm
+        ]
+      else
+        col_elems = SymDim.mul(info.out_hw, k_dim)
+        col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
+        col_grid = SymDim.to_mojo_int(SymDim.ceil_div(col_elems, @block_1d))
+        y_slice_elems = SymDim.mul(info.out_hw, co)
+        y_slice_cnt = SymDim.to_mojo_int(SymDim.max_one(y_slice_elems))
+        y_slice_bytes = SymDim.to_mojo_int(SymDim.mul(y_slice_elems, bw))
+
+        mm =
+          emit_apple_fallback_matmul_call(
+            "#{st.id}_im2col",
+            dt,
+            sc,
+            "_ccol_#{st.id}",
+            k_ohwi_buf,
+            "_cy_sl_#{st.id}",
+            info.out_hw,
+            co,
+            k_dim,
+            true,
+            "            "
+          )
+
+        [
+          "        var _ccol_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{col_off}).unsafe_bitcast[#{sc}](), #{col_cnt}, owning=False)",
+          "        var _cyb_#{st.id} = Int(#{y_nhwc_buf}.unsafe_ptr())",
+          "        for _cn_#{st.id} in range(#{SymDim.to_mojo_int(n)}):",
+          "            ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int64(_cn_#{st.id}), Int64(1), Int64(#{h_in_e}), Int64(#{w_in_e}), Int64(#{ci}), Int64(#{r}), Int64(#{s}), Int64(#{oh_e}), Int64(#{ow_e}), Int64(#{info.sh}), Int64(#{info.sw}), Int64(#{info.ph}), Int64(#{info.pw}), grid_dim=#{col_grid}, block_dim=#{@block_1d})",
+          "            var _cy_sl_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_cyb_#{st.id} + _cn_#{st.id} * #{y_slice_bytes}), #{y_slice_cnt}, owning=False)",
+          mm
+        ]
+      end
+
+    launch =
+      (x_pre ++ k_pre ++ y_decl ++ core_lines ++ y_post)
+      |> Enum.join("\n")
+      |> guard_launch([n, info.h_in, info.w_in, info.oh, info.ow])
+
+    {"", launch}
+  end
+
+  defp emit_gpu_conv_fallback(st) do
     kname = "_gpu_stage_#{st.id}"
     in_sc = Types.mojo_scalar(st.input_type)
     ker_sc = Types.mojo_scalar(st.kernel_type)
     out_sc = Types.mojo_scalar(st.type)
-    acc_type = Types.compute_type(st.type)
+
+    acc_type =
+      if st.type in [{:f, 16}, {:bf, 16}], do: {:f, 32}, else: Types.compute_type(st.type)
+
     zero = Types.format_literal(0, acc_type)
 
     in_dims = Tuple.to_list(st.input_shape)
@@ -2294,7 +3342,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         acc_type
       )
 
-    out_val = Types.from_compute("_acc", st.type)
+    out_val = Types.cast_expr("_acc", acc_type, st.type)
 
     body =
       ([
@@ -3905,105 +4953,244 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kernel, launch}
   end
 
+  defp emit_gpu_transpose_tiled_helper do
+    """
+    def _dfm_gpu_transpose_tiled[dtype: DType](
+        src: Pointer[Scalar[dtype], MutAnyOrigin],
+        dst: Pointer[Scalar[dtype], MutAnyOrigin],
+        rows: Int64,
+        cols: Int64,
+        gy_fold: Int64,
+    ):
+        comptime TILE = 32
+        comptime BLOCK_ROWS = 8
+        var smem = stack_allocation[TILE * (TILE + 1), Scalar[dtype], address_space=AddressSpace.SHARED]()
+        var bx = Int(block_idx.x) * TILE
+        var b: Int
+        var by: Int
+        if gy_fold > 0:
+            var by_all = Int(block_idx.y)
+            b = by_all // Int(gy_fold)
+            by = (by_all % Int(gy_fold)) * TILE
+        else:
+            b = Int(block_idx.z)
+            by = Int(block_idx.y) * TILE
+        var tx = Int(thread_idx.x)
+        var ty = Int(thread_idx.y)
+        var r_lim = Int(rows)
+        var c_lim = Int(cols)
+        var base = b * r_lim * c_lim
+        var x = bx + tx
+        for j in range(0, TILE, BLOCK_ROWS):
+            var y = by + ty + j
+            if x < c_lim and y < r_lim:
+                smem[unsafe_offset=(ty + j) * (TILE + 1) + tx] = src[unsafe_offset=base + y * c_lim + x]
+        barrier()
+        var ox = by + tx
+        for j in range(0, TILE, BLOCK_ROWS):
+            var oy = bx + ty + j
+            if ox < r_lim and oy < c_lim:
+                dst[unsafe_offset=base + oy * r_lim + ox] = smem[unsafe_offset=tx * (TILE + 1) + (ty + j)]
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_tiled_transpose_launch(
+         type,
+         src_buf,
+         dst_buf,
+         b_dim,
+         r_dim,
+         c_dim,
+         indent \\ "        "
+       ) do
+    dt = Types.mojo_dtype(type)
+    r_e = SymDim.to_mojo_int(r_dim)
+    c_e = SymDim.to_mojo_int(c_dim)
+    b_e = SymDim.to_mojo_int(b_dim)
+    gx = SymDim.to_mojo_int(SymDim.ceil_div(c_dim, 32))
+    gy = SymDim.to_mojo_int(SymDim.ceil_div(r_dim, 32))
+
+    if SymDim.static_int?(b_dim) and b_dim <= 65_535 do
+      "#{indent}ctx[].enqueue_function[_dfm_gpu_transpose_tiled[#{dt}]](#{src_buf}, #{dst_buf}, Int64(#{r_e}), Int64(#{c_e}), Int64(0), grid_dim=(#{gx}, #{gy}, #{b_e}), block_dim=(32, 8))"
+    else
+      "#{indent}ctx[].enqueue_function[_dfm_gpu_transpose_tiled[#{dt}]](#{src_buf}, #{dst_buf}, Int64(#{r_e}), Int64(#{c_e}), Int64(#{gy}), grid_dim=(#{gx}, (#{gy}) * (#{b_e})), block_dim=(32, 8))"
+    end
+  end
+
+  defp collapse_transpose(input_shape, axes) do
+    in_dims = Tuple.to_list(input_shape)
+
+    non_one =
+      in_dims
+      |> Enum.with_index()
+      |> Enum.reject(fn {d, _i} -> SymDim.static_eq?(d, 1) end)
+
+    old_to_new =
+      non_one
+      |> Enum.with_index()
+      |> Map.new(fn {{_d, old_i}, new_i} -> {old_i, new_i} end)
+
+    dims1 = Enum.map(non_one, &elem(&1, 0))
+    axes1 = for a <- axes, Map.has_key?(old_to_new, a), do: Map.fetch!(old_to_new, a)
+
+    runs =
+      Enum.reduce(axes1, [], fn ax, acc ->
+        case acc do
+          [[prev | _] = run | rest] when ax == prev + 1 -> [[ax | run] | rest]
+          _ -> [[ax] | acc]
+        end
+      end)
+      |> Enum.map(&Enum.reverse/1)
+      |> Enum.reverse()
+
+    sorted_runs = Enum.sort_by(runs, &hd/1)
+    run_to_id = sorted_runs |> Enum.with_index() |> Map.new()
+
+    merged_dims =
+      Enum.map(sorted_runs, fn run ->
+        Enum.reduce(run, 1, fn ax, prod -> SymDim.mul(prod, Enum.at(dims1, ax)) end)
+      end)
+
+    merged_axes = Enum.map(runs, &Map.fetch!(run_to_id, &1))
+    {merged_dims, merged_axes}
+  end
+
   defp emit_gpu_transpose(st) do
     kname = "_gpu_stage_#{st.id}"
     sc = Types.mojo_scalar(st.type)
-    out_dims = Tuple.to_list(st.out_shape)
-    rank = length(out_dims)
-    out_strides = Types.row_major_strides(st.out_shape)
-    in_strides = Types.row_major_strides(st.input_shape)
+    {c_in_dims, c_axes} = collapse_transpose(st.input_shape, st.axes)
+    c_rank = length(c_axes)
 
-    src_terms =
-      st.axes
-      |> Enum.with_index()
-      |> Enum.map(fn {in_ax, out_ax} ->
-        c = Ops.coord_expr("_o", out_ax, out_dims, out_strides)
-        s = Enum.at(in_strides, in_ax)
-        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
-      end)
+    cond do
+      SymDim.static_eq?(st.size, 0) ->
+        {"", ""}
 
-    src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
+      not Types.complex_type?(st.type) and c_axes in [[1, 0], [0, 2, 1]] ->
+        {b_dim, r_dim, c_dim} =
+          case c_axes do
+            [1, 0] -> {1, Enum.at(c_in_dims, 0), Enum.at(c_in_dims, 1)}
+            [0, 2, 1] -> {Enum.at(c_in_dims, 0), Enum.at(c_in_dims, 1), Enum.at(c_in_dims, 2)}
+          end
 
-    # Vectorize 128-bit float4 copy whenever the innermost axis stays contiguous, static, and divisible by 4.
-    last_out = List.last(out_dims)
+        launch =
+          emit_tiled_transpose_launch(
+            st.type,
+            "d_#{st.input}",
+            "d_#{st.out_node}",
+            b_dim,
+            r_dim,
+            c_dim
+          )
+          |> guard_launch([b_dim, r_dim, c_dim])
 
-    vec4_inner? =
-      not Types.complex_type?(st.type) and
-        rank >= 2 and List.last(st.axes) == rank - 1 and
-        SymDim.static_int?(last_out) and rem(last_out, @vec_width) == 0 and
-        SymDim.divisible_by?(st.size, @vec_width) and not SymDim.static_eq?(st.size, 0)
+        {"", launch}
 
-    if vec4_inner? do
-      {:ok, n_vecs} = SymDim.div_exact(st.size, @vec_width)
-      grid = SymDim.to_mojo_int(SymDim.ceil_div(n_vecs, @block_1d))
+      true ->
+        out_dims = Tuple.to_list(st.out_shape)
+        out_strides = Types.row_major_strides(st.out_shape)
+        in_strides = Types.row_major_strides(st.input_shape)
 
-      body =
-        """
-            var _o = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}
-            if _o < #{SymDim.to_mojo_int(st.size)}:
-                b_out.unsafe_store[width=#{@vec_width}](_o, b_in.unsafe_load[width=#{@vec_width}](#{src_expr}))
-        """
-        |> String.trim_trailing()
+        src_terms =
+          st.axes
+          |> Enum.with_index()
+          |> Enum.map(fn {in_ax, out_ax} ->
+            c = Ops.coord_expr("_o", out_ax, out_dims, out_strides)
+            s = Enum.at(in_strides, in_ax)
+            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+          end)
 
-      {params, call_args} =
-        with_dim_params(
-          [
-            "    b_in: Pointer[#{sc}, MutAnyOrigin],",
-            "    b_out: Pointer[#{sc}, MutAnyOrigin],"
-          ],
-          ["d_#{st.input}", "d_#{st.out_node}"],
-          body
-        )
+        src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
 
-      kernel =
-        """
-        def #{kname}(
-        #{Enum.join(params, "\n")}
-        ):
-        #{body}
-        """
-        |> String.trim_trailing()
+        # Vectorize 128-bit copy whenever the collapsed innermost axis stays contiguous and divisible.
+        last_inner = if c_rank >= 1, do: Enum.at(c_in_dims, c_rank - 1), else: 1
+        max_w = max(1, div(16, Types.byte_width(st.type)))
 
-      launch =
-        "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
-        |> guard_launch([st.size])
+        vec_w =
+          if not Types.complex_type?(st.type) and c_rank >= 1 and
+               List.last(c_axes) == c_rank - 1 and SymDim.static_int?(last_inner) do
+            [max_w, 8, 4, 2]
+            |> Enum.uniq()
+            |> Enum.filter(&(&1 <= max_w and &1 >= 2))
+            |> Enum.find(fn w ->
+              rem(last_inner, w) == 0 and SymDim.divisible_by?(st.size, w)
+            end)
+          else
+            nil
+          end
 
-      {kernel, launch}
-    else
-      body =
-        """
-            var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-            if _o < #{SymDim.to_mojo_int(st.size)}:
-                b_out[unsafe_offset=_o] = b_in[unsafe_offset=#{src_expr}]
-        """
-        |> String.trim_trailing()
+        if vec_w do
+          {:ok, n_vecs} = SymDim.div_exact(st.size, vec_w)
+          grid = SymDim.to_mojo_int(SymDim.ceil_div(n_vecs, @block_1d))
 
-      {params, call_args} =
-        with_dim_params(
-          [
-            "    b_in: Pointer[#{sc}, MutAnyOrigin],",
-            "    b_out: Pointer[#{sc}, MutAnyOrigin],"
-          ],
-          [dev_arg(st.input, st.type), dev_arg(st.out_node, st.type)],
-          body
-        )
+          body =
+            """
+                var _o = Int(block_idx.x * block_dim.x + thread_idx.x) * #{vec_w}
+                if _o < #{SymDim.to_mojo_int(st.size)}:
+                    b_out.unsafe_store[width=#{vec_w}](_o, b_in.unsafe_load[width=#{vec_w}](#{src_expr}))
+            """
+            |> String.trim_trailing()
 
-      kernel =
-        """
-        def #{kname}(
-        #{Enum.join(params, "\n")}
-        ):
-        #{body}
-        """
-        |> String.trim_trailing()
+          {params, call_args} =
+            with_dim_params(
+              [
+                "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+                "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+              ],
+              ["d_#{st.input}", "d_#{st.out_node}"],
+              body
+            )
 
-      grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+          kernel =
+            """
+            def #{kname}(
+            #{Enum.join(params, "\n")}
+            ):
+            #{body}
+            """
+            |> String.trim_trailing()
 
-      launch =
-        "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
-        |> guard_launch([st.size])
+          launch =
+            "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+            |> guard_launch([st.size])
 
-      {kernel, launch}
+          {kernel, launch}
+        else
+          body =
+            """
+                var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+                if _o < #{SymDim.to_mojo_int(st.size)}:
+                    b_out[unsafe_offset=_o] = b_in[unsafe_offset=#{src_expr}]
+            """
+            |> String.trim_trailing()
+
+          {params, call_args} =
+            with_dim_params(
+              [
+                "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+                "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+              ],
+              [dev_arg(st.input, st.type), dev_arg(st.out_node, st.type)],
+              body
+            )
+
+          kernel =
+            """
+            def #{kname}(
+            #{Enum.join(params, "\n")}
+            ):
+            #{body}
+            """
+            |> String.trim_trailing()
+
+          grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+
+          launch =
+            "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+            |> guard_launch([st.size])
+
+          {kernel, launch}
+        end
     end
   end
 
@@ -6213,6 +7400,146 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp batched_float_gemm?(st),
     do: batched_gemm?(st) and st.type in [{:f, 32}, {:f, 64}, {:f, 16}, {:bf, 16}]
 
+  defp simple_fp8_gemm?(st) do
+    tuple_size(st.lhs_shape) == 2 and tuple_size(st.rhs_shape) == 2 and
+      st.c1 == [1] and st.b1 == [] and st.c2 in [[0], [1]] and st.b2 == [] and
+      st.lhs_type in [{:f8_e4m3fn, 8}, {:f, 8}] and st.rhs_type == st.lhs_type and
+      st.type in [st.lhs_type, {:f, 16}, {:bf, 16}, {:f, 32}]
+  end
+
+  defp batched_fp8_gemm?(st) do
+    r1 = tuple_size(st.lhs_shape)
+    r2 = tuple_size(st.rhs_shape)
+    nb = length(st.b1)
+
+    r1 >= 3 and r1 == r2 and nb == r1 - 2 and
+      st.b1 == Enum.to_list(0..(nb - 1)//1) and
+      st.b2 == st.b1 and
+      st.c1 == [r1 - 1] and st.c2 in [[r2 - 2], [r2 - 1]] and
+      st.lhs_type in [{:f8_e4m3fn, 8}, {:f, 8}] and st.rhs_type == st.lhs_type and
+      st.type in [st.lhs_type, {:f, 16}, {:bf, 16}, {:f, 32}]
+  end
+
+  defp emit_gpu_fp8_to_f16_helper do
+    """
+    def _dfm_gpu_fp8_to_f16[in_dt: DType](
+        src: Pointer[Scalar[in_dt], MutAnyOrigin],
+        dst: Pointer[Float16, MutAnyOrigin],
+        n: Int64,
+    ):
+        var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * 4
+        var lim = Int(n)
+        if idx + 4 <= lim:
+            dst.unsafe_store[width=4](idx, src.unsafe_load[width=4](idx).cast[DType.float32]().cast[DType.float16]())
+        else:
+            var i = idx
+            while i < lim:
+                dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]().cast[DType.float16]()
+                i += 1
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_fp8_to_f32_helper do
+    """
+    def _dfm_gpu_fp8_to_f32[in_dt: DType](
+        src: Pointer[Scalar[in_dt], MutAnyOrigin],
+        dst: Pointer[Float32, MutAnyOrigin],
+        n: Int64,
+    ):
+        var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * 4
+        var lim = Int(n)
+        if idx + 4 <= lim:
+            dst.unsafe_store[width=4](idx, src.unsafe_load[width=4](idx).cast[DType.float32]())
+        else:
+            var i = idx
+            while i < lim:
+                dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]()
+                i += 1
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_f16_to_out_helper do
+    """
+    def _dfm_gpu_f16_to_out[out_dt: DType](
+        src: Pointer[Float16, MutAnyOrigin],
+        dst: Pointer[Scalar[out_dt], MutAnyOrigin],
+        n: Int64,
+    ):
+        var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * 4
+        var lim = Int(n)
+        if idx + 4 <= lim:
+            dst.unsafe_store[width=4](idx, src.unsafe_load[width=4](idx).cast[DType.float32]().cast[out_dt]())
+        else:
+            var i = idx
+            while i < lim:
+                dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]().cast[out_dt]()
+                i += 1
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_f16_to_e5m2_helper do
+    """
+    def _dfm_gpu_f16_to_e5m2(
+        src: Pointer[Float16, MutAnyOrigin],
+        dst: Pointer[Float8_e5m2, MutAnyOrigin],
+        n: Int64,
+    ):
+        var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * 4
+        var lim = Int(n)
+        if idx + 4 <= lim:
+            dst.unsafe_store[width=4](idx, _dfm_f32_to_e5m2(src.unsafe_load[width=4](idx).cast[DType.float32]()))
+        else:
+            var i = idx
+            while i < lim:
+                dst[unsafe_offset=i] = _dfm_f32_to_e5m2(SIMD[DType.float32, 1](src[unsafe_offset=i].cast[DType.float32]()))[0]
+                i += 1
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_bf16_to_out_helper do
+    """
+    def _dfm_gpu_bf16_to_out[out_dt: DType](
+        src: Pointer[BFloat16, MutAnyOrigin],
+        dst: Pointer[Scalar[out_dt], MutAnyOrigin],
+        n: Int64,
+    ):
+        var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * 4
+        var lim = Int(n)
+        if idx + 4 <= lim:
+            dst.unsafe_store[width=4](idx, src.unsafe_load[width=4](idx).cast[DType.float32]().cast[out_dt]())
+        else:
+            var i = idx
+            while i < lim:
+                dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]().cast[out_dt]()
+                i += 1
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_bf16_to_e5m2_helper do
+    """
+    def _dfm_gpu_bf16_to_e5m2(
+        src: Pointer[BFloat16, MutAnyOrigin],
+        dst: Pointer[Float8_e5m2, MutAnyOrigin],
+        n: Int64,
+    ):
+        var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * 4
+        var lim = Int(n)
+        if idx + 4 <= lim:
+            dst.unsafe_store[width=4](idx, _dfm_f32_to_e5m2(src.unsafe_load[width=4](idx).cast[DType.float32]()))
+        else:
+            var i = idx
+            while i < lim:
+                dst[unsafe_offset=i] = _dfm_f32_to_e5m2(SIMD[DType.float32, 1](src[unsafe_offset=i].cast[DType.float32]()))[0]
+                i += 1
+    """
+    |> String.trim_trailing()
+  end
+
   defp emit_apple_gemm_fb_kernel do
     """
     def _dfm_apple_gemm_fb[dtype: DType, transpose_b: Bool = False](
@@ -6295,7 +7622,108 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp emit_linalg_gemm_2d(st, %{v14?: v14?, apple_fb?: apple_fb?}) do
+  defp emit_strict_f32_matmul_call(
+         id,
+         a_buf,
+         b_buf,
+         c_buf,
+         m,
+         n,
+         k,
+         transpose_b?,
+         v14?,
+         apple_fb?,
+         indent
+       ) do
+    if apple_fb? do
+      emit_apple_fallback_matmul_call(
+        id,
+        "DType.float32",
+        "Float32",
+        a_buf,
+        b_buf,
+        c_buf,
+        m,
+        n,
+        k,
+        transpose_b?,
+        indent
+      )
+    else
+      m_e = SymDim.to_mojo_int(m)
+      n_e = SymDim.to_mojo_int(n)
+      k_e = SymDim.to_mojo_int(k)
+      tb_str = if transpose_b?, do: "True", else: "False"
+      b_dims = if transpose_b?, do: [n, k], else: [k, n]
+
+      apple_8x8_body =
+        emit_apple_fallback_matmul_call(
+          id,
+          "DType.float32",
+          "Float32",
+          a_buf,
+          b_buf,
+          c_buf,
+          m,
+          n,
+          k,
+          transpose_b?,
+          indent <> "    "
+        )
+
+      sm100_splitk_ok? =
+        transpose_b? and is_integer(n) and n <= 256 and is_integer(k) and k >= 2048 and
+          rem(k, 4) == 0
+
+      sm100_branch =
+        if sm100_splitk_ok? do
+          sm100_call =
+            if v14?,
+              do:
+                "matmul[transpose_b=True, use_tf32=False](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])",
+              else:
+                "matmul[transpose_b=True, target=\"gpu\", use_tf32=False](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
+
+          """
+          #{indent}elif _accelerator_arch() == "sm_100":
+          #{indent}    var _ta_#{id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+          #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+          #{indent}    var _tc_#{id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
+          #{indent}    #{sm100_call}
+          """
+        else
+          ""
+        end
+
+      amd_call =
+        if v14? do
+          if transpose_b?,
+            do: "matmul[transpose_b=True](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])",
+            else: "matmul(_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
+        else
+          if transpose_b?,
+            do:
+              "matmul[transpose_b=True, target=\"gpu\"](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])",
+            else: "matmul[target=\"gpu\"](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
+        end
+
+      """
+      #{indent}comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
+      #{apple_8x8_body}
+      #{sm100_branch}#{indent}elif _accelerator_arch().startswith("gfx") or _accelerator_arch().startswith("mi"):
+      #{indent}    var _ta_#{id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+      #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+      #{indent}    var _tc_#{id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
+      #{indent}    ctx[].synchronize()
+      #{indent}    #{amd_call}
+      #{indent}else:
+      #{indent}    ctx[].enqueue_function[_dfm_apple_gemm_fb[DType.float32, #{tb_str}]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+      """
+      |> String.trim_trailing()
+    end
+  end
+
+  defp emit_linalg_gemm_2d(st, %{v14?: v14?, apple_fb?: apple_fb?, allow_tf32?: allow_tf32?}) do
     {m, k} = st.lhs_shape
     transpose_b? = simple_transpose_b?(st)
     n = if transpose_b?, do: elem(st.rhs_shape, 0), else: elem(st.rhs_shape, 1)
@@ -6305,53 +7733,480 @@ defmodule DarkFlameMaster.Codegen.GPU do
     sc = Types.mojo_scalar(st.type)
 
     launch =
-      if apple_fb? do
-        emit_apple_fallback_matmul_call(
-          st.id,
-          dt,
-          sc,
-          "d_#{st.lhs}",
-          "d_#{st.rhs}",
-          "d_#{st.out_node}",
-          m,
-          n,
-          k,
-          transpose_b?,
-          "        "
-        )
-        |> guard_launch([m, k, n])
-      else
-        mm_call =
-          cond do
-            v14? and transpose_b? ->
-              "matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+      cond do
+        not allow_tf32? and st.type == {:f, 32} ->
+          emit_strict_f32_matmul_call(
+            st.id,
+            "d_#{st.lhs}",
+            "d_#{st.rhs}",
+            "d_#{st.out_node}",
+            m,
+            n,
+            k,
+            transpose_b?,
+            v14?,
+            apple_fb?,
+            "        "
+          )
+          |> guard_launch([m, k, n])
 
-            v14? ->
-              "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+        apple_fb? ->
+          emit_apple_fallback_matmul_call(
+            st.id,
+            dt,
+            sc,
+            "d_#{st.lhs}",
+            "d_#{st.rhs}",
+            "d_#{st.out_node}",
+            m,
+            n,
+            k,
+            transpose_b?,
+            "        "
+          )
+          |> guard_launch([m, k, n])
 
-            transpose_b? ->
-              "matmul[#{tb_param}, target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+        true ->
+          mm_call =
+            cond do
+              v14? and transpose_b? ->
+                "matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
 
-            true ->
-              "matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-          end
+              v14? ->
+                "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
 
-        """
-                var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-                if ctx[].api() == "hip":
-                    ctx[].synchronize()
-                #{mm_call}
-        """
-        |> String.trim_trailing()
-        |> guard_launch([m, k, n])
+              transpose_b? ->
+                "matmul[#{tb_param}, target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+
+              true ->
+                "matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+            end
+
+          large_apple_f32? =
+            st.type == {:f, 32} and not v14? and
+              SymDim.static_int?(m) and SymDim.static_int?(n) and m >= 2048 and n >= 2048
+
+          tb_bool = if transpose_b?, do: "True", else: "False"
+
+          dispatch_call =
+            if large_apple_f32? do
+              """
+                      comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
+                          enqueue_apple_matmul[in_type=DType.float32, c_type=DType.float32, transpose_b=#{tb_bool}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[], force_split_k=Optional[Bool](False))
+                      else:
+                          #{mm_call}
+              """
+              |> String.trim_trailing()
+            else
+              "        #{mm_call}"
+            end
+
+          """
+                  var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                  var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                  var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+                  if ctx[].api() == "hip":
+                      ctx[].synchronize()
+          #{dispatch_call}
+          """
+          |> String.trim_trailing()
+          |> guard_launch([m, k, n])
       end
 
     {"", launch}
   end
 
-  defp emit_linalg_gemm_2d_fused(st, all_nodes, %{v14?: v14?, apple_fb?: apple_fb?} = cg_ctx) do
+  defp fp8_native_arch_cond({:f8_e4m3fn, 8}, include_sm90?) do
+    if include_sm90? do
+      ~s|_accelerator_arch() == "sm_89" or _accelerator_arch() == "sm_90" or _accelerator_arch() == "sm_100" or _accelerator_arch() == "mi355x"|
+    else
+      ~s|_accelerator_arch() == "sm_89" or _accelerator_arch() == "sm_100" or _accelerator_arch() == "mi355x"|
+    end
+  end
+
+  defp fp8_native_arch_cond({:f, 8}, _include_sm90?) do
+    ~s|_accelerator_arch() == "sm_89" or _accelerator_arch() == "sm_90" or _accelerator_arch() == "mi355x"|
+  end
+
+  defp emit_gpu_fp8_gemm_2d(st, scratch, %{v14?: v14?, apple_fb?: apple_fb?}) do
+    {m, k} = st.lhs_shape
+    transpose_b? = simple_transpose_b?(st)
+    n = if transpose_b?, do: elem(st.rhs_shape, 0), else: elem(st.rhs_shape, 1)
+    b_dims = if transpose_b?, do: [n, k], else: [k, n]
+    in_dt = Types.mojo_dtype(st.lhs_type)
+    in_sc = Types.mojo_scalar(st.lhs_type)
+    out_dt = Types.mojo_dtype(st.type)
+    offs = Map.fetch!(scratch.fp8_offsets, st.id)
+    a_off = SymDim.to_mojo_int(Map.fetch!(offs, :a))
+    b_off = SymDim.to_mojo_int(Map.fetch!(offs, :b))
+    a_sz = Types.shape_size(st.lhs_shape)
+    b_sz = Types.shape_size(st.rhs_shape)
+    a_cnt = SymDim.to_mojo_int(SymDim.max_one(a_sz))
+    b_cnt = SymDim.to_mojo_int(SymDim.max_one(b_sz))
+    a_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(a_sz, 4), @block_1d))
+    b_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(b_sz, 4), @block_1d))
+    a_e = SymDim.to_mojo_int(a_sz)
+    b_e = SymDim.to_mojo_int(b_sz)
+    tb_param = if transpose_b?, do: "transpose_b=True, ", else: ""
+
+    launch =
+      if st.type == {:f, 32} do
+        # Promote FP8 -> Float32 and compute directly into Float32 output buffer (zero saturation)
+        mm_lines =
+          if apple_fb? do
+            emit_apple_fallback_matmul_call(
+              "#{st.id}_fp8",
+              "DType.float32",
+              "Float32",
+              "_fa_#{st.id}",
+              "_fb_#{st.id}",
+              "d_#{st.out_node}",
+              m,
+              n,
+              k,
+              transpose_b?,
+              "        "
+            )
+          else
+            mm_call =
+              if v14?,
+                do:
+                  "matmul[#{if transpose_b?, do: "transpose_b=True", else: ""}](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+                  |> String.replace("[]", ""),
+                else:
+                  "matmul[#{tb_param}target=\"gpu\"](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+
+            """
+                    var _tfa_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                    var _tfb_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                    var _tfc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+                    if ctx[].api() == "hip":
+                        ctx[].synchronize()
+                    #{mm_call}
+            """
+            |> String.trim_trailing()
+          end
+
+        """
+                var _fa_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{a_off}).unsafe_bitcast[Float32](), #{a_cnt}, owning=False)
+                var _fb_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{b_off}).unsafe_bitcast[Float32](), #{b_cnt}, owning=False)
+                ctx[].enqueue_function[_dfm_gpu_fp8_to_f32[#{in_dt}]](d_#{st.lhs}, _fa_#{st.id}, Int64(#{a_e}), grid_dim=#{a_grid}, block_dim=#{@block_1d})
+                ctx[].enqueue_function[_dfm_gpu_fp8_to_f32[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})
+        #{mm_lines}
+        """
+        |> String.trim_trailing()
+      else
+        sm90_bf16_nt? =
+          not apple_fb? and st.lhs_type == {:f8_e4m3fn, 8} and transpose_b? and
+            st.type != {:f, 16}
+
+        {c_decl, c_buf, c_post} =
+          if st.type == {:f, 16} do
+            {[], "d_#{st.out_node}", []}
+          else
+            c_off = SymDim.to_mojo_int(Map.fetch!(offs, :c))
+            c_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+            c_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(st.size, 4), @block_1d))
+            c_e = SymDim.to_mojo_int(st.size)
+
+            out_k =
+              if st.type == {:f, 8},
+                do: "_dfm_gpu_f16_to_e5m2",
+                else: "_dfm_gpu_f16_to_out[#{out_dt}]"
+
+            {
+              [
+                "        var _fc_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[Float16](), #{c_cnt}, owning=False)"
+              ],
+              "_fc_#{st.id}",
+              [
+                "        ctx[].enqueue_function[#{out_k}](_fc_#{st.id}, d_#{st.out_node}, Int64(#{c_e}), grid_dim=#{c_grid}, block_dim=#{@block_1d})"
+              ]
+            }
+          end
+
+        cond do
+          apple_fb? ->
+            mm =
+              emit_apple_fallback_matmul_call(
+                "#{st.id}_fp8",
+                "DType.float16",
+                "Float16",
+                "_fa_#{st.id}",
+                "_fb_#{st.id}",
+                c_buf,
+                m,
+                n,
+                k,
+                transpose_b?,
+                "        "
+              )
+
+            core = [
+              "        var _fa_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{a_off}).unsafe_bitcast[Float16](), #{a_cnt}, owning=False)",
+              "        var _fb_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{b_off}).unsafe_bitcast[Float16](), #{b_cnt}, owning=False)",
+              "        ctx[].enqueue_function[_dfm_gpu_fp8_to_f16[#{in_dt}]](d_#{st.lhs}, _fa_#{st.id}, Int64(#{a_e}), grid_dim=#{a_grid}, block_dim=#{@block_1d})",
+              "        ctx[].enqueue_function[_dfm_gpu_fp8_to_f16[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})",
+              mm
+            ]
+
+            Enum.join(c_decl ++ core ++ c_post, "\n")
+
+          sm90_bf16_nt? ->
+            # On sm_90, Mojo 1.2's e4m3fn transpose_b=True WGMMA tile writer rejects Float16
+            # output (tile_io dtype constraint), while BFloat16 output compiles cleanly.
+            c_off = SymDim.to_mojo_int(Map.fetch!(offs, :c))
+            c_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+            c_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(st.size, 4), @block_1d))
+            c_e = SymDim.to_mojo_int(st.size)
+
+            out_k_f16 =
+              if st.type == {:f, 8},
+                do: "_dfm_gpu_f16_to_e5m2",
+                else: "_dfm_gpu_f16_to_out[#{out_dt}]"
+
+            out_k_bf16 =
+              if st.type == {:f, 8},
+                do: "_dfm_gpu_bf16_to_e5m2",
+                else: "_dfm_gpu_bf16_to_out[#{out_dt}]"
+
+            mm_call =
+              if v14?,
+                do:
+                  "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])",
+                else:
+                  "matmul[transpose_b=True, target=\"gpu\"](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+
+            native_cond = fp8_native_arch_cond(st.lhs_type, false)
+
+            sm90_body =
+              if st.type == {:bf, 16} do
+                """
+                            var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                            var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                            var _tfc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+                            #{mm_call}
+                """
+                |> String.trim_trailing()
+              else
+                """
+                            var _fc_#{st.id} = DeviceBuffer[DType.bfloat16](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[BFloat16](), #{c_cnt}, owning=False)
+                            var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                            var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                            var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
+                            #{mm_call}
+                            ctx[].enqueue_function[#{out_k_bf16}](_fc_#{st.id}, d_#{st.out_node}, Int64(#{c_e}), grid_dim=#{c_grid}, block_dim=#{@block_1d})
+                """
+                |> String.trim_trailing()
+              end
+
+            """
+                    comptime if #{native_cond}:
+                        var _fc_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[Float16](), #{c_cnt}, owning=False)
+                        var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                        var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                        var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
+                        if ctx[].api() == "hip":
+                            ctx[].synchronize()
+                        #{mm_call}
+                        ctx[].enqueue_function[#{out_k_f16}](_fc_#{st.id}, d_#{st.out_node}, Int64(#{c_e}), grid_dim=#{c_grid}, block_dim=#{@block_1d})
+                    elif _accelerator_arch() == "sm_90":
+            #{sm90_body}
+                    else:
+                        var _fc_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[Float16](), #{c_cnt}, owning=False)
+                        var _fa_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{a_off}).unsafe_bitcast[Float16](), #{a_cnt}, owning=False)
+                        var _fb_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{b_off}).unsafe_bitcast[Float16](), #{b_cnt}, owning=False)
+                        ctx[].enqueue_function[_dfm_gpu_fp8_to_f16[#{in_dt}]](d_#{st.lhs}, _fa_#{st.id}, Int64(#{a_e}), grid_dim=#{a_grid}, block_dim=#{@block_1d})
+                        ctx[].enqueue_function[_dfm_gpu_fp8_to_f16[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})
+                        var _tfa_#{st.id} = TileTensor(Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                        var _tfb_#{st.id} = TileTensor(Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                        var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
+                        if ctx[].api() == "hip":
+                            ctx[].synchronize()
+                        #{mm_call}
+                        ctx[].enqueue_function[#{out_k_f16}](_fc_#{st.id}, d_#{st.out_node}, Int64(#{c_e}), grid_dim=#{c_grid}, block_dim=#{@block_1d})
+            """
+            |> String.trim_trailing()
+
+          true ->
+            mm_call =
+              if v14?,
+                do:
+                  "matmul[#{if transpose_b?, do: "transpose_b=True", else: ""}](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+                  |> String.replace("[]", ""),
+                else:
+                  "matmul[#{tb_param}target=\"gpu\"](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+
+            include_sm90? = not (st.lhs_type == {:f8_e4m3fn, 8} and transpose_b?)
+            native_cond = fp8_native_arch_cond(st.lhs_type, include_sm90?)
+
+            core = [
+              """
+                      comptime if #{native_cond}:
+                          var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                          var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                          var _tfc_#{st.id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
+                          if ctx[].api() == "hip":
+                              ctx[].synchronize()
+                          #{mm_call}
+                      else:
+                          var _fa_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{a_off}).unsafe_bitcast[Float16](), #{a_cnt}, owning=False)
+                          var _fb_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{b_off}).unsafe_bitcast[Float16](), #{b_cnt}, owning=False)
+                          ctx[].enqueue_function[_dfm_gpu_fp8_to_f16[#{in_dt}]](d_#{st.lhs}, _fa_#{st.id}, Int64(#{a_e}), grid_dim=#{a_grid}, block_dim=#{@block_1d})
+                          ctx[].enqueue_function[_dfm_gpu_fp8_to_f16[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})
+                          var _tfa_#{st.id} = TileTensor(Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                          var _tfb_#{st.id} = TileTensor(Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                          var _tfc_#{st.id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
+                          if ctx[].api() == "hip":
+                              ctx[].synchronize()
+                          #{mm_call}
+              """
+              |> String.trim_trailing()
+            ]
+
+            Enum.join(c_decl ++ core ++ c_post, "\n")
+        end
+      end
+      |> guard_launch([m, k, n])
+
+    {"", launch}
+  end
+
+  defp emit_gpu_fp8_batched_gemm(st, scratch, %{v14?: v14?, apple_fb?: apple_fb?}) do
+    dims1 = Tuple.to_list(st.lhs_shape)
+    dims2 = Tuple.to_list(st.rhs_shape)
+    nb = length(st.b1)
+    transpose_b? = batched_transpose_b?(st)
+    batch_total = dims1 |> Enum.take(nb) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+    m = Enum.at(dims1, nb)
+    k = Enum.at(dims1, nb + 1)
+    n = if transpose_b?, do: Enum.at(dims2, nb), else: Enum.at(dims2, nb + 1)
+    b_dims_2d = if transpose_b?, do: [n, k], else: [k, n]
+    in_dt = Types.mojo_dtype(st.lhs_type)
+    out_dt = Types.mojo_dtype(st.type)
+    offs = Map.fetch!(scratch.fp8_offsets, st.id)
+    a_off = SymDim.to_mojo_int(Map.fetch!(offs, :a))
+    b_off = SymDim.to_mojo_int(Map.fetch!(offs, :b))
+    a_sz = Types.shape_size(st.lhs_shape)
+    b_sz = Types.shape_size(st.rhs_shape)
+    a_cnt = SymDim.to_mojo_int(SymDim.max_one(a_sz))
+    b_cnt = SymDim.to_mojo_int(SymDim.max_one(b_sz))
+    a_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(a_sz, 4), @block_1d))
+    b_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(b_sz, 4), @block_1d))
+    a_e = SymDim.to_mojo_int(a_sz)
+    b_e = SymDim.to_mojo_int(b_sz)
+    batch_e = SymDim.to_mojo_int(batch_total)
+
+    {work_dt, work_sc, work_bw, cast_fn} =
+      if st.type == {:f, 32} do
+        {"DType.float32", "Float32", 4, "_dfm_gpu_fp8_to_f32"}
+      else
+        {"DType.float16", "Float16", 2, "_dfm_gpu_fp8_to_f16"}
+      end
+
+    mk_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(m, k)))
+    kn_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(k, n)))
+    mn_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(m, n)))
+    mk_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(m, k), work_bw))
+    kn_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(k, n), work_bw))
+    mn_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(m, n), work_bw))
+
+    {c_decl, c_buf, c_post} =
+      if st.type in [{:f, 16}, {:f, 32}] do
+        {[], "d_#{st.out_node}", []}
+      else
+        c_off = SymDim.to_mojo_int(Map.fetch!(offs, :c))
+        c_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+        c_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(st.size, 4), @block_1d))
+        c_e = SymDim.to_mojo_int(st.size)
+
+        out_k =
+          if st.type == {:f, 8},
+            do: "_dfm_gpu_f16_to_e5m2",
+            else: "_dfm_gpu_f16_to_out[#{out_dt}]"
+
+        {
+          [
+            "        var _fc_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[Float16](), #{c_cnt}, owning=False)"
+          ],
+          "_fc_#{st.id}",
+          [
+            "        ctx[].enqueue_function[#{out_k}](_fc_#{st.id}, d_#{st.out_node}, Int64(#{c_e}), grid_dim=#{c_grid}, block_dim=#{@block_1d})"
+          ]
+        }
+      end
+
+    loop_lines =
+      if apple_fb? do
+        mm =
+          emit_apple_fallback_matmul_call(
+            "#{st.id}_fp8b",
+            work_dt,
+            work_sc,
+            "_va_#{st.id}",
+            "_vb_#{st.id}",
+            "_vc_#{st.id}",
+            m,
+            n,
+            k,
+            transpose_b?,
+            "            "
+          )
+
+        [
+          "        var _ba_#{st.id} = Int(_fa_#{st.id}.unsafe_ptr())",
+          "        var _bb_#{st.id} = Int(_fb_#{st.id}.unsafe_ptr())",
+          "        var _bc_#{st.id} = Int(#{c_buf}.unsafe_ptr())",
+          "        for _bi_#{st.id} in range(#{batch_e}):",
+          "            var _va_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], Pointer[#{work_sc}, MutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{mk_cnt}, owning=False)",
+          "            var _vb_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], Pointer[#{work_sc}, MutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{kn_cnt}, owning=False)",
+          "            var _vc_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], Pointer[#{work_sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)",
+          mm
+        ]
+      else
+        tb_param = if transpose_b?, do: "transpose_b=True, ", else: ""
+
+        mm_call =
+          if v14?,
+            do:
+              "matmul[#{if transpose_b?, do: "transpose_b=True", else: ""}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+              |> String.replace("[]", ""),
+            else:
+              "matmul[#{tb_param}target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+
+        [
+          "        var _ba_#{st.id} = Int(_fa_#{st.id}.unsafe_ptr())",
+          "        var _bb_#{st.id} = Int(_fb_#{st.id}.unsafe_ptr())",
+          "        var _bc_#{st.id} = Int(#{c_buf}.unsafe_ptr())",
+          "        if ctx[].api() == \"hip\":",
+          "            ctx[].synchronize()",
+          "        for _bi_#{st.id} in range(#{batch_e}):",
+          "            var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{SymDim.to_mojo_row_major([m, k])})",
+          "            var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{SymDim.to_mojo_row_major(b_dims_2d)})",
+          "            var _vc_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], Pointer[#{work_sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)",
+          "            var _tc_#{st.id} = TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})",
+          "            #{mm_call}"
+        ]
+      end
+
+    launch =
+      ([
+         "        var _fa_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], _sptr.unsafe_offset(#{a_off}).unsafe_bitcast[#{work_sc}](), #{a_cnt}, owning=False)",
+         "        var _fb_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], _sptr.unsafe_offset(#{b_off}).unsafe_bitcast[#{work_sc}](), #{b_cnt}, owning=False)",
+         "        ctx[].enqueue_function[#{cast_fn}[#{in_dt}]](d_#{st.lhs}, _fa_#{st.id}, Int64(#{a_e}), grid_dim=#{a_grid}, block_dim=#{@block_1d})",
+         "        ctx[].enqueue_function[#{cast_fn}[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})"
+       ] ++ c_decl ++ loop_lines ++ c_post)
+      |> Enum.join("\n")
+      |> guard_launch([batch_total, m, k, n])
+
+    {"", launch}
+  end
+
+  defp emit_linalg_gemm_2d_fused(
+         st,
+         all_nodes,
+         %{v14?: v14?, apple_fb?: apple_fb?, allow_tf32?: allow_tf32?} = cg_ctx
+       ) do
     dot = st.dot
     {m, k} = dot.lhs_shape
     transpose_b? = simple_transpose_b?(dot)
@@ -6365,9 +8220,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
       Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "        ", v14?)
 
     # On macOS Metal with Mojo >= 1.4, runtime host_args closures do not bind captured
-    # external MTLBuffer pointers as resident resources. Fallback Apple Silicon GPUs also
-    # dispatch directly via enqueue_apple_matmul_8x8 followed by the in-place epilogue kernel.
-    if apple_fb? or (v14? and :os.type() == {:unix, :darwin} and captured_ids != []) do
+    # external MTLBuffer pointers as resident resources. Fallback Apple Silicon GPUs and
+    # strict-IEEE f32 mode (allow_tf32: false) also dispatch GEMM + in-place epilogue.
+    if apple_fb? or (not allow_tf32? and dot.type == {:f, 32}) or
+         (v14? and :os.type() == {:unix, :darwin} and captured_ids != []) do
       {_, mm_launch} = emit_linalg_gemm_2d(%{dot | id: st.id, out_node: st.out_node}, cg_ctx)
       {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
       {ep_kernel, mm_launch <> "\n" <> ep_launch}
@@ -6519,7 +8375,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kernel, launch}
   end
 
-  defp emit_linalg_batched_gemm(st, %{v14?: v14?, apple_fb?: apple_fb?}) do
+  defp emit_linalg_batched_gemm(
+         st,
+         %{v14?: v14?, apple_fb?: apple_fb?, allow_tf32?: allow_tf32?}
+       ) do
     dims1 = Tuple.to_list(st.lhs_shape)
     dims2 = Tuple.to_list(st.rhs_shape)
     nb = length(st.b1)
@@ -6632,8 +8491,40 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
     end
 
+    strict_f32_loop_block = fn indent ->
+      mm =
+        emit_strict_f32_matmul_call(
+          "#{st.id}_sf32",
+          "_va_#{st.id}",
+          "_vb_#{st.id}",
+          "_vc_#{st.id}",
+          m,
+          n,
+          k,
+          transpose_b?,
+          v14?,
+          apple_fb?,
+          indent <> "    "
+        )
+
+      """
+      #{indent}var _ba_#{st.id} = Int(d_#{st.lhs}.unsafe_ptr())
+      #{indent}var _bb_#{st.id} = Int(d_#{st.rhs}.unsafe_ptr())
+      #{indent}var _bc_#{st.id} = Int(d_#{st.out_node}.unsafe_ptr())
+      #{indent}for _bi_#{st.id} in range(#{b_e}):
+      #{indent}    var _va_#{st.id} = DeviceBuffer[DType.float32](ctx[], Pointer[Float32, MutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{mk_cnt}, owning=False)
+      #{indent}    var _vb_#{st.id} = DeviceBuffer[DType.float32](ctx[], Pointer[Float32, MutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{kn_cnt}, owning=False)
+      #{indent}    var _vc_#{st.id} = DeviceBuffer[DType.float32](ctx[], Pointer[Float32, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)
+      #{mm}
+      """
+      |> String.trim_trailing()
+    end
+
     launch =
       cond do
+        not allow_tf32? and st.type == {:f, 32} ->
+          strict_f32_loop_block.("        ")
+
         apple_fb? ->
           apple_loop_block.("        ")
 

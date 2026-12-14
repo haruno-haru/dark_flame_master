@@ -240,6 +240,7 @@ defmodule DarkFlameMaster.Graph do
 
     {stages, temp_buffers} = build_fused_stages(nodes, order, inputs, outputs, target, opts)
     {stages, temp_buffers} = elide_view_stages(stages, nodes, temp_buffers, outputs)
+    {stages, temp_buffers} = absorb_dot_rhs_transposes(stages, temp_buffers, outputs)
 
     fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
 
@@ -2581,6 +2582,119 @@ defmodule DarkFlameMaster.Graph do
             true
         end
     end)
+  end
+
+  ## Absorb RHS Transpose into Dot (`transpose_b`)
+
+  defp absorb_dot_rhs_transposes(stages, temp_buffers, outputs) do
+    output_ids = MapSet.new(outputs, & &1.node_id)
+
+    {rewritten, eliminated} =
+      do_absorb_dot_rhs_transposes(stages, output_ids, MapSet.new())
+
+    remaining_temps =
+      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(eliminated, tmp.node_id) end)
+
+    {rewritten, remaining_temps}
+  end
+
+  defp do_absorb_dot_rhs_transposes(stages, output_ids, eliminated) do
+    consumer_counts = count_stage_consumers(stages)
+
+    case find_dot_rhs_transpose_pair(stages, output_ids, consumer_counts) do
+      nil ->
+        {stages, eliminated}
+
+      {tr_idx, dot_idx, new_c2} ->
+        {:transpose, tr_st} = Enum.at(stages, tr_idx)
+        {:dot, dot_st} = Enum.at(stages, dot_idx)
+
+        updated_dot =
+          {:dot, %{dot_st | rhs: tr_st.input, rhs_shape: tr_st.input_shape, c2: new_c2}}
+
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == tr_idx -> []
+              idx == dot_idx -> [updated_dot]
+              true -> [stage]
+            end
+          end)
+
+        do_absorb_dot_rhs_transposes(
+          new_stages,
+          output_ids,
+          MapSet.put(eliminated, tr_st.out_node)
+        )
+    end
+  end
+
+  defp find_dot_rhs_transpose_pair(stages, output_ids, consumer_counts) do
+    indexed = Enum.with_index(stages)
+
+    Enum.find_value(indexed, fn
+      {{:transpose, tr_st}, tr_idx} ->
+        tr_out = tr_st.out_node
+
+        if not MapSet.member?(output_ids, tr_out) and
+             Map.get(consumer_counts, tr_out, 0) == 1 and
+             last_two_swap_axes?(tr_st.axes) do
+          Enum.find_value(indexed, fn
+            {{:dot, dot_st}, dot_idx}
+            when dot_idx > tr_idx and dot_st.rhs == tr_out and dot_st.lhs != tr_out ->
+              case dot_rhs_transpose_flip(dot_st) do
+                {:ok, new_c2} -> {tr_idx, dot_idx, new_c2}
+                :error -> nil
+              end
+
+            _ ->
+              nil
+          end)
+        end
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp last_two_swap_axes?(axes) do
+    r = length(axes)
+    r >= 2 and axes == Enum.to_list(0..(r - 3)//1) ++ [r - 1, r - 2]
+  end
+
+  defp dot_rhs_transpose_flip(st) do
+    r1 = tuple_size(st.lhs_shape)
+    r2 = tuple_size(st.rhs_shape)
+    nb = length(st.b1)
+
+    supported_types? =
+      st.lhs_type == st.rhs_type and
+        (st.type in [{:f, 32}, {:f, 64}, {:f, 16}, {:bf, 16}] or
+           st.lhs_type in [{:f8_e4m3fn, 8}, {:f, 8}])
+
+    cond do
+      not supported_types? or r1 != r2 ->
+        :error
+
+      r1 == 2 and st.b1 == [] and st.b2 == [] and st.c1 == [1] and st.c2 == [0] ->
+        {:ok, [1]}
+
+      r1 == 2 and st.b1 == [] and st.b2 == [] and st.c1 == [1] and st.c2 == [1] ->
+        {:ok, [0]}
+
+      r1 >= 3 and nb == r1 - 2 and st.b1 == Enum.to_list(0..(nb - 1)//1) and
+        st.b2 == st.b1 and st.c1 == [r1 - 1] and st.c2 == [r2 - 2] ->
+        {:ok, [r2 - 1]}
+
+      r1 >= 3 and nb == r1 - 2 and st.b1 == Enum.to_list(0..(nb - 1)//1) and
+        st.b2 == st.b1 and st.c1 == [r1 - 1] and st.c2 == [r2 - 1] ->
+        {:ok, [r2 - 2]}
+
+      true ->
+        :error
+    end
   end
 
   ## MatMul + Epilogue Fusion

@@ -203,7 +203,8 @@ defmodule DarkFlameMaster.Dynamic do
       Keyword.get(opts, :sync, true),
       Keyword.get(opts, :output_backend, :auto),
       Keyword.get(opts, :threads, 0),
-      Keyword.get(opts, :fuse_matmul_epilogue, Keyword.get(opts, :target, :cpu) == :gpu)
+      Keyword.get(opts, :fuse_matmul_epilogue, Keyword.get(opts, :target, :cpu) == :gpu),
+      Keyword.get(opts, :allow_tf32, true)
     }
   end
 

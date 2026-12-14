@@ -95,6 +95,7 @@ defmodule DarkFlameMaster do
     * `:sync` - whether GPU invocations synchronize before returning (default `true`)
     * `:output_backend` - `:auto` (default), `DarkFlameMaster.Backend`, or `Nx.BinaryBackend`
     * `:threads` - CPU worker thread count for parallel range kernels (default `0`, auto)
+    * `:allow_tf32` - whether `f32` GPU matmul and convolution may use hardware TF32 tensor cores when available (default `true`; set `false` for strict 23-bit IEEE `f32` precision)
   """
   @spec compile(function(), list(), keyword()) :: function()
   def compile(fun, template_args, opts \\ []) when is_function(fun) and is_list(template_args) do
@@ -116,7 +117,7 @@ defmodule DarkFlameMaster do
 
   Options:
     * `:dynamic` - list of `{arg_idx, axis, sym_name}` or `{arg_idx, path, axis, sym_name}` entries
-    * All options accepted by `compile/3` (`:target`, `:device_id`, `:sync`, `:output_backend`, `:threads`)
+    * All options accepted by `compile/3` (`:target`, `:device_id`, `:sync`, `:output_backend`, `:threads`, `:allow_tf32`)
   """
   @spec jit(function(), keyword()) :: function()
   def jit(fun, opts \\ []) when is_function(fun) and is_list(opts) do
