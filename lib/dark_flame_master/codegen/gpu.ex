@@ -139,10 +139,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
         do: "from std.memory import alloc, Layout, stack_allocation",
         else: "from std.memory import alloc, Layout"
 
-    gpu_import =
-      if uses_smem?,
-        do: "from max.gpu import block_idx, block_dim, thread_idx, barrier",
-        else: "from max.gpu import block_idx, block_dim, thread_idx"
+    gpu_syms =
+      ["block_idx", "block_dim", "thread_idx"] ++
+        if(String.contains?(kernels_code, "grid_dim."), do: ["grid_dim"], else: []) ++
+        if(uses_smem?, do: ["barrier"], else: [])
+
+    gpu_import = "from max.gpu import #{Enum.join(gpu_syms, ", ")}"
 
     custom_imports =
       Graph.all_stages(graph)
@@ -2365,42 +2367,58 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_gpu_conv_nhwc_im2col_helper do
     """
-    def _dfm_gpu_conv_nhwc_im2col[dtype: DType](
+    def _dfm_gpu_conv_nhwc_im2col[dtype: DType, vec_w: Int](
         inp: Pointer[Scalar[dtype], MutAnyOrigin],
         col: Pointer[Scalar[dtype], MutAnyOrigin],
-        n_start: Int64,
-        n_cnt: Int64,
-        h_in: Int64,
-        w_in: Int64,
-        ci: Int64,
-        r_k: Int64,
-        s_k: Int64,
-        oh: Int64,
-        ow: Int64,
-        sh: Int64,
-        sw: Int64,
-        ph: Int64,
-        pw: Int64,
+        n_start: Int32,
+        n_cnt: Int32,
+        h_in: Int32,
+        w_in: Int32,
+        ci: Int32,
+        r_k: Int32,
+        s_k: Int32,
+        oh: Int32,
+        ow: Int32,
+        sh: Int32,
+        sw: Int32,
+        ph: Int32,
+        pw: Int32,
     ):
-        var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
-        var total = Int(n_cnt) * Int(oh) * Int(ow) * Int(r_k) * Int(s_k) * Int(ci)
-        if idx < total:
-            var c_i = idx % Int(ci)
-            var t1 = idx // Int(ci)
-            var ks = t1 % Int(s_k)
-            var t2 = t1 // Int(s_k)
-            var kr = t2 % Int(r_k)
-            var m = t2 // Int(r_k)
-            var o_w = m % Int(ow)
-            var t3 = m // Int(ow)
-            var o_h = t3 % Int(oh)
-            var n = Int(n_start) + (t3 // Int(oh))
-            var ih = o_h * Int(sh) - Int(ph) + kr
-            var iw = o_w * Int(sw) - Int(pw) + ks
-            var v = Scalar[dtype](0)
-            if ih >= 0 and ih < Int(h_in) and iw >= 0 and iw < Int(w_in):
-                v = inp[unsafe_offset=((n * Int(h_in) + ih) * Int(w_in) + iw) * Int(ci) + c_i]
-            col[unsafe_offset=idx] = v
+        var c_vec = (Int32(block_idx.x) * Int32(block_dim.x) + Int32(thread_idx.x)) * Int32(vec_w)
+        if c_vec >= ci:
+            return
+        var cw0 = Int32(block_idx.y) * Int32(block_dim.y) + Int32(thread_idx.y)
+        var cw_stride = Int32(grid_dim.y) * Int32(block_dim.y)
+        var total_nh = n_cnt * oh
+        var nh_stride = Int32(grid_dim.z)
+        var rs_ci = Int(r_k * s_k * ci)
+        var zvec = SIMD[dtype, vec_w](0)
+
+        var nh = Int32(block_idx.z)
+        while nh < total_nh:
+            var o_h = nh % oh
+            var n = n_start + nh // oh
+            var in_n_base = Int(n) * Int(h_in) * Int(w_in)
+            var col_nh_base = Int(nh) * Int(ow)
+
+            var cw = cw0
+            while cw < ow:
+                var col_row = (col_nh_base + Int(cw)) * rs_ci + Int(c_vec)
+                var k_off = 0
+                for kr in range(Int(r_k)):
+                    var ih = o_h * sh - ph + Int32(kr)
+                    var valid_h = ih >= 0 and ih < h_in
+                    var in_row = in_n_base + Int(ih) * Int(w_in)
+                    for ks in range(Int(s_k)):
+                        var iw = cw * sw - pw + Int32(ks)
+                        if valid_h and iw >= 0 and iw < w_in:
+                            var v = inp.unsafe_load[width=vec_w]((in_row + Int(iw)) * Int(ci) + Int(c_vec))
+                            col.unsafe_store[width=vec_w](col_row + k_off, v)
+                        else:
+                            col.unsafe_store[width=vec_w](col_row + k_off, zvec)
+                        k_off += Int(ci)
+                cw += cw_stride
+            nh += nh_stride
     """
     |> String.trim_trailing()
   end
@@ -3146,13 +3164,39 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end
 
     col_off = SymDim.to_mojo_int(Map.fetch!(offs, :col))
+    max_vec = max(1, div(16, bw))
+
+    vec_w =
+      cond do
+        is_integer(ci) and rem(ci, max_vec) == 0 -> max_vec
+        is_integer(ci) and rem(ci, 4) == 0 -> 4
+        is_integer(ci) and rem(ci, 2) == 0 -> 2
+        true -> 1
+      end
+
+    im2col_grid_setup = fn n_cnt_e, ind ->
+      [
+        "#{ind}var _cth_#{st.id} = (#{SymDim.to_mojo_int(ci)}) // #{vec_w}",
+        "#{ind}var _bdx_#{st.id} = _cth_#{st.id} if _cth_#{st.id} < 128 else 128",
+        "#{ind}if _bdx_#{st.id} < 1: _bdx_#{st.id} = 1",
+        "#{ind}var _gdx_#{st.id} = (_cth_#{st.id} + _bdx_#{st.id} - 1) // _bdx_#{st.id}",
+        "#{ind}var _bdy_cap_#{st.id} = 128 // _bdx_#{st.id}",
+        "#{ind}var _ow_i_#{st.id} = #{ow_e}",
+        "#{ind}var _bdy_#{st.id} = _bdy_cap_#{st.id} if _bdy_cap_#{st.id} < _ow_i_#{st.id} else _ow_i_#{st.id}",
+        "#{ind}if _bdy_#{st.id} < 1: _bdy_#{st.id} = 1",
+        "#{ind}var _gdy_#{st.id} = (_ow_i_#{st.id} + _bdy_#{st.id} - 1) // _bdy_#{st.id}",
+        "#{ind}if _gdy_#{st.id} > 65535: _gdy_#{st.id} = 65535",
+        "#{ind}var _gdz_#{st.id} = (#{n_cnt_e}) * (#{oh_e})",
+        "#{ind}if _gdz_#{st.id} > 65535: _gdz_#{st.id} = 65535"
+      ]
+    end
 
     core_lines =
       if info.col_batched? do
         m_all = SymDim.mul(n, info.out_hw)
         col_elems = SymDim.mul(m_all, k_dim)
         col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
-        col_grid = SymDim.to_mojo_int(SymDim.ceil_div(col_elems, @block_1d))
+        n_e = SymDim.to_mojo_int(n)
 
         mm =
           emit_apple_fallback_matmul_call(
@@ -3170,14 +3214,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
           )
 
         [
-          "        var _ccol_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{col_off}).unsafe_bitcast[#{sc}](), #{col_cnt}, owning=False)",
-          "        ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int64(0), Int64(#{SymDim.to_mojo_int(n)}), Int64(#{h_in_e}), Int64(#{w_in_e}), Int64(#{ci}), Int64(#{r}), Int64(#{s}), Int64(#{oh_e}), Int64(#{ow_e}), Int64(#{info.sh}), Int64(#{info.sw}), Int64(#{info.ph}), Int64(#{info.pw}), grid_dim=#{col_grid}, block_dim=#{@block_1d})",
-          mm
-        ]
+          "        var _ccol_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{col_off}).unsafe_bitcast[#{sc}](), #{col_cnt}, owning=False)"
+        ] ++
+          im2col_grid_setup.(n_e, "        ") ++
+          [
+            "        ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}, #{vec_w}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int32(0), Int32(#{n_e}), Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{SymDim.to_mojo_int(ci)}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.sh}), Int32(#{info.sw}), Int32(#{info.ph}), Int32(#{info.pw}), grid_dim=(_gdx_#{st.id}, _gdy_#{st.id}, _gdz_#{st.id}), block_dim=(_bdx_#{st.id}, _bdy_#{st.id}))",
+            mm
+          ]
       else
         col_elems = SymDim.mul(info.out_hw, k_dim)
         col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
-        col_grid = SymDim.to_mojo_int(SymDim.ceil_div(col_elems, @block_1d))
         y_slice_elems = SymDim.mul(info.out_hw, co)
         y_slice_cnt = SymDim.to_mojo_int(SymDim.max_one(y_slice_elems))
         y_slice_bytes = SymDim.to_mojo_int(SymDim.mul(y_slice_elems, bw))
@@ -3199,12 +3245,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         [
           "        var _ccol_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{col_off}).unsafe_bitcast[#{sc}](), #{col_cnt}, owning=False)",
-          "        var _cyb_#{st.id} = Int(#{y_nhwc_buf}.unsafe_ptr())",
-          "        for _cn_#{st.id} in range(#{SymDim.to_mojo_int(n)}):",
-          "            ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int64(_cn_#{st.id}), Int64(1), Int64(#{h_in_e}), Int64(#{w_in_e}), Int64(#{ci}), Int64(#{r}), Int64(#{s}), Int64(#{oh_e}), Int64(#{ow_e}), Int64(#{info.sh}), Int64(#{info.sw}), Int64(#{info.ph}), Int64(#{info.pw}), grid_dim=#{col_grid}, block_dim=#{@block_1d})",
-          "            var _cy_sl_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_cyb_#{st.id} + _cn_#{st.id} * #{y_slice_bytes}), #{y_slice_cnt}, owning=False)",
-          mm
-        ]
+          "        var _cyb_#{st.id} = Int(#{y_nhwc_buf}.unsafe_ptr())"
+        ] ++
+          im2col_grid_setup.("1", "        ") ++
+          [
+            "        for _cn_#{st.id} in range(#{SymDim.to_mojo_int(n)}):",
+            "            ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}, #{vec_w}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int32(_cn_#{st.id}), Int32(1), Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{SymDim.to_mojo_int(ci)}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.sh}), Int32(#{info.sw}), Int32(#{info.ph}), Int32(#{info.pw}), grid_dim=(_gdx_#{st.id}, _gdy_#{st.id}, _gdz_#{st.id}), block_dim=(_bdx_#{st.id}, _bdy_#{st.id}))",
+            "            var _cy_sl_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_cyb_#{st.id} + _cn_#{st.id} * #{y_slice_bytes}), #{y_slice_cnt}, owning=False)",
+            mm
+          ]
       end
 
     launch =
