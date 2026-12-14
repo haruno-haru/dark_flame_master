@@ -136,9 +136,13 @@ defmodule DarkFlameMaster.Codegen.Ops do
     needed = collect_needed_helpers(graph)
     uses_simd? = Enum.any?(needed, &Map.has_key?(@complex_helper_deps, &1))
 
+    cpu_fft_uses_c128? =
+      graph.target == :cpu and
+        Enum.any?(DarkFlameMaster.Graph.all_stages(graph), &match?({:fft, _}, &1))
+
     [
       if({:c, 64} in types, do: "ComplexFloat32"),
-      if({:c, 128} in types, do: "ComplexFloat64"),
+      if({:c, 128} in types or cpu_fft_uses_c128?, do: "ComplexFloat64"),
       if(uses_simd?, do: "ComplexSIMD")
     ]
     |> Enum.reject(&is_nil/1)
@@ -190,6 +194,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
          {:rms_norm, _st} ->
            ["rsqrt"]
+
+         {:fft, _st} ->
+           ["sin", "cos"]
 
          _ ->
            []

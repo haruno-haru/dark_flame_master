@@ -84,6 +84,8 @@ defmodule DarkFlameMaster.Graph do
     :dot,
     :conv,
     :triangular_solve,
+    :fft,
+    :ifft,
     :transpose,
     :slice,
     :put_slice,
@@ -303,6 +305,11 @@ defmodule DarkFlameMaster.Graph do
 
         if not SymDim.static_int?(red_size) and not SymDim.always_positive?(red_size),
           do: [{:gte, red_size, 1, "Reduction axis size must be >= 1"}],
+          else: []
+
+      {:fft, st} ->
+        if not SymDim.always_positive?(st.fft_length),
+          do: [{:gte, st.fft_length, 1, "FFT length must be >= 1"}],
           else: []
 
       _ ->
@@ -818,6 +825,32 @@ defmodule DarkFlameMaster.Graph do
         left_side: !!Keyword.get(opts, :left_side, true),
         transform_a: Keyword.get(opts, :transform_a, :none),
         args: [aid, bid],
+        shape: t.shape,
+        type: t.type
+      },
+      state
+    )
+  end
+
+  defp lower_node(
+         %Nx.Tensor{data: %Expr{id: eid, op: op, args: [tensor, opts]}} = t,
+         state
+       )
+       when op in [:fft, :ifft] do
+    {cid, state} = lower_expr(tensor, state)
+    rank = tuple_size(t.shape)
+    axis = normalize_axis(Keyword.fetch!(opts, :axis), rank)
+    fft_length = Keyword.fetch!(opts, :length)
+    eps = Keyword.get(opts, :eps, 1.0e-10) * 1.0
+
+    add_node(
+      eid,
+      %{
+        op: op,
+        axis: axis,
+        fft_length: fft_length,
+        eps: eps,
+        args: [cid],
         shape: t.shape,
         type: t.type
       },
@@ -2154,6 +2187,26 @@ defmodule DarkFlameMaster.Graph do
            size: Types.shape_size(node.shape)
          }}
 
+      op when op in [:fft, :ifft] ->
+        [cid] = node.args
+        child = Map.fetch!(nodes, cid)
+
+        {:fft,
+         %{
+           id: stage_id,
+           op: op,
+           out_node: nid,
+           input: cid,
+           input_shape: child.shape,
+           input_type: child.type,
+           out_shape: node.shape,
+           type: node.type,
+           axis: node.axis,
+           fft_length: node.fft_length,
+           eps: node.eps,
+           size: Types.shape_size(node.shape)
+         }}
+
       :dot ->
         [lid, rid] = node.args
         lhs = Map.fetch!(nodes, lid)
@@ -2517,6 +2570,7 @@ defmodule DarkFlameMaster.Graph do
   defp stage_input_ids({:sort, st}), do: [st.input]
   defp stage_input_ids({:conv, st}), do: [st.input, st.kernel]
   defp stage_input_ids({:triangular_solve, st}), do: [st.a, st.b]
+  defp stage_input_ids({:fft, st}), do: [st.input]
   defp stage_input_ids({:dot, st}), do: [st.lhs, st.rhs]
 
   defp stage_input_ids({:dot_fused, st}),

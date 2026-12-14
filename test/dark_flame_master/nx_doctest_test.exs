@@ -13,15 +13,9 @@ defmodule DarkFlameMaster.NxDoctestTest do
     :ok
   end
 
-  # FFT (pending), sub-byte dtypes (u2/u4/s2/s4), and raw pointer IPC are not yet implemented.
+  # Sub-byte dtypes (u2/u4/s2/s4) and raw pointer IPC are not supported.
   @not_supported [
     :moduledoc,
-    fft: 2,
-    ifft: 2,
-    fft2: 2,
-    ifft2: 2,
-    rfft: 2,
-    irfft: 2,
     from_pointer: 4,
     to_pointer: 2,
     # Doctests that include sub-byte (u2/u4/s2/s4) examples alongside standard types

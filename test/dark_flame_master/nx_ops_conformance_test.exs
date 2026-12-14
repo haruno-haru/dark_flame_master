@@ -535,9 +535,13 @@ defmodule DarkFlameMaster.NxOpsConformanceTest do
         assert %DarkFlameMaster.Backend{device: ^device} = s.data
         assert_all_close(s, Nx.sort(ref, axis: 1, direction: :desc), atol: 1.0e-5, rtol: 1.0e-5)
 
-        assert_raise ArgumentError, ~r/complex numbers \/ FFT/, fn ->
-          Nx.fft(a)
-        end
+        f = Nx.fft(a)
+        assert %DarkFlameMaster.Backend{device: ^device} = f.data
+
+        assert_all_close(f, Nx.fft(Nx.backend_copy(a, Nx.BinaryBackend)),
+          atol: 1.0e-5,
+          rtol: 1.0e-5
+        )
       end
     end
   end

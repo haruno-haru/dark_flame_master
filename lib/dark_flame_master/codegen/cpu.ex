@@ -87,7 +87,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
         ""
       end
 
-    [imports, cpu_ctx_alias, helper_defs, body_code]
+    fft_helpers = if uses_fft?(graph), do: emit_cpu_fft_helpers(), else: ""
+
+    [imports, cpu_ctx_alias, helper_defs, fft_helpers, body_code]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
   end
@@ -135,6 +137,114 @@ defmodule DarkFlameMaster.Codegen.CPU do
       {:dot, st} -> batched_float_gemm?(st)
       _ -> false
     end)
+  end
+
+  defp uses_fft?(graph) do
+    Enum.any?(Graph.all_stages(graph), &match?({:fft, _}, &1))
+  end
+
+  defp emit_cpu_fft_helpers do
+    """
+    def _dfm_cpu_fft_radix2(mut buf: List[ComplexFloat64], n: Int, sign: Float64):
+        comptime _TWO_PI = Float64(6.283185307179586476925286766559)
+        var j = 0
+        for i in range(1, n):
+            var bit = n >> 1
+            while (j & bit) != 0:
+                j ^= bit
+                bit >>= 1
+            j ^= bit
+            if i < j:
+                var tmp = buf[i]
+                buf[i] = buf[j]
+                buf[j] = tmp
+        var half = 1
+        while half < n:
+            var step = half << 1
+            var ang_step = (sign * _TWO_PI) / Float64(step)
+            for blk in range(0, n, step):
+                for k in range(half):
+                    var w = ComplexFloat64(Float64(1.0), Float64(0.0))
+                    if half == 2 and k == 1:
+                        w = ComplexFloat64(Float64(0.0), sign)
+                    elif k != 0:
+                        var a = ang_step * Float64(k)
+                        w = ComplexFloat64(cos(a), sin(a))
+                    var u = buf[blk + k]
+                    var v = w * buf[blk + k + half]
+                    buf[blk + k] = u + v
+                    buf[blk + k + half] = u - v
+            half = step
+
+    def _dfm_cpu_fft_1d(
+        in_buf: List[ComplexFloat64],
+        mut out_buf: List[ComplexFloat64],
+        n: Int,
+        is_inv: Bool,
+        eps: Float64,
+    ):
+        comptime _PI = Float64(3.1415926535897932384626433832795)
+        comptime _TWO_PI = Float64(6.283185307179586476925286766559)
+        var sign = Float64(1.0) if is_inv else Float64(-1.0)
+        if n <= 1:
+            if n == 1:
+                out_buf[0] = in_buf[0]
+        elif (n & (n - 1)) == 0:
+            for i in range(n):
+                out_buf[i] = in_buf[i]
+            _dfm_cpu_fft_radix2(out_buf, n, sign)
+        elif n <= 64:
+            var ang_base = (sign * _TWO_PI) / Float64(n)
+            for k in range(n):
+                var acc = ComplexFloat64(Float64(0.0), Float64(0.0))
+                for j in range(n):
+                    var jk = (j * k) % n
+                    if jk == 0:
+                        acc = acc + in_buf[j]
+                    else:
+                        var a = ang_base * Float64(jk)
+                        acc = acc + in_buf[j] * ComplexFloat64(cos(a), sin(a))
+                out_buf[k] = acc
+        else:
+            var m = 1
+            while m < 2 * n - 1:
+                m <<= 1
+            var w = List[ComplexFloat64](length=n, fill=ComplexFloat64(Float64(0.0), Float64(0.0)))
+            var a = List[ComplexFloat64](length=m, fill=ComplexFloat64(Float64(0.0), Float64(0.0)))
+            var b = List[ComplexFloat64](length=m, fill=ComplexFloat64(Float64(0.0), Float64(0.0)))
+            var two_n = 2 * n
+            for k in range(n):
+                var k2 = (k * k) % two_n
+                var ang = (sign * _PI * Float64(k2)) / Float64(n)
+                var wk = ComplexFloat64(cos(ang), sin(ang))
+                w[k] = wk
+                a[k] = in_buf[k] * wk
+                var wkc = wk.conj()
+                b[k] = wkc
+                if k > 0:
+                    b[m - k] = wkc
+            _dfm_cpu_fft_radix2(a, m, Float64(-1.0))
+            _dfm_cpu_fft_radix2(b, m, Float64(-1.0))
+            for i in range(m):
+                a[i] = a[i] * b[i]
+            _dfm_cpu_fft_radix2(a, m, Float64(1.0))
+            var inv_m = Float64(1.0) / Float64(m)
+            for k in range(n):
+                var c = a[k] * w[k]
+                out_buf[k] = ComplexFloat64(c.re * inv_m, c.im * inv_m)
+        if is_inv and n > 0:
+            var inv_n = Float64(1.0) / Float64(n)
+            for k in range(n):
+                out_buf[k] = ComplexFloat64(out_buf[k].re * inv_n, out_buf[k].im * inv_n)
+        for k in range(n):
+            var v = out_buf[k]
+            if abs(v.re) <= eps:
+                v.re = Float64(0.0)
+            if abs(v.im) <= eps:
+                v.im = Float64(0.0)
+            out_buf[k] = v
+    """
+    |> String.trim_trailing()
   end
 
   ## Single-stage parallel range fast path (multi-core pthread fan-out + per-core SIMD)
@@ -453,6 +563,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_stage({:triangular_solve, st}, _all_nodes, _buf_map, _v14?) do
     emit_triangular_solve(st)
+  end
+
+  defp emit_stage({:fft, st}, _all_nodes, _buf_map, _v14?) do
+    emit_fft(st)
   end
 
   defp emit_stage({:dot, st}, _all_nodes, _buf_map, v14?) do
@@ -1379,6 +1493,86 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 b_#{st.out_node}[unsafe_offset=#{bx_off.("_i")}] = #{x_i}
     """
     |> String.trim_trailing()
+  end
+
+  defp emit_fft(st) do
+    if SymDim.static_eq?(st.size, 0) do
+      "    # stage #{st.id}: #{st.op} (empty)"
+    else
+      in_dims = Tuple.to_list(st.input_shape)
+      out_dims = Tuple.to_list(st.out_shape)
+      in_strides = Types.row_major_strides(st.input_shape)
+      out_strides = Types.row_major_strides(st.out_shape)
+      rank = length(in_dims)
+      axis = st.axis
+
+      in_axis_len = Enum.at(in_dims, axis)
+      in_axis_stride = Enum.at(in_strides, axis)
+      out_axis_stride = Enum.at(out_strides, axis)
+
+      other_axes = Enum.to_list(0..(rank - 1)//1) -- [axis]
+      other_dims = Enum.map(other_axes, &Enum.at(out_dims, &1))
+      other_strides = Types.row_major_strides(List.to_tuple(other_dims))
+      outer_size = Types.shape_size(List.to_tuple(other_dims))
+
+      in_base_terms =
+        other_axes
+        |> Enum.with_index()
+        |> Enum.map(fn {ax, pos} ->
+          c = Ops.coord_expr("_s", pos, other_dims, other_strides)
+          s = Enum.at(in_strides, ax)
+          if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+        end)
+
+      out_base_terms =
+        other_axes
+        |> Enum.with_index()
+        |> Enum.map(fn {ax, pos} ->
+          c = Ops.coord_expr("_s", pos, other_dims, other_strides)
+          s = Enum.at(out_strides, ax)
+          if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+        end)
+
+      in_base_expr = if in_base_terms == [], do: "0", else: Enum.join(in_base_terms, " + ")
+      out_base_expr = if out_base_terms == [], do: "0", else: Enum.join(out_base_terms, " + ")
+
+      n_e = SymDim.to_mojo_int(st.fft_length)
+      in_len_e = SymDim.to_mojo_int(in_axis_len)
+      in_stride_e = SymDim.to_mojo_int(in_axis_stride)
+      out_stride_e = SymDim.to_mojo_int(out_axis_stride)
+      outer_e = SymDim.to_mojo_int(outer_size)
+
+      in_elem =
+        Types.cast_expr(
+          "b_#{st.input}[unsafe_offset=_in_base + _k * #{in_stride_e}]",
+          st.input_type,
+          {:c, 128}
+        )
+
+      out_elem = Types.cast_expr("_fft_out_#{st.id}[_k]", {:c, 128}, st.type)
+      is_inv = if st.op == :ifft, do: "True", else: "False"
+      eps_lit = Types.format_literal(st.eps, {:f, 64})
+
+      """
+          # stage #{st.id}: #{st.op}
+          var _fft_n_#{st.id} = #{n_e}
+          if _fft_n_#{st.id} > 0:
+              var _fft_in_#{st.id} = List[ComplexFloat64](length=_fft_n_#{st.id}, fill=ComplexFloat64(Float64(0.0), Float64(0.0)))
+              var _fft_out_#{st.id} = List[ComplexFloat64](length=_fft_n_#{st.id}, fill=ComplexFloat64(Float64(0.0), Float64(0.0)))
+              var _copy_len_#{st.id} = min(_fft_n_#{st.id}, #{in_len_e})
+              for _s in range(#{outer_e}):
+                  var _in_base = #{in_base_expr}
+                  var _out_base = #{out_base_expr}
+                  for _k in range(_copy_len_#{st.id}):
+                      _fft_in_#{st.id}[_k] = #{in_elem}
+                  for _k in range(_copy_len_#{st.id}, _fft_n_#{st.id}):
+                      _fft_in_#{st.id}[_k] = ComplexFloat64(Float64(0.0), Float64(0.0))
+                  _dfm_cpu_fft_1d(_fft_in_#{st.id}, _fft_out_#{st.id}, _fft_n_#{st.id}, #{is_inv}, #{eps_lit})
+                  for _k in range(_fft_n_#{st.id}):
+                      b_#{st.out_node}[unsafe_offset=_out_base + _k * #{out_stride_e}] = #{out_elem}
+      """
+      |> String.trim_trailing()
+    end
   end
 
   ## Dot / MatMul

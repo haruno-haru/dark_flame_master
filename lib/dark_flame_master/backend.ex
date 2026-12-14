@@ -89,11 +89,6 @@ defmodule DarkFlameMaster.Backend do
     :logical_xor
   ]
 
-  @unsupported_complex_ops [
-    fft: 3,
-    ifft: 3
-  ]
-
   @impl true
   def init(opts) do
     opts = Keyword.validate!(opts, device: :gpu, device_id: 0)
@@ -745,15 +740,24 @@ defmodule DarkFlameMaster.Backend do
     end
   end
 
-  for {op, arity} <- @unsupported_complex_ops do
-    args = Macro.generate_arguments(arity, __MODULE__)
-
+  for op <- [:fft, :ifft] do
     @impl true
-    def unquote(op)(unquote_splicing(args)) do
-      _ = [unquote_splicing(args)]
+    def unquote(op)(%T{} = out, %T{} = tensor, opts) do
+      {device, _device_id} = target = infer_target([tensor])
+      Types.validate_target_type!(out.type, device)
+      Types.validate_target_type!(tensor.type, device)
 
-      raise ArgumentError,
-            "#{unquote(op)}/#{unquote(arity)} (complex numbers / FFT) is not yet supported on DarkFlameMaster.Backend"
+      if Types.shape_size(out.shape) == 0 do
+        empty_tensor(out, target)
+      else
+        out_tmpl = Nx.to_template(out)
+
+        jit_op(
+          target,
+          fn t -> apply(Nx.Defn.Expr, unquote(op), [out_tmpl, t, opts]) end,
+          [tensor]
+        )
+      end
     end
   end
 
