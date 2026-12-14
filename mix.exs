@@ -94,7 +94,9 @@ defmodule DarkFlameMaster.MixProject do
           DarkFlameMaster.Backend,
           DarkFlameMaster.Compiler,
           DarkFlameMaster.Dynamic,
-          DarkFlameMaster.DynamicTemplate
+          DarkFlameMaster.DynamicTemplate,
+          DarkFlameMaster.Quantization,
+          DarkFlameMaster.QuantizedWeight
         ],
         "GPU & Runtime": [
           DarkFlameMaster.GPU,

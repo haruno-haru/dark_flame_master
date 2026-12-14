@@ -304,6 +304,17 @@ defmodule DarkFlameMaster.Dynamic do
     {Enum.reverse(list_rev), seen}
   end
 
+  defp extract_key_node(%DarkFlameMaster.QuantizedWeight{} = qw, arg_idx, path, dyn_map, seen) do
+    {_, {_, leaves_rev, seen}} =
+      Nx.Container.traverse(qw, {0, [], seen}, fn el, {i, acc, s} ->
+        {k, s} = extract_key_node(el, arg_idx, path ++ [i], dyn_map, s)
+        {el, {i + 1, [k | acc], s}}
+      end)
+
+    meta = {qw.bits, qw.group_size, qw.mode, qw.shape, qw.type}
+    {{:struct, DarkFlameMaster.QuantizedWeight, meta, Enum.reverse(leaves_rev)}, seen}
+  end
+
   defp extract_key_node(%mod{} = struct, arg_idx, path, dyn_map, seen) do
     {_, {_, leaves_rev, seen}} =
       Nx.Container.traverse(struct, {0, [], seen}, fn el, {i, acc, s} ->
@@ -907,9 +918,17 @@ defmodule DarkFlameMaster.Dynamic do
         fft_len = elem(out_shape, base.axis)
         {%{base | shape: out_shape, fft_length: fft_len}, axis_nonneg_guards(out_shape)}
 
-      op when op in [:eigh, :svd] ->
+      op when op in [:eigh, :svd, :quant_quantize, :quant_dequantize] ->
         out_shape = solve_shape_axes!(probe_nodes, points, op)
         {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
+
+      :quant_matmul ->
+        out_shape = solve_shape_axes!(probe_nodes, points, :quant_matmul)
+        [x_id | _] = base.args
+        x_shape = Map.fetch!(sym_nodes, x_id).shape
+        k_dim = elem(x_shape, tuple_size(x_shape) - 1)
+        n_dim = elem(out_shape, tuple_size(out_shape) - 1)
+        {%{base | shape: out_shape, n: n_dim, k: k_dim}, axis_nonneg_guards(out_shape)}
 
       :reverse ->
         [cid] = base.args

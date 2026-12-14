@@ -4,7 +4,7 @@ defmodule DarkFlameMaster.Graph do
   Mojo 1.2 CPU SIMD and GPU code generation.
   """
 
-  alias DarkFlameMaster.{CustomKernel, SymDim, Types}
+  alias DarkFlameMaster.{CustomKernel, Quantization, SymDim, Types}
   alias Nx.Defn.{Composite, Expr}
 
   @unary_ops [
@@ -88,6 +88,9 @@ defmodule DarkFlameMaster.Graph do
     :ifft,
     :eigh,
     :svd,
+    :quant_quantize,
+    :quant_dequantize,
+    :quant_matmul,
     :transpose,
     :slice,
     :put_slice,
@@ -241,6 +244,7 @@ defmodule DarkFlameMaster.Graph do
     {stages, temp_buffers} = build_fused_stages(nodes, order, inputs, outputs, target, opts)
     {stages, temp_buffers} = elide_view_stages(stages, nodes, temp_buffers, outputs)
     {stages, temp_buffers} = absorb_dot_rhs_transposes(stages, temp_buffers, outputs)
+    {stages, temp_buffers} = fuse_quant_matmul_stages(stages, temp_buffers, outputs)
 
     fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
 
@@ -1162,6 +1166,42 @@ defmodule DarkFlameMaster.Graph do
                   "DarkFlameMaster custom Mojo kernel #{inspect(label)} has no #{inspect(state.target)} implementation and no :fallback"
         end
 
+      %Quantization.Dequantize{} = spec ->
+        Types.validate_target_type!(t.type, state.target)
+
+        add_node(
+          eid,
+          %{
+            op: :quant_dequantize,
+            bits: spec.bits,
+            group_size: spec.group_size,
+            mode: spec.mode,
+            args: arg_ids,
+            shape: t.shape,
+            type: t.type
+          },
+          state
+        )
+
+      %Quantization.MatMul{} = spec ->
+        Types.validate_target_type!(t.type, state.target)
+
+        add_node(
+          eid,
+          %{
+            op: :quant_matmul,
+            bits: spec.bits,
+            group_size: spec.group_size,
+            mode: spec.mode,
+            n: spec.n,
+            k: spec.k,
+            args: arg_ids,
+            shape: t.shape,
+            type: t.type
+          },
+          state
+        )
+
       _other_nx_block ->
         lower_inlined_block_body(traced_res, arg_ids, eid, state)
     end
@@ -1299,6 +1339,43 @@ defmodule DarkFlameMaster.Graph do
                     op: :svd,
                     max_iter: spec.max_iter,
                     full_matrices?: !!spec.full_matrices?,
+                    group_id: block_eid,
+                    output_index: idx,
+                    output_ids: all_out_ids,
+                    args: arg_ids,
+                    shape: leaf.shape,
+                    type: leaf.type
+                  }
+
+                  %{
+                    acc
+                    | next_id: nid + 1,
+                      nodes: Map.put(acc.nodes, nid, node),
+                      order: [nid | acc.order]
+                  }
+                end)
+
+              state = put_in(state.block_tuple_outputs[block_eid], all_out_ids)
+              {all_out_ids, state}
+
+            %Quantization.Quantize{} = spec ->
+              Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
+              k_outs = length(tuple_list)
+              base_id = state.next_id
+              all_out_ids = Enum.to_list(base_id..(base_id + k_outs - 1))
+
+              state =
+                tuple_list
+                |> Enum.with_index()
+                |> Enum.reduce(state, fn {leaf, idx}, acc ->
+                  nid = base_id + idx
+
+                  node = %{
+                    id: nid,
+                    op: :quant_quantize,
+                    bits: spec.bits,
+                    group_size: spec.group_size,
+                    mode: spec.mode,
                     group_id: block_eid,
                     output_index: idx,
                     output_ids: all_out_ids,
@@ -1832,7 +1909,8 @@ defmodule DarkFlameMaster.Graph do
           not MapSet.member?(materialized, nid) or MapSet.member?(input_ids, nid) ->
             {acc, idx}
 
-          node.op in [:custom_kernel, :eigh, :svd, :cond, :while] and node.output_index != 0 ->
+          node.op in [:custom_kernel, :eigh, :svd, :quant_quantize, :cond, :while] and
+              node.output_index != 0 ->
             # Secondary outputs of a multi-output op are produced by output_index 0's stage.
             {acc, idx}
 
@@ -1893,6 +1971,8 @@ defmodule DarkFlameMaster.Graph do
       build_fused_stages(nodes, sub.order, sub_inputs, sub_outputs, target, opts)
 
     {stages, temp_buffers} = elide_view_stages(stages, nodes, temp_buffers, sub_outputs)
+    {stages, temp_buffers} = absorb_dot_rhs_transposes(stages, temp_buffers, sub_outputs)
+    {stages, temp_buffers} = fuse_quant_matmul_stages(stages, temp_buffers, sub_outputs)
 
     fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
 
@@ -2341,6 +2421,101 @@ defmodule DarkFlameMaster.Graph do
            size: Types.shape_size(in_node.shape)
          }}
 
+      :quant_quantize ->
+        [in_id] = node.args
+        in_node = Map.fetch!(nodes, in_id)
+        in_dims = Tuple.to_list(in_node.shape)
+        k = List.last(in_dims)
+        rows = Enum.drop(in_dims, -1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        {packed_id, scales_id, biases_id} =
+          case node.output_ids do
+            [p_id, s_id, b_id] -> {p_id, s_id, b_id}
+            [p_id, s_id] -> {p_id, s_id, nil}
+          end
+
+        {:quant_quantize,
+         %{
+           id: stage_id,
+           out_node: packed_id,
+           outputs: node.output_ids,
+           packed_node: packed_id,
+           scales_node: scales_id,
+           biases_node: biases_id,
+           input: in_id,
+           input_shape: in_node.shape,
+           input_type: in_node.type,
+           type: in_node.type,
+           rows: rows,
+           k: k,
+           bits: node.bits,
+           group_size: node.group_size,
+           mode: node.mode,
+           size: Types.shape_size(in_node.shape)
+         }}
+
+      :quant_dequantize ->
+        {packed_id, scales_id, biases_id} =
+          case node.args do
+            [p_id, s_id, b_id] -> {p_id, s_id, b_id}
+            [p_id, s_id] -> {p_id, s_id, nil}
+          end
+
+        out_dims = Tuple.to_list(node.shape)
+        k = List.last(out_dims)
+        rows = Enum.drop(out_dims, -1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        {:quant_dequantize,
+         %{
+           id: stage_id,
+           out_node: nid,
+           packed: packed_id,
+           scales: scales_id,
+           biases: biases_id,
+           out_shape: node.shape,
+           rows: rows,
+           k: k,
+           bits: node.bits,
+           group_size: node.group_size,
+           mode: node.mode,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :quant_matmul ->
+        {x_id, packed_id, scales_id, biases_id} =
+          case node.args do
+            [xi, p_id, s_id, b_id] -> {xi, p_id, s_id, b_id}
+            [xi, p_id, s_id] -> {xi, p_id, s_id, nil}
+          end
+
+        x_node = Map.fetch!(nodes, x_id)
+        scales_node = Map.fetch!(nodes, scales_id)
+        x_dims = Tuple.to_list(x_node.shape)
+        m = Enum.drop(x_dims, -1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        {:quant_matmul,
+         %{
+           id: stage_id,
+           out_node: nid,
+           x: x_id,
+           packed: packed_id,
+           scales: scales_id,
+           biases: biases_id,
+           x_shape: x_node.shape,
+           x_type: x_node.type,
+           scale_type: scales_node.type,
+           out_shape: node.shape,
+           type: node.type,
+           m: m,
+           n: node.n,
+           k: node.k,
+           bits: node.bits,
+           group_size: node.group_size,
+           mode: node.mode,
+           size: Types.shape_size(node.shape)
+         }}
+
       :dot ->
         [lid, rid] = node.args
         lhs = Map.fetch!(nodes, lid)
@@ -2706,6 +2881,136 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
+  ## Fuse `dequantize(qw) |> Nx.dot` into `:quant_matmul`
+
+  defp fuse_quant_matmul_stages(stages, temp_buffers, outputs) do
+    output_ids = MapSet.new(outputs, & &1.node_id)
+
+    {rewritten, eliminated} =
+      do_fuse_quant_matmul_stages(stages, output_ids, MapSet.new())
+
+    remaining_temps =
+      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(eliminated, tmp.node_id) end)
+
+    {rewritten, remaining_temps}
+  end
+
+  defp do_fuse_quant_matmul_stages(stages, output_ids, eliminated) do
+    consumer_counts = count_stage_consumers(stages)
+
+    case find_quant_dequant_dot_pair(stages, output_ids, consumer_counts) do
+      nil ->
+        {stages, eliminated}
+
+      {dq_idx, tr_idx, dot_idx, dq_st, dot_st, drop_ids} ->
+        {n, k} = dq_st.out_shape
+        lhs_dims = Tuple.to_list(dot_st.lhs_shape)
+        m = Enum.drop(lhs_dims, -1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        qmm_stage =
+          {:quant_matmul,
+           %{
+             id: dot_st.id,
+             out_node: dot_st.out_node,
+             x: dot_st.lhs,
+             packed: dq_st.packed,
+             scales: dq_st.scales,
+             biases: dq_st.biases,
+             x_shape: dot_st.lhs_shape,
+             x_type: dot_st.lhs_type,
+             scale_type: dq_st.type,
+             out_shape: dot_st.out_shape,
+             type: dot_st.type,
+             m: m,
+             n: n,
+             k: k,
+             bits: dq_st.bits,
+             group_size: dq_st.group_size,
+             mode: dq_st.mode,
+             size: dot_st.size
+           }}
+
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == dq_idx -> []
+              idx == tr_idx -> []
+              idx == dot_idx -> [qmm_stage]
+              true -> [stage]
+            end
+          end)
+
+        new_elim = Enum.reduce(drop_ids, eliminated, &MapSet.put(&2, &1))
+        do_fuse_quant_matmul_stages(new_stages, output_ids, new_elim)
+    end
+  end
+
+  defp find_quant_dequant_dot_pair(stages, output_ids, consumer_counts) do
+    indexed = Enum.with_index(stages)
+    valid_types = [{:f, 16}, {:bf, 16}, {:f, 32}]
+
+    Enum.find_value(indexed, fn
+      {{:quant_dequantize, dq_st}, dq_idx} ->
+        w_id = dq_st.out_node
+
+        if tuple_size(dq_st.out_shape) == 2 and
+             dq_st.type in valid_types and
+             not MapSet.member?(output_ids, w_id) and
+             Map.get(consumer_counts, w_id, 0) == 1 do
+          # Case 1: direct dequantize(qw) -> Nx.dot(x, [-1], w, [1])
+          direct =
+            Enum.find_value(indexed, fn
+              {{:dot, dot_st}, dot_idx}
+              when dot_idx > dq_idx and dot_st.rhs == w_id and dot_st.lhs != w_id ->
+                r1 = tuple_size(dot_st.lhs_shape)
+
+                if r1 >= 1 and dot_st.b1 == [] and dot_st.b2 == [] and
+                     dot_st.c1 == [r1 - 1] and dot_st.c2 == [1] and
+                     dot_st.lhs_type in valid_types and dot_st.type in valid_types do
+                  {dq_idx, nil, dot_idx, dq_st, dot_st, [w_id]}
+                end
+
+              _ ->
+                nil
+            end)
+
+          # Case 2: dequantize(qw) -> transpose([1, 0]) -> Nx.dot(x, [-1], wt, [0])
+          direct ||
+            Enum.find_value(indexed, fn
+              {{:transpose, tr_st}, tr_idx}
+              when tr_idx > dq_idx and tr_st.input == w_id and tr_st.axes == [1, 0] ->
+                tr_id = tr_st.out_node
+
+                if not MapSet.member?(output_ids, tr_id) and
+                     Map.get(consumer_counts, tr_id, 0) == 1 do
+                  Enum.find_value(indexed, fn
+                    {{:dot, dot_st}, dot_idx}
+                    when dot_idx > tr_idx and dot_st.rhs == tr_id and dot_st.lhs != tr_id ->
+                      r1 = tuple_size(dot_st.lhs_shape)
+
+                      if r1 >= 1 and dot_st.b1 == [] and dot_st.b2 == [] and
+                           dot_st.c1 == [r1 - 1] and dot_st.c2 == [0] and
+                           dot_st.lhs_type in valid_types and dot_st.type in valid_types do
+                        {dq_idx, tr_idx, dot_idx, dq_st, dot_st, [w_id, tr_id]}
+                      end
+
+                    _ ->
+                      nil
+                  end)
+                end
+
+              _ ->
+                nil
+            end)
+        end
+
+      _ ->
+        nil
+    end)
+  end
+
   ## MatMul + Epilogue Fusion
 
   defp fuse_matmul_epilogues(stages, nodes, temp_buffers, outputs) do
@@ -2820,6 +3125,18 @@ defmodule DarkFlameMaster.Graph do
   defp stage_input_ids({:fft, st}), do: [st.input]
   defp stage_input_ids({:eigh, st}), do: [st.input]
   defp stage_input_ids({:svd, st}), do: [st.input]
+  defp stage_input_ids({:quant_quantize, st}), do: [st.input]
+
+  defp stage_input_ids({:quant_dequantize, st}),
+    do: if(st.biases, do: [st.packed, st.scales, st.biases], else: [st.packed, st.scales])
+
+  defp stage_input_ids({:quant_matmul, st}),
+    do:
+      if(st.biases,
+        do: [st.x, st.packed, st.scales, st.biases],
+        else: [st.x, st.packed, st.scales]
+      )
+
   defp stage_input_ids({:dot, st}), do: [st.lhs, st.rhs]
 
   defp stage_input_ids({:dot_fused, st}),

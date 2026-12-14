@@ -35,7 +35,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
         String.contains?(body_code, "_dfm_cpu_cast_from_f32_serial[")
 
     cast_helpers = if uses_cast_helpers?, do: emit_cpu_f16_cast_helpers(), else: ""
-    all_cpu_code = cast_helpers <> "\n" <> body_code
+    quant_helpers = emit_cpu_quant_helpers(graph)
+    all_cpu_code = cast_helpers <> "\n" <> quant_helpers <> "\n" <> body_code
 
     needs_cpu_ctx? = needs_cpu_ctx?(graph)
     uses_coord? = uses_fused_matmul? or String.contains?(body_code, "Coord(")
@@ -109,7 +110,16 @@ defmodule DarkFlameMaster.Codegen.CPU do
     fft_helpers = if uses_fft?(graph), do: emit_cpu_fft_helpers(), else: ""
     linalg_helpers = emit_cpu_linalg_helpers(graph)
 
-    [imports, cpu_ctx_alias, helper_defs, cast_helpers, fft_helpers, linalg_helpers, body_code]
+    [
+      imports,
+      cpu_ctx_alias,
+      helper_defs,
+      cast_helpers,
+      quant_helpers,
+      fft_helpers,
+      linalg_helpers,
+      body_code
+    ]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
   end
@@ -141,6 +151,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
     Enum.any?(Graph.all_stages(graph), fn
       {:rms_norm, _} -> true
       {:softmax, _} -> true
+      {:quant_quantize, _} -> true
+      {:quant_dequantize, _} -> true
+      {:quant_matmul, _} -> true
       _ -> false
     end)
   end
@@ -918,6 +931,18 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_stage({:svd, st}, _all_nodes, _buf_map, _v14?) do
     emit_svd(st)
+  end
+
+  defp emit_stage({:quant_quantize, st}, _all_nodes, _buf_map, _v14?) do
+    emit_cpu_quant_quantize(st)
+  end
+
+  defp emit_stage({:quant_dequantize, st}, _all_nodes, _buf_map, _v14?) do
+    emit_cpu_quant_dequantize(st)
+  end
+
+  defp emit_stage({:quant_matmul, st}, _all_nodes, _buf_map, _v14?) do
+    emit_cpu_quant_matmul(st)
   end
 
   defp emit_stage({:dot, st}, _all_nodes, _buf_map, v14?) do
@@ -3695,5 +3720,341 @@ defmodule DarkFlameMaster.Codegen.CPU do
     if SymDim.static_eq?(target_stride, 1),
       do: c,
       else: "(#{c}) * #{SymDim.to_mojo_int(target_stride)}"
+  end
+
+  ## Group-Wise W4A16 / W8A16 Quantization Helpers & Stages
+
+  defp emit_cpu_quant_helpers(graph) do
+    stages = Graph.all_stages(graph)
+    uses_q? = Enum.any?(stages, &match?({:quant_quantize, _}, &1))
+    uses_dq? = Enum.any?(stages, &match?({:quant_dequantize, _}, &1))
+    uses_qmm? = Enum.any?(stages, &match?({:quant_matmul, _}, &1))
+
+    [
+      if(uses_q?, do: emit_cpu_quant_quantize_helper()),
+      if(uses_dq?, do: emit_cpu_quant_dequantize_helper()),
+      if(uses_qmm?, do: emit_cpu_quant_matmul_helper())
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join("\n\n")
+  end
+
+  defp emit_cpu_quant_quantize_helper do
+    """
+    def _dfm_cpu_quant_quantize[
+        T: DType,
+        BITS: Int,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+    ](
+        w_ptr: Pointer[Scalar[T], MutAnyOrigin],
+        packed_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[T], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[T], MutAnyOrigin],
+        rows: Int,
+        k: Int,
+    ):
+        comptime PACK_FACTOR = 32 // BITS
+        comptime Q_MAX = (1 << BITS) - 1
+        comptime HALF = 1 << (BITS - 1)
+        comptime Q_POS_MAX = HALF - 1
+        var num_groups = k // GROUP_SIZE
+        var k_words = k // PACK_FACTOR
+        var words_per_group = GROUP_SIZE // PACK_FACTOR
+
+        def _do_rows(rs: Int, re: Int) {imm}:
+            for r in range(rs, re):
+                var row_w_base = r * k
+                var row_g_base = r * num_groups
+                var row_p_base = r * k_words
+                for g in range(num_groups):
+                    var g_start = row_w_base + g * GROUP_SIZE
+                    var g_off = row_g_base + g
+                    var sc_eff = Float32(1.0)
+                    var bi_eff = Float32(0.0)
+
+                    comptime if HAS_BIAS:
+                        var w_min = Float32(w_ptr[unsafe_offset=g_start])
+                        var w_max = w_min
+                        for i in range(1, GROUP_SIZE):
+                            var v = Float32(w_ptr[unsafe_offset=g_start + i])
+                            if v < w_min:
+                                w_min = v
+                            if v > w_max:
+                                w_max = v
+                        var raw_s = (w_max - w_min) / Float32(Q_MAX)
+                        var sc_t = Scalar[T](Float32(1.0) if raw_s == Float32(0.0) else raw_s)
+                        var bi_t = Scalar[T](w_min)
+                        s_ptr[unsafe_offset=g_off] = sc_t
+                        b_ptr[unsafe_offset=g_off] = bi_t
+                        var sc_f = Float32(sc_t)
+                        sc_eff = Float32(1.0) if sc_f == Float32(0.0) else sc_f
+                        bi_eff = Float32(bi_t)
+                    else:
+                        var max_abs = Float32(0.0)
+                        for i in range(GROUP_SIZE):
+                            var av = abs(Float32(w_ptr[unsafe_offset=g_start + i]))
+                            if av > max_abs:
+                                max_abs = av
+                        var raw_s = max_abs / Float32(Q_POS_MAX)
+                        var sc_t = Scalar[T](Float32(1.0) if raw_s == Float32(0.0) else raw_s)
+                        s_ptr[unsafe_offset=g_off] = sc_t
+                        var sc_f = Float32(sc_t)
+                        sc_eff = Float32(1.0) if sc_f == Float32(0.0) else sc_f
+
+                    var p_base = row_p_base + g * words_per_group
+                    for w_i in range(words_per_group):
+                        var word = UInt32(0)
+                        var elem_base = g_start + w_i * PACK_FACTOR
+                        for j in range(PACK_FACTOR):
+                            var fv = Float32(w_ptr[unsafe_offset=elem_base + j])
+                            var q_int: Int
+                            comptime if HAS_BIAS:
+                                var scaled = (fv - bi_eff) / sc_eff
+                                q_int = Int(scaled + Float32(0.5)) if scaled >= Float32(0.0) else -Int(-scaled + Float32(0.5))
+                            else:
+                                var scaled = fv / sc_eff
+                                var r_int = Int(scaled + Float32(0.5)) if scaled >= Float32(0.0) else -Int(-scaled + Float32(0.5))
+                                q_int = r_int + HALF
+                            if q_int < 0:
+                                q_int = 0
+                            elif q_int > Q_MAX:
+                                q_int = Q_MAX
+                            word |= UInt32(q_int) << UInt32(j * BITS)
+                        packed_ptr[unsafe_offset=p_base + w_i] = word
+
+        if rows >= 32:
+            var chunks = min(16, max(1, rows // 8))
+            var csize = (rows + chunks - 1) // chunks
+            def _worker(t: Int) {imm}:
+                var rs = t * csize
+                var re = min(rows, rs + csize)
+                if rs < re:
+                    _do_rows(rs, re)
+            parallelize(_worker, chunks)
+        else:
+            _do_rows(0, rows)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_quant_dequantize_helper do
+    """
+    def _dfm_cpu_quant_dequantize[
+        T: DType,
+        BITS: Int,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+    ](
+        packed_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[T], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[T], MutAnyOrigin],
+        dst_ptr: Pointer[Scalar[T], MutAnyOrigin],
+        rows: Int,
+        k: Int,
+    ):
+        comptime HALF = Float32(1 << (BITS - 1))
+        var num_groups = k // GROUP_SIZE
+        var wb_ptr = packed_ptr.unsafe_bitcast[UInt8]()
+
+        def _do_rows(rs: Int, re: Int) {imm}:
+            for r in range(rs, re):
+                var row_g_base = r * num_groups
+                var row_d_base = r * k
+                comptime if BITS == 4:
+                    var row_b_base = r * (k >> 1)
+                    for g in range(num_groups):
+                        var g_off = row_g_base + g
+                        var sc = Float32(s_ptr[unsafe_offset=g_off])
+                        var bi = Float32(b_ptr[unsafe_offset=g_off]) if HAS_BIAS else Float32(0.0)
+                        var g_k = g * GROUP_SIZE
+                        var i = 0
+                        while i < GROUP_SIZE:
+                            var b0 = wb_ptr.unsafe_load[width=8](row_b_base + ((g_k + i) >> 1))
+                            var lo_f = (b0 & SIMD[DType.uint8, 8](0x0F)).cast[DType.float32]()
+                            var hi_f = (b0 >> SIMD[DType.uint8, 8](4)).cast[DType.float32]()
+                            var lo_t: SIMD[T, 8]
+                            var hi_t: SIMD[T, 8]
+                            comptime if HAS_BIAS:
+                                lo_t = (lo_f * sc + bi).cast[T]()
+                                hi_t = (hi_f * sc + bi).cast[T]()
+                            else:
+                                lo_t = ((lo_f - HALF) * sc).cast[T]()
+                                hi_t = ((hi_f - HALF) * sc).cast[T]()
+                            dst_ptr.unsafe_store[width=16](row_d_base + g_k + i, lo_t.interleave(hi_t))
+                            i += 16
+                else:
+                    var row_b_base = r * k
+                    for g in range(num_groups):
+                        var g_off = row_g_base + g
+                        var sc = Float32(s_ptr[unsafe_offset=g_off])
+                        var bi = Float32(b_ptr[unsafe_offset=g_off]) if HAS_BIAS else Float32(0.0)
+                        var g_k = g * GROUP_SIZE
+                        var i = 0
+                        while i < GROUP_SIZE:
+                            var qf = wb_ptr.unsafe_load[width=8](row_b_base + g_k + i).cast[DType.float32]()
+                            var out_t: SIMD[T, 8]
+                            comptime if HAS_BIAS:
+                                out_t = (qf * sc + bi).cast[T]()
+                            else:
+                                out_t = ((qf - HALF) * sc).cast[T]()
+                            dst_ptr.unsafe_store[width=8](row_d_base + g_k + i, out_t)
+                            i += 8
+
+        if rows >= 32:
+            var chunks = min(16, max(1, rows // 8))
+            var csize = (rows + chunks - 1) // chunks
+            def _worker(t: Int) {imm}:
+                var rs = t * csize
+                var re = min(rows, rs + csize)
+                if rs < re:
+                    _do_rows(rs, re)
+            parallelize(_worker, chunks)
+        else:
+            _do_rows(0, rows)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_quant_matmul_helper do
+    """
+    def _dfm_cpu_quant_matmul[
+        XT: DType,
+        ST: DType,
+        OT: DType,
+        BITS: Int,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        packed_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        m_total: Int,
+        n_out: Int,
+        k_in: Int,
+    ):
+        comptime HALF = Float32(1 << (BITS - 1))
+        var num_groups = k_in // GROUP_SIZE
+        var wb_ptr = packed_ptr.unsafe_bitcast[UInt8]()
+
+        def _do_n_rows(ns: Int, ne: Int) {imm}:
+            for n in range(ns, ne):
+                var w_g_base = n * num_groups
+                comptime if BITS == 4:
+                    var w_b_base = n * (k_in >> 1)
+                    for m in range(m_total):
+                        var x_base = m * k_in
+                        var acc = Float32(0.0)
+                        for g in range(num_groups):
+                            var g_off = w_g_base + g
+                            var sc = Float32(s_ptr[unsafe_offset=g_off])
+                            var bi = Float32(b_ptr[unsafe_offset=g_off]) if HAS_BIAS else Float32(0.0)
+                            var g_k = g * GROUP_SIZE
+                            var dot_q = Float32(0.0)
+                            var x_sum = Float32(0.0)
+                            var i = 0
+                            while i < GROUP_SIZE:
+                                var v0 = x_ptr.unsafe_load[width=8](x_base + g_k + i).cast[DType.float32]()
+                                var v1 = x_ptr.unsafe_load[width=8](x_base + g_k + i + 8).cast[DType.float32]()
+                                var d0 = v0.deinterleave()
+                                var d1 = v1.deinterleave()
+                                var xe = d0[0].join(d1[0])
+                                var xo = d0[1].join(d1[1])
+                                var bw = wb_ptr.unsafe_load[width=8](w_b_base + ((g_k + i) >> 1))
+                                var lo = (bw & SIMD[DType.uint8, 8](0x0F)).cast[DType.float32]()
+                                var hi = (bw >> SIMD[DType.uint8, 8](4)).cast[DType.float32]()
+                                dot_q += (xe * lo + xo * hi).reduce_add()
+                                x_sum += (v0 + v1).reduce_add()
+                                i += 16
+                            comptime if HAS_BIAS:
+                                acc += sc * dot_q + bi * x_sum
+                            else:
+                                acc += sc * (dot_q - HALF * x_sum)
+                        out_ptr[unsafe_offset=m * n_out + n] = Scalar[OT](acc)
+                else:
+                    var w_b_base = n * k_in
+                    for m in range(m_total):
+                        var x_base = m * k_in
+                        var acc = Float32(0.0)
+                        for g in range(num_groups):
+                            var g_off = w_g_base + g
+                            var sc = Float32(s_ptr[unsafe_offset=g_off])
+                            var bi = Float32(b_ptr[unsafe_offset=g_off]) if HAS_BIAS else Float32(0.0)
+                            var g_k = g * GROUP_SIZE
+                            var dot_q = Float32(0.0)
+                            var x_sum = Float32(0.0)
+                            var i = 0
+                            while i < GROUP_SIZE:
+                                var xv = x_ptr.unsafe_load[width=8](x_base + g_k + i).cast[DType.float32]()
+                                var qv = wb_ptr.unsafe_load[width=8](w_b_base + g_k + i).cast[DType.float32]()
+                                dot_q += (xv * qv).reduce_add()
+                                x_sum += xv.reduce_add()
+                                i += 8
+                            comptime if HAS_BIAS:
+                                acc += sc * dot_q + bi * x_sum
+                            else:
+                                acc += sc * (dot_q - HALF * x_sum)
+                        out_ptr[unsafe_offset=m * n_out + n] = Scalar[OT](acc)
+
+        if n_out >= 16:
+            var chunks = min(16, max(1, n_out // 8))
+            var csize = (n_out + chunks - 1) // chunks
+            def _worker(t: Int) {imm}:
+                var ns = t * csize
+                var ne = min(n_out, ns + csize)
+                if ns < ne:
+                    _do_n_rows(ns, ne)
+            parallelize(_worker, chunks)
+        else:
+            _do_n_rows(0, n_out)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_quant_quantize(st) do
+    dt = Types.mojo_dtype(st.type)
+    has_bias = if st.mode == :affine, do: "True", else: "False"
+    b_buf = if st.biases_node, do: "b_#{st.biases_node}", else: "b_#{st.scales_node}"
+    rows_e = SymDim.to_mojo_int(st.rows)
+    k_e = SymDim.to_mojo_int(st.k)
+
+    """
+        # stage #{st.id}: quant_quantize W#{st.bits} g#{st.group_size} #{st.mode}
+        _dfm_cpu_quant_quantize[#{dt}, #{st.bits}, #{st.group_size}, #{has_bias}](b_#{st.input}, b_#{st.packed_node}, b_#{st.scales_node}, #{b_buf}, #{rows_e}, #{k_e})
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_quant_dequantize(st) do
+    dt = Types.mojo_dtype(st.type)
+    has_bias = if st.mode == :affine, do: "True", else: "False"
+    b_buf = if st.biases, do: "b_#{st.biases}", else: "b_#{st.scales}"
+    rows_e = SymDim.to_mojo_int(st.rows)
+    k_e = SymDim.to_mojo_int(st.k)
+
+    """
+        # stage #{st.id}: quant_dequantize W#{st.bits} g#{st.group_size} #{st.mode}
+        _dfm_cpu_quant_dequantize[#{dt}, #{st.bits}, #{st.group_size}, #{has_bias}](b_#{st.packed}, b_#{st.scales}, #{b_buf}, b_#{st.out_node}, #{rows_e}, #{k_e})
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_quant_matmul(st) do
+    xt = Types.mojo_dtype(st.x_type)
+    sct = Types.mojo_dtype(st.scale_type)
+    ot = Types.mojo_dtype(st.type)
+    has_bias = if st.mode == :affine, do: "True", else: "False"
+    b_buf = if st.biases, do: "b_#{st.biases}", else: "b_#{st.scales}"
+    m_e = SymDim.to_mojo_int(st.m)
+    n_e = SymDim.to_mojo_int(st.n)
+    k_e = SymDim.to_mojo_int(st.k)
+
+    """
+        # stage #{st.id}: quant_matmul W#{st.bits} g#{st.group_size} #{st.mode}
+        _dfm_cpu_quant_matmul[#{xt}, #{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, #{b_buf}, b_#{st.out_node}, #{m_e}, #{n_e}, #{k_e})
+    """
+    |> String.trim_trailing()
   end
 end
