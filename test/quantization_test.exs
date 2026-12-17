@@ -489,11 +489,12 @@ defmodule DarkFlameMaster.QuantizationTest do
       # Eager GPU quantize -> dequantize -> matmul on DarkFlameMaster.Backend
       qw_eager = Quantization.quantize(w_gpu, bits: 4, group_size: 64, mode: :affine)
       assert match?(%DarkFlameMaster.Backend{device: :gpu}, qw_eager.packed.data)
+      qw_host = Nx.backend_copy(qw_eager, Nx.BinaryBackend)
 
       x3d = rand_tensor(802, {2, 3, 128}, :f16)
       x3d_gpu = Nx.backend_copy(x3d, {DarkFlameMaster.Backend, device: :gpu})
       out_eager = Quantization.matmul(x3d_gpu, qw_eager)
-      ref_eager = Nx.Defn.jit_apply(&QuantOps.qmm/2, [x3d, qw_eager], compiler: Nx.Defn.Evaluator)
+      ref_eager = Nx.Defn.jit_apply(&QuantOps.qmm/2, [x3d, qw_host], compiler: Nx.Defn.Evaluator)
       assert_all_close(out_eager, ref_eager, 5.0e-3)
 
       # Fused dequantize |> dot (transposed) on GPU
@@ -515,7 +516,7 @@ defmodule DarkFlameMaster.QuantizationTest do
           device: :gpu
         )
 
-      ref_mix = Nx.Defn.jit_apply(&QuantOps.qmm/2, [x_f32, qw_eager], compiler: Nx.Defn.Evaluator)
+      ref_mix = Nx.Defn.jit_apply(&QuantOps.qmm/2, [x_f32, qw_host], compiler: Nx.Defn.Evaluator)
       assert_all_close(out_mix, ref_mix, 5.0e-4)
 
       # In-graph quantize |> matmul on GPU

@@ -176,15 +176,19 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         assert c3_src =~ "_dfm_gpu_conv_nhwc_im2col["
       else
         assert c3_src =~ "enqueue_apple_conv2d["
-        assert c3_src =~ "conv_gpu["
+        assert c3_src =~ "_dfm_gpu_conv_nhwc_im2col["
       end
 
-      # FP8 GEMM emits native arch guard + Float16 fallback cast
+      # FP8 GEMM emits native arch guard + sm_89 cuBLASLt vendor_matmul + Float16 fallback cast
       fa = Nx.template({64, 64}, :f8_e4m3fn)
       fb = Nx.template({64, 64}, :f8_e4m3fn)
 
       fp8_src =
         DarkFlameMaster.to_graph(&mm_nn/2, [fa, fb], device: :gpu) |> Codegen.GPU.generate()
+
+      if not DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
+        assert fp8_src =~ "vendor_matmul[transpose_b=True]"
+      end
 
       assert fp8_src =~ "_dfm_gpu_fp8_to_f16["
       assert fp8_src =~ "_dfm_gpu_f16_to_out["
@@ -239,8 +243,18 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       assert_close(out2, ref_eval(&dot_rhs_t_bias_relu/3, [a, b, bias]), 0.02)
 
       {sq, _} = rand_normal(key, 0.0, 0.25, {24, 24}, :f32)
+      ref3 = ref_eval(&dot_self_t/1, [sq])
       out3 = Nx.Defn.jit_apply(&dot_self_t/1, [sq], compiler: DarkFlameMaster, device: :gpu)
-      assert_close(out3, ref_eval(&dot_self_t/1, [sq]), 1.0e-4)
+      assert_close(out3, ref3, 2.0e-3)
+
+      out3_strict =
+        Nx.Defn.jit_apply(&dot_self_t/1, [sq],
+          compiler: DarkFlameMaster,
+          device: :gpu,
+          allow_tf32: false
+        )
+
+      assert_close(out3_strict, ref3, 1.0e-4)
     end
   end
 
@@ -485,6 +499,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       refute mm_src =~ "enqueue_apple_matmul["
 
       if not DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
+        assert mm_src =~ "vendor_blas.matmul[use_tf32=False]"
         assert mm_src =~ "_dfm_apple_gemm_fb[DType.float32,"
       end
 

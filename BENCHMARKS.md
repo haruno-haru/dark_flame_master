@@ -91,6 +91,39 @@ Measured with `DFM_CPU_SCHEDULING=auto` on Linux (`Mojo 1.2.0` / `MAX 26.7.0`, m
 | Transpose 64x64x1024 -> 0,2,1 | 0.604 ms | - | - | - |
 | Reduce Sum All (4M f32) | 0.268 ms | - | - | - |
 
+## NVIDIA CUDA GPU Benchmarks (L4 `sm_89` & RTX PRO 6000 Blackwell `sm_120a`)
+
+Measured on Linux `x86_64` (`Mojo 1.2.0` / `MAX 26.7.0`, NVIDIA Driver `580.82.07`, device-resident `DarkFlameMaster.Backend` inputs with strict per-iteration `DarkFlameMaster.GPU.sync/0`):
+
+| Workload | NVIDIA L4 (`sm_89`, 24 GB GDDR6) | RTX PRO 6000 Blackwell (`sm_120a`, 96 GB GDDR7) |
+| --- | ---: | ---: |
+| Fused GELU (4M f32) | 0.128 ms (262.1 GB/s) | 0.030 ms (1118.5 GB/s) |
+| Fused 8-op Chain (4M f32) | 0.116 ms (289.3 GB/s) | 0.031 ms (1082.4 GB/s) |
+| Fused GELU (64M f32, 512 MB RW) | - | 0.430 ms (1248.5 GB/s) |
+| Softmax (512x1024 f32) | 0.041 ms (102.3 GB/s) | 0.026 ms (161.3 GB/s) |
+| RMSNorm (512x1024 f32) | 0.039 ms (107.5 GB/s) | 0.027 ms (155.3 GB/s) |
+| MatMul 2048x2048 (f32 TF32) | 0.657 ms (26.15 TFLOPS) | 0.146 ms (117.67 TFLOPS) |
+| MatMul 2048x2048 (f32 strict IEEE) | 1.512 ms (11.36 TFLOPS) | 0.318 ms (54.02 TFLOPS) |
+| MatMul 2048x2048 (f16) | 0.409 ms (42.00 TFLOPS) | 0.102 ms (168.43 TFLOPS) |
+| MatMul 2048x2048 (bf16) | 0.288 ms (59.65 TFLOPS) | 0.086 ms (199.77 TFLOPS) |
+| MatMul 2048x2048 (f8_e4m3fn NN) | 0.232 ms (74.05 TFLOPS) | 0.077 ms (223.12 TFLOPS) |
+| MatMul 2048x2048 (f8_e4m3fn NT) | - | 0.075 ms (229.06 TFLOPS) |
+| MatMul 2048x2048 (f8 E5M2 NN) | 0.564 ms (30.46 TFLOPS) | 0.129 ms (133.18 TFLOPS) |
+| MatMul 4096x4096 (f32 TF32) | - | 0.844 ms (162.84 TFLOPS) |
+| MatMul 4096x4096 (f32 strict IEEE) | - | 1.947 ms (70.59 TFLOPS) |
+| MatMul 4096x4096 (f16) | 2.451 ms (56.07 TFLOPS) | 0.422 ms (325.68 TFLOPS) |
+| MatMul 4096x4096 (bf16) | 1.911 ms (71.92 TFLOPS) | 0.416 ms (330.38 TFLOPS) |
+| MatMul 4096x4096 (f8_e4m3fn NN) | 1.370 ms (100.32 TFLOPS) | 0.274 ms (501.60 TFLOPS) |
+| MatMul 4096x4096 (f8_e4m3fn NT) | - | 0.255 ms (538.98 TFLOPS) |
+| Conv2D 1x64x56x56 3x3 (f32, cuDNN-free) | 0.270 ms (0.86 TFLOPS) | 0.060 ms (3.85 TFLOPS) |
+| Conv2D 1x64x56x56 3x3 (f16, cuDNN-free) | 0.212 ms (1.09 TFLOPS) | 0.063 ms (3.67 TFLOPS) |
+| Causal SDPA (32h x 1024 x 128 f16) | 0.457 ms (18.80 TFLOPS) | 0.159 ms (54.02 TFLOPS) |
+| Split-K FlashDecode (32h x 1 x 2048 x 128 f16) | 0.087 ms (385.7 GB/s) | 0.047 ms (713.9 GB/s) |
+| W4A16 Decode (1x4096x4096 f16) | 0.083 ms (113.7 GB/s) | 0.036 ms (262.1 GB/s) |
+| W4A16 Prefill (64x4096x4096 f16) | 0.948 ms (2.27 TFLOPS) | 0.261 ms (8.23 TFLOPS) |
+| W8A16 Decode (1x4096x4096 f16) | 0.097 ms (183.8 GB/s) | 0.038 ms (469.1 GB/s) |
+| W8A16 Prefill (64x4096x4096 f16) | 1.121 ms (1.92 TFLOPS) | 0.309 ms (6.95 TFLOPS) |
+
 ## Reproducing
 
 ```sh
