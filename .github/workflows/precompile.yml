@@ -21,7 +21,7 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     container:
-      image: hexpm/elixir:1.17.3-erlang-25.3.2.21-ubuntu-jammy-20261110
+      image: hexpm/elixir:1.17.3-erlang-25.3.2.21-ubuntu-focal-20250404
     env:
       MIX_ENV: prod
       DEBIAN_FRONTEND: noninteractive
@@ -31,7 +31,7 @@ jobs:
       - name: Install build tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential
+          apt-get install -y --no-install-recommends build-essential binutils
 
       - name: Fetch dependencies
         run: |
@@ -39,12 +39,33 @@ jobs:
           mix local.rebar --force
           mix deps.get
 
-      - name: Precompile NIF (nif-2.16 baseline)
+      - name: Precompile NIF (nif-2.16 / glibc 2.31 baseline)
         run: |
           export ELIXIR_MAKE_CACHE_DIR="$(pwd)/cache"
           mkdir -p "${ELIXIR_MAKE_CACHE_DIR}"
           mix elixir_make.precompile
           ls -la "${ELIXIR_MAKE_CACHE_DIR}"
+          TMPD="$(mktemp -d)"
+          TARBALLS=("${ELIXIR_MAKE_CACHE_DIR}"/*.tar.gz)
+          if [ "${#TARBALLS[@]}" -ne 1 ] || [ ! -f "${TARBALLS[0]}" ]; then
+            echo "Expected exactly one precompiled NIF tarball in ${ELIXIR_MAKE_CACHE_DIR}" >&2
+            exit 1
+          fi
+          tar -xzf "${TARBALLS[0]}" -C "${TMPD}"
+          SO="$(find "${TMPD}" -name 'dfm_nif.so' | head -n 1)"
+          if [ -z "${SO}" ] || [ ! -f "${SO}" ]; then
+            echo "dfm_nif.so not found in ${TARBALLS[0]}" >&2
+            exit 1
+          fi
+          VER_INFO="$(readelf -W --version-info "${SO}")"
+          BAD_GLIBC="$(printf '%s\n' "${VER_INFO}" | grep -oE 'GLIBC_(PRIVATE|[0-9]+\.[0-9]+)' | sort -u | awk -F_ '$2 == "PRIVATE" { print $0; next } { split($2,v,"."); if (v[1]+0 > 2 || (v[1]+0 == 2 && v[2]+0 > 31)) print $0 }' || true)"
+          if [ -n "${BAD_GLIBC}" ]; then
+            echo "Disallowed GLIBC symbol version: ${BAD_GLIBC}" >&2
+            exit 1
+          fi
+          readelf -W -l "${SO}" | grep LOAD
+          readelf -W -l "${SO}" | awk '$1 == "LOAD" { n++; if ($NF != "0x10000") exit 1 } END { if (n == 0) exit 1 }'
+          rm -rf "${TMPD}"
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7

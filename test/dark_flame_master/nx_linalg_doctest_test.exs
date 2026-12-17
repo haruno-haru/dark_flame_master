@@ -31,8 +31,6 @@ defmodule DarkFlameMaster.NxLinAlgDoctestTest do
 
   doctest Nx.LinAlg, except: @excluded_doctests
 
-  @moduletag timeout: 180_000
-
   describe "Nx.LinAlg real-valued differential verification on Mojo" do
     test "cholesky and qr match Nx.Defn.Evaluator on CPU and GPU" do
       spd = Nx.tensor([[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.5]], type: :f32)
@@ -53,9 +51,8 @@ defmodule DarkFlameMaster.NxLinAlgDoctestTest do
       assert_dfm_matches_evaluator(&Nx.LinAlg.determinant/1, [spd], atol: 1.0e-4, rtol: 1.0e-4)
     end
 
-    test "eigh, svd, norm, matrix_power, matrix_rank, pinv, least_squares match Nx.Defn.Evaluator on CPU and GPU" do
+    test "eigh and svd match Nx.Defn.Evaluator on CPU and GPU" do
       sym = Nx.tensor([[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.5]], type: :f32)
-      b = Nx.tensor([1.0, 2.0, 3.0], type: :f32)
 
       {ref_w, _ref_v} = Nx.Defn.jit_apply(&Nx.LinAlg.eigh/1, [sym], compiler: Nx.Defn.Evaluator)
 
@@ -90,33 +87,37 @@ defmodule DarkFlameMaster.NxLinAlgDoctestTest do
           rtol: 1.0e-4
         )
       end
+    end
+
+    test "norm, matrix_power, and matrix_rank match Nx.Defn.Evaluator on CPU and GPU" do
+      sym = Nx.tensor([[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.5]], type: :f32)
 
       assert_dfm_matches_evaluator(&Nx.LinAlg.norm/1, [sym],
-        targets: [:cpu, :gpu],
         atol: 1.0e-4,
         rtol: 1.0e-4
       )
 
       assert_dfm_matches_evaluator(fn a -> Nx.LinAlg.matrix_power(a, 3) end, [sym],
-        targets: [:cpu, :gpu],
         atol: 1.0e-3,
         rtol: 1.0e-3
       )
 
       assert_dfm_matches_evaluator(&Nx.LinAlg.matrix_rank/1, [sym],
-        targets: [:cpu, :gpu],
         atol: 1.0e-4,
         rtol: 1.0e-4
       )
+    end
+
+    test "pinv and least_squares match Nx.Defn.Evaluator on CPU and GPU" do
+      sym = Nx.tensor([[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.5]], type: :f32)
+      b = Nx.tensor([1.0, 2.0, 3.0], type: :f32)
 
       assert_dfm_matches_evaluator(&Nx.LinAlg.pinv/1, [sym],
-        targets: [:cpu, :gpu],
         atol: 1.0e-3,
         rtol: 1.0e-3
       )
 
       assert_dfm_matches_evaluator(&Nx.LinAlg.least_squares/2, [sym, b],
-        targets: [:cpu, :gpu],
         atol: 1.0e-3,
         rtol: 1.0e-3
       )

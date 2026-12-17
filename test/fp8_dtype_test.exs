@@ -3,8 +3,6 @@ defmodule DarkFlameMaster.FP8DtypeTest do
 
   alias DarkFlameMaster.Backend
 
-  @moduletag timeout: 180_000
-
   for {fp8_type, special_vals, cast_vals} <- [
         {:f8_e4m3fn, [0.0, 1.5, -2.25, 16.0, -32.0, 128.0, 448.0, -448.0, :nan],
          [-1000.0, -448.0, -2.25, 0.0, 1.5, 448.0, 1000.0, :nan]},

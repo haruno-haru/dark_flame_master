@@ -405,7 +405,24 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
                mojo_sigils: [check: [:cpu], cache: true]
              )
 
-    # Cold MISS against read-only explicit shared cache falls back to node-private cache cleanly
+    # Cold MISS against read-only explicit shared cache falls back to node-private cache cleanly.
+    # POSIX 0555 directory permissions are bypassed when running as root (CAP_DAC_OVERRIDE),
+    # so probe enforcement before asserting the :eacces private-fallback path.
+    ro_probe = Path.join(env_dir, ".ro_probe_#{nonce}")
+
+    ro_enforced? =
+      case File.write(ro_probe, "x") do
+        :ok ->
+          File.rm(ro_probe)
+          false
+
+        {:error, reason} when reason in [:eacces, :erofs, :eperm] ->
+          true
+
+        _ ->
+          false
+      end
+
     miss_nonce = :crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower)
     miss_src = sample_add_source("ro_miss_#{miss_nonce}")
 
@@ -417,7 +434,9 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
         cache_dir: cache
       )
 
-    assert String.starts_with?(k_miss1.path, Toolchain.node_private_cache_dir())
+    if ro_enforced? do
+      assert String.starts_with?(k_miss1.path, Toolchain.node_private_cache_dir())
+    end
 
     {:ok, k_miss2} =
       Kernel.compile(miss_src,

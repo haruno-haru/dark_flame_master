@@ -94,8 +94,28 @@ jobs:
       - name: Compile with warnings as errors
         run: mix compile --warnings-as-errors
 
+      - name: Cache compiled Mojo kernels
+        uses: actions/cache@v6
+        with:
+          path: /github/home/.cache/dark_flame_master
+          key: dfm-kernels-linux-${{ matrix.arch }}-${{ hashFiles('lib/**/*.ex', 'c_src/**', 'mix.exs') }}
+          restore-keys: |
+            dfm-kernels-linux-${{ matrix.arch }}-
+
       - name: Run CPU test suite
-        run: mix test --exclude gpu --max-cases 4 --timeout 300000
+        run: |
+          if id ubuntu >/dev/null 2>&1; then
+            mkdir -p /github/home/.cache/dark_flame_master /github/home/.cache/modular /github/home/.mix /github/home/.hex
+            chmod 755 /github/home
+            chown -R ubuntu:ubuntu "$PWD" /github/home/.cache /github/home/.mix /github/home/.hex
+            chmod -R go-w /github/home/.cache/dark_flame_master
+            chmod 700 /github/home/.cache/dark_flame_master
+            setpriv --reuid=ubuntu --regid=ubuntu --init-groups \
+              env HOME=/github/home XDG_CACHE_HOME=/github/home/.cache MODULAR_HOME=/github/home/.cache/modular MIX_HOME=/github/home/.mix HEX_HOME=/github/home/.hex PATH="$PATH" \
+              mix test --exclude gpu --max-cases 4 --timeout 300000
+          else
+            mix test --exclude gpu --max-cases 4 --timeout 300000
+          fi
 
   test-macos:
     runs-on: macos-latest
@@ -131,6 +151,14 @@ jobs:
 
       - name: Compile with warnings as errors
         run: mix compile --warnings-as-errors
+
+      - name: Cache compiled Mojo kernels
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/dark_flame_master
+          key: dfm-kernels-macos-arm64-${{ hashFiles('lib/**/*.ex', 'c_src/**', 'mix.exs') }}
+          restore-keys: |
+            dfm-kernels-macos-arm64-
 
       - name: Run CPU test suite
         run: mix test --exclude gpu --max-cases 4 --timeout 300000

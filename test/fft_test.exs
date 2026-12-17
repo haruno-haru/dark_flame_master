@@ -3,8 +3,6 @@ defmodule DarkFlameMaster.FFTTest do
 
   alias DarkFlameMaster.{Backend, Dynamic}
 
-  @moduletag timeout: 180_000
-
   describe "1D fft and ifft across all algorithm regimes on CPU and GPU" do
     test "length 1, power-of-two (shared-memory GPU), and round-trip match evaluator" do
       for n <- [1, 2, 4, 8, 64, 256, 1024] do

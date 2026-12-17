@@ -25,8 +25,6 @@ defmodule DarkFlameMaster.NxRandomDoctestTest do
 
   doctest Nx.Random, except: @rounding_error_doctests ++ @not_supported_doctests
 
-  @moduletag timeout: 180_000
-
   describe "Nx.Random differential checks with tolerance" do
     test "uniform matches Nx.BinaryBackend on CPU and GPU" do
       key = Nx.Random.key(12)

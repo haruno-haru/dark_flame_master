@@ -4,8 +4,6 @@ defmodule DarkFlameMaster.ComplexDtypeTest do
 
   alias DarkFlameMaster.{Backend, Dynamic}
 
-  @moduletag timeout: 180_000
-
   defn complex_cond_fn(z) do
     cond do
       Nx.equal(z, Complex.new(0.0, 0.0)) -> Nx.add(z, Complex.new(1.0, 1.0))

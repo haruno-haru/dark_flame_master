@@ -3,8 +3,6 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
 
   alias DarkFlameMaster.{Backend, Codegen, Dynamic, Graph}
 
-  @moduletag timeout: 180_000
-
   describe "native single-kernel codegen for eigh and svd" do
     test "eigh and svd lower to a single native GPU kernel instead of multi-shader defn loops" do
       eigh_expr = Nx.Defn.debug_expr_apply(&Nx.LinAlg.eigh/1, [Nx.template({4, 4}, :f32)])
