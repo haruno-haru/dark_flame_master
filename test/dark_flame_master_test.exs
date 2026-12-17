@@ -5,7 +5,7 @@ defmodule DarkFlameMasterTest do
 
   defmodule MathKernels do
     import Nx.Defn
-    import DarkFlameMaster.CustomKernel
+    import DarkFlameMaster, only: [mojo_kernel: 2]
 
     defn silu(x) do
       x * Nx.sigmoid(x)
@@ -262,19 +262,19 @@ defmodule DarkFlameMasterTest do
     test "fuses SiLU and GELU chains into a single SIMD parallel-range stage" do
       x_tmpl = Nx.template({4096}, :f32)
 
-      silu_graph = DarkFlameMaster.to_graph(&MathKernels.silu/1, [x_tmpl], target: :cpu)
+      silu_graph = DarkFlameMaster.to_graph(&MathKernels.silu/1, [x_tmpl], device: :cpu)
       assert length(silu_graph.stages) == 1
       assert silu_graph.temp_buffers == []
       assert silu_graph.parallel_range_eligible? == true
       [{:fused_elem, st}] = silu_graph.stages
       assert st.simd? == true
 
-      mojo_code = DarkFlameMaster.to_mojo(&MathKernels.silu/1, [x_tmpl], target: :cpu)
+      mojo_code = DarkFlameMaster.to_mojo(&MathKernels.silu/1, [x_tmpl], device: :cpu)
       assert mojo_code =~ "dfm_entry_range"
       assert mojo_code =~ "vectorize["
       assert mojo_code =~ "simd_width_of[DType.float32]()"
 
-      gelu_graph = DarkFlameMaster.to_graph(&MathKernels.gelu_tanh/1, [x_tmpl], target: :cpu)
+      gelu_graph = DarkFlameMaster.to_graph(&MathKernels.gelu_tanh/1, [x_tmpl], device: :cpu)
       assert length(gelu_graph.stages) == 1
       assert gelu_graph.temp_buffers == []
       assert gelu_graph.parallel_range_eligible? == true
@@ -289,7 +289,7 @@ defmodule DarkFlameMasterTest do
 
       mlp_graph =
         DarkFlameMaster.to_graph(&MathKernels.mlp_forward/5, [x_t, w1_t, b1_t, w2_t, b2_t],
-          target: :gpu
+          device: :gpu
         )
 
       fused_count = Enum.count(mlp_graph.stages, &match?({:dot_fused, _}, &1))
@@ -303,7 +303,7 @@ defmodule DarkFlameMasterTest do
 
       gpu_mojo =
         DarkFlameMaster.to_mojo(&MathKernels.mlp_forward/5, [x_t, w1_t, b1_t, w2_t, b2_t],
-          target: :gpu
+          device: :gpu
         )
 
       cond do
@@ -325,7 +325,7 @@ defmodule DarkFlameMasterTest do
       # Default CPU target keeps matmul unfused so MAX hits vendor BLAS/AMX, while explicit opt-in fuses.
       cpu_default_graph =
         DarkFlameMaster.to_graph(&MathKernels.mlp_forward/5, [x_t, w1_t, b1_t, w2_t, b2_t],
-          target: :cpu
+          device: :cpu
         )
 
       assert Enum.count(cpu_default_graph.stages, &match?({:dot, _}, &1)) == 2
@@ -333,7 +333,7 @@ defmodule DarkFlameMasterTest do
 
       cpu_fused_mojo =
         DarkFlameMaster.to_mojo(&MathKernels.mlp_forward/5, [x_t, w1_t, b1_t, w2_t, b2_t],
-          target: :cpu,
+          device: :cpu,
           fuse_matmul_epilogue: true
         )
 
@@ -407,15 +407,16 @@ defmodule DarkFlameMasterTest do
 
       assert {:error, _} = DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 0.26.2.0")
       assert {:error, _} = DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 1.1.0")
+      assert {:error, _} = DarkFlameMaster.Toolchain.validate_mojo_version("garbage")
     end
 
-    test "Kernel.clear_cache clears only loaded CPU kernels while DarkFlameMaster.clear_cache clears all cached entries" do
+    test "Coordinator.clear_cache_tag clears only tagged entries while DarkFlameMaster.clear_cache clears all cached entries" do
       cpu_key = {:loaded_kernel, "/tmp/test_cpu_kernel", "sym", :raw}
       jit_key = {:dfm_jit, :test_sentinel_fn, {}, {}}
       :ok = DarkFlameMaster.Coordinator.cache_put(cpu_key, :cpu_entry)
       :ok = DarkFlameMaster.Coordinator.cache_put(jit_key, :jit_entry)
 
-      :ok = DarkFlameMaster.Kernel.clear_cache()
+      :ok = DarkFlameMaster.Coordinator.clear_cache_tag(:loaded_kernel)
       assert :miss == DarkFlameMaster.Coordinator.cache_get(cpu_key)
       assert {:ok, :jit_entry} == DarkFlameMaster.Coordinator.cache_get(jit_key)
 
@@ -586,7 +587,7 @@ defmodule DarkFlameMasterTest do
 
       assert_all_close(
         eval_dfm(fused_fn, [a, b, bias, row_scale, residual],
-          target: :cpu,
+          device: :cpu,
           fuse_matmul_epilogue: true
         ),
         eval_ref(fused_fn, [a, b, bias, row_scale, residual]),
@@ -597,7 +598,7 @@ defmodule DarkFlameMasterTest do
       nocap_fn = fn x, w -> Nx.tanh(Nx.multiply(Nx.dot(x, w), 0.5)) end
 
       assert_all_close(
-        eval_dfm(nocap_fn, [a, b], target: :cpu, fuse_matmul_epilogue: true),
+        eval_dfm(nocap_fn, [a, b], device: :cpu, fuse_matmul_epilogue: true),
         eval_ref(nocap_fn, [a, b]),
         atol: 1.0e-4
       )
@@ -612,13 +613,13 @@ defmodule DarkFlameMasterTest do
         DarkFlameMaster.to_graph(
           shared_fn,
           [Nx.template({13, 19}, :f32), Nx.template({19, 17}, :f32), Nx.template({17}, :f32)],
-          target: :gpu
+          device: :gpu
         )
 
       assert Enum.any?(shared_graph.stages, &match?({:dot, _}, &1))
       refute Enum.any?(shared_graph.stages, &match?({:dot_fused, _}, &1))
 
-      actual_shared = eval_dfm(shared_fn, [a, b, bias], target: :cpu)
+      actual_shared = eval_dfm(shared_fn, [a, b, bias], device: :cpu)
       expected_shared = eval_ref(shared_fn, [a, b, bias])
       assert_all_close(actual_shared.raw, expected_shared.raw, atol: 1.0e-3)
       assert_all_close(actual_shared.shifted, expected_shared.shifted, atol: 1.0e-3)
@@ -633,25 +634,25 @@ defmodule DarkFlameMasterTest do
       gamma = Nx.linspace(0.5, 1.5, n: 128, type: :f32)
 
       assert_all_close(
-        eval_dfm(&MathKernels.silu/1, [x], target: :gpu),
+        eval_dfm(&MathKernels.silu/1, [x], device: :gpu),
         eval_ref(&MathKernels.silu/1, [x]),
         atol: 1.0e-4
       )
 
       assert_all_close(
-        eval_dfm(&MathKernels.gelu_tanh/1, [x], target: :gpu),
+        eval_dfm(&MathKernels.gelu_tanh/1, [x], device: :gpu),
         eval_ref(&MathKernels.gelu_tanh/1, [x]),
         atol: 1.0e-4
       )
 
       assert_all_close(
-        eval_dfm(&MathKernels.softmax_last/1, [x], target: :gpu),
+        eval_dfm(&MathKernels.softmax_last/1, [x], device: :gpu),
         eval_ref(&MathKernels.softmax_last/1, [x]),
         atol: 1.0e-4
       )
 
       assert_all_close(
-        eval_dfm(&MathKernels.rms_norm/2, [x, gamma], target: :gpu),
+        eval_dfm(&MathKernels.rms_norm/2, [x, gamma], device: :gpu),
         eval_ref(&MathKernels.rms_norm/2, [x, gamma]),
         atol: 1.0e-4
       )
@@ -665,7 +666,7 @@ defmodule DarkFlameMasterTest do
       {w2, key} = Nx.Random.normal(key, 0.0, 0.2, shape: {128, 16}, type: :f32)
       {b2, key} = Nx.Random.normal(key, 0.0, 0.1, shape: {16}, type: :f32)
 
-      actual = eval_dfm(&MathKernels.mlp_forward/5, [x, w1, b1, w2, b2], target: :gpu)
+      actual = eval_dfm(&MathKernels.mlp_forward/5, [x, w1, b1, w2, b2], device: :gpu)
       expected = eval_ref(&MathKernels.mlp_forward/5, [x, w1, b1, w2, b2])
       assert_all_close(actual, expected, atol: 1.0e-3)
 
@@ -674,7 +675,7 @@ defmodule DarkFlameMasterTest do
       bmm = fn a, b -> Nx.dot(a, [2], [0], b, [1], [0]) end
 
       assert_all_close(
-        eval_dfm(bmm, [ba, bb], target: :gpu),
+        eval_dfm(bmm, [ba, bb], device: :gpu),
         eval_ref(bmm, [ba, bb]),
         atol: 1.0e-3
       )
@@ -689,22 +690,22 @@ defmodule DarkFlameMasterTest do
       end
 
       x = Nx.iota({4, 3}, type: :f32)
-      assert_all_close(eval_dfm(fun, [x], target: :gpu), eval_ref(fun, [x]))
+      assert_all_close(eval_dfm(fun, [x], device: :gpu), eval_ref(fun, [x]))
     end
 
     test "supports device-resident DarkFlameMaster.Backend across chained GPU calls" do
       key = Nx.Random.key(777)
       {x_host, _key} = Nx.Random.normal(key, shape: {32, 128}, type: :f32)
-      x_gpu = Nx.backend_copy(x_host, DarkFlameMaster.Backend)
+      x_gpu = Nx.backend_copy(x_host, {DarkFlameMaster.Backend, device: :gpu})
       assert %DarkFlameMaster.Backend{device: :gpu} = x_gpu.data
 
       # Chain two compiled GPU defns completely on device (zero intermediate host copies)
-      y_gpu = eval_dfm(&MathKernels.silu/1, [x_gpu], target: :gpu, sync: false)
+      y_gpu = eval_dfm(&MathKernels.silu/1, [x_gpu], device: :gpu, sync: false)
       assert %DarkFlameMaster.Backend{device: :gpu} = y_gpu.data
 
-      z_gpu = eval_dfm(&MathKernels.softmax_last/1, [y_gpu], target: :gpu, sync: true)
+      z_gpu = eval_dfm(&MathKernels.softmax_last/1, [y_gpu], device: :gpu, sync: true)
       assert %DarkFlameMaster.Backend{device: :gpu} = z_gpu.data
-      assert :ok = DarkFlameMaster.sync()
+      assert :ok = DarkFlameMaster.GPU.sync()
 
       z_host = Nx.backend_copy(z_gpu, Nx.BinaryBackend)
       expected = eval_ref(&MathKernels.softmax_last/1, [eval_ref(&MathKernels.silu/1, [x_host])])
@@ -735,7 +736,7 @@ defmodule DarkFlameMasterTest do
 
       # Host-bridged GPU execution
       assert_all_close(
-        eval_dfm(fused_fn, [a, b, bias, row_scale, residual], target: :gpu),
+        eval_dfm(fused_fn, [a, b, bias, row_scale, residual], device: :gpu),
         expected1,
         atol: 1.0e-3
       )
@@ -744,13 +745,13 @@ defmodule DarkFlameMasterTest do
       [a_d, b_d, bias_d, rs_d, res_d, a2_d] =
         Enum.map(
           [a, b, bias, row_scale, residual, a2],
-          &Nx.backend_copy(&1, DarkFlameMaster.Backend)
+          &Nx.backend_copy(&1, {DarkFlameMaster.Backend, device: :gpu})
         )
 
       compiled =
         Nx.Defn.compile(fused_fn, [a_d, b_d, bias_d, rs_d, res_d],
           compiler: DarkFlameMaster,
-          target: :gpu,
+          device: :gpu,
           sync: false
         )
 
@@ -774,7 +775,7 @@ defmodule DarkFlameMasterTest do
       nocap_fn = fn x, w -> Nx.tanh(Nx.multiply(Nx.dot(x, w), 0.5)) end
 
       assert_all_close(
-        eval_dfm(nocap_fn, [a, b], target: :gpu),
+        eval_dfm(nocap_fn, [a, b], device: :gpu),
         eval_ref(nocap_fn, [a, b]),
         atol: 1.0e-3
       )
@@ -787,7 +788,7 @@ defmodule DarkFlameMasterTest do
       {x_wide, key} = Nx.Random.normal(key, shape: {8, 2048}, type: :f32)
 
       assert_all_close(
-        eval_dfm(&MathKernels.softmax_last/1, [x_wide], target: :gpu),
+        eval_dfm(&MathKernels.softmax_last/1, [x_wide], device: :gpu),
         eval_ref(&MathKernels.softmax_last/1, [x_wide]),
         atol: 1.0e-5
       )
@@ -795,7 +796,7 @@ defmodule DarkFlameMasterTest do
       {x_odd, key} = Nx.Random.normal(key, shape: {8, 77}, type: :f32)
 
       assert_all_close(
-        eval_dfm(&MathKernels.softmax_last/1, [x_odd], target: :gpu),
+        eval_dfm(&MathKernels.softmax_last/1, [x_odd], device: :gpu),
         eval_ref(&MathKernels.softmax_last/1, [x_odd]),
         atol: 1.0e-5
       )
@@ -804,7 +805,7 @@ defmodule DarkFlameMasterTest do
       gamma_wide = Nx.linspace(0.5, 1.5, n: 2048, type: :f32)
 
       assert_all_close(
-        eval_dfm(&MathKernels.rms_norm/2, [x_wide, gamma_wide], target: :gpu),
+        eval_dfm(&MathKernels.rms_norm/2, [x_wide, gamma_wide], device: :gpu),
         eval_ref(&MathKernels.rms_norm/2, [x_wide, gamma_wide]),
         atol: 1.0e-4
       )
@@ -816,11 +817,11 @@ defmodule DarkFlameMasterTest do
         )
       end
 
-      l2_graph = DarkFlameMaster.to_graph(l2_fn, [Nx.template({8, 2048}, :f32)], target: :gpu)
+      l2_graph = DarkFlameMaster.to_graph(l2_fn, [Nx.template({8, 2048}, :f32)], device: :gpu)
       assert [{:rms_norm, %{gamma: nil}}] = l2_graph.stages
 
       assert_all_close(
-        eval_dfm(l2_fn, [x_wide], target: :gpu),
+        eval_dfm(l2_fn, [x_wide], device: :gpu),
         eval_ref(l2_fn, [x_wide]),
         atol: 1.0e-4
       )
@@ -840,7 +841,7 @@ defmodule DarkFlameMasterTest do
         DarkFlameMaster.to_graph(
           masked_sm,
           [Nx.template({4, 64, 64}, :f32), Nx.template({1, 64, 64}, :u8)],
-          target: :gpu
+          device: :gpu
         )
 
       assert [{:softmax, %{mask: mask_id, scale: scale}}] = msm_graph.stages
@@ -848,7 +849,7 @@ defmodule DarkFlameMasterTest do
       assert_in_delta scale, 0.125, 1.0e-6
 
       assert_all_close(
-        eval_dfm(masked_sm, [scores, mask], target: :gpu),
+        eval_dfm(masked_sm, [scores, mask], device: :gpu),
         eval_ref(masked_sm, [scores, mask]),
         atol: 1.0e-4
       )
@@ -887,7 +888,7 @@ defmodule DarkFlameMasterTest do
         DarkFlameMaster.to_graph(
           mha_causal,
           [Nx.template({seq, d}, :f32), Nx.template({seq, d}, :f32), Nx.template({seq, d}, :f32)],
-          target: :gpu
+          device: :gpu
         )
 
       assert Enum.any?(
@@ -898,7 +899,7 @@ defmodule DarkFlameMasterTest do
       refute Enum.any?(shd_graph.stages, &match?({:transpose, _}, &1))
 
       assert_all_close(
-        eval_dfm(mha_causal, [q_shd, k_shd, v_shd], target: :gpu),
+        eval_dfm(mha_causal, [q_shd, k_shd, v_shd], device: :gpu),
         eval_ref(mha_causal, [q_shd, k_shd, v_shd]),
         atol: 1.0e-3
       )
@@ -923,13 +924,13 @@ defmodule DarkFlameMasterTest do
             Nx.template({heads, hd, seq}, :f32),
             Nx.template({heads, seq, hd}, :f32)
           ],
-          target: :gpu
+          device: :gpu
         )
 
       assert [{:flash_attention, %{layout: :hsd, mask_kind: :none}}] = bidir_graph.stages
 
       assert_all_close(
-        eval_dfm(sdpa_bidir, [qh, kth, vh], target: :gpu),
+        eval_dfm(sdpa_bidir, [qh, kth, vh], device: :gpu),
         eval_ref(sdpa_bidir, [qh, kth, vh]),
         atol: 1.0e-3
       )
@@ -951,7 +952,7 @@ defmodule DarkFlameMasterTest do
             Nx.template({heads, seq, hd}, :f32),
             Nx.template({1, seq, seq}, :u8)
           ],
-          target: :gpu
+          device: :gpu
         )
 
       refute Enum.any?(rt_graph.stages, &match?({:flash_attention, _}, &1))
@@ -962,7 +963,7 @@ defmodule DarkFlameMasterTest do
       upper_mask = Nx.greater_equal(cols, rows) |> Nx.reshape({1, seq, seq})
 
       assert_all_close(
-        eval_dfm(sdpa_runtime_mask, [qh, kth, vh, upper_mask], target: :gpu),
+        eval_dfm(sdpa_runtime_mask, [qh, kth, vh, upper_mask], device: :gpu),
         eval_ref(sdpa_runtime_mask, [qh, kth, vh, upper_mask]),
         atol: 1.0e-3
       )
@@ -973,7 +974,7 @@ defmodule DarkFlameMasterTest do
         x = Nx.tensor([1.0, 2.0, 3.0], type: :f64)
 
         assert_raise ArgumentError, ~r/Metal GPU does not support f64/, fn ->
-          eval_dfm(&MathKernels.silu/1, [x], target: :gpu)
+          eval_dfm(&MathKernels.silu/1, [x], device: :gpu)
         end
       end
     end
@@ -991,13 +992,13 @@ defmodule DarkFlameMasterTest do
         DarkFlameMaster.to_graph(
           &MathKernels.custom_affine_chain/2,
           [Nx.template({16, 64}, :f32), Nx.template({64}, :f32)],
-          target: :cpu
+          device: :cpu
         )
 
       assert Enum.any?(cpu_graph.stages, &match?({:custom_kernel, _}, &1))
 
       assert_all_close(
-        eval_dfm(&MathKernels.custom_affine_chain/2, [x, bias], target: :cpu),
+        eval_dfm(&MathKernels.custom_affine_chain/2, [x, bias], device: :cpu),
         expected
       )
     end
@@ -1011,13 +1012,13 @@ defmodule DarkFlameMasterTest do
       expected = eval_ref(&MathKernels.custom_affine_chain/2, [x, bias])
 
       assert_all_close(
-        eval_dfm(&MathKernels.custom_affine_chain/2, [x, bias], target: :gpu),
+        eval_dfm(&MathKernels.custom_affine_chain/2, [x, bias], device: :gpu),
         expected
       )
 
-      x_gpu = Nx.backend_copy(x, DarkFlameMaster.Backend)
-      b_gpu = Nx.backend_copy(bias, DarkFlameMaster.Backend)
-      out_gpu = eval_dfm(&MathKernels.custom_affine_chain/2, [x_gpu, b_gpu], target: :gpu)
+      x_gpu = Nx.backend_copy(x, {DarkFlameMaster.Backend, device: :gpu})
+      b_gpu = Nx.backend_copy(bias, {DarkFlameMaster.Backend, device: :gpu})
+      out_gpu = eval_dfm(&MathKernels.custom_affine_chain/2, [x_gpu, b_gpu], device: :gpu)
       assert %DarkFlameMaster.Backend{device: :gpu} = out_gpu.data
       assert_all_close(Nx.backend_copy(out_gpu, Nx.BinaryBackend), expected)
     end
@@ -1046,13 +1047,13 @@ defmodule DarkFlameMasterTest do
             Nx.template({seq, half}, :f32),
             Nx.template({seq, half}, :f32)
           ],
-          target: :gpu
+          device: :gpu
         )
 
       assert [{:custom_kernel, %{outputs: [_, _]}}] = gpu_graph.stages
 
       # CPU has no :cpu Mojo source -> automatically lowers the :fallback Nx graph cleanly!
-      {cpu_q, cpu_k} = eval_dfm(&MathKernels.fused_rope_qk/4, [q, k, cos_t, sin_t], target: :cpu)
+      {cpu_q, cpu_k} = eval_dfm(&MathKernels.fused_rope_qk/4, [q, k, cos_t, sin_t], device: :cpu)
       assert_all_close(cpu_q, ref_q, atol: 1.0e-5)
       assert_all_close(cpu_k, ref_k, atol: 1.0e-5)
     end
@@ -1072,7 +1073,7 @@ defmodule DarkFlameMasterTest do
       sin_t = Nx.sin(angles)
 
       {ref_q, ref_k} = eval_ref(&MathKernels.fused_rope_qk/4, [q, k, cos_t, sin_t])
-      {gpu_q, gpu_k} = eval_dfm(&MathKernels.fused_rope_qk/4, [q, k, cos_t, sin_t], target: :gpu)
+      {gpu_q, gpu_k} = eval_dfm(&MathKernels.fused_rope_qk/4, [q, k, cos_t, sin_t], device: :gpu)
       assert_all_close(gpu_q, ref_q, atol: 1.0e-5)
       assert_all_close(gpu_k, ref_k, atol: 1.0e-5)
     end
@@ -1081,11 +1082,11 @@ defmodule DarkFlameMasterTest do
       x = Nx.tensor([-2.0, -0.5, 0.0, 1.5, 4.0, 8.0], type: :f32)
 
       assert_raise ArgumentError, ~r/has no :cpu implementation and no :fallback/, fn ->
-        eval_dfm(&MathKernels.gpu_only_no_fallback/1, [x], target: :cpu)
+        eval_dfm(&MathKernels.gpu_only_no_fallback/1, [x], device: :cpu)
       end
 
       lnot_fn = fn t -> Nx.logical_not(Nx.greater(t, 0.0)) end
-      assert_all_close(eval_dfm(lnot_fn, [x], target: :cpu), eval_ref(lnot_fn, [x]))
+      assert_all_close(eval_dfm(lnot_fn, [x], device: :cpu), eval_ref(lnot_fn, [x]))
     end
 
     @tag :gpu
@@ -1095,17 +1096,17 @@ defmodule DarkFlameMasterTest do
       expected = eval_ref(&MathKernels.repeated_and_launch_custom/1, [x])
 
       assert_all_close(
-        eval_dfm(&MathKernels.repeated_and_launch_custom/1, [x], target: :gpu),
+        eval_dfm(&MathKernels.repeated_and_launch_custom/1, [x], device: :gpu),
         expected
       )
 
       assert_all_close(
-        eval_dfm(&MathKernels.gpu_only_no_fallback/1, [x], target: :gpu),
+        eval_dfm(&MathKernels.gpu_only_no_fallback/1, [x], device: :gpu),
         Nx.negate(x)
       )
 
       lnot_fn = fn t -> Nx.logical_not(Nx.greater(t, 0.0)) end
-      assert_all_close(eval_dfm(lnot_fn, [x], target: :gpu), eval_ref(lnot_fn, [x]))
+      assert_all_close(eval_dfm(lnot_fn, [x], device: :gpu), eval_ref(lnot_fn, [x]))
     end
   end
 end

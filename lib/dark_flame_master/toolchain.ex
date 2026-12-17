@@ -1,18 +1,28 @@
 defmodule DarkFlameMaster.Toolchain do
-  @moduledoc """
-  Manages discovery, AOT compilation, caching, and rpath normalization for the Mojo toolchain.
-  """
+  @moduledoc false
 
-  alias DarkFlameMaster.{Coordinator, Mojo}
+  import Bitwise
+  require Logger
 
-  @default_cache_subdir "dfm_cache"
+  alias DarkFlameMaster.{Coordinator, Hardware, Mojo, NIF, Sigil}
+
+  @cache_schema 2
+  @nif_abi 3
+  @min_mojo_semver {1, 2}
+  # Mojo legacy CalVer releases were 24.x-26.x before switching to SemVer 1.0+.
+  @legacy_calver_min_major 24
   @manifest_filename "manifest.etf"
-  @runtime_lib_basenames [
-    "libKGENCompilerRTShared",
-    "libAsyncRTMojoBindings",
+  @orphan_tmp_max_age_sec 86_400
+  @max_symlink_depth 40
+
+  # Bottom-up topological order so leaf runtime libraries are loaded first.
+  @runtime_lib_load_order [
+    "libMSupportGlobals",
     "libAsyncRTRuntimeGlobals",
-    "libMSupportGlobals"
+    "libKGENCompilerRTShared",
+    "libAsyncRTMojoBindings"
   ]
+
   @gpu_check_prelude """
   from std.ffi import c_int
   from std.memory import alloc, Layout, stack_allocation
@@ -20,61 +30,192 @@ defmodule DarkFlameMaster.Toolchain do
   from max.gpu.memory import AddressSpace
   """
 
-  @doc """
-  Locates the `mojo` executable.
-  """
-  @spec find_mojo(keyword()) :: {:ok, String.t()} | {:error, String.t()}
-  def find_mojo(opts \\ []) do
-    configured =
-      case Keyword.fetch(opts, :mojo_path) do
-        {:ok, val} -> val
-        :error -> Application.get_env(:dark_flame_master, :mojo_path)
+  @spec cache_schema() :: pos_integer()
+  def cache_schema, do: @cache_schema
+
+  @spec nif_abi() :: pos_integer()
+  def nif_abi, do: @nif_abi
+
+  @doc false
+  @spec runtime_lib_stems() :: [String.t()]
+  def runtime_lib_stems, do: @runtime_lib_load_order
+
+  @doc false
+  @spec config_value(keyword(), atom(), String.t() | nil, term()) :: term()
+  def config_value(opts, key, env_var \\ nil, default \\ nil) do
+    opt_val =
+      case Keyword.fetch(opts, key) do
+        {:ok, v} when v not in [nil, ""] -> {:ok, v}
+        _ -> :miss
       end
 
-    case configured do
-      :disabled ->
-        {:error, "mojo toolchain disabled via :mojo_path"}
+    with :miss <- opt_val,
+         :miss <- app_env_value(key),
+         :miss <- os_env_value(env_var) do
+      default
+    else
+      {:ok, val} -> val
+    end
+  end
 
-      explicit when is_binary(explicit) and explicit != "" ->
-        if File.regular?(explicit) do
-          {:ok, explicit}
-        else
-          {:error, "configured :mojo_path does not exist: #{explicit}"}
-        end
+  defp app_env_value(key) do
+    case Application.get_env(:dark_flame_master, key) do
+      v when v not in [nil, ""] -> {:ok, v}
+      _ -> :miss
+    end
+  end
+
+  defp os_env_value(nil), do: :miss
+
+  defp os_env_value(env_var) when is_binary(env_var) do
+    case System.get_env(env_var) do
+      v when is_binary(v) and v != "" -> {:ok, v}
+      _ -> :miss
+    end
+  end
+
+  @doc false
+  @spec compile_opts_key(keyword()) :: tuple()
+  def compile_opts_key(opts \\ []) do
+    env_defaults = env_compile_opts_snapshot()
+    app_env = Application.get_all_env(:dark_flame_master)
+
+    mojo_path = resolve_opt_val(opts, app_env, :mojo_path, env_defaults.mojo_path)
+    cache_dir = resolve_opt_val(opts, app_env, :cache_dir, env_defaults.cache_dir)
+
+    raw_precompiled =
+      resolve_opt_val(opts, app_env, :precompiled_dir, env_defaults.precompiled_dir)
+
+    precompiled = resolve_dir_spec_cached(raw_precompiled)
+
+    raw_cpu = resolve_opt_val(opts, app_env, :target_cpu, env_defaults.target_cpu)
+    t_cpu = normalize_target_cpu_value(raw_cpu)
+
+    raw_feats = resolve_opt_val(opts, app_env, :target_features, env_defaults.target_features)
+
+    t_feats =
+      if is_binary(raw_feats) and String.trim(raw_feats) != "",
+        do: String.trim(raw_feats),
+        else: nil
+
+    accel = resolve_opt_val(opts, app_env, :target_accelerator, env_defaults.target_accelerator)
+
+    allow_native =
+      case Keyword.fetch(opts, :allow_native_precompiled) do
+        {:ok, v} when not is_nil(v) ->
+          truthy?(v)
+
+        _ ->
+          truthy?(Keyword.get(app_env, :allow_native_precompiled)) or
+            env_defaults.allow_native_precompiled
+      end
+
+    {mojo_path, cache_dir, precompiled, t_cpu, t_feats, accel, allow_native}
+  end
+
+  defp resolve_opt_val(opts, app_env, key, env_default) do
+    case Keyword.fetch(opts, key) do
+      {:ok, v} when v not in [nil, ""] ->
+        v
 
       _ ->
-        case System.get_env("DFM_MOJO_PATH") do
-          env_path when is_binary(env_path) and env_path != "" ->
-            if File.regular?(env_path) do
-              {:ok, env_path}
-            else
-              {:error, "DFM_MOJO_PATH does not exist: #{env_path}"}
-            end
-
-          _ ->
-            candidates =
-              [
-                System.find_executable("mojo"),
-                Path.expand("~/.local/bin/mojo"),
-                Path.expand("~/.local/share/mojo-venv/bin/mojo")
-              ]
-              |> Enum.reject(&is_nil/1)
-
-            case Enum.find(candidates, &File.regular?/1) do
-              nil ->
-                {:error,
-                 "mojo executable not found; install mojo (>= 1.2.0) or set :dark_flame_master, :mojo_path"}
-
-              path ->
-                {:ok, path}
-            end
+        case Keyword.fetch(app_env, key) do
+          {:ok, v} when v not in [nil, ""] -> v
+          _ -> env_default
         end
     end
   end
 
-  @doc """
-  Returns the Mojo version string, cached by the supervised runtime coordinator.
-  """
+  defp resolve_dir_spec_cached(nil), do: nil
+  defp resolve_dir_spec_cached(""), do: nil
+
+  defp resolve_dir_spec_cached({app, rel} = spec) when is_atom(app) and is_binary(rel) do
+    Coordinator.fetch_or_store({__MODULE__, :app_dir_spec, spec}, fn ->
+      case resolve_dir_spec(spec) do
+        nil -> {:skip, nil}
+        dir -> {:store, dir}
+      end
+    end)
+  end
+
+  defp resolve_dir_spec_cached(other), do: resolve_dir_spec(other)
+
+  defp env_compile_opts_snapshot do
+    Coordinator.fetch_or_store({__MODULE__, :env_compile_opts}, fn ->
+      snap = %{
+        mojo_path: blank_to_nil(System.get_env("DFM_MOJO_PATH")),
+        cache_dir: blank_to_nil(System.get_env("DFM_CACHE_DIR")),
+        precompiled_dir: blank_to_nil(System.get_env("DFM_PRECOMPILED_DIR")),
+        target_cpu: blank_to_nil(System.get_env("DFM_TARGET_CPU")),
+        target_features: blank_to_nil(System.get_env("DFM_TARGET_FEATURES")),
+        target_accelerator: blank_to_nil(System.get_env("DFM_TARGET_ACCELERATOR")),
+        allow_native_precompiled: truthy?(System.get_env("DFM_ALLOW_NATIVE_PRECOMPILED"))
+      }
+
+      {:store, snap}
+    end)
+  end
+
+  defp blank_to_nil(val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp blank_to_nil(_), do: nil
+
+  defp truthy?(true), do: true
+  defp truthy?(1), do: true
+
+  defp truthy?(val) when is_binary(val),
+    do: String.downcase(String.trim(val)) in ["1", "true", "yes"]
+
+  defp truthy?(_), do: false
+
+  @spec find_mojo(keyword()) :: {:ok, String.t()} | {:error, String.t()}
+  def find_mojo(opts \\ []) do
+    case config_value(opts, :mojo_path, "DFM_MOJO_PATH") do
+      :disabled ->
+        {:error, "mojo toolchain disabled via :mojo_path"}
+
+      explicit when is_binary(explicit) ->
+        if executable_file?(explicit) do
+          {:ok, explicit}
+        else
+          {:error, "configured mojo path does not exist or is not executable: #{explicit}"}
+        end
+
+      _ ->
+        path_env = System.get_env("PATH") || ""
+
+        Coordinator.fetch_or_store({__MODULE__, :auto_mojo_path, path_env}, fn ->
+          candidates =
+            [
+              System.find_executable("mojo"),
+              Path.expand("~/.local/bin/mojo"),
+              Path.expand("~/.local/share/mojo-venv/bin/mojo")
+            ]
+            |> Enum.reject(&is_nil/1)
+
+          case Enum.find(candidates, &executable_file?/1) do
+            nil ->
+              {:store,
+               {:error,
+                "mojo executable not found; install mojo (>= 1.2.0) or set :dark_flame_master, :mojo_path"}}
+
+            path ->
+              {:store, {:ok, path}}
+          end
+        end)
+    end
+  end
+
+  defp executable_file?(path) when is_binary(path) do
+    case File.stat(path) do
+      {:ok, %File.Stat{type: :regular, mode: mode}} -> band(mode, 0o111) != 0
+      _ -> false
+    end
+  end
+
   @spec mojo_version(keyword()) :: {:ok, String.t()} | {:error, String.t()}
   def mojo_version(opts \\ []) do
     with {:ok, mojo} <- find_mojo(opts) do
@@ -82,13 +223,21 @@ defmodule DarkFlameMaster.Toolchain do
         {out, status} = System.cmd(mojo, ["--version"], stderr_to_stdout: true)
 
         if status == 0 do
-          version =
-            out
-            |> String.split("\n", trim: true)
-            |> List.last()
-            |> String.trim()
+          lines = String.split(out, "\n", trim: true)
 
-          {:store, {:ok, version}}
+          version =
+            lines
+            |> Enum.reverse()
+            |> Enum.map(&String.trim/1)
+            |> Enum.find(&Regex.match?(~r/^mojo\s+\d+\.\d+/i, &1))
+
+          case version do
+            v when is_binary(v) and v != "" ->
+              {:store, {:ok, v}}
+
+            _ ->
+              {:skip, {:error, "unexpected mojo --version output: #{inspect(String.trim(out))}"}}
+          end
         else
           {:skip, {:error, "failed to query mojo version: #{out}"}}
         end
@@ -96,13 +245,7 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  @doc """
-  Returns the `{major, minor}` version tuple parsed from `mojo_version/1`.
-
-  When the `mojo` executable is not installed (for example in a precompiled production release),
-  falls back to the `mojo_semver` recorded in `precompiled_dir/1`'s `manifest.etf`, or `{1, 2}`.
-  """
-  @spec mojo_semver(keyword()) :: {non_neg_integer(), non_neg_integer()}
+  @spec mojo_semver(keyword()) :: {:ok, {non_neg_integer(), non_neg_integer()}} | :error
   def mojo_semver(opts \\ []) do
     case mojo_version(opts) do
       {:ok, ver} ->
@@ -111,69 +254,185 @@ defmodule DarkFlameMaster.Toolchain do
       {:error, _} ->
         case precompiled_manifest(opts) do
           %{mojo_semver: {maj, min}} when is_integer(maj) and is_integer(min) ->
-            {maj, min}
+            {:ok, {maj, min}}
 
           _ ->
-            {1, 2}
+            :error
         end
     end
   end
 
   defp parse_semver(ver) when is_binary(ver) do
-    case Regex.run(~r/\b(\d+)\.(\d+)/, ver) do
-      [_, maj, min] -> {String.to_integer(maj), String.to_integer(min)}
-      _ -> {1, 2}
+    case Regex.run(~r/^\s*(?:mojo\s+)?(\d+)\.(\d+)/i, ver) do
+      [_, maj, min] -> {:ok, {String.to_integer(maj), String.to_integer(min)}}
+      _ -> :error
     end
   end
 
-  @doc """
-  Returns `true` when the active Mojo toolchain (or precompiled manifest) is 1.4 or newer.
-  """
   @spec mojo_v14?(keyword()) :: boolean()
   def mojo_v14?(opts \\ []) do
-    {maj, min} = mojo_semver(opts)
-    maj >= 1 and maj < 20 and {maj, min} >= {1, 4}
-  end
+    case mojo_semver(opts) do
+      {:ok, {maj, min}} ->
+        maj >= 1 and maj < @legacy_calver_min_major and {maj, min} >= {1, 4}
 
-  @doc """
-  Validates that a `mojo --version` string satisfies `>= 1.2.0` and is not a legacy
-  calendar-versioned release (such as Mojo `25.x`, which pip falls back to under Python 3.9).
-  """
-  @spec validate_mojo_version(String.t(), String.t() | nil) :: :ok | {:error, String.t()}
-  def validate_mojo_version(version, mojo_path \\ nil) when is_binary(version) do
-    {maj, min} = parse_semver(version)
-
-    if maj >= 1 and maj < 20 and {maj, min} >= {1, 2} do
-      :ok
-    else
-      at = if is_binary(mojo_path), do: " at #{mojo_path}", else: ""
-
-      {:error,
-       "unsupported Mojo version #{inspect(version)}#{at}; DarkFlameMaster requires Mojo >= 1.2.0 " <>
-         "and MAX >= 26.7.0 (Python 3.10-3.14; macOS default /usr/bin/python3 is 3.9 and falls back to legacy Mojo 25.x). " <>
-         ~s(Reinstall with Python 3.12: `pip install "mojo>=1.2.0" "max>=26.7.0"`)}
+      :error ->
+        false
     end
   end
 
-  @doc """
-  Returns the configured precompiled kernel artifact directory, if any.
+  @spec validate_mojo_version(String.t(), String.t() | nil) :: :ok | {:error, String.t()}
+  def validate_mojo_version(version, mojo_path \\ nil) when is_binary(version) do
+    case parse_semver(version) do
+      {:ok, {maj, min}}
+      when maj >= 1 and maj < @legacy_calver_min_major and {maj, min} >= @min_mojo_semver ->
+        :ok
 
-  Resolved in order from:
-    1. `opts[:precompiled_dir]`
-    2. `Application.get_env(:dark_flame_master, :precompiled_dir)`
-    3. `System.get_env("DFM_PRECOMPILED_DIR")`
+      _ ->
+        at = if is_binary(mojo_path), do: " at #{mojo_path}", else: ""
 
-  Accepts either a directory path string or `{otp_app, relative_path}` (for example
-  `{:my_app, "priv/dfm_kernels"}`).
-  """
+        {:error,
+         "unsupported Mojo version #{inspect(version)}#{at}; DarkFlameMaster requires Mojo >= 1.2.0 " <>
+           "and MAX >= 26.7.0 (Python 3.10-3.14; macOS default /usr/bin/python3 is 3.9 and falls back to legacy Mojo 25.x). " <>
+           ~s(Reinstall with Python 3.12: `pip install "mojo>=1.2.0" "max>=26.7.0"`)}
+    end
+  end
+
+  @spec host_os_arch_abi() :: String.t()
+  def host_os_arch_abi do
+    Coordinator.fetch_or_store({__MODULE__, :host_os_arch_abi}, fn ->
+      os =
+        case :os.type() do
+          {:unix, :darwin} -> "darwin"
+          {:unix, :linux} -> "linux"
+          {:unix, other} -> Atom.to_string(other)
+          {family, _} -> Atom.to_string(family)
+        end
+
+      arch =
+        case host_arch_atom() do
+          :aarch64 -> "aarch64"
+          :x86_64 -> "x86_64"
+          {:other, raw} -> raw
+        end
+
+      abi =
+        case :os.type() do
+          {:unix, :darwin} ->
+            case darwin_major_version() do
+              {:ok, major} -> "macos#{major}"
+              :error -> "macos"
+            end
+
+          {:unix, :linux} ->
+            NIF.libc_abi()
+
+          _ ->
+            "unknown"
+        end
+
+      {:store, "#{os}-#{arch}-#{abi}"}
+    end)
+  end
+
+  defp host_arch_atom do
+    sys_arch = :erlang.system_info(:system_architecture) |> List.to_string()
+
+    cond do
+      String.contains?(sys_arch, "aarch64") or String.contains?(sys_arch, "arm64") ->
+        :aarch64
+
+      String.contains?(sys_arch, "x86_64") or String.contains?(sys_arch, "amd64") ->
+        :x86_64
+
+      true ->
+        {:other, sys_arch |> String.split("-") |> hd() |> sanitize_path_segment()}
+    end
+  end
+
+  @spec default_aot_target_cpu() :: String.t() | nil
+  def default_aot_target_cpu do
+    case {:os.type(), host_arch_atom()} do
+      {_, :x86_64} -> "x86-64-v2"
+      {{:unix, :darwin}, :aarch64} -> "apple-m1"
+      {{:unix, :linux}, :aarch64} -> "generic"
+      _ -> nil
+    end
+  end
+
+  @spec abi_compatible?(String.t(), String.t()) :: boolean()
+  def abi_compatible?(built_abi, host_abi) when is_binary(built_abi) and is_binary(host_abi) do
+    with {:ok, {os1, arch1, fam1, ver1}} <- parse_os_arch_abi(built_abi),
+         {:ok, {os2, arch2, fam2, ver2}} <- parse_os_arch_abi(host_abi) do
+      cond do
+        os1 != os2 or arch1 != arch2 or fam1 != fam2 ->
+          false
+
+        fam1 in [:gnu, :macos] and not is_nil(ver1) and not is_nil(ver2) ->
+          ver1 <= ver2
+
+        fam1 in [:gnu, :macos] ->
+          ver1 == ver2
+
+        true ->
+          true
+      end
+    else
+      _ -> false
+    end
+  end
+
+  def abi_compatible?(_, _), do: false
+
+  defp parse_os_arch_abi(abi_str) do
+    case String.split(abi_str, "-", parts: 3) do
+      [os, arch, abi] ->
+        {:ok, {fam, ver}} = parse_abi_tag(abi)
+        {:ok, {os, arch, fam, ver}}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp parse_abi_tag("musl"), do: {:ok, {:musl, nil}}
+  defp parse_abi_tag("gnu"), do: {:ok, {:gnu, nil}}
+  defp parse_abi_tag("macos"), do: {:ok, {:macos, nil}}
+
+  defp parse_abi_tag(abi) do
+    cond do
+      match = Regex.run(~r/\Agnu(\d+)\.(\d+)\z/, abi) ->
+        [_, maj, min] = match
+        {:ok, {:gnu, {String.to_integer(maj), String.to_integer(min)}}}
+
+      match = Regex.run(~r/\Amacos(\d+)\z/, abi) ->
+        [_, maj] = match
+        {:ok, {:macos, {String.to_integer(maj), 0}}}
+
+      true ->
+        {:ok, {abi, nil}}
+    end
+  end
+
+  defp darwin_major_version do
+    case System.cmd("sw_vers", ["-productVersion"]) do
+      {ver, 0} ->
+        case ver |> String.trim() |> String.split(".") |> hd() |> Integer.parse() do
+          {major, _} when major > 0 -> {:ok, major}
+          _ -> :error
+        end
+
+      _ ->
+        :error
+    end
+  rescue
+    ErlangError -> :error
+  end
+
   @spec precompiled_dir(keyword()) :: String.t() | nil
   def precompiled_dir(opts \\ []) do
-    raw =
-      Keyword.get(opts, :precompiled_dir) ||
-        Application.get_env(:dark_flame_master, :precompiled_dir) ||
-        System.get_env("DFM_PRECOMPILED_DIR")
-
-    resolve_dir_spec(raw)
+    opts
+    |> config_value(:precompiled_dir, "DFM_PRECOMPILED_DIR")
+    |> resolve_dir_spec()
   end
 
   defp resolve_dir_spec(nil), do: nil
@@ -188,82 +447,169 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  @doc """
-  Computes the toolchain-independent SHA-256 lookup key for a `(target, source)` pair.
-  """
   @spec source_key(:cpu | :gpu, String.t()) :: String.t()
-  def source_key(target, source) when target in [:cpu, :gpu] and is_binary(source) do
-    :crypto.hash(:sha256, [Atom.to_string(target), "|", source])
+  def source_key(device, source) when device in [:cpu, :gpu] and is_binary(source) do
+    :crypto.hash(:sha256, [Atom.to_string(device), "|", source])
     |> Base.encode16(case: :lower)
     |> binary_part(0, 24)
   end
 
-  @doc """
-  Reads the precompiled kernel manifest from `dir/manifest.etf`, returning `nil` if absent.
-  """
   @spec read_manifest(String.t()) :: map() | nil
   def read_manifest(dir) when is_binary(dir) do
     path = Path.join(dir, @manifest_filename)
 
-    case File.read(path) do
-      {:ok, bin} ->
-        try do
-          case :erlang.binary_to_term(bin, [:safe]) do
-            %{version: 1, entries: entries} = manifest when is_map(entries) -> manifest
-            _ -> nil
-          end
-        rescue
-          ArgumentError -> nil
-        end
+    case File.stat(path, time: :posix) do
+      {:ok, %File.Stat{type: :regular, size: size, mtime: mtime, inode: inode}} ->
+        Coordinator.cache_fetch_or_store({:manifest_cache, path, inode, size, mtime}, fn ->
+          case File.read(path) do
+            {:ok, bin} ->
+              case decode_manifest(bin) do
+                nil -> {:skip, nil}
+                manifest -> {:store, manifest}
+              end
 
-      {:error, _} ->
+            {:error, _} ->
+              {:skip, nil}
+          end
+        end)
+
+      _ ->
         nil
     end
   end
 
-  @doc """
-  Atomically records a compiled shared library entry into `dir/manifest.etf`.
-  """
-  @spec record_manifest_entry(
-          String.t(),
-          :cpu | :gpu,
-          String.t(),
-          String.t(),
-          {non_neg_integer(), non_neg_integer()},
-          boolean()
-        ) :: :ok
-  def record_manifest_entry(dir, target, source, lib_path, semver, apple_fallback_gpu? \\ false)
-      when is_binary(dir) and target in [:cpu, :gpu] and is_binary(source) and is_binary(lib_path) and
-             is_boolean(apple_fallback_gpu?) do
+  defp decode_manifest(bin) do
+    try do
+      case :erlang.binary_to_term(bin, [:safe]) do
+        %{version: v, entries: entries} = manifest when is_integer(v) and is_map(entries) ->
+          manifest
+
+        _ ->
+          nil
+      end
+    rescue
+      ArgumentError -> nil
+    end
+  end
+
+  defp read_manifest_disk(path) do
+    case File.read(path) do
+      {:ok, bin} -> decode_manifest(bin)
+      {:error, _} -> nil
+    end
+  end
+
+  @doc false
+  @spec write_manifest_batch!(String.t(), [map()]) :: :ok
+  def write_manifest_batch!(_dir, []), do: :ok
+
+  def write_manifest_batch!(dir, entries) when is_binary(dir) and is_list(entries) do
     File.mkdir_p!(dir)
-    key = source_key(target, source)
-    filename = Path.basename(lib_path)
     manifest_file = Path.join(dir, @manifest_filename)
 
     run = fn ->
-      existing =
-        read_manifest(dir) ||
-          %{
-            version: 1,
-            mojo_semver: semver,
-            apple_fallback_gpu: apple_fallback_gpu?,
-            entries: %{}
-          }
+      incoming_meta = hd(entries).meta
+      existing = read_manifest_disk(manifest_file)
 
-      updated =
-        existing
-        |> Map.put(:mojo_semver, semver)
-        |> Map.put(:apple_fallback_gpu, apple_fallback_gpu?)
-        |> Map.put(:entries, Map.put(existing.entries, key, filename))
+      base =
+        if manifest_header_matches?(existing, incoming_meta) do
+          existing
+        else
+          base_manifest()
+        end
 
-      tmp = Path.join(dir, ".#{@manifest_filename}.#{:erlang.unique_integer([:positive])}.tmp")
-      File.write!(tmp, :erlang.term_to_binary(updated))
-      File.rename!(tmp, manifest_file)
+      updated = Enum.reduce(entries, base, &merge_manifest_entry/2)
+
+      tmp = Path.join(dir, ".#{@manifest_filename}.#{random_hex(16)}.tmp")
+
+      try do
+        write_and_sync!(tmp, :erlang.term_to_binary(updated))
+        File.rename!(tmp, manifest_file)
+      rescue
+        e ->
+          File.rm(tmp)
+          reraise e, __STACKTRACE__
+      end
+
+      Coordinator.clear_cache_tag(:manifest_cache)
+      Coordinator.clear_cache_tag(:precompiled_manifest_valid)
       :ok
     end
 
-    Coordinator.single_flight({:manifest_write, manifest_file}, run)
+    Coordinator.serialized({:manifest_write, manifest_file}, run)
   end
+
+  defp manifest_header_matches?(nil, _meta), do: false
+
+  defp manifest_header_matches?(existing, meta) when is_map(existing) do
+    expected_abi = Map.get(meta, :os_arch_abi, host_os_arch_abi())
+    expected_rt = Map.get(meta, :runtime_sha256)
+
+    Map.get(existing, :version) == 2 and
+      Map.get(existing, :cache_schema) == @cache_schema and
+      Map.get(existing, :nif_abi) == @nif_abi and
+      Map.get(existing, :os_arch_abi) == expected_abi and
+      (is_nil(expected_rt) or Map.get(existing, :runtime_sha256) == expected_rt)
+  end
+
+  defp build_manifest_entry(device, source, lib_path, semver, apple_fallback_gpu?, meta) do
+    %{
+      key: source_key(device, source),
+      filename: Path.basename(lib_path),
+      device: device,
+      semver: semver,
+      apple_fallback_gpu: apple_fallback_gpu?,
+      meta: meta
+    }
+  end
+
+  defp base_manifest do
+    %{
+      version: 2,
+      cache_schema: @cache_schema,
+      nif_abi: @nif_abi,
+      os_arch_abi: host_os_arch_abi(),
+      mojo_semver: @min_mojo_semver,
+      apple_fallback_gpu: false,
+      entries: %{},
+      target_meta: %{}
+    }
+  end
+
+  defp merge_manifest_entry(entry, existing) do
+    meta = entry.meta
+    native_cpu? = Map.get(meta, :native_host_cpu, false)
+
+    target_meta =
+      existing
+      |> Map.get(:target_meta, %{})
+      |> Map.put(entry.key, %{
+        device: entry.device,
+        effective_target: Map.get(meta, :effective_target),
+        target_flags: Map.get(meta, :target_flags, []),
+        native_host_cpu: native_cpu?,
+        required_cpu_features:
+          Map.get(meta, :required_cpu_features) ||
+            Hardware.extract_required_cpu_features(Map.get(meta, :effective_target))
+      })
+
+    existing
+    |> Map.put(:version, 2)
+    |> Map.put(:cache_schema, @cache_schema)
+    |> Map.put(:nif_abi, @nif_abi)
+    |> Map.put(:os_arch_abi, Map.get(meta, :os_arch_abi, host_os_arch_abi()))
+    |> Map.put(:native_host_cpu, Map.get(existing, :native_host_cpu, false) or native_cpu?)
+    |> maybe_put(:env_key, Map.get(meta, :env_key))
+    |> maybe_put(:runtime_sha8, Map.get(meta, :runtime_sha8))
+    |> maybe_put(:runtime_sha256, Map.get(meta, :runtime_sha256))
+    |> Map.put(:mojo_semver, entry.semver)
+    |> Map.put(:apple_fallback_gpu, entry.apple_fallback_gpu)
+    |> Map.put(:entries, Map.put(existing.entries, entry.key, entry.filename))
+    |> Map.put(:target_meta, target_meta)
+  end
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, key, val), do: Map.put(map, key, val)
 
   defp precompiled_manifest(opts) do
     case precompiled_dir(opts) do
@@ -272,37 +618,588 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  defp lookup_precompiled(target, source, opts) do
-    with dir when is_binary(dir) <- precompiled_dir(opts),
-         %{entries: entries} <- read_manifest(dir),
-         key = source_key(target, source),
-         filename when is_binary(filename) <- Map.get(entries, key),
-         lib_path = Path.join(dir, filename),
-         true <- File.regular?(lib_path) do
-      {:ok, %{path: lib_path, cached: true, precompiled: true, hash: key, source_path: nil}}
-    else
-      _ -> :miss
+  defp lookup_precompiled(device, source, opts) do
+    case precompiled_dir(opts) do
+      nil ->
+        :miss
+
+      dir ->
+        case read_manifest(dir) do
+          %{entries: entries} = manifest ->
+            key = source_key(device, source)
+
+            case Map.get(entries, key) do
+              filename when is_binary(filename) ->
+                if Path.basename(filename) != filename do
+                  {:error,
+                   "precompiled manifest in #{dir} contains invalid entry filename #{inspect(filename)}"}
+                else
+                  with :ok <- validate_precompiled_manifest_cached(manifest, dir),
+                       :ok <- validate_precompiled_entry_target(manifest, key, device, opts, dir) do
+                    lib_path = Path.join(dir, filename)
+
+                    if File.regular?(lib_path) and valid_shared_lib_binary?(lib_path) do
+                      {:ok,
+                       %{
+                         path: lib_path,
+                         cached: true,
+                         precompiled: true,
+                         hash: key,
+                         env_key: Map.get(manifest, :env_key),
+                         runtime_dir: dir,
+                         source_path: nil
+                       }}
+                    else
+                      :miss
+                    end
+                  end
+                end
+
+              _ ->
+                :miss
+            end
+
+          _ ->
+            :miss
+        end
     end
   end
 
-  @doc """
-  Returns the on-disk cache directory for compiled Mojo shared libraries.
-  """
-  @spec cache_dir(keyword()) :: String.t()
-  def cache_dir(opts \\ []) do
-    dir =
-      Keyword.get(opts, :cache_dir) ||
-        Application.get_env(:dark_flame_master, :cache_dir) ||
-        System.get_env("DFM_CACHE_DIR") ||
-        Path.join(System.tmp_dir!(), @default_cache_subdir)
+  defp validate_precompiled_manifest_cached(manifest, dir) do
+    cache_key =
+      {:precompiled_manifest_valid, dir, Map.get(manifest, :version),
+       Map.get(manifest, :cache_schema), Map.get(manifest, :nif_abi),
+       Map.get(manifest, :os_arch_abi), Map.get(manifest, :runtime_sha8),
+       Map.get(manifest, :runtime_sha256)}
 
-    File.mkdir_p!(dir)
+    Coordinator.cache_fetch_or_store(cache_key, fn ->
+      case validate_precompiled_manifest(manifest, dir) do
+        :ok -> {:store, :ok}
+        {:error, _} = err -> {:skip, err}
+      end
+    end)
+  end
+
+  defp validate_precompiled_manifest(manifest, dir) do
+    host_abi = host_os_arch_abi()
+    version = Map.get(manifest, :version)
+    manifest_schema = Map.get(manifest, :cache_schema)
+    manifest_abi = Map.get(manifest, :os_arch_abi)
+    manifest_nif_abi = Map.get(manifest, :nif_abi)
+    manifest_rt_sha8 = Map.get(manifest, :runtime_sha8)
+    manifest_rt_sha256 = Map.get(manifest, :runtime_sha256)
+
+    cond do
+      version != 2 ->
+        {:error,
+         "precompiled manifest in #{dir} uses unsupported version v#{inspect(version)} (expected v2); rebuild with `mix dfm.compile --clean`"}
+
+      manifest_schema != @cache_schema ->
+        {:error,
+         "precompiled manifest in #{dir} uses cache schema v#{inspect(manifest_schema)}, expected v#{@cache_schema}; rebuild with `mix dfm.compile --clean`"}
+
+      manifest_nif_abi != @nif_abi ->
+        {:error,
+         "precompiled manifest in #{dir} uses NIF ABI v#{inspect(manifest_nif_abi)}, expected v#{@nif_abi}; rebuild with `mix dfm.compile --clean`"}
+
+      not is_binary(manifest_abi) or not abi_compatible?(manifest_abi, host_abi) ->
+        {:error,
+         "precompiled manifest in #{dir} targets #{inspect(manifest_abi)}, which is incompatible with host #{host_abi}"}
+
+      not is_binary(manifest_rt_sha256) or byte_size(manifest_rt_sha256) != 64 or
+        not is_binary(manifest_rt_sha8) or byte_size(manifest_rt_sha8) != 8 ->
+        {:error,
+         "precompiled manifest in #{dir} is missing runtime_sha256/runtime_sha8 metadata; rebuild with `mix dfm.compile --clean`"}
+
+      true ->
+        case runtime_dir_sha256(dir) do
+          {:ok, ^manifest_rt_sha256} ->
+            if binary_part(manifest_rt_sha256, 0, 8) == manifest_rt_sha8 do
+              :ok
+            else
+              {:error,
+               "precompiled manifest in #{dir} has inconsistent runtime_sha8=#{manifest_rt_sha8} vs runtime_sha256=#{manifest_rt_sha256}; rebuild with `mix dfm.compile --clean`"}
+            end
+
+          {:ok, actual_sha256} ->
+            {:error,
+             "precompiled directory #{dir} has staged Mojo runtime sha8=#{binary_part(actual_sha256, 0, 8)} (#{actual_sha256}), " <>
+               "which does not match manifest runtime_sha8=#{manifest_rt_sha8}; rebuild with `mix dfm.compile --clean`"}
+
+          other ->
+            {:error,
+             "precompiled directory #{dir} is missing required Mojo runtime libraries (#{inspect(other)}); rebuild with `mix dfm.compile --clean`"}
+        end
+    end
+  end
+
+  defp validate_precompiled_entry_target(manifest, key, device, opts, dir) do
+    entry_meta = manifest |> Map.get(:target_meta, %{}) |> Map.get(key)
+    req_cpu = target_cpu(opts)
+    req_feats = target_features(opts)
+
+    case entry_meta do
+      %{
+        device: ^device,
+        effective_target: eff,
+        target_flags: flags,
+        native_host_cpu: native_cpu?
+      }
+      when is_binary(eff) and eff != "" and is_list(flags) and is_boolean(native_cpu?) ->
+        derived_isa = Hardware.extract_required_cpu_features(eff)
+
+        required_isa =
+          case Map.fetch(entry_meta, :required_cpu_features) do
+            {:ok, feats} when is_list(feats) ->
+              if Enum.all?(feats, &Hardware.valid_feature_atom?/1) do
+                {:ok, Enum.uniq(feats ++ derived_isa)}
+              else
+                :invalid
+              end
+
+            :error ->
+              {:ok, derived_isa}
+
+            {:ok, _} ->
+              :invalid
+          end
+
+        isa_check =
+          case required_isa do
+            {:ok, feats} -> Hardware.check_cpu_features(feats)
+            :invalid -> :invalid
+          end
+
+        cond do
+          isa_check == :invalid ->
+            {:error,
+             "precompiled manifest in #{dir} has invalid required_cpu_features metadata for #{key}; rebuild with `mix dfm.compile --clean`"}
+
+          match?({:error, _}, isa_check) ->
+            {:error, missing} = isa_check
+
+            {:error,
+             "precompiled kernel #{key} in #{dir} requires CPU ISA features #{inspect(missing)} not supported by this host"}
+
+          native_cpu? and not allow_native_precompiled?(eff, device, opts) ->
+            {:error,
+             "precompiled kernel #{key} in #{dir} was built for native host CPU and may SIGILL on heterogeneous hosts; " <>
+               "rebuild with a portable --target-cpu (default) or set allow_native_precompiled: true / DFM_ALLOW_NATIVE_PRECOMPILED=1 on homogeneous fleets"}
+
+          is_binary(req_cpu) and not flag_pair_present?(flags, "--target-cpu", req_cpu) ->
+            {:error,
+             "precompiled kernel #{key} in #{dir} was not built with requested --target-cpu #{req_cpu} (built flags: #{inspect(flags)})"}
+
+          is_binary(req_feats) and not flag_pair_present?(flags, "--target-features", req_feats) ->
+            {:error,
+             "precompiled kernel #{key} in #{dir} was not built with requested --target-features #{req_feats} (built flags: #{inspect(flags)})"}
+
+          true ->
+            :ok
+        end
+
+      _ ->
+        {:error,
+         "precompiled manifest in #{dir} is missing valid target metadata for #{key}; rebuild with `mix dfm.compile --clean`"}
+    end
+  end
+
+  defp allow_native_precompiled?(built_eff, device, opts) do
+    explicit_allow =
+      truthy?(Keyword.get(opts, :allow_native_precompiled)) or
+        truthy?(Application.get_env(:dark_flame_master, :allow_native_precompiled)) or
+        truthy?(System.get_env("DFM_ALLOW_NATIVE_PRECOMPILED"))
+
+    if explicit_allow do
+      true
+    else
+      with {:ok, mojo} <- find_mojo(opts),
+           {:ok, host_eff} <- effective_target(mojo, []) do
+        effective_target_for_hash(device, built_eff) ==
+          effective_target_for_hash(device, host_eff)
+      else
+        _ -> false
+      end
+    end
+  end
+
+  defp flag_pair_present?(flags, flag, value) do
+    flags
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.any?(fn [k, v] -> k == flag and v == value end)
+  end
+
+  @spec cache_root(keyword()) :: String.t()
+  def cache_root(opts \\ []) do
+    {dir, _kind} = resolve_cache_root(opts)
     dir
   end
 
-  @doc """
-  Returns the platform shared library file extension (`.dylib` on macOS, `.so` on Linux).
-  """
+  @spec env_dir(keyword()) :: String.t()
+  def env_dir(opts \\ []) do
+    root = cache_root(opts)
+
+    case compute_env_key(opts) do
+      {:ok, env_key} -> Path.join(root, env_key)
+      {:error, _} -> Path.join([root, "v#{@cache_schema}", host_os_arch_abi()])
+    end
+  end
+
+  @spec node_private_cache_dir() :: String.t()
+  def node_private_cache_dir do
+    Coordinator.fetch_or_store({__MODULE__, :node_private_cache_dir}, fn ->
+      explicit = config_value([], :private_cache_dir, "DFM_PRIVATE_CACHE_DIR")
+
+      dir =
+        case explicit do
+          val when is_binary(val) ->
+            create_node_private_dir!(Path.expand(val))
+
+          _ ->
+            candidates =
+              [
+                default_user_cache_root(),
+                Path.join(System.tmp_dir!(), "dfm_cache_uid_#{current_uid()}")
+              ]
+              |> Enum.uniq()
+
+            create_node_private_dir_from_candidates!(candidates)
+        end
+
+      {:store, dir}
+    end)
+  end
+
+  @spec in_node_private_dir?(String.t()) :: boolean()
+  def in_node_private_dir?(path) when is_binary(path) do
+    case Coordinator.runtime_get({__MODULE__, :node_private_cache_dir}) do
+      {:ok, priv_dir} when is_binary(priv_dir) ->
+        path == priv_dir or String.starts_with?(path, priv_dir <> "/")
+
+      _ ->
+        false
+    end
+  end
+
+  defp create_node_private_dir!(base) do
+    priv_parent = Path.join(base, "node_private")
+    dir = Path.join(priv_parent, random_hex(16))
+    ensure_private_dir!(base)
+    ensure_private_dir!(priv_parent)
+    ensure_private_dir!(dir)
+    dir
+  end
+
+  defp create_node_private_dir_from_candidates!([last]), do: create_node_private_dir!(last)
+
+  defp create_node_private_dir_from_candidates!([head | rest]) do
+    try do
+      create_node_private_dir!(head)
+    rescue
+      e in File.Error ->
+        if e.reason in [:eacces, :erofs, :eperm] do
+          create_node_private_dir_from_candidates!(rest)
+        else
+          reraise e, __STACKTRACE__
+        end
+
+      e in RuntimeError ->
+        Logger.warning(
+          "DarkFlameMaster: default private cache base #{head} is unusable (#{Exception.message(e)}); trying fallback base"
+        )
+
+        create_node_private_dir_from_candidates!(rest)
+    end
+  end
+
+  defp resolve_cache_root(opts) do
+    case config_value(opts, :cache_dir, "DFM_CACHE_DIR") do
+      val when is_binary(val) -> {Path.expand(val), :explicit}
+      _ -> {default_user_cache_root(), :default_private}
+    end
+  end
+
+  defp default_user_cache_root do
+    case :os.type() do
+      {:unix, :darwin} ->
+        case System.get_env("HOME") do
+          home when is_binary(home) and home != "" ->
+            Path.join([home, "Library", "Caches", "dark_flame_master"])
+
+          _ ->
+            Path.join(System.tmp_dir!(), "dfm_cache_uid_#{current_uid()}")
+        end
+
+      _ ->
+        xdg = System.get_env("XDG_CACHE_HOME")
+        home = System.get_env("HOME")
+
+        cond do
+          is_binary(xdg) and String.starts_with?(xdg, "/") ->
+            Path.join(xdg, "dark_flame_master")
+
+          is_binary(home) and home != "" ->
+            Path.join([home, ".cache", "dark_flame_master"])
+
+          true ->
+            Path.join(System.tmp_dir!(), "dfm_cache_uid_#{current_uid()}")
+        end
+    end
+  end
+
+  defp current_uid, do: NIF.geteuid()
+
+  @spec validate_private_dir!(String.t()) :: :ok
+  def validate_private_dir!(dir) when is_binary(dir) do
+    uid = current_uid()
+
+    case File.lstat(dir) do
+      {:ok, %File.Stat{type: type, mode: mode, uid: owner}} ->
+        cond do
+          type != :directory ->
+            raise RuntimeError,
+                  "refusing to use unsafe DarkFlameMaster cache path #{dir}: expected directory, got #{type} (possible symlink hijack)"
+
+          owner != uid ->
+            raise RuntimeError,
+                  "refusing to use unsafe DarkFlameMaster cache directory #{dir}: owned by uid #{owner}, expected uid #{uid}"
+
+          band(mode, 0o022) != 0 ->
+            raise RuntimeError,
+                  "refusing to use unsafe DarkFlameMaster cache directory #{dir}: group/other write bits set (mode #{Integer.to_string(band(mode, 0o777), 8)}); fix with `chmod 700 #{dir}` or set DFM_CACHE_DIR explicitly"
+
+          true ->
+            :ok
+        end
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        raise RuntimeError, "failed to inspect cache directory #{dir}: #{inspect(reason)}"
+    end
+  end
+
+  defp ensure_private_dir!(dir) do
+    parent = Path.dirname(dir)
+
+    if parent != dir and not File.dir?(parent) do
+      File.mkdir_p!(parent)
+    end
+
+    case NIF.mkdir_private(dir) do
+      :ok ->
+        validate_private_dir!(dir)
+
+      {:error, :eexist} ->
+        validate_private_dir!(dir)
+
+      {:error, reason} when is_atom(reason) ->
+        raise File.Error,
+          reason: reason,
+          action: "make private cache directory",
+          path: dir
+
+      {:error, reason} ->
+        raise RuntimeError, "failed to create private cache directory #{dir}: #{inspect(reason)}"
+    end
+  end
+
+  defp validate_private_tree!(root_dir, target_dir) do
+    validate_private_dir!(root_dir)
+
+    if target_dir != root_dir do
+      rel = Path.relative_to(target_dir, root_dir)
+
+      if rel != target_dir do
+        rel
+        |> Path.split()
+        |> Enum.reduce(root_dir, fn seg, acc ->
+          cur = Path.join(acc, seg)
+          validate_private_dir!(cur)
+          cur
+        end)
+      else
+        validate_private_dir!(target_dir)
+      end
+    end
+
+    :ok
+  end
+
+  defp ensure_writable_dir!(dir, :explicit), do: File.mkdir_p!(dir)
+
+  @spec valid_shared_lib_binary?(String.t()) :: boolean()
+  def valid_shared_lib_binary?(path) when is_binary(path) do
+    with {:ok, %File.Stat{type: :regular, size: size}} when size >= 4 <- File.stat(path),
+         {:ok, fd} <- :file.open(path, [:read, :binary, :raw]) do
+      header =
+        try do
+          :file.pread(fd, 0, 4)
+        after
+          :file.close(fd)
+        end
+
+      case header do
+        # ELF, 64-bit little-endian Mach-O, or universal (fat 32/64) Mach-O.
+        {:ok, <<0x7F, ?E, ?L, ?F>>} -> true
+        {:ok, <<0xCF, 0xFA, 0xED, 0xFE>>} -> true
+        {:ok, <<0xCA, 0xFE, 0xBA, 0xBE>>} -> true
+        {:ok, <<0xCA, 0xFE, 0xBA, 0xBF>>} -> true
+        _ -> false
+      end
+    else
+      _ -> false
+    end
+  end
+
+  @spec runtime_libs_present?(String.t()) :: boolean()
+  def runtime_libs_present?(dir) when is_binary(dir) do
+    ext = shared_lib_ext()
+
+    Enum.all?(@runtime_lib_load_order, fn base ->
+      valid_shared_lib_binary?(Path.join(dir, "#{base}#{ext}"))
+    end)
+  end
+
+  @spec prepare_load(String.t()) :: :ok | {:error, String.t()}
+  def prepare_load(runtime_dir) when is_binary(runtime_dir) do
+    case prepare_load_tagged(runtime_dir) do
+      :ok -> :ok
+      {:error, _tag, reason} -> {:error, reason}
+    end
+  end
+
+  @spec prepare_load_tagged(String.t()) ::
+          :ok | {:error, :runtime_mismatch | :load_failed, String.t()}
+  def prepare_load_tagged(runtime_dir) when is_binary(runtime_dir) do
+    case resolve_complete_runtime_libs(runtime_dir) do
+      {:ok, rt_sha256, full_paths} ->
+        case Coordinator.runtime_get({__MODULE__, :locked_runtime_sha}) do
+          {:ok, ^rt_sha256} ->
+            :ok
+
+          _ ->
+            case NIF.lock_and_preload_runtime(rt_sha256, full_paths) do
+              :ok ->
+                Coordinator.runtime_put({__MODULE__, :locked_runtime_sha}, rt_sha256)
+                :ok
+
+              {:error, {:runtime_mismatch, active_sha}} ->
+                {:error, :runtime_mismatch,
+                 "refusing to mix two different Mojo runtimes in one BEAM process: " <>
+                   "active runtime sha=#{active_sha}, attempted runtime sha=#{rt_sha256} (#{runtime_dir}). " <>
+                   "Restart the BEAM node before switching Mojo installations or environments."}
+
+              {:error, {:foreign_runtime, loaded_path}} ->
+                {:error, :runtime_mismatch, format_foreign_runtime_error(loaded_path)}
+
+              {:error, {:dlopen_failed, {failed_path, reason}}} ->
+                {:error, :load_failed, format_dlopen_error(failed_path, reason)}
+
+              {:error, reason} when is_binary(reason) ->
+                {:error, :load_failed, reason}
+            end
+        end
+
+      {:error, reason} ->
+        {:error, :load_failed, reason}
+    end
+  end
+
+  @doc false
+  @spec load_with_private_fallback(map(), String.t(), keyword(), (String.t() ->
+                                                                    {:ok, term()}
+                                                                    | {:error, term()})) ::
+          {:ok, term(), map()} | {:error, String.t()}
+  def load_with_private_fallback(build, source, opts, load_fun) when is_function(load_fun, 1) do
+    runtime_dir = Map.get(build, :runtime_dir) || Path.dirname(build.path)
+
+    with :ok <- prepare_load_tagged(runtime_dir),
+         {:ok, val} <- load_fun.(build.path) do
+      {:ok, val, build}
+    else
+      {:error, :runtime_mismatch, reason} ->
+        {:error, reason}
+
+      {:error, {:foreign_runtime, loaded_path}} ->
+        {:error, format_foreign_runtime_error(loaded_path)}
+
+      {:error, :runtime_not_locked} ->
+        {:error, "Mojo runtime was not locked before loading #{build.path}"}
+
+      {:error, :load_failed, reason} ->
+        maybe_private_fallback(build, source, opts, load_fun, reason)
+
+      {:error, {:dlopen_failed, reason}} ->
+        maybe_private_fallback(build, source, opts, load_fun, reason)
+
+      {:error, reason} when is_binary(reason) ->
+        {:error, reason}
+
+      {:error, other} ->
+        {:error, inspect(other)}
+    end
+  end
+
+  defp maybe_private_fallback(build, source, opts, load_fun, reason) do
+    if fallback_eligible?(build) do
+      fallback_reason = "failed to load shared library #{build.path} (#{reason})"
+
+      with {:ok, fresh} <- compile_private_fallback(source, opts, fallback_reason),
+           fresh_rt_dir = Map.get(fresh, :runtime_dir) || Path.dirname(fresh.path),
+           :ok <- prepare_load(fresh_rt_dir),
+           {:ok, val} <- unwrap_load_result(load_fun.(fresh.path)) do
+        {:ok, val, fresh}
+      else
+        {:error, fallback_err} when is_binary(fallback_err) ->
+          {:error, format_dlopen_error(build.path, fallback_err)}
+
+        {:error, other} ->
+          {:error, format_dlopen_error(build.path, inspect(other))}
+      end
+    else
+      {:error, format_dlopen_error(build.path, reason)}
+    end
+  end
+
+  defp unwrap_load_result({:ok, val}), do: {:ok, val}
+  defp unwrap_load_result({:error, {:dlopen_failed, reason}}), do: {:error, reason}
+
+  defp unwrap_load_result({:error, {:foreign_runtime, p}}),
+    do: {:error, format_foreign_runtime_error(p)}
+
+  defp unwrap_load_result({:error, reason}), do: {:error, reason}
+
+  defp fallback_eligible?(build) do
+    not Map.get(build, :precompiled, false) and
+      not Map.get(build, :private_fallback, false) and
+      not in_node_private_dir?(build.path)
+  end
+
+  defp format_foreign_runtime_error(loaded_path) do
+    "refusing to mix two different Mojo runtimes in one BEAM process: " <>
+      "a foreign Mojo runtime library is mapped from #{loaded_path}. " <>
+      "Restart the BEAM node before switching Mojo installations or environments."
+  end
+
+  @spec format_dlopen_error(String.t(), String.t()) :: String.t()
+  def format_dlopen_error(path, reason) when is_binary(path) and is_binary(reason) do
+    lower = String.downcase(reason)
+
+    noexec_hint =
+      if String.contains?(lower, "operation not permitted") or
+           String.contains?(lower, "permission denied") or
+           String.contains?(lower, "failed to map segment") or
+           String.contains?(lower, "noexec") do
+        " (Hint: #{Path.dirname(path)} may be mounted with `noexec`; set DFM_CACHE_DIR to an executable directory)"
+      else
+        ""
+      end
+
+    "failed to load shared library #{path}: #{reason}#{noexec_hint}"
+  end
+
   @spec shared_lib_ext() :: String.t()
   def shared_lib_ext do
     case :os.type() do
@@ -311,32 +1208,77 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  @doc """
-  Compiles Mojo source code AOT into a portable native shared library using a content-addressed
-  disk cache.
+  @doc false
+  @spec classify_target_cpu(term()) :: :default | :native | {:explicit, String.t()}
+  def classify_target_cpu(val) when is_binary(val) do
+    trimmed = String.trim(val)
 
-  Every built shared library embeds a relative rpath (`@loader_path` on macOS, `$ORIGIN` on Linux)
-  at link time and stages the required Mojo runtime libraries alongside it so the output directory
-  is always self-contained and relocatable.
+    cond do
+      trimmed == "" -> :default
+      String.downcase(trimmed) == "native" -> :native
+      true -> {:explicit, trimmed}
+    end
+  end
 
-  When `precompiled_dir/1` contains a matching entry in `manifest.etf` (produced by
-  `mix dfm.compile`), the precompiled library is returned directly without invoking `mojo`.
+  def classify_target_cpu(_), do: :default
 
-  Options:
-    * `:target` - `:cpu` (default) or `:gpu`
-    * `:target_accelerator` - explicit `--target-accelerator` string passed to `mojo build`
-    * `:cache_dir` - override output/cache directory
-    * `:precompiled_dir` - override precompiled artifact lookup directory
-    * `:force` - bypass cache and recompile (default `false`)
-    * `:source_origins` - optional list of `%DarkFlameMaster.Mojo{}` structs (or `{mojo, start_line}` mappings)
-      used to remap `mojo build` error lines back to their originating Elixir `file:line`
-  """
+  @spec target_cpu(keyword()) :: String.t() | nil
+  def target_cpu(opts \\ []) do
+    opts
+    |> config_value(:target_cpu, "DFM_TARGET_CPU")
+    |> normalize_target_cpu_value()
+  end
+
+  defp normalize_target_cpu_value(val) do
+    case classify_target_cpu(val) do
+      {:explicit, cpu} -> cpu
+      _ -> nil
+    end
+  end
+
+  @spec target_features(keyword()) :: String.t() | nil
+  def target_features(opts \\ []) do
+    case config_value(opts, :target_features, "DFM_TARGET_FEATURES") do
+      val when is_binary(val) -> val
+      _ -> nil
+    end
+  end
+
+  @spec effective_target(String.t(), [String.t()]) :: {:ok, String.t()} | {:error, String.t()}
+  def effective_target(mojo, target_flags) when is_binary(mojo) and is_list(target_flags) do
+    Coordinator.fetch_or_store({__MODULE__, :effective_target, mojo, target_flags}, fn ->
+      args = ["build"] ++ target_flags ++ ["--print-effective-target"]
+      {out, status} = System.cmd(mojo, args, stderr_to_stdout: true)
+
+      if status == 0 do
+        canonical =
+          out
+          |> String.split("\n", trim: true)
+          |> Enum.map(&String.trim/1)
+          |> Enum.filter(&String.starts_with?(&1, "--target-"))
+          |> Enum.join("\n")
+
+        if canonical == "" do
+          {:skip,
+           {:error,
+            "mojo build --print-effective-target returned no --target-* lines: #{String.trim(out)}"}}
+        else
+          {:store, {:ok, canonical}}
+        end
+      else
+        {:skip, {:error, "failed to query effective Mojo target: #{out}"}}
+      end
+    end)
+  end
+
   @spec compile_shared_lib(String.t() | Mojo.t(), keyword()) ::
           {:ok,
            %{
              path: String.t(),
              cached: boolean(),
              hash: String.t(),
+             env_key: String.t() | nil,
+             runtime_dir: String.t(),
              source_path: String.t() | nil
            }}
           | {:error, String.t()}
@@ -349,7 +1291,7 @@ defmodule DarkFlameMaster.Toolchain do
 
   def compile_shared_lib(source, opts) when is_binary(source) do
     aot_ctx = Keyword.get(opts, :aot_build)
-    target = Keyword.get(opts, :target, :cpu)
+    device = Keyword.get(opts, :device, :cpu)
 
     force? =
       Keyword.get(opts, :force, false) or (is_map(aot_ctx) and Map.get(aot_ctx, :force, false))
@@ -359,177 +1301,726 @@ defmodule DarkFlameMaster.Toolchain do
     opts =
       if is_map(aot_ctx) do
         opts
-        |> Keyword.put(:cache_dir, aot_ctx.output_dir)
-        |> then(fn o ->
-          if aot_ctx.target_accelerator do
-            Keyword.put_new(o, :target_accelerator, aot_ctx.target_accelerator)
-          else
-            o
-          end
-        end)
+        |> maybe_put_new_opt(:target_accelerator, Map.get(aot_ctx, :target_accelerator))
+        |> maybe_put_new_opt(:target_cpu, Map.get(aot_ctx, :target_cpu))
+        |> maybe_put_new_opt(:target_features, Map.get(aot_ctx, :target_features))
       else
         opts
       end
 
     if is_nil(aot_ctx) and not force? do
-      case lookup_precompiled(target, source, opts) do
+      case lookup_precompiled(device, source, opts) do
         {:ok, prebuilt} ->
           {:ok, prebuilt}
 
+        {:error, reason} ->
+          {:error, reason}
+
         :miss ->
-          do_compile_shared_lib(source, target, force?, source_origins, aot_ctx, opts)
+          do_compile_shared_lib(source, device, force?, source_origins, aot_ctx, opts)
       end
     else
-      do_compile_shared_lib(source, target, force?, source_origins, aot_ctx, opts)
+      do_compile_shared_lib(source, device, force?, source_origins, aot_ctx, opts)
     end
   end
 
-  defp do_compile_shared_lib(source, target, force?, source_origins, aot_ctx, opts) do
-    dir = cache_dir(opts)
+  @spec compile_private_fallback(String.t() | Mojo.t(), keyword(), String.t()) ::
+          {:ok, map()} | {:error, String.t()}
+  def compile_private_fallback(source, opts \\ [], reason \\ "shared library load failed")
+
+  def compile_private_fallback(%Mojo{} = mojo, opts, reason) do
+    opts = Keyword.update(opts, :source_origins, [mojo], &[mojo | &1])
+    compile_private_fallback(mojo.code, opts, reason)
+  end
+
+  def compile_private_fallback(source, opts, reason) when is_binary(source) do
+    device = Keyword.get(opts, :device, :cpu)
+    source_origins = Keyword.get(opts, :source_origins, [])
 
     with {:ok, mojo} <- find_mojo(opts),
          {:ok, version} <- mojo_version(opts),
-         :ok <- validate_mojo_version(version, mojo) do
-      accel = target_accelerator(target, mojo, opts)
-      semver = parse_semver(version)
+         :ok <- validate_mojo_version(version, mojo),
+         {:ok, env_key, _rt_sha} <- compute_env_key_with_sha(mojo, version) do
+      accel = target_accelerator(device, mojo, opts)
+      t_cpu = target_cpu(opts)
+      t_feats = target_features(opts)
+      target_flags = build_target_flags(t_cpu, t_feats, accel)
 
-      hash_input =
-        case accel do
-          nil -> [version, "|", Atom.to_string(target), "|", source]
-          a -> [version, "|", Atom.to_string(target), "|", a, "|", source]
-        end
+      with {:ok, eff_target} <- effective_target(mojo, target_flags) do
+        hash = compute_artifact_hash(env_key, device, eff_target, target_flags, source)
 
-      hash =
-        :crypto.hash(:sha256, hash_input)
-        |> Base.encode16(case: :lower)
-        |> binary_part(0, 24)
-
-      src_path = Path.join(dir, "dfm_#{hash}.mojo")
-      lib_path = Path.join(dir, "libdfm_#{hash}#{shared_lib_ext()}")
-
-      build_result =
-        if not force? and File.regular?(lib_path) do
-          stage_runtime_libs!(dir, mojo)
-          {:ok, %{path: lib_path, cached: true, hash: hash, source_path: src_path}}
-        else
-          build_fn = fn ->
-            if not force? and File.regular?(lib_path) do
-              stage_runtime_libs!(dir, mojo)
-              {:ok, %{path: lib_path, cached: true, hash: hash, source_path: src_path}}
-            else
-              tmp_src =
-                Path.join(
-                  dir,
-                  "dfm_#{hash}_#{:erlang.unique_integer([:positive])}.mojo"
-                )
-
-              tmp_lib =
-                Path.join(
-                  dir,
-                  "libdfm_#{hash}_#{:erlang.unique_integer([:positive])}#{shared_lib_ext()}"
-                )
-
-              File.write!(tmp_src, source)
-              File.rename!(tmp_src, src_path)
-
-              env = build_env(target)
-              accel_args = if accel, do: ["--target-accelerator", accel], else: []
-
-              args =
-                ["build", src_path, "--emit", "shared-lib"] ++
-                  accel_args ++ rpath_linker_args() ++ ["-o", tmp_lib]
-
-              {output, status} = System.cmd(mojo, args, env: env, stderr_to_stdout: true)
-
-              if status == 0 do
-                stage_runtime_libs!(dir, mojo)
-                File.rename!(tmp_lib, lib_path)
-
-                if is_map(aot_ctx) do
-                  File.rm(src_path)
-                end
-
-                {:ok, %{path: lib_path, cached: false, hash: hash, source_path: src_path}}
-              else
-                File.rm(tmp_lib)
-
-                if is_map(aot_ctx) do
-                  File.rm(src_path)
-                end
-
-                hint =
-                  cond do
-                    String.contains?(output, "unable to find suitable c compiler") ->
-                      "\nHint: install gcc or clang so `mojo build --emit shared-lib` can link."
-
-                    String.contains?(output, "missing Metal Toolchain") ->
-                      "\nHint: run `xcodebuild -downloadComponent MetalToolchain` to install the Metal compiler."
-
-                    true ->
-                      ""
-                  end
-
-                mapped_output =
-                  case source_origins do
-                    [] ->
-                      output
-
-                    origins ->
-                      mappings = Mojo.locate_mappings(source, origins)
-                      Mojo.map_error_lines(output, source, src_path, mappings)
-                  end
-
-                {:error, "mojo build failed (status #{status}):\n#{mapped_output}#{hint}"}
-              end
-            end
-          end
-
-          Coordinator.single_flight({:compile_shared_lib, lib_path}, build_fn)
-        end
-
-      with {:ok, result} <- build_result do
-        if is_map(aot_ctx) do
-          record_manifest_entry(
-            dir,
-            target,
-            source,
-            result.path,
-            semver,
-            apple_fallback_gpu?(opts)
-          )
-        end
-
-        {:ok, result}
+        fallback_compile_private(
+          hash,
+          env_key,
+          mojo,
+          source,
+          device,
+          target_flags,
+          source_origins,
+          reason
+        )
       end
     end
   end
 
-  @doc """
-  Performs a fast native build-host syntax and static type check on a `%DarkFlameMaster.Mojo{}`
-  block using `mojo build -O0 --emit llvm` (no linker, no GPU hardware required, SHA-256 cached).
+  defp maybe_put_new_opt(opts, _key, nil), do: opts
+  defp maybe_put_new_opt(opts, _key, ""), do: opts
+  defp maybe_put_new_opt(opts, key, val), do: Keyword.put_new(opts, key, val)
 
-  Modes:
-    * `:standalone` (`:cpu` target) - checks `mojo.code` verbatim (used by `~MOJO\"\"\"...\"\"\"c`)
-    * `:gpu_kernel` (`:gpu` target) - prepends the standard inline GPU kernel prelude imports
-      before checking (used by `~MOJO\"\"\"...\"\"\"g` and `~MOJO\"\"\"...\"\"\"cg`)
+  defp compute_artifact_hash(env_key, device, eff_target, target_flags, source) do
+    eff_for_hash = effective_target_for_hash(device, eff_target)
+    normalized_flags = target_flags ++ base_rpath_flags()
 
-  Controlled via `config :dark_flame_master, mojo_sigils: [...]`:
-    * `:check` - `true | :all | [:cpu, :gpu]` (default), `[:cpu]`, `[:gpu]`, or `false | []`
-    * `:on_error` - `:raise` (default) or `:warn`
-    * `:on_missing_mojo` - `:raise` (default), `:warn`, or `:ignore`
-    * `:prelude` - extra Mojo import lines (`[String.t()]` or `[cpu: [...], gpu: [...]]`)
-    * `:cache` - whether to cache SHA-256 pass stamps (`true` default, or `false`)
+    :crypto.hash(
+      :sha256,
+      :erlang.term_to_binary(
+        {@cache_schema, @nif_abi, env_key, device, eff_for_hash, normalized_flags, source}
+      )
+    )
+    |> Base.encode16(case: :lower)
+    |> binary_part(0, 24)
+  end
 
-  `DFM_CHECK_MOJO` (`0`/`false`, `cpu`, `gpu`, `all`) overrides `:check`.
-  """
+  defp effective_target_for_hash(:cpu, eff_target) do
+    eff_target
+    |> String.split("\n", trim: true)
+    |> Enum.reject(&String.starts_with?(&1, "--target-accelerator"))
+    |> Enum.join("\n")
+  end
+
+  defp effective_target_for_hash(:gpu, eff_target), do: eff_target
+
+  defp do_compile_shared_lib(source, device, force?, source_origins, aot_ctx, opts) do
+    with {:ok, mojo} <- find_mojo(opts),
+         {:ok, version} <- mojo_version(opts),
+         :ok <- validate_mojo_version(version, mojo),
+         {:ok, env_key, rt_sha256} <- compute_env_key_with_sha(mojo, version) do
+      accel = target_accelerator(device, mojo, opts)
+      t_cpu = target_cpu(opts)
+      t_feats = target_features(opts)
+      target_flags = build_target_flags(t_cpu, t_feats, accel)
+
+      with {:ok, eff_target} <- effective_target(mojo, target_flags) do
+        {:ok, semver} = parse_semver(version)
+        {root_dir, root_kind} = resolve_cache_root(opts)
+
+        dest_dir =
+          cond do
+            is_map(aot_ctx) -> Path.expand(aot_ctx.output_dir)
+            force? -> Path.join(node_private_cache_dir(), env_key)
+            true -> Path.join(root_dir, env_key)
+          end
+
+        with :ok <- maybe_check_aot_runtime_freshness(aot_ctx, dest_dir, rt_sha256) do
+          if root_kind == :default_private and is_nil(aot_ctx) and not force? do
+            validate_private_tree!(root_dir, dest_dir)
+          end
+
+          dest_kind =
+            cond do
+              is_map(aot_ctx) -> :explicit
+              force? -> :default_private
+              true -> root_kind
+            end
+
+          effective_root =
+            cond do
+              is_map(aot_ctx) -> dest_dir
+              force? -> node_private_cache_dir()
+              true -> root_dir
+            end
+
+          hash = compute_artifact_hash(env_key, device, eff_target, target_flags, source)
+          ext = shared_lib_ext()
+
+          lib_filename =
+            if is_nil(aot_ctx) and force? do
+              "libdfm_#{hash}_#{random_hex(8)}#{ext}"
+            else
+              "libdfm_#{hash}#{ext}"
+            end
+
+          src_path = Path.join(dest_dir, "dfm_#{hash}.mojo")
+          lib_path = Path.join(dest_dir, lib_filename)
+
+          job = %{
+            dest_dir: dest_dir,
+            dest_kind: dest_kind,
+            root_dir: effective_root,
+            lib_path: lib_path,
+            lib_filename: lib_filename,
+            src_path: src_path,
+            hash: hash,
+            env_key: env_key,
+            mojo: mojo,
+            source: source,
+            device: device,
+            target_flags: target_flags,
+            source_origins: source_origins,
+            aot_ctx: aot_ctx,
+            force?: force?,
+            allow_private_fallback?: is_nil(aot_ctx) and not force?
+          }
+
+          build_result =
+            if not force? and File.regular?(lib_path) do
+              handle_existing_cache_entry(job)
+            else
+              compile_and_publish(job)
+            end
+
+          with {:ok, result} <- build_result do
+            if is_map(aot_ctx) do
+              with {:ok, staged_sha256, _paths} <- resolve_complete_runtime_libs(dest_dir) do
+                entry =
+                  build_manifest_entry(
+                    device,
+                    source,
+                    result.path,
+                    semver,
+                    apple_fallback_gpu?(opts),
+                    %{
+                      env_key: env_key,
+                      os_arch_abi: host_os_arch_abi(),
+                      runtime_sha8: binary_part(staged_sha256, 0, 8),
+                      runtime_sha256: staged_sha256,
+                      effective_target: eff_target,
+                      target_flags: target_flags,
+                      native_host_cpu: Map.get(aot_ctx, :native_host_cpu, false),
+                      required_cpu_features: Hardware.extract_required_cpu_features(eff_target)
+                    }
+                  )
+
+                case Map.get(aot_ctx, :manifest_bag) do
+                  bag when not is_nil(bag) ->
+                    :ets.insert(bag, {entry.key, entry})
+
+                  nil ->
+                    write_manifest_batch!(dest_dir, [entry])
+                end
+
+                {:ok, result}
+              end
+            else
+              {:ok, result}
+            end
+          end
+        end
+      end
+    end
+  end
+
+  defp maybe_check_aot_runtime_freshness(nil, _dest_dir, _expected_sha256), do: :ok
+
+  defp maybe_check_aot_runtime_freshness(%{}, dest_dir, expected_sha256) do
+    case runtime_dir_sha256(dest_dir) do
+      :miss ->
+        :ok
+
+      {:ok, ^expected_sha256} ->
+        :ok
+
+      {:ok, existing_sha256} ->
+        {:error,
+         "AOT output directory #{dest_dir} contains stale Mojo runtime libraries " <>
+           "(staged sha8=#{String.slice(existing_sha256, 0, 8)}, active toolchain sha8=#{String.slice(expected_sha256, 0, 8)}); " <>
+           "re-run with `mix dfm.compile --clean`"}
+
+      {:incomplete, missing} ->
+        {:error,
+         "AOT output directory #{dest_dir} contains incomplete Mojo runtime libraries " <>
+           "(missing #{Enum.join(missing, ", ")}); re-run with `mix dfm.compile --clean`"}
+    end
+  end
+
+  defp handle_existing_cache_entry(job) do
+    cond do
+      valid_shared_lib_binary?(job.lib_path) and runtime_libs_present?(job.dest_dir) ->
+        {:ok,
+         %{
+           path: job.lib_path,
+           cached: true,
+           hash: job.hash,
+           env_key: job.env_key,
+           runtime_dir: job.dest_dir,
+           source_path: if(File.regular?(job.src_path), do: job.src_path, else: nil)
+         }}
+
+      valid_shared_lib_binary?(job.lib_path) ->
+        case safe_stage_runtime_libs(job.dest_dir, job.mojo) do
+          :ok ->
+            if runtime_libs_present?(job.dest_dir) do
+              {:ok,
+               %{
+                 path: job.lib_path,
+                 cached: true,
+                 hash: job.hash,
+                 env_key: job.env_key,
+                 runtime_dir: job.dest_dir,
+                 source_path: if(File.regular?(job.src_path), do: job.src_path, else: nil)
+               }}
+            else
+              fallback_or_aot_error(
+                job,
+                "staged Mojo runtime libraries remain invalid in #{job.dest_dir}"
+              )
+            end
+
+          {:error, reason} ->
+            fallback_or_aot_error(
+              job,
+              "staged Mojo runtime libraries unavailable in #{job.dest_dir} (#{reason})"
+            )
+        end
+
+      true ->
+        if is_map(job.aot_ctx) do
+          compile_and_publish(%{
+            job
+            | dest_kind: :explicit,
+              root_dir: job.dest_dir,
+              lib_filename: Path.basename(job.lib_path),
+              force?: true,
+              allow_private_fallback?: false
+          })
+        else
+          fallback_compile_private(
+            job.hash,
+            job.env_key,
+            job.mojo,
+            job.source,
+            job.device,
+            job.target_flags,
+            job.source_origins,
+            "corrupt or truncated cached library #{job.lib_path}"
+          )
+        end
+    end
+  end
+
+  defp fallback_or_aot_error(%{aot_ctx: %{}, dest_dir: dest_dir}, reason) do
+    {:error, "failed to stage Mojo runtime libraries into AOT output_dir #{dest_dir}: #{reason}"}
+  end
+
+  defp fallback_or_aot_error(job, reason) do
+    fallback_compile_private(
+      job.hash,
+      job.env_key,
+      job.mojo,
+      job.source,
+      job.device,
+      job.target_flags,
+      job.source_origins,
+      reason
+    )
+  end
+
+  defp fallback_compile_private(
+         hash,
+         env_key,
+         mojo,
+         source,
+         device,
+         target_flags,
+         source_origins,
+         reason
+       ) do
+    Coordinator.cache_fetch_or_store({__MODULE__, :private_fallback, hash, device}, fn ->
+      priv_root = node_private_cache_dir()
+      priv_dir = Path.join(priv_root, env_key)
+      lib_filename = "libdfm_#{hash}#{shared_lib_ext()}"
+      lib_path = Path.join(priv_dir, lib_filename)
+      src_path = Path.join(priv_dir, "dfm_#{hash}.mojo")
+
+      if File.regular?(lib_path) and valid_shared_lib_binary?(lib_path) and
+           runtime_libs_present?(priv_dir) do
+        {:store,
+         {:ok,
+          %{
+            path: lib_path,
+            cached: true,
+            hash: hash,
+            env_key: env_key,
+            runtime_dir: priv_dir,
+            source_path: if(File.regular?(src_path), do: src_path, else: nil),
+            private_fallback: true
+          }}}
+      else
+        Logger.warning(
+          "DarkFlameMaster: #{reason}; recompiling into node-local private cache without modifying shared cache"
+        )
+
+        priv_job = %{
+          dest_dir: priv_dir,
+          dest_kind: :default_private,
+          root_dir: priv_root,
+          lib_path: lib_path,
+          lib_filename: lib_filename,
+          src_path: src_path,
+          hash: hash,
+          env_key: env_key,
+          mojo: mojo,
+          source: source,
+          device: device,
+          target_flags: target_flags,
+          source_origins: source_origins,
+          aot_ctx: nil,
+          force?: false,
+          allow_private_fallback?: false
+        }
+
+        case compile_and_publish(priv_job) do
+          {:ok, res} ->
+            {:store, {:ok, Map.put(res, :private_fallback, true)}}
+
+          {:error, err} ->
+            {:skip, {:error, err}}
+        end
+      end
+    end)
+  end
+
+  defp compile_and_publish(job) do
+    build_fn = fn ->
+      if not job.force? and File.regular?(job.lib_path) and
+           valid_shared_lib_binary?(job.lib_path) and
+           runtime_libs_present?(job.dest_dir) do
+        {:ok,
+         %{
+           path: job.lib_path,
+           cached: true,
+           hash: job.hash,
+           env_key: job.env_key,
+           runtime_dir: job.dest_dir,
+           source_path: if(File.regular?(job.src_path), do: job.src_path, else: nil)
+         }}
+      else
+        try do
+          prepare_dest_and_build(job)
+        rescue
+          e in File.Error ->
+            if job.allow_private_fallback? and e.reason in [:eacces, :erofs, :eperm] do
+              try do
+                fallback_compile_private(
+                  job.hash,
+                  job.env_key,
+                  job.mojo,
+                  job.source,
+                  job.device,
+                  job.target_flags,
+                  job.source_origins,
+                  "cache directory #{job.dest_dir} is not writable (#{inspect(e.reason)})"
+                )
+              rescue
+                e2 in File.Error -> {:error, Exception.message(e2)}
+              end
+            else
+              {:error, Exception.message(e)}
+            end
+        end
+      end
+    end
+
+    Coordinator.single_flight({:compile_shared_lib, job.lib_path}, build_fn)
+  end
+
+  defp prepare_dest_and_build(job) do
+    if job.dest_kind == :default_private do
+      ensure_private_tree!(job.root_dir, job.dest_dir)
+    else
+      ensure_writable_dir!(job.dest_dir, job.dest_kind)
+    end
+
+    tmp_root = Path.join(job.dest_dir, ".tmp")
+    File.mkdir_p!(tmp_root)
+    maybe_sweep_orphan_tmp(tmp_root)
+
+    work_dir = Path.join(tmp_root, random_hex(16))
+    File.mkdir_p!(work_dir)
+    work_src = Path.join(work_dir, "kernel.mojo")
+    work_lib = Path.join(work_dir, job.lib_filename)
+
+    try do
+      File.write!(work_src, job.source)
+      env = build_env(job.device, work_dir)
+      linker_args = rpath_and_install_name_args(job.lib_filename)
+
+      args =
+        ["build", work_src, "--emit", "shared-lib"] ++
+          job.target_flags ++ linker_args ++ ["-o", work_lib]
+
+      {output, status} = System.cmd(job.mojo, args, env: env, stderr_to_stdout: true)
+
+      if status == 0 do
+        case safe_stage_runtime_libs(job.dest_dir, job.mojo) do
+          :ok ->
+            {published_path, pub_status} =
+              if is_map(job.aot_ctx) and job.force? do
+                sync_and_chmod_readonly!(work_lib)
+                File.rename!(work_lib, job.lib_path)
+                {job.lib_path, :published}
+              else
+                sync_and_chmod_readonly!(work_lib)
+                status_atom = publish_immutable!(work_lib, job.lib_path)
+                {job.lib_path, status_atom}
+              end
+
+            if is_nil(job.aot_ctx) and not job.force? do
+              publish_immutable_best_effort(work_src, job.src_path)
+            end
+
+            if pub_status == :existing and not valid_shared_lib_binary?(published_path) do
+              if job.allow_private_fallback? do
+                fallback_compile_private(
+                  job.hash,
+                  job.env_key,
+                  job.mojo,
+                  job.source,
+                  job.device,
+                  job.target_flags,
+                  job.source_origins,
+                  "concurrently published shared library #{published_path} failed integrity check"
+                )
+              else
+                {:error, "published shared library #{published_path} failed integrity check"}
+              end
+            else
+              {:ok,
+               %{
+                 path: published_path,
+                 cached: pub_status == :existing,
+                 hash: job.hash,
+                 env_key: job.env_key,
+                 runtime_dir: job.dest_dir,
+                 source_path:
+                   if(is_nil(job.aot_ctx) and File.regular?(job.src_path),
+                     do: job.src_path,
+                     else: nil
+                   )
+               }}
+            end
+
+          {:error, rt_reason} ->
+            if job.allow_private_fallback? do
+              fallback_compile_private(
+                job.hash,
+                job.env_key,
+                job.mojo,
+                job.source,
+                job.device,
+                job.target_flags,
+                job.source_origins,
+                "failed to stage Mojo runtime libraries in #{job.dest_dir} (#{rt_reason})"
+              )
+            else
+              {:error, "failed to stage Mojo runtime libraries in #{job.dest_dir}: #{rt_reason}"}
+            end
+        end
+      else
+        hint =
+          cond do
+            String.contains?(output, "unable to find suitable c compiler") ->
+              "\nHint: install gcc or clang so `mojo build --emit shared-lib` can link."
+
+            String.contains?(output, "missing Metal Toolchain") ->
+              "\nHint: run `xcodebuild -downloadComponent MetalToolchain` to install the Metal compiler."
+
+            true ->
+              ""
+          end
+
+        mapped_output =
+          case job.source_origins do
+            [] ->
+              output
+
+            origins ->
+              mappings = Mojo.locate_mappings(job.source, origins)
+              Mojo.map_error_lines(output, job.source, work_src, mappings)
+          end
+
+        {:error, "mojo build failed (status #{status}):\n#{mapped_output}#{hint}"}
+      end
+    after
+      File.rm_rf(work_dir)
+    end
+  end
+
+  defp ensure_private_tree!(root_dir, target_dir) do
+    ensure_private_dir!(root_dir)
+
+    if target_dir != root_dir do
+      rel = Path.relative_to(target_dir, root_dir)
+
+      if rel != target_dir do
+        rel
+        |> Path.split()
+        |> Enum.reduce(root_dir, fn seg, acc ->
+          cur = Path.join(acc, seg)
+          ensure_private_dir!(cur)
+          cur
+        end)
+      else
+        ensure_private_dir!(target_dir)
+      end
+    end
+
+    :ok
+  end
+
+  defp build_target_flags(t_cpu, t_feats, accel) do
+    []
+    |> then(&if(t_cpu, do: &1 ++ ["--target-cpu", t_cpu], else: &1))
+    |> then(&if(t_feats, do: &1 ++ ["--target-features", t_feats], else: &1))
+    |> then(&if(accel, do: &1 ++ ["--target-accelerator", accel], else: &1))
+  end
+
+  defp compute_env_key(opts) do
+    with {:ok, mojo} <- find_mojo(opts),
+         {:ok, version} <- mojo_version(opts),
+         {:ok, env_key, _rt_sha} <- compute_env_key_with_sha(mojo, version) do
+      {:ok, env_key}
+    end
+  end
+
+  defp compute_env_key_with_sha(mojo, version) do
+    Coordinator.fetch_or_store({__MODULE__, :env_key, mojo, version}, fn ->
+      {rt_sha256, rt_tag} =
+        case locate_runtime_lib_dir(mojo) do
+          {:ok, rt_dir} ->
+            case runtime_dir_sha256(rt_dir) do
+              {:ok, sha256} -> {sha256, binary_part(sha256, 0, 8)}
+              _ -> {"nort", "nort"}
+            end
+
+          :error ->
+            {"nort", "nort"}
+        end
+
+      mojo_tag = format_mojo_tag(version)
+      key = Path.join(["v#{@cache_schema}", host_os_arch_abi(), "#{mojo_tag}-#{rt_tag}"])
+      {:store, {:ok, key, rt_sha256}}
+    end)
+  end
+
+  defp format_mojo_tag(version) do
+    cleaned =
+      version
+      |> String.downcase()
+      |> String.replace(~r/^mojo\s+/, "")
+      |> String.replace(~r/[^a-z0-9._-]+/, "-")
+      |> String.trim("-")
+
+    "mojo-#{cleaned}"
+  end
+
+  defp resolve_complete_runtime_libs(dir) when is_binary(dir) do
+    ext = shared_lib_ext()
+
+    entries =
+      Enum.map(@runtime_lib_load_order, fn base ->
+        path = Path.join(dir, "#{base}#{ext}")
+        {base, path, valid_shared_lib_binary?(path)}
+      end)
+
+    missing = for {base, _path, valid?} <- entries, not valid?, do: "#{base}#{ext}"
+
+    if missing != [] do
+      {:error,
+       "incomplete or invalid Mojo runtime libraries in #{dir}: missing #{Enum.join(missing, ", ")}"}
+    else
+      stat_results =
+        Enum.map(entries, fn {base, path, true} ->
+          case File.stat(path, time: :posix) do
+            {:ok, %File.Stat{size: size, mtime: mtime, inode: inode}} ->
+              {:ok, {base, size, mtime, inode}}
+
+            {:error, reason} ->
+              {:error, "failed to stat Mojo runtime library #{path}: #{inspect(reason)}"}
+          end
+        end)
+
+      case Enum.find(stat_results, &match?({:error, _}, &1)) do
+        {:error, msg} ->
+          {:error, msg}
+
+        nil ->
+          stat_sig = Enum.map(stat_results, fn {:ok, sig} -> sig end)
+
+          result =
+            Coordinator.fetch_or_store({__MODULE__, :rt_dir_sha256, dir, stat_sig}, fn ->
+              read_res =
+                Enum.reduce_while(entries, {:ok, :crypto.hash_init(:sha256)}, fn {base, path,
+                                                                                  true},
+                                                                                 {:ok, acc} ->
+                  case File.read(path) do
+                    {:ok, bin} ->
+                      next =
+                        acc
+                        |> :crypto.hash_update(base)
+                        |> :crypto.hash_update(<<0>>)
+                        |> :crypto.hash_update(bin)
+
+                      {:cont, {:ok, next}}
+
+                    {:error, reason} ->
+                      {:halt,
+                       {:error, "failed to read Mojo runtime library #{path}: #{inspect(reason)}"}}
+                  end
+                end)
+
+              case read_res do
+                {:ok, ctx} ->
+                  digest = ctx |> :crypto.hash_final() |> Base.encode16(case: :lower)
+                  {:store, {:ok, digest}}
+
+                {:error, _} = err ->
+                  {:skip, err}
+              end
+            end)
+
+          case result do
+            {:ok, hash} -> {:ok, hash, Enum.map(entries, &elem(&1, 1))}
+            {:error, msg} -> {:error, msg}
+          end
+      end
+    end
+  end
+
+  defp runtime_dir_sha256(dir) when is_binary(dir) do
+    ext = shared_lib_ext()
+
+    present_any? =
+      Enum.any?(@runtime_lib_load_order, fn base ->
+        File.exists?(Path.join(dir, "#{base}#{ext}"))
+      end)
+
+    if not present_any? do
+      :miss
+    else
+      case resolve_complete_runtime_libs(dir) do
+        {:ok, sha256, _paths} ->
+          {:ok, sha256}
+
+        {:error, _} ->
+          missing =
+            for base <- @runtime_lib_load_order,
+                not valid_shared_lib_binary?(Path.join(dir, "#{base}#{ext}")),
+                do: "#{base}#{ext}"
+
+          {:incomplete, missing}
+      end
+    end
+  end
+
   @spec check_source(Mojo.t(), :standalone | :gpu_kernel, keyword()) ::
           :ok | {:warn, String.t()} | {:error, String.t()}
   def check_source(%Mojo{} = mojo, mode, opts \\ [])
       when mode in [:standalone, :gpu_kernel] do
-    cfg = mojo_sigils_config(opts)
-    target = if mode == :gpu_kernel, do: :gpu, else: :cpu
+    cfg = Sigil.config(opts)
+    device = if mode == :gpu_kernel, do: :gpu, else: :cpu
 
-    if target in cfg.check do
+    if device in cfg.check do
       case find_mojo(opts) do
         {:error, reason} ->
           handle_missing_mojo(reason, cfg.on_missing_mojo)
@@ -537,7 +2028,7 @@ defmodule DarkFlameMaster.Toolchain do
         {:ok, mojo_bin} ->
           with {:ok, version} <- mojo_version(opts),
                :ok <- validate_mojo_version(version, mojo_bin) do
-            run_frontend_check(mojo, mojo_bin, version, mode, target, cfg, opts)
+            run_frontend_check(mojo, mojo_bin, version, mode, device, cfg, opts)
           else
             {:error, reason} -> handle_check_failure(reason, cfg.on_error)
           end
@@ -547,62 +2038,9 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  @mojo_sigils_keys [:check, :on_error, :on_missing_mojo, :prelude, :cache]
-
-  @doc """
-  Returns the normalized `:mojo_sigils` compile-time checking configuration.
-  """
-  @spec mojo_sigils_config(keyword()) :: %{
-          check: [:cpu | :gpu],
-          on_error: :raise | :warn,
-          on_missing_mojo: :raise | :warn | :ignore,
-          prelude: %{cpu: [String.t()], gpu: [String.t()]},
-          cache: boolean()
-        }
-  def mojo_sigils_config(opts \\ []) do
-    app_cfg = Application.get_env(:dark_flame_master, :mojo_sigils, [])
-    opt_cfg = Keyword.get(opts, :mojo_sigils, [])
-
-    unless Keyword.keyword?(app_cfg) do
-      raise ArgumentError,
-            "invalid :dark_flame_master, :mojo_sigils config #{inspect(app_cfg)}; expected a keyword list"
-    end
-
-    unless Keyword.keyword?(opt_cfg) do
-      raise ArgumentError,
-            "invalid :mojo_sigils option #{inspect(opt_cfg)}; expected a keyword list"
-    end
-
-    merged = Keyword.merge(app_cfg, opt_cfg)
-
-    case Keyword.keys(merged) -- @mojo_sigils_keys do
-      [] ->
-        :ok
-
-      unknown ->
-        raise ArgumentError,
-              "unknown :mojo_sigils option(s): #{inspect(Enum.uniq(unknown))}; " <>
-                "supported keys are #{inspect(@mojo_sigils_keys)}"
-    end
-
-    check_opt =
-      case env_check_override(opts) do
-        :unset -> Keyword.get(merged, :check, [:cpu, :gpu])
-        override -> override
-      end
-
-    %{
-      check: normalize_check_targets(check_opt),
-      on_error: normalize_on_error(Keyword.get(merged, :on_error, :raise)),
-      on_missing_mojo: normalize_on_missing_mojo(Keyword.get(merged, :on_missing_mojo, :raise)),
-      prelude: normalize_prelude(Keyword.get(merged, :prelude, [])),
-      cache: normalize_cache(Keyword.get(merged, :cache, true))
-    }
-  end
-
-  defp run_frontend_check(mojo, mojo_bin, version, mode, target, cfg, opts) do
+  defp run_frontend_check(mojo, mojo_bin, version, mode, device, cfg, opts) do
     base_prelude = if mode == :gpu_kernel, do: @gpu_check_prelude, else: ""
-    extra_lines = Map.fetch!(cfg.prelude, target)
+    extra_lines = Map.fetch!(cfg.prelude, device)
 
     extra_prelude =
       case extra_lines do
@@ -618,11 +2056,22 @@ defmodule DarkFlameMaster.Toolchain do
     check_src = full_prelude <> mojo.code
     start_line = prelude_line_count + 1
 
-    checks_dir = Path.join(cache_dir(opts), "checks")
-    File.mkdir_p!(checks_dir)
+    {root_dir, root_kind} = resolve_cache_root(opts)
+
+    env_path =
+      case compute_env_key_with_sha(mojo_bin, version) do
+        {:ok, env_key, _} -> Path.join(root_dir, env_key)
+        _ -> Path.join([root_dir, "v#{@cache_schema}", host_os_arch_abi()])
+      end
+
+    checks_dir = Path.join(env_path, "checks")
+
+    if root_kind == :default_private do
+      validate_private_tree!(root_dir, checks_dir)
+    end
 
     hash =
-      :crypto.hash(:sha256, [version, "|", Atom.to_string(mode), "|", check_src])
+      :crypto.hash(:sha256, :erlang.term_to_binary({@cache_schema, version, mode, check_src}))
       |> Base.encode16(case: :lower)
       |> binary_part(0, 24)
 
@@ -631,23 +2080,28 @@ defmodule DarkFlameMaster.Toolchain do
     if cfg.cache and File.regular?(stamp_path) do
       :ok
     else
-      uid = :erlang.unique_integer([:positive])
-      tmp_src = Path.join(checks_dir, "chk_#{hash}_#{uid}.mojo")
-      tmp_ll = Path.join(checks_dir, "chk_#{hash}_#{uid}.ll")
+      {work_base, can_cache?} = prepare_check_workspace(root_dir, root_kind, checks_dir)
+      work_dir = Path.join(work_base, random_hex(16))
+      File.mkdir_p!(work_dir)
+      tmp_src = Path.join(work_dir, "chk.mojo")
+      tmp_ll = Path.join(work_dir, "chk.ll")
 
       try do
         File.write!(tmp_src, check_src)
+        env = build_env(device, work_dir)
 
         {output, status} =
           System.cmd(mojo_bin, ["build", "-O0", "--emit", "llvm", tmp_src, "-o", tmp_ll],
+            env: env,
             stderr_to_stdout: true
           )
 
         if status == 0 do
-          if cfg.cache do
-            tmp_stamp = Path.join(checks_dir, ".ok_#{hash}_#{uid}.tmp")
-            File.write!(tmp_stamp, "")
-            File.rename!(tmp_stamp, stamp_path)
+          if cfg.cache and can_cache? do
+            tmp_stamp = Path.join(work_dir, "ok_#{hash}")
+            write_and_sync!(tmp_stamp, "")
+            File.chmod!(tmp_stamp, 0o444)
+            publish_immutable!(tmp_stamp, stamp_path)
           end
 
           :ok
@@ -656,9 +2110,25 @@ defmodule DarkFlameMaster.Toolchain do
           handle_check_failure(mapped, cfg.on_error)
         end
       after
-        File.rm(tmp_src)
-        File.rm(tmp_ll)
+        File.rm_rf(work_dir)
       end
+    end
+  end
+
+  defp prepare_check_workspace(root_dir, root_kind, checks_dir) do
+    try do
+      if root_kind == :default_private do
+        ensure_private_tree!(root_dir, checks_dir)
+      end
+
+      tmp_root = Path.join(checks_dir, ".tmp")
+      File.mkdir_p!(tmp_root)
+      {tmp_root, true}
+    rescue
+      File.Error ->
+        fallback = Path.join(node_private_cache_dir(), "checks_tmp")
+        File.mkdir_p!(fallback)
+        {fallback, false}
     end
   end
 
@@ -669,147 +2139,12 @@ defmodule DarkFlameMaster.Toolchain do
   defp handle_missing_mojo(reason, :warn), do: {:warn, reason}
   defp handle_missing_mojo(reason, :raise), do: {:error, reason}
 
-  defp env_check_override(opts) do
-    raw =
-      case Keyword.fetch(opts, :env_check) do
-        {:ok, val} -> val
-        :error -> System.get_env("DFM_CHECK_MOJO")
-      end
-
-    parse_check_env(raw)
-  end
-
-  defp parse_check_env(nil), do: :unset
-  defp parse_check_env(""), do: :unset
-
-  defp parse_check_env(val) when is_binary(val) do
-    case String.downcase(String.trim(val)) do
-      v when v in ["0", "false", "no", "none"] ->
-        []
-
-      v when v in ["1", "true", "yes", "all"] ->
-        [:cpu, :gpu]
-
-      other ->
-        other
-        |> String.split(",", trim: true)
-        |> Enum.map(&String.trim/1)
-        |> Enum.map(fn
-          "cpu" -> :cpu
-          "gpu" -> :gpu
-          bad -> raise ArgumentError, "invalid DFM_CHECK_MOJO target: #{inspect(bad)}"
-        end)
-        |> Enum.uniq()
-    end
-  end
-
-  defp normalize_check_targets(val) when val in [true, :all], do: [:cpu, :gpu]
-  defp normalize_check_targets(val) when val in [false, nil, []], do: []
-  defp normalize_check_targets(:cpu), do: [:cpu]
-  defp normalize_check_targets(:gpu), do: [:gpu]
-
-  defp normalize_check_targets(list) when is_list(list) do
-    Enum.each(list, fn
-      t when t in [:cpu, :gpu] ->
-        :ok
-
-      other ->
-        raise ArgumentError,
-              "invalid :mojo_sigils :check target #{inspect(other)}; expected :cpu or :gpu"
-    end)
-
-    Enum.uniq(list)
-  end
-
-  defp normalize_check_targets(other) do
-    raise ArgumentError,
-          "invalid :mojo_sigils :check value #{inspect(other)}; expected true, false, :all, or a list of :cpu/:gpu"
-  end
-
-  defp normalize_on_error(v) when v in [:raise, :warn], do: v
-
-  defp normalize_on_error(other) do
-    raise ArgumentError,
-          "invalid :mojo_sigils :on_error value #{inspect(other)}; expected :raise or :warn"
-  end
-
-  defp normalize_on_missing_mojo(v) when v in [:raise, :warn, :ignore], do: v
-
-  defp normalize_on_missing_mojo(other) do
-    raise ArgumentError,
-          "invalid :mojo_sigils :on_missing_mojo value #{inspect(other)}; expected :raise, :warn, or :ignore"
-  end
-
-  defp normalize_cache(v) when is_boolean(v), do: v
-
-  defp normalize_cache(other) do
-    raise ArgumentError,
-          "invalid :mojo_sigils :cache value #{inspect(other)}; expected a boolean"
-  end
-
-  defp normalize_prelude([]), do: %{cpu: [], gpu: []}
-
-  defp normalize_prelude(str) when is_binary(str) do
-    lines = normalize_prelude_lines(str)
-    %{cpu: lines, gpu: lines}
-  end
-
-  defp normalize_prelude(list) when is_list(list) do
-    if Keyword.keyword?(list) do
-      case Keyword.keys(list) -- [:cpu, :gpu] do
-        [] ->
-          %{
-            cpu: list |> Keyword.get(:cpu, []) |> normalize_prelude_lines(),
-            gpu: list |> Keyword.get(:gpu, []) |> normalize_prelude_lines()
-          }
-
-        unknown ->
-          raise ArgumentError,
-                "invalid :mojo_sigils :prelude key(s) #{inspect(Enum.uniq(unknown))}; expected :cpu and/or :gpu"
-      end
-    else
-      lines = normalize_prelude_lines(list)
-      %{cpu: lines, gpu: lines}
-    end
-  end
-
-  defp normalize_prelude(other) do
-    raise ArgumentError,
-          "invalid :mojo_sigils :prelude value #{inspect(other)}; expected a string, list of strings, or [cpu: [...], gpu: [...]]"
-  end
-
-  defp normalize_prelude_lines(str) when is_binary(str), do: [String.trim_trailing(str)]
-
-  defp normalize_prelude_lines(list) when is_list(list) do
-    Enum.map(list, fn
-      s when is_binary(s) -> String.trim_trailing(s)
-      other -> raise ArgumentError, "invalid :mojo_sigils :prelude entry: #{inspect(other)}"
-    end)
-  end
-
-  defp normalize_prelude_lines(other) do
-    raise ArgumentError, "invalid :mojo_sigils :prelude entry: #{inspect(other)}"
-  end
-
-  @doc """
-  Resolves an explicit or fallback `--target-accelerator` flag for GPU builds.
-
-  Returns `nil` when Mojo's native host accelerator detection should be used directly.
-  On macOS, if the host Apple Silicon generation is newer than the newest generation in
-  `mojo build --print-supported-accelerators`, falls back to the highest supported
-  Apple Silicon accelerator target (preferring `-metal4` on macOS 26+).
-  """
   @spec target_accelerator(:cpu | :gpu, String.t(), keyword()) :: String.t() | nil
   def target_accelerator(:cpu, _mojo, _opts), do: nil
 
   def target_accelerator(:gpu, mojo, opts) do
-    explicit =
-      Keyword.get(opts, :target_accelerator) ||
-        Application.get_env(:dark_flame_master, :target_accelerator) ||
-        System.get_env("DFM_TARGET_ACCELERATOR")
-
-    case explicit do
-      val when is_binary(val) and val != "" ->
+    case config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR") do
+      val when is_binary(val) ->
         val
 
       _ ->
@@ -820,10 +2155,6 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  @doc """
-  Returns `true` on macOS when the host Apple Silicon GPU is not natively listed in Mojo's
-  accelerator table and therefore uses a fallback `--target-accelerator` target.
-  """
   @spec apple_fallback_gpu?(keyword()) :: boolean()
   def apple_fallback_gpu?(opts \\ []) do
     case :os.type() do
@@ -875,7 +2206,6 @@ defmodule DarkFlameMaster.Toolchain do
           if Regex.match?(~r/\bapple-a#{a_gen}(?:-metal4)?\b/, supported_output) do
             nil
           else
-            # Map Apple A-series GPU generations to their M-series equivalent (A14->M1, A18->M4, A19->M5).
             desired = max(1, min(max_gen, a_gen - 14))
 
             chosen =
@@ -910,22 +2240,16 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   defp compute_darwin_fallback_accelerator(mojo) do
-    with {brand, 0} <- System.cmd("sysctl", ["-n", "machdep.cpu.brand_string"]),
+    with {:ok, brand} <- darwin_cpu_brand(),
          {supported_out, 0} <-
            System.cmd(mojo, ["build", "--print-supported-accelerators"], stderr_to_stdout: true) do
       macos_major =
-        case System.cmd("sw_vers", ["-productVersion"]) do
-          {ver, 0} ->
-            case ver |> String.trim() |> String.split(".") |> hd() |> Integer.parse() do
-              {major, _} -> major
-              _ -> 0
-            end
-
-          _ ->
-            0
+        case darwin_major_version() do
+          {:ok, major} -> major
+          :error -> 0
         end
 
-      resolve_apple_silicon_fallback(String.trim(brand), supported_out, macos_major)
+      resolve_apple_silicon_fallback(brand, supported_out, macos_major)
     else
       _ -> nil
     end
@@ -933,23 +2257,128 @@ defmodule DarkFlameMaster.Toolchain do
     ErlangError -> nil
   end
 
-  @doc """
-  Builds the OS environment required by `mojo build`, automatically pointing `DEVELOPER_DIR`
-  at `/Applications/Xcode.app/Contents/Developer` on macOS for Metal GPU compilation when available.
-  """
-  @spec build_env(:cpu | :gpu) :: [{String.t(), String.t()}]
-  def build_env(target) do
-    case {:os.type(), target} do
-      {{:unix, :darwin}, :gpu} ->
-        cond do
-          System.get_env("DEVELOPER_DIR") not in [nil, ""] ->
-            []
+  defp darwin_cpu_brand do
+    case Hardware.cpu_brand() do
+      brand when is_binary(brand) and brand != "" ->
+        {:ok, brand}
 
-          File.dir?("/Applications/Xcode.app/Contents/Developer") ->
-            [{"DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer"}]
+      _ ->
+        case System.cmd("sysctl", ["-n", "machdep.cpu.brand_string"]) do
+          {brand, 0} -> {:ok, String.trim(brand)}
+          _ -> :error
+        end
+    end
+  end
+
+  @spec build_env(:cpu | :gpu, String.t() | nil) :: [{String.t(), String.t()}]
+  def build_env(device, work_dir \\ nil) do
+    dev_env =
+      case {:os.type(), device} do
+        {{:unix, :darwin}, :gpu} ->
+          if System.get_env("DEVELOPER_DIR") not in [nil, ""] do
+            []
+          else
+            case discover_xcode_developer_dir() do
+              nil -> []
+              dir -> [{"DEVELOPER_DIR", dir}]
+            end
+          end
+
+        _ ->
+          []
+      end
+
+    home_env =
+      if is_binary(work_dir) and not home_writable?() do
+        mod_home = Path.join(work_dir, "modular_home")
+        xdg_cache = Path.join(work_dir, "xdg_cache")
+        File.mkdir_p!(mod_home)
+        File.mkdir_p!(xdg_cache)
+
+        []
+        |> then(
+          &if(System.get_env("MODULAR_HOME") in [nil, ""],
+            do: [{"MODULAR_HOME", mod_home} | &1],
+            else: &1
+          )
+        )
+        |> then(
+          &if(System.get_env("XDG_CACHE_HOME") in [nil, ""],
+            do: [{"XDG_CACHE_HOME", xdg_cache} | &1],
+            else: &1
+          )
+        )
+      else
+        []
+      end
+
+    dev_env ++ home_env
+  end
+
+  defp discover_xcode_developer_dir do
+    Coordinator.fetch_or_store({__MODULE__, :xcode_developer_dir}, fn ->
+      selected =
+        try do
+          case System.cmd("xcode-select", ["-p"], stderr_to_stdout: true) do
+            {out, 0} -> String.trim(out)
+            _ -> nil
+          end
+        rescue
+          ErlangError -> nil
+        end
+
+      resolved =
+        cond do
+          is_binary(selected) and File.dir?(Path.join(selected, "Platforms/MacOSX.platform")) ->
+            nil
 
           true ->
-            []
+            Path.wildcard("/Applications/Xcode*.app/Contents/Developer")
+            |> Enum.find(&File.dir?(Path.join(&1, "Platforms/MacOSX.platform")))
+        end
+
+      {:store, resolved}
+    end)
+  end
+
+  defp home_writable? do
+    case System.get_env("HOME") do
+      home when is_binary(home) and home != "" ->
+        case File.stat(home) do
+          {:ok, %File.Stat{access: access}} when access in [:read_write, :write] -> true
+          _ -> false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  ## Linker Args, Immutable Publish & Runtime Staging
+
+  defp base_rpath_flags, do: rpath_and_install_name_args("<artifact>")
+
+  defp rpath_and_install_name_args(lib_filename) do
+    case :os.type() do
+      {:unix, :darwin} ->
+        [
+          "-Xlinker",
+          "-rpath",
+          "-Xlinker",
+          "@loader_path",
+          "-Xlinker",
+          "-install_name",
+          "-Xlinker",
+          "@loader_path/#{lib_filename}"
+        ]
+
+      {:unix, :linux} ->
+        base = ["-Xlinker", "-rpath", "-Xlinker", "$ORIGIN"]
+
+        if host_arch_atom() == :aarch64 do
+          base ++ ["-Xlinker", "-z", "-Xlinker", "max-page-size=65536"]
+        else
+          base
         end
 
       _ ->
@@ -957,73 +2386,208 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  defp rpath_linker_args do
-    case :os.type() do
-      {:unix, :darwin} -> ["-Xlinker", "-rpath", "-Xlinker", "@loader_path"]
-      {:unix, :linux} -> ["-Xlinker", "-rpath", "-Xlinker", "$ORIGIN"]
-      _ -> []
+  defp safe_stage_runtime_libs(target_dir, mojo_path) do
+    try do
+      stage_runtime_libs!(target_dir, mojo_path)
+      :ok
+    rescue
+      e in [File.Error, RuntimeError] -> {:error, Exception.message(e)}
     end
   end
 
   defp stage_runtime_libs!(target_dir, mojo_path) do
     run = fn ->
-      with {:ok, rt_dir} <- locate_runtime_lib_dir(mojo_path) do
-        case :os.type() do
-          {:unix, :darwin} ->
-            for base <- @runtime_lib_basenames do
-              copy_lib_if_missing!(Path.join(rt_dir, "#{base}.dylib"), target_dir)
-            end
+      case locate_runtime_lib_dir(mojo_path) do
+        {:ok, rt_dir} ->
+          ext = shared_lib_ext()
 
-          {:unix, :linux} ->
-            for base <- @runtime_lib_basenames,
-                src <- Path.wildcard(Path.join(rt_dir, "#{base}.so*")) do
-              copy_lib_if_missing!(src, target_dir)
-            end
+          for base <- @runtime_lib_load_order do
+            expected = Path.join(rt_dir, "#{base}#{ext}")
+            real_src = if File.exists?(expected), do: resolve_symlink(expected), else: nil
 
-          _ ->
-            :ok
-        end
+            if is_binary(real_src) and valid_shared_lib_binary?(real_src) do
+              dst = Path.join(target_dir, "#{base}#{ext}")
+              copy_runtime_lib_immutable!(real_src, dst, target_dir)
+
+              real_base = Path.basename(real_src)
+
+              if ext == ".so" and real_base != "#{base}#{ext}" do
+                alias_dst = Path.join(target_dir, real_base)
+                link_existing_immutable(dst, alias_dst)
+              end
+            else
+              raise RuntimeError,
+                    "required Mojo runtime library #{base}#{ext} not found under #{rt_dir}"
+            end
+          end
+
+          :ok
+
+        :error ->
+          raise RuntimeError,
+                "failed to locate Mojo runtime library directory for #{mojo_path}"
       end
-
-      :ok
     end
 
     Coordinator.single_flight({:stage_runtime_libs, target_dir}, run)
   end
 
-  defp copy_lib_if_missing!(src, target_dir) do
-    dst = Path.join(target_dir, Path.basename(src))
+  defp copy_runtime_lib_immutable!(src, dst, target_dir) do
+    cond do
+      valid_shared_lib_binary?(dst) ->
+        :ok
 
-    if File.exists?(src) and not File.exists?(dst) do
-      case File.read_link(src) do
-        {:ok, link_target} ->
-          tmp =
-            Path.join(
-              target_dir,
-              ".#{Path.basename(src)}.#{:erlang.unique_integer([:positive])}.tmp"
-            )
+      File.exists?(dst) ->
+        raise RuntimeError, "corrupt runtime library present at #{dst}"
 
-          case File.ln_s(link_target, tmp) do
+      true ->
+        tmp_root = Path.join(target_dir, ".tmp")
+        File.mkdir_p!(tmp_root)
+        tmp = Path.join(tmp_root, ".rt_#{Path.basename(dst)}_#{random_hex(16)}.tmp")
+
+        try do
+          File.cp!(src, tmp)
+          sync_and_chmod_readonly!(tmp)
+          publish_immutable!(tmp, dst)
+        after
+          File.rm(tmp)
+        end
+
+        unless valid_shared_lib_binary?(dst) do
+          raise RuntimeError, "staged runtime library failed integrity check at #{dst}"
+        end
+
+        :ok
+    end
+  end
+
+  defp link_existing_immutable(existing, alias_dst) do
+    unless File.regular?(alias_dst) do
+      _ = :file.make_link(existing, alias_dst)
+      :ok
+    end
+  end
+
+  defp sync_and_chmod_readonly!(path) do
+    case :file.open(path, [:read, :write, :raw]) do
+      {:ok, fd} ->
+        try do
+          case :file.sync(fd) do
             :ok ->
-              File.rename(tmp, dst)
+              :ok
+
+            {:error, reason} ->
+              raise File.Error, reason: reason, action: "sync cache file", path: path
+          end
+        after
+          :file.close(fd)
+        end
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "open cache file for sync", path: path
+    end
+
+    File.chmod!(path, 0o555)
+    :ok
+  end
+
+  defp write_and_sync!(path, content) do
+    case :file.open(path, [:write, :binary, :raw]) do
+      {:ok, fd} ->
+        try do
+          with :ok <- :file.write(fd, content),
+               :ok <- :file.sync(fd) do
+            :ok
+          else
+            {:error, reason} ->
+              raise File.Error, reason: reason, action: "write and sync file", path: path
+          end
+        after
+          :file.close(fd)
+        end
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "open file for writing", path: path
+    end
+  end
+
+  defp publish_immutable!(tmp, dst) do
+    case :file.make_link(tmp, dst) do
+      :ok ->
+        File.rm(tmp)
+        :published
+
+      {:error, :eexist} ->
+        File.rm(tmp)
+        :existing
+
+      {:error, _other} ->
+        if File.regular?(dst) do
+          File.rm(tmp)
+          :existing
+        else
+          case File.rename(tmp, dst) do
+            :ok ->
+              :published
+
+            {:error, reason} ->
+              File.rm(tmp)
+
+              if File.regular?(dst) do
+                :existing
+              else
+                raise File.Error,
+                  reason: reason,
+                  action: "publish immutable cache file",
+                  path: dst
+              end
+          end
+        end
+    end
+  end
+
+  defp publish_immutable_best_effort(tmp, dst) do
+    try do
+      unless File.regular?(dst) do
+        File.chmod(tmp, 0o444)
+        publish_immutable!(tmp, dst)
+      end
+    rescue
+      File.Error -> :ok
+    end
+  end
+
+  defp maybe_sweep_orphan_tmp(tmp_root) do
+    now = System.os_time(:second)
+
+    case File.ls(tmp_root) do
+      {:ok, entries} ->
+        Enum.each(entries, fn entry ->
+          path = Path.join(tmp_root, entry)
+
+          case File.stat(path, time: :posix) do
+            {:ok, %File.Stat{mtime: mtime}} when now - mtime > @orphan_tmp_max_age_sec ->
+              File.rm_rf(path)
 
             _ ->
-              File.rm(tmp)
+              :ok
           end
+        end)
 
-        {:error, _} ->
-          if File.regular?(src) do
-            tmp =
-              Path.join(
-                target_dir,
-                ".#{Path.basename(src)}.#{:erlang.unique_integer([:positive])}.tmp"
-              )
-
-            File.cp!(src, tmp)
-            File.rename!(tmp, dst)
-          end
-      end
+      {:error, _} ->
+        :ok
     end
+  end
+
+  defp random_hex(bytes) do
+    :crypto.strong_rand_bytes(bytes) |> Base.encode16(case: :lower)
+  end
+
+  defp sanitize_path_segment(str) do
+    str
+    |> String.downcase()
+    |> String.replace(~r/[^a-z0-9._-]+/, "_")
+    |> String.trim("_")
   end
 
   defp locate_runtime_lib_dir(mojo_path) do
@@ -1031,12 +2595,12 @@ defmodule DarkFlameMaster.Toolchain do
     venv_root = real_mojo |> Path.dirname() |> Path.dirname()
 
     candidates =
-      Path.wildcard(Path.join(venv_root, "lib/python*/site-packages/modular/lib")) ++
-        [Path.join(venv_root, "lib")]
+      Path.wildcard(Path.join(venv_root, "{lib,lib64}/python*/{site,dist}-packages/modular/lib")) ++
+        [Path.join(venv_root, "lib"), Path.join(venv_root, "lib64")]
 
     case Enum.find(candidates, fn dir ->
            File.dir?(dir) and
-             Enum.any?(@runtime_lib_basenames, fn base ->
+             Enum.any?(@runtime_lib_load_order, fn base ->
                Path.wildcard(Path.join(dir, "#{base}#{shared_lib_ext()}*")) != []
              end)
          end) do
@@ -1045,7 +2609,45 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  defp resolve_symlink(path) do
+  @doc false
+  @spec resolve_real_path(String.t()) :: String.t()
+  def resolve_real_path(path) when is_binary(path) do
+    path
+    |> Path.expand()
+    |> Path.split()
+    |> resolve_real_path_segments("/", @max_symlink_depth)
+  end
+
+  defp resolve_real_path_segments(["/" | rest], _acc, links_left),
+    do: resolve_real_path_segments(rest, "/", links_left)
+
+  defp resolve_real_path_segments([], acc, _links_left), do: acc
+
+  defp resolve_real_path_segments([seg | rest], acc, links_left) when links_left <= 0 do
+    Enum.reduce([seg | rest], acc, &Path.join(&2, &1))
+  end
+
+  defp resolve_real_path_segments([seg | rest], acc, links_left) do
+    candidate = Path.join(acc, seg)
+
+    case File.read_link(candidate) do
+      {:ok, target} ->
+        resolved =
+          if Path.type(target) == :absolute,
+            do: Path.expand(target),
+            else: Path.expand(target, acc)
+
+        resolve_real_path_segments(Path.split(resolved) ++ rest, "/", links_left - 1)
+
+      {:error, _} ->
+        resolve_real_path_segments(rest, candidate, links_left)
+    end
+  end
+
+  defp resolve_symlink(path, depth \\ 0)
+  defp resolve_symlink(path, depth) when depth >= @max_symlink_depth, do: path
+
+  defp resolve_symlink(path, depth) do
     case File.read_link(path) do
       {:ok, target} ->
         resolved =
@@ -1055,7 +2657,7 @@ defmodule DarkFlameMaster.Toolchain do
             Path.expand(target, Path.dirname(path))
           end
 
-        resolve_symlink(resolved)
+        resolve_symlink(resolved, depth + 1)
 
       {:error, _} ->
         path

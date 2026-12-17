@@ -183,13 +183,13 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
         y_orig =
           Nx.Defn.jit_apply(&ModeKernels.quant_linear/2, [x, qw],
             compiler: DarkFlameMaster,
-            target: :cpu
+            device: :cpu
           )
 
         y_rest =
           Nx.Defn.jit_apply(&ModeKernels.quant_linear/2, [x, restored],
             compiler: DarkFlameMaster,
-            target: :cpu
+            device: :cpu
           )
 
         assert_equal(y_orig, y_rest)
@@ -209,7 +209,7 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
         got_strict =
           Nx.Defn.jit_apply(&ModeKernels.quant_activation_grad/3, [x, qw, tgt],
             compiler: DarkFlameMaster,
-            target: target,
+            device: target,
             allow_tf32: false
           )
 
@@ -295,8 +295,8 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
         conv_fn =
           DarkFlameMaster.compile(
             &ModeKernels.dyn_conv2d/2,
-            [DarkFlameMaster.dyn({{:dyn, :b}, 3, 8, 8}, :f32), Nx.template({4, 3, 3, 3}, :f32)],
-            target: target,
+            [DarkFlameMaster.dyn({:b, 3, 8, 8}, :f32), Nx.template({4, 3, 3, 3}, :f32)],
+            device: target,
             allow_tf32: false
           )
 
@@ -313,8 +313,8 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
         fft_fn =
           DarkFlameMaster.compile(
             &ModeKernels.dyn_fft/1,
-            [DarkFlameMaster.dyn({{:dyn, :b}, 16}, :f32)],
-            target: target
+            [DarkFlameMaster.dyn({:b, 16}, :f32)],
+            device: target
           )
 
         for b <- [1, 3, 5] do
@@ -327,8 +327,8 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
         cw_fn =
           DarkFlameMaster.compile(
             &ModeKernels.dyn_cond_while/2,
-            [DarkFlameMaster.dyn({{:dyn, :n}, 4}, :f32), Nx.template({}, :s32)],
-            target: target
+            [DarkFlameMaster.dyn({:n, 4}, :f32), Nx.template({}, :s32)],
+            device: target
           )
 
         for {n, flag} <- [{2, 1}, {5, 0}, {9, 1}] do
@@ -353,8 +353,7 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
       qw = Quantization.quantize(Nx.as_type(w_f32, :f16), bits: 4, group_size: 64, mode: :affine)
 
       specs = [
-        {ModeKernels, :quant_linear, [DarkFlameMaster.dyn({{:dyn, :m}, 64}, :f16), qw],
-         [target: :cpu]}
+        {ModeKernels, :quant_linear, [DarkFlameMaster.dyn({:m, 64}, :f16), qw], [device: :cpu]}
       ]
 
       {:ok, summary} = AOT.precompile(specs, output_dir: out_dir)
@@ -367,8 +366,8 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
       compiled =
         DarkFlameMaster.compile(
           &ModeKernels.quant_linear/2,
-          [DarkFlameMaster.dyn({{:dyn, :m}, 64}, :f16), qw],
-          [target: :cpu] ++ offline_opts
+          [DarkFlameMaster.dyn({:m, 64}, :f16), qw],
+          [device: :cpu] ++ offline_opts
         )
 
       for m <- [1, 7] do
@@ -394,9 +393,8 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
       ]
 
       specs = [
-        {ModeKernels, :quant_linear, [DarkFlameMaster.dyn({{:dyn, :m}, 64}, :f16), qw],
-         [target: :gpu]},
-        {ModeKernels, :gqa_4d_forward, fa_templates, [target: :gpu]}
+        {ModeKernels, :quant_linear, [DarkFlameMaster.dyn({:m, 64}, :f16), qw], [device: :gpu]},
+        {ModeKernels, :gqa_4d_forward, fa_templates, [device: :gpu]}
       ]
 
       {:ok, summary} = AOT.precompile(specs, output_dir: out_dir)
@@ -408,8 +406,8 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
       q_compiled =
         DarkFlameMaster.compile(
           &ModeKernels.quant_linear/2,
-          [DarkFlameMaster.dyn({{:dyn, :m}, 64}, :f16), qw],
-          [target: :gpu] ++ offline_opts
+          [DarkFlameMaster.dyn({:m, 64}, :f16), qw],
+          [device: :gpu] ++ offline_opts
         )
 
       for m <- [1, 16] do
@@ -429,7 +427,7 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
         Nx.Defn.jit_apply(
           &ModeKernels.gqa_4d_forward/3,
           [q, k, v],
-          [compiler: DarkFlameMaster, target: :gpu] ++ offline_opts
+          [compiler: DarkFlameMaster, device: :gpu] ++ offline_opts
         )
         |> Nx.backend_copy(Nx.BinaryBackend)
 

@@ -89,7 +89,7 @@ defmodule DarkFlameMaster.BroadcastAndElemFusionTest do
     x = Nx.iota({12}, type: :f32) |> Nx.add(1.0)
     y = Nx.iota({12}, type: :f32) |> Nx.multiply(0.25)
 
-    graph = DarkFlameMaster.to_graph(&rank_changing_identity_broadcast/2, [x, y], target: :cpu)
+    graph = DarkFlameMaster.to_graph(&rank_changing_identity_broadcast/2, [x, y], device: :cpu)
     assert [{:fused_elem, %{simd?: true}}] = graph.stages
 
     assert_dfm_matches_evaluator(&rank_changing_identity_broadcast/2, [x, y],
@@ -109,7 +109,7 @@ defmodule DarkFlameMaster.BroadcastAndElemFusionTest do
     refute Ops.contiguous_identity_broadcast?({4}, {4, 4}, [0])
 
     v = Nx.iota({4}, type: :f32)
-    g = DarkFlameMaster.to_graph(&non_contiguous_axis0_broadcast/1, [v], target: :cpu)
+    g = DarkFlameMaster.to_graph(&non_contiguous_axis0_broadcast/1, [v], device: :cpu)
     assert [{:fused_elem, %{simd?: false}}] = g.stages
 
     assert_dfm_matches_evaluator(&non_contiguous_axis0_broadcast/1, [v],
@@ -148,7 +148,7 @@ defmodule DarkFlameMaster.BroadcastAndElemFusionTest do
     {m, key} = Nx.Random.normal(key, 0.0, 0.1, shape: {64}, type: :f32)
     {v, _} = Nx.Random.uniform(key, 0.01, 1.0, shape: {64}, type: :f32)
 
-    graph = DarkFlameMaster.to_graph(&adam_multi_output_step/4, [p, g, m, v], target: :gpu)
+    graph = DarkFlameMaster.to_graph(&adam_multi_output_step/4, [p, g, m, v], device: :gpu)
     assert [{:fused_elem, %{out_nodes: outs}}] = graph.stages
     assert length(outs) == 3
 
@@ -160,7 +160,7 @@ defmodule DarkFlameMaster.BroadcastAndElemFusionTest do
 
   test "Threefry2x32 scalar slice folding and Feistel chain fusion collapse stage count" do
     key = Nx.Random.key(303)
-    graph = DarkFlameMaster.to_graph(&threefry_uniform_sample/1, [key], target: :gpu)
+    graph = DarkFlameMaster.to_graph(&threefry_uniform_sample/1, [key], device: :gpu)
 
     # Without constant folding + multi-output fusion, Threefry2x32 generates >170 stages.
     assert length(graph.stages) < 25
@@ -183,12 +183,12 @@ defmodule DarkFlameMaster.BroadcastAndElemFusionTest do
     mask = Nx.less_equal(Nx.iota({64}), 15) |> Nx.reshape({1, 1, 1, 1, 64})
 
     graph =
-      DarkFlameMaster.to_graph(&gqa_5d_intermediate_proj/5, [q, k, v, wo, mask], target: :gpu)
+      DarkFlameMaster.to_graph(&gqa_5d_intermediate_proj/5, [q, k, v, wo, mask], device: :gpu)
 
     assert Enum.any?(graph.stages, &match?({:flash_attention, _}, &1))
 
     gpu_out =
-      DarkFlameMaster.jit_apply(&gqa_5d_intermediate_proj/5, [q, k, v, wo, mask], target: :gpu)
+      DarkFlameMaster.jit_apply(&gqa_5d_intermediate_proj/5, [q, k, v, wo, mask], device: :gpu)
       |> Nx.backend_copy(Nx.BinaryBackend)
       |> Nx.as_type(:f32)
 

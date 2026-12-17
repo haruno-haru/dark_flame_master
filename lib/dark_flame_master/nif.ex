@@ -1,84 +1,145 @@
 defmodule DarkFlameMaster.NIF do
-  @moduledoc """
-  Low-level NIF loader and zero-copy invoker for AOT-compiled Mojo CPU and persistent GPU
-  shared libraries and device-resident GPU buffers.
-  """
+  @moduledoc false
 
   @on_load :load_nif
 
+  @doc false
   def load_nif do
     path = :filename.join(:code.priv_dir(:dark_flame_master), ~c"dfm_nif")
     :erlang.load_nif(path, 0)
   end
 
-  @doc "Returns the number of online logical CPU cores."
-  @spec cpu_count() :: pos_integer()
-  def cpu_count, do: :erlang.nif_error(:nif_not_loaded)
+  ## OS Primitives
 
-  @doc "Initializes the persistent singleton Mojo CPU DeviceContext runtime."
-  @spec cpu_init_runtime(binary()) :: {:ok, reference()} | {:error, binary()}
-  def cpu_init_runtime(_rt_lib_path), do: :erlang.nif_error(:nif_not_loaded)
+  @spec geteuid() :: non_neg_integer()
+  def geteuid, do: :erlang.nif_error(:nif_not_loaded)
 
-  @doc "Loads a compiled Mojo CPU shared library and resolves a tagged C-ABI symbol (:raw | :entry | :range)."
-  @spec load_kernel(binary(), binary(), :raw | :entry | :range) ::
-          {:ok, reference()} | {:error, binary()}
-  def load_kernel(_path, _symbol, _abi_kind), do: :erlang.nif_error(:nif_not_loaded)
+  @spec mkdir_private(binary()) :: :ok | {:error, atom() | {:errno, integer()} | binary()}
+  def mkdir_private(_path), do: :erlang.nif_error(:nif_not_loaded)
 
-  @doc "Invokes a loaded CPU C-ABI kernel zero-copy on input/output BEAM binaries."
-  @spec invoke_kernel(reference() | nil, reference(), [binary()], [non_neg_integer()], tuple()) ::
-          {:ok, [binary()]} | {:error, integer() | binary()}
-  def invoke_kernel(_cpu_ctx, _kernel, _inputs, _output_sizes, _dims_tuple),
+  @spec libc_abi() :: binary()
+  def libc_abi, do: :erlang.nif_error(:nif_not_loaded)
+
+  ## Process-Lifetime Mojo Runtime Lock & Runtime Handle
+
+  @spec lock_and_preload_runtime(binary(), [binary()]) ::
+          :ok
+          | {:error,
+             {:runtime_mismatch, binary()}
+             | {:foreign_runtime, binary()}
+             | {:dlopen_failed, {binary(), binary()}}
+             | binary()}
+  def lock_and_preload_runtime(_runtime_sha256, _paths),
     do: :erlang.nif_error(:nif_not_loaded)
 
-  @doc "Invokes a range-partitioned CPU kernel across multiple POSIX threads."
-  @spec invoke_parallel_range(
+  @spec runtime_open(binary()) ::
+          {:ok, reference()}
+          | {:error,
+             :runtime_not_locked
+             | {:foreign_runtime, binary()}
+             | {:dlopen_failed, binary()}
+             | binary()}
+  def runtime_open(_rt_lib_path), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec cpu_init_runtime(reference()) :: {:ok, reference()} | {:error, binary()}
+  def cpu_init_runtime(_rt_handle), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_device_count(reference()) :: {:ok, non_neg_integer()} | {:error, binary()}
+  def gpu_device_count(_rt_handle), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_device_info(reference(), non_neg_integer()) :: {:ok, map()} | {:error, binary()}
+  def gpu_device_info(_rt_handle, _device_id), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_init_runtime(
+          reference(),
+          non_neg_integer(),
+          :auto | :auto_unified | :discrete | :unified
+        ) ::
+          {:ok, reference(), :created | :existing} | {:error, binary()}
+  def gpu_init_runtime(_rt_handle, _device_id, _memory_mode),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  ## CPU Kernel Loading & Invocation
+
+  @spec load_kernel(binary(), binary(), :raw | :entry | :range) ::
+          {:ok, reference()}
+          | {:error,
+             :runtime_not_locked
+             | {:foreign_runtime, binary()}
+             | {:dlopen_failed, binary()}
+             | binary()}
+  def load_kernel(_path, _symbol, _abi_kind), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec cpu_invoke(
           reference() | nil,
           reference(),
           [binary()],
           [non_neg_integer()],
+          tuple(),
           non_neg_integer(),
-          non_neg_integer(),
-          tuple()
-        ) :: {:ok, [binary()]} | {:error, integer() | binary()}
-  def invoke_parallel_range(
+          pos_integer()
+        ) :: {:ok, [binary()]} | {:error, {:kernel_error, integer()} | binary()}
+  def cpu_invoke(
         _cpu_ctx,
         _kernel,
         _inputs,
         _output_sizes,
+        _dims_tuple,
         _total_items,
-        _num_threads,
-        _dims_tuple
+        _num_threads
       ),
       do: :erlang.nif_error(:nif_not_loaded)
 
-  ## Persistent GPU Runtime, Memory Governance & Device Buffer NIFs
+  ## Persistent GPU Runtime, Buffers & Execution
 
-  @spec gpu_device_count(binary()) :: {:ok, non_neg_integer()} | {:error, binary()}
-  def gpu_device_count(_rt_lib_path), do: :erlang.nif_error(:nif_not_loaded)
-
-  @spec gpu_init_runtime(binary(), non_neg_integer()) :: {:ok, reference()} | {:error, binary()}
-  def gpu_init_runtime(_rt_lib_path, _device_id), do: :erlang.nif_error(:nif_not_loaded)
-
-  @spec gpu_ctx_info(reference()) :: map()
-  def gpu_ctx_info(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+  @spec gpu_load_kernel(reference(), binary()) ::
+          {:ok, reference()}
+          | {:error,
+             :runtime_not_locked
+             | {:foreign_runtime, binary()}
+             | {:dlopen_failed, binary()}
+             | binary()}
+  def gpu_load_kernel(_gpu_ctx, _path), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_from_binary(reference(), binary()) ::
           {:ok, reference()}
-          | {:error, {:oom_hard | :oom_retry, non_neg_integer()} | integer() | binary()}
+          | {:error,
+             {:oom_hard | :oom_retry, non_neg_integer()}
+             | {:kernel_error, integer()}
+             | binary()}
   def gpu_from_binary(_gpu_ctx, _binary), do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec gpu_to_binary(reference(), reference()) ::
+  @spec gpu_to_binary(reference(), :all | non_neg_integer()) ::
           {:ok, binary()}
-          | {:error, :buffer_deallocated | :device_mismatch | integer() | binary()}
-  def gpu_to_binary(_gpu_ctx, _gpu_buf), do: :erlang.nif_error(:nif_not_loaded)
+          | {:error, :buffer_deallocated | {:kernel_error, integer()} | binary()}
+  def gpu_to_binary(_gpu_buf, _byte_limit), do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec gpu_buf_size(reference()) :: non_neg_integer()
-  def gpu_buf_size(_gpu_buf), do: :erlang.nif_error(:nif_not_loaded)
+  @spec gpu_alias(reference()) ::
+          {:ok, reference()} | {:error, :buffer_deallocated | binary()}
+  def gpu_alias(_gpu_buf), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_deallocate(reference()) :: :ok | :already_deallocated
   def gpu_deallocate(_gpu_buf), do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec gpu_sync(reference()) :: :ok | {:error, integer()}
+  @spec gpu_invoke(
+          reference(),
+          [reference() | binary()],
+          [non_neg_integer()],
+          non_neg_integer(),
+          tuple(),
+          :device | :device_async | :host
+        ) ::
+          {:ok, [reference() | binary()]}
+          | {:error,
+             {:oom_hard | :oom_retry, non_neg_integer()}
+             | :buffer_deallocated
+             | :device_mismatch
+             | {:kernel_error, integer()}
+             | binary()}
+  def gpu_invoke(_gpu_kernel, _inputs, _out_sizes, _scratch_bytes, _dims_tuple, _mode),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_sync(reference()) :: :ok | {:error, {:kernel_error, integer()}}
   def gpu_sync(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_clear_cache(reference()) :: :ok
@@ -87,56 +148,13 @@ defmodule DarkFlameMaster.NIF do
   @spec gpu_reset_peak_memory(reference()) :: :ok
   def gpu_reset_peak_memory(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec gpu_set_memory_limit(reference(), pos_integer()) :: :ok
-  def gpu_set_memory_limit(_gpu_ctx, _limit_bytes), do: :erlang.nif_error(:nif_not_loaded)
-
-  @spec gpu_set_cache_limit(reference(), non_neg_integer()) :: :ok
-  def gpu_set_cache_limit(_gpu_ctx, _limit_bytes), do: :erlang.nif_error(:nif_not_loaded)
-
-  @spec gpu_memory_info(reference()) :: map()
-  def gpu_memory_info(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
-
-  @spec gpu_load_kernel(reference(), binary()) :: {:ok, reference()} | {:error, binary()}
-  def gpu_load_kernel(_gpu_ctx, _path), do: :erlang.nif_error(:nif_not_loaded)
-
-  @spec gpu_invoke_device(
-          reference(),
-          reference(),
-          [reference() | binary()],
-          [non_neg_integer()],
-          non_neg_integer(),
-          tuple(),
-          integer()
-        ) ::
-          {:ok, [reference()]}
-          | {:error,
-             {:oom_hard | :oom_retry, non_neg_integer()}
-             | :buffer_deallocated
-             | :device_mismatch
-             | integer()
-             | binary()}
-  def gpu_invoke_device(
-        _gpu_ctx,
-        _gpu_kernel,
-        _inputs,
-        _out_sizes,
-        _scratch_bytes,
-        _dims_tuple,
-        _do_sync
-      ),
-      do: :erlang.nif_error(:nif_not_loaded)
-
-  @spec gpu_invoke_host(
-          reference(),
-          reference(),
-          [binary()],
-          [non_neg_integer()],
-          non_neg_integer(),
-          tuple()
-        ) ::
-          {:ok, [binary()]}
-          | {:error,
-             {:oom_hard | :oom_retry, non_neg_integer()} | :device_mismatch | integer() | binary()}
-  def gpu_invoke_host(_gpu_ctx, _gpu_kernel, _in_bins, _out_sizes, _scratch_bytes, _dims_tuple),
+  @spec gpu_set_limits(reference(), integer(), integer()) :: :ok
+  def gpu_set_limits(_gpu_ctx, _memory_limit, _cache_limit),
     do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_counters(reference()) :: map()
+  def gpu_counters(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_memory_info(reference()) :: map() | {:error, binary()}
+  def gpu_memory_info(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
 end

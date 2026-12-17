@@ -63,9 +63,10 @@ jobs:
             cache/*.sha256
 
   macos:
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       MIX_ENV: prod
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@v7
 

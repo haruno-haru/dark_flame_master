@@ -8,13 +8,13 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
   describe "native single-kernel codegen for eigh and svd" do
     test "eigh and svd lower to a single native GPU kernel instead of multi-shader defn loops" do
       eigh_expr = Nx.Defn.debug_expr_apply(&Nx.LinAlg.eigh/1, [Nx.template({4, 4}, :f32)])
-      eigh_graph = Graph.from_expr(eigh_expr, target: :gpu)
+      eigh_graph = Graph.from_expr(eigh_expr, device: :gpu)
       assert [{:eigh, _}] = eigh_graph.stages
       eigh_mojo = Codegen.GPU.generate(eigh_graph)
       assert length(Regex.scan(~r/^def _gpu_stage_/m, eigh_mojo)) == 1
 
       svd_expr = Nx.Defn.debug_expr_apply(&Nx.LinAlg.svd/1, [Nx.template({5, 3}, :f32)])
-      svd_graph = Graph.from_expr(svd_expr, target: :gpu)
+      svd_graph = Graph.from_expr(svd_expr, device: :gpu)
       assert [{:svd, _}] = svd_graph.stages
       svd_mojo = Codegen.GPU.generate(svd_graph)
       assert length(Regex.scan(~r/^def _gpu_stage_/m, svd_mojo)) == 1
@@ -53,7 +53,7 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
         eye = Nx.broadcast(Nx.eye(n, type: :f32), a.shape)
 
         for target <- default_targets() do
-          {w, v} = Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, target: target).(a)
+          {w, v} = Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, device: target).(a)
           assert_all_close(w, ref_w, atol: 1.0e-4, rtol: 1.0e-4)
 
           vt = Nx.transpose(v, axes: batch_axes ++ [batch_rank + 1, batch_rank])
@@ -82,7 +82,7 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
       eye64 = Nx.eye(3, type: :c64)
 
       for target <- default_targets() do
-        {w, v} = Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, target: target).(h64)
+        {w, v} = Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, device: target).(h64)
         assert_all_close(w, ref_w, atol: 1.0e-4, rtol: 1.0e-4)
 
         vh = Nx.LinAlg.adjoint(v)
@@ -96,7 +96,7 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
       h128 = Nx.as_type(h64, :c128)
 
       {w128, v128} =
-        Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, target: :cpu).(h128)
+        Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, device: :cpu).(h128)
 
       vh128 = Nx.LinAlg.adjoint(v128)
 
@@ -180,7 +180,7 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
                 {Nx.LinAlg.svd(x, full_matrices?: true), Nx.LinAlg.svd(x, full_matrices?: false)}
               end,
               compiler: DarkFlameMaster,
-              target: target
+              device: target
             ).(a)
 
           for {full?, {u, s, vt}, {_ru, ref_s, _rvt}} <- [
@@ -267,7 +267,7 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
       {u64, s64, vt64} =
         Nx.Defn.jit(fn x -> Nx.LinAlg.svd(x, full_matrices?: false) end,
           compiler: DarkFlameMaster,
-          target: :cpu
+          device: :cpu
         ).(tall64)
 
       assert_all_close(Nx.dot(Nx.multiply(u64, s64), vt64), tall64, atol: 1.0e-11, rtol: 1.0e-11)
@@ -275,15 +275,15 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
       # Dynamic batch compilation for eigh and svd on CPU and GPU
       for target <- default_targets() do
         dyn_eigh =
-          Dynamic.compile(&Nx.LinAlg.eigh/1, [DarkFlameMaster.dyn({{:dyn, :b}, 3, 3}, :f32)],
-            target: target
+          Dynamic.compile(&Nx.LinAlg.eigh/1, [DarkFlameMaster.dyn({:b, 3, 3}, :f32)],
+            device: target
           )
 
         dyn_svd =
           Dynamic.compile(
             fn x -> Nx.LinAlg.svd(x, full_matrices?: false) end,
-            [DarkFlameMaster.dyn({{:dyn, :b}, 4, 2}, :f32)],
-            target: target
+            [DarkFlameMaster.dyn({:b, 4, 2}, :f32)],
+            device: target
           )
 
         for b <- [1, 3] do

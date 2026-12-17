@@ -1,8 +1,5 @@
 defmodule DarkFlameMaster.Graph do
-  @moduledoc """
-  Lowers `Nx.Defn.Expr` expression DAGs into a deterministic, fused stage IR ready for
-  Mojo 1.2 CPU SIMD and GPU code generation.
-  """
+  @moduledoc false
 
   alias DarkFlameMaster.Codegen.Ops
   alias DarkFlameMaster.{CustomKernel, Quantization, SymDim, Types}
@@ -171,7 +168,7 @@ defmodule DarkFlameMaster.Graph do
   """
   @spec lower_dag(Nx.Container.t(), keyword()) :: map()
   def lower_dag(composite_expr, opts \\ []) do
-    target = Keyword.get(opts, :target, :cpu)
+    target = Keyword.get(opts, :device, :cpu)
 
     {expr_leaves, output_template} = extract_outputs(composite_expr)
 
@@ -969,8 +966,11 @@ defmodule DarkFlameMaster.Graph do
         {start_specs, dyn_ids_rev, state} =
           Enum.reduce(starts, {[], [], state}, fn s, {specs, d_ids, st} ->
             cond do
+              s == 0 ->
+                {[{:static, 0} | specs], d_ids, st}
+
               is_integer(s) ->
-                {[{:static, s} | specs], d_ids, st}
+                {[{:clamped_static, s} | specs], d_ids, st}
 
               match?(%Nx.Tensor{data: %Expr{op: :constant, args: [v]}} when is_integer(v), s) ->
                 %Nx.Tensor{data: %Expr{args: [v]}} = s
@@ -5294,9 +5294,7 @@ defmodule DarkFlameMaster.Graph do
             if is_integer(raw) do
               dim = elem(eager.shape, ax)
               len = Enum.at(lengths, ax)
-              stride = Enum.at(strides, ax)
-              needed = (len - 1) * stride + 1
-              clamped = raw |> max(0) |> min(max(dim - needed, 0))
+              clamped = raw |> max(0) |> min(max(dim - len, 0))
               {:cont, [clamped | acc]}
             else
               {:halt, :dynamic}

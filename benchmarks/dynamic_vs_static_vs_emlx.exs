@@ -177,7 +177,7 @@ defmodule DynamicBench do
     :ok
   end
 
-  defp to_dfm_map(map), do: Map.new(map, fn {k, v} -> {k, Nx.backend_copy(v, Backend)} end)
+  defp to_dfm_map(map), do: Map.new(map, fn {k, v} -> {k, Nx.backend_copy(v, {Backend, device: :gpu})} end)
 
   defp dealloc_map(map), do: Enum.each(map, fn {_k, v} -> Nx.backend_deallocate(v) end)
 
@@ -253,7 +253,7 @@ defmodule DynamicBench do
     {:ok, mojo_ver} = DarkFlameMaster.mojo_version()
 
     IO.puts(
-      "Mojo: #{mojo_ver} | CPUs: #{DarkFlameMaster.NIF.cpu_count()} | EMLX: #{Application.spec(:emlx, :vsn)}"
+      "Mojo: #{mojo_ver} | CPUs: #{:erlang.system_info(:logical_processors_available)} | EMLX: #{Application.spec(:emlx, :vsn)}"
     )
 
     IO.puts(String.duplicate("=", 126))
@@ -279,17 +279,17 @@ defmodule DynamicBench do
       "\n[1] Llama-3-3B Block (D=2048, FFN=5632, 16h x 128) -- Steady-State Latency (1 dynamic compile for ALL seq)"
     )
 
-    x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, d_model}, :f32)
+    x_tmpl = DarkFlameMaster.dyn({:seq, d_model}, :f32)
 
     t0 = System.monotonic_time(:millisecond)
 
     dfm_dyn_compiled =
-      DarkFlameMaster.compile(&llama_block/3, [x_tmpl, w_dfm, [n_heads: n_heads]], target: :gpu)
+      DarkFlameMaster.compile(&llama_block/3, [x_tmpl, w_dfm, [n_heads: n_heads]], device: :gpu)
 
     t_dyn_compile = System.monotonic_time(:millisecond) - t0
 
     dfm_dyn_jit =
-      DarkFlameMaster.jit(&llama_block/3, target: :gpu, dynamic: [{0, 0, :seq}])
+      DarkFlameMaster.jit(&llama_block/3, device: :gpu, dynamic: [{0, 0, :seq}])
 
     emlx_jit = Nx.Defn.jit(&llama_block/3, compiler: EMLX)
 
@@ -317,14 +317,14 @@ defmodule DynamicBench do
     {key, _} =
       Enum.reduce([1, 17, 64, 129, 512], {key, 0}, fn seq, {k_acc, _} ->
         {x_emlx, k_acc} = rand_normal(k_acc, 0.0, 0.25, {seq, d_model})
-        x_dfm = Nx.backend_copy(x_emlx, Backend)
+        x_dfm = Nx.backend_copy(x_emlx, {Backend, device: :gpu})
 
         dfm_static =
           Nx.Defn.compile(
             &llama_block/3,
             [Nx.template({seq, d_model}, :f32), w_dfm, [n_heads: n_heads]],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         # Verify parity
@@ -371,7 +371,7 @@ defmodule DynamicBench do
       end)
 
     dealloc_map(w_dfm)
-    GPU.clear_cache()
+    GPU.free_pooled_memory()
     key
   end
 
@@ -420,18 +420,18 @@ defmodule DynamicBench do
     {inputs_rev, key} =
       Enum.reduce(stream_seqs, {[], key}, fn seq, {acc, k_acc} ->
         {x_e, k_acc} = rand_normal(k_acc, 0.0, 0.25, {seq, d_model})
-        x_d = Nx.backend_copy(x_e, Backend)
+        x_d = Nx.backend_copy(x_e, {Backend, device: :gpu})
         {[{seq, x_e, x_d} | acc], k_acc}
       end)
 
     inputs = Enum.reverse(inputs_rev)
 
-    x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, d_model}, :f32)
+    x_tmpl = DarkFlameMaster.dyn({:seq, d_model}, :f32)
 
     dfm_dyn =
-      DarkFlameMaster.compile(&llama_block/3, [x_tmpl, w_dfm, [n_heads: n_heads]], target: :gpu)
+      DarkFlameMaster.compile(&llama_block/3, [x_tmpl, w_dfm, [n_heads: n_heads]], device: :gpu)
 
-    dfm_jit = DarkFlameMaster.jit(&llama_block/3, target: :gpu, dynamic: [{0, 0, :seq}])
+    dfm_jit = DarkFlameMaster.jit(&llama_block/3, device: :gpu, dynamic: [{0, 0, :seq}])
     # Warm up single dynamic specialization for jit/2 once (same as startup warmup)
     {_s0, _xe0, xd0} = hd(inputs)
     Nx.backend_deallocate(dfm_jit.(xd0, w_dfm, n_heads: n_heads))
@@ -503,7 +503,7 @@ defmodule DynamicBench do
 
     Enum.each(inputs, fn {_, _, x_d} -> Nx.backend_deallocate(x_d) end)
     dealloc_map(w_dfm)
-    GPU.clear_cache()
+    GPU.free_pooled_memory()
     key
   end
 
@@ -521,16 +521,16 @@ defmodule DynamicBench do
 
     {cos_e, key} = rand_normal(key, 0.0, 0.7, {max_seq, half_d})
     {sin_e, key} = rand_normal(key, 0.0, 0.7, {max_seq, half_d})
-    cos_d = Nx.backend_copy(cos_e, Backend)
-    sin_d = Nx.backend_copy(sin_e, Backend)
+    cos_d = Nx.backend_copy(cos_e, {Backend, device: :gpu})
+    sin_d = Nx.backend_copy(sin_e, {Backend, device: :gpu})
 
-    x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, d_model}, :f32)
+    x_tmpl = DarkFlameMaster.dyn({:seq, d_model}, :f32)
 
     dfm_rope_dyn =
       DarkFlameMaster.compile(
         &llama_block_rope/5,
         [x_tmpl, w_dfm, cos_d, sin_d, [n_heads: n_heads]],
-        target: :gpu
+        device: :gpu
       )
 
     emlx_rope = Nx.Defn.jit(&llama_block_rope/5, compiler: EMLX)
@@ -555,7 +555,7 @@ defmodule DynamicBench do
     {key, _} =
       Enum.reduce([1, 17, 129, 512], {key, 0}, fn seq, {k_acc, _} ->
         {x_e, k_acc} = rand_normal(k_acc, 0.0, 0.25, {seq, d_model})
-        x_d = Nx.backend_copy(x_e, Backend)
+        x_d = Nx.backend_copy(x_e, {Backend, device: :gpu})
 
         ref = emlx_rope.(x_e, w_emlx, cos_e, sin_e, n_heads: n_heads)
         sync_emlx(ref)
@@ -599,7 +599,7 @@ defmodule DynamicBench do
     Nx.backend_deallocate(cos_d)
     Nx.backend_deallocate(sin_d)
     dealloc_map(w_dfm)
-    GPU.clear_cache()
+    GPU.free_pooled_memory()
     key
   end
 
@@ -616,19 +616,19 @@ defmodule DynamicBench do
       |> Nx.as_type(:f32)
       |> Nx.backend_copy({EMLX.Backend, device: :gpu})
 
-    w_d = Nx.backend_copy(w_e, Backend)
-    b_d = Nx.backend_copy(b_e, Backend)
-    g_d = Nx.backend_copy(g_e, Backend)
+    w_d = Nx.backend_copy(w_e, {Backend, device: :gpu})
+    b_d = Nx.backend_copy(b_e, {Backend, device: :gpu})
+    g_d = Nx.backend_copy(g_e, {Backend, device: :gpu})
 
-    h_tmpl = DarkFlameMaster.dyn({{:dyn, :n}, d}, :f32)
-    a_tmpl = DarkFlameMaster.dyn({{:dyn, :n}, {:dyn, :n}}, :f32)
+    h_tmpl = DarkFlameMaster.dyn({:n, d}, :f32)
+    a_tmpl = DarkFlameMaster.dyn({:n, :n}, :f32)
 
     dfm_gcn =
-      DarkFlameMaster.compile(&gcn_layer/5, [h_tmpl, a_tmpl, w_d, b_d, g_d], target: :gpu)
+      DarkFlameMaster.compile(&gcn_layer/5, [h_tmpl, a_tmpl, w_d, b_d, g_d], device: :gpu)
 
     dfm_gcn_jit =
       DarkFlameMaster.jit(&gcn_layer/5,
-        target: :gpu,
+        device: :gpu,
         dynamic: [{0, 0, :n}, {1, 0, :n}, {1, 1, :n}]
       )
 
@@ -653,8 +653,8 @@ defmodule DynamicBench do
       Enum.reduce([64, 257, 512, 1024, 2048], {key, 0}, fn n, {k_acc, _} ->
         {h_e, k_acc} = rand_normal(k_acc, 0.0, 0.25, {n, d})
         {a_e, k_acc} = rand_normal(k_acc, 0.0, 1.0 / :math.sqrt(n), {n, n})
-        h_d = Nx.backend_copy(h_e, Backend)
-        a_d = Nx.backend_copy(a_e, Backend)
+        h_d = Nx.backend_copy(h_e, {Backend, device: :gpu})
+        a_d = Nx.backend_copy(a_e, {Backend, device: :gpu})
 
         ref = emlx_gcn.(h_e, a_e, w_e, b_e, g_e)
         sync_emlx(ref)
@@ -698,7 +698,7 @@ defmodule DynamicBench do
     Nx.backend_deallocate(w_d)
     Nx.backend_deallocate(b_d)
     Nx.backend_deallocate(g_d)
-    GPU.clear_cache()
+    GPU.free_pooled_memory()
     key
   end
 end

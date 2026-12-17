@@ -1,49 +1,23 @@
 defmodule DarkFlameMaster.CustomKernel do
-  @moduledoc """
-  Escape hatch for embedding hand-written Mojo 1.2 CPU/GPU kernels directly inside `Nx.defn`
-  computation graphs via `Nx.block/4`.
-
-  Custom Mojo kernels compile into the exact same AOT shared library and execute on the same
-  persistent GPU `DeviceContext` / stream as surrounding `Nx.defn` operations, with zero
-  intermediate host transfers.
-
-  Providing an optional `:fallback` function allows the exact same `Nx.defn` to execute
-  portably on other compilers (`EMLX`, `Nx.Defn.Evaluator`) or on a target (`:cpu` / `:gpu`)
-  for which no hand-written Mojo implementation was supplied.
-
-  ## Example
-
-      defmodule MyOps do
-        import Nx.Defn
-        import DarkFlameMaster.CustomKernel
-
-        defn fast_scale_bias(x, bias) do
-          n = Nx.size(x)
-          cols = Nx.axis_size(x, -1)
-
-          mojo_kernel([x, bias],
-            output: Nx.template(Nx.shape(x), :f32),
-            grid_dim: div(n + 255, 256),
-            block_dim: 256,
-            gpu: \"\"\"
-            def scale_bias_gpu(
-                x: Pointer[Float32, MutAnyOrigin],
-                b: Pointer[Float32, MutAnyOrigin],
-                dst: Pointer[Float32, MutAnyOrigin],
-            ):
-                var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
-                if idx < \#{n}:
-                    dst[unsafe_offset=idx] = x[unsafe_offset=idx] * Float32(2.0) + b[unsafe_offset=idx % \#{cols}]
-            \"\"\",
-            fallback: fn x_in, b_in -> Nx.add(Nx.multiply(x_in, 2.0), b_in) end
-          )
-        end
-      end
-  """
-
-  import Nx.Defn, only: [deftransform: 2]
+  @moduledoc false
 
   alias DarkFlameMaster.{Graph, Mojo}
+
+  @allowed_opt_keys [
+    :name,
+    :output,
+    :gpu,
+    :gpu_symbol,
+    :gpu_launch,
+    :grid_dim,
+    :block_dim,
+    :shared_mem_bytes,
+    :cpu,
+    :cpu_symbol,
+    :dynamic_args,
+    :imports,
+    :fallback
+  ]
 
   @enforce_keys [:output_template]
   defstruct [
@@ -96,39 +70,20 @@ defmodule DarkFlameMaster.CustomKernel do
           has_fallback?: boolean()
         }
 
-  @doc """
-  Embeds a hand-written Mojo 1.2 kernel directly inside an `Nx.defn` function.
-
-  ## Arguments
-
-    * `inputs` - A non-empty list of input tensors passed to the Mojo kernel in positional order.
-    * `opts` - Keyword list of kernel configuration:
-      * `:output` (required) - Output `Nx.template/2` or tuple of templates (for multi-output kernels).
-      * `:gpu` - Mojo 1.2 GPU kernel function source. Inputs are passed first as `Pointer[T, MutAnyOrigin]`,
-        followed by outputs as `Pointer[U, MutAnyOrigin]`.
-      * `:gpu_symbol` - Name of the GPU kernel function (auto-detected from the first `def <name>(` in `:gpu` if omitted).
-      * `:grid_dim` - GPU launch grid dimensions (`int`, `{x, y}`, or `{x, y, z}`). Required when `:gpu` is set and `:gpu_launch` is omitted.
-      * `:block_dim` - GPU launch block dimensions (`int`, `{x, y}`, or `{x, y, z}`). Required when `:gpu` is set and `:gpu_launch` is omitted.
-      * `:shared_mem_bytes` - Optional dynamic shared memory size in bytes for GPU launch.
-      * `:gpu_launch` - Optional raw Mojo statements emitted directly inside `dfm_gpu_exec` instead of a single
-        `enqueue_function` call. Input `DeviceBuffer`s are bound to `in_0, in_1, ...`, output `DeviceBuffer`s to
-        `out_0, out_1, ...`, and the `DeviceContext` reference is `ctx`.
-      * `:cpu` - Mojo 1.2 CPU function source receiving input pointers followed by output pointers.
-      * `:cpu_symbol` - Name of the CPU function (auto-detected from the first `def <name>(` in `:cpu` if omitted).
-      * `:imports` - Optional list of extra Mojo import lines (e.g., `["from max.gpu import barrier"]`).
-      * `:dynamic_args` - Optional list of integer runtime dimension arguments passed as trailing `Int64`
-        parameters to both `:gpu` and `:cpu` custom kernels (enabling symbolic dynamic shapes with
-        `DarkFlameMaster.compile/3`). `:grid_dim` also accepts `{:ceil_div, count, block_size}`.
-      * `:fallback` - Optional Elixir/Nx function with arity `length(inputs)` used by non-DFM compilers
-        (`EMLX`, `Nx.Defn.Evaluator`) or when compiling for a target without custom Mojo code.
-      * `:name` - Optional human-readable label for IR inspection and generated Mojo comments.
-  """
-  deftransform mojo_kernel(inputs, opts) do
-    do_mojo_kernel(inputs, opts)
-  end
-
   @doc false
   def do_mojo_kernel(inputs, opts) when is_list(inputs) and is_list(opts) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError, "mojo_kernel/2 expected keyword list options, got: #{inspect(opts)}"
+    end
+
+    case Keyword.keys(opts) -- @allowed_opt_keys do
+      [] ->
+        :ok
+
+      unknown ->
+        raise ArgumentError, "unknown mojo_kernel/2 option(s): #{inspect(Enum.uniq(unknown))}"
+    end
+
     if inputs == [] do
       raise ArgumentError, "mojo_kernel/2 requires at least one input tensor"
     end
@@ -138,20 +93,45 @@ defmodule DarkFlameMaster.CustomKernel do
         raise ArgumentError,
               "mojo_kernel/2 requires an :output Nx.template (or tuple of templates)"
 
+    validate_output_template!(output)
+
     {gpu_src, gpu_origin} = validate_source_opt(opts, :gpu)
     {gpu_launch, gpu_launch_origin} = validate_source_opt(opts, :gpu_launch)
     {cpu_src, cpu_origin} = validate_source_opt(opts, :cpu)
     fallback = Keyword.get(opts, :fallback)
+
+    if fallback != nil and not is_function(fallback) do
+      raise ArgumentError,
+            "mojo_kernel/2 :fallback must be a function or nil, got: #{inspect(fallback)}"
+    end
 
     if is_nil(gpu_src) and is_nil(gpu_launch) and is_nil(cpu_src) do
       raise ArgumentError,
             "mojo_kernel/2 requires at least one of :gpu, :gpu_launch, or :cpu Mojo source"
     end
 
+    name = Keyword.get(opts, :name)
+
+    if name != nil and not is_binary(name) do
+      raise ArgumentError,
+            "mojo_kernel/2 :name must be a string or nil, got: #{inspect(name)}"
+    end
+
+    raw_gpu_symbol = Keyword.get(opts, :gpu_symbol)
+
+    if raw_gpu_symbol != nil and not (is_binary(raw_gpu_symbol) and raw_gpu_symbol != "") do
+      raise ArgumentError,
+            "mojo_kernel/2 :gpu_symbol must be a non-empty string or nil, got: #{inspect(raw_gpu_symbol)}"
+    end
+
     gpu_symbol =
       if is_binary(gpu_src) do
-        Keyword.get(opts, :gpu_symbol) || extract_first_def_name!(gpu_src, :gpu)
+        raw_gpu_symbol || extract_first_def_name!(gpu_src, :gpu)
       end
+
+    grid_dim = Keyword.get(opts, :grid_dim)
+    block_dim = Keyword.get(opts, :block_dim)
+    shared_mem_bytes = Keyword.get(opts, :shared_mem_bytes)
 
     if is_binary(gpu_src) and is_nil(gpu_launch) do
       unless Keyword.has_key?(opts, :grid_dim) and Keyword.has_key?(opts, :block_dim) do
@@ -160,19 +140,50 @@ defmodule DarkFlameMaster.CustomKernel do
       end
     end
 
+    if grid_dim != nil, do: validate_launch_dim!(grid_dim, :grid_dim)
+    if block_dim != nil, do: validate_launch_dim!(block_dim, :block_dim)
+
+    if shared_mem_bytes != nil and not (is_integer(shared_mem_bytes) and shared_mem_bytes >= 0) do
+      raise ArgumentError,
+            "mojo_kernel/2 :shared_mem_bytes must be a non-negative integer, got: #{inspect(shared_mem_bytes)}"
+    end
+
+    raw_cpu_symbol = Keyword.get(opts, :cpu_symbol)
+
+    if raw_cpu_symbol != nil and not (is_binary(raw_cpu_symbol) and raw_cpu_symbol != "") do
+      raise ArgumentError,
+            "mojo_kernel/2 :cpu_symbol must be a non-empty string or nil, got: #{inspect(raw_cpu_symbol)}"
+    end
+
     {cpu_symbol, cpu_raises?} =
       if is_binary(cpu_src) do
-        sym = Keyword.get(opts, :cpu_symbol) || extract_first_def_name!(cpu_src, :cpu)
+        sym = raw_cpu_symbol || extract_first_def_name!(cpu_src, :cpu)
         {sym, detect_raises?(cpu_src, sym)}
       else
         {nil, false}
       end
 
+    raw_imports = Keyword.get(opts, :imports, [])
+
     imports =
-      opts
-      |> Keyword.get(:imports, [])
-      |> List.wrap()
-      |> Enum.map(&String.trim/1)
+      case raw_imports do
+        s when is_binary(s) ->
+          [String.trim(s)]
+
+        list when is_list(list) ->
+          Enum.map(list, fn
+            s when is_binary(s) ->
+              String.trim(s)
+
+            other ->
+              raise ArgumentError,
+                    "mojo_kernel/2 :imports entries must be strings, got: #{inspect(other)}"
+          end)
+
+        other ->
+          raise ArgumentError,
+                "mojo_kernel/2 :imports must be a string or list of strings, got: #{inspect(other)}"
+      end
       |> Enum.reject(&(&1 == ""))
 
     dynamic_args = Keyword.get(opts, :dynamic_args, [])
@@ -183,16 +194,16 @@ defmodule DarkFlameMaster.CustomKernel do
     end
 
     spec = %__MODULE__{
-      name: Keyword.get(opts, :name),
+      name: name,
       output_template: output,
       gpu: gpu_src,
       gpu_origin: gpu_origin,
       gpu_symbol: gpu_symbol,
       gpu_launch: gpu_launch,
       gpu_launch_origin: gpu_launch_origin,
-      grid_dim: Keyword.get(opts, :grid_dim),
-      block_dim: Keyword.get(opts, :block_dim),
-      shared_mem_bytes: Keyword.get(opts, :shared_mem_bytes),
+      grid_dim: grid_dim,
+      block_dim: block_dim,
+      shared_mem_bytes: shared_mem_bytes,
       cpu: cpu_src,
       cpu_origin: cpu_origin,
       cpu_symbol: cpu_symbol,
@@ -204,6 +215,8 @@ defmodule DarkFlameMaster.CustomKernel do
 
     arity = length(inputs)
 
+    # Pack arbitrary-length inputs into a single tuple argument for Nx.block/4 so there is no
+    # fixed upper bound on the number of input tensors.
     block_fun =
       if is_function(fallback) do
         unless is_function(fallback, arity) do
@@ -211,24 +224,38 @@ defmodule DarkFlameMaster.CustomKernel do
                 "mojo_kernel/2 :fallback must have arity #{arity} matching inputs, got: #{inspect(fallback)}"
         end
 
-        wrap_block_fun(arity, fn _spec, args -> apply(fallback, args) end)
+        fn _spec, input_tuple ->
+          res = apply(fallback, Tuple.to_list(input_tuple))
+
+          unless Nx.compatible?(res, output) do
+            raise ArgumentError,
+                  "mojo_kernel/2 :fallback returned #{inspect(res)}, which is incompatible with :output template #{inspect(output)}"
+          end
+
+          res
+        end
       else
-        # Placeholder expression used solely for shape/type tracing when no :fallback is given.
-        wrap_block_fun(arity, fn spec_arg, [arg0 | _] ->
-          case arg0 do
-            %Nx.Tensor{data: %Nx.Defn.Expr{}} ->
-              template_placeholder(output)
+        fn spec_arg, input_tuple ->
+          label = spec_arg.name || spec_arg.gpu_symbol || spec_arg.cpu_symbol || "anonymous"
 
-            _ ->
-              label = spec_arg.name || spec_arg.gpu_symbol || spec_arg.cpu_symbol || "anonymous"
-
+          res =
+            Nx.runtime_call(output, input_tuple, [], fn _args, _opts ->
               raise RuntimeError,
                     "DarkFlameMaster custom Mojo kernel #{inspect(label)} has no :fallback implementation for non-DarkFlameMaster execution"
+            end)
+
+          if match?(%Nx.Tensor{data: %Nx.Defn.Expr{}}, elem(input_tuple, 0)) do
+            Nx.Defn.Kernel.custom_grad(res, Tuple.to_list(input_tuple), fn _g ->
+              raise ArgumentError,
+                    "DarkFlameMaster custom Mojo kernel #{inspect(label)} is not differentiable without a :fallback implementation"
+            end)
+          else
+            res
           end
-        end)
+        end
       end
 
-    Nx.block(spec, inputs, output, block_fun)
+    Nx.block(spec, [List.to_tuple(inputs)], output, block_fun)
   end
 
   @doc false
@@ -291,50 +318,112 @@ defmodule DarkFlameMaster.CustomKernel do
   end
 
   defp extract_first_def_name!(source, key) do
-    case Regex.run(~r/^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\(\[]/m, source) do
+    stripped = strip_triple_quoted_strings(source)
+
+    case Regex.run(~r/^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\(\[]/m, stripped) do
       [_, name] ->
         name
 
       nil ->
         raise ArgumentError,
-              "could not detect Mojo function name in #{inspect(key)} source; pass :#{key}_symbol explicitly"
+              "could not detect Mojo `def` function name in #{inspect(key)} source; pass :#{key}_symbol explicitly"
     end
   end
 
+  # Scopes `raises` detection strictly to `def <sym>`'s own signature (handles multi-line
+  # parameter lists, docstrings, and `#` line comments without falsely matching helper functions).
   defp detect_raises?(source, sym) do
-    Regex.match?(~r/^\s*def\s+#{Regex.escape(sym)}\b[^\n]*\braises\b/m, source) or
-      Regex.match?(~r/\)\s*(?:->\s*[^\n:]+)?\s*raises\s*:/m, source)
+    stripped = strip_triple_quoted_strings(source)
+
+    case Regex.run(~r/^\s*def\s+#{Regex.escape(sym)}\b/m, stripped, return: :index) do
+      [{start, len}] ->
+        tail = binary_part(stripped, start + len, byte_size(stripped) - (start + len))
+        header_after_params = extract_def_trailer(tail)
+        Regex.match?(~r/\braises\b/, header_after_params)
+
+      nil ->
+        false
+    end
   end
 
-  defp template_placeholder(%Nx.Tensor{} = tmpl) do
-    Nx.Defn.Expr.constant(tmpl, 0, [])
+  defp strip_triple_quoted_strings(source) do
+    source
+    |> then(&Regex.replace(~r/\"\"\"[\s\S]*?\"\"\"/, &1, "\"\"\"\"\"\""))
+    |> then(&Regex.replace(~r/'''[\s\S]*?'''/, &1, "''''''"))
   end
 
-  defp template_placeholder(tuple) when is_tuple(tuple) do
-    tuple
-    |> Tuple.to_list()
-    |> Enum.map(&template_placeholder/1)
-    |> List.to_tuple()
+  defp extract_def_trailer(tail) do
+    # Walk from `def`/`fn <sym>` until the top-level `:` that ends the function header,
+    # capturing only text outside nested `(...)`, `[...]`, and `#...\n` comments.
+    scan_def_header(tail, 0, 0, [])
   end
 
-  defp template_placeholder(other) do
+  defp scan_def_header(<<>>, _paren, _bracket, acc),
+    do: acc |> Enum.reverse() |> IO.iodata_to_binary()
+
+  defp scan_def_header(<<?#, rest::binary>>, p, b, acc),
+    do: scan_def_header(skip_line_comment(rest), p, b, acc)
+
+  defp scan_def_header(<<?(, rest::binary>>, p, b, acc), do: scan_def_header(rest, p + 1, b, acc)
+
+  defp scan_def_header(<<?), rest::binary>>, p, b, acc) when p > 0,
+    do: scan_def_header(rest, p - 1, b, acc)
+
+  defp scan_def_header(<<?[, rest::binary>>, p, b, acc), do: scan_def_header(rest, p, b + 1, acc)
+
+  defp scan_def_header(<<?], rest::binary>>, p, b, acc) when b > 0,
+    do: scan_def_header(rest, p, b - 1, acc)
+
+  defp scan_def_header(<<?:, _rest::binary>>, 0, 0, acc),
+    do: acc |> Enum.reverse() |> IO.iodata_to_binary()
+
+  defp scan_def_header(<<ch, rest::binary>>, 0, 0, acc),
+    do: scan_def_header(rest, 0, 0, [ch | acc])
+
+  defp scan_def_header(<<_ch, rest::binary>>, p, b, acc), do: scan_def_header(rest, p, b, acc)
+
+  defp skip_line_comment(<<>>), do: <<>>
+  defp skip_line_comment(<<?\n, rest::binary>>), do: rest
+  defp skip_line_comment(<<_ch, rest::binary>>), do: skip_line_comment(rest)
+
+  defp validate_output_template!(%Nx.Tensor{}), do: :ok
+
+  defp validate_output_template!(tuple) when is_tuple(tuple) and tuple_size(tuple) > 0 do
+    tuple |> Tuple.to_list() |> Enum.each(&validate_output_template!/1)
+  end
+
+  defp validate_output_template!(other) do
     raise ArgumentError,
-          "mojo_kernel/2 :output must be an Nx.template or tuple of Nx.templates, got: #{inspect(other)}"
+          "mojo_kernel/2 :output must be an Nx.template or non-empty tuple of Nx.templates, got: #{inspect(other)}"
   end
 
-  # Generate exact-arity wrapper closures expected by Nx.block/4 (arity = length(inputs) + 1)
-  defp wrap_block_fun(1, f), do: fn s, a -> f.(s, [a]) end
-  defp wrap_block_fun(2, f), do: fn s, a, b -> f.(s, [a, b]) end
-  defp wrap_block_fun(3, f), do: fn s, a, b, c -> f.(s, [a, b, c]) end
-  defp wrap_block_fun(4, f), do: fn s, a, b, c, d -> f.(s, [a, b, c, d]) end
-  defp wrap_block_fun(5, f), do: fn s, a, b, c, d, e -> f.(s, [a, b, c, d, e]) end
-  defp wrap_block_fun(6, f), do: fn s, a, b, c, d, e, g -> f.(s, [a, b, c, d, e, g]) end
-  defp wrap_block_fun(7, f), do: fn s, a, b, c, d, e, g, h -> f.(s, [a, b, c, d, e, g, h]) end
+  defp validate_launch_dim!({:ceil_div, _, _} = elem, key) do
+    validate_dim_elem!(elem, key)
+  end
 
-  defp wrap_block_fun(8, f),
-    do: fn s, a, b, c, d, e, g, h, i -> f.(s, [a, b, c, d, e, g, h, i]) end
+  defp validate_launch_dim!({x, y, z}, key) do
+    validate_dim_elem!(x, key)
+    validate_dim_elem!(y, key)
+    validate_dim_elem!(z, key)
+  end
 
-  defp wrap_block_fun(n, _f) do
-    raise ArgumentError, "mojo_kernel/2 currently supports up to 8 input tensors, got #{n}"
+  defp validate_launch_dim!({x, y}, key) do
+    validate_dim_elem!(x, key)
+    validate_dim_elem!(y, key)
+  end
+
+  defp validate_launch_dim!(elem, key) do
+    validate_dim_elem!(elem, key)
+  end
+
+  defp validate_dim_elem!(n, _key) when is_integer(n) and n > 0, do: :ok
+
+  defp validate_dim_elem!({:ceil_div, count, block}, _key)
+       when is_integer(count) and count >= 0 and is_integer(block) and block > 0,
+       do: :ok
+
+  defp validate_dim_elem!(other, key) do
+    raise ArgumentError,
+          "mojo_kernel/2 #{inspect(key)} element must be a positive integer or {:ceil_div, non_neg_int, pos_int}, got: #{inspect(other)}"
   end
 end

@@ -68,10 +68,11 @@ defmodule DarkFlameMaster.Quantization do
   @spec new(Nx.Tensor.t(), Nx.Tensor.t(), Nx.Tensor.t() | nil, keyword()) :: QuantizedWeight.t()
   def new(%Nx.Tensor{} = packed, %Nx.Tensor{} = scales, biases \\ nil, opts \\ [])
       when is_list(opts) do
-    bits = Keyword.get(opts, :bits, 4)
-    group_size = Keyword.get(opts, :group_size, 64)
     default_mode = if is_nil(biases), do: :symmetric, else: :affine
-    mode = Keyword.get(opts, :mode, default_mode)
+    opts = Keyword.validate!(opts, bits: 4, group_size: 64, mode: default_mode)
+    bits = Keyword.fetch!(opts, :bits)
+    group_size = Keyword.fetch!(opts, :group_size)
+    mode = Keyword.fetch!(opts, :mode)
 
     validate_config!(bits, group_size, mode)
 
@@ -157,9 +158,10 @@ defmodule DarkFlameMaster.Quantization do
 
   @doc false
   def do_quantize(%Nx.Tensor{} = weight, opts) when is_list(opts) do
-    bits = Keyword.get(opts, :bits, 4)
-    group_size = Keyword.get(opts, :group_size, 64)
-    mode = Keyword.get(opts, :mode, :affine)
+    opts = Keyword.validate!(opts, bits: 4, group_size: 64, mode: :affine)
+    bits = Keyword.fetch!(opts, :bits)
+    group_size = Keyword.fetch!(opts, :group_size)
+    mode = Keyword.fetch!(opts, :mode)
     validate_config!(bits, group_size, mode)
     validate_weight_tensor!(weight, group_size)
 
@@ -356,14 +358,19 @@ defmodule DarkFlameMaster.Quantization do
   ## Eager Execution Helpers
 
   defp quantize_eager(weight, bits, group_size, mode) do
+    q_opts = [bits: bits, group_size: group_size, mode: mode]
+
     case weight.data do
       %Backend{device: dev, device_id: dev_id} ->
-        run_eager_quantize_dfm(weight, bits, group_size, mode, target: dev, device_id: dev_id)
+        Dynamic.jit_apply(&__MODULE__.__eager_quantize__/2, [weight, q_opts],
+          device: dev,
+          device_id: dev_id || 0
+        )
 
       %Nx.BinaryBackend{} ->
         if Nx.size(weight) >= 65_536 and match?({:ok, _}, Toolchain.find_mojo()) do
-          run_eager_quantize_dfm(weight, bits, group_size, mode,
-            target: :cpu,
+          Dynamic.jit_apply(&__MODULE__.__eager_quantize__/2, [weight, q_opts],
+            device: :cpu,
             output_backend: Nx.BinaryBackend
           )
         else
@@ -378,13 +385,19 @@ defmodule DarkFlameMaster.Quantization do
   defp dequantize_eager(%QuantizedWeight{} = qw) do
     case qw.packed.data do
       %Backend{device: dev, device_id: dev_id} ->
-        run_eager_dequantize_dfm(qw, target: dev, device_id: dev_id)
+        Dynamic.jit_apply(&__MODULE__.__eager_dequantize__/1, [qw],
+          device: dev,
+          device_id: dev_id || 0
+        )
 
       %Nx.BinaryBackend{} ->
         total = Tuple.product(qw.shape)
 
         if total >= 65_536 and match?({:ok, _}, Toolchain.find_mojo()) do
-          run_eager_dequantize_dfm(qw, target: :cpu, output_backend: Nx.BinaryBackend)
+          Dynamic.jit_apply(&__MODULE__.__eager_dequantize__/1, [qw],
+            device: :cpu,
+            output_backend: Nx.BinaryBackend
+          )
         else
           dequantize_fallback(
             qw.packed,
@@ -413,16 +426,36 @@ defmodule DarkFlameMaster.Quantization do
   end
 
   defp matmul_eager(x, %QuantizedWeight{} = qw, n, k) do
+    operands = [x, qw.packed, qw.scales] ++ if(is_nil(qw.biases), do: [], else: [qw.biases])
+
+    gpu_ids =
+      operands
+      |> Enum.flat_map(fn
+        %Nx.Tensor{data: %Backend{device: :gpu, device_id: did}} -> [did || 0]
+        _ -> []
+      end)
+      |> Enum.uniq()
+
     dfm_target =
-      case {x.data, qw.packed.data} do
-        {%Backend{device: dev, device_id: did}, _} -> {:dfm, dev, did}
-        {_, %Backend{device: dev, device_id: did}} -> {:dfm, dev, did}
-        _ -> :fallback
+      case gpu_ids do
+        [did] ->
+          {:dfm, :gpu, did}
+
+        [d1, d2 | _] ->
+          raise ArgumentError,
+                "cannot combine DarkFlameMaster.Backend GPU tensors on different devices: device #{d1} and device #{d2}"
+
+        [] ->
+          if Enum.any?(operands, &match?(%Nx.Tensor{data: %Backend{device: :cpu}}, &1)) do
+            {:dfm, :cpu, 0}
+          else
+            :fallback
+          end
       end
 
     case dfm_target do
       {:dfm, dev, did} ->
-        Dynamic.jit_apply(&__MODULE__.__eager_matmul__/2, [x, qw], target: dev, device_id: did)
+        Dynamic.jit_apply(&__MODULE__.__eager_matmul__/2, [x, qw], device: dev, device_id: did)
 
       :fallback ->
         spec = %MatMul{
@@ -440,14 +473,14 @@ defmodule DarkFlameMaster.Quantization do
     end
   end
 
-  # Static named entrypoints so DarkFlameMaster.Dynamic.jit ETS cache keys stay stable
-  defp run_eager_quantize_dfm(weight, bits, group_size, mode, opts) do
-    fun = eager_quantize_fun(bits, group_size, mode)
-    Dynamic.jit_apply(fun, [weight], opts)
-  end
-
-  defp run_eager_dequantize_dfm(qw, opts) do
-    Dynamic.jit_apply(&__MODULE__.__eager_dequantize__/1, [qw], opts)
+  @doc false
+  def __eager_quantize__(w, opts) do
+    quantize_traced(
+      w,
+      Keyword.fetch!(opts, :bits),
+      Keyword.fetch!(opts, :group_size),
+      Keyword.fetch!(opts, :mode)
+    )
   end
 
   @doc false
@@ -458,25 +491,6 @@ defmodule DarkFlameMaster.Quantization do
     {n, k} = qw.shape
     matmul_traced(x, qw, n, k)
   end
-
-  for b <- @valid_bits, g <- @valid_group_sizes, m <- @valid_modes do
-    fname = :"__eager_q_#{b}_#{g}_#{m}__"
-    @doc false
-    def unquote(fname)(w), do: quantize_traced(w, unquote(b), unquote(g), unquote(m))
-  end
-
-  defp eager_quantize_fun(4, 32, :affine), do: &__MODULE__.__eager_q_4_32_affine__/1
-  defp eager_quantize_fun(4, 64, :affine), do: &__MODULE__.__eager_q_4_64_affine__/1
-  defp eager_quantize_fun(4, 128, :affine), do: &__MODULE__.__eager_q_4_128_affine__/1
-  defp eager_quantize_fun(8, 32, :affine), do: &__MODULE__.__eager_q_8_32_affine__/1
-  defp eager_quantize_fun(8, 64, :affine), do: &__MODULE__.__eager_q_8_64_affine__/1
-  defp eager_quantize_fun(8, 128, :affine), do: &__MODULE__.__eager_q_8_128_affine__/1
-  defp eager_quantize_fun(4, 32, :symmetric), do: &__MODULE__.__eager_q_4_32_symmetric__/1
-  defp eager_quantize_fun(4, 64, :symmetric), do: &__MODULE__.__eager_q_4_64_symmetric__/1
-  defp eager_quantize_fun(4, 128, :symmetric), do: &__MODULE__.__eager_q_4_128_symmetric__/1
-  defp eager_quantize_fun(8, 32, :symmetric), do: &__MODULE__.__eager_q_8_32_symmetric__/1
-  defp eager_quantize_fun(8, 64, :symmetric), do: &__MODULE__.__eager_q_8_64_symmetric__/1
-  defp eager_quantize_fun(8, 128, :symmetric), do: &__MODULE__.__eager_q_8_128_symmetric__/1
 
   ## Portable Pure-Nx Fallbacks (Exact Mathematical Reference)
 
@@ -670,8 +684,62 @@ defmodule DarkFlameMaster.Quantization do
   defp validate_quantized_weight!(%QuantizedWeight{} = qw) do
     validate_config!(qw.bits, qw.group_size, qw.mode)
 
-    if qw.mode == :affine and is_nil(qw.biases) do
-      raise ArgumentError, "affine QuantizedWeight is missing biases tensor"
+    unless is_struct(qw.packed, Nx.Tensor) and qw.packed.type == {:u, 32} do
+      raise ArgumentError, "QuantizedWeight :packed must be a {:u, 32} tensor"
+    end
+
+    unless is_struct(qw.scales, Nx.Tensor) and qw.scales.type in @valid_float_types do
+      raise ArgumentError, "QuantizedWeight :scales must be an :f16, :bf16, or :f32 tensor"
+    end
+
+    unless is_tuple(qw.shape) and tuple_size(qw.shape) >= 2 do
+      raise ArgumentError,
+            "QuantizedWeight :shape must be a tuple of rank >= 2, got #{inspect(qw.shape)}"
+    end
+
+    dims = Tuple.to_list(qw.shape)
+    leading = Enum.drop(dims, -1)
+    k = List.last(dims)
+    pack_factor = div(32, qw.bits)
+
+    if rem(k, qw.group_size) != 0 do
+      raise ArgumentError,
+            "QuantizedWeight last axis (#{k}) must be divisible by group_size (#{qw.group_size})"
+    end
+
+    expected_packed_shape = List.to_tuple(leading ++ [div(k, pack_factor)])
+    expected_group_shape = List.to_tuple(leading ++ [div(k, qw.group_size)])
+
+    if qw.packed.shape != expected_packed_shape do
+      raise ArgumentError,
+            "QuantizedWeight :packed shape #{inspect(qw.packed.shape)} does not match expected #{inspect(expected_packed_shape)}"
+    end
+
+    if qw.scales.shape != expected_group_shape do
+      raise ArgumentError,
+            "QuantizedWeight :scales shape #{inspect(qw.scales.shape)} does not match expected #{inspect(expected_group_shape)}"
+    end
+
+    if qw.type != qw.scales.type do
+      raise ArgumentError,
+            "QuantizedWeight :type #{inspect(qw.type)} does not match :scales type #{inspect(qw.scales.type)}"
+    end
+
+    case {qw.mode, qw.biases} do
+      {:affine, %Nx.Tensor{} = b} ->
+        if b.shape != expected_group_shape or b.type != qw.scales.type do
+          raise ArgumentError,
+                "affine QuantizedWeight :biases must match :scales shape #{inspect(expected_group_shape)} and type #{inspect(qw.scales.type)}"
+        end
+
+      {:affine, _} ->
+        raise ArgumentError, "affine QuantizedWeight is missing biases tensor"
+
+      {:symmetric, nil} ->
+        :ok
+
+      {:symmetric, _} ->
+        raise ArgumentError, "symmetric QuantizedWeight must not carry biases"
     end
   end
 end

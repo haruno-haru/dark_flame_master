@@ -6,8 +6,12 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
   alias DarkFlameMaster.{Backend, GPU}
   alias DarkFlameMaster.GPU.OutOfMemoryError
 
+  @gpu_backend {Backend, device: :gpu}
+
   defmodule StrictMailboxServer do
     use GenServer
+
+    @gpu_backend {DarkFlameMaster.Backend, device: :gpu}
 
     def start_link(fun), do: GenServer.start_link(__MODULE__, fun)
 
@@ -19,7 +23,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       last =
         Enum.reduce(1..iters, nil, fn i, _acc ->
           bin = :binary.copy(<<i * 1.0::float-32-native>>, 1024 * 512)
-          t = Nx.from_binary(bin, :f32, backend: Backend) |> Nx.reshape({1024, 512})
+          t = Nx.from_binary(bin, :f32, backend: @gpu_backend) |> Nx.reshape({1024, 512})
           state.fun.(t)
         end)
 
@@ -59,13 +63,13 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
 
   setup context do
     if context[:gpu] do
-      orig = GPU.memory_info()
+      {:ok, orig} = GPU.memory_info()
 
       on_exit(fn ->
-        GPU.set_memory_limit(orig.memory_limit)
-        GPU.set_cache_limit(orig.cache_limit)
+        :ok = GPU.set_memory_limit(orig.memory_limit)
+        :ok = GPU.set_cache_limit(orig.cache_limit)
         :erlang.garbage_collect(self())
-        GPU.clear_cache()
+        :ok = GPU.free_pooled_memory()
       end)
     end
 
@@ -76,8 +80,8 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
     @describetag :gpu
     test "uses a pure NIF resource backend without fake binary bloat and supports hashing, inspection, and serialization" do
       # 4 MiB tensors
-      t1 = Nx.iota({1024, 1024}, type: :f32, backend: Backend)
-      t2 = Nx.iota({1024, 1024}, type: :f32, backend: Backend)
+      t1 = Nx.iota({1024, 1024}, type: :f32, backend: @gpu_backend)
+      t2 = Nx.iota({1024, 1024}, type: :f32, backend: @gpu_backend)
 
       assert %Backend{ref: ref1, device: :gpu} = t1.data
       assert is_reference(ref1)
@@ -102,7 +106,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       GPU.set_memory_limit(limit)
       GPU.set_cache_limit(16 * 1024 * 1024)
       :erlang.garbage_collect(self())
-      GPU.clear_cache()
+      GPU.free_pooled_memory()
       GPU.reset_peak_memory()
 
       # Consumer NEVER invokes a GPU NIF; only holds the latest received tensor.
@@ -126,7 +130,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       bin_8m = :binary.copy(<<0, 0, 128, 63>>, 2 * 1024 * 1024)
 
       for _ <- 1..40 do
-        t = Nx.from_binary(bin_8m, :f32, backend: Backend)
+        t = Nx.from_binary(bin_8m, :f32, backend: @gpu_backend)
         send(consumer, {:tensor, t, self()})
         assert_receive :ack, 5_000
       end
@@ -134,31 +138,32 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       send(consumer, {:stop, self()})
       assert_receive :stopped, 5_000
 
-      info = GPU.memory_info()
+      {:ok, info} = GPU.memory_info()
       assert info.live_bytes <= limit
     end
 
     test "reclaims dead activations reliably even when a process holds 64 live resident weight tensors" do
       limit = 96 * 1024 * 1024
-      GPU.set_memory_limit(limit)
-      GPU.set_cache_limit(8 * 1024 * 1024)
+      :ok = GPU.set_memory_limit(limit)
+      :ok = GPU.set_cache_limit(8 * 1024 * 1024)
       :erlang.garbage_collect(self())
-      GPU.clear_cache()
+      :ok = GPU.free_pooled_memory()
 
       # Resident model weights: 64 x 512 KiB = 32 MiB permanently live in process state
       bin_512k = :binary.copy(<<0, 0, 128, 63>>, 128 * 1024)
-      weights = for _ <- 1..64, do: Nx.from_binary(bin_512k, :f32, backend: Backend)
+      weights = for _ <- 1..64, do: Nx.from_binary(bin_512k, :f32, backend: @gpu_backend)
 
       # Stream 30 x 4 MiB = 120 MiB of ephemeral activations without explicit deallocate
       bin_4m = :binary.copy(<<0, 0, 0, 64>>, 1024 * 1024)
 
       last =
         Enum.reduce(1..30, nil, fn _i, _acc ->
-          Nx.from_binary(bin_4m, :f32, backend: Backend)
+          Nx.from_binary(bin_4m, :f32, backend: @gpu_backend)
         end)
 
       assert byte_size(Nx.to_binary(last)) == 4 * 1024 * 1024
-      assert GPU.memory_info().live_bytes <= limit
+      {:ok, info} = GPU.memory_info()
+      assert info.live_bytes <= limit
 
       Enum.each(weights, &Nx.backend_deallocate/1)
       Nx.backend_deallocate(last)
@@ -171,8 +176,8 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       n = 256 * 1024
       src_bin = for i <- 0..(n - 1), into: <<>>, do: <<i * 1.0::float-32-native>>
 
-      t1 = Nx.from_binary(src_bin, :f32, backend: Backend)
-      t2 = Nx.from_binary(src_bin, :f32, backend: Backend)
+      t1 = Nx.from_binary(src_bin, :f32, backend: @gpu_backend)
+      t2 = Nx.from_binary(src_bin, :f32, backend: @gpu_backend)
 
       extracted_bin = Nx.to_binary(t1)
       transferred = Nx.backend_transfer(t2, Nx.BinaryBackend)
@@ -189,11 +194,11 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       poison_bin = :binary.copy(<<0, 0, 122, 196>>, n)
 
       for _ <- 1..12 do
-        tmp = Nx.from_binary(poison_bin, :f32, backend: Backend)
+        tmp = Nx.from_binary(poison_bin, :f32, backend: @gpu_backend)
         assert :ok == Nx.backend_deallocate(tmp)
       end
 
-      GPU.clear_cache()
+      :ok = GPU.free_pooled_memory()
 
       assert extracted_bin == src_bin
       assert Nx.to_binary(transferred) == src_bin
@@ -208,16 +213,16 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
           &BenchOps.chain_matmul/2,
           [Nx.template({512, 512}, :f32), Nx.template({512, 512}, :f32)],
           compiler: DarkFlameMaster,
-          target: :gpu,
+          device: :gpu,
           sync: false
         )
 
       w_host = Nx.broadcast(Nx.tensor(0.01, type: :f32), {512, 512})
-      w_gpu = Nx.backend_copy(w_host, Backend)
+      w_gpu = Nx.backend_copy(w_host, @gpu_backend)
 
       # Reference output computed synchronously once
       a_ref = Nx.broadcast(Nx.tensor(0.5, type: :f32), {512, 512})
-      ref_out = compiled.(Nx.backend_copy(a_ref, Backend), w_gpu)
+      ref_out = compiled.(Nx.backend_copy(a_ref, @gpu_backend), w_gpu)
       expected_val = ref_out |> Nx.slice([0, 0], [1, 1]) |> Nx.squeeze() |> Nx.to_number()
       Nx.backend_deallocate(ref_out)
 
@@ -225,13 +230,13 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       zero_bin = :binary.copy(<<0, 0, 0, 0>>, 512 * 512)
 
       for _ <- 1..15 do
-        a_gpu = Nx.from_binary(a_bin, :f32, backend: Backend) |> Nx.reshape({512, 512})
+        a_gpu = Nx.from_binary(a_bin, :f32, backend: @gpu_backend) |> Nx.reshape({512, 512})
         out_gpu = compiled.(a_gpu, w_gpu)
 
         # Immediately deallocate input `a_gpu` and allocate/overwrite a same-size buffer
         # while the async GPU matmul chain may still be executing!
         assert :ok == Nx.backend_deallocate(a_gpu)
-        overwrite = Nx.from_binary(zero_bin, :f32, backend: Backend)
+        overwrite = Nx.from_binary(zero_bin, :f32, backend: @gpu_backend)
 
         actual_val = out_gpu |> Nx.slice([0, 0], [1, 1]) |> Nx.squeeze() |> Nx.to_number()
         assert_in_delta actual_val, expected_val, 1.0e-3
@@ -255,7 +260,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
           &BenchOps.add_one/1,
           [Nx.template({1024, 512}, :f32)],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
 
       {:ok, pid} = StrictMailboxServer.start_link(compiled)
@@ -265,17 +270,17 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
     end
 
     test "fails fast with OutOfMemoryError and zero leaked VRAM when genuinely over limit" do
-      GPU.set_memory_limit(32 * 1024 * 1024)
-      GPU.set_cache_limit(4 * 1024 * 1024)
+      :ok = GPU.set_memory_limit(32 * 1024 * 1024)
+      :ok = GPU.set_cache_limit(4 * 1024 * 1024)
       :erlang.garbage_collect(self())
-      GPU.clear_cache()
+      :ok = GPU.free_pooled_memory()
 
-      before = GPU.memory_info()
+      {:ok, before} = GPU.memory_info()
       huge_bin = :binary.copy(<<0>>, 40 * 1024 * 1024)
 
       err =
         assert_raise OutOfMemoryError, fn ->
-          Nx.from_binary(huge_bin, :u8, backend: Backend)
+          Nx.from_binary(huge_bin, :u8, backend: @gpu_backend)
         end
 
       assert err.requested_bytes >= 40 * 1024 * 1024
@@ -283,36 +288,37 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
 
       # Hold 24 MiB live, then request another 16 MiB (exceeds 32 MiB limit)
       live_bin = :binary.copy(<<1>>, 24 * 1024 * 1024)
-      live_t = Nx.from_binary(live_bin, :u8, backend: Backend)
-      after_live = GPU.memory_info()
+      live_t = Nx.from_binary(live_bin, :u8, backend: @gpu_backend)
+      {:ok, after_live} = GPU.memory_info()
 
       assert_raise OutOfMemoryError, fn ->
-        Nx.from_binary(:binary.copy(<<2>>, 16 * 1024 * 1024), :u8, backend: Backend)
+        Nx.from_binary(:binary.copy(<<2>>, 16 * 1024 * 1024), :u8, backend: @gpu_backend)
       end
 
-      after_oom = GPU.memory_info()
+      {:ok, after_oom} = GPU.memory_info()
       assert after_oom.live_bytes == after_live.live_bytes
 
       assert :ok == Nx.backend_deallocate(live_t)
-      GPU.clear_cache()
-      assert GPU.memory_info().live_bytes <= before.live_bytes
+      :ok = GPU.free_pooled_memory()
+      {:ok, after_free} = GPU.memory_info()
+      assert after_free.live_bytes <= before.live_bytes
     end
   end
 
   describe "safe scope helpers, mixed host+GPU inputs, and concurrent stress" do
     @describetag :gpu
-    test "GPU.with_reclaim/1 and GPU.isolated/1 preserve arbitrary returns and reclaim intermediates" do
+    test "GPU.isolated/1 preserves arbitrary returns and reclaims intermediates deterministically" do
       :erlang.garbage_collect(self())
-      GPU.clear_cache()
-      base = GPU.memory_info().live_bytes
+      :ok = GPU.free_pooled_memory()
+      {:ok, %{live_bytes: base}} = GPU.memory_info()
 
-      # Return a plain List + tuple + extracted binary (non-Nx.Container types!)
+      # Isolated ephemeral process: return plain List + tuple + extracted binary (non-Nx.Container!)
       {[t1, t2], bin} =
-        GPU.with_reclaim(fn ->
-          _dead1 = Nx.iota({1024, 512}, type: :f32, backend: Backend)
-          _dead2 = Nx.iota({1024, 512}, type: :f32, backend: Backend)
-          keep1 = Nx.tensor([1.0, 2.0, 3.0, 4.0], type: :f32, backend: Backend)
-          keep2 = Nx.tensor([5.0, 6.0, 7.0, 8.0], type: :f32, backend: Backend)
+        GPU.isolated(fn ->
+          _dead1 = Nx.iota({1024, 512}, type: :f32, backend: @gpu_backend)
+          _dead2 = Nx.iota({1024, 512}, type: :f32, backend: @gpu_backend)
+          keep1 = Nx.tensor([1.0, 2.0, 3.0, 4.0], type: :f32, backend: @gpu_backend)
+          keep2 = Nx.tensor([5.0, 6.0, 7.0, 8.0], type: :f32, backend: @gpu_backend)
           {[keep1, keep2], Nx.to_binary(keep1)}
         end)
 
@@ -323,34 +329,27 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
                <<1.0::float-32-native, 2.0::float-32-native, 3.0::float-32-native,
                  4.0::float-32-native>>
 
-      GPU.clear_cache()
+      :ok = GPU.free_pooled_memory()
       # The two 2 MiB dead intermediates were already reclaimed; only keep1/keep2 remain.
-      assert GPU.memory_info().live_bytes - base < 256 * 1024
+      {:ok, mid_info} = GPU.memory_info()
+      assert mid_info.live_bytes - base < 256 * 1024
 
       assert :ok == Nx.backend_deallocate(t1)
       assert :ok == Nx.backend_deallocate(t2)
 
-      # Isolated ephemeral process: normal return and exception cleanup
-      out =
-        GPU.isolated(fn ->
-          _tmp = Nx.iota({1024, 512}, type: :f32, backend: Backend)
-          Nx.tensor([9.0, 10.0], type: :f32, backend: Backend)
-        end)
-
-      assert Nx.to_flat_list(out) == [9.0, 10.0]
-      assert :ok == Nx.backend_deallocate(out)
-
+      # Exception cleanup
       assert_raise RuntimeError, "boom", fn ->
         GPU.isolated(fn ->
-          _tmp = Nx.iota({1024, 512}, type: :f32, backend: Backend)
+          _tmp = Nx.iota({1024, 512}, type: :f32, backend: @gpu_backend)
           raise "boom"
         end)
       end
 
       # Collect unreachable zero-copy to_binary/to_flat_list pin binaries on this process heap.
       :erlang.garbage_collect(self())
-      GPU.clear_cache()
-      assert GPU.memory_info().live_bytes == base
+      :ok = GPU.free_pooled_memory()
+      {:ok, end_info} = GPU.memory_info()
+      assert end_info.live_bytes == base
     end
 
     test "mixed host BinaryBackend batch + GPU weights leaks zero throwaway GPU buffers" do
@@ -359,39 +358,40 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
           &BenchOps.chain_matmul/2,
           [Nx.template({128, 128}, :f32), Nx.template({128, 128}, :f32)],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
 
       w_gpu =
         Nx.broadcast(Nx.tensor(0.01, type: :f32), {128, 128})
-        |> Nx.backend_copy(Backend)
+        |> Nx.backend_copy(@gpu_backend)
 
       x_host = Nx.broadcast(Nx.tensor(0.5, type: :f32), {128, 128})
 
       :erlang.garbage_collect(self())
-      GPU.clear_cache()
-      live_before = GPU.memory_info().live_bytes
+      :ok = GPU.free_pooled_memory()
+      {:ok, %{live_bytes: live_before}} = GPU.memory_info()
 
       for _ <- 1..30 do
         out = compiled.(x_host, w_gpu)
         assert :ok == Nx.backend_deallocate(out)
       end
 
-      GPU.clear_cache()
-      assert GPU.memory_info().live_bytes == live_before
+      :ok = GPU.free_pooled_memory()
+      {:ok, %{live_bytes: live_after}} = GPU.memory_info()
+      assert live_after == live_before
       assert :ok == Nx.backend_deallocate(w_gpu)
     end
 
     test "12 concurrent BEAM tasks hammering GPU under tight memory limit never deadlock or crash" do
-      GPU.set_memory_limit(128 * 1024 * 1024)
-      GPU.set_cache_limit(16 * 1024 * 1024)
+      :ok = GPU.set_memory_limit(128 * 1024 * 1024)
+      :ok = GPU.set_cache_limit(16 * 1024 * 1024)
 
       compiled =
         Nx.Defn.compile(
           &BenchOps.add_one/1,
           [Nx.template({1024, 512}, :f32)],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
 
       results =
@@ -400,7 +400,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
           fn tid ->
             Enum.reduce(1..20, 0.0, fn i, _acc ->
               bin = :binary.copy(<<(tid + i) * 1.0::float-32-native>>, 1024 * 512)
-              t = Nx.from_binary(bin, :f32, backend: Backend) |> Nx.reshape({1024, 512})
+              t = Nx.from_binary(bin, :f32, backend: @gpu_backend) |> Nx.reshape({1024, 512})
               y = compiled.(t)
               y |> Nx.slice([0, 0], [1, 1]) |> Nx.squeeze() |> Nx.to_number()
             end)
@@ -423,7 +423,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       out64 =
         Nx.Defn.jit_apply(&BenchOps.linear_f64/2, [a64, b64],
           compiler: DarkFlameMaster,
-          target: :cpu
+          device: :cpu
         )
 
       ref64 = Nx.dot(a64, b64)
@@ -435,7 +435,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       out_m1 =
         Nx.Defn.jit_apply(&BenchOps.linear_f64/2, [a_m1, b_m1],
           compiler: DarkFlameMaster,
-          target: :cpu
+          device: :cpu
         )
 
       assert Nx.all_close(out_m1, Nx.dot(a_m1, b_m1), atol: 1.0e-4) |> Nx.to_number() == 1
@@ -446,7 +446,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       out_n1 =
         Nx.Defn.jit_apply(&BenchOps.linear_f64/2, [a_n1, b_n1],
           compiler: DarkFlameMaster,
-          target: :cpu
+          device: :cpu
         )
 
       assert Nx.all_close(out_n1, Nx.dot(a_n1, b_n1), atol: 1.0e-4) |> Nx.to_number() == 1
@@ -456,7 +456,7 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       x = Nx.tensor([[-5.0, -2.0, -9.0], [5.0, 2.0, 9.0]], type: :f32)
 
       {rmax, rmin} =
-        Nx.Defn.jit_apply(&BenchOps.neg_reduce/1, [x], compiler: DarkFlameMaster, target: :cpu)
+        Nx.Defn.jit_apply(&BenchOps.neg_reduce/1, [x], compiler: DarkFlameMaster, device: :cpu)
 
       assert Nx.to_flat_list(rmax) == [-2.0, 9.0]
       assert Nx.to_flat_list(rmin) == [-9.0, 2.0]

@@ -1,8 +1,8 @@
 # DarkFlameMaster
 
-An AOT Mojo 1.2 compiler and `Nx.Defn.Compiler` for Elixir.
+An AOT Mojo compiler and `Nx.Defn.Compiler` for Elixir.
 
-`DarkFlameMaster` lowers `Nx.defn` expression DAGs into fused Mojo 1.2 kernels, compiles them AOT into content-addressed native shared libraries (`.dylib` / `.so`), and executes them zero-copy through a minimal C NIF across multi-core CPU SIMD and GPU accelerators (Apple Silicon Metal, NVIDIA CUDA, AMD ROCm).
+`DarkFlameMaster` lowers `Nx.defn` expression DAGs into fused Mojo kernels, compiles them AOT into content-addressed native shared libraries (`.dylib` / `.so`), and executes them zero-copy through a minimal C NIF across multi-core CPU SIMD and GPU accelerators (Apple Silicon Metal, NVIDIA CUDA, AMD ROCm).
 
 ## How It Works
 
@@ -10,9 +10,9 @@ An AOT Mojo 1.2 compiler and `Nx.Defn.Compiler` for Elixir.
 Nx.defn -> SSA IR + Fusion -> Mojo Source -> AOT Shared Lib -> C NIF
 ```
 
-- **Graph Fusion & Dynamic Dimensions**: Lowers `Nx.defn` graphs into SSA IR, elides view copies, fuses multi-output elementwise chains, MatMul epilogues, `RMSNorm`, masked `Softmax`, 3D/4D/5D GQA `FlashAttention` + Split-K `FlashDecoding`, and W4A16/W8A16 quantized MatMul, with symbolic dynamic dimensions via `DarkFlameMaster.compile/3` and `DarkFlameMaster.jit/2`.
+- **Graph Fusion & Dynamic Dimensions**: Lowers `Nx.defn` graphs into SSA IR, elides view copies, fuses multi-output elementwise chains, MatMul epilogues, `RMSNorm`, masked `Softmax`, 3D/4D/5D GQA `FlashAttention` + Split-K `FlashDecoding`, and W4A16/W8A16 quantized MatMul, with symbolic dynamic dimensions via `DarkFlameMaster.dyn/3`, `DarkFlameMaster.compile/3`, and `DarkFlameMaster.jit/2`.
 - **Native Mojo Codegen & Inline Custom Kernels**: Generates multi-core CPU SIMD and multi-GPU (`device_id`, Apple Silicon Metal, NVIDIA CUDA, AMD ROCm) Mojo code across `f32`/`f16`/`bf16`/integers, FP8 (`:f8_e4m3fn`, `:f8`), complex (`:c64`, `:c128`), GPU Conv/Transpose, native FFT, and single-kernel `eigh`/`svd`, plus inline `~MOJO` kernels inside `Nx.defn` via `mojo_kernel/2` with Elixir `file:line` compiler error mapping.
-- **AOT Cache & Always-Portable Runtime**: Builds self-contained, relative-rpath shared libraries (`@loader_path` / `$ORIGIN` plus bundled Mojo runtime libraries) via `mojo build --emit shared-lib`, supports precompilation into `priv/dfm_kernels` via `mix dfm.compile`, and runs through a minimal C NIF with device-resident `DarkFlameMaster.Backend` tensors.
+- **AOT Cache & Always-Portable Runtime**: Builds self-contained, relative-rpath shared libraries (`@loader_path` / `$ORIGIN` plus bundled Mojo runtime libraries) via `mojo build --emit shared-lib`, supports precompilation into `priv/dfm_kernels` via `mix dfm.compile`, and runs through a minimal C NIF with dual-device `DarkFlameMaster.Backend` tensors (`device: :cpu` default, or `device: :gpu`).
 
 ## Usage
 
@@ -30,12 +30,31 @@ end
 
 x = Nx.linspace(-3.0, 3.0, n: 1_000_000, type: :f32)
 
-# Multi-core CPU SIMD
-y_cpu = Nx.Defn.jit_apply(&MyKernels.gelu/1, [x], compiler: DarkFlameMaster, target: :cpu)
+# Multi-core CPU SIMD (default)
+y_cpu = Nx.Defn.jit_apply(&MyKernels.gelu/1, [x], compiler: DarkFlameMaster)
 
 # GPU (Apple Silicon Metal / NVIDIA CUDA / AMD ROCm; pass device_id: 1 for multi-GPU)
-y_gpu = Nx.Defn.jit_apply(&MyKernels.gelu/1, [x], compiler: DarkFlameMaster, target: :gpu)
+y_gpu = Nx.Defn.jit_apply(&MyKernels.gelu/1, [x], compiler: DarkFlameMaster, device: :gpu)
 ```
+
+### Dynamic Dimensions (`compile/3`, `jit/2`) and `DarkFlameMaster.Backend`
+
+Compile once with symbolic runtime dimensions (`DarkFlameMaster.dyn/3`) or cache automatically by static shape with `DarkFlameMaster.jit/2`, and keep tensors resident on CPU or GPU with `DarkFlameMaster.Backend`:
+
+```elixir
+# Compile once for arbitrary runtime sequence lengths (S >= 1)
+x_tmpl = DarkFlameMaster.dyn({:seq, 2048}, :f32)
+compiled = DarkFlameMaster.compile(&MyKernels.gelu/1, [x_tmpl], device: :gpu)
+
+# Or wrap with automatic shape-keyed ETS caching
+jitted = DarkFlameMaster.jit(&MyKernels.gelu/1, device: :gpu, dynamic: [{0, 0, :seq}])
+
+# Eager dual-device Nx.Backend (:cpu default, or :gpu with optional :device_id)
+gpu_x = Nx.tensor([[1.0, 2.0]], type: :f32, backend: {DarkFlameMaster.Backend, device: :gpu})
+gpu_y = Nx.add(Nx.sin(gpu_x), 1.0)
+```
+
+GPU unified vs discrete host-buffer memory mode defaults to `:auto` (probing zero-copy host-wrapped memory on Metal and unified-memory Linux accelerators detected via `silico_gpu`, while using discrete VRAM on discrete CUDA/ROCm GPUs) and can be overridden with `gpu_memory_mode: :auto | :discrete | :unified` or `DFM_GPU_MEMORY_MODE`.
 
 ### Group-Wise Quantization (W4A16 / W8A16)
 
@@ -45,13 +64,13 @@ Pack linear weights into MLX-compatible 4-bit or 8-bit `DarkFlameMaster.Quantize
 alias DarkFlameMaster.Quantization
 
 qw = Quantization.quantize(w_f16, bits: 4, group_size: 64, mode: :affine)
-y = Nx.Defn.jit_apply(&Quantization.matmul/2, [x_f16, qw], compiler: DarkFlameMaster, target: :gpu)
+y = Nx.Defn.jit_apply(&Quantization.matmul/2, [x_f16, qw], compiler: DarkFlameMaster, device: :gpu)
 ```
 
-### Inspect Generated Mojo 1.2 Source
+### Inspect Generated Mojo Source
 
 ```elixir
-IO.puts(DarkFlameMaster.to_mojo(&MyKernels.gelu/1, [Nx.template({1_000_000}, :f32)], target: :cpu))
+IO.puts(DarkFlameMaster.to_mojo(&MyKernels.gelu/1, [Nx.template({1_000_000}, :f32)], device: :cpu))
 ```
 
 ### Inline Custom Mojo Kernels Inside `Nx.defn`
@@ -110,6 +129,7 @@ def scale_add(
     return 0
 """c
 
+x = Nx.iota({8}, type: :f32)
 {:ok, kernel} = DarkFlameMaster.compile_mojo(source, symbol: "scale_add")
 {:ok, [out]} = DarkFlameMaster.run_mojo(kernel, [x], [{{8}, :f32}])
 ```
@@ -134,7 +154,7 @@ defmodule MyModel do
   use DarkFlameMaster
   import Nx.Defn
 
-  @dfm_aot {:forward, [DarkFlameMaster.dyn({{:dyn, :seq}, 2048}, :f32)], target: :gpu}
+  @dfm_aot {:forward, [DarkFlameMaster.dyn({:seq, 2048}, :f32)], device: :gpu}
 
   defn forward(x), do: Nx.sigmoid(x)
 end
@@ -195,6 +215,13 @@ uv pip install --python ~/.local/share/mojo-venv/bin/python --prerelease=allow \
 ```
 
 To point at another installation instead of auto-discovery (`PATH`, `~/.local/bin/mojo`, `~/.local/share/mojo-venv/bin/mojo`), set `DFM_MOJO_PATH` or `config :dark_flame_master, mojo_path: "/path/to/mojo"`.
+
+## Caching & Multi-Node Deployment
+
+- **Default user-private cache**: compiled kernels are stored under `~/Library/Caches/dark_flame_master` (macOS) or `$XDG_CACHE_HOME/dark_flame_master` / `~/.cache/dark_flame_master` (Linux), isolated by `<schema>/<os>-<arch>-<abi>/mojo-<ver>-<rt_sha8>/` and published immutably via hard links (`0555`).
+- **Shared cache trust boundary**: setting `DFM_CACHE_DIR` or `config :dark_flame_master, cache_dir: ...` to a shared directory across homogeneous nodes grants code execution on every reading node to anyone with write access to that directory. For heterogeneous CPU pools, pin a portable baseline via `DFM_TARGET_CPU` (for example `x86-64-v2`). In read-only rootfs containers, configure `DFM_PRIVATE_CACHE_DIR` (or `:private_cache_dir`) to point the node-local fallback directory at a writable executable volume.
+- **Multi-node production clusters**: prefer offline precompilation via `mix dfm.compile` baked into your release image. By default `mix dfm.compile` targets a portable CPU baseline (`x86-64-v2` on `x86_64`, `apple-m1` on macOS `aarch64`, and `generic` on Linux `aarch64`); override with `--target-cpu` (for example `x86-64-v3`, `neoverse-n1`, or `native`) or `--target-features`. Required CPU ISA features are recorded in `manifest.etf` and validated offline against the host CPU via `silico_cpu` before loading to prevent `SIGILL`. Use `mix dfm.cache.prune` for offline cache cleanup (never delete live cached `.so`/`.dylib` files while nodes are running).
+- **Distributed BEAM tensors**: `:cpu` tensors serialize cleanly across nodes; `:gpu` tensors hold node-local device handles and must be transferred with `Nx.backend_copy(t, Nx.BinaryBackend)` or `Nx.backend_transfer(t, Nx.BinaryBackend)` before crossing nodes.
 
 ## Platform Support & Known Limitations
 

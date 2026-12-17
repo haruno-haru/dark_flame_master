@@ -119,20 +119,20 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       b = Nx.template({48, 64}, :f16)
       bias = Nx.template({48}, :f16)
 
-      g_dot = DarkFlameMaster.to_graph(&dot_rhs_t/2, [a, b], target: :gpu)
+      g_dot = DarkFlameMaster.to_graph(&dot_rhs_t/2, [a, b], device: :gpu)
       assert [{:dot, %{c2: [1]}}] = g_dot.stages
 
-      g_fused = DarkFlameMaster.to_graph(&dot_rhs_t_bias_relu/3, [a, b, bias], target: :gpu)
+      g_fused = DarkFlameMaster.to_graph(&dot_rhs_t_bias_relu/3, [a, b, bias], device: :gpu)
       assert [{:dot_fused, %{dot: %{c2: [1]}}}] = g_fused.stages
 
       ba = Nx.template({4, 16, 32}, :f32)
       bb = Nx.template({4, 24, 32}, :f32)
-      g_bmm = DarkFlameMaster.to_graph(&bmm_rhs_t/2, [ba, bb], target: :gpu)
+      g_bmm = DarkFlameMaster.to_graph(&bmm_rhs_t/2, [ba, bb], device: :gpu)
       assert [{:dot, %{c2: [2]}}] = g_bmm.stages
 
       # Shared transpose used as both LHS and RHS must NOT be dropped
       sq = Nx.template({16, 16}, :f32)
-      g_self = DarkFlameMaster.to_graph(&dot_self_t/1, [sq], target: :gpu)
+      g_self = DarkFlameMaster.to_graph(&dot_self_t/1, [sq], device: :gpu)
       assert Enum.any?(g_self.stages, &match?({:transpose, _}, &1))
     end
 
@@ -141,7 +141,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       t4 = Nx.template({8, 32, 28, 28}, :f16)
 
       tr_src =
-        DarkFlameMaster.to_graph(&tr_4d_nchw_nhwc/1, [t4], target: :gpu) |> Codegen.GPU.generate()
+        DarkFlameMaster.to_graph(&tr_4d_nchw_nhwc/1, [t4], device: :gpu) |> Codegen.GPU.generate()
 
       assert tr_src =~ "_dfm_gpu_transpose_tiled["
 
@@ -149,7 +149,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       t4_att = Nx.template({2, 8, 32, 64}, :f16)
 
       att_src =
-        DarkFlameMaster.to_graph(&tr_4d_0213/1, [t4_att], target: :gpu) |> Codegen.GPU.generate()
+        DarkFlameMaster.to_graph(&tr_4d_0213/1, [t4_att], device: :gpu) |> Codegen.GPU.generate()
 
       assert att_src =~ "width=8"
 
@@ -158,7 +158,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       kdw = Nx.template({16, 1, 3, 3}, :f16)
 
       dw_src =
-        DarkFlameMaster.to_graph(&conv2d_dw_3x3_s1/2, [xdw, kdw], target: :gpu)
+        DarkFlameMaster.to_graph(&conv2d_dw_3x3_s1/2, [xdw, kdw], device: :gpu)
         |> Codegen.GPU.generate()
 
       assert dw_src =~ "_dw("
@@ -169,7 +169,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       k3 = Nx.template({32, 32, 3, 3}, :f16)
 
       c3_src =
-        DarkFlameMaster.to_graph(&conv2d_3x3_same/2, [x3, k3], target: :gpu)
+        DarkFlameMaster.to_graph(&conv2d_3x3_same/2, [x3, k3], device: :gpu)
         |> Codegen.GPU.generate()
 
       if DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
@@ -184,7 +184,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       fb = Nx.template({64, 64}, :f8_e4m3fn)
 
       fp8_src =
-        DarkFlameMaster.to_graph(&mm_nn/2, [fa, fb], target: :gpu) |> Codegen.GPU.generate()
+        DarkFlameMaster.to_graph(&mm_nn/2, [fa, fb], device: :gpu) |> Codegen.GPU.generate()
 
       assert fp8_src =~ "_dfm_gpu_fp8_to_f16["
       assert fp8_src =~ "_dfm_gpu_f16_to_out["
@@ -213,7 +213,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
               {&tr_4d_0213/1, m4a},
               {&tr_4d_2301/1, m4p}
             ] do
-          out = Nx.Defn.jit_apply(fun, [inp], compiler: DarkFlameMaster, target: :gpu)
+          out = Nx.Defn.jit_apply(fun, [inp], compiler: DarkFlameMaster, device: :gpu)
           assert Nx.type(out) == Nx.type(inp)
           assert_close(out, ref_eval(fun, [inp]), 0.0)
         end
@@ -227,19 +227,19 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       {b, key} = rand_normal(key, 0.0, 0.25, {32, 64}, :f16)
       {bias, key} = rand_normal(key, 0.0, 0.1, {32}, :f16)
 
-      out1 = Nx.Defn.jit_apply(&dot_rhs_t/2, [a, b], compiler: DarkFlameMaster, target: :gpu)
+      out1 = Nx.Defn.jit_apply(&dot_rhs_t/2, [a, b], compiler: DarkFlameMaster, device: :gpu)
       assert_close(out1, ref_eval(&dot_rhs_t/2, [a, b]), 0.02)
 
       out2 =
         Nx.Defn.jit_apply(&dot_rhs_t_bias_relu/3, [a, b, bias],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
 
       assert_close(out2, ref_eval(&dot_rhs_t_bias_relu/3, [a, b, bias]), 0.02)
 
       {sq, _} = rand_normal(key, 0.0, 0.25, {24, 24}, :f32)
-      out3 = Nx.Defn.jit_apply(&dot_self_t/1, [sq], compiler: DarkFlameMaster, target: :gpu)
+      out3 = Nx.Defn.jit_apply(&dot_self_t/1, [sq], compiler: DarkFlameMaster, device: :gpu)
       assert_close(out3, ref_eval(&dot_self_t/1, [sq]), 1.0e-4)
     end
   end
@@ -257,7 +257,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         {k1, key} = rand_normal(key, 0.0, 0.25, {48, 32, 1, 1}, dt)
 
         out_1x1 =
-          Nx.Defn.jit_apply(&conv2d_1x1_nchw/2, [x1, k1], compiler: DarkFlameMaster, target: :gpu)
+          Nx.Defn.jit_apply(&conv2d_1x1_nchw/2, [x1, k1], compiler: DarkFlameMaster, device: :gpu)
 
         assert_close(out_1x1, ref_eval(&conv2d_1x1_nchw/2, [x1, k1]), tol)
 
@@ -267,7 +267,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_1x1_nhwc =
           Nx.Defn.jit_apply(&conv2d_1x1_nhwc/2, [x1_nhwc, k1_ohwi],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_1x1_nhwc, ref_eval(&conv2d_1x1_nhwc/2, [x1_nhwc, k1_ohwi]), tol)
@@ -279,7 +279,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_1d =
           Nx.Defn.jit_apply(&conv1d_s2_pad1/2, [x1d, k1d],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_1d, ref_eval(&conv1d_s2_pad1/2, [x1d, k1d]), tol)
@@ -290,7 +290,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_1d_nlc =
           Nx.Defn.jit_apply(&conv1d_nlc/2, [x1d_nlc, k1d_olc],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_1d_nlc, ref_eval(&conv1d_nlc/2, [x1d_nlc, k1d_olc]), tol)
@@ -307,12 +307,12 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         {k3, key} = rand_normal(key, 0.0, 0.2, {24, 16, 3, 3}, dt)
 
         out_3s1 =
-          Nx.Defn.jit_apply(&conv2d_3x3_same/2, [x3, k3], compiler: DarkFlameMaster, target: :gpu)
+          Nx.Defn.jit_apply(&conv2d_3x3_same/2, [x3, k3], compiler: DarkFlameMaster, device: :gpu)
 
         assert_close(out_3s1, ref_eval(&conv2d_3x3_same/2, [x3, k3]), tol)
 
         out_3s2 =
-          Nx.Defn.jit_apply(&conv2d_3x3_s2/2, [x3, k3], compiler: DarkFlameMaster, target: :gpu)
+          Nx.Defn.jit_apply(&conv2d_3x3_s2/2, [x3, k3], compiler: DarkFlameMaster, device: :gpu)
 
         assert_close(out_3s2, ref_eval(&conv2d_3x3_s2/2, [x3, k3]), tol)
 
@@ -322,7 +322,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_nhwc =
           Nx.Defn.jit_apply(&conv2d_3x3_nhwc_hwio/2, [x_nhwc, k_hwio],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_nhwc, ref_eval(&conv2d_3x3_nhwc_hwio/2, [x_nhwc, k_hwio]), tol)
@@ -333,7 +333,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_5 =
           Nx.Defn.jit_apply(&conv2d_5x5_valid/2, [x3, k5],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_5, ref_eval(&conv2d_5x5_valid/2, [x3, k5]), tol)
@@ -351,7 +351,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_s1 =
           Nx.Defn.jit_apply(&conv2d_dw_3x3_s1/2, [xdw, kdw3],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_s1, ref_eval(&conv2d_dw_3x3_s1/2, [xdw, kdw3]), tol)
@@ -359,7 +359,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_s2 =
           Nx.Defn.jit_apply(&conv2d_dw_3x3_s2/2, [xdw, kdw3],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_s2, ref_eval(&conv2d_dw_3x3_s2/2, [xdw, kdw3]), tol)
@@ -370,7 +370,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_dil =
           Nx.Defn.jit_apply(&conv2d_dw_5x5_dil/2, [xdw5, kdw5],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_dil, ref_eval(&conv2d_dw_5x5_dil/2, [xdw5, kdw5]), tol)
@@ -382,7 +382,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_grp =
           Nx.Defn.jit_apply(&conv2d_grouped_fallback/2, [xg, kg],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_grp, ref_eval(&conv2d_grouped_fallback/2, [xg, kg]), tol)
@@ -392,7 +392,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_df =
           Nx.Defn.jit_apply(&conv2d_dilated_fallback/2, [xg, kd],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_df, ref_eval(&conv2d_dilated_fallback/2, [xg, kd]), tol)
@@ -402,12 +402,12 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
     @tag :gpu
     test "dynamic batch Conv2D and Depthwise Conv2D work on GPU" do
       key = Nx.Random.key(803)
-      dyn_x = DarkFlameMaster.dyn({{:dyn, :b}, 16, 14, 14}, :f16)
+      dyn_x = DarkFlameMaster.dyn({:b, 16, 14, 14}, :f16)
       k3 = Nx.template({24, 16, 3, 3}, :f16)
       kdw = Nx.template({16, 1, 3, 3}, :f16)
 
-      fn_3x3 = DarkFlameMaster.compile(&conv2d_3x3_same/2, [dyn_x, k3], target: :gpu)
-      fn_dw = DarkFlameMaster.compile(&conv2d_dw_3x3_s1/2, [dyn_x, kdw], target: :gpu)
+      fn_3x3 = DarkFlameMaster.compile(&conv2d_3x3_same/2, [dyn_x, k3], device: :gpu)
+      fn_dw = DarkFlameMaster.compile(&conv2d_dw_3x3_s1/2, [dyn_x, kdw], device: :gpu)
 
       {w3, key} = rand_normal(key, 0.0, 0.2, {24, 16, 3, 3}, :f16)
       {wdw, key} = rand_normal(key, 0.0, 0.3, {16, 1, 3, 3}, :f16)
@@ -433,16 +433,16 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         {b, key} = rand_normal(key, 0.0, 0.25, {65, 43}, dt)
         {bt, key} = rand_normal(key, 0.0, 0.25, {43, 65}, dt)
 
-        out_nn = Nx.Defn.jit_apply(&mm_nn/2, [a, b], compiler: DarkFlameMaster, target: :gpu)
+        out_nn = Nx.Defn.jit_apply(&mm_nn/2, [a, b], compiler: DarkFlameMaster, device: :gpu)
         assert Nx.type(out_nn) == Nx.type(a)
         assert_close(out_nn, Nx.as_type(ref_eval(&mm_nn/2, [a, b]), dt), tol)
 
-        out_nt = Nx.Defn.jit_apply(&mm_nt/2, [a, bt], compiler: DarkFlameMaster, target: :gpu)
+        out_nt = Nx.Defn.jit_apply(&mm_nt/2, [a, bt], compiler: DarkFlameMaster, device: :gpu)
         assert Nx.type(out_nt) == Nx.type(a)
         assert_close(out_nt, Nx.as_type(ref_eval(&mm_nt/2, [a, bt]), dt), tol)
 
         out_abs =
-          Nx.Defn.jit_apply(&dot_rhs_t/2, [a, bt], compiler: DarkFlameMaster, target: :gpu)
+          Nx.Defn.jit_apply(&dot_rhs_t/2, [a, bt], compiler: DarkFlameMaster, device: :gpu)
 
         assert_close(out_abs, Nx.as_type(ref_eval(&dot_rhs_t/2, [a, bt]), dt), tol)
 
@@ -450,11 +450,11 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         {bb, key} = rand_normal(key, 0.0, 0.2, {4, 64, 48}, dt)
         {bbt, _key} = rand_normal(key, 0.0, 0.2, {4, 48, 64}, dt)
 
-        out_bnn = Nx.Defn.jit_apply(&bmm_nn/2, [ba, bb], compiler: DarkFlameMaster, target: :gpu)
+        out_bnn = Nx.Defn.jit_apply(&bmm_nn/2, [ba, bb], compiler: DarkFlameMaster, device: :gpu)
         assert Nx.type(out_bnn) == Nx.type(ba)
         assert_close(out_bnn, Nx.as_type(ref_eval(&bmm_nn/2, [ba, bb]), dt), tol)
 
-        out_bnt = Nx.Defn.jit_apply(&bmm_nt/2, [ba, bbt], compiler: DarkFlameMaster, target: :gpu)
+        out_bnt = Nx.Defn.jit_apply(&bmm_nt/2, [ba, bbt], compiler: DarkFlameMaster, device: :gpu)
         assert Nx.type(out_bnt) == Nx.type(ba)
         assert_close(out_bnt, Nx.as_type(ref_eval(&bmm_nt/2, [ba, bbt]), dt), tol)
       end
@@ -465,12 +465,12 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       # Analytical rank-1 / structured matrices verify exactness without slow f32 CPU Evaluator on 2048^3
       a = Nx.broadcast(Nx.tensor(0.25, type: :f32), {2048, 64})
       b = Nx.broadcast(Nx.tensor(0.5, type: :f32), {64, 2048})
-      out = Nx.Defn.jit_apply(&mm_nn/2, [a, b], compiler: DarkFlameMaster, target: :gpu)
+      out = Nx.Defn.jit_apply(&mm_nn/2, [a, b], compiler: DarkFlameMaster, device: :gpu)
       expected = Nx.broadcast(Nx.tensor(8.0, type: :f32), {2048, 2048})
       assert_close(out, expected, 1.0e-4)
 
       bt = Nx.broadcast(Nx.tensor(0.5, type: :f32), {2048, 64})
-      out_nt = Nx.Defn.jit_apply(&mm_nt/2, [a, bt], compiler: DarkFlameMaster, target: :gpu)
+      out_nt = Nx.Defn.jit_apply(&mm_nt/2, [a, bt], compiler: DarkFlameMaster, device: :gpu)
       assert_close(out_nt, expected, 1.0e-4)
     end
   end
@@ -479,7 +479,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
     test "routes f32 MatMul and Conv2D to strict IEEE codegen paths" do
       a = Nx.template({256, 256}, :f32)
       b = Nx.template({256, 256}, :f32)
-      mm_src = DarkFlameMaster.to_mojo(&mm_nn/2, [a, b], target: :gpu, allow_tf32: false)
+      mm_src = DarkFlameMaster.to_mojo(&mm_nn/2, [a, b], device: :gpu, allow_tf32: false)
 
       assert mm_src =~ "enqueue_apple_matmul_8x8["
       refute mm_src =~ "enqueue_apple_matmul["
@@ -492,7 +492,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       k3 = Nx.template({32, 32, 3, 3}, :f32)
 
       c3_src =
-        DarkFlameMaster.to_mojo(&conv2d_3x3_same/2, [x3, k3], target: :gpu, allow_tf32: false)
+        DarkFlameMaster.to_mojo(&conv2d_3x3_same/2, [x3, k3], device: :gpu, allow_tf32: false)
 
       refute c3_src =~ "enqueue_apple_conv2d["
       refute c3_src =~ "conv_gpu["
@@ -501,7 +501,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       k1 = Nx.template({64, 32, 1, 1}, :f32)
 
       c1_src =
-        DarkFlameMaster.to_mojo(&conv2d_1x1_nchw/2, [x3, k1], target: :gpu, allow_tf32: false)
+        DarkFlameMaster.to_mojo(&conv2d_1x1_nchw/2, [x3, k1], device: :gpu, allow_tf32: false)
 
       assert c1_src =~ "enqueue_apple_matmul_8x8["
       refute c1_src =~ "enqueue_apple_conv2d["
@@ -518,7 +518,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       k3 = Nx.broadcast(Nx.tensor(0.1, type: :f32), {32, 32, 3, 3})
       k1 = Nx.broadcast(Nx.tensor(0.1, type: :f32), {64, 32, 1, 1})
 
-      strict_opts = [compiler: DarkFlameMaster, target: :gpu, allow_tf32: false]
+      strict_opts = [compiler: DarkFlameMaster, device: :gpu, allow_tf32: false]
 
       out_mm = Nx.Defn.jit_apply(&mm_nn/2, [a, b], strict_opts)
       assert_close(out_mm, ref_eval(&mm_nn/2, [a, b]), 1.0e-5)

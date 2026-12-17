@@ -98,7 +98,7 @@ jobs:
         run: mix test --exclude gpu --max-cases 4 --timeout 300000
 
   test-macos:
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       MIX_ENV: test
     steps:

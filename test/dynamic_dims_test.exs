@@ -2,7 +2,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   use ExUnit.Case, async: false
 
   import Nx.Defn
-  import DarkFlameMaster.CustomKernel
+  import DarkFlameMaster, only: [mojo_kernel: 2]
   import DarkFlameMaster.Case, only: [default_targets: 0]
 
   alias DarkFlameMaster.{Backend, GPU, SymDim}
@@ -249,12 +249,8 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   end
 
   defp cache_file_count do
-    dir = DarkFlameMaster.Toolchain.cache_dir()
-
-    case File.ls(dir) do
-      {:ok, entries} -> length(entries)
-      {:error, _} -> 0
-    end
+    dir = DarkFlameMaster.Toolchain.cache_root()
+    Path.wildcard(Path.join([dir, "**", "libdfm_*.{dylib,so}"])) |> length()
   end
 
   defp build_llama_weights(d_model, d_ff) do
@@ -306,11 +302,11 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   test "fused elementwise + broadcast + dynamic Nx.mean matches BinaryBackend across 12 boundary dims with zero recompilation" do
     for target <- default_targets() do
       for cols <- [17, 64] do
-        x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, cols}, :f32)
+        x_tmpl = DarkFlameMaster.dyn({:seq, cols}, :f32)
         b_tmpl = Nx.template({cols}, :f32)
 
         compiled =
-          DarkFlameMaster.compile(&fused_elem_bias_mean/2, [x_tmpl, b_tmpl], target: target)
+          DarkFlameMaster.compile(&fused_elem_bias_mean/2, [x_tmpl, b_tmpl], device: target)
 
         bias = rand_tensor({cols}, 200 + cols)
 
@@ -333,10 +329,10 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   test "dynamic M MatMul + fused bias/SiLU epilogue matches BinaryBackend across [1..512] on CPU and GPU" do
     w = rand_tensor({64, 96}, 401)
     b = rand_tensor({96}, 402)
-    x_tmpl = DarkFlameMaster.dyn({{:dyn, :m}, 64}, :f32)
+    x_tmpl = DarkFlameMaster.dyn({:m, 64}, :f32)
 
     for target <- default_targets() do
-      compiled = DarkFlameMaster.compile(&matmul_bias_silu/3, [x_tmpl, w, b], target: target)
+      compiled = DarkFlameMaster.compile(&matmul_bias_silu/3, [x_tmpl, w, b], device: target)
       before_files = cache_file_count()
 
       for m <- @boundary_dims do
@@ -353,11 +349,11 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   test "GCN dynamic M and K matmul + epilogue matches BinaryBackend on CPU and GPU" do
     w = rand_tensor({48, 32}, 601)
     b = rand_tensor({32}, 602)
-    adj_tmpl = DarkFlameMaster.dyn({{:dyn, :n}, {:dyn, :n}}, :f32)
-    h_tmpl = DarkFlameMaster.dyn({{:dyn, :n}, 48}, :f32)
+    adj_tmpl = DarkFlameMaster.dyn({:n, :n}, :f32)
+    h_tmpl = DarkFlameMaster.dyn({:n, 48}, :f32)
 
     for target <- default_targets() do
-      compiled = DarkFlameMaster.compile(&gcn_layer/4, [adj_tmpl, h_tmpl, w, b], target: target)
+      compiled = DarkFlameMaster.compile(&gcn_layer/4, [adj_tmpl, h_tmpl, w, b], device: target)
       before_files = cache_file_count()
 
       for n <- [1, 2, 3, 17, 32, 65, 129] do
@@ -373,11 +369,11 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   end
 
   test "dynamic batched matmul with dynamic B and S matches BinaryBackend on CPU and GPU" do
-    q_tmpl = DarkFlameMaster.dyn({{:dyn, :b}, {:dyn, :s}, 32}, :f32)
-    kt_tmpl = DarkFlameMaster.dyn({{:dyn, :b}, 32, {:dyn, :s}}, :f32)
+    q_tmpl = DarkFlameMaster.dyn({:b, :s, 32}, :f32)
+    kt_tmpl = DarkFlameMaster.dyn({:b, 32, :s}, :f32)
 
     for target <- default_targets() do
-      compiled = DarkFlameMaster.compile(&batched_qk/2, [q_tmpl, kt_tmpl], target: target)
+      compiled = DarkFlameMaster.compile(&batched_qk/2, [q_tmpl, kt_tmpl], device: target)
 
       for {b, s} <- [{1, 1}, {2, 17}, {5, 33}, {3, 64}] do
         q = rand_tensor({b, s, 32}, 900 + b * 100 + s)
@@ -396,9 +392,9 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     d_model = 128
     d_ff = 256
     weights = build_llama_weights(d_model, d_ff)
-    x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, d_model}, :f32)
+    x_tmpl = DarkFlameMaster.dyn({:seq, d_model}, :f32)
 
-    graph = DarkFlameMaster.to_graph(&llama_block/2, [x_tmpl, weights], target: :gpu)
+    graph = DarkFlameMaster.to_graph(&llama_block/2, [x_tmpl, weights], device: :gpu)
     stage_kinds = Enum.map(graph.stages, &elem(&1, 0))
     assert :rms_norm in stage_kinds
     assert :flash_attention in stage_kinds
@@ -408,8 +404,11 @@ defmodule DarkFlameMaster.DynamicDimsTest do
              &match?({:flash_attention, %{layout: :shd, mask_kind: :causal}}, &1)
            )
 
-    compiled = DarkFlameMaster.compile(&llama_block/2, [x_tmpl, weights], target: :gpu)
-    gpu_weights = Map.new(weights, fn {k, v} -> {k, Nx.backend_copy(v, Backend)} end)
+    compiled = DarkFlameMaster.compile(&llama_block/2, [x_tmpl, weights], device: :gpu)
+
+    gpu_weights =
+      Map.new(weights, fn {k, v} -> {k, Nx.backend_copy(v, {Backend, device: :gpu})} end)
+
     before_files = cache_file_count()
 
     for seq <- [1, 2, 3, 17, 31, 32, 33, 129, 256] do
@@ -421,7 +420,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
       assert_all_close(got_host, exp, 5.0e-3)
 
       # Device-resident zero-copy call
-      x_gpu = Nx.backend_copy(x, Backend)
+      x_gpu = Nx.backend_copy(x, {Backend, device: :gpu})
       got_gpu = compiled.(x_gpu, gpu_weights)
       assert %Backend{} = got_gpu.data
       assert got_gpu.shape == {seq, d_model}
@@ -440,13 +439,13 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
     cos_table = rand_tensor({max_seq, half_d}, 1201)
     sin_table = rand_tensor({max_seq, half_d}, 1202)
-    q_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, n_heads, head_dim}, :f32)
+    q_tmpl = DarkFlameMaster.dyn({:seq, n_heads, head_dim}, :f32)
 
     compiled =
       DarkFlameMaster.compile(
         &rope_qk_and_attention/5,
         [q_tmpl, q_tmpl, q_tmpl, cos_table, sin_table],
-        target: :gpu
+        device: :gpu
       )
 
     before_files = cache_file_count()
@@ -468,12 +467,12 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   test "SDPA :hsd layout (causal and non-causal) uses dynamic FlashAttention scratch and matches BinaryBackend across [1..129]" do
     h = 4
     d = 32
-    q_tmpl = DarkFlameMaster.dyn({h, {:dyn, :s}, d}, :f32)
-    kt_tmpl = DarkFlameMaster.dyn({h, d, {:dyn, :s}}, :f32)
-    v_tmpl = DarkFlameMaster.dyn({h, {:dyn, :s}, d}, :f32)
+    q_tmpl = DarkFlameMaster.dyn({h, :s, d}, :f32)
+    kt_tmpl = DarkFlameMaster.dyn({h, d, :s}, :f32)
+    v_tmpl = DarkFlameMaster.dyn({h, :s, d}, :f32)
 
     g_causal =
-      DarkFlameMaster.to_graph(&sdpa_hsd_causal/3, [q_tmpl, kt_tmpl, v_tmpl], target: :gpu)
+      DarkFlameMaster.to_graph(&sdpa_hsd_causal/3, [q_tmpl, kt_tmpl, v_tmpl], device: :gpu)
 
     assert Enum.any?(
              g_causal.stages,
@@ -481,10 +480,10 @@ defmodule DarkFlameMaster.DynamicDimsTest do
            )
 
     c_causal =
-      DarkFlameMaster.compile(&sdpa_hsd_causal/3, [q_tmpl, kt_tmpl, v_tmpl], target: :gpu)
+      DarkFlameMaster.compile(&sdpa_hsd_causal/3, [q_tmpl, kt_tmpl, v_tmpl], device: :gpu)
 
     c_noncausal =
-      DarkFlameMaster.compile(&sdpa_hsd_noncausal/3, [q_tmpl, kt_tmpl, v_tmpl], target: :gpu)
+      DarkFlameMaster.compile(&sdpa_hsd_noncausal/3, [q_tmpl, kt_tmpl, v_tmpl], device: :gpu)
 
     for s <- [1, 2, 17, 33, 129] do
       q = rand_tensor({h, s, d}, 1600 + s)
@@ -507,11 +506,11 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
   @tag :gpu
   test "standalone dynamic-cols GPU softmax matches BinaryBackend across [1..300]" do
-    x_tmpl = DarkFlameMaster.dyn({{:dyn, :rows}, {:dyn, :cols}}, :f32)
-    graph = DarkFlameMaster.to_graph(&dynamic_softmax_rows/1, [x_tmpl], target: :gpu)
+    x_tmpl = DarkFlameMaster.dyn({:rows, :cols}, :f32)
+    graph = DarkFlameMaster.to_graph(&dynamic_softmax_rows/1, [x_tmpl], device: :gpu)
     assert Enum.any?(graph.stages, &match?({:softmax, _}, &1))
 
-    compiled = DarkFlameMaster.compile(&dynamic_softmax_rows/1, [x_tmpl], target: :gpu)
+    compiled = DarkFlameMaster.compile(&dynamic_softmax_rows/1, [x_tmpl], device: :gpu)
 
     for {r, c} <- [{1, 1}, {3, 3}, {5, 17}, {8, 64}, {4, 129}, {2, 300}] do
       x = rand_tensor({r, c}, 1900 + r * 10 + c)
@@ -522,12 +521,12 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   end
 
   test "KV-cache concatenate (past_len + q_len) and Nx.Container map inputs / tuple outputs work on CPU and GPU" do
-    past_tmpl = DarkFlameMaster.dyn({4, {:dyn, :past}, 32}, :f32)
-    new_tmpl = DarkFlameMaster.dyn({4, {:dyn, :q}, 32}, :f32)
+    past_tmpl = DarkFlameMaster.dyn({4, :past, 32}, :f32)
+    new_tmpl = DarkFlameMaster.dyn({4, :q, 32}, :f32)
 
     for target <- default_targets() do
       compiled =
-        DarkFlameMaster.compile(&kv_cache_concat/2, [past_tmpl, new_tmpl], target: target)
+        DarkFlameMaster.compile(&kv_cache_concat/2, [past_tmpl, new_tmpl], device: target)
 
       for {past, q} <- [{1, 1}, {17, 1}, {129, 16}, {3, 33}] do
         p = rand_tensor({4, past, 32}, 2000 + past)
@@ -540,16 +539,16 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     end
 
     state_tmpl = %{
-      x: DarkFlameMaster.dyn({{:dyn, :q}, 16}, :f32),
-      past: DarkFlameMaster.dyn({{:dyn, :past}, 16}, :f32)
+      x: DarkFlameMaster.dyn({:q, 16}, :f32),
+      past: DarkFlameMaster.dyn({:past, 16}, :f32)
     }
 
-    delta_tmpl = DarkFlameMaster.dyn({{:dyn, :q}, 16}, :f32)
+    delta_tmpl = DarkFlameMaster.dyn({:q, 16}, :f32)
 
     for target <- default_targets() do
       compiled =
         DarkFlameMaster.compile(&container_in_tuple_out/2, [state_tmpl, delta_tmpl],
-          target: target
+          device: target
         )
 
       for {past, q} <- [{1, 1}, {17, 5}, {64, 13}] do
@@ -570,10 +569,10 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
   test "static table slice domain guard allows seq <= 256 and rejects seq > 256 before GPU launch" do
     table = rand_tensor({256, 32}, 2500)
-    x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, 32}, :f32)
+    x_tmpl = DarkFlameMaster.dyn({:seq, 32}, :f32)
 
     for target <- default_targets() do
-      compiled = DarkFlameMaster.compile(&slice_table_add/2, [x_tmpl, table], target: target)
+      compiled = DarkFlameMaster.compile(&slice_table_add/2, [x_tmpl, table], device: target)
 
       for seq <- [1, 17, 256] do
         x = rand_tensor({seq, 32}, 2600 + seq)
@@ -596,10 +595,10 @@ defmodule DarkFlameMaster.DynamicDimsTest do
   end
 
   test "derived zero-size slice (seq - 1 at seq = 1) succeeds safely and negative slice (seq - 4 at seq = 1) is rejected" do
-    x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, 32}, :f32)
+    x_tmpl = DarkFlameMaster.dyn({:seq, 32}, :f32)
 
     for target <- default_targets() do
-      c_minus_1 = DarkFlameMaster.compile(&shift_minus_one/1, [x_tmpl], target: target)
+      c_minus_1 = DarkFlameMaster.compile(&shift_minus_one/1, [x_tmpl], device: target)
 
       # seq = 1 -> derived {0, 32} empty tensor (must not crash Metal with grid_dim=0!)
       out_empty = c_minus_1.(rand_tensor({1, 32}, 2801))
@@ -610,7 +609,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
         assert_all_close(c_minus_1.(x), Nx.Defn.jit_apply(&shift_minus_one/1, [x]), 1.0e-5)
       end
 
-      c_minus_4 = DarkFlameMaster.compile(&shift_minus_four/1, [x_tmpl], target: target)
+      c_minus_4 = DarkFlameMaster.compile(&shift_minus_four/1, [x_tmpl], device: target)
       assert c_minus_4.(rand_tensor({4, 32}, 2904)).shape == {0, 32}
 
       x17 = rand_tensor({17, 32}, 2917)
@@ -628,24 +627,24 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
   test "rejects shared dynamic symbol mismatch, host control flow on dynamic dims, and interpolated custom kernel source" do
     # Shared symbol mismatch at runtime
-    q_tmpl = DarkFlameMaster.dyn({4, {:dyn, :s}, 32}, :f32)
-    kt_tmpl = DarkFlameMaster.dyn({4, 32, {:dyn, :s}}, :f32)
-    c_bmm = DarkFlameMaster.compile(&batched_qk/2, [q_tmpl, kt_tmpl], target: :cpu)
+    q_tmpl = DarkFlameMaster.dyn({4, :s, 32}, :f32)
+    kt_tmpl = DarkFlameMaster.dyn({4, 32, :s}, :f32)
+    c_bmm = DarkFlameMaster.compile(&batched_qk/2, [q_tmpl, kt_tmpl], device: :cpu)
 
     assert_raise ArgumentError, ~r/shared dynamic dimension :s mismatch/, fn ->
       c_bmm.(rand_tensor({4, 17, 32}, 3001), rand_tensor({4, 32, 19}, 3002))
     end
 
     # Host Elixir branch on dynamic dimension caught by P_check = 257
-    x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, 16}, :f32)
+    x_tmpl = DarkFlameMaster.dyn({:seq, 16}, :f32)
 
     assert_raise ArgumentError, ~r/dynamic compilation failed/, fn ->
-      DarkFlameMaster.compile(&host_branch_on_seq/1, [x_tmpl], target: :cpu)
+      DarkFlameMaster.compile(&host_branch_on_seq/1, [x_tmpl], device: :cpu)
     end
 
     # Custom kernel string-interpolating dynamic dimension caught clearly
     assert_raise ArgumentError, ~r/:dynamic_args/, fn ->
-      DarkFlameMaster.compile(&bad_interpolated_custom_kernel/1, [x_tmpl], target: :gpu)
+      DarkFlameMaster.compile(&bad_interpolated_custom_kernel/1, [x_tmpl], device: :gpu)
     end
   end
 
@@ -656,8 +655,11 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     d_model = 128
     d_ff = 256
     weights = build_llama_weights(d_model, d_ff)
-    gpu_weights = Map.new(weights, fn {k, v} -> {k, Nx.backend_copy(v, Backend)} end)
-    x_tmpl = DarkFlameMaster.dyn({{:dyn, :seq}, d_model}, :f32)
+
+    gpu_weights =
+      Map.new(weights, fn {k, v} -> {k, Nx.backend_copy(v, {Backend, device: :gpu})} end)
+
+    x_tmpl = DarkFlameMaster.dyn({:seq, d_model}, :f32)
 
     shapes = [1, 256, 17, 129, 3, 64, 33, 2]
 
@@ -670,7 +672,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
     for sync? <- [true, false] do
       compiled =
-        DarkFlameMaster.compile(&llama_block/2, [x_tmpl, weights], target: :gpu, sync: sync?)
+        DarkFlameMaster.compile(&llama_block/2, [x_tmpl, weights], device: :gpu, sync: sync?)
 
       tasks =
         for worker <- 1..16 do
@@ -678,7 +680,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
             for iter <- 0..7 do
               seq = Enum.at(shapes, rem(worker + iter * 3, length(shapes)))
               {x, exp} = Map.fetch!(refs, seq)
-              x_gpu = Nx.backend_copy(x, Backend)
+              x_gpu = Nx.backend_copy(x, {Backend, device: :gpu})
               out = compiled.(x_gpu, gpu_weights)
               assert out.shape == {seq, d_model}
               assert_all_close(out, exp, 5.0e-3)
@@ -696,14 +698,14 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
     Enum.each(gpu_weights, fn {_k, t} -> :ok = Nx.backend_deallocate(t) end)
     :ok = GPU.sync()
-    :ok = GPU.clear_cache()
+    :ok = GPU.free_pooled_memory()
   end
 
   ## 6. Zero-Macro DarkFlameMaster.jit/2 and jit_apply/3
 
   @tag :gpu
   test "DarkFlameMaster.jit/2 caches polymorphically by static dims and reuses kernels across dynamic dims" do
-    forward = DarkFlameMaster.jit(&llama_block/2, target: :gpu, dynamic: [{0, 0, :seq}])
+    forward = DarkFlameMaster.jit(&llama_block/2, device: :gpu, dynamic: [{0, 0, :seq}])
 
     # Static configuration A: d_model = 128, d_ff = 256
     w128 = build_llama_weights(128, 256)
@@ -754,7 +756,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
       {got_y, got_cache} =
         DarkFlameMaster.jit_apply(&container_in_tuple_out/2, [state, delta],
-          target: :gpu,
+          device: :gpu,
           dynamic: dyn
         )
 
@@ -773,7 +775,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
       delta = rand_tensor({4, 16}, 5603)
 
       DarkFlameMaster.jit_apply(&container_in_tuple_out/2, [state, delta],
-        target: :cpu,
+        device: :cpu,
         dynamic: [{0, [:missing_key], 0, :q}]
       )
     end
@@ -790,7 +792,7 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
           got =
             DarkFlameMaster.jit_apply(&matmul_bias_silu/3, [x, w, b],
-              target: :gpu,
+              device: :gpu,
               dynamic: [{0, 0, :m}]
             )
 

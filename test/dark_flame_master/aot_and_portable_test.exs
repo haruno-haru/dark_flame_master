@@ -22,10 +22,9 @@ defmodule DarkFlameMaster.AotAndPortableTest do
         return 0
     """c
 
-    @dfm_aot {:dyn_bias_relu,
-              [DarkFlameMaster.dyn({{:dyn, :seq}, 8}, :f32), Nx.template({8}, :f32)],
-              target: :gpu}
-    @dfm_aot {:cpu_silu, [Nx.template({16}, :f32)], target: :cpu}
+    @dfm_aot {:dyn_bias_relu, [DarkFlameMaster.dyn({:seq, 8}, :f32), Nx.template({8}, :f32)],
+              device: :gpu}
+    @dfm_aot {:cpu_silu, [Nx.template({16}, :f32)], device: :cpu}
     @dfm_aot {:mojo, @raw_add_two, symbol: "aot_add_two"}
 
     def raw_add_two_source, do: @raw_add_two
@@ -73,7 +72,7 @@ defmodule DarkFlameMaster.AotAndPortableTest do
 
     {:ok, build} =
       Toolchain.compile_shared_lib(AotSampleModel.raw_add_two_source(),
-        target: :cpu,
+        device: :cpu,
         cache_dir: dir
       )
 
@@ -89,13 +88,15 @@ defmodule DarkFlameMaster.AotAndPortableTest do
 
         assert sign_status == 0
 
+        rt_dir = Path.dirname(build.path)
+
         for rt_lib <- [
               "libKGENCompilerRTShared.dylib",
               "libAsyncRTMojoBindings.dylib",
               "libAsyncRTRuntimeGlobals.dylib",
               "libMSupportGlobals.dylib"
             ] do
-          assert File.regular?(Path.join(dir, rt_lib)), "missing staged runtime lib #{rt_lib}"
+          assert File.regular?(Path.join(rt_dir, rt_lib)), "missing staged runtime lib #{rt_lib}"
         end
 
       {:unix, :linux} ->
@@ -113,7 +114,7 @@ defmodule DarkFlameMaster.AotAndPortableTest do
     out_dir = fresh_temp_dir("dfm_aot_cpu_prebuilt")
 
     specs = [
-      {AotSampleModel, :cpu_silu, [Nx.template({16}, :f32)], [target: :cpu]},
+      {AotSampleModel, :cpu_silu, [Nx.template({16}, :f32)], [device: :cpu]},
       {:mojo, AotSampleModel.raw_add_two_source(), [symbol: "aot_add_two"]}
     ]
 
@@ -153,7 +154,7 @@ defmodule DarkFlameMaster.AotAndPortableTest do
       Nx.Defn.jit_apply(
         &AotSampleModel.cpu_silu/1,
         [x16],
-        [compiler: DarkFlameMaster, target: :cpu] ++ offline_opts
+        [compiler: DarkFlameMaster, device: :cpu] ++ offline_opts
       )
 
     expected_cpu = Nx.Defn.jit_apply(&AotSampleModel.cpu_silu/1, [x16])
@@ -208,7 +209,7 @@ defmodule DarkFlameMaster.AotAndPortableTest do
       Nx.Defn.jit_apply(
         &AotSampleModel.cpu_silu/1,
         [x16],
-        [compiler: DarkFlameMaster, target: :cpu] ++ offline_opts
+        [compiler: DarkFlameMaster, device: :cpu] ++ offline_opts
       )
 
     expected_cpu = Nx.Defn.jit_apply(&AotSampleModel.cpu_silu/1, [x16])
@@ -218,8 +219,8 @@ defmodule DarkFlameMaster.AotAndPortableTest do
     compiled_gpu =
       DarkFlameMaster.compile(
         &AotSampleModel.dyn_bias_relu/2,
-        [DarkFlameMaster.dyn({{:dyn, :seq}, 8}, :f32), Nx.template({8}, :f32)],
-        [target: :gpu] ++ offline_opts
+        [DarkFlameMaster.dyn({:seq, 8}, :f32), Nx.template({8}, :f32)],
+        [device: :gpu] ++ offline_opts
       )
 
     bias = Nx.tensor([-1.0, 0.5, -0.25, 2.0, 0.0, -3.0, 1.5, 0.25], type: :f32)

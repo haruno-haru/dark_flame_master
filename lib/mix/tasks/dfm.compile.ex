@@ -6,15 +6,45 @@ defmodule Mix.Tasks.Dfm.Compile do
   a self-contained, portable artifact directory (default: `priv/dfm_kernels`) containing
   relative-rpath shared libraries, Mojo runtime libraries, and `manifest.etf`.
 
-  Discovers all `@dfm_aot` entries from modules in the current Mix project plus any entries
-  configured under `config :dark_flame_master, aot: [...]`.
+  At runtime, setting `config :dark_flame_master, precompiled_dir: {:my_app, "priv/dfm_kernels"}`
+  (or `DFM_PRECOMPILED_DIR`) allows `DarkFlameMaster` to load and execute precompiled CPU and
+  GPU kernels without requiring the `mojo` compiler to be installed.
+
+  ## Declaring AOT Targets
+
+  Modules that `use DarkFlameMaster` may declare `@dfm_aot` entries:
+
+      defmodule MyModel do
+        use DarkFlameMaster
+        import Nx.Defn
+
+        @dfm_aot {:forward, [DarkFlameMaster.dyn({:seq, 2048}, :f32)], device: :gpu}
+
+        defn forward(x), do: Nx.sigmoid(x)
+      end
+
+  Standalone `~MOJO` kernels can also be declared:
+
+      @dfm_aot {:mojo, @scale_add_source, symbol: "scale_add"}
+
+  Global targets can also be configured in `config/config.exs` using plain-data template specs
+  (`{:dyn, shape, type}`, `{:dyn, shape, type, opts}`, `{:template, shape, type}`) since config
+  files are evaluated before dependencies are compiled:
+
+      config :dark_flame_master,
+        precompiled_dir: {:my_app, "priv/dfm_kernels"},
+        aot: [
+          {MyModel, :forward, [{:dyn, {:seq, 2048}, :f32}], device: :gpu}
+        ]
 
   ## Command-Line Options
 
     * `--out PATH` - override output directory (defaults to configured `:precompiled_dir` or `priv/dfm_kernels`)
     * `--target-accelerator ARCH` - pass explicit `--target-accelerator ARCH` to `mojo build`
+    * `--target-cpu CPU` - pass explicit `--target-cpu CPU` (defaults to portable baseline: `x86-64-v2`, `apple-m1`, or `generic`; pass `native` for build-host native CPU)
+    * `--target-features FEATURES` - pass explicit `--target-features FEATURES` to `mojo build`
     * `--force` - recompile all targets even when already present in the output directory
-    * `--clean` - remove the output directory before compiling
+    * `--clean` - remove previously built DarkFlameMaster artifacts from the output directory before compiling (preserves unrelated files and refuses non-empty directories without `manifest.etf` or DarkFlameMaster libraries)
 
   ## Examples
 
@@ -30,6 +60,8 @@ defmodule Mix.Tasks.Dfm.Compile do
   @switches [
     out: :string,
     target_accelerator: :string,
+    target_cpu: :string,
+    target_features: :string,
     force: :boolean,
     clean: :boolean
   ]
@@ -39,19 +71,47 @@ defmodule Mix.Tasks.Dfm.Compile do
 
   @doc false
   def run(argv, opts) when is_list(opts) do
-    {parsed, _rest, invalid} = OptionParser.parse(argv, strict: @switches)
+    {parsed, rest, invalid} = OptionParser.parse(argv, strict: @switches)
 
     if invalid != [] do
       Mix.raise("invalid options for mix dfm.compile: #{inspect(invalid)}")
     end
 
-    Mix.Task.run("app.start")
+    if rest != [] do
+      Mix.raise("unexpected positional arguments for mix dfm.compile: #{inspect(rest)}")
+    end
+
+    # Compile project modules without booting the user's OTP application tree
+    # (databases, HTTP endpoints, background workers). Start only :dark_flame_master itself.
+    Mix.Task.run("compile")
+
+    case Application.ensure_all_started(:dark_flame_master) do
+      {:ok, _} -> :ok
+      {:error, reason} -> Mix.raise("failed to start :dark_flame_master: #{inspect(reason)}")
+    end
 
     app = Mix.Project.config()[:app]
+
+    if is_atom(app) and not is_nil(app) do
+      _ = :application.load(app)
+    end
+
     specs = AOT.discover_specs(app, opts)
 
+    out_opt =
+      case Keyword.fetch(parsed, :out) do
+        {:ok, dir} ->
+          trimmed = String.trim(dir)
+          if trimmed == "", do: Mix.raise("--out requires a non-empty directory path")
+          trimmed
+
+        :error ->
+          nil
+      end
+
     output_dir =
-      parsed[:out] ||
+      out_opt ||
+        resolve_project_precompiled_dir(app) ||
         Toolchain.precompiled_dir() ||
         Path.join(File.cwd!(), "priv/dfm_kernels")
 
@@ -60,16 +120,20 @@ defmodule Mix.Tasks.Dfm.Compile do
         "No DarkFlameMaster AOT targets found (declare @dfm_aot or config :dark_flame_master, aot: [...])."
       )
     else
-      opts = [
+      precompile_opts = [
         output_dir: output_dir,
         force: Keyword.get(parsed, :force, false),
         clean: Keyword.get(parsed, :clean, false),
-        target_accelerator: parsed[:target_accelerator]
+        target_accelerator: parsed[:target_accelerator],
+        target_cpu: parsed[:target_cpu],
+        target_features: parsed[:target_features]
       ]
 
-      case AOT.precompile(specs, opts) do
+      case AOT.precompile(specs, precompile_opts) do
         {:ok, summary} ->
-          if Path.expand(output_dir) == Path.expand(Path.join(File.cwd!(), "priv/dfm_kernels")) do
+          priv_prefix = Path.expand(Path.join(File.cwd!(), "priv")) <> "/"
+
+          if String.starts_with?(Path.expand(output_dir), priv_prefix) do
             Mix.Project.build_structure()
           end
 
@@ -81,7 +145,7 @@ defmodule Mix.Tasks.Dfm.Compile do
             status = if art.cached, do: "cached", else: "built"
 
             Mix.shell().info(
-              "  [#{status}] #{art.label} (#{art.target}) -> #{Path.basename(art.path)}"
+              "  [#{status}] #{art.label} (#{art.device}) -> #{Path.basename(art.path)}"
             )
           end
 
@@ -90,4 +154,23 @@ defmodule Mix.Tasks.Dfm.Compile do
       end
     end
   end
+
+  # When configured as `{app, "priv/<subdir>"}` for the current Mix project before `./priv` exists,
+  # write into the project's source `priv/` subdirectory so `Mix.Project.build_structure/0` can
+  # symlink `_build/.../priv -> ./priv` cleanly rather than writing directly into `_build`.
+  defp resolve_project_precompiled_dir(app) when is_atom(app) and not is_nil(app) do
+    case Application.get_env(:dark_flame_master, :precompiled_dir) do
+      {^app, rel} when is_binary(rel) ->
+        if String.starts_with?(rel, "priv/") and String.trim_trailing(rel, "/") != "priv" do
+          Path.join(File.cwd!(), rel)
+        else
+          nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp resolve_project_precompiled_dir(_app), do: nil
 end

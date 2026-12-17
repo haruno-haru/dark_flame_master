@@ -116,10 +116,10 @@ defmodule DarkFlameMaster.NxOpsConformanceTest do
       )
 
       # Verify erf_inv(erf(x)) == x to full f64 precision (Nx.BinaryBackend uses single-precision approximation)
-      erf_inv_out = Nx.Defn.jit_apply(&Nx.erf_inv/1, [x], compiler: DarkFlameMaster, target: :cpu)
+      erf_inv_out = Nx.Defn.jit_apply(&Nx.erf_inv/1, [x], compiler: DarkFlameMaster, device: :cpu)
 
       roundtrip =
-        Nx.Defn.jit_apply(&Nx.erf/1, [erf_inv_out], compiler: DarkFlameMaster, target: :cpu)
+        Nx.Defn.jit_apply(&Nx.erf/1, [erf_inv_out], compiler: DarkFlameMaster, device: :cpu)
 
       assert_all_close(roundtrip, x, atol: 1.0e-13, rtol: 1.0e-13)
     end
@@ -484,9 +484,9 @@ defmodule DarkFlameMaster.NxOpsConformanceTest do
             fun,
             [
               DarkFlameMaster.dyn({8, 4}, :f32),
-              DarkFlameMaster.dyn({{:dyn, :b}}, :s32)
+              DarkFlameMaster.dyn({:b}, :s32)
             ],
-            target: target
+            device: target
           )
 
         emb = Nx.iota({8, 4}, type: :f32) |> Nx.sin()

@@ -1,13 +1,5 @@
 defmodule DarkFlameMaster.Codegen.GPU do
-  @moduledoc """
-  Generates persistent Mojo 1.2 GPU modules using `max.gpu.host.DeviceContext` (Apple Silicon
-  Metal, NVIDIA CUDA, AMD ROCm).
-
-  Optimizations:
-    * Persistent `DeviceContext` + pre-allocated `_DfmGpuState` intermediate `DeviceBuffer`s
-    * Hardware-tuned `linalg.matmul` and `linalg.bmm.batched_matmul` via `TileTensor`
-    * 128-bit vectorized (`width=4`) loads/stores for contiguous fused elementwise stages
-  """
+  @moduledoc false
 
   alias DarkFlameMaster.{Graph, SymDim, Types}
   alias DarkFlameMaster.Codegen.Ops
@@ -1224,8 +1216,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     def dfm_gpu_init(ctx_addr: UInt64) abi("C") -> UInt64:
         try:
             var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var state = _DfmGpuState(ctx[])
             var p = alloc(Layout[_DfmGpuState](count=1)).unsafe_leak()
-            p.unsafe_write(_DfmGpuState(ctx[]))
+            p.unsafe_write(state^)
             return UInt64(Int(p))
         except:
             return UInt64(0)
@@ -5409,13 +5402,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           {:clamped_static, v} ->
             var = "_sl_#{ax}"
-            {"        var #{var} = min(max(#{v}, 0), #{max_s})", {:var, var}}
+            {"        var #{var} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})", {:var, var}}
 
           {:dynamic, sid} ->
             var = "_sl_#{ax}"
-
-            {"        var #{var} = min(max(Int(b_s_#{sid}[unsafe_offset=0]), 0), #{max_s})",
-             {:var, var}}
+            st_type = Map.fetch!(st.dyn_start_types, sid)
+            clamped = Ops.emit_clamped_index("b_s_#{sid}[unsafe_offset=0]", st_type, max_s)
+            {"        var #{var} = #{clamped}", {:var, var}}
         end
       end)
       |> Enum.unzip()
@@ -5521,13 +5514,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
             sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
             max_s = "max(0, #{td} - #{sd})"
 
-            raw =
-              case spec do
-                {:static, v} -> Integer.to_string(v)
-                {:dynamic, sid} -> "Int(b_s_#{sid}[unsafe_offset=0])"
-              end
+            case spec do
+              {:static, v} ->
+                "        var _ps_#{ax} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})"
 
-            "        var _ps_#{ax} = min(max(#{raw}, 0), #{max_s})"
+              {:dynamic, sid} ->
+                st_type = Map.fetch!(st.dyn_start_types, sid)
+                clamped = Ops.emit_clamped_index("b_s_#{sid}[unsafe_offset=0]", st_type, max_s)
+                "        var _ps_#{ax} = #{clamped}"
+            end
           end)
 
         coord_decls =
@@ -5790,7 +5785,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
         in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
         in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
 
-        "        var _gi_#{j} = min(max(Int(b_idx[unsafe_offset=_batch * #{k} + #{j}]), 0), max(0, #{in_d} - 1))\n        _src_flat += _gi_#{j} * #{in_s}"
+        clamped =
+          Ops.emit_clamped_index(
+            "b_idx[unsafe_offset=_batch * #{k} + #{j}]",
+            st.indices_type,
+            "max(0, #{in_d} - 1)"
+          )
+
+        "        var _gi_#{j} = #{clamped}\n        _src_flat += _gi_#{j} * #{in_s}"
       end)
 
     rem_lines =
@@ -5928,9 +5930,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
             out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
             out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
 
+            {decl, oob_cond} =
+              Ops.emit_scatter_index_guard(
+                "b_idx[unsafe_offset=_u * #{k} + #{j}]",
+                st.indices_type,
+                out_d,
+                "_si_#{j}",
+                "        "
+              )
+
             [
-              "        var _si_#{j} = Int(b_idx[unsafe_offset=_u * #{k} + #{j}])",
-              "        if _si_#{j} < 0 or _si_#{j} >= #{out_d}:",
+              "        #{decl}",
+              "        if #{oob_cond}:",
               "            _ok = False",
               "        else:",
               "            _base += _si_#{j} * #{out_s}"
@@ -5963,9 +5974,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
             out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
             out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
 
+            {decl, oob_cond} =
+              Ops.emit_scatter_index_guard(
+                "b_idx[unsafe_offset=_u * #{k} + #{j}]",
+                st.indices_type,
+                out_d,
+                "_si_#{j}",
+                "            "
+              )
+
             [
-              "            var _si_#{j} = Int(b_idx[unsafe_offset=_u * #{k} + #{j}])",
-              "            if _si_#{j} < 0 or _si_#{j} >= #{out_d}:",
+              "            #{decl}",
+              "            if #{oob_cond}:",
               "                _ok = False",
               "            else:",
               "                _base += _si_#{j} * #{out_s}"
@@ -6472,7 +6492,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     cond do
       SymDim.static_int?(cols) and rem(cols, 4) == 0 and cols <= 1024 ->
-        # Single-read register-cached softmax: reads global memory ONCE and writes ONCE!
+        # Register-cached softmax path (single global load and store per element)
         tpb = max(32, next_pow2(div(cols, 4)))
 
         header_lines =
@@ -6543,7 +6563,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
         {kernel, launch}
 
       SymDim.static_int?(cols) and rem(cols, 4) == 0 ->
-        # Coalesced float4 Online Softmax with hardware exp2 for wide vocab / retrieval rows!
         tpb = if cols >= 8192, do: 512, else: 256
 
         header_lines =
@@ -7640,7 +7659,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         raw_launch =
           if is_binary(kname) do
-            String.replace(spec.gpu_launch, spec.gpu_symbol, kname)
+            Regex.replace(~r/\b#{Regex.escape(spec.gpu_symbol)}\b/, spec.gpu_launch, kname)
           else
             spec.gpu_launch
           end

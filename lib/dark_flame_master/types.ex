@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.Types do
-  @moduledoc """
-  Type and shape conversion utilities between `Nx` tensors and Mojo 1.2 `DType`/`Scalar` types.
-  """
+  @moduledoc false
+
+  alias DarkFlameMaster.{Coordinator, GPU}
 
   @type nx_type :: {atom(), pos_integer()}
 
@@ -48,7 +48,13 @@ defmodule DarkFlameMaster.Types do
   end
 
   @spec byte_width(nx_type()) :: pos_integer()
-  def byte_width({_kind, bits}), do: div(bits, 8)
+  def byte_width({_kind, bits}) when is_integer(bits) and bits >= 8 and rem(bits, 8) == 0 do
+    div(bits, 8)
+  end
+
+  def byte_width(other) do
+    raise ArgumentError, "unsupported sub-byte or non-byte-aligned Nx type: #{inspect(other)}"
+  end
 
   @spec complex_type?(nx_type()) :: boolean()
   def complex_type?({:c, _}), do: true
@@ -58,26 +64,16 @@ defmodule DarkFlameMaster.Types do
   def complex_component_type({:c, 64}), do: {:f, 32}
   def complex_component_type({:c, 128}), do: {:f, 64}
 
-  @doc """
-  Returns the underlying Mojo `DType` used to back a `DeviceBuffer` for `type`
-  (interleaved `float32`/`float64` pairs for `c64`/`c128`).
-  """
   @spec buffer_dtype(nx_type()) :: String.t()
   def buffer_dtype({:c, 64}), do: "DType.float32"
   def buffer_dtype({:c, 128}), do: "DType.float64"
   def buffer_dtype(type), do: mojo_dtype(type)
 
-  @doc """
-  Returns the underlying Mojo scalar element type of a `DeviceBuffer` backing `type`.
-  """
   @spec buffer_scalar(nx_type()) :: String.t()
   def buffer_scalar({:c, 64}), do: "Float32"
   def buffer_scalar({:c, 128}), do: "Float64"
   def buffer_scalar(type), do: mojo_scalar(type)
 
-  @doc """
-  Returns the number of backing `buffer_dtype(type)` elements for `elem_count` logical elements.
-  """
   @spec buffer_elem_count(DarkFlameMaster.SymDim.t(), nx_type()) :: DarkFlameMaster.SymDim.t()
   def buffer_elem_count(elem_count, {:c, _}), do: DarkFlameMaster.SymDim.mul(elem_count, 2)
   def buffer_elem_count(elem_count, _type), do: elem_count
@@ -93,33 +89,19 @@ defmodule DarkFlameMaster.Types do
   def float_type?({:f8_e4m3fn, _}), do: true
   def float_type?(_), do: false
 
-  @doc """
-  Returns the Mojo compute dtype for `type` (promoting FP8 storage dtypes to `{:f, 32}`
-  for portable hardware-independent arithmetic across CPU, Metal, CUDA, and ROCm).
-  """
   @spec compute_type(nx_type()) :: nx_type()
   def compute_type(type), do: if(fp8_type?(type), do: {:f, 32}, else: type)
 
-  @doc """
-  Promotes a Mojo expression of `type` to its compute dtype (`Float32` for FP8, identity otherwise).
-  """
   @spec to_compute(String.t(), nx_type()) :: String.t()
   def to_compute(expr, type) do
     if fp8_type?(type), do: "(#{expr}).cast[DType.float32]()", else: expr
   end
 
-  @doc """
-  Converts a Mojo expression in `compute_type(type)` back to storage `type`.
-  """
   @spec from_compute(String.t(), nx_type()) :: String.t()
   def from_compute(expr, type) do
     if fp8_type?(type), do: cast_expr(expr, {:f, 32}, type), else: expr
   end
 
-  @doc """
-  Emits a portable Mojo cast expression from `from_type` to `to_type`, routing FP8 conversions
-  through `Float32` with exact IEEE E5M2 infinity/NaN preservation.
-  """
   @spec cast_expr(String.t(), nx_type(), nx_type()) :: String.t()
   def cast_expr(expr, same, same), do: expr
 
@@ -152,16 +134,29 @@ defmodule DarkFlameMaster.Types do
   end
 
   def cast_expr(expr, from_type, to_type) when from_type in [{:f, 8}, {:f8_e4m3fn, 8}] do
-    if to_type == {:f, 32} do
-      "(#{expr}).cast[DType.float32]()"
-    else
-      "(#{expr}).cast[DType.float32]().cast[#{mojo_dtype(to_type)}]()"
+    cond do
+      to_type == {:f, 32} ->
+        "(#{expr}).cast[DType.float32]()"
+
+      int_type?(to_type) ->
+        "_dfm_ftoi[#{mojo_dtype(to_type)}]((#{expr}).cast[DType.float32]())"
+
+      true ->
+        "(#{expr}).cast[DType.float32]().cast[#{mojo_dtype(to_type)}]()"
     end
   end
 
-  def cast_expr(expr, _from_type, to_type) do
-    "(#{expr}).cast[#{mojo_dtype(to_type)}]()"
+  def cast_expr(expr, from_type, to_type) do
+    if float_type?(from_type) and int_type?(to_type) do
+      "_dfm_ftoi[#{mojo_dtype(to_type)}](#{expr})"
+    else
+      "(#{expr}).cast[#{mojo_dtype(to_type)}]()"
+    end
   end
+
+  @spec int_type?(nx_type()) :: boolean()
+  def int_type?({kind, _}) when kind in [:s, :u], do: true
+  def int_type?(_), do: false
 
   @spec signed_int_type?(nx_type()) :: boolean()
   def signed_int_type?({:s, _}), do: true
@@ -169,25 +164,21 @@ defmodule DarkFlameMaster.Types do
 
   @spec validate_target_type!(nx_type(), :cpu | :gpu) :: :ok
   def validate_target_type!({:f, 64}, :gpu) do
-    case :os.type() do
-      {:unix, :darwin} ->
-        raise ArgumentError,
-              "Metal GPU does not support f64 tensors; cast inputs/constants to f32 or use target: :cpu"
-
-      _ ->
-        :ok
+    if metal_gpu?() do
+      raise ArgumentError,
+            "Metal GPU does not support f64 tensors; cast inputs/constants to f32 or use device: :cpu"
     end
+
+    :ok
   end
 
   def validate_target_type!({:c, 128}, :gpu) do
-    case :os.type() do
-      {:unix, :darwin} ->
-        raise ArgumentError,
-              "Metal GPU does not support c128 tensors; cast inputs/constants to c64 or use target: :cpu"
-
-      _ ->
-        :ok
+    if metal_gpu?() do
+      raise ArgumentError,
+            "Metal GPU does not support c128 tensors; cast inputs/constants to c64 or use device: :cpu"
     end
+
+    :ok
   end
 
   def validate_target_type!({:c, bits}, _target) when bits in [64, 128], do: :ok
@@ -195,6 +186,13 @@ defmodule DarkFlameMaster.Types do
   def validate_target_type!(type, _target) do
     _ = mojo_dtype(type)
     :ok
+  end
+
+  defp metal_gpu? do
+    case Coordinator.runtime_get({GPU, :device_api, 0}) do
+      {:ok, api} -> api == "metal"
+      :miss -> match?({:unix, :darwin}, :os.type())
+    end
   end
 
   @spec shape_size(tuple()) :: DarkFlameMaster.SymDim.t()

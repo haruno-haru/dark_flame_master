@@ -42,7 +42,7 @@ defmodule DarkFlameMaster.Bench do
 
   def run do
     {:ok, mojo_ver} = DarkFlameMaster.mojo_version()
-    IO.puts("Mojo: #{mojo_ver} | CPUs: #{DarkFlameMaster.NIF.cpu_count()}")
+    IO.puts("Mojo: #{mojo_ver} | CPUs: #{:erlang.system_info(:logical_processors_available)}")
     IO.puts(String.duplicate("=", 86))
 
     IO.puts(
@@ -83,8 +83,8 @@ defmodule DarkFlameMaster.Bench do
 
   defp run_case(label, fun, args, ref_iters, cpu_iters, gpu_iters) do
     ref_fn = Nx.Defn.compile(fun, args, compiler: Nx.Defn.Evaluator)
-    cpu_fn = Nx.Defn.compile(fun, args, compiler: DarkFlameMaster, target: :cpu)
-    gpu_fn = Nx.Defn.compile(fun, args, compiler: DarkFlameMaster, target: :gpu)
+    cpu_fn = Nx.Defn.compile(fun, args, compiler: DarkFlameMaster, device: :cpu)
+    gpu_fn = Nx.Defn.compile(fun, args, compiler: DarkFlameMaster, device: :gpu)
 
     ref_out = apply(ref_fn, args)
     cpu_out = apply(cpu_fn, args)

@@ -1,8 +1,5 @@
 defmodule DarkFlameMaster.Codegen do
-  @moduledoc """
-  Dispatches `DarkFlameMaster.Graph` code generation to the target Mojo 1.2 backend
-  (`:cpu` SIMD or `:gpu` Metal/CUDA/ROCm).
-  """
+  @moduledoc false
 
   alias DarkFlameMaster.Graph
   alias DarkFlameMaster.Codegen.{CPU, GPU}
@@ -14,6 +11,6 @@ defmodule DarkFlameMaster.Codegen do
 
   def generate(%Graph{target: other}, _opts) do
     raise ArgumentError,
-          "unsupported DarkFlameMaster target #{inspect(other)}; expected :cpu or :gpu"
+          "unsupported DarkFlameMaster device #{inspect(other)}; expected :cpu or :gpu"
   end
 end

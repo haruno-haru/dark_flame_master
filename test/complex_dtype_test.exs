@@ -122,7 +122,7 @@ defmodule DarkFlameMaster.ComplexDtypeTest do
         )
 
       for target <- default_targets() do
-        got = Nx.Defn.jit(&Nx.sign/1, compiler: DarkFlameMaster, target: target).(sign_in)
+        got = Nx.Defn.jit(&Nx.sign/1, compiler: DarkFlameMaster, device: target).(sign_in)
         assert_all_close(got, expected_sign, atol: 1.0e-5, rtol: 1.0e-5)
       end
 
@@ -355,8 +355,8 @@ defmodule DarkFlameMaster.ComplexDtypeTest do
         for target <- default_targets() do
           Dynamic.compile(
             fn x -> Nx.add(Nx.conjugate(x), Complex.new(1.0, -1.0)) end,
-            [DarkFlameMaster.dyn({{:dyn, :n}, 2}, :c64)],
-            target: target
+            [DarkFlameMaster.dyn({:n, 2}, :c64)],
+            device: target
           )
         end
 

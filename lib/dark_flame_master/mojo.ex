@@ -3,8 +3,8 @@ defmodule DarkFlameMaster.Mojo do
   Represents a raw Mojo source block along with its originating Elixir source file and line.
 
   Created by the `~MOJO` sigil in `DarkFlameMaster.Sigil` and accepted by
-  `DarkFlameMaster.compile_mojo/2` and `DarkFlameMaster.CustomKernel.mojo_kernel/2` so Mojo
-  compiler diagnostics map back to the originating Elixir `file:line`.
+  `DarkFlameMaster.compile_mojo/2` and `DarkFlameMaster.mojo_kernel/2` so Mojo compiler
+  diagnostics map back to the originating Elixir `file:line`.
   """
 
   @enforce_keys [:code]
@@ -16,6 +16,7 @@ defmodule DarkFlameMaster.Mojo do
           line: pos_integer() | nil
         }
 
+  @typedoc false
   @type mapping :: {t(), pos_integer()}
 
   @doc """
@@ -25,26 +26,21 @@ defmodule DarkFlameMaster.Mojo do
   def to_code(%__MODULE__{code: code}) when is_binary(code), do: code
   def to_code(code) when is_binary(code), do: code
 
-  @doc """
-  Locates each `%DarkFlameMaster.Mojo{}` origin snippet inside `generated_source` and returns
-  `{mojo, start_line}` mappings (1-based line numbers in `generated_source`).
-
-  Handles verbatim direct compilation, renamed custom kernel `def` headers, and indented
-  `:gpu_launch` blocks. Existing `{mojo, start_line}` tuples are preserved as-is.
-  """
+  @doc false
   @spec locate_mappings(String.t(), [t() | mapping()]) :: [mapping()]
   def locate_mappings(generated_source, origins)
       when is_binary(generated_source) and is_list(origins) do
-    gen_lines = split_lines(generated_source)
-    gen_raw = List.to_tuple(gen_lines)
-    gen_unmangled = gen_lines |> Enum.map(&unmangle_custom_symbol/1) |> List.to_tuple()
+    needs_search? =
+      Enum.any?(origins, fn
+        %__MODULE__{code: code, file: file, line: line}
+        when is_binary(code) and is_binary(file) and is_integer(line) ->
+          code != generated_source
 
-    gen_trimmed =
-      gen_lines
-      |> Enum.map(&(&1 |> unmangle_custom_symbol() |> String.trim()))
-      |> List.to_tuple()
+        _ ->
+          false
+      end)
 
-    total = tuple_size(gen_raw)
+    index = if needs_search?, do: build_search_index(generated_source), else: nil
 
     {mappings_rev, _claimed} =
       Enum.reduce(origins, {[], MapSet.new()}, fn
@@ -59,7 +55,7 @@ defmodule DarkFlameMaster.Mojo do
             count = snippet_line_count(code, generated_source)
             {[{mojo, 1} | acc], claim_range(claimed, 1, count)}
           else
-            case locate_embedded(mojo, gen_raw, gen_unmangled, gen_trimmed, total, claimed) do
+            case locate_embedded(mojo, index, claimed) do
               {adjusted_mojo, start_line, count} ->
                 {[{adjusted_mojo, start_line} | acc], claim_range(claimed, start_line, count)}
 
@@ -75,11 +71,7 @@ defmodule DarkFlameMaster.Mojo do
     Enum.reverse(mappings_rev)
   end
 
-  @doc """
-  Rewrites Mojo compiler diagnostic locations matching `src_path:<mojo_line>:` (with optional
-  column) to include the originating Elixir `file:line` whenever `<mojo_line>` falls within a
-  mapped `%DarkFlameMaster.Mojo{}` range.
-  """
+  @doc false
   @spec map_error_lines(String.t(), String.t(), String.t(), [mapping() | t()]) :: String.t()
   def map_error_lines(error_msg, generated_source, src_path, mappings)
       when is_binary(error_msg) and is_binary(generated_source) and is_binary(src_path) and
@@ -136,6 +128,18 @@ defmodule DarkFlameMaster.Mojo do
     end
   end
 
+  defp build_search_index(generated_source) do
+    gen_lines = split_lines(generated_source)
+    unmangled_list = Enum.map(gen_lines, &unmangle_custom_symbol/1)
+
+    %{
+      raw: List.to_tuple(gen_lines),
+      unmangled: List.to_tuple(unmangled_list),
+      trimmed: unmangled_list |> Enum.map(&String.trim/1) |> List.to_tuple(),
+      total: length(gen_lines)
+    }
+  end
+
   defp resolve_mappings(generated_source, mappings) do
     if Enum.any?(mappings, &match?(%__MODULE__{}, &1)) do
       locate_mappings(generated_source, mappings)
@@ -144,14 +148,7 @@ defmodule DarkFlameMaster.Mojo do
     end
   end
 
-  defp locate_embedded(
-         %__MODULE__{code: code, line: line} = mojo,
-         gen_raw,
-         gen_unmangled,
-         gen_trimmed,
-         total,
-         claimed
-       ) do
+  defp locate_embedded(%__MODULE__{code: code, line: line} = mojo, index, claimed) do
     trimmed = String.trim(code)
 
     if trimmed == "" do
@@ -163,11 +160,11 @@ defmodule DarkFlameMaster.Mojo do
       count = length(target_lines)
 
       start_line =
-        find_line_sequence(gen_raw, total, target_lines, count, claimed) ||
-          find_line_sequence(gen_unmangled, total, target_lines, count, claimed) ||
+        find_line_sequence(index.raw, index.total, target_lines, count, claimed) ||
+          find_line_sequence(index.unmangled, index.total, target_lines, count, claimed) ||
           find_line_sequence(
-            gen_trimmed,
-            total,
+            index.trimmed,
+            index.total,
             Enum.map(target_lines, &String.trim/1),
             count,
             claimed

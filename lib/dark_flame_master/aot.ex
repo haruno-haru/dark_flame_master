@@ -1,40 +1,7 @@
 defmodule DarkFlameMaster.AOT do
-  @moduledoc """
-  Ahead-of-time kernel precompilation support for `mix dfm.compile` and `mix release`.
+  @moduledoc false
 
-  Modules that `use DarkFlameMaster` may declare `@dfm_aot` entries to be precompiled into a
-  self-contained, portable artifact directory (by default `priv/dfm_kernels`) alongside a
-  `manifest.etf` lookup table and the Mojo runtime libraries. At runtime, setting
-  `config :dark_flame_master, precompiled_dir: {:my_app, "priv/dfm_kernels"}` (or
-  `DFM_PRECOMPILED_DIR`) allows `DarkFlameMaster` to load and execute precompiled CPU and GPU
-  kernels without requiring the `mojo` compiler to be installed.
-
-  ## Declaring AOT Targets
-
-      defmodule MyModel do
-        use DarkFlameMaster
-        import Nx.Defn
-
-        @dfm_aot {:forward, [DarkFlameMaster.dyn({{:dyn, :seq}, 2048}, :f32)], target: :gpu}
-
-        defn forward(x), do: Nx.sigmoid(x)
-      end
-
-  Standalone `~MOJO` kernels can also be declared:
-
-      @dfm_aot {:mojo, @scale_add_source, symbol: "scale_add"}
-
-  Global targets can also be configured in `config/config.exs`:
-
-      config :dark_flame_master,
-        precompiled_dir: {:my_app, "priv/dfm_kernels"},
-        aot: [
-          {MyModel, :forward, [DarkFlameMaster.dyn({{:dyn, :seq}, 2048}, :f32)], target: :gpu},
-          {:mojo, MyKernels.scale_add_source(), symbol: "scale_add"}
-        ]
-  """
-
-  alias DarkFlameMaster.{Codegen, CustomKernel, Dynamic, GPU, Mojo, Toolchain}
+  alias DarkFlameMaster.{Codegen, CustomKernel, Dynamic, DynamicTemplate, GPU, Mojo, Toolchain}
 
   @doc false
   defmacro __before_compile__(env) do
@@ -59,19 +26,6 @@ defmodule DarkFlameMaster.AOT do
     end
   end
 
-  @doc """
-  Precompiles a list of AOT kernel specifications into `output_dir`, writing portable shared
-  libraries, Mojo runtime libraries, and `manifest.etf`.
-
-  Does not open a live GPU context during compilation, so GPU targets can be precompiled on
-  headless build hosts when `:target_accelerator` is specified (or natively on GPU hosts).
-
-  Options:
-    * `:output_dir` - destination directory (required if `:precompiled_dir` is not configured)
-    * `:force` - recompile even if already cached in `output_dir` (default `false`)
-    * `:clean` - remove `output_dir` before compiling (default `false`)
-    * `:target_accelerator` - explicit `--target-accelerator` string passed to `mojo build`
-  """
   @spec precompile([term()], keyword()) ::
           {:ok,
            %{
@@ -82,36 +36,98 @@ defmodule DarkFlameMaster.AOT do
            }}
           | {:error, term()}
   def precompile(specs, opts \\ []) when is_list(specs) and is_list(opts) do
-    output_dir =
-      Keyword.get(opts, :output_dir) ||
-        Toolchain.precompiled_dir(opts) ||
-        raise ArgumentError, "precompile/2 requires :output_dir or :precompiled_dir configuration"
+    raw_output_dir =
+      case Keyword.fetch(opts, :output_dir) do
+        {:ok, dir} when is_binary(dir) ->
+          trimmed = String.trim(dir)
 
-    output_dir = Path.expand(output_dir)
+          if trimmed == "" do
+            raise ArgumentError, "precompile/2 :output_dir must be a non-empty path"
+          end
+
+          trimmed
+
+        {:ok, nil} ->
+          Toolchain.precompiled_dir(opts) ||
+            raise ArgumentError,
+                  "precompile/2 requires :output_dir or :precompiled_dir configuration"
+
+        {:ok, other} ->
+          raise ArgumentError,
+                "precompile/2 :output_dir must be a non-empty path string, got: #{inspect(other)}"
+
+        :error ->
+          Toolchain.precompiled_dir(opts) ||
+            raise ArgumentError,
+                  "precompile/2 requires :output_dir or :precompiled_dir configuration"
+      end
+
+    output_dir = Path.expand(raw_output_dir)
     force? = Keyword.get(opts, :force, false)
     clean? = Keyword.get(opts, :clean, false)
-    target_accel = Keyword.get(opts, :target_accelerator)
 
-    if clean? and File.dir?(output_dir) do
-      File.rm_rf!(output_dir)
+    target_accel =
+      Keyword.get(opts, :target_accelerator) ||
+        Toolchain.config_value([], :target_accelerator, "DFM_TARGET_ACCELERATOR")
+
+    raw_target_cpu = Toolchain.config_value(opts, :target_cpu, "DFM_TARGET_CPU")
+    target_features = Keyword.get(opts, :target_features) || Toolchain.target_features([])
+
+    {target_cpu, native_host_cpu?} =
+      case Toolchain.classify_target_cpu(raw_target_cpu) do
+        :default ->
+          default_cpu = Toolchain.default_aot_target_cpu()
+          {default_cpu, is_nil(default_cpu)}
+
+        :native ->
+          {nil, true}
+
+        {:explicit, explicit} ->
+          {explicit, false}
+      end
+
+    # Expand and validate all specs BEFORE touching or cleaning output_dir.
+    normalized = expand_specs(specs)
+    Enum.each(normalized, &validate_spec_before_compile!/1)
+
+    if clean? do
+      expanded_out = Path.expand(output_dir)
+      reject_dangerous_clean_dir!(expanded_out)
+
+      if File.dir?(expanded_out) do
+        clean_aot_output_dir!(expanded_out)
+      end
     end
 
     File.mkdir_p!(output_dir)
 
+    manifest_bag = :ets.new(:dfm_aot_manifest_bag, [:set, :public])
+
     aot_ctx = %{
       output_dir: output_dir,
       force: force?,
-      target_accelerator: target_accel
+      target_accelerator: target_accel,
+      target_cpu: target_cpu,
+      target_features: target_features,
+      native_host_cpu: native_host_cpu?,
+      manifest_bag: manifest_bag
     }
 
-    normalized = expand_specs(specs)
-    do_precompile_all(normalized, aot_ctx)
+    try do
+      with {:ok, summary} <- do_precompile_all(normalized, aot_ctx) do
+        entries =
+          manifest_bag
+          |> :ets.tab2list()
+          |> Enum.map(&elem(&1, 1))
+
+        Toolchain.write_manifest_batch!(output_dir, entries)
+        {:ok, summary}
+      end
+    after
+      :ets.delete(manifest_bag)
+    end
   end
 
-  @doc """
-  Discovers all `__dfm_aot__/0` specifications exported by loaded modules of `otp_app` plus
-  any configured `:aot` entries (from `opts[:aot]` or `Application.get_env(:dark_flame_master, :aot, [])`).
-  """
   @spec discover_specs(atom() | nil, keyword()) :: [term()]
   def discover_specs(otp_app \\ nil, opts \\ []) do
     app_modules =
@@ -180,7 +196,7 @@ defmodule DarkFlameMaster.AOT do
       entry = %{
         kind: :runtime,
         label: "DarkFlameMaster.GPU runtime",
-        target: :gpu,
+        device: :gpu,
         path: rt_build.path,
         cached: rt_build.cached,
         hash: rt_build.hash
@@ -191,15 +207,19 @@ defmodule DarkFlameMaster.AOT do
   end
 
   defp compile_spec({:mojo, source, spec_opts}, aot_ctx) do
-    target = Keyword.get(spec_opts, :target, :cpu)
+    DarkFlameMaster.validate_compile_mojo_opts!(spec_opts, "AOT {:mojo, ...} spec")
     code = Mojo.to_code(source)
     origins = if match?(%Mojo{}, source), do: [source], else: []
-    label = Keyword.get(spec_opts, :symbol) || "raw_mojo"
+    label = Keyword.fetch!(spec_opts, :symbol)
+
+    {compile_opts, spec_aot_ctx} =
+      spec_opts
+      |> Keyword.put(:device, :cpu)
+      |> apply_aot_target_opts(aot_ctx)
 
     compile_opts =
-      spec_opts
-      |> Keyword.put(:target, target)
-      |> Keyword.put(:aot_build, aot_ctx)
+      compile_opts
+      |> Keyword.put(:aot_build, spec_aot_ctx)
       |> then(fn o -> if origins == [], do: o, else: Keyword.put(o, :source_origins, origins) end)
 
     with {:ok, build} <- Toolchain.compile_shared_lib(code, compile_opts) do
@@ -207,27 +227,29 @@ defmodule DarkFlameMaster.AOT do
        %{
          kind: :mojo,
          label: to_string(label),
-         target: target,
+         device: :cpu,
          path: build.path,
          cached: build.cached,
          hash: build.hash
-       }, target == :gpu}
+       }, false}
     end
   end
 
   defp compile_spec({fun, template_args, spec_opts}, aot_ctx) when is_function(fun) do
-    target = Keyword.get(spec_opts, :target, :cpu)
-    opts = Keyword.put(spec_opts, :target, target)
-    {graph, _schema} = Dynamic.build_graph(fun, template_args, opts)
-    source = Codegen.generate(graph, opts)
+    norm_opts = Dynamic.normalize_opts!(spec_opts)
+    device = Keyword.fetch!(norm_opts, :device)
+    {graph, _schema} = Dynamic.build_graph(fun, template_args, norm_opts)
+    source = Codegen.generate(graph, norm_opts)
     origins = CustomKernel.source_origins(graph)
 
+    {compile_opts, spec_aot_ctx} = apply_aot_target_opts(norm_opts, aot_ctx)
+
     compile_opts =
-      opts
-      |> Keyword.put(:aot_build, aot_ctx)
+      compile_opts
+      |> Keyword.put(:aot_build, spec_aot_ctx)
       |> then(fn o -> if origins == [], do: o, else: Keyword.put(o, :source_origins, origins) end)
 
-    needs_rt? = target == :gpu or Codegen.CPU.needs_cpu_ctx?(graph)
+    needs_rt? = device == :gpu or Codegen.CPU.needs_cpu_ctx?(graph)
     label = format_fun_label(fun)
 
     with {:ok, build} <- Toolchain.compile_shared_lib(source, compile_opts) do
@@ -235,7 +257,7 @@ defmodule DarkFlameMaster.AOT do
        %{
          kind: :defn,
          label: label,
-         target: target,
+         device: device,
          path: build.path,
          cached: build.cached,
          hash: build.hash
@@ -253,6 +275,154 @@ defmodule DarkFlameMaster.AOT do
     {:error, "unsupported AOT spec: #{inspect(other)}"}
   end
 
+  defp validate_spec_before_compile!({:mojo, _source, spec_opts}) do
+    DarkFlameMaster.validate_compile_mojo_opts!(spec_opts, "AOT {:mojo, ...} spec")
+  end
+
+  defp validate_spec_before_compile!({fun, _template_args, spec_opts}) when is_function(fun) do
+    _ = Dynamic.normalize_opts!(spec_opts)
+    :ok
+  end
+
+  defp validate_spec_before_compile!({mod, fun_name, template_args, spec_opts})
+       when is_atom(mod) and is_atom(fun_name) and is_list(template_args) do
+    _ = Dynamic.normalize_opts!(spec_opts)
+    :ok
+  end
+
+  defp validate_spec_before_compile!(other) do
+    raise ArgumentError, "unsupported AOT spec: #{inspect(other)}"
+  end
+
+  # Cleans ONLY DarkFlameMaster AOT artifacts inside `output_dir` (never `File.rm_rf!(output_dir)`
+  # itself) and refuses dangerous roots (`/`, `$HOME`, project root/ancestors, bare `priv/`).
+  defp clean_aot_output_dir!(output_dir) do
+    expanded = Path.expand(output_dir)
+    reject_dangerous_clean_dir!(expanded)
+
+    entries =
+      case File.ls(expanded) do
+        {:ok, list} ->
+          list
+
+        {:error, reason} ->
+          raise ArgumentError,
+                "refusing to clean #{inspect(expanded)}: cannot read directory (#{inspect(reason)})"
+      end
+
+    if entries != [] do
+      manifest_path = Path.join(expanded, "manifest.etf")
+      has_manifest? = File.regular?(manifest_path)
+      has_dfm_libs? = Enum.any?(entries, &String.starts_with?(&1, "libdfm_"))
+
+      unless has_manifest? or has_dfm_libs? do
+        raise ArgumentError,
+              "refusing to clean #{inspect(expanded)}: directory is non-empty and does not contain manifest.etf or DarkFlameMaster libraries"
+      end
+
+      manifest_files =
+        case Toolchain.read_manifest(expanded) do
+          %{entries: map} when is_map(map) ->
+            map
+            |> Map.values()
+            |> Enum.filter(fn name ->
+              is_binary(name) and name not in ["", ".", ".."] and Path.basename(name) == name and
+                dfm_artifact_entry?(name)
+            end)
+
+          _ ->
+            []
+        end
+
+      owned_entries =
+        (entries |> Enum.filter(&dfm_artifact_entry?/1)) ++
+          ["manifest.etf" | manifest_files]
+
+      owned_entries
+      |> Enum.uniq()
+      |> Enum.each(fn name ->
+        target = Path.join(expanded, name)
+        if File.exists?(target), do: File.rm_rf!(target)
+      end)
+    end
+
+    :ok
+  end
+
+  defp dfm_library_entry?(name) when is_binary(name) do
+    String.starts_with?(name, "libdfm_") or
+      Enum.any?(Toolchain.runtime_lib_stems(), fn stem ->
+        String.starts_with?(name, stem <> ".")
+      end)
+  end
+
+  defp dfm_artifact_entry?("manifest.etf"), do: true
+  defp dfm_artifact_entry?(".tmp"), do: true
+
+  defp dfm_artifact_entry?(name) when is_binary(name) do
+    String.starts_with?(name, ".manifest.etf.") or dfm_library_entry?(name)
+  end
+
+  defp reject_dangerous_clean_dir!(expanded) do
+    real_target = Toolchain.resolve_real_path(expanded)
+    cwd = Toolchain.resolve_real_path(File.cwd!())
+    home = System.user_home() && Toolchain.resolve_real_path(System.user_home())
+    bare_priv = Toolchain.resolve_real_path(Path.join(cwd, "priv"))
+
+    cond do
+      real_target == "/" ->
+        raise ArgumentError, "refusing to clean filesystem root \"/\""
+
+      home != nil and real_target == home ->
+        raise ArgumentError, "refusing to clean user home directory #{inspect(expanded)}"
+
+      real_target == cwd or String.starts_with?(cwd, real_target <> "/") ->
+        raise ArgumentError,
+              "refusing to clean project directory or ancestor #{inspect(expanded)}"
+
+      real_target == bare_priv ->
+        raise ArgumentError,
+              "refusing to clean bare priv directory #{inspect(expanded)}; use a dedicated subdirectory such as priv/dfm_kernels"
+
+      true ->
+        :ok
+    end
+  end
+
+  defp apply_aot_target_opts(opts, aot_ctx) do
+    {resolved_cpu, native_cpu?} =
+      case Toolchain.classify_target_cpu(Keyword.get(opts, :target_cpu)) do
+        :default ->
+          {aot_ctx[:target_cpu], Map.get(aot_ctx, :native_host_cpu, false)}
+
+        :native ->
+          {nil, true}
+
+        {:explicit, explicit} ->
+          {explicit, false}
+      end
+
+    spec_aot_ctx = %{
+      aot_ctx
+      | target_cpu: resolved_cpu,
+        native_host_cpu: native_cpu?
+    }
+
+    updated_opts =
+      opts
+      |> Keyword.delete(:target_cpu)
+      |> then(fn o ->
+        if resolved_cpu, do: Keyword.put(o, :target_cpu, resolved_cpu), else: o
+      end)
+      |> then(fn o ->
+        if aot_ctx[:target_features],
+          do: Keyword.put_new(o, :target_features, aot_ctx.target_features),
+          else: o
+      end)
+
+    {updated_opts, spec_aot_ctx}
+  end
+
   defp expand_specs(specs) do
     Enum.flat_map(specs, fn
       {mod, :__dfm_aot__, []} when is_atom(mod) ->
@@ -264,18 +434,18 @@ defmodule DarkFlameMaster.AOT do
 
       {mod, fun_name, template_args}
       when is_atom(mod) and is_atom(fun_name) and is_list(template_args) ->
-        [{mod, fun_name, template_args, []}]
+        [{mod, fun_name, normalize_template_specs(template_args), []}]
 
       {mod, fun_name, template_args, opts}
       when is_atom(mod) and is_atom(fun_name) and is_list(template_args) and is_list(opts) ->
-        [{mod, fun_name, template_args, opts}]
+        [{mod, fun_name, normalize_template_specs(template_args), opts}]
 
       {fun, template_args} when is_function(fun) and is_list(template_args) ->
-        [{fun, template_args, []}]
+        [{fun, normalize_template_specs(template_args), []}]
 
       {fun, template_args, opts}
       when is_function(fun) and is_list(template_args) and is_list(opts) ->
-        [{fun, template_args, opts}]
+        [{fun, normalize_template_specs(template_args), opts}]
 
       {:mojo, source} ->
         [{:mojo, source, []}]
@@ -287,6 +457,51 @@ defmodule DarkFlameMaster.AOT do
         [other]
     end)
   end
+
+  # Supports plain-data template specs in config/config.exs (evaluated before deps compile):
+  # `{:dyn, shape, type}`, `{:dyn, shape, type, opts}`, `{:template, shape, type}`, and
+  # `{:template, shape, type, opts}`.
+  defp normalize_template_specs(args) when is_list(args) do
+    Enum.map(args, &normalize_template_node/1)
+  end
+
+  defp normalize_template_node({:dyn, shape, type}) when is_tuple(shape) do
+    DynamicTemplate.new(shape, type, [])
+  end
+
+  defp normalize_template_node({:dyn, shape, type, opts})
+       when is_tuple(shape) and is_list(opts) do
+    DynamicTemplate.new(shape, type, opts)
+  end
+
+  defp normalize_template_node(tuple) when is_tuple(tuple) and elem(tuple, 0) == :dyn do
+    raise ArgumentError,
+          "invalid plain-data :dyn AOT spec #{inspect(tuple)}; expected {:dyn, shape_tuple, type} or {:dyn, shape_tuple, type, opts}"
+  end
+
+  defp normalize_template_node({:template, shape, type}) when is_tuple(shape) do
+    Nx.template(shape, type)
+  end
+
+  defp normalize_template_node({:template, shape, type, opts})
+       when is_tuple(shape) and is_list(opts) do
+    Nx.template(shape, type, opts)
+  end
+
+  defp normalize_template_node(tuple) when is_tuple(tuple) and elem(tuple, 0) == :template do
+    raise ArgumentError,
+          "invalid plain-data :template AOT spec #{inspect(tuple)}; expected {:template, shape_tuple, type} or {:template, shape_tuple, type, opts}"
+  end
+
+  defp normalize_template_node(tuple) when is_tuple(tuple) do
+    tuple |> Tuple.to_list() |> Enum.map(&normalize_template_node/1) |> List.to_tuple()
+  end
+
+  defp normalize_template_node(map) when is_map(map) and not is_struct(map) do
+    Map.new(map, fn {k, v} -> {k, normalize_template_node(v)} end)
+  end
+
+  defp normalize_template_node(other), do: other
 
   defp normalize_module_spec(_mod, {:mojo, source}), do: {:mojo, source, []}
   defp normalize_module_spec(_mod, {:mojo, source, opts}), do: {:mojo, source, opts}

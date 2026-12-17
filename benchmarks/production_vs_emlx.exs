@@ -312,11 +312,12 @@ defmodule ProductionBench do
     end)
   end
 
-  defp to_dfm_gpu(list), do: Enum.map(list, &Nx.backend_copy(&1, DarkFlameMaster.Backend))
+  defp to_dfm_gpu(list),
+    do: Enum.map(list, &Nx.backend_copy(&1, {DarkFlameMaster.Backend, device: :gpu}))
 
   def run do
     {:ok, mojo_ver} = DarkFlameMaster.mojo_version()
-    IO.puts("Mojo: #{mojo_ver} | CPUs: #{DarkFlameMaster.NIF.cpu_count()} | EMLX: #{Application.spec(:emlx, :vsn)}")
+    IO.puts("Mojo: #{mojo_ver} | CPUs: #{:erlang.system_info(:logical_processors_available)} | EMLX: #{Application.spec(:emlx, :vsn)}")
     IO.puts(String.duplicate("=", 122))
 
     IO.puts(
@@ -397,7 +398,7 @@ defmodule ProductionBench do
       llama_block(a, b, c, dd, e, f, h, i, j, k, n_heads: heads)
     end
 
-    x_dfm = Nx.backend_copy(x_emlx, DarkFlameMaster.Backend)
+    x_dfm = Nx.backend_copy(x_emlx, {DarkFlameMaster.Backend, device: :gpu})
     layers_dfm = Enum.map(layers_emlx, &to_dfm_gpu/1)
 
     [n1e, wqe, wke, wve, woe, n2e, wge, wue, wde] = hd(layers_emlx)
@@ -410,7 +411,7 @@ defmodule ProductionBench do
         fun,
         [x_dfm, n1d, wqd, wkd, wvd, wod, n2d, wgd, wud, wdd],
         compiler: DarkFlameMaster,
-        target: :gpu,
+        device: :gpu,
         sync: false
       )
 
@@ -430,7 +431,7 @@ defmodule ProductionBench do
           dfm_fn.(h, n1, wq, wk, wv, wo, n2, wg, wu, wd)
         end)
 
-      :ok = DarkFlameMaster.sync()
+      :ok = DarkFlameMaster.GPU.sync()
       out
     end
 
@@ -472,8 +473,8 @@ defmodule ProductionBench do
         {[w, b, g], k}
       end)
 
-    h_dfm = Nx.backend_copy(h_emlx, DarkFlameMaster.Backend)
-    a_dfm = Nx.backend_copy(a_emlx, DarkFlameMaster.Backend)
+    h_dfm = Nx.backend_copy(h_emlx, {DarkFlameMaster.Backend, device: :gpu})
+    a_dfm = Nx.backend_copy(a_emlx, {DarkFlameMaster.Backend, device: :gpu})
     layers_dfm = Enum.map(layers_emlx, &to_dfm_gpu/1)
 
     [we, be, ge] = hd(layers_emlx)
@@ -484,7 +485,7 @@ defmodule ProductionBench do
     dfm_fn =
       Nx.Defn.compile(&gcn_layer/5, [h_dfm, a_dfm, wd, bd, gd],
         compiler: DarkFlameMaster,
-        target: :gpu,
+        device: :gpu,
         sync: false
       )
 
@@ -496,7 +497,7 @@ defmodule ProductionBench do
 
     run_dfm = fn ->
       out = Enum.reduce(layers_dfm, h_dfm, fn [w, b, g], h -> dfm_fn.(h, a_dfm, w, b, g) end)
-      :ok = DarkFlameMaster.sync()
+      :ok = DarkFlameMaster.GPU.sync()
       out
     end
 
@@ -572,7 +573,7 @@ defmodule ProductionBench do
     args_dfm = to_dfm_gpu(args_emlx)
 
     emlx_fn = Nx.Defn.compile(&fused_rope_qk/4, args_emlx, compiler: EMLX)
-    dfm_fn = Nx.Defn.compile(&fused_rope_qk/4, args_dfm, compiler: DarkFlameMaster, target: :gpu, sync: true)
+    dfm_fn = Nx.Defn.compile(&fused_rope_qk/4, args_dfm, compiler: DarkFlameMaster, device: :gpu, sync: true)
 
     {ref_q, ref_k} = apply(emlx_fn, args_emlx)
     sync_emlx(ref_q)
@@ -644,7 +645,7 @@ defmodule ProductionBench do
     args_dfm = to_dfm_gpu(args_bin)
 
     emlx_fn = Nx.Defn.compile(fun, args_emlx, compiler: EMLX)
-    dfm_fn = Nx.Defn.compile(fun, args_dfm, compiler: DarkFlameMaster, target: :gpu, sync: true)
+    dfm_fn = Nx.Defn.compile(fun, args_dfm, compiler: DarkFlameMaster, device: :gpu, sync: true)
 
     ref = apply(emlx_fn, args_emlx)
     sync_emlx(ref)

@@ -1,34 +1,19 @@
 defmodule DarkFlameMaster.DynamicTemplate do
-  @moduledoc """
-  Describes a tensor argument template with one or more runtime dynamic dimensions (e.g.
-  `DarkFlameMaster.dyn({{:dyn, :seq}, 2048}, :f32)`) for semi-dynamic compilation via
-  `DarkFlameMaster.compile/3`.
-
-  Dynamic templates can be placed anywhere inside nested `Nx.Container` argument structures
-  (lists, tuples, maps, structs) alongside concrete `%Nx.Tensor{}` weights or static
-  `Nx.template/2` tensors.
-  """
+  @moduledoc false
 
   @enforce_keys [:shape, :type]
   defstruct [:shape, :type, names: nil]
 
-  @type axis :: pos_integer() | {:dyn, atom()}
+  @type axis :: pos_integer() | atom()
   @type t :: %__MODULE__{
           shape: tuple(),
           type: DarkFlameMaster.Types.nx_type(),
           names: [atom() | nil] | nil
         }
 
-  @doc """
-  Creates a dynamic tensor template.
-
-  ## Examples
-
-      DarkFlameMaster.dyn({{:dyn, :seq}, 2048}, :f32)
-      DarkFlameMaster.dyn({{:dyn, :batch}, {:dyn, :seq}, 16, 128}, :f32)
-  """
   @spec new(tuple(), term(), keyword()) :: t()
   def new(shape, type, opts \\ []) when is_tuple(shape) and is_list(opts) do
+    opts = Keyword.validate!(opts, names: nil)
     nx_type = Nx.Type.normalize!(type)
     axes = Tuple.to_list(shape)
 
@@ -36,12 +21,12 @@ defmodule DarkFlameMaster.DynamicTemplate do
       d when is_integer(d) and d >= 1 ->
         :ok
 
-      {:dyn, name} when is_atom(name) ->
+      name when is_atom(name) and name not in [nil, true, false] ->
         :ok
 
       other ->
         raise ArgumentError,
-              "invalid axis in dynamic template #{inspect(shape)}: expected positive integer or {:dyn, atom}, got #{inspect(other)}"
+              "invalid axis in dynamic template #{inspect(shape)}: expected a positive integer or atom symbol name (e.g. {:seq, 2048}), got #{inspect(other)}"
     end)
 
     names = Keyword.get(opts, :names)
@@ -54,31 +39,18 @@ defmodule DarkFlameMaster.DynamicTemplate do
     %__MODULE__{shape: shape, type: nx_type, names: names}
   end
 
-  @doc "Instantiates a concrete `Nx.template/2` by substituting symbol names from `bindings`."
   @spec instantiate(t(), %{optional(atom()) => pos_integer()}) :: Nx.Tensor.t()
   def instantiate(%__MODULE__{shape: shape, type: type, names: names}, bindings) do
     concrete_shape =
       shape
       |> Tuple.to_list()
       |> Enum.map(fn
-        {:dyn, name} -> Map.fetch!(bindings, name)
+        name when is_atom(name) -> Map.fetch!(bindings, name)
         d when is_integer(d) -> d
       end)
       |> List.to_tuple()
 
     opts = if names, do: [names: names], else: []
     Nx.template(concrete_shape, type, opts)
-  end
-
-  @doc "Converts a dynamic template's shape into a symbolic `SymDim` shape tuple using `sym_index`."
-  @spec to_sym_shape(t(), %{optional(atom()) => non_neg_integer()}) :: tuple()
-  def to_sym_shape(%__MODULE__{shape: shape}, sym_index) do
-    shape
-    |> Tuple.to_list()
-    |> Enum.map(fn
-      {:dyn, name} -> DarkFlameMaster.SymDim.sym(Map.fetch!(sym_index, name))
-      d when is_integer(d) -> d
-    end)
-    |> List.to_tuple()
   end
 end

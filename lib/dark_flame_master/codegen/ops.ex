@@ -1,7 +1,5 @@
 defmodule DarkFlameMaster.Codegen.Ops do
-  @moduledoc """
-  Shared Mojo 1.2 expression and indexing emitters used by both CPU and GPU backends.
-  """
+  @moduledoc false
 
   alias DarkFlameMaster.{SymDim, Types}
 
@@ -160,6 +158,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     all_nodes = graph.nodes
 
     e5m2_imports = if graph_uses_e5m2?(graph), do: ["isnan"], else: []
+    ftoi_imports = if graph_uses_ftoi?(graph), do: ["isnan", "isinf"], else: []
 
     complex_helper_math_imports =
       graph
@@ -167,6 +166,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
       |> Enum.flat_map(&Map.get(@complex_helper_math, &1, []))
 
     (e5m2_imports ++
+       ftoi_imports ++
        complex_helper_math_imports ++
        Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
          {:fused_elem, st} ->
@@ -230,7 +230,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
   end
 
   defp node_math_imports(%{op: :remainder, type: type}, _all_nodes) do
-    if Types.float_type?(type), do: ["trunc", "isnan", "isinf"], else: []
+    if Types.float_type?(type), do: ["isnan", "isinf"], else: []
   end
 
   defp node_math_imports(%{op: :round, type: type}, _all_nodes) do
@@ -289,18 +289,57 @@ defmodule DarkFlameMaster.Codegen.Ops do
     graph_uses_e5m2?(graph) or
       Enum.any?(DarkFlameMaster.Graph.all_stages(graph), fn
         {:fused_elem, st} ->
-          Enum.any?(st.nodes, &(&1.op == :bitcast))
+          Enum.any?(st.nodes, fn n ->
+            n.op == :bitcast or (n.op == :remainder and Types.float_type?(n.type))
+          end)
 
         {:dot_fused, st} ->
-          Enum.any?(st.epilogue.nodes, &(&1.op == :bitcast))
+          Enum.any?(st.epilogue.nodes, fn n ->
+            n.op == :bitcast or (n.op == :remainder and Types.float_type?(n.type))
+          end)
 
         {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
-          Enum.any?(red.nodes, &(&1.op == :bitcast))
+          Enum.any?(red.nodes, fn n ->
+            n.op == :bitcast or (n.op == :remainder and Types.float_type?(n.type))
+          end)
 
         _ ->
           false
       end)
   end
+
+  defp graph_uses_ftoi?(graph) do
+    Enum.any?(DarkFlameMaster.Graph.all_stages(graph), fn
+      {:fused_elem, st} ->
+        Enum.any?(st.nodes, &ftoi_node?(&1, graph.nodes))
+
+      {:dot_fused, st} ->
+        Enum.any?(st.epilogue.nodes, &ftoi_node?(&1, graph.nodes))
+
+      {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
+        Enum.any?(red.nodes, &ftoi_node?(&1, red.all_nodes))
+
+      {:concatenate, st} ->
+        Types.int_type?(st.type) and
+          Enum.any?(st.inputs, fn inp ->
+            Types.float_type?(inp.type) or Types.complex_type?(inp.type)
+          end)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp ftoi_node?(%{op: :as_type, args: [cid], type: dst_t}, all_nodes) do
+    if Types.int_type?(dst_t) do
+      src_t = Map.fetch!(all_nodes, cid).type
+      Types.float_type?(src_t) or Types.complex_type?(src_t)
+    else
+      false
+    end
+  end
+
+  defp ftoi_node?(_, _all_nodes), do: false
 
   defp graph_uses_e5m2?(graph) do
     Enum.any?(Map.values(graph.nodes), &(&1.type == {:f, 8})) or
@@ -328,7 +367,11 @@ defmodule DarkFlameMaster.Codegen.Ops do
       if(MapSet.member?(needed_set, :round), do: round_helper_def()),
       if(MapSet.member?(needed_set, :sdiv), do: sdiv_helper_def()),
       if(MapSet.member?(needed_set, :srem), do: srem_helper_def()),
-      if(MapSet.member?(needed_set, :frem), do: frem_helper_def()),
+      if(MapSet.member?(needed_set, :udiv), do: udiv_helper_def()),
+      if(MapSet.member?(needed_set, :urem), do: urem_helper_def()),
+      if(MapSet.member?(needed_set, :frem_f32), do: frem_f32_helper_def()),
+      if(MapSet.member?(needed_set, :frem_f64), do: frem_f64_helper_def()),
+      if(MapSet.member?(needed_set, :ftoi), do: ftoi_helper_def()),
       if(MapSet.member?(needed_set, :fmax), do: fmax_helper_def()),
       if(MapSet.member?(needed_set, :fmin), do: fmin_helper_def()),
       if(MapSet.member?(needed_set, :fsign), do: fsign_helper_def())
@@ -346,9 +389,11 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
   defp collect_needed_helpers(graph) do
     e5m2_helpers = if graph_uses_e5m2?(graph), do: [:f32_to_e5m2], else: []
+    ftoi_helpers = if graph_uses_ftoi?(graph), do: [:ftoi], else: []
 
     direct =
       (e5m2_helpers ++
+         ftoi_helpers ++
          Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
            {:fused_elem, st} ->
              Enum.flat_map(st.nodes, &node_helpers/1)
@@ -417,13 +462,15 @@ defmodule DarkFlameMaster.Codegen.Ops do
   defp node_helpers(%{op: :round, type: t}), do: if(Types.float_type?(t), do: [:round], else: [])
 
   defp node_helpers(%{op: :quotient, type: t}),
-    do: if(Types.signed_int_type?(t), do: [:sdiv], else: [])
+    do: if(Types.signed_int_type?(t), do: [:sdiv], else: [:udiv])
+
+  defp node_helpers(%{op: :remainder, type: {:f, 64}}), do: [:frem_f64]
 
   defp node_helpers(%{op: :remainder, type: t}) do
     cond do
-      Types.float_type?(t) -> [:frem]
+      Types.float_type?(t) -> [:frem_f32]
       Types.signed_int_type?(t) -> [:srem]
-      true -> []
+      true -> [:urem]
     end
   end
 
@@ -516,10 +563,16 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_sdiv[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_signed():
-        var q = a // b
-        var r = a % b
-        var adj = (r.ne(SIMD[dt, W](0)) & ((a ^ b).lt(SIMD[dt, W](0)))).cast[dt]()
-        return q + adj
+        var zero = SIMD[dt, W](0)
+        var one = SIMD[dt, W](1)
+        var neg1 = SIMD[dt, W](-1)
+        var is_zero = b.eq(zero)
+        var is_ovf = a.eq(SIMD[dt, W](Scalar[dt].MIN)) & b.eq(neg1)
+        var safe_b = (is_zero | is_ovf).select(one, b)
+        var q = a // safe_b
+        var r = a % safe_b
+        var adj = (r.ne(zero) & ((a ^ safe_b).lt(zero))).cast[dt]()
+        return is_zero.select(zero, is_ovf.select(a, q + adj))
     """
     |> String.trim_trailing()
   end
@@ -528,19 +581,198 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_srem[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_signed():
-        var r = a % b
-        var fix = r.ne(SIMD[dt, W](0)) & ((a ^ b).lt(SIMD[dt, W](0)))
-        return r - fix.select(b, SIMD[dt, W](0))
+        var zero = SIMD[dt, W](0)
+        var one = SIMD[dt, W](1)
+        var neg1 = SIMD[dt, W](-1)
+        var is_zero = b.eq(zero)
+        var is_ovf = a.eq(SIMD[dt, W](Scalar[dt].MIN)) & b.eq(neg1)
+        var safe_b = (is_zero | is_ovf).select(one, b)
+        var r = a % safe_b
+        var fix = r.ne(zero) & ((a ^ safe_b).lt(zero))
+        return (is_zero | is_ovf).select(zero, r - fix.select(safe_b, zero))
     """
     |> String.trim_trailing()
   end
 
-  defp frem_helper_def do
+  defp udiv_helper_def do
     """
     @inline(.always)
-    def _dfm_frem[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
-        var inf_res = isnan(a).select(a, isinf(a).select(a - a, a))
-        return isinf(b).select(inf_res, a - trunc(a / b) * b)
+    def _dfm_udiv[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_unsigned():
+        var zero = SIMD[dt, W](0)
+        var one = SIMD[dt, W](1)
+        var is_zero = b.eq(zero)
+        var safe_b = is_zero.select(one, b)
+        return is_zero.select(zero, a // safe_b)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp urem_helper_def do
+    """
+    @inline(.always)
+    def _dfm_urem[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_unsigned():
+        var zero = SIMD[dt, W](0)
+        var one = SIMD[dt, W](1)
+        var is_zero = b.eq(zero)
+        var safe_b = is_zero.select(one, b)
+        return is_zero.select(zero, a % safe_b)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp frem_f32_helper_def do
+    """
+    @inline(.always)
+    def _dfm_frem_f32_scalar(a: Float32, b: Float32) -> Float32:
+        if isnan(a) or isnan(b) or isinf(a) or b == Float32(0.0):
+            return Float32(0.0) / Float32(0.0)
+        if isinf(b):
+            return a
+        var ua = bitcast[DType.uint32, 1](a)
+        var ub = bitcast[DType.uint32, 1](b)
+        var sign = ua & UInt32(0x80000000)
+        ua &= UInt32(0x7FFFFFFF)
+        ub &= UInt32(0x7FFFFFFF)
+        if ua < ub:
+            return a
+        if ua == ub:
+            return bitcast[DType.float32, 1](sign)
+        var ea = Int(ua >> 23)
+        var eb = Int(ub >> 23)
+        var ma: UInt32
+        var mb: UInt32
+        if ea == 0:
+            ma = ua
+            ea = 1
+            while (ma & UInt32(0x00800000)) == 0:
+                ma <<= 1
+                ea -= 1
+        else:
+            ma = (ua & UInt32(0x007FFFFF)) | UInt32(0x00800000)
+        if eb == 0:
+            mb = ub
+            eb = 1
+            while (mb & UInt32(0x00800000)) == 0:
+                mb <<= 1
+                eb -= 1
+        else:
+            mb = (ub & UInt32(0x007FFFFF)) | UInt32(0x00800000)
+        var n = ea - eb
+        while n > 0:
+            if ma >= mb:
+                ma -= mb
+                if ma == 0:
+                    return bitcast[DType.float32, 1](sign)
+            ma <<= 1
+            n -= 1
+        if ma >= mb:
+            ma -= mb
+            if ma == 0:
+                return bitcast[DType.float32, 1](sign)
+        var e = eb
+        while (ma & UInt32(0x00800000)) == 0:
+            ma <<= 1
+            e -= 1
+        if e <= 0:
+            ma >>= UInt32(1 - e)
+            e = 0
+        else:
+            ma &= UInt32(0x007FFFFF)
+        return bitcast[DType.float32, 1](sign | (UInt32(e) << 23) | ma)
+
+    @inline(.always)
+    def _dfm_frem_f32[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var out = SIMD[dt, W]()
+        comptime for i in range(W):
+            out[i] = _dfm_frem_f32_scalar(a[i].cast[DType.float32](), b[i].cast[DType.float32]()).cast[dt]()
+        return out
+    """
+    |> String.trim_trailing()
+  end
+
+  defp frem_f64_helper_def do
+    """
+    @inline(.always)
+    def _dfm_frem_f64_scalar(a: Float64, b: Float64) -> Float64:
+        if isnan(a) or isnan(b) or isinf(a) or b == Float64(0.0):
+            return Float64(0.0) / Float64(0.0)
+        if isinf(b):
+            return a
+        var ua = bitcast[DType.uint64, 1](a)
+        var ub = bitcast[DType.uint64, 1](b)
+        var sign = ua & UInt64(0x8000000000000000)
+        ua &= UInt64(0x7FFFFFFFFFFFFFFF)
+        ub &= UInt64(0x7FFFFFFFFFFFFFFF)
+        if ua < ub:
+            return a
+        if ua == ub:
+            return bitcast[DType.float64, 1](sign)
+        var ea = Int(ua >> 52)
+        var eb = Int(ub >> 52)
+        var ma: UInt64
+        var mb: UInt64
+        if ea == 0:
+            ma = ua
+            ea = 1
+            while (ma & UInt64(0x0010000000000000)) == 0:
+                ma <<= 1
+                ea -= 1
+        else:
+            ma = (ua & UInt64(0x000FFFFFFFFFFFFF)) | UInt64(0x0010000000000000)
+        if eb == 0:
+            mb = ub
+            eb = 1
+            while (mb & UInt64(0x0010000000000000)) == 0:
+                mb <<= 1
+                eb -= 1
+        else:
+            mb = (ub & UInt64(0x000FFFFFFFFFFFFF)) | UInt64(0x0010000000000000)
+        var n = ea - eb
+        while n > 0:
+            if ma >= mb:
+                ma -= mb
+                if ma == 0:
+                    return bitcast[DType.float64, 1](sign)
+            ma <<= 1
+            n -= 1
+        if ma >= mb:
+            ma -= mb
+            if ma == 0:
+                return bitcast[DType.float64, 1](sign)
+        var e = eb
+        while (ma & UInt64(0x0010000000000000)) == 0:
+            ma <<= 1
+            e -= 1
+        if e <= 0:
+            ma >>= UInt64(1 - e)
+            e = 0
+        else:
+            ma &= UInt64(0x000FFFFFFFFFFFFF)
+        return bitcast[DType.float64, 1](sign | (UInt64(e) << 52) | ma)
+
+    @inline(.always)
+    def _dfm_frem_f64[W: SIMDLength](a: SIMD[DType.float64, W], b: SIMD[DType.float64, W]) -> SIMD[DType.float64, W]:
+        var out = SIMD[DType.float64, W]()
+        comptime for i in range(W):
+            out[i] = _dfm_frem_f64_scalar(a[i], b[i])
+        return out
+    """
+    |> String.trim_trailing()
+  end
+
+  defp ftoi_helper_def do
+    """
+    @inline(.always)
+    def _dfm_ftoi[dst_dt: DType, src_dt: DType, W: SIMDLength](x: SIMD[src_dt, W]) -> SIMD[dst_dt, W] where src_dt.is_floating_point() and dst_dt.is_integral():
+        var z = SIMD[dst_dt, W](0)
+        var lo = SIMD[dst_dt, W](Scalar[dst_dt].MIN)
+        var hi = SIMD[dst_dt, W](Scalar[dst_dt].MAX)
+        var is_nan = isnan(x)
+        var is_ninf = isinf(x) & x.lt(SIMD[src_dt, W](0.0))
+        var is_pinf = isinf(x) & x.gt(SIMD[src_dt, W](0.0))
+        var safe = (is_nan | is_ninf | is_pinf).select(SIMD[src_dt, W](0.0), x)
+        var raw = safe.cast[dst_dt]()
+        return is_nan.select(z, is_ninf.select(lo, is_pinf.select(hi, raw)))
     """
     |> String.trim_trailing()
   end
@@ -1323,14 +1555,17 @@ defmodule DarkFlameMaster.Codegen.Ops do
         [l, r] = node.args
 
         cond do
+          node.type == {:f, 64} ->
+            wrap_out.("_dfm_frem_f64(#{c_ref.(l)}, #{c_ref.(r)})")
+
           Types.float_type?(node.type) ->
-            wrap_out.("_dfm_frem(#{c_ref.(l)}, #{c_ref.(r)})")
+            wrap_out.("_dfm_frem_f32(#{c_ref.(l)}, #{c_ref.(r)})")
 
           Types.signed_int_type?(node.type) ->
             "_dfm_srem(#{ref_fn.(l)}, #{ref_fn.(r)})"
 
           true ->
-            "((#{ref_fn.(l)}) % (#{ref_fn.(r)}))"
+            "_dfm_urem(#{ref_fn.(l)}, #{ref_fn.(r)})"
         end
 
       :quotient ->
@@ -1339,7 +1574,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
         if Types.signed_int_type?(node.type) do
           "_dfm_sdiv(#{ref_fn.(l)}, #{ref_fn.(r)})"
         else
-          "((#{ref_fn.(l)}) // (#{ref_fn.(r)}))"
+          "_dfm_udiv(#{ref_fn.(l)}, #{ref_fn.(r)})"
         end
 
       :bitwise_and ->
@@ -1645,6 +1880,36 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
   defp lit(val, type, nil), do: Types.format_literal(val, type)
   defp lit(val, type, width), do: Types.format_simd_literal(val, type, width)
+
+  @doc """
+  Emits a clamped Int index expression in `[0, max_expr]` that handles `u64` values >= 2^63
+  without signed 64-bit wraparound.
+  """
+  @spec emit_clamped_index(String.t(), Types.nx_type(), String.t()) :: String.t()
+  def emit_clamped_index(val_expr, {:u, 64}, max_expr) do
+    "Int(min(#{val_expr}, UInt64(#{max_expr})))"
+  end
+
+  def emit_clamped_index(val_expr, _type, max_expr) do
+    "min(max(Int(#{val_expr}), 0), #{max_expr})"
+  end
+
+  @doc """
+  Emits bounds-checked Int index lines for scatter ops (`indexed_add` / `indexed_put`) where
+  out-of-range indices (including `u64` >= 2^63) are skipped rather than clamped.
+  """
+  @spec emit_scatter_index_guard(String.t(), Types.nx_type(), String.t(), String.t(), String.t()) ::
+          {String.t(), String.t()}
+  def emit_scatter_index_guard(val_expr, {:u, 64}, bound_expr, var_name, indent) do
+    raw_var = "#{var_name}_u64"
+
+    {"var #{raw_var} = #{val_expr}\n#{indent}var #{var_name} = Int(#{raw_var})",
+     "#{raw_var} >= UInt64(#{bound_expr})"}
+  end
+
+  def emit_scatter_index_guard(val_expr, _type, bound_expr, var_name, _indent) do
+    {"var #{var_name} = Int(#{val_expr})", "#{var_name} < 0 or #{var_name} >= #{bound_expr}"}
+  end
 
   @doc """
   Emits inline scalar Mojo statements evaluating a lowered `:fun` reducer body with arguments

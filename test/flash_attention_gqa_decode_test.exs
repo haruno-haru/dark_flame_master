@@ -285,7 +285,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       k_mqa = Nx.template({2, 1, 64, 64}, :f16)
 
       # 4D MHA BHSD causal
-      g_mha = DarkFlameMaster.to_graph(&mha_4d_bhsd_causal/3, [q, k_mha, k_mha], target: :gpu)
+      g_mha = DarkFlameMaster.to_graph(&mha_4d_bhsd_causal/3, [q, k_mha, k_mha], device: :gpu)
 
       assert [
                {:flash_attention,
@@ -303,7 +303,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       # 4D MHA BSHD absorbs all 4 transposes
       q_bs = Nx.template({2, 64, 16, 64}, :f16)
       k_bs = Nx.template({2, 64, 16, 64}, :f16)
-      g_bshd = DarkFlameMaster.to_graph(&mha_4d_bshd_causal/3, [q_bs, k_bs, k_bs], target: :gpu)
+      g_bshd = DarkFlameMaster.to_graph(&mha_4d_bshd_causal/3, [q_bs, k_bs, k_bs], device: :gpu)
 
       assert [
                {:flash_attention,
@@ -311,7 +311,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
              ] = g_bshd.stages
 
       # 4D GQA repeat_kv completely absorbs repeat broadcasts
-      g_gqa = DarkFlameMaster.to_graph(&gqa_4d_repeat_causal/3, [q, k_gqa, k_gqa], target: :gpu)
+      g_gqa = DarkFlameMaster.to_graph(&gqa_4d_repeat_causal/3, [q, k_gqa, k_gqa], device: :gpu)
 
       assert [
                {:flash_attention,
@@ -323,7 +323,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
       g_gqa_bs =
         DarkFlameMaster.to_graph(&gqa_4d_bshd_repeat_causal/3, [q_bs, k_bs_gqa, k_bs_gqa],
-          target: :gpu
+          device: :gpu
         )
 
       assert [
@@ -334,7 +334,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       # Bumblebee direct-BSHD Nx.dot(..., [0, 2]) + BSHD repeat_kv fuses zero-transpose
       g_bb =
         DarkFlameMaster.to_graph(&bumblebee_bshd_gqa_causal/3, [q_bs, k_bs_gqa, k_bs_gqa],
-          target: :gpu
+          device: :gpu
         )
 
       assert [
@@ -350,7 +350,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
              ] = g_bb.stages
 
       # 5D native GQA fuses and absorbs leading/trailing reshapes
-      g_5d = DarkFlameMaster.to_graph(&gqa_5d_native_causal/3, [q, k_gqa, k_gqa], target: :gpu)
+      g_5d = DarkFlameMaster.to_graph(&gqa_5d_native_causal/3, [q, k_gqa, k_gqa], device: :gpu)
 
       assert [
                {:flash_attention,
@@ -366,7 +366,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
       # Mixed-precision f32 softmax fuses into f16 FlashAttention
       g_mix =
-        DarkFlameMaster.to_graph(&gqa_4d_mixed_f32_softmax/3, [q, k_gqa, k_gqa], target: :gpu)
+        DarkFlameMaster.to_graph(&gqa_4d_mixed_f32_softmax/3, [q, k_gqa, k_gqa], device: :gpu)
 
       assert [
                {:flash_attention,
@@ -374,7 +374,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
              ] = g_mix.stages
 
       # MQA direct broadcast absorbs K/V expansion
-      g_mqa = DarkFlameMaster.to_graph(&mqa_4d_bcast_bidir/3, [q, k_mqa, k_mqa], target: :gpu)
+      g_mqa = DarkFlameMaster.to_graph(&mqa_4d_bcast_bidir/3, [q, k_mqa, k_mqa], device: :gpu)
 
       assert [
                {:flash_attention, %{batch: 2, heads: 16, kv_heads: 1, mask_kind: :none}}
@@ -387,7 +387,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       kc = Nx.template({2, 2, 128, 64}, :bf16)
 
       g_chunk =
-        DarkFlameMaster.to_graph(&gqa_chunked_prefill_causal/3, [qc, kc, kc], target: :gpu)
+        DarkFlameMaster.to_graph(&gqa_chunked_prefill_causal/3, [qc, kc, kc], device: :gpu)
 
       assert [
                {:flash_attention,
@@ -397,7 +397,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       # Short-context decode Skv=64 emits single-split decode with zero combine kernel
       qd_s = Nx.template({1, 16, 1, 80}, :f16)
       kd_s = Nx.template({1, 4, 64, 80}, :f16)
-      g_dec_s = DarkFlameMaster.to_graph(&gqa_decode_unmasked/3, [qd_s, kd_s, kd_s], target: :gpu)
+      g_dec_s = DarkFlameMaster.to_graph(&gqa_decode_unmasked/3, [qd_s, kd_s, kd_s], device: :gpu)
       assert [{:flash_attention, %{seq: 1, kv_seq: 64, head_dim: 80}}] = g_dec_s.stages
       src_s = Codegen.GPU.generate(g_dec_s)
       assert src_s =~ "_dfm_gpu_flash_decode_split["
@@ -410,7 +410,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       md_b = Nx.template({2, 1, 1, 1, 512}, :u8)
 
       g_dec_m =
-        DarkFlameMaster.to_graph(&gqa_decode_masked/4, [qd_l, kd_l, kd_l, md_b], target: :gpu)
+        DarkFlameMaster.to_graph(&gqa_decode_masked/4, [qd_l, kd_l, kd_l, md_b], device: :gpu)
 
       assert [
                {:flash_attention,
@@ -431,7 +431,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       # Arbitrary runtime 4D prefill mask MUST NOT unsafely fuse to FlashAttention
       q4 = Nx.template({2, 4, 64, 64}, :f32)
       rt_m = Nx.template({2, 1, 64, 64}, :u8)
-      g_rt = DarkFlameMaster.to_graph(&mha_4d_runtime_mask/4, [q4, q4, q4, rt_m], target: :gpu)
+      g_rt = DarkFlameMaster.to_graph(&mha_4d_runtime_mask/4, [q4, q4, q4, rt_m], device: :gpu)
       refute Enum.any?(g_rt.stages, &match?({:flash_attention, _}, &1))
     end
   end
@@ -452,7 +452,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_bhsd =
           Nx.Defn.jit_apply(&mha_4d_bhsd_causal/3, [q, k, v],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_bhsd, ref_eval(&mha_4d_bhsd_causal/3, [q, k, v]), tol)
@@ -462,7 +462,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_bidir =
           Nx.Defn.jit_apply(&mha_4d_bhsd_bidir/3, [q, kt, v],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_bidir, ref_eval(&mha_4d_bhsd_bidir/3, [q, kt, v]), tol)
@@ -474,7 +474,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_bshd =
           Nx.Defn.jit_apply(&mha_4d_bshd_causal/3, [q_bs, k_bs, v_bs],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_bshd, ref_eval(&mha_4d_bshd_causal/3, [q_bs, k_bs, v_bs]), tol)
@@ -487,7 +487,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_mqa =
           Nx.Defn.jit_apply(&mqa_4d_bcast_bidir/3, [qg, km, vm],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_mqa, ref_eval(&mqa_4d_bcast_bidir/3, [qg, km, vm]), tol)
@@ -507,7 +507,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_gqa_rep =
           Nx.Defn.jit_apply(&gqa_4d_repeat_causal/3, [qg, kg, vg],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         ref_gqa = ref_eval(&gqa_4d_repeat_causal/3, [qg, kg, vg])
@@ -516,7 +516,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_gqa_5d =
           Nx.Defn.jit_apply(&gqa_5d_native_causal/3, [qg, kg, vg],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_gqa_5d, ref_gqa, tol)
@@ -528,7 +528,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_gqa_bs =
           Nx.Defn.jit_apply(&gqa_4d_bshd_repeat_causal/3, [qg_bs, kg_bs, vg_bs],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_gqa_bs, Nx.transpose(ref_gqa, axes: [0, 2, 1, 3]), tol)
@@ -536,7 +536,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_bb =
           Nx.Defn.jit_apply(&bumblebee_bshd_gqa_causal/3, [qg_bs, kg_bs, vg_bs],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_bb, Nx.transpose(ref_gqa, axes: [0, 2, 1, 3]), tol)
@@ -549,7 +549,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_chunk =
           Nx.Defn.jit_apply(&gqa_chunked_prefill_causal/3, [qc, kc, vc],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_chunk, ref_eval(&gqa_chunked_prefill_causal/3, [qc, kc, vc]), tol)
@@ -566,7 +566,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       out_mix =
         Nx.Defn.jit_apply(&gqa_4d_mixed_f32_softmax/3, [qg, kg, vg],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
 
       assert Nx.type(out_mix) == {:f, 16}
@@ -585,7 +585,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       out_rt =
         Nx.Defn.jit_apply(&mha_4d_runtime_mask/4, [q4, k4, v4, rt_mask],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
 
       assert_close(out_rt, ref_eval(&mha_4d_runtime_mask/4, [q4, k4, v4, rt_mask]), 1.5e-3)
@@ -608,7 +608,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_s =
           Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [qs, ks, vs],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_s, ref_eval(&gqa_decode_unmasked/3, [qs, ks, vs]), tol)
@@ -623,7 +623,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_l =
           Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [ql, kl, vl],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_l, ref_l, tol)
@@ -635,7 +635,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_l_bs =
           Nx.Defn.jit_apply(&gqa_decode_bshd_unmasked/3, [ql_bs, kl_bs, vl_bs],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_l_bs, Nx.transpose(ref_l, axes: [0, 2, 1, 3]), tol)
@@ -648,7 +648,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_bhds =
           Nx.Defn.jit_apply(&mha_4d_bhsd_bidir/3, [qm, km_t, vm_l],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_bhds, ref_eval(&mha_4d_bhsd_bidir/3, [qm, km_t, vm_l]), tol)
@@ -668,7 +668,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         out_sp =
           Nx.Defn.jit_apply(&gqa_chunked_prefill_causal/3, [qsp, ksp, vsp],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_sp, ref_eval(&gqa_chunked_prefill_causal/3, [qsp, ksp, vsp]), tol)
@@ -687,7 +687,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
               Nx.template({2, 4, 512, 128}, dt),
               Nx.template({1, 1, 1, 1, 512}, :u8)
             ],
-            target: :gpu
+            device: :gpu
           )
 
         shared_mask = Nx.less(Nx.iota({512}), 219) |> Nx.reshape({1, 1, 1, 1, 512})
@@ -707,7 +707,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
               Nx.template({2, 4, 512, 128}, dt),
               Nx.template({2, 1, 1, 1, 512}, :u8)
             ],
-            target: :gpu
+            device: :gpu
           )
 
         for {len0, len1} <- [{17, 311}, {1, 512}] do
@@ -731,17 +731,17 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       out_256 =
         Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q256, k256, v256],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
 
       assert_close(out_256, ref_eval(&gqa_decode_unmasked/3, [q256, k256, v256]), 0.015)
 
       # Dynamic B and S for 4D GQA prefill
-      dyn_q = DarkFlameMaster.dyn({{:dyn, :b}, 8, {:dyn, :s}, 64}, :f16)
-      dyn_kv = DarkFlameMaster.dyn({{:dyn, :b}, 2, {:dyn, :s}, 64}, :f16)
+      dyn_q = DarkFlameMaster.dyn({:b, 8, :s, 64}, :f16)
+      dyn_kv = DarkFlameMaster.dyn({:b, 2, :s, 64}, :f16)
 
       fn_prefill =
-        DarkFlameMaster.compile(&gqa_5d_native_causal/3, [dyn_q, dyn_kv, dyn_kv], target: :gpu)
+        DarkFlameMaster.compile(&gqa_5d_native_causal/3, [dyn_q, dyn_kv, dyn_kv], device: :gpu)
 
       for {b, s} <- [{1, 64}, {3, 96}] do
         {qb, key} = rand_normal(key, 0.0, 0.35, {b, 8, s, 64}, :f16)
@@ -756,11 +756,11 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       end
 
       # Dynamic Skv for KV-cache decode (exercises both single-split Skv=64 and Split-K Skv=512 on one binary!)
-      dyn_dq = DarkFlameMaster.dyn({{:dyn, :b}, 16, 1, 128}, :f16)
-      dyn_dkv = DarkFlameMaster.dyn({{:dyn, :b}, 4, {:dyn, :skv}, 128}, :f16)
+      dyn_dq = DarkFlameMaster.dyn({:b, 16, 1, 128}, :f16)
+      dyn_dkv = DarkFlameMaster.dyn({:b, 4, :skv, 128}, :f16)
 
       fn_decode =
-        DarkFlameMaster.compile(&gqa_decode_unmasked/3, [dyn_dq, dyn_dkv, dyn_dkv], target: :gpu)
+        DarkFlameMaster.compile(&gqa_decode_unmasked/3, [dyn_dq, dyn_dkv, dyn_dkv], device: :gpu)
 
       for {b, skv} <- [{1, 64}, {2, 512}] do
         {qb, key} = rand_normal(key, 0.0, 0.35, {b, 16, 1, 128}, :f16)

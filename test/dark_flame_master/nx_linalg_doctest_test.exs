@@ -3,7 +3,7 @@ defmodule DarkFlameMaster.NxLinAlgDoctestTest do
 
   setup do
     Nx.default_backend({DarkFlameMaster.Backend, device: :cpu})
-    Nx.Defn.default_options(compiler: DarkFlameMaster, target: :cpu)
+    Nx.Defn.default_options(compiler: DarkFlameMaster, device: :cpu)
     :ok
   end
 
@@ -63,7 +63,7 @@ defmodule DarkFlameMaster.NxLinAlgDoctestTest do
         Nx.Defn.jit_apply(&Nx.LinAlg.svd/1, [sym], compiler: Nx.Defn.Evaluator)
 
       for target <- default_targets() do
-        {w, v} = Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, target: target).(sym)
+        {w, v} = Nx.Defn.jit(&Nx.LinAlg.eigh/1, compiler: DarkFlameMaster, device: target).(sym)
         assert_all_close(w, ref_w, atol: 1.0e-4, rtol: 1.0e-4)
         recon_eigh = Nx.dot(Nx.multiply(v, w), Nx.transpose(v))
         assert_all_close(recon_eigh, sym, atol: 1.0e-4, rtol: 1.0e-4)
@@ -74,7 +74,7 @@ defmodule DarkFlameMaster.NxLinAlgDoctestTest do
         )
 
         {u, s, vt} =
-          Nx.Defn.jit(&Nx.LinAlg.svd/1, compiler: DarkFlameMaster, target: target).(sym)
+          Nx.Defn.jit(&Nx.LinAlg.svd/1, compiler: DarkFlameMaster, device: target).(sym)
 
         assert_all_close(s, ref_s, atol: 1.0e-4, rtol: 1.0e-4)
         recon_svd = Nx.dot(Nx.multiply(u, s), vt)

@@ -16,7 +16,8 @@ defmodule DarkFlameMaster.MixProject do
       make_targets: ["all"],
       make_clean: ["clean"],
       make_precompiler: {:nif, CCPrecompiler},
-      make_precompiler_url: "https://github.com/haruno-haru/dark_flame_master/releases/download/v0.1.0/@{artefact_filename}",
+      make_precompiler_url:
+        "https://github.com/haruno-haru/dark_flame_master/releases/download/v0.1.0/@{artefact_filename}",
       make_precompiler_filename: "dfm_nif",
       make_precompiler_priv_paths: ["dfm_nif.*"],
       make_precompiler_nif_versions: [versions: ["2.16"]],
@@ -39,7 +40,6 @@ defmodule DarkFlameMaster.MixProject do
     ]
   end
 
-  # Run "mix help compile.app" to learn about applications.
   def application do
     [
       extra_applications: [:logger, :crypto],
@@ -47,7 +47,6 @@ defmodule DarkFlameMaster.MixProject do
     ]
   end
 
-  # Run "mix help deps" to learn about dependencies.
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
 
@@ -58,18 +57,19 @@ defmodule DarkFlameMaster.MixProject do
 
   defp package do
     [
+      name: "dark_flame_master",
       licenses: ["Apache-2.0"],
-      files: [
-        "lib",
-        "c_src/dfm_nif.c",
-        "Makefile",
-        "mix.exs",
-        "README.md",
-        "BENCHMARKS.md",
-        "CHANGELOG.md",
-        "LICENSE",
-        "checksum.exs"
-      ],
+      files: ~w(
+        lib
+        c_src/dfm_nif.c
+        Makefile
+        mix.exs
+        README.md
+        BENCHMARKS.md
+        CHANGELOG.md
+        LICENSE
+        checksum.exs
+      ),
       links: %{
         "GitHub" => "https://github.com/haruno-haru/dark_flame_master",
         "Changelog" => "https://github.com/haruno-haru/dark_flame_master/blob/main/CHANGELOG.md"
@@ -92,34 +92,18 @@ defmodule DarkFlameMaster.MixProject do
         "Core API": [
           DarkFlameMaster,
           DarkFlameMaster.Backend,
-          DarkFlameMaster.Compiler,
-          DarkFlameMaster.Dynamic,
-          DarkFlameMaster.DynamicTemplate,
           DarkFlameMaster.Quantization,
           DarkFlameMaster.QuantizedWeight
         ],
         "GPU & Runtime": [
           DarkFlameMaster.GPU,
-          DarkFlameMaster.GPU.OutOfMemoryError,
-          DarkFlameMaster.Kernel,
-          DarkFlameMaster.NIF
+          DarkFlameMaster.GPU.OutOfMemoryError
         ],
-        "Custom Mojo & AOT": [
+        "Custom Mojo & Mix Tasks": [
           DarkFlameMaster.Sigil,
           DarkFlameMaster.Mojo,
-          DarkFlameMaster.CustomKernel,
-          DarkFlameMaster.AOT,
-          DarkFlameMaster.Toolchain,
-          Mix.Tasks.Dfm.Compile
-        ],
-        "IR & Codegen": [
-          DarkFlameMaster.Graph,
-          DarkFlameMaster.SymDim,
-          DarkFlameMaster.Types,
-          DarkFlameMaster.Codegen,
-          DarkFlameMaster.Codegen.CPU,
-          DarkFlameMaster.Codegen.GPU,
-          DarkFlameMaster.Codegen.Ops
+          Mix.Tasks.Dfm.Compile,
+          Mix.Tasks.Dfm.Cache.Prune
         ]
       ]
     ]
@@ -128,6 +112,8 @@ defmodule DarkFlameMaster.MixProject do
   defp deps do
     [
       {:nx, "~> 1.1"},
+      {:silico_cpu, "~> 0.1.2"},
+      {:silico_gpu, "~> 0.1.1"},
       {:elixir_make, "~> 0.10", runtime: false},
       {:cc_precompiler, "~> 0.1.11", runtime: false},
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false}

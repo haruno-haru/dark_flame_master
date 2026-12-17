@@ -1,15 +1,5 @@
 defmodule DarkFlameMaster.Dynamic do
-  @moduledoc """
-  Semi-dynamic symbolic dimension compiler and runtime executor for `DarkFlameMaster`.
-
-  Traces an `Nx.defn` function at a minimal set of pairwise-distinct, mixed-parity probe points
-  (`P_base`, `k` single-axis perturbations `P_var_0..k-1`, and verification point `P_check`),
-  propagates canonical `SymDim` polynomials forward across all deterministic DAG ops, resolves
-  the 5 provenance-erasing ops (`:iota`/`:eye`, standalone `:broadcast`, multi-dynamic
-  `:reshape`, `:slice`, and varying `:constant`s) plus opt-in `CustomKernel` `:dynamic_args` /
-  `:grid_dim`, extracts runtime domain guards, compiles a single Mojo 1.2 shared library, and
-  returns a zero-retracing direct-NIF closure.
-  """
+  @moduledoc false
 
   alias DarkFlameMaster.{
     Backend,
@@ -21,6 +11,7 @@ defmodule DarkFlameMaster.Dynamic do
     Graph,
     Kernel,
     SymDim,
+    Toolchain,
     Types
   }
 
@@ -31,48 +22,173 @@ defmodule DarkFlameMaster.Dynamic do
   @binary_ops Graph.binary_ops()
   @reduce_ops Graph.reduce_ops()
 
-  @doc """
-  Returns true if `args` contains at least one `%DarkFlameMaster.DynamicTemplate{}`.
-  """
-  @spec has_dynamic_templates?(term()) :: boolean()
-  def has_dynamic_templates?(args) when is_list(args) do
-    Enum.any?(args, &contains_dyn?/1)
-  end
+  @compile_opt_keys [
+    :device,
+    :device_id,
+    :sync,
+    :output_backend,
+    :threads,
+    :fuse_matmul_epilogue,
+    :allow_tf32,
+    :force,
+    # Forwarded toolchain / GPU policy options
+    :mojo_path,
+    :cache_dir,
+    :precompiled_dir,
+    :target_cpu,
+    :target_features,
+    :target_accelerator,
+    :allow_native_precompiled,
+    :gpu_memory_mode,
+    :gpu_memory_limit,
+    :gpu_cache_limit
+  ]
 
-  defp contains_dyn?(%DynamicTemplate{}), do: true
-  defp contains_dyn?(%Nx.Tensor{}), do: false
+  @internal_opt_keys [
+    :aot_build,
+    :source_origins
+  ]
 
-  defp contains_dyn?(x) when is_number(x) or is_atom(x) or is_binary(x) or is_function(x),
-    do: false
+  @max_cache_term_depth 64
 
-  defp contains_dyn?(list) when is_list(list), do: Enum.any?(list, &contains_dyn?/1)
+  # Probe coordinate parameters for multi-point symbolic shape inference.
+  @probe_base_start 18
+  @probe_base_step 7
+  @probe_var_step 9
+  @probe_large_start 65_537
+  @probe_large_step 11
+  @probe_mid_start 257
+  @probe_near_offset 3
+  @probe_near_step 7
 
-  defp contains_dyn?(tuple) when is_tuple(tuple) do
-    if tuple_size(tuple) > 0 and is_function(elem(tuple, 0)) do
-      false
+  ## Shared Option Validation & Normalization
+
+  @spec normalize_opts!(keyword(), keyword()) :: keyword()
+  def normalize_opts!(opts, cfg \\ []) when is_list(opts) and is_list(cfg) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError, "expected keyword list options, got: #{inspect(opts)}"
+    end
+
+    if Keyword.has_key?(opts, :target) do
+      raise ArgumentError,
+            "unknown option :target; use :device (:cpu or :gpu) instead"
+    end
+
+    allow_nx_opts? = Keyword.get(cfg, :allow_nx_opts?, false)
+    allow_internal? = Keyword.get(cfg, :allow_internal?, false)
+
+    if allow_nx_opts? do
+      if Keyword.has_key?(opts, :dynamic) do
+        raise ArgumentError,
+              "option :dynamic is not supported on Nx.Defn callbacks; use DarkFlameMaster.jit/2 or DarkFlameMaster.compile/3 with DarkFlameMaster.dyn/3"
+      end
+
+      unless allow_internal? do
+        for k <- @internal_opt_keys do
+          if Keyword.has_key?(opts, k) do
+            raise ArgumentError, "unknown DarkFlameMaster option(s): #{inspect([k])}"
+          end
+        end
+      end
     else
-      tuple |> Tuple.to_list() |> Enum.any?(&contains_dyn?/1)
+      allowed =
+        @compile_opt_keys ++
+          if(Keyword.get(cfg, :allow_dynamic?, false), do: [:dynamic], else: []) ++
+          if(allow_internal?, do: @internal_opt_keys, else: [])
+
+      case Keyword.keys(opts) -- allowed do
+        [] ->
+          :ok
+
+        unknown ->
+          raise ArgumentError, "unknown DarkFlameMaster option(s): #{inspect(Enum.uniq(unknown))}"
+      end
     end
+
+    device = Keyword.get(opts, :device, :cpu)
+
+    unless device in [:cpu, :gpu] do
+      raise ArgumentError,
+            "invalid :device option #{inspect(device)}; expected :cpu or :gpu"
+    end
+
+    device_id = Keyword.get(opts, :device_id, 0)
+
+    unless is_integer(device_id) and device_id >= 0 do
+      raise ArgumentError,
+            "invalid :device_id option #{inspect(device_id)}; expected a non-negative integer"
+    end
+
+    sync? = Keyword.get(opts, :sync, true)
+
+    unless is_boolean(sync?) do
+      raise ArgumentError, "invalid :sync option #{inspect(sync?)}; expected a boolean"
+    end
+
+    output_backend = Keyword.get(opts, :output_backend, :auto)
+
+    unless output_backend in [:auto, Backend, Nx.BinaryBackend] do
+      raise ArgumentError,
+            "invalid :output_backend option #{inspect(output_backend)}; expected :auto, DarkFlameMaster.Backend, or Nx.BinaryBackend"
+    end
+
+    threads = Keyword.get(opts, :threads, 0)
+
+    unless is_integer(threads) and threads >= 0 do
+      raise ArgumentError,
+            "invalid :threads option #{inspect(threads)}; expected a non-negative integer"
+    end
+
+    fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, device == :gpu)
+
+    unless is_boolean(fuse_matmul?) do
+      raise ArgumentError,
+            "invalid :fuse_matmul_epilogue option #{inspect(fuse_matmul?)}; expected a boolean"
+    end
+
+    allow_tf32? = Keyword.get(opts, :allow_tf32, true)
+
+    unless is_boolean(allow_tf32?) do
+      raise ArgumentError,
+            "invalid :allow_tf32 option #{inspect(allow_tf32?)}; expected a boolean"
+    end
+
+    force? = Keyword.get(opts, :force, false)
+
+    unless is_boolean(force?) do
+      raise ArgumentError, "invalid :force option #{inspect(force?)}; expected a boolean"
+    end
+
+    opts
+    |> Keyword.put(:device, device)
+    |> Keyword.put(:device_id, device_id)
+    |> Keyword.put(:sync, sync?)
+    |> Keyword.put(:output_backend, output_backend)
+    |> Keyword.put(:threads, threads)
+    |> Keyword.put(:fuse_matmul_epilogue, fuse_matmul?)
+    |> Keyword.put(:allow_tf32, allow_tf32?)
+    |> Keyword.put(:force, force?)
   end
 
-  defp contains_dyn?(container) do
-    case Nx.Container.impl_for(container) do
-      nil ->
-        false
-
-      _impl ->
-        Nx.Container.reduce(container, false, fn elem, acc ->
-          acc or contains_dyn?(elem)
-        end)
-    end
+  defp cache_opts_key(norm_opts) do
+    {
+      Keyword.fetch!(norm_opts, :device),
+      Keyword.fetch!(norm_opts, :device_id),
+      Keyword.fetch!(norm_opts, :sync),
+      Keyword.fetch!(norm_opts, :output_backend),
+      Keyword.fetch!(norm_opts, :threads),
+      Keyword.fetch!(norm_opts, :fuse_matmul_epilogue),
+      Keyword.fetch!(norm_opts, :allow_tf32),
+      Toolchain.compile_opts_key(norm_opts)
+    }
   end
 
-  @doc """
-  Traces and symbolically unifies `fun` against `template_args`, returning `{graph, schema}`.
-  """
+  ## Public Internal Compilation & Execution Entrypoints
+
   @spec build_graph(function(), list(), keyword()) :: {Graph.t(), map()}
   def build_graph(fun, template_args, opts \\ [])
       when is_function(fun) and is_list(template_args) and is_list(opts) do
+    norm_opts = normalize_opts!(opts)
     {:arity, arity} = Function.info(fun, :arity)
 
     if length(template_args) != arity do
@@ -85,96 +201,220 @@ defmodule DarkFlameMaster.Dynamic do
     if schema.sym_names == [] do
       concrete_args = instantiate_template_args(template_args, %{})
       expr = Nx.Defn.debug_expr_apply(fun, concrete_args)
-      graph = Graph.from_expr(expr, opts)
+      graph = Graph.from_expr(expr, norm_opts)
       {graph, schema}
     else
-      {points, dags} = trace_probe_dags(fun, template_args, schema, opts)
+      {points, dags, rejected_probes} = trace_probe_dags(fun, template_args, schema, norm_opts)
       unified_dag = unify_dags(dags, points, schema)
-      graph = Graph.optimize_and_fuse(unified_dag, opts)
+      verify_rejected_probes!(rejected_probes, unified_dag.domain_guards)
+      graph = Graph.optimize_and_fuse(unified_dag, norm_opts)
       {graph, schema}
     end
   end
 
-  @doc """
-  Compiles `fun` once for the static/dynamic shapes specified in `template_args` and returns a
-  closure with the same arity as `fun` that validates shapes, checks domain guards, and executes
-  the compiled Mojo 1.2 kernel directly without re-tracing `Nx.Defn`.
-  """
+  @spec compile_plan(function(), list(), keyword()) :: map()
+  def compile_plan(fun, template_args, opts \\ [])
+      when is_function(fun) and is_list(template_args) and is_list(opts) do
+    norm_opts = normalize_opts!(opts)
+    {graph, schema} = build_graph(fun, template_args, norm_opts)
+    build_plan_from_graph(graph, schema, norm_opts)
+  end
+
+  @doc false
+  @spec fetch_or_compile_defn_plan(term(), list(), function(), keyword()) :: map()
+  def fetch_or_compile_defn_plan(key_fun, vars, runtime_fun, opts) do
+    norm_opts = normalize_opts!(opts, allow_nx_opts?: true)
+    reject_vectorized_in_vars!(vars)
+    force? = Keyword.fetch!(norm_opts, :force)
+    hooks = Keyword.get(norm_opts, :hooks, %{})
+    has_hooks? = is_map(hooks) and map_size(hooks) > 0
+
+    compile_now = fn call_opts ->
+      composite_expr = runtime_fun.(vars)
+      graph = Graph.from_expr(composite_expr, call_opts)
+      build_plan_from_graph(graph, nil, call_opts)
+    end
+
+    compile_uncached = fn ->
+      composite_expr = runtime_fun.(vars)
+      graph = Graph.from_expr(composite_expr, norm_opts)
+      source = Codegen.generate(graph, norm_opts)
+
+      effective_opts =
+        if force? do
+          device = Keyword.fetch!(norm_opts, :device)
+          src_hash = :crypto.hash(:sha256, source)
+          marker = {:dfm_defn_forced_src, device, src_hash, cache_opts_key(norm_opts)}
+
+          if Coordinator.cache_get(marker) == :miss do
+            Coordinator.cache_put(marker, true)
+            norm_opts
+          else
+            Keyword.put(norm_opts, :force, false)
+          end
+        else
+          norm_opts
+        end
+
+      build_plan_from_graph(graph, nil, effective_opts, source)
+    end
+
+    if has_hooks? do
+      compile_uncached.()
+    else
+      with {:ok, fun_key} <- jit_fun_key(key_fun),
+           {:ok, vars_key} <- build_vars_cache_key(vars) do
+        cache_key = {:dfm_defn_plan, fun_key, vars_key, cache_opts_key(norm_opts)}
+        forced_marker = {:dfm_defn_forced, cache_key}
+
+        if force? and Coordinator.cache_get(forced_marker) == :miss do
+          Coordinator.cache_force_refresh(cache_key, fn ->
+            plan = compile_now.(norm_opts)
+            Coordinator.cache_put(forced_marker, true)
+            {:store, plan}
+          end)
+        else
+          normal_opts = Keyword.put(norm_opts, :force, false)
+
+          Coordinator.cache_fetch_or_store(cache_key, fn ->
+            {:store, compile_now.(normal_opts)}
+          end)
+        end
+      else
+        _ -> compile_uncached.()
+      end
+    end
+  end
+
+  @spec execute_plan(map(), list()) :: Nx.Container.t()
+  def execute_plan(%{schema: schema} = plan, runtime_args) when is_list(runtime_args) do
+    {param_tensors, dims_tuple} = extract_and_validate_runtime_args!(schema, runtime_args)
+    run_plan_with_params(plan, param_tensors, dims_tuple)
+  end
+
+  @doc false
+  @spec execute_lazy_params(map(), [(-> Nx.Tensor.t())]) :: Nx.Container.t()
+  def execute_lazy_params(plan, lazy_params) when is_list(lazy_params) do
+    param_tensors =
+      lazy_params
+      |> Enum.map(&eval_lazy_param!/1)
+      |> List.to_tuple()
+
+    run_plan_with_params(plan, param_tensors, {})
+  end
+
   @spec compile(function(), list(), keyword()) :: function()
   def compile(fun, template_args, opts \\ [])
       when is_function(fun) and is_list(template_args) and is_list(opts) do
-    target = Keyword.get(opts, :target, :cpu)
-    opts = Keyword.put(opts, :target, target)
-    {graph, schema} = build_graph(fun, template_args, opts)
-    source = Codegen.generate(graph, opts)
-
-    executor =
-      case target do
-        :cpu ->
-          build_cpu_executor(graph, schema, source, opts)
-
-        :gpu ->
-          build_gpu_executor(graph, schema, source, opts)
-
-        other ->
-          raise ArgumentError, "unsupported target #{inspect(other)}, expected :cpu or :gpu"
-      end
-
     {:arity, arity} = Function.info(fun, :arity)
-    wrap_arity(arity, executor)
+    validate_closure_arity!(arity)
+    plan = compile_plan(fun, template_args, opts)
+    wrap_arity(arity, &execute_plan(plan, &1))
   end
 
-  @doc """
-  Returns a cached, zero-macro JIT wrapper around `fun` backed by `DarkFlameMaster.compile/3`.
-
-  Caches compiled closures in ETS keyed strictly by static argument shapes/types (never storing
-  weight tensor buffers), erasing any axes declared in `:dynamic` into symbolic dimensions so
-  varying dynamic sizes reuse the exact same compiled Mojo kernel with zero recompilation.
-
-  Each entry in `:dynamic` may be:
-    * `{arg_idx, axis, sym_name}` - marks `axis` (0-based or negative) of argument `arg_idx` as `{:dyn, sym_name}`
-    * `{arg_idx, path, axis, sym_name}` - marks `axis` of a tensor nested under `path` (list of map keys / tuple indices) inside argument `arg_idx`
-  """
   @spec jit(function(), keyword()) :: function()
   def jit(fun, opts \\ []) when is_function(fun) and is_list(opts) do
+    norm_opts = normalize_opts!(opts, allow_dynamic?: true)
     {:arity, arity} = Function.info(fun, :arity)
-    dyn_specs = Keyword.get(opts, :dynamic, [])
+    validate_closure_arity!(arity)
+    {dyn_specs, compile_opts} = Keyword.pop(norm_opts, :dynamic, [])
     dyn_map = parse_dynamic_specs!(dyn_specs, arity)
-    compile_opts = Keyword.delete(opts, :dynamic)
-    cache_opts = normalize_jit_cache_opts(compile_opts)
-    force? = Keyword.get(compile_opts, :force, false)
+    cache_opts = cache_opts_key(compile_opts)
+    fun_key = jit_fun_key(fun)
+    force? = Keyword.fetch!(compile_opts, :force)
+
+    force_ref =
+      if force? do
+        ref = :atomics.new(1, signed: false)
+        :atomics.put(ref, 1, 1)
+        ref
+      else
+        nil
+      end
 
     executor = fn runtime_args ->
-      compiled =
-        fetch_or_compile_jit(fun, runtime_args, dyn_map, compile_opts, cache_opts, force?)
+      # Validate runtime arguments and shape key before consuming the one-shot :force flag.
+      shape_key = build_jit_shape_key(runtime_args, dyn_map)
+      do_force? = force_ref != nil and :atomics.exchange(force_ref, 1, 0) == 1
 
-      apply(compiled, runtime_args)
+      call_opts =
+        if do_force?, do: compile_opts, else: Keyword.put(compile_opts, :force, false)
+
+      plan =
+        try do
+          fetch_or_compile_jit_plan(
+            fun,
+            fun_key,
+            shape_key,
+            runtime_args,
+            dyn_map,
+            call_opts,
+            cache_opts,
+            do_force?
+          )
+        rescue
+          e ->
+            if do_force?, do: :atomics.put(force_ref, 1, 1)
+            reraise e, __STACKTRACE__
+        catch
+          kind, reason ->
+            if do_force?, do: :atomics.put(force_ref, 1, 1)
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+
+      execute_plan(plan, runtime_args)
     end
 
     wrap_arity(arity, executor)
   end
 
-  @doc """
-  Compiles (or retrieves from the static-shape ETS cache) `fun` for `args` and invokes it
-  immediately. See `jit/2` for `:dynamic` and compiler options.
-  """
   @spec jit_apply(function(), list(), keyword()) :: Nx.Container.t()
   def jit_apply(fun, args, opts \\ [])
       when is_function(fun) and is_list(args) and is_list(opts) do
-    apply(jit(fun, opts), args)
+    norm_opts = normalize_opts!(opts, allow_dynamic?: true)
+    {:arity, arity} = Function.info(fun, :arity)
+
+    if length(args) != arity do
+      raise ArgumentError,
+            "expected #{arity} argument(s) matching function arity, got #{length(args)}"
+    end
+
+    {dyn_specs, compile_opts} = Keyword.pop(norm_opts, :dynamic, [])
+    dyn_map = parse_dynamic_specs!(dyn_specs, arity)
+    cache_opts = cache_opts_key(compile_opts)
+    fun_key = jit_fun_key(fun)
+    force? = Keyword.fetch!(compile_opts, :force)
+    shape_key = build_jit_shape_key(args, dyn_map)
+
+    plan =
+      fetch_or_compile_jit_plan(
+        fun,
+        fun_key,
+        shape_key,
+        args,
+        dyn_map,
+        compile_opts,
+        cache_opts,
+        force?
+      )
+
+    execute_plan(plan, args)
   end
 
-  ## Zero-Macro JIT Caching Helpers
+  ## JIT Caching Helpers
 
   defp parse_dynamic_specs!(specs, arity) when is_list(specs) do
     Enum.reduce(specs, %{}, fn spec, acc ->
       {arg_idx, path, axis, sym_name} =
         case spec do
-          {a, ax, name} when is_integer(a) and is_integer(ax) and is_atom(name) ->
+          {a, ax, name}
+          when is_integer(a) and is_integer(ax) and is_atom(name) and
+                 name not in [nil, true, false] ->
             {a, [], ax, name}
 
           {a, p, ax, name}
-          when is_integer(a) and is_list(p) and is_integer(ax) and is_atom(name) ->
+          when is_integer(a) and is_list(p) and is_integer(ax) and is_atom(name) and
+                 name not in [nil, true, false] ->
             {a, p, ax, name}
 
           other ->
@@ -196,36 +436,224 @@ defmodule DarkFlameMaster.Dynamic do
     raise ArgumentError, "expected :dynamic to be a list, got: #{inspect(other)}"
   end
 
-  defp normalize_jit_cache_opts(opts) do
-    {
-      Keyword.get(opts, :target, :cpu),
-      Keyword.get(opts, :device_id, 0),
-      Keyword.get(opts, :sync, true),
-      Keyword.get(opts, :output_backend, :auto),
-      Keyword.get(opts, :threads, 0),
-      Keyword.get(opts, :fuse_matmul_epilogue, Keyword.get(opts, :target, :cpu) == :gpu),
-      Keyword.get(opts, :allow_tf32, true)
-    }
-  end
+  defp fetch_or_compile_jit_plan(
+         fun,
+         fun_key,
+         shape_key,
+         runtime_args,
+         dyn_map,
+         compile_opts,
+         cache_opts,
+         force?
+       ) do
+    with {:ok, fkey} <- fun_key,
+         {:ok, norm_shape_key} <- normalize_cache_term(shape_key) do
+      cache_key = {:dfm_jit, fkey, norm_shape_key, cache_opts}
 
-  defp fetch_or_compile_jit(fun, runtime_args, dyn_map, compile_opts, cache_opts, force?) do
-    shape_key = build_jit_shape_key(runtime_args, dyn_map)
-    cache_key = {:dfm_jit, fun, shape_key, cache_opts}
-
-    if force? do
-      Coordinator.single_flight(cache_key, fn ->
-        template_args = build_jit_template_args(runtime_args, dyn_map)
-        compiled = compile(fun, template_args, compile_opts)
-        Coordinator.cache_put(cache_key, compiled)
-        compiled
-      end)
+      if force? do
+        Coordinator.cache_force_refresh(cache_key, fn ->
+          template_args = build_jit_template_args(runtime_args, dyn_map)
+          {:store, compile_plan(fun, template_args, compile_opts)}
+        end)
+      else
+        Coordinator.cache_fetch_or_store(cache_key, fn ->
+          template_args = build_jit_template_args(runtime_args, dyn_map)
+          {:store, compile_plan(fun, template_args, compile_opts)}
+        end)
+      end
     else
-      Coordinator.cache_fetch_or_store(cache_key, fn ->
+      _ ->
         template_args = build_jit_template_args(runtime_args, dyn_map)
-        {:store, compile(fun, template_args, compile_opts)}
-      end)
+        compile_plan(fun, template_args, compile_opts)
     end
   end
+
+  defp jit_fun_key(term), do: jit_fun_key(term, 0)
+
+  defp jit_fun_key(_term, depth) when depth > @max_cache_term_depth, do: :uncacheable
+
+  defp jit_fun_key(fun, depth) when is_function(fun) do
+    info = Function.info(fun)
+
+    case info[:type] do
+      :external ->
+        mod = info[:module]
+        {:ok, {:ext, mod, info[:name], info[:arity], module_md5(mod)}}
+
+      :local ->
+        env = info[:env] || []
+
+        case normalize_cache_term(env, depth + 1) do
+          {:ok, norm_env} ->
+            mod = info[:module]
+            env_hash = :crypto.hash(:sha256, :erlang.term_to_binary(norm_env))
+
+            {:ok,
+             {:loc, mod, info[:name], info[:arity], info[:uniq], info[:index], module_md5(mod),
+              env_hash}}
+
+          :uncacheable ->
+            :uncacheable
+        end
+    end
+  end
+
+  defp jit_fun_key(other, depth) do
+    case normalize_cache_term(other, depth + 1) do
+      {:ok, norm} -> {:ok, {:key, norm}}
+      :uncacheable -> :uncacheable
+    end
+  end
+
+  defp module_md5(mod) when is_atom(mod) do
+    try do
+      mod.module_info(:md5)
+    rescue
+      UndefinedFunctionError -> nil
+    end
+  end
+
+  # Normalizes cache key terms without size caps (large binaries and host tensors are hashed;
+  # template tensors are keyed by shape/type/names; pids, ports, and refs remain uncacheable).
+  defp normalize_cache_term(term), do: normalize_cache_term(term, 0)
+
+  defp normalize_cache_term(_term, depth) when depth > @max_cache_term_depth, do: :uncacheable
+
+  # Encode IEEE-754 floats as 64-bit bit-patterns so 0.0 and -0.0 never collide on OTP 25/26.
+  defp normalize_cache_term(term, _depth) when is_float(term) do
+    {:ok, {:__dfm_f64__, <<term::float-64>>}}
+  end
+
+  defp normalize_cache_term(term, _depth) when is_integer(term) or is_atom(term), do: {:ok, term}
+
+  defp normalize_cache_term(bin, _depth) when is_binary(bin) do
+    if byte_size(bin) <= 64 do
+      {:ok, bin}
+    else
+      {:ok, {:__dfm_bin_sha__, byte_size(bin), :crypto.hash(:sha256, bin)}}
+    end
+  end
+
+  defp normalize_cache_term(list, depth) when is_list(list) do
+    normalize_cache_list(list, depth + 1, [])
+  end
+
+  defp normalize_cache_term(tuple, depth) when is_tuple(tuple) do
+    case normalize_cache_list(Tuple.to_list(tuple), depth + 1, []) do
+      {:ok, list} -> {:ok, List.to_tuple(list)}
+      :uncacheable -> :uncacheable
+    end
+  end
+
+  defp normalize_cache_term(%Nx.Tensor{data: %Nx.TemplateBackend{}} = t, _depth) do
+    {:ok, {:__dfm_template__, t.shape, t.type, t.names, t.vectorized_axes}}
+  end
+
+  defp normalize_cache_term(%Nx.Tensor{data: %Nx.BinaryBackend{state: bin}} = t, _depth)
+       when is_binary(bin) do
+    {:ok,
+     {:__dfm_host_tensor__, t.shape, t.type, t.names, t.vectorized_axes,
+      :crypto.hash(:sha256, bin)}}
+  end
+
+  defp normalize_cache_term(%Nx.Tensor{data: %Backend{device: :cpu, ref: bin}} = t, _depth)
+       when is_binary(bin) do
+    {:ok,
+     {:__dfm_host_tensor__, t.shape, t.type, t.names, t.vectorized_axes,
+      :crypto.hash(:sha256, bin)}}
+  end
+
+  defp normalize_cache_term(%Nx.Tensor{}, _depth), do: :uncacheable
+
+  defp normalize_cache_term(fun, depth) when is_function(fun) do
+    case jit_fun_key(fun, depth + 1) do
+      {:ok, fk} -> {:ok, {:__dfm_fun__, fk}}
+      :uncacheable -> :uncacheable
+    end
+  end
+
+  defp normalize_cache_term(%mod{} = struct, depth) do
+    case normalize_cache_term(Map.from_struct(struct), depth + 1) do
+      {:ok, fields} -> {:ok, {:__dfm_struct__, mod, fields}}
+      :uncacheable -> :uncacheable
+    end
+  end
+
+  defp normalize_cache_term(map, depth) when is_map(map) do
+    map
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.reduce_while({:ok, []}, fn {k, v}, {:ok, acc} ->
+      with {:ok, nk} <- normalize_cache_term(k, depth + 1),
+           {:ok, nv} <- normalize_cache_term(v, depth + 1) do
+        {:cont, {:ok, [{nk, nv} | acc]}}
+      else
+        :uncacheable -> {:halt, :uncacheable}
+      end
+    end)
+    |> case do
+      {:ok, rev} -> {:ok, {:__dfm_map__, Enum.reverse(rev)}}
+      :uncacheable -> :uncacheable
+    end
+  end
+
+  defp normalize_cache_term(_other, _depth), do: :uncacheable
+
+  defp normalize_cache_list([], _depth, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp normalize_cache_list([head | tail], depth, acc) do
+    case normalize_cache_term(head, depth) do
+      {:ok, norm} -> normalize_cache_list(tail, depth, [norm | acc])
+      :uncacheable -> :uncacheable
+    end
+  end
+
+  defp normalize_cache_list(_improper_tail, _depth, _acc), do: :uncacheable
+
+  defp build_vars_cache_key(vars) do
+    vars
+    |> Enum.map(&extract_var_key/1)
+    |> normalize_cache_term()
+  end
+
+  defp extract_var_key(%Nx.Tensor{} = t) do
+    {:t, t.shape, t.type, t.names, t.vectorized_axes}
+  end
+
+  defp extract_var_key(num) when is_number(num) or is_struct(num, Complex) do
+    t = Nx.to_tensor(num)
+    {:t, t.shape, t.type, t.names, t.vectorized_axes}
+  end
+
+  defp extract_var_key(tuple) when is_tuple(tuple) do
+    tuple |> Tuple.to_list() |> Enum.map(&extract_var_key/1) |> List.to_tuple()
+  end
+
+  defp extract_var_key(map) when is_map(map) and not is_struct(map) do
+    entries =
+      map
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.map(fn k -> {k, extract_var_key(Map.fetch!(map, k))} end)
+
+    {:__dfm_map__, entries}
+  end
+
+  defp extract_var_key(%_mod{} = struct) do
+    case Nx.Container.impl_for(struct) do
+      nil ->
+        {:static_arg, struct}
+
+      _impl ->
+        {skeleton, {_, leaves_rev}} =
+          Nx.Container.traverse(struct, {0, []}, fn el, {i, acc} ->
+            {{:__dfm_leaf__, i}, {i + 1, [extract_var_key(el) | acc]}}
+          end)
+
+        {:container_struct, skeleton, Enum.reverse(leaves_rev)}
+    end
+  end
+
+  defp extract_var_key(other), do: {:static_arg, other}
 
   defp build_jit_shape_key(runtime_args, dyn_map) do
     {keys_rev, matched} =
@@ -254,16 +682,16 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp extract_key_node(%Nx.Tensor{} = t, arg_idx, path, dyn_map, seen) do
-    devect = Nx.devectorize(t)
+    reject_vectorized!(t)
     loc = {arg_idx, path}
 
     case Map.get(dyn_map, loc) do
       nil ->
-        {{:t, devect.shape, devect.type}, seen}
+        {{:t, t.shape, t.type, t.names, t.vectorized_axes}, seen}
 
       axis_specs ->
-        {{:d, apply_dyn_axes!(devect.shape, axis_specs, arg_idx, path), devect.type},
-         MapSet.put(seen, loc)}
+        {{:d, apply_dyn_axes!(t.shape, axis_specs, arg_idx, path), t.type, t.names,
+          t.vectorized_axes}, MapSet.put(seen, loc)}
     end
   end
 
@@ -274,7 +702,7 @@ defmodule DarkFlameMaster.Dynamic do
     end
 
     t = Nx.to_tensor(num)
-    {{:t, t.shape, t.type}, seen}
+    {{:t, t.shape, t.type, t.names, t.vectorized_axes}, seen}
   end
 
   defp extract_key_node(tuple, arg_idx, path, dyn_map, seen) when is_tuple(tuple) do
@@ -301,28 +729,41 @@ defmodule DarkFlameMaster.Dynamic do
         {[{k, nk} | acc], s}
       end)
 
-    {Enum.reverse(list_rev), seen}
+    {{:__dfm_map__, Enum.reverse(list_rev)}, seen}
   end
 
-  defp extract_key_node(%DarkFlameMaster.QuantizedWeight{} = qw, arg_idx, path, dyn_map, seen) do
-    {_, {_, leaves_rev, seen}} =
-      Nx.Container.traverse(qw, {0, [], seen}, fn el, {i, acc, s} ->
-        {k, s} = extract_key_node(el, arg_idx, path ++ [i], dyn_map, s)
-        {el, {i + 1, [k | acc], s}}
-      end)
+  # Generic struct cache key: replacing container leaves with positional sentinels automatically
+  # preserves all non-container struct config fields while stripping tensor payloads.
+  defp extract_key_node(%_mod{} = struct, arg_idx, path, dyn_map, seen) do
+    reject_lazy_only_container!(struct)
 
-    meta = {qw.bits, qw.group_size, qw.mode, qw.shape, qw.type}
-    {{:struct, DarkFlameMaster.QuantizedWeight, meta, Enum.reverse(leaves_rev)}, seen}
+    case Nx.Container.impl_for(struct) do
+      nil ->
+        if Map.has_key?(dyn_map, {arg_idx, path}) do
+          raise ArgumentError,
+                "cannot mark non-container struct at argument #{arg_idx} path #{inspect(path)} as dynamic"
+        end
+
+        {{:static_arg, struct}, seen}
+
+      _impl ->
+        {skeleton, {_, leaves_rev, seen}} =
+          Nx.Container.traverse(struct, {0, [], seen}, fn el, {i, acc, s} ->
+            {k, s} = extract_key_node(el, arg_idx, path ++ [i], dyn_map, s)
+            {{:__dfm_leaf__, i}, {i + 1, [k | acc], s}}
+          end)
+
+        {{:container_struct, skeleton, Enum.reverse(leaves_rev)}, seen}
+    end
   end
 
-  defp extract_key_node(%mod{} = struct, arg_idx, path, dyn_map, seen) do
-    {_, {_, leaves_rev, seen}} =
-      Nx.Container.traverse(struct, {0, [], seen}, fn el, {i, acc, s} ->
-        {k, s} = extract_key_node(el, arg_idx, path ++ [i], dyn_map, s)
-        {el, {i + 1, [k | acc], s}}
-      end)
+  defp extract_key_node(other, arg_idx, path, dyn_map, seen) do
+    if Map.has_key?(dyn_map, {arg_idx, path}) do
+      raise ArgumentError,
+            "cannot mark non-tensor argument #{arg_idx} at #{inspect(path)} as dynamic"
+    end
 
-    {{:struct, mod, Enum.reverse(leaves_rev)}, seen}
+    {{:static_arg, other}, seen}
   end
 
   defp build_jit_template_args(runtime_args, dyn_map) do
@@ -338,16 +779,16 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp build_template_node(%Nx.Tensor{} = t, arg_idx, path, dyn_map) do
-    devect = Nx.devectorize(t)
+    reject_vectorized!(t)
 
     case Map.get(dyn_map, {arg_idx, path}) do
       nil ->
-        Nx.to_template(devect)
+        Nx.to_template(t)
 
       axis_specs ->
-        sym_shape = apply_dyn_axes!(devect.shape, axis_specs, arg_idx, path)
-        opts = if Enum.any?(devect.names, &(&1 != nil)), do: [names: devect.names], else: []
-        DynamicTemplate.new(sym_shape, devect.type, opts)
+        sym_shape = apply_dyn_axes!(t.shape, axis_specs, arg_idx, path)
+        opts = if Enum.any?(t.names, &(&1 != nil)), do: [names: t.names], else: []
+        DynamicTemplate.new(sym_shape, t.type, opts)
     end
   end
 
@@ -369,13 +810,23 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp build_template_node(%_mod{} = struct, arg_idx, path, dyn_map) do
-    {res, _} =
-      Nx.Container.traverse(struct, 0, fn el, i ->
-        {build_template_node(el, arg_idx, path ++ [i], dyn_map), i + 1}
-      end)
+    reject_lazy_only_container!(struct)
 
-    res
+    case Nx.Container.impl_for(struct) do
+      nil ->
+        struct
+
+      _impl ->
+        {res, _} =
+          Nx.Container.traverse(struct, 0, fn el, i ->
+            {build_template_node(el, arg_idx, path ++ [i], dyn_map), i + 1}
+          end)
+
+        res
+    end
   end
+
+  defp build_template_node(other, _arg_idx, _path, _dyn_map), do: other
 
   defp apply_dyn_axes!(shape, axis_specs, arg_idx, path) do
     rank = tuple_size(shape)
@@ -388,7 +839,7 @@ defmodule DarkFlameMaster.Dynamic do
               "invalid :dynamic axis #{raw_ax} for rank-#{rank} tensor at arg #{arg_idx} path #{inspect(path)}"
       end
 
-      put_elem(acc, ax, {:dyn, sym_name})
+      put_elem(acc, ax, sym_name)
     end)
   end
 
@@ -408,9 +859,7 @@ defmodule DarkFlameMaster.Dynamic do
         if non_container_arg?(arg) do
           acc
         else
-          traverse_template_leaf(arg, acc, fn leaf, st ->
-            record_leaf_spec(leaf, st)
-          end)
+          traverse_template_leaf(arg, acc, &record_leaf_spec/2)
         end
       end)
 
@@ -422,7 +871,7 @@ defmodule DarkFlameMaster.Dynamic do
         sym_shape =
           spec.axes
           |> Enum.map(fn
-            {:dyn, name} -> SymDim.sym(Map.fetch!(state.sym_index, name))
+            name when is_atom(name) -> SymDim.sym(Map.fetch!(state.sym_index, name))
             d when is_integer(d) -> d
           end)
           |> List.to_tuple()
@@ -431,13 +880,117 @@ defmodule DarkFlameMaster.Dynamic do
       end)
 
     %{
-      template_args: template_args,
+      template_args: Enum.map(template_args, &strip_template_payloads/1),
       sym_names: sym_names,
       sym_index: state.sym_index,
       static_dims: state.static_dims,
       param_specs: param_specs,
       param_sym_shapes: param_sym_shapes
     }
+  end
+
+  defp strip_template_payloads(%DynamicTemplate{} = dt), do: dt
+
+  defp strip_template_payloads(%Nx.Tensor{} = t) do
+    t |> reject_vectorized!() |> Nx.to_template()
+  end
+
+  defp strip_template_payloads(num) when is_number(num) or is_struct(num, Complex) do
+    num |> Nx.to_tensor() |> Nx.to_template()
+  end
+
+  defp strip_template_payloads(arg) when is_list(arg) or is_function(arg), do: arg
+
+  defp strip_template_payloads(tuple) when is_tuple(tuple) do
+    if tuple_size(tuple) > 0 and is_function(elem(tuple, 0)) do
+      tuple
+    else
+      tuple |> Tuple.to_list() |> Enum.map(&strip_template_payloads/1) |> List.to_tuple()
+    end
+  end
+
+  defp strip_template_payloads(map) when is_map(map) and not is_struct(map) do
+    Map.new(map, fn {k, v} -> {k, strip_template_payloads(v)} end)
+  end
+
+  defp strip_template_payloads(%_mod{} = struct) do
+    reject_lazy_only_container!(struct)
+
+    case Nx.Container.impl_for(struct) do
+      nil ->
+        struct
+
+      _impl ->
+        {stripped, :ok} =
+          Nx.Container.traverse(struct, :ok, fn el, :ok ->
+            {strip_template_payloads(el), :ok}
+          end)
+
+        stripped
+    end
+  end
+
+  defp strip_template_payloads(other), do: other
+
+  defp reject_vectorized!(%Nx.Tensor{vectorized_axes: []} = t), do: t
+
+  defp reject_vectorized!(%Nx.Tensor{vectorized_axes: axes}) do
+    raise ArgumentError,
+          "DarkFlameMaster does not support vectorized tensors (got vectorized_axes: #{inspect(axes)}); " <>
+            "call Nx.devectorize/1 first"
+  end
+
+  defp reject_vectorized_in_vars!(vars) when is_list(vars) do
+    Enum.each(vars, &reject_vectorized_node!/1)
+  end
+
+  defp reject_vectorized_node!(%Nx.Tensor{} = t), do: reject_vectorized!(t)
+
+  defp reject_vectorized_node!(tuple) when is_tuple(tuple) do
+    tuple |> Tuple.to_list() |> Enum.each(&reject_vectorized_node!/1)
+  end
+
+  defp reject_vectorized_node!(map) when is_map(map) and not is_struct(map) do
+    Enum.each(map, fn {_k, v} -> reject_vectorized_node!(v) end)
+  end
+
+  defp reject_vectorized_node!(%_mod{} = struct) do
+    case Nx.Container.impl_for(struct) do
+      nil ->
+        :ok
+
+      _impl ->
+        Nx.Container.reduce(struct, :ok, fn el, :ok ->
+          reject_vectorized_node!(el)
+          :ok
+        end)
+    end
+  end
+
+  defp reject_vectorized_node!(_other), do: :ok
+
+  defp reject_lazy_only_container!(%mod{} = struct) do
+    if Nx.Container.impl_for(struct) == nil do
+      case Nx.LazyContainer.impl_for(struct) do
+        Nx.LazyContainer.Any ->
+          :ok
+
+        _custom_lazy_impl ->
+          raise ArgumentError,
+                "struct #{inspect(mod)} implements Nx.LazyContainer without Nx.Container; " <>
+                  "materialize it before passing to DarkFlameMaster.compile/3 or DarkFlameMaster.jit/2"
+      end
+    end
+
+    :ok
+  end
+
+  defp validate_closure_arity!(arity) when is_integer(arity) and arity >= 0 and arity <= 254,
+    do: :ok
+
+  defp validate_closure_arity!(arity) do
+    raise ArgumentError,
+          "DarkFlameMaster supports functions up to arity 254 (BEAM closure limit), got arity #{arity}"
   end
 
   defp non_container_arg?(arg) do
@@ -448,37 +1001,41 @@ defmodule DarkFlameMaster.Dynamic do
   defp traverse_template_leaf(%DynamicTemplate{} = dt, acc, fun), do: fun.(dt, acc)
   defp traverse_template_leaf(%Nx.Tensor{} = t, acc, fun), do: fun.(t, acc)
   defp traverse_template_leaf(num, acc, fun) when is_number(num), do: fun.(num, acc)
-
   defp traverse_template_leaf(%Complex{} = c, acc, fun), do: fun.(c, acc)
 
   defp traverse_template_leaf(container, acc, fun) do
-    Nx.Container.reduce(container, acc, fn elem, a ->
-      traverse_template_leaf(elem, a, fun)
-    end)
+    if is_struct(container), do: reject_lazy_only_container!(container)
+
+    case Nx.Container.impl_for(container) do
+      nil ->
+        acc
+
+      _impl ->
+        Nx.Container.reduce(container, acc, fn elem, a ->
+          traverse_template_leaf(elem, a, fun)
+        end)
+    end
   end
 
-  defp record_leaf_spec(%DynamicTemplate{shape: shape, type: type}, st) do
+  defp record_leaf_spec(%DynamicTemplate{shape: shape, type: type, names: names}, st) do
     axes = Tuple.to_list(shape)
+    expected_names = names || List.duplicate(nil, tuple_size(shape))
 
     {sym_names_rev, sym_index, static_dims} =
       Enum.reduce(axes, {st.sym_names_rev, st.sym_index, st.static_dims}, fn
-        {:dyn, name}, {names, idx_map, sdims} ->
+        name, {names_acc, idx_map, sdims} when is_atom(name) ->
           if Map.has_key?(idx_map, name) do
-            {names, idx_map, sdims}
+            {names_acc, idx_map, sdims}
           else
             idx = map_size(idx_map)
-            {[name | names], Map.put(idx_map, name, idx), sdims}
+            {[name | names_acc], Map.put(idx_map, name, idx), sdims}
           end
 
-        d, {names, idx_map, sdims} when is_integer(d) ->
-          {names, idx_map, MapSet.put(sdims, d)}
+        d, {names_acc, idx_map, sdims} when is_integer(d) ->
+          {names_acc, idx_map, MapSet.put(sdims, d)}
       end)
 
-    spec = %{
-      param_idx: st.next_param_idx,
-      axes: axes,
-      type: type
-    }
+    spec = %{param_idx: st.next_param_idx, axes: axes, type: type, names: expected_names}
 
     %{
       st
@@ -491,15 +1048,11 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp record_leaf_spec(%Nx.Tensor{} = t, st) do
-    devect = Nx.devectorize(t)
-    axes = Tuple.to_list(devect.shape)
+    reject_vectorized!(t)
+    axes = Tuple.to_list(t.shape)
     static_dims = Enum.reduce(axes, st.static_dims, &MapSet.put(&2, &1))
 
-    spec = %{
-      param_idx: st.next_param_idx,
-      axes: axes,
-      type: devect.type
-    }
+    spec = %{param_idx: st.next_param_idx, axes: axes, type: t.type, names: t.names}
 
     %{
       st
@@ -510,39 +1063,39 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp record_leaf_spec(num, st) when is_number(num) or is_struct(num, Complex) do
-    t = Nx.to_tensor(num)
-    record_leaf_spec(t, st)
+    record_leaf_spec(Nx.to_tensor(num), st)
   end
 
   defp instantiate_template_args(template_args, bindings) do
     Enum.map(template_args, fn arg ->
-      if non_container_arg?(arg) do
-        arg
-      else
-        instantiate_container(arg, bindings)
-      end
+      if non_container_arg?(arg), do: arg, else: instantiate_container(arg, bindings)
     end)
   end
 
-  defp instantiate_container(%DynamicTemplate{} = dt, bindings) do
-    DynamicTemplate.instantiate(dt, bindings)
-  end
+  defp instantiate_container(%DynamicTemplate{} = dt, bindings),
+    do: DynamicTemplate.instantiate(dt, bindings)
 
-  defp instantiate_container(%Nx.Tensor{} = t, _bindings) do
-    t |> Nx.devectorize() |> Nx.to_template()
-  end
+  defp instantiate_container(%Nx.Tensor{} = t, _bindings),
+    do: t |> reject_vectorized!() |> Nx.to_template()
 
-  defp instantiate_container(num, _bindings) when is_number(num) or is_struct(num, Complex) do
-    num |> Nx.to_tensor() |> Nx.to_template()
-  end
+  defp instantiate_container(num, _bindings) when is_number(num) or is_struct(num, Complex),
+    do: num |> Nx.to_tensor() |> Nx.to_template()
 
   defp instantiate_container(container, bindings) do
-    {inst, :ok} =
-      Nx.Container.traverse(container, :ok, fn elem, :ok ->
-        {instantiate_container(elem, bindings), :ok}
-      end)
+    if is_struct(container), do: reject_lazy_only_container!(container)
 
-    inst
+    case Nx.Container.impl_for(container) do
+      nil ->
+        container
+
+      _impl ->
+        {inst, :ok} =
+          Nx.Container.traverse(container, :ok, fn elem, :ok ->
+            {instantiate_container(elem, bindings), :ok}
+          end)
+
+        inst
+    end
   end
 
   ## Probe Point Generation & Tracing
@@ -553,7 +1106,6 @@ defmodule DarkFlameMaster.Dynamic do
     forbidden = schema.static_dims
 
     {p_base, p_vars, used} = build_base_and_var_points(k, forbidden)
-
     base_and_var_points = [p_base | p_vars]
 
     base_and_var_dags =
@@ -561,32 +1113,34 @@ defmodule DarkFlameMaster.Dynamic do
         trace_one_point(fun, template_args, sym_names, pt, opts)
       end)
 
-    # Prefer a widely separated large verification point (257+) to catch threshold branches,
-    # falling back to medium points (43+) ONLY if a small static lookup table rejects 257+.
-    {p_check, dag_check} =
-      trace_check_point(fun, template_args, sym_names, k, forbidden, used, opts)
+    max_probe_val =
+      base_and_var_points
+      |> Enum.flat_map(&Tuple.to_list/1)
+      |> Enum.max(fn -> @probe_base_start end)
 
-    {base_and_var_points ++ [p_check], base_and_var_dags ++ [dag_check]}
+    {p_check, dag_check, rejected_probes} =
+      trace_check_point(fun, template_args, sym_names, k, max_probe_val, used, opts)
+
+    {base_and_var_points ++ [p_check], base_and_var_dags ++ [dag_check], rejected_probes}
   end
 
   defp build_base_and_var_points(k, forbidden) do
-    # Pick pairwise-distinct, mixed-parity base values >= 18 avoiding all static dims
+    # Pairwise-distinct, mixed-parity Vandermonde probe coordinates avoiding all static dims.
     {base_vals_rev, used} =
       Enum.reduce(0..(k - 1)//1, {[], forbidden}, fn i, {vals, used_set} ->
         parity = rem(i, 2)
-        v = next_candidate(18 + i * 7, parity, used_set)
+        v = next_candidate(@probe_base_start + i * @probe_base_step, parity, used_set)
         {[v | vals], MapSet.put(used_set, v)}
       end)
 
     base_list = Enum.reverse(base_vals_rev)
     p_base = List.to_tuple(base_list)
 
-    # For each axis i, perturb ONLY axis i to an opposite-parity distinct value
     {var_points_rev, used} =
       Enum.reduce(0..(k - 1)//1, {[], used}, fn i, {pts, used_set} ->
         base_i = Enum.at(base_list, i)
         opp_parity = 1 - rem(base_i, 2)
-        v = next_candidate(base_i + 9, opp_parity, used_set)
+        v = next_candidate(base_i + @probe_var_step, opp_parity, used_set)
         pt = List.to_tuple(List.replace_at(base_list, i, v))
         {[pt | pts], MapSet.put(used_set, v)}
       end)
@@ -594,18 +1148,87 @@ defmodule DarkFlameMaster.Dynamic do
     {p_base, Enum.reverse(var_points_rev), used}
   end
 
-  defp trace_check_point(fun, template_args, sym_names, k, _forbidden, used, opts) do
-    p_large = build_distinct_point(k, 257, 11, used)
+  defp trace_check_point(fun, template_args, sym_names, k, max_probe_val, used, opts) do
+    large_start = max(@probe_large_start, max_probe_val + 1)
+    p_large = build_distinct_point(k, large_start, @probe_large_step, used)
 
     try do
       dag = trace_one_point(fun, template_args, sym_names, p_large, opts)
-      {p_large, dag}
+      {p_large, dag, []}
     rescue
-      ArgumentError ->
-        p_med = build_distinct_point(k, 43, 9, used)
-        dag = trace_one_point(fun, template_args, sym_names, p_med, opts)
-        {p_med, dag}
+      e in ArgumentError ->
+        orig_st = __STACKTRACE__
+
+        retry_smaller_check_probes(
+          fun,
+          template_args,
+          sym_names,
+          k,
+          max_probe_val,
+          used,
+          opts,
+          p_large,
+          e,
+          orig_st
+        )
     end
+  end
+
+  defp retry_smaller_check_probes(
+         fun,
+         template_args,
+         sym_names,
+         k,
+         max_probe_val,
+         used,
+         opts,
+         p_large,
+         orig_err,
+         orig_st
+       ) do
+    mid_start = max(@probe_mid_start, max_probe_val + 1)
+    near_start = max_probe_val + @probe_near_offset
+
+    candidates =
+      if mid_start < elem(p_large, 0) do
+        [
+          build_distinct_point(k, mid_start, @probe_large_step, used),
+          build_distinct_point(k, near_start, @probe_near_step, used)
+        ]
+      else
+        [build_distinct_point(k, near_start, @probe_near_step, used)]
+      end
+
+    Enum.reduce_while(candidates, {[{p_large, orig_err, orig_st}], nil}, fn pt, {rejected, _} ->
+      try do
+        dag = trace_one_point(fun, template_args, sym_names, pt, opts)
+        {:halt, {:ok, pt, dag, Enum.reverse(rejected)}}
+      rescue
+        e in ArgumentError ->
+          {:cont, {[{pt, e, __STACKTRACE__} | rejected], nil}}
+      end
+    end)
+    |> case do
+      {:ok, pt, dag, rejected} -> {pt, dag, rejected}
+      _ -> reraise orig_err, orig_st
+    end
+  end
+
+  # Only accept a smaller fallback check probe if the symbolic DAG's proven domain guards
+  # actually reject every larger probe that failed; otherwise reraise the original error so
+  # unmodeled host-Elixir size checks are never silently skipped.
+  defp verify_rejected_probes!([], _domain_guards), do: :ok
+
+  defp verify_rejected_probes!(rejected_probes, domain_guards) do
+    Enum.each(rejected_probes, fn {pt, orig_err, orig_st} ->
+      unless domain_guards_reject_point?(domain_guards, pt) do
+        reraise orig_err, orig_st
+      end
+    end)
+  end
+
+  defp domain_guards_reject_point?(guards, dims_tuple) do
+    Enum.any?(guards, fn guard -> not domain_guard_satisfied?(guard, dims_tuple) end)
   end
 
   defp build_distinct_point(k, start, step, used) do
@@ -640,7 +1263,7 @@ defmodule DarkFlameMaster.Dynamic do
     Graph.lower_dag(expr, opts)
   end
 
-  ## Hybrid Forward Symbolic Propagation + Targeted Provenance Disambiguation
+  ## Symbolic Shape Unification
 
   defp unify_dags([dag_base | rest_dags] = dags, points, schema) do
     verify_structural_equivalence!(dag_base, rest_dags)
@@ -1062,7 +1685,44 @@ defmodule DarkFlameMaster.Dynamic do
       :put_slice ->
         [tid | _] = base.args
         sym_shape = Map.fetch!(sym_nodes, tid).shape
-        {%{base | shape: sym_shape}, []}
+        rank = length(base.starts)
+
+        unified_starts =
+          Enum.map(0..(rank - 1)//1, fn ax ->
+            case Enum.at(base.starts, ax) do
+              {:static, _} ->
+                start_vals =
+                  Enum.map(probe_nodes, fn pn ->
+                    case Enum.at(pn.starts, ax) do
+                      {:static, v} ->
+                        v
+
+                      other ->
+                        raise ArgumentError,
+                              "dynamic compilation failed: put_slice start variant on axis #{ax} changed across probe shapes (expected {:static, _}, got #{inspect(other)})"
+                    end
+                  end)
+
+                {:static,
+                 solve_int_or_raise!(start_vals, points, "put_slice start on axis #{ax}")}
+
+              {:dynamic, sid} ->
+                Enum.each(probe_nodes, fn pn ->
+                  case Enum.at(pn.starts, ax) do
+                    {:dynamic, ^sid} ->
+                      :ok
+
+                    other ->
+                      raise ArgumentError,
+                            "dynamic compilation failed: put_slice start on axis #{ax} changed across probe shapes (expected {:dynamic, #{inspect(sid)}}, got #{inspect(other)})"
+                  end
+                end)
+
+                {:dynamic, sid}
+            end
+          end)
+
+        {%{base | shape: sym_shape, starts: unified_starts}, []}
 
       :gather ->
         [cid, iid] = base.args
@@ -1160,8 +1820,14 @@ defmodule DarkFlameMaster.Dynamic do
                 {:static, _} ->
                   start_vals =
                     Enum.map(probe_nodes, fn pn ->
-                      {:static, v} = Enum.at(pn.starts, ax)
-                      v
+                      case Enum.at(pn.starts, ax) do
+                        {:static, v} ->
+                          v
+
+                        other ->
+                          raise ArgumentError,
+                                "dynamic compilation failed: slice start variant on axis #{ax} changed across probe shapes (expected {:static, _}, got #{inspect(other)})"
+                      end
                     end)
 
                   start_sym = solve_int_or_raise!(start_vals, points, "slice start on axis #{ax}")
@@ -1184,18 +1850,58 @@ defmodule DarkFlameMaster.Dynamic do
 
                   {{:static, start_sym}, gs}
 
-                other ->
+                {:clamped_static, _} ->
+                  start_vals =
+                    Enum.map(probe_nodes, fn pn ->
+                      case Enum.at(pn.starts, ax) do
+                        {:clamped_static, v} ->
+                          v
+
+                        other ->
+                          raise ArgumentError,
+                                "dynamic compilation failed: slice start variant on axis #{ax} changed across probe shapes (expected {:clamped_static, _}, got #{inspect(other)})"
+                      end
+                    end)
+
+                  start_sym = solve_int_or_raise!(start_vals, points, "slice start on axis #{ax}")
+
                   gs =
                     [
                       if(
                         not SymDim.always_positive?(len_sym) and
                           not SymDim.static_gte?(len_sym, 0),
                         do: {:gte, len_sym, 0, "slice length on axis #{ax} must be >= 0"}
-                      )
+                      ),
+                      slice_upper_guard(0, len_sym, in_ax, ax)
                     ]
                     |> Enum.reject(&is_nil/1)
 
-                  {other, gs}
+                  {{:clamped_static, start_sym}, gs}
+
+                {:dynamic, sid} ->
+                  Enum.each(probe_nodes, fn pn ->
+                    case Enum.at(pn.starts, ax) do
+                      {:dynamic, ^sid} ->
+                        :ok
+
+                      other ->
+                        raise ArgumentError,
+                              "dynamic compilation failed: slice start on axis #{ax} changed across probe shapes (expected {:dynamic, #{inspect(sid)}}, got #{inspect(other)})"
+                    end
+                  end)
+
+                  gs =
+                    [
+                      if(
+                        not SymDim.always_positive?(len_sym) and
+                          not SymDim.static_gte?(len_sym, 0),
+                        do: {:gte, len_sym, 0, "slice length on axis #{ax} must be >= 0"}
+                      ),
+                      slice_upper_guard(0, len_sym, in_ax, ax)
+                    ]
+                    |> Enum.reject(&is_nil/1)
+
+                  {{:dynamic, sid}, gs}
               end
 
             {[start_spec | st_a], [len_sym | len_a], [stride_sym | str_a], [out_ax | out_a],
@@ -1219,7 +1925,6 @@ defmodule DarkFlameMaster.Dynamic do
           if base.output_index == 0 do
             unify_custom_spec(base, probe_nodes, points, sym_nodes, out_shape)
           else
-            # Reuse spec already unified on output_index 0
             primary_id = hd(base.output_ids)
             Map.fetch!(sym_nodes, primary_id).spec
           end
@@ -1259,7 +1964,6 @@ defmodule DarkFlameMaster.Dynamic do
         hd(probe_nodes).shape
 
       [{_vals, dyn_ax}] ->
-        # Exact forward symbolic division for single-dynamic-axis reshape!
         static_prod =
           axis_lists
           |> Enum.with_index()
@@ -1348,7 +2052,6 @@ defmodule DarkFlameMaster.Dynamic do
         end)
       end
 
-    # Collect known symbolic quantities to recognize ceil_div(total, block_dim) if user wrote div(n + b - 1, b)
     in_shapes = Enum.map(base.args, &Map.fetch!(sym_nodes, &1).shape)
     out_shapes = [out_shape]
 
@@ -1361,9 +2064,9 @@ defmodule DarkFlameMaster.Dynamic do
 
     block_x =
       case spec.block_dim do
-        n when is_integer(n) -> n
-        {x, _} when is_integer(x) -> x
-        {x, _, _} when is_integer(x) -> x
+        n when is_integer(n) and n > 0 -> n
+        {x, _} when is_integer(x) and x > 0 -> x
+        {x, _, _} when is_integer(x) and x > 0 -> x
         _ -> nil
       end
 
@@ -1433,22 +2136,19 @@ defmodule DarkFlameMaster.Dynamic do
             sym
 
           :error ->
-            dens =
-              [block_x, 32, 64, 128, 256, 512, 1024]
-              |> Enum.filter(&(is_integer(&1) and &1 > 0))
-              |> Enum.uniq()
-
             found =
-              Enum.find_value(candidates, fn cand ->
-                Enum.find_value(dens, fn den ->
-                  expr = SymDim.ceil_div(cand, den)
+              if is_integer(block_x) and block_x > 0 do
+                Enum.find_value(candidates, fn cand ->
+                  expr = SymDim.ceil_div(cand, block_x)
 
                   if Enum.zip(vals, points)
                      |> Enum.all?(fn {v, pt} -> SymDim.eval(expr, pt) == v end) do
                     expr
                   end
                 end)
-              end)
+              else
+                nil
+              end
 
             if found do
               found
@@ -1533,19 +2233,27 @@ defmodule DarkFlameMaster.Dynamic do
   defp integer_type?({kind, _bits}) when kind in [:s, :u], do: true
   defp integer_type?(_), do: false
 
-  ## Compiled Runtime Executors (Zero Nx.Defn Re-Tracing)
+  ## Runtime Plan Construction & Execution
 
-  defp build_cpu_executor(graph, schema, source, opts) do
-    threads = Keyword.get(opts, :threads, 0)
-    output_backend = Keyword.get(opts, :output_backend, :auto)
+  defp build_plan_from_graph(graph, schema, norm_opts, precomputed_source \\ nil) do
+    source = precomputed_source || Codegen.generate(graph, norm_opts)
+
+    case Keyword.fetch!(norm_opts, :device) do
+      :cpu -> build_cpu_plan(graph, schema, source, norm_opts)
+      :gpu -> build_gpu_plan(graph, schema, source, norm_opts)
+    end
+  end
+
+  defp build_cpu_plan(graph, schema, source, opts) do
+    threads = Keyword.fetch!(opts, :threads)
+    output_backend = Keyword.fetch!(opts, :output_backend)
     symbol = if graph.parallel_range_eligible?, do: "dfm_entry_range", else: "dfm_entry"
     needs_cpu_ctx? = Codegen.CPU.needs_cpu_ctx?(graph)
-
     source_origins = CustomKernel.source_origins(graph)
 
     compile_opts =
       opts
-      |> Keyword.put(:target, :cpu)
+      |> Keyword.put(:device, :cpu)
       |> Keyword.put(:symbol, symbol)
       |> Keyword.put(:abi, if(graph.parallel_range_eligible?, do: :range, else: :entry))
       |> Keyword.put(:parallel_range?, graph.parallel_range_eligible?)
@@ -1554,77 +2262,51 @@ defmodule DarkFlameMaster.Dynamic do
 
     kernel =
       case Kernel.compile(source, compile_opts) do
-        {:ok, k} -> k
+        {:ok, k} -> %{k | source: ""}
         {:error, reason} -> raise RuntimeError, reason
       end
 
-    fn runtime_args ->
-      {param_tensors, dims_tuple} = extract_and_validate_runtime_args!(schema, runtime_args)
-      check_domain_guards!(graph.domain_guards, dims_tuple)
+    static? = graph.dynamic_dims == []
 
-      output_shapes = Enum.map(graph.outputs, &SymDim.eval_shape(&1.shape, dims_tuple))
-      output_sizes = Enum.map(graph.outputs, &SymDim.eval(&1.bytes, dims_tuple))
+    slim_inputs =
+      Enum.map(graph.inputs, fn
+        %{kind: :embedded, binary: bin} -> {:embedded, bin}
+        %{kind: :param, param_idx: idx} -> {:param, idx}
+      end)
 
-      any_cpu_backend_input? =
-        Enum.any?(graph.inputs, fn
-          %{kind: :param, param_idx: idx} ->
-            match?(%Nx.Tensor{data: %Backend{device: :cpu}}, elem(param_tensors, idx))
+    slim_outputs =
+      Enum.map(graph.outputs, fn out ->
+        %{shape: out.shape, bytes: out.bytes, size: out.size}
+      end)
 
-          _ ->
-            false
-        end)
-
-      return_dfm_cpu? =
-        case output_backend do
-          Backend -> true
-          Nx.BinaryBackend -> false
-          :auto -> any_cpu_backend_input?
-        end
-
-      input_bins =
-        Enum.map(graph.inputs, fn
-          %{kind: :embedded, binary: bin} ->
-            bin
-
-          %{kind: :param, param_idx: idx} ->
-            param_tensors |> elem(idx) |> tensor_to_binary()
-        end)
-
-      result =
-        if kernel.parallel_range? do
-          [out] = graph.outputs
-          total_elems = SymDim.eval(out.size, dims_tuple)
-
-          Kernel.invoke_parallel(
-            kernel,
-            input_bins,
-            output_sizes,
-            total_elems,
-            threads,
-            dims_tuple
-          )
-        else
-          Kernel.invoke(kernel, input_bins, output_sizes, dims_tuple)
-        end
-
-      case result do
-        {:ok, out_bins} ->
-          if return_dfm_cpu? do
-            wrap_cpu_backend_outputs(graph.output_template, output_shapes, out_bins)
-          else
-            wrap_binary_outputs(graph.output_template, output_shapes, out_bins)
-          end
-
-        {:error, code} ->
-          raise RuntimeError, "Mojo CPU kernel execution failed with error: #{inspect(code)}"
+    static_outputs =
+      if static? do
+        shapes = Enum.map(graph.outputs, & &1.shape)
+        sizes = Enum.map(graph.outputs, & &1.bytes)
+        total = if kernel.parallel_range?, do: hd(graph.outputs).size, else: 0
+        {shapes, sizes, total}
+      else
+        nil
       end
-    end
+
+    %{
+      device: :cpu,
+      kernel: kernel,
+      threads: threads,
+      inputs: slim_inputs,
+      outputs: slim_outputs,
+      static_outputs: static_outputs,
+      output_template: graph.output_template,
+      domain_guards: graph.domain_guards,
+      output_backend: output_backend,
+      schema: schema
+    }
   end
 
-  defp build_gpu_executor(graph, schema, source, opts) do
-    sync? = Keyword.get(opts, :sync, true)
-    do_sync = if sync?, do: 1, else: 0
-    output_backend = Keyword.get(opts, :output_backend, :auto)
+  defp build_gpu_plan(graph, schema, source, opts) do
+    sync? = Keyword.fetch!(opts, :sync)
+    device_mode = if sync?, do: :device, else: :device_async
+    output_backend = Keyword.fetch!(opts, :output_backend)
     scratch_bytes_expr = Codegen.GPU.scratch_bytes(graph, opts)
     gpu_compile_opts = maybe_put_source_origins(opts, CustomKernel.source_origins(graph))
 
@@ -1640,116 +2322,217 @@ defmodule DarkFlameMaster.Dynamic do
           raise RuntimeError, "Mojo GPU compilation failed: #{inspect(reason)}"
       end
 
-    embedded_gpu_bufs =
-      graph.inputs
-      |> Enum.filter(&(&1.kind == :embedded))
-      |> Map.new(fn inp ->
-        case GPU.from_binary(inp.binary, opts) do
-          {:ok, handle} -> {inp.slot, handle}
-          {:error, %OutOfMemoryError{} = err} -> raise err
-          {:error, reason} -> raise RuntimeError, "GPU upload failed: #{inspect(reason)}"
-        end
+    # Pre-upload embedded closure tensors once at compile time for both device and host output modes.
+    slim_inputs =
+      Enum.map(graph.inputs, fn
+        %{kind: :embedded, binary: bin} ->
+          case GPU.from_binary(bin, opts) do
+            {:ok, handle} -> {:embedded, handle}
+            {:error, %OutOfMemoryError{} = err} -> raise err
+            {:error, reason} -> raise RuntimeError, "GPU upload failed: #{inspect(reason)}"
+          end
+
+        %{kind: :param, param_idx: idx} ->
+          {:param, idx}
       end)
 
-    fn runtime_args ->
-      {param_tensors, dims_tuple} = extract_and_validate_runtime_args!(schema, runtime_args)
-      check_domain_guards!(graph.domain_guards, dims_tuple)
+    static? = graph.dynamic_dims == []
 
-      output_shapes = Enum.map(graph.outputs, &SymDim.eval_shape(&1.shape, dims_tuple))
-      output_sizes = Enum.map(graph.outputs, &SymDim.eval(&1.bytes, dims_tuple))
-      scratch_bytes = SymDim.eval(scratch_bytes_expr, dims_tuple)
+    slim_outputs =
+      Enum.map(graph.outputs, fn out ->
+        %{shape: out.shape, bytes: out.bytes}
+      end)
 
-      any_device_input? =
-        Enum.any?(graph.inputs, fn
-          %{kind: :param, param_idx: idx} ->
-            match?(%Nx.Tensor{data: %Backend{device: :gpu}}, elem(param_tensors, idx))
-
-          _ ->
-            false
-        end)
-
-      return_device? =
-        case output_backend do
-          Backend -> true
-          Nx.BinaryBackend -> false
-          :auto -> any_device_input?
-        end
-
-      if return_device? do
-        device_id = gpu_kernel.device_id
-
-        dev_inputs =
-          Enum.map(graph.inputs, fn
-            %{kind: :embedded, slot: slot} ->
-              Map.fetch!(embedded_gpu_bufs, slot)
-
-            %{kind: :param, param_idx: idx} ->
-              case elem(param_tensors, idx) do
-                %Nx.Tensor{
-                  vectorized_axes: [],
-                  data: %Backend{device: :gpu, device_id: ^device_id, ref: ref}
-                } ->
-                  ref
-
-                %Nx.Tensor{data: %Backend{device: :gpu, device_id: other_id}} ->
-                  raise ArgumentError,
-                        "GPU tensor on device #{other_id} cannot be passed to a kernel compiled for device #{device_id}"
-
-                other ->
-                  tensor_to_binary(other)
-              end
-          end)
-
-        case GPU.invoke_device(
-               gpu_kernel.ctx,
-               gpu_kernel.ref,
-               dev_inputs,
-               output_sizes,
-               scratch_bytes,
-               dims_tuple,
-               do_sync
-             ) do
-          {:ok, out_handles} ->
-            wrap_device_outputs(graph.output_template, output_shapes, out_handles, device_id)
-
-          {:error, %OutOfMemoryError{} = err} ->
-            raise err
-
-          {:error, :buffer_deallocated} ->
-            raise ArgumentError, "cannot execute GPU kernel with a deallocated input tensor"
-
-          {:error, :device_mismatch} ->
-            raise ArgumentError,
-                  "GPU tensor device mismatch when executing kernel compiled for device #{device_id}"
-
-          {:error, reason} ->
-            raise RuntimeError, "Mojo GPU kernel execution failed: #{inspect(reason)}"
-        end
+    static_outputs =
+      if static? do
+        shapes = Enum.map(graph.outputs, & &1.shape)
+        sizes = Enum.map(graph.outputs, & &1.bytes)
+        {shapes, sizes, scratch_bytes_expr}
       else
-        in_bins =
-          Enum.map(graph.inputs, fn
-            %{kind: :embedded, binary: bin} -> bin
-            %{kind: :param, param_idx: idx} -> param_tensors |> elem(idx) |> tensor_to_binary()
-          end)
-
-        case GPU.invoke_host(
-               gpu_kernel.ctx,
-               gpu_kernel.ref,
-               in_bins,
-               output_sizes,
-               scratch_bytes,
-               dims_tuple
-             ) do
-          {:ok, out_bins} ->
-            wrap_binary_outputs(graph.output_template, output_shapes, out_bins)
-
-          {:error, %OutOfMemoryError{} = err} ->
-            raise err
-
-          {:error, reason} ->
-            raise RuntimeError, "Mojo GPU host-bridged execution failed: #{inspect(reason)}"
-        end
+        nil
       end
+
+    %{
+      device: :gpu,
+      gpu_kernel: gpu_kernel,
+      scratch_bytes_expr: scratch_bytes_expr,
+      device_mode: device_mode,
+      inputs: slim_inputs,
+      outputs: slim_outputs,
+      static_outputs: static_outputs,
+      output_template: graph.output_template,
+      domain_guards: graph.domain_guards,
+      output_backend: output_backend,
+      schema: schema
+    }
+  end
+
+  defp run_plan_with_params(%{device: :cpu} = plan, param_tensors, dims_tuple) do
+    if plan.domain_guards != [] do
+      check_domain_guards!(plan.domain_guards, dims_tuple)
+    end
+
+    {output_shapes, output_sizes, total_elems} =
+      case plan.static_outputs do
+        {shapes, sizes, total} ->
+          {shapes, sizes, total}
+
+        nil ->
+          shapes = Enum.map(plan.outputs, &SymDim.eval_shape(&1.shape, dims_tuple))
+          sizes = Enum.map(plan.outputs, &SymDim.eval(&1.bytes, dims_tuple))
+
+          total =
+            if plan.kernel.parallel_range?,
+              do: SymDim.eval(hd(plan.outputs).size, dims_tuple),
+              else: 0
+
+          {shapes, sizes, total}
+      end
+
+    return_dfm_cpu? =
+      case plan.output_backend do
+        Backend ->
+          true
+
+        Nx.BinaryBackend ->
+          false
+
+        :auto ->
+          param_tensors
+          |> Tuple.to_list()
+          |> Enum.any?(&match?(%Nx.Tensor{data: %Backend{device: :cpu}}, &1))
+      end
+
+    input_bins =
+      Enum.map(plan.inputs, fn
+        {:embedded, bin} -> bin
+        {:param, idx} -> param_tensors |> elem(idx) |> tensor_to_binary()
+      end)
+
+    result =
+      if plan.kernel.parallel_range? do
+        Kernel.invoke_parallel(
+          plan.kernel,
+          input_bins,
+          output_sizes,
+          total_elems,
+          plan.threads,
+          dims_tuple
+        )
+      else
+        Kernel.invoke(plan.kernel, input_bins, output_sizes, dims_tuple)
+      end
+
+    case result do
+      {:ok, out_bins} ->
+        if return_dfm_cpu? do
+          wrap_cpu_backend_outputs(plan.output_template, output_shapes, out_bins)
+        else
+          wrap_binary_outputs(plan.output_template, output_shapes, out_bins)
+        end
+
+      {:error, code} ->
+        raise RuntimeError, "Mojo CPU kernel execution failed with error: #{inspect(code)}"
+    end
+  end
+
+  defp run_plan_with_params(%{device: :gpu} = plan, param_tensors, dims_tuple) do
+    if plan.domain_guards != [] do
+      check_domain_guards!(plan.domain_guards, dims_tuple)
+    end
+
+    {output_shapes, output_sizes, scratch_bytes} =
+      case plan.static_outputs do
+        {shapes, sizes, scr} ->
+          {shapes, sizes, scr}
+
+        nil ->
+          shapes = Enum.map(plan.outputs, &SymDim.eval_shape(&1.shape, dims_tuple))
+          sizes = Enum.map(plan.outputs, &SymDim.eval(&1.bytes, dims_tuple))
+          scr = SymDim.eval(plan.scratch_bytes_expr, dims_tuple)
+          {shapes, sizes, scr}
+      end
+
+    return_device? =
+      case plan.output_backend do
+        Backend ->
+          true
+
+        Nx.BinaryBackend ->
+          false
+
+        :auto ->
+          param_tensors
+          |> Tuple.to_list()
+          |> Enum.any?(&match?(%Nx.Tensor{data: %Backend{device: :gpu}}, &1))
+      end
+
+    gpu_kernel = plan.gpu_kernel
+    device_id = gpu_kernel.device_id
+    mode = if return_device?, do: plan.device_mode, else: :host
+
+    # Pass pre-uploaded embedded tensors and matching GPU inputs directly as device buffers.
+    invoke_inputs =
+      Enum.map(plan.inputs, fn
+        {:embedded, handle} ->
+          handle
+
+        {:param, idx} ->
+          case elem(param_tensors, idx) do
+            %Nx.Tensor{
+              vectorized_axes: [],
+              data: %Backend{device: :gpu, device_id: ^device_id, ref: ref}
+            } ->
+              ref
+
+            %Nx.Tensor{data: %Backend{device: :gpu, device_id: other_id}} ->
+              raise ArgumentError,
+                    "GPU tensor on device #{other_id} cannot be passed to a kernel compiled for device #{device_id}"
+
+            other ->
+              tensor_to_binary(other)
+          end
+      end)
+
+    case GPU.invoke(
+           gpu_kernel.ctx,
+           gpu_kernel.ref,
+           invoke_inputs,
+           output_sizes,
+           scratch_bytes,
+           dims_tuple,
+           mode
+         ) do
+      {:ok, outputs} ->
+        if return_device? do
+          wrap_device_outputs(plan.output_template, output_shapes, outputs, device_id)
+        else
+          wrap_binary_outputs(plan.output_template, output_shapes, outputs)
+        end
+
+      {:error, %OutOfMemoryError{} = err} ->
+        raise err
+
+      {:error, :buffer_deallocated} ->
+        raise ArgumentError, "cannot execute GPU kernel with a deallocated input tensor"
+
+      {:error, :device_mismatch} ->
+        raise ArgumentError,
+              "GPU tensor device mismatch when executing kernel compiled for device #{device_id}"
+
+      {:error, reason} ->
+        raise RuntimeError, "Mojo GPU kernel execution failed: #{inspect(reason)}"
+    end
+  end
+
+  defp eval_lazy_param!(thunk) do
+    case thunk.() do
+      %Nx.Tensor{data: %Nx.Defn.Expr{}} = tensor ->
+        raise ArgumentError,
+              "cannot pass a tensor expression as argument to defn, got: #{inspect(tensor)}"
+
+      %Nx.Tensor{} = tensor ->
+        reject_vectorized!(tensor)
     end
   end
 
@@ -1765,7 +2548,7 @@ defmodule DarkFlameMaster.Dynamic do
     bindings =
       Enum.zip(schema.param_specs, flat_tensors)
       |> Enum.reduce(%{}, fn {spec, %Nx.Tensor{} = t}, acc ->
-        t = Nx.devectorize(t)
+        reject_vectorized!(t)
 
         if t.type != spec.type do
           raise ArgumentError,
@@ -1781,10 +2564,16 @@ defmodule DarkFlameMaster.Dynamic do
                   "expected rank #{expected_rank}, got shape #{inspect(t.shape)}"
         end
 
+        if t.names != spec.names do
+          raise ArgumentError,
+                "argument tensor names mismatch at leaf #{spec.param_idx}: " <>
+                  "expected #{inspect(spec.names)}, got #{inspect(t.names)}"
+        end
+
         spec.axes
         |> Enum.with_index()
         |> Enum.reduce(acc, fn
-          {{:dyn, name}, ax}, b_acc ->
+          {name, ax}, b_acc when is_atom(name) ->
             actual = elem(t.shape, ax)
 
             if actual < 1 do
@@ -1829,7 +2618,7 @@ defmodule DarkFlameMaster.Dynamic do
     Enum.zip(template_args, runtime_args)
     |> Enum.reduce([], fn {tmpl, arg}, acc ->
       if non_container_arg?(tmpl) do
-        if arg != tmpl do
+        if arg !== tmpl do
           raise ArgumentError,
                 "static compile-time argument mismatch: compiled with #{inspect(tmpl)}, got #{inspect(arg)}"
         end
@@ -1893,13 +2682,50 @@ defmodule DarkFlameMaster.Dynamic do
     end)
   end
 
-  defp extract_container_leaves(%mod{} = _t_struct, %mod{} = a_struct, acc) do
-    {_res, leaves} =
-      Nx.LazyContainer.traverse(a_struct, acc, fn _tmpl, fun, a ->
-        {nil, [fun.() | a]}
-      end)
+  defp extract_container_leaves(%mod{} = t_struct, %mod{} = a_struct, acc) do
+    reject_lazy_only_container!(t_struct)
+    reject_lazy_only_container!(a_struct)
 
-    leaves
+    case Nx.Container.impl_for(t_struct) do
+      nil ->
+        if t_struct !== a_struct do
+          raise ArgumentError,
+                "static struct argument mismatch for #{inspect(mod)}: " <>
+                  "compiled with #{inspect(t_struct)}, got #{inspect(a_struct)}"
+        end
+
+        acc
+
+      _impl ->
+        {t_skel, {_, t_leaves_rev}} =
+          Nx.Container.traverse(t_struct, {0, []}, fn el, {i, list} ->
+            {{:__dfm_leaf__, i}, {i + 1, [el | list]}}
+          end)
+
+        {a_skel, {_, a_leaves_rev}} =
+          Nx.Container.traverse(a_struct, {0, []}, fn el, {i, list} ->
+            {{:__dfm_leaf__, i}, {i + 1, [el | list]}}
+          end)
+
+        if t_skel !== a_skel do
+          raise ArgumentError,
+                "struct container metadata mismatch for #{inspect(mod)}: " <>
+                  "compiled with #{inspect(t_skel)}, got #{inspect(a_skel)}"
+        end
+
+        Enum.zip(Enum.reverse(t_leaves_rev), Enum.reverse(a_leaves_rev))
+        |> Enum.reduce(acc, fn {te, ae}, a -> extract_container_leaves(te, ae, a) end)
+    end
+  end
+
+  defp extract_container_leaves(tmpl, arg, acc)
+       when is_atom(tmpl) or is_binary(tmpl) do
+    if arg !== tmpl do
+      raise ArgumentError,
+            "static compile-time argument mismatch: compiled with #{inspect(tmpl)}, got #{inspect(arg)}"
+    end
+
+    acc
   end
 
   defp extract_container_leaves(tmpl, arg, _acc) do
@@ -1907,46 +2733,53 @@ defmodule DarkFlameMaster.Dynamic do
           "argument container mismatch: expected structure compatible with #{inspect(tmpl)}, got #{inspect(arg)}"
   end
 
+  defp domain_guard_satisfied?({:gte, expr, bound, _msg}, dims_tuple) do
+    SymDim.eval(expr, dims_tuple) >= bound
+  end
+
+  defp domain_guard_satisfied?({:lte, lhs, rhs, _msg}, dims_tuple) do
+    SymDim.eval(lhs, dims_tuple) <= SymDim.eval(rhs, dims_tuple)
+  end
+
+  defp domain_guard_satisfied?({:lte_sum, a, b, rhs, _msg}, dims_tuple) do
+    SymDim.eval(a, dims_tuple) + SymDim.eval(b, dims_tuple) <= SymDim.eval(rhs, dims_tuple)
+  end
+
+  defp domain_guard_satisfied?({:eq, lhs, rhs, _msg}, dims_tuple) do
+    SymDim.eval(lhs, dims_tuple) == SymDim.eval(rhs, dims_tuple)
+  end
+
+  defp domain_guard_satisfied?({:nonzero, expr, _msg}, dims_tuple) do
+    SymDim.eval(expr, dims_tuple) != 0
+  end
+
   defp check_domain_guards!(guards, dims_tuple) do
-    Enum.each(guards, fn
-      {:gte, expr, bound, msg} ->
-        v = SymDim.eval(expr, dims_tuple)
-
-        if v < bound do
-          raise ArgumentError, "domain guard failed (#{msg}): got #{v} < #{bound}"
-        end
-
-      {:lte, lhs, rhs, msg} ->
-        lv = SymDim.eval(lhs, dims_tuple)
-        rv = SymDim.eval(rhs, dims_tuple)
-
-        if lv > rv do
-          raise ArgumentError, "domain guard failed (#{msg}): got #{lv} > #{rv}"
-        end
-
-      {:lte_sum, a, b, rhs, msg} ->
-        lv = SymDim.eval(a, dims_tuple) + SymDim.eval(b, dims_tuple)
-        rv = SymDim.eval(rhs, dims_tuple)
-
-        if lv > rv do
-          raise ArgumentError, "domain guard failed (#{msg}): got #{lv} > #{rv}"
-        end
-
-      {:eq, lhs, rhs, msg} ->
-        lv = SymDim.eval(lhs, dims_tuple)
-        rv = SymDim.eval(rhs, dims_tuple)
-
-        if lv != rv do
-          raise ArgumentError, "domain guard failed (#{msg}): got #{lv} != #{rv}"
-        end
-
-      {:nonzero, expr, msg} ->
-        v = SymDim.eval(expr, dims_tuple)
-
-        if v == 0 do
-          raise ArgumentError, "domain guard failed (#{msg}): divisor evaluated to 0"
-        end
+    Enum.each(guards, fn guard ->
+      unless domain_guard_satisfied?(guard, dims_tuple) do
+        raise ArgumentError, format_domain_guard_error(guard, dims_tuple)
+      end
     end)
+  end
+
+  defp format_domain_guard_error({:gte, expr, bound, msg}, dims_tuple) do
+    "domain guard failed (#{msg}): got #{SymDim.eval(expr, dims_tuple)} < #{bound}"
+  end
+
+  defp format_domain_guard_error({:lte, lhs, rhs, msg}, dims_tuple) do
+    "domain guard failed (#{msg}): got #{SymDim.eval(lhs, dims_tuple)} > #{SymDim.eval(rhs, dims_tuple)}"
+  end
+
+  defp format_domain_guard_error({:lte_sum, a, b, rhs, msg}, dims_tuple) do
+    lv = SymDim.eval(a, dims_tuple) + SymDim.eval(b, dims_tuple)
+    "domain guard failed (#{msg}): got #{lv} > #{SymDim.eval(rhs, dims_tuple)}"
+  end
+
+  defp format_domain_guard_error({:eq, lhs, rhs, msg}, dims_tuple) do
+    "domain guard failed (#{msg}): got #{SymDim.eval(lhs, dims_tuple)} != #{SymDim.eval(rhs, dims_tuple)}"
+  end
+
+  defp format_domain_guard_error({:nonzero, _expr, msg}, _dims_tuple) do
+    "domain guard failed (#{msg}): divisor evaluated to 0"
   end
 
   defp wrap_binary_outputs(template, shapes, out_bins) do
@@ -1997,17 +2830,14 @@ defmodule DarkFlameMaster.Dynamic do
     container
   end
 
-  defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Nx.BinaryBackend{state: bin}}) do
-    bin
-  end
+  defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Nx.BinaryBackend{state: bin}}),
+    do: bin
 
-  defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Backend{device: :cpu, ref: bin}}) do
-    bin
-  end
+  defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Backend{device: :cpu, ref: bin}}),
+    do: bin
 
-  defp tensor_to_binary(%Nx.Tensor{} = tensor) do
-    tensor |> Nx.devectorize() |> Nx.to_binary()
-  end
+  defp tensor_to_binary(%Nx.Tensor{} = tensor),
+    do: tensor |> Nx.devectorize() |> Nx.to_binary()
 
   defp maybe_put_source_origins(opts, []), do: opts
 
@@ -2015,27 +2845,12 @@ defmodule DarkFlameMaster.Dynamic do
     Keyword.update(opts, :source_origins, origins, &(origins ++ &1))
   end
 
-  defp wrap_arity(0, f), do: fn -> f.([]) end
-  defp wrap_arity(1, f), do: fn a -> f.([a]) end
-  defp wrap_arity(2, f), do: fn a, b -> f.([a, b]) end
-  defp wrap_arity(3, f), do: fn a, b, c -> f.([a, b, c]) end
-  defp wrap_arity(4, f), do: fn a, b, c, d -> f.([a, b, c, d]) end
-  defp wrap_arity(5, f), do: fn a, b, c, d, e -> f.([a, b, c, d, e]) end
-  defp wrap_arity(6, f), do: fn a, b, c, d, e, g -> f.([a, b, c, d, e, g]) end
-  defp wrap_arity(7, f), do: fn a, b, c, d, e, g, h -> f.([a, b, c, d, e, g, h]) end
-  defp wrap_arity(8, f), do: fn a, b, c, d, e, g, h, i -> f.([a, b, c, d, e, g, h, i]) end
-  defp wrap_arity(9, f), do: fn a, b, c, d, e, g, h, i, j -> f.([a, b, c, d, e, g, h, i, j]) end
+  # BEAM's hard arity limit is 255; a closure capturing `fun` has max arity 254.
+  for arity <- 0..254 do
+    args = Macro.generate_arguments(arity, __MODULE__)
 
-  defp wrap_arity(10, f),
-    do: fn a, b, c, d, e, g, h, i, j, k -> f.([a, b, c, d, e, g, h, i, j, k]) end
-
-  defp wrap_arity(11, f),
-    do: fn a, b, c, d, e, g, h, i, j, k, l -> f.([a, b, c, d, e, g, h, i, j, k, l]) end
-
-  defp wrap_arity(12, f),
-    do: fn a, b, c, d, e, g, h, i, j, k, l, m -> f.([a, b, c, d, e, g, h, i, j, k, l, m]) end
-
-  defp wrap_arity(n, _f) do
-    raise ArgumentError, "DarkFlameMaster.compile/3 supports up to 12 arguments, got #{n}"
+    defp wrap_arity(unquote(arity), fun) do
+      fn unquote_splicing(args) -> fun.([unquote_splicing(args)]) end
+    end
   end
 end

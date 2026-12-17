@@ -137,10 +137,10 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         w_t = Nx.template({48, 64}, unquote(dtype))
         b = Nx.template({48}, unquote(dtype))
 
-        g_nn = DarkFlameMaster.to_graph(&gemm_bias_silu/3, [x, w, b], target: :gpu)
+        g_nn = DarkFlameMaster.to_graph(&gemm_bias_silu/3, [x, w, b], device: :gpu)
         assert [{:dot_fused, %{type: ^t}}] = g_nn.stages
 
-        g_nt = DarkFlameMaster.to_graph(&gemm_nt_bias_relu/3, [x, w_t, b], target: :gpu)
+        g_nt = DarkFlameMaster.to_graph(&gemm_nt_bias_relu/3, [x, w_t, b], device: :gpu)
         assert [{:dot_fused, %{type: ^t, dot: %{c2: [1]}}}] = g_nt.stages
 
         # 2. rms_norm and softmax fuse on BOTH CPU and GPU
@@ -149,11 +149,11 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         mask = Nx.template({16, 64}, :u8)
 
         for target <- [:cpu, :gpu] do
-          g_rms = DarkFlameMaster.to_graph(&rms_norm_gamma/2, [xr, gamma], target: target)
+          g_rms = DarkFlameMaster.to_graph(&rms_norm_gamma/2, [xr, gamma], device: target)
           assert [{:rms_norm, %{type: ^t, gamma: gid}}] = g_rms.stages
           assert is_integer(gid)
 
-          g_sm = DarkFlameMaster.to_graph(&masked_softmax_neginf/2, [xr, mask], target: target)
+          g_sm = DarkFlameMaster.to_graph(&masked_softmax_neginf/2, [xr, mask], device: target)
           assert [{:softmax, %{type: ^t, mask_fill: :neg_infinity}}] = g_sm.stages
         end
 
@@ -162,7 +162,7 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         k = Nx.template({4, 64, 64}, unquote(dtype))
         v = Nx.template({4, 64, 64}, unquote(dtype))
 
-        g_fa_hsd = DarkFlameMaster.to_graph(&sdpa_causal_hsd_direct/3, [q, k, v], target: :gpu)
+        g_fa_hsd = DarkFlameMaster.to_graph(&sdpa_causal_hsd_direct/3, [q, k, v], device: :gpu)
 
         assert [{:flash_attention, %{layout: :hsd, k_layout: :hsd, mask_kind: :causal, type: ^t}}] =
                  g_fa_hsd.stages
@@ -170,21 +170,26 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         q_shd = Nx.template({64, 4, 64}, unquote(dtype))
 
         g_fa_shd =
-          DarkFlameMaster.to_graph(&sdpa_causal_shd/3, [q_shd, q_shd, q_shd], target: :gpu)
+          DarkFlameMaster.to_graph(&sdpa_causal_shd/3, [q_shd, q_shd, q_shd], device: :gpu)
 
         assert [{:flash_attention, %{layout: :shd, mask_kind: :causal, type: ^t}}] =
                  g_fa_shd.stages
 
-        # Verify CPU codegen emits parallelized AMX fast-path guard for large GEMM
+        # Verify CPU codegen emits NEON/bf16 fast-path guards for large GEMM
         x_lg = Nx.template({64, 128}, unquote(dtype))
         w_lg = Nx.template({64, 128}, unquote(dtype))
 
         cpu_mm_src =
-          DarkFlameMaster.to_graph(&gemm_nt/2, [x_lg, w_lg], target: :cpu)
+          DarkFlameMaster.to_graph(&gemm_nt/2, [x_lg, w_lg], device: :cpu)
           |> Codegen.CPU.generate()
 
         assert cpu_mm_src =~ "transpose_b=True"
         assert cpu_mm_src =~ "CompilationTarget.is_apple_silicon()"
+
+        if unquote(dtype) == :bf16 do
+          assert cpu_mm_src =~ "CompilationTarget.has_neon() and not CompilationTarget.is_macos()"
+          assert cpu_mm_src =~ "_dfm_cpu_bf16_mmla_matmul["
+        end
 
         # Verify GPU codegen emits arch-guarded flash_attention on non-fallback targets
         gpu_fa_src = Codegen.GPU.generate(g_fa_shd)
@@ -210,28 +215,49 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         {sb, key} = rand_normal(key, 0.0, 0.25, {32, 24}, dtype)
         {sbt, key} = rand_normal(key, 0.0, 0.25, {24, 32}, dtype)
 
-        out_snn = Nx.Defn.jit_apply(&gemm_nn/2, [sa, sb], compiler: DarkFlameMaster, target: :cpu)
+        out_snn = Nx.Defn.jit_apply(&gemm_nn/2, [sa, sb], compiler: DarkFlameMaster, device: :cpu)
         assert Nx.type(out_snn) == Nx.type(sa)
         assert_close(out_snn, ref_eval(&gemm_nn/2, [sa, sb]), tol)
 
         out_snt =
-          Nx.Defn.jit_apply(&gemm_nt/2, [sa, sbt], compiler: DarkFlameMaster, target: :cpu)
+          Nx.Defn.jit_apply(&gemm_nt/2, [sa, sbt], compiler: DarkFlameMaster, device: :cpu)
 
         assert Nx.type(out_snt) == Nx.type(sa)
         assert_close(out_snt, ref_eval(&gemm_nt/2, [sa, sbt]), tol)
 
-        # Large shape exercises the Apple Silicon Float32 AMX path (>= 262_144 MACs)
+        # Large shape exercises the Apple Silicon / NEON / bf16 MMLA path (>= 262_144 MACs)
         {a, key} = rand_normal(key, 0.0, 0.25, {96, 128}, dtype)
         {b, key} = rand_normal(key, 0.0, 0.25, {128, 96}, dtype)
         {bt, _key} = rand_normal(key, 0.0, 0.25, {96, 128}, dtype)
 
-        out_nn = Nx.Defn.jit_apply(&gemm_nn/2, [a, b], compiler: DarkFlameMaster, target: :cpu)
+        out_nn = Nx.Defn.jit_apply(&gemm_nn/2, [a, b], compiler: DarkFlameMaster, device: :cpu)
         assert Nx.type(out_nn) == Nx.type(a)
         assert_close(out_nn, ref_eval(&gemm_nn/2, [a, b]), tol)
 
-        out_nt = Nx.Defn.jit_apply(&gemm_nt/2, [a, bt], compiler: DarkFlameMaster, target: :cpu)
+        out_nt = Nx.Defn.jit_apply(&gemm_nt/2, [a, bt], compiler: DarkFlameMaster, device: :cpu)
         assert Nx.type(out_nt) == Nx.type(a)
         assert_close(out_nt, ref_eval(&gemm_nt/2, [a, bt]), tol)
+      end
+
+      test "2D GEMM unaligned shapes match reference (#{dtype})" do
+        dtype = unquote(dtype)
+        tol = unquote(mm_tol)
+        key = Nx.Random.key(109)
+
+        # Unaligned large shape (non-multiples of 4 and 8 on M, K, N; >= 262_144 MACs)
+        {ua, key} = rand_normal(key, 0.0, 0.25, {67, 71}, dtype)
+        {ub, key} = rand_normal(key, 0.0, 0.25, {71, 69}, dtype)
+        {ubt, _key} = rand_normal(key, 0.0, 0.25, {69, 71}, dtype)
+
+        out_unn = Nx.Defn.jit_apply(&gemm_nn/2, [ua, ub], compiler: DarkFlameMaster, device: :cpu)
+        assert Nx.type(out_unn) == Nx.type(ua)
+        assert_close(out_unn, ref_eval(&gemm_nn/2, [ua, ub]), tol)
+
+        out_unt =
+          Nx.Defn.jit_apply(&gemm_nt/2, [ua, ubt], compiler: DarkFlameMaster, device: :cpu)
+
+        assert Nx.type(out_unt) == Nx.type(ua)
+        assert_close(out_unt, ref_eval(&gemm_nt/2, [ua, ubt]), tol)
       end
 
       test "2D fused-epilogue GEMM matches reference (#{dtype})" do
@@ -249,7 +275,7 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
             &gemm_bias_silu/3,
             [a, b, bias],
             compiler: DarkFlameMaster,
-            target: :cpu,
+            device: :cpu,
             fuse_matmul_epilogue: true
           )
 
@@ -261,7 +287,7 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
             &gemm_nt_bias_relu/3,
             [a, bt, bias],
             compiler: DarkFlameMaster,
-            target: :cpu,
+            device: :cpu,
             fuse_matmul_epilogue: true
           )
 
@@ -281,12 +307,12 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
           {bbt, _key} = rand_normal(key, 0.0, 0.25, {batch, 48, 64}, dtype)
 
           out_bmm =
-            Nx.Defn.jit_apply(&bmm_nn/2, [ba, bb], compiler: DarkFlameMaster, target: :cpu)
+            Nx.Defn.jit_apply(&bmm_nn/2, [ba, bb], compiler: DarkFlameMaster, device: :cpu)
 
           assert_close(out_bmm, ref_eval(&bmm_nn/2, [ba, bb]), tol)
 
           out_bmm_nt =
-            Nx.Defn.jit_apply(&bmm_nt/2, [ba, bbt], compiler: DarkFlameMaster, target: :cpu)
+            Nx.Defn.jit_apply(&bmm_nt/2, [ba, bbt], compiler: DarkFlameMaster, device: :cpu)
 
           assert_close(out_bmm_nt, ref_eval(&bmm_nt/2, [ba, bbt]), tol)
         end
@@ -297,11 +323,11 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         tol = unquote(mm_tol)
         x = Nx.linspace(-11.5, 11.5, n: 256, type: :f32) |> Nx.as_type(dtype)
 
-        out_gelu = Nx.Defn.jit_apply(&gelu_tanh/1, [x], compiler: DarkFlameMaster, target: :cpu)
+        out_gelu = Nx.Defn.jit_apply(&gelu_tanh/1, [x], compiler: DarkFlameMaster, device: :cpu)
         assert Nx.type(out_gelu) == Nx.type(x)
         assert_close(out_gelu, ref_eval(&gelu_tanh/1, [x]), tol)
 
-        out_sig = Nx.Defn.jit_apply(&sigmoid_op/1, [x], compiler: DarkFlameMaster, target: :cpu)
+        out_sig = Nx.Defn.jit_apply(&sigmoid_op/1, [x], compiler: DarkFlameMaster, device: :cpu)
         assert Nx.type(out_sig) == Nx.type(x)
         assert_close(out_sig, ref_eval(&sigmoid_op/1, [x]), unquote(norm_tol))
       end
@@ -318,17 +344,17 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
           out_rms =
             Nx.Defn.jit_apply(&rms_norm_gamma/2, [x, gamma],
               compiler: DarkFlameMaster,
-              target: :cpu
+              device: :cpu
             )
 
           assert Nx.type(out_rms) == Nx.type(x)
           assert_close(out_rms, ref_eval(&rms_norm_gamma/2, [x, gamma]), tol)
 
-          out_l2 = Nx.Defn.jit_apply(&l2_norm/1, [x], compiler: DarkFlameMaster, target: :cpu)
+          out_l2 = Nx.Defn.jit_apply(&l2_norm/1, [x], compiler: DarkFlameMaster, device: :cpu)
           assert_close(out_l2, ref_eval(&l2_norm/1, [x]), tol)
 
           out_sm =
-            Nx.Defn.jit_apply(&softmax_last/1, [x], compiler: DarkFlameMaster, target: :cpu)
+            Nx.Defn.jit_apply(&softmax_last/1, [x], compiler: DarkFlameMaster, device: :cpu)
 
           assert_close(out_sm, ref_eval(&softmax_last/1, [x]), tol)
 
@@ -339,7 +365,7 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
           out_msm =
             Nx.Defn.jit_apply(&masked_softmax_neginf/2, [x, mask],
               compiler: DarkFlameMaster,
-              target: :cpu
+              device: :cpu
             )
 
           assert_close(out_msm, ref_eval(&masked_softmax_neginf/2, [x, mask]), tol)
@@ -347,7 +373,7 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
 
         # Verify Float32 reduction accumulation prevents f16 precision loss on long sums
         ones = Nx.broadcast(Nx.tensor(0.5, type: dtype), {2, 8192})
-        summed = Nx.Defn.jit_apply(&sum_last/1, [ones], compiler: DarkFlameMaster, target: :cpu)
+        summed = Nx.Defn.jit_apply(&sum_last/1, [ones], compiler: DarkFlameMaster, device: :cpu)
         assert_close(summed, Nx.tensor([4096.0, 4096.0], type: :f32), 1.0)
       end
     end
@@ -364,18 +390,18 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         {bt, key} = rand_normal(key, 0.0, 0.25, {96, 128}, dtype)
         {bias, key} = rand_normal(key, 0.0, 0.1, {96}, dtype)
 
-        out_nn = Nx.Defn.jit_apply(&gemm_nn/2, [a, b], compiler: DarkFlameMaster, target: :gpu)
+        out_nn = Nx.Defn.jit_apply(&gemm_nn/2, [a, b], compiler: DarkFlameMaster, device: :gpu)
         assert Nx.type(out_nn) == Nx.type(a)
         assert_close(out_nn, ref_eval(&gemm_nn/2, [a, b]), tol)
 
-        out_nt = Nx.Defn.jit_apply(&gemm_nt/2, [a, bt], compiler: DarkFlameMaster, target: :gpu)
+        out_nt = Nx.Defn.jit_apply(&gemm_nt/2, [a, bt], compiler: DarkFlameMaster, device: :gpu)
         assert Nx.type(out_nt) == Nx.type(a)
         assert_close(out_nt, ref_eval(&gemm_nt/2, [a, bt]), tol)
 
         out_f =
           Nx.Defn.jit_apply(&gemm_bias_silu/3, [a, b, bias],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert Nx.type(out_f) == Nx.type(a)
@@ -384,7 +410,7 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         out_nt_f =
           Nx.Defn.jit_apply(&gemm_nt_bias_relu/3, [a, bt, bias],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert Nx.type(out_nt_f) == Nx.type(a)
@@ -394,11 +420,11 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         {bb, key} = rand_normal(key, 0.0, 0.25, {4, 64, 48}, dtype)
         {bbt, _key} = rand_normal(key, 0.0, 0.25, {4, 48, 64}, dtype)
 
-        out_bmm = Nx.Defn.jit_apply(&bmm_nn/2, [ba, bb], compiler: DarkFlameMaster, target: :gpu)
+        out_bmm = Nx.Defn.jit_apply(&bmm_nn/2, [ba, bb], compiler: DarkFlameMaster, device: :gpu)
         assert_close(out_bmm, ref_eval(&bmm_nn/2, [ba, bb]), tol)
 
         out_bmm_nt =
-          Nx.Defn.jit_apply(&bmm_nt/2, [ba, bbt], compiler: DarkFlameMaster, target: :gpu)
+          Nx.Defn.jit_apply(&bmm_nt/2, [ba, bbt], compiler: DarkFlameMaster, device: :gpu)
 
         assert_close(out_bmm_nt, ref_eval(&bmm_nt/2, [ba, bbt]), tol)
       end
@@ -417,13 +443,13 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
           out_rms =
             Nx.Defn.jit_apply(&rms_norm_gamma/2, [x, gamma],
               compiler: DarkFlameMaster,
-              target: :gpu
+              device: :gpu
             )
 
           assert_close(out_rms, ref_eval(&rms_norm_gamma/2, [x, gamma]), tol)
 
           out_sm =
-            Nx.Defn.jit_apply(&softmax_last/1, [x], compiler: DarkFlameMaster, target: :gpu)
+            Nx.Defn.jit_apply(&softmax_last/1, [x], compiler: DarkFlameMaster, device: :gpu)
 
           assert_close(out_sm, ref_eval(&softmax_last/1, [x]), tol)
         end
@@ -435,7 +461,7 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         out_msm =
           Nx.Defn.jit_apply(&masked_softmax_neginf/2, [xm, mask],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_msm, ref_eval(&masked_softmax_neginf/2, [xm, mask]), tol)
@@ -448,7 +474,7 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         out_hsd =
           Nx.Defn.jit_apply(&sdpa_causal_hsd_direct/3, [q, k, v],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert Nx.type(out_hsd) == Nx.type(q)
@@ -461,7 +487,7 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         out_shd =
           Nx.Defn.jit_apply(&sdpa_causal_shd/3, [q_shd, k_shd, v_shd],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert Nx.type(out_shd) == Nx.type(q_shd)
@@ -472,14 +498,14 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         out_hds =
           Nx.Defn.jit_apply(&sdpa_bidir_hds/3, [q, k_t, v],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         assert_close(out_hds, ref_eval(&sdpa_bidir_hds/3, [q, k_t, v]), tol)
 
         # Dynamic-dimension FlashAttention + RMSNorm on GPU
-        dyn_q = DarkFlameMaster.dyn({{:dyn, :s}, 4, 64}, dtype)
-        dyn_fn = DarkFlameMaster.compile(&sdpa_causal_shd/3, [dyn_q, dyn_q, dyn_q], target: :gpu)
+        dyn_q = DarkFlameMaster.dyn({:s, 4, 64}, dtype)
+        dyn_fn = DarkFlameMaster.compile(&sdpa_causal_shd/3, [dyn_q, dyn_q, dyn_q], device: :gpu)
 
         for seq <- [32, 64] do
           {dq, _} = rand_normal(key, 0.0, 0.25, {seq, 4, 64}, dtype)
@@ -492,18 +518,18 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         x_wide = Nx.linspace(-11.5, 11.5, n: 256, type: :f32) |> Nx.as_type(dtype)
 
         out_gelu =
-          Nx.Defn.jit_apply(&gelu_tanh/1, [x_wide], compiler: DarkFlameMaster, target: :gpu)
+          Nx.Defn.jit_apply(&gelu_tanh/1, [x_wide], compiler: DarkFlameMaster, device: :gpu)
 
         assert_close(out_gelu, ref_eval(&gelu_tanh/1, [x_wide]), unquote(mm_tol))
 
         out_sig =
-          Nx.Defn.jit_apply(&sigmoid_op/1, [x_wide], compiler: DarkFlameMaster, target: :gpu)
+          Nx.Defn.jit_apply(&sigmoid_op/1, [x_wide], compiler: DarkFlameMaster, device: :gpu)
 
         assert_close(out_sig, ref_eval(&sigmoid_op/1, [x_wide]), tol)
 
         # Verify Float32 reduction accumulation prevents f16 precision loss on long GPU sums
         ones = Nx.broadcast(Nx.tensor(0.5, type: dtype), {2, 8192})
-        summed = Nx.Defn.jit_apply(&sum_last/1, [ones], compiler: DarkFlameMaster, target: :gpu)
+        summed = Nx.Defn.jit_apply(&sum_last/1, [ones], compiler: DarkFlameMaster, device: :gpu)
         assert_close(summed, Nx.tensor([4096.0, 4096.0], type: :f32), 1.0)
       end
     end

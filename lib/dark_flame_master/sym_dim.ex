@@ -1,18 +1,5 @@
 defmodule DarkFlameMaster.SymDim do
-  @moduledoc """
-  Canonical sorted-monomial polynomial symbolic dimension algebra for semi-dynamic Mojo 1.2
-  compilation.
-
-  Plain concrete dimensions remain standard Elixir integers (`is_integer/1`), while symbolic
-  expressions are represented in canonical normal form (`%DarkFlameMaster.SymDim{terms: ...}`)
-  or integer division wrappers (`%DarkFlameMaster.SymDim.Div{...}`). Canonicalization guarantees
-  that algebraically equal expressions (such as `batch * seq * 2048` and `(batch * seq) * 2048`)
-  are structurally equal (`==`).
-
-  All size/shape guards across graph optimization and codegen MUST use the typed helpers in
-  this module (`static_int?/1`, `static_gte?/2`, etc.) to avoid Erlang term ordering traps
-  (`integer < map`).
-  """
+  @moduledoc false
 
   alias DarkFlameMaster.Types
 

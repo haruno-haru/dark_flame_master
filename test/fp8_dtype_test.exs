@@ -182,8 +182,8 @@ defmodule DarkFlameMaster.FP8DtypeTest do
               fn x ->
                 Nx.add(Nx.multiply(x, Nx.tensor(2.0, type: type)), Nx.tensor(0.5, type: type))
               end,
-              [DarkFlameMaster.dyn({{:dyn, :n}, 4}, type)],
-              target: target
+              [DarkFlameMaster.dyn({:n, 4}, type)],
+              device: target
             )
 
           r1 = compiled.(m)

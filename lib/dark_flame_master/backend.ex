@@ -1,20 +1,51 @@
 defmodule DarkFlameMaster.Backend do
   @moduledoc """
-  `Nx.Backend` backed by AOT-compiled Mojo 1.2 kernels on either GPU (`device: :gpu`, default,
-  using persistent refcounted `DeviceBuffer` NIF resources) or CPU (`device: :cpu`).
+  `Nx.Backend` backed by AOT-compiled Mojo kernels on either CPU (`device: :cpu`, default)
+  or GPU (`device: :gpu`, with optional `device_id: 0`, using persistent refcounted
+  `DeviceBuffer` NIF resources).
 
-  Every supported `Nx.Backend` operation executes through Mojo via `DarkFlameMaster` with zero
-  silent fallback to `Nx.BinaryBackend`.
+  Compute operations execute through shape-polymorphic cached plain-data Mojo plans (compiling
+  once per canonical operation, dtype, and rank/broadcast pattern rather than per concrete
+  tensor shape, with zero closures stored in ETS), with static Mojo compilation fallback for
+  specialized ops.
+
+  ## Options
+
+    * `:device` - `:cpu` (default) or `:gpu`
+    * `:device_id` - non-negative GPU device index (default `0`, used when `device: :gpu`)
+
+  ## Mixed-Device Operands
+
+  When an eager backend operation receives both CPU and GPU tensors, the operation runs on the
+  GPU device and returns a GPU tensor. Combining GPU tensors on different `device_id`s raises
+  `ArgumentError`.
+
+  ## Distributed Erlang / Multi-Node Notes
+
+  * Tensors on `device: :cpu` store plain BEAM binaries and serialize cleanly across Erlang
+    distribution.
+  * Tensors on `device: :gpu` hold node-local NIF resource handles referencing local GPU
+    memory. Before sending a GPU tensor to another BEAM node (or returning it across nodes),
+    transfer it to host binaries via `Nx.backend_copy(tensor, Nx.BinaryBackend)` or
+    `Nx.backend_transfer(tensor, Nx.BinaryBackend)`.
   """
 
   @behaviour Nx.Backend
 
-  alias DarkFlameMaster.{Coordinator, CustomKernel, Dynamic, GPU, Types}
+  alias DarkFlameMaster.Codegen.Ops
+  alias DarkFlameMaster.{Codegen, Coordinator, CustomKernel, Dynamic, GPU, Types}
   alias DarkFlameMaster.GPU.OutOfMemoryError
   alias Nx.Tensor, as: T
 
+  @host_init_max_bytes 262_144
+  @slice_witness_max_len 65_536
+
+  @reduce_ops [:all, :any, :sum, :product, :reduce_max, :reduce_min]
+  @arg_reduce_ops [:argmax, :argmin]
+  @sort_ops [:sort, :argsort]
+
   @enforce_keys [:ref]
-  defstruct [:ref, device: :gpu, device_id: 0]
+  defstruct [:ref, device: :cpu, device_id: nil]
 
   @type t :: %__MODULE__{
           ref: reference() | binary(),
@@ -91,21 +122,7 @@ defmodule DarkFlameMaster.Backend do
 
   @impl true
   def init(opts) do
-    opts = Keyword.validate!(opts, device: :gpu, device_id: 0)
-    device = Keyword.fetch!(opts, :device)
-    device_id = Keyword.fetch!(opts, :device_id)
-
-    unless device in [:cpu, :gpu] do
-      raise ArgumentError,
-            "invalid :device option for DarkFlameMaster.Backend: #{inspect(device)}, expected :cpu or :gpu"
-    end
-
-    unless is_integer(device_id) and device_id >= 0 do
-      raise ArgumentError,
-            "invalid :device_id option for DarkFlameMaster.Backend: #{inspect(device_id)}, expected a non-negative integer"
-    end
-
-    opts
+    validate_opts!(opts)
   end
 
   @impl true
@@ -139,21 +156,17 @@ defmodule DarkFlameMaster.Backend do
   end
 
   def to_binary(
-        %T{type: type, data: %__MODULE__{ref: ref, device: :gpu, device_id: device_id}},
+        %T{type: type, data: %__MODULE__{ref: ref, device: :gpu}},
         limit
       ) do
     byte_limit = limit * Types.byte_width(type)
 
-    case GPU.to_binary(ref, device_id: device_id) do
+    case GPU.to_binary(ref, byte_limit) do
       {:ok, bin} ->
-        if byte_limit < byte_size(bin), do: binary_part(bin, 0, byte_limit), else: bin
+        bin
 
       {:error, :buffer_deallocated} ->
         raise ArgumentError, "cannot read from a deallocated DarkFlameMaster.Backend tensor"
-
-      {:error, :device_mismatch} ->
-        raise ArgumentError,
-              "GPU buffer does not belong to DarkFlameMaster.Backend device #{device_id}"
 
       {:error, reason} ->
         raise RuntimeError, "GPU download failed: #{inspect(reason)}"
@@ -165,8 +178,29 @@ defmodule DarkFlameMaster.Backend do
     Nx.BinaryBackend.from_binary(tensor, full_binary(tensor), backend_options)
   end
 
-  def backend_copy(%T{data: %__MODULE__{}} = tensor, __MODULE__, backend_options) do
-    from_binary(tensor, full_binary(tensor), backend_options)
+  def backend_copy(
+        %T{data: %__MODULE__{device: :cpu}} = tensor,
+        __MODULE__,
+        backend_options
+      ) do
+    case target_from_opts(backend_options) do
+      {:cpu, _} -> tensor
+      {:gpu, _} -> from_binary(tensor, full_binary(tensor), backend_options)
+    end
+  end
+
+  def backend_copy(
+        %T{data: %__MODULE__{ref: ref, device: :gpu, device_id: did}} = tensor,
+        __MODULE__,
+        backend_options
+      ) do
+    case target_from_opts(backend_options) do
+      {:gpu, ^did} ->
+        %{tensor | data: %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did}}
+
+      _other ->
+        from_binary(tensor, full_binary(tensor), backend_options)
+    end
   end
 
   def backend_copy(%T{} = tensor, backend, backend_options) do
@@ -220,12 +254,20 @@ defmodule DarkFlameMaster.Backend do
   def eye(%T{} = out, backend_options) do
     {device, _device_id} = target = target_from_opts(backend_options)
     Types.validate_target_type!(out.type, device)
+    size = Types.shape_size(out.shape)
+    bytes = size * Types.byte_width(out.type)
 
-    if Types.shape_size(out.shape) == 0 do
-      from_binary(out, <<>>, backend_options)
-    else
-      out_tmpl = Nx.to_template(out)
-      jit_op(target, fn -> Nx.Defn.Expr.eye(out_tmpl, []) end, [])
+    cond do
+      size == 0 ->
+        from_binary(out, <<>>, backend_options)
+
+      bytes <= @host_init_max_bytes ->
+        bin_tensor = Nx.BinaryBackend.eye(out, [])
+        from_binary(out, Nx.to_binary(bin_tensor), backend_options)
+
+      true ->
+        out_tmpl = Nx.to_template(out)
+        jit_op(target, fn -> Nx.Defn.Expr.eye(out_tmpl, []) end, [])
     end
   end
 
@@ -233,12 +275,20 @@ defmodule DarkFlameMaster.Backend do
   def iota(%T{} = out, axis, backend_options) do
     {device, _device_id} = target = target_from_opts(backend_options)
     Types.validate_target_type!(out.type, device)
+    size = Types.shape_size(out.shape)
+    bytes = size * Types.byte_width(out.type)
 
-    if Types.shape_size(out.shape) == 0 do
-      from_binary(out, <<>>, backend_options)
-    else
-      out_tmpl = Nx.to_template(out)
-      jit_op(target, fn -> Nx.Defn.Expr.iota(out_tmpl, axis, []) end, [])
+    cond do
+      size == 0 ->
+        from_binary(out, <<>>, backend_options)
+
+      bytes <= @host_init_max_bytes ->
+        bin_tensor = Nx.BinaryBackend.iota(out, axis, [])
+        from_binary(out, Nx.to_binary(bin_tensor), backend_options)
+
+      true ->
+        out_tmpl = Nx.to_template(out)
+        jit_op(target, fn -> Nx.Defn.Expr.iota(out_tmpl, axis, []) end, [])
     end
   end
 
@@ -262,23 +312,63 @@ defmodule DarkFlameMaster.Backend do
         0..(num_full - 1)//1
       end
 
-    Stream.map(range, fn
-      ^num_full ->
-        jit_op(
-          target,
-          fn t ->
-            Nx.concatenate([
-              Nx.slice_along_axis(t, num_full * batch_size, remainder),
-              Nx.slice_along_axis(t, 0, batch_size - remainder)
-            ])
-          end,
-          [tensor]
-        )
+    out_size = Types.shape_size(out.shape)
 
-      i ->
-        start = i * batch_size
-        jit_op(target, fn t -> Nx.slice_along_axis(t, start, batch_size) end, [tensor])
-    end)
+    cond do
+      out_size == 0 ->
+        Stream.map(range, fn _ -> empty_tensor(out, target) end)
+
+      dev == :cpu ->
+        inner_bytes =
+          div(Types.shape_size(tensor.shape), axis_size) * Types.byte_width(tensor.type)
+
+        bin = tensor.data.ref
+
+        Stream.map(range, fn
+          ^num_full ->
+            tail = binary_part(bin, num_full * batch_size * inner_bytes, remainder * inner_bytes)
+            head = binary_part(bin, 0, (batch_size - remainder) * inner_bytes)
+            %{out | data: %__MODULE__{ref: tail <> head, device: :cpu, device_id: nil}}
+
+          i ->
+            part = binary_part(bin, i * batch_size * inner_bytes, batch_size * inner_bytes)
+            %{out | data: %__MODULE__{ref: part, device: :cpu, device_id: nil}}
+        end)
+
+      true ->
+        inner = div(Types.shape_size(tensor.shape), axis_size)
+
+        Stream.map(range, fn
+          ^num_full ->
+            jit_op(
+              target,
+              fn t ->
+                Nx.concatenate([
+                  Nx.slice_along_axis(t, num_full * batch_size, remainder),
+                  Nx.slice_along_axis(t, 0, batch_size - remainder)
+                ])
+              end,
+              [tensor]
+            )
+
+          i ->
+            if batch_size <= @slice_witness_max_len do
+              run_eager_slice_3d(
+                out,
+                tensor,
+                1,
+                axis_size,
+                inner,
+                i * batch_size,
+                batch_size,
+                target
+              )
+            else
+              start = i * batch_size
+              jit_op(target, fn t -> Nx.slice_along_axis(t, start, batch_size) end, [tensor])
+            end
+        end)
+    end
   end
 
   @impl true
@@ -303,7 +393,7 @@ defmodule DarkFlameMaster.Backend do
 
   @impl true
   def block(%CustomKernel{} = spec, output, args, fun) do
-    {tensor_args, _opts} = Enum.split_while(args, &(not is_list(&1)))
+    tensor_args = Enum.take_while(args, &(not is_list(&1)))
     {device, _device_id} = target = infer_target(Nx.Defn.Composite.flatten_list(tensor_args))
 
     if CustomKernel.supports_target?(spec, device) do
@@ -320,7 +410,31 @@ defmodule DarkFlameMaster.Backend do
   def block(%Nx.Block.LinAlg.Eigh{} = spec, output, [tensor], fun) do
     {device, _device_id} = target = infer_target([tensor])
     Types.validate_target_type!(tensor.type, device)
-    jit_op(target, fn t -> Nx.block(spec, [t], output, fun) end, [tensor])
+    in_size = Types.shape_size(tensor.shape)
+    rank = tuple_size(tensor.shape)
+
+    with {%T{} = w_out, %T{} = v_out} <- output,
+         true <-
+           in_size > 0 and rank >= 2 and
+             elem(tensor.shape, rank - 1) == elem(tensor.shape, rank - 2) and
+             elem(tensor.type, 0) in [:f, :bf, :c] and tensor.type == v_out.type do
+      Types.validate_target_type!(w_out.type, device)
+      Types.validate_target_type!(v_out.type, device)
+      n = elem(tensor.shape, rank - 1)
+      batch = div(in_size, n * n)
+
+      {w_res, v_res} =
+        run_eager_plan(
+          {:eigh, tensor.type, w_out.type, v_out.type, spec.max_iter, spec.eps * 1.0},
+          [view_tensor(tensor, {batch, n, n})],
+          target
+        )
+
+      {%{w_out | data: w_res.data}, %{v_out | data: v_res.data}}
+    else
+      _ ->
+        jit_op(target, fn t -> Nx.block(spec, [t], output, fun) end, [tensor])
+    end
   end
 
   def block(%Nx.Block.LinAlg.SVD{} = spec, output, [tensor], fun) do
@@ -333,22 +447,16 @@ defmodule DarkFlameMaster.Backend do
     apply(fun, [struct | args])
   end
 
-  ## Fast-Path Views (reshape / squeeze)
+  ## Zero-Copy Views (reshape / squeeze)
 
   @impl true
   def reshape(%T{} = out, %T{data: %__MODULE__{ref: bin, device: :cpu}}) do
     %{out | data: %__MODULE__{ref: bin, device: :cpu, device_id: nil}}
   end
 
-  def reshape(%T{} = out, %T{} = tensor) do
-    target = infer_target([tensor])
-
-    if Types.shape_size(out.shape) == 0 do
-      empty_tensor(out, target)
-    else
-      out_tmpl = Nx.to_template(out)
-      jit_op(target, fn t -> Nx.Defn.Expr.reshape(out_tmpl, t) end, [tensor])
-    end
+  def reshape(%T{} = out, %T{data: %__MODULE__{ref: ref, device: :gpu, device_id: did}}) do
+    Types.validate_target_type!(out.type, :gpu)
+    %{out | data: %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did}}
   end
 
   @impl true
@@ -356,15 +464,9 @@ defmodule DarkFlameMaster.Backend do
     %{out | data: %__MODULE__{ref: bin, device: :cpu, device_id: nil}}
   end
 
-  def squeeze(%T{} = out, %T{} = tensor, axes) do
-    target = infer_target([tensor])
-
-    if Types.shape_size(out.shape) == 0 do
-      empty_tensor(out, target)
-    else
-      out_tmpl = Nx.to_template(out)
-      jit_op(target, fn t -> Nx.Defn.Expr.squeeze(out_tmpl, t, axes) end, [tensor])
-    end
+  def squeeze(%T{} = out, %T{data: %__MODULE__{ref: ref, device: :gpu, device_id: did}}, _axes) do
+    Types.validate_target_type!(out.type, :gpu)
+    %{out | data: %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did}}
   end
 
   ## Dynamic-1D Cached Eager Unary Ops (+ as_type, bitcast)
@@ -389,25 +491,49 @@ defmodule DarkFlameMaster.Backend do
 
   @impl true
   def broadcast(%T{} = out, %T{} = tensor, shape, axes) do
-    target = infer_target([tensor])
+    {device, _device_id} = target = infer_target([tensor])
+    Types.validate_target_type!(out.type, device)
+    Types.validate_target_type!(tensor.type, device)
+    size = Types.shape_size(out.shape)
+    in_size = Types.shape_size(tensor.shape)
 
-    if Types.shape_size(out.shape) == 0 do
-      empty_tensor(out, target)
-    else
-      out_tmpl = Nx.to_template(out)
-      jit_op(target, fn t -> Nx.Defn.Expr.broadcast(out_tmpl, t, shape, axes) end, [tensor])
+    cond do
+      size == 0 ->
+        empty_tensor(out, target)
+
+      tensor.type == out.type and
+          Ops.contiguous_identity_broadcast?(tensor.shape, out.shape, axes) ->
+        copy_or_alias_same_type(out, tensor, size, target)
+
+      tensor.type == out.type and in_size > 0 and
+        trailing_repeat_broadcast?(tensor.shape, out.shape, axes) and
+          (device == :cpu or size * Types.byte_width(out.type) <= @host_init_max_bytes) ->
+        repeats = div(size, in_size)
+        from_binary(out, :binary.copy(full_binary(tensor), repeats), backend_opts(target))
+
+      true ->
+        out_tmpl = Nx.to_template(out)
+        jit_op(target, fn t -> Nx.Defn.Expr.broadcast(out_tmpl, t, shape, axes) end, [tensor])
     end
   end
 
   @impl true
   def transpose(%T{} = out, %T{} = tensor, axes) do
-    target = infer_target([tensor])
+    {device, _device_id} = target = infer_target([tensor])
+    Types.validate_target_type!(out.type, device)
+    Types.validate_target_type!(tensor.type, device)
+    size = Types.shape_size(out.shape)
 
-    if Types.shape_size(out.shape) == 0 do
-      empty_tensor(out, target)
-    else
-      out_tmpl = Nx.to_template(out)
-      jit_op(target, fn t -> Nx.Defn.Expr.transpose(out_tmpl, t, axes) end, [tensor])
+    cond do
+      size == 0 ->
+        empty_tensor(out, target)
+
+      identity_transpose?(tensor.shape, axes) ->
+        copy_or_alias_same_type(out, tensor, size, target)
+
+      true ->
+        res = run_eager_plan({:transpose, axes, tensor.type}, [strip_names(tensor)], target)
+        %{out | data: res.data}
     end
   end
 
@@ -430,97 +556,235 @@ defmodule DarkFlameMaster.Backend do
 
   @impl true
   def reverse(%T{} = out, %T{} = tensor, axes) do
-    target = infer_target([tensor])
+    {device, _device_id} = target = infer_target([tensor])
+    Types.validate_target_type!(out.type, device)
+    Types.validate_target_type!(tensor.type, device)
+    size = Types.shape_size(out.shape)
 
-    if Types.shape_size(out.shape) == 0 do
+    if size == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
-      jit_op(target, fn t -> Nx.Defn.Expr.reverse(out_tmpl, t, axes) end, [tensor])
+      rank = tuple_size(tensor.shape)
+      dims = Tuple.to_list(tensor.shape)
+
+      effective_axes =
+        axes
+        |> Enum.map(&normalize_axis(&1, rank))
+        |> Enum.uniq()
+        |> Enum.sort()
+        |> Enum.filter(&(Enum.at(dims, &1) > 1))
+
+      if effective_axes == [] do
+        copy_or_alias_same_type(out, tensor, size, target)
+      else
+        plan = fetch_or_compile_eager_plan({:reverse_3d, tensor.type}, target)
+
+        {final, _temp?} =
+          Enum.reduce(effective_axes, {tensor, false}, fn ax, {cur, temp?} ->
+            {o, r, i} = split_3d_axis(dims, ax)
+
+            res =
+              try do
+                Dynamic.execute_plan(plan, [view_tensor(cur, {o, r, i})])
+              after
+                if temp?, do: backend_deallocate(cur)
+              end
+
+            {%{tensor | data: res.data}, true}
+          end)
+
+        %{out | data: final.data}
+      end
     end
   end
 
   @impl true
   def dot(%T{} = out, %T{} = left, c1, b1, %T{} = right, c2, b2) do
-    target = infer_target([left, right])
+    {device, _device_id} = target = infer_target([left, right])
+    Types.validate_target_type!(out.type, device)
+    Types.validate_target_type!(left.type, device)
+    Types.validate_target_type!(right.type, device)
+    size = Types.shape_size(out.shape)
 
-    if Types.shape_size(out.shape) == 0 do
-      empty_tensor(out, target)
-    else
-      out_tmpl = Nx.to_template(out)
+    cond do
+      size == 0 ->
+        empty_tensor(out, target)
 
-      jit_op(target, fn l, r -> Nx.Defn.Expr.dot(out_tmpl, l, c1, b1, r, c2, b2) end, [
-        left,
-        right
-      ])
+      Types.shape_size(left.shape) == 0 or Types.shape_size(right.shape) == 0 ->
+        constant(out, 0, backend_opts(target))
+
+      true ->
+        r1 = tuple_size(left.shape)
+        r2 = tuple_size(right.shape)
+        nc1 = Enum.map(c1, &normalize_axis(&1, r1))
+        nb1 = Enum.map(b1, &normalize_axis(&1, r1))
+        nc2 = Enum.map(c2, &normalize_axis(&1, r2))
+        nb2 = Enum.map(b2, &normalize_axis(&1, r2))
+
+        case classify_dynamic_dot(left.shape, nc1, nb1, right.shape, nc2, nb2) do
+          {:ok, variant, l_shape, r_shape} ->
+            {l_cast, l_temp?} = maybe_cast_eager(left, out.type)
+
+            try do
+              {r_cast, r_temp?} = maybe_cast_eager(right, out.type)
+
+              try do
+                res =
+                  run_eager_plan(
+                    {:dot, variant, out.type},
+                    [view_tensor(l_cast, l_shape), view_tensor(r_cast, r_shape)],
+                    target
+                  )
+
+                %{out | data: res.data}
+              after
+                if r_temp?, do: backend_deallocate(r_cast)
+              end
+            after
+              if l_temp?, do: backend_deallocate(l_cast)
+            end
+
+          :fallback ->
+            out_tmpl = Nx.to_template(out)
+
+            jit_op(target, fn l, r -> Nx.Defn.Expr.dot(out_tmpl, l, c1, b1, r, c2, b2) end, [
+              left,
+              right
+            ])
+        end
     end
   end
 
   @impl true
   def clip(%T{} = out, %T{} = tensor, %T{} = min_t, %T{} = max_t) do
-    target = infer_target([tensor, min_t, max_t])
+    {device, _device_id} = target = infer_target([tensor, min_t, max_t])
+    Types.validate_target_type!(out.type, device)
+    Types.validate_target_type!(tensor.type, device)
+    Types.validate_target_type!(min_t.type, device)
+    Types.validate_target_type!(max_t.type, device)
+    size = Types.shape_size(out.shape)
 
-    if Types.shape_size(out.shape) == 0 do
-      empty_tensor(out, target)
-    else
-      out_tmpl = Nx.to_template(out)
+    cond do
+      size == 0 ->
+        empty_tensor(out, target)
 
-      jit_op(target, fn x, lo, hi -> Nx.Defn.Expr.clip(out_tmpl, x, lo, hi) end, [
-        tensor,
-        min_t,
-        max_t
-      ])
+      tensor.shape == out.shape and min_t.shape == {} and max_t.shape == {} ->
+        res =
+          run_eager_plan(
+            {:clip, tensor.type, min_t.type, max_t.type, out.type},
+            [flatten_tensor_view(tensor, size), min_t, max_t],
+            target
+          )
+
+        %{out | data: res.data}
+
+      true ->
+        out_tmpl = Nx.to_template(out)
+
+        jit_op(target, fn x, lo, hi -> Nx.Defn.Expr.clip(out_tmpl, x, lo, hi) end, [
+          tensor,
+          min_t,
+          max_t
+        ])
     end
   end
 
   @impl true
   def select(%T{} = out, %T{} = pred, %T{} = on_true, %T{} = on_false) do
-    target = infer_target([pred, on_true, on_false])
+    {device, _device_id} = target = infer_target([pred, on_true, on_false])
+    Types.validate_target_type!(out.type, device)
+    Types.validate_target_type!(pred.type, device)
+    Types.validate_target_type!(on_true.type, device)
+    Types.validate_target_type!(on_false.type, device)
+    size = Types.shape_size(out.shape)
 
-    if Types.shape_size(out.shape) == 0 do
+    if size == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
+      with {:ok, p_kind, p_view} <- classify_1d_arg(pred, size),
+           {:ok, t_kind, t_view} <- classify_1d_arg(on_true, size),
+           {:ok, f_kind, f_view} <- classify_1d_arg(on_false, size),
+           true <- :vec in [p_kind, t_kind, f_kind] do
+        res =
+          run_eager_plan(
+            {:select, {p_kind, t_kind, f_kind}, pred.type, on_true.type, on_false.type, out.type},
+            [p_view, t_view, f_view],
+            target
+          )
 
-      jit_op(
-        target,
-        fn p, t, f -> Nx.Defn.Expr.select(out_tmpl, p, t, f) end,
-        [pred, on_true, on_false]
-      )
+        %{out | data: res.data}
+      else
+        _ ->
+          out_tmpl = Nx.to_template(out)
+
+          jit_op(
+            target,
+            fn p, t, f -> Nx.Defn.Expr.select(out_tmpl, p, t, f) end,
+            [pred, on_true, on_false]
+          )
+      end
     end
   end
 
   @impl true
   def slice(%T{} = out, %T{} = tensor, start_indices, lengths, strides) do
     tensor_starts = Enum.filter(start_indices, &match?(%T{}, &1))
-    target = infer_target([tensor | tensor_starts])
+    {device, _device_id} = target = infer_target([tensor | tensor_starts])
+    Types.validate_target_type!(out.type, device)
+    Types.validate_target_type!(tensor.type, device)
+    size = Types.shape_size(out.shape)
 
-    if Types.shape_size(out.shape) == 0 do
-      empty_tensor(out, target)
-    else
-      out_tmpl = Nx.to_template(out)
+    cond do
+      size == 0 ->
+        empty_tensor(out, target)
 
-      if tensor_starts == [] do
-        jit_op(
-          target,
-          fn t -> Nx.Defn.Expr.slice(out_tmpl, t, start_indices, lengths, strides) end,
-          [tensor]
-        )
-      else
-        jit_op(
-          target,
-          fn t, s_tuple ->
-            {resolved, []} =
-              Enum.map_reduce(start_indices, Tuple.to_list(s_tuple), fn
-                %T{}, [h | rest] -> {h, rest}
-                int, acc -> {int, acc}
-              end)
+      Enum.all?(strides, &(&1 == 1)) and Types.shape_size(tensor.shape) > 0 ->
+        dims = Tuple.to_list(tensor.shape)
 
-            Nx.Defn.Expr.slice(out_tmpl, t, resolved, lengths, strides)
-          end,
-          [tensor, List.to_tuple(tensor_starts)]
-        )
-      end
+        varying =
+          dims
+          |> Enum.with_index()
+          |> Enum.filter(fn {d, ax} ->
+            Enum.at(lengths, ax) != d
+          end)
+
+        case varying do
+          [] ->
+            copy_or_alias_same_type(out, tensor, size, target)
+
+          [{_d, ax}] ->
+            {o, d, i} = split_3d_axis(dims, ax)
+            len = Enum.at(lengths, ax)
+            start = Enum.at(start_indices, ax)
+
+            if len <= @slice_witness_max_len and not match?(%T{type: {:u, 64}}, start) do
+              run_eager_slice_3d(out, tensor, o, d, i, start, len, target)
+            else
+              jit_slice_fallback(
+                target,
+                out,
+                tensor,
+                start_indices,
+                lengths,
+                strides,
+                tensor_starts
+              )
+            end
+
+          _ ->
+            jit_slice_fallback(
+              target,
+              out,
+              tensor,
+              start_indices,
+              lengths,
+              strides,
+              tensor_starts
+            )
+        end
+
+      true ->
+        jit_slice_fallback(target, out, tensor, start_indices, lengths, strides, tensor_starts)
     end
   end
 
@@ -534,27 +798,21 @@ defmodule DarkFlameMaster.Backend do
     else
       out_tmpl = Nx.to_template(out)
 
-      if tensor_starts == [] do
-        jit_op(
-          target,
-          fn t, sl -> Nx.Defn.Expr.put_slice(out_tmpl, t, start_indices, sl) end,
-          [tensor, slice]
-        )
-      else
-        jit_op(
-          target,
-          fn t, s_tuple, sl ->
-            {resolved, []} =
-              Enum.map_reduce(start_indices, Tuple.to_list(s_tuple), fn
-                %T{}, [h | rest] -> {h, rest}
-                int, acc -> {int, acc}
-              end)
+      # Pass all start indices as runtime s64 scalar tensors so distinct integer positions
+      # reuse a single compiled Mojo kernel instead of compiling one .so per start value.
+      start_tensors =
+        Enum.map(start_indices, fn
+          %T{} = t -> t
+          int when is_integer(int) -> scalar_s64_tensor(int)
+        end)
 
-            Nx.Defn.Expr.put_slice(out_tmpl, t, resolved, sl)
-          end,
-          [tensor, List.to_tuple(tensor_starts), slice]
-        )
-      end
+      jit_op(
+        target,
+        fn t, s_tuple, sl ->
+          Nx.Defn.Expr.put_slice(out_tmpl, t, Tuple.to_list(s_tuple), sl)
+        end,
+        [tensor, List.to_tuple(start_tensors), slice]
+      )
     end
   end
 
@@ -576,35 +834,51 @@ defmodule DarkFlameMaster.Backend do
 
   @impl true
   def concatenate(%T{} = out, tensors, axis) do
-    target = infer_target(tensors)
+    {device, _device_id} = target = infer_target(tensors)
+    Types.validate_target_type!(out.type, device)
+    size = Types.shape_size(out.shape)
 
-    if Types.shape_size(out.shape) == 0 do
+    if size == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
+      norm_axis = normalize_axis(axis, tuple_size(out.shape))
+      non_empty = Enum.filter(tensors, &(Types.shape_size(&1.shape) > 0))
 
-      jit_op(
-        target,
-        fn tuple -> Nx.Defn.Expr.concatenate(out_tmpl, Tuple.to_list(tuple), axis) end,
-        [List.to_tuple(tensors)]
-      )
+      cond do
+        non_empty == [hd(non_empty)] ->
+          [single] = non_empty
+          copy_or_cast_eager(out, single, size, target)
+
+        true ->
+          run_eager_concat_list(out, non_empty, norm_axis, target)
+      end
     end
   end
 
   @impl true
   def stack(%T{} = out, tensors, axis) do
-    target = infer_target(tensors)
+    {device, _device_id} = target = infer_target(tensors)
+    Types.validate_target_type!(out.type, device)
+    size = Types.shape_size(out.shape)
 
-    if Types.shape_size(out.shape) == 0 do
+    if size == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
+      norm_axis = normalize_axis(axis, tuple_size(out.shape))
 
-      jit_op(
-        target,
-        fn tuple -> Nx.Defn.Expr.stack(out_tmpl, Tuple.to_list(tuple), axis) end,
-        [List.to_tuple(tensors)]
-      )
+      cond do
+        length(tensors) == 1 ->
+          [single] = tensors
+          copy_or_cast_eager(out, single, size, target)
+
+        true ->
+          first = hd(tensors)
+          dims = Tuple.to_list(first.shape)
+          o = product_range(dims, 0, norm_axis)
+          i = product_range(dims, norm_axis, length(dims) - norm_axis)
+          views = Enum.map(tensors, &view_tensor(&1, {o, 1, i}))
+          run_eager_concat_3d_views(out, views, target)
+      end
     end
   end
 
@@ -620,29 +894,24 @@ defmodule DarkFlameMaster.Backend do
     end
   end
 
-  for op <- [
-        :all,
-        :any,
-        :sum,
-        :product,
-        :reduce_max,
-        :reduce_min,
-        :argmax,
-        :argmin,
-        :sort,
-        :argsort
-      ] do
+  for op <- @reduce_ops do
     @impl true
     def unquote(op)(%T{} = out, %T{} = tensor, opts) do
-      target = infer_target([tensor])
+      run_eager_reduce(unquote(op), out, tensor, opts)
+    end
+  end
 
-      if Types.shape_size(out.shape) == 0 do
-        empty_tensor(out, target)
-      else
-        out_tmpl = Nx.to_template(out)
+  for op <- @arg_reduce_ops do
+    @impl true
+    def unquote(op)(%T{} = out, %T{} = tensor, opts) do
+      run_eager_arg_reduce(unquote(op), out, tensor, opts)
+    end
+  end
 
-        jit_op(target, fn t -> apply(Nx.Defn.Expr, unquote(op), [out_tmpl, t, opts]) end, [tensor])
-      end
+  for op <- @sort_ops do
+    @impl true
+    def unquote(op)(%T{} = out, %T{} = tensor, opts) do
+      run_eager_sort(unquote(op), out, tensor, opts)
     end
   end
 
@@ -758,19 +1027,58 @@ defmodule DarkFlameMaster.Backend do
       {device, _device_id} = target = infer_target([tensor])
       Types.validate_target_type!(out.type, device)
       Types.validate_target_type!(tensor.type, device)
+      out_size = Types.shape_size(out.shape)
+      in_size = Types.shape_size(tensor.shape)
 
-      if Types.shape_size(out.shape) == 0 do
-        empty_tensor(out, target)
-      else
-        out_tmpl = Nx.to_template(out)
+      cond do
+        out_size == 0 ->
+          empty_tensor(out, target)
 
-        jit_op(
-          target,
-          fn t -> apply(Nx.Defn.Expr, unquote(op), [out_tmpl, t, opts]) end,
-          [tensor]
-        )
+        in_size > 0 ->
+          rank = tuple_size(tensor.shape)
+          axis = normalize_axis(Keyword.fetch!(opts, :axis), rank)
+          fft_length = Keyword.fetch!(opts, :length)
+          eps = Keyword.get(opts, :eps, 1.0e-10) * 1.0
+
+          if axis == rank - 1 and fft_length == elem(tensor.shape, rank - 1) do
+            batch = div(in_size, fft_length)
+
+            res =
+              run_eager_plan(
+                {:fft, unquote(op), tensor.type, out.type, eps},
+                [view_tensor(tensor, {batch, fft_length})],
+                target
+              )
+
+            %{out | data: res.data}
+          else
+            out_tmpl = Nx.to_template(out)
+
+            jit_op(
+              target,
+              fn t -> apply(Nx.Defn.Expr, unquote(op), [out_tmpl, t, opts]) end,
+              [tensor]
+            )
+          end
+
+        true ->
+          out_tmpl = Nx.to_template(out)
+
+          jit_op(
+            target,
+            fn t -> apply(Nx.Defn.Expr, unquote(op), [out_tmpl, t, opts]) end,
+            [tensor]
+          )
       end
     end
+  end
+
+  @doc false
+  def eager_spec_to_mojo(spec, target_device \\ :cpu) when target_device in [:cpu, :gpu] do
+    {fun, tmpls} = eager_spec_definition(spec)
+    opts = [device: target_device, output_backend: __MODULE__]
+    {graph, _schema} = Dynamic.build_graph(fun, tmpls, opts)
+    Codegen.generate(graph, opts)
   end
 
   ## Eager Execution Helpers
@@ -784,9 +1092,13 @@ defmodule DarkFlameMaster.Backend do
     if size == 0 do
       empty_tensor(out, target)
     else
-      compiled = fetch_or_compile_unary(op, tensor.type, out.type, target)
-      flat_in = flatten_tensor_view(tensor, size)
-      res = compiled.(flat_in)
+      res =
+        run_eager_plan(
+          {:unary, op, tensor.type, out.type},
+          [flatten_tensor_view(tensor, size)],
+          target
+        )
+
       %{out | data: res.data}
     end
   end
@@ -797,63 +1109,1054 @@ defmodule DarkFlameMaster.Backend do
     Types.validate_target_type!(t1.type, device)
     Types.validate_target_type!(t2.type, device)
     size = Types.shape_size(out.shape)
+    t1_size = Types.shape_size(t1.shape)
+    t2_size = Types.shape_size(t2.shape)
 
     cond do
       size == 0 ->
         empty_tensor(out, target)
 
-      t1.shape == t2.shape and t1.shape == out.shape ->
-        compiled = fetch_or_compile_binary(op, t1.type, t2.type, out.type, target)
-        flat1 = flatten_tensor_view(t1, size)
-        flat2 = flatten_tensor_view(t2, size)
-        res = compiled.(flat1, flat2)
+      t1_size == size and t2_size == size ->
+        res =
+          run_eager_plan(
+            {:binary, op, :same, t1.type, t2.type, out.type},
+            [flatten_tensor_view(t1, size), flatten_tensor_view(t2, size)],
+            target
+          )
+
+        %{out | data: res.data}
+
+      t1_size == size and t2_size == 1 ->
+        res =
+          run_eager_plan(
+            {:binary, op, :scalar_rhs, t1.type, t2.type, out.type},
+            [flatten_tensor_view(t1, size), scalar_tensor_view(t2)],
+            target
+          )
+
+        %{out | data: res.data}
+
+      t2_size == size and t1_size == 1 ->
+        res =
+          run_eager_plan(
+            {:binary, op, :scalar_lhs, t1.type, t2.type, out.type},
+            [scalar_tensor_view(t1), flatten_tensor_view(t2, size)],
+            target
+          )
+
         %{out | data: res.data}
 
       true ->
-        out_tmpl = Nx.to_template(out)
-        jit_op(target, fn a, b -> apply(Nx.Defn.Expr, op, [out_tmpl, a, b]) end, [t1, t2])
+        case classify_binary_broadcast(t1.shape, t2.shape, out.shape, t1_size, t2_size, size) do
+          {:bcast3d_rhs, o, m, i} ->
+            res =
+              run_eager_plan(
+                {:binary, op, :bcast3d_rhs, t1.type, t2.type, out.type},
+                [view_tensor(t1, {o, m, i}), view_tensor(t2, {1, m, 1})],
+                target
+              )
+
+            %{out | data: res.data}
+
+          {:bcast3d_lhs, o, m, i} ->
+            res =
+              run_eager_plan(
+                {:binary, op, :bcast3d_lhs, t1.type, t2.type, out.type},
+                [view_tensor(t1, {1, m, 1}), view_tensor(t2, {o, m, i})],
+                target
+              )
+
+            %{out | data: res.data}
+
+          {:outer_bcast, m, n} ->
+            res =
+              run_eager_plan(
+                {:binary, op, :outer_bcast, t1.type, t2.type, out.type},
+                [view_tensor(t1, {m, 1}), view_tensor(t2, {1, n})],
+                target
+              )
+
+            %{out | data: res.data}
+
+          {:outer_bcast_rev, m, n} ->
+            res =
+              run_eager_plan(
+                {:binary, op, :outer_bcast_rev, t1.type, t2.type, out.type},
+                [view_tensor(t1, {1, n}), view_tensor(t2, {m, 1})],
+                target
+              )
+
+            %{out | data: res.data}
+
+          :fallback ->
+            out_tmpl = Nx.to_template(out)
+            jit_op(target, fn a, b -> apply(Nx.Defn.Expr, op, [out_tmpl, a, b]) end, [t1, t2])
+        end
     end
   end
 
-  defp fetch_or_compile_unary(op, in_type, out_type, {device, device_id} = target) do
-    key = {:dfm_eager_unary, op, in_type, out_type, target}
+  defp copy_or_alias_same_type(
+         %T{} = out,
+         %T{data: %__MODULE__{device: :cpu} = data},
+         _size,
+         {:cpu, _}
+       ) do
+    %{out | data: data}
+  end
 
-    Coordinator.cache_fetch_or_store(key, fn ->
-      fun = fn x ->
-        out_tmpl = %T{type: out_type, shape: x.shape, names: [nil]}
-        apply(Nx.Defn.Expr, op, [out_tmpl, x])
+  defp copy_or_alias_same_type(
+         %T{} = out,
+         %T{data: %__MODULE__{ref: ref, device: :gpu, device_id: did}},
+         _size,
+         {:gpu, did}
+       ) do
+    %{out | data: %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did}}
+  end
+
+  defp copy_or_alias_same_type(%T{} = out, %T{} = tensor, _size, target) do
+    from_binary(out, Nx.to_binary(tensor), backend_opts(target))
+  end
+
+  defp alias_gpu_buf!(ref) do
+    case GPU.alias(ref) do
+      {:ok, aliased} ->
+        aliased
+
+      {:error, :buffer_deallocated} ->
+        raise ArgumentError, "cannot reference a deallocated DarkFlameMaster.Backend tensor"
+
+      {:error, reason} ->
+        raise RuntimeError, "GPU buffer alias failed: #{inspect(reason)}"
+    end
+  end
+
+  defp copy_or_cast_eager(%T{} = out, %T{} = tensor, size, target) do
+    if tensor.type == out.type do
+      copy_or_alias_same_type(out, tensor, size, target)
+    else
+      run_eager_unary(:as_type, out, tensor)
+    end
+  end
+
+  defp maybe_cast_eager(%T{type: type} = tensor, type), do: {tensor, false}
+
+  defp maybe_cast_eager(%T{} = tensor, target_type) do
+    {run_eager_unary(:as_type, %{tensor | type: target_type}, tensor), true}
+  end
+
+  defp run_eager_slice_3d(%T{} = out, %T{} = tensor, o, d, i, start, len, target) do
+    view = view_tensor(tensor, {o, d, i})
+
+    len_witness =
+      Nx.BinaryBackend.from_binary(
+        %T{type: {:u, 8}, shape: {len}, names: [nil]},
+        :binary.copy(<<0>>, len),
+        []
+      )
+
+    {start_t, temp?} =
+      case start do
+        int when is_integer(int) ->
+          {scalar_s64_tensor(int), false}
+
+        %T{type: {:s, 64}} = t ->
+          {scalar_tensor_view(t), false}
+
+        %T{} = t ->
+          {run_eager_unary(:as_type, %T{type: {:s, 64}, shape: {}, names: []}, t), true}
       end
 
-      tmpl = DarkFlameMaster.dyn({{:dyn, :n}}, in_type)
-      compile_opts = compile_opts_for_target(device, device_id)
+    res =
+      try do
+        run_eager_plan({:slice_3d, tensor.type}, [view, start_t, len_witness], target)
+      after
+        if temp?, do: backend_deallocate(start_t)
+      end
 
-      {:store, Dynamic.compile(fun, [tmpl], compile_opts)}
+    %{out | data: res.data}
+  end
+
+  defp jit_slice_fallback(target, out, tensor, start_indices, lengths, strides, _tensor_starts) do
+    out_tmpl = Nx.to_template(out)
+
+    # Pass all start indices as runtime s64 scalar tensors so distinct integer starts reuse
+    # a single compiled Mojo kernel instead of compiling one .so per start position.
+    start_tensors =
+      Enum.map(start_indices, fn
+        %T{} = t -> t
+        int when is_integer(int) -> scalar_s64_tensor(int)
+      end)
+
+    jit_op(
+      target,
+      fn t, s_tuple ->
+        Nx.Defn.Expr.slice(out_tmpl, t, Tuple.to_list(s_tuple), lengths, strides)
+      end,
+      [tensor, List.to_tuple(start_tensors)]
+    )
+  end
+
+  defp scalar_s64_tensor(int) when is_integer(int) do
+    # Clamp large Elixir integers to signed 64-bit bounds so values >= 2^63 never wrap negative.
+    clamped = int |> max(-0x8000_0000_0000_0000) |> min(0x7FFF_FFFF_FFFF_FFFF)
+
+    Nx.BinaryBackend.from_binary(
+      %T{type: {:s, 64}, shape: {}, names: []},
+      <<clamped::signed-native-64>>,
+      []
+    )
+  end
+
+  defp run_eager_concat_list(%T{} = out, tensors, axis, target) do
+    views =
+      Enum.map(tensors, fn t ->
+        {o, r, i} = split_3d_axis(Tuple.to_list(t.shape), axis)
+        view_tensor(t, {o, r, i})
+      end)
+
+    run_eager_concat_3d_views(out, views, target)
+  end
+
+  defp run_eager_concat_3d_views(%T{} = out, [single], _target) do
+    {cast, _temp?} = maybe_cast_eager(single, out.type)
+    %{out | data: cast.data}
+  end
+
+  defp run_eager_concat_3d_views(%T{} = out, views, target) do
+    plan = fetch_or_compile_eager_plan({:concat_3d, out.type}, target)
+    tagged = Enum.map(views, fn v -> {v, false} end)
+    {final, _final_temp?} = concat_3d_tree(tagged, plan, out.type)
+    %{out | data: final.data}
+  end
+
+  defp concat_3d_tree([single], _plan, _out_type), do: single
+
+  defp concat_3d_tree(items, plan, out_type) do
+    next_level = concat_3d_pairs(items, plan, out_type, [])
+    concat_3d_tree(next_level, plan, out_type)
+  end
+
+  defp concat_3d_pairs([], _plan, _out_type, acc), do: Enum.reverse(acc)
+  defp concat_3d_pairs([odd], _plan, _out_type, acc), do: Enum.reverse([odd | acc])
+
+  defp concat_3d_pairs([{a, a_temp?}, {b, b_temp?} | rest], plan, out_type, acc) do
+    merged =
+      try do
+        concat_3d_two(a, a_temp?, b, b_temp?, plan, out_type)
+      rescue
+        e ->
+          cleanup_concat_items(rest)
+          cleanup_concat_items(acc)
+          reraise e, __STACKTRACE__
+      catch
+        kind, reason ->
+          cleanup_concat_items(rest)
+          cleanup_concat_items(acc)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    concat_3d_pairs(rest, plan, out_type, [{merged, true} | acc])
+  end
+
+  defp concat_3d_two(a, a_temp?, b, b_temp?, plan, out_type) do
+    try do
+      {a_cast, a_cast_temp?} = maybe_cast_eager(a, out_type)
+
+      try do
+        {b_cast, b_cast_temp?} = maybe_cast_eager(b, out_type)
+
+        try do
+          Dynamic.execute_plan(plan, [a_cast, b_cast])
+        after
+          if b_cast_temp?, do: backend_deallocate(b_cast)
+        end
+      after
+        if a_cast_temp?, do: backend_deallocate(a_cast)
+      end
+    after
+      if a_temp?, do: backend_deallocate(a)
+      if b_temp?, do: backend_deallocate(b)
+    end
+  end
+
+  defp cleanup_concat_items(items) do
+    Enum.each(items, fn
+      {t, true} -> backend_deallocate(t)
+      _ -> :ok
     end)
   end
 
-  defp fetch_or_compile_binary(op, t1_type, t2_type, out_type, {device, device_id} = target) do
-    key = {:dfm_eager_binary, op, t1_type, t2_type, out_type, target}
+  defp run_eager_reduce(op, %T{} = out, %T{} = tensor, opts) do
+    {device, _device_id} = target = infer_target([tensor])
+    Types.validate_target_type!(out.type, device)
+    Types.validate_target_type!(tensor.type, device)
+    out_size = Types.shape_size(out.shape)
+    in_size = Types.shape_size(tensor.shape)
+
+    cond do
+      out_size == 0 ->
+        empty_tensor(out, target)
+
+      in_size == 0 ->
+        out_tmpl = Nx.to_template(out)
+        jit_op(target, fn t -> apply(Nx.Defn.Expr, op, [out_tmpl, t, opts]) end, [tensor])
+
+      true ->
+        rank = tuple_size(tensor.shape)
+
+        norm_axes =
+          case Keyword.get(opts, :axes) do
+            nil -> Enum.to_list(0..(rank - 1)//1)
+            list -> list |> Enum.map(&normalize_axis(&1, rank)) |> Enum.uniq() |> Enum.sort()
+          end
+
+        cond do
+          norm_axes == [] and op not in [:all, :any] ->
+            copy_or_cast_eager(out, tensor, out_size, target)
+
+          out_size == 1 and norm_axes != [] ->
+            res =
+              run_eager_plan(
+                {:reduce_1d, op, tensor.type, out.type},
+                [flatten_tensor_view(tensor, in_size)],
+                target
+              )
+
+            %{out | data: res.data}
+
+          contiguous_axes?(norm_axes) ->
+            dims = Tuple.to_list(tensor.shape)
+            first = hd(norm_axes)
+            last = List.last(norm_axes)
+            o = product_range(dims, 0, first)
+            r = product_range(dims, first, last - first + 1)
+            i = product_range(dims, last + 1, rank - last - 1)
+
+            res =
+              run_eager_plan(
+                {:reduce_3d, op, tensor.type, out.type},
+                [view_tensor(tensor, {o, r, i})],
+                target
+              )
+
+            %{out | data: res.data}
+
+          true ->
+            out_tmpl = Nx.to_template(out)
+            jit_op(target, fn t -> apply(Nx.Defn.Expr, op, [out_tmpl, t, opts]) end, [tensor])
+        end
+    end
+  end
+
+  defp run_eager_arg_reduce(op, %T{} = out, %T{} = tensor, opts) do
+    {device, _device_id} = target = infer_target([tensor])
+    Types.validate_target_type!(out.type, device)
+    Types.validate_target_type!(tensor.type, device)
+    out_size = Types.shape_size(out.shape)
+    in_size = Types.shape_size(tensor.shape)
+    tie_break = Keyword.get(opts, :tie_break, :low)
+
+    cond do
+      out_size == 0 ->
+        empty_tensor(out, target)
+
+      in_size == 0 ->
+        out_tmpl = Nx.to_template(out)
+        jit_op(target, fn t -> apply(Nx.Defn.Expr, op, [out_tmpl, t, opts]) end, [tensor])
+
+      Keyword.get(opts, :axis) == nil ->
+        res =
+          run_eager_plan(
+            {:arg_reduce_1d, op, tensor.type, out.type, tie_break},
+            [flatten_tensor_view(tensor, in_size)],
+            target
+          )
+
+        %{out | data: res.data}
+
+      true ->
+        rank = tuple_size(tensor.shape)
+        ax = normalize_axis(Keyword.fetch!(opts, :axis), rank)
+        {o, r, i} = split_3d_axis(Tuple.to_list(tensor.shape), ax)
+
+        res =
+          run_eager_plan(
+            {:arg_reduce_3d, op, tensor.type, out.type, tie_break},
+            [view_tensor(tensor, {o, r, i})],
+            target
+          )
+
+        %{out | data: res.data}
+    end
+  end
+
+  defp run_eager_sort(op, %T{} = out, %T{} = tensor, opts) do
+    {device, _device_id} = target = infer_target([tensor])
+    Types.validate_target_type!(out.type, device)
+    Types.validate_target_type!(tensor.type, device)
+    size = Types.shape_size(out.shape)
+
+    if size == 0 do
+      empty_tensor(out, target)
+    else
+      rank = tuple_size(tensor.shape)
+      ax = normalize_axis(Keyword.get(opts, :axis, rank - 1), rank)
+      direction = Keyword.get(opts, :direction, :asc)
+      stable = Keyword.get(opts, :stable, false)
+      {o, r, i} = split_3d_axis(Tuple.to_list(tensor.shape), ax)
+
+      res =
+        run_eager_plan(
+          {:sort_3d, op, tensor.type, out.type, direction, stable},
+          [view_tensor(tensor, {o, r, i})],
+          target
+        )
+
+      %{out | data: res.data}
+    end
+  end
+
+  ## Unified Canonical Dynamic Eager Plan Cache (Pure Data in ETS, Single Spec Source of Truth)
+
+  defp run_eager_plan(spec, args, target) do
+    plan = fetch_or_compile_eager_plan(spec, target)
+    Dynamic.execute_plan(plan, args)
+  end
+
+  defp fetch_or_compile_eager_plan(spec, {device, device_id} = target) do
+    key = {:dfm_eager_plan, spec, target}
 
     Coordinator.cache_fetch_or_store(key, fn ->
-      fun = fn a, b ->
-        out_tmpl = %T{type: out_type, shape: a.shape, names: [nil]}
-        apply(Nx.Defn.Expr, op, [out_tmpl, a, b])
-      end
-
-      tmpl1 = DarkFlameMaster.dyn({{:dyn, :n}}, t1_type)
-      tmpl2 = DarkFlameMaster.dyn({{:dyn, :n}}, t2_type)
+      {fun, tmpls} = eager_spec_definition(spec)
       compile_opts = compile_opts_for_target(device, device_id)
-
-      {:store, Dynamic.compile(fun, [tmpl1, tmpl2], compile_opts)}
+      {:store, Dynamic.compile_plan(fun, tmpls, compile_opts)}
     end)
   end
+
+  defp eager_spec_definition({:unary, op, in_type, out_type}) do
+    fun = fn x ->
+      apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: x.shape, names: [nil]}, x])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:n}, in_type)]}
+  end
+
+  defp eager_spec_definition({:binary, op, :same, t1_type, t2_type, out_type}) do
+    fun = fn a, b ->
+      apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: a.shape, names: [nil]}, a, b])
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:n}, t1_type),
+       DarkFlameMaster.dyn({:n}, t2_type)
+     ]}
+  end
+
+  defp eager_spec_definition({:binary, op, :scalar_rhs, t1_type, t2_type, out_type}) do
+    fun = fn a, b ->
+      apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: a.shape, names: [nil]}, a, b])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:n}, t1_type), Nx.template({}, t2_type)]}
+  end
+
+  defp eager_spec_definition({:binary, op, :scalar_lhs, t1_type, t2_type, out_type}) do
+    fun = fn a, b ->
+      apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: b.shape, names: [nil]}, a, b])
+    end
+
+    {fun, [Nx.template({}, t1_type), DarkFlameMaster.dyn({:n}, t2_type)]}
+  end
+
+  defp eager_spec_definition({:binary, op, :bcast3d_rhs, t1_type, t2_type, out_type}) do
+    fun = fn a, b ->
+      apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: a.shape, names: [nil, nil, nil]}, a, b])
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:o, :m, :i}, t1_type),
+       DarkFlameMaster.dyn({1, :m, 1}, t2_type)
+     ]}
+  end
+
+  defp eager_spec_definition({:binary, op, :bcast3d_lhs, t1_type, t2_type, out_type}) do
+    fun = fn a, b ->
+      apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: b.shape, names: [nil, nil, nil]}, a, b])
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({1, :m, 1}, t1_type),
+       DarkFlameMaster.dyn({:o, :m, :i}, t2_type)
+     ]}
+  end
+
+  defp eager_spec_definition({:binary, op, :outer_bcast, t1_type, t2_type, out_type}) do
+    fun = fn a, b ->
+      {m, _} = a.shape
+      {_, n} = b.shape
+      apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: {m, n}, names: [nil, nil]}, a, b])
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:m, 1}, t1_type),
+       DarkFlameMaster.dyn({1, :n}, t2_type)
+     ]}
+  end
+
+  defp eager_spec_definition({:binary, op, :outer_bcast_rev, t1_type, t2_type, out_type}) do
+    fun = fn a, b ->
+      {_, n} = a.shape
+      {m, _} = b.shape
+      apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: {m, n}, names: [nil, nil]}, a, b])
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({1, :n}, t1_type),
+       DarkFlameMaster.dyn({:m, 1}, t2_type)
+     ]}
+  end
+
+  defp eager_spec_definition({:clip, x_type, lo_type, hi_type, out_type}) do
+    fun = fn x, lo, hi ->
+      Nx.Defn.Expr.clip(%T{type: out_type, shape: x.shape, names: [nil]}, x, lo, hi)
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:n}, x_type),
+       Nx.template({}, lo_type),
+       Nx.template({}, hi_type)
+     ]}
+  end
+
+  defp eager_spec_definition({:select, {pk, tk, fk}, p_type, t_type, f_type, out_type}) do
+    fun = fn p, t, f ->
+      shape =
+        cond do
+          pk == :vec -> p.shape
+          tk == :vec -> t.shape
+          true -> f.shape
+        end
+
+      Nx.Defn.Expr.select(%T{type: out_type, shape: shape, names: [nil]}, p, t, f)
+    end
+
+    {fun, [select_tmpl(pk, p_type), select_tmpl(tk, t_type), select_tmpl(fk, f_type)]}
+  end
+
+  defp eager_spec_definition({:slice_3d, type}) do
+    fun = fn t, start, len_w ->
+      {o, _d, i} = t.shape
+      {len} = len_w.shape
+
+      Nx.Defn.Expr.slice(
+        %T{type: type, shape: {o, len, i}, names: [nil, nil, nil]},
+        t,
+        [0, start, 0],
+        [o, len, i],
+        [1, 1, 1]
+      )
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:o, :d, :i}, type),
+       Nx.template({}, {:s, 64}),
+       DarkFlameMaster.dyn({:len}, {:u, 8})
+     ]}
+  end
+
+  defp eager_spec_definition({:concat_3d, type}) do
+    fun = fn a, b ->
+      {o, r1, i} = a.shape
+      {_, r2, _} = b.shape
+
+      Nx.Defn.Expr.concatenate(
+        %T{type: type, shape: {o, r1 + r2, i}, names: [nil, nil, nil]},
+        [a, b],
+        1
+      )
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:o, :r1, :i}, type),
+       DarkFlameMaster.dyn({:o, :r2, :i}, type)
+     ]}
+  end
+
+  defp eager_spec_definition({:reverse_3d, type}) do
+    fun = fn x ->
+      Nx.Defn.Expr.reverse(%T{type: type, shape: x.shape, names: [nil, nil, nil]}, x, [1])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:o, :r, :i}, type)]}
+  end
+
+  defp eager_spec_definition({:transpose, axes, type}) do
+    rank = length(axes)
+    names = List.duplicate(nil, rank)
+
+    fun = fn x ->
+      out_shape = axes |> Enum.map(&elem(x.shape, &1)) |> List.to_tuple()
+      Nx.Defn.Expr.transpose(%T{type: type, shape: out_shape, names: names}, x, axes)
+    end
+
+    dyn_shape = 0..(rank - 1)//1 |> Enum.map(&:"d#{&1}") |> List.to_tuple()
+    {fun, [DarkFlameMaster.dyn(dyn_shape, type)]}
+  end
+
+  defp eager_spec_definition({:reduce_1d, op, in_type, out_type}) do
+    fun = fn x ->
+      apply(Nx.Defn.Expr, op, [
+        %T{type: out_type, shape: {}, names: []},
+        x,
+        [axes: [0], keep_axes: false]
+      ])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:n}, in_type)]}
+  end
+
+  defp eager_spec_definition({:reduce_3d, op, in_type, out_type}) do
+    fun = fn x ->
+      {o, _r, i} = x.shape
+
+      apply(Nx.Defn.Expr, op, [
+        %T{type: out_type, shape: {o, i}, names: [nil, nil]},
+        x,
+        [axes: [1], keep_axes: false]
+      ])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:o, :r, :i}, in_type)]}
+  end
+
+  defp eager_spec_definition({:arg_reduce_1d, op, in_type, out_type, tie_break}) do
+    fun = fn x ->
+      apply(Nx.Defn.Expr, op, [
+        %T{type: out_type, shape: {}, names: []},
+        x,
+        [axis: 0, keep_axis: false, tie_break: tie_break]
+      ])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:n}, in_type)]}
+  end
+
+  defp eager_spec_definition({:arg_reduce_3d, op, in_type, out_type, tie_break}) do
+    fun = fn x ->
+      {o, _r, i} = x.shape
+
+      apply(Nx.Defn.Expr, op, [
+        %T{type: out_type, shape: {o, i}, names: [nil, nil]},
+        x,
+        [axis: 1, keep_axis: false, tie_break: tie_break]
+      ])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:o, :r, :i}, in_type)]}
+  end
+
+  defp eager_spec_definition({:sort_3d, op, in_type, out_type, direction, stable}) do
+    fun = fn x ->
+      apply(Nx.Defn.Expr, op, [
+        %T{type: out_type, shape: x.shape, names: [nil, nil, nil]},
+        x,
+        [axis: 1, direction: direction, stable: stable]
+      ])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:o, :r, :i}, in_type)]}
+  end
+
+  defp eager_spec_definition({:dot, :dot_1d, type}) do
+    fun = fn a, b ->
+      Nx.Defn.Expr.dot(%T{type: type, shape: {}, names: []}, a, [0], [], b, [0], [])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:k}, type), DarkFlameMaster.dyn({:k}, type)]}
+  end
+
+  defp eager_spec_definition({:dot, :dot_2d_nn, type}) do
+    fun = fn a, b ->
+      {m, _k} = a.shape
+      {_k2, n} = b.shape
+      Nx.Defn.Expr.dot(%T{type: type, shape: {m, n}, names: [nil, nil]}, a, [1], [], b, [0], [])
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:m, :k}, type),
+       DarkFlameMaster.dyn({:k, :n}, type)
+     ]}
+  end
+
+  defp eager_spec_definition({:dot, :dot_2d_nt, type}) do
+    fun = fn a, b ->
+      {m, _k} = a.shape
+      {n, _k2} = b.shape
+      Nx.Defn.Expr.dot(%T{type: type, shape: {m, n}, names: [nil, nil]}, a, [1], [], b, [1], [])
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:m, :k}, type),
+       DarkFlameMaster.dyn({:n, :k}, type)
+     ]}
+  end
+
+  defp eager_spec_definition({:dot, :dot_2d_tn, type}) do
+    fun = fn a, b ->
+      {_k, m} = a.shape
+      {_k2, n} = b.shape
+      Nx.Defn.Expr.dot(%T{type: type, shape: {m, n}, names: [nil, nil]}, a, [0], [], b, [0], [])
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:k, :m}, type),
+       DarkFlameMaster.dyn({:k, :n}, type)
+     ]}
+  end
+
+  defp eager_spec_definition({:dot, :dot_3d_nn, type}) do
+    fun = fn a, b ->
+      {bs, m, _k} = a.shape
+      {_bs2, _k2, n} = b.shape
+
+      Nx.Defn.Expr.dot(
+        %T{type: type, shape: {bs, m, n}, names: [nil, nil, nil]},
+        a,
+        [2],
+        [0],
+        b,
+        [1],
+        [0]
+      )
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:b, :m, :k}, type),
+       DarkFlameMaster.dyn({:b, :k, :n}, type)
+     ]}
+  end
+
+  defp eager_spec_definition({:dot, :dot_3d_nt, type}) do
+    fun = fn a, b ->
+      {bs, m, _k} = a.shape
+      {_bs2, n, _k2} = b.shape
+
+      Nx.Defn.Expr.dot(
+        %T{type: type, shape: {bs, m, n}, names: [nil, nil, nil]},
+        a,
+        [2],
+        [0],
+        b,
+        [2],
+        [0]
+      )
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:b, :m, :k}, type),
+       DarkFlameMaster.dyn({:b, :n, :k}, type)
+     ]}
+  end
+
+  defp eager_spec_definition({:dot, :dot_3d_tn, type}) do
+    fun = fn a, b ->
+      {bs, _k, m} = a.shape
+      {_bs2, _k2, n} = b.shape
+
+      Nx.Defn.Expr.dot(
+        %T{type: type, shape: {bs, m, n}, names: [nil, nil, nil]},
+        a,
+        [1],
+        [0],
+        b,
+        [1],
+        [0]
+      )
+    end
+
+    {fun,
+     [
+       DarkFlameMaster.dyn({:b, :k, :m}, type),
+       DarkFlameMaster.dyn({:b, :k, :n}, type)
+     ]}
+  end
+
+  defp eager_spec_definition({:fft, op, in_type, out_type, eps}) do
+    fun = fn x ->
+      {b, n} = x.shape
+
+      apply(Nx.Defn.Expr, op, [
+        %T{type: out_type, shape: {b, n}, names: [nil, nil]},
+        x,
+        [axis: 1, length: n, eps: eps]
+      ])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:b, :n}, in_type)]}
+  end
+
+  defp eager_spec_definition({:eigh, in_type, _w_type, _v_type, max_iter, eps}) do
+    fun = fn x -> Nx.LinAlg.eigh(x, max_iter: max_iter, eps: eps) end
+    {fun, [DarkFlameMaster.dyn({:b, :n, :n}, in_type)]}
+  end
+
+  defp select_tmpl(:vec, type), do: DarkFlameMaster.dyn({:n}, type)
+  defp select_tmpl(:scalar, type), do: Nx.template({}, type)
+
+  ## Canonical Shape Classification Helpers
+
+  defp trailing_repeat_broadcast?(src_shape, out_shape, axes) do
+    src_dims = Tuple.to_list(src_shape)
+    out_dims = Tuple.to_list(out_shape)
+
+    src_non_unit =
+      src_dims
+      |> Enum.zip(axes)
+      |> Enum.reject(fn {d, _ax} -> d == 1 end)
+
+    case src_non_unit do
+      [] ->
+        true
+
+      [{_, first_ax} | _] ->
+        strictly_asc? =
+          src_non_unit
+          |> Enum.map(&elem(&1, 1))
+          |> then(&(&1 == Enum.sort(Enum.uniq(&1))))
+
+        out_non_unit_tail =
+          out_dims
+          |> Enum.with_index()
+          |> Enum.filter(fn {d, ax} -> ax >= first_ax and d != 1 end)
+
+        strictly_asc? and src_non_unit == out_non_unit_tail
+    end
+  end
+
+  defp identity_transpose?(shape, axes) do
+    dims = Tuple.to_list(shape)
+    non_unit_axes = Enum.filter(axes, &(Enum.at(dims, &1) > 1))
+    non_unit_axes == Enum.sort(non_unit_axes)
+  end
+
+  defp classify_binary_broadcast(s1, s2, out_shape, t1_size, t2_size, size) do
+    out_dims = Tuple.to_list(out_shape)
+    out_rank = length(out_dims)
+    s1_pad = left_pad_ones(Tuple.to_list(s1), out_rank)
+    s2_pad = left_pad_ones(Tuple.to_list(s2), out_rank)
+
+    cond do
+      t1_size == size ->
+        case contiguous_bcast_3d(s2_pad, out_dims) do
+          {:ok, o, m, i} -> {:bcast3d_rhs, o, m, i}
+          :no -> :fallback
+        end
+
+      t2_size == size ->
+        case contiguous_bcast_3d(s1_pad, out_dims) do
+          {:ok, o, m, i} -> {:bcast3d_lhs, o, m, i}
+          :no -> :fallback
+        end
+
+      t1_size * t2_size == size ->
+        cond do
+          outer_split?(s1_pad, s2_pad, out_dims) -> {:outer_bcast, t1_size, t2_size}
+          outer_split?(s2_pad, s1_pad, out_dims) -> {:outer_bcast_rev, t2_size, t1_size}
+          true -> :fallback
+        end
+
+      true ->
+        :fallback
+    end
+  end
+
+  defp contiguous_bcast_3d(small_pad, out_dims) do
+    out_rank = length(out_dims)
+
+    non_unit_idxs =
+      small_pad
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {d, ax} -> if d != 1, do: [ax], else: [] end)
+
+    case non_unit_idxs do
+      [] ->
+        :no
+
+      [first | _] ->
+        last = List.last(non_unit_idxs)
+
+        contiguous? =
+          Enum.all?(first..last, fn ax ->
+            Enum.at(small_pad, ax) == Enum.at(out_dims, ax)
+          end)
+
+        if contiguous? do
+          o = product_range(out_dims, 0, first)
+          m = product_range(out_dims, first, last - first + 1)
+          i = product_range(out_dims, last + 1, out_rank - last - 1)
+          {:ok, o, m, i}
+        else
+          :no
+        end
+    end
+  end
+
+  defp outer_split?(lhs_pad, rhs_pad, out_dims) do
+    rank = length(out_dims)
+
+    rank >= 2 and
+      Enum.any?(1..(rank - 1), fn split ->
+        {l_pre, l_suf} = Enum.split(lhs_pad, split)
+        {r_pre, r_suf} = Enum.split(rhs_pad, split)
+        {o_pre, o_suf} = Enum.split(out_dims, split)
+
+        l_pre == o_pre and Enum.all?(l_suf, &(&1 == 1)) and
+          Enum.all?(r_pre, &(&1 == 1)) and r_suf == o_suf
+      end)
+  end
+
+  defp classify_1d_arg(%T{} = t, size) do
+    t_size = Types.shape_size(t.shape)
+
+    cond do
+      t_size == size -> {:ok, :vec, flatten_tensor_view(t, size)}
+      t_size == 1 -> {:ok, :scalar, scalar_tensor_view(t)}
+      true -> :fallback
+    end
+  end
+
+  defp classify_dynamic_dot(l_shape, c1, b1, r_shape, c2, b2) do
+    r1 = tuple_size(l_shape)
+    r2 = tuple_size(r_shape)
+    l_dims = Tuple.to_list(l_shape)
+
+    cond do
+      b1 == [] and b2 == [] ->
+        case {r1, c1, r2, c2} do
+          {1, [0], 1, [0]} ->
+            {:ok, :dot_1d, l_shape, r_shape}
+
+          {2, [1], 2, [0]} ->
+            {:ok, :dot_2d_nn, l_shape, r_shape}
+
+          {2, [1], 2, [1]} ->
+            {:ok, :dot_2d_nt, l_shape, r_shape}
+
+          {2, [0], 2, [0]} ->
+            {:ok, :dot_2d_tn, l_shape, r_shape}
+
+          {2, [1], 1, [0]} ->
+            {:ok, :dot_2d_nn, l_shape, {elem(r_shape, 0), 1}}
+
+          {2, [0], 1, [0]} ->
+            {:ok, :dot_2d_tn, l_shape, {elem(r_shape, 0), 1}}
+
+          {1, [0], 2, [0]} ->
+            {:ok, :dot_2d_nn, {1, elem(l_shape, 0)}, r_shape}
+
+          {1, [0], 2, [1]} ->
+            {:ok, :dot_2d_nt, {1, elem(l_shape, 0)}, r_shape}
+
+          {r1, [c1_ax], 2, [0]} when r1 >= 3 and c1_ax == r1 - 1 ->
+            k = elem(l_shape, r1 - 1)
+            m = div(Types.shape_size(l_shape), k)
+            {:ok, :dot_2d_nn, {m, k}, r_shape}
+
+          {r1, [c1_ax], 2, [1]} when r1 >= 3 and c1_ax == r1 - 1 ->
+            k = elem(l_shape, r1 - 1)
+            m = div(Types.shape_size(l_shape), k)
+            {:ok, :dot_2d_nt, {m, k}, r_shape}
+
+          _ ->
+            :fallback
+        end
+
+      r1 == r2 and r1 >= 3 and b1 == b2 and b1 == Enum.to_list(0..(r1 - 3)) ->
+        batch = product_range(l_dims, 0, r1 - 2)
+        l_a = elem(l_shape, r1 - 2)
+        l_b = elem(l_shape, r1 - 1)
+        r_a = elem(r_shape, r2 - 2)
+        r_b = elem(r_shape, r2 - 1)
+
+        case {c1, c2} do
+          {[c1_ax], [c2_ax]} when c1_ax == r1 - 1 and c2_ax == r2 - 2 ->
+            {:ok, :dot_3d_nn, {batch, l_a, l_b}, {batch, r_a, r_b}}
+
+          {[c1_ax], [c2_ax]} when c1_ax == r1 - 1 and c2_ax == r2 - 1 ->
+            {:ok, :dot_3d_nt, {batch, l_a, l_b}, {batch, r_a, r_b}}
+
+          {[c1_ax], [c2_ax]} when c1_ax == r1 - 2 and c2_ax == r2 - 2 ->
+            {:ok, :dot_3d_tn, {batch, l_a, l_b}, {batch, r_a, r_b}}
+
+          _ ->
+            :fallback
+        end
+
+      r1 >= 3 and r2 == r1 - 1 and b1 == b2 and b1 == Enum.to_list(0..(r1 - 3)) and
+        c1 == [r1 - 1] and c2 == [r2 - 1] ->
+        batch = product_range(l_dims, 0, r1 - 2)
+        m = elem(l_shape, r1 - 2)
+        k = elem(l_shape, r1 - 1)
+        {:ok, :dot_3d_nn, {batch, m, k}, {batch, k, 1}}
+
+      true ->
+        :fallback
+    end
+  end
+
+  defp left_pad_ones(dims, target_rank) do
+    List.duplicate(1, target_rank - length(dims)) ++ dims
+  end
+
+  defp contiguous_axes?([]), do: false
+  defp contiguous_axes?([_]), do: true
+
+  defp contiguous_axes?(sorted_axes) do
+    first = hd(sorted_axes)
+    last = List.last(sorted_axes)
+    last - first + 1 == length(sorted_axes)
+  end
+
+  defp split_3d_axis(dims, ax) do
+    o = product_range(dims, 0, ax)
+    r = Enum.at(dims, ax)
+    i = product_range(dims, ax + 1, length(dims) - ax - 1)
+    {o, r, i}
+  end
+
+  defp product_range(_dims, _start, count) when count <= 0, do: 1
+
+  defp product_range(dims, start, count) do
+    dims
+    |> Enum.slice(start, count)
+    |> Enum.reduce(1, &*/2)
+  end
+
+  defp normalize_axis(axis, rank) when axis < 0, do: axis + rank
+  defp normalize_axis(axis, _rank), do: axis
+
+  defp backend_opts({:cpu, _}), do: [device: :cpu]
+  defp backend_opts({:gpu, device_id}), do: [device: :gpu, device_id: device_id]
 
   defp compile_opts_for_target(:gpu, device_id) do
-    [target: :gpu, device_id: device_id, output_backend: __MODULE__]
+    [device: :gpu, device_id: device_id, output_backend: __MODULE__]
   end
 
   defp compile_opts_for_target(:cpu, _device_id) do
-    [target: :cpu, output_backend: __MODULE__]
+    [device: :cpu, output_backend: __MODULE__]
   end
 
   defp empty_tensor(out, {:cpu, _}), do: from_binary(out, <<>>, device: :cpu)
@@ -865,47 +2168,82 @@ defmodule DarkFlameMaster.Backend do
     %{t | shape: {size}, names: [nil], vectorized_axes: []}
   end
 
+  defp scalar_tensor_view(%T{} = t) do
+    %{t | shape: {}, names: [], vectorized_axes: []}
+  end
+
+  defp view_tensor(%T{} = t, shape) do
+    %{t | shape: shape, names: List.duplicate(nil, tuple_size(shape)), vectorized_axes: []}
+  end
+
+  defp strip_names(%T{} = t) do
+    %{t | names: List.duplicate(nil, tuple_size(t.shape)), vectorized_axes: []}
+  end
+
   defp jit_op({:gpu, device_id}, fun, args) do
     Nx.Defn.jit_apply(fun, args,
       compiler: DarkFlameMaster,
-      target: :gpu,
+      device: :gpu,
       device_id: device_id,
-      output_backend: __MODULE__
+      output_backend: __MODULE__,
+      on_conflict: :force
     )
   end
 
   defp jit_op({:cpu, _}, fun, args) do
     Nx.Defn.jit_apply(fun, args,
       compiler: DarkFlameMaster,
-      target: :cpu,
-      output_backend: __MODULE__
+      device: :cpu,
+      output_backend: __MODULE__,
+      on_conflict: :force
     )
   end
 
-  defp target_from_opts(opts) when is_list(opts) do
-    device = Keyword.get(opts, :device, :gpu)
-
-    case device do
-      :cpu ->
-        {:cpu, nil}
-
-      :gpu ->
-        device_id = Keyword.get(opts, :device_id, 0)
-
-        unless is_integer(device_id) and device_id >= 0 do
-          raise ArgumentError,
-                "invalid :device_id option for DarkFlameMaster.Backend: #{inspect(device_id)}, expected a non-negative integer"
-        end
-
-        {:gpu, device_id}
-
-      other ->
-        raise ArgumentError,
-              "invalid :device option for DarkFlameMaster.Backend: #{inspect(other)}, expected :cpu or :gpu"
+  defp validate_opts!(opts) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError,
+            "expected keyword list options for DarkFlameMaster.Backend, got: #{inspect(opts)}"
     end
+
+    if Keyword.has_key?(opts, :target) do
+      raise ArgumentError,
+            "unknown option :target for DarkFlameMaster.Backend; use :device (:cpu or :gpu) instead"
+    end
+
+    case Keyword.keys(opts) -- [:device, :device_id] do
+      [] ->
+        :ok
+
+      unknown ->
+        raise ArgumentError,
+              "unknown DarkFlameMaster.Backend option(s): #{inspect(Enum.uniq(unknown))}"
+    end
+
+    device = Keyword.get(opts, :device, :cpu)
+
+    unless device in [:cpu, :gpu] do
+      raise ArgumentError,
+            "invalid :device option for DarkFlameMaster.Backend: #{inspect(device)}, expected :cpu or :gpu"
+    end
+
+    device_id = Keyword.get(opts, :device_id, 0)
+
+    unless is_integer(device_id) and device_id >= 0 do
+      raise ArgumentError,
+            "invalid :device_id option for DarkFlameMaster.Backend: #{inspect(device_id)}, expected a non-negative integer"
+    end
+
+    [device: device, device_id: device_id]
   end
 
-  defp target_from_opts(_), do: {:gpu, 0}
+  defp target_from_opts(opts) do
+    norm = validate_opts!(opts)
+
+    case Keyword.fetch!(norm, :device) do
+      :cpu -> {:cpu, nil}
+      :gpu -> {:gpu, Keyword.fetch!(norm, :device_id)}
+    end
+  end
 
   defp infer_target(tensors) do
     gpu_ids =
@@ -925,27 +2263,19 @@ defmodule DarkFlameMaster.Backend do
               "cannot combine DarkFlameMaster.Backend GPU tensors on different devices: device #{d1} and device #{d2}"
 
       [] ->
-        if Enum.any?(tensors, &match?(%T{data: %__MODULE__{device: :cpu}}, &1)) do
-          {:cpu, nil}
-        else
-          {:gpu, 0}
-        end
+        {:cpu, nil}
     end
   end
 
   defp full_binary(%T{data: %__MODULE__{ref: bin, device: :cpu}}) when is_binary(bin), do: bin
 
-  defp full_binary(%T{data: %__MODULE__{ref: ref, device: :gpu, device_id: device_id}}) do
-    case GPU.to_binary(ref, device_id: device_id) do
+  defp full_binary(%T{data: %__MODULE__{ref: ref, device: :gpu}}) do
+    case GPU.to_binary(ref) do
       {:ok, bin} ->
         bin
 
       {:error, :buffer_deallocated} ->
         raise ArgumentError, "cannot read from a deallocated DarkFlameMaster.Backend tensor"
-
-      {:error, :device_mismatch} ->
-        raise ArgumentError,
-              "GPU buffer does not belong to DarkFlameMaster.Backend device #{device_id}"
 
       {:error, reason} ->
         raise RuntimeError, "GPU download failed: #{inspect(reason)}"

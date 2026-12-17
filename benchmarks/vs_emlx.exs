@@ -76,7 +76,7 @@ defmodule DfmVsEmlx do
 
   def run do
     {:ok, mojo_ver} = DarkFlameMaster.mojo_version()
-    IO.puts("Mojo: #{mojo_ver} | CPUs: #{DarkFlameMaster.NIF.cpu_count()} | EMLX: #{Application.spec(:emlx, :vsn)}")
+    IO.puts("Mojo: #{mojo_ver} | CPUs: #{:erlang.system_info(:logical_processors_available)} | EMLX: #{Application.spec(:emlx, :vsn)}")
     IO.puts(String.duplicate("=", 115))
 
     IO.puts(
@@ -132,13 +132,13 @@ defmodule DfmVsEmlx do
   defp run_case(label, fun, args_bin, iters) do
     args_emlx_cpu = Enum.map(args_bin, &Nx.backend_copy(&1, {EMLX.Backend, device: :cpu}))
     args_emlx_gpu = Enum.map(args_bin, &Nx.backend_copy(&1, {EMLX.Backend, device: :gpu}))
-    args_dfm_gpu = Enum.map(args_bin, &Nx.backend_copy(&1, DarkFlameMaster.Backend))
+    args_dfm_gpu = Enum.map(args_bin, &Nx.backend_copy(&1, {DarkFlameMaster.Backend, device: :gpu}))
 
     emlx_cpu_fn = Nx.Defn.compile(fun, args_emlx_cpu, compiler: EMLX)
     emlx_gpu_fn = Nx.Defn.compile(fun, args_emlx_gpu, compiler: EMLX)
-    dfm_cpu_fn = Nx.Defn.compile(fun, args_bin, compiler: DarkFlameMaster, target: :cpu)
-    dfm_gpu_dev_fn = Nx.Defn.compile(fun, args_dfm_gpu, compiler: DarkFlameMaster, target: :gpu, sync: true)
-    dfm_gpu_host_fn = Nx.Defn.compile(fun, args_bin, compiler: DarkFlameMaster, target: :gpu)
+    dfm_cpu_fn = Nx.Defn.compile(fun, args_bin, compiler: DarkFlameMaster, device: :cpu)
+    dfm_gpu_dev_fn = Nx.Defn.compile(fun, args_dfm_gpu, compiler: DarkFlameMaster, device: :gpu, sync: true)
+    dfm_gpu_host_fn = Nx.Defn.compile(fun, args_bin, compiler: DarkFlameMaster, device: :gpu)
 
     # Accuracy check against EMLX GPU
     emlx_ref = apply(emlx_gpu_fn, args_emlx_gpu)

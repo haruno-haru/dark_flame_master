@@ -226,14 +226,21 @@ defmodule DarkFlameMaster.SigilTest do
     assert %Mojo{code: gpu_code} = checked_gpu
     assert gpu_code =~ "checked_gpu_kernel"
 
-    checked_cg = ~MOJO"""
-    def checked_cg_kernel(dst: Pointer[Float32, MutAnyOrigin]):
-        var i = Int(block_idx.x * block_dim.x + thread_idx.x)
-        dst[unsafe_offset=i] = Float32(0.0)
-    """cg
-
-    assert %Mojo{code: cg_code} = checked_cg
-    assert cg_code =~ "checked_cg_kernel"
+    assert_raise ArgumentError, ~r/invalid ~MOJO modifier/, fn ->
+      Code.eval_string(
+        """
+        import DarkFlameMaster.Sigil
+        ~MOJO\"\"\"
+        def checked_cg_kernel(dst: Pointer[Float32, MutAnyOrigin]):
+            var i = Int(block_idx.x * block_dim.x + thread_idx.x)
+            dst[unsafe_offset=i] = Float32(0.0)
+        \"\"\"cg
+        """,
+        [],
+        file: "lib/check_cg_fixture.ex",
+        line: 1
+      )
+    end
 
     err_c =
       assert_raise CompileError, fn ->
@@ -360,7 +367,7 @@ defmodule DarkFlameMaster.SigilTest do
     cpu_out =
       Nx.Defn.jit_apply(&UsingModuleOps.scale_relu/2, [x, bias],
         compiler: DarkFlameMaster,
-        target: :cpu
+        device: :cpu
       )
 
     assert Nx.all_close(cpu_out, expected, atol: 1.0e-5) |> Nx.to_number() == 1
@@ -368,8 +375,8 @@ defmodule DarkFlameMaster.SigilTest do
     compiled_cpu =
       DarkFlameMaster.compile(
         &UsingModuleOps.scale_relu/2,
-        [DarkFlameMaster.dyn({{:dyn, :rows}, 4}, :f32), Nx.template({4}, :f32)],
-        target: :cpu
+        [DarkFlameMaster.dyn({:rows, 4}, :f32), Nx.template({4}, :f32)],
+        device: :cpu
       )
 
     x_dyn = Nx.linspace(-3.0, 3.0, n: 28, type: :f32) |> Nx.reshape({7, 4})
@@ -389,7 +396,7 @@ defmodule DarkFlameMaster.SigilTest do
     gpu_out =
       Nx.Defn.jit_apply(&UsingModuleOps.scale_relu/2, [x, bias],
         compiler: DarkFlameMaster,
-        target: :gpu
+        device: :gpu
       )
 
     assert Nx.all_close(gpu_out, expected, atol: 1.0e-5) |> Nx.to_number() == 1
@@ -397,8 +404,8 @@ defmodule DarkFlameMaster.SigilTest do
     compiled_gpu =
       DarkFlameMaster.compile(
         &UsingModuleOps.scale_relu/2,
-        [DarkFlameMaster.dyn({{:dyn, :rows}, 4}, :f32), Nx.template({4}, :f32)],
-        target: :gpu
+        [DarkFlameMaster.dyn({:rows, 4}, :f32), Nx.template({4}, :f32)],
+        device: :gpu
       )
 
     x_dyn = Nx.linspace(-3.0, 3.0, n: 28, type: :f32) |> Nx.reshape({7, 4})
@@ -431,7 +438,7 @@ defmodule DarkFlameMaster.SigilTest do
       assert_raise RuntimeError, fn ->
         Nx.Defn.jit_apply(&UsingModuleOps.broken_inline_cpu/1, [x],
           compiler: DarkFlameMaster,
-          target: :cpu
+          device: :cpu
         )
       end
 
@@ -448,7 +455,7 @@ defmodule DarkFlameMaster.SigilTest do
       assert_raise RuntimeError, fn ->
         Nx.Defn.jit_apply(&UsingModuleOps.broken_inline_gpu/1, [x],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
       end
 
@@ -460,7 +467,7 @@ defmodule DarkFlameMaster.SigilTest do
       assert_raise RuntimeError, fn ->
         Nx.Defn.jit_apply(&UsingModuleOps.broken_inline_gpu_launch/1, [x],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
       end
 
@@ -475,8 +482,8 @@ defmodule DarkFlameMaster.SigilTest do
       assert_raise RuntimeError, fn ->
         DarkFlameMaster.compile(
           &UsingModuleOps.broken_inline_gpu/1,
-          [DarkFlameMaster.dyn({{:dyn, :n}}, :f32)],
-          target: :gpu
+          [DarkFlameMaster.dyn({:n}, :f32)],
+          device: :gpu
         )
       end
 
@@ -491,7 +498,7 @@ defmodule DarkFlameMaster.SigilTest do
       assert_raise RuntimeError, fn ->
         Nx.Defn.jit_apply(&UsingModuleOps.broken_leading_blank_line_cpu/1, [x],
           compiler: DarkFlameMaster,
-          target: :cpu
+          device: :cpu
         )
       end
 
@@ -528,8 +535,8 @@ defmodule DarkFlameMaster.SigilTest do
     val
   end
 
-  test "Toolchain.mojo_sigils_config normalizes options and rejects invalid configuration" do
-    assert Toolchain.mojo_sigils_config(env_check: nil) == %{
+  test "Sigil.config normalizes options and rejects invalid configuration" do
+    assert Sigil.config(env_check: nil) == %{
              check: [:cpu, :gpu],
              on_error: :raise,
              on_missing_mojo: :raise,
@@ -537,7 +544,7 @@ defmodule DarkFlameMaster.SigilTest do
              cache: true
            }
 
-    assert Toolchain.mojo_sigils_config(
+    assert Sigil.config(
              env_check: nil,
              mojo_sigils: [
                check: :cpu,
@@ -554,7 +561,7 @@ defmodule DarkFlameMaster.SigilTest do
              cache: false
            }
 
-    assert Toolchain.mojo_sigils_config(
+    assert Sigil.config(
              env_check: nil,
              mojo_sigils: [
                check: false,
@@ -569,31 +576,31 @@ defmodule DarkFlameMaster.SigilTest do
            }
 
     assert_raise ArgumentError, ~r/unknown :mojo_sigils option/, fn ->
-      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [bogus: true])
+      Sigil.config(env_check: nil, mojo_sigils: [bogus: true])
     end
 
     assert_raise ArgumentError, ~r/invalid :mojo_sigils :check target/, fn ->
-      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [check: [:tpu]])
+      Sigil.config(env_check: nil, mojo_sigils: [check: [:tpu]])
     end
 
     assert_raise ArgumentError, ~r/invalid :mojo_sigils :on_error/, fn ->
-      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [on_error: :ignore])
+      Sigil.config(env_check: nil, mojo_sigils: [on_error: :ignore])
     end
 
     assert_raise ArgumentError, ~r/invalid :mojo_sigils :on_missing_mojo/, fn ->
-      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [on_missing_mojo: :crash])
+      Sigil.config(env_check: nil, mojo_sigils: [on_missing_mojo: :crash])
     end
 
     assert_raise ArgumentError, ~r/invalid :mojo_sigils :cache/, fn ->
-      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [cache: :yes])
+      Sigil.config(env_check: nil, mojo_sigils: [cache: :yes])
     end
 
     assert_raise ArgumentError, ~r/invalid :mojo_sigils :prelude key/, fn ->
-      Toolchain.mojo_sigils_config(env_check: nil, mojo_sigils: [prelude: [tpu: ["import foo"]]])
+      Sigil.config(env_check: nil, mojo_sigils: [prelude: [tpu: ["import foo"]]])
     end
 
     assert_raise ArgumentError, ~r/invalid DFM_CHECK_MOJO target/, fn ->
-      Toolchain.mojo_sigils_config(env_check: "bogus_target")
+      Sigil.config(env_check: "bogus_target")
     end
   end
 
@@ -651,18 +658,18 @@ defmodule DarkFlameMaster.SigilTest do
     broken_c_mojo = %Mojo{code: broken_c_code, file: "lib/check_override_c.ex", line: 1}
     broken_g_mojo = %Mojo{code: broken_g_code, file: "lib/check_override_g.ex", line: 1}
 
-    assert Toolchain.mojo_sigils_config(mojo_sigils: [check: [:cpu]], env_check: "gpu").check == [
+    assert Sigil.config(mojo_sigils: [check: [:cpu]], env_check: "gpu").check == [
              :gpu
            ]
 
-    assert Toolchain.mojo_sigils_config(mojo_sigils: [check: [:cpu]], env_check: "0").check == []
+    assert Sigil.config(mojo_sigils: [check: [:cpu]], env_check: "0").check == []
 
-    assert Toolchain.mojo_sigils_config(mojo_sigils: [check: [:cpu]], env_check: "all").check == [
+    assert Sigil.config(mojo_sigils: [check: [:cpu]], env_check: "all").check == [
              :cpu,
              :gpu
            ]
 
-    assert Toolchain.mojo_sigils_config(mojo_sigils: [check: [:cpu]], env_check: "cpu,gpu").check ==
+    assert Sigil.config(mojo_sigils: [check: [:cpu]], env_check: "cpu,gpu").check ==
              [:cpu, :gpu]
 
     assert :ok ==
@@ -823,6 +830,8 @@ defmodule DarkFlameMaster.SigilTest do
         line: 1
       }
 
+      checks_dir = Path.join(Toolchain.env_dir(cache_dir: tmp_dir), "checks")
+
       assert :ok ==
                Toolchain.check_source(mojo, :standalone,
                  cache_dir: tmp_dir,
@@ -830,7 +839,12 @@ defmodule DarkFlameMaster.SigilTest do
                  mojo_sigils: [check: [:cpu], cache: false]
                )
 
-      assert File.ls!(Path.join(tmp_dir, "checks")) == []
+      stamps_disabled =
+        if File.dir?(checks_dir),
+          do: File.ls!(checks_dir) |> Enum.filter(&String.starts_with?(&1, "ok_")),
+          else: []
+
+      assert stamps_disabled == []
 
       assert :ok ==
                Toolchain.check_source(mojo, :standalone,
@@ -839,7 +853,7 @@ defmodule DarkFlameMaster.SigilTest do
                  mojo_sigils: [check: [:cpu], cache: true]
                )
 
-      stamps = File.ls!(Path.join(tmp_dir, "checks"))
+      stamps = File.ls!(checks_dir)
       assert Enum.any?(stamps, &String.starts_with?(&1, "ok_"))
     after
       File.rm_rf(tmp_dir)

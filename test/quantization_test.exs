@@ -180,7 +180,7 @@ defmodule DarkFlameMaster.QuantizationTest do
       assert Nx.shape(qw4.packed) == Nx.shape(qw8.packed)
       assert Nx.shape(qw4.scales) == Nx.shape(qw8.scales)
 
-      jitted = DarkFlameMaster.jit(&QuantOps.dequant_only/1, target: :cpu)
+      jitted = DarkFlameMaster.jit(&QuantOps.dequant_only/1, device: :cpu)
       d4 = jitted.(qw4)
       d8 = jitted.(qw8)
 
@@ -202,20 +202,20 @@ defmodule DarkFlameMaster.QuantizationTest do
       qw = Quantization.quantize(w, bits: 4, group_size: 64, mode: :affine)
       x = Nx.template({1, 64}, :f16)
 
-      g_direct = DarkFlameMaster.to_graph(&QuantOps.dequant_then_dot/2, [x, qw], target: :gpu)
+      g_direct = DarkFlameMaster.to_graph(&QuantOps.dequant_then_dot/2, [x, qw], device: :gpu)
       assert [{:quant_matmul, st}] = g_direct.stages
       assert st.bits == 4
       assert st.group_size == 64
       assert st.mode == :affine
       assert g_direct.temp_buffers == []
 
-      g_trans = DarkFlameMaster.to_graph(&QuantOps.dequant_transpose_dot/2, [x, qw], target: :gpu)
+      g_trans = DarkFlameMaster.to_graph(&QuantOps.dequant_transpose_dot/2, [x, qw], device: :gpu)
       assert [{:quant_matmul, st_t}] = g_trans.stages
       assert st_t.bits == 4
       assert g_trans.temp_buffers == []
 
       # Non-single-consumer dequantize stays unfused safely
-      g_reused = DarkFlameMaster.to_graph(&QuantOps.dequant_reused/2, [x, qw], target: :gpu)
+      g_reused = DarkFlameMaster.to_graph(&QuantOps.dequant_reused/2, [x, qw], device: :gpu)
       stage_kinds = Enum.map(g_reused.stages, &elem(&1, 0))
       assert :quant_dequantize in stage_kinds
       refute :quant_matmul in stage_kinds
@@ -226,26 +226,26 @@ defmodule DarkFlameMaster.QuantizationTest do
       qw = Quantization.quantize(w, bits: 4, group_size: 64, mode: :affine)
 
       g_dec =
-        DarkFlameMaster.to_graph(&QuantOps.qmm/2, [Nx.template({1, 128}, :f16), qw], target: :gpu)
+        DarkFlameMaster.to_graph(&QuantOps.qmm/2, [Nx.template({1, 128}, :f16), qw], device: :gpu)
 
       assert Codegen.GPU.scratch_bytes(g_dec) == 0
-      src_dec = Codegen.generate(g_dec, target: :gpu)
+      src_dec = Codegen.generate(g_dec, device: :gpu)
       assert src_dec =~ "_dfm_gpu_qmm_gemv_w4["
       refute src_dec =~ "_dfm_gpu_quant_dequantize["
 
       g_pre =
         DarkFlameMaster.to_graph(&QuantOps.qmm/2, [Nx.template({32, 128}, :f16), qw],
-          target: :gpu
+          device: :gpu
         )
 
       assert Codegen.GPU.scratch_bytes(g_pre) > 0
-      src_pre = Codegen.generate(g_pre, target: :gpu)
+      src_pre = Codegen.generate(g_pre, device: :gpu)
       assert src_pre =~ "_dfm_gpu_quant_dequantize["
       refute src_pre =~ "_dfm_gpu_qmm_gemv_w4["
 
-      x_dyn = DarkFlameMaster.dyn({{:dyn, :seq}, 128}, :f16)
-      {g_dyn, _} = DarkFlameMaster.Dynamic.build_graph(&QuantOps.qmm/2, [x_dyn, qw], target: :gpu)
-      src_dyn = Codegen.generate(g_dyn, target: :gpu)
+      x_dyn = DarkFlameMaster.dyn({:seq, 128}, :f16)
+      {g_dyn, _} = DarkFlameMaster.Dynamic.build_graph(&QuantOps.qmm/2, [x_dyn, qw], device: :gpu)
+      src_dyn = Codegen.generate(g_dyn, device: :gpu)
       assert src_dyn =~ "_dfm_gpu_qmm_gemv_w4["
       assert src_dyn =~ "_dfm_gpu_quant_dequantize["
       assert src_dyn =~ "<= 8:"
@@ -265,7 +265,7 @@ defmodule DarkFlameMaster.QuantizationTest do
 
       for {fun, shape, dt} <- cases do
         w = rand_tensor(301, shape, dt)
-        qw_cpu = Nx.Defn.jit_apply(fun, [w], compiler: DarkFlameMaster, target: :cpu)
+        qw_cpu = Nx.Defn.jit_apply(fun, [w], compiler: DarkFlameMaster, device: :cpu)
         qw_ref = Nx.Defn.jit_apply(fun, [w], compiler: Nx.Defn.Evaluator)
 
         assert_quant_quality(w, qw_cpu, qw_ref)
@@ -273,7 +273,7 @@ defmodule DarkFlameMaster.QuantizationTest do
         deq_cpu =
           Nx.Defn.jit_apply(&QuantOps.dequant_only/1, [qw_cpu],
             compiler: DarkFlameMaster,
-            target: :cpu
+            device: :cpu
           )
 
         deq_ref =
@@ -297,7 +297,7 @@ defmodule DarkFlameMaster.QuantizationTest do
             {{3, 128}, :f32, qw_aff, &QuantOps.qmm/2}
           ] do
         x = rand_tensor(303, x_shape, x_dt)
-        got = Nx.Defn.jit_apply(fun, [x, qw], compiler: DarkFlameMaster, target: :cpu)
+        got = Nx.Defn.jit_apply(fun, [x, qw], compiler: DarkFlameMaster, device: :cpu)
         ref = Nx.Defn.jit_apply(fun, [x, qw], compiler: Nx.Defn.Evaluator)
         tol = if x_dt == :f32, do: 1.0e-4, else: 5.0e-3
         assert_all_close(got, ref, tol)
@@ -309,7 +309,7 @@ defmodule DarkFlameMaster.QuantizationTest do
       got_ig =
         Nx.Defn.jit_apply(&QuantOps.quantize_and_matmul/2, [x2, w],
           compiler: DarkFlameMaster,
-          target: :cpu
+          device: :cpu
         )
 
       ref_ig =
@@ -318,8 +318,8 @@ defmodule DarkFlameMaster.QuantizationTest do
       assert_all_close(got_ig, ref_ig, 5.0e-3)
 
       # Dynamic sequence length compiled once
-      x_dyn = DarkFlameMaster.dyn({{:dyn, :s}, 128}, :f16)
-      compiled = DarkFlameMaster.compile(&QuantOps.qmm/2, [x_dyn, qw_aff], target: :cpu)
+      x_dyn = DarkFlameMaster.dyn({:s, 128}, :f16)
+      compiled = DarkFlameMaster.compile(&QuantOps.qmm/2, [x_dyn, qw_aff], device: :cpu)
 
       for s <- [1, 5, 17] do
         xs = rand_tensor(305 + s, {s, 128}, :f16)
@@ -341,7 +341,7 @@ defmodule DarkFlameMaster.QuantizationTest do
         qw_gpu =
           Nx.Defn.jit_apply(&QuantOps.quant_w4_g64_affine/1, [w_gpu],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         qw_ref =
@@ -354,7 +354,7 @@ defmodule DarkFlameMaster.QuantizationTest do
         deq_gpu =
           Nx.Defn.jit_apply(&QuantOps.dequant_only/1, [qw_gpu],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         deq_ref =
@@ -369,7 +369,7 @@ defmodule DarkFlameMaster.QuantizationTest do
         out1 =
           Nx.Defn.jit_apply(&QuantOps.qmm/2, [x1_gpu, qw_gpu],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         ref1 = Nx.Defn.jit_apply(&QuantOps.qmm/2, [x1, qw_gpu_host], compiler: Nx.Defn.Evaluator)
@@ -388,7 +388,7 @@ defmodule DarkFlameMaster.QuantizationTest do
         out =
           Nx.Defn.jit_apply(&QuantOps.qmm/2, [xm_gpu, qw32_gpu],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         ref = Nx.Defn.jit_apply(&QuantOps.qmm/2, [xm, qw32], compiler: Nx.Defn.Evaluator)
@@ -406,7 +406,7 @@ defmodule DarkFlameMaster.QuantizationTest do
         w = rand_tensor(501, {17, 128}, dt)
         w_gpu = Nx.backend_copy(w, {DarkFlameMaster.Backend, device: :gpu})
 
-        qw_gpu = Nx.Defn.jit_apply(qfun, [w_gpu], compiler: DarkFlameMaster, target: :gpu)
+        qw_gpu = Nx.Defn.jit_apply(qfun, [w_gpu], compiler: DarkFlameMaster, device: :gpu)
         qw_ref = Nx.Defn.jit_apply(qfun, [w], compiler: Nx.Defn.Evaluator)
 
         assert_quant_quality(w, qw_gpu, qw_ref)
@@ -419,7 +419,7 @@ defmodule DarkFlameMaster.QuantizationTest do
         out =
           Nx.Defn.jit_apply(&QuantOps.qmm/2, [x4_gpu, qw_gpu],
             compiler: DarkFlameMaster,
-            target: :gpu
+            device: :gpu
           )
 
         ref = Nx.Defn.jit_apply(&QuantOps.qmm/2, [x4, qw_gpu_host], compiler: Nx.Defn.Evaluator)
@@ -446,7 +446,7 @@ defmodule DarkFlameMaster.QuantizationTest do
           Nx.Defn.jit_apply(
             &QuantOps.qmm/2,
             [x_gpu, qw_gpu],
-            [compiler: DarkFlameMaster, target: :gpu] ++ opts
+            [compiler: DarkFlameMaster, device: :gpu] ++ opts
           )
 
         ref = Nx.Defn.jit_apply(&QuantOps.qmm/2, [x, qw], compiler: Nx.Defn.Evaluator)
@@ -465,8 +465,8 @@ defmodule DarkFlameMaster.QuantizationTest do
       compiled =
         DarkFlameMaster.compile(
           &QuantOps.linear_silu/3,
-          [DarkFlameMaster.dyn({{:dyn, :seq}, 128}, :f16), qw_gpu, bias_gpu],
-          target: :gpu
+          [DarkFlameMaster.dyn({:seq, 128}, :f16), qw_gpu, bias_gpu],
+          device: :gpu
         )
 
       for s <- [1, 4, 24] do
@@ -500,7 +500,7 @@ defmodule DarkFlameMaster.QuantizationTest do
       out_fused =
         Nx.Defn.jit_apply(&QuantOps.dequant_transpose_dot/2, [x3d_gpu, qw_eager],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
 
       assert_all_close(out_fused, ref_eager, 5.0e-3)
@@ -512,7 +512,7 @@ defmodule DarkFlameMaster.QuantizationTest do
       out_mix =
         Nx.Defn.jit_apply(&QuantOps.qmm/2, [x_f32_gpu, qw_eager],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
 
       ref_mix = Nx.Defn.jit_apply(&QuantOps.qmm/2, [x_f32, qw_eager], compiler: Nx.Defn.Evaluator)
@@ -525,7 +525,7 @@ defmodule DarkFlameMaster.QuantizationTest do
       out_ig =
         Nx.Defn.jit_apply(&QuantOps.quantize_and_matmul/2, [x2_gpu, w_gpu],
           compiler: DarkFlameMaster,
-          target: :gpu
+          device: :gpu
         )
 
       ref_ig =

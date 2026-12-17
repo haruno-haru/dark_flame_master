@@ -2,7 +2,7 @@
 
 All measurements below were collected on an **Apple Silicon host** (12-core CPU, 12-core GPU, 24 GB unified memory, macOS) using `EMLX 0.6.0` (`libmlx 0.32.4`), `Nx 1.1.0`, `Elixir 1.20.4` / `OTP 29`, and `Mojo 1.4.0.dev2026121305` (`MAX 27.1.0.dev2026121305`).
 
-All GPU timings keep inputs and weights device-resident (`EMLX.Backend` vs `DarkFlameMaster.Backend`) with strict per-iteration synchronization, unless marked `+D2H` (full host `Nx.BinaryBackend` round-trip). Every workload is verified numerically against `EMLX`.
+All GPU timings keep inputs and weights device-resident (`EMLX.Backend` vs `DarkFlameMaster.Backend`) with strict per-iteration synchronization, unless marked `+D2H` (full host `Nx.BinaryBackend` round-trip). Every workload is verified numerically against `EMLX` (`f32` GPU MatMul uses hardware TF32 by default, which accounts for the larger `1.2e-1` max error on the 1024x1024 MatMul row; pass `allow_tf32: false` for strict IEEE-754 `f32`).
 
 ## Core Kernels (`benchmarks/vs_emlx.exs`)
 
@@ -24,12 +24,12 @@ All GPU timings keep inputs and weights device-resident (`EMLX.Backend` vs `Dark
 | 4-Layer Deep GCN (2048x1024) | 51.5 | 4.95 ms | 6.03 ms | 10.42 | 8.54 | 0.82x | 1.2e-4 | 1.4e-3 |
 | 16K Retrieval + Softmax (512x16384) | 25.8 | 4.03 ms | 4.16 ms | 6.40 | 6.19 | 0.97x | 1.5e-11 | 6.5e-9 |
 | Causal SDPA (32h x 1024 x 128) | 17.2 | 10.34 ms | 7.41 ms | 1.66 | 2.32 | 1.40x | 7.8e-6 | 8.3e-4 |
-| Custom Mojo Q/K RoPE (512x16x128) | 0.0 | 0.94 ms | 0.32 ms | 0.01 | 0.02 | 2.90x | 6.3e-9 | 2.4e-7 |
+| Custom Mojo Q/K RoPE (512x16x128) | - | 0.94 ms | 0.32 ms | - | - | 2.90x | 6.3e-9 | 2.4e-7 |
 | Llama-3 + Custom RoPE (512x2048) | 54.8 | 7.53 ms | 7.58 ms | 7.27 | 7.23 | 0.99x | 2.1e-4 | 2.1e-3 |
 
 ## Symbolic Dynamic Dimensions & Serving (`benchmarks/dynamic_vs_static_vs_emlx.exs`)
 
-### Llama-3-3B Block (D=2048, FFN=5632, 16h x 128)
+### Llama-3 Block (D=2048, FFN=5632, 16h x 128)
 
 One dynamic compilation (`13.2 s` cold build) serves all sequence lengths with zero recompilations:
 
@@ -50,7 +50,7 @@ One dynamic compilation (`13.2 s` cold build) serves all sequence lengths with z
 | DFM Dynamic `compile/3` (0 retraces) | 112.391 ms | 3.746 ms | 1.08x vs cold EMLX (0.87x vs warm) |
 | DFM Dynamic `jit/2` (0 retraces) | 106.497 ms | 3.550 ms | 1.14x vs cold EMLX (0.92x vs warm) |
 
-### Llama-3-3B + Custom Mojo `fused_rope_qk` + FlashAttention
+### Llama-3 Block + Custom Mojo `fused_rope_qk` + FlashAttention
 
 | Seq Len | EMLX GPU (fallback) | DFM Dyn + RoPE | Speedup | Mean Err | Max Err |
 | --- | ---: | ---: | ---: | ---: | ---: |

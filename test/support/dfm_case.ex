@@ -42,7 +42,7 @@ defmodule DarkFlameMaster.Case do
     ref = eval_reference(fun, args)
 
     for target <- targets do
-      got = Nx.Defn.jit_apply(fun, args, compiler: DarkFlameMaster, target: target)
+      got = Nx.Defn.jit_apply(fun, args, compiler: DarkFlameMaster, device: target)
       assert_container_matches(got, ref, atol, rtol, equal_nan)
     end
   end

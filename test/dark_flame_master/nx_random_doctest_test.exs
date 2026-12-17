@@ -3,7 +3,7 @@ defmodule DarkFlameMaster.NxRandomDoctestTest do
 
   setup do
     Nx.default_backend({DarkFlameMaster.Backend, device: :cpu})
-    Nx.Defn.default_options(compiler: DarkFlameMaster, target: :cpu)
+    Nx.Defn.default_options(compiler: DarkFlameMaster, device: :cpu)
     :ok
   end
 

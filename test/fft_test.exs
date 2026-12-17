@@ -119,7 +119,7 @@ defmodule DarkFlameMaster.FFTTest do
         got =
           Nx.Defn.jit(fn b -> Nx.fft(b, axis: 0, length: 5) end,
             compiler: DarkFlameMaster,
-            target: target
+            device: target
           ).(x3d)
 
         assert_all_close(got, expected_ax0, atol: 1.0e-3, rtol: 1.0e-3)
@@ -194,8 +194,8 @@ defmodule DarkFlameMaster.FFTTest do
         compiled =
           Dynamic.compile(
             fn x -> Nx.ifft(Nx.fft(x)) end,
-            [DarkFlameMaster.dyn({{:dyn, :b}, {:dyn, :n}}, :c64)],
-            target: target
+            [DarkFlameMaster.dyn({:b, :n}, :c64)],
+            device: target
           )
 
         for {b, n} <- [{1, 4}, {2, 7}, {3, 16}] do

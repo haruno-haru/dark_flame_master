@@ -1,32 +1,89 @@
-PRIV_DIR := $(MIX_APP_PATH)/priv
-NIF_SO := $(PRIV_DIR)/dfm_nif.so
+# Environment variables (optional):
+#   MIX_APP_PATH                  Elixir build app path (defaults to .)
+#   PRIV_DIR                      output directory (defaults to $(MIX_APP_PATH)/priv)
+#   ERTS_INCLUDE_DIR              override Erlang ERTS include path
+#   ERL_CFLAGS                    optional Erlang include flags (e.g. Nerves/Buildroot)
+#   CROSSCOMPILE                  optional cross-compiler prefix (e.g. aarch64-linux-gnu-)
+#   CC_PRECOMPILER_CURRENT_TARGET precompiler target triple when cross-building
 
-ifeq ($(strip $(CC)),)
-CC := cc
+MIX_APP_PATH ?= .
+PRIV_DIR ?= $(MIX_APP_PATH)/priv
+NIF_SO = $(PRIV_DIR)/dfm_nif.so
+SRC = c_src/dfm_nif.c
+
+.DEFAULT_GOAL := all
+
+CROSS_PREFIX := $(strip $(CROSSCOMPILE))
+NEED_CROSS_CC :=
+ifeq ($(origin CC),default)
+  NEED_CROSS_CC := 1
+else ifeq ($(strip $(CC)),)
+  NEED_CROSS_CC := 1
+endif
+ifneq ($(CROSS_PREFIX),)
+  ifdef NEED_CROSS_CC
+    ifneq ($(filter %-,$(CROSS_PREFIX)),)
+      CC := $(CROSS_PREFIX)gcc
+    else
+      CC := $(CROSS_PREFIX)-gcc
+    endif
+  endif
 endif
 
-ifeq ($(strip $(CFLAGS)),)
-CFLAGS := -O3
+TARGET_TRIPLE := $(shell printf '%s' "$(CC_PRECOMPILER_CURRENT_TARGET)" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+ifeq ($(TARGET_TRIPLE),)
+  TARGET_TRIPLE := $(shell $(CC) -dumpmachine 2>/dev/null | tr '[:upper:]' '[:lower:]')
 endif
-CFLAGS += -std=gnu11 -fPIC -Wall -Wextra -Wno-unused-parameter -I"$(ERTS_INCLUDE_DIR)"
 
 ifeq ($(strip $(TARGET_OS)),)
-  ifneq ($(findstring darwin,$(CC_PRECOMPILER_CURRENT_TARGET)),)
-    TARGET_OS := darwin
-  else ifneq ($(findstring linux,$(CC_PRECOMPILER_CURRENT_TARGET)),)
-    TARGET_OS := linux
+  ifneq ($(findstring darwin,$(TARGET_TRIPLE)),)
+    TARGET_OS := Darwin
+  else ifneq ($(findstring linux,$(TARGET_TRIPLE)),)
+    TARGET_OS := Linux
+  else ifneq ($(CROSS_PREFIX),)
+    TARGET_OS := Linux
   else
     TARGET_OS := $(shell uname -s)
   endif
 endif
 
-ifneq ($(filter Darwin darwin,$(TARGET_OS)),)
-  ifeq ($(strip $(MACOSX_DEPLOYMENT_TARGET)),)
-    CFLAGS += -mmacosx-version-min=12.0
+ifeq ($(strip $(TARGET_ARCH)),)
+  ifneq ($(strip $(TARGET_TRIPLE)),)
+    TARGET_ARCH := $(TARGET_TRIPLE)
+  else
+    TARGET_ARCH := $(shell uname -m | tr '[:upper:]' '[:lower:]')
   endif
-  LDFLAGS += -dynamiclib -undefined dynamic_lookup -lpthread
+endif
+
+ERTS_CFLAGS :=
+ifneq ($(strip $(ERL_CFLAGS)),)
+  ERTS_CFLAGS := $(ERL_CFLAGS)
+else ifneq ($(strip $(ERTS_INCLUDE_DIR)),)
+  ERTS_CFLAGS := -I"$(ERTS_INCLUDE_DIR)"
 else
-  LDFLAGS += -shared -ldl -lpthread
+  ERTS_INCLUDE_DIR = $(shell erl -noshell -eval 'io:format("~ts/erts-~ts/include", [code:root_dir(), erlang:system_info(version)]), halt().')
+  ERTS_CFLAGS = -I"$(ERTS_INCLUDE_DIR)"
+endif
+
+NIF_CFLAGS = -fPIC -std=gnu11 -Wall -Wextra -Wno-unused-parameter $(ERTS_CFLAGS)
+
+ifdef DEBUG
+  NIF_CFLAGS += -g
+else
+  NIF_CFLAGS += -O3
+endif
+
+ifneq ($(filter Darwin darwin,$(TARGET_OS)),)
+  NIF_LDFLAGS = -dynamiclib -undefined dynamic_lookup
+  NIF_LDLIBS =
+else
+  NIF_LDFLAGS = -shared -pthread
+  ifneq ($(filter Linux linux,$(TARGET_OS)),)
+    ifneq ($(or $(findstring aarch64,$(TARGET_ARCH)),$(findstring arm64,$(TARGET_ARCH)),$(findstring x86_64,$(TARGET_ARCH)),$(findstring amd64,$(TARGET_ARCH))),)
+      NIF_LDFLAGS += -Wl,-z,max-page-size=65536
+    endif
+  endif
+  NIF_LDLIBS = -ldl -lpthread
 endif
 
 .PHONY: all clean
@@ -34,11 +91,9 @@ endif
 all: $(NIF_SO)
 	@:
 
-$(PRIV_DIR):
-	mkdir -p $(PRIV_DIR)
-
-$(NIF_SO): c_src/dfm_nif.c | $(PRIV_DIR)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
+$(NIF_SO): $(SRC) Makefile
+	@ mkdir -p "$(PRIV_DIR)"
+	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -o "$(NIF_SO)" "$(SRC)" $(NIF_LDLIBS) $(LDLIBS)
 
 clean:
-	rm -f $(NIF_SO)
+	rm -f "$(NIF_SO)"
