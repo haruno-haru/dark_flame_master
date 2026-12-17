@@ -14,6 +14,24 @@ Nx.defn -> SSA IR + Fusion -> Mojo Source -> AOT Shared Lib -> C NIF
 - **Native Mojo Codegen & Inline Custom Kernels**: Generates multi-core CPU SIMD and multi-GPU (`device_id`, Apple Silicon Metal, NVIDIA CUDA, AMD ROCm) Mojo code across `f32`/`f16`/`bf16`/integers, FP8 (`:f8_e4m3fn`, `:f8`), complex (`:c64`, `:c128`), GPU Conv/Transpose, native FFT, and single-kernel `eigh`/`svd`, plus inline `~MOJO` kernels inside `Nx.defn` via `mojo_kernel/2` with Elixir `file:line` compiler error mapping.
 - **AOT Cache & Always-Portable Runtime**: Builds self-contained, relative-rpath shared libraries (`@loader_path` / `$ORIGIN` plus bundled Mojo runtime libraries) via `mojo build --emit shared-lib`, supports precompilation into `priv/dfm_kernels` via `mix dfm.compile`, and runs through a minimal C NIF with dual-device `DarkFlameMaster.Backend` tensors (`device: :cpu` default, or `device: :gpu`).
 
+## Performance Snapshot
+
+Measured end-to-end from Elixir `Nx.defn` on an **NVIDIA RTX PRO 6000 Blackwell Server Edition** (`sm_120a`, 96 GB GDDR7, Linux `x86_64`, Driver `580.82.07`, `Mojo 1.2.0` / `MAX 26.7.0`), with device-resident `DarkFlameMaster.Backend` tensors and strict per-iteration GPU synchronization:
+
+| Workload | Latency | Throughput |
+| --- | ---: | ---: |
+| MatMul 4096x4096 (`f8_e4m3fn` NT / NN) | 0.255 ms / 0.274 ms | 539.0 / 501.6 TFLOPS |
+| MatMul 4096x4096 (`bf16` / `f16`) | 0.416 ms / 0.422 ms | 330.4 / 325.7 TFLOPS |
+| MatMul 4096x4096 (`f32` TF32 / strict IEEE) | 0.844 ms / 1.947 ms | 162.8 / 70.6 TFLOPS |
+| Fused GELU (64M `f32`, 512 MB RW) | 0.430 ms | 1,248.5 GB/s |
+| Fused 8-op Chain (4M `f32`) | 0.031 ms | 1,082.4 GB/s |
+| Causal FlashAttention (32h x 1024 x 128 `f16`) | 0.159 ms | 54.0 TFLOPS |
+| Split-K FlashDecoding (32h x 1 x 2048 x 128 `f16`) | 0.047 ms | 713.9 GB/s |
+| W4A16 / W8A16 Decode (1x4096x4096 `f16`) | 0.036 ms / 0.038 ms | 262.1 / 469.1 GB/s |
+| Conv2D 1x64x56x56 3x3 (`f32`, cuDNN-free `im2col`) | 0.060 ms | 3.85 TFLOPS |
+
+See [BENCHMARKS.md](BENCHMARKS.md) for the full NVIDIA L4 (`sm_89`), RTX PRO 6000 Blackwell (`sm_120a`), Apple Silicon Metal vs `EMLX`, and Linux CPU (`x86_64` AVX-512 / `aarch64`) tables.
+
 ## Usage
 
 ### As an `Nx.Defn.Compiler`
@@ -238,4 +256,4 @@ mix test
 mix run benchmarks/bench.exs
 ```
 
-See [BENCHMARKS.md](BENCHMARKS.md) for benchmark results against `EMLX`.
+See [BENCHMARKS.md](BENCHMARKS.md) for full Apple Silicon vs `EMLX`, NVIDIA CUDA, and Linux CPU benchmark results.
