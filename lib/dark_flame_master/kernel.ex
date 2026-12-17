@@ -161,8 +161,10 @@ defmodule DarkFlameMaster.Kernel do
   end
 
   def invoke(%__MODULE__{ref: ref, needs_cpu_ctx?: needs_ctx?}, inputs, output_sizes, dims) do
+    aff_bin = Hardware.cpu_affinity_bin()
+
     with {:ok, cpu_ctx} <- maybe_cpu_ctx(needs_ctx?) do
-      NIF.cpu_invoke(cpu_ctx, ref, inputs, output_sizes, dims, 0, 1)
+      NIF.cpu_invoke(cpu_ctx, ref, inputs, output_sizes, dims, 0, 1, aff_bin)
     end
   end
 
@@ -183,17 +185,28 @@ defmodule DarkFlameMaster.Kernel do
         num_threads \\ 0,
         dims \\ {}
       ) do
+    plan = Hardware.cpu_execution_plan()
+
     max_threads =
       if is_integer(num_threads) and num_threads > 0 do
         num_threads
       else
-        Hardware.default_cpu_threads()
+        plan.threads
       end
 
     threads = min(max_threads, max(1, div(total_items, @min_items_per_thread)))
 
     with {:ok, cpu_ctx} <- maybe_cpu_ctx(needs_ctx?) do
-      NIF.cpu_invoke(cpu_ctx, ref, inputs, output_sizes, dims, total_items, threads)
+      NIF.cpu_invoke(
+        cpu_ctx,
+        ref,
+        inputs,
+        output_sizes,
+        dims,
+        total_items,
+        threads,
+        plan.cpu_ids_bin
+      )
     end
   end
 

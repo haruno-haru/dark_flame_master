@@ -41,8 +41,8 @@ defmodule DarkFlameMaster.NIF do
              | binary()}
   def runtime_open(_rt_lib_path), do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec cpu_init_runtime(reference()) :: {:ok, reference()} | {:error, binary()}
-  def cpu_init_runtime(_rt_handle), do: :erlang.nif_error(:nif_not_loaded)
+  @spec cpu_init_runtime(reference(), binary() | nil) :: {:ok, reference()} | {:error, binary()}
+  def cpu_init_runtime(_rt_handle, _cpu_ids_bin \\ nil), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_device_count(reference()) :: {:ok, non_neg_integer()} | {:error, binary()}
   def gpu_device_count(_rt_handle), do: :erlang.nif_error(:nif_not_loaded)
@@ -77,7 +77,8 @@ defmodule DarkFlameMaster.NIF do
           [non_neg_integer()],
           tuple(),
           non_neg_integer(),
-          pos_integer()
+          pos_integer(),
+          binary() | nil
         ) :: {:ok, [binary()]} | {:error, {:kernel_error, integer()} | binary()}
   def cpu_invoke(
         _cpu_ctx,
@@ -86,7 +87,8 @@ defmodule DarkFlameMaster.NIF do
         _output_sizes,
         _dims_tuple,
         _total_items,
-        _num_threads
+        _num_threads,
+        _cpu_ids_bin \\ nil
       ),
       do: :erlang.nif_error(:nif_not_loaded)
 

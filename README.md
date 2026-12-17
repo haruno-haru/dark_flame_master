@@ -56,6 +56,8 @@ gpu_y = Nx.add(Nx.sin(gpu_x), 1.0)
 
 GPU unified vs discrete host-buffer memory mode defaults to `:auto` (probing zero-copy host-wrapped memory on Metal and unified-memory Linux accelerators detected via `silico_gpu`, while using discrete VRAM on discrete CUDA/ROCm GPUs) and can be overridden with `gpu_memory_mode: :auto | :discrete | :unified` or `DFM_GPU_MEMORY_MODE`.
 
+On heterogeneous CPUs, CPU worker scheduling defaults to `:auto` (using `silico_cpu` to align thread counts with physical cores and cgroup quotas, setting `QOS_CLASS_USER_INITIATED` on macOS, and automatically pinning Linux CPU execution away from marginal low-capacity efficiency cores when they degrade work-stealing) and can be overridden via `config :dark_flame_master, cpu_scheduling: :auto | :performance | :all` or `DFM_CPU_SCHEDULING`.
+
 ### Group-Wise Quantization (W4A16 / W8A16)
 
 Pack linear weights into MLX-compatible 4-bit or 8-bit `DarkFlameMaster.QuantizedWeight` (`Nx.Container`) structs and execute fused register-dequantized GEMV (decode) or chunked hardware MatMul (prefill) directly inside `Nx.defn`:

@@ -4,8 +4,10 @@
 #include <erl_nif.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <pthread/qos.h>
 #elif defined(__linux__)
 #include <link.h>
+#include <sched.h>
 #if defined(__GLIBC__)
 #include <gnu/libc-version.h>
 #endif
@@ -317,7 +319,7 @@ static ErlNifResourceType *DFM_GPU_KERNEL_TYPE = NULL;
  * synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  4u
+#define DFM_NIF_STATE_ABI  5u
 
 typedef struct {
     int32_t device_id;
@@ -347,6 +349,13 @@ typedef struct {
     int64_t done_workers;
     uint64_t epoch;
     DfmRangeJob *job;
+#if defined(__linux__)
+    uint8_t *affinity_bytes;
+    size_t affinity_len;
+    uint64_t affinity_gen;
+    cpu_set_t *default_set;
+    size_t default_set_size;
+#endif
 } DfmCpuPool;
 
 typedef struct {
@@ -1818,14 +1827,184 @@ static ERL_NIF_TERM nif_runtime_open(ErlNifEnv *env, int argc, const ERL_NIF_TER
     return enif_make_tuple2(env, g_atoms.ok, term);
 }
 
+static int parse_cpu_ids_opt(
+    ErlNifEnv *env,
+    ERL_NIF_TERM term,
+    const uint8_t **out_bytes,
+    size_t *out_len
+) {
+    if (enif_is_identical(term, g_atoms.nil)) {
+        *out_bytes = NULL;
+        *out_len = 0;
+        return 1;
+    }
+    ErlNifBinary bin;
+    if (!enif_inspect_binary(env, term, &bin) || (bin.size % 4) != 0 ||
+        bin.size > (size_t)65536u * 4u) {
+        return 0;
+    }
+    size_t count = bin.size / 4;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t id = (uint32_t)bin.data[i * 4]
+            | ((uint32_t)bin.data[i * 4 + 1] << 8)
+            | ((uint32_t)bin.data[i * 4 + 2] << 16)
+            | ((uint32_t)bin.data[i * 4 + 3] << 24);
+        if (id > 65535u) {
+            return 0;
+        }
+    }
+    *out_bytes = (bin.size > 0) ? bin.data : NULL;
+    *out_len = bin.size;
+    return 1;
+}
+
+#if defined(__linux__)
+typedef struct {
+    cpu_set_t stack_orig;
+    cpu_set_t *orig_set;
+    size_t orig_size;
+    int active;
+} DfmSavedAffinity;
+
+static int dfm_get_self_affinity(cpu_set_t *stack_buf, cpu_set_t **out_set, size_t *out_size) {
+    int rc = pthread_getaffinity_np(pthread_self(), sizeof(cpu_set_t), stack_buf);
+    if (rc == 0) {
+        *out_set = stack_buf;
+        *out_size = sizeof(cpu_set_t);
+        return 0;
+    }
+    if (rc != EINVAL) return -1;
+    size_t ncpus = (size_t)CPU_SETSIZE * 2;
+    while (ncpus <= 65536) {
+        cpu_set_t *dyn = CPU_ALLOC(ncpus);
+        if (!dyn) return -1;
+        size_t sz = CPU_ALLOC_SIZE(ncpus);
+        rc = pthread_getaffinity_np(pthread_self(), sz, dyn);
+        if (rc == 0) {
+            *out_set = dyn;
+            *out_size = sz;
+            return 0;
+        }
+        CPU_FREE(dyn);
+        if (rc != EINVAL) return -1;
+        ncpus *= 2;
+    }
+    return -1;
+}
+
+static int dfm_build_cpuset_from_ids(
+    const uint8_t *bytes,
+    size_t len,
+    cpu_set_t *stack_buf,
+    cpu_set_t **out_set,
+    size_t *out_size
+) {
+    if (!bytes || len == 0 || (len % 4) != 0) return -1;
+    size_t count = len / 4;
+    uint32_t max_cpu = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t id = (uint32_t)bytes[i * 4]
+            | ((uint32_t)bytes[i * 4 + 1] << 8)
+            | ((uint32_t)bytes[i * 4 + 2] << 16)
+            | ((uint32_t)bytes[i * 4 + 3] << 24);
+        if (id > 65535u) return -1;
+        if (id > max_cpu) max_cpu = id;
+    }
+    size_t ncpus = (size_t)max_cpu + 1;
+    cpu_set_t *set = NULL;
+    size_t sz = 0;
+    if (ncpus <= (size_t)CPU_SETSIZE) {
+        set = stack_buf;
+        sz = sizeof(cpu_set_t);
+        CPU_ZERO(set);
+    } else {
+        set = CPU_ALLOC(ncpus);
+        if (!set) return -1;
+        sz = CPU_ALLOC_SIZE(ncpus);
+        CPU_ZERO_S(sz, set);
+    }
+    for (size_t i = 0; i < count; i++) {
+        uint32_t id = (uint32_t)bytes[i * 4]
+            | ((uint32_t)bytes[i * 4 + 1] << 8)
+            | ((uint32_t)bytes[i * 4 + 2] << 16)
+            | ((uint32_t)bytes[i * 4 + 3] << 24);
+        CPU_SET_S((size_t)id, sz, set);
+    }
+    *out_set = set;
+    *out_size = sz;
+    return 0;
+}
+
+static void dfm_apply_cpuset_bytes_self(const uint8_t *bytes, size_t len) {
+    cpu_set_t stack_target;
+    cpu_set_t *target = NULL;
+    size_t target_sz = 0;
+    if (dfm_build_cpuset_from_ids(bytes, len, &stack_target, &target, &target_sz) == 0) {
+        (void)pthread_setaffinity_np(pthread_self(), target_sz, target);
+        if (target != &stack_target) CPU_FREE(target);
+    }
+}
+
+static void dfm_enter_cpu_affinity(const uint8_t *bytes, size_t len, DfmSavedAffinity *saved) {
+    saved->orig_set = NULL;
+    saved->orig_size = 0;
+    saved->active = 0;
+    if (!bytes || len == 0) return;
+
+    cpu_set_t stack_target;
+    cpu_set_t *target = NULL;
+    size_t target_sz = 0;
+    if (dfm_build_cpuset_from_ids(bytes, len, &stack_target, &target, &target_sz) != 0) {
+        return;
+    }
+
+    if (dfm_get_self_affinity(&saved->stack_orig, &saved->orig_set, &saved->orig_size) == 0) {
+        if (pthread_setaffinity_np(pthread_self(), target_sz, target) == 0) {
+            saved->active = 1;
+        } else {
+            if (saved->orig_set != &saved->stack_orig) CPU_FREE(saved->orig_set);
+            saved->orig_set = NULL;
+            saved->orig_size = 0;
+        }
+    }
+
+    if (target != &stack_target) CPU_FREE(target);
+}
+
+static void dfm_leave_cpu_affinity(DfmSavedAffinity *saved) {
+    if (saved->active && saved->orig_set != NULL) {
+        (void)pthread_setaffinity_np(pthread_self(), saved->orig_size, saved->orig_set);
+    }
+    if (saved->orig_set != NULL && saved->orig_set != &saved->stack_orig) {
+        CPU_FREE(saved->orig_set);
+    }
+    saved->orig_set = NULL;
+    saved->orig_size = 0;
+    saved->active = 0;
+}
+#endif
+
 static ERL_NIF_TERM nif_cpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
-    if (argc != 1) return enif_make_badarg(env);
+    if (argc != 2) return enif_make_badarg(env);
     DfmRuntime *rt = NULL;
-    if (!enif_get_resource(env, argv[0], DFM_RUNTIME_TYPE, (void **)&rt) || !rt) {
+    const uint8_t *aff_bytes = NULL;
+    size_t aff_len = 0;
+    if (!enif_get_resource(env, argv[0], DFM_RUNTIME_TYPE, (void **)&rt) || !rt ||
+        !parse_cpu_ids_opt(env, argv[1], &aff_bytes, &aff_len)) {
         return enif_make_badarg(env);
     }
 
+#if defined(__linux__)
+    DfmSavedAffinity saved_aff;
+    dfm_enter_cpu_affinity(aff_bytes, aff_len, &saved_aff);
+#else
+    (void)aff_bytes;
+    (void)aff_len;
+#endif
     uint64_t ctx_addr = rt->cpu_ctx_create();
+#if defined(__linux__)
+    dfm_leave_cpu_affinity(&saved_aff);
+#endif
     if (ctx_addr == 0) {
         return make_error_binary(env, "failed to create persistent CPU DeviceContext");
     }
@@ -2210,6 +2389,9 @@ typedef struct {
     DfmCpuPool *pool;
     int64_t worker_id;
     uint64_t initial_epoch;
+#if defined(__linux__)
+    uint64_t initial_aff_gen;
+#endif
 } DfmPoolWorkerInit;
 
 static void run_range_job_stealing(DfmRangeJob *job) {
@@ -2239,6 +2421,9 @@ static void run_range_job_stealing(DfmRangeJob *job) {
 }
 
 static void *local_range_worker_entry(void *arg) {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
     run_range_job_stealing((DfmRangeJob *)arg);
     return NULL;
 }
@@ -2248,7 +2433,14 @@ static void *cpu_pool_worker_entry(void *arg) {
     DfmCpuPool *pool = init->pool;
     int64_t my_id = init->worker_id;
     uint64_t seen_epoch = init->initial_epoch;
+#if defined(__linux__)
+    uint64_t seen_aff_gen = init->initial_aff_gen;
+#endif
     free(init);
+
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
 
     for (;;) {
         pthread_mutex_lock(&pool->wake_lock);
@@ -2260,7 +2452,51 @@ static void *cpu_pool_worker_entry(void *arg) {
         }
         seen_epoch = pool->epoch;
         DfmRangeJob *job = pool->job;
+#if defined(__linux__)
+        int apply_aff = 0;
+        uint8_t aff_stack[256];
+        uint8_t *aff_copy = NULL;
+        size_t aff_copy_len = 0;
+        cpu_set_t restore_stack;
+        cpu_set_t *restore_set = NULL;
+        size_t restore_sz = 0;
+        if (seen_aff_gen != pool->affinity_gen) {
+            if (pool->affinity_bytes != NULL && pool->affinity_len > 0) {
+                aff_copy_len = pool->affinity_len;
+                aff_copy = (aff_copy_len <= sizeof(aff_stack))
+                    ? aff_stack
+                    : (uint8_t *)malloc(aff_copy_len);
+                if (aff_copy != NULL) {
+                    memcpy(aff_copy, pool->affinity_bytes, aff_copy_len);
+                    apply_aff = 1;
+                    seen_aff_gen = pool->affinity_gen;
+                }
+            } else if (pool->default_set != NULL && pool->default_set_size > 0) {
+                restore_sz = pool->default_set_size;
+                restore_set = (restore_sz <= sizeof(restore_stack))
+                    ? &restore_stack
+                    : (cpu_set_t *)malloc(restore_sz);
+                if (restore_set != NULL) {
+                    memcpy(restore_set, pool->default_set, restore_sz);
+                    apply_aff = 2;
+                    seen_aff_gen = pool->affinity_gen;
+                }
+            } else {
+                seen_aff_gen = pool->affinity_gen;
+            }
+        }
+#endif
         pthread_mutex_unlock(&pool->wake_lock);
+
+#if defined(__linux__)
+        if (apply_aff == 1) {
+            dfm_apply_cpuset_bytes_self(aff_copy, aff_copy_len);
+            if (aff_copy != aff_stack) free(aff_copy);
+        } else if (apply_aff == 2) {
+            (void)pthread_setaffinity_np(pthread_self(), restore_sz, restore_set);
+            if (restore_set != &restore_stack) free(restore_set);
+        }
+#endif
 
         run_range_job_stealing(job);
 
@@ -2319,7 +2555,17 @@ static int run_range_local_stealing(DfmRangeJob *job, int64_t nthreads) {
     return 0;
 }
 
-static int dispatch_range_job(DfmRangeJob *job, int64_t nthreads, long online_cpus) {
+static int dispatch_range_job(
+    DfmRangeJob *job,
+    int64_t nthreads,
+    long online_cpus,
+    const uint8_t *aff_bytes,
+    size_t aff_len
+#if defined(__linux__)
+    ,
+    const DfmSavedAffinity *saved_aff
+#endif
+) {
     DfmRtState *rt = get_rt();
     DfmCpuPool *pool = &rt->cpu_pool;
     int64_t want_workers = nthreads - 1;
@@ -2328,12 +2574,54 @@ static int dispatch_range_job(DfmRangeJob *job, int64_t nthreads, long online_cp
         : ((online_cpus == 1) ? 1 : 63);
     if (want_workers > pool_cap) want_workers = pool_cap;
 
+#if !defined(__linux__)
+    (void)aff_bytes;
+    (void)aff_len;
+#endif
+
     /*
      * Use the persistent detached pool only when the NIF image is pinned (RTLD_NODELETE)
      * and the pool is idle; concurrent callers fall back to joinable dynamic work-stealing.
      */
     if (g_dfm_priv.pinned && want_workers > 0 && pthread_mutex_trylock(&pool->busy_lock) == 0) {
         pthread_mutex_lock(&pool->wake_lock);
+#if defined(__linux__)
+        int caller_pinned = (saved_aff != NULL && saved_aff->active);
+        if (aff_len == 0 || caller_pinned) {
+            if (pool->default_set == NULL && caller_pinned && saved_aff->orig_set != NULL &&
+                saved_aff->orig_size > 0) {
+                cpu_set_t *def = (cpu_set_t *)malloc(saved_aff->orig_size);
+                if (def != NULL) {
+                    memcpy(def, saved_aff->orig_set, saved_aff->orig_size);
+                    pool->default_set = def;
+                    pool->default_set_size = saved_aff->orig_size;
+                }
+            }
+            int aff_changed = (pool->affinity_len != aff_len) ||
+                (aff_len > 0 && (pool->affinity_bytes == NULL ||
+                                 memcmp(pool->affinity_bytes, aff_bytes, aff_len) != 0));
+            if (aff_changed) {
+                if (aff_len > 0) {
+                    uint8_t *next_buf = (uint8_t *)malloc(aff_len);
+                    if (next_buf == NULL) {
+                        pthread_mutex_unlock(&pool->wake_lock);
+                        pthread_mutex_unlock(&pool->busy_lock);
+                        return run_range_local_stealing(job, nthreads);
+                    }
+                    memcpy(next_buf, aff_bytes, aff_len);
+                    free(pool->affinity_bytes);
+                    pool->affinity_bytes = next_buf;
+                    pool->affinity_len = aff_len;
+                    pool->affinity_gen++;
+                } else {
+                    free(pool->affinity_bytes);
+                    pool->affinity_bytes = NULL;
+                    pool->affinity_len = 0;
+                    pool->affinity_gen++;
+                }
+            }
+        }
+#endif
         uint64_t cur_epoch = pool->epoch;
         if (pool->spawned_workers < want_workers) {
             pthread_attr_t attr;
@@ -2349,6 +2637,9 @@ static int dispatch_range_job(DfmRangeJob *job, int64_t nthreads, long online_cp
                 init->pool = pool;
                 init->worker_id = next_id;
                 init->initial_epoch = cur_epoch;
+#if defined(__linux__)
+                init->initial_aff_gen = pool->affinity_gen;
+#endif
                 pthread_t tid;
                 if (have_attr &&
                     pthread_create(&tid, &attr, cpu_pool_worker_entry, init) == 0) {
@@ -2393,23 +2684,26 @@ static int dispatch_range_job(DfmRangeJob *job, int64_t nthreads, long online_cp
 }
 
 /*
- * cpu_invoke(cpu_ctx | nil, kernel, inputs, output_sizes, dims_tuple, total_items, num_threads)
+ * cpu_invoke(cpu_ctx | nil, kernel, inputs, output_sizes, dims_tuple, total_items, num_threads, cpu_ids_bin | nil)
  */
 static ERL_NIF_TERM nif_cpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
-    if (argc != 7) return enif_make_badarg(env);
+    if (argc != 8) return enif_make_badarg(env);
 
     uint64_t cpu_ctx_addr = 0;
     DfmKernel *k = NULL;
     unsigned int in_len = 0, out_len = 0;
     ErlNifSInt64 total_items = 0;
     int num_threads = 1;
+    const uint8_t *aff_bytes = NULL;
+    size_t aff_len = 0;
 
     if (!parse_cpu_ctx_opt(env, argv[0], &cpu_ctx_addr) ||
         !enif_get_resource(env, argv[1], DFM_KERNEL_TYPE, (void **)&k) || !k || !k->fn_ptr ||
         !enif_get_list_length(env, argv[2], &in_len) ||
         !enif_get_list_length(env, argv[3], &out_len) ||
         !enif_get_int64(env, argv[5], &total_items) || total_items < 0 ||
-        !enif_get_int(env, argv[6], &num_threads) || num_threads < 1) {
+        !enif_get_int(env, argv[6], &num_threads) || num_threads < 1 ||
+        !parse_cpu_ids_opt(env, argv[7], &aff_bytes, &aff_len)) {
         return enif_make_badarg(env);
     }
 
@@ -2430,6 +2724,12 @@ static ERL_NIF_TERM nif_cpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     ERL_NIF_TERM *out_terms = (out_len <= DFM_STACK_IO_CAP) ? term_stack : (ERL_NIF_TERM *)malloc(out_len * sizeof(ERL_NIF_TERM));
 
     ERL_NIF_TERM result;
+#if defined(__linux__)
+    DfmSavedAffinity saved_aff;
+    saved_aff.orig_set = NULL;
+    saved_aff.orig_size = 0;
+    saved_aff.active = 0;
+#endif
     if ((in_len > 0 && !in_ptrs) || (out_len > 0 && (!out_ptrs || !out_terms))) {
         result = make_error_binary(env, "out of memory");
         goto out;
@@ -2462,6 +2762,12 @@ static ERL_NIF_TERM nif_cpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         }
         out_ptrs[j] = (uint64_t)(uintptr_t)buf;
     }
+
+#if defined(__linux__)
+    if (!(k->abi_kind == DFM_ABI_RANGE && total_items == 0)) {
+        dfm_enter_cpu_affinity(aff_bytes, aff_len, &saved_aff);
+    }
+#endif
 
     int32_t rc = 0;
     if (k->abi_kind == DFM_ABI_RAW) {
@@ -2507,7 +2813,17 @@ static ERL_NIF_TERM nif_cpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
                     atomic_init(&job.next_pos, 0);
                     atomic_init(&job.err_rc, 0);
 
-                    if (dispatch_range_job(&job, nthreads, online_cpus) != 0) {
+                    if (dispatch_range_job(
+                            &job,
+                            nthreads,
+                            online_cpus,
+                            aff_bytes,
+                            aff_len
+#if defined(__linux__)
+                            ,
+                            &saved_aff
+#endif
+                        ) != 0) {
                         result = make_error_binary(env, "out of memory");
                         goto out;
                     }
@@ -2524,6 +2840,9 @@ static ERL_NIF_TERM nif_cpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     }
 
 out:
+#if defined(__linux__)
+    dfm_leave_cpu_affinity(&saved_aff);
+#endif
     if (dims_ptr && dims_ptr != dims_stack) free(dims_ptr);
     if (in_ptrs != in_stack) free(in_ptrs);
     if (out_ptrs != out_stack) free(out_ptrs);
@@ -3554,12 +3873,12 @@ static ErlNifFunc nif_funcs[] = {
     {"libc_abi", 0, nif_libc_abi, 0},
     {"lock_and_preload_runtime", 2, nif_lock_and_preload_runtime, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"runtime_open", 1, nif_runtime_open, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"cpu_init_runtime", 1, nif_cpu_init_runtime, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"cpu_init_runtime", 2, nif_cpu_init_runtime, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_device_count", 1, nif_gpu_device_count, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_device_info", 2, nif_gpu_device_info, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_init_runtime", 3, nif_gpu_init_runtime, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"load_kernel", 3, nif_load_kernel, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"cpu_invoke", 7, nif_cpu_invoke, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"cpu_invoke", 8, nif_cpu_invoke, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"gpu_load_kernel", 2, nif_gpu_load_kernel, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_from_binary", 2, nif_gpu_from_binary, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_to_binary", 2, nif_gpu_to_binary, ERL_NIF_DIRTY_JOB_IO_BOUND},

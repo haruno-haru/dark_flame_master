@@ -436,7 +436,7 @@ defmodule DarkFlameMaster.GPU do
   def cpu_context(opts \\ []) do
     Coordinator.fetch_or_store({__MODULE__, :singleton_cpu_ctx}, fn ->
       with {:ok, rt} <- runtime_handle(opts),
-           {:ok, ctx_ref} <- NIF.cpu_init_runtime(rt) do
+           {:ok, ctx_ref} <- NIF.cpu_init_runtime(rt, Hardware.cpu_affinity_bin(opts)) do
         {:store, {:ok, ctx_ref}}
       else
         error -> {:skip, error}

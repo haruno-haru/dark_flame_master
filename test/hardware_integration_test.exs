@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.HardwareIntegrationTest do
   use ExUnit.Case, async: true
 
-  alias DarkFlameMaster.{AOT, Hardware, Toolchain}
+  alias DarkFlameMaster.{AOT, Hardware, Kernel, NIF, Toolchain}
   alias Silico.GPU.Types.Device, as: GPUDevice
 
   describe "extract_required_cpu_features/1" do
@@ -168,6 +168,312 @@ defmodule DarkFlameMaster.HardwareIntegrationTest do
       # Live call returns a sane positive count bounded by online schedulers
       live = Hardware.default_cpu_threads()
       assert is_integer(live) and live >= 1 and live <= System.schedulers_online()
+    end
+  end
+
+  describe "heterogeneous CPU scheduling and affinity plan" do
+    test "auto pins marginal asymmetric efficiency tails on Linux while preserving balanced big.LITTLE and dual-CCD" do
+      # 12c asymmetric big.LITTLE (8x big cap 866..1024 + 4x little cap 279 -> little is 12.9% of compute, 27.2% per-core)
+      asym_cpus =
+        for id <- 0..11 do
+          %{id: id, online: true, package_id: 0, die_id: 0, cluster_id: div(id, 4), core_id: id}
+        end
+
+      asym_topo = %{
+        host: %{os: :linux, arch: :aarch64},
+        physical_cores: 12,
+        logical_cpus: 12,
+        cpus: asym_cpus,
+        affinity: %{cpu_ids: Enum.to_list(0..11), cgroup_cpu_quota: nil},
+        perf_levels: [
+          %{rank: 0, role: :super, microarch: "Cortex-A720", capacity: 1024, cpu_ids: [0, 1]},
+          %{
+            rank: 1,
+            role: :performance,
+            microarch: "Cortex-A720",
+            capacity: 984,
+            cpu_ids: [10, 11]
+          },
+          %{
+            rank: 2,
+            role: :performance,
+            microarch: "Cortex-A720",
+            capacity: 905,
+            cpu_ids: [6, 7]
+          },
+          %{
+            rank: 3,
+            role: :performance,
+            microarch: "Cortex-A720",
+            capacity: 866,
+            cpu_ids: [8, 9]
+          },
+          %{
+            rank: 4,
+            role: :efficiency,
+            microarch: "Cortex-A520",
+            capacity: 279,
+            cpu_ids: [2, 3, 4, 5]
+          }
+        ]
+      }
+
+      big8_bin = Hardware.encode_cpu_ids([0, 1, 6, 7, 8, 9, 10, 11])
+
+      assert Hardware.compute_cpu_execution_plan(asym_topo, 12, :auto) == %{
+               threads: 8,
+               cpu_ids_bin: big8_bin
+             }
+
+      assert Hardware.compute_cpu_execution_plan(asym_topo, 12, :performance) == %{
+               threads: 8,
+               cpu_ids_bin: big8_bin
+             }
+
+      assert Hardware.compute_cpu_execution_plan(asym_topo, 12, :all) == %{
+               threads: 12,
+               cpu_ids_bin: nil
+             }
+
+      # Already taskset to big8 -> no redundant affinity mask needed
+      already_big8 = put_in(asym_topo, [:affinity, :cpu_ids], [0, 1, 6, 7, 8, 9, 10, 11])
+
+      assert Hardware.compute_cpu_execution_plan(already_big8, 8, :auto) == %{
+               threads: 8,
+               cpu_ids_bin: nil
+             }
+
+      # Explicitly taskset to little4 -> honor user taskset instead of dropping all CPUs
+      only_little4 = put_in(asym_topo, [:affinity, :cpu_ids], [2, 3, 4, 5])
+
+      assert Hardware.compute_cpu_execution_plan(only_little4, 4, :auto) == %{
+               threads: 4,
+               cpu_ids_bin: nil
+             }
+
+      # 8c balanced big.LITTLE (4x cap 1024 + 4x cap 397 -> little is 27.9% of compute, 38.8% per-core)
+      balanced_cpus =
+        for id <- 0..7 do
+          %{id: id, online: true, package_id: 0, die_id: 0, cluster_id: div(id, 4), core_id: id}
+        end
+
+      balanced_topo = %{
+        host: %{os: :linux, arch: :aarch64},
+        physical_cores: 8,
+        logical_cpus: 8,
+        cpus: balanced_cpus,
+        affinity: %{cpu_ids: Enum.to_list(0..7), cgroup_cpu_quota: nil},
+        perf_levels: [
+          %{
+            rank: 0,
+            role: :performance,
+            microarch: "Cortex-A76",
+            capacity: 1024,
+            cpu_ids: [4, 5, 6, 7]
+          },
+          %{
+            rank: 1,
+            role: :efficiency,
+            microarch: "Cortex-A55",
+            capacity: 397,
+            cpu_ids: [0, 1, 2, 3]
+          }
+        ]
+      }
+
+      big4_bin = Hardware.encode_cpu_ids([4, 5, 6, 7])
+
+      assert Hardware.compute_cpu_execution_plan(balanced_topo, 8, :auto) == %{
+               threads: 8,
+               cpu_ids_bin: nil
+             }
+
+      assert Hardware.compute_cpu_execution_plan(balanced_topo, 8, :performance) == %{
+               threads: 4,
+               cpu_ids_bin: big4_bin
+             }
+
+      # Dual-CCD X3D (identical microarch & L1, near-identical clocks, capacity: nil) keeps all 16 cores
+      ccd_cpus =
+        for c <- 0..15, sib <- [0, 1] do
+          %{
+            id: c + sib * 16,
+            online: true,
+            package_id: 0,
+            die_id: 0,
+            cluster_id: div(c, 8),
+            core_id: c
+          }
+        end
+
+      ccd_topo = %{
+        host: %{os: :linux, arch: :x86_64},
+        physical_cores: 16,
+        logical_cpus: 32,
+        cpus: ccd_cpus,
+        affinity: %{cpu_ids: Enum.to_list(0..31), cgroup_cpu_quota: nil},
+        perf_levels: [
+          %{
+            rank: 0,
+            role: :performance,
+            microarch: nil,
+            capacity: nil,
+            l1d_bytes: 32_768,
+            l1i_bytes: 32_768,
+            max_freq_khz: 5_450_000,
+            cpu_ids: Enum.to_list(0..7) ++ Enum.to_list(16..23)
+          },
+          %{
+            rank: 1,
+            role: :efficiency,
+            microarch: nil,
+            capacity: nil,
+            l1d_bytes: 32_768,
+            l1i_bytes: 32_768,
+            max_freq_khz: 5_250_000,
+            cpu_ids: Enum.to_list(8..15) ++ Enum.to_list(24..31)
+          }
+        ]
+      }
+
+      assert Hardware.compute_cpu_execution_plan(ccd_topo, 32, :auto) == %{
+               threads: 16,
+               cpu_ids_bin: nil
+             }
+
+      assert Hardware.compute_cpu_execution_plan(ccd_topo, 32, :performance) == %{
+               threads: 16,
+               cpu_ids_bin: nil
+             }
+
+      # Intel hybrid P+E (L1 and frequency asymmetry) keeps all in :auto, pins P-cores in :performance
+      intel_cpus =
+        for c <- 0..15 do
+          %{id: c, online: true, package_id: 0, die_id: 0, cluster_id: div(c, 8), core_id: c}
+        end
+
+      intel_topo = %{
+        host: %{os: :linux, arch: :x86_64},
+        physical_cores: 16,
+        logical_cpus: 16,
+        cpus: intel_cpus,
+        affinity: %{cpu_ids: Enum.to_list(0..15), cgroup_cpu_quota: nil},
+        perf_levels: [
+          %{
+            rank: 0,
+            role: :performance,
+            microarch: nil,
+            capacity: 1024,
+            l1d_bytes: 49_152,
+            l1i_bytes: 32_768,
+            max_freq_khz: 5_500_000,
+            cpu_ids: Enum.to_list(0..7)
+          },
+          %{
+            rank: 1,
+            role: :efficiency,
+            microarch: nil,
+            capacity: 1024,
+            l1d_bytes: 32_768,
+            l1i_bytes: 65_536,
+            max_freq_khz: 4_100_000,
+            cpu_ids: Enum.to_list(8..15)
+          }
+        ]
+      }
+
+      assert Hardware.compute_cpu_execution_plan(intel_topo, 16, :auto) == %{
+               threads: 16,
+               cpu_ids_bin: nil
+             }
+
+      assert Hardware.compute_cpu_execution_plan(intel_topo, 16, :performance) == %{
+               threads: 8,
+               cpu_ids_bin: Hardware.encode_cpu_ids(Enum.to_list(0..7))
+             }
+
+      # macOS 2P+4E: :auto uses all 6 (with QoS), :performance caps to 2 without Linux cpu_ids_bin
+      mac_topo = %{
+        host: %{os: :macos, arch: :aarch64},
+        physical_cores: 6,
+        logical_cpus: 6,
+        cpus:
+          for(
+            id <- 0..5,
+            do: %{
+              id: id,
+              online: true,
+              package_id: 0,
+              die_id: 0,
+              cluster_id: div(id, 4),
+              core_id: id
+            }
+          ),
+        affinity: %{cpu_ids: Enum.to_list(0..5), cgroup_cpu_quota: nil},
+        perf_levels: [
+          %{rank: 0, role: :performance, name: "Performance", cpu_ids: [4, 5]},
+          %{rank: 1, role: :efficiency, name: "Efficiency", cpu_ids: [0, 1, 2, 3]}
+        ]
+      }
+
+      assert Hardware.compute_cpu_execution_plan(mac_topo, 6, :auto) == %{
+               threads: 6,
+               cpu_ids_bin: nil
+             }
+
+      assert Hardware.compute_cpu_execution_plan(mac_topo, 6, :performance) == %{
+               threads: 2,
+               cpu_ids_bin: nil
+             }
+
+      assert Hardware.compute_cpu_execution_plan(mac_topo, 6, :all) == %{
+               threads: 6,
+               cpu_ids_bin: nil
+             }
+    end
+
+    test "validates :cpu_scheduling options and rejects malformed cpu_ids_bin in NIF" do
+      assert Hardware.cpu_scheduling_mode(cpu_scheduling: :auto) == :auto
+      assert Hardware.cpu_scheduling_mode(cpu_scheduling: "performance") == :performance
+      assert Hardware.cpu_scheduling_mode(cpu_scheduling: "ALL") == :all
+      assert Hardware.cpu_scheduling_mode(cpu_scheduling: "") == :auto
+      assert Hardware.cpu_scheduling_mode(cpu_scheduling: nil) == :auto
+
+      assert_raise ArgumentError, ~r/invalid :cpu_scheduling/, fn ->
+        Hardware.cpu_scheduling_mode(cpu_scheduling: :bogus)
+      end
+
+      assert Hardware.encode_cpu_ids([]) == nil
+      assert Hardware.encode_cpu_ids([6, 0, 6, 1]) == <<0::little-32, 1::little-32, 6::little-32>>
+
+      src = """
+      from std.ffi import c_int
+
+      @export("dfm_aff_check")
+      def dfm_aff_check(
+          inputs: Pointer[UInt64, MutAnyOrigin],
+          outputs: Pointer[UInt64, MutAnyOrigin],
+      ) abi("C") -> c_int:
+          var a = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(inputs[unsafe_offset=0]))
+          var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(outputs[unsafe_offset=0]))
+          dst[unsafe_offset=0] = a[unsafe_offset=0] + Float32(2.0)
+          return 0
+      """
+
+      {:ok, k} = Kernel.compile(src, symbol: "dfm_aff_check", abi: :raw)
+      in_bin = <<1.5::float-32-native>>
+
+      assert {:ok, [<<3.5::float-32-native>>]} =
+               NIF.cpu_invoke(nil, k.ref, [in_bin], [4], {}, 0, 1, nil)
+
+      assert {:ok, [<<3.5::float-32-native>>]} =
+               NIF.cpu_invoke(nil, k.ref, [in_bin], [4], {}, 0, 1, <<0::little-32>>)
+
+      for bad_aff <- [<<1, 2, 3>>, :bad, <<70_000::little-32>>] do
+        assert_raise ArgumentError, fn ->
+          NIF.cpu_invoke(nil, k.ref, [in_bin], [4], {}, 0, 1, bad_aff)
+        end
+      end
     end
   end
 
