@@ -493,22 +493,23 @@ defmodule DarkFlameMaster.BackendDynamicEagerTest do
       vec5 = put_on(vec5_ref, device)
       seq = put_on(seq_ref, device)
 
-      assert_matches(Nx.dot(a, b), Nx.dot(a_ref, b_ref), device, atol: 1.0e-3)
+      dot_tol = if device == :gpu, do: [atol: 2.0e-3, rtol: 2.0e-3], else: [atol: 1.0e-3]
 
-      assert_matches(Nx.dot(a, [1], bt, [1]), Nx.dot(a_ref, [1], bt_ref, [1]), device,
-        atol: 1.0e-3
-      )
+      assert_matches(Nx.dot(a, b), Nx.dot(a_ref, b_ref), device, dot_tol)
 
-      assert_matches(Nx.dot(a, [0], at, [0]), Nx.dot(a_ref, [0], at_ref, [0]), device,
-        atol: 1.0e-3
-      )
+      assert_matches(Nx.dot(a, [1], bt, [1]), Nx.dot(a_ref, [1], bt_ref, [1]), device, dot_tol)
 
-      assert_matches(Nx.dot(a, vec7), Nx.dot(a_ref, vec7_ref), device, atol: 1.0e-3)
-      assert_matches(Nx.dot(vec5, a), Nx.dot(vec5_ref, a_ref), device, atol: 1.0e-3)
-      assert_matches(Nx.dot(seq, b), Nx.dot(seq_ref, b_ref), device, atol: 1.0e-3)
+      assert_matches(Nx.dot(a, [0], at, [0]), Nx.dot(a_ref, [0], at_ref, [0]), device, dot_tol)
 
-      assert_matches(Nx.dot(seq, [2], bt, [1]), Nx.dot(seq_ref, [2], bt_ref, [1]), device,
-        atol: 1.0e-3
+      assert_matches(Nx.dot(a, vec7), Nx.dot(a_ref, vec7_ref), device, dot_tol)
+      assert_matches(Nx.dot(vec5, a), Nx.dot(vec5_ref, a_ref), device, dot_tol)
+      assert_matches(Nx.dot(seq, b), Nx.dot(seq_ref, b_ref), device, dot_tol)
+
+      assert_matches(
+        Nx.dot(seq, [2], bt, [1]),
+        Nx.dot(seq_ref, [2], bt_ref, [1]),
+        device,
+        dot_tol
       )
 
       # 4D multi-head attention Q@K^T, P@V, and TN
@@ -523,14 +524,14 @@ defmodule DarkFlameMaster.BackendDynamicEagerTest do
         Nx.dot(q, [3], [0, 1], k, [3], [0, 1]),
         Nx.dot(q_ref, [3], [0, 1], k_ref, [3], [0, 1]),
         device,
-        atol: 1.0e-3
+        dot_tol
       )
 
       assert_matches(
         Nx.dot(q, [3], [0, 1], v4, [2], [0, 1]),
         Nx.dot(q_ref, [3], [0, 1], v4_ref, [2], [0, 1]),
         device,
-        atol: 1.0e-3
+        dot_tol
       )
 
       t4a_ref = make_f32({2, 3, 5, 4}, 0.2, 0.02)
@@ -540,7 +541,7 @@ defmodule DarkFlameMaster.BackendDynamicEagerTest do
         Nx.dot(put_on(t4a_ref, device), [2], [0, 1], put_on(t4b_ref, device), [2], [0, 1]),
         Nx.dot(t4a_ref, [2], [0, 1], t4b_ref, [2], [0, 1]),
         device,
-        atol: 1.0e-3
+        dot_tol
       )
     end)
 

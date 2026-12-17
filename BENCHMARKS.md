@@ -124,10 +124,42 @@ Measured on Linux `x86_64` (`Mojo 1.2.0` / `MAX 26.7.0`, NVIDIA Driver `580.82.0
 | W8A16 Decode (1x4096x4096 f16) | 0.097 ms (183.8 GB/s) | 0.038 ms (469.1 GB/s) |
 | W8A16 Prefill (64x4096x4096 f16) | 1.121 ms (1.92 TFLOPS) | 0.309 ms (6.95 TFLOPS) |
 
+## NVIDIA A100-SXM4-80GB (`sm_80`): `DarkFlameMaster` vs `EXLA 1.1.0` (`benchmarks/vs_exla.exs`)
+
+Measured head-to-head on an **NVIDIA A100-SXM4-80GB** (`sm_80`, 80 GB HBM2e, Linux `x86_64`, Driver `580.82.07`, `Mojo 1.2.0` / `MAX 26.7.0`, `EXLA 1.1.0` / `XLA 0.11.0`, `Elixir 1.20.1` / `OTP 28`). Both backends execute on identical device-resident random inputs with pipelined steady-state GPU latency and end-of-batch stream synchronization (EXLA uses a 1-element scalar read to avoid PJRT full-tensor D2H transfer; `strict IEEE` rows compare `allow_tf32: false` against EXLA `precision: :highest`). Every output tensor is compared element-by-element against `EXLA`:
+
+| Workload | EXLA GPU | DFM GPU | DFM / EXLA | DFM Metric | Mean Err | Max Err |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fused GELU (4M f32) | 0.217 ms | 0.037 ms | 5.80x | 897.2 GB/s | 1.2e-6 | 5.6e-6 |
+| Fused GELU (64M f32, 512 MB) | 0.655 ms | 0.405 ms | 1.62x | 1,326.3 GB/s | 1.2e-6 | 5.6e-6 |
+| Fused 8-op Chain (4M f32) | 0.274 ms | 0.049 ms | 5.61x | 1,031.4 GB/s | 3.2e-7 | 1.7e-5 |
+| Softmax (512x1024 f32) | 0.249 ms | 0.024 ms | 10.40x | 174.8 GB/s | 7.1e-11 | 7.5e-9 |
+| RMSNorm (512x1024 f32) | 0.220 ms | 0.022 ms | 9.98x | 190.4 GB/s | 1.1e-8 | 9.5e-7 |
+| MatMul 2048x2048 (f32 TF32) | 0.534 ms | 0.305 ms | 1.75x | 56.27 TFLOPS | 7.8e-5 | 5.0e-4 |
+| MatMul 2048x2048 (f32 strict IEEE) | 1.595 ms | 1.246 ms | 1.28x | 13.79 TFLOPS | 0.0e+0 | 0.0e+0 |
+| MatMul 2048x2048 (f16) | 0.422 ms | 0.136 ms | 3.11x | 126.51 TFLOPS | 0.0e+0 | 0.0e+0 |
+| MatMul 2048x2048 (bf16) | 0.428 ms | 0.125 ms | 3.43x | 137.66 TFLOPS | 1.1e-4 | 3.9e-3 |
+| MatMul 2048x2048 (f8_e4m3fn NN) | 0.519 ms | 0.224 ms | 2.31x | 76.58 TFLOPS | 0.0e+0 | 0.0e+0 |
+| MatMul 2048x2048 (f8_e4m3fn NT) | 0.514 ms | 0.223 ms | 2.31x | 77.06 TFLOPS | 0.0e+0 | 0.0e+0 |
+| MatMul 4096x4096 (f32 TF32) | 1.373 ms | 1.470 ms | 0.93x | 93.49 TFLOPS | 1.1e-4 | 7.7e-4 |
+| MatMul 4096x4096 (f32 strict IEEE) | 7.815 ms | 7.379 ms | 1.06x | 18.63 TFLOPS | 0.0e+0 | 0.0e+0 |
+| MatMul 4096x4096 (f16) | 0.910 ms | 0.601 ms | 1.52x | 228.76 TFLOPS | 0.0e+0 | 0.0e+0 |
+| MatMul 4096x4096 (bf16) | 0.888 ms | 0.561 ms | 1.58x | 244.99 TFLOPS | 0.0e+0 | 0.0e+0 |
+| MatMul 4096x4096 (f8_e4m3fn NN) | 1.259 ms | 0.945 ms | 1.33x | 145.49 TFLOPS | 0.0e+0 | 0.0e+0 |
+| MatMul 4096x4096 (f8_e4m3fn NT) | 1.091 ms | 0.789 ms | 1.38x | 174.24 TFLOPS | 1.6e-5 | 6.3e-2 |
+| Conv2D 1x64x56x56 3x3 (f32, cuDNN-free) | 0.297 ms | 0.088 ms | 3.37x | 2.62 TFLOPS | 0.0e+0 | 0.0e+0 |
+| Conv2D 1x64x56x56 3x3 (f16, cuDNN-free) | 0.275 ms | 0.089 ms | 3.07x | 2.58 TFLOPS | 3.8e-7 | 2.0e-3 |
+| Causal SDPA (32h x 1024 x 128 f16) | 0.662 ms | 0.280 ms | 2.36x | 30.69 TFLOPS | 3.7e-6 | 2.4e-4 |
+| Split-K FlashDecode (32h x 1 x 2048 x 128 f16) | 0.297 ms | 0.077 ms | 3.86x | 436.3 GB/s | 1.5e-6 | 1.5e-5 |
+| MLP + Softmax (256x1024 f32) | 0.324 ms | 0.155 ms | 2.09x | - | 5.4e-6 | 6.5e-4 |
+
+Standalone A100 quantized GEMM timings (device-resident, strict per-iteration sync): W4A16 Decode `1x4096x4096` `0.074 ms` (`127.5 GB/s`), W4A16 Prefill `64x4096x4096` `0.509 ms` (`4.22 TFLOPS`), W8A16 Decode `1x4096x4096` `0.066 ms` (`270.1 GB/s`), W8A16 Prefill `64x4096x4096` `0.589 ms` (`3.65 TFLOPS`).
+
 ## Reproducing
 
 ```sh
 elixir benchmarks/vs_emlx.exs
+elixir benchmarks/vs_exla.exs
 elixir benchmarks/production_vs_emlx.exs
 elixir benchmarks/dynamic_vs_static_vs_emlx.exs
 ```

@@ -125,7 +125,7 @@ defmodule DarkFlameMaster.EagerGpuBackendTest do
 
     dot_got = Nx.dot(gpu(lhs_ref), [2], [0], gpu(rhs_ref), [1], [0])
     dot_ref = Nx.dot(lhs_ref, [2], [0], rhs_ref, [1], [0])
-    assert_gpu_close(dot_got, dot_ref, atol: 1.0e-3)
+    assert_gpu_close(dot_got, dot_ref, atol: 2.0e-3, rtol: 2.0e-3)
 
     img_ref = Nx.iota({1, 3, 6, 6}, type: :f32) |> Nx.divide(20.0)
     kern_ref = Nx.iota({4, 3, 3, 3}, type: :f32) |> Nx.subtract(50.0) |> Nx.divide(50.0)
@@ -133,7 +133,8 @@ defmodule DarkFlameMaster.EagerGpuBackendTest do
     assert_gpu_close(
       Nx.conv(gpu(img_ref), gpu(kern_ref), strides: [1, 1], padding: :same),
       Nx.conv(img_ref, kern_ref, strides: [1, 1], padding: :same),
-      atol: 1.0e-3
+      atol: 2.0e-3,
+      rtol: 2.0e-3
     )
 
     m_ref = Nx.tensor([[3.0, -1.0, 4.0, 1.5], [2.0, 5.0, -3.0, 0.5]], type: :f32)

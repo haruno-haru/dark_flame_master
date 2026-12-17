@@ -30,7 +30,7 @@ Measured end-to-end from Elixir `Nx.defn` on an **NVIDIA RTX PRO 6000 Blackwell 
 | W4A16 / W8A16 Decode (1x4096x4096 `f16`) | 0.036 ms / 0.038 ms | 262.1 / 469.1 GB/s |
 | Conv2D 1x64x56x56 3x3 (`f32`, cuDNN-free `im2col`) | 0.060 ms | 3.85 TFLOPS |
 
-See [BENCHMARKS.md](BENCHMARKS.md) for the full NVIDIA L4 (`sm_89`), RTX PRO 6000 Blackwell (`sm_120a`), Apple Silicon Metal vs `EMLX`, and Linux CPU (`x86_64` AVX-512 / `aarch64`) tables.
+See [BENCHMARKS.md](BENCHMARKS.md) for the full NVIDIA A100 (`sm_80`, vs `EXLA`), L4 (`sm_89`), RTX PRO 6000 Blackwell (`sm_120a`), Apple Silicon Metal vs `EMLX`, and Linux CPU (`x86_64` AVX-512 / `aarch64`) tables.
 
 ## Usage
 
@@ -245,8 +245,8 @@ To point at another installation instead of auto-discovery (`PATH`, `~/.local/bi
 
 ## Platform Support & Known Limitations
 
-- **Tested**: macOS (`aarch64` CPU and Metal GPU), Linux (`x86_64` and `aarch64` CPU across 4 KiB and 16 KiB page kernels), NVIDIA CUDA GPUs (Ada Lovelace `sm_89` and Blackwell `sm_120a`, including cuBLASLt FP8 Tensor Cores, strict IEEE `f32`, `f64`/`c128`, FlashAttention, Split-K FlashDecoding, W4A16/W8A16 quantization, and cuDNN-free `im2col` + `matmul` Conv2D), and AMD ROCm/HIP GPU (RDNA 2 APU with ROCm 7.1 and `HSA_OVERRIDE_GFX_VERSION=10.3.0`).
-- **Experimental**: NVIDIA Ampere/Hopper/Blackwell DC (`sm_80`/`sm_90`/`sm_100`), AMD CDNA/RDNA 3+ GPUs, and multi-GPU (`device_id >= 1`) are cross-compiled and pending physical hardware validation.
+- **Tested**: macOS (`aarch64` CPU and Metal GPU), Linux (`x86_64` and `aarch64` CPU across 4 KiB and 16 KiB page kernels), NVIDIA CUDA GPUs (Ampere `sm_80`, Ada Lovelace `sm_89`, and Blackwell `sm_120a`, including cuBLASLt FP8 Tensor Cores on `sm_89`/`sm_120a`, automatic `f16` Tensor Core upcast for FP8 on `sm_80`, strict IEEE `f32`, `f64`/`c128`, FlashAttention, Split-K FlashDecoding, W4A16/W8A16 quantization, and cuDNN-free `im2col` + `matmul` Conv2D), and AMD ROCm/HIP GPU (RDNA 2 APU with ROCm 7.1 and `HSA_OVERRIDE_GFX_VERSION=10.3.0`).
+- **Experimental**: NVIDIA Hopper/Blackwell DC (`sm_90`/`sm_100`), AMD CDNA/RDNA 3+ GPUs, and multi-GPU (`device_id >= 1`) are cross-compiled and pending physical hardware validation.
 - **Unsupported**: `Nx.from_pointer/5`, `Nx.to_pointer/2`, `Nx.runtime_call/3`, `Nx.Defn.Kernel.print_value/2`, sub-byte integer dtypes (`:u2`, `:u4`, `:s2`, `:s4`), and `f64`/`c128` on Metal GPUs (supported on CPU and CUDA GPUs).
 
 ## Running Tests & Benchmarks
@@ -256,4 +256,4 @@ mix test
 mix run benchmarks/bench.exs
 ```
 
-See [BENCHMARKS.md](BENCHMARKS.md) for full Apple Silicon vs `EMLX`, NVIDIA CUDA, and Linux CPU benchmark results.
+See [BENCHMARKS.md](BENCHMARKS.md) for full Apple Silicon vs `EMLX`, NVIDIA CUDA vs `EXLA`, and Linux CPU benchmark results.
