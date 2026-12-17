@@ -293,6 +293,13 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   @doc false
+  @spec execute_plan_with_dims(map(), tuple(), tuple()) :: Nx.Container.t()
+  def execute_plan_with_dims(plan, param_tensors, dims_tuple)
+      when is_tuple(param_tensors) and is_tuple(dims_tuple) do
+    run_plan_with_params(plan, param_tensors, dims_tuple)
+  end
+
+  @doc false
   @spec execute_lazy_params(map(), [(-> Nx.Tensor.t())]) :: Nx.Container.t()
   def execute_lazy_params(plan, lazy_params) when is_list(lazy_params) do
     param_tensors =

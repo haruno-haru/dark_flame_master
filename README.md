@@ -245,7 +245,7 @@ To point at another installation instead of auto-discovery (`PATH`, `~/.local/bi
 
 ## Platform Support & Known Limitations
 
-- **Tested**: macOS (`aarch64` CPU and Metal GPU), Linux (`x86_64` and `aarch64` CPU across 4 KiB and 16 KiB page kernels), NVIDIA CUDA GPUs (Ampere `sm_80`, Ada Lovelace `sm_89`, and Blackwell `sm_120a`, including cuBLASLt FP8 Tensor Cores on `sm_89`/`sm_120a`, automatic `f16` Tensor Core upcast for FP8 on `sm_80`, strict IEEE `f32`, `f64`/`c128`, FlashAttention, Split-K FlashDecoding, W4A16/W8A16 quantization, and cuDNN-free `im2col` + `matmul` Conv2D), and AMD ROCm/HIP GPU (RDNA 2 APU with ROCm 7.1 and `HSA_OVERRIDE_GFX_VERSION=10.3.0`).
+- **Tested**: `Mojo 1.2.0` / `MAX 26.7.0` (requires `Mojo >= 1.2.0`; Linux requires `glibc >= 2.31`), macOS (`aarch64` CPU and Metal GPU), Linux (`x86_64` and `aarch64` CPU across 4 KiB and 16 KiB page kernels), NVIDIA CUDA GPUs (Ampere `sm_80`, Ada Lovelace `sm_89`, and Blackwell `sm_120a`, including cuBLASLt FP8 Tensor Cores on `sm_89`/`sm_120a`, automatic `f16` Tensor Core upcast for FP8 on `sm_80`, strict IEEE `f32`, `f64`/`c128`, FlashAttention, Split-K FlashDecoding, W4A16/W8A16 quantization, and cuDNN-free `im2col` + `matmul` Conv2D), and AMD ROCm/HIP GPU (RDNA 2 APU with ROCm 7.1 and `HSA_OVERRIDE_GFX_VERSION=10.3.0`).
 - **Experimental**: NVIDIA Hopper/Blackwell DC (`sm_90`/`sm_100`), AMD CDNA/RDNA 3+ GPUs, and multi-GPU (`device_id >= 1`) are cross-compiled and pending physical hardware validation.
 - **Unsupported**: `Nx.from_pointer/5`, `Nx.to_pointer/2`, `Nx.runtime_call/3`, `Nx.Defn.Kernel.print_value/2`, sub-byte integer dtypes (`:u2`, `:u4`, `:s2`, `:s4`), and `f64`/`c128` on Metal GPUs (supported on CPU and CUDA GPUs).
 

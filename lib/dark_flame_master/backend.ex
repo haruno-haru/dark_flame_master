@@ -244,10 +244,23 @@ defmodule DarkFlameMaster.Backend do
 
   @impl true
   def constant(%T{} = out, scalar, backend_options) do
-    {device, _device_id} = target_from_opts(backend_options)
+    {device, _device_id} = target = target_from_opts(backend_options)
     Types.validate_target_type!(out.type, device)
-    bin_tensor = Nx.BinaryBackend.constant(out, scalar, [])
-    from_binary(out, Nx.to_binary(bin_tensor), backend_options)
+    size = Types.shape_size(out.shape)
+    bytes = size * Types.byte_width(out.type)
+
+    cond do
+      size == 0 ->
+        from_binary(out, <<>>, backend_options)
+
+      device == :cpu or bytes <= @host_init_max_bytes ->
+        bin_tensor = Nx.BinaryBackend.constant(out, scalar, [])
+        from_binary(out, Nx.to_binary(bin_tensor), backend_options)
+
+      true ->
+        scalar_t = Nx.BinaryBackend.constant(%T{type: out.type, shape: {}, names: []}, scalar, [])
+        run_eager_fill_1d(out, scalar_t, size, target)
+    end
   end
 
   @impl true
@@ -504,6 +517,10 @@ defmodule DarkFlameMaster.Backend do
       tensor.type == out.type and
           Ops.contiguous_identity_broadcast?(tensor.shape, out.shape, axes) ->
         copy_or_alias_same_type(out, tensor, size, target)
+
+      tensor.type == out.type and in_size == 1 and device == :gpu and
+          size * Types.byte_width(out.type) > @host_init_max_bytes ->
+        run_eager_fill_1d(out, scalar_tensor_view(tensor), size, target)
 
       tensor.type == out.type and in_size > 0 and
         trailing_repeat_broadcast?(tensor.shape, out.shape, axes) and
@@ -1518,6 +1535,12 @@ defmodule DarkFlameMaster.Backend do
 
   ## Unified Canonical Dynamic Eager Plan Cache (Pure Data in ETS, Single Spec Source of Truth)
 
+  defp run_eager_fill_1d(%T{} = out, %T{} = scalar_t, size, target) do
+    plan = fetch_or_compile_eager_plan({:fill_1d, out.type}, target)
+    res = Dynamic.execute_plan_with_dims(plan, {scalar_t}, {size})
+    %{out | data: res.data}
+  end
+
   defp run_eager_plan(spec, args, target) do
     plan = fetch_or_compile_eager_plan(spec, target)
     Dynamic.execute_plan(plan, args)
@@ -1531,6 +1554,19 @@ defmodule DarkFlameMaster.Backend do
       compile_opts = compile_opts_for_target(device, device_id)
       {:store, Dynamic.compile_plan(fun, tmpls, compile_opts)}
     end)
+  end
+
+  defp eager_spec_definition({:fill_1d, type}) do
+    fun = fn s, dummy ->
+      Nx.Defn.Expr.broadcast(
+        %T{type: type, shape: dummy.shape, names: [nil]},
+        s,
+        dummy.shape,
+        []
+      )
+    end
+
+    {fun, [Nx.template({}, type), DarkFlameMaster.dyn({:n}, {:u, 8})]}
   end
 
   defp eager_spec_definition({:unary, op, in_type, out_type}) do

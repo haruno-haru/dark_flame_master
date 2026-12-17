@@ -1,10 +1,12 @@
 defmodule DarkFlameMaster.MixProject do
   use Mix.Project
 
+  @version "0.1.0"
+
   def project do
     [
       app: :dark_flame_master,
-      version: "0.1.0",
+      version: @version,
       elixir: "~> 1.17",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
@@ -17,7 +19,7 @@ defmodule DarkFlameMaster.MixProject do
       make_clean: ["clean"],
       make_precompiler: {:nif, CCPrecompiler},
       make_precompiler_url:
-        "https://github.com/haruno-haru/dark_flame_master/releases/download/v0.1.0/@{artefact_filename}",
+        "https://github.com/haruno-haru/dark_flame_master/releases/download/v#{@version}/@{artefact_filename}",
       make_precompiler_filename: "dfm_nif",
       make_precompiler_priv_paths: ["dfm_nif.*"],
       make_precompiler_nif_versions: [versions: ["2.16"]],
@@ -80,7 +82,7 @@ defmodule DarkFlameMaster.MixProject do
   defp docs do
     [
       main: "readme",
-      source_ref: "v0.1.0",
+      source_ref: "v#{@version}",
       source_url: "https://github.com/haruno-haru/dark_flame_master",
       extras: [
         "README.md": [title: "Overview"],
