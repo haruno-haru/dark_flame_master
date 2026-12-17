@@ -432,10 +432,73 @@ defmodule DarkFlameMaster.GPU do
   end
 
   @doc false
+  @spec cpu_runtime_handle(keyword()) :: {:ok, reference()} | {:error, String.t()}
+  def cpu_runtime_handle(opts \\ []) do
+    Coordinator.fetch_or_store({__MODULE__, :cpu_runtime_handle}, fn ->
+      case Coordinator.runtime_get({__MODULE__, :runtime_handle}) do
+        {:ok, {:ok, rt_ref}} ->
+          {:store, {:ok, rt_ref}}
+
+        _ ->
+          rt_opts = cpu_runtime_compile_opts(opts)
+          rt_src = runtime_source(opts)
+
+          case maybe_load_precompiled_cpu_runtime(rt_src, rt_opts, opts) do
+            {:ok, rt_ref} ->
+              {:store, {:ok, rt_ref}}
+
+            {:error, reason} ->
+              {:skip, {:error, reason}}
+
+            :miss ->
+              with {:ok, build} <- Toolchain.compile_shared_lib(rt_src, rt_opts),
+                   {:ok, rt_ref, _loaded} <-
+                     Toolchain.load_with_private_fallback(
+                       build,
+                       rt_src,
+                       rt_opts,
+                       &NIF.runtime_open/1
+                     ) do
+                {:store, {:ok, rt_ref}}
+              else
+                error -> {:skip, error}
+              end
+          end
+      end
+    end)
+  end
+
+  defp maybe_load_precompiled_cpu_runtime(rt_src, rt_opts, opts) do
+    if Toolchain.precompiled_dir(opts) == nil do
+      :miss
+    else
+      case Toolchain.lookup_precompiled(:cpu, rt_src, rt_opts) do
+        {:ok, build} ->
+          case Toolchain.load_with_private_fallback(build, rt_src, rt_opts, &NIF.runtime_open/1) do
+            {:ok, rt_ref, _loaded} -> {:ok, rt_ref}
+            error -> error
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+
+        :miss ->
+          gpu_rt_opts = runtime_compile_opts(opts)
+
+          case Toolchain.lookup_precompiled(:gpu, rt_src, gpu_rt_opts) do
+            {:ok, _gpu_build} -> runtime_handle(opts)
+            {:error, reason} -> {:error, reason}
+            :miss -> :miss
+          end
+      end
+    end
+  end
+
+  @doc false
   @spec cpu_context(keyword()) :: {:ok, reference()} | {:error, String.t()}
   def cpu_context(opts \\ []) do
     Coordinator.fetch_or_store({__MODULE__, :singleton_cpu_ctx}, fn ->
-      with {:ok, rt} <- runtime_handle(opts),
+      with {:ok, rt} <- cpu_runtime_handle(opts),
            {:ok, ctx_ref} <- NIF.cpu_init_runtime(rt, Hardware.cpu_affinity_bin(opts)) do
         {:store, {:ok, ctx_ref}}
       else
@@ -665,6 +728,20 @@ defmodule DarkFlameMaster.GPU do
     compile_runtime_lib(opts)
   end
 
+  @doc false
+  @spec precompile_cpu_runtime(keyword()) ::
+          {:ok,
+           %{
+             path: String.t(),
+             cached: boolean(),
+             hash: String.t(),
+             source_path: String.t() | nil
+           }}
+          | {:error, String.t()}
+  def precompile_cpu_runtime(opts \\ []) do
+    Toolchain.compile_shared_lib(runtime_source(opts), cpu_runtime_compile_opts(opts))
+  end
+
   ## Private Helpers
 
   defp resolve_memory_mode(opts) do
@@ -731,6 +808,13 @@ defmodule DarkFlameMaster.GPU do
     |> Keyword.delete(:source_origins)
     |> Keyword.delete(:device_id)
     |> Keyword.put(:device, :gpu)
+  end
+
+  defp cpu_runtime_compile_opts(opts) do
+    opts
+    |> Keyword.delete(:source_origins)
+    |> Keyword.delete(:device_id)
+    |> Keyword.put(:device, :cpu)
   end
 
   defp compile_runtime_lib(opts) do

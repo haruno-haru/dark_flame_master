@@ -479,6 +479,10 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   defp decode_manifest(bin) do
+    # Ensure CPU feature atoms defined in Hardware are loaded into the BEAM atom
+    # table before decoding manifest.etf with [:safe] on a cold release boot.
+    _ = Code.ensure_loaded(Hardware)
+
     try do
       case :erlang.binary_to_term(bin, [:safe]) do
         %{version: v, entries: entries} = manifest when is_integer(v) and is_map(entries) ->
@@ -618,7 +622,8 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  defp lookup_precompiled(device, source, opts) do
+  @doc false
+  def lookup_precompiled(device, source, opts) do
     case precompiled_dir(opts) do
       nil ->
         :miss
@@ -814,7 +819,7 @@ defmodule DarkFlameMaster.Toolchain do
       true
     else
       with {:ok, mojo} <- find_mojo(opts),
-           {:ok, host_eff} <- effective_target(mojo, []) do
+           {:ok, host_eff} <- effective_target(mojo, [], device) do
         effective_target_for_hash(device, built_eff) ==
           effective_target_for_hash(device, host_eff)
       else
@@ -1244,11 +1249,20 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  @spec effective_target(String.t(), [String.t()]) :: {:ok, String.t()} | {:error, String.t()}
-  def effective_target(mojo, target_flags) when is_binary(mojo) and is_list(target_flags) do
-    Coordinator.fetch_or_store({__MODULE__, :effective_target, mojo, target_flags}, fn ->
+  @spec effective_target(String.t(), [String.t()], :cpu | :gpu) ::
+          {:ok, String.t()} | {:error, String.t()}
+  def effective_target(mojo, target_flags, device \\ :cpu)
+      when is_binary(mojo) and is_list(target_flags) and device in [:cpu, :gpu] do
+    Coordinator.fetch_or_store({__MODULE__, :effective_target, device, mojo, target_flags}, fn ->
       args = ["build"] ++ target_flags ++ ["--print-effective-target"]
-      {out, status} = System.cmd(mojo, args, stderr_to_stdout: true)
+
+      env =
+        if device == :gpu or
+             Enum.any?(target_flags, &String.starts_with?(&1, "--target-accelerator")),
+           do: build_env(:gpu),
+           else: build_env(:cpu)
+
+      {out, status} = System.cmd(mojo, args, stderr_to_stdout: true, env: env)
 
       if status == 0 do
         canonical =
@@ -1346,7 +1360,7 @@ defmodule DarkFlameMaster.Toolchain do
       t_feats = target_features(opts)
       target_flags = build_target_flags(t_cpu, t_feats, accel)
 
-      with {:ok, eff_target} <- effective_target(mojo, target_flags) do
+      with {:ok, eff_target} <- effective_target(mojo, target_flags, device) do
         hash = compute_artifact_hash(env_key, device, eff_target, target_flags, source)
 
         fallback_compile_private(
@@ -1400,7 +1414,7 @@ defmodule DarkFlameMaster.Toolchain do
       t_feats = target_features(opts)
       target_flags = build_target_flags(t_cpu, t_feats, accel)
 
-      with {:ok, eff_target} <- effective_target(mojo, target_flags) do
+      with {:ok, eff_target} <- effective_target(mojo, target_flags, device) do
         {:ok, semver} = parse_semver(version)
         {root_dir, root_kind} = resolve_cache_root(opts)
 
@@ -2283,6 +2297,13 @@ defmodule DarkFlameMaster.Toolchain do
               dir -> [{"DEVELOPER_DIR", dir}]
             end
           end
+
+        {{:unix, :linux}, :cpu} ->
+          [
+            {"ROCR_VISIBLE_DEVICES", ""},
+            {"HIP_VISIBLE_DEVICES", ""},
+            {"CUDA_VISIBLE_DEVICES", ""}
+          ]
 
         _ ->
           []

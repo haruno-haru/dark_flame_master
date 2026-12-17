@@ -647,8 +647,11 @@ defmodule DarkFlameMaster.Hardware do
   On macOS Metal, returns `:auto` (C NIF probes unified memory directly).
   On Linux, performs a zero-wake `Silico.GPU` probe and returns `:auto_unified`
   only when `probe.complete` is true and the target Mojo GPU API unambiguously
-  maps to unified-memory compute hardware (such as an AMD APU or NVIDIA
-  Grace/Jetson); otherwise returns `:auto`.
+  maps to a zero-copy-eligible unified-memory compute accelerator (currently
+  Linux CUDA unified SoCs such as Grace/Jetson). AMD ROCm/HIP APUs keep `:auto`
+  (`hipMalloc` already allocates from unified KFD GTT memory without the
+  `hipHostRegister` MMU-notifier overhead and concurrent ROCclr hazards); users
+  may still opt in via `gpu_memory_mode: :unified`.
   """
   @spec resolve_auto_gpu_memory_mode(reference(), non_neg_integer()) :: :auto | :auto_unified
   def resolve_auto_gpu_memory_mode(rt, device_id)
@@ -657,12 +660,13 @@ defmodule DarkFlameMaster.Hardware do
       {:unix, :linux} ->
         case gpu_probe_snapshot() do
           {:ok, %{probe: %{complete: true}, devices: devices}} when is_list(devices) ->
-            if has_unified_linux_compute_gpu?(devices) do
+            if has_auto_unified_linux_compute_gpu?(devices) do
               case resolve_device_api(rt, device_id) do
                 {:ok, api} ->
-                  if linux_gpu_unambiguously_unified?(devices, api),
-                    do: :auto_unified,
-                    else: :auto
+                  if auto_unified_eligible_api?(api) and
+                       linux_gpu_unambiguously_unified?(devices, api),
+                     do: :auto_unified,
+                     else: :auto
 
                 :error ->
                   :auto
@@ -682,25 +686,43 @@ defmodule DarkFlameMaster.Hardware do
 
   @doc """
   Returns `true` when Linux `Silico.GPU` telemetry (with `probe.complete == true`)
-  unambiguously identifies the given Mojo `device_api` (`"hip"` / `"cuda"`) as
-  unified memory.
+  unambiguously identifies the given Mojo `device_api` as using zero-copy
+  host-wrapped unified memory under `gpu_memory_mode: :auto`.
   """
   @spec linux_device_unified?(String.t(), String.t()) :: boolean()
   def linux_device_unified?(device_api, _device_name \\ "")
       when is_binary(device_api) do
     case :os.type() do
       {:unix, :linux} ->
-        case gpu_probe_snapshot() do
-          {:ok, %{probe: %{complete: true}, devices: devices}} when is_list(devices) ->
-            linux_gpu_unambiguously_unified?(devices, device_api)
+        if auto_unified_eligible_api?(device_api) do
+          case gpu_probe_snapshot() do
+            {:ok, %{probe: %{complete: true}, devices: devices}} when is_list(devices) ->
+              linux_gpu_unambiguously_unified?(devices, device_api)
 
-          _ ->
-            false
+            _ ->
+              false
+          end
+        else
+          false
         end
 
       _ ->
         false
     end
+  end
+
+  @doc false
+  @spec auto_unified_eligible_api?(String.t()) :: boolean()
+  def auto_unified_eligible_api?(device_api) when is_binary(device_api) do
+    String.downcase(String.trim(device_api)) == "cuda"
+  end
+
+  defp has_auto_unified_linux_compute_gpu?(devices) when is_list(devices) do
+    Enum.any?(devices, fn dev ->
+      normalize_gpu_vendor(Map.get(dev, :vendor)) == :nvidia and
+        ready_compute_gpu?(dev) and
+        Map.get(dev, :memory_model) == :unified
+    end)
   end
 
   @doc false

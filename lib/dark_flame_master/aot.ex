@@ -163,18 +163,23 @@ defmodule DarkFlameMaster.AOT do
 
   defp do_precompile_all(specs, aot_ctx) do
     result =
-      Enum.reduce_while(specs, {:ok, [], false}, fn spec, {:ok, acc, needs_rt?} ->
+      Enum.reduce_while(specs, {:ok, [], false, false}, fn spec,
+                                                           {:ok, acc, needs_cpu_rt?,
+                                                            needs_gpu_rt?} ->
         case compile_spec(spec, aot_ctx) do
           {:ok, artifact, spec_needs_rt?} ->
-            {:cont, {:ok, [artifact | acc], needs_rt? or spec_needs_rt?}}
+            gpu_rt? = needs_gpu_rt? or (spec_needs_rt? and artifact.device == :gpu)
+            cpu_rt? = needs_cpu_rt? or (spec_needs_rt? and artifact.device == :cpu)
+            {:cont, {:ok, [artifact | acc], cpu_rt?, gpu_rt?}}
 
           {:error, reason} ->
             {:halt, {:error, reason}}
         end
       end)
 
-    with {:ok, artifacts_rev, needs_rt?} <- result,
-         {:ok, artifacts_rev} <- maybe_precompile_runtime(needs_rt?, artifacts_rev, aot_ctx) do
+    with {:ok, artifacts_rev, needs_cpu_rt?, needs_gpu_rt?} <- result,
+         {:ok, artifacts_rev} <-
+           maybe_precompile_runtime(needs_cpu_rt?, needs_gpu_rt?, artifacts_rev, aot_ctx) do
       artifacts = Enum.reverse(artifacts_rev)
       compiled_count = Enum.count(artifacts, &(not &1.cached))
       cached_count = Enum.count(artifacts, & &1.cached)
@@ -189,14 +194,29 @@ defmodule DarkFlameMaster.AOT do
     end
   end
 
-  defp maybe_precompile_runtime(false, artifacts_rev, _aot_ctx), do: {:ok, artifacts_rev}
+  defp maybe_precompile_runtime(false, false, artifacts_rev, _aot_ctx), do: {:ok, artifacts_rev}
 
-  defp maybe_precompile_runtime(true, artifacts_rev, aot_ctx) do
+  defp maybe_precompile_runtime(_needs_cpu_rt?, true, artifacts_rev, aot_ctx) do
     with {:ok, rt_build} <- GPU.precompile_runtime(aot_build: aot_ctx) do
       entry = %{
         kind: :runtime,
         label: "DarkFlameMaster.GPU runtime",
         device: :gpu,
+        path: rt_build.path,
+        cached: rt_build.cached,
+        hash: rt_build.hash
+      }
+
+      {:ok, [entry | artifacts_rev]}
+    end
+  end
+
+  defp maybe_precompile_runtime(true, false, artifacts_rev, aot_ctx) do
+    with {:ok, rt_build} <- GPU.precompile_cpu_runtime(aot_build: aot_ctx) do
+      entry = %{
+        kind: :runtime,
+        label: "DarkFlameMaster.GPU CPU runtime",
+        device: :cpu,
         path: rt_build.path,
         cached: rt_build.cached,
         hash: rt_build.hash

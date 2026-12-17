@@ -579,6 +579,36 @@ defmodule DarkFlameMaster.HardwareIntegrationTest do
       # Same-vendor AMD APU + ready AMD dGPU: conservatively stay discrete
       hybrid_same = [amd_apu, amd_dgpu]
       assert Hardware.linux_gpu_unambiguously_unified?(hybrid_same, "hip") == false
+
+      # Only CUDA Linux unified-memory platforms opt into :auto_unified host-register;
+      # AMD HIP APUs already share system RAM natively via KFD GTT under :discrete.
+      assert Hardware.auto_unified_eligible_api?("cuda") == true
+      assert Hardware.auto_unified_eligible_api?("CUDA") == true
+      assert Hardware.auto_unified_eligible_api?("hip") == false
+      assert Hardware.auto_unified_eligible_api?("HIP") == false
+      assert Hardware.auto_unified_eligible_api?("metal") == false
+      assert Hardware.auto_unified_eligible_api?("") == false
+      assert Hardware.linux_device_unified?("hip") == false
+    end
+
+    test "masks GPU discovery environment variables for CPU compilation on Linux" do
+      cpu_env = Toolchain.build_env(:cpu)
+      assert is_list(cpu_env)
+
+      case :os.type() do
+        {:unix, :linux} ->
+          env_map = Map.new(cpu_env)
+          assert env_map["ROCR_VISIBLE_DEVICES"] == ""
+          assert env_map["HIP_VISIBLE_DEVICES"] == ""
+          assert env_map["CUDA_VISIBLE_DEVICES"] == ""
+
+        _ ->
+          :ok
+      end
+
+      {:ok, mojo} = Toolchain.find_mojo()
+      assert {:ok, eff_cpu} = Toolchain.effective_target(mojo, [], :cpu)
+      assert is_binary(eff_cpu) and eff_cpu != ""
     end
   end
 
