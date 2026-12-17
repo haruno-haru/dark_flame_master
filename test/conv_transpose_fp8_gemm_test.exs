@@ -536,4 +536,171 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       assert_close(out_c1, ref_eval(&conv2d_1x1_nchw/2, [x3, k1]), 1.0e-5)
     end
   end
+
+  defnp(cpu_reduce_sum_all(x), do: Nx.sum(x))
+  defnp(cpu_reduce_max_all(x), do: Nx.reduce_max(x))
+  defnp(cpu_reduce_min_all(x), do: Nx.reduce_min(x))
+  defnp(cpu_reduce_sum_rows(x), do: Nx.sum(x, axes: [1]))
+  defnp(cpu_reduce_max_rows(x), do: Nx.reduce_max(x, axes: [1]))
+  defnp(cpu_reduce_min_rows(x), do: Nx.reduce_min(x, axes: [1]))
+
+  defnp cpu_mlp_dot_gelu(a, b) do
+    y = Nx.dot(a, b)
+    c = 0.7978845608028654
+    0.5 * y * (1.0 + Nx.tanh(c * (y + 0.044715 * Nx.pow(y, 3.0))))
+  end
+
+  describe "CPU parallel Conv2D, tiled Transpose, Reduce, and multi-stage elementwise fast paths" do
+    test "emits im2col+matmul Conv2D, tiled Transpose, parallel Reduce, and parallel multi-stage SIMD" do
+      xc = Nx.template({2, 16, 20, 20}, :f32)
+      kc = Nx.template({16, 16, 3, 3}, :f32)
+      conv_src = DarkFlameMaster.to_mojo(&conv2d_3x3_same/2, [xc, kc], device: :cpu)
+      assert conv_src =~ "_im2col_range_"
+      assert conv_src =~ "matmul"
+
+      tr_src = DarkFlameMaster.to_mojo(&tr_2d/1, [Nx.template({130, 130}, :f32)], device: :cpu)
+      assert tr_src =~ "tiled CPU transpose"
+      assert tr_src =~ "parallelize("
+
+      small_tr_src =
+        DarkFlameMaster.to_mojo(&tr_2d/1, [Nx.template({16, 16}, :f32)], device: :cpu)
+
+      assert small_tr_src =~ "tiled CPU transpose"
+      refute small_tr_src =~ "parallelize("
+
+      red_src =
+        DarkFlameMaster.to_mojo(&cpu_reduce_sum_all/1, [Nx.template({40_000}, :f32)],
+          device: :cpu
+        )
+
+      assert red_src =~ "parallelize("
+
+      mlp_src =
+        DarkFlameMaster.to_mojo(
+          &cpu_mlp_dot_gelu/2,
+          [Nx.template({192, 192}, :f32), Nx.template({192, 192}, :f32)],
+          device: :cpu
+        )
+
+      assert mlp_src =~ "parallelize("
+    end
+
+    for {dt, tol} <- [{:f32, 1.0e-3}, {:f16, 3.0e-2}, {:bf16, 1.5e-1}] do
+      test "CPU im2col+matmul and parallel fallback Conv2D match reference (#{dt})" do
+        dt = unquote(dt)
+        tol = unquote(tol)
+        key = Nx.Random.key(901)
+        {x, key} = rand_normal(key, 0.0, 0.25, {2, 16, 18, 18}, dt)
+        {k3, key} = rand_normal(key, 0.0, 0.25, {16, 16, 3, 3}, dt)
+
+        for fun <- [&conv2d_3x3_same/2, &conv2d_3x3_s2/2, &conv2d_dilated_fallback/2] do
+          out = Nx.Defn.jit_apply(fun, [x, k3], compiler: DarkFlameMaster, device: :cpu)
+          assert Nx.type(out) == Nx.type(x)
+          assert_close(out, ref_eval(fun, [x, k3]), tol)
+        end
+
+        # Grouped conv exercises the parallel general CPU conv fallback
+        {kg, _} = rand_normal(key, 0.0, 0.25, {16, 8, 3, 3}, dt)
+
+        out_g =
+          Nx.Defn.jit_apply(&conv2d_grouped_fallback/2, [x, kg],
+            compiler: DarkFlameMaster,
+            device: :cpu
+          )
+
+        assert_close(out_g, ref_eval(&conv2d_grouped_fallback/2, [x, kg]), tol)
+      end
+    end
+
+    test "CPU tiled 2D/3D and general 4D parallel Transpose match reference above threshold" do
+      key = Nx.Random.key(902)
+      {m2, key} = rand_normal(key, 0.0, 1.0, {130, 131}, :f32)
+      {m3, key} = rand_normal(key, 0.0, 1.0, {4, 65, 67}, :f32)
+      {m4, _key} = rand_normal(key, 0.0, 1.0, {2, 8, 32, 33}, :f32)
+
+      for {fun, inp} <- [{&tr_2d/1, m2}, {&tr_3d_021/1, m3}, {&tr_4d_nchw_nhwc/1, m4}] do
+        out = Nx.Defn.jit_apply(fun, [inp], compiler: DarkFlameMaster, device: :cpu)
+        assert_close(out, ref_eval(fun, [inp]), 0.0)
+      end
+    end
+
+    test "CPU parallel full and outer reductions match reference and preserve NaN semantics" do
+      key = Nx.Random.key(903)
+      {v, key} = rand_normal(key, 0.0, 1.0, {40_000}, :f32)
+      {m, _key} = rand_normal(key, 0.0, 1.0, {128, 300}, :f32)
+
+      for {fun, inp, tol} <- [
+            {&cpu_reduce_sum_all/1, v, 5.0e-2},
+            {&cpu_reduce_max_all/1, v, 0.0},
+            {&cpu_reduce_min_all/1, v, 0.0},
+            {&cpu_reduce_sum_rows/1, m, 1.0e-3},
+            {&cpu_reduce_max_rows/1, m, 0.0},
+            {&cpu_reduce_min_rows/1, m, 0.0}
+          ] do
+        out = Nx.Defn.jit_apply(fun, [inp], compiler: DarkFlameMaster, device: :cpu)
+        assert_close(out, ref_eval(fun, [inp]), tol)
+      end
+
+      # Dynamic reductions cross both serial (< 32K) and parallel (>= 32K) paths and emit defensive identity fallbacks
+      dyn_sum_all_src =
+        DarkFlameMaster.to_mojo(&cpu_reduce_sum_all/1, [DarkFlameMaster.dyn({:n}, :f32)],
+          device: :cpu
+        )
+
+      assert dyn_sum_all_src =~ "else:\n        b_"
+
+      dyn_sum_all =
+        DarkFlameMaster.compile(&cpu_reduce_sum_all/1, [DarkFlameMaster.dyn({:n}, :f32)],
+          device: :cpu
+        )
+
+      assert_close(dyn_sum_all.(Nx.tensor([3.5], type: :f32)), Nx.tensor(3.5, type: :f32), 1.0e-5)
+      assert_close(dyn_sum_all.(v), ref_eval(&cpu_reduce_sum_all/1, [v]), 5.0e-2)
+
+      dyn_sum_rows_src =
+        DarkFlameMaster.to_mojo(&cpu_reduce_sum_rows/1, [DarkFlameMaster.dyn({128, :n}, :f32)],
+          device: :cpu
+        )
+
+      assert dyn_sum_rows_src =~ "elif _osz_"
+
+      dyn_sum_rows =
+        DarkFlameMaster.compile(&cpu_reduce_sum_rows/1, [DarkFlameMaster.dyn({128, :n}, :f32)],
+          device: :cpu
+        )
+
+      assert_close(dyn_sum_rows.(m), ref_eval(&cpu_reduce_sum_rows/1, [m]), 1.0e-3)
+
+      # NaN propagation across worker shards (start, middle, end positions)
+      nan_f32 = Nx.Constants.nan(:f32)
+
+      for idx <- [0, 19_999, 39_999] do
+        v_nan = Nx.indexed_put(v, Nx.tensor([[idx]]), Nx.reshape(nan_f32, {1}))
+
+        for fun <- [&cpu_reduce_max_all/1, &cpu_reduce_min_all/1] do
+          out = Nx.Defn.jit_apply(fun, [v_nan], compiler: DarkFlameMaster, device: :cpu)
+          assert Nx.is_nan(out) |> Nx.to_number() == 1
+        end
+      end
+
+      m_nan = Nx.indexed_put(m, Nx.tensor([[73, 151]]), Nx.reshape(nan_f32, {1}))
+
+      for fun <- [&cpu_reduce_max_rows/1, &cpu_reduce_min_rows/1] do
+        out = Nx.Defn.jit_apply(fun, [m_nan], compiler: DarkFlameMaster, device: :cpu)
+        assert Nx.is_nan(out[73]) |> Nx.to_number() == 1
+        assert Nx.is_nan(out[72]) |> Nx.to_number() == 0
+      end
+    end
+
+    test "CPU multi-stage parallel fused elementwise matches reference above 32K elements" do
+      key = Nx.Random.key(904)
+      {a, key} = rand_normal(key, 0.0, 0.1, {192, 192}, :f32)
+      {b, _key} = rand_normal(key, 0.0, 0.1, {192, 192}, :f32)
+
+      out =
+        Nx.Defn.jit_apply(&cpu_mlp_dot_gelu/2, [a, b], compiler: DarkFlameMaster, device: :cpu)
+
+      assert_close(out, ref_eval(&cpu_mlp_dot_gelu/2, [a, b]), 1.0e-3)
+    end
+  end
 end

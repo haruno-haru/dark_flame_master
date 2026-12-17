@@ -161,12 +161,36 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp uses_fused_cpu_parallel?(graph) do
     Enum.any?(Graph.all_stages(graph), fn
-      {:rms_norm, _} -> true
-      {:softmax, _} -> true
-      {:quant_quantize, _} -> true
-      {:quant_dequantize, _} -> true
-      {:quant_matmul, _} -> true
-      _ -> false
+      {:rms_norm, _} ->
+        true
+
+      {:softmax, _} ->
+        true
+
+      {:quant_quantize, _} ->
+        true
+
+      {:quant_dequantize, _} ->
+        true
+
+      {:quant_matmul, _} ->
+        true
+
+      {:conv, st} ->
+        cpu_conv_im2col_matmul?(st) or not SymDim.static_int?(st.size) or st.size >= 1024
+
+      {:transpose, st} ->
+        not SymDim.static_int?(st.size) or st.size >= 16_384
+
+      {:reduce, st} ->
+        cpu_reduce_parallel_eligible?(st)
+
+      {:fused_elem, st} ->
+        not graph.parallel_range_eligible? and
+          (not SymDim.static_int?(st.size) or st.size >= 32_768)
+
+      _ ->
+        false
     end)
   end
 
@@ -179,9 +203,38 @@ defmodule DarkFlameMaster.Codegen.CPU do
       {:dot_fused, _} ->
         true
 
+      {:conv, st} ->
+        cpu_conv_im2col_matmul?(st)
+
       _ ->
         false
     end)
+  end
+
+  defp cpu_conv_im2col_matmul?(st) do
+    st.type in [{:f, 32}, {:f, 16}, {:bf, 16}] and
+      st.input_type == st.type and
+      st.kernel_type == st.type and
+      tuple_size(st.out_shape) == 4 and
+      st.feature_group_size == 1 and
+      st.batch_group_size == 1 and
+      st.input_dilation == [1, 1] and
+      st.input_permutation == [0, 1, 2, 3] and
+      st.kernel_permutation == [0, 1, 2, 3] and
+      st.output_permutation == [0, 1, 2, 3]
+  end
+
+  defp cpu_reduce_parallel_eligible?(st) do
+    in_dims = Tuple.to_list(st.input_shape)
+    red_dims = Enum.map(st.axes, &Enum.at(in_dims, &1))
+    red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
+    total = SymDim.mul(st.size, red_size)
+
+    not SymDim.static_eq?(red_size, 0) and
+      st.op in [:sum, :product, :reduce_max, :reduce_min] and
+      not Types.complex_type?(st.input_type) and
+      not Types.complex_type?(st.type) and
+      (not SymDim.static_int?(total) or total >= 32_768)
   end
 
   defp uses_fused_matmul?(graph) do
@@ -925,8 +978,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
     emit_sort(st)
   end
 
-  defp emit_stage({:conv, st}, _all_nodes, _buf_map, _v14?) do
-    emit_conv(st)
+  defp emit_stage({:conv, st}, _all_nodes, _buf_map, v14?) do
+    emit_conv(st, v14?)
   end
 
   defp emit_stage({:triangular_solve, st}, _all_nodes, _buf_map, _v14?) do
@@ -1071,7 +1124,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
   end
 
   defp emit_fused_simd_fixed(st, all_nodes, _out_dtype) do
-    {stmts, _out_var} = emit_fused_body_stmts(st, all_nodes, "width", "idx", "        ")
+    {stmts, _out_var} = emit_fused_body_stmts(st, all_nodes, "width", "idx", "                ")
     size_e = SymDim.to_mojo_int(st.size)
     simd_dtype = Types.mojo_dtype(Types.compute_type(st.type))
 
@@ -1079,36 +1132,115 @@ defmodule DarkFlameMaster.Codegen.CPU do
       st
       |> Map.get(:out_nodes, [st.out_node])
       |> Enum.map_join("\n", fn oid ->
-        "        b_#{oid}.unsafe_store[width=width](idx, v_#{oid})"
+        "                b_#{oid}.unsafe_store[width=width](idx, v_#{oid})"
       end)
 
-    """
-        comptime nelts_#{st.id} = simd_width_of[#{simd_dtype}]()
-        def _stage_#{st.id}[width: Int](idx: Int) {imm}:
-    #{stmts}
-    #{stores}
-        if #{size_e} > 0:
-            vectorize[nelts_#{st.id}](#{size_e}, _stage_#{st.id})
-    """
-    |> String.trim_trailing()
+    if SymDim.static_int?(st.size) and st.size < 32_768 do
+      {stmts_s, _} = emit_fused_body_stmts(st, all_nodes, "width", "idx", "        ")
+
+      stores_s =
+        st
+        |> Map.get(:out_nodes, [st.out_node])
+        |> Enum.map_join("\n", fn oid ->
+          "        b_#{oid}.unsafe_store[width=width](idx, v_#{oid})"
+        end)
+
+      """
+          comptime nelts_#{st.id} = simd_width_of[#{simd_dtype}]()
+          def _stage_#{st.id}[width: Int](idx: Int) {imm}:
+      #{stmts_s}
+      #{stores_s}
+          if #{size_e} > 0:
+              vectorize[nelts_#{st.id}](#{size_e}, _stage_#{st.id})
+      """
+      |> String.trim_trailing()
+    else
+      """
+          var _fsz_#{st.id} = #{size_e}
+          if _fsz_#{st.id} > 0:
+              comptime nelts_#{st.id} = simd_width_of[#{simd_dtype}]()
+              def _stage_#{st.id}_range(_rs: Int, _re: Int) {imm}:
+                  def _stage_#{st.id}[width: Int](_off: Int) {imm}:
+                      var idx = _rs + _off
+      #{stmts}
+      #{stores}
+                  vectorize[nelts_#{st.id}](_re - _rs, _stage_#{st.id})
+              if _fsz_#{st.id} >= 32768:
+                  var _nw_#{st.id} = min(max(1, num_physical_cores()), _fsz_#{st.id} // 4096)
+                  var _csize_#{st.id} = max(4096, _fsz_#{st.id} // (_nw_#{st.id} * 8))
+                  var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                  _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                  var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                  def _stage_#{st.id}_w(_t: Int) {imm}:
+                      while True:
+                          var _rs = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                          if _rs >= _fsz_#{st.id}:
+                              break
+                          _stage_#{st.id}_range(_rs, min(_fsz_#{st.id}, _rs + _csize_#{st.id}))
+                  parallelize(_stage_#{st.id}_w, _nw_#{st.id})
+                  _cur_raw_#{st.id}.unsafe_free()
+              else:
+                  _stage_#{st.id}_range(0, _fsz_#{st.id})
+      """
+      |> String.trim_trailing()
+    end
   end
 
   defp emit_fused_scalar_fixed(st, all_nodes) do
-    {stmts, _out_var} = emit_fused_body_stmts(st, all_nodes, nil, "idx", "        ")
+    size_e = SymDim.to_mojo_int(st.size)
 
-    stores =
-      st
-      |> Map.get(:out_nodes, [st.out_node])
-      |> Enum.map_join("\n", fn oid ->
-        "        b_#{oid}[unsafe_offset=idx] = v_#{oid}"
-      end)
+    if SymDim.static_int?(st.size) and st.size < 32_768 do
+      {stmts, _out_var} = emit_fused_body_stmts(st, all_nodes, nil, "idx", "        ")
 
-    """
-        for idx in range(#{SymDim.to_mojo_int(st.size)}):
-    #{stmts}
-    #{stores}
-    """
-    |> String.trim_trailing()
+      stores =
+        st
+        |> Map.get(:out_nodes, [st.out_node])
+        |> Enum.map_join("\n", fn oid ->
+          "        b_#{oid}[unsafe_offset=idx] = v_#{oid}"
+        end)
+
+      """
+          for idx in range(#{size_e}):
+      #{stmts}
+      #{stores}
+      """
+      |> String.trim_trailing()
+    else
+      {stmts, _out_var} = emit_fused_body_stmts(st, all_nodes, nil, "idx", "                ")
+
+      stores =
+        st
+        |> Map.get(:out_nodes, [st.out_node])
+        |> Enum.map_join("\n", fn oid ->
+          "                b_#{oid}[unsafe_offset=idx] = v_#{oid}"
+        end)
+
+      """
+          var _fsz_#{st.id} = #{size_e}
+          if _fsz_#{st.id} > 0:
+              def _stage_#{st.id}_range(_rs: Int, _re: Int) {imm}:
+                  for idx in range(_rs, _re):
+      #{stmts}
+      #{stores}
+              if _fsz_#{st.id} >= 32768:
+                  var _nw_#{st.id} = min(max(1, num_physical_cores()), _fsz_#{st.id} // 4096)
+                  var _csize_#{st.id} = max(4096, _fsz_#{st.id} // (_nw_#{st.id} * 8))
+                  var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                  _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                  var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                  def _stage_#{st.id}_w(_t: Int) {imm}:
+                      while True:
+                          var _rs = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                          if _rs >= _fsz_#{st.id}:
+                              break
+                          _stage_#{st.id}_range(_rs, min(_fsz_#{st.id}, _rs + _csize_#{st.id}))
+                  parallelize(_stage_#{st.id}_w, _nw_#{st.id})
+                  _cur_raw_#{st.id}.unsafe_free()
+              else:
+                  _stage_#{st.id}_range(0, _fsz_#{st.id})
+      """
+      |> String.trim_trailing()
+    end
   end
 
   defp emit_fused_body_stmts(st, all_nodes, width, idx_var, indent) do
@@ -1240,17 +1372,160 @@ defmodule DarkFlameMaster.Codegen.CPU do
       next_val = cast_elem.("b_#{st.input}[unsafe_offset=#{elem_idx_expr}]")
       update = reduce_update(st.op, "_acc", next_val, acc_type)
       out_val = Types.cast_expr("_acc", acc_type, st.type)
+      out_sz_e = SymDim.to_mojo_int(st.size)
+      red_sz_e = SymDim.to_mojo_int(red_size)
 
-      """
-      #{header}
-          for _o in range(#{SymDim.to_mojo_int(st.size)}):
-              var _base = #{base_expr}
-              var _acc = #{first_val}
-              for _r in range(1, #{SymDim.to_mojo_int(red_size)}):
-                  #{update}
-              b_#{st.out_node}[unsafe_offset=_o] = #{out_val}
-      """
-      |> String.trim_trailing()
+      cond do
+        cpu_reduce_parallel_eligible?(st) and contiguous_suffix? and SymDim.static_eq?(st.size, 1) ->
+          acc_sc = Types.mojo_scalar(acc_type)
+          acc_dt = Types.mojo_dtype(acc_type)
+
+          combine_up =
+            reduce_update(st.op, "_acc", "_parts_#{st.id}[unsafe_offset=_pi]", acc_type)
+
+          simd_sum_fast? =
+            st.op == :sum and st.input_type == acc_type and acc_type in [{:f, 32}, {:f, 64}]
+
+          worker_inner =
+            if simd_sum_fast? do
+              """
+                      comptime _RW_#{st.id} = simd_width_of[#{acc_dt}]() * 2
+                      var _vsum = SIMD[#{acc_dt}, _RW_#{st.id}](0)
+                      var _ri = _rs
+                      while _ri + _RW_#{st.id} <= _re:
+                          _vsum = _vsum + b_#{st.input}.unsafe_load[width=_RW_#{st.id}](_ri)
+                          _ri += _RW_#{st.id}
+                      var _acc = _vsum.reduce_add()
+                      while _ri < _re:
+                          _acc = _acc + b_#{st.input}[unsafe_offset=_ri]
+                          _ri += 1
+              """
+              |> String.trim_trailing()
+            else
+              first_w = cast_elem.("b_#{st.input}[unsafe_offset=_rs]")
+              next_w = cast_elem.("b_#{st.input}[unsafe_offset=_ri]")
+              up_w = reduce_update(st.op, "_acc", next_w, acc_type)
+
+              """
+                      var _acc = #{first_w}
+                      for _ri in range(_rs + 1, _re):
+                          #{up_w}
+              """
+              |> String.trim_trailing()
+            end
+
+          init_val = reduce_identity(st.op, st.type)
+
+          """
+          #{header}
+              var _rtot_#{st.id} = #{red_sz_e}
+              if _rtot_#{st.id} >= 32768:
+                  var _nw_#{st.id} = min(max(1, num_physical_cores()), _rtot_#{st.id} // 8192)
+                  var _parts_raw_#{st.id} = alloc(Layout[#{acc_sc}](count=_nw_#{st.id})).unsafe_leak()
+                  var _parts_#{st.id} = Pointer[#{acc_sc}, MutAnyOrigin](unsafe_from_address=Int(_parts_raw_#{st.id}))
+                  try:
+                      def _red_w_#{st.id}(_t: Int) {imm}:
+                          var _rs = (_t * _rtot_#{st.id}) // _nw_#{st.id}
+                          var _re = ((_t + 1) * _rtot_#{st.id}) // _nw_#{st.id}
+          #{indent_cpu_lines(worker_inner, "        ")}
+                          _parts_#{st.id}[unsafe_offset=_t] = _acc
+                      parallelize(_red_w_#{st.id}, _nw_#{st.id})
+                      var _acc = _parts_#{st.id}[unsafe_offset=0]
+                      for _pi in range(1, _nw_#{st.id}):
+                          #{combine_up}
+                      b_#{st.out_node}[unsafe_offset=0] = #{out_val}
+                  finally:
+                      _parts_raw_#{st.id}.unsafe_free()
+              elif _rtot_#{st.id} > 0:
+                  var _base = 0
+                  var _acc = #{first_val}
+                  for _r in range(1, _rtot_#{st.id}):
+                      #{update}
+                  b_#{st.out_node}[unsafe_offset=0] = #{out_val}
+              else:
+                  b_#{st.out_node}[unsafe_offset=0] = #{init_val}
+          """
+          |> String.trim_trailing()
+
+        cpu_reduce_parallel_eligible?(st) ->
+          simd_row_sum? =
+            contiguous_suffix? and st.op == :sum and st.input_type == acc_type and
+              acc_type in [{:f, 32}, {:f, 64}]
+
+          acc_dt = Types.mojo_dtype(acc_type)
+
+          row_reduce_body =
+            if simd_row_sum? do
+              """
+                      var _base = _o * _rtot_#{st.id}
+                      comptime _RW_#{st.id} = simd_width_of[#{acc_dt}]() * 2
+                      var _vsum = SIMD[#{acc_dt}, _RW_#{st.id}](0)
+                      var _ri = 0
+                      while _ri + _RW_#{st.id} <= _rtot_#{st.id}:
+                          _vsum = _vsum + b_#{st.input}.unsafe_load[width=_RW_#{st.id}](_base + _ri)
+                          _ri += _RW_#{st.id}
+                      var _acc = _vsum.reduce_add()
+                      while _ri < _rtot_#{st.id}:
+                          _acc = _acc + b_#{st.input}[unsafe_offset=_base + _ri]
+                          _ri += 1
+                      b_#{st.out_node}[unsafe_offset=_o] = #{out_val}
+              """
+              |> String.trim_trailing()
+            else
+              """
+                      var _base = #{base_expr}
+                      var _acc = #{first_val}
+                      for _r in range(1, _rtot_#{st.id}):
+                          #{update}
+                      b_#{st.out_node}[unsafe_offset=_o] = #{out_val}
+              """
+              |> String.trim_trailing()
+            end
+
+          init_val = reduce_identity(st.op, st.type)
+
+          """
+          #{header}
+              var _osz_#{st.id} = #{out_sz_e}
+              var _rtot_#{st.id} = #{red_sz_e}
+              if _osz_#{st.id} > 0 and _rtot_#{st.id} > 0:
+                  def _red_range_#{st.id}(_os: Int, _oe: Int) {imm}:
+                      for _o in range(_os, _oe):
+          #{indent_cpu_lines(row_reduce_body, "        ")}
+                  if _osz_#{st.id} >= 64 and _osz_#{st.id} * _rtot_#{st.id} >= 32768:
+                      var _nw_#{st.id} = min(max(1, num_physical_cores()), _osz_#{st.id} // 4)
+                      var _csize_#{st.id} = max(4, _osz_#{st.id} // (_nw_#{st.id} * 8))
+                      var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                      _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                      var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                      def _red_w_#{st.id}(_t: Int) {imm}:
+                          while True:
+                              var _os = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                              if _os >= _osz_#{st.id}:
+                                  break
+                              _red_range_#{st.id}(_os, min(_osz_#{st.id}, _os + _csize_#{st.id}))
+                      parallelize(_red_w_#{st.id}, _nw_#{st.id})
+                      _cur_raw_#{st.id}.unsafe_free()
+                  else:
+                      _red_range_#{st.id}(0, _osz_#{st.id})
+              elif _osz_#{st.id} > 0:
+                  for _o in range(_osz_#{st.id}):
+                      b_#{st.out_node}[unsafe_offset=_o] = #{init_val}
+          """
+          |> String.trim_trailing()
+
+        true ->
+          """
+          #{header}
+              for _o in range(#{out_sz_e}):
+                  var _base = #{base_expr}
+                  var _acc = #{first_val}
+                  for _r in range(1, #{red_sz_e}):
+                      #{update}
+                  b_#{st.out_node}[unsafe_offset=_o] = #{out_val}
+          """
+          |> String.trim_trailing()
+      end
     end
   end
 
@@ -1701,7 +1976,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     |> String.trim_trailing()
   end
 
-  defp emit_conv(st) do
+  defp emit_conv(st, v14?) do
     in_dims = Tuple.to_list(st.input_shape)
     ker_dims = Tuple.to_list(st.kernel_shape)
     out_dims = Tuple.to_list(st.out_shape)
@@ -1822,32 +2097,284 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     out_val = Types.from_compute("_acc", st.type)
 
-    ([
-       "    # stage #{st.id}: conv",
-       "    for _o in range(#{SymDim.to_mojo_int(st.size)}):",
-       "        var _n_out = #{n_out_coord}",
-       "        var _co = #{co_coord}"
-     ] ++
-       group_lines ++
-       out_sp_decls ++
-       [
-         "        var _i_base = _n_in * #{in_n_s} + _ci_base * #{in_c_s}",
-         "        var _k_base = _co * #{ker_o_s}",
-         "        var _acc = #{zero}",
-         "        for _ks in range(#{SymDim.to_mojo_int(ker_sp_size)}):",
-         "            var _in_b = True",
-         "            var _i_sp = 0",
-         "            var _k_sp = 0"
+    elem_body =
+      ([
+         "        var _n_out = #{n_out_coord}",
+         "        var _co = #{co_coord}"
        ] ++
-       sp_loop_lines ++
-       [
-         "            if _in_b:",
-         "                for _ci_g in range(#{SymDim.to_mojo_int(c_in_g)}):",
-         "                    var _ci = _ci_g",
-         "                    _acc = _acc + #{in_val} * #{ker_val}",
-         "        b_#{st.out_node}[unsafe_offset=_o] = #{out_val}"
-       ])
-    |> Enum.join("\n")
+         group_lines ++
+         out_sp_decls ++
+         [
+           "        var _i_base = _n_in * #{in_n_s} + _ci_base * #{in_c_s}",
+           "        var _k_base = _co * #{ker_o_s}",
+           "        var _acc = #{zero}",
+           "        for _ks in range(#{SymDim.to_mojo_int(ker_sp_size)}):",
+           "            var _in_b = True",
+           "            var _i_sp = 0",
+           "            var _k_sp = 0"
+         ] ++
+         sp_loop_lines ++
+         [
+           "            if _in_b:",
+           "                for _ci_g in range(#{SymDim.to_mojo_int(c_in_g)}):",
+           "                    var _ci = _ci_g",
+           "                    _acc = _acc + #{in_val} * #{ker_val}",
+           "        b_#{st.out_node}[unsafe_offset=_o] = #{out_val}"
+         ])
+      |> Enum.join("\n")
+
+    size_e = SymDim.to_mojo_int(st.size)
+
+    general_conv =
+      if SymDim.static_int?(st.size) and st.size < 1024 do
+        """
+            for _o in range(#{size_e}):
+        #{elem_body}
+        """
+        |> String.trim_trailing()
+      else
+        """
+            var _csz_#{st.id} = #{size_e}
+            if _csz_#{st.id} > 0:
+                def _conv_range_#{st.id}(_os: Int, _oe: Int) {imm}:
+                    for _o in range(_os, _oe):
+        #{indent_cpu_lines(elem_body, "        ")}
+                if _csz_#{st.id} >= 1024:
+                    var _nw_#{st.id} = min(max(1, num_physical_cores()), _csz_#{st.id} // 64)
+                    var _csize_#{st.id} = max(64, _csz_#{st.id} // (_nw_#{st.id} * 8))
+                    var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                    _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                    var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                    def _conv_w_#{st.id}(_t: Int) {imm}:
+                        while True:
+                            var _os = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                            if _os >= _csz_#{st.id}:
+                                break
+                            _conv_range_#{st.id}(_os, min(_csz_#{st.id}, _os + _csize_#{st.id}))
+                    parallelize(_conv_w_#{st.id}, _nw_#{st.id})
+                    _cur_raw_#{st.id}.unsafe_free()
+                else:
+                    _conv_range_#{st.id}(0, _csz_#{st.id})
+        """
+        |> String.trim_trailing()
+      end
+
+    if cpu_conv_im2col_matmul?(st) do
+      [n_dim, ci_dim, h_in_dim, w_in_dim] = in_dims
+      [co_dim, _ci_k, kh_dim, kw_dim] = ker_dims
+      [_n_o, _co_o, oh_dim, ow_dim] = out_dims
+      [sh, sw] = st.strides
+      [{ph, _ph_hi}, {pw, _pw_hi}] = st.padding
+      [dh, dw] = st.kernel_dilation
+
+      k_dim = SymDim.mul(ci_dim, SymDim.mul(kh_dim, kw_dim))
+      p_dim = SymDim.mul(oh_dim, ow_dim)
+      sc = Types.mojo_scalar(st.type)
+      dt = Types.mojo_dtype(st.type)
+      bw = Types.byte_width(st.type)
+      zero_sc = Types.format_literal(0, st.type)
+
+      n_e = SymDim.to_mojo_int(n_dim)
+      ci_e = SymDim.to_mojo_int(ci_dim)
+      co_e = SymDim.to_mojo_int(co_dim)
+      hin_e = SymDim.to_mojo_int(h_in_dim)
+      win_e = SymDim.to_mojo_int(w_in_dim)
+      kh_e = SymDim.to_mojo_int(kh_dim)
+      kw_e = SymDim.to_mojo_int(kw_dim)
+      oh_e = SymDim.to_mojo_int(oh_dim)
+      ow_e = SymDim.to_mojo_int(ow_dim)
+      kd_e = SymDim.to_mojo_int(k_dim)
+      p_e = SymDim.to_mojo_int(p_dim)
+
+      mm_direct =
+        cpu_matmul_call(v14?, false, "_ctc_#{st.id}", "_cta_#{st.id}", "_ctb_#{st.id}")
+
+      direct_mm_lines = fn ind ->
+        """
+        #{ind}var _cta_#{st.id} = TileTensor(b_#{st.kernel}, #{SymDim.to_mojo_row_major([co_dim, k_dim])})
+        #{ind}var _ctb_#{st.id} = TileTensor(_col_#{st.id}, #{SymDim.to_mojo_row_major([k_dim, p_dim])})
+        #{ind}var _ctc_#{st.id} = TileTensor(_out_bn_#{st.id}, #{SymDim.to_mojo_row_major([co_dim, p_dim])})
+        #{ind}#{mm_direct}
+        """
+        |> String.trim_trailing()
+      end
+
+      mm_block =
+        case st.type do
+          {:bf, 16} ->
+            f32_call =
+              cpu_matmul_call(v14?, false, "_ctcf_#{st.id}", "_ctaf_#{st.id}", "_ctbf_#{st.id}")
+
+            """
+                            comptime if CompilationTarget.is_macos() and CompilationTarget.is_apple_silicon():
+                                var _caf_#{st.id} = alloc(Layout[Float32](count=_co_#{st.id} * _kd_#{st.id})).unsafe_leak()
+                                var _cbf_#{st.id} = alloc(Layout[Float32](count=_kd_#{st.id} * _p_#{st.id})).unsafe_leak()
+                                var _ccf_#{st.id} = alloc(Layout[Float32](count=_co_#{st.id} * _p_#{st.id})).unsafe_leak()
+                                try:
+                                    var _cap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_caf_#{st.id}))
+                                    var _cbp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cbf_#{st.id}))
+                                    var _ccp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_ccf_#{st.id}))
+                                    _dfm_cpu_cast_pair_to_f32[#{dt}](b_#{st.kernel}, _cap_#{st.id}, _co_#{st.id} * _kd_#{st.id}, _col_#{st.id}, _cbp_#{st.id}, _kd_#{st.id} * _p_#{st.id})
+                                    var _ctaf_#{st.id} = TileTensor(_cap_#{st.id}, #{SymDim.to_mojo_row_major([co_dim, k_dim])})
+                                    var _ctbf_#{st.id} = TileTensor(_cbp_#{st.id}, #{SymDim.to_mojo_row_major([k_dim, p_dim])})
+                                    var _ctcf_#{st.id} = TileTensor(_ccp_#{st.id}, #{SymDim.to_mojo_row_major([co_dim, p_dim])})
+                                    #{f32_call}
+                                    _dfm_cpu_cast_from_f32[#{dt}](_ccp_#{st.id}, _out_bn_#{st.id}, _co_#{st.id} * _p_#{st.id})
+                                finally:
+                                    _caf_#{st.id}.unsafe_free()
+                                    _cbf_#{st.id}.unsafe_free()
+                                    _ccf_#{st.id}.unsafe_free()
+                            elif CompilationTarget.has_neon() and not CompilationTarget.is_macos():
+                                comptime if CompilationTarget._has_feature["bf16"]():
+                                    if _co_#{st.id} >= 4:
+                                        _dfm_cpu_bf16_mmla_matmul[False](b_#{st.kernel}, _col_#{st.id}, _out_bn_#{st.id}, _co_#{st.id}, _p_#{st.id}, _kd_#{st.id})
+                                    else:
+            #{direct_mm_lines.("                            ")}
+                                else:
+            #{direct_mm_lines.("                        ")}
+                            else:
+            #{direct_mm_lines.("                    ")}
+            """
+            |> String.trim_trailing()
+
+          {:f, 16} ->
+            f32_call =
+              cpu_matmul_call(v14?, false, "_ctcf_#{st.id}", "_ctaf_#{st.id}", "_ctbf_#{st.id}")
+
+            """
+                            comptime if CompilationTarget.is_macos() and CompilationTarget.is_apple_silicon():
+                                var _caf_#{st.id} = alloc(Layout[Float32](count=_co_#{st.id} * _kd_#{st.id})).unsafe_leak()
+                                var _cbf_#{st.id} = alloc(Layout[Float32](count=_kd_#{st.id} * _p_#{st.id})).unsafe_leak()
+                                var _ccf_#{st.id} = alloc(Layout[Float32](count=_co_#{st.id} * _p_#{st.id})).unsafe_leak()
+                                try:
+                                    var _cap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_caf_#{st.id}))
+                                    var _cbp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cbf_#{st.id}))
+                                    var _ccp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_ccf_#{st.id}))
+                                    _dfm_cpu_cast_pair_to_f32[#{dt}](b_#{st.kernel}, _cap_#{st.id}, _co_#{st.id} * _kd_#{st.id}, _col_#{st.id}, _cbp_#{st.id}, _kd_#{st.id} * _p_#{st.id})
+                                    var _ctaf_#{st.id} = TileTensor(_cap_#{st.id}, #{SymDim.to_mojo_row_major([co_dim, k_dim])})
+                                    var _ctbf_#{st.id} = TileTensor(_cbp_#{st.id}, #{SymDim.to_mojo_row_major([k_dim, p_dim])})
+                                    var _ctcf_#{st.id} = TileTensor(_ccp_#{st.id}, #{SymDim.to_mojo_row_major([co_dim, p_dim])})
+                                    #{f32_call}
+                                    _dfm_cpu_cast_from_f32[#{dt}](_ccp_#{st.id}, _out_bn_#{st.id}, _co_#{st.id} * _p_#{st.id})
+                                finally:
+                                    _caf_#{st.id}.unsafe_free()
+                                    _cbf_#{st.id}.unsafe_free()
+                                    _ccf_#{st.id}.unsafe_free()
+                            else:
+            #{direct_mm_lines.("                    ")}
+            """
+            |> String.trim_trailing()
+
+          {:f, 32} ->
+            direct_mm_lines.("                ")
+        end
+
+      im2col_ow_loop =
+        if sw == 1 do
+          """
+                                              var _iw0 = _kw_i * #{dw} - #{pw}
+                                              var _ow_lo = max(0, -_iw0)
+                                              var _ow_hi = min(_ow_#{st.id}, _win_#{st.id} - _iw0)
+                                              if _ow_lo > _ow_#{st.id}:
+                                                  _ow_lo = _ow_#{st.id}
+                                              if _ow_hi < _ow_lo:
+                                                  _ow_hi = _ow_lo
+                                              for _ow_i in range(0, _ow_lo):
+                                                  _col_#{st.id}[unsafe_offset=_cdst + _ow_i] = #{zero_sc}
+                                              var _src_base = _in_ch_base + _ih * _win_#{st.id} + _iw0
+                                              var _cnt_mid = _ow_hi - _ow_lo
+                                              var _j = 0
+                                              while _j + _VW_#{st.id} <= _cnt_mid:
+                                                  var _vv = b_#{st.input}.unsafe_load[width=_VW_#{st.id}](_src_base + _ow_lo + _j)
+                                                  _col_#{st.id}.unsafe_store[width=_VW_#{st.id}](_cdst + _ow_lo + _j, _vv)
+                                                  _j += _VW_#{st.id}
+                                              while _j < _cnt_mid:
+                                                  _col_#{st.id}[unsafe_offset=_cdst + _ow_lo + _j] = b_#{st.input}[unsafe_offset=_src_base + _ow_lo + _j]
+                                                  _j += 1
+                                              for _ow_i in range(_ow_hi, _ow_#{st.id}):
+                                                  _col_#{st.id}[unsafe_offset=_cdst + _ow_i] = #{zero_sc}
+          """
+          |> String.trim_trailing()
+        else
+          """
+                                              var _in_row = _in_ch_base + _ih * _win_#{st.id}
+                                              for _ow_i in range(_ow_#{st.id}):
+                                                  var _iw = _ow_i * #{sw} - #{pw} + _kw_i * #{dw}
+                                                  if _iw >= 0 and _iw < _win_#{st.id}:
+                                                      _col_#{st.id}[unsafe_offset=_cdst + _ow_i] = b_#{st.input}[unsafe_offset=_in_row + _iw]
+                                                  else:
+                                                      _col_#{st.id}[unsafe_offset=_cdst + _ow_i] = #{zero_sc}
+          """
+          |> String.trim_trailing()
+        end
+
+      """
+          # stage #{st.id}: conv2d (parallel im2col + matmul with general fallback)
+          var _n_#{st.id} = #{n_e}
+          var _ci_#{st.id} = #{ci_e}
+          var _co_#{st.id} = #{co_e}
+          var _hin_#{st.id} = #{hin_e}
+          var _win_#{st.id} = #{win_e}
+          var _kh_#{st.id} = #{kh_e}
+          var _kw_#{st.id} = #{kw_e}
+          var _oh_#{st.id} = #{oh_e}
+          var _ow_#{st.id} = #{ow_e}
+          var _kd_#{st.id} = #{kd_e}
+          var _p_#{st.id} = #{p_e}
+          if _n_#{st.id} > 0 and _co_#{st.id} > 0 and _p_#{st.id} > 0 and _kd_#{st.id} > 0 and _kd_#{st.id} * _p_#{st.id} <= 4194304 and _co_#{st.id} * _kd_#{st.id} * _p_#{st.id} >= 32768:
+              comptime _VW_#{st.id} = simd_width_of[#{dt}]()
+              var _khw_#{st.id} = _kh_#{st.id} * _kw_#{st.id}
+              var _in_hw_#{st.id} = _hin_#{st.id} * _win_#{st.id}
+              var _in_chw_#{st.id} = _ci_#{st.id} * _in_hw_#{st.id}
+              var _out_cp_#{st.id} = _co_#{st.id} * _p_#{st.id}
+              var _col_raw_#{st.id} = alloc(Layout[#{sc}](count=_kd_#{st.id} * _p_#{st.id})).unsafe_leak()
+              var _col_#{st.id} = Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(_col_raw_#{st.id}))
+              try:
+                  for _bn_#{st.id} in range(_n_#{st.id}):
+                      var _bn_in_#{st.id} = _bn_#{st.id} * _in_chw_#{st.id}
+                      def _im2col_range_#{st.id}(_ks: Int, _ke: Int) {imm}:
+                          for _kr in range(_ks, _ke):
+                              var _ci_i = _kr // _khw_#{st.id}
+                              var _krem = _kr % _khw_#{st.id}
+                              var _kh_i = _krem // _kw_#{st.id}
+                              var _kw_i = _krem % _kw_#{st.id}
+                              var _in_ch_base = _bn_in_#{st.id} + _ci_i * _in_hw_#{st.id}
+                              var _col_row_base = _kr * _p_#{st.id}
+                              for _oh_i in range(_oh_#{st.id}):
+                                  var _ih = _oh_i * #{sh} - #{ph} + _kh_i * #{dh}
+                                  var _cdst = _col_row_base + _oh_i * _ow_#{st.id}
+                                  if _ih < 0 or _ih >= _hin_#{st.id}:
+                                      for _ow_i in range(_ow_#{st.id}):
+                                          _col_#{st.id}[unsafe_offset=_cdst + _ow_i] = #{zero_sc}
+                                  else:
+      #{im2col_ow_loop}
+                      if _kd_#{st.id} >= 8 and _kd_#{st.id} * _p_#{st.id} >= 16384:
+                          var _nw_#{st.id} = min(max(1, num_physical_cores()), _kd_#{st.id} // 2)
+                          var _csize_#{st.id} = max(2, _kd_#{st.id} // (_nw_#{st.id} * 4))
+                          var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                          _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                          var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                          def _im2col_w_#{st.id}(_t: Int) {imm}:
+                              while True:
+                                  var _ks = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                                  if _ks >= _kd_#{st.id}:
+                                      break
+                                  _im2col_range_#{st.id}(_ks, min(_kd_#{st.id}, _ks + _csize_#{st.id}))
+                          parallelize(_im2col_w_#{st.id}, _nw_#{st.id})
+                          _cur_raw_#{st.id}.unsafe_free()
+                      else:
+                          _im2col_range_#{st.id}(0, _kd_#{st.id})
+                      var _out_bn_#{st.id} = Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(b_#{st.out_node}) + _bn_#{st.id} * _out_cp_#{st.id} * #{bw})
+      #{mm_block}
+              finally:
+                  _col_raw_#{st.id}.unsafe_free()
+          else:
+      #{indent_cpu_lines(general_conv, "    ")}
+      """
+      |> String.trim_trailing()
+    else
+      "    # stage #{st.id}: conv\n" <> general_conv
+    end
   end
 
   defp emit_triangular_solve(st) do
@@ -3191,26 +3718,131 @@ defmodule DarkFlameMaster.Codegen.CPU do
   ## Transpose, Slice, Concatenate
 
   defp emit_transpose(st) do
+    in_dims = Tuple.to_list(st.input_shape)
     out_dims = Tuple.to_list(st.out_shape)
     out_strides = Types.row_major_strides(st.out_shape)
     in_strides = Types.row_major_strides(st.input_shape)
+    rank = length(out_dims)
+    size_e = SymDim.to_mojo_int(st.size)
 
-    # out[i_0, ..., i_{r-1}] = in[coord where in_axis = axes[out_ax]]
-    src_terms =
-      st.axes
-      |> Enum.with_index()
-      |> Enum.map(fn {in_ax, out_ax} ->
-        term_for_coord("_o", out_ax, out_dims, out_strides, Enum.at(in_strides, in_ax))
-      end)
+    last_two_swap? =
+      rank >= 2 and st.axes == Enum.to_list(0..(rank - 3)//1) ++ [rank - 1, rank - 2]
 
-    src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
+    cond do
+      last_two_swap? ->
+        batch = in_dims |> Enum.take(rank - 2) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+        m = Enum.at(in_dims, rank - 2)
+        n = Enum.at(in_dims, rank - 1)
+        b_e = SymDim.to_mojo_int(batch)
+        m_e = SymDim.to_mojo_int(m)
+        n_e = SymDim.to_mojo_int(n)
 
-    """
-        # stage #{st.id}: transpose axes=#{inspect(st.axes)}
-        for _o in range(#{SymDim.to_mojo_int(st.size)}):
-            b_#{st.out_node}[unsafe_offset=_o] = b_#{st.input}[unsafe_offset=#{src_expr}]
-    """
-    |> String.trim_trailing()
+        dispatch_tail =
+          if SymDim.static_int?(st.size) and st.size < 16_384 do
+            "        _tr_range_#{st.id}(0, _tot_t_#{st.id})"
+          else
+            """
+                    if _tb_#{st.id} * _tmn_#{st.id} >= 16384 and _tot_t_#{st.id} >= 4:
+                        var _nw_#{st.id} = min(max(1, num_physical_cores()), _tot_t_#{st.id} // 2)
+                        var _csize_#{st.id} = max(2, _tot_t_#{st.id} // (_nw_#{st.id} * 8))
+                        var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                        _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                        var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                        def _tr_w_#{st.id}(_t: Int) {imm}:
+                            while True:
+                                var _ts = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                                if _ts >= _tot_t_#{st.id}:
+                                    break
+                                _tr_range_#{st.id}(_ts, min(_tot_t_#{st.id}, _ts + _csize_#{st.id}))
+                        parallelize(_tr_w_#{st.id}, _nw_#{st.id})
+                        _cur_raw_#{st.id}.unsafe_free()
+                    else:
+                        _tr_range_#{st.id}(0, _tot_t_#{st.id})
+            """
+            |> String.trim_trailing()
+          end
+
+        """
+            # stage #{st.id}: tiled CPU transpose axes=#{inspect(st.axes)}
+            var _tb_#{st.id} = #{b_e}
+            var _tm_#{st.id} = #{m_e}
+            var _tn_#{st.id} = #{n_e}
+            var _tmn_#{st.id} = _tm_#{st.id} * _tn_#{st.id}
+            if _tb_#{st.id} > 0 and _tmn_#{st.id} > 0:
+                var _mt_#{st.id} = (_tm_#{st.id} + 15) // 16
+                var _nt_#{st.id} = (_tn_#{st.id} + 15) // 16
+                var _bt_#{st.id} = _mt_#{st.id} * _nt_#{st.id}
+                var _tot_t_#{st.id} = _tb_#{st.id} * _bt_#{st.id}
+                def _tr_range_#{st.id}(_ts: Int, _te: Int) {imm}:
+                    for _ti in range(_ts, _te):
+                        var _b = _ti // _bt_#{st.id}
+                        var _rem = _ti % _bt_#{st.id}
+                        var _i0 = (_rem // _nt_#{st.id}) * 16
+                        var _j0 = (_rem % _nt_#{st.id}) * 16
+                        var _ie = min(_i0 + 16, _tm_#{st.id})
+                        var _je = min(_j0 + 16, _tn_#{st.id})
+                        var _base = _b * _tmn_#{st.id}
+                        for _ii in range(_i0, _ie):
+                            var _src_row = _base + _ii * _tn_#{st.id}
+                            for _jj in range(_j0, _je):
+                                b_#{st.out_node}[unsafe_offset=_base + _jj * _tm_#{st.id} + _ii] = b_#{st.input}[unsafe_offset=_src_row + _jj]
+        #{dispatch_tail}
+        """
+        |> String.trim_trailing()
+
+      SymDim.static_int?(st.size) and st.size < 16_384 ->
+        src_terms =
+          st.axes
+          |> Enum.with_index()
+          |> Enum.map(fn {in_ax, out_ax} ->
+            term_for_coord("_o", out_ax, out_dims, out_strides, Enum.at(in_strides, in_ax))
+          end)
+
+        src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
+
+        """
+            # stage #{st.id}: transpose axes=#{inspect(st.axes)}
+            for _o in range(#{size_e}):
+                b_#{st.out_node}[unsafe_offset=_o] = b_#{st.input}[unsafe_offset=#{src_expr}]
+        """
+        |> String.trim_trailing()
+
+      true ->
+        src_terms =
+          st.axes
+          |> Enum.with_index()
+          |> Enum.map(fn {in_ax, out_ax} ->
+            term_for_coord("_o", out_ax, out_dims, out_strides, Enum.at(in_strides, in_ax))
+          end)
+
+        src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
+
+        """
+            # stage #{st.id}: parallel CPU transpose axes=#{inspect(st.axes)}
+            var _tsz_#{st.id} = #{size_e}
+            if _tsz_#{st.id} > 0:
+                def _tr_range_#{st.id}(_os: Int, _oe: Int) {imm}:
+                    for _o in range(_os, _oe):
+                        b_#{st.out_node}[unsafe_offset=_o] = b_#{st.input}[unsafe_offset=#{src_expr}]
+                if _tsz_#{st.id} >= 16384:
+                    var _nw_#{st.id} = min(max(1, num_physical_cores()), _tsz_#{st.id} // 4096)
+                    var _csize_#{st.id} = max(4096, _tsz_#{st.id} // (_nw_#{st.id} * 8))
+                    var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                    _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                    var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                    def _tr_w_#{st.id}(_t: Int) {imm}:
+                        while True:
+                            var _os = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                            if _os >= _tsz_#{st.id}:
+                                break
+                            _tr_range_#{st.id}(_os, min(_tsz_#{st.id}, _os + _csize_#{st.id}))
+                    parallelize(_tr_w_#{st.id}, _nw_#{st.id})
+                    _cur_raw_#{st.id}.unsafe_free()
+                else:
+                    _tr_range_#{st.id}(0, _tsz_#{st.id})
+        """
+        |> String.trim_trailing()
+    end
   end
 
   defp emit_slice(st) do

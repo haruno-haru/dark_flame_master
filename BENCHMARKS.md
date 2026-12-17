@@ -69,6 +69,28 @@ One dynamic compilation (`13.2 s` cold build) serves all sequence lengths with z
 | N=1024 | 0.653 ms | 0.612 ms | 0.623 ms | 1.07x | 1.6e-8 | 7.2e-7 |
 | N=2048 | 1.438 ms | 1.527 ms | 1.536 ms | 0.94x | 1.6e-8 | 9.5e-7 |
 
+## Linux CPU Benchmarks (x86_64 AVX-512 & ARM64)
+
+Measured with `DFM_CPU_SCHEDULING=auto` on Linux (`Mojo 1.2.0` / `MAX 26.7.0`, median wall time including host binary transfer):
+
+| Workload | 16C x86_64 AVX-512 | 12C ARMv9 (8P+4E, auto 8P) | 8C ARMv8.2 (4P+4E) | 4C Cortex-A76 (16 KiB) |
+| --- | ---: | ---: | ---: | ---: |
+| GELU (4M f32) | 0.277 ms | 1.865 ms | 4.817 ms | 4.108 ms |
+| 5-op Fused Chain (64K f32) | 0.074 ms | 0.271 ms | 1.340 ms | 0.391 ms |
+| RMSNorm (512x1024 f32) | 0.467 ms | 0.549 ms | 1.616 ms | 0.761 ms |
+| Softmax (512x1024 f32) | 0.284 ms | 0.800 ms | 1.925 ms | 1.068 ms |
+| MatMul 1024x1024 (f32) | 1.787 ms (1202 GFLOPS) | 14.76 ms (146 GFLOPS) | 38.52 ms (55.8 GFLOPS) | 28.11 ms (76.4 GFLOPS) |
+| MatMul 1024x1024 (f16) | 1.830 ms (1174 GFLOPS) | 13.70 ms (157 GFLOPS) | 35.55 ms (60.4 GFLOPS) | 33.04 ms (65.0 GFLOPS) |
+| MatMul 1024x1024 (bf16) | 1.949 ms (1102 GFLOPS) | 4.153 ms (517 GFLOPS) | 35.54 ms (60.4 GFLOPS) | 25.41 ms (84.5 GFLOPS) |
+| W4A16 Decode (1x2048x2048) | 0.269 ms | 0.948 ms | 1.638 ms | 0.867 ms |
+| W4A16 Prefill (32x2048x2048) | 0.560 ms (479 GFLOPS) | 2.769 ms (96.9 GFLOPS) | 5.476 ms (49.0 GFLOPS) | 3.906 ms (68.7 GFLOPS) |
+| W8A16 Decode (1x2048x2048) | 0.270 ms | 0.646 ms | 2.118 ms | 0.916 ms |
+| W8A16 Prefill (32x2048x2048) | 0.534 ms (503 GFLOPS) | 2.342 ms (115 GFLOPS) | 6.954 ms (38.6 GFLOPS) | 3.996 ms (67.2 GFLOPS) |
+| Conv2D 1x64x56x56 3x3 (f32) | 0.642 ms (360 GFLOPS) | 8.531 ms (27.1 GFLOPS) | 11.19 ms (20.7 GFLOPS) | 13.25 ms (17.5 GFLOPS) |
+| Conv2D 1x64x56x56 3x3 (f16) | 0.567 ms (408 GFLOPS) | - | - | - |
+| Transpose 64x64x1024 -> 0,2,1 | 0.604 ms | - | - | - |
+| Reduce Sum All (4M f32) | 0.268 ms | - | - | - |
+
 ## Reproducing
 
 ```sh

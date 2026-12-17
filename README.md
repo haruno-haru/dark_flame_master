@@ -54,7 +54,7 @@ gpu_x = Nx.tensor([[1.0, 2.0]], type: :f32, backend: {DarkFlameMaster.Backend, d
 gpu_y = Nx.add(Nx.sin(gpu_x), 1.0)
 ```
 
-GPU unified vs discrete host-buffer memory mode defaults to `:auto` (probing zero-copy host-wrapped memory on Metal and unified-memory Linux accelerators detected via `silico_gpu`, while using discrete VRAM on discrete CUDA/ROCm GPUs) and can be overridden with `gpu_memory_mode: :auto | :discrete | :unified` or `DFM_GPU_MEMORY_MODE`.
+GPU unified vs discrete host-buffer memory mode defaults to `:auto` (probing zero-copy host-wrapped memory on Metal and unified-memory Linux CUDA accelerators detected via `silico_gpu`, while using native device allocation on discrete CUDA and AMD ROCm/HIP GPUs) and can be overridden with `gpu_memory_mode: :auto | :discrete | :unified` or `DFM_GPU_MEMORY_MODE`.
 
 On heterogeneous CPUs, CPU worker scheduling defaults to `:auto` (using `silico_cpu` to align thread counts with physical cores and cgroup quotas, setting `QOS_CLASS_USER_INITIATED` on macOS, and automatically pinning Linux CPU execution away from marginal low-capacity efficiency cores when they degrade work-stealing) and can be overridden via `config :dark_flame_master, cpu_scheduling: :auto | :performance | :all` or `DFM_CPU_SCHEDULING`.
 
@@ -227,8 +227,8 @@ To point at another installation instead of auto-discovery (`PATH`, `~/.local/bi
 
 ## Platform Support & Known Limitations
 
-- **Tested**: macOS (`aarch64` CPU and Metal GPU), Linux (`x86_64` and `aarch64` CPU).
-- **Experimental**: NVIDIA CUDA, AMD ROCm, and multi-GPU (`device_id >= 1`) are cross-compiled and not yet runtime-tested on physical hardware.
+- **Tested**: macOS (`aarch64` CPU and Metal GPU), Linux (`x86_64` and `aarch64` CPU across 4 KiB and 16 KiB page kernels), and AMD ROCm/HIP GPU (RDNA 2 APU with ROCm 7.1 and `HSA_OVERRIDE_GFX_VERSION=10.3.0`).
+- **Experimental**: NVIDIA CUDA, AMD CDNA/RDNA 3+ GPUs, and multi-GPU (`device_id >= 1`) are cross-compiled and pending physical hardware validation.
 - **Unsupported**: `Nx.from_pointer/5`, `Nx.to_pointer/2`, `Nx.runtime_call/3`, `Nx.Defn.Kernel.print_value/2`, sub-byte integer dtypes (`:u2`, `:u4`, `:s2`, `:s4`), and `f64`/`c128` on Metal GPUs (supported on CPU).
 
 ## Running Tests & Benchmarks
