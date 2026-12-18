@@ -199,6 +199,21 @@ defmodule DarkFlameMaster.Codegen.Ops do
          {:rms_norm, _st} ->
            ["rsqrt"]
 
+         {:layer_norm, _st} ->
+           ["rsqrt"]
+
+         {:cross_entropy_soft, _st} ->
+           ["exp", "log"]
+
+         {:cross_entropy_idx, _st} ->
+           ["exp", "log"]
+
+         {:rope, _st} ->
+           []
+
+         {:split_elem, st} ->
+           Enum.flat_map(st.nodes, &node_math_imports(&1, all_nodes))
+
          {:fft, _st} ->
            ["sin", "cos"]
 
@@ -258,6 +273,14 @@ defmodule DarkFlameMaster.Codegen.Ops do
           end
         end)
 
+      {:split_elem, st} ->
+        Enum.flat_map(st.nodes, fn n ->
+          case Map.fetch(@bit_import_map, n.op) do
+            {:ok, sym} -> [sym]
+            :error -> []
+          end
+        end)
+
       {:dot_fused, st} ->
         Enum.flat_map(st.epilogue.nodes, fn n ->
           case Map.fetch(@bit_import_map, n.op) do
@@ -293,6 +316,11 @@ defmodule DarkFlameMaster.Codegen.Ops do
             n.op == :bitcast or (n.op == :remainder and Types.float_type?(n.type))
           end)
 
+        {:split_elem, st} ->
+          Enum.any?(st.nodes, fn n ->
+            n.op == :bitcast or (n.op == :remainder and Types.float_type?(n.type))
+          end)
+
         {:dot_fused, st} ->
           Enum.any?(st.epilogue.nodes, fn n ->
             n.op == :bitcast or (n.op == :remainder and Types.float_type?(n.type))
@@ -311,6 +339,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
   defp graph_uses_ftoi?(graph) do
     Enum.any?(DarkFlameMaster.Graph.all_stages(graph), fn
       {:fused_elem, st} ->
+        Enum.any?(st.nodes, &ftoi_node?(&1, graph.nodes))
+
+      {:split_elem, st} ->
         Enum.any?(st.nodes, &ftoi_node?(&1, graph.nodes))
 
       {:dot_fused, st} ->
@@ -396,6 +427,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
          ftoi_helpers ++
          Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
            {:fused_elem, st} ->
+             Enum.flat_map(st.nodes, &node_helpers/1)
+
+           {:split_elem, st} ->
              Enum.flat_map(st.nodes, &node_helpers/1)
 
            {:dot_fused, st} ->

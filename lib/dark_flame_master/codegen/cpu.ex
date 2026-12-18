@@ -141,6 +141,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
       {:fused_elem, st} ->
         st.simd?
 
+      {:split_elem, st} ->
+        st.simd?
+
       {:dot, st} ->
         (simple_gemm?(st) and not simple_float_gemm?(st)) or
           (batched_gemm?(st) and not batched_float_gemm?(st))
@@ -162,6 +165,21 @@ defmodule DarkFlameMaster.Codegen.CPU do
   defp uses_fused_cpu_parallel?(graph) do
     Enum.any?(Graph.all_stages(graph), fn
       {:rms_norm, _} ->
+        true
+
+      {:layer_norm, _} ->
+        true
+
+      {:cross_entropy_soft, _} ->
+        true
+
+      {:cross_entropy_idx, _} ->
+        true
+
+      {:rope, _} ->
+        true
+
+      {:split_elem, _} ->
         true
 
       {:softmax, _} ->
@@ -1026,6 +1044,26 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_stage({:rms_norm, st}, _all_nodes, _buf_map, _v14?) do
     emit_cpu_rms_norm(st)
+  end
+
+  defp emit_stage({:layer_norm, st}, all_nodes, _buf_map, _v14?) do
+    emit_cpu_layer_norm(st, all_nodes)
+  end
+
+  defp emit_stage({:cross_entropy_soft, st}, _all_nodes, _buf_map, _v14?) do
+    emit_cpu_cross_entropy_soft(st)
+  end
+
+  defp emit_stage({:cross_entropy_idx, st}, _all_nodes, _buf_map, _v14?) do
+    emit_cpu_cross_entropy_idx(st)
+  end
+
+  defp emit_stage({:rope, st}, _all_nodes, _buf_map, _v14?) do
+    emit_cpu_rope(st)
+  end
+
+  defp emit_stage({:split_elem, st}, all_nodes, _buf_map, _v14?) do
+    emit_cpu_split_elem(st, all_nodes)
   end
 
   defp emit_stage({:softmax, st}, _all_nodes, _buf_map, _v14?) do
@@ -2756,6 +2794,639 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 _cur_raw_#{st.id}.unsafe_free()
             else:
                 _rms_range_#{st.id}(0, _rows_#{st.id})
+    """
+    |> String.trim_trailing()
+  end
+
+  defp cpu_ln_denom_f32_expr({:static, v}), do: Types.format_literal(v, {:f, 32})
+  defp cpu_ln_denom_f32_expr({:sym, expr}), do: "Float32(#{SymDim.to_mojo_int(expr)})"
+
+  defp emit_cpu_layer_norm(st, all_nodes) do
+    rows_e = SymDim.to_mojo_int(st.rows)
+    cols_e = SymDim.to_mojo_int(st.cols)
+    denom_mean_e = cpu_ln_denom_f32_expr(st.denom_mean)
+    denom_var_e = cpu_ln_denom_f32_expr(st.denom_var)
+    eps_lit = Types.format_literal(st.eps, {:f, 32})
+    in_t = Map.get(st, :input_type, st.type)
+    t = st.type
+    gamma_t = if st.gamma, do: Map.fetch!(all_nodes, st.gamma).type, else: nil
+    beta_t = if st.beta, do: Map.fetch!(all_nodes, st.beta).type, else: nil
+
+    affine_vec =
+      "_d * _inv"
+      |> then(fn expr ->
+        if st.gamma,
+          do: "(#{expr}) * #{cpu_f32_load_vec("b_#{st.gamma}", "_c", "_W_#{st.id}", gamma_t)}",
+          else: expr
+      end)
+      |> then(fn expr ->
+        if st.beta,
+          do: "(#{expr}) + #{cpu_f32_load_vec("b_#{st.beta}", "_c", "_W_#{st.id}", beta_t)}",
+          else: expr
+      end)
+      |> cpu_f32_to_out(t)
+
+    affine_scalar =
+      "_d * _inv"
+      |> then(fn expr ->
+        if st.gamma,
+          do: "(#{expr}) * #{cpu_f32_load_scalar("b_#{st.gamma}", "_c", gamma_t)}",
+          else: expr
+      end)
+      |> then(fn expr ->
+        if st.beta,
+          do: "(#{expr}) + #{cpu_f32_load_scalar("b_#{st.beta}", "_c", beta_t)}",
+          else: expr
+      end)
+      |> cpu_f32_to_out(t)
+
+    row_body =
+      """
+              var _base = _r * _cols_#{st.id}
+              var _sum_v = SIMD[DType.float32, _W_#{st.id}](0.0)
+              var _c = 0
+              while _c + _W_#{st.id} <= _cols_#{st.id}:
+                  _sum_v += #{cpu_f32_load_vec("b_#{st.input}", "_base + _c", "_W_#{st.id}", in_t)}
+                  _c += _W_#{st.id}
+              var _sum = _sum_v.reduce_add()
+              while _c < _cols_#{st.id}:
+                  _sum += #{cpu_f32_load_scalar("b_#{st.input}", "_base + _c", in_t)}
+                  _c += 1
+              var _mean = _sum / #{denom_mean_e}
+              var _sq_v = SIMD[DType.float32, _W_#{st.id}](0.0)
+              _c = 0
+              while _c + _W_#{st.id} <= _cols_#{st.id}:
+                  var _d = #{cpu_f32_load_vec("b_#{st.input}", "_base + _c", "_W_#{st.id}", in_t)} - _mean
+                  _sq_v += _d * _d
+                  _c += _W_#{st.id}
+              var _sq = _sq_v.reduce_add()
+              while _c < _cols_#{st.id}:
+                  var _d = #{cpu_f32_load_scalar("b_#{st.input}", "_base + _c", in_t)} - _mean
+                  _sq += _d * _d
+                  _c += 1
+              var _inv = rsqrt(_sq / #{denom_var_e} + #{eps_lit})
+              _c = 0
+              while _c + _W_#{st.id} <= _cols_#{st.id}:
+                  var _d = #{cpu_f32_load_vec("b_#{st.input}", "_base + _c", "_W_#{st.id}", in_t)} - _mean
+                  b_#{st.out_node}.unsafe_store[width=_W_#{st.id}](_base + _c, #{affine_vec})
+                  _c += _W_#{st.id}
+              while _c < _cols_#{st.id}:
+                  var _d = #{cpu_f32_load_scalar("b_#{st.input}", "_base + _c", in_t)} - _mean
+                  b_#{st.out_node}[unsafe_offset=_base + _c] = #{affine_scalar}
+                  _c += 1
+      """
+      |> String.trim_trailing()
+
+    """
+        # stage #{st.id}: fused CPU LayerNorm
+        var _rows_#{st.id} = #{rows_e}
+        var _cols_#{st.id} = #{cols_e}
+        if _rows_#{st.id} > 0 and _cols_#{st.id} > 0:
+            comptime _W_#{st.id} = simd_width_of[DType.float32]() * 2
+            def _ln_range_#{st.id}(_rs: Int, _re: Int) {imm}:
+                for _r in range(_rs, _re):
+    #{indent_cpu_lines(row_body, "        ")}
+            if _rows_#{st.id} >= 32:
+                var _nw_#{st.id} = min(max(1, num_physical_cores()), _rows_#{st.id} // 4)
+                var _csize_#{st.id} = max(4, _rows_#{st.id} // (_nw_#{st.id} * 8))
+                var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                def _ln_w_#{st.id}(_t: Int) {imm}:
+                    while True:
+                        var _rs = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                        if _rs >= _rows_#{st.id}:
+                            break
+                        _ln_range_#{st.id}(_rs, min(_rows_#{st.id}, _rs + _csize_#{st.id}))
+                parallelize(_ln_w_#{st.id}, _nw_#{st.id})
+                _cur_raw_#{st.id}.unsafe_free()
+            else:
+                _ln_range_#{st.id}(0, _rows_#{st.id})
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_cross_entropy_soft(st) do
+    rows_e = SymDim.to_mojo_int(st.rows)
+    cols_e = SymDim.to_mojo_int(st.cols)
+    in_t = st.input_type
+    tgt_t = st.target_type
+    t = st.type
+
+    final_expr =
+      if st.negate? do
+        "(_st * log(_s) - _dot) if not (_st == Float32(0.0)) else (-_dot)"
+      else
+        "(_dot - _st * log(_s)) if not (_st == Float32(0.0)) else _dot"
+      end
+
+    row_body =
+      """
+              var _base = _r * _cols_#{st.id}
+              var _neginf = Float32(-1.0) / Float32(0.0)
+              var _posinf = Float32(1.0) / Float32(0.0)
+              var _m = Float32(-3.4028234e38)
+              var _s = Float32(0.0)
+              var _st = Float32(0.0)
+              var _dot = Float32(0.0)
+              var _has = False
+              var _all_ord = SIMD[DType.bool, _W_#{st.id}](fill=True)
+              var _all_ord_s = True
+              var _c = 0
+              while _c + _W_#{st.id} <= _cols_#{st.id}:
+                  var _x = #{cpu_f32_load_vec("b_#{st.logits}", "_base + _c", "_W_#{st.id}", in_t)}
+                  var _t = #{cpu_f32_load_vec("b_#{st.targets}", "_base + _c", "_W_#{st.id}", tgt_t)}
+                  _all_ord &= _x.lt(_posinf)
+                  if not _x.eq(_neginf).reduce_and():
+                      var _cm = _x.reduce_max()
+                      if not _has:
+                          _m = _cm
+                          _has = True
+                      elif _cm > _m:
+                          _s = _s * exp(_m - _cm)
+                          if not (_st == Float32(0.0)):
+                              _dot = _dot + _st * (_m - _cm)
+                          _m = _cm
+                      var _dx = _x - _m
+                      _s = _s + exp(_dx).reduce_add()
+                      _st = _st + _t.reduce_add()
+                      _dot = _dot + (~_t.eq(Float32(0.0))).select(_t * _dx, SIMD[DType.float32, _W_#{st.id}](0.0)).reduce_add()
+                  else:
+                      _st = _st + _t.reduce_add()
+                      _dot = _dot + (~_t.eq(Float32(0.0))).select(_t * _x, SIMD[DType.float32, _W_#{st.id}](0.0)).reduce_add()
+                  _c += _W_#{st.id}
+              while _c < _cols_#{st.id}:
+                  var _x = #{cpu_f32_load_scalar("b_#{st.logits}", "_base + _c", in_t)}
+                  var _t = #{cpu_f32_load_scalar("b_#{st.targets}", "_base + _c", tgt_t)}
+                  _all_ord_s = _all_ord_s and (_x < _posinf)
+                  if not (_x == _neginf):
+                      if not _has:
+                          _m = _x
+                          _has = True
+                      elif _x > _m:
+                          _s = _s * exp(_m - _x)
+                          if not (_st == Float32(0.0)):
+                              _dot = _dot + _st * (_m - _x)
+                          _m = _x
+                      var _dx = _x - _m
+                      _s = _s + exp(_dx)
+                      _st = _st + _t
+                      if not (_t == Float32(0.0)):
+                          _dot = _dot + _t * _dx
+                  else:
+                      _st = _st + _t
+                      if not (_t == Float32(0.0)):
+                          _dot = _dot + _t * _x
+                  _c += 1
+              var _res = Float32(0.0) / Float32(0.0)
+              if _has and _all_ord.reduce_and() and _all_ord_s:
+                  _res = #{final_expr}
+              b_#{st.out_node}[unsafe_offset=_r] = #{cpu_f32_to_out("_res", t)}
+      """
+      |> String.trim_trailing()
+
+    """
+        # stage #{st.id}: fused CPU online soft Cross-Entropy
+        var _rows_#{st.id} = #{rows_e}
+        var _cols_#{st.id} = #{cols_e}
+        if _rows_#{st.id} > 0 and _cols_#{st.id} > 0:
+            comptime _W_#{st.id} = simd_width_of[DType.float32]() * 2
+            def _ces_range_#{st.id}(_rs: Int, _re: Int) {imm}:
+                for _r in range(_rs, _re):
+    #{indent_cpu_lines(row_body, "        ")}
+            if _rows_#{st.id} >= 8:
+                var _nw_#{st.id} = min(max(1, num_physical_cores()), _rows_#{st.id} // 2)
+                var _csize_#{st.id} = max(1, _rows_#{st.id} // (_nw_#{st.id} * 4))
+                var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                def _ces_w_#{st.id}(_t: Int) {imm}:
+                    while True:
+                        var _rs = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                        if _rs >= _rows_#{st.id}:
+                            break
+                        _ces_range_#{st.id}(_rs, min(_rows_#{st.id}, _rs + _csize_#{st.id}))
+                parallelize(_ces_w_#{st.id}, _nw_#{st.id})
+                _cur_raw_#{st.id}.unsafe_free()
+            else:
+                _ces_range_#{st.id}(0, _rows_#{st.id})
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_cross_entropy_idx(st) do
+    rows_e = SymDim.to_mojo_int(st.rows)
+    cols_e = SymDim.to_mojo_int(st.cols)
+    in_t = st.input_type
+    t = st.type
+
+    clamped_idx =
+      Ops.emit_clamped_index(
+        "b_#{st.indices}[unsafe_offset=_r]",
+        st.indices_type,
+        "max(0, _cols_#{st.id} - 1)"
+      )
+
+    final_expr = if st.negate?, do: "_lse - _tl", else: "_tl - _lse"
+
+    row_body =
+      """
+              var _base = _r * _cols_#{st.id}
+              var _neginf = Float32(-1.0) / Float32(0.0)
+              var _posinf = Float32(1.0) / Float32(0.0)
+              var _m = Float32(-3.4028234e38)
+              var _s = Float32(0.0)
+              var _has = False
+              var _all_ord = SIMD[DType.bool, _W_#{st.id}](fill=True)
+              var _all_ord_s = True
+              var _c = 0
+              while _c + _W_#{st.id} <= _cols_#{st.id}:
+                  var _x = #{cpu_f32_load_vec("b_#{st.logits}", "_base + _c", "_W_#{st.id}", in_t)}
+                  _all_ord &= _x.lt(_posinf)
+                  if not _x.eq(_neginf).reduce_and():
+                      var _cm = _x.reduce_max()
+                      if not _has:
+                          _m = _cm
+                          _has = True
+                      elif _cm > _m:
+                          _s = _s * exp(_m - _cm)
+                          _m = _cm
+                      _s = _s + exp(_x - _m).reduce_add()
+                  _c += _W_#{st.id}
+              while _c < _cols_#{st.id}:
+                  var _x = #{cpu_f32_load_scalar("b_#{st.logits}", "_base + _c", in_t)}
+                  _all_ord_s = _all_ord_s and (_x < _posinf)
+                  if not (_x == _neginf):
+                      if not _has:
+                          _m = _x
+                          _has = True
+                      elif _x > _m:
+                          _s = _s * exp(_m - _x)
+                          _m = _x
+                      _s = _s + exp(_x - _m)
+                  _c += 1
+              var _res = Float32(0.0) / Float32(0.0)
+              if _has and _all_ord.reduce_and() and _all_ord_s:
+                  var _ti = #{clamped_idx}
+                  var _tl = #{cpu_f32_load_scalar("b_#{st.logits}", "_base + _ti", in_t)}
+                  var _lse = _m + log(_s)
+                  _res = #{final_expr}
+              b_#{st.out_node}[unsafe_offset=_r] = #{cpu_f32_to_out("_res", t)}
+      """
+      |> String.trim_trailing()
+
+    """
+        # stage #{st.id}: fused CPU online index Cross-Entropy
+        var _rows_#{st.id} = #{rows_e}
+        var _cols_#{st.id} = #{cols_e}
+        if _rows_#{st.id} > 0 and _cols_#{st.id} > 0:
+            comptime _W_#{st.id} = simd_width_of[DType.float32]() * 2
+            def _cei_range_#{st.id}(_rs: Int, _re: Int) {imm}:
+                for _r in range(_rs, _re):
+    #{indent_cpu_lines(row_body, "        ")}
+            if _rows_#{st.id} >= 8:
+                var _nw_#{st.id} = min(max(1, num_physical_cores()), _rows_#{st.id} // 2)
+                var _csize_#{st.id} = max(1, _rows_#{st.id} // (_nw_#{st.id} * 4))
+                var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                def _cei_w_#{st.id}(_t: Int) {imm}:
+                    while True:
+                        var _rs = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                        if _rs >= _rows_#{st.id}:
+                            break
+                        _cei_range_#{st.id}(_rs, min(_rows_#{st.id}, _rs + _csize_#{st.id}))
+                parallelize(_cei_w_#{st.id}, _nw_#{st.id})
+                _cur_raw_#{st.id}.unsafe_free()
+            else:
+                _cei_range_#{st.id}(0, _rows_#{st.id})
+    """
+    |> String.trim_trailing()
+  end
+
+  defp cpu_rope_cs_index_spec(outer_dims, cs_shape, cs_axes, row_var) do
+    rank = length(outer_dims) + 1
+    last_ax = rank - 1
+    outer_strides = Types.row_major_strides(List.to_tuple(outer_dims))
+    cs_dims = Tuple.to_list(cs_shape)
+    cs_strides = Types.row_major_strides(cs_shape)
+    axis_to_src = cs_axes |> Enum.with_index() |> Map.new()
+
+    base_terms =
+      outer_dims
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {_od, ax} ->
+        case Map.get(axis_to_src, ax) do
+          nil ->
+            []
+
+          src_ax ->
+            cd = Enum.at(cs_dims, src_ax)
+
+            if SymDim.static_eq?(cd, 1) do
+              []
+            else
+              coord = Ops.coord_expr(row_var, ax, outer_dims, outer_strides)
+              cs_st = Enum.at(cs_strides, src_ax)
+
+              if SymDim.static_eq?(cs_st, 1),
+                do: ["(#{coord})"],
+                else: ["((#{coord}) * #{SymDim.to_mojo_int(cs_st)})"]
+            end
+        end
+      end)
+
+    base_expr = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
+
+    last_unit? =
+      case Map.get(axis_to_src, last_ax) do
+        nil -> true
+        src_ax -> SymDim.static_eq?(Enum.at(cs_dims, src_ax), 1)
+      end
+
+    {base_expr, last_unit?}
+  end
+
+  defp emit_cpu_rope(st) do
+    rows_e = SymDim.to_mojo_int(st.rows)
+    half_e = SymDim.to_mojo_int(st.half)
+    t = st.type
+
+    {cos_base_e, cos_last_unit?} =
+      cpu_rope_cs_index_spec(st.outer_dims, st.cos_shape, st.cos_axes, "_r")
+
+    {sin_base_e, sin_last_unit?} =
+      cpu_rope_cs_index_spec(st.outer_dims, st.sin_shape, st.sin_axes, "_r")
+
+    row_body =
+      if st.mode == :half_split do
+        c1_v =
+          if cos_last_unit?,
+            do:
+              "SIMD[DType.float32, _W_#{st.id}](#{cpu_f32_load_scalar("b_#{st.cos}", "_cbase", t)})",
+            else: cpu_f32_load_vec("b_#{st.cos}", "_cbase + _c", "_W_#{st.id}", t)
+
+        s1_v =
+          if sin_last_unit?,
+            do:
+              "SIMD[DType.float32, _W_#{st.id}](#{cpu_f32_load_scalar("b_#{st.sin}", "_sbase", t)})",
+            else: cpu_f32_load_vec("b_#{st.sin}", "_sbase + _c", "_W_#{st.id}", t)
+
+        c2_v =
+          if st.cs_full? and not cos_last_unit?,
+            do: cpu_f32_load_vec("b_#{st.cos}", "_cbase + _half_#{st.id} + _c", "_W_#{st.id}", t),
+            else: "_c1"
+
+        s2_v =
+          if st.cs_full? and not sin_last_unit?,
+            do: cpu_f32_load_vec("b_#{st.sin}", "_sbase + _half_#{st.id} + _c", "_W_#{st.id}", t),
+            else: "_s1"
+
+        c1_s =
+          if cos_last_unit?,
+            do: cpu_f32_load_scalar("b_#{st.cos}", "_cbase", t),
+            else: cpu_f32_load_scalar("b_#{st.cos}", "_cbase + _c", t)
+
+        s1_s =
+          if sin_last_unit?,
+            do: cpu_f32_load_scalar("b_#{st.sin}", "_sbase", t),
+            else: cpu_f32_load_scalar("b_#{st.sin}", "_sbase + _c", t)
+
+        c2_s =
+          if st.cs_full? and not cos_last_unit?,
+            do: cpu_f32_load_scalar("b_#{st.cos}", "_cbase + _half_#{st.id} + _c", t),
+            else: "_c1"
+
+        s2_s =
+          if st.cs_full? and not sin_last_unit?,
+            do: cpu_f32_load_scalar("b_#{st.sin}", "_sbase + _half_#{st.id} + _c", t),
+            else: "_s1"
+
+        """
+                var _xbase = _r * (_half_#{st.id} * 2)
+                var _cbase = #{cos_base_e}
+                var _sbase = #{sin_base_e}
+                var _c = 0
+                while _c + _W_#{st.id} <= _half_#{st.id}:
+                    var _x1 = #{cpu_f32_load_vec("b_#{st.input}", "_xbase + _c", "_W_#{st.id}", t)}
+                    var _x2 = #{cpu_f32_load_vec("b_#{st.input}", "_xbase + _half_#{st.id} + _c", "_W_#{st.id}", t)}
+                    var _c1 = #{c1_v}
+                    var _s1 = #{s1_v}
+                    var _c2 = #{c2_v}
+                    var _s2 = #{s2_v}
+                    b_#{st.out_node}.unsafe_store[width=_W_#{st.id}](_xbase + _c, #{cpu_f32_to_out("_x1 * _c1 - _x2 * _s1", t)})
+                    b_#{st.out_node}.unsafe_store[width=_W_#{st.id}](_xbase + _half_#{st.id} + _c, #{cpu_f32_to_out("_x2 * _c2 + _x1 * _s2", t)})
+                    _c += _W_#{st.id}
+                while _c < _half_#{st.id}:
+                    var _x1 = #{cpu_f32_load_scalar("b_#{st.input}", "_xbase + _c", t)}
+                    var _x2 = #{cpu_f32_load_scalar("b_#{st.input}", "_xbase + _half_#{st.id} + _c", t)}
+                    var _c1 = #{c1_s}
+                    var _s1 = #{s1_s}
+                    var _c2 = #{c2_s}
+                    var _s2 = #{s2_s}
+                    b_#{st.out_node}[unsafe_offset=_xbase + _c] = #{cpu_f32_to_out("_x1 * _c1 - _x2 * _s1", t)}
+                    b_#{st.out_node}[unsafe_offset=_xbase + _half_#{st.id} + _c] = #{cpu_f32_to_out("_x2 * _c2 + _x1 * _s2", t)}
+                    _c += 1
+        """
+        |> String.trim_trailing()
+      else
+        c1_s =
+          if cos_last_unit?,
+            do: cpu_f32_load_scalar("b_#{st.cos}", "_cbase", t),
+            else: cpu_f32_load_scalar("b_#{st.cos}", "_cbase + _c", t)
+
+        s1_s =
+          if sin_last_unit?,
+            do: cpu_f32_load_scalar("b_#{st.sin}", "_sbase", t),
+            else: cpu_f32_load_scalar("b_#{st.sin}", "_sbase + _c", t)
+
+        """
+                var _xbase = _r * (_half_#{st.id} * 2)
+                var _cbase = #{cos_base_e}
+                var _sbase = #{sin_base_e}
+                var _c = 0
+                while _c < _half_#{st.id}:
+                    var _x1 = #{cpu_f32_load_scalar("b_#{st.input}", "_xbase + _c * 2", t)}
+                    var _x2 = #{cpu_f32_load_scalar("b_#{st.input}", "_xbase + _c * 2 + 1", t)}
+                    var _c1 = #{c1_s}
+                    var _s1 = #{s1_s}
+                    b_#{st.out_node}[unsafe_offset=_xbase + _c * 2] = #{cpu_f32_to_out("_x1 * _c1 - _x2 * _s1", t)}
+                    b_#{st.out_node}[unsafe_offset=_xbase + _c * 2 + 1] = #{cpu_f32_to_out("_x2 * _c1 + _x1 * _s1", t)}
+                    _c += 1
+        """
+        |> String.trim_trailing()
+      end
+
+    w_decl =
+      if st.mode == :half_split do
+        "        comptime _W_#{st.id} = simd_width_of[DType.float32]()\n"
+      else
+        ""
+      end
+
+    """
+        # stage #{st.id}: fused CPU RoPE (#{st.mode})
+        var _rows_#{st.id} = #{rows_e}
+        var _half_#{st.id} = #{half_e}
+        if _rows_#{st.id} > 0 and _half_#{st.id} > 0:
+    #{w_decl}        def _rope_range_#{st.id}(_rs: Int, _re: Int) {imm}:
+                for _r in range(_rs, _re):
+    #{indent_cpu_lines(row_body, "        ")}
+            if _rows_#{st.id} >= 64:
+                var _nw_#{st.id} = min(max(1, num_physical_cores()), _rows_#{st.id} // 8)
+                var _csize_#{st.id} = max(8, _rows_#{st.id} // (_nw_#{st.id} * 8))
+                var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                def _rope_w_#{st.id}(_t: Int) {imm}:
+                    while True:
+                        var _rs = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                        if _rs >= _rows_#{st.id}:
+                            break
+                        _rope_range_#{st.id}(_rs, min(_rows_#{st.id}, _rs + _csize_#{st.id}))
+                parallelize(_rope_w_#{st.id}, _nw_#{st.id})
+                _cur_raw_#{st.id}.unsafe_free()
+            else:
+                _rope_range_#{st.id}(0, _rows_#{st.id})
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_split_elem(st, all_nodes) do
+    dst_last_e = SymDim.to_mojo_int(st.dst_last)
+    src_last_e = SymDim.to_mojo_int(st.src_last)
+
+    rows =
+      st.shape
+      |> Tuple.to_list()
+      |> List.delete_at(tuple_size(st.shape) - 1)
+      |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+    rows_e = SymDim.to_mojo_int(rows)
+    out_nodes = Map.get(st, :out_nodes, [st.out_node])
+    scope_ids = MapSet.new(st.nodes, & &1.id)
+    buf_fn = fn id -> "b_#{id}" end
+    ref_fn = fn id -> "v_#{id}" end
+
+    direct_ext =
+      st.nodes
+      |> Enum.flat_map(fn node ->
+        if node.op == :broadcast, do: [], else: node.args
+      end)
+      |> Enum.filter(&(not MapSet.member?(scope_ids, &1)))
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    emit_body = fn width, indent ->
+      ext_loads =
+        Enum.map(direct_ext, fn eid ->
+          case Map.fetch(st.slice_inputs, eid) do
+            {:ok, off} ->
+              off_e =
+                if SymDim.static_eq?(off, 0),
+                  do: "_sbase + _c",
+                  else: "_sbase + #{SymDim.to_mojo_int(off)} + _c"
+
+              if width do
+                "#{indent}var v_#{eid} = b_#{st.src}.unsafe_load[width=#{width}](#{off_e})"
+              else
+                "#{indent}var v_#{eid} = b_#{st.src}[unsafe_offset=#{off_e}]"
+              end
+
+            :error ->
+              node = Map.fetch!(all_nodes, eid)
+
+              expr =
+                cond do
+                  width != nil and SymDim.static_eq?(Types.shape_size(node.shape), 1) ->
+                    "SIMD[#{Types.mojo_dtype(node.type)}, #{width}](b_#{eid}[unsafe_offset=0])"
+
+                  width != nil ->
+                    "b_#{eid}.unsafe_load[width=#{width}](idx)"
+
+                  SymDim.static_eq?(Types.shape_size(node.shape), 1) ->
+                    "b_#{eid}[unsafe_offset=0]"
+
+                  true ->
+                    "b_#{eid}[unsafe_offset=idx]"
+                end
+
+              "#{indent}var v_#{eid} = #{expr}"
+          end
+        end)
+
+      node_stmts =
+        Enum.map(st.nodes, fn node ->
+          expr = Ops.emit_node_expr(node, all_nodes, width, "idx", ref_fn, buf_fn)
+          "#{indent}var v_#{node.id} = #{expr}"
+        end)
+
+      stores =
+        Enum.map(out_nodes, fn oid ->
+          if width do
+            "#{indent}b_#{oid}.unsafe_store[width=#{width}](idx, v_#{oid})"
+          else
+            "#{indent}b_#{oid}[unsafe_offset=idx] = v_#{oid}"
+          end
+        end)
+
+      Enum.join(ext_loads ++ node_stmts ++ stores, "\n")
+    end
+
+    inner_row =
+      if st.simd? do
+        simd_dtype = Types.mojo_dtype(Types.compute_type(st.type))
+        stmts = emit_body.("width", "        ")
+
+        """
+        comptime nelts_#{st.id} = simd_width_of[#{simd_dtype}]()
+        for _r in range(_rs, _re):
+            var _sbase = _r * _src_last_#{st.id}
+            var _dbase = _r * _dst_last_#{st.id}
+            def _sp_row_#{st.id}[width: Int](_c: Int) {imm}:
+                var idx = _dbase + _c
+        #{stmts}
+            vectorize[nelts_#{st.id}](_dst_last_#{st.id}, _sp_row_#{st.id})
+        """
+        |> String.trim_trailing()
+      else
+        stmts = emit_body.(nil, "        ")
+
+        """
+        for _r in range(_rs, _re):
+            var _sbase = _r * _src_last_#{st.id}
+            var _dbase = _r * _dst_last_#{st.id}
+            for _c in range(_dst_last_#{st.id}):
+                var idx = _dbase + _c
+        #{stmts}
+        """
+        |> String.trim_trailing()
+      end
+
+    """
+        # stage #{st.id}: fused CPU split-slice elementwise (simd=#{st.simd?})
+        var _rows_#{st.id} = #{rows_e}
+        var _dst_last_#{st.id} = #{dst_last_e}
+        var _src_last_#{st.id} = #{src_last_e}
+        if _rows_#{st.id} > 0 and _dst_last_#{st.id} > 0:
+            def _sp_range_#{st.id}(_rs: Int, _re: Int) {imm}:
+    #{indent_cpu_lines(inner_row, "            ")}
+            if _rows_#{st.id} >= 32:
+                var _nw_#{st.id} = min(max(1, num_physical_cores()), _rows_#{st.id} // 4)
+                var _csize_#{st.id} = max(4, _rows_#{st.id} // (_nw_#{st.id} * 8))
+                var _cur_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+                _cur_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
+                var _cur_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_cur_raw_#{st.id}))
+                def _sp_w_#{st.id}(_t: Int) {imm}:
+                    while True:
+                        var _rs = Int(_cur_#{st.id}[].fetch_add(Int64(_csize_#{st.id})))
+                        if _rs >= _rows_#{st.id}:
+                            break
+                        _sp_range_#{st.id}(_rs, min(_rows_#{st.id}, _rs + _csize_#{st.id}))
+                parallelize(_sp_w_#{st.id}, _nw_#{st.id})
+                _cur_raw_#{st.id}.unsafe_free()
+            else:
+                _sp_range_#{st.id}(0, _rows_#{st.id})
     """
     |> String.trim_trailing()
   end

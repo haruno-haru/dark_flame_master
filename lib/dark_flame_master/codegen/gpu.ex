@@ -967,6 +967,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_writes({:fused_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
   defp stage_writes({:view_alias, _st}), do: []
   defp stage_writes({:rms_norm, st}), do: [st.out_node]
+  defp stage_writes({:layer_norm, st}), do: [st.out_node]
+  defp stage_writes({:cross_entropy_soft, st}), do: [st.out_node]
+  defp stage_writes({:cross_entropy_idx, st}), do: [st.out_node]
+  defp stage_writes({:rope, st}), do: [st.out_node]
+  defp stage_writes({:split_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
   defp stage_writes({:softmax, st}), do: [st.out_node]
   defp stage_writes({:flash_attention, st}), do: [st.out_node]
   defp stage_writes({:reduce, st}), do: [st.out_node]
@@ -1001,6 +1006,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_reads({:fused_elem, st}), do: st.inputs
   defp stage_reads({:view_alias, st}), do: [st.src]
   defp stage_reads({:rms_norm, st}), do: [st.input | if(st.gamma, do: [st.gamma], else: [])]
+
+  defp stage_reads({:layer_norm, st}) do
+    [st.input] ++
+      if(st.gamma, do: [st.gamma], else: []) ++
+      if(st.beta, do: [st.beta], else: [])
+  end
+
+  defp stage_reads({:cross_entropy_soft, st}), do: [st.logits, st.targets]
+  defp stage_reads({:cross_entropy_idx, st}), do: [st.logits, st.indices]
+  defp stage_reads({:rope, st}), do: [st.input, st.cos, st.sin]
+  defp stage_reads({:split_elem, st}), do: [st.src | st.extra_inputs]
   defp stage_reads({:softmax, st}), do: [st.input | if(st.mask, do: [st.mask], else: [])]
 
   defp stage_reads({:flash_attention, st}),
@@ -1120,6 +1136,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
         true
 
       {:rms_norm, _} ->
+        true
+
+      {:layer_norm, _} ->
+        true
+
+      {:cross_entropy_soft, _} ->
+        true
+
+      {:cross_entropy_idx, _} ->
         true
 
       {:reduce, st} ->
@@ -1422,6 +1447,26 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_stage_kernel({:rms_norm, st}, _all_nodes, _scratch, _cg_ctx) do
     emit_gpu_rms_norm(st)
+  end
+
+  defp emit_stage_kernel({:layer_norm, st}, all_nodes, _scratch, _cg_ctx) do
+    emit_gpu_layer_norm(st, all_nodes)
+  end
+
+  defp emit_stage_kernel({:cross_entropy_soft, st}, _all_nodes, _scratch, _cg_ctx) do
+    emit_gpu_cross_entropy_soft(st)
+  end
+
+  defp emit_stage_kernel({:cross_entropy_idx, st}, _all_nodes, _scratch, _cg_ctx) do
+    emit_gpu_cross_entropy_idx(st)
+  end
+
+  defp emit_stage_kernel({:rope, st}, _all_nodes, _scratch, _cg_ctx) do
+    emit_gpu_rope(st)
+  end
+
+  defp emit_stage_kernel({:split_elem, st}, all_nodes, _scratch, _cg_ctx) do
+    emit_gpu_split_elem(st, all_nodes)
   end
 
   defp emit_stage_kernel({:softmax, st}, _all_nodes, _scratch, _cg_ctx) do
@@ -7436,6 +7481,1148 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         {kernel, launch}
     end
+  end
+
+  defp ln_denom_f32_expr({:static, v}), do: Types.format_literal(v, {:f, 32})
+  defp ln_denom_f32_expr({:sym, expr}), do: "Float32(#{SymDim.to_mojo_int(expr)})"
+
+  defp emit_gpu_warp_reduce_sum(val_expr, slot_off, out_var) do
+    """
+        var _w_#{out_var} = warp_sum(#{val_expr})
+        var #{out_var} = _w_#{out_var}
+        comptime if _NWARPS > 1:
+            if _lane == 0:
+                _smem[unsafe_offset=#{slot_off} + _wid] = _w_#{out_var}
+            barrier()
+            #{out_var} = warp_sum(_smem[unsafe_offset=#{slot_off} + _lane] if _lane < _NWARPS else Float32(0.0))
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_layer_norm(st, all_nodes) do
+    kname = "_gpu_stage_#{st.id}"
+    rows = st.rows
+    cols = st.cols
+    cols_e = SymDim.to_mojo_int(cols)
+    in_type = Map.get(st, :input_type, st.type)
+    in_sc = Types.mojo_scalar(in_type)
+    out_sc = Types.mojo_scalar(st.type)
+    gamma_type = if st.gamma, do: Map.fetch!(all_nodes, st.gamma).type, else: nil
+    beta_type = if st.beta, do: Map.fetch!(all_nodes, st.beta).type, else: nil
+    denom_mean_e = ln_denom_f32_expr(st.denom_mean)
+    denom_var_e = ln_denom_f32_expr(st.denom_var)
+    eps_lit = Types.format_literal(st.eps, {:f, 32})
+
+    base_params =
+      ["    b_in: Pointer[#{in_sc}, MutAnyOrigin],"] ++
+        if(st.gamma,
+          do: ["    b_gamma: Pointer[#{Types.mojo_scalar(gamma_type)}, MutAnyOrigin],"],
+          else: []
+        ) ++
+        if(st.beta,
+          do: ["    b_beta: Pointer[#{Types.mojo_scalar(beta_type)}, MutAnyOrigin],"],
+          else: []
+        ) ++
+        ["    b_out: Pointer[#{out_sc}, MutAnyOrigin],"]
+
+    base_args =
+      ["d_#{st.input}"] ++
+        if(st.gamma, do: ["d_#{st.gamma}"], else: []) ++
+        if(st.beta, do: ["d_#{st.beta}"], else: []) ++
+        ["d_#{st.out_node}"]
+
+    affine_vec4 = fn d_expr, col_expr ->
+      s1 = "(#{d_expr}) * _inv_std"
+
+      s2 =
+        if st.gamma do
+          "(#{s1}) * #{f32_load_vec4("b_gamma", col_expr, gamma_type)}"
+        else
+          s1
+        end
+
+      s3 =
+        if st.beta do
+          "(#{s2}) + #{f32_load_vec4("b_beta", col_expr, beta_type)}"
+        else
+          s2
+        end
+
+      f32_to_out(s3, st.type)
+    end
+
+    affine_scalar = fn d_expr, col_expr ->
+      s1 = "(#{d_expr}) * _inv_std"
+
+      s2 =
+        if st.gamma do
+          "(#{s1}) * #{f32_load_scalar("b_gamma", col_expr, gamma_type)}"
+        else
+          s1
+        end
+
+      s3 =
+        if st.beta do
+          "(#{s2}) + #{f32_load_scalar("b_beta", col_expr, beta_type)}"
+        else
+          s2
+        end
+
+      f32_to_out(s3, st.type)
+    end
+
+    sum_red = emit_gpu_warp_reduce_sum("_sum", "0", "_sum_tot")
+    sq_red = emit_gpu_warp_reduce_sum("_sq", "_NWARPS", "_sq_tot")
+
+    cond do
+      SymDim.static_int?(cols) and rem(cols, 4) == 0 and cols <= 1024 ->
+        tpb = max(64, next_pow2(div(cols, 4)))
+
+        body =
+          """
+              comptime _NWARPS = #{tpb} // WARP_SIZE
+              var _row = Int(block_idx.x)
+              var _tid = Int(thread_idx.x)
+              var _lane = _tid % WARP_SIZE
+              var _wid = _tid // WARP_SIZE
+              var _base = _row * #{cols}
+              var _col = _tid * 4
+              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.SHARED]()
+              var _v = SIMD[DType.float32, 4](0.0)
+              var _sum = Float32(0.0)
+              if _col < #{cols}:
+                  _v = #{f32_load_vec4("b_in", "_base + _col", in_type)}
+                  _sum = _v.reduce_add()
+          #{sum_red}
+              var _mean = _sum_tot / #{denom_mean_e}
+              var _d = _v - _mean
+              var _sq = Float32(0.0)
+              if _col < #{cols}:
+                  _sq = (_d * _d).reduce_add()
+          #{sq_red}
+              var _inv_std = rsqrt(_sq_tot / #{denom_var_e} + #{eps_lit})
+              if _col < #{cols}:
+                  b_out.unsafe_store[width=4](_base + _col, #{affine_vec4.("_d", "_col")})
+          """
+          |> String.trim_trailing()
+
+        {params, call_args} = with_dim_params(base_params, base_args, body)
+
+        kernel =
+          """
+          def #{kname}(
+          #{Enum.join(params, "\n")}
+          ):
+          #{body}
+          """
+          |> String.trim_trailing()
+
+        launch =
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          |> guard_launch([rows])
+
+        {kernel, launch}
+
+      SymDim.static_int?(cols) and rem(cols, 4) == 0 and cols <= 2048 ->
+        tpb = 256
+
+        body =
+          """
+              comptime _NWARPS = #{tpb} // WARP_SIZE
+              var _row = Int(block_idx.x)
+              var _tid = Int(thread_idx.x)
+              var _lane = _tid % WARP_SIZE
+              var _wid = _tid // WARP_SIZE
+              var _base = _row * #{cols}
+              var _c0 = _tid * 4
+              var _c1 = _c0 + #{tpb * 4}
+              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.SHARED]()
+              var _v0 = SIMD[DType.float32, 4](0.0)
+              var _v1 = SIMD[DType.float32, 4](0.0)
+              var _sum = Float32(0.0)
+              if _c0 < #{cols}:
+                  _v0 = #{f32_load_vec4("b_in", "_base + _c0", in_type)}
+                  _sum += _v0.reduce_add()
+              if _c1 < #{cols}:
+                  _v1 = #{f32_load_vec4("b_in", "_base + _c1", in_type)}
+                  _sum += _v1.reduce_add()
+          #{sum_red}
+              var _mean = _sum_tot / #{denom_mean_e}
+              var _d0 = _v0 - _mean
+              var _d1 = _v1 - _mean
+              var _sq = Float32(0.0)
+              if _c0 < #{cols}:
+                  _sq += (_d0 * _d0).reduce_add()
+              if _c1 < #{cols}:
+                  _sq += (_d1 * _d1).reduce_add()
+          #{sq_red}
+              var _inv_std = rsqrt(_sq_tot / #{denom_var_e} + #{eps_lit})
+              if _c0 < #{cols}:
+                  b_out.unsafe_store[width=4](_base + _c0, #{affine_vec4.("_d0", "_c0")})
+              if _c1 < #{cols}:
+                  b_out.unsafe_store[width=4](_base + _c1, #{affine_vec4.("_d1", "_c1")})
+          """
+          |> String.trim_trailing()
+
+        {params, call_args} = with_dim_params(base_params, base_args, body)
+
+        kernel =
+          """
+          def #{kname}(
+          #{Enum.join(params, "\n")}
+          ):
+          #{body}
+          """
+          |> String.trim_trailing()
+
+        launch =
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          |> guard_launch([rows])
+
+        {kernel, launch}
+
+      SymDim.static_int?(cols) and rem(cols, 4) == 0 and cols <= 8192 ->
+        # Register-cached 4-vec4/thread single-read path (tpb=256 up to 4096, tpb=512 up to 8192)
+        tpb = if cols <= 4096, do: 256, else: 512
+        stride = tpb * 4
+
+        body =
+          """
+              comptime _NWARPS = #{tpb} // WARP_SIZE
+              var _row = Int(block_idx.x)
+              var _tid = Int(thread_idx.x)
+              var _lane = _tid % WARP_SIZE
+              var _wid = _tid // WARP_SIZE
+              var _base = _row * #{cols}
+              var _c0 = _tid * 4
+              var _c1 = _c0 + #{stride}
+              var _c2 = _c0 + #{stride * 2}
+              var _c3 = _c0 + #{stride * 3}
+              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.SHARED]()
+              var _v0 = SIMD[DType.float32, 4](0.0)
+              var _v1 = SIMD[DType.float32, 4](0.0)
+              var _v2 = SIMD[DType.float32, 4](0.0)
+              var _v3 = SIMD[DType.float32, 4](0.0)
+              var _sum = Float32(0.0)
+              if _c0 < #{cols}:
+                  _v0 = #{f32_load_vec4("b_in", "_base + _c0", in_type)}
+                  _sum += _v0.reduce_add()
+              if _c1 < #{cols}:
+                  _v1 = #{f32_load_vec4("b_in", "_base + _c1", in_type)}
+                  _sum += _v1.reduce_add()
+              if _c2 < #{cols}:
+                  _v2 = #{f32_load_vec4("b_in", "_base + _c2", in_type)}
+                  _sum += _v2.reduce_add()
+              if _c3 < #{cols}:
+                  _v3 = #{f32_load_vec4("b_in", "_base + _c3", in_type)}
+                  _sum += _v3.reduce_add()
+          #{sum_red}
+              var _mean = _sum_tot / #{denom_mean_e}
+              var _d0 = _v0 - _mean
+              var _d1 = _v1 - _mean
+              var _d2 = _v2 - _mean
+              var _d3 = _v3 - _mean
+              var _sq = Float32(0.0)
+              if _c0 < #{cols}:
+                  _sq += (_d0 * _d0).reduce_add()
+              if _c1 < #{cols}:
+                  _sq += (_d1 * _d1).reduce_add()
+              if _c2 < #{cols}:
+                  _sq += (_d2 * _d2).reduce_add()
+              if _c3 < #{cols}:
+                  _sq += (_d3 * _d3).reduce_add()
+          #{sq_red}
+              var _inv_std = rsqrt(_sq_tot / #{denom_var_e} + #{eps_lit})
+              if _c0 < #{cols}:
+                  b_out.unsafe_store[width=4](_base + _c0, #{affine_vec4.("_d0", "_c0")})
+              if _c1 < #{cols}:
+                  b_out.unsafe_store[width=4](_base + _c1, #{affine_vec4.("_d1", "_c1")})
+              if _c2 < #{cols}:
+                  b_out.unsafe_store[width=4](_base + _c2, #{affine_vec4.("_d2", "_c2")})
+              if _c3 < #{cols}:
+                  b_out.unsafe_store[width=4](_base + _c3, #{affine_vec4.("_d3", "_c3")})
+          """
+          |> String.trim_trailing()
+
+        {params, call_args} = with_dim_params(base_params, base_args, body)
+
+        kernel =
+          """
+          def #{kname}(
+          #{Enum.join(params, "\n")}
+          ):
+          #{body}
+          """
+          |> String.trim_trailing()
+
+        launch =
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          |> guard_launch([rows])
+
+        {kernel, launch}
+
+      SymDim.static_int?(cols) and rem(cols, 4) == 0 ->
+        # Large cols > 8192: division-free vectorized 3-pass with warp reduction
+        tpb = 256
+
+        body =
+          """
+              comptime _NWARPS = #{tpb} // WARP_SIZE
+              var _row = Int(block_idx.x)
+              var _tid = Int(thread_idx.x)
+              var _lane = _tid % WARP_SIZE
+              var _wid = _tid // WARP_SIZE
+              var _base = _row * #{cols}
+              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.SHARED]()
+              var _sum = Float32(0.0)
+              var _c = _tid * 4
+              while _c < #{cols}:
+                  var _v = #{f32_load_vec4("b_in", "_base + _c", in_type)}
+                  _sum += _v.reduce_add()
+                  _c += #{tpb * 4}
+          #{sum_red}
+              var _mean = _sum_tot / #{denom_mean_e}
+              var _sq = Float32(0.0)
+              _c = _tid * 4
+              while _c < #{cols}:
+                  var _d = #{f32_load_vec4("b_in", "_base + _c", in_type)} - _mean
+                  _sq += (_d * _d).reduce_add()
+                  _c += #{tpb * 4}
+          #{sq_red}
+              var _inv_std = rsqrt(_sq_tot / #{denom_var_e} + #{eps_lit})
+              _c = _tid * 4
+              while _c < #{cols}:
+                  var _d = #{f32_load_vec4("b_in", "_base + _c", in_type)} - _mean
+                  b_out.unsafe_store[width=4](_base + _c, #{affine_vec4.("_d", "_c")})
+                  _c += #{tpb * 4}
+          """
+          |> String.trim_trailing()
+
+        {params, call_args} = with_dim_params(base_params, base_args, body)
+
+        kernel =
+          """
+          def #{kname}(
+          #{Enum.join(params, "\n")}
+          ):
+          #{body}
+          """
+          |> String.trim_trailing()
+
+        launch =
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          |> guard_launch([rows])
+
+        {kernel, launch}
+
+      true ->
+        tpb = 256
+
+        body =
+          """
+              comptime _NWARPS = #{tpb} // WARP_SIZE
+              var _row = Int(block_idx.x)
+              var _tid = Int(thread_idx.x)
+              var _lane = _tid % WARP_SIZE
+              var _wid = _tid // WARP_SIZE
+              var _base = _row * #{cols_e}
+              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.SHARED]()
+              var _sum = Float32(0.0)
+              var _c = _tid
+              while _c < #{cols_e}:
+                  _sum += #{f32_load_scalar("b_in", "_base + _c", in_type)}
+                  _c += #{tpb}
+          #{sum_red}
+              var _mean = _sum_tot / #{denom_mean_e}
+              var _sq = Float32(0.0)
+              _c = _tid
+              while _c < #{cols_e}:
+                  var _d = #{f32_load_scalar("b_in", "_base + _c", in_type)} - _mean
+                  _sq += _d * _d
+                  _c += #{tpb}
+          #{sq_red}
+              var _inv_std = rsqrt(_sq_tot / #{denom_var_e} + #{eps_lit})
+              _c = _tid
+              while _c < #{cols_e}:
+                  var _d = #{f32_load_scalar("b_in", "_base + _c", in_type)} - _mean
+                  b_out[unsafe_offset=_base + _c] = #{affine_scalar.("_d", "_c")}
+                  _c += #{tpb}
+          """
+          |> String.trim_trailing()
+
+        {params, call_args} = with_dim_params(base_params, base_args, body)
+
+        kernel =
+          """
+          def #{kname}(
+          #{Enum.join(params, "\n")}
+          ):
+          #{body}
+          """
+          |> String.trim_trailing()
+
+        launch =
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          |> guard_launch([rows, cols])
+
+        {kernel, launch}
+    end
+  end
+
+  defp emit_gpu_cross_entropy_soft(st) do
+    kname = "_gpu_stage_#{st.id}"
+    rows = st.rows
+    cols = st.cols
+    cols_e = SymDim.to_mojo_int(cols)
+    in_sc = Types.mojo_scalar(st.input_type)
+    tgt_sc = Types.mojo_scalar(st.target_type)
+    out_sc = Types.mojo_scalar(st.type)
+    vec4? = SymDim.static_int?(cols) and rem(cols, 4) == 0
+
+    tpb =
+      if vec4? and cols <= 1024,
+        do: max(32, next_pow2(div(cols, 4))),
+        else: 256
+
+    base_params = [
+      "    b_logits: Pointer[#{in_sc}, MutAnyOrigin],",
+      "    b_targets: Pointer[#{tgt_sc}, MutAnyOrigin],",
+      "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
+    ]
+
+    base_args = ["d_#{st.logits}", "d_#{st.targets}", "d_#{st.out_node}"]
+
+    loop_body =
+      if vec4? do
+        """
+            var _all_ord = SIMD[DType.bool, 4](fill=True)
+            var _c = _tid * 4
+            while _c < #{cols}:
+                var _x = #{f32_load_vec4("b_logits", "_base + _c", st.input_type)}
+                var _t = #{f32_load_vec4("b_targets", "_base + _c", st.target_type)}
+                _all_ord &= _x.lt(_posinf)
+                if not _x.eq(_neginf).reduce_and():
+                    var _cm = _x.reduce_max()
+                    if _has == Int32(0):
+                        _m = _cm
+                        _has = Int32(1)
+                    elif _cm > _m:
+                        _s = _s * exp(_m - _cm)
+                        if not (_st == Float32(0.0)):
+                            _dot = _dot + _st * (_m - _cm)
+                        _m = _cm
+                    var _dx = _x - _m
+                    _s = _s + exp(_dx).reduce_add()
+                    _st = _st + _t.reduce_add()
+                    _dot = _dot + (~_t.eq(Float32(0.0))).select(_t * _dx, SIMD[DType.float32, 4](0.0)).reduce_add()
+                else:
+                    _st = _st + _t.reduce_add()
+                    _dot = _dot + (~_t.eq(Float32(0.0))).select(_t * _x, SIMD[DType.float32, 4](0.0)).reduce_add()
+                _c += #{tpb * 4}
+            if not _all_ord.reduce_and():
+                _m = Float32(0.0)
+                _s = Float32(0.0) / Float32(0.0)
+                _dot = Float32(0.0) / Float32(0.0)
+                _has = Int32(1)
+        """
+        |> String.trim_trailing()
+      else
+        """
+            var _all_ord = True
+            var _c = _tid
+            while _c < #{cols_e}:
+                var _x = #{f32_load_scalar("b_logits", "_base + _c", st.input_type)}
+                var _t = #{f32_load_scalar("b_targets", "_base + _c", st.target_type)}
+                _all_ord = _all_ord and (_x < _posinf)
+                if not (_x == _neginf):
+                    if _has == Int32(0):
+                        _m = _x
+                        _has = Int32(1)
+                    elif _x > _m:
+                        _s = _s * exp(_m - _x)
+                        if not (_st == Float32(0.0)):
+                            _dot = _dot + _st * (_m - _x)
+                        _m = _x
+                    var _dx = _x - _m
+                    _s = _s + exp(_dx)
+                    _st = _st + _t
+                    if not (_t == Float32(0.0)):
+                        _dot = _dot + _t * _dx
+                else:
+                    _st = _st + _t
+                    if not (_t == Float32(0.0)):
+                        _dot = _dot + _t * _x
+                _c += #{tpb}
+            if not _all_ord:
+                _m = Float32(0.0)
+                _s = Float32(0.0) / Float32(0.0)
+                _dot = Float32(0.0) / Float32(0.0)
+                _has = Int32(1)
+        """
+        |> String.trim_trailing()
+      end
+
+    final_expr =
+      if st.negate? do
+        "(_st0 * log(_s0) - _dot0) if not (_st0 == Float32(0.0)) else (-_dot0)"
+      else
+        "(_dot0 - _st0 * log(_s0)) if not (_st0 == Float32(0.0)) else _dot0"
+      end
+
+    body =
+      """
+          var _row = Int(block_idx.x)
+          var _tid = Int(thread_idx.x)
+          var _base = _row * #{cols_e}
+          var _neginf = Float32(-1.0) / Float32(0.0)
+          var _posinf = Float32(1.0) / Float32(0.0)
+          var _sm = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+          var _ss = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+          var _sst = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+          var _sdot = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+          var _shas = stack_allocation[#{tpb}, Int32, address_space=AddressSpace.SHARED]()
+          var _m = Float32(-3.4028234e38)
+          var _s = Float32(0.0)
+          var _st = Float32(0.0)
+          var _dot = Float32(0.0)
+          var _has = Int32(0)
+      #{loop_body}
+          _sm[unsafe_offset=_tid] = _m
+          _ss[unsafe_offset=_tid] = _s
+          _sst[unsafe_offset=_tid] = _st
+          _sdot[unsafe_offset=_tid] = _dot
+          _shas[unsafe_offset=_tid] = _has
+          barrier()
+          var _step = #{div(tpb, 2)}
+          while _step > 0:
+              if _tid < _step:
+                  var _ha = _shas[unsafe_offset=_tid]
+                  var _hb = _shas[unsafe_offset=_tid + _step]
+                  var _sta = _sst[unsafe_offset=_tid]
+                  var _stb = _sst[unsafe_offset=_tid + _step]
+                  var _da = _sdot[unsafe_offset=_tid]
+                  var _db = _sdot[unsafe_offset=_tid + _step]
+                  if _hb != Int32(0):
+                      if _ha == Int32(0):
+                          _sm[unsafe_offset=_tid] = _sm[unsafe_offset=_tid + _step]
+                          _ss[unsafe_offset=_tid] = _ss[unsafe_offset=_tid + _step]
+                          _sst[unsafe_offset=_tid] = _sta + _stb
+                          _sdot[unsafe_offset=_tid] = _da + _db
+                          _shas[unsafe_offset=_tid] = Int32(1)
+                      else:
+                          var _ma = _sm[unsafe_offset=_tid]
+                          var _mb = _sm[unsafe_offset=_tid + _step]
+                          var _nm = max(_ma, _mb)
+                          var _sa = _ss[unsafe_offset=_tid]
+                          var _sb = _ss[unsafe_offset=_tid + _step]
+                          var _sa_s = _sa if _ma == _nm else _sa * exp(_ma - _nm)
+                          var _sb_s = _sb if _mb == _nm else _sb * exp(_mb - _nm)
+                          var _da_s = _da if (_ma == _nm or _sta == Float32(0.0)) else _da + _sta * (_ma - _nm)
+                          var _db_s = _db if (_mb == _nm or _stb == Float32(0.0)) else _db + _stb * (_mb - _nm)
+                          _sm[unsafe_offset=_tid] = _nm
+                          _ss[unsafe_offset=_tid] = _sa_s + _sb_s
+                          _sst[unsafe_offset=_tid] = _sta + _stb
+                          _sdot[unsafe_offset=_tid] = _da_s + _db_s
+                  else:
+                      _sst[unsafe_offset=_tid] = _sta + _stb
+                      _sdot[unsafe_offset=_tid] = _da + _db
+              barrier()
+              _step //= 2
+          if _tid == 0:
+              var _res = Float32(0.0) / Float32(0.0)
+              if _shas[unsafe_offset=0] != Int32(0):
+                  var _s0 = _ss[unsafe_offset=0]
+                  var _st0 = _sst[unsafe_offset=0]
+                  var _dot0 = _sdot[unsafe_offset=0]
+                  _res = #{final_expr}
+              b_out[unsafe_offset=_row] = #{f32_to_out("_res", st.type)}
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} = with_dim_params(base_params, base_args, body)
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+      |> guard_launch([rows, cols])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_cross_entropy_idx(st) do
+    kname = "_gpu_stage_#{st.id}"
+    rows = st.rows
+    cols = st.cols
+    cols_e = SymDim.to_mojo_int(cols)
+    in_sc = Types.mojo_scalar(st.input_type)
+    idx_sc = Types.mojo_scalar(st.indices_type)
+    out_sc = Types.mojo_scalar(st.type)
+    vec4? = SymDim.static_int?(cols) and rem(cols, 4) == 0
+
+    tpb =
+      cond do
+        vec4? and cols <= 1024 -> max(32, next_pow2(div(cols, 4)))
+        vec4? and cols >= 16_384 -> 512
+        true -> 256
+      end
+
+    base_params = [
+      "    b_logits: Pointer[#{in_sc}, MutAnyOrigin],",
+      "    b_idx: Pointer[#{idx_sc}, MutAnyOrigin],",
+      "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
+    ]
+
+    base_args = ["d_#{st.logits}", "d_#{st.indices}", "d_#{st.out_node}"]
+
+    loop_body =
+      if vec4? do
+        """
+            var _all_ord = SIMD[DType.bool, 4](fill=True)
+            var _c = _tid * 4
+            while _c < #{cols}:
+                var _x = #{f32_load_vec4("b_logits", "_base + _c", st.input_type)}
+                _all_ord &= _x.lt(_posinf)
+                if not _x.eq(_neginf).reduce_and():
+                    var _cm = _x.reduce_max()
+                    if _has == Int32(0):
+                        _m = _cm
+                        _has = Int32(1)
+                    elif _cm > _m:
+                        _s = _s * exp(_m - _cm)
+                        _m = _cm
+                    _s = _s + exp(_x - _m).reduce_add()
+                _c += #{tpb * 4}
+            if not _all_ord.reduce_and():
+                _m = Float32(0.0)
+                _s = Float32(0.0) / Float32(0.0)
+                _has = Int32(1)
+        """
+        |> String.trim_trailing()
+      else
+        """
+            var _all_ord = True
+            var _c = _tid
+            while _c < #{cols_e}:
+                var _x = #{f32_load_scalar("b_logits", "_base + _c", st.input_type)}
+                _all_ord = _all_ord and (_x < _posinf)
+                if not (_x == _neginf):
+                    if _has == Int32(0):
+                        _m = _x
+                        _has = Int32(1)
+                    elif _x > _m:
+                        _s = _s * exp(_m - _x)
+                        _m = _x
+                    _s = _s + exp(_x - _m)
+                _c += #{tpb}
+            if not _all_ord:
+                _m = Float32(0.0)
+                _s = Float32(0.0) / Float32(0.0)
+                _has = Int32(1)
+        """
+        |> String.trim_trailing()
+      end
+
+    clamped_idx =
+      Ops.emit_clamped_index(
+        "b_idx[unsafe_offset=_row]",
+        st.indices_type,
+        "max(0, #{cols_e} - 1)"
+      )
+
+    final_expr = if st.negate?, do: "_lse - _tl", else: "_tl - _lse"
+
+    body =
+      """
+          var _row = Int(block_idx.x)
+          var _tid = Int(thread_idx.x)
+          var _base = _row * #{cols_e}
+          var _neginf = Float32(-1.0) / Float32(0.0)
+          var _posinf = Float32(1.0) / Float32(0.0)
+          var _sm = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+          var _ss = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+          var _shas = stack_allocation[#{tpb}, Int32, address_space=AddressSpace.SHARED]()
+          var _m = Float32(-3.4028234e38)
+          var _s = Float32(0.0)
+          var _has = Int32(0)
+      #{loop_body}
+          _sm[unsafe_offset=_tid] = _m
+          _ss[unsafe_offset=_tid] = _s
+          _shas[unsafe_offset=_tid] = _has
+          barrier()
+          var _step = #{div(tpb, 2)}
+          while _step > 0:
+              if _tid < _step:
+                  var _ha = _shas[unsafe_offset=_tid]
+                  var _hb = _shas[unsafe_offset=_tid + _step]
+                  if _hb != Int32(0):
+                      if _ha == Int32(0):
+                          _sm[unsafe_offset=_tid] = _sm[unsafe_offset=_tid + _step]
+                          _ss[unsafe_offset=_tid] = _ss[unsafe_offset=_tid + _step]
+                          _shas[unsafe_offset=_tid] = Int32(1)
+                      else:
+                          var _ma = _sm[unsafe_offset=_tid]
+                          var _mb = _sm[unsafe_offset=_tid + _step]
+                          var _nm = max(_ma, _mb)
+                          var _sa = _ss[unsafe_offset=_tid]
+                          var _sb = _ss[unsafe_offset=_tid + _step]
+                          var _sa_s = _sa if _ma == _nm else _sa * exp(_ma - _nm)
+                          var _sb_s = _sb if _mb == _nm else _sb * exp(_mb - _nm)
+                          _sm[unsafe_offset=_tid] = _nm
+                          _ss[unsafe_offset=_tid] = _sa_s + _sb_s
+              barrier()
+              _step //= 2
+          if _tid == 0:
+              var _res = Float32(0.0) / Float32(0.0)
+              if _shas[unsafe_offset=0] != Int32(0):
+                  var _ti = #{clamped_idx}
+                  var _tl = #{f32_load_scalar("b_logits", "_base + _ti", st.input_type)}
+                  var _lse = _sm[unsafe_offset=0] + log(_ss[unsafe_offset=0])
+                  _res = #{final_expr}
+              b_out[unsafe_offset=_row] = #{f32_to_out("_res", st.type)}
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} = with_dim_params(base_params, base_args, body)
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+      |> guard_launch([rows, cols])
+
+    {kernel, launch}
+  end
+
+  defp rope_cs_index_spec(outer_dims, cs_shape, cs_axes, row_var) do
+    rank = length(outer_dims) + 1
+    last_ax = rank - 1
+    outer_strides = Types.row_major_strides(List.to_tuple(outer_dims))
+    cs_dims = Tuple.to_list(cs_shape)
+    cs_strides = Types.row_major_strides(cs_shape)
+    axis_to_src = cs_axes |> Enum.with_index() |> Map.new()
+
+    base_terms =
+      outer_dims
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {_od, ax} ->
+        case Map.get(axis_to_src, ax) do
+          nil ->
+            []
+
+          src_ax ->
+            cd = Enum.at(cs_dims, src_ax)
+
+            if SymDim.static_eq?(cd, 1) do
+              []
+            else
+              od = Enum.at(outer_dims, ax)
+              os = Enum.at(outer_strides, ax)
+
+              coord =
+                cond do
+                  SymDim.static_eq?(os, 1) and SymDim.static_int?(od) and od > 0 and
+                      Bitwise.band(od, od - 1) == 0 ->
+                    "(#{row_var} & #{od - 1})"
+
+                  SymDim.static_int?(os) and os > 0 and Bitwise.band(os, os - 1) == 0 and
+                    SymDim.static_int?(od) and od > 0 and Bitwise.band(od, od - 1) == 0 ->
+                    sh = trunc(:math.log2(os))
+                    "((#{row_var} >> #{sh}) & #{od - 1})"
+
+                  true ->
+                    Ops.coord_expr(row_var, ax, outer_dims, outer_strides)
+                end
+
+              cs_st = Enum.at(cs_strides, src_ax)
+
+              if SymDim.static_eq?(cs_st, 1),
+                do: ["(#{coord})"],
+                else: ["((#{coord}) * #{SymDim.to_mojo_int(cs_st)})"]
+            end
+        end
+      end)
+
+    base_expr = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
+
+    last_unit? =
+      case Map.get(axis_to_src, last_ax) do
+        nil -> true
+        src_ax -> SymDim.static_eq?(Enum.at(cs_dims, src_ax), 1)
+      end
+
+    {base_expr, last_unit?}
+  end
+
+  defp emit_gpu_rope(st) do
+    kname = "_gpu_stage_#{st.id}"
+    sc = Types.mojo_scalar(st.type)
+    half = st.half
+    half_e = SymDim.to_mojo_int(half)
+    dim_e = SymDim.to_mojo_int(SymDim.mul(2, half))
+    total_pairs = SymDim.mul(st.rows, half)
+    total_pairs_e = SymDim.to_mojo_int(total_pairs)
+
+    {cos_base_e, cos_last_unit?} =
+      rope_cs_index_spec(st.outer_dims, st.cos_shape, st.cos_axes, "_row")
+
+    {sin_base_e, sin_last_unit?} =
+      rope_cs_index_spec(st.outer_dims, st.sin_shape, st.sin_axes, "_row")
+
+    base_params = [
+      "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+      "    b_cos: Pointer[#{sc}, MutAnyOrigin],",
+      "    b_sin: Pointer[#{sc}, MutAnyOrigin],",
+      "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+    ]
+
+    base_args = ["d_#{st.input}", "d_#{st.cos}", "d_#{st.sin}", "d_#{st.out_node}"]
+
+    vec4_vecs =
+      if st.mode == :half_split and SymDim.divisible_by?(half, @vec_width) do
+        case SymDim.div_exact(total_pairs, @vec_width) do
+          {:ok, n_vecs} -> n_vecs
+          :error -> nil
+        end
+      else
+        nil
+      end
+
+    cond do
+      vec4_vecs != nil ->
+        c1_load =
+          if cos_last_unit?,
+            do: "SIMD[DType.float32, 4](#{f32_load_scalar("b_cos", "_cbase", st.type)})",
+            else: f32_load_vec4("b_cos", "_cbase + _col", st.type)
+
+        s1_load =
+          if sin_last_unit?,
+            do: "SIMD[DType.float32, 4](#{f32_load_scalar("b_sin", "_sbase", st.type)})",
+            else: f32_load_vec4("b_sin", "_sbase + _col", st.type)
+
+        c2_load =
+          if st.cs_full? and not cos_last_unit?,
+            do: f32_load_vec4("b_cos", "_cbase + #{half_e} + _col", st.type),
+            else: "_c1"
+
+        s2_load =
+          if st.cs_full? and not sin_last_unit?,
+            do: f32_load_vec4("b_sin", "_sbase + #{half_e} + _col", st.type),
+            else: "_s1"
+
+        grid = SymDim.to_mojo_int(SymDim.ceil_div(vec4_vecs, @block_1d))
+
+        sbase_line =
+          if sin_base_e == cos_base_e,
+            do: "        var _sbase = _cbase",
+            else: "        var _sbase = #{sin_base_e}"
+
+        {row_col_lines, p_var} =
+          if SymDim.static_int?(half) and half > 0 and Bitwise.band(half, half - 1) == 0 do
+            shift = trunc(:math.log2(half))
+
+            {[
+               "        var _row = _p >> #{shift}",
+               "        var _col = _p & #{half - 1}"
+             ], "_p"}
+          else
+            {[
+               "        var _row = Int(UInt(_p) // UInt(#{half_e}))",
+               "        var _col = Int(UInt(_p) % UInt(#{half_e}))"
+             ], "_p"}
+          end
+
+        body =
+          """
+              var #{p_var} = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}
+              if #{p_var} < #{total_pairs_e}:
+          #{Enum.join(row_col_lines, "\n")}
+                  var _xbase = _row * #{dim_e}
+                  var _cbase = #{cos_base_e}
+          #{sbase_line}
+                  var _x1 = #{f32_load_vec4("b_in", "_xbase + _col", st.type)}
+                  var _x2 = #{f32_load_vec4("b_in", "_xbase + #{half_e} + _col", st.type)}
+                  var _c1 = #{c1_load}
+                  var _s1 = #{s1_load}
+                  var _c2 = #{c2_load}
+                  var _s2 = #{s2_load}
+                  var _o1 = _x1 * _c1 - _x2 * _s1
+                  var _o2 = _x2 * _c2 + _x1 * _s2
+                  b_out.unsafe_store[width=4](_xbase + _col, #{f32_to_out("_o1", st.type)})
+                  b_out.unsafe_store[width=4](_xbase + #{half_e} + _col, #{f32_to_out("_o2", st.type)})
+          """
+          |> String.trim_trailing()
+
+        {params, call_args} = with_dim_params(base_params, base_args, body)
+
+        kernel =
+          """
+          def #{kname}(
+          #{Enum.join(params, "\n")}
+          ):
+          #{body}
+          """
+          |> String.trim_trailing()
+
+        launch =
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+          |> guard_launch([total_pairs])
+
+        {kernel, launch}
+
+      true ->
+        c1_load =
+          if cos_last_unit?,
+            do: f32_load_scalar("b_cos", "_cbase", st.type),
+            else: f32_load_scalar("b_cos", "_cbase + _col", st.type)
+
+        s1_load =
+          if sin_last_unit?,
+            do: f32_load_scalar("b_sin", "_sbase", st.type),
+            else: f32_load_scalar("b_sin", "_sbase + _col", st.type)
+
+        c2_load =
+          if st.cs_full? and not cos_last_unit?,
+            do: f32_load_scalar("b_cos", "_cbase + #{half_e} + _col", st.type),
+            else: "_c1"
+
+        s2_load =
+          if st.cs_full? and not sin_last_unit?,
+            do: f32_load_scalar("b_sin", "_sbase + #{half_e} + _col", st.type),
+            else: "_s1"
+
+        {off1_e, off2_e} =
+          if st.mode == :interleaved do
+            {"_xbase + _col * 2", "_xbase + _col * 2 + 1"}
+          else
+            {"_xbase + _col", "_xbase + #{half_e} + _col"}
+          end
+
+        grid = SymDim.to_mojo_int(SymDim.ceil_div(total_pairs, @block_1d))
+
+        sbase_line_s =
+          if sin_base_e == cos_base_e,
+            do: "        var _sbase = _cbase",
+            else: "        var _sbase = #{sin_base_e}"
+
+        row_col_lines_s =
+          if SymDim.static_int?(half) and half > 0 and Bitwise.band(half, half - 1) == 0 do
+            shift = trunc(:math.log2(half))
+
+            [
+              "        var _row = _p >> #{shift}",
+              "        var _col = _p & #{half - 1}"
+            ]
+          else
+            [
+              "        var _row = Int(UInt(_p) // UInt(#{half_e}))",
+              "        var _col = Int(UInt(_p) % UInt(#{half_e}))"
+            ]
+          end
+
+        body =
+          """
+              var _p = Int(block_idx.x * block_dim.x + thread_idx.x)
+              if _p < #{total_pairs_e}:
+          #{Enum.join(row_col_lines_s, "\n")}
+                  var _xbase = _row * #{dim_e}
+                  var _cbase = #{cos_base_e}
+          #{sbase_line_s}
+                  var _x1 = #{f32_load_scalar("b_in", off1_e, st.type)}
+                  var _x2 = #{f32_load_scalar("b_in", off2_e, st.type)}
+                  var _c1 = #{c1_load}
+                  var _s1 = #{s1_load}
+                  var _c2 = #{c2_load}
+                  var _s2 = #{s2_load}
+                  var _o1 = _x1 * _c1 - _x2 * _s1
+                  var _o2 = _x2 * _c2 + _x1 * _s2
+                  b_out[unsafe_offset=#{off1_e}] = #{f32_to_out("_o1", st.type)}
+                  b_out[unsafe_offset=#{off2_e}] = #{f32_to_out("_o2", st.type)}
+          """
+          |> String.trim_trailing()
+
+        {params, call_args} = with_dim_params(base_params, base_args, body)
+
+        kernel =
+          """
+          def #{kname}(
+          #{Enum.join(params, "\n")}
+          ):
+          #{body}
+          """
+          |> String.trim_trailing()
+
+        launch =
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+          |> guard_launch([total_pairs])
+
+        {kernel, launch}
+    end
+  end
+
+  defp emit_gpu_split_elem(st, all_nodes) do
+    kname = "_gpu_stage_#{st.id}"
+    out_nodes = Map.get(st, :out_nodes, [st.out_node])
+    in_ids = [st.src | st.extra_inputs]
+    dst_last_e = SymDim.to_mojo_int(st.dst_last)
+    src_last_e = SymDim.to_mojo_int(st.src_last)
+
+    vec4_vecs =
+      if st.simd? and
+           SymDim.divisible_by?(st.dst_last, @vec_width) and
+           SymDim.divisible_by?(st.src_last, @vec_width) and
+           Enum.all?(Map.values(st.slice_inputs), &SymDim.divisible_by?(&1, @vec_width)) and
+           (not SymDim.static_int?(st.size) or SymDim.static_gte?(st.size, @vec_width)) do
+        case SymDim.div_exact(st.size, @vec_width) do
+          {:ok, n_vecs} -> n_vecs
+          :error -> nil
+        end
+      else
+        nil
+      end
+
+    w_str = if vec4_vecs != nil, do: Integer.to_string(@vec_width), else: nil
+
+    base_params =
+      Enum.map(in_ids ++ out_nodes, fn id ->
+        sc = Types.mojo_scalar(Map.fetch!(all_nodes, id).type)
+        "    b_#{id}: Pointer[#{sc}, MutAnyOrigin],"
+      end)
+
+    scope_ids = MapSet.new(st.nodes, & &1.id)
+    buf_fn = fn id -> "b_#{id}" end
+    ref_fn = fn id -> "v_#{id}" end
+
+    direct_ext =
+      st.nodes
+      |> Enum.flat_map(fn node ->
+        if node.op == :broadcast, do: [], else: node.args
+      end)
+      |> Enum.filter(&(not MapSet.member?(scope_ids, &1)))
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    ext_loads =
+      Enum.map(direct_ext, fn eid ->
+        case Map.fetch(st.slice_inputs, eid) do
+          {:ok, off} ->
+            off_expr =
+              if SymDim.static_eq?(off, 0),
+                do: "_sbase",
+                else: "_sbase + #{SymDim.to_mojo_int(off)}"
+
+            if w_str != nil do
+              "        var v_#{eid} = b_#{st.src}.unsafe_load[width=#{w_str}](#{off_expr})"
+            else
+              "        var v_#{eid} = b_#{st.src}[unsafe_offset=#{off_expr}]"
+            end
+
+          :error ->
+            node = Map.fetch!(all_nodes, eid)
+
+            expr =
+              cond do
+                w_str != nil and SymDim.static_eq?(Types.shape_size(node.shape), 1) ->
+                  "SIMD[#{Types.mojo_dtype(node.type)}, #{w_str}](b_#{eid}[unsafe_offset=0])"
+
+                w_str != nil ->
+                  "b_#{eid}.unsafe_load[width=#{w_str}](idx)"
+
+                SymDim.static_eq?(Types.shape_size(node.shape), 1) ->
+                  "b_#{eid}[unsafe_offset=0]"
+
+                true ->
+                  "b_#{eid}[unsafe_offset=idx]"
+              end
+
+            "        var v_#{eid} = #{expr}"
+        end
+      end)
+
+    node_stmts =
+      Enum.map(st.nodes, fn node ->
+        expr = Ops.emit_node_expr(node, all_nodes, w_str, "idx", ref_fn, buf_fn)
+        "        var v_#{node.id} = #{expr}"
+      end)
+
+    store_stmts =
+      Enum.map(out_nodes, fn oid ->
+        if w_str != nil do
+          "        b_#{oid}.unsafe_store[width=#{w_str}](idx, v_#{oid})"
+        else
+          "        b_#{oid}[unsafe_offset=idx] = v_#{oid}"
+        end
+      end)
+
+    {idx_line, grid} =
+      if vec4_vecs != nil do
+        {"    var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}",
+         SymDim.to_mojo_int(SymDim.ceil_div(vec4_vecs, @block_1d))}
+      else
+        {"    var idx = Int(block_idx.x * block_dim.x + thread_idx.x)",
+         SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))}
+      end
+
+    coord_lines =
+      if SymDim.static_int?(st.dst_last) and st.dst_last > 0 and
+           Bitwise.band(st.dst_last, st.dst_last - 1) == 0 do
+        sh = trunc(:math.log2(st.dst_last))
+
+        [
+          "        var _srow = idx >> #{sh}",
+          "        var _scol = idx & #{st.dst_last - 1}",
+          "        var _sbase = _srow * #{src_last_e} + _scol"
+        ]
+      else
+        [
+          "        var _srow = Int(UInt(idx) // UInt(#{dst_last_e}))",
+          "        var _scol = Int(UInt(idx) % UInt(#{dst_last_e}))",
+          "        var _sbase = _srow * #{src_last_e} + _scol"
+        ]
+      end
+
+    body =
+      ([
+         idx_line,
+         "    if idx < #{SymDim.to_mojo_int(st.size)}:"
+       ] ++ coord_lines ++ ext_loads ++ node_stmts ++ store_stmts)
+      |> Enum.join("\n")
+
+    {params, call_args} =
+      with_dim_params(
+        base_params,
+        Enum.map(in_ids ++ out_nodes, &dev_arg(&1, Map.fetch!(all_nodes, &1).type)),
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
   end
 
   defp emit_gpu_softmax(st) do

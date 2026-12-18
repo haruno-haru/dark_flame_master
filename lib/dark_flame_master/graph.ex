@@ -315,6 +315,50 @@ defmodule DarkFlameMaster.Graph do
           do: [{:gte, st.cols, 1, "RMSNorm axis must be >= 1"}],
           else: []
 
+      {:layer_norm, st} ->
+        [
+          if(not SymDim.always_positive?(st.cols),
+            do: {:gte, st.cols, 1, "LayerNorm axis must be >= 1"}
+          ),
+          case st.denom_mean do
+            {:sym, expr} ->
+              if not SymDim.always_positive?(expr),
+                do: {:gte, expr, 1, "LayerNorm mean denominator must be >= 1"}
+
+            _ ->
+              nil
+          end,
+          case st.denom_var do
+            {:sym, expr} ->
+              if not SymDim.always_positive?(expr),
+                do: {:gte, expr, 1, "LayerNorm variance denominator must be >= 1"}
+
+            _ ->
+              nil
+          end
+        ]
+        |> Enum.reject(&is_nil/1)
+
+      {:cross_entropy_soft, st} ->
+        if not SymDim.always_positive?(st.cols),
+          do: [{:gte, st.cols, 1, "Cross-entropy class axis must be >= 1"}],
+          else: []
+
+      {:cross_entropy_idx, st} ->
+        if not SymDim.always_positive?(st.cols),
+          do: [{:gte, st.cols, 1, "Cross-entropy class axis must be >= 1"}],
+          else: []
+
+      {:rope, st} ->
+        if not SymDim.always_positive?(st.half),
+          do: [{:gte, st.half, 1, "RoPE half head dimension must be >= 1"}],
+          else: []
+
+      {:split_elem, st} ->
+        if not SymDim.always_positive?(st.dst_last),
+          do: [{:gte, st.dst_last, 1, "Split elementwise axis must be >= 1"}],
+          else: []
+
       {:reduce, st} ->
         in_dims = Tuple.to_list(st.input_shape)
 
@@ -3243,6 +3287,17 @@ defmodule DarkFlameMaster.Graph do
   defp stage_input_ids({:rms_norm, st}),
     do: if(st.gamma, do: [st.input, st.gamma], else: [st.input])
 
+  defp stage_input_ids({:layer_norm, st}) do
+    [st.input] ++
+      if(st.gamma, do: [st.gamma], else: []) ++
+      if(st.beta, do: [st.beta], else: [])
+  end
+
+  defp stage_input_ids({:cross_entropy_soft, st}), do: [st.logits, st.targets]
+  defp stage_input_ids({:cross_entropy_idx, st}), do: [st.logits, st.indices]
+  defp stage_input_ids({:rope, st}), do: [st.input, st.cos, st.sin]
+  defp stage_input_ids({:split_elem, st}), do: [st.src | st.extra_inputs]
+
   defp stage_input_ids({:softmax, st}), do: if(st.mask, do: [st.input, st.mask], else: [st.input])
 
   defp stage_input_ids({:flash_attention, st}),
@@ -3386,13 +3441,17 @@ defmodule DarkFlameMaster.Graph do
   defp fuse_high_level_patterns(stages, nodes, inputs, temp_buffers, outputs, target) do
     output_ids = MapSet.new(outputs, & &1.node_id)
     {stages, elim1} = fuse_rms_norm_stages(stages, nodes, output_ids, MapSet.new())
-    {stages, elim2} = fuse_softmax_stages(stages, nodes, output_ids, elim1)
+    {stages, elim2} = fuse_layer_norm_stages(stages, nodes, output_ids, elim1)
+    {stages, elim3} = fuse_cross_entropy_stages(stages, nodes, output_ids, elim2)
+    {stages, elim4} = fuse_softmax_stages(stages, nodes, output_ids, elim3)
+    {stages, elim5} = fuse_rope_stages(stages, nodes, output_ids, elim4)
+    {stages, elim6} = fuse_split_elem_stages(stages, nodes, output_ids, elim5)
 
-    {stages, elim3} =
+    {stages, elim7} =
       if target == :gpu do
-        fuse_flash_attention_stages(stages, nodes, inputs, output_ids, elim2)
+        fuse_flash_attention_stages(stages, nodes, inputs, output_ids, elim6)
       else
-        {stages, elim2}
+        {stages, elim6}
       end
 
     renumbered =
@@ -3401,7 +3460,7 @@ defmodule DarkFlameMaster.Graph do
       |> Enum.map(fn {{kind, st}, idx} -> {kind, Map.put(st, :id, idx)} end)
 
     remaining_temps =
-      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(elim3, tmp.node_id) end)
+      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(elim7, tmp.node_id) end)
 
     existing_temp_ids = MapSet.new(remaining_temps, & &1.node_id)
     input_ids = MapSet.new(inputs, & &1.node_id)
@@ -3783,12 +3842,16 @@ defmodule DarkFlameMaster.Graph do
     end)
   end
 
-  defp match_exp_sub_max_stage?(%{nodes: st_nodes, out_node: out_id}, src_id, max_id) do
+  defp match_exp_sub_max_stage?(
+         %{nodes: st_nodes, out_node: out_id, shape: shape},
+         src_id,
+         max_id
+       ) do
     smap = Map.new(st_nodes, &{&1.id, &1})
 
     with %{op: :exp, args: [sub_id]} <- Map.get(smap, out_id),
          %{op: :subtract, args: [^src_id, mb_id]} <- Map.get(smap, sub_id),
-         %{op: :broadcast, args: [^max_id]} <- Map.get(smap, mb_id) do
+         true <- identity_bcast?(Map.get(smap, mb_id), max_id, tuple_size(shape)) do
       true
     else
       _ -> false
@@ -4075,6 +4138,2298 @@ defmodule DarkFlameMaster.Graph do
       _ ->
         :error
     end
+  end
+
+  defp single_output_stage?({:fused_elem, st}) do
+    length(Map.get(st, :out_nodes, [st.out_node])) == 1
+  end
+
+  defp find_stage_producing_any(indexed, node_id) do
+    Enum.find(indexed, fn {stage, _idx} -> node_id in stage_output_ids(stage) end)
+  end
+
+  defp can_drop_node?(nid, inside_uses, output_ids, consumers) do
+    not MapSet.member?(output_ids, nid) and Map.get(consumers, nid, 0) == inside_uses
+  end
+
+  defp eval_denom_node(id, smap) do
+    case Map.get(smap, id) do
+      %{op: :constant, value: v} when is_number(v) and v > 0 ->
+        {:ok, {:static, v * 1.0}}
+
+      %{op: :sym_constant, const_spec: {:poly, expr}} ->
+        {:ok, {:sym, expr}}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp match_div_or_inv_mul_denom(expr_id, src_id, smap) do
+    case Map.get(smap, expr_id) do
+      %{op: :divide, args: [^src_id, d_id]} ->
+        eval_denom_node(d_id, smap)
+
+      %{op: :multiply, args: [m1, m2]} ->
+        other =
+          cond do
+            m1 == src_id -> m2
+            m2 == src_id -> m1
+            true -> nil
+          end
+
+        case other && Map.get(smap, other) do
+          %{op: :constant, value: c} when is_number(c) and c > 0 ->
+            {:ok, {:static, 1.0 / c}}
+
+          %{op: :sym_constant, const_spec: {:inv, num, den}} when is_number(num) and num == 1.0 ->
+            {:ok, {:sym, den}}
+
+          _ ->
+            :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp match_scaled_plus_eps_denom(eps_id, expr_id, sum_id, smap) do
+    with {:ok, eps} when is_number(eps) and eps >= 0 <- eval_const_node(eps_id, smap) do
+      cond do
+        expr_id == sum_id ->
+          {:ok, {:static, 1.0}, eps * 1.0}
+
+        true ->
+          case match_div_or_inv_mul_denom(expr_id, sum_id, smap) do
+            {:ok, denom} -> {:ok, denom, eps * 1.0}
+            :error -> nil
+          end
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  defp match_mean_stage(
+         indexed,
+         mean_id,
+         x_id,
+         last_ax,
+         dtype,
+         output_ids,
+         consumers,
+         inside_uses
+       ) do
+    with {{:fused_elem, %{type: ^dtype} = mean_st} = mean_stage, mean_idx} <-
+           find_stage_producing_any(indexed, mean_id),
+         true <- single_output_stage?(mean_stage),
+         true <- can_drop_node?(mean_id, inside_uses, output_ids, consumers),
+         smap = Map.new(mean_st.nodes, &{&1.id, &1}),
+         [sum_id] <- mean_st.inputs,
+         {:ok, denom} <- match_div_or_inv_mul_denom(mean_st.out_node, sum_id, smap),
+         {{:reduce,
+           %{
+             op: :sum,
+             input: ^x_id,
+             axes: [^last_ax],
+             keep_axes: true,
+             type: ^dtype,
+             input_type: ^dtype
+           }}, sum_idx} <- find_stage_producing_any(indexed, sum_id),
+         true <- can_drop_node?(sum_id, 1, output_ids, consumers) do
+      {:ok, denom, [sum_idx, mean_idx], [sum_id, mean_id]}
+    else
+      _ -> :error
+    end
+  end
+
+  defp identity_bcast?(%{op: :broadcast, args: [arg], axes: axes}, expected_arg, rank) do
+    arg == expected_arg and axes == Enum.to_list(0..(rank - 1)//1)
+  end
+
+  defp identity_bcast?(_, _, _), do: false
+
+  defp identity_bcast_arg(%{op: :broadcast, args: [arg], axes: axes}, rank) do
+    if axes == Enum.to_list(0..(rank - 1)//1), do: {:ok, arg}, else: :error
+  end
+
+  defp identity_bcast_arg(_, _), do: :error
+
+  defp split_fused_elem_stage(elem_st, cut_id, drop_temps, all_nodes) do
+    orig_out_id = elem_st.out_node
+
+    if cut_id == orig_out_id do
+      {:ok, nil}
+    else
+      cut_node = Map.fetch!(all_nodes, cut_id)
+
+      if Types.shape_size(cut_node.shape) != elem_st.size do
+        :error
+      else
+        scope_map = Map.new(elem_st.nodes, &{&1.id, &1})
+        tail_ids = collect_tail_scope(orig_out_id, cut_id, scope_map, MapSet.new())
+
+        tail_nodes =
+          tail_ids
+          |> MapSet.to_list()
+          |> Enum.sort()
+          |> Enum.map(&Map.fetch!(all_nodes, &1))
+
+        tail_inputs =
+          tail_nodes
+          |> Enum.flat_map(& &1.args)
+          |> Enum.reject(&MapSet.member?(tail_ids, &1))
+          |> Enum.uniq()
+          |> Enum.sort()
+
+        drop_set = MapSet.new(drop_temps)
+
+        if cut_id in tail_inputs and
+             Enum.all?(tail_inputs, &(not MapSet.member?(drop_set, &1))) do
+          tail_st = %{
+            id: elem_st.id,
+            out_node: orig_out_id,
+            shape: elem_st.shape,
+            type: elem_st.type,
+            size: elem_st.size,
+            simd?: simd_compatible?(tail_nodes, all_nodes, elem_st.size),
+            nodes: tail_nodes,
+            inputs: tail_inputs
+          }
+
+          {:ok, {:fused_elem, tail_st}}
+        else
+          :error
+        end
+      end
+    end
+  end
+
+  defp collect_tail_scope(nid, cut_id, scope_map, acc) do
+    cond do
+      nid == cut_id ->
+        acc
+
+      MapSet.member?(acc, nid) ->
+        acc
+
+      true ->
+        case Map.get(scope_map, nid) do
+          nil ->
+            acc
+
+          node ->
+            acc = MapSet.put(acc, nid)
+            Enum.reduce(node.args, acc, &collect_tail_scope(&1, cut_id, scope_map, &2))
+        end
+    end
+  end
+
+  defp extract_1d_param_bcast(id, smap, cols, dtype, last_ax, all_nodes) do
+    case Map.get(smap, id) do
+      %{op: :broadcast, args: [pid], axes: axes} when is_list(axes) and axes != [] ->
+        pnode = Map.fetch!(all_nodes, pid)
+        prank = tuple_size(pnode.shape)
+
+        if not Map.has_key?(smap, pid) and
+             pnode.op not in [:constant, :sym_constant] and
+             pnode.type == dtype and
+             prank >= 1 and
+             length(axes) == prank and
+             List.last(axes) == last_ax and
+             Types.shape_size(pnode.shape) == cols and
+             elem(pnode.shape, prank - 1) == cols do
+          {:ok, pid}
+        else
+          :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  ## Automatic LayerNorm Fusion
+
+  defp fuse_layer_norm_stages(stages, nodes, output_ids, elim) do
+    consumers = count_stage_consumers(stages)
+
+    case find_layer_norm_match(stages, nodes, output_ids, consumers) do
+      nil ->
+        {stages, elim}
+
+      %{indices: drop_indices, replace_idx: rep_idx, stage: fused, drop_temps: drop_temps} = match ->
+        tail_stage = Map.get(match, :tail_stage)
+        repl = if tail_stage, do: [fused, tail_stage], else: [fused]
+        drop_set = MapSet.new(drop_indices)
+
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == rep_idx -> repl
+              MapSet.member?(drop_set, idx) -> []
+              true -> [stage]
+            end
+          end)
+
+        new_elim = Enum.reduce(drop_temps, elim, &MapSet.put(&2, &1))
+        fuse_layer_norm_stages(new_stages, nodes, output_ids, new_elim)
+    end
+  end
+
+  defp find_layer_norm_match(stages, nodes, output_ids, consumers) do
+    indexed = Enum.with_index(stages)
+
+    Enum.find_value(indexed, fn
+      {{:reduce, %{op: :sum, type: t, input_type: t, keep_axes: true} = var_sum}, var_sum_idx}
+      when t in @fast_float_types ->
+        rank = tuple_size(var_sum.input_shape)
+        last_ax = rank - 1
+        cols = elem(var_sum.input_shape, last_ax)
+
+        rows =
+          var_sum.input_shape
+          |> Tuple.to_list()
+          |> List.delete_at(last_ax)
+          |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        cols_ok? = SymDim.static_gte?(cols, 16) or not SymDim.static_int?(cols)
+
+        if rank >= 1 and var_sum.axes == [last_ax] and cols_ok? and
+             not SymDim.static_eq?(rows, 0) and
+             can_drop_node?(var_sum.input, 1, output_ids, consumers) and
+             can_drop_node?(var_sum.out_node, 1, output_ids, consumers) do
+          with {{:fused_elem, %{type: ^t} = sq_st} = sq_stage, sq_idx} <-
+                 find_stage_producing_any(indexed, var_sum.input),
+               true <- single_output_stage?(sq_stage),
+               {:ok, sq_info} <- match_ln_sq_stage(sq_st),
+               {{:fused_elem, %{type: ^t} = inv_st} = inv_stage, inv_idx} <-
+                 find_sole_consumer_stage(indexed, var_sum.out_node, var_sum_idx),
+               true <- single_output_stage?(inv_stage),
+               true <- can_drop_node?(inv_st.out_node, 1, output_ids, consumers),
+               {:ok, norm_op, denom_var, eps} <- match_ln_inv_stage(inv_st, var_sum.out_node),
+               {{:fused_elem, out_st} = out_stage, out_idx} <-
+                 find_sole_consumer_stage(indexed, inv_st.out_node, inv_idx),
+               true <- single_output_stage?(out_stage) do
+            smap = Map.new(out_st.nodes, &{&1.id, &1})
+
+            Enum.find_value(Enum.reverse(out_st.nodes), fn cut_node ->
+              out_t = cut_node.type
+
+              if cut_node.shape == var_sum.input_shape and
+                   (out_t == t or (t == {:f, 32} and out_t in [{:f, 16}, {:bf, 16}])) do
+                with {:ok, ln_out} <-
+                       match_ln_apply_node(
+                         smap,
+                         cut_node.id,
+                         cut_node.shape,
+                         sq_info,
+                         inv_st.out_node,
+                         norm_op,
+                         cols,
+                         t,
+                         out_t != t,
+                         nodes
+                       ),
+                     {:ok, x_id, denom_mean, mean_drop_idxs, mean_drop_temps} <-
+                       resolve_ln_mean_stages(
+                         indexed,
+                         sq_info,
+                         ln_out,
+                         last_ax,
+                         t,
+                         output_ids,
+                         consumers
+                       ),
+                     base_drop_temps =
+                       Enum.uniq(
+                         mean_drop_temps ++ [sq_st.out_node, var_sum.out_node, inv_st.out_node]
+                       ),
+                     {:ok, tail_stage} <-
+                       split_fused_elem_stage(out_st, cut_node.id, base_drop_temps, nodes) do
+                  tail_inputs = if tail_stage, do: elem(tail_stage, 1).inputs, else: []
+                  keep_inputs = Enum.reject([ln_out.gamma, ln_out.beta], &is_nil/1) ++ tail_inputs
+
+                  {in_id, in_type, cast_drop_idxs, cast_drop_temps} =
+                    maybe_fold_ln_input_cast(
+                      indexed,
+                      x_id,
+                      t,
+                      mean_drop_idxs ++ [sq_idx, var_sum_idx, inv_idx, out_idx],
+                      output_ids,
+                      consumers,
+                      nodes,
+                      keep_inputs
+                    )
+
+                  drop_idxs =
+                    Enum.uniq(cast_drop_idxs ++ mean_drop_idxs ++ [sq_idx, var_sum_idx, inv_idx])
+
+                  drop_temps = Enum.uniq(cast_drop_temps ++ base_drop_temps)
+
+                  fused =
+                    {:layer_norm,
+                     %{
+                       id: out_st.id,
+                       out_node: cut_node.id,
+                       input: in_id,
+                       input_type: in_type,
+                       gamma: ln_out.gamma,
+                       beta: ln_out.beta,
+                       denom_mean: denom_mean,
+                       denom_var: denom_var,
+                       eps: eps,
+                       rows: rows,
+                       cols: cols,
+                       out_shape: cut_node.shape,
+                       type: out_t,
+                       size: Types.shape_size(cut_node.shape)
+                     }}
+
+                  %{
+                    indices: drop_idxs,
+                    replace_idx: out_idx,
+                    stage: fused,
+                    tail_stage: tail_stage,
+                    drop_temps: drop_temps
+                  }
+                else
+                  _ -> nil
+                end
+              end
+            end)
+          else
+            _ -> nil
+          end
+        end
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp match_ln_sq_stage(%{nodes: st_nodes, out_node: out_id, shape: shape}) do
+    smap = Map.new(st_nodes, &{&1.id, &1})
+    rank = tuple_size(shape)
+
+    with {:ok, inner_id} <- match_square_expr(out_id, smap) do
+      case Map.get(smap, inner_id) do
+        %{op: :subtract, args: [x_id, mb_id]} ->
+          case identity_bcast_arg(Map.get(smap, mb_id), rank) do
+            {:ok, mean_id} -> {:ok, {:fused_diff, x_id, mean_id}}
+            :error -> :error
+          end
+
+        nil ->
+          {:ok, {:ext_diff, inner_id}}
+
+        _ ->
+          :error
+      end
+    end
+  end
+
+  defp match_square_expr(id, smap) do
+    case Map.get(smap, id) do
+      %{op: :multiply, args: [a, a]} ->
+        {:ok, a}
+
+      %{op: :pow, args: [a, exp_id]} ->
+        case eval_const_node(exp_id, smap) do
+          {:ok, v} when v == 2.0 -> {:ok, a}
+          _ -> :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp match_ln_inv_stage(%{nodes: st_nodes, out_node: out_id}, sum_id) do
+    smap = Map.new(st_nodes, &{&1.id, &1})
+
+    case Map.get(smap, out_id) do
+      %{op: :rsqrt, args: [add_id]} ->
+        with %{op: :add, args: [a1, a2]} <- Map.get(smap, add_id),
+             {:ok, denom, eps} <-
+               match_scaled_plus_eps_denom(a1, a2, sum_id, smap) ||
+                 match_scaled_plus_eps_denom(a2, a1, sum_id, smap) do
+          {:ok, :rsqrt, denom, eps}
+        else
+          _ -> :error
+        end
+
+      %{op: :sqrt, args: [add_id]} ->
+        with %{op: :add, args: [a1, a2]} <- Map.get(smap, add_id),
+             {:ok, denom, eps} <-
+               match_scaled_plus_eps_denom(a1, a2, sum_id, smap) ||
+                 match_scaled_plus_eps_denom(a2, a1, sum_id, smap) do
+          {:ok, :sqrt, denom, eps}
+        else
+          _ -> :error
+        end
+
+      %{op: :divide, args: [one_id, sqrt_id]} ->
+        with {:ok, v} when v == 1.0 <- eval_const_node(one_id, smap),
+             %{op: :sqrt, args: [add_id]} <- Map.get(smap, sqrt_id),
+             %{op: :add, args: [a1, a2]} <- Map.get(smap, add_id),
+             {:ok, denom, eps} <-
+               match_scaled_plus_eps_denom(a1, a2, sum_id, smap) ||
+                 match_scaled_plus_eps_denom(a2, a1, sum_id, smap) do
+          {:ok, :rsqrt, denom, eps}
+        else
+          _ -> :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp match_ln_apply_node(
+         smap,
+         out_id,
+         shape,
+         sq_info,
+         inv_id,
+         norm_op,
+         cols,
+         dtype,
+         has_cast?,
+         all_nodes
+       ) do
+    rank = tuple_size(shape)
+    last_ax = rank - 1
+
+    core_id =
+      if has_cast? do
+        case Map.get(smap, out_id) do
+          %{op: :as_type, args: [inner]} -> inner
+          _ -> nil
+        end
+      else
+        out_id
+      end
+
+    {norm_gamma_id, beta_id} =
+      case core_id && Map.get(smap, core_id) do
+        %{op: :add, args: [a, b]} ->
+          case extract_1d_param_bcast(b, smap, cols, dtype, last_ax, all_nodes) do
+            {:ok, bid} ->
+              {a, bid}
+
+            :error ->
+              case extract_1d_param_bcast(a, smap, cols, dtype, last_ax, all_nodes) do
+                {:ok, bid} -> {b, bid}
+                :error -> {core_id, nil}
+              end
+          end
+
+        _ ->
+          {core_id, nil}
+      end
+
+    is_inv_bcast = fn id ->
+      identity_bcast?(Map.get(smap, id), inv_id, rank)
+    end
+
+    match_diff_node = fn id ->
+      case sq_info do
+        {:ext_diff, diff_id} ->
+          if id == diff_id, do: {:ok, {:ext_diff, diff_id}}, else: :error
+
+        {:fused_diff, x_id, _mean2_id} ->
+          with %{op: :subtract, args: [^x_id, mb_id]} <- Map.get(smap, id),
+               {:ok, mean1_id} <- identity_bcast_arg(Map.get(smap, mb_id), rank) do
+            {:ok, {:fused_diff, x_id, mean1_id}}
+          else
+            _ -> :error
+          end
+      end
+    end
+
+    match_core = fn expr_id ->
+      case {norm_op, expr_id && Map.get(smap, expr_id)} do
+        {:rsqrt, %{op: :multiply, args: [a, b]}} ->
+          cond do
+            is_inv_bcast.(b) ->
+              case match_diff_node.(a) do
+                {:ok, d} -> {:ok, d, nil}
+                :error -> :error
+              end
+
+            is_inv_bcast.(a) ->
+              case match_diff_node.(b) do
+                {:ok, d} -> {:ok, d, nil}
+                :error -> :error
+              end
+
+            true ->
+              :error
+          end
+
+        {:sqrt, %{op: :divide, args: [a, b]}} ->
+          if is_inv_bcast.(b) do
+            case match_diff_node.(a) do
+              {:ok, d} -> {:ok, d, nil}
+              :error -> :error
+            end
+          else
+            :error
+          end
+
+        _ ->
+          :error
+      end
+    end
+
+    case match_core.(norm_gamma_id) do
+      {:ok, diff_ref, nil} ->
+        {:ok, %{diff_ref: diff_ref, gamma: nil, beta: beta_id}}
+
+      :error ->
+        case norm_gamma_id && Map.get(smap, norm_gamma_id) do
+          %{op: :multiply, args: [a, b]} ->
+            with :error <-
+                   (with {:ok, gid} <-
+                           extract_1d_param_bcast(b, smap, cols, dtype, last_ax, all_nodes),
+                         {:ok, d, nil} <- match_core.(a) do
+                      {:ok, %{diff_ref: d, gamma: gid, beta: beta_id}}
+                    else
+                      _ -> :error
+                    end),
+                 :error <-
+                   (with {:ok, gid} <-
+                           extract_1d_param_bcast(a, smap, cols, dtype, last_ax, all_nodes),
+                         {:ok, d, nil} <- match_core.(b) do
+                      {:ok, %{diff_ref: d, gamma: gid, beta: beta_id}}
+                    else
+                      _ -> :error
+                    end) do
+              if norm_op == :rsqrt do
+                match_ln_diff_times_inv_gamma(
+                  a,
+                  b,
+                  match_diff_node,
+                  is_inv_bcast,
+                  smap,
+                  cols,
+                  dtype,
+                  last_ax,
+                  all_nodes,
+                  beta_id
+                ) ||
+                  match_ln_diff_times_inv_gamma(
+                    b,
+                    a,
+                    match_diff_node,
+                    is_inv_bcast,
+                    smap,
+                    cols,
+                    dtype,
+                    last_ax,
+                    all_nodes,
+                    beta_id
+                  ) ||
+                  :error
+              else
+                :error
+              end
+            end
+
+          %{op: :divide, args: [num_id, den_id]} when norm_op == :sqrt ->
+            with true <- is_inv_bcast.(den_id),
+                 %{op: :multiply, args: [m1, m2]} <- Map.get(smap, num_id) do
+              with {:ok, gid} <-
+                     extract_1d_param_bcast(m2, smap, cols, dtype, last_ax, all_nodes),
+                   {:ok, d} <- match_diff_node.(m1) do
+                {:ok, %{diff_ref: d, gamma: gid, beta: beta_id}}
+              else
+                _ ->
+                  with {:ok, gid} <-
+                         extract_1d_param_bcast(m1, smap, cols, dtype, last_ax, all_nodes),
+                       {:ok, d} <- match_diff_node.(m2) do
+                    {:ok, %{diff_ref: d, gamma: gid, beta: beta_id}}
+                  else
+                    _ -> :error
+                  end
+              end
+            else
+              _ -> :error
+            end
+
+          _ ->
+            :error
+        end
+    end
+  end
+
+  defp match_ln_diff_times_inv_gamma(
+         diff_cand,
+         pair_cand,
+         match_diff_node,
+         is_inv_bcast,
+         smap,
+         cols,
+         dtype,
+         last_ax,
+         all_nodes,
+         beta_id
+       ) do
+    with {:ok, d} <- match_diff_node.(diff_cand),
+         %{op: :multiply, args: [m1, m2]} <- Map.get(smap, pair_cand) do
+      cond do
+        is_inv_bcast.(m1) ->
+          case extract_1d_param_bcast(m2, smap, cols, dtype, last_ax, all_nodes) do
+            {:ok, gid} -> {:ok, %{diff_ref: d, gamma: gid, beta: beta_id}}
+            :error -> nil
+          end
+
+        is_inv_bcast.(m2) ->
+          case extract_1d_param_bcast(m1, smap, cols, dtype, last_ax, all_nodes) do
+            {:ok, gid} -> {:ok, %{diff_ref: d, gamma: gid, beta: beta_id}}
+            :error -> nil
+          end
+
+        true ->
+          nil
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  defp resolve_ln_mean_stages(
+         indexed,
+         {:ext_diff, diff_id},
+         %{diff_ref: {:ext_diff, diff_id}},
+         last_ax,
+         dtype,
+         output_ids,
+         consumers
+       ) do
+    with true <- can_drop_node?(diff_id, 2, output_ids, consumers),
+         {{:fused_elem, %{type: ^dtype} = diff_st} = diff_stage, diff_idx} <-
+           find_stage_producing_any(indexed, diff_id),
+         true <- single_output_stage?(diff_stage),
+         smap = Map.new(diff_st.nodes, &{&1.id, &1}),
+         %{op: :subtract, args: [x_id, mb_id]} <- Map.get(smap, diff_st.out_node),
+         {:ok, mean_id} <- identity_bcast_arg(Map.get(smap, mb_id), tuple_size(diff_st.shape)),
+         {:ok, denom_mean, m_idxs, m_temps} <-
+           match_mean_stage(indexed, mean_id, x_id, last_ax, dtype, output_ids, consumers, 1) do
+      {:ok, x_id, denom_mean, m_idxs ++ [diff_idx], m_temps ++ [diff_id]}
+    else
+      _ -> :error
+    end
+  end
+
+  defp resolve_ln_mean_stages(
+         indexed,
+         {:fused_diff, x_id, mean2_id},
+         %{diff_ref: {:fused_diff, x_id, mean1_id}},
+         last_ax,
+         dtype,
+         output_ids,
+         consumers
+       ) do
+    if mean1_id == mean2_id do
+      with {:ok, denom_mean, m_idxs, m_temps} <-
+             match_mean_stage(indexed, mean1_id, x_id, last_ax, dtype, output_ids, consumers, 2) do
+        {:ok, x_id, denom_mean, m_idxs, m_temps}
+      end
+    else
+      with {:ok, d1, m1_idxs, m1_temps} <-
+             match_mean_stage(indexed, mean1_id, x_id, last_ax, dtype, output_ids, consumers, 1),
+           {:ok, d2, m2_idxs, m2_temps} <-
+             match_mean_stage(indexed, mean2_id, x_id, last_ax, dtype, output_ids, consumers, 1),
+           true <- d1 == d2 do
+        {:ok, x_id, d1, m1_idxs ++ m2_idxs, m1_temps ++ m2_temps}
+      else
+        _ -> :error
+      end
+    end
+  end
+
+  defp resolve_ln_mean_stages(_, _, _, _, _, _, _), do: :error
+
+  defp maybe_fold_ln_input_cast(
+         indexed,
+         x_id,
+         dtype,
+         matched_idxs,
+         output_ids,
+         consumers,
+         all_nodes,
+         tail_inputs \\ []
+       )
+
+  defp maybe_fold_ln_input_cast(
+         indexed,
+         x_id,
+         {:f, 32},
+         matched_idxs,
+         output_ids,
+         consumers,
+         all_nodes,
+         tail_inputs
+       ) do
+    if x_id in tail_inputs do
+      {x_id, {:f, 32}, [], []}
+    else
+      matched_set = MapSet.new(matched_idxs)
+
+      inside_uses =
+        Enum.count(indexed, fn {stage, idx} ->
+          MapSet.member?(matched_set, idx) and x_id in stage_input_ids(stage)
+        end)
+
+      with true <- can_drop_node?(x_id, inside_uses, output_ids, consumers),
+           {{:fused_elem, %{nodes: [%{op: :as_type, args: [orig_id]}]} = cast_st} = cast_stage,
+            cast_idx} <- find_stage_producing_any(indexed, x_id),
+           true <- single_output_stage?(cast_stage),
+           orig_node = Map.fetch!(all_nodes, orig_id),
+           true <- orig_node.type in [{:f, 16}, {:bf, 16}] do
+        {orig_id, orig_node.type, [cast_idx], [cast_st.out_node]}
+      else
+        _ -> {x_id, {:f, 32}, [], []}
+      end
+    end
+  end
+
+  defp maybe_fold_ln_input_cast(
+         _indexed,
+         x_id,
+         dtype,
+         _matched_idxs,
+         _output_ids,
+         _consumers,
+         _all_nodes,
+         _tail_inputs
+       ) do
+    {x_id, dtype, [], []}
+  end
+
+  ## Automatic Cross-Entropy Loss Fusion (Soft/One-Hot + Integer Class Indices)
+
+  defp fuse_cross_entropy_stages(stages, nodes, output_ids, elim) do
+    consumers = count_stage_consumers(stages)
+
+    case find_cross_entropy_match(stages, nodes, output_ids, consumers) do
+      nil ->
+        {stages, elim}
+
+      %{indices: drop_indices, replace_idx: rep_idx, stage: fused, drop_temps: drop_temps} = match ->
+        tail_stage = Map.get(match, :tail_stage)
+        repl = if tail_stage, do: [fused, tail_stage], else: [fused]
+        drop_set = MapSet.new(drop_indices)
+
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == rep_idx -> repl
+              MapSet.member?(drop_set, idx) -> []
+              true -> [stage]
+            end
+          end)
+
+        new_elim = Enum.reduce(drop_temps, elim, &MapSet.put(&2, &1))
+        fuse_cross_entropy_stages(new_stages, nodes, output_ids, new_elim)
+    end
+  end
+
+  defp find_cross_entropy_match(stages, nodes, output_ids, consumers) do
+    indexed = Enum.with_index(stages)
+
+    Enum.find_value(indexed, fn
+      {{:reduce, %{op: :reduce_max, type: t, input_type: t, keep_axes: true} = rmax}, rmax_idx}
+      when t in @fast_float_types ->
+        rank = tuple_size(rmax.input_shape)
+        last_ax = rank - 1
+        cols = elem(rmax.input_shape, last_ax)
+
+        rows =
+          rmax.input_shape
+          |> Tuple.to_list()
+          |> List.delete_at(last_ax)
+          |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        cols_ok? = SymDim.static_gte?(cols, 16) or not SymDim.static_int?(cols)
+
+        if rank >= 2 and rmax.axes == [last_ax] and cols_ok? and
+             not SymDim.static_eq?(rows, 0) do
+          match_ce_soft_log_softmax(
+            indexed,
+            rmax,
+            rmax_idx,
+            rows,
+            cols,
+            last_ax,
+            t,
+            nodes,
+            output_ids,
+            consumers
+          ) ||
+            match_ce_soft_log_prob(
+              indexed,
+              rmax,
+              rmax_idx,
+              rows,
+              cols,
+              last_ax,
+              t,
+              nodes,
+              output_ids,
+              consumers
+            ) ||
+            match_ce_idx_lse_minus_gather(
+              indexed,
+              rmax,
+              rmax_idx,
+              rows,
+              cols,
+              last_ax,
+              t,
+              nodes,
+              output_ids,
+              consumers
+            ) ||
+            match_ce_idx_log_softmax_gather(
+              indexed,
+              rmax,
+              rmax_idx,
+              rows,
+              cols,
+              last_ax,
+              t,
+              nodes,
+              output_ids,
+              consumers
+            )
+        end
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp match_ce_soft_log_softmax(
+         indexed,
+         rmax,
+         rmax_idx,
+         rows,
+         cols,
+         last_ax,
+         t,
+         nodes,
+         output_ids,
+         consumers
+       ) do
+    logits_id = rmax.input
+
+    with true <- can_drop_node?(rmax.out_node, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = sh_st} = sh_stage, sh_idx} <-
+           find_sole_consumer_stage(indexed, rmax.out_node, rmax_idx),
+         true <- single_output_stage?(sh_stage),
+         true <- match_sub_bcast_stage?(sh_st, logits_id, rmax.out_node),
+         true <- can_drop_node?(sh_st.out_node, 2, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = exp_st} = exp_stage, exp_idx} <-
+           find_exp_consumer(indexed, sh_st.out_node, t, sh_idx),
+         true <- single_output_stage?(exp_stage),
+         true <- can_drop_node?(exp_st.out_node, 1, output_ids, consumers),
+         {{:reduce, rsum}, rsum_idx} <-
+           find_reduce_consumer(indexed, exp_st.out_node, :sum, last_ax, t, exp_idx),
+         true <- can_drop_node?(rsum.out_node, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = log_st} = log_stage, log_idx} <-
+           find_sole_consumer_stage(indexed, rsum.out_node, rsum_idx),
+         true <- single_output_stage?(log_stage),
+         true <- match_unary_op_stage?(log_st, :log, rsum.out_node),
+         true <- can_drop_node?(log_st.out_node, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = mul_st} = mul_stage, mul_idx} <-
+           find_sole_consumer_stage(indexed, log_st.out_node, log_idx),
+         true <- single_output_stage?(mul_stage),
+         true <- can_drop_node?(mul_st.out_node, 1, output_ids, consumers),
+         {:ok, targets_id, already_neg?} <-
+           match_ce_soft_mul_log_softmax(
+             mul_st,
+             sh_st.out_node,
+             log_st.out_node,
+             rmax.input_shape,
+             t,
+             nodes
+           ),
+         {{:reduce, %{op: :sum, axes: [^last_ax], type: ^t, input_type: ^t} = ce_sum}, ce_sum_idx} <-
+           find_sole_consumer_stage(indexed, mul_st.out_node, mul_idx) do
+      {final_out_node, final_shape, final_size, rep_idx, extra_drop_idxs, extra_drop_temps,
+       negate?} =
+        maybe_fold_ce_negate(indexed, ce_sum, ce_sum_idx, already_neg?, t, output_ids, consumers)
+
+      base_idxs = [rmax_idx, sh_idx, exp_idx, rsum_idx, log_idx, mul_idx] ++ extra_drop_idxs
+
+      base_temps =
+        [
+          rmax.out_node,
+          sh_st.out_node,
+          exp_st.out_node,
+          rsum.out_node,
+          log_st.out_node,
+          mul_st.out_node
+        ] ++ extra_drop_temps
+
+      {in_logits, in_type, cast_idxs, cast_temps} =
+        maybe_fold_ln_input_cast(
+          indexed,
+          logits_id,
+          t,
+          base_idxs ++ [rep_idx],
+          output_ids,
+          consumers,
+          nodes
+        )
+
+      {in_targets, tgt_type, tcast_idxs, tcast_temps} =
+        maybe_fold_ln_input_cast(
+          indexed,
+          targets_id,
+          t,
+          base_idxs ++ [rep_idx],
+          output_ids,
+          consumers,
+          nodes
+        )
+
+      fused =
+        {:cross_entropy_soft,
+         %{
+           id: ce_sum.id,
+           out_node: final_out_node,
+           logits: in_logits,
+           targets: in_targets,
+           input_type: in_type,
+           target_type: tgt_type,
+           negate?: negate?,
+           rows: rows,
+           cols: cols,
+           out_shape: final_shape,
+           type: t,
+           size: final_size
+         }}
+
+      %{
+        indices: Enum.uniq(cast_idxs ++ tcast_idxs ++ base_idxs),
+        replace_idx: rep_idx,
+        stage: fused,
+        drop_temps: Enum.uniq(cast_temps ++ tcast_temps ++ base_temps)
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp match_ce_soft_log_prob(
+         indexed,
+         rmax,
+         rmax_idx,
+         rows,
+         cols,
+         last_ax,
+         t,
+         nodes,
+         output_ids,
+         consumers
+       ) do
+    logits_id = rmax.input
+
+    with true <- can_drop_node?(rmax.out_node, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = exp_st} = exp_stage, exp_idx} <-
+           find_sole_consumer_stage(indexed, rmax.out_node, rmax_idx),
+         true <- single_output_stage?(exp_stage),
+         true <- match_exp_sub_max_stage?(exp_st, logits_id, rmax.out_node),
+         true <- can_drop_node?(exp_st.out_node, 2, output_ids, consumers),
+         {{:reduce, rsum}, rsum_idx} <-
+           find_reduce_consumer(indexed, exp_st.out_node, :sum, last_ax, t, exp_idx),
+         true <- can_drop_node?(rsum.out_node, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = mul_st} = mul_stage, mul_idx} <-
+           find_sole_consumer_stage(indexed, rsum.out_node, rsum_idx),
+         true <- single_output_stage?(mul_stage),
+         true <- can_drop_node?(mul_st.out_node, 1, output_ids, consumers),
+         {:ok, targets_id, already_neg?} <-
+           match_ce_soft_mul_log_prob(
+             mul_st,
+             exp_st.out_node,
+             rsum.out_node,
+             rmax.input_shape,
+             t,
+             nodes
+           ),
+         {{:reduce, %{op: :sum, axes: [^last_ax], type: ^t, input_type: ^t} = ce_sum}, ce_sum_idx} <-
+           find_sole_consumer_stage(indexed, mul_st.out_node, mul_idx) do
+      {final_out_node, final_shape, final_size, rep_idx, extra_drop_idxs, extra_drop_temps,
+       negate?} =
+        maybe_fold_ce_negate(indexed, ce_sum, ce_sum_idx, already_neg?, t, output_ids, consumers)
+
+      base_idxs = [rmax_idx, exp_idx, rsum_idx, mul_idx] ++ extra_drop_idxs
+
+      base_temps =
+        [rmax.out_node, exp_st.out_node, rsum.out_node, mul_st.out_node] ++ extra_drop_temps
+
+      {in_logits, in_type, cast_idxs, cast_temps} =
+        maybe_fold_ln_input_cast(
+          indexed,
+          logits_id,
+          t,
+          base_idxs ++ [rep_idx],
+          output_ids,
+          consumers,
+          nodes
+        )
+
+      {in_targets, tgt_type, tcast_idxs, tcast_temps} =
+        maybe_fold_ln_input_cast(
+          indexed,
+          targets_id,
+          t,
+          base_idxs ++ [rep_idx],
+          output_ids,
+          consumers,
+          nodes
+        )
+
+      fused =
+        {:cross_entropy_soft,
+         %{
+           id: ce_sum.id,
+           out_node: final_out_node,
+           logits: in_logits,
+           targets: in_targets,
+           input_type: in_type,
+           target_type: tgt_type,
+           negate?: negate?,
+           rows: rows,
+           cols: cols,
+           out_shape: final_shape,
+           type: t,
+           size: final_size
+         }}
+
+      %{
+        indices: Enum.uniq(cast_idxs ++ tcast_idxs ++ base_idxs),
+        replace_idx: rep_idx,
+        stage: fused,
+        drop_temps: Enum.uniq(cast_temps ++ tcast_temps ++ base_temps)
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp match_ce_idx_lse_minus_gather(
+         indexed,
+         rmax,
+         rmax_idx,
+         rows,
+         cols,
+         last_ax,
+         t,
+         nodes,
+         output_ids,
+         consumers
+       ) do
+    logits_id = rmax.input
+
+    with true <- can_drop_node?(rmax.out_node, 2, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = exp_st} = exp_stage, exp_idx} <-
+           find_exp_sub_max_consumer(indexed, logits_id, rmax.out_node, t, rmax_idx),
+         true <- single_output_stage?(exp_stage),
+         true <- can_drop_node?(exp_st.out_node, 1, output_ids, consumers),
+         {{:reduce, rsum}, rsum_idx} <-
+           find_reduce_consumer(indexed, exp_st.out_node, :sum, last_ax, t, exp_idx),
+         true <- can_drop_node?(rsum.out_node, 1, output_ids, consumers),
+         {{:fused_elem, final_st} = final_stage, final_idx} <-
+           find_sole_consumer_stage(indexed, rsum.out_node, rsum_idx),
+         true <- single_output_stage?(final_stage) do
+      smap = Map.new(final_st.nodes, &{&1.id, &1})
+
+      Enum.find_value(Enum.reverse(final_st.nodes), fn cut_node ->
+        if cut_node.type == t and Types.shape_size(cut_node.shape) == rows do
+          with {:ok, gather_out_id, negate?} <-
+                 match_lse_minus_gathered_node(smap, cut_node.id, rmax.out_node, rsum.out_node),
+               true <- can_drop_node?(gather_out_id, 1, output_ids, consumers),
+               {:ok, idx_id, idx_type, gather_idxs, gather_temps} <-
+                 match_take_along_last_axis(
+                   indexed,
+                   gather_out_id,
+                   logits_id,
+                   rmax.input_shape,
+                   rows,
+                   nodes,
+                   output_ids,
+                   consumers
+                 ),
+               base_idxs = Enum.uniq([rmax_idx, exp_idx, rsum_idx] ++ gather_idxs),
+               base_temps =
+                 Enum.uniq(
+                   [rmax.out_node, exp_st.out_node, rsum.out_node, gather_out_id] ++ gather_temps
+                 ),
+               {:ok, tail_stage} <-
+                 split_fused_elem_stage(final_st, cut_node.id, base_temps, nodes) do
+            tail_inputs = if tail_stage, do: elem(tail_stage, 1).inputs, else: []
+
+            {in_logits, in_type, cast_idxs, cast_temps} =
+              maybe_fold_ln_input_cast(
+                indexed,
+                logits_id,
+                t,
+                base_idxs ++ [final_idx],
+                output_ids,
+                consumers,
+                nodes,
+                tail_inputs
+              )
+
+            fused =
+              {:cross_entropy_idx,
+               %{
+                 id: final_st.id,
+                 out_node: cut_node.id,
+                 logits: in_logits,
+                 indices: idx_id,
+                 input_type: in_type,
+                 indices_type: idx_type,
+                 negate?: negate?,
+                 rows: rows,
+                 cols: cols,
+                 out_shape: cut_node.shape,
+                 type: t,
+                 size: Types.shape_size(cut_node.shape)
+               }}
+
+            %{
+              indices: Enum.uniq(cast_idxs ++ base_idxs),
+              replace_idx: final_idx,
+              stage: fused,
+              tail_stage: tail_stage,
+              drop_temps: Enum.uniq(cast_temps ++ base_temps)
+            }
+          else
+            _ -> nil
+          end
+        end
+      end)
+    else
+      _ -> nil
+    end
+  end
+
+  defp match_ce_idx_log_softmax_gather(
+         indexed,
+         rmax,
+         rmax_idx,
+         rows,
+         cols,
+         last_ax,
+         t,
+         nodes,
+         output_ids,
+         consumers
+       ) do
+    logits_id = rmax.input
+
+    with true <- can_drop_node?(rmax.out_node, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = sh_st} = sh_stage, sh_idx} <-
+           find_sole_consumer_stage(indexed, rmax.out_node, rmax_idx),
+         true <- single_output_stage?(sh_stage),
+         true <- match_sub_bcast_stage?(sh_st, logits_id, rmax.out_node),
+         true <- can_drop_node?(sh_st.out_node, 2, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = exp_st} = exp_stage, exp_idx} <-
+           find_exp_consumer(indexed, sh_st.out_node, t, sh_idx),
+         true <- single_output_stage?(exp_stage),
+         true <- can_drop_node?(exp_st.out_node, 1, output_ids, consumers),
+         {{:reduce, rsum}, rsum_idx} <-
+           find_reduce_consumer(indexed, exp_st.out_node, :sum, last_ax, t, exp_idx),
+         true <- can_drop_node?(rsum.out_node, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = log_st} = log_stage, log_idx} <-
+           find_sole_consumer_stage(indexed, rsum.out_node, rsum_idx),
+         true <- single_output_stage?(log_stage),
+         true <- match_unary_op_stage?(log_st, :log, rsum.out_node),
+         true <- can_drop_node?(log_st.out_node, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = lp_st} = lp_stage, lp_idx} <-
+           find_sole_consumer_stage(indexed, log_st.out_node, log_idx),
+         true <- single_output_stage?(lp_stage),
+         true <- match_sub_bcast_stage?(lp_st, sh_st.out_node, log_st.out_node),
+         true <- can_drop_node?(lp_st.out_node, 1, output_ids, consumers),
+         {{:gather, g_st}, g_idx} <- find_sole_consumer_stage(indexed, lp_st.out_node, lp_idx),
+         {:ok, idx_id, idx_type, gather_idxs, gather_temps} <-
+           match_take_along_last_axis(
+             indexed,
+             g_st.out_node,
+             lp_st.out_node,
+             rmax.input_shape,
+             rows,
+             nodes,
+             output_ids,
+             consumers
+           ) do
+      {final_out_node, final_shape, final_size, rep_idx, extra_drop_idxs, extra_drop_temps,
+       negate?} =
+        maybe_fold_gather_squeeze_negate(indexed, g_st, g_idx, t, output_ids, consumers)
+
+      base_idxs =
+        Enum.uniq(
+          [rmax_idx, sh_idx, exp_idx, rsum_idx, log_idx, lp_idx] ++
+            Enum.reject(gather_idxs, &(&1 == rep_idx)) ++ extra_drop_idxs
+        )
+
+      base_temps =
+        Enum.uniq(
+          [
+            rmax.out_node,
+            sh_st.out_node,
+            exp_st.out_node,
+            rsum.out_node,
+            log_st.out_node,
+            lp_st.out_node
+          ] ++ gather_temps ++ extra_drop_temps
+        )
+
+      {in_logits, in_type, cast_idxs, cast_temps} =
+        maybe_fold_ln_input_cast(
+          indexed,
+          logits_id,
+          t,
+          base_idxs ++ [rep_idx],
+          output_ids,
+          consumers,
+          nodes
+        )
+
+      fused =
+        {:cross_entropy_idx,
+         %{
+           id: g_st.id,
+           out_node: final_out_node,
+           logits: in_logits,
+           indices: idx_id,
+           input_type: in_type,
+           indices_type: idx_type,
+           negate?: negate?,
+           rows: rows,
+           cols: cols,
+           out_shape: final_shape,
+           type: t,
+           size: final_size
+         }}
+
+      %{
+        indices: Enum.uniq(cast_idxs ++ base_idxs),
+        replace_idx: rep_idx,
+        stage: fused,
+        drop_temps: Enum.uniq(cast_temps ++ base_temps)
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp match_sub_bcast_stage?(%{nodes: st_nodes, out_node: out_id, shape: shape}, lhs_id, rhs_id) do
+    smap = Map.new(st_nodes, &{&1.id, &1})
+
+    with %{op: :subtract, args: [^lhs_id, rb_id]} <- Map.get(smap, out_id),
+         true <- identity_bcast?(Map.get(smap, rb_id), rhs_id, tuple_size(shape)) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp match_unary_op_stage?(%{nodes: [%{op: op, args: [arg_id]}]}, op, arg_id), do: true
+  defp match_unary_op_stage?(_, _, _), do: false
+
+  defp find_exp_consumer(indexed, src_id, dtype, after_idx) do
+    Enum.find(indexed, fn
+      {{:fused_elem, %{type: ^dtype, nodes: [%{op: :exp, args: [^src_id]}]}}, idx}
+      when idx > after_idx ->
+        true
+
+      _ ->
+        false
+    end)
+  end
+
+  defp find_exp_sub_max_consumer(indexed, src_id, max_id, dtype, after_idx) do
+    Enum.find(indexed, fn
+      {{:fused_elem, %{type: ^dtype} = st}, idx} when idx > after_idx ->
+        match_exp_sub_max_stage?(st, src_id, max_id)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp match_ce_soft_mul_log_softmax(
+         %{nodes: st_nodes, out_node: out_id},
+         sh_id,
+         log_id,
+         logits_shape,
+         t,
+         all_nodes
+       ) do
+    smap = Map.new(st_nodes, &{&1.id, &1})
+    rank = tuple_size(logits_shape)
+    {mul_id, outer_neg?} = peel_negate(out_id, smap)
+
+    with %{op: :multiply, args: [a, b]} <- Map.get(smap, mul_id) do
+      check_pair = fn lp_cand, tgt_cand ->
+        {tgt_id, tgt_neg?} = peel_negate(tgt_cand, smap)
+        tnode = Map.get(all_nodes, tgt_id)
+
+        if tnode != nil and tnode.shape == logits_shape and tnode.type == t and
+             not Map.has_key?(smap, tgt_id) do
+          case Map.get(smap, lp_cand) do
+            %{op: :subtract, args: [^sh_id, lb_id]} ->
+              if identity_bcast?(Map.get(smap, lb_id), log_id, rank) do
+                {:ok, tgt_id, outer_neg? != tgt_neg?}
+              else
+                :error
+              end
+
+            %{op: :subtract, args: [lb_id, ^sh_id]} ->
+              if identity_bcast?(Map.get(smap, lb_id), log_id, rank) do
+                {:ok, tgt_id, outer_neg? == tgt_neg?}
+              else
+                :error
+              end
+
+            _ ->
+              :error
+          end
+        else
+          :error
+        end
+      end
+
+      case check_pair.(a, b) do
+        {:ok, _, _} = ok -> ok
+        :error -> check_pair.(b, a)
+      end
+    else
+      _ -> :error
+    end
+  end
+
+  defp match_ce_soft_mul_log_prob(
+         %{nodes: st_nodes, out_node: out_id},
+         exp_id,
+         sum_id,
+         logits_shape,
+         t,
+         all_nodes
+       ) do
+    smap = Map.new(st_nodes, &{&1.id, &1})
+    rank = tuple_size(logits_shape)
+    {mul_id, outer_neg?} = peel_negate(out_id, smap)
+
+    with %{op: :multiply, args: [a, b]} <- Map.get(smap, mul_id) do
+      check_pair = fn lp_cand, tgt_cand ->
+        {tgt_id, tgt_neg?} = peel_negate(tgt_cand, smap)
+        tnode = Map.get(all_nodes, tgt_id)
+
+        with true <-
+               tnode != nil and tnode.shape == logits_shape and tnode.type == t and
+                 not Map.has_key?(smap, tgt_id),
+             %{op: :log, args: [div_id]} <- Map.get(smap, lp_cand),
+             %{op: :divide, args: [^exp_id, sb_id]} <- Map.get(smap, div_id),
+             true <- identity_bcast?(Map.get(smap, sb_id), sum_id, rank) do
+          {:ok, tgt_id, outer_neg? != tgt_neg?}
+        else
+          _ -> :error
+        end
+      end
+
+      case check_pair.(a, b) do
+        {:ok, _, _} = ok -> ok
+        :error -> check_pair.(b, a)
+      end
+    else
+      _ -> :error
+    end
+  end
+
+  defp peel_negate(id, smap) do
+    case Map.get(smap, id) do
+      %{op: :negate, args: [inner]} -> {inner, true}
+      _ -> {id, false}
+    end
+  end
+
+  defp maybe_fold_ce_negate(indexed, ce_sum, ce_sum_idx, already_neg?, t, output_ids, consumers) do
+    with true <- can_drop_node?(ce_sum.out_node, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t, nodes: [%{op: :negate, args: [arg]}]} = neg_st} = neg_stage,
+          neg_idx}
+         when arg == ce_sum.out_node <-
+           find_sole_consumer_stage(indexed, ce_sum.out_node, ce_sum_idx),
+         true <- single_output_stage?(neg_stage) do
+      {neg_st.out_node, neg_st.shape, neg_st.size, neg_idx, [ce_sum_idx], [ce_sum.out_node],
+       not already_neg?}
+    else
+      _ ->
+        {ce_sum.out_node, ce_sum.out_shape, ce_sum.size, ce_sum_idx, [], [], already_neg?}
+    end
+  end
+
+  defp match_lse_minus_gathered_node(smap, cut_id, max_id, sum_id) do
+    {inner_id, flip?} =
+      case Map.get(smap, cut_id) do
+        %{op: :negate, args: [a]} ->
+          case Map.get(smap, a) do
+            %{op: :squeeze, args: [b]} -> {b, true}
+            _ -> {a, true}
+          end
+
+        %{op: :squeeze, args: [a]} ->
+          case Map.get(smap, a) do
+            %{op: :negate, args: [b]} -> {b, true}
+            _ -> {a, false}
+          end
+
+        _ ->
+          {cut_id, false}
+      end
+
+    is_lse? = fn id ->
+      with %{op: :add, args: [a, b]} <- Map.get(smap, id) do
+        (a == max_id and match?(%{op: :log, args: [^sum_id]}, Map.get(smap, b))) or
+          (b == max_id and match?(%{op: :log, args: [^sum_id]}, Map.get(smap, a)))
+      else
+        _ -> false
+      end
+    end
+
+    case Map.get(smap, inner_id) do
+      %{op: :subtract, args: [lhs, rhs]} ->
+        cond do
+          is_lse?.(lhs) and not Map.has_key?(smap, rhs) -> {:ok, rhs, not flip?}
+          is_lse?.(rhs) and not Map.has_key?(smap, lhs) -> {:ok, lhs, flip?}
+          true -> :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp maybe_fold_gather_squeeze_negate(indexed, g_st, g_idx, t, output_ids, consumers) do
+    with true <- can_drop_node?(g_st.out_node, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = post_st} = post_stage, post_idx} <-
+           find_sole_consumer_stage(indexed, g_st.out_node, g_idx),
+         true <- single_output_stage?(post_stage),
+         {:ok, negate?} <- match_squeeze_and_or_negate(post_st, g_st.out_node) do
+      {post_st.out_node, post_st.shape, post_st.size, post_idx, [g_idx], [g_st.out_node], negate?}
+    else
+      _ ->
+        {g_st.out_node, g_st.out_shape, g_st.size, g_idx, [], [], false}
+    end
+  end
+
+  defp match_squeeze_and_or_negate(%{nodes: st_nodes, out_node: out_id}, src_id) do
+    smap = Map.new(st_nodes, &{&1.id, &1})
+
+    case Map.get(smap, out_id) do
+      %{op: :negate, args: [^src_id]} ->
+        {:ok, true}
+
+      %{op: :negate, args: [sq_id]} ->
+        if match?(%{op: :squeeze, args: [^src_id]}, Map.get(smap, sq_id)),
+          do: {:ok, true},
+          else: :error
+
+      %{op: :squeeze, args: [^src_id]} ->
+        {:ok, false}
+
+      %{op: :squeeze, args: [neg_id]} ->
+        if match?(%{op: :negate, args: [^src_id]}, Map.get(smap, neg_id)),
+          do: {:ok, true},
+          else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp match_take_along_last_axis(
+         indexed,
+         gather_out_id,
+         expected_src_id,
+         src_shape,
+         rows,
+         all_nodes,
+         output_ids,
+         consumers
+       ) do
+    rank = tuple_size(src_shape)
+    expected_axes = Enum.to_list(0..(rank - 1)//1)
+    outer_dims = src_shape |> Tuple.to_list() |> Enum.take(rank - 1)
+    expected_cat_in_shape = List.to_tuple(outer_dims ++ [1, 1])
+
+    with {{:gather, %{input: ^expected_src_id, axes: ^expected_axes} = g_st}, g_idx} <-
+           find_stage_producing_any(indexed, gather_out_id),
+         {{:concatenate, %{axis: ^rank, inputs: cat_ins} = cat_st}, cat_idx} <-
+           find_stage_producing_any(indexed, g_st.indices),
+         true <- length(cat_ins) == rank,
+         true <- Enum.all?(cat_ins, &(&1.shape == expected_cat_in_shape)),
+         {iota_ins, [last_in]} = Enum.split(cat_ins, rank - 1),
+         {idx_root_id, view_idxs, view_temps} <-
+           unwrap_droppable_view_chain(indexed, last_in.id, output_ids, consumers),
+         idx_node = Map.fetch!(all_nodes, idx_root_id),
+         true <- Types.int_type?(idx_node.type),
+         true <- compatible_gather_idx_type?(idx_node.type, cat_st.type),
+         true <- Types.shape_size(idx_node.shape) == rows,
+         protected_ids = MapSet.new([last_in.id, idx_root_id]),
+         {:ok, iota_idxs, iota_temps} <-
+           verify_take_along_iotas(indexed, iota_ins, protected_ids, output_ids, consumers) do
+      cat_drop =
+        if can_drop_node?(cat_st.out_node, 1, output_ids, consumers) do
+          {[cat_idx | Enum.uniq(iota_idxs ++ view_idxs)],
+           [cat_st.out_node | Enum.uniq(iota_temps ++ view_temps)]}
+        else
+          {[], []}
+        end
+
+      {extra_idxs, extra_temps} = cat_drop
+      {:ok, idx_root_id, idx_node.type, [g_idx | extra_idxs], extra_temps}
+    else
+      _ -> :error
+    end
+  end
+
+  defp compatible_gather_idx_type?(idx_type, cat_type) when idx_type == cat_type, do: true
+  defp compatible_gather_idx_type?({:s, w1}, {:s, w2}) when w1 <= w2, do: true
+  defp compatible_gather_idx_type?({:u, w1}, {:u, w2}) when w1 <= w2, do: true
+  defp compatible_gather_idx_type?({:u, w1}, {:s, w2}) when w1 < w2, do: true
+  defp compatible_gather_idx_type?(_, _), do: false
+
+  defp verify_take_along_iotas(indexed, iota_ins, protected_ids, output_ids, consumers) do
+    iota_ins
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, [], []}, fn {%{id: iid}, ax}, {:ok, idxs, temps} ->
+      case find_stage_producing_any(indexed, iid) do
+        {{:fused_elem, %{nodes: [%{op: :iota, axis: ^ax}]} = st} = stage, idx} ->
+          if single_output_stage?(stage) and
+               st.type in [{:s, 32}, {:s, 64}, {:u, 32}, {:u, 64}] do
+            if not MapSet.member?(protected_ids, iid) and
+                 can_drop_node?(iid, 1, output_ids, consumers) do
+              {:cont, {:ok, [idx | idxs], [st.out_node | temps]}}
+            else
+              {:cont, {:ok, idxs, temps}}
+            end
+          else
+            {:halt, :error}
+          end
+
+        _ ->
+          {:halt, :error}
+      end
+    end)
+  end
+
+  defp unwrap_droppable_view_chain(indexed, nid, output_ids, consumers) do
+    case find_stage_producing_any(indexed, nid) do
+      {{:view_alias, st}, idx} ->
+        if can_drop_node?(nid, 1, output_ids, consumers) do
+          {root, idxs, temps} =
+            unwrap_droppable_view_chain(indexed, st.src, output_ids, consumers)
+
+          {root, [idx | idxs], [nid | temps]}
+        else
+          {nid, [], []}
+        end
+
+      _ ->
+        {nid, [], []}
+    end
+  end
+
+  ## Automatic RoPE Fusion (Half-Split Forms A & B + Interleaved Form C)
+
+  defp fuse_rope_stages(stages, nodes, output_ids, elim) do
+    consumers = count_stage_consumers(stages)
+
+    case find_rope_match(stages, nodes, output_ids, consumers) do
+      nil ->
+        {stages, elim}
+
+      %{indices: drop_indices, replace_idx: rep_idx, stage: fused, drop_temps: drop_temps} ->
+        drop_set = MapSet.new(drop_indices)
+
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == rep_idx -> [fused]
+              MapSet.member?(drop_set, idx) -> []
+              true -> [stage]
+            end
+          end)
+
+        new_elim = Enum.reduce(drop_temps, elim, &MapSet.put(&2, &1))
+        fuse_rope_stages(new_stages, nodes, output_ids, new_elim)
+    end
+  end
+
+  defp find_rope_match(stages, nodes, output_ids, consumers) do
+    indexed = Enum.with_index(stages)
+
+    Enum.find_value(indexed, fn {stage, idx} ->
+      case stage do
+        {:concatenate, cat_st} ->
+          match_rope_half_split_a(indexed, cat_st, idx, nodes, output_ids, consumers)
+
+        {:fused_elem, out_st} ->
+          match_rope_half_split_b(indexed, out_st, idx, nodes, output_ids, consumers) ||
+            match_rope_interleaved(indexed, out_st, idx, nodes, output_ids, consumers)
+
+        _ ->
+          nil
+      end
+    end)
+  end
+
+  defp match_half_slice(
+         indexed,
+         nid,
+         expected_half,
+         part,
+         output_ids,
+         consumers,
+         inside_uses \\ 1
+       ) do
+    with true <- can_drop_node?(nid, inside_uses, output_ids, consumers),
+         {{:slice, sl}, sl_idx} <- find_stage_producing_any(indexed, nid),
+         true <- sl.dyn_start_ids == [],
+         true <- Enum.all?(sl.strides, &(&1 == 1)),
+         rank = tuple_size(sl.input_shape),
+         true <- rank >= 1,
+         last_ax = rank - 1,
+         src_last = elem(sl.input_shape, last_ax),
+         true <- src_last == SymDim.mul(2, expected_half),
+         true <- elem(sl.out_shape, last_ax) == expected_half,
+         true <-
+           Enum.all?(0..(last_ax - 1)//1, fn ax ->
+             Enum.at(sl.starts, ax) == {:static, 0} and
+               Enum.at(sl.lengths, ax) == elem(sl.input_shape, ax)
+           end),
+         {:ok, off} <- resolve_slice_start(Enum.at(sl.starts, last_ax), src_last, expected_half),
+         true <- (part == :first and off == 0) or (part == :second and off == expected_half) do
+      {:ok, sl.input, sl_idx}
+    else
+      _ -> :error
+    end
+  end
+
+  defp resolve_slice_start({:static, 0}, _in_d, _len), do: {:ok, 0}
+
+  defp resolve_slice_start({:clamped_static, v}, in_d, len) do
+    cond do
+      is_integer(v) and is_integer(in_d) and is_integer(len) ->
+        {:ok, min(max(v, 0), max(0, in_d - len))}
+
+      v == len and in_d == SymDim.mul(2, len) ->
+        {:ok, len}
+
+      true ->
+        :error
+    end
+  end
+
+  defp resolve_slice_start(_, _, _), do: :error
+
+  defp rope_cs_last_axis_contiguous?(cs_shape, cs_axes, last_ax) do
+    case Enum.find_index(cs_axes, &(&1 == last_ax)) do
+      nil ->
+        true
+
+      src_ax ->
+        dim = elem(cs_shape, src_ax)
+        stride = Enum.at(Types.row_major_strides(cs_shape), src_ax)
+        SymDim.static_eq?(dim, 1) or SymDim.static_eq?(stride, 1)
+    end
+  end
+
+  defp match_rope_bcast_arg(id, smap, dtype, last_ax, all_nodes) do
+    case Map.get(smap, id) do
+      %{op: :broadcast, args: [cid], axes: axes} ->
+        cnode = Map.fetch!(all_nodes, cid)
+
+        if not Map.has_key?(smap, cid) and
+             cnode.op not in [:constant, :sym_constant] and
+             cnode.type == dtype and
+             rope_cs_last_axis_contiguous?(cnode.shape, axes, last_ax) do
+          {:ok, cid, cnode.shape, axes}
+        else
+          :error
+        end
+
+      nil ->
+        cnode = Map.fetch!(all_nodes, id)
+
+        if cnode.op not in [:constant, :sym_constant] and cnode.type == dtype do
+          {:ok, id, cnode.shape, Enum.to_list(0..(tuple_size(cnode.shape) - 1)//1)}
+        else
+          :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp match_rope_mul_pair(mul_id, smap, dtype, last_ax, all_nodes) do
+    case Map.get(smap, mul_id) do
+      %{op: :multiply, args: [a, b]} ->
+        cond do
+          not Map.has_key?(smap, a) ->
+            case match_rope_bcast_arg(b, smap, dtype, last_ax, all_nodes) do
+              {:ok, cid, csh, cax} -> {:ok, a, cid, csh, cax}
+              :error -> :error
+            end
+
+          not Map.has_key?(smap, b) ->
+            case match_rope_bcast_arg(a, smap, dtype, last_ax, all_nodes) do
+              {:ok, cid, csh, cax} -> {:ok, b, cid, csh, cax}
+              :error -> :error
+            end
+
+          true ->
+            :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp match_rope_half_split_a(indexed, cat_st, cat_idx, all_nodes, output_ids, consumers) do
+    rank = tuple_size(cat_st.out_shape)
+    last_ax = rank - 1
+    t = cat_st.type
+    outer_dims = cat_st.out_shape |> Tuple.to_list() |> Enum.take(last_ax)
+    rows = Enum.reduce(outer_dims, 1, &SymDim.mul(&2, &1))
+
+    with true <- rank >= 1 and t in @fast_float_types and cat_st.axis == last_ax,
+         true <- not SymDim.static_eq?(rows, 0),
+         [%{id: o1_id, shape: sh1}, %{id: o2_id, shape: sh2}] <- cat_st.inputs,
+         true <- sh1 == sh2 and o1_id != o2_id,
+         half = elem(sh1, last_ax),
+         true <- not SymDim.static_eq?(half, 0),
+         true <- can_drop_node?(o1_id, 1, output_ids, consumers),
+         true <- can_drop_node?(o2_id, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = fe1}, fe1_idx} <- find_stage_producing_any(indexed, o1_id),
+         {{:fused_elem, %{type: ^t} = fe2}, fe2_idx} <- find_stage_producing_any(indexed, o2_id),
+         true <-
+           (fe1_idx == fe2_idx and
+              Enum.sort(stage_output_ids({:fused_elem, fe1})) == Enum.sort([o1_id, o2_id])) or
+             (fe1_idx != fe2_idx and
+                single_output_stage?({:fused_elem, fe1}) and
+                single_output_stage?({:fused_elem, fe2})),
+         smap1 = Map.new(fe1.nodes, &{&1.id, &1}),
+         smap2 = Map.new(fe2.nodes, &{&1.id, &1}),
+         %{op: :subtract, args: [m11, m12]} <- Map.get(smap1, o1_id),
+         {:ok, x1_id, cos_id, cos_shape, cos_axes} <-
+           match_rope_mul_pair(m11, smap1, t, last_ax, all_nodes),
+         {:ok, x2_id, sin_id, sin_shape, sin_axes} <-
+           match_rope_mul_pair(m12, smap1, t, last_ax, all_nodes),
+         %{op: :add, args: [m21, m22]} <- Map.get(smap2, o2_id),
+         true <-
+           match_rope_o2_add?(
+             m21,
+             m22,
+             smap2,
+             x1_id,
+             x2_id,
+             cos_id,
+             cos_shape,
+             cos_axes,
+             sin_id,
+             sin_shape,
+             sin_axes,
+             t,
+             last_ax,
+             all_nodes
+           ),
+         slice_uses = if(fe1_idx == fe2_idx, do: 1, else: 2),
+         {:ok, x_id, sl1_idx} <-
+           match_half_slice(indexed, x1_id, half, :first, output_ids, consumers, slice_uses),
+         {:ok, ^x_id, sl2_idx} <-
+           match_half_slice(indexed, x2_id, half, :second, output_ids, consumers, slice_uses) do
+      fused =
+        {:rope,
+         %{
+           id: cat_st.id,
+           out_node: cat_st.out_node,
+           input: x_id,
+           cos: cos_id,
+           sin: sin_id,
+           mode: :half_split,
+           cs_full?: false,
+           cos_shape: cos_shape,
+           cos_axes: cos_axes,
+           sin_shape: sin_shape,
+           sin_axes: sin_axes,
+           outer_dims: outer_dims,
+           rows: rows,
+           half: half,
+           out_shape: cat_st.out_shape,
+           type: t,
+           size: cat_st.size
+         }}
+
+      %{
+        indices: Enum.uniq([sl1_idx, sl2_idx, fe1_idx, fe2_idx]),
+        replace_idx: cat_idx,
+        stage: fused,
+        drop_temps: Enum.uniq([x1_id, x2_id, o1_id, o2_id])
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp match_rope_o2_add?(
+         m21,
+         m22,
+         smap,
+         x1_id,
+         x2_id,
+         cos_id,
+         cos_shape,
+         cos_axes,
+         sin_id,
+         sin_shape,
+         sin_axes,
+         t,
+         last_ax,
+         all_nodes
+       ) do
+    check = fn a, b ->
+      with {:ok, ^x2_id, ^cos_id, ^cos_shape, ^cos_axes} <-
+             match_rope_mul_pair(a, smap, t, last_ax, all_nodes),
+           {:ok, ^x1_id, ^sin_id, ^sin_shape, ^sin_axes} <-
+             match_rope_mul_pair(b, smap, t, last_ax, all_nodes) do
+        true
+      else
+        _ -> false
+      end
+    end
+
+    check.(m21, m22) or check.(m22, m21)
+  end
+
+  defp match_rope_half_split_b(indexed, out_st, out_idx, all_nodes, output_ids, consumers) do
+    t = out_st.type
+    rank = tuple_size(out_st.shape)
+    last_ax = rank - 1
+    outer_dims = out_st.shape |> Tuple.to_list() |> Enum.take(last_ax)
+    rows = Enum.reduce(outer_dims, 1, &SymDim.mul(&2, &1))
+
+    with true <-
+           rank >= 1 and t in @fast_float_types and single_output_stage?({:fused_elem, out_st}),
+         true <- not SymDim.static_eq?(rows, 0),
+         smap = Map.new(out_st.nodes, &{&1.id, &1}),
+         %{op: :add, args: [a, b]} <- Map.get(smap, out_st.out_node),
+         {:ok, p1_x, p1_c, p1_csh, p1_cax} <-
+           match_rope_mul_pair(a, smap, t, last_ax, all_nodes),
+         {:ok, p2_x, p2_c, p2_csh, p2_cax} <-
+           match_rope_mul_pair(b, smap, t, last_ax, all_nodes),
+         {:ok, x_id, cos_id, cos_shape, cos_axes, sin_id, sin_shape, sin_axes, half, drop_idxs,
+          drop_temps} <-
+           try_rope_b_order(
+             indexed,
+             p1_x,
+             p1_c,
+             p1_csh,
+             p1_cax,
+             p2_x,
+             p2_c,
+             p2_csh,
+             p2_cax,
+             last_ax,
+             t,
+             output_ids,
+             consumers
+           ) ||
+             try_rope_b_order(
+               indexed,
+               p2_x,
+               p2_c,
+               p2_csh,
+               p2_cax,
+               p1_x,
+               p1_c,
+               p1_csh,
+               p1_cax,
+               last_ax,
+               t,
+               output_ids,
+               consumers
+             ) do
+      fused =
+        {:rope,
+         %{
+           id: out_st.id,
+           out_node: out_st.out_node,
+           input: x_id,
+           cos: cos_id,
+           sin: sin_id,
+           mode: :half_split,
+           cs_full?: true,
+           cos_shape: cos_shape,
+           cos_axes: cos_axes,
+           sin_shape: sin_shape,
+           sin_axes: sin_axes,
+           outer_dims: outer_dims,
+           rows: rows,
+           half: half,
+           out_shape: out_st.shape,
+           type: t,
+           size: out_st.size
+         }}
+
+      %{
+        indices: Enum.uniq(drop_idxs),
+        replace_idx: out_idx,
+        stage: fused,
+        drop_temps: Enum.uniq(drop_temps)
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp try_rope_b_order(
+         indexed,
+         x_id,
+         cos_id,
+         cos_shape,
+         cos_axes,
+         rot_id,
+         sin_id,
+         sin_shape,
+         sin_axes,
+         last_ax,
+         t,
+         output_ids,
+         consumers
+       ) do
+    with true <- can_drop_node?(rot_id, 1, output_ids, consumers),
+         {{:concatenate,
+           %{
+             axis: ^last_ax,
+             type: ^t,
+             inputs: [%{id: neg_x2_id, shape: sh1}, %{id: x1_id, shape: sh2}]
+           }}, cat_idx} <- find_stage_producing_any(indexed, rot_id),
+         true <- sh1 == sh2,
+         half = elem(sh1, last_ax),
+         true <- not SymDim.static_eq?(half, 0),
+         true <- can_drop_node?(neg_x2_id, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t, nodes: [%{op: :negate, args: [x2_id]}]} = neg_st} = neg_stage,
+          neg_idx} <- find_stage_producing_any(indexed, neg_x2_id),
+         true <- single_output_stage?(neg_stage),
+         {:ok, ^x_id, sl1_idx} <-
+           match_half_slice(indexed, x1_id, half, :first, output_ids, consumers),
+         {:ok, ^x_id, sl2_idx} <-
+           match_half_slice(indexed, x2_id, half, :second, output_ids, consumers) do
+      {:ok, x_id, cos_id, cos_shape, cos_axes, sin_id, sin_shape, sin_axes, half,
+       [sl1_idx, sl2_idx, neg_idx, cat_idx], [x1_id, x2_id, neg_st.out_node, rot_id]}
+    else
+      _ -> nil
+    end
+  end
+
+  defp match_rope_interleaved(indexed, out_st, out_idx, all_nodes, output_ids, consumers) do
+    t = out_st.type
+    rank = tuple_size(out_st.shape)
+    last_ax = rank - 1
+    outer_dims = out_st.shape |> Tuple.to_list() |> Enum.take(last_ax)
+    rows = Enum.reduce(outer_dims, 1, &SymDim.mul(&2, &1))
+
+    with true <-
+           rank >= 1 and t in @fast_float_types and single_output_stage?({:fused_elem, out_st}),
+         true <- not SymDim.static_eq?(rows, 0),
+         [%{op: :reshape, args: [cat_id]}] <- out_st.nodes,
+         true <- can_drop_node?(cat_id, 1, output_ids, consumers),
+         {{:concatenate,
+           %{axis: ^rank, type: ^t, inputs: [%{id: oe_r, shape: sh1}, %{id: oo_r, shape: sh2}]}},
+          cat_idx} <- find_stage_producing_any(indexed, cat_id),
+         true <- sh1 == sh2 and oe_r != oo_r,
+         true <- elem(sh1, rank) == 1,
+         half = elem(sh1, last_ax),
+         true <- not SymDim.static_eq?(half, 0),
+         true <- elem(out_st.shape, last_ax) == SymDim.mul(2, half),
+         expected_half_shape = List.to_tuple(outer_dims ++ [half]),
+         expected_stack_in_shape = List.to_tuple(outer_dims ++ [half, 1]),
+         expected_pair_shape = List.to_tuple(outer_dims ++ [half, 2]),
+         true <- sh1 == expected_stack_in_shape,
+         true <- can_drop_node?(oe_r, 1, output_ids, consumers),
+         true <- can_drop_node?(oo_r, 1, output_ids, consumers),
+         {{:fused_elem, %{type: ^t} = fe1}, fe1_idx} <- find_stage_producing_any(indexed, oe_r),
+         {{:fused_elem, %{type: ^t} = fe2}, fe2_idx} <- find_stage_producing_any(indexed, oo_r),
+         true <-
+           (fe1_idx == fe2_idx and
+              Enum.sort(stage_output_ids({:fused_elem, fe1})) == Enum.sort([oe_r, oo_r])) or
+             (fe1_idx != fe2_idx and
+                single_output_stage?({:fused_elem, fe1}) and
+                single_output_stage?({:fused_elem, fe2})),
+         smap1 = Map.new(fe1.nodes, &{&1.id, &1}),
+         smap2 = Map.new(fe2.nodes, &{&1.id, &1}),
+         %{op: :reshape, args: [oe_id]} <- Map.get(smap1, oe_r),
+         %{op: :reshape, args: [oo_id]} <- Map.get(smap2, oo_r),
+         true <- Map.fetch!(all_nodes, oe_id).shape == expected_half_shape,
+         true <- Map.fetch!(all_nodes, oo_id).shape == expected_half_shape,
+         %{op: :subtract, args: [m11, m12]} <- Map.get(smap1, oe_id),
+         {:ok, xe_id, cos_id, cos_shape, cos_axes} <-
+           match_rope_mul_pair(m11, smap1, t, last_ax, all_nodes),
+         {:ok, xo_id, sin_id, sin_shape, sin_axes} <-
+           match_rope_mul_pair(m12, smap1, t, last_ax, all_nodes),
+         true <- Map.fetch!(all_nodes, xe_id).shape == expected_half_shape,
+         true <- Map.fetch!(all_nodes, xo_id).shape == expected_half_shape,
+         %{op: :add, args: [m21, m22]} <- Map.get(smap2, oo_id),
+         true <-
+           match_rope_o2_add?(
+             m21,
+             m22,
+             smap2,
+             xe_id,
+             xo_id,
+             cos_id,
+             cos_shape,
+             cos_axes,
+             sin_id,
+             sin_shape,
+             sin_axes,
+             t,
+             last_ax,
+             all_nodes
+           ),
+         slice_uses = if(fe1_idx == fe2_idx, do: 1, else: 2),
+         {:ok, xr_id, xe_idxs, xe_temps} <-
+           match_interleaved_pair_slice(
+             indexed,
+             xe_id,
+             rank,
+             0,
+             expected_pair_shape,
+             expected_stack_in_shape,
+             output_ids,
+             consumers,
+             slice_uses
+           ),
+         {:ok, ^xr_id, xo_idxs, xo_temps} <-
+           match_interleaved_pair_slice(
+             indexed,
+             xo_id,
+             rank,
+             1,
+             expected_pair_shape,
+             expected_stack_in_shape,
+             output_ids,
+             consumers,
+             slice_uses
+           ),
+         true <- can_drop_node?(xr_id, 2, output_ids, consumers),
+         {{:view_alias, %{src: x_id}}, xr_idx} <- find_stage_producing_any(indexed, xr_id),
+         x_node = Map.fetch!(all_nodes, x_id),
+         true <- x_node.shape == out_st.shape do
+      fused =
+        {:rope,
+         %{
+           id: out_st.id,
+           out_node: out_st.out_node,
+           input: x_id,
+           cos: cos_id,
+           sin: sin_id,
+           mode: :interleaved,
+           cs_full?: false,
+           cos_shape: cos_shape,
+           cos_axes: cos_axes,
+           sin_shape: sin_shape,
+           sin_axes: sin_axes,
+           outer_dims: outer_dims,
+           rows: rows,
+           half: half,
+           out_shape: out_st.shape,
+           type: t,
+           size: out_st.size
+         }}
+
+      %{
+        indices: Enum.uniq([xr_idx | xe_idxs ++ xo_idxs ++ [fe1_idx, fe2_idx, cat_idx]]),
+        replace_idx: out_idx,
+        stage: fused,
+        drop_temps: Enum.uniq([xr_id | xe_temps ++ xo_temps ++ [oe_r, oo_r, cat_id]])
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  defp match_interleaved_pair_slice(
+         indexed,
+         nid,
+         rank,
+         which,
+         expected_pair_shape,
+         expected_out_shape,
+         output_ids,
+         consumers,
+         inside_uses
+       ) do
+    with true <- can_drop_node?(nid, inside_uses, output_ids, consumers),
+         {{:view_alias, %{src: sl_out}}, va_idx} <- find_stage_producing_any(indexed, nid),
+         true <- can_drop_node?(sl_out, 1, output_ids, consumers),
+         {{:slice, sl}, sl_idx} <- find_stage_producing_any(indexed, sl_out),
+         true <- sl.dyn_start_ids == [],
+         true <- Enum.all?(sl.strides, &(&1 == 1)),
+         true <- sl.input_shape == expected_pair_shape,
+         true <- sl.out_shape == expected_out_shape,
+         true <-
+           Enum.all?(0..(rank - 1)//1, fn ax ->
+             Enum.at(sl.starts, ax) == {:static, 0} and
+               Enum.at(sl.lengths, ax) == elem(sl.input_shape, ax)
+           end),
+         {:ok, ^which} <- resolve_slice_start(Enum.at(sl.starts, rank), 2, 1) do
+      {:ok, sl.input, [sl_idx, va_idx], [sl_out, nid]}
+    else
+      _ -> :error
+    end
+  end
+
+  ## Automatic Split-Slice Elementwise Fusion (Fused Split-SwiGLU / Split-GeGLU / ReGLU)
+
+  defp fuse_split_elem_stages(stages, nodes, output_ids, elim) do
+    consumers = count_stage_consumers(stages)
+
+    case find_split_elem_match(stages, nodes, output_ids, consumers) do
+      nil ->
+        {stages, elim}
+
+      %{indices: drop_indices, replace_idx: rep_idx, stage: fused, drop_temps: drop_temps} ->
+        drop_set = MapSet.new(drop_indices)
+
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == rep_idx -> [fused]
+              MapSet.member?(drop_set, idx) -> []
+              true -> [stage]
+            end
+          end)
+
+        new_elim = Enum.reduce(drop_temps, elim, &MapSet.put(&2, &1))
+        fuse_split_elem_stages(new_stages, nodes, output_ids, new_elim)
+    end
+  end
+
+  defp find_split_elem_match(stages, _nodes, output_ids, consumers) do
+    indexed = Enum.with_index(stages)
+
+    Enum.find_value(indexed, fn
+      {{:fused_elem, elem_st} = stage, elem_idx} ->
+        rank = tuple_size(elem_st.shape)
+
+        if single_output_stage?(stage) and rank >= 1 and not SymDim.static_eq?(elem_st.size, 0) do
+          last_ax = rank - 1
+          dst_last = elem(elem_st.shape, last_ax)
+
+          bcast_src_ids =
+            elem_st.nodes
+            |> Enum.filter(&(&1.op == :broadcast))
+            |> Enum.flat_map(& &1.args)
+            |> MapSet.new()
+
+          slice_cands =
+            elem_st.inputs
+            |> Enum.flat_map(fn in_id ->
+              if not MapSet.member?(bcast_src_ids, in_id) and
+                   can_drop_node?(in_id, 1, output_ids, consumers) do
+                case find_stage_producing_any(indexed, in_id) do
+                  {{:slice, sl}, sl_idx} ->
+                    with true <- sl.dyn_start_ids == [],
+                         true <- Enum.all?(sl.strides, &(&1 == 1)),
+                         true <- tuple_size(sl.input_shape) == rank,
+                         true <- sl.out_shape == elem_st.shape,
+                         src_last = elem(sl.input_shape, last_ax),
+                         true <- src_last != dst_last,
+                         true <-
+                           Enum.all?(0..(last_ax - 1)//1, fn ax ->
+                             Enum.at(sl.starts, ax) == {:static, 0} and
+                               Enum.at(sl.lengths, ax) == elem(sl.input_shape, ax)
+                           end),
+                         {:ok, off} <-
+                           resolve_slice_start(Enum.at(sl.starts, last_ax), src_last, dst_last) do
+                      [%{in_id: in_id, src: sl.input, src_last: src_last, off: off, idx: sl_idx}]
+                    else
+                      _ -> []
+                    end
+
+                  _ ->
+                    []
+                end
+              else
+                []
+              end
+            end)
+
+          case slice_cands
+               |> Enum.group_by(& &1.src)
+               |> Enum.find(fn {src_id, group} ->
+                 length(group) >= 2 and src_id not in elem_st.inputs
+               end) do
+            {src_id, group} ->
+              src_last = hd(group).src_last
+              slice_ids = MapSet.new(group, & &1.in_id)
+              slice_inputs = Map.new(group, &{&1.in_id, &1.off})
+              extra_inputs = Enum.reject(elem_st.inputs, &MapSet.member?(slice_ids, &1))
+
+              fused =
+                {:split_elem,
+                 %{
+                   id: elem_st.id,
+                   out_node: elem_st.out_node,
+                   out_nodes: [elem_st.out_node],
+                   src: src_id,
+                   src_last: src_last,
+                   dst_last: dst_last,
+                   slice_inputs: slice_inputs,
+                   extra_inputs: extra_inputs,
+                   nodes: elem_st.nodes,
+                   shape: elem_st.shape,
+                   type: elem_st.type,
+                   size: elem_st.size,
+                   simd?: elem_st.simd?
+                 }}
+
+              %{
+                indices: Enum.map(group, & &1.idx),
+                replace_idx: elem_idx,
+                stage: fused,
+                drop_temps: Enum.map(group, & &1.in_id)
+              }
+
+            nil ->
+              nil
+          end
+        end
+
+      _ ->
+        nil
+    end)
   end
 
   ## Automatic FlashAttention Fusion (Q @ K^T -> scale -> [provable causal mask] -> softmax -> @ V)

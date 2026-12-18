@@ -691,6 +691,293 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
       rfl
       """
 
+    law rms_norm_gamma_alias_unsafe(p_id, out_id),
+      requires: is_integer(p_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:rms_norm,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: p_id,
+             gamma: p_id
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«rms_norm_gamma_alias_unsafe:requires/2»] at requires
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«rms_norm_gamma_alias_unsafe:ensures/2»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1»,
+            Lynx.Except.orElse,
+            Lynx.Term.getMapKeys, Lynx.Term.list]
+      rfl
+      """
+
+    law layer_norm_gamma_transitive_alias_unsafe(p_id, a_id, out_id),
+      requires: is_integer(p_id) and is_integer(a_id) and is_integer(out_id) and p_id != a_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:layer_norm,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: p_id,
+             input_type: {:f, 32},
+             type: {:f, 32},
+             gamma: a_id,
+             beta: nil
+           }},
+          p_id,
+          out_id,
+          %{a_id => p_id},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«layer_norm_gamma_transitive_alias_unsafe:requires/3»] at requires
+      rename_i p
+      cases a_id <;> simp at requires
+      rename_i a
+      cases out_id <;> simp at requires
+      have hpa : p ≠ a := by intro h; subst h; simp at requires
+      have h_enum := (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).property
+      refine ⟨4, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 3 := ⟨depth - 3, by omega⟩
+      simp [«layer_norm_gamma_transitive_alias_unsafe:ensures/3»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1»,
+            Lynx.Except.andAlso, Lynx.Except.orElse,
+            Lynx.Term.mapPutAll, Lynx.Term.mapPut, Lynx.Term.mapLookup, Lynx.Term.mapEntries]
+      generalize (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).val = es at h_enum ⊢
+      obtain ⟨_, hlu, hsub⟩ := h_enum
+      rcases es with _ | ⟨e1, rest⟩
+      · have ha := hlu (Lynx.Term.integer a)
+        simp [Lynx.Term.mapLookup] at ha
+      · have hmem : e1 ∈ [(Lynx.Term.integer a, Lynx.Term.integer p)] := hsub e1 (by simp)
+        have he1 : e1 = (Lynx.Term.integer a, Lynx.Term.integer p) := by simpa using hmem
+        subst he1
+        cases rest with
+        | nil =>
+          simp [Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hpa]
+          rfl
+        | cons e2 rest2 =>
+          simp [Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hpa]
+          rfl
+      """
+
+    law layer_norm_gamma_alias_unsafe(p_id, beta_id, out_id),
+      requires: is_integer(p_id) and is_integer(beta_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:layer_norm,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: p_id,
+             input_type: {:f, 32},
+             type: {:f, 32},
+             gamma: p_id,
+             beta: beta_id
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«layer_norm_gamma_alias_unsafe:requires/3»] at requires
+      cases beta_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«layer_norm_gamma_alias_unsafe:ensures/3»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1»,
+            Lynx.Except.andAlso, Lynx.Except.orElse,
+            Lynx.Term.getMapKeys, Lynx.Term.list]
+      rfl
+      """
+
+    law layer_norm_beta_alias_unsafe(p_id, gamma_id, out_id),
+      requires: is_integer(p_id) and is_integer(gamma_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:layer_norm,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: p_id,
+             input_type: {:f, 32},
+             type: {:f, 32},
+             gamma: gamma_id,
+             beta: p_id
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«layer_norm_beta_alias_unsafe:requires/3»] at requires
+      rename_i p
+      cases gamma_id <;> simp at requires
+      rename_i g
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      by_cases hpg : g = p
+      · subst hpg
+        simp [«layer_norm_beta_alias_unsafe:ensures/3»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Except.andAlso, Lynx.Except.orElse,
+              Lynx.Term.getMapKeys, Lynx.Term.list]
+        rfl
+      · simp [«layer_norm_beta_alias_unsafe:ensures/3»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Except.andAlso, Lynx.Except.orElse,
+              Lynx.Term.getMapKeys, Lynx.Term.list, hpg]
+        rfl
+      """
+
+    law layer_norm_type_mismatch_unsafe(p_id, out_id),
+      requires: is_integer(p_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:layer_norm,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: p_id,
+             input_type: {:f, 16},
+             type: {:bf, 16},
+             gamma: nil,
+             beta: nil
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«layer_norm_type_mismatch_unsafe:requires/2»] at requires
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«layer_norm_type_mismatch_unsafe:ensures/2»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1»,
+            Lynx.Except.andAlso,
+            Lynx.Term.getMapKeys, Lynx.Term.list]
+      rfl
+      """
+
+    law rope_cos_alias_unsafe(p_id, sin_id, out_id),
+      requires: is_integer(p_id) and is_integer(sin_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:rope,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: p_id,
+             cos: p_id,
+             sin: sin_id
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«rope_cos_alias_unsafe:requires/3»] at requires
+      cases sin_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«rope_cos_alias_unsafe:ensures/3»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1»,
+            Lynx.Term.getMapKeys, Lynx.Term.list]
+      """
+
+    law rope_sin_alias_unsafe(p_id, cos_id, out_id),
+      requires: is_integer(p_id) and is_integer(cos_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:rope,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: p_id,
+             cos: cos_id,
+             sin: p_id
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«rope_sin_alias_unsafe:requires/3»] at requires
+      rename_i p
+      cases cos_id <;> simp at requires
+      rename_i c
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      by_cases hpc : c = p
+      · subst hpc
+        simp [«rope_sin_alias_unsafe:ensures/3»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Term.getMapKeys, Lynx.Term.list]
+      · simp [«rope_sin_alias_unsafe:ensures/3»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Term.getMapKeys, Lynx.Term.list, hpc]
+      """
+
     law dot_stage_never_inplace_safe(p_id, out_id),
       requires: is_integer(p_id) and is_integer(out_id),
       ensures:

@@ -301,6 +301,27 @@ defmodule DarkFlameMaster.Donation do
       end)
   end
 
+  defp in_place_safe_stage?({:rms_norm, st}, p_id, out_id, root_of, _nodes) do
+    out_id == st.out_node and
+      root_of.(st.input) == p_id and
+      (st.gamma == nil or root_of.(st.gamma) != p_id)
+  end
+
+  defp in_place_safe_stage?({:layer_norm, st}, p_id, out_id, root_of, _nodes) do
+    out_id == st.out_node and
+      root_of.(st.input) == p_id and
+      st.input_type == st.type and
+      (st.gamma == nil or root_of.(st.gamma) != p_id) and
+      (st.beta == nil or root_of.(st.beta) != p_id)
+  end
+
+  defp in_place_safe_stage?({:rope, st}, p_id, out_id, root_of, _nodes) do
+    out_id == st.out_node and
+      root_of.(st.input) == p_id and
+      root_of.(st.cos) != p_id and
+      root_of.(st.sin) != p_id
+  end
+
   defp in_place_safe_stage?(_stage, _p_id, _out_id, _root_of, _nodes), do: false
 
   defp collect_alias_map(stages, acc) do
@@ -329,6 +350,11 @@ defmodule DarkFlameMaster.Donation do
   defp stage_writes({:fused_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
   defp stage_writes({:view_alias, _st}), do: []
   defp stage_writes({:rms_norm, st}), do: [st.out_node]
+  defp stage_writes({:layer_norm, st}), do: [st.out_node]
+  defp stage_writes({:cross_entropy_soft, st}), do: [st.out_node]
+  defp stage_writes({:cross_entropy_idx, st}), do: [st.out_node]
+  defp stage_writes({:rope, st}), do: [st.out_node]
+  defp stage_writes({:split_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
   defp stage_writes({:softmax, st}), do: [st.out_node]
   defp stage_writes({:flash_attention, st}), do: [st.out_node]
   defp stage_writes({:reduce, st}), do: [st.out_node]
@@ -382,6 +408,17 @@ defmodule DarkFlameMaster.Donation do
   defp stage_reads({:fused_elem, st}), do: st.inputs
   defp stage_reads({:view_alias, st}), do: [st.src]
   defp stage_reads({:rms_norm, st}), do: [st.input | if(st.gamma, do: [st.gamma], else: [])]
+
+  defp stage_reads({:layer_norm, st}) do
+    [st.input] ++
+      if(st.gamma, do: [st.gamma], else: []) ++
+      if(st.beta, do: [st.beta], else: [])
+  end
+
+  defp stage_reads({:cross_entropy_soft, st}), do: [st.logits, st.targets]
+  defp stage_reads({:cross_entropy_idx, st}), do: [st.logits, st.indices]
+  defp stage_reads({:rope, st}), do: [st.input, st.cos, st.sin]
+  defp stage_reads({:split_elem, st}), do: [st.src | st.extra_inputs]
   defp stage_reads({:softmax, st}), do: [st.input | if(st.mask, do: [st.mask], else: [])]
 
   defp stage_reads({:flash_attention, st}),
