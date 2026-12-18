@@ -9399,12 +9399,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
             |> String.trim_trailing()
           else
             mm_call =
-              if v14?,
-                do:
-                  "matmul[#{if transpose_b?, do: "transpose_b=True", else: ""}](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
-                  |> String.replace("[]", ""),
-                else:
+              cond do
+                v14? and transpose_b? ->
+                  "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+
+                v14? ->
+                  "matmul(_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+
+                true ->
                   "matmul[#{tb_param}target=\"gpu\"](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+              end
 
             """
                     var _fa_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{a_off}).unsafe_bitcast[Float32](), #{a_cnt}, owning=False)
@@ -9682,12 +9686,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           true ->
             mm_call =
-              if v14?,
-                do:
-                  "matmul[#{if transpose_b?, do: "transpose_b=True", else: ""}](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
-                  |> String.replace("[]", ""),
-                else:
+              cond do
+                v14? and transpose_b? ->
+                  "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+
+                v14? ->
+                  "matmul(_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+
+                true ->
                   "matmul[#{tb_param}target=\"gpu\"](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+              end
 
             include_sm90? = not (st.lhs_type == {:f8_e4m3fn, 8} and transpose_b?)
             native_cond = fp8_native_arch_cond(st.lhs_type, include_sm90?)
@@ -9849,12 +9857,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
         tb_param = if transpose_b?, do: "transpose_b=True, ", else: ""
 
         mm_call =
-          if v14?,
-            do:
-              "matmul[#{if transpose_b?, do: "transpose_b=True", else: ""}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-              |> String.replace("[]", ""),
-            else:
+          cond do
+            v14? and transpose_b? ->
+              "matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+
+            v14? ->
+              "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+
+            true ->
               "matmul[#{tb_param}target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
+          end
 
         if work_dt == "DType.float16" do
           tb_bool = if transpose_b?, do: "True", else: "False"

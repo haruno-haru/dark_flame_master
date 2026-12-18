@@ -15,11 +15,25 @@ defmodule DarkFlameMaster.Toolchain do
   @orphan_tmp_max_age_sec 86_400
   @max_symlink_depth 40
 
-  # Bottom-up topological order so leaf runtime libraries are loaded first.
-  @runtime_lib_load_order [
+  # Core Mojo runtime libraries present across Mojo 1.2+.
+  @core_runtime_lib_stems [
     "libMSupportGlobals",
     "libAsyncRTRuntimeGlobals",
     "libKGENCompilerRTShared",
+    "libAsyncRTMojoBindings"
+  ]
+
+  # Bottom-up topological order so leaf runtime libraries are loaded first.
+  # Mojo 1.3+ splits libLLVMSupport, libMDriverCompilation, and libMDriver out
+  # of the core runtime libraries; these are staged and preloaded whenever
+  # present in the Modular runtime directory.
+  @runtime_lib_load_order [
+    "libLLVMSupport",
+    "libMSupportGlobals",
+    "libAsyncRTRuntimeGlobals",
+    "libKGENCompilerRTShared",
+    "libMDriverCompilation",
+    "libMDriver",
     "libAsyncRTMojoBindings"
   ]
 
@@ -273,7 +287,7 @@ defmodule DarkFlameMaster.Toolchain do
   def mojo_v14?(opts \\ []) do
     case mojo_semver(opts) do
       {:ok, {maj, min}} ->
-        maj >= 1 and maj < @legacy_calver_min_major and {maj, min} >= {1, 4}
+        maj >= 1 and maj < @legacy_calver_min_major and {maj, min} >= {1, 3}
 
       :error ->
         false
@@ -1058,13 +1072,50 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
+  defp path_present?(path), do: match?({:ok, _}, File.lstat(path))
+
   @spec runtime_libs_present?(String.t()) :: boolean()
   def runtime_libs_present?(dir) when is_binary(dir) do
     ext = shared_lib_ext()
 
     Enum.all?(@runtime_lib_load_order, fn base ->
-      valid_shared_lib_binary?(Path.join(dir, "#{base}#{ext}"))
+      path = Path.join(dir, "#{base}#{ext}")
+
+      if base in @core_runtime_lib_stems do
+        valid_shared_lib_binary?(path)
+      else
+        not path_present?(path) or valid_shared_lib_binary?(path)
+      end
     end)
+  end
+
+  defp runtime_libs_present?(dir, mojo_path) when is_binary(dir) and is_binary(mojo_path) do
+    ext = shared_lib_ext()
+    expected = expected_runtime_lib_stems(mojo_path)
+
+    Enum.all?(@runtime_lib_load_order, fn base ->
+      path = Path.join(dir, "#{base}#{ext}")
+
+      if base in expected do
+        valid_shared_lib_binary?(path)
+      else
+        not path_present?(path) or valid_shared_lib_binary?(path)
+      end
+    end)
+  end
+
+  defp expected_runtime_lib_stems(mojo_path) do
+    case locate_runtime_lib_dir(mojo_path) do
+      {:ok, rt_dir} ->
+        ext = shared_lib_ext()
+
+        Enum.filter(@runtime_lib_load_order, fn base ->
+          base in @core_runtime_lib_stems or path_present?(Path.join(rt_dir, "#{base}#{ext}"))
+        end)
+
+      :error ->
+        @core_runtime_lib_stems
+    end
   end
 
   @spec prepare_load(String.t()) :: :ok | {:error, String.t()}
@@ -1549,7 +1600,7 @@ defmodule DarkFlameMaster.Toolchain do
 
   defp handle_existing_cache_entry(job) do
     cond do
-      valid_shared_lib_binary?(job.lib_path) and runtime_libs_present?(job.dest_dir) ->
+      valid_shared_lib_binary?(job.lib_path) and runtime_libs_present?(job.dest_dir, job.mojo) ->
         {:ok,
          %{
            path: job.lib_path,
@@ -1563,7 +1614,7 @@ defmodule DarkFlameMaster.Toolchain do
       valid_shared_lib_binary?(job.lib_path) ->
         case safe_stage_runtime_libs(job.dest_dir, job.mojo) do
           :ok ->
-            if runtime_libs_present?(job.dest_dir) do
+            if runtime_libs_present?(job.dest_dir, job.mojo) do
               {:ok,
                %{
                  path: job.lib_path,
@@ -1647,7 +1698,7 @@ defmodule DarkFlameMaster.Toolchain do
       src_path = Path.join(priv_dir, "dfm_#{hash}.mojo")
 
       if File.regular?(lib_path) and valid_shared_lib_binary?(lib_path) and
-           runtime_libs_present?(priv_dir) do
+           runtime_libs_present?(priv_dir, mojo) do
         {:store,
          {:ok,
           %{
@@ -1698,7 +1749,7 @@ defmodule DarkFlameMaster.Toolchain do
     build_fn = fn ->
       if not job.force? and File.regular?(job.lib_path) and
            valid_shared_lib_binary?(job.lib_path) and
-           runtime_libs_present?(job.dest_dir) do
+           runtime_libs_present?(job.dest_dir, job.mojo) do
         {:ok,
          %{
            path: job.lib_path,
@@ -1932,9 +1983,20 @@ defmodule DarkFlameMaster.Toolchain do
     ext = shared_lib_ext()
 
     entries =
-      Enum.map(@runtime_lib_load_order, fn base ->
+      Enum.flat_map(@runtime_lib_load_order, fn base ->
         path = Path.join(dir, "#{base}#{ext}")
-        {base, path, valid_shared_lib_binary?(path)}
+        required? = base in @core_runtime_lib_stems
+
+        cond do
+          required? ->
+            [{base, path, valid_shared_lib_binary?(path)}]
+
+          path_present?(path) ->
+            [{base, path, valid_shared_lib_binary?(path)}]
+
+          true ->
+            []
+        end
       end)
 
     missing = for {base, _path, valid?} <- entries, not valid?, do: "#{base}#{ext}"
@@ -2006,7 +2068,7 @@ defmodule DarkFlameMaster.Toolchain do
 
     present_any? =
       Enum.any?(@runtime_lib_load_order, fn base ->
-        File.exists?(Path.join(dir, "#{base}#{ext}"))
+        path_present?(Path.join(dir, "#{base}#{ext}"))
       end)
 
     if not present_any? do
@@ -2019,7 +2081,9 @@ defmodule DarkFlameMaster.Toolchain do
         {:error, _} ->
           missing =
             for base <- @runtime_lib_load_order,
-                not valid_shared_lib_binary?(Path.join(dir, "#{base}#{ext}")),
+                path = Path.join(dir, "#{base}#{ext}"),
+                (base in @core_runtime_lib_stems or path_present?(path)) and
+                  not valid_shared_lib_binary?(path),
                 do: "#{base}#{ext}"
 
           {:incomplete, missing}
@@ -2424,21 +2488,34 @@ defmodule DarkFlameMaster.Toolchain do
 
           for base <- @runtime_lib_load_order do
             expected = Path.join(rt_dir, "#{base}#{ext}")
-            real_src = if File.exists?(expected), do: resolve_symlink(expected), else: nil
+            required? = base in @core_runtime_lib_stems
+            exists? = path_present?(expected)
 
-            if is_binary(real_src) and valid_shared_lib_binary?(real_src) do
-              dst = Path.join(target_dir, "#{base}#{ext}")
-              copy_runtime_lib_immutable!(real_src, dst, target_dir)
+            cond do
+              exists? ->
+                real_src = resolve_symlink(expected)
 
-              real_base = Path.basename(real_src)
+                if is_binary(real_src) and valid_shared_lib_binary?(real_src) do
+                  dst = Path.join(target_dir, "#{base}#{ext}")
+                  copy_runtime_lib_immutable!(real_src, dst, target_dir)
 
-              if ext == ".so" and real_base != "#{base}#{ext}" do
-                alias_dst = Path.join(target_dir, real_base)
-                link_existing_immutable(dst, alias_dst)
-              end
-            else
-              raise RuntimeError,
-                    "required Mojo runtime library #{base}#{ext} not found under #{rt_dir}"
+                  real_base = Path.basename(real_src)
+
+                  if ext == ".so" and real_base != "#{base}#{ext}" do
+                    alias_dst = Path.join(target_dir, real_base)
+                    link_existing_immutable(dst, alias_dst)
+                  end
+                else
+                  raise RuntimeError,
+                        "invalid Mojo runtime library #{base}#{ext} under #{rt_dir}"
+                end
+
+              required? ->
+                raise RuntimeError,
+                      "required Mojo runtime library #{base}#{ext} not found under #{rt_dir}"
+
+              true ->
+                :ok
             end
           end
 

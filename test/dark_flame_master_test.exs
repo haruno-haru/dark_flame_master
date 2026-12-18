@@ -339,7 +339,8 @@ defmodule DarkFlameMasterTest do
 
       if DarkFlameMaster.Toolchain.mojo_v14?() do
         assert cpu_fused_mojo =~ "_ep_0, _cpu_ctx[]"
-        assert cpu_fused_mojo =~ ") {imm} -> SIMD[_dtype, width]:"
+        assert cpu_fused_mojo =~ ") {var "
+        assert cpu_fused_mojo =~ "} -> SIMD[_dtype, width]:"
       else
         assert cpu_fused_mojo =~ "elementwise_compute_lambda_fn=_ep_"
         assert cpu_fused_mojo =~ "@__copy_capture("

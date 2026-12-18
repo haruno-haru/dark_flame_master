@@ -678,8 +678,11 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
 
     partial_dir = fresh_dir("dfm_partial_rt")
     write_fake_runtime_set(partial_dir, "partial-corrupt")
-    real_lib0 = Path.join(build.runtime_dir, "libMSupportGlobals#{ext}")
-    File.cp!(real_lib0, Path.join(partial_dir, "libMSupportGlobals#{ext}"))
+
+    for stem <- ["libLLVMSupport", "libMSupportGlobals"] do
+      src_lib = Path.join(build.runtime_dir, "#{stem}#{ext}")
+      if File.exists?(src_lib), do: File.cp!(src_lib, Path.join(partial_dir, "#{stem}#{ext}"))
+    end
 
     other_dir = fresh_dir("dfm_other_rt")
     write_fake_runtime_set(other_dir, "other-runtime")
@@ -709,6 +712,46 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
 
     assert status == 0, "partial runtime taint test failed (status #{status}):\n#{out}"
     assert out =~ "TAINT_OK"
+  end
+
+  test "optional Mojo 1.3+ split runtime libraries are validated and reject corrupt files or dangling symlinks" do
+    ext = Toolchain.shared_lib_ext()
+
+    # 4-lib (Mojo 1.2) runtime layout is valid
+    rt_v12 = fresh_dir("dfm_rt_v12")
+    write_fake_runtime_set(rt_v12, "v12")
+    assert Toolchain.runtime_libs_present?(rt_v12)
+
+    # 7-lib (Mojo 1.3+) runtime layout with split LLVM and MDriver libs is valid
+    rt_v13 = fresh_dir("dfm_rt_v13")
+    write_fake_runtime_set(rt_v13, "v13")
+
+    for base <- ["libLLVMSupport", "libMDriverCompilation", "libMDriver"] do
+      File.write!(Path.join(rt_v13, "#{base}#{ext}"), fake_shared_lib_bytes("v13-#{base}"))
+    end
+
+    assert Toolchain.runtime_libs_present?(rt_v13)
+
+    # Corrupt optional 1.3+ library must fail validation and prepare_load
+    corrupt_opt = fresh_dir("dfm_rt_v13_corrupt_opt")
+    write_fake_runtime_set(corrupt_opt, "v13-bad")
+    File.write!(Path.join(corrupt_opt, "libLLVMSupport#{ext}"), "not-a-shared-lib")
+    refute Toolchain.runtime_libs_present?(corrupt_opt)
+    assert {:error, corrupt_msg} = Toolchain.prepare_load(corrupt_opt)
+    assert corrupt_msg =~ "libLLVMSupport#{ext}"
+
+    # Dangling symlink on optional 1.3+ library must also fail validation
+    dangling_opt = fresh_dir("dfm_rt_v13_dangling_opt")
+    write_fake_runtime_set(dangling_opt, "v13-dangle")
+
+    File.ln_s!(
+      "/nonexistent/dfm_missing_driver#{ext}",
+      Path.join(dangling_opt, "libMDriver#{ext}")
+    )
+
+    refute Toolchain.runtime_libs_present?(dangling_opt)
+    assert {:error, dangle_msg} = Toolchain.prepare_load(dangling_opt)
+    assert dangle_msg =~ "libMDriver#{ext}"
   end
 
   test "NIF rejects dlopen before runtime lock, rejects non-SHA-256 runtime ids, and reloads via on_upgrade" do

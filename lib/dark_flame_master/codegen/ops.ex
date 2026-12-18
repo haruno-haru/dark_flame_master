@@ -1216,14 +1216,20 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
     v14? = if is_boolean(v14?), do: v14?, else: DarkFlameMaster.Toolchain.mojo_v14?()
 
+    v14_capture_clause =
+      case capture_names do
+        [] -> ""
+        names -> " {" <> Enum.map_join(names, ", ", &"var #{&1}") <> "}"
+      end
+
     fn_lines =
       if v14? do
         [
-          "#{indent}@__allow_legacy_any_origin_fields",
+          if(captured_ids != [], do: "#{indent}@__allow_legacy_any_origin_fields"),
           "#{indent}@inline(.always)",
           "#{indent}def _ep_#{st.id}[_dtype: DType, width: SIMDLength, *, alignment: Int = 1](",
           "#{body_indent}idx: Coord, val: SIMD[_dtype, width]",
-          "#{indent}) {imm} -> SIMD[_dtype, width]:"
+          "#{indent})#{v14_capture_clause} -> SIMD[_dtype, width]:"
         ]
       else
         [
