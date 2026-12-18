@@ -129,7 +129,8 @@ defmodule DarkFlameMaster.NIF do
           [non_neg_integer()],
           non_neg_integer(),
           tuple(),
-          :device | :device_async | :host
+          :device | :device_async | :host,
+          [integer()]
         ) ::
           {:ok, [reference() | binary()]}
           | {:error,
@@ -138,8 +139,16 @@ defmodule DarkFlameMaster.NIF do
              | :device_mismatch
              | {:kernel_error, integer()}
              | binary()}
-  def gpu_invoke(_gpu_kernel, _inputs, _out_sizes, _scratch_bytes, _dims_tuple, _mode),
-    do: :erlang.nif_error(:nif_not_loaded)
+  def gpu_invoke(
+        _gpu_kernel,
+        _inputs,
+        _out_sizes,
+        _scratch_bytes,
+        _dims_tuple,
+        _mode,
+        _donations \\ []
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_sync(reference()) :: :ok | {:error, {:kernel_error, integer()}}
   def gpu_sync(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)

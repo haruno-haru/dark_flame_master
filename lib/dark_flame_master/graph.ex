@@ -288,7 +288,9 @@ defmodule DarkFlameMaster.Graph do
   end
 
   defp collect_stage_guards(stages) do
-    Enum.flat_map(stages, fn
+    stages
+    |> flatten_stages()
+    |> Enum.flat_map(fn
       {:flash_attention, st} ->
         [
           if(not SymDim.always_positive?(st.seq),
@@ -327,6 +329,32 @@ defmodule DarkFlameMaster.Graph do
         if not SymDim.always_positive?(st.fft_length),
           do: [{:gte, st.fft_length, 1, "FFT length must be >= 1"}],
           else: []
+
+      {:put_slice, st} ->
+        rank = tuple_size(st.target_shape)
+
+        Enum.flat_map(0..(rank - 1)//1, fn ax ->
+          tgt_ax = elem(st.target_shape, ax)
+          sl_ax = elem(st.slice_shape, ax)
+
+          cond do
+            tgt_ax == sl_ax ->
+              []
+
+            (is_integer(tgt_ax) or match?(%SymDim{}, tgt_ax)) and
+                (is_integer(sl_ax) or match?(%SymDim{}, sl_ax)) ->
+              diff = SymDim.sub(tgt_ax, sl_ax)
+
+              if is_integer(diff) and diff >= 0 do
+                []
+              else
+                [{:lte, sl_ax, tgt_ax, "put_slice slice axis #{ax} must be <= target axis #{ax}"}]
+              end
+
+            true ->
+              [{:lte, sl_ax, tgt_ax, "put_slice slice axis #{ax} must be <= target axis #{ax}"}]
+          end
+        end)
 
       _ ->
         []
@@ -398,6 +426,7 @@ defmodule DarkFlameMaster.Graph do
               node_id: nid,
               kind: :param,
               param_idx: param_idx,
+              donatable?: Map.get(t, :donatable?, false),
               binary: nil,
               shape: t.shape,
               type: t.type,
@@ -441,6 +470,7 @@ defmodule DarkFlameMaster.Graph do
       node_id: nid,
       kind: :embedded,
       param_idx: nil,
+      donatable?: false,
       binary: bin,
       shape: t.shape,
       type: t.type,

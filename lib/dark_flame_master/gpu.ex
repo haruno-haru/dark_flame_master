@@ -621,12 +621,22 @@ defmodule DarkFlameMaster.GPU do
           [non_neg_integer()],
           non_neg_integer(),
           tuple(),
-          :device | :device_async | :host
+          :device | :device_async | :host,
+          [integer()]
         ) :: {:ok, [reference() | binary()]} | {:error, term()}
-  def invoke(ctx, kernel_ref, inputs, out_sizes, scratch_bytes, dims_tuple, mode)
-      when mode in [:device, :device_async, :host] do
+  def invoke(
+        ctx,
+        kernel_ref,
+        inputs,
+        out_sizes,
+        scratch_bytes,
+        dims_tuple,
+        mode,
+        donations \\ []
+      )
+      when mode in [:device, :device_async, :host] and is_list(donations) do
     with_oom_recovery(ctx, fn ->
-      NIF.gpu_invoke(kernel_ref, inputs, out_sizes, scratch_bytes, dims_tuple, mode)
+      NIF.gpu_invoke(kernel_ref, inputs, out_sizes, scratch_bytes, dims_tuple, mode, donations)
     end)
   end
 

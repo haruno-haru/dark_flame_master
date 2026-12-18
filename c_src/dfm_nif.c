@@ -1127,6 +1127,40 @@ static int ensure_scratch_locked(DfmGpuCtx *c, int64_t needed_bytes, int64_t res
     return -1;
 }
 
+/*
+ * Acquire a buffer from the pool/device, shrinking an overgrown scratch buffer back to exact
+ * q_scratch (or freeing it before ensure_scratch_locked runs) if memory_limit is tight.
+ * Never downgrades an already-determined hard OOM (*out_oom_hard == 1).
+ */
+static uint64_t acquire_buf_or_shrink_scratch_locked(
+    DfmGpuCtx *c,
+    int64_t alloc_bytes,
+    int64_t reserved_in_call,
+    int allow_free_scr,
+    int64_t raw_scratch_bytes,
+    int64_t q_scratch,
+    int keep_exact_scratch,
+    void **out_host_mem,
+    int *out_oom_hard
+) {
+    uint64_t addr = pool_acquire_buf_locked(c, alloc_bytes, reserved_in_call, allow_free_scr, out_host_mem, out_oom_hard);
+    if (addr != 0) return addr;
+    if ((out_oom_hard && *out_oom_hard) || raw_scratch_bytes <= 0) return 0;
+
+    int64_t cur_scr = atomic_load_explicit(&c->scratch_bytes, memory_order_relaxed);
+    if (cur_scr <= q_scratch) return 0;
+
+    free_scratch_locked(c);
+    if (keep_exact_scratch) {
+        int scr_hard = 0;
+        if (ensure_scratch_locked(c, raw_scratch_bytes, add_sat_i64(reserved_in_call, alloc_bytes), &scr_hard) != 0) {
+            if (out_oom_hard && scr_hard) *out_oom_hard = 1;
+            return 0;
+        }
+    }
+    return pool_acquire_buf_locked(c, alloc_bytes, reserved_in_call, allow_free_scr, out_host_mem, out_oom_hard);
+}
+
 static DfmGpuBacking *make_backing(
     DfmGpuCtx *c,
     uint64_t buf_addr,
@@ -3382,26 +3416,30 @@ typedef enum {
 
 /*
  * Unified GPU kernel invocation:
- *   gpu_invoke(gpu_kernel, inputs, out_sizes, scratch_bytes, dims_tuple, mode)
+ *   gpu_invoke(gpu_kernel, inputs, out_sizes, scratch_bytes, dims_tuple, mode, donations)
  *
  * - Uses k->ctx directly (no redundant ctx arg).
  * - Accepts mixed [DfmGpuBuf | binary] in ALL modes (:device, :device_async, :host),
  *   so embedded GPU weights are never re-uploaded on :host calls.
+ * - Supports safe in-place buffer donation when `donations` maps output j -> input i
+ *   and the input buffer has exclusive ownership (refcount == 1 prior to call pinning).
  * - Zero heap allocations on hot path when in_len <= 16 && out_len <= 16.
  * - Unified memory :host outputs return zero-copy resource binaries (zero memcpy).
  */
 static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
-    if (argc != 6) return enif_make_badarg(env);
+    if (argc != 7) return enif_make_badarg(env);
 
     DfmGpuKernel *k = NULL;
-    unsigned int in_len = 0, out_len = 0;
+    unsigned int in_len = 0, out_len = 0, don_len = 0;
     ErlNifSInt64 scratch_bytes = 0;
     DfmGpuInvokeMode mode;
 
     if (!enif_get_resource(env, argv[0], DFM_GPU_KERNEL_TYPE, (void **)&k) || !k || !k->ctx || !k->state_addr ||
         !enif_get_list_length(env, argv[1], &in_len) ||
         !enif_get_list_length(env, argv[2], &out_len) ||
-        !enif_get_int64(env, argv[3], &scratch_bytes) || scratch_bytes < 0) {
+        !enif_get_int64(env, argv[3], &scratch_bytes) || scratch_bytes < 0 ||
+        !enif_get_list_length(env, argv[6], &don_len) ||
+        (don_len != 0 && don_len != out_len)) {
         return enif_make_badarg(env);
     }
 
@@ -3431,6 +3469,7 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     DfmGpuBacking *pinned_s[DFM_STACK_IO_CAP];
     ErlNifBinary in_bins_s[DFM_STACK_IO_CAP];
     unsigned char in_is_bin_s[DFM_STACK_IO_CAP];
+    unsigned char in_don_seen_s[DFM_STACK_IO_CAP];
     uint64_t in_addrs_s[DFM_STACK_IO_CAP];
     void *in_hosts_s[DFM_STACK_IO_CAP];
     int64_t in_allocs_s[DFM_STACK_IO_CAP];
@@ -3442,6 +3481,9 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     ERL_NIF_TERM out_terms_s[DFM_STACK_IO_CAP];
     DfmGpuBacking *out_bks_s[DFM_STACK_IO_CAP];
     DfmGpuBuf *out_res_s[DFM_STACK_IO_CAP];
+    int64_t don_slots_s[DFM_STACK_IO_CAP];
+    unsigned char don_est_s[DFM_STACK_IO_CAP];
+    DfmGpuBacking *donated_bks_s[DFM_STACK_IO_CAP];
 
     int heap_in = (in_len > DFM_STACK_IO_CAP);
     int heap_out = (out_len > DFM_STACK_IO_CAP);
@@ -3452,6 +3494,7 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     DfmGpuBacking **pinned_ins = heap_in ? (DfmGpuBacking **)calloc(in_n, sizeof(*pinned_ins)) : pinned_s;
     ErlNifBinary *in_bins = heap_in ? (ErlNifBinary *)calloc(in_n, sizeof(*in_bins)) : in_bins_s;
     unsigned char *in_is_bin = heap_in ? (unsigned char *)calloc(in_n, sizeof(*in_is_bin)) : in_is_bin_s;
+    unsigned char *in_don_seen = heap_in ? (unsigned char *)calloc(in_n, sizeof(*in_don_seen)) : in_don_seen_s;
     uint64_t *in_addrs = heap_in ? (uint64_t *)calloc(in_n, sizeof(*in_addrs)) : in_addrs_s;
     void **in_hosts = heap_in ? (void **)calloc(in_n, sizeof(*in_hosts)) : in_hosts_s;
     int64_t *in_allocs = heap_in ? (int64_t *)calloc(in_n, sizeof(*in_allocs)) : in_allocs_s;
@@ -3463,6 +3506,9 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     ERL_NIF_TERM *out_terms = heap_out ? (ERL_NIF_TERM *)calloc(out_n, sizeof(*out_terms)) : out_terms_s;
     DfmGpuBacking **out_bks = heap_out ? (DfmGpuBacking **)calloc(out_n, sizeof(*out_bks)) : out_bks_s;
     DfmGpuBuf **out_res = heap_out ? (DfmGpuBuf **)calloc(out_n, sizeof(*out_res)) : out_res_s;
+    int64_t *don_slots = heap_out ? (int64_t *)calloc(out_n, sizeof(*don_slots)) : don_slots_s;
+    unsigned char *don_est = heap_out ? (unsigned char *)calloc(out_n, sizeof(*don_est)) : don_est_s;
+    DfmGpuBacking **donated_bks = heap_out ? (DfmGpuBacking **)calloc(out_n, sizeof(*donated_bks)) : donated_bks_s;
 
     ERL_NIF_TERM result = g_atoms.ok;
     int pinned_any = 0;
@@ -3471,6 +3517,7 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         memset(in_bufs_s, 0, in_n * sizeof(*in_bufs_s));
         memset(pinned_s, 0, in_n * sizeof(*pinned_s));
         memset(in_is_bin_s, 0, in_n * sizeof(*in_is_bin_s));
+        memset(in_don_seen_s, 0, in_n * sizeof(*in_don_seen_s));
         memset(in_addrs_s, 0, in_n * sizeof(*in_addrs_s));
         memset(in_hosts_s, 0, in_n * sizeof(*in_hosts_s));
         memset(in_allocs_s, 0, in_n * sizeof(*in_allocs_s));
@@ -3482,15 +3529,22 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         memset(out_allocs_s, 0, out_n * sizeof(*out_allocs_s));
         memset(out_bks_s, 0, out_n * sizeof(*out_bks_s));
         memset(out_res_s, 0, out_n * sizeof(*out_res_s));
+        memset(don_est_s, 0, out_n * sizeof(*don_est_s));
+        memset(donated_bks_s, 0, out_n * sizeof(*donated_bks_s));
     }
 
-    if (!in_bufs || !pinned_ins || !in_bins || !in_is_bin || !in_addrs || !in_hosts || !in_allocs ||
-        !out_addrs || !out_hosts || !out_sizes || !out_allocs || !out_terms || !out_bks || !out_res) {
+    if (!in_bufs || !pinned_ins || !in_bins || !in_is_bin || !in_don_seen || !in_addrs || !in_hosts || !in_allocs ||
+        !out_addrs || !out_hosts || !out_sizes || !out_allocs || !out_terms || !out_bks || !out_res ||
+        !don_slots || !don_est || !donated_bks) {
         result = make_error_binary(env, "out of memory");
         goto out;
     }
 
-    /* 1. Parse all ERTS inputs & outputs completely outside retire_lock. */
+    for (unsigned int j = 0; j < out_n; j++) {
+        don_slots[j] = -1;
+    }
+
+    /* 1. Parse all ERTS inputs, outputs & donations completely outside retire_lock. */
     ERL_NIF_TERM cur = argv[1], head;
     int has_gpu_buf_in = 0;
     for (unsigned int i = 0; i < in_len; i++) {
@@ -3527,7 +3581,30 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         }
     }
 
-    /* 2. Pin GPU buffer inputs in < 50 ns under retire_lock. */
+    int has_donations = 0;
+    if (don_len > 0) {
+        cur = argv[6];
+        for (unsigned int j = 0; j < out_len; j++) {
+            ErlNifSInt64 ds = -1;
+            if (!enif_get_list_cell(env, cur, &head, &cur) ||
+                !enif_get_int64(env, head, &ds) ||
+                ds < -1 || ds >= (ErlNifSInt64)in_len) {
+                result = enif_make_badarg(env);
+                goto out;
+            }
+            if (ds >= 0) {
+                if (in_don_seen[ds]) {
+                    result = enif_make_badarg(env);
+                    goto out;
+                }
+                in_don_seen[ds] = 1;
+                has_donations = 1;
+            }
+            don_slots[j] = (int64_t)ds;
+        }
+    }
+
+    /* 2. Pin GPU buffer inputs in < 50 ns under retire_lock and check donation eligibility. */
     if (has_gpu_buf_in) {
         int deallocated = 0;
         pthread_mutex_lock(&c->retire_lock);
@@ -3547,6 +3624,18 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
                 pinned_any = 1;
             }
         }
+        if (!deallocated && has_donations && mode != DFM_GPU_MODE_HOST) {
+            for (unsigned int j = 0; j < out_len; j++) {
+                int64_t ds = don_slots[j];
+                if (ds < 0 || out_sizes[j] == 0) continue;
+                DfmGpuBuf *b = in_bufs[ds];
+                if (b != NULL && !b->deallocated && b->backing != NULL &&
+                    b->nbytes == out_sizes[j] && b->backing->alloc_bytes >= out_allocs[j] &&
+                    atomic_load_explicit(&b->backing->refcount, memory_order_acquire) == 2) {
+                    don_est[j] = 1;
+                }
+            }
+        }
         pthread_mutex_unlock(&c->retire_lock);
         if (deallocated) {
             result = enif_make_tuple2(env, g_atoms.error, g_atoms.buffer_deallocated);
@@ -3560,7 +3649,7 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         if (in_is_bin[i] && in_allocs[i] > 0) io_needed = add_sat_i64(io_needed, in_allocs[i]);
     }
     for (unsigned int j = 0; j < out_len; j++) {
-        if (out_allocs[j] > 0) io_needed = add_sat_i64(io_needed, out_allocs[j]);
+        if (out_allocs[j] > 0 && !don_est[j]) io_needed = add_sat_i64(io_needed, out_allocs[j]);
     }
     int64_t q_scratch = (scratch_bytes > 0) ? quantize_alloc_bytes(c, (int64_t)scratch_bytes) : 0;
     int64_t hard_needed = add_sat_i64(io_needed, q_scratch);
@@ -3582,6 +3671,7 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     int64_t reserved_in_call = 0;
     int allow_free_scr = (scratch_bytes == 0) ? 1 : 0;
     int did_discrete_upload = 0;
+    int claimed_any_donation = 0;
 
     for (unsigned int i = 0; i < in_len; i++) {
         if (!in_is_bin[i]) continue;
@@ -3589,7 +3679,10 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
             in_addrs[i] = c->empty_buf_addr;
             continue;
         }
-        in_addrs[i] = pool_acquire_buf_locked(c, in_allocs[i], reserved_in_call, allow_free_scr, &in_hosts[i], &oom_hard);
+        in_addrs[i] = acquire_buf_or_shrink_scratch_locked(
+            c, in_allocs[i], reserved_in_call, allow_free_scr,
+            (int64_t)scratch_bytes, q_scratch, 0, &in_hosts[i], &oom_hard
+        );
         if (in_addrs[i] == 0) {
             alloc_ok = 0;
             break;
@@ -3618,13 +3711,20 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         if (rc != 0) alloc_ok = 0;
     }
 
+    /* Pre-allocate all non-donated and already-known-fallback outputs BEFORE scratch growth. */
     if (alloc_ok) {
         for (unsigned int j = 0; j < out_len; j++) {
             if (out_sizes[j] == 0) {
                 out_addrs[j] = c->empty_buf_addr;
                 continue;
             }
-            out_addrs[j] = pool_acquire_buf_locked(c, out_allocs[j], reserved_in_call, allow_free_scr, &out_hosts[j], &oom_hard);
+            if (don_est[j]) {
+                continue;
+            }
+            out_addrs[j] = acquire_buf_or_shrink_scratch_locked(
+                c, out_allocs[j], reserved_in_call, allow_free_scr,
+                (int64_t)scratch_bytes, q_scratch, 0, &out_hosts[j], &oom_hard
+            );
             if (out_addrs[j] == 0) {
                 alloc_ok = 0;
                 break;
@@ -3636,6 +3736,71 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     if (alloc_ok && scratch_bytes > 0) {
         if (ensure_scratch_locked(c, (int64_t)scratch_bytes, reserved_in_call, &oom_hard) != 0) {
             alloc_ok = 0;
+        }
+    }
+
+    /*
+     * Atomically verify and commit all remaining exclusive donated buffers right before launch.
+     * Never mutate any DfmGpuBuf before all required fallback allocations have succeeded, so
+     * pre-launch OOM never leaves a partially-deallocated or resurrected buffer handle.
+     */
+    if (alloc_ok && has_donations && mode != DFM_GPU_MODE_HOST) {
+        while (alloc_ok) {
+            int need_fallback = 0;
+            pthread_mutex_lock(&c->retire_lock);
+            for (unsigned int j = 0; j < out_len; j++) {
+                if (out_sizes[j] == 0 || out_addrs[j] != 0 || !don_est[j]) continue;
+                int64_t ds = don_slots[j];
+                DfmGpuBuf *b = in_bufs[ds];
+                if (!(b != NULL && !b->deallocated && b->backing != NULL &&
+                      b->nbytes == out_sizes[j] && b->backing->alloc_bytes >= out_allocs[j] &&
+                      atomic_load_explicit(&b->backing->refcount, memory_order_acquire) == 2)) {
+                    don_est[j] = 0;
+                    need_fallback = 1;
+                }
+            }
+            if (!need_fallback) {
+                for (unsigned int j = 0; j < out_len; j++) {
+                    if (out_sizes[j] == 0 || out_addrs[j] != 0 || !don_est[j]) continue;
+                    int64_t ds = don_slots[j];
+                    DfmGpuBuf *b = in_bufs[ds];
+                    DfmGpuBacking *bk = b->backing;
+                    b->backing = NULL;
+                    b->deallocated = 1;
+                    donated_bks[j] = bk;
+                    out_addrs[j] = bk->buf_addr;
+                    out_hosts[j] = bk->host_mem;
+                    claimed_any_donation = 1;
+                }
+                pthread_mutex_unlock(&c->retire_lock);
+                break;
+            }
+            pthread_mutex_unlock(&c->retire_lock);
+
+            /* Account all newly-demoted fallback outputs before attempting allocation. */
+            for (unsigned int j = 0; j < out_len; j++) {
+                if (out_sizes[j] == 0 || out_addrs[j] != 0 || don_est[j] || don_slots[j] < 0) continue;
+                hard_needed = add_sat_i64(hard_needed, out_allocs[j]);
+                retry_needed = add_sat_i64(retry_needed, out_allocs[j]);
+            }
+            int64_t cur_mem_limit = atomic_load_explicit(&c->memory_limit, memory_order_relaxed);
+            if (cur_mem_limit > 0 && hard_needed > cur_mem_limit) {
+                oom_hard = 1;
+                alloc_ok = 0;
+                break;
+            }
+            for (unsigned int j = 0; j < out_len; j++) {
+                if (out_sizes[j] == 0 || out_addrs[j] != 0 || don_est[j] || don_slots[j] < 0) continue;
+                out_addrs[j] = acquire_buf_or_shrink_scratch_locked(
+                    c, out_allocs[j], reserved_in_call, allow_free_scr,
+                    (int64_t)scratch_bytes, q_scratch, 1, &out_hosts[j], &oom_hard
+                );
+                if (out_addrs[j] == 0) {
+                    alloc_ok = 0;
+                    break;
+                }
+                reserved_in_call = add_sat_i64(reserved_in_call, out_allocs[j]);
+            }
         }
     }
 
@@ -3692,11 +3857,22 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
 
     if (!alloc_ok || rc != 0) {
         for (unsigned int j = 0; j < out_len; j++) {
-            if (out_addrs[j] != 0 && out_addrs[j] != c->empty_buf_addr) {
+            if (donated_bks[j] == NULL && out_addrs[j] != 0 && out_addrs[j] != c->empty_buf_addr) {
                 pool_push_idle_locked(c, out_addrs[j], out_hosts[j], out_allocs[j]);
                 out_addrs[j] = 0;
                 out_hosts[j] = NULL;
             }
+        }
+        if (claimed_any_donation) {
+            /* Only reachable when kernel failed after launch (already synced): retire donated backings. */
+            pthread_mutex_lock(&c->retire_lock);
+            for (unsigned int j = 0; j < out_len; j++) {
+                if (donated_bks[j] != NULL) {
+                    backing_unref_locked(c, donated_bks[j]);
+                    donated_bks[j] = NULL;
+                }
+            }
+            pthread_mutex_unlock(&c->retire_lock);
         }
         pthread_mutex_unlock(&c->exec_lock);
         result = (rc != 0)
@@ -3741,11 +3917,11 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         goto out;
     }
 
-    /* Commit output VRAM telemetry while STILL holding exec_lock (zero untracked memory-limit window). */
+    /* Commit newly allocated output VRAM telemetry while STILL holding exec_lock. */
     int64_t total_out_alloc = 0;
     uint64_t nonempty_outs = 0;
     for (unsigned int j = 0; j < out_len; j++) {
-        if (out_sizes[j] > 0) {
+        if (out_sizes[j] > 0 && donated_bks[j] == NULL) {
             total_out_alloc = add_sat_i64(total_out_alloc, out_allocs[j]);
             nonempty_outs++;
         }
@@ -3772,10 +3948,12 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
             }
             continue;
         }
-        DfmGpuBacking *bk = make_backing(c, out_addrs[j], out_hosts[j], out_allocs[j], ticket);
+        DfmGpuBacking *bk = (donated_bks[j] != NULL)
+            ? donated_bks[j]
+            : make_backing(c, out_addrs[j], out_hosts[j], out_allocs[j], ticket);
         DfmGpuBuf *b = bk ? (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf)) : NULL;
         if (!bk || !b) {
-            free(bk);
+            if (donated_bks[j] == NULL) free(bk);
             wrap_ok = 0;
             break;
         }
@@ -3789,7 +3967,9 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
 
     if (!wrap_ok) {
         for (unsigned int j = 0; j < out_len; j++) {
-            free(out_bks[j]);
+            if (donated_bks[j] == NULL) {
+                free(out_bks[j]);
+            }
             out_bks[j] = NULL;
             if (out_res[j] != NULL) {
                 enif_release_resource(out_res[j]);
@@ -3802,9 +3982,19 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         }
         if (!do_sync) gpu_sync_locked(c);
         for (unsigned int j = 0; j < out_len; j++) {
-            if (out_addrs[j] != 0 && out_addrs[j] != c->empty_buf_addr) {
+            if (donated_bks[j] == NULL && out_addrs[j] != 0 && out_addrs[j] != c->empty_buf_addr) {
                 pool_push_idle_locked(c, out_addrs[j], out_hosts[j], out_allocs[j]);
             }
+        }
+        if (claimed_any_donation) {
+            pthread_mutex_lock(&c->retire_lock);
+            for (unsigned int j = 0; j < out_len; j++) {
+                if (donated_bks[j] != NULL) {
+                    backing_unref_locked(c, donated_bks[j]);
+                    donated_bks[j] = NULL;
+                }
+            }
+            pthread_mutex_unlock(&c->retire_lock);
         }
         pthread_mutex_unlock(&c->exec_lock);
         result = make_error_binary(env, "out of memory");
@@ -3856,11 +4046,12 @@ out:
     if (dims_ptr && dims_ptr != dims_stack) free(dims_ptr);
     if (heap_in) {
         free(in_bufs); free(pinned_ins); free(in_bins);
-        free(in_is_bin); free(in_addrs); free(in_hosts); free(in_allocs);
+        free(in_is_bin); free(in_don_seen); free(in_addrs); free(in_hosts); free(in_allocs);
     }
     if (heap_out) {
         free(out_addrs); free(out_hosts); free(out_sizes);
         free(out_allocs); free(out_terms); free(out_bks); free(out_res);
+        free(don_slots); free(don_est); free(donated_bks);
     }
     return result;
 }
@@ -3884,7 +4075,7 @@ static ErlNifFunc nif_funcs[] = {
     {"gpu_to_binary", 2, nif_gpu_to_binary, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_alias", 1, nif_gpu_alias, 0},
     {"gpu_deallocate", 1, nif_gpu_deallocate, 0},
-    {"gpu_invoke", 6, nif_gpu_invoke, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"gpu_invoke", 7, nif_gpu_invoke, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_sync", 1, nif_gpu_sync, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_clear_cache", 1, nif_gpu_clear_cache, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_reset_peak_memory", 1, nif_gpu_reset_peak_memory, 0},

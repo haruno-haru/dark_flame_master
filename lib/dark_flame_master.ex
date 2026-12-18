@@ -98,6 +98,8 @@ defmodule DarkFlameMaster do
   ## Options
 
     * `:names` - optional list of axis names matching `tuple_size(shape)`
+    * `:donatable?` - mark the template parameter as eligible for GPU buffer donation
+      (default `false`; matching runtime arguments must be marked with `Nx.donatable/1`)
 
   ## Examples
 
@@ -118,6 +120,11 @@ defmodule DarkFlameMaster do
 
   Host Elixir control flow (`if`, `case`, `min`, etc.) inside `fun` must not depend on dynamic
   dimension values; structural divergence across probe shapes raises `ArgumentError`.
+
+  Pass donatable templates via `Nx.donatable/1` (or `DarkFlameMaster.dyn/3` with
+  `donatable?: true`) to enable zero-allocation in-place GPU buffer reuse. Runtime arguments must
+  match the compiled `donatable?` flags (mismatches raise `ArgumentError`); returned outputs are
+  never marked donatable.
 
   ## Options
 
@@ -140,9 +147,11 @@ defmodule DarkFlameMaster do
   Returns a cached JIT wrapper around `fun` backed by `compile/3`.
 
   Caches compiled execution plans in ETS keyed by function identity, static argument shapes,
-  dtypes, axis names, and container metadata, erasing any axes declared in `:dynamic` into
-  symbolic dimensions (runtime dynamic axes must be `>= 1`; host Elixir control flow must not
-  branch on dynamic dimensions).
+  dtypes, axis names, `donatable?` marks, and container metadata, erasing any axes declared in
+  `:dynamic` into symbolic dimensions (runtime dynamic axes must be `>= 1`; host Elixir control
+  flow must not branch on dynamic dimensions). Arguments marked with `Nx.donatable/1` enable
+  safe GPU buffer donation while sharing the same compiled GPU library hash as non-donatable
+  calls.
 
   Note that ETS plan entries persist until `clear_cache/0` is called: pass varying tensors or
   scalars (such as per-step weights or learning rates) as explicit function arguments rather than

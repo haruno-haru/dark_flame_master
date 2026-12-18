@@ -6,6 +6,7 @@ defmodule DarkFlameMaster.Dynamic do
     Codegen,
     Coordinator,
     CustomKernel,
+    Donation,
     DynamicTemplate,
     GPU,
     Graph,
@@ -553,7 +554,7 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp normalize_cache_term(%Nx.Tensor{data: %Nx.TemplateBackend{}} = t, _depth) do
-    {:ok, {:__dfm_template__, t.shape, t.type, t.names, t.vectorized_axes}}
+    {:ok, {:__dfm_template__, t.shape, t.type, t.names, t.vectorized_axes, t.donatable?}}
   end
 
   defp normalize_cache_term(%Nx.Tensor{data: %Nx.BinaryBackend{state: bin}} = t, _depth)
@@ -623,12 +624,12 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp extract_var_key(%Nx.Tensor{} = t) do
-    {:t, t.shape, t.type, t.names, t.vectorized_axes}
+    {:t, t.shape, t.type, t.names, t.vectorized_axes, t.donatable?}
   end
 
   defp extract_var_key(num) when is_number(num) or is_struct(num, Complex) do
     t = Nx.to_tensor(num)
-    {:t, t.shape, t.type, t.names, t.vectorized_axes}
+    {:t, t.shape, t.type, t.names, t.vectorized_axes, false}
   end
 
   defp extract_var_key(tuple) when is_tuple(tuple) do
@@ -694,11 +695,11 @@ defmodule DarkFlameMaster.Dynamic do
 
     case Map.get(dyn_map, loc) do
       nil ->
-        {{:t, t.shape, t.type, t.names, t.vectorized_axes}, seen}
+        {{:t, t.shape, t.type, t.names, t.vectorized_axes, t.donatable?}, seen}
 
       axis_specs ->
         {{:d, apply_dyn_axes!(t.shape, axis_specs, arg_idx, path), t.type, t.names,
-          t.vectorized_axes}, MapSet.put(seen, loc)}
+          t.vectorized_axes, t.donatable?}, MapSet.put(seen, loc)}
     end
   end
 
@@ -709,7 +710,7 @@ defmodule DarkFlameMaster.Dynamic do
     end
 
     t = Nx.to_tensor(num)
-    {{:t, t.shape, t.type, t.names, t.vectorized_axes}, seen}
+    {{:t, t.shape, t.type, t.names, t.vectorized_axes, false}, seen}
   end
 
   defp extract_key_node(tuple, arg_idx, path, dyn_map, seen) when is_tuple(tuple) do
@@ -794,7 +795,11 @@ defmodule DarkFlameMaster.Dynamic do
 
       axis_specs ->
         sym_shape = apply_dyn_axes!(t.shape, axis_specs, arg_idx, path)
-        opts = if Enum.any?(t.names, &(&1 != nil)), do: [names: t.names], else: []
+
+        opts =
+          if(Enum.any?(t.names, &(&1 != nil)), do: [names: t.names], else: []) ++
+            if(t.donatable?, do: [donatable?: true], else: [])
+
         DynamicTemplate.new(sym_shape, t.type, opts)
     end
   end
@@ -1024,7 +1029,10 @@ defmodule DarkFlameMaster.Dynamic do
     end
   end
 
-  defp record_leaf_spec(%DynamicTemplate{shape: shape, type: type, names: names}, st) do
+  defp record_leaf_spec(
+         %DynamicTemplate{shape: shape, type: type, names: names, donatable?: donatable?},
+         st
+       ) do
     axes = Tuple.to_list(shape)
     expected_names = names || List.duplicate(nil, tuple_size(shape))
 
@@ -1042,7 +1050,13 @@ defmodule DarkFlameMaster.Dynamic do
           {names_acc, idx_map, MapSet.put(sdims, d)}
       end)
 
-    spec = %{param_idx: st.next_param_idx, axes: axes, type: type, names: expected_names}
+    spec = %{
+      param_idx: st.next_param_idx,
+      axes: axes,
+      type: type,
+      names: expected_names,
+      donatable?: donatable?
+    }
 
     %{
       st
@@ -1059,7 +1073,13 @@ defmodule DarkFlameMaster.Dynamic do
     axes = Tuple.to_list(t.shape)
     static_dims = Enum.reduce(axes, st.static_dims, &MapSet.put(&2, &1))
 
-    spec = %{param_idx: st.next_param_idx, axes: axes, type: t.type, names: t.names}
+    spec = %{
+      param_idx: st.next_param_idx,
+      axes: axes,
+      type: t.type,
+      names: t.names,
+      donatable?: Map.get(t, :donatable?, false)
+    }
 
     %{
       st
@@ -1388,7 +1408,8 @@ defmodule DarkFlameMaster.Dynamic do
 
       Enum.zip(dag_base.inputs, dag.inputs)
       |> Enum.each(fn {ib, io} ->
-        if ib.kind != io.kind or ib.param_idx != io.param_idx or ib.type != io.type do
+        if ib.kind != io.kind or ib.param_idx != io.param_idx or ib.type != io.type or
+             Map.get(ib, :donatable?, false) != Map.get(io, :donatable?, false) do
           raise ArgumentError,
                 "dynamic compilation failed: input slot signature changed across probe shapes"
         end
@@ -1690,8 +1711,9 @@ defmodule DarkFlameMaster.Dynamic do
         {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
 
       :put_slice ->
-        [tid | _] = base.args
+        [tid, slid | _] = base.args
         sym_shape = Map.fetch!(sym_nodes, tid).shape
+        slice_shape = Map.fetch!(sym_nodes, slid).shape
         rank = length(base.starts)
 
         unified_starts =
@@ -1729,7 +1751,33 @@ defmodule DarkFlameMaster.Dynamic do
             end
           end)
 
-        {%{base | shape: sym_shape, starts: unified_starts}, []}
+        bounds_guards =
+          Enum.flat_map(0..(rank - 1)//1, fn ax ->
+            tgt_ax = elem(sym_shape, ax)
+            sl_ax = elem(slice_shape, ax)
+
+            cond do
+              tgt_ax == sl_ax ->
+                []
+
+              polynomial?(tgt_ax) and polynomial?(sl_ax) ->
+                diff = SymDim.sub(tgt_ax, sl_ax)
+
+                if is_integer(diff) and diff >= 0 do
+                  []
+                else
+                  [
+                    {:lte, sl_ax, tgt_ax,
+                     "put_slice slice axis #{ax} must be <= target axis #{ax}"}
+                  ]
+                end
+
+              true ->
+                [{:lte, sl_ax, tgt_ax, "put_slice slice axis #{ax} must be <= target axis #{ax}"}]
+            end
+          end)
+
+        {%{base | shape: sym_shape, starts: unified_starts}, bounds_guards}
 
       :gather ->
         [cid, iid] = base.args
@@ -2359,6 +2407,24 @@ defmodule DarkFlameMaster.Dynamic do
         nil
       end
 
+    donations = Donation.plan(graph)
+
+    donation_specs =
+      if Enum.any?(donations, &(&1 >= 0)) do
+        input_param_by_slot =
+          Map.new(graph.inputs, fn
+            %{slot: slot, kind: :param, param_idx: pidx} -> {slot, pidx}
+            %{slot: slot} -> {slot, nil}
+          end)
+
+        Enum.map(donations, fn
+          slot when slot >= 0 -> {slot, Map.fetch!(input_param_by_slot, slot)}
+          -1 -> nil
+        end)
+      else
+        []
+      end
+
     %{
       device: :gpu,
       gpu_kernel: gpu_kernel,
@@ -2367,6 +2433,7 @@ defmodule DarkFlameMaster.Dynamic do
       inputs: slim_inputs,
       outputs: slim_outputs,
       static_outputs: static_outputs,
+      donation_specs: donation_specs,
       output_template: graph.output_template,
       domain_guards: graph.domain_guards,
       output_backend: output_backend,
@@ -2501,6 +2568,24 @@ defmodule DarkFlameMaster.Dynamic do
           end
       end)
 
+    runtime_donations =
+      case Map.get(plan, :donation_specs, []) do
+        [] ->
+          []
+
+        specs ->
+          resolved =
+            Enum.map(specs, fn
+              {slot, pidx} when is_integer(pidx) ->
+                if Map.get(elem(param_tensors, pidx), :donatable?, false), do: slot, else: -1
+
+              _ ->
+                -1
+            end)
+
+          if Enum.any?(resolved, &(&1 >= 0)), do: resolved, else: []
+      end
+
     case GPU.invoke(
            gpu_kernel.ctx,
            gpu_kernel.ref,
@@ -2508,7 +2593,8 @@ defmodule DarkFlameMaster.Dynamic do
            output_sizes,
            scratch_bytes,
            dims_tuple,
-           mode
+           mode,
+           runtime_donations
          ) do
       {:ok, outputs} ->
         if return_device? do
@@ -2575,6 +2661,15 @@ defmodule DarkFlameMaster.Dynamic do
           raise ArgumentError,
                 "argument tensor names mismatch at leaf #{spec.param_idx}: " <>
                   "expected #{inspect(spec.names)}, got #{inspect(t.names)}"
+        end
+
+        expected_donatable? = Map.get(spec, :donatable?, false)
+        actual_donatable? = Map.get(t, :donatable?, false)
+
+        if actual_donatable? != expected_donatable? do
+          raise ArgumentError,
+                "argument tensor donatable? mismatch at leaf #{spec.param_idx}: " <>
+                  "compiled with donatable?: #{expected_donatable?}, got #{actual_donatable?}"
         end
 
         spec.axes

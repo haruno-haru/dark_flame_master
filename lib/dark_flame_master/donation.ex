@@ -1,0 +1,430 @@
+defmodule DarkFlameMaster.Donation do
+  @moduledoc false
+
+  alias DarkFlameMaster.{Graph, SymDim, Types}
+
+  @doc """
+  Computes an output-indexed buffer donation plan for `graph`.
+
+  Returns a list of integers with one entry per graph output:
+    * `slot >= 0` - output `j` may reuse the device buffer of input `slot`
+    * `-1` - output `j` must allocate a fresh output buffer
+
+  Every returned donation is guaranteed to be:
+    1. Explicitly marked `donatable?: true` on a `:param` input (never `:embedded`).
+    2. Byte-exact and positive (`in.bytes == out.bytes` and `out.bytes > 0`).
+    3. Injective (no input slot is donated to more than one output).
+    4. Free of write-after-read and aliasing hazards across all stages (including
+       transitive `:view_alias` chains and nested `:cond` / `:while` subgraphs).
+
+  Cross-output assignment runs in global priority order (pass-through first, then direct
+  in-place `put_slice`/`indexed_scatter` targets, then general dead buffers), breaking ties
+  by smallest candidate count first so constrained outputs are never starved.
+  """
+  @spec plan(Graph.t()) :: [integer()]
+  def plan(%Graph{inputs: inputs, outputs: outputs, stages: stages, nodes: nodes}) do
+    inputs_by_bytes =
+      Enum.reduce(inputs, %{}, fn inp, acc ->
+        if inp.kind == :param and Map.get(inp, :donatable?, false) and positive_bytes?(inp.bytes) do
+          Map.update(acc, inp.bytes, [inp], &[inp | &1])
+        else
+          acc
+        end
+      end)
+
+    if map_size(inputs_by_bytes) == 0 do
+      List.duplicate(-1, length(outputs))
+    else
+      inputs_by_bytes = Map.new(inputs_by_bytes, fn {b, list} -> {b, Enum.reverse(list)} end)
+      alias_map = collect_alias_map(stages, %{})
+      alias_fuel = Map.keys(alias_map)
+      root_of = fn id -> resolve_alias_root_fuel(id, alias_map, alias_fuel) end
+
+      {producer_map, last_read_map} =
+        stages
+        |> Enum.with_index()
+        |> Enum.reduce({%{}, %{}}, fn {stage, idx}, {p_acc, r_acc} ->
+          p_acc =
+            Enum.reduce(stage_writes(stage), p_acc, fn nid, acc ->
+              Map.put(acc, nid, {idx, stage})
+            end)
+
+          r_acc =
+            Enum.reduce(stage_all_reads(stage), r_acc, fn nid, acc ->
+              root = root_of.(nid)
+              Map.update(acc, root, idx, &max(&1, idx))
+            end)
+
+          {p_acc, r_acc}
+        end)
+
+      output_node_counts =
+        Enum.reduce(outputs, %{}, fn out, acc ->
+          Map.update(acc, out.node_id, 1, &(&1 + 1))
+        end)
+
+      output_root_counts =
+        Enum.reduce(outputs, %{}, fn out, acc ->
+          root = root_of.(out.node_id)
+          Map.update(acc, root, 1, &(&1 + 1))
+        end)
+
+      prioritized_outputs =
+        outputs
+        |> Enum.with_index()
+        |> Enum.map(fn {out, out_idx} ->
+          pairs =
+            if Map.get(output_node_counts, out.node_id, 0) != 1 do
+              []
+            else
+              prod = Map.get(producer_map, out.node_id)
+              matching_inputs = Map.get(inputs_by_bytes, out.bytes, [])
+
+              matching_inputs
+              |> Enum.flat_map(fn inp ->
+                case candidate_priority(
+                       inp,
+                       out,
+                       prod,
+                       last_read_map,
+                       output_root_counts,
+                       root_of,
+                       nodes
+                     ) do
+                  {:ok, prio} -> [{prio, inp.slot}]
+                  :reject -> []
+                end
+              end)
+              |> Enum.sort()
+            end
+
+          case pairs do
+            [] ->
+              {{3, 0, out_idx}, out_idx, []}
+
+            [{best_prio, _} | _] ->
+              slots = Enum.map(pairs, &elem(&1, 1))
+              {{best_prio, length(slots), out_idx}, out_idx, slots}
+          end
+        end)
+
+      ordered = Enum.sort_by(prioritized_outputs, &elem(&1, 0))
+      ordered_cands = Enum.map(ordered, &elem(&1, 2))
+      assigned = assign_donations(ordered_cands)
+
+      assigned_by_out =
+        ordered
+        |> Enum.zip(assigned)
+        |> Map.new(fn {{_key, out_idx, _cands}, slot} -> {out_idx, slot} end)
+
+      outputs
+      |> Enum.with_index()
+      |> Enum.map(fn {_out, out_idx} -> Map.fetch!(assigned_by_out, out_idx) end)
+    end
+  end
+
+  @doc false
+  @spec eligible_input?(atom(), boolean(), SymDim.t(), SymDim.t()) :: boolean()
+  def eligible_input?(:param, true, in_bytes, out_bytes) do
+    in_bytes == out_bytes and positive_bytes?(out_bytes)
+  end
+
+  def eligible_input?(_kind, _donatable?, _in_bytes, _out_bytes), do: false
+
+  defp positive_bytes?(b) when is_integer(b), do: b > 0
+  defp positive_bytes?(s) when is_struct(s), do: SymDim.always_positive?(s)
+  defp positive_bytes?(_), do: false
+
+  @doc false
+  @spec liveness_safe?(integer(), integer(), boolean()) :: boolean()
+  def liveness_safe?(last_read_idx, prod_idx, inplace_safe?)
+      when is_integer(last_read_idx) and is_integer(prod_idx) and is_boolean(inplace_safe?) do
+    last_read_idx < prod_idx or (last_read_idx == prod_idx and inplace_safe?)
+  end
+
+  @doc false
+  @spec assign_donations([[integer()]]) :: [integer()]
+  def assign_donations(candidate_lists) when is_list(candidate_lists) do
+    assign_loop(candidate_lists, %{})
+  end
+
+  @doc false
+  @spec injective_plan?([integer()]) :: boolean()
+  def injective_plan?(slots) when is_list(slots) do
+    injective_slots?(slots, %{})
+  end
+
+  @doc false
+  @spec resolve_alias_root(integer(), %{optional(integer()) => integer()}) :: integer()
+  def resolve_alias_root(id, alias_map) when is_map(alias_map) do
+    resolve_alias_root_fuel(id, alias_map, Map.keys(alias_map))
+  end
+
+  @doc false
+  @spec in_place_safe?(tuple(), integer(), integer(), %{optional(integer()) => integer()}, map()) ::
+          boolean()
+  def in_place_safe?(stage, p_id, out_id, alias_map, nodes)
+      when is_map(alias_map) and is_map(nodes) do
+    alias_fuel = Map.keys(alias_map)
+    root_of = fn id -> resolve_alias_root_fuel(id, alias_map, alias_fuel) end
+    in_place_safe_stage?(stage, p_id, out_id, root_of, nodes)
+  end
+
+  defp resolve_alias_root_fuel(id, _alias_map, []), do: id
+
+  defp resolve_alias_root_fuel(id, alias_map, [_ | rest]) do
+    case Map.get(alias_map, id) do
+      nil -> id
+      src -> resolve_alias_root_fuel(src, alias_map, rest)
+    end
+  end
+
+  defp assign_loop([], _used), do: []
+
+  defp assign_loop([cands | rest], used) do
+    case pick_unused(cands, used) do
+      {:ok, slot} -> [slot | assign_loop(rest, Map.put(used, slot, true))]
+      :none -> [-1 | assign_loop(rest, used)]
+    end
+  end
+
+  defp pick_unused([], _used), do: :none
+
+  defp pick_unused([slot | rest], used) when is_integer(slot) and slot >= 0 do
+    if Map.has_key?(used, slot) do
+      pick_unused(rest, used)
+    else
+      {:ok, slot}
+    end
+  end
+
+  defp pick_unused([_ | rest], used), do: pick_unused(rest, used)
+
+  defp injective_slots?([], _seen), do: true
+
+  defp injective_slots?([slot | rest], seen) when is_integer(slot) and slot < 0 do
+    injective_slots?(rest, seen)
+  end
+
+  defp injective_slots?([slot | rest], seen) when is_integer(slot) and slot >= 0 do
+    if Map.has_key?(seen, slot) do
+      false
+    else
+      injective_slots?(rest, Map.put(seen, slot, true))
+    end
+  end
+
+  defp injective_slots?(_other, _seen), do: false
+
+  defp candidate_priority(inp, out, prod, last_read_map, output_root_counts, root_of, nodes) do
+    if not eligible_input?(inp.kind, Map.get(inp, :donatable?, false), inp.bytes, out.bytes) do
+      :reject
+    else
+      p_id = inp.node_id
+      out_root_cnt = Map.get(output_root_counts, p_id, 0)
+
+      cond do
+        # Direct pass-through of a donated input: safe when no other output returns p_id.
+        out.node_id == p_id and prod == nil and out_root_cnt == 1 ->
+          {:ok, 0}
+
+        # Mutating output: p_id must not be returned by any output, and its last read must
+        # precede (or be in-place compatible with) the stage producing out.node_id.
+        out.node_id != p_id and out_root_cnt == 0 and prod != nil ->
+          {prod_idx, prod_stage} = prod
+          last_read = Map.get(last_read_map, p_id, -1)
+
+          inplace_safe? =
+            last_read == prod_idx and
+              in_place_safe_stage?(prod_stage, p_id, out.node_id, root_of, nodes)
+
+          if liveness_safe?(last_read, prod_idx, inplace_safe?) do
+            prio =
+              if last_read == prod_idx and direct_inplace_target?(prod_stage, p_id, root_of),
+                do: 1,
+                else: 2
+
+            {:ok, prio}
+          else
+            :reject
+          end
+
+        true ->
+          :reject
+      end
+    end
+  end
+
+  defp direct_inplace_target?({:put_slice, st}, p_id, root_of),
+    do: root_of.(st.target) == p_id
+
+  defp direct_inplace_target?({:indexed_scatter, st}, p_id, root_of),
+    do: root_of.(st.target) == p_id
+
+  defp direct_inplace_target?(_stage, _p_id, _root_of), do: false
+
+  defp in_place_safe_stage?({:put_slice, st}, p_id, out_id, root_of, nodes) do
+    p_node = Map.fetch!(nodes, p_id)
+
+    st.out_node == out_id and
+      p_node.type == st.type and
+      root_of.(st.target) == p_id and
+      root_of.(st.slice) != p_id and
+      Enum.all?(st.dyn_start_ids, fn sid -> root_of.(sid) != p_id end)
+  end
+
+  defp in_place_safe_stage?({:indexed_scatter, st}, p_id, out_id, root_of, nodes) do
+    p_node = Map.fetch!(nodes, p_id)
+
+    st.out_node == out_id and
+      p_node.type == st.type and
+      root_of.(st.target) == p_id and
+      root_of.(st.indices) != p_id and
+      root_of.(st.updates) != p_id
+  end
+
+  defp in_place_safe_stage?({:fused_elem, st}, p_id, out_id, root_of, nodes) do
+    out_nodes = Map.get(st, :out_nodes, [st.out_node])
+    p_node = Map.fetch!(nodes, p_id)
+    out_node = Map.fetch!(nodes, out_id)
+
+    out_id in out_nodes and
+      Types.shape_size(p_node.shape) == st.size and
+      Types.shape_size(out_node.shape) == st.size and
+      Types.byte_width(p_node.type) == Types.byte_width(out_node.type) and
+      Enum.all?(st.inputs, fn eid ->
+        root_of.(eid) != p_id or
+          Types.shape_size(Map.fetch!(nodes, eid).shape) == st.size
+      end) and
+      not Enum.any?(st.nodes, fn node ->
+        node.op == :broadcast and Enum.any?(node.args, fn cid -> root_of.(cid) == p_id end)
+      end)
+  end
+
+  defp in_place_safe_stage?(_stage, _p_id, _out_id, _root_of, _nodes), do: false
+
+  defp collect_alias_map(stages, acc) do
+    Enum.reduce(stages, acc, fn
+      {:view_alias, st}, m ->
+        Map.put(m, st.out_node, st.src)
+
+      {:cond, st}, m ->
+        m =
+          Enum.reduce(st.clauses, m, fn c, inner ->
+            inner = collect_alias_map(c.pred_sub.stages, inner)
+            collect_alias_map(c.branch_sub.stages, inner)
+          end)
+
+        collect_alias_map(st.else_sub.stages, m)
+
+      {:while, st}, m ->
+        m = collect_alias_map(st.cond_sub.stages, m)
+        collect_alias_map(st.body_sub.stages, m)
+
+      _stage, m ->
+        m
+    end)
+  end
+
+  defp stage_writes({:fused_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
+  defp stage_writes({:view_alias, _st}), do: []
+  defp stage_writes({:rms_norm, st}), do: [st.out_node]
+  defp stage_writes({:softmax, st}), do: [st.out_node]
+  defp stage_writes({:flash_attention, st}), do: [st.out_node]
+  defp stage_writes({:reduce, st}), do: [st.out_node]
+  defp stage_writes({:arg_reduce, st}), do: [st.out_node]
+  defp stage_writes({:custom_reduce, st}), do: [st.out_node]
+  defp stage_writes({:window_reduce, st}), do: [st.out_node]
+  defp stage_writes({:custom_window_reduce, st}), do: [st.out_node]
+  defp stage_writes({:window_scatter, st}), do: [st.out_node]
+  defp stage_writes({:sort, st}), do: [st.out_node]
+  defp stage_writes({:conv, st}), do: [st.out_node]
+  defp stage_writes({:triangular_solve, st}), do: [st.out_node]
+  defp stage_writes({:fft, st}), do: [st.out_node]
+  defp stage_writes({:eigh, st}), do: st.outputs
+  defp stage_writes({:svd, st}), do: st.outputs
+  defp stage_writes({:quant_quantize, st}), do: st.outputs
+  defp stage_writes({:quant_dequantize, st}), do: [st.out_node]
+  defp stage_writes({:quant_matmul, st}), do: [st.out_node]
+  defp stage_writes({:dot, st}), do: [st.out_node]
+  defp stage_writes({:dot_fused, st}), do: [st.out_node]
+  defp stage_writes({:transpose, st}), do: [st.out_node]
+  defp stage_writes({:slice, st}), do: [st.out_node]
+  defp stage_writes({:put_slice, st}), do: [st.out_node]
+  defp stage_writes({:reverse, st}), do: [st.out_node]
+  defp stage_writes({:pad, st}), do: [st.out_node]
+  defp stage_writes({:gather, st}), do: [st.out_node]
+  defp stage_writes({:indexed_scatter, st}), do: [st.out_node]
+  defp stage_writes({:concatenate, st}), do: [st.out_node]
+  defp stage_writes({:cond, st}), do: st.outputs
+  defp stage_writes({:while, st}), do: st.outputs
+  defp stage_writes({:custom_kernel, st}), do: st.outputs
+
+  defp stage_all_reads({:cond, st}) do
+    nested =
+      Enum.flat_map(st.clauses, fn c ->
+        subgraph_reads(c.pred_sub) ++ subgraph_reads(c.branch_sub)
+      end) ++ subgraph_reads(st.else_sub)
+
+    st.inputs ++ nested
+  end
+
+  defp stage_all_reads({:while, st}) do
+    st.inputs ++ st.init_ids ++ subgraph_reads(st.cond_sub) ++ subgraph_reads(st.body_sub)
+  end
+
+  defp stage_all_reads(stage), do: stage_reads(stage)
+
+  defp subgraph_reads(sub) do
+    sub.output_ids ++ Enum.flat_map(sub.stages, &stage_all_reads/1)
+  end
+
+  defp stage_reads({:fused_elem, st}), do: st.inputs
+  defp stage_reads({:view_alias, st}), do: [st.src]
+  defp stage_reads({:rms_norm, st}), do: [st.input | if(st.gamma, do: [st.gamma], else: [])]
+  defp stage_reads({:softmax, st}), do: [st.input | if(st.mask, do: [st.mask], else: [])]
+
+  defp stage_reads({:flash_attention, st}),
+    do: if(Map.get(st, :mask), do: [st.q, st.k, st.v, st.mask], else: [st.q, st.k, st.v])
+
+  defp stage_reads({:reduce, st}), do: [st.input]
+  defp stage_reads({:arg_reduce, st}), do: [st.input]
+  defp stage_reads({:custom_reduce, st}), do: [st.input, st.acc]
+  defp stage_reads({:window_reduce, st}), do: [st.input]
+  defp stage_reads({:custom_window_reduce, st}), do: [st.input, st.acc]
+  defp stage_reads({:window_scatter, st}), do: [st.input, st.source, st.init_value]
+  defp stage_reads({:sort, st}), do: [st.input]
+  defp stage_reads({:conv, st}), do: [st.input, st.kernel]
+  defp stage_reads({:triangular_solve, st}), do: [st.a, st.b]
+  defp stage_reads({:fft, st}), do: [st.input]
+  defp stage_reads({:eigh, st}), do: [st.input]
+  defp stage_reads({:svd, st}), do: [st.input]
+  defp stage_reads({:quant_quantize, st}), do: [st.input]
+
+  defp stage_reads({:quant_dequantize, st}),
+    do: if(st.biases, do: [st.packed, st.scales, st.biases], else: [st.packed, st.scales])
+
+  defp stage_reads({:quant_matmul, st}),
+    do:
+      if(st.biases,
+        do: [st.x, st.packed, st.scales, st.biases],
+        else: [st.x, st.packed, st.scales]
+      )
+
+  defp stage_reads({:dot, st}), do: [st.lhs, st.rhs]
+
+  defp stage_reads({:dot_fused, st}) do
+    extra = Enum.reject(st.epilogue.inputs, &(&1 == st.dot.out_node))
+    [st.dot.lhs, st.dot.rhs | extra]
+  end
+
+  defp stage_reads({:transpose, st}), do: [st.input]
+  defp stage_reads({:slice, st}), do: [st.input | st.dyn_start_ids]
+  defp stage_reads({:put_slice, st}), do: [st.target, st.slice | st.dyn_start_ids]
+  defp stage_reads({:reverse, st}), do: [st.input]
+  defp stage_reads({:pad, st}), do: [st.input, st.pad_value]
+  defp stage_reads({:gather, st}), do: [st.input, st.indices]
+  defp stage_reads({:indexed_scatter, st}), do: [st.target, st.indices, st.updates]
+  defp stage_reads({:concatenate, st}), do: Enum.map(st.inputs, & &1.id)
+  defp stage_reads({:custom_kernel, st}), do: st.inputs
+end

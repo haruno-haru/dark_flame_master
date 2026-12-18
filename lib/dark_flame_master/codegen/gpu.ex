@@ -1311,11 +1311,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
             []
 
           SymDim.always_positive?(out.size) ->
-            ["        out_#{out.slot}.enqueue_copy_from(d_#{out.node_id})"]
+            [
+              "        if Int(out_#{out.slot}.unsafe_ptr()) != Int(d_#{out.node_id}.unsafe_ptr()):\n            out_#{out.slot}.enqueue_copy_from(d_#{out.node_id})"
+            ]
 
           true ->
             [
-              "        if #{SymDim.to_mojo_int(out.size)} > 0:\n            out_#{out.slot}.enqueue_copy_from(d_#{out.node_id})"
+              "        if #{SymDim.to_mojo_int(out.size)} > 0 and Int(out_#{out.slot}.unsafe_ptr()) != Int(d_#{out.node_id}.unsafe_ptr()):\n            out_#{out.slot}.enqueue_copy_from(d_#{out.node_id})"
             ]
         end
       end)
@@ -6448,11 +6450,151 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
-    launch =
+    out_of_place_launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
       |> guard_launch([st.size])
 
-    {kernel, launch}
+    slice_size = Types.shape_size(st.slice_shape)
+
+    {inplace_kernel, launch} =
+      cond do
+        rank == 0 ->
+          {nil, out_of_place_launch}
+
+        SymDim.static_eq?(slice_size, 0) ->
+          guarded =
+            "        if Int(d_#{st.out_node}.unsafe_ptr()) != Int(d_#{st.target}.unsafe_ptr()):\n" <>
+              indent_gpu_block(out_of_place_launch, "    ")
+
+          {nil, guarded}
+
+        true ->
+          ip_kname = "_gpu_stage_#{st.id}_inplace"
+          last_ax = rank - 1
+          last_sl_dim = Enum.at(slice_dims, last_ax)
+          last_out_dim = Enum.at(out_dims, last_ax)
+
+          last_start_zero? =
+            Enum.at(st.starts, last_ax) == {:static, 0} or last_sl_dim == last_out_dim
+
+          ip_vec4_vecs =
+            if not Types.complex_type?(st.type) and
+                 last_start_zero? and
+                 SymDim.divisible_by?(last_sl_dim, @vec_width) and
+                 SymDim.divisible_by?(last_out_dim, @vec_width) do
+              case SymDim.div_exact(slice_size, @vec_width) do
+                {:ok, n_vecs} -> n_vecs
+                :error -> nil
+              end
+            else
+              nil
+            end
+
+          ip_start_decls =
+            st.starts
+            |> Enum.with_index()
+            |> Enum.map(fn {spec, ax} ->
+              td = SymDim.to_mojo_int(Enum.at(out_dims, ax))
+              sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
+              max_s = "max(0, #{td} - #{sd})"
+
+              case spec do
+                {:static, v} ->
+                  "        var _ps_#{ax} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})"
+
+                {:dynamic, sid} ->
+                  st_type = Map.fetch!(st.dyn_start_types, sid)
+                  clamped = Ops.emit_clamped_index("b_s_#{sid}[unsafe_offset=0]", st_type, max_s)
+                  "        var _ps_#{ax} = #{clamped}"
+              end
+            end)
+
+          ip_coord_decls =
+            Enum.map(0..(rank - 1)//1, fn ax ->
+              c = Ops.coord_expr("_s", ax, slice_dims, slice_strides)
+              "        var _sc_#{ax} = #{c}"
+            end)
+
+          dst_terms =
+            Enum.map(0..(rank - 1)//1, fn ax ->
+              os = Enum.at(out_strides, ax)
+              coord = "(_ps_#{ax} + _sc_#{ax})"
+              if SymDim.static_eq?(os, 1), do: coord, else: "#{coord} * #{SymDim.to_mojo_int(os)}"
+            end)
+
+          dst_expr = Enum.join(dst_terms, " + ")
+
+          {ip_idx_stmt, ip_copy_stmt, ip_work_items} =
+            if ip_vec4_vecs != nil do
+              {
+                "    var _s = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}",
+                "        b_out.unsafe_store[width=#{@vec_width}](#{dst_expr}, b_slice.unsafe_load[width=#{@vec_width}](_s))",
+                ip_vec4_vecs
+              }
+            else
+              {
+                "    var _s = Int(block_idx.x * block_dim.x + thread_idx.x)",
+                "        b_out[unsafe_offset=#{dst_expr}] = b_slice[unsafe_offset=_s]",
+                slice_size
+              }
+            end
+
+          ip_body =
+            ([
+               ip_idx_stmt,
+               "    if _s < #{SymDim.to_mojo_int(slice_size)}:"
+             ] ++
+               ip_start_decls ++
+               ip_coord_decls ++
+               [ip_copy_stmt])
+            |> Enum.join("\n")
+
+          {ip_params, ip_call_args} =
+            with_dim_params(
+              [
+                "    b_slice: Pointer[#{sc}, MutAnyOrigin],",
+                "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+              ] ++ dyn_params,
+              [
+                dev_arg(st.slice, st.type),
+                dev_arg(st.out_node, st.type)
+              ] ++ dyn_args,
+              ip_body
+            )
+
+          ip_kernel =
+            """
+            def #{ip_kname}(
+            #{Enum.join(ip_params, "\n")}
+            ):
+            #{ip_body}
+            """
+            |> String.trim_trailing()
+
+          ip_grid = SymDim.to_mojo_int(SymDim.ceil_div(ip_work_items, @block_1d))
+
+          ip_launch =
+            "        ctx[].enqueue_function[#{ip_kname}](#{Enum.join(ip_call_args, ", ")}, grid_dim=#{ip_grid}, block_dim=#{@block_1d})"
+            |> guard_launch([slice_size])
+
+          branched =
+            """
+                    if Int(d_#{st.out_node}.unsafe_ptr()) == Int(d_#{st.target}.unsafe_ptr()):
+            #{indent_gpu_block(ip_launch, "    ")}
+                    else:
+            #{indent_gpu_block(out_of_place_launch, "    ")}
+            """
+            |> String.trim_trailing()
+
+          {ip_kernel, branched}
+      end
+
+    kernels =
+      [kernel, inplace_kernel]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.join("\n\n")
+
+    {kernels, launch}
   end
 
   defp emit_gpu_reverse(st) do
@@ -6766,9 +6908,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     copy_grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
-    copy_launch =
+    copy_launch_raw =
       "        ctx[].enqueue_function[#{copy_kname}](#{Enum.join(copy_args, ", ")}, grid_dim=#{copy_grid}, block_dim=#{@block_1d})"
       |> guard_launch([st.size])
+
+    copy_launch =
+      if f32_atomic? do
+        copy_launch_raw
+      else
+        "        if Int(d_#{st.out_node}.unsafe_ptr()) != Int(d_#{st.target}.unsafe_ptr()):\n" <>
+          indent_gpu_block(copy_launch_raw, "    ")
+      end
 
     rem_terms =
       rem_axes

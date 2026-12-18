@@ -132,12 +132,12 @@ defmodule DarkFlameMaster.Backend do
 
     case device do
       :cpu ->
-        %{out | data: %__MODULE__{ref: binary, device: :cpu, device_id: nil}}
+        wrap_out(out, %__MODULE__{ref: binary, device: :cpu, device_id: nil})
 
       :gpu ->
         case GPU.from_binary(binary, device_id: device_id) do
           {:ok, ref} ->
-            %{out | data: %__MODULE__{ref: ref, device: :gpu, device_id: device_id}}
+            wrap_out(out, %__MODULE__{ref: ref, device: :gpu, device_id: device_id})
 
           {:error, %OutOfMemoryError{} = err} ->
             raise err
@@ -175,7 +175,11 @@ defmodule DarkFlameMaster.Backend do
 
   @impl true
   def backend_copy(%T{} = tensor, Nx.BinaryBackend, backend_options) do
-    Nx.BinaryBackend.from_binary(tensor, full_binary(tensor), backend_options)
+    Nx.BinaryBackend.from_binary(
+      %{tensor | donatable?: false},
+      full_binary(tensor),
+      backend_options
+    )
   end
 
   def backend_copy(
@@ -184,7 +188,7 @@ defmodule DarkFlameMaster.Backend do
         backend_options
       ) do
     case target_from_opts(backend_options) do
-      {:cpu, _} -> tensor
+      {:cpu, _} -> %{tensor | donatable?: false}
       {:gpu, _} -> from_binary(tensor, full_binary(tensor), backend_options)
     end
   end
@@ -196,7 +200,7 @@ defmodule DarkFlameMaster.Backend do
       ) do
     case target_from_opts(backend_options) do
       {:gpu, ^did} ->
-        %{tensor | data: %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did}}
+        wrap_out(tensor, %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did})
 
       _other ->
         from_binary(tensor, full_binary(tensor), backend_options)
@@ -204,7 +208,7 @@ defmodule DarkFlameMaster.Backend do
   end
 
   def backend_copy(%T{} = tensor, backend, backend_options) do
-    backend.from_binary(tensor, full_binary(tensor), backend_options)
+    backend.from_binary(%{tensor | donatable?: false}, full_binary(tensor), backend_options)
   end
 
   @impl true
@@ -221,7 +225,7 @@ defmodule DarkFlameMaster.Backend do
       end
 
     if same_target? do
-      tensor
+      %{tensor | donatable?: false}
     else
       transferred = backend_copy(tensor, __MODULE__, backend_options)
       backend_deallocate(tensor)
@@ -279,7 +283,7 @@ defmodule DarkFlameMaster.Backend do
         from_binary(out, Nx.to_binary(bin_tensor), backend_options)
 
       true ->
-        out_tmpl = Nx.to_template(out)
+        out_tmpl = out_template(out)
         jit_op(target, fn -> Nx.Defn.Expr.eye(out_tmpl, []) end, [])
     end
   end
@@ -300,7 +304,7 @@ defmodule DarkFlameMaster.Backend do
         from_binary(out, Nx.to_binary(bin_tensor), backend_options)
 
       true ->
-        out_tmpl = Nx.to_template(out)
+        out_tmpl = out_template(out)
         jit_op(target, fn -> Nx.Defn.Expr.iota(out_tmpl, axis, []) end, [])
     end
   end
@@ -341,15 +345,16 @@ defmodule DarkFlameMaster.Backend do
           ^num_full ->
             tail = binary_part(bin, num_full * batch_size * inner_bytes, remainder * inner_bytes)
             head = binary_part(bin, 0, (batch_size - remainder) * inner_bytes)
-            %{out | data: %__MODULE__{ref: tail <> head, device: :cpu, device_id: nil}}
+            wrap_out(out, %__MODULE__{ref: tail <> head, device: :cpu, device_id: nil})
 
           i ->
             part = binary_part(bin, i * batch_size * inner_bytes, batch_size * inner_bytes)
-            %{out | data: %__MODULE__{ref: part, device: :cpu, device_id: nil}}
+            wrap_out(out, %__MODULE__{ref: part, device: :cpu, device_id: nil})
         end)
 
       true ->
-        inner = div(Types.shape_size(tensor.shape), axis_size)
+        safe_tensor = %{tensor | donatable?: false}
+        inner = div(Types.shape_size(safe_tensor.shape), axis_size)
 
         Stream.map(range, fn
           ^num_full ->
@@ -361,14 +366,14 @@ defmodule DarkFlameMaster.Backend do
                   Nx.slice_along_axis(t, 0, batch_size - remainder)
                 ])
               end,
-              [tensor]
+              [safe_tensor]
             )
 
           i ->
             if batch_size <= @slice_witness_max_len do
               run_eager_slice_3d(
                 out,
-                tensor,
+                safe_tensor,
                 1,
                 axis_size,
                 inner,
@@ -378,7 +383,7 @@ defmodule DarkFlameMaster.Backend do
               )
             else
               start = i * batch_size
-              jit_op(target, fn t -> Nx.slice_along_axis(t, start, batch_size) end, [tensor])
+              jit_op(target, fn t -> Nx.slice_along_axis(t, start, batch_size) end, [safe_tensor])
             end
         end)
     end
@@ -410,13 +415,17 @@ defmodule DarkFlameMaster.Backend do
     {device, _device_id} = target = infer_target(Nx.Defn.Composite.flatten_list(tensor_args))
 
     if CustomKernel.supports_target?(spec, device) do
+      out_tmpl = out_template_deep(output)
+
       jit_op(
         target,
-        fn arg_tuple -> Nx.block(spec, Tuple.to_list(arg_tuple), output, fun) end,
-        [List.to_tuple(args)]
+        fn arg_tuple -> Nx.block(spec, Tuple.to_list(arg_tuple), out_tmpl, fun) end,
+        [List.to_tuple(clear_donatable_deep(args))]
       )
+      |> clear_donatable_deep()
     else
-      apply(fun, [spec | args])
+      safe_args = clear_donatable_deep(args)
+      apply(fun, [spec | safe_args]) |> clear_donatable_deep()
     end
   end
 
@@ -443,43 +452,54 @@ defmodule DarkFlameMaster.Backend do
           target
         )
 
-      {%{w_out | data: w_res.data}, %{v_out | data: v_res.data}}
+      {wrap_out(w_out, w_res.data), wrap_out(v_out, v_res.data)}
     else
       _ ->
-        jit_op(target, fn t -> Nx.block(spec, [t], output, fun) end, [tensor])
+        out_tmpl = out_template_deep(output)
+
+        jit_op(target, fn t -> Nx.block(spec, [t], out_tmpl, fun) end, [
+          %{tensor | donatable?: false}
+        ])
+        |> clear_donatable_deep()
     end
   end
 
   def block(%Nx.Block.LinAlg.SVD{} = spec, output, [tensor], fun) do
     {device, _device_id} = target = infer_target([tensor])
     Types.validate_target_type!(tensor.type, device)
-    jit_op(target, fn t -> Nx.block(spec, [t], output, fun) end, [tensor])
+    out_tmpl = out_template_deep(output)
+
+    jit_op(target, fn t -> Nx.block(spec, [t], out_tmpl, fun) end, [
+      %{tensor | donatable?: false}
+    ])
+    |> clear_donatable_deep()
   end
 
   def block(struct, _output, args, fun) do
-    apply(fun, [struct | args])
+    safe_args = clear_donatable_deep(args)
+    apply(fun, [struct | safe_args]) |> clear_donatable_deep()
   end
 
   ## Zero-Copy Views (reshape / squeeze)
 
   @impl true
   def reshape(%T{} = out, %T{data: %__MODULE__{ref: bin, device: :cpu}}) do
-    %{out | data: %__MODULE__{ref: bin, device: :cpu, device_id: nil}}
+    wrap_out(out, %__MODULE__{ref: bin, device: :cpu, device_id: nil})
   end
 
   def reshape(%T{} = out, %T{data: %__MODULE__{ref: ref, device: :gpu, device_id: did}}) do
     Types.validate_target_type!(out.type, :gpu)
-    %{out | data: %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did}}
+    wrap_out(out, %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did})
   end
 
   @impl true
   def squeeze(%T{} = out, %T{data: %__MODULE__{ref: bin, device: :cpu}}, _axes) do
-    %{out | data: %__MODULE__{ref: bin, device: :cpu, device_id: nil}}
+    wrap_out(out, %__MODULE__{ref: bin, device: :cpu, device_id: nil})
   end
 
   def squeeze(%T{} = out, %T{data: %__MODULE__{ref: ref, device: :gpu, device_id: did}}, _axes) do
     Types.validate_target_type!(out.type, :gpu)
-    %{out | data: %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did}}
+    wrap_out(out, %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did})
   end
 
   ## Dynamic-1D Cached Eager Unary Ops (+ as_type, bitcast)
@@ -529,7 +549,7 @@ defmodule DarkFlameMaster.Backend do
         from_binary(out, :binary.copy(full_binary(tensor), repeats), backend_opts(target))
 
       true ->
-        out_tmpl = Nx.to_template(out)
+        out_tmpl = out_template(out)
         jit_op(target, fn t -> Nx.Defn.Expr.broadcast(out_tmpl, t, shape, axes) end, [tensor])
     end
   end
@@ -550,7 +570,7 @@ defmodule DarkFlameMaster.Backend do
 
       true ->
         res = run_eager_plan({:transpose, axes, tensor.type}, [strip_names(tensor)], target)
-        %{out | data: res.data}
+        wrap_out(out, res.data)
     end
   end
 
@@ -561,7 +581,7 @@ defmodule DarkFlameMaster.Backend do
     if Types.shape_size(out.shape) == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
+      out_tmpl = out_template(out)
 
       jit_op(
         target,
@@ -607,10 +627,10 @@ defmodule DarkFlameMaster.Backend do
                 if temp?, do: backend_deallocate(cur)
               end
 
-            {%{tensor | data: res.data}, true}
+            {wrap_out(tensor, res.data), true}
           end)
 
-        %{out | data: final.data}
+        wrap_out(out, final.data)
       end
     end
   end
@@ -653,7 +673,7 @@ defmodule DarkFlameMaster.Backend do
                     target
                   )
 
-                %{out | data: res.data}
+                wrap_out(out, res.data)
               after
                 if r_temp?, do: backend_deallocate(r_cast)
               end
@@ -662,7 +682,7 @@ defmodule DarkFlameMaster.Backend do
             end
 
           :fallback ->
-            out_tmpl = Nx.to_template(out)
+            out_tmpl = out_template(out)
 
             jit_op(target, fn l, r -> Nx.Defn.Expr.dot(out_tmpl, l, c1, b1, r, c2, b2) end, [
               left,
@@ -686,23 +706,37 @@ defmodule DarkFlameMaster.Backend do
         empty_tensor(out, target)
 
       tensor.shape == out.shape and min_t.shape == {} and max_t.shape == {} ->
+        donate? =
+          gpu_donatable?(tensor, target) and
+            Types.byte_width(tensor.type) == Types.byte_width(out.type)
+
+        spec =
+          if donate?,
+            do: {:clip_donate, tensor.type, min_t.type, max_t.type, out.type},
+            else: {:clip, tensor.type, min_t.type, max_t.type, out.type}
+
         res =
           run_eager_plan(
-            {:clip, tensor.type, min_t.type, max_t.type, out.type},
-            [flatten_tensor_view(tensor, size), min_t, max_t],
+            spec,
+            [
+              flatten_tensor_view(tensor, size, donate?),
+              scalar_tensor_view(min_t),
+              scalar_tensor_view(max_t)
+            ],
             target
           )
 
-        %{out | data: res.data}
+        wrap_out(out, res.data)
 
       true ->
-        out_tmpl = Nx.to_template(out)
+        out_tmpl = out_template(out)
 
-        jit_op(target, fn x, lo, hi -> Nx.Defn.Expr.clip(out_tmpl, x, lo, hi) end, [
-          tensor,
-          min_t,
-          max_t
-        ])
+        jit_op(
+          target,
+          fn x, lo, hi -> Nx.Defn.Expr.clip(out_tmpl, x, lo, hi) end,
+          [tensor, min_t, max_t],
+          true
+        )
     end
   end
 
@@ -722,22 +756,46 @@ defmodule DarkFlameMaster.Backend do
            {:ok, t_kind, t_view} <- classify_1d_arg(on_true, size),
            {:ok, f_kind, f_view} <- classify_1d_arg(on_false, size),
            true <- :vec in [p_kind, t_kind, f_kind] do
-        res =
-          run_eager_plan(
-            {:select, {p_kind, t_kind, f_kind}, pred.type, on_true.type, on_false.type, out.type},
-            [p_view, t_view, f_view],
-            target
-          )
+        out_bw = Types.byte_width(out.type)
 
-        %{out | data: res.data}
+        {don_slot, p_arg, t_arg, f_arg} =
+          cond do
+            t_kind == :vec and gpu_donatable?(on_true, target) and
+                Types.byte_width(on_true.type) == out_bw ->
+              {:on_true, p_view, %{t_view | donatable?: true}, f_view}
+
+            f_kind == :vec and gpu_donatable?(on_false, target) and
+                Types.byte_width(on_false.type) == out_bw ->
+              {:on_false, p_view, t_view, %{f_view | donatable?: true}}
+
+            p_kind == :vec and gpu_donatable?(pred, target) and
+                Types.byte_width(pred.type) == out_bw ->
+              {:pred, %{p_view | donatable?: true}, t_view, f_view}
+
+            true ->
+              {:none, p_view, t_view, f_view}
+          end
+
+        spec =
+          if don_slot == :none do
+            {:select, {p_kind, t_kind, f_kind}, pred.type, on_true.type, on_false.type, out.type}
+          else
+            {:select_donate, don_slot, {p_kind, t_kind, f_kind}, pred.type, on_true.type,
+             on_false.type, out.type}
+          end
+
+        res = run_eager_plan(spec, [p_arg, t_arg, f_arg], target)
+
+        wrap_out(out, res.data)
       else
         _ ->
-          out_tmpl = Nx.to_template(out)
+          out_tmpl = out_template(out)
 
           jit_op(
             target,
             fn p, t, f -> Nx.Defn.Expr.select(out_tmpl, p, t, f) end,
-            [pred, on_true, on_false]
+            [pred, on_true, on_false],
+            true
           )
       end
     end
@@ -813,13 +871,13 @@ defmodule DarkFlameMaster.Backend do
     if Types.shape_size(out.shape) == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
+      out_tmpl = out_template(out)
 
       # Pass all start indices as runtime s64 scalar tensors so distinct integer positions
       # reuse a single compiled Mojo kernel instead of compiling one .so per start value.
       start_tensors =
         Enum.map(start_indices, fn
-          %T{} = t -> t
+          %T{} = t -> %{t | donatable?: false}
           int when is_integer(int) -> scalar_s64_tensor(int)
         end)
 
@@ -828,7 +886,8 @@ defmodule DarkFlameMaster.Backend do
         fn t, s_tuple, sl ->
           Nx.Defn.Expr.put_slice(out_tmpl, t, Tuple.to_list(s_tuple), sl)
         end,
-        [tensor, List.to_tuple(start_tensors), slice]
+        [tensor, List.to_tuple(start_tensors), %{slice | donatable?: false}],
+        true
       )
     end
   end
@@ -840,7 +899,7 @@ defmodule DarkFlameMaster.Backend do
     if Types.shape_size(out.shape) == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
+      out_tmpl = out_template(out)
 
       jit_op(target, fn inp, idx -> Nx.Defn.Expr.gather(out_tmpl, inp, idx, opts) end, [
         input,
@@ -906,7 +965,7 @@ defmodule DarkFlameMaster.Backend do
     if Types.shape_size(out.shape) == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
+      out_tmpl = out_template(out)
       jit_op(target, fn t, k -> Nx.Defn.Expr.conv(out_tmpl, t, k, opts) end, [tensor, kernel])
     end
   end
@@ -939,7 +998,7 @@ defmodule DarkFlameMaster.Backend do
     if Types.shape_size(out.shape) == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
+      out_tmpl = out_template(out)
       jit_op(target, fn t, a -> Nx.Defn.Expr.reduce(out_tmpl, t, a, opts, fun) end, [tensor, acc])
     end
   end
@@ -951,7 +1010,7 @@ defmodule DarkFlameMaster.Backend do
     if Types.shape_size(out.shape) == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
+      out_tmpl = out_template(out)
 
       jit_op(
         target,
@@ -969,7 +1028,7 @@ defmodule DarkFlameMaster.Backend do
       if Types.shape_size(out.shape) == 0 do
         empty_tensor(out, target)
       else
-        out_tmpl = Nx.to_template(out)
+        out_tmpl = out_template(out)
 
         jit_op(
           target,
@@ -988,7 +1047,7 @@ defmodule DarkFlameMaster.Backend do
       if Types.shape_size(out.shape) == 0 do
         empty_tensor(out, target)
       else
-        out_tmpl = Nx.to_template(out)
+        out_tmpl = out_template(out)
 
         jit_op(
           target,
@@ -1009,14 +1068,15 @@ defmodule DarkFlameMaster.Backend do
       if Types.shape_size(out.shape) == 0 do
         empty_tensor(out, target)
       else
-        out_tmpl = Nx.to_template(out)
+        out_tmpl = out_template(out)
 
         jit_op(
           target,
           fn tgt, idx, upd ->
             apply(Nx.Defn.Expr, unquote(op), [out_tmpl, tgt, idx, upd, opts])
           end,
-          [target_t, indices, updates]
+          [target_t, %{indices | donatable?: false}, %{updates | donatable?: false}],
+          true
         )
       end
     end
@@ -1029,7 +1089,7 @@ defmodule DarkFlameMaster.Backend do
     if Types.shape_size(out.shape) == 0 do
       empty_tensor(out, target)
     else
-      out_tmpl = Nx.to_template(out)
+      out_tmpl = out_template(out)
 
       jit_op(target, fn ta, tb -> Nx.Defn.Expr.triangular_solve(out_tmpl, ta, tb, opts) end, [
         a,
@@ -1067,9 +1127,9 @@ defmodule DarkFlameMaster.Backend do
                 target
               )
 
-            %{out | data: res.data}
+            wrap_out(out, res.data)
           else
-            out_tmpl = Nx.to_template(out)
+            out_tmpl = out_template(out)
 
             jit_op(
               target,
@@ -1079,7 +1139,7 @@ defmodule DarkFlameMaster.Backend do
           end
 
         true ->
-          out_tmpl = Nx.to_template(out)
+          out_tmpl = out_template(out)
 
           jit_op(
             target,
@@ -1109,14 +1169,17 @@ defmodule DarkFlameMaster.Backend do
     if size == 0 do
       empty_tensor(out, target)
     else
-      res =
-        run_eager_plan(
-          {:unary, op, tensor.type, out.type},
-          [flatten_tensor_view(tensor, size)],
-          target
-        )
+      donate? =
+        gpu_donatable?(tensor, target) and
+          Types.byte_width(tensor.type) == Types.byte_width(out.type)
 
-      %{out | data: res.data}
+      spec =
+        if donate?,
+          do: {:unary_donate, op, tensor.type, out.type},
+          else: {:unary, op, tensor.type, out.type}
+
+      res = run_eager_plan(spec, [flatten_tensor_view(tensor, size, donate?)], target)
+      wrap_out(out, res.data)
     end
   end
 
@@ -1128,62 +1191,81 @@ defmodule DarkFlameMaster.Backend do
     size = Types.shape_size(out.shape)
     t1_size = Types.shape_size(t1.shape)
     t2_size = Types.shape_size(t2.shape)
+    out_bw = Types.byte_width(out.type)
+
+    t1_donate? = gpu_donatable?(t1, target) and Types.byte_width(t1.type) == out_bw
+    t2_donate? = gpu_donatable?(t2, target) and Types.byte_width(t2.type) == out_bw
 
     cond do
       size == 0 ->
         empty_tensor(out, target)
 
       t1_size == size and t2_size == size ->
+        {variant, d1?, d2?} =
+          cond do
+            t1_donate? -> {:same_donate_lhs, true, false}
+            t2_donate? -> {:same_donate_rhs, false, true}
+            true -> {:same, false, false}
+          end
+
         res =
           run_eager_plan(
-            {:binary, op, :same, t1.type, t2.type, out.type},
-            [flatten_tensor_view(t1, size), flatten_tensor_view(t2, size)],
+            {:binary, op, variant, t1.type, t2.type, out.type},
+            [flatten_tensor_view(t1, size, d1?), flatten_tensor_view(t2, size, d2?)],
             target
           )
 
-        %{out | data: res.data}
+        wrap_out(out, res.data)
 
       t1_size == size and t2_size == 1 ->
+        variant = if t1_donate?, do: :scalar_rhs_donate, else: :scalar_rhs
+
         res =
           run_eager_plan(
-            {:binary, op, :scalar_rhs, t1.type, t2.type, out.type},
-            [flatten_tensor_view(t1, size), scalar_tensor_view(t2)],
+            {:binary, op, variant, t1.type, t2.type, out.type},
+            [flatten_tensor_view(t1, size, t1_donate?), scalar_tensor_view(t2)],
             target
           )
 
-        %{out | data: res.data}
+        wrap_out(out, res.data)
 
       t2_size == size and t1_size == 1 ->
+        variant = if t2_donate?, do: :scalar_lhs_donate, else: :scalar_lhs
+
         res =
           run_eager_plan(
-            {:binary, op, :scalar_lhs, t1.type, t2.type, out.type},
-            [scalar_tensor_view(t1), flatten_tensor_view(t2, size)],
+            {:binary, op, variant, t1.type, t2.type, out.type},
+            [scalar_tensor_view(t1), flatten_tensor_view(t2, size, t2_donate?)],
             target
           )
 
-        %{out | data: res.data}
+        wrap_out(out, res.data)
 
       true ->
         case classify_binary_broadcast(t1.shape, t2.shape, out.shape, t1_size, t2_size, size) do
           {:bcast3d_rhs, o, m, i} ->
+            variant = if t1_donate?, do: :bcast3d_rhs_donate, else: :bcast3d_rhs
+
             res =
               run_eager_plan(
-                {:binary, op, :bcast3d_rhs, t1.type, t2.type, out.type},
-                [view_tensor(t1, {o, m, i}), view_tensor(t2, {1, m, 1})],
+                {:binary, op, variant, t1.type, t2.type, out.type},
+                [view_tensor(t1, {o, m, i}, t1_donate?), view_tensor(t2, {1, m, 1})],
                 target
               )
 
-            %{out | data: res.data}
+            wrap_out(out, res.data)
 
           {:bcast3d_lhs, o, m, i} ->
+            variant = if t2_donate?, do: :bcast3d_lhs_donate, else: :bcast3d_lhs
+
             res =
               run_eager_plan(
-                {:binary, op, :bcast3d_lhs, t1.type, t2.type, out.type},
-                [view_tensor(t1, {1, m, 1}), view_tensor(t2, {o, m, i})],
+                {:binary, op, variant, t1.type, t2.type, out.type},
+                [view_tensor(t1, {1, m, 1}), view_tensor(t2, {o, m, i}, t2_donate?)],
                 target
               )
 
-            %{out | data: res.data}
+            wrap_out(out, res.data)
 
           {:outer_bcast, m, n} ->
             res =
@@ -1193,7 +1275,7 @@ defmodule DarkFlameMaster.Backend do
                 target
               )
 
-            %{out | data: res.data}
+            wrap_out(out, res.data)
 
           {:outer_bcast_rev, m, n} ->
             res =
@@ -1203,11 +1285,17 @@ defmodule DarkFlameMaster.Backend do
                 target
               )
 
-            %{out | data: res.data}
+            wrap_out(out, res.data)
 
           :fallback ->
-            out_tmpl = Nx.to_template(out)
-            jit_op(target, fn a, b -> apply(Nx.Defn.Expr, op, [out_tmpl, a, b]) end, [t1, t2])
+            out_tmpl = out_template(out)
+
+            jit_op(
+              target,
+              fn a, b -> apply(Nx.Defn.Expr, op, [out_tmpl, a, b]) end,
+              [t1, t2],
+              true
+            )
         end
     end
   end
@@ -1218,7 +1306,7 @@ defmodule DarkFlameMaster.Backend do
          _size,
          {:cpu, _}
        ) do
-    %{out | data: data}
+    wrap_out(out, data)
   end
 
   defp copy_or_alias_same_type(
@@ -1227,7 +1315,7 @@ defmodule DarkFlameMaster.Backend do
          _size,
          {:gpu, did}
        ) do
-    %{out | data: %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did}}
+    wrap_out(out, %__MODULE__{ref: alias_gpu_buf!(ref), device: :gpu, device_id: did})
   end
 
   defp copy_or_alias_same_type(%T{} = out, %T{} = tensor, _size, target) do
@@ -1258,7 +1346,8 @@ defmodule DarkFlameMaster.Backend do
   defp maybe_cast_eager(%T{type: type} = tensor, type), do: {tensor, false}
 
   defp maybe_cast_eager(%T{} = tensor, target_type) do
-    {run_eager_unary(:as_type, %{tensor | type: target_type}, tensor), true}
+    non_don = %{tensor | donatable?: false}
+    {run_eager_unary(:as_type, %{non_don | type: target_type}, non_don), true}
   end
 
   defp run_eager_slice_3d(%T{} = out, %T{} = tensor, o, d, i, start, len, target) do
@@ -1280,7 +1369,11 @@ defmodule DarkFlameMaster.Backend do
           {scalar_tensor_view(t), false}
 
         %T{} = t ->
-          {run_eager_unary(:as_type, %T{type: {:s, 64}, shape: {}, names: []}, t), true}
+          {run_eager_unary(
+             :as_type,
+             %T{type: {:s, 64}, shape: {}, names: []},
+             scalar_tensor_view(t)
+           ), true}
       end
 
     res =
@@ -1290,11 +1383,11 @@ defmodule DarkFlameMaster.Backend do
         if temp?, do: backend_deallocate(start_t)
       end
 
-    %{out | data: res.data}
+    wrap_out(out, res.data)
   end
 
   defp jit_slice_fallback(target, out, tensor, start_indices, lengths, strides, _tensor_starts) do
-    out_tmpl = Nx.to_template(out)
+    out_tmpl = out_template(out)
 
     # Pass all start indices as runtime s64 scalar tensors so distinct integer starts reuse
     # a single compiled Mojo kernel instead of compiling one .so per start position.
@@ -1336,14 +1429,14 @@ defmodule DarkFlameMaster.Backend do
 
   defp run_eager_concat_3d_views(%T{} = out, [single], _target) do
     {cast, _temp?} = maybe_cast_eager(single, out.type)
-    %{out | data: cast.data}
+    wrap_out(out, cast.data)
   end
 
   defp run_eager_concat_3d_views(%T{} = out, views, target) do
     plan = fetch_or_compile_eager_plan({:concat_3d, out.type}, target)
     tagged = Enum.map(views, fn v -> {v, false} end)
     {final, _final_temp?} = concat_3d_tree(tagged, plan, out.type)
-    %{out | data: final.data}
+    wrap_out(out, final.data)
   end
 
   defp concat_3d_tree([single], _plan, _out_type), do: single
@@ -1415,7 +1508,7 @@ defmodule DarkFlameMaster.Backend do
         empty_tensor(out, target)
 
       in_size == 0 ->
-        out_tmpl = Nx.to_template(out)
+        out_tmpl = out_template(out)
         jit_op(target, fn t -> apply(Nx.Defn.Expr, op, [out_tmpl, t, opts]) end, [tensor])
 
       true ->
@@ -1439,7 +1532,7 @@ defmodule DarkFlameMaster.Backend do
                 target
               )
 
-            %{out | data: res.data}
+            wrap_out(out, res.data)
 
           contiguous_axes?(norm_axes) ->
             dims = Tuple.to_list(tensor.shape)
@@ -1456,10 +1549,10 @@ defmodule DarkFlameMaster.Backend do
                 target
               )
 
-            %{out | data: res.data}
+            wrap_out(out, res.data)
 
           true ->
-            out_tmpl = Nx.to_template(out)
+            out_tmpl = out_template(out)
             jit_op(target, fn t -> apply(Nx.Defn.Expr, op, [out_tmpl, t, opts]) end, [tensor])
         end
     end
@@ -1478,7 +1571,7 @@ defmodule DarkFlameMaster.Backend do
         empty_tensor(out, target)
 
       in_size == 0 ->
-        out_tmpl = Nx.to_template(out)
+        out_tmpl = out_template(out)
         jit_op(target, fn t -> apply(Nx.Defn.Expr, op, [out_tmpl, t, opts]) end, [tensor])
 
       Keyword.get(opts, :axis) == nil ->
@@ -1489,7 +1582,7 @@ defmodule DarkFlameMaster.Backend do
             target
           )
 
-        %{out | data: res.data}
+        wrap_out(out, res.data)
 
       true ->
         rank = tuple_size(tensor.shape)
@@ -1503,7 +1596,7 @@ defmodule DarkFlameMaster.Backend do
             target
           )
 
-        %{out | data: res.data}
+        wrap_out(out, res.data)
     end
   end
 
@@ -1529,7 +1622,7 @@ defmodule DarkFlameMaster.Backend do
           target
         )
 
-      %{out | data: res.data}
+      wrap_out(out, res.data)
     end
   end
 
@@ -1538,7 +1631,7 @@ defmodule DarkFlameMaster.Backend do
   defp run_eager_fill_1d(%T{} = out, %T{} = scalar_t, size, target) do
     plan = fetch_or_compile_eager_plan({:fill_1d, out.type}, target)
     res = Dynamic.execute_plan_with_dims(plan, {scalar_t}, {size})
-    %{out | data: res.data}
+    wrap_out(out, res.data)
   end
 
   defp run_eager_plan(spec, args, target) do
@@ -1577,47 +1670,68 @@ defmodule DarkFlameMaster.Backend do
     {fun, [DarkFlameMaster.dyn({:n}, in_type)]}
   end
 
-  defp eager_spec_definition({:binary, op, :same, t1_type, t2_type, out_type}) do
+  defp eager_spec_definition({:unary_donate, op, in_type, out_type}) do
+    fun = fn x ->
+      apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: x.shape, names: [nil]}, x])
+    end
+
+    {fun, [DarkFlameMaster.dyn({:n}, in_type, donatable?: true)]}
+  end
+
+  defp eager_spec_definition({:binary, op, variant, t1_type, t2_type, out_type})
+       when variant in [:same, :same_donate_lhs, :same_donate_rhs] do
     fun = fn a, b ->
       apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: a.shape, names: [nil]}, a, b])
     end
 
     {fun,
      [
-       DarkFlameMaster.dyn({:n}, t1_type),
-       DarkFlameMaster.dyn({:n}, t2_type)
+       DarkFlameMaster.dyn({:n}, t1_type, donatable?: variant == :same_donate_lhs),
+       DarkFlameMaster.dyn({:n}, t2_type, donatable?: variant == :same_donate_rhs)
      ]}
   end
 
-  defp eager_spec_definition({:binary, op, :scalar_rhs, t1_type, t2_type, out_type}) do
+  defp eager_spec_definition({:binary, op, variant, t1_type, t2_type, out_type})
+       when variant in [:scalar_rhs, :scalar_rhs_donate] do
     fun = fn a, b ->
       apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: a.shape, names: [nil]}, a, b])
     end
 
-    {fun, [DarkFlameMaster.dyn({:n}, t1_type), Nx.template({}, t2_type)]}
+    {fun,
+     [
+       DarkFlameMaster.dyn({:n}, t1_type, donatable?: variant == :scalar_rhs_donate),
+       Nx.template({}, t2_type)
+     ]}
   end
 
-  defp eager_spec_definition({:binary, op, :scalar_lhs, t1_type, t2_type, out_type}) do
+  defp eager_spec_definition({:binary, op, variant, t1_type, t2_type, out_type})
+       when variant in [:scalar_lhs, :scalar_lhs_donate] do
     fun = fn a, b ->
       apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: b.shape, names: [nil]}, a, b])
     end
 
-    {fun, [Nx.template({}, t1_type), DarkFlameMaster.dyn({:n}, t2_type)]}
+    {fun,
+     [
+       Nx.template({}, t1_type),
+       DarkFlameMaster.dyn({:n}, t2_type, donatable?: variant == :scalar_lhs_donate)
+     ]}
   end
 
-  defp eager_spec_definition({:binary, op, :bcast3d_rhs, t1_type, t2_type, out_type}) do
+  defp eager_spec_definition({:binary, op, variant, t1_type, t2_type, out_type})
+       when variant in [:bcast3d_rhs, :bcast3d_rhs_donate] do
     fun = fn a, b ->
       apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: a.shape, names: [nil, nil, nil]}, a, b])
     end
 
     {fun,
      [
-       DarkFlameMaster.dyn({:o, :m, :i}, t1_type),
+       DarkFlameMaster.dyn({:o, :m, :i}, t1_type, donatable?: variant == :bcast3d_rhs_donate),
        DarkFlameMaster.dyn({1, :m, 1}, t2_type)
      ]}
   end
 
-  defp eager_spec_definition({:binary, op, :bcast3d_lhs, t1_type, t2_type, out_type}) do
+  defp eager_spec_definition({:binary, op, variant, t1_type, t2_type, out_type})
+       when variant in [:bcast3d_lhs, :bcast3d_lhs_donate] do
     fun = fn a, b ->
       apply(Nx.Defn.Expr, op, [%T{type: out_type, shape: b.shape, names: [nil, nil, nil]}, a, b])
     end
@@ -1625,7 +1739,7 @@ defmodule DarkFlameMaster.Backend do
     {fun,
      [
        DarkFlameMaster.dyn({1, :m, 1}, t1_type),
-       DarkFlameMaster.dyn({:o, :m, :i}, t2_type)
+       DarkFlameMaster.dyn({:o, :m, :i}, t2_type, donatable?: variant == :bcast3d_lhs_donate)
      ]}
   end
 
@@ -1657,20 +1771,27 @@ defmodule DarkFlameMaster.Backend do
      ]}
   end
 
-  defp eager_spec_definition({:clip, x_type, lo_type, hi_type, out_type}) do
+  defp eager_spec_definition({kind, x_type, lo_type, hi_type, out_type})
+       when kind in [:clip, :clip_donate] do
     fun = fn x, lo, hi ->
       Nx.Defn.Expr.clip(%T{type: out_type, shape: x.shape, names: [nil]}, x, lo, hi)
     end
 
     {fun,
      [
-       DarkFlameMaster.dyn({:n}, x_type),
+       DarkFlameMaster.dyn({:n}, x_type, donatable?: kind == :clip_donate),
        Nx.template({}, lo_type),
        Nx.template({}, hi_type)
      ]}
   end
 
   defp eager_spec_definition({:select, {pk, tk, fk}, p_type, t_type, f_type, out_type}) do
+    eager_spec_definition({:select_donate, :none, {pk, tk, fk}, p_type, t_type, f_type, out_type})
+  end
+
+  defp eager_spec_definition(
+         {:select_donate, don_slot, {pk, tk, fk}, p_type, t_type, f_type, out_type}
+       ) do
     fun = fn p, t, f ->
       shape =
         cond do
@@ -1682,7 +1803,12 @@ defmodule DarkFlameMaster.Backend do
       Nx.Defn.Expr.select(%T{type: out_type, shape: shape, names: [nil]}, p, t, f)
     end
 
-    {fun, [select_tmpl(pk, p_type), select_tmpl(tk, t_type), select_tmpl(fk, f_type)]}
+    {fun,
+     [
+       select_tmpl(pk, p_type, don_slot == :pred),
+       select_tmpl(tk, t_type, don_slot == :on_true),
+       select_tmpl(fk, f_type, don_slot == :on_false)
+     ]}
   end
 
   defp eager_spec_definition({:slice_3d, type}) do
@@ -1949,8 +2075,10 @@ defmodule DarkFlameMaster.Backend do
     {fun, [DarkFlameMaster.dyn({:b, :n, :n}, in_type)]}
   end
 
-  defp select_tmpl(:vec, type), do: DarkFlameMaster.dyn({:n}, type)
-  defp select_tmpl(:scalar, type), do: Nx.template({}, type)
+  defp select_tmpl(:vec, type, donatable?),
+    do: DarkFlameMaster.dyn({:n}, type, donatable?: donatable?)
+
+  defp select_tmpl(:scalar, type, _donatable?), do: Nx.template({}, type)
 
   ## Canonical Shape Classification Helpers
 
@@ -2200,24 +2328,107 @@ defmodule DarkFlameMaster.Backend do
   defp empty_tensor(out, {:gpu, device_id}),
     do: from_binary(out, <<>>, device: :gpu, device_id: device_id)
 
-  defp flatten_tensor_view(%T{} = t, size) do
-    %{t | shape: {size}, names: [nil], vectorized_axes: []}
+  defp wrap_out(%T{} = out, data), do: %{out | data: data, donatable?: false}
+
+  defp out_template(%T{} = out), do: Nx.to_template(%{out | donatable?: false})
+
+  defp clear_donatable_deep(%T{} = t), do: %{t | donatable?: false}
+
+  defp clear_donatable_deep(list) when is_list(list),
+    do: Enum.map(list, &clear_donatable_deep/1)
+
+  defp clear_donatable_deep(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> Enum.map(&clear_donatable_deep/1) |> List.to_tuple()
+
+  defp clear_donatable_deep(map) when is_map(map) and not is_struct(map),
+    do: Map.new(map, fn {k, v} -> {k, clear_donatable_deep(v)} end)
+
+  defp clear_donatable_deep(%_mod{} = struct) do
+    case Nx.Container.impl_for(struct) do
+      nil ->
+        struct
+
+      _impl ->
+        {res, :ok} =
+          Nx.Container.traverse(struct, :ok, fn leaf, :ok ->
+            {clear_donatable_deep(leaf), :ok}
+          end)
+
+        res
+    end
+  end
+
+  defp clear_donatable_deep(other), do: other
+
+  defp out_template_deep(%T{} = t), do: out_template(t)
+
+  defp out_template_deep(list) when is_list(list),
+    do: Enum.map(list, &out_template_deep/1)
+
+  defp out_template_deep(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> Enum.map(&out_template_deep/1) |> List.to_tuple()
+
+  defp out_template_deep(map) when is_map(map) and not is_struct(map),
+    do: Map.new(map, fn {k, v} -> {k, out_template_deep(v)} end)
+
+  defp out_template_deep(%_mod{} = struct) do
+    case Nx.Container.impl_for(struct) do
+      nil ->
+        struct
+
+      _impl ->
+        {res, :ok} =
+          Nx.Container.traverse(struct, :ok, fn leaf, :ok ->
+            {out_template_deep(leaf), :ok}
+          end)
+
+        res
+    end
+  end
+
+  defp out_template_deep(other), do: other
+
+  defp gpu_donatable?(
+         %T{donatable?: true, data: %__MODULE__{device: :gpu, device_id: did}},
+         {:gpu, did}
+       ),
+       do: true
+
+  defp gpu_donatable?(_, _), do: false
+
+  defp flatten_tensor_view(%T{} = t, size, donatable? \\ false) do
+    %{t | shape: {size}, names: [nil], vectorized_axes: [], donatable?: donatable?}
   end
 
   defp scalar_tensor_view(%T{} = t) do
-    %{t | shape: {}, names: [], vectorized_axes: []}
+    %{t | shape: {}, names: [], vectorized_axes: [], donatable?: false}
   end
 
-  defp view_tensor(%T{} = t, shape) do
-    %{t | shape: shape, names: List.duplicate(nil, tuple_size(shape)), vectorized_axes: []}
+  defp view_tensor(%T{} = t, shape, donatable? \\ false) do
+    %{
+      t
+      | shape: shape,
+        names: List.duplicate(nil, tuple_size(shape)),
+        vectorized_axes: [],
+        donatable?: donatable?
+    }
   end
 
   defp strip_names(%T{} = t) do
-    %{t | names: List.duplicate(nil, tuple_size(t.shape)), vectorized_axes: []}
+    %{
+      t
+      | names: List.duplicate(nil, tuple_size(t.shape)),
+        vectorized_axes: [],
+        donatable?: false
+    }
   end
 
-  defp jit_op({:gpu, device_id}, fun, args) do
-    Nx.Defn.jit_apply(fun, args,
+  defp jit_op(target, fun, args, preserve_donation? \\ false)
+
+  defp jit_op({:gpu, device_id}, fun, args, preserve_donation?) do
+    call_args = if preserve_donation?, do: args, else: clear_donatable_deep(args)
+
+    Nx.Defn.jit_apply(fun, call_args,
       compiler: DarkFlameMaster,
       device: :gpu,
       device_id: device_id,
@@ -2226,8 +2437,8 @@ defmodule DarkFlameMaster.Backend do
     )
   end
 
-  defp jit_op({:cpu, _}, fun, args) do
-    Nx.Defn.jit_apply(fun, args,
+  defp jit_op({:cpu, _}, fun, args, _preserve_donation?) do
+    Nx.Defn.jit_apply(fun, clear_donatable_deep(args),
       compiler: DarkFlameMaster,
       device: :cpu,
       output_backend: __MODULE__,

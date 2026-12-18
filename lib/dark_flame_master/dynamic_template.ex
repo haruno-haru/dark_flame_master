@@ -2,18 +2,19 @@ defmodule DarkFlameMaster.DynamicTemplate do
   @moduledoc false
 
   @enforce_keys [:shape, :type]
-  defstruct [:shape, :type, names: nil]
+  defstruct [:shape, :type, names: nil, donatable?: false]
 
   @type axis :: pos_integer() | atom()
   @type t :: %__MODULE__{
           shape: tuple(),
           type: DarkFlameMaster.Types.nx_type(),
-          names: [atom() | nil] | nil
+          names: [atom() | nil] | nil,
+          donatable?: boolean()
         }
 
   @spec new(tuple(), term(), keyword()) :: t()
   def new(shape, type, opts \\ []) when is_tuple(shape) and is_list(opts) do
-    opts = Keyword.validate!(opts, names: nil)
+    opts = Keyword.validate!(opts, names: nil, donatable?: false)
     nx_type = Nx.Type.normalize!(type)
     axes = Tuple.to_list(shape)
 
@@ -36,11 +37,21 @@ defmodule DarkFlameMaster.DynamicTemplate do
             "expected :names length #{tuple_size(shape)}, got #{length(names)}"
     end
 
-    %__MODULE__{shape: shape, type: nx_type, names: names}
+    donatable? = Keyword.get(opts, :donatable?, false)
+
+    unless is_boolean(donatable?) do
+      raise ArgumentError,
+            "invalid :donatable? option in dynamic template: expected a boolean, got #{inspect(donatable?)}"
+    end
+
+    %__MODULE__{shape: shape, type: nx_type, names: names, donatable?: donatable?}
   end
 
   @spec instantiate(t(), %{optional(atom()) => pos_integer()}) :: Nx.Tensor.t()
-  def instantiate(%__MODULE__{shape: shape, type: type, names: names}, bindings) do
+  def instantiate(
+        %__MODULE__{shape: shape, type: type, names: names, donatable?: donatable?},
+        bindings
+      ) do
     concrete_shape =
       shape
       |> Tuple.to_list()
@@ -51,6 +62,7 @@ defmodule DarkFlameMaster.DynamicTemplate do
       |> List.to_tuple()
 
     opts = if names, do: [names: names], else: []
-    Nx.template(concrete_shape, type, opts)
+    t = Nx.template(concrete_shape, type, opts)
+    if donatable?, do: %{t | donatable?: true}, else: t
   end
 end
