@@ -45,6 +45,7 @@ jobs:
     env:
       MIX_ENV: test
       DFM_CHECK_MOJO: "0"
+      ELAN_HOME: /github/home/.elan
       DEBIAN_FRONTEND: noninteractive
     steps:
       - uses: actions/checkout@v7
@@ -62,22 +63,22 @@ jobs:
       - name: Cache Elan Lean toolchain
         uses: actions/cache@v6
         with:
-          path: /root/.elan
+          path: /github/home/.elan
           key: elan-linux-x86_64-${{ hashFiles('formal/lean-toolchain') }}
 
       - name: Install Elan and pinned Lean toolchain
         run: |
           TOOLCHAIN="$(tr -d '[:space:]' < formal/lean-toolchain)"
-          if [ ! -x /root/.elan/bin/elan ]; then
+          if [ ! -x "$ELAN_HOME/bin/elan" ]; then
             curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
               | sh -s -- -y --no-modify-path --default-toolchain "$TOOLCHAIN"
           else
-            /root/.elan/bin/elan toolchain install "$TOOLCHAIN"
-            /root/.elan/bin/elan default "$TOOLCHAIN"
+            "$ELAN_HOME/bin/elan" toolchain install "$TOOLCHAIN"
+            "$ELAN_HOME/bin/elan" default "$TOOLCHAIN"
           fi
-          echo "/root/.elan/bin" >> "$GITHUB_PATH"
+          echo "$ELAN_HOME/bin" >> "$GITHUB_PATH"
           echo "ELAN_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
-          /root/.elan/bin/lean --version
+          "$ELAN_HOME/bin/lean" --version
 
       - name: Fetch formal verification dependencies
         working-directory: formal
