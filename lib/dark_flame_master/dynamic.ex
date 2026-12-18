@@ -11,6 +11,7 @@ defmodule DarkFlameMaster.Dynamic do
     GPU,
     Graph,
     Kernel,
+    QuantizedWeight,
     SymDim,
     Toolchain,
     Types
@@ -891,15 +892,113 @@ defmodule DarkFlameMaster.Dynamic do
         {spec.param_idx, sym_shape}
       end)
 
+    stripped_template_args = Enum.map(template_args, &strip_template_payloads/1)
+
     %{
-      template_args: Enum.map(template_args, &strip_template_payloads/1),
+      template_args: stripped_template_args,
+      input_skeleton: Enum.map(stripped_template_args, &compile_arg_skeleton/1),
       sym_names: sym_names,
       sym_index: state.sym_index,
       static_dims: state.static_dims,
       param_specs: param_specs,
+      param_count: length(param_specs),
       param_sym_shapes: param_sym_shapes
     }
   end
+
+  defp compile_arg_skeleton(tmpl) do
+    if non_container_arg?(tmpl) do
+      {:static_arg, tmpl}
+    else
+      compile_container_skeleton(tmpl)
+    end
+  end
+
+  defp compile_container_skeleton(%DynamicTemplate{} = dt), do: {:dyn_leaf, dt}
+  defp compile_container_skeleton(%Nx.Tensor{} = t), do: {:tensor_leaf, t}
+
+  defp compile_container_skeleton(t_tuple) when is_tuple(t_tuple) do
+    child_skels = t_tuple |> Tuple.to_list() |> Enum.map(&compile_container_skeleton/1)
+    {:tuple, tuple_size(t_tuple), child_skels, t_tuple}
+  end
+
+  defp compile_container_skeleton(t_map) when is_map(t_map) and not is_struct(t_map) do
+    entries =
+      t_map
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.map(fn k -> {k, compile_container_skeleton(Map.fetch!(t_map, k))} end)
+
+    {:map, map_size(t_map), entries, t_map}
+  end
+
+  defp compile_container_skeleton(
+         %QuantizedWeight{
+           packed: p,
+           scales: s,
+           biases: nil,
+           shape: sh,
+           bits: bits,
+           group_size: gs,
+           mode: mode,
+           type: type
+         } = t_qw
+       ) do
+    t_skel = %{t_qw | packed: {:__dfm_leaf__, 0}, scales: {:__dfm_leaf__, 1}}
+
+    {:quantized_weight_sym, sh, bits, gs, mode, type, compile_container_skeleton(p),
+     compile_container_skeleton(s), t_skel, t_qw}
+  end
+
+  defp compile_container_skeleton(
+         %QuantizedWeight{
+           packed: p,
+           scales: s,
+           biases: b,
+           shape: sh,
+           bits: bits,
+           group_size: gs,
+           mode: mode,
+           type: type
+         } = t_qw
+       ) do
+    t_skel = %{
+      t_qw
+      | packed: {:__dfm_leaf__, 0},
+        scales: {:__dfm_leaf__, 1},
+        biases: {:__dfm_leaf__, 2}
+    }
+
+    {:quantized_weight_aff, sh, bits, gs, mode, type, compile_container_skeleton(p),
+     compile_container_skeleton(s), compile_container_skeleton(b), t_skel, t_qw}
+  end
+
+  defp compile_container_skeleton(%mod{} = t_struct) do
+    reject_lazy_only_container!(t_struct)
+
+    case Nx.Container.impl_for(t_struct) do
+      nil ->
+        {:static_struct, mod, t_struct}
+
+      _impl ->
+        {t_skel, {_, t_leaves_rev}} =
+          Nx.Container.traverse(t_struct, {0, []}, fn el, {i, list} ->
+            {{:__dfm_leaf__, i}, {i + 1, [el | list]}}
+          end)
+
+        child_skels =
+          t_leaves_rev
+          |> Enum.reverse()
+          |> Enum.map(&compile_container_skeleton/1)
+
+        {:container_struct, mod, t_skel, child_skels, t_struct}
+    end
+  end
+
+  defp compile_container_skeleton(tmpl) when is_atom(tmpl) or is_binary(tmpl),
+    do: {:static_literal, tmpl}
+
+  defp compile_container_skeleton(other), do: {:other, other}
 
   defp strip_template_payloads(%DynamicTemplate{} = dt), do: dt
 
@@ -1053,6 +1152,8 @@ defmodule DarkFlameMaster.Dynamic do
     spec = %{
       param_idx: st.next_param_idx,
       axes: axes,
+      rank: tuple_size(shape),
+      static_shape: if(Enum.all?(axes, &is_integer/1), do: shape, else: nil),
       type: type,
       names: expected_names,
       donatable?: donatable?
@@ -1076,6 +1177,8 @@ defmodule DarkFlameMaster.Dynamic do
     spec = %{
       param_idx: st.next_param_idx,
       axes: axes,
+      rank: tuple_size(t.shape),
+      static_shape: t.shape,
       type: t.type,
       names: t.names,
       donatable?: Map.get(t, :donatable?, false)
@@ -2630,198 +2733,268 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp extract_and_validate_runtime_args!(schema, runtime_args) do
-    flat_tensors = flatten_runtime_args(schema.template_args, runtime_args)
+    flat_tensors = flatten_runtime_args_skeleton(schema.input_skeleton, runtime_args)
 
-    if length(flat_tensors) != length(schema.param_specs) do
+    expected_count = schema.param_count
+
+    if length(flat_tensors) != expected_count do
       raise ArgumentError,
-            "argument container structure mismatch: expected #{length(schema.param_specs)} tensor leaf(s), " <>
+            "argument container structure mismatch: expected #{expected_count} tensor leaf(s), " <>
               "got #{length(flat_tensors)}"
     end
 
-    bindings =
-      Enum.zip(schema.param_specs, flat_tensors)
-      |> Enum.reduce(%{}, fn {spec, %Nx.Tensor{} = t}, acc ->
-        reject_vectorized!(t)
-
-        if t.type != spec.type do
-          raise ArgumentError,
-                "argument tensor type mismatch at leaf #{spec.param_idx}: " <>
-                  "expected #{inspect(spec.type)}, got #{inspect(t.type)}"
-        end
-
-        expected_rank = length(spec.axes)
-
-        if tuple_size(t.shape) != expected_rank do
-          raise ArgumentError,
-                "argument tensor rank mismatch at leaf #{spec.param_idx}: " <>
-                  "expected rank #{expected_rank}, got shape #{inspect(t.shape)}"
-        end
-
-        if t.names != spec.names do
-          raise ArgumentError,
-                "argument tensor names mismatch at leaf #{spec.param_idx}: " <>
-                  "expected #{inspect(spec.names)}, got #{inspect(t.names)}"
-        end
-
-        expected_donatable? = Map.get(spec, :donatable?, false)
-        actual_donatable? = Map.get(t, :donatable?, false)
-
-        if actual_donatable? != expected_donatable? do
-          raise ArgumentError,
-                "argument tensor donatable? mismatch at leaf #{spec.param_idx}: " <>
-                  "compiled with donatable?: #{expected_donatable?}, got #{actual_donatable?}"
-        end
-
-        spec.axes
-        |> Enum.with_index()
-        |> Enum.reduce(acc, fn
-          {name, ax}, b_acc when is_atom(name) ->
-            actual = elem(t.shape, ax)
-
-            if actual < 1 do
-              raise ArgumentError,
-                    "dynamic dimension #{inspect(name)} must be >= 1, got #{actual}"
-            end
-
-            case Map.fetch(b_acc, name) do
-              :error ->
-                Map.put(b_acc, name, actual)
-
-              {:ok, ^actual} ->
-                b_acc
-
-              {:ok, prev} ->
-                raise ArgumentError,
-                      "shared dynamic dimension #{inspect(name)} mismatch: got #{prev} and #{actual}"
-            end
-
-          {expected_dim, ax}, b_acc ->
-            actual = elem(t.shape, ax)
-
-            if actual != expected_dim do
-              raise ArgumentError,
-                    "static axis #{ax} mismatch at leaf #{spec.param_idx}: " <>
-                      "expected #{expected_dim}, got #{actual} (shape #{inspect(t.shape)})"
-            end
-
-            b_acc
-        end)
-      end)
+    bindings = validate_and_bind_leaves(schema.param_specs, flat_tensors, %{})
 
     dims_tuple =
-      schema.sym_names
-      |> Enum.map(&Map.fetch!(bindings, &1))
-      |> List.to_tuple()
+      case schema.sym_names do
+        [] ->
+          {}
+
+        sym_names ->
+          sym_names
+          |> Enum.map(&Map.fetch!(bindings, &1))
+          |> List.to_tuple()
+      end
 
     {List.to_tuple(flat_tensors), dims_tuple}
   end
 
-  defp flatten_runtime_args(template_args, runtime_args) do
-    Enum.zip(template_args, runtime_args)
-    |> Enum.reduce([], fn {tmpl, arg}, acc ->
-      if non_container_arg?(tmpl) do
-        if arg !== tmpl do
-          raise ArgumentError,
-                "static compile-time argument mismatch: compiled with #{inspect(tmpl)}, got #{inspect(arg)}"
-        end
+  defp validate_and_bind_leaves([], [], bindings), do: bindings
 
-        acc
-      else
-        extract_container_leaves(tmpl, arg, acc)
+  defp validate_and_bind_leaves([spec | rest_specs], [%Nx.Tensor{} = t | rest_tensors], bindings) do
+    reject_vectorized!(t)
+
+    if t.type != spec.type do
+      raise ArgumentError,
+            "argument tensor type mismatch at leaf #{spec.param_idx}: " <>
+              "expected #{inspect(spec.type)}, got #{inspect(t.type)}"
+    end
+
+    if t.names != spec.names do
+      if tuple_size(t.shape) != Map.get(spec, :rank, length(spec.axes)) do
+        raise ArgumentError,
+              "argument tensor rank mismatch at leaf #{spec.param_idx}: " <>
+                "expected rank #{Map.get(spec, :rank, length(spec.axes))}, got shape #{inspect(t.shape)}"
       end
-    end)
-    |> Enum.reverse()
+
+      raise ArgumentError,
+            "argument tensor names mismatch at leaf #{spec.param_idx}: " <>
+              "expected #{inspect(spec.names)}, got #{inspect(t.names)}"
+    end
+
+    expected_donatable? = Map.get(spec, :donatable?, false)
+    actual_donatable? = Map.get(t, :donatable?, false)
+
+    if actual_donatable? != expected_donatable? do
+      if tuple_size(t.shape) != Map.get(spec, :rank, length(spec.axes)) do
+        raise ArgumentError,
+              "argument tensor rank mismatch at leaf #{spec.param_idx}: " <>
+                "expected rank #{Map.get(spec, :rank, length(spec.axes))}, got shape #{inspect(t.shape)}"
+      end
+
+      raise ArgumentError,
+            "argument tensor donatable? mismatch at leaf #{spec.param_idx}: " <>
+              "compiled with donatable?: #{expected_donatable?}, got #{actual_donatable?}"
+    end
+
+    next_bindings =
+      case Map.get(spec, :static_shape) do
+        static_shape when not is_nil(static_shape) and t.shape == static_shape ->
+          bindings
+
+        _ ->
+          expected_rank = Map.get(spec, :rank, length(spec.axes))
+
+          if tuple_size(t.shape) != expected_rank do
+            raise ArgumentError,
+                  "argument tensor rank mismatch at leaf #{spec.param_idx}: " <>
+                    "expected rank #{expected_rank}, got shape #{inspect(t.shape)}"
+          end
+
+          bind_spec_axes(spec.axes, 0, t.shape, spec.param_idx, bindings)
+      end
+
+    validate_and_bind_leaves(rest_specs, rest_tensors, next_bindings)
   end
 
-  defp extract_container_leaves(%DynamicTemplate{}, %Nx.Tensor{} = t, acc), do: [t | acc]
+  defp bind_spec_axes([], _ax, _shape, _param_idx, bindings), do: bindings
 
-  defp extract_container_leaves(%DynamicTemplate{}, other, _acc) do
+  defp bind_spec_axes([name | rest], ax, shape, param_idx, bindings) when is_atom(name) do
+    actual = elem(shape, ax)
+
+    if actual < 1 do
+      raise ArgumentError,
+            "dynamic dimension #{inspect(name)} must be >= 1, got #{actual}"
+    end
+
+    next_bindings =
+      case Map.fetch(bindings, name) do
+        :error ->
+          Map.put(bindings, name, actual)
+
+        {:ok, ^actual} ->
+          bindings
+
+        {:ok, prev} ->
+          raise ArgumentError,
+                "shared dynamic dimension #{inspect(name)} mismatch: got #{prev} and #{actual}"
+      end
+
+    bind_spec_axes(rest, ax + 1, shape, param_idx, next_bindings)
+  end
+
+  defp bind_spec_axes([expected_dim | rest], ax, shape, param_idx, bindings) do
+    actual = elem(shape, ax)
+
+    if actual != expected_dim do
+      raise ArgumentError,
+            "static axis #{ax} mismatch at leaf #{param_idx}: " <>
+              "expected #{expected_dim}, got #{actual} (shape #{inspect(shape)})"
+    end
+
+    bind_spec_axes(rest, ax + 1, shape, param_idx, bindings)
+  end
+
+  defp flatten_runtime_args_skeleton(skeleton, runtime_args) do
+    flatten_skeleton_list(skeleton, runtime_args, []) |> Enum.reverse()
+  end
+
+  defp flatten_skeleton_list([], [], acc), do: acc
+  defp flatten_skeleton_list([], _args, acc), do: acc
+  defp flatten_skeleton_list(_skels, [], acc), do: acc
+
+  defp flatten_skeleton_list([{:static_arg, tmpl} | s_rest], [arg | a_rest], acc) do
+    if arg !== tmpl do
+      raise ArgumentError,
+            "static compile-time argument mismatch: compiled with #{inspect(tmpl)}, got #{inspect(arg)}"
+    end
+
+    flatten_skeleton_list(s_rest, a_rest, acc)
+  end
+
+  defp flatten_skeleton_list([sk | s_rest], [arg | a_rest], acc) do
+    flatten_skeleton_list(s_rest, a_rest, extract_skeleton_leaves(sk, arg, acc))
+  end
+
+  defp extract_skeleton_leaves({:dyn_leaf, _}, %Nx.Tensor{} = t, acc), do: [t | acc]
+
+  defp extract_skeleton_leaves({:dyn_leaf, _}, other, _acc) do
     raise ArgumentError,
           "expected %Nx.Tensor{} for dynamic template argument, got #{inspect(other)}"
   end
 
-  defp extract_container_leaves(%Nx.Tensor{}, %Nx.Tensor{} = t, acc), do: [t | acc]
+  defp extract_skeleton_leaves({:tensor_leaf, _}, %Nx.Tensor{} = t, acc), do: [t | acc]
 
-  defp extract_container_leaves(%Nx.Tensor{}, num, acc)
+  defp extract_skeleton_leaves({:tensor_leaf, _}, num, acc)
        when is_number(num) or is_struct(num, Complex) do
     [Nx.to_tensor(num) | acc]
   end
 
-  defp extract_container_leaves(num, %Nx.Tensor{} = t, acc)
-       when is_number(num) or is_struct(num, Complex) do
-    [t | acc]
-  end
-
-  defp extract_container_leaves(num, val, acc)
-       when (is_number(num) or is_struct(num, Complex)) and
-              (is_number(val) or is_struct(val, Complex)) do
-    [Nx.to_tensor(val) | acc]
-  end
-
-  defp extract_container_leaves(t_tuple, a_tuple, acc)
-       when is_tuple(t_tuple) and is_tuple(a_tuple) do
-    if tuple_size(t_tuple) != tuple_size(a_tuple) do
+  defp extract_skeleton_leaves({:tuple, size, child_skels, _tmpl}, a_tuple, acc)
+       when is_tuple(a_tuple) do
+    if tuple_size(a_tuple) != size do
       raise ArgumentError,
-            "tuple arity mismatch: expected #{tuple_size(t_tuple)}, got #{tuple_size(a_tuple)}"
+            "tuple arity mismatch: expected #{size}, got #{tuple_size(a_tuple)}"
     end
 
-    Enum.zip(Tuple.to_list(t_tuple), Tuple.to_list(a_tuple))
-    |> Enum.reduce(acc, fn {te, ae}, a -> extract_container_leaves(te, ae, a) end)
+    extract_tuple_skeleton(child_skels, a_tuple, 0, acc)
   end
 
-  defp extract_container_leaves(t_map, a_map, acc)
-       when is_map(t_map) and not is_struct(t_map) and is_map(a_map) and not is_struct(a_map) do
-    t_keys = t_map |> Map.keys() |> Enum.sort()
-    a_keys = a_map |> Map.keys() |> Enum.sort()
+  defp extract_skeleton_leaves({:map, size, entries, _tmpl}, a_map, acc)
+       when is_map(a_map) and not is_struct(a_map) do
+    if map_size(a_map) != size or not all_map_keys_present?(entries, a_map) do
+      raise_map_keys_mismatch!(entries, a_map)
+    end
 
-    if t_keys != a_keys do
+    extract_map_skeleton(entries, a_map, acc)
+  end
+
+  defp extract_skeleton_leaves(
+         {:quantized_weight_aff, sh, bits, gs, mode, type, p_sk, s_sk, b_sk, _t_skel, _tmpl},
+         %QuantizedWeight{
+           packed: ap,
+           scales: as,
+           biases: ab,
+           shape: sh,
+           bits: bits,
+           group_size: gs,
+           mode: mode,
+           type: type
+         },
+         acc
+       )
+       when not is_nil(ab) do
+    acc = extract_skeleton_leaves(p_sk, ap, acc)
+    acc = extract_skeleton_leaves(s_sk, as, acc)
+    extract_skeleton_leaves(b_sk, ab, acc)
+  end
+
+  defp extract_skeleton_leaves(
+         {:quantized_weight_sym, sh, bits, gs, mode, type, p_sk, s_sk, _t_skel, _tmpl},
+         %QuantizedWeight{
+           packed: ap,
+           scales: as,
+           biases: nil,
+           shape: sh,
+           bits: bits,
+           group_size: gs,
+           mode: mode,
+           type: type
+         },
+         acc
+       ) do
+    acc = extract_skeleton_leaves(p_sk, ap, acc)
+    extract_skeleton_leaves(s_sk, as, acc)
+  end
+
+  defp extract_skeleton_leaves(
+         {kind, _sh, _bits, _gs, _mode, _type, _p_sk, _s_sk, t_skel, _tmpl},
+         %QuantizedWeight{} = a_qw,
+         _acc
+       )
+       when kind == :quantized_weight_sym do
+    raise_struct_metadata_mismatch!(QuantizedWeight, t_skel, a_qw)
+  end
+
+  defp extract_skeleton_leaves(
+         {kind, _sh, _bits, _gs, _mode, _type, _p_sk, _s_sk, _b_sk, t_skel, _tmpl},
+         %QuantizedWeight{} = a_qw,
+         _acc
+       )
+       when kind == :quantized_weight_aff do
+    raise_struct_metadata_mismatch!(QuantizedWeight, t_skel, a_qw)
+  end
+
+  defp extract_skeleton_leaves({:static_struct, mod, t_struct}, %mod{} = a_struct, acc) do
+    if t_struct !== a_struct do
       raise ArgumentError,
-            "map container keys mismatch: expected #{inspect(t_keys)}, got #{inspect(a_keys)}"
+            "static struct argument mismatch for #{inspect(mod)}: " <>
+              "compiled with #{inspect(t_struct)}, got #{inspect(a_struct)}"
     end
 
-    Enum.reduce(t_keys, acc, fn k, a ->
-      extract_container_leaves(Map.fetch!(t_map, k), Map.fetch!(a_map, k), a)
-    end)
+    acc
   end
 
-  defp extract_container_leaves(%mod{} = t_struct, %mod{} = a_struct, acc) do
-    reject_lazy_only_container!(t_struct)
-    reject_lazy_only_container!(a_struct)
+  defp extract_skeleton_leaves(
+         {:container_struct, mod, t_skel, child_skels, _tmpl},
+         %mod{} = a_struct,
+         acc
+       ) do
+    {a_skel, {_, a_leaves_rev}} =
+      Nx.Container.traverse(a_struct, {0, []}, fn el, {i, list} ->
+        {{:__dfm_leaf__, i}, {i + 1, [el | list]}}
+      end)
 
-    case Nx.Container.impl_for(t_struct) do
-      nil ->
-        if t_struct !== a_struct do
-          raise ArgumentError,
-                "static struct argument mismatch for #{inspect(mod)}: " <>
-                  "compiled with #{inspect(t_struct)}, got #{inspect(a_struct)}"
-        end
-
-        acc
-
-      _impl ->
-        {t_skel, {_, t_leaves_rev}} =
-          Nx.Container.traverse(t_struct, {0, []}, fn el, {i, list} ->
-            {{:__dfm_leaf__, i}, {i + 1, [el | list]}}
-          end)
-
-        {a_skel, {_, a_leaves_rev}} =
-          Nx.Container.traverse(a_struct, {0, []}, fn el, {i, list} ->
-            {{:__dfm_leaf__, i}, {i + 1, [el | list]}}
-          end)
-
-        if t_skel !== a_skel do
-          raise ArgumentError,
-                "struct container metadata mismatch for #{inspect(mod)}: " <>
-                  "compiled with #{inspect(t_skel)}, got #{inspect(a_skel)}"
-        end
-
-        Enum.zip(Enum.reverse(t_leaves_rev), Enum.reverse(a_leaves_rev))
-        |> Enum.reduce(acc, fn {te, ae}, a -> extract_container_leaves(te, ae, a) end)
+    if t_skel !== a_skel do
+      raise ArgumentError,
+            "struct container metadata mismatch for #{inspect(mod)}: " <>
+              "compiled with #{inspect(t_skel)}, got #{inspect(a_skel)}"
     end
+
+    extract_list_skeleton(child_skels, Enum.reverse(a_leaves_rev), acc)
   end
 
-  defp extract_container_leaves(tmpl, arg, acc)
-       when is_atom(tmpl) or is_binary(tmpl) do
+  defp extract_skeleton_leaves({:static_literal, tmpl}, arg, acc) do
     if arg !== tmpl do
       raise ArgumentError,
             "static compile-time argument mismatch: compiled with #{inspect(tmpl)}, got #{inspect(arg)}"
@@ -2830,10 +3003,73 @@ defmodule DarkFlameMaster.Dynamic do
     acc
   end
 
-  defp extract_container_leaves(tmpl, arg, _acc) do
+  defp extract_skeleton_leaves(skel, arg, _acc) do
     raise ArgumentError,
-          "argument container mismatch: expected structure compatible with #{inspect(tmpl)}, got #{inspect(arg)}"
+          "argument container mismatch: expected structure compatible with #{inspect(skeleton_template(skel))}, got #{inspect(arg)}"
   end
+
+  defp extract_tuple_skeleton([], _a_tuple, _idx, acc), do: acc
+
+  defp extract_tuple_skeleton([sk | rest], a_tuple, idx, acc) do
+    extract_tuple_skeleton(
+      rest,
+      a_tuple,
+      idx + 1,
+      extract_skeleton_leaves(sk, elem(a_tuple, idx), acc)
+    )
+  end
+
+  defp all_map_keys_present?([], _a_map), do: true
+
+  defp all_map_keys_present?([{k, _sk} | rest], a_map) do
+    if is_map_key(a_map, k) do
+      all_map_keys_present?(rest, a_map)
+    else
+      false
+    end
+  end
+
+  defp extract_map_skeleton([], _a_map, acc), do: acc
+
+  defp extract_map_skeleton([{k, sk} | rest], a_map, acc) do
+    extract_map_skeleton(rest, a_map, extract_skeleton_leaves(sk, Map.fetch!(a_map, k), acc))
+  end
+
+  defp extract_list_skeleton([], [], acc), do: acc
+
+  defp extract_list_skeleton([sk | s_rest], [a | a_rest], acc) do
+    extract_list_skeleton(s_rest, a_rest, extract_skeleton_leaves(sk, a, acc))
+  end
+
+  defp extract_list_skeleton(_skels, _args, acc), do: acc
+
+  defp raise_map_keys_mismatch!(entries, a_map) do
+    t_keys = Enum.map(entries, &elem(&1, 0))
+    a_keys = a_map |> Map.keys() |> Enum.sort()
+
+    raise ArgumentError,
+          "map container keys mismatch: expected #{inspect(t_keys)}, got #{inspect(a_keys)}"
+  end
+
+  defp raise_struct_metadata_mismatch!(mod, t_skel, a_struct) do
+    {a_skel, _} =
+      Nx.Container.traverse(a_struct, {0, []}, fn el, {i, list} ->
+        {{:__dfm_leaf__, i}, {i + 1, [el | list]}}
+      end)
+
+    raise ArgumentError,
+          "struct container metadata mismatch for #{inspect(mod)}: " <>
+            "compiled with #{inspect(t_skel)}, got #{inspect(a_skel)}"
+  end
+
+  defp skeleton_template({:tensor_leaf, t}), do: t
+  defp skeleton_template({:tuple, _sz, _cs, t}), do: t
+  defp skeleton_template({:map, _sz, _es, t}), do: t
+  defp skeleton_template({:quantized_weight_sym, _, _, _, _, _, _, _, _, t}), do: t
+  defp skeleton_template({:quantized_weight_aff, _, _, _, _, _, _, _, _, _, t}), do: t
+  defp skeleton_template({:static_struct, _mod, t}), do: t
+  defp skeleton_template({:container_struct, _mod, _sk, _cs, t}), do: t
+  defp skeleton_template({:other, t}), do: t
 
   defp domain_guard_satisfied?({:gte, expr, bound, _msg}, dims_tuple) do
     SymDim.eval(expr, dims_tuple) >= bound

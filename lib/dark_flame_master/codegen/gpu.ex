@@ -89,6 +89,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ),
         if(String.contains?(launches_blob, "_dfm_gpu_copy_cols_2d["),
           do: emit_gpu_copy_cols_2d_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_add_buffers["),
+          do: emit_gpu_add_buffers_helper()
         )
       ]
       |> Enum.reject(&is_nil/1)
@@ -1039,12 +1042,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_reads({:quant_dequantize, st}),
     do: if(st.biases, do: [st.packed, st.scales, st.biases], else: [st.packed, st.scales])
 
-  defp stage_reads({:quant_matmul, st}),
-    do:
-      if(st.biases,
-        do: [st.x, st.packed, st.scales, st.biases],
-        else: [st.x, st.packed, st.scales]
-      )
+  defp stage_reads({:quant_matmul, st}) do
+    [st.x, st.packed, st.scales] ++
+      if(st.biases, do: [st.biases], else: []) ++
+      if(Map.get(st, :residual), do: [st.residual], else: [])
+  end
 
   defp stage_reads({:dot, st}), do: [st.lhs, st.rhs]
 
@@ -1150,6 +1152,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       {:reduce, st} ->
         block_parallel_reduce?(st)
 
+      {:arg_reduce, st} ->
+        block_parallel_arg_reduce?(st)
+
       {:fft, st} ->
         static_pow2_smem_fft?(st)
 
@@ -1187,6 +1192,22 @@ defmodule DarkFlameMaster.Codegen.GPU do
     contiguous_suffix? = red_axes == Enum.to_list((rank - length(red_axes))..(rank - 1)//1)
     red_size = red_axes |> Enum.map(&Enum.at(in_dims, &1)) |> Enum.reduce(1, &SymDim.mul(&2, &1))
     not SymDim.static_eq?(st.size, 0) and contiguous_suffix? and SymDim.static_gte?(red_size, 32)
+  end
+
+  defp block_parallel_arg_reduce?(st) do
+    in_dims = Tuple.to_list(st.input_shape)
+    rank = length(in_dims)
+    red_axes = st.axes
+
+    contiguous_suffix? =
+      red_axes != [] and red_axes == Enum.to_list((rank - length(red_axes))..(rank - 1)//1)
+
+    red_size = red_axes |> Enum.map(&Enum.at(in_dims, &1)) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+    not SymDim.static_eq?(st.size, 0) and
+      not SymDim.static_eq?(red_size, 0) and
+      contiguous_suffix? and
+      (not SymDim.static_int?(red_size) or red_size >= 64)
   end
 
   defp flash_attention_stage_ids(graph) do
@@ -1978,6 +1999,212 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp gpu_reduce_identity(:reduce_min, {:s, 64}), do: "Int64(9223372036854775807)"
 
   defp emit_gpu_arg_reduce(st) do
+    if block_parallel_arg_reduce?(st) do
+      emit_gpu_arg_reduce_block(st)
+    else
+      emit_gpu_arg_reduce_scalar(st)
+    end
+  end
+
+  defp emit_gpu_arg_reduce_block(st) do
+    kname = "_gpu_stage_#{st.id}"
+    tpb = 256
+    in_dims = Tuple.to_list(st.input_shape)
+    red_size = st.axes |> Enum.map(&Enum.at(in_dims, &1)) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+    val_type =
+      case st.input_type do
+        t when t in [{:f, 16}, {:bf, 16}, {:f, 8}, {:f8_e4m3fn, 8}] -> {:f, 32}
+        t -> Types.compute_type(t)
+      end
+
+    in_sc = Types.mojo_scalar(st.input_type)
+    val_sc = Types.mojo_scalar(val_type)
+    out_sc = Types.mojo_scalar(st.type)
+    val_zero = Types.format_literal(0, val_type)
+    is_float? = Types.float_type?(st.input_type)
+    vec4_ok? = st.input_type in [{:f, 16}, {:bf, 16}, {:f, 32}, {:s, 32}, {:u, 32}]
+
+    load_val = fn offset_expr ->
+      Types.cast_expr("b_in[unsafe_offset=#{offset_expr}]", st.input_type, val_type)
+    end
+
+    load_vec4 =
+      if val_type == st.input_type do
+        "b_in.unsafe_load[width=4](_base + _r)"
+      else
+        "b_in.unsafe_load[width=4](_base + _r).cast[#{Types.mojo_dtype(val_type)}]()"
+      end
+
+    scan_rel =
+      case {st.op, st.tie_break} do
+        {:argmax, :low} -> "_v > _best_val"
+        {:argmax, :high} -> "_v >= _best_val"
+        {:argmin, :low} -> "_v < _best_val"
+        {:argmin, :high} -> "_v <= _best_val"
+      end
+
+    update_best_lines = fn indent, v_expr, idx_expr ->
+      if is_float? do
+        """
+        #{indent}var _v = #{v_expr}
+        #{indent}var _vn = isnan(_v)
+        #{indent}if _vn or (not _best_nan and #{scan_rel}):
+        #{indent}    _best_val = _v
+        #{indent}    _best_idx = #{idx_expr}
+        #{indent}    _best_nan = _vn
+        """
+        |> String.trim_trailing()
+      else
+        """
+        #{indent}var _v = #{v_expr}
+        #{indent}if #{scan_rel}:
+        #{indent}    _best_val = _v
+        #{indent}    _best_idx = #{idx_expr}
+        """
+        |> String.trim_trailing()
+      end
+    end
+
+    init_nan_decl = if is_float?, do: "\n    var _best_nan = False", else: ""
+
+    init_nan_set = fn indent ->
+      if is_float?, do: "\n#{indent}_best_nan = isnan(_best_val)", else: ""
+    end
+
+    scan_body =
+      if vec4_ok? do
+        """
+            if (_base & 3) == 0 and _red_size >= 4:
+                var _vec_end = (_red_size // 4) * 4
+                var _r = _tid * 4
+                if _r < _vec_end:
+                    var _v0 = #{load_vec4}
+                    _best_val = _v0[0]
+                    _best_idx = Int64(_r)#{init_nan_set.("            ")}
+                    comptime for _j in range(1, 4):
+        #{update_best_lines.("                ", "_v0[_j]", "Int64(_r + _j)")}
+                    _r += #{tpb * 4}
+                    while _r < _vec_end:
+                        var _vec = #{load_vec4}
+                        comptime for _j in range(4):
+        #{update_best_lines.("                    ", "_vec[_j]", "Int64(_r + _j)")}
+                        _r += #{tpb * 4}
+                var _tr = _vec_end + _tid
+                if _tr < _red_size:
+                    var _tv = #{load_val.("_base + _tr")}
+                    if _best_idx < 0:
+                        _best_val = _tv
+                        _best_idx = Int64(_tr)#{init_nan_set.("                ")}
+                    else:
+        #{update_best_lines.("                ", "_tv", "Int64(_tr)")}
+            else:
+                if _tid < _red_size:
+                    _best_val = #{load_val.("_base + _tid")}
+                    _best_idx = Int64(_tid)#{init_nan_set.("            ")}
+                    var _r = _tid + #{tpb}
+                    while _r < _red_size:
+        #{update_best_lines.("                ", load_val.("_base + _r"), "Int64(_r)")}
+                        _r += #{tpb}
+        """
+        |> String.trim_trailing()
+      else
+        """
+            if _tid < _red_size:
+                _best_val = #{load_val.("_base + _tid")}
+                _best_idx = Int64(_tid)#{init_nan_set.("        ")}
+                var _r = _tid + #{tpb}
+                while _r < _red_size:
+        #{update_best_lines.("            ", load_val.("_base + _r"), "Int64(_r)")}
+                    _r += #{tpb}
+        """
+        |> String.trim_trailing()
+      end
+
+    strict_rel = if st.op == :argmax, do: "_rv > _lv", else: "_rv < _lv"
+    idx_tie_rel = if st.tie_break == :low, do: "_ri < _li", else: "_ri > _li"
+
+    tree_cmp_lines =
+      if is_float? do
+        """
+                            var _rnan = isnan(_rv)
+                            var _lnan = isnan(_lv)
+                            if (_rnan and ((not _lnan) or (_ri > _li))) or ((not _rnan) and (not _lnan) and ((#{strict_rel}) or (_rv == _lv and #{idx_tie_rel}))):
+                                _sval[unsafe_offset=_tid] = _rv
+                                _sidx[unsafe_offset=_tid] = _ri
+        """
+        |> String.trim_trailing()
+      else
+        """
+                            if (#{strict_rel}) or (_rv == _lv and #{idx_tie_rel}):
+                                _sval[unsafe_offset=_tid] = _rv
+                                _sidx[unsafe_offset=_tid] = _ri
+        """
+        |> String.trim_trailing()
+      end
+
+    body =
+      """
+          var _o = Int(block_idx.x)
+          var _tid = Int(thread_idx.x)
+          var _red_size = #{SymDim.to_mojo_int(red_size)}
+          var _base = _o * _red_size
+          var _sval = stack_allocation[#{tpb}, #{val_sc}, address_space=AddressSpace.SHARED]()
+          var _sidx = stack_allocation[#{tpb}, Int64, address_space=AddressSpace.SHARED]()
+          var _best_val = #{val_zero}
+          var _best_idx = Int64(-1)#{init_nan_decl}
+      #{scan_body}
+          _sval[unsafe_offset=_tid] = _best_val
+          _sidx[unsafe_offset=_tid] = _best_idx
+          barrier()
+          var _s = #{div(tpb, 2)}
+          while _s > 0:
+              if _tid < _s:
+                  var _ri = _sidx[unsafe_offset=_tid + _s]
+                  if _ri >= 0:
+                      var _rv = _sval[unsafe_offset=_tid + _s]
+                      var _li = _sidx[unsafe_offset=_tid]
+                      if _li < 0:
+                          _sval[unsafe_offset=_tid] = _rv
+                          _sidx[unsafe_offset=_tid] = _ri
+                      else:
+                          var _lv = _sval[unsafe_offset=_tid]
+      #{tree_cmp_lines}
+              barrier()
+              _s //= 2
+          if _tid == 0:
+              var _ans = _sidx[unsafe_offset=0]
+              b_out[unsafe_offset=_o] = #{Types.cast_expr("(_ans if _ans >= 0 else Int64(0))", {:s, 64}, st.type)}
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
+        ],
+        ["d_#{st.input}", "d_#{st.out_node}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    launch =
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(st.size)}, block_dim=#{tpb})"
+      |> guard_launch([st.size])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_arg_reduce_scalar(st) do
     kname = "_gpu_stage_#{st.id}"
     in_dims = Tuple.to_list(st.input_shape)
     rank = length(in_dims)
@@ -12126,6 +12353,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp quant_matmul_uses_dequant_mm?(st) do
     not SymDim.static_eq?(st.size, 0) and
+      not SymDim.static_eq?(st.k, 0) and
       st.x_type == st.type and
       (not SymDim.static_int?(st.m) or st.m > 8)
   end
@@ -12161,7 +12389,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
             |> SymDim.mul(elem_bytes)
             |> SymDim.align_up(256)
 
-          [{{:quant, st.id, :w_deq}, idx, idx, w_bytes}]
+          if Map.get(st, :residual) != nil do
+            c_bytes =
+              st.m
+              |> SymDim.mul(st.n)
+              |> SymDim.max_one()
+              |> SymDim.mul(elem_bytes)
+              |> SymDim.align_up(256)
+
+            [
+              {{:quant, st.id, :w_deq}, idx, idx, w_bytes},
+              {{:quant, st.id, :c_tmp}, idx, idx, c_bytes}
+            ]
+          else
+            [{{:quant, st.id, :w_deq}, idx, idx, w_bytes}]
+          end
 
         {:chunked, n_chunk} ->
           w_bytes = SymDim.align_up(n_chunk * st.k * elem_bytes, 256)
@@ -12240,6 +12482,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     ot = Types.mojo_dtype(st.type)
     has_bias = if st.mode == :affine, do: "True", else: "False"
     b_buf = if st.biases, do: "d_#{st.biases}", else: "d_#{st.scales}"
+    res_id = Map.get(st, :residual)
+    has_res = if res_id, do: "True", else: "False"
+    res_buf = if res_id, do: "d_#{res_id}", else: "d_#{st.out_node}"
     gemv_fn = if st.bits == 4, do: "_dfm_gpu_qmm_gemv_w4", else: "_dfm_gpu_qmm_gemv_w8"
     m_e = SymDim.to_mojo_int(st.m)
     n_e = SymDim.to_mojo_int(st.n)
@@ -12249,6 +12494,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       nr =
         cond do
           bm > 1 -> 1
+          st.bits == 4 and SymDim.static_int?(st.n) and st.n <= 1024 -> 1
           st.bits == 4 and SymDim.static_int?(st.n) and st.n >= 8192 -> 4
           true -> 2
         end
@@ -12257,7 +12503,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       gx_e = "((#{n_e}) + #{rpb - 1}) // #{rpb}"
       gy_e = if bm == 1, do: "1", else: "((#{m_expr}) + #{bm - 1}) // #{bm}"
 
-      "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{st.group_size}, #{has_bias}, #{nr}, #{bm}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, d_#{st.out_node}, Int32(#{m_expr}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+      "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{st.group_size}, #{has_bias}, #{has_res}, #{nr}, #{bm}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, Int32(#{m_expr}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
     end
 
     launch =
@@ -12266,18 +12512,36 @@ defmodule DarkFlameMaster.Codegen.GPU do
           bm = if SymDim.static_int?(st.m) and st.m == 1, do: 1, else: 4
 
           gemv_call.(bm, m_e, "        ")
-          |> guard_launch([st.m, st.n, st.k])
+          |> guard_launch([st.m, st.n])
 
         SymDim.static_int?(st.m) ->
-          emit_gpu_quant_matmul_prefill(st, scratch, cg_ctx, "        ")
-          |> guard_launch([st.m, st.n, st.k])
+          if SymDim.always_positive?(st.k) do
+            emit_gpu_quant_matmul_prefill(st, scratch, cg_ctx, "        ")
+            |> guard_launch([st.m, st.n])
+          else
+            prefill_lines = emit_gpu_quant_matmul_prefill(st, scratch, cg_ctx, "            ")
+
+            """
+                    if (#{k_e}) <= 0:
+            #{gemv_call.(4, m_e, "            ")}
+                    else:
+            #{prefill_lines}
+            """
+            |> String.trim_trailing()
+            |> guard_launch([st.m, st.n])
+          end
 
         true ->
           prefill_lines = emit_gpu_quant_matmul_prefill(st, scratch, cg_ctx, "            ")
 
+          gemv_cond =
+            if SymDim.always_positive?(st.k),
+              do: "_qm_#{st.id} <= 8",
+              else: "_qm_#{st.id} <= 8 or (#{k_e}) <= 0"
+
           """
                   var _qm_#{st.id} = #{m_e}
-                  if _qm_#{st.id} <= 8:
+                  if #{gemv_cond}:
                       if _qm_#{st.id} == 1:
           #{gemv_call.(1, "_qm_#{st.id}", "                ")}
                       else:
@@ -12286,7 +12550,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           #{prefill_lines}
           """
           |> String.trim_trailing()
-          |> guard_launch([st.m, st.n, st.k])
+          |> guard_launch([st.m, st.n])
       end
 
     {"", launch}
@@ -12303,6 +12567,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     out_sc = Types.mojo_scalar(st.type)
     has_bias = if st.mode == :affine, do: "True", else: "False"
     b_buf = if st.biases, do: "d_#{st.biases}", else: "d_#{st.scales}"
+    res_id = Map.get(st, :residual)
+    has_res = if res_id, do: "True", else: "False"
+    res_buf = if res_id, do: "d_#{res_id}", else: "d_#{st.out_node}"
     offs = Map.fetch!(scratch.quant_offsets, st.id)
     w_off = SymDim.to_mojo_int(Map.fetch!(offs, :w_deq))
     m_e = SymDim.to_mojo_int(st.m)
@@ -12315,6 +12582,23 @@ defmodule DarkFlameMaster.Codegen.GPU do
         k_chunks = SymDim.floor_div(st.k, 16)
         deq_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.mul(st.n, k_chunks), @block_1d))
 
+        {mm_dst, c_decl, add_launch} =
+          if res_id != nil do
+            c_off = SymDim.to_mojo_int(Map.fetch!(offs, :c_tmp))
+            mn = SymDim.mul(st.m, st.n)
+            c_cnt = SymDim.to_mojo_int(SymDim.max_one(mn))
+            mn_e = SymDim.to_mojo_int(mn)
+            add_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(mn, 4), @block_1d))
+
+            {
+              "_qc_#{st.id}",
+              "\n#{indent}var _qc_#{st.id} = DeviceBuffer[#{ot}](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[#{out_sc}](), #{c_cnt}, owning=False)",
+              "\n#{indent}ctx[].enqueue_function[_dfm_gpu_add_buffers[#{ot}]](_qc_#{st.id}, d_#{res_id}, d_#{st.out_node}, Int64(#{mn_e}), grid_dim=#{add_grid}, block_dim=#{@block_1d})"
+            }
+          else
+            {"d_#{st.out_node}", "", ""}
+          end
+
         mm_lines =
           emit_gpu_quant_prefill_mm_call(
             "#{st.id}_qmm",
@@ -12323,7 +12607,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             out_sc,
             "d_#{st.x}",
             "_qw_#{st.id}",
-            "d_#{st.out_node}",
+            mm_dst,
             st.m,
             st.n,
             st.k,
@@ -12334,9 +12618,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           )
 
         """
-        #{indent}var _qw_#{st.id} = DeviceBuffer[#{ot}](ctx[], _sptr.unsafe_offset(#{w_off}).unsafe_bitcast[#{out_sc}](), #{w_cnt}, owning=False)
+        #{indent}var _qw_#{st.id} = DeviceBuffer[#{ot}](ctx[], _sptr.unsafe_offset(#{w_off}).unsafe_bitcast[#{out_sc}](), #{w_cnt}, owning=False)#{c_decl}
         #{indent}ctx[].enqueue_function[_dfm_gpu_quant_dequantize[#{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.packed}, d_#{st.scales}, #{b_buf}, _qw_#{st.id}, Int32(0), Int32(#{n_e}), Int32(#{k_e}), grid_dim=#{deq_grid}, block_dim=#{@block_1d})
-        #{mm_lines}
+        #{mm_lines}#{add_launch}
         """
         |> String.trim_trailing()
 
@@ -12373,7 +12657,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         #{ind2}var _qc_#{st.id} = DeviceBuffer[#{ot}](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[#{out_sc}](), (#{m_e}) * _qcn_#{st.id}, owning=False)
         #{ind2}ctx[].enqueue_function[_dfm_gpu_quant_dequantize[#{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.packed}, d_#{st.scales}, #{b_buf}, _qw_#{st.id}, Int32(_qn0_#{st.id}), Int32(_qcn_#{st.id}), Int32(#{k_e}), grid_dim=(_qcn_#{st.id} * #{k_chunks} + 255) // 256, block_dim=#{@block_1d})
         #{mm_lines}
-        #{ind2}ctx[].enqueue_function[_dfm_gpu_copy_cols_2d[#{ot}]](_qc_#{st.id}, d_#{st.out_node}, Int32(#{m_e}), Int32(_qcn_#{st.id}), Int32(#{n_e}), Int32(_qn0_#{st.id}), grid_dim=((#{m_e}) * _qcn_#{st.id} + 255) // 256, block_dim=#{@block_1d})
+        #{ind2}ctx[].enqueue_function[_dfm_gpu_copy_cols_2d[#{ot}, #{has_res}]](_qc_#{st.id}, #{res_buf}, d_#{st.out_node}, Int32(#{m_e}), Int32(_qcn_#{st.id}), Int32(#{n_e}), Int32(_qn0_#{st.id}), grid_dim=((#{m_e}) * _qcn_#{st.id} + 255) // 256, block_dim=#{@block_1d})
         #{ind2}_qn0_#{st.id} += #{n_chunk}
         """
         |> String.trim_trailing()
@@ -12713,6 +12997,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         OT: DType,
         GROUP_SIZE: Int,
         HAS_BIAS: Bool,
+        HAS_RES: Bool,
         NR: Int,
         BM: Int,
     ](
@@ -12720,6 +13005,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         w_ptr: Pointer[UInt32, MutAnyOrigin],
         s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
         b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        res_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         m_total: Int32,
         n_out: Int32,
@@ -12728,7 +13014,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         comptime BLOCK = 128
         comptime NWARPS = BLOCK // WARP_SIZE
         comptime WARP_ITERS = 4 // NWARPS
-        comptime WG_SHIFT = Int32(2) if GROUP_SIZE == 32 else (Int32(3) if GROUP_SIZE == 64 else Int32(4))
+        comptime PG_SHIFT = Int32(1) if GROUP_SIZE == 32 else (Int32(2) if GROUP_SIZE == 64 else Int32(3))
         comptime SH0 = SIMD[DType.uint32, 4](0, 4, 8, 12)
         comptime SH1 = SIMD[DType.uint32, 4](16, 20, 24, 28)
         comptime M4 = SIMD[DType.uint32, 4](0xF)
@@ -12737,6 +13023,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var lane = tid % Int32(WARP_SIZE)
         var warp_id = tid // Int32(WARP_SIZE)
         var k_words = k_in >> Int32(3)
+        var k_pairs = k_words >> Int32(1)
         var num_groups = k_in // Int32(GROUP_SIZE)
 
         comptime if BM == 1:
@@ -12748,20 +13035,27 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     var a1 = Float32(0.0)
                     var a2 = Float32(0.0)
                     var a3 = Float32(0.0)
-                    var w_idx = lane
-                    while w_idx < k_words:
-                        var k_off = Int(w_idx << Int32(3))
-                        var g_idx = w_idx >> WG_SHIFT
+                    var p_idx = lane
+                    while p_idx < k_pairs:
+                        var w_off = p_idx << Int32(1)
+                        var k_off = Int(p_idx << Int32(4))
+                        var g_idx = p_idx >> PG_SHIFT
                         var x0 = x_ptr.unsafe_load[width=4](k_off).cast[DType.float32]()
                         var x1 = x_ptr.unsafe_load[width=4](k_off + 4).cast[DType.float32]()
-                        var xsum = (x0 + x1).reduce_add()
+                        var x2 = x_ptr.unsafe_load[width=4](k_off + 8).cast[DType.float32]()
+                        var x3 = x_ptr.unsafe_load[width=4](k_off + 12).cast[DType.float32]()
+                        var xsum = ((x0 + x1) + (x2 + x3)).reduce_add()
 
-                        var wd0 = w_ptr[unsafe_offset=Int(row_base * k_words + w_idx)]
-                        var q0a = ((SIMD[DType.uint32, 4](wd0) >> SH0) & M4).cast[DType.float32]()
-                        var q0b = ((SIMD[DType.uint32, 4](wd0) >> SH1) & M4).cast[DType.float32]()
-                        var g0 = Int(row_base * num_groups + g_idx)
+                        var wd0 = w_ptr.unsafe_load[width=2](Int(row_base) * Int(k_words) + Int(w_off))
+                        var w0a = wd0[0]
+                        var w0b = wd0[1]
+                        var q0a = ((SIMD[DType.uint32, 4](w0a) >> SH0) & M4).cast[DType.float32]()
+                        var q0b = ((SIMD[DType.uint32, 4](w0a) >> SH1) & M4).cast[DType.float32]()
+                        var q0c = ((SIMD[DType.uint32, 4](w0b) >> SH0) & M4).cast[DType.float32]()
+                        var q0d = ((SIMD[DType.uint32, 4](w0b) >> SH1) & M4).cast[DType.float32]()
+                        var g0 = Int(row_base) * Int(num_groups) + Int(g_idx)
                         var s0 = Float32(s_ptr[unsafe_offset=g0])
-                        var dot0 = (x0 * q0a + x1 * q0b).reduce_add()
+                        var dot0 = ((x0 * q0a + x1 * q0b) + (x2 * q0c + x3 * q0d)).reduce_add()
                         comptime if HAS_BIAS:
                             a0 += s0 * dot0 + Float32(b_ptr[unsafe_offset=g0]) * xsum
                         else:
@@ -12770,12 +13064,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         comptime if NR >= 2:
                             var r1 = row_base + Int32(1)
                             if r1 < n_out:
-                                var wd1 = w_ptr[unsafe_offset=Int(r1 * k_words + w_idx)]
-                                var q1a = ((SIMD[DType.uint32, 4](wd1) >> SH0) & M4).cast[DType.float32]()
-                                var q1b = ((SIMD[DType.uint32, 4](wd1) >> SH1) & M4).cast[DType.float32]()
-                                var g1 = Int(r1 * num_groups + g_idx)
+                                var wd1 = w_ptr.unsafe_load[width=2](Int(r1) * Int(k_words) + Int(w_off))
+                                var w1a = wd1[0]
+                                var w1b = wd1[1]
+                                var q1a = ((SIMD[DType.uint32, 4](w1a) >> SH0) & M4).cast[DType.float32]()
+                                var q1b = ((SIMD[DType.uint32, 4](w1a) >> SH1) & M4).cast[DType.float32]()
+                                var q1c = ((SIMD[DType.uint32, 4](w1b) >> SH0) & M4).cast[DType.float32]()
+                                var q1d = ((SIMD[DType.uint32, 4](w1b) >> SH1) & M4).cast[DType.float32]()
+                                var g1 = Int(r1) * Int(num_groups) + Int(g_idx)
                                 var s1 = Float32(s_ptr[unsafe_offset=g1])
-                                var dot1 = (x0 * q1a + x1 * q1b).reduce_add()
+                                var dot1 = ((x0 * q1a + x1 * q1b) + (x2 * q1c + x3 * q1d)).reduce_add()
                                 comptime if HAS_BIAS:
                                     a1 += s1 * dot1 + Float32(b_ptr[unsafe_offset=g1]) * xsum
                                 else:
@@ -12784,45 +13082,69 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         comptime if NR >= 4:
                             var r2 = row_base + Int32(2)
                             if r2 < n_out:
-                                var wd2 = w_ptr[unsafe_offset=Int(r2 * k_words + w_idx)]
-                                var q2a = ((SIMD[DType.uint32, 4](wd2) >> SH0) & M4).cast[DType.float32]()
-                                var q2b = ((SIMD[DType.uint32, 4](wd2) >> SH1) & M4).cast[DType.float32]()
-                                var g2 = Int(r2 * num_groups + g_idx)
+                                var wd2 = w_ptr.unsafe_load[width=2](Int(r2) * Int(k_words) + Int(w_off))
+                                var w2a = wd2[0]
+                                var w2b = wd2[1]
+                                var q2a = ((SIMD[DType.uint32, 4](w2a) >> SH0) & M4).cast[DType.float32]()
+                                var q2b = ((SIMD[DType.uint32, 4](w2a) >> SH1) & M4).cast[DType.float32]()
+                                var q2c = ((SIMD[DType.uint32, 4](w2b) >> SH0) & M4).cast[DType.float32]()
+                                var q2d = ((SIMD[DType.uint32, 4](w2b) >> SH1) & M4).cast[DType.float32]()
+                                var g2 = Int(r2) * Int(num_groups) + Int(g_idx)
                                 var s2 = Float32(s_ptr[unsafe_offset=g2])
-                                var dot2 = (x0 * q2a + x1 * q2b).reduce_add()
+                                var dot2 = ((x0 * q2a + x1 * q2b) + (x2 * q2c + x3 * q2d)).reduce_add()
                                 comptime if HAS_BIAS:
                                     a2 += s2 * dot2 + Float32(b_ptr[unsafe_offset=g2]) * xsum
                                 else:
                                     a2 += s2 * (dot2 - Float32(8.0) * xsum)
                             var r3 = row_base + Int32(3)
                             if r3 < n_out:
-                                var wd3 = w_ptr[unsafe_offset=Int(r3 * k_words + w_idx)]
-                                var q3a = ((SIMD[DType.uint32, 4](wd3) >> SH0) & M4).cast[DType.float32]()
-                                var q3b = ((SIMD[DType.uint32, 4](wd3) >> SH1) & M4).cast[DType.float32]()
-                                var g3 = Int(r3 * num_groups + g_idx)
+                                var wd3 = w_ptr.unsafe_load[width=2](Int(r3) * Int(k_words) + Int(w_off))
+                                var w3a = wd3[0]
+                                var w3b = wd3[1]
+                                var q3a = ((SIMD[DType.uint32, 4](w3a) >> SH0) & M4).cast[DType.float32]()
+                                var q3b = ((SIMD[DType.uint32, 4](w3a) >> SH1) & M4).cast[DType.float32]()
+                                var q3c = ((SIMD[DType.uint32, 4](w3b) >> SH0) & M4).cast[DType.float32]()
+                                var q3d = ((SIMD[DType.uint32, 4](w3b) >> SH1) & M4).cast[DType.float32]()
+                                var g3 = Int(r3) * Int(num_groups) + Int(g_idx)
                                 var s3 = Float32(s_ptr[unsafe_offset=g3])
-                                var dot3 = (x0 * q3a + x1 * q3b).reduce_add()
+                                var dot3 = ((x0 * q3a + x1 * q3b) + (x2 * q3c + x3 * q3d)).reduce_add()
                                 comptime if HAS_BIAS:
                                     a3 += s3 * dot3 + Float32(b_ptr[unsafe_offset=g3]) * xsum
                                 else:
                                     a3 += s3 * (dot3 - Float32(8.0) * xsum)
 
-                        w_idx += Int32(WARP_SIZE)
+                        p_idx += Int32(WARP_SIZE)
 
                     var t0 = warp_sum(a0)
                     if lane == 0:
-                        out_ptr[unsafe_offset=Int(row_base)] = Scalar[OT](t0)
+                        var o0 = Int(row_base)
+                        comptime if HAS_RES:
+                            out_ptr[unsafe_offset=o0] = Scalar[OT](t0 + Float32(res_ptr[unsafe_offset=o0]))
+                        else:
+                            out_ptr[unsafe_offset=o0] = Scalar[OT](t0)
                     comptime if NR >= 2:
                         var t1 = warp_sum(a1)
                         if lane == 0 and row_base + Int32(1) < n_out:
-                            out_ptr[unsafe_offset=Int(row_base + Int32(1))] = Scalar[OT](t1)
+                            var o1 = Int(row_base + Int32(1))
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=o1] = Scalar[OT](t1 + Float32(res_ptr[unsafe_offset=o1]))
+                            else:
+                                out_ptr[unsafe_offset=o1] = Scalar[OT](t1)
                     comptime if NR >= 4:
                         var t2 = warp_sum(a2)
                         var t3 = warp_sum(a3)
                         if lane == 0 and row_base + Int32(2) < n_out:
-                            out_ptr[unsafe_offset=Int(row_base + Int32(2))] = Scalar[OT](t2)
+                            var o2 = Int(row_base + Int32(2))
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=o2] = Scalar[OT](t2 + Float32(res_ptr[unsafe_offset=o2]))
+                            else:
+                                out_ptr[unsafe_offset=o2] = Scalar[OT](t2)
                         if lane == 0 and row_base + Int32(3) < n_out:
-                            out_ptr[unsafe_offset=Int(row_base + Int32(3))] = Scalar[OT](t3)
+                            var o3 = Int(row_base + Int32(3))
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=o3] = Scalar[OT](t3 + Float32(res_ptr[unsafe_offset=o3]))
+                            else:
+                                out_ptr[unsafe_offset=o3] = Scalar[OT](t3)
         else:
             var m_base = Int32(block_idx.y) * Int32(4)
             comptime for w_iter in range(WARP_ITERS):
@@ -12833,38 +13155,49 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     var a1 = Float32(0.0)
                     var a2 = Float32(0.0)
                     var a3 = Float32(0.0)
-                    var w_idx = lane
-                    while w_idx < k_words:
-                        var k_off = w_idx << Int32(3)
-                        var g_idx = w_idx >> WG_SHIFT
-                        var wd = w_ptr[unsafe_offset=Int(row * k_words + w_idx)]
-                        var g_off = Int(row * num_groups + g_idx)
+                    var p_idx = lane
+                    while p_idx < k_pairs:
+                        var w_off = p_idx << Int32(1)
+                        var k_off = p_idx << Int32(4)
+                        var g_idx = p_idx >> PG_SHIFT
+                        var wd = w_ptr.unsafe_load[width=2](Int(row) * Int(k_words) + Int(w_off))
+                        var wda = wd[0]
+                        var wdb = wd[1]
+                        var g_off = Int(row) * Int(num_groups) + Int(g_idx)
                         var sc = Float32(s_ptr[unsafe_offset=g_off])
-                        var q0 = ((SIMD[DType.uint32, 4](wd) >> SH0) & M4).cast[DType.float32]()
-                        var q1 = ((SIMD[DType.uint32, 4](wd) >> SH1) & M4).cast[DType.float32]()
+                        var q0 = ((SIMD[DType.uint32, 4](wda) >> SH0) & M4).cast[DType.float32]()
+                        var q1 = ((SIMD[DType.uint32, 4](wda) >> SH1) & M4).cast[DType.float32]()
+                        var q2 = ((SIMD[DType.uint32, 4](wdb) >> SH0) & M4).cast[DType.float32]()
+                        var q3 = ((SIMD[DType.uint32, 4](wdb) >> SH1) & M4).cast[DType.float32]()
                         var w0: SIMD[DType.float32, 4]
                         var w1: SIMD[DType.float32, 4]
+                        var w2: SIMD[DType.float32, 4]
+                        var w3: SIMD[DType.float32, 4]
                         comptime if HAS_BIAS:
                             var bi = Float32(b_ptr[unsafe_offset=g_off])
                             w0 = q0 * sc + bi
                             w1 = q1 * sc + bi
+                            w2 = q2 * sc + bi
+                            w3 = q3 * sc + bi
                         else:
                             w0 = (q0 - Float32(8.0)) * sc
                             w1 = (q1 - Float32(8.0)) * sc
+                            w2 = (q2 - Float32(8.0)) * sc
+                            w3 = (q3 - Float32(8.0)) * sc
 
                         if m_base < m_total:
-                            var bx = Int(m_base * k_in + k_off)
-                            a0 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                            var bx = Int(m_base) * Int(k_in) + Int(k_off)
+                            a0 += ((x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1) + (x_ptr.unsafe_load[width=4](bx + 8).cast[DType.float32]() * w2 + x_ptr.unsafe_load[width=4](bx + 12).cast[DType.float32]() * w3)).reduce_add()
                         if m_base + Int32(1) < m_total:
-                            var bx = Int((m_base + Int32(1)) * k_in + k_off)
-                            a1 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                            var bx = Int(m_base + Int32(1)) * Int(k_in) + Int(k_off)
+                            a1 += ((x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1) + (x_ptr.unsafe_load[width=4](bx + 8).cast[DType.float32]() * w2 + x_ptr.unsafe_load[width=4](bx + 12).cast[DType.float32]() * w3)).reduce_add()
                         if m_base + Int32(2) < m_total:
-                            var bx = Int((m_base + Int32(2)) * k_in + k_off)
-                            a2 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
+                            var bx = Int(m_base + Int32(2)) * Int(k_in) + Int(k_off)
+                            a2 += ((x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1) + (x_ptr.unsafe_load[width=4](bx + 8).cast[DType.float32]() * w2 + x_ptr.unsafe_load[width=4](bx + 12).cast[DType.float32]() * w3)).reduce_add()
                         if m_base + Int32(3) < m_total:
-                            var bx = Int((m_base + Int32(3)) * k_in + k_off)
-                            a3 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
-                        w_idx += Int32(WARP_SIZE)
+                            var bx = Int(m_base + Int32(3)) * Int(k_in) + Int(k_off)
+                            a3 += ((x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1) + (x_ptr.unsafe_load[width=4](bx + 8).cast[DType.float32]() * w2 + x_ptr.unsafe_load[width=4](bx + 12).cast[DType.float32]() * w3)).reduce_add()
+                        p_idx += Int32(WARP_SIZE)
 
                     var t0 = warp_sum(a0)
                     var t1 = warp_sum(a1)
@@ -12872,13 +13205,29 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     var t3 = warp_sum(a3)
                     if lane == 0:
                         if m_base < m_total:
-                            out_ptr[unsafe_offset=Int(m_base * n_out + row)] = Scalar[OT](t0)
+                            var om0 = Int(m_base) * Int(n_out) + Int(row)
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=om0] = Scalar[OT](t0 + Float32(res_ptr[unsafe_offset=om0]))
+                            else:
+                                out_ptr[unsafe_offset=om0] = Scalar[OT](t0)
                         if m_base + Int32(1) < m_total:
-                            out_ptr[unsafe_offset=Int((m_base + Int32(1)) * n_out + row)] = Scalar[OT](t1)
+                            var om1 = Int(m_base + Int32(1)) * Int(n_out) + Int(row)
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=om1] = Scalar[OT](t1 + Float32(res_ptr[unsafe_offset=om1]))
+                            else:
+                                out_ptr[unsafe_offset=om1] = Scalar[OT](t1)
                         if m_base + Int32(2) < m_total:
-                            out_ptr[unsafe_offset=Int((m_base + Int32(2)) * n_out + row)] = Scalar[OT](t2)
+                            var om2 = Int(m_base + Int32(2)) * Int(n_out) + Int(row)
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=om2] = Scalar[OT](t2 + Float32(res_ptr[unsafe_offset=om2]))
+                            else:
+                                out_ptr[unsafe_offset=om2] = Scalar[OT](t2)
                         if m_base + Int32(3) < m_total:
-                            out_ptr[unsafe_offset=Int((m_base + Int32(3)) * n_out + row)] = Scalar[OT](t3)
+                            var om3 = Int(m_base + Int32(3)) * Int(n_out) + Int(row)
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=om3] = Scalar[OT](t3 + Float32(res_ptr[unsafe_offset=om3]))
+                            else:
+                                out_ptr[unsafe_offset=om3] = Scalar[OT](t3)
     """
     |> String.trim_trailing()
   end
@@ -12891,6 +13240,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         OT: DType,
         GROUP_SIZE: Int,
         HAS_BIAS: Bool,
+        HAS_RES: Bool,
         NR: Int,
         BM: Int,
     ](
@@ -12898,6 +13248,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         w_ptr: Pointer[UInt32, MutAnyOrigin],
         s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
         b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        res_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         m_total: Int32,
         n_out: Int32,
@@ -12927,9 +13278,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         var x1 = x_ptr.unsafe_load[width=4](Int(k_off + 4)).cast[DType.float32]()
                         var xsum = (x0 + x1).reduce_add()
 
-                        var q0a = wb_ptr.unsafe_load[width=4](Int(row_base * k_in + k_off)).cast[DType.float32]()
-                        var q0b = wb_ptr.unsafe_load[width=4](Int(row_base * k_in + k_off + 4)).cast[DType.float32]()
-                        var g0 = Int(row_base * num_groups + g_idx)
+                        var q0a = wb_ptr.unsafe_load[width=4](Int(row_base) * Int(k_in) + Int(k_off)).cast[DType.float32]()
+                        var q0b = wb_ptr.unsafe_load[width=4](Int(row_base) * Int(k_in) + Int(k_off) + 4).cast[DType.float32]()
+                        var g0 = Int(row_base) * Int(num_groups) + Int(g_idx)
                         var s0 = Float32(s_ptr[unsafe_offset=g0])
                         var dot0 = (x0 * q0a + x1 * q0b).reduce_add()
                         comptime if HAS_BIAS:
@@ -12940,9 +13291,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         comptime if NR >= 2:
                             var r1 = row_base + Int32(1)
                             if r1 < n_out:
-                                var q1a = wb_ptr.unsafe_load[width=4](Int(r1 * k_in + k_off)).cast[DType.float32]()
-                                var q1b = wb_ptr.unsafe_load[width=4](Int(r1 * k_in + k_off + 4)).cast[DType.float32]()
-                                var g1 = Int(r1 * num_groups + g_idx)
+                                var q1a = wb_ptr.unsafe_load[width=4](Int(r1) * Int(k_in) + Int(k_off)).cast[DType.float32]()
+                                var q1b = wb_ptr.unsafe_load[width=4](Int(r1) * Int(k_in) + Int(k_off) + 4).cast[DType.float32]()
+                                var g1 = Int(r1) * Int(num_groups) + Int(g_idx)
                                 var s1 = Float32(s_ptr[unsafe_offset=g1])
                                 var dot1 = (x0 * q1a + x1 * q1b).reduce_add()
                                 comptime if HAS_BIAS:
@@ -12954,11 +13305,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
                     var t0 = warp_sum(a0)
                     if lane == 0:
-                        out_ptr[unsafe_offset=Int(row_base)] = Scalar[OT](t0)
+                        var o0 = Int(row_base)
+                        comptime if HAS_RES:
+                            out_ptr[unsafe_offset=o0] = Scalar[OT](t0 + Float32(res_ptr[unsafe_offset=o0]))
+                        else:
+                            out_ptr[unsafe_offset=o0] = Scalar[OT](t0)
                     comptime if NR >= 2:
                         var t1 = warp_sum(a1)
                         if lane == 0 and row_base + Int32(1) < n_out:
-                            out_ptr[unsafe_offset=Int(row_base + Int32(1))] = Scalar[OT](t1)
+                            var o1 = Int(row_base + Int32(1))
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=o1] = Scalar[OT](t1 + Float32(res_ptr[unsafe_offset=o1]))
+                            else:
+                                out_ptr[unsafe_offset=o1] = Scalar[OT](t1)
         else:
             var m_base = Int32(block_idx.y) * Int32(4)
             comptime for w_iter in range(WARP_ITERS):
@@ -12972,10 +13331,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     var k_off = lane << Int32(3)
                     while k_off < k_in:
                         var g_idx = k_off >> G_SHIFT
-                        var g_off = Int(row * num_groups + g_idx)
+                        var g_off = Int(row) * Int(num_groups) + Int(g_idx)
                         var sc = Float32(s_ptr[unsafe_offset=g_off])
-                        var q0 = wb_ptr.unsafe_load[width=4](Int(row * k_in + k_off)).cast[DType.float32]()
-                        var q1 = wb_ptr.unsafe_load[width=4](Int(row * k_in + k_off + 4)).cast[DType.float32]()
+                        var q0 = wb_ptr.unsafe_load[width=4](Int(row) * Int(k_in) + Int(k_off)).cast[DType.float32]()
+                        var q1 = wb_ptr.unsafe_load[width=4](Int(row) * Int(k_in) + Int(k_off) + 4).cast[DType.float32]()
                         var w0: SIMD[DType.float32, 4]
                         var w1: SIMD[DType.float32, 4]
                         comptime if HAS_BIAS:
@@ -12987,16 +13346,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
                             w1 = (q1 - Float32(128.0)) * sc
 
                         if m_base < m_total:
-                            var bx = Int(m_base * k_in + k_off)
+                            var bx = Int(m_base) * Int(k_in) + Int(k_off)
                             a0 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
                         if m_base + Int32(1) < m_total:
-                            var bx = Int((m_base + Int32(1)) * k_in + k_off)
+                            var bx = Int(m_base + Int32(1)) * Int(k_in) + Int(k_off)
                             a1 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
                         if m_base + Int32(2) < m_total:
-                            var bx = Int((m_base + Int32(2)) * k_in + k_off)
+                            var bx = Int(m_base + Int32(2)) * Int(k_in) + Int(k_off)
                             a2 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
                         if m_base + Int32(3) < m_total:
-                            var bx = Int((m_base + Int32(3)) * k_in + k_off)
+                            var bx = Int(m_base + Int32(3)) * Int(k_in) + Int(k_off)
                             a3 += (x_ptr.unsafe_load[width=4](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](bx + 4).cast[DType.float32]() * w1).reduce_add()
                         k_off += Int32(WARP_SIZE * 8)
 
@@ -13006,13 +13365,29 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     var t3 = warp_sum(a3)
                     if lane == 0:
                         if m_base < m_total:
-                            out_ptr[unsafe_offset=Int(m_base * n_out + row)] = Scalar[OT](t0)
+                            var om0 = Int(m_base) * Int(n_out) + Int(row)
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=om0] = Scalar[OT](t0 + Float32(res_ptr[unsafe_offset=om0]))
+                            else:
+                                out_ptr[unsafe_offset=om0] = Scalar[OT](t0)
                         if m_base + Int32(1) < m_total:
-                            out_ptr[unsafe_offset=Int((m_base + Int32(1)) * n_out + row)] = Scalar[OT](t1)
+                            var om1 = Int(m_base + Int32(1)) * Int(n_out) + Int(row)
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=om1] = Scalar[OT](t1 + Float32(res_ptr[unsafe_offset=om1]))
+                            else:
+                                out_ptr[unsafe_offset=om1] = Scalar[OT](t1)
                         if m_base + Int32(2) < m_total:
-                            out_ptr[unsafe_offset=Int((m_base + Int32(2)) * n_out + row)] = Scalar[OT](t2)
+                            var om2 = Int(m_base + Int32(2)) * Int(n_out) + Int(row)
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=om2] = Scalar[OT](t2 + Float32(res_ptr[unsafe_offset=om2]))
+                            else:
+                                out_ptr[unsafe_offset=om2] = Scalar[OT](t2)
                         if m_base + Int32(3) < m_total:
-                            out_ptr[unsafe_offset=Int((m_base + Int32(3)) * n_out + row)] = Scalar[OT](t3)
+                            var om3 = Int(m_base + Int32(3)) * Int(n_out) + Int(row)
+                            comptime if HAS_RES:
+                                out_ptr[unsafe_offset=om3] = Scalar[OT](t3 + Float32(res_ptr[unsafe_offset=om3]))
+                            else:
+                                out_ptr[unsafe_offset=om3] = Scalar[OT](t3)
     """
     |> String.trim_trailing()
   end
@@ -13021,8 +13396,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     """
     def _dfm_gpu_copy_cols_2d[
         T: DType,
+        HAS_RES: Bool,
     ](
         src: Pointer[Scalar[T], MutAnyOrigin],
+        res: Pointer[Scalar[T], MutAnyOrigin],
         dst: Pointer[Scalar[T], MutAnyOrigin],
         m_total: Int32,
         cur_n: Int32,
@@ -13034,7 +13411,37 @@ defmodule DarkFlameMaster.Codegen.GPU do
             return
         var row = idx // cur_n
         var col = idx - row * cur_n
-        dst[unsafe_offset=Int(row * n_total + n_offset + col)] = src[unsafe_offset=Int(idx)]
+        var out_off = Int(row) * Int(n_total) + Int(n_offset) + Int(col)
+        comptime if HAS_RES:
+            dst[unsafe_offset=out_off] = Scalar[T](Float32(src[unsafe_offset=Int(idx)]) + Float32(res[unsafe_offset=out_off]))
+        else:
+            dst[unsafe_offset=out_off] = src[unsafe_offset=Int(idx)]
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_add_buffers_helper do
+    """
+    def _dfm_gpu_add_buffers[
+        T: DType,
+    ](
+        a: Pointer[Scalar[T], MutAnyOrigin],
+        b: Pointer[Scalar[T], MutAnyOrigin],
+        dst: Pointer[Scalar[T], MutAnyOrigin],
+        total: Int64,
+    ):
+        var idx = Int64(block_idx.x * block_dim.x + thread_idx.x)
+        var base = idx * Int64(4)
+        if base + Int64(4) <= total:
+            var off = Int(base)
+            var va = a.unsafe_load[width=4](off).cast[DType.float32]()
+            var vb = b.unsafe_load[width=4](off).cast[DType.float32]()
+            dst.unsafe_store[width=4](off, (va + vb).cast[T]())
+        elif base < total:
+            var rem = Int(total - base)
+            var off = Int(base)
+            for j in range(rem):
+                dst[unsafe_offset=off + j] = Scalar[T](Float32(a[unsafe_offset=off + j]) + Float32(b[unsafe_offset=off + j]))
     """
     |> String.trim_trailing()
   end

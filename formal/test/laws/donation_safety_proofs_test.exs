@@ -978,6 +978,401 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
               Lynx.Term.getMapKeys, Lynx.Term.list, hpc]
       """
 
+    law quant_matmul_no_residual_unsafe(p_id, packed_id, scales_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(packed_id) and is_integer(scales_id) and
+          is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:quant_matmul,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: p_id,
+             packed: packed_id,
+             scales: scales_id,
+             biases: nil,
+             residual: nil
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«quant_matmul_no_residual_unsafe:requires/4»] at requires
+      cases packed_id <;> simp at requires
+      cases scales_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨0, fun depth _ => ?_⟩
+      simp [«quant_matmul_no_residual_unsafe:ensures/4»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Erlang.maps.«keys/1», Lynx.Term.getMapKeys, Lynx.Term.list]
+      rfl
+      """
+
+    law quant_matmul_x_alias_unsafe(p_id, packed_id, scales_id, biases_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(packed_id) and is_integer(scales_id) and
+          is_integer(biases_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:quant_matmul,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: p_id,
+             packed: packed_id,
+             scales: scales_id,
+             biases: biases_id,
+             residual: p_id
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«quant_matmul_x_alias_unsafe:requires/5»] at requires
+      cases packed_id <;> simp at requires
+      cases scales_id <;> simp at requires
+      cases biases_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«quant_matmul_x_alias_unsafe:ensures/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1»,
+            Lynx.Except.andAlso,
+            Lynx.Term.getMapKeys, Lynx.Term.list]
+      rfl
+      """
+
+    law quant_matmul_packed_alias_unsafe(p_id, x_id, scales_id, biases_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(x_id) and is_integer(scales_id) and
+          is_integer(biases_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:quant_matmul,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: x_id,
+             packed: p_id,
+             scales: scales_id,
+             biases: biases_id,
+             residual: p_id
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«quant_matmul_packed_alias_unsafe:requires/5»] at requires
+      rename_i p
+      cases x_id <;> simp at requires
+      rename_i x
+      cases scales_id <;> simp at requires
+      cases biases_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      by_cases hxp : x = p
+      · subst hxp
+        simp [«quant_matmul_packed_alias_unsafe:ensures/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Except.andAlso,
+              Lynx.Term.getMapKeys, Lynx.Term.list]
+        rfl
+      · simp [«quant_matmul_packed_alias_unsafe:ensures/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Except.andAlso,
+              Lynx.Term.getMapKeys, Lynx.Term.list, hxp]
+        rfl
+      """
+
+    law quant_matmul_scales_alias_unsafe(p_id, x_id, packed_id, biases_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(x_id) and is_integer(packed_id) and
+          is_integer(biases_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:quant_matmul,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: x_id,
+             packed: packed_id,
+             scales: p_id,
+             biases: biases_id,
+             residual: p_id
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«quant_matmul_scales_alias_unsafe:requires/5»] at requires
+      rename_i p
+      cases x_id <;> simp at requires
+      rename_i x
+      cases packed_id <;> simp at requires
+      rename_i pk
+      cases biases_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      by_cases hxp : x = p
+      · subst hxp
+        simp [«quant_matmul_scales_alias_unsafe:ensures/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Except.andAlso,
+              Lynx.Term.getMapKeys, Lynx.Term.list]
+        rfl
+      · by_cases hpkp : pk = p
+        · subst hpkp
+          simp [«quant_matmul_scales_alias_unsafe:ensures/5»,
+                Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+                Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+                Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                Erlang.maps.«keys/1»,
+                Lynx.Except.andAlso,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hxp]
+          rfl
+        · simp [«quant_matmul_scales_alias_unsafe:ensures/5»,
+                Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+                Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+                Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                Erlang.maps.«keys/1»,
+                Lynx.Except.andAlso,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hxp, hpkp]
+          rfl
+      """
+
+    law quant_matmul_biases_alias_unsafe(p_id, x_id, packed_id, scales_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(x_id) and is_integer(packed_id) and
+          is_integer(scales_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:quant_matmul,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: x_id,
+             packed: packed_id,
+             scales: scales_id,
+             biases: p_id,
+             residual: p_id
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«quant_matmul_biases_alias_unsafe:requires/5»] at requires
+      rename_i p
+      cases x_id <;> simp at requires
+      rename_i x
+      cases packed_id <;> simp at requires
+      rename_i pk
+      cases scales_id <;> simp at requires
+      rename_i sc
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      by_cases hxp : x = p
+      · subst hxp
+        simp [«quant_matmul_biases_alias_unsafe:ensures/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Except.andAlso,
+              Lynx.Term.getMapKeys, Lynx.Term.list]
+        rfl
+      · by_cases hpkp : pk = p
+        · subst hpkp
+          simp [«quant_matmul_biases_alias_unsafe:ensures/5»,
+                Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+                Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+                Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                Erlang.maps.«keys/1»,
+                Lynx.Except.andAlso,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hxp]
+          rfl
+        · by_cases hscp : sc = p
+          · subst hscp
+            simp [«quant_matmul_biases_alias_unsafe:ensures/5»,
+                  Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+                  Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+                  Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                  Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                  Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                  Erlang.maps.«keys/1»,
+                  Lynx.Except.andAlso,
+                  Lynx.Term.getMapKeys, Lynx.Term.list, hxp, hpkp]
+            rfl
+          · simp [«quant_matmul_biases_alias_unsafe:ensures/5»,
+                  Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+                  Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+                  Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                  Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                  Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                  Erlang.maps.«keys/1»,
+                  Lynx.Except.andAlso, Lynx.Except.orElse,
+                  Lynx.Term.getMapKeys, Lynx.Term.list, hxp, hpkp, hscp]
+            rfl
+      """
+
+    law quant_matmul_transitive_x_alias_unsafe(p_id, a_id, packed_id, scales_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(a_id) and is_integer(packed_id) and
+          is_integer(scales_id) and is_integer(out_id) and p_id != a_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:quant_matmul,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: a_id,
+             packed: packed_id,
+             scales: scales_id,
+             biases: nil,
+             residual: p_id
+           }},
+          p_id,
+          out_id,
+          %{a_id => p_id},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«quant_matmul_transitive_x_alias_unsafe:requires/5»] at requires
+      rename_i p
+      cases a_id <;> simp at requires
+      rename_i a
+      cases packed_id <;> simp at requires
+      cases scales_id <;> simp at requires
+      cases out_id <;> simp at requires
+      have hpa : p ≠ a := by intro h; subst h; simp at requires
+      have h_enum := (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).property
+      refine ⟨4, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 3 := ⟨depth - 3, by omega⟩
+      simp [«quant_matmul_transitive_x_alias_unsafe:ensures/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1»,
+            Lynx.Except.andAlso,
+            Lynx.Term.mapPutAll, Lynx.Term.mapPut, Lynx.Term.mapLookup, Lynx.Term.mapEntries]
+      generalize (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).val = es at h_enum ⊢
+      obtain ⟨_, hlu, hsub⟩ := h_enum
+      rcases es with _ | ⟨e1, rest⟩
+      · have ha := hlu (Lynx.Term.integer a)
+        simp [Lynx.Term.mapLookup] at ha
+      · have hmem : e1 ∈ [(Lynx.Term.integer a, Lynx.Term.integer p)] := hsub e1 (by simp)
+        have he1 : e1 = (Lynx.Term.integer a, Lynx.Term.integer p) := by simpa using hmem
+        subst he1
+        cases rest with
+        | nil =>
+          simp [Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hpa]
+          rfl
+        | cons e2 rest2 =>
+          simp [Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hpa]
+          rfl
+      """
+
+    law quant_matmul_non_aliased_residual_safe(
+          p_id,
+          x_id,
+          packed_id,
+          scales_id,
+          biases_id,
+          out_id
+        ),
+        requires:
+          is_integer(p_id) and is_integer(x_id) and is_integer(packed_id) and
+            is_integer(scales_id) and is_integer(biases_id) and is_integer(out_id) and
+            x_id != p_id and packed_id != p_id and scales_id != p_id and biases_id != p_id,
+        ensures:
+          Donation.in_place_safe?(
+            {:quant_matmul,
+             %{
+               id: 0,
+               out_node: out_id,
+               x: x_id,
+               packed: packed_id,
+               scales: scales_id,
+               biases: biases_id,
+               residual: p_id
+             }},
+            p_id,
+            out_id,
+            %{},
+            %{}
+          ) == true,
+        proof: ~LEAN"""
+        cases p_id <;> simp [«quant_matmul_non_aliased_residual_safe:requires/6»] at requires
+        rename_i p
+        cases x_id <;> simp at requires
+        rename_i x
+        cases packed_id <;> simp at requires
+        rename_i pk
+        cases scales_id <;> simp at requires
+        rename_i sc
+        cases biases_id <;> simp at requires
+        rename_i bi
+        cases out_id <;> simp at requires
+        have hxp : x ≠ p := by intro h; subst h; simp at requires
+        have hpkp : pk ≠ p := by intro h; subst h; simp at requires
+        have hscp : sc ≠ p := by intro h; subst h; simp at requires
+        have hbip : bi ≠ p := by intro h; subst h; simp at requires
+        refine ⟨4, fun depth hdepth => ?_⟩
+        simp [«quant_matmul_non_aliased_residual_safe:ensures/6»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Except.andAlso, Lynx.Except.orElse,
+              Lynx.Term.getMapKeys, Lynx.Term.list, hxp, hpkp, hscp, hbip]
+        rfl
+        """
+
     law dot_stage_never_inplace_safe(p_id, out_id),
       requires: is_integer(p_id) and is_integer(out_id),
       ensures:

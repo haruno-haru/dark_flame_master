@@ -244,6 +244,9 @@ defmodule DarkFlameMaster.Graph do
     {stages, temp_buffers} = absorb_dot_rhs_transposes(stages, temp_buffers, outputs)
     {stages, temp_buffers} = fuse_quant_matmul_stages(stages, temp_buffers, outputs)
 
+    {stages, temp_buffers} =
+      fuse_quant_matmul_residuals(stages, nodes, temp_buffers, outputs)
+
     fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
 
     {stages, temp_buffers} =
@@ -2112,6 +2115,9 @@ defmodule DarkFlameMaster.Graph do
     {stages, temp_buffers} = absorb_dot_rhs_transposes(stages, temp_buffers, sub_outputs)
     {stages, temp_buffers} = fuse_quant_matmul_stages(stages, temp_buffers, sub_outputs)
 
+    {stages, temp_buffers} =
+      fuse_quant_matmul_residuals(stages, nodes, temp_buffers, sub_outputs)
+
     fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
 
     {stages, temp_buffers} =
@@ -2643,6 +2649,7 @@ defmodule DarkFlameMaster.Graph do
            packed: packed_id,
            scales: scales_id,
            biases: biases_id,
+           residual: nil,
            x_shape: x_node.shape,
            x_type: x_node.type,
            scale_type: scales_node.type,
@@ -3058,6 +3065,7 @@ defmodule DarkFlameMaster.Graph do
              packed: dq_st.packed,
              scales: dq_st.scales,
              biases: dq_st.biases,
+             residual: nil,
              x_shape: dot_st.lhs_shape,
              x_type: dot_st.lhs_type,
              scale_type: dq_st.type,
@@ -3152,6 +3160,100 @@ defmodule DarkFlameMaster.Graph do
         nil
     end)
   end
+
+  ## Fuse `:quant_matmul` followed by single-consumer same-shape/same-type residual `add`
+
+  defp fuse_quant_matmul_residuals(stages, nodes, temp_buffers, outputs) do
+    output_ids = MapSet.new(outputs, & &1.node_id)
+
+    {rewritten, eliminated} =
+      do_fuse_quant_matmul_residuals(stages, nodes, output_ids, MapSet.new())
+
+    remaining_temps =
+      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(eliminated, tmp.node_id) end)
+
+    {rewritten, remaining_temps}
+  end
+
+  defp do_fuse_quant_matmul_residuals(stages, nodes, output_ids, eliminated) do
+    consumer_counts = count_stage_consumers(stages)
+
+    case find_quant_matmul_residual_pair(stages, nodes, output_ids, consumer_counts) do
+      nil ->
+        {stages, eliminated}
+
+      {qm_idx, elem_idx, res_id} ->
+        {:quant_matmul, qm_st} = Enum.at(stages, qm_idx)
+        {:fused_elem, elem_st} = Enum.at(stages, elem_idx)
+
+        fused_stage =
+          {:quant_matmul, %{qm_st | id: elem_st.id, out_node: elem_st.out_node, residual: res_id}}
+
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == qm_idx -> []
+              idx == elem_idx -> [fused_stage]
+              true -> [stage]
+            end
+          end)
+
+        do_fuse_quant_matmul_residuals(
+          new_stages,
+          nodes,
+          output_ids,
+          MapSet.put(eliminated, qm_st.out_node)
+        )
+    end
+  end
+
+  defp find_quant_matmul_residual_pair(stages, nodes, output_ids, consumer_counts) do
+    indexed = Enum.with_index(stages)
+
+    Enum.find_value(indexed, fn
+      {{:quant_matmul, qm_st}, qm_idx} ->
+        qm_out = qm_st.out_node
+
+        if Map.get(qm_st, :residual) == nil and
+             not SymDim.static_eq?(qm_st.size, 0) and
+             not MapSet.member?(output_ids, qm_out) and
+             Map.get(consumer_counts, qm_out, 0) == 1 do
+          Enum.find_value(indexed, fn
+            {{:fused_elem, elem_st}, elem_idx} when elem_idx > qm_idx ->
+              match_quant_matmul_residual_elem(qm_idx, elem_idx, qm_st, elem_st, nodes)
+
+            _ ->
+              nil
+          end)
+        end
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp match_quant_matmul_residual_elem(qm_idx, elem_idx, qm_st, elem_st, nodes) do
+    qm_out = qm_st.out_node
+
+    with [out_id] <- Map.get(elem_st, :out_nodes, [elem_st.out_node]),
+         [%{id: ^out_id, op: :add, args: [a, b], shape: out_shape, type: out_type}] <-
+           elem_st.nodes,
+         true <- out_shape == qm_st.out_shape and out_type == qm_st.type,
+         res_id when is_integer(res_id) and res_id != qm_out <-
+           other_add_operand(a, b, qm_out),
+         true <- res_id in elem_st.inputs,
+         %{shape: ^out_shape, type: ^out_type} <- Map.get(nodes, res_id) do
+      {qm_idx, elem_idx, res_id}
+    else
+      _ -> nil
+    end
+  end
+
+  defp other_add_operand(a, b, target) when a == target and b != target, do: b
+  defp other_add_operand(a, b, target) when b == target and a != target, do: a
+  defp other_add_operand(_a, _b, _target), do: nil
 
   ## MatMul + Epilogue Fusion
 
@@ -3272,12 +3374,11 @@ defmodule DarkFlameMaster.Graph do
   defp stage_input_ids({:quant_dequantize, st}),
     do: if(st.biases, do: [st.packed, st.scales, st.biases], else: [st.packed, st.scales])
 
-  defp stage_input_ids({:quant_matmul, st}),
-    do:
-      if(st.biases,
-        do: [st.x, st.packed, st.scales, st.biases],
-        else: [st.x, st.packed, st.scales]
-      )
+  defp stage_input_ids({:quant_matmul, st}) do
+    [st.x, st.packed, st.scales] ++
+      if(st.biases, do: [st.biases], else: []) ++
+      if(Map.get(st, :residual), do: [st.residual], else: [])
+  end
 
   defp stage_input_ids({:dot, st}), do: [st.lhs, st.rhs]
 

@@ -261,6 +261,10 @@ defmodule DarkFlameMaster.Donation do
   defp direct_inplace_target?({:indexed_scatter, st}, p_id, root_of),
     do: root_of.(st.target) == p_id
 
+  defp direct_inplace_target?({:quant_matmul, %{residual: res_id}}, p_id, root_of)
+       when res_id != nil,
+       do: root_of.(res_id) == p_id
+
   defp direct_inplace_target?(_stage, _p_id, _root_of), do: false
 
   defp in_place_safe_stage?({:put_slice, st}, p_id, out_id, root_of, nodes) do
@@ -320,6 +324,22 @@ defmodule DarkFlameMaster.Donation do
       root_of.(st.input) == p_id and
       root_of.(st.cos) != p_id and
       root_of.(st.sin) != p_id
+  end
+
+  defp in_place_safe_stage?(
+         {:quant_matmul, %{residual: res_id} = st},
+         p_id,
+         out_id,
+         root_of,
+         _nodes
+       )
+       when res_id != nil do
+    out_id == st.out_node and
+      root_of.(res_id) == p_id and
+      root_of.(st.x) != p_id and
+      root_of.(st.packed) != p_id and
+      root_of.(st.scales) != p_id and
+      (st.biases == nil or root_of.(st.biases) != p_id)
   end
 
   defp in_place_safe_stage?(_stage, _p_id, _out_id, _root_of, _nodes), do: false
@@ -441,12 +461,11 @@ defmodule DarkFlameMaster.Donation do
   defp stage_reads({:quant_dequantize, st}),
     do: if(st.biases, do: [st.packed, st.scales, st.biases], else: [st.packed, st.scales])
 
-  defp stage_reads({:quant_matmul, st}),
-    do:
-      if(st.biases,
-        do: [st.x, st.packed, st.scales, st.biases],
-        else: [st.x, st.packed, st.scales]
-      )
+  defp stage_reads({:quant_matmul, st}) do
+    [st.x, st.packed, st.scales] ++
+      if(st.biases, do: [st.biases], else: []) ++
+      if(Map.get(st, :residual), do: [st.residual], else: [])
+  end
 
   defp stage_reads({:dot, st}), do: [st.lhs, st.rhs]
 

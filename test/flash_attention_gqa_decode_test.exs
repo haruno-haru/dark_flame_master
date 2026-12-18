@@ -774,5 +774,68 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         )
       end
     end
+
+    @tag :gpu
+    test "non-power-of-2 GQA (G=5, H_q=40, H_kv=8, D=128) prefill and Split-K masked decode in bf16" do
+      key = Nx.Random.key(940)
+      {q_bshd, key} = rand_normal(key, 0.0, 0.35, {1, 128, 40, 128}, :bf16)
+      {k_bshd, key} = rand_normal(key, 0.0, 0.35, {1, 128, 8, 128}, :bf16)
+      {v_bshd, key} = rand_normal(key, 0.0, 0.35, {1, 128, 8, 128}, :bf16)
+
+      g_bshd =
+        DarkFlameMaster.to_graph(&gqa_4d_bshd_repeat_causal/3, [q_bshd, k_bshd, v_bshd],
+          device: :gpu
+        )
+
+      assert [{:flash_attention, %{heads: 40, kv_heads: 8, layout: :bshd}}] = g_bshd.stages
+
+      out_bshd =
+        Nx.Defn.jit_apply(&gqa_4d_bshd_repeat_causal/3, [q_bshd, k_bshd, v_bshd],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert_close(
+        out_bshd,
+        ref_eval(&gqa_4d_bshd_repeat_causal/3, [q_bshd, k_bshd, v_bshd]),
+        0.03
+      )
+
+      q_bhsd = Nx.transpose(q_bshd, axes: [0, 2, 1, 3])
+      k_bhsd = Nx.transpose(k_bshd, axes: [0, 2, 1, 3])
+      v_bhsd = Nx.transpose(v_bshd, axes: [0, 2, 1, 3])
+
+      out_bhsd =
+        Nx.Defn.jit_apply(&gqa_4d_repeat_causal/3, [q_bhsd, k_bhsd, v_bhsd],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert_close(out_bhsd, ref_eval(&gqa_4d_repeat_causal/3, [q_bhsd, k_bhsd, v_bhsd]), 0.03)
+
+      {q_dec, key} = rand_normal(key, 0.0, 0.35, {1, 40, 1, 128}, :bf16)
+      {k_dec, key} = rand_normal(key, 0.0, 0.35, {1, 8, 512, 128}, :bf16)
+      {v_dec, _key} = rand_normal(key, 0.0, 0.35, {1, 8, 512, 128}, :bf16)
+      valid_mask = Nx.less(Nx.iota({512}), 273) |> Nx.reshape({1, 1, 1, 1, 512})
+
+      g_dec =
+        DarkFlameMaster.to_graph(&gqa_decode_masked/4, [q_dec, k_dec, v_dec, valid_mask],
+          device: :gpu
+        )
+
+      assert [{:flash_attention, %{heads: 40, kv_heads: 8, mask_kind: :kv_mask}}] = g_dec.stages
+
+      out_dec =
+        Nx.Defn.jit_apply(&gqa_decode_masked/4, [q_dec, k_dec, v_dec, valid_mask],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert_close(
+        out_dec,
+        ref_eval(&gqa_decode_masked/4, [q_dec, k_dec, v_dec, valid_mask]),
+        0.02
+      )
+    end
   end
 end

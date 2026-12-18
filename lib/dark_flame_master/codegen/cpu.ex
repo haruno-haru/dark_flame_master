@@ -5554,11 +5554,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
         BITS: Int,
         GROUP_SIZE: Int,
         HAS_BIAS: Bool,
+        HAS_RES: Bool,
     ](
         x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
         packed_ptr: Pointer[UInt32, MutAnyOrigin],
         s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
         b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        res_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         m_total: Int,
         n_out: Int,
@@ -5568,7 +5570,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
             return
         if k_in <= 0:
             for idx in range(m_total * n_out):
-                out_ptr[unsafe_offset=idx] = Scalar[OT](0)
+                comptime if HAS_RES:
+                    out_ptr[unsafe_offset=idx] = res_ptr[unsafe_offset=idx]
+                else:
+                    out_ptr[unsafe_offset=idx] = Scalar[OT](0)
             return
         comptime HALF = Float32(1 << (BITS - 1))
         comptime MASK0F = SIMD[DType.uint8, 8](0x0F)
@@ -5651,10 +5656,16 @@ defmodule DarkFlameMaster.Codegen.CPU do
                                 acc2 += sc2 * (q2 - hx)
                                 acc3 += sc3 * (q3 - hx)
                         var ob = m * n_out + n
-                        out_ptr[unsafe_offset=ob + 0] = Scalar[OT](acc0)
-                        out_ptr[unsafe_offset=ob + 1] = Scalar[OT](acc1)
-                        out_ptr[unsafe_offset=ob + 2] = Scalar[OT](acc2)
-                        out_ptr[unsafe_offset=ob + 3] = Scalar[OT](acc3)
+                        comptime if HAS_RES:
+                            out_ptr[unsafe_offset=ob + 0] = Scalar[OT](acc0 + Float32(res_ptr[unsafe_offset=ob + 0]))
+                            out_ptr[unsafe_offset=ob + 1] = Scalar[OT](acc1 + Float32(res_ptr[unsafe_offset=ob + 1]))
+                            out_ptr[unsafe_offset=ob + 2] = Scalar[OT](acc2 + Float32(res_ptr[unsafe_offset=ob + 2]))
+                            out_ptr[unsafe_offset=ob + 3] = Scalar[OT](acc3 + Float32(res_ptr[unsafe_offset=ob + 3]))
+                        else:
+                            out_ptr[unsafe_offset=ob + 0] = Scalar[OT](acc0)
+                            out_ptr[unsafe_offset=ob + 1] = Scalar[OT](acc1)
+                            out_ptr[unsafe_offset=ob + 2] = Scalar[OT](acc2)
+                            out_ptr[unsafe_offset=ob + 3] = Scalar[OT](acc3)
                 else:
                     var wb0 = n * k_in
                     var wb1 = (n + 1) * k_in
@@ -5699,10 +5710,16 @@ defmodule DarkFlameMaster.Codegen.CPU do
                                 acc2 += sc2 * (d2v.reduce_add() - hx)
                                 acc3 += sc3 * (d3v.reduce_add() - hx)
                         var ob = m * n_out + n
-                        out_ptr[unsafe_offset=ob + 0] = Scalar[OT](acc0)
-                        out_ptr[unsafe_offset=ob + 1] = Scalar[OT](acc1)
-                        out_ptr[unsafe_offset=ob + 2] = Scalar[OT](acc2)
-                        out_ptr[unsafe_offset=ob + 3] = Scalar[OT](acc3)
+                        comptime if HAS_RES:
+                            out_ptr[unsafe_offset=ob + 0] = Scalar[OT](acc0 + Float32(res_ptr[unsafe_offset=ob + 0]))
+                            out_ptr[unsafe_offset=ob + 1] = Scalar[OT](acc1 + Float32(res_ptr[unsafe_offset=ob + 1]))
+                            out_ptr[unsafe_offset=ob + 2] = Scalar[OT](acc2 + Float32(res_ptr[unsafe_offset=ob + 2]))
+                            out_ptr[unsafe_offset=ob + 3] = Scalar[OT](acc3 + Float32(res_ptr[unsafe_offset=ob + 3]))
+                        else:
+                            out_ptr[unsafe_offset=ob + 0] = Scalar[OT](acc0)
+                            out_ptr[unsafe_offset=ob + 1] = Scalar[OT](acc1)
+                            out_ptr[unsafe_offset=ob + 2] = Scalar[OT](acc2)
+                            out_ptr[unsafe_offset=ob + 3] = Scalar[OT](acc3)
                 n += 4
 
             while n < ne:
@@ -5739,7 +5756,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
                                 acc += sc * dot_q + bi * x_sum
                             else:
                                 acc += sc * (dot_q - HALF * x_sum)
-                        out_ptr[unsafe_offset=m * n_out + n] = Scalar[OT](acc)
+                        var ob = m * n_out + n
+                        comptime if HAS_RES:
+                            out_ptr[unsafe_offset=ob] = Scalar[OT](acc + Float32(res_ptr[unsafe_offset=ob]))
+                        else:
+                            out_ptr[unsafe_offset=ob] = Scalar[OT](acc)
                 else:
                     var w_b_base = n * k_in
                     for m in range(m_total):
@@ -5764,7 +5785,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
                                 acc += sc * dot_q + bi * x_sum
                             else:
                                 acc += sc * (dot_q - HALF * x_sum)
-                        out_ptr[unsafe_offset=m * n_out + n] = Scalar[OT](acc)
+                        var ob = m * n_out + n
+                        comptime if HAS_RES:
+                            out_ptr[unsafe_offset=ob] = Scalar[OT](acc + Float32(res_ptr[unsafe_offset=ob]))
+                        else:
+                            out_ptr[unsafe_offset=ob] = Scalar[OT](acc)
                 n += 1
 
         # Prefill / batched fast path (M >= 4, N >= 4): L1 group dequantize + 4x4 FMA + work-stealing
@@ -5963,7 +5988,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
                             for m in range(m_cur):
                                 var ob = (m_base + m) * n_out + n
-                                out_ptr.unsafe_store[width=4](ob, acc.unsafe_load[width=4](m * 4).cast[OT]())
+                                comptime if HAS_RES:
+                                    out_ptr.unsafe_store[width=4](ob, (acc.unsafe_load[width=4](m * 4) + res_ptr.unsafe_load[width=4](ob).cast[DType.float32]()).cast[OT]())
+                                else:
+                                    out_ptr.unsafe_store[width=4](ob, acc.unsafe_load[width=4](m * 4).cast[OT]())
                     acc_raw.unsafe_free()
                     wtmp_raw.unsafe_free()
 
@@ -6030,13 +6058,16 @@ defmodule DarkFlameMaster.Codegen.CPU do
     ot = Types.mojo_dtype(st.type)
     has_bias = if st.mode == :affine, do: "True", else: "False"
     b_buf = if st.biases, do: "b_#{st.biases}", else: "b_#{st.scales}"
+    res_id = Map.get(st, :residual)
+    has_res = if res_id, do: "True", else: "False"
+    res_buf = if res_id, do: "b_#{res_id}", else: "b_#{st.out_node}"
     m_e = SymDim.to_mojo_int(st.m)
     n_e = SymDim.to_mojo_int(st.n)
     k_e = SymDim.to_mojo_int(st.k)
 
     """
         # stage #{st.id}: quant_matmul W#{st.bits} g#{st.group_size} #{st.mode}
-        _dfm_cpu_quant_matmul[#{xt}, #{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, #{b_buf}, b_#{st.out_node}, #{m_e}, #{n_e}, #{k_e})
+        _dfm_cpu_quant_matmul[#{xt}, #{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}, #{has_res}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, #{b_buf}, #{res_buf}, b_#{st.out_node}, #{m_e}, #{n_e}, #{k_e})
     """
     |> String.trim_trailing()
   end

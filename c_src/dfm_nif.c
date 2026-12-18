@@ -27,7 +27,7 @@
 #endif
 
 #define DFM_DLOPEN_FLAGS (RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE)
-#define DFM_STACK_IO_CAP 16
+#define DFM_STACK_IO_CAP 64
 #define DFM_STACK_DIMS_CAP 16
 #define DFM_STACK_THREADS_CAP 16
 #define DFM_DISCRETE_MIN_ALIGN 256
@@ -3464,7 +3464,7 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         return dims_rc < 0 ? make_error_binary(env, "out of memory") : enif_make_badarg(env);
     }
 
-    /* Stack fast-path arrays (zero mallocs for typical <= 16-input/output calls). */
+    /* Stack fast-path arrays (zero mallocs for typical <= 64-input/output calls). */
     DfmGpuBuf *in_bufs_s[DFM_STACK_IO_CAP];
     DfmGpuBacking *pinned_s[DFM_STACK_IO_CAP];
     ErlNifBinary in_bins_s[DFM_STACK_IO_CAP];
