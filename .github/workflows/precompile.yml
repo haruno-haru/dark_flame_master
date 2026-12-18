@@ -40,21 +40,22 @@ jobs:
           mix deps.get
 
       - name: Precompile NIF (nif-2.16 / glibc 2.31 baseline)
+        shell: bash
         run: |
           export ELIXIR_MAKE_CACHE_DIR="$(pwd)/cache"
           mkdir -p "${ELIXIR_MAKE_CACHE_DIR}"
           mix elixir_make.precompile
           ls -la "${ELIXIR_MAKE_CACHE_DIR}"
           TMPD="$(mktemp -d)"
-          TARBALLS=("${ELIXIR_MAKE_CACHE_DIR}"/*.tar.gz)
-          if [ "${#TARBALLS[@]}" -ne 1 ] || [ ! -f "${TARBALLS[0]}" ]; then
+          set -- "${ELIXIR_MAKE_CACHE_DIR}"/*.tar.gz
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
             echo "Expected exactly one precompiled NIF tarball in ${ELIXIR_MAKE_CACHE_DIR}" >&2
             exit 1
           fi
-          tar -xzf "${TARBALLS[0]}" -C "${TMPD}"
+          tar -xzf "$1" -C "${TMPD}"
           SO="$(find "${TMPD}" -name 'dfm_nif.so' | head -n 1)"
           if [ -z "${SO}" ] || [ ! -f "${SO}" ]; then
-            echo "dfm_nif.so not found in ${TARBALLS[0]}" >&2
+            echo "dfm_nif.so not found in $1" >&2
             exit 1
           fi
           VER_INFO="$(readelf -W --version-info "${SO}")"
