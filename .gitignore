@@ -13,6 +13,11 @@
 # Temporary files, for example, from tests.
 /tmp/
 
+# Formal verification sub-project build artifacts.
+/formal/_build/
+/formal/deps/
+/formal/tmp/
+
 # If the VM crashes, it generates a dump, let's ignore it too.
 erl_crash.dump
 

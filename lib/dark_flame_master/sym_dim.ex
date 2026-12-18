@@ -809,7 +809,7 @@ defmodule DarkFlameMaster.SymDim do
 
   defp pow_int(_base, 0), do: 1
   defp pow_int(base, 1), do: base
-  defp pow_int(base, exp), do: base * pow_int(base, exp - 1)
+  defp pow_int(base, exp) when is_integer(exp) and exp > 1, do: base * pow_int(base, exp - 1)
 
   defp format_term_mojo({c, []}) do
     if c < 0, do: {:neg, Integer.to_string(-c)}, else: {:pos, Integer.to_string(c)}

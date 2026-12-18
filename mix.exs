@@ -38,7 +38,8 @@ defmodule DarkFlameMaster.MixProject do
         }
       ],
       package: package(),
-      deps: deps()
+      deps: deps(),
+      aliases: [formal: ["cmd --cd formal mix test"]]
     ]
   end
 

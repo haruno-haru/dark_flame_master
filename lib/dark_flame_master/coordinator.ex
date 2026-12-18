@@ -179,46 +179,58 @@ defmodule DarkFlameMaster.Coordinator do
       write_concurrency: true
     ])
 
-    {:ok,
-     %{
-       in_flight: %{},
-       worker_refs: %{},
-       serial_active: %{},
-       serial_refs: %{},
-       oom_workers: %{},
-       oom_refs: %{},
-       oom_cooldown: %{}
-     }}
+    {:ok, initial_state(@runtime_table, @cache_table, nil)}
+  end
+
+  def init({:isolated, opts}) when is_map(opts) do
+    runtime_table = :ets.new(:dfm_runtime_isolated, [:protected, :set])
+    cache_table = :ets.new(:dfm_cache_isolated, [:public, :set])
+    {:ok, initial_state(runtime_table, cache_table, opts)}
+  end
+
+  defp initial_state(runtime_table, cache_table, oom_ops) do
+    %{
+      runtime_table: runtime_table,
+      cache_table: cache_table,
+      oom_ops: oom_ops,
+      in_flight: %{},
+      worker_refs: %{},
+      serial_active: %{},
+      serial_refs: %{},
+      oom_workers: %{},
+      oom_refs: %{},
+      oom_cooldown: %{}
+    }
   end
 
   @impl true
   def code_change(_old_vsn, state, _extra) do
-    :ets.delete_all_objects(@cache_table)
+    :ets.delete_all_objects(state.cache_table)
     {:ok, state}
   end
 
   @impl true
   def handle_call({:runtime_put, key, value}, _from, state) do
-    :ets.insert(@runtime_table, {key, value})
+    :ets.insert(state.runtime_table, {key, value})
     {:reply, :ok, state}
   end
 
   def handle_call({:fetch_or_store, table, key, fun}, from, state) do
-    case lookup_ets(table, key) do
+    target = resolve_table(table, state)
+
+    case lookup_ets(target, key) do
       {:ok, value} ->
         {:reply, value, state}
 
       :miss ->
-        enqueue_worker({table, key}, fun, {:store_done, table, key}, from, state)
+        enqueue_worker({target, key}, fun, {:store_done, target, key}, from, state)
     end
   end
 
   def handle_call({:force_refresh, table, key, fun}, from, state) do
-    if :ets.whereis(table) != :undefined do
-      :ets.delete(table, key)
-    end
-
-    enqueue_worker({table, key}, fun, {:store_done, table, key}, from, state)
+    target = resolve_table(table, state)
+    delete_ets(target, key)
+    enqueue_worker({target, key}, fun, {:store_done, target, key}, from, state)
   end
 
   def handle_call({:single_flight, key, fun}, from, state) do
@@ -249,10 +261,8 @@ defmodule DarkFlameMaster.Coordinator do
          %{state | oom_workers: Map.put(state.oom_workers, gpu_ctx, {ref, [from | waiters]})}}
 
       nil ->
-        now = System.monotonic_time(:millisecond)
-
-        cooldown_ms =
-          Application.get_env(:dark_flame_master, :oom_cooldown_ms, @default_oom_cooldown_ms)
+        now = oom_now_ms(state)
+        cooldown_ms = oom_cooldown_ms(state)
 
         in_cooldown? =
           case Map.get(state.oom_cooldown, gpu_ctx) do
@@ -267,10 +277,11 @@ defmodule DarkFlameMaster.Coordinator do
         if in_cooldown? do
           {:reply, :cooldown, state}
         else
+          oom_ops = state.oom_ops
+
           {_pid, ref} =
             spawn_monitor(fn ->
-              reclaimed? = run_disposable_collector(gpu_ctx, needed_bytes)
-              after_seq = NIF.gpu_counters(gpu_ctx).alloc_seq
+              {reclaimed?, after_seq} = oom_collect(oom_ops, gpu_ctx, needed_bytes)
               exit({:oom_reclaim_done, reclaimed?, after_seq})
             end)
 
@@ -301,10 +312,10 @@ defmodule DarkFlameMaster.Coordinator do
               Map.delete(state.oom_cooldown, gpu_ctx)
 
             {:oom_reclaim_done, false, seq} ->
-              Map.put(state.oom_cooldown, gpu_ctx, {System.monotonic_time(:millisecond), seq})
+              Map.put(state.oom_cooldown, gpu_ctx, {oom_now_ms(state), seq})
 
             _ ->
-              Map.put(state.oom_cooldown, gpu_ctx, {System.monotonic_time(:millisecond), nil})
+              Map.put(state.oom_cooldown, gpu_ctx, {oom_now_ms(state), nil})
           end
 
         {:noreply,
@@ -466,6 +477,36 @@ defmodule DarkFlameMaster.Coordinator do
     end
   end
 
+  defp resolve_table(:runtime, state), do: state.runtime_table
+  defp resolve_table(:cache, state), do: state.cache_table
+  defp resolve_table(table, _state), do: table
+
+  defp oom_now_ms(%{oom_ops: %{clock: clock}}) when is_function(clock, 0), do: clock.()
+  defp oom_now_ms(_state), do: System.monotonic_time(:millisecond)
+
+  defp oom_cooldown_ms(%{oom_ops: %{cooldown_ms: ms}}) when is_integer(ms), do: ms
+
+  defp oom_cooldown_ms(_state) do
+    Application.get_env(:dark_flame_master, :oom_cooldown_ms, @default_oom_cooldown_ms)
+  end
+
+  defp oom_collect(%{collect: collect}, gpu_ctx, needed_bytes) when is_function(collect, 2) do
+    collect.(gpu_ctx, needed_bytes)
+  end
+
+  defp oom_collect(_oom_ops, gpu_ctx, needed_bytes) do
+    reclaimed? = run_disposable_collector(gpu_ctx, needed_bytes)
+    after_seq = NIF.gpu_counters(gpu_ctx).alloc_seq
+    {reclaimed?, after_seq}
+  end
+
+  defp lookup_ets(table, key) when is_reference(table) do
+    case :ets.lookup(table, key) do
+      [{^key, val}] -> {:ok, val}
+      [] -> :miss
+    end
+  end
+
   defp lookup_ets(table, key) do
     if :ets.whereis(table) != :undefined do
       case :ets.lookup(table, key) do
@@ -475,6 +516,19 @@ defmodule DarkFlameMaster.Coordinator do
     else
       :miss
     end
+  end
+
+  defp delete_ets(table, key) when is_reference(table) do
+    :ets.delete(table, key)
+    :ok
+  end
+
+  defp delete_ets(table, key) do
+    if :ets.whereis(table) != :undefined do
+      :ets.delete(table, key)
+    end
+
+    :ok
   end
 
   ## Disposable Cross-Process Collector

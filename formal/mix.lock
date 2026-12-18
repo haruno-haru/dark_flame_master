@@ -1,0 +1,10 @@
+%{
+  "cc_precompiler": {:hex, :cc_precompiler, "0.1.11", "8c844d0b9fb98a3edea067f94f616b3f6b29b959b6b3bf25fee94ffe34364768", [:mix], [{:elixir_make, "~> 0.7", [hex: :elixir_make, repo: "hexpm", optional: false]}], "hexpm", "3427232caf0835f94680e5bcf082408a70b48ad68a5f5c0b02a3bea9f3a075b9"},
+  "complex": {:hex, :complex, "1.2.0", "2575a8cd68bda92882b450f80451c99a67d9ced43c22a58c24fa17ade7cec1b5", [:mix], [], "hexpm", "d370be038702949de8674f0f0bd2403eafda2e03a3db7f730c09b2af79b84cd0"},
+  "elixir_make": {:hex, :elixir_make, "0.10.1", "f5a44ab6b48421de1c4fd33c147e22cd2f82fd86e8a9a4d24809d466cad63c5e", [:mix], [], "hexpm", "ce1eaa234bc87f0279718e793fd6f8ad35b4e8ee8d412329e3879eee8d40adba"},
+  "lynx": {:hex, :lynx, "0.4.0", "a35c2c66acecee5a37cbf55a6af30d1c665f3e4964601d30d1f78c8067dacdf6", [:mix], [], "hexpm", "5c0982a2bfd4d98e4fb21c1b0d776b4d5719368fd13cafe45649205c27301b00"},
+  "nx": {:hex, :nx, "1.1.0", "394e03430d16d86c2a1b4db93efbad67d587bceb180061841672dde5e3a9dc9d", [:mix], [{:complex, "~> 1.0", [hex: :complex, repo: "hexpm", optional: false]}, {:telemetry, "~> 0.4.0 or ~> 1.0", [hex: :telemetry, repo: "hexpm", optional: false]}], "hexpm", "776b15ec85128d8a2cb986503fccd59ce295003d02261f13ffd5b065a00753be"},
+  "silico_cpu": {:hex, :silico_cpu, "0.1.3", "0ff5109e04f09146b09c07b03dc36c602895f61777295fc6b84d130f6e2f2988", [:gleam, :mix, :rebar3], [{:jason, "~> 1.4", [hex: :jason, repo: "hexpm", optional: true]}], "hexpm", "a176a00c142ae2ded891611a7dfa0cad9048b2613f2c62915d11d6e2e72ac98e"},
+  "silico_gpu": {:hex, :silico_gpu, "0.1.1", "bc7aef0c1cd1950ae246fa47268c6323e4af23615109bfb3a2ec66bfaea0781b", [:gleam, :mix, :rebar3], [{:jason, "~> 1.4", [hex: :jason, repo: "hexpm", optional: true]}], "hexpm", "f382a575eca29d52b61fcd6e8230db3c1417bc7f5e9f7376e33d25948124b566"},
+  "telemetry": {:hex, :telemetry, "1.4.3", "d0333fa869361e6833d6ff8e806ff4d8553fe1332fcce0af86c7381951a1dc2f", [:rebar3], [], "hexpm", "17a63581cf2e832a238287f5fe6811e8ca1f333249f1376ad653164a3c4770d4"},
+}
