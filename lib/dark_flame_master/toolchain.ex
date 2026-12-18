@@ -1074,47 +1074,78 @@ defmodule DarkFlameMaster.Toolchain do
 
   defp path_present?(path), do: match?({:ok, _}, File.lstat(path))
 
+  defp runtime_lib_exts do
+    case :os.type() do
+      # Mojo 1.3+ on macOS ships libAsyncRTRuntimeGlobals.so (Mach-O with .so suffix)
+      # alongside .dylib runtime libraries.
+      {:unix, :darwin} -> [".dylib", ".so"]
+      _ -> [".so"]
+    end
+  end
+
+  defp runtime_lib_paths_for_stem(dir, base) do
+    for ext <- runtime_lib_exts(),
+        path = Path.join(dir, "#{base}#{ext}"),
+        path_present?(path),
+        do: path
+  end
+
+  defp find_runtime_lib_path(dir, base) do
+    Enum.find_value(runtime_lib_exts(), fn ext ->
+      path = Path.join(dir, "#{base}#{ext}")
+      if path_present?(path), do: path, else: nil
+    end)
+  end
+
   @spec runtime_libs_present?(String.t()) :: boolean()
   def runtime_libs_present?(dir) when is_binary(dir) do
-    ext = shared_lib_ext()
-
     Enum.all?(@runtime_lib_load_order, fn base ->
-      path = Path.join(dir, "#{base}#{ext}")
+      present = runtime_lib_paths_for_stem(dir, base)
 
       if base in @core_runtime_lib_stems do
-        valid_shared_lib_binary?(path)
+        present != [] and Enum.all?(present, &valid_shared_lib_binary?/1)
       else
-        not path_present?(path) or valid_shared_lib_binary?(path)
+        Enum.all?(present, &valid_shared_lib_binary?/1)
       end
     end)
   end
 
   defp runtime_libs_present?(dir, mojo_path) when is_binary(dir) and is_binary(mojo_path) do
-    ext = shared_lib_ext()
-    expected = expected_runtime_lib_stems(mojo_path)
+    expected = expected_runtime_lib_filenames(mojo_path)
 
-    Enum.all?(@runtime_lib_load_order, fn base ->
-      path = Path.join(dir, "#{base}#{ext}")
+    expected_ok? =
+      Enum.all?(expected, fn
+        {:exact, filename} ->
+          valid_shared_lib_binary?(Path.join(dir, filename))
 
-      if base in expected do
-        valid_shared_lib_binary?(path)
-      else
-        not path_present?(path) or valid_shared_lib_binary?(path)
-      end
-    end)
+        {:stem, base} ->
+          present = runtime_lib_paths_for_stem(dir, base)
+          present != [] and Enum.all?(present, &valid_shared_lib_binary?/1)
+      end)
+
+    expected_ok? and
+      Enum.all?(@runtime_lib_load_order, fn base ->
+        dir
+        |> runtime_lib_paths_for_stem(base)
+        |> Enum.all?(&valid_shared_lib_binary?/1)
+      end)
   end
 
-  defp expected_runtime_lib_stems(mojo_path) do
+  defp expected_runtime_lib_filenames(mojo_path) do
     case locate_runtime_lib_dir(mojo_path) do
       {:ok, rt_dir} ->
-        ext = shared_lib_ext()
+        Enum.flat_map(@runtime_lib_load_order, fn base ->
+          case find_runtime_lib_path(rt_dir, base) do
+            path when is_binary(path) ->
+              [{:exact, Path.basename(path)}]
 
-        Enum.filter(@runtime_lib_load_order, fn base ->
-          base in @core_runtime_lib_stems or path_present?(Path.join(rt_dir, "#{base}#{ext}"))
+            nil ->
+              if base in @core_runtime_lib_stems, do: [{:stem, base}], else: []
+          end
         end)
 
       :error ->
-        @core_runtime_lib_stems
+        Enum.map(@core_runtime_lib_stems, &{:stem, &1})
     end
   end
 
@@ -1984,32 +2015,28 @@ defmodule DarkFlameMaster.Toolchain do
 
     entries =
       Enum.flat_map(@runtime_lib_load_order, fn base ->
-        path = Path.join(dir, "#{base}#{ext}")
         required? = base in @core_runtime_lib_stems
 
-        cond do
-          required? ->
-            [{base, path, valid_shared_lib_binary?(path)}]
+        case runtime_lib_paths_for_stem(dir, base) do
+          [] ->
+            if required?, do: [{base, Path.join(dir, "#{base}#{ext}"), false}], else: []
 
-          path_present?(path) ->
-            [{base, path, valid_shared_lib_binary?(path)}]
-
-          true ->
-            []
+          paths ->
+            Enum.map(paths, fn path -> {base, path, valid_shared_lib_binary?(path)} end)
         end
       end)
 
-    missing = for {base, _path, valid?} <- entries, not valid?, do: "#{base}#{ext}"
+    missing = for {_base, path, valid?} <- entries, not valid?, do: Path.basename(path)
 
     if missing != [] do
       {:error,
        "incomplete or invalid Mojo runtime libraries in #{dir}: missing #{Enum.join(missing, ", ")}"}
     else
       stat_results =
-        Enum.map(entries, fn {base, path, true} ->
+        Enum.map(entries, fn {_base, path, true} ->
           case File.stat(path, time: :posix) do
             {:ok, %File.Stat{size: size, mtime: mtime, inode: inode}} ->
-              {:ok, {base, size, mtime, inode}}
+              {:ok, {Path.basename(path), size, mtime, inode}}
 
             {:error, reason} ->
               {:error, "failed to stat Mojo runtime library #{path}: #{inspect(reason)}"}
@@ -2026,14 +2053,14 @@ defmodule DarkFlameMaster.Toolchain do
           result =
             Coordinator.fetch_or_store({__MODULE__, :rt_dir_sha256, dir, stat_sig}, fn ->
               read_res =
-                Enum.reduce_while(entries, {:ok, :crypto.hash_init(:sha256)}, fn {base, path,
+                Enum.reduce_while(entries, {:ok, :crypto.hash_init(:sha256)}, fn {_base, path,
                                                                                   true},
                                                                                  {:ok, acc} ->
                   case File.read(path) do
                     {:ok, bin} ->
                       next =
                         acc
-                        |> :crypto.hash_update(base)
+                        |> :crypto.hash_update(Path.basename(path))
                         |> :crypto.hash_update(<<0>>)
                         |> :crypto.hash_update(bin)
 
@@ -2068,7 +2095,7 @@ defmodule DarkFlameMaster.Toolchain do
 
     present_any? =
       Enum.any?(@runtime_lib_load_order, fn base ->
-        path_present?(Path.join(dir, "#{base}#{ext}"))
+        runtime_lib_paths_for_stem(dir, base) != []
       end)
 
     if not present_any? do
@@ -2080,11 +2107,15 @@ defmodule DarkFlameMaster.Toolchain do
 
         {:error, _} ->
           missing =
-            for base <- @runtime_lib_load_order,
-                path = Path.join(dir, "#{base}#{ext}"),
-                (base in @core_runtime_lib_stems or path_present?(path)) and
-                  not valid_shared_lib_binary?(path),
-                do: "#{base}#{ext}"
+            Enum.flat_map(@runtime_lib_load_order, fn base ->
+              case runtime_lib_paths_for_stem(dir, base) do
+                [] ->
+                  if base in @core_runtime_lib_stems, do: ["#{base}#{ext}"], else: []
+
+                paths ->
+                  for path <- paths, not valid_shared_lib_binary?(path), do: Path.basename(path)
+              end
+            end)
 
           {:incomplete, missing}
       end
@@ -2487,27 +2518,27 @@ defmodule DarkFlameMaster.Toolchain do
           ext = shared_lib_ext()
 
           for base <- @runtime_lib_load_order do
-            expected = Path.join(rt_dir, "#{base}#{ext}")
             required? = base in @core_runtime_lib_stems
-            exists? = path_present?(expected)
+            found = find_runtime_lib_path(rt_dir, base)
 
             cond do
-              exists? ->
-                real_src = resolve_symlink(expected)
+              is_binary(found) ->
+                real_src = resolve_symlink(found)
+                staged_name = Path.basename(found)
 
                 if is_binary(real_src) and valid_shared_lib_binary?(real_src) do
-                  dst = Path.join(target_dir, "#{base}#{ext}")
+                  dst = Path.join(target_dir, staged_name)
                   copy_runtime_lib_immutable!(real_src, dst, target_dir)
 
                   real_base = Path.basename(real_src)
 
-                  if ext == ".so" and real_base != "#{base}#{ext}" do
+                  if ext == ".so" and real_base != staged_name do
                     alias_dst = Path.join(target_dir, real_base)
                     link_existing_immutable(dst, alias_dst)
                   end
                 else
                   raise RuntimeError,
-                        "invalid Mojo runtime library #{base}#{ext} under #{rt_dir}"
+                        "invalid Mojo runtime library #{staged_name} under #{rt_dir}"
                 end
 
               required? ->
@@ -2699,7 +2730,9 @@ defmodule DarkFlameMaster.Toolchain do
     case Enum.find(candidates, fn dir ->
            File.dir?(dir) and
              Enum.any?(@runtime_lib_load_order, fn base ->
-               Path.wildcard(Path.join(dir, "#{base}#{shared_lib_ext()}*")) != []
+               Enum.any?(runtime_lib_exts(), fn ext ->
+                 Path.wildcard(Path.join(dir, "#{base}#{ext}*")) != []
+               end)
              end)
          end) do
       nil -> :error

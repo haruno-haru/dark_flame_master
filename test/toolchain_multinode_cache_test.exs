@@ -667,6 +667,28 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
     assert msg =~ "refusing to mix two different Mojo runtimes in one BEAM process"
   end
 
+  test "runtime_libs_present? accepts mixed .dylib/.so runtime sets on macOS and rejects corrupt files" do
+    mixed_dir = fresh_dir("dfm_mixed_rt_ext")
+    ext = Toolchain.shared_lib_ext()
+
+    for {base, lib_ext} <- [
+          {"libLLVMSupport", ext},
+          {"libMSupportGlobals", ext},
+          {"libAsyncRTRuntimeGlobals", ".so"},
+          {"libKGENCompilerRTShared", ext},
+          {"libMDriverCompilation", ext},
+          {"libMDriver", ext},
+          {"libAsyncRTMojoBindings", ext}
+        ] do
+      File.write!(Path.join(mixed_dir, "#{base}#{lib_ext}"), fake_shared_lib_bytes("mix-#{base}"))
+    end
+
+    assert Toolchain.runtime_libs_present?(mixed_dir)
+
+    File.write!(Path.join(mixed_dir, "libAsyncRTRuntimeGlobals.so"), "not-a-binary")
+    refute Toolchain.runtime_libs_present?(mixed_dir)
+  end
+
   test "partial runtime preload failure taints native lock against loading a different runtime" do
     # Obtain a real staged runtime dir so lib #0 loads cleanly while lib #1 fails dlopen
     cache = fresh_dir("dfm_partial_taint_src")
@@ -1074,18 +1096,11 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
         cache_dir: seed_dir
       )
 
-    ext = Toolchain.shared_lib_ext()
-
-    for base <- [
-          "libMSupportGlobals",
-          "libAsyncRTRuntimeGlobals",
-          "libKGENCompilerRTShared",
-          "libAsyncRTMojoBindings"
-        ] do
-      File.cp!(
-        Path.join(seed_build.runtime_dir, "#{base}#{ext}"),
-        Path.join(tmp_dir, "#{base}#{ext}")
-      )
+    for stem <- Toolchain.runtime_lib_stems(),
+        ext <- [".dylib", ".so"],
+        src = Path.join(seed_build.runtime_dir, "#{stem}#{ext}"),
+        File.regular?(src) do
+      File.cp!(src, Path.join(tmp_dir, "#{stem}#{ext}"))
     end
 
     # Synthetic mojo wrapper with no sibling runtime lib/ so compute_env_key_with_sha falls back to "nort"

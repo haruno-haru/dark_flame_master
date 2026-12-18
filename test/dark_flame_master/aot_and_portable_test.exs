@@ -90,13 +90,14 @@ defmodule DarkFlameMaster.AotAndPortableTest do
 
         rt_dir = Path.dirname(build.path)
 
-        for rt_lib <- [
-              "libKGENCompilerRTShared.dylib",
-              "libAsyncRTMojoBindings.dylib",
-              "libAsyncRTRuntimeGlobals.dylib",
-              "libMSupportGlobals.dylib"
+        for stem <- [
+              "libKGENCompilerRTShared",
+              "libAsyncRTMojoBindings",
+              "libAsyncRTRuntimeGlobals",
+              "libMSupportGlobals"
             ] do
-          assert File.regular?(Path.join(rt_dir, rt_lib)), "missing staged runtime lib #{rt_lib}"
+          assert Enum.any?([".dylib", ".so"], &File.regular?(Path.join(rt_dir, stem <> &1))),
+                 "missing staged runtime lib #{stem}"
         end
 
       {:unix, :linux} ->
