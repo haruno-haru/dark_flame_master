@@ -978,6 +978,67 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
               Lynx.Term.getMapKeys, Lynx.Term.list, hpc]
       """
 
+    law rope_norm_gamma_alias_unsafe(p_id, cos_id, sin_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(cos_id) and is_integer(sin_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:rope,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: p_id,
+             cos: cos_id,
+             sin: sin_id,
+             norm_gamma: p_id
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«rope_norm_gamma_alias_unsafe:requires/4»] at requires
+      rename_i p
+      cases cos_id <;> simp at requires
+      rename_i c
+      cases sin_id <;> simp at requires
+      rename_i s
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      by_cases hpc : c = p
+      · subst hpc
+        simp [«rope_norm_gamma_alias_unsafe:ensures/4»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Erlang.erlang.«/=/2»,
+              Lynx.Term.getMapKeys, Lynx.Term.list]
+      · by_cases hps : s = p
+        · subst hps
+          simp [«rope_norm_gamma_alias_unsafe:ensures/4»,
+                Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+                Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+                Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                Erlang.maps.«keys/1»,
+                Erlang.erlang.«/=/2»,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hpc]
+        · simp [«rope_norm_gamma_alias_unsafe:ensures/4»,
+                Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+                Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+                Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                Erlang.maps.«keys/1»,
+                Erlang.erlang.«/=/2»,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hpc, hps]
+      """
+
     law quant_matmul_no_residual_unsafe(p_id, packed_id, scales_id, out_id),
       requires:
         is_integer(p_id) and is_integer(packed_id) and is_integer(scales_id) and
@@ -1371,6 +1432,385 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
               Lynx.Except.andAlso, Lynx.Except.orElse,
               Lynx.Term.getMapKeys, Lynx.Term.list, hxp, hpkp, hscp, hbip]
         rfl
+        """
+
+    law rope_scatter_type_mismatch_unsafe(p_id, x_id, cos_id, sin_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(x_id) and is_integer(cos_id) and
+          is_integer(sin_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:rope,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: x_id,
+             cos: cos_id,
+             sin: sin_id,
+             type: {:bf, 16},
+             scatter_target: p_id,
+             scatter_dyn_start_ids: []
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:f, 32}}}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«rope_scatter_type_mismatch_unsafe:requires/5»] at requires
+      cases x_id <;> simp at requires
+      cases cos_id <;> simp at requires
+      cases sin_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«rope_scatter_type_mismatch_unsafe:ensures/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+            Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapPut,
+            Lynx.Term.mapLookup, Lynx.Term.list]
+      rfl
+      """
+
+    law rope_scatter_input_alias_unsafe(p_id, cos_id, sin_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(cos_id) and is_integer(sin_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:rope,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: p_id,
+             cos: cos_id,
+             sin: sin_id,
+             type: {:bf, 16},
+             scatter_target: p_id,
+             scatter_dyn_start_ids: []
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:bf, 16}}}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«rope_scatter_input_alias_unsafe:requires/4»] at requires
+      cases cos_id <;> simp at requires
+      cases sin_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«rope_scatter_input_alias_unsafe:ensures/4»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+            Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapPut,
+            Lynx.Term.mapLookup, Lynx.Term.list]
+      rfl
+      """
+
+    law rope_scatter_gamma_alias_unsafe(p_id, x_id, cos_id, sin_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(x_id) and is_integer(cos_id) and
+          is_integer(sin_id) and is_integer(out_id) and
+          x_id != p_id and cos_id != p_id and sin_id != p_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:rope,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: x_id,
+             cos: cos_id,
+             sin: sin_id,
+             norm_gamma: p_id,
+             type: {:bf, 16},
+             scatter_target: p_id,
+             scatter_dyn_start_ids: []
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:bf, 16}}}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«rope_scatter_gamma_alias_unsafe:requires/5»] at requires
+      rename_i p
+      cases x_id <;> simp at requires
+      rename_i x
+      cases cos_id <;> simp at requires
+      rename_i c
+      cases sin_id <;> simp at requires
+      rename_i s
+      cases out_id <;> simp at requires
+      have hxp : x ≠ p := by intro h; subst h; simp at requires
+      have hcp : c ≠ p := by intro h; subst h; simp at requires
+      have hsp : s ≠ p := by intro h; subst h; simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«rope_scatter_gamma_alias_unsafe:ensures/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+            Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapPut,
+            Lynx.Term.mapLookup, Lynx.Term.list, hxp, hcp, hsp]
+      rfl
+      """
+
+    law rope_scatter_non_aliased_safe(p_id, x_id, cos_id, sin_id, g_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(x_id) and is_integer(cos_id) and
+          is_integer(sin_id) and is_integer(g_id) and is_integer(out_id) and
+          x_id != p_id and cos_id != p_id and sin_id != p_id and g_id != p_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:rope,
+           %{
+             id: 0,
+             out_node: out_id,
+             input: x_id,
+             cos: cos_id,
+             sin: sin_id,
+             norm_gamma: g_id,
+             type: {:bf, 16},
+             scatter_target: p_id,
+             scatter_dyn_start_ids: []
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:bf, 16}}}
+        ) == true,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«rope_scatter_non_aliased_safe:requires/6»] at requires
+      rename_i p
+      cases x_id <;> simp at requires
+      rename_i x
+      cases cos_id <;> simp at requires
+      rename_i c
+      cases sin_id <;> simp at requires
+      rename_i s
+      cases g_id <;> simp at requires
+      rename_i g
+      cases out_id <;> simp at requires
+      have hxp : x ≠ p := by intro h; subst h; simp at requires
+      have hcp : c ≠ p := by intro h; subst h; simp at requires
+      have hsp : s ≠ p := by intro h; subst h; simp at requires
+      have hgp : g ≠ p := by intro h; subst h; simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«rope_scatter_non_aliased_safe:ensures/6»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Elixir.Enum.«all?/2», Elixir.Enum.«predicate_list/3»,
+            Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+            Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapPut,
+            Lynx.Term.mapLookup, Lynx.Term.list, hxp, hcp, hsp, hgp]
+      rfl
+      """
+
+    law qkv_post_k_v_target_alias_unsafe(p_id, q_id, k_id, v_id, cos_id, sin_id, k_out, v_out),
+      requires:
+        is_integer(p_id) and is_integer(q_id) and is_integer(k_id) and is_integer(v_id) and
+          is_integer(cos_id) and is_integer(sin_id) and is_integer(k_out) and is_integer(v_out) and
+          q_id != p_id and k_id != p_id and v_id != p_id and cos_id != p_id and sin_id != p_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:qkv_post,
+           %{
+             id: 0,
+             q_out: 999,
+             k_out: k_out,
+             v_out: v_out,
+             outputs: [999, k_out, v_out],
+             q_input: q_id,
+             k_input: k_id,
+             v_input: v_id,
+             cos: cos_id,
+             sin: sin_id,
+             q_norm_gamma: nil,
+             k_norm_gamma: nil,
+             k_target: p_id,
+             v_target: p_id,
+             type: {:bf, 16},
+             scatter_dyn_start_ids: []
+           }},
+          p_id,
+          k_out,
+          %{},
+          %{p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:bf, 16}}}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«qkv_post_k_v_target_alias_unsafe:requires/8»] at requires
+      rename_i p
+      cases q_id <;> simp at requires
+      rename_i q
+      cases k_id <;> simp at requires
+      rename_i k
+      cases v_id <;> simp at requires
+      rename_i v
+      cases cos_id <;> simp at requires
+      rename_i c
+      cases sin_id <;> simp at requires
+      rename_i s
+      cases k_out <;> simp at requires
+      cases v_out <;> simp at requires
+      have hqp : q ≠ p := by intro h; subst h; simp at requires
+      have hkp : k ≠ p := by intro h; subst h; simp at requires
+      have hvp : v ≠ p := by intro h; subst h; simp at requires
+      have hcp : c ≠ p := by intro h; subst h; simp at requires
+      have hsp : s ≠ p := by intro h; subst h; simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«qkv_post_k_v_target_alias_unsafe:ensures/8»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Elixir.Enum.«all?/2», Elixir.Enum.«predicate_list/3»,
+            Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+            Lynx.Except.andAlso, Lynx.Except.orElse,
+            Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapPut,
+            Lynx.Term.mapLookup, Lynx.Term.list, hqp, hkp, hvp, hcp, hsp]
+      """
+
+    law qkv_post_q_out_never_donatable(p_id, q_out, k_out, v_out),
+      requires:
+        is_integer(p_id) and is_integer(q_out) and is_integer(k_out) and is_integer(v_out) and
+          q_out != k_out and q_out != v_out,
+      ensures:
+        Donation.in_place_safe?(
+          {:qkv_post,
+           %{
+             id: 0,
+             q_out: q_out,
+             k_out: k_out,
+             v_out: v_out,
+             outputs: [q_out, k_out, v_out],
+             q_input: 1,
+             k_input: 2,
+             v_input: 3,
+             cos: 4,
+             sin: 5,
+             q_norm_gamma: nil,
+             k_norm_gamma: nil,
+             k_target: p_id,
+             v_target: 6,
+             type: {:bf, 16},
+             scatter_dyn_start_ids: []
+           }},
+          p_id,
+          q_out,
+          %{},
+          %{p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:bf, 16}}}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«qkv_post_q_out_never_donatable:requires/4»] at requires
+      cases q_out <;> simp at requires
+      rename_i qo
+      cases k_out <;> simp at requires
+      rename_i ko
+      cases v_out <;> simp at requires
+      rename_i vo
+      have hqk : qo ≠ ko := by intro h; subst h; simp at requires
+      have hqv : qo ≠ vo := by intro h; subst h; simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«qkv_post_q_out_never_donatable:ensures/4»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Elixir.Enum.«all?/2», Elixir.Enum.«predicate_list/3»,
+            Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+            Lynx.Except.andAlso, Lynx.Except.orElse,
+            Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapPut,
+            Lynx.Term.mapLookup, Lynx.Term.list, hqk, hqv]
+      split <;> simp_all <;> split <;> simp_all <;> split <;> simp_all <;> split <;> simp_all <;> split <;> simp_all
+      """
+
+    law qkv_post_k_target_non_aliased_safe(
+          p_id,
+          q_id,
+          k_id,
+          v_id,
+          cos_id,
+          sin_id,
+          vt_id,
+          k_out
+        ),
+        requires:
+          is_integer(p_id) and is_integer(q_id) and is_integer(k_id) and is_integer(v_id) and
+            is_integer(cos_id) and is_integer(sin_id) and is_integer(vt_id) and
+            is_integer(k_out) and
+            q_id != p_id and k_id != p_id and v_id != p_id and
+            cos_id != p_id and sin_id != p_id and vt_id != p_id,
+        ensures:
+          Donation.in_place_safe?(
+            {:qkv_post,
+             %{
+               id: 0,
+               q_out: 999,
+               k_out: k_out,
+               v_out: 998,
+               outputs: [999, k_out, 998],
+               q_input: q_id,
+               k_input: k_id,
+               v_input: v_id,
+               cos: cos_id,
+               sin: sin_id,
+               q_norm_gamma: nil,
+               k_norm_gamma: nil,
+               k_target: p_id,
+               v_target: vt_id,
+               type: {:bf, 16},
+               scatter_dyn_start_ids: []
+             }},
+            p_id,
+            k_out,
+            %{},
+            %{p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:bf, 16}}}
+          ) == true,
+        proof: ~LEAN"""
+        cases p_id <;> simp [«qkv_post_k_target_non_aliased_safe:requires/8»] at requires
+        rename_i p
+        cases q_id <;> simp at requires
+        rename_i q
+        cases k_id <;> simp at requires
+        rename_i k
+        cases v_id <;> simp at requires
+        rename_i v
+        cases cos_id <;> simp at requires
+        rename_i c
+        cases sin_id <;> simp at requires
+        rename_i s
+        cases vt_id <;> simp at requires
+        rename_i vt
+        cases k_out <;> simp at requires
+        have hqp : q ≠ p := by intro h; subst h; simp at requires
+        have hkp : k ≠ p := by intro h; subst h; simp at requires
+        have hvp : v ≠ p := by intro h; subst h; simp at requires
+        have hcp : c ≠ p := by intro h; subst h; simp at requires
+        have hsp : s ≠ p := by intro h; subst h; simp at requires
+        have hvtp : vt ≠ p := by intro h; subst h; simp at requires
+        refine ⟨4, fun depth hdepth => ?_⟩
+        simp [«qkv_post_k_target_non_aliased_safe:ensures/8»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Elixir.Enum.«all?/2», Elixir.Enum.«predicate_list/3»,
+              Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+              Lynx.Except.andAlso, Lynx.Except.orElse,
+              Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapPut,
+              Lynx.Term.mapLookup, Lynx.Term.list, hqp, hkp, hvp, hcp, hsp, hvtp]
         """
 
     law dot_stage_never_inplace_safe(p_id, out_id),

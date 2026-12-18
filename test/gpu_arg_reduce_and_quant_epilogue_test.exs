@@ -186,32 +186,23 @@ defmodule DarkFlameMaster.GpuArgReduceAndQuantEpilogueTest do
                  "_dfm_gpu_qmm_gemv_w4[DType.bfloat16, DType.bfloat16, DType.bfloat16, 64, True, True, 1, 1]"
       end
 
-      # NR selection across N regimes (<= 1024 -> 1, 4096 -> 2, >= 8192 -> 4)
-      qw_4k = make_qw(4096, 64, dtype: :bf16)
+      # 128-bit coalesced W4 GEMV (BM=1) selects NR=1 across N regimes
+      for n_out <- [4096, 8192] do
+        qw_n = make_qw(n_out, 64, dtype: :bf16)
 
-      src_4k =
-        DarkFlameMaster.to_graph(
-          &Ops.qmm_plus_res/3,
-          [Nx.template({1, 64}, :bf16), qw_4k, Nx.template({1, 4096}, :bf16)],
-          device: :gpu
-        )
-        |> Codegen.generate(device: :gpu)
+        src_n =
+          DarkFlameMaster.to_graph(
+            &Ops.qmm_plus_res/3,
+            [Nx.template({1, 64}, :bf16), qw_n, Nx.template({1, n_out}, :bf16)],
+            device: :gpu
+          )
+          |> Codegen.generate(device: :gpu)
 
-      assert src_4k =~ "True, True, 2, 1]"
+        assert src_n =~ "True, True, 1, 1]"
+      end
 
-      qw_8k = make_qw(8192, 64, dtype: :bf16)
-
-      src_8k =
-        DarkFlameMaster.to_graph(
-          &Ops.qmm_plus_res/3,
-          [Nx.template({1, 64}, :bf16), qw_8k, Nx.template({1, 8192}, :bf16)],
-          device: :gpu
-        )
-        |> Codegen.generate(device: :gpu)
-
-      assert src_8k =~ "True, True, 4, 1]"
-
-      # Single-chunk prefill with residual uses _dfm_gpu_add_buffers
+      # Prefill with residual: fallback dequant+matmul uses _dfm_gpu_add_buffers;
+      # Metal 4 MMA fuses residual directly into _dfm_gpu_qmm_gemm_w4_apple_m5.
       g_pre =
         DarkFlameMaster.to_graph(
           &Ops.qmm_plus_res/3,
@@ -221,8 +212,16 @@ defmodule DarkFlameMaster.GpuArgReduceAndQuantEpilogueTest do
 
       assert [{:quant_matmul, st_pre}] = g_pre.stages
       assert is_integer(st_pre.residual)
-      src_pre = Codegen.generate(g_pre, device: :gpu)
-      assert src_pre =~ "_dfm_gpu_add_buffers[DType.bfloat16]"
+      src_pre_fb = Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: false)
+      assert src_pre_fb =~ "_dfm_gpu_add_buffers[DType.bfloat16]"
+      refute src_pre_fb =~ "_dfm_gpu_qmm_gemm_w4_apple_m5["
+
+      src_pre_mma = Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: true)
+
+      assert src_pre_mma =~
+               "_dfm_gpu_qmm_gemm_w4_apple_m5[DType.bfloat16, DType.bfloat16, 64, True, True]"
+
+      refute src_pre_mma =~ "_dfm_gpu_add_buffers["
     end
 
     test "refuses unsafe residual fusion and refuses donating aliased x/packed/scales/biases" do
@@ -716,9 +715,10 @@ defmodule DarkFlameMaster.GpuArgReduceAndQuantEpilogueTest do
       cur = Enum.reduce(1..5, res0, fn _, r -> f_don.(x, qw, Nx.donatable(r)) end)
       :ok = GPU.sync()
       {:ok, %{alloc_seq: seq0, live_bytes: live0}} = GPU.memory_info()
-      _cur = Enum.reduce(1..30, cur, fn _, r -> f_don.(x, qw, Nx.donatable(r)) end)
+      cur2 = Enum.reduce(1..30, cur, fn _, r -> f_don.(x, qw, Nx.donatable(r)) end)
       :ok = GPU.sync()
       {:ok, %{alloc_seq: seq1, live_bytes: live1}} = GPU.memory_info()
+      assert Nx.size(cur2) == 1024
       assert seq1 == seq0
       assert live1 == live0
 

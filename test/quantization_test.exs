@@ -238,17 +238,28 @@ defmodule DarkFlameMaster.QuantizationTest do
           device: :gpu
         )
 
-      assert Codegen.GPU.scratch_bytes(g_pre) > 0
-      src_pre = Codegen.generate(g_pre, device: :gpu)
-      assert src_pre =~ "_dfm_gpu_quant_dequantize["
-      refute src_pre =~ "_dfm_gpu_qmm_gemv_w4["
+      # Fallback dequant+matmul prefill allocates dequant scratch; Metal 4 MMA is zero-scratch
+      assert Codegen.GPU.scratch_bytes(g_pre, apple_metal4_mma: false) > 0
+      src_pre_fb = Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: false)
+      assert src_pre_fb =~ "_dfm_gpu_quant_dequantize["
+      refute src_pre_fb =~ "_dfm_gpu_qmm_gemv_w4["
+
+      assert Codegen.GPU.scratch_bytes(g_pre, apple_metal4_mma: true) == 0
+      src_pre_mma = Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: true)
+      assert src_pre_mma =~ "_dfm_gpu_qmm_gemm_w4_apple_m5["
+      refute src_pre_mma =~ "_dfm_gpu_quant_dequantize["
 
       x_dyn = DarkFlameMaster.dyn({:seq, 128}, :f16)
       {g_dyn, _} = DarkFlameMaster.Dynamic.build_graph(&QuantOps.qmm/2, [x_dyn, qw], device: :gpu)
-      src_dyn = Codegen.generate(g_dyn, device: :gpu)
-      assert src_dyn =~ "_dfm_gpu_qmm_gemv_w4["
-      assert src_dyn =~ "_dfm_gpu_quant_dequantize["
-      assert src_dyn =~ "<= 8:"
+      src_dyn_fb = Codegen.generate(g_dyn, device: :gpu, apple_metal4_mma: false)
+      assert src_dyn_fb =~ "_dfm_gpu_qmm_gemv_w4["
+      assert src_dyn_fb =~ "_dfm_gpu_quant_dequantize["
+      assert src_dyn_fb =~ "<= 8:"
+
+      src_dyn_mma = Codegen.generate(g_dyn, device: :gpu, apple_metal4_mma: true)
+      assert src_dyn_mma =~ "_dfm_gpu_qmm_gemv_w4["
+      assert src_dyn_mma =~ "_dfm_gpu_qmm_gemm_w4_apple_m5["
+      assert src_dyn_mma =~ "<= 8:"
     end
   end
 

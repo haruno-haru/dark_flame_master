@@ -262,6 +262,9 @@ defmodule DarkFlameMaster.Graph do
     {stages, temp_buffers} =
       fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
 
+    {stages, temp_buffers} =
+      elide_contiguous_slice_views(stages, nodes, temp_buffers, outputs, target)
+
     {stages, _next_stage_id} = renumber_all_stages(stages, 0)
 
     stage_guards = collect_stage_guards(stages)
@@ -352,10 +355,26 @@ defmodule DarkFlameMaster.Graph do
           do: [{:gte, st.cols, 1, "Cross-entropy class axis must be >= 1"}],
           else: []
 
+      {:rope, %{scatter_target: tgt} = st} when tgt != nil ->
+        half_g =
+          if not SymDim.always_positive?(st.half),
+            do: [{:gte, st.half, 1, "RoPE half head dimension must be >= 1"}],
+            else: []
+
+        half_g ++ put_slice_bounds_guards(st.out_shape, st.scatter_slice_shape)
+
       {:rope, st} ->
         if not SymDim.always_positive?(st.half),
           do: [{:gte, st.half, 1, "RoPE half head dimension must be >= 1"}],
           else: []
+
+      {:qkv_post, st} ->
+        half_g =
+          if not SymDim.always_positive?(st.half),
+            do: [{:gte, st.half, 1, "RoPE half head dimension must be >= 1"}],
+            else: []
+
+        half_g ++ put_slice_bounds_guards(st.kv_out_shape, st.scatter_slice_shape)
 
       {:split_elem, st} ->
         if not SymDim.always_positive?(st.dst_last),
@@ -378,33 +397,37 @@ defmodule DarkFlameMaster.Graph do
           else: []
 
       {:put_slice, st} ->
-        rank = tuple_size(st.target_shape)
-
-        Enum.flat_map(0..(rank - 1)//1, fn ax ->
-          tgt_ax = elem(st.target_shape, ax)
-          sl_ax = elem(st.slice_shape, ax)
-
-          cond do
-            tgt_ax == sl_ax ->
-              []
-
-            (is_integer(tgt_ax) or match?(%SymDim{}, tgt_ax)) and
-                (is_integer(sl_ax) or match?(%SymDim{}, sl_ax)) ->
-              diff = SymDim.sub(tgt_ax, sl_ax)
-
-              if is_integer(diff) and diff >= 0 do
-                []
-              else
-                [{:lte, sl_ax, tgt_ax, "put_slice slice axis #{ax} must be <= target axis #{ax}"}]
-              end
-
-            true ->
-              [{:lte, sl_ax, tgt_ax, "put_slice slice axis #{ax} must be <= target axis #{ax}"}]
-          end
-        end)
+        put_slice_bounds_guards(st.target_shape, st.slice_shape)
 
       _ ->
         []
+    end)
+  end
+
+  defp put_slice_bounds_guards(target_shape, slice_shape) do
+    rank = tuple_size(target_shape)
+
+    Enum.flat_map(0..(rank - 1)//1, fn ax ->
+      tgt_ax = elem(target_shape, ax)
+      sl_ax = elem(slice_shape, ax)
+
+      cond do
+        tgt_ax == sl_ax ->
+          []
+
+        (is_integer(tgt_ax) or match?(%SymDim{}, tgt_ax)) and
+            (is_integer(sl_ax) or match?(%SymDim{}, sl_ax)) ->
+          diff = SymDim.sub(tgt_ax, sl_ax)
+
+          if is_integer(diff) and diff >= 0 do
+            []
+          else
+            [{:lte, sl_ax, tgt_ax, "put_slice slice axis #{ax} must be <= target axis #{ax}"}]
+          end
+
+        true ->
+          [{:lte, sl_ax, tgt_ax, "put_slice slice axis #{ax} must be <= target axis #{ax}"}]
+      end
     end)
   end
 
@@ -2130,6 +2153,9 @@ defmodule DarkFlameMaster.Graph do
     {stages, temp_buffers} =
       fuse_multi_output_elem_stages(stages, nodes, temp_buffers, sub_outputs)
 
+    {stages, temp_buffers} =
+      elide_contiguous_slice_views(stages, nodes, temp_buffers, sub_outputs, target)
+
     sub_order_set = MapSet.new(sub.order)
 
     owned_out_buffers =
@@ -3396,7 +3422,21 @@ defmodule DarkFlameMaster.Graph do
 
   defp stage_input_ids({:cross_entropy_soft, st}), do: [st.logits, st.targets]
   defp stage_input_ids({:cross_entropy_idx, st}), do: [st.logits, st.indices]
-  defp stage_input_ids({:rope, st}), do: [st.input, st.cos, st.sin]
+
+  defp stage_input_ids({:rope, st}) do
+    [st.input, st.cos, st.sin] ++
+      if(Map.get(st, :norm_gamma), do: [st.norm_gamma], else: []) ++
+      if(Map.get(st, :scatter_target), do: [st.scatter_target], else: []) ++
+      Map.get(st, :scatter_dyn_start_ids, [])
+  end
+
+  defp stage_input_ids({:qkv_post, st}) do
+    [st.q_input, st.k_input, st.v_input, st.cos, st.sin, st.k_target, st.v_target] ++
+      if(st.q_norm_gamma, do: [st.q_norm_gamma], else: []) ++
+      if(st.k_norm_gamma, do: [st.k_norm_gamma], else: []) ++
+      st.scatter_dyn_start_ids
+  end
+
   defp stage_input_ids({:split_elem, st}), do: [st.src | st.extra_inputs]
 
   defp stage_input_ids({:softmax, st}), do: if(st.mask, do: [st.input, st.mask], else: [st.input])
@@ -3537,6 +3577,138 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
+  defp elide_contiguous_slice_views(stages, _nodes, temp_buffers, outputs, target) do
+    output_ids = MapSet.new(outputs, & &1.node_id)
+
+    {new_stages, eliminated} =
+      Enum.map_reduce(stages, MapSet.new(), fn
+        {:slice, st} = stage, elim ->
+          case contiguous_slice_offset(st, output_ids, target) do
+            {:ok, elem_offset} ->
+              alias_stage =
+                {:view_alias,
+                 %{
+                   id: st.id,
+                   out_node: st.out_node,
+                   src: st.input,
+                   elem_offset: elem_offset,
+                   shape: st.out_shape,
+                   type: st.type,
+                   size: st.size
+                 }}
+
+              {alias_stage, MapSet.put(elim, st.out_node)}
+
+            :error ->
+              {stage, elim}
+          end
+
+        stage, elim ->
+          {stage, elim}
+      end)
+
+    remaining_temps =
+      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(eliminated, tmp.node_id) end)
+
+    {new_stages, remaining_temps}
+  end
+
+  defp contiguous_slice_offset(st, output_ids, target) do
+    cond do
+      MapSet.member?(output_ids, st.out_node) ->
+        :error
+
+      st.dyn_start_ids != [] ->
+        :error
+
+      not Enum.all?(st.strides, &(&1 == 1)) ->
+        :error
+
+      SymDim.static_eq?(st.size, 0) ->
+        :error
+
+      true ->
+        in_dims = Tuple.to_list(st.input_shape)
+
+        with {:ok, starts} <- normalize_static_slice_starts(st.starts, in_dims, st.lengths),
+             {:ok, elem_offset} <-
+               check_contiguous_slice_axes(in_dims, starts, st.lengths, :prefix, nil),
+             true <- gpu_view_offset_aligned?(target, elem_offset, st.type) do
+          {:ok, elem_offset}
+        else
+          _ -> :error
+        end
+    end
+  end
+
+  defp gpu_view_offset_aligned?(:gpu, elem_offset, type) do
+    SymDim.static_eq?(elem_offset, 0) or
+      (is_integer(elem_offset) and rem(elem_offset * Types.byte_width(type), 32) == 0)
+  end
+
+  defp gpu_view_offset_aligned?(_target, _elem_offset, _type), do: true
+
+  defp normalize_static_slice_starts(starts, in_dims, lengths) do
+    Enum.zip([starts, in_dims, lengths])
+    |> Enum.reduce_while([], fn
+      {{:static, 0}, _d, _l}, acc ->
+        {:cont, [0 | acc]}
+
+      {0, _d, _l}, acc ->
+        {:cont, [0 | acc]}
+
+      {{tag, v}, d, l}, acc when tag in [:static, :clamped_static] and is_integer(v) ->
+        if is_integer(d) and is_integer(l) do
+          {:cont, [min(max(v, 0), max(0, d - l)) | acc]}
+        else
+          {:halt, :error}
+        end
+
+      {v, d, l}, acc when is_integer(v) ->
+        if is_integer(d) and is_integer(l) do
+          {:cont, [min(max(v, 0), max(0, d - l)) | acc]}
+        else
+          {:halt, :error}
+        end
+
+      _, _acc ->
+        {:halt, :error}
+    end)
+    |> case do
+      :error -> :error
+      rev -> {:ok, Enum.reverse(rev)}
+    end
+  end
+
+  defp check_contiguous_slice_axes([], [], [], _state, nil), do: {:ok, 0}
+
+  defp check_contiguous_slice_axes([], [], [], _state, {split_start, suffix_stride}),
+    do: {:ok, SymDim.mul(split_start, suffix_stride)}
+
+  defp check_contiguous_slice_axes([d | ds], [s | ss], [l | ls], :prefix, nil) do
+    full? = s == 0 and SymDim.static_eq?(l, d)
+
+    cond do
+      full? and SymDim.static_eq?(d, 1) ->
+        check_contiguous_slice_axes(ds, ss, ls, :prefix, nil)
+
+      full? ->
+        check_contiguous_slice_axes(ds, ss, ls, :suffix, nil)
+
+      true ->
+        suffix_stride = Enum.reduce(ds, 1, &SymDim.mul(&2, &1))
+        check_contiguous_slice_axes(ds, ss, ls, :suffix, {s, suffix_stride})
+    end
+  end
+
+  defp check_contiguous_slice_axes([d | ds], [s | ss], [l | ls], :suffix, split_info) do
+    if s == 0 and SymDim.static_eq?(l, d) do
+      check_contiguous_slice_axes(ds, ss, ls, :suffix, split_info)
+    else
+      :error
+    end
+  end
+
   ## High-Level Pattern Fusion (RMSNorm / L2Norm, Masked Softmax, FlashAttention)
 
   defp fuse_high_level_patterns(stages, nodes, inputs, temp_buffers, outputs, target) do
@@ -3546,7 +3718,9 @@ defmodule DarkFlameMaster.Graph do
     {stages, elim3} = fuse_cross_entropy_stages(stages, nodes, output_ids, elim2)
     {stages, elim4} = fuse_softmax_stages(stages, nodes, output_ids, elim3)
     {stages, elim5} = fuse_rope_stages(stages, nodes, output_ids, elim4)
-    {stages, elim6} = fuse_split_elem_stages(stages, nodes, output_ids, elim5)
+    {stages, elim5b} = fuse_rms_norm_rope_stages(stages, output_ids, elim5, target)
+    {stages, elim5c} = fuse_rope_put_slice_stages(stages, output_ids, elim5b, target)
+    {stages, elim6} = fuse_split_elem_stages(stages, nodes, output_ids, elim5c)
 
     {stages, elim7} =
       if target == :gpu do
@@ -3555,13 +3729,15 @@ defmodule DarkFlameMaster.Graph do
         {stages, elim6}
       end
 
+    {stages, elim8} = fuse_qkv_post_stages(stages, elim7, target)
+
     renumbered =
       stages
       |> Enum.with_index()
       |> Enum.map(fn {{kind, st}, idx} -> {kind, Map.put(st, :id, idx)} end)
 
     remaining_temps =
-      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(elim7, tmp.node_id) end)
+      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(elim8, tmp.node_id) end)
 
     existing_temp_ids = MapSet.new(remaining_temps, & &1.node_id)
     input_ids = MapSet.new(inputs, & &1.node_id)
@@ -5837,10 +6013,12 @@ defmodule DarkFlameMaster.Graph do
     end)
   end
 
+  defp zero_offset_view_alias?(st), do: SymDim.static_eq?(Map.get(st, :elem_offset, 0), 0)
+
   defp unwrap_droppable_view_chain(indexed, nid, output_ids, consumers) do
     case find_stage_producing_any(indexed, nid) do
       {{:view_alias, st}, idx} ->
-        if can_drop_node?(nid, 1, output_ids, consumers) do
+        if zero_offset_view_alias?(st) and can_drop_node?(nid, 1, output_ids, consumers) do
           {root, idxs, temps} =
             unwrap_droppable_view_chain(indexed, st.src, output_ids, consumers)
 
@@ -5879,6 +6057,318 @@ defmodule DarkFlameMaster.Graph do
 
         new_elim = Enum.reduce(drop_temps, elim, &MapSet.put(&2, &1))
         fuse_rope_stages(new_stages, nodes, output_ids, new_elim)
+    end
+  end
+
+  defp fuse_rms_norm_rope_stages(stages, _output_ids, elim, target) when target != :gpu do
+    {stages, elim}
+  end
+
+  defp fuse_rms_norm_rope_stages(stages, output_ids, elim, :gpu) do
+    consumers = count_stage_consumers(stages)
+    indexed = Enum.with_index(stages)
+
+    match =
+      Enum.find_value(indexed, fn
+        {{:rope, %{mode: :half_split} = rp}, rp_idx} ->
+          if Map.get(rp, :norm_denom) == nil and
+               SymDim.static_int?(rp.half) and rp.half >= 8 and rp.half <= 128 and
+               not MapSet.member?(output_ids, rp.input) and
+               Map.get(consumers, rp.input, 0) == 1 do
+            case find_stage_producing_any(indexed, rp.input) do
+              {{:rms_norm, rn}, rn_idx}
+              when rn_idx < rp_idx and rn.out_node == rp.input and rn.type == rp.type ->
+                if SymDim.static_eq?(rn.cols, 2 * rp.half) and
+                     (rn.rows == rp.rows or SymDim.static_eq?(rn.rows, rp.rows)) do
+                  fused_map =
+                    rp
+                    |> Map.put(:input, rn.input)
+                    |> Map.put(:norm_denom, rn.denom)
+                    |> Map.put(:norm_eps, rn.eps)
+                    |> then(fn m ->
+                      if rn.gamma != nil, do: Map.put(m, :norm_gamma, rn.gamma), else: m
+                    end)
+
+                  %{
+                    drop_idx: rn_idx,
+                    replace_idx: rp_idx,
+                    stage: {:rope, fused_map},
+                    drop_temp: rn.out_node
+                  }
+                end
+
+              _ ->
+                nil
+            end
+          end
+
+        _ ->
+          nil
+      end)
+
+    case match do
+      nil ->
+        {stages, elim}
+
+      %{drop_idx: drop_idx, replace_idx: rep_idx, stage: fused, drop_temp: drop_temp} ->
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == rep_idx -> [fused]
+              idx == drop_idx -> []
+              true -> [stage]
+            end
+          end)
+
+        fuse_rms_norm_rope_stages(new_stages, output_ids, MapSet.put(elim, drop_temp), :gpu)
+    end
+  end
+
+  defp fuse_rope_put_slice_stages(stages, _output_ids, elim, target) when target != :gpu do
+    {stages, elim}
+  end
+
+  defp fuse_rope_put_slice_stages(stages, output_ids, elim, :gpu) do
+    consumers = count_stage_consumers(stages)
+    indexed = Enum.with_index(stages)
+
+    match =
+      Enum.find_value(indexed, fn
+        {{:put_slice, ps}, ps_idx} ->
+          if not MapSet.member?(output_ids, ps.slice) and
+               Map.get(consumers, ps.slice, 0) == 1 and
+               contiguous_inner_put_slice?(ps) do
+            case find_stage_producing_any(indexed, ps.slice) do
+              {{:rope, %{mode: :half_split, norm_denom: nd} = rp}, rp_idx}
+              when nd != nil and rp_idx < ps_idx and rp.out_node == ps.slice and
+                     rp.type == ps.type and rp.out_shape == ps.slice_shape ->
+                if Map.get(rp, :scatter_target) == nil do
+                  fused_map =
+                    rp
+                    |> Map.put(:id, ps.id)
+                    |> Map.put(:out_node, ps.out_node)
+                    |> Map.put(:out_shape, ps.out_shape)
+                    |> Map.put(:size, ps.size)
+                    |> Map.put(:scatter_target, ps.target)
+                    |> Map.put(:scatter_starts, ps.starts)
+                    |> Map.put(:scatter_dyn_start_ids, ps.dyn_start_ids)
+                    |> Map.put(:scatter_dyn_start_types, ps.dyn_start_types)
+                    |> Map.put(:scatter_slice_shape, ps.slice_shape)
+
+                  %{
+                    drop_idx: rp_idx,
+                    replace_idx: ps_idx,
+                    stage: {:rope, fused_map},
+                    drop_temp: rp.out_node
+                  }
+                end
+
+              _ ->
+                nil
+            end
+          end
+
+        _ ->
+          nil
+      end)
+
+    case match do
+      nil ->
+        {stages, elim}
+
+      %{drop_idx: drop_idx, replace_idx: rep_idx, stage: fused, drop_temp: drop_temp} ->
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == rep_idx -> [fused]
+              idx == drop_idx -> []
+              true -> [stage]
+            end
+          end)
+
+        fuse_rope_put_slice_stages(new_stages, output_ids, MapSet.put(elim, drop_temp), :gpu)
+    end
+  end
+
+  defp fuse_qkv_post_stages(stages, elim, target) when target != :gpu do
+    {stages, elim}
+  end
+
+  defp fuse_qkv_post_stages(stages, elim, :gpu) do
+    indexed = Enum.with_index(stages)
+
+    match =
+      Enum.find_value(indexed, fn
+        {{:rope, %{mode: :half_split, scatter_target: kt} = kr}, k_idx} when kt != nil ->
+          v_match =
+            Enum.find(indexed, fn
+              {{:put_slice, vp}, v_idx} when v_idx != k_idx ->
+                contiguous_inner_put_slice?(vp) and
+                  vp.type == kr.type and
+                  vp.out_shape == kr.out_shape and
+                  vp.slice_shape == kr.scatter_slice_shape and
+                  vp.starts == kr.scatter_starts and
+                  vp.dyn_start_ids == kr.scatter_dyn_start_ids and
+                  vp.dyn_start_types == kr.scatter_dyn_start_types and
+                  vp.target != kt
+
+              _ ->
+                false
+            end)
+
+          case v_match do
+            {{:put_slice, vp}, v_idx} ->
+              q_match =
+                Enum.find(indexed, fn
+                  {{:rope, %{mode: :half_split} = qr}, q_idx}
+                  when q_idx != k_idx and q_idx != v_idx ->
+                    Map.get(qr, :scatter_target) == nil and
+                      qr.type == kr.type and
+                      qr.half == kr.half and
+                      length(qr.outer_dims) == length(kr.outer_dims) and
+                      qr.cos == kr.cos and
+                      qr.sin == kr.sin and
+                      qr.cs_full? == kr.cs_full? and
+                      qr.cos_shape == kr.cos_shape and
+                      qr.cos_axes == kr.cos_axes and
+                      qr.sin_shape == kr.sin_shape and
+                      qr.sin_axes == kr.sin_axes
+
+                  _ ->
+                    false
+                end)
+
+              case q_match do
+                {{:rope, qr}, q_idx} ->
+                  max_idx = Enum.max([q_idx, k_idx, v_idx])
+                  min_idx = Enum.min([q_idx, k_idx, v_idx])
+                  outs = MapSet.new([qr.out_node, kr.out_node, vp.out_node])
+                  triple = [{:rope, qr}, {:rope, kr}, {:put_slice, vp}]
+
+                  self_dep? =
+                    Enum.any?(triple, fn st ->
+                      Enum.any?(stage_input_ids(st), &MapSet.member?(outs, &1))
+                    end)
+
+                  intervening_dep? =
+                    Enum.any?(indexed, fn {st, idx} ->
+                      idx >= min_idx and idx < max_idx and idx not in [q_idx, k_idx, v_idx] and
+                        Enum.any?(stage_input_ids(st), &MapSet.member?(outs, &1))
+                    end)
+
+                  if not self_dep? and not intervening_dep? do
+                    fused =
+                      {:qkv_post,
+                       %{
+                         id: vp.id,
+                         type: qr.type,
+                         half: qr.half,
+                         cos: qr.cos,
+                         sin: qr.sin,
+                         cs_full?: qr.cs_full?,
+                         cos_shape: qr.cos_shape,
+                         cos_axes: qr.cos_axes,
+                         sin_shape: qr.sin_shape,
+                         sin_axes: qr.sin_axes,
+                         q_input: qr.input,
+                         q_out: qr.out_node,
+                         q_rows: qr.rows,
+                         q_outer_dims: qr.outer_dims,
+                         q_norm_denom: Map.get(qr, :norm_denom),
+                         q_norm_eps: Map.get(qr, :norm_eps),
+                         q_norm_gamma: Map.get(qr, :norm_gamma),
+                         k_input: kr.input,
+                         k_out: kr.out_node,
+                         k_rows: kr.rows,
+                         k_outer_dims: kr.outer_dims,
+                         k_norm_denom: Map.get(kr, :norm_denom),
+                         k_norm_eps: Map.get(kr, :norm_eps),
+                         k_norm_gamma: Map.get(kr, :norm_gamma),
+                         k_target: kt,
+                         v_input: vp.slice,
+                         v_out: vp.out_node,
+                         v_target: vp.target,
+                         kv_out_shape: kr.out_shape,
+                         kv_size: kr.size,
+                         scatter_starts: kr.scatter_starts,
+                         scatter_dyn_start_ids: kr.scatter_dyn_start_ids,
+                         scatter_dyn_start_types: kr.scatter_dyn_start_types,
+                         scatter_slice_shape: kr.scatter_slice_shape,
+                         outputs: [qr.out_node, kr.out_node, vp.out_node]
+                       }}
+
+                    drop_set = MapSet.delete(MapSet.new([q_idx, k_idx, v_idx]), max_idx)
+                    %{replace_idx: max_idx, drop_set: drop_set, stage: fused}
+                  end
+
+                nil ->
+                  nil
+              end
+
+            nil ->
+              nil
+          end
+
+        _ ->
+          nil
+      end)
+
+    case match do
+      nil ->
+        {stages, elim}
+
+      %{replace_idx: rep_idx, drop_set: drop_set, stage: fused} ->
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == rep_idx -> [fused]
+              MapSet.member?(drop_set, idx) -> []
+              true -> [stage]
+            end
+          end)
+
+        fuse_qkv_post_stages(new_stages, elim, :gpu)
+    end
+  end
+
+  defp contiguous_inner_put_slice?(ps) do
+    out_dims = Tuple.to_list(ps.out_shape)
+    slice_dims = Tuple.to_list(ps.slice_shape)
+    starts = ps.starts
+
+    if length(out_dims) >= 2 and length(out_dims) == length(slice_dims) do
+      check_put_slice_inner_contig(out_dims, slice_dims, starts, :prefix)
+    else
+      false
+    end
+  end
+
+  defp check_put_slice_inner_contig([], [], [], state), do: state == :suffix
+
+  defp check_put_slice_inner_contig([od | ods], [sd | sds], [st | sts], :prefix) do
+    cond do
+      SymDim.static_eq?(sd, 1) ->
+        check_put_slice_inner_contig(ods, sds, sts, :prefix)
+
+      SymDim.static_eq?(sd, od) and st == {:static, 0} ->
+        check_put_slice_inner_contig(ods, sds, sts, :suffix)
+
+      true ->
+        false
+    end
+  end
+
+  defp check_put_slice_inner_contig([od | ods], [sd | sds], [st | sts], :suffix) do
+    if SymDim.static_eq?(sd, od) and st == {:static, 0} do
+      check_put_slice_inner_contig(ods, sds, sts, :suffix)
+    else
+      false
     end
   end
 
@@ -6342,7 +6832,8 @@ defmodule DarkFlameMaster.Graph do
              slice_uses
            ),
          true <- can_drop_node?(xr_id, 2, output_ids, consumers),
-         {{:view_alias, %{src: x_id}}, xr_idx} <- find_stage_producing_any(indexed, xr_id),
+         {{:view_alias, %{src: x_id} = xr_va}, xr_idx} <- find_stage_producing_any(indexed, xr_id),
+         true <- zero_offset_view_alias?(xr_va),
          x_node = Map.fetch!(all_nodes, x_id),
          true <- x_node.shape == out_st.shape do
       fused =
@@ -6390,7 +6881,8 @@ defmodule DarkFlameMaster.Graph do
          inside_uses
        ) do
     with true <- can_drop_node?(nid, inside_uses, output_ids, consumers),
-         {{:view_alias, %{src: sl_out}}, va_idx} <- find_stage_producing_any(indexed, nid),
+         {{:view_alias, %{src: sl_out} = va}, va_idx} <- find_stage_producing_any(indexed, nid),
+         true <- zero_offset_view_alias?(va),
          true <- can_drop_node?(sl_out, 1, output_ids, consumers),
          {{:slice, sl}, sl_idx} <- find_stage_producing_any(indexed, sl_out),
          true <- sl.dyn_start_ids == [],
@@ -7207,8 +7699,9 @@ defmodule DarkFlameMaster.Graph do
     if not MapSet.member?(output_ids, id) and Map.get(consumers, id, 0) == req_consumers do
       {bcast_stage_id, va_out_idxs} =
         case find_stage_producing(indexed, id) do
-          {{:view_alias, %{src: src, shape: ^exp_shape}}, va_idx} ->
-            if not MapSet.member?(output_ids, src) and Map.get(consumers, src, 0) == 1 do
+          {{:view_alias, %{src: src, shape: ^exp_shape} = va}, va_idx} ->
+            if zero_offset_view_alias?(va) and not MapSet.member?(output_ids, src) and
+                 Map.get(consumers, src, 0) == 1 do
               {src, [va_idx]}
             else
               {id, []}
@@ -7352,17 +7845,21 @@ defmodule DarkFlameMaster.Graph do
          consumers
        ) do
     case find_stage_producing(indexed, mid_id) do
-      {{:view_alias, %{src: raw_id, shape: ^unit_shape}}, va_idx} ->
-        case Map.fetch!(nodes, raw_id) do
-          %{shape: ^raw_shape} ->
-            if not MapSet.member?(output_ids, mid_id) and Map.get(consumers, mid_id, 0) == 1 do
-              {:ok, raw_id, h_kv, [va_idx | drop_idxs], drop_temps}
-            else
-              {:ok, raw_id, h_kv, drop_idxs, drop_temps}
-            end
+      {{:view_alias, %{src: raw_id, shape: ^unit_shape} = va}, va_idx} ->
+        if zero_offset_view_alias?(va) do
+          case Map.fetch!(nodes, raw_id) do
+            %{shape: ^raw_shape} ->
+              if not MapSet.member?(output_ids, mid_id) and Map.get(consumers, mid_id, 0) == 1 do
+                {:ok, raw_id, h_kv, [va_idx | drop_idxs], drop_temps}
+              else
+                {:ok, raw_id, h_kv, drop_idxs, drop_temps}
+              end
 
-          _ ->
-            :error
+            _ ->
+              :error
+          end
+        else
+          :error
         end
 
       _ ->
@@ -7386,17 +7883,21 @@ defmodule DarkFlameMaster.Graph do
        ) do
     {q_id, q_drops} =
       case find_stage_producing(indexed, q5_id) do
-        {{:view_alias, %{src: q4_id}}, va_idx} ->
-          case Map.fetch!(nodes, q4_id) do
-            %{shape: {^b, ^h_q, ^s_q, ^d}} ->
-              if not MapSet.member?(output_ids, q5_id) and Map.get(consumers, q5_id, 0) == 1 do
-                {q4_id, [va_idx]}
-              else
-                {q4_id, []}
-              end
+        {{:view_alias, %{src: q4_id} = va}, va_idx} ->
+          if zero_offset_view_alias?(va) do
+            case Map.fetch!(nodes, q4_id) do
+              %{shape: {^b, ^h_q, ^s_q, ^d}} ->
+                if not MapSet.member?(output_ids, q5_id) and Map.get(consumers, q5_id, 0) == 1 do
+                  {q4_id, [va_idx]}
+                else
+                  {q4_id, []}
+                end
 
-            _ ->
-              {q5_id, []}
+              _ ->
+                {q5_id, []}
+            end
+          else
+            {q5_id, []}
           end
 
         _ ->
@@ -7407,8 +7908,12 @@ defmodule DarkFlameMaster.Graph do
     {out_id, out_shape, rep_idx, out_drops, out_temps} =
       if not MapSet.member?(output_ids, out5_id) and Map.get(consumers, out5_id, 0) == 1 do
         case find_sole_consumer_stage(indexed, out5_id, pv_idx) do
-          {{:view_alias, %{out_node: r_out, shape: {^b, ^h_q, ^s_q, ^d}}}, r_idx} ->
-            {r_out, {b, h_q, s_q, d}, r_idx, [pv_idx], [out5_id]}
+          {{:view_alias, %{out_node: r_out, shape: {^b, ^h_q, ^s_q, ^d}} = r_va}, r_idx} ->
+            if zero_offset_view_alias?(r_va) do
+              {r_out, {b, h_q, s_q, d}, r_idx, [pv_idx], [out5_id]}
+            else
+              {out5_id, out5_shape, pv_idx, [], []}
+            end
 
           {{:fused_elem,
             %{
@@ -7491,10 +7996,15 @@ defmodule DarkFlameMaster.Graph do
     {raw_id, alias_idxs, alias_temps} =
       case find_stage_producing(indexed, mask_id) do
         {{:view_alias, va}, va_idx} ->
-          if not MapSet.member?(output_ids, mask_id) and Map.get(consumers, mask_id, 0) == 1 do
-            {va.src, [va_idx], []}
-          else
-            {va.src, [], []}
+          cond do
+            not zero_offset_view_alias?(va) ->
+              {mask_id, [], []}
+
+            not MapSet.member?(output_ids, mask_id) and Map.get(consumers, mask_id, 0) == 1 ->
+              {va.src, [va_idx], []}
+
+            true ->
+              {va.src, [], []}
           end
 
         _ ->
@@ -8088,6 +8598,7 @@ defmodule DarkFlameMaster.Graph do
   end
 
   defp stage_output_ids({:fused_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
+  defp stage_output_ids({:qkv_post, st}), do: st.outputs
   defp stage_output_ids({:eigh, st}), do: st.outputs
   defp stage_output_ids({:svd, st}), do: st.outputs
   defp stage_output_ids({:quant_quantize, st}), do: st.outputs

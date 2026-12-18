@@ -73,6 +73,19 @@ defmodule DarkFlameMaster.AOT do
     raw_target_cpu = Toolchain.config_value(opts, :target_cpu, "DFM_TARGET_CPU")
     target_features = Keyword.get(opts, :target_features) || Toolchain.target_features([])
 
+    apple_metal4_mma =
+      case Keyword.fetch(opts, :apple_metal4_mma) do
+        {:ok, v} when is_boolean(v) ->
+          v
+
+        {:ok, other} ->
+          raise ArgumentError,
+                "invalid :apple_metal4_mma option #{inspect(other)}; expected a boolean"
+
+        :error ->
+          nil
+      end
+
     {target_cpu, native_host_cpu?} =
       case Toolchain.classify_target_cpu(raw_target_cpu) do
         :default ->
@@ -107,6 +120,7 @@ defmodule DarkFlameMaster.AOT do
       output_dir: output_dir,
       force: force?,
       target_accelerator: target_accel,
+      apple_metal4_mma: apple_metal4_mma,
       target_cpu: target_cpu,
       target_features: target_features,
       native_host_cpu: native_host_cpu?,
@@ -258,11 +272,10 @@ defmodule DarkFlameMaster.AOT do
   defp compile_spec({fun, template_args, spec_opts}, aot_ctx) when is_function(fun) do
     norm_opts = Dynamic.normalize_opts!(spec_opts)
     device = Keyword.fetch!(norm_opts, :device)
-    {graph, _schema} = Dynamic.build_graph(fun, template_args, norm_opts)
-    source = Codegen.generate(graph, norm_opts)
-    origins = CustomKernel.source_origins(graph)
-
     {compile_opts, spec_aot_ctx} = apply_aot_target_opts(norm_opts, aot_ctx)
+    {graph, _schema} = Dynamic.build_graph(fun, template_args, compile_opts)
+    source = Codegen.generate(graph, compile_opts)
+    origins = CustomKernel.source_origins(graph)
 
     compile_opts =
       compile_opts
@@ -437,6 +450,16 @@ defmodule DarkFlameMaster.AOT do
       |> then(fn o ->
         if aot_ctx[:target_features],
           do: Keyword.put_new(o, :target_features, aot_ctx.target_features),
+          else: o
+      end)
+      |> then(fn o ->
+        if is_binary(aot_ctx[:target_accelerator]) and aot_ctx[:target_accelerator] != "",
+          do: Keyword.put_new(o, :target_accelerator, aot_ctx.target_accelerator),
+          else: o
+      end)
+      |> then(fn o ->
+        if is_boolean(aot_ctx[:apple_metal4_mma]),
+          do: Keyword.put_new(o, :apple_metal4_mma, aot_ctx.apple_metal4_mma),
           else: o
       end)
 

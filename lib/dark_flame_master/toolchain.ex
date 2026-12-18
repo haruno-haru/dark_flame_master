@@ -124,7 +124,9 @@ defmodule DarkFlameMaster.Toolchain do
             env_defaults.allow_native_precompiled
       end
 
-    {mojo_path, cache_dir, precompiled, t_cpu, t_feats, accel, allow_native}
+    apple_metal4_mma = Keyword.get(opts, :apple_metal4_mma)
+
+    {mojo_path, cache_dir, precompiled, t_cpu, t_feats, accel, allow_native, apple_metal4_mma}
   end
 
   defp resolve_opt_val(opts, app_env, key, env_default) do
@@ -589,6 +591,7 @@ defmodule DarkFlameMaster.Toolchain do
       os_arch_abi: host_os_arch_abi(),
       mojo_semver: @min_mojo_semver,
       apple_fallback_gpu: false,
+      apple_metal4_mma: false,
       entries: %{},
       target_meta: %{}
     }
@@ -606,6 +609,7 @@ defmodule DarkFlameMaster.Toolchain do
         effective_target: Map.get(meta, :effective_target),
         target_flags: Map.get(meta, :target_flags, []),
         native_host_cpu: native_cpu?,
+        apple_metal4_mma: Map.get(meta, :apple_metal4_mma, false),
         required_cpu_features:
           Map.get(meta, :required_cpu_features) ||
             Hardware.extract_required_cpu_features(Map.get(meta, :effective_target))
@@ -622,6 +626,10 @@ defmodule DarkFlameMaster.Toolchain do
     |> maybe_put(:runtime_sha256, Map.get(meta, :runtime_sha256))
     |> Map.put(:mojo_semver, entry.semver)
     |> Map.put(:apple_fallback_gpu, entry.apple_fallback_gpu)
+    |> Map.put(
+      :apple_metal4_mma,
+      Map.get(existing, :apple_metal4_mma, false) or Map.get(meta, :apple_metal4_mma, false)
+    )
     |> Map.put(:entries, Map.put(existing.entries, entry.key, entry.filename))
     |> Map.put(:target_meta, target_meta)
   end
@@ -812,6 +820,11 @@ defmodule DarkFlameMaster.Toolchain do
           is_binary(req_feats) and not flag_pair_present?(flags, "--target-features", req_feats) ->
             {:error,
              "precompiled kernel #{key} in #{dir} was not built with requested --target-features #{req_feats} (built flags: #{inspect(flags)})"}
+
+          device == :gpu and Map.get(entry_meta, :apple_metal4_mma, false) and
+              not host_supports_apple_metal4_mma?() ->
+            {:error,
+             "precompiled GPU kernel #{key} in #{dir} requires Apple M5+ Metal 4 hardware (macOS 26+) not supported by this host"}
 
           true ->
             :ok
@@ -1605,6 +1618,8 @@ defmodule DarkFlameMaster.Toolchain do
                       effective_target: eff_target,
                       target_flags: target_flags,
                       native_host_cpu: Map.get(aot_ctx, :native_host_cpu, false),
+                      apple_metal4_mma:
+                        device == :gpu and String.contains?(source, "_mma_apple_transposable("),
                       required_cpu_features: Hardware.extract_required_cpu_features(eff_target)
                     }
                   )
@@ -2307,6 +2322,64 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   @doc false
+  @spec apple_metal4_mma_gpu?(keyword()) :: boolean()
+  def apple_metal4_mma_gpu?(opts \\ []) do
+    cond do
+      Keyword.has_key?(opts, :apple_metal4_mma) ->
+        Keyword.get(opts, :apple_metal4_mma) == true
+
+      is_binary(config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")) ->
+        accel = config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")
+        Regex.match?(~r/\bapple-m([5-9]|\d{2,})-metal4\b/, accel)
+
+      :os.type() == {:unix, :darwin} ->
+        if apple_fallback_gpu?(opts) do
+          false
+        else
+          case find_mojo(opts) do
+            {:ok, mojo} ->
+              resolve_darwin_metal4_mma_gpu(mojo)
+
+            _ ->
+              case precompiled_manifest(opts) do
+                %{apple_metal4_mma: mma} when is_boolean(mma) -> mma
+                _ -> false
+              end
+          end
+        end
+
+      true ->
+        false
+    end
+  end
+
+  defp host_supports_apple_metal4_mma? do
+    Coordinator.fetch_or_store({__MODULE__, :host_apple_metal4_mma}, fn ->
+      supported =
+        try do
+          case :os.type() do
+            {:unix, :darwin} ->
+              with {:ok, brand} <- darwin_cpu_brand(),
+                   [_, gen_str] <- Regex.run(~r/Apple\s+M(\d+)/i, brand),
+                   {gen, ""} when gen >= 5 <- Integer.parse(gen_str),
+                   {:ok, macos_major} when macos_major >= 26 <- darwin_major_version() do
+                true
+              else
+                _ -> false
+              end
+
+            _ ->
+              false
+          end
+        rescue
+          ErlangError -> false
+        end
+
+      {:store, supported}
+    end)
+  end
+
+  @doc false
   def resolve_apple_silicon_fallback(brand_string, supported_output, macos_major) do
     supported =
       Regex.scan(~r/\b(apple-m(\d+)(?:-metal4)?)\b/, supported_output)
@@ -2370,6 +2443,27 @@ defmodule DarkFlameMaster.Toolchain do
     end)
   end
 
+  defp resolve_darwin_metal4_mma_gpu(mojo) do
+    Coordinator.fetch_or_store({__MODULE__, :darwin_metal4_mma_gpu, mojo}, fn ->
+      {:store, compute_darwin_metal4_mma_gpu(mojo)}
+    end)
+  end
+
+  defp compute_darwin_metal4_mma_gpu(mojo) do
+    with {:ok, brand} <- darwin_cpu_brand(),
+         [_, gen_str] <- Regex.run(~r/Apple\s+M(\d+)/i, brand),
+         {gen, ""} when gen >= 5 <- Integer.parse(gen_str),
+         {:ok, macos_major} when macos_major >= 26 <- darwin_major_version(),
+         {supported_out, 0} <-
+           System.cmd(mojo, ["build", "--print-supported-accelerators"], stderr_to_stdout: true) do
+      Regex.match?(~r/\bapple-m#{gen}-metal4\b/, supported_out)
+    else
+      _ -> false
+    end
+  rescue
+    ErlangError -> false
+  end
+
   defp compute_darwin_fallback_accelerator(mojo) do
     with {:ok, brand} <- darwin_cpu_brand(),
          {supported_out, 0} <-
@@ -2399,6 +2493,8 @@ defmodule DarkFlameMaster.Toolchain do
           _ -> :error
         end
     end
+  rescue
+    ErlangError -> :error
   end
 
   @spec build_env(:cpu | :gpu, String.t() | nil) :: [{String.t(), String.t()}]

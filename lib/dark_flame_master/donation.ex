@@ -261,6 +261,13 @@ defmodule DarkFlameMaster.Donation do
   defp direct_inplace_target?({:indexed_scatter, st}, p_id, root_of),
     do: root_of.(st.target) == p_id
 
+  defp direct_inplace_target?({:rope, %{scatter_target: tgt}}, p_id, root_of)
+       when tgt != nil,
+       do: root_of.(tgt) == p_id
+
+  defp direct_inplace_target?({:qkv_post, st}, p_id, root_of),
+    do: root_of.(st.k_target) == p_id or root_of.(st.v_target) == p_id
+
   defp direct_inplace_target?({:quant_matmul, %{residual: res_id}}, p_id, root_of)
        when res_id != nil,
        do: root_of.(res_id) == p_id
@@ -319,11 +326,79 @@ defmodule DarkFlameMaster.Donation do
       (st.beta == nil or root_of.(st.beta) != p_id)
   end
 
+  defp in_place_safe_stage?(
+         {:rope, %{scatter_target: tgt, norm_gamma: g} = st},
+         p_id,
+         out_id,
+         root_of,
+         nodes
+       )
+       when tgt != nil and g != nil do
+    p_node = Map.fetch!(nodes, p_id)
+
+    out_id == st.out_node and
+      p_node.type == st.type and
+      root_of.(tgt) == p_id and
+      root_of.(st.input) != p_id and
+      root_of.(st.cos) != p_id and
+      root_of.(st.sin) != p_id and
+      root_of.(g) != p_id and
+      Enum.all?(st.scatter_dyn_start_ids, fn sid -> root_of.(sid) != p_id end)
+  end
+
+  defp in_place_safe_stage?({:rope, %{scatter_target: tgt} = st}, p_id, out_id, root_of, nodes)
+       when tgt != nil do
+    p_node = Map.fetch!(nodes, p_id)
+
+    out_id == st.out_node and
+      p_node.type == st.type and
+      root_of.(tgt) == p_id and
+      root_of.(st.input) != p_id and
+      root_of.(st.cos) != p_id and
+      root_of.(st.sin) != p_id and
+      Enum.all?(st.scatter_dyn_start_ids, fn sid -> root_of.(sid) != p_id end)
+  end
+
+  defp in_place_safe_stage?({:rope, %{norm_gamma: g} = st}, p_id, out_id, root_of, _nodes)
+       when g != nil do
+    out_id == st.out_node and
+      root_of.(st.input) == p_id and
+      root_of.(st.cos) != p_id and
+      root_of.(st.sin) != p_id and
+      root_of.(g) != p_id
+  end
+
   defp in_place_safe_stage?({:rope, st}, p_id, out_id, root_of, _nodes) do
     out_id == st.out_node and
       root_of.(st.input) == p_id and
       root_of.(st.cos) != p_id and
       root_of.(st.sin) != p_id
+  end
+
+  defp in_place_safe_stage?({:qkv_post, st}, p_id, out_id, root_of, nodes) do
+    p_node = Map.fetch!(nodes, p_id)
+
+    shared_safe? =
+      p_node.type == st.type and
+        root_of.(st.q_input) != p_id and
+        root_of.(st.k_input) != p_id and
+        root_of.(st.v_input) != p_id and
+        root_of.(st.cos) != p_id and
+        root_of.(st.sin) != p_id and
+        (st.q_norm_gamma == nil or root_of.(st.q_norm_gamma) != p_id) and
+        (st.k_norm_gamma == nil or root_of.(st.k_norm_gamma) != p_id) and
+        Enum.all?(st.scatter_dyn_start_ids, fn sid -> root_of.(sid) != p_id end)
+
+    cond do
+      out_id == st.k_out ->
+        shared_safe? and root_of.(st.k_target) == p_id and root_of.(st.v_target) != p_id
+
+      out_id == st.v_out ->
+        shared_safe? and root_of.(st.v_target) == p_id and root_of.(st.k_target) != p_id
+
+      true ->
+        false
+    end
   end
 
   defp in_place_safe_stage?(
@@ -374,6 +449,7 @@ defmodule DarkFlameMaster.Donation do
   defp stage_writes({:cross_entropy_soft, st}), do: [st.out_node]
   defp stage_writes({:cross_entropy_idx, st}), do: [st.out_node]
   defp stage_writes({:rope, st}), do: [st.out_node]
+  defp stage_writes({:qkv_post, st}), do: st.outputs
   defp stage_writes({:split_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
   defp stage_writes({:softmax, st}), do: [st.out_node]
   defp stage_writes({:flash_attention, st}), do: [st.out_node]
@@ -437,7 +513,21 @@ defmodule DarkFlameMaster.Donation do
 
   defp stage_reads({:cross_entropy_soft, st}), do: [st.logits, st.targets]
   defp stage_reads({:cross_entropy_idx, st}), do: [st.logits, st.indices]
-  defp stage_reads({:rope, st}), do: [st.input, st.cos, st.sin]
+
+  defp stage_reads({:rope, st}) do
+    [st.input, st.cos, st.sin] ++
+      if(Map.get(st, :norm_gamma), do: [st.norm_gamma], else: []) ++
+      if(Map.get(st, :scatter_target), do: [st.scatter_target], else: []) ++
+      Map.get(st, :scatter_dyn_start_ids, [])
+  end
+
+  defp stage_reads({:qkv_post, st}) do
+    [st.q_input, st.k_input, st.v_input, st.cos, st.sin, st.k_target, st.v_target] ++
+      if(st.q_norm_gamma, do: [st.q_norm_gamma], else: []) ++
+      if(st.k_norm_gamma, do: [st.k_norm_gamma], else: []) ++
+      st.scatter_dyn_start_ids
+  end
+
   defp stage_reads({:split_elem, st}), do: [st.src | st.extra_inputs]
   defp stage_reads({:softmax, st}), do: [st.input | if(st.mask, do: [st.mask], else: [])]
 

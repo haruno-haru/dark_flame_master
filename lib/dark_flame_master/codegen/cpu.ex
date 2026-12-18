@@ -965,7 +965,17 @@ defmodule DarkFlameMaster.Codegen.CPU do
   end
 
   defp emit_stage({:view_alias, st}, _all_nodes, _buf_map, _v14?) do
-    "    # stage #{st.id}: zero-copy view alias -> b_#{st.src}\n    var b_#{st.out_node} = b_#{st.src}"
+    elem_off = Map.get(st, :elem_offset, 0)
+
+    if SymDim.static_eq?(elem_off, 0) do
+      "    # stage #{st.id}: zero-copy view alias -> b_#{st.src}\n    var b_#{st.out_node} = b_#{st.src}"
+    else
+      # CPU complex buffers are already typed Pointer[ComplexFloat32/64], so elem_off
+      # indexes directly in logical tensor elements.
+      ptr_off = SymDim.to_mojo_int(elem_off)
+
+      "    # stage #{st.id}: zero-copy offset view alias -> b_#{st.src} + #{ptr_off}\n    var b_#{st.out_node} = b_#{st.src}.unsafe_offset(#{ptr_off})"
+    end
   end
 
   defp emit_stage({:reduce, st}, _all_nodes, _buf_map, _v14?) do

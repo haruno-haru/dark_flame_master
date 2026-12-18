@@ -32,6 +32,7 @@ defmodule DarkFlameMaster.Dynamic do
     :threads,
     :fuse_matmul_epilogue,
     :allow_tf32,
+    :apple_metal4_mma,
     :force,
     # Forwarded toolchain / GPU policy options
     :mojo_path,
@@ -153,6 +154,12 @@ defmodule DarkFlameMaster.Dynamic do
     unless is_boolean(allow_tf32?) do
       raise ArgumentError,
             "invalid :allow_tf32 option #{inspect(allow_tf32?)}; expected a boolean"
+    end
+
+    if Keyword.has_key?(opts, :apple_metal4_mma) and
+         not is_boolean(Keyword.get(opts, :apple_metal4_mma)) do
+      raise ArgumentError,
+            "invalid :apple_metal4_mma option #{inspect(Keyword.get(opts, :apple_metal4_mma))}; expected a boolean"
     end
 
     force? = Keyword.get(opts, :force, false)

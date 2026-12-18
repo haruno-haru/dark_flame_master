@@ -404,7 +404,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       refute src_s =~ "_dfm_gpu_flash_decode_combine["
       refute src_s =~ "flash_attention("
 
-      # Long-context masked decode Skv=512 emits Split-K decode + combine + batched kv_mask
+      # Masked decode Skv=512 (<= 2048) uses single-launch BLOCK=512 fast-mask-skip decode (no combine)
       qd_l = Nx.template({2, 16, 1, 128}, :f16)
       kd_l = Nx.template({2, 4, 512, 128}, :f16)
       md_b = Nx.template({2, 1, 1, 1, 512}, :u8)
@@ -426,7 +426,19 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
       src_m = Codegen.GPU.generate(g_dec_m)
       assert src_m =~ "_dfm_gpu_flash_decode_split["
-      assert src_m =~ "_dfm_gpu_flash_decode_combine["
+      assert src_m =~ "block_dim=512"
+      refute src_m =~ "_dfm_gpu_flash_decode_combine["
+
+      # Long-context masked decode Skv=4096 (> 2048) emits Split-K decode + combine
+      kd_xl = Nx.template({2, 4, 4096, 128}, :f16)
+      md_xl = Nx.template({2, 1, 1, 1, 4096}, :u8)
+
+      g_dec_xl =
+        DarkFlameMaster.to_graph(&gqa_decode_masked/4, [qd_l, kd_xl, kd_xl, md_xl], device: :gpu)
+
+      src_xl = Codegen.GPU.generate(g_dec_xl)
+      assert src_xl =~ "_dfm_gpu_flash_decode_split["
+      assert src_xl =~ "_dfm_gpu_flash_decode_combine["
 
       # Arbitrary runtime 4D prefill mask MUST NOT unsafely fuse to FlashAttention
       q4 = Nx.template({2, 4, 64, 64}, :f32)

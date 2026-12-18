@@ -171,6 +171,29 @@ defmodule DarkFlameMaster.GPU do
         except:
             return UInt64(0)
 
+    @export("dfm_gpu_buf_subview")
+    def dfm_gpu_buf_subview(
+        ctx_addr: UInt64,
+        slab_buf_addr: UInt64,
+        offset: Int64,
+        nbytes: Int64,
+    ) abi("C") -> UInt64:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var slab = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(slab_buf_addr))
+            var sz = Int(nbytes) if nbytes > 0 else 1
+            var view = DeviceBuffer[DType.uint8](
+                ctx[],
+                slab[].unsafe_ptr().unsafe_offset(Int(offset)),
+                sz,
+                owning=False,
+            )
+            var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
+            p.unsafe_write(view^)
+            return UInt64(Int(p))
+        except:
+            return UInt64(0)
+
     @export("dfm_gpu_buf_upload")
     def dfm_gpu_buf_upload(ctx_addr: UInt64, buf_addr: UInt64, host_addr: UInt64, nbytes: Int64, do_sync: c_int) abi("C") -> c_int:
         try:
