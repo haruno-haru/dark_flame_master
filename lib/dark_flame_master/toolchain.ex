@@ -1050,25 +1050,47 @@ defmodule DarkFlameMaster.Toolchain do
 
   @spec valid_shared_lib_binary?(String.t()) :: boolean()
   def valid_shared_lib_binary?(path) when is_binary(path) do
-    with {:ok, %File.Stat{type: :regular, size: size}} when size >= 4 <- File.stat(path),
-         {:ok, fd} <- :file.open(path, [:read, :binary, :raw]) do
-      header =
-        try do
-          :file.pread(fd, 0, 4)
-        after
-          :file.close(fd)
+    inspect_shared_lib_binary(path) == :valid
+  end
+
+  @doc false
+  @spec inspect_shared_lib_binary(String.t()) :: :valid | :missing | :invalid
+  def inspect_shared_lib_binary(path) when is_binary(path) do
+    case File.stat(path) do
+      {:ok, %File.Stat{type: :regular, size: size}} when size >= 4 ->
+        case :file.open(path, [:read, :binary, :raw]) do
+          {:ok, fd} ->
+            header =
+              try do
+                :file.pread(fd, 0, 4)
+              after
+                :file.close(fd)
+              end
+
+            case header do
+              # ELF, 64-bit little-endian Mach-O, or universal (fat 32/64) Mach-O.
+              {:ok, <<0x7F, ?E, ?L, ?F>>} -> :valid
+              {:ok, <<0xCF, 0xFA, 0xED, 0xFE>>} -> :valid
+              {:ok, <<0xCA, 0xFE, 0xBA, 0xBE>>} -> :valid
+              {:ok, <<0xCA, 0xFE, 0xBA, 0xBF>>} -> :valid
+              _ -> :invalid
+            end
+
+          {:error, :enoent} ->
+            :missing
+
+          {:error, _} ->
+            :invalid
         end
 
-      case header do
-        # ELF, 64-bit little-endian Mach-O, or universal (fat 32/64) Mach-O.
-        {:ok, <<0x7F, ?E, ?L, ?F>>} -> true
-        {:ok, <<0xCF, 0xFA, 0xED, 0xFE>>} -> true
-        {:ok, <<0xCA, 0xFE, 0xBA, 0xBE>>} -> true
-        {:ok, <<0xCA, 0xFE, 0xBA, 0xBF>>} -> true
-        _ -> false
-      end
-    else
-      _ -> false
+      {:error, :enoent} ->
+        case File.lstat(path) do
+          {:ok, %File.Stat{type: :symlink}} -> :invalid
+          _ -> :missing
+        end
+
+      _ ->
+        :invalid
     end
   end
 
@@ -2562,20 +2584,21 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   defp copy_runtime_lib_immutable!(src, dst, target_dir) do
-    cond do
-      valid_shared_lib_binary?(dst) ->
+    case inspect_shared_lib_binary(dst) do
+      :valid ->
         :ok
 
-      File.exists?(dst) ->
+      :invalid ->
         raise RuntimeError, "corrupt runtime library present at #{dst}"
 
-      true ->
+      :missing ->
         tmp_root = Path.join(target_dir, ".tmp")
         File.mkdir_p!(tmp_root)
         tmp = Path.join(tmp_root, ".rt_#{Path.basename(dst)}_#{random_hex(16)}.tmp")
 
         try do
           File.cp!(src, tmp)
+          File.chmod!(tmp, 0o600)
           sync_and_chmod_readonly!(tmp)
           publish_immutable!(tmp, dst)
         after

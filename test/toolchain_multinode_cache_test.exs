@@ -227,7 +227,10 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
         path
       end)
 
-    assert length(Enum.uniq(paths)) == 1
+    assert length(Enum.uniq(paths)) == 1,
+           "expected all concurrent processes to share one published path, got #{inspect(paths)}:\n" <>
+             Enum.map_join(results, "\n---\n", fn {out, st} -> "[status=#{st}]\n#{out}" end)
+
     [published] = Enum.uniq(paths)
     assert Toolchain.valid_shared_lib_binary?(published)
 
@@ -1530,5 +1533,38 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
     # Even under --all, sibling files/dirs outside ext_priv/node_private MUST remain intact
     assert File.regular?(ext_sibling_file)
     assert File.dir?(ext_sibling_tmp)
+  end
+
+  test "inspect_shared_lib_binary distinguishes missing, valid, corrupt, and broken symlinks" do
+    dir = fresh_dir("dfm_inspect_bin")
+
+    missing = Path.join(dir, "absent.so")
+    assert Toolchain.inspect_shared_lib_binary(missing) == :missing
+    refute Toolchain.valid_shared_lib_binary?(missing)
+
+    elf_path = Path.join(dir, "ok.so")
+    File.write!(elf_path, <<0x7F, ?E, ?L, ?F, 2, 1, 1, 0>>)
+    assert Toolchain.inspect_shared_lib_binary(elf_path) == :valid
+    assert Toolchain.valid_shared_lib_binary?(elf_path)
+
+    macho_path = Path.join(dir, "ok.dylib")
+    File.write!(macho_path, <<0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0>>)
+    assert Toolchain.inspect_shared_lib_binary(macho_path) == :valid
+
+    empty_path = Path.join(dir, "empty.so")
+    File.write!(empty_path, <<>>)
+    assert Toolchain.inspect_shared_lib_binary(empty_path) == :invalid
+
+    bad_path = Path.join(dir, "corrupt.so")
+    File.write!(bad_path, "not-an-elf")
+    assert Toolchain.inspect_shared_lib_binary(bad_path) == :invalid
+
+    subdir = Path.join(dir, "subdir.so")
+    File.mkdir_p!(subdir)
+    assert Toolchain.inspect_shared_lib_binary(subdir) == :invalid
+
+    broken_link = Path.join(dir, "broken.so")
+    :ok = File.ln_s(Path.join(dir, "does_not_exist.so"), broken_link)
+    assert Toolchain.inspect_shared_lib_binary(broken_link) == :invalid
   end
 end
