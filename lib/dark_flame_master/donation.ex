@@ -272,6 +272,14 @@ defmodule DarkFlameMaster.Donation do
        when res_id != nil,
        do: root_of.(res_id) == p_id
 
+  defp direct_inplace_target?(
+         {:custom_kernel, %{spec: %{in_place: [_ | _] = in_place}} = st},
+         p_id,
+         root_of
+       ) do
+    custom_in_place_targets_p?(in_place, st.inputs, p_id, root_of)
+  end
+
   defp direct_inplace_target?(_stage, _p_id, _root_of), do: false
 
   defp in_place_safe_stage?({:put_slice, st}, p_id, out_id, root_of, nodes) do
@@ -417,7 +425,104 @@ defmodule DarkFlameMaster.Donation do
       (st.biases == nil or root_of.(st.biases) != p_id)
   end
 
+  defp in_place_safe_stage?(
+         {:custom_kernel, %{spec: %{in_place: [_ | _] = in_place}} = st},
+         p_id,
+         out_id,
+         root_of,
+         nodes
+       ) do
+    case find_custom_in_place_pair(in_place, st.outputs, out_id) do
+      {:ok, in_idx, mode} ->
+        case fetch_list_at(st.inputs, in_idx) do
+          {:ok, in_id} ->
+            p_node = Map.fetch!(nodes, p_id)
+            out_node = Map.fetch!(nodes, out_id)
+
+            root_of.(in_id) == p_id and
+              no_other_input_aliases?(st.inputs, 0, in_idx, p_id, root_of) and
+              no_node_aliases?(Map.get(st, :scalar_inputs, []), p_id, root_of) and
+              SymDim.mul(Types.shape_size(p_node.shape), Types.byte_width(p_node.type)) ==
+                SymDim.mul(Types.shape_size(out_node.shape), Types.byte_width(out_node.type)) and
+              (mode == :bitcast or
+                 (p_node.shape == out_node.shape and p_node.type == out_node.type))
+
+          :error ->
+            false
+        end
+
+      :none ->
+        false
+    end
+  end
+
   defp in_place_safe_stage?(_stage, _p_id, _out_id, _root_of, _nodes), do: false
+
+  defp custom_in_place_targets_p?([], _inputs, _p_id, _root_of), do: false
+
+  defp custom_in_place_targets_p?([{_out_idx, in_idx, _mode} | rest], inputs, p_id, root_of) do
+    case fetch_list_at(inputs, in_idx) do
+      {:ok, in_id} ->
+        if root_of.(in_id) == p_id,
+          do: true,
+          else: custom_in_place_targets_p?(rest, inputs, p_id, root_of)
+
+      :error ->
+        custom_in_place_targets_p?(rest, inputs, p_id, root_of)
+    end
+  end
+
+  defp custom_in_place_targets_p?([{_out_idx, in_idx} | rest], inputs, p_id, root_of) do
+    custom_in_place_targets_p?([{0, in_idx, :strict} | rest], inputs, p_id, root_of)
+  end
+
+  defp custom_in_place_targets_p?([_ | rest], inputs, p_id, root_of) do
+    custom_in_place_targets_p?(rest, inputs, p_id, root_of)
+  end
+
+  defp find_custom_in_place_pair([], _outputs, _out_id), do: :none
+
+  defp find_custom_in_place_pair([{out_idx, in_idx, mode} | rest], outputs, out_id) do
+    case fetch_list_at(outputs, out_idx) do
+      {:ok, ^out_id} -> {:ok, in_idx, mode}
+      _ -> find_custom_in_place_pair(rest, outputs, out_id)
+    end
+  end
+
+  defp find_custom_in_place_pair([{out_idx, in_idx} | rest], outputs, out_id) do
+    case fetch_list_at(outputs, out_idx) do
+      {:ok, ^out_id} -> {:ok, in_idx, :strict}
+      _ -> find_custom_in_place_pair(rest, outputs, out_id)
+    end
+  end
+
+  defp find_custom_in_place_pair([_ | rest], outputs, out_id) do
+    find_custom_in_place_pair(rest, outputs, out_id)
+  end
+
+  defp fetch_list_at([head | _rest], 0), do: {:ok, head}
+
+  defp fetch_list_at([_head | rest], idx) when is_integer(idx) and idx > 0 do
+    fetch_list_at(rest, idx - 1)
+  end
+
+  defp fetch_list_at(_, _), do: :error
+
+  defp no_other_input_aliases?([], _idx, _target_idx, _p_id, _root_of), do: true
+
+  defp no_other_input_aliases?([_nid | rest], idx, idx, p_id, root_of) do
+    no_other_input_aliases?(rest, idx + 1, idx, p_id, root_of)
+  end
+
+  defp no_other_input_aliases?([nid | rest], idx, target_idx, p_id, root_of) do
+    root_of.(nid) != p_id and no_other_input_aliases?(rest, idx + 1, target_idx, p_id, root_of)
+  end
+
+  defp no_node_aliases?([], _p_id, _root_of), do: true
+
+  defp no_node_aliases?([nid | rest], p_id, root_of) do
+    root_of.(nid) != p_id and no_node_aliases?(rest, p_id, root_of)
+  end
 
   defp collect_alias_map(stages, acc) do
     Enum.reduce(stages, acc, fn
@@ -572,5 +677,7 @@ defmodule DarkFlameMaster.Donation do
   defp stage_reads({:gather, st}), do: [st.input, st.indices]
   defp stage_reads({:indexed_scatter, st}), do: [st.target, st.indices, st.updates]
   defp stage_reads({:concatenate, st}), do: Enum.map(st.inputs, & &1.id)
-  defp stage_reads({:custom_kernel, st}), do: st.inputs
+
+  defp stage_reads({:custom_kernel, st}),
+    do: st.inputs ++ Map.get(st, :scalar_inputs, [])
 end

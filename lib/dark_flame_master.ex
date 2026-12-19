@@ -412,10 +412,24 @@ defmodule DarkFlameMaster do
       * `:imports` - Optional list of extra Mojo import lines (e.g. `["from max.gpu import barrier"]`).
       * `:dynamic_args` - Optional list of integer runtime dimension arguments passed as trailing `Int64`
         parameters to both `:gpu` and `:cpu` custom kernels (enabling symbolic dynamic shapes with `compile/3`).
-      * `:fallback` - Optional Elixir/Nx function with arity `length(inputs)` used by non-DFM compilers
-        or when compiling for a device without custom Mojo code (its return value must match `:output`).
+      * `:scalars` - Optional list of up to 64 0-D scalar tensors (or numbers, auto-wrapped on host) passed by value
+        after output pointers and before `:dynamic_args`: `[inputs..., outputs..., scalars..., dynamic_args...]`.
+        Supports `f32`, `f64`, `f16`, `bf16`, `s8`, `s16`, `s32`, `s64`, `u8`, `u16`, `u32`, `u64` with zero
+        recompilation. GPU kernel bodies (`:gpu`) read both host and device-resident scalars with zero GPU->CPU sync;
+        inside custom host `:gpu_launch` blocks, scalars are bound as `scalar_0`, `scalar_1`, ... (reading a
+        device-resident scalar on the host synchronizes the stream).
+      * `:in_place` - Opt-in in-place buffer donation declaration for outputs reusing donated inputs:
+        `true` (shorthand for `[{0, 0}]` on single-output kernels), `[{out_idx, in_idx}, ...]` (strict
+        shape and type match), or `[{out_idx, in_idx, :bitcast}]` (equal byte size reinterpretation).
+      * `:zero_outputs` - Zero-initialize output buffer(s) before kernel launch (`true` or `[out_idx, ...]`).
+        Mutually exclusive with `:in_place` output indices.
+      * `:custom_grad` - First-class reverse-mode gradient rule: `fun` (shorthand for `{inputs, fun}`) or
+        `{grad_inputs, fun}` where `fun` has arity 1 (`fn g -> grads end`) or arity 2 (`fn ans, g -> grads end`).
+        Takes precedence over `:fallback` for differentiation.
+      * `:fallback` - Optional Elixir/Nx function with arity `length(inputs) + length(scalars)` used by
+        non-DFM compilers or when compiling for a device without custom Mojo code (its return value must match `:output`).
         When omitted, non-DFM compilers raise `RuntimeError` at execution time and `Nx.Defn.grad/1`
-        raises `ArgumentError`.
+        raises `ArgumentError` unless `:custom_grad` is provided.
       * `:name` - Optional human-readable label for IR inspection and generated Mojo comments.
 
   ## Example

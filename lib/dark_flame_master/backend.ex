@@ -416,11 +416,14 @@ defmodule DarkFlameMaster.Backend do
 
     if CustomKernel.supports_target?(spec, device) do
       out_tmpl = out_template_deep(output)
+      preserve? = device == :gpu and spec.in_place != []
+      prepared_args = prepare_custom_kernel_block_args(args, spec, preserve?)
 
       jit_op(
         target,
         fn arg_tuple -> Nx.block(spec, Tuple.to_list(arg_tuple), out_tmpl, fun) end,
-        [List.to_tuple(clear_donatable_deep(args))]
+        [List.to_tuple(prepared_args)],
+        preserve?
       )
       |> clear_donatable_deep()
     else
@@ -479,6 +482,44 @@ defmodule DarkFlameMaster.Backend do
     safe_args = clear_donatable_deep(args)
     apply(fun, [struct | safe_args]) |> clear_donatable_deep()
   end
+
+  defp prepare_custom_kernel_block_args(args, _spec, false), do: clear_donatable_deep(args)
+
+  defp prepare_custom_kernel_block_args([input_tuple | rest], %CustomKernel{} = spec, true)
+       when is_tuple(input_tuple) do
+    elems = Tuple.to_list(input_tuple)
+    target_in_idxs = MapSet.new(spec.in_place, &elem(&1, 1))
+
+    ref_counts =
+      Enum.reduce(elems, %{}, fn
+        %T{data: %__MODULE__{device: :gpu, ref: ref}}, acc ->
+          Map.update(acc, ref, 1, &(&1 + 1))
+
+        _, acc ->
+          acc
+      end)
+
+    prepared_elems =
+      elems
+      |> Enum.with_index()
+      |> Enum.map(fn {el, idx} ->
+        case el do
+          %T{donatable?: true, data: %__MODULE__{device: :gpu, ref: ref}} ->
+            if MapSet.member?(target_in_idxs, idx) and Map.get(ref_counts, ref, 0) == 1 do
+              el
+            else
+              clear_donatable_deep(el)
+            end
+
+          other ->
+            clear_donatable_deep(other)
+        end
+      end)
+
+    [List.to_tuple(prepared_elems) | clear_donatable_deep(rest)]
+  end
+
+  defp prepare_custom_kernel_block_args(args, _spec, true), do: clear_donatable_deep(args)
 
   ## Zero-Copy Views (reshape / squeeze)
 

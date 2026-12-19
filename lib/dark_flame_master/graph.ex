@@ -2871,12 +2871,17 @@ defmodule DarkFlameMaster.Graph do
          }}
 
       :custom_kernel ->
+        n_scalars = Map.get(node.spec, :scalar_count, 0)
+        n_main = length(node.args) - n_scalars
+        {main_inputs, scalar_inputs} = Enum.split(node.args, n_main)
+
         {:custom_kernel,
          %{
            id: stage_id,
            out_node: nid,
            outputs: node.output_ids,
-           inputs: node.args,
+           inputs: main_inputs,
+           scalar_inputs: scalar_inputs,
            spec: node.spec,
            out_shape: node.shape,
            type: node.type,
@@ -3454,7 +3459,9 @@ defmodule DarkFlameMaster.Graph do
   defp stage_input_ids({:concatenate, st}), do: Enum.map(st.inputs, & &1.id)
   defp stage_input_ids({:cond, st}), do: st.inputs
   defp stage_input_ids({:while, st}), do: st.inputs
-  defp stage_input_ids({:custom_kernel, st}), do: st.inputs
+
+  defp stage_input_ids({:custom_kernel, st}),
+    do: st.inputs ++ Map.get(st, :scalar_inputs, [])
 
   defp simple_float_gemm?(st) do
     tuple_size(st.lhs_shape) == 2 and tuple_size(st.rhs_shape) == 2 and

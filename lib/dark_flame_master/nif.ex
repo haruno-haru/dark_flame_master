@@ -51,7 +51,23 @@ defmodule DarkFlameMaster.NIF do
   def gpu_device_count(_rt_handle), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_device_info(reference(), non_neg_integer()) :: {:ok, map()} | {:error, binary()}
-  def gpu_device_info(_rt_handle, _device_id), do: :erlang.nif_error(:nif_not_loaded)
+  def gpu_device_info(rt_handle, device_id) do
+    ref = make_ref()
+
+    case gpu_device_info_async(rt_handle, device_id, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_device_info_async(_rt_handle, _device_id, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_init_runtime(
           reference(),
@@ -95,7 +111,7 @@ defmodule DarkFlameMaster.NIF do
       ),
       do: :erlang.nif_error(:nif_not_loaded)
 
-  ## Persistent GPU Runtime, Buffers & Execution
+  ## Persistent GPU Runtime, Buffers, Streams & Execution
 
   @spec gpu_load_kernel(reference(), binary()) ::
           {:ok, reference()}
@@ -103,8 +119,24 @@ defmodule DarkFlameMaster.NIF do
              :runtime_not_locked
              | {:foreign_runtime, binary()}
              | {:dlopen_failed, binary()}
+             | {:kernel_error, integer()}
              | binary()}
-  def gpu_load_kernel(_gpu_ctx, _path), do: :erlang.nif_error(:nif_not_loaded)
+  def gpu_load_kernel(gpu_ctx, path) do
+    ref = make_ref()
+
+    case gpu_load_kernel_async(gpu_ctx, path, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_load_kernel_async(_gpu_ctx, _path, _ref), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_from_binary(reference(), binary()) ::
           {:ok, reference()}
@@ -112,12 +144,56 @@ defmodule DarkFlameMaster.NIF do
              {:oom_hard | :oom_retry, non_neg_integer()}
              | {:kernel_error, integer()}
              | binary()}
-  def gpu_from_binary(_gpu_ctx, _binary), do: :erlang.nif_error(:nif_not_loaded)
+  def gpu_from_binary(gpu_ctx, binary) do
+    ref = make_ref()
+
+    case gpu_from_binary_async(gpu_ctx, binary, ref) do
+      :use_dirty_cpu ->
+        case gpu_from_binary_dirty_cpu(gpu_ctx, binary, ref) do
+          :pending ->
+            receive do
+              {^ref, reply} -> reply
+            end
+
+          other ->
+            other
+        end
+
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_from_binary_async(_gpu_ctx, _binary, _ref), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc false
+  def gpu_from_binary_dirty_cpu(_gpu_ctx, _binary, _ref), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_to_binary(reference(), :all | non_neg_integer()) ::
           {:ok, binary()}
           | {:error, :buffer_deallocated | {:kernel_error, integer()} | binary()}
-  def gpu_to_binary(_gpu_buf, _byte_limit), do: :erlang.nif_error(:nif_not_loaded)
+  def gpu_to_binary(gpu_buf, byte_limit) do
+    ref = make_ref()
+
+    case gpu_to_binary_async(gpu_buf, byte_limit, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_to_binary_async(_gpu_buf, _byte_limit, _ref), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_alias(reference()) ::
           {:ok, reference()} | {:error, :buffer_deallocated | binary()}
@@ -128,47 +204,339 @@ defmodule DarkFlameMaster.NIF do
 
   @spec gpu_invoke(
           reference(),
-          [reference() | binary()],
+          [reference() | binary() | {:scalar, non_neg_integer()}],
           [non_neg_integer()],
           non_neg_integer(),
           tuple(),
           :device | :device_async | :host,
-          [integer()]
+          [integer()],
+          non_neg_integer()
         ) ::
           {:ok, [reference() | binary()]}
           | {:error,
              {:oom_hard | :oom_retry, non_neg_integer()}
              | :buffer_deallocated
              | :device_mismatch
+             | :invalid_stream
              | {:kernel_error, integer()}
              | binary()}
+  @max_causal_sync_retries 8
+
   def gpu_invoke(
+        gpu_kernel,
+        inputs,
+        out_sizes,
+        scratch_bytes,
+        dims_tuple,
+        mode,
+        donations \\ [],
+        stream_idx \\ 0
+      ) do
+    do_gpu_invoke(
+      gpu_kernel,
+      inputs,
+      out_sizes,
+      scratch_bytes,
+      dims_tuple,
+      mode,
+      donations,
+      stream_idx,
+      @max_causal_sync_retries
+    )
+  end
+
+  defp do_gpu_invoke(
+         gpu_kernel,
+         inputs,
+         out_sizes,
+         scratch_bytes,
+         dims_tuple,
+         mode,
+         donations,
+         stream_idx,
+         attempts_left
+       ) do
+    ref = make_ref()
+
+    case gpu_invoke_async(
+           gpu_kernel,
+           inputs,
+           out_sizes,
+           scratch_bytes,
+           dims_tuple,
+           mode,
+           donations,
+           stream_idx,
+           ref
+         ) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      {:need_sync, sync_pairs} when attempts_left > 1 ->
+        case sync_causal_pairs(gpu_kernel, sync_pairs) do
+          :ok ->
+            do_gpu_invoke(
+              gpu_kernel,
+              inputs,
+              out_sizes,
+              scratch_bytes,
+              dims_tuple,
+              mode,
+              donations,
+              stream_idx,
+              attempts_left - 1
+            )
+
+          error ->
+            error
+        end
+
+      {:need_sync, _sync_pairs} when attempts_left == 1 ->
+        case gpu_sync(gpu_kernel) do
+          :ok ->
+            do_gpu_invoke(
+              gpu_kernel,
+              inputs,
+              out_sizes,
+              scratch_bytes,
+              dims_tuple,
+              mode,
+              donations,
+              stream_idx,
+              0
+            )
+
+          error ->
+            error
+        end
+
+      {:need_sync, _sync_pairs} ->
+        {:error, "cross-stream causal barrier retry limit exceeded"}
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_invoke_async(
         _gpu_kernel,
         _inputs,
         _out_sizes,
         _scratch_bytes,
         _dims_tuple,
         _mode,
-        _donations \\ []
+        _donations,
+        _stream_idx,
+        _ref
       ),
       do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec gpu_sync(reference()) :: :ok | {:error, {:kernel_error, integer()}}
-  def gpu_sync(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+  @spec gpu_sync(reference()) :: :ok | {:error, {:kernel_error, integer()} | :invalid_stream}
+  def gpu_sync(dev_or_kernel) do
+    ns = gpu_stream_count(dev_or_kernel)
+
+    if ns <= 1 do
+      gpu_sync_to_seq(dev_or_kernel, 0, 0)
+    else
+      pending =
+        for idx <- 0..(ns - 1)//1 do
+          ref = make_ref()
+          {ref, gpu_sync_to_seq_async(dev_or_kernel, idx, 0, ref)}
+        end
+
+      sync_res =
+        Enum.reduce(pending, :ok, fn {ref, status}, acc ->
+          reply =
+            case status do
+              :pending ->
+                receive do
+                  {^ref, r} -> r
+                end
+
+              other ->
+                other
+            end
+
+          if acc == :ok, do: reply, else: acc
+        end)
+
+      # Run a post-sync drain on Stream 0 once all streams have completed so any retired
+      # buffers re-queued while another stream was still finishing are immediately reclaimed.
+      if sync_res == :ok do
+        gpu_sync_to_seq(dev_or_kernel, 0, 0)
+      else
+        sync_res
+      end
+    end
+  end
+
+  @spec gpu_sync_to_seq(reference(), non_neg_integer(), non_neg_integer()) ::
+          :ok | {:error, {:kernel_error, integer()} | :invalid_stream}
+  def gpu_sync_to_seq(dev_or_kernel, stream_idx, target_seq) do
+    ref = make_ref()
+
+    case gpu_sync_to_seq_async(dev_or_kernel, stream_idx, target_seq, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_sync_to_seq_async(_dev_or_kernel, _stream_idx, _target_seq, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_clear_cache(reference()) :: :ok
-  def gpu_clear_cache(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+  def gpu_clear_cache(gpu_ctx) do
+    ns = gpu_stream_count(gpu_ctx)
+
+    if ns <= 1 do
+      ref = make_ref()
+
+      case gpu_clear_cache_async(gpu_ctx, 0, ref) do
+        :pending ->
+          receive do
+            {^ref, reply} -> reply
+          end
+
+        other ->
+          other
+      end
+    else
+      _ = gpu_sync(gpu_ctx)
+
+      for idx <- 0..(ns - 1)//1 do
+        ref = make_ref()
+
+        case gpu_clear_cache_async(gpu_ctx, idx, ref) do
+          :pending ->
+            receive do
+              {^ref, _reply} -> :ok
+            end
+
+          _ ->
+            :ok
+        end
+      end
+
+      :ok
+    end
+  end
+
+  @doc false
+  def gpu_clear_cache_async(_gpu_ctx, _stream_idx, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_reset_peak_memory(reference()) :: :ok
   def gpu_reset_peak_memory(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec gpu_set_limits(reference(), integer(), integer()) :: :ok
-  def gpu_set_limits(_gpu_ctx, _memory_limit, _cache_limit),
+  @spec gpu_set_limits(reference(), integer(), integer()) :: :ok | {:error, binary()}
+  def gpu_set_limits(gpu_ctx, memory_limit, cache_limit) do
+    ref = make_ref()
+
+    case gpu_set_limits_async(gpu_ctx, memory_limit, cache_limit, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_set_limits_async(_gpu_ctx, _memory_limit, _cache_limit, _ref),
     do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_counters(reference()) :: map()
   def gpu_counters(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec gpu_memory_info(reference()) :: map() | {:error, binary()}
-  def gpu_memory_info(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+  def gpu_memory_info(gpu_ctx) do
+    ref = make_ref()
+
+    case gpu_memory_info_async(gpu_ctx, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_memory_info_async(_gpu_ctx, _ref), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_stream_count(reference()) :: pos_integer()
+  def gpu_stream_count(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_max_streams(reference()) :: pos_integer()
+  def gpu_max_streams(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_get_stream(reference(), non_neg_integer()) ::
+          {:ok, reference()} | {:error, :invalid_stream | binary()}
+  def gpu_get_stream(_gpu_ctx, _stream_idx), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_create_stream(reference()) ::
+          {:ok, reference(), pos_integer()}
+          | {:error, :single_stream_backend | :invalid_stream | binary()}
+  def gpu_create_stream(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_sync_stream(reference()) ::
+          :ok | {:error, {:kernel_error, integer()} | :invalid_stream | binary()}
+  def gpu_sync_stream(stream_ref) do
+    ref = make_ref()
+
+    case gpu_sync_stream_async(stream_ref, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_sync_stream_async(_stream_ref, _ref), do: :erlang.nif_error(:nif_not_loaded)
+
+  defp sync_causal_pairs(_target, []), do: :ok
+
+  defp sync_causal_pairs(target, [{stream_idx, seq}]) do
+    gpu_sync_to_seq(target, stream_idx, seq)
+  end
+
+  defp sync_causal_pairs(target, sync_pairs) do
+    pending =
+      Enum.map(sync_pairs, fn {stream_idx, seq} ->
+        ref = make_ref()
+        {ref, gpu_sync_to_seq_async(target, stream_idx, seq, ref)}
+      end)
+
+    Enum.reduce(pending, :ok, fn {ref, status}, acc ->
+      reply =
+        case status do
+          :pending ->
+            receive do
+              {^ref, r} -> r
+            end
+
+          other ->
+            other
+        end
+
+      if acc == :ok, do: reply, else: acc
+    end)
+  end
 end

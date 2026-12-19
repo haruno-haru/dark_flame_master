@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.Codegen.GPU do
   @moduledoc false
 
-  alias DarkFlameMaster.{Graph, SymDim, Types}
+  alias DarkFlameMaster.{CustomKernel, Graph, SymDim, Types}
   alias DarkFlameMaster.Codegen.Ops
 
   @block_1d 256
@@ -19,10 +19,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
 
+    scalar_only_ids = scalar_only_input_ids(graph)
+
     cg_ctx = %{
       apple_fb?: apple_fb?,
       apple_m5_mma?: apple_m5_mma?,
-      allow_tf32?: allow_tf32?
+      allow_tf32?: allow_tf32?,
+      scalar_only_ids: scalar_only_ids
     }
 
     uses_smem? = uses_shared_memory?(graph)
@@ -122,11 +125,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_apple_conv2d? = String.contains?(launches_blob, "enqueue_apple_conv2d[")
     uses_conv_im2col_params? = String.contains?(launches_blob, "ConvIm2colParams(")
     uses_index_list? = String.contains?(launches_blob, "IndexList[")
-    uses_static_tuple? = String.contains?(kernels_code, "StaticTuple[")
+
+    uses_static_tuple? =
+      String.contains?(kernels_code, "StaticTuple[") or
+        String.contains?(launches_blob, "StaticTuple[")
+
     uses_fa_builtin? = String.contains?(launches_blob, "flash_attention(")
     uses_mha_naive? = String.contains?(launches_blob, "mha_gpu_naive(")
     uses_warp? = String.contains?(kernels_code, "warp_sum(")
-    uses_warp_size? = uses_warp? or String.contains?(kernels_code, "WARP_SIZE")
+
+    uses_warp_size? =
+      uses_warp? or String.contains?(kernels_code, "WARP_SIZE") or
+        String.contains?(launches_blob, "WARP_SIZE")
 
     uses_accel_arch? =
       String.contains?(launches_blob, "_accelerator_arch()") or
@@ -134,9 +144,23 @@ defmodule DarkFlameMaster.Codegen.GPU do
         String.contains?(helper_defs, "_accelerator_arch()")
 
     uses_bitcast? =
-      uses_bitcast? or Regex.match?(~r/(?<![A-Za-z0-9_])bitcast\[/, kernels_code)
+      uses_bitcast? or MapSet.size(scalar_only_ids) > 0 or
+        Regex.match?(~r/(?<![A-Za-z0-9_])bitcast\[/, kernels_code) or
+        Regex.match?(~r/(?<![A-Za-z0-9_])bitcast\[/, launches_blob)
 
-    uses_smem? = uses_smem? or String.contains?(kernels_code, "stack_allocation[")
+    uses_atomic? =
+      uses_atomic? or String.contains?(kernels_code, "Atomic[") or
+        String.contains?(launches_blob, "_fa_warmed_")
+
+    uses_ext_mem? = String.contains?(kernels_code, "external_memory[")
+    uses_stack_alloc? = uses_smem? or String.contains?(kernels_code, "stack_allocation[")
+
+    uses_barrier? =
+      uses_stack_alloc? or uses_ext_mem? or String.contains?(kernels_code, "barrier()")
+
+    uses_addr_space? =
+      uses_stack_alloc? or uses_ext_mem? or String.contains?(kernels_code, "AddressSpace.")
+
     uses_tile_tensor? = String.contains?(launches_blob, "TileTensor(")
 
     fa_masks =
@@ -193,7 +217,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         else: nil
 
     memory_import =
-      if uses_smem?,
+      if uses_stack_alloc?,
         do: "from std.memory import alloc, Layout, stack_allocation",
         else: "from std.memory import alloc, Layout"
 
@@ -201,7 +225,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
       ["block_idx", "block_dim", "thread_idx"] ++
         if(String.contains?(kernels_code, "grid_dim."), do: ["grid_dim"], else: []) ++
         if(String.contains?(kernels_code, "lane_id()"), do: ["lane_id"], else: []) ++
-        if(uses_smem?, do: ["barrier"], else: [])
+        if(uses_barrier?, do: ["barrier"], else: [])
+
+    gpu_mem_syms =
+      [
+        if(uses_addr_space?, do: "AddressSpace"),
+        if(uses_ext_mem?, do: "external_memory")
+      ]
+      |> Enum.reject(&is_nil/1)
 
     uses_apple_mma_op? = String.contains?(kernels_code, "_mma_apple_transposable(")
 
@@ -248,7 +279,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           ),
           if(uses_warp_size?, do: "from max.gpu.globals import WARP_SIZE"),
           if(uses_warp?, do: "from max.gpu.primitives.warp import sum as warp_sum"),
-          if(uses_smem?, do: "from max.gpu.memory import AddressSpace"),
+          if(gpu_mem_syms != [],
+            do: "from max.gpu.memory import #{Enum.join(gpu_mem_syms, ", ")}"
+          ),
           if(uses_accel_arch?, do: "from std.sys.info import _accelerator_arch"),
           if(utils_syms != [], do: "from std.utils import #{Enum.join(utils_syms, ", ")}"),
           layout_import,
@@ -278,11 +311,65 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.filter(&String.contains?(launches_blob, "_fa_warmed_#{&1}"))
 
     state_struct = emit_state_struct(cached_kernels, hip_custom_kernels, fa_stage_ids)
-    lifecycle_fns = emit_lifecycle_entry(graph, launch_stmts, scratch, cached_kernels)
+
+    lifecycle_fns =
+      emit_lifecycle_entry(graph, launch_stmts, scratch, cached_kernels, scalar_only_ids)
 
     [imports, helper_defs, kernels_code, state_struct, lifecycle_fns]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
+  end
+
+  @doc false
+  @spec scalar_only_input_ids(Graph.t()) :: MapSet.t(integer())
+  def scalar_only_input_ids(%Graph{} = graph) do
+    output_ids = MapSet.new(graph.outputs, & &1.node_id)
+    supported = CustomKernel.supported_scalar_types()
+
+    candidate_ids =
+      graph.inputs
+      |> Enum.filter(fn inp ->
+        inp.shape == {} and inp.type in supported and not MapSet.member?(output_ids, inp.node_id)
+      end)
+      |> MapSet.new(& &1.node_id)
+
+    if MapSet.size(candidate_ids) == 0 do
+      MapSet.new()
+    else
+      all_stages = Graph.all_stages(graph)
+
+      {scalar_used, non_scalar_used} =
+        Enum.reduce(all_stages, {MapSet.new(), output_ids}, fn stage, {sc_acc, ns_acc} ->
+          case stage do
+            {:custom_kernel, st} ->
+              sc_acc = Enum.reduce(Map.get(st, :scalar_inputs, []), sc_acc, &MapSet.put(&2, &1))
+              ns_acc = Enum.reduce(st.inputs, ns_acc, &MapSet.put(&2, &1))
+              {sc_acc, ns_acc}
+
+            {:cond, st} ->
+              out_refs =
+                Enum.flat_map(st.clauses, fn c ->
+                  c.pred_sub.output_ids ++ c.branch_sub.output_ids
+                end) ++ st.else_sub.output_ids
+
+              ns_acc = Enum.reduce(out_refs, ns_acc, &MapSet.put(&2, &1))
+              {sc_acc, ns_acc}
+
+            {:while, st} ->
+              out_refs = st.init_ids ++ st.cond_sub.output_ids ++ st.body_sub.output_ids
+              ns_acc = Enum.reduce(out_refs, ns_acc, &MapSet.put(&2, &1))
+              {sc_acc, ns_acc}
+
+            other ->
+              ns_acc = Enum.reduce(stage_reads(other), ns_acc, &MapSet.put(&2, &1))
+              {sc_acc, ns_acc}
+          end
+        end)
+
+      candidate_ids
+      |> MapSet.intersection(scalar_used)
+      |> MapSet.difference(non_scalar_used)
+    end
   end
 
   @doc """
@@ -1115,7 +1202,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_reads({:concatenate, st}), do: Enum.map(st.inputs, & &1.id)
   defp stage_reads({:cond, st}), do: st.inputs
   defp stage_reads({:while, st}), do: st.inputs
-  defp stage_reads({:custom_kernel, st}), do: st.inputs
+
+  defp stage_reads({:custom_kernel, st}),
+    do: st.inputs ++ Map.get(st, :scalar_inputs, [])
 
   defp collect_stage_nested_buffers({:cond, st}) do
     subs =
@@ -1377,12 +1466,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     fa_fields =
       Enum.map_join(fa_stage_ids, "\n", fn id ->
-        "    var _fa_warmed_#{id}: Bool"
+        "    var _fa_warmed_#{id}: Atomic[Int32]"
       end)
 
     fa_inits =
       Enum.map_join(fa_stage_ids, "\n", fn id ->
-        "        self._fa_warmed_#{id} = False"
+        "        self._fa_warmed_#{id} = Atomic[Int32](Int32(0))"
       end)
 
     fields_block =
@@ -1457,18 +1546,47 @@ defmodule DarkFlameMaster.Codegen.GPU do
     |> String.trim_trailing()
   end
 
-  defp emit_lifecycle_entry(graph, launch_stmts, scratch, cached_kernels) do
-    in_views =
-      Enum.map_join(graph.inputs, "\n", fn inp ->
-        dt = Types.buffer_dtype(inp.type)
-        sc = Types.buffer_scalar(inp.type)
-        cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(inp.size), inp.type))
+  defp emit_lifecycle_entry(graph, launch_stmts, scratch, cached_kernels, scalar_only_ids) do
+    needs_sptr? =
+      not SymDim.static_eq?(scratch.total_bytes, 0) or MapSet.size(scalar_only_ids) > 0
 
+    scratch_bind =
+      if needs_sptr? do
         """
-                var _raw_in_#{inp.node_id} = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(dev_ins[unsafe_offset=#{inp.slot}]))
-                var d_#{inp.node_id} = DeviceBuffer[#{dt}](ctx[], _raw_in_#{inp.node_id}[].unsafe_ptr().unsafe_bitcast[#{sc}](), #{cnt}, owning=False)
+                var _raw_scratch = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(scratch_addr))
+                var _sptr = _raw_scratch[].unsafe_ptr()
         """
         |> String.trim_trailing()
+      else
+        "        _ = scratch_addr"
+      end
+
+    in_views =
+      Enum.map_join(graph.inputs, "\n", fn inp ->
+        if MapSet.member?(scalar_only_ids, inp.node_id) do
+          sc = Types.mojo_scalar(inp.type)
+
+          """
+                  var _sc_on_dev_#{inp.node_id}: UInt64 = UInt64(0)
+                  var _sc_bits_#{inp.node_id}: UInt64 = scalars_ptr[unsafe_offset=#{inp.slot}]
+                  var _sc_ptr_#{inp.node_id} = Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_sptr))
+                  if dev_ins[unsafe_offset=#{inp.slot}] != 0:
+                      var _raw_in_#{inp.node_id} = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(dev_ins[unsafe_offset=#{inp.slot}]))
+                      _sc_on_dev_#{inp.node_id} = UInt64(1)
+                      _sc_ptr_#{inp.node_id} = Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_raw_in_#{inp.node_id}[].unsafe_ptr()))
+          """
+          |> String.trim_trailing()
+        else
+          dt = Types.buffer_dtype(inp.type)
+          sc = Types.buffer_scalar(inp.type)
+          cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(inp.size), inp.type))
+
+          """
+                  var _raw_in_#{inp.node_id} = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(dev_ins[unsafe_offset=#{inp.slot}]))
+                  var d_#{inp.node_id} = DeviceBuffer[#{dt}](ctx[], _raw_in_#{inp.node_id}[].unsafe_ptr().unsafe_bitcast[#{sc}](), #{cnt}, owning=False)
+          """
+          |> String.trim_trailing()
+        end
       end)
 
     out_views =
@@ -1495,17 +1613,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         "        var d_#{out.node_id} = DeviceBuffer[#{dt}](ctx[], _raw_out_#{out.slot}[].unsafe_ptr().unsafe_bitcast[#{sc}](), #{cnt}, owning=False)"
       end)
-
-    scratch_bind =
-      if not SymDim.static_eq?(scratch.total_bytes, 0) do
-        """
-                var _raw_scratch = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(scratch_addr))
-                var _sptr = _raw_scratch[].unsafe_ptr()
-        """
-        |> String.trim_trailing()
-      else
-        "        _ = scratch_addr"
-      end
 
     all_scratch_bufs =
       (graph.temp_buffers ++ Enum.flat_map(graph.stages, &collect_stage_nested_buffers/1))
@@ -1569,10 +1676,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     body_sections =
       [
+        scratch_bind,
         in_views,
         out_views,
         primary_out_aliases,
-        scratch_bind,
         temp_views,
         fn_binds,
         launches,
@@ -1594,7 +1701,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end
 
     exec_body =
-      (["        _ = st"] ++ dim_header ++ body_sections)
+      (["        _ = st", "        _ = scalars_ptr"] ++ dim_header ++ body_sections)
       |> Enum.join("\n")
 
     """
@@ -1616,6 +1723,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         scratch_addr: UInt64,
         dev_ins: Pointer[UInt64, MutAnyOrigin],
         dev_outs: Pointer[UInt64, MutAnyOrigin],
+        scalars_ptr: Pointer[UInt64, MutAnyOrigin],
         dims_ptr: Pointer[Int64, MutAnyOrigin],
         num_dims: Int64,
         do_sync: c_int,
@@ -1951,8 +2059,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     emit_gpu_while(st, all_nodes, scratch, cg_ctx)
   end
 
-  defp emit_stage_kernel({:custom_kernel, st}, all_nodes, _scratch, _cg_ctx) do
-    emit_gpu_custom_kernel(st, all_nodes)
+  defp emit_stage_kernel({:custom_kernel, st}, all_nodes, _scratch, cg_ctx) do
+    emit_gpu_custom_kernel(st, all_nodes, cg_ctx)
   end
 
   defp dev_arg(id, type) do
@@ -10373,10 +10481,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     """
     if ctx[].api() == "hip":
                 ctx[].synchronize()
-                if not st[]._fa_warmed_#{st_id}:
+                if st[]._fa_warmed_#{st_id}.load() == Int32(0):
                     #{call_str}
                     ctx[].synchronize()
-                    st[]._fa_warmed_#{st_id} = True
+                    st[]._fa_warmed_#{st_id}.store(Int32(1))
             #{call_str}
             if ctx[].api() == "hip":
                 ctx[].synchronize()
@@ -10989,8 +11097,35 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kernel, launch}
   end
 
-  defp emit_gpu_custom_kernel(st, all_nodes) do
+  defp decode_scalar_bits(bits_expr, {:f, 32}),
+    do: "bitcast[DType.float32, 1](UInt32(#{bits_expr}))"
+
+  defp decode_scalar_bits(bits_expr, {:f, 64}), do: "bitcast[DType.float64, 1](#{bits_expr})"
+
+  defp decode_scalar_bits(bits_expr, {:f, 16}),
+    do: "bitcast[DType.float16, 1](UInt16(#{bits_expr}))"
+
+  defp decode_scalar_bits(bits_expr, {:bf, 16}),
+    do: "bitcast[DType.bfloat16, 1](UInt16(#{bits_expr}))"
+
+  defp decode_scalar_bits(bits_expr, {:s, 8}), do: "bitcast[DType.int8, 1](UInt8(#{bits_expr}))"
+
+  defp decode_scalar_bits(bits_expr, {:s, 16}),
+    do: "bitcast[DType.int16, 1](UInt16(#{bits_expr}))"
+
+  defp decode_scalar_bits(bits_expr, {:s, 32}),
+    do: "bitcast[DType.int32, 1](UInt32(#{bits_expr}))"
+
+  defp decode_scalar_bits(bits_expr, {:s, 64}), do: "bitcast[DType.int64, 1](#{bits_expr})"
+  defp decode_scalar_bits(bits_expr, {:u, 8}), do: "UInt8(#{bits_expr})"
+  defp decode_scalar_bits(bits_expr, {:u, 16}), do: "UInt16(#{bits_expr})"
+  defp decode_scalar_bits(bits_expr, {:u, 32}), do: "UInt32(#{bits_expr})"
+  defp decode_scalar_bits(bits_expr, {:u, 64}), do: bits_expr
+
+  defp emit_gpu_custom_kernel(st, all_nodes, cg_ctx) do
     spec = st.spec
+    scalar_inputs = Map.get(st, :scalar_inputs, [])
+    scalar_only_ids = Map.get(cg_ctx, :scalar_only_ids, MapSet.new())
 
     {kernel_def, kname} =
       if is_binary(spec.gpu) do
@@ -11000,7 +11135,30 @@ defmodule DarkFlameMaster.Codegen.GPU do
         {"", nil}
       end
 
-    launch =
+    zero_stmts =
+      Map.get(spec, :zero_outputs, [])
+      |> Enum.flat_map(fn out_idx ->
+        oid = Enum.at(st.outputs, out_idx)
+        out_node = Map.fetch!(all_nodes, oid)
+        nbytes = Types.byte_size(out_node.shape, out_node.type)
+
+        cond do
+          SymDim.static_eq?(nbytes, 0) ->
+            []
+
+          SymDim.always_positive?(nbytes) ->
+            [
+              "        ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], d_#{oid}.unsafe_ptr().unsafe_bitcast[UInt8](), #{SymDim.to_mojo_int(nbytes)}, owning=False), UInt8(0))"
+            ]
+
+          true ->
+            [
+              "        if #{SymDim.to_mojo_int(nbytes)} > 0:\n            ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], d_#{oid}.unsafe_ptr().unsafe_bitcast[UInt8](), #{SymDim.to_mojo_int(nbytes)}, owning=False), UInt8(0))"
+            ]
+        end
+      end)
+
+    {full_kernel_def, launch_core} =
       if is_binary(spec.gpu_launch) do
         view_bind = fn var_name, nid ->
           node = Map.fetch!(all_nodes, nid)
@@ -11024,6 +11182,44 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> Enum.with_index()
           |> Enum.map(fn {nid, idx} -> view_bind.("out_#{idx}", nid) end)
 
+        scalar_binds =
+          scalar_inputs
+          |> Enum.with_index()
+          |> Enum.map(fn {sid, idx} ->
+            snode = Map.fetch!(all_nodes, sid)
+            sc = Types.mojo_scalar(snode.type)
+            dt = Types.buffer_dtype(snode.type)
+
+            if MapSet.member?(scalar_only_ids, sid) do
+              decoded = decode_scalar_bits("_sc_bits_#{sid}", snode.type)
+
+              """
+                          var scalar_#{idx}: #{sc} = #{decoded}
+                          if _sc_on_dev_#{sid} != 0:
+                              var _h_sc_#{st.id}_#{idx} = alloc(Layout[#{sc}](length=1)).unsafe_leak()
+                              try:
+                                  ctx[].enqueue_copy(_h_sc_#{st.id}_#{idx}, DeviceBuffer[#{dt}](ctx[], _sc_ptr_#{sid}.unsafe_mut_cast[True](), 1, owning=False))
+                                  ctx[].synchronize()
+                                  scalar_#{idx} = _h_sc_#{st.id}_#{idx}[unsafe_offset=0]
+                              finally:
+                                  _h_sc_#{st.id}_#{idx}.unsafe_free()
+              """
+              |> String.trim_trailing()
+            else
+              """
+                          var scalar_#{idx}: #{sc} = #{sc}(0)
+                          var _h_sc_#{st.id}_#{idx} = alloc(Layout[#{sc}](length=1)).unsafe_leak()
+                          try:
+                              ctx[].enqueue_copy(_h_sc_#{st.id}_#{idx}, d_#{sid})
+                              ctx[].synchronize()
+                              scalar_#{idx} = _h_sc_#{st.id}_#{idx}[unsafe_offset=0]
+                          finally:
+                              _h_sc_#{st.id}_#{idx}.unsafe_free()
+              """
+              |> String.trim_trailing()
+            end
+          end)
+
         dyn_binds =
           spec.dynamic_args
           |> Enum.with_index()
@@ -11044,10 +11240,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.split("\n")
           |> Enum.map(&("            " <> &1))
 
-        Enum.join(
-          ["        if True:"] ++ in_binds ++ out_binds ++ dyn_binds ++ launch_lines,
-          "\n"
-        )
+        body =
+          Enum.join(
+            ["        if True:"] ++
+              in_binds ++ out_binds ++ scalar_binds ++ dyn_binds ++ launch_lines,
+            "\n"
+          )
+
+        {kernel_def, body}
       else
         dyn_args = Enum.map(spec.dynamic_args, &SymDim.to_mojo_i64/1)
 
@@ -11056,22 +11256,142 @@ defmodule DarkFlameMaster.Codegen.GPU do
             dev_arg(nid, Map.fetch!(all_nodes, nid).type)
           end)
 
-        dev_args = Enum.join(buf_args ++ dyn_args, ", ")
         {grid_str, grid_exprs} = format_gpu_dim(spec.grid_dim)
         {block_str, _block_exprs} = format_gpu_dim(spec.block_dim)
 
         smem_opt =
-          if is_integer(spec.shared_mem_bytes) and spec.shared_mem_bytes > 0 do
-            ", shared_mem_bytes=#{spec.shared_mem_bytes}"
-          else
-            ""
+          cond do
+            is_nil(spec.shared_mem_bytes) or SymDim.static_eq?(spec.shared_mem_bytes, 0) ->
+              ""
+
+            true ->
+              ", shared_mem_bytes=#{SymDim.to_mojo_int(spec.shared_mem_bytes)}"
           end
 
-        "        ctx[].enqueue_function[#{kname}](#{dev_args}, grid_dim=#{grid_str}, block_dim=#{block_str}#{smem_opt})"
-        |> guard_launch(grid_exprs)
+        if scalar_inputs == [] do
+          dev_args = Enum.join(buf_args ++ dyn_args, ", ")
+
+          launch_line =
+            "        ctx[].enqueue_function[#{kname}](#{dev_args}, grid_dim=#{grid_str}, block_dim=#{block_str}#{smem_opt})"
+            |> guard_launch(grid_exprs)
+
+          {kernel_def, launch_line}
+        else
+          thunk_name = "_dfm_custom_gpu_thunk_#{st.id}"
+          num_scalars = length(scalar_inputs)
+          pack_size = num_scalars + 1
+
+          in_params =
+            st.inputs
+            |> Enum.with_index()
+            |> Enum.map(fn {nid, idx} ->
+              sc = Types.mojo_scalar(Map.fetch!(all_nodes, nid).type)
+              "    _in_#{idx}: Pointer[#{sc}, MutAnyOrigin],"
+            end)
+
+          out_params =
+            st.outputs
+            |> Enum.with_index()
+            |> Enum.map(fn {nid, idx} ->
+              sc = Types.mojo_scalar(Map.fetch!(all_nodes, nid).type)
+              "    _out_#{idx}: Pointer[#{sc}, MutAnyOrigin],"
+            end)
+
+          pack_param = ["    _sc_pack: StaticTuple[UInt64, #{pack_size}],"]
+
+          scalar_ptr_params =
+            scalar_inputs
+            |> Enum.with_index()
+            |> Enum.map(fn {sid, idx} ->
+              sc = Types.mojo_scalar(Map.fetch!(all_nodes, sid).type)
+              "    _sc_ptr_#{idx}: Pointer[#{sc}, ImmAnyOrigin],"
+            end)
+
+          dyn_params =
+            spec.dynamic_args
+            |> Enum.with_index()
+            |> Enum.map(fn {_arg, idx} -> "    _dyn_#{idx}: Int64," end)
+
+          scalar_selects =
+            scalar_inputs
+            |> Enum.with_index()
+            |> Enum.map(fn {sid, idx} ->
+              snode = Map.fetch!(all_nodes, sid)
+              bit = Bitwise.bsl(1, idx)
+              decoded = decode_scalar_bits("_sc_pack[#{idx + 1}]", snode.type)
+
+              "    var _s_#{idx} = _sc_ptr_#{idx}[unsafe_offset=0] if (_sc_pack[0] & UInt64(#{bit})) != 0 else #{decoded}"
+            end)
+
+          fwd_args =
+            Enum.map(0..(length(st.inputs) - 1)//1, &"_in_#{&1}") ++
+              Enum.map(0..(length(st.outputs) - 1)//1, &"_out_#{&1}") ++
+              Enum.map(0..(num_scalars - 1)//1, &"_s_#{&1}") ++
+              Enum.map(0..(length(spec.dynamic_args) - 1)//1, &"_dyn_#{&1}")
+
+          thunk_def =
+            """
+            def #{thunk_name}(
+            #{Enum.join(in_params ++ out_params ++ pack_param ++ scalar_ptr_params ++ dyn_params, "\n")}
+            ):
+            #{Enum.join(scalar_selects, "\n")}
+                #{kname}(#{Enum.join(fwd_args, ", ")})
+            """
+            |> String.trim_trailing()
+
+          mask_terms =
+            scalar_inputs
+            |> Enum.with_index()
+            |> Enum.map(fn {sid, idx} ->
+              if MapSet.member?(scalar_only_ids, sid) do
+                "(_sc_on_dev_#{sid} << UInt64(#{idx}))"
+              else
+                "UInt64(#{Bitwise.bsl(1, idx)})"
+              end
+            end)
+
+          mask_expr = Enum.join(mask_terms, " | ")
+
+          bits_elems =
+            Enum.map(scalar_inputs, fn sid ->
+              if MapSet.member?(scalar_only_ids, sid), do: "_sc_bits_#{sid}", else: "UInt64(0)"
+            end)
+
+          pack_var = "_sc_pack_#{st.id}"
+
+          pack_init =
+            "        var #{pack_var} = StaticTuple[UInt64, #{pack_size}](#{Enum.join([mask_expr | bits_elems], ", ")})"
+
+          scalar_ptr_args =
+            Enum.map(scalar_inputs, fn sid ->
+              snode = Map.fetch!(all_nodes, sid)
+              sc = Types.mojo_scalar(snode.type)
+
+              if MapSet.member?(scalar_only_ids, sid) do
+                "_sc_ptr_#{sid}"
+              else
+                "Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{sid}.unsafe_ptr()))"
+              end
+            end)
+
+          dev_args = Enum.join(buf_args ++ [pack_var] ++ scalar_ptr_args ++ dyn_args, ", ")
+
+          launch_line =
+            pack_init <>
+              "\n" <>
+              ("        ctx[].enqueue_function[#{thunk_name}](#{dev_args}, grid_dim=#{grid_str}, block_dim=#{block_str}#{smem_opt})"
+               |> guard_launch(grid_exprs))
+
+          {kernel_def <> "\n\n" <> thunk_def, launch_line}
+        end
       end
 
-    {kernel_def, launch}
+    launch =
+      (zero_stmts ++ [launch_core])
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    {full_kernel_def, launch}
   end
 
   defp format_gpu_dim({:ceil_div, n, d}) do

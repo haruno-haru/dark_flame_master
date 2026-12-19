@@ -303,13 +303,65 @@ defmodule DarkFlameMaster.GPU do
   end
 
   @doc """
-  Synchronizes all pending asynchronous work on the persistent GPU stream.
+  Synchronizes all pending asynchronous work on the persistent GPU stream(s).
   """
   @spec sync(keyword()) :: :ok | {:error, term()}
   def sync(opts \\ []) do
     with {:ok, ctx} <- context(opts) do
       NIF.gpu_sync(ctx)
     end
+  end
+
+  @doc """
+  Returns the active worker stream count for the GPU selected by `:device_id` (default `0`).
+  """
+  @spec stream_count(keyword()) :: {:ok, pos_integer()} | {:error, term()}
+  def stream_count(opts \\ []) do
+    with {:ok, ctx} <- context(opts) do
+      {:ok, NIF.gpu_stream_count(ctx)}
+    end
+  end
+
+  @doc """
+  Returns the maximum supported concurrent worker streams for the GPU selected by `:device_id`.
+
+  Backends whose runtime buffer table is not safe for multi-context concurrent allocation
+  report `1`.
+  """
+  @spec max_streams(keyword()) :: {:ok, pos_integer()} | {:error, term()}
+  def max_streams(opts \\ []) do
+    with {:ok, ctx} <- context(opts) do
+      {:ok, NIF.gpu_max_streams(ctx)}
+    end
+  end
+
+  @doc """
+  Returns a handle for an existing worker stream index (default `0`).
+  """
+  @spec stream(non_neg_integer(), keyword()) :: {:ok, reference()} | {:error, term()}
+  def stream(stream_idx \\ 0, opts \\ []) when is_integer(stream_idx) and stream_idx >= 0 do
+    with {:ok, ctx} <- context(opts) do
+      NIF.gpu_get_stream(ctx, stream_idx)
+    end
+  end
+
+  @doc """
+  Creates an additional independent GPU worker stream when supported by the backend.
+  Returns `{:error, :single_stream_backend}` on backends pinned to a single stream.
+  """
+  @spec create_stream(keyword()) :: {:ok, reference(), pos_integer()} | {:error, term()}
+  def create_stream(opts \\ []) do
+    with {:ok, ctx} <- context(opts) do
+      NIF.gpu_create_stream(ctx)
+    end
+  end
+
+  @doc """
+  Synchronizes all pending asynchronous work on a specific GPU stream handle.
+  """
+  @spec sync_stream(reference()) :: :ok | {:error, term()}
+  def sync_stream(stream_ref) when is_reference(stream_ref) do
+    NIF.gpu_sync_stream(stream_ref)
   end
 
   @doc """
@@ -629,12 +681,13 @@ defmodule DarkFlameMaster.GPU do
   @spec invoke(
           reference(),
           reference(),
-          [reference() | binary()],
+          [reference() | binary() | {:scalar, non_neg_integer()}],
           [non_neg_integer()],
           non_neg_integer(),
           tuple(),
           :device | :device_async | :host,
-          [integer()]
+          [integer()],
+          non_neg_integer()
         ) :: {:ok, [reference() | binary()]} | {:error, term()}
   def invoke(
         ctx,
@@ -644,11 +697,22 @@ defmodule DarkFlameMaster.GPU do
         scratch_bytes,
         dims_tuple,
         mode,
-        donations \\ []
+        donations \\ [],
+        stream_idx \\ 0
       )
-      when mode in [:device, :device_async, :host] and is_list(donations) do
+      when mode in [:device, :device_async, :host] and is_list(donations) and
+             is_integer(stream_idx) and stream_idx >= 0 do
     with_oom_recovery(ctx, fn ->
-      NIF.gpu_invoke(kernel_ref, inputs, out_sizes, scratch_bytes, dims_tuple, mode, donations)
+      NIF.gpu_invoke(
+        kernel_ref,
+        inputs,
+        out_sizes,
+        scratch_bytes,
+        dims_tuple,
+        mode,
+        donations,
+        stream_idx
+      )
     end)
   end
 

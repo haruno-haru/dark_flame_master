@@ -1377,12 +1377,42 @@ defmodule DarkFlameMaster.Codegen.CPU do
     emit_while(st, all_nodes, buf_map)
   end
 
-  defp emit_stage({:custom_kernel, st}, _all_nodes, _buf_map) do
+  defp emit_stage({:custom_kernel, st}, all_nodes, _buf_map) do
     kname = "_dfm_custom_cpu_#{st.id}_#{st.spec.cpu_symbol}"
+    scalar_args = Enum.map(Map.get(st, :scalar_inputs, []), &"b_#{&1}[unsafe_offset=0]")
     dyn_args = Enum.map(st.spec.dynamic_args, &SymDim.to_mojo_i64/1)
-    call_args = Enum.join(Enum.map(st.inputs ++ st.outputs, &"b_#{&1}") ++ dyn_args, ", ")
+
+    call_args =
+      Enum.join(Enum.map(st.inputs ++ st.outputs, &"b_#{&1}") ++ scalar_args ++ dyn_args, ", ")
+
+    zero_stmts =
+      Map.get(st.spec, :zero_outputs, [])
+      |> Enum.flat_map(fn out_idx ->
+        oid = Enum.at(st.outputs, out_idx)
+        out_node = Map.fetch!(all_nodes, oid)
+        nbytes = Types.byte_size(out_node.shape, out_node.type)
+
+        cond do
+          SymDim.static_eq?(nbytes, 0) ->
+            []
+
+          SymDim.always_positive?(nbytes) ->
+            [
+              "    _ = external_call[\"memset\", Pointer[UInt8, MutAnyOrigin]](b_#{oid}.unsafe_bitcast[UInt8](), c_int(0), #{SymDim.to_mojo_int(nbytes)})"
+            ]
+
+          true ->
+            [
+              "    if #{SymDim.to_mojo_int(nbytes)} > 0:\n        _ = external_call[\"memset\", Pointer[UInt8, MutAnyOrigin]](b_#{oid}.unsafe_bitcast[UInt8](), c_int(0), #{SymDim.to_mojo_int(nbytes)})"
+            ]
+        end
+      end)
+
     label = st.spec.name || st.spec.cpu_symbol
-    "    # stage #{st.id}: custom Mojo CPU kernel (#{label})\n    #{kname}(#{call_args})"
+
+    (["    # stage #{st.id}: custom Mojo CPU kernel (#{label})"] ++
+       zero_stmts ++ ["    #{kname}(#{call_args})"])
+    |> Enum.join("\n")
   end
 
   ## Fused Elementwise (SIMD & Scalar)

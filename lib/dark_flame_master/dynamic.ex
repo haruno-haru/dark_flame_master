@@ -1601,10 +1601,18 @@ defmodule DarkFlameMaster.Dynamic do
   defp verify_static_node_attrs!(%{op: :custom_kernel, spec: sb}, %{op: :custom_kernel, spec: so}) do
     if sb.gpu != so.gpu or sb.gpu_launch != so.gpu_launch or sb.cpu != so.cpu or
          sb.gpu_symbol != so.gpu_symbol or sb.cpu_symbol != so.cpu_symbol or
-         sb.imports != so.imports or sb.shared_mem_bytes != so.shared_mem_bytes do
+         sb.imports != so.imports do
       raise ArgumentError,
             "dynamic compilation failed: custom Mojo kernel source varies across dynamic probe shapes; " <>
               "pass runtime dimensions via :dynamic_args instead of string interpolation"
+    end
+
+    if is_nil(sb.shared_mem_bytes) != is_nil(so.shared_mem_bytes) or
+         sb.scalar_count != so.scalar_count or sb.scalar_types != so.scalar_types or
+         sb.in_place != so.in_place or sb.zero_outputs != so.zero_outputs do
+      raise ArgumentError,
+            "dynamic compilation failed: custom Mojo kernel static attributes " <>
+              "(:shared_mem_bytes presence, :scalars, :in_place, or :zero_outputs) varied across probe shapes"
     end
 
     if length(sb.dynamic_args) != length(so.dynamic_args) do
@@ -2094,7 +2102,16 @@ defmodule DarkFlameMaster.Dynamic do
             Map.fetch!(sym_nodes, primary_id).spec
           end
 
-        {%{base | shape: out_shape, spec: sym_spec}, axis_nonneg_guards(out_shape)}
+        smem_guards =
+          if base.output_index == 0 and sym_spec.shared_mem_bytes != nil and
+               not SymDim.static_int?(sym_spec.shared_mem_bytes) and
+               not SymDim.always_positive?(sym_spec.shared_mem_bytes) do
+            [{:gte, sym_spec.shared_mem_bytes, 0, "custom kernel :shared_mem_bytes must be >= 0"}]
+          else
+            []
+          end
+
+        {%{base | shape: out_shape, spec: sym_spec}, axis_nonneg_guards(out_shape) ++ smem_guards}
     end
   end
 
@@ -2218,7 +2235,22 @@ defmodule DarkFlameMaster.Dynamic do
       end
 
     in_shapes = Enum.map(base.args, &Map.fetch!(sym_nodes, &1).shape)
-    out_shapes = [out_shape]
+
+    out_shapes =
+      case CustomKernel.flatten_output_templates(spec.output_template) do
+        [_single] ->
+          [out_shape]
+
+        _multi ->
+          specs
+          |> Enum.map(&CustomKernel.flatten_output_templates(&1.output_template))
+          |> Enum.zip()
+          |> Enum.map(fn tmpl_tuple ->
+            tmpl_tuple
+            |> Tuple.to_list()
+            |> solve_shape_axes!(points, :custom_kernel)
+          end)
+      end
 
     ceil_candidates =
       (sym_dyn_args ++
@@ -2261,7 +2293,26 @@ defmodule DarkFlameMaster.Dynamic do
         nil
       end
 
-    %CustomKernel{spec | dynamic_args: sym_dyn_args, grid_dim: sym_grid, block_dim: sym_block}
+    sym_shared_mem =
+      if spec.shared_mem_bytes != nil do
+        vals = Enum.map(specs, & &1.shared_mem_bytes)
+
+        if Enum.all?(vals, &(&1 == spec.shared_mem_bytes)) do
+          spec.shared_mem_bytes
+        else
+          solve_int_or_raise!(vals, points, "custom kernel :shared_mem_bytes")
+        end
+      else
+        nil
+      end
+
+    %CustomKernel{
+      spec
+      | dynamic_args: sym_dyn_args,
+        grid_dim: sym_grid,
+        block_dim: sym_block,
+        shared_mem_bytes: sym_shared_mem
+    }
   end
 
   defp unify_launch_dim!(dims, points, candidates, block_x, label) do
@@ -2487,18 +2538,29 @@ defmodule DarkFlameMaster.Dynamic do
           raise RuntimeError, "Mojo GPU compilation failed: #{inspect(reason)}"
       end
 
+    scalar_only_ids = Codegen.GPU.scalar_only_input_ids(graph)
+
     # Pre-upload embedded closure tensors once at compile time for both device and host output modes.
+    # Pure scalar inputs for custom kernels skip GPU allocation and pass raw 64-bit bits directly.
     slim_inputs =
       Enum.map(graph.inputs, fn
-        %{kind: :embedded, binary: bin} ->
-          case GPU.from_binary(bin, opts) do
-            {:ok, handle} -> {:embedded, handle}
-            {:error, %OutOfMemoryError{} = err} -> raise err
-            {:error, reason} -> raise RuntimeError, "GPU upload failed: #{inspect(reason)}"
+        %{kind: :embedded, node_id: nid, binary: bin} ->
+          if MapSet.member?(scalar_only_ids, nid) do
+            {:embedded_scalar, extract_scalar_u64(bin)}
+          else
+            case GPU.from_binary(bin, opts) do
+              {:ok, handle} -> {:embedded, handle}
+              {:error, %OutOfMemoryError{} = err} -> raise err
+              {:error, reason} -> raise RuntimeError, "GPU upload failed: #{inspect(reason)}"
+            end
           end
 
-        %{kind: :param, param_idx: idx} ->
-          {:param, idx}
+        %{kind: :param, node_id: nid, param_idx: idx} ->
+          if MapSet.member?(scalar_only_ids, nid) do
+            {:param_scalar, idx}
+          else
+            {:param, idx}
+          end
       end)
 
     static? = graph.dynamic_dims == []
@@ -2523,13 +2585,22 @@ defmodule DarkFlameMaster.Dynamic do
       if Enum.any?(donations, &(&1 >= 0)) do
         input_param_by_slot =
           Map.new(graph.inputs, fn
-            %{slot: slot, kind: :param, param_idx: pidx} -> {slot, pidx}
-            %{slot: slot} -> {slot, nil}
+            %{slot: slot, kind: :param, node_id: nid, param_idx: pidx} ->
+              if MapSet.member?(scalar_only_ids, nid), do: {slot, nil}, else: {slot, pidx}
+
+            %{slot: slot} ->
+              {slot, nil}
           end)
 
         Enum.map(donations, fn
-          slot when slot >= 0 -> {slot, Map.fetch!(input_param_by_slot, slot)}
-          -1 -> nil
+          slot when slot >= 0 ->
+            case Map.fetch!(input_param_by_slot, slot) do
+              nil -> nil
+              pidx -> {slot, pidx}
+            end
+
+          -1 ->
+            nil
         end)
       else
         []
@@ -2655,11 +2726,31 @@ defmodule DarkFlameMaster.Dynamic do
     device_id = gpu_kernel.device_id
     mode = if return_device?, do: plan.device_mode, else: :host
 
-    # Pass pre-uploaded embedded tensors and matching GPU inputs directly as device buffers.
+    # Pass pre-uploaded embedded tensors and matching GPU inputs directly as device buffers;
+    # pure custom-kernel host scalars pass raw 64-bit bits with zero GPU alloc or H2D upload.
     invoke_inputs =
       Enum.map(plan.inputs, fn
         {:embedded, handle} ->
           handle
+
+        {:embedded_scalar, bits} ->
+          {:scalar, bits}
+
+        {:param_scalar, idx} ->
+          case elem(param_tensors, idx) do
+            %Nx.Tensor{
+              vectorized_axes: [],
+              data: %Backend{device: :gpu, device_id: ^device_id, ref: ref}
+            } ->
+              ref
+
+            %Nx.Tensor{data: %Backend{device: :gpu, device_id: other_id}} ->
+              raise ArgumentError,
+                    "GPU tensor on device #{other_id} cannot be passed to a kernel compiled for device #{device_id}"
+
+            other ->
+              {:scalar, extract_scalar_u64(tensor_to_binary(other))}
+          end
 
         {:param, idx} ->
           case elem(param_tensors, idx) do
@@ -2736,6 +2827,26 @@ defmodule DarkFlameMaster.Dynamic do
 
       %Nx.Tensor{} = tensor ->
         reject_vectorized!(tensor)
+    end
+  end
+
+  defp extract_scalar_u64(bin) when is_binary(bin) do
+    case byte_size(bin) do
+      1 ->
+        <<v::unsigned-native-8>> = bin
+        v
+
+      2 ->
+        <<v::unsigned-native-16>> = bin
+        v
+
+      4 ->
+        <<v::unsigned-native-32>> = bin
+        v
+
+      8 ->
+        <<v::unsigned-native-64>> = bin
+        v
     end
   end
 

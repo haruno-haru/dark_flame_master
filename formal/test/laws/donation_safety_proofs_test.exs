@@ -1832,5 +1832,648 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
             Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
             Erlang.maps.«keys/1», Lynx.Term.list]
       """
+
+    law custom_kernel_undeclared_inplace_rejected(p_id, out_id),
+      requires: is_integer(p_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:custom_kernel,
+           %{
+             id: 0,
+             inputs: [p_id],
+             scalar_inputs: [],
+             outputs: [out_id],
+             spec: %{in_place: []}
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{
+            p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:f, 32}},
+            out_id => %{id: out_id, op: :custom_kernel, shape: {4}, type: {:f, 32}}
+          }
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«custom_kernel_undeclared_inplace_rejected:requires/2»] at requires
+      cases out_id <;> simp at requires
+      refine ⟨0, fun depth _ => ?_⟩
+      simp [«custom_kernel_undeclared_inplace_rejected:ensures/2»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Erlang.maps.«keys/1», Lynx.Term.getMapKeys, Lynx.Term.list]
+      """
+
+    law custom_kernel_non_target_input_rejected(p_id, target_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(target_id) and is_integer(out_id) and
+          p_id != target_id and p_id != out_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:custom_kernel,
+           %{
+             id: 0,
+             inputs: [target_id, p_id],
+             scalar_inputs: [],
+             outputs: [out_id],
+             spec: %{in_place: [{0, 0, :strict}]}
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{
+            p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:f, 32}},
+            out_id => %{id: out_id, op: :custom_kernel, shape: {4}, type: {:f, 32}}
+          }
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«custom_kernel_non_target_input_rejected:requires/3»] at requires
+      rename_i p
+      cases target_id <;> simp at requires
+      rename_i t
+      cases out_id <;> simp at requires
+      rename_i o
+      have hpt : p ≠ t := by intro h; subst h; simp at requires
+      have htp : t ≠ p := Ne.symm hpt
+      have hpo : p ≠ o := by intro h; subst h; simp at requires
+      have hop : o ≠ p := Ne.symm hpo
+      have hmp : (Lynx.Term.integer o).mapPut
+          (Lynx.Term.map
+            [(Lynx.Term.atom "id", Lynx.Term.integer o),
+             (Lynx.Term.atom "op", Lynx.Term.atom "custom_kernel"),
+             (Lynx.Term.atom "shape", Lynx.Term.tuple #[Lynx.Term.integer 4]),
+             (Lynx.Term.atom "type", Lynx.Term.tuple #[Lynx.Term.atom "f", Lynx.Term.integer 32])])
+          ((Lynx.Term.integer p).mapPut
+            (Lynx.Term.map
+              [(Lynx.Term.atom "id", Lynx.Term.integer p),
+               (Lynx.Term.atom "op", Lynx.Term.atom "parameter"),
+               (Lynx.Term.atom "shape", Lynx.Term.tuple #[Lynx.Term.integer 4]),
+               (Lynx.Term.atom "type", Lynx.Term.tuple #[Lynx.Term.atom "f", Lynx.Term.integer 32])])
+            []) =
+          [(Lynx.Term.integer p,
+            Lynx.Term.map
+              [(Lynx.Term.atom "id", Lynx.Term.integer p),
+               (Lynx.Term.atom "op", Lynx.Term.atom "parameter"),
+               (Lynx.Term.atom "shape", Lynx.Term.tuple #[Lynx.Term.integer 4]),
+               (Lynx.Term.atom "type", Lynx.Term.tuple #[Lynx.Term.atom "f", Lynx.Term.integer 32])]),
+           (Lynx.Term.integer o,
+            Lynx.Term.map
+              [(Lynx.Term.atom "id", Lynx.Term.integer o),
+               (Lynx.Term.atom "op", Lynx.Term.atom "custom_kernel"),
+               (Lynx.Term.atom "shape", Lynx.Term.tuple #[Lynx.Term.integer 4]),
+               (Lynx.Term.atom "type", Lynx.Term.tuple #[Lynx.Term.atom "f", Lynx.Term.integer 32])])] := by
+        simp [Lynx.Term.mapPut, hop]
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«custom_kernel_non_target_input_rejected:ensures/3»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+            Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+            Lynx.Except.andAlso,
+            Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapLookup, Lynx.Term.list,
+            hmp, hop, htp]
+      """
+
+    law custom_kernel_self_alias_via_view_chain_rejected(p_id, a_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(a_id) and is_integer(out_id) and
+          p_id != a_id and p_id != out_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:custom_kernel,
+           %{
+             id: 0,
+             inputs: [p_id, a_id],
+             scalar_inputs: [],
+             outputs: [out_id],
+             spec: %{in_place: [{0, 0, :strict}]}
+           }},
+          p_id,
+          out_id,
+          %{a_id => p_id},
+          %{
+            p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:f, 32}},
+            out_id => %{id: out_id, op: :custom_kernel, shape: {4}, type: {:f, 32}}
+          }
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«custom_kernel_self_alias_via_view_chain_rejected:requires/3»] at requires
+      rename_i p
+      cases a_id <;> simp at requires
+      rename_i a
+      cases out_id <;> simp at requires
+      rename_i o
+      have hpa : p ≠ a := by intro h; subst h; simp at requires
+      have hpo : p ≠ o := by intro h; subst h; simp at requires
+      have hop : o ≠ p := Ne.symm hpo
+      have h_enum := (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).property
+      refine ⟨6, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 5 := ⟨depth - 5, by omega⟩
+      simp [«custom_kernel_self_alias_via_view_chain_rejected:ensures/3»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Erlang.maps.«keys/1»,
+            Lynx.Term.mapPutAll, Lynx.Term.mapPut, Lynx.Term.mapLookup, Lynx.Term.mapEntries]
+      generalize (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).val = es at h_enum ⊢
+      obtain ⟨_, hlu, hsub⟩ := h_enum
+      rcases es with _ | ⟨e1, rest⟩
+      · have ha := hlu (Lynx.Term.integer a)
+        simp [Lynx.Term.mapLookup] at ha
+      · have hmem : e1 ∈ [(Lynx.Term.integer a, Lynx.Term.integer p)] := hsub e1 (by simp)
+        have he1 : e1 = (Lynx.Term.integer a, Lynx.Term.integer p) := by simpa using hmem
+        subst he1
+        cases rest with
+        | nil =>
+          simp [Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+                Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+                Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+                Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                Erlang.erlang.«map_get/2»,
+                Lynx.Except.andAlso,
+                Lynx.Term.getMapKeys, Lynx.Term.mapLookup, Lynx.Term.list,
+                hpa, hop]
+        | cons e2 rest2 =>
+          simp [Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+                Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+                Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+                Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                Erlang.erlang.«map_get/2»,
+                Lynx.Except.andAlso,
+                Lynx.Term.getMapKeys, Lynx.Term.mapLookup, Lynx.Term.list,
+                hpa, hop]
+      """
+
+    law custom_kernel_scalar_alias_via_view_chain_rejected(p_id, a_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(a_id) and is_integer(out_id) and
+          p_id != a_id and p_id != out_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:custom_kernel,
+           %{
+             id: 0,
+             inputs: [p_id],
+             scalar_inputs: [a_id],
+             outputs: [out_id],
+             spec: %{in_place: [{0, 0, :strict}]}
+           }},
+          p_id,
+          out_id,
+          %{a_id => p_id},
+          %{
+            p_id => %{id: p_id, op: :parameter, shape: {}, type: {:f, 32}},
+            out_id => %{id: out_id, op: :custom_kernel, shape: {}, type: {:f, 32}}
+          }
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«custom_kernel_scalar_alias_via_view_chain_rejected:requires/3»] at requires
+      rename_i p
+      cases a_id <;> simp at requires
+      rename_i a
+      cases out_id <;> simp at requires
+      rename_i o
+      have hpa : p ≠ a := by intro h; subst h; simp at requires
+      have hpo : p ≠ o := by intro h; subst h; simp at requires
+      have hop : o ≠ p := Ne.symm hpo
+      have h_enum := (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).property
+      refine ⟨6, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 5 := ⟨depth - 5, by omega⟩
+      simp [«custom_kernel_scalar_alias_via_view_chain_rejected:ensures/3»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Erlang.maps.«keys/1»,
+            Lynx.Term.mapPutAll, Lynx.Term.mapPut, Lynx.Term.mapLookup, Lynx.Term.mapEntries]
+      generalize (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).val = es at h_enum ⊢
+      obtain ⟨_, hlu, hsub⟩ := h_enum
+      rcases es with _ | ⟨e1, rest⟩
+      · have ha := hlu (Lynx.Term.integer a)
+        simp [Lynx.Term.mapLookup] at ha
+      · have hmem : e1 ∈ [(Lynx.Term.integer a, Lynx.Term.integer p)] := hsub e1 (by simp)
+        have he1 : e1 = (Lynx.Term.integer a, Lynx.Term.integer p) := by simpa using hmem
+        subst he1
+        cases rest with
+        | nil =>
+          simp [Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+                Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+                Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+                Elixir.DarkFlameMaster.Donation.«no_node_aliases?/3»,
+                Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                Erlang.erlang.«map_get/2»,
+                Lynx.Except.andAlso,
+                Lynx.Term.getMapKeys, Lynx.Term.mapLookup, Lynx.Term.list,
+                hpa, hop]
+        | cons e2 rest2 =>
+          simp [Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+                Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+                Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+                Elixir.DarkFlameMaster.Donation.«no_node_aliases?/3»,
+                Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                Erlang.erlang.«map_get/2»,
+                Lynx.Except.andAlso,
+                Lynx.Term.getMapKeys, Lynx.Term.mapLookup, Lynx.Term.list,
+                hpa, hop]
+      """
+
+    law custom_kernel_mismatching_out_id_rejected(p_id, out0, out1),
+      requires: is_integer(p_id) and is_integer(out0) and is_integer(out1) and out0 != out1,
+      ensures:
+        Donation.in_place_safe?(
+          {:custom_kernel,
+           %{
+             id: 0,
+             inputs: [p_id],
+             scalar_inputs: [],
+             outputs: [out0, out1],
+             spec: %{in_place: [{0, 0, :strict}]}
+           }},
+          p_id,
+          out1,
+          %{},
+          %{
+            p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:f, 32}},
+            out1 => %{id: out1, op: :custom_kernel, shape: {4}, type: {:f, 32}}
+          }
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«custom_kernel_mismatching_out_id_rejected:requires/3»] at requires
+      cases out0 <;> simp at requires
+      rename_i o0
+      cases out1 <;> simp at requires
+      rename_i o1
+      have hne : o0 ≠ o1 := by intro h; subst h; simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«custom_kernel_mismatching_out_id_rejected:ensures/3»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+            Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+            Erlang.maps.«keys/1», Lynx.Term.getMapKeys, Lynx.Term.list, hne]
+      """
+
+    law custom_kernel_strict_shape_mismatch_rejected(p_id, out_id),
+      requires: is_integer(p_id) and is_integer(out_id) and p_id != out_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:custom_kernel,
+           %{
+             id: 0,
+             inputs: [p_id],
+             scalar_inputs: [],
+             outputs: [out_id],
+             spec: %{in_place: [{0, 0, :strict}]}
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{
+            p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:f, 32}},
+            out_id => %{id: out_id, op: :custom_kernel, shape: {2, 2}, type: {:f, 32}}
+          }
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«custom_kernel_strict_shape_mismatch_rejected:requires/2»] at requires
+      rename_i p
+      cases out_id <;> simp at requires
+      rename_i o
+      have hpo : p ≠ o := by intro h; subst h; simp at requires
+      have hop : o ≠ p := Ne.symm hpo
+      refine ⟨6, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 5 := ⟨depth - 5, by omega⟩
+      simp [«custom_kernel_strict_shape_mismatch_rejected:ensures/2»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+            Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+            Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+            Elixir.DarkFlameMaster.Donation.«no_node_aliases?/3»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Elixir.DarkFlameMaster.Types.«shape_size/1»,
+            Elixir.DarkFlameMaster.Types.«byte_width/1»,
+            Elixir.DarkFlameMaster.SymDim.«shape_size/1»,
+            Elixir.DarkFlameMaster.SymDim.«mul/2»,
+            Elixir.DarkFlameMaster.SymDim.«-shape_size/1-fun-0-/2»,
+            Erlang.program.«Elixir.DarkFlameMaster.SymDim:-shape_size/1-fun-0-/2».pure,
+            Elixir.Enum.«reduce/3»,
+            Elixir.Enum.«-reduce/3-lists^foldl/2-/3»,
+            Erlang.erlang.«tuple_to_list/1»,
+            Erlang.erlang.«is_function/2»,
+            Elixir.Map.«get/3», Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+            Lynx.Except.andAlso,
+            Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapPut,
+            Lynx.Term.mapLookup, Lynx.Term.list, hop]
+      rfl
+      """
+
+    law custom_kernel_strict_type_mismatch_rejected(p_id, out_id),
+      requires: is_integer(p_id) and is_integer(out_id) and p_id != out_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:custom_kernel,
+           %{
+             id: 0,
+             inputs: [p_id],
+             scalar_inputs: [],
+             outputs: [out_id],
+             spec: %{in_place: [{0, 0, :strict}]}
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{
+            p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:f, 32}},
+            out_id => %{id: out_id, op: :custom_kernel, shape: {4}, type: {:u, 32}}
+          }
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«custom_kernel_strict_type_mismatch_rejected:requires/2»] at requires
+      rename_i p
+      cases out_id <;> simp at requires
+      rename_i o
+      have hpo : p ≠ o := by intro h; subst h; simp at requires
+      have hop : o ≠ p := Ne.symm hpo
+      refine ⟨6, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 5 := ⟨depth - 5, by omega⟩
+      simp [«custom_kernel_strict_type_mismatch_rejected:ensures/2»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+            Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+            Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+            Elixir.DarkFlameMaster.Donation.«no_node_aliases?/3»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Elixir.DarkFlameMaster.Types.«shape_size/1»,
+            Elixir.DarkFlameMaster.Types.«byte_width/1»,
+            Elixir.DarkFlameMaster.SymDim.«shape_size/1»,
+            Elixir.DarkFlameMaster.SymDim.«mul/2»,
+            Elixir.DarkFlameMaster.SymDim.«-shape_size/1-fun-0-/2»,
+            Erlang.program.«Elixir.DarkFlameMaster.SymDim:-shape_size/1-fun-0-/2».pure,
+            Elixir.Enum.«reduce/3»,
+            Elixir.Enum.«-reduce/3-lists^foldl/2-/3»,
+            Erlang.erlang.«tuple_to_list/1»,
+            Erlang.erlang.«is_function/2»,
+            Elixir.Map.«get/3», Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+            Lynx.Except.andAlso,
+            Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapPut,
+            Lynx.Term.mapLookup, Lynx.Term.list, hop]
+      rfl
+      """
+
+    law custom_kernel_bitcast_bytesize_mismatch_rejected(p_id, out_id),
+      requires: is_integer(p_id) and is_integer(out_id) and p_id != out_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:custom_kernel,
+           %{
+             id: 0,
+             inputs: [p_id],
+             scalar_inputs: [],
+             outputs: [out_id],
+             spec: %{in_place: [{0, 0, :bitcast}]}
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{
+            p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:f, 32}},
+            out_id => %{id: out_id, op: :custom_kernel, shape: {4}, type: {:f, 16}}
+          }
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«custom_kernel_bitcast_bytesize_mismatch_rejected:requires/2»] at requires
+      rename_i p
+      cases out_id <;> simp at requires
+      rename_i o
+      have hpo : p ≠ o := by intro h; subst h; simp at requires
+      have hop : o ≠ p := Ne.symm hpo
+      refine ⟨6, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 5 := ⟨depth - 5, by omega⟩
+      simp [«custom_kernel_bitcast_bytesize_mismatch_rejected:ensures/2»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+            Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+            Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+            Elixir.DarkFlameMaster.Donation.«no_node_aliases?/3»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Elixir.DarkFlameMaster.Types.«shape_size/1»,
+            Elixir.DarkFlameMaster.Types.«byte_width/1»,
+            Elixir.DarkFlameMaster.SymDim.«shape_size/1»,
+            Elixir.DarkFlameMaster.SymDim.«mul/2»,
+            Elixir.DarkFlameMaster.SymDim.«-shape_size/1-fun-0-/2»,
+            Erlang.program.«Elixir.DarkFlameMaster.SymDim:-shape_size/1-fun-0-/2».pure,
+            Elixir.Enum.«reduce/3»,
+            Elixir.Enum.«-reduce/3-lists^foldl/2-/3»,
+            Erlang.erlang.«tuple_to_list/1»,
+            Erlang.erlang.«is_function/2»,
+            Elixir.Map.«get/3», Erlang.maps.«keys/1», Erlang.erlang.«map_get/2»,
+            Lynx.Except.andAlso,
+            Lynx.Term.getMapKeys, Lynx.Term.mapPutAll, Lynx.Term.mapPut,
+            Lynx.Term.mapLookup, Lynx.Term.list, hop]
+      """
+
+    law custom_kernel_multihop_view_chain_rejected(p_id, a1, a2, out_id),
+      requires:
+        is_integer(p_id) and is_integer(a1) and is_integer(a2) and is_integer(out_id) and
+          p_id != a1 and p_id != a2 and a1 != a2 and p_id != out_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:custom_kernel,
+           %{
+             id: 0,
+             inputs: [p_id, a2],
+             scalar_inputs: [],
+             outputs: [out_id],
+             spec: %{in_place: [{0, 0, :strict}]}
+           }},
+          p_id,
+          out_id,
+          %{a1 => p_id, a2 => a1},
+          %{
+            p_id => %{id: p_id, op: :parameter, shape: {4}, type: {:f, 32}},
+            out_id => %{id: out_id, op: :custom_kernel, shape: {4}, type: {:f, 32}}
+          }
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«custom_kernel_multihop_view_chain_rejected:requires/4»] at requires
+      rename_i p
+      cases a1 <;> simp at requires
+      rename_i x1
+      cases a2 <;> simp at requires
+      rename_i x2
+      cases out_id <;> simp at requires
+      rename_i o
+      have hpx1 : p ≠ x1 := by intro h; subst h; simp at requires
+      have hpx2 : p ≠ x2 := by intro h; subst h; simp at requires
+      have hx12 : x1 ≠ x2 := by intro h; subst h; simp at requires
+      have hx21 : x2 ≠ x1 := Ne.symm hx12
+      have hpo : p ≠ o := by intro h; subst h; simp at requires
+      have hop : o ≠ p := Ne.symm hpo
+      have h_enum := (Lynx.Term.mapEnumeration
+        [(Lynx.Term.integer x1, Lynx.Term.integer p),
+         (Lynx.Term.integer x2, Lynx.Term.integer x1)]).property
+      refine ⟨8, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 7 := ⟨depth - 7, by omega⟩
+      simp [«custom_kernel_multihop_view_chain_rejected:ensures/4»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Erlang.maps.«keys/1»,
+            Lynx.Term.mapPutAll, Lynx.Term.mapPut, Lynx.Term.mapLookup, Lynx.Term.mapEntries,
+            hx21, hop]
+      generalize (Lynx.Term.mapEnumeration
+        [(Lynx.Term.integer x1, Lynx.Term.integer p),
+         (Lynx.Term.integer x2, Lynx.Term.integer x1)]).val = es at h_enum ⊢
+      obtain ⟨_, hlu, hsub⟩ := h_enum
+      rcases es with _ | ⟨e1, rest⟩
+      · have h1 := hlu (Lynx.Term.integer x1)
+        simp [Lynx.Term.mapLookup] at h1
+      · rcases rest with _ | ⟨e2, rest2⟩
+        · have h1 := hlu (Lynx.Term.integer x1)
+          have h2 := hlu (Lynx.Term.integer x2)
+          have hm1 : e1 ∈ [(Lynx.Term.integer x1, Lynx.Term.integer p),
+                           (Lynx.Term.integer x2, Lynx.Term.integer x1)] := hsub e1 (by simp)
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hm1
+          rcases hm1 with rfl | rfl
+          · simp [Lynx.Term.mapLookup, hx21] at h2
+          · simp [Lynx.Term.mapLookup, hx12] at h1
+        · cases rest2 with
+          | nil =>
+            simp [Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+                  Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+                  Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+                  Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                  Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                  Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                  Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                  Erlang.erlang.«map_get/2»,
+                  Lynx.Except.andAlso,
+                  Lynx.Term.getMapKeys, Lynx.Term.mapLookup, Lynx.Term.list,
+                  hpx1, hpx2, hx21, hop]
+          | cons e3 rest3 =>
+            simp [Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+                  Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+                  Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+                  Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                  Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                  Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                  Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                  Erlang.erlang.«map_get/2»,
+                  Lynx.Except.andAlso,
+                  Lynx.Term.getMapKeys, Lynx.Term.mapLookup, Lynx.Term.list,
+                  hpx1, hpx2, hx21, hop]
+      """
+
+    law custom_kernel_scalar_multihop_view_chain_rejected(p_id, a1, a2, out_id),
+      requires:
+        is_integer(p_id) and is_integer(a1) and is_integer(a2) and is_integer(out_id) and
+          p_id != a1 and p_id != a2 and a1 != a2 and p_id != out_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:custom_kernel,
+           %{
+             id: 0,
+             inputs: [p_id],
+             scalar_inputs: [a2],
+             outputs: [out_id],
+             spec: %{in_place: [{0, 0, :strict}]}
+           }},
+          p_id,
+          out_id,
+          %{a1 => p_id, a2 => a1},
+          %{
+            p_id => %{id: p_id, op: :parameter, shape: {}, type: {:f, 32}},
+            out_id => %{id: out_id, op: :custom_kernel, shape: {}, type: {:f, 32}}
+          }
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«custom_kernel_scalar_multihop_view_chain_rejected:requires/4»] at requires
+      rename_i p
+      cases a1 <;> simp at requires
+      rename_i x1
+      cases a2 <;> simp at requires
+      rename_i x2
+      cases out_id <;> simp at requires
+      rename_i o
+      have hpx1 : p ≠ x1 := by intro h; subst h; simp at requires
+      have hpx2 : p ≠ x2 := by intro h; subst h; simp at requires
+      have hx12 : x1 ≠ x2 := by intro h; subst h; simp at requires
+      have hx21 : x2 ≠ x1 := Ne.symm hx12
+      have hpo : p ≠ o := by intro h; subst h; simp at requires
+      have hop : o ≠ p := Ne.symm hpo
+      have h_enum := (Lynx.Term.mapEnumeration
+        [(Lynx.Term.integer x1, Lynx.Term.integer p),
+         (Lynx.Term.integer x2, Lynx.Term.integer x1)]).property
+      refine ⟨8, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 7 := ⟨depth - 7, by omega⟩
+      simp [«custom_kernel_scalar_multihop_view_chain_rejected:ensures/4»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Erlang.maps.«keys/1»,
+            Lynx.Term.mapPutAll, Lynx.Term.mapPut, Lynx.Term.mapLookup, Lynx.Term.mapEntries,
+            hx21, hop]
+      generalize (Lynx.Term.mapEnumeration
+        [(Lynx.Term.integer x1, Lynx.Term.integer p),
+         (Lynx.Term.integer x2, Lynx.Term.integer x1)]).val = es at h_enum ⊢
+      obtain ⟨_, hlu, hsub⟩ := h_enum
+      rcases es with _ | ⟨e1, rest⟩
+      · have h1 := hlu (Lynx.Term.integer x1)
+        simp [Lynx.Term.mapLookup] at h1
+      · rcases rest with _ | ⟨e2, rest2⟩
+        · have h1 := hlu (Lynx.Term.integer x1)
+          have h2 := hlu (Lynx.Term.integer x2)
+          have hm1 : e1 ∈ [(Lynx.Term.integer x1, Lynx.Term.integer p),
+                           (Lynx.Term.integer x2, Lynx.Term.integer x1)] := hsub e1 (by simp)
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hm1
+          rcases hm1 with rfl | rfl
+          · simp [Lynx.Term.mapLookup, hx21] at h2
+          · simp [Lynx.Term.mapLookup, hx12] at h1
+        · cases rest2 with
+          | nil =>
+            simp [Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+                  Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+                  Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+                  Elixir.DarkFlameMaster.Donation.«no_node_aliases?/3»,
+                  Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                  Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                  Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                  Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                  Erlang.erlang.«map_get/2»,
+                  Lynx.Except.andAlso,
+                  Lynx.Term.getMapKeys, Lynx.Term.mapLookup, Lynx.Term.list,
+                  hpx1, hpx2, hx21, hop]
+          | cons e3 rest3 =>
+            simp [Elixir.DarkFlameMaster.Donation.«find_custom_in_place_pair/3»,
+                  Elixir.DarkFlameMaster.Donation.«fetch_list_at/2»,
+                  Elixir.DarkFlameMaster.Donation.«no_other_input_aliases?/5»,
+                  Elixir.DarkFlameMaster.Donation.«no_node_aliases?/3»,
+                  Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                  Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+                  Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+                  Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                  Erlang.erlang.«map_get/2»,
+                  Lynx.Except.andAlso,
+                  Lynx.Term.getMapKeys, Lynx.Term.mapLookup, Lynx.Term.list,
+                  hpx1, hpx2, hx21, hop]
+      """
   end
 end

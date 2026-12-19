@@ -7,7 +7,7 @@ defmodule DarkFlameMaster.Toolchain do
   alias DarkFlameMaster.{Coordinator, Hardware, Mojo, NIF, Sigil}
 
   @cache_schema 2
-  @nif_abi 4
+  @nif_abi 5
   @min_mojo_semver {1, 3}
   # Mojo legacy CalVer releases were 24.x-26.x before switching to SemVer 1.0+.
   @legacy_calver_min_major 24
@@ -39,9 +39,12 @@ defmodule DarkFlameMaster.Toolchain do
 
   @gpu_check_prelude """
   from std.ffi import c_int
-  from std.memory import alloc, Layout, stack_allocation
-  from max.gpu import block_idx, block_dim, thread_idx, barrier
-  from max.gpu.memory import AddressSpace
+  from std.memory import alloc, Layout, stack_allocation, bitcast
+  from std.atomic import Atomic
+  from max.gpu import block_idx, block_dim, grid_dim, thread_idx, lane_id, barrier
+  from max.gpu.globals import WARP_SIZE
+  from max.gpu.primitives.warp import sum as warp_sum
+  from max.gpu.memory import AddressSpace, external_memory
   """
 
   @spec cache_schema() :: pos_integer()
