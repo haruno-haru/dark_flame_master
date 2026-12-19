@@ -393,7 +393,7 @@ defmodule DarkFlameMaster.NIF do
   def gpu_sync_to_seq_async(_dev_or_kernel, _stream_idx, _target_seq, _ref),
     do: :erlang.nif_error(:nif_not_loaded)
 
-  @spec gpu_clear_cache(reference()) :: :ok
+  @spec gpu_clear_cache(reference()) :: :ok | {:error, term()}
   def gpu_clear_cache(gpu_ctx) do
     ns = gpu_stream_count(gpu_ctx)
 
@@ -410,23 +410,28 @@ defmodule DarkFlameMaster.NIF do
           other
       end
     else
-      _ = gpu_sync(gpu_ctx)
+      with :ok <- gpu_sync(gpu_ctx) do
+        Enum.reduce(0..(ns - 1)//1, :ok, fn idx, acc ->
+          ref = make_ref()
 
-      for idx <- 0..(ns - 1)//1 do
-        ref = make_ref()
+          reply =
+            case gpu_clear_cache_async(gpu_ctx, idx, ref) do
+              :pending ->
+                receive do
+                  {^ref, r} -> r
+                end
 
-        case gpu_clear_cache_async(gpu_ctx, idx, ref) do
-          :pending ->
-            receive do
-              {^ref, _reply} -> :ok
+              other ->
+                other
             end
 
-          _ ->
-            :ok
-        end
+          case {acc, reply} do
+            {:ok, :ok} -> :ok
+            {:ok, err} -> err
+            {err, _} -> err
+          end
+        end)
       end
-
-      :ok
     end
   end
 

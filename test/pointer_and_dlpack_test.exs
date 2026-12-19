@@ -875,6 +875,9 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
         assert Nx.to_flat_list(Nx.slice(cpu_t, [0], [4])) == [0.0, 1.0, 2.0, 3.0]
       end
 
+      # Explicitly release orig before snapshotting base_live so GC cannot drop it mid-check
+      :ok = Nx.backend_deallocate(orig)
+
       # Unconsumed capsule pins GPU backing and frees cleanly on GC
       gc_and_sync()
       {:ok, %{live_bytes: base_live}} = GPU.memory_info()
@@ -1074,15 +1077,20 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
           )
       end)
 
+      new_t = if orig_t == 16_384, do: 65_536, else: 16_384
+      new_c = if orig_c == 524_288, do: 2_097_152, else: 524_288
+
       assert :ok =
                GPU.set_pinned_staging(
-                 pinned_staging_threshold: 16_384,
-                 pinned_staging_chunk_bytes: 1_048_576
+                 pinned_staging_threshold: new_t,
+                 pinned_staging_chunk_bytes: new_c
                )
 
       {:ok, updated} = GPU.memory_info()
-      assert updated.pinned_staging_threshold == 16_384
-      assert updated.pinned_staging_chunk_bytes == 1_048_576
+      assert updated.pinned_staging_threshold == new_t
+      assert updated.pinned_staging_threshold != orig_t
+      assert updated.pinned_staging_chunk_bytes == new_c
+      assert updated.pinned_staging_chunk_bytes != orig_c
 
       assert_raise ArgumentError, ~r/pinned_staging_threshold/, fn ->
         GPU.set_pinned_staging(pinned_staging_threshold: -5)

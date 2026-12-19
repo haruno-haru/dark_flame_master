@@ -802,18 +802,212 @@ defmodule DarkFlameMaster.GpuStreamAndMojoKernelTest do
     test "stream management API respects backend max_streams and large unified >1MB upload works" do
       {:ok, dev_info} = GPU.device_info(device_id: 0)
 
-      assert GPU.stream_count(device_id: 0) == {:ok, 1}
+      {:ok, init_streams} = GPU.stream_count(device_id: 0)
+      assert init_streams >= 1
       {:ok, s0} = GPU.stream(0, device_id: 0)
       assert :ok == GPU.sync_stream(s0)
       assert {:error, :invalid_stream} == GPU.stream(99, device_id: 0)
 
-      if dev_info.api == "metal" do
-        assert GPU.max_streams(device_id: 0) == {:ok, 1}
-        assert {:error, :single_stream_backend} == GPU.create_stream(device_id: 0)
-      else
-        {:ok, max_s} = GPU.max_streams(device_id: 0)
-        assert max_s >= 1
+      # Compile & smoke-test ABI v5 kernel on Stream 0 across all GPU backends (Metal, CUDA, HIP).
+      ms_src = """
+      from std.ffi import c_int
+      from std.memory import alloc, Layout
+      from max.gpu.host import DeviceContext, DeviceBuffer
+      from max.gpu import block_idx, block_dim, thread_idx
+
+      def _ms_add_bias(
+          src: Pointer[Float32, MutAnyOrigin],
+          dst: Pointer[Float32, MutAnyOrigin],
+          n: Int64,
+          bias: Float32,
+      ):
+          var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
+          if idx < Int(n):
+              dst[unsafe_offset=idx] = src[unsafe_offset=idx] + bias
+
+      struct _MsState(Movable):
+          var _fn_0: UInt64
+
+          def __init__(out self, ctx: DeviceContext[]) raises:
+              self._fn_0 = 0
+              var f = ctx.compile_function[_ms_add_bias]()
+              var p = alloc(Layout[type_of(f)](length=1)).unsafe_leak()
+              p.unsafe_write(f^)
+              self._fn_0 = UInt64(Int(p))
+
+          def __deinit__(deinit self):
+              if self._fn_0 != 0:
+                  var _d = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(self._fn_0))
+                  var _fp = Pointer[type_of(_d[].compile_function[_ms_add_bias]()), MutAnyOrigin](unsafe_from_address=Int(self._fn_0))
+                  _fp.unsafe_deinit_pointee()
+                  _fp.unsafe_free()
+                  self._fn_0 = 0
+
+      @export("dfm_gpu_init")
+      def dfm_gpu_init(ctx_addr: UInt64) abi("C") -> UInt64:
+          try:
+              var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+              var st = _MsState(ctx[])
+              var p = alloc(Layout[_MsState](length=1)).unsafe_leak()
+              p.unsafe_write(st^)
+              return UInt64(Int(p))
+          except:
+              return UInt64(0)
+
+      @export("dfm_gpu_destroy")
+      def dfm_gpu_destroy(st_addr: UInt64) abi("C") -> c_int:
+          if st_addr == 0:
+              return 0
+          var p = Pointer[_MsState, MutAnyOrigin](unsafe_from_address=Int(st_addr))
+          p.unsafe_deinit_pointee()
+          p.unsafe_free()
+          return 0
+
+      @export("dfm_gpu_exec")
+      def dfm_gpu_exec(
+          ctx_addr: UInt64,
+          st_addr: UInt64,
+          scratch_addr: UInt64,
+          inputs: Pointer[UInt64, MutAnyOrigin],
+          outputs: Pointer[UInt64, MutAnyOrigin],
+          scalars: Pointer[UInt64, MutAnyOrigin],
+          dims: Pointer[Int64, MutAnyOrigin],
+          num_dims: Int64,
+          do_sync: c_int,
+      ) abi("C") -> c_int:
+          _ = scratch_addr
+          _ = scalars
+          _ = num_dims
+          try:
+              var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+              var st = Pointer[_MsState, MutAnyOrigin](unsafe_from_address=Int(st_addr))
+              var fp = Pointer[type_of(ctx[].compile_function[_ms_add_bias]()), MutAnyOrigin](unsafe_from_address=Int(st[]._fn_0))
+              var sb = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(inputs[unsafe_offset=0]))
+              var db = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(outputs[unsafe_offset=0]))
+              var n = dims[unsafe_offset=0]
+              var bias = Float32(dims[unsafe_offset=1])
+              ctx[].enqueue_function(
+                  fp[],
+                  sb[].unsafe_ptr().unsafe_bitcast[Float32]().unsafe_origin_cast[MutUntrackedOrigin](),
+                  db[].unsafe_ptr().unsafe_bitcast[Float32]().unsafe_origin_cast[MutUntrackedOrigin](),
+                  n,
+                  bias,
+                  grid_dim=(Int(n) + 127) // 128,
+                  block_dim=128,
+              )
+              if do_sync != 0:
+                  ctx[].synchronize()
+              return 0
+          except:
+              return -1
+      """
+
+      {:ok, ms_k} = GPU.compile_kernel(ms_src, device_id: 0)
+      seed_bin = for i <- 0..255, into: <<>>, do: <<i * 1.0::float-little-32>>
+      {:ok, seed_buf} = GPU.from_binary(seed_bin, device_id: 0)
+
+      {:ok, [smoke_out]} =
+        GPU.invoke(ms_k.ctx, ms_k.ref, [seed_buf], [1024], 0, {256, 5}, :device, [], 0)
+
+      {:ok, <<sm0::float-little-32, sm1::float-little-32, _::binary>>} = GPU.to_binary(smoke_out)
+      assert_in_delta sm0, 5.0, 1.0e-5
+      assert_in_delta sm1, 6.0, 1.0e-5
+      :ok = GPU.deallocate(smoke_out)
+
+      cond do
+        dev_info.api == "metal" ->
+          assert init_streams == 1
+          assert GPU.max_streams(device_id: 0) == {:ok, 1}
+          assert {:error, :single_stream_backend} == GPU.create_stream(device_id: 0)
+
+        dev_info.api == "cuda" ->
+          assert GPU.max_streams(device_id: 0) == {:ok, 8}
+
+          {:ok, s1} =
+            if init_streams < 2 do
+              {:ok, ref1, idx1} = GPU.create_stream(device_id: 0)
+              assert idx1 == init_streams
+              assert GPU.stream_count(device_id: 0) == {:ok, init_streams + 1}
+              {:ok, ref1}
+            else
+              GPU.stream(1, device_id: 0)
+            end
+
+          assert :ok == GPU.sync_stream(s1)
+
+          # Stream 0 -> Stream 1 -> Stream 0 RAW causal chain without manual syncs
+          {:ok, [b0]} =
+            GPU.invoke(ms_k.ctx, ms_k.ref, [seed_buf], [1024], 0, {256, 10}, :device_async, [], 0)
+
+          {:ok, [b1]} =
+            GPU.invoke(ms_k.ctx, ms_k.ref, [b0], [1024], 0, {256, 20}, :device_async, [], 1)
+
+          {:ok, [b2]} =
+            GPU.invoke(ms_k.ctx, ms_k.ref, [b1], [1024], 0, {256, 30}, :device_async, [], 0)
+
+          # Unsynced writer_stream == 1 tensor read via Nx.to_binary
+          t_s1 = %Nx.Tensor{
+            data: %Backend{ref: b1, device: :gpu, device_id: 0},
+            type: {:f, 32},
+            shape: {256},
+            names: [nil]
+          }
+
+          assert Nx.to_flat_list(Nx.slice(t_s1, [0], [4])) == [30.0, 31.0, 32.0, 33.0]
+
+          {:ok, <<b2_0::float-little-32, b2_1::float-little-32, _::binary>>} = GPU.to_binary(b2)
+          assert_in_delta b2_0, 60.0, 1.0e-5
+          assert_in_delta b2_1, 61.0, 1.0e-5
+
+          # Fresh unsynced :device_async on Stream 1 right before Nx.to_pointer
+          {:ok, [b1_ptr]} =
+            GPU.invoke(ms_k.ctx, ms_k.ref, [b0], [1024], 0, {256, 25}, :device_async, [], 1)
+
+          t_ptr = %Nx.Tensor{
+            data: %Backend{ref: b1_ptr, device: :gpu, device_id: 0},
+            type: {:f, 32},
+            shape: {256},
+            names: [nil]
+          }
+
+          ptr_s1 = Nx.to_pointer(t_ptr)
+          assert ptr_s1.address > 0 and ptr_s1.data_size == 1024
+          assert Nx.to_flat_list(Nx.slice(t_ptr, [0], [4])) == [35.0, 36.0, 37.0, 38.0]
+
+          # Fresh unsynced :device_async on Stream 1 right before DLPack.to_dlpack
+          {:ok, [b1_dl]} =
+            GPU.invoke(ms_k.ctx, ms_k.ref, [b0], [1024], 0, {256, 40}, :device_async, [], 1)
+
+          t_dl = %Nx.Tensor{
+            data: %Backend{ref: b1_dl, device: :gpu, device_id: 0},
+            type: {:f, 32},
+            shape: {256},
+            names: [nil]
+          }
+
+          {:ok, cap_s1} = DarkFlameMaster.DLPack.to_dlpack(t_dl, version: :v1)
+          {:ok, imp_s1} = DarkFlameMaster.DLPack.from_dlpack(cap_s1, device: :gpu)
+          assert Nx.to_pointer(imp_s1).address == Nx.to_pointer(t_dl).address
+          assert Nx.to_flat_list(Nx.slice(imp_s1, [0], [4])) == [50.0, 51.0, 52.0, 53.0]
+
+          :ok = Nx.backend_deallocate(imp_s1)
+          :ok = Nx.backend_deallocate(t_dl)
+          :ok = Nx.backend_deallocate(t_ptr)
+          :ok = Nx.backend_deallocate(t_s1)
+          :ok = GPU.deallocate(b0)
+          :ok = GPU.deallocate(b2)
+          assert :ok == GPU.free_pooled_memory(device_id: 0)
+          {:ok, post_clear} = GPU.memory_info(device_id: 0)
+          assert post_clear.retired_bytes == 0
+          assert post_clear.pooled_bytes == 0
+
+        true ->
+          assert init_streams == 1
+          {:ok, max_s} = GPU.max_streams(device_id: 0)
+          assert max_s == 1
       end
+
+      :ok = GPU.deallocate(seed_buf)
 
       # Exercise >1 MB unified DirtyCpu upload path (2 MB = 524,288 f32 elements)
       big_bin = for i <- 0..524_287, into: <<>>, do: <<i * 0.25::float-little-32>>

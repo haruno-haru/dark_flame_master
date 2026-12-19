@@ -558,25 +558,29 @@ defmodule DarkFlameMaster.MoeGatherMatMulTest do
     @describetag :gpu
 
     test "matches BinaryBackend across W4/W8, group_size 32/64/128, affine/symmetric, f16/bf16/f32, decode and prefill (MMA and portable)" do
-      cases = [
-        # Decode regime (pairs <= 64)
-        {4, 32, :affine, :f16, 8, 1, 8, 65, 128, false, true},
-        {4, 64, :affine, :bf16, 16, 4, 8, 131, 128, false, true},
-        {4, 128, :symmetric, :f32, 8, 2, 8, 17, 128, false, false},
-        {8, 32, :affine, :f16, 6, 3, 4, 23, 64, false, false},
-        {8, 64, :symmetric, :bf16, 8, 4, 8, 71, 128, false, false},
-        {8, 128, :affine, :f32, 4, 2, 4, 19, 128, false, false},
-        # Prefill regime (pairs > 64) - both apple_metal4_mma true and false
-        {4, 32, :affine, :f16, 16, 16, 8, 71, 96, false, true},
-        {4, 64, :affine, :bf16, 16, 16, 8, 131, 128, false, true},
-        {4, 64, :affine, :bf16, 16, 16, 8, 131, 128, true, true},
-        {4, 128, :symmetric, :f16, 12, 16, 8, 65, 256, false, true},
-        {4, 64, :affine, :bf16, 16, 16, 8, 131, 128, false, false},
-        {4, 64, :affine, :bf16, 16, 16, 8, 131, 128, true, false},
-        {4, 64, :affine, :f32, 8, 16, 8, 19, 128, false, false},
-        {8, 64, :affine, :bf16, 8, 16, 8, 71, 128, false, false},
-        {8, 32, :symmetric, :f16, 8, 16, 8, 35, 64, true, false}
-      ]
+      has_metal4_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?()
+
+      cases =
+        [
+          # Decode regime (pairs <= 64)
+          {4, 32, :affine, :f16, 8, 1, 8, 65, 128, false, has_metal4_mma?},
+          {4, 64, :affine, :bf16, 16, 4, 8, 131, 128, false, has_metal4_mma?},
+          {4, 128, :symmetric, :f32, 8, 2, 8, 17, 128, false, false},
+          {8, 32, :affine, :f16, 6, 3, 4, 23, 64, false, false},
+          {8, 64, :symmetric, :bf16, 8, 4, 8, 71, 128, false, false},
+          {8, 128, :affine, :f32, 4, 2, 4, 19, 128, false, false},
+          # Prefill regime (pairs > 64) - Metal 4 MMA when supported plus portable path
+          {4, 32, :affine, :f16, 16, 16, 8, 71, 96, false, has_metal4_mma?},
+          {4, 64, :affine, :bf16, 16, 16, 8, 131, 128, false, has_metal4_mma?},
+          {4, 64, :affine, :bf16, 16, 16, 8, 131, 128, true, has_metal4_mma?},
+          {4, 128, :symmetric, :f16, 12, 16, 8, 65, 256, false, has_metal4_mma?},
+          {4, 64, :affine, :bf16, 16, 16, 8, 131, 128, false, false},
+          {4, 64, :affine, :bf16, 16, 16, 8, 131, 128, true, false},
+          {4, 64, :affine, :f32, 8, 16, 8, 19, 128, false, false},
+          {8, 64, :affine, :bf16, 8, 16, 8, 71, 128, false, false},
+          {8, 32, :symmetric, :f16, 8, 16, 8, 35, 64, true, false}
+        ]
+        |> Enum.uniq()
 
       for {bits, gs, mode, dt, e, m, t, n, k, sorted?, mma?} <- cases do
         seed = bits * 10_000 + gs * 100 + m + n + if(mma?, do: 1, else: 0)
@@ -703,7 +707,10 @@ defmodule DarkFlameMaster.MoeGatherMatMulTest do
       w = rand_tensor(601, {e, n, k}, :bf16)
       qw = Quantization.quantize(w, bits: 4, group_size: 64, mode: :affine)
 
-      for mma? <- [true, false] do
+      mma_modes =
+        if DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(), do: [true, false], else: [false]
+
+      for mma? <- mma_modes do
         jit_u =
           DarkFlameMaster.jit(&MoeOps.gather_unsorted/3, device: :gpu, apple_metal4_mma: mma?)
 

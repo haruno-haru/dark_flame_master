@@ -532,9 +532,9 @@ defmodule DarkFlameMaster.GPU do
 
     * `:device_id` - non-negative GPU device index (default `0`)
     * `:pinned_staging_threshold` - minimum transfer size in bytes to use double-buffered
-      pinned staging (`0` disables pinned staging; default `65_536`)
+      pinned staging (`0` disables pinned staging; default `32_768`)
     * `:pinned_staging_chunk_bytes` - per-slot pinned staging chunk size in bytes
-      (two slots `2 x C` per stream, range `4_096..67_108_864`; default `2_097_152`)
+      (two slots `2 x C` per stream, range `4_096..67_108_864`; default `1_048_576`)
   """
   @spec set_pinned_staging(keyword()) :: :ok | {:error, term()}
   def set_pinned_staging(opts \\ []) when is_list(opts) do
