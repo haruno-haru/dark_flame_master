@@ -89,6 +89,7 @@ defmodule DarkFlameMaster.Graph do
     :quant_quantize,
     :quant_dequantize,
     :quant_matmul,
+    :gather_quant_matmul,
     :transpose,
     :slice,
     :put_slice,
@@ -1425,6 +1426,30 @@ defmodule DarkFlameMaster.Graph do
             mode: spec.mode,
             n: spec.n,
             k: spec.k,
+            args: arg_ids,
+            shape: t.shape,
+            type: t.type
+          },
+          state
+        )
+
+      %Quantization.GatherMatMul{} = spec ->
+        Types.validate_target_type!(t.type, state.target)
+
+        add_node(
+          eid,
+          %{
+            op: :gather_quant_matmul,
+            bits: spec.bits,
+            group_size: spec.group_size,
+            mode: spec.mode,
+            e: spec.e,
+            n: spec.n,
+            k: spec.k,
+            x_mode: spec.x_mode,
+            t_dim: spec.t_dim,
+            m_lhs: spec.m_lhs,
+            sorted_indices: spec.sorted_indices,
             args: arg_ids,
             shape: t.shape,
             type: t.type
@@ -2968,6 +2993,52 @@ defmodule DarkFlameMaster.Graph do
            size: Types.shape_size(node.shape)
          }}
 
+      :gather_quant_matmul ->
+        {x_id, packed_id, scales_id, rhs_id, biases_id, lhs_id} =
+          case {node.mode, node.x_mode, node.args} do
+            {:affine, :lhs_indexed, [xi, pi, si, ri, bi, li]} -> {xi, pi, si, ri, bi, li}
+            {:symmetric, :lhs_indexed, [xi, pi, si, ri, li]} -> {xi, pi, si, ri, nil, li}
+            {:affine, _, [xi, pi, si, ri, bi]} -> {xi, pi, si, ri, bi, nil}
+            {:symmetric, _, [xi, pi, si, ri]} -> {xi, pi, si, ri, nil, nil}
+          end
+
+        x_node = Map.fetch!(nodes, x_id)
+        scales_node = Map.fetch!(nodes, scales_id)
+        rhs_node = Map.fetch!(nodes, rhs_id)
+        lhs_node = if lhs_id, do: Map.fetch!(nodes, lhs_id), else: nil
+        pairs = Types.shape_size(rhs_node.shape)
+
+        {:gather_quant_matmul,
+         %{
+           id: stage_id,
+           out_node: nid,
+           x: x_id,
+           packed: packed_id,
+           scales: scales_id,
+           biases: biases_id,
+           rhs_indices: rhs_id,
+           lhs_indices: lhs_id,
+           x_shape: x_node.shape,
+           x_type: x_node.type,
+           scale_type: scales_node.type,
+           rhs_idx_type: rhs_node.type,
+           lhs_idx_type: if(lhs_node, do: lhs_node.type, else: nil),
+           out_shape: node.shape,
+           type: node.type,
+           e: node.e,
+           n: node.n,
+           k: node.k,
+           pairs: pairs,
+           m_lhs: node.m_lhs,
+           x_mode: node.x_mode,
+           t_dim: node.t_dim,
+           sorted_indices: node.sorted_indices,
+           bits: node.bits,
+           group_size: node.group_size,
+           mode: node.mode,
+           size: Types.shape_size(node.shape)
+         }}
+
       :dot ->
         [lid, rid] = node.args
         lhs = Map.fetch!(nodes, lid)
@@ -3722,6 +3793,12 @@ defmodule DarkFlameMaster.Graph do
     [st.x, st.packed, st.scales] ++
       if(st.biases, do: [st.biases], else: []) ++
       if(Map.get(st, :residual), do: [st.residual], else: [])
+  end
+
+  defp stage_input_ids({:gather_quant_matmul, st}) do
+    [st.x, st.packed, st.scales, st.rhs_indices] ++
+      if(st.biases, do: [st.biases], else: []) ++
+      if(st.lhs_indices, do: [st.lhs_indices], else: [])
   end
 
   defp stage_input_ids({:dot, st}), do: [st.lhs, st.rhs]

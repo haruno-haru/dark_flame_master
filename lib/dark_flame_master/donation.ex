@@ -605,6 +605,7 @@ defmodule DarkFlameMaster.Donation do
   defp stage_writes({:quant_quantize, st}), do: st.outputs
   defp stage_writes({:quant_dequantize, st}), do: [st.out_node]
   defp stage_writes({:quant_matmul, st}), do: [st.out_node]
+  defp stage_writes({:gather_quant_matmul, st}), do: [st.out_node]
   defp stage_writes({:dot, st}), do: [st.out_node]
   defp stage_writes({:dot_fused, st}), do: [st.out_node]
   defp stage_writes({:transpose, st}), do: [st.out_node]
@@ -694,6 +695,12 @@ defmodule DarkFlameMaster.Donation do
     [st.x, st.packed, st.scales] ++
       if(st.biases, do: [st.biases], else: []) ++
       if(Map.get(st, :residual), do: [st.residual], else: [])
+  end
+
+  defp stage_reads({:gather_quant_matmul, st}) do
+    [st.x, st.packed, st.scales, st.rhs_indices] ++
+      if(st.biases, do: [st.biases], else: []) ++
+      if(st.lhs_indices, do: [st.lhs_indices], else: [])
   end
 
   defp stage_reads({:dot, st}), do: [st.lhs, st.rhs]

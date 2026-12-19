@@ -117,14 +117,39 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if(String.contains?(launches_blob, "_dfm_gpu_quant_dequantize["),
           do: emit_gpu_quant_dequantize_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_qmm_gemv_w4["),
+        if(
+          String.contains?(launches_blob, "_dfm_gpu_qmm_gemv_w4[") or
+            String.contains?(launches_blob, "_dfm_gpu_moe_gemv_w4["),
           do: emit_gpu_qmm_gemv_w4_helper()
         ),
         if(String.contains?(launches_blob, "_dfm_gpu_qmm_gemm_w4_apple_m5["),
           do: emit_gpu_qmm_gemm_w4_apple_m5_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_qmm_gemv_w8["),
+        if(
+          String.contains?(launches_blob, "_dfm_gpu_qmm_gemv_w8[") or
+            String.contains?(launches_blob, "_dfm_gpu_moe_gemv_w8["),
           do: emit_gpu_qmm_gemv_w8_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemv_w4["),
+          do: emit_gpu_moe_gemv_w4_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemv_w8["),
+          do: emit_gpu_moe_gemv_w8_helper()
+        ),
+        if(
+          String.contains?(launches_blob, "_dfm_gpu_moe_sort_1cta[") or
+            String.contains?(launches_blob, "_dfm_gpu_moe_hist[") or
+            String.contains?(launches_blob, "_dfm_gpu_moe_sorted_scan["),
+          do: emit_gpu_moe_partition_helpers()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4["),
+          do: emit_gpu_moe_gemm_w4_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w8["),
+          do: emit_gpu_moe_gemm_w8_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5["),
+          do: emit_gpu_moe_gemm_w4_apple_m5_helper()
         ),
         if(String.contains?(launches_blob, "_dfm_gpu_copy_cols_2d["),
           do: emit_gpu_copy_cols_2d_helper()
@@ -139,6 +164,22 @@ defmodule DarkFlameMaster.Codegen.GPU do
       (helper_kernels ++ kernel_defs)
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n\n")
+
+    kernels_code =
+      if String.contains?(kernels_code, "_dfm_moe_idx_valid[") or
+           String.contains?(kernels_code, "_dfm_moe_sort_key[") or
+           String.contains?(kernels_code, "_dfm_moe_x_row[") do
+        emit_gpu_moe_idx_helpers() <> "\n\n" <> kernels_code
+      else
+        kernels_code
+      end
+
+    kernels_code =
+      if String.contains?(kernels_code, "_dfm_unpack_w4_one8(") do
+        emit_gpu_unpack_w4_helper() <> "\n\n" <> kernels_code
+      else
+        kernels_code
+      end
 
     kernels_code =
       if String.contains?(kernels_code, "_dfm_load_vec[") or
@@ -177,6 +218,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     uses_atomic? =
       uses_atomic? or String.contains?(kernels_code, "Atomic[") or
+        String.contains?(kernels_code, "Atomic.") or
         String.contains?(launches_blob, "_fa_warmed_")
 
     uses_ext_mem? = String.contains?(kernels_code, "external_memory[")
@@ -1243,6 +1285,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_writes({:quant_quantize, st}), do: st.outputs
   defp stage_writes({:quant_dequantize, st}), do: [st.out_node]
   defp stage_writes({:quant_matmul, st}), do: [st.out_node]
+  defp stage_writes({:gather_quant_matmul, st}), do: [st.out_node]
   defp stage_writes({:dot, st}), do: [st.out_node]
   defp stage_writes({:dot_fused, st}), do: [st.out_node]
   defp stage_writes({:transpose, st}), do: [st.out_node]
@@ -1311,6 +1354,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     [st.x, st.packed, st.scales] ++
       if(st.biases, do: [st.biases], else: []) ++
       if(Map.get(st, :residual), do: [st.residual], else: [])
+  end
+
+  defp stage_reads({:gather_quant_matmul, st}) do
+    [st.x, st.packed, st.scales, st.rhs_indices] ++
+      if(st.biases, do: [st.biases], else: []) ++
+      if(st.lhs_indices, do: [st.lhs_indices], else: [])
   end
 
   defp stage_reads({:dot, st}), do: [st.lhs, st.rhs]
@@ -2129,6 +2178,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     if SymDim.static_eq?(st.size, 0),
       do: {"", ""},
       else: emit_gpu_quant_matmul(st, scratch, cg_ctx)
+  end
+
+  defp emit_stage_kernel({:gather_quant_matmul, st}, _all_nodes, scratch, cg_ctx) do
+    if SymDim.static_eq?(st.size, 0),
+      do: {"", ""},
+      else: emit_gpu_gather_quant_matmul(st, scratch, cg_ctx)
   end
 
   defp emit_stage_kernel({:dot, st}, _all_nodes, scratch, cg_ctx) do
@@ -15713,6 +15768,32 @@ defmodule DarkFlameMaster.Codegen.GPU do
   @quant_single_deq_max_bytes 268_435_456
   @quant_chunk_target_bytes 134_217_728
 
+  defp gather_qmm_gpu_crossover(e) when is_integer(e), do: min(192, max(32, div(3 * e, 2)))
+
+  defp gather_qmm_gpu_crossover_mojo(e) when is_integer(e),
+    do: Integer.to_string(gather_qmm_gpu_crossover(e))
+
+  defp gather_qmm_gpu_crossover_mojo(e),
+    do: "min(192, max(32, (3 * (#{SymDim.to_mojo_int(e)})) // 2))"
+
+  defp gather_quant_matmul_uses_grouped?(st) do
+    not SymDim.static_eq?(st.size, 0) and
+      not SymDim.static_eq?(st.e, 0) and
+      not SymDim.static_eq?(st.k, 0) and
+      not SymDim.static_eq?(st.m_lhs, 0) and
+      not (st.x_mode == :broadcast_t and SymDim.static_eq?(st.t_dim, 0)) and
+      (not SymDim.static_int?(st.pairs) or not SymDim.static_int?(st.e) or
+         st.pairs > gather_qmm_gpu_crossover(st.e))
+  end
+
+  defp gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) do
+    apple_m5_mma? and
+      st.bits == 4 and
+      st.group_size in [32, 64, 128] and
+      st.x_type == st.type and
+      st.type in [{:bf, 16}, {:f, 16}]
+  end
+
   defp quant_matmul_uses_dequant_mm?(st) do
     not SymDim.static_eq?(st.size, 0) and
       not SymDim.static_eq?(st.k, 0) and
@@ -15791,6 +15872,38 @@ defmodule DarkFlameMaster.Codegen.GPU do
             {{:quant, st.id, :c_tile}, idx, idx, c_bytes}
           ]
       end
+    else
+      []
+    end
+  end
+
+  defp collect_stage_quant_intervals({:gather_quant_matmul, st}, idx, _apple_m5_mma?) do
+    if gather_quant_matmul_uses_grouped?(st) do
+      off_bytes =
+        st.e
+        |> SymDim.add(3)
+        |> SymDim.max_one()
+        |> SymDim.mul(4)
+        |> SymDim.align_up(256)
+
+      sp_bytes =
+        st.pairs
+        |> SymDim.max_one()
+        |> SymDim.mul(4)
+        |> SymDim.align_up(256)
+
+      cnt_bytes =
+        st.e
+        |> SymDim.add(1)
+        |> SymDim.max_one()
+        |> SymDim.mul(4)
+        |> SymDim.align_up(256)
+
+      [
+        {{:quant, st.id, :offsets}, idx, idx, off_bytes},
+        {{:quant, st.id, :sorted_pairs}, idx, idx, sp_bytes},
+        {{:quant, st.id, :counts}, idx, idx, cnt_bytes}
+      ]
     else
       []
     end
@@ -16446,7 +16559,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     |> String.trim_trailing()
   end
 
-  defp emit_gpu_qmm_gemv_w4_helper do
+  defp emit_gpu_unpack_w4_helper do
     """
     @always_inline
     def _dfm_unpack_w4_one8(word: UInt32) -> SIMD[DType.float32, 8]:
@@ -16455,7 +16568,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var p26 = bitcast[DType.float16, 2](((word >> UInt32(8)) & UInt32(0x000F000F)) | UInt32(0x64006400)) - SIMD[DType.float16, 2](1024.0)
         var p37 = bitcast[DType.float16, 2](((word >> UInt32(12)) & UInt32(0x000F000F)) | UInt32(0x64006400)) - SIMD[DType.float16, 2](1024.0)
         return SIMD[DType.float16, 8](p04[0], p15[0], p26[0], p37[0], p04[1], p15[1], p26[1], p37[1]).cast[DType.float32]()
+    """
+    |> String.trim_trailing()
+  end
 
+  defp emit_gpu_qmm_gemv_w4_helper do
+    """
     @always_inline
     def _dfm_w4_gemv_bm1_nv[
         XT: DType,
@@ -17502,6 +17620,1525 @@ defmodule DarkFlameMaster.Codegen.GPU do
         _dfm_qmm_m5_store_sub[DT, HAS_RES](res_ptr, out_ptr, m_i, n_i, cb, mr0, mr1, n_blk + 16, c1)
         _dfm_qmm_m5_store_sub[DT, HAS_RES](res_ptr, out_ptr, m_i, n_i, cb, mr0, mr1, n_blk + 32, c2)
         _dfm_qmm_m5_store_sub[DT, HAS_RES](res_ptr, out_ptr, m_i, n_i, cb, mr0, mr1, n_blk + 48, c3)
+    """
+    |> String.trim_trailing()
+  end
+
+  ## MoE Grouped Quantized MatMul (GPU Multi-Regime Emitters & Kernels)
+
+  defp emit_gpu_gather_quant_matmul(st, scratch, %{apple_m5_mma?: apple_m5_mma?}) do
+    xt = Types.mojo_dtype(st.x_type)
+    sct = Types.mojo_dtype(st.scale_type)
+    ot = Types.mojo_dtype(st.type)
+    rit = Types.mojo_dtype(st.rhs_idx_type)
+    has_lhs_idx = if st.lhs_indices, do: "True", else: "False"
+    lit = if st.lhs_indices, do: Types.mojo_dtype(st.lhs_idx_type), else: rit
+    has_bias = if st.mode == :affine, do: "True", else: "False"
+    x_div_one = if st.x_mode == :per_pair, do: "True", else: "False"
+    b_buf = if st.biases, do: "d_#{st.biases}", else: "d_#{st.scales}"
+    l_buf = if st.lhs_indices, do: "d_#{st.lhs_indices}", else: "d_#{st.rhs_indices}"
+
+    pairs_e = SymDim.to_mojo_int(st.pairs)
+    e_e = SymDim.to_mojo_int(st.e)
+    n_e = SymDim.to_mojo_int(st.n)
+    k_e = SymDim.to_mojo_int(st.k)
+    m_lhs_e = SymDim.to_mojo_int(st.m_lhs)
+    t_dim_e = SymDim.to_mojo_int(st.t_dim)
+
+    out_dims = [st.pairs, st.n]
+
+    red_dims =
+      [st.e, st.k, st.m_lhs] ++
+        if(st.x_mode == :broadcast_t, do: [st.t_dim], else: [])
+
+    gemv_fn = if st.bits == 4, do: "_dfm_gpu_moe_gemv_w4", else: "_dfm_gpu_moe_gemv_w8"
+
+    decode_call = fn p_expr, indent ->
+      gx_e = "((#{n_e}) + 3) // 4"
+      gy_e = "min(#{p_expr}, 65535)"
+
+      "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{rit}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, d_#{st.rhs_indices}, #{l_buf}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+    end
+
+    grouped_call = fn p_expr, indent ->
+      offs = Map.fetch!(scratch.quant_offsets, st.id)
+      off_off = SymDim.to_mojo_int(Map.fetch!(offs, :offsets))
+      sp_off = SymDim.to_mojo_int(Map.fetch!(offs, :sorted_pairs))
+      cnt_off = SymDim.to_mojo_int(Map.fetch!(offs, :counts))
+      off_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.add(st.e, 3)))
+      sp_cnt = SymDim.to_mojo_int(SymDim.max_one(st.pairs))
+      cnt_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.add(st.e, 1)))
+      ind2 = indent <> "    "
+
+      part_lines =
+        if st.sorted_indices do
+          "#{indent}ctx[].enqueue_function[_dfm_gpu_moe_sorted_scan[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.rhs_indices}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, _gqc_#{st.id}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=1, block_dim=256)"
+        else
+          one_cta =
+            "ctx[].enqueue_function[_dfm_gpu_moe_sort_1cta[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.rhs_indices}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=1, block_dim=256)"
+
+          multi_cta = fn ind ->
+            g_p = "min(((#{p_expr}) + 255) // 256, 65535)"
+
+            """
+            #{ind}ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], _gqc_#{st.id}.unsafe_ptr().unsafe_bitcast[UInt8](), ((#{e_e}) + 1) * 4, owning=False), UInt8(0))
+            #{ind}ctx[].enqueue_function[_dfm_gpu_moe_hist[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.rhs_indices}, #{l_buf}, _gqc_#{st.id}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=#{g_p}, block_dim=256)
+            #{ind}ctx[].enqueue_function[_dfm_gpu_moe_scan](_gqc_#{st.id}, _gqo_#{st.id}, Int32(#{e_e}), grid_dim=1, block_dim=1)
+            #{ind}ctx[].enqueue_function[_dfm_gpu_moe_scatter[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.rhs_indices}, #{l_buf}, _gqc_#{st.id}, _gqs_#{st.id}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=#{g_p}, block_dim=256)
+            """
+            |> String.trim_trailing()
+          end
+
+          cond do
+            SymDim.static_int?(st.e) and SymDim.static_int?(st.pairs) and st.e <= 512 and
+                st.pairs <= 16_384 ->
+              "#{indent}#{one_cta}"
+
+            SymDim.static_int?(st.e) and st.e > 512 ->
+              multi_cta.(indent)
+
+            SymDim.static_int?(st.pairs) and st.pairs > 16_384 ->
+              multi_cta.(indent)
+
+            SymDim.static_int?(st.e) and st.e <= 512 ->
+              """
+              #{indent}if (#{p_expr}) <= 16384:
+              #{ind2}#{one_cta}
+              #{indent}else:
+              #{multi_cta.(ind2)}
+              """
+              |> String.trim_trailing()
+
+            SymDim.static_int?(st.pairs) and st.pairs <= 16_384 ->
+              """
+              #{indent}if (#{e_e}) <= 512:
+              #{ind2}#{one_cta}
+              #{indent}else:
+              #{multi_cta.(ind2)}
+              """
+              |> String.trim_trailing()
+
+            true ->
+              """
+              #{indent}if (#{e_e}) <= 512 and (#{p_expr}) <= 16384:
+              #{ind2}#{one_cta}
+              #{indent}else:
+              #{multi_cta.(ind2)}
+              """
+              |> String.trim_trailing()
+          end
+        end
+
+      gemm_lines =
+        if gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) do
+          """
+          #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 63) // 64
+          #{indent}var _gq_ms_#{st.id} = max(1, min(64, (#{p_expr}) // max(1, (#{e_e}) * 64)))
+          #{indent}ctx[].enqueue_function[_dfm_gpu_moe_gemm_w4_apple_m5[#{ot}, #{sct}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), Int32(_gq_ms_#{st.id}), grid_dim=(_gq_nt_#{st.id} * _gq_ms_#{st.id}, min((#{e_e}) + 1, 65535)), block_dim=128)
+          """
+          |> String.trim_trailing()
+        else
+          gemm_fn = if st.bits == 4, do: "_dfm_gpu_moe_gemm_w4", else: "_dfm_gpu_moe_gemm_w8"
+
+          ms_expr =
+            cond do
+              SymDim.static_int?(st.e) and st.e > 32 ->
+                "1"
+
+              SymDim.static_int?(st.e) ->
+                "max(1, min(16, (#{p_expr}) // #{max(1, st.e * 16)}))"
+
+              true ->
+                "max(1, min(16, (#{p_expr}) // max(1, (#{e_e}) * 16))) if (#{e_e}) <= 32 else 1"
+            end
+
+          """
+          #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 3) // 4
+          #{indent}var _gq_ms_#{st.id} = #{ms_expr}
+          #{indent}ctx[].enqueue_function[#{gemm_fn}[#{xt}, #{sct}, #{ot}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), Int32(_gq_ms_#{st.id}), grid_dim=(_gq_nt_#{st.id} * _gq_ms_#{st.id}, min((#{e_e}) + 1, 65535)), block_dim=128)
+          """
+          |> String.trim_trailing()
+        end
+
+      """
+      #{indent}var _gqo_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{off_off}).unsafe_bitcast[Int32](), #{off_cnt}, owning=False)
+      #{indent}var _gqs_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{sp_off}).unsafe_bitcast[Int32](), #{sp_cnt}, owning=False)
+      #{indent}var _gqc_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{cnt_off}).unsafe_bitcast[Int32](), #{cnt_cnt}, owning=False)
+      #{part_lines}
+      #{gemm_lines}
+      """
+      |> String.trim_trailing()
+    end
+
+    body =
+      cond do
+        not gather_quant_matmul_uses_grouped?(st) ->
+          decode_call.(pairs_e, "        ")
+
+        SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) ->
+          grouped_call.(pairs_e, "        ")
+
+        true ->
+          xover_e = gather_qmm_gpu_crossover_mojo(st.e)
+
+          """
+                  var _gqp_#{st.id} = #{pairs_e}
+                  if _gqp_#{st.id} <= #{xover_e}:
+          #{decode_call.("_gqp_#{st.id}", "            ")}
+                  else:
+          #{grouped_call.("_gqp_#{st.id}", "            ")}
+          """
+          |> String.trim_trailing()
+      end
+
+    launch = guard_launch_or_zero(body, out_dims, red_dims, st.out_node, st.size, st.type)
+    {"", launch}
+  end
+
+  defp emit_gpu_moe_idx_helpers do
+    """
+    @always_inline
+    def _dfm_moe_idx_valid[IT: DType](raw: Scalar[IT], limit: Int64) -> Int64:
+        comptime if IT == DType.uint64:
+            if limit <= Int64(0) or UInt64(raw) >= UInt64(limit):
+                return Int64(-1)
+            return Int64(UInt64(raw))
+        else:
+            var v = Int64(raw)
+            if v < Int64(0) or v >= limit:
+                return Int64(-1)
+            return v
+
+    @always_inline
+    def _dfm_moe_sort_key[IT: DType](raw: Scalar[IT], e_total: Int64) -> Int32:
+        comptime if IT == DType.uint64:
+            if e_total <= Int64(0) or UInt64(raw) >= UInt64(e_total):
+                return Int32(e_total)
+            return Int32(UInt64(raw))
+        else:
+            var v = Int64(raw)
+            if v < Int64(0):
+                return Int32(-1)
+            if v >= e_total:
+                return Int32(e_total)
+            return Int32(v)
+
+    @always_inline
+    def _dfm_moe_x_row[
+        LIT: DType,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        p: Int32,
+        t_dim: Int32,
+        m_lhs: Int64,
+    ) -> Int64:
+        comptime if HAS_LHS_IDX:
+            return _dfm_moe_idx_valid[LIT](lhs_idx_ptr[unsafe_offset=Int(p)], m_lhs)
+        elif X_DIV_ONE:
+            var r = Int64(p)
+            return r if (r >= Int64(0) and r < m_lhs) else Int64(-1)
+        else:
+            var r = Int64(p // t_dim)
+            return r if (r >= Int64(0) and r < m_lhs) else Int64(-1)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_moe_gemv_w4_helper do
+    """
+    def _dfm_gpu_moe_gemv_w4[
+        XT: DType,
+        ST: DType,
+        OT: DType,
+        RIT: DType,
+        LIT: DType,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        w_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        rhs_idx_ptr: Pointer[Scalar[RIT], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        pairs: Int32,
+        e_total: Int32,
+        n_out: Int32,
+        k_in: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+    ):
+        comptime BLOCK = 128
+        comptime NWARPS = BLOCK // WARP_SIZE
+        comptime WARP_ITERS = 4 // NWARPS
+        comptime G_SHIFT = Int32(5) if GROUP_SIZE == 32 else (Int32(6) if GROUP_SIZE == 64 else Int32(7))
+        comptime X_ALN = 16
+
+        var tid = Int32(thread_idx.x)
+        var lane = tid % Int32(WARP_SIZE)
+        var warp_id = tid // Int32(WARP_SIZE)
+        var k_words = k_in >> Int32(3)
+        var k_pairs = k_words >> Int32(1)
+        var k_quads = k_words >> Int32(2)
+        var num_groups = k_in >> G_SHIFT
+        var w_exp_stride = Int(n_out) * Int(k_words)
+        var s_exp_stride = Int(n_out) * Int(num_groups)
+
+        var p = Int32(block_idx.y)
+        while p < pairs:
+            var e_idx = _dfm_moe_idx_valid[RIT](rhs_idx_ptr[unsafe_offset=Int(p)], Int64(e_total))
+            var x_row = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p, t_dim, m_lhs)
+            var out_row_ptr = out_ptr.unsafe_offset(Int(p) * Int(n_out))
+            if e_idx < Int64(0) or x_row < Int64(0):
+                comptime for w_iter in range(WARP_ITERS):
+                    var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                    var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                    if lane == 0 and row < n_out:
+                        out_row_ptr[unsafe_offset=Int(row)] = Scalar[OT](0.0)
+            else:
+                var x_row_ptr = x_ptr.unsafe_offset(Int(x_row) * Int(k_in))
+                var w_exp_ptr = w_ptr.unsafe_offset(Int(e_idx) * w_exp_stride)
+                var s_exp_ptr = s_ptr.unsafe_offset(Int(e_idx) * s_exp_stride)
+                var b_exp_ptr = b_ptr.unsafe_offset(Int(e_idx) * s_exp_stride)
+                comptime if #{arch_is_nvidia_expr()}:
+                    var aln = ((Int(x_row_ptr) & (X_ALN - 1)) == 0) and ((Int(w_exp_ptr) & 7) == 0) and ((Int(k_words) & 1) == 0)
+                    if aln:
+                        comptime for w_iter in range(WARP_ITERS):
+                            var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                            var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                            if row < n_out:
+                                _dfm_w4_gemv_bm1_nv[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False, 1, True](
+                                    x_row_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_row_ptr, out_row_ptr, row, lane, n_out, k_words, k_pairs, num_groups
+                                )
+                    else:
+                        comptime for w_iter in range(WARP_ITERS):
+                            var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                            var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                            if row < n_out:
+                                _dfm_w4_gemv_bm1_nv[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False, 1, False](
+                                    x_row_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_row_ptr, out_row_ptr, row, lane, n_out, k_words, k_pairs, num_groups
+                                )
+                elif #{arch_is_apple_expr()}:
+                    comptime for w_iter in range(WARP_ITERS):
+                        var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                        var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                        if row < n_out:
+                            _dfm_w4_gemv_bm1_w4[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False, 1, False](
+                                x_row_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_row_ptr, out_row_ptr, row, lane, n_out, k_words, k_quads, num_groups
+                            )
+                else:
+                    var aln = ((Int(x_row_ptr) & (X_ALN - 1)) == 0) and ((Int(w_exp_ptr) & 15) == 0) and ((Int(k_words) & 3) == 0)
+                    if aln:
+                        comptime for w_iter in range(WARP_ITERS):
+                            var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                            var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                            if row < n_out:
+                                _dfm_w4_gemv_bm1_w4[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False, 1, True](
+                                    x_row_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_row_ptr, out_row_ptr, row, lane, n_out, k_words, k_quads, num_groups
+                                )
+                    else:
+                        comptime for w_iter in range(WARP_ITERS):
+                            var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                            var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                            if row < n_out:
+                                _dfm_w4_gemv_bm1_w4[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False, 1, False](
+                                    x_row_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_row_ptr, out_row_ptr, row, lane, n_out, k_words, k_quads, num_groups
+                                )
+            p += Int32(grid_dim.y)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_moe_gemv_w8_helper do
+    """
+    def _dfm_gpu_moe_gemv_w8[
+        XT: DType,
+        ST: DType,
+        OT: DType,
+        RIT: DType,
+        LIT: DType,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        w_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        rhs_idx_ptr: Pointer[Scalar[RIT], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        pairs: Int32,
+        e_total: Int32,
+        n_out: Int32,
+        k_in: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+    ):
+        comptime BLOCK = 128
+        comptime NWARPS = BLOCK // WARP_SIZE
+        comptime WARP_ITERS = 4 // NWARPS
+        comptime G_SHIFT = Int32(5) if GROUP_SIZE == 32 else (Int32(6) if GROUP_SIZE == 64 else Int32(7))
+        comptime X_ALN = 16
+
+        var tid = Int32(thread_idx.x)
+        var lane = tid % Int32(WARP_SIZE)
+        var warp_id = tid // Int32(WARP_SIZE)
+        var k_words = k_in >> Int32(2)
+        var k_pairs = k_words >> Int32(1)
+        var num_groups = k_in >> G_SHIFT
+        var w_exp_stride = Int(n_out) * Int(k_words)
+        var s_exp_stride = Int(n_out) * Int(num_groups)
+
+        var p = Int32(block_idx.y)
+        while p < pairs:
+            var e_idx = _dfm_moe_idx_valid[RIT](rhs_idx_ptr[unsafe_offset=Int(p)], Int64(e_total))
+            var x_row = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p, t_dim, m_lhs)
+            var out_row_ptr = out_ptr.unsafe_offset(Int(p) * Int(n_out))
+            if e_idx < Int64(0) or x_row < Int64(0):
+                comptime for w_iter in range(WARP_ITERS):
+                    var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                    var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                    if lane == 0 and row < n_out:
+                        out_row_ptr[unsafe_offset=Int(row)] = Scalar[OT](0.0)
+            else:
+                var x_row_ptr = x_ptr.unsafe_offset(Int(x_row) * Int(k_in))
+                var w_exp_ptr = w_ptr.unsafe_offset(Int(e_idx) * w_exp_stride)
+                var s_exp_ptr = s_ptr.unsafe_offset(Int(e_idx) * s_exp_stride)
+                var b_exp_ptr = b_ptr.unsafe_offset(Int(e_idx) * s_exp_stride)
+                comptime if #{arch_is_apple_expr()}:
+                    comptime for w_iter in range(WARP_ITERS):
+                        var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                        var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                        if row < n_out:
+                            _dfm_w8_gemv_bm1_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False, 1, False](
+                                x_row_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_row_ptr, out_row_ptr, row, lane, n_out, k_words, k_pairs, num_groups
+                            )
+                else:
+                    var aln = ((Int(x_row_ptr) & (X_ALN - 1)) == 0) and ((Int(w_exp_ptr) & 7) == 0) and ((Int(k_words) & 1) == 0)
+                    if aln:
+                        comptime for w_iter in range(WARP_ITERS):
+                            var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                            var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                            if row < n_out:
+                                _dfm_w8_gemv_bm1_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False, 1, True](
+                                    x_row_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_row_ptr, out_row_ptr, row, lane, n_out, k_words, k_pairs, num_groups
+                                )
+                    else:
+                        comptime for w_iter in range(WARP_ITERS):
+                            var warp_slot = warp_id + Int32(w_iter * NWARPS)
+                            var row = Int32(block_idx.x) * Int32(4) + warp_slot
+                            if row < n_out:
+                                _dfm_w8_gemv_bm1_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False, 1, False](
+                                    x_row_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_row_ptr, out_row_ptr, row, lane, n_out, k_words, k_pairs, num_groups
+                                )
+            p += Int32(grid_dim.y)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_moe_partition_helpers do
+    """
+    def _dfm_gpu_moe_sort_1cta[
+        RIT: DType,
+        LIT: DType,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        rhs_idx_ptr: Pointer[Scalar[RIT], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        off_ptr: Pointer[Int32, MutAnyOrigin],
+        sorted_pairs_ptr: Pointer[Int32, MutAnyOrigin],
+        pairs: Int32,
+        e_total: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+    ):
+        var smem = stack_allocation[513, Int32, address_space=AddressSpace.shared]()
+        var tid = Int(thread_idx.x)
+        var ei = Int(e_total)
+        var pi = Int(pairs)
+
+        var b = tid
+        while b <= ei:
+            smem[unsafe_offset=b] = Int32(0)
+            b += 256
+        barrier()
+
+        var p = tid
+        while p < pi:
+            var e_idx = _dfm_moe_idx_valid[RIT](rhs_idx_ptr[unsafe_offset=p], Int64(e_total))
+            var x_row = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(p), t_dim, m_lhs)
+            var bin = Int(e_idx) if (e_idx >= Int64(0) and x_row >= Int64(0)) else ei
+            _ = Atomic.fetch_add(smem.unsafe_offset(bin), Int32(1))
+            p += 256
+        barrier()
+
+        if tid == 0:
+            var acc = Int32(0)
+            for k in range(ei + 1):
+                var c = smem[unsafe_offset=k]
+                off_ptr[unsafe_offset=k] = acc
+                smem[unsafe_offset=k] = acc
+                acc += c
+            off_ptr[unsafe_offset=ei + 1] = acc
+            off_ptr[unsafe_offset=ei + 2] = Int32(0)
+        barrier()
+
+        p = tid
+        while p < pi:
+            var e_idx = _dfm_moe_idx_valid[RIT](rhs_idx_ptr[unsafe_offset=p], Int64(e_total))
+            var x_row = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(p), t_dim, m_lhs)
+            var bin = Int(e_idx) if (e_idx >= Int64(0) and x_row >= Int64(0)) else ei
+            var pos = Atomic.fetch_add(smem.unsafe_offset(bin), Int32(1))
+            sorted_pairs_ptr[unsafe_offset=Int(pos)] = Int32(p)
+            p += 256
+
+    def _dfm_gpu_moe_hist[
+        RIT: DType,
+        LIT: DType,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        rhs_idx_ptr: Pointer[Scalar[RIT], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        counts_ptr: Pointer[Int32, MutAnyOrigin],
+        pairs: Int32,
+        e_total: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+    ):
+        var ei = Int(e_total)
+        var pi = Int(pairs)
+        var stride = Int(grid_dim.x) * Int(block_dim.x)
+        var p = Int(block_idx.x) * Int(block_dim.x) + Int(thread_idx.x)
+        while p < pi:
+            var e_idx = _dfm_moe_idx_valid[RIT](rhs_idx_ptr[unsafe_offset=p], Int64(e_total))
+            var x_row = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(p), t_dim, m_lhs)
+            var bin = Int(e_idx) if (e_idx >= Int64(0) and x_row >= Int64(0)) else ei
+            _ = Atomic.fetch_add(counts_ptr.unsafe_offset(bin), Int32(1))
+            p += stride
+
+    def _dfm_gpu_moe_scan(
+        counts_ptr: Pointer[Int32, MutAnyOrigin],
+        off_ptr: Pointer[Int32, MutAnyOrigin],
+        e_total: Int32,
+    ):
+        if Int(block_idx.x) == 0 and Int(thread_idx.x) == 0:
+            var ei = Int(e_total)
+            var acc = Int32(0)
+            for k in range(ei + 1):
+                var c = counts_ptr[unsafe_offset=k]
+                off_ptr[unsafe_offset=k] = acc
+                counts_ptr[unsafe_offset=k] = acc
+                acc += c
+            off_ptr[unsafe_offset=ei + 1] = acc
+            off_ptr[unsafe_offset=ei + 2] = Int32(0)
+
+    def _dfm_gpu_moe_scatter[
+        RIT: DType,
+        LIT: DType,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        rhs_idx_ptr: Pointer[Scalar[RIT], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        cursor_ptr: Pointer[Int32, MutAnyOrigin],
+        sorted_pairs_ptr: Pointer[Int32, MutAnyOrigin],
+        pairs: Int32,
+        e_total: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+    ):
+        var ei = Int(e_total)
+        var pi = Int(pairs)
+        var stride = Int(grid_dim.x) * Int(block_dim.x)
+        var p = Int(block_idx.x) * Int(block_dim.x) + Int(thread_idx.x)
+        while p < pi:
+            var e_idx = _dfm_moe_idx_valid[RIT](rhs_idx_ptr[unsafe_offset=p], Int64(e_total))
+            var x_row = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(p), t_dim, m_lhs)
+            var bin = Int(e_idx) if (e_idx >= Int64(0) and x_row >= Int64(0)) else ei
+            var pos = Atomic.fetch_add(cursor_ptr.unsafe_offset(bin), Int32(1))
+            sorted_pairs_ptr[unsafe_offset=Int(pos)] = Int32(p)
+            p += stride
+
+    def _dfm_gpu_moe_sorted_scan[
+        RIT: DType,
+        LIT: DType,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        rhs_idx_ptr: Pointer[Scalar[RIT], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        off_ptr: Pointer[Int32, MutAnyOrigin],
+        sorted_pairs_ptr: Pointer[Int32, MutAnyOrigin],
+        counts_ptr: Pointer[Int32, MutAnyOrigin],
+        pairs: Int32,
+        e_total: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+    ):
+        var unsorted = stack_allocation[1, Int32, address_space=AddressSpace.shared]()
+        var tid = Int(thread_idx.x)
+        var ei = Int(e_total)
+        var pi = Int(pairs)
+
+        if tid == 0:
+            unsorted[unsafe_offset=0] = Int32(0)
+        barrier()
+
+        var p = tid + 1
+        while p < pi:
+            var kp = _dfm_moe_sort_key[RIT](rhs_idx_ptr[unsafe_offset=p - 1], Int64(e_total))
+            var kc = _dfm_moe_sort_key[RIT](rhs_idx_ptr[unsafe_offset=p], Int64(e_total))
+            if kp > kc:
+                _ = Atomic.fetch_add(unsorted, Int32(1))
+                break
+            p += 256
+        barrier()
+
+        if unsorted[unsafe_offset=0] == Int32(0):
+            var e = tid
+            while e <= ei:
+                var lo = 0
+                var hi = pi
+                while lo < hi:
+                    var mid = (lo + hi) >> 1
+                    var km = _dfm_moe_sort_key[RIT](rhs_idx_ptr[unsafe_offset=mid], Int64(e_total))
+                    if km < Int32(e):
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                off_ptr[unsafe_offset=e] = Int32(lo)
+                e += 256
+            if tid == 0:
+                off_ptr[unsafe_offset=ei + 1] = pairs
+                off_ptr[unsafe_offset=ei + 2] = Int32(1)
+        else:
+            if tid == 0:
+                for k in range(ei + 1):
+                    counts_ptr[unsafe_offset=k] = Int32(0)
+                for j in range(pi):
+                    var e_idx = _dfm_moe_idx_valid[RIT](rhs_idx_ptr[unsafe_offset=j], Int64(e_total))
+                    var x_row = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(j), t_dim, m_lhs)
+                    var bin = Int(e_idx) if (e_idx >= Int64(0) and x_row >= Int64(0)) else ei
+                    counts_ptr[unsafe_offset=bin] = counts_ptr[unsafe_offset=bin] + Int32(1)
+                var acc = Int32(0)
+                for k in range(ei + 1):
+                    var c = counts_ptr[unsafe_offset=k]
+                    off_ptr[unsafe_offset=k] = acc
+                    counts_ptr[unsafe_offset=k] = acc
+                    acc += c
+                off_ptr[unsafe_offset=ei + 1] = acc
+                off_ptr[unsafe_offset=ei + 2] = Int32(0)
+                for j in range(pi):
+                    var e_idx = _dfm_moe_idx_valid[RIT](rhs_idx_ptr[unsafe_offset=j], Int64(e_total))
+                    var x_row = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(j), t_dim, m_lhs)
+                    var bin = Int(e_idx) if (e_idx >= Int64(0) and x_row >= Int64(0)) else ei
+                    var pos = counts_ptr[unsafe_offset=bin]
+                    counts_ptr[unsafe_offset=bin] = pos + Int32(1)
+                    sorted_pairs_ptr[unsafe_offset=Int(pos)] = Int32(j)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_moe_gemm_w4_helper do
+    """
+    @always_inline
+    def _dfm_moe_gemm_w4_warp[
+        XT: DType,
+        ST: DType,
+        OT: DType,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+        ALIGNED: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        w_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        row: Int32,
+        lane: Int32,
+        n_out: Int32,
+        k_in: Int32,
+        k_words: Int32,
+        k_pairs: Int32,
+        num_groups: Int32,
+        p0: Int32, p1: Int32, p2: Int32, p3: Int32, p4: Int32, p5: Int32, p6: Int32, p7: Int32,
+        xr0: Int64, xr1: Int64, xr2: Int64, xr3: Int64, xr4: Int64, xr5: Int64, xr6: Int64, xr7: Int64,
+    ):
+        comptime PG_SHIFT = Int32(1) if GROUP_SIZE == 32 else (Int32(2) if GROUP_SIZE == 64 else Int32(3))
+        comptime X_ALN = 16
+        comptime SH0 = SIMD[DType.uint32, 4](0, 4, 8, 12)
+        comptime SH1 = SIMD[DType.uint32, 4](16, 20, 24, 28)
+        comptime M4 = SIMD[DType.uint32, 4](0xF)
+
+        var a0 = Float32(0.0)
+        var a1 = Float32(0.0)
+        var a2 = Float32(0.0)
+        var a3 = Float32(0.0)
+        var a4 = Float32(0.0)
+        var a5 = Float32(0.0)
+        var a6 = Float32(0.0)
+        var a7 = Float32(0.0)
+
+        var k_i = Int(k_in)
+        var p_idx = lane
+        while p_idx < k_pairs:
+            var w_off = p_idx << Int32(1)
+            var k_off = Int(p_idx << Int32(4))
+            var g_idx = p_idx >> PG_SHIFT
+            var w_base = Int(row) * Int(k_words) + Int(w_off)
+            var wda: UInt32
+            var wdb: UInt32
+            comptime if ALIGNED:
+                var wd = w_ptr.unsafe_load[width=2, alignment=8](w_base)
+                wda = wd[0]
+                wdb = wd[1]
+            else:
+                wda = w_ptr[unsafe_offset=w_base]
+                wdb = w_ptr[unsafe_offset=w_base + 1]
+            var g_off = Int(row) * Int(num_groups) + Int(g_idx)
+            var sc = Float32(s_ptr[unsafe_offset=g_off])
+            var q01: SIMD[DType.float32, 8]
+            var q23: SIMD[DType.float32, 8]
+            comptime if #{arch_is_nvidia_expr()}:
+                q01 = _dfm_unpack_w4_one8(wda)
+                q23 = _dfm_unpack_w4_one8(wdb)
+            else:
+                var q0 = ((SIMD[DType.uint32, 4](wda) >> SH0) & M4).cast[DType.float32]()
+                var q1 = ((SIMD[DType.uint32, 4](wda) >> SH1) & M4).cast[DType.float32]()
+                var q2 = ((SIMD[DType.uint32, 4](wdb) >> SH0) & M4).cast[DType.float32]()
+                var q3 = ((SIMD[DType.uint32, 4](wdb) >> SH1) & M4).cast[DType.float32]()
+                q01 = q0.join(q1)
+                q23 = q2.join(q3)
+            var w0: SIMD[DType.float32, 8]
+            var w1: SIMD[DType.float32, 8]
+            comptime if HAS_BIAS:
+                var bi = Float32(b_ptr[unsafe_offset=g_off])
+                w0 = q01 * sc + bi
+                w1 = q23 * sc + bi
+            else:
+                w0 = (q01 - Float32(8.0)) * sc
+                w1 = (q23 - Float32(8.0)) * sc
+
+            if xr0 >= Int64(0):
+                var bx = Int(xr0) * k_i + k_off
+                comptime if ALIGNED:
+                    a0 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8, alignment=X_ALN](bx + 8).cast[DType.float32]() * w1).reduce_add()
+                else:
+                    a0 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8](bx + 8).cast[DType.float32]() * w1).reduce_add()
+            if xr1 >= Int64(0):
+                var bx = Int(xr1) * k_i + k_off
+                comptime if ALIGNED:
+                    a1 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8, alignment=X_ALN](bx + 8).cast[DType.float32]() * w1).reduce_add()
+                else:
+                    a1 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8](bx + 8).cast[DType.float32]() * w1).reduce_add()
+            if xr2 >= Int64(0):
+                var bx = Int(xr2) * k_i + k_off
+                comptime if ALIGNED:
+                    a2 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8, alignment=X_ALN](bx + 8).cast[DType.float32]() * w1).reduce_add()
+                else:
+                    a2 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8](bx + 8).cast[DType.float32]() * w1).reduce_add()
+            if xr3 >= Int64(0):
+                var bx = Int(xr3) * k_i + k_off
+                comptime if ALIGNED:
+                    a3 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8, alignment=X_ALN](bx + 8).cast[DType.float32]() * w1).reduce_add()
+                else:
+                    a3 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8](bx + 8).cast[DType.float32]() * w1).reduce_add()
+            if xr4 >= Int64(0):
+                var bx = Int(xr4) * k_i + k_off
+                comptime if ALIGNED:
+                    a4 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8, alignment=X_ALN](bx + 8).cast[DType.float32]() * w1).reduce_add()
+                else:
+                    a4 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8](bx + 8).cast[DType.float32]() * w1).reduce_add()
+            if xr5 >= Int64(0):
+                var bx = Int(xr5) * k_i + k_off
+                comptime if ALIGNED:
+                    a5 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8, alignment=X_ALN](bx + 8).cast[DType.float32]() * w1).reduce_add()
+                else:
+                    a5 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8](bx + 8).cast[DType.float32]() * w1).reduce_add()
+            if xr6 >= Int64(0):
+                var bx = Int(xr6) * k_i + k_off
+                comptime if ALIGNED:
+                    a6 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8, alignment=X_ALN](bx + 8).cast[DType.float32]() * w1).reduce_add()
+                else:
+                    a6 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8](bx + 8).cast[DType.float32]() * w1).reduce_add()
+            if xr7 >= Int64(0):
+                var bx = Int(xr7) * k_i + k_off
+                comptime if ALIGNED:
+                    a7 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8, alignment=X_ALN](bx + 8).cast[DType.float32]() * w1).reduce_add()
+                else:
+                    a7 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=8](bx + 8).cast[DType.float32]() * w1).reduce_add()
+            p_idx += Int32(WARP_SIZE)
+
+        var t0 = warp_sum(a0)
+        var t1 = warp_sum(a1)
+        var t2 = warp_sum(a2)
+        var t3 = warp_sum(a3)
+        var t4 = warp_sum(a4)
+        var t5 = warp_sum(a5)
+        var t6 = warp_sum(a6)
+        var t7 = warp_sum(a7)
+        if lane == 0:
+            var n_i = Int(n_out)
+            var r_i = Int(row)
+            if p0 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p0) * n_i + r_i] = Scalar[OT](t0) if xr0 >= Int64(0) else Scalar[OT](0.0)
+            if p1 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p1) * n_i + r_i] = Scalar[OT](t1) if xr1 >= Int64(0) else Scalar[OT](0.0)
+            if p2 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p2) * n_i + r_i] = Scalar[OT](t2) if xr2 >= Int64(0) else Scalar[OT](0.0)
+            if p3 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p3) * n_i + r_i] = Scalar[OT](t3) if xr3 >= Int64(0) else Scalar[OT](0.0)
+            if p4 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p4) * n_i + r_i] = Scalar[OT](t4) if xr4 >= Int64(0) else Scalar[OT](0.0)
+            if p5 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p5) * n_i + r_i] = Scalar[OT](t5) if xr5 >= Int64(0) else Scalar[OT](0.0)
+            if p6 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p6) * n_i + r_i] = Scalar[OT](t6) if xr6 >= Int64(0) else Scalar[OT](0.0)
+            if p7 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p7) * n_i + r_i] = Scalar[OT](t7) if xr7 >= Int64(0) else Scalar[OT](0.0)
+
+    def _dfm_gpu_moe_gemm_w4[
+        XT: DType,
+        ST: DType,
+        OT: DType,
+        LIT: DType,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        w_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        off_ptr: Pointer[Int32, MutAnyOrigin],
+        sorted_pairs_ptr: Pointer[Int32, MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        pairs: Int32,
+        e_total: Int32,
+        n_out: Int32,
+        k_in: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+        m_splits: Int32,
+    ):
+        comptime BLOCK = 128
+        comptime NWARPS = BLOCK // WARP_SIZE
+        comptime WARP_ITERS = 4 // NWARPS
+        comptime G_SHIFT = Int32(5) if GROUP_SIZE == 32 else (Int32(6) if GROUP_SIZE == 64 else Int32(7))
+
+        var tid = Int32(thread_idx.x)
+        var lane = tid % Int32(WARP_SIZE)
+        var warp_id = tid // Int32(WARP_SIZE)
+        var n_tile = Int32(block_idx.x) // m_splits
+        var m_split = Int32(block_idx.x) - n_tile * m_splits
+        var k_words = k_in >> Int32(3)
+        var k_pairs = k_words >> Int32(1)
+        var num_groups = k_in >> G_SHIFT
+        var w_exp_stride = Int(n_out) * Int(k_words)
+        var s_exp_stride = Int(n_out) * Int(num_groups)
+        var mode_flag = off_ptr[unsafe_offset=Int(e_total) + 2]
+
+        var e_cur = Int32(block_idx.y)
+        while e_cur <= e_total:
+            if e_cur == e_total:
+                if m_split == Int32(0) and lane == Int32(0):
+                    var n_i = Int(n_out)
+                    if mode_flag == Int32(0):
+                        var s0 = Int(off_ptr[unsafe_offset=Int(e_total)])
+                        var s1 = Int(off_ptr[unsafe_offset=Int(e_total) + 1])
+                        for sl in range(s0, s1):
+                            var pid = Int(sorted_pairs_ptr[unsafe_offset=sl])
+                            comptime for w_iter in range(WARP_ITERS):
+                                var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                if row < n_out:
+                                    out_ptr[unsafe_offset=pid * n_i + Int(row)] = Scalar[OT](0.0)
+                    else:
+                        var neg_end = Int(off_ptr[unsafe_offset=0])
+                        for sl in range(0, neg_end):
+                            comptime for w_iter in range(WARP_ITERS):
+                                var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                if row < n_out:
+                                    out_ptr[unsafe_offset=sl * n_i + Int(row)] = Scalar[OT](0.0)
+                        var hi_start = Int(off_ptr[unsafe_offset=Int(e_total)])
+                        for sl in range(hi_start, Int(pairs)):
+                            comptime for w_iter in range(WARP_ITERS):
+                                var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                if row < n_out:
+                                    out_ptr[unsafe_offset=sl * n_i + Int(row)] = Scalar[OT](0.0)
+            else:
+                var start = off_ptr[unsafe_offset=Int(e_cur)]
+                var end = off_ptr[unsafe_offset=Int(e_cur) + 1]
+                var count = end - start
+                if count > Int32(0):
+                    var w_exp_ptr = w_ptr.unsafe_offset(Int(e_cur) * w_exp_stride)
+                    var s_exp_ptr = s_ptr.unsafe_offset(Int(e_cur) * s_exp_stride)
+                    var b_exp_ptr = b_ptr.unsafe_offset(Int(e_cur) * s_exp_stride)
+                    var aln = ((Int(x_ptr) & 15) == 0) and ((Int(w_exp_ptr) & 7) == 0) and ((Int(k_words) & 1) == 0) and ((Int(k_in) & 15) == 0)
+                    var m_off = m_split * Int32(8)
+                    while m_off < count:
+                        var p0 = Int32(-1)
+                        var p1 = Int32(-1)
+                        var p2 = Int32(-1)
+                        var p3 = Int32(-1)
+                        var p4 = Int32(-1)
+                        var p5 = Int32(-1)
+                        var p6 = Int32(-1)
+                        var p7 = Int32(-1)
+                        var xr0 = Int64(-1)
+                        var xr1 = Int64(-1)
+                        var xr2 = Int64(-1)
+                        var xr3 = Int64(-1)
+                        var xr4 = Int64(-1)
+                        var xr5 = Int64(-1)
+                        var xr6 = Int64(-1)
+                        var xr7 = Int64(-1)
+                        if m_off < count:
+                            p0 = (start + m_off) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off)]
+                            xr0 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p0, t_dim, m_lhs)
+                        if m_off + Int32(1) < count:
+                            p1 = (start + m_off + Int32(1)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(1))]
+                            xr1 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p1, t_dim, m_lhs)
+                        if m_off + Int32(2) < count:
+                            p2 = (start + m_off + Int32(2)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(2))]
+                            xr2 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p2, t_dim, m_lhs)
+                        if m_off + Int32(3) < count:
+                            p3 = (start + m_off + Int32(3)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(3))]
+                            xr3 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p3, t_dim, m_lhs)
+                        if m_off + Int32(4) < count:
+                            p4 = (start + m_off + Int32(4)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(4))]
+                            xr4 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p4, t_dim, m_lhs)
+                        if m_off + Int32(5) < count:
+                            p5 = (start + m_off + Int32(5)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(5))]
+                            xr5 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p5, t_dim, m_lhs)
+                        if m_off + Int32(6) < count:
+                            p6 = (start + m_off + Int32(6)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(6))]
+                            xr6 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p6, t_dim, m_lhs)
+                        if m_off + Int32(7) < count:
+                            p7 = (start + m_off + Int32(7)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(7))]
+                            xr7 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p7, t_dim, m_lhs)
+
+                        comptime if #{arch_is_apple_expr()}:
+                            comptime for w_iter in range(WARP_ITERS):
+                                var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                if row < n_out:
+                                    _dfm_moe_gemm_w4_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False](
+                                        x_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_ptr, row, lane, n_out, k_in, k_words, k_pairs, num_groups,
+                                        p0, p1, p2, p3, p4, p5, p6, p7, xr0, xr1, xr2, xr3, xr4, xr5, xr6, xr7
+                                    )
+                        else:
+                            if aln:
+                                comptime for w_iter in range(WARP_ITERS):
+                                    var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                    if row < n_out:
+                                        _dfm_moe_gemm_w4_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, True](
+                                            x_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_ptr, row, lane, n_out, k_in, k_words, k_pairs, num_groups,
+                                            p0, p1, p2, p3, p4, p5, p6, p7, xr0, xr1, xr2, xr3, xr4, xr5, xr6, xr7
+                                        )
+                            else:
+                                comptime for w_iter in range(WARP_ITERS):
+                                    var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                    if row < n_out:
+                                        _dfm_moe_gemm_w4_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False](
+                                            x_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_ptr, row, lane, n_out, k_in, k_words, k_pairs, num_groups,
+                                            p0, p1, p2, p3, p4, p5, p6, p7, xr0, xr1, xr2, xr3, xr4, xr5, xr6, xr7
+                                        )
+                        m_off += m_splits * Int32(8)
+            e_cur += Int32(grid_dim.y)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_moe_gemm_w8_helper do
+    """
+    @always_inline
+    def _dfm_moe_gemm_w8_warp[
+        XT: DType,
+        ST: DType,
+        OT: DType,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+        ALIGNED: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        w_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        row: Int32,
+        lane: Int32,
+        n_out: Int32,
+        k_in: Int32,
+        k_words: Int32,
+        k_pairs: Int32,
+        num_groups: Int32,
+        p0: Int32, p1: Int32, p2: Int32, p3: Int32, p4: Int32, p5: Int32, p6: Int32, p7: Int32,
+        xr0: Int64, xr1: Int64, xr2: Int64, xr3: Int64, xr4: Int64, xr5: Int64, xr6: Int64, xr7: Int64,
+    ):
+        comptime PG_SHIFT = Int32(2) if GROUP_SIZE == 32 else (Int32(3) if GROUP_SIZE == 64 else Int32(4))
+        comptime X_ALN = 16
+        comptime SH8 = SIMD[DType.uint32, 4](0, 8, 16, 24)
+        comptime M8 = SIMD[DType.uint32, 4](0xFF)
+
+        var a0 = Float32(0.0)
+        var a1 = Float32(0.0)
+        var a2 = Float32(0.0)
+        var a3 = Float32(0.0)
+        var a4 = Float32(0.0)
+        var a5 = Float32(0.0)
+        var a6 = Float32(0.0)
+        var a7 = Float32(0.0)
+
+        var k_i = Int(k_in)
+        var p_idx = lane
+        while p_idx < k_pairs:
+            var w_off = p_idx << Int32(1)
+            var k_off = Int(p_idx << Int32(3))
+            var g_idx = p_idx >> PG_SHIFT
+            var g_off = Int(row) * Int(num_groups) + Int(g_idx)
+            var sc = Float32(s_ptr[unsafe_offset=g_off])
+            var w_base = Int(row) * Int(k_words) + Int(w_off)
+            var wda: UInt32
+            var wdb: UInt32
+            comptime if ALIGNED:
+                var wd = w_ptr.unsafe_load[width=2, alignment=8](w_base)
+                wda = wd[0]
+                wdb = wd[1]
+            else:
+                wda = w_ptr[unsafe_offset=w_base]
+                wdb = w_ptr[unsafe_offset=w_base + 1]
+            var q0 = ((SIMD[DType.uint32, 4](wda) >> SH8) & M8).cast[DType.float32]()
+            var q1 = ((SIMD[DType.uint32, 4](wdb) >> SH8) & M8).cast[DType.float32]()
+            var wv: SIMD[DType.float32, 8]
+            comptime if HAS_BIAS:
+                var bi = Float32(b_ptr[unsafe_offset=g_off])
+                wv = q0.join(q1) * sc + bi
+            else:
+                wv = (q0.join(q1) - Float32(128.0)) * sc
+
+            if xr0 >= Int64(0):
+                var bx = Int(xr0) * k_i + k_off
+                comptime if ALIGNED:
+                    a0 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * wv).reduce_add()
+                else:
+                    a0 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * wv).reduce_add()
+            if xr1 >= Int64(0):
+                var bx = Int(xr1) * k_i + k_off
+                comptime if ALIGNED:
+                    a1 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * wv).reduce_add()
+                else:
+                    a1 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * wv).reduce_add()
+            if xr2 >= Int64(0):
+                var bx = Int(xr2) * k_i + k_off
+                comptime if ALIGNED:
+                    a2 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * wv).reduce_add()
+                else:
+                    a2 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * wv).reduce_add()
+            if xr3 >= Int64(0):
+                var bx = Int(xr3) * k_i + k_off
+                comptime if ALIGNED:
+                    a3 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * wv).reduce_add()
+                else:
+                    a3 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * wv).reduce_add()
+            if xr4 >= Int64(0):
+                var bx = Int(xr4) * k_i + k_off
+                comptime if ALIGNED:
+                    a4 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * wv).reduce_add()
+                else:
+                    a4 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * wv).reduce_add()
+            if xr5 >= Int64(0):
+                var bx = Int(xr5) * k_i + k_off
+                comptime if ALIGNED:
+                    a5 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * wv).reduce_add()
+                else:
+                    a5 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * wv).reduce_add()
+            if xr6 >= Int64(0):
+                var bx = Int(xr6) * k_i + k_off
+                comptime if ALIGNED:
+                    a6 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * wv).reduce_add()
+                else:
+                    a6 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * wv).reduce_add()
+            if xr7 >= Int64(0):
+                var bx = Int(xr7) * k_i + k_off
+                comptime if ALIGNED:
+                    a7 += (x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]() * wv).reduce_add()
+                else:
+                    a7 += (x_ptr.unsafe_load[width=8](bx).cast[DType.float32]() * wv).reduce_add()
+            p_idx += Int32(WARP_SIZE)
+
+        var t0 = warp_sum(a0)
+        var t1 = warp_sum(a1)
+        var t2 = warp_sum(a2)
+        var t3 = warp_sum(a3)
+        var t4 = warp_sum(a4)
+        var t5 = warp_sum(a5)
+        var t6 = warp_sum(a6)
+        var t7 = warp_sum(a7)
+        if lane == 0:
+            var n_i = Int(n_out)
+            var r_i = Int(row)
+            if p0 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p0) * n_i + r_i] = Scalar[OT](t0) if xr0 >= Int64(0) else Scalar[OT](0.0)
+            if p1 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p1) * n_i + r_i] = Scalar[OT](t1) if xr1 >= Int64(0) else Scalar[OT](0.0)
+            if p2 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p2) * n_i + r_i] = Scalar[OT](t2) if xr2 >= Int64(0) else Scalar[OT](0.0)
+            if p3 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p3) * n_i + r_i] = Scalar[OT](t3) if xr3 >= Int64(0) else Scalar[OT](0.0)
+            if p4 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p4) * n_i + r_i] = Scalar[OT](t4) if xr4 >= Int64(0) else Scalar[OT](0.0)
+            if p5 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p5) * n_i + r_i] = Scalar[OT](t5) if xr5 >= Int64(0) else Scalar[OT](0.0)
+            if p6 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p6) * n_i + r_i] = Scalar[OT](t6) if xr6 >= Int64(0) else Scalar[OT](0.0)
+            if p7 >= Int32(0):
+                out_ptr[unsafe_offset=Int(p7) * n_i + r_i] = Scalar[OT](t7) if xr7 >= Int64(0) else Scalar[OT](0.0)
+
+    def _dfm_gpu_moe_gemm_w8[
+        XT: DType,
+        ST: DType,
+        OT: DType,
+        LIT: DType,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        w_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        off_ptr: Pointer[Int32, MutAnyOrigin],
+        sorted_pairs_ptr: Pointer[Int32, MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        pairs: Int32,
+        e_total: Int32,
+        n_out: Int32,
+        k_in: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+        m_splits: Int32,
+    ):
+        comptime BLOCK = 128
+        comptime NWARPS = BLOCK // WARP_SIZE
+        comptime WARP_ITERS = 4 // NWARPS
+        comptime G_SHIFT = Int32(5) if GROUP_SIZE == 32 else (Int32(6) if GROUP_SIZE == 64 else Int32(7))
+
+        var tid = Int32(thread_idx.x)
+        var lane = tid % Int32(WARP_SIZE)
+        var warp_id = tid // Int32(WARP_SIZE)
+        var n_tile = Int32(block_idx.x) // m_splits
+        var m_split = Int32(block_idx.x) - n_tile * m_splits
+        var k_words = k_in >> Int32(2)
+        var k_pairs = k_words >> Int32(1)
+        var num_groups = k_in >> G_SHIFT
+        var w_exp_stride = Int(n_out) * Int(k_words)
+        var s_exp_stride = Int(n_out) * Int(num_groups)
+        var mode_flag = off_ptr[unsafe_offset=Int(e_total) + 2]
+
+        var e_cur = Int32(block_idx.y)
+        while e_cur <= e_total:
+            if e_cur == e_total:
+                if m_split == Int32(0) and lane == Int32(0):
+                    var n_i = Int(n_out)
+                    if mode_flag == Int32(0):
+                        var s0 = Int(off_ptr[unsafe_offset=Int(e_total)])
+                        var s1 = Int(off_ptr[unsafe_offset=Int(e_total) + 1])
+                        for sl in range(s0, s1):
+                            var pid = Int(sorted_pairs_ptr[unsafe_offset=sl])
+                            comptime for w_iter in range(WARP_ITERS):
+                                var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                if row < n_out:
+                                    out_ptr[unsafe_offset=pid * n_i + Int(row)] = Scalar[OT](0.0)
+                    else:
+                        var neg_end = Int(off_ptr[unsafe_offset=0])
+                        for sl in range(0, neg_end):
+                            comptime for w_iter in range(WARP_ITERS):
+                                var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                if row < n_out:
+                                    out_ptr[unsafe_offset=sl * n_i + Int(row)] = Scalar[OT](0.0)
+                        var hi_start = Int(off_ptr[unsafe_offset=Int(e_total)])
+                        for sl in range(hi_start, Int(pairs)):
+                            comptime for w_iter in range(WARP_ITERS):
+                                var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                if row < n_out:
+                                    out_ptr[unsafe_offset=sl * n_i + Int(row)] = Scalar[OT](0.0)
+            else:
+                var start = off_ptr[unsafe_offset=Int(e_cur)]
+                var end = off_ptr[unsafe_offset=Int(e_cur) + 1]
+                var count = end - start
+                if count > Int32(0):
+                    var w_exp_ptr = w_ptr.unsafe_offset(Int(e_cur) * w_exp_stride)
+                    var s_exp_ptr = s_ptr.unsafe_offset(Int(e_cur) * s_exp_stride)
+                    var b_exp_ptr = b_ptr.unsafe_offset(Int(e_cur) * s_exp_stride)
+                    var aln = ((Int(x_ptr) & 15) == 0) and ((Int(w_exp_ptr) & 7) == 0) and ((Int(k_words) & 1) == 0) and ((Int(k_in) & 7) == 0)
+                    var m_off = m_split * Int32(8)
+                    while m_off < count:
+                        var p0 = Int32(-1)
+                        var p1 = Int32(-1)
+                        var p2 = Int32(-1)
+                        var p3 = Int32(-1)
+                        var p4 = Int32(-1)
+                        var p5 = Int32(-1)
+                        var p6 = Int32(-1)
+                        var p7 = Int32(-1)
+                        var xr0 = Int64(-1)
+                        var xr1 = Int64(-1)
+                        var xr2 = Int64(-1)
+                        var xr3 = Int64(-1)
+                        var xr4 = Int64(-1)
+                        var xr5 = Int64(-1)
+                        var xr6 = Int64(-1)
+                        var xr7 = Int64(-1)
+                        if m_off < count:
+                            p0 = (start + m_off) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off)]
+                            xr0 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p0, t_dim, m_lhs)
+                        if m_off + Int32(1) < count:
+                            p1 = (start + m_off + Int32(1)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(1))]
+                            xr1 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p1, t_dim, m_lhs)
+                        if m_off + Int32(2) < count:
+                            p2 = (start + m_off + Int32(2)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(2))]
+                            xr2 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p2, t_dim, m_lhs)
+                        if m_off + Int32(3) < count:
+                            p3 = (start + m_off + Int32(3)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(3))]
+                            xr3 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p3, t_dim, m_lhs)
+                        if m_off + Int32(4) < count:
+                            p4 = (start + m_off + Int32(4)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(4))]
+                            xr4 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p4, t_dim, m_lhs)
+                        if m_off + Int32(5) < count:
+                            p5 = (start + m_off + Int32(5)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(5))]
+                            xr5 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p5, t_dim, m_lhs)
+                        if m_off + Int32(6) < count:
+                            p6 = (start + m_off + Int32(6)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(6))]
+                            xr6 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p6, t_dim, m_lhs)
+                        if m_off + Int32(7) < count:
+                            p7 = (start + m_off + Int32(7)) if mode_flag == Int32(1) else sorted_pairs_ptr[unsafe_offset=Int(start + m_off + Int32(7))]
+                            xr7 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p7, t_dim, m_lhs)
+
+                        comptime if #{arch_is_apple_expr()}:
+                            comptime for w_iter in range(WARP_ITERS):
+                                var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                if row < n_out:
+                                    _dfm_moe_gemm_w8_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False](
+                                        x_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_ptr, row, lane, n_out, k_in, k_words, k_pairs, num_groups,
+                                        p0, p1, p2, p3, p4, p5, p6, p7, xr0, xr1, xr2, xr3, xr4, xr5, xr6, xr7
+                                    )
+                        else:
+                            if aln:
+                                comptime for w_iter in range(WARP_ITERS):
+                                    var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                    if row < n_out:
+                                        _dfm_moe_gemm_w8_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, True](
+                                            x_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_ptr, row, lane, n_out, k_in, k_words, k_pairs, num_groups,
+                                            p0, p1, p2, p3, p4, p5, p6, p7, xr0, xr1, xr2, xr3, xr4, xr5, xr6, xr7
+                                        )
+                            else:
+                                comptime for w_iter in range(WARP_ITERS):
+                                    var row = n_tile * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                                    if row < n_out:
+                                        _dfm_moe_gemm_w8_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, False](
+                                            x_ptr, w_exp_ptr, s_exp_ptr, b_exp_ptr, out_ptr, row, lane, n_out, k_in, k_words, k_pairs, num_groups,
+                                            p0, p1, p2, p3, p4, p5, p6, p7, xr0, xr1, xr2, xr3, xr4, xr5, xr6, xr7
+                                        )
+                        m_off += m_splits * Int32(8)
+            e_cur += Int32(grid_dim.y)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_moe_gemm_w4_apple_m5_helper do
+    """
+    @always_inline
+    def _dfm_moe_m5_store_sub[DT: DType](
+        out_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        n_i: Int,
+        cb: Int,
+        p0: Int,
+        p1: Int,
+        xr0: Int64,
+        xr1: Int64,
+        c_base: Int,
+        frag: SIMD[DType.float32, 8],
+    ):
+        var col = c_base + cb
+        if p0 >= 0:
+            var off = p0 * n_i + col
+            var v = frag.slice[4, offset=0]() if xr0 >= Int64(0) else SIMD[DType.float32, 4](0.0)
+            if (off & 3) == 0 and col + 3 < n_i:
+                out_ptr.unsafe_store[width=4](off, v.cast[DT]())
+            else:
+                for j in range(4):
+                    if col + j < n_i:
+                        out_ptr[unsafe_offset=off + j] = Scalar[DT](v[j])
+        if p1 >= 0:
+            var off = p1 * n_i + col
+            var v = frag.slice[4, offset=4]() if xr1 >= Int64(0) else SIMD[DType.float32, 4](0.0)
+            if (off & 3) == 0 and col + 3 < n_i:
+                out_ptr.unsafe_store[width=4](off, v.cast[DT]())
+            else:
+                for j in range(4):
+                    if col + j < n_i:
+                        out_ptr[unsafe_offset=off + j] = Scalar[DT](v[j])
+
+    def _dfm_gpu_moe_gemm_w4_apple_m5[
+        DT: DType,
+        ST: DType,
+        LIT: DType,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        x_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        w_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        off_ptr: Pointer[Int32, MutAnyOrigin],
+        sorted_pairs_ptr: Pointer[Int32, MutAnyOrigin],
+        out_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        pairs: Int32,
+        e_total: Int32,
+        n_out: Int32,
+        k_in: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+        m_splits: Int32,
+    ):
+        comptime SH0 = SIMD[DType.uint32, 4](0, 4, 8, 12)
+        comptime SH1 = SIMD[DType.uint32, 4](16, 20, 24, 28)
+        comptime M4 = SIMD[DType.uint32, 4](0xF)
+        comptime BK = 32 if GROUP_SIZE == 32 else 64
+        comptime STRIDE = BK + 8
+        comptime SUB_GROUPS = 2 if GROUP_SIZE == 128 else 1
+        comptime STEPS_PER_SUB = 2 if GROUP_SIZE == 32 else 4
+        comptime WORDS_PER_GROUP = GROUP_SIZE // 8
+        comptime HALF_BK = BK // 2
+        comptime HALF_WORDS = BK // 16
+
+        var b_smem = stack_allocation[
+            64 * STRIDE, DT, address_space=AddressSpace.shared
+        ]()
+
+        var tid = Int(thread_idx.x)
+        var wid = tid >> 5
+        var lid = Int(lane_id())
+        var rb = ((lid & 7) >> 1) + ((lid & 16) >> 2)
+        var cb = ((lid & 1) << 2) + (lid & 8)
+
+        var n_tile = Int(block_idx.x) // Int(m_splits)
+        var m_split = Int(block_idx.x) - n_tile * Int(m_splits)
+        var n_blk = n_tile * 64
+        var n_i = Int(n_out)
+        var k_i = Int(k_in)
+        if n_blk >= n_i:
+            return
+
+        var k_words = k_i >> 3
+        var num_groups = k_i // GROUP_SIZE
+        var w_exp_stride = n_i * k_words
+        var s_exp_stride = n_i * num_groups
+
+        var dn_loc = tid >> 1
+        var dwp = tid & 1
+        var dn_glob = n_blk + dn_loc
+        var dsm_base = dn_loc * STRIDE + dwp * HALF_BK
+        var d_word_off = dwp * HALF_WORDS
+        var n_full = n_blk + 64 <= n_i
+
+        var sn0 = rb * STRIDE + cb
+        var sn1 = (rb + 8) * STRIDE + cb
+        var sn2 = (rb + 16) * STRIDE + cb
+        var sn3 = (rb + 24) * STRIDE + cb
+        var sn4 = (rb + 32) * STRIDE + cb
+        var sn5 = (rb + 40) * STRIDE + cb
+        var sn6 = (rb + 48) * STRIDE + cb
+        var sn7 = (rb + 56) * STRIDE + cb
+
+        var mode_flag = off_ptr[unsafe_offset=Int(e_total) + 2]
+        var e_cur = Int32(block_idx.y)
+        while e_cur <= e_total:
+            if e_cur == e_total:
+                if m_split == 0 and tid < 64:
+                    var col = n_blk + tid
+                    if col < n_i:
+                        if mode_flag == Int32(0):
+                            var s0 = Int(off_ptr[unsafe_offset=Int(e_total)])
+                            var s1 = Int(off_ptr[unsafe_offset=Int(e_total) + 1])
+                            for sl in range(s0, s1):
+                                var pid = Int(sorted_pairs_ptr[unsafe_offset=sl])
+                                out_ptr[unsafe_offset=pid * n_i + col] = Scalar[DT](0.0)
+                        else:
+                            var neg_end = Int(off_ptr[unsafe_offset=0])
+                            for sl in range(0, neg_end):
+                                out_ptr[unsafe_offset=sl * n_i + col] = Scalar[DT](0.0)
+                            var hi_start = Int(off_ptr[unsafe_offset=Int(e_total)])
+                            for sl in range(hi_start, Int(pairs)):
+                                out_ptr[unsafe_offset=sl * n_i + col] = Scalar[DT](0.0)
+            else:
+                var start = Int(off_ptr[unsafe_offset=Int(e_cur)])
+                var end = Int(off_ptr[unsafe_offset=Int(e_cur) + 1])
+                var count = end - start
+                var w_exp_base = Int(e_cur) * w_exp_stride
+                var s_exp_base = Int(e_cur) * s_exp_stride
+                var m_off = m_split * 64
+                while m_off < count:
+                    var m_base = m_off + wid * 16
+                    var mr0 = m_base + rb
+                    var mr1 = mr0 + 8
+                    var p0 = -1
+                    var p1 = -1
+                    var xr0 = Int64(-1)
+                    var xr1 = Int64(-1)
+                    if mr0 < count:
+                        p0 = (start + mr0) if mode_flag == Int32(1) else Int(sorted_pairs_ptr[unsafe_offset=start + mr0])
+                        xr0 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(p0), t_dim, m_lhs)
+                    if mr1 < count:
+                        p1 = (start + mr1) if mode_flag == Int32(1) else Int(sorted_pairs_ptr[unsafe_offset=start + mr1])
+                        xr1 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(p1), t_dim, m_lhs)
+
+                    var c0 = SIMD[DType.float32, 8](0.0)
+                    var c1 = SIMD[DType.float32, 8](0.0)
+                    var c2 = SIMD[DType.float32, 8](0.0)
+                    var c3 = SIMD[DType.float32, 8](0.0)
+                    var xb0 = Int(xr0) * k_i + cb
+                    var xb1 = Int(xr1) * k_i + cb
+                    var w_dn_base = w_exp_base + dn_glob * k_words + d_word_off
+                    var s_dn_base = s_exp_base + dn_glob * num_groups
+
+                    if n_full:
+                        var g = 0
+                        while g < num_groups:
+                            var go = s_dn_base + g
+                            var s = Float32(s_ptr[unsafe_offset=go])
+                            var b: Float32
+                            comptime if HAS_BIAS:
+                                b = Float32(b_ptr[unsafe_offset=go])
+                            else:
+                                b = Float32(-8.0) * s
+
+                            comptime for sb in range(SUB_GROUPS):
+                                var wg = g * WORDS_PER_GROUP + sb * 8
+                                comptime if GROUP_SIZE == 32:
+                                    var w2 = w_ptr.unsafe_load[width=2](w_dn_base + wg)
+                                    comptime for wi in range(2):
+                                        var d0 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                        var d1 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                        b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                                        b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                                else:
+                                    var w4 = w_ptr.unsafe_load[width=4](w_dn_base + wg)
+                                    comptime for wi in range(4):
+                                        var d0 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                        var d1 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                        b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                                        b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                                barrier()
+
+                                if m_base < count:
+                                    var k_sub = g * GROUP_SIZE + sb * 64
+                                    comptime for ks in range(STEPS_PER_SUB):
+                                        var k = k_sub + ks * 16
+                                        var ko = ks * 16
+                                        var al0 = x_ptr.unsafe_load[width=4](xb0 + k) if xr0 >= Int64(0) else SIMD[DT, 4](0.0)
+                                        var al1 = x_ptr.unsafe_load[width=4](xb1 + k) if xr1 >= Int64(0) else SIMD[DT, 4](0.0)
+                                        var af = al0.join(al1)
+                                        var bf0 = b_smem.unsafe_load[width=4](sn0 + ko).join(
+                                                  b_smem.unsafe_load[width=4](sn1 + ko))
+                                        var bf1 = b_smem.unsafe_load[width=4](sn2 + ko).join(
+                                                  b_smem.unsafe_load[width=4](sn3 + ko))
+                                        _mma_apple_transposable(c0, af, bf0, c0, False, True)
+                                        _mma_apple_transposable(c1, af, bf1, c1, False, True)
+                                        var bf2 = b_smem.unsafe_load[width=4](sn4 + ko).join(
+                                                  b_smem.unsafe_load[width=4](sn5 + ko))
+                                        var bf3 = b_smem.unsafe_load[width=4](sn6 + ko).join(
+                                                  b_smem.unsafe_load[width=4](sn7 + ko))
+                                        _mma_apple_transposable(c2, af, bf2, c2, False, True)
+                                        _mma_apple_transposable(c3, af, bf3, c3, False, True)
+                                barrier()
+                            g += 1
+                    else:
+                        var g = 0
+                        while g < num_groups:
+                            var s = Float32(0.0)
+                            var b = Float32(0.0)
+                            if dn_glob < n_i:
+                                var go = s_dn_base + g
+                                s = Float32(s_ptr[unsafe_offset=go])
+                                comptime if HAS_BIAS:
+                                    b = Float32(b_ptr[unsafe_offset=go])
+                                else:
+                                    b = Float32(-8.0) * s
+
+                            comptime for sb in range(SUB_GROUPS):
+                                var wg = g * WORDS_PER_GROUP + sb * 8
+                                comptime if GROUP_SIZE == 32:
+                                    if dn_glob < n_i:
+                                        var w2 = w_ptr.unsafe_load[width=2](w_dn_base + wg)
+                                        comptime for wi in range(2):
+                                            var d0 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                            var d1 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                                    else:
+                                        comptime for wi in range(2):
+                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, SIMD[DT, 4](0.0))
+                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, SIMD[DT, 4](0.0))
+                                else:
+                                    if dn_glob < n_i:
+                                        var w4 = w_ptr.unsafe_load[width=4](w_dn_base + wg)
+                                        comptime for wi in range(4):
+                                            var d0 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                            var d1 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                                    else:
+                                        comptime for wi in range(4):
+                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, SIMD[DT, 4](0.0))
+                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, SIMD[DT, 4](0.0))
+                                barrier()
+
+                                if m_base < count:
+                                    var k_sub = g * GROUP_SIZE + sb * 64
+                                    comptime for ks in range(STEPS_PER_SUB):
+                                        var k = k_sub + ks * 16
+                                        var ko = ks * 16
+                                        var al0 = x_ptr.unsafe_load[width=4](xb0 + k) if xr0 >= Int64(0) else SIMD[DT, 4](0.0)
+                                        var al1 = x_ptr.unsafe_load[width=4](xb1 + k) if xr1 >= Int64(0) else SIMD[DT, 4](0.0)
+                                        var af = al0.join(al1)
+                                        var bf0 = b_smem.unsafe_load[width=4](sn0 + ko).join(
+                                                  b_smem.unsafe_load[width=4](sn1 + ko))
+                                        var bf1 = b_smem.unsafe_load[width=4](sn2 + ko).join(
+                                                  b_smem.unsafe_load[width=4](sn3 + ko))
+                                        _mma_apple_transposable(c0, af, bf0, c0, False, True)
+                                        _mma_apple_transposable(c1, af, bf1, c1, False, True)
+                                        var bf2 = b_smem.unsafe_load[width=4](sn4 + ko).join(
+                                                  b_smem.unsafe_load[width=4](sn5 + ko))
+                                        var bf3 = b_smem.unsafe_load[width=4](sn6 + ko).join(
+                                                  b_smem.unsafe_load[width=4](sn7 + ko))
+                                        _mma_apple_transposable(c2, af, bf2, c2, False, True)
+                                        _mma_apple_transposable(c3, af, bf3, c3, False, True)
+                                barrier()
+                            g += 1
+
+                    _dfm_moe_m5_store_sub[DT](out_ptr, n_i, cb, p0, p1, xr0, xr1, n_blk, c0)
+                    _dfm_moe_m5_store_sub[DT](out_ptr, n_i, cb, p0, p1, xr0, xr1, n_blk + 16, c1)
+                    _dfm_moe_m5_store_sub[DT](out_ptr, n_i, cb, p0, p1, xr0, xr1, n_blk + 32, c2)
+                    _dfm_moe_m5_store_sub[DT](out_ptr, n_i, cb, p0, p1, xr0, xr1, n_blk + 48, c3)
+                    m_off += Int(m_splits) * 64
+            e_cur += Int32(grid_dim.y)
     """
     |> String.trim_trailing()
   end

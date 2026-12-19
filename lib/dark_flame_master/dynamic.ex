@@ -1724,7 +1724,12 @@ defmodule DarkFlameMaster.Dynamic do
           :eps,
           :max_iter,
           :full_matrices?,
-          :param_idx
+          :param_idx,
+          :bits,
+          :group_size,
+          :mode,
+          :x_mode,
+          :sorted_indices
         ] do
       if Map.get(nb, key) != Map.get(no, key) do
         raise ArgumentError,
@@ -1884,6 +1889,31 @@ defmodule DarkFlameMaster.Dynamic do
         k_dim = elem(x_shape, tuple_size(x_shape) - 1)
         n_dim = elem(out_shape, tuple_size(out_shape) - 1)
         {%{base | shape: out_shape, n: n_dim, k: k_dim}, axis_nonneg_guards(out_shape)}
+
+      :gather_quant_matmul ->
+        out_shape = solve_shape_axes!(probe_nodes, points, :gather_quant_matmul)
+        [x_id, _packed_id, scales_id, rhs_id | _] = base.args
+        x_shape = Map.fetch!(sym_nodes, x_id).shape
+        scales_shape = Map.fetch!(sym_nodes, scales_id).shape
+        rhs_shape = Map.fetch!(sym_nodes, rhs_id).shape
+        e_dim = elem(scales_shape, 0)
+        n_dim = elem(out_shape, tuple_size(out_shape) - 1)
+        k_dim = elem(x_shape, tuple_size(x_shape) - 1)
+
+        m_lhs =
+          x_shape
+          |> Tuple.to_list()
+          |> Enum.drop(-1)
+          |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        t_dim =
+          case base.x_mode do
+            :broadcast_t -> elem(rhs_shape, tuple_size(rhs_shape) - 1)
+            _ -> 1
+          end
+
+        {%{base | shape: out_shape, e: e_dim, n: n_dim, k: k_dim, m_lhs: m_lhs, t_dim: t_dim},
+         axis_nonneg_guards(out_shape)}
 
       :reverse ->
         [cid] = base.args

@@ -55,6 +55,44 @@ defmodule DarkFlameMaster.Quantization do
     defstruct [:bits, :group_size, :mode, :n, :k, :x_type, :scale_type, :out_type]
   end
 
+  defmodule GatherMatMul do
+    @moduledoc false
+    @enforce_keys [
+      :bits,
+      :group_size,
+      :mode,
+      :e,
+      :n,
+      :k,
+      :x_mode,
+      :t_dim,
+      :m_lhs,
+      :sorted_indices,
+      :x_type,
+      :scale_type,
+      :rhs_idx_type,
+      :lhs_idx_type,
+      :out_type
+    ]
+    defstruct [
+      :bits,
+      :group_size,
+      :mode,
+      :e,
+      :n,
+      :k,
+      :x_mode,
+      :t_dim,
+      :m_lhs,
+      :sorted_indices,
+      :x_type,
+      :scale_type,
+      :rhs_idx_type,
+      :lhs_idx_type,
+      :out_type
+    ]
+  end
+
   @doc """
   Constructs a `DarkFlameMaster.QuantizedWeight` from pre-packed `:u32` weights, `scales`,
   and optional `biases` (such as weights loaded from MLX / safetensors checkpoints).
@@ -246,6 +284,170 @@ defmodule DarkFlameMaster.Quantization do
     end
   end
 
+  @doc """
+  Computes grouped quantized matrix multiplication over a 3D stacked
+  `DarkFlameMaster.QuantizedWeight` of logical shape `{E, N, K}` (e.g. Mixture-of-Experts
+  expert weights) selected by `rhs_indices`.
+
+  ## Shapes
+
+  When `:lhs_indices` is `nil` (default):
+
+    * Broadcast `x`: `x` has shape `{..., K}` or `{..., 1, K}` and `rhs_indices` has shape
+      `{..., T}` -> output shape `{..., T, N}` (e.g. MoE `gate_proj` / `up_proj`).
+    * Per-expert `x`: `x` has shape `{..., T, K}` and `rhs_indices` has shape `{..., T}`
+      -> output shape `{..., T, N}` (e.g. MoE `down_proj`).
+
+  When `:lhs_indices` is provided:
+
+    * `x` has shape `{M_lhs, K}` (or rank >= 2 flattened to `{M_lhs, K}`).
+    * `lhs_indices` and `rhs_indices` are broadcast together using standard right-aligned
+      broadcasting to `idx_shape` -> output shape `{idx_shape..., N}`.
+
+  ## Out-of-Bounds Index Semantics
+
+  Any entry with `rhs_indices < 0` or `rhs_indices >= E` (such as `-1` padding/routing
+  sentinels) or `lhs_indices < 0` or `lhs_indices >= M_lhs` safely skips computation and
+  writes `0.0` to the corresponding output row.
+
+  ## Options
+
+    * `:lhs_indices` - optional integer tensor selecting rows of `x` (default `nil`).
+    * `:sorted_indices` - boolean hint indicating `rhs_indices` is pre-sorted in
+      non-decreasing expert order (default `false`). Out-of-bounds and unsorted inputs
+      remain bounds-checked and memory-safe even when `true`.
+  """
+  deftransform gather_matmul(x, qw, rhs_indices, opts \\ []) do
+    do_gather_matmul(x, qw, rhs_indices, opts)
+  end
+
+  @doc false
+  def do_gather_matmul(x, qw, rhs_indices, opts \\ [])
+
+  def do_gather_matmul(
+        %Nx.Tensor{} = x,
+        %QuantizedWeight{} = qw,
+        %Nx.Tensor{} = rhs_indices,
+        opts
+      )
+      when is_list(opts) do
+    opts = Keyword.validate!(opts, lhs_indices: nil, sorted_indices: false)
+    lhs_indices = Keyword.fetch!(opts, :lhs_indices)
+    sorted_indices = Keyword.fetch!(opts, :sorted_indices)
+
+    unless is_boolean(sorted_indices) do
+      raise ArgumentError,
+            "Quantization.gather_matmul/4 :sorted_indices must be a boolean, got #{inspect(sorted_indices)}"
+    end
+
+    unless is_nil(lhs_indices) or match?(%Nx.Tensor{}, lhs_indices) do
+      raise ArgumentError,
+            "Quantization.gather_matmul/4 :lhs_indices must be nil or an Nx.Tensor, got #{inspect(lhs_indices)}"
+    end
+
+    validate_quantized_weight!(qw)
+
+    if x.type not in @valid_float_types do
+      raise ArgumentError,
+            "Quantization.gather_matmul/4 requires activation of type :f16, :bf16, or :f32, got #{inspect(x.type)}"
+    end
+
+    if tuple_size(qw.shape) != 3 do
+      raise ArgumentError,
+            "Quantization.gather_matmul/4 requires a rank-3 QuantizedWeight {E, N, K}, got shape #{inspect(qw.shape)}"
+    end
+
+    unless integer_tensor_type?(rhs_indices.type) do
+      raise ArgumentError,
+            "Quantization.gather_matmul/4 requires integer rhs_indices, got type #{inspect(rhs_indices.type)}"
+    end
+
+    if lhs_indices != nil and not integer_tensor_type?(lhs_indices.type) do
+      raise ArgumentError,
+            "Quantization.gather_matmul/4 requires integer lhs_indices, got type #{inspect(lhs_indices.type)}"
+    end
+
+    min_x_rank = if is_nil(lhs_indices), do: 1, else: 2
+
+    if tuple_size(x.shape) < min_x_rank do
+      raise ArgumentError,
+            "Quantization.gather_matmul/4 requires activation of rank >= #{min_x_rank}, got shape #{inspect(x.shape)}"
+    end
+
+    {e, n, k} = qw.shape
+    x_k = elem(x.shape, tuple_size(x.shape) - 1)
+
+    if x_k != k do
+      raise ArgumentError,
+            "Quantization.gather_matmul/4 inner dimension mismatch: activation has K=#{x_k}, weight has K=#{k}"
+    end
+
+    x_dims = Tuple.to_list(x.shape)
+    x_lead = Enum.drop(x_dims, -1)
+    m_lhs = Enum.reduce(x_lead, 1, &(&1 * &2))
+
+    {x_mode, idx_shape, t_dim} =
+      resolve_gather_shapes!(x.shape, x_lead, rhs_indices.shape, lhs_indices)
+
+    traced? =
+      match?(%Nx.Defn.Expr{}, x.data) or match?(%Nx.Defn.Expr{}, qw.packed.data) or
+        match?(%Nx.Defn.Expr{}, qw.scales.data) or match?(%Nx.Defn.Expr{}, rhs_indices.data) or
+        (not is_nil(qw.biases) and match?(%Nx.Defn.Expr{}, qw.biases.data)) or
+        (not is_nil(lhs_indices) and match?(%Nx.Defn.Expr{}, lhs_indices.data))
+
+    if traced? do
+      gather_matmul_traced(
+        x,
+        qw,
+        rhs_indices,
+        lhs_indices,
+        e,
+        n,
+        k,
+        x_mode,
+        idx_shape,
+        t_dim,
+        m_lhs,
+        sorted_indices
+      )
+    else
+      gather_matmul_eager(
+        x,
+        qw,
+        rhs_indices,
+        lhs_indices,
+        e,
+        n,
+        k,
+        x_mode,
+        idx_shape,
+        t_dim,
+        m_lhs,
+        sorted_indices
+      )
+    end
+  end
+
+  def do_gather_matmul(x, qw, rhs_indices, opts) do
+    cond do
+      not is_list(opts) ->
+        raise ArgumentError,
+              "Quantization.gather_matmul/4 expects keyword options, got #{inspect(opts)}"
+
+      not match?(%Nx.Tensor{}, x) ->
+        raise ArgumentError,
+              "Quantization.gather_matmul/4 expects an Nx.Tensor activation, got #{inspect(x)}"
+
+      not match?(%QuantizedWeight{}, qw) ->
+        raise ArgumentError,
+              "Quantization.gather_matmul/4 expects a DarkFlameMaster.QuantizedWeight, got #{inspect(qw)}"
+
+      not match?(%Nx.Tensor{}, rhs_indices) ->
+        raise ArgumentError,
+              "Quantization.gather_matmul/4 expects an Nx.Tensor rhs_indices, got #{inspect(rhs_indices)}"
+    end
+  end
+
   ## Traced Nx.block Builders
 
   defp quantize_traced(weight, bits, group_size, mode) do
@@ -352,6 +554,97 @@ defmodule DarkFlameMaster.Quantization do
         Nx.block(spec, [x, qw.packed, qw.scales], out_tmpl, fn s, xv, p, sc ->
           matmul_fallback(xv, p, sc, nil, s)
         end)
+    end
+  end
+
+  defp gather_matmul_traced(
+         x,
+         %QuantizedWeight{} = qw,
+         rhs_indices,
+         lhs_indices,
+         e,
+         n,
+         k,
+         x_mode,
+         idx_shape,
+         t_dim,
+         m_lhs,
+         sorted_indices
+       ) do
+    rhs_eff =
+      if rhs_indices.shape == idx_shape,
+        do: rhs_indices,
+        else: Nx.broadcast(rhs_indices, idx_shape)
+
+    lhs_eff =
+      case lhs_indices do
+        nil -> nil
+        %Nx.Tensor{shape: ^idx_shape} -> lhs_indices
+        %Nx.Tensor{} -> Nx.broadcast(lhs_indices, idx_shape)
+      end
+
+    out_shape = List.to_tuple(Tuple.to_list(idx_shape) ++ [n])
+    out_type = Nx.Type.merge(x.type, qw.type)
+    out_tmpl = Nx.template(out_shape, out_type)
+
+    spec = %GatherMatMul{
+      bits: qw.bits,
+      group_size: qw.group_size,
+      mode: qw.mode,
+      e: e,
+      n: n,
+      k: k,
+      x_mode: x_mode,
+      t_dim: t_dim,
+      m_lhs: m_lhs,
+      sorted_indices: sorted_indices,
+      x_type: x.type,
+      scale_type: qw.type,
+      rhs_idx_type: rhs_eff.type,
+      lhs_idx_type: if(lhs_eff, do: lhs_eff.type, else: nil),
+      out_type: out_type
+    }
+
+    case {qw.mode, lhs_eff} do
+      {:affine, nil} ->
+        Nx.block(
+          spec,
+          [x, qw.packed, qw.scales, rhs_eff, qw.biases],
+          out_tmpl,
+          fn s, xv, p, sc, ri, bi ->
+            gather_matmul_fallback(xv, p, sc, bi, ri, nil, s)
+          end
+        )
+
+      {:symmetric, nil} ->
+        Nx.block(
+          spec,
+          [x, qw.packed, qw.scales, rhs_eff],
+          out_tmpl,
+          fn s, xv, p, sc, ri ->
+            gather_matmul_fallback(xv, p, sc, nil, ri, nil, s)
+          end
+        )
+
+      {:affine, %Nx.Tensor{} = li_t} ->
+        Nx.block(
+          spec,
+          [x, qw.packed, qw.scales, rhs_eff, qw.biases, li_t],
+          out_tmpl,
+          fn s, xv, p, sc, ri, bi, li ->
+            gather_matmul_fallback(xv, p, sc, bi, ri, li, s)
+          end
+        )
+
+      {:symmetric, %Nx.Tensor{} = li_t} ->
+        Nx.block(
+          spec,
+          [x, qw.packed, qw.scales, rhs_eff, li_t],
+          out_tmpl,
+          fn s, xv, p, sc, ri, li ->
+            gather_matmul_fallback(xv, p, sc, nil, ri, li, s)
+          end
+        )
     end
   end
 
@@ -490,6 +783,113 @@ defmodule DarkFlameMaster.Quantization do
   def __eager_matmul__(x, qw) do
     {n, k} = qw.shape
     matmul_traced(x, qw, n, k)
+  end
+
+  defp gather_matmul_eager(
+         x,
+         %QuantizedWeight{} = qw,
+         rhs_indices,
+         lhs_indices,
+         e,
+         n,
+         k,
+         x_mode,
+         idx_shape,
+         t_dim,
+         m_lhs,
+         sorted_indices
+       ) do
+    operands =
+      [x, qw.packed, qw.scales, rhs_indices] ++
+        if(is_nil(qw.biases), do: [], else: [qw.biases]) ++
+        if(is_nil(lhs_indices), do: [], else: [lhs_indices])
+
+    gpu_ids =
+      operands
+      |> Enum.flat_map(fn
+        %Nx.Tensor{data: %Backend{device: :gpu, device_id: did}} -> [did || 0]
+        _ -> []
+      end)
+      |> Enum.uniq()
+
+    dfm_target =
+      case gpu_ids do
+        [did] ->
+          {:dfm, :gpu, did}
+
+        [d1, d2 | _] ->
+          raise ArgumentError,
+                "cannot combine DarkFlameMaster.Backend GPU tensors on different devices: device #{d1} and device #{d2}"
+
+        [] ->
+          if Enum.any?(operands, &match?(%Nx.Tensor{data: %Backend{device: :cpu}}, &1)) do
+            {:dfm, :cpu, 0}
+          else
+            :fallback
+          end
+      end
+
+    case dfm_target do
+      {:dfm, dev, did} ->
+        if is_nil(lhs_indices) do
+          Dynamic.jit_apply(
+            &__MODULE__.__eager_gather_matmul__/4,
+            [x, qw, rhs_indices, [sorted_indices: sorted_indices]],
+            device: dev,
+            device_id: did
+          )
+        else
+          Dynamic.jit_apply(
+            &__MODULE__.__eager_gather_matmul_lhs__/5,
+            [x, qw, rhs_indices, lhs_indices, [sorted_indices: sorted_indices]],
+            device: dev,
+            device_id: did
+          )
+        end
+
+      :fallback ->
+        rhs_eff =
+          if rhs_indices.shape == idx_shape,
+            do: rhs_indices,
+            else: Nx.broadcast(rhs_indices, idx_shape)
+
+        lhs_eff =
+          case lhs_indices do
+            nil -> nil
+            %Nx.Tensor{shape: ^idx_shape} -> lhs_indices
+            %Nx.Tensor{} -> Nx.broadcast(lhs_indices, idx_shape)
+          end
+
+        spec = %GatherMatMul{
+          bits: qw.bits,
+          group_size: qw.group_size,
+          mode: qw.mode,
+          e: e,
+          n: n,
+          k: k,
+          x_mode: x_mode,
+          t_dim: t_dim,
+          m_lhs: m_lhs,
+          sorted_indices: sorted_indices,
+          x_type: x.type,
+          scale_type: qw.type,
+          rhs_idx_type: rhs_eff.type,
+          lhs_idx_type: if(lhs_eff, do: lhs_eff.type, else: nil),
+          out_type: Nx.Type.merge(x.type, qw.type)
+        }
+
+        gather_matmul_fallback(x, qw.packed, qw.scales, qw.biases, rhs_eff, lhs_eff, spec)
+    end
+  end
+
+  @doc false
+  def __eager_gather_matmul__(x, qw, rhs_indices, opts) do
+    do_gather_matmul(x, qw, rhs_indices, opts)
+  end
+
+  @doc false
+  def __eager_gather_matmul_lhs__(x, qw, rhs_indices, lhs_indices, opts) do
+    do_gather_matmul(x, qw, rhs_indices, Keyword.put(opts, :lhs_indices, lhs_indices))
   end
 
   ## Portable Pure-Nx Fallbacks (Exact Mathematical Reference)
@@ -640,6 +1040,150 @@ defmodule DarkFlameMaster.Quantization do
 
     Nx.dot(Nx.as_type(x, :f32), [x_rank - 1], w_deq, [1])
     |> Nx.as_type(spec.out_type)
+  end
+
+  defp gather_matmul_fallback(
+         x,
+         packed,
+         scales,
+         biases,
+         rhs_indices,
+         lhs_indices,
+         %GatherMatMul{} = spec
+       ) do
+    idx_dims = Tuple.to_list(rhs_indices.shape)
+    pairs = Enum.reduce(idx_dims, 1, &(&1 * &2))
+    out_shape = List.to_tuple(idx_dims ++ [spec.n])
+
+    cond do
+      pairs == 0 or spec.n == 0 ->
+        Nx.broadcast(Nx.tensor(0.0, type: spec.out_type), out_shape)
+
+      spec.e == 0 or spec.k == 0 or spec.m_lhs == 0 ->
+        Nx.broadcast(Nx.tensor(0.0, type: spec.out_type), out_shape)
+
+      true ->
+        rhs_flat = Nx.reshape(rhs_indices, {pairs})
+        rhs_valid = index_in_bounds(rhs_flat, spec.e)
+        rhs_safe = Nx.select(rhs_valid, Nx.as_type(rhs_flat, :s64), 0)
+
+        {x_pairs, valid} =
+          case spec.x_mode do
+            :lhs_indexed ->
+              x_flat = x |> Nx.as_type(:f32) |> Nx.reshape({spec.m_lhs, spec.k})
+              lhs_flat = Nx.reshape(lhs_indices, {pairs})
+              lhs_valid = index_in_bounds(lhs_flat, spec.m_lhs)
+              lhs_safe = Nx.select(lhs_valid, Nx.as_type(lhs_flat, :s64), 0)
+              {Nx.take(x_flat, lhs_safe, axis: 0), Nx.logical_and(rhs_valid, lhs_valid)}
+
+            :broadcast_t ->
+              m_tokens = div(pairs, spec.t_dim)
+
+              xp =
+                x
+                |> Nx.as_type(:f32)
+                |> Nx.reshape({m_tokens, 1, spec.k})
+                |> Nx.broadcast({m_tokens, spec.t_dim, spec.k})
+                |> Nx.reshape({pairs, spec.k})
+
+              {xp, rhs_valid}
+
+            :per_pair ->
+              {x |> Nx.as_type(:f32) |> Nx.reshape({pairs, spec.k}), rhs_valid}
+          end
+
+        p_sel = Nx.take(packed, rhs_safe, axis: 0)
+        s_sel = Nx.take(scales, rhs_safe, axis: 0)
+        b_sel = if is_nil(biases), do: nil, else: Nx.take(biases, rhs_safe, axis: 0)
+
+        w_sel =
+          dequantize_fallback(
+            p_sel,
+            s_sel,
+            b_sel,
+            spec.bits,
+            spec.group_size,
+            spec.mode,
+            :f32,
+            {pairs, spec.n, spec.k}
+          )
+
+        raw_out = Nx.dot(x_pairs, [1], [0], w_sel, [2], [0])
+        masked = Nx.select(Nx.new_axis(valid, -1), raw_out, 0.0)
+        masked |> Nx.reshape(out_shape) |> Nx.as_type(spec.out_type)
+    end
+  end
+
+  defp index_in_bounds(idx_t, limit) do
+    case idx_t.type do
+      {:u, 64} ->
+        Nx.less(idx_t, Nx.tensor(limit, type: {:u, 64}))
+
+      {:u, _} ->
+        Nx.less(Nx.as_type(idx_t, :s64), limit)
+
+      {:s, _} ->
+        idx64 = Nx.as_type(idx_t, :s64)
+        Nx.logical_and(Nx.greater_equal(idx64, 0), Nx.less(idx64, limit))
+    end
+  end
+
+  defp integer_tensor_type?({:s, _}), do: true
+  defp integer_tensor_type?({:u, _}), do: true
+  defp integer_tensor_type?(_), do: false
+
+  defp resolve_gather_shapes!(x_shape, x_lead, rhs_shape, nil) do
+    rhs_dims = Tuple.to_list(rhs_shape)
+    x_rank_lead = length(x_lead)
+    rhs_rank = length(rhs_dims)
+
+    cond do
+      x_lead == rhs_dims ->
+        {:per_pair, rhs_shape, 1}
+
+      rhs_rank >= 1 and x_lead == Enum.drop(rhs_dims, -1) ->
+        {:broadcast_t, rhs_shape, List.last(rhs_dims)}
+
+      rhs_rank >= 1 and x_rank_lead == rhs_rank and List.last(x_lead) == 1 and
+          Enum.drop(x_lead, -1) == Enum.drop(rhs_dims, -1) ->
+        {:broadcast_t, rhs_shape, List.last(rhs_dims)}
+
+      true ->
+        raise ArgumentError,
+              "Quantization.gather_matmul/4 batch dimension mismatch: activation shape #{inspect(x_shape)} is incompatible with rhs_indices shape #{inspect(rhs_shape)}"
+    end
+  end
+
+  defp resolve_gather_shapes!(_x_shape, _x_lead, rhs_shape, %Nx.Tensor{shape: lhs_shape}) do
+    idx_shape = broadcast_index_shapes!(lhs_shape, rhs_shape)
+    {:lhs_indexed, idx_shape, 1}
+  end
+
+  defp broadcast_index_shapes!(lhs_shape, rhs_shape) do
+    l_dims = Tuple.to_list(lhs_shape)
+    r_dims = Tuple.to_list(rhs_shape)
+    max_r = max(length(l_dims), length(r_dims))
+    l_pad = List.duplicate(1, max_r - length(l_dims)) ++ l_dims
+    r_pad = List.duplicate(1, max_r - length(r_dims)) ++ r_dims
+
+    merged =
+      Enum.zip(l_pad, r_pad)
+      |> Enum.map(fn
+        {d, d} ->
+          d
+
+        {1, d} ->
+          d
+
+        {d, 1} ->
+          d
+
+        _ ->
+          raise ArgumentError,
+                "Quantization.gather_matmul/4 cannot broadcast lhs_indices shape #{inspect(lhs_shape)} with rhs_indices shape #{inspect(rhs_shape)}"
+      end)
+
+    List.to_tuple(merged)
   end
 
   ## Validation Helpers
