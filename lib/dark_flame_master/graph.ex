@@ -3723,11 +3723,7 @@ defmodule DarkFlameMaster.Graph do
     {stages, elim6} = fuse_split_elem_stages(stages, nodes, output_ids, elim5c)
 
     {stages, elim7} =
-      if target == :gpu do
-        fuse_flash_attention_stages(stages, nodes, inputs, output_ids, elim6)
-      else
-        {stages, elim6}
-      end
+      fuse_flash_attention_stages(stages, nodes, inputs, output_ids, elim6, target)
 
     {stages, elim8} = fuse_qkv_post_stages(stages, elim7, target)
 
@@ -7027,10 +7023,10 @@ defmodule DarkFlameMaster.Graph do
 
   ## Automatic FlashAttention Fusion (Q @ K^T -> scale -> [provable causal mask] -> softmax -> @ V)
 
-  defp fuse_flash_attention_stages(stages, nodes, inputs, output_ids, elim) do
+  defp fuse_flash_attention_stages(stages, nodes, inputs, output_ids, elim, target) do
     consumers = count_stage_consumers(stages)
 
-    case find_flash_attention_match(stages, nodes, inputs, output_ids, consumers) do
+    case find_flash_attention_match(stages, nodes, inputs, output_ids, consumers, target) do
       nil ->
         {stages, elim}
 
@@ -7049,11 +7045,11 @@ defmodule DarkFlameMaster.Graph do
           end)
 
         new_elim = Enum.reduce(drop_temps, elim, &MapSet.put(&2, &1))
-        fuse_flash_attention_stages(new_stages, nodes, inputs, output_ids, new_elim)
+        fuse_flash_attention_stages(new_stages, nodes, inputs, output_ids, new_elim, target)
     end
   end
 
-  defp find_flash_attention_match(stages, nodes, inputs, output_ids, consumers) do
+  defp find_flash_attention_match(stages, nodes, inputs, output_ids, consumers, target) do
     indexed = Enum.with_index(stages)
     embedded_by_node = Map.new(Enum.filter(inputs, &(&1.kind == :embedded)), &{&1.node_id, &1})
 
@@ -7074,7 +7070,8 @@ defmodule DarkFlameMaster.Graph do
               nodes,
               embedded_by_node,
               output_ids,
-              consumers
+              consumers,
+              target
             )
 
           :error ->
@@ -7125,7 +7122,8 @@ defmodule DarkFlameMaster.Graph do
          nodes,
          embedded_by_node,
          output_ids,
-         consumers
+         consumers,
+         target
        ) do
     s_kv_ok? = SymDim.static_gte?(s_kv, 32) or not SymDim.static_int?(s_kv)
     s_q_ok? = SymDim.static_gte?(s_q, 1) or not SymDim.static_int?(s_q)
@@ -7168,7 +7166,7 @@ defmodule DarkFlameMaster.Graph do
              output_ids,
              consumers
            ),
-         true <- sdpa_dims_supported?(s_q, s_kv, d, mask_kind) do
+         true <- sdpa_dims_supported?(s_q, s_kv, d, mask_kind, target) do
       scale = (sm.scale || 1.0) * (pre_scale || 1.0)
       fa_size = SymDim.mul(SymDim.mul(SymDim.mul(b, h_q), s_q), d)
 
@@ -7363,11 +7361,17 @@ defmodule DarkFlameMaster.Graph do
       is_integer(d) and d >= 8 and d <= 256 and rem(d, decode_min_vec(d)) == 0
   end
 
-  defp sdpa_dims_supported?(s_q, s_kv, d, :kv_mask) do
+  defp sdpa_dims_supported?(s_q, s_kv, d, :kv_mask, :cpu) do
+    SymDim.static_int?(s_q) and s_q >= 1 and s_q <= 8 and
+      (SymDim.static_gte?(s_kv, 32) or not SymDim.static_int?(s_kv)) and
+      is_integer(d) and d >= 8
+  end
+
+  defp sdpa_dims_supported?(s_q, s_kv, d, :kv_mask, _target) do
     sdpa_decode_eligible?(s_q, s_kv, d)
   end
 
-  defp sdpa_dims_supported?(s_q, s_kv, d, mask_kind) do
+  defp sdpa_dims_supported?(s_q, s_kv, d, mask_kind, target) do
     causal_order_ok? =
       mask_kind != :causal or s_q == s_kv or
         (SymDim.static_int?(s_q) and SymDim.static_int?(s_kv) and s_q <= s_kv)
@@ -7375,6 +7379,12 @@ defmodule DarkFlameMaster.Graph do
     cond do
       not causal_order_ok? ->
         false
+
+      target == :cpu and is_integer(d) and d >= 8 and
+          (SymDim.static_gte?(s_kv, 32) or not SymDim.static_int?(s_kv)) ->
+        if s_q == s_kv,
+          do: SymDim.static_gte?(s_q, 32) or not SymDim.static_int?(s_q),
+          else: true
 
       sdpa_decode_eligible?(s_q, s_kv, d) ->
         true

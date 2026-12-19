@@ -7,7 +7,7 @@ defmodule DarkFlameMaster.Toolchain do
   alias DarkFlameMaster.{Coordinator, Hardware, Mojo, NIF, Sigil}
 
   @cache_schema 2
-  @nif_abi 3
+  @nif_abi 4
   @min_mojo_semver {1, 2}
   # Mojo legacy CalVer releases were 24.x-26.x before switching to SemVer 1.0+.
   @legacy_calver_min_major 24

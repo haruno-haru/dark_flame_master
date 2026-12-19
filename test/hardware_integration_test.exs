@@ -1,5 +1,5 @@
 defmodule DarkFlameMaster.HardwareIntegrationTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias DarkFlameMaster.{AOT, Hardware, Kernel, NIF, Toolchain}
   alias Silico.GPU.Types.Device, as: GPUDevice
@@ -746,6 +746,116 @@ defmodule DarkFlameMaster.HardwareIntegrationTest do
 
         assert bad_msg =~ "invalid required_cpu_features metadata"
       end
+    end
+  end
+
+  describe "CPU thread pool propagation, concurrent callers, and fast put_slice" do
+    test "DFM_CPU_THREADS controls multi-stage CPU kernels and handles concurrent callers safely" do
+      key = Nx.Random.key(7701)
+      {w_f32, key} = Nx.Random.normal(key, 0.0, 0.25, shape: {128, 128}, type: :f32)
+      {x_f32, _key} = Nx.Random.normal(key, 0.0, 0.5, shape: {1, 128}, type: :f32)
+
+      qw =
+        DarkFlameMaster.Quantization.quantize(Nx.as_type(w_f32, :bf16), bits: 4, group_size: 64)
+
+      x = Nx.as_type(x_f32, :bf16)
+
+      fun = fn a, q ->
+        y = DarkFlameMaster.Quantization.matmul(a, q)
+        Nx.add(y, Nx.reduce_max(y, axes: [-1], keep_axes: true))
+      end
+
+      compiled = DarkFlameMaster.compile(fun, [x, qw], device: :cpu)
+      prev_env = System.get_env("DFM_CPU_THREADS")
+
+      try do
+        outs =
+          for n <- [1, 2, 4] do
+            System.put_env("DFM_CPU_THREADS", Integer.to_string(n))
+            assert Hardware.cpu_execution_plan().threads == n
+            compiled.(x, qw) |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
+          end
+
+        System.put_env("DFM_CPU_THREADS", "0")
+
+        assert_raise ArgumentError, ~r/invalid :cpu_threads/, fn ->
+          Hardware.cpu_execution_plan()
+        end
+
+        System.put_env("DFM_CPU_THREADS", "invalid")
+
+        assert_raise ArgumentError, ~r/invalid :cpu_threads/, fn ->
+          Hardware.cpu_execution_plan()
+        end
+
+        [base | rest] = outs
+
+        for o <- rest do
+          diff = base |> Nx.subtract(o) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+          assert diff == 0.0
+        end
+
+        # 8 concurrent BEAM tasks hammer persistent DfmCpuPool + local work-stealing fallback
+        System.put_env("DFM_CPU_THREADS", "4")
+
+        results =
+          1..8
+          |> Task.async_stream(
+            fn _ ->
+              Enum.each(1..12, fn _ ->
+                got = compiled.(x, qw) |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
+                diff = base |> Nx.subtract(got) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+                assert diff == 0.0
+              end)
+
+              :ok
+            end,
+            max_concurrency: 8,
+            timeout: 60_000
+          )
+          |> Enum.to_list()
+
+        assert Enum.all?(results, &(&1 == {:ok, :ok}))
+      after
+        if prev_env == nil do
+          System.delete_env("DFM_CPU_THREADS")
+        else
+          System.put_env("DFM_CPU_THREADS", prev_env)
+        end
+      end
+    end
+
+    test "CPU put_slice memmove fast path matches Evaluator for contiguous, dynamic, clamped, and non-contiguous slices" do
+      # 1. Contiguous 4D KV-cache update with dynamic pos (including negative & OOB clamping)
+      cache = Nx.iota({1, 16, 4, 32}, type: :bf16)
+      patch = Nx.broadcast(Nx.tensor(42.5, type: :bf16), {1, 1, 4, 32})
+      pos_tpl = Nx.template({}, :s64)
+
+      kv_fun = fn c, p, s -> Nx.put_slice(c, [0, p, 0, 0], s) end
+      kv_src = DarkFlameMaster.to_mojo(kv_fun, [cache, pos_tpl, patch], device: :cpu)
+      assert kv_src =~ "memmove"
+
+      compiled_kv = DarkFlameMaster.compile(kv_fun, [cache, pos_tpl, patch], device: :cpu)
+
+      for pos <- [-5, 0, 7, 15, 99] do
+        p = Nx.tensor(pos, type: :s64)
+        got = compiled_kv.(cache, p, patch) |> Nx.as_type(:f32)
+
+        ref =
+          Nx.Defn.jit_apply(kv_fun, [cache, p, patch], compiler: Nx.Defn.Evaluator)
+          |> Nx.as_type(:f32)
+
+        diff = got |> Nx.subtract(ref) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+        assert diff == 0.0
+      end
+
+      # 2. Non-contiguous 2D interior patch
+      mat = Nx.iota({8, 8}, type: :f32)
+      sub = Nx.tensor([[100.0, 101.0], [102.0, 103.0]], type: :f32)
+      patch_fun = fn m, s -> Nx.put_slice(m, [2, 3], s) end
+      got_nc = Nx.Defn.jit_apply(patch_fun, [mat, sub], compiler: DarkFlameMaster, device: :cpu)
+      ref_nc = Nx.Defn.jit_apply(patch_fun, [mat, sub], compiler: Nx.Defn.Evaluator)
+      assert Nx.to_number(Nx.reduce_max(Nx.abs(Nx.subtract(got_nc, ref_nc)))) == 0.0
     end
   end
 end

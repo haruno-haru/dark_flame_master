@@ -570,25 +570,30 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
       xc = Nx.template({2, 16, 20, 20}, :f32)
       kc = Nx.template({16, 16, 3, 3}, :f32)
       conv_src = DarkFlameMaster.to_mojo(&conv2d_3x3_same/2, [xc, kc], device: :cpu)
-      assert conv_src =~ "_im2col_range_"
+      assert conv_src =~ "_pw_im2c_"
       assert conv_src =~ "matmul"
+      refute conv_src =~ "num_physical_cores"
+      refute conv_src =~ "parallelize("
 
       tr_src = DarkFlameMaster.to_mojo(&tr_2d/1, [Nx.template({130, 130}, :f32)], device: :cpu)
       assert tr_src =~ "tiled CPU transpose"
-      assert tr_src =~ "parallelize("
+      assert tr_src =~ "_dfm_cpu_par_range("
+      refute tr_src =~ "num_physical_cores"
+      refute tr_src =~ "parallelize("
 
       small_tr_src =
         DarkFlameMaster.to_mojo(&tr_2d/1, [Nx.template({16, 16}, :f32)], device: :cpu)
 
       assert small_tr_src =~ "tiled CPU transpose"
-      refute small_tr_src =~ "parallelize("
+      refute small_tr_src =~ "_dfm_cpu_par_range("
 
       red_src =
         DarkFlameMaster.to_mojo(&cpu_reduce_sum_all/1, [Nx.template({40_000}, :f32)],
           device: :cpu
         )
 
-      assert red_src =~ "parallelize("
+      assert red_src =~ "_dfm_cpu_par_range("
+      refute red_src =~ "num_physical_cores"
 
       mlp_src =
         DarkFlameMaster.to_mojo(
@@ -597,7 +602,8 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
           device: :cpu
         )
 
-      assert mlp_src =~ "parallelize("
+      assert mlp_src =~ "_dfm_cpu_par_range("
+      refute mlp_src =~ "num_physical_cores"
     end
 
     for {dt, tol} <- [{:f32, 1.0e-3}, {:f16, 3.0e-2}, {:bf16, 1.5e-1}] do

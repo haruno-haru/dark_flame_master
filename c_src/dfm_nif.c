@@ -7,12 +7,12 @@
 #include <pthread/qos.h>
 #elif defined(__linux__)
 #include <link.h>
-#include <sched.h>
 #if defined(__GLIBC__)
 #include <gnu/libc-version.h>
 #endif
 #endif
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -61,6 +61,8 @@ typedef int32_t (*dfm_range_fn)(
     const int64_t *dims,
     int64_t num_dims
 );
+
+typedef void (*dfm_par_cb_fn)(int64_t start, int64_t stop, int64_t *arg);
 
 typedef uint64_t (*dfm_cpu_ctx_create_fn)(void);
 typedef int32_t (*dfm_cpu_ctx_destroy_fn)(uint64_t ctx_addr);
@@ -350,7 +352,23 @@ static ErlNifResourceType *DFM_GPU_KERNEL_TYPE = NULL;
  * synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  6u
+#define DFM_NIF_STATE_ABI  8u
+#define DFM_POOL_WAKE_SLOTS 64
+#if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
+#define DFM_POOL_SPIN_ITERS 10000
+#else
+#define DFM_POOL_SPIN_ITERS 0
+#endif
+
+static inline void dfm_cpu_pause(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("isb" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#else
+    sched_yield();
+#endif
+}
 
 typedef struct {
     int32_t device_id;
@@ -359,6 +377,8 @@ typedef struct {
 
 typedef struct {
     dfm_range_fn fn;
+    dfm_par_cb_fn cb_fn;
+    int64_t *cb_arg;
     uint64_t cpu_ctx_addr;
     const uint64_t *inputs;
     const uint64_t *outputs;
@@ -373,17 +393,23 @@ typedef struct {
 typedef struct {
     pthread_mutex_t busy_lock;
     pthread_mutex_t wake_lock;
-    pthread_cond_t wake_cond;
+    pthread_cond_t wake_conds[DFM_POOL_WAKE_SLOTS];
+    pthread_cond_t wake_cond_high;
     pthread_cond_t done_cond;
+    int wake_conds_init;
     int64_t spawned_workers;
-    int64_t active_workers;
-    int64_t done_workers;
     uint64_t epoch;
+    _Atomic uint64_t state;
+    _Atomic int64_t done_workers;
+    _Atomic uint64_t sleeping_mask;
+    _Atomic int64_t sleeping_high;
+    _Atomic int caller_sleeping;
     DfmRangeJob *job;
 #if defined(__linux__)
     uint8_t *affinity_bytes;
     size_t affinity_len;
     uint64_t affinity_gen;
+    _Atomic uint64_t affinity_gen_atomic;
     cpu_set_t *default_set;
     size_t default_set_size;
 #endif
@@ -421,12 +447,16 @@ static DfmRtState g_local_rt_state = {
     .cpu_pool = {
         .busy_lock = PTHREAD_MUTEX_INITIALIZER,
         .wake_lock = PTHREAD_MUTEX_INITIALIZER,
-        .wake_cond = PTHREAD_COND_INITIALIZER,
+        .wake_cond_high = PTHREAD_COND_INITIALIZER,
         .done_cond = PTHREAD_COND_INITIALIZER,
+        .wake_conds_init = 0,
         .spawned_workers = 0,
-        .active_workers = 0,
-        .done_workers = 0,
         .epoch = 0,
+        .state = 0,
+        .done_workers = 0,
+        .sleeping_mask = 0,
+        .sleeping_high = 0,
+        .caller_sleeping = 0,
         .job = NULL
     }
 };
@@ -500,6 +530,7 @@ static int parse_dims_tuple(
     ERL_NIF_TERM term,
     int64_t *stack_buf,
     int stack_cap,
+    int extra_slots,
     int64_t **out_ptr,
     int64_t *out_len
 ) {
@@ -508,14 +539,15 @@ static int parse_dims_tuple(
     if (!enif_get_tuple(env, term, &arity, &elems)) {
         return 0;
     }
-    if (arity == 0) {
+    int total_slots = arity + extra_slots;
+    if (total_slots == 0) {
         *out_ptr = NULL;
         *out_len = 0;
         return 1;
     }
     int64_t *buf = stack_buf;
-    if (arity > stack_cap) {
-        buf = (int64_t *)malloc((size_t)arity * sizeof(int64_t));
+    if (total_slots > stack_cap) {
+        buf = (int64_t *)malloc((size_t)total_slots * sizeof(int64_t));
         if (!buf) {
             return -1;
         }
@@ -527,6 +559,9 @@ static int parse_dims_tuple(
             return 0;
         }
         buf[i] = (int64_t)v;
+    }
+    for (int i = arity; i < total_slots; i++) {
+        buf[i] = 0;
     }
     *out_ptr = buf;
     *out_len = (int64_t)arity;
@@ -2738,6 +2773,20 @@ typedef struct {
 static void run_range_job_stealing(DfmRangeJob *job) {
     int64_t total = job->total_items;
     int64_t chunk = job->chunk_size;
+    if (job->cb_fn != NULL) {
+        dfm_par_cb_fn cb = job->cb_fn;
+        int64_t *arg = job->cb_arg;
+        for (;;) {
+            uint64_t s_u = atomic_fetch_add_explicit(&job->next_pos, (uint64_t)chunk, memory_order_relaxed);
+            if (s_u >= (uint64_t)total) {
+                break;
+            }
+            int64_t s = (int64_t)s_u;
+            int64_t e = (total - s > chunk) ? (s + chunk) : total;
+            cb(s, e, arg);
+        }
+        return;
+    }
     for (;;) {
         if (atomic_load_explicit(&job->err_rc, memory_order_relaxed) != 0) {
             break;
@@ -2784,69 +2833,116 @@ static void *cpu_pool_worker_entry(void *arg) {
 #endif
 
     for (;;) {
-        pthread_mutex_lock(&pool->wake_lock);
-        while (pool->epoch == seen_epoch || my_id > pool->active_workers) {
-            if (pool->epoch != seen_epoch && my_id > pool->active_workers) {
-                seen_epoch = pool->epoch;
+        uint64_t st = atomic_load_explicit(&pool->state, memory_order_acquire);
+        uint64_t st_epoch = st >> 16;
+        int64_t st_active = (int64_t)(st & 0xFFFFu);
+        if (st_epoch == seen_epoch || my_id > st_active) {
+            if (st_epoch != seen_epoch) {
+                seen_epoch = st_epoch;
             }
-            pthread_cond_wait(&pool->wake_cond, &pool->wake_lock);
+            for (int sp = 0; sp < DFM_POOL_SPIN_ITERS; sp++) {
+                dfm_cpu_pause();
+                st = atomic_load_explicit(&pool->state, memory_order_acquire);
+                st_epoch = st >> 16;
+                st_active = (int64_t)(st & 0xFFFFu);
+                if (st_epoch != seen_epoch) {
+                    if (my_id <= st_active) {
+                        break;
+                    }
+                    seen_epoch = st_epoch;
+                }
+            }
         }
-        seen_epoch = pool->epoch;
-        DfmRangeJob *job = pool->job;
-#if defined(__linux__)
-        int apply_aff = 0;
-        uint8_t aff_stack[256];
-        uint8_t *aff_copy = NULL;
-        size_t aff_copy_len = 0;
-        cpu_set_t restore_stack;
-        cpu_set_t *restore_set = NULL;
-        size_t restore_sz = 0;
-        if (seen_aff_gen != pool->affinity_gen) {
-            if (pool->affinity_bytes != NULL && pool->affinity_len > 0) {
-                aff_copy_len = pool->affinity_len;
-                aff_copy = (aff_copy_len <= sizeof(aff_stack))
-                    ? aff_stack
-                    : (uint8_t *)malloc(aff_copy_len);
-                if (aff_copy != NULL) {
-                    memcpy(aff_copy, pool->affinity_bytes, aff_copy_len);
-                    apply_aff = 1;
-                    seen_aff_gen = pool->affinity_gen;
-                }
-            } else if (pool->default_set != NULL && pool->default_set_size > 0) {
-                restore_sz = pool->default_set_size;
-                restore_set = (restore_sz <= sizeof(restore_stack))
-                    ? &restore_stack
-                    : (cpu_set_t *)malloc(restore_sz);
-                if (restore_set != NULL) {
-                    memcpy(restore_set, pool->default_set, restore_sz);
-                    apply_aff = 2;
-                    seen_aff_gen = pool->affinity_gen;
-                }
+        if (st_epoch == seen_epoch || my_id > st_active) {
+            pthread_mutex_lock(&pool->wake_lock);
+            int low_slot = (my_id >= 1 && my_id <= DFM_POOL_WAKE_SLOTS);
+            uint64_t my_bit = low_slot ? (1ULL << (unsigned)(my_id - 1)) : 0ULL;
+            if (low_slot) {
+                atomic_fetch_or_explicit(&pool->sleeping_mask, my_bit, memory_order_seq_cst);
             } else {
-                seen_aff_gen = pool->affinity_gen;
+                atomic_fetch_add_explicit(&pool->sleeping_high, 1, memory_order_seq_cst);
             }
+            for (;;) {
+                st = atomic_load_explicit(&pool->state, memory_order_seq_cst);
+                st_epoch = st >> 16;
+                st_active = (int64_t)(st & 0xFFFFu);
+                if (st_epoch != seen_epoch) {
+                    if (my_id <= st_active) {
+                        break;
+                    }
+                    seen_epoch = st_epoch;
+                }
+                pthread_cond_wait(
+                    low_slot ? &pool->wake_conds[my_id - 1] : &pool->wake_cond_high,
+                    &pool->wake_lock
+                );
+            }
+            if (low_slot) {
+                atomic_fetch_and_explicit(&pool->sleeping_mask, ~my_bit, memory_order_seq_cst);
+            } else {
+                atomic_fetch_sub_explicit(&pool->sleeping_high, 1, memory_order_seq_cst);
+            }
+            pthread_mutex_unlock(&pool->wake_lock);
         }
-#endif
-        pthread_mutex_unlock(&pool->wake_lock);
+        seen_epoch = st_epoch;
+        DfmRangeJob *job = pool->job;
 
 #if defined(__linux__)
-        if (apply_aff == 1) {
-            dfm_apply_cpuset_bytes_self(aff_copy, aff_copy_len);
-            if (aff_copy != aff_stack) free(aff_copy);
-        } else if (apply_aff == 2) {
-            (void)pthread_setaffinity_np(pthread_self(), restore_sz, restore_set);
-            if (restore_set != &restore_stack) free(restore_set);
+        if (atomic_load_explicit(&pool->affinity_gen_atomic, memory_order_acquire) != seen_aff_gen) {
+            int apply_aff = 0;
+            uint8_t aff_stack[256];
+            uint8_t *aff_copy = NULL;
+            size_t aff_copy_len = 0;
+            cpu_set_t restore_stack;
+            cpu_set_t *restore_set = NULL;
+            size_t restore_sz = 0;
+            pthread_mutex_lock(&pool->wake_lock);
+            if (seen_aff_gen != pool->affinity_gen) {
+                if (pool->affinity_bytes != NULL && pool->affinity_len > 0) {
+                    aff_copy_len = pool->affinity_len;
+                    aff_copy = (aff_copy_len <= sizeof(aff_stack))
+                        ? aff_stack
+                        : (uint8_t *)malloc(aff_copy_len);
+                    if (aff_copy != NULL) {
+                        memcpy(aff_copy, pool->affinity_bytes, aff_copy_len);
+                        apply_aff = 1;
+                        seen_aff_gen = pool->affinity_gen;
+                    }
+                } else if (pool->default_set != NULL && pool->default_set_size > 0) {
+                    restore_sz = pool->default_set_size;
+                    restore_set = (restore_sz <= sizeof(restore_stack))
+                        ? &restore_stack
+                        : (cpu_set_t *)malloc(restore_sz);
+                    if (restore_set != NULL) {
+                        memcpy(restore_set, pool->default_set, restore_sz);
+                        apply_aff = 2;
+                        seen_aff_gen = pool->affinity_gen;
+                    }
+                } else {
+                    seen_aff_gen = pool->affinity_gen;
+                }
+            }
+            pthread_mutex_unlock(&pool->wake_lock);
+
+            if (apply_aff == 1) {
+                dfm_apply_cpuset_bytes_self(aff_copy, aff_copy_len);
+                if (aff_copy != aff_stack) free(aff_copy);
+            } else if (apply_aff == 2) {
+                (void)pthread_setaffinity_np(pthread_self(), restore_sz, restore_set);
+                if (restore_set != &restore_stack) free(restore_set);
+            }
         }
 #endif
 
         run_range_job_stealing(job);
 
-        pthread_mutex_lock(&pool->wake_lock);
-        pool->done_workers++;
-        if (pool->done_workers == pool->active_workers) {
+        int64_t done = atomic_fetch_add_explicit(&pool->done_workers, 1, memory_order_seq_cst) + 1;
+        if (done == st_active &&
+            atomic_load_explicit(&pool->caller_sleeping, memory_order_seq_cst) != 0) {
+            pthread_mutex_lock(&pool->wake_lock);
             pthread_cond_signal(&pool->done_cond);
+            pthread_mutex_unlock(&pool->wake_lock);
         }
-        pthread_mutex_unlock(&pool->wake_lock);
     }
     return NULL;
 }
@@ -2913,6 +3009,7 @@ static int dispatch_range_job(
     int64_t pool_cap = (online_cpus > 1)
         ? ((int64_t)online_cpus - 1)
         : ((online_cpus == 1) ? 1 : 63);
+    if (pool_cap > 65535) pool_cap = 65535;
     if (want_workers > pool_cap) want_workers = pool_cap;
 
 #if !defined(__linux__)
@@ -2925,96 +3022,152 @@ static int dispatch_range_job(
      * and the pool is idle; concurrent callers fall back to joinable dynamic work-stealing.
      */
     if (g_dfm_priv.pinned && want_workers > 0 && pthread_mutex_trylock(&pool->busy_lock) == 0) {
-        pthread_mutex_lock(&pool->wake_lock);
+        int need_setup = (pool->spawned_workers < want_workers);
 #if defined(__linux__)
         int caller_pinned = (saved_aff != NULL && saved_aff->active);
+        int aff_changed = 0;
         if (aff_len == 0 || caller_pinned) {
             if (pool->default_set == NULL && caller_pinned && saved_aff->orig_set != NULL &&
                 saved_aff->orig_size > 0) {
-                cpu_set_t *def = (cpu_set_t *)malloc(saved_aff->orig_size);
-                if (def != NULL) {
-                    memcpy(def, saved_aff->orig_set, saved_aff->orig_size);
-                    pool->default_set = def;
-                    pool->default_set_size = saved_aff->orig_size;
-                }
+                need_setup = 1;
             }
-            int aff_changed = (pool->affinity_len != aff_len) ||
+            aff_changed = (pool->affinity_len != aff_len) ||
                 (aff_len > 0 && (pool->affinity_bytes == NULL ||
                                  memcmp(pool->affinity_bytes, aff_bytes, aff_len) != 0));
             if (aff_changed) {
-                if (aff_len > 0) {
-                    uint8_t *next_buf = (uint8_t *)malloc(aff_len);
-                    if (next_buf == NULL) {
-                        pthread_mutex_unlock(&pool->wake_lock);
-                        pthread_mutex_unlock(&pool->busy_lock);
-                        return run_range_local_stealing(job, nthreads);
-                    }
-                    memcpy(next_buf, aff_bytes, aff_len);
-                    free(pool->affinity_bytes);
-                    pool->affinity_bytes = next_buf;
-                    pool->affinity_len = aff_len;
-                    pool->affinity_gen++;
-                } else {
-                    free(pool->affinity_bytes);
-                    pool->affinity_bytes = NULL;
-                    pool->affinity_len = 0;
-                    pool->affinity_gen++;
-                }
+                need_setup = 1;
             }
         }
 #endif
-        uint64_t cur_epoch = pool->epoch;
-        if (pool->spawned_workers < want_workers) {
-            pthread_attr_t attr;
-            int have_attr = (pthread_attr_init(&attr) == 0);
-            if (have_attr) {
-                pthread_attr_setstacksize(&attr, DFM_WORKER_STACK_BYTES);
-                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-            }
-            while (pool->spawned_workers < want_workers) {
-                DfmPoolWorkerInit *init = (DfmPoolWorkerInit *)malloc(sizeof(DfmPoolWorkerInit));
-                if (!init) break;
-                int64_t next_id = pool->spawned_workers + 1;
-                init->pool = pool;
-                init->worker_id = next_id;
-                init->initial_epoch = cur_epoch;
+        if (need_setup) {
+            pthread_mutex_lock(&pool->wake_lock);
 #if defined(__linux__)
-                init->initial_aff_gen = pool->affinity_gen;
-#endif
-                pthread_t tid;
-                if (have_attr &&
-                    pthread_create(&tid, &attr, cpu_pool_worker_entry, init) == 0) {
-                    pool->spawned_workers = next_id;
-                } else {
-                    free(init);
-                    break;
+            if (aff_len == 0 || caller_pinned) {
+                if (pool->default_set == NULL && caller_pinned && saved_aff->orig_set != NULL &&
+                    saved_aff->orig_size > 0) {
+                    cpu_set_t *def = (cpu_set_t *)malloc(saved_aff->orig_size);
+                    if (def != NULL) {
+                        memcpy(def, saved_aff->orig_set, saved_aff->orig_size);
+                        pool->default_set = def;
+                        pool->default_set_size = saved_aff->orig_size;
+                    }
+                }
+                if (aff_changed) {
+                    if (aff_len > 0) {
+                        uint8_t *next_buf = (uint8_t *)malloc(aff_len);
+                        if (next_buf == NULL) {
+                            pthread_mutex_unlock(&pool->wake_lock);
+                            pthread_mutex_unlock(&pool->busy_lock);
+                            return run_range_local_stealing(job, nthreads);
+                        }
+                        memcpy(next_buf, aff_bytes, aff_len);
+                        free(pool->affinity_bytes);
+                        pool->affinity_bytes = next_buf;
+                        pool->affinity_len = aff_len;
+                        pool->affinity_gen++;
+                        atomic_store_explicit(&pool->affinity_gen_atomic, pool->affinity_gen, memory_order_release);
+                    } else {
+                        free(pool->affinity_bytes);
+                        pool->affinity_bytes = NULL;
+                        pool->affinity_len = 0;
+                        pool->affinity_gen++;
+                        atomic_store_explicit(&pool->affinity_gen_atomic, pool->affinity_gen, memory_order_release);
+                    }
                 }
             }
-            if (have_attr) {
-                pthread_attr_destroy(&attr);
+#endif
+            if (!pool->wake_conds_init) {
+                for (int i = 0; i < DFM_POOL_WAKE_SLOTS; i++) {
+                    pthread_cond_init(&pool->wake_conds[i], NULL);
+                }
+                pool->wake_conds_init = 1;
             }
+            if (pool->spawned_workers < want_workers) {
+                pthread_attr_t attr;
+                int have_attr = (pthread_attr_init(&attr) == 0);
+                if (have_attr) {
+                    pthread_attr_setstacksize(&attr, DFM_WORKER_STACK_BYTES);
+                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                }
+                while (pool->spawned_workers < want_workers) {
+                    DfmPoolWorkerInit *init = (DfmPoolWorkerInit *)malloc(sizeof(DfmPoolWorkerInit));
+                    if (!init) break;
+                    int64_t next_id = pool->spawned_workers + 1;
+                    init->pool = pool;
+                    init->worker_id = next_id;
+                    init->initial_epoch = pool->epoch;
+#if defined(__linux__)
+                    init->initial_aff_gen = pool->affinity_gen;
+#endif
+                    pthread_t tid;
+                    if (have_attr &&
+                        pthread_create(&tid, &attr, cpu_pool_worker_entry, init) == 0) {
+                        pool->spawned_workers = next_id;
+                    } else {
+                        free(init);
+                        break;
+                    }
+                }
+                if (have_attr) {
+                    pthread_attr_destroy(&attr);
+                }
+            }
+            pthread_mutex_unlock(&pool->wake_lock);
         }
 
         int64_t active = (pool->spawned_workers < want_workers) ? pool->spawned_workers : want_workers;
         if (active > 0) {
             pool->job = job;
-            pool->active_workers = active;
-            pool->done_workers = 0;
-            pool->epoch = cur_epoch + 1;
-            pthread_cond_broadcast(&pool->wake_cond);
-            pthread_mutex_unlock(&pool->wake_lock);
+            atomic_store_explicit(&pool->done_workers, 0, memory_order_relaxed);
+            atomic_store_explicit(&pool->caller_sleeping, 0, memory_order_relaxed);
+            uint64_t next_epoch = (pool->epoch + 1u) & 0xFFFFFFFFFFFFULL;
+            pool->epoch = next_epoch;
+            uint64_t next_state = (next_epoch << 16) | (uint64_t)active;
+            atomic_store_explicit(&pool->state, next_state, memory_order_seq_cst);
+
+            uint64_t active_mask = (active >= DFM_POOL_WAKE_SLOTS)
+                ? ~0ULL
+                : ((1ULL << (unsigned)active) - 1ULL);
+            uint64_t sm = atomic_load_explicit(&pool->sleeping_mask, memory_order_seq_cst) & active_mask;
+            int64_t sh = (active > DFM_POOL_WAKE_SLOTS)
+                ? atomic_load_explicit(&pool->sleeping_high, memory_order_seq_cst)
+                : 0;
+            if (sm != 0ULL || sh > 0) {
+                pthread_mutex_lock(&pool->wake_lock);
+                sm = atomic_load_explicit(&pool->sleeping_mask, memory_order_relaxed) & active_mask;
+                while (sm != 0ULL) {
+                    int bit = __builtin_ctzll(sm);
+                    pthread_cond_signal(&pool->wake_conds[bit]);
+                    sm &= sm - 1ULL;
+                }
+                if (active > DFM_POOL_WAKE_SLOTS &&
+                    atomic_load_explicit(&pool->sleeping_high, memory_order_relaxed) > 0) {
+                    pthread_cond_broadcast(&pool->wake_cond_high);
+                }
+                pthread_mutex_unlock(&pool->wake_lock);
+            }
 
             run_range_job_stealing(job);
 
-            pthread_mutex_lock(&pool->wake_lock);
-            while (pool->done_workers < active) {
-                pthread_cond_wait(&pool->done_cond, &pool->wake_lock);
+            if (atomic_load_explicit(&pool->done_workers, memory_order_acquire) < active) {
+                for (int sp = 0; sp < DFM_POOL_SPIN_ITERS; sp++) {
+                    dfm_cpu_pause();
+                    if (atomic_load_explicit(&pool->done_workers, memory_order_acquire) >= active) {
+                        break;
+                    }
+                }
+            }
+            if (atomic_load_explicit(&pool->done_workers, memory_order_acquire) < active) {
+                pthread_mutex_lock(&pool->wake_lock);
+                atomic_store_explicit(&pool->caller_sleeping, 1, memory_order_seq_cst);
+                while (atomic_load_explicit(&pool->done_workers, memory_order_seq_cst) < active) {
+                    pthread_cond_wait(&pool->done_cond, &pool->wake_lock);
+                }
+                atomic_store_explicit(&pool->caller_sleeping, 0, memory_order_relaxed);
+                pthread_mutex_unlock(&pool->wake_lock);
             }
             pool->job = NULL;
-            pool->active_workers = 0;
-            pthread_mutex_unlock(&pool->wake_lock);
         } else {
-            pthread_mutex_unlock(&pool->wake_lock);
             run_range_job_stealing(job);
         }
         pthread_mutex_unlock(&pool->busy_lock);
@@ -3022,6 +3175,63 @@ static int dispatch_range_job(
     }
 
     return run_range_local_stealing(job, nthreads);
+}
+
+typedef struct {
+    long online_cpus;
+    const uint8_t *aff_bytes;
+    size_t aff_len;
+#if defined(__linux__)
+    const DfmSavedAffinity *saved_aff;
+#endif
+} DfmParExecCtx;
+
+static void dfm_cpu_par_range(
+    int64_t exec_ctx_addr,
+    int64_t total_items,
+    int64_t chunk_size,
+    int64_t nthreads,
+    int64_t cb_fn_addr,
+    int64_t *cb_arg
+) {
+    if (total_items <= 0 || cb_fn_addr == 0) return;
+    dfm_par_cb_fn cb = (dfm_par_cb_fn)(uintptr_t)cb_fn_addr;
+    if (chunk_size < 1) chunk_size = 1;
+    if (nthreads <= 1 || total_items <= chunk_size || exec_ctx_addr == 0) {
+        cb(0, total_items, cb_arg);
+        return;
+    }
+    int64_t max_chunks = (total_items - 1) / chunk_size + 1;
+    if (nthreads > max_chunks) nthreads = max_chunks;
+    if (nthreads <= 1) {
+        cb(0, total_items, cb_arg);
+        return;
+    }
+    DfmParExecCtx *ectx = (DfmParExecCtx *)(uintptr_t)exec_ctx_addr;
+    if (ectx->online_cpus > 0) {
+        int64_t hw_cap = (int64_t)ectx->online_cpus * 2;
+        if (nthreads > hw_cap) nthreads = hw_cap;
+    }
+    if (nthreads <= 1) {
+        cb(0, total_items, cb_arg);
+        return;
+    }
+    DfmRangeJob job;
+    memset(&job, 0, sizeof(job));
+    job.cb_fn = cb;
+    job.cb_arg = cb_arg;
+    job.total_items = total_items;
+    job.chunk_size = chunk_size;
+    atomic_init(&job.next_pos, 0);
+    atomic_init(&job.err_rc, 0);
+    if (dispatch_range_job(
+            &job, nthreads, ectx->online_cpus, ectx->aff_bytes, ectx->aff_len
+#if defined(__linux__)
+            , ectx->saved_aff
+#endif
+        ) != 0) {
+        run_range_job_stealing(&job);
+    }
 }
 
 /*
@@ -3048,10 +3258,10 @@ static ERL_NIF_TERM nif_cpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         return enif_make_badarg(env);
     }
 
-    int64_t dims_stack[DFM_STACK_DIMS_CAP];
+    int64_t dims_stack[DFM_STACK_DIMS_CAP + 3];
     int64_t *dims_ptr = NULL;
     int64_t num_dims = 0;
-    int dims_rc = parse_dims_tuple(env, argv[4], dims_stack, DFM_STACK_DIMS_CAP, &dims_ptr, &num_dims);
+    int dims_rc = parse_dims_tuple(env, argv[4], dims_stack, DFM_STACK_DIMS_CAP + 3, 3, &dims_ptr, &num_dims);
     if (dims_rc <= 0) {
         return dims_rc < 0 ? make_error_binary(env, "out of memory") : enif_make_badarg(env);
     }
@@ -3114,6 +3324,23 @@ static ERL_NIF_TERM nif_cpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     if (k->abi_kind == DFM_ABI_RAW) {
         rc = ((dfm_raw_fn)k->fn_ptr)(in_ptrs, out_ptrs);
     } else if (k->abi_kind == DFM_ABI_ENTRY) {
+        long online_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        int64_t resolved_threads = (int64_t)num_threads;
+        if (online_cpus > 0) {
+            int64_t hw_cap = (int64_t)online_cpus * 2;
+            if (resolved_threads > hw_cap) resolved_threads = hw_cap;
+        }
+        if (resolved_threads < 1) resolved_threads = 1;
+        DfmParExecCtx par_ctx;
+        par_ctx.online_cpus = online_cpus;
+        par_ctx.aff_bytes = aff_bytes;
+        par_ctx.aff_len = aff_len;
+#if defined(__linux__)
+        par_ctx.saved_aff = &saved_aff;
+#endif
+        dims_ptr[num_dims + 0] = resolved_threads;
+        dims_ptr[num_dims + 1] = (int64_t)(uintptr_t)&dfm_cpu_par_range;
+        dims_ptr[num_dims + 2] = (int64_t)(uintptr_t)&par_ctx;
         rc = ((dfm_entry_fn)k->fn_ptr)(in_ptrs, out_ptrs, cpu_ctx_addr, dims_ptr, num_dims);
     } else {
         dfm_range_fn range_fn = (dfm_range_fn)k->fn_ptr;
@@ -3143,6 +3370,7 @@ static ERL_NIF_TERM nif_cpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
                     rc = range_fn(in_ptrs, out_ptrs, 0, total_items, cpu_ctx_addr, dims_ptr, num_dims);
                 } else {
                     DfmRangeJob job;
+                    memset(&job, 0, sizeof(job));
                     job.fn = range_fn;
                     job.cpu_ctx_addr = cpu_ctx_addr;
                     job.inputs = in_ptrs;
@@ -3767,7 +3995,7 @@ static ERL_NIF_TERM nif_gpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     int64_t dims_stack[DFM_STACK_DIMS_CAP];
     int64_t *dims_ptr = NULL;
     int64_t num_dims = 0;
-    int dims_rc = parse_dims_tuple(env, argv[4], dims_stack, DFM_STACK_DIMS_CAP, &dims_ptr, &num_dims);
+    int dims_rc = parse_dims_tuple(env, argv[4], dims_stack, DFM_STACK_DIMS_CAP, 0, &dims_ptr, &num_dims);
     if (dims_rc <= 0) {
         return dims_rc < 0 ? make_error_binary(env, "out of memory") : enif_make_badarg(env);
     }

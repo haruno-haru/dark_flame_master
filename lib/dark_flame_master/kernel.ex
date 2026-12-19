@@ -161,10 +161,10 @@ defmodule DarkFlameMaster.Kernel do
   end
 
   def invoke(%__MODULE__{ref: ref, needs_cpu_ctx?: needs_ctx?}, inputs, output_sizes, dims) do
-    aff_bin = Hardware.cpu_affinity_bin()
+    plan = Hardware.cpu_execution_plan()
 
     with {:ok, cpu_ctx} <- maybe_cpu_ctx(needs_ctx?) do
-      NIF.cpu_invoke(cpu_ctx, ref, inputs, output_sizes, dims, 0, 1, aff_bin)
+      NIF.cpu_invoke(cpu_ctx, ref, inputs, output_sizes, dims, 0, plan.threads, plan.cpu_ids_bin)
     end
   end
 

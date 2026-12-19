@@ -850,4 +850,210 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       )
     end
   end
+
+  describe "4D FlashAttention and GQA/MQA CPU fusion and execution" do
+    test "fuses 4D MHA, BSHD, GQA, 5D GQA, and masked decode on CPU using C thread pool" do
+      q = Nx.template({2, 8, 32, 64}, :f16)
+      k_gqa = Nx.template({2, 2, 32, 64}, :f16)
+      q_bs = Nx.template({2, 32, 8, 64}, :f16)
+      k_bs = Nx.template({2, 32, 2, 64}, :f16)
+
+      g_bhsd = DarkFlameMaster.to_graph(&gqa_5d_native_causal/3, [q, k_gqa, k_gqa], device: :cpu)
+
+      assert [
+               {:flash_attention,
+                %{batch: 2, heads: 8, kv_heads: 2, layout: :bhsd, mask_kind: :causal}}
+             ] = g_bhsd.stages
+
+      src_bhsd = Codegen.CPU.generate(g_bhsd)
+      assert src_bhsd =~ "_dfm_cpu_flash_attention["
+      assert src_bhsd =~ "_dfm_cpu_par_range("
+      refute src_bhsd =~ "parallelize("
+      refute src_bhsd =~ "num_physical_cores"
+      refute Codegen.CPU.needs_cpu_ctx?(g_bhsd)
+
+      g_bshd =
+        DarkFlameMaster.to_graph(&gqa_4d_bshd_repeat_causal/3, [q_bs, k_bs, k_bs], device: :cpu)
+
+      assert [
+               {:flash_attention,
+                %{batch: 2, heads: 8, kv_heads: 2, layout: :bshd, mask_kind: :causal}}
+             ] = g_bshd.stages
+
+      q_dec = Nx.template({1, 16, 1, 128}, :bf16)
+      k_dec = Nx.template({1, 4, 256, 128}, :bf16)
+      m_dec = Nx.template({1, 1, 1, 1, 256}, :u8)
+
+      g_dec =
+        DarkFlameMaster.to_graph(&gqa_decode_masked/4, [q_dec, k_dec, k_dec, m_dec], device: :cpu)
+
+      assert [
+               {:flash_attention,
+                %{batch: 1, heads: 16, kv_heads: 4, seq: 1, kv_seq: 256, mask_kind: :kv_mask}}
+             ] = g_dec.stages
+    end
+
+    for {dt, tol} <- [{:f32, 1.5e-3}, {:f16, 0.015}, {:bf16, 0.05}] do
+      test "CPU FlashAttention matches reference across BHSD/BSHD/K_TR/GQA/MQA/masked decode (#{dt})" do
+        dt = unquote(dt)
+        tol = unquote(tol)
+        key = Nx.Random.key(980)
+
+        # 4D MHA BHSD causal + BHDS (K_TR) bidir + BSHD causal (s=32 >= 32 -> proven fused!)
+        {q, key} = rand_normal(key, 0.0, 0.35, {2, 4, 32, 64}, dt)
+        {k, key} = rand_normal(key, 0.0, 0.35, {2, 4, 32, 64}, dt)
+        {v, key} = rand_normal(key, 0.0, 0.35, {2, 4, 32, 64}, dt)
+
+        assert [{:flash_attention, %{layout: :bhsd, k_layout: :bhsd, mask_kind: :causal}}] =
+                 DarkFlameMaster.to_graph(&mha_4d_bhsd_causal/3, [q, k, v], device: :cpu).stages
+
+        out_bhsd =
+          Nx.Defn.jit_apply(&mha_4d_bhsd_causal/3, [q, k, v],
+            compiler: DarkFlameMaster,
+            device: :cpu
+          )
+
+        assert_close(out_bhsd, ref_eval(&mha_4d_bhsd_causal/3, [q, k, v]), tol)
+
+        kt = Nx.transpose(k, axes: [0, 1, 3, 2])
+
+        assert [{:flash_attention, %{layout: :bhsd, k_layout: :bhds, mask_kind: :none}}] =
+                 DarkFlameMaster.to_graph(&mha_4d_bhsd_bidir/3, [q, kt, v], device: :cpu).stages
+
+        out_bidir =
+          Nx.Defn.jit_apply(&mha_4d_bhsd_bidir/3, [q, kt, v],
+            compiler: DarkFlameMaster,
+            device: :cpu
+          )
+
+        assert_close(out_bidir, ref_eval(&mha_4d_bhsd_bidir/3, [q, kt, v]), tol)
+
+        q_bs = Nx.transpose(q, axes: [0, 2, 1, 3])
+        k_bs = Nx.transpose(k, axes: [0, 2, 1, 3])
+        v_bs = Nx.transpose(v, axes: [0, 2, 1, 3])
+
+        assert [{:flash_attention, %{layout: :bshd, k_layout: :bshd, mask_kind: :causal}}] =
+                 DarkFlameMaster.to_graph(&mha_4d_bshd_causal/3, [q_bs, k_bs, v_bs], device: :cpu).stages
+
+        out_bshd =
+          Nx.Defn.jit_apply(&mha_4d_bshd_causal/3, [q_bs, k_bs, v_bs],
+            compiler: DarkFlameMaster,
+            device: :cpu
+          )
+
+        assert_close(out_bshd, ref_eval(&mha_4d_bshd_causal/3, [q_bs, k_bs, v_bs]), tol)
+
+        # 5D native GQA chunked prefill + MQA broadcast
+        {qg, key} = rand_normal(key, 0.0, 0.35, {2, 8, 12, 64}, dt)
+        {kg, key} = rand_normal(key, 0.0, 0.35, {2, 2, 32, 64}, dt)
+        {vg, key} = rand_normal(key, 0.0, 0.35, {2, 2, 32, 64}, dt)
+
+        assert [{:flash_attention, %{heads: 8, kv_heads: 2, seq: 12, kv_seq: 32}}] =
+                 DarkFlameMaster.to_graph(&gqa_chunked_prefill_causal/3, [qg, kg, vg],
+                   device: :cpu
+                 ).stages
+
+        out_chunk =
+          Nx.Defn.jit_apply(&gqa_chunked_prefill_causal/3, [qg, kg, vg],
+            compiler: DarkFlameMaster,
+            device: :cpu
+          )
+
+        assert_close(out_chunk, ref_eval(&gqa_chunked_prefill_causal/3, [qg, kg, vg]), tol)
+
+        # Masked KV-cache decode (partial mask + all-zero masked batch row -> 0.0 without NaN)
+        {qd, key} = rand_normal(key, 0.0, 0.35, {2, 8, 1, 72}, dt)
+        {kd, key} = rand_normal(key, 0.0, 0.35, {2, 2, 128, 72}, dt)
+        {vd, _key} = rand_normal(key, 0.0, 0.35, {2, 2, 128, 72}, dt)
+
+        row0_mask = Nx.less(Nx.iota({128}), 37)
+        row1_mask = Nx.broadcast(Nx.tensor(0, type: :u8), {128})
+        mask_2b = Nx.stack([row0_mask, row1_mask], axis: 0) |> Nx.reshape({2, 1, 1, 1, 128})
+
+        assert [{:flash_attention, %{mask_kind: :kv_mask, head_dim: 72}}] =
+                 DarkFlameMaster.to_graph(&gqa_decode_masked/4, [qd, kd, vd, mask_2b],
+                   device: :cpu
+                 ).stages
+
+        out_masked =
+          Nx.Defn.jit_apply(&gqa_decode_masked/4, [qd, kd, vd, mask_2b],
+            compiler: DarkFlameMaster,
+            device: :cpu
+          )
+
+        # Batch 0 matches Evaluator reference
+        ref_b0 =
+          ref_eval(&gqa_decode_masked/4, [
+            Nx.slice_along_axis(qd, 0, 1, axis: 0),
+            Nx.slice_along_axis(kd, 0, 1, axis: 0),
+            Nx.slice_along_axis(vd, 0, 1, axis: 0),
+            Nx.reshape(row0_mask, {1, 1, 1, 1, 128})
+          ])
+
+        assert_close(Nx.slice_along_axis(out_masked, 0, 1, axis: 0), ref_b0, tol)
+
+        # Batch 1 is 100% masked out -> finite 0.0 output (no NaN)
+        got_b1 = Nx.slice_along_axis(out_masked, 1, 1, axis: 0) |> Nx.as_type(:f32)
+        assert Nx.to_number(Nx.reduce_max(Nx.abs(got_b1))) == 0.0
+      end
+    end
+
+    test "CPU FlashAttention supports dynamic dims, head_dim > 256 heap fallback, and extreme negative scores" do
+      key = Nx.Random.key(991)
+
+      # Dynamic B and S on CPU
+      dyn_q = DarkFlameMaster.dyn({:b, 8, :s, 64}, :f16)
+      dyn_kv = DarkFlameMaster.dyn({:b, 2, :s, 64}, :f16)
+
+      assert [{:flash_attention, %{heads: 8, kv_heads: 2, mask_kind: :causal}}] =
+               DarkFlameMaster.to_graph(&gqa_5d_native_causal/3, [dyn_q, dyn_kv, dyn_kv],
+                 device: :cpu
+               ).stages
+
+      fn_cpu =
+        DarkFlameMaster.compile(&gqa_5d_native_causal/3, [dyn_q, dyn_kv, dyn_kv], device: :cpu)
+
+      for {b, s} <- [{1, 16}, {2, 32}] do
+        {qb, key} = rand_normal(key, 0.0, 0.35, {b, 8, s, 64}, :f16)
+        {kb, key} = rand_normal(key, 0.0, 0.35, {b, 2, s, 64}, :f16)
+        {vb, _} = rand_normal(key, 0.0, 0.35, {b, 2, s, 64}, :f16)
+
+        assert_close(fn_cpu.(qb, kb, vb), ref_eval(&gqa_5d_native_causal/3, [qb, kb, vb]), 0.015)
+      end
+
+      # D = 288 (> 256 stack threshold) with Skv = 32 is proven fused and exercises heap fallback
+      {ql, key} = rand_normal(key, 0.0, 0.25, {1, 4, 8, 288}, :f32)
+      {kl, key} = rand_normal(key, 0.0, 0.25, {1, 2, 32, 288}, :f32)
+      {vl, _} = rand_normal(key, 0.0, 0.25, {1, 2, 32, 288}, :f32)
+
+      assert [{:flash_attention, %{head_dim: 288, kv_seq: 32}}] =
+               DarkFlameMaster.to_graph(&gqa_chunked_prefill_causal/3, [ql, kl, vl], device: :cpu).stages
+
+      out_big_d =
+        Nx.Defn.jit_apply(&gqa_chunked_prefill_causal/3, [ql, kl, vl],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      assert_close(out_big_d, ref_eval(&gqa_chunked_prefill_causal/3, [ql, kl, vl]), 1.5e-3)
+
+      # Extreme negative finite scores (-FLT_MAX) must initialize m_val via has_valid, not zero output
+      q_neg = Nx.broadcast(Nx.tensor(1.0e19, type: :f32), {1, 2, 1, 32})
+      k_neg = Nx.broadcast(Nx.tensor(-6.01539897850436e18, type: :f32), {1, 2, 32, 32})
+      v_neg = Nx.broadcast(Nx.tensor(3.5, type: :f32), {1, 2, 32, 32})
+
+      assert [{:flash_attention, %{head_dim: 32, kv_seq: 32}}] =
+               DarkFlameMaster.to_graph(&gqa_decode_unmasked/3, [q_neg, k_neg, v_neg],
+                 device: :cpu
+               ).stages
+
+      out_neg =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_neg, k_neg, v_neg],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      assert_close(out_neg, Nx.broadcast(Nx.tensor(3.5, type: :f32), {1, 2, 1, 32}), 1.0e-3)
+    end
+  end
 end

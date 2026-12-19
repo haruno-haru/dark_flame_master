@@ -360,20 +360,78 @@ defmodule DarkFlameMaster.Hardware do
   end
 
   @doc """
+  Resolves an optional CPU worker thread override from `opts[:cpu_threads]`,
+  application config `:cpu_threads`, or `DFM_CPU_THREADS`.
+  """
+  @spec cpu_threads_override(keyword()) :: pos_integer() | nil
+  def cpu_threads_override(opts \\ []) when is_list(opts) do
+    raw = Toolchain.config_value(opts, :cpu_threads, "DFM_CPU_THREADS", nil)
+
+    case raw do
+      nil ->
+        nil
+
+      n when is_integer(n) and n >= 1 ->
+        n
+
+      s when is_binary(s) ->
+        trimmed = String.trim(s)
+
+        if trimmed == "" do
+          nil
+        else
+          case Integer.parse(trimmed) do
+            {n, ""} when n >= 1 ->
+              n
+
+            _ ->
+              raise ArgumentError,
+                    "invalid :cpu_threads: #{inspect(raw)}, expected a positive integer"
+          end
+        end
+
+      other ->
+        raise ArgumentError,
+              "invalid :cpu_threads: #{inspect(other)}, expected a positive integer"
+    end
+  end
+
+  @doc """
   Returns the cached CPU execution plan `%{threads: pos_integer(), cpu_ids_bin: binary() | nil}`
-  for the active `:cpu_scheduling` policy and online BEAM scheduler count.
+  for the active `:cpu_scheduling` policy, optional `:cpu_threads` / `DFM_CPU_THREADS`
+  override, and online BEAM scheduler count.
   """
   @spec cpu_execution_plan(keyword()) :: %{threads: pos_integer(), cpu_ids_bin: binary() | nil}
   def cpu_execution_plan(opts \\ []) when is_list(opts) do
     mode = cpu_scheduling_mode(opts)
     schedulers = max(1, System.schedulers_online())
+    threads_override = cpu_threads_override(opts)
 
-    Coordinator.fetch_or_store({__MODULE__, :cpu_execution_plan, mode, schedulers}, fn ->
-      case cpu_topology() do
-        {:ok, topo} -> {:store, compute_cpu_execution_plan(topo, schedulers, mode)}
-        :error -> {:skip, %{threads: schedulers, cpu_ids_bin: nil}}
+    Coordinator.fetch_or_store(
+      {__MODULE__, :cpu_execution_plan, mode, schedulers, threads_override},
+      fn ->
+        base =
+          case cpu_topology() do
+            {:ok, topo} -> {:store, compute_cpu_execution_plan(topo, schedulers, mode)}
+            :error -> {:skip, %{threads: schedulers, cpu_ids_bin: nil}}
+          end
+
+        case {base, threads_override} do
+          {{tag, plan}, nil} ->
+            {tag, plan}
+
+          {{tag, plan}, n} ->
+            cpu_ids_bin =
+              if is_binary(plan.cpu_ids_bin) and n <= div(byte_size(plan.cpu_ids_bin), 4) do
+                plan.cpu_ids_bin
+              else
+                nil
+              end
+
+            {tag, %{threads: n, cpu_ids_bin: cpu_ids_bin}}
+        end
       end
-    end)
+    )
   end
 
   @doc """

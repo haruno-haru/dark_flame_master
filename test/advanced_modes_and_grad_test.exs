@@ -357,8 +357,8 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
       ]
 
       {:ok, summary} = AOT.precompile(specs, output_dir: out_dir)
-      # 1 quantized CPU kernel + 1 shared CPU runtime library (needs_cpu_ctx? == true)
-      assert summary.compiled == 2
+      # 1 standalone quantized CPU kernel (uses C DfmCpuPool, needs_cpu_ctx? == false)
+      assert summary.compiled == 1
 
       empty_cache = fresh_temp_dir("dfm_aot_quant_cpu_empty")
       offline_opts = [mojo_path: :disabled, precompiled_dir: out_dir, cache_dir: empty_cache]
