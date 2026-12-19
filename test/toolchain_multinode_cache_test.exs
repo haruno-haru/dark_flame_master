@@ -39,13 +39,34 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
 
     @export("add_#{tag}")
     def add_#{tag}(
-        inputs: Pointer[UInt64, ImmutAnyOrigin],
-        outputs: Pointer[UInt64, ImmutAnyOrigin],
+        inputs: Pointer[UInt64, ImmAnyOrigin],
+        outputs: Pointer[UInt64, MutAnyOrigin],
     ) abi("C") -> c_int:
-        var a = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(inputs[unsafe_offset=0]))
-        var b = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(inputs[unsafe_offset=1]))
+        var a = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(inputs[unsafe_offset=0]))
+        var b = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(inputs[unsafe_offset=1]))
         var out = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(outputs[unsafe_offset=0]))
         out[unsafe_offset=0] = a[unsafe_offset=0] + b[unsafe_offset=0]
+        return 0
+    """
+  end
+
+  # Allocates via Mojo List[Float32] so it references KGEN_CompilerRT_AlignedAlloc/Free
+  # and exercises the Modular runtime-linked shared-lib + runtime-staging path.
+  defp sample_runtime_add_source(tag) do
+    """
+    from std.ffi import c_int
+
+    @export("add_#{tag}")
+    def add_#{tag}(
+        inputs: Pointer[UInt64, ImmAnyOrigin],
+        outputs: Pointer[UInt64, MutAnyOrigin],
+    ) abi("C") -> c_int:
+        var a = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(inputs[unsafe_offset=0]))
+        var b = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(inputs[unsafe_offset=1]))
+        var out = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(outputs[unsafe_offset=0]))
+        var tmp = List[Float32](length=4, fill=Float32(0.0))
+        tmp[0] = a[unsafe_offset=0] + b[unsafe_offset=0]
+        out[unsafe_offset=0] = tmp[0]
         return 0
     """
   end
@@ -146,11 +167,13 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
 
   test "published artifacts are mode 0555, embed relocatable install_name, and hash effective targets" do
     cache = fresh_dir("dfm_meta_cache")
-    src = sample_add_source("meta")
+    src = sample_runtime_add_source("meta")
 
     {:ok, build} = Toolchain.compile_shared_lib(src, device: :cpu, cache_dir: cache)
     assert File.regular?(build.path)
     assert Toolchain.valid_shared_lib_binary?(build.path)
+    assert build.standalone == false
+    refute Toolchain.standalone_shared_lib?(build.path)
     assert Toolchain.runtime_libs_present?(build.runtime_dir)
 
     # Published artifact is read-only + executable (0555)
@@ -338,7 +361,7 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
     # Case C: Corrupt runtime library in shared cache on cold MISS falls back cleanly to private cache
     corrupt_rt_cache = fresh_dir("dfm_corrupt_rt_miss")
     nonce_c = :crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower)
-    warm_src = sample_add_source("rt_warm_#{nonce_c}")
+    warm_src = sample_runtime_add_source("rt_warm_#{nonce_c}")
 
     {:ok, warm_build} =
       Toolchain.compile_shared_lib(warm_src, device: :cpu, cache_dir: corrupt_rt_cache)
@@ -348,7 +371,7 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
     File.write!(rt_lib, <<>>)
     File.chmod!(rt_lib, 0o555)
 
-    cold_src = sample_add_source("rt_miss_#{nonce_c}")
+    cold_src = sample_runtime_add_source("rt_miss_#{nonce_c}")
 
     {:ok, kc} =
       Kernel.compile(cold_src,
@@ -460,7 +483,7 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
 
   test "AOT manifest defaults to portable CPU baseline and rejects version, schema, ABI, target, native, and runtime mismatches" do
     out_dir = fresh_dir("dfm_aot_manifest_check")
-    src = sample_add_source("aot_v2")
+    src = sample_runtime_add_source("aot_v2")
     default_cpu = Toolchain.default_aot_target_cpu()
 
     {:ok, _summary} =
@@ -472,6 +495,7 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
     assert manifest.os_arch_abi == Toolchain.host_os_arch_abi()
     assert manifest.nif_abi == Toolchain.nif_abi()
     assert manifest.native_host_cpu == false
+    assert manifest.runtime_required == true
     assert is_binary(manifest.env_key)
     assert is_binary(manifest.runtime_sha8) and byte_size(manifest.runtime_sha8) == 8
     assert is_binary(manifest.runtime_sha256) and byte_size(manifest.runtime_sha256) == 64
@@ -697,7 +721,10 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
     cache = fresh_dir("dfm_partial_taint_src")
 
     {:ok, build} =
-      Toolchain.compile_shared_lib(sample_add_source("taint_src"), device: :cpu, cache_dir: cache)
+      Toolchain.compile_shared_lib(sample_runtime_add_source("taint_src"),
+        device: :cpu,
+        cache_dir: cache
+      )
 
     ext = Toolchain.shared_lib_ext()
 
@@ -742,20 +769,20 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
   test "optional Mojo 1.3+ split runtime libraries are validated and reject corrupt files or dangling symlinks" do
     ext = Toolchain.shared_lib_ext()
 
-    # 4-lib (Mojo 1.2) runtime layout is valid
-    rt_v12 = fresh_dir("dfm_rt_v12")
-    write_fake_runtime_set(rt_v12, "v12")
-    assert Toolchain.runtime_libs_present?(rt_v12)
+    # 4-lib core runtime layout is valid
+    rt_core = fresh_dir("dfm_rt_core")
+    write_fake_runtime_set(rt_core, "core")
+    assert Toolchain.runtime_libs_present?(rt_core)
 
-    # 7-lib (Mojo 1.3+) runtime layout with split LLVM and MDriver libs is valid
-    rt_v13 = fresh_dir("dfm_rt_v13")
-    write_fake_runtime_set(rt_v13, "v13")
+    # 7-lib split runtime layout with LLVM and MDriver libs is valid
+    rt_split = fresh_dir("dfm_rt_split")
+    write_fake_runtime_set(rt_split, "split")
 
     for base <- ["libLLVMSupport", "libMDriverCompilation", "libMDriver"] do
-      File.write!(Path.join(rt_v13, "#{base}#{ext}"), fake_shared_lib_bytes("v13-#{base}"))
+      File.write!(Path.join(rt_split, "#{base}#{ext}"), fake_shared_lib_bytes("split-#{base}"))
     end
 
-    assert Toolchain.runtime_libs_present?(rt_v13)
+    assert Toolchain.runtime_libs_present?(rt_split)
 
     # Corrupt optional 1.3+ library must fail validation and prepare_load
     corrupt_opt = fresh_dir("dfm_rt_v13_corrupt_opt")
@@ -824,13 +851,17 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
     {:module, NIF} = :code.load_binary(NIF, beam_path, beam_bin)
     euid1 = NIF.geteuid()
 
-    # Lock Mojo runtime, compile & load a live CPU kernel resource on image 1
+    # Lock Mojo runtime, compile & load a live runtime-linked CPU kernel resource on image 1
     {:ok, build} =
       Toolchain.compile_shared_lib(
-        #{inspect(sample_add_source("nif_upgrade"))},
+        #{inspect(sample_runtime_add_source("nif_upgrade"))},
         device: :cpu,
         cache_dir: #{inspect(tmp_dir)}
       )
+
+    false = build.standalone
+    # Runtime-linked binary MUST fail closed before runtime lock in C NIF
+    {:error, :runtime_not_locked} = NIF.load_kernel(build.path, "add_nif_upgrade", :raw)
 
     :ok = Toolchain.prepare_load(build.runtime_dir)
     {:ok, k1} = NIF.load_kernel(build.path, "add_nif_upgrade", :raw)
@@ -1092,9 +1123,9 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
     tmp_dir = fresh_dir("dfm_nort_freshness")
     seed_dir = fresh_dir("dfm_nort_seed")
 
-    # Stage real runtime libraries into tmp_dir via a real CPU build
+    # Stage real runtime libraries into tmp_dir via a real runtime-linked CPU build
     {:ok, seed_build} =
-      Toolchain.compile_shared_lib(sample_add_source("nort_seed"),
+      Toolchain.compile_shared_lib(sample_runtime_add_source("nort_seed"),
         device: :cpu,
         cache_dir: seed_dir
       )
@@ -1114,7 +1145,7 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
     File.write!(fake_mojo, """
     #!/bin/sh
     if [ "$1" = "--version" ]; then
-      echo "Mojo 1.2.0 (2016d0cd)"
+      echo "Mojo 1.3.0 (421b1046)"
       exit 0
     fi
     echo "--target-cpu=generic"

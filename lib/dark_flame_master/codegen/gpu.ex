@@ -14,14 +14,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     bit_imports = Ops.required_bit_imports(graph)
     complex_imports = Ops.required_complex_imports(graph)
     uses_bitcast? = Ops.uses_bitcast?(graph)
-    helper_defs = Ops.helper_definitions(graph)
-    v14? = DarkFlameMaster.Toolchain.mojo_v14?(opts)
+    helper_defs = Ops.helper_definitions(graph, device: :gpu)
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
 
     cg_ctx = %{
-      v14?: v14?,
       apple_fb?: apple_fb?,
       apple_m5_mma?: apple_m5_mma?,
       allow_tf32?: allow_tf32?
@@ -121,7 +119,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end
 
     uses_apple_8x8? = String.contains?(launches_blob, "enqueue_apple_matmul_8x8[")
-    uses_apple_mm? = String.contains?(launches_blob, "enqueue_apple_matmul[")
     uses_apple_conv2d? = String.contains?(launches_blob, "enqueue_apple_conv2d[")
     uses_conv_im2col_params? = String.contains?(launches_blob, "ConvIm2colParams(")
     uses_index_list? = String.contains?(launches_blob, "IndexList[")
@@ -133,7 +130,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     uses_accel_arch? =
       String.contains?(launches_blob, "_accelerator_arch()") or
-        String.contains?(kernels_code, "_accelerator_arch()")
+        String.contains?(kernels_code, "_accelerator_arch()") or
+        String.contains?(helper_defs, "_accelerator_arch()")
 
     uses_bitcast? =
       uses_bitcast? or Regex.match?(~r/(?<![A-Za-z0-9_])bitcast\[/, kernels_code)
@@ -184,7 +182,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
     apple_mm_syms =
       [
         if(uses_apple_8x8?, do: "enqueue_apple_matmul_8x8"),
-        if(uses_apple_mm?, do: "enqueue_apple_matmul"),
         if(uses_apple_conv2d?, do: "enqueue_apple_conv2d"),
         if(uses_conv_im2col_params?, do: "ConvIm2colParams")
       ]
@@ -1354,7 +1351,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.map_join("\n", fn {k, idx} ->
         """
                     var _f_#{idx} = ctx.compile_function[#{k}]()
-                    var _p_#{idx} = alloc(Layout[type_of(_f_#{idx})](count=1)).unsafe_leak()
+                    var _p_#{idx} = alloc(Layout[type_of(_f_#{idx})](length=1)).unsafe_leak()
                     _p_#{idx}.unsafe_write(_f_#{idx}^)
                     self._fn_#{idx} = UInt64(Int(_p_#{idx}))
         """
@@ -1606,7 +1603,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         try:
             var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
             var state = _DfmGpuState(ctx[])
-            var p = alloc(Layout[_DfmGpuState](count=1)).unsafe_leak()
+            var p = alloc(Layout[_DfmGpuState](length=1)).unsafe_leak()
             p.unsafe_write(state^)
             return UInt64(Int(p))
         except:
@@ -2096,7 +2093,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _o = Int(block_idx.x)
           var _tid = Int(thread_idx.x)
           var _base = _o * #{red_size}
-          var _smem = stack_allocation[#{tpb}, #{acc_sc}, address_space=AddressSpace.SHARED]()
+          var _smem = stack_allocation[#{tpb}, #{acc_sc}, address_space=AddressSpace.shared]()
           var _acc = #{first_val}
           var _r = _tid + #{tpb}
           while _r < #{red_size}:
@@ -2473,8 +2470,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _tid = Int(thread_idx.x)
           var _red_size = #{SymDim.to_mojo_int(red_size)}
           var _base = _o * _red_size
-          var _sval = stack_allocation[#{tpb}, #{val_sc}, address_space=AddressSpace.SHARED]()
-          var _sidx = stack_allocation[#{tpb}, Int64, address_space=AddressSpace.SHARED]()
+          var _sval = stack_allocation[#{tpb}, #{val_sc}, address_space=AddressSpace.shared]()
+          var _sidx = stack_allocation[#{tpb}, Int64, address_space=AddressSpace.shared]()
           var _best_val = #{val_zero}
           var _best_idx = Int64(-1)#{init_nan_decl}
       #{scan_body}
@@ -3243,7 +3240,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp sort_zero_val_expr(input_type) do
     if Types.fp8_type?(input_type) do
-      "Float32(0.0).cast[#{Types.mojo_dtype(input_type)}]()"
+      Types.format_literal(0.0, input_type)
     else
       "#{Types.mojo_scalar(input_type)}(0)"
     end
@@ -3422,8 +3419,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _t = Int(thread_idx.x)
           var _t1 = _t + #{half_p}
           var _base = #{base_expr}
-          var _sval = stack_allocation[#{p}, #{in_sc}, address_space=AddressSpace.SHARED]()
-          var _sidx = stack_allocation[#{p}, Int32, address_space=AddressSpace.SHARED]()
+          var _sval = stack_allocation[#{p}, #{in_sc}, address_space=AddressSpace.shared]()
+          var _sidx = stack_allocation[#{p}, Int32, address_space=AddressSpace.shared]()
           if _t < #{axis_len}:
               _sval[unsafe_offset=_t] = b_in[unsafe_offset=_base + _t * #{stride_s}]
               _sidx[unsafe_offset=_t] = Int32(_t)
@@ -3530,8 +3527,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _col0 = _chunk * #{block_n} + _t
           var _col1 = _col0 + #{half_b}
           var _base = #{base_expr}
-          var _sval = stack_allocation[#{block_n}, #{in_sc}, address_space=AddressSpace.SHARED]()
-          var _sidx = stack_allocation[#{block_n}, Int32, address_space=AddressSpace.SHARED]()
+          var _sval = stack_allocation[#{block_n}, #{in_sc}, address_space=AddressSpace.shared]()
+          var _sidx = stack_allocation[#{block_n}, Int32, address_space=AddressSpace.shared]()
           if _col0 < #{axis_len}:
               _sval[unsafe_offset=_t] = b_in[unsafe_offset=_base + _col0 * #{stride_s}]
               _sidx[unsafe_offset=_t] = Int32(_col0)
@@ -3654,8 +3651,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _t = Int(thread_idx.x)
           var _t1 = _t + #{half_b}
           var _gbase = _s * #{p} + _chunk * #{block_n}
-          var _sval = stack_allocation[#{block_n}, #{in_sc}, address_space=AddressSpace.SHARED]()
-          var _sidx = stack_allocation[#{block_n}, Int32, address_space=AddressSpace.SHARED]()
+          var _sval = stack_allocation[#{block_n}, #{in_sc}, address_space=AddressSpace.shared]()
+          var _sidx = stack_allocation[#{block_n}, Int32, address_space=AddressSpace.shared]()
           _sval[unsafe_offset=_t] = b_vals[unsafe_offset=_gbase + _t]
           _sidx[unsafe_offset=_t] = b_idxs[unsafe_offset=_gbase + _t]
           _sval[unsafe_offset=_t1] = b_vals[unsafe_offset=_gbase + _t1]
@@ -4098,7 +4095,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          st,
          info,
          scratch,
-         %{v14?: v14?, apple_fb?: apple_fb?, allow_tf32?: allow_tf32?}
+         %{apple_fb?: apple_fb?, allow_tf32?: allow_tf32?}
        ) do
     dt = Types.mojo_dtype(st.type)
     sc = Types.mojo_scalar(st.type)
@@ -4129,7 +4126,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 sp,
                 ci,
                 false,
-                v14?,
                 apple_fb?,
                 "            "
               )
@@ -4159,20 +4155,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
           """
           |> String.trim_trailing()
         else
-          mm_call =
-            if v14?,
-              do: "matmul(_tcy_#{st.id}, _tck_#{st.id}, _tcx_#{st.id}, ctx[])",
-              else: "matmul[target=\"gpu\"](_tcy_#{st.id}, _tck_#{st.id}, _tcx_#{st.id}, ctx[])"
+          mm_call = "matmul(_tcy_#{st.id}, _tck_#{st.id}, _tcx_#{st.id}, ctx[])"
 
           hw_loop =
             """
-                    var _tck_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.kernel}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, ci])})
+                    var _tck_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.kernel}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, ci])})
                     var _cxb_#{st.id} = Int(d_#{st.input}.unsafe_ptr())
                     var _cyb_#{st.id} = Int(d_#{st.out_node}.unsafe_ptr())
                     if ctx[].api() == "hip":
                         ctx[].synchronize()
                     for _cn_#{st.id} in range(#{n}):
-                        var _tcx_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=_cxb_#{st.id} + _cn_#{st.id} * #{x_stride_bytes}), #{SymDim.to_mojo_row_major([ci, sp])})
+                        var _tcx_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=_cxb_#{st.id} + _cn_#{st.id} * #{x_stride_bytes}), #{SymDim.to_mojo_row_major([ci, sp])})
                         var _cy_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_cyb_#{st.id} + _cn_#{st.id} * #{y_stride_bytes}), #{y_cnt}, owning=False)
                         var _tcy_#{st.id} = TileTensor(_cy_#{st.id}, #{SymDim.to_mojo_row_major([co, sp])})
                         #{mm_call}
@@ -4251,7 +4244,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 co,
                 ci,
                 true,
-                v14?,
                 apple_fb?,
                 "        "
               )
@@ -4276,15 +4268,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           true ->
             mm_call =
-              if v14?,
-                do:
-                  "matmul[transpose_b=True](_tcy_#{st.id}, _tcx_#{st.id}, _tck_#{st.id}, ctx[])",
-                else:
-                  "matmul[transpose_b=True, target=\"gpu\"](_tcy_#{st.id}, _tcx_#{st.id}, _tck_#{st.id}, ctx[])"
+              "matmul[transpose_b=True](_tcy_#{st.id}, _tcx_#{st.id}, _tck_#{st.id}, ctx[])"
 
             hw_mm_lines = [
-              "        var _tcx_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{x_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([nsp, ci])})",
-              "        var _tck_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.kernel}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, ci])})",
+              "        var _tcx_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{x_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([nsp, ci])})",
+              "        var _tck_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.kernel}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, ci])})",
               "        var _tcy_#{st.id} = TileTensor(#{y_buf}, #{SymDim.to_mojo_row_major([nsp, co])})",
               "        if ctx[].api() == \"hip\":",
               "            ctx[].synchronize()",
@@ -4318,7 +4306,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_gpu_conv_depthwise_2d(st, info) do
     kname = "_gpu_stage_#{st.id}_dw"
     sc = Types.mojo_scalar(st.type)
-    dt = Types.mojo_dtype(st.type)
     r = info.r
     s = info.s
     rs = r * s
@@ -4369,8 +4356,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     body =
       """
-          var _smem = stack_allocation[#{smem_elems}, Float32, address_space=AddressSpace.SHARED]()
-          var _kw = stack_allocation[#{rs}, Float32, address_space=AddressSpace.SHARED]()
+          var _smem = stack_allocation[#{smem_elems}, Float32, address_space=AddressSpace.shared]()
+          var _kw = stack_allocation[#{rs}, Float32, address_space=AddressSpace.shared]()
       #{nc_by_lines}
           var _bx = Int(block_idx.x)
           var _c = _nc % #{c_e}
@@ -4378,7 +4365,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _ty = Int(thread_idx.y)
           var _tid = _ty * 32 + _tx
           if _tid < #{rs}:
-              _kw[unsafe_offset=_tid] = b_ker[unsafe_offset=_c * #{rs} + _tid].cast[DType.float32]()
+              _kw[unsafe_offset=_tid] = #{Types.cast_expr("b_ker[unsafe_offset=_c * #{rs} + _tid]", st.type, {:f, 32})}
           var _h_lim = #{h_in_e}
           var _w_lim = #{w_in_e}
           var _oh_lim = #{oh_e}
@@ -4394,7 +4381,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _ix = _w0 + _sx
               var _v = Float32(0.0)
               if _iy >= 0 and _iy < _h_lim and _ix >= 0 and _ix < _w_lim:
-                  _v = b_in[unsafe_offset=_in_plane + _iy * _w_lim + _ix].cast[DType.float32]()
+                  _v = #{Types.cast_expr("b_in[unsafe_offset=_in_plane + _iy * _w_lim + _ix]", st.type, {:f, 32})}
               _smem[unsafe_offset=_idx] = _v
               _idx += 256
           barrier()
@@ -4405,7 +4392,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               for _kr in range(#{r}):
                   for _ks in range(#{s}):
                       _acc += _smem[unsafe_offset=(_ty * #{sh} + _kr * #{dh}) * #{tile_in_w} + (_tx * #{sw} + _ks * #{dw})] * _kw[unsafe_offset=_kr * #{s} + _ks]
-              b_out[unsafe_offset=_nc * _oh_lim * _ow_lim + _oy * _ow_lim + _ox] = _acc.cast[#{dt}]()
+              b_out[unsafe_offset=_nc * _oh_lim * _ow_lim + _oy * _ow_lim + _ox] = #{Types.cast_expr("_acc", {:f, 32}, st.type)}
       """
       |> String.trim_trailing()
 
@@ -4436,7 +4423,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kernel, launch}
   end
 
-  defp emit_gpu_conv_implicit_gemm(st, info, scratch, %{v14?: v14?}) do
+  defp emit_gpu_conv_implicit_gemm(st, info, scratch, _cg_ctx) do
     dt = Types.mojo_dtype(st.type)
     sc = Types.mojo_scalar(st.type)
     bw = Types.byte_width(st.type)
@@ -4552,18 +4539,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
       co_e = SymDim.to_mojo_int(co)
       kd_e = SymDim.to_mojo_int(k_dim)
 
-      hw_mm =
-        if v14?,
-          do: "matmul[transpose_b=True](_tc_#{mm_id}, _ta_#{mm_id}, _tb_#{mm_id}, ctx[])",
-          else:
-            "matmul[transpose_b=True, target=\"gpu\"](_tc_#{mm_id}, _ta_#{mm_id}, _tb_#{mm_id}, ctx[])"
+      hw_mm = "matmul[transpose_b=True](_tc_#{mm_id}, _ta_#{mm_id}, _tb_#{mm_id}, ctx[])"
 
       hw_block =
         """
         #{ind}if ctx[].api() == "hip":
         #{ind}    ctx[].synchronize()
-        #{ind}var _ta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{col_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, k_dim])})
-        #{ind}var _tb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{ohwi_k_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, k_dim])})
+        #{ind}var _ta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{col_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, k_dim])})
+        #{ind}var _tb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{ohwi_k_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, k_dim])})
         #{ind}var _tc_#{mm_id} = TileTensor(#{out_buf}, #{SymDim.to_mojo_row_major([m_dim, co])})
         #{ind}#{hw_mm}
         """
@@ -4650,8 +4633,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
               comptime if #{arch_is_apple_expr()}:
       #{if ohwi_k_prep != "", do: ohwi_k_prep <> "\n", else: ""}            var _cp_#{st.id} = ConvIm2colParams(Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{ci}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.sh}), Int32(#{info.sw}))
-                  var _ctx_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{x_nhwc_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, info.h_in, info.w_in, ci])})
-                  var _ctk_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{ohwi_k_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, k_dim])})
+                  var _ctx_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{x_nhwc_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, info.h_in, info.w_in, ci])})
+                  var _ctk_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{ohwi_k_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, k_dim])})
                   var _cty_#{st.id} = TileTensor(#{y_nhwc_buf}, #{SymDim.to_mojo_row_major([n_out_hw, co])})
                   enqueue_apple_conv2d[in_type=#{dt}, c_type=#{dt}](_cty_#{st.id}, _ctx_#{st.id}, _ctk_#{st.id}, _cp_#{st.id}, ctx[])
               else:
@@ -5349,7 +5332,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _tid = Int(thread_idx.x)
           var _in_base = #{idx.in_base_expr}
           var _out_base = #{idx.out_base_expr}
-          var _smem = stack_allocation[#{n}, #{out_sc}, address_space=AddressSpace.SHARED]()
+          var _smem = stack_allocation[#{n}, #{out_sc}, address_space=AddressSpace.shared]()
           var _j = _tid
           while _j < #{n}:
               var _rev = 0
@@ -6301,10 +6284,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _u_base = _b * _m * _u_out_cols
           var _s_base = _b * _cols
           var _vt_base = _b * _vt_out_rows * _n
-          var _sa = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.SHARED]()
-          var _sb = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.SHARED]()
-          var _sg = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.SHARED]()
-          var _si = stack_allocation[#{tpb}, Int64, address_space=AddressSpace.SHARED]()
+          var _sa = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
+          var _sb = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
+          var _sg = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
+          var _si = stack_allocation[#{tpb}, Int64, address_space=AddressSpace.shared]()
           var _idx = _tid
           var _uw_total = _rows * _uc
           while _idx < _uw_total:
@@ -6601,7 +6584,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     ):
         comptime TILE = 32
         comptime BLOCK_ROWS = 8
-        var smem = stack_allocation[TILE * (TILE + 1), Scalar[dtype], address_space=AddressSpace.SHARED]()
+        var smem = stack_allocation[TILE * (TILE + 1), Scalar[dtype], address_space=AddressSpace.shared]()
         var bx = Int(block_idx.x) * TILE
         var b: Int
         var by: Int
@@ -7822,16 +7805,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
     do: emit_vec_load(ptr, offset_expr, {:f, 32}, 4)
 
   defp f32_load_vec4(ptr, offset_expr, type),
-    do: "#{emit_vec_load(ptr, offset_expr, type, 4)}.cast[DType.float32]()"
+    do: Types.cast_expr(emit_vec_load(ptr, offset_expr, type, 4), type, {:f, 32})
 
   defp f32_load_scalar(ptr, offset_expr, {:f, 32}),
     do: "#{ptr}[unsafe_offset=#{offset_expr}]"
 
-  defp f32_load_scalar(ptr, offset_expr, _type),
-    do: "#{ptr}[unsafe_offset=#{offset_expr}].cast[DType.float32]()"
+  defp f32_load_scalar(ptr, offset_expr, type),
+    do: Types.cast_expr("#{ptr}[unsafe_offset=#{offset_expr}]", type, {:f, 32})
 
   defp f32_to_out(expr, {:f, 32}), do: expr
-  defp f32_to_out(expr, type), do: "(#{expr}).cast[#{Types.mojo_dtype(type)}]()"
+  defp f32_to_out(expr, type), do: Types.cast_expr(expr, {:f, 32}, type)
 
   defp emit_gpu_rms_norm(st) do
     kname = "_gpu_stage_#{st.id}"
@@ -7888,7 +7871,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _tid = Int(thread_idx.x)
               var _base = _row * #{cols}
               var _col = _tid * 4
-              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
               var _v = SIMD[DType.float32, 4](0.0)
               var _sq = Float32(0.0)
               if _col < #{cols}:
@@ -7935,7 +7918,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _base = _row * #{cols}
               var _c0 = _tid * 4
               var _c1 = _c0 + #{tpb * 4}
-              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
               var _v0 = SIMD[DType.float32, 4](0.0)
               var _v1 = SIMD[DType.float32, 4](0.0)
               var _sq = Float32(0.0)
@@ -7986,7 +7969,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _row = Int(block_idx.x)
               var _tid = Int(thread_idx.x)
               var _base = _row * #{cols}
-              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
               var _sq = Float32(0.0)
               var _c = _tid * 4
               while _c < #{cols}:
@@ -8035,7 +8018,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _row = Int(block_idx.x)
               var _tid = Int(thread_idx.x)
               var _base = _row * #{cols_e}
-              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
               var _sq = Float32(0.0)
               var _c = _tid
               while _c < #{cols_e}:
@@ -8182,7 +8165,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _wid = _tid // WARP_SIZE
               var _base = _row * #{cols}
               var _col = _tid * 4
-              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.SHARED]()
+              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.shared]()
               var _v = SIMD[DType.float32, 4](0.0)
               var _sum = Float32(0.0)
               if _col < #{cols}:
@@ -8231,7 +8214,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _base = _row * #{cols}
               var _c0 = _tid * 4
               var _c1 = _c0 + #{tpb * 4}
-              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.SHARED]()
+              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.shared]()
               var _v0 = SIMD[DType.float32, 4](0.0)
               var _v1 = SIMD[DType.float32, 4](0.0)
               var _sum = Float32(0.0)
@@ -8293,7 +8276,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _c1 = _c0 + #{stride}
               var _c2 = _c0 + #{stride * 2}
               var _c3 = _c0 + #{stride * 3}
-              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.SHARED]()
+              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.shared]()
               var _v0 = SIMD[DType.float32, 4](0.0)
               var _v1 = SIMD[DType.float32, 4](0.0)
               var _v2 = SIMD[DType.float32, 4](0.0)
@@ -8368,7 +8351,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _lane = _tid % WARP_SIZE
               var _wid = _tid // WARP_SIZE
               var _base = _row * #{cols}
-              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.SHARED]()
+              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.shared]()
               var _sum = Float32(0.0)
               var _c = _tid * 4
               while _c < #{cols}:
@@ -8421,7 +8404,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _lane = _tid % WARP_SIZE
               var _wid = _tid // WARP_SIZE
               var _base = _row * #{cols_e}
-              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.SHARED]()
+              var _smem = stack_allocation[_NWARPS * 2, Float32, address_space=AddressSpace.shared]()
               var _sum = Float32(0.0)
               var _c = _tid
               while _c < #{cols_e}:
@@ -8571,11 +8554,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _base = _row * #{cols_e}
           var _neginf = Float32(-1.0) / Float32(0.0)
           var _posinf = Float32(1.0) / Float32(0.0)
-          var _sm = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
-          var _ss = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
-          var _sst = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
-          var _sdot = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
-          var _shas = stack_allocation[#{tpb}, Int32, address_space=AddressSpace.SHARED]()
+          var _sm = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+          var _ss = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+          var _sst = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+          var _sdot = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+          var _shas = stack_allocation[#{tpb}, Int32, address_space=AddressSpace.shared]()
           var _m = Float32(-3.4028234e38)
           var _s = Float32(0.0)
           var _st = Float32(0.0)
@@ -8741,9 +8724,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _base = _row * #{cols_e}
           var _neginf = Float32(-1.0) / Float32(0.0)
           var _posinf = Float32(1.0) / Float32(0.0)
-          var _sm = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
-          var _ss = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
-          var _shas = stack_allocation[#{tpb}, Int32, address_space=AddressSpace.SHARED]()
+          var _sm = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+          var _ss = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+          var _shas = stack_allocation[#{tpb}, Int32, address_space=AddressSpace.shared]()
           var _m = Float32(-3.4028234e38)
           var _s = Float32(0.0)
           var _has = Int32(0)
@@ -9806,7 +9789,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         body =
           """
           #{header_lines}
-              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
               var _v = SIMD[DType.float32, 4](-3.4028234e38)
               var _lmax = Float32(-3.4028234e38)
               if _col < #{cols}:
@@ -9875,8 +9858,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         body =
           """
           #{header_lines}
-              var _smem_max = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
-              var _smem_sum = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+              var _smem_max = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+              var _smem_sum = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
               var _lmax = Float32(-3.4028234e38)
               var _lsum = Float32(0.0)
               var _c = _tid * 4
@@ -9949,8 +9932,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         body =
           """
           #{header_lines}
-              var _smem_max = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
-              var _smem_sum = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+              var _smem_max = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+              var _smem_sum = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
               var _lmax = Float32(-3.4028234e38)
               var _lsum = Float32(0.0)
               var _c = _tid
@@ -10268,9 +10251,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 m_i = m_new
                 k_pos += NWARPS
 
-        var sm_m = stack_allocation[NWARPS, Float32, address_space=AddressSpace.SHARED]()
-        var sm_l = stack_allocation[NWARPS, Float32, address_space=AddressSpace.SHARED]()
-        var sm_o = stack_allocation[NWARPS * D, Float32, address_space=AddressSpace.SHARED]()
+        var sm_m = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+        var sm_l = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+        var sm_o = stack_allocation[NWARPS * D, Float32, address_space=AddressSpace.shared]()
         if lane == 0:
             sm_m[unsafe_offset=wid] = m_i
             sm_l[unsafe_offset=wid] = l_i
@@ -10537,9 +10520,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     launch =
       """
-              var _faq_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.q}.unsafe_ptr())), #{qo_layout})
-              var _fak_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.k}.unsafe_ptr())), #{kv_layout})
-              var _fav_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.v}.unsafe_ptr())), #{kv_layout})
+              var _faq_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.q}.unsafe_ptr())), #{qo_layout})
+              var _fak_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.k}.unsafe_ptr())), #{kv_layout})
+              var _fav_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.v}.unsafe_ptr())), #{kv_layout})
               var _fao_#{st.id} = TileTensor(d_#{st.out_node}, #{qo_layout})
               #{fa_call}
       """
@@ -10605,9 +10588,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
               ctx[].enqueue_function[_dfm_gpu_bhsd_to_bshd[#{dt}, #{vec_w}]](d_#{st.q}, _dfaq_#{st.id}, Int32(#{b_e}), Int32(#{hq_e}), Int32(#{sq_e}), Int32(#{d_e}), grid_dim=#{qo_grid}, block_dim=#{@block_1d})
       #{k_launch}
               ctx[].enqueue_function[_dfm_gpu_bhsd_to_bshd[#{dt}, #{vec_w}]](d_#{st.v}, _dfav_#{st.id}, Int32(#{b_e}), Int32(#{hkv_e}), Int32(#{skv_e}), Int32(#{d_e}), grid_dim=#{kv_grid_vec}, block_dim=#{@block_1d})
-              var _faq_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(_dfaq_#{st.id}.unsafe_ptr())), #{qo_layout})
-              var _fak_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(_dfak_#{st.id}.unsafe_ptr())), #{kv_layout})
-              var _fav_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(_dfav_#{st.id}.unsafe_ptr())), #{kv_layout})
+              var _faq_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_dfaq_#{st.id}.unsafe_ptr())), #{qo_layout})
+              var _fak_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_dfak_#{st.id}.unsafe_ptr())), #{kv_layout})
+              var _fav_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_dfav_#{st.id}.unsafe_ptr())), #{kv_layout})
               var _fao_#{st.id} = TileTensor(_dfao_#{st.id}, #{qo_layout})
               #{fa_call}
               ctx[].enqueue_function[_dfm_gpu_bshd_to_bhsd[#{dt}, #{vec_w}]](_dfao_#{st.id}, d_#{st.out_node}, Int32(#{b_e}), Int32(#{hq_e}), Int32(#{sq_e}), Int32(#{d_e}), grid_dim=#{qo_grid}, block_dim=#{@block_1d})
@@ -10836,7 +10819,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           b =
             """
             #{hdr}
-                var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+                var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
                 var _v = SIMD[DType.float32, 4](-3.4028234e38)
                 var _lmax = Float32(-3.4028234e38)
                 if _col < #{s_kv}:
@@ -10890,8 +10873,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           b =
             """
             #{hdr}
-                var _smem_max = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
-                var _smem_sum = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+                var _smem_max = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+                var _smem_sum = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
                 var _lmax = Float32(-3.4028234e38)
                 var _lsum = Float32(0.0)
                 var _c = _tid * 4
@@ -10948,8 +10931,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           b =
             """
             #{hdr}
-                var _smem_max = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
-                var _smem_sum = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.SHARED]()
+                var _smem_max = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+                var _smem_sum = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
                 var _lmax = Float32(-3.4028234e38)
                 var _lsum = Float32(0.0)
                 var _c = _tid
@@ -11352,11 +11335,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * 4
         var lim = Int(n)
         if idx + 4 <= lim:
-            dst.unsafe_store[width=4](idx, src.unsafe_load[width=4](idx).cast[DType.float32]().cast[DType.float16]())
+            dst.unsafe_store[width=4](idx, _dfm_fp8_to_f32(src.unsafe_load[width=4](idx)).cast[DType.float16]())
         else:
             var i = idx
             while i < lim:
-                dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]().cast[DType.float16]()
+                dst[unsafe_offset=i] = _dfm_fp8_to_f32(src[unsafe_offset=i]).cast[DType.float16]()
                 i += 1
     """
     |> String.trim_trailing()
@@ -11372,11 +11355,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * 4
         var lim = Int(n)
         if idx + 4 <= lim:
-            dst.unsafe_store[width=4](idx, src.unsafe_load[width=4](idx).cast[DType.float32]())
+            dst.unsafe_store[width=4](idx, _dfm_fp8_to_f32(src.unsafe_load[width=4](idx)))
         else:
             var i = idx
             while i < lim:
-                dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]()
+                dst[unsafe_offset=i] = _dfm_fp8_to_f32(src[unsafe_offset=i])
                 i += 1
     """
     |> String.trim_trailing()
@@ -11392,11 +11375,23 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * 4
         var lim = Int(n)
         if idx + 4 <= lim:
-            dst.unsafe_store[width=4](idx, src.unsafe_load[width=4](idx).cast[DType.float32]().cast[out_dt]())
+            var vf = src.unsafe_load[width=4](idx).cast[DType.float32]()
+            comptime if out_dt == DType.float8_e4m3fn:
+                dst.unsafe_store[width=4](idx, bitcast[out_dt, 4](_dfm_f32_to_e4m3(vf)))
+            elif out_dt == DType.float8_e5m2:
+                dst.unsafe_store[width=4](idx, bitcast[out_dt, 4](_dfm_f32_to_e5m2(vf)))
+            else:
+                dst.unsafe_store[width=4](idx, vf.cast[out_dt]())
         else:
             var i = idx
             while i < lim:
-                dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]().cast[out_dt]()
+                var sf = src[unsafe_offset=i].cast[DType.float32]()
+                comptime if out_dt == DType.float8_e4m3fn:
+                    dst[unsafe_offset=i] = bitcast[out_dt, 1](_dfm_f32_to_e4m3(sf))
+                elif out_dt == DType.float8_e5m2:
+                    dst[unsafe_offset=i] = bitcast[out_dt, 1](_dfm_f32_to_e5m2(sf))
+                else:
+                    dst[unsafe_offset=i] = sf.cast[out_dt]()
                 i += 1
     """
     |> String.trim_trailing()
@@ -11432,11 +11427,23 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * 4
         var lim = Int(n)
         if idx + 4 <= lim:
-            dst.unsafe_store[width=4](idx, src.unsafe_load[width=4](idx).cast[DType.float32]().cast[out_dt]())
+            var vf = src.unsafe_load[width=4](idx).cast[DType.float32]()
+            comptime if out_dt == DType.float8_e4m3fn:
+                dst.unsafe_store[width=4](idx, bitcast[out_dt, 4](_dfm_f32_to_e4m3(vf)))
+            elif out_dt == DType.float8_e5m2:
+                dst.unsafe_store[width=4](idx, bitcast[out_dt, 4](_dfm_f32_to_e5m2(vf)))
+            else:
+                dst.unsafe_store[width=4](idx, vf.cast[out_dt]())
         else:
             var i = idx
             while i < lim:
-                dst[unsafe_offset=i] = src[unsafe_offset=i].cast[DType.float32]().cast[out_dt]()
+                var sf = src[unsafe_offset=i].cast[DType.float32]()
+                comptime if out_dt == DType.float8_e4m3fn:
+                    dst[unsafe_offset=i] = bitcast[out_dt, 1](_dfm_f32_to_e4m3(sf))
+                elif out_dt == DType.float8_e5m2:
+                    dst[unsafe_offset=i] = bitcast[out_dt, 1](_dfm_f32_to_e5m2(sf))
+                else:
+                    dst[unsafe_offset=i] = sf.cast[out_dt]()
                 i += 1
     """
     |> String.trim_trailing()
@@ -11513,8 +11520,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     call_8x8 = fn ind ->
       """
-      #{ind}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-      #{ind}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+      #{ind}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+      #{ind}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
       #{ind}var _tc_#{id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
       #{ind}enqueue_apple_matmul_8x8[transpose_b=#{tb_str}](_tc_#{id}, _ta_#{id}, _tb_#{id}, #{m_e}, #{n_e}, #{k_e}, ctx[])
       """
@@ -11553,7 +11560,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
          n,
          k,
          transpose_b?,
-         v14?,
          apple_fb?,
          indent
        ) do
@@ -11594,28 +11600,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
         )
 
       amd_call =
-        if v14? do
-          if transpose_b?,
-            do: "matmul[transpose_b=True](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])",
-            else: "matmul(_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
-        else
-          if transpose_b?,
-            do:
-              "matmul[transpose_b=True, target=\"gpu\"](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])",
-            else: "matmul[target=\"gpu\"](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
-        end
+        if transpose_b?,
+          do: "matmul[transpose_b=True](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])",
+          else: "matmul(_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
 
       """
       #{indent}comptime if #{arch_is_apple_expr()}:
       #{apple_8x8_body}
       #{indent}elif #{arch_is_nvidia_expr()}:
-      #{indent}    var _ta_#{id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-      #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+      #{indent}    var _ta_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+      #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
       #{indent}    var _tc_#{id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
       #{indent}    vendor_blas.matmul[use_tf32=False](ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=#{tb_str})
       #{indent}elif #{arch_is_amd_expr()}:
-      #{indent}    var _ta_#{id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-      #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+      #{indent}    var _ta_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+      #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
       #{indent}    var _tc_#{id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
       #{indent}    ctx[].synchronize()
       #{indent}    #{amd_call}
@@ -11626,12 +11625,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp emit_linalg_gemm_2d(st, %{v14?: v14?, apple_fb?: apple_fb?, allow_tf32?: allow_tf32?}) do
+  defp emit_linalg_gemm_2d(st, %{apple_fb?: apple_fb?, allow_tf32?: allow_tf32?}) do
     {m, k} = st.lhs_shape
     transpose_b? = simple_transpose_b?(st)
     n = if transpose_b?, do: elem(st.rhs_shape, 0), else: elem(st.rhs_shape, 1)
     b_dims = if transpose_b?, do: [n, k], else: [k, n]
-    tb_param = if transpose_b?, do: "transpose_b=True", else: nil
     dt = Types.mojo_dtype(st.type)
     sc = Types.mojo_scalar(st.type)
 
@@ -11647,7 +11645,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
             n,
             k,
             transpose_b?,
-            v14?,
             apple_fb?,
             "        "
           )
@@ -11671,38 +11668,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         true ->
           mm_call =
-            cond do
-              v14? and transpose_b? ->
-                "matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-
-              v14? ->
-                "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-
-              transpose_b? ->
-                "matmul[#{tb_param}, target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-
-              true ->
-                "matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-            end
-
-          large_apple_f32? =
-            st.type == {:f, 32} and not v14? and
-              SymDim.static_int?(m) and SymDim.static_int?(n) and m >= 2048 and n >= 2048
+            if transpose_b?,
+              do: "matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])",
+              else: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
 
           tb_bool = if transpose_b?, do: "True", else: "False"
-
-          dispatch_call =
-            if large_apple_f32? do
-              """
-                      comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
-                          enqueue_apple_matmul[in_type=DType.float32, c_type=DType.float32, transpose_b=#{tb_bool}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[], force_split_k=Optional[Bool](False))
-                      else:
-                          #{mm_call}
-              """
-              |> String.trim_trailing()
-            else
-              "        #{mm_call}"
-            end
+          dispatch_call = "        #{mm_call}"
 
           m_e = SymDim.to_mojo_int(m)
           n_e = SymDim.to_mojo_int(n)
@@ -11710,8 +11681,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           hw_launch =
             """
-                    var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                    var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                    var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                    var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
                     var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
                     if ctx[].api() == "hip":
                         ctx[].synchronize()
@@ -11829,8 +11800,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     Enum.join(
       b_prep ++
         [
-          "#{indent}var _tfa_#{st.id} = TileTensor(Pointer[Scalar[DType.float8_e4m3fn], ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})",
-          "#{indent}var _tfb_#{st.id} = TileTensor(Pointer[Scalar[DType.float8_e4m3fn], ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, k])})",
+          "#{indent}var _tfa_#{st.id} = TileTensor(Pointer[Scalar[DType.float8_e4m3fn], ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})",
+          "#{indent}var _tfb_#{st.id} = TileTensor(Pointer[Scalar[DType.float8_e4m3fn], ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, k])})",
           "#{indent}var _tfc_#{st.id} = TileTensor(#{out_buf}, #{SymDim.to_mojo_row_major([m, n])})",
           "#{indent}vendor_matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
         ],
@@ -11838,7 +11809,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     )
   end
 
-  defp emit_gpu_fp8_gemm_2d(st, scratch, %{v14?: v14?, apple_fb?: apple_fb?}) do
+  defp emit_gpu_fp8_gemm_2d(st, scratch, %{apple_fb?: apple_fb?}) do
     {m, k} = st.lhs_shape
     transpose_b? = simple_transpose_b?(st)
     n = if transpose_b?, do: elem(st.rhs_shape, 0), else: elem(st.rhs_shape, 1)
@@ -11859,7 +11830,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
     b_e = SymDim.to_mojo_int(b_sz)
     n_e = SymDim.to_mojo_int(n)
     k_e = SymDim.to_mojo_int(k)
-    tb_param = if transpose_b?, do: "transpose_b=True, ", else: ""
     sm89_align = if st.lhs_type == {:f8_e4m3fn, 8}, do: sm89_fp8_alignment(n, k), else: :unaligned
 
     launch =
@@ -11893,24 +11863,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
             |> String.trim_trailing()
           else
             mm_call =
-              cond do
-                v14? and transpose_b? ->
-                  "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
-
-                v14? ->
-                  "matmul(_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
-
-                true ->
-                  "matmul[#{tb_param}target=\"gpu\"](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
-              end
+              if transpose_b?,
+                do:
+                  "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])",
+                else: "matmul(_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
 
             """
                     var _fa_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{a_off}).unsafe_bitcast[Float32](), #{a_cnt}, owning=False)
                     var _fb_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{b_off}).unsafe_bitcast[Float32](), #{b_cnt}, owning=False)
                     ctx[].enqueue_function[_dfm_gpu_fp8_to_f32[#{in_dt}]](d_#{st.lhs}, _fa_#{st.id}, Int64(#{a_e}), grid_dim=#{a_grid}, block_dim=#{@block_1d})
                     ctx[].enqueue_function[_dfm_gpu_fp8_to_f32[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})
-                    var _tfa_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                    var _tfb_#{st.id} = TileTensor(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                    var _tfa_#{st.id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                    var _tfb_#{st.id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
                     var _tfc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
                     if ctx[].api() == "hip":
                         ctx[].synchronize()
@@ -12028,7 +11992,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             Enum.join(c_decl ++ core ++ c_post, "\n")
 
           sm90_bf16_nt? ->
-            # On sm_90, Mojo 1.2's e4m3fn transpose_b=True WGMMA tile writer rejects Float16
+            # On sm_90, MAX's e4m3fn transpose_b=True WGMMA tile writer rejects Float16
             # output (tile_io dtype constraint), while BFloat16 output compiles cleanly.
             # On sm_89, MAX matmul has no native FP8 dispatch; use cuBLASLt vendor_matmul directly.
             c_off = SymDim.to_mojo_int(Map.fetch!(offs, :c))
@@ -12047,11 +12011,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 else: "_dfm_gpu_bf16_to_out[#{out_dt}]"
 
             mm_call =
-              if v14?,
-                do:
-                  "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])",
-                else:
-                  "matmul[transpose_b=True, target=\"gpu\"](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
+              "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
 
             native_cond = fp8_native_arch_cond(st.lhs_type, false)
 
@@ -12065,8 +12025,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
                           comptime if #{arch_is_gfx10_expr()}:
                               ctx[].enqueue_function[_dfm_apple_gemm_fb[DType.float16, True]](_fa_#{st.id}, _fb_#{st.id}, _fc_#{st.id}, Int64(#{SymDim.to_mojo_int(m)}), Int64(#{SymDim.to_mojo_int(n)}), Int64(#{SymDim.to_mojo_int(k)}), grid_dim=((#{SymDim.to_mojo_int(m)}) * (#{SymDim.to_mojo_int(n)}) + 255) // 256, block_dim=256)
                           else:
-                              var _tfa_#{st.id} = TileTensor(Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                              var _tfb_#{st.id} = TileTensor(Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                              var _tfa_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                              var _tfb_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
                               var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
                               if ctx[].api() == "hip":
                                   ctx[].synchronize()
@@ -12143,8 +12103,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
             sm90_body =
               if st.type == {:bf, 16} do
                 """
-                            var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                            var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                            var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                            var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
                             var _tfc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
                             #{mm_call}
                 """
@@ -12152,8 +12112,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
               else
                 """
                             var _fc_#{st.id} = DeviceBuffer[DType.bfloat16](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[BFloat16](), #{c_cnt}, owning=False)
-                            var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                            var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                            var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                            var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
                             var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
                             #{mm_call}
                             ctx[].enqueue_function[#{out_k_bf16}](_fc_#{st.id}, d_#{st.out_node}, Int64(#{c_e}), grid_dim=#{c_grid}, block_dim=#{@block_1d})
@@ -12164,8 +12124,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
             """
                     comptime if #{native_cond}:
                         var _fc_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[Float16](), #{c_cnt}, owning=False)
-                        var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                        var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                        var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                        var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
                         var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
                         if ctx[].api() == "hip":
                             ctx[].synchronize()
@@ -12180,16 +12140,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           true ->
             mm_call =
-              cond do
-                v14? and transpose_b? ->
-                  "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
-
-                v14? ->
-                  "matmul(_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
-
-                true ->
-                  "matmul[#{tb_param}target=\"gpu\"](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
-              end
+              if transpose_b?,
+                do:
+                  "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])",
+                else: "matmul(_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
 
             include_sm90? = not (st.lhs_type == {:f8_e4m3fn, 8} and transpose_b?)
             native_cond = fp8_native_arch_cond(st.lhs_type, include_sm90?)
@@ -12203,8 +12157,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
                           comptime if #{arch_is_gfx10_expr()}:
                               ctx[].enqueue_function[_dfm_apple_gemm_fb[DType.float16, #{if transpose_b?, do: "True", else: "False"}]](_fa_#{st.id}, _fb_#{st.id}, #{c_buf}, Int64(#{SymDim.to_mojo_int(m)}), Int64(#{SymDim.to_mojo_int(n)}), Int64(#{SymDim.to_mojo_int(k)}), grid_dim=((#{SymDim.to_mojo_int(m)}) * (#{SymDim.to_mojo_int(n)}) + 255) // 256, block_dim=256)
                           else:
-                              var _tfa_#{st.id} = TileTensor(Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                              var _tfb_#{st.id} = TileTensor(Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                              var _tfa_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                              var _tfb_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
                               var _tfc_#{st.id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
                               if ctx[].api() == "hip":
                                   ctx[].synchronize()
@@ -12236,8 +12190,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
             core = [
               """
                       comptime if #{native_cond}:
-                          var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                          var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                          var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                          var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
                           var _tfc_#{st.id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
                           if ctx[].api() == "hip":
                               ctx[].synchronize()
@@ -12256,7 +12210,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {"", launch}
   end
 
-  defp emit_gpu_fp8_batched_gemm(st, scratch, %{v14?: v14?, apple_fb?: apple_fb?}) do
+  defp emit_gpu_fp8_batched_gemm(st, scratch, %{apple_fb?: apple_fb?}) do
     dims1 = Tuple.to_list(st.lhs_shape)
     dims2 = Tuple.to_list(st.rhs_shape)
     nb = length(st.b1)
@@ -12348,19 +12302,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
           mm
         ]
       else
-        tb_param = if transpose_b?, do: "transpose_b=True, ", else: ""
-
         mm_call =
-          cond do
-            v14? and transpose_b? ->
-              "matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-
-            v14? ->
-              "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-
-            true ->
-              "matmul[#{tb_param}target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-          end
+          if transpose_b?,
+            do: "matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])",
+            else: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
 
         if work_dt == "DType.float16" do
           tb_bool = if transpose_b?, do: "True", else: "False"
@@ -12382,8 +12327,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
             "            if ctx[].api() == \"hip\":",
             "                ctx[].synchronize()",
             "            for _bi_#{st.id} in range(#{batch_e}):",
-            "                var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{SymDim.to_mojo_row_major([m, k])})",
-            "                var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{SymDim.to_mojo_row_major(b_dims_2d)})",
+            "                var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{SymDim.to_mojo_row_major([m, k])})",
+            "                var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{SymDim.to_mojo_row_major(b_dims_2d)})",
             "                var _vc_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], Pointer[#{work_sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)",
             "                var _tc_#{st.id} = TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})",
             "                #{mm_call}"
@@ -12396,8 +12341,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
             "        if ctx[].api() == \"hip\":",
             "            ctx[].synchronize()",
             "        for _bi_#{st.id} in range(#{batch_e}):",
-            "            var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{SymDim.to_mojo_row_major([m, k])})",
-            "            var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{SymDim.to_mojo_row_major(b_dims_2d)})",
+            "            var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{SymDim.to_mojo_row_major([m, k])})",
+            "            var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{SymDim.to_mojo_row_major(b_dims_2d)})",
             "            var _vc_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], Pointer[#{work_sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)",
             "            var _tc_#{st.id} = TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})",
             "            #{mm_call}"
@@ -12421,7 +12366,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_linalg_gemm_2d_fused(
          st,
          all_nodes,
-         %{v14?: v14?, apple_fb?: apple_fb?, allow_tf32?: allow_tf32?} = cg_ctx
+         %{apple_fb?: apple_fb?, allow_tf32?: allow_tf32?} = cg_ctx
        ) do
     dot = st.dot
     {m, k} = dot.lhs_shape
@@ -12433,13 +12378,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
     ptr_fn = fn id -> "_ep#{st.id}_p_#{id}" end
 
     {captured_ids, ep_fn_code} =
-      Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "        ", v14?)
+      Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "        ")
 
-    # On macOS Metal with Mojo >= 1.4, runtime host_args closures do not bind captured
+    # On macOS Metal with Mojo >= 1.3, runtime host_args closures do not bind captured
     # external MTLBuffer pointers as resident resources. Fallback Apple Silicon GPUs and
     # strict-IEEE f32 mode (allow_tf32: false) also dispatch GEMM + in-place epilogue.
     if apple_fb? or (not allow_tf32? and dot.type == {:f, 32}) or
-         (v14? and :os.type() == {:unix, :darwin} and captured_ids != []) do
+         (:os.type() == {:unix, :darwin} and captured_ids != []) do
       {_, mm_launch} = emit_linalg_gemm_2d(%{dot | id: st.id, out_node: st.out_node}, cg_ctx)
       {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
       {ep_kernel, mm_launch <> "\n" <> ep_launch}
@@ -12450,24 +12395,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
         end)
 
       mm_call =
-        cond do
-          v14? and transpose_b? ->
-            "matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _ep_#{st.id}, ctx[])"
-
-          v14? ->
-            "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _ep_#{st.id}, ctx[])"
-
-          transpose_b? ->
-            "matmul[transpose_b=True, target=\"gpu\", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-
-          true ->
-            "matmul[target=\"gpu\", elementwise_compute_lambda_fn=_ep_#{st.id}](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, ctx[])"
-        end
+        if transpose_b?,
+          do:
+            "matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _ep_#{st.id}, ctx[])",
+          else: "matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, _ep_#{st.id}, ctx[])"
 
       call_block =
         """
-                var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
                 var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
                 if ctx[].api() == "hip":
                     ctx[].synchronize()
@@ -12627,7 +12563,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_linalg_batched_gemm(
          st,
-         %{v14?: v14?, apple_fb?: apple_fb?, allow_tf32?: allow_tf32?}
+         %{apple_fb?: apple_fb?, allow_tf32?: allow_tf32?}
        ) do
     dims1 = Tuple.to_list(st.lhs_shape)
     dims2 = Tuple.to_list(st.rhs_shape)
@@ -12684,19 +12620,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
 
     loop_mm_call =
-      cond do
-        v14? and transpose_b? ->
-          "matmul[transpose_b=True](TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)}), ctx[])"
-
-        v14? ->
+      if transpose_b?,
+        do:
+          "matmul[transpose_b=True](TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)}), ctx[])",
+        else:
           "matmul(TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)}), ctx[])"
-
-        transpose_b? ->
-          "matmul[transpose_b=True, target=\"gpu\"](TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)}), ctx[])"
-
-        true ->
-          "matmul[target=\"gpu\"](TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)}), ctx[])"
-      end
 
     loop_block = fn indent ->
       """
@@ -12706,8 +12634,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       #{indent}var _bb_#{st.id} = Int(d_#{st.rhs}.unsafe_ptr())
       #{indent}var _bc_#{st.id} = Int(d_#{st.out_node}.unsafe_ptr())
       #{indent}for _bi_#{st.id} in range(#{b_e}):
-      #{indent}    var _va_#{st.id} = Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes})
-      #{indent}    var _vb_#{st.id} = Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes})
+      #{indent}    var _va_#{st.id} = Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes})
+      #{indent}    var _vb_#{st.id} = Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes})
       #{indent}    var _vc_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)
       #{indent}    #{loop_mm_call}
       """
@@ -12715,26 +12643,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
 
     bmm_call =
-      cond do
-        v14? and transpose_b? ->
-          "batched_matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])"
-
-        v14? ->
-          "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])"
-
-        transpose_b? ->
-          "batched_matmul[transpose_b=True, target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])"
-
-        true ->
-          "batched_matmul[target=\"gpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])"
-      end
+      if transpose_b?,
+        do:
+          "batched_matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])",
+        else: "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=ctx[])"
 
     bmm_block = fn indent ->
       """
       #{indent}if ctx[].api() == "hip":
       #{indent}    ctx[].synchronize()
-      #{indent}var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, m, k])})
-      #{indent}var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims_3d)})
+      #{indent}var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, m, k])})
+      #{indent}var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims_3d)})
       #{indent}var _tc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([batch_total, m, n])})
       #{indent}#{bmm_call}
       """
@@ -12752,7 +12671,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
           n,
           k,
           transpose_b?,
-          v14?,
           apple_fb?,
           indent <> "    "
         )
@@ -13500,7 +13418,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
          st,
          scratch,
          %{
-           v14?: v14?,
            apple_fb?: apple_fb?,
            apple_m5_mma?: apple_m5_mma?,
            allow_tf32?: allow_tf32?
@@ -13563,7 +13480,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
               st.m,
               st.n,
               st.k,
-              v14?,
               apple_fb?,
               allow_tf32?,
               indent
@@ -13595,7 +13511,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
               m_coord,
               "_qcn_#{st.id}",
               st.k,
-              v14?,
               apple_fb?,
               allow_tf32?,
               ind2
@@ -13628,7 +13543,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
          m,
          n,
          k,
-         v14?,
          apple_fb?,
          allow_tf32?,
          indent
@@ -13644,7 +13558,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
           n,
           k,
           true,
-          v14?,
           apple_fb?,
           indent
         )
@@ -13665,18 +13578,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
         )
 
       true ->
-        mm_call =
-          if v14?,
-            do: "matmul[transpose_b=True](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])",
-            else:
-              "matmul[transpose_b=True, target=\"gpu\"](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
+        mm_call = "matmul[transpose_b=True](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
 
         hw_mm =
           """
           #{indent}if ctx[].api() == "hip":
           #{indent}    ctx[].synchronize()
-          #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-          #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, k])})
+          #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+          #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, k])})
           #{indent}var _tc_#{id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
           #{indent}#{mm_call}
           """
@@ -13712,7 +13621,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
          m_coord,
          n_var,
          k,
-         v14?,
          apple_fb?,
          allow_tf32?,
          indent
@@ -13724,8 +13632,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     cond do
       apple_fb? ->
         """
-        #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{a_rm})
-        #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{b_rm})
+        #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{a_rm})
+        #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{b_rm})
         #{indent}var _tc_#{id} = TileTensor(#{c_buf}, #{c_rm})
         #{indent}if (#{m_e}) > 1 and #{n_var} > 1:
         #{indent}    enqueue_apple_matmul_8x8[transpose_b=True](_tc_#{id}, _ta_#{id}, _tb_#{id}, #{m_e}, #{n_var}, #{k}, ctx[])
@@ -13736,15 +13644,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
       not allow_tf32? and type == {:f, 32} ->
         strict_mm =
-          if v14?,
-            do:
-              "matmul[transpose_b=True, use_tf32=False](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])",
-            else:
-              "matmul[transpose_b=True, target=\"gpu\", use_tf32=False](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
+          "matmul[transpose_b=True, use_tf32=False](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
 
         """
-        #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{a_rm})
-        #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{b_rm})
+        #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{a_rm})
+        #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{b_rm})
         #{indent}var _tc_#{id} = TileTensor(#{c_buf}, #{c_rm})
         #{indent}comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
         #{indent}    if (#{m_e}) > 1 and #{n_var} > 1:
@@ -13759,18 +13663,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
         |> String.trim_trailing()
 
       true ->
-        mm_call =
-          if v14?,
-            do: "matmul[transpose_b=True](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])",
-            else:
-              "matmul[transpose_b=True, target=\"gpu\"](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
+        mm_call = "matmul[transpose_b=True](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
 
         hw_mm =
           """
           #{indent}if ctx[].api() == "hip":
           #{indent}    ctx[].synchronize()
-          #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{a_rm})
-          #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmutAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{b_rm})
+          #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{a_rm})
+          #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{b_rm})
           #{indent}var _tc_#{id} = TileTensor(#{c_buf}, #{c_rm})
           #{indent}#{mm_call}
           """
@@ -14930,7 +14830,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         comptime HALF_WORDS = BK // 16
 
         var b_smem = stack_allocation[
-            64 * STRIDE, DT, address_space=AddressSpace.SHARED
+            64 * STRIDE, DT, address_space=AddressSpace.shared
         ]()
 
         var tid = Int(thread_idx.x)

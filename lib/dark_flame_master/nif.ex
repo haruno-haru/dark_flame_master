@@ -20,6 +20,9 @@ defmodule DarkFlameMaster.NIF do
   @spec libc_abi() :: binary()
   def libc_abi, do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec standalone_shared_lib(binary()) :: boolean()
+  def standalone_shared_lib(_path), do: :erlang.nif_error(:nif_not_loaded)
+
   ## Process-Lifetime Mojo Runtime Lock & Runtime Handle
 
   @spec lock_and_preload_runtime(binary(), [binary()]) ::

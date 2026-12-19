@@ -44,7 +44,7 @@ def deps do
 end
 ```
 
-You also need Mojo 1.2+ and MAX 26.7+ installed on machines that compile kernels (see [Installing Mojo & MAX](#installing-mojo--max) below).
+You also need Mojo 1.3+ and MAX 26.8+ installed on machines that compile kernels (see [Installing Mojo & MAX](#installing-mojo--max) below).
 
 ## Usage
 
@@ -220,23 +220,23 @@ Requirements:
 - Elixir `~> 1.17` and Erlang/OTP 25+
 - A C compiler and linker (`cc`, `clang`, or `gcc`)
 - Python 3.10 to 3.14 for installing the Mojo and MAX wheels (macOS's system `/usr/bin/python3` is 3.9 and will fall back to legacy Mojo 25.x)
-- Mojo 1.2+ and MAX 26.7+ on macOS Apple Silicon or Linux (x86_64 / ARM64, glibc 2.31+ for precompiled NIFs, glibc 2.34+ for Mojo)
+- Mojo 1.3+ and MAX 26.8+ on macOS Apple Silicon or Linux (x86_64 / ARM64, glibc 2.31+ for precompiled NIFs, glibc 2.34+ for Mojo)
 
 Install into `~/.local/share/mojo-venv`, which DarkFlameMaster discovers automatically without touching your `PATH`. Using `uv` is the easiest way since it fetches Python 3.12 automatically:
 
 ```sh
 uv venv --python 3.12 ~/.local/share/mojo-venv
-uv pip install --python ~/.local/share/mojo-venv/bin/python "mojo>=1.2.0" "max>=26.7.0"
+uv pip install --python ~/.local/share/mojo-venv/bin/python "mojo>=1.3.0" "max>=26.8.0"
 ```
 
 Or with an existing Python 3.10-3.14 installation:
 
 ```sh
 python3.12 -m venv ~/.local/share/mojo-venv
-~/.local/share/mojo-venv/bin/pip install "mojo>=1.2.0" "max>=26.7.0"
+~/.local/share/mojo-venv/bin/pip install "mojo>=1.3.0" "max>=26.8.0"
 ```
 
-Verify that you got Mojo 1.2+ (not legacy 25.x):
+Verify that you got Mojo 1.3+ (not legacy 25.x):
 
 ```sh
 ~/.local/share/mojo-venv/bin/mojo --version
@@ -276,7 +276,7 @@ A few deployment notes to keep in mind:
 
 ## Platform Support & Limitations
 
-Tested on Mojo 1.2 and Mojo 1.3 across:
+Tested on Mojo 1.3+ across:
 - macOS Apple Silicon (CPU and Metal GPU)
 - Linux x86_64 and ARM64 CPUs (4 KiB and 16 KiB page kernels)
 - NVIDIA Ampere, Ada Lovelace, and Blackwell GPUs (including FP8 Tensor Cores on Ada/Blackwell, automatic f16 upcast on Ampere, strict IEEE f32, f64/c128, FlashAttention, Split-K decode, W4A16/W8A16, and cuDNN-free Conv2D)

@@ -1,6 +1,8 @@
 defmodule DarkFlameMaster.Types do
   @moduledoc false
 
+  import Bitwise
+
   alias DarkFlameMaster.{Coordinator, GPU}
 
   @type nx_type :: {atom(), pos_integer()}
@@ -94,7 +96,7 @@ defmodule DarkFlameMaster.Types do
 
   @spec to_compute(String.t(), nx_type()) :: String.t()
   def to_compute(expr, type) do
-    if fp8_type?(type), do: "(#{expr}).cast[DType.float32]()", else: expr
+    if fp8_type?(type), do: "_dfm_fp8_to_f32(#{expr})", else: expr
   end
 
   @spec from_compute(String.t(), nx_type()) :: String.t()
@@ -124,25 +126,39 @@ defmodule DarkFlameMaster.Types do
   end
 
   def cast_expr(expr, from_type, {:f, 8}) do
-    f32 = if from_type == {:f, 32}, do: expr, else: "(#{expr}).cast[DType.float32]()"
+    f32 =
+      cond do
+        from_type == {:f, 32} -> expr
+        fp8_type?(from_type) -> "_dfm_fp8_to_f32(#{expr})"
+        true -> "(#{expr}).cast[DType.float32]()"
+      end
+
     "_dfm_f32_to_e5m2(#{f32})"
   end
 
   def cast_expr(expr, from_type, {:f8_e4m3fn, 8}) do
-    f32 = if from_type == {:f, 32}, do: expr, else: "(#{expr}).cast[DType.float32]()"
-    "(#{f32}).cast[DType.float8_e4m3fn]()"
+    f32 =
+      cond do
+        from_type == {:f, 32} -> expr
+        fp8_type?(from_type) -> "_dfm_fp8_to_f32(#{expr})"
+        true -> "(#{expr}).cast[DType.float32]()"
+      end
+
+    "_dfm_f32_to_e4m3(#{f32})"
   end
 
   def cast_expr(expr, from_type, to_type) when from_type in [{:f, 8}, {:f8_e4m3fn, 8}] do
+    f32 = "_dfm_fp8_to_f32(#{expr})"
+
     cond do
       to_type == {:f, 32} ->
-        "(#{expr}).cast[DType.float32]()"
+        f32
 
       int_type?(to_type) ->
-        "_dfm_ftoi[#{mojo_dtype(to_type)}]((#{expr}).cast[DType.float32]())"
+        "_dfm_ftoi[#{mojo_dtype(to_type)}](#{f32})"
 
       true ->
-        "(#{expr}).cast[DType.float32]().cast[#{mojo_dtype(to_type)}]()"
+        "#{f32}.cast[#{mojo_dtype(to_type)}]()"
     end
   end
 
@@ -221,16 +237,19 @@ defmodule DarkFlameMaster.Types do
     "#{mojo_scalar(type)}(#{format_literal(val, comp)}, #{format_literal(0.0, comp)})"
   end
 
-  def format_literal(:infinity, {:f8_e4m3fn, 8}), do: "Float32(448.0).cast[DType.float8_e4m3fn]()"
+  def format_literal(:infinity, {:f8_e4m3fn, 8}),
+    do: "bitcast[DType.float8_e4m3fn, 1](UInt8(0x7E))"
 
   def format_literal(:neg_infinity, {:f8_e4m3fn, 8}),
-    do: "Float32(-448.0).cast[DType.float8_e4m3fn]()"
+    do: "bitcast[DType.float8_e4m3fn, 1](UInt8(0xFE))"
 
   def format_literal(:nan, {:f8_e4m3fn, 8}),
-    do: "(Float32(0.0) / Float32(0.0)).cast[DType.float8_e4m3fn]()"
+    do: "bitcast[DType.float8_e4m3fn, 1](UInt8(0x7F))"
 
   def format_literal(val, {:f8_e4m3fn, 8}) when is_number(val) do
-    "Float32(#{Float.to_string(val * 1.0)}).cast[DType.float8_e4m3fn]()"
+    byte = encode_f32_to_e4m3fn_byte(val * 1.0)
+    hex = byte |> Integer.to_string(16) |> String.pad_leading(2, "0")
+    "bitcast[DType.float8_e4m3fn, 1](UInt8(0x#{hex}))"
   end
 
   def format_literal(:infinity, {:f, 8}), do: "bitcast[DType.float8_e5m2, 1](UInt8(0x7C))"
@@ -238,13 +257,9 @@ defmodule DarkFlameMaster.Types do
   def format_literal(:nan, {:f, 8}), do: "bitcast[DType.float8_e5m2, 1](UInt8(0x7E))"
 
   def format_literal(val, {:f, 8}) when is_number(val) do
-    fval = val * 1.0
-
-    cond do
-      fval >= 61440.0 -> "bitcast[DType.float8_e5m2, 1](UInt8(0x7C))"
-      fval <= -61440.0 -> "bitcast[DType.float8_e5m2, 1](UInt8(0xFC))"
-      true -> "Float32(#{Float.to_string(fval)}).cast[DType.float8_e5m2]()"
-    end
+    byte = encode_f32_to_e5m2_byte(val * 1.0)
+    hex = byte |> Integer.to_string(16) |> String.pad_leading(2, "0")
+    "bitcast[DType.float8_e5m2, 1](UInt8(0x#{hex}))"
   end
 
   def format_literal(:infinity, {kind, _} = type) when kind in [:f, :bf],
@@ -271,5 +286,84 @@ defmodule DarkFlameMaster.Types do
   @spec format_simd_literal(number() | atom(), nx_type(), String.t()) :: String.t()
   def format_simd_literal(val, type, width_var) do
     "SIMD[#{mojo_dtype(type)}, #{width_var}](#{format_literal(val, type)})"
+  end
+
+  defp encode_f32_to_e4m3fn_byte(fval) when fval >= 448.0, do: 0x7E
+  defp encode_f32_to_e4m3fn_byte(fval) when fval <= -448.0, do: 0xFE
+
+  defp encode_f32_to_e4m3fn_byte(fval) do
+    <<fbits::unsigned-32>> = <<fval::float-big-32>>
+    sign = fbits >>> 24 &&& 0x80
+    abs_bits = fbits &&& 0x7FFFFFFF
+
+    mag =
+      cond do
+        abs_bits > 0x7F800000 ->
+          0x7F
+
+        abs_bits >= 0x43E00000 ->
+          0x7E
+
+        abs_bits < 0x3C800000 ->
+          rne_subnormal(abs_bits, 141)
+
+        true ->
+          rebiased = abs_bits - (120 <<< 23)
+          lsb = rebiased >>> 20 &&& 1
+          (rebiased + 0x7FFFF + lsb) >>> 20
+      end
+
+    sign ||| mag
+  end
+
+  defp encode_f32_to_e5m2_byte(fval) when fval >= 61440.0, do: 0x7C
+  defp encode_f32_to_e5m2_byte(fval) when fval <= -61440.0, do: 0xFC
+
+  defp encode_f32_to_e5m2_byte(fval) do
+    <<fbits::unsigned-32>> = <<fval::float-big-32>>
+    sign = fbits >>> 24 &&& 0x80
+    abs_bits = fbits &&& 0x7FFFFFFF
+
+    if abs_bits > 0x7F800000 do
+      0x7E
+    else
+      mag =
+        cond do
+          abs_bits >= 0x47700000 ->
+            0x7C
+
+          abs_bits < 0x38800000 ->
+            rne_subnormal(abs_bits, 134)
+
+          true ->
+            rebiased = abs_bits - (112 <<< 23)
+            lsb = rebiased >>> 21 &&& 1
+            (rebiased + 0xFFFFF + lsb) >>> 21
+        end
+
+      sign ||| mag
+    end
+  end
+
+  defp rne_subnormal(0, _shift_base), do: 0
+
+  defp rne_subnormal(abs_bits, shift_base) do
+    exp = abs_bits >>> 23
+    shift = shift_base - exp
+
+    if shift >= 25 do
+      0
+    else
+      man = (abs_bits &&& 0x7FFFFF) ||| 0x800000
+      q = man >>> shift
+      rem = man &&& (1 <<< shift) - 1
+      half = 1 <<< (shift - 1)
+
+      if rem > half or (rem == half and (q &&& 1) == 1) do
+        q + 1
+      else
+        q
+      end
+    end
   end
 end

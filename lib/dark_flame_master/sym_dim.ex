@@ -369,7 +369,7 @@ defmodule DarkFlameMaster.SymDim do
     |> elem(1)
   end
 
-  ## Evaluation, Dependency Analysis & Mojo 1.2 Codegen
+  ## Evaluation, Dependency Analysis & Mojo Codegen
 
   @doc "Evaluates a `SymDim` expression given a tuple of concrete dynamic dimension values."
   @spec eval(t(), tuple()) :: integer()

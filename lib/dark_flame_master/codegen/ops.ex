@@ -157,7 +157,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
   def required_math_imports(graph) do
     all_nodes = graph.nodes
 
-    e5m2_imports = if graph_uses_e5m2?(graph), do: ["isnan"], else: []
+    fp8_imports = if graph_uses_fp8?(graph), do: ["isnan"], else: []
     ftoi_imports = if graph_uses_ftoi?(graph), do: ["isnan", "isinf"], else: []
 
     complex_helper_math_imports =
@@ -165,7 +165,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
       |> collect_needed_helpers()
       |> Enum.flat_map(&Map.get(@complex_helper_math, &1, []))
 
-    (e5m2_imports ++
+    (fp8_imports ++
        ftoi_imports ++
        complex_helper_math_imports ++
        Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
@@ -309,7 +309,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
   """
   @spec uses_bitcast?(DarkFlameMaster.Graph.t()) :: boolean()
   def uses_bitcast?(graph) do
-    graph_uses_e5m2?(graph) or
+    graph_uses_fp8?(graph) or
       Enum.any?(DarkFlameMaster.Graph.all_stages(graph), fn
         {:fused_elem, st} ->
           Enum.any?(st.nodes, fn n ->
@@ -372,11 +372,11 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
   defp ftoi_node?(_, _all_nodes), do: false
 
-  defp graph_uses_e5m2?(graph) do
-    Enum.any?(Map.values(graph.nodes), &(&1.type == {:f, 8})) or
+  defp graph_uses_fp8?(graph) do
+    Enum.any?(Map.values(graph.nodes), &Types.fp8_type?(&1.type)) or
       Enum.any?(DarkFlameMaster.Graph.all_stages(graph), fn
         {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
-          Enum.any?(Map.values(red.all_nodes), &(&1.type == {:f, 8}))
+          Enum.any?(Map.values(red.all_nodes), &Types.fp8_type?(&1.type))
 
         _ ->
           false
@@ -387,13 +387,16 @@ defmodule DarkFlameMaster.Codegen.Ops do
   Emits shared Mojo helper functions required by ops in `graph` (only emitting helpers actually
   referenced by the graph).
   """
-  @spec helper_definitions(DarkFlameMaster.Graph.t()) :: String.t()
-  def helper_definitions(graph) do
+  @spec helper_definitions(DarkFlameMaster.Graph.t(), keyword()) :: String.t()
+  def helper_definitions(graph, opts \\ []) do
+    gpu? = Keyword.get(opts, :device, :cpu) == :gpu
     needed = collect_needed_helpers(graph)
     needed_set = MapSet.new(needed)
 
     base_defs = [
-      if(MapSet.member?(needed_set, :f32_to_e5m2), do: f32_to_e5m2_helper_def()),
+      if(MapSet.member?(needed_set, :fp8_to_f32), do: fp8_to_f32_helper_def(gpu?)),
+      if(MapSet.member?(needed_set, :f32_to_e4m3), do: f32_to_e4m3_helper_def(gpu?)),
+      if(MapSet.member?(needed_set, :f32_to_e5m2), do: f32_to_e5m2_helper_def(gpu?)),
       if(MapSet.member?(needed_set, :erfinv), do: erfinv_helper_def()),
       if(MapSet.member?(needed_set, :round), do: round_helper_def()),
       if(MapSet.member?(needed_set, :sdiv), do: sdiv_helper_def()),
@@ -419,11 +422,13 @@ defmodule DarkFlameMaster.Codegen.Ops do
   end
 
   defp collect_needed_helpers(graph) do
-    e5m2_helpers = if graph_uses_e5m2?(graph), do: [:f32_to_e5m2], else: []
+    fp8_helpers =
+      if graph_uses_fp8?(graph), do: [:fp8_to_f32, :f32_to_e4m3, :f32_to_e5m2], else: []
+
     ftoi_helpers = if graph_uses_ftoi?(graph), do: [:ftoi], else: []
 
     direct =
-      (e5m2_helpers ++
+      (fp8_helpers ++
          ftoi_helpers ++
          Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
            {:fused_elem, st} ->
@@ -513,7 +518,84 @@ defmodule DarkFlameMaster.Codegen.Ops do
   defp node_helpers(%{op: :sign, type: t}), do: if(Types.float_type?(t), do: [:fsign], else: [])
   defp node_helpers(_), do: []
 
-  defp f32_to_e5m2_helper_def do
+  defp fp8_to_f32_helper_def(false) do
+    """
+    @inline(.always)
+    def _dfm_fp8_to_f32[T: DType, W: SIMDLength](x: SIMD[T, W]) -> SIMD[DType.float32, W]:
+        return x.cast[DType.float32]()
+    """
+    |> String.trim_trailing()
+  end
+
+  defp fp8_to_f32_helper_def(true) do
+    """
+    @inline(.always)
+    def _dfm_fp8_to_f32[T: DType, W: SIMDLength](x: SIMD[T, W]) -> SIMD[DType.float32, W]:
+        comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
+            comptime if T == DType.float8_e5m2:
+                var u16 = bitcast[DType.uint8, W](x).cast[DType.uint16]() << 8
+                return bitcast[DType.float16, W](u16).cast[DType.float32]()
+            elif T == DType.float8_e4m3fn:
+                var u = bitcast[DType.uint8, W](x).cast[DType.uint32]()
+                var sign = (u & 0x80) << 24
+                var abs_u = u & 0x7F
+                var exp = (u >> 3) & 0x0F
+                var man = u & 0x07
+                var norm_bits = sign | ((exp + 120) << 23) | (man << 20)
+                var sub_f = man.cast[DType.float32]() * Float32(1.0 / 512.0)
+                var sub_bits = sign | bitcast[DType.uint32, W](sub_f)
+                var nan_bits = sign | 0x7FC00000
+                var bits = exp.eq(0).select(sub_bits, norm_bits)
+                bits = abs_u.eq(0x7F).select(nan_bits, bits)
+                return bitcast[DType.float32, W](bits)
+            else:
+                return x.cast[DType.float32]()
+        else:
+            return x.cast[DType.float32]()
+    """
+    |> String.trim_trailing()
+  end
+
+  defp f32_to_e4m3_helper_def(false) do
+    """
+    @inline(.always)
+    def _dfm_f32_to_e4m3[W: SIMDLength](x: SIMD[DType.float32, W]) -> SIMD[DType.float8_e4m3fn, W]:
+        var fbits = bitcast[DType.uint32, W](x)
+        var is_inf = (fbits & 0x7FFFFFFF).eq(0x7F800000)
+        var clamped = is_inf.select(bitcast[DType.float32, W]((fbits & 0x80000000) | 0x43E00000), x)
+        return clamped.cast[DType.float8_e4m3fn]()
+    """
+    |> String.trim_trailing()
+  end
+
+  defp f32_to_e4m3_helper_def(true) do
+    """
+    @inline(.always)
+    def _dfm_f32_to_e4m3[W: SIMDLength](x: SIMD[DType.float32, W]) -> SIMD[DType.float8_e4m3fn, W]:
+        comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
+            var fbits = bitcast[DType.uint32, W](x)
+            var sign = ((fbits >> 24) & 0x80).cast[DType.uint8]()
+            var abs_bits = fbits & 0x7FFFFFFF
+            var abs_f = bitcast[DType.float32, W](abs_bits)
+            var sub_u = (bitcast[DType.uint32, W](abs_f + Float32(16384.0)) - 0x46800000).cast[DType.uint8]()
+            var rebiased = abs_bits - (120 << 23)
+            var lsb = (rebiased >> 20) & 1
+            var norm_u = ((rebiased + (0x7FFFF + lsb)) >> 20).cast[DType.uint8]()
+            var res = abs_bits.lt(0x3C800000).select(sub_u, norm_u)
+            res = abs_bits.ge(0x43E00000).select(SIMD[DType.uint8, W](0x7E), res)
+            res = sign | res
+            res = abs_bits.gt(0x7F800000).select(sign | SIMD[DType.uint8, W](0x7F), res)
+            return bitcast[DType.float8_e4m3fn, W](res)
+        else:
+            var fbits = bitcast[DType.uint32, W](x)
+            var is_inf = (fbits & 0x7FFFFFFF).eq(0x7F800000)
+            var clamped = is_inf.select(bitcast[DType.float32, W]((fbits & 0x80000000) | 0x43E00000), x)
+            return clamped.cast[DType.float8_e4m3fn]()
+    """
+    |> String.trim_trailing()
+  end
+
+  defp f32_to_e5m2_helper_def(false) do
     """
     @inline(.always)
     def _dfm_f32_to_e5m2[W: SIMDLength](x: SIMD[DType.float32, W]) -> SIMD[DType.float8_e5m2, W]:
@@ -522,6 +604,34 @@ defmodule DarkFlameMaster.Codegen.Ops do
         var ninf = x.le(Scalar[DType.float32](-61440.0)).select(SIMD[DType.uint8, W](0xFC), pinf)
         var res = isnan(x).select(SIMD[DType.uint8, W](0x7E), ninf)
         return bitcast[DType.float8_e5m2, W](res)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp f32_to_e5m2_helper_def(true) do
+    """
+    @inline(.always)
+    def _dfm_f32_to_e5m2[W: SIMDLength](x: SIMD[DType.float32, W]) -> SIMD[DType.float8_e5m2, W]:
+        comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
+            var fbits = bitcast[DType.uint32, W](x)
+            var sign = ((fbits >> 24) & 0x80).cast[DType.uint8]()
+            var abs_bits = fbits & 0x7FFFFFFF
+            var abs_f = bitcast[DType.float32, W](abs_bits)
+            var sub_u = (bitcast[DType.uint32, W](abs_f + Float32(128.0)) - 0x43000000).cast[DType.uint8]()
+            var rebiased = abs_bits - (112 << 23)
+            var lsb = (rebiased >> 21) & 1
+            var norm_u = ((rebiased + (0xFFFFF + lsb)) >> 21).cast[DType.uint8]()
+            var res = abs_bits.lt(0x38800000).select(sub_u, norm_u)
+            res = abs_bits.ge(0x47700000).select(SIMD[DType.uint8, W](0x7C), res)
+            res = sign | res
+            res = abs_bits.gt(0x7F800000).select(SIMD[DType.uint8, W](0x7E), res)
+            return bitcast[DType.float8_e5m2, W](res)
+        else:
+            var base = bitcast[DType.uint8, W](x.cast[DType.float8_e5m2]())
+            var pinf = x.ge(Scalar[DType.float32](61440.0)).select(SIMD[DType.uint8, W](0x7C), base)
+            var ninf = x.le(Scalar[DType.float32](-61440.0)).select(SIMD[DType.uint8, W](0xFC), pinf)
+            var res = isnan(x).select(SIMD[DType.uint8, W](0x7E), ninf)
+            return bitcast[DType.float8_e5m2, W](res)
     """
     |> String.trim_trailing()
   end
@@ -601,7 +711,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
         var one = SIMD[dt, W](1)
         var neg1 = SIMD[dt, W](-1)
         var is_zero = b.eq(zero)
-        var is_ovf = a.eq(SIMD[dt, W](Scalar[dt].MIN)) & b.eq(neg1)
+        var is_ovf = a.eq(SIMD[dt, W](Scalar[dt].min)) & b.eq(neg1)
         var safe_b = (is_zero | is_ovf).select(one, b)
         var q = a // safe_b
         var r = a % safe_b
@@ -619,7 +729,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
         var one = SIMD[dt, W](1)
         var neg1 = SIMD[dt, W](-1)
         var is_zero = b.eq(zero)
-        var is_ovf = a.eq(SIMD[dt, W](Scalar[dt].MIN)) & b.eq(neg1)
+        var is_ovf = a.eq(SIMD[dt, W](Scalar[dt].min)) & b.eq(neg1)
         var safe_b = (is_zero | is_ovf).select(one, b)
         var r = a % safe_b
         var fix = r.ne(zero) & ((a ^ safe_b).lt(zero))
@@ -799,8 +909,8 @@ defmodule DarkFlameMaster.Codegen.Ops do
     @inline(.always)
     def _dfm_ftoi[dst_dt: DType, src_dt: DType, W: SIMDLength](x: SIMD[src_dt, W]) -> SIMD[dst_dt, W] where src_dt.is_floating_point() and dst_dt.is_integral():
         var z = SIMD[dst_dt, W](0)
-        var lo = SIMD[dst_dt, W](Scalar[dst_dt].MIN)
-        var hi = SIMD[dst_dt, W](Scalar[dst_dt].MAX)
+        var lo = SIMD[dst_dt, W](Scalar[dst_dt].min)
+        var hi = SIMD[dst_dt, W](Scalar[dst_dt].max)
         var is_nan = isnan(x)
         var is_ninf = isinf(x) & x.lt(SIMD[src_dt, W](0.0))
         var is_pinf = isinf(x) & x.gt(SIMD[src_dt, W](0.0))
@@ -1132,11 +1242,11 @@ defmodule DarkFlameMaster.Codegen.Ops do
   end
 
   @doc """
-  Emits a Mojo 1.2 `elementwise_compute_lambda_fn` closure for a fused `:dot_fused` stage.
+  Emits a Mojo `elementwise_compute_lambda_fn` closure for a fused `:dot_fused` stage.
 
   `ptr_fn.(node_id)` returns the raw `Pointer` variable name captured by the epilogue.
   """
-  def emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, indent, v14? \\ nil) do
+  def emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, indent) do
     dot = st.dot
     ep = st.epilogue
     {m, n} = dot.out_shape
@@ -1239,42 +1349,20 @@ defmodule DarkFlameMaster.Codegen.Ops do
     capture_names =
       Enum.map(captured_ids, ptr_fn) ++ Enum.map(captured_dims, &"_dim_#{&1}")
 
-    capture_decorator =
-      case capture_names do
-        [] ->
-          nil
-
-        names ->
-          "#{indent}@__copy_capture(#{Enum.join(names, ", ")})"
-      end
-
-    v14? = if is_boolean(v14?), do: v14?, else: DarkFlameMaster.Toolchain.mojo_v14?()
-
-    v14_capture_clause =
+    capture_clause =
       case capture_names do
         [] -> ""
         names -> " {" <> Enum.map_join(names, ", ", &"var #{&1}") <> "}"
       end
 
     fn_lines =
-      if v14? do
-        [
-          if(captured_ids != [], do: "#{indent}@__allow_legacy_any_origin_fields"),
-          "#{indent}@inline(.always)",
-          "#{indent}def _ep_#{st.id}[_dtype: DType, width: SIMDLength, *, alignment: Int = 1](",
-          "#{body_indent}idx: Coord, val: SIMD[_dtype, width]",
-          "#{indent})#{v14_capture_clause} -> SIMD[_dtype, width]:"
-        ]
-      else
-        [
-          "#{indent}@__parameter",
-          "#{indent}@inline(.always)",
-          capture_decorator,
-          "#{indent}def _ep_#{st.id}[_dtype: DType, width: SIMDLength, *, alignment: Int = 1](",
-          "#{body_indent}idx: Coord, val: SIMD[_dtype, width]",
-          "#{indent}) capturing -> SIMD[_dtype, width]:"
-        ]
-      end
+      [
+        if(captured_ids != [], do: "#{indent}@__allow_legacy_any_origin_fields"),
+        "#{indent}@inline(.always)",
+        "#{indent}def _ep_#{st.id}[_dtype: DType, width: SIMDLength, *, alignment: Int = 1](",
+        "#{body_indent}idx: Coord, val: SIMD[_dtype, width]",
+        "#{indent})#{capture_clause} -> SIMD[_dtype, width]:"
+      ]
       |> Enum.reject(&is_nil/1)
 
     return_line = "#{body_indent}return (v_#{ep.out_node}).cast[_dtype]()"

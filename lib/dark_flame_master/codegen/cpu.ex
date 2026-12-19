@@ -5,7 +5,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
   alias DarkFlameMaster.Codegen.Ops
 
   @spec generate(Graph.t(), keyword()) :: String.t()
-  def generate(%Graph{} = graph, opts \\ []) do
+  def generate(%Graph{} = graph, _opts \\ []) do
     math_imports = Ops.required_math_imports(graph)
 
     math_imports =
@@ -20,13 +20,12 @@ defmodule DarkFlameMaster.Codegen.CPU do
     uses_fused_matmul? = uses_fused_matmul?(graph)
     uses_bmm? = uses_linalg_bmm?(graph)
     uses_tile_tensor? = uses_matmul? or uses_bmm?
-    v14? = DarkFlameMaster.Toolchain.mojo_v14?(opts)
 
     body_code =
       if graph.parallel_range_eligible? do
         emit_parallel_range_body(graph)
       else
-        emit_multistage_body(graph, v14?)
+        emit_multistage_body(graph)
       end
 
     uses_cast_helpers? =
@@ -57,17 +56,22 @@ defmodule DarkFlameMaster.Codegen.CPU do
     par_helper = if uses_par_range?, do: emit_cpu_par_range_helper(), else: ""
     all_cpu_code = par_helper <> "\n" <> all_cpu_code
 
+    uses_cpu_buf? = String.contains?(all_cpu_code, "_DfmCpuBuf[")
+    buf_helper = if uses_cpu_buf?, do: emit_cpu_buf_helper(), else: ""
+    all_cpu_code = buf_helper <> "\n" <> all_cpu_code
+
     needs_cpu_ctx? = needs_cpu_ctx?(graph)
     uses_coord? = uses_fused_matmul? or String.contains?(all_cpu_code, "Coord(")
     uses_idx? = String.contains?(all_cpu_code, "Idx[")
     uses_atomic? = String.contains?(all_cpu_code, "Atomic[")
     uses_llvm_intrinsic? = String.contains?(all_cpu_code, "llvm_intrinsic[")
+    uses_size_of? = String.contains?(all_cpu_code, "size_of[")
     uses_bitcast? = uses_bitcast? or Regex.match?(~r/(?<!_)\bbitcast\[/, all_cpu_code)
     uses_stack_alloc? = String.contains?(all_cpu_code, "stack_allocation[")
     uses_ext_call? = String.contains?(all_cpu_code, "external_call[")
 
     uses_compilation_target? =
-      (needs_cpu_ctx? and v14?) or String.contains?(all_cpu_code, "CompilationTarget.")
+      needs_cpu_ctx? or String.contains?(all_cpu_code, "CompilationTarget.")
 
     needs_vectorize? = needs_vectorize? or String.contains?(all_cpu_code, "vectorize[")
     needs_simd_width? = needs_vectorize? or String.contains?(all_cpu_code, "simd_width_of[")
@@ -120,7 +124,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
           if(uses_atomic?, do: "from std.atomic import Atomic"),
           if(uses_compilation_target?, do: "from std.sys import CompilationTarget"),
           if(uses_llvm_intrinsic?, do: "from std.sys import llvm_intrinsic"),
-          if(needs_cpu_ctx? and v14?, do: "from std.sys.info import _current_target"),
+          if(uses_size_of?, do: "from std.sys import size_of"),
+          if(needs_cpu_ctx?, do: "from std.sys.info import _current_target"),
           if(needs_simd_width?, do: "from std.sys.info import simd_width_of"),
           if(needs_vectorize?, do: "from std.algorithm import vectorize"),
           layout_import,
@@ -136,11 +141,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     cpu_ctx_alias =
       if needs_cpu_ctx? do
-        if v14? do
-          "comptime _DfmCpuCtx = DeviceContext[CompilationTarget[_mlir_value=_current_target()]()]"
-        else
-          "comptime _DfmCpuCtx = DeviceContext[]"
-        end
+        "comptime _DfmCpuCtx = DeviceContext[CompilationTarget[_mlir_value=_current_target()]()]"
       else
         ""
       end
@@ -151,6 +152,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     [
       imports,
       cpu_ctx_alias,
+      buf_helper,
       par_helper,
       par_copy_helper,
       helper_defs,
@@ -194,6 +196,58 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp uses_flash_attention?(graph) do
     Enum.any?(Graph.all_stages(graph), &match?({:flash_attention, _}, &1))
+  end
+
+  defp emit_cpu_buf_helper do
+    """
+    def _dfm_cpu_alloc_addr(nbytes: Int, zero_init: Bool = False) -> Int:
+        if nbytes < 0:
+            return 0
+        var sz = nbytes if nbytes > 0 else 1
+        var out_ptr = stack_allocation[1, Int]()
+        out_ptr[unsafe_offset=0] = 0
+        var rc = external_call["posix_memalign", c_int](out_ptr, Int(64), sz)
+        if rc != 0:
+            return 0
+        var addr = out_ptr[unsafe_offset=0]
+        if addr == 0:
+            return 0
+        if zero_init:
+            _ = external_call["memset", Pointer[UInt8, MutAnyOrigin]](Pointer[UInt8, MutAnyOrigin](unsafe_from_address=addr), c_int(0), sz)
+        return addr
+
+    def _dfm_cpu_alloc_elems[T: AnyType](count: Int, zero_init: Bool = False) -> Int:
+        if count < 0:
+            return 0
+        var n = count if count > 0 else 1
+        comptime elem_bytes = size_of[T]()
+        if elem_bytes > 0 and n > Int.max // elem_bytes:
+            return 0
+        return _dfm_cpu_alloc_addr(n * elem_bytes, zero_init)
+
+    def _dfm_cpu_free_addr(addr: Int):
+        if addr != 0:
+            external_call["free", NoneType](Pointer[UInt8, MutAnyOrigin](unsafe_from_address=addr))
+
+    struct _DfmCpuBuf[T: AnyType](Movable):
+        var addr: Int
+
+        def __init__(out self):
+            self.addr = 0
+
+        def __init__(out self, count: Int, zero_init: Bool = True):
+            self.addr = _dfm_cpu_alloc_elems[Self.T](count, zero_init)
+
+        def __init__(out self, *, deinit move: Self):
+            self.addr = move.addr
+
+        def __deinit__(deinit self):
+            _dfm_cpu_free_addr(self.addr)
+
+        def ptr(self) -> Pointer[Self.T, MutAnyOrigin]:
+            return Pointer[Self.T, MutAnyOrigin](unsafe_from_address=self.addr)
+    """
+    |> String.trim_trailing()
   end
 
   defp emit_cpu_par_range_helper do
@@ -902,6 +956,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end
 
     """
+    @__allow_legacy_any_origin_fields
     @export("dfm_entry_range")
     def dfm_entry_range(
         inputs: Pointer[UInt64, MutAnyOrigin],
@@ -935,7 +990,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   ## General multi-stage CPU module
 
-  defp emit_multistage_body(graph, v14?) do
+  defp emit_multistage_body(graph) do
     buf_map = build_buffer_map(graph)
 
     input_bindings =
@@ -964,19 +1019,20 @@ defmodule DarkFlameMaster.Codegen.CPU do
     temp_allocs =
       Enum.map_join(graph.temp_buffers, "\n", fn tmp ->
         sc = Types.mojo_scalar(tmp.type)
-        fill = Types.format_literal(0, tmp.type)
         cnt = SymDim.to_mojo_int(SymDim.max_one(tmp.size))
 
         """
-            var _tmp_list_#{tmp.node_id} = List[#{sc}](length=#{cnt}, fill=#{fill})
-            var b_#{tmp.node_id} = Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(_tmp_list_#{tmp.node_id}.unsafe_ptr()))
+            var _tmp_buf_#{tmp.node_id} = _DfmCpuBuf[#{sc}](#{cnt}, True)
+            if _tmp_buf_#{tmp.node_id}.addr == 0:
+                return -1
+            var b_#{tmp.node_id} = _tmp_buf_#{tmp.node_id}.ptr()
         """
         |> String.trim_trailing()
       end)
 
     stage_blocks =
       Enum.map_join(graph.stages, "\n\n", fn stage ->
-        emit_stage(stage, graph.nodes, buf_map, v14?)
+        emit_stage(stage, graph.nodes, buf_map)
       end)
 
     # Copy any output that directly aliases an input or duplicates an earlier output
@@ -1001,10 +1057,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end)
       |> Enum.join("\n")
 
-    # Keep owning temp Lists alive past all stages so ASAP destruction never frees a live unsafe_ptr.
+    # Keep owning temp buffers alive past all stages so ASAP destruction never frees a live pointer.
     temp_keepalives =
       Enum.map_join(graph.temp_buffers, "\n", fn tmp ->
-        "    _ = _tmp_list_#{tmp.node_id}^"
+        "    _ = _tmp_buf_#{tmp.node_id}^"
       end)
 
     cpu_ctx_binding =
@@ -1097,6 +1153,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           |> Enum.map_join("\n", &("    " <> &1))
 
         """
+        @__allow_legacy_any_origin_fields
         @export("dfm_entry")
         def dfm_entry(
             inputs: Pointer[UInt64, MutAnyOrigin],
@@ -1113,6 +1170,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
         """
       else
         """
+        @__allow_legacy_any_origin_fields
         @export("dfm_entry")
         def dfm_entry(
             inputs: Pointer[UInt64, MutAnyOrigin],
@@ -1142,7 +1200,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   ## Stage Emitters
 
-  defp emit_stage({:fused_elem, st}, all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:fused_elem, st}, all_nodes, _buf_map) do
     if SymDim.static_eq?(st.size, 0) do
       "    # stage #{st.id}: empty fused elementwise"
     else
@@ -1159,7 +1217,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
-  defp emit_stage({:view_alias, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:view_alias, st}, _all_nodes, _buf_map) do
     elem_off = Map.get(st, :elem_offset, 0)
 
     if SymDim.static_eq?(elem_off, 0) do
@@ -1173,153 +1231,153 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
-  defp emit_stage({:reduce, st}, all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:reduce, st}, all_nodes, _buf_map) do
     emit_reduce(st, all_nodes)
   end
 
-  defp emit_stage({:arg_reduce, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:arg_reduce, st}, _all_nodes, _buf_map) do
     emit_arg_reduce(st)
   end
 
-  defp emit_stage({:custom_reduce, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:custom_reduce, st}, _all_nodes, _buf_map) do
     emit_custom_reduce(st)
   end
 
-  defp emit_stage({:window_reduce, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:window_reduce, st}, _all_nodes, _buf_map) do
     emit_window_reduce(st)
   end
 
-  defp emit_stage({:custom_window_reduce, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:custom_window_reduce, st}, _all_nodes, _buf_map) do
     emit_custom_window_reduce(st)
   end
 
-  defp emit_stage({:window_scatter, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:window_scatter, st}, _all_nodes, _buf_map) do
     emit_window_scatter(st)
   end
 
-  defp emit_stage({:sort, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:sort, st}, _all_nodes, _buf_map) do
     emit_sort(st)
   end
 
-  defp emit_stage({:conv, st}, all_nodes, _buf_map, v14?) do
-    emit_conv(st, all_nodes, v14?)
+  defp emit_stage({:conv, st}, all_nodes, _buf_map) do
+    emit_conv(st, all_nodes)
   end
 
-  defp emit_stage({:triangular_solve, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:triangular_solve, st}, _all_nodes, _buf_map) do
     emit_triangular_solve(st)
   end
 
-  defp emit_stage({:fft, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:fft, st}, _all_nodes, _buf_map) do
     emit_fft(st)
   end
 
-  defp emit_stage({:eigh, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:eigh, st}, _all_nodes, _buf_map) do
     emit_eigh(st)
   end
 
-  defp emit_stage({:svd, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:svd, st}, _all_nodes, _buf_map) do
     emit_svd(st)
   end
 
-  defp emit_stage({:quant_quantize, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:quant_quantize, st}, _all_nodes, _buf_map) do
     emit_cpu_quant_quantize(st)
   end
 
-  defp emit_stage({:quant_dequantize, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:quant_dequantize, st}, _all_nodes, _buf_map) do
     emit_cpu_quant_dequantize(st)
   end
 
-  defp emit_stage({:quant_matmul, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:quant_matmul, st}, _all_nodes, _buf_map) do
     emit_cpu_quant_matmul(st)
   end
 
-  defp emit_stage({:dot, st}, _all_nodes, _buf_map, v14?) do
+  defp emit_stage({:dot, st}, _all_nodes, _buf_map) do
     cond do
-      simple_float_gemm?(st) -> emit_linalg_gemm_2d(st, v14?)
-      batched_float_gemm?(st) -> emit_linalg_batched_gemm(st, v14?)
+      simple_float_gemm?(st) -> emit_linalg_gemm_2d(st)
+      batched_float_gemm?(st) -> emit_linalg_batched_gemm(st)
       simple_gemm?(st) -> emit_gemm_2d(st)
       batched_gemm?(st) -> emit_batched_gemm(st)
       true -> emit_general_dot(st)
     end
   end
 
-  defp emit_stage({:dot_fused, st}, all_nodes, _buf_map, v14?) do
-    emit_linalg_gemm_2d_fused(st, all_nodes, v14?)
+  defp emit_stage({:dot_fused, st}, all_nodes, _buf_map) do
+    emit_linalg_gemm_2d_fused(st, all_nodes)
   end
 
-  defp emit_stage({:rms_norm, st}, all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:rms_norm, st}, all_nodes, _buf_map) do
     emit_cpu_rms_norm(st, all_nodes)
   end
 
-  defp emit_stage({:layer_norm, st}, all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:layer_norm, st}, all_nodes, _buf_map) do
     emit_cpu_layer_norm(st, all_nodes)
   end
 
-  defp emit_stage({:cross_entropy_soft, st}, all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:cross_entropy_soft, st}, all_nodes, _buf_map) do
     emit_cpu_cross_entropy_soft(st, all_nodes)
   end
 
-  defp emit_stage({:cross_entropy_idx, st}, all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:cross_entropy_idx, st}, all_nodes, _buf_map) do
     emit_cpu_cross_entropy_idx(st, all_nodes)
   end
 
-  defp emit_stage({:rope, st}, all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:rope, st}, all_nodes, _buf_map) do
     emit_cpu_rope(st, all_nodes)
   end
 
-  defp emit_stage({:split_elem, st}, all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:split_elem, st}, all_nodes, _buf_map) do
     emit_cpu_split_elem(st, all_nodes)
   end
 
-  defp emit_stage({:softmax, st}, all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:softmax, st}, all_nodes, _buf_map) do
     emit_cpu_softmax(st, all_nodes)
   end
 
-  defp emit_stage({:flash_attention, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:flash_attention, st}, _all_nodes, _buf_map) do
     emit_cpu_flash_attention(st)
   end
 
-  defp emit_stage({:transpose, st}, all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:transpose, st}, all_nodes, _buf_map) do
     emit_transpose(st, all_nodes)
   end
 
-  defp emit_stage({:slice, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:slice, st}, _all_nodes, _buf_map) do
     emit_slice(st)
   end
 
-  defp emit_stage({:put_slice, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:put_slice, st}, _all_nodes, _buf_map) do
     emit_put_slice(st)
   end
 
-  defp emit_stage({:reverse, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:reverse, st}, _all_nodes, _buf_map) do
     emit_reverse(st)
   end
 
-  defp emit_stage({:pad, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:pad, st}, _all_nodes, _buf_map) do
     emit_pad(st)
   end
 
-  defp emit_stage({:gather, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:gather, st}, _all_nodes, _buf_map) do
     emit_gather(st)
   end
 
-  defp emit_stage({:indexed_scatter, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:indexed_scatter, st}, _all_nodes, _buf_map) do
     emit_indexed_scatter(st)
   end
 
-  defp emit_stage({:concatenate, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:concatenate, st}, _all_nodes, _buf_map) do
     emit_concatenate(st)
   end
 
-  defp emit_stage({:cond, st}, all_nodes, buf_map, v14?) do
-    emit_cond(st, all_nodes, buf_map, v14?)
+  defp emit_stage({:cond, st}, all_nodes, buf_map) do
+    emit_cond(st, all_nodes, buf_map)
   end
 
-  defp emit_stage({:while, st}, all_nodes, buf_map, v14?) do
-    emit_while(st, all_nodes, buf_map, v14?)
+  defp emit_stage({:while, st}, all_nodes, buf_map) do
+    emit_while(st, all_nodes, buf_map)
   end
 
-  defp emit_stage({:custom_kernel, st}, _all_nodes, _buf_map, _v14?) do
+  defp emit_stage({:custom_kernel, st}, _all_nodes, _buf_map) do
     kname = "_dfm_custom_cpu_#{st.id}_#{st.spec.cpu_symbol}"
     dyn_args = Enum.map(st.spec.dynamic_args, &SymDim.to_mojo_i64/1)
     call_args = Enum.join(Enum.map(st.inputs ++ st.outputs, &"b_#{&1}") ++ dyn_args, ", ")
@@ -1700,7 +1758,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
               "1",
               "_rnw_#{st.id}",
               nil,
-              "            "
+              "        "
             )
 
           """
@@ -1708,16 +1766,16 @@ defmodule DarkFlameMaster.Codegen.CPU do
               var _rtot_#{st.id} = #{red_sz_e}
               if _rtot_#{st.id} >= 32768:
                   var _rnw_#{st.id} = min(_dfm_nw, max(1, _rtot_#{st.id} // 8192))
-                  var _parts_raw_#{st.id} = alloc(Layout[#{acc_sc}](count=_rnw_#{st.id})).unsafe_leak()
-                  var _parts_#{st.id} = Pointer[#{acc_sc}, MutAnyOrigin](unsafe_from_address=Int(_parts_raw_#{st.id}))
-                  try:
+                  var _parts_buf_#{st.id} = _DfmCpuBuf[#{acc_sc}](_rnw_#{st.id}, False)
+                  if _parts_buf_#{st.id}.addr == 0:
+                      return -1
+                  var _parts_#{st.id} = _parts_buf_#{st.id}.ptr()
           #{full_par_block}
-                      var _acc = _parts_#{st.id}[unsafe_offset=0]
-                      for _pi in range(1, _rnw_#{st.id}):
-                          #{combine_up}
-                      b_#{st.out_node}[unsafe_offset=0] = #{out_val}
-                  finally:
-                      _parts_raw_#{st.id}.unsafe_free()
+                  var _acc = _parts_#{st.id}[unsafe_offset=0]
+                  for _pi in range(1, _rnw_#{st.id}):
+                      #{combine_up}
+                  b_#{st.out_node}[unsafe_offset=0] = #{out_val}
+                  _ = _parts_buf_#{st.id}^
               elif _rtot_#{st.id} > 0:
                   var _base = 0
                   var _acc = #{first_val}
@@ -2342,7 +2400,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     |> String.trim_trailing()
   end
 
-  defp emit_conv(st, all_nodes, v14?) do
+  defp emit_conv(st, all_nodes) do
     in_dims = Tuple.to_list(st.input_shape)
     ker_dims = Tuple.to_list(st.kernel_shape)
     out_dims = Tuple.to_list(st.out_shape)
@@ -2562,7 +2620,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       p_e = SymDim.to_mojo_int(p_dim)
 
       mm_direct =
-        cpu_matmul_call(v14?, false, "_ctc_#{st.id}", "_cta_#{st.id}", "_ctb_#{st.id}")
+        cpu_matmul_call(false, "_ctc_#{st.id}", "_cta_#{st.id}", "_ctb_#{st.id}")
 
       direct_mm_lines = fn ind ->
         """
@@ -2578,13 +2636,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
         case st.type do
           {:bf, 16} ->
             f32_call =
-              cpu_matmul_call(v14?, false, "_ctcf_#{st.id}", "_ctaf_#{st.id}", "_ctbf_#{st.id}")
+              cpu_matmul_call(false, "_ctcf_#{st.id}", "_ctaf_#{st.id}", "_ctbf_#{st.id}")
 
             """
                             comptime if CompilationTarget.is_macos() and CompilationTarget.is_apple_silicon():
-                                var _caf_#{st.id} = alloc(Layout[Float32](count=_co_#{st.id} * _kd_#{st.id})).unsafe_leak()
-                                var _cbf_#{st.id} = alloc(Layout[Float32](count=_kd_#{st.id} * _p_#{st.id})).unsafe_leak()
-                                var _ccf_#{st.id} = alloc(Layout[Float32](count=_co_#{st.id} * _p_#{st.id})).unsafe_leak()
+                                var _caf_#{st.id} = alloc(Layout[Float32](length=_co_#{st.id} * _kd_#{st.id})).unsafe_leak()
+                                var _cbf_#{st.id} = alloc(Layout[Float32](length=_kd_#{st.id} * _p_#{st.id})).unsafe_leak()
+                                var _ccf_#{st.id} = alloc(Layout[Float32](length=_co_#{st.id} * _p_#{st.id})).unsafe_leak()
                                 try:
                                     var _cap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_caf_#{st.id}))
                                     var _cbp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cbf_#{st.id}))
@@ -2614,13 +2672,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
           {:f, 16} ->
             f32_call =
-              cpu_matmul_call(v14?, false, "_ctcf_#{st.id}", "_ctaf_#{st.id}", "_ctbf_#{st.id}")
+              cpu_matmul_call(false, "_ctcf_#{st.id}", "_ctaf_#{st.id}", "_ctbf_#{st.id}")
 
             """
                             comptime if CompilationTarget.is_macos() and CompilationTarget.is_apple_silicon():
-                                var _caf_#{st.id} = alloc(Layout[Float32](count=_co_#{st.id} * _kd_#{st.id})).unsafe_leak()
-                                var _cbf_#{st.id} = alloc(Layout[Float32](count=_kd_#{st.id} * _p_#{st.id})).unsafe_leak()
-                                var _ccf_#{st.id} = alloc(Layout[Float32](count=_co_#{st.id} * _p_#{st.id})).unsafe_leak()
+                                var _caf_#{st.id} = alloc(Layout[Float32](length=_co_#{st.id} * _kd_#{st.id})).unsafe_leak()
+                                var _cbf_#{st.id} = alloc(Layout[Float32](length=_kd_#{st.id} * _p_#{st.id})).unsafe_leak()
+                                var _ccf_#{st.id} = alloc(Layout[Float32](length=_co_#{st.id} * _p_#{st.id})).unsafe_leak()
                                 try:
                                     var _cap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_caf_#{st.id}))
                                     var _cbp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cbf_#{st.id}))
@@ -2746,7 +2804,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
               var _in_hw_#{st.id} = _hin_#{st.id} * _win_#{st.id}
               var _in_chw_#{st.id} = _ci_#{st.id} * _in_hw_#{st.id}
               var _out_cp_#{st.id} = _co_#{st.id} * _p_#{st.id}
-              var _col_raw_#{st.id} = alloc(Layout[#{sc}](count=_kd_#{st.id} * _p_#{st.id})).unsafe_leak()
+              var _col_raw_#{st.id} = alloc(Layout[#{sc}](length=_kd_#{st.id} * _p_#{st.id})).unsafe_leak()
               var _col_#{st.id} = Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(_col_raw_#{st.id}))
               try:
                   for _bn_#{st.id} in range(_n_#{st.id}):
@@ -4069,7 +4127,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     """
         # stage #{st.id}: fused CPU FlashAttention (#{st.layout}, mask=#{st.mask_kind})
-        _dfm_cpu_flash_attention[#{dt}, #{bshd_str}, #{k_tr_str}, #{causal_str}, #{has_mask_str}, #{mask_batched_str}](b_#{st.q}, b_#{st.k}, b_#{st.v}, #{mask_arg}, b_#{st.out_node}, #{b_e}, #{hq_e}, #{hkv_e}, #{sq_e}, #{skv_e}, #{d_e}, #{scale_lit}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
+        if _dfm_cpu_flash_attention[#{dt}, #{bshd_str}, #{k_tr_str}, #{causal_str}, #{has_mask_str}, #{mask_batched_str}](b_#{st.q}, b_#{st.k}, b_#{st.v}, #{mask_arg}, b_#{st.out_node}, #{b_e}, #{hq_e}, #{hkv_e}, #{sq_e}, #{skv_e}, #{d_e}, #{scale_lit}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
+            return -1
     """
     |> String.trim_trailing()
   end
@@ -4099,17 +4158,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
         nw: Int,
         par_fn: Int,
         par_ctx: Int,
-    ):
+    ) -> c_int:
         var total_rows = b_sz * h_q * s_q
         if total_rows <= 0 or d_dim <= 0:
-            return
+            return 0
         if s_kv <= 0:
             var total_out = total_rows * d_dim
             for idx in range(total_out):
                 out_ptr[unsafe_offset=idx] = Scalar[DT](0)
-            return
+            return 0
 
-        var args = stack_allocation[12, Int64]()
+        var err_flag = stack_allocation[1, Atomic[Int64]]()
+        err_flag.unsafe_write(Atomic[Int64](0))
+        var args = stack_allocation[13, Int64]()
         args[unsafe_offset=0] = Int64(Int(q_ptr))
         args[unsafe_offset=1] = Int64(Int(k_ptr))
         args[unsafe_offset=2] = Int64(Int(v_ptr))
@@ -4123,6 +4184,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
         var sc_bits = Float32(scale)
         args[unsafe_offset=10] = Int64(Pointer(to=sc_bits).unsafe_bitcast[Int32]()[])
         args[unsafe_offset=11] = Int64(h_q // max(1, h_kv))
+        args[unsafe_offset=12] = Int64(Int(err_flag))
         var args_p = Pointer[Int64, MutAnyOrigin](unsafe_from_address=Int(args))
 
         def _fa_worker(rs64: Int64, re64: Int64, a: Pointer[Int64, MutAnyOrigin]):
@@ -4141,17 +4203,20 @@ defmodule DarkFlameMaster.Codegen.CPU do
             var sc_i32 = Int32(a[unsafe_offset=10])
             var l_scale = Pointer(to=sc_i32).unsafe_bitcast[Float32]()[]
             var l_group = Int(a[unsafe_offset=11])
+            var err_p = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(a[unsafe_offset=12]))
 
             var q_stk = stack_allocation[256, Float32]()
             var o_stk = stack_allocation[256, Float32]()
-            var heap_qo = List[Float32]()
+            var heap_qo = _DfmCpuBuf[Float32]()
             var q_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(q_stk))
             var o_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(o_stk))
             if l_d > 256:
-                heap_qo = List[Float32](length=l_d * 2, fill=Float32(0.0))
-                var h_base = Int(heap_qo.unsafe_ptr())
-                q_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=h_base)
-                o_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=h_base + l_d * 4)
+                heap_qo = _DfmCpuBuf[Float32](l_d * 2, True)
+                if heap_qo.addr == 0:
+                    err_p[].store(Int64(1))
+                    return
+                q_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=heap_qo.addr)
+                o_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=heap_qo.addr + l_d * 4)
 
             for row_id in range(Int(rs64), Int(re64)):
                 var bi = row_id // (l_hq * l_sq)
@@ -4272,6 +4337,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
             _dfm_cpu_par_range(par_fn, par_ctx, total_rows, chunk, min(nw, total_rows), _fa_worker, args_p)
         else:
             _fa_worker(0, Int64(total_rows), args_p)
+        if err_flag[].load() != 0:
+            return -1
+        return 0
     """
     |> String.trim_trailing()
   end
@@ -4493,31 +4561,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
-  defp cpu_matmul_call(v14?, transpose_b?, tc, ta, tb, ep_fn \\ nil) do
+  defp cpu_matmul_call(transpose_b?, tc, ta, tb, ep_fn \\ nil) do
     cond do
-      v14? and transpose_b? and ep_fn ->
+      transpose_b? and ep_fn ->
         "matmul[transpose_b=True](#{tc}, #{ta}, #{tb}, #{ep_fn}, _cpu_ctx[])"
 
-      v14? and ep_fn ->
+      ep_fn ->
         "matmul(#{tc}, #{ta}, #{tb}, #{ep_fn}, _cpu_ctx[])"
 
-      v14? and transpose_b? ->
+      transpose_b? ->
         "matmul[transpose_b=True](#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
 
-      v14? ->
-        "matmul(#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
-
-      transpose_b? and ep_fn ->
-        "matmul[transpose_b=True, target=\"cpu\", elementwise_compute_lambda_fn=#{ep_fn}](#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
-
-      ep_fn ->
-        "matmul[target=\"cpu\", elementwise_compute_lambda_fn=#{ep_fn}](#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
-
-      transpose_b? ->
-        "matmul[transpose_b=True, target=\"cpu\"](#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
-
       true ->
-        "matmul[target=\"cpu\"](#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
+        "matmul(#{tc}, #{ta}, #{tb}, _cpu_ctx[])"
     end
   end
 
@@ -4530,14 +4586,14 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
-  defp emit_linalg_gemm_2d(st, v14?) do
+  defp emit_linalg_gemm_2d(st) do
     {m, k} = st.lhs_shape
     transpose_b? = simple_transpose_b?(st)
     n = if transpose_b?, do: elem(st.rhs_shape, 0), else: elem(st.rhs_shape, 1)
     b_dims = if transpose_b?, do: [n, k], else: [k, n]
 
     direct_call =
-      cpu_matmul_call(v14?, transpose_b?, "_tc_#{st.id}", "_ta_#{st.id}", "_tb_#{st.id}")
+      cpu_matmul_call(transpose_b?, "_tc_#{st.id}", "_ta_#{st.id}", "_tb_#{st.id}")
 
     direct_body = fn ind ->
       """
@@ -4560,13 +4616,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
         mn_e = SymDim.to_mojo_int(SymDim.mul(m, n))
 
         f32_call =
-          cpu_matmul_call(v14?, transpose_b?, "_tcf_#{st.id}", "_taf_#{st.id}", "_tbf_#{st.id}")
+          cpu_matmul_call(transpose_b?, "_tcf_#{st.id}", "_taf_#{st.id}", "_tbf_#{st.id}")
 
         amx_body = fn ind ->
           """
-          #{ind}var _af_#{st.id} = alloc(Layout[Float32](count=#{mk_e})).unsafe_leak()
-          #{ind}var _bf_#{st.id} = alloc(Layout[Float32](count=#{kn_e})).unsafe_leak()
-          #{ind}var _cf_#{st.id} = alloc(Layout[Float32](count=#{mn_e})).unsafe_leak()
+          #{ind}var _af_#{st.id} = alloc(Layout[Float32](length=#{mk_e})).unsafe_leak()
+          #{ind}var _bf_#{st.id} = alloc(Layout[Float32](length=#{kn_e})).unsafe_leak()
+          #{ind}var _cf_#{st.id} = alloc(Layout[Float32](length=#{mn_e})).unsafe_leak()
           #{ind}try:
           #{ind}    var _ap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_af_#{st.id}))
           #{ind}    var _bp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_bf_#{st.id}))
@@ -4642,7 +4698,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     "    # stage #{st.id}: MAX linalg.matmul CPU\n" <> block
   end
 
-  defp emit_linalg_gemm_2d_fused(st, all_nodes, v14?) do
+  defp emit_linalg_gemm_2d_fused(st, all_nodes) do
     dot = st.dot
     {m, k} = dot.lhs_shape
     transpose_b? = simple_transpose_b?(dot)
@@ -4650,11 +4706,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
     b_dims = if transpose_b?, do: [n, k], else: [k, n]
 
     ptr_fn = fn id -> "b_#{id}" end
-    {_captured_ids, ep_fn_code} = Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "    ", v14?)
+    {_captured_ids, ep_fn_code} = Ops.emit_matmul_epilogue_fn(st, all_nodes, ptr_fn, "    ")
 
     direct_call =
       cpu_matmul_call(
-        v14?,
         transpose_b?,
         "_tc_#{st.id}",
         "_ta_#{st.id}",
@@ -4686,7 +4741,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
         f32_call =
           cpu_matmul_call(
-            v14?,
             transpose_b?,
             "_tcf_#{st.id}",
             "_taf_#{st.id}",
@@ -4696,9 +4750,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
         amx_body = fn ind ->
           """
-          #{ind}var _af_#{st.id} = alloc(Layout[Float32](count=#{mk_e})).unsafe_leak()
-          #{ind}var _bf_#{st.id} = alloc(Layout[Float32](count=#{kn_e})).unsafe_leak()
-          #{ind}var _cf_#{st.id} = alloc(Layout[Float32](count=#{mn_e})).unsafe_leak()
+          #{ind}var _af_#{st.id} = alloc(Layout[Float32](length=#{mk_e})).unsafe_leak()
+          #{ind}var _bf_#{st.id} = alloc(Layout[Float32](length=#{kn_e})).unsafe_leak()
+          #{ind}var _cf_#{st.id} = alloc(Layout[Float32](length=#{mn_e})).unsafe_leak()
           #{ind}try:
           #{ind}    var _ap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_af_#{st.id}))
           #{ind}    var _bp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_bf_#{st.id}))
@@ -4753,7 +4807,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     Enum.join([header, ep_fn_code, call_block], "\n")
   end
 
-  defp emit_linalg_batched_gemm(st, v14?) do
+  defp emit_linalg_batched_gemm(st) do
     dims1 = Tuple.to_list(st.lhs_shape)
     dims2 = Tuple.to_list(st.rhs_shape)
     nb = length(st.b1)
@@ -4765,19 +4819,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
     b_dims = if transpose_b?, do: [batch_total, n, k], else: [batch_total, k, n]
 
     bmm_call =
-      cond do
-        v14? and transpose_b? ->
-          "batched_matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"
-
-        v14? ->
-          "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"
-
-        transpose_b? ->
-          "batched_matmul[transpose_b=True, target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"
-
-        true ->
-          "batched_matmul[target=\"cpu\"](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"
-      end
+      if transpose_b?,
+        do:
+          "batched_matmul[transpose_b=True](_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])",
+        else: "batched_matmul(_tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, context=_cpu_ctx[])"
 
     direct_body = fn ind ->
       """
@@ -4803,29 +4848,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
         b_dims_2d = if transpose_b?, do: [n, k], else: [k, n]
 
         mm_no_ctx =
-          cond do
-            v14? and transpose_b? ->
-              "matmul[transpose_b=True](_tcf, _taf, _tbf)"
-
-            v14? ->
-              "matmul(_tcf, _taf, _tbf)"
-
-            transpose_b? ->
-              "matmul[transpose_b=True, target=\"cpu\"](_tcf, _taf, _tbf)"
-
-            true ->
-              "matmul[target=\"cpu\"](_tcf, _taf, _tbf)"
-          end
+          if transpose_b?,
+            do: "matmul[transpose_b=True](_tcf, _taf, _tbf)",
+            else: "matmul(_tcf, _taf, _tbf)"
 
         mm_with_ctx =
-          cpu_matmul_call(v14?, transpose_b?, "_tcf_#{st.id}", "_taf_#{st.id}", "_tbf_#{st.id}")
+          cpu_matmul_call(transpose_b?, "_tcf_#{st.id}", "_taf_#{st.id}", "_tbf_#{st.id}")
 
         amx_par_body = fn ind ->
           bmm_worker_body =
             """
-            var _af = alloc(Layout[Float32](count=#{mk_e})).unsafe_leak()
-            var _bf = alloc(Layout[Float32](count=#{kn_e})).unsafe_leak()
-            var _cf = alloc(Layout[Float32](count=#{mn_e})).unsafe_leak()
+            var _af = alloc(Layout[Float32](length=#{mk_e})).unsafe_leak()
+            var _bf = alloc(Layout[Float32](length=#{kn_e})).unsafe_leak()
+            var _cf = alloc(Layout[Float32](length=#{mn_e})).unsafe_leak()
             var _ap = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_af))
             var _bp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_bf))
             var _cp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cf))
@@ -4868,7 +4903,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           #{ind}var _pa_#{st.id} = Int(b_#{st.lhs})
           #{ind}var _pb_#{st.id} = Int(b_#{st.rhs})
           #{ind}var _pc_#{st.id} = Int(b_#{st.out_node})
-          #{ind}var _err_raw_#{st.id} = alloc(Layout[Atomic[Int64]](count=1)).unsafe_leak()
+          #{ind}var _err_raw_#{st.id} = alloc(Layout[Atomic[Int64]](length=1)).unsafe_leak()
           #{ind}_err_raw_#{st.id}.unsafe_write(Atomic[Int64](0))
           #{ind}var _err_#{st.id} = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(_err_raw_#{st.id}))
           #{bmm_par_block}
@@ -4885,22 +4920,24 @@ defmodule DarkFlameMaster.Codegen.CPU do
           #{ind}var _pa_#{st.id} = Int(b_#{st.lhs})
           #{ind}var _pb_#{st.id} = Int(b_#{st.rhs})
           #{ind}var _pc_#{st.id} = Int(b_#{st.out_node})
-          #{ind}var _af_#{st.id} = alloc(Layout[Float32](count=#{mk_e})).unsafe_leak()
-          #{ind}var _bf_#{st.id} = alloc(Layout[Float32](count=#{kn_e})).unsafe_leak()
-          #{ind}var _cf_#{st.id} = alloc(Layout[Float32](count=#{mn_e})).unsafe_leak()
-          #{ind}var _ap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_af_#{st.id}))
-          #{ind}var _bp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_bf_#{st.id}))
-          #{ind}var _cp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cf_#{st.id}))
-          #{ind}var _taf_#{st.id} = TileTensor(_ap_#{st.id}, #{SymDim.to_mojo_row_major([m, k])})
-          #{ind}var _tbf_#{st.id} = TileTensor(_bp_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)})
-          #{ind}var _tcf_#{st.id} = TileTensor(_cp_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
-          #{ind}for _bi_#{st.id} in range(#{b_e}):
-          #{ind}    _dfm_cpu_cast_pair_to_f32[#{dt}](Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pa_#{st.id} + _bi_#{st.id} * (#{mk_e}) * 2), _ap_#{st.id}, #{mk_e}, Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pb_#{st.id} + _bi_#{st.id} * (#{kn_e}) * 2), _bp_#{st.id}, #{kn_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
-          #{ind}    #{mm_with_ctx}
-          #{ind}    _dfm_cpu_cast_from_f32[#{dt}](_cp_#{st.id}, Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pc_#{st.id} + _bi_#{st.id} * (#{mn_e}) * 2), #{mn_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
-          #{ind}_af_#{st.id}.unsafe_free()
-          #{ind}_bf_#{st.id}.unsafe_free()
-          #{ind}_cf_#{st.id}.unsafe_free()
+          #{ind}var _af_#{st.id} = alloc(Layout[Float32](length=#{mk_e})).unsafe_leak()
+          #{ind}var _bf_#{st.id} = alloc(Layout[Float32](length=#{kn_e})).unsafe_leak()
+          #{ind}var _cf_#{st.id} = alloc(Layout[Float32](length=#{mn_e})).unsafe_leak()
+          #{ind}try:
+          #{ind}    var _ap_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_af_#{st.id}))
+          #{ind}    var _bp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_bf_#{st.id}))
+          #{ind}    var _cp_#{st.id} = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(_cf_#{st.id}))
+          #{ind}    var _taf_#{st.id} = TileTensor(_ap_#{st.id}, #{SymDim.to_mojo_row_major([m, k])})
+          #{ind}    var _tbf_#{st.id} = TileTensor(_bp_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)})
+          #{ind}    var _tcf_#{st.id} = TileTensor(_cp_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
+          #{ind}    for _bi_#{st.id} in range(#{b_e}):
+          #{ind}        _dfm_cpu_cast_pair_to_f32[#{dt}](Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pa_#{st.id} + _bi_#{st.id} * (#{mk_e}) * 2), _ap_#{st.id}, #{mk_e}, Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pb_#{st.id} + _bi_#{st.id} * (#{kn_e}) * 2), _bp_#{st.id}, #{kn_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
+          #{ind}        #{mm_with_ctx}
+          #{ind}        _dfm_cpu_cast_from_f32[#{dt}](_cp_#{st.id}, Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_pc_#{st.id} + _bi_#{st.id} * (#{mn_e}) * 2), #{mn_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
+          #{ind}finally:
+          #{ind}    _af_#{st.id}.unsafe_free()
+          #{ind}    _bf_#{st.id}.unsafe_free()
+          #{ind}    _cf_#{st.id}.unsafe_free()
           """
           |> String.trim_trailing()
         end
@@ -5726,19 +5763,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   ## Control Flow (:cond and :while)
 
-  defp emit_cond(st, all_nodes, buf_map, v14?) do
+  defp emit_cond(st, all_nodes, buf_map) do
     header = "    # stage #{st.id}: cond (#{length(st.clauses)} clause(s))"
-    body = emit_cond_chain(st.clauses, st.else_sub, st.outputs, all_nodes, buf_map, v14?, 0)
+    body = emit_cond_chain(st.clauses, st.else_sub, st.outputs, all_nodes, buf_map, 0)
     header <> "\n" <> body
   end
 
-  defp emit_cond_chain([], else_sub, out_ids, all_nodes, buf_map, v14?, depth) do
+  defp emit_cond_chain([], else_sub, out_ids, all_nodes, buf_map, depth) do
     pad = String.duplicate("    ", depth)
-    branch_code = emit_cpu_subgraph(else_sub, out_ids, all_nodes, buf_map, v14?)
+    branch_code = emit_cpu_subgraph(else_sub, out_ids, all_nodes, buf_map)
     indent_block(branch_code, pad)
   end
 
-  defp emit_cond_chain([clause | rest], else_sub, out_ids, all_nodes, buf_map, v14?, depth) do
+  defp emit_cond_chain([clause | rest], else_sub, out_ids, all_nodes, buf_map, depth) do
     pad = String.duplicate("    ", depth)
     [pred_id] = clause.pred_sub.output_ids
     pred_node = Map.fetch!(all_nodes, pred_id)
@@ -5755,7 +5792,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end
 
     pred_allocs = emit_cpu_local_allocs(clause.pred_sub.local_buffers)
-    pred_stages = emit_cpu_stage_list(clause.pred_sub.stages, all_nodes, buf_map, v14?)
+    pred_stages = emit_cpu_stage_list(clause.pred_sub.stages, all_nodes, buf_map)
     pred_keepalives = emit_cpu_local_keepalives(clause.pred_sub.local_buffers)
 
     pred_code =
@@ -5768,8 +5805,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
-    then_code = emit_cpu_subgraph(clause.branch_sub, out_ids, all_nodes, buf_map, v14?)
-    else_code = emit_cond_chain(rest, else_sub, out_ids, all_nodes, buf_map, v14?, depth + 1)
+    then_code = emit_cpu_subgraph(clause.branch_sub, out_ids, all_nodes, buf_map)
+    else_code = emit_cond_chain(rest, else_sub, out_ids, all_nodes, buf_map, depth + 1)
 
     [
       indent_block(pred_code, pad),
@@ -5782,7 +5819,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     |> Enum.join("\n")
   end
 
-  defp emit_while(st, all_nodes, buf_map, v14?) do
+  defp emit_while(st, all_nodes, buf_map) do
     [cond_out_id] = st.cond_sub.output_ids
     cond_node = Map.fetch!(all_nodes, cond_out_id)
 
@@ -5814,8 +5851,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
-    cond_stages = emit_cpu_stage_list(st.cond_sub.stages, all_nodes, buf_map, v14?)
-    body_stages = emit_cpu_stage_list(st.body_sub.stages, all_nodes, buf_map, v14?)
+    cond_stages = emit_cpu_stage_list(st.cond_sub.stages, all_nodes, buf_map)
+    body_stages = emit_cpu_stage_list(st.body_sub.stages, all_nodes, buf_map)
 
     step_copies =
       Enum.zip(st.body_sub.output_ids, st.state_ids)
@@ -5859,9 +5896,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
     |> Enum.join("\n")
   end
 
-  defp emit_cpu_subgraph(sub, target_out_ids, all_nodes, buf_map, v14?) do
+  defp emit_cpu_subgraph(sub, target_out_ids, all_nodes, buf_map) do
     allocs = emit_cpu_local_allocs(sub.local_buffers)
-    stages = emit_cpu_stage_list(sub.stages, all_nodes, buf_map, v14?)
+    stages = emit_cpu_stage_list(sub.stages, all_nodes, buf_map)
 
     copies =
       Enum.zip(sub.output_ids, target_out_ids)
@@ -5883,19 +5920,20 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
-  defp emit_cpu_stage_list(stages, all_nodes, buf_map, v14?) do
-    Enum.map_join(stages, "\n", &emit_stage(&1, all_nodes, buf_map, v14?))
+  defp emit_cpu_stage_list(stages, all_nodes, buf_map) do
+    Enum.map_join(stages, "\n", &emit_stage(&1, all_nodes, buf_map))
   end
 
   defp emit_cpu_local_allocs(buffers) do
     Enum.map_join(buffers, "\n", fn tmp ->
       sc = Types.mojo_scalar(tmp.type)
-      fill = Types.format_literal(0, tmp.type)
       cnt = SymDim.to_mojo_int(SymDim.max_one(tmp.size))
 
       """
-          var _tmp_list_#{tmp.node_id} = List[#{sc}](length=#{cnt}, fill=#{fill})
-          var b_#{tmp.node_id} = Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(_tmp_list_#{tmp.node_id}.unsafe_ptr()))
+          var _tmp_buf_#{tmp.node_id} = _DfmCpuBuf[#{sc}](#{cnt}, True)
+          if _tmp_buf_#{tmp.node_id}.addr == 0:
+              return -1
+          var b_#{tmp.node_id} = _tmp_buf_#{tmp.node_id}.ptr()
       """
       |> String.trim_trailing()
     end)
@@ -5903,7 +5941,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_cpu_local_keepalives(buffers) do
     Enum.map_join(buffers, "\n", fn tmp ->
-      "    _ = _tmp_list_#{tmp.node_id}^"
+      "    _ = _tmp_buf_#{tmp.node_id}^"
     end)
   end
 
@@ -5965,9 +6003,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 var m_blocks = (m + 3) >> 2
                 var nw = max(1, max_nw)
 
-                var bp_raw = alloc(Layout[BFloat16](count=n_blocks * k_steps * 32)).unsafe_leak()
+                var bp_raw = alloc(Layout[BFloat16](length=n_blocks * k_steps * 32)).unsafe_leak()
                 var bp = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=Int(bp_raw))
-                var ap_raw = alloc(Layout[BFloat16](count=m_blocks * k_steps * 16)).unsafe_leak()
+                var ap_raw = alloc(Layout[BFloat16](length=m_blocks * k_steps * 16)).unsafe_leak()
                 var ap = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=Int(ap_raw))
 
                 var total_pack = n_blocks + m_blocks
@@ -6534,20 +6572,24 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 var xs_stk = stack_allocation[256, Float32]()
                 var vis_stk = stack_allocation[128, Int32]()
                 var use_stk = (x_elems <= 4096) and (total_grp <= 128)
-                var heap_q = List[Int8]()
-                var heap_xs = List[Float32]()
-                var heap_vis = List[Int32]()
+                var heap_q = _DfmCpuBuf[Int8]()
+                var heap_xs = _DfmCpuBuf[Float32]()
+                var heap_vis = _DfmCpuBuf[Int32]()
                 var q_base = q_stk.unsafe_origin_cast[MutAnyOrigin]()
                 var xs_base = xs_stk.unsafe_origin_cast[MutAnyOrigin]()
                 var vis_ptr = vis_stk.unsafe_origin_cast[MutAnyOrigin]()
                 if not use_stk:
-                    heap_q = List[Int8](length=2 * x_elems, fill=Int8(0))
-                    heap_xs = List[Float32](length=2 * total_grp, fill=Float32(0.0))
-                    q_base = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(heap_q.unsafe_ptr()))
-                    xs_base = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(heap_xs.unsafe_ptr()))
+                    heap_q = _DfmCpuBuf[Int8](2 * x_elems, False)
+                    heap_xs = _DfmCpuBuf[Float32](2 * total_grp, False)
+                    if heap_q.addr == 0 or heap_xs.addr == 0:
+                        return False
+                    q_base = heap_q.ptr()
+                    xs_base = heap_xs.ptr()
                     comptime if NEED_VIS:
-                        heap_vis = List[Int32](length=total_grp, fill=Int32(0))
-                        vis_ptr = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(heap_vis.unsafe_ptr()))
+                        heap_vis = _DfmCpuBuf[Int32](total_grp, False)
+                        if heap_vis.addr == 0:
+                            return False
+                        vis_ptr = heap_vis.ptr()
 
                 var xeh_ptr = q_base
                 var xoh_ptr = q_base.unsafe_offset(m_total * half_k) if BITS == 4 else q_base
@@ -6987,12 +7029,14 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 # Upfront per-group scale/sum and finiteness validation before writing any output
                 # (guarantees exact fallback safety even when HAS_RES aliases out_ptr in-place).
                 var total_grp = m_total * num_groups
-                var xsc_buf = List[Float32](length=total_grp, fill=Float32(0.0))
-                var xsum_buf = List[Float32](length=total_grp, fill=Float32(0.0))
-                var xinv_buf = List[Float32](length=total_grp, fill=Float32(0.0))
-                var xsc_all = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(xsc_buf.unsafe_ptr()))
-                var xsum_all = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(xsum_buf.unsafe_ptr()))
-                var xinv_all = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(xinv_buf.unsafe_ptr()))
+                var xsc_buf = _DfmCpuBuf[Float32](total_grp, False)
+                var xsum_buf = _DfmCpuBuf[Float32](total_grp, False)
+                var xinv_buf = _DfmCpuBuf[Float32](total_grp, False)
+                if xsc_buf.addr == 0 or xsum_buf.addr == 0 or xinv_buf.addr == 0:
+                    return False
+                var xsc_all = xsc_buf.ptr()
+                var xsum_all = xsum_buf.ptr()
+                var xinv_all = xinv_buf.ptr()
 
                 for m in range(m_total):
                     var x_base = m * k_in
@@ -7031,19 +7075,23 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         xsum_all[unsafe_offset=xm_grp + g] = x_sum
 
                 var m_blk = min(m_total, 64)
-                var vis_buf = List[Int32]()
+                var vis_buf = _DfmCpuBuf[Int32]()
                 var vis_blk = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(xsc_all))
                 comptime if NEED_VIS:
-                    vis_buf = List[Int32](length=m_blk * num_groups, fill=Int32(0))
-                    vis_blk = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(vis_buf.unsafe_ptr()))
+                    vis_buf = _DfmCpuBuf[Int32](m_blk * num_groups, False)
+                    if vis_buf.addr == 0:
+                        return False
+                    vis_blk = vis_buf.ptr()
 
                 comptime if CompilationTarget._has_feature["i8mm"]():
                     var m_pairs_max = (m_blk + 1) >> 1
                     var xp_len = m_pairs_max * num_groups * (GROUP_SIZE * 2)
-                    var xp_hi_buf = List[Int8](length=xp_len, fill=Int8(0))
-                    var xp_lo_buf = List[Int8](length=xp_len, fill=Int8(0))
-                    var xp_hi_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(xp_hi_buf.unsafe_ptr()))
-                    var xp_lo_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(xp_lo_buf.unsafe_ptr()))
+                    var xp_hi_buf = _DfmCpuBuf[Int8](xp_len, True)
+                    var xp_lo_buf = _DfmCpuBuf[Int8](xp_len, True)
+                    if xp_hi_buf.addr == 0 or xp_lo_buf.addr == 0:
+                        return False
+                    var xp_hi_p = xp_hi_buf.ptr()
+                    var xp_lo_p = xp_lo_buf.ptr()
                     var n_panels8 = n_out >> 3
                     var has_n4 = (n_out & 4) != 0
                     var total_panels = n_panels8 + (1 if has_n4 else 0)
@@ -7474,10 +7522,12 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 else:
                     # ARMv8.2 dotprod (no i8mm): register-clean 2x4 Q16 sdot prefill
                     var x_blk_len = m_blk * k_in
-                    var xh_buf = List[Int8](length=x_blk_len, fill=Int8(0))
-                    var xl_buf = List[Int8](length=x_blk_len, fill=Int8(0))
-                    var xh_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(xh_buf.unsafe_ptr()))
-                    var xl_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(xl_buf.unsafe_ptr()))
+                    var xh_buf = _DfmCpuBuf[Int8](x_blk_len, False)
+                    var xl_buf = _DfmCpuBuf[Int8](x_blk_len, False)
+                    if xh_buf.addr == 0 or xl_buf.addr == 0:
+                        return False
+                    var xh_p = xh_buf.ptr()
+                    var xl_p = xl_buf.ptr()
                     var n_panels = n_out >> 2
                     var p_step = 2 if n_panels >= nw * 4 else 1
 
@@ -7753,16 +7803,16 @@ defmodule DarkFlameMaster.Codegen.CPU do
         max_nw: Int,
         par_fn: Int,
         par_ctx: Int,
-    ):
+    ) -> c_int:
         if m_total <= 0 or n_out <= 0:
-            return
+            return 0
         if k_in <= 0:
             for idx in range(m_total * n_out):
                 comptime if HAS_RES:
                     out_ptr[unsafe_offset=idx] = res_ptr[unsafe_offset=idx]
                 else:
                     out_ptr[unsafe_offset=idx] = Scalar[OT](0)
-            return
+            return 0
         comptime HALF = Float32(1 << (BITS - 1))
         comptime MASK0F = SIMD[DType.uint8, 8](0x0F)
         comptime SH4 = SIMD[DType.uint8, 8](4)
@@ -7784,9 +7834,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 var m_blk = min(m_total, 256)
                 var p_step = 2 if n_panels >= nw * 4 else 1
 
-                var x_buf = List[Float32]()
+                var x_buf = _DfmCpuBuf[Float32]()
                 comptime if XT != DType.float32:
-                    x_buf = List[Float32](length=m_blk * k_in, fill=Float32(0.0))
+                    x_buf = _DfmCpuBuf[Float32](m_blk * k_in, False)
+                    if x_buf.addr == 0:
+                        return -1
 
                 var pa = stack_allocation[12, Int64]()
                 pa[unsafe_offset=1] = Int64(Int(wb_ptr))
@@ -7980,7 +8032,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         x_f32_addr = Int(x_ptr)
                         x_row_off = m_base
                     else:
-                        var xf_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(x_buf.unsafe_ptr()))
+                        var xf_p = x_buf.ptr()
                         x_f32_addr = Int(xf_p)
                         var src_off = m_base * k_in
                         var total_x = m_cur * k_in
@@ -8066,7 +8118,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         else:
                             out_ptr[unsafe_offset=ob] = Scalar[OT](acc)
                 nt += 1
-            return
+            return 0
 
         # Decode / small-M path: ARM64 dotprod Q16 fast path for f16/bf16, with exact FP32 fallback
         comptime if CompilationTarget.has_neon():
@@ -8074,18 +8126,20 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 if _dfm_cpu_qmm_q16_decode[XT, ST, OT, BITS, GROUP_SIZE, HAS_BIAS, HAS_RES](
                     x_ptr, wb_ptr, s_ptr, b_ptr, res_ptr, out_ptr, m_total, n_out, k_in, num_groups, nw, par_fn, par_ctx
                 ):
-                    return
+                    return 0
 
         var half_k = k_in >> 1
         var x_elems = m_total * k_in
         var x_stk = stack_allocation[4096, Float32]()
         var use_stk = x_elems <= 4096
-        var heap_x = List[Float32]()
+        var heap_x = _DfmCpuBuf[Float32]()
         var x0_ptr = x_stk.unsafe_origin_cast[MutAnyOrigin]()
         var x1_ptr = x0_ptr.unsafe_offset(m_total * half_k)
         if not use_stk:
-            heap_x = List[Float32](length=x_elems, fill=Float32(0.0))
-            var base_addr = Int(heap_x.unsafe_ptr())
+            heap_x = _DfmCpuBuf[Float32](x_elems, False)
+            if heap_x.addr == 0:
+                return -1
+            var base_addr = heap_x.addr
             x0_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=base_addr)
             x1_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=base_addr + (m_total * half_k) * 4)
 
@@ -8346,6 +8400,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
         else:
             _decode_cb(0, Int64(n_out), da_p)
         _ = heap_x^
+        return 0
     """
     |> String.trim_trailing()
   end
@@ -8393,7 +8448,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     """
         # stage #{st.id}: quant_matmul W#{st.bits} g#{st.group_size} #{st.mode}
-        _dfm_cpu_quant_matmul[#{xt}, #{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}, #{has_res}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, #{b_buf}, #{res_buf}, b_#{st.out_node}, #{m_e}, #{n_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
+        if _dfm_cpu_quant_matmul[#{xt}, #{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}, #{has_res}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, #{b_buf}, #{res_buf}, b_#{st.out_node}, #{m_e}, #{n_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
+            return -1
     """
     |> String.trim_trailing()
   end

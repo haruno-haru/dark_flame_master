@@ -2,10 +2,17 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <erl_nif.h>
+#include <fcntl.h>
+#include <limits.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <pthread/qos.h>
 #elif defined(__linux__)
+#include <elf.h>
 #include <link.h>
 #if defined(__GLIBC__)
 #include <gnu/libc-version.h>
@@ -729,6 +736,467 @@ static int verify_no_foreign_runtime_mapped(char *conflict_buf, size_t conflict_
 }
 
 /*
+ * Strict binary dependency verification for zero-Modular-runtime standalone CPU libraries.
+ * Returns 1 ONLY when `path` is a valid regular native shared library whose dynamic
+ * dependencies are exclusively allowlisted OS C/math runtime libraries.
+ */
+static int pread_exact(int fd, void *buf, size_t len, off_t off) {
+    unsigned char *dst = (unsigned char *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = pread(fd, dst + done, len - done, off + (off_t)done);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (r == 0) return 0;
+        done += (size_t)r;
+    }
+    return 1;
+}
+
+static int has_prefix(const char *s, const char *prefix) {
+    size_t plen = strlen(prefix);
+    return strncmp(s, prefix, plen) == 0;
+}
+
+static int is_modular_runtime_basename(const char *bn) {
+    if (!bn || bn[0] == '\0') return 0;
+    static const char *const k_mod_prefixes[] = {
+        "libKGENCompilerRTShared",
+        "libKGENPassCLOptions",
+        "libAsyncRTMojoBindings",
+        "libAsyncRTRuntimeGlobals",
+        "libMSupportGlobals",
+        "libLLVMSupport",
+        "libMDriverCompilation",
+        "libMDriver",
+        "libMGPRT",
+        "libmax_profiler_shim",
+        "libmax"
+    };
+    for (size_t i = 0; i < sizeof(k_mod_prefixes) / sizeof(k_mod_prefixes[0]); i++) {
+        size_t plen = strlen(k_mod_prefixes[i]);
+        if (strncmp(bn, k_mod_prefixes[i], plen) == 0 &&
+            (bn[plen] == '.' || bn[plen] == '\0')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#if defined(__linux__)
+static int is_versioned_so_dep(const char *dep, const char *stem) {
+    if (!has_prefix(dep, stem)) return 0;
+    size_t plen = strlen(stem);
+    const char *p = dep + plen;
+    if (*p == '\0') return 1;
+    if (*p != '.') return 0;
+    p++;
+    if (*p < '0' || *p > '9') return 0;
+    int prev_dot = 0;
+    while (*p != '\0') {
+        if (*p >= '0' && *p <= '9') {
+            prev_dot = 0;
+        } else if (*p == '.' && !prev_dot) {
+            prev_dot = 1;
+        } else {
+            return 0;
+        }
+        p++;
+    }
+    return !prev_dot;
+}
+
+static int is_safe_prefixed_so_dep(const char *dep, const char *prefix) {
+    if (!has_prefix(dep, prefix)) return 0;
+    size_t plen = strlen(prefix);
+    size_t len = strlen(dep);
+    size_t suffix_len = 0;
+    if (len > plen + 5 && strcmp(dep + len - 5, ".so.1") == 0) {
+        suffix_len = 5;
+    } else if (len > plen + 5 && strcmp(dep + len - 5, ".so.2") == 0) {
+        suffix_len = 5;
+    } else if (len > plen + 3 && strcmp(dep + len - 3, ".so") == 0) {
+        suffix_len = 3;
+    } else {
+        return 0;
+    }
+    size_t mid_end = len - suffix_len;
+    if (mid_end <= plen) return 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = dep[i];
+        int ok_ch = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                    c == '_' || c == '.' || c == '-';
+        if (!ok_ch) return 0;
+    }
+    return 1;
+}
+#endif
+
+static int is_allowed_standalone_dep(const char *dep) {
+    if (!dep || dep[0] == '\0') return 0;
+#if defined(__APPLE__)
+    if (strstr(dep, "..") != NULL) return 0;
+    if (!has_prefix(dep, "/usr/lib/libSystem.")) return 0;
+    if (strchr(dep + 9, '/') != NULL) return 0;
+    return 1;
+#elif defined(__linux__)
+    if (strchr(dep, '/') != NULL || strstr(dep, "..") != NULL) return 0;
+    return is_versioned_so_dep(dep, "libc.so") ||
+           is_versioned_so_dep(dep, "libm.so") ||
+           is_versioned_so_dep(dep, "libgcc_s.so") ||
+           is_versioned_so_dep(dep, "libpthread.so") ||
+           is_versioned_so_dep(dep, "libdl.so") ||
+           is_versioned_so_dep(dep, "librt.so") ||
+           is_versioned_so_dep(dep, "libatomic.so") ||
+           is_versioned_so_dep(dep, "ld-linux.so") ||
+           is_safe_prefixed_so_dep(dep, "libc.musl-") ||
+           is_safe_prefixed_so_dep(dep, "ld-musl-") ||
+           is_safe_prefixed_so_dep(dep, "ld-linux-");
+#else
+    (void)dep;
+    return 0;
+#endif
+}
+
+#if defined(__APPLE__)
+static int verify_macho_cmds(const struct mach_header_64 *hdr, const unsigned char *cmds) {
+    if (!hdr || !cmds) return 0;
+    if (hdr->magic != MH_MAGIC_64 ||
+        hdr->filetype != MH_DYLIB ||
+        hdr->ncmds == 0 ||
+        hdr->sizeofcmds == 0 ||
+        hdr->sizeofcmds > 16u * 1024u * 1024u) {
+        return 0;
+    }
+    size_t off = 0;
+    for (uint32_t i = 0; i < hdr->ncmds; i++) {
+        if (off + sizeof(struct load_command) > hdr->sizeofcmds) {
+            return 0;
+        }
+        struct load_command lc;
+        memcpy(&lc, cmds + off, sizeof(lc));
+        if (lc.cmdsize < sizeof(struct load_command) ||
+            (lc.cmdsize % 4u) != 0 ||
+            lc.cmdsize > hdr->sizeofcmds - off) {
+            return 0;
+        }
+        int is_dep_cmd =
+            (lc.cmd == LC_LOAD_DYLIB ||
+             lc.cmd == LC_LOAD_WEAK_DYLIB ||
+             lc.cmd == LC_REEXPORT_DYLIB ||
+             lc.cmd == LC_LAZY_LOAD_DYLIB
+#ifdef LC_LOAD_UPWARD_DYLIB
+             || lc.cmd == LC_LOAD_UPWARD_DYLIB
+#endif
+            );
+        if (is_dep_cmd) {
+            if (lc.cmdsize < sizeof(struct dylib_command)) {
+                return 0;
+            }
+            struct dylib_command dc;
+            memcpy(&dc, cmds + off, sizeof(dc));
+            uint32_t noff = dc.dylib.name.offset;
+            if (noff < sizeof(struct dylib_command) || noff >= lc.cmdsize) {
+                return 0;
+            }
+            const char *name = (const char *)(cmds + off + noff);
+            size_t max_len = lc.cmdsize - noff;
+            if (memchr(name, '\0', max_len) == NULL || !is_allowed_standalone_dep(name)) {
+                return 0;
+            }
+        } else if (lc.cmd == LC_LOAD_DYLINKER ||
+                   lc.cmd == LC_SUB_FRAMEWORK ||
+                   lc.cmd == LC_SUB_UMBRELLA ||
+                   lc.cmd == LC_SUB_CLIENT ||
+                   lc.cmd == LC_SUB_LIBRARY ||
+                   lc.cmd == LC_RPATH ||
+                   lc.cmd == LC_DYLD_ENVIRONMENT ||
+                   lc.cmd == LC_LOADFVMLIB ||
+                   lc.cmd == LC_PREBOUND_DYLIB) {
+            return 0;
+        }
+        off += lc.cmdsize;
+    }
+    return 1;
+}
+#elif defined(__linux__)
+#ifndef DT_DEPAUDIT
+#define DT_DEPAUDIT 0x6ffffefb
+#endif
+#ifndef DT_AUDIT
+#define DT_AUDIT 0x6ffffefc
+#endif
+
+static int elf64_validate_loads(const Elf64_Phdr *phdrs, uint16_t phnum, uint64_t fsize) {
+    for (uint16_t i = 0; i < phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD) continue;
+        if (phdrs[i].p_filesz > phdrs[i].p_memsz ||
+            phdrs[i].p_offset > fsize ||
+            phdrs[i].p_filesz > fsize - phdrs[i].p_offset ||
+            phdrs[i].p_vaddr > UINT64_MAX - phdrs[i].p_memsz) {
+            return 0;
+        }
+        if (phdrs[i].p_memsz == 0) continue;
+        uint64_t v0 = phdrs[i].p_vaddr;
+        uint64_t e0 = v0 + phdrs[i].p_memsz;
+        for (uint16_t j = (uint16_t)(i + 1); j < phnum; j++) {
+            if (phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
+            if (phdrs[j].p_vaddr > UINT64_MAX - phdrs[j].p_memsz) return 0;
+            uint64_t v1 = phdrs[j].p_vaddr;
+            uint64_t e1 = v1 + phdrs[j].p_memsz;
+            if (v0 < e1 && v1 < e0) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int elf64_vaddr_to_offset(
+    const Elf64_Phdr *phdrs,
+    uint16_t phnum,
+    uint64_t fsize,
+    uint64_t vaddr,
+    uint64_t len,
+    uint64_t *off_out
+) {
+    if (len == 0 || vaddr > UINT64_MAX - len) return 0;
+    for (uint16_t i = 0; i < phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD) continue;
+        if (vaddr >= phdrs[i].p_vaddr &&
+            vaddr - phdrs[i].p_vaddr <= phdrs[i].p_filesz &&
+            len <= phdrs[i].p_filesz - (vaddr - phdrs[i].p_vaddr)) {
+            uint64_t off_in_seg = vaddr - phdrs[i].p_vaddr;
+            if (phdrs[i].p_offset <= fsize &&
+                off_in_seg <= fsize - phdrs[i].p_offset &&
+                len <= fsize - phdrs[i].p_offset - off_in_seg) {
+                *off_out = phdrs[i].p_offset + off_in_seg;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+#endif
+
+static int verify_binary_fd_is_standalone(int fd, uint64_t fsize) {
+    int ok = 0;
+#if defined(__APPLE__)
+    if (fsize < sizeof(struct mach_header_64)) {
+        return 0;
+    }
+    struct mach_header_64 hdr;
+    if (!pread_exact(fd, &hdr, sizeof(hdr), 0) ||
+        hdr.magic != MH_MAGIC_64 ||
+        hdr.filetype != MH_DYLIB ||
+        hdr.ncmds == 0 ||
+        hdr.sizeofcmds == 0 ||
+        hdr.sizeofcmds > 16u * 1024u * 1024u ||
+        (uint64_t)hdr.sizeofcmds > fsize - sizeof(hdr)) {
+        return 0;
+    }
+    unsigned char *cmds = (unsigned char *)malloc(hdr.sizeofcmds);
+    if (!cmds || !pread_exact(fd, cmds, hdr.sizeofcmds, (off_t)sizeof(hdr))) {
+        free(cmds);
+        return 0;
+    }
+    ok = verify_macho_cmds(&hdr, cmds);
+    free(cmds);
+#elif defined(__linux__)
+    if (fsize < sizeof(Elf64_Ehdr)) {
+        return 0;
+    }
+    Elf64_Ehdr ehdr;
+    if (!pread_exact(fd, &ehdr, sizeof(ehdr), 0) ||
+        memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
+        ehdr.e_type != ET_DYN ||
+        ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr.e_phnum == 0 || ehdr.e_phnum > 256) {
+        return 0;
+    }
+    uint64_t ph_bytes = (uint64_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
+    if (ehdr.e_phoff > fsize || ph_bytes > fsize - ehdr.e_phoff) {
+        return 0;
+    }
+    Elf64_Phdr *phdrs = (Elf64_Phdr *)malloc((size_t)ph_bytes);
+    if (!phdrs || !pread_exact(fd, phdrs, (size_t)ph_bytes, (off_t)ehdr.e_phoff)) {
+        free(phdrs);
+        return 0;
+    }
+    if (!elf64_validate_loads(phdrs, ehdr.e_phnum, fsize)) {
+        free(phdrs);
+        return 0;
+    }
+    int dyn_idx = -1;
+    int dyn_count_ph = 0;
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        if (phdrs[i].p_type == PT_DYNAMIC) {
+            dyn_idx = (int)i;
+            dyn_count_ph++;
+        }
+    }
+    if (dyn_count_ph != 1) {
+        free(phdrs);
+        return 0;
+    }
+    Elf64_Phdr dyn_ph = phdrs[dyn_idx];
+    uint64_t dyn_resolved_off = 0;
+    if (dyn_ph.p_filesz == 0 ||
+        dyn_ph.p_filesz > 4u * 1024u * 1024u ||
+        (dyn_ph.p_filesz % sizeof(Elf64_Dyn)) != 0 ||
+        dyn_ph.p_memsz != dyn_ph.p_filesz ||
+        !elf64_vaddr_to_offset(phdrs, ehdr.e_phnum, fsize, dyn_ph.p_vaddr, dyn_ph.p_filesz, &dyn_resolved_off) ||
+        dyn_resolved_off != dyn_ph.p_offset) {
+        free(phdrs);
+        return 0;
+    }
+    Elf64_Dyn *dyns = (Elf64_Dyn *)malloc((size_t)dyn_ph.p_filesz);
+    if (!dyns || !pread_exact(fd, dyns, (size_t)dyn_ph.p_filesz, (off_t)dyn_ph.p_offset)) {
+        free(dyns);
+        free(phdrs);
+        return 0;
+    }
+    size_t ndyns = (size_t)(dyn_ph.p_filesz / sizeof(Elf64_Dyn));
+    int saw_dt_null = 0, strtab_count = 0, strsz_count = 0, has_needed = 0, disallowed_tag = 0;
+    uint64_t strtab_vaddr = 0, strsz = 0;
+    for (size_t i = 0; i < ndyns; i++) {
+        Elf64_Sxword tag = dyns[i].d_tag;
+        if (tag == DT_NULL) {
+            saw_dt_null = 1;
+            break;
+        }
+        if (tag == DT_STRTAB) {
+            strtab_count++;
+            if (strtab_count > 1) {
+                disallowed_tag = 1;
+                break;
+            }
+            strtab_vaddr = (uint64_t)dyns[i].d_un.d_ptr;
+        } else if (tag == DT_STRSZ) {
+            strsz_count++;
+            if (strsz_count > 1) {
+                disallowed_tag = 1;
+                break;
+            }
+            strsz = (uint64_t)dyns[i].d_un.d_val;
+        } else if (tag == DT_NEEDED) {
+            has_needed = 1;
+        } else if (tag == DT_RPATH ||
+                   tag == DT_RUNPATH ||
+                   tag == (Elf64_Sxword)DT_AUDIT ||
+                   tag == (Elf64_Sxword)DT_DEPAUDIT ||
+                   tag == DT_AUXILIARY ||
+                   tag == DT_FILTER) {
+            disallowed_tag = 1;
+            break;
+        }
+    }
+    if (disallowed_tag || !saw_dt_null) {
+        ok = 0;
+    } else if (!has_needed) {
+        ok = 1;
+    } else if (strtab_count == 1 && strsz_count == 1 && strsz > 0 && strsz <= 16u * 1024u * 1024u) {
+        uint64_t strtab_off = 0;
+        if (elf64_vaddr_to_offset(phdrs, ehdr.e_phnum, fsize, strtab_vaddr, strsz, &strtab_off)) {
+            char *strtab = (char *)malloc((size_t)strsz);
+            if (strtab && pread_exact(fd, strtab, (size_t)strsz, (off_t)strtab_off)) {
+                ok = 1;
+                for (size_t i = 0; i < ndyns; i++) {
+                    if (dyns[i].d_tag == DT_NULL) break;
+                    if (dyns[i].d_tag == DT_NEEDED) {
+                        uint64_t idx = (uint64_t)dyns[i].d_un.d_val;
+                        if (idx >= strsz ||
+                            memchr(strtab + idx, '\0', (size_t)(strsz - idx)) == NULL ||
+                            !is_allowed_standalone_dep(strtab + idx)) {
+                            ok = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+            free(strtab);
+        }
+    }
+    free(dyns);
+    free(phdrs);
+#else
+    (void)fd;
+    (void)fsize;
+#endif
+    return ok;
+}
+
+static int open_and_verify_standalone(const char *path, struct stat *st_out) {
+    if (!path || path[0] == '\0') return -1;
+#ifdef O_CLOEXEC
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+#else
+    int fd = open(path, O_RDONLY);
+#endif
+    if (fd < 0) return -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return -1;
+    }
+    if (!verify_binary_fd_is_standalone(fd, (uint64_t)st.st_size)) {
+        close(fd);
+        return -1;
+    }
+    if (st_out) {
+        *st_out = st;
+    }
+    return fd;
+}
+
+static int verify_binary_is_standalone(const char *path) {
+    int fd = open_and_verify_standalone(path, NULL);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+}
+
+typedef struct {
+    int conflict;
+    char conflict_name[512];
+} UnlockedModCheckCtx;
+
+static int unlocked_mod_visit_cb(const char *name, const void *base, void *data) {
+    (void)base;
+    UnlockedModCheckCtx *chk = (UnlockedModCheckCtx *)data;
+    const char *bn = path_basename(name);
+    if (is_modular_runtime_basename(bn)) {
+        snprintf(chk->conflict_name, sizeof(chk->conflict_name), "%s", name);
+        chk->conflict = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int verify_no_modular_runtime_mapped(char *conflict_buf, size_t conflict_cap) {
+    DfmRtState *rt = get_rt();
+    if (atomic_load_explicit(&rt->tainted, memory_order_acquire) != 0) {
+        snprintf(conflict_buf, conflict_cap, "runtime lock tainted by earlier foreign library conflict");
+        return 1;
+    }
+    UnlockedModCheckCtx chk;
+    memset(&chk, 0, sizeof(chk));
+    visit_loaded_images(unlocked_mod_visit_cb, &chk);
+    if (chk.conflict) {
+        atomic_store_explicit(&rt->tainted, 1, memory_order_release);
+        snprintf(conflict_buf, conflict_cap, "%s", chk.conflict_name[0] ? chk.conflict_name : "unknown");
+        return 1;
+    }
+    return 0;
+}
+
+/*
  * Shared helper for every NIF that calls dlopen(path): enforces process runtime lock before
  * dlopen and runs O(1)-fast post-dlopen foreign runtime check.
  */
@@ -759,6 +1227,247 @@ static int dlopen_checked(ErlNifEnv *env, const char *path, void **handle_out, E
         return 0;
     }
     *handle_out = h;
+    return 1;
+}
+
+#if defined(__linux__) && defined(__GLIBC__)
+static pthread_mutex_t g_dl_tmp_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_dl_tmp_dir[PATH_MAX - 64];
+static int g_dl_tmp_dir_ready = 0; /* 0 = uninit, 1 = created, -1 = unavailable */
+static _Atomic uint64_t g_dl_tmp_seq = 0;
+
+static void cleanup_dl_tmp_dir(void) {
+    if (g_dl_tmp_dir[0] != '\0') {
+        (void)rmdir(g_dl_tmp_dir);
+    }
+}
+
+static const char *get_glibc_dl_tmp_dir(void) {
+    pthread_mutex_lock(&g_dl_tmp_lock);
+    if (g_dl_tmp_dir_ready == 0) {
+        const char *base = getenv("TMPDIR");
+        if (!base || base[0] == '\0') {
+            base = "/tmp";
+        }
+        size_t blen = strlen(base);
+        while (blen > 1 && base[blen - 1] == '/') {
+            blen--;
+        }
+        if (blen + sizeof("/dfm_dl_XXXXXX") < sizeof(g_dl_tmp_dir)) {
+            memcpy(g_dl_tmp_dir, base, blen);
+            memcpy(g_dl_tmp_dir + blen, "/dfm_dl_XXXXXX", sizeof("/dfm_dl_XXXXXX"));
+            if (mkdtemp(g_dl_tmp_dir) != NULL) {
+                (void)chmod(g_dl_tmp_dir, 0700);
+                (void)atexit(cleanup_dl_tmp_dir);
+                g_dl_tmp_dir_ready = 1;
+            } else {
+                g_dl_tmp_dir[0] = '\0';
+                g_dl_tmp_dir_ready = -1;
+            }
+        } else {
+            g_dl_tmp_dir[0] = '\0';
+            g_dl_tmp_dir_ready = -1;
+        }
+    }
+    const char *res = (g_dl_tmp_dir_ready == 1) ? g_dl_tmp_dir : NULL;
+    pthread_mutex_unlock(&g_dl_tmp_lock);
+    return res;
+}
+#endif
+
+/*
+ * CPU kernel dlopen helper: permits loading a verified zero-Modular-runtime standalone
+ * shared library even before any Modular runtime is locked, while keeping strict
+ * runtime-lock, TOCTOU, and post-dlopen verification guarantees for every binary.
+ */
+static int dlopen_checked_kernel(
+    ErlNifEnv *env,
+    const char *path,
+    const char *sym,
+    void **handle_out,
+    void **fn_ptr_out,
+    ERL_NIF_TERM *err_out
+) {
+    if (is_runtime_locked()) {
+        void *h = NULL;
+        if (!dlopen_checked(env, path, &h, err_out)) {
+            return 0;
+        }
+        dlerror();
+        void *fn_ptr = dlsym(h, sym);
+        const char *dlsym_err = dlerror();
+        if (!fn_ptr || dlsym_err) {
+            *err_out = make_error_binary(env, dlsym_err ? dlsym_err : "dlsym failed");
+            return 0;
+        }
+        *handle_out = h;
+        *fn_ptr_out = fn_ptr;
+        return 1;
+    }
+
+    DfmRtState *rt = get_rt();
+    if (atomic_load_explicit(&rt->tainted, memory_order_acquire) != 0) {
+        *err_out = make_error_tagged(
+            env,
+            g_atoms.foreign_runtime,
+            make_cstr_binary(env, "runtime lock tainted by earlier foreign library conflict")
+        );
+        return 0;
+    }
+
+    struct stat st_before;
+    memset(&st_before, 0, sizeof(st_before));
+    int fd = open_and_verify_standalone(path, &st_before);
+    if (fd < 0) {
+        *err_out = enif_make_tuple2(env, g_atoms.error, g_atoms.runtime_not_locked);
+        return 0;
+    }
+
+    void *h = NULL;
+    const char *dlopen_err = NULL;
+#if defined(__linux__)
+    int used_proc_fd = 0;
+    char fd_path[64];
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+#if defined(__GLIBC__)
+    /*
+     * glibc _dl_map_object() matches existing RTLD_NODELETE entries by literal l_name string
+     * before opening the file. Passing "/proc/self/fd/<fd>" directly collides whenever POSIX
+     * recycles <fd> across consecutive loads. Mint a unique monotonic symlink pointing to
+     * "/proc/self/fd/<fd>" inside a 0700 process-private dir so glibc always opens the exact
+     * verified fd (zero TOCTOU) while still deduplicating reloads by (st_dev, st_ino).
+     */
+    if (access(fd_path, R_OK) == 0) {
+        const char *tmp_dir = get_glibc_dl_tmp_dir();
+        if (tmp_dir != NULL) {
+            uint64_t seq = atomic_fetch_add_explicit(&g_dl_tmp_seq, 1, memory_order_relaxed) + 1;
+            char link_path[PATH_MAX];
+            int n = snprintf(
+                link_path,
+                sizeof(link_path),
+                "%s/k_%ld_%llu.so",
+                tmp_dir,
+                (long)getpid(),
+                (unsigned long long)seq
+            );
+            if (n > 0 && (size_t)n < sizeof(link_path) && symlink(fd_path, link_path) == 0) {
+                used_proc_fd = 1;
+                dlerror();
+                h = dlopen(link_path, DFM_DLOPEN_FLAGS);
+                dlopen_err = h ? NULL : dlerror();
+                (void)unlink(link_path);
+            }
+        }
+    }
+#else
+    if (access(fd_path, R_OK) == 0) {
+        used_proc_fd = 1;
+        dlerror();
+        h = dlopen(fd_path, DFM_DLOPEN_FLAGS);
+        dlopen_err = h ? NULL : dlerror();
+    }
+#endif
+    if (!used_proc_fd) {
+        struct stat st_now;
+        if (stat(path, &st_now) != 0 ||
+            st_now.st_dev != st_before.st_dev ||
+            st_now.st_ino != st_before.st_ino ||
+            st_now.st_size != st_before.st_size ||
+            st_now.st_mtim.tv_sec != st_before.st_mtim.tv_sec ||
+            st_now.st_mtim.tv_nsec != st_before.st_mtim.tv_nsec) {
+            close(fd);
+            *err_out = enif_make_tuple2(env, g_atoms.error, g_atoms.runtime_not_locked);
+            return 0;
+        }
+        dlerror();
+        h = dlopen(path, DFM_DLOPEN_FLAGS);
+        dlopen_err = h ? NULL : dlerror();
+    }
+    close(fd);
+#else
+    close(fd);
+    dlerror();
+    h = dlopen(path, DFM_DLOPEN_FLAGS);
+    dlopen_err = h ? NULL : dlerror();
+#endif
+
+    if (!h) {
+        *err_out = make_error_tagged(env, g_atoms.dlopen_failed, make_cstr_binary(env, dlopen_err ? dlopen_err : "dlopen failed"));
+        return 0;
+    }
+
+    dlerror();
+    void *fn_ptr = dlsym(h, sym);
+    const char *dlsym_err = dlerror();
+
+    char foreign[512];
+    foreign[0] = '\0';
+    pthread_mutex_lock(&rt->lock);
+    int locked_now = atomic_load_explicit(&rt->locked, memory_order_acquire) != 0;
+    int conflict = locked_now
+        ? verify_no_foreign_runtime_mapped(foreign, sizeof(foreign))
+        : verify_no_modular_runtime_mapped(foreign, sizeof(foreign));
+#if defined(__APPLE__)
+    if (!conflict && !locked_now) {
+        struct stat st_after;
+        int stat_ok = (stat(path, &st_after) == 0 &&
+                       st_after.st_dev == st_before.st_dev &&
+                       st_after.st_ino == st_before.st_ino &&
+                       st_after.st_size == st_before.st_size &&
+                       st_after.st_mtimespec.tv_sec == st_before.st_mtimespec.tv_sec &&
+                       st_after.st_mtimespec.tv_nsec == st_before.st_mtimespec.tv_nsec);
+        int mem_ok = 1;
+        if (fn_ptr != NULL) {
+            Dl_info dli;
+            memset(&dli, 0, sizeof(dli));
+            if (dladdr(fn_ptr, &dli) == 0 || dli.dli_fbase == NULL) {
+                mem_ok = 0;
+            } else {
+                const struct mach_header_64 *mh = (const struct mach_header_64 *)dli.dli_fbase;
+                mem_ok = verify_macho_cmds(mh, (const unsigned char *)(mh + 1));
+            }
+        }
+        if (!stat_ok || !mem_ok) {
+            atomic_store_explicit(&rt->tainted, 1, memory_order_release);
+            snprintf(foreign, sizeof(foreign), "loaded image failed standalone verification: %s", path);
+            conflict = 1;
+        }
+    }
+#elif defined(__linux__)
+    if (!conflict && !locked_now && !used_proc_fd) {
+        struct stat st_after;
+        int stat_ok = (stat(path, &st_after) == 0 &&
+                       st_after.st_dev == st_before.st_dev &&
+                       st_after.st_ino == st_before.st_ino &&
+                       st_after.st_size == st_before.st_size &&
+                       st_after.st_mtim.tv_sec == st_before.st_mtim.tv_sec &&
+                       st_after.st_mtim.tv_nsec == st_before.st_mtim.tv_nsec);
+        int lm_ok = 1;
+#if defined(__GLIBC__)
+        struct link_map *lm = NULL;
+        if (dlinfo(h, RTLD_DI_LINKMAP, &lm) != 0 || lm == NULL || lm->l_name == NULL) {
+            lm_ok = 0;
+        }
+#endif
+        if (!stat_ok || !lm_ok) {
+            atomic_store_explicit(&rt->tainted, 1, memory_order_release);
+            snprintf(foreign, sizeof(foreign), "loaded image changed during standalone load: %s", path);
+            conflict = 1;
+        }
+    }
+#endif
+    pthread_mutex_unlock(&rt->lock);
+
+    if (conflict) {
+        *err_out = make_error_tagged(env, g_atoms.foreign_runtime, make_cstr_binary(env, foreign[0] ? foreign : "unknown"));
+        return 0;
+    }
+    if (!fn_ptr || dlsym_err) {
+        *err_out = make_error_binary(env, dlsym_err ? dlsym_err : "dlsym failed");
+        return 0;
+    }
+    *handle_out = h;
+    *fn_ptr_out = fn_ptr;
     return 1;
 }
 
@@ -1771,6 +2480,20 @@ static ERL_NIF_TERM nif_mkdir_private(ErlNifEnv *env, int argc, const ERL_NIF_TE
     return enif_make_tuple2(env, g_atoms.error, make_posix_errno_term(env, saved_err));
 }
 
+static ERL_NIF_TERM nif_standalone_shared_lib(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) return enif_make_badarg(env);
+    ErlNifBinary path_bin;
+    if (!enif_inspect_binary(env, argv[0], &path_bin) || path_bin.size == 0) {
+        return enif_make_badarg(env);
+    }
+    int badarg = 0;
+    char *path = bin_to_cstr(&path_bin, &badarg);
+    if (!path) return badarg ? enif_make_badarg(env) : g_atoms.false_atom;
+    int standalone = verify_binary_is_standalone(path);
+    free(path);
+    return standalone ? g_atoms.true_atom : g_atoms.false_atom;
+}
+
 static ERL_NIF_TERM nif_libc_abi(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     (void)argv;
@@ -1905,10 +2628,21 @@ static ERL_NIF_TERM nif_lock_and_preload_runtime(ErlNifEnv *env, int argc, const
     }
 
     int is_tainted = atomic_load_explicit(&rt->tainted, memory_order_relaxed);
-    if (is_tainted && (sha_bin.size != rt->sha_len || memcmp(sha_bin.data, rt->sha, rt->sha_len) != 0)) {
-        ERL_NIF_TERM res = make_error_tagged(env, g_atoms.runtime_mismatch, make_bin_len(env, rt->sha, rt->sha_len));
-        pthread_mutex_unlock(&rt->lock);
-        return res;
+    if (is_tainted) {
+        if (rt->sha == NULL || rt->sha_len == 0) {
+            ERL_NIF_TERM res = make_error_tagged(
+                env,
+                g_atoms.foreign_runtime,
+                make_cstr_binary(env, "runtime lock tainted by earlier foreign library conflict")
+            );
+            pthread_mutex_unlock(&rt->lock);
+            return res;
+        }
+        if (sha_bin.size != rt->sha_len || memcmp(sha_bin.data, rt->sha, rt->sha_len) != 0) {
+            ERL_NIF_TERM res = make_error_tagged(env, g_atoms.runtime_mismatch, make_bin_len(env, rt->sha, rt->sha_len));
+            pthread_mutex_unlock(&rt->lock);
+            return res;
+        }
     }
 
     char **paths = (char **)calloc(num_paths, sizeof(char *));
@@ -2735,21 +3469,15 @@ static ERL_NIF_TERM nif_load_kernel(ErlNifEnv *env, int argc, const ERL_NIF_TERM
     }
 
     void *handle = NULL;
+    void *fn_ptr = NULL;
     ERL_NIF_TERM err_term;
-    if (!dlopen_checked(env, path, &handle, &err_term)) {
+    if (!dlopen_checked_kernel(env, path, sym, &handle, &fn_ptr, &err_term)) {
         free(path);
         free(sym);
         return err_term;
     }
-
-    dlerror();
-    void *fn_ptr = dlsym(handle, sym);
-    const char *dlsym_err = dlerror();
     free(path);
     free(sym);
-    if (!fn_ptr || dlsym_err) {
-        return make_error_binary(env, dlsym_err ? dlsym_err : "dlsym failed");
-    }
 
     DfmKernel *k = (DfmKernel *)enif_alloc_resource(DFM_KERNEL_TYPE, sizeof(DfmKernel));
     if (!k) return make_error_binary(env, "out of memory");
@@ -3503,7 +4231,7 @@ static ERL_NIF_TERM nif_gpu_from_binary(ErlNifEnv *env, int argc, const ERL_NIF_
 }
 
 /*
- * gpu_to_binary(buf, byte_limit) — byte_limit is :all or non-negative integer.
+ * gpu_to_binary(buf, byte_limit) -- byte_limit is :all or non-negative integer.
  * Partial slices copy only copy_len bytes (preventing multi-GB PCIe downloads on discrete GPUs
  * and preventing short sub-binaries from pinning full VRAM backings on unified memory).
  */
@@ -4607,6 +5335,7 @@ static ErlNifFunc nif_funcs[] = {
     {"geteuid", 0, nif_geteuid, 0},
     {"mkdir_private", 1, nif_mkdir_private, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"libc_abi", 0, nif_libc_abi, 0},
+    {"standalone_shared_lib", 1, nif_standalone_shared_lib, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"lock_and_preload_runtime", 2, nif_lock_and_preload_runtime, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"runtime_open", 1, nif_runtime_open, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"cpu_init_runtime", 2, nif_cpu_init_runtime, ERL_NIF_DIRTY_JOB_IO_BOUND},

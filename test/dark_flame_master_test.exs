@@ -228,7 +228,7 @@ defmodule DarkFlameMasterTest do
   end
 
   describe "direct Mojo AOT kernel compilation and zero-copy execution" do
-    test "compiles and invokes a custom Mojo 1.2 shared-lib kernel on Nx tensors" do
+    test "compiles and invokes a custom Mojo shared-lib kernel on Nx tensors" do
       source = """
       from std.ffi import c_int
 
@@ -311,15 +311,11 @@ defmodule DarkFlameMasterTest do
           assert gpu_mojo =~ "enqueue_apple_matmul_8x8["
           assert gpu_mojo =~ "def _gpu_stage_0_ep("
 
-        DarkFlameMaster.Toolchain.mojo_v14?() and :os.type() == {:unix, :darwin} ->
+        :os.type() == {:unix, :darwin} ->
           assert gpu_mojo =~ "def _gpu_stage_0_ep("
 
-        DarkFlameMaster.Toolchain.mojo_v14?() ->
-          assert gpu_mojo =~ "_ep_0, ctx[]"
-
         true ->
-          assert gpu_mojo =~ "elementwise_compute_lambda_fn=_ep_"
-          assert gpu_mojo =~ "@__copy_capture("
+          assert gpu_mojo =~ "_ep_0, ctx[]"
       end
 
       # Default CPU target keeps matmul unfused so MAX hits vendor BLAS/AMX, while explicit opt-in fuses.
@@ -337,14 +333,9 @@ defmodule DarkFlameMasterTest do
           fuse_matmul_epilogue: true
         )
 
-      if DarkFlameMaster.Toolchain.mojo_v14?() do
-        assert cpu_fused_mojo =~ "_ep_0, _cpu_ctx[]"
-        assert cpu_fused_mojo =~ ") {var "
-        assert cpu_fused_mojo =~ "} -> SIMD[_dtype, width]:"
-      else
-        assert cpu_fused_mojo =~ "elementwise_compute_lambda_fn=_ep_"
-        assert cpu_fused_mojo =~ "@__copy_capture("
-      end
+      assert cpu_fused_mojo =~ "_ep_0, _cpu_ctx[]"
+      assert cpu_fused_mojo =~ ") {var "
+      assert cpu_fused_mojo =~ "} -> SIMD[_dtype, width]:"
     end
 
     test "resolves fallback Apple Silicon accelerator target when host exceeds Mojo table" do
@@ -395,8 +386,8 @@ defmodule DarkFlameMasterTest do
              ) == nil
     end
 
-    test "validate_mojo_version accepts SemVer >= 1.2 and rejects legacy CalVer 25.x and pre-1.2" do
-      assert :ok == DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 1.2.0 (abcdef)")
+    test "validate_mojo_version accepts SemVer >= 1.3 and rejects legacy CalVer 25.x and pre-1.3" do
+      assert :ok == DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 1.3.0 (421b1046)")
       assert :ok == DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 1.4.0.dev2026121305")
       assert :ok == DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 2.0.0")
 
@@ -408,6 +399,10 @@ defmodule DarkFlameMasterTest do
 
       assert {:error, _} = DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 0.26.2.0")
       assert {:error, _} = DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 1.1.0")
+
+      assert {:error, _} =
+               DarkFlameMaster.Toolchain.validate_mojo_version("Mojo 1.2.0 (2016d0cd)")
+
       assert {:error, _} = DarkFlameMaster.Toolchain.validate_mojo_version("garbage")
     end
 

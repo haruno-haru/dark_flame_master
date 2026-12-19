@@ -181,8 +181,8 @@ defmodule DarkFlameMaster.GpuArgReduceAndQuantEpilogueTest do
         DarkFlameMaster.to_graph(&Ops.argmax_last/1, [Nx.template({4, 256}, :bf16)], device: :gpu)
 
       src_par = Codegen.generate(g_par, device: :gpu)
-      assert src_par =~ "stack_allocation[256, Float32, address_space=AddressSpace.SHARED]()"
-      assert src_par =~ "stack_allocation[256, Int64, address_space=AddressSpace.SHARED]()"
+      assert src_par =~ "stack_allocation[256, Float32, address_space=AddressSpace.shared]()"
+      assert src_par =~ "stack_allocation[256, Int64, address_space=AddressSpace.shared]()"
       assert src_par =~ "grid_dim=4, block_dim=256"
 
       {g_dyn, _} =
@@ -193,7 +193,7 @@ defmodule DarkFlameMaster.GpuArgReduceAndQuantEpilogueTest do
         )
 
       src_dyn = Codegen.generate(g_dyn, device: :gpu)
-      assert src_dyn =~ "stack_allocation[256, Float32, address_space=AddressSpace.SHARED]()"
+      assert src_dyn =~ "stack_allocation[256, Float32, address_space=AddressSpace.shared]()"
       assert src_dyn =~ "block_dim=256"
 
       g_small =

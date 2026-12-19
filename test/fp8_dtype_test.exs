@@ -196,4 +196,63 @@ defmodule DarkFlameMaster.FP8DtypeTest do
       end
     end
   end
+
+  test "f8_e4m3fn saturates +/-infinity to +/-448.0 consistently across CPU, GPU, and Nx.BinaryBackend" do
+    inf_t = Nx.tensor([:infinity, :neg_infinity, :nan, 448.0, -448.0], type: :f32)
+    ref_e4 = Nx.as_type(inf_t, :f8_e4m3fn)
+    ref_f32 = Nx.as_type(ref_e4, :f32) |> Nx.to_flat_list()
+
+    assert Enum.take(ref_f32, 2) == [448.0, -448.0]
+
+    for target <- default_targets() do
+      got_e4 =
+        Nx.Defn.jit_apply(fn x -> Nx.as_type(x, :f8_e4m3fn) end, [inf_t],
+          compiler: DarkFlameMaster,
+          device: target
+        )
+
+      got_bytes = Nx.to_binary(got_e4) |> :binary.bin_to_list()
+      assert Enum.at(got_bytes, 0) == 0x7E
+      assert Enum.at(got_bytes, 1) == 0xFE
+      assert Bitwise.band(Enum.at(got_bytes, 2), 0x7F) == 0x7F
+      assert Enum.at(got_bytes, 3) == 0x7E
+      assert Enum.at(got_bytes, 4) == 0xFE
+
+      got_f32 =
+        Nx.Defn.jit_apply(fn x -> x |> Nx.as_type(:f8_e4m3fn) |> Nx.as_type(:f32) end, [inf_t],
+          compiler: DarkFlameMaster,
+          device: target
+        )
+        |> Nx.to_flat_list()
+
+      assert Enum.take(got_f32, 2) == [448.0, -448.0]
+      assert Enum.at(got_f32, 2) == :nan
+    end
+  end
+
+  test "Types.format_literal encodes FP8 literals with exact round-to-nearest-even" do
+    alias DarkFlameMaster.Types
+
+    # E5M2 RNE + exponent carry
+    assert Types.format_literal(1.24, {:f, 8}) == "bitcast[DType.float8_e5m2, 1](UInt8(0x3D))"
+    assert Types.format_literal(1.9, {:f, 8}) == "bitcast[DType.float8_e5m2, 1](UInt8(0x40))"
+    assert Types.format_literal(-1.9, {:f, 8}) == "bitcast[DType.float8_e5m2, 1](UInt8(0xC0))"
+    assert Types.format_literal(1.0e50, {:f, 8}) == "bitcast[DType.float8_e5m2, 1](UInt8(0x7C))"
+
+    # E4M3FN RNE + subnormal-to-normal carry + normal exponent carry
+    assert Types.format_literal(1.95, {:f8_e4m3fn, 8}) ==
+             "bitcast[DType.float8_e4m3fn, 1](UInt8(0x40))"
+
+    assert Types.format_literal(0.015, {:f8_e4m3fn, 8}) ==
+             "bitcast[DType.float8_e4m3fn, 1](UInt8(0x08))"
+
+    assert Types.format_literal(9.765625e-4, {:f8_e4m3fn, 8}) ==
+             "bitcast[DType.float8_e4m3fn, 1](UInt8(0x00))"
+
+    assert Types.format_literal(0.0029296875, {:f8_e4m3fn, 8}) ==
+             "bitcast[DType.float8_e4m3fn, 1](UInt8(0x02))"
+
+    assert Types.format_literal(1.0e50, {:f8_e4m3fn, 8}) ==
+             "bitcast[DType.float8_e4m3fn, 1](UInt8(0x7E))"
+  end
 end

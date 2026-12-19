@@ -24,31 +24,20 @@ defmodule DarkFlameMaster.GPU do
 
   @default_fallback_cache_bytes 256 * 1024 * 1024
 
-  defp runtime_source(opts) do
-    v14? = Toolchain.mojo_v14?(opts)
-
-    cpu_ctx_imports =
-      if v14? do
-        """
-        from std.sys import CompilationTarget
-        from std.sys.info import _current_target
-        comptime _DfmCpuCtx = DeviceContext[CompilationTarget[_mlir_value=_current_target()]()]
-        """
-      else
-        "comptime _DfmCpuCtx = DeviceContext[]"
-      end
-
+  defp runtime_source(_opts) do
     """
     from std.ffi import c_int
     from std.memory import alloc, Layout
+    from std.sys import CompilationTarget
+    from std.sys.info import _current_target
     from max.gpu.host import DeviceContext, DeviceBuffer
-    #{cpu_ctx_imports}
+    comptime _DfmCpuCtx = DeviceContext[CompilationTarget[_mlir_value=_current_target()]()]
 
     @export("dfm_cpu_ctx_create")
     def dfm_cpu_ctx_create() abi("C") -> UInt64:
         try:
             var ctx = _DfmCpuCtx(api="cpu")
-            var p = alloc(Layout[_DfmCpuCtx](count=1)).unsafe_leak()
+            var p = alloc(Layout[_DfmCpuCtx](length=1)).unsafe_leak()
             p.unsafe_write(ctx^)
             return UInt64(Int(p))
         except:
@@ -88,7 +77,7 @@ defmodule DarkFlameMaster.GPU do
             return UInt64(0)
         try:
             var ctx = DeviceContext(device_id=Int(device_id))
-            var p = alloc(Layout[DeviceContext[]](count=1)).unsafe_leak()
+            var p = alloc(Layout[DeviceContext[]](length=1)).unsafe_leak()
             p.unsafe_write(ctx^)
             return UInt64(Int(p))
         except:
@@ -105,9 +94,9 @@ defmodule DarkFlameMaster.GPU do
     ) abi("C") -> c_int:
         try:
             var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-            _copy_cstr(ctx[].name(), out_name, name_cap)
+            _copy_cstr(ctx[].device().get_name(), out_name, name_cap)
             _copy_cstr(ctx[].api(), out_api, api_cap)
-            out_id[unsafe_offset=0] = c_int(ctx[].id())
+            out_id[unsafe_offset=0] = c_int(ctx[].device().id)
             return 0
         except:
             return -1
@@ -153,7 +142,7 @@ defmodule DarkFlameMaster.GPU do
             var buf = ctx[].enqueue_create_buffer[DType.uint8](sz)
             if ctx[].api() == "hip":
                 ctx[].synchronize()
-            var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
+            var p = alloc(Layout[DeviceBuffer[DType.uint8]](length=1)).unsafe_leak()
             p.unsafe_write(buf^)
             return UInt64(Int(p))
         except:
@@ -165,7 +154,7 @@ defmodule DarkFlameMaster.GPU do
             var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
             var hptr = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
             var buf = ctx[].wrap_host_memory[DType.uint8](hptr, Int(nbytes))
-            var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
+            var p = alloc(Layout[DeviceBuffer[DType.uint8]](length=1)).unsafe_leak()
             p.unsafe_write(buf^)
             return UInt64(Int(p))
         except:
@@ -188,7 +177,7 @@ defmodule DarkFlameMaster.GPU do
                 sz,
                 owning=False,
             )
-            var p = alloc(Layout[DeviceBuffer[DType.uint8]](count=1)).unsafe_leak()
+            var p = alloc(Layout[DeviceBuffer[DType.uint8]](length=1)).unsafe_leak()
             p.unsafe_write(view^)
             return UInt64(Int(p))
         except:

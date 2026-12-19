@@ -8,14 +8,14 @@ defmodule DarkFlameMaster.Toolchain do
 
   @cache_schema 2
   @nif_abi 4
-  @min_mojo_semver {1, 2}
+  @min_mojo_semver {1, 3}
   # Mojo legacy CalVer releases were 24.x-26.x before switching to SemVer 1.0+.
   @legacy_calver_min_major 24
   @manifest_filename "manifest.etf"
   @orphan_tmp_max_age_sec 86_400
   @max_symlink_depth 40
 
-  # Core Mojo runtime libraries present across Mojo 1.2+.
+  # Core Mojo runtime libraries required whenever a compiled artifact links Modular runtime.
   @core_runtime_lib_stems [
     "libMSupportGlobals",
     "libAsyncRTRuntimeGlobals",
@@ -25,8 +25,8 @@ defmodule DarkFlameMaster.Toolchain do
 
   # Bottom-up topological order so leaf runtime libraries are loaded first.
   # Mojo 1.3+ splits libLLVMSupport, libMDriverCompilation, and libMDriver out
-  # of the core runtime libraries; these are staged and preloaded whenever
-  # present in the Modular runtime directory.
+  # of the core runtime libraries; all present libraries in this list are staged
+  # and preloaded in dependency order.
   @runtime_lib_load_order [
     "libLLVMSupport",
     "libMSupportGlobals",
@@ -216,7 +216,7 @@ defmodule DarkFlameMaster.Toolchain do
             nil ->
               {:store,
                {:error,
-                "mojo executable not found; install mojo (>= 1.2.0) or set :dark_flame_master, :mojo_path"}}
+                "mojo executable not found; install mojo (>= 1.3.0) or set :dark_flame_master, :mojo_path"}}
 
             path ->
               {:store, {:ok, path}}
@@ -285,17 +285,6 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  @spec mojo_v14?(keyword()) :: boolean()
-  def mojo_v14?(opts \\ []) do
-    case mojo_semver(opts) do
-      {:ok, {maj, min}} ->
-        maj >= 1 and maj < @legacy_calver_min_major and {maj, min} >= {1, 3}
-
-      :error ->
-        false
-    end
-  end
-
   @spec validate_mojo_version(String.t(), String.t() | nil) :: :ok | {:error, String.t()}
   def validate_mojo_version(version, mojo_path \\ nil) when is_binary(version) do
     case parse_semver(version) do
@@ -307,9 +296,9 @@ defmodule DarkFlameMaster.Toolchain do
         at = if is_binary(mojo_path), do: " at #{mojo_path}", else: ""
 
         {:error,
-         "unsupported Mojo version #{inspect(version)}#{at}; DarkFlameMaster requires Mojo >= 1.2.0 " <>
-           "and MAX >= 26.7.0 (Python 3.10-3.14; macOS default /usr/bin/python3 is 3.9 and falls back to legacy Mojo 25.x). " <>
-           ~s(Reinstall with Python 3.12: `pip install "mojo>=1.2.0" "max>=26.7.0"`)}
+         "unsupported Mojo version #{inspect(version)}#{at}; DarkFlameMaster requires Mojo >= 1.3.0 " <>
+           "and MAX >= 26.8.0 (Python 3.10-3.14; macOS default /usr/bin/python3 is 3.9 and falls back to legacy Mojo 25.x). " <>
+           ~s(Reinstall with Python 3.12: `pip install "mojo>=1.3.0" "max>=26.8.0"`)}
     end
   end
 
@@ -528,17 +517,41 @@ defmodule DarkFlameMaster.Toolchain do
     manifest_file = Path.join(dir, @manifest_filename)
 
     run = fn ->
-      incoming_meta = hd(entries).meta
+      incoming_meta = %{
+        os_arch_abi: Map.get(hd(entries).meta, :os_arch_abi, host_os_arch_abi()),
+        runtime_sha256: Enum.find_value(entries, &Map.get(&1.meta, :runtime_sha256)),
+        standalone_only:
+          Enum.all?(entries, fn e ->
+            e.device == :cpu and Map.get(e.meta, :standalone, false) == true
+          end)
+      }
+
       existing = read_manifest_disk(manifest_file)
 
       base =
-        if manifest_header_matches?(existing, incoming_meta) do
+        if manifest_header_matches?(existing, incoming_meta, dir) do
           existing
         else
           base_manifest()
         end
 
       updated = Enum.reduce(entries, base, &merge_manifest_entry/2)
+
+      updated =
+        if Map.get(updated, :runtime_required, false) == false do
+          case runtime_dir_sha256(dir) do
+            {:ok, sha256} ->
+              updated
+              |> Map.put(:runtime_required, true)
+              |> Map.put(:runtime_sha256, sha256)
+              |> Map.put(:runtime_sha8, binary_part(sha256, 0, 8))
+
+            _ ->
+              updated
+          end
+        else
+          updated
+        end
 
       tmp = Path.join(dir, ".#{@manifest_filename}.#{random_hex(16)}.tmp")
 
@@ -559,17 +572,35 @@ defmodule DarkFlameMaster.Toolchain do
     Coordinator.serialized({:manifest_write, manifest_file}, run)
   end
 
-  defp manifest_header_matches?(nil, _meta), do: false
+  defp manifest_header_matches?(nil, _meta, _dir), do: false
 
-  defp manifest_header_matches?(existing, meta) when is_map(existing) do
+  defp manifest_header_matches?(existing, meta, dir) when is_map(existing) do
     expected_abi = Map.get(meta, :os_arch_abi, host_os_arch_abi())
     expected_rt = Map.get(meta, :runtime_sha256)
+    existing_rt = Map.get(existing, :runtime_sha256)
+    existing_rt_req? = Map.get(existing, :runtime_required, true)
+    incoming_standalone_only? = Map.get(meta, :standalone_only, false)
+
+    rt_compatible? =
+      cond do
+        is_binary(expected_rt) and is_binary(existing_rt) ->
+          existing_rt == expected_rt
+
+        incoming_standalone_only? and existing_rt_req? ->
+          is_binary(existing_rt) and runtime_dir_sha256(dir) == {:ok, existing_rt}
+
+        is_nil(expected_rt) and is_binary(existing_rt) ->
+          runtime_dir_sha256(dir) == {:ok, existing_rt}
+
+        true ->
+          true
+      end
 
     Map.get(existing, :version) == 2 and
       Map.get(existing, :cache_schema) == @cache_schema and
       Map.get(existing, :nif_abi) == @nif_abi and
       Map.get(existing, :os_arch_abi) == expected_abi and
-      (is_nil(expected_rt) or Map.get(existing, :runtime_sha256) == expected_rt)
+      rt_compatible?
   end
 
   defp build_manifest_entry(device, source, lib_path, semver, apple_fallback_gpu?, meta) do
@@ -590,6 +621,7 @@ defmodule DarkFlameMaster.Toolchain do
       nif_abi: @nif_abi,
       os_arch_abi: host_os_arch_abi(),
       mojo_semver: @min_mojo_semver,
+      runtime_required: false,
       apple_fallback_gpu: false,
       apple_metal4_mma: false,
       entries: %{},
@@ -600,12 +632,15 @@ defmodule DarkFlameMaster.Toolchain do
   defp merge_manifest_entry(entry, existing) do
     meta = entry.meta
     native_cpu? = Map.get(meta, :native_host_cpu, false)
+    entry_standalone? = entry.device == :cpu and Map.get(meta, :standalone, false)
+    runtime_required? = Map.get(existing, :runtime_required, false) or not entry_standalone?
 
     target_meta =
       existing
       |> Map.get(:target_meta, %{})
       |> Map.put(entry.key, %{
         device: entry.device,
+        standalone: entry_standalone?,
         effective_target: Map.get(meta, :effective_target),
         target_flags: Map.get(meta, :target_flags, []),
         native_host_cpu: native_cpu?,
@@ -621,6 +656,7 @@ defmodule DarkFlameMaster.Toolchain do
     |> Map.put(:nif_abi, @nif_abi)
     |> Map.put(:os_arch_abi, Map.get(meta, :os_arch_abi, host_os_arch_abi()))
     |> Map.put(:native_host_cpu, Map.get(existing, :native_host_cpu, false) or native_cpu?)
+    |> Map.put(:runtime_required, runtime_required?)
     |> maybe_put(:env_key, Map.get(meta, :env_key))
     |> maybe_put(:runtime_sha8, Map.get(meta, :runtime_sha8))
     |> maybe_put(:runtime_sha256, Map.get(meta, :runtime_sha256))
@@ -664,20 +700,36 @@ defmodule DarkFlameMaster.Toolchain do
                   with :ok <- validate_precompiled_manifest_cached(manifest, dir),
                        :ok <- validate_precompiled_entry_target(manifest, key, device, opts, dir) do
                     lib_path = Path.join(dir, filename)
+                    runtime_required? = Map.get(manifest, :runtime_required, true)
 
-                    if File.regular?(lib_path) and valid_shared_lib_binary?(lib_path) do
-                      {:ok,
-                       %{
-                         path: lib_path,
-                         cached: true,
-                         precompiled: true,
-                         hash: key,
-                         env_key: Map.get(manifest, :env_key),
-                         runtime_dir: dir,
-                         source_path: nil
-                       }}
-                    else
-                      :miss
+                    entry_standalone? =
+                      device == :cpu and
+                        get_in(manifest, [:target_meta, key, :standalone]) == true
+
+                    cond do
+                      runtime_required? == false and not entry_standalone? ->
+                        {:error,
+                         "precompiled standalone manifest in #{dir} cannot serve non-standalone or non-CPU kernel #{key}"}
+
+                      not (File.regular?(lib_path) and valid_shared_lib_binary?(lib_path)) ->
+                        :miss
+
+                      entry_standalone? and not standalone_shared_lib?(lib_path) ->
+                        {:error,
+                         "precompiled standalone kernel #{key} in #{dir} has unexpected non-system dynamic library dependencies"}
+
+                      true ->
+                        {:ok,
+                         %{
+                           path: lib_path,
+                           cached: true,
+                           precompiled: true,
+                           standalone: entry_standalone?,
+                           hash: key,
+                           env_key: Map.get(manifest, :env_key),
+                           runtime_dir: dir,
+                           source_path: nil
+                         }}
                     end
                   end
                 end
@@ -693,18 +745,37 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   defp validate_precompiled_manifest_cached(manifest, dir) do
+    runtime_required? = Map.get(manifest, :runtime_required, true)
+
+    stat_sig =
+      case File.stat(Path.join(dir, @manifest_filename)) do
+        {:ok, st} -> {st.inode, st.size, st.mtime}
+        _ -> nil
+      end
+
+    content_sig =
+      :erlang.phash2({Map.get(manifest, :entries), Map.get(manifest, :target_meta)})
+
     cache_key =
-      {:precompiled_manifest_valid, dir, Map.get(manifest, :version),
+      {:precompiled_manifest_valid, dir, stat_sig, content_sig, Map.get(manifest, :version),
        Map.get(manifest, :cache_schema), Map.get(manifest, :nif_abi),
-       Map.get(manifest, :os_arch_abi), Map.get(manifest, :runtime_sha8),
+       Map.get(manifest, :os_arch_abi), runtime_required?, Map.get(manifest, :runtime_sha8),
        Map.get(manifest, :runtime_sha256)}
 
-    Coordinator.cache_fetch_or_store(cache_key, fn ->
-      case validate_precompiled_manifest(manifest, dir) do
-        :ok -> {:store, :ok}
-        {:error, _} = err -> {:skip, err}
-      end
-    end)
+    res =
+      Coordinator.cache_fetch_or_store(cache_key, fn ->
+        case validate_precompiled_manifest(manifest, dir) do
+          :ok -> {:store, :ok}
+          {:error, _} = err -> {:skip, err}
+        end
+      end)
+
+    if res == :ok and runtime_required? == false and runtime_dir_sha256(dir) != :miss do
+      {:error,
+       "precompiled standalone directory #{dir} contains unexpected Mojo runtime libraries; rebuild with `mix dfm.compile --clean`"}
+    else
+      res
+    end
   end
 
   defp validate_precompiled_manifest(manifest, dir) do
@@ -713,6 +784,7 @@ defmodule DarkFlameMaster.Toolchain do
     manifest_schema = Map.get(manifest, :cache_schema)
     manifest_abi = Map.get(manifest, :os_arch_abi)
     manifest_nif_abi = Map.get(manifest, :nif_abi)
+    runtime_required? = Map.get(manifest, :runtime_required, true)
     manifest_rt_sha8 = Map.get(manifest, :runtime_sha8)
     manifest_rt_sha256 = Map.get(manifest, :runtime_sha256)
 
@@ -732,6 +804,18 @@ defmodule DarkFlameMaster.Toolchain do
       not is_binary(manifest_abi) or not abi_compatible?(manifest_abi, host_abi) ->
         {:error,
          "precompiled manifest in #{dir} targets #{inspect(manifest_abi)}, which is incompatible with host #{host_abi}"}
+
+      not is_boolean(runtime_required?) ->
+        {:error,
+         "precompiled manifest in #{dir} has invalid runtime_required metadata; rebuild with `mix dfm.compile --clean`"}
+
+      runtime_required? == false ->
+        validate_standalone_precompiled_manifest(
+          manifest,
+          dir,
+          manifest_rt_sha8,
+          manifest_rt_sha256
+        )
 
       not is_binary(manifest_rt_sha256) or byte_size(manifest_rt_sha256) != 64 or
         not is_binary(manifest_rt_sha8) or byte_size(manifest_rt_sha8) != 8 ->
@@ -757,6 +841,40 @@ defmodule DarkFlameMaster.Toolchain do
             {:error,
              "precompiled directory #{dir} is missing required Mojo runtime libraries (#{inspect(other)}); rebuild with `mix dfm.compile --clean`"}
         end
+    end
+  end
+
+  defp validate_standalone_precompiled_manifest(
+         manifest,
+         dir,
+         manifest_rt_sha8,
+         manifest_rt_sha256
+       ) do
+    entries = Map.get(manifest, :entries, %{})
+    target_meta = Map.get(manifest, :target_meta, %{})
+
+    all_entries_standalone? =
+      is_map(entries) and map_size(entries) > 0 and is_map(target_meta) and
+        Enum.all?(Map.keys(entries), fn key ->
+          get_in(target_meta, [key, :device]) == :cpu and
+            get_in(target_meta, [key, :standalone]) == true
+        end)
+
+    cond do
+      not is_nil(manifest_rt_sha8) or not is_nil(manifest_rt_sha256) ->
+        {:error,
+         "precompiled standalone manifest in #{dir} has unexpected runtime_sha metadata; rebuild with `mix dfm.compile --clean`"}
+
+      not all_entries_standalone? ->
+        {:error,
+         "precompiled standalone manifest in #{dir} contains non-standalone entries; rebuild with `mix dfm.compile --clean`"}
+
+      runtime_dir_sha256(dir) != :miss ->
+        {:error,
+         "precompiled standalone directory #{dir} contains unexpected Mojo runtime libraries; rebuild with `mix dfm.compile --clean`"}
+
+      true ->
+        :ok
     end
   end
 
@@ -1067,6 +1185,14 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   @doc false
+  @spec standalone_shared_lib?(String.t()) :: boolean()
+  def standalone_shared_lib?(path) when is_binary(path) and path != "" do
+    NIF.standalone_shared_lib(path)
+  end
+
+  def standalone_shared_lib?(_), do: false
+
+  @doc false
   @spec inspect_shared_lib_binary(String.t()) :: :valid | :missing | :invalid
   def inspect_shared_lib_binary(path) when is_binary(path) do
     case File.stat(path) do
@@ -1235,9 +1361,15 @@ defmodule DarkFlameMaster.Toolchain do
                                                                     | {:error, term()})) ::
           {:ok, term(), map()} | {:error, String.t()}
   def load_with_private_fallback(build, source, opts, load_fun) when is_function(load_fun, 1) do
-    runtime_dir = Map.get(build, :runtime_dir) || Path.dirname(build.path)
+    prep =
+      if Map.get(build, :standalone, false) do
+        :ok
+      else
+        runtime_dir = Map.get(build, :runtime_dir) || Path.dirname(build.path)
+        prepare_load_tagged(runtime_dir)
+      end
 
-    with :ok <- prepare_load_tagged(runtime_dir),
+    with :ok <- prep,
          {:ok, val} <- load_fun.(build.path) do
       {:ok, val, build}
     else
@@ -1269,8 +1401,7 @@ defmodule DarkFlameMaster.Toolchain do
       fallback_reason = "failed to load shared library #{build.path} (#{reason})"
 
       with {:ok, fresh} <- compile_private_fallback(source, opts, fallback_reason),
-           fresh_rt_dir = Map.get(fresh, :runtime_dir) || Path.dirname(fresh.path),
-           :ok <- prepare_load(fresh_rt_dir),
+           :ok <- maybe_prepare_load(fresh),
            {:ok, val} <- unwrap_load_result(load_fun.(fresh.path)) do
         {:ok, val, fresh}
       else
@@ -1283,6 +1414,13 @@ defmodule DarkFlameMaster.Toolchain do
     else
       {:error, format_dlopen_error(build.path, reason)}
     end
+  end
+
+  defp maybe_prepare_load(%{standalone: true}), do: :ok
+
+  defp maybe_prepare_load(build) do
+    runtime_dir = Map.get(build, :runtime_dir) || Path.dirname(build.path)
+    prepare_load(runtime_dir)
   end
 
   defp unwrap_load_result({:ok, val}), do: {:ok, val}
@@ -1602,7 +1740,18 @@ defmodule DarkFlameMaster.Toolchain do
 
           with {:ok, result} <- build_result do
             if is_map(aot_ctx) do
-              with {:ok, staged_sha256, _paths} <- resolve_complete_runtime_libs(dest_dir) do
+              standalone? = Map.get(result, :standalone, false)
+
+              rt_meta_res =
+                if standalone? do
+                  {:ok, nil, nil}
+                else
+                  with {:ok, staged_sha256, _paths} <- resolve_complete_runtime_libs(dest_dir) do
+                    {:ok, binary_part(staged_sha256, 0, 8), staged_sha256}
+                  end
+                end
+
+              with {:ok, rt_sha8, staged_sha256} <- rt_meta_res do
                 entry =
                   build_manifest_entry(
                     device,
@@ -1613,7 +1762,8 @@ defmodule DarkFlameMaster.Toolchain do
                     %{
                       env_key: env_key,
                       os_arch_abi: host_os_arch_abi(),
-                      runtime_sha8: binary_part(staged_sha256, 0, 8),
+                      standalone: standalone?,
+                      runtime_sha8: rt_sha8,
                       runtime_sha256: staged_sha256,
                       effective_target: eff_target,
                       target_flags: target_flags,
@@ -1667,19 +1817,35 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   defp handle_existing_cache_entry(job) do
+    valid? = valid_shared_lib_binary?(job.lib_path)
+    standalone? = job.device == :cpu and valid? and standalone_shared_lib?(job.lib_path)
+
     cond do
-      valid_shared_lib_binary?(job.lib_path) and runtime_libs_present?(job.dest_dir, job.mojo) ->
+      standalone? ->
         {:ok,
          %{
            path: job.lib_path,
            cached: true,
+           standalone: true,
            hash: job.hash,
            env_key: job.env_key,
            runtime_dir: job.dest_dir,
            source_path: if(File.regular?(job.src_path), do: job.src_path, else: nil)
          }}
 
-      valid_shared_lib_binary?(job.lib_path) ->
+      valid? and runtime_libs_present?(job.dest_dir, job.mojo) ->
+        {:ok,
+         %{
+           path: job.lib_path,
+           cached: true,
+           standalone: false,
+           hash: job.hash,
+           env_key: job.env_key,
+           runtime_dir: job.dest_dir,
+           source_path: if(File.regular?(job.src_path), do: job.src_path, else: nil)
+         }}
+
+      valid? ->
         case safe_stage_runtime_libs(job.dest_dir, job.mojo) do
           :ok ->
             if runtime_libs_present?(job.dest_dir, job.mojo) do
@@ -1687,6 +1853,7 @@ defmodule DarkFlameMaster.Toolchain do
                %{
                  path: job.lib_path,
                  cached: true,
+                 standalone: false,
                  hash: job.hash,
                  env_key: job.env_key,
                  runtime_dir: job.dest_dir,
@@ -1765,13 +1932,16 @@ defmodule DarkFlameMaster.Toolchain do
       lib_path = Path.join(priv_dir, lib_filename)
       src_path = Path.join(priv_dir, "dfm_#{hash}.mojo")
 
-      if File.regular?(lib_path) and valid_shared_lib_binary?(lib_path) and
-           runtime_libs_present?(priv_dir, mojo) do
+      priv_valid? = File.regular?(lib_path) and valid_shared_lib_binary?(lib_path)
+      priv_standalone? = device == :cpu and priv_valid? and standalone_shared_lib?(lib_path)
+
+      if priv_standalone? or (priv_valid? and runtime_libs_present?(priv_dir, mojo)) do
         {:store,
          {:ok,
           %{
             path: lib_path,
             cached: true,
+            standalone: priv_standalone?,
             hash: hash,
             env_key: env_key,
             runtime_dir: priv_dir,
@@ -1815,13 +1985,19 @@ defmodule DarkFlameMaster.Toolchain do
 
   defp compile_and_publish(job) do
     build_fn = fn ->
-      if not job.force? and File.regular?(job.lib_path) and
-           valid_shared_lib_binary?(job.lib_path) and
-           runtime_libs_present?(job.dest_dir, job.mojo) do
+      existing_valid? =
+        not job.force? and File.regular?(job.lib_path) and valid_shared_lib_binary?(job.lib_path)
+
+      existing_standalone? =
+        job.device == :cpu and existing_valid? and standalone_shared_lib?(job.lib_path)
+
+      if existing_standalone? or
+           (existing_valid? and runtime_libs_present?(job.dest_dir, job.mojo)) do
         {:ok,
          %{
            path: job.lib_path,
            cached: true,
+           standalone: existing_standalone?,
            hash: job.hash,
            env_key: job.env_key,
            runtime_dir: job.dest_dir,
@@ -1876,106 +2052,253 @@ defmodule DarkFlameMaster.Toolchain do
     try do
       File.write!(work_src, job.source)
       env = build_env(job.device, work_dir)
-      linker_args = rpath_and_install_name_args(job.lib_filename)
 
-      args =
-        ["build", work_src, "--emit", "shared-lib"] ++
-          job.target_flags ++ linker_args ++ ["-o", work_lib]
+      case maybe_build_standalone_cpu_shared_lib(job, work_src, work_lib, work_dir, env) do
+        {:ok, :standalone} ->
+          publish_built_library(job, work_src, work_lib, true)
 
-      {output, status} = System.cmd(job.mojo, args, env: env, stderr_to_stdout: true)
+        {:mojo_error, output, status} ->
+          {:error, format_mojo_build_error(job, work_src, output, status)}
 
-      if status == 0 do
-        case safe_stage_runtime_libs(job.dest_dir, job.mojo) do
-          :ok ->
-            {published_path, pub_status} =
-              if is_map(job.aot_ctx) and job.force? do
-                sync_and_chmod_readonly!(work_lib)
-                File.rename!(work_lib, job.lib_path)
-                {job.lib_path, :published}
-              else
-                sync_and_chmod_readonly!(work_lib)
-                status_atom = publish_immutable!(work_lib, job.lib_path)
-                {job.lib_path, status_atom}
-              end
+        :fallback ->
+          linker_args = rpath_and_install_name_args(job.lib_filename)
 
-            if is_nil(job.aot_ctx) and not job.force? do
-              publish_immutable_best_effort(work_src, job.src_path)
+          args =
+            ["build", work_src, "--emit", "shared-lib"] ++
+              job.target_flags ++ linker_args ++ ["-o", work_lib]
+
+          {output, status} = System.cmd(job.mojo, args, env: env, stderr_to_stdout: true)
+
+          if status == 0 do
+            case safe_stage_runtime_libs(job.dest_dir, job.mojo) do
+              :ok ->
+                publish_built_library(job, work_src, work_lib, false)
+
+              {:error, rt_reason} ->
+                if job.allow_private_fallback? do
+                  fallback_compile_private(
+                    job.hash,
+                    job.env_key,
+                    job.mojo,
+                    job.source,
+                    job.device,
+                    job.target_flags,
+                    job.source_origins,
+                    "failed to stage Mojo runtime libraries in #{job.dest_dir} (#{rt_reason})"
+                  )
+                else
+                  {:error,
+                   "failed to stage Mojo runtime libraries in #{job.dest_dir}: #{rt_reason}"}
+                end
             end
-
-            if pub_status == :existing and not valid_shared_lib_binary?(published_path) do
-              if job.allow_private_fallback? do
-                fallback_compile_private(
-                  job.hash,
-                  job.env_key,
-                  job.mojo,
-                  job.source,
-                  job.device,
-                  job.target_flags,
-                  job.source_origins,
-                  "concurrently published shared library #{published_path} failed integrity check"
-                )
-              else
-                {:error, "published shared library #{published_path} failed integrity check"}
-              end
-            else
-              {:ok,
-               %{
-                 path: published_path,
-                 cached: pub_status == :existing,
-                 hash: job.hash,
-                 env_key: job.env_key,
-                 runtime_dir: job.dest_dir,
-                 source_path:
-                   if(is_nil(job.aot_ctx) and File.regular?(job.src_path),
-                     do: job.src_path,
-                     else: nil
-                   )
-               }}
-            end
-
-          {:error, rt_reason} ->
-            if job.allow_private_fallback? do
-              fallback_compile_private(
-                job.hash,
-                job.env_key,
-                job.mojo,
-                job.source,
-                job.device,
-                job.target_flags,
-                job.source_origins,
-                "failed to stage Mojo runtime libraries in #{job.dest_dir} (#{rt_reason})"
-              )
-            else
-              {:error, "failed to stage Mojo runtime libraries in #{job.dest_dir}: #{rt_reason}"}
-            end
-        end
-      else
-        hint =
-          cond do
-            String.contains?(output, "unable to find suitable c compiler") ->
-              "\nHint: install gcc or clang so `mojo build --emit shared-lib` can link."
-
-            String.contains?(output, "missing Metal Toolchain") ->
-              "\nHint: run `xcodebuild -downloadComponent MetalToolchain` to install the Metal compiler."
-
-            true ->
-              ""
+          else
+            {:error, format_mojo_build_error(job, work_src, output, status)}
           end
-
-        mapped_output =
-          case job.source_origins do
-            [] ->
-              output
-
-            origins ->
-              mappings = Mojo.locate_mappings(job.source, origins)
-              Mojo.map_error_lines(output, job.source, work_src, mappings)
-          end
-
-        {:error, "mojo build failed (status #{status}):\n#{mapped_output}#{hint}"}
       end
     after
       File.rm_rf(work_dir)
+    end
+  end
+
+  defp publish_built_library(job, work_src, work_lib, standalone?) do
+    {published_path, pub_status} =
+      if is_map(job.aot_ctx) and job.force? do
+        sync_and_chmod_readonly!(work_lib)
+        File.rename!(work_lib, job.lib_path)
+        {job.lib_path, :published}
+      else
+        sync_and_chmod_readonly!(work_lib)
+        status_atom = publish_immutable!(work_lib, job.lib_path)
+        {job.lib_path, status_atom}
+      end
+
+    if is_nil(job.aot_ctx) and not job.force? do
+      publish_immutable_best_effort(work_src, job.src_path)
+    end
+
+    if pub_status == :existing and not valid_shared_lib_binary?(published_path) do
+      if job.allow_private_fallback? do
+        fallback_compile_private(
+          job.hash,
+          job.env_key,
+          job.mojo,
+          job.source,
+          job.device,
+          job.target_flags,
+          job.source_origins,
+          "concurrently published shared library #{published_path} failed integrity check"
+        )
+      else
+        {:error, "published shared library #{published_path} failed integrity check"}
+      end
+    else
+      effective_standalone? =
+        job.device == :cpu and
+          if(pub_status == :existing,
+            do: standalone_shared_lib?(published_path),
+            else: standalone?
+          )
+
+      rt_ok =
+        if standalone? and not effective_standalone? and
+             not runtime_libs_present?(job.dest_dir, job.mojo) do
+          safe_stage_runtime_libs(job.dest_dir, job.mojo)
+        else
+          :ok
+        end
+
+      case rt_ok do
+        :ok ->
+          {:ok,
+           %{
+             path: published_path,
+             cached: pub_status == :existing,
+             standalone: effective_standalone?,
+             hash: job.hash,
+             env_key: job.env_key,
+             runtime_dir: job.dest_dir,
+             source_path:
+               if(is_nil(job.aot_ctx) and File.regular?(job.src_path),
+                 do: job.src_path,
+                 else: nil
+               )
+           }}
+
+        {:error, rt_reason} ->
+          fallback_or_aot_error(
+            job,
+            "staged Mojo runtime libraries unavailable in #{job.dest_dir} (#{rt_reason})"
+          )
+      end
+    end
+  end
+
+  defp format_mojo_build_error(job, work_src, output, status) do
+    hint =
+      cond do
+        String.contains?(output, "unable to find suitable c compiler") ->
+          "\nHint: install gcc or clang so `mojo build --emit shared-lib` can link."
+
+        String.contains?(output, "missing Metal Toolchain") ->
+          "\nHint: run `xcodebuild -downloadComponent MetalToolchain` to install the Metal compiler."
+
+        true ->
+          ""
+      end
+
+    mapped_output =
+      case job.source_origins do
+        [] ->
+          output
+
+        origins ->
+          mappings = Mojo.locate_mappings(job.source, origins)
+          Mojo.map_error_lines(output, job.source, work_src, mappings)
+      end
+
+    "mojo build failed (status #{status}):\n#{mapped_output}#{hint}"
+  end
+
+  defp maybe_build_standalone_cpu_shared_lib(job, work_src, work_lib, work_dir, env) do
+    if standalone_cpu_candidate?(job.device, job.source) do
+      case find_c_compiler() do
+        nil ->
+          :fallback
+
+        cc ->
+          work_obj = Path.join(work_dir, "kernel.o")
+
+          obj_args =
+            ["build", work_src, "--emit", "object"] ++ job.target_flags ++ ["-o", work_obj]
+
+          case System.cmd(job.mojo, obj_args, env: env, stderr_to_stdout: true) do
+            {_out, 0} ->
+              if File.regular?(work_obj) do
+                link_args = standalone_cc_link_args(work_obj, work_lib, job.lib_filename)
+
+                cc_res =
+                  try do
+                    System.cmd(cc, link_args, env: env, stderr_to_stdout: true)
+                  rescue
+                    ErlangError -> :cc_error
+                  end
+
+                case cc_res do
+                  {_cc_out, 0} ->
+                    if valid_shared_lib_binary?(work_lib) and standalone_shared_lib?(work_lib) do
+                      {:ok, :standalone}
+                    else
+                      File.rm(work_lib)
+                      :fallback
+                    end
+
+                  _ ->
+                    File.rm(work_lib)
+                    :fallback
+                end
+              else
+                :fallback
+              end
+
+            {obj_out, status} ->
+              {:mojo_error, obj_out, status}
+          end
+      end
+    else
+      :fallback
+    end
+  end
+
+  defp standalone_cpu_candidate?(:cpu, source) when is_binary(source) do
+    not String.contains?(source, "DeviceContext") and
+      not String.contains?(source, "from linalg.") and
+      not String.contains?(source, "from max.gpu.")
+  end
+
+  defp standalone_cpu_candidate?(_device, _source), do: false
+
+  defp find_c_compiler do
+    Coordinator.fetch_or_store({__MODULE__, :c_compiler, System.get_env("PATH") || ""}, fn ->
+      cc =
+        Enum.find_value(["cc", "clang", "gcc"], fn name ->
+          System.find_executable(name)
+        end)
+
+      {:store, cc}
+    end)
+  end
+
+  defp standalone_cc_link_args(work_obj, work_lib, lib_filename) do
+    case :os.type() do
+      {:unix, :darwin} ->
+        [
+          "-shared",
+          work_obj,
+          "-o",
+          work_lib,
+          "-Wl,-undefined,error",
+          "-Wl,-install_name,@loader_path/#{lib_filename}"
+        ]
+
+      {:unix, :linux} ->
+        base = [
+          "-shared",
+          work_obj,
+          "-o",
+          work_lib,
+          "-lm",
+          "-Wl,--no-undefined",
+          "-Wl,-z,noexecstack"
+        ]
+
+        if host_arch_atom() == :aarch64 do
+          base ++ ["-Wl,-z,max-page-size=65536"]
+        else
+          base
+        end
+
+      _ ->
+        ["-shared", work_obj, "-o", work_lib, "-Wl,--no-undefined"]
     end
   end
 
