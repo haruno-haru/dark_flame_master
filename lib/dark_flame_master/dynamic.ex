@@ -12,6 +12,7 @@ defmodule DarkFlameMaster.Dynamic do
     Graph,
     Kernel,
     QuantizedWeight,
+    Segmented,
     SymDim,
     Toolchain,
     Types
@@ -34,6 +35,7 @@ defmodule DarkFlameMaster.Dynamic do
     :allow_tf32,
     :apple_metal4_mma,
     :force,
+    :hooks,
     # Forwarded toolchain / GPU policy options
     :mojo_path,
     :cache_dir,
@@ -168,6 +170,19 @@ defmodule DarkFlameMaster.Dynamic do
       raise ArgumentError, "invalid :force option #{inspect(force?)}; expected a boolean"
     end
 
+    hooks = Keyword.get(opts, :hooks, %{})
+
+    unless is_map(hooks) do
+      raise ArgumentError, ":hooks option must be a map, got: #{inspect(hooks)}"
+    end
+
+    Enum.each(hooks, fn {k, v} ->
+      unless is_atom(k) and (is_nil(v) or is_function(v, 1)) do
+        raise ArgumentError,
+              "invalid :hooks entry #{inspect({k, v})}; expected atom keys and 1-arity functions (or nil)"
+      end
+    end)
+
     opts
     |> Keyword.put(:device, device)
     |> Keyword.put(:device_id, device_id)
@@ -177,6 +192,16 @@ defmodule DarkFlameMaster.Dynamic do
     |> Keyword.put(:fuse_matmul_epilogue, fuse_matmul?)
     |> Keyword.put(:allow_tf32, allow_tf32?)
     |> Keyword.put(:force, force?)
+    |> Keyword.put(:hooks, hooks)
+  end
+
+  defp active_hook_names(hooks) when is_map(hooks) do
+    for({name, fun} <- hooks, is_function(fun, 1) or fun == true, do: name)
+    |> Enum.sort()
+  end
+
+  defp active_hook_markers(hooks) when is_map(hooks) do
+    Map.new(active_hook_names(hooks), &{&1, true})
   end
 
   defp cache_opts_key(norm_opts) do
@@ -188,6 +213,7 @@ defmodule DarkFlameMaster.Dynamic do
       Keyword.fetch!(norm_opts, :threads),
       Keyword.fetch!(norm_opts, :fuse_matmul_epilogue),
       Keyword.fetch!(norm_opts, :allow_tf32),
+      active_hook_names(Keyword.get(norm_opts, :hooks, %{})),
       Toolchain.compile_opts_key(norm_opts)
     }
   end
@@ -198,6 +224,10 @@ defmodule DarkFlameMaster.Dynamic do
   def build_graph(fun, template_args, opts \\ [])
       when is_function(fun) and is_list(template_args) and is_list(opts) do
     norm_opts = normalize_opts!(opts)
+    build_graph_normalized(fun, template_args, norm_opts)
+  end
+
+  defp build_graph_normalized(fun, template_args, norm_opts) do
     {:arity, arity} = Function.info(fun, :arity)
 
     if length(template_args) != arity do
@@ -225,8 +255,15 @@ defmodule DarkFlameMaster.Dynamic do
   def compile_plan(fun, template_args, opts \\ [])
       when is_function(fun) and is_list(template_args) and is_list(opts) do
     norm_opts = normalize_opts!(opts)
-    {graph, schema} = build_graph(fun, template_args, norm_opts)
-    build_plan_from_graph(graph, schema, norm_opts)
+    compile_plan_normalized(fun, template_args, norm_opts)
+  end
+
+  defp compile_plan_normalized(fun, template_args, norm_opts) do
+    plan_opts =
+      Keyword.put(norm_opts, :hooks, active_hook_markers(Keyword.get(norm_opts, :hooks, %{})))
+
+    {graph, schema} = build_graph_normalized(fun, template_args, plan_opts)
+    build_plan_from_graph(graph, schema, plan_opts)
   end
 
   @doc false
@@ -236,7 +273,7 @@ defmodule DarkFlameMaster.Dynamic do
     reject_vectorized_in_vars!(vars)
     force? = Keyword.fetch!(norm_opts, :force)
     hooks = Keyword.get(norm_opts, :hooks, %{})
-    has_hooks? = is_map(hooks) and map_size(hooks) > 0
+    plan_opts = Keyword.put(norm_opts, :hooks, active_hook_markers(hooks))
 
     compile_now = fn call_opts ->
       composite_expr = runtime_fun.(vars)
@@ -246,86 +283,90 @@ defmodule DarkFlameMaster.Dynamic do
 
     compile_uncached = fn ->
       composite_expr = runtime_fun.(vars)
-      graph = Graph.from_expr(composite_expr, norm_opts)
-      source = Codegen.generate(graph, norm_opts)
+      graph = Graph.from_expr(composite_expr, plan_opts)
 
-      effective_opts =
-        if force? do
-          device = Keyword.fetch!(norm_opts, :device)
-          src_hash = :crypto.hash(:sha256, source)
-          marker = {:dfm_defn_forced_src, device, src_hash, cache_opts_key(norm_opts)}
-
-          if Coordinator.cache_get(marker) == :miss do
-            Coordinator.cache_put(marker, true)
-            norm_opts
-          else
-            Keyword.put(norm_opts, :force, false)
-          end
-        else
-          norm_opts
-        end
-
-      build_plan_from_graph(graph, nil, effective_opts, source)
-    end
-
-    if has_hooks? do
-      compile_uncached.()
-    else
-      with {:ok, fun_key} <- jit_fun_key(key_fun),
-           {:ok, vars_key} <- build_vars_cache_key(vars) do
-        cache_key = {:dfm_defn_plan, fun_key, vars_key, cache_opts_key(norm_opts)}
-        forced_marker = {:dfm_defn_forced, cache_key}
-
-        if force? and Coordinator.cache_get(forced_marker) == :miss do
-          Coordinator.cache_force_refresh(cache_key, fn ->
-            plan = compile_now.(norm_opts)
-            Coordinator.cache_put(forced_marker, true)
-            {:store, plan}
-          end)
-        else
-          normal_opts = Keyword.put(norm_opts, :force, false)
-
-          Coordinator.cache_fetch_or_store(cache_key, fn ->
-            {:store, compile_now.(normal_opts)}
-          end)
-        end
+      if Graph.has_host_callbacks?(graph) do
+        build_plan_from_graph(graph, nil, plan_opts)
       else
-        _ -> compile_uncached.()
+        source = Codegen.generate(graph, plan_opts)
+
+        effective_opts =
+          if force? do
+            device = Keyword.fetch!(plan_opts, :device)
+            src_hash = :crypto.hash(:sha256, source)
+            marker = {:dfm_defn_forced_src, device, src_hash, cache_opts_key(plan_opts)}
+
+            if Coordinator.cache_get(marker) == :miss do
+              Coordinator.cache_put(marker, true)
+              plan_opts
+            else
+              Keyword.put(plan_opts, :force, false)
+            end
+          else
+            plan_opts
+          end
+
+        build_plan_from_graph(graph, nil, effective_opts, source)
       end
     end
+
+    with {:ok, fun_key} <- jit_fun_key(key_fun),
+         {:ok, vars_key} <- build_vars_cache_key(vars) do
+      cache_key = {:dfm_defn_plan, fun_key, vars_key, cache_opts_key(plan_opts)}
+      forced_marker = {:dfm_defn_forced, cache_key}
+
+      if force? and Coordinator.cache_get(forced_marker) == :miss do
+        Coordinator.cache_force_refresh(cache_key, fn ->
+          plan = compile_now.(plan_opts)
+          Coordinator.cache_put(forced_marker, true)
+          {:store, plan}
+        end)
+      else
+        normal_opts = Keyword.put(plan_opts, :force, false)
+
+        Coordinator.cache_fetch_or_store(cache_key, fn ->
+          {:store, compile_now.(normal_opts)}
+        end)
+      end
+    else
+      _ -> compile_uncached.()
+    end
   end
 
-  @spec execute_plan(map(), list()) :: Nx.Container.t()
-  def execute_plan(%{schema: schema} = plan, runtime_args) when is_list(runtime_args) do
+  @spec execute_plan(map(), list(), map()) :: Nx.Container.t()
+  def execute_plan(%{schema: schema} = plan, runtime_args, runtime_hooks \\ %{})
+      when is_list(runtime_args) do
     {param_tensors, dims_tuple} = extract_and_validate_runtime_args!(schema, runtime_args)
-    run_plan_with_params(plan, param_tensors, dims_tuple)
+    run_plan_with_params(plan, param_tensors, dims_tuple, runtime_hooks)
   end
 
   @doc false
-  @spec execute_plan_with_dims(map(), tuple(), tuple()) :: Nx.Container.t()
-  def execute_plan_with_dims(plan, param_tensors, dims_tuple)
+  @spec execute_plan_with_dims(map(), tuple(), tuple(), map()) :: Nx.Container.t()
+  def execute_plan_with_dims(plan, param_tensors, dims_tuple, runtime_hooks \\ %{})
       when is_tuple(param_tensors) and is_tuple(dims_tuple) do
-    run_plan_with_params(plan, param_tensors, dims_tuple)
+    run_plan_with_params(plan, param_tensors, dims_tuple, runtime_hooks)
   end
 
   @doc false
-  @spec execute_lazy_params(map(), [(-> Nx.Tensor.t())]) :: Nx.Container.t()
-  def execute_lazy_params(plan, lazy_params) when is_list(lazy_params) do
+  @spec execute_lazy_params(map(), [(-> Nx.Tensor.t())], map()) :: Nx.Container.t()
+  def execute_lazy_params(plan, lazy_params, runtime_hooks \\ %{}) when is_list(lazy_params) do
     param_tensors =
       lazy_params
       |> Enum.map(&eval_lazy_param!/1)
       |> List.to_tuple()
 
-    run_plan_with_params(plan, param_tensors, {})
+    run_plan_with_params(plan, param_tensors, {}, runtime_hooks)
   end
 
   @spec compile(function(), list(), keyword()) :: function()
   def compile(fun, template_args, opts \\ [])
       when is_function(fun) and is_list(template_args) and is_list(opts) do
+    norm_opts = normalize_opts!(opts)
+    runtime_hooks = Keyword.get(norm_opts, :hooks, %{})
     {:arity, arity} = Function.info(fun, :arity)
     validate_closure_arity!(arity)
-    plan = compile_plan(fun, template_args, opts)
-    wrap_arity(arity, &execute_plan(plan, &1))
+    plan = compile_plan_normalized(fun, template_args, norm_opts)
+    wrap_arity(arity, &execute_plan(plan, &1, runtime_hooks))
   end
 
   @spec jit(function(), keyword()) :: function()
@@ -334,6 +375,7 @@ defmodule DarkFlameMaster.Dynamic do
     {:arity, arity} = Function.info(fun, :arity)
     validate_closure_arity!(arity)
     {dyn_specs, compile_opts} = Keyword.pop(norm_opts, :dynamic, [])
+    runtime_hooks = Keyword.get(compile_opts, :hooks, %{})
     dyn_map = parse_dynamic_specs!(dyn_specs, arity)
     cache_opts = cache_opts_key(compile_opts)
     fun_key = jit_fun_key(fun)
@@ -378,7 +420,7 @@ defmodule DarkFlameMaster.Dynamic do
             :erlang.raise(kind, reason, __STACKTRACE__)
         end
 
-      execute_plan(plan, runtime_args)
+      execute_plan(plan, runtime_args, runtime_hooks)
     end
 
     wrap_arity(arity, executor)
@@ -396,6 +438,7 @@ defmodule DarkFlameMaster.Dynamic do
     end
 
     {dyn_specs, compile_opts} = Keyword.pop(norm_opts, :dynamic, [])
+    runtime_hooks = Keyword.get(compile_opts, :hooks, %{})
     dyn_map = parse_dynamic_specs!(dyn_specs, arity)
     cache_opts = cache_opts_key(compile_opts)
     fun_key = jit_fun_key(fun)
@@ -414,7 +457,7 @@ defmodule DarkFlameMaster.Dynamic do
         force?
       )
 
-    execute_plan(plan, args)
+    execute_plan(plan, args, runtime_hooks)
   end
 
   ## JIT Caching Helpers
@@ -462,25 +505,36 @@ defmodule DarkFlameMaster.Dynamic do
          cache_opts,
          force?
        ) do
+    hooks = Keyword.get(compile_opts, :hooks, %{})
+    plan_opts = Keyword.put(compile_opts, :hooks, active_hook_markers(hooks))
+
     with {:ok, fkey} <- fun_key,
          {:ok, norm_shape_key} <- normalize_cache_term(shape_key) do
       cache_key = {:dfm_jit, fkey, norm_shape_key, cache_opts}
 
       if force? do
+        template_args = build_jit_template_args(runtime_args, dyn_map)
+
         Coordinator.cache_force_refresh(cache_key, fn ->
-          template_args = build_jit_template_args(runtime_args, dyn_map)
-          {:store, compile_plan(fun, template_args, compile_opts)}
+          {:store, compile_plan_normalized(fun, template_args, plan_opts)}
         end)
       else
-        Coordinator.cache_fetch_or_store(cache_key, fn ->
-          template_args = build_jit_template_args(runtime_args, dyn_map)
-          {:store, compile_plan(fun, template_args, compile_opts)}
-        end)
+        case Coordinator.cache_get(cache_key) do
+          {:ok, plan} ->
+            plan
+
+          :miss ->
+            template_args = build_jit_template_args(runtime_args, dyn_map)
+
+            Coordinator.cache_fetch_or_store(cache_key, fn ->
+              {:store, compile_plan_normalized(fun, template_args, plan_opts)}
+            end)
+        end
       end
     else
       _ ->
         template_args = build_jit_template_args(runtime_args, dyn_map)
-        compile_plan(fun, template_args, compile_opts)
+        compile_plan_normalized(fun, template_args, plan_opts)
     end
   end
 
@@ -1621,6 +1675,26 @@ defmodule DarkFlameMaster.Dynamic do
     end
   end
 
+  defp verify_static_node_attrs!(%{op: :io_call} = nb, %{op: :io_call} = no) do
+    if nb.callback_spec != no.callback_spec or
+         template_structure_signature(nb.in_template) !=
+           template_structure_signature(no.in_template) do
+      raise ArgumentError,
+            "dynamic compilation failed: io_call callback or input container structure changed across probe shapes"
+    end
+  end
+
+  defp verify_static_node_attrs!(%{op: :runtime_call} = nb, %{op: :runtime_call} = no) do
+    if nb.callback != no.callback or nb.rc_opts != no.rc_opts or
+         template_structure_signature(nb.in_template) !=
+           template_structure_signature(no.in_template) or
+         template_structure_signature(nb.out_template) !=
+           template_structure_signature(no.out_template) do
+      raise ArgumentError,
+            "dynamic compilation failed: runtime_call callback, options, or container structure changed across probe shapes"
+    end
+  end
+
   defp verify_static_node_attrs!(nb, no) do
     for key <- [
           :axes,
@@ -1658,6 +1732,15 @@ defmodule DarkFlameMaster.Dynamic do
                 "(#{inspect(Map.get(nb, key))} vs #{inspect(Map.get(no, key))})"
       end
     end
+  end
+
+  defp template_structure_signature(template) do
+    {sig, _} =
+      Composite.traverse(template, 0, fn %Nx.Tensor{type: t, shape: sh, names: ns}, idx ->
+        {{:dfm_leaf, idx, t, tuple_size(sh), ns}, idx + 1}
+      end)
+
+    sig
   end
 
   defp unify_node([base | _] = probe_nodes, points, sym_nodes, schema) do
@@ -2112,6 +2195,15 @@ defmodule DarkFlameMaster.Dynamic do
           end
 
         {%{base | shape: out_shape, spec: sym_spec}, axis_nonneg_guards(out_shape) ++ smem_guards}
+
+      :io_call ->
+        in_id = Enum.at(base.args, base.output_index)
+        sym_shape = Map.fetch!(sym_nodes, in_id).shape
+        {%{base | shape: sym_shape}, []}
+
+      :runtime_call ->
+        out_shape = solve_shape_axes!(probe_nodes, points, :runtime_call)
+        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
     end
   end
 
@@ -2452,6 +2544,15 @@ defmodule DarkFlameMaster.Dynamic do
   ## Runtime Plan Construction & Execution
 
   defp build_plan_from_graph(graph, schema, norm_opts, precomputed_source \\ nil) do
+    if Graph.has_host_callbacks?(graph) do
+      Segmented.compile_plan(graph, schema, norm_opts)
+    else
+      build_single_plan(graph, schema, norm_opts, precomputed_source)
+    end
+  end
+
+  @doc false
+  def build_single_plan(graph, schema, norm_opts, precomputed_source \\ nil) do
     source = precomputed_source || Codegen.generate(graph, norm_opts)
 
     case Keyword.fetch!(norm_opts, :device) do
@@ -2622,7 +2723,11 @@ defmodule DarkFlameMaster.Dynamic do
     }
   end
 
-  defp run_plan_with_params(%{device: :cpu} = plan, param_tensors, dims_tuple) do
+  defp run_plan_with_params(%{segmented?: true} = plan, param_tensors, dims_tuple, runtime_hooks) do
+    Segmented.execute(plan, param_tensors, dims_tuple, runtime_hooks)
+  end
+
+  defp run_plan_with_params(%{device: :cpu} = plan, param_tensors, dims_tuple, _runtime_hooks) do
     if plan.domain_guards != [] do
       check_domain_guards!(plan.domain_guards, dims_tuple)
     end
@@ -2691,7 +2796,7 @@ defmodule DarkFlameMaster.Dynamic do
     end
   end
 
-  defp run_plan_with_params(%{device: :gpu} = plan, param_tensors, dims_tuple) do
+  defp run_plan_with_params(%{device: :gpu} = plan, param_tensors, dims_tuple, _runtime_hooks) do
     if plan.domain_guards != [] do
       check_domain_guards!(plan.domain_guards, dims_tuple)
     end
@@ -3209,7 +3314,8 @@ defmodule DarkFlameMaster.Dynamic do
     SymDim.eval(expr, dims_tuple) != 0
   end
 
-  defp check_domain_guards!(guards, dims_tuple) do
+  @doc false
+  def check_domain_guards!(guards, dims_tuple) do
     Enum.each(guards, fn guard ->
       unless domain_guard_satisfied?(guard, dims_tuple) do
         raise ArgumentError, format_domain_guard_error(guard, dims_tuple)
@@ -3286,13 +3392,14 @@ defmodule DarkFlameMaster.Dynamic do
     container
   end
 
-  defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Nx.BinaryBackend{state: bin}}),
+  @doc false
+  def tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Nx.BinaryBackend{state: bin}}),
     do: bin
 
-  defp tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Backend{device: :cpu, ref: bin}}),
+  def tensor_to_binary(%Nx.Tensor{vectorized_axes: [], data: %Backend{device: :cpu, ref: bin}}),
     do: bin
 
-  defp tensor_to_binary(%Nx.Tensor{} = tensor),
+  def tensor_to_binary(%Nx.Tensor{} = tensor),
     do: tensor |> Nx.devectorize() |> Nx.to_binary()
 
   defp maybe_put_source_origins(opts, []), do: opts

@@ -170,6 +170,38 @@ defmodule DarkFlameMaster.Donation do
     in_place_safe_stage?(stage, p_id, out_id, root_of, nodes)
   end
 
+  @doc false
+  @spec segment_input_donatable?(
+          integer(),
+          integer(),
+          %{optional(integer()) => integer()},
+          %{optional(integer()) => true},
+          %{optional(integer()) => true},
+          %{optional(integer()) => true},
+          %{optional(integer()) => true}
+        ) :: boolean()
+  def segment_input_donatable?(
+        nid,
+        step_idx,
+        last_use_map,
+        scope_out_map,
+        exposed_map,
+        init_donatable_map,
+        loop_outer_map
+      )
+      when is_integer(nid) and is_integer(step_idx) and is_map(last_use_map) and
+             is_map(scope_out_map) and is_map(exposed_map) and is_map(init_donatable_map) and
+             is_map(loop_outer_map) do
+    Map.has_key?(init_donatable_map, nid) and
+      not Map.has_key?(exposed_map, nid) and
+      not Map.has_key?(scope_out_map, nid) and
+      not Map.has_key?(loop_outer_map, nid) and
+      case Map.get(last_use_map, nid) do
+        last_idx when is_integer(last_idx) -> last_idx <= step_idx
+        _ -> true
+      end
+  end
+
   defp resolve_alias_root_fuel(id, _alias_map, []), do: id
 
   defp resolve_alias_root_fuel(id, alias_map, [_ | rest]) do
@@ -586,6 +618,8 @@ defmodule DarkFlameMaster.Donation do
   defp stage_writes({:cond, st}), do: st.outputs
   defp stage_writes({:while, st}), do: st.outputs
   defp stage_writes({:custom_kernel, st}), do: st.outputs
+  defp stage_writes({:io_call, st}), do: st.outputs
+  defp stage_writes({:runtime_call, st}), do: st.outputs
 
   defp stage_all_reads({:cond, st}) do
     nested =
@@ -680,4 +714,7 @@ defmodule DarkFlameMaster.Donation do
 
   defp stage_reads({:custom_kernel, st}),
     do: st.inputs ++ Map.get(st, :scalar_inputs, [])
+
+  defp stage_reads({:io_call, st}), do: st.inputs
+  defp stage_reads({:runtime_call, st}), do: st.inputs
 end

@@ -1146,12 +1146,16 @@ defmodule DarkFlameMaster.GpuStreamAndMojoKernelTest do
       warm =
         Nx.backend_transfer(Nx.tensor([1.0, 2.0, 3.0, 4.0], type: :f32), {Backend, device: :gpu})
 
-      _ = f_strict.(Nx.donatable(warm), Nx.tensor(2.0, type: :f32))
+      warm_out1 = f_strict.(Nx.donatable(warm), Nx.tensor(2.0, type: :f32))
+      assert :ok = Nx.backend_deallocate(warm_out1)
 
       warm2 =
         Nx.backend_transfer(Nx.tensor([1.0, -2.0, 0.5, 4.0], type: :f32), {Backend, device: :gpu})
 
-      _ = f_bc.(Nx.donatable(warm2))
+      warm_out2 = f_bc.(Nx.donatable(warm2))
+      assert :ok = Nx.backend_deallocate(warm_out2)
+      :erlang.garbage_collect()
+      assert :ok = GPU.sync()
 
       # defn strict in-place: zero extra VRAM allocation & input ref deallocated
       x =
@@ -1174,6 +1178,7 @@ defmodule DarkFlameMaster.GpuStreamAndMojoKernelTest do
       assert bc_after.live_bytes == bc_before.live_bytes
       assert Nx.to_flat_list(yb) == [0x3F800000, 0xC0000000, 0x3F000000, 0x00000000]
       assert {:error, :buffer_deallocated} == GPU.to_binary(xb.data.ref)
+      assert :ok = Nx.backend_deallocate(yb)
 
       # Eager mode preserves donatable? on declared target input and donates in-place!
       run_eager = fn t ->

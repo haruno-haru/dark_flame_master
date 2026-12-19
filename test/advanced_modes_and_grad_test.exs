@@ -442,7 +442,7 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
   end
 
   describe "explicit error contracts for unsupported Nx operations" do
-    test "from_pointer, to_pointer, runtime_call, and print_value raise clean ArgumentError" do
+    test "CPU from_pointer/to_pointer and standalone to_mojo for host callbacks raise clean ArgumentError" do
       t = Nx.tensor([1.0, 2.0], type: :f32, backend: {Backend, device: :cpu})
 
       assert_raise ArgumentError, ~r/to_pointer/, fn ->
@@ -453,12 +453,18 @@ defmodule DarkFlameMaster.AdvancedModesAndGradTest do
         Nx.from_pointer({Backend, device: :cpu}, 0, {:f, 32}, {2})
       end
 
-      assert_raise ArgumentError, ~r/unsupported Nx\.Defn\.Expr op/, fn ->
-        DarkFlameMaster.to_graph(&ModeKernels.uses_runtime_call/1, [t])
+      g_rc = DarkFlameMaster.to_graph(&ModeKernels.uses_runtime_call/1, [t])
+      assert Enum.any?(g_rc.stages, &match?({:runtime_call, _}, &1))
+
+      assert_raise ArgumentError, ~r/Elixir host callbacks/, fn ->
+        DarkFlameMaster.to_mojo(&ModeKernels.uses_runtime_call/1, [t])
       end
 
-      assert_raise ArgumentError, ~r/unsupported Nx\.Defn\.Expr op/, fn ->
-        DarkFlameMaster.to_graph(&ModeKernels.uses_print_value/1, [t])
+      g_pv = DarkFlameMaster.to_graph(&ModeKernels.uses_print_value/1, [t])
+      assert Enum.any?(g_pv.stages, &match?({:io_call, _}, &1))
+
+      assert_raise ArgumentError, ~r/Elixir host callbacks/, fn ->
+        DarkFlameMaster.to_mojo(&ModeKernels.uses_print_value/1, [t])
       end
     end
   end

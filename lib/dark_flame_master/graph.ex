@@ -102,7 +102,9 @@ defmodule DarkFlameMaster.Graph do
     :custom_window_reduce,
     :cond,
     :while,
-    :custom_kernel
+    :custom_kernel,
+    :io_call,
+    :runtime_call
     | @reduce_ops ++ @arg_reduce_ops ++ @window_reduce_ops ++ @window_scatter_ops ++ @sort_ops
   ]
 
@@ -153,6 +155,34 @@ defmodule DarkFlameMaster.Graph do
   end
 
   @doc """
+  Returns true if `graph` (or any stage list) contains an active `:io_call` or `:runtime_call`
+  stage (including inside nested `:cond` or `:while` subgraphs).
+  """
+  @spec has_host_callbacks?(t() | [tuple()]) :: boolean()
+  def has_host_callbacks?(%__MODULE__{stages: stages}), do: has_host_callbacks?(stages)
+
+  def has_host_callbacks?(stages) when is_list(stages) do
+    Enum.any?(stages, &stage_has_host_callbacks?/1)
+  end
+
+  @doc false
+  @spec stage_has_host_callbacks?(tuple()) :: boolean()
+  def stage_has_host_callbacks?({:io_call, _}), do: true
+  def stage_has_host_callbacks?({:runtime_call, _}), do: true
+
+  def stage_has_host_callbacks?({:cond, st}) do
+    Enum.any?(st.clauses, fn c ->
+      has_host_callbacks?(c.pred_sub.stages) or has_host_callbacks?(c.branch_sub.stages)
+    end) or has_host_callbacks?(st.else_sub.stages)
+  end
+
+  def stage_has_host_callbacks?({:while, st}) do
+    has_host_callbacks?(st.cond_sub.stages) or has_host_callbacks?(st.body_sub.stages)
+  end
+
+  def stage_has_host_callbacks?(_stage), do: false
+
+  @doc """
   Lowers an `Nx.Defn.Expr` composite output into a fused `%DarkFlameMaster.Graph{}`.
   """
   @spec from_expr(Nx.Container.t(), keyword()) :: t()
@@ -169,11 +199,13 @@ defmodule DarkFlameMaster.Graph do
   @spec lower_dag(Nx.Container.t(), keyword()) :: map()
   def lower_dag(composite_expr, opts \\ []) do
     target = Keyword.get(opts, :device, :cpu)
+    hooks = Keyword.get(opts, :hooks, %{})
 
     {expr_leaves, output_template} = extract_outputs(composite_expr)
 
     state = %{
       target: target,
+      hooks: if(is_map(hooks), do: hooks, else: %{}),
       next_id: 0,
       expr_to_id: %{},
       nodes: %{},
@@ -240,30 +272,13 @@ defmodule DarkFlameMaster.Graph do
     domain_guards = Map.get(dag, :domain_guards, [])
 
     {stages, temp_buffers} = build_fused_stages(nodes, order, inputs, outputs, target, opts)
-    {stages, temp_buffers} = elide_view_stages(stages, nodes, temp_buffers, outputs)
-    {stages, temp_buffers} = absorb_dot_rhs_transposes(stages, temp_buffers, outputs)
-    {stages, temp_buffers} = fuse_quant_matmul_stages(stages, temp_buffers, outputs)
 
     {stages, temp_buffers} =
-      fuse_quant_matmul_residuals(stages, nodes, temp_buffers, outputs)
-
-    fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
-
-    {stages, temp_buffers} =
-      if fuse_matmul? do
-        fuse_matmul_epilogues(stages, nodes, temp_buffers, outputs)
+      if has_host_callbacks?(stages) do
+        optimize_segmented_stages(stages, nodes, inputs, outputs, target, opts)
       else
-        {stages, temp_buffers}
+        run_pure_optimization_pipeline(stages, nodes, inputs, temp_buffers, outputs, target, opts)
       end
-
-    {stages, temp_buffers} =
-      fuse_high_level_patterns(stages, nodes, inputs, temp_buffers, outputs, target)
-
-    {stages, temp_buffers} =
-      fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
-
-    {stages, temp_buffers} =
-      elide_contiguous_slice_views(stages, nodes, temp_buffers, outputs, target)
 
     {stages, _next_stage_id} = renumber_all_stages(stages, 0)
 
@@ -474,6 +489,57 @@ defmodule DarkFlameMaster.Graph do
       :error ->
         Types.validate_target_type!(tensor.type, state.target)
         lower_node(tensor, state)
+    end
+  end
+
+  # Concrete non-Expr tensors can appear inside :metadata (e.g. custom_grad wrapping a constant)
+  # or :io_call / :runtime_call containers. Lift them cleanly to :constant or :embedded_tensor.
+  defp lower_expr(%Nx.Tensor{} = concrete, state) do
+    devect = Nx.devectorize(concrete)
+    Types.validate_target_type!(devect.type, state.target)
+
+    if devect.shape == {} do
+      val = Nx.to_number(devect)
+      eid = {:concrete_scalar, val, devect.type}
+      add_node(eid, %{op: :constant, value: val, args: [], shape: {}, type: devect.type}, state)
+    else
+      bin = Nx.to_binary(devect)
+      eid = {:concrete_tensor, devect.shape, devect.type, :erlang.phash2(bin), make_ref()}
+      slot = length(state.inputs)
+      nid = state.next_id
+
+      input = %{
+        slot: slot,
+        node_id: nid,
+        kind: :embedded,
+        param_idx: nil,
+        donatable?: false,
+        binary: bin,
+        shape: devect.shape,
+        type: devect.type,
+        size: Types.shape_size(devect.shape),
+        bytes: Types.byte_size(devect.shape, devect.type)
+      }
+
+      node = %{
+        id: nid,
+        op: :embedded_tensor,
+        slot: slot,
+        args: [],
+        shape: devect.shape,
+        type: devect.type
+      }
+
+      state = %{
+        state
+        | next_id: nid + 1,
+          expr_to_id: Map.put(state.expr_to_id, eid, nid),
+          nodes: Map.put(state.nodes, nid, node),
+          order: [nid | state.order],
+          inputs: [input | state.inputs]
+      }
+
+      {nid, state}
     end
   end
 
@@ -1651,9 +1717,220 @@ defmodule DarkFlameMaster.Graph do
     {out_id, put_in(state.expr_to_id[eid], out_id)}
   end
 
+  defp lower_node(
+         %Nx.Tensor{
+           data: %Expr{
+             id: eid,
+             op: :io_call,
+             args: [tensor_expr, callback_spec, _user_template, io_ref]
+           }
+         },
+         state
+       ) do
+    {[out_id], state} = lower_io_call_group(eid, tensor_expr, callback_spec, io_ref, state)
+    {out_id, put_in(state.expr_to_id[eid], out_id)}
+  end
+
+  defp lower_node(
+         %Nx.Tensor{
+           data: %Expr{
+             id: eid,
+             op: :elem,
+             args: [
+               %Nx.Tensor{
+                 data: %Expr{
+                   id: io_eid,
+                   op: :io_call,
+                   args: [tensor_expr, callback_spec, _user_template, io_ref]
+                 }
+               },
+               elem_idx
+             ]
+           }
+         },
+         state
+       ) do
+    {out_ids, state} =
+      case Map.fetch(state.block_tuple_outputs, io_eid) do
+        {:ok, cached_ids} ->
+          {cached_ids, state}
+
+        :error ->
+          {ids, state} = lower_io_call_group(io_eid, tensor_expr, callback_spec, io_ref, state)
+          {ids, put_in(state.block_tuple_outputs[io_eid], ids)}
+      end
+
+    out_id = Enum.fetch!(out_ids, elem_idx)
+    {out_id, put_in(state.expr_to_id[eid], out_id)}
+  end
+
+  defp lower_node(
+         %Nx.Tensor{
+           data: %Expr{
+             id: eid,
+             op: :runtime_call,
+             args: [tensor_expr, fun, out_template, rc_opts]
+           }
+         },
+         state
+       ) do
+    {[out_id], state} =
+      lower_runtime_call_group(eid, tensor_expr, fun, out_template, rc_opts, state)
+
+    {out_id, put_in(state.expr_to_id[eid], out_id)}
+  end
+
+  defp lower_node(
+         %Nx.Tensor{
+           data: %Expr{
+             id: eid,
+             op: :elem,
+             args: [
+               %Nx.Tensor{
+                 data: %Expr{
+                   id: rc_eid,
+                   op: :runtime_call,
+                   args: [tensor_expr, fun, out_template, rc_opts]
+                 }
+               },
+               elem_idx
+             ]
+           }
+         },
+         state
+       ) do
+    {out_ids, state} =
+      case Map.fetch(state.block_tuple_outputs, rc_eid) do
+        {:ok, cached_ids} ->
+          {cached_ids, state}
+
+        :error ->
+          {ids, state} =
+            lower_runtime_call_group(rc_eid, tensor_expr, fun, out_template, rc_opts, state)
+
+          {ids, put_in(state.block_tuple_outputs[rc_eid], ids)}
+      end
+
+    out_id = Enum.fetch!(out_ids, elem_idx)
+    {out_id, put_in(state.expr_to_id[eid], out_id)}
+  end
+
   defp lower_node(%Nx.Tensor{data: %Expr{op: op}} = t, _state) do
     raise ArgumentError,
           "unsupported Nx.Defn.Expr operation #{inspect(op)} for shape #{inspect(t.shape)} type #{inspect(t.type)}"
+  end
+
+  defp lower_io_call_group(group_eid, tensor_expr, callback_spec, io_ref, state) do
+    {in_template, in_leaves_rev} =
+      Composite.traverse(tensor_expr, [], fn leaf, acc ->
+        devect = Nx.devectorize(leaf)
+        {Nx.to_template(devect), [devect | acc]}
+      end)
+
+    in_leaves = Enum.reverse(in_leaves_rev)
+    {in_ids, state} = Enum.map_reduce(in_leaves, state, &lower_expr/2)
+
+    if not active_io_call?(callback_spec, state.hooks) do
+      # Inactive named io_call with no default callback or runtime hook: elide completely
+      # so zero host boundary is introduced and full fusion/donation are preserved.
+      {in_ids, state}
+    else
+      k = length(in_ids)
+      base_id = state.next_id
+      all_out_ids = Enum.to_list(base_id..(base_id + k - 1)//1)
+
+      state =
+        in_ids
+        |> Enum.with_index()
+        |> Enum.reduce(state, fn {in_id, idx}, acc ->
+          in_node = Map.fetch!(acc.nodes, in_id)
+          nid = base_id + idx
+
+          node = %{
+            id: nid,
+            op: :io_call,
+            group_id: group_eid,
+            output_index: idx,
+            output_ids: all_out_ids,
+            args: in_ids,
+            in_template: in_template,
+            callback_spec: callback_spec,
+            io_ref: io_ref,
+            shape: in_node.shape,
+            type: in_node.type
+          }
+
+          %{
+            acc
+            | next_id: nid + 1,
+              nodes: Map.put(acc.nodes, nid, node),
+              order: [nid | acc.order]
+          }
+        end)
+
+      {all_out_ids, state}
+    end
+  end
+
+  defp active_io_call?({:fn, fun}, _hooks) when is_function(fun, 1), do: true
+
+  defp active_io_call?({:named, name, default_cb}, hooks) when is_atom(name) do
+    not is_nil(default_cb) or not is_nil(Map.get(hooks, name))
+  end
+
+  defp lower_runtime_call_group(group_eid, tensor_expr, fun, out_template, rc_opts, state) do
+    {in_template, in_leaves_rev} =
+      Composite.traverse(tensor_expr, [], fn leaf, acc ->
+        devect = Nx.devectorize(leaf)
+        {Nx.to_template(devect), [devect | acc]}
+      end)
+
+    in_leaves = Enum.reverse(in_leaves_rev)
+    {in_ids, state} = Enum.map_reduce(in_leaves, state, &lower_expr/2)
+
+    {norm_out_template, out_leaves_rev} =
+      Composite.traverse(out_template, [], fn leaf, acc ->
+        devect = Nx.devectorize(leaf)
+        Types.validate_target_type!(devect.type, state.target)
+        tmpl = Nx.to_template(devect)
+        {tmpl, [tmpl | acc]}
+      end)
+
+    out_leaves = Enum.reverse(out_leaves_rev)
+    k = length(out_leaves)
+    base_id = state.next_id
+    all_out_ids = Enum.to_list(base_id..(base_id + k - 1)//1)
+
+    state =
+      out_leaves
+      |> Enum.with_index()
+      |> Enum.reduce(state, fn {out_leaf, idx}, acc ->
+        nid = base_id + idx
+
+        node = %{
+          id: nid,
+          op: :runtime_call,
+          group_id: group_eid,
+          output_index: idx,
+          output_ids: all_out_ids,
+          args: in_ids,
+          in_template: in_template,
+          out_template: norm_out_template,
+          callback: fun,
+          rc_opts: rc_opts,
+          shape: out_leaf.shape,
+          type: out_leaf.type
+        }
+
+        %{
+          acc
+          | next_id: nid + 1,
+            nodes: Map.put(acc.nodes, nid, node),
+            order: [nid | acc.order]
+        }
+      end)
+
+    {all_out_ids, state}
   end
 
   defp lower_block_in_args(in_args, state) do
@@ -2073,7 +2350,16 @@ defmodule DarkFlameMaster.Graph do
           not MapSet.member?(materialized, nid) or MapSet.member?(input_ids, nid) ->
             {acc, idx}
 
-          node.op in [:custom_kernel, :eigh, :svd, :quant_quantize, :cond, :while] and
+          node.op in [
+            :custom_kernel,
+            :eigh,
+            :svd,
+            :quant_quantize,
+            :cond,
+            :while,
+            :io_call,
+            :runtime_call
+          ] and
               node.output_index != 0 ->
             # Secondary outputs of a multi-output op are produced by output_index 0's stage.
             {acc, idx}
@@ -2134,27 +2420,19 @@ defmodule DarkFlameMaster.Graph do
     {stages, temp_buffers} =
       build_fused_stages(nodes, sub.order, sub_inputs, sub_outputs, target, opts)
 
-    {stages, temp_buffers} = elide_view_stages(stages, nodes, temp_buffers, sub_outputs)
-    {stages, temp_buffers} = absorb_dot_rhs_transposes(stages, temp_buffers, sub_outputs)
-    {stages, temp_buffers} = fuse_quant_matmul_stages(stages, temp_buffers, sub_outputs)
-
     {stages, temp_buffers} =
-      fuse_quant_matmul_residuals(stages, nodes, temp_buffers, sub_outputs)
-
-    fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
-
-    {stages, temp_buffers} =
-      if fuse_matmul? do
-        fuse_matmul_epilogues(stages, nodes, temp_buffers, sub_outputs)
+      if has_host_callbacks?(stages) do
+        optimize_segmented_stages(stages, nodes, sub_inputs, sub_outputs, target, opts)
       else
-        {stages, temp_buffers}
+        run_pure_subgraph_optimization_pipeline(
+          stages,
+          nodes,
+          temp_buffers,
+          sub_outputs,
+          target,
+          opts
+        )
       end
-
-    {stages, temp_buffers} =
-      fuse_multi_output_elem_stages(stages, nodes, temp_buffers, sub_outputs)
-
-    {stages, temp_buffers} =
-      elide_contiguous_slice_views(stages, nodes, temp_buffers, sub_outputs, target)
 
     sub_order_set = MapSet.new(sub.order)
 
@@ -2888,6 +3166,41 @@ defmodule DarkFlameMaster.Graph do
            size: Types.shape_size(node.shape)
          }}
 
+      :io_call ->
+        out_shapes = Enum.map(node.output_ids, &Map.fetch!(nodes, &1).shape)
+        out_types = Enum.map(node.output_ids, &Map.fetch!(nodes, &1).type)
+
+        {:io_call,
+         %{
+           id: stage_id,
+           out_node: nid,
+           outputs: node.output_ids,
+           inputs: node.args,
+           in_template: node.in_template,
+           callback_spec: node.callback_spec,
+           io_ref: node.io_ref,
+           out_shapes: out_shapes,
+           out_types: out_types
+         }}
+
+      :runtime_call ->
+        out_shapes = Enum.map(node.output_ids, &Map.fetch!(nodes, &1).shape)
+        out_types = Enum.map(node.output_ids, &Map.fetch!(nodes, &1).type)
+
+        {:runtime_call,
+         %{
+           id: stage_id,
+           out_node: nid,
+           outputs: node.output_ids,
+           inputs: node.args,
+           in_template: node.in_template,
+           out_template: node.out_template,
+           callback: node.callback,
+           rc_opts: node.rc_opts,
+           out_shapes: out_shapes,
+           out_types: out_types
+         }}
+
       _fusable ->
         scope_set = collect_fused_scope(nid, nodes, materialized, MapSet.new())
 
@@ -3462,6 +3775,9 @@ defmodule DarkFlameMaster.Graph do
 
   defp stage_input_ids({:custom_kernel, st}),
     do: st.inputs ++ Map.get(st, :scalar_inputs, [])
+
+  defp stage_input_ids({:io_call, st}), do: st.inputs
+  defp stage_input_ids({:runtime_call, st}), do: st.inputs
 
   defp simple_float_gemm?(st) do
     tuple_size(st.lhs_shape) == 2 and tuple_size(st.rhs_shape) == 2 and
@@ -8435,7 +8751,7 @@ defmodule DarkFlameMaster.Graph do
     kind = elem(stage, 0)
 
     cond do
-      kind in [:cond, :while, :custom_kernel] ->
+      kind in [:cond, :while, :custom_kernel, :io_call, :runtime_call] ->
         :none
 
       kind == :fused_elem ->
@@ -8622,5 +8938,453 @@ defmodule DarkFlameMaster.Graph do
   defp stage_output_ids({:cond, st}), do: st.outputs
   defp stage_output_ids({:while, st}), do: st.outputs
   defp stage_output_ids({:custom_kernel, st}), do: st.outputs
+  defp stage_output_ids({:io_call, st}), do: st.outputs
+  defp stage_output_ids({:runtime_call, st}), do: st.outputs
   defp stage_output_ids({_kind, %{out_node: oid}}), do: [oid]
+
+  ## Pure & Segmented Optimization Pipelines + Monotonic io_call Ordering
+
+  defp run_pure_optimization_pipeline(stages, nodes, inputs, temp_buffers, outputs, target, opts) do
+    {stages, temp_buffers} = elide_view_stages(stages, nodes, temp_buffers, outputs)
+    {stages, temp_buffers} = absorb_dot_rhs_transposes(stages, temp_buffers, outputs)
+    {stages, temp_buffers} = fuse_quant_matmul_stages(stages, temp_buffers, outputs)
+
+    {stages, temp_buffers} =
+      fuse_quant_matmul_residuals(stages, nodes, temp_buffers, outputs)
+
+    fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
+
+    {stages, temp_buffers} =
+      if fuse_matmul? do
+        fuse_matmul_epilogues(stages, nodes, temp_buffers, outputs)
+      else
+        {stages, temp_buffers}
+      end
+
+    {stages, temp_buffers} =
+      fuse_high_level_patterns(stages, nodes, inputs, temp_buffers, outputs, target)
+
+    {stages, temp_buffers} =
+      fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
+
+    elide_contiguous_slice_views(stages, nodes, temp_buffers, outputs, target)
+  end
+
+  defp run_pure_subgraph_optimization_pipeline(stages, nodes, temp_buffers, outputs, target, opts) do
+    {stages, temp_buffers} = elide_view_stages(stages, nodes, temp_buffers, outputs)
+    {stages, temp_buffers} = absorb_dot_rhs_transposes(stages, temp_buffers, outputs)
+    {stages, temp_buffers} = fuse_quant_matmul_stages(stages, temp_buffers, outputs)
+
+    {stages, temp_buffers} =
+      fuse_quant_matmul_residuals(stages, nodes, temp_buffers, outputs)
+
+    fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
+
+    {stages, temp_buffers} =
+      if fuse_matmul? do
+        fuse_matmul_epilogues(stages, nodes, temp_buffers, outputs)
+      else
+        {stages, temp_buffers}
+      end
+
+    {stages, temp_buffers} =
+      fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
+
+    elide_contiguous_slice_views(stages, nodes, temp_buffers, outputs, target)
+  end
+
+  # When a scope contains host callbacks (:io_call / :runtime_call / host :cond / host :while),
+  # schedule stages respecting both data dependencies and monotonic io_call definition order,
+  # then optimize each contiguous pure-Mojo segment independently with its exact live-out set
+  # so fusion/view-elision never reorder or alias across a host callback boundary.
+  defp optimize_segmented_stages(stages, nodes, inputs, outputs, target, opts) do
+    ordered = order_stages_for_io_calls(stages)
+    runs = split_into_runs(ordered)
+    scope_out_set = MapSet.new(outputs, & &1.node_id)
+    inputs_by_node = Map.new(inputs, &{&1.node_id, &1})
+
+    {annotated_runs, _needed} =
+      runs
+      |> Enum.reverse()
+      |> Enum.map_reduce(scope_out_set, fn
+        {:host, stage}, needed ->
+          reads = MapSet.new(stage_input_ids(stage))
+          writes = MapSet.new(stage_output_ids(stage))
+          {{:host, stage}, MapSet.union(MapSet.difference(needed, writes), reads)}
+
+        {:pure, pure_stages}, needed ->
+          produced =
+            Enum.reduce(pure_stages, MapSet.new(), fn s, acc ->
+              Enum.reduce(stage_output_ids(s), acc, &MapSet.put(&2, &1))
+            end)
+
+          live_outs = MapSet.intersection(produced, needed)
+
+          reads =
+            Enum.reduce(pure_stages, MapSet.new(), fn s, acc ->
+              Enum.reduce(stage_input_ids(s), acc, &MapSet.put(&2, &1))
+            end)
+
+          next_needed = MapSet.union(MapSet.difference(needed, produced), reads)
+          {{:pure, pure_stages, live_outs, MapSet.difference(reads, produced)}, next_needed}
+      end)
+
+    {opt_stages_rev, temps_rev} =
+      annotated_runs
+      |> Enum.reverse()
+      |> Enum.reduce({[], []}, fn
+        {:host, stage}, {st_acc, tmp_acc} ->
+          {[stage | st_acc], tmp_acc}
+
+        {:pure, pure_stages, live_out_set, ext_in_set}, {st_acc, tmp_acc} ->
+          seg_inputs =
+            ext_in_set
+            |> MapSet.to_list()
+            |> Enum.sort()
+            |> Enum.map(fn nid ->
+              case Map.fetch(inputs_by_node, nid) do
+                {:ok, inp} ->
+                  Map.put_new(inp, :kind, :param)
+
+                :error ->
+                  n = Map.fetch!(nodes, nid)
+                  %{node_id: nid, kind: :param, shape: n.shape, type: n.type}
+              end
+            end)
+
+          seg_outputs =
+            live_out_set
+            |> MapSet.to_list()
+            |> Enum.sort()
+            |> Enum.with_index()
+            |> Enum.map(fn {nid, slot} ->
+              n = Map.fetch!(nodes, nid)
+
+              %{
+                slot: slot,
+                node_id: nid,
+                shape: n.shape,
+                type: n.type,
+                size: Types.shape_size(n.shape),
+                bytes: Types.byte_size(n.shape, n.type)
+              }
+            end)
+
+          produced_ids =
+            pure_stages
+            |> Enum.flat_map(&stage_output_ids/1)
+            |> Enum.uniq()
+
+          seg_temps =
+            produced_ids
+            |> Enum.reject(&MapSet.member?(live_out_set, &1))
+            |> Enum.map(fn nid ->
+              n = Map.fetch!(nodes, nid)
+
+              %{
+                node_id: nid,
+                shape: n.shape,
+                type: n.type,
+                size: Types.shape_size(n.shape),
+                bytes: Types.byte_size(n.shape, n.type)
+              }
+            end)
+
+          {opt_seg, opt_temps} =
+            run_pure_optimization_pipeline(
+              pure_stages,
+              nodes,
+              seg_inputs,
+              seg_temps,
+              seg_outputs,
+              target,
+              opts
+            )
+
+          non_scope_outs =
+            seg_outputs
+            |> Enum.reject(&MapSet.member?(scope_out_set, &1.node_id))
+            |> Enum.map(fn o ->
+              %{node_id: o.node_id, shape: o.shape, type: o.type, size: o.size, bytes: o.bytes}
+            end)
+
+          {Enum.reverse(opt_seg, st_acc), Enum.reverse(opt_temps ++ non_scope_outs, tmp_acc)}
+      end)
+
+    final_stages = Enum.reverse(opt_stages_rev)
+    final_temps = temps_rev |> Enum.reverse() |> Enum.uniq_by(& &1.node_id)
+    {final_stages, final_temps}
+  end
+
+  defp split_into_runs(stages) do
+    stages
+    |> Enum.reduce([], fn stage, acc ->
+      if stage_has_host_callbacks?(stage) do
+        [{:host, stage} | acc]
+      else
+        case acc do
+          [{:pure, prev} | rest] -> [{:pure, [stage | prev]} | rest]
+          _ -> [{:pure, [stage]} | acc]
+        end
+      end
+    end)
+    |> Enum.reverse()
+    |> Enum.map(fn
+      {:pure, rev} -> {:pure, Enum.reverse(rev)}
+      other -> other
+    end)
+  end
+
+  defp order_stages_for_io_calls(stages) do
+    n = length(stages)
+
+    if n <= 1 do
+      stages
+    else
+      stage_tuple = List.to_tuple(stages)
+
+      producer_of =
+        stages
+        |> Enum.with_index()
+        |> Enum.reduce(%{}, fn {stage, idx}, acc ->
+          Enum.reduce(stage_output_ids(stage), acc, fn oid, m -> Map.put(m, oid, idx) end)
+        end)
+
+      {succs, in_deg} =
+        stages
+        |> Enum.with_index()
+        |> Enum.reduce({%{}, %{}}, fn {stage, idx}, {s_acc, deg_acc} ->
+          preds =
+            stage
+            |> stage_input_ids()
+            |> Enum.flat_map(fn nid ->
+              case Map.fetch(producer_of, nid) do
+                {:ok, p_idx} when p_idx != idx -> [p_idx]
+                _ -> []
+              end
+            end)
+            |> Enum.uniq()
+
+          s_acc =
+            Enum.reduce(preds, s_acc, fn p_idx, m ->
+              Map.update(m, p_idx, [idx], &[idx | &1])
+            end)
+
+          {s_acc, Map.put(deg_acc, idx, length(preds))}
+        end)
+
+      # Add cycle-safe ordering edges between stages carrying monotonic io_ref values
+      # so io_call ordering is always respected without ever reordering independent
+      # runtime_call stages behind later io_calls.
+      io_chain =
+        for idx <- 0..(n - 1)//1,
+            ref = stage_min_io_ref(elem(stage_tuple, idx)),
+            is_integer(ref) do
+          {ref, idx}
+        end
+        |> Enum.sort()
+        |> Enum.map(&elem(&1, 1))
+
+      {succs, in_deg} =
+        io_chain
+        |> Enum.chunk_every(2, 1, :discard)
+        |> Enum.reduce({succs, in_deg}, fn [prev_idx, next_idx], {s_acc, d_acc} ->
+          already_edge? = next_idx in Map.get(s_acc, prev_idx, [])
+
+          if already_edge? or dag_reachable?(s_acc, next_idx, prev_idx) do
+            {s_acc, d_acc}
+          else
+            {
+              Map.update(s_acc, prev_idx, [next_idx], &[next_idx | &1]),
+              Map.update!(d_acc, next_idx, &(&1 + 1))
+            }
+          end
+        end)
+
+      ready =
+        for idx <- 0..(n - 1)//1, Map.get(in_deg, idx, 0) == 0 do
+          idx
+        end
+
+      ordered_indices = kahn_io_schedule(ready, in_deg, succs, [])
+      Enum.map(ordered_indices, &elem(stage_tuple, &1))
+    end
+  end
+
+  defp dag_reachable?(succs, src, target) do
+    dag_reachable_bfs([src], target, succs, MapSet.new([src]))
+  end
+
+  defp dag_reachable_bfs([], _target, _succs, _visited), do: false
+
+  defp dag_reachable_bfs([cur | rest], target, succs, visited) do
+    if cur == target do
+      true
+    else
+      {next_q, next_v} =
+        succs
+        |> Map.get(cur, [])
+        |> Enum.reduce({rest, visited}, fn nxt, {q, v} ->
+          if MapSet.member?(v, nxt), do: {q, v}, else: {[nxt | q], MapSet.put(v, nxt)}
+        end)
+
+      dag_reachable_bfs(next_q, target, succs, next_v)
+    end
+  end
+
+  defp kahn_io_schedule([], _in_deg, _succs, acc), do: Enum.reverse(acc)
+
+  defp kahn_io_schedule(ready, in_deg, succs, acc) do
+    next = Enum.min(ready)
+    rest_ready = List.delete(ready, next)
+
+    {next_ready, next_in_deg} =
+      succs
+      |> Map.get(next, [])
+      |> Enum.reduce({rest_ready, in_deg}, fn succ_idx, {r_acc, d_acc} ->
+        new_d = Map.fetch!(d_acc, succ_idx) - 1
+        d_acc = Map.put(d_acc, succ_idx, new_d)
+        r_acc = if new_d == 0, do: [succ_idx | r_acc], else: r_acc
+        {r_acc, d_acc}
+      end)
+
+    kahn_io_schedule(next_ready, next_in_deg, succs, [next | acc])
+  end
+
+  defp stage_min_io_ref({:io_call, st}), do: st.io_ref
+
+  defp stage_min_io_ref({:cond, st}) do
+    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
+
+    Enum.reduce(subs, :infinity, fn sub, acc ->
+      Enum.reduce(sub.stages, acc, fn s, a -> min_io_ref(a, stage_min_io_ref(s)) end)
+    end)
+  end
+
+  defp stage_min_io_ref({:while, st}) do
+    Enum.reduce(st.cond_sub.stages ++ st.body_sub.stages, :infinity, fn s, a ->
+      min_io_ref(a, stage_min_io_ref(s))
+    end)
+  end
+
+  defp stage_min_io_ref(_stage), do: :infinity
+
+  defp min_io_ref(:infinity, b), do: b
+  defp min_io_ref(a, :infinity), do: a
+  defp min_io_ref(a, b), do: min(a, b)
+
+  @doc false
+  @spec build_segment_graph(
+          [tuple()],
+          map(),
+          [{integer(), boolean()}],
+          [integer()],
+          :cpu | :gpu,
+          [atom()]
+        ) :: t()
+  def build_segment_graph(pure_stages, nodes, in_specs, out_ids, target, dynamic_dims) do
+    {stages, _next_id} = renumber_all_stages(pure_stages, 0)
+
+    inputs =
+      in_specs
+      |> Enum.with_index()
+      |> Enum.map(fn {{nid, donatable?}, slot} ->
+        n = Map.fetch!(nodes, nid)
+
+        %{
+          slot: slot,
+          node_id: nid,
+          kind: :param,
+          param_idx: slot,
+          donatable?: donatable?,
+          binary: nil,
+          shape: n.shape,
+          type: n.type,
+          size: Types.shape_size(n.shape),
+          bytes: Types.byte_size(n.shape, n.type)
+        }
+      end)
+
+    outputs =
+      out_ids
+      |> Enum.with_index()
+      |> Enum.map(fn {nid, slot} ->
+        n = Map.fetch!(nodes, nid)
+
+        %{
+          slot: slot,
+          node_id: nid,
+          shape: n.shape,
+          type: n.type,
+          size: Types.shape_size(n.shape),
+          bytes: Types.byte_size(n.shape, n.type)
+        }
+      end)
+
+    out_templates =
+      Enum.map(outputs, fn out ->
+        shape =
+          if Enum.all?(Tuple.to_list(out.shape), &is_integer/1) do
+            out.shape
+          else
+            Tuple.duplicate(1, tuple_size(out.shape))
+          end
+
+        Nx.template(shape, out.type)
+      end)
+
+    output_template = List.to_tuple(out_templates)
+
+    out_set = MapSet.new(out_ids)
+    in_set = MapSet.new(in_specs, &elem(&1, 0))
+
+    temp_buffers =
+      stages
+      |> Enum.flat_map(fn
+        {:view_alias, _} -> []
+        stage -> stage_output_ids(stage)
+      end)
+      |> Enum.uniq()
+      |> Enum.reject(&(MapSet.member?(out_set, &1) or MapSet.member?(in_set, &1)))
+      |> Enum.map(fn nid ->
+        n = Map.fetch!(nodes, nid)
+
+        %{
+          node_id: nid,
+          shape: n.shape,
+          type: n.type,
+          size: Types.shape_size(n.shape),
+          bytes: Types.byte_size(n.shape, n.type)
+        }
+      end)
+
+    parallel_range_eligible? =
+      case {target, stages, outputs} do
+        {:cpu, [{:fused_elem, st}], [out]} ->
+          Map.get(st, :out_nodes, [st.out_node]) == [out.node_id] and
+            not SymDim.static_eq?(st.size, 0)
+
+        _ ->
+          false
+      end
+
+    %__MODULE__{
+      target: target,
+      inputs: inputs,
+      outputs: outputs,
+      output_template: output_template,
+      nodes: nodes,
+      stages: stages,
+      temp_buffers: temp_buffers,
+      dynamic_dims: dynamic_dims,
+      domain_guards: [],
+      parallel_range_eligible?: parallel_range_eligible?
+    }
+  end
+
+  @doc false
+  def stage_reads_list(stage), do: stage_input_ids(stage)
+
+  @doc false
+  def stage_writes_list(stage), do: stage_output_ids(stage)
 end

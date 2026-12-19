@@ -2475,5 +2475,273 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
                   Lynx.Term.getMapKeys, Lynx.Term.mapLookup, Lynx.Term.list,
                   hpx1, hpx2, hx21, hop]
       """
+
+    law segment_non_donatable_never_donated(
+          nid,
+          step_idx,
+          last_use,
+          scope_out,
+          exposed,
+          init_don,
+          loop_outer
+        ),
+        requires:
+          is_integer(nid) and is_integer(step_idx) and is_map(last_use) and is_map(scope_out) and
+            is_map(exposed) and is_map(init_don) and is_map(loop_outer) and
+            not Map.has_key?(init_don, nid),
+        ensures:
+          Donation.segment_input_donatable?(
+            nid,
+            step_idx,
+            last_use,
+            scope_out,
+            exposed,
+            init_don,
+            loop_outer
+          ) == false,
+        proof: ~LEAN"""
+        cases nid <;> simp [«segment_non_donatable_never_donated:requires/7»] at requires
+        rename_i n
+        cases step_idx <;> simp at requires
+        cases last_use <;> simp at requires
+        cases scope_out <;> simp at requires
+        cases exposed <;> simp at requires
+        cases init_don <;> simp at requires
+        rename_i id_entries
+        cases loop_outer <;> simp at requires
+        simp [Erlang.erlang.«is_map_key/2», Erlang.erlang.«not/1»] at requires
+        cases hlu : Lynx.Term.mapLookup id_entries (Lynx.Term.integer n) with
+        | some _ => simp [hlu] at requires
+        | none =>
+          simp [«segment_non_donatable_never_donated:ensures/7»,
+                Elixir.DarkFlameMaster.Donation.«segment_input_donatable?/7»,
+                Erlang.erlang.«is_map_key/2», hlu, Lynx.Except.andAlso]
+        """
+
+    law segment_exposed_never_donated(
+          nid,
+          step_idx,
+          last_use,
+          scope_out,
+          exposed,
+          init_don,
+          loop_outer
+        ),
+        requires:
+          is_integer(nid) and is_integer(step_idx) and is_map(last_use) and is_map(scope_out) and
+            is_map(exposed) and is_map(init_don) and is_map(loop_outer) and
+            Map.has_key?(exposed, nid),
+        ensures:
+          Donation.segment_input_donatable?(
+            nid,
+            step_idx,
+            last_use,
+            scope_out,
+            exposed,
+            init_don,
+            loop_outer
+          ) == false,
+        proof: ~LEAN"""
+        cases nid <;> simp [«segment_exposed_never_donated:requires/7»] at requires
+        rename_i n
+        cases step_idx <;> simp at requires
+        cases last_use <;> simp at requires
+        cases scope_out <;> simp at requires
+        cases exposed <;> simp at requires
+        rename_i ex_entries
+        cases init_don <;> simp at requires
+        rename_i id_entries
+        cases loop_outer <;> simp at requires
+        simp [Erlang.erlang.«is_map_key/2»] at requires
+        cases hex : Lynx.Term.mapLookup ex_entries (Lynx.Term.integer n) with
+        | none => simp [hex] at requires
+        | some _ =>
+          simp [«segment_exposed_never_donated:ensures/7»,
+                Elixir.DarkFlameMaster.Donation.«segment_input_donatable?/7»,
+                Erlang.erlang.«is_map_key/2», Erlang.erlang.«not/1»,
+                hex, Lynx.Except.andAlso]
+          cases Lynx.Term.mapLookup id_entries (Lynx.Term.integer n) <;> simp
+        """
+
+    law segment_scope_output_never_donated(
+          nid,
+          step_idx,
+          last_use,
+          scope_out,
+          exposed,
+          init_don,
+          loop_outer
+        ),
+        requires:
+          is_integer(nid) and is_integer(step_idx) and is_map(last_use) and is_map(scope_out) and
+            is_map(exposed) and is_map(init_don) and is_map(loop_outer) and
+            Map.has_key?(scope_out, nid),
+        ensures:
+          Donation.segment_input_donatable?(
+            nid,
+            step_idx,
+            last_use,
+            scope_out,
+            exposed,
+            init_don,
+            loop_outer
+          ) == false,
+        proof: ~LEAN"""
+        cases nid <;> simp [«segment_scope_output_never_donated:requires/7»] at requires
+        rename_i n
+        cases step_idx <;> simp at requires
+        cases last_use <;> simp at requires
+        cases scope_out <;> simp at requires
+        rename_i so_entries
+        cases exposed <;> simp at requires
+        rename_i ex_entries
+        cases init_don <;> simp at requires
+        rename_i id_entries
+        cases loop_outer <;> simp at requires
+        simp [Erlang.erlang.«is_map_key/2»] at requires
+        cases hso : Lynx.Term.mapLookup so_entries (Lynx.Term.integer n) with
+        | none => simp [hso] at requires
+        | some _ =>
+          simp [«segment_scope_output_never_donated:ensures/7»,
+                Elixir.DarkFlameMaster.Donation.«segment_input_donatable?/7»,
+                Erlang.erlang.«is_map_key/2», Erlang.erlang.«not/1»,
+                hso, Lynx.Except.andAlso]
+          cases Lynx.Term.mapLookup id_entries (Lynx.Term.integer n) with
+          | none => simp
+          | some _ =>
+            cases Lynx.Term.mapLookup ex_entries (Lynx.Term.integer n) <;> simp
+        """
+
+    law segment_loop_outer_never_donated(
+          nid,
+          step_idx,
+          last_use,
+          scope_out,
+          exposed,
+          init_don,
+          loop_outer
+        ),
+        requires:
+          is_integer(nid) and is_integer(step_idx) and is_map(last_use) and is_map(scope_out) and
+            is_map(exposed) and is_map(init_don) and is_map(loop_outer) and
+            Map.has_key?(loop_outer, nid),
+        ensures:
+          Donation.segment_input_donatable?(
+            nid,
+            step_idx,
+            last_use,
+            scope_out,
+            exposed,
+            init_don,
+            loop_outer
+          ) == false,
+        proof: ~LEAN"""
+        cases nid <;> simp [«segment_loop_outer_never_donated:requires/7»] at requires
+        rename_i n
+        cases step_idx <;> simp at requires
+        cases last_use <;> simp at requires
+        cases scope_out <;> simp at requires
+        rename_i so_entries
+        cases exposed <;> simp at requires
+        rename_i ex_entries
+        cases init_don <;> simp at requires
+        rename_i id_entries
+        cases loop_outer <;> simp at requires
+        rename_i lo_entries
+        simp [Erlang.erlang.«is_map_key/2»] at requires
+        cases hlo : Lynx.Term.mapLookup lo_entries (Lynx.Term.integer n) with
+        | none => simp [hlo] at requires
+        | some _ =>
+          simp [«segment_loop_outer_never_donated:ensures/7»,
+                Elixir.DarkFlameMaster.Donation.«segment_input_donatable?/7»,
+                Erlang.erlang.«is_map_key/2», Erlang.erlang.«not/1»,
+                hlo, Lynx.Except.andAlso]
+          cases Lynx.Term.mapLookup id_entries (Lynx.Term.integer n) with
+          | none => simp
+          | some _ =>
+            cases Lynx.Term.mapLookup ex_entries (Lynx.Term.integer n) with
+            | some _ => simp
+            | none =>
+              cases Lynx.Term.mapLookup so_entries (Lynx.Term.integer n) <;> simp
+        """
+
+    law segment_live_after_never_donated(
+          nid,
+          step_idx,
+          later_idx,
+          last_use,
+          scope_out,
+          exposed,
+          init_don,
+          loop_outer
+        ),
+        requires:
+          is_integer(nid) and is_integer(step_idx) and is_integer(later_idx) and
+            later_idx > step_idx and is_map(last_use) and is_map(scope_out) and
+            is_map(exposed) and is_map(init_don) and is_map(loop_outer) and
+            Map.get(last_use, nid) === later_idx,
+        ensures:
+          Donation.segment_input_donatable?(
+            nid,
+            step_idx,
+            last_use,
+            scope_out,
+            exposed,
+            init_don,
+            loop_outer
+          ) == false,
+        proof: ~LEAN"""
+        cases nid <;> simp [«segment_live_after_never_donated:requires/8»] at requires
+        rename_i n
+        cases step_idx <;> simp at requires
+        rename_i si
+        cases later_idx <;> simp at requires
+        rename_i li
+        cases last_use <;> simp at requires
+        rename_i lu_entries
+        cases scope_out <;> simp at requires
+        rename_i so_entries
+        cases exposed <;> simp at requires
+        rename_i ex_entries
+        cases init_don <;> simp at requires
+        rename_i id_entries
+        cases loop_outer <;> simp at requires
+        rename_i lo_entries
+        have hgt : si < li := by by_cases h : si < li <;> simp [h] at requires <;> exact h
+        have hnotle : ¬ (li ≤ si) := by omega
+        simp [hgt, Elixir.Map.«get/2», Elixir.Map.«get/3», Erlang.erlang.«=:=/2»] at requires
+        cases hlu : Lynx.Term.getMapKeys [Lynx.Term.integer n] (Lynx.Term.map lu_entries) with
+        | nil => simp [hlu, Lynx.Term.fuel, Lynx.Term.compareExact, Lynx.Term.Compare.compareStep] at requires
+        | cons v rest =>
+          cases rest with
+          | cons _ _ => simp [hlu, Lynx.Term.fuel, Lynx.Term.compareExact, Lynx.Term.Compare.compareStep] at requires
+          | nil =>
+            simp [hlu] at requires
+            have hv : v = Lynx.Term.integer li := by
+              cases v with
+              | integer vi =>
+                simp at requires
+                exact congrArg Lynx.Term.integer requires
+              | _ =>
+                first
+                | simp at requires
+                | simp [Lynx.Term.fuel, Lynx.Term.compareExact, Lynx.Term.Compare.compareStep] at requires
+            subst hv
+            simp [«segment_live_after_never_donated:ensures/8»,
+                  Elixir.DarkFlameMaster.Donation.«segment_input_donatable?/7»,
+                  Erlang.erlang.«is_map_key/2», Erlang.erlang.«not/1»,
+                  Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                  hlu, hnotle, Lynx.Except.andAlso]
+            cases Lynx.Term.mapLookup id_entries (Lynx.Term.integer n) with
+            | none => simp
+            | some _ =>
+              cases Lynx.Term.mapLookup ex_entries (Lynx.Term.integer n) with
+              | some _ => simp
+              | none =>
+                cases Lynx.Term.mapLookup so_entries (Lynx.Term.integer n) with
+                | some _ => simp
+                | none =>
+                  cases Lynx.Term.mapLookup lo_entries (Lynx.Term.integer n) <;> simp
+        """
   end
 end

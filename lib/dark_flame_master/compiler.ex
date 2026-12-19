@@ -30,10 +30,11 @@ defmodule DarkFlameMaster.Compiler do
   @impl true
   def __compile__(key, vars, fun, opts) do
     plan = Dynamic.fetch_or_compile_defn_plan(key, vars, fun, opts)
+    runtime_hooks = Keyword.get(opts, :hooks, %{})
 
     fn args_list ->
       Enum.map(args_list, fn lazy_params ->
-        Dynamic.execute_lazy_params(plan, lazy_params)
+        Dynamic.execute_lazy_params(plan, lazy_params, runtime_hooks)
       end)
     end
   end

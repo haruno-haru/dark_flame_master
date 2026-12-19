@@ -169,6 +169,8 @@ defmodule DarkFlameMaster do
   ## Options
 
     * `:dynamic` - list of `{arg_idx, axis, sym_name}` or `{arg_idx, path, axis, sym_name}` entries
+    * `:hooks` - map of named `io_call` overrides (`%{name => fun/1 | nil}`); plans are cached by
+      sorted active hook names so swapping hook callbacks reuses the compiled plan without recompiling
     * All options accepted by `compile/3` (`:device`, `:device_id`, `:sync`, `:output_backend`,
       `:threads`, `:allow_tf32`, `:force`, `:allow_native_precompiled`)
   """
@@ -181,8 +183,8 @@ defmodule DarkFlameMaster do
   Compiles (or retrieves from the ETS plan cache) `fun` for `args` and invokes it immediately.
 
   Unlike `Nx.Defn.jit_apply/3`, this calls `DarkFlameMaster`'s direct `compile/3` / `:dynamic`
-  pipeline directly (supporting `:dynamic` symbolic axes and direct NIF dispatch without
-  `Nx.Defn` wrapper overhead, while not accepting `Nx.Defn`-specific options such as `:hooks`).
+  pipeline directly (supporting `:dynamic` symbolic axes, `:hooks` overrides, and direct NIF
+  dispatch without `Nx.Defn` wrapper overhead).
   See `jit/2` for options.
   """
   @spec jit_apply(function(), list(), keyword()) :: Nx.Container.t()
