@@ -104,6 +104,50 @@ defmodule DarkFlameMaster.GpuArgReduceAndQuantEpilogueTest do
     defnp sum_6({q1, q2, q3, q4, q5, q6}) do
       touch_qw(q1) + touch_qw(q2) + touch_qw(q3) + touch_qw(q4) + touch_qw(q5) + touch_qw(q6)
     end
+
+    defn sliced_qmm_and_norm(x_wide, qw, gamma, res) do
+      # Static non-16B-aligned slice (offset 3) feeding both RMSNorm and W4 GEMV,
+      # plus 32B-aligned slice (offset 16).
+      x_odd = Nx.slice(x_wide, [0, 3], [1, 96])
+      sq_odd = Nx.sum(x_odd * x_odd, axes: [-1], keep_axes: true) / 96
+      x_odd_norm = x_odd * Nx.rsqrt(sq_odd + 1.0e-5) * gamma
+      y1 = Nx.add(Quantization.matmul(x_odd, qw), res)
+      y1n = Quantization.matmul(x_odd_norm, qw)
+      x_aln = Nx.slice(x_wide, [0, 16], [1, 96])
+      sq_aln = Nx.sum(x_aln * x_aln, axes: [-1], keep_axes: true) / 96
+      x_aln_norm = x_aln * Nx.rsqrt(sq_aln + 1.0e-5) * gamma
+      y2 = Quantization.matmul(x_aln_norm, qw)
+      Nx.add(Nx.add(y1, y1n), y2)
+    end
+
+    defn sliced_m3_qmm(x_wide, qw, res) do
+      x_odd = Nx.slice(x_wide, [0, 3], [3, 96])
+      Nx.add(Quantization.matmul(x_odd, qw), res)
+    end
+
+    defn flash_decode_odd_mask(q, k_cache, v_cache, mask_wide) do
+      mask = Nx.slice(mask_wide, [3], [64]) |> Nx.reshape({1, 1, 1, 1, 64})
+      {_b, _sq, hq, d} = Nx.shape(q)
+      {_b2, _skv, hkv, _d2} = Nx.shape(k_cache)
+      g = div(hq, hkv)
+      q_bhsd = Nx.transpose(q, axes: [0, 2, 1, 3])
+      k_bhsd = Nx.transpose(k_cache, axes: [0, 2, 1, 3])
+      v_bhsd = Nx.transpose(v_cache, axes: [0, 2, 1, 3])
+      q5 = Nx.reshape(q_bhsd, {1, hkv, g, 1, d})
+      scale = Nx.tensor(0.125, type: Nx.type(q))
+      scores = Nx.multiply(Nx.dot(q5, [4], [0, 1], k_bhsd, [3], [0, 1]), scale)
+      fill = Nx.Constants.neg_infinity(Nx.type(scores))
+      masked = Nx.select(Nx.broadcast(mask, Nx.shape(scores)), scores, fill)
+      m = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      ex = Nx.exp(Nx.subtract(masked, m))
+      probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+
+      Nx.dot(probs, [4], [0, 1], v_bhsd, [2], [0, 1])
+      |> Nx.reshape({1, hq, 1, d})
+      |> Nx.transpose(axes: [0, 2, 1, 3])
+    end
+
+    defn(qmm_plain(x, qw), do: Quantization.matmul(x, qw))
   end
 
   defp to_host(t), do: Nx.backend_copy(t, Nx.BinaryBackend)
@@ -822,6 +866,186 @@ defmodule DarkFlameMaster.GpuArgReduceAndQuantEpilogueTest do
       got68 = f68.(x_gpu, g1g, g2g, g3g, g4g, Nx.donatable(r2_gpu))
       :ok = GPU.sync()
       assert_all_close(got68, ref68, 1.0e-3)
+    end
+
+    @tag :gpu
+    test "aligned and unaligned vector loads handle ragged N/K, sliced offsets, W4/W8, f16/bf16/f32 safely" do
+      for {bits, mode, gs, dtype, m, n, k, tol} <- [
+            {4, :affine, 32, :f32, 1, 17, 96, 1.0e-4},
+            {4, :symmetric, 32, :f16, 1, 17, 96, 5.0e-3},
+            {4, :affine, 64, :bf16, 3, 17, 128, 0.08},
+            {4, :affine, 32, :f32, 13, 17, 96, 2.0e-4},
+            {4, :symmetric, 128, :f16, 13, 19, 128, 0.02},
+            {8, :affine, 32, :f32, 1, 17, 96, 1.0e-4},
+            {8, :symmetric, 64, :bf16, 3, 17, 128, 0.08},
+            {8, :affine, 64, :f16, 13, 17, 128, 0.02}
+          ] do
+        qw =
+          make_qw(n, k,
+            bits: bits,
+            group_size: gs,
+            mode: mode,
+            dtype: dtype,
+            seed: bits * 1000 + gs + m * 17 + n
+          )
+
+        x = rand_tensor(1100 + m + bits, {m, k}, dtype, 0.35)
+        res = rand_tensor(1200 + m + n, {m, n}, dtype, 0.35)
+
+        ref =
+          Nx.Defn.jit_apply(&Ops.qmm_plus_res/3, [x, qw, res], compiler: Nx.Defn.Evaluator)
+
+        got =
+          Nx.Defn.jit_apply(
+            &Ops.qmm_plus_res/3,
+            [
+              Nx.backend_copy(x, @gpu_backend),
+              Nx.backend_copy(qw, @gpu_backend),
+              Nx.backend_copy(res, @gpu_backend) |> Nx.donatable()
+            ],
+            compiler: DarkFlameMaster,
+            device: :gpu,
+            allow_tf32: false
+          )
+
+        assert_all_close(got, ref, tol)
+      end
+
+      # Sliced odd-offset (non-16B aligned) and 32B-aligned view_alias feeding RMSNorm + W4 GEMV
+      for dtype <- [:bf16, :f16, :f32] do
+        x_wide = rand_tensor(1301, {1, 128}, dtype, 0.4)
+        qw = make_qw(17, 96, bits: 4, group_size: 32, mode: :affine, dtype: dtype, seed: 1302)
+        gamma = rand_tensor(1303, {96}, dtype, 0.5)
+        res = rand_tensor(1304, {1, 17}, dtype, 0.4)
+
+        ref =
+          Nx.Defn.jit_apply(&Ops.sliced_qmm_and_norm/4, [x_wide, qw, gamma, res],
+            compiler: Nx.Defn.Evaluator
+          )
+
+        got =
+          Nx.Defn.jit_apply(
+            &Ops.sliced_qmm_and_norm/4,
+            [
+              Nx.backend_copy(x_wide, @gpu_backend),
+              Nx.backend_copy(qw, @gpu_backend),
+              Nx.backend_copy(gamma, @gpu_backend),
+              Nx.backend_copy(res, @gpu_backend)
+            ],
+            compiler: DarkFlameMaster,
+            device: :gpu,
+            allow_tf32: false
+          )
+
+        tol = if dtype == :f32, do: 2.0e-4, else: 0.12
+        assert_all_close(got, ref, tol)
+      end
+
+      # Misaligned offset=3 M=3 W4/W8 GEMV (BM=4 warp path)
+      for {bits, dtype, tol} <- [{4, :f32, 2.0e-4}, {4, :bf16, 0.08}, {8, :f32, 2.0e-4}] do
+        x_wide = rand_tensor(1400 + bits, {3, 128}, dtype, 0.35)
+
+        qw =
+          make_qw(17, 96,
+            bits: bits,
+            group_size: 32,
+            mode: :affine,
+            dtype: dtype,
+            seed: 1410 + bits
+          )
+
+        res = rand_tensor(1420 + bits, {3, 17}, dtype, 0.35)
+
+        ref =
+          Nx.Defn.jit_apply(&Ops.sliced_m3_qmm/3, [x_wide, qw, res], compiler: Nx.Defn.Evaluator)
+
+        got =
+          Nx.Defn.jit_apply(
+            &Ops.sliced_m3_qmm/3,
+            [
+              Nx.backend_copy(x_wide, @gpu_backend),
+              Nx.backend_copy(qw, @gpu_backend),
+              Nx.backend_copy(res, @gpu_backend)
+            ],
+            compiler: DarkFlameMaster,
+            device: :gpu,
+            allow_tf32: false
+          )
+
+        assert_all_close(got, ref, tol)
+      end
+
+      # Odd-offset (non-8B aligned) FlashDecode mask slice
+      q_fd = rand_tensor(1501, {1, 1, 4, 64}, :bf16, 0.3)
+      k_fd = rand_tensor(1502, {1, 64, 2, 64}, :bf16, 0.3)
+      v_fd = rand_tensor(1503, {1, 64, 2, 64}, :bf16, 0.3)
+
+      mask_wide =
+        (List.duplicate(0, 3) ++ List.duplicate(1, 37) ++ List.duplicate(0, 40))
+        |> Nx.tensor(type: :u8)
+
+      ref_fd =
+        Nx.Defn.jit_apply(&Ops.flash_decode_odd_mask/4, [q_fd, k_fd, v_fd, mask_wide],
+          compiler: Nx.Defn.Evaluator
+        )
+
+      got_fd =
+        Nx.Defn.jit_apply(
+          &Ops.flash_decode_odd_mask/4,
+          [
+            Nx.backend_copy(q_fd, @gpu_backend),
+            Nx.backend_copy(k_fd, @gpu_backend),
+            Nx.backend_copy(v_fd, @gpu_backend),
+            Nx.backend_copy(mask_wide, @gpu_backend)
+          ],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert_all_close(got_fd, ref_fd, 0.03)
+
+      # f32 M=1 W4 affine cancelling outliers: exact nibble unpack must avoid catastrophic cancellation
+      x_cancel =
+        Nx.tensor([[1000.0, -1000.0, 0.1] ++ List.duplicate(0.0, 61)], type: :f32)
+
+      x_cancel_big =
+        Nx.tensor([[1.0e6, 0.1, -1.0e6] ++ List.duplicate(0.0, 61)], type: :f32)
+
+      packed_c =
+        Nx.tensor(
+          [
+            [0x00000100, 0, 0, 0, 0, 0, 0, 0],
+            [0x00000010, 0, 0, 0, 0, 0, 0, 0]
+          ],
+          type: :u32
+        )
+
+      scales_c = Nx.tensor([[1.0], [1.0]], type: :f32)
+      biases_c = Nx.tensor([[0.0], [0.0]], type: :f32)
+
+      qw_c =
+        Quantization.new(packed_c, scales_c, biases_c, bits: 4, group_size: 64, mode: :affine)
+
+      qw_c_gpu = Nx.backend_copy(qw_c, @gpu_backend)
+
+      got_c1 =
+        Nx.Defn.jit_apply(
+          &Ops.qmm_plain/2,
+          [Nx.backend_copy(x_cancel, @gpu_backend), qw_c_gpu],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      got_c2 =
+        Nx.Defn.jit_apply(
+          &Ops.qmm_plain/2,
+          [Nx.backend_copy(x_cancel_big, @gpu_backend), qw_c_gpu],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert_all_close(got_c1, Nx.tensor([[0.1, -1000.0]], type: :f32), 1.0e-4)
+      assert_all_close(got_c2, Nx.tensor([[-1.0e6, 0.1]], type: :f32), 1.0e-4)
     end
   end
 end
