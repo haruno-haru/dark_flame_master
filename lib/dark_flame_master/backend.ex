@@ -400,13 +400,208 @@ defmodule DarkFlameMaster.Backend do
   end
 
   @impl true
-  def from_pointer(_out, _pointer, _mode, _backend_options, _pointer_options) do
-    raise ArgumentError, "from_pointer/5 is not supported on DarkFlameMaster.Backend"
+  def from_pointer(pointer, type, shape, backend_options, opts) do
+    {device, device_id} = target_from_opts(backend_options)
+
+    if device == :cpu do
+      raise ArgumentError,
+            "from_pointer/5 is not supported on DarkFlameMaster.Backend with device: :cpu " <>
+              "because raw pointers carry no destructor for BEAM binary lifetime management; " <>
+              "use DarkFlameMaster.DLPack.from_dlpack/2 instead"
+    end
+
+    unless match?(%Nx.Pointer{}, pointer) do
+      raise ArgumentError,
+            "from_pointer/5 expects an %Nx.Pointer{} struct, got: #{inspect(pointer)}"
+    end
+
+    if pointer.kind != :local do
+      raise ArgumentError,
+            "DarkFlameMaster.Backend.from_pointer/5 only supports kind: :local " <>
+              "(got #{inspect(pointer.kind)}); IPC pointer handles are not supported"
+    end
+
+    type = Nx.Type.normalize!(type)
+    Nx.Shape.validate!(shape, :shape)
+    Types.validate_target_type!(type, :gpu)
+
+    opts =
+      Keyword.validate!(opts,
+        names: List.duplicate(nil, tuple_size(shape)),
+        writable: false,
+        copy_if_unaligned: false
+      )
+
+    writable? = Keyword.fetch!(opts, :writable)
+    copy_if_unaligned? = Keyword.fetch!(opts, :copy_if_unaligned)
+
+    unless is_boolean(writable?) do
+      raise ArgumentError,
+            "invalid :writable option for from_pointer/5: #{inspect(writable?)}, expected a boolean"
+    end
+
+    unless is_boolean(copy_if_unaligned?) do
+      raise ArgumentError,
+            "invalid :copy_if_unaligned option for from_pointer/5: #{inspect(copy_if_unaligned?)}, expected a boolean"
+    end
+
+    if writable? and copy_if_unaligned? do
+      raise ArgumentError,
+            "from_pointer/5 cannot combine writable: true with copy_if_unaligned: true " <>
+              "because copying an unaligned buffer would silently detach mutations from the caller's memory; " <>
+              "align the pointer to the device page size for writable zero-copy wrapping, or pass writable: false"
+    end
+
+    out = Nx.template(shape, type, names: Keyword.fetch!(opts, :names))
+    nbytes = Types.shape_size(shape) * Types.byte_width(type)
+
+    if nbytes > 0x7FFF_FFFF_FFFF_FFFF do
+      raise ArgumentError,
+            "from_pointer/5 tensor byte size (#{nbytes}) exceeds 64-bit signed integer limit"
+    end
+
+    case pointer.data_size do
+      nil ->
+        :ok
+
+      ds when is_integer(ds) and ds >= 0 ->
+        if ds < nbytes do
+          raise ArgumentError,
+                "from_pointer/5 pointer data_size (#{ds} bytes) is smaller than expected " <>
+                  "tensor size (#{nbytes} bytes for #{inspect(type)} #{inspect(shape)})"
+        end
+
+      other ->
+        raise ArgumentError,
+              "invalid pointer data_size for from_pointer/5: #{inspect(other)}, expected a non-negative integer or nil"
+    end
+
+    if nbytes == 0 do
+      addr =
+        case pointer.address do
+          nil ->
+            0
+
+          a when is_integer(a) and a >= 0 and a <= 0xFFFF_FFFF_FFFF_FFFF ->
+            a
+
+          other ->
+            raise ArgumentError,
+                  "invalid pointer address for from_pointer/5: #{inspect(other)}"
+        end
+
+      case GPU.from_pointer(addr, 0,
+             device_id: device_id,
+             writable: writable?,
+             copy_if_unaligned: copy_if_unaligned?
+           ) do
+        {:ok, ref} ->
+          wrap_out(out, %__MODULE__{ref: ref, device: :gpu, device_id: device_id})
+
+        {:error, :metal_discrete_pointer_unsupported} ->
+          raise ArgumentError,
+                "from_pointer/5 is not supported on Metal in forced :discrete memory mode; " <>
+                  "use :auto or :unified memory mode"
+
+        {:error, %OutOfMemoryError{} = err} ->
+          raise err
+
+        {:error, reason} ->
+          raise RuntimeError, "GPU from_pointer failed: #{inspect(reason)}"
+      end
+    else
+      addr = pointer.address
+
+      unless is_integer(addr) and addr > 0 and addr <= 0xFFFF_FFFF_FFFF_FFFF do
+        raise ArgumentError,
+              "from_pointer/5 requires a non-zero unsigned 64-bit pointer address for non-empty tensors, " <>
+                "got: #{inspect(addr)}"
+      end
+
+      if addr + nbytes > 0xFFFF_FFFF_FFFF_FFFF do
+        raise ArgumentError,
+              "from_pointer/5 pointer range overflows 64-bit address space"
+      end
+
+      case GPU.from_pointer(addr, nbytes,
+             device_id: device_id,
+             writable: writable?,
+             copy_if_unaligned: copy_if_unaligned?
+           ) do
+        {:ok, ref} ->
+          wrap_out(out, %__MODULE__{ref: ref, device: :gpu, device_id: device_id})
+
+        {:error, {:unaligned_pointer, page_size}} ->
+          raise ArgumentError,
+                "from_pointer/5 on unified GPU memory requires #{page_size}-byte " <>
+                  "(#{div(page_size, 1024)} KiB) page alignment for zero-copy wrapping " <>
+                  "(got 0x#{Integer.to_string(addr, 16)}, misaligned by #{rem(addr, page_size)} bytes); " <>
+                  "allocate with posix_memalign(#{page_size})/mmap or DarkFlameMaster unified tensors, " <>
+                  "or pass copy_if_unaligned: true to copy"
+
+        {:error, :metal_discrete_pointer_unsupported} ->
+          raise ArgumentError,
+                "from_pointer/5 is not supported on Metal in forced :discrete memory mode; " <>
+                  "use :auto or :unified memory mode"
+
+        {:error, %OutOfMemoryError{} = err} ->
+          raise err
+
+        {:error, reason} ->
+          raise RuntimeError, "GPU from_pointer failed: #{inspect(reason)}"
+      end
+    end
   end
 
   @impl true
-  def to_pointer(_tensor, _mode) do
-    raise ArgumentError, "to_pointer/2 is not supported on DarkFlameMaster.Backend"
+  def to_pointer(%T{data: %__MODULE__{device: :cpu}}, opts) do
+    validate_to_pointer_opts!(opts)
+
+    raise ArgumentError,
+          "to_pointer/2 is not supported on DarkFlameMaster.Backend with device: :cpu " <>
+            "because BEAM binaries may relocate on GC and %Nx.Pointer{} has no destructor; " <>
+            "use DarkFlameMaster.DLPack.to_dlpack/2 for safe zero-copy CPU export"
+  end
+
+  def to_pointer(%T{data: %__MODULE__{ref: ref, device: :gpu}}, opts) do
+    sync? = validate_to_pointer_opts!(opts)
+
+    case GPU.to_pointer(ref, sync: sync?) do
+      {:ok, addr, data_size} ->
+        %Nx.Pointer{kind: :local, address: addr, data_size: data_size, handle: nil}
+
+      {:error, :buffer_deallocated} ->
+        raise ArgumentError,
+              "cannot export pointer from a deallocated DarkFlameMaster.Backend tensor"
+
+      {:error, :metal_discrete_pointer_unsupported} ->
+        raise ArgumentError,
+              "to_pointer/2 is not supported on Metal in forced :discrete memory mode " <>
+                "because Metal private buffers have no CPU-dereferenceable virtual address; " <>
+                "use :auto or :unified memory mode"
+
+      {:error, reason} ->
+        raise RuntimeError, "GPU to_pointer failed: #{inspect(reason)}"
+    end
+  end
+
+  defp validate_to_pointer_opts!(opts) do
+    opts = Keyword.validate!(opts, mode: :local, sync: true)
+    mode = Keyword.fetch!(opts, :mode)
+    sync? = Keyword.fetch!(opts, :sync)
+
+    if mode != :local do
+      raise ArgumentError,
+            "DarkFlameMaster.Backend.to_pointer/2 only supports mode: :local " <>
+              "(got #{inspect(mode)}); IPC pointer handles are not supported"
+    end
+
+    unless is_boolean(sync?) do
+      raise ArgumentError,
+            "invalid :sync option for to_pointer/2: #{inspect(sync?)}, expected a boolean"
+    end
+
+    sync?
   end
 
   @impl true

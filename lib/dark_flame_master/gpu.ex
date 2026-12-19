@@ -30,7 +30,7 @@ defmodule DarkFlameMaster.GPU do
     from std.memory import alloc, Layout
     from std.sys import CompilationTarget
     from std.sys.info import _current_target
-    from max.gpu.host import DeviceContext, DeviceBuffer
+    from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
     comptime _DfmCpuCtx = DeviceContext[CompilationTarget[_mlir_value=_current_target()]()]
 
     @export("dfm_cpu_ctx_create")
@@ -220,6 +220,108 @@ defmodule DarkFlameMaster.GPU do
         p.unsafe_deinit_pointee()
         p.unsafe_free()
         return 0
+
+    @export("dfm_gpu_buf_device_ptr")
+    def dfm_gpu_buf_device_ptr(buf_addr: UInt64) abi("C") -> UInt64:
+        if buf_addr == 0:
+            return UInt64(0)
+        var p = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
+        return UInt64(Int(p[].unsafe_ptr()))
+
+    @export("dfm_gpu_buf_wrap_device")
+    def dfm_gpu_buf_wrap_device(ctx_addr: UInt64, dev_addr: UInt64, nbytes: Int64) abi("C") -> UInt64:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var dptr = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(dev_addr))
+            var sz = Int(nbytes) if nbytes > 0 else 1
+            var view = DeviceBuffer[DType.uint8](ctx[], dptr, sz, owning=False)
+            var p = alloc(Layout[DeviceBuffer[DType.uint8]](length=1)).unsafe_leak()
+            p.unsafe_write(view^)
+            return UInt64(Int(p))
+        except:
+            return UInt64(0)
+
+    @export("dfm_gpu_host_buf_alloc")
+    def dfm_gpu_host_buf_alloc(
+        ctx_addr: UInt64,
+        nbytes: Int64,
+        out_ptr: Pointer[UInt64, MutAnyOrigin],
+    ) abi("C") -> UInt64:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var sz = Int(nbytes) if nbytes > 0 else 1
+            var hbuf = ctx[].enqueue_create_host_buffer[DType.uint8](sz)
+            ctx[].synchronize()
+            out_ptr[unsafe_offset=0] = UInt64(Int(hbuf.unsafe_ptr()))
+            var p = alloc(Layout[HostBuffer[DType.uint8]](length=1)).unsafe_leak()
+            p.unsafe_write(hbuf^)
+            return UInt64(Int(p))
+        except:
+            out_ptr[unsafe_offset=0] = UInt64(0)
+            return UInt64(0)
+
+    @export("dfm_gpu_host_buf_destroy")
+    def dfm_gpu_host_buf_destroy(hbuf_addr: UInt64) abi("C") -> c_int:
+        if hbuf_addr == 0:
+            return 0
+        var p = Pointer[HostBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(hbuf_addr))
+        p.unsafe_deinit_pointee()
+        p.unsafe_free()
+        return 0
+
+    @export("dfm_gpu_buf_upload_offset")
+    def dfm_gpu_buf_upload_offset(
+        ctx_addr: UInt64,
+        buf_addr: UInt64,
+        dev_offset: Int64,
+        host_addr: UInt64,
+        nbytes: Int64,
+        do_sync: c_int,
+    ) abi("C") -> c_int:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var buf = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
+            if nbytes > 0:
+                var src = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
+                var view = DeviceBuffer[DType.uint8](
+                    ctx[],
+                    buf[].unsafe_ptr().unsafe_offset(Int(dev_offset)),
+                    Int(nbytes),
+                    owning=False,
+                )
+                view.enqueue_copy_from(src)
+                if do_sync != 0:
+                    ctx[].synchronize()
+            return 0
+        except:
+            return -1
+
+    @export("dfm_gpu_buf_to_host_offset")
+    def dfm_gpu_buf_to_host_offset(
+        ctx_addr: UInt64,
+        buf_addr: UInt64,
+        dev_offset: Int64,
+        host_addr: UInt64,
+        nbytes: Int64,
+        do_sync: c_int,
+    ) abi("C") -> c_int:
+        try:
+            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+            var buf = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(buf_addr))
+            if nbytes > 0:
+                var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(host_addr))
+                var view = DeviceBuffer[DType.uint8](
+                    ctx[],
+                    buf[].unsafe_ptr().unsafe_offset(Int(dev_offset)),
+                    Int(nbytes),
+                    owning=False,
+                )
+                view.enqueue_copy_to(dst)
+                if do_sync != 0:
+                    ctx[].synchronize()
+            return 0
+        except:
+            return -1
     """
   end
 
@@ -419,6 +521,59 @@ defmodule DarkFlameMaster.GPU do
       when is_integer(limit_bytes) and limit_bytes >= 0 do
     with {:ok, ctx} <- context(opts) do
       NIF.gpu_set_limits(ctx, -1, limit_bytes)
+    end
+  end
+
+  @doc """
+  Configures double-buffered pinned host staging thresholds for discrete GPU (CUDA/ROCm)
+  host-to-device and device-to-host transfers. Skipped automatically on unified-memory GPUs.
+
+  ## Options
+
+    * `:device_id` - non-negative GPU device index (default `0`)
+    * `:pinned_staging_threshold` - minimum transfer size in bytes to use double-buffered
+      pinned staging (`0` disables pinned staging; default `65_536`)
+    * `:pinned_staging_chunk_bytes` - per-slot pinned staging chunk size in bytes
+      (two slots `2 x C` per stream, range `4_096..67_108_864`; default `2_097_152`)
+  """
+  @spec set_pinned_staging(keyword()) :: :ok | {:error, term()}
+  def set_pinned_staging(opts \\ []) when is_list(opts) do
+    opts =
+      Keyword.validate!(opts,
+        device_id: 0,
+        pinned_staging_threshold: :unset,
+        pinned_staging_chunk_bytes: :unset
+      )
+
+    threshold =
+      case Keyword.fetch!(opts, :pinned_staging_threshold) do
+        :unset ->
+          -1
+
+        v when is_integer(v) and v >= 0 and v <= 0x7FFF_FFFF_FFFF_FFFF ->
+          v
+
+        other ->
+          raise ArgumentError,
+                "invalid :pinned_staging_threshold: #{inspect(other)}, " <>
+                  "expected an integer in 0..#{0x7FFF_FFFF_FFFF_FFFF}"
+      end
+
+    chunk =
+      case Keyword.fetch!(opts, :pinned_staging_chunk_bytes) do
+        :unset ->
+          -1
+
+        v when is_integer(v) and v >= 4_096 and v <= 67_108_864 ->
+          v
+
+        other ->
+          raise ArgumentError,
+                "invalid :pinned_staging_chunk_bytes: #{inspect(other)}, expected an integer in 4096..67108864"
+      end
+
+    with {:ok, ctx} <- context(device_id: Keyword.fetch!(opts, :device_id)) do
+      NIF.gpu_set_pinned_staging(ctx, threshold, chunk)
     end
   end
 
@@ -678,6 +833,52 @@ defmodule DarkFlameMaster.GPU do
   end
 
   @doc false
+  @spec unified_memory?(keyword()) :: {:ok, boolean()} | {:error, term()}
+  def unified_memory?(opts \\ []) do
+    with {:ok, ctx} <- context(opts) do
+      {:ok, NIF.gpu_is_unified(ctx)}
+    end
+  end
+
+  @doc false
+  @spec to_pointer(reference(), keyword()) ::
+          {:ok, non_neg_integer(), non_neg_integer()} | {:error, term()}
+  def to_pointer(buf_ref, opts \\ []) when is_reference(buf_ref) do
+    sync? = Keyword.get(opts, :sync, true)
+    NIF.gpu_to_pointer(buf_ref, sync?)
+  end
+
+  @doc false
+  @spec from_pointer(non_neg_integer(), non_neg_integer(), keyword()) ::
+          {:ok, reference()} | {:error, term()}
+  def from_pointer(addr, nbytes, opts \\ [])
+      when is_integer(addr) and addr >= 0 and is_integer(nbytes) and nbytes >= 0 do
+    writable? = Keyword.get(opts, :writable, false)
+    copy_if_unaligned? = Keyword.get(opts, :copy_if_unaligned, false)
+
+    with {:ok, ctx} <- context(opts) do
+      with_oom_recovery(ctx, fn ->
+        NIF.gpu_from_pointer(ctx, addr, nbytes, writable?, copy_if_unaligned?)
+      end)
+    end
+  end
+
+  @doc false
+  @spec from_dlpack(reference() | non_neg_integer(), keyword()) ::
+          {:ok, reference(), tuple(), non_neg_integer(), non_neg_integer()} | {:error, term()}
+  def from_dlpack(cap_or_ptr, opts \\ []) do
+    versioned? = Keyword.get(opts, :versioned, false)
+    copy_if_unaligned? = Keyword.get(opts, :copy_if_unaligned, false)
+    copy_if_host? = Keyword.get(opts, :copy_if_host, false)
+
+    with {:ok, ctx} <- context(opts) do
+      with_oom_recovery(ctx, fn ->
+        NIF.dlpack_import_gpu(ctx, cap_or_ptr, versioned?, copy_if_unaligned?, copy_if_host?)
+      end)
+    end
+  end
+
+  @doc false
   @spec invoke(
           reference(),
           reference(),
@@ -876,6 +1077,47 @@ defmodule DarkFlameMaster.GPU do
       end
 
     NIF.gpu_set_limits(ctx_ref, mem_limit, cache_limit)
+
+    thresh =
+      parse_optional_non_neg_int(opts, :pinned_staging_threshold, "DFM_PINNED_STAGING_THRESHOLD")
+
+    chunk =
+      parse_optional_non_neg_int(
+        opts,
+        :pinned_staging_chunk_bytes,
+        "DFM_PINNED_STAGING_CHUNK_BYTES"
+      )
+
+    if thresh != -1 or chunk != -1 do
+      if chunk != -1 and (chunk < 4_096 or chunk > 67_108_864) do
+        raise ArgumentError,
+              "invalid :pinned_staging_chunk_bytes: #{inspect(chunk)}, expected an integer in 4096..67108864"
+      end
+
+      NIF.gpu_set_pinned_staging(ctx_ref, thresh, chunk)
+    end
+  end
+
+  defp parse_optional_non_neg_int(opts, key, env_var) do
+    case Toolchain.config_value(opts, key, env_var, nil) do
+      nil ->
+        -1
+
+      v when is_integer(v) and v >= 0 ->
+        v
+
+      s when is_binary(s) ->
+        case Integer.parse(String.trim(s)) do
+          {v, ""} when v >= 0 ->
+            v
+
+          _ ->
+            raise ArgumentError, "invalid #{key}: #{inspect(s)}, expected a non-negative integer"
+        end
+
+      other ->
+        raise ArgumentError, "invalid #{key}: #{inspect(other)}, expected a non-negative integer"
+    end
   end
 
   defp device_id_from_opts!(opts) do

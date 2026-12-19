@@ -95,6 +95,7 @@ defmodule DarkFlameMaster.MixProject do
         "Core API": [
           DarkFlameMaster,
           DarkFlameMaster.Backend,
+          DarkFlameMaster.DLPack,
           DarkFlameMaster.Quantization,
           DarkFlameMaster.QuantizedWeight
         ],

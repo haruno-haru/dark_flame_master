@@ -511,6 +511,183 @@ defmodule DarkFlameMaster.NIF do
   @doc false
   def gpu_sync_stream_async(_stream_ref, _ref), do: :erlang.nif_error(:nif_not_loaded)
 
+  ## External Pointers, Pinned Staging & DLPack
+
+  @spec gpu_is_unified(reference()) :: boolean()
+  def gpu_is_unified(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_to_pointer(reference(), boolean()) ::
+          {:ok, non_neg_integer(), non_neg_integer()} | {:error, term()}
+  def gpu_to_pointer(gpu_buf, sync?) when is_boolean(sync?) do
+    ref = make_ref()
+
+    case gpu_to_pointer_async(gpu_buf, sync?, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_to_pointer_async(_gpu_buf, _sync?, _ref), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_from_pointer(
+          reference(),
+          non_neg_integer(),
+          non_neg_integer(),
+          boolean(),
+          boolean()
+        ) :: {:ok, reference()} | {:error, term()}
+  def gpu_from_pointer(gpu_ctx, addr, nbytes, writable?, copy_if_unaligned?)
+      when is_boolean(writable?) and is_boolean(copy_if_unaligned?) do
+    ref = make_ref()
+
+    case gpu_from_pointer_async(gpu_ctx, addr, nbytes, writable?, copy_if_unaligned?, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_from_pointer_async(_gpu_ctx, _addr, _nbytes, _writable?, _copy_if_unaligned?, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_set_pinned_staging(reference(), integer(), integer()) :: :ok
+  def gpu_set_pinned_staging(_gpu_ctx, _threshold_bytes, _chunk_bytes),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_from_cpu_binary(
+          binary(),
+          non_neg_integer(),
+          non_neg_integer(),
+          tuple(),
+          boolean()
+        ) :: {:ok, reference()} | {:error, term()}
+  def dlpack_from_cpu_binary(_bin, _type_code, _bits, _shape_tuple, _versioned?),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_from_gpu(
+          reference(),
+          non_neg_integer(),
+          non_neg_integer(),
+          tuple(),
+          boolean(),
+          boolean()
+        ) :: {:ok, reference()} | {:error, term()}
+  def dlpack_from_gpu(gpu_buf, type_code, bits, shape_tuple, sync?, versioned?)
+      when is_boolean(sync?) and is_boolean(versioned?) do
+    ref = make_ref()
+
+    case dlpack_from_gpu_async(gpu_buf, type_code, bits, shape_tuple, sync?, versioned?, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def dlpack_from_gpu_async(
+        _gpu_buf,
+        _type_code,
+        _bits,
+        _shape_tuple,
+        _sync?,
+        _versioned?,
+        _ref
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_capsule_address(reference()) ::
+          {:ok, non_neg_integer()} | {:error, :already_consumed}
+  def dlpack_capsule_address(_capsule), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_capsule_take(reference()) ::
+          {:ok, non_neg_integer()} | {:error, :already_consumed}
+  def dlpack_capsule_take(_capsule), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_capsule_mark_consumed(reference()) :: :ok | {:error, :already_consumed}
+  def dlpack_capsule_mark_consumed(_capsule), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_capsule_consumed(reference()) :: boolean()
+  def dlpack_capsule_consumed(_capsule), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_inspect(reference() | non_neg_integer(), boolean()) ::
+          {:ok, map()} | {:error, term()}
+  def dlpack_inspect(_capsule_or_ptr, _versioned?), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_import_cpu(reference() | non_neg_integer(), boolean(), boolean()) ::
+          {:ok, binary(), tuple(), non_neg_integer(), non_neg_integer()} | {:error, term()}
+  def dlpack_import_cpu(_capsule_or_ptr, _versioned?, _copy_if_strided?),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_import_cpu_strided(reference() | non_neg_integer(), boolean(), boolean()) ::
+          {:ok, binary(), tuple(), non_neg_integer(), non_neg_integer()} | {:error, term()}
+  def dlpack_import_cpu_strided(_capsule_or_ptr, _versioned?, _copy_if_strided?),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_claim_copy_strided_cpu(reference() | non_neg_integer(), boolean()) ::
+          {:ok, binary(), tuple(), non_neg_integer(), non_neg_integer()} | {:error, term()}
+  def dlpack_claim_copy_strided_cpu(_capsule_or_ptr, _versioned?),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_finish_claimed(reference() | non_neg_integer(), boolean(), boolean()) ::
+          :ok | {:error, term()}
+  def dlpack_finish_claimed(_capsule_or_ptr, _versioned?, _commit?),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec dlpack_import_gpu(
+          reference(),
+          reference() | non_neg_integer(),
+          boolean(),
+          boolean(),
+          boolean()
+        ) :: {:ok, reference(), tuple(), non_neg_integer(), non_neg_integer()} | {:error, term()}
+  def dlpack_import_gpu(gpu_ctx, capsule_or_ptr, versioned?, copy_if_unaligned?, copy_if_host?)
+      when is_boolean(versioned?) and is_boolean(copy_if_unaligned?) and is_boolean(copy_if_host?) do
+    ref = make_ref()
+
+    case dlpack_import_gpu_async(
+           gpu_ctx,
+           capsule_or_ptr,
+           versioned?,
+           copy_if_unaligned?,
+           copy_if_host?,
+           ref
+         ) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def dlpack_import_gpu_async(
+        _gpu_ctx,
+        _capsule_or_ptr,
+        _versioned?,
+        _copy_if_unaligned?,
+        _copy_if_host?,
+        _ref
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
+
   defp sync_causal_pairs(_target, []), do: :ok
 
   defp sync_causal_pairs(target, [{stream_idx, seq}]) do

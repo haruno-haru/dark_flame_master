@@ -47,6 +47,11 @@
 #define DFM_MAX_STREAMS 8
 #define DFM_GPU_SPIN_NS 75000LL
 #define DFM_LARGE_UNIFIED_BYTES (1024 * 1024)
+#define DFM_PINNED_STAGING_DEFAULT_THRESHOLD (64 * 1024)
+#define DFM_PINNED_STAGING_DEFAULT_CHUNK (2 * 1024 * 1024)
+#define DFM_PINNED_STAGING_MIN_CHUNK (4 * 1024)
+#define DFM_PINNED_STAGING_MAX_CHUNK (64 * 1024 * 1024)
+#define DFM_DLPACK_MAX_NDIM 64
 
 /* ---------------- Mojo C-ABI Function Pointer Types ---------------- */
 
@@ -113,6 +118,107 @@ typedef int32_t (*dfm_gpu_buf_to_host_fn)(
     int64_t nbytes
 );
 typedef int32_t (*dfm_gpu_buf_destroy_fn)(uint64_t buf_addr);
+typedef uint64_t (*dfm_gpu_buf_device_ptr_fn)(uint64_t buf_addr);
+typedef uint64_t (*dfm_gpu_buf_wrap_device_fn)(uint64_t ctx_addr, uint64_t dev_addr, int64_t nbytes);
+typedef uint64_t (*dfm_gpu_host_buf_alloc_fn)(uint64_t ctx_addr, int64_t nbytes, uint64_t *out_ptr);
+typedef int32_t (*dfm_gpu_host_buf_destroy_fn)(uint64_t hbuf_addr);
+typedef int32_t (*dfm_gpu_buf_upload_offset_fn)(
+    uint64_t ctx_addr,
+    uint64_t buf_addr,
+    int64_t dev_offset,
+    uint64_t host_ptr,
+    int64_t nbytes,
+    int32_t do_sync
+);
+typedef int32_t (*dfm_gpu_buf_to_host_offset_fn)(
+    uint64_t ctx_addr,
+    uint64_t buf_addr,
+    int64_t dev_offset,
+    uint64_t host_ptr,
+    int64_t nbytes,
+    int32_t do_sync
+);
+
+/* ---------------- Official DLPack v0.8 / v1.0 C ABI ---------------- */
+
+typedef enum {
+    kDLCPU = 1,
+    kDLCUDA = 2,
+    kDLCUDAHost = 3,
+    kDLOpenCL = 4,
+    kDLVulkan = 7,
+    kDLMetal = 8,
+    kDLVPI = 9,
+    kDLROCM = 10,
+    kDLROCMHost = 11,
+    kDLExtDev = 12,
+    kDLCUDAManaged = 13,
+    kDLOneAPI = 14,
+    kDLWebGPU = 15,
+    kDLHexagon = 16,
+    kDLMAIA = 17
+} DLDeviceType;
+
+typedef struct {
+    int32_t device_type;
+    int32_t device_id;
+} DLDevice;
+
+typedef enum {
+    kDLInt = 0U,
+    kDLUInt = 1U,
+    kDLFloat = 2U,
+    kDLOpaqueHandle = 3U,
+    kDLBfloat = 4U,
+    kDLComplex = 5U,
+    kDLBool = 6U,
+    kDLFloat8_e3m4 = 7U,
+    kDLFloat8_e4m3 = 8U,
+    kDLFloat8_e4m3b11fnuz = 9U,
+    kDLFloat8_e4m3fn = 10U,
+    kDLFloat8_e4m3fnuz = 11U,
+    kDLFloat8_e5m2 = 12U,
+    kDLFloat8_e5m2fnuz = 13U,
+    kDLFloat8_e8m0fnu = 14U
+} DLDataTypeCode;
+
+typedef struct {
+    uint8_t code;
+    uint8_t bits;
+    uint16_t lanes;
+} DLDataType;
+
+typedef struct {
+    void *data;
+    DLDevice device;
+    int32_t ndim;
+    DLDataType dtype;
+    int64_t *shape;
+    int64_t *strides;
+    uint64_t byte_offset;
+} DLTensor;
+
+typedef struct DLManagedTensor {
+    DLTensor dl_tensor;
+    void *manager_ctx;
+    void (*deleter)(struct DLManagedTensor *self);
+} DLManagedTensor;
+
+typedef struct {
+    uint32_t major;
+    uint32_t minor;
+} DLPackVersion;
+
+#define DLPACK_FLAG_BITMASK_READ_ONLY (1ULL << 0ULL)
+#define DLPACK_FLAG_BITMASK_IS_COPIED (1ULL << 1ULL)
+
+typedef struct DLManagedTensorVersioned {
+    DLPackVersion version;
+    void *manager_ctx;
+    void (*deleter)(struct DLManagedTensorVersioned *self);
+    uint64_t flags;
+    DLTensor dl_tensor;
+} DLManagedTensorVersioned;
 
 typedef uint64_t (*dfm_gpu_init_fn)(uint64_t ctx_addr);
 typedef int32_t (*dfm_gpu_exec_fn)(
@@ -166,7 +272,16 @@ typedef struct {
     ERL_NIF_TERM foreign_runtime;
     ERL_NIF_TERM runtime_not_locked;
     ERL_NIF_TERM kernel_error;
-    /* Map key atoms for counters / memory_info / device_info */
+    ERL_NIF_TERM unaligned_pointer;
+    ERL_NIF_TERM metal_discrete_pointer_unsupported;
+    ERL_NIF_TERM metal_discrete_dlpack_unsupported;
+    ERL_NIF_TERM already_consumed;
+    ERL_NIF_TERM non_contiguous;
+    ERL_NIF_TERM unsupported_device;
+    ERL_NIF_TERM unsupported_dtype;
+    ERL_NIF_TERM invalid_dlpack;
+    ERL_NIF_TERM host_to_discrete_copy_required;
+    /* Map key atoms for counters / memory_info / device_info / dlpack_inspect */
     ERL_NIF_TERM k_device_id;
     ERL_NIF_TERM k_device_name;
     ERL_NIF_TERM k_device_api;
@@ -185,6 +300,17 @@ typedef struct {
     ERL_NIF_TERM k_retired_kernels;
     ERL_NIF_TERM k_pending_retire_kernels;
     ERL_NIF_TERM k_destroyed_kernels;
+    ERL_NIF_TERM k_pinned_staging_threshold;
+    ERL_NIF_TERM k_pinned_staging_chunk_bytes;
+    ERL_NIF_TERM k_device_type;
+    ERL_NIF_TERM k_ndim;
+    ERL_NIF_TERM k_shape;
+    ERL_NIF_TERM k_dtype_code;
+    ERL_NIF_TERM k_dtype_bits;
+    ERL_NIF_TERM k_dtype_lanes;
+    ERL_NIF_TERM k_byte_offset;
+    ERL_NIF_TERM k_contiguous;
+    ERL_NIF_TERM k_version;
 } DfmAtoms;
 
 static DfmAtoms g_atoms;
@@ -217,6 +343,12 @@ typedef struct {
     dfm_gpu_buf_upload_fn gpu_buf_upload;
     dfm_gpu_buf_to_host_fn gpu_buf_to_host;
     dfm_gpu_buf_destroy_fn gpu_buf_destroy;
+    dfm_gpu_buf_device_ptr_fn gpu_buf_device_ptr;
+    dfm_gpu_buf_wrap_device_fn gpu_buf_wrap_device;
+    dfm_gpu_host_buf_alloc_fn gpu_host_buf_alloc;
+    dfm_gpu_host_buf_destroy_fn gpu_host_buf_destroy;
+    dfm_gpu_buf_upload_offset_fn gpu_buf_upload_offset;
+    dfm_gpu_buf_to_host_offset_fn gpu_buf_to_host_offset;
 } DfmRuntime;
 
 typedef struct {
@@ -250,18 +382,73 @@ typedef struct {
     int64_t alloc_bytes;
 } PooledGpuBuf;
 
+typedef enum {
+    DFM_BACKING_OWNED = 0,
+    DFM_BACKING_BORROWED = 1,
+    DFM_BACKING_DLPACK = 2
+} DfmBackingOrigin;
+
 typedef struct DfmGpuBacking {
     DfmGpuDevice *dev;
     uint64_t buf_addr;
     void *host_mem;
     DfmMetalSlab *slab;
     int64_t alloc_bytes;
+    DfmBackingOrigin origin;
+    int writable;           /* OWNED: 1; BORROWED: opt-in (default 0); DLPACK: 0 */
+    void *dlpack_managed;   /* DLManagedTensor* or DLManagedTensorVersioned* */
+    int dlpack_versioned;
     _Atomic int32_t refcount;
     _Atomic int32_t writer_stream;
     _Atomic uint64_t writer_seq;
     _Atomic uint64_t used_seq[DFM_MAX_STREAMS];
     struct DfmGpuBacking *next;
 } DfmGpuBacking;
+
+#define DFM_CAP_WRITER_WAIT (1u << 30)
+#define DFM_CAP_CLAIMED_BIT (1u << 31)
+#define DFM_CAP_CLAIMING    (1u << 31)
+#define DFM_CAP_CONSUMED    ((1u << 31) | 1u)
+#define DFM_CAP_FINISHING   ((1u << 31) | 2u)
+#define DFM_CAP_READER_MASK ((1u << 30) - 1u)
+
+typedef struct {
+    _Atomic uint32_t state; /* 0..2^30-1: readers; bit 30: writer_wait; bit 31: claiming/consumed */
+    int versioned;          /* 0 = DLManagedTensor*, 1 = DLManagedTensorVersioned* */
+    void *ptr;
+} DfmDlpackCapsule;
+
+typedef struct {
+    void *dlm;
+    int versioned;
+} DfmDlpackCpuBuf;
+
+typedef enum {
+    DFM_DL_EXPORT_EMPTY = 0,
+    DFM_DL_EXPORT_CPU = 1,
+    DFM_DL_EXPORT_GPU = 2
+} DfmDlExportKind;
+
+typedef struct {
+    DfmDlExportKind kind;
+    ErlNifEnv *pin_env;
+    DfmGpuDevice *gpu_dev;
+    DfmGpuBacking *gpu_bk;
+    int64_t *shape;
+    int64_t *strides;
+} DfmDlExportCtx;
+
+typedef struct {
+    DLManagedTensor managed;
+    DfmDlExportCtx ctx;
+    int64_t dims_storage[];
+} DfmDlExportV0;
+
+typedef struct {
+    DLManagedTensorVersioned managed;
+    DfmDlExportCtx ctx;
+    int64_t dims_storage[];
+} DfmDlExportV1;
 
 typedef struct DfmRetiredKernel {
     uint64_t state_addr;
@@ -287,10 +474,13 @@ struct DfmGpuStream {
     int32_t stream_id;
     uint64_t ctx_addr;
 
-    /* Worker-exclusive scratch & deferred retirement lists (single-writer). */
+    /* Worker-exclusive scratch, pinned staging, & deferred retirement lists (single-writer). */
     uint64_t scratch_addr;
     int64_t scratch_bytes;
     _Atomic int64_t scratch_bytes_atomic;
+    uint64_t stage_bufs[2];
+    void *stage_ptrs[2];
+    int64_t stage_cap;
     DfmGpuBacking *pending_retire;
     int64_t pending_retire_bytes;
     DfmRetiredKernel *pending_retire_kernels;
@@ -343,6 +533,12 @@ struct DfmGpuDevice {
     dfm_gpu_buf_upload_fn buf_upload;
     dfm_gpu_buf_to_host_fn buf_to_host;
     dfm_gpu_buf_destroy_fn buf_destroy;
+    dfm_gpu_buf_device_ptr_fn buf_device_ptr;
+    dfm_gpu_buf_wrap_device_fn buf_wrap_device;
+    dfm_gpu_host_buf_alloc_fn host_buf_alloc;
+    dfm_gpu_host_buf_destroy_fn host_buf_destroy;
+    dfm_gpu_buf_upload_offset_fn buf_upload_offset;
+    dfm_gpu_buf_to_host_offset_fn buf_to_host_offset;
 
     int32_t device_id;
     int unified_mem;
@@ -371,6 +567,8 @@ struct DfmGpuDevice {
 
     _Atomic int64_t memory_limit;
     _Atomic int64_t cache_limit;
+    _Atomic int64_t pinned_staging_threshold;
+    _Atomic int64_t pinned_staging_chunk_bytes;
 
     /* Retired and deferred-destroy lists populated under retire_lock (< 50 ns). */
     DfmGpuBacking *retired;
@@ -437,7 +635,11 @@ typedef enum {
     DFM_JOB_CLEAR_CACHE = 5,
     DFM_JOB_TRIM_POOL = 6,
     DFM_JOB_MEM_INFO = 7,
-    DFM_JOB_DEVICE_INFO = 8
+    DFM_JOB_DEVICE_INFO = 8,
+    DFM_JOB_TO_POINTER = 9,
+    DFM_JOB_FROM_POINTER = 10,
+    DFM_JOB_TO_DLPACK = 11,
+    DFM_JOB_FROM_DLPACK = 12
 } DfmGpuJobKind;
 
 struct DfmGpuJob {
@@ -506,6 +708,45 @@ struct DfmGpuJob {
         struct {
             uint64_t target_seq; /* 0 = full sync + drain */
         } sync;
+
+        struct {
+            DfmGpuBacking *backing;
+            int64_t nbytes;
+            int do_sync;
+        } to_ptr;
+
+        struct {
+            uint64_t addr;
+            int64_t nbytes;
+            int writable;
+            int copy_if_unaligned;
+        } from_ptr;
+
+        struct {
+            DfmGpuBacking *backing;
+            int64_t nbytes;
+            int do_sync;
+            int versioned;
+            uint8_t type_code;
+            uint8_t bits;
+            int32_t ndim;
+            int64_t shape[DFM_DLPACK_MAX_NDIM];
+        } to_dlpack;
+
+        struct {
+            DfmDlpackCapsule *cap; /* Non-NULL if from BEAM capsule (held in state=1 until done) */
+            void *dlm;
+            int versioned;
+            uint64_t eff_addr;
+            int64_t nbytes;
+            int32_t dl_device_type;
+            uint8_t type_code;
+            uint8_t bits;
+            int32_t ndim;
+            int64_t shape[DFM_DLPACK_MAX_NDIM];
+            int copy_if_unaligned;
+            int copy_if_host;
+        } from_dlpack;
     } u;
 };
 
@@ -516,6 +757,8 @@ static ErlNifResourceType *DFM_GPU_CTX_TYPE = NULL;
 static ErlNifResourceType *DFM_GPU_STREAM_TYPE = NULL;
 static ErlNifResourceType *DFM_GPU_BUF_TYPE = NULL;
 static ErlNifResourceType *DFM_GPU_KERNEL_TYPE = NULL;
+static ErlNifResourceType *DFM_DLPACK_CAPSULE_TYPE = NULL;
+static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
 
 /*
  * Process-lifetime Mojo runtime lock & hot-upgrade ABI contract.
@@ -524,7 +767,7 @@ static ErlNifResourceType *DFM_GPU_KERNEL_TYPE = NULL;
  * or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  9u
+#define DFM_NIF_STATE_ABI  10u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -1959,40 +2202,66 @@ static int slab_reserve_span_locked(
     int64_t *out_off,
     void **out_host_mem
 ) {
+    int need_page_align = (d->page_size > 1 && ab >= d->page_size);
     DfmMetalSlab *best_slab = NULL;
     DfmSlabSpan *best_prev = NULL;
     DfmSlabSpan *best_span = NULL;
+    int64_t best_off = 0;
+    int64_t best_pad = 0;
+    int64_t best_waste = INT64_MAX;
     for (DfmMetalSlab *sl = d->slabs; sl != NULL; sl = sl->next) {
         DfmSlabSpan *prev = NULL;
         for (DfmSlabSpan *sp = sl->free_list; sp != NULL; prev = sp, sp = sp->next) {
-            if (sp->len >= ab && (best_span == NULL || sp->len < best_span->len)) {
+            int64_t aligned_off = (need_page_align && sp->offset > 0)
+                ? align_up_i64(sp->offset, d->page_size)
+                : sp->offset;
+            if (aligned_off < sp->offset || aligned_off == INT64_MAX) continue;
+            int64_t pad = aligned_off - sp->offset;
+            if (sp->len < pad || sp->len - pad < ab) continue;
+            int64_t waste = sp->len - ab;
+            if (best_span == NULL || waste < best_waste || (waste == best_waste && pad < best_pad)) {
                 best_slab = sl;
                 best_prev = prev;
                 best_span = sp;
-                if (sp->len == ab) break;
+                best_off = aligned_off;
+                best_pad = pad;
+                best_waste = waste;
+                if (waste == 0 && pad == 0) break;
             }
         }
-        if (best_span != NULL && best_span->len == ab) break;
+        if (best_span != NULL && best_waste == 0 && best_pad == 0) break;
     }
     if (!best_span) {
         return 0;
     }
-    int64_t off = best_span->offset;
-    if (best_span->len == ab) {
+    int64_t tail_len = best_span->len - best_pad - ab;
+    if (best_pad == 0 && tail_len == 0) {
         if (best_prev != NULL) {
             best_prev->next = best_span->next;
         } else {
             best_slab->free_list = best_span->next;
         }
         free(best_span);
-    } else {
+    } else if (best_pad == 0) {
         best_span->offset += ab;
-        best_span->len -= ab;
+        best_span->len = tail_len;
+    } else if (tail_len == 0) {
+        best_span->len = best_pad;
+    } else {
+        DfmSlabSpan *tail = (DfmSlabSpan *)malloc(sizeof(DfmSlabSpan));
+        if (!tail) {
+            return 0;
+        }
+        tail->offset = best_off + ab;
+        tail->len = tail_len;
+        tail->next = best_span->next;
+        best_span->len = best_pad;
+        best_span->next = tail;
     }
     best_slab->alloc_count++;
     *out_slab = best_slab;
-    *out_off = off;
-    *out_host_mem = (uint8_t *)best_slab->base_host + off;
+    *out_off = best_off;
+    *out_host_mem = (uint8_t *)best_slab->base_host + best_off;
     return 1;
 }
 
@@ -2285,6 +2554,255 @@ static void free_scratch_stream(DfmGpuStream *s) {
     }
 }
 
+/* Worker-only (or post-join teardown): frees per-stream discrete pinned staging buffers. */
+static void free_pinned_staging_stream(DfmGpuStream *s) {
+    if (!s) return;
+    if (s->stage_bufs[0] == 0 && s->stage_bufs[1] == 0) {
+        s->stage_cap = 0;
+        return;
+    }
+    if (atomic_load_explicit(&s->submitted_seq, memory_order_relaxed) !=
+        atomic_load_explicit(&s->completed_seq, memory_order_relaxed)) {
+        gpu_sync_stream(s);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (s->stage_bufs[i] != 0) {
+            if (s->dev->host_buf_destroy != NULL) {
+                s->dev->host_buf_destroy(s->stage_bufs[i]);
+            }
+            s->stage_bufs[i] = 0;
+            s->stage_ptrs[i] = NULL;
+        }
+    }
+    s->stage_cap = 0;
+}
+
+/* Worker-only: lazily allocates 2 x chunk_bytes pinned host staging slots on discrete GPUs. */
+static int ensure_pinned_staging_stream(DfmGpuStream *s, int64_t chunk_bytes) {
+    DfmGpuDevice *d = s->dev;
+    if (d->unified_mem ||
+        !d->host_buf_alloc || !d->host_buf_destroy ||
+        !d->buf_upload_offset || !d->buf_to_host_offset ||
+        chunk_bytes < DFM_PINNED_STAGING_MIN_CHUNK ||
+        chunk_bytes > DFM_PINNED_STAGING_MAX_CHUNK) {
+        return 0;
+    }
+    if (s->stage_cap == chunk_bytes && s->stage_bufs[0] != 0 && s->stage_bufs[1] != 0) {
+        return 1;
+    }
+    if (s->stage_cap != 0) {
+        free_pinned_staging_stream(s);
+    }
+    uint64_t p0 = 0, p1 = 0;
+    uint64_t h0 = d->host_buf_alloc(s->ctx_addr, chunk_bytes, &p0);
+    if (h0 == 0 || p0 == 0) {
+        if (h0 != 0) d->host_buf_destroy(h0);
+        return 0;
+    }
+    uint64_t h1 = d->host_buf_alloc(s->ctx_addr, chunk_bytes, &p1);
+    if (h1 == 0 || p1 == 0) {
+        if (h1 != 0) d->host_buf_destroy(h1);
+        d->host_buf_destroy(h0);
+        return 0;
+    }
+    /* host_buf_alloc synchronizes the stream internally. */
+    uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
+    atomic_store_explicit(&s->completed_seq, sub, memory_order_release);
+
+    s->stage_bufs[0] = h0;
+    s->stage_bufs[1] = h1;
+    s->stage_ptrs[0] = (void *)(uintptr_t)p0;
+    s->stage_ptrs[1] = (void *)(uintptr_t)p1;
+    s->stage_cap = chunk_bytes;
+    return 1;
+}
+
+/*
+ * Worker-only discrete H2D transfer: uses double-buffered 2 x C pinned host staging when
+ * nbytes >= pinned_staging_threshold on discrete GPUs (overlapping chunk k memcpy with
+ * chunk k-1 PCIe DMA), falling back cleanly to direct buf_upload for small buffers or OOM.
+ * Sets *did_async_unstaged = 1 iff an un-synced direct upload was queued.
+ */
+static int32_t gpu_upload_staged(
+    DfmGpuStream *s,
+    uint64_t buf_addr,
+    const void *src,
+    int64_t nbytes,
+    int do_sync,
+    int *did_async_unstaged
+) {
+    if (did_async_unstaged) *did_async_unstaged = 0;
+    if (nbytes <= 0) return 0;
+    DfmGpuDevice *d = s->dev;
+    int64_t thresh = atomic_load_explicit(&d->pinned_staging_threshold, memory_order_relaxed);
+    int64_t chunk = atomic_load_explicit(&d->pinned_staging_chunk_bytes, memory_order_relaxed);
+
+    if (d->unified_mem || thresh <= 0 || nbytes < thresh || !ensure_pinned_staging_stream(s, chunk)) {
+        int32_t rc = d->buf_upload(s->ctx_addr, buf_addr, (uint64_t)(uintptr_t)src, nbytes, do_sync);
+        if (rc == 0) {
+            if (do_sync) {
+                uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
+                atomic_store_explicit(&s->completed_seq, sub, memory_order_release);
+            } else if (did_async_unstaged) {
+                *did_async_unstaged = 1;
+            }
+        }
+        return rc;
+    }
+
+    const uint8_t *src_b = (const uint8_t *)src;
+    int64_t offset = 0;
+    int slot = 0;
+    int inflight = 0;
+    while (offset < nbytes) {
+        int64_t len = nbytes - offset;
+        if (len > chunk) len = chunk;
+        /* Overlaps host DRAM copy of current slot with in-flight PCIe DMA of previous slot. */
+        memcpy(s->stage_ptrs[slot], src_b + offset, (size_t)len);
+        if (inflight) {
+            int32_t sync_rc = gpu_sync_stream(s);
+            if (sync_rc != 0) return sync_rc;
+            inflight = 0;
+        }
+        int is_last = (offset + len >= nbytes);
+        int chunk_sync = is_last ? 1 : 0;
+        int32_t rc = d->buf_upload_offset(
+            s->ctx_addr,
+            buf_addr,
+            offset,
+            (uint64_t)(uintptr_t)s->stage_ptrs[slot],
+            len,
+            chunk_sync
+        );
+        if (rc != 0) {
+            gpu_sync_stream(s);
+            return rc;
+        }
+        if (chunk_sync) {
+            uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
+            atomic_store_explicit(&s->completed_seq, sub, memory_order_release);
+            inflight = 0;
+        } else {
+            inflight = 1;
+        }
+        offset += len;
+        slot ^= 1;
+    }
+    return 0;
+}
+
+/*
+ * Worker-only discrete D2H transfer: uses double-buffered 2 x C pinned host staging when
+ * nbytes >= pinned_staging_threshold on discrete GPUs (overlapping chunk k host memcpy with
+ * chunk k+1 PCIe DMA), falling back cleanly to direct buf_to_host for small buffers or OOM.
+ */
+static int32_t gpu_download_staged(
+    DfmGpuStream *s,
+    uint64_t buf_addr,
+    void *dst,
+    int64_t nbytes
+) {
+    if (nbytes <= 0) return 0;
+    DfmGpuDevice *d = s->dev;
+    int64_t thresh = atomic_load_explicit(&d->pinned_staging_threshold, memory_order_relaxed);
+    int64_t chunk = atomic_load_explicit(&d->pinned_staging_chunk_bytes, memory_order_relaxed);
+
+    if (d->unified_mem || thresh <= 0 || nbytes < thresh || !ensure_pinned_staging_stream(s, chunk)) {
+        int32_t rc = d->buf_to_host(s->ctx_addr, buf_addr, (uint64_t)(uintptr_t)dst, nbytes);
+        if (rc == 0) {
+            uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
+            atomic_store_explicit(&s->completed_seq, sub, memory_order_release);
+        }
+        return rc;
+    }
+
+    uint8_t *dst_b = (uint8_t *)dst;
+    int64_t first_len = (nbytes > chunk) ? chunk : nbytes;
+    int32_t rc = d->buf_to_host_offset(
+        s->ctx_addr,
+        buf_addr,
+        0,
+        (uint64_t)(uintptr_t)s->stage_ptrs[0],
+        first_len,
+        1
+    );
+    if (rc != 0) {
+        gpu_sync_stream(s);
+        return rc;
+    }
+    {
+        uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
+        atomic_store_explicit(&s->completed_seq, sub, memory_order_release);
+    }
+
+    int64_t cur_off = 0;
+    int64_t cur_len = first_len;
+    int cur_slot = 0;
+    while (cur_off + cur_len < nbytes) {
+        int64_t next_off = cur_off + cur_len;
+        int64_t next_len = nbytes - next_off;
+        if (next_len > chunk) next_len = chunk;
+        int next_slot = cur_slot ^ 1;
+        rc = d->buf_to_host_offset(
+            s->ctx_addr,
+            buf_addr,
+            next_off,
+            (uint64_t)(uintptr_t)s->stage_ptrs[next_slot],
+            next_len,
+            0
+        );
+        if (rc != 0) {
+            gpu_sync_stream(s);
+            return rc;
+        }
+        /* Overlaps host DRAM copy of cur_slot with PCIe DMA of next_slot. */
+        memcpy(dst_b + cur_off, s->stage_ptrs[cur_slot], (size_t)cur_len);
+        rc = gpu_sync_stream(s);
+        if (rc != 0) return rc;
+        cur_off = next_off;
+        cur_len = next_len;
+        cur_slot = next_slot;
+    }
+    memcpy(dst_b + cur_off, s->stage_ptrs[cur_slot], (size_t)cur_len);
+    return 0;
+}
+
+static inline int64_t backing_tracked_bytes(const DfmGpuBacking *bk) {
+    return (bk != NULL && bk->origin == DFM_BACKING_OWNED) ? bk->alloc_bytes : 0;
+}
+
+static inline int backing_can_donate(
+    const DfmGpuBacking *bk,
+    int64_t buf_nbytes,
+    int64_t out_size,
+    int64_t out_alloc
+) {
+    if (!bk || buf_nbytes != out_size) return 0;
+    if (bk->origin == DFM_BACKING_OWNED) {
+        return bk->alloc_bytes >= out_alloc;
+    }
+    if (bk->origin == DFM_BACKING_BORROWED) {
+        return bk->writable != 0 && bk->alloc_bytes >= out_size;
+    }
+    /* DFM_BACKING_DLPACK is never donatable into DFM ownership/pool. */
+    return 0;
+}
+
+static inline void dfm_dlpack_call_deleter(void *managed, int versioned) {
+    if (!managed) return;
+    if (versioned) {
+        DLManagedTensorVersioned *v = (DLManagedTensorVersioned *)managed;
+        if (v->deleter != NULL) {
+            v->deleter(v);
+        }
+    } else {
+        DLManagedTensor *m = (DLManagedTensor *)managed;
+        if (m->deleter != NULL) {
+            m->deleter(m);
+        }
+    }
+}
+
 /*
  * Worker-only (or post-join teardown): destroys dead slabs and returns/destroys buffers
  * deferred by non-worker threads so d->buf_destroy() never executes off-worker.
@@ -2348,142 +2866,175 @@ static void drain_retired_stream(DfmGpuStream *s, int force_sync) {
     DfmGpuDevice *d = s->dev;
     drain_deferred_destroys(d);
 
-    pthread_mutex_lock(&d->retire_lock);
-    DfmGpuBacking *incoming = d->retired;
-    d->retired = NULL;
-    DfmRetiredKernel *incoming_k = d->retired_kernels;
-    d->retired_kernels = NULL;
-    pthread_mutex_unlock(&d->retire_lock);
-
-    DfmGpuBacking *work = s->pending_retire;
-    s->pending_retire = NULL;
-    s->pending_retire_bytes = 0;
-
-    if (incoming != NULL) {
-        int64_t popped_bytes = 0;
-        DfmGpuBacking *tail = incoming;
-        popped_bytes += tail->alloc_bytes;
-        while (tail->next != NULL) {
-            tail = tail->next;
-            popped_bytes += tail->alloc_bytes;
-        }
-        /* Transfer popped_bytes from retired_bytes to pending_retire_bytes without undercounting. */
-        atomic_fetch_add_explicit(&d->pending_retire_bytes, popped_bytes, memory_order_relaxed);
-        atomic_fetch_sub_explicit(&d->retired_bytes, popped_bytes, memory_order_relaxed);
-        tail->next = work;
-        work = incoming;
-    }
-
-    DfmRetiredKernel *work_k = s->pending_retire_kernels;
-    s->pending_retire_kernels = NULL;
-    s->pending_retire_kernels_count = 0;
-
-    if (incoming_k != NULL) {
-        uint64_t popped_k = 1;
-        DfmRetiredKernel *ktail = incoming_k;
-        while (ktail->next != NULL) {
-            ktail = ktail->next;
-            popped_k++;
-        }
-        atomic_fetch_add_explicit(&d->pending_retire_kernels_count, popped_k, memory_order_relaxed);
-        atomic_fetch_sub_explicit(&d->retired_kernels_count, popped_k, memory_order_relaxed);
-        ktail->next = work_k;
-        work_k = incoming_k;
-    }
-
-    if (force_sync && (work != NULL || work_k != NULL) &&
-        atomic_load_explicit(&s->submitted_seq, memory_order_relaxed) !=
-        atomic_load_explicit(&s->completed_seq, memory_order_relaxed)) {
-        gpu_sync_stream(s);
-    }
-
-    DfmGpuBacking *still_local = NULL;
-    int64_t still_local_bytes = 0;
-    DfmGpuBacking *requeue_head = NULL;
-    DfmGpuBacking *requeue_tail = NULL;
-    int64_t requeue_bytes = 0;
-
-    while (work != NULL) {
-        DfmGpuBacking *b = work;
-        work = work->next;
-        b->next = NULL;
-
-        if (all_streams_completed_backing(d, b)) {
-            int64_t ab = b->alloc_bytes;
-            pool_push_idle(d, b->buf_addr, b->host_mem, b->slab, ab);
-            atomic_fetch_sub_explicit(&d->pending_retire_bytes, ab, memory_order_relaxed);
-            free(b);
-        } else if (all_other_streams_completed(d, s->stream_id, b)) {
-            /* Only stream s still references this backing; keep on s->pending_retire. */
-            b->next = still_local;
-            still_local = b;
-            still_local_bytes += b->alloc_bytes;
-        } else {
-            /* Still in-flight on at least one other stream: push back to shared d->retired. */
-            if (requeue_tail != NULL) {
-                requeue_tail->next = b;
-                requeue_tail = b;
-            } else {
-                requeue_head = b;
-                requeue_tail = b;
-            }
-            requeue_bytes += b->alloc_bytes;
-        }
-    }
-    s->pending_retire = still_local;
-    s->pending_retire_bytes = still_local_bytes;
-
-    DfmRetiredKernel *still_local_k = NULL;
-    uint64_t still_local_k_count = 0;
-    DfmRetiredKernel *requeue_k_head = NULL;
-    DfmRetiredKernel *requeue_k_tail = NULL;
-    uint64_t requeue_k_count = 0;
-
-    while (work_k != NULL) {
-        DfmRetiredKernel *rk = work_k;
-        work_k = work_k->next;
-        rk->next = NULL;
-
-        if (all_streams_completed_seq_arr(d, rk->used_seq)) {
-            if (rk->state_addr != 0 && rk->destroy_fn != NULL) {
-                rk->destroy_fn(rk->state_addr);
-                atomic_fetch_add_explicit(&d->destroyed_kernels_count, 1, memory_order_relaxed);
-            }
-            atomic_fetch_sub_explicit(&d->pending_retire_kernels_count, 1, memory_order_relaxed);
-            free(rk);
-        } else if (all_other_streams_completed_seq_arr(d, s->stream_id, rk->used_seq)) {
-            rk->next = still_local_k;
-            still_local_k = rk;
-            still_local_k_count++;
-        } else {
-            if (requeue_k_tail != NULL) {
-                requeue_k_tail->next = rk;
-                requeue_k_tail = rk;
-            } else {
-                requeue_k_head = rk;
-                requeue_k_tail = rk;
-            }
-            requeue_k_count++;
-        }
-    }
-    s->pending_retire_kernels = still_local_k;
-    s->pending_retire_kernels_count = still_local_k_count;
-
-    if (requeue_head != NULL || requeue_k_head != NULL) {
+    for (int pass = 0; pass < 8; pass++) {
         pthread_mutex_lock(&d->retire_lock);
-        if (requeue_head != NULL) {
-            requeue_tail->next = d->retired;
-            d->retired = requeue_head;
-            atomic_fetch_add_explicit(&d->retired_bytes, requeue_bytes, memory_order_relaxed);
-            atomic_fetch_sub_explicit(&d->pending_retire_bytes, requeue_bytes, memory_order_relaxed);
-        }
-        if (requeue_k_head != NULL) {
-            requeue_k_tail->next = d->retired_kernels;
-            d->retired_kernels = requeue_k_head;
-            atomic_fetch_add_explicit(&d->retired_kernels_count, requeue_k_count, memory_order_relaxed);
-            atomic_fetch_sub_explicit(&d->pending_retire_kernels_count, requeue_k_count, memory_order_relaxed);
-        }
+        DfmGpuBacking *incoming = d->retired;
+        d->retired = NULL;
+        DfmRetiredKernel *incoming_k = d->retired_kernels;
+        d->retired_kernels = NULL;
         pthread_mutex_unlock(&d->retire_lock);
+
+        DfmGpuBacking *work = s->pending_retire;
+        s->pending_retire = NULL;
+        s->pending_retire_bytes = 0;
+
+        if (incoming != NULL) {
+            int64_t popped_bytes = 0;
+            DfmGpuBacking *tail = incoming;
+            popped_bytes += backing_tracked_bytes(tail);
+            while (tail->next != NULL) {
+                tail = tail->next;
+                popped_bytes += backing_tracked_bytes(tail);
+            }
+            /* Transfer popped_bytes from retired_bytes to pending_retire_bytes without undercounting. */
+            if (popped_bytes > 0) {
+                atomic_fetch_add_explicit(&d->pending_retire_bytes, popped_bytes, memory_order_relaxed);
+                atomic_fetch_sub_explicit(&d->retired_bytes, popped_bytes, memory_order_relaxed);
+            }
+            tail->next = work;
+            work = incoming;
+        }
+
+        DfmRetiredKernel *work_k = s->pending_retire_kernels;
+        s->pending_retire_kernels = NULL;
+        s->pending_retire_kernels_count = 0;
+
+        if (incoming_k != NULL) {
+            uint64_t popped_k = 1;
+            DfmRetiredKernel *ktail = incoming_k;
+            while (ktail->next != NULL) {
+                ktail = ktail->next;
+                popped_k++;
+            }
+            atomic_fetch_add_explicit(&d->pending_retire_kernels_count, popped_k, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&d->retired_kernels_count, popped_k, memory_order_relaxed);
+            ktail->next = work_k;
+            work_k = incoming_k;
+        }
+
+        if (force_sync && pass == 0 && (work != NULL || work_k != NULL) &&
+            atomic_load_explicit(&s->submitted_seq, memory_order_relaxed) !=
+            atomic_load_explicit(&s->completed_seq, memory_order_relaxed)) {
+            gpu_sync_stream(s);
+        }
+
+        DfmGpuBacking *still_local = NULL;
+        int64_t still_local_bytes = 0;
+        DfmGpuBacking *requeue_head = NULL;
+        DfmGpuBacking *requeue_tail = NULL;
+        int64_t requeue_bytes = 0;
+        int ran_dlpack_deleter = 0;
+
+        while (work != NULL) {
+            DfmGpuBacking *b = work;
+            work = work->next;
+            b->next = NULL;
+
+            if (all_streams_completed_backing(d, b)) {
+                if (b->origin == DFM_BACKING_OWNED) {
+                    int64_t ab = b->alloc_bytes;
+                    pool_push_idle(d, b->buf_addr, b->host_mem, b->slab, ab);
+                    atomic_fetch_sub_explicit(&d->pending_retire_bytes, ab, memory_order_relaxed);
+                    free(b);
+                } else if (b->origin == DFM_BACKING_BORROWED) {
+                    /* Destroy non-owning DeviceBuffer wrapper ONLY; never pool or free caller memory. */
+                    if (b->buf_addr != 0) {
+                        d->buf_destroy(b->buf_addr);
+                    }
+                    free(b);
+                } else { /* DFM_BACKING_DLPACK */
+                    /* Destroy non-owning DeviceBuffer wrapper first, then call deleter OUTSIDE all mutexes. */
+                    if (b->buf_addr != 0) {
+                        d->buf_destroy(b->buf_addr);
+                    }
+                    void *dlm = b->dlpack_managed;
+                    int ver = b->dlpack_versioned;
+                    free(b);
+                    dfm_dlpack_call_deleter(dlm, ver);
+                    ran_dlpack_deleter = 1;
+                }
+            } else if (all_other_streams_completed(d, s->stream_id, b)) {
+                /* Only stream s still references this backing; keep on s->pending_retire. */
+                b->next = still_local;
+                still_local = b;
+                still_local_bytes += backing_tracked_bytes(b);
+            } else {
+                /* Still in-flight on at least one other stream: push back to shared d->retired. */
+                if (requeue_tail != NULL) {
+                    requeue_tail->next = b;
+                    requeue_tail = b;
+                } else {
+                    requeue_head = b;
+                    requeue_tail = b;
+                }
+                requeue_bytes += backing_tracked_bytes(b);
+            }
+        }
+        s->pending_retire = still_local;
+        s->pending_retire_bytes = still_local_bytes;
+
+        DfmRetiredKernel *still_local_k = NULL;
+        uint64_t still_local_k_count = 0;
+        DfmRetiredKernel *requeue_k_head = NULL;
+        DfmRetiredKernel *requeue_k_tail = NULL;
+        uint64_t requeue_k_count = 0;
+
+        while (work_k != NULL) {
+            DfmRetiredKernel *rk = work_k;
+            work_k = work_k->next;
+            rk->next = NULL;
+
+            if (all_streams_completed_seq_arr(d, rk->used_seq)) {
+                if (rk->state_addr != 0 && rk->destroy_fn != NULL) {
+                    rk->destroy_fn(rk->state_addr);
+                    atomic_fetch_add_explicit(&d->destroyed_kernels_count, 1, memory_order_relaxed);
+                }
+                atomic_fetch_sub_explicit(&d->pending_retire_kernels_count, 1, memory_order_relaxed);
+                free(rk);
+            } else if (all_other_streams_completed_seq_arr(d, s->stream_id, rk->used_seq)) {
+                rk->next = still_local_k;
+                still_local_k = rk;
+                still_local_k_count++;
+            } else {
+                if (requeue_k_tail != NULL) {
+                    requeue_k_tail->next = rk;
+                    requeue_k_tail = rk;
+                } else {
+                    requeue_k_head = rk;
+                    requeue_k_tail = rk;
+                }
+                requeue_k_count++;
+            }
+        }
+        s->pending_retire_kernels = still_local_k;
+        s->pending_retire_kernels_count = still_local_k_count;
+
+        int has_cascaded = 0;
+        if (requeue_head != NULL || requeue_k_head != NULL || ran_dlpack_deleter) {
+            pthread_mutex_lock(&d->retire_lock);
+            if (ran_dlpack_deleter && d->retired != NULL) {
+                has_cascaded = 1;
+            }
+            if (requeue_head != NULL) {
+                requeue_tail->next = d->retired;
+                d->retired = requeue_head;
+                if (requeue_bytes > 0) {
+                    atomic_fetch_add_explicit(&d->retired_bytes, requeue_bytes, memory_order_relaxed);
+                    atomic_fetch_sub_explicit(&d->pending_retire_bytes, requeue_bytes, memory_order_relaxed);
+                }
+            }
+            if (requeue_k_head != NULL) {
+                requeue_k_tail->next = d->retired_kernels;
+                d->retired_kernels = requeue_k_head;
+                atomic_fetch_add_explicit(&d->retired_kernels_count, requeue_k_count, memory_order_relaxed);
+                atomic_fetch_sub_explicit(&d->pending_retire_kernels_count, requeue_k_count, memory_order_relaxed);
+            }
+            pthread_mutex_unlock(&d->retire_lock);
+        }
+
+        if (!has_cascaded) {
+            break;
+        }
     }
 }
 
@@ -2494,8 +3045,10 @@ static void backing_unref_locked(DfmGpuDevice *d, DfmGpuBacking *backing) {
     if (prev == 1) {
         backing->next = d->retired;
         d->retired = backing;
-        atomic_fetch_sub_explicit(&d->live_bytes, backing->alloc_bytes, memory_order_relaxed);
-        atomic_fetch_add_explicit(&d->retired_bytes, backing->alloc_bytes, memory_order_relaxed);
+        if (backing->origin == DFM_BACKING_OWNED) {
+            atomic_fetch_sub_explicit(&d->live_bytes, backing->alloc_bytes, memory_order_relaxed);
+            atomic_fetch_add_explicit(&d->retired_bytes, backing->alloc_bytes, memory_order_relaxed);
+        }
     }
 }
 
@@ -2525,6 +3078,7 @@ static void reclaim_stream(DfmGpuStream *s, int allow_free_scratch) {
     flush_pool(s->dev);
     if (allow_free_scratch) {
         free_scratch_stream(s);
+        free_pinned_staging_stream(s);
     }
 }
 
@@ -2832,12 +3386,16 @@ static uint64_t acquire_buf_or_shrink_scratch(
     );
 }
 
-static DfmGpuBacking *make_backing(
+static DfmGpuBacking *make_backing_ex(
     DfmGpuDevice *d,
     uint64_t buf_addr,
     void *host_mem,
     DfmMetalSlab *slab,
     int64_t alloc_bytes,
+    DfmBackingOrigin origin,
+    int writable,
+    void *dlpack_managed,
+    int dlpack_versioned,
     int32_t writer_stream,
     uint64_t seq
 ) {
@@ -2848,6 +3406,10 @@ static DfmGpuBacking *make_backing(
     bk->host_mem = host_mem;
     bk->slab = slab;
     bk->alloc_bytes = alloc_bytes;
+    bk->origin = origin;
+    bk->writable = writable;
+    bk->dlpack_managed = dlpack_managed;
+    bk->dlpack_versioned = dlpack_versioned;
     atomic_init(&bk->refcount, 1);
     atomic_init(&bk->writer_stream, writer_stream);
     atomic_init(&bk->writer_seq, seq);
@@ -2856,6 +3418,21 @@ static DfmGpuBacking *make_backing(
     }
     bk->next = NULL;
     return bk;
+}
+
+static DfmGpuBacking *make_backing(
+    DfmGpuDevice *d,
+    uint64_t buf_addr,
+    void *host_mem,
+    DfmMetalSlab *slab,
+    int64_t alloc_bytes,
+    int32_t writer_stream,
+    uint64_t seq
+) {
+    return make_backing_ex(
+        d, buf_addr, host_mem, slab, alloc_bytes,
+        DFM_BACKING_OWNED, 1, NULL, 0, writer_stream, seq
+    );
 }
 
 static void commit_backing_telemetry(DfmGpuDevice *d, int64_t alloc_bytes) {
@@ -3056,6 +3633,20 @@ static ERL_NIF_TERM dfm_gpu_submit_job(ErlNifEnv *caller_env, DfmGpuStream *s, D
                 pthread_mutex_lock(&job->dev->retire_lock);
                 backing_unref_locked(job->dev, job->u.to_bin.backing);
                 pthread_mutex_unlock(&job->dev->retire_lock);
+            } else if (job->kind == DFM_JOB_TO_POINTER && job->u.to_ptr.backing != NULL) {
+                pthread_mutex_lock(&job->dev->retire_lock);
+                backing_unref_locked(job->dev, job->u.to_ptr.backing);
+                pthread_mutex_unlock(&job->dev->retire_lock);
+            } else if (job->kind == DFM_JOB_TO_DLPACK && job->u.to_dlpack.backing != NULL) {
+                pthread_mutex_lock(&job->dev->retire_lock);
+                backing_unref_locked(job->dev, job->u.to_dlpack.backing);
+                pthread_mutex_unlock(&job->dev->retire_lock);
+            } else if (job->kind == DFM_JOB_FROM_DLPACK) {
+                if (job->u.from_dlpack.cap != NULL) {
+                    atomic_store_explicit(&job->u.from_dlpack.cap->state, 0u, memory_order_release);
+                    enif_release_resource(job->u.from_dlpack.cap);
+                    job->u.from_dlpack.cap = NULL;
+                }
             } else if (job->kind == DFM_JOB_INVOKE) {
                 if (job->u.invoke.pinned_any) {
                     pthread_mutex_lock(&job->dev->retire_lock);
@@ -3198,6 +3789,31 @@ static void dfm_gpu_kernel_dtor(ErlNifEnv *env, void *obj) {
     }
 }
 
+/* Runs outside all mutexes: invokes DLPack deleter iff capsule was never consumed. */
+static void dfm_dlpack_capsule_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    DfmDlpackCapsule *cap = (DfmDlpackCapsule *)obj;
+    uint32_t prev = atomic_exchange_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_acq_rel);
+    if (prev == 0u || prev == DFM_CAP_CLAIMING) {
+        void *ptr = cap->ptr;
+        int ver = cap->versioned;
+        cap->ptr = NULL;
+        dfm_dlpack_call_deleter(ptr, ver);
+    } else {
+        cap->ptr = NULL;
+    }
+}
+
+/* Runs outside all mutexes when a zero-copy kDLCPU resource binary is GC'd. */
+static void dfm_dlpack_cpu_buf_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    DfmDlpackCpuBuf *cb = (DfmDlpackCpuBuf *)obj;
+    void *dlm = cb->dlm;
+    int ver = cb->versioned;
+    cb->dlm = NULL;
+    dfm_dlpack_call_deleter(dlm, ver);
+}
+
 /* ---------------- NIF Lifecycle (on_load / on_upgrade) ---------------- */
 
 static void init_atoms(ErlNifEnv *env) {
@@ -3236,6 +3852,15 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.foreign_runtime = enif_make_atom(env, "foreign_runtime");
     g_atoms.runtime_not_locked = enif_make_atom(env, "runtime_not_locked");
     g_atoms.kernel_error = enif_make_atom(env, "kernel_error");
+    g_atoms.unaligned_pointer = enif_make_atom(env, "unaligned_pointer");
+    g_atoms.metal_discrete_pointer_unsupported = enif_make_atom(env, "metal_discrete_pointer_unsupported");
+    g_atoms.metal_discrete_dlpack_unsupported = enif_make_atom(env, "metal_discrete_dlpack_unsupported");
+    g_atoms.already_consumed = enif_make_atom(env, "already_consumed");
+    g_atoms.non_contiguous = enif_make_atom(env, "non_contiguous");
+    g_atoms.unsupported_device = enif_make_atom(env, "unsupported_device");
+    g_atoms.unsupported_dtype = enif_make_atom(env, "unsupported_dtype");
+    g_atoms.invalid_dlpack = enif_make_atom(env, "invalid_dlpack");
+    g_atoms.host_to_discrete_copy_required = enif_make_atom(env, "host_to_discrete_copy_required");
 
     g_atoms.k_device_id = enif_make_atom(env, "device_id");
     g_atoms.k_device_name = enif_make_atom(env, "device_name");
@@ -3255,6 +3880,17 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_retired_kernels = enif_make_atom(env, "retired_kernels");
     g_atoms.k_pending_retire_kernels = enif_make_atom(env, "pending_retire_kernels");
     g_atoms.k_destroyed_kernels = enif_make_atom(env, "destroyed_kernels");
+    g_atoms.k_pinned_staging_threshold = enif_make_atom(env, "pinned_staging_threshold");
+    g_atoms.k_pinned_staging_chunk_bytes = enif_make_atom(env, "pinned_staging_chunk_bytes");
+    g_atoms.k_device_type = enif_make_atom(env, "device_type");
+    g_atoms.k_ndim = enif_make_atom(env, "ndim");
+    g_atoms.k_shape = enif_make_atom(env, "shape");
+    g_atoms.k_dtype_code = enif_make_atom(env, "dtype_code");
+    g_atoms.k_dtype_bits = enif_make_atom(env, "dtype_bits");
+    g_atoms.k_dtype_lanes = enif_make_atom(env, "dtype_lanes");
+    g_atoms.k_byte_offset = enif_make_atom(env, "byte_offset");
+    g_atoms.k_contiguous = enif_make_atom(env, "contiguous");
+    g_atoms.k_version = enif_make_atom(env, "version");
 }
 
 static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
@@ -3267,8 +3903,11 @@ static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
     ErlNifResourceType *t_gpu_stream = enif_open_resource_type(env, NULL, "dfm_gpu_stream", dfm_gpu_stream_handle_dtor, flags, NULL);
     ErlNifResourceType *t_gpu_buf = enif_open_resource_type(env, NULL, "dfm_gpu_buf", dfm_gpu_buf_dtor, flags, NULL);
     ErlNifResourceType *t_gpu_kernel = enif_open_resource_type(env, NULL, "dfm_gpu_kernel", dfm_gpu_kernel_dtor, flags, NULL);
+    ErlNifResourceType *t_dlpack_cap = enif_open_resource_type(env, NULL, "dfm_dlpack_capsule", dfm_dlpack_capsule_dtor, flags, NULL);
+    ErlNifResourceType *t_dlpack_cpu = enif_open_resource_type(env, NULL, "dfm_dlpack_cpu_buf", dfm_dlpack_cpu_buf_dtor, flags, NULL);
 
-    if (!t_kernel || !t_rt || !t_cpu_ctx || !t_gpu_ctx || !t_gpu_stream || !t_gpu_buf || !t_gpu_kernel) {
+    if (!t_kernel || !t_rt || !t_cpu_ctx || !t_gpu_ctx || !t_gpu_stream ||
+        !t_gpu_buf || !t_gpu_kernel || !t_dlpack_cap || !t_dlpack_cpu) {
         return -1;
     }
 
@@ -3279,6 +3918,8 @@ static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
     if (DFM_GPU_STREAM_TYPE != t_gpu_stream) DFM_GPU_STREAM_TYPE = t_gpu_stream;
     if (DFM_GPU_BUF_TYPE != t_gpu_buf) DFM_GPU_BUF_TYPE = t_gpu_buf;
     if (DFM_GPU_KERNEL_TYPE != t_gpu_kernel) DFM_GPU_KERNEL_TYPE = t_gpu_kernel;
+    if (DFM_DLPACK_CAPSULE_TYPE != t_dlpack_cap) DFM_DLPACK_CAPSULE_TYPE = t_dlpack_cap;
+    if (DFM_DLPACK_CPU_BUF_TYPE != t_dlpack_cpu) DFM_DLPACK_CPU_BUF_TYPE = t_dlpack_cpu;
 
     int pinned = 0;
     Dl_info self_info;
@@ -3813,6 +4454,12 @@ static ERL_NIF_TERM nif_runtime_open(ErlNifEnv *env, int argc, const ERL_NIF_TER
     tmp.gpu_buf_upload = (dfm_gpu_buf_upload_fn)dlsym(h, "dfm_gpu_buf_upload");
     tmp.gpu_buf_to_host = (dfm_gpu_buf_to_host_fn)dlsym(h, "dfm_gpu_buf_to_host");
     tmp.gpu_buf_destroy = (dfm_gpu_buf_destroy_fn)dlsym(h, "dfm_gpu_buf_destroy");
+    tmp.gpu_buf_device_ptr = (dfm_gpu_buf_device_ptr_fn)dlsym(h, "dfm_gpu_buf_device_ptr");
+    tmp.gpu_buf_wrap_device = (dfm_gpu_buf_wrap_device_fn)dlsym(h, "dfm_gpu_buf_wrap_device");
+    tmp.gpu_host_buf_alloc = (dfm_gpu_host_buf_alloc_fn)dlsym(h, "dfm_gpu_host_buf_alloc");
+    tmp.gpu_host_buf_destroy = (dfm_gpu_host_buf_destroy_fn)dlsym(h, "dfm_gpu_host_buf_destroy");
+    tmp.gpu_buf_upload_offset = (dfm_gpu_buf_upload_offset_fn)dlsym(h, "dfm_gpu_buf_upload_offset");
+    tmp.gpu_buf_to_host_offset = (dfm_gpu_buf_to_host_offset_fn)dlsym(h, "dfm_gpu_buf_to_host_offset");
 
     if (!tmp.cpu_ctx_create || !tmp.cpu_ctx_destroy || !tmp.gpu_device_count ||
         !tmp.gpu_ctx_create || !tmp.gpu_ctx_info || !tmp.gpu_ctx_destroy ||
@@ -4247,6 +4894,12 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     d->buf_upload = rt->gpu_buf_upload;
     d->buf_to_host = rt->gpu_buf_to_host;
     d->buf_destroy = rt->gpu_buf_destroy;
+    d->buf_device_ptr = rt->gpu_buf_device_ptr;
+    d->buf_wrap_device = rt->gpu_buf_wrap_device;
+    d->host_buf_alloc = rt->gpu_host_buf_alloc;
+    d->host_buf_destroy = rt->gpu_host_buf_destroy;
+    d->buf_upload_offset = rt->gpu_buf_upload_offset;
+    d->buf_to_host_offset = rt->gpu_buf_to_host_offset;
 
     int32_t reported_id = (int32_t)device_id;
     if (rt->gpu_ctx_info(ctx_addr, d->device_name, (int64_t)sizeof(d->device_name),
@@ -4326,6 +4979,8 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     atomic_init(&d->pool_needs_trim, 0);
     atomic_init(&d->memory_limit, 0);
     atomic_init(&d->cache_limit, 0);
+    atomic_init(&d->pinned_staging_threshold, DFM_PINNED_STAGING_DEFAULT_THRESHOLD);
+    atomic_init(&d->pinned_staging_chunk_bytes, DFM_PINNED_STAGING_DEFAULT_CHUNK);
     atomic_init(&d->live_bytes, 0);
     atomic_init(&d->inflight_upload_bytes, 0);
     atomic_init(&d->retired_bytes, 0);
@@ -5104,6 +5759,413 @@ out:
     return result;
 }
 
+/* ---------------- DLPack v0.8 / v1.0 Helpers ---------------- */
+
+static int dlpack_dtype_elem_bytes(DLDataType dt, int64_t *out_bytes) {
+    if (dt.lanes != 1) return 0;
+    switch (dt.code) {
+        case kDLInt:
+        case kDLUInt:
+            if (dt.bits == 8)  { *out_bytes = 1; return 1; }
+            if (dt.bits == 16) { *out_bytes = 2; return 1; }
+            if (dt.bits == 32) { *out_bytes = 4; return 1; }
+            if (dt.bits == 64) { *out_bytes = 8; return 1; }
+            return 0;
+        case kDLFloat:
+            if (dt.bits == 16) { *out_bytes = 2; return 1; }
+            if (dt.bits == 32) { *out_bytes = 4; return 1; }
+            if (dt.bits == 64) { *out_bytes = 8; return 1; }
+            return 0;
+        case kDLBfloat:
+            if (dt.bits == 16) { *out_bytes = 2; return 1; }
+            return 0;
+        case kDLComplex:
+            if (dt.bits == 64)  { *out_bytes = 8;  return 1; }
+            if (dt.bits == 128) { *out_bytes = 16; return 1; }
+            return 0;
+        case kDLFloat8_e4m3fn:
+        case kDLFloat8_e5m2:
+            if (dt.bits == 8) { *out_bytes = 1; return 1; }
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+static void dfm_dl_export_cleanup(DfmDlExportCtx *ctx) {
+    if (ctx->kind == DFM_DL_EXPORT_CPU) {
+        ErlNifEnv *pin = ctx->pin_env;
+        ctx->pin_env = NULL;
+        if (pin != NULL) {
+            enif_free_env(pin);
+        }
+    } else if (ctx->kind == DFM_DL_EXPORT_GPU) {
+        DfmGpuDevice *d = ctx->gpu_dev;
+        DfmGpuBacking *bk = ctx->gpu_bk;
+        ctx->gpu_dev = NULL;
+        ctx->gpu_bk = NULL;
+        if (d != NULL && bk != NULL) {
+            pthread_mutex_lock(&d->retire_lock);
+            backing_unref_locked(d, bk);
+            pthread_mutex_unlock(&d->retire_lock);
+        }
+        if (d != NULL) {
+            enif_release_resource(d);
+        }
+    }
+}
+
+static void dfm_dl_deleter_v0(DLManagedTensor *self) {
+    if (!self) return;
+    DfmDlExportV0 *ex = (DfmDlExportV0 *)self;
+    dfm_dl_export_cleanup(&ex->ctx);
+    free(ex);
+}
+
+static void dfm_dl_deleter_v1(DLManagedTensorVersioned *self) {
+    if (!self) return;
+    DfmDlExportV1 *ex = (DfmDlExportV1 *)self;
+    dfm_dl_export_cleanup(&ex->ctx);
+    free(ex);
+}
+
+static void dfm_dl_fill_tensor(
+    DLTensor *t,
+    int64_t *dims_storage,
+    void *data,
+    int32_t device_type,
+    int32_t device_id,
+    int32_t ndim,
+    const int64_t *shape,
+    uint8_t type_code,
+    uint8_t bits,
+    int64_t total_bytes
+) {
+    t->data = (total_bytes > 0) ? data : NULL;
+    t->device.device_type = device_type;
+    t->device.device_id = device_id;
+    t->ndim = ndim;
+    t->dtype.code = type_code;
+    t->dtype.bits = bits;
+    t->dtype.lanes = 1;
+    t->byte_offset = 0;
+
+    if (ndim > 0) {
+        int64_t *s_dst = dims_storage;
+        memcpy(s_dst, shape, (size_t)ndim * sizeof(int64_t));
+        t->shape = s_dst;
+        if (total_bytes > 0) {
+            int64_t *st_dst = dims_storage + ndim;
+            int64_t stride = 1;
+            for (int32_t i = ndim - 1; i >= 0; i--) {
+                st_dst[i] = stride;
+                stride *= shape[i];
+            }
+            t->strides = st_dst;
+        } else {
+            t->strides = NULL;
+        }
+    } else {
+        t->shape = NULL;
+        t->strides = NULL;
+    }
+}
+
+static void *dfm_dl_alloc_export(
+    int versioned,
+    DfmDlExportKind kind,
+    ErlNifEnv *pin_env,
+    DfmGpuDevice *gpu_dev,
+    DfmGpuBacking *gpu_bk,
+    void *data,
+    int32_t device_type,
+    int32_t device_id,
+    int32_t ndim,
+    const int64_t *shape,
+    uint8_t type_code,
+    uint8_t bits,
+    int64_t total_bytes,
+    uint64_t v1_flags
+) {
+    size_t dims_cnt = (ndim > 0) ? ((size_t)ndim * 2u) : 0u;
+    if (versioned) {
+        size_t sz = sizeof(DfmDlExportV1) + dims_cnt * sizeof(int64_t);
+        DfmDlExportV1 *ex = (DfmDlExportV1 *)calloc(1, sz);
+        if (!ex) return NULL;
+        ex->ctx.kind = kind;
+        ex->ctx.pin_env = pin_env;
+        ex->ctx.gpu_dev = gpu_dev;
+        ex->ctx.gpu_bk = gpu_bk;
+        ex->managed.version.major = 1u;
+        ex->managed.version.minor = 0u;
+        ex->managed.manager_ctx = &ex->ctx;
+        ex->managed.deleter = dfm_dl_deleter_v1;
+        ex->managed.flags = v1_flags;
+        dfm_dl_fill_tensor(
+            &ex->managed.dl_tensor, ex->dims_storage, data,
+            device_type, device_id, ndim, shape, type_code, bits, total_bytes
+        );
+        ex->ctx.shape = ex->managed.dl_tensor.shape;
+        ex->ctx.strides = ex->managed.dl_tensor.strides;
+        return ex;
+    } else {
+        size_t sz = sizeof(DfmDlExportV0) + dims_cnt * sizeof(int64_t);
+        DfmDlExportV0 *ex = (DfmDlExportV0 *)calloc(1, sz);
+        if (!ex) return NULL;
+        ex->ctx.kind = kind;
+        ex->ctx.pin_env = pin_env;
+        ex->ctx.gpu_dev = gpu_dev;
+        ex->ctx.gpu_bk = gpu_bk;
+        ex->managed.manager_ctx = &ex->ctx;
+        ex->managed.deleter = dfm_dl_deleter_v0;
+        dfm_dl_fill_tensor(
+            &ex->managed.dl_tensor, ex->dims_storage, data,
+            device_type, device_id, ndim, shape, type_code, bits, total_bytes
+        );
+        ex->ctx.shape = ex->managed.dl_tensor.shape;
+        ex->ctx.strides = ex->managed.dl_tensor.strides;
+        return ex;
+    }
+}
+
+static ERL_NIF_TERM dfm_dl_wrap_capsule(ErlNifEnv *env, void *managed_ptr, int versioned) {
+    DfmDlpackCapsule *cap = (DfmDlpackCapsule *)enif_alloc_resource(
+        DFM_DLPACK_CAPSULE_TYPE, sizeof(DfmDlpackCapsule)
+    );
+    if (!cap) {
+        dfm_dlpack_call_deleter(managed_ptr, versioned);
+        return make_error_binary(env, "out of memory");
+    }
+    atomic_init(&cap->state, 0u);
+    cap->versioned = versioned;
+    cap->ptr = managed_ptr;
+    ERL_NIF_TERM term = enif_make_resource(env, cap);
+    enif_release_resource(cap);
+    return enif_make_tuple2(env, g_atoms.ok, term);
+}
+
+static int parse_shape_tuple_checked(
+    ErlNifEnv *env,
+    ERL_NIF_TERM term,
+    int64_t elem_bytes,
+    int32_t *out_ndim,
+    int64_t out_shape[DFM_DLPACK_MAX_NDIM],
+    int64_t *out_total_bytes
+) {
+    int arity = 0;
+    const ERL_NIF_TERM *elems = NULL;
+    if (!enif_get_tuple(env, term, &arity, &elems) || arity < 0 || arity > DFM_DLPACK_MAX_NDIM) {
+        return 0;
+    }
+    int64_t total_elems = 1;
+    for (int i = 0; i < arity; i++) {
+        ErlNifSInt64 dim = 0;
+        if (!enif_get_int64(env, elems[i], &dim) || dim < 0) {
+            return 0;
+        }
+        out_shape[i] = (int64_t)dim;
+        int64_t next = 0;
+        if (__builtin_mul_overflow(total_elems, (int64_t)dim, &next)) {
+            return 0;
+        }
+        total_elems = next;
+    }
+    int64_t total_bytes = 0;
+    if (__builtin_mul_overflow(total_elems, elem_bytes, &total_bytes)) {
+        return 0;
+    }
+    *out_ndim = (int32_t)arity;
+    *out_total_bytes = total_bytes;
+    return 1;
+}
+
+static ERL_NIF_TERM make_shape_tuple(ErlNifEnv *env, const int64_t *shape, int32_t ndim) {
+    if (ndim <= 0) {
+        return enif_make_tuple(env, 0);
+    }
+    ERL_NIF_TERM elems[DFM_DLPACK_MAX_NDIM];
+    for (int32_t i = 0; i < ndim; i++) {
+        elems[i] = enif_make_int64(env, shape[i]);
+    }
+    return enif_make_tuple_from_array(env, elems, (unsigned int)ndim);
+}
+
+typedef struct {
+    const DLTensor *tensor;
+    int64_t elem_bytes;
+    int64_t total_elems;
+    int64_t total_bytes;
+    uint64_t eff_addr;
+    int contiguous;
+    int32_t ndim;
+    int64_t shape[DFM_DLPACK_MAX_NDIM];
+} DfmDlParsed;
+
+/* Returns 0 on success, 1 = invalid_dlpack, 2 = unsupported_dtype. */
+static int dlpack_parse_and_validate(void *managed, int versioned, DfmDlParsed *out) {
+    if (!managed) return 1;
+    const DLTensor *t = NULL;
+    if (versioned) {
+        const DLManagedTensorVersioned *v = (const DLManagedTensorVersioned *)managed;
+        if (v->version.major != 1u) return 1;
+        t = &v->dl_tensor;
+    } else {
+        const DLManagedTensor *m = (const DLManagedTensor *)managed;
+        t = &m->dl_tensor;
+    }
+    if (t->ndim < 0 || t->ndim > DFM_DLPACK_MAX_NDIM) return 1;
+    if (t->ndim > 0 && t->shape == NULL) return 1;
+
+    int64_t elem_bytes = 0;
+    if (!dlpack_dtype_elem_bytes(t->dtype, &elem_bytes)) {
+        return 2;
+    }
+
+    int64_t total_elems = 1;
+    for (int32_t i = 0; i < t->ndim; i++) {
+        int64_t d = t->shape[i];
+        if (d < 0) return 1;
+        out->shape[i] = d;
+        int64_t next = 0;
+        if (__builtin_mul_overflow(total_elems, d, &next)) return 1;
+        total_elems = next;
+    }
+    int64_t total_bytes = 0;
+    if (__builtin_mul_overflow(total_elems, elem_bytes, &total_bytes)) return 1;
+    if ((uint64_t)total_bytes > (uint64_t)SIZE_MAX) return 1;
+
+    uint64_t eff_addr = 0;
+    if (total_bytes > 0) {
+        if (t->data == NULL) return 1;
+        uint64_t base_addr = (uint64_t)(uintptr_t)t->data;
+        if (t->byte_offset > (uint64_t)UINTPTR_MAX - base_addr) return 1;
+        eff_addr = base_addr + t->byte_offset;
+    }
+
+    int contiguous = 1;
+    if (total_elems > 0 && t->ndim > 0 && t->strides != NULL) {
+        int64_t expected = 1;
+        for (int32_t i = t->ndim - 1; i >= 0; i--) {
+            if (t->shape[i] > 1) {
+                if (t->strides[i] != expected) {
+                    contiguous = 0;
+                    break;
+                }
+                int64_t next = 0;
+                if (__builtin_mul_overflow(expected, t->shape[i], &next)) {
+                    contiguous = 0;
+                    break;
+                }
+                expected = next;
+            }
+        }
+    }
+
+    if (total_bytes > 0) {
+        if (contiguous) {
+            if ((uint64_t)total_bytes > (uint64_t)UINTPTR_MAX - eff_addr) return 1;
+        } else {
+            __int128 min_off = 0;
+            __int128 max_off = 0;
+            for (int32_t i = 0; i < t->ndim; i++) {
+                if (t->shape[i] <= 1) continue;
+                __int128 sb = (__int128)t->strides[i] * (__int128)elem_bytes;
+                if (sb < (__int128)INT64_MIN || sb > (__int128)INT64_MAX) return 1;
+                __int128 span_bytes = (__int128)(t->shape[i] - 1) * sb;
+                if (span_bytes < (__int128)INT64_MIN || span_bytes > (__int128)INT64_MAX) return 1;
+                if (span_bytes < 0) {
+                    min_off += span_bytes;
+                } else {
+                    max_off += span_bytes;
+                }
+            }
+            if (min_off < (__int128)INT64_MIN || max_off > (__int128)INT64_MAX) return 1;
+            __int128 lo = (__int128)eff_addr + min_off;
+            __int128 hi = (__int128)eff_addr + max_off + (__int128)elem_bytes;
+            if (lo <= 0 || hi > (__int128)UINTPTR_MAX) return 1;
+        }
+    }
+
+    out->tensor = t;
+    out->elem_bytes = elem_bytes;
+    out->total_elems = total_elems;
+    out->total_bytes = total_bytes;
+    out->eff_addr = eff_addr;
+    out->contiguous = contiguous;
+    out->ndim = t->ndim;
+    return 0;
+}
+
+static void dlpack_copy_strided_to_contig(const DfmDlParsed *p, uint8_t *dst) {
+    if (p->total_bytes <= 0) return;
+    if (p->contiguous) {
+        memcpy(dst, (const void *)(uintptr_t)p->eff_addr, (size_t)p->total_bytes);
+        return;
+    }
+    const DLTensor *t = p->tensor;
+    int64_t elem_bytes = p->elem_bytes;
+
+    /* Compact out all singleton dimensions (shape <= 1) without reading their strides. */
+    int32_t c_ndim = 0;
+    int64_t c_shape[DFM_DLPACK_MAX_NDIM];
+    int64_t c_stride_bytes[DFM_DLPACK_MAX_NDIM];
+    for (int32_t i = 0; i < p->ndim; i++) {
+        if (p->shape[i] <= 1) continue;
+        c_shape[c_ndim] = p->shape[i];
+        /* Range-validated in dlpack_parse_and_validate to fit int64_t without overflow. */
+        c_stride_bytes[c_ndim] = (int64_t)((__int128)t->strides[i] * (__int128)elem_bytes);
+        c_ndim++;
+    }
+
+    if (c_ndim == 0) {
+        memcpy(dst, (const void *)(uintptr_t)p->eff_addr, (size_t)elem_bytes);
+        return;
+    }
+
+    /* Coalesce contiguous innermost compacted dimension when stride == 1 element. */
+    int32_t outer_ndim = c_ndim;
+    int64_t inner_bytes = elem_bytes;
+    if (c_stride_bytes[c_ndim - 1] == elem_bytes) {
+        inner_bytes = c_shape[c_ndim - 1] * elem_bytes;
+        outer_ndim = c_ndim - 1;
+    }
+
+    if (outer_ndim == 0) {
+        memcpy(dst, (const void *)(uintptr_t)p->eff_addr, (size_t)inner_bytes);
+        return;
+    }
+
+    int64_t idx[DFM_DLPACK_MAX_NDIM];
+    uint64_t reset_bytes[DFM_DLPACK_MAX_NDIM];
+    for (int32_t i = 0; i < outer_ndim; i++) {
+        idx[i] = 0;
+        /* (c_shape[i] - 1) * c_stride_bytes[i] was range-validated to [INT64_MIN, INT64_MAX]. */
+        int64_t span = (int64_t)((__int128)(c_shape[i] - 1) * (__int128)c_stride_bytes[i]);
+        reset_bytes[i] = (uint64_t)span;
+    }
+
+    uintptr_t cur_addr = (uintptr_t)p->eff_addr;
+    uint8_t *out_p = dst;
+
+    for (;;) {
+        memcpy(out_p, (const void *)cur_addr, (size_t)inner_bytes);
+        out_p += inner_bytes;
+
+        int32_t ax = outer_ndim - 1;
+        while (ax >= 0) {
+            if (idx[ax] + 1 < c_shape[ax]) {
+                idx[ax]++;
+                cur_addr += (uintptr_t)(uint64_t)c_stride_bytes[ax];
+                break;
+            }
+            cur_addr -= (uintptr_t)reset_bytes[ax];
+            idx[ax] = 0;
+            ax--;
+        }
+        if (ax < 0) break;
+    }
+}
+
 /* ---------------- GPU Worker Job Executor ---------------- */
 
 static void dfm_job_begin_reply_env(
@@ -5188,6 +6250,27 @@ static void dfm_job_drop_dead_caller(DfmGpuJob *job) {
                 pthread_mutex_lock(&d->retire_lock);
                 backing_unref_locked(d, job->u.to_bin.backing);
                 pthread_mutex_unlock(&d->retire_lock);
+            }
+            break;
+        case DFM_JOB_TO_POINTER:
+            if (job->u.to_ptr.backing != NULL) {
+                pthread_mutex_lock(&d->retire_lock);
+                backing_unref_locked(d, job->u.to_ptr.backing);
+                pthread_mutex_unlock(&d->retire_lock);
+            }
+            break;
+        case DFM_JOB_TO_DLPACK:
+            if (job->u.to_dlpack.backing != NULL) {
+                pthread_mutex_lock(&d->retire_lock);
+                backing_unref_locked(d, job->u.to_dlpack.backing);
+                pthread_mutex_unlock(&d->retire_lock);
+            }
+            break;
+        case DFM_JOB_FROM_DLPACK:
+            if (job->u.from_dlpack.cap != NULL) {
+                atomic_store_explicit(&job->u.from_dlpack.cap->state, 0u, memory_order_release);
+                enif_release_resource(job->u.from_dlpack.cap);
+                job->u.from_dlpack.cap = NULL;
             }
             break;
         case DFM_JOB_INVOKE:
@@ -5350,16 +6433,17 @@ static void dfm_gpu_exec_invoke_job(
         if (in_hosts[i] != NULL) {
             memcpy(in_hosts[i], in_bins[i].data, in_bins[i].size);
         } else {
-            rc = d->buf_upload(s->ctx_addr, in_addrs[i], (uint64_t)(uintptr_t)in_bins[i].data,
-                               (int64_t)in_bins[i].size, d->is_hip ? 1 : 0);
+            int chunk_async = 0;
+            rc = gpu_upload_staged(
+                s, in_addrs[i], in_bins[i].data, (int64_t)in_bins[i].size,
+                d->is_hip ? 1 : 0, &chunk_async
+            );
             if (rc != 0) {
                 alloc_ok = 0;
                 break;
             }
-            did_discrete_upload = 1;
-            if (d->is_hip) {
-                uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
-                atomic_store_explicit(&s->completed_seq, sub, memory_order_release);
+            if (chunk_async) {
+                did_discrete_upload = 1;
             }
         }
     }
@@ -5405,7 +6489,7 @@ static void dfm_gpu_exec_invoke_job(
                 int64_t ds = don_slots[j];
                 DfmGpuBuf *b = in_bufs[ds];
                 if (!(b != NULL && !b->deallocated && b->backing != NULL &&
-                      b->nbytes == out_sizes[j] && b->backing->alloc_bytes >= out_allocs[j] &&
+                      backing_can_donate(b->backing, b->nbytes, out_sizes[j], out_allocs[j]) &&
                       atomic_load_explicit(&b->backing->refcount, memory_order_acquire) == 2 &&
                       all_other_streams_completed(d, s->stream_id, b->backing))) {
                     don_est[j] = 0;
@@ -5550,12 +6634,8 @@ static void dfm_gpu_exec_invoke_job(
                 host_oom = 1;
                 break;
             }
-            rc = d->buf_to_host(s->ctx_addr, out_addrs[j], (uint64_t)(uintptr_t)dst, out_sizes[j]);
+            rc = gpu_download_staged(s, out_addrs[j], dst, out_sizes[j]);
             if (rc != 0) break;
-        }
-        if (rc == 0 && !host_oom) {
-            uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
-            atomic_store_explicit(&s->completed_seq, sub, memory_order_release);
         }
         for (unsigned int j = 0; j < out_len; j++) {
             if (out_addrs[j] != 0 && out_addrs[j] != d->empty_buf_addr) {
@@ -5747,6 +6827,9 @@ static void dfm_gpu_exec_job(
     int separate_env = 0;
     dfm_job_begin_reply_env(job, inline_env, &reply_env, &separate_env);
     ERL_NIF_TERM reply_val = g_atoms.ok;
+    DfmDlpackCapsule *post_unlock_release_cap = NULL;
+    void *post_unlock_deleter_ptr = NULL;
+    int post_unlock_deleter_ver = 0;
 
     switch (job->kind) {
         case DFM_JOB_LOAD_KERNEL_INIT: {
@@ -5824,11 +6907,8 @@ static void dfm_gpu_exec_job(
                     if (host_mem != NULL) {
                         memcpy(host_mem, bin.data, bin.size);
                     } else {
-                        rc = d->buf_upload(s->ctx_addr, buf_addr, (uint64_t)(uintptr_t)bin.data, (int64_t)bin.size, 1);
-                        if (rc == 0) {
-                            uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
-                            atomic_store_explicit(&s->completed_seq, sub, memory_order_release);
-                        } else {
+                        rc = gpu_upload_staged(s, buf_addr, bin.data, (int64_t)bin.size, 1, NULL);
+                        if (rc != 0) {
                             pool_push_idle(d, buf_addr, host_mem, slab, ab);
                             buf_addr = 0;
                         }
@@ -5998,7 +7078,8 @@ static void dfm_gpu_exec_job(
                 }
                 if (sync_rc != 0) {
                     reply_val = make_error_tagged(reply_env, g_atoms.kernel_error, enif_make_int(reply_env, sync_rc));
-                } else if (copy_len < nbytes) {
+                } else if (copy_len < nbytes || bk->origin == DFM_BACKING_BORROWED) {
+                    /* Always copy for partial reads OR unowned borrowed pointers (prevent UAF). */
                     ERL_NIF_TERM bin_term;
                     unsigned char *dst = enif_make_new_binary(reply_env, (size_t)copy_len, &bin_term);
                     if (!dst) {
@@ -6029,10 +7110,8 @@ static void dfm_gpu_exec_job(
                 if (!dst) {
                     reply_val = make_error_binary(reply_env, "out of memory");
                 } else {
-                    int32_t rc = d->buf_to_host(s->ctx_addr, bk->buf_addr, (uint64_t)(uintptr_t)dst, copy_len);
+                    int32_t rc = gpu_download_staged(s, bk->buf_addr, dst, copy_len);
                     if (rc == 0) {
-                        uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
-                        atomic_store_explicit(&s->completed_seq, sub, memory_order_release);
                         reply_val = enif_make_tuple2(reply_env, g_atoms.ok, bin_term);
                     } else {
                         reply_val = make_error_tagged(reply_env, g_atoms.kernel_error, enif_make_int(reply_env, rc));
@@ -6111,7 +7190,9 @@ static void dfm_gpu_exec_job(
                 g_atoms.k_alloc_seq,
                 g_atoms.k_retired_kernels,
                 g_atoms.k_pending_retire_kernels,
-                g_atoms.k_destroyed_kernels
+                g_atoms.k_destroyed_kernels,
+                g_atoms.k_pinned_staging_threshold,
+                g_atoms.k_pinned_staging_chunk_bytes
             };
             ERL_NIF_TERM vals[] = {
                 enif_make_int(reply_env, d->device_id),
@@ -6131,7 +7212,9 @@ static void dfm_gpu_exec_job(
                 enif_make_uint64(reply_env, atomic_load_explicit(&d->alloc_seq, memory_order_relaxed)),
                 enif_make_uint64(reply_env, atomic_load_explicit(&d->retired_kernels_count, memory_order_relaxed)),
                 enif_make_uint64(reply_env, pending_retire_kernels),
-                enif_make_uint64(reply_env, atomic_load_explicit(&d->destroyed_kernels_count, memory_order_relaxed))
+                enif_make_uint64(reply_env, atomic_load_explicit(&d->destroyed_kernels_count, memory_order_relaxed)),
+                enif_make_int64(reply_env, atomic_load_explicit(&d->pinned_staging_threshold, memory_order_relaxed)),
+                enif_make_int64(reply_env, atomic_load_explicit(&d->pinned_staging_chunk_bytes, memory_order_relaxed))
             };
             ERL_NIF_TERM map;
             if (!enif_make_map_from_arrays(reply_env, keys, vals, sizeof(keys) / sizeof(keys[0]), &map)) {
@@ -6156,14 +7239,460 @@ static void dfm_gpu_exec_job(
             break;
         }
 
+        case DFM_JOB_TO_POINTER: {
+            DfmGpuBacking *bk = job->u.to_ptr.backing;
+            int64_t nbytes = job->u.to_ptr.nbytes;
+            int do_sync = job->u.to_ptr.do_sync;
+            int32_t sync_rc = 0;
+            if (do_sync) {
+                uint64_t wseq = atomic_load_explicit(&bk->writer_seq, memory_order_acquire);
+                if (wseq > atomic_load_explicit(&s->completed_seq, memory_order_relaxed)) {
+                    sync_rc = gpu_sync_stream(s);
+                }
+            }
+            if (sync_rc != 0) {
+                reply_val = make_error_tagged(reply_env, g_atoms.kernel_error, enif_make_int(reply_env, sync_rc));
+            } else if (bk->host_mem != NULL) {
+                reply_val = enif_make_tuple3(
+                    reply_env,
+                    g_atoms.ok,
+                    enif_make_uint64(reply_env, (uint64_t)(uintptr_t)bk->host_mem),
+                    enif_make_uint64(reply_env, (uint64_t)nbytes)
+                );
+            } else if (strcmp(d->device_api, "metal") == 0) {
+                reply_val = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.metal_discrete_pointer_unsupported);
+            } else if (d->buf_device_ptr == NULL) {
+                reply_val = make_error_binary(reply_env, "runtime does not support dfm_gpu_buf_device_ptr");
+            } else {
+                uint64_t dptr = d->buf_device_ptr(bk->buf_addr);
+                if (dptr == 0) {
+                    reply_val = make_error_binary(reply_env, "failed to query GPU device pointer");
+                } else {
+                    reply_val = enif_make_tuple3(
+                        reply_env,
+                        g_atoms.ok,
+                        enif_make_uint64(reply_env, dptr),
+                        enif_make_uint64(reply_env, (uint64_t)nbytes)
+                    );
+                }
+            }
+            pthread_mutex_lock(&d->retire_lock);
+            backing_unref_locked(d, bk);
+            pthread_mutex_unlock(&d->retire_lock);
+            break;
+        }
+
+        case DFM_JOB_FROM_POINTER: {
+            uint64_t addr = job->u.from_ptr.addr;
+            int64_t nbytes = job->u.from_ptr.nbytes;
+            int writable = job->u.from_ptr.writable;
+            int copy_if_unaligned = job->u.from_ptr.copy_if_unaligned;
+            drain_retired_stream(s, 0);
+
+            if (d->unified_mem) {
+                int aligned = (d->page_size <= 1) || ((addr % (uint64_t)d->page_size) == 0);
+                if (aligned) {
+                    int64_t wrap_sz = align_up_i64(nbytes, d->page_size);
+                    if (wrap_sz <= 0 || wrap_sz == INT64_MAX || addr > UINT64_MAX - (uint64_t)wrap_sz) {
+                        reply_val = make_error_binary(reply_env, "pointer address/size overflow");
+                    } else {
+                        uint64_t buf_addr = d->buf_wrap_host(s->ctx_addr, addr, wrap_sz);
+                        if (buf_addr == 0) {
+                            reply_val = make_error_binary(reply_env, "failed to wrap aligned host pointer for unified GPU");
+                        } else {
+                            DfmGpuBacking *bk = make_backing_ex(
+                                d, buf_addr, (void *)(uintptr_t)addr, NULL, nbytes,
+                                DFM_BACKING_BORROWED, writable ? 1 : 0, NULL, 0, -1, 0
+                            );
+                            DfmGpuBuf *b = bk ? (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf)) : NULL;
+                            if (!bk || !b) {
+                                free(bk);
+                                d->buf_destroy(buf_addr);
+                                reply_val = make_error_binary(reply_env, "out of memory");
+                            } else {
+                                enif_keep_resource(d);
+                                b->dev = d;
+                                b->backing = bk;
+                                b->nbytes = nbytes;
+                                b->deallocated = 0;
+                                ERL_NIF_TERM term = enif_make_resource(reply_env, b);
+                                enif_release_resource(b);
+                                reply_val = enif_make_tuple2(reply_env, g_atoms.ok, term);
+                            }
+                        }
+                    }
+                } else if (!copy_if_unaligned) {
+                    reply_val = make_error_tagged(
+                        reply_env, g_atoms.unaligned_pointer, enif_make_int64(reply_env, d->page_size)
+                    );
+                } else {
+                    int64_t ab = quantize_alloc_bytes(d, nbytes);
+                    void *host_mem = NULL;
+                    DfmMetalSlab *slab = NULL;
+                    int oom_hard = 0;
+                    uint64_t buf_addr = pool_acquire_buf(s, ab, 0, 1, &host_mem, &slab, &oom_hard);
+                    if (buf_addr == 0) {
+                        reply_val = make_oom_error(reply_env, oom_hard, ab);
+                    } else {
+                        memcpy(host_mem, (const void *)(uintptr_t)addr, (size_t)nbytes);
+                        uint64_t seq = atomic_load_explicit(&s->completed_seq, memory_order_relaxed);
+                        commit_backing_telemetry(d, ab);
+                        DfmGpuBacking *bk = make_backing(d, buf_addr, host_mem, slab, ab, s->stream_id, seq);
+                        DfmGpuBuf *b = bk ? (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf)) : NULL;
+                        if (!bk || !b) {
+                            free(bk);
+                            pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                            atomic_fetch_sub_explicit(&d->live_bytes, ab, memory_order_relaxed);
+                            reply_val = make_error_binary(reply_env, "out of memory");
+                        } else {
+                            enif_keep_resource(d);
+                            b->dev = d;
+                            b->backing = bk;
+                            b->nbytes = nbytes;
+                            b->deallocated = 0;
+                            ERL_NIF_TERM term = enif_make_resource(reply_env, b);
+                            enif_release_resource(b);
+                            reply_val = enif_make_tuple2(reply_env, g_atoms.ok, term);
+                        }
+                    }
+                }
+            } else if (strcmp(d->device_api, "metal") == 0) {
+                reply_val = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.metal_discrete_pointer_unsupported);
+            } else if (d->buf_wrap_device == NULL) {
+                reply_val = make_error_binary(reply_env, "runtime does not support dfm_gpu_buf_wrap_device");
+            } else {
+                uint64_t buf_addr = d->buf_wrap_device(s->ctx_addr, addr, nbytes);
+                if (buf_addr == 0) {
+                    reply_val = make_error_binary(reply_env, "failed to wrap external GPU device pointer");
+                } else {
+                    DfmGpuBacking *bk = make_backing_ex(
+                        d, buf_addr, NULL, NULL, nbytes,
+                        DFM_BACKING_BORROWED, writable ? 1 : 0, NULL, 0, -1, 0
+                    );
+                    DfmGpuBuf *b = bk ? (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf)) : NULL;
+                    if (!bk || !b) {
+                        free(bk);
+                        d->buf_destroy(buf_addr);
+                        reply_val = make_error_binary(reply_env, "out of memory");
+                    } else {
+                        enif_keep_resource(d);
+                        b->dev = d;
+                        b->backing = bk;
+                        b->nbytes = nbytes;
+                        b->deallocated = 0;
+                        ERL_NIF_TERM term = enif_make_resource(reply_env, b);
+                        enif_release_resource(b);
+                        reply_val = enif_make_tuple2(reply_env, g_atoms.ok, term);
+                    }
+                }
+            }
+            break;
+        }
+
+        case DFM_JOB_TO_DLPACK: {
+            DfmGpuBacking *bk = job->u.to_dlpack.backing;
+            int64_t nbytes = job->u.to_dlpack.nbytes;
+            int do_sync = job->u.to_dlpack.do_sync;
+            int ver = job->u.to_dlpack.versioned;
+            int unref_bk = 1;
+            int32_t sync_rc = 0;
+            if (do_sync) {
+                uint64_t wseq = atomic_load_explicit(&bk->writer_seq, memory_order_acquire);
+                if (wseq > atomic_load_explicit(&s->completed_seq, memory_order_relaxed)) {
+                    sync_rc = gpu_sync_stream(s);
+                }
+            }
+            if (sync_rc != 0) {
+                reply_val = make_error_tagged(reply_env, g_atoms.kernel_error, enif_make_int(reply_env, sync_rc));
+            } else {
+                void *data_ptr = NULL;
+                int32_t dl_dev_type = 0;
+                int32_t dl_dev_id = 0;
+                ERL_NIF_TERM err_term = 0;
+
+                if (bk->host_mem != NULL) {
+                    /* Honest unified memory export: kDLCPU with physical unified VA (never kDLMetal). */
+                    data_ptr = bk->host_mem;
+                    dl_dev_type = kDLCPU;
+                    dl_dev_id = 0;
+                } else if (strcmp(d->device_api, "cuda") == 0) {
+                    if (d->buf_device_ptr == NULL) {
+                        err_term = make_error_binary(reply_env, "runtime does not support dfm_gpu_buf_device_ptr");
+                    } else {
+                        uint64_t dp = d->buf_device_ptr(bk->buf_addr);
+                        if (dp == 0) {
+                            err_term = make_error_binary(reply_env, "failed to query CUDA device pointer");
+                        } else {
+                            data_ptr = (void *)(uintptr_t)dp;
+                            dl_dev_type = kDLCUDA;
+                            dl_dev_id = d->device_id;
+                        }
+                    }
+                } else if (strcmp(d->device_api, "hip") == 0) {
+                    if (d->buf_device_ptr == NULL) {
+                        err_term = make_error_binary(reply_env, "runtime does not support dfm_gpu_buf_device_ptr");
+                    } else {
+                        uint64_t dp = d->buf_device_ptr(bk->buf_addr);
+                        if (dp == 0) {
+                            err_term = make_error_binary(reply_env, "failed to query ROCm device pointer");
+                        } else {
+                            data_ptr = (void *)(uintptr_t)dp;
+                            dl_dev_type = kDLROCM;
+                            dl_dev_id = d->device_id;
+                        }
+                    }
+                } else if (strcmp(d->device_api, "metal") == 0) {
+                    err_term = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.metal_discrete_dlpack_unsupported);
+                } else {
+                    err_term = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.unsupported_device);
+                }
+
+                if (err_term != 0) {
+                    reply_val = err_term;
+                } else {
+                    DfmDlpackCapsule *cap = (DfmDlpackCapsule *)enif_alloc_resource(
+                        DFM_DLPACK_CAPSULE_TYPE, sizeof(DfmDlpackCapsule)
+                    );
+                    if (!cap) {
+                        reply_val = make_error_binary(reply_env, "out of memory");
+                    } else {
+                        /* Immutable Elixir tensors always export read-only in DLPack v1.0. */
+                        uint64_t v1_flags = DLPACK_FLAG_BITMASK_READ_ONLY;
+                        void *ex = dfm_dl_alloc_export(
+                            ver, DFM_DL_EXPORT_GPU, NULL, d, bk, data_ptr,
+                            dl_dev_type, dl_dev_id,
+                            job->u.to_dlpack.ndim, job->u.to_dlpack.shape,
+                            job->u.to_dlpack.type_code, job->u.to_dlpack.bits,
+                            nbytes, v1_flags
+                        );
+                        if (!ex) {
+                            atomic_init(&cap->state, DFM_CAP_CONSUMED);
+                            cap->versioned = ver;
+                            cap->ptr = NULL;
+                            post_unlock_release_cap = cap;
+                            reply_val = make_error_binary(reply_env, "out of memory");
+                        } else {
+                            enif_keep_resource(d);
+                            unref_bk = 0; /* ownership of bk refcount + d refcount moved to DLPack export */
+                            atomic_init(&cap->state, 0u);
+                            cap->versioned = ver;
+                            cap->ptr = ex;
+                            ERL_NIF_TERM term = enif_make_resource(reply_env, cap);
+                            post_unlock_release_cap = cap;
+                            reply_val = enif_make_tuple2(reply_env, g_atoms.ok, term);
+                        }
+                    }
+                }
+            }
+            if (unref_bk) {
+                pthread_mutex_lock(&d->retire_lock);
+                backing_unref_locked(d, bk);
+                pthread_mutex_unlock(&d->retire_lock);
+            }
+            break;
+        }
+
+        case DFM_JOB_FROM_DLPACK: {
+            DfmDlpackCapsule *cap = job->u.from_dlpack.cap;
+            void *dlm = job->u.from_dlpack.dlm;
+            int ver = job->u.from_dlpack.versioned;
+            uint64_t eff_addr = job->u.from_dlpack.eff_addr;
+            int64_t nbytes = job->u.from_dlpack.nbytes;
+            int32_t dl_dev_type = job->u.from_dlpack.dl_device_type;
+            int copy_if_unaligned = job->u.from_dlpack.copy_if_unaligned;
+            int copy_if_host = job->u.from_dlpack.copy_if_host;
+
+            drain_retired_stream(s, 0);
+
+            int consumed_zero_copy = 0;
+            int consumed_by_copy = 0;
+            DfmGpuBuf *out_buf = NULL;
+            ERL_NIF_TERM err_term = 0;
+
+            if (dl_dev_type == kDLCUDA || dl_dev_type == kDLROCM) {
+                if (d->buf_wrap_device == NULL) {
+                    err_term = make_error_binary(reply_env, "runtime does not support dfm_gpu_buf_wrap_device");
+                } else {
+                    uint64_t buf_addr = d->buf_wrap_device(s->ctx_addr, eff_addr, nbytes);
+                    if (buf_addr == 0) {
+                        err_term = make_error_binary(reply_env, "failed to wrap DLPack device buffer");
+                    } else {
+                        DfmGpuBacking *bk = make_backing_ex(
+                            d, buf_addr, NULL, NULL, nbytes,
+                            DFM_BACKING_DLPACK, 0, dlm, ver, -1, 0
+                        );
+                        DfmGpuBuf *b = bk ? (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf)) : NULL;
+                        if (!bk || !b) {
+                            free(bk);
+                            d->buf_destroy(buf_addr);
+                            err_term = make_error_binary(reply_env, "out of memory");
+                        } else {
+                            enif_keep_resource(d);
+                            b->dev = d;
+                            b->backing = bk;
+                            b->nbytes = nbytes;
+                            b->deallocated = 0;
+                            out_buf = b;
+                            consumed_zero_copy = 1;
+                        }
+                    }
+                }
+            } else if (dl_dev_type == kDLCPU && d->unified_mem) {
+                int aligned = (d->page_size <= 1) || ((eff_addr % (uint64_t)d->page_size) == 0);
+                if (aligned) {
+                    int64_t wrap_sz = align_up_i64(nbytes, d->page_size);
+                    if (wrap_sz <= 0 || wrap_sz == INT64_MAX || eff_addr > UINT64_MAX - (uint64_t)wrap_sz) {
+                        err_term = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.invalid_dlpack);
+                    } else {
+                        uint64_t buf_addr = d->buf_wrap_host(s->ctx_addr, eff_addr, wrap_sz);
+                        if (buf_addr == 0) {
+                            err_term = make_error_binary(reply_env, "failed to wrap aligned DLPack host buffer");
+                        } else {
+                            DfmGpuBacking *bk = make_backing_ex(
+                                d, buf_addr, (void *)(uintptr_t)eff_addr, NULL, nbytes,
+                                DFM_BACKING_DLPACK, 0, dlm, ver, -1, 0
+                            );
+                            DfmGpuBuf *b = bk ? (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf)) : NULL;
+                            if (!bk || !b) {
+                                free(bk);
+                                d->buf_destroy(buf_addr);
+                                err_term = make_error_binary(reply_env, "out of memory");
+                            } else {
+                                enif_keep_resource(d);
+                                b->dev = d;
+                                b->backing = bk;
+                                b->nbytes = nbytes;
+                                b->deallocated = 0;
+                                out_buf = b;
+                                consumed_zero_copy = 1;
+                            }
+                        }
+                    }
+                } else if (!copy_if_unaligned) {
+                    err_term = make_error_tagged(
+                        reply_env, g_atoms.unaligned_pointer, enif_make_int64(reply_env, d->page_size)
+                    );
+                } else {
+                    int64_t ab = quantize_alloc_bytes(d, nbytes);
+                    void *host_mem = NULL;
+                    DfmMetalSlab *slab = NULL;
+                    int oom_hard = 0;
+                    uint64_t buf_addr = pool_acquire_buf(s, ab, 0, 1, &host_mem, &slab, &oom_hard);
+                    if (buf_addr == 0) {
+                        err_term = make_oom_error(reply_env, oom_hard, ab);
+                    } else {
+                        memcpy(host_mem, (const void *)(uintptr_t)eff_addr, (size_t)nbytes);
+                        uint64_t seq = atomic_load_explicit(&s->completed_seq, memory_order_relaxed);
+                        commit_backing_telemetry(d, ab);
+                        DfmGpuBacking *bk = make_backing(d, buf_addr, host_mem, slab, ab, s->stream_id, seq);
+                        DfmGpuBuf *b = bk ? (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf)) : NULL;
+                        if (!bk || !b) {
+                            free(bk);
+                            pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                            atomic_fetch_sub_explicit(&d->live_bytes, ab, memory_order_relaxed);
+                            err_term = make_error_binary(reply_env, "out of memory");
+                        } else {
+                            enif_keep_resource(d);
+                            b->dev = d;
+                            b->backing = bk;
+                            b->nbytes = nbytes;
+                            b->deallocated = 0;
+                            out_buf = b;
+                            consumed_by_copy = 1;
+                        }
+                    }
+                }
+            } else if (dl_dev_type == kDLCPU && !d->unified_mem) {
+                if (!copy_if_host) {
+                    err_term = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.host_to_discrete_copy_required);
+                } else {
+                    int64_t ab = quantize_alloc_bytes(d, nbytes);
+                    void *host_mem = NULL;
+                    DfmMetalSlab *slab = NULL;
+                    int oom_hard = 0;
+                    uint64_t buf_addr = pool_acquire_buf(s, ab, 0, 1, &host_mem, &slab, &oom_hard);
+                    if (buf_addr == 0) {
+                        err_term = make_oom_error(reply_env, oom_hard, ab);
+                    } else {
+                        int32_t rc = gpu_upload_staged(s, buf_addr, (const void *)(uintptr_t)eff_addr, nbytes, 1, NULL);
+                        if (rc != 0) {
+                            pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                            err_term = make_error_tagged(reply_env, g_atoms.kernel_error, enif_make_int(reply_env, rc));
+                        } else {
+                            uint64_t seq = atomic_load_explicit(&s->completed_seq, memory_order_relaxed);
+                            commit_backing_telemetry(d, ab);
+                            DfmGpuBacking *bk = make_backing(d, buf_addr, host_mem, slab, ab, s->stream_id, seq);
+                            DfmGpuBuf *b = bk ? (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf)) : NULL;
+                            if (!bk || !b) {
+                                free(bk);
+                                pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                                atomic_fetch_sub_explicit(&d->live_bytes, ab, memory_order_relaxed);
+                                err_term = make_error_binary(reply_env, "out of memory");
+                            } else {
+                                enif_keep_resource(d);
+                                b->dev = d;
+                                b->backing = bk;
+                                b->nbytes = nbytes;
+                                b->deallocated = 0;
+                                out_buf = b;
+                                consumed_by_copy = 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                err_term = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.unsupported_device);
+            }
+
+            if (out_buf != NULL) {
+                ERL_NIF_TERM buf_term = enif_make_resource(reply_env, out_buf);
+                enif_release_resource(out_buf);
+                ERL_NIF_TERM shape_term = make_shape_tuple(
+                    reply_env, job->u.from_dlpack.shape, job->u.from_dlpack.ndim
+                );
+                reply_val = enif_make_tuple5(
+                    reply_env,
+                    g_atoms.ok,
+                    buf_term,
+                    shape_term,
+                    enif_make_uint(reply_env, job->u.from_dlpack.type_code),
+                    enif_make_uint(reply_env, job->u.from_dlpack.bits)
+                );
+                if (cap != NULL) {
+                    cap->ptr = NULL;
+                    atomic_store_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_release);
+                    post_unlock_release_cap = cap;
+                }
+                if (consumed_by_copy && !consumed_zero_copy) {
+                    post_unlock_deleter_ptr = dlm;
+                    post_unlock_deleter_ver = ver;
+                }
+            } else {
+                reply_val = err_term;
+                if (cap != NULL) {
+                    /* Revert CLAIMING -> UNCONSUMED so caller may retry or GC cleans up cleanly. */
+                    atomic_store_explicit(&cap->state, 0u, memory_order_release);
+                    post_unlock_release_cap = cap;
+                }
+            }
+            break;
+        }
+
         default:
             break;
     }
 
-    /* Unlock inline_lock before any enif_free_env / enif_release_resource calls. */
+    /* Unlock inline_lock before any enif_free_env / enif_release_resource / deleter calls. */
     if (inline_env != NULL) {
         if (inline_reply) *inline_reply = reply_val;
         pthread_mutex_unlock(&s->inline_lock);
+    }
+
+    if (post_unlock_deleter_ptr != NULL) {
+        dfm_dlpack_call_deleter(post_unlock_deleter_ptr, post_unlock_deleter_ver);
+    }
+    if (post_unlock_release_cap != NULL) {
+        enif_release_resource(post_unlock_release_cap);
     }
 
     dfm_job_deliver_and_free_envs(job, inline_env, inline_reply, reply_env, separate_env, reply_val);
@@ -6504,7 +8033,7 @@ static ERL_NIF_TERM nif_gpu_to_binary_async(ErlNifEnv *env, int argc, const ERL_
         uint64_t wseq = atomic_load_explicit(&bk->writer_seq, memory_order_acquire);
         int synced = (ws < 0) ||
                      (wseq <= atomic_load_explicit(&d->streams[target_stream]->completed_seq, memory_order_acquire));
-        if (synced && copy_len == b->nbytes) {
+        if (synced && copy_len == b->nbytes && bk->origin != DFM_BACKING_BORROWED) {
             DfmGpuBuf *pin = (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf));
             if (!pin) {
                 pthread_mutex_lock(&d->retire_lock);
@@ -6521,7 +8050,8 @@ static ERL_NIF_TERM nif_gpu_to_binary_async(ErlNifEnv *env, int argc, const ERL_
             enif_release_resource(pin);
             return enif_make_tuple2(env, g_atoms.ok, bin_term);
         }
-        if (synced && copy_len < b->nbytes && copy_len <= DFM_LARGE_UNIFIED_BYTES) {
+        if (synced && (copy_len < b->nbytes || bk->origin == DFM_BACKING_BORROWED) &&
+            copy_len <= DFM_LARGE_UNIFIED_BYTES) {
             ERL_NIF_TERM bin_term;
             unsigned char *dst = enif_make_new_binary(env, (size_t)copy_len, &bin_term);
             if (!dst) {
@@ -7223,7 +8753,7 @@ static ERL_NIF_TERM nif_gpu_invoke_async(ErlNifEnv *env, int argc, const ERL_NIF
                 if (ds < 0 || out_sizes[j] == 0) continue;
                 DfmGpuBuf *b = in_bufs[ds];
                 if (b != NULL && !b->deallocated && b->backing != NULL &&
-                    b->nbytes == out_sizes[j] && b->backing->alloc_bytes >= out_allocs[j] &&
+                    backing_can_donate(b->backing, b->nbytes, out_sizes[j], out_allocs[j]) &&
                     atomic_load_explicit(&b->backing->refcount, memory_order_acquire) == 2) {
                     don_est[j] = 1;
                     if (ns > 1) {
@@ -7341,6 +8871,1023 @@ fail:
     return err_result;
 }
 
+/* ---------------- External Pointer, Pinned Staging, & DLPack NIFs ---------------- */
+
+static int parse_bool_term(ERL_NIF_TERM term, int *out) {
+    if (enif_is_identical(term, g_atoms.true_atom)) {
+        *out = 1;
+        return 1;
+    }
+    if (enif_is_identical(term, g_atoms.false_atom)) {
+        *out = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int dlpack_capsule_begin_read(DfmDlpackCapsule *cap) {
+    uint32_t cur = atomic_load_explicit(&cap->state, memory_order_acquire);
+    while ((cur & (DFM_CAP_CLAIMED_BIT | DFM_CAP_WRITER_WAIT)) == 0u && cur < (1u << 29)) {
+        if (atomic_compare_exchange_weak_explicit(
+                &cap->state, &cur, cur + 1u,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void dlpack_capsule_end_read(DfmDlpackCapsule *cap) {
+    atomic_fetch_sub_explicit(&cap->state, 1u, memory_order_release);
+}
+
+/*
+ * Starvation-free single-winner capsule claim:
+ * - Fast path (0 active readers): CAS 0u -> target_state.
+ * - Active readers (> 0): atomically set DFM_CAP_WRITER_WAIT to block new readers
+ *   and competing writers, wait for existing readers to finish, then CAS to target_state.
+ */
+static int dlpack_capsule_try_claim(DfmDlpackCapsule *cap, uint32_t target_state) {
+    uint32_t cur = atomic_load_explicit(&cap->state, memory_order_acquire);
+    for (;;) {
+        if ((cur & (DFM_CAP_CLAIMED_BIT | DFM_CAP_WRITER_WAIT)) != 0u) {
+            return 0;
+        }
+        if (cur == 0u) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &cap->state, &cur, target_state,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                return 1;
+            }
+            continue;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &cap->state, &cur, cur | DFM_CAP_WRITER_WAIT,
+                memory_order_acq_rel, memory_order_acquire)) {
+            unsigned int spins = 0;
+            for (;;) {
+                uint32_t expected = DFM_CAP_WRITER_WAIT;
+                if (atomic_compare_exchange_weak_explicit(
+                        &cap->state, &expected, target_state,
+                        memory_order_acq_rel, memory_order_acquire)) {
+                    return 1;
+                }
+                if (++spins < 64u) {
+                    dfm_cpu_pause();
+                } else {
+                    sched_yield();
+                }
+            }
+        }
+    }
+}
+
+/* gpu_is_unified(gpu_ctx): lock-free read of immutable unified-memory flag. */
+static ERL_NIF_TERM nif_gpu_is_unified(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) return enif_make_badarg(env);
+    DfmGpuDevice *d = NULL;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d) {
+        return enif_make_badarg(env);
+    }
+    return d->unified_mem ? g_atoms.true_atom : g_atoms.false_atom;
+}
+
+/* gpu_to_pointer_async(gpu_buf, sync_bool, ref) */
+static ERL_NIF_TERM nif_gpu_to_pointer_async(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 3) return enif_make_badarg(env);
+    DfmGpuBuf *b = NULL;
+    int do_sync = 1;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_BUF_TYPE, (void **)&b) || !b || !b->dev ||
+        !parse_bool_term(argv[1], &do_sync) || !enif_is_ref(env, argv[2])) {
+        return enif_make_badarg(env);
+    }
+
+    DfmGpuDevice *d = b->dev;
+    pthread_mutex_lock(&d->retire_lock);
+    int dealloc = b->deallocated;
+    DfmGpuBacking *bk = b->backing;
+    if (!dealloc && bk != NULL) {
+        atomic_fetch_add_explicit(&bk->refcount, 1, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&d->retire_lock);
+
+    if (dealloc) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.buffer_deallocated);
+    }
+    if (b->nbytes == 0 || bk == NULL) {
+        if (bk != NULL) {
+            pthread_mutex_lock(&d->retire_lock);
+            backing_unref_locked(d, bk);
+            pthread_mutex_unlock(&d->retire_lock);
+        }
+        if (!d->unified_mem && strcmp(d->device_api, "metal") == 0) {
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.metal_discrete_pointer_unsupported);
+        }
+        return enif_make_tuple3(env, g_atoms.ok, enif_make_uint64(env, 0), enif_make_uint64(env, 0));
+    }
+
+    if (bk->host_mem == NULL && strcmp(d->device_api, "metal") == 0) {
+        pthread_mutex_lock(&d->retire_lock);
+        backing_unref_locked(d, bk);
+        pthread_mutex_unlock(&d->retire_lock);
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.metal_discrete_pointer_unsupported);
+    }
+
+    int32_t ws = atomic_load_explicit(&bk->writer_stream, memory_order_acquire);
+    int ns = atomic_load_explicit(&d->num_streams, memory_order_acquire);
+    int32_t target_stream = (ws >= 0 && ws < ns) ? ws : 0;
+
+    /* Fast path on normal scheduler for unified memory when already synced or sync: false. */
+    if (bk->host_mem != NULL) {
+        uint64_t wseq = atomic_load_explicit(&bk->writer_seq, memory_order_acquire);
+        int synced = (!do_sync) || (ws < 0) ||
+                     (wseq <= atomic_load_explicit(&d->streams[target_stream]->completed_seq, memory_order_acquire));
+        if (synced) {
+            uint64_t addr = (uint64_t)(uintptr_t)bk->host_mem;
+            int64_t nbytes = b->nbytes;
+            pthread_mutex_lock(&d->retire_lock);
+            backing_unref_locked(d, bk);
+            pthread_mutex_unlock(&d->retire_lock);
+            return enif_make_tuple3(
+                env, g_atoms.ok, enif_make_uint64(env, addr), enif_make_uint64(env, (uint64_t)nbytes)
+            );
+        }
+    }
+
+    DfmGpuJob *job = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+    ErlNifEnv *jenv = job ? enif_alloc_env() : NULL;
+    if (!job || !jenv) {
+        if (jenv) enif_free_env(jenv);
+        free(job);
+        pthread_mutex_lock(&d->retire_lock);
+        backing_unref_locked(d, bk);
+        pthread_mutex_unlock(&d->retire_lock);
+        return make_error_binary(env, "out of memory");
+    }
+
+    enif_keep_resource(d);
+    job->kind = DFM_JOB_TO_POINTER;
+    job->dev = d;
+    job->env = jenv;
+    enif_self(env, &job->caller);
+    job->ref = enif_make_copy(jenv, argv[2]);
+    job->u.to_ptr.backing = bk;
+    job->u.to_ptr.nbytes = b->nbytes;
+    job->u.to_ptr.do_sync = do_sync;
+    return dfm_gpu_submit_job(env, d->streams[target_stream], job);
+}
+
+/* gpu_from_pointer_async(gpu_ctx, addr_u64, nbytes_i64, writable_bool, copy_if_unaligned_bool, ref) */
+static ERL_NIF_TERM nif_gpu_from_pointer_async(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 6) return enif_make_badarg(env);
+    DfmGpuDevice *d = NULL;
+    ErlNifUInt64 addr = 0;
+    ErlNifSInt64 nbytes = 0;
+    int writable = 0, copy_if_unaligned = 0;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d || !d->streams[0] ||
+        !enif_get_uint64(env, argv[1], &addr) ||
+        !enif_get_int64(env, argv[2], &nbytes) || nbytes < 0 ||
+        !parse_bool_term(argv[3], &writable) ||
+        !parse_bool_term(argv[4], &copy_if_unaligned) ||
+        !enif_is_ref(env, argv[5])) {
+        return enif_make_badarg(env);
+    }
+
+    if (!d->unified_mem && strcmp(d->device_api, "metal") == 0) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.metal_discrete_pointer_unsupported);
+    }
+
+    if (nbytes == 0) {
+        DfmGpuBuf *b = (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf));
+        if (!b) return make_error_binary(env, "out of memory");
+        enif_keep_resource(d);
+        b->dev = d;
+        b->backing = NULL;
+        b->nbytes = 0;
+        b->deallocated = 0;
+        ERL_NIF_TERM term = enif_make_resource(env, b);
+        enif_release_resource(b);
+        return enif_make_tuple2(env, g_atoms.ok, term);
+    }
+
+    if (addr == 0 || (uint64_t)nbytes > UINT64_MAX - (uint64_t)addr) {
+        return enif_make_badarg(env);
+    }
+
+    if (d->unified_mem) {
+        int aligned = (d->page_size <= 1) || (((uint64_t)addr % (uint64_t)d->page_size) == 0);
+        if (!aligned && !copy_if_unaligned) {
+            return make_error_tagged(env, g_atoms.unaligned_pointer, enif_make_int64(env, d->page_size));
+        }
+        if (!aligned && copy_if_unaligned) {
+            int64_t ab = quantize_alloc_bytes(d, (int64_t)nbytes);
+            int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
+            if (mem_limit > 0 && ab > mem_limit) {
+                return make_oom_error(env, 1, ab);
+            }
+        }
+    }
+
+    DfmGpuJob *job = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+    ErlNifEnv *jenv = job ? enif_alloc_env() : NULL;
+    if (!job || !jenv) {
+        if (jenv) enif_free_env(jenv);
+        free(job);
+        return make_error_binary(env, "out of memory");
+    }
+
+    enif_keep_resource(d);
+    job->kind = DFM_JOB_FROM_POINTER;
+    job->dev = d;
+    job->env = jenv;
+    enif_self(env, &job->caller);
+    job->ref = enif_make_copy(jenv, argv[5]);
+    job->u.from_ptr.addr = (uint64_t)addr;
+    job->u.from_ptr.nbytes = (int64_t)nbytes;
+    job->u.from_ptr.writable = writable;
+    job->u.from_ptr.copy_if_unaligned = copy_if_unaligned;
+    return dfm_gpu_submit_job(env, d->streams[0], job);
+}
+
+/* gpu_set_pinned_staging(gpu_ctx, threshold_bytes, chunk_bytes): -1 = unchanged, 0 threshold = disabled. */
+static ERL_NIF_TERM nif_gpu_set_pinned_staging(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 3) return enif_make_badarg(env);
+    DfmGpuDevice *d = NULL;
+    ErlNifSInt64 thresh = -1, chunk = -1;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d ||
+        !enif_get_int64(env, argv[1], &thresh) || thresh < -1 ||
+        !enif_get_int64(env, argv[2], &chunk) || chunk < -1) {
+        return enif_make_badarg(env);
+    }
+    if (chunk >= 0 && (chunk < DFM_PINNED_STAGING_MIN_CHUNK || chunk > DFM_PINNED_STAGING_MAX_CHUNK)) {
+        return enif_make_badarg(env);
+    }
+    if (thresh >= 0) {
+        atomic_store_explicit(&d->pinned_staging_threshold, (int64_t)thresh, memory_order_relaxed);
+    }
+    if (chunk >= 0) {
+        atomic_store_explicit(&d->pinned_staging_chunk_bytes, (int64_t)chunk, memory_order_relaxed);
+    }
+    return g_atoms.ok;
+}
+
+/* dlpack_from_cpu_binary(binary, type_code, bits, shape_tuple, versioned_bool) */
+static ERL_NIF_TERM nif_dlpack_from_cpu_binary(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 5) return enif_make_badarg(env);
+    ErlNifBinary bin;
+    unsigned int type_code = 0, bits = 0;
+    int versioned = 0;
+    if (!enif_inspect_binary(env, argv[0], &bin) ||
+        !enif_get_uint(env, argv[1], &type_code) || type_code > 255u ||
+        !enif_get_uint(env, argv[2], &bits) || bits > 255u ||
+        !parse_bool_term(argv[4], &versioned)) {
+        return enif_make_badarg(env);
+    }
+
+    DLDataType dt = { (uint8_t)type_code, (uint8_t)bits, 1u };
+    int64_t elem_bytes = 0;
+    if (!dlpack_dtype_elem_bytes(dt, &elem_bytes)) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.unsupported_dtype);
+    }
+
+    int32_t ndim = 0;
+    int64_t shape[DFM_DLPACK_MAX_NDIM];
+    int64_t total_bytes = 0;
+    if (!parse_shape_tuple_checked(env, argv[3], elem_bytes, &ndim, shape, &total_bytes) ||
+        (uint64_t)total_bytes != (uint64_t)bin.size) {
+        return enif_make_badarg(env);
+    }
+
+    if (total_bytes == 0) {
+        void *ex = dfm_dl_alloc_export(
+            versioned, DFM_DL_EXPORT_EMPTY, NULL, NULL, NULL, NULL,
+            kDLCPU, 0, ndim, shape, (uint8_t)type_code, (uint8_t)bits,
+            0, DLPACK_FLAG_BITMASK_READ_ONLY
+        );
+        if (!ex) return make_error_binary(env, "out of memory");
+        return dfm_dl_wrap_capsule(env, ex, versioned);
+    }
+
+    ErlNifEnv *pin_env = enif_alloc_env();
+    if (!pin_env) return make_error_binary(env, "out of memory");
+    ERL_NIF_TERM pinned_term = enif_make_copy(pin_env, argv[0]);
+    ErlNifBinary pinned_bin;
+    if (!enif_inspect_binary(pin_env, pinned_term, &pinned_bin) ||
+        (uint64_t)pinned_bin.size != (uint64_t)total_bytes || pinned_bin.data == NULL) {
+        enif_free_env(pin_env);
+        return make_error_binary(env, "failed to pin CPU binary for DLPack export");
+    }
+
+    void *ex = dfm_dl_alloc_export(
+        versioned, DFM_DL_EXPORT_CPU, pin_env, NULL, NULL, (void *)pinned_bin.data,
+        kDLCPU, 0, ndim, shape, (uint8_t)type_code, (uint8_t)bits,
+        total_bytes, DLPACK_FLAG_BITMASK_READ_ONLY
+    );
+    if (!ex) {
+        enif_free_env(pin_env);
+        return make_error_binary(env, "out of memory");
+    }
+    return dfm_dl_wrap_capsule(env, ex, versioned);
+}
+
+/* dlpack_from_gpu_async(gpu_buf, type_code, bits, shape_tuple, sync_bool, versioned_bool, ref) */
+static ERL_NIF_TERM nif_dlpack_from_gpu_async(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 7) return enif_make_badarg(env);
+    DfmGpuBuf *b = NULL;
+    unsigned int type_code = 0, bits = 0;
+    int do_sync = 1, versioned = 0;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_BUF_TYPE, (void **)&b) || !b || !b->dev ||
+        !enif_get_uint(env, argv[1], &type_code) || type_code > 255u ||
+        !enif_get_uint(env, argv[2], &bits) || bits > 255u ||
+        !parse_bool_term(argv[4], &do_sync) ||
+        !parse_bool_term(argv[5], &versioned) ||
+        !enif_is_ref(env, argv[6])) {
+        return enif_make_badarg(env);
+    }
+
+    DLDataType dt = { (uint8_t)type_code, (uint8_t)bits, 1u };
+    int64_t elem_bytes = 0;
+    if (!dlpack_dtype_elem_bytes(dt, &elem_bytes)) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.unsupported_dtype);
+    }
+
+    int32_t ndim = 0;
+    int64_t shape[DFM_DLPACK_MAX_NDIM];
+    int64_t total_bytes = 0;
+    if (!parse_shape_tuple_checked(env, argv[3], elem_bytes, &ndim, shape, &total_bytes)) {
+        return enif_make_badarg(env);
+    }
+
+    DfmGpuDevice *d = b->dev;
+    pthread_mutex_lock(&d->retire_lock);
+    int dealloc = b->deallocated;
+    DfmGpuBacking *bk = b->backing;
+    if (!dealloc && bk != NULL) {
+        atomic_fetch_add_explicit(&bk->refcount, 1, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&d->retire_lock);
+
+    if (dealloc) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.buffer_deallocated);
+    }
+    if (total_bytes != b->nbytes) {
+        if (bk != NULL) {
+            pthread_mutex_lock(&d->retire_lock);
+            backing_unref_locked(d, bk);
+            pthread_mutex_unlock(&d->retire_lock);
+        }
+        return enif_make_badarg(env);
+    }
+
+    if (!d->unified_mem && strcmp(d->device_api, "metal") == 0) {
+        if (bk != NULL) {
+            pthread_mutex_lock(&d->retire_lock);
+            backing_unref_locked(d, bk);
+            pthread_mutex_unlock(&d->retire_lock);
+        }
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.metal_discrete_dlpack_unsupported);
+    }
+
+    if (total_bytes == 0 || bk == NULL) {
+        if (bk != NULL) {
+            pthread_mutex_lock(&d->retire_lock);
+            backing_unref_locked(d, bk);
+            pthread_mutex_unlock(&d->retire_lock);
+        }
+        int32_t dl_dev_type = kDLCPU;
+        int32_t dl_dev_id = 0;
+        if (!d->unified_mem) {
+            if (strcmp(d->device_api, "cuda") == 0) {
+                dl_dev_type = kDLCUDA;
+                dl_dev_id = d->device_id;
+            } else if (strcmp(d->device_api, "hip") == 0) {
+                dl_dev_type = kDLROCM;
+                dl_dev_id = d->device_id;
+            } else {
+                return enif_make_tuple2(env, g_atoms.error, g_atoms.unsupported_device);
+            }
+        }
+        void *ex = dfm_dl_alloc_export(
+            versioned, DFM_DL_EXPORT_EMPTY, NULL, NULL, NULL, NULL,
+            dl_dev_type, dl_dev_id, ndim, shape, (uint8_t)type_code, (uint8_t)bits,
+            0, DLPACK_FLAG_BITMASK_READ_ONLY
+        );
+        if (!ex) return make_error_binary(env, "out of memory");
+        return dfm_dl_wrap_capsule(env, ex, versioned);
+    }
+
+    int32_t ws = atomic_load_explicit(&bk->writer_stream, memory_order_acquire);
+    int ns = atomic_load_explicit(&d->num_streams, memory_order_acquire);
+    int32_t target_stream = (ws >= 0 && ws < ns) ? ws : 0;
+
+    /* Fast path on normal scheduler for unified memory when already synced or sync: false. */
+    if (bk->host_mem != NULL) {
+        uint64_t wseq = atomic_load_explicit(&bk->writer_seq, memory_order_acquire);
+        int synced = (!do_sync) || (ws < 0) ||
+                     (wseq <= atomic_load_explicit(&d->streams[target_stream]->completed_seq, memory_order_acquire));
+        if (synced) {
+            /* Immutable Elixir tensors always export read-only in DLPack v1.0. */
+            uint64_t v1_flags = DLPACK_FLAG_BITMASK_READ_ONLY;
+            void *ex = dfm_dl_alloc_export(
+                versioned, DFM_DL_EXPORT_GPU, NULL, d, bk, bk->host_mem,
+                kDLCPU, 0, ndim, shape, (uint8_t)type_code, (uint8_t)bits,
+                total_bytes, v1_flags
+            );
+            if (!ex) {
+                pthread_mutex_lock(&d->retire_lock);
+                backing_unref_locked(d, bk);
+                pthread_mutex_unlock(&d->retire_lock);
+                return make_error_binary(env, "out of memory");
+            }
+            enif_keep_resource(d);
+            return dfm_dl_wrap_capsule(env, ex, versioned);
+        }
+    }
+
+    DfmGpuJob *job = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+    ErlNifEnv *jenv = job ? enif_alloc_env() : NULL;
+    if (!job || !jenv) {
+        if (jenv) enif_free_env(jenv);
+        free(job);
+        pthread_mutex_lock(&d->retire_lock);
+        backing_unref_locked(d, bk);
+        pthread_mutex_unlock(&d->retire_lock);
+        return make_error_binary(env, "out of memory");
+    }
+
+    enif_keep_resource(d);
+    job->kind = DFM_JOB_TO_DLPACK;
+    job->dev = d;
+    job->env = jenv;
+    enif_self(env, &job->caller);
+    job->ref = enif_make_copy(jenv, argv[6]);
+    job->u.to_dlpack.backing = bk;
+    job->u.to_dlpack.nbytes = total_bytes;
+    job->u.to_dlpack.do_sync = do_sync;
+    job->u.to_dlpack.versioned = versioned;
+    job->u.to_dlpack.type_code = (uint8_t)type_code;
+    job->u.to_dlpack.bits = (uint8_t)bits;
+    job->u.to_dlpack.ndim = ndim;
+    if (ndim > 0) {
+        memcpy(job->u.to_dlpack.shape, shape, (size_t)ndim * sizeof(int64_t));
+    }
+    return dfm_gpu_submit_job(env, d->streams[target_stream], job);
+}
+
+static ERL_NIF_TERM nif_dlpack_capsule_address(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) return enif_make_badarg(env);
+    DfmDlpackCapsule *cap = NULL;
+    if (!enif_get_resource(env, argv[0], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap) || !cap) {
+        return enif_make_badarg(env);
+    }
+    if (!dlpack_capsule_begin_read(cap)) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.already_consumed);
+    }
+    uint64_t addr = (uint64_t)(uintptr_t)cap->ptr;
+    dlpack_capsule_end_read(cap);
+    if (addr == 0) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.already_consumed);
+    }
+    return enif_make_tuple2(env, g_atoms.ok, enif_make_uint64(env, addr));
+}
+
+static ERL_NIF_TERM nif_dlpack_capsule_take(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) return enif_make_badarg(env);
+    DfmDlpackCapsule *cap = NULL;
+    if (!enif_get_resource(env, argv[0], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap) || !cap) {
+        return enif_make_badarg(env);
+    }
+    if (!dlpack_capsule_try_claim(cap, DFM_CAP_CLAIMING)) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.already_consumed);
+    }
+    uint64_t addr = (uint64_t)(uintptr_t)cap->ptr;
+    cap->ptr = NULL;
+    atomic_store_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_release);
+    return enif_make_tuple2(env, g_atoms.ok, enif_make_uint64(env, addr));
+}
+
+static ERL_NIF_TERM nif_dlpack_capsule_mark_consumed(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) return enif_make_badarg(env);
+    DfmDlpackCapsule *cap = NULL;
+    if (!enif_get_resource(env, argv[0], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap) || !cap) {
+        return enif_make_badarg(env);
+    }
+    if (!dlpack_capsule_try_claim(cap, DFM_CAP_CLAIMING)) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.already_consumed);
+    }
+    cap->ptr = NULL;
+    atomic_store_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_release);
+    return g_atoms.ok;
+}
+
+static ERL_NIF_TERM nif_dlpack_capsule_consumed(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) return enif_make_badarg(env);
+    DfmDlpackCapsule *cap = NULL;
+    if (!enif_get_resource(env, argv[0], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap) || !cap) {
+        return enif_make_badarg(env);
+    }
+    uint32_t st = atomic_load_explicit(&cap->state, memory_order_acquire);
+    return ((st & (DFM_CAP_CLAIMED_BIT | DFM_CAP_WRITER_WAIT)) != 0u) ? g_atoms.true_atom : g_atoms.false_atom;
+}
+
+/* dlpack_inspect(capsule_or_ptr, versioned_bool) */
+static ERL_NIF_TERM nif_dlpack_inspect(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 2) return enif_make_badarg(env);
+    int req_ver = 0;
+    if (!parse_bool_term(argv[1], &req_ver)) {
+        return enif_make_badarg(env);
+    }
+
+    DfmDlpackCapsule *cap = NULL;
+    void *dlm = NULL;
+    int ver = req_ver;
+    if (enif_get_resource(env, argv[0], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap) && cap != NULL) {
+        if (!dlpack_capsule_begin_read(cap)) {
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.already_consumed);
+        }
+        dlm = cap->ptr;
+        ver = cap->versioned;
+    } else {
+        ErlNifUInt64 raw_addr = 0;
+        if (!enif_get_uint64(env, argv[0], &raw_addr) || raw_addr == 0) {
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_dlpack);
+        }
+        dlm = (void *)(uintptr_t)raw_addr;
+    }
+
+    DfmDlParsed parsed;
+    int rc = dlpack_parse_and_validate(dlm, ver, &parsed);
+    ERL_NIF_TERM res;
+    if (rc == 1) {
+        res = enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_dlpack);
+    } else if (rc == 2) {
+        const DLTensor *t = ver
+            ? &((const DLManagedTensorVersioned *)dlm)->dl_tensor
+            : &((const DLManagedTensor *)dlm)->dl_tensor;
+        ERL_NIF_TERM dt_tup = enif_make_tuple3(
+            env,
+            enif_make_uint(env, t->dtype.code),
+            enif_make_uint(env, t->dtype.bits),
+            enif_make_uint(env, t->dtype.lanes)
+        );
+        res = make_error_tagged(env, g_atoms.unsupported_dtype, dt_tup);
+    } else {
+        const DLTensor *t = parsed.tensor;
+        ERL_NIF_TERM keys[] = {
+            g_atoms.k_device_type,
+            g_atoms.k_device_id,
+            g_atoms.k_ndim,
+            g_atoms.k_shape,
+            g_atoms.k_dtype_code,
+            g_atoms.k_dtype_bits,
+            g_atoms.k_dtype_lanes,
+            g_atoms.k_byte_offset,
+            g_atoms.k_contiguous,
+            g_atoms.k_version
+        };
+        ERL_NIF_TERM vals[] = {
+            enif_make_int(env, t->device.device_type),
+            enif_make_int(env, t->device.device_id),
+            enif_make_int(env, t->ndim),
+            make_shape_tuple(env, parsed.shape, parsed.ndim),
+            enif_make_uint(env, t->dtype.code),
+            enif_make_uint(env, t->dtype.bits),
+            enif_make_uint(env, t->dtype.lanes),
+            enif_make_uint64(env, t->byte_offset),
+            parsed.contiguous ? g_atoms.true_atom : g_atoms.false_atom,
+            ver ? enif_make_tuple2(env, enif_make_uint(env, ((const DLManagedTensorVersioned *)dlm)->version.major),
+                                        enif_make_uint(env, ((const DLManagedTensorVersioned *)dlm)->version.minor))
+                : enif_make_tuple2(env, enif_make_uint(env, 0), enif_make_uint(env, 8))
+        };
+        ERL_NIF_TERM map;
+        if (!enif_make_map_from_arrays(env, keys, vals, sizeof(keys) / sizeof(keys[0]), &map)) {
+            res = make_error_binary(env, "failed to construct DLPack info map");
+        } else {
+            res = enif_make_tuple2(env, g_atoms.ok, map);
+        }
+    }
+
+    if (cap != NULL) {
+        dlpack_capsule_end_read(cap);
+    }
+    return res;
+}
+
+static ERL_NIF_TERM dlpack_import_cpu_impl(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 3) return enif_make_badarg(env);
+    int req_ver = 0, copy_if_strided = 0;
+    if (!parse_bool_term(argv[1], &req_ver) || !parse_bool_term(argv[2], &copy_if_strided)) {
+        return enif_make_badarg(env);
+    }
+
+    DfmDlpackCapsule *cap = NULL;
+    void *dlm = NULL;
+    int ver = req_ver;
+    if (enif_get_resource(env, argv[0], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap) && cap != NULL) {
+        if (!dlpack_capsule_try_claim(cap, DFM_CAP_CLAIMING)) {
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.already_consumed);
+        }
+        dlm = cap->ptr;
+        ver = cap->versioned;
+    } else {
+        ErlNifUInt64 raw_addr = 0;
+        if (!enif_get_uint64(env, argv[0], &raw_addr) || raw_addr == 0) {
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_dlpack);
+        }
+        dlm = (void *)(uintptr_t)raw_addr;
+    }
+
+    DfmDlParsed parsed;
+    int prc = dlpack_parse_and_validate(dlm, ver, &parsed);
+    if (prc != 0) {
+        ERL_NIF_TERM err;
+        if (prc == 2) {
+            const DLTensor *t = ver
+                ? &((const DLManagedTensorVersioned *)dlm)->dl_tensor
+                : &((const DLManagedTensor *)dlm)->dl_tensor;
+            err = make_error_tagged(
+                env, g_atoms.unsupported_dtype,
+                enif_make_tuple3(env, enif_make_uint(env, t->dtype.code),
+                                      enif_make_uint(env, t->dtype.bits),
+                                      enif_make_uint(env, t->dtype.lanes))
+            );
+        } else {
+            err = enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_dlpack);
+        }
+        if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        return err;
+    }
+
+    int32_t dev_type = parsed.tensor->device.device_type;
+    if (dev_type != kDLCPU) {
+        ERL_NIF_TERM tag = (dev_type == kDLCUDA || dev_type == kDLROCM)
+            ? g_atoms.device_mismatch
+            : g_atoms.unsupported_device;
+        if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        return enif_make_tuple2(env, g_atoms.error, tag);
+    }
+
+    if (!parsed.contiguous && !copy_if_strided) {
+        if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.non_contiguous);
+    }
+
+    ERL_NIF_TERM shape_term = make_shape_tuple(env, parsed.shape, parsed.ndim);
+    uint8_t code = parsed.tensor->dtype.code;
+    uint8_t bits = parsed.tensor->dtype.bits;
+
+    if (parsed.total_bytes == 0) {
+        if (cap) {
+            cap->ptr = NULL;
+            atomic_store_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_release);
+        }
+        dfm_dlpack_call_deleter(dlm, ver);
+        return enif_make_tuple5(
+            env, g_atoms.ok, make_bin_len(env, "", 0), shape_term,
+            enif_make_uint(env, code), enif_make_uint(env, bits)
+        );
+    }
+
+    if (parsed.contiguous) {
+        DfmDlpackCpuBuf *cb = (DfmDlpackCpuBuf *)enif_alloc_resource(
+            DFM_DLPACK_CPU_BUF_TYPE, sizeof(DfmDlpackCpuBuf)
+        );
+        if (!cb) {
+            if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+            return make_error_binary(env, "out of memory");
+        }
+        cb->dlm = dlm;
+        cb->versioned = ver;
+        ERL_NIF_TERM bin_term = enif_make_resource_binary(
+            env, cb, (const void *)(uintptr_t)parsed.eff_addr, (size_t)parsed.total_bytes
+        );
+        enif_release_resource(cb);
+        if (cap) {
+            cap->ptr = NULL;
+            atomic_store_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_release);
+        }
+        return enif_make_tuple5(
+            env, g_atoms.ok, bin_term, shape_term,
+            enif_make_uint(env, code), enif_make_uint(env, bits)
+        );
+    }
+
+    /* Non-contiguous copy_if_strided == 1: copy into contiguous BEAM binary and invoke deleter. */
+    ERL_NIF_TERM bin_term;
+    unsigned char *dst = enif_make_new_binary(env, (size_t)parsed.total_bytes, &bin_term);
+    if (!dst) {
+        if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        return make_error_binary(env, "out of memory");
+    }
+    dlpack_copy_strided_to_contig(&parsed, dst);
+    if (cap) {
+        cap->ptr = NULL;
+        atomic_store_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_release);
+    }
+    dfm_dlpack_call_deleter(dlm, ver);
+    return enif_make_tuple5(
+        env, g_atoms.ok, bin_term, shape_term,
+        enif_make_uint(env, code), enif_make_uint(env, bits)
+    );
+}
+
+static ERL_NIF_TERM nif_dlpack_import_cpu(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    return dlpack_import_cpu_impl(env, argc, argv);
+}
+
+static ERL_NIF_TERM nif_dlpack_import_cpu_strided(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    return dlpack_import_cpu_impl(env, argc, argv);
+}
+
+/*
+ * Claim/commit rollback-safe strided kDLCPU copy (DirtyCpu):
+ * Claims capsule into DFM_CAP_CLAIMING, copies strided payload into a contiguous BEAM binary,
+ * and leaves deleter deferred until nif_dlpack_finish_claimed/3 commits or aborts.
+ */
+static ERL_NIF_TERM nif_dlpack_claim_copy_strided_cpu(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 2) return enif_make_badarg(env);
+    int req_ver = 0;
+    if (!parse_bool_term(argv[1], &req_ver)) {
+        return enif_make_badarg(env);
+    }
+
+    DfmDlpackCapsule *cap = NULL;
+    void *dlm = NULL;
+    int ver = req_ver;
+    if (enif_get_resource(env, argv[0], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap) && cap != NULL) {
+        if (!dlpack_capsule_try_claim(cap, DFM_CAP_CLAIMING)) {
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.already_consumed);
+        }
+        dlm = cap->ptr;
+        ver = cap->versioned;
+    } else {
+        ErlNifUInt64 raw_addr = 0;
+        if (!enif_get_uint64(env, argv[0], &raw_addr) || raw_addr == 0) {
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_dlpack);
+        }
+        dlm = (void *)(uintptr_t)raw_addr;
+    }
+
+    DfmDlParsed parsed;
+    int prc = dlpack_parse_and_validate(dlm, ver, &parsed);
+    if (prc != 0) {
+        ERL_NIF_TERM err;
+        if (prc == 2) {
+            const DLTensor *t = ver
+                ? &((const DLManagedTensorVersioned *)dlm)->dl_tensor
+                : &((const DLManagedTensor *)dlm)->dl_tensor;
+            err = make_error_tagged(
+                env, g_atoms.unsupported_dtype,
+                enif_make_tuple3(env, enif_make_uint(env, t->dtype.code),
+                                      enif_make_uint(env, t->dtype.bits),
+                                      enif_make_uint(env, t->dtype.lanes))
+            );
+        } else {
+            err = enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_dlpack);
+        }
+        if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        return err;
+    }
+
+    int32_t dev_type = parsed.tensor->device.device_type;
+    if (dev_type != kDLCPU) {
+        ERL_NIF_TERM tag = (dev_type == kDLCUDA || dev_type == kDLROCM)
+            ? g_atoms.device_mismatch
+            : g_atoms.unsupported_device;
+        if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        return enif_make_tuple2(env, g_atoms.error, tag);
+    }
+
+    ERL_NIF_TERM shape_term = make_shape_tuple(env, parsed.shape, parsed.ndim);
+    uint8_t code = parsed.tensor->dtype.code;
+    uint8_t bits = parsed.tensor->dtype.bits;
+
+    ERL_NIF_TERM bin_term;
+    if (parsed.total_bytes == 0) {
+        bin_term = make_bin_len(env, "", 0);
+    } else {
+        unsigned char *dst = enif_make_new_binary(env, (size_t)parsed.total_bytes, &bin_term);
+        if (!dst) {
+            if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+            return make_error_binary(env, "out of memory");
+        }
+        dlpack_copy_strided_to_contig(&parsed, dst);
+    }
+
+    return enif_make_tuple5(
+        env, g_atoms.ok, bin_term, shape_term,
+        enif_make_uint(env, code), enif_make_uint(env, bits)
+    );
+}
+
+/*
+ * Finishes a claim from nif_dlpack_claim_copy_strided_cpu/2:
+ * - commit_bool == true: transitions CLAIMING -> FINISHING -> CONSUMED and invokes deleter.
+ * - commit_bool == false: rolls back CLAIMING -> FINISHING -> 0u without calling deleter.
+ */
+static ERL_NIF_TERM nif_dlpack_finish_claimed(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 3) return enif_make_badarg(env);
+    int req_ver = 0, commit = 0;
+    if (!parse_bool_term(argv[1], &req_ver) || !parse_bool_term(argv[2], &commit)) {
+        return enif_make_badarg(env);
+    }
+
+    DfmDlpackCapsule *cap = NULL;
+    if (enif_get_resource(env, argv[0], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap) && cap != NULL) {
+        uint32_t expected = DFM_CAP_CLAIMING;
+        if (!atomic_compare_exchange_strong_explicit(
+                &cap->state, &expected, DFM_CAP_FINISHING,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.already_consumed);
+        }
+        if (commit) {
+            void *dlm = cap->ptr;
+            int ver = cap->versioned;
+            cap->ptr = NULL;
+            atomic_store_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_release);
+            dfm_dlpack_call_deleter(dlm, ver);
+        } else {
+            atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        }
+        return g_atoms.ok;
+    }
+
+    ErlNifUInt64 raw_addr = 0;
+    if (!enif_get_uint64(env, argv[0], &raw_addr) || raw_addr == 0) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_dlpack);
+    }
+    if (commit) {
+        dfm_dlpack_call_deleter((void *)(uintptr_t)raw_addr, req_ver);
+    }
+    return g_atoms.ok;
+}
+
+/* dlpack_import_gpu_async(gpu_ctx, cap_or_ptr, versioned_bool, copy_if_unaligned_bool, copy_if_host_bool, ref) */
+static ERL_NIF_TERM nif_dlpack_import_gpu_async(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 6) return enif_make_badarg(env);
+    DfmGpuDevice *d = NULL;
+    int req_ver = 0, copy_if_unaligned = 0, copy_if_host = 0;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d || !d->streams[0] ||
+        !parse_bool_term(argv[2], &req_ver) ||
+        !parse_bool_term(argv[3], &copy_if_unaligned) ||
+        !parse_bool_term(argv[4], &copy_if_host) ||
+        !enif_is_ref(env, argv[5])) {
+        return enif_make_badarg(env);
+    }
+
+    DfmDlpackCapsule *cap = NULL;
+    void *dlm = NULL;
+    int ver = req_ver;
+    if (enif_get_resource(env, argv[1], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap) && cap != NULL) {
+        if (!dlpack_capsule_try_claim(cap, DFM_CAP_CLAIMING)) {
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.already_consumed);
+        }
+        dlm = cap->ptr;
+        ver = cap->versioned;
+    } else {
+        ErlNifUInt64 raw_addr = 0;
+        if (!enif_get_uint64(env, argv[1], &raw_addr) || raw_addr == 0) {
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_dlpack);
+        }
+        dlm = (void *)(uintptr_t)raw_addr;
+    }
+
+    DfmDlParsed parsed;
+    int prc = dlpack_parse_and_validate(dlm, ver, &parsed);
+    if (prc != 0) {
+        ERL_NIF_TERM err;
+        if (prc == 2) {
+            const DLTensor *t = ver
+                ? &((const DLManagedTensorVersioned *)dlm)->dl_tensor
+                : &((const DLManagedTensor *)dlm)->dl_tensor;
+            err = make_error_tagged(
+                env, g_atoms.unsupported_dtype,
+                enif_make_tuple3(env, enif_make_uint(env, t->dtype.code),
+                                      enif_make_uint(env, t->dtype.bits),
+                                      enif_make_uint(env, t->dtype.lanes))
+            );
+        } else {
+            err = enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_dlpack);
+        }
+        if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        return err;
+    }
+
+    int32_t dev_type = parsed.tensor->device.device_type;
+    int32_t dev_id = parsed.tensor->device.device_id;
+
+    if (!parsed.contiguous) {
+        if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.non_contiguous);
+    }
+
+    int needs_copy = 0;
+    if (dev_type == kDLCUDA) {
+        if (strcmp(d->device_api, "cuda") != 0 || dev_id != d->device_id) {
+            if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.device_mismatch);
+        }
+    } else if (dev_type == kDLROCM) {
+        if (strcmp(d->device_api, "hip") != 0 || dev_id != d->device_id) {
+            if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.device_mismatch);
+        }
+    } else if (dev_type == kDLCPU) {
+        if (d->unified_mem) {
+            int aligned = (d->page_size <= 1) || ((parsed.eff_addr % (uint64_t)d->page_size) == 0);
+            if (parsed.total_bytes > 0 && !aligned) {
+                if (!copy_if_unaligned) {
+                    if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+                    return make_error_tagged(env, g_atoms.unaligned_pointer, enif_make_int64(env, d->page_size));
+                }
+                needs_copy = 1;
+            }
+        } else {
+            if (parsed.total_bytes > 0) {
+                if (!copy_if_host) {
+                    if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+                    return enif_make_tuple2(env, g_atoms.error, g_atoms.host_to_discrete_copy_required);
+                }
+                needs_copy = 1;
+            }
+        }
+    } else {
+        if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.unsupported_device);
+    }
+
+    uint8_t code = parsed.tensor->dtype.code;
+    uint8_t bits = parsed.tensor->dtype.bits;
+
+    if (parsed.total_bytes == 0) {
+        DfmGpuBuf *b = (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf));
+        if (!b) {
+            if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+            return make_error_binary(env, "out of memory");
+        }
+        enif_keep_resource(d);
+        b->dev = d;
+        b->backing = NULL;
+        b->nbytes = 0;
+        b->deallocated = 0;
+        ERL_NIF_TERM buf_term = enif_make_resource(env, b);
+        enif_release_resource(b);
+        ERL_NIF_TERM shape_term = make_shape_tuple(env, parsed.shape, parsed.ndim);
+        if (cap) {
+            cap->ptr = NULL;
+            atomic_store_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_release);
+        }
+        dfm_dlpack_call_deleter(dlm, ver);
+        return enif_make_tuple5(
+            env, g_atoms.ok, buf_term, shape_term,
+            enif_make_uint(env, code), enif_make_uint(env, bits)
+        );
+    }
+
+    if (needs_copy) {
+        int64_t ab = quantize_alloc_bytes(d, parsed.total_bytes);
+        int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
+        if (mem_limit > 0 && ab > mem_limit) {
+            if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+            return make_oom_error(env, 1, ab);
+        }
+    }
+
+    DfmGpuJob *job = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+    ErlNifEnv *jenv = job ? enif_alloc_env() : NULL;
+    if (!job || !jenv) {
+        if (jenv) enif_free_env(jenv);
+        free(job);
+        if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
+        return make_error_binary(env, "out of memory");
+    }
+
+    enif_keep_resource(d);
+    if (cap != NULL) {
+        enif_keep_resource(cap);
+    }
+    job->kind = DFM_JOB_FROM_DLPACK;
+    job->dev = d;
+    job->env = jenv;
+    enif_self(env, &job->caller);
+    job->ref = enif_make_copy(jenv, argv[5]);
+    job->u.from_dlpack.cap = cap;
+    job->u.from_dlpack.dlm = dlm;
+    job->u.from_dlpack.versioned = ver;
+    job->u.from_dlpack.eff_addr = parsed.eff_addr;
+    job->u.from_dlpack.nbytes = parsed.total_bytes;
+    job->u.from_dlpack.dl_device_type = dev_type;
+    job->u.from_dlpack.type_code = code;
+    job->u.from_dlpack.bits = bits;
+    job->u.from_dlpack.ndim = parsed.ndim;
+    if (parsed.ndim > 0) {
+        memcpy(job->u.from_dlpack.shape, parsed.shape, (size_t)parsed.ndim * sizeof(int64_t));
+    }
+    job->u.from_dlpack.copy_if_unaligned = copy_if_unaligned;
+    job->u.from_dlpack.copy_if_host = copy_if_host;
+    return dfm_gpu_submit_job(env, d->streams[0], job);
+}
+
 #ifdef DFM_NIF_TEST_HARNESS
 /* Full teardown helper used exclusively by standalone C sanitizer/LSan stress tests. */
 static void dfm_gpu_test_teardown_device(DfmGpuDevice *d) {
@@ -7362,6 +9909,7 @@ static void dfm_gpu_test_teardown_device(DfmGpuDevice *d) {
         s->tail = NULL;
         drain_retired_stream(s, 1);
         free_scratch_stream(s);
+        free_pinned_staging_stream(s);
     }
     drain_deferred_destroys(d);
     flush_pool(d);
@@ -7415,7 +9963,23 @@ static ErlNifFunc nif_funcs[] = {
     {"gpu_max_streams", 1, nif_gpu_max_streams, 0},
     {"gpu_get_stream", 2, nif_gpu_get_stream, 0},
     {"gpu_create_stream", 1, nif_gpu_create_stream, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"gpu_sync_stream_async", 2, nif_gpu_sync_stream_async, 0}
+    {"gpu_sync_stream_async", 2, nif_gpu_sync_stream_async, 0},
+    {"gpu_is_unified", 1, nif_gpu_is_unified, 0},
+    {"gpu_to_pointer_async", 3, nif_gpu_to_pointer_async, 0},
+    {"gpu_from_pointer_async", 6, nif_gpu_from_pointer_async, 0},
+    {"gpu_set_pinned_staging", 3, nif_gpu_set_pinned_staging, 0},
+    {"dlpack_from_cpu_binary", 5, nif_dlpack_from_cpu_binary, 0},
+    {"dlpack_from_gpu_async", 7, nif_dlpack_from_gpu_async, 0},
+    {"dlpack_capsule_address", 1, nif_dlpack_capsule_address, 0},
+    {"dlpack_capsule_take", 1, nif_dlpack_capsule_take, 0},
+    {"dlpack_capsule_mark_consumed", 1, nif_dlpack_capsule_mark_consumed, 0},
+    {"dlpack_capsule_consumed", 1, nif_dlpack_capsule_consumed, 0},
+    {"dlpack_inspect", 2, nif_dlpack_inspect, 0},
+    {"dlpack_import_cpu", 3, nif_dlpack_import_cpu, 0},
+    {"dlpack_import_cpu_strided", 3, nif_dlpack_import_cpu_strided, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"dlpack_claim_copy_strided_cpu", 2, nif_dlpack_claim_copy_strided_cpu, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"dlpack_finish_claimed", 3, nif_dlpack_finish_claimed, 0},
+    {"dlpack_import_gpu_async", 6, nif_dlpack_import_gpu_async, 0}
 };
 
 ERL_NIF_INIT(Elixir.DarkFlameMaster.NIF, nif_funcs, on_load, NULL, on_upgrade, NULL)
