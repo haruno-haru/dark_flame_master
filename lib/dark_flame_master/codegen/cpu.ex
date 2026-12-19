@@ -49,6 +49,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
       cast_helpers <>
         "\n" <> bfmmla_helper <> "\n" <> quant_helpers <> "\n" <> fa_helper <> "\n" <> body_code
 
+    uses_par_copy? = String.contains?(all_cpu_code, "_dfm_cpu_par_copy(")
+    par_copy_helper = if uses_par_copy?, do: emit_cpu_par_copy_helper(), else: ""
+    all_cpu_code = par_copy_helper <> "\n" <> all_cpu_code
+
     uses_par_range? = String.contains?(all_cpu_code, "_dfm_cpu_par_range(")
     par_helper = if uses_par_range?, do: emit_cpu_par_range_helper(), else: ""
     all_cpu_code = par_helper <> "\n" <> all_cpu_code
@@ -58,6 +62,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     uses_idx? = String.contains?(all_cpu_code, "Idx[")
     uses_atomic? = String.contains?(all_cpu_code, "Atomic[")
     uses_llvm_intrinsic? = String.contains?(all_cpu_code, "llvm_intrinsic[")
+    uses_bitcast? = uses_bitcast? or Regex.match?(~r/(?<!_)\bbitcast\[/, all_cpu_code)
     uses_stack_alloc? = String.contains?(all_cpu_code, "stack_allocation[")
     uses_ext_call? = String.contains?(all_cpu_code, "external_call[")
 
@@ -147,6 +152,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       imports,
       cpu_ctx_alias,
       par_helper,
+      par_copy_helper,
       helper_defs,
       cast_helpers,
       bfmmla_helper,
@@ -216,6 +222,48 @@ defmodule DarkFlameMaster.Codegen.CPU do
         pf(Int64(par_ctx_addr), Int64(total_items), Int64(chunk_size), Int64(nthreads), Int64(cb_addr), arg)
         _ = slot
         _ = cb_slot
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_par_copy_helper do
+    """
+    @no_inline
+    def _dfm_cpu_par_copy(
+        dst: Pointer[UInt8, MutAnyOrigin],
+        src: Pointer[UInt8, MutAnyOrigin],
+        nbytes: Int,
+        max_nw: Int,
+        par_fn: Int,
+        par_ctx: Int,
+    ):
+        var dst_addr = Int(dst)
+        var src_addr = Int(src)
+        if nbytes <= 0 or dst_addr == src_addr:
+            return
+        var du = UInt64(dst_addr)
+        var su = UInt64(src_addr)
+        var nu = UInt64(nbytes)
+        var disjoint = (du - su >= nu) if du > su else (su - du >= nu)
+        if disjoint and nbytes >= 131072 and max_nw > 1 and par_fn != 0:
+            var active_nw = min(max_nw, max(1, nbytes // 32768))
+            var chunk = max(32768, ((nbytes // active_nw) + 63) & ~63)
+            var ca = stack_allocation[2, Int64]()
+            ca[unsafe_offset=0] = Int64(dst_addr)
+            ca[unsafe_offset=1] = Int64(src_addr)
+            var ca_p = ca.unsafe_origin_cast[MutAnyOrigin]()
+
+            def _copy_cb(s64: Int64, e64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
+                var d = Int(ua[unsafe_offset=0])
+                var s = Int(ua[unsafe_offset=1])
+                var off = Int(s64)
+                var len_b = Int(e64 - s64)
+                if len_b > 0:
+                    _ = external_call["memmove", Int](d + off, s + off, len_b)
+
+            _dfm_cpu_par_range(par_fn, par_ctx, nbytes, chunk, active_nw, _copy_cb, ca_p)
+        else:
+            _ = external_call["memmove", Int](dst_addr, src_addr, nbytes)
     """
     |> String.trim_trailing()
   end
@@ -1874,20 +1922,95 @@ defmodule DarkFlameMaster.Codegen.CPU do
       first_arg = Types.to_compute("b_#{st.input}[unsafe_offset=_base]", st.input_type)
       next_arg = Types.to_compute("b_#{st.input}[unsafe_offset=#{elem_idx_expr}]", st.input_type)
 
-      """
-      #{header}
-          for _o in range(#{SymDim.to_mojo_int(st.size)}):
-              var _base = #{base_expr}
-              var _best_val = #{first_arg}
-              var _best_idx = 0
-              for _r in range(1, #{SymDim.to_mojo_int(red_size)}):
-                  var _v = #{next_arg}
-                  if #{cmp_cond}:
-                      _best_val = _v
-                      _best_idx = _r
-              b_#{st.out_node}[unsafe_offset=_o] = #{out_sc}(_best_idx)
-      """
-      |> String.trim_trailing()
+      red_size_e = SymDim.to_mojo_int(red_size)
+      dyn_red? = not is_integer(red_size)
+
+      simd_arg_ok? =
+        contiguous_suffix? and
+          st.input_type in [{:f, 32}, {:f, 16}, {:bf, 16}] and
+          (dyn_red? or red_size >= 9)
+
+      if simd_arg_ok? do
+        red_op = if st.op == :argmax, do: "reduce_max()", else: "reduce_min()"
+
+        vec_rel =
+          case {st.op, st.tie_break} do
+            {:argmax, :low} -> ">"
+            {:argmax, :high} -> ">="
+            {:argmin, :low} -> "<"
+            {:argmin, :high} -> "<="
+          end
+
+        zero_guard =
+          if dyn_red? do
+            "\n        if _arg_n <= 0:\n            b_#{st.out_node}[unsafe_offset=_o] = #{out_sc}(0)\n            continue"
+          else
+            ""
+          end
+
+        """
+        #{header}
+            for _o in range(#{SymDim.to_mojo_int(st.size)}):
+                var _arg_n = #{red_size_e}#{zero_guard}
+                var _base = _o * _arg_n
+                var _best_val = Float32(b_#{st.input}[unsafe_offset=_base])
+                var _best_idx = 0
+                var _r = 1
+                while _r + 8 <= _arg_n:
+                    var _v8 = b_#{st.input}.unsafe_load[width=8](_base + _r).cast[DType.float32]()
+                    if isnan(_v8).reduce_or() or (not isnan(_best_val) and (_v8.#{red_op} #{vec_rel} _best_val)):
+                        for _k in range(8):
+                            var _v = _v8[_k]
+                            if #{cmp_cond}:
+                                _best_val = _v
+                                _best_idx = _r + _k
+                    _r += 8
+                while _r < _arg_n:
+                    var _v = Float32(b_#{st.input}[unsafe_offset=_base + _r])
+                    if #{cmp_cond}:
+                        _best_val = _v
+                        _best_idx = _r
+                    _r += 1
+                b_#{st.out_node}[unsafe_offset=_o] = #{out_sc}(_best_idx)
+        """
+        |> String.trim_trailing()
+      else
+        if dyn_red? do
+          """
+          #{header}
+              for _o in range(#{SymDim.to_mojo_int(st.size)}):
+                  var _arg_n = #{red_size_e}
+                  if _arg_n <= 0:
+                      b_#{st.out_node}[unsafe_offset=_o] = #{out_sc}(0)
+                      continue
+                  var _base = #{base_expr}
+                  var _best_val = #{first_arg}
+                  var _best_idx = 0
+                  for _r in range(1, _arg_n):
+                      var _v = #{next_arg}
+                      if #{cmp_cond}:
+                          _best_val = _v
+                          _best_idx = _r
+                  b_#{st.out_node}[unsafe_offset=_o] = #{out_sc}(_best_idx)
+          """
+          |> String.trim_trailing()
+        else
+          """
+          #{header}
+              for _o in range(#{SymDim.to_mojo_int(st.size)}):
+                  var _base = #{base_expr}
+                  var _best_val = #{first_arg}
+                  var _best_idx = 0
+                  for _r in range(1, #{red_size_e}):
+                      var _v = #{next_arg}
+                      if #{cmp_cond}:
+                          _best_val = _v
+                          _best_idx = _r
+                  b_#{st.out_node}[unsafe_offset=_o] = #{out_sc}(_best_idx)
+          """
+          |> String.trim_trailing()
+        end
+      end
     end
   end
 
@@ -5276,7 +5399,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       base_copy_lines = [
         "    var _ptot_#{st.id} = #{size_e}",
         "    if _ptot_#{st.id} > 0 and Int(b_#{st.out_node}) != Int(b_#{st.target}):",
-        "        _ = external_call[\"memmove\", Int](Int(b_#{st.out_node}), Int(b_#{st.target}), _ptot_#{st.id} * #{bw})"
+        "        _dfm_cpu_par_copy(b_#{st.out_node}.unsafe_bitcast[UInt8](), b_#{st.target}.unsafe_bitcast[UInt8](), _ptot_#{st.id} * #{bw}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)"
       ]
 
       slice_write_lines =
@@ -6260,6 +6383,1354 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_cpu_quant_matmul_helper do
     """
+    @always_inline
+    def _dfm_arm64_sdot(
+        acc: SIMD[DType.int32, 4],
+        a: SIMD[DType.int8, 16],
+        b: SIMD[DType.int8, 16],
+    ) -> SIMD[DType.int32, 4]:
+        comptime if CompilationTarget.has_neon():
+            comptime if CompilationTarget._has_feature["dotprod"]():
+                return llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](acc, a, b)
+            else:
+                return acc
+        else:
+            return acc
+
+    @always_inline
+    def _dfm_arm64_smmla(
+        acc: SIMD[DType.int32, 4],
+        a: SIMD[DType.int8, 16],
+        b: SIMD[DType.int8, 16],
+    ) -> SIMD[DType.int32, 4]:
+        comptime if CompilationTarget.has_neon():
+            comptime if CompilationTarget._has_feature["i8mm"]():
+                return llvm_intrinsic["llvm.aarch64.neon.smmla.v4i32.v16i8", SIMD[DType.int32, 4]](acc, a, b)
+            else:
+                return acc
+        else:
+            return acc
+
+    @always_inline
+    def _dfm_qmm_combine_q16_vec[
+        BITS: Int, HAS_BIAS: Bool
+    ](
+        h: SIMD[DType.int32, 4],
+        l: SIMD[DType.int32, 4],
+        vs: SIMD[DType.int32, 4],
+    ) -> SIMD[DType.float32, 4]:
+        var qi = (h << SIMD[DType.int32, 4](8)) + l
+        comptime if BITS == 4:
+            comptime if not HAS_BIAS:
+                qi -= vs << SIMD[DType.int32, 4](3)
+        else:
+            comptime if HAS_BIAS:
+                qi += vs << SIMD[DType.int32, 4](7)
+        return qi.cast[DType.float32]()
+
+    @always_inline
+    def _dfm_qmm_combine_q16_scalar[
+        BITS: Int, HAS_BIAS: Bool
+    ](
+        h: SIMD[DType.int32, 4],
+        l: SIMD[DType.int32, 4],
+        vis: Int32,
+    ) -> Float32:
+        var qi = (h.reduce_add() << 8) + l.reduce_add()
+        comptime if BITS == 4:
+            comptime if not HAS_BIAS:
+                qi -= vis << 3
+        else:
+            comptime if HAS_BIAS:
+                qi += vis << 7
+        return Float32(qi)
+
+    @always_inline
+    def _dfm_qmm_pack_smmla_pair[BITS: Int, GROUP_SIZE: Int](
+        wbp: Pointer[UInt8, MutAnyOrigin],
+        r0: Int,
+        r1: Int,
+        wb_stride: Int,
+        g_off: Int,
+        wp: Pointer[Int8, MutAnyOrigin],
+        base: Int,
+    ):
+        comptime if BITS == 4:
+            comptime MASK0F = SIMD[DType.uint8, 16](0x0F)
+            comptime SH4 = SIMD[DType.uint8, 16](4)
+            comptime BLKS = GROUP_SIZE >> 5
+            var row0_off = r0 * wb_stride + g_off
+            var row1_off = r1 * wb_stride + g_off
+            for c_blk in range(BLKS):
+                var bo = c_blk << 4
+                var dst_e = base + (c_blk << 5)
+                var dst_o = base + GROUP_SIZE + (c_blk << 5)
+                var b0 = wbp.unsafe_load[width=16](row0_off + bo)
+                var b1 = wbp.unsafe_load[width=16](row1_off + bo)
+                var e0 = (b0 & MASK0F).cast[DType.int8]()
+                var o0 = (b0 >> SH4).cast[DType.int8]()
+                var e1 = (b1 & MASK0F).cast[DType.int8]()
+                var o1 = (b1 >> SH4).cast[DType.int8]()
+                wp.unsafe_store[width=8](dst_e + 0, e0.slice[8, offset=0]())
+                wp.unsafe_store[width=8](dst_e + 8, e1.slice[8, offset=0]())
+                wp.unsafe_store[width=8](dst_e + 16, e0.slice[8, offset=8]())
+                wp.unsafe_store[width=8](dst_e + 24, e1.slice[8, offset=8]())
+                wp.unsafe_store[width=8](dst_o + 0, o0.slice[8, offset=0]())
+                wp.unsafe_store[width=8](dst_o + 8, o1.slice[8, offset=0]())
+                wp.unsafe_store[width=8](dst_o + 16, o0.slice[8, offset=8]())
+                wp.unsafe_store[width=8](dst_o + 24, o1.slice[8, offset=8]())
+        else:
+            comptime X80 = SIMD[DType.uint8, 16](0x80)
+            comptime BLKS = GROUP_SIZE >> 4
+            var row0_off = r0 * wb_stride + g_off
+            var row1_off = r1 * wb_stride + g_off
+            for c_blk in range(BLKS):
+                var bo = c_blk << 4
+                var dst = base + (c_blk << 5)
+                var q0 = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](row0_off + bo) ^ X80)
+                var q1 = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](row1_off + bo) ^ X80)
+                wp.unsafe_store[width=8](dst + 0, q0.slice[8, offset=0]())
+                wp.unsafe_store[width=8](dst + 8, q1.slice[8, offset=0]())
+                wp.unsafe_store[width=8](dst + 16, q0.slice[8, offset=8]())
+                wp.unsafe_store[width=8](dst + 24, q1.slice[8, offset=8]())
+
+    @no_inline
+    def _dfm_cpu_qmm_q16_decode[
+        XT: DType,
+        ST: DType,
+        OT: DType,
+        BITS: Int,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+        HAS_RES: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        wb_ptr: Pointer[UInt8, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        res_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        m_total: Int,
+        n_out: Int,
+        k_in: Int,
+        num_groups: Int,
+        nw: Int,
+        par_fn: Int,
+        par_ctx: Int,
+    ) -> Bool:
+        comptime if CompilationTarget.has_neon():
+            comptime if CompilationTarget._has_feature["dotprod"]() and (XT == DType.float16 or XT == DType.bfloat16) and (OT == DType.float16 or OT == DType.bfloat16) and (BITS == 4 or BITS == 8) and GROUP_SIZE >= 32 and (GROUP_SIZE % 32) == 0 and GROUP_SIZE <= 256:
+                comptime Q16_MAX = Float32(32639.0)
+                comptime Q16_LO = SIMD[DType.int32, 8](-32639)
+                comptime Q16_HI = SIMD[DType.int32, 8](32639)
+                comptime Q16_HALF = SIMD[DType.int32, 8](128)
+                comptime Q16_SH = SIMD[DType.int32, 8](8)
+                comptime DR_LIMIT = Float32(64.0) if (XT == DType.float16 or OT == DType.float16) else Float32(256.0)
+                comptime NEED_VIS = (BITS == 4 and not HAS_BIAS) or (BITS == 8 and HAS_BIAS)
+                var half_k = k_in >> 1
+                var x_elems = m_total * k_in
+                var total_grp = m_total * num_groups
+                var q_stk = stack_allocation[8192, Int8]()
+                var xs_stk = stack_allocation[256, Float32]()
+                var vis_stk = stack_allocation[128, Int32]()
+                var use_stk = (x_elems <= 4096) and (total_grp <= 128)
+                var heap_q = List[Int8]()
+                var heap_xs = List[Float32]()
+                var heap_vis = List[Int32]()
+                var q_base = q_stk.unsafe_origin_cast[MutAnyOrigin]()
+                var xs_base = xs_stk.unsafe_origin_cast[MutAnyOrigin]()
+                var vis_ptr = vis_stk.unsafe_origin_cast[MutAnyOrigin]()
+                if not use_stk:
+                    heap_q = List[Int8](length=2 * x_elems, fill=Int8(0))
+                    heap_xs = List[Float32](length=2 * total_grp, fill=Float32(0.0))
+                    q_base = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(heap_q.unsafe_ptr()))
+                    xs_base = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(heap_xs.unsafe_ptr()))
+                    comptime if NEED_VIS:
+                        heap_vis = List[Int32](length=total_grp, fill=Int32(0))
+                        vis_ptr = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(heap_vis.unsafe_ptr()))
+
+                var xeh_ptr = q_base
+                var xoh_ptr = q_base.unsafe_offset(m_total * half_k) if BITS == 4 else q_base
+                var xel_ptr = q_base.unsafe_offset(2 * m_total * half_k) if BITS == 4 else q_base.unsafe_offset(x_elems)
+                var xol_ptr = q_base.unsafe_offset(3 * m_total * half_k) if BITS == 4 else q_base.unsafe_offset(x_elems)
+                var xsc_ptr = xs_base
+                var xsum_ptr = xs_base.unsafe_offset(total_grp)
+
+                for m in range(m_total):
+                    var x_base = m * k_in
+                    var xm_half = m * half_k
+                    var xm_grp = m * num_groups
+                    for g in range(num_groups):
+                        var g_k = g * GROUP_SIZE
+                        var amax_v = SIMD[DType.float32, 8](0.0)
+                        var xsum_v = SIMD[DType.float32, 8](0.0)
+                        var asum_v = SIMD[DType.float32, 8](0.0)
+                        var i = 0
+                        while i < GROUP_SIZE:
+                            var xv = x_ptr.unsafe_load[width=8](x_base + g_k + i).cast[DType.float32]()
+                            xsum_v += xv
+                            var axv = abs(xv)
+                            asum_v += axv
+                            amax_v = max(amax_v, axv)
+                            i += 8
+                        var amax = amax_v.reduce_max()
+                        var x_sum = xsum_v.reduce_add()
+                        var sum_abs = asum_v.reduce_add()
+                        var sum_other = sum_abs - amax
+                        if (
+                            not (x_sum == x_sum)
+                            or not (amax == amax)
+                            or not (sum_abs == sum_abs)
+                            or amax > Float32(32768.0)
+                            or (amax > Float32(0.0) and amax < Float32(1.0e-30))
+                            or (sum_other > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_other)
+                        ):
+                            _ = heap_q^
+                            _ = heap_xs^
+                            _ = heap_vis^
+                            return False
+                        var x_sc = amax / Q16_MAX if amax > Float32(0.0) else Float32(0.0)
+                        var inv = Q16_MAX / amax if amax > Float32(0.0) else Float32(0.0)
+                        xsc_ptr[unsafe_offset=xm_grp + g] = x_sc
+                        xsum_ptr[unsafe_offset=xm_grp + g] = x_sum
+
+                        comptime if BITS == 4:
+                            var vis_v = SIMD[DType.int32, 8](0)
+                            var j = 0
+                            while j < GROUP_SIZE:
+                                var v0 = x_ptr.unsafe_load[width=8](x_base + g_k + j).cast[DType.float32]()
+                                var v1 = x_ptr.unsafe_load[width=8](x_base + g_k + j + 8).cast[DType.float32]()
+                                var dd0 = v0.deinterleave()
+                                var dd1 = v1.deinterleave()
+                                var ve = dd0[0].join(dd1[0]) * inv
+                                var vo = dd0[1].join(dd1[1]) * inv
+                                var ae = ve.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                var ao = vo.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                var vie = min(max((ve + ae).cast[DType.int32](), Q16_LO), Q16_HI)
+                                var vio = min(max((vo + ao).cast[DType.int32](), Q16_LO), Q16_HI)
+                                comptime if NEED_VIS:
+                                    vis_v += vie + vio
+                                var he = (vie + Q16_HALF) >> Q16_SH
+                                var le = vie - (he << Q16_SH)
+                                var ho = (vio + Q16_HALF) >> Q16_SH
+                                var lo = vio - (ho << Q16_SH)
+                                var boff = (g_k + j) >> 1
+                                xeh_ptr.unsafe_store[width=8](xm_half + boff, he.cast[DType.int8]())
+                                xel_ptr.unsafe_store[width=8](xm_half + boff, le.cast[DType.int8]())
+                                xoh_ptr.unsafe_store[width=8](xm_half + boff, ho.cast[DType.int8]())
+                                xol_ptr.unsafe_store[width=8](xm_half + boff, lo.cast[DType.int8]())
+                                j += 16
+                            comptime if NEED_VIS:
+                                vis_ptr[unsafe_offset=xm_grp + g] = vis_v.reduce_add()
+                        else:
+                            var vis_v = SIMD[DType.int32, 8](0)
+                            var j = 0
+                            while j < GROUP_SIZE:
+                                var vf = x_ptr.unsafe_load[width=8](x_base + g_k + j).cast[DType.float32]() * inv
+                                var af = vf.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                var vi = min(max((vf + af).cast[DType.int32](), Q16_LO), Q16_HI)
+                                comptime if NEED_VIS:
+                                    vis_v += vi
+                                var hi = (vi + Q16_HALF) >> Q16_SH
+                                var lo = vi - (hi << Q16_SH)
+                                xeh_ptr.unsafe_store[width=8](x_base + g_k + j, hi.cast[DType.int8]())
+                                xel_ptr.unsafe_store[width=8](x_base + g_k + j, lo.cast[DType.int8]())
+                                j += 8
+                            comptime if NEED_VIS:
+                                vis_ptr[unsafe_offset=xm_grp + g] = vis_v.reduce_add()
+
+                var da = stack_allocation[16, Int64]()
+                da[unsafe_offset=0] = Int64(Int(xeh_ptr))
+                da[unsafe_offset=1] = Int64(Int(xoh_ptr))
+                da[unsafe_offset=2] = Int64(Int(xel_ptr))
+                da[unsafe_offset=3] = Int64(Int(xol_ptr))
+                da[unsafe_offset=4] = Int64(Int(xsc_ptr))
+                da[unsafe_offset=5] = Int64(Int(xsum_ptr))
+                da[unsafe_offset=6] = Int64(Int(wb_ptr))
+                da[unsafe_offset=7] = Int64(Int(s_ptr))
+                da[unsafe_offset=8] = Int64(Int(b_ptr))
+                da[unsafe_offset=9] = Int64(Int(res_ptr))
+                da[unsafe_offset=10] = Int64(Int(out_ptr))
+                da[unsafe_offset=11] = Int64(m_total)
+                da[unsafe_offset=12] = Int64(n_out)
+                da[unsafe_offset=13] = Int64(k_in)
+                da[unsafe_offset=14] = Int64(num_groups)
+                da[unsafe_offset=15] = Int64(Int(vis_ptr))
+                var da_p = da.unsafe_origin_cast[MutAnyOrigin]()
+
+                def _decode_q16_cb(ns64: Int64, ne64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
+                    comptime MASK0F = SIMD[DType.uint8, 16](0x0F)
+                    comptime SH4 = SIMD[DType.uint8, 16](4)
+                    comptime X80 = SIMD[DType.uint8, 16](0x80)
+                    var xeh_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
+                    var xoh_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
+                    var xel_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=2]))
+                    var xol_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=3]))
+                    var xsc_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=4]))
+                    var xs_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=5]))
+                    var wbp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=6]))
+                    var sp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=7]))
+                    var bp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=8]))
+                    var rp = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=9]))
+                    var op = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=10]))
+                    var mt = Int(ua[unsafe_offset=11])
+                    var no = Int(ua[unsafe_offset=12])
+                    var ki = Int(ua[unsafe_offset=13])
+                    var ng = Int(ua[unsafe_offset=14])
+                    var vis_p = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=15]))
+                    var hk = ki >> 1
+                    var n = Int(ns64)
+                    var ne = Int(ne64)
+
+                    while n + 4 <= ne:
+                        var g0 = n * ng
+                        var g1 = (n + 1) * ng
+                        var g2 = (n + 2) * ng
+                        var g3 = (n + 3) * ng
+                        comptime if BITS == 4:
+                            var wb0 = n * hk
+                            var wb1 = (n + 1) * hk
+                            var wb2 = (n + 2) * hk
+                            var wb3 = (n + 3) * hk
+                            for m in range(mt):
+                                var xm_half = m * hk
+                                var xm_grp = m * ng
+                                var acc0 = Float32(0.0)
+                                var acc1 = Float32(0.0)
+                                var acc2 = Float32(0.0)
+                                var acc3 = Float32(0.0)
+                                for g in range(ng):
+                                    var g_boff = g * (GROUP_SIZE >> 1)
+                                    var h00 = SIMD[DType.int32, 4](0); var h01 = SIMD[DType.int32, 4](0)
+                                    var l00 = SIMD[DType.int32, 4](0); var l01 = SIMD[DType.int32, 4](0)
+                                    var h10 = SIMD[DType.int32, 4](0); var h11 = SIMD[DType.int32, 4](0)
+                                    var l10 = SIMD[DType.int32, 4](0); var l11 = SIMD[DType.int32, 4](0)
+                                    var h20 = SIMD[DType.int32, 4](0); var h21 = SIMD[DType.int32, 4](0)
+                                    var l20 = SIMD[DType.int32, 4](0); var l21 = SIMD[DType.int32, 4](0)
+                                    var h30 = SIMD[DType.int32, 4](0); var h31 = SIMD[DType.int32, 4](0)
+                                    var l30 = SIMD[DType.int32, 4](0); var l31 = SIMD[DType.int32, 4](0)
+                                    var i = 0
+                                    while i < (GROUP_SIZE >> 1):
+                                        var boff = g_boff + i
+                                        var xeh = xeh_p.unsafe_load[width=16](xm_half + boff)
+                                        var xoh = xoh_p.unsafe_load[width=16](xm_half + boff)
+                                        var xel = xel_p.unsafe_load[width=16](xm_half + boff)
+                                        var xol = xol_p.unsafe_load[width=16](xm_half + boff)
+
+                                        var b0 = wbp.unsafe_load[width=16](wb0 + boff)
+                                        var q0e = (b0 & MASK0F).cast[DType.int8]()
+                                        var q0o = (b0 >> SH4).cast[DType.int8]()
+                                        h00 = _dfm_arm64_sdot(h00, xeh, q0e); h01 = _dfm_arm64_sdot(h01, xoh, q0o)
+                                        l00 = _dfm_arm64_sdot(l00, xel, q0e); l01 = _dfm_arm64_sdot(l01, xol, q0o)
+
+                                        var b1 = wbp.unsafe_load[width=16](wb1 + boff)
+                                        var q1e = (b1 & MASK0F).cast[DType.int8]()
+                                        var q1o = (b1 >> SH4).cast[DType.int8]()
+                                        h10 = _dfm_arm64_sdot(h10, xeh, q1e); h11 = _dfm_arm64_sdot(h11, xoh, q1o)
+                                        l10 = _dfm_arm64_sdot(l10, xel, q1e); l11 = _dfm_arm64_sdot(l11, xol, q1o)
+
+                                        var b2 = wbp.unsafe_load[width=16](wb2 + boff)
+                                        var q2e = (b2 & MASK0F).cast[DType.int8]()
+                                        var q2o = (b2 >> SH4).cast[DType.int8]()
+                                        h20 = _dfm_arm64_sdot(h20, xeh, q2e); h21 = _dfm_arm64_sdot(h21, xoh, q2o)
+                                        l20 = _dfm_arm64_sdot(l20, xel, q2e); l21 = _dfm_arm64_sdot(l21, xol, q2o)
+
+                                        var b3 = wbp.unsafe_load[width=16](wb3 + boff)
+                                        var q3e = (b3 & MASK0F).cast[DType.int8]()
+                                        var q3o = (b3 >> SH4).cast[DType.int8]()
+                                        h30 = _dfm_arm64_sdot(h30, xeh, q3e); h31 = _dfm_arm64_sdot(h31, xoh, q3o)
+                                        l30 = _dfm_arm64_sdot(l30, xel, q3e); l31 = _dfm_arm64_sdot(l31, xol, q3o)
+                                        i += 16
+
+                                    var vis = Int32(0)
+                                    comptime if NEED_VIS:
+                                        vis = vis_p[unsafe_offset=xm_grp + g]
+                                    var q0 = _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h00 + h01, l00 + l01, vis)
+                                    var q1 = _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h10 + h11, l10 + l11, vis)
+                                    var q2 = _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h20 + h21, l20 + l21, vis)
+                                    var q3 = _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h30 + h31, l30 + l31, vis)
+                                    var x_sc = xsc_p[unsafe_offset=xm_grp + g]
+                                    var sc0 = Float32(sp[unsafe_offset=g0 + g])
+                                    var sc1 = Float32(sp[unsafe_offset=g1 + g])
+                                    var sc2 = Float32(sp[unsafe_offset=g2 + g])
+                                    var sc3 = Float32(sp[unsafe_offset=g3 + g])
+                                    comptime if HAS_BIAS:
+                                        var x_sum = xs_p[unsafe_offset=xm_grp + g]
+                                        acc0 += sc0 * (x_sc * q0) + Float32(bp[unsafe_offset=g0 + g]) * x_sum
+                                        acc1 += sc1 * (x_sc * q1) + Float32(bp[unsafe_offset=g1 + g]) * x_sum
+                                        acc2 += sc2 * (x_sc * q2) + Float32(bp[unsafe_offset=g2 + g]) * x_sum
+                                        acc3 += sc3 * (x_sc * q3) + Float32(bp[unsafe_offset=g3 + g]) * x_sum
+                                    else:
+                                        acc0 += sc0 * (x_sc * q0)
+                                        acc1 += sc1 * (x_sc * q1)
+                                        acc2 += sc2 * (x_sc * q2)
+                                        acc3 += sc3 * (x_sc * q3)
+                                var ob = m * no + n
+                                comptime if HAS_RES:
+                                    op[unsafe_offset=ob + 0] = Scalar[OT](acc0 + Float32(rp[unsafe_offset=ob + 0]))
+                                    op[unsafe_offset=ob + 1] = Scalar[OT](acc1 + Float32(rp[unsafe_offset=ob + 1]))
+                                    op[unsafe_offset=ob + 2] = Scalar[OT](acc2 + Float32(rp[unsafe_offset=ob + 2]))
+                                    op[unsafe_offset=ob + 3] = Scalar[OT](acc3 + Float32(rp[unsafe_offset=ob + 3]))
+                                else:
+                                    op[unsafe_offset=ob + 0] = Scalar[OT](acc0)
+                                    op[unsafe_offset=ob + 1] = Scalar[OT](acc1)
+                                    op[unsafe_offset=ob + 2] = Scalar[OT](acc2)
+                                    op[unsafe_offset=ob + 3] = Scalar[OT](acc3)
+                        else:
+                            var wb0 = n * ki
+                            var wb1 = (n + 1) * ki
+                            var wb2 = (n + 2) * ki
+                            var wb3 = (n + 3) * ki
+                            for m in range(mt):
+                                var x_base = m * ki
+                                var xm_grp = m * ng
+                                var acc0 = Float32(0.0)
+                                var acc1 = Float32(0.0)
+                                var acc2 = Float32(0.0)
+                                var acc3 = Float32(0.0)
+                                for g in range(ng):
+                                    var g_k = g * GROUP_SIZE
+                                    var h00 = SIMD[DType.int32, 4](0); var h01 = SIMD[DType.int32, 4](0)
+                                    var l00 = SIMD[DType.int32, 4](0); var l01 = SIMD[DType.int32, 4](0)
+                                    var h10 = SIMD[DType.int32, 4](0); var h11 = SIMD[DType.int32, 4](0)
+                                    var l10 = SIMD[DType.int32, 4](0); var l11 = SIMD[DType.int32, 4](0)
+                                    var h20 = SIMD[DType.int32, 4](0); var h21 = SIMD[DType.int32, 4](0)
+                                    var l20 = SIMD[DType.int32, 4](0); var l21 = SIMD[DType.int32, 4](0)
+                                    var h30 = SIMD[DType.int32, 4](0); var h31 = SIMD[DType.int32, 4](0)
+                                    var l30 = SIMD[DType.int32, 4](0); var l31 = SIMD[DType.int32, 4](0)
+                                    var i = 0
+                                    while i < GROUP_SIZE:
+                                        var xh0 = xeh_p.unsafe_load[width=16](x_base + g_k + i)
+                                        var xh1 = xeh_p.unsafe_load[width=16](x_base + g_k + i + 16)
+                                        var xl0 = xel_p.unsafe_load[width=16](x_base + g_k + i)
+                                        var xl1 = xel_p.unsafe_load[width=16](x_base + g_k + i + 16)
+
+                                        var q0a = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](wb0 + g_k + i) ^ X80)
+                                        var q0b = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](wb0 + g_k + i + 16) ^ X80)
+                                        h00 = _dfm_arm64_sdot(h00, xh0, q0a); h01 = _dfm_arm64_sdot(h01, xh1, q0b)
+                                        l00 = _dfm_arm64_sdot(l00, xl0, q0a); l01 = _dfm_arm64_sdot(l01, xl1, q0b)
+
+                                        var q1a = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](wb1 + g_k + i) ^ X80)
+                                        var q1b = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](wb1 + g_k + i + 16) ^ X80)
+                                        h10 = _dfm_arm64_sdot(h10, xh0, q1a); h11 = _dfm_arm64_sdot(h11, xh1, q1b)
+                                        l10 = _dfm_arm64_sdot(l10, xl0, q1a); l11 = _dfm_arm64_sdot(l11, xl1, q1b)
+
+                                        var q2a = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](wb2 + g_k + i) ^ X80)
+                                        var q2b = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](wb2 + g_k + i + 16) ^ X80)
+                                        h20 = _dfm_arm64_sdot(h20, xh0, q2a); h21 = _dfm_arm64_sdot(h21, xh1, q2b)
+                                        l20 = _dfm_arm64_sdot(l20, xl0, q2a); l21 = _dfm_arm64_sdot(l21, xl1, q2b)
+
+                                        var q3a = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](wb3 + g_k + i) ^ X80)
+                                        var q3b = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](wb3 + g_k + i + 16) ^ X80)
+                                        h30 = _dfm_arm64_sdot(h30, xh0, q3a); h31 = _dfm_arm64_sdot(h31, xh1, q3b)
+                                        l30 = _dfm_arm64_sdot(l30, xl0, q3a); l31 = _dfm_arm64_sdot(l31, xl1, q3b)
+                                        i += 32
+
+                                    var vis = Int32(0)
+                                    comptime if NEED_VIS:
+                                        vis = vis_p[unsafe_offset=xm_grp + g]
+                                    var q0 = _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h00 + h01, l00 + l01, vis)
+                                    var q1 = _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h10 + h11, l10 + l11, vis)
+                                    var q2 = _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h20 + h21, l20 + l21, vis)
+                                    var q3 = _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h30 + h31, l30 + l31, vis)
+                                    var x_sc = xsc_p[unsafe_offset=xm_grp + g]
+                                    var sc0 = Float32(sp[unsafe_offset=g0 + g])
+                                    var sc1 = Float32(sp[unsafe_offset=g1 + g])
+                                    var sc2 = Float32(sp[unsafe_offset=g2 + g])
+                                    var sc3 = Float32(sp[unsafe_offset=g3 + g])
+                                    comptime if HAS_BIAS:
+                                        var x_sum = xs_p[unsafe_offset=xm_grp + g]
+                                        acc0 += sc0 * (x_sc * q0) + Float32(bp[unsafe_offset=g0 + g]) * x_sum
+                                        acc1 += sc1 * (x_sc * q1) + Float32(bp[unsafe_offset=g1 + g]) * x_sum
+                                        acc2 += sc2 * (x_sc * q2) + Float32(bp[unsafe_offset=g2 + g]) * x_sum
+                                        acc3 += sc3 * (x_sc * q3) + Float32(bp[unsafe_offset=g3 + g]) * x_sum
+                                    else:
+                                        acc0 += sc0 * (x_sc * q0)
+                                        acc1 += sc1 * (x_sc * q1)
+                                        acc2 += sc2 * (x_sc * q2)
+                                        acc3 += sc3 * (x_sc * q3)
+                                var ob = m * no + n
+                                comptime if HAS_RES:
+                                    op[unsafe_offset=ob + 0] = Scalar[OT](acc0 + Float32(rp[unsafe_offset=ob + 0]))
+                                    op[unsafe_offset=ob + 1] = Scalar[OT](acc1 + Float32(rp[unsafe_offset=ob + 1]))
+                                    op[unsafe_offset=ob + 2] = Scalar[OT](acc2 + Float32(rp[unsafe_offset=ob + 2]))
+                                    op[unsafe_offset=ob + 3] = Scalar[OT](acc3 + Float32(rp[unsafe_offset=ob + 3]))
+                                else:
+                                    op[unsafe_offset=ob + 0] = Scalar[OT](acc0)
+                                    op[unsafe_offset=ob + 1] = Scalar[OT](acc1)
+                                    op[unsafe_offset=ob + 2] = Scalar[OT](acc2)
+                                    op[unsafe_offset=ob + 3] = Scalar[OT](acc3)
+                        n += 4
+
+                    while n < ne:
+                        var w_g_base = n * ng
+                        comptime if BITS == 4:
+                            var w_b_base = n * hk
+                            for m in range(mt):
+                                var xm_half = m * hk
+                                var xm_grp = m * ng
+                                var acc = Float32(0.0)
+                                for g in range(ng):
+                                    var g_boff = g * (GROUP_SIZE >> 1)
+                                    var h0 = SIMD[DType.int32, 4](0); var h1 = SIMD[DType.int32, 4](0)
+                                    var l0 = SIMD[DType.int32, 4](0); var l1 = SIMD[DType.int32, 4](0)
+                                    var i = 0
+                                    while i < (GROUP_SIZE >> 1):
+                                        var boff = g_boff + i
+                                        var b = wbp.unsafe_load[width=16](w_b_base + boff)
+                                        var qe = (b & MASK0F).cast[DType.int8]()
+                                        var qo = (b >> SH4).cast[DType.int8]()
+                                        h0 = _dfm_arm64_sdot(h0, xeh_p.unsafe_load[width=16](xm_half + boff), qe)
+                                        h1 = _dfm_arm64_sdot(h1, xoh_p.unsafe_load[width=16](xm_half + boff), qo)
+                                        l0 = _dfm_arm64_sdot(l0, xel_p.unsafe_load[width=16](xm_half + boff), qe)
+                                        l1 = _dfm_arm64_sdot(l1, xol_p.unsafe_load[width=16](xm_half + boff), qo)
+                                        i += 16
+                                    var vis = Int32(0)
+                                    comptime if NEED_VIS:
+                                        vis = vis_p[unsafe_offset=xm_grp + g]
+                                    var qv = _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h0 + h1, l0 + l1, vis)
+                                    var x_sc = xsc_p[unsafe_offset=xm_grp + g]
+                                    var sc = Float32(sp[unsafe_offset=w_g_base + g])
+                                    comptime if HAS_BIAS:
+                                        acc += sc * (x_sc * qv) + Float32(bp[unsafe_offset=w_g_base + g]) * xs_p[unsafe_offset=xm_grp + g]
+                                    else:
+                                        acc += sc * (x_sc * qv)
+                                var ob = m * no + n
+                                comptime if HAS_RES:
+                                    op[unsafe_offset=ob] = Scalar[OT](acc + Float32(rp[unsafe_offset=ob]))
+                                else:
+                                    op[unsafe_offset=ob] = Scalar[OT](acc)
+                        else:
+                            var w_b_base = n * ki
+                            for m in range(mt):
+                                var x_base = m * ki
+                                var xm_grp = m * ng
+                                var acc = Float32(0.0)
+                                for g in range(ng):
+                                    var g_k = g * GROUP_SIZE
+                                    var h0 = SIMD[DType.int32, 4](0); var h1 = SIMD[DType.int32, 4](0)
+                                    var l0 = SIMD[DType.int32, 4](0); var l1 = SIMD[DType.int32, 4](0)
+                                    var i = 0
+                                    while i < GROUP_SIZE:
+                                        var qa = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](w_b_base + g_k + i) ^ X80)
+                                        var qb = bitcast[DType.int8, 16](wbp.unsafe_load[width=16](w_b_base + g_k + i + 16) ^ X80)
+                                        h0 = _dfm_arm64_sdot(h0, xeh_p.unsafe_load[width=16](x_base + g_k + i), qa)
+                                        h1 = _dfm_arm64_sdot(h1, xeh_p.unsafe_load[width=16](x_base + g_k + i + 16), qb)
+                                        l0 = _dfm_arm64_sdot(l0, xel_p.unsafe_load[width=16](x_base + g_k + i), qa)
+                                        l1 = _dfm_arm64_sdot(l1, xel_p.unsafe_load[width=16](x_base + g_k + i + 16), qb)
+                                        i += 32
+                                    var vis = Int32(0)
+                                    comptime if NEED_VIS:
+                                        vis = vis_p[unsafe_offset=xm_grp + g]
+                                    var qv = _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h0 + h1, l0 + l1, vis)
+                                    var x_sc = xsc_p[unsafe_offset=xm_grp + g]
+                                    var sc = Float32(sp[unsafe_offset=w_g_base + g])
+                                    comptime if HAS_BIAS:
+                                        acc += sc * (x_sc * qv) + Float32(bp[unsafe_offset=w_g_base + g]) * xs_p[unsafe_offset=xm_grp + g]
+                                    else:
+                                        acc += sc * (x_sc * qv)
+                                var ob = m * no + n
+                                comptime if HAS_RES:
+                                    op[unsafe_offset=ob] = Scalar[OT](acc + Float32(rp[unsafe_offset=ob]))
+                                else:
+                                    op[unsafe_offset=ob] = Scalar[OT](acc)
+                        n += 1
+
+                if n_out >= 16 and nw > 1:
+                    var chunk_rows = max(16, (((n_out // (nw * 4)) + 3) // 4) * 4)
+                    _dfm_cpu_par_range(par_fn, par_ctx, n_out, chunk_rows, min(nw, max(1, (n_out + chunk_rows - 1) // chunk_rows)), _decode_q16_cb, da_p)
+                else:
+                    _decode_q16_cb(0, Int64(n_out), da_p)
+                _ = heap_q^
+                _ = heap_xs^
+                _ = heap_vis^
+                return True
+            else:
+                return False
+        else:
+            return False
+
+    @no_inline
+    def _dfm_cpu_qmm_q16_prefill[
+        XT: DType,
+        ST: DType,
+        OT: DType,
+        BITS: Int,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+        HAS_RES: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        wb_ptr: Pointer[UInt8, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        res_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        m_total: Int,
+        n_out: Int,
+        k_in: Int,
+        num_groups: Int,
+        nw: Int,
+        par_fn: Int,
+        par_ctx: Int,
+    ) -> Bool:
+        comptime if CompilationTarget.has_neon():
+            comptime if CompilationTarget._has_feature["dotprod"]() and (XT == DType.float16 or XT == DType.bfloat16) and (OT == DType.float16 or OT == DType.bfloat16) and (BITS == 4 or BITS == 8) and GROUP_SIZE >= 32 and (GROUP_SIZE % 32) == 0 and GROUP_SIZE <= 256:
+                comptime Q16_MAX = Float32(32639.0)
+                comptime Q16_LO = SIMD[DType.int32, 8](-32639)
+                comptime Q16_HI = SIMD[DType.int32, 8](32639)
+                comptime Q16_HALF = SIMD[DType.int32, 8](128)
+                comptime Q16_SH = SIMD[DType.int32, 8](8)
+                comptime DR_LIMIT = Float32(64.0) if (XT == DType.float16 or OT == DType.float16) else Float32(256.0)
+                comptime NEED_VIS = (BITS == 4 and not HAS_BIAS) or (BITS == 8 and HAS_BIAS)
+
+                # Upfront per-group scale/sum and finiteness validation before writing any output
+                # (guarantees exact fallback safety even when HAS_RES aliases out_ptr in-place).
+                var total_grp = m_total * num_groups
+                var xsc_buf = List[Float32](length=total_grp, fill=Float32(0.0))
+                var xsum_buf = List[Float32](length=total_grp, fill=Float32(0.0))
+                var xinv_buf = List[Float32](length=total_grp, fill=Float32(0.0))
+                var xsc_all = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(xsc_buf.unsafe_ptr()))
+                var xsum_all = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(xsum_buf.unsafe_ptr()))
+                var xinv_all = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(xinv_buf.unsafe_ptr()))
+
+                for m in range(m_total):
+                    var x_base = m * k_in
+                    var xm_grp = m * num_groups
+                    for g in range(num_groups):
+                        var g_k = g * GROUP_SIZE
+                        var amax_v = SIMD[DType.float32, 8](0.0)
+                        var xsum_v = SIMD[DType.float32, 8](0.0)
+                        var asum_v = SIMD[DType.float32, 8](0.0)
+                        var i = 0
+                        while i < GROUP_SIZE:
+                            var xv = x_ptr.unsafe_load[width=8](x_base + g_k + i).cast[DType.float32]()
+                            xsum_v += xv
+                            var axv = abs(xv)
+                            asum_v += axv
+                            amax_v = max(amax_v, axv)
+                            i += 8
+                        var amax = amax_v.reduce_max()
+                        var x_sum = xsum_v.reduce_add()
+                        var sum_abs = asum_v.reduce_add()
+                        var sum_other = sum_abs - amax
+                        if (
+                            not (x_sum == x_sum)
+                            or not (amax == amax)
+                            or not (sum_abs == sum_abs)
+                            or amax > Float32(32768.0)
+                            or (amax > Float32(0.0) and amax < Float32(1.0e-30))
+                            or (sum_other > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_other)
+                        ):
+                            _ = xsc_buf^
+                            _ = xsum_buf^
+                            _ = xinv_buf^
+                            return False
+                        xsc_all[unsafe_offset=xm_grp + g] = amax / Q16_MAX if amax > Float32(0.0) else Float32(0.0)
+                        xinv_all[unsafe_offset=xm_grp + g] = Q16_MAX / amax if amax > Float32(0.0) else Float32(0.0)
+                        xsum_all[unsafe_offset=xm_grp + g] = x_sum
+
+                var m_blk = min(m_total, 64)
+                var vis_buf = List[Int32]()
+                var vis_blk = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(xsc_all))
+                comptime if NEED_VIS:
+                    vis_buf = List[Int32](length=m_blk * num_groups, fill=Int32(0))
+                    vis_blk = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(vis_buf.unsafe_ptr()))
+
+                comptime if CompilationTarget._has_feature["i8mm"]():
+                    var m_pairs_max = (m_blk + 1) >> 1
+                    var xp_len = m_pairs_max * num_groups * (GROUP_SIZE * 2)
+                    var xp_hi_buf = List[Int8](length=xp_len, fill=Int8(0))
+                    var xp_lo_buf = List[Int8](length=xp_len, fill=Int8(0))
+                    var xp_hi_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(xp_hi_buf.unsafe_ptr()))
+                    var xp_lo_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(xp_lo_buf.unsafe_ptr()))
+                    var n_panels8 = n_out >> 3
+                    var has_n4 = (n_out & 4) != 0
+                    var total_panels = n_panels8 + (1 if has_n4 else 0)
+                    var p_step = 2 if total_panels >= nw * 4 else 1
+
+                    var pa = stack_allocation[16, Int64]()
+                    pa[unsafe_offset=0] = Int64(Int(xp_hi_p))
+                    pa[unsafe_offset=1] = Int64(Int(xp_lo_p))
+                    pa[unsafe_offset=2] = Int64(Int(xsc_all))
+                    pa[unsafe_offset=3] = Int64(Int(xsum_all))
+                    pa[unsafe_offset=4] = Int64(Int(wb_ptr))
+                    pa[unsafe_offset=5] = Int64(Int(s_ptr))
+                    pa[unsafe_offset=6] = Int64(Int(b_ptr))
+                    pa[unsafe_offset=7] = Int64(Int(res_ptr))
+                    pa[unsafe_offset=8] = Int64(Int(out_ptr))
+                    pa[unsafe_offset=11] = Int64(n_out)
+                    pa[unsafe_offset=12] = Int64(k_in)
+                    pa[unsafe_offset=13] = Int64(num_groups)
+                    pa[unsafe_offset=14] = Int64(n_panels8)
+                    pa[unsafe_offset=15] = Int64(Int(vis_blk))
+                    var pa_p = pa.unsafe_origin_cast[MutAnyOrigin]()
+
+                    def _prefill_smmla_cb(ps64: Int64, pe64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
+                        comptime SMMLA_CH = GROUP_SIZE >> 3
+                        comptime PAIR_BYTES = GROUP_SIZE * 2
+                        var xph = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
+                        var xpl = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
+                        var xsc_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=2]))
+                        var xs_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=3]))
+                        var wbp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=4]))
+                        var sp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=5]))
+                        var bp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=6]))
+                        var rp = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=7]))
+                        var op = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=8]))
+                        var mb = Int(ua[unsafe_offset=9])
+                        var mc = Int(ua[unsafe_offset=10])
+                        var no = Int(ua[unsafe_offset=11])
+                        var ki = Int(ua[unsafe_offset=12])
+                        var ng = Int(ua[unsafe_offset=13])
+                        var np8 = Int(ua[unsafe_offset=14])
+                        var vis_p = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=15]))
+                        var wb_stride = (ki >> 1) if BITS == 4 else ki
+                        var acc = stack_allocation[64 * 8, Float32]()
+                        var wp = stack_allocation[4 * PAIR_BYTES, Int8]().unsafe_origin_cast[MutAnyOrigin]()
+
+                        for np in range(Int(ps64), Int(pe64)):
+                            if np < np8:
+                                var n = np << 3
+                                for idx in range(mc * 8):
+                                    acc[unsafe_offset=idx] = Float32(0.0)
+                                for g in range(ng):
+                                    var g_off = g * (GROUP_SIZE >> 1) if BITS == 4 else g * GROUP_SIZE
+                                    var scv0 = SIMD[DType.float32, 4](
+                                        Float32(sp[unsafe_offset=(n + 0) * ng + g]),
+                                        Float32(sp[unsafe_offset=(n + 1) * ng + g]),
+                                        Float32(sp[unsafe_offset=(n + 2) * ng + g]),
+                                        Float32(sp[unsafe_offset=(n + 3) * ng + g]),
+                                    )
+                                    var scv1 = SIMD[DType.float32, 4](
+                                        Float32(sp[unsafe_offset=(n + 4) * ng + g]),
+                                        Float32(sp[unsafe_offset=(n + 5) * ng + g]),
+                                        Float32(sp[unsafe_offset=(n + 6) * ng + g]),
+                                        Float32(sp[unsafe_offset=(n + 7) * ng + g]),
+                                    )
+                                    var biv0 = SIMD[DType.float32, 4](0.0)
+                                    var biv1 = SIMD[DType.float32, 4](0.0)
+                                    comptime if HAS_BIAS:
+                                        biv0 = SIMD[DType.float32, 4](
+                                            Float32(bp[unsafe_offset=(n + 0) * ng + g]),
+                                            Float32(bp[unsafe_offset=(n + 1) * ng + g]),
+                                            Float32(bp[unsafe_offset=(n + 2) * ng + g]),
+                                            Float32(bp[unsafe_offset=(n + 3) * ng + g]),
+                                        )
+                                        biv1 = SIMD[DType.float32, 4](
+                                            Float32(bp[unsafe_offset=(n + 4) * ng + g]),
+                                            Float32(bp[unsafe_offset=(n + 5) * ng + g]),
+                                            Float32(bp[unsafe_offset=(n + 6) * ng + g]),
+                                            Float32(bp[unsafe_offset=(n + 7) * ng + g]),
+                                        )
+
+                                    _dfm_qmm_pack_smmla_pair[BITS, GROUP_SIZE](wbp, n + 0, n + 1, wb_stride, g_off, wp, 0)
+                                    _dfm_qmm_pack_smmla_pair[BITS, GROUP_SIZE](wbp, n + 2, n + 3, wb_stride, g_off, wp, PAIR_BYTES)
+                                    _dfm_qmm_pack_smmla_pair[BITS, GROUP_SIZE](wbp, n + 4, n + 5, wb_stride, g_off, wp, 2 * PAIR_BYTES)
+                                    _dfm_qmm_pack_smmla_pair[BITS, GROUP_SIZE](wbp, n + 6, n + 7, wb_stride, g_off, wp, 3 * PAIR_BYTES)
+
+                                    var m = 0
+                                    while m + 4 <= mc:
+                                        var mp0 = ((m >> 1) * ng + g) * PAIR_BYTES
+                                        var mp1 = (((m >> 1) + 1) * ng + g) * PAIR_BYTES
+                                        var h00 = SIMD[DType.int32, 4](0); var h01 = SIMD[DType.int32, 4](0)
+                                        var h02 = SIMD[DType.int32, 4](0); var h03 = SIMD[DType.int32, 4](0)
+                                        var h10 = SIMD[DType.int32, 4](0); var h11 = SIMD[DType.int32, 4](0)
+                                        var h12 = SIMD[DType.int32, 4](0); var h13 = SIMD[DType.int32, 4](0)
+                                        var l00 = SIMD[DType.int32, 4](0); var l01 = SIMD[DType.int32, 4](0)
+                                        var l02 = SIMD[DType.int32, 4](0); var l03 = SIMD[DType.int32, 4](0)
+                                        var l10 = SIMD[DType.int32, 4](0); var l11 = SIMD[DType.int32, 4](0)
+                                        var l12 = SIMD[DType.int32, 4](0); var l13 = SIMD[DType.int32, 4](0)
+                                        for ch in range(SMMLA_CH):
+                                            var off = ch << 4
+                                            var b0 = wp.unsafe_load[width=16](off)
+                                            var b1 = wp.unsafe_load[width=16](PAIR_BYTES + off)
+                                            var b2 = wp.unsafe_load[width=16](2 * PAIR_BYTES + off)
+                                            var b3 = wp.unsafe_load[width=16](3 * PAIR_BYTES + off)
+                                            var ah0 = xph.unsafe_load[width=16](mp0 + off)
+                                            var ah1 = xph.unsafe_load[width=16](mp1 + off)
+                                            h00 = _dfm_arm64_smmla(h00, ah0, b0); h01 = _dfm_arm64_smmla(h01, ah0, b1)
+                                            h02 = _dfm_arm64_smmla(h02, ah0, b2); h03 = _dfm_arm64_smmla(h03, ah0, b3)
+                                            h10 = _dfm_arm64_smmla(h10, ah1, b0); h11 = _dfm_arm64_smmla(h11, ah1, b1)
+                                            h12 = _dfm_arm64_smmla(h12, ah1, b2); h13 = _dfm_arm64_smmla(h13, ah1, b3)
+                                            var al0 = xpl.unsafe_load[width=16](mp0 + off)
+                                            var al1 = xpl.unsafe_load[width=16](mp1 + off)
+                                            l00 = _dfm_arm64_smmla(l00, al0, b0); l01 = _dfm_arm64_smmla(l01, al0, b1)
+                                            l02 = _dfm_arm64_smmla(l02, al0, b2); l03 = _dfm_arm64_smmla(l03, al0, b3)
+                                            l10 = _dfm_arm64_smmla(l10, al1, b0); l11 = _dfm_arm64_smmla(l11, al1, b1)
+                                            l12 = _dfm_arm64_smmla(l12, al1, b2); l13 = _dfm_arm64_smmla(l13, al1, b3)
+                                        var vs0 = SIMD[DType.int32, 4](0)
+                                        var vs1 = SIMD[DType.int32, 4](0)
+                                        comptime if NEED_VIS:
+                                            var v0 = vis_p[unsafe_offset=(m + 0) * ng + g]
+                                            var v1 = vis_p[unsafe_offset=(m + 1) * ng + g]
+                                            var v2 = vis_p[unsafe_offset=(m + 2) * ng + g]
+                                            var v3 = vis_p[unsafe_offset=(m + 3) * ng + g]
+                                            vs0 = SIMD[DType.int32, 4](v0, v0, v1, v1)
+                                            vs1 = SIMD[DType.int32, 4](v2, v2, v3, v3)
+                                        var c00 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h00, l00, vs0)
+                                        var c01 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h01, l01, vs0)
+                                        var c02 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h02, l02, vs0)
+                                        var c03 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h03, l03, vs0)
+                                        var c10 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h10, l10, vs1)
+                                        var c11 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h11, l11, vs1)
+                                        var c12 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h12, l12, vs1)
+                                        var c13 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h13, l13, vs1)
+                                        var xs0 = xsc_p[unsafe_offset=(mb + m + 0) * ng + g]
+                                        var xs1 = xsc_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                        var xs2 = xsc_p[unsafe_offset=(mb + m + 2) * ng + g]
+                                        var xs3 = xsc_p[unsafe_offset=(mb + m + 3) * ng + g]
+                                        comptime if HAS_BIAS:
+                                            var xm0 = xs_p[unsafe_offset=(mb + m + 0) * ng + g]
+                                            var xm1 = xs_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                            var xm2 = xs_p[unsafe_offset=(mb + m + 2) * ng + g]
+                                            var xm3 = xs_p[unsafe_offset=(mb + m + 3) * ng + g]
+                                            acc.unsafe_store[width=4]((m + 0) * 8 + 0, acc.unsafe_load[width=4]((m + 0) * 8 + 0) + scv0 * (xs0 * SIMD[DType.float32, 4](c00[0], c00[1], c01[0], c01[1])) + biv0 * xm0)
+                                            acc.unsafe_store[width=4]((m + 0) * 8 + 4, acc.unsafe_load[width=4]((m + 0) * 8 + 4) + scv1 * (xs0 * SIMD[DType.float32, 4](c02[0], c02[1], c03[0], c03[1])) + biv1 * xm0)
+                                            acc.unsafe_store[width=4]((m + 1) * 8 + 0, acc.unsafe_load[width=4]((m + 1) * 8 + 0) + scv0 * (xs1 * SIMD[DType.float32, 4](c00[2], c00[3], c01[2], c01[3])) + biv0 * xm1)
+                                            acc.unsafe_store[width=4]((m + 1) * 8 + 4, acc.unsafe_load[width=4]((m + 1) * 8 + 4) + scv1 * (xs1 * SIMD[DType.float32, 4](c02[2], c02[3], c03[2], c03[3])) + biv1 * xm1)
+                                            acc.unsafe_store[width=4]((m + 2) * 8 + 0, acc.unsafe_load[width=4]((m + 2) * 8 + 0) + scv0 * (xs2 * SIMD[DType.float32, 4](c10[0], c10[1], c11[0], c11[1])) + biv0 * xm2)
+                                            acc.unsafe_store[width=4]((m + 2) * 8 + 4, acc.unsafe_load[width=4]((m + 2) * 8 + 4) + scv1 * (xs2 * SIMD[DType.float32, 4](c12[0], c12[1], c13[0], c13[1])) + biv1 * xm2)
+                                            acc.unsafe_store[width=4]((m + 3) * 8 + 0, acc.unsafe_load[width=4]((m + 3) * 8 + 0) + scv0 * (xs3 * SIMD[DType.float32, 4](c10[2], c10[3], c11[2], c11[3])) + biv0 * xm3)
+                                            acc.unsafe_store[width=4]((m + 3) * 8 + 4, acc.unsafe_load[width=4]((m + 3) * 8 + 4) + scv1 * (xs3 * SIMD[DType.float32, 4](c12[2], c12[3], c13[2], c13[3])) + biv1 * xm3)
+                                        else:
+                                            acc.unsafe_store[width=4]((m + 0) * 8 + 0, acc.unsafe_load[width=4]((m + 0) * 8 + 0) + scv0 * (xs0 * SIMD[DType.float32, 4](c00[0], c00[1], c01[0], c01[1])))
+                                            acc.unsafe_store[width=4]((m + 0) * 8 + 4, acc.unsafe_load[width=4]((m + 0) * 8 + 4) + scv1 * (xs0 * SIMD[DType.float32, 4](c02[0], c02[1], c03[0], c03[1])))
+                                            acc.unsafe_store[width=4]((m + 1) * 8 + 0, acc.unsafe_load[width=4]((m + 1) * 8 + 0) + scv0 * (xs1 * SIMD[DType.float32, 4](c00[2], c00[3], c01[2], c01[3])))
+                                            acc.unsafe_store[width=4]((m + 1) * 8 + 4, acc.unsafe_load[width=4]((m + 1) * 8 + 4) + scv1 * (xs1 * SIMD[DType.float32, 4](c02[2], c02[3], c03[2], c03[3])))
+                                            acc.unsafe_store[width=4]((m + 2) * 8 + 0, acc.unsafe_load[width=4]((m + 2) * 8 + 0) + scv0 * (xs2 * SIMD[DType.float32, 4](c10[0], c10[1], c11[0], c11[1])))
+                                            acc.unsafe_store[width=4]((m + 2) * 8 + 4, acc.unsafe_load[width=4]((m + 2) * 8 + 4) + scv1 * (xs2 * SIMD[DType.float32, 4](c12[0], c12[1], c13[0], c13[1])))
+                                            acc.unsafe_store[width=4]((m + 3) * 8 + 0, acc.unsafe_load[width=4]((m + 3) * 8 + 0) + scv0 * (xs3 * SIMD[DType.float32, 4](c10[2], c10[3], c11[2], c11[3])))
+                                            acc.unsafe_store[width=4]((m + 3) * 8 + 4, acc.unsafe_load[width=4]((m + 3) * 8 + 4) + scv1 * (xs3 * SIMD[DType.float32, 4](c12[2], c12[3], c13[2], c13[3])))
+                                        m += 4
+                                    while m < mc:
+                                        var mp0 = ((m >> 1) * ng + g) * PAIR_BYTES
+                                        var h00 = SIMD[DType.int32, 4](0); var h01 = SIMD[DType.int32, 4](0)
+                                        var h02 = SIMD[DType.int32, 4](0); var h03 = SIMD[DType.int32, 4](0)
+                                        var l00 = SIMD[DType.int32, 4](0); var l01 = SIMD[DType.int32, 4](0)
+                                        var l02 = SIMD[DType.int32, 4](0); var l03 = SIMD[DType.int32, 4](0)
+                                        for ch in range(SMMLA_CH):
+                                            var off = ch << 4
+                                            var b0 = wp.unsafe_load[width=16](off)
+                                            var b1 = wp.unsafe_load[width=16](PAIR_BYTES + off)
+                                            var b2 = wp.unsafe_load[width=16](2 * PAIR_BYTES + off)
+                                            var b3 = wp.unsafe_load[width=16](3 * PAIR_BYTES + off)
+                                            var ah0 = xph.unsafe_load[width=16](mp0 + off)
+                                            h00 = _dfm_arm64_smmla(h00, ah0, b0); h01 = _dfm_arm64_smmla(h01, ah0, b1)
+                                            h02 = _dfm_arm64_smmla(h02, ah0, b2); h03 = _dfm_arm64_smmla(h03, ah0, b3)
+                                            var al0 = xpl.unsafe_load[width=16](mp0 + off)
+                                            l00 = _dfm_arm64_smmla(l00, al0, b0); l01 = _dfm_arm64_smmla(l01, al0, b1)
+                                            l02 = _dfm_arm64_smmla(l02, al0, b2); l03 = _dfm_arm64_smmla(l03, al0, b3)
+                                        var vs0 = SIMD[DType.int32, 4](0)
+                                        comptime if NEED_VIS:
+                                            var v0 = vis_p[unsafe_offset=m * ng + g]
+                                            var v1 = vis_p[unsafe_offset=(m + 1) * ng + g] if (m + 1 < mc) else Int32(0)
+                                            vs0 = SIMD[DType.int32, 4](v0, v0, v1, v1)
+                                        var c00 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h00, l00, vs0)
+                                        var c01 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h01, l01, vs0)
+                                        var c02 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h02, l02, vs0)
+                                        var c03 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h03, l03, vs0)
+                                        var xs0 = xsc_p[unsafe_offset=(mb + m) * ng + g]
+                                        comptime if HAS_BIAS:
+                                            var xm0 = xs_p[unsafe_offset=(mb + m) * ng + g]
+                                            acc.unsafe_store[width=4](m * 8 + 0, acc.unsafe_load[width=4](m * 8 + 0) + scv0 * (xs0 * SIMD[DType.float32, 4](c00[0], c00[1], c01[0], c01[1])) + biv0 * xm0)
+                                            acc.unsafe_store[width=4](m * 8 + 4, acc.unsafe_load[width=4](m * 8 + 4) + scv1 * (xs0 * SIMD[DType.float32, 4](c02[0], c02[1], c03[0], c03[1])) + biv1 * xm0)
+                                            if m + 1 < mc:
+                                                var xs1 = xsc_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                                var xm1 = xs_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                                acc.unsafe_store[width=4]((m + 1) * 8 + 0, acc.unsafe_load[width=4]((m + 1) * 8 + 0) + scv0 * (xs1 * SIMD[DType.float32, 4](c00[2], c00[3], c01[2], c01[3])) + biv0 * xm1)
+                                                acc.unsafe_store[width=4]((m + 1) * 8 + 4, acc.unsafe_load[width=4]((m + 1) * 8 + 4) + scv1 * (xs1 * SIMD[DType.float32, 4](c02[2], c02[3], c03[2], c03[3])) + biv1 * xm1)
+                                        else:
+                                            acc.unsafe_store[width=4](m * 8 + 0, acc.unsafe_load[width=4](m * 8 + 0) + scv0 * (xs0 * SIMD[DType.float32, 4](c00[0], c00[1], c01[0], c01[1])))
+                                            acc.unsafe_store[width=4](m * 8 + 4, acc.unsafe_load[width=4](m * 8 + 4) + scv1 * (xs0 * SIMD[DType.float32, 4](c02[0], c02[1], c03[0], c03[1])))
+                                            if m + 1 < mc:
+                                                var xs1 = xsc_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                                acc.unsafe_store[width=4]((m + 1) * 8 + 0, acc.unsafe_load[width=4]((m + 1) * 8 + 0) + scv0 * (xs1 * SIMD[DType.float32, 4](c00[2], c00[3], c01[2], c01[3])))
+                                                acc.unsafe_store[width=4]((m + 1) * 8 + 4, acc.unsafe_load[width=4]((m + 1) * 8 + 4) + scv1 * (xs1 * SIMD[DType.float32, 4](c02[2], c02[3], c03[2], c03[3])))
+                                        m += 2
+
+                                for m in range(mc):
+                                    var ob = (mb + m) * no + n
+                                    comptime if HAS_RES:
+                                        op.unsafe_store[width=8](ob, (acc.unsafe_load[width=8](m * 8) + rp.unsafe_load[width=8](ob).cast[DType.float32]()).cast[OT]())
+                                    else:
+                                        op.unsafe_store[width=8](ob, acc.unsafe_load[width=8](m * 8).cast[OT]())
+                            else:
+                                var n = np8 << 3
+                                for idx in range(mc * 4):
+                                    acc[unsafe_offset=idx] = Float32(0.0)
+                                for g in range(ng):
+                                    var g_off = g * (GROUP_SIZE >> 1) if BITS == 4 else g * GROUP_SIZE
+                                    var scv0 = SIMD[DType.float32, 4](
+                                        Float32(sp[unsafe_offset=(n + 0) * ng + g]),
+                                        Float32(sp[unsafe_offset=(n + 1) * ng + g]),
+                                        Float32(sp[unsafe_offset=(n + 2) * ng + g]),
+                                        Float32(sp[unsafe_offset=(n + 3) * ng + g]),
+                                    )
+                                    var biv0 = SIMD[DType.float32, 4](0.0)
+                                    comptime if HAS_BIAS:
+                                        biv0 = SIMD[DType.float32, 4](
+                                            Float32(bp[unsafe_offset=(n + 0) * ng + g]),
+                                            Float32(bp[unsafe_offset=(n + 1) * ng + g]),
+                                            Float32(bp[unsafe_offset=(n + 2) * ng + g]),
+                                            Float32(bp[unsafe_offset=(n + 3) * ng + g]),
+                                        )
+                                    _dfm_qmm_pack_smmla_pair[BITS, GROUP_SIZE](wbp, n + 0, n + 1, wb_stride, g_off, wp, 0)
+                                    _dfm_qmm_pack_smmla_pair[BITS, GROUP_SIZE](wbp, n + 2, n + 3, wb_stride, g_off, wp, PAIR_BYTES)
+                                    var m = 0
+                                    while m + 4 <= mc:
+                                        var mp0 = ((m >> 1) * ng + g) * PAIR_BYTES
+                                        var mp1 = (((m >> 1) + 1) * ng + g) * PAIR_BYTES
+                                        var h00 = SIMD[DType.int32, 4](0); var h01 = SIMD[DType.int32, 4](0)
+                                        var h10 = SIMD[DType.int32, 4](0); var h11 = SIMD[DType.int32, 4](0)
+                                        var l00 = SIMD[DType.int32, 4](0); var l01 = SIMD[DType.int32, 4](0)
+                                        var l10 = SIMD[DType.int32, 4](0); var l11 = SIMD[DType.int32, 4](0)
+                                        for ch in range(SMMLA_CH):
+                                            var off = ch << 4
+                                            var b0 = wp.unsafe_load[width=16](off)
+                                            var b1 = wp.unsafe_load[width=16](PAIR_BYTES + off)
+                                            var ah0 = xph.unsafe_load[width=16](mp0 + off)
+                                            var ah1 = xph.unsafe_load[width=16](mp1 + off)
+                                            h00 = _dfm_arm64_smmla(h00, ah0, b0); h01 = _dfm_arm64_smmla(h01, ah0, b1)
+                                            h10 = _dfm_arm64_smmla(h10, ah1, b0); h11 = _dfm_arm64_smmla(h11, ah1, b1)
+                                            var al0 = xpl.unsafe_load[width=16](mp0 + off)
+                                            var al1 = xpl.unsafe_load[width=16](mp1 + off)
+                                            l00 = _dfm_arm64_smmla(l00, al0, b0); l01 = _dfm_arm64_smmla(l01, al0, b1)
+                                            l10 = _dfm_arm64_smmla(l10, al1, b0); l11 = _dfm_arm64_smmla(l11, al1, b1)
+                                        var vs0 = SIMD[DType.int32, 4](0)
+                                        var vs1 = SIMD[DType.int32, 4](0)
+                                        comptime if NEED_VIS:
+                                            var v0 = vis_p[unsafe_offset=(m + 0) * ng + g]
+                                            var v1 = vis_p[unsafe_offset=(m + 1) * ng + g]
+                                            var v2 = vis_p[unsafe_offset=(m + 2) * ng + g]
+                                            var v3 = vis_p[unsafe_offset=(m + 3) * ng + g]
+                                            vs0 = SIMD[DType.int32, 4](v0, v0, v1, v1)
+                                            vs1 = SIMD[DType.int32, 4](v2, v2, v3, v3)
+                                        var c00 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h00, l00, vs0)
+                                        var c01 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h01, l01, vs0)
+                                        var c10 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h10, l10, vs1)
+                                        var c11 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h11, l11, vs1)
+                                        var xs0 = xsc_p[unsafe_offset=(mb + m + 0) * ng + g]
+                                        var xs1 = xsc_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                        var xs2 = xsc_p[unsafe_offset=(mb + m + 2) * ng + g]
+                                        var xs3 = xsc_p[unsafe_offset=(mb + m + 3) * ng + g]
+                                        comptime if HAS_BIAS:
+                                            var xm0 = xs_p[unsafe_offset=(mb + m + 0) * ng + g]
+                                            var xm1 = xs_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                            var xm2 = xs_p[unsafe_offset=(mb + m + 2) * ng + g]
+                                            var xm3 = xs_p[unsafe_offset=(mb + m + 3) * ng + g]
+                                            acc.unsafe_store[width=4]((m + 0) * 4, acc.unsafe_load[width=4]((m + 0) * 4) + scv0 * (xs0 * SIMD[DType.float32, 4](c00[0], c00[1], c01[0], c01[1])) + biv0 * xm0)
+                                            acc.unsafe_store[width=4]((m + 1) * 4, acc.unsafe_load[width=4]((m + 1) * 4) + scv0 * (xs1 * SIMD[DType.float32, 4](c00[2], c00[3], c01[2], c01[3])) + biv0 * xm1)
+                                            acc.unsafe_store[width=4]((m + 2) * 4, acc.unsafe_load[width=4]((m + 2) * 4) + scv0 * (xs2 * SIMD[DType.float32, 4](c10[0], c10[1], c11[0], c11[1])) + biv0 * xm2)
+                                            acc.unsafe_store[width=4]((m + 3) * 4, acc.unsafe_load[width=4]((m + 3) * 4) + scv0 * (xs3 * SIMD[DType.float32, 4](c10[2], c10[3], c11[2], c11[3])) + biv0 * xm3)
+                                        else:
+                                            acc.unsafe_store[width=4]((m + 0) * 4, acc.unsafe_load[width=4]((m + 0) * 4) + scv0 * (xs0 * SIMD[DType.float32, 4](c00[0], c00[1], c01[0], c01[1])))
+                                            acc.unsafe_store[width=4]((m + 1) * 4, acc.unsafe_load[width=4]((m + 1) * 4) + scv0 * (xs1 * SIMD[DType.float32, 4](c00[2], c00[3], c01[2], c01[3])))
+                                            acc.unsafe_store[width=4]((m + 2) * 4, acc.unsafe_load[width=4]((m + 2) * 4) + scv0 * (xs2 * SIMD[DType.float32, 4](c10[0], c10[1], c11[0], c11[1])))
+                                            acc.unsafe_store[width=4]((m + 3) * 4, acc.unsafe_load[width=4]((m + 3) * 4) + scv0 * (xs3 * SIMD[DType.float32, 4](c10[2], c10[3], c11[2], c11[3])))
+                                        m += 4
+                                    while m < mc:
+                                        var mp0 = ((m >> 1) * ng + g) * PAIR_BYTES
+                                        var h00 = SIMD[DType.int32, 4](0); var h01 = SIMD[DType.int32, 4](0)
+                                        var l00 = SIMD[DType.int32, 4](0); var l01 = SIMD[DType.int32, 4](0)
+                                        for ch in range(SMMLA_CH):
+                                            var off = ch << 4
+                                            var b0 = wp.unsafe_load[width=16](off)
+                                            var b1 = wp.unsafe_load[width=16](PAIR_BYTES + off)
+                                            var ah0 = xph.unsafe_load[width=16](mp0 + off)
+                                            h00 = _dfm_arm64_smmla(h00, ah0, b0); h01 = _dfm_arm64_smmla(h01, ah0, b1)
+                                            var al0 = xpl.unsafe_load[width=16](mp0 + off)
+                                            l00 = _dfm_arm64_smmla(l00, al0, b0); l01 = _dfm_arm64_smmla(l01, al0, b1)
+                                        var vs0 = SIMD[DType.int32, 4](0)
+                                        comptime if NEED_VIS:
+                                            var v0 = vis_p[unsafe_offset=m * ng + g]
+                                            var v1 = vis_p[unsafe_offset=(m + 1) * ng + g] if (m + 1 < mc) else Int32(0)
+                                            vs0 = SIMD[DType.int32, 4](v0, v0, v1, v1)
+                                        var c00 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h00, l00, vs0)
+                                        var c01 = _dfm_qmm_combine_q16_vec[BITS, HAS_BIAS](h01, l01, vs0)
+                                        var xs0 = xsc_p[unsafe_offset=(mb + m) * ng + g]
+                                        comptime if HAS_BIAS:
+                                            var xm0 = xs_p[unsafe_offset=(mb + m) * ng + g]
+                                            acc.unsafe_store[width=4](m * 4, acc.unsafe_load[width=4](m * 4) + scv0 * (xs0 * SIMD[DType.float32, 4](c00[0], c00[1], c01[0], c01[1])) + biv0 * xm0)
+                                            if m + 1 < mc:
+                                                var xs1 = xsc_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                                var xm1 = xs_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                                acc.unsafe_store[width=4]((m + 1) * 4, acc.unsafe_load[width=4]((m + 1) * 4) + scv0 * (xs1 * SIMD[DType.float32, 4](c00[2], c00[3], c01[2], c01[3])) + biv0 * xm1)
+                                        else:
+                                            acc.unsafe_store[width=4](m * 4, acc.unsafe_load[width=4](m * 4) + scv0 * (xs0 * SIMD[DType.float32, 4](c00[0], c00[1], c01[0], c01[1])))
+                                            if m + 1 < mc:
+                                                var xs1 = xsc_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                                acc.unsafe_store[width=4]((m + 1) * 4, acc.unsafe_load[width=4]((m + 1) * 4) + scv0 * (xs1 * SIMD[DType.float32, 4](c00[2], c00[3], c01[2], c01[3])))
+                                        m += 2
+                                for m in range(mc):
+                                    var ob = (mb + m) * no + n
+                                    comptime if HAS_RES:
+                                        op.unsafe_store[width=4](ob, (acc.unsafe_load[width=4](m * 4) + rp.unsafe_load[width=4](ob).cast[DType.float32]()).cast[OT]())
+                                    else:
+                                        op.unsafe_store[width=4](ob, acc.unsafe_load[width=4](m * 4).cast[OT]())
+
+                    var m_base = 0
+                    while m_base < m_total:
+                        var m_cur = min(m_blk, m_total - m_base)
+                        var m_pairs = (m_cur + 1) >> 1
+                        comptime PAIR_BYTES = GROUP_SIZE * 2
+                        for mp in range(m_pairs):
+                            var m0_loc = mp << 1
+                            var m1_loc = m0_loc + 1
+                            var m0 = m_base + m0_loc
+                            var m1 = m0 + 1
+                            var has_m1 = m1_loc < m_cur
+                            for g in range(num_groups):
+                                var g_k = g * GROUP_SIZE
+                                var inv0 = xinv_all[unsafe_offset=m0 * num_groups + g]
+                                var inv1 = xinv_all[unsafe_offset=m1 * num_groups + g] if has_m1 else Float32(0.0)
+                                var dst_base = (mp * num_groups + g) * PAIR_BYTES
+                                var vis0_v = SIMD[DType.int32, 8](0)
+                                var vis1_v = SIMD[DType.int32, 8](0)
+                                comptime if BITS == 4:
+                                    var c = 0
+                                    while c < (GROUP_SIZE >> 4):
+                                        var k0 = g_k + (c << 4)
+                                        var a0 = x_ptr.unsafe_load[width=8](m0 * k_in + k0).cast[DType.float32]()
+                                        var a1 = x_ptr.unsafe_load[width=8](m0 * k_in + k0 + 8).cast[DType.float32]()
+                                        var d0 = a0.deinterleave(); var d1 = a1.deinterleave()
+                                        var ve0 = d0[0].join(d1[0]) * inv0
+                                        var vo0 = d0[1].join(d1[1]) * inv0
+                                        var ae0 = ve0.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                        var ao0 = vo0.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                        var vie0 = min(max((ve0 + ae0).cast[DType.int32](), Q16_LO), Q16_HI)
+                                        var vio0 = min(max((vo0 + ao0).cast[DType.int32](), Q16_LO), Q16_HI)
+                                        vis0_v += vie0 + vio0
+                                        var he0 = (vie0 + Q16_HALF) >> Q16_SH; var le0 = vie0 - (he0 << Q16_SH)
+                                        var ho0 = (vio0 + Q16_HALF) >> Q16_SH; var lo0 = vio0 - (ho0 << Q16_SH)
+                                        var eo = dst_base + (c << 4)
+                                        var oo = dst_base + GROUP_SIZE + (c << 4)
+                                        xp_hi_p.unsafe_store[width=8](eo, he0.cast[DType.int8]())
+                                        xp_lo_p.unsafe_store[width=8](eo, le0.cast[DType.int8]())
+                                        xp_hi_p.unsafe_store[width=8](oo, ho0.cast[DType.int8]())
+                                        xp_lo_p.unsafe_store[width=8](oo, lo0.cast[DType.int8]())
+                                        if has_m1:
+                                            var b0 = x_ptr.unsafe_load[width=8](m1 * k_in + k0).cast[DType.float32]()
+                                            var b1 = x_ptr.unsafe_load[width=8](m1 * k_in + k0 + 8).cast[DType.float32]()
+                                            var bd0 = b0.deinterleave(); var bd1 = b1.deinterleave()
+                                            var ve1 = bd0[0].join(bd1[0]) * inv1
+                                            var vo1 = bd0[1].join(bd1[1]) * inv1
+                                            var ae1 = ve1.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                            var ao1 = vo1.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                            var vie1 = min(max((ve1 + ae1).cast[DType.int32](), Q16_LO), Q16_HI)
+                                            var vio1 = min(max((vo1 + ao1).cast[DType.int32](), Q16_LO), Q16_HI)
+                                            vis1_v += vie1 + vio1
+                                            var he1 = (vie1 + Q16_HALF) >> Q16_SH; var le1 = vie1 - (he1 << Q16_SH)
+                                            var ho1 = (vio1 + Q16_HALF) >> Q16_SH; var lo1 = vio1 - (ho1 << Q16_SH)
+                                            xp_hi_p.unsafe_store[width=8](eo + 8, he1.cast[DType.int8]())
+                                            xp_lo_p.unsafe_store[width=8](eo + 8, le1.cast[DType.int8]())
+                                            xp_hi_p.unsafe_store[width=8](oo + 8, ho1.cast[DType.int8]())
+                                            xp_lo_p.unsafe_store[width=8](oo + 8, lo1.cast[DType.int8]())
+                                        else:
+                                            xp_hi_p.unsafe_store[width=8](eo + 8, SIMD[DType.int8, 8](0))
+                                            xp_lo_p.unsafe_store[width=8](eo + 8, SIMD[DType.int8, 8](0))
+                                            xp_hi_p.unsafe_store[width=8](oo + 8, SIMD[DType.int8, 8](0))
+                                            xp_lo_p.unsafe_store[width=8](oo + 8, SIMD[DType.int8, 8](0))
+                                        c += 1
+                                else:
+                                    var c = 0
+                                    while c < (GROUP_SIZE >> 3):
+                                        var k0 = g_k + (c << 3)
+                                        var vf0 = x_ptr.unsafe_load[width=8](m0 * k_in + k0).cast[DType.float32]() * inv0
+                                        var af0 = vf0.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                        var vi0 = min(max((vf0 + af0).cast[DType.int32](), Q16_LO), Q16_HI)
+                                        vis0_v += vi0
+                                        var h0 = (vi0 + Q16_HALF) >> Q16_SH; var l0 = vi0 - (h0 << Q16_SH)
+                                        var dst = dst_base + (c << 4)
+                                        xp_hi_p.unsafe_store[width=8](dst, h0.cast[DType.int8]())
+                                        xp_lo_p.unsafe_store[width=8](dst, l0.cast[DType.int8]())
+                                        if has_m1:
+                                            var vf1 = x_ptr.unsafe_load[width=8](m1 * k_in + k0).cast[DType.float32]() * inv1
+                                            var af1 = vf1.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                            var vi1 = min(max((vf1 + af1).cast[DType.int32](), Q16_LO), Q16_HI)
+                                            vis1_v += vi1
+                                            var h1 = (vi1 + Q16_HALF) >> Q16_SH; var l1 = vi1 - (h1 << Q16_SH)
+                                            xp_hi_p.unsafe_store[width=8](dst + 8, h1.cast[DType.int8]())
+                                            xp_lo_p.unsafe_store[width=8](dst + 8, l1.cast[DType.int8]())
+                                        else:
+                                            xp_hi_p.unsafe_store[width=8](dst + 8, SIMD[DType.int8, 8](0))
+                                            xp_lo_p.unsafe_store[width=8](dst + 8, SIMD[DType.int8, 8](0))
+                                        c += 1
+                                comptime if NEED_VIS:
+                                    vis_blk[unsafe_offset=m0_loc * num_groups + g] = vis0_v.reduce_add()
+                                    if has_m1:
+                                        vis_blk[unsafe_offset=m1_loc * num_groups + g] = vis1_v.reduce_add()
+
+                        pa[unsafe_offset=9] = Int64(m_base)
+                        pa[unsafe_offset=10] = Int64(m_cur)
+                        if total_panels > 1 and nw > 1:
+                            _dfm_cpu_par_range(par_fn, par_ctx, total_panels, p_step, min(nw, max(1, (total_panels + p_step - 1) // p_step)), _prefill_smmla_cb, pa_p)
+                        else:
+                            _prefill_smmla_cb(0, Int64(total_panels), pa_p)
+                        m_base += m_cur
+
+                    _ = xp_hi_buf^
+                    _ = xp_lo_buf^
+                else:
+                    # ARMv8.2 dotprod (no i8mm): register-clean 2x4 Q16 sdot prefill
+                    var x_blk_len = m_blk * k_in
+                    var xh_buf = List[Int8](length=x_blk_len, fill=Int8(0))
+                    var xl_buf = List[Int8](length=x_blk_len, fill=Int8(0))
+                    var xh_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(xh_buf.unsafe_ptr()))
+                    var xl_p = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(xl_buf.unsafe_ptr()))
+                    var n_panels = n_out >> 2
+                    var p_step = 2 if n_panels >= nw * 4 else 1
+
+                    var pa = stack_allocation[15, Int64]()
+                    pa[unsafe_offset=0] = Int64(Int(xh_p))
+                    pa[unsafe_offset=1] = Int64(Int(xl_p))
+                    pa[unsafe_offset=2] = Int64(Int(xsc_all))
+                    pa[unsafe_offset=3] = Int64(Int(xsum_all))
+                    pa[unsafe_offset=4] = Int64(Int(wb_ptr))
+                    pa[unsafe_offset=5] = Int64(Int(s_ptr))
+                    pa[unsafe_offset=6] = Int64(Int(b_ptr))
+                    pa[unsafe_offset=7] = Int64(Int(res_ptr))
+                    pa[unsafe_offset=8] = Int64(Int(out_ptr))
+                    pa[unsafe_offset=11] = Int64(n_out)
+                    pa[unsafe_offset=12] = Int64(k_in)
+                    pa[unsafe_offset=13] = Int64(num_groups)
+                    pa[unsafe_offset=14] = Int64(Int(vis_blk))
+                    var pa_p = pa.unsafe_origin_cast[MutAnyOrigin]()
+
+                    def _prefill_sdot_cb(ps64: Int64, pe64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
+                        comptime MASK0F = SIMD[DType.uint8, 16](0x0F)
+                        comptime SH4 = SIMD[DType.uint8, 16](4)
+                        comptime X80 = SIMD[DType.uint8, 16](0x80)
+                        comptime STEPS16 = GROUP_SIZE >> 4
+                        var xhp = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
+                        var xlp = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
+                        var xsc_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=2]))
+                        var xs_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=3]))
+                        var wbp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=4]))
+                        var sp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=5]))
+                        var bp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=6]))
+                        var rp = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=7]))
+                        var op = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=8]))
+                        var mb = Int(ua[unsafe_offset=9])
+                        var mc = Int(ua[unsafe_offset=10])
+                        var no = Int(ua[unsafe_offset=11])
+                        var ki = Int(ua[unsafe_offset=12])
+                        var ng = Int(ua[unsafe_offset=13])
+                        var vis_p = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=14]))
+                        var wb_stride = (ki >> 1) if BITS == 4 else ki
+                        var acc = stack_allocation[64 * 4, Float32]()
+                        var wp = stack_allocation[4 * GROUP_SIZE, Int8]()
+
+                        for np in range(Int(ps64), Int(pe64)):
+                            var n = np << 2
+                            for idx in range(mc * 4):
+                                acc[unsafe_offset=idx] = Float32(0.0)
+                            for g in range(ng):
+                                var g_k = g * GROUP_SIZE
+                                var g_off = (g_k >> 1) if BITS == 4 else g_k
+                                var sc0 = Float32(sp[unsafe_offset=(n + 0) * ng + g])
+                                var sc1 = Float32(sp[unsafe_offset=(n + 1) * ng + g])
+                                var sc2 = Float32(sp[unsafe_offset=(n + 2) * ng + g])
+                                var sc3 = Float32(sp[unsafe_offset=(n + 3) * ng + g])
+                                var bi0 = Float32(0.0); var bi1 = Float32(0.0)
+                                var bi2 = Float32(0.0); var bi3 = Float32(0.0)
+                                comptime if HAS_BIAS:
+                                    bi0 = Float32(bp[unsafe_offset=(n + 0) * ng + g])
+                                    bi1 = Float32(bp[unsafe_offset=(n + 1) * ng + g])
+                                    bi2 = Float32(bp[unsafe_offset=(n + 2) * ng + g])
+                                    bi3 = Float32(bp[unsafe_offset=(n + 3) * ng + g])
+                                for r in range(4):
+                                    var r_base = (n + r) * wb_stride + g_off
+                                    var d_base = r * GROUP_SIZE
+                                    comptime if BITS == 4:
+                                        var i = 0
+                                        while i < (GROUP_SIZE >> 1):
+                                            var b = wbp.unsafe_load[width=16](r_base + i)
+                                            wp.unsafe_store[width=16](d_base + (i << 1), (b & MASK0F).cast[DType.int8]())
+                                            wp.unsafe_store[width=16](d_base + (i << 1) + 16, (b >> SH4).cast[DType.int8]())
+                                            i += 16
+                                    else:
+                                        var i = 0
+                                        while i < GROUP_SIZE:
+                                            wp.unsafe_store[width=16](d_base + i, bitcast[DType.int8, 16](wbp.unsafe_load[width=16](r_base + i) ^ X80))
+                                            i += 16
+
+                                var m = 0
+                                while m + 2 <= mc:
+                                    var m0 = m * ki + g_k
+                                    var m1 = (m + 1) * ki + g_k
+                                    var h00 = SIMD[DType.int32, 4](0); var h01 = SIMD[DType.int32, 4](0)
+                                    var h02 = SIMD[DType.int32, 4](0); var h03 = SIMD[DType.int32, 4](0)
+                                    var h10 = SIMD[DType.int32, 4](0); var h11 = SIMD[DType.int32, 4](0)
+                                    var h12 = SIMD[DType.int32, 4](0); var h13 = SIMD[DType.int32, 4](0)
+                                    var l00 = SIMD[DType.int32, 4](0); var l01 = SIMD[DType.int32, 4](0)
+                                    var l02 = SIMD[DType.int32, 4](0); var l03 = SIMD[DType.int32, 4](0)
+                                    var l10 = SIMD[DType.int32, 4](0); var l11 = SIMD[DType.int32, 4](0)
+                                    var l12 = SIMD[DType.int32, 4](0); var l13 = SIMD[DType.int32, 4](0)
+                                    for stp in range(STEPS16):
+                                        var off = stp << 4
+                                        var x0h = xhp.unsafe_load[width=16](m0 + off)
+                                        var x1h = xhp.unsafe_load[width=16](m1 + off)
+                                        var x0l = xlp.unsafe_load[width=16](m0 + off)
+                                        var x1l = xlp.unsafe_load[width=16](m1 + off)
+                                        var w0 = wp.unsafe_load[width=16](0 * GROUP_SIZE + off)
+                                        var w1 = wp.unsafe_load[width=16](1 * GROUP_SIZE + off)
+                                        var w2 = wp.unsafe_load[width=16](2 * GROUP_SIZE + off)
+                                        var w3 = wp.unsafe_load[width=16](3 * GROUP_SIZE + off)
+                                        h00 = _dfm_arm64_sdot(h00, x0h, w0); h01 = _dfm_arm64_sdot(h01, x0h, w1)
+                                        h02 = _dfm_arm64_sdot(h02, x0h, w2); h03 = _dfm_arm64_sdot(h03, x0h, w3)
+                                        h10 = _dfm_arm64_sdot(h10, x1h, w0); h11 = _dfm_arm64_sdot(h11, x1h, w1)
+                                        h12 = _dfm_arm64_sdot(h12, x1h, w2); h13 = _dfm_arm64_sdot(h13, x1h, w3)
+                                        l00 = _dfm_arm64_sdot(l00, x0l, w0); l01 = _dfm_arm64_sdot(l01, x0l, w1)
+                                        l02 = _dfm_arm64_sdot(l02, x0l, w2); l03 = _dfm_arm64_sdot(l03, x0l, w3)
+                                        l10 = _dfm_arm64_sdot(l10, x1l, w0); l11 = _dfm_arm64_sdot(l11, x1l, w1)
+                                        l12 = _dfm_arm64_sdot(l12, x1l, w2); l13 = _dfm_arm64_sdot(l13, x1l, w3)
+                                    var xs0 = xsc_p[unsafe_offset=(mb + m + 0) * ng + g]
+                                    var xs1 = xsc_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                    var v0 = Int32(0); var v1 = Int32(0)
+                                    comptime if NEED_VIS:
+                                        v0 = vis_p[unsafe_offset=(m + 0) * ng + g]
+                                        v1 = vis_p[unsafe_offset=(m + 1) * ng + g]
+                                    comptime if HAS_BIAS:
+                                        var xm0 = xs_p[unsafe_offset=(mb + m + 0) * ng + g]
+                                        var xm1 = xs_p[unsafe_offset=(mb + m + 1) * ng + g]
+                                        acc[unsafe_offset=(m + 0) * 4 + 0] += sc0 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h00, l00, v0)) + bi0 * xm0
+                                        acc[unsafe_offset=(m + 0) * 4 + 1] += sc1 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h01, l01, v0)) + bi1 * xm0
+                                        acc[unsafe_offset=(m + 0) * 4 + 2] += sc2 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h02, l02, v0)) + bi2 * xm0
+                                        acc[unsafe_offset=(m + 0) * 4 + 3] += sc3 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h03, l03, v0)) + bi3 * xm0
+                                        acc[unsafe_offset=(m + 1) * 4 + 0] += sc0 * (xs1 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h10, l10, v1)) + bi0 * xm1
+                                        acc[unsafe_offset=(m + 1) * 4 + 1] += sc1 * (xs1 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h11, l11, v1)) + bi1 * xm1
+                                        acc[unsafe_offset=(m + 1) * 4 + 2] += sc2 * (xs1 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h12, l12, v1)) + bi2 * xm1
+                                        acc[unsafe_offset=(m + 1) * 4 + 3] += sc3 * (xs1 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h13, l13, v1)) + bi3 * xm1
+                                    else:
+                                        acc[unsafe_offset=(m + 0) * 4 + 0] += sc0 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h00, l00, v0))
+                                        acc[unsafe_offset=(m + 0) * 4 + 1] += sc1 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h01, l01, v0))
+                                        acc[unsafe_offset=(m + 0) * 4 + 2] += sc2 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h02, l02, v0))
+                                        acc[unsafe_offset=(m + 0) * 4 + 3] += sc3 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h03, l03, v0))
+                                        acc[unsafe_offset=(m + 1) * 4 + 0] += sc0 * (xs1 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h10, l10, v1))
+                                        acc[unsafe_offset=(m + 1) * 4 + 1] += sc1 * (xs1 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h11, l11, v1))
+                                        acc[unsafe_offset=(m + 1) * 4 + 2] += sc2 * (xs1 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h12, l12, v1))
+                                        acc[unsafe_offset=(m + 1) * 4 + 3] += sc3 * (xs1 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h13, l13, v1))
+                                    m += 2
+                                if m < mc:
+                                    var m0 = m * ki + g_k
+                                    var h0 = SIMD[DType.int32, 4](0); var h1 = SIMD[DType.int32, 4](0)
+                                    var h2 = SIMD[DType.int32, 4](0); var h3 = SIMD[DType.int32, 4](0)
+                                    var l0 = SIMD[DType.int32, 4](0); var l1 = SIMD[DType.int32, 4](0)
+                                    var l2 = SIMD[DType.int32, 4](0); var l3 = SIMD[DType.int32, 4](0)
+                                    for stp in range(STEPS16):
+                                        var off = stp << 4
+                                        var x0h = xhp.unsafe_load[width=16](m0 + off)
+                                        var x0l = xlp.unsafe_load[width=16](m0 + off)
+                                        var w0 = wp.unsafe_load[width=16](0 * GROUP_SIZE + off)
+                                        var w1 = wp.unsafe_load[width=16](1 * GROUP_SIZE + off)
+                                        var w2 = wp.unsafe_load[width=16](2 * GROUP_SIZE + off)
+                                        var w3 = wp.unsafe_load[width=16](3 * GROUP_SIZE + off)
+                                        h0 = _dfm_arm64_sdot(h0, x0h, w0); h1 = _dfm_arm64_sdot(h1, x0h, w1)
+                                        h2 = _dfm_arm64_sdot(h2, x0h, w2); h3 = _dfm_arm64_sdot(h3, x0h, w3)
+                                        l0 = _dfm_arm64_sdot(l0, x0l, w0); l1 = _dfm_arm64_sdot(l1, x0l, w1)
+                                        l2 = _dfm_arm64_sdot(l2, x0l, w2); l3 = _dfm_arm64_sdot(l3, x0l, w3)
+                                    var xs0 = xsc_p[unsafe_offset=(mb + m) * ng + g]
+                                    var v0 = Int32(0)
+                                    comptime if NEED_VIS:
+                                        v0 = vis_p[unsafe_offset=m * ng + g]
+                                    comptime if HAS_BIAS:
+                                        var xm0 = xs_p[unsafe_offset=(mb + m) * ng + g]
+                                        acc[unsafe_offset=m * 4 + 0] += sc0 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h0, l0, v0)) + bi0 * xm0
+                                        acc[unsafe_offset=m * 4 + 1] += sc1 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h1, l1, v0)) + bi1 * xm0
+                                        acc[unsafe_offset=m * 4 + 2] += sc2 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h2, l2, v0)) + bi2 * xm0
+                                        acc[unsafe_offset=m * 4 + 3] += sc3 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h3, l3, v0)) + bi3 * xm0
+                                    else:
+                                        acc[unsafe_offset=m * 4 + 0] += sc0 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h0, l0, v0))
+                                        acc[unsafe_offset=m * 4 + 1] += sc1 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h1, l1, v0))
+                                        acc[unsafe_offset=m * 4 + 2] += sc2 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h2, l2, v0))
+                                        acc[unsafe_offset=m * 4 + 3] += sc3 * (xs0 * _dfm_qmm_combine_q16_scalar[BITS, HAS_BIAS](h3, l3, v0))
+                            for m in range(mc):
+                                var ob = (mb + m) * no + n
+                                comptime if HAS_RES:
+                                    op.unsafe_store[width=4](ob, (acc.unsafe_load[width=4](m * 4) + rp.unsafe_load[width=4](ob).cast[DType.float32]()).cast[OT]())
+                                else:
+                                    op.unsafe_store[width=4](ob, acc.unsafe_load[width=4](m * 4).cast[OT]())
+
+                    var m_base = 0
+                    while m_base < m_total:
+                        var m_cur = min(m_blk, m_total - m_base)
+                        for m in range(m_cur):
+                            var m_abs = m_base + m
+                            var x_src = m_abs * k_in
+                            var x_dst = m * k_in
+                            for g in range(num_groups):
+                                var g_k = g * GROUP_SIZE
+                                var inv = xinv_all[unsafe_offset=m_abs * num_groups + g]
+                                var vis_v = SIMD[DType.int32, 8](0)
+                                comptime if BITS == 4:
+                                    var i = 0
+                                    while i < GROUP_SIZE:
+                                        var v0 = x_ptr.unsafe_load[width=8](x_src + g_k + i).cast[DType.float32]()
+                                        var v1 = x_ptr.unsafe_load[width=8](x_src + g_k + i + 8).cast[DType.float32]()
+                                        var v2 = x_ptr.unsafe_load[width=8](x_src + g_k + i + 16).cast[DType.float32]()
+                                        var v3 = x_ptr.unsafe_load[width=8](x_src + g_k + i + 24).cast[DType.float32]()
+                                        var d0 = v0.deinterleave(); var d1 = v1.deinterleave()
+                                        var d2 = v2.deinterleave(); var d3 = v3.deinterleave()
+                                        var ve0 = d0[0].join(d1[0]) * inv; var vo0 = d0[1].join(d1[1]) * inv
+                                        var ve1 = d2[0].join(d3[0]) * inv; var vo1 = d2[1].join(d3[1]) * inv
+                                        var ae0 = ve0.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                        var ao0 = vo0.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                        var ae1 = ve1.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                        var ao1 = vo1.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                        var ie0 = min(max((ve0 + ae0).cast[DType.int32](), Q16_LO), Q16_HI)
+                                        var io0 = min(max((vo0 + ao0).cast[DType.int32](), Q16_LO), Q16_HI)
+                                        var ie1 = min(max((ve1 + ae1).cast[DType.int32](), Q16_LO), Q16_HI)
+                                        var io1 = min(max((vo1 + ao1).cast[DType.int32](), Q16_LO), Q16_HI)
+                                        vis_v += ie0 + io0 + ie1 + io1
+                                        var he0 = (ie0 + Q16_HALF) >> Q16_SH; var le0 = ie0 - (he0 << Q16_SH)
+                                        var ho0 = (io0 + Q16_HALF) >> Q16_SH; var lo0 = io0 - (ho0 << Q16_SH)
+                                        var he1 = (ie1 + Q16_HALF) >> Q16_SH; var le1 = ie1 - (he1 << Q16_SH)
+                                        var ho1 = (io1 + Q16_HALF) >> Q16_SH; var lo1 = io1 - (ho1 << Q16_SH)
+                                        # Layout matches wp: [even(16), odd(16)] per 32-element block
+                                        xh_p.unsafe_store[width=8](x_dst + g_k + i + 0, he0.cast[DType.int8]())
+                                        xh_p.unsafe_store[width=8](x_dst + g_k + i + 8, he1.cast[DType.int8]())
+                                        xh_p.unsafe_store[width=8](x_dst + g_k + i + 16, ho0.cast[DType.int8]())
+                                        xh_p.unsafe_store[width=8](x_dst + g_k + i + 24, ho1.cast[DType.int8]())
+                                        xl_p.unsafe_store[width=8](x_dst + g_k + i + 0, le0.cast[DType.int8]())
+                                        xl_p.unsafe_store[width=8](x_dst + g_k + i + 8, le1.cast[DType.int8]())
+                                        xl_p.unsafe_store[width=8](x_dst + g_k + i + 16, lo0.cast[DType.int8]())
+                                        xl_p.unsafe_store[width=8](x_dst + g_k + i + 24, lo1.cast[DType.int8]())
+                                        i += 32
+                                else:
+                                    var i = 0
+                                    while i < GROUP_SIZE:
+                                        var vf = x_ptr.unsafe_load[width=8](x_src + g_k + i).cast[DType.float32]() * inv
+                                        var af = vf.ge(Float32(0.0)).select(SIMD[DType.float32, 8](0.5), SIMD[DType.float32, 8](-0.5))
+                                        var vi = min(max((vf + af).cast[DType.int32](), Q16_LO), Q16_HI)
+                                        vis_v += vi
+                                        var hi = (vi + Q16_HALF) >> Q16_SH; var lo = vi - (hi << Q16_SH)
+                                        xh_p.unsafe_store[width=8](x_dst + g_k + i, hi.cast[DType.int8]())
+                                        xl_p.unsafe_store[width=8](x_dst + g_k + i, lo.cast[DType.int8]())
+                                        i += 8
+                                comptime if NEED_VIS:
+                                    vis_blk[unsafe_offset=m * num_groups + g] = vis_v.reduce_add()
+                        pa[unsafe_offset=9] = Int64(m_base)
+                        pa[unsafe_offset=10] = Int64(m_cur)
+                        if n_panels > 1 and nw > 1:
+                            _dfm_cpu_par_range(par_fn, par_ctx, n_panels, p_step, min(nw, max(1, (n_panels + p_step - 1) // p_step)), _prefill_sdot_cb, pa_p)
+                        else:
+                            _prefill_sdot_cb(0, Int64(n_panels), pa_p)
+                        m_base += m_cur
+
+                    _ = xh_buf^
+                    _ = xl_buf^
+
+                _ = vis_buf^
+                _ = xsc_buf^
+                _ = xsum_buf^
+                _ = xinv_buf^
+                return True
+            else:
+                return False
+        else:
+            return False
+
     @no_inline
     def _dfm_cpu_quant_matmul[
         XT: DType,
@@ -6299,229 +7770,236 @@ defmodule DarkFlameMaster.Codegen.CPU do
         var wb_ptr = packed_ptr.unsafe_bitcast[UInt8]()
         var nw = max(1, max_nw)
 
-        # Prefill / batched fast path (M >= 4, N >= 4): zero-malloc stack L1 dequantize + 4x4 FMA + pool work-stealing
+        # Prefill / batched fast path (M >= 4, N >= 4)
         if m_total >= 4 and n_out >= 4:
             var n_panels = n_out >> 2
             var n_full = n_panels << 2
-            var m_blk = min(m_total, 256)
-            var p_step = 2 if n_panels >= nw * 4 else 1
+            var handled_q16 = False
+            comptime if CompilationTarget.has_neon():
+                comptime if CompilationTarget._has_feature["dotprod"]() and (XT == DType.float16 or XT == DType.bfloat16) and (OT == DType.float16 or OT == DType.bfloat16) and (BITS == 4 or BITS == 8) and GROUP_SIZE >= 32 and (GROUP_SIZE % 32) == 0 and GROUP_SIZE <= 256:
+                    handled_q16 = _dfm_cpu_qmm_q16_prefill[XT, ST, OT, BITS, GROUP_SIZE, HAS_BIAS, HAS_RES](
+                        x_ptr, wb_ptr, s_ptr, b_ptr, res_ptr, out_ptr, m_total, n_out, k_in, num_groups, nw, par_fn, par_ctx
+                    )
+            if not handled_q16:
+                var m_blk = min(m_total, 256)
+                var p_step = 2 if n_panels >= nw * 4 else 1
 
-            var x_buf = List[Float32]()
-            comptime if XT != DType.float32:
-                x_buf = List[Float32](length=m_blk * k_in, fill=Float32(0.0))
+                var x_buf = List[Float32]()
+                comptime if XT != DType.float32:
+                    x_buf = List[Float32](length=m_blk * k_in, fill=Float32(0.0))
 
-            var pa = stack_allocation[12, Int64]()
-            pa[unsafe_offset=1] = Int64(Int(wb_ptr))
-            pa[unsafe_offset=2] = Int64(Int(s_ptr))
-            pa[unsafe_offset=3] = Int64(Int(b_ptr))
-            pa[unsafe_offset=4] = Int64(Int(res_ptr))
-            pa[unsafe_offset=5] = Int64(Int(out_ptr))
-            pa[unsafe_offset=9] = Int64(n_out)
-            pa[unsafe_offset=10] = Int64(k_in)
-            pa[unsafe_offset=11] = Int64(num_groups)
-            var pa_p = Pointer[Int64, MutAnyOrigin](unsafe_from_address=Int(pa))
+                var pa = stack_allocation[12, Int64]()
+                pa[unsafe_offset=1] = Int64(Int(wb_ptr))
+                pa[unsafe_offset=2] = Int64(Int(s_ptr))
+                pa[unsafe_offset=3] = Int64(Int(b_ptr))
+                pa[unsafe_offset=4] = Int64(Int(res_ptr))
+                pa[unsafe_offset=5] = Int64(Int(out_ptr))
+                pa[unsafe_offset=9] = Int64(n_out)
+                pa[unsafe_offset=10] = Int64(k_in)
+                pa[unsafe_offset=11] = Int64(num_groups)
+                var pa_p = pa.unsafe_origin_cast[MutAnyOrigin]()
 
-            def _prefill_cb(ps64: Int64, pe64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
-                var x_f32 = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
-                var wbp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
-                var sp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=2]))
-                var bp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=3]))
-                var rp = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=4]))
-                var op = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=5]))
-                var mb = Int(ua[unsafe_offset=6])
-                var mc = Int(ua[unsafe_offset=7])
-                var xro = Int(ua[unsafe_offset=8])
-                var no = Int(ua[unsafe_offset=9])
-                var ki = Int(ua[unsafe_offset=10])
-                var ng = Int(ua[unsafe_offset=11])
-                var wtmp = stack_allocation[4 * GROUP_SIZE, Float32]()
-                var acc = stack_allocation[256 * 4, Float32]()
-                var wb_stride = (ki >> 1) if BITS == 4 else ki
-                for np in range(Int(ps64), Int(pe64)):
-                    var n = np << 2
-                    var g0 = n * ng
-                    var g1 = (n + 1) * ng
-                    var g2 = (n + 2) * ng
-                    var g3 = (n + 3) * ng
-                    var wb0 = n * wb_stride
-                    var wb1 = (n + 1) * wb_stride
-                    var wb2 = (n + 2) * wb_stride
-                    var wb3 = (n + 3) * wb_stride
+                def _prefill_cb(ps64: Int64, pe64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
+                    var x_f32 = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
+                    var wbp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
+                    var sp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=2]))
+                    var bp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=3]))
+                    var rp = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=4]))
+                    var op = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=5]))
+                    var mb = Int(ua[unsafe_offset=6])
+                    var mc = Int(ua[unsafe_offset=7])
+                    var xro = Int(ua[unsafe_offset=8])
+                    var no = Int(ua[unsafe_offset=9])
+                    var ki = Int(ua[unsafe_offset=10])
+                    var ng = Int(ua[unsafe_offset=11])
+                    var wtmp = stack_allocation[4 * GROUP_SIZE, Float32]()
+                    var acc = stack_allocation[256 * 4, Float32]()
+                    var wb_stride = (ki >> 1) if BITS == 4 else ki
+                    for np in range(Int(ps64), Int(pe64)):
+                        var n = np << 2
+                        var g0 = n * ng
+                        var g1 = (n + 1) * ng
+                        var g2 = (n + 2) * ng
+                        var g3 = (n + 3) * ng
+                        var wb0 = n * wb_stride
+                        var wb1 = (n + 1) * wb_stride
+                        var wb2 = (n + 2) * wb_stride
+                        var wb3 = (n + 3) * wb_stride
 
-                    for idx in range(mc * 4):
-                        acc[unsafe_offset=idx] = Float32(0.0)
+                        for idx in range(mc * 4):
+                            acc[unsafe_offset=idx] = Float32(0.0)
 
-                    for g in range(ng):
-                        var g_k = g * GROUP_SIZE
-                        var sc0 = Float32(sp[unsafe_offset=g0 + g])
-                        var sc1 = Float32(sp[unsafe_offset=g1 + g])
-                        var sc2 = Float32(sp[unsafe_offset=g2 + g])
-                        var sc3 = Float32(sp[unsafe_offset=g3 + g])
-                        var bi0 = Float32(bp[unsafe_offset=g0 + g]) if HAS_BIAS else Float32(0.0)
-                        var bi1 = Float32(bp[unsafe_offset=g1 + g]) if HAS_BIAS else Float32(0.0)
-                        var bi2 = Float32(bp[unsafe_offset=g2 + g]) if HAS_BIAS else Float32(0.0)
-                        var bi3 = Float32(bp[unsafe_offset=g3 + g]) if HAS_BIAS else Float32(0.0)
+                        for g in range(ng):
+                            var g_k = g * GROUP_SIZE
+                            var sc0 = Float32(sp[unsafe_offset=g0 + g])
+                            var sc1 = Float32(sp[unsafe_offset=g1 + g])
+                            var sc2 = Float32(sp[unsafe_offset=g2 + g])
+                            var sc3 = Float32(sp[unsafe_offset=g3 + g])
+                            var bi0 = Float32(bp[unsafe_offset=g0 + g]) if HAS_BIAS else Float32(0.0)
+                            var bi1 = Float32(bp[unsafe_offset=g1 + g]) if HAS_BIAS else Float32(0.0)
+                            var bi2 = Float32(bp[unsafe_offset=g2 + g]) if HAS_BIAS else Float32(0.0)
+                            var bi3 = Float32(bp[unsafe_offset=g3 + g]) if HAS_BIAS else Float32(0.0)
 
-                        comptime if BITS == 4:
-                            var i = 0
-                            while i < GROUP_SIZE:
-                                var boff = (g_k + i) >> 1
-                                var b0 = wbp.unsafe_load[width=8](wb0 + boff)
-                                var b1 = wbp.unsafe_load[width=8](wb1 + boff)
-                                var b2 = wbp.unsafe_load[width=8](wb2 + boff)
-                                var b3 = wbp.unsafe_load[width=8](wb3 + boff)
-                                comptime if HAS_BIAS:
-                                    wtmp.unsafe_store[width=16](0 * GROUP_SIZE + i, ((b0 & MASK0F).cast[DType.float32]() * sc0 + bi0).interleave((b0 >> SH4).cast[DType.float32]() * sc0 + bi0))
-                                    wtmp.unsafe_store[width=16](1 * GROUP_SIZE + i, ((b1 & MASK0F).cast[DType.float32]() * sc1 + bi1).interleave((b1 >> SH4).cast[DType.float32]() * sc1 + bi1))
-                                    wtmp.unsafe_store[width=16](2 * GROUP_SIZE + i, ((b2 & MASK0F).cast[DType.float32]() * sc2 + bi2).interleave((b2 >> SH4).cast[DType.float32]() * sc2 + bi2))
-                                    wtmp.unsafe_store[width=16](3 * GROUP_SIZE + i, ((b3 & MASK0F).cast[DType.float32]() * sc3 + bi3).interleave((b3 >> SH4).cast[DType.float32]() * sc3 + bi3))
-                                else:
-                                    wtmp.unsafe_store[width=16](0 * GROUP_SIZE + i, (((b0 & MASK0F).cast[DType.float32]() - HALF) * sc0).interleave(((b0 >> SH4).cast[DType.float32]() - HALF) * sc0))
-                                    wtmp.unsafe_store[width=16](1 * GROUP_SIZE + i, (((b1 & MASK0F).cast[DType.float32]() - HALF) * sc1).interleave(((b1 >> SH4).cast[DType.float32]() - HALF) * sc1))
-                                    wtmp.unsafe_store[width=16](2 * GROUP_SIZE + i, (((b2 & MASK0F).cast[DType.float32]() - HALF) * sc2).interleave(((b2 >> SH4).cast[DType.float32]() - HALF) * sc2))
-                                    wtmp.unsafe_store[width=16](3 * GROUP_SIZE + i, (((b3 & MASK0F).cast[DType.float32]() - HALF) * sc3).interleave(((b3 >> SH4).cast[DType.float32]() - HALF) * sc3))
-                                i += 16
-                        else:
-                            var i = 0
-                            while i < GROUP_SIZE:
-                                var q0 = wbp.unsafe_load[width=8](wb0 + g_k + i).cast[DType.float32]()
-                                var q1 = wbp.unsafe_load[width=8](wb1 + g_k + i).cast[DType.float32]()
-                                var q2 = wbp.unsafe_load[width=8](wb2 + g_k + i).cast[DType.float32]()
-                                var q3 = wbp.unsafe_load[width=8](wb3 + g_k + i).cast[DType.float32]()
-                                comptime if HAS_BIAS:
-                                    wtmp.unsafe_store[width=8](0 * GROUP_SIZE + i, q0 * sc0 + bi0)
-                                    wtmp.unsafe_store[width=8](1 * GROUP_SIZE + i, q1 * sc1 + bi1)
-                                    wtmp.unsafe_store[width=8](2 * GROUP_SIZE + i, q2 * sc2 + bi2)
-                                    wtmp.unsafe_store[width=8](3 * GROUP_SIZE + i, q3 * sc3 + bi3)
-                                else:
-                                    wtmp.unsafe_store[width=8](0 * GROUP_SIZE + i, (q0 - HALF) * sc0)
-                                    wtmp.unsafe_store[width=8](1 * GROUP_SIZE + i, (q1 - HALF) * sc1)
-                                    wtmp.unsafe_store[width=8](2 * GROUP_SIZE + i, (q2 - HALF) * sc2)
-                                    wtmp.unsafe_store[width=8](3 * GROUP_SIZE + i, (q3 - HALF) * sc3)
-                                i += 8
+                            comptime if BITS == 4:
+                                var i = 0
+                                while i < GROUP_SIZE:
+                                    var boff = (g_k + i) >> 1
+                                    var b0 = wbp.unsafe_load[width=8](wb0 + boff)
+                                    var b1 = wbp.unsafe_load[width=8](wb1 + boff)
+                                    var b2 = wbp.unsafe_load[width=8](wb2 + boff)
+                                    var b3 = wbp.unsafe_load[width=8](wb3 + boff)
+                                    comptime if HAS_BIAS:
+                                        wtmp.unsafe_store[width=16](0 * GROUP_SIZE + i, ((b0 & MASK0F).cast[DType.float32]() * sc0 + bi0).interleave((b0 >> SH4).cast[DType.float32]() * sc0 + bi0))
+                                        wtmp.unsafe_store[width=16](1 * GROUP_SIZE + i, ((b1 & MASK0F).cast[DType.float32]() * sc1 + bi1).interleave((b1 >> SH4).cast[DType.float32]() * sc1 + bi1))
+                                        wtmp.unsafe_store[width=16](2 * GROUP_SIZE + i, ((b2 & MASK0F).cast[DType.float32]() * sc2 + bi2).interleave((b2 >> SH4).cast[DType.float32]() * sc2 + bi2))
+                                        wtmp.unsafe_store[width=16](3 * GROUP_SIZE + i, ((b3 & MASK0F).cast[DType.float32]() * sc3 + bi3).interleave((b3 >> SH4).cast[DType.float32]() * sc3 + bi3))
+                                    else:
+                                        wtmp.unsafe_store[width=16](0 * GROUP_SIZE + i, (((b0 & MASK0F).cast[DType.float32]() - HALF) * sc0).interleave(((b0 >> SH4).cast[DType.float32]() - HALF) * sc0))
+                                        wtmp.unsafe_store[width=16](1 * GROUP_SIZE + i, (((b1 & MASK0F).cast[DType.float32]() - HALF) * sc1).interleave(((b1 >> SH4).cast[DType.float32]() - HALF) * sc1))
+                                        wtmp.unsafe_store[width=16](2 * GROUP_SIZE + i, (((b2 & MASK0F).cast[DType.float32]() - HALF) * sc2).interleave(((b2 >> SH4).cast[DType.float32]() - HALF) * sc2))
+                                        wtmp.unsafe_store[width=16](3 * GROUP_SIZE + i, (((b3 & MASK0F).cast[DType.float32]() - HALF) * sc3).interleave(((b3 >> SH4).cast[DType.float32]() - HALF) * sc3))
+                                    i += 16
+                            else:
+                                var i = 0
+                                while i < GROUP_SIZE:
+                                    var q0 = wbp.unsafe_load[width=8](wb0 + g_k + i).cast[DType.float32]()
+                                    var q1 = wbp.unsafe_load[width=8](wb1 + g_k + i).cast[DType.float32]()
+                                    var q2 = wbp.unsafe_load[width=8](wb2 + g_k + i).cast[DType.float32]()
+                                    var q3 = wbp.unsafe_load[width=8](wb3 + g_k + i).cast[DType.float32]()
+                                    comptime if HAS_BIAS:
+                                        wtmp.unsafe_store[width=8](0 * GROUP_SIZE + i, q0 * sc0 + bi0)
+                                        wtmp.unsafe_store[width=8](1 * GROUP_SIZE + i, q1 * sc1 + bi1)
+                                        wtmp.unsafe_store[width=8](2 * GROUP_SIZE + i, q2 * sc2 + bi2)
+                                        wtmp.unsafe_store[width=8](3 * GROUP_SIZE + i, q3 * sc3 + bi3)
+                                    else:
+                                        wtmp.unsafe_store[width=8](0 * GROUP_SIZE + i, (q0 - HALF) * sc0)
+                                        wtmp.unsafe_store[width=8](1 * GROUP_SIZE + i, (q1 - HALF) * sc1)
+                                        wtmp.unsafe_store[width=8](2 * GROUP_SIZE + i, (q2 - HALF) * sc2)
+                                        wtmp.unsafe_store[width=8](3 * GROUP_SIZE + i, (q3 - HALF) * sc3)
+                                    i += 8
 
-                        var m = 0
-                        while m + 4 <= mc:
-                            var a00 = SIMD[DType.float32, 4](0.0)
-                            var a01 = SIMD[DType.float32, 4](0.0)
-                            var a02 = SIMD[DType.float32, 4](0.0)
-                            var a03 = SIMD[DType.float32, 4](0.0)
-                            var a10 = SIMD[DType.float32, 4](0.0)
-                            var a11 = SIMD[DType.float32, 4](0.0)
-                            var a12 = SIMD[DType.float32, 4](0.0)
-                            var a13 = SIMD[DType.float32, 4](0.0)
-                            var a20 = SIMD[DType.float32, 4](0.0)
-                            var a21 = SIMD[DType.float32, 4](0.0)
-                            var a22 = SIMD[DType.float32, 4](0.0)
-                            var a23 = SIMD[DType.float32, 4](0.0)
-                            var a30 = SIMD[DType.float32, 4](0.0)
-                            var a31 = SIMD[DType.float32, 4](0.0)
-                            var a32 = SIMD[DType.float32, 4](0.0)
-                            var a33 = SIMD[DType.float32, 4](0.0)
-                            var xb0 = (xro + m + 0) * ki + g_k
-                            var xb1 = (xro + m + 1) * ki + g_k
-                            var xb2 = (xro + m + 2) * ki + g_k
-                            var xb3 = (xro + m + 3) * ki + g_k
-                            var kk = 0
-                            while kk < GROUP_SIZE:
-                                var w0 = wtmp.unsafe_load[width=4](0 * GROUP_SIZE + kk)
-                                var w1 = wtmp.unsafe_load[width=4](1 * GROUP_SIZE + kk)
-                                var w2 = wtmp.unsafe_load[width=4](2 * GROUP_SIZE + kk)
-                                var w3 = wtmp.unsafe_load[width=4](3 * GROUP_SIZE + kk)
-                                var x0 = x_f32.unsafe_load[width=4](xb0 + kk)
-                                var x1 = x_f32.unsafe_load[width=4](xb1 + kk)
-                                var x2 = x_f32.unsafe_load[width=4](xb2 + kk)
-                                var x3 = x_f32.unsafe_load[width=4](xb3 + kk)
-                                a00 += x0 * w0
-                                a01 += x0 * w1
-                                a02 += x0 * w2
-                                a03 += x0 * w3
-                                a10 += x1 * w0
-                                a11 += x1 * w1
-                                a12 += x1 * w2
-                                a13 += x1 * w3
-                                a20 += x2 * w0
-                                a21 += x2 * w1
-                                a22 += x2 * w2
-                                a23 += x2 * w3
-                                a30 += x3 * w0
-                                a31 += x3 * w1
-                                a32 += x3 * w2
-                                a33 += x3 * w3
-                                kk += 4
-                            acc[unsafe_offset=(m + 0) * 4 + 0] += a00.reduce_add()
-                            acc[unsafe_offset=(m + 0) * 4 + 1] += a01.reduce_add()
-                            acc[unsafe_offset=(m + 0) * 4 + 2] += a02.reduce_add()
-                            acc[unsafe_offset=(m + 0) * 4 + 3] += a03.reduce_add()
-                            acc[unsafe_offset=(m + 1) * 4 + 0] += a10.reduce_add()
-                            acc[unsafe_offset=(m + 1) * 4 + 1] += a11.reduce_add()
-                            acc[unsafe_offset=(m + 1) * 4 + 2] += a12.reduce_add()
-                            acc[unsafe_offset=(m + 1) * 4 + 3] += a13.reduce_add()
-                            acc[unsafe_offset=(m + 2) * 4 + 0] += a20.reduce_add()
-                            acc[unsafe_offset=(m + 2) * 4 + 1] += a21.reduce_add()
-                            acc[unsafe_offset=(m + 2) * 4 + 2] += a22.reduce_add()
-                            acc[unsafe_offset=(m + 2) * 4 + 3] += a23.reduce_add()
-                            acc[unsafe_offset=(m + 3) * 4 + 0] += a30.reduce_add()
-                            acc[unsafe_offset=(m + 3) * 4 + 1] += a31.reduce_add()
-                            acc[unsafe_offset=(m + 3) * 4 + 2] += a32.reduce_add()
-                            acc[unsafe_offset=(m + 3) * 4 + 3] += a33.reduce_add()
-                            m += 4
-                        while m < mc:
-                            var a0 = SIMD[DType.float32, 4](0.0)
-                            var a1 = SIMD[DType.float32, 4](0.0)
-                            var a2 = SIMD[DType.float32, 4](0.0)
-                            var a3 = SIMD[DType.float32, 4](0.0)
-                            var xb = (xro + m) * ki + g_k
-                            var kk = 0
-                            while kk < GROUP_SIZE:
-                                var xv = x_f32.unsafe_load[width=4](xb + kk)
-                                a0 += xv * wtmp.unsafe_load[width=4](0 * GROUP_SIZE + kk)
-                                a1 += xv * wtmp.unsafe_load[width=4](1 * GROUP_SIZE + kk)
-                                a2 += xv * wtmp.unsafe_load[width=4](2 * GROUP_SIZE + kk)
-                                a3 += xv * wtmp.unsafe_load[width=4](3 * GROUP_SIZE + kk)
-                                kk += 4
-                            acc[unsafe_offset=m * 4 + 0] += a0.reduce_add()
-                            acc[unsafe_offset=m * 4 + 1] += a1.reduce_add()
-                            acc[unsafe_offset=m * 4 + 2] += a2.reduce_add()
-                            acc[unsafe_offset=m * 4 + 3] += a3.reduce_add()
-                            m += 1
+                            var m = 0
+                            while m + 4 <= mc:
+                                var a00 = SIMD[DType.float32, 4](0.0)
+                                var a01 = SIMD[DType.float32, 4](0.0)
+                                var a02 = SIMD[DType.float32, 4](0.0)
+                                var a03 = SIMD[DType.float32, 4](0.0)
+                                var a10 = SIMD[DType.float32, 4](0.0)
+                                var a11 = SIMD[DType.float32, 4](0.0)
+                                var a12 = SIMD[DType.float32, 4](0.0)
+                                var a13 = SIMD[DType.float32, 4](0.0)
+                                var a20 = SIMD[DType.float32, 4](0.0)
+                                var a21 = SIMD[DType.float32, 4](0.0)
+                                var a22 = SIMD[DType.float32, 4](0.0)
+                                var a23 = SIMD[DType.float32, 4](0.0)
+                                var a30 = SIMD[DType.float32, 4](0.0)
+                                var a31 = SIMD[DType.float32, 4](0.0)
+                                var a32 = SIMD[DType.float32, 4](0.0)
+                                var a33 = SIMD[DType.float32, 4](0.0)
+                                var xb0 = (xro + m + 0) * ki + g_k
+                                var xb1 = (xro + m + 1) * ki + g_k
+                                var xb2 = (xro + m + 2) * ki + g_k
+                                var xb3 = (xro + m + 3) * ki + g_k
+                                var kk = 0
+                                while kk < GROUP_SIZE:
+                                    var w0 = wtmp.unsafe_load[width=4](0 * GROUP_SIZE + kk)
+                                    var w1 = wtmp.unsafe_load[width=4](1 * GROUP_SIZE + kk)
+                                    var w2 = wtmp.unsafe_load[width=4](2 * GROUP_SIZE + kk)
+                                    var w3 = wtmp.unsafe_load[width=4](3 * GROUP_SIZE + kk)
+                                    var x0 = x_f32.unsafe_load[width=4](xb0 + kk)
+                                    var x1 = x_f32.unsafe_load[width=4](xb1 + kk)
+                                    var x2 = x_f32.unsafe_load[width=4](xb2 + kk)
+                                    var x3 = x_f32.unsafe_load[width=4](xb3 + kk)
+                                    a00 += x0 * w0
+                                    a01 += x0 * w1
+                                    a02 += x0 * w2
+                                    a03 += x0 * w3
+                                    a10 += x1 * w0
+                                    a11 += x1 * w1
+                                    a12 += x1 * w2
+                                    a13 += x1 * w3
+                                    a20 += x2 * w0
+                                    a21 += x2 * w1
+                                    a22 += x2 * w2
+                                    a23 += x2 * w3
+                                    a30 += x3 * w0
+                                    a31 += x3 * w1
+                                    a32 += x3 * w2
+                                    a33 += x3 * w3
+                                    kk += 4
+                                acc[unsafe_offset=(m + 0) * 4 + 0] += a00.reduce_add()
+                                acc[unsafe_offset=(m + 0) * 4 + 1] += a01.reduce_add()
+                                acc[unsafe_offset=(m + 0) * 4 + 2] += a02.reduce_add()
+                                acc[unsafe_offset=(m + 0) * 4 + 3] += a03.reduce_add()
+                                acc[unsafe_offset=(m + 1) * 4 + 0] += a10.reduce_add()
+                                acc[unsafe_offset=(m + 1) * 4 + 1] += a11.reduce_add()
+                                acc[unsafe_offset=(m + 1) * 4 + 2] += a12.reduce_add()
+                                acc[unsafe_offset=(m + 1) * 4 + 3] += a13.reduce_add()
+                                acc[unsafe_offset=(m + 2) * 4 + 0] += a20.reduce_add()
+                                acc[unsafe_offset=(m + 2) * 4 + 1] += a21.reduce_add()
+                                acc[unsafe_offset=(m + 2) * 4 + 2] += a22.reduce_add()
+                                acc[unsafe_offset=(m + 2) * 4 + 3] += a23.reduce_add()
+                                acc[unsafe_offset=(m + 3) * 4 + 0] += a30.reduce_add()
+                                acc[unsafe_offset=(m + 3) * 4 + 1] += a31.reduce_add()
+                                acc[unsafe_offset=(m + 3) * 4 + 2] += a32.reduce_add()
+                                acc[unsafe_offset=(m + 3) * 4 + 3] += a33.reduce_add()
+                                m += 4
+                            while m < mc:
+                                var a0 = SIMD[DType.float32, 4](0.0)
+                                var a1 = SIMD[DType.float32, 4](0.0)
+                                var a2 = SIMD[DType.float32, 4](0.0)
+                                var a3 = SIMD[DType.float32, 4](0.0)
+                                var xb = (xro + m) * ki + g_k
+                                var kk = 0
+                                while kk < GROUP_SIZE:
+                                    var xv = x_f32.unsafe_load[width=4](xb + kk)
+                                    a0 += xv * wtmp.unsafe_load[width=4](0 * GROUP_SIZE + kk)
+                                    a1 += xv * wtmp.unsafe_load[width=4](1 * GROUP_SIZE + kk)
+                                    a2 += xv * wtmp.unsafe_load[width=4](2 * GROUP_SIZE + kk)
+                                    a3 += xv * wtmp.unsafe_load[width=4](3 * GROUP_SIZE + kk)
+                                    kk += 4
+                                acc[unsafe_offset=m * 4 + 0] += a0.reduce_add()
+                                acc[unsafe_offset=m * 4 + 1] += a1.reduce_add()
+                                acc[unsafe_offset=m * 4 + 2] += a2.reduce_add()
+                                acc[unsafe_offset=m * 4 + 3] += a3.reduce_add()
+                                m += 1
 
-                    for m in range(mc):
-                        var ob = (mb + m) * no + n
-                        comptime if HAS_RES:
-                            op.unsafe_store[width=4](ob, (acc.unsafe_load[width=4](m * 4) + rp.unsafe_load[width=4](ob).cast[DType.float32]()).cast[OT]())
-                        else:
-                            op.unsafe_store[width=4](ob, acc.unsafe_load[width=4](m * 4).cast[OT]())
+                        for m in range(mc):
+                            var ob = (mb + m) * no + n
+                            comptime if HAS_RES:
+                                op.unsafe_store[width=4](ob, (acc.unsafe_load[width=4](m * 4) + rp.unsafe_load[width=4](ob).cast[DType.float32]()).cast[OT]())
+                            else:
+                                op.unsafe_store[width=4](ob, acc.unsafe_load[width=4](m * 4).cast[OT]())
 
-            var m_base = 0
-            while m_base < m_total:
-                var m_cur = min(m_blk, m_total - m_base)
-                var x_f32_addr: Int
-                var x_row_off = 0
-                comptime if XT == DType.float32:
-                    x_f32_addr = Int(x_ptr)
-                    x_row_off = m_base
-                else:
-                    var xf_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(x_buf.unsafe_ptr()))
-                    x_f32_addr = Int(xf_p)
-                    var src_off = m_base * k_in
-                    var total_x = m_cur * k_in
-                    var xi = 0
-                    while xi + 8 <= total_x:
-                        xf_p.unsafe_store[width=8](xi, x_ptr.unsafe_load[width=8](src_off + xi).cast[DType.float32]())
-                        xi += 8
-                    while xi < total_x:
-                        xf_p[unsafe_offset=xi] = Float32(x_ptr[unsafe_offset=src_off + xi])
-                        xi += 1
+                var m_base = 0
+                while m_base < m_total:
+                    var m_cur = min(m_blk, m_total - m_base)
+                    var x_f32_addr: Int
+                    var x_row_off = 0
+                    comptime if XT == DType.float32:
+                        x_f32_addr = Int(x_ptr)
+                        x_row_off = m_base
+                    else:
+                        var xf_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(x_buf.unsafe_ptr()))
+                        x_f32_addr = Int(xf_p)
+                        var src_off = m_base * k_in
+                        var total_x = m_cur * k_in
+                        var xi = 0
+                        while xi + 8 <= total_x:
+                            xf_p.unsafe_store[width=8](xi, x_ptr.unsafe_load[width=8](src_off + xi).cast[DType.float32]())
+                            xi += 8
+                        while xi < total_x:
+                            xf_p[unsafe_offset=xi] = Float32(x_ptr[unsafe_offset=src_off + xi])
+                            xi += 1
 
-                pa[unsafe_offset=0] = Int64(x_f32_addr)
-                pa[unsafe_offset=6] = Int64(m_base)
-                pa[unsafe_offset=7] = Int64(m_cur)
-                pa[unsafe_offset=8] = Int64(x_row_off)
-                _dfm_cpu_par_range(par_fn, par_ctx, n_panels, p_step, min(nw, max(1, (n_panels + p_step - 1) // p_step)), _prefill_cb, pa_p)
-                m_base += m_cur
+                    pa[unsafe_offset=0] = Int64(x_f32_addr)
+                    pa[unsafe_offset=6] = Int64(m_base)
+                    pa[unsafe_offset=7] = Int64(m_cur)
+                    pa[unsafe_offset=8] = Int64(x_row_off)
+                    _dfm_cpu_par_range(par_fn, par_ctx, n_panels, p_step, min(nw, max(1, (n_panels + p_step - 1) // p_step)), _prefill_cb, pa_p)
+                    m_base += m_cur
 
-            _ = x_buf^
+                _ = x_buf^
 
             # Handle residual 1..3 tail columns when n_out is not divisible by 4
             var nt = n_full
@@ -6537,28 +8015,25 @@ defmodule DarkFlameMaster.Codegen.CPU do
                             var sc = Float32(s_ptr[unsafe_offset=g_off])
                             var bi = Float32(b_ptr[unsafe_offset=g_off]) if HAS_BIAS else Float32(0.0)
                             var g_k = g * GROUP_SIZE
-                            var xsum_v = SIMD[DType.float32, 8](0.0)
                             var de = SIMD[DType.float32, 8](0.0)
                             var do_ = SIMD[DType.float32, 8](0.0)
                             var i = 0
                             while i < GROUP_SIZE:
                                 var v0 = x_ptr.unsafe_load[width=8](x_base + g_k + i).cast[DType.float32]()
                                 var v1 = x_ptr.unsafe_load[width=8](x_base + g_k + i + 8).cast[DType.float32]()
-                                xsum_v += v0 + v1
                                 var dd0 = v0.deinterleave()
                                 var dd1 = v1.deinterleave()
                                 var xe = dd0[0].join(dd1[0])
                                 var xo = dd0[1].join(dd1[1])
                                 var bw = wb_ptr.unsafe_load[width=8](w_b_base + ((g_k + i) >> 1))
-                                de += xe * (bw & MASK0F).cast[DType.float32]()
-                                do_ += xo * (bw >> SH4).cast[DType.float32]()
+                                comptime if HAS_BIAS:
+                                    de += xe * ((bw & MASK0F).cast[DType.float32]() * sc + bi)
+                                    do_ += xo * ((bw >> SH4).cast[DType.float32]() * sc + bi)
+                                else:
+                                    de += xe * (((bw & MASK0F).cast[DType.float32]() - HALF) * sc)
+                                    do_ += xo * (((bw >> SH4).cast[DType.float32]() - HALF) * sc)
                                 i += 16
-                            var dot_q = (de + do_).reduce_add()
-                            var x_sum = xsum_v.reduce_add()
-                            comptime if HAS_BIAS:
-                                acc += sc * dot_q + bi * x_sum
-                            else:
-                                acc += sc * (dot_q - HALF * x_sum)
+                            acc += (de + do_).reduce_add()
                         var ob = m * n_out + nt
                         comptime if HAS_RES:
                             out_ptr[unsafe_offset=ob] = Scalar[OT](acc + Float32(res_ptr[unsafe_offset=ob]))
@@ -6574,20 +8049,17 @@ defmodule DarkFlameMaster.Codegen.CPU do
                             var sc = Float32(s_ptr[unsafe_offset=g_off])
                             var bi = Float32(b_ptr[unsafe_offset=g_off]) if HAS_BIAS else Float32(0.0)
                             var g_k = g * GROUP_SIZE
-                            var xsum_v = SIMD[DType.float32, 8](0.0)
                             var dv = SIMD[DType.float32, 8](0.0)
                             var i = 0
                             while i < GROUP_SIZE:
                                 var xv = x_ptr.unsafe_load[width=8](x_base + g_k + i).cast[DType.float32]()
-                                xsum_v += xv
-                                dv += xv * wb_ptr.unsafe_load[width=8](w_b_base + g_k + i).cast[DType.float32]()
+                                var qw = wb_ptr.unsafe_load[width=8](w_b_base + g_k + i).cast[DType.float32]()
+                                comptime if HAS_BIAS:
+                                    dv += xv * (qw * sc + bi)
+                                else:
+                                    dv += xv * ((qw - HALF) * sc)
                                 i += 8
-                            var dot_q = dv.reduce_add()
-                            var x_sum = xsum_v.reduce_add()
-                            comptime if HAS_BIAS:
-                                acc += sc * dot_q + bi * x_sum
-                            else:
-                                acc += sc * (dot_q - HALF * x_sum)
+                            acc += dv.reduce_add()
                         var ob = m * n_out + nt
                         comptime if HAS_RES:
                             out_ptr[unsafe_offset=ob] = Scalar[OT](acc + Float32(res_ptr[unsafe_offset=ob]))
@@ -6596,38 +8068,37 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 nt += 1
             return
 
-        # Decode / small-M path: prepack X once per M into L1 buffer (xe/xo/xsum for W4, xf/xsum for W8),
-        # then dispatch 4-row N-tiled SIMD accumulators over persistent adaptive-spin C DfmCpuPool.
+        # Decode / small-M path: ARM64 dotprod Q16 fast path for f16/bf16, with exact FP32 fallback
+        comptime if CompilationTarget.has_neon():
+            comptime if CompilationTarget._has_feature["dotprod"]() and (XT == DType.float16 or XT == DType.bfloat16) and (OT == DType.float16 or OT == DType.bfloat16) and (BITS == 4 or BITS == 8) and GROUP_SIZE >= 32 and (GROUP_SIZE % 32) == 0 and GROUP_SIZE <= 256:
+                if _dfm_cpu_qmm_q16_decode[XT, ST, OT, BITS, GROUP_SIZE, HAS_BIAS, HAS_RES](
+                    x_ptr, wb_ptr, s_ptr, b_ptr, res_ptr, out_ptr, m_total, n_out, k_in, num_groups, nw, par_fn, par_ctx
+                ):
+                    return
+
         var half_k = k_in >> 1
         var x_elems = m_total * k_in
-        var total_grp = m_total * num_groups
         var x_stk = stack_allocation[4096, Float32]()
-        var xsum_stk = stack_allocation[128, Float32]()
-        var use_stk = (x_elems <= 4096) and (total_grp <= 128)
+        var use_stk = x_elems <= 4096
         var heap_x = List[Float32]()
-        var x0_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(x_stk))
-        var x1_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(x_stk) + (m_total * half_k) * 4)
-        var xsum_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(xsum_stk))
+        var x0_ptr = x_stk.unsafe_origin_cast[MutAnyOrigin]()
+        var x1_ptr = x0_ptr.unsafe_offset(m_total * half_k)
         if not use_stk:
-            heap_x = List[Float32](length=x_elems + total_grp, fill=Float32(0.0))
+            heap_x = List[Float32](length=x_elems, fill=Float32(0.0))
             var base_addr = Int(heap_x.unsafe_ptr())
             x0_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=base_addr)
             x1_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=base_addr + (m_total * half_k) * 4)
-            xsum_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=base_addr + x_elems * 4)
 
         for m in range(m_total):
             var x_base = m * k_in
             var xm_half = m * half_k
-            var xm_grp = m * num_groups
             for g in range(num_groups):
                 var g_k = g * GROUP_SIZE
-                var xsum_v = SIMD[DType.float32, 8](0.0)
                 comptime if BITS == 4:
                     var i = 0
                     while i < GROUP_SIZE:
                         var v0 = x_ptr.unsafe_load[width=8](x_base + g_k + i).cast[DType.float32]()
                         var v1 = x_ptr.unsafe_load[width=8](x_base + g_k + i + 8).cast[DType.float32]()
-                        xsum_v += v0 + v1
                         var dd0 = v0.deinterleave()
                         var dd1 = v1.deinterleave()
                         var boff = (g_k + i) >> 1
@@ -6638,39 +8109,35 @@ defmodule DarkFlameMaster.Codegen.CPU do
                     var i = 0
                     while i < GROUP_SIZE:
                         var xv = x_ptr.unsafe_load[width=8](x_base + g_k + i).cast[DType.float32]()
-                        xsum_v += xv
                         x0_ptr.unsafe_store[width=8](x_base + g_k + i, xv)
                         i += 8
-                xsum_ptr[unsafe_offset=xm_grp + g] = xsum_v.reduce_add()
 
-        var da = stack_allocation[12, Int64]()
+        var da = stack_allocation[11, Int64]()
         da[unsafe_offset=0] = Int64(Int(x0_ptr))
         da[unsafe_offset=1] = Int64(Int(x1_ptr))
-        da[unsafe_offset=2] = Int64(Int(xsum_ptr))
-        da[unsafe_offset=3] = Int64(Int(wb_ptr))
-        da[unsafe_offset=4] = Int64(Int(s_ptr))
-        da[unsafe_offset=5] = Int64(Int(b_ptr))
-        da[unsafe_offset=6] = Int64(Int(res_ptr))
-        da[unsafe_offset=7] = Int64(Int(out_ptr))
-        da[unsafe_offset=8] = Int64(m_total)
-        da[unsafe_offset=9] = Int64(n_out)
-        da[unsafe_offset=10] = Int64(k_in)
-        da[unsafe_offset=11] = Int64(num_groups)
-        var da_p = Pointer[Int64, MutAnyOrigin](unsafe_from_address=Int(da))
+        da[unsafe_offset=2] = Int64(Int(wb_ptr))
+        da[unsafe_offset=3] = Int64(Int(s_ptr))
+        da[unsafe_offset=4] = Int64(Int(b_ptr))
+        da[unsafe_offset=5] = Int64(Int(res_ptr))
+        da[unsafe_offset=6] = Int64(Int(out_ptr))
+        da[unsafe_offset=7] = Int64(m_total)
+        da[unsafe_offset=8] = Int64(n_out)
+        da[unsafe_offset=9] = Int64(k_in)
+        da[unsafe_offset=10] = Int64(num_groups)
+        var da_p = da.unsafe_origin_cast[MutAnyOrigin]()
 
         def _decode_cb(ns64: Int64, ne64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
             var xe_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
             var xo_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
-            var xs_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=2]))
-            var wbp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=3]))
-            var sp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=4]))
-            var bp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=5]))
-            var rp = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=6]))
-            var op = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=7]))
-            var mt = Int(ua[unsafe_offset=8])
-            var no = Int(ua[unsafe_offset=9])
-            var ki = Int(ua[unsafe_offset=10])
-            var ng = Int(ua[unsafe_offset=11])
+            var wbp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=2]))
+            var sp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=3]))
+            var bp = Pointer[Scalar[ST], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=4]))
+            var rp = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=5]))
+            var op = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=6]))
+            var mt = Int(ua[unsafe_offset=7])
+            var no = Int(ua[unsafe_offset=8])
+            var ki = Int(ua[unsafe_offset=9])
+            var ng = Int(ua[unsafe_offset=10])
             var hk = ki >> 1
             var n = Int(ns64)
             var ne = Int(ne64)
@@ -6687,13 +8154,20 @@ defmodule DarkFlameMaster.Codegen.CPU do
                     var wb3 = (n + 3) * hk
                     for m in range(mt):
                         var xm_half = m * hk
-                        var xm_grp = m * ng
                         var acc0 = Float32(0.0)
                         var acc1 = Float32(0.0)
                         var acc2 = Float32(0.0)
                         var acc3 = Float32(0.0)
                         for g in range(ng):
                             var g_k = g * GROUP_SIZE
+                            var sc0 = Float32(sp[unsafe_offset=g0 + g])
+                            var sc1 = Float32(sp[unsafe_offset=g1 + g])
+                            var sc2 = Float32(sp[unsafe_offset=g2 + g])
+                            var sc3 = Float32(sp[unsafe_offset=g3 + g])
+                            var bi0 = Float32(bp[unsafe_offset=g0 + g]) if HAS_BIAS else Float32(0.0)
+                            var bi1 = Float32(bp[unsafe_offset=g1 + g]) if HAS_BIAS else Float32(0.0)
+                            var bi2 = Float32(bp[unsafe_offset=g2 + g]) if HAS_BIAS else Float32(0.0)
+                            var bi3 = Float32(bp[unsafe_offset=g3 + g]) if HAS_BIAS else Float32(0.0)
                             var d0e = SIMD[DType.float32, 8](0.0)
                             var d0o = SIMD[DType.float32, 8](0.0)
                             var d1e = SIMD[DType.float32, 8](0.0)
@@ -6708,38 +8182,32 @@ defmodule DarkFlameMaster.Codegen.CPU do
                                 var xe = xe_p.unsafe_load[width=8](xm_half + boff)
                                 var xo = xo_p.unsafe_load[width=8](xm_half + boff)
                                 var b0 = wbp.unsafe_load[width=8](wb0 + boff)
-                                d0e += xe * (b0 & MASK0F).cast[DType.float32]()
-                                d0o += xo * (b0 >> SH4).cast[DType.float32]()
                                 var b1 = wbp.unsafe_load[width=8](wb1 + boff)
-                                d1e += xe * (b1 & MASK0F).cast[DType.float32]()
-                                d1o += xo * (b1 >> SH4).cast[DType.float32]()
                                 var b2 = wbp.unsafe_load[width=8](wb2 + boff)
-                                d2e += xe * (b2 & MASK0F).cast[DType.float32]()
-                                d2o += xo * (b2 >> SH4).cast[DType.float32]()
                                 var b3 = wbp.unsafe_load[width=8](wb3 + boff)
-                                d3e += xe * (b3 & MASK0F).cast[DType.float32]()
-                                d3o += xo * (b3 >> SH4).cast[DType.float32]()
+                                comptime if HAS_BIAS:
+                                    d0e += xe * ((b0 & MASK0F).cast[DType.float32]() * sc0 + bi0)
+                                    d0o += xo * ((b0 >> SH4).cast[DType.float32]() * sc0 + bi0)
+                                    d1e += xe * ((b1 & MASK0F).cast[DType.float32]() * sc1 + bi1)
+                                    d1o += xo * ((b1 >> SH4).cast[DType.float32]() * sc1 + bi1)
+                                    d2e += xe * ((b2 & MASK0F).cast[DType.float32]() * sc2 + bi2)
+                                    d2o += xo * ((b2 >> SH4).cast[DType.float32]() * sc2 + bi2)
+                                    d3e += xe * ((b3 & MASK0F).cast[DType.float32]() * sc3 + bi3)
+                                    d3o += xo * ((b3 >> SH4).cast[DType.float32]() * sc3 + bi3)
+                                else:
+                                    d0e += xe * (((b0 & MASK0F).cast[DType.float32]() - HALF) * sc0)
+                                    d0o += xo * (((b0 >> SH4).cast[DType.float32]() - HALF) * sc0)
+                                    d1e += xe * (((b1 & MASK0F).cast[DType.float32]() - HALF) * sc1)
+                                    d1o += xo * (((b1 >> SH4).cast[DType.float32]() - HALF) * sc1)
+                                    d2e += xe * (((b2 & MASK0F).cast[DType.float32]() - HALF) * sc2)
+                                    d2o += xo * (((b2 >> SH4).cast[DType.float32]() - HALF) * sc2)
+                                    d3e += xe * (((b3 & MASK0F).cast[DType.float32]() - HALF) * sc3)
+                                    d3o += xo * (((b3 >> SH4).cast[DType.float32]() - HALF) * sc3)
                                 i += 16
-                            var x_sum = xs_p[unsafe_offset=xm_grp + g]
-                            var q0 = (d0e + d0o).reduce_add()
-                            var q1 = (d1e + d1o).reduce_add()
-                            var q2 = (d2e + d2o).reduce_add()
-                            var q3 = (d3e + d3o).reduce_add()
-                            var sc0 = Float32(sp[unsafe_offset=g0 + g])
-                            var sc1 = Float32(sp[unsafe_offset=g1 + g])
-                            var sc2 = Float32(sp[unsafe_offset=g2 + g])
-                            var sc3 = Float32(sp[unsafe_offset=g3 + g])
-                            comptime if HAS_BIAS:
-                                acc0 += sc0 * q0 + Float32(bp[unsafe_offset=g0 + g]) * x_sum
-                                acc1 += sc1 * q1 + Float32(bp[unsafe_offset=g1 + g]) * x_sum
-                                acc2 += sc2 * q2 + Float32(bp[unsafe_offset=g2 + g]) * x_sum
-                                acc3 += sc3 * q3 + Float32(bp[unsafe_offset=g3 + g]) * x_sum
-                            else:
-                                var hx = HALF * x_sum
-                                acc0 += sc0 * (q0 - hx)
-                                acc1 += sc1 * (q1 - hx)
-                                acc2 += sc2 * (q2 - hx)
-                                acc3 += sc3 * (q3 - hx)
+                            acc0 += (d0e + d0o).reduce_add()
+                            acc1 += (d1e + d1o).reduce_add()
+                            acc2 += (d2e + d2o).reduce_add()
+                            acc3 += (d3e + d3o).reduce_add()
                         var ob = m * no + n
                         comptime if HAS_RES:
                             op[unsafe_offset=ob + 0] = Scalar[OT](acc0 + Float32(rp[unsafe_offset=ob + 0]))
@@ -6758,13 +8226,20 @@ defmodule DarkFlameMaster.Codegen.CPU do
                     var wb3 = (n + 3) * ki
                     for m in range(mt):
                         var x_base = m * ki
-                        var xm_grp = m * ng
                         var acc0 = Float32(0.0)
                         var acc1 = Float32(0.0)
                         var acc2 = Float32(0.0)
                         var acc3 = Float32(0.0)
                         for g in range(ng):
                             var g_k = g * GROUP_SIZE
+                            var sc0 = Float32(sp[unsafe_offset=g0 + g])
+                            var sc1 = Float32(sp[unsafe_offset=g1 + g])
+                            var sc2 = Float32(sp[unsafe_offset=g2 + g])
+                            var sc3 = Float32(sp[unsafe_offset=g3 + g])
+                            var bi0 = Float32(bp[unsafe_offset=g0 + g]) if HAS_BIAS else Float32(0.0)
+                            var bi1 = Float32(bp[unsafe_offset=g1 + g]) if HAS_BIAS else Float32(0.0)
+                            var bi2 = Float32(bp[unsafe_offset=g2 + g]) if HAS_BIAS else Float32(0.0)
+                            var bi3 = Float32(bp[unsafe_offset=g3 + g]) if HAS_BIAS else Float32(0.0)
                             var d0v = SIMD[DType.float32, 8](0.0)
                             var d1v = SIMD[DType.float32, 8](0.0)
                             var d2v = SIMD[DType.float32, 8](0.0)
@@ -6772,27 +8247,25 @@ defmodule DarkFlameMaster.Codegen.CPU do
                             var i = 0
                             while i < GROUP_SIZE:
                                 var xv = xe_p.unsafe_load[width=8](x_base + g_k + i)
-                                d0v += xv * wbp.unsafe_load[width=8](wb0 + g_k + i).cast[DType.float32]()
-                                d1v += xv * wbp.unsafe_load[width=8](wb1 + g_k + i).cast[DType.float32]()
-                                d2v += xv * wbp.unsafe_load[width=8](wb2 + g_k + i).cast[DType.float32]()
-                                d3v += xv * wbp.unsafe_load[width=8](wb3 + g_k + i).cast[DType.float32]()
+                                var q0 = wbp.unsafe_load[width=8](wb0 + g_k + i).cast[DType.float32]()
+                                var q1 = wbp.unsafe_load[width=8](wb1 + g_k + i).cast[DType.float32]()
+                                var q2 = wbp.unsafe_load[width=8](wb2 + g_k + i).cast[DType.float32]()
+                                var q3 = wbp.unsafe_load[width=8](wb3 + g_k + i).cast[DType.float32]()
+                                comptime if HAS_BIAS:
+                                    d0v += xv * (q0 * sc0 + bi0)
+                                    d1v += xv * (q1 * sc1 + bi1)
+                                    d2v += xv * (q2 * sc2 + bi2)
+                                    d3v += xv * (q3 * sc3 + bi3)
+                                else:
+                                    d0v += xv * ((q0 - HALF) * sc0)
+                                    d1v += xv * ((q1 - HALF) * sc1)
+                                    d2v += xv * ((q2 - HALF) * sc2)
+                                    d3v += xv * ((q3 - HALF) * sc3)
                                 i += 8
-                            var x_sum = xs_p[unsafe_offset=xm_grp + g]
-                            var sc0 = Float32(sp[unsafe_offset=g0 + g])
-                            var sc1 = Float32(sp[unsafe_offset=g1 + g])
-                            var sc2 = Float32(sp[unsafe_offset=g2 + g])
-                            var sc3 = Float32(sp[unsafe_offset=g3 + g])
-                            comptime if HAS_BIAS:
-                                acc0 += sc0 * d0v.reduce_add() + Float32(bp[unsafe_offset=g0 + g]) * x_sum
-                                acc1 += sc1 * d1v.reduce_add() + Float32(bp[unsafe_offset=g1 + g]) * x_sum
-                                acc2 += sc2 * d2v.reduce_add() + Float32(bp[unsafe_offset=g2 + g]) * x_sum
-                                acc3 += sc3 * d3v.reduce_add() + Float32(bp[unsafe_offset=g3 + g]) * x_sum
-                            else:
-                                var hx = HALF * x_sum
-                                acc0 += sc0 * (d0v.reduce_add() - hx)
-                                acc1 += sc1 * (d1v.reduce_add() - hx)
-                                acc2 += sc2 * (d2v.reduce_add() - hx)
-                                acc3 += sc3 * (d3v.reduce_add() - hx)
+                            acc0 += d0v.reduce_add()
+                            acc1 += d1v.reduce_add()
+                            acc2 += d2v.reduce_add()
+                            acc3 += d3v.reduce_add()
                         var ob = m * no + n
                         comptime if HAS_RES:
                             op[unsafe_offset=ob + 0] = Scalar[OT](acc0 + Float32(rp[unsafe_offset=ob + 0]))
@@ -6812,7 +8285,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
                     var w_b_base = n * hk
                     for m in range(mt):
                         var xm_half = m * hk
-                        var xm_grp = m * ng
                         var acc = Float32(0.0)
                         for g in range(ng):
                             var g_off = w_g_base + g
@@ -6827,15 +8299,14 @@ defmodule DarkFlameMaster.Codegen.CPU do
                                 var xe = xe_p.unsafe_load[width=8](xm_half + boff)
                                 var xo = xo_p.unsafe_load[width=8](xm_half + boff)
                                 var bw = wbp.unsafe_load[width=8](w_b_base + boff)
-                                de += xe * (bw & MASK0F).cast[DType.float32]()
-                                do_ += xo * (bw >> SH4).cast[DType.float32]()
+                                comptime if HAS_BIAS:
+                                    de += xe * ((bw & MASK0F).cast[DType.float32]() * sc + bi)
+                                    do_ += xo * ((bw >> SH4).cast[DType.float32]() * sc + bi)
+                                else:
+                                    de += xe * (((bw & MASK0F).cast[DType.float32]() - HALF) * sc)
+                                    do_ += xo * (((bw >> SH4).cast[DType.float32]() - HALF) * sc)
                                 i += 16
-                            var dot_q = (de + do_).reduce_add()
-                            var x_sum = xs_p[unsafe_offset=xm_grp + g]
-                            comptime if HAS_BIAS:
-                                acc += sc * dot_q + bi * x_sum
-                            else:
-                                acc += sc * (dot_q - HALF * x_sum)
+                            acc += (de + do_).reduce_add()
                         var ob = m * no + n
                         comptime if HAS_RES:
                             op[unsafe_offset=ob] = Scalar[OT](acc + Float32(rp[unsafe_offset=ob]))
@@ -6845,7 +8316,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
                     var w_b_base = n * ki
                     for m in range(mt):
                         var x_base = m * ki
-                        var xm_grp = m * ng
                         var acc = Float32(0.0)
                         for g in range(ng):
                             var g_off = w_g_base + g
@@ -6856,14 +8326,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
                             var i = 0
                             while i < GROUP_SIZE:
                                 var xv = xe_p.unsafe_load[width=8](x_base + g_k + i)
-                                dv += xv * wbp.unsafe_load[width=8](w_b_base + g_k + i).cast[DType.float32]()
+                                var qw = wbp.unsafe_load[width=8](w_b_base + g_k + i).cast[DType.float32]()
+                                comptime if HAS_BIAS:
+                                    dv += xv * (qw * sc + bi)
+                                else:
+                                    dv += xv * ((qw - HALF) * sc)
                                 i += 8
-                            var dot_q = dv.reduce_add()
-                            var x_sum = xs_p[unsafe_offset=xm_grp + g]
-                            comptime if HAS_BIAS:
-                                acc += sc * dot_q + bi * x_sum
-                            else:
-                                acc += sc * (dot_q - HALF * x_sum)
+                            acc += dv.reduce_add()
                         var ob = m * no + n
                         comptime if HAS_RES:
                             op[unsafe_offset=ob] = Scalar[OT](acc + Float32(rp[unsafe_offset=ob]))
