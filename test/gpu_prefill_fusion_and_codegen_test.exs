@@ -718,5 +718,44 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
       ref_s = Nx.Defn.jit_apply(small_n_dot_fn, [a_s, b_s], compiler: Nx.Defn.Evaluator)
       assert max_abs_err(got_s, ref_s) <= 1.0e-4
     end
+
+    @tag :gpu
+    test "qkv_post stage preceding a weighted combine and small GEMM lowers cleanly without KeyError" do
+      key = Nx.Random.key(850)
+      {qkv, key} = Nx.Random.normal(key, 0.0, 0.4, shape: {1, 8, 768}, type: :bf16)
+      {k_cache, key} = Nx.Random.normal(key, 0.0, 0.1, shape: {1, 16, 2, 64}, type: :bf16)
+      {v_cache, key} = Nx.Random.normal(key, 0.0, 0.1, shape: {1, 16, 2, 64}, type: :bf16)
+      {q_norm, key} = Nx.Random.normal(key, 1.0, 0.1, shape: {64}, type: :bf16)
+      {k_norm, key} = Nx.Random.normal(key, 1.0, 0.1, shape: {64}, type: :bf16)
+      {ang, key} = Nx.Random.normal(key, 0.0, 1.0, shape: {1, 8, 1, 32}, type: :f32)
+      cos_t = Nx.as_type(Nx.cos(ang), :bf16)
+      sin_t = Nx.as_type(Nx.sin(ang), :bf16)
+      {x_c, key} = Nx.Random.normal(key, 0.0, 0.5, shape: {4, 2, 16}, type: :f32)
+      {w_c, key} = Nx.Random.normal(key, 0.0, 0.5, shape: {4, 2}, type: :f32)
+      {a_sm, key} = Nx.Random.normal(key, 0.0, 0.5, shape: {4, 16}, type: :f32)
+      {b_sm, _} = Nx.Random.normal(key, 0.0, 0.5, shape: {3, 16}, type: :f32)
+
+      fun = fn qkv_, kc, vc, qn, kn, c, s, xc, wc, asm, bsm ->
+        {attn, kc_out, vc_out} =
+          PrefillOps.prefill_qkv_post_with_norm_attn(qkv_, kc, vc, qn, kn, c, s)
+
+        comb = Nx.sum(Nx.multiply(xc, Nx.new_axis(wc, -1)), axes: [1])
+        small = Nx.dot(asm, [1], bsm, [1])
+        {attn, kc_out, vc_out, comb, small}
+      end
+
+      args = [qkv, k_cache, v_cache, q_norm, k_norm, cos_t, sin_t, x_c, w_c, a_sm, b_sm]
+      g = DarkFlameMaster.to_graph(fun, args, device: :gpu)
+      assert Enum.any?(g.stages, &match?({:qkv_post, _}, &1))
+      assert Enum.any?(g.stages, &match?({:weighted_combine, _}, &1))
+
+      {ga, gkc, gvc, gcomb, gsmall} = DarkFlameMaster.jit(fun, device: :gpu) |> apply(args)
+      {ra, rkc, rvc, rcomb, rsmall} = Nx.Defn.jit_apply(fun, args, compiler: Nx.Defn.Evaluator)
+      assert max_abs_err(ga, ra) <= 5.0e-2
+      assert max_abs_err(gkc, rkc) <= 5.0e-2
+      assert max_abs_err(gvc, rvc) <= 5.0e-2
+      assert max_abs_err(gcomb, rcomb) <= 1.0e-4
+      assert max_abs_err(gsmall, rsmall) <= 1.0e-4
+    end
   end
 end

@@ -709,4 +709,236 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       end
     end
   end
+
+  describe "LinAlg QR/SVD/solve/det edge cases and dynamic aspect-ratio specialization" do
+    test "QR DLARFG handles extreme reflector scaling without NaN and honors custom eps on CPU and GPU" do
+      # Extreme f64 CPU case: [[1, 0], [1e-100, 1e250]] with both default eps and eps: 0.0
+      a64 = Nx.tensor([[1.0, 0.0], [1.0e-100, 1.0e250]], type: :f64)
+
+      for eps_val <- [1.0e-10, 0.0] do
+        {q64, r64} =
+          Nx.Defn.jit_apply(fn x -> Nx.LinAlg.qr(x, eps: eps_val) end, [a64],
+            compiler: DarkFlameMaster,
+            device: :cpu
+          )
+
+        assert Nx.to_number(Nx.any(Nx.is_nan(q64))) == 0
+        assert Nx.to_number(Nx.any(Nx.is_infinity(q64))) == 0
+        assert Nx.to_number(Nx.any(Nx.is_nan(r64))) == 0
+        assert Nx.to_number(Nx.any(Nx.is_infinity(r64))) == 0
+        assert_all_close(Nx.dot(Nx.transpose(q64), q64), Nx.eye(2, type: :f64), atol: 1.0e-12)
+        assert_all_close(Nx.dot(q64, r64), a64, atol: 1.0e-12, rtol: 1.0e-12)
+      end
+
+      # Extreme f32 scaling on CPU & GPU with eps: 0.0
+      a32 = Nx.tensor([[1.0, 0.0], [1.0e-18, 1.0e35]], type: :f32)
+
+      for target <- default_targets() do
+        {q32, r32} =
+          Nx.Defn.jit_apply(fn x -> Nx.LinAlg.qr(x, eps: 0.0) end, [a32],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert Nx.to_number(Nx.any(Nx.is_nan(q32))) == 0
+        assert Nx.to_number(Nx.any(Nx.is_infinity(q32))) == 0
+        assert Nx.to_number(Nx.any(Nx.is_nan(r32))) == 0
+        assert Nx.to_number(Nx.any(Nx.is_infinity(r32))) == 0
+        assert_all_close(Nx.dot(Nx.transpose(q32), q32), Nx.eye(2, type: :f32), atol: 1.0e-5)
+        recon32 = Nx.dot(q32, r32)
+        rel_err = Nx.to_number(Nx.reduce_max(Nx.abs(Nx.subtract(recon32, a32)))) / 1.0e35
+        assert rel_err <= 1.0e-5
+      end
+
+      # Custom eps: 1.0e-3 zeroing parity vs Evaluator on CPU & GPU
+      mat_eps = Nx.tensor([[3.0, 1.0e-4], [1.0e-4, 2.0]], type: :f32)
+      {ref_q, ref_r} = Nx.Defn.jit_apply(fn x -> Nx.LinAlg.qr(x, eps: 1.0e-3) end, [mat_eps])
+
+      for target <- default_targets() do
+        {got_q, got_r} =
+          Nx.Defn.jit_apply(fn x -> Nx.LinAlg.qr(x, eps: 1.0e-3) end, [mat_eps],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert_all_close(got_q, ref_q, atol: 1.0e-5)
+        assert_all_close(got_r, ref_r, atol: 1.0e-5)
+      end
+
+      # Near-triangular default-eps reflector skip matches Evaluator sign convention
+      near_tri = Nx.tensor([[1.0, 2.0], [1.0e-7, 3.0]], type: :f32)
+      {nt_ref_q, nt_ref_r} = Nx.Defn.jit_apply(&Nx.LinAlg.qr/1, [near_tri])
+
+      for target <- default_targets() do
+        {nt_q, nt_r} =
+          Nx.Defn.jit_apply(&Nx.LinAlg.qr/1, [near_tri],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert_all_close(nt_q, nt_ref_q, atol: 1.0e-5)
+        assert_all_close(nt_r, nt_ref_r, atol: 1.0e-5)
+      end
+    end
+
+    test "dynamic {:m, 4} reduced QR and SVD guard aspect crossings in compile and specialize cleanly in jit" do
+      key = Nx.Random.key(2026)
+      {a6, key} = Nx.Random.normal(key, shape: {6, 4}, type: :f32)
+      {a2, _} = Nx.Random.normal(key, shape: {2, 4}, type: :f32)
+
+      qr_red = fn x -> Nx.LinAlg.qr(x, mode: :reduced) end
+      qr_comp = fn x -> Nx.LinAlg.qr(x, mode: :complete) end
+      svd_red = fn x -> Nx.LinAlg.svd(x, full_matrices?: false) end
+      svd_full = fn x -> Nx.LinAlg.svd(x, full_matrices?: true) end
+
+      tmpl = DarkFlameMaster.dyn({:m, 4}, :f32)
+
+      for target <- default_targets() do
+        # Dynamic.compile rejects crossing M < N via domain guard before launch
+        c_qr = DarkFlameMaster.compile(qr_red, [tmpl], device: target)
+        {q6, r6} = c_qr.(a6)
+        assert q6.shape == {6, 4} and r6.shape == {4, 4}
+        assert_all_close(Nx.dot(q6, r6), a6, atol: 1.0e-4)
+
+        assert_raise ArgumentError, ~r/domain guard failed.*QR reduced/, fn ->
+          c_qr.(a2)
+        end
+
+        c_svd = DarkFlameMaster.compile(svd_red, [tmpl], device: target)
+        {u6, s6, vt6} = c_svd.(a6)
+        assert u6.shape == {6, 4} and s6.shape == {4} and vt6.shape == {4, 4}
+
+        assert_raise ArgumentError, ~r/domain guard failed.*SVD/, fn ->
+          c_svd.(a2)
+        end
+
+        c_svd_f = DarkFlameMaster.compile(svd_full, [tmpl], device: target)
+        {uf6, sf6, vtf6} = c_svd_f.(a6)
+        assert uf6.shape == {6, 6} and sf6.shape == {4} and vtf6.shape == {4, 4}
+
+        assert_raise ArgumentError, ~r/domain guard failed.*SVD/, fn ->
+          c_svd_f.(a2)
+        end
+
+        # Dynamic.compile complete QR handles both m=6 and m=2 in a single compiled plan
+        c_qrc = DarkFlameMaster.compile(qr_comp, [tmpl], device: target)
+        {qc6, rc6} = c_qrc.(a6)
+        {qc2, rc2} = c_qrc.(a2)
+        assert qc6.shape == {6, 6} and rc6.shape == {6, 4}
+        assert qc2.shape == {2, 2} and rc2.shape == {2, 4}
+        assert_all_close(Nx.dot(qc6, rc6), a6, atol: 1.0e-4)
+        assert_all_close(Nx.dot(qc2, rc2), a2, atol: 1.0e-4)
+
+        # Dynamic.jit seamlessly handles both m=6 and m=2 via concrete fallback
+        j_qr = DarkFlameMaster.jit(qr_red, device: target, dynamic: [{0, 0, :m}])
+        {jq6, jr6} = j_qr.(a6)
+        {jq2, jr2} = j_qr.(a2)
+        assert jq6.shape == {6, 4} and jr6.shape == {4, 4}
+        assert jq2.shape == {2, 2} and jr2.shape == {2, 4}
+        assert_all_close(Nx.dot(jq6, jr6), a6, atol: 1.0e-4)
+        assert_all_close(Nx.dot(jq2, jr2), a2, atol: 1.0e-4)
+
+        j_svd = DarkFlameMaster.jit(svd_red, device: target, dynamic: [{0, 0, :m}])
+        {ju6, js6, jvt6} = j_svd.(a6)
+        {ju2, js2, jvt2} = j_svd.(a2)
+        assert ju6.shape == {6, 4} and js6.shape == {4} and jvt6.shape == {4, 4}
+        assert ju2.shape == {2, 2} and js2.shape == {2} and jvt2.shape == {2, 4}
+        assert_all_close(Nx.dot(Nx.multiply(ju2, js2), jvt2), a2, atol: 1.0e-3)
+      end
+    end
+
+    test "svd full_matrices? on zero-dim rectangular inputs, singular solve NaN, and scaled determinant" do
+      z30 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {3, 0})
+      z03 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {0, 3})
+      zb = Nx.broadcast(Nx.tensor(0.0, type: :f32), {2, 3, 0})
+      eye3 = Nx.eye(3, type: :f32)
+
+      # Invoke %Nx.Block.LinAlg.SVD directly with a sentinel fallback (99.0) so Nx 1.1.0's
+      # fallback revectorize(:auto) does not abort tracing on 0-dim inputs and we prove the
+      # native CPU/GPU :svd stage writes identity (not uninitialized memory or fallback).
+      svd_block_full = fn x ->
+        {u_shape, s_shape, vt_shape} = Nx.Shape.svd(Nx.shape(x), full_matrices?: true)
+        out_type = Nx.Type.to_floating(Nx.type(x))
+
+        out_tmpl = {
+          Nx.template(u_shape, out_type),
+          Nx.template(s_shape, out_type),
+          Nx.template(vt_shape, out_type)
+        }
+
+        Nx.block(
+          %Nx.Block.LinAlg.SVD{max_iter: 100, full_matrices?: true},
+          [x],
+          out_tmpl,
+          fn _, _ ->
+            {
+              Nx.broadcast(Nx.tensor(99.0, type: out_type), u_shape),
+              Nx.broadcast(Nx.tensor(99.0, type: out_type), s_shape),
+              Nx.broadcast(Nx.tensor(99.0, type: out_type), vt_shape)
+            }
+          end
+        )
+      end
+
+      sing_a = Nx.tensor([[1.0, 0.0], [0.0, 0.0]], type: :f32)
+      sing_b = Nx.tensor([1.0, 1.0], type: :f32)
+      det_f32 = Nx.make_diagonal(Nx.tensor([1.0e30, 1.0e30, 1.0e-30, 1.0e-30], type: :f32))
+
+      for target <- default_targets() do
+        {u30, s30, vt30} =
+          Nx.Defn.jit_apply(svd_block_full, [z30],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert u30.shape == {3, 3} and s30.shape == {0} and vt30.shape == {0, 0}
+        assert_all_close(u30, eye3, atol: 1.0e-6)
+
+        {u03, s03, vt03} =
+          Nx.Defn.jit_apply(svd_block_full, [z03],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert u03.shape == {0, 0} and s03.shape == {0} and vt03.shape == {3, 3}
+        assert_all_close(vt03, eye3, atol: 1.0e-6)
+
+        {ub, sb, vtb} =
+          Nx.Defn.jit_apply(svd_block_full, [zb],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert ub.shape == {2, 3, 3} and sb.shape == {2, 0} and vtb.shape == {2, 0, 0}
+        assert_all_close(ub, Nx.broadcast(eye3, {2, 3, 3}), atol: 1.0e-6)
+
+        got_sing =
+          Nx.Defn.jit_apply(&Nx.LinAlg.solve/2, [sing_a, sing_b],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert Nx.to_number(Nx.all(Nx.is_nan(got_sing))) == 1
+
+        got_det32 =
+          Nx.Defn.jit_apply(&Nx.LinAlg.determinant/1, [det_f32],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert_all_close(got_det32, Nx.tensor(1.0, type: :f32), atol: 1.0e-5)
+      end
+
+      # f64 CPU determinant with 1e200 * 1e200 * 1e-200 * 1e-200 = 1.0
+      det_f64 = Nx.make_diagonal(Nx.tensor([1.0e200, 1.0e200, 1.0e-200, 1.0e-200], type: :f64))
+
+      got_det64 =
+        Nx.Defn.jit_apply(&Nx.LinAlg.determinant/1, [det_f64],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      assert_all_close(got_det64, Nx.tensor(1.0, type: :f64), atol: 1.0e-12)
+    end
+  end
 end

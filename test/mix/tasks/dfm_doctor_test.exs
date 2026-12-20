@@ -57,7 +57,36 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
     end
   end
 
-  defp write_standalone_manifest!(dir, overrides \\ %{}) do
+  defp write_standalone_stub_lib!(path) do
+    cc =
+      System.find_executable("cc") || System.find_executable("clang") ||
+        System.find_executable("gcc")
+
+    src = path <> ".c"
+    File.write!(src, "int dfm_doctor_stub(void) { return 0; }\n")
+
+    try do
+      args =
+        case :os.type() do
+          {:unix, :darwin} -> ["-dynamiclib", "-O1", "-o", path, src]
+          _ -> ["-shared", "-fPIC", "-O1", "-o", path, src]
+        end
+
+      {out, 0} = System.cmd(cc, args, stderr_to_stdout: true)
+      _ = out
+      :ok
+    after
+      File.rm(src)
+    end
+  end
+
+  defp write_standalone_manifest!(dir, overrides \\ %{}, opts \\ []) do
+    lib_name =
+      case :os.type() do
+        {:unix, :darwin} -> "libdfm_sample.dylib"
+        _ -> "libdfm_sample.so"
+      end
+
     manifest =
       Map.merge(
         %{
@@ -69,7 +98,7 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
           runtime_required: false,
           apple_fallback_gpu: false,
           apple_metal4_mma: false,
-          entries: %{"sample_key" => "libdfm_sample.so"},
+          entries: %{"sample_key" => lib_name},
           target_meta: %{
             "sample_key" => %{
               device: :cpu,
@@ -84,6 +113,10 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
         },
         overrides
       )
+
+    if Keyword.get(opts, :write_artifact, true) do
+      write_standalone_stub_lib!(Path.join(dir, lib_name))
+    end
 
     File.write!(Path.join(dir, "manifest.etf"), :erlang.term_to_binary(manifest))
     manifest
@@ -226,6 +259,71 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
           assert output =~ "Hint: upgrade Mojo/MAX"
         end)
       end)
+    end
+
+    test "outdated Mojo downgrades to warning and passes --strict when verified precompiled AOT is ready" do
+      bin_dir = fresh_tmp_dir("dfm_doc_old_mojo_aot")
+      fake_mojo = Path.join(bin_dir, "mojo")
+      File.write!(fake_mojo, "#!/bin/sh\necho 'mojo 1.2.0 (00000000)'\n")
+      File.chmod!(fake_mojo, 0o755)
+
+      precompiled = fresh_tmp_dir("dfm_doc_precompiled_with_old_mojo")
+      write_standalone_manifest!(precompiled)
+
+      with_os_env(
+        %{"DFM_MOJO_PATH" => fake_mojo, "DFM_PRECOMPILED_DIR" => precompiled},
+        fn ->
+          with_app_env([mojo_path: :delete, precompiled_dir: :delete], fn ->
+            output =
+              capture_io(fn ->
+                assert :ok == Doctor.run(["--no-gpu", "--strict"])
+              end)
+
+            assert output =~ "[warn] Mojo: mojo 1.2.0 (00000000) (#{fake_mojo})"
+            assert output =~ "using precompiled AOT artifacts"
+            assert output =~ "[ok] Precompiled AOT: #{precompiled}"
+            assert output =~ "0 fail"
+          end)
+        end
+      )
+    end
+
+    test "missing AOT artifact, corrupt AOT binary, and nil target_meta fail --strict cleanly" do
+      base = fresh_tmp_dir("dfm_doc_aot_integrity")
+      missing_file_dir = Path.join(base, "missing_artifact")
+      corrupt_file_dir = Path.join(base, "corrupt_artifact")
+      nil_meta_dir = Path.join(base, "nil_target_meta")
+      File.mkdir_p!(missing_file_dir)
+      File.mkdir_p!(corrupt_file_dir)
+      File.mkdir_p!(nil_meta_dir)
+
+      write_standalone_manifest!(missing_file_dir, %{}, write_artifact: false)
+
+      m_corrupt = write_standalone_manifest!(corrupt_file_dir, %{}, write_artifact: false)
+      [%{"sample_key" => fname}] = [m_corrupt.entries]
+      File.write!(Path.join(corrupt_file_dir, fname), "not a shared library binary")
+
+      write_standalone_manifest!(nil_meta_dir, %{target_meta: nil})
+
+      for {dir, expected_msg} <- [
+            {missing_file_dir, "missing precompiled kernel artifact"},
+            {corrupt_file_dir, "invalid shared library artifact"},
+            {nil_meta_dir, "invalid target_meta metadata"}
+          ] do
+        with_os_env(%{"DFM_PRECOMPILED_DIR" => dir}, fn ->
+          with_app_env([mojo_path: :disabled, precompiled_dir: :delete], fn ->
+            out =
+              capture_io(fn ->
+                assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                  Doctor.run(["--no-gpu", "--strict"])
+                end
+              end)
+
+            assert out =~ "[fail] Precompiled AOT: #{dir}"
+            assert out =~ expected_msg
+          end)
+        end)
+      end
     end
   end
 
@@ -540,6 +638,33 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
       assert output =~ "[ok] Host CPU: x86_64, 4 physical / 8 logical cores, probe: beam"
       assert output =~ "[warn] Compute ISA: feature details unavailable (probe: beam)"
       assert output =~ "0 fail"
+    end
+
+    test "GPU runtime probe exceptions and partial device info maps do not crash doctor" do
+      out_crash =
+        capture_io(fn ->
+          assert :ok ==
+                   Doctor.run(["--strict"],
+                     gpu_device_count: fn -> raise "gpu driver init boom" end
+                   )
+        end)
+
+      assert out_crash =~ "[warn] GPU runtime: probe failed (gpu driver init boom)"
+      assert out_crash =~ "0 fail"
+
+      out_partial =
+        capture_io(fn ->
+          assert :ok ==
+                   Doctor.run(["--strict"],
+                     gpu_device_count: fn -> {:ok, 1} end,
+                     gpu_device_info: fn 0 -> {:ok, %{}} end,
+                     gpu_max_streams: fn 0 -> raise "stream query failed" end
+                   )
+        end)
+
+      assert out_partial =~ "[ok] GPU 0: unknown (api: unknown"
+      assert out_partial =~ "max_streams: unavailable (stream query failed)"
+      assert out_partial =~ "0 fail"
     end
   end
 end

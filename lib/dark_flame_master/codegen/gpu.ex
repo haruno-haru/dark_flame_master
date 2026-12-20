@@ -5063,11 +5063,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_gpu_cumscan_helpers do
     """
     @inline(.always)
-    def _dfm_gpu_scan_comb[dt: DType, scan_op: Int](a: Scalar[dt], b: Scalar[dt]) -> Scalar[dt]:
+    def _dfm_gpu_scan_comb[dt: DType, out_dt: DType, scan_op: Int](a: Scalar[dt], b: Scalar[dt]) -> Scalar[dt]:
         comptime if scan_op == 0:
-            return a + b
+            var r = a + b
+            comptime if dt != out_dt and out_dt.is_floating_point():
+                var ov = r.cast[out_dt]()
+                if (ov - ov) != Scalar[out_dt](0):
+                    return ov.cast[dt]()
+            return r
         elif scan_op == 1:
-            return a * b
+            var r = a * b
+            comptime if dt != out_dt and out_dt.is_floating_point():
+                var ov = r.cast[out_dt]()
+                if (ov - ov) != Scalar[out_dt](0) or ov == Scalar[out_dt](0):
+                    return ov.cast[dt]()
+            return r
         elif scan_op == 2:
             comptime if dt.is_floating_point():
                 return (isnan(a) | isnan(b)).select(a + b, min(a, b))
@@ -5103,7 +5113,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             for step in range(1, sl):
                 var pos = base + (sl - 1 - step) * inn
                 var v = in_ptr[unsafe_offset=pos].cast[acc_dt]()
-                acc = _dfm_gpu_scan_comb[acc_dt, scan_op](acc, v)
+                acc = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](acc, v)
                 out_ptr[unsafe_offset=pos] = acc.cast[dtype]()
         else:
             var acc = in_ptr[unsafe_offset=base].cast[acc_dt]()
@@ -5111,7 +5121,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             for step in range(1, sl):
                 var pos = base + step * inn
                 var v = in_ptr[unsafe_offset=pos].cast[acc_dt]()
-                acc = _dfm_gpu_scan_comb[acc_dt, scan_op](acc, v)
+                acc = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](acc, v)
                 out_ptr[unsafe_offset=pos] = acc.cast[dtype]()
 
     def _dfm_gpu_cumscan_block[dtype: DType, scan_op: Int, reverse: Bool](
@@ -5145,33 +5155,41 @@ defmodule DarkFlameMaster.Codegen.GPU do
             if p0 < sl:
                 var r = sl - p0
                 cnt = 4 if r >= 4 else r
+            var v0 = Scalar[acc_dt](0)
+            var v1 = Scalar[acc_dt](0)
+            var v2 = Scalar[acc_dt](0)
+            var v3 = Scalar[acc_dt](0)
             var s0 = Scalar[acc_dt](0)
             var s1 = Scalar[acc_dt](0)
             var s2 = Scalar[acc_dt](0)
             var s3 = Scalar[acc_dt](0)
             if cnt > 0:
                 comptime if reverse:
-                    s0 = in_ptr[unsafe_offset=base + (sl - 1 - p0) * inn].cast[acc_dt]()
+                    v0 = in_ptr[unsafe_offset=base + (sl - 1 - p0) * inn].cast[acc_dt]()
                 else:
-                    s0 = in_ptr[unsafe_offset=base + p0 * inn].cast[acc_dt]()
+                    v0 = in_ptr[unsafe_offset=base + p0 * inn].cast[acc_dt]()
+                s0 = v0
                 var tot = s0
                 if cnt > 1:
                     comptime if reverse:
-                        s1 = _dfm_gpu_scan_comb[acc_dt, scan_op](s0, in_ptr[unsafe_offset=base + (sl - 2 - p0) * inn].cast[acc_dt]())
+                        v1 = in_ptr[unsafe_offset=base + (sl - 2 - p0) * inn].cast[acc_dt]()
                     else:
-                        s1 = _dfm_gpu_scan_comb[acc_dt, scan_op](s0, in_ptr[unsafe_offset=base + (p0 + 1) * inn].cast[acc_dt]())
+                        v1 = in_ptr[unsafe_offset=base + (p0 + 1) * inn].cast[acc_dt]()
+                    s1 = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](s0, v1)
                     tot = s1
                 if cnt > 2:
                     comptime if reverse:
-                        s2 = _dfm_gpu_scan_comb[acc_dt, scan_op](s1, in_ptr[unsafe_offset=base + (sl - 3 - p0) * inn].cast[acc_dt]())
+                        v2 = in_ptr[unsafe_offset=base + (sl - 3 - p0) * inn].cast[acc_dt]()
                     else:
-                        s2 = _dfm_gpu_scan_comb[acc_dt, scan_op](s1, in_ptr[unsafe_offset=base + (p0 + 2) * inn].cast[acc_dt]())
+                        v2 = in_ptr[unsafe_offset=base + (p0 + 2) * inn].cast[acc_dt]()
+                    s2 = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](s1, v2)
                     tot = s2
                 if cnt > 3:
                     comptime if reverse:
-                        s3 = _dfm_gpu_scan_comb[acc_dt, scan_op](s2, in_ptr[unsafe_offset=base + (sl - 4 - p0) * inn].cast[acc_dt]())
+                        v3 = in_ptr[unsafe_offset=base + (sl - 4 - p0) * inn].cast[acc_dt]()
                     else:
-                        s3 = _dfm_gpu_scan_comb[acc_dt, scan_op](s2, in_ptr[unsafe_offset=base + (p0 + 3) * inn].cast[acc_dt]())
+                        v3 = in_ptr[unsafe_offset=base + (p0 + 3) * inn].cast[acc_dt]()
+                    s3 = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](s2, v3)
                     tot = s3
                 smem_a[unsafe_offset=tid] = tot
             barrier()
@@ -5182,12 +5200,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     if src_a:
                         var cur = smem_a[unsafe_offset=tid]
                         if tid >= off:
-                            cur = _dfm_gpu_scan_comb[acc_dt, scan_op](smem_a[unsafe_offset=tid - off], cur)
+                            cur = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](smem_a[unsafe_offset=tid - off], cur)
                         smem_b[unsafe_offset=tid] = cur
                     else:
                         var cur = smem_b[unsafe_offset=tid]
                         if tid >= off:
-                            cur = _dfm_gpu_scan_comb[acc_dt, scan_op](smem_b[unsafe_offset=tid - off], cur)
+                            cur = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](smem_b[unsafe_offset=tid - off], cur)
                         smem_a[unsafe_offset=tid] = cur
                 barrier()
                 src_a = not src_a
@@ -5197,15 +5215,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 var pref = carry
                 if tid > 0:
                     var prev = smem_a[unsafe_offset=tid - 1] if src_a else smem_b[unsafe_offset=tid - 1]
-                    pref = _dfm_gpu_scan_comb[acc_dt, scan_op](carry, prev) if has_carry else prev
+                    pref = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](carry, prev) if has_carry else prev
                 if has_pref:
-                    s0 = _dfm_gpu_scan_comb[acc_dt, scan_op](pref, s0)
+                    s0 = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](pref, v0)
                     if cnt > 1:
-                        s1 = _dfm_gpu_scan_comb[acc_dt, scan_op](pref, s1)
+                        s1 = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](s0, v1)
                     if cnt > 2:
-                        s2 = _dfm_gpu_scan_comb[acc_dt, scan_op](pref, s2)
+                        s2 = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](s1, v2)
                     if cnt > 3:
-                        s3 = _dfm_gpu_scan_comb[acc_dt, scan_op](pref, s3)
+                        s3 = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](s2, v3)
                 comptime if reverse:
                     out_ptr[unsafe_offset=base + (sl - 1 - p0) * inn] = s0.cast[dtype]()
                     if cnt > 1:
@@ -5223,7 +5241,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     if cnt > 3:
                         out_ptr[unsafe_offset=base + (p0 + 3) * inn] = s3.cast[dtype]()
             var tile_tot = smem_a[unsafe_offset=active - 1] if src_a else smem_b[unsafe_offset=active - 1]
-            carry = _dfm_gpu_scan_comb[acc_dt, scan_op](carry, tile_tot) if has_carry else tile_tot
+            carry = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op](carry, tile_tot) if has_carry else tile_tot
             has_carry = True
             barrier()
             tile_start += 1024
@@ -9729,7 +9747,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     tpb =
       if is_integer(m) and is_integer(n) do
-        max(32, min(256, next_pow2(max(m, n))))
+        max(32, min(256, next_pow2(max(1, max(m, n)))))
       else
         128
       end
@@ -9739,6 +9757,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     out_sc = Types.mojo_scalar(st.type)
     fsc = Types.mojo_scalar(work_type)
     fdt = Types.mojo_dtype(work_type)
+    out_one = Types.format_literal(1.0, st.type)
+    out_zero = Types.format_literal(0.0, st.type)
     tol_lit = if work_type == {:f, 64}, do: "Float64(1.0e-14)", else: "Float32(1.0e-6)"
     zero_s_lit = if work_type == {:f, 64}, do: "Float64(1.0e-30)", else: "Float32(1.0e-12)"
     htol_lit = if work_type == {:f, 64}, do: "Float64(1.0e-30)", else: "Float32(1.0e-14)"
@@ -9779,6 +9799,23 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _u_base = _b * _m * _u_out_cols
           var _s_base = _b * _cols
           var _vt_base = _b * _vt_out_rows * _n
+          if _m == 0 or _n == 0:
+              comptime if #{full_str}:
+                  var _u_tot = _m * _m
+                  var _zidx = _tid
+                  while _zidx < _u_tot:
+                      var _zr = _zidx // _m
+                      var _zc = _zidx % _m
+                      b_u[unsafe_offset=_u_base + _zidx] = #{out_one} if _zr == _zc else #{out_zero}
+                      _zidx += #{tpb}
+                  var _vt_tot = _n * _n
+                  _zidx = _tid
+                  while _zidx < _vt_tot:
+                      var _zr = _zidx // _n
+                      var _zc = _zidx % _n
+                      b_vt[unsafe_offset=_vt_base + _zidx] = #{out_one} if _zr == _zc else #{out_zero}
+                      _zidx += #{tpb}
+              return
           var _sa = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
           var _sb = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
           var _sg = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
@@ -10077,6 +10114,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     s_cnt = SymDim.to_mojo_int(SymDim.max_one(s_elems))
     hw_cnt = SymDim.to_mojo_int(SymDim.max_one(hw_elems))
 
+    svd_guard_dims = if st.full_matrices?, do: [num_batches], else: [num_batches, m, n]
+
     launch =
       """
               var _du_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(u_off)}).unsafe_bitcast[#{fsc}](), #{u_cnt}, owning=False)
@@ -10087,7 +10126,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
       """
       |> String.trim_trailing()
-      |> guard_launch([num_batches, m, n])
+      |> guard_launch(svd_guard_dims)
 
     {kernel, launch}
   end
@@ -10284,7 +10323,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                       s_perm[unsafe_offset=_p_base + _piv] = _tp
                   _dfm_gpu_device_barrier()
               var _diag = s_w[unsafe_offset=_w_base + _k * _n + _k]
-              if _diag != #{fsc}(0.0):
+              if _diag != #{fsc}(0.0) and _diag == _diag:
                   _r = _k + 1 + _tid
                   while _r < _n:
                       s_w[unsafe_offset=_w_base + _r * _n + _k] = s_w[unsafe_offset=_w_base + _r * _n + _k] / _diag
@@ -10463,7 +10502,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                       s_perm[unsafe_offset=_p_base + _piv] = _tp
                   _dfm_gpu_device_barrier()
               var _diag = s_w[unsafe_offset=_w_base + _k * _n + _k]
-              if _diag != #{fsc}(0.0):
+              if _diag != #{fsc}(0.0) and _diag == _diag:
                   _r = _k + 1 + _tid
                   while _r < _n:
                       s_w[unsafe_offset=_w_base + _r * _n + _k] = s_w[unsafe_offset=_w_base + _r * _n + _k] / _diag
@@ -10479,6 +10518,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
                           s_w[unsafe_offset=_w_base + _rr * _n + _cc] = s_w[unsafe_offset=_w_base + _rr * _n + _cc] - s_w[unsafe_offset=_w_base + _rr * _n + _k] * s_w[unsafe_offset=_w_base + _k * _n + _cc]
                           _m += #{tpb}
                       _dfm_gpu_device_barrier()
+          var _singular = False
+          for _k in range(_n):
+              var _ud = s_w[unsafe_offset=_w_base + _k * _n + _k]
+              if _ud == #{fsc}(0.0) or _ud != _ud:
+                  _singular = True
+          if _singular:
+              var _nan_out = #{Types.format_literal(:nan, st.type)}
+              _idx = _tid
+              while _idx < _nk:
+                  b_out[unsafe_offset=_x_base + _idx] = _nan_out
+                  _idx += #{tpb}
+              return
           _idx = _tid
           while _idx < _nk:
               var _r = _idx // _k_cols
@@ -10739,17 +10790,58 @@ defmodule DarkFlameMaster.Codegen.GPU do
                             _m += #{tpb}
                         _dfm_gpu_device_barrier()
             if _tid == 0:
-                var _prod = _sign
+                var _s2 = #{fsc}(4294967296.0)
+                var _big = _s2 * _s2
+                var _step_exp = 64
+                comptime if #{fdt} == DType.float64:
+                    var _s128 = _big * _big
+                    _big = _s128 * _s128
+                    _step_exp = 256
+                var _inv_big = #{fsc}(1.0) / _big
+                var _mant = _sign
+                var _exp = 0
                 var _has_zero = False
                 var _has_nan = False
+                var _has_inf = False
                 for _i in range(_n):
                     var _d = s_w[unsafe_offset=_w_base + _i * _n + _i]
-                    if isnan(_d):
+                    if _d != _d:
                         _has_nan = True
-                    if _d == #{fsc}(0.0):
+                    elif _d == #{fsc}(0.0):
                         _has_zero = True
-                    _prod = _prod * _d
-                if not _has_nan and _has_zero:
+                    elif (_d - _d) != #{fsc}(0.0):
+                        _has_inf = True
+                        if _d < #{fsc}(0.0):
+                            _mant = -_mant
+                    else:
+                        while abs(_d) >= _big:
+                            _d = _d * _inv_big
+                            _exp += _step_exp
+                        while abs(_d) < _inv_big:
+                            _d = _d * _big
+                            _exp -= _step_exp
+                        _mant = _mant * _d
+                        while abs(_mant) >= _big:
+                            _mant = _mant * _inv_big
+                            _exp += _step_exp
+                        while abs(_mant) < _inv_big and _mant != #{fsc}(0.0):
+                            _mant = _mant * _big
+                            _exp -= _step_exp
+                var _prod = _mant
+                if _has_nan or (_has_inf and _has_zero):
+                    _prod = #{fsc}(0.0) / #{fsc}(0.0)
+                elif _has_zero:
+                    _prod = #{fsc}(0.0)
+                elif _has_inf:
+                    _prod = _mant * (#{fsc}(1.0) / #{fsc}(0.0))
+                else:
+                    while _exp >= _step_exp and _prod != #{fsc}(0.0) and (_prod - _prod) == #{fsc}(0.0):
+                        _prod = _prod * _big
+                        _exp -= _step_exp
+                    while _exp <= -_step_exp and _prod != #{fsc}(0.0):
+                        _prod = _prod * _inv_big
+                        _exp += _step_exp
+                if not _has_nan and not _has_inf and _has_zero:
                     b_out[unsafe_offset=_b] = #{zero_cast}
                 else:
                     b_out[unsafe_offset=_b] = #{det_cast}
@@ -10798,18 +10890,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
     m = Enum.at(dims, rank - 2)
     n = Enum.at(dims, rank - 1)
     num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
-    q_cols = List.last(Tuple.to_list(st.q_shape))
-    r_rows = Enum.at(Tuple.to_list(st.r_shape), rank - 2)
 
     m_e = SymDim.to_mojo_int(m)
     n_e = SymDim.to_mojo_int(n)
-    q_cols_e = SymDim.to_mojo_int(q_cols)
-    r_rows_e = SymDim.to_mojo_int(r_rows)
     batches_e = SymDim.to_mojo_int(num_batches)
+    complete_str = if st.mode == :complete, do: "True", else: "False"
 
     tpb =
       if is_integer(m) and is_integer(n) do
-        max(32, min(256, next_pow2(max(m, n))))
+        max(32, min(256, next_pow2(max(1, max(m, n)))))
       else
         128
       end
@@ -10820,9 +10909,23 @@ defmodule DarkFlameMaster.Codegen.GPU do
     fsc = Types.mojo_scalar(work_type)
     fdt = Types.mojo_dtype(work_type)
 
+    min_normal =
+      case st.type do
+        {:f, 16} -> 6.103515625e-5
+        {:f, 64} -> 2.2250738585072014e-308
+        _ -> 1.1754943508222875e-38
+      end
+
+    raw_eps = Map.get(st, :eps, 1.0e-10) * 1.0
+    explicit_eps_str = if raw_eps != 1.0e-10, do: "True", else: "False"
+    eff_eps = max(raw_eps, min_normal)
+    sqrt_eps = :math.sqrt(eff_eps)
+    eps_lit = Types.format_literal(eff_eps, work_type)
+    sqrt_eps_lit = Types.format_literal(sqrt_eps, work_type)
+
     in_cast = Types.cast_expr("b_in[unsafe_offset=_a_base + _idx]", st.input_type, work_type)
-    q_cast = Types.cast_expr("s_q[unsafe_offset=_q_base + _idx]", work_type, st.type)
-    r_cast = Types.cast_expr("s_r[unsafe_offset=_a_base + _r * _n + _c]", work_type, st.type)
+    q_cast = Types.cast_expr("_qv", work_type, st.type)
+    r_cast = Types.cast_expr("_rv", work_type, st.type)
     r_zero = Types.format_literal(0.0, st.type)
 
     body =
@@ -10831,9 +10934,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _tid = Int(thread_idx.x)
           var _m = #{m_e}
           var _n = #{n_e}
-          var _q_cols = #{q_cols_e}
-          var _r_rows = #{r_rows_e}
           var _k_min = _m if _m < _n else _n
+          var _q_cols = _m if #{complete_str} else _k_min
+          var _r_rows = _m if #{complete_str} else _k_min
           var _steps = _n if _m > _n else (_m - 1 if _m > 1 else 0)
           var _mn = _m * _n
           var _mq = _m * _q_cols
@@ -10844,22 +10947,38 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _t_base = _b * _k_min
           var _sa = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
           var _sb = stack_allocation[4, #{fsc}, address_space=AddressSpace.shared]()
+          var _lamax = #{fsc}(0.0)
           var _idx = _tid
           while _idx < _mn:
-              s_r[unsafe_offset=_a_base + _idx] = #{in_cast}
+              var _val = #{in_cast}
+              s_r[unsafe_offset=_a_base + _idx] = _val
+              var _av = abs(_val)
+              if _av > _lamax:
+                  _lamax = _av
               _idx += #{tpb}
+          _sa[unsafe_offset=_tid] = _lamax
           _dfm_gpu_device_barrier()
+          var _st = #{div(tpb, 2)}
+          while _st > 0:
+              if _tid < _st:
+                  var _v2 = _sa[unsafe_offset=_tid + _st]
+                  if _v2 > _sa[unsafe_offset=_tid]:
+                      _sa[unsafe_offset=_tid] = _v2
+              barrier()
+              _st //= 2
+          var _amax = _sa[unsafe_offset=0]
+          barrier()
           for _k in range(_steps):
-              var _lmax = #{fsc}(0.0)
-              var _r = _k + _tid
+              var _lsub = #{fsc}(0.0)
+              var _r = _k + 1 + _tid
               while _r < _m:
                   var _av = abs(s_r[unsafe_offset=_a_base + _r * _n + _k])
-                  if _av > _lmax:
-                      _lmax = _av
+                  if _av > _lsub:
+                      _lsub = _av
                   _r += #{tpb}
-              _sa[unsafe_offset=_tid] = _lmax
+              _sa[unsafe_offset=_tid] = _lsub
               barrier()
-              var _st = #{div(tpb, 2)}
+              _st = #{div(tpb, 2)}
               while _st > 0:
                   if _tid < _st:
                       var _v2 = _sa[unsafe_offset=_tid + _st]
@@ -10867,18 +10986,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
                           _sa[unsafe_offset=_tid] = _v2
                   barrier()
                   _st //= 2
-              var _smax = _sa[unsafe_offset=0]
+              var _sub_max = _sa[unsafe_offset=0]
               barrier()
-              if _smax == #{fsc}(0.0):
+              if _sub_max == #{fsc}(0.0):
                   if _tid == 0:
                       s_tau[unsafe_offset=_t_base + _k] = #{fsc}(0.0)
                   _dfm_gpu_device_barrier()
               else:
-                  var _inv_smax = #{fsc}(1.0) / _smax
+                  var _inv_sub = #{fsc}(1.0) / _sub_max
                   var _lsig = #{fsc}(0.0)
                   _r = _k + 1 + _tid
                   while _r < _m:
-                      var _xs = s_r[unsafe_offset=_a_base + _r * _n + _k] * _inv_smax
+                      var _xs = s_r[unsafe_offset=_a_base + _r * _n + _k] * _inv_sub
                       _lsig += _xs * _xs
                       _r += #{tpb}
                   _sa[unsafe_offset=_tid] = _lsig
@@ -10890,39 +11009,61 @@ defmodule DarkFlameMaster.Codegen.GPU do
                       barrier()
                       _st //= 2
                   if _tid == 0:
-                      var _sig = _sa[unsafe_offset=0]
-                      if _sig <= #{fsc}(0.0):
+                      var _sqrt_sub_sig = sqrt(_sa[unsafe_offset=0])
+                      var _x0 = s_r[unsafe_offset=_a_base + _k * _n + _k]
+                      var _ax0 = abs(_x0)
+                      var _smax = _ax0 if _ax0 > _sub_max else _sub_max
+                      var _ref_gate = #{sqrt_eps_lit} if #{explicit_eps_str} else (#{sqrt_eps_lit} * (_smax if _smax < #{fsc}(1.0) else #{fsc}(1.0)))
+                      if _sub_max < _ref_gate and _sub_max * _sqrt_sub_sig < _ref_gate:
                           _sb[unsafe_offset=0] = #{fsc}(0.0)
                           _sb[unsafe_offset=1] = #{fsc}(0.0)
                           s_tau[unsafe_offset=_t_base + _k] = #{fsc}(0.0)
                       else:
-                          var _x0_s = s_r[unsafe_offset=_a_base + _k * _n + _k] * _inv_smax
-                          var _norm_s = sqrt(_x0_s * _x0_s + _sig)
-                          var _v0_s = (_x0_s - _norm_s) if _x0_s <= #{fsc}(0.0) else (-_sig / (_x0_s + _norm_s))
-                          var _v0sq = _v0_s * _v0_s
-                          var _tau = #{fsc}(2.0) * _v0sq / (_v0sq + _sig)
-                          s_r[unsafe_offset=_a_base + _k * _n + _k] = _norm_s * _smax
-                          _sb[unsafe_offset=0] = _tau
-                          _sb[unsafe_offset=1] = #{fsc}(1.0) / _v0_s
-                          s_tau[unsafe_offset=_t_base + _k] = _tau
+                          var _inv_smax = #{fsc}(1.0) / _smax
+                          var _x0_s = _x0 * _inv_smax
+                          var _sub_s = (_sub_max * _inv_smax) * _sqrt_sub_sig
+                          var _norm_s = sqrt(_x0_s * _x0_s + _sub_s * _sub_s)
+                          var _u0 = #{fsc}(0.0)
+                          var _u_scale = #{fsc}(0.0)
+                          if _x0_s <= #{fsc}(0.0):
+                              var _v0_s = _x0_s - _norm_s
+                              var _t = _sub_s / (-_v0_s)
+                              var _inv_vn = #{fsc}(1.0) / sqrt(#{fsc}(1.0) + _t * _t)
+                              _u0 = -_inv_vn
+                              _u_scale = (_t * _inv_vn) / _sqrt_sub_sig
+                          else:
+                              var _ratio = -_sub_s / (_x0_s + _norm_s)
+                              var _inv_vn = #{fsc}(1.0) / sqrt(_ratio * _ratio + #{fsc}(1.0))
+                              _u0 = _ratio * _inv_vn
+                              _u_scale = _inv_vn / _sqrt_sub_sig
+                          if _u0 == #{fsc}(0.0):
+                              _sb[unsafe_offset=0] = #{fsc}(0.0)
+                              _sb[unsafe_offset=1] = #{fsc}(0.0)
+                              s_tau[unsafe_offset=_t_base + _k] = #{fsc}(0.0)
+                          else:
+                              s_r[unsafe_offset=_a_base + _k * _n + _k] = _norm_s * _smax
+                              _sb[unsafe_offset=0] = _u0
+                              _sb[unsafe_offset=1] = _u_scale
+                              s_tau[unsafe_offset=_t_base + _k] = _u0
                   _dfm_gpu_device_barrier()
-                  var _tau = _sb[unsafe_offset=0]
-                  var _inv_v0_s = _sb[unsafe_offset=1]
-                  if _tau != #{fsc}(0.0):
+                  var _u0 = _sb[unsafe_offset=0]
+                  var _u_scale = _sb[unsafe_offset=1]
+                  if _u0 != #{fsc}(0.0):
                       _r = _k + 1 + _tid
                       while _r < _m:
-                          s_r[unsafe_offset=_a_base + _r * _n + _k] = (s_r[unsafe_offset=_a_base + _r * _n + _k] * _inv_smax) * _inv_v0_s
+                          s_r[unsafe_offset=_a_base + _r * _n + _k] = (s_r[unsafe_offset=_a_base + _r * _n + _k] * _inv_sub) * _u_scale
                           _r += #{tpb}
                       _dfm_gpu_device_barrier()
                       var _c = _k + 1 + _tid
                       while _c < _n:
-                          var _dot = s_r[unsafe_offset=_a_base + _k * _n + _c]
+                          var _dot = _u0 * s_r[unsafe_offset=_a_base + _k * _n + _c]
                           for _rr in range(_k + 1, _m):
                               _dot += s_r[unsafe_offset=_a_base + _rr * _n + _k] * s_r[unsafe_offset=_a_base + _rr * _n + _c]
-                          var _sc = _tau * _dot
-                          s_r[unsafe_offset=_a_base + _k * _n + _c] = s_r[unsafe_offset=_a_base + _k * _n + _c] - _sc
+                          var _du0 = _dot * _u0
+                          s_r[unsafe_offset=_a_base + _k * _n + _c] = (s_r[unsafe_offset=_a_base + _k * _n + _c] - _du0) - _du0
                           for _rr in range(_k + 1, _m):
-                              s_r[unsafe_offset=_a_base + _rr * _n + _c] = s_r[unsafe_offset=_a_base + _rr * _n + _c] - _sc * s_r[unsafe_offset=_a_base + _rr * _n + _k]
+                              var _dur = _dot * s_r[unsafe_offset=_a_base + _rr * _n + _k]
+                              s_r[unsafe_offset=_a_base + _rr * _n + _c] = (s_r[unsafe_offset=_a_base + _rr * _n + _c] - _dur) - _dur
                           _c += #{tpb}
                       _dfm_gpu_device_barrier()
           _idx = _tid
@@ -10934,29 +11075,40 @@ defmodule DarkFlameMaster.Codegen.GPU do
           _dfm_gpu_device_barrier()
           var _k = _steps - 1
           while _k >= 0:
-              var _tau = s_tau[unsafe_offset=_t_base + _k]
-              if _tau != #{fsc}(0.0) and _k < _q_cols:
+              var _u0 = s_tau[unsafe_offset=_t_base + _k]
+              if _u0 != #{fsc}(0.0) and _k < _q_cols:
                   var _c = _k + _tid
                   while _c < _q_cols:
-                      var _dot = s_q[unsafe_offset=_q_base + _k * _q_cols + _c]
+                      var _dot = _u0 * s_q[unsafe_offset=_q_base + _k * _q_cols + _c]
                       for _rr in range(_k + 1, _m):
                           _dot += s_r[unsafe_offset=_a_base + _rr * _n + _k] * s_q[unsafe_offset=_q_base + _rr * _q_cols + _c]
-                      var _sc = _tau * _dot
-                      s_q[unsafe_offset=_q_base + _k * _q_cols + _c] = s_q[unsafe_offset=_q_base + _k * _q_cols + _c] - _sc
+                      var _du0 = _dot * _u0
+                      s_q[unsafe_offset=_q_base + _k * _q_cols + _c] = (s_q[unsafe_offset=_q_base + _k * _q_cols + _c] - _du0) - _du0
                       for _rr in range(_k + 1, _m):
-                          s_q[unsafe_offset=_q_base + _rr * _q_cols + _c] = s_q[unsafe_offset=_q_base + _rr * _q_cols + _c] - _sc * s_r[unsafe_offset=_a_base + _rr * _n + _k]
+                          var _dur = _dot * s_r[unsafe_offset=_a_base + _rr * _n + _k]
+                          s_q[unsafe_offset=_q_base + _rr * _q_cols + _c] = (s_q[unsafe_offset=_q_base + _rr * _q_cols + _c] - _dur) - _dur
                       _c += #{tpb}
                   _dfm_gpu_device_barrier()
               _k -= 1
+          var _r_eps = #{eps_lit} if #{explicit_eps_str} else (#{eps_lit} * _amax if _amax < #{fsc}(1.0) else #{eps_lit})
           _idx = _tid
           while _idx < _mq:
+              var _qv = s_q[unsafe_offset=_q_base + _idx]
+              if abs(_qv) <= #{eps_lit}:
+                  _qv = #{fsc}(0.0)
               b_q[unsafe_offset=_q_base + _idx] = #{q_cast}
               _idx += #{tpb}
           _idx = _tid
           while _idx < _rn:
               var _r = _idx // _n
               var _c = _idx % _n
-              b_r[unsafe_offset=_r_out_base + _idx] = #{r_cast} if _r <= _c else #{r_zero}
+              if _r < _m and _r <= _c:
+                  var _rv = s_r[unsafe_offset=_a_base + _r * _n + _c]
+                  if abs(_rv) <= _r_eps:
+                      _rv = #{fsc}(0.0)
+                  b_r[unsafe_offset=_r_out_base + _idx] = #{r_cast}
+              else:
+                  b_r[unsafe_offset=_r_out_base + _idx] = #{r_zero}
               _idx += #{tpb}
       """
       |> String.trim_trailing()
@@ -12858,37 +13010,68 @@ defmodule DarkFlameMaster.Codegen.GPU do
          ], ["d_#{st.input}", "d_#{st.out_node}"]}
       end
 
+    cast_before_gamma? =
+      Map.get(st, :cast_before_gamma?, false) and st.type in [{:f, 16}, {:bf, 16}]
+
     apply_shift_vec4 = fn g_expr ->
-      if gamma_shift != 0.0,
-        do: "(#{g_expr} + #{Types.format_literal(gamma_shift, {:f, 32})})",
-        else: g_expr
+      shifted =
+        if gamma_shift != 0.0,
+          do: "(#{g_expr} + #{Types.format_literal(gamma_shift, {:f, 32})})",
+          else: g_expr
+
+      if cast_before_gamma? and (gamma_shift != 0.0 or gamma_type != st.type) do
+        "(#{f32_to_out(shifted, st.type)}).cast[DType.float32]()"
+      else
+        shifted
+      end
     end
 
     apply_shift_scalar = fn g_expr ->
-      if gamma_shift != 0.0,
-        do: "(#{g_expr} + #{Types.format_literal(gamma_shift, {:f, 32})})",
-        else: g_expr
+      shifted =
+        if gamma_shift != 0.0,
+          do: "(#{g_expr} + #{Types.format_literal(gamma_shift, {:f, 32})})",
+          else: g_expr
+
+      if cast_before_gamma? and (gamma_shift != 0.0 or gamma_type != st.type) do
+        "(#{f32_to_out(shifted, st.type)}).cast[DType.float32]()"
+      else
+        shifted
+      end
     end
 
     scale_vec4 = fn v_expr, col_expr ->
+      norm_expr =
+        if st.gamma != nil and cast_before_gamma? do
+          "(#{f32_to_out("(#{v_expr}) * _inv_rms", st.type)}).cast[DType.float32]()"
+        else
+          "((#{v_expr}) * _inv_rms)"
+        end
+
       res =
         if st.gamma do
           g = apply_shift_vec4.(f32_load_vec4("b_gamma", col_expr, gamma_type))
-          "(#{v_expr}) * _inv_rms * #{g}"
+          "#{norm_expr} * #{g}"
         else
-          "(#{v_expr}) * _inv_rms"
+          norm_expr
         end
 
       f32_to_out(res, st.type)
     end
 
     scale_scalar = fn v_expr, col_expr ->
+      norm_expr =
+        if st.gamma != nil and cast_before_gamma? do
+          "(#{f32_to_out("(#{v_expr}) * _inv_rms", st.type)}).cast[DType.float32]()"
+        else
+          "((#{v_expr}) * _inv_rms)"
+        end
+
       res =
         if st.gamma do
           g = apply_shift_scalar.(f32_load_scalar("b_gamma", col_expr, gamma_type))
-          "(#{v_expr}) * _inv_rms * #{g}"
+          "#{norm_expr} * #{g}"
         else
-          "(#{v_expr}) * _inv_rms"
+          norm_expr
         end
 
       f32_to_out(res, st.type)
@@ -15005,6 +15188,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     in_sc = Types.mojo_scalar(in_type)
     out_sc = Types.mojo_scalar(st.type)
     is_bias? = st.mask != nil and st.mask_fill in [:bias_binary, :bias_general]
+    mask_additive? = Map.get(st, :mask_additive?, false)
     mask_type = Map.get(st, :mask_type) || if(is_bias?, do: in_type, else: {:u, 8})
     mask_sc = Types.mojo_scalar(mask_type)
     fill_num = if st.mask_fill == :neg_infinity, do: -3.4028234e38, else: st.mask_fill
@@ -15075,6 +15259,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
         is_bias? ->
           "(#{raw} + #{f32_load_vec4("b_mask", "_mbase + #{col_expr}", mask_type)})"
 
+        st.mask != nil and mask_additive? ->
+          fill = Types.format_simd_literal(st.mask_fill, {:f, 32}, "4")
+
+          "(#{raw} + #{emit_vec_load("b_mask", "_mbase + #{col_expr}", {:u, 8}, 4)}.ne(UInt8(0)).select(SIMD[DType.float32, 4](0.0), #{fill}))"
+
         st.mask != nil ->
           fill = Types.format_simd_literal(fill_num, {:f, 32}, "4")
 
@@ -15098,6 +15287,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
       cond do
         is_bias? ->
           "(#{raw} + #{f32_load_scalar("b_mask", "_mbase + #{col_expr}", mask_type)})"
+
+        st.mask != nil and mask_additive? ->
+          fill = Types.format_literal(st.mask_fill, {:f, 32})
+
+          "(#{raw} + (Float32(0.0) if b_mask[unsafe_offset=_mbase + #{col_expr}] != UInt8(0) else #{fill}))"
 
         st.mask != nil ->
           fill = Types.format_literal(fill_num, {:f, 32})
@@ -15128,9 +15322,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
         body =
           """
           #{header_lines}
+              var _neg_inf = Float32(-1.0) / Float32(0.0)
               var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
-              var _v = SIMD[DType.float32, 4](-3.4028234e38)
-              var _lmax = Float32(-3.4028234e38)
+              var _v = SIMD[DType.float32, 4](_neg_inf)
+              var _lmax = _neg_inf
               if _col < #{cols}:
                   _v = #{load_vec4.("_col")}
                   _lmax = _v.reduce_max()
@@ -15197,15 +15392,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
         body =
           """
           #{header_lines}
+              var _neg_inf = Float32(-1.0) / Float32(0.0)
               var _smem_max = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
               var _smem_sum = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
-              var _lmax = Float32(-3.4028234e38)
+              var _lmax = _neg_inf
               var _lsum = Float32(0.0)
               var _c = _tid * 4
               while _c < #{cols}:
                   var _v = #{load_vec4.("_c")}
                   var _vmax = _v.reduce_max()
-                  if _vmax > _lmax:
+                  if _vmax == _neg_inf:
+                      pass
+                  elif _lsum == Float32(0.0):
+                      _lmax = _vmax
+                      _lsum = exp2((_v - _vmax) * _LOG2E).reduce_add()
+                  elif _vmax > _lmax:
                       _lsum = _lsum * exp2((_lmax - _vmax) * _LOG2E) + exp2((_v - _vmax) * _LOG2E).reduce_add()
                       _lmax = _vmax
                   else:
@@ -15221,9 +15422,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
                       var _s1 = _smem_sum[unsafe_offset=_tid]
                       var _m2 = _smem_max[unsafe_offset=_tid + _s]
                       var _s2 = _smem_sum[unsafe_offset=_tid + _s]
-                      var _m = max(_m1, _m2)
-                      _smem_max[unsafe_offset=_tid] = _m
-                      _smem_sum[unsafe_offset=_tid] = _s1 * exp2((_m1 - _m) * _LOG2E) + _s2 * exp2((_m2 - _m) * _LOG2E)
+                      if _s1 == Float32(0.0):
+                          _smem_max[unsafe_offset=_tid] = _m2
+                          _smem_sum[unsafe_offset=_tid] = _s2
+                      elif _s2 == Float32(0.0):
+                          _smem_max[unsafe_offset=_tid] = _m1
+                          _smem_sum[unsafe_offset=_tid] = _s1
+                      else:
+                          var _m = max(_m1, _m2)
+                          _smem_max[unsafe_offset=_tid] = _m
+                          _smem_sum[unsafe_offset=_tid] = _s1 * exp2((_m1 - _m) * _LOG2E) + _s2 * exp2((_m2 - _m) * _LOG2E)
                   barrier()
                   _s //= 2
               var _row_max = _smem_max[unsafe_offset=0]
@@ -15271,14 +15479,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
         body =
           """
           #{header_lines}
+              var _neg_inf = Float32(-1.0) / Float32(0.0)
               var _smem_max = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
               var _smem_sum = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
-              var _lmax = Float32(-3.4028234e38)
+              var _lmax = _neg_inf
               var _lsum = Float32(0.0)
               var _c = _tid
               while _c < #{cols_e}:
                   var _v = #{load_scalar.("_c")}
-                  if _lsum == Float32(0.0):
+                  if _v == _neg_inf:
+                      pass
+                  elif _lsum == Float32(0.0):
                       _lmax = _v
                       _lsum = Float32(1.0)
                   elif _v > _lmax:
@@ -15597,19 +15808,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
                     dot = (q_vec * kv).reduce_add()
                 var score = warp_sum(dot)
+                var neg_inf = Float32(-1.0) / Float32(0.0)
                 comptime if has_bias:
-                    var bv = Float32(bias_ptr[unsafe_offset=bias_base + k_pos])
-                    if bv < Float32(-1.0e30):
-                        bv = Float32(-1.0e30)
-                    score += bv
-                var m_new = score if l_i == Float32(0.0) else max(m_i, score)
-                var alpha = exp2((m_i - m_new) * LOG2E) if l_i > Float32(0.0) else Float32(0.0)
-                var p = exp2((score - m_new) * LOG2E)
-                l_i = l_i * alpha + p
-                if lane < 32 and d_off < D:
-                    var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
-                    acc = acc * alpha + vv * p
-                m_i = m_new
+                    score += Float32(bias_ptr[unsafe_offset=bias_base + k_pos])
+                if score != neg_inf:
+                    var m_new = score if l_i == Float32(0.0) else max(m_i, score)
+                    var alpha = exp2((m_i - m_new) * LOG2E) if l_i != Float32(0.0) else Float32(0.0)
+                    var p = Float32(1.0) if l_i == Float32(0.0) else exp2((score - m_new) * LOG2E)
+                    l_i = l_i * alpha + p
+                    if lane < 32 and d_off < D:
+                        var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
+                        acc = acc * alpha + vv * p
+                    m_i = m_new
                 k_pos += NWARPS
 
         var sm_m = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
@@ -15623,22 +15833,28 @@ defmodule DarkFlameMaster.Codegen.GPU do
         barrier()
 
         if wid == 0:
-            var gm = Float32(-3.4028234e38)
+            var has_gm = False
+            var gm = Float32(0.0)
             for w in range(NWARPS):
-                if sm_l[unsafe_offset=w] > Float32(0.0):
-                    gm = max(gm, sm_m[unsafe_offset=w])
+                var wl = sm_l[unsafe_offset=w]
+                if wl > Float32(0.0) or wl != wl:
+                    if not has_gm:
+                        gm = sm_m[unsafe_offset=w]
+                        has_gm = True
+                    else:
+                        gm = max(gm, sm_m[unsafe_offset=w])
             var gl = Float32(0.0)
             var vsum = SIMD[DType.float32, VEC](0.0)
             for w in range(NWARPS):
                 var wl = sm_l[unsafe_offset=w]
-                if wl > Float32(0.0):
+                if wl > Float32(0.0) or wl != wl:
                     var sc = exp2((sm_m[unsafe_offset=w] - gm) * LOG2E)
                     gl += wl * sc
                     if lane < 32 and d_off < D:
                         vsum += sm_o.unsafe_load[width=VEC](w * D + d_off) * sc
 
             if Int(num_splits) == 1:
-                var inv_l = Float32(1.0) / gl if gl > Float32(0.0) else Float32(0.0)
+                var inv_l = Float32(1.0) / gl if (gl > Float32(0.0) or gl != gl) else Float32(0.0)
                 if lane < 32 and d_off < D:
                     _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, q_base + d_off, (vsum * inv_l).cast[dtype]())
             else:
@@ -15668,20 +15884,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if d_idx >= D:
             return
         var base_slot = row_id * Int(num_splits)
-        var gm = Float32(-3.4028234e38)
+        var has_gm = False
+        var gm = Float32(0.0)
         for s in range(Int(num_splits)):
             var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
-            if sl > Float32(0.0):
-                gm = max(gm, part_ml[unsafe_offset=(base_slot + s) * 2])
+            if sl > Float32(0.0) or sl != sl:
+                if not has_gm:
+                    gm = part_ml[unsafe_offset=(base_slot + s) * 2]
+                    has_gm = True
+                else:
+                    gm = max(gm, part_ml[unsafe_offset=(base_slot + s) * 2])
         var gl = Float32(0.0)
         var acc = Float32(0.0)
         for s in range(Int(num_splits)):
             var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
-            if sl > Float32(0.0):
+            if sl > Float32(0.0) or sl != sl:
                 var sc = exp2((part_ml[unsafe_offset=(base_slot + s) * 2] - gm) * LOG2E)
                 gl += sl * sc
                 acc += part_o[unsafe_offset=(base_slot + s) * D + d_idx] * sc
-        var inv_l = Float32(1.0) / gl if gl > Float32(0.0) else Float32(0.0)
+        var inv_l = Float32(1.0) / gl if (gl > Float32(0.0) or gl != gl) else Float32(0.0)
         var out_base: Int
         comptime if bshd:
             var sq = row_id % Int(s_q)
@@ -16134,6 +16355,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     case mask_mode do
       :full -> {SymDim.mul(h_q, sq_skv), sq_skv, s_kv, h_q}
       :col -> {0, 0, 0, 1}
+      :head_col -> {0, s_kv, 0, h_q}
       :seq_col -> {0, 0, s_kv, 1}
       :batch_col -> {s_kv, 0, 0, 1}
       :batch_seq_col -> {sq_skv, 0, s_kv, 1}

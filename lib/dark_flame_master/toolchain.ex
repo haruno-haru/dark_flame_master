@@ -881,8 +881,71 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
+  @doc false
+  def validate_precompiled_entries(manifest, dir) when is_map(manifest) and is_binary(dir) do
+    entries = Map.get(manifest, :entries)
+    target_meta = Map.get(manifest, :target_meta, %{})
+    runtime_required? = Map.get(manifest, :runtime_required, true)
+
+    cond do
+      not is_map(entries) ->
+        {:error, "invalid entries metadata"}
+
+      not is_map(target_meta) ->
+        {:error, "invalid target_meta metadata"}
+
+      not runtime_required? and map_size(entries) == 0 ->
+        {:error, "standalone manifest has 0 entries"}
+
+      true ->
+        entries
+        |> Enum.sort_by(&elem(&1, 0))
+        |> Enum.reduce_while(:ok, fn {key, filename}, :ok ->
+          meta = Map.get(target_meta, key)
+
+          entry_standalone? =
+            is_map(meta) and Map.get(meta, :device) == :cpu and
+              Map.get(meta, :standalone) == true
+
+          cond do
+            not is_binary(filename) or filename == "" or Path.basename(filename) != filename ->
+              {:halt, {:error, "invalid entry filename #{inspect(filename)} for #{inspect(key)}"}}
+
+            not runtime_required? and not entry_standalone? ->
+              {:halt,
+               {:error,
+                "standalone manifest entry #{inspect(key)} is missing standalone metadata"}}
+
+            true ->
+              lib_path = Path.join(dir, filename)
+
+              cond do
+                not File.regular?(lib_path) ->
+                  {:halt, {:error, "missing precompiled kernel artifact #{filename}"}}
+
+                not valid_shared_lib_binary?(lib_path) ->
+                  {:halt, {:error, "invalid shared library artifact #{filename}"}}
+
+                entry_standalone? and not standalone_shared_lib?(lib_path) ->
+                  {:halt,
+                   {:error,
+                    "standalone kernel artifact #{filename} has unexpected non-system dynamic library dependencies"}}
+
+                true ->
+                  {:cont, :ok}
+              end
+          end
+        end)
+    end
+  end
+
   defp validate_precompiled_entry_target(manifest, key, device, opts, dir) do
-    entry_meta = manifest |> Map.get(:target_meta, %{}) |> Map.get(key)
+    entry_meta =
+      case Map.get(manifest, :target_meta) do
+        %{} = meta_map -> Map.get(meta_map, key)
+        _ -> nil
+      end
+
     req_cpu = target_cpu(opts)
     req_feats = target_features(opts)
 

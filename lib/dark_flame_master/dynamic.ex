@@ -420,7 +420,17 @@ defmodule DarkFlameMaster.Dynamic do
             :erlang.raise(kind, reason, __STACKTRACE__)
         end
 
-      execute_plan(plan, runtime_args, runtime_hooks)
+      execute_jit_plan(
+        plan,
+        fun,
+        fun_key,
+        runtime_args,
+        dyn_map,
+        call_opts,
+        cache_opts,
+        do_force?,
+        runtime_hooks
+      )
     end
 
     wrap_arity(arity, executor)
@@ -457,7 +467,61 @@ defmodule DarkFlameMaster.Dynamic do
         force?
       )
 
-    execute_plan(plan, args, runtime_hooks)
+    execute_jit_plan(
+      plan,
+      fun,
+      fun_key,
+      args,
+      dyn_map,
+      compile_opts,
+      cache_opts,
+      force?,
+      runtime_hooks
+    )
+  end
+
+  defp execute_jit_plan(
+         plan,
+         fun,
+         fun_key,
+         runtime_args,
+         dyn_map,
+         call_opts,
+         cache_opts,
+         do_force?,
+         runtime_hooks
+       ) do
+    if dyn_map != %{} and Map.get(plan, :domain_guards, []) != [] and
+         not Map.get(plan, :segmented?, false) do
+      {param_tensors, dims_tuple} = extract_and_validate_runtime_args!(plan.schema, runtime_args)
+
+      if domain_guards_all_satisfied?(plan.domain_guards, dims_tuple) do
+        run_plan_with_params(plan, param_tensors, dims_tuple, runtime_hooks)
+      else
+        static_key = build_jit_shape_key(runtime_args, %{})
+
+        static_plan =
+          try do
+            fetch_or_compile_jit_plan(
+              fun,
+              fun_key,
+              static_key,
+              runtime_args,
+              %{},
+              call_opts,
+              cache_opts,
+              do_force?
+            )
+          rescue
+            _ ->
+              check_domain_guards!(plan.domain_guards, dims_tuple)
+          end
+
+        execute_plan(static_plan, runtime_args, runtime_hooks)
+      end
+    else
+      execute_plan(plan, runtime_args, runtime_hooks)
+    end
   end
 
   ## JIT Caching Helpers
@@ -1881,15 +1945,32 @@ defmodule DarkFlameMaster.Dynamic do
         fft_len = elem(out_shape, base.axis)
         {%{base | shape: out_shape, fft_length: fft_len}, axis_nonneg_guards(out_shape)}
 
+      op when op in [:qr, :svd] ->
+        out_shape = solve_shape_axes!(probe_nodes, points, op)
+        [in_id] = base.args
+        in_shape = Map.fetch!(sym_nodes, in_id).shape
+        rank = tuple_size(in_shape)
+
+        aspect_guards =
+          if rank >= 2 and Map.get(base, :output_index, 0) == 0 and
+               (op == :svd or Map.get(base, :mode, :reduced) == :reduced) do
+            m = elem(in_shape, rank - 2)
+            n = elem(in_shape, rank - 1)
+            label = if op == :svd, do: "SVD", else: "QR reduced"
+            linalg_aspect_guards(m, n, points, label)
+          else
+            []
+          end
+
+        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape) ++ aspect_guards}
+
       op
       when op in [
              :eigh,
-             :svd,
              :cholesky,
              :lu,
              :solve,
              :determinant,
-             :qr,
              :top_k,
              :quant_quantize,
              :quant_dequantize
@@ -2548,6 +2629,33 @@ defmodule DarkFlameMaster.Dynamic do
                 "but Nx traced #{inspect(pn.shape)}"
       end
     end)
+  end
+
+  defp linalg_aspect_guards(m, n, points, label) do
+    cond do
+      m == n ->
+        []
+
+      SymDim.static_int?(m) and SymDim.static_int?(n) ->
+        []
+
+      Enum.all?(points, &(SymDim.eval(m, &1) >= SymDim.eval(n, &1))) ->
+        if polynomial?(m) and polynomial?(n) and SymDim.static_gte?(SymDim.sub(m, n), 0) do
+          []
+        else
+          [{:lte, n, m, "#{label} shape specialization requires rows >= cols"}]
+        end
+
+      Enum.all?(points, &(SymDim.eval(m, &1) <= SymDim.eval(n, &1))) ->
+        if polynomial?(m) and polynomial?(n) and SymDim.static_gte?(SymDim.sub(n, m), 0) do
+          []
+        else
+          [{:lte, m, n, "#{label} shape specialization requires rows <= cols"}]
+        end
+
+      true ->
+        []
+    end
   end
 
   defp axis_nonneg_guards(shape) do
@@ -3357,6 +3465,12 @@ defmodule DarkFlameMaster.Dynamic do
 
   defp domain_guard_satisfied?({:nonzero, expr, _msg}, dims_tuple) do
     SymDim.eval(expr, dims_tuple) != 0
+  end
+
+  defp domain_guards_all_satisfied?([], _dims_tuple), do: true
+
+  defp domain_guards_all_satisfied?(guards, dims_tuple) do
+    Enum.all?(guards, &domain_guard_satisfied?(&1, dims_tuple))
   end
 
   @doc false

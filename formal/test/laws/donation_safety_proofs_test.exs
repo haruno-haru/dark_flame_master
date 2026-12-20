@@ -1434,6 +1434,265 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
         rfl
         """
 
+    law weighted_combine_no_residual_unsafe(p_id, x_id, w_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(x_id) and is_integer(w_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:weighted_combine,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: x_id,
+             weights: w_id,
+             residual: nil,
+             res_type: nil,
+             type: {:bf, 16}
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«weighted_combine_no_residual_unsafe:requires/4»] at requires
+      cases x_id <;> simp at requires
+      cases w_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨0, fun depth _ => ?_⟩
+      simp [«weighted_combine_no_residual_unsafe:ensures/4»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Erlang.maps.«keys/1», Lynx.Term.getMapKeys, Lynx.Term.list]
+      rfl
+      """
+
+    law weighted_combine_res_type_mismatch_unsafe(p_id, x_id, w_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(x_id) and is_integer(w_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:weighted_combine,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: x_id,
+             weights: w_id,
+             residual: p_id,
+             res_type: {:f, 32},
+             type: {:bf, 16}
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«weighted_combine_res_type_mismatch_unsafe:requires/4»] at requires
+      cases x_id <;> simp at requires
+      cases w_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨2, fun depth hdepth => ?_⟩
+      simp [«weighted_combine_res_type_mismatch_unsafe:ensures/4»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Erlang.maps.«keys/1»,
+            Lynx.Except.andAlso,
+            Lynx.Term.getMapKeys, Lynx.Term.list]
+      rfl
+      """
+
+    law weighted_combine_x_alias_unsafe(p_id, w_id, out_id),
+      requires: is_integer(p_id) and is_integer(w_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:weighted_combine,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: p_id,
+             weights: w_id,
+             residual: p_id,
+             res_type: {:bf, 16},
+             type: {:bf, 16}
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«weighted_combine_x_alias_unsafe:requires/3»] at requires
+      cases w_id <;> simp at requires
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«weighted_combine_x_alias_unsafe:ensures/3»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1»,
+            Lynx.Except.andAlso,
+            Lynx.Term.getMapKeys, Lynx.Term.list]
+      rfl
+      """
+
+    law weighted_combine_weights_alias_unsafe(p_id, x_id, out_id),
+      requires: is_integer(p_id) and is_integer(x_id) and is_integer(out_id),
+      ensures:
+        Donation.in_place_safe?(
+          {:weighted_combine,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: x_id,
+             weights: p_id,
+             residual: p_id,
+             res_type: {:bf, 16},
+             type: {:bf, 16}
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«weighted_combine_weights_alias_unsafe:requires/3»] at requires
+      rename_i p
+      cases x_id <;> simp at requires
+      rename_i x
+      cases out_id <;> simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      by_cases hxp : x = p
+      · subst hxp
+        simp [«weighted_combine_weights_alias_unsafe:ensures/3»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Except.andAlso,
+              Lynx.Term.getMapKeys, Lynx.Term.list]
+        rfl
+      · simp [«weighted_combine_weights_alias_unsafe:ensures/3»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+              Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+              Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+              Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+              Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+              Erlang.maps.«keys/1»,
+              Lynx.Except.andAlso,
+              Lynx.Term.getMapKeys, Lynx.Term.list, hxp]
+        rfl
+      """
+
+    law weighted_combine_transitive_x_alias_unsafe(p_id, a_id, w_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(a_id) and is_integer(w_id) and is_integer(out_id) and
+          p_id != a_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:weighted_combine,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: a_id,
+             weights: w_id,
+             residual: p_id,
+             res_type: {:bf, 16},
+             type: {:bf, 16}
+           }},
+          p_id,
+          out_id,
+          %{a_id => p_id},
+          %{}
+        ) == false,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«weighted_combine_transitive_x_alias_unsafe:requires/4»] at requires
+      rename_i p
+      cases a_id <;> simp at requires
+      rename_i a
+      cases w_id <;> simp at requires
+      cases out_id <;> simp at requires
+      have hpa : p ≠ a := by intro h; subst h; simp at requires
+      have h_enum := (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).property
+      refine ⟨4, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 3 := ⟨depth - 3, by omega⟩
+      simp [«weighted_combine_transitive_x_alias_unsafe:ensures/4»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1»,
+            Lynx.Except.andAlso,
+            Lynx.Term.mapPutAll, Lynx.Term.mapPut, Lynx.Term.mapLookup, Lynx.Term.mapEntries]
+      generalize (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).val = es at h_enum ⊢
+      obtain ⟨_, hlu, hsub⟩ := h_enum
+      rcases es with _ | ⟨e1, rest⟩
+      · have ha := hlu (Lynx.Term.integer a)
+        simp [Lynx.Term.mapLookup] at ha
+      · have hmem : e1 ∈ [(Lynx.Term.integer a, Lynx.Term.integer p)] := hsub e1 (by simp)
+        have he1 : e1 = (Lynx.Term.integer a, Lynx.Term.integer p) := by simpa using hmem
+        subst he1
+        cases rest with
+        | nil =>
+          simp [Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hpa]
+          rfl
+        | cons e2 rest2 =>
+          simp [Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+                Elixir.Map.«get/2», Elixir.Map.«get/3»,
+                Lynx.Term.getMapKeys, Lynx.Term.list, hpa]
+          rfl
+      """
+
+    law weighted_combine_non_aliased_residual_safe(p_id, x_id, w_id, out_id),
+      requires:
+        is_integer(p_id) and is_integer(x_id) and is_integer(w_id) and is_integer(out_id) and
+          x_id != p_id and w_id != p_id,
+      ensures:
+        Donation.in_place_safe?(
+          {:weighted_combine,
+           %{
+             id: 0,
+             out_node: out_id,
+             x: x_id,
+             weights: w_id,
+             residual: p_id,
+             res_type: {:bf, 16},
+             type: {:bf, 16}
+           }},
+          p_id,
+          out_id,
+          %{},
+          %{}
+        ) == true,
+      proof: ~LEAN"""
+      cases p_id <;> simp [«weighted_combine_non_aliased_residual_safe:requires/4»] at requires
+      rename_i p
+      cases x_id <;> simp at requires
+      rename_i x
+      cases w_id <;> simp at requires
+      rename_i w
+      cases out_id <;> simp at requires
+      have hxp : x ≠ p := by intro h; subst h; simp at requires
+      have hwp : w ≠ p := by intro h; subst h; simp at requires
+      refine ⟨4, fun depth hdepth => ?_⟩
+      simp [«weighted_combine_non_aliased_residual_safe:ensures/4»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
+            Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
+            Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
+            Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
+            Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
+            Erlang.maps.«keys/1»,
+            Lynx.Except.andAlso,
+            Lynx.Term.getMapKeys, Lynx.Term.list, hxp, hwp]
+      rfl
+      """
+
     law rope_scatter_type_mismatch_unsafe(p_id, x_id, cos_id, sin_id, out_id),
       requires:
         is_integer(p_id) and is_integer(x_id) and is_integer(cos_id) and

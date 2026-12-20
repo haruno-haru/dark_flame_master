@@ -456,7 +456,19 @@ defmodule DarkFlameMaster.X86VnniQuantTest do
       if x86_64_linux?() do
         dir = fresh_temp_dir("dfm_x86_live_targets")
 
-        for target_cpu <- ["x86-64-v2", "haswell"] do
+        has_verified_haswell? =
+          case DarkFlameMaster.Hardware.cpu_topology() do
+            {:ok, %{probe: %{method: method}, isa: %{features: feats}}}
+            when method != :beam and is_list(feats) ->
+              Enum.all?([:avx2, :fma, :f16c], &(&1 in feats))
+
+            _ ->
+              false
+          end
+
+        targets = if has_verified_haswell?, do: ["x86-64-v2", "haswell"], else: ["x86-64-v2"]
+
+        for target_cpu <- targets do
           for {bits, gs, mode, dt, m} <- [
                 {4, 32, :affine, :f16, 1},
                 {4, 64, :symmetric, :bf16, 5},
@@ -499,6 +511,26 @@ defmodule DarkFlameMaster.X86VnniQuantTest do
           ref_m = Quantization.gather_matmul(x_m, qw3, rhs)
           assert_dtype_close(got_m, ref_m, :bf16)
         end
+      end
+    end
+
+    test "Q16 dynamic-range fallback catches two equal large activation outliers on CPU" do
+      for dt <- [:f16, :bf16] do
+        # Symmetric W4 weights [0, 0, 1, 0, ...] (quantized nibbles [8, 8, 9, 8, ...])
+        w_row = [0.0, 0.0, 1.0] ++ List.duplicate(0.0, 61)
+        w = Nx.tensor(List.duplicate(w_row, 8), type: dt)
+        qw = Quantization.quantize(w, bits: 4, group_size: 64, mode: :symmetric)
+        x = Nx.tensor([[32_768.0, 32_768.0, 0.25] ++ List.duplicate(0.0, 61)], type: dt)
+
+        got =
+          Nx.Defn.jit_apply(&Ops.qmm/2, [x, qw],
+            compiler: DarkFlameMaster,
+            device: :cpu
+          )
+
+        ref = Quantization.matmul(x, qw)
+        assert_dtype_close(got, ref, dt)
+        assert Nx.to_number(Nx.as_type(got[0][0], :f32)) > 0.1
       end
     end
   end

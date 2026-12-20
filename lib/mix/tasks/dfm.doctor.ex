@@ -232,21 +232,37 @@ defmodule Mix.Tasks.Dfm.Doctor do
                   {true, item(:ok, "Mojo: #{version} (#{mojo_path}) [>= 1.3.0]")}
 
                 {:error, _reason} ->
-                  {false,
-                   item(
-                     :fail,
-                     "Mojo: #{version} (#{mojo_path}) does not meet >= 1.3.0 requirement",
-                     ~s|upgrade Mojo/MAX with Python 3.10-3.14: pip install -U "mojo>=1.3.0" "max>=26.8.0"|
-                   )}
+                  if precompiled_ready? do
+                    {false,
+                     item(
+                       :warn,
+                       "Mojo: #{version} (#{mojo_path}) does not meet >= 1.3.0 requirement; using precompiled AOT artifacts"
+                     )}
+                  else
+                    {false,
+                     item(
+                       :fail,
+                       "Mojo: #{version} (#{mojo_path}) does not meet >= 1.3.0 requirement",
+                       ~s|upgrade Mojo/MAX with Python 3.10-3.14: pip install -U "mojo>=1.3.0" "max>=26.8.0"|
+                     )}
+                  end
               end
 
             {:error, reason} ->
-              {false,
-               item(
-                 :fail,
-                 "Mojo: found at #{mojo_path} but version check failed (#{format_reason(reason)})",
-                 ~s|verify "#{mojo_path} --version" works or reinstall: pip install -U "mojo>=1.3.0" "max>=26.8.0"|
-               )}
+              if precompiled_ready? do
+                {false,
+                 item(
+                   :warn,
+                   "Mojo: found at #{mojo_path} but version check failed (#{format_reason(reason)}); using precompiled AOT artifacts"
+                 )}
+              else
+                {false,
+                 item(
+                   :fail,
+                   "Mojo: found at #{mojo_path} but version check failed (#{format_reason(reason)})",
+                   ~s|verify "#{mojo_path} --version" works or reinstall: pip install -U "mojo>=1.3.0" "max>=26.8.0"|
+                 )}
+              end
           end
 
         {:error, reason} ->
@@ -514,29 +530,62 @@ defmodule Mix.Tasks.Dfm.Doctor do
         GPU.max_streams(Keyword.put(probe_opts, :device_id, id))
       end)
 
-    case count_fun.() do
+    count_res =
+      try do
+        count_fun.()
+      rescue
+        e -> {:error, Exception.message(e)}
+      catch
+        kind, reason -> {:error, {kind, reason}}
+      end
+
+    case count_res do
       {:ok, 0} ->
         [item(:ok, "GPU runtime: 0 device(s) available (running CPU-only)")]
 
       {:ok, count} when is_integer(count) and count > 0 ->
         count_item = item(:ok, "GPU runtime: #{count} device(s) available")
 
+        info_res =
+          try do
+            info_fun.(0)
+          rescue
+            e -> {:error, Exception.message(e)}
+          catch
+            kind, reason -> {:error, {kind, reason}}
+          end
+
         dev0_item =
-          case info_fun.(0) do
-            {:ok, info} ->
+          case info_res do
+            {:ok, info} when is_map(info) ->
+              name = Map.get(info, :name, "unknown")
+              api = Map.get(info, :api, "unknown")
               mem_mode = if Map.get(info, :unified_memory), do: "unified", else: "discrete"
               vram_str = format_bytes(Map.get(info, :total_vram))
 
+              streams_res =
+                try do
+                  streams_fun.(0)
+                rescue
+                  e -> {:error, Exception.message(e)}
+                catch
+                  kind, reason -> {:error, {kind, reason}}
+                end
+
               streams_str =
-                case streams_fun.(0) do
+                case streams_res do
                   {:ok, max_s} -> to_string(max_s)
                   {:error, err} -> "unavailable (#{format_reason(err)})"
+                  other -> "unavailable (#{format_reason(other)})"
                 end
 
               item(
                 :ok,
-                "GPU 0: #{info.name} (api: #{info.api}, memory: #{mem_mode}, VRAM: #{vram_str}, max_streams: #{streams_str})"
+                "GPU 0: #{name} (api: #{api}, memory: #{mem_mode}, VRAM: #{vram_str}, max_streams: #{streams_str})"
               )
+
+            {:ok, other} ->
+              item(:warn, "GPU 0: unexpected device info (#{inspect(other)})")
 
             {:error, reason} ->
               item(:warn, "GPU 0: failed to inspect device 0 (#{format_reason(reason)})")
@@ -549,6 +598,14 @@ defmodule Mix.Tasks.Dfm.Doctor do
           item(
             :warn,
             "GPU runtime: probe failed (#{format_reason(reason)}); CPU execution remains available"
+          )
+        ]
+
+      other ->
+        [
+          item(
+            :warn,
+            "GPU runtime: unexpected probe result (#{inspect(other)}); CPU execution remains available"
           )
         ]
     end
@@ -587,7 +644,7 @@ defmodule Mix.Tasks.Dfm.Doctor do
             {:error, msg} = private_check
             item(err_status, "Cache directory: #{cache_dir} (#{msg})")
 
-          stat.access in [:write, :read_write] ->
+          stat.access in [:write, :read_write] and dir_writable_probe?(cache_dir) ->
             item(:ok, "Cache directory: #{cache_dir} (exists, writable)")
 
           true ->
@@ -609,10 +666,18 @@ defmodule Mix.Tasks.Dfm.Doctor do
         case find_nearest_existing_ancestor(Path.dirname(cache_dir)) do
           {:ok, ancestor, %File.Stat{type: :directory, access: access}}
           when access in [:write, :read_write] ->
-            item(
-              :ok,
-              "Cache directory: #{cache_dir} (does not exist yet; parent #{ancestor} is writable)"
-            )
+            if dir_writable_probe?(ancestor) do
+              item(
+                :ok,
+                "Cache directory: #{cache_dir} (does not exist yet; parent #{ancestor} is writable)"
+              )
+            else
+              item(
+                err_status,
+                "Cache directory: #{cache_dir} (does not exist; parent #{ancestor} is not writable)",
+                "create a writable cache directory or set :cache_dir / DFM_CACHE_DIR"
+              )
+            end
 
           {:ok, ancestor, _stat} ->
             item(
@@ -634,6 +699,24 @@ defmodule Mix.Tasks.Dfm.Doctor do
           err_status,
           "Cache directory: #{cache_dir} (failed to inspect: #{inspect(reason)})"
         )
+    end
+  end
+
+  defp dir_writable_probe?(dir) when is_binary(dir) do
+    probe =
+      Path.join(
+        dir,
+        ".dfm_doctor_probe_#{System.unique_integer([:positive, :monotonic])}_#{:erlang.phash2(self())}"
+      )
+
+    case File.open(probe, [:write, :exclusive]) do
+      {:ok, io} ->
+        _ = File.close(io)
+        _ = File.rm(probe)
+        true
+
+      {:error, _} ->
+        false
     end
   end
 
@@ -687,30 +770,42 @@ defmodule Mix.Tasks.Dfm.Doctor do
     runtime_required? = Map.get(manifest, :runtime_required, true)
     entries = Map.get(manifest, :entries, %{})
     entry_count = if is_map(entries), do: map_size(entries), else: 0
+    target_meta = Map.get(manifest, :target_meta, %{})
+    target_meta_valid? = is_map(target_meta)
 
     required_isa =
-      manifest
-      |> Map.get(:target_meta, %{})
-      |> Map.values()
-      |> Enum.flat_map(fn
-        %{} = meta ->
-          explicit =
-            case Map.get(meta, :required_cpu_features) do
-              list when is_list(list) -> list
-              _ -> []
-            end
+      if target_meta_valid? do
+        target_meta
+        |> Map.values()
+        |> Enum.flat_map(fn
+          %{} = meta ->
+            explicit =
+              case Map.get(meta, :required_cpu_features) do
+                list when is_list(list) -> list
+                _ -> []
+              end
 
-          derived = Hardware.extract_required_cpu_features(Map.get(meta, :effective_target))
-          explicit ++ derived
+            derived = Hardware.extract_required_cpu_features(Map.get(meta, :effective_target))
+            explicit ++ derived
 
-        _ ->
-          []
-      end)
-      |> Enum.filter(&Hardware.valid_feature_atom?/1)
-      |> Enum.uniq()
-      |> Enum.sort()
+          _ ->
+            []
+        end)
+        |> Enum.filter(&Hardware.valid_feature_atom?/1)
+        |> Enum.uniq()
+        |> Enum.sort()
+      else
+        []
+      end
 
     isa_check = Hardware.check_cpu_features(required_isa)
+
+    entries_check =
+      if is_map(entries) and target_meta_valid? and is_boolean(runtime_required?) do
+        Toolchain.validate_precompiled_entries(manifest, dir)
+      else
+        :ok
+      end
 
     error_reason =
       cond do
@@ -730,6 +825,12 @@ defmodule Mix.Tasks.Dfm.Doctor do
         not is_boolean(runtime_required?) ->
           "invalid runtime_required metadata"
 
+        not is_map(entries) ->
+          "invalid entries metadata"
+
+        not target_meta_valid? ->
+          "invalid target_meta metadata"
+
         runtime_required? and not Toolchain.runtime_libs_present?(dir) ->
           "missing required staged Mojo runtime libraries"
 
@@ -738,6 +839,10 @@ defmodule Mix.Tasks.Dfm.Doctor do
 
         not runtime_required? and Toolchain.runtime_libs_present?(dir) ->
           "standalone manifest directory contains unexpected Mojo runtime libraries"
+
+        match?({:error, _}, entries_check) ->
+          {:error, reason} = entries_check
+          reason
 
         match?({:error, _}, isa_check) ->
           {:error, missing} = isa_check

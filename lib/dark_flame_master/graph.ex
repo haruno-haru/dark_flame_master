@@ -359,10 +359,8 @@ defmodule DarkFlameMaster.Graph do
           do: [{:gte, st.cols, st.k, "top_k reduction axis must be >= k"}],
           else: []
 
-      {:weighted_combine, st} ->
-        if not SymDim.always_positive?(st.k),
-          do: [{:gte, st.k, 1, "Weighted combine reduction axis must be >= 1"}],
-          else: []
+      {:weighted_combine, _st} ->
+        []
 
       {:rms_norm, st} ->
         if not SymDim.always_positive?(st.cols),
@@ -3170,7 +3168,11 @@ defmodule DarkFlameMaster.Graph do
            type: u_node.type,
            max_iter: node.max_iter,
            full_matrices?: node.full_matrices?,
-           size: Types.shape_size(in_node.shape)
+           size:
+             SymDim.add(
+               SymDim.add(Types.shape_size(u_node.shape), Types.shape_size(s_node.shape)),
+               Types.shape_size(vt_node.shape)
+             )
          }}
 
       :cholesky ->
@@ -4665,7 +4667,7 @@ defmodule DarkFlameMaster.Graph do
 
               if cut_node.shape == red.input_shape and
                    (out_t == t or (t == {:f, 32} and out_t in [{:f, 16}, {:bf, 16}])) do
-                with {:ok, gamma_id, gamma_type, gamma_shift} <-
+                with {:ok, gamma_id, gamma_type, gamma_shift, cast_before_gamma?} <-
                        match_norm_apply_node(
                          smap,
                          cut_node.id,
@@ -4727,6 +4729,7 @@ defmodule DarkFlameMaster.Graph do
                        gamma: gamma_id,
                        gamma_type: gamma_type,
                        gamma_shift: gamma_shift * 1.0,
+                       cast_before_gamma?: cast_before_gamma?,
                        denom: denom * 1.0,
                        eps: eps * 1.0,
                        rows: rows,
@@ -4908,14 +4911,14 @@ defmodule DarkFlameMaster.Graph do
       end
     end
 
-    is_base_norm = fn id ->
-      inner =
-        case Map.get(smap, id) do
-          %{op: :as_type, args: [cid], type: ^out_t} when out_t != work_t -> cid
-          _ -> id
-        end
+    base_norm_cast = fn id ->
+      case Map.get(smap, id) do
+        %{op: :as_type, args: [cid], type: ^out_t} when out_t != work_t ->
+          if is_norm_pair.(Map.get(smap, cid)), do: {:ok, true}, else: :error
 
-      is_norm_pair.(Map.get(smap, inner))
+        _ ->
+          if is_norm_pair.(Map.get(smap, id)), do: {:ok, false}, else: :error
+      end
     end
 
     extract_gamma = fn id ->
@@ -4933,31 +4936,37 @@ defmodule DarkFlameMaster.Graph do
       node when is_map(node) ->
         cond do
           is_norm_pair.(node) ->
-            {:ok, nil, out_t, 0.0}
+            {:ok, nil, out_t, 0.0, false}
 
           match?(%{op: :multiply, args: [_, _]}, node) ->
             %{args: [a, b]} = node
 
-            cond do
-              is_base_norm.(a) ->
+            case base_norm_cast.(a) do
+              {:ok, cbg} ->
                 case extract_gamma.(b) do
-                  {:ok, gid, gt, shift} -> {:ok, gid, gt, shift}
+                  {:ok, gid, gt, shift} -> {:ok, gid, gt, shift, cbg}
                   :error -> :error
                 end
 
-              is_base_norm.(b) ->
-                case extract_gamma.(a) do
-                  {:ok, gid, gt, shift} -> {:ok, gid, gt, shift}
-                  :error -> :error
+              :error ->
+                case base_norm_cast.(b) do
+                  {:ok, cbg} ->
+                    case extract_gamma.(a) do
+                      {:ok, gid, gt, shift} -> {:ok, gid, gt, shift, cbg}
+                      :error -> :error
+                    end
+
+                  :error ->
+                    if norm_mode == :rsqrt do
+                      case match_triple_mul(a, b, x_id, is_inv_bcast, extract_gamma, smap) ||
+                             match_triple_mul(b, a, x_id, is_inv_bcast, extract_gamma, smap) do
+                        {:ok, gid, gt, shift} -> {:ok, gid, gt, shift, false}
+                        _ -> :error
+                      end
+                    else
+                      :error
+                    end
                 end
-
-              norm_mode == :rsqrt ->
-                match_triple_mul(a, b, x_id, is_inv_bcast, extract_gamma, smap) ||
-                  match_triple_mul(b, a, x_id, is_inv_bcast, extract_gamma, smap) ||
-                  :error
-
-              true ->
-                :error
             end
 
           true ->
@@ -4969,10 +4978,22 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
+  defp lossless_float_widening_cast?(src_t, dst_t) do
+    src_t == dst_t or
+      (src_t in [{:f, 16}, {:bf, 16}] and dst_t in [{:f, 32}, {:f, 64}]) or
+      (src_t == {:f, 32} and dst_t == {:f, 64})
+  end
+
   defp extract_rms_gamma_expr(id, smap, cols, allowed_types, last_ax, all_nodes) do
     case Map.get(smap, id) do
-      %{op: :as_type, args: [cid]} ->
-        extract_rms_gamma_expr(cid, smap, cols, allowed_types, last_ax, all_nodes)
+      %{op: :as_type, args: [cid], type: dst_t} ->
+        src_node = Map.get(smap, cid) || Map.fetch!(all_nodes, cid)
+
+        if lossless_float_widening_cast?(src_node.type, dst_t) do
+          extract_rms_gamma_expr(cid, smap, cols, allowed_types, last_ax, all_nodes)
+        else
+          :error
+        end
 
       %{op: :add, args: [a, b]} ->
         with {:ok, c} when is_number(c) <- eval_const_node(a, smap),
@@ -5102,8 +5123,14 @@ defmodule DarkFlameMaster.Graph do
 
   defp extract_upstream_gamma_shift(id, smap, all_nodes) do
     case Map.get(smap, id) do
-      %{op: :as_type, args: [cid]} ->
-        extract_upstream_gamma_shift(cid, smap, all_nodes)
+      %{op: :as_type, args: [cid], type: dst_t} ->
+        src_node = Map.get(smap, cid) || Map.fetch!(all_nodes, cid)
+
+        if lossless_float_widening_cast?(src_node.type, dst_t) do
+          extract_upstream_gamma_shift(cid, smap, all_nodes)
+        else
+          :error
+        end
 
       %{op: :add, args: [a, b]} ->
         with {:ok, c} when is_number(c) <- eval_const_node(a, smap),
@@ -5241,8 +5268,8 @@ defmodule DarkFlameMaster.Graph do
                    consumers
                  ) do
             # Optionally fold an upstream sole-consumer scale + mask/bias stage right into softmax!
-            {in_id, scale, mask_id, mask_type, mask_shape, mask_mode, mask_fill, extra_drop_idx,
-             extra_drop_temp} =
+            {in_id, scale, mask_id, mask_type, mask_shape, mask_mode, mask_fill, mask_additive?,
+             extra_drop_idx, extra_drop_temp} =
               maybe_match_pre_mask_stage(
                 indexed,
                 src_id,
@@ -5267,6 +5294,7 @@ defmodule DarkFlameMaster.Graph do
                  mask_shape: mask_shape,
                  mask_mode: mask_mode,
                  mask_fill: mask_fill,
+                 mask_additive?: mask_additive?,
                  rows: rows,
                  cols: cols,
                  out_shape: div_st.shape,
@@ -5448,19 +5476,20 @@ defmodule DarkFlameMaster.Graph do
       case find_stage_producing(indexed, src_id) do
         {{:fused_elem, pre_st}, pre_idx} ->
           case match_scale_mask_stage(pre_st, input_shape, dtype, indexed, all_nodes) do
-            {:ok, x_id, scale, mask_id, mask_type, mask_shape, mask_mode, fill_val} ->
-              {x_id, scale, mask_id, mask_type, mask_shape, mask_mode, fill_val, [pre_idx],
-               [src_id]}
+            {:ok, x_id, scale, mask_id, mask_type, mask_shape, mask_mode, fill_val,
+             mask_additive?} ->
+              {x_id, scale, mask_id, mask_type, mask_shape, mask_mode, fill_val, mask_additive?,
+               [pre_idx], [src_id]}
 
             :error ->
-              {src_id, nil, nil, nil, nil, nil, nil, [], []}
+              {src_id, nil, nil, nil, nil, nil, nil, false, [], []}
           end
 
         _ ->
-          {src_id, nil, nil, nil, nil, nil, nil, [], []}
+          {src_id, nil, nil, nil, nil, nil, nil, false, [], []}
       end
     else
-      {src_id, nil, nil, nil, nil, nil, nil, [], []}
+      {src_id, nil, nil, nil, nil, nil, nil, false, [], []}
     end
   end
 
@@ -5481,7 +5510,7 @@ defmodule DarkFlameMaster.Graph do
              {:ok, x_id, scale} <-
                extract_optional_scale(true_id, smap, all_nodes, out_shape, dtype) do
           norm_fill = if fill_val == :neg_infinity, do: :neg_infinity, else: fill_val * 1.0
-          {:ok, x_id, scale, mask_id, {:u, 8}, mask_shape, mask_mode, norm_fill}
+          {:ok, x_id, scale, mask_id, {:u, 8}, mask_shape, mask_mode, norm_fill, false}
         else
           _ -> :error
         end
@@ -5494,7 +5523,7 @@ defmodule DarkFlameMaster.Graph do
       %{op: op} when op in [:multiply, :divide] ->
         case extract_optional_scale(out_id, smap, all_nodes, out_shape, dtype) do
           {:ok, x_id, scale} when is_number(scale) ->
-            {:ok, x_id, scale, nil, nil, nil, nil, nil}
+            {:ok, x_id, scale, nil, nil, nil, nil, nil, false}
 
           _ ->
             :error
@@ -5516,9 +5545,9 @@ defmodule DarkFlameMaster.Graph do
        ) do
     with {:ok, x_id, scale} <-
            extract_optional_scale(scores_id, smap, all_nodes, out_shape, dtype),
-         {:ok, mask_id, mask_type, mask_shape, mask_mode, fill_val} <-
+         {:ok, mask_id, mask_type, mask_shape, mask_mode, fill_val, mask_additive?} <-
            extract_additive_bias_input(bias_id, out_shape, smap, indexed, all_nodes) do
-      {:ok, x_id, scale, mask_id, mask_type, mask_shape, mask_mode, fill_val}
+      {:ok, x_id, scale, mask_id, mask_type, mask_shape, mask_mode, fill_val, mask_additive?}
     else
       _ -> nil
     end
@@ -5527,15 +5556,21 @@ defmodule DarkFlameMaster.Graph do
   defp extract_additive_bias_input(expr_id, out_shape, smap, indexed, all_nodes) do
     case eval_const_node(expr_id, smap) do
       {:ok, v} when is_number(v) and v == 0.0 ->
-        {:ok, nil, nil, nil, nil, nil}
+        {:ok, nil, nil, nil, nil, nil, false}
 
       _ ->
         case extract_inline_select_bias(expr_id, out_shape, smap, all_nodes) do
           {:ok, mask_id, mask_shape, mask_mode, norm_fill} ->
-            {:ok, mask_id, {:u, 8}, mask_shape, mask_mode, norm_fill}
+            {:ok, mask_id, {:u, 8}, mask_shape, mask_mode, norm_fill, true}
 
           :error ->
-            extract_external_float_bias(expr_id, out_shape, smap, indexed, all_nodes)
+            case extract_external_float_bias(expr_id, out_shape, smap, indexed, all_nodes) do
+              {:ok, bid, btype, bshape, mode, kind} ->
+                {:ok, bid, btype, bshape, mode, kind, false}
+
+              :error ->
+                :error
+            end
         end
     end
   end
@@ -5657,6 +5692,10 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
+  defp extreme_neg_mask_fill?(:neg_infinity), do: true
+  defp extreme_neg_mask_fill?(fv) when is_number(fv) and fv <= -1.0e37, do: true
+  defp extreme_neg_mask_fill?(_), do: false
+
   defp upstream_binary_mask_bias_stage?(indexed, bid) do
     raw_id = unwrap_readonly_view_alias(indexed, bid)
 
@@ -5668,7 +5707,7 @@ defmodule DarkFlameMaster.Graph do
           %{op: :select, args: [_m, zero_id, fill_id]} ->
             with {:ok, z} when is_number(z) and z == 0.0 <- eval_const_node(zero_id, smap),
                  {:ok, fv} <- eval_const_node(fill_id, smap) do
-              fv == :neg_infinity or (is_number(fv) and fv <= -1.0e4)
+              extreme_neg_mask_fill?(fv)
             else
               _ -> false
             end
@@ -5825,7 +5864,7 @@ defmodule DarkFlameMaster.Graph do
   end
 
   defp find_stage_producing(indexed, node_id) do
-    Enum.find(indexed, fn {{_k, st}, _idx} -> st.out_node == node_id end)
+    Enum.find(indexed, fn {{_k, st}, _idx} -> Map.get(st, :out_node) == node_id end)
   end
 
   defp find_sole_consumer_stage(indexed, node_id, after_idx) do
@@ -8572,8 +8611,7 @@ defmodule DarkFlameMaster.Graph do
             k_dim = Enum.at(dims, rank - 2)
             d_dim = Enum.at(dims, rank - 1)
 
-            if not SymDim.static_eq?(m_outer, 0) and not SymDim.static_eq?(k_dim, 0) and
-                 not SymDim.static_eq?(d_dim, 0) do
+            if not SymDim.static_eq?(m_outer, 0) and not SymDim.static_eq?(d_dim, 0) do
               with {{:fused_elem, mul_st}, mul_idx} <- find_stage_producing(indexed, red.input),
                    true <- length(Map.get(mul_st, :out_nodes, [mul_st.out_node])) == 1,
                    {:ok, x_id, x_type, w_id, w_type} <-
@@ -8735,9 +8773,19 @@ defmodule DarkFlameMaster.Graph do
   defp extract_combine_x(expr_id, smap, in_shape, all_nodes) do
     x_id =
       case Map.get(smap, expr_id) do
-        nil -> expr_id
-        %{op: :as_type, args: [inner]} -> if(Map.has_key?(smap, inner), do: nil, else: inner)
-        _ -> nil
+        nil ->
+          expr_id
+
+        %{op: :as_type, args: [inner], type: dst_t} ->
+          if Map.has_key?(smap, inner) do
+            nil
+          else
+            src_node = Map.fetch!(all_nodes, inner)
+            if lossless_float_widening_cast?(src_node.type, dst_t), do: inner, else: nil
+          end
+
+        _ ->
+          nil
       end
 
     if x_id != nil do
@@ -8758,8 +8806,15 @@ defmodule DarkFlameMaster.Graph do
 
     bcast_node =
       case Map.get(smap, expr_id) do
-        %{op: :as_type, args: [inner]} -> Map.get(smap, inner)
-        node -> node
+        %{op: :as_type, args: [inner], type: dst_t} ->
+          src_node = Map.get(smap, inner) || Map.fetch!(all_nodes, inner)
+
+          if lossless_float_widening_cast?(src_node.type, dst_t),
+            do: Map.get(smap, inner),
+            else: nil
+
+        node ->
+          node
       end
 
     case bcast_node do
@@ -8773,7 +8828,7 @@ defmodule DarkFlameMaster.Graph do
                b_axes == Enum.to_list(0..(rank - 2)//1))
 
         if axes_ok? do
-          w_id = unwrap_combine_w_leaf(b_src, smap)
+          w_id = unwrap_combine_w_leaf(b_src, smap, all_nodes)
 
           if w_id != nil do
             w_node = Map.fetch!(all_nodes, w_id)
@@ -8796,13 +8851,20 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp unwrap_combine_w_leaf(id, smap) do
+  defp unwrap_combine_w_leaf(id, smap, all_nodes) do
     case Map.get(smap, id) do
       nil ->
         id
 
-      %{op: op, args: [inner]} when op in [:as_type, :reshape] ->
-        unwrap_combine_w_leaf(inner, smap)
+      %{op: :reshape, args: [inner]} ->
+        unwrap_combine_w_leaf(inner, smap, all_nodes)
+
+      %{op: :as_type, args: [inner], type: dst_t} ->
+        src_node = Map.get(smap, inner) || Map.fetch!(all_nodes, inner)
+
+        if lossless_float_widening_cast?(src_node.type, dst_t),
+          do: unwrap_combine_w_leaf(inner, smap, all_nodes),
+          else: nil
 
       _ ->
         nil
@@ -8869,9 +8931,19 @@ defmodule DarkFlameMaster.Graph do
 
     res_id =
       case Map.get(smap, res_expr) do
-        nil -> res_expr
-        %{op: :as_type, args: [inner]} -> if(Map.has_key?(smap, inner), do: nil, else: inner)
-        _ -> nil
+        nil ->
+          res_expr
+
+        %{op: :as_type, args: [inner], type: dst_t} ->
+          if Map.has_key?(smap, inner) do
+            nil
+          else
+            src_node = Map.fetch!(all_nodes, inner)
+            if lossless_float_widening_cast?(src_node.type, dst_t), do: inner, else: nil
+          end
+
+        _ ->
+          nil
       end
 
     if red_ok? and res_id != nil and res_id != red_out_id and
@@ -9678,7 +9750,7 @@ defmodule DarkFlameMaster.Graph do
          true <- Map.get(consumers, sm.input, 0) == 1,
          true <- Map.get(consumers, sm.out_node, 0) == 1,
          {:ok, qk_dot, qk_idx, fa_type, pre_scale, pre_mask, pre_mask_type, pre_mask_shape,
-          pre_mask_mode, pre_mask_fill, pre_drop_idxs, pre_drop_temps} <-
+          pre_mask_mode, pre_mask_fill, pre_mask_additive?, pre_drop_idxs, pre_drop_temps} <-
            resolve_sdpa_qk_producer(sm, indexed, nodes, output_ids, consumers),
          {:ok, d, k_layout, h_kv_dot} <-
            match_sdpa_qk_bmm(qk_dot, rank_kind, b, h_q, gqa5, s_q, s_kv, fa_type),
@@ -9693,12 +9765,23 @@ defmodule DarkFlameMaster.Graph do
            ),
          true <-
            sdpa_pv_bmm?(pv_dot, rank_kind, b, h_q, gqa5, s_q, s_kv, d, k_layout, fa_type),
+         raw_mask_mode = pre_mask_mode || Map.get(sm, :mask_mode),
+         eff_mask_mode =
+           if(rank_kind == :d3 and raw_mask_mode == :batch_col,
+             do: :head_col,
+             else: raw_mask_mode
+           ),
          mask_info = %{
            mask: pre_mask || sm.mask,
            mask_type: pre_mask_type || Map.get(sm, :mask_type),
            mask_shape: pre_mask_shape || sm.mask_shape,
-           mask_mode: pre_mask_mode || Map.get(sm, :mask_mode),
-           mask_fill: pre_mask_fill || sm.mask_fill
+           mask_mode: eff_mask_mode,
+           mask_fill: pre_mask_fill || sm.mask_fill,
+           mask_additive?:
+             if(pre_mask != nil,
+               do: pre_mask_additive?,
+               else: Map.get(sm, :mask_additive?, false)
+             )
          },
          {:ok, mask_kind, mask_node, mask_type, mask_shape, mask_mode_out, mask_batched?,
           mask_drop_idxs, mask_drop_temps} <-
@@ -9956,13 +10039,14 @@ defmodule DarkFlameMaster.Graph do
 
     case find_stage_producing(indexed, sm.input) do
       {{:dot, qk_dot}, qk_idx} when qk_dot.type == sm_in_t and qk_dot.type == sm.type ->
-        {:ok, qk_dot, qk_idx, sm.type, nil, nil, nil, nil, nil, nil, [], []}
+        {:ok, qk_dot, qk_idx, sm.type, nil, nil, nil, nil, nil, nil, false, [], []}
 
       # Mixed-precision f16/bf16 QK -> [scale] -> as_type(:f32) -> [scale] -> [select/add mask] -> softmax(:f32 [-> f16/bf16])
       {{:fused_elem, pre_st}, pre_idx} when sm_in_t == {:f, 32} ->
         with true <- not MapSet.member?(output_ids, pre_st.out_node),
              true <- Map.get(consumers, pre_st.out_node, 0) == 1,
-             {:ok, src_id, src_t, pre_scale, mask_id, mask_type, mask_shape, mask_mode, mask_fill} <-
+             {:ok, src_id, src_t, pre_scale, mask_id, mask_type, mask_shape, mask_mode, mask_fill,
+              mask_additive?} <-
                match_mixed_pre_softmax_stage(
                  pre_st,
                  sm.out_shape,
@@ -9976,7 +10060,7 @@ defmodule DarkFlameMaster.Graph do
              {{:dot, qk_dot}, qk_idx} <- find_stage_producing(indexed, src_id),
              true <- qk_dot.type == src_t do
           {:ok, qk_dot, qk_idx, src_t, pre_scale, mask_id, mask_type, mask_shape, mask_mode,
-           mask_fill, [pre_idx], [pre_st.out_node]}
+           mask_fill, mask_additive?, [pre_idx], [pre_st.out_node]}
         else
           _ -> :error
         end
@@ -10003,7 +10087,7 @@ defmodule DarkFlameMaster.Graph do
              {:ok, x_id, src_t, scale} <-
                extract_mixed_scale_and_cast(true_id, smap, all_nodes, out_shape) do
           norm_fill = if fill_val == :neg_infinity, do: :neg_infinity, else: fill_val * 1.0
-          {:ok, x_id, src_t, scale, mask_id, {:u, 8}, mask_shape, mask_mode, norm_fill}
+          {:ok, x_id, src_t, scale, mask_id, {:u, 8}, mask_shape, mask_mode, norm_fill, false}
         else
           _ -> :error
         end
@@ -10012,9 +10096,10 @@ defmodule DarkFlameMaster.Graph do
         try_mixed_add_bias = fn scores_id, bias_id ->
           with {:ok, x_id, src_t, scale} <-
                  extract_mixed_scale_and_cast(scores_id, smap, all_nodes, out_shape),
-               {:ok, mask_id, mask_type, mask_shape, mask_mode, fill_val} <-
+               {:ok, mask_id, mask_type, mask_shape, mask_mode, fill_val, mask_additive?} <-
                  extract_additive_bias_input(bias_id, out_shape, smap, indexed, all_nodes) do
-            {:ok, x_id, src_t, scale, mask_id, mask_type, mask_shape, mask_mode, fill_val}
+            {:ok, x_id, src_t, scale, mask_id, mask_type, mask_shape, mask_mode, fill_val,
+             mask_additive?}
           else
             _ -> nil
           end
@@ -10024,7 +10109,7 @@ defmodule DarkFlameMaster.Graph do
 
       _ ->
         case extract_mixed_scale_and_cast(out_id, smap, all_nodes, out_shape) do
-          {:ok, x_id, src_t, scale} -> {:ok, x_id, src_t, scale, nil, nil, nil, nil, nil}
+          {:ok, x_id, src_t, scale} -> {:ok, x_id, src_t, scale, nil, nil, nil, nil, nil, false}
           _ -> :error
         end
     end
@@ -10447,7 +10532,15 @@ defmodule DarkFlameMaster.Graph do
 
   defp match_general_gqa_repeat(_, _, _, _, _, _, _, _), do: :error
 
-  defp resolve_repeat_kv_source(indexed, nodes, mid_id, raw_shape, output_ids, consumers) do
+  defp resolve_repeat_kv_source(
+         indexed,
+         nodes,
+         mid_id,
+         raw_shape,
+         output_ids,
+         consumers,
+         can_drop? \\ true
+       ) do
     mid_node = Map.fetch!(nodes, mid_id)
 
     cond do
@@ -10458,10 +10551,11 @@ defmodule DarkFlameMaster.Graph do
         case find_stage_producing(indexed, mid_id) do
           {{:view_alias, %{src: src_id} = va}, va_idx} ->
             if zero_offset_view_alias?(va) do
-              drop_this =
-                if not MapSet.member?(output_ids, mid_id) and Map.get(consumers, mid_id, 0) == 1,
-                  do: [va_idx],
-                  else: []
+              drop_this? =
+                can_drop? and not MapSet.member?(output_ids, mid_id) and
+                  Map.get(consumers, mid_id, 0) == 1
+
+              drop_this = if drop_this?, do: [va_idx], else: []
 
               case resolve_repeat_kv_source(
                      indexed,
@@ -10469,7 +10563,8 @@ defmodule DarkFlameMaster.Graph do
                      src_id,
                      raw_shape,
                      output_ids,
-                     consumers
+                     consumers,
+                     drop_this?
                    ) do
                 {:ok, raw_id, rest_drops} -> {:ok, raw_id, drop_this ++ rest_drops}
                 :error -> :error
@@ -10603,13 +10698,29 @@ defmodule DarkFlameMaster.Graph do
       # Binary additive bias (e.g. Llama/Qwen3/Gemma key_mask & causal_mask, BERT key_mask,
       # sliding window): exact on GPU MaterializedMask, GPU FlashDecode, and CPU FlashAttention
       fill == :bias_binary and
-          mask_mode in [:full, :col, :seq_col, :batch_col, :batch_seq_col, :head_seq_col] ->
+          mask_mode in [
+            :full,
+            :col,
+            :head_col,
+            :seq_col,
+            :batch_col,
+            :batch_seq_col,
+            :head_seq_col
+          ] ->
         {:ok, :bias_mask, mask_id, mask_type, mask_shape, mask_mode, false, [], []}
 
       # General non-binary float bias (e.g. T5 relative bias): exact on CPU & GPU FlashDecode
       fill == :bias_general and
         (target == :cpu or sdpa_decode_eligible?(s_q, s_kv, d)) and
-          mask_mode in [:full, :col, :seq_col, :batch_col, :batch_seq_col, :head_seq_col] ->
+          mask_mode in [
+            :full,
+            :col,
+            :head_col,
+            :seq_col,
+            :batch_col,
+            :batch_seq_col,
+            :head_seq_col
+          ] ->
         {:ok, :bias_mask, mask_id, mask_type, mask_shape, mask_mode, false, [], []}
 
       true ->
@@ -10618,7 +10729,8 @@ defmodule DarkFlameMaster.Graph do
   end
 
   defp classify_attention_mask(
-         %{mask: mask_id, mask_shape: mask_shape, mask_mode: mask_mode, mask_fill: fill},
+         %{mask: mask_id, mask_shape: mask_shape, mask_mode: mask_mode, mask_fill: fill} =
+           mask_info,
          s_q,
          s_kv,
          d,
@@ -10629,7 +10741,12 @@ defmodule DarkFlameMaster.Graph do
          consumers
        )
        when fill == :neg_infinity or (is_number(fill) and fill <= -1.0e4) do
+    additive? = Map.get(mask_info, :mask_additive?, false)
+
     cond do
+      additive? and not extreme_neg_mask_fill?(fill) ->
+        :error
+
       # Case 1: Compile-time embedded mask tensor; verify every byte is exact bottom-right causal
       Map.has_key?(embedded, mask_id) ->
         inp = Map.fetch!(embedded, mask_id)
@@ -10665,24 +10782,33 @@ defmodule DarkFlameMaster.Graph do
 
   defp classify_attention_mask(_, _, _, _, _, _, _, _, _), do: :error
 
-  defp match_bias_causal_mask(bias_id, s_q, s_kv, indexed, embedded, output_ids, consumers) do
-    {raw_id, alias_idxs, alias_temps} =
-      case find_stage_producing(indexed, bias_id) do
-        {{:view_alias, va}, va_idx} ->
-          cond do
-            not zero_offset_view_alias?(va) ->
-              {bias_id, [], []}
+  defp unwrap_view_alias_for_mask(indexed, id, output_ids, consumers, can_drop? \\ true) do
+    case find_stage_producing(indexed, id) do
+      {{:view_alias, va}, va_idx} ->
+        if zero_offset_view_alias?(va) do
+          drop_this? =
+            can_drop? and not MapSet.member?(output_ids, id) and Map.get(consumers, id, 0) == 1
 
-            not MapSet.member?(output_ids, bias_id) and Map.get(consumers, bias_id, 0) == 1 ->
-              {va.src, [va_idx], []}
+          {root_id, rest_idxs, rest_can_drop?} =
+            unwrap_view_alias_for_mask(indexed, va.src, output_ids, consumers, drop_this?)
 
-            true ->
-              {va.src, [], []}
+          if drop_this? do
+            {root_id, [va_idx | rest_idxs], rest_can_drop?}
+          else
+            {root_id, rest_idxs, false}
           end
+        else
+          {id, [], can_drop?}
+        end
 
-        _ ->
-          {bias_id, [], []}
-      end
+      _ ->
+        {id, [], can_drop?}
+    end
+  end
+
+  defp match_bias_causal_mask(bias_id, s_q, s_kv, indexed, embedded, output_ids, consumers) do
+    {raw_id, alias_idxs, can_drop_raw?} =
+      unwrap_view_alias_for_mask(indexed, bias_id, output_ids, consumers)
 
     case find_stage_producing(indexed, raw_id) do
       {{:fused_elem, %{nodes: st_nodes, out_node: out_id, shape: shape}}, mst_idx} ->
@@ -10691,7 +10817,7 @@ defmodule DarkFlameMaster.Graph do
         with %{op: :select, args: [mask_expr, zero_id, fill_id]} <- Map.get(smap, out_id),
              {:ok, z} when is_number(z) and z == 0.0 <- eval_const_node(zero_id, smap),
              {:ok, fv} <- eval_const_node(fill_id, smap),
-             true <- fv == :neg_infinity or (is_number(fv) and fv <= -1.0e4) do
+             true <- extreme_neg_mask_fill?(fv) do
           is_causal? =
             cond do
               Map.has_key?(smap, mask_expr) ->
@@ -10712,10 +10838,11 @@ defmodule DarkFlameMaster.Graph do
 
           if is_causal? do
             {drop_idxs, drop_temps} =
-              if not MapSet.member?(output_ids, raw_id) and Map.get(consumers, raw_id, 0) == 1 do
-                {alias_idxs ++ [mst_idx], alias_temps ++ [raw_id]}
+              if can_drop_raw? and not MapSet.member?(output_ids, raw_id) and
+                   Map.get(consumers, raw_id, 0) == 1 do
+                {alias_idxs ++ [mst_idx], [raw_id]}
               else
-                {alias_idxs, alias_temps}
+                {alias_idxs, []}
               end
 
             {:ok, :causal, drop_idxs, drop_temps}
@@ -10733,32 +10860,18 @@ defmodule DarkFlameMaster.Graph do
 
   defp match_iota_causal_mask(mask_id, s_q, s_kv, indexed, output_ids, consumers) do
     # Follow optional view_alias ({Sq, Skv} -> {1, Sq, Skv} / {1, 1, Sq, Skv})
-    {raw_id, alias_idxs, alias_temps} =
-      case find_stage_producing(indexed, mask_id) do
-        {{:view_alias, va}, va_idx} ->
-          cond do
-            not zero_offset_view_alias?(va) ->
-              {mask_id, [], []}
-
-            not MapSet.member?(output_ids, mask_id) and Map.get(consumers, mask_id, 0) == 1 ->
-              {va.src, [va_idx], []}
-
-            true ->
-              {va.src, [], []}
-          end
-
-        _ ->
-          {mask_id, [], []}
-      end
+    {raw_id, alias_idxs, can_drop_raw?} =
+      unwrap_view_alias_for_mask(indexed, mask_id, output_ids, consumers)
 
     case find_stage_producing(indexed, raw_id) do
       {{:fused_elem, mst}, mst_idx} ->
         if iota_causal_stage?(mst, s_q, s_kv, indexed) do
           {drop_idxs, drop_temps} =
-            if not MapSet.member?(output_ids, raw_id) and Map.get(consumers, raw_id, 0) == 1 do
-              {alias_idxs ++ [mst_idx], alias_temps ++ [raw_id]}
+            if can_drop_raw? and not MapSet.member?(output_ids, raw_id) and
+                 Map.get(consumers, raw_id, 0) == 1 do
+              {alias_idxs ++ [mst_idx], [raw_id]}
             else
-              {alias_idxs, alias_temps}
+              {alias_idxs, []}
             end
 
           {:ok, :causal, drop_idxs, drop_temps}
@@ -10776,14 +10889,17 @@ defmodule DarkFlameMaster.Graph do
     iota_causal_expr?(out_id, shape, smap, s_q, s_kv, indexed)
   end
 
+  defp valid_causal_2d_shape?(shape, s_q, s_kv) do
+    shape in [
+      {s_q, s_kv},
+      {1, s_q, s_kv},
+      {1, 1, s_q, s_kv},
+      {1, 1, 1, s_q, s_kv}
+    ]
+  end
+
   defp iota_causal_expr?(expr_id, shape, smap, s_q, s_kv, indexed) do
-    valid_shape? =
-      shape in [
-        {s_q, s_kv},
-        {1, s_q, s_kv},
-        {1, 1, s_q, s_kv},
-        {1, 1, 1, s_q, s_kv}
-      ]
+    valid_shape? = valid_causal_2d_shape?(shape, s_q, s_kv)
 
     expected_off =
       cond do
@@ -10793,33 +10909,46 @@ defmodule DarkFlameMaster.Graph do
       end
 
     if valid_shape? and tuple_size(shape) >= 2 and is_integer(expected_off) do
-      match_causal_cmp_expr?(expr_id, shape, smap, expected_off, indexed)
+      match_causal_cmp_expr?(expr_id, shape, s_q, s_kv, smap, expected_off, indexed)
     else
       false
     end
   end
 
-  defp match_causal_cmp_expr?(expr_id, shape, smap, expected_off, indexed) do
+  defp match_causal_cmp_expr?(expr_id, shape, s_q, s_kv, smap, expected_off, indexed) do
     case Map.get(smap, expr_id) do
       %{op: :logical_and, args: [a, b]} ->
         (match?({:ok, v} when is_number(v) and v != 0.0, eval_const_node(a, smap)) and
-           match_causal_cmp_expr?(b, shape, smap, expected_off, indexed)) or
+           match_causal_cmp_expr?(b, shape, s_q, s_kv, smap, expected_off, indexed)) or
           (match?({:ok, v} when is_number(v) and v != 0.0, eval_const_node(b, smap)) and
-             match_causal_cmp_expr?(a, shape, smap, expected_off, indexed))
+             match_causal_cmp_expr?(a, shape, s_q, s_kv, smap, expected_off, indexed))
 
       %{op: :reshape, args: [inner]} ->
         case Map.get(smap, inner) do
           %{shape: inner_shape} ->
-            match_causal_cmp_expr?(inner, inner_shape, smap, expected_off, indexed)
+            if valid_causal_2d_shape?(inner_shape, s_q, s_kv) do
+              match_causal_cmp_expr?(inner, inner_shape, s_q, s_kv, smap, expected_off, indexed)
+            else
+              false
+            end
 
           _ ->
             false
         end
 
-      %{op: :broadcast, args: [inner]} ->
+      %{op: :broadcast, args: [inner], axes: axes} when is_list(axes) ->
         case Map.get(smap, inner) do
           %{shape: inner_shape} ->
-            match_causal_cmp_expr?(inner, inner_shape, smap, expected_off, indexed)
+            in_rank = tuple_size(inner_shape)
+            out_rank = tuple_size(shape)
+
+            if valid_causal_2d_shape?(inner_shape, s_q, s_kv) and length(axes) == in_rank and
+                 Enum.at(axes, in_rank - 2) == out_rank - 2 and
+                 Enum.at(axes, in_rank - 1) == out_rank - 1 do
+              match_causal_cmp_expr?(inner, inner_shape, s_q, s_kv, smap, expected_off, indexed)
+            else
+              false
+            end
 
           _ ->
             false
@@ -10827,63 +10956,98 @@ defmodule DarkFlameMaster.Graph do
 
       %{op: :less_equal, args: [l, r]} ->
         rank = tuple_size(shape)
-        match_shifted_iota_le?(l, r, rank - 1, rank - 2, expected_off, smap, indexed)
+        match_shifted_iota_le?(l, r, rank - 1, s_kv, rank - 2, s_q, expected_off, smap, indexed)
 
       %{op: :greater_equal, args: [l, r]} ->
         rank = tuple_size(shape)
-        match_shifted_iota_le?(r, l, rank - 1, rank - 2, expected_off, smap, indexed)
+        match_shifted_iota_le?(r, l, rank - 1, s_kv, rank - 2, s_q, expected_off, smap, indexed)
 
       _ ->
         false
     end
   end
 
-  defp match_shifted_iota_le?(col_id, row_id, c_ax, r_ax, 0, smap, indexed) do
-    match_iota_axis?(col_id, c_ax, smap, indexed) and
-      (match_iota_axis?(row_id, r_ax, smap, indexed) or
-         match_iota_plus_const?(row_id, r_ax, 0, smap, indexed))
+  defp match_shifted_iota_le?(col_id, row_id, c_ax, c_ext, r_ax, r_ext, 0, smap, indexed) do
+    match_iota_axis?(col_id, c_ax, c_ext, smap, indexed) and
+      (match_iota_axis?(row_id, r_ax, r_ext, smap, indexed) or
+         match_iota_plus_const?(row_id, r_ax, r_ext, 0, smap, indexed))
   end
 
-  defp match_shifted_iota_le?(col_id, row_id, c_ax, r_ax, off, smap, indexed) when off > 0 do
+  defp match_shifted_iota_le?(col_id, row_id, c_ax, c_ext, r_ax, r_ext, off, smap, indexed)
+       when off > 0 do
     # Either col <= row + off, or col - off <= row
-    (match_iota_axis?(col_id, c_ax, smap, indexed) and
-       match_iota_plus_const?(row_id, r_ax, off, smap, indexed)) or
-      (match_iota_axis?(row_id, r_ax, smap, indexed) and
-         match_iota_minus_const?(col_id, c_ax, off, smap, indexed))
+    (match_iota_axis?(col_id, c_ax, c_ext, smap, indexed) and
+       match_iota_plus_const?(row_id, r_ax, r_ext, off, smap, indexed)) or
+      (match_iota_axis?(row_id, r_ax, r_ext, smap, indexed) and
+         match_iota_minus_const?(col_id, c_ax, c_ext, off, smap, indexed))
   end
 
-  defp match_iota_axis?(id, target_ax, smap, indexed) do
+  defp all_other_axes_unit?(shape, target_ax) do
+    rank = tuple_size(shape)
+
+    Enum.all?(0..(rank - 1)//1, fn ax ->
+      ax == target_ax or SymDim.static_eq?(elem(shape, ax), 1)
+    end)
+  end
+
+  defp match_iota_axis?(id, target_ax, expected_extent, smap, indexed) do
     case Map.get(smap, id) do
-      %{op: :iota, axis: ^target_ax} ->
-        true
+      %{op: :iota, axis: ^target_ax, shape: ishape} ->
+        target_ax >= 0 and target_ax < tuple_size(ishape) and
+          elem(ishape, target_ax) == expected_extent
 
       %{op: :iota, axis: nil, shape: ishape} ->
         rank = tuple_size(ishape)
 
         target_ax >= 0 and target_ax < rank and
-          Enum.all?(0..(rank - 1)//1, fn ax ->
-            ax == target_ax or SymDim.static_eq?(elem(ishape, ax), 1)
-          end)
+          elem(ishape, target_ax) == expected_extent and
+          all_other_axes_unit?(ishape, target_ax)
 
       %{op: :broadcast, args: [inner], axes: axes} when is_list(axes) ->
         case Enum.find_index(axes, &(&1 == target_ax)) do
           nil -> false
-          inner_ax -> match_iota_axis?(inner, inner_ax, smap, indexed)
+          inner_ax -> match_iota_axis?(inner, inner_ax, expected_extent, smap, indexed)
         end
 
       %{op: :reshape, args: [inner], shape: rshape} ->
         case Map.get(smap, inner) do
           %{shape: ishape} ->
-            # Check trailing-aligned non-unit reshape (e.g. {Sq, 1} -> {1, 1, Sq, 1})
             rd = tuple_size(rshape)
             id_r = tuple_size(ishape)
             off = rd - id_r
 
-            if off >= 0 and target_ax >= off and
-                 elem(rshape, target_ax) == elem(ishape, target_ax - off) do
-              match_iota_axis?(inner, target_ax - off, smap, indexed)
-            else
-              false
+            cond do
+              # Case A: prepending leading unit dims only (e.g. {Sq, 1} -> {1, 1, Sq, 1})
+              off >= 0 and target_ax >= off and
+                elem(rshape, target_ax) == expected_extent and
+                elem(ishape, target_ax - off) == expected_extent and
+                Enum.all?(0..(off - 1)//1, &SymDim.static_eq?(elem(rshape, &1), 1)) and
+                  Enum.all?(0..(id_r - 1)//1, &(elem(ishape, &1) == elem(rshape, &1 + off))) ->
+                match_iota_axis?(inner, target_ax - off, expected_extent, smap, indexed)
+
+              # Case B: pure 1D-with-unit-dims reshape (e.g. {Sq} -> {Sq, 1})
+              target_ax >= 0 and target_ax < rd and
+                elem(rshape, target_ax) == expected_extent and
+                  all_other_axes_unit?(rshape, target_ax) ->
+                case Enum.filter(0..(id_r - 1)//1, &(elem(ishape, &1) == expected_extent)) do
+                  [inner_ax] ->
+                    if all_other_axes_unit?(ishape, inner_ax) do
+                      match_iota_axis?(inner, inner_ax, expected_extent, smap, indexed)
+                    else
+                      false
+                    end
+
+                  _ ->
+                    if SymDim.static_eq?(expected_extent, 1) and id_r >= 1 and
+                         all_other_axes_unit?(ishape, 0) do
+                      match_iota_axis?(inner, 0, expected_extent, smap, indexed)
+                    else
+                      false
+                    end
+                end
+
+              true ->
+                false
             end
 
           _ ->
@@ -10896,7 +11060,7 @@ defmodule DarkFlameMaster.Graph do
         case find_stage_producing(indexed, raw_id) do
           {{:fused_elem, %{nodes: up_nodes, out_node: ^raw_id}}, _} ->
             up_smap = Map.new(up_nodes, &{&1.id, &1})
-            match_iota_axis?(raw_id, target_ax, up_smap, indexed)
+            match_iota_axis?(raw_id, target_ax, expected_extent, up_smap, indexed)
 
           _ ->
             false
@@ -10907,18 +11071,18 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp match_iota_plus_const?(id, ax, off, smap, indexed) do
+  defp match_iota_plus_const?(id, ax, ext, off, smap, indexed) do
     case Map.get(smap, id) do
       %{op: :broadcast, args: [inner], axes: axes} when is_list(axes) ->
         case Enum.find_index(axes, &(&1 == ax)) do
           nil -> false
-          inner_ax -> match_iota_plus_const?(inner, inner_ax, off, smap, indexed)
+          inner_ax -> match_iota_plus_const?(inner, inner_ax, ext, off, smap, indexed)
         end
 
       %{op: :add, args: [a, b]} ->
-        (match_iota_axis?(a, ax, smap, indexed) and
+        (match_iota_axis?(a, ax, ext, smap, indexed) and
            match?({:ok, v} when v == off * 1.0, eval_const_node(b, smap))) or
-          (match_iota_axis?(b, ax, smap, indexed) and
+          (match_iota_axis?(b, ax, ext, smap, indexed) and
              match?({:ok, v} when v == off * 1.0, eval_const_node(a, smap)))
 
       nil ->
@@ -10927,7 +11091,7 @@ defmodule DarkFlameMaster.Graph do
         case find_stage_producing(indexed, raw_id) do
           {{:fused_elem, %{nodes: up_nodes, out_node: ^raw_id}}, _} ->
             up_smap = Map.new(up_nodes, &{&1.id, &1})
-            match_iota_plus_const?(raw_id, ax, off, up_smap, indexed)
+            match_iota_plus_const?(raw_id, ax, ext, off, up_smap, indexed)
 
           _ ->
             false
@@ -10938,16 +11102,16 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp match_iota_minus_const?(id, ax, off, smap, indexed) do
+  defp match_iota_minus_const?(id, ax, ext, off, smap, indexed) do
     case Map.get(smap, id) do
       %{op: :broadcast, args: [inner], axes: axes} when is_list(axes) ->
         case Enum.find_index(axes, &(&1 == ax)) do
           nil -> false
-          inner_ax -> match_iota_minus_const?(inner, inner_ax, off, smap, indexed)
+          inner_ax -> match_iota_minus_const?(inner, inner_ax, ext, off, smap, indexed)
         end
 
       %{op: :subtract, args: [a, b]} ->
-        match_iota_axis?(a, ax, smap, indexed) and
+        match_iota_axis?(a, ax, ext, smap, indexed) and
           match?({:ok, v} when v == off * 1.0, eval_const_node(b, smap))
 
       nil ->
@@ -10956,7 +11120,7 @@ defmodule DarkFlameMaster.Graph do
         case find_stage_producing(indexed, raw_id) do
           {{:fused_elem, %{nodes: up_nodes, out_node: ^raw_id}}, _} ->
             up_smap = Map.new(up_nodes, &{&1.id, &1})
-            match_iota_minus_const?(raw_id, ax, off, up_smap, indexed)
+            match_iota_minus_const?(raw_id, ax, ext, off, up_smap, indexed)
 
           _ ->
             false

@@ -1711,6 +1711,35 @@ defmodule DarkFlameMaster.MoeGatherMatMulTest do
 
       assert sorted_src =~ "var s_off = stack_allocation[513, Int32"
       assert sorted_src =~ "_dfm_gpu_device_barrier()"
+
+      # Empty k=0 weighted_combine (with and without residual) writes zeros / residual cleanly
+      x_empty = Nx.broadcast(Nx.tensor(0.0, type: :bf16), {4, 0, 16})
+      w_empty = Nx.broadcast(Nx.tensor(0.0, type: :f32), {4, 0})
+      res_empty = rand_tensor(2991, {4, 16}, :bf16, 0.5)
+
+      g_empty =
+        DarkFlameMaster.to_graph(&MoeOps.combine_plain/2, [x_empty, w_empty], device: :gpu)
+
+      assert Enum.any?(g_empty.stages, &match?({:weighted_combine, %{k: 0}}, &1))
+
+      got_e0 =
+        DarkFlameMaster.jit(&MoeOps.combine_plain/2, device: :gpu).(
+          to_gpu(x_empty),
+          to_gpu(w_empty)
+        )
+
+      ref_e0 = Nx.Defn.jit_apply(&MoeOps.combine_plain/2, [x_empty, w_empty])
+      assert_close(got_e0, ref_e0, 1.0e-5, 1.0e-5)
+
+      got_e1 =
+        DarkFlameMaster.jit(&MoeOps.combine_residual/3, device: :gpu).(
+          to_gpu(x_empty),
+          to_gpu(w_empty),
+          to_gpu(res_empty)
+        )
+
+      ref_e1 = Nx.Defn.jit_apply(&MoeOps.combine_residual/3, [x_empty, w_empty, res_empty])
+      assert_close(got_e1, ref_e1, 1.0e-5, 1.0e-5)
     end
   end
 end

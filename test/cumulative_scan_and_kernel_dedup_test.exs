@@ -17,6 +17,15 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
     defn(cummax_last(x), do: Nx.cumulative_max(x, axis: -1))
     defn(cummax_rev(x), do: Nx.cumulative_max(x, axis: 1, reverse: true))
     defn(cumsum_add_const(x), do: Nx.add(Nx.cumulative_sum(x, axis: -1), 1.0))
+
+    defn swap_loop(a, b) do
+      {_, out_a, out_b} =
+        while {i = 0, x = a, y = b}, i < 3 do
+          {i + 1, y, x}
+        end
+
+      {out_a, out_b}
+    end
   end
 
   defmodule DedupOps do
@@ -428,6 +437,93 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
         assert src =~ "fence()"
         assert src =~ "_dfm_gpu_device_barrier()"
       end
+    end
+  end
+
+  describe "scan overflow stickiness, standalone tiny dot, zero-K dot_fused, and CPU while swaps" do
+    test "cumulative_sum and cumulative_product preserve f16 overflow/underflow stickiness on CPU" do
+      x_sum = Nx.tensor([60_000.0, 60_000.0, -60_000.0], type: :f16)
+      got_sum = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :cpu).(x_sum)
+      ref_sum = ref_eval(&ScanOps.cumsum_last/1, [x_sum])
+      assert Nx.to_flat_list(Nx.is_infinity(got_sum)) == Nx.to_flat_list(Nx.is_infinity(ref_sum))
+      assert Nx.to_flat_list(Nx.is_infinity(got_sum)) == [0, 1, 1]
+
+      x_prod = Nx.tensor([1.0e-4, 1.0e-4, 1.0e4], type: :f16)
+      got_prod = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :cpu).(x_prod)
+      ref_prod = ref_eval(&ScanOps.cumprod_last/1, [x_prod])
+
+      assert Nx.to_flat_list(Nx.as_type(got_prod, :f32)) ==
+               Nx.to_flat_list(Nx.as_type(ref_prod, :f32))
+    end
+
+    @tag :gpu
+    test "cumulative_sum and cumulative_product preserve f16 overflow/underflow stickiness on GPU" do
+      x_sum = Nx.tensor([60_000.0, 60_000.0, -60_000.0], type: :f16)
+      got_sum = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :gpu).(x_sum)
+      ref_sum = ref_eval(&ScanOps.cumsum_last/1, [x_sum])
+      assert Nx.to_flat_list(Nx.is_infinity(got_sum)) == Nx.to_flat_list(Nx.is_infinity(ref_sum))
+      assert Nx.to_flat_list(Nx.is_infinity(got_sum)) == [0, 1, 1]
+
+      x_prod = Nx.tensor([1.0e-4, 1.0e-4, 1.0e4], type: :f16)
+      got_prod = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :gpu).(x_prod)
+      ref_prod = ref_eval(&ScanOps.cumprod_last/1, [x_prod])
+
+      assert Nx.to_flat_list(Nx.as_type(got_prod, :f32)) ==
+               Nx.to_flat_list(Nx.as_type(ref_prod, :f32))
+    end
+
+    test "tiny CPU dot stays standalone pure-libc AOT, zero-K dot_fused applies epilogue, and while tuple swap avoids WAR aliasing" do
+      tiny_dot = fn a, b -> Nx.dot(a, b) end
+      a_tiny = Nx.tensor([1.0, 2.0, 3.0], type: :f32)
+      b_tiny = Nx.tensor([[4.0, 5.0], [6.0, 7.0], [8.0, 9.0]], type: :f32)
+
+      src_tiny = DarkFlameMaster.to_mojo(tiny_dot, [a_tiny, b_tiny], device: :cpu)
+      refute src_tiny =~ "DeviceContext"
+
+      dir =
+        Path.join(
+          System.tmp_dir!(),
+          "dfm_tiny_dot_aot_#{System.unique_integer([:positive, :monotonic])}"
+        )
+
+      File.mkdir_p!(dir)
+      on_exit(fn -> File.rm_rf(dir) end)
+
+      {:ok, build} =
+        DarkFlameMaster.Toolchain.compile_shared_lib(src_tiny,
+          device: :cpu,
+          cache_dir: dir,
+          standalone_cpu: true
+        )
+
+      assert build.standalone == true
+      assert DarkFlameMaster.Toolchain.standalone_shared_lib?(build.path)
+
+      assert_all_close(
+        DarkFlameMaster.jit(tiny_dot, device: :cpu).(a_tiny, b_tiny),
+        ref_eval(tiny_dot, [a_tiny, b_tiny]),
+        1.0e-5
+      )
+
+      # Zero-K fused dot + bias epilogue writes exact bias instead of uninitialized output
+      fused_zero_k = fn a, b, bias -> Nx.add(Nx.dot(a, b), bias) end
+      a0 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {3, 0})
+      b0 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {0, 2})
+      bias0 = Nx.tensor([1.5, -2.25], type: :f32)
+
+      assert_all_close(
+        DarkFlameMaster.jit(fused_zero_k, device: :cpu).(a0, b0, bias0),
+        ref_eval(fused_zero_k, [a0, b0, bias0]),
+        1.0e-6
+      )
+
+      # CPU while loop swapping state tuple {i + 1, b, a} preserves both values across iterations
+      ta = Nx.tensor([1.0, 2.0, 3.0], type: :f32)
+      tb = Nx.tensor([10.0, 20.0, 30.0], type: :f32)
+      {ga, gb} = DarkFlameMaster.jit(&ScanOps.swap_loop/2, device: :cpu).(ta, tb)
+      {ra, rb} = ref_eval(&ScanOps.swap_loop/2, [ta, tb])
+      assert_all_close(ga, ra, 1.0e-6)
+      assert_all_close(gb, rb, 1.0e-6)
     end
   end
 end
