@@ -202,10 +202,19 @@ defmodule Mix.Tasks.Dfm.Doctor do
   end
 
   defp default_nif_check do
-    {:ok, NIF.libc_abi()}
+    safe_nif_check(&NIF.libc_abi/0)
+  end
+
+  @doc false
+  def safe_nif_check(fun) when is_function(fun, 0) do
+    {:ok, fun.()}
   rescue
-    e in ErlangError -> {:error, e.original}
-    e -> {:error, Exception.message(e)}
+    e ->
+      case e do
+        %UndefinedFunctionError{} -> {:error, :nif_not_loaded}
+        %ErlangError{original: orig} -> {:error, orig}
+        _ -> {:error, Exception.message(e)}
+      end
   end
 
   defp fallback_arch_string do
@@ -300,8 +309,11 @@ defmodule Mix.Tasks.Dfm.Doctor do
   defp safe_mojo_version(mojo_version_fun, mojo_path) do
     mojo_version_fun.(mojo_path)
   rescue
-    e in ErlangError -> {:error, inspect(e.original)}
-    e -> {:error, Exception.message(e)}
+    e ->
+      case e do
+        %ErlangError{original: orig} -> {:error, inspect(orig)}
+        _ -> {:error, Exception.message(e)}
+      end
   end
 
   defp default_find_cc do

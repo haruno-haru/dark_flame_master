@@ -323,14 +323,13 @@ defmodule DarkFlameMaster.Dynamic do
          schema,
          norm_opts,
          allow_straddle_throw?,
-         _op,
+         op,
          m,
          n,
          prev_start,
          retries_left
        ) do
-    max_static = schema.static_dims |> Enum.max(fn -> 0 end)
-    bound = max(max_static, straddle_dim_bound(m, n))
+    bound = straddle_dim_bound(m, n)
     base_start = max(@probe_base_start, bound + 2)
 
     min_start =
@@ -341,6 +340,13 @@ defmodule DarkFlameMaster.Dynamic do
         trace_probe_dags(fun, template_args, schema, norm_opts, min_start)
 
       {unify_dags(dags, points, schema), rejected_probes}
+    rescue
+      e ->
+        if allow_straddle_throw? do
+          throw({:dfm_linalg_aspect_straddle, op, m, n})
+        else
+          reraise e, __STACKTRACE__
+        end
     catch
       :throw, {:dfm_linalg_aspect_straddle, next_op, next_m, next_n} ->
         retry_dynamic_monotone(
@@ -642,7 +648,7 @@ defmodule DarkFlameMaster.Dynamic do
         violated == [] ->
           run_plan_with_params(plan, param_tensors, dims_tuple, runtime_hooks)
 
-        Enum.all?(violated, &shape_specialization_guard?/1) ->
+        Enum.any?(violated, &shape_specialization_guard?/1) ->
           static_key = build_jit_shape_key(runtime_args, %{})
 
           static_plan =
@@ -1771,6 +1777,7 @@ defmodule DarkFlameMaster.Dynamic do
   ## Symbolic Shape Unification
 
   defp unify_dags([dag_base | rest_dags] = dags, points, schema) do
+    check_probe_linalg_aspect_straddle!(dags)
     verify_structural_equivalence!(dag_base, rest_dags)
 
     {sym_nodes, guards_rev} =
@@ -1867,6 +1874,97 @@ defmodule DarkFlameMaster.Dynamic do
           {sym_node, new_guards} = unify_node(probe_nodes, points, n_acc, schema)
           verify_node_shape!(sym_node, probe_nodes, points)
           {Map.put(n_acc, nid, sym_node), Enum.reverse(new_guards, g_acc)}
+      end
+    end)
+  end
+
+  defp check_probe_linalg_aspect_straddle!(dags) do
+    per_dag = Enum.map(dags, &collect_probe_linalg_aspects/1)
+
+    case per_dag do
+      [first | rest] when first != [] ->
+        min_len = Enum.min(Enum.map(per_dag, &length/1))
+
+        if min_len > 0 do
+          Enum.each(0..(min_len - 1)//1, fn idx ->
+            entries = Enum.map([first | rest], &Enum.at(&1, idx))
+            {op, _, _} = hd(entries)
+
+            if Enum.all?(entries, fn {e_op, _, _} -> e_op == op end) do
+              diffs = Enum.map(entries, fn {_, m, n} -> m - n end)
+
+              if Enum.any?(diffs, &(&1 > 0)) and Enum.any?(diffs, &(&1 < 0)) do
+                {m_bound, n_bound} = infer_straddle_const_bounds(entries)
+                throw({:dfm_linalg_aspect_straddle, op, m_bound, n_bound})
+              end
+            end
+          end)
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp infer_straddle_const_bounds(entries) do
+    ms = Enum.map(entries, &elem(&1, 1))
+    ns = Enum.map(entries, &elem(&1, 2))
+
+    m_bound =
+      case Enum.uniq(ms) do
+        [c] -> c
+        _ -> 0
+      end
+
+    n_bound =
+      case Enum.uniq(ns) do
+        [c] -> c
+        _ -> 0
+      end
+
+    {m_bound, n_bound}
+  end
+
+  defp collect_probe_linalg_aspects(dag) do
+    collect_order_linalg_aspects(dag.order, dag.nodes)
+  end
+
+  defp collect_order_linalg_aspects(order, nodes) do
+    Enum.flat_map(order, fn nid ->
+      node = Map.fetch!(nodes, nid)
+
+      case node.op do
+        op when op in [:qr, :svd] ->
+          if Map.get(node, :output_index, 0) == 0 and
+               (op == :svd or Map.get(node, :mode, :reduced) == :reduced) do
+            [in_id] = node.args
+            in_shape = Map.fetch!(nodes, in_id).shape
+            rank = tuple_size(in_shape)
+
+            if rank >= 2 do
+              [{op, elem(in_shape, rank - 2), elem(in_shape, rank - 1)}]
+            else
+              []
+            end
+          else
+            []
+          end
+
+        :cond when node.output_index == 0 ->
+          subs =
+            Enum.flat_map(node.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++
+              [node.else_sub]
+
+          Enum.flat_map(subs, &collect_order_linalg_aspects(&1.order, nodes))
+
+        :while when node.output_index == 0 ->
+          Enum.flat_map(
+            [node.cond_sub, node.body_sub],
+            &collect_order_linalg_aspects(&1.order, nodes)
+          )
+
+        _ ->
+          []
       end
     end)
   end
@@ -2910,14 +3008,14 @@ defmodule DarkFlameMaster.Dynamic do
         if polynomial?(m) and polynomial?(n) and SymDim.static_gte?(SymDim.sub(m, n), 0) do
           []
         else
-          [{:lte, n, m, "#{label} shape specialization requires rows >= cols"}]
+          [{:shape_spec, {:lte, n, m, "#{label} shape specialization requires rows >= cols"}}]
         end
 
       Enum.all?(points, &(SymDim.eval(m, &1) <= SymDim.eval(n, &1))) ->
         if polynomial?(m) and polynomial?(n) and SymDim.static_gte?(SymDim.sub(n, m), 0) do
           []
         else
-          [{:lte, m, n, "#{label} shape specialization requires rows <= cols"}]
+          [{:shape_spec, {:lte, m, n, "#{label} shape specialization requires rows <= cols"}}]
         end
 
       true ->
@@ -3714,6 +3812,10 @@ defmodule DarkFlameMaster.Dynamic do
   defp skeleton_template({:container_struct, _mod, _sk, _cs, t}), do: t
   defp skeleton_template({:other, t}), do: t
 
+  defp domain_guard_satisfied?({:shape_spec, inner}, dims_tuple) do
+    domain_guard_satisfied?(inner, dims_tuple)
+  end
+
   defp domain_guard_satisfied?({:gte, expr, bound, _msg}, dims_tuple) do
     SymDim.eval(expr, dims_tuple) >= bound
   end
@@ -3734,10 +3836,7 @@ defmodule DarkFlameMaster.Dynamic do
     SymDim.eval(expr, dims_tuple) != 0
   end
 
-  defp shape_specialization_guard?({:lte, _lhs, _rhs, msg}) when is_binary(msg) do
-    String.contains?(msg, "shape specialization")
-  end
-
+  defp shape_specialization_guard?({:shape_spec, _inner}), do: true
   defp shape_specialization_guard?(_), do: false
 
   @doc false
@@ -3747,6 +3846,10 @@ defmodule DarkFlameMaster.Dynamic do
         raise ArgumentError, format_domain_guard_error(guard, dims_tuple)
       end
     end)
+  end
+
+  defp format_domain_guard_error({:shape_spec, inner}, dims_tuple) do
+    format_domain_guard_error(inner, dims_tuple)
   end
 
   defp format_domain_guard_error({:gte, expr, bound, msg}, dims_tuple) do

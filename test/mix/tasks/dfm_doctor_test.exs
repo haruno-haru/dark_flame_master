@@ -791,5 +791,162 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
       assert out_partial =~ "max_streams: unavailable (stream query failed)"
       assert out_partial =~ "0 fail"
     end
+
+    test "NIF :undef rescue and malformed target_meta do not raise KeyError, BadBooleanError, or Protocol.UndefinedError" do
+      # Exercise the exact rescue clauses backing default_nif_check/0 and check_standalone_shared_lib/1
+      assert {:error, :nif_not_loaded} ==
+               Doctor.safe_nif_check(fn ->
+                 apply(:dfm_unloaded_nif_mod_for_test, :libc_abi, [])
+               end)
+
+      assert {:error, :nif_not_loaded} ==
+               Doctor.safe_nif_check(fn -> :erlang.nif_error(:nif_not_loaded) end)
+
+      assert {:error, "probe boom"} ==
+               Doctor.safe_nif_check(fn -> raise "probe boom" end)
+
+      assert :nif_not_loaded ==
+               DarkFlameMaster.Toolchain.check_standalone_with(fn ->
+                 apply(:dfm_unloaded_nif_mod_for_test, :standalone_shared_lib, ["a.so"])
+               end)
+
+      assert :nif_not_loaded ==
+               DarkFlameMaster.Toolchain.check_standalone_with(fn ->
+                 :erlang.nif_error(:nif_not_loaded)
+               end)
+
+      # End-to-end Doctor.run with :undef raised from both NIF check and Mojo version check
+      out_undef =
+        capture_io(fn ->
+          assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+            Doctor.run(["--no-gpu", "--strict"],
+              nif_check: fn ->
+                Doctor.safe_nif_check(fn ->
+                  apply(:dfm_unloaded_nif_mod_for_test, :libc_abi, [])
+                end)
+              end,
+              find_mojo: fn -> {:ok, "/fake/mojo"} end,
+              mojo_version: fn _ -> apply(:dfm_unloaded_mojo_mod_for_test, :vsn, []) end
+            )
+          end
+        end)
+
+      assert out_undef =~ "[fail] NIF not loaded (:nif_not_loaded)"
+      assert out_undef =~ "[fail] Mojo: found at /fake/mojo but version check failed"
+
+      # Malformed target_meta: non-boolean apple_metal4_mma and non-string tuple entry keys
+      base = fresh_tmp_dir("dfm_doc_malformed_target_meta")
+
+      bad_bool_gpu = Path.join(base, "bad_bool_gpu")
+      File.mkdir_p!(bad_bool_gpu)
+
+      write_standalone_manifest!(bad_bool_gpu, %{
+        target_meta: %{
+          "sample_key" => %{
+            device: :gpu,
+            standalone: false,
+            effective_target: "--target-triple aarch64-apple-darwin",
+            target_flags: [],
+            native_host_cpu: false,
+            apple_metal4_mma: "yes",
+            required_cpu_features: []
+          }
+        }
+      })
+
+      assert {:error, msg_bool} =
+               DarkFlameMaster.Toolchain.validate_precompiled_entries_target(
+                 %{
+                   entries: %{"sample_key" => "libdfm_sample.so"},
+                   target_meta: %{
+                     "sample_key" => %{
+                       device: :gpu,
+                       effective_target: "--target-triple aarch64-apple-darwin",
+                       target_flags: [],
+                       native_host_cpu: false,
+                       apple_metal4_mma: "yes",
+                       required_cpu_features: []
+                     }
+                   }
+                 },
+                 bad_bool_gpu
+               )
+
+      assert msg_bool =~ "invalid apple_metal4_mma metadata"
+
+      assert {:error, msg_tuple_missing} =
+               DarkFlameMaster.Toolchain.validate_precompiled_entries_target(
+                 %{
+                   entries: %{{:cpu, "sample"} => "libdfm_sample.so"},
+                   target_meta: %{}
+                 },
+                 base
+               )
+
+      assert msg_tuple_missing =~ ~s|{:cpu, "sample"}|
+
+      assert {:error, msg_tuple_bool} =
+               DarkFlameMaster.Toolchain.validate_precompiled_entries_target(
+                 %{
+                   entries: %{{:cpu, "sample"} => "libdfm_sample.so"},
+                   target_meta: %{
+                     {:cpu, "sample"} => %{
+                       device: :cpu,
+                       effective_target: "--target-triple aarch64-unknown-linux-gnu",
+                       target_flags: [],
+                       native_host_cpu: false,
+                       apple_metal4_mma: "yes",
+                       required_cpu_features: []
+                     }
+                   }
+                 },
+                 base
+               )
+
+      assert msg_tuple_bool =~ "invalid apple_metal4_mma metadata"
+      assert msg_tuple_bool =~ ~s|{:cpu, "sample"}|
+
+      assert {:error, "invalid runtime_required metadata"} ==
+               DarkFlameMaster.Toolchain.validate_precompiled_entries(
+                 %{entries: %{}, target_meta: %{}, runtime_required: "no"},
+                 base
+               )
+
+      # Verify Doctor.run reports malformed target_meta cleanly via --strict without crashing
+      bad_tuple_dir = Path.join(base, "bad_tuple_key")
+      File.mkdir_p!(bad_tuple_dir)
+      ext = if match?({:unix, :darwin}, :os.type()), do: ".dylib", else: ".so"
+      sample_lib = "libdfm_sample#{ext}"
+
+      write_standalone_manifest!(bad_tuple_dir, %{
+        entries: %{{:cpu, "sample"} => sample_lib},
+        target_meta: %{
+          {:cpu, "sample"} => %{
+            device: :cpu,
+            standalone: true,
+            effective_target: "--target-triple aarch64-unknown-linux-gnu",
+            target_flags: [],
+            native_host_cpu: false,
+            apple_metal4_mma: "yes",
+            required_cpu_features: []
+          }
+        }
+      })
+
+      with_os_env(%{"DFM_PRECOMPILED_DIR" => bad_tuple_dir}, fn ->
+        with_app_env([mojo_path: :disabled, precompiled_dir: :delete], fn ->
+          out_meta =
+            capture_io(fn ->
+              assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                Doctor.run(["--no-gpu", "--strict"])
+              end
+            end)
+
+          assert out_meta =~ "[fail] Precompiled AOT: #{bad_tuple_dir}"
+          assert out_meta =~ "invalid apple_metal4_mma metadata"
+          assert out_meta =~ ~s|{:cpu, "sample"}|
+        end)
+      end)
+    end
   end
 end

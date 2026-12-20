@@ -1037,6 +1037,80 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
           atol: 1.0e-5
         )
       end
+
+      # 4. Explicit eps skipped earlier column: later reflectors must transform c < k where tau[c] == 0
+      qr_eps_01 = fn a -> Nx.LinAlg.qr(a, eps: 0.01) end
+      qr_eps_01_complete = fn a -> Nx.LinAlg.qr(a, eps: 0.01, mode: :complete) end
+
+      skip_3x3 =
+        Nx.tensor([[1.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.06, 1.0, 0.0]], type: :f32)
+
+      skip_3x2 = Nx.tensor([[1.0, 0.0], [0.02, 0.0], [0.06, 1.0]], type: :f32)
+      {rq_s3, rr_s3} = Nx.Defn.jit_apply(qr_eps_01, [skip_3x3], compiler: Nx.Defn.Evaluator)
+      {rq_s2, rr_s2} = Nx.Defn.jit_apply(qr_eps_01, [skip_3x2], compiler: Nx.Defn.Evaluator)
+
+      {rq_s2c, rr_s2c} =
+        Nx.Defn.jit_apply(qr_eps_01_complete, [skip_3x2], compiler: Nx.Defn.Evaluator)
+
+      # 5. Near-max scaled column must NOT underflow unaffected rows where u_r == 0
+      pow2_126 = :math.pow(2.0, 126)
+      pow2_m26 = :math.pow(2.0, -26)
+
+      no_uf_f32 =
+        Nx.tensor(
+          [[0.0, 1.0, pow2_126], [1.0, 0.0, 0.0], [0.0, 0.0, pow2_m26]],
+          type: :f32
+        )
+
+      for target <- default_targets() do
+        {qs3, rs3} =
+          Nx.Defn.jit_apply(qr_eps_01, [skip_3x3], compiler: DarkFlameMaster, device: target)
+
+        assert_all_close(Nx.dot(qs3, rs3), skip_3x3, atol: 1.0e-5)
+        assert_all_close(qs3, rq_s3, atol: 1.0e-5)
+        assert_all_close(rs3, rr_s3, atol: 1.0e-5)
+
+        {qs2, rs2} =
+          Nx.Defn.jit_apply(qr_eps_01, [skip_3x2], compiler: DarkFlameMaster, device: target)
+
+        assert_all_close(qs2, rq_s2, atol: 1.0e-5)
+        assert_all_close(rs2, rr_s2, atol: 1.0e-5)
+
+        {qs2c, rs2c} =
+          Nx.Defn.jit_apply(qr_eps_01_complete, [skip_3x2],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert_all_close(Nx.dot(qs2c, rs2c), skip_3x2, atol: 1.0e-5)
+        assert_all_close(qs2c, rq_s2c, atol: 1.0e-5)
+        assert_all_close(rs2c, rr_s2c, atol: 1.0e-5)
+
+        {quf, ruf} =
+          Nx.Defn.jit_apply(qr_default, [no_uf_f32], compiler: DarkFlameMaster, device: target)
+
+        assert_all_close(Nx.dot(quf, Nx.transpose(quf)), Nx.eye(3, type: :f32), atol: 1.0e-5)
+        r22 = Nx.to_number(ruf[2][2])
+        assert abs(r22 - pow2_m26) / pow2_m26 < 1.0e-5
+      end
+
+      # Also exercise CPU f64 near-max scaling path (a_max > 1e140) with unaffected tiny row
+      pow2_500 = :math.pow(2.0, 500)
+      pow2_m600 = :math.pow(2.0, -600)
+      qr_tiny_eps = fn a -> Nx.LinAlg.qr(a, eps: 1.0e-200) end
+
+      no_uf_f64 =
+        Nx.tensor(
+          [[0.0, 1.0, pow2_500], [1.0, 0.0, 0.0], [0.0, 0.0, pow2_m600]],
+          type: :f64
+        )
+
+      {quf64, ruf64} =
+        Nx.Defn.jit_apply(qr_tiny_eps, [no_uf_f64], compiler: DarkFlameMaster, device: :cpu)
+
+      assert_all_close(Nx.dot(quf64, Nx.transpose(quf64)), Nx.eye(3, type: :f64), atol: 1.0e-12)
+      r22_64 = Nx.to_number(ruf64[2][2])
+      assert abs(r22_64 - pow2_m600) / pow2_m600 < 1.0e-12
     end
 
     test "Dynamic QR and SVD handle {:m, 32} probe straddling, {:m, :n}, segmented io_call, and preserve compile errors" do
@@ -1103,6 +1177,50 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       assert_raise ArgumentError, ~r/domain guard failed.*slice/, fn ->
         j_slice.(Nx.broadcast(0.0, {4, 4}))
       end
+
+      # Structural shape-specialization guard tag on Dynamic.build_graph
+      {g_qr_spec, _} =
+        DarkFlameMaster.Dynamic.build_graph(
+          qr_red,
+          [DarkFlameMaster.dyn({:m, 4}, :f32)],
+          device: :cpu
+        )
+
+      assert Enum.any?(g_qr_spec.domain_guards, &match?({:shape_spec, {:lte, _, _, _}}, &1))
+
+      # Composed function: {300} lookup table sliced to :m + {:m, 32} QR + downstream slice on Q
+      # Monotone retry must bound by straddle_dim_bound (32), NOT unrelated static dim (300),
+      # and concrete fallback must trigger even when downstream slice guard also fails for m < 32
+      table_300 = Nx.iota({300}, type: :f32) |> Nx.multiply(0.01)
+
+      composed_qr = fn x, tbl ->
+        m = Nx.axis_size(x, 0)
+        {q, r} = Nx.LinAlg.qr(x)
+        k = Nx.axis_size(q, 1)
+        q_head = Nx.slice_along_axis(q, 0, k, axis: 0)
+        t_slice = Nx.slice_along_axis(tbl, 0, m, axis: 0)
+        {q_head, r, t_slice}
+      end
+
+      for target <- default_targets() do
+        j_comp = DarkFlameMaster.jit(composed_qr, device: target, dynamic: [{0, 0, :m}])
+        {qh10, r10c, ts10} = j_comp.(a10, table_300)
+        {qh40, r40c, ts40} = j_comp.(a40, table_300)
+
+        assert qh10.shape == {10, 10} and r10c.shape == {10, 32} and ts10.shape == {10}
+        assert qh40.shape == {32, 32} and r40c.shape == {32, 32} and ts40.shape == {40}
+        assert_all_close(Nx.dot(qh10, r10c), a10, atol: 1.0e-3)
+        assert_all_close(ts10, Nx.slice(table_300, [0], [10]), atol: 1.0e-6)
+        assert_all_close(ts40, Nx.slice(table_300, [0], [40]), atol: 1.0e-6)
+      end
+
+      # Tight static table {36} where monotone retry probes > 36 fail tracing:
+      # must rescue retry error and fall back cleanly to concrete execution for m = 10
+      table_36 = Nx.iota({36}, type: :f32)
+      j_tight = DarkFlameMaster.jit(composed_qr, device: :cpu, dynamic: [{0, 0, :m}])
+      {qht, rt, tst} = j_tight.(a10, table_36)
+      assert qht.shape == {10, 10} and rt.shape == {10, 32} and tst.shape == {10}
+      assert_all_close(Nx.dot(qht, rt), a10, atol: 1.0e-3)
     end
 
     @tag :gpu
@@ -1155,6 +1273,31 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       assert_all_close(Nx.dot(Nx.multiply(u, s), vt), rank2, atol: 1.0e-3)
       assert_all_close(Nx.dot(u, Nx.transpose(u)), Nx.eye(8, type: :f32), atol: 1.0e-3)
       assert_all_close(Nx.dot(vt, Nx.transpose(vt)), Nx.eye(8, type: :f32), atol: 1.0e-3)
+
+      # Live multi-warp (64x64, block_dim=64) rank-deficient svd_full (62 zero singular values)
+      svd_src_64 =
+        DarkFlameMaster.to_mojo(
+          fn x -> Nx.LinAlg.svd(x, full_matrices?: true) end,
+          [Nx.template({64, 64}, :f32)],
+          device: :gpu
+        )
+
+      assert svd_src_64 =~ "block_dim=64"
+
+      u_raw64 = Nx.iota({64, 2}, type: :f32) |> Nx.add(1.0) |> Nx.multiply(0.02)
+      rank2_64 = Nx.dot(u_raw64, Nx.transpose(u_raw64))
+
+      {u64, s64, vt64} =
+        Nx.Defn.jit_apply(
+          fn x -> Nx.LinAlg.svd(x, full_matrices?: true) end,
+          [rank2_64],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert_all_close(Nx.dot(Nx.multiply(u64, s64), vt64), rank2_64, atol: 5.0e-3)
+      assert_all_close(Nx.dot(u64, Nx.transpose(u64)), Nx.eye(64, type: :f32), atol: 5.0e-3)
+      assert_all_close(Nx.dot(vt64, Nx.transpose(vt64)), Nx.eye(64, type: :f32), atol: 5.0e-3)
     end
   end
 end

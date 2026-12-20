@@ -896,6 +896,9 @@ defmodule DarkFlameMaster.Toolchain do
       not is_map(target_meta) ->
         {:error, "invalid target_meta metadata"}
 
+      not is_boolean(runtime_required?) ->
+        {:error, "invalid runtime_required metadata"}
+
       not runtime_required? and map_size(entries) == 0 ->
         {:error, "standalone manifest has 0 entries"}
 
@@ -953,13 +956,23 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   defp check_standalone_shared_lib(lib_path) do
-    if standalone_shared_lib?(lib_path), do: :ok, else: :non_standalone
+    check_standalone_with(fn -> standalone_shared_lib?(lib_path) end)
+  end
+
+  @doc false
+  def check_standalone_with(fun) when is_function(fun, 0) do
+    if fun.(), do: :ok, else: :non_standalone
   rescue
-    e in ErlangError ->
-      if e.original == :nif_not_loaded do
-        :nif_not_loaded
-      else
-        reraise e, __STACKTRACE__
+    e ->
+      case e do
+        %UndefinedFunctionError{} ->
+          :nif_not_loaded
+
+        %ErlangError{original: :nif_not_loaded} ->
+          :nif_not_loaded
+
+        _ ->
+          reraise e, __STACKTRACE__
       end
   end
 
@@ -1040,7 +1053,7 @@ defmodule DarkFlameMaster.Toolchain do
             _ ->
               {:halt,
                {:error,
-                "precompiled manifest in #{dir} is missing valid target metadata for #{key}; rebuild with `mix dfm.compile --clean`"}}
+                "precompiled manifest in #{dir} is missing valid target metadata for #{inspect(key)}; rebuild with `mix dfm.compile --clean`"}}
           end
         end)
     end
@@ -1088,34 +1101,40 @@ defmodule DarkFlameMaster.Toolchain do
             :invalid -> :invalid
           end
 
+        apple_m4_mma = Map.get(entry_meta, :apple_metal4_mma, false)
+
         cond do
           isa_check == :invalid ->
             {:error,
-             "precompiled manifest in #{dir} has invalid required_cpu_features metadata for #{key}; rebuild with `mix dfm.compile --clean`"}
+             "precompiled manifest in #{dir} has invalid required_cpu_features metadata for #{inspect(key)}; rebuild with `mix dfm.compile --clean`"}
 
           match?({:error, _}, isa_check) ->
             {:error, missing} = isa_check
 
             {:error,
-             "precompiled kernel #{key} in #{dir} requires CPU ISA features #{inspect(missing)} not supported by this host"}
+             "precompiled kernel #{inspect(key)} in #{dir} requires CPU ISA features #{inspect(missing)} not supported by this host"}
 
           native_cpu? and not allow_native_precompiled?(eff, device, opts) ->
             {:error,
-             "precompiled kernel #{key} in #{dir} was built for native host CPU and may SIGILL on heterogeneous hosts; " <>
+             "precompiled kernel #{inspect(key)} in #{dir} was built for native host CPU and may SIGILL on heterogeneous hosts; " <>
                "rebuild with a portable --target-cpu (default) or set allow_native_precompiled: true / DFM_ALLOW_NATIVE_PRECOMPILED=1 on homogeneous fleets"}
 
           is_binary(req_cpu) and not flag_pair_present?(flags, "--target-cpu", req_cpu) ->
             {:error,
-             "precompiled kernel #{key} in #{dir} was not built with requested --target-cpu #{req_cpu} (built flags: #{inspect(flags)})"}
+             "precompiled kernel #{inspect(key)} in #{dir} was not built with requested --target-cpu #{req_cpu} (built flags: #{inspect(flags)})"}
 
           is_binary(req_feats) and not flag_pair_present?(flags, "--target-features", req_feats) ->
             {:error,
-             "precompiled kernel #{key} in #{dir} was not built with requested --target-features #{req_feats} (built flags: #{inspect(flags)})"}
+             "precompiled kernel #{inspect(key)} in #{dir} was not built with requested --target-features #{req_feats} (built flags: #{inspect(flags)})"}
 
-          device == :gpu and Map.get(entry_meta, :apple_metal4_mma, false) and
+          not is_boolean(apple_m4_mma) ->
+            {:error,
+             "precompiled manifest in #{dir} has invalid apple_metal4_mma metadata for #{inspect(key)}; rebuild with `mix dfm.compile --clean`"}
+
+          device == :gpu and apple_m4_mma and
               not host_supports_apple_metal4_mma?() ->
             {:error,
-             "precompiled GPU kernel #{key} in #{dir} requires Apple M5+ Metal 4 hardware (macOS 26+) not supported by this host"}
+             "precompiled GPU kernel #{inspect(key)} in #{dir} requires Apple M5+ Metal 4 hardware (macOS 26+) not supported by this host"}
 
           true ->
             :ok
@@ -1123,7 +1142,7 @@ defmodule DarkFlameMaster.Toolchain do
 
       _ ->
         {:error,
-         "precompiled manifest in #{dir} is missing valid target metadata for #{key}; rebuild with `mix dfm.compile --clean`"}
+         "precompiled manifest in #{dir} is missing valid target metadata for #{inspect(key)}; rebuild with `mix dfm.compile --clean`"}
     end
   end
 

@@ -768,7 +768,29 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
       assert qmm_gemv_src =~ "_dfm_gpu_qmm_gemv_w4["
       assert topk_src =~ "_dfm_gpu_topk_"
 
-      # Validate every grid_dim=(x, y[, z]) expression has y and z capped <= 65535
+      # Balanced top-level comma splitter so nested min((...) + ..., 65535) expressions stay intact
+      split_top_level = fn str ->
+        {parts, cur, _depth} =
+          str
+          |> String.graphemes()
+          |> Enum.reduce({[], [], 0}, fn
+            ",", {acc, buf, 0} ->
+              {[buf |> Enum.reverse() |> Enum.join() | acc], [], 0}
+
+            "(", {acc, buf, d} ->
+              {acc, ["(" | buf], d + 1}
+
+            ")", {acc, buf, d} ->
+              {acc, [")" | buf], max(d - 1, 0)}
+
+            ch, {acc, buf, d} ->
+              {acc, [ch | buf], d}
+          end)
+
+        [cur |> Enum.reverse() |> Enum.join() | parts] |> Enum.reverse()
+      end
+
+      # Validate every multi-dim grid_dim=(x, y[, z]) launch has y and z capped <= 65535
       assert_capped = fn expr ->
         trimmed = String.trim(expr)
 
@@ -778,16 +800,25 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
         end
       end
 
-      for src <- [batched_src, small_n_src, fb_2d_src, fb_batched_src, qmm_gemv_src, topk_src] do
-        for [_, inner] <- Regex.scan(~r/grid_dim=\(([^\n]+)\),\s*\n\s*block_dim=/, src) do
-          parts =
-            Regex.scan(~r/(?:[^,()]|\([^)]*\))+/, inner)
-            |> Enum.map(&hd/1)
+      for src <- [batched_src, small_n_src, fb_2d_src, fb_batched_src, qmm_gemv_src] do
+        matches = Regex.scan(~r/grid_dim=\(([^\n]+)\),\s+block_dim=/, src)
+        assert matches != [], "expected at least one multi-dim grid_dim=(...) launch"
 
+        for [_, inner] <- matches do
+          parts = split_top_level.(inner)
           if length(parts) >= 2, do: assert_capped.(Enum.at(parts, 1))
           if length(parts) >= 3, do: assert_capped.(Enum.at(parts, 2))
         end
       end
+
+      topk_matches = Regex.scan(~r/grid_dim=([^\n]+),\s+block_dim=/, topk_src)
+      assert topk_matches != []
+      for [_, gx] <- topk_matches, do: assert_capped.(gx)
+
+      # W4/W8 GPU GEMV grid-stride loop must track m_base/m_stride in Int (Int64) to avoid Int32 wrap
+      assert qmm_gemv_src =~ "var m_base = Int(block_idx.y) * 4"
+      assert qmm_gemv_src =~ "var m_stride = Int(grid_dim.y) * 4"
+      assert qmm_gemv_src =~ "var m_limit = Int(m_total)"
 
       assert small_n_src =~ "min("
 

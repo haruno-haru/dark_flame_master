@@ -461,6 +461,29 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
 
       sq_src = DarkFlameMaster.to_mojo(custom_sq, [Nx.template({4}, :f32)], device: :gpu)
       assert sq_src =~ "'# keep unsafe_offset= intact'"
+
+      # Apostrophes inside Mojo # comments in custom gpu_launch must not break strip_unsafe_ptr
+      custom_comment = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "launch_comment_quote",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def comment_quote_k(x: Pointer[Float32, MutAnyOrigin], out: Pointer[Float32, MutAnyOrigin]):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  out[unsafe_offset=tid] = x[unsafe_offset=tid] + 2.0
+          """,
+          gpu_launch: """
+                  # don't treat this apostrophe as a string quote around {in0}.unsafe_ptr()
+                  ctx[].enqueue_function[comment_quote_k]({in0}, {out0}, grid_dim=1, block_dim=4)
+          """,
+          fallback: fn t -> Nx.add(t, 2.0) end
+        )
+      end
+
+      cq_src = DarkFlameMaster.to_mojo(custom_comment, [Nx.template({4}, :f32)], device: :gpu)
+      assert cq_src =~ "# don't treat this apostrophe"
+      refute cq_src =~ ~r/enqueue_function\[comment_quote_k\]\([^\n]*\.unsafe_ptr\(\)/
     end
   end
 
@@ -505,9 +528,14 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
                Nx.to_flat_list(Nx.as_type(ref_round, :f32))
 
       # Block-scan width-256 GPU f16 non-associativity: overflow at lane 4 stays +Inf across block,
-      # matching sequential CPU IEEE-754 f16 prefix sum
+      # matching sequential CPU IEEE-754 f16 prefix sum, and pre-write serial replay has zero WAW race
       vals_256 = [60_000.0, 0.0, 0.0, 0.0, 60_000.0, -60_000.0] ++ List.duplicate(0.0, 250)
       x_256 = Nx.tensor(vals_256, type: :f16)
+      scan_src = DarkFlameMaster.to_mojo(&ScanOps.cumsum_last/1, [x_256], device: :gpu)
+      assert scan_src =~ "var do_serial = smem_bad[unsafe_offset=0] != Int32(0)"
+      assert scan_src =~ "if do_serial:"
+      refute scan_src =~ "need_serial[unsafe_offset=0] = Int32(1)"
+
       got_256 = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :gpu).(x_256)
       got_256_cpu = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :cpu).(x_256)
 
@@ -515,6 +543,35 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
                Nx.to_flat_list(Nx.is_infinity(got_256_cpu))
 
       assert Enum.take(Nx.to_flat_list(Nx.is_infinity(got_256)), 8) == [0, 0, 0, 0, 1, 1, 1, 1]
+
+      # Block-scan width-256 GPU f16/bf16 monotonicity: Float32 accumulation avoids non-monotonic jumps
+      # when adding 0 after small increments ([2048, 0, 0, 0, 1, 1, 1, 1, 0, ...])
+      mono_f16_vals = [2048.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0] ++ List.duplicate(0.0, 248)
+      x_mono_f16 = Nx.tensor(mono_f16_vals, type: :f16)
+      got_mono_f16 = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :gpu).(x_mono_f16)
+      mono_f16_list = Nx.to_flat_list(Nx.as_type(got_mono_f16, :f32))
+      assert Enum.all?(Enum.zip(mono_f16_list, tl(mono_f16_list)), fn {a, b} -> b >= a end)
+      assert Enum.at(mono_f16_list, 7) == 2052.0
+      assert Enum.at(mono_f16_list, 8) == 2052.0
+      assert Enum.at(mono_f16_list, 255) == 2052.0
+
+      mono_bf16_vals = [256.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0] ++ List.duplicate(0.0, 248)
+      x_mono_bf16 = Nx.tensor(mono_bf16_vals, type: :bf16)
+      got_mono_bf16 = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :gpu).(x_mono_bf16)
+      mono_bf16_list = Nx.to_flat_list(Nx.as_type(got_mono_bf16, :f32))
+      assert Enum.all?(Enum.zip(mono_bf16_list, tl(mono_bf16_list)), fn {a, b} -> b >= a end)
+      assert Enum.at(mono_bf16_list, 7) == 260.0
+      assert Enum.at(mono_bf16_list, 8) == 260.0
+
+      # Block-scan width-256 GPU f16 cumulative_product underflow stickiness
+      prod_256_vals = [1.0e-4, 1.0, 1.0, 1.0, 1.0e-4, 1.0e4] ++ List.duplicate(1.0, 250)
+      x_prod_256 = Nx.tensor(prod_256_vals, type: :f16)
+      got_prod_256 = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :gpu).(x_prod_256)
+      prod_256_list = Nx.to_flat_list(Nx.as_type(got_prod_256, :f32))
+      assert Enum.at(prod_256_list, 3) > 0.0
+      assert Enum.at(prod_256_list, 4) == 0.0
+      assert Enum.at(prod_256_list, 5) == 0.0
+      assert Enum.at(prod_256_list, 255) == 0.0
 
       x_prod = Nx.tensor([1.0e-4, 1.0e-4, 1.0e4], type: :f16)
       got_prod = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :gpu).(x_prod)
@@ -587,7 +644,36 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       got_f16_3d = DarkFlameMaster.jit(batched_tiny, device: :cpu).(a_f16_3d, b_f16_3d)
       assert Nx.to_flat_list(Nx.as_type(got_f16_3d, :f32)) == [60_000.0, 60_000.0]
 
-      # Zero-K fused dot + bias epilogue actually lowers to :dot_fused and writes exact bias
+      # Tiny bf16 dots accumulate in f32 (1024 + 8*1 == 1032, not bf16-swallowed 1024) AND stay standalone
+      a_bf16 = Nx.tensor([1024.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], type: :bf16)
+      b_bf16 = Nx.broadcast(Nx.tensor(1.0, type: :bf16), {9})
+      src_bf16 = DarkFlameMaster.to_mojo(tiny_dot, [a_bf16, b_bf16], device: :cpu)
+      refute src_bf16 =~ "DeviceContext"
+
+      {:ok, build_bf16} =
+        DarkFlameMaster.Toolchain.compile_shared_lib(src_bf16,
+          device: :cpu,
+          cache_dir: dir,
+          standalone_cpu: true
+        )
+
+      assert build_bf16.standalone == true
+      assert DarkFlameMaster.Toolchain.standalone_shared_lib?(build_bf16.path)
+
+      got_bf16_1d = DarkFlameMaster.jit(tiny_dot, device: :cpu).(a_bf16, b_bf16)
+      assert Nx.to_number(Nx.as_type(got_bf16_1d, :f32)) == 1032.0
+
+      a_bf16_2d = Nx.reshape(a_bf16, {1, 9})
+      b_bf16_2d = Nx.reshape(b_bf16, {9, 1})
+      got_bf16_2d = DarkFlameMaster.jit(tiny_dot, device: :cpu).(a_bf16_2d, b_bf16_2d)
+      assert Nx.to_number(Nx.as_type(got_bf16_2d[0][0], :f32)) == 1032.0
+
+      a_bf16_3d = Nx.broadcast(a_bf16_2d, {2, 1, 9})
+      b_bf16_3d = Nx.broadcast(b_bf16_2d, {2, 9, 1})
+      got_bf16_3d = DarkFlameMaster.jit(batched_tiny, device: :cpu).(a_bf16_3d, b_bf16_3d)
+      assert Nx.to_flat_list(Nx.as_type(got_bf16_3d, :f32)) == [1032.0, 1032.0]
+
+      # Zero-K fused dot + bias epilogue lowers to :dot_fused, stays standalone AOT, and writes exact bias
       fused_zero_k = fn a, b, bias -> Nx.add(Nx.dot(a, b), bias) end
       a0 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {3, 0})
       b0 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {0, 2})
@@ -600,6 +686,24 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
         )
 
       assert Enum.any?(g_z0.stages, &match?({:dot_fused, _}, &1))
+
+      src_z0 =
+        DarkFlameMaster.to_mojo(fused_zero_k, [a0, b0, bias0],
+          device: :cpu,
+          fuse_matmul_epilogue: true
+        )
+
+      refute src_z0 =~ "DeviceContext"
+
+      {:ok, build_z0} =
+        DarkFlameMaster.Toolchain.compile_shared_lib(src_z0,
+          device: :cpu,
+          cache_dir: dir,
+          standalone_cpu: true
+        )
+
+      assert build_z0.standalone == true
+      assert DarkFlameMaster.Toolchain.standalone_shared_lib?(build_z0.path)
 
       assert_all_close(
         DarkFlameMaster.jit(fused_zero_k, device: :cpu, fuse_matmul_epilogue: true).(

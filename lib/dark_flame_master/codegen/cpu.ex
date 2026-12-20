@@ -120,6 +120,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
         uses_tile_tensor? ->
           "from layout import TileTensor, row_major"
 
+        uses_coord? ->
+          "from layout import Coord"
+
         true ->
           nil
       end
@@ -515,8 +518,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
           end
         end
 
-      {:dot_fused, _} ->
-        true
+      {:dot_fused, st} ->
+        {m, k} = st.dot.lhs_shape
+        transpose_b? = st.dot.c2 == [1]
+        n = if transpose_b?, do: elem(st.dot.rhs_shape, 0), else: elem(st.dot.rhs_shape, 1)
+        not (SymDim.static_eq?(m, 0) or SymDim.static_eq?(n, 0) or SymDim.static_eq?(k, 0))
 
       {:conv, st} ->
         cpu_conv_uses_matmul?(st)
@@ -1412,6 +1418,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
             if av > a_max:
                 a_max = av
         var steps = n if m > n else (m - 1 if m > 1 else 0)
+        var has_skipped = False
         for k in range(steps):
             var sub_max = Float64(0.0)
             for r in range(k + 1, m):
@@ -1420,6 +1427,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
                     sub_max = av
             if sub_max < Float64(2.2250738585072014e-308):
                 tau_ptr[unsafe_offset=k] = Float64(0.0)
+                has_skipped = True
                 continue
             var inv_sub = Float64(1.0) / sub_max
             var sub_sigma = Float64(0.0)
@@ -1433,6 +1441,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
             var ref_gate = sqrt_eps if explicit_eps else (sqrt_eps * (s_max if s_max < Float64(1.0) else Float64(1.0)))
             if sub_max < ref_gate and sub_max * sqrt_sub_sig < ref_gate:
                 tau_ptr[unsafe_offset=k] = Float64(0.0)
+                has_skipped = True
                 continue
             var inv_smax = Float64(1.0) / s_max
             var x0_s = x0 * inv_smax
@@ -1453,13 +1462,51 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 u_scale = inv_vn / sqrt_sub_sig
             if u0 == Float64(0.0):
                 tau_ptr[unsafe_offset=k] = Float64(0.0)
+                has_skipped = True
                 continue
             tau_ptr[unsafe_offset=k] = u0
             r_ptr[unsafe_offset=k * n + k] = norm_s * s_max
             for r in range(k + 1, m):
                 r_ptr[unsafe_offset=r * n + k] = (r_ptr[unsafe_offset=r * n + k] * inv_sub) * u_scale
+            var rk = k * n
+            if has_skipped:
+                for c in range(k):
+                    if tau_ptr[unsafe_offset=c] == Float64(0.0):
+                        if a_max > Float64(1.0e140):
+                            var c_max = abs(r_ptr[unsafe_offset=rk + c])
+                            for r in range(k + 1, m):
+                                var avc = abs(r_ptr[unsafe_offset=r * n + c])
+                                if avc > c_max:
+                                    c_max = avc
+                            if c_max > Float64(1.0e140) and (c_max - c_max) == Float64(0.0):
+                                var inv_cm = Float64(1.0) / c_max
+                                var dot_s = u0 * (r_ptr[unsafe_offset=rk + c] * inv_cm)
+                                for r in range(k + 1, m):
+                                    dot_s += r_ptr[unsafe_offset=r * n + k] * (r_ptr[unsafe_offset=r * n + c] * inv_cm)
+                                var du0 = (dot_s * u0) * c_max
+                                r_ptr[unsafe_offset=rk + c] = (r_ptr[unsafe_offset=rk + c] - du0) - du0
+                                for r in range(k + 1, m):
+                                    var dur = (dot_s * r_ptr[unsafe_offset=r * n + k]) * c_max
+                                    r_ptr[unsafe_offset=r * n + c] = (r_ptr[unsafe_offset=r * n + c] - dur) - dur
+                            else:
+                                var dot_c = u0 * r_ptr[unsafe_offset=rk + c]
+                                for r in range(k + 1, m):
+                                    dot_c += r_ptr[unsafe_offset=r * n + k] * r_ptr[unsafe_offset=r * n + c]
+                                var du0_c = dot_c * u0
+                                r_ptr[unsafe_offset=rk + c] = (r_ptr[unsafe_offset=rk + c] - du0_c) - du0_c
+                                for r in range(k + 1, m):
+                                    var dur_c = dot_c * r_ptr[unsafe_offset=r * n + k]
+                                    r_ptr[unsafe_offset=r * n + c] = (r_ptr[unsafe_offset=r * n + c] - dur_c) - dur_c
+                        else:
+                            var dot_c = u0 * r_ptr[unsafe_offset=rk + c]
+                            for r in range(k + 1, m):
+                                dot_c += r_ptr[unsafe_offset=r * n + k] * r_ptr[unsafe_offset=r * n + c]
+                            var du0_c = dot_c * u0
+                            r_ptr[unsafe_offset=rk + c] = (r_ptr[unsafe_offset=rk + c] - du0_c) - du0_c
+                            for r in range(k + 1, m):
+                                var dur_c = dot_c * r_ptr[unsafe_offset=r * n + k]
+                                r_ptr[unsafe_offset=r * n + c] = (r_ptr[unsafe_offset=r * n + c] - dur_c) - dur_c
             if k + 1 < n:
-                var rk = k * n
                 if a_max > Float64(1.0e140):
                     for c in range(k + 1, n):
                         var c_max = abs(r_ptr[unsafe_offset=rk + c])
@@ -1472,11 +1519,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
                             var dot_s = u0 * (r_ptr[unsafe_offset=rk + c] * inv_cm)
                             for r in range(k + 1, m):
                                 dot_s += r_ptr[unsafe_offset=r * n + k] * (r_ptr[unsafe_offset=r * n + c] * inv_cm)
-                            var du0_s = dot_s * u0
-                            r_ptr[unsafe_offset=rk + c] = ((r_ptr[unsafe_offset=rk + c] * inv_cm - du0_s) - du0_s) * c_max
+                            var du0 = (dot_s * u0) * c_max
+                            r_ptr[unsafe_offset=rk + c] = (r_ptr[unsafe_offset=rk + c] - du0) - du0
                             for r in range(k + 1, m):
-                                var dur_s = dot_s * r_ptr[unsafe_offset=r * n + k]
-                                r_ptr[unsafe_offset=r * n + c] = ((r_ptr[unsafe_offset=r * n + c] * inv_cm - dur_s) - dur_s) * c_max
+                                var dur = (dot_s * r_ptr[unsafe_offset=r * n + k]) * c_max
+                                r_ptr[unsafe_offset=r * n + c] = (r_ptr[unsafe_offset=r * n + c] - dur) - dur
                         else:
                             var dot_c = u0 * r_ptr[unsafe_offset=rk + c]
                             for r in range(k + 1, m):

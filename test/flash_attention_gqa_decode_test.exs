@@ -1143,6 +1143,46 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       got_vec4 = DarkFlameMaster.jit(sm_plain, device: :gpu).(x_vec4)
       assert Nx.to_number(Nx.all(Nx.is_nan(got_vec4))) == 1
 
+      # 2b. Live GPU online-vec4 Softmax (cols = 1028 > 1024, rem(1028, 4) == 0)
+      sm_1028_src =
+        DarkFlameMaster.to_mojo(sm_plain, [Nx.template({3, 1028}, :f32)], device: :gpu)
+
+      assert sm_1028_src =~ "_smem_max = stack_allocation["
+      assert sm_1028_src =~ "while _c < 1028:"
+
+      finite_1028 = Nx.iota({1, 1028}, type: :f32) |> Nx.multiply(0.001)
+
+      pos_neg_1028 =
+        Nx.concatenate(
+          [
+            Nx.reshape(pos_inf, {1, 1}),
+            Nx.broadcast(neg_inf, {1, 1027})
+          ],
+          axis: 1
+        )
+
+      all_ninf_1028 = Nx.broadcast(neg_inf, {1, 1028})
+      x_1028 = Nx.concatenate([finite_1028, pos_neg_1028, all_ninf_1028], axis: 0)
+      got_1028 = DarkFlameMaster.jit(sm_plain, device: :gpu).(x_1028)
+      ref_1028_fin = ref_eval(sm_plain, [finite_1028])
+      assert_close(got_1028[0], ref_1028_fin[0], 1.0e-5)
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_1028[1]))) == 1
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_1028[2]))) == 1
+
+      m_1028 =
+        Nx.concatenate(
+          [
+            Nx.broadcast(Nx.tensor(1, type: :u8), {1, 1028}),
+            Nx.broadcast(Nx.tensor(0, type: :u8), {1, 1028})
+          ],
+          axis: 0
+        )
+
+      x_1028_m = Nx.concatenate([finite_1028, finite_1028], axis: 0)
+      got_1028_m = DarkFlameMaster.jit(masked_sm, device: :gpu).(x_1028_m, m_1028)
+      assert_close(got_1028_m[0], ref_1028_fin[0], 1.0e-5)
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_1028_m[1]))) == 1
+
       # 3. GPU FlashDecode boolean-mask with -Inf score on a valid key does NOT poison finite keys
       q_d = Nx.broadcast(Nx.tensor(1.0e20, type: :f32), {1, 2, 1, 32})
 
@@ -1221,6 +1261,51 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
       assert m5_src =~ "Float32(-1.0) / Float32(0.0)"
       refute m5_src =~ "-3.4028234e38"
+      # Both unmasked full-tile loop and masked loop must guard m_new != neg_inf
+      assert length(Regex.scan(~r/if m_new_lo != neg_inf else/, m5_src)) == 2
+      assert length(Regex.scan(~r/if m_new_hi != neg_inf else/, m5_src)) == 2
+
+      # 6. Live GPU unmasked FlashPrefill with all-(-Inf) first KV tile followed by finite KV tile
+      unmasked_prefill_bhsd = fn q, k, v ->
+        scale = 1.0 / :math.sqrt(64.0)
+        scores = Nx.multiply(Nx.dot(q, [3], [0, 1], k, [3], [0, 1]), scale)
+        mx = Nx.reduce_max(scores, axes: [-1], keep_axes: true)
+        ex = Nx.exp(Nx.subtract(scores, mx))
+        probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+        Nx.dot(probs, [3], [0, 1], v, [2], [0, 1])
+      end
+
+      q_pf = Nx.broadcast(Nx.tensor(1.0e20, type: :f32), {1, 4, 32, 64})
+
+      k_pf =
+        Nx.concatenate(
+          [
+            Nx.broadcast(Nx.tensor(-1.0e20, type: :f32), {1, 4, 16, 64}),
+            Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 4, 16, 64})
+          ],
+          axis: 2
+        )
+
+      v_pf =
+        Nx.concatenate(
+          [
+            Nx.broadcast(Nx.tensor(99.0, type: :f32), {1, 4, 16, 64}),
+            Nx.broadcast(Nx.tensor(4.5, type: :f32), {1, 4, 16, 64})
+          ],
+          axis: 2
+        )
+
+      got_pf = DarkFlameMaster.jit(unmasked_prefill_bhsd, device: :gpu).(q_pf, k_pf, v_pf)
+      assert Nx.to_number(Nx.any(Nx.is_nan(got_pf))) == 0
+      assert_close(got_pf, Nx.broadcast(Nx.tensor(4.5, type: :f32), {1, 4, 32, 64}), 1.0e-3)
+
+      # All-(-Inf) KV tiles across the entire sequence must return NaN matching Nx
+      k_pf_all_ninf = Nx.broadcast(Nx.tensor(-1.0e20, type: :f32), {1, 4, 32, 64})
+
+      got_pf_ninf =
+        DarkFlameMaster.jit(unmasked_prefill_bhsd, device: :gpu).(q_pf, k_pf_all_ninf, v_pf)
+
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_pf_ninf))) == 1
     end
   end
 end
