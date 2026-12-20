@@ -312,6 +312,10 @@ defmodule DarkFlameMaster.Donation do
     custom_in_place_targets_p?(in_place, st.inputs, p_id, root_of)
   end
 
+  defp direct_inplace_target?({:weighted_combine, %{residual: res_id}}, p_id, root_of)
+       when res_id != nil,
+       do: root_of.(res_id) == p_id
+
   defp direct_inplace_target?(_stage, _p_id, _root_of), do: false
 
   defp in_place_safe_stage?({:put_slice, st}, p_id, out_id, root_of, nodes) do
@@ -488,6 +492,21 @@ defmodule DarkFlameMaster.Donation do
     end
   end
 
+  defp in_place_safe_stage?(
+         {:weighted_combine, %{residual: res_id} = st},
+         p_id,
+         out_id,
+         root_of,
+         _nodes
+       )
+       when res_id != nil do
+    out_id == st.out_node and
+      st.res_type == st.type and
+      root_of.(res_id) == p_id and
+      root_of.(st.x) != p_id and
+      root_of.(st.weights) != p_id
+  end
+
   defp in_place_safe_stage?(_stage, _p_id, _out_id, _root_of, _nodes), do: false
 
   defp custom_in_place_targets_p?([], _inputs, _p_id, _root_of), do: false
@@ -621,6 +640,8 @@ defmodule DarkFlameMaster.Donation do
   defp stage_writes({:custom_kernel, st}), do: st.outputs
   defp stage_writes({:io_call, st}), do: st.outputs
   defp stage_writes({:runtime_call, st}), do: st.outputs
+  defp stage_writes({:top_k, st}), do: st.outputs
+  defp stage_writes({:weighted_combine, st}), do: [st.out_node]
 
   defp stage_all_reads({:cond, st}) do
     nested =
@@ -724,4 +745,9 @@ defmodule DarkFlameMaster.Donation do
 
   defp stage_reads({:io_call, st}), do: st.inputs
   defp stage_reads({:runtime_call, st}), do: st.inputs
+  defp stage_reads({:top_k, st}), do: [st.input]
+
+  defp stage_reads({:weighted_combine, st}) do
+    [st.x, st.weights] ++ if(st.residual, do: [st.residual], else: [])
+  end
 end

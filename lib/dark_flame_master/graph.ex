@@ -78,6 +78,21 @@ defmodule DarkFlameMaster.Graph do
   @window_scatter_ops [:window_scatter_max, :window_scatter_min]
   @sort_ops [:sort, :argsort]
 
+  @topk_gpu_types [
+    {:f, 32},
+    {:f, 16},
+    {:bf, 16},
+    {:f, 64},
+    {:s, 8},
+    {:s, 16},
+    {:s, 32},
+    {:s, 64},
+    {:u, 8},
+    {:u, 16},
+    {:u, 32},
+    {:u, 64}
+  ]
+
   @barrier_ops [
     :dot,
     :conv,
@@ -86,6 +101,7 @@ defmodule DarkFlameMaster.Graph do
     :ifft,
     :eigh,
     :svd,
+    :top_k,
     :quant_quantize,
     :quant_dequantize,
     :quant_matmul,
@@ -330,6 +346,16 @@ defmodule DarkFlameMaster.Graph do
       {:softmax, st} ->
         if not SymDim.always_positive?(st.cols),
           do: [{:gte, st.cols, 1, "Softmax reduction axis must be >= 1"}],
+          else: []
+
+      {:top_k, st} ->
+        if not SymDim.static_gte?(st.cols, st.k),
+          do: [{:gte, st.cols, st.k, "top_k reduction axis must be >= k"}],
+          else: []
+
+      {:weighted_combine, st} ->
+        if not SymDim.always_positive?(st.k),
+          do: [{:gte, st.k, 1, "Weighted combine reduction axis must be >= 1"}],
           else: []
 
       {:rms_norm, st} ->
@@ -1650,6 +1676,50 @@ defmodule DarkFlameMaster.Graph do
               state = put_in(state.block_tuple_outputs[block_eid], all_out_ids)
               {all_out_ids, state}
 
+            %Nx.Block.TopK{k: k}
+            when state.target == :gpu and is_integer(k) and k >= 1 and k <= 16 ->
+              [val_leaf, idx_leaf] = tuple_list
+
+              if val_leaf.type in @topk_gpu_types and idx_leaf.type == {:s, 32} and
+                   tuple_size(val_leaf.shape) >= 1 do
+                Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
+                base_id = state.next_id
+                all_out_ids = [base_id, base_id + 1]
+
+                state =
+                  [val_leaf, idx_leaf]
+                  |> Enum.with_index()
+                  |> Enum.reduce(state, fn {leaf, idx}, acc ->
+                    nid = base_id + idx
+
+                    node = %{
+                      id: nid,
+                      op: :top_k,
+                      k: k,
+                      group_id: block_eid,
+                      output_index: idx,
+                      output_ids: all_out_ids,
+                      args: arg_ids,
+                      shape: leaf.shape,
+                      type: leaf.type
+                    }
+
+                    %{
+                      acc
+                      | next_id: nid + 1,
+                        nodes: Map.put(acc.nodes, nid, node),
+                        order: [nid | acc.order]
+                    }
+                  end)
+
+                state = put_in(state.block_tuple_outputs[block_eid], all_out_ids)
+                {all_out_ids, state}
+              else
+                {ids, state} = lower_inlined_block_tuple(tuple_list, arg_ids, state)
+                state = put_in(state.block_tuple_outputs[block_eid], ids)
+                {ids, state}
+              end
+
             _other_nx_block ->
               {ids, state} = lower_inlined_block_tuple(tuple_list, arg_ids, state)
               state = put_in(state.block_tuple_outputs[block_eid], ids)
@@ -2379,6 +2449,7 @@ defmodule DarkFlameMaster.Graph do
             :custom_kernel,
             :eigh,
             :svd,
+            :top_k,
             :quant_quantize,
             :cond,
             :while,
@@ -2895,6 +2966,38 @@ defmodule DarkFlameMaster.Graph do
            max_iter: node.max_iter,
            full_matrices?: node.full_matrices?,
            size: Types.shape_size(in_node.shape)
+         }}
+
+      :top_k ->
+        [in_id] = node.args
+        in_node = Map.fetch!(nodes, in_id)
+        [val_id, idx_id] = node.output_ids
+        val_node = Map.fetch!(nodes, val_id)
+        idx_node = Map.fetch!(nodes, idx_id)
+        in_dims = Tuple.to_list(in_node.shape)
+        cols = List.last(in_dims)
+        rows = Enum.drop(in_dims, -1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        {:top_k,
+         %{
+           id: stage_id,
+           out_node: val_id,
+           outputs: [val_id, idx_id],
+           val_node: val_id,
+           idx_node: idx_id,
+           input: in_id,
+           input_shape: in_node.shape,
+           input_type: in_node.type,
+           rows: rows,
+           cols: cols,
+           k: node.k,
+           norm: :none,
+           val_shape: val_node.shape,
+           val_type: val_node.type,
+           idx_shape: idx_node.shape,
+           idx_type: idx_node.type,
+           type: val_node.type,
+           size: Types.shape_size(val_node.shape)
          }}
 
       :quant_quantize ->
@@ -3784,6 +3887,12 @@ defmodule DarkFlameMaster.Graph do
   defp stage_input_ids({:fft, st}), do: [st.input]
   defp stage_input_ids({:eigh, st}), do: [st.input]
   defp stage_input_ids({:svd, st}), do: [st.input]
+  defp stage_input_ids({:top_k, st}), do: [st.input]
+
+  defp stage_input_ids({:weighted_combine, st}) do
+    [st.x, st.weights] ++ if(st.residual, do: [st.residual], else: [])
+  end
+
   defp stage_input_ids({:quant_quantize, st}), do: [st.input]
 
   defp stage_input_ids({:quant_dequantize, st}),
@@ -4126,6 +4235,9 @@ defmodule DarkFlameMaster.Graph do
       fuse_flash_attention_stages(stages, nodes, inputs, output_ids, elim6, target)
 
     {stages, elim8} = fuse_qkv_post_stages(stages, elim7, target)
+    {stages, elim9} = fuse_small_n_dot_casts(stages, nodes, output_ids, elim8, target)
+    {stages, elim10} = fuse_topk_norm_stages(stages, nodes, output_ids, elim9, target)
+    {stages, elim11} = fuse_weighted_combine_stages(stages, nodes, output_ids, elim10, target)
 
     renumbered =
       stages
@@ -4133,7 +4245,7 @@ defmodule DarkFlameMaster.Graph do
       |> Enum.map(fn {{kind, st}, idx} -> {kind, Map.put(st, :id, idx)} end)
 
     remaining_temps =
-      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(elim8, tmp.node_id) end)
+      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(elim11, tmp.node_id) end)
 
     existing_temp_ids = MapSet.new(remaining_temps, & &1.node_id)
     input_ids = MapSet.new(inputs, & &1.node_id)
@@ -4449,7 +4561,7 @@ defmodule DarkFlameMaster.Graph do
           |> Enum.reduce(1, &SymDim.mul(&2, &1))
 
         src_id = rmax.input
-        cols_ok? = SymDim.static_gte?(cols, 16) or not SymDim.static_int?(cols)
+        cols_ok? = SymDim.static_gte?(cols, 1) or not SymDim.static_int?(cols)
 
         if rmax.axes == [last_ax] and cols_ok? and not SymDim.static_eq?(rows, 0) and
              not MapSet.member?(output_ids, rmax.out_node) and
@@ -4465,6 +4577,7 @@ defmodule DarkFlameMaster.Graph do
                true <- Map.get(consumers, rsum.out_node, 0) == 1,
                {{:fused_elem, %{type: out_t} = div_st}, div_idx} <-
                  find_sole_consumer_stage(indexed, rsum.out_node, rsum_idx),
+               true <- length(Map.get(div_st, :out_nodes, [div_st.out_node])) == 1,
                true <- out_t == t or (t == {:f, 32} and out_t in [{:f, 16}, {:bf, 16}]),
                true <- match_div_sum_stage?(div_st, exp_st.out_node, rsum.out_node, out_t != t) do
             # Optionally fold an upstream sole-consumer scale + mask stage right into softmax!
@@ -4480,31 +4593,35 @@ defmodule DarkFlameMaster.Graph do
                 nodes
               )
 
-            fused =
-              {:softmax,
-               %{
-                 id: div_st.id,
-                 out_node: div_st.out_node,
-                 input: in_id,
-                 input_type: t,
-                 scale: scale,
-                 mask: mask_id,
-                 mask_shape: mask_shape,
-                 mask_mode: mask_mode,
-                 mask_fill: mask_fill,
-                 rows: rows,
-                 cols: cols,
-                 out_shape: div_st.shape,
-                 type: out_t,
-                 size: div_st.size
-               }}
+            if mask_id == nil or div_st.shape == rmax.input_shape do
+              fused =
+                {:softmax,
+                 %{
+                   id: div_st.id,
+                   out_node: div_st.out_node,
+                   input: in_id,
+                   input_type: t,
+                   scale: scale,
+                   mask: mask_id,
+                   mask_shape: mask_shape,
+                   mask_mode: mask_mode,
+                   mask_fill: mask_fill,
+                   rows: rows,
+                   cols: cols,
+                   out_shape: div_st.shape,
+                   type: out_t,
+                   size: div_st.size
+                 }}
 
-            %{
-              indices: extra_drop_idx ++ [rmax_idx, exp_idx, rsum_idx],
-              replace_idx: div_idx,
-              stage: fused,
-              drop_temps: extra_drop_temp ++ [rmax.out_node, exp_st.out_node, rsum.out_node]
-            }
+              %{
+                indices: extra_drop_idx ++ [rmax_idx, exp_idx, rsum_idx],
+                replace_idx: div_idx,
+                stage: fused,
+                drop_temps: extra_drop_temp ++ [rmax.out_node, exp_st.out_node, rsum.out_node]
+              }
+            else
+              nil
+            end
           else
             _ -> nil
           end
@@ -4524,31 +4641,51 @@ defmodule DarkFlameMaster.Graph do
 
     with %{op: :exp, args: [sub_id]} <- Map.get(smap, out_id),
          %{op: :subtract, args: [^src_id, mb_id]} <- Map.get(smap, sub_id),
-         true <- identity_bcast?(Map.get(smap, mb_id), max_id, tuple_size(shape)) do
+         true <-
+           mb_id == max_id or identity_bcast?(Map.get(smap, mb_id), max_id, tuple_size(shape)) do
       true
     else
       _ -> false
     end
   end
 
-  defp match_div_sum_stage?(%{nodes: st_nodes, out_node: out_id}, exp_id, sum_id, has_cast?) do
-    smap = Map.new(st_nodes, &{&1.id, &1})
+  defp match_div_sum_stage?(
+         %{nodes: st_nodes, out_node: out_id, inputs: inputs},
+         exp_id,
+         sum_id,
+         has_cast?
+       ) do
+    if Enum.sort(inputs) != Enum.sort([exp_id, sum_id]) do
+      false
+    else
+      smap = Map.new(st_nodes, &{&1.id, &1})
 
-    div_id =
-      if has_cast? do
-        case Map.get(smap, out_id) do
-          %{op: :as_type, args: [inner_id]} -> inner_id
-          _ -> nil
+      unwrap_reshape = fn id ->
+        case Map.get(smap, id) do
+          %{op: :reshape, args: [inner_id]} -> inner_id
+          _ -> id
         end
-      else
-        out_id
       end
 
-    with %{op: :divide, args: [^exp_id, sb_id]} <- Map.get(smap, div_id),
-         %{op: :broadcast, args: [^sum_id]} <- Map.get(smap, sb_id) do
-      true
-    else
-      _ -> false
+      after_r1 = unwrap_reshape.(out_id)
+
+      div_id =
+        if has_cast? do
+          case Map.get(smap, after_r1) do
+            %{op: :as_type, args: [inner_id]} -> unwrap_reshape.(inner_id)
+            _ -> nil
+          end
+        else
+          after_r1
+        end
+
+      with %{op: :divide, args: [^exp_id, sb_id]} <- Map.get(smap, div_id),
+           true <-
+             sb_id == sum_id or match?(%{op: :broadcast, args: [^sum_id]}, Map.get(smap, sb_id)) do
+        true
+      else
+        _ -> false
+      end
     end
   end
 
@@ -6765,6 +6902,628 @@ defmodule DarkFlameMaster.Graph do
       check_put_slice_inner_contig(ods, sds, sts, :suffix)
     else
       false
+    end
+  end
+
+  defp fuse_small_n_dot_casts(stages, _nodes, _output_ids, elim, target) when target != :gpu do
+    {stages, elim}
+  end
+
+  defp fuse_small_n_dot_casts(stages, nodes, output_ids, elim, :gpu) do
+    consumers = count_stage_consumers(stages)
+    indexed = Enum.with_index(stages)
+
+    match =
+      Enum.find_value(indexed, fn
+        {{:dot, %{type: {:f, 32}, c1: [1], b1: [], c2: c2, b2: []} = dot}, dot_idx}
+        when c2 in [[0], [1]] ->
+          if tuple_size(dot.lhs_shape) == 2 and tuple_size(dot.rhs_shape) == 2 do
+            n = if c2 == [1], do: elem(dot.rhs_shape, 0), else: elem(dot.rhs_shape, 1)
+
+            if SymDim.static_int?(n) and n <= 512 do
+              lhs_cast =
+                if dot.lhs_type == {:f, 32} do
+                  match_half_to_f32_cast_producer(
+                    indexed,
+                    dot.lhs,
+                    dot_idx,
+                    output_ids,
+                    consumers,
+                    nodes
+                  )
+                else
+                  nil
+                end
+
+              rhs_cast =
+                if dot.rhs_type == {:f, 32} do
+                  if dot.rhs == dot.lhs do
+                    lhs_cast
+                  else
+                    match_half_to_f32_cast_producer(
+                      indexed,
+                      dot.rhs,
+                      dot_idx,
+                      output_ids,
+                      consumers,
+                      nodes
+                    )
+                  end
+                else
+                  nil
+                end
+
+              if lhs_cast != nil or rhs_cast != nil do
+                {new_lhs, new_lhs_t, drop_l, temp_l} =
+                  case lhs_cast do
+                    {orig_id, orig_t, c_idx} -> {orig_id, orig_t, [c_idx], [dot.lhs]}
+                    nil -> {dot.lhs, dot.lhs_type, [], []}
+                  end
+
+                {new_rhs, new_rhs_t, drop_r, temp_r} =
+                  case rhs_cast do
+                    {orig_id, orig_t, c_idx} ->
+                      if dot.rhs == dot.lhs do
+                        {orig_id, orig_t, [], []}
+                      else
+                        {orig_id, orig_t, [c_idx], [dot.rhs]}
+                      end
+
+                    nil ->
+                      {dot.rhs, dot.rhs_type, [], []}
+                  end
+
+                fused =
+                  {:dot,
+                   %{
+                     dot
+                     | lhs: new_lhs,
+                       lhs_type: new_lhs_t,
+                       rhs: new_rhs,
+                       rhs_type: new_rhs_t
+                   }}
+
+                %{
+                  indices: Enum.uniq(drop_l ++ drop_r),
+                  replace_idx: dot_idx,
+                  stage: fused,
+                  drop_temps: Enum.uniq(temp_l ++ temp_r)
+                }
+              end
+            end
+          end
+
+        _ ->
+          nil
+      end)
+
+    case match do
+      nil ->
+        {stages, elim}
+
+      %{indices: drop_indices, replace_idx: rep_idx, stage: fused, drop_temps: drop_temps} ->
+        drop_set = MapSet.new(drop_indices)
+
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == rep_idx -> [fused]
+              MapSet.member?(drop_set, idx) -> []
+              true -> [stage]
+            end
+          end)
+
+        new_elim = Enum.reduce(drop_temps, elim, &MapSet.put(&2, &1))
+        fuse_small_n_dot_casts(new_stages, nodes, output_ids, new_elim, :gpu)
+    end
+  end
+
+  defp match_half_to_f32_cast_producer(indexed, node_id, before_idx, output_ids, consumers, nodes) do
+    if not MapSet.member?(output_ids, node_id) and Map.get(consumers, node_id, 0) == 1 do
+      case find_stage_producing(indexed, node_id) do
+        {{:fused_elem, %{nodes: [%{op: :as_type, args: [orig_id]}], type: {:f, 32}} = st}, c_idx}
+        when c_idx < before_idx ->
+          if length(Map.get(st, :out_nodes, [st.out_node])) == 1 and st.inputs == [orig_id] do
+            orig_node = Map.fetch!(nodes, orig_id)
+
+            if orig_node.type in [{:bf, 16}, {:f, 16}] do
+              {orig_id, orig_node.type, c_idx}
+            end
+          end
+
+        _ ->
+          nil
+      end
+    end
+  end
+
+  defp fuse_topk_norm_stages(stages, _nodes, _output_ids, elim, target) when target != :gpu do
+    {stages, elim}
+  end
+
+  defp fuse_topk_norm_stages(stages, nodes, output_ids, elim, :gpu) do
+    consumers = count_stage_consumers(stages)
+    indexed = Enum.with_index(stages)
+
+    match =
+      Enum.find_value(indexed, fn
+        {{:top_k, %{norm: :none} = tk}, tk_idx} when tk.input_type in @fast_float_types ->
+          if not MapSet.member?(output_ids, tk.val_node) do
+            match_topk_norm_from(indexed, tk, tk_idx, nodes, output_ids, consumers)
+          end
+
+        _ ->
+          nil
+      end)
+
+    case match do
+      nil ->
+        {stages, elim}
+
+      %{indices: drop_indices, replace_idx: rep_idx, stage: fused, drop_temps: drop_temps} ->
+        drop_set = MapSet.new(drop_indices)
+
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == rep_idx -> [fused]
+              MapSet.member?(drop_set, idx) -> []
+              true -> [stage]
+            end
+          end)
+
+        new_elim = Enum.reduce(drop_temps, elim, &MapSet.put(&2, &1))
+        fuse_topk_norm_stages(new_stages, nodes, output_ids, new_elim, :gpu)
+    end
+  end
+
+  defp match_topk_norm_from(indexed, tk, tk_idx, nodes, output_ids, consumers) do
+    # Check optional sole-consumer as_type(val_node, :f32) before softmax / sum-normalize.
+    candidates =
+      case Map.get(consumers, tk.val_node, 0) do
+        1 ->
+          direct = [{tk.val_node, tk.val_type, tk_idx, [], [tk.val_node]}]
+
+          cast_cand =
+            case find_sole_consumer_stage(indexed, tk.val_node, tk_idx) do
+              {{:fused_elem, %{nodes: [%{op: :as_type, args: [v_in]}], type: {:f, 32}} = cast_st},
+               cast_idx}
+              when v_in == tk.val_node ->
+                if length(Map.get(cast_st, :out_nodes, [cast_st.out_node])) == 1 and
+                     cast_st.inputs == [tk.val_node] and
+                     not MapSet.member?(output_ids, cast_st.out_node) do
+                  [
+                    {cast_st.out_node, {:f, 32}, cast_idx, [cast_idx],
+                     [tk.val_node, cast_st.out_node]}
+                  ]
+                else
+                  []
+                end
+
+              _ ->
+                []
+            end
+
+          cast_cand ++ direct
+
+        2 ->
+          [{tk.val_node, tk.val_type, tk_idx, [], [tk.val_node]}]
+
+        _ ->
+          []
+      end
+
+    Enum.find_value(candidates, fn {src_id, src_t, src_idx, extra_drops, extra_temps} ->
+      case Map.get(consumers, src_id, 0) do
+        1 ->
+          case find_sole_consumer_stage(indexed, src_id, src_idx) do
+            {{:softmax, sm}, sm_idx}
+            when sm.input == src_id and sm.mask == nil and sm.scale == nil and
+                   sm.input_type == src_t and sm.type in @fast_float_types ->
+              if sm.rows == tk.rows and sm.cols == tk.k do
+                fused =
+                  {:top_k,
+                   %{
+                     tk
+                     | norm: :softmax,
+                       out_node: sm.out_node,
+                       val_node: sm.out_node,
+                       val_type: sm.type,
+                       val_shape: sm.out_shape,
+                       type: sm.type,
+                       outputs: [sm.out_node, tk.idx_node]
+                   }}
+
+                %{
+                  indices: extra_drops ++ [sm_idx],
+                  replace_idx: tk_idx,
+                  stage: fused,
+                  drop_temps: extra_temps
+                }
+              end
+
+            _ ->
+              nil
+          end
+
+        2 ->
+          src_node = Map.fetch!(nodes, src_id)
+          last_ax = tuple_size(src_node.shape) - 1
+
+          with {{:reduce, rsum}, rsum_idx} <-
+                 find_reduce_consumer(indexed, src_id, :sum, last_ax, src_t, src_idx),
+               true <- not MapSet.member?(output_ids, rsum.out_node),
+               true <- Map.get(consumers, rsum.out_node, 0) == 1,
+               {{:fused_elem, %{type: out_t} = div_st}, div_idx} <-
+                 find_sole_consumer_stage(indexed, rsum.out_node, rsum_idx),
+               true <- length(Map.get(div_st, :out_nodes, [div_st.out_node])) == 1,
+               true <- out_t == src_t or (src_t == {:f, 32} and out_t in [{:f, 16}, {:bf, 16}]),
+               true <- match_div_sum_stage?(div_st, src_id, rsum.out_node, out_t != src_t) do
+            fused =
+              {:top_k,
+               %{
+                 tk
+                 | norm: :sum,
+                   out_node: div_st.out_node,
+                   val_node: div_st.out_node,
+                   val_type: out_t,
+                   val_shape: div_st.shape,
+                   type: out_t,
+                   outputs: [div_st.out_node, tk.idx_node]
+               }}
+
+            %{
+              indices: extra_drops ++ [rsum_idx, div_idx],
+              replace_idx: tk_idx,
+              stage: fused,
+              drop_temps: extra_temps ++ [rsum.out_node]
+            }
+          else
+            _ -> nil
+          end
+
+        _ ->
+          nil
+      end
+    end)
+  end
+
+  defp fuse_weighted_combine_stages(stages, _nodes, _output_ids, elim, target)
+       when target != :gpu do
+    {stages, elim}
+  end
+
+  defp fuse_weighted_combine_stages(stages, nodes, output_ids, elim, :gpu) do
+    consumers = count_stage_consumers(stages)
+    indexed = Enum.with_index(stages)
+
+    match =
+      Enum.find_value(indexed, fn
+        {{:reduce, %{op: :sum, input_type: acc_t, type: acc_t} = red}, red_idx}
+        when acc_t in @fast_float_types ->
+          rank = tuple_size(red.input_shape)
+
+          if rank >= 2 and red.axes == [rank - 2] and
+               not MapSet.member?(output_ids, red.input) and
+               Map.get(consumers, red.input, 0) == 1 do
+            dims = Tuple.to_list(red.input_shape)
+            m_outer = dims |> Enum.take(rank - 2) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+            k_dim = Enum.at(dims, rank - 2)
+            d_dim = Enum.at(dims, rank - 1)
+
+            if not SymDim.static_eq?(m_outer, 0) and not SymDim.static_eq?(k_dim, 0) and
+                 not SymDim.static_eq?(d_dim, 0) do
+              with {{:fused_elem, mul_st}, mul_idx} <- find_stage_producing(indexed, red.input),
+                   true <- length(Map.get(mul_st, :out_nodes, [mul_st.out_node])) == 1,
+                   {:ok, x_id, x_type, w_id, w_type} <-
+                     match_weighted_mul_stage(mul_st, red.input_shape, m_outer, k_dim, nodes) do
+                post_match =
+                  if not MapSet.member?(output_ids, red.out_node) and
+                       Map.get(consumers, red.out_node, 0) == 1 do
+                    case find_sole_consumer_stage(indexed, red.out_node, red_idx) do
+                      {{:fused_elem, post_st}, post_idx} ->
+                        if length(Map.get(post_st, :out_nodes, [post_st.out_node])) == 1 do
+                          case match_combine_post_stage(
+                                 post_st,
+                                 red.out_node,
+                                 red.out_shape,
+                                 acc_t,
+                                 nodes
+                               ) do
+                            {:ok, res_id, res_t, out_id, out_t, out_shape} ->
+                              {post_idx, res_id, res_t, out_id, out_t, out_shape, post_st.id}
+
+                            :error ->
+                              nil
+                          end
+                        end
+
+                      _ ->
+                        nil
+                    end
+                  end
+
+                case post_match do
+                  {post_idx, res_id, res_t, out_id, out_t, out_shape, stage_id} ->
+                    fused =
+                      {:weighted_combine,
+                       %{
+                         id: stage_id,
+                         out_node: out_id,
+                         x: x_id,
+                         x_type: x_type,
+                         weights: w_id,
+                         weights_type: w_type,
+                         residual: res_id,
+                         res_type: res_t,
+                         m_outer: m_outer,
+                         k: k_dim,
+                         d: d_dim,
+                         out_shape: out_shape,
+                         type: out_t,
+                         size: Types.shape_size(out_shape)
+                       }}
+
+                    %{
+                      indices: [mul_idx, red_idx],
+                      replace_idx: post_idx,
+                      stage: fused,
+                      drop_temps: [red.input, red.out_node]
+                    }
+
+                  nil ->
+                    fused =
+                      {:weighted_combine,
+                       %{
+                         id: red.id,
+                         out_node: red.out_node,
+                         x: x_id,
+                         x_type: x_type,
+                         weights: w_id,
+                         weights_type: w_type,
+                         residual: nil,
+                         res_type: nil,
+                         m_outer: m_outer,
+                         k: k_dim,
+                         d: d_dim,
+                         out_shape: red.out_shape,
+                         type: red.type,
+                         size: Types.shape_size(red.out_shape)
+                       }}
+
+                    %{
+                      indices: [mul_idx],
+                      replace_idx: red_idx,
+                      stage: fused,
+                      drop_temps: [red.input]
+                    }
+                end
+              else
+                _ -> nil
+              end
+            end
+          end
+
+        _ ->
+          nil
+      end)
+
+    case match do
+      nil ->
+        {stages, elim}
+
+      %{indices: drop_indices, replace_idx: rep_idx, stage: fused, drop_temps: drop_temps} ->
+        drop_set = MapSet.new(drop_indices)
+
+        new_stages =
+          stages
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == rep_idx -> [fused]
+              MapSet.member?(drop_set, idx) -> []
+              true -> [stage]
+            end
+          end)
+
+        new_elim = Enum.reduce(drop_temps, elim, &MapSet.put(&2, &1))
+        fuse_weighted_combine_stages(new_stages, nodes, output_ids, new_elim, :gpu)
+    end
+  end
+
+  defp match_weighted_mul_stage(
+         %{nodes: st_nodes, out_node: out_id, inputs: inputs},
+         in_shape,
+         m_outer,
+         k_dim,
+         all_nodes
+       ) do
+    smap = Map.new(st_nodes, &{&1.id, &1})
+
+    case Map.get(smap, out_id) do
+      %{op: :multiply, args: [a, b]} ->
+        match_weighted_mul_pair(a, b, smap, inputs, in_shape, m_outer, k_dim, all_nodes) ||
+          match_weighted_mul_pair(b, a, smap, inputs, in_shape, m_outer, k_dim, all_nodes) ||
+          :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp match_weighted_mul_pair(
+         x_expr,
+         w_expr,
+         smap,
+         inputs,
+         in_shape,
+         m_outer,
+         k_dim,
+         all_nodes
+       ) do
+    with {:ok, x_id, x_type} <- extract_combine_x(x_expr, smap, in_shape, all_nodes),
+         {:ok, w_id, w_type} <-
+           extract_combine_w(w_expr, smap, in_shape, m_outer, k_dim, all_nodes),
+         true <- Enum.sort(inputs) == Enum.sort(Enum.uniq([x_id, w_id])) do
+      {:ok, x_id, x_type, w_id, w_type}
+    else
+      _ -> nil
+    end
+  end
+
+  defp extract_combine_x(expr_id, smap, in_shape, all_nodes) do
+    x_id =
+      case Map.get(smap, expr_id) do
+        nil -> expr_id
+        %{op: :as_type, args: [inner]} -> if(Map.has_key?(smap, inner), do: nil, else: inner)
+        _ -> nil
+      end
+
+    if x_id != nil do
+      x_node = Map.fetch!(all_nodes, x_id)
+
+      if x_node.shape == in_shape and x_node.type in @fast_float_types do
+        {:ok, x_id, x_node.type}
+      else
+        :error
+      end
+    else
+      :error
+    end
+  end
+
+  defp extract_combine_w(expr_id, smap, in_shape, m_outer, k_dim, all_nodes) do
+    rank = tuple_size(in_shape)
+
+    bcast_node =
+      case Map.get(smap, expr_id) do
+        %{op: :as_type, args: [inner]} -> Map.get(smap, inner)
+        node -> node
+      end
+
+    case bcast_node do
+      %{op: :broadcast, args: [b_src], axes: b_axes} ->
+        b_src_node = Map.get(smap, b_src) || Map.fetch!(all_nodes, b_src)
+
+        axes_ok? =
+          (b_src_node.shape == put_elem(in_shape, rank - 1, 1) and
+             b_axes == Enum.to_list(0..(rank - 1)//1)) or
+            (b_src_node.shape == Tuple.delete_at(in_shape, rank - 1) and
+               b_axes == Enum.to_list(0..(rank - 2)//1))
+
+        if axes_ok? do
+          w_id = unwrap_combine_w_leaf(b_src, smap)
+
+          if w_id != nil do
+            w_node = Map.fetch!(all_nodes, w_id)
+
+            if w_node.type in @fast_float_types and
+                 Types.shape_size(w_node.shape) == SymDim.mul(m_outer, k_dim) do
+              {:ok, w_id, w_node.type}
+            else
+              :error
+            end
+          else
+            :error
+          end
+        else
+          :error
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp unwrap_combine_w_leaf(id, smap) do
+    case Map.get(smap, id) do
+      nil ->
+        id
+
+      %{op: op, args: [inner]} when op in [:as_type, :reshape] ->
+        unwrap_combine_w_leaf(inner, smap)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp match_combine_post_stage(
+         %{nodes: st_nodes, out_node: out_id, inputs: inputs, type: out_t, shape: out_shape},
+         red_out_id,
+         red_out_shape,
+         acc_t,
+         all_nodes
+       ) do
+    smap = Map.new(st_nodes, &{&1.id, &1})
+
+    if out_t not in @fast_float_types or out_shape != red_out_shape do
+      :error
+    else
+      case Map.get(smap, out_id) do
+        %{op: :as_type, args: [^red_out_id]} when inputs == [red_out_id] ->
+          {:ok, nil, nil, out_id, out_t, out_shape}
+
+        node ->
+          add_node =
+            case node do
+              %{op: :as_type, args: [inner]} -> Map.get(smap, inner)
+              %{op: :add} = a -> a
+              _ -> nil
+            end
+
+          case add_node do
+            %{op: :add, args: [u, v], type: add_t}
+            when add_t == {:f, 32} or (add_t == acc_t and add_t == out_t) ->
+              match_combine_add_pair(u, v, red_out_id, red_out_shape, smap, inputs, all_nodes) ||
+                match_combine_add_pair(v, u, red_out_id, red_out_shape, smap, inputs, all_nodes) ||
+                :error
+
+            _ ->
+              :error
+          end
+          |> case do
+            {:ok, res_id, res_t} -> {:ok, res_id, res_t, out_id, out_t, out_shape}
+            _ -> :error
+          end
+      end
+    end
+  end
+
+  defp match_combine_add_pair(
+         red_expr,
+         res_expr,
+         red_out_id,
+         red_out_shape,
+         smap,
+         inputs,
+         all_nodes
+       ) do
+    red_ok? =
+      case Map.get(smap, red_expr) do
+        nil -> red_expr == red_out_id
+        %{op: :as_type, args: [^red_out_id]} -> true
+        _ -> false
+      end
+
+    res_id =
+      case Map.get(smap, res_expr) do
+        nil -> res_expr
+        %{op: :as_type, args: [inner]} -> if(Map.has_key?(smap, inner), do: nil, else: inner)
+        _ -> nil
+      end
+
+    if red_ok? and res_id != nil and res_id != red_out_id and
+         Enum.sort(inputs) == Enum.sort([red_out_id, res_id]) do
+      res_node = Map.fetch!(all_nodes, res_id)
+
+      if res_node.shape == red_out_shape and res_node.type in @fast_float_types do
+        {:ok, res_id, res_node.type}
+      end
     end
   end
 
@@ -9011,6 +9770,7 @@ defmodule DarkFlameMaster.Graph do
   defp stage_output_ids({:qkv_post, st}), do: st.outputs
   defp stage_output_ids({:eigh, st}), do: st.outputs
   defp stage_output_ids({:svd, st}), do: st.outputs
+  defp stage_output_ids({:top_k, st}), do: st.outputs
   defp stage_output_ids({:quant_quantize, st}), do: st.outputs
   defp stage_output_ids({:cond, st}), do: st.outputs
   defp stage_output_ids({:while, st}), do: st.outputs

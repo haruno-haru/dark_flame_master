@@ -47,6 +47,93 @@ defmodule DarkFlameMaster.MoeGatherMatMulTest do
 
       Nx.as_type(Nx.as_type(x, :f32) + combined, Nx.type(x))
     end
+
+    defn topk_raw(x, opts \\ []) do
+      Nx.top_k(x, k: opts[:k])
+    end
+
+    defn topk_only_idx(x, opts \\ []) do
+      {_v, i} = Nx.top_k(x, k: opts[:k])
+      i
+    end
+
+    defn topk_only_vals(x, opts \\ []) do
+      {v, _i} = Nx.top_k(x, k: opts[:k])
+      v
+    end
+
+    defn topk_softmax(x, opts \\ []) do
+      {v, i} = Nx.top_k(x, k: opts[:k])
+      shifted = v - Nx.reduce_max(v, axes: [-1], keep_axes: true)
+      exps = Nx.exp(shifted)
+      w = exps / Nx.sum(exps, axes: [-1], keep_axes: true)
+      {Nx.new_axis(w, -1), i}
+    end
+
+    defn topk_cast_softmax_cast(x, opts \\ []) do
+      {v, i} = Nx.top_k(x, k: opts[:k])
+      vf = Nx.as_type(v, :f32)
+      shifted = vf - Nx.reduce_max(vf, axes: [-1], keep_axes: true)
+      exps = Nx.exp(shifted)
+      w = Nx.as_type(exps / Nx.sum(exps, axes: [-1], keep_axes: true), Nx.type(x))
+      {Nx.new_axis(w, -1), i}
+    end
+
+    defn topk_sum_norm(x, opts \\ []) do
+      {v, i} = Nx.top_k(x, k: opts[:k])
+      w = v / Nx.sum(v, axes: [-1], keep_axes: true)
+      {w, i}
+    end
+
+    defn router_proj_softmax(x, w_router, opts \\ []) do
+      logits = Nx.dot(Nx.as_type(x, :f32), [1], Nx.as_type(w_router, :f32), [1])
+      {v, i} = Nx.top_k(logits, k: opts[:k])
+      shifted = v - Nx.reduce_max(v, axes: [-1], keep_axes: true)
+      exps = Nx.exp(shifted)
+      w = exps / Nx.sum(exps, axes: [-1], keep_axes: true)
+      {Nx.new_axis(w, -1), i}
+    end
+
+    defn small_softmax_newaxis(x) do
+      shifted = x - Nx.reduce_max(x, axes: [-1], keep_axes: true)
+      exps = Nx.exp(shifted)
+      Nx.new_axis(exps / Nx.sum(exps, axes: [-1], keep_axes: true), -1)
+    end
+
+    defn combine_plain(x, w) do
+      Nx.sum(Nx.as_type(x, :f32) * Nx.new_axis(w, -1), axes: [-2])
+    end
+
+    defn combine_cast(x, w) do
+      Nx.as_type(Nx.sum(Nx.as_type(x, :f32) * Nx.new_axis(w, -1), axes: [-2]), Nx.type(x))
+    end
+
+    defn combine_residual(x, w, res) do
+      combined = Nx.sum(Nx.as_type(x, :f32) * Nx.new_axis(w, -1), axes: [-2])
+      Nx.as_type(Nx.as_type(res, :f32) + combined, Nx.type(res))
+    end
+
+    defn three_sibling_gather(x, w_gate, w_up, w_down, rhs_idx, opts \\ []) do
+      opts = keyword!(opts, sorted_indices: false)
+      sorted? = opts[:sorted_indices]
+      g = Quantization.gather_matmul(x, w_gate, rhs_idx, sorted_indices: sorted?)
+      u = Quantization.gather_matmul(x, w_up, rhs_idx, sorted_indices: sorted?)
+      act = Nx.as_type(Nx.as_type(g, :f32) + Nx.as_type(u, :f32), Nx.type(x))
+      Quantization.gather_matmul(act, w_down, rhs_idx, sorted_indices: sorted?)
+    end
+
+    defn two_sibling_lhs_gather(x, w1, w2, rhs_idx, lhs_idx, opts \\ []) do
+      opts = keyword!(opts, sorted_indices: false)
+      sorted? = opts[:sorted_indices]
+
+      a =
+        Quantization.gather_matmul(x, w1, rhs_idx, lhs_indices: lhs_idx, sorted_indices: sorted?)
+
+      b =
+        Quantization.gather_matmul(x, w2, rhs_idx, lhs_indices: lhs_idx, sorted_indices: sorted?)
+
+      Nx.as_type(Nx.as_type(a, :f32) + Nx.as_type(b, :f32), Nx.type(x))
+    end
   end
 
   defp rand_tensor(seed, shape, type, scale \\ 0.35) do
@@ -1082,6 +1169,457 @@ defmodule DarkFlameMaster.MoeGatherMatMulTest do
       gpu36 = gpu_dyn.(to_gpu(x36), wr_g, wg_g, wu_g, wd_g)
       assert_close(Nx.slice_along_axis(gpu36, 17, 1, axis: 0), ref36_mid, 1.3e-1, 5.0e-2)
       assert_close(gpu36, cpu36, 1.3e-1, 5.0e-2)
+    end
+  end
+
+  describe "fused GPU router, top_k, and small-K softmax" do
+    test "fuses router dot casts, top_k normalization, and small-K softmax in GPU graph IR" do
+      # Small-K softmax + trailing reshape fuses on both CPU and GPU
+      for device <- [:cpu, :gpu], cols <- [1, 3, 8] do
+        tmpl = Nx.template({4, cols}, :f32)
+        g_sm = DarkFlameMaster.to_graph(&MoeOps.small_softmax_newaxis/1, [tmpl], device: device)
+
+        assert Enum.map(g_sm.stages, &elem(&1, 0)) == [:softmax]
+      end
+
+      # Router dot + top_k + softmax + reshape fuses into [:dot, :top_k] with zero f32 weight cast temp
+      g_r =
+        DarkFlameMaster.to_graph(
+          fn x, w -> MoeOps.router_proj_softmax(x, w, k: 8) end,
+          [Nx.template({4, 2048}, :bf16), Nx.template({128, 2048}, :bf16)],
+          device: :gpu
+        )
+
+      assert Enum.map(g_r.stages, &elem(&1, 0)) == [:dot, :top_k]
+      [{:dot, dot_st}, {:top_k, tk_st}] = g_r.stages
+      assert dot_st.lhs_type == {:bf, 16}
+      assert dot_st.rhs_type == {:bf, 16}
+      assert dot_st.type == {:f, 32}
+      assert tk_st.norm == :softmax
+      assert tk_st.val_shape == {4, 8, 1}
+      assert Enum.all?(g_r.temp_buffers, fn tmp -> tmp.bytes < 512_000 end)
+
+      # Sum-normalized top_k fuses into a single :top_k stage with norm: :sum
+      g_sum =
+        DarkFlameMaster.to_graph(
+          fn x -> MoeOps.topk_sum_norm(x, k: 4) end,
+          [Nx.template({4, 65}, :f32)],
+          device: :gpu
+        )
+
+      assert [{:top_k, %{norm: :sum, k: 4}}] = g_sum.stages
+    end
+
+    @tag :gpu
+    test "matches Nx.BinaryBackend across k=1,2,4,8,16, odd E, ties, NaN/Inf, dtypes, and dynamic M" do
+      # Sweep k in [1, 2, 4, 8, 16] across odd/even E covering warp (<=256) and block (>256) paths
+      cases = [
+        {1, 1, 5, :f32},
+        {2, 4, 7, :bf16},
+        {4, 3, 13, :f16},
+        {8, 5, 129, :f32},
+        {16, 4, 256, :f32},
+        {4, 3, 257, :f32},
+        {16, 2, 300, :bf16},
+        {8, 3, 65, :s32},
+        {4, 2, 33, :u32}
+      ]
+
+      for {k, rows, cols, dt} <- cases do
+        x =
+          if dt in [:s32, :u32] do
+            rand_indices(1000 + k * 17 + cols, {rows, cols}, 1000, dt)
+          else
+            rand_tensor(1000 + k * 17 + cols, {rows, cols}, dt, 2.0)
+          end
+
+        fun = fn t -> MoeOps.topk_raw(t, k: k) end
+        {ref_v, ref_i} = Nx.top_k(x, k: k)
+        jit_gpu = DarkFlameMaster.jit(fun, device: :gpu)
+        {got_v, got_i} = jit_gpu.(to_gpu(x))
+
+        assert_close(got_v, ref_v, 0.0, 0.0)
+        assert Nx.to_flat_list(Nx.backend_copy(got_i, Nx.BinaryBackend)) == Nx.to_flat_list(ref_i)
+      end
+
+      # 1D and 3D ranks + single-output consumption
+      x1d = rand_tensor(1201, {13}, :f32, 1.5)
+      {rv1, ri1} = Nx.top_k(x1d, k: 5)
+
+      {gv1, gi1} =
+        DarkFlameMaster.jit(fn t -> MoeOps.topk_raw(t, k: 5) end, device: :gpu).(to_gpu(x1d))
+
+      assert_close(gv1, rv1, 0.0, 0.0)
+      assert Nx.to_flat_list(Nx.backend_copy(gi1, Nx.BinaryBackend)) == Nx.to_flat_list(ri1)
+
+      x3d = rand_tensor(1202, {2, 3, 65}, :f32, 1.5)
+      {rv3, ri3} = Nx.top_k(x3d, k: 4)
+
+      gi_only =
+        DarkFlameMaster.jit(fn t -> MoeOps.topk_only_idx(t, k: 4) end, device: :gpu).(to_gpu(x3d))
+
+      gv_only =
+        DarkFlameMaster.jit(fn t -> MoeOps.topk_only_vals(t, k: 4) end, device: :gpu).(
+          to_gpu(x3d)
+        )
+
+      assert Nx.to_flat_list(Nx.backend_copy(gi_only, Nx.BinaryBackend)) == Nx.to_flat_list(ri3)
+      assert_close(gv_only, rv3, 0.0, 0.0)
+
+      # Exact tie-breaking and NaN/Inf ordering on both warp (E=13) and block (E=270) regimes
+      nan = :nan
+      inf = :infinity
+      ninf = :neg_infinity
+
+      tie_rows = [
+        [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        [-2.0, 5.0, nan, 5.0, inf, nan, -0.0, 0.0, ninf, 5.0, inf, -1.0, 3.0],
+        [ninf, ninf, ninf, ninf, ninf, ninf, ninf, ninf, ninf, ninf, ninf, ninf, ninf]
+      ]
+
+      x_tie_warp = Nx.tensor(tie_rows, type: :f32)
+      {rv_tw, ri_tw} = Nx.top_k(x_tie_warp, k: 8)
+
+      {gv_tw, gi_tw} =
+        DarkFlameMaster.jit(fn t -> MoeOps.topk_raw(t, k: 8) end, device: :gpu).(
+          to_gpu(x_tie_warp)
+        )
+
+      assert Nx.to_flat_list(Nx.backend_copy(gi_tw, Nx.BinaryBackend)) == Nx.to_flat_list(ri_tw)
+      assert Nx.to_flat_list(Nx.backend_copy(gv_tw, Nx.BinaryBackend)) == Nx.to_flat_list(rv_tw)
+
+      pad257 = List.duplicate(-10.0, 257)
+      x_tie_blk = Nx.tensor(Enum.map(tie_rows, &(&1 ++ pad257)), type: :f32)
+      {rv_tb, ri_tb} = Nx.top_k(x_tie_blk, k: 8)
+
+      {gv_tb, gi_tb} =
+        DarkFlameMaster.jit(fn t -> MoeOps.topk_raw(t, k: 8) end, device: :gpu).(
+          to_gpu(x_tie_blk)
+        )
+
+      assert Nx.to_flat_list(Nx.backend_copy(gi_tb, Nx.BinaryBackend)) == Nx.to_flat_list(ri_tb)
+      assert Nx.to_flat_list(Nx.backend_copy(gv_tb, Nx.BinaryBackend)) == Nx.to_flat_list(rv_tb)
+
+      # Softmax, bf16-cast-softmax-cast, and sum-norm parity (warp & block)
+      for cols <- [37, 275] do
+        x_f32 = rand_tensor(1300 + cols, {5, cols}, :f32, 1.5)
+        fn_sm = fn t -> MoeOps.topk_softmax(t, k: 6) end
+        {rw, ri} = Nx.Defn.jit(fn_sm, compiler: Nx.Defn.Evaluator).(x_f32)
+        {gw, gi} = DarkFlameMaster.jit(fn_sm, device: :gpu).(to_gpu(x_f32))
+        assert_close(gw, rw, 1.0e-5, 1.0e-5)
+        assert Nx.to_flat_list(Nx.backend_copy(gi, Nx.BinaryBackend)) == Nx.to_flat_list(ri)
+
+        x_pos = Nx.add(Nx.abs(x_f32), 0.1)
+        fn_sn = fn t -> MoeOps.topk_sum_norm(t, k: 5) end
+        {rw2, ri2} = Nx.Defn.jit(fn_sn, compiler: Nx.Defn.Evaluator).(x_pos)
+        {gw2, gi2} = DarkFlameMaster.jit(fn_sn, device: :gpu).(to_gpu(x_pos))
+        assert_close(gw2, rw2, 1.0e-5, 1.0e-5)
+        assert Nx.to_flat_list(Nx.backend_copy(gi2, Nx.BinaryBackend)) == Nx.to_flat_list(ri2)
+      end
+
+      x_bf = rand_tensor(1350, {4, 65}, :bf16, 1.5)
+      fn_bf = fn t -> MoeOps.topk_cast_softmax_cast(t, k: 4) end
+      {rw_bf, ri_bf} = Nx.Defn.jit(fn_bf, compiler: Nx.Defn.Evaluator).(x_bf)
+      {gw_bf, gi_bf} = DarkFlameMaster.jit(fn_bf, device: :gpu).(to_gpu(x_bf))
+      assert_close(gw_bf, rw_bf, 1.0e-2, 2.0e-2)
+      assert Nx.to_flat_list(Nx.backend_copy(gi_bf, Nx.BinaryBackend)) == Nx.to_flat_list(ri_bf)
+
+      # Dynamic symbolic M fused router (bf16/f16/f32, odd K and aligned K) in a single binary
+      for {dt, k_dim} <- [{:bf16, 128}, {:f16, 67}, {:f32, 64}] do
+        w_r = rand_tensor(1400 + k_dim, {37, k_dim}, dt, 0.15)
+        w_r_g = to_gpu(w_r)
+        fn_r = fn x, w -> MoeOps.router_proj_softmax(x, w, k: 5) end
+        eval_r = Nx.Defn.jit(fn_r, compiler: Nx.Defn.Evaluator)
+        gpu_r = DarkFlameMaster.jit(fn_r, device: :gpu, dynamic: [{0, 0, :m}])
+
+        for m <- [1, 4, 17, 64] do
+          x_m = rand_tensor(1450 + m + k_dim, {m, k_dim}, dt, 0.5)
+          {rw_m, ri_m} = eval_r.(x_m, w_r)
+          {gw_m, gi_m} = gpu_r.(to_gpu(x_m), w_r_g)
+          assert_close(gw_m, rw_m, 2.0e-4, 2.0e-4)
+          assert Nx.to_flat_list(Nx.backend_copy(gi_m, Nx.BinaryBackend)) == Nx.to_flat_list(ri_m)
+        end
+      end
+    end
+  end
+
+  describe "fused GPU vec4 weighted combine" do
+    test "fuses weighted multiply-sum (+ residual/cast) with zero f32 expanded temp buffer" do
+      g_res =
+        DarkFlameMaster.to_graph(
+          &MoeOps.combine_residual/3,
+          [
+            Nx.template({64, 8, 2048}, :bf16),
+            Nx.template({64, 8}, :f32),
+            Nx.template({64, 2048}, :bf16)
+          ],
+          device: :gpu
+        )
+
+      assert [
+               {:view_alias, _},
+               {:weighted_combine, %{residual: res_id, x_type: {:bf, 16}, type: {:bf, 16}}}
+             ] = g_res.stages
+
+      assert res_id != nil
+      assert g_res.temp_buffers == []
+
+      g_plain =
+        DarkFlameMaster.to_graph(
+          &MoeOps.combine_plain/2,
+          [Nx.template({16, 4, 129}, :f16), Nx.template({16, 4}, :f32)],
+          device: :gpu
+        )
+
+      assert [
+               {:view_alias, _},
+               {:weighted_combine, %{residual: nil, x_type: {:f, 16}, type: {:f, 32}}}
+             ] = g_plain.stages
+
+      assert g_plain.temp_buffers == []
+    end
+
+    @tag :gpu
+    test "matches Nx.BinaryBackend across D%4==0 and D%4!=0, bf16/f16/f32, residual, dynamic M, and donation" do
+      for {dt, m, k, d} <- [
+            {:bf16, 1, 1, 1},
+            {:bf16, 4, 8, 13},
+            {:f16, 5, 3, 129},
+            {:f32, 3, 16, 67},
+            {:bf16, 16, 8, 512},
+            {:f16, 8, 4, 256}
+          ] do
+        x = rand_tensor(2000 + d + k, {m, k, d}, dt, 0.5)
+        w = rand_tensor(2100 + d + k, {m, k}, :f32, 0.3)
+        res = rand_tensor(2200 + d + k, {m, d}, dt, 0.5)
+        {atol, rtol} = dtype_tols(dt)
+
+        for {fun, args, t_atol, t_rtol} <- [
+              {&MoeOps.combine_plain/2, [x, w], 1.0e-4, 1.0e-4},
+              {&MoeOps.combine_cast/2, [x, w], atol, rtol},
+              {&MoeOps.combine_residual/3, [x, w, res], atol, rtol}
+            ] do
+          ref = Nx.Defn.jit(fun, compiler: Nx.Defn.Evaluator) |> apply(args)
+          got = DarkFlameMaster.jit(fun, device: :gpu) |> apply(Enum.map(args, &to_gpu/1))
+          assert_close(got, ref, t_atol, t_rtol)
+        end
+      end
+
+      # Dynamic symbolic M + in-place buffer donation of residual tensor
+      gpu_dyn =
+        DarkFlameMaster.jit(&MoeOps.combine_residual/3,
+          device: :gpu,
+          dynamic: [{0, 0, :m}, {1, 0, :m}, {2, 0, :m}]
+        )
+
+      eval_res = Nx.Defn.jit(&MoeOps.combine_residual/3, compiler: Nx.Defn.Evaluator)
+
+      for m <- [1, 3, 19, 64] do
+        x = rand_tensor(2300 + m, {m, 8, 131}, :bf16, 0.4)
+        w = rand_tensor(2400 + m, {m, 8}, :f32, 0.25)
+        res = rand_tensor(2500 + m, {m, 131}, :bf16, 0.4)
+        ref = eval_res.(x, w, res)
+        got = gpu_dyn.(to_gpu(x), to_gpu(w), to_gpu(res))
+        assert_close(got, ref, 2.0e-2, 2.0e-2)
+      end
+
+      # Verify residual buffer donation runs in-place (zero new output allocation)
+      x_d = to_gpu(rand_tensor(2601, {16, 8, 256}, :bf16, 0.4))
+      w_d = to_gpu(rand_tensor(2602, {16, 8}, :f32, 0.25))
+      res_cpu = rand_tensor(2603, {16, 256}, :bf16, 0.4)
+
+      ref_d =
+        eval_res.(
+          Nx.backend_copy(x_d, Nx.BinaryBackend),
+          Nx.backend_copy(w_d, Nx.BinaryBackend),
+          res_cpu
+        )
+
+      res_g = to_gpu(res_cpu)
+
+      step_don =
+        DarkFlameMaster.compile(
+          &MoeOps.combine_residual/3,
+          [
+            Nx.template({16, 8, 256}, :bf16),
+            Nx.template({16, 8}, :f32),
+            Nx.donatable(Nx.template({16, 256}, :bf16))
+          ],
+          device: :gpu
+        )
+
+      {:ok, info_before} = GPU.memory_info(device_id: 0)
+      out_d = step_don.(x_d, w_d, Nx.donatable(res_g))
+      {:ok, info_after} = GPU.memory_info(device_id: 0)
+      assert info_after.live_bytes == info_before.live_bytes
+      assert info_after.alloc_seq == info_before.alloc_seq
+      assert_close(out_d, ref_d, 2.0e-2, 2.0e-2)
+      Nx.backend_deallocate(x_d)
+      Nx.backend_deallocate(w_d)
+      Nx.backend_deallocate(out_d)
+    end
+  end
+
+  describe "shared GPU sort and compact tile schedule across sibling gather_matmuls" do
+    test "emits a single sort launch for three sibling gather_matmuls and dispatches BM=32 vs BM=64 on Metal 4" do
+      e = 128
+      wr = Nx.template({e, 2048}, :bf16)
+
+      wg =
+        Quantization.new(
+          Nx.template({e, 768, 256}, :u32),
+          Nx.template({e, 768, 32}, :bf16),
+          Nx.template({e, 768, 32}, :bf16),
+          bits: 4,
+          group_size: 64,
+          mode: :affine
+        )
+
+      wd =
+        Quantization.new(
+          Nx.template({e, 2048, 96}, :u32),
+          Nx.template({e, 2048, 12}, :bf16),
+          Nx.template({e, 2048, 12}, :bf16),
+          bits: 4,
+          group_size: 64,
+          mode: :affine
+        )
+
+      block_fn = fn x, w_r, w_g, w_u, w_d -> MoeOps.moe_block(x, w_r, w_g, w_u, w_d, top_k: 8) end
+
+      for {m, expected_mma} <- [
+            {128, "_dfm_gpu_moe_gemm_w4_apple_m5_bm32["},
+            {512, "_dfm_gpu_moe_gemm_w4_apple_m5["}
+          ] do
+        g =
+          DarkFlameMaster.to_graph(
+            block_fn,
+            [Nx.template({m, 2048}, :bf16), wr, wg, wg, wd],
+            device: :gpu,
+            target_accelerator: "apple-m5-metal4"
+          )
+
+        src = Codegen.generate(g, device: :gpu, target_accelerator: "apple-m5-metal4")
+
+        # Count cached sort kernel compilation and actual sort launches in dfm_gpu_exec
+        [_defs, run_body] = String.split(src, "def dfm_gpu_exec(", parts: 2)
+
+        sort_compile_refs =
+          Regex.scan(~r/var _f_\d+ = ctx\.compile_function\[_dfm_gpu_moe_sort_1cta\[/, src)
+
+        assert length(sort_compile_refs) == 1
+
+        # Exact 1 sort launch in _dfm_gpu_run across gate, up, and down (8 total launches)
+        enq_calls = Regex.scan(~r/ctx\[\]\.enqueue_function\(_fp_(\d+)\[\]/, run_body)
+        assert length(enq_calls) == 8
+
+        sort_fn_idx =
+          Regex.run(~r/var _f_(\d+) = ctx\.compile_function\[_dfm_gpu_moe_sort_1cta\[/, src)
+          |> Enum.at(1)
+
+        sort_invocations =
+          Enum.count(enq_calls, fn [_, idx] -> idx == sort_fn_idx end)
+
+        assert sort_invocations == 1
+        assert String.contains?(src, expected_mma)
+      end
+    end
+
+    @tag :gpu
+    test "shared sort across 3 sibling gather_matmuls preserves exact 0.0 OOB contract across BM=32, BM=64, odd N, and sorted_indices" do
+      # Case 1: BM=32 regime (E=32, M=32, T=8 -> pairs=256, pairs/E=8 <= 12) + odd N=65 on down_proj
+      # Case 2: BM=64 regime (E=16, M=48, T=8 -> pairs=384, pairs/E=24 > 12) + aligned N=128
+      for {e, m, t, n_inter, n_out, k_in, seed} <- [
+            {32, 32, 8, 64, 65, 64, 3001},
+            {16, 48, 8, 128, 128, 128, 3002}
+          ] do
+        wg = fast_random_qw(seed, {e, n_inter, k_in}, :bf16, 4, 64, :affine)
+        wu = fast_random_qw(seed + 1, {e, n_inter, k_in}, :bf16, 4, 64, :affine)
+        wd = fast_random_qw(seed + 2, {e, n_out, n_inter}, :bf16, 4, 64, :affine)
+        x = rand_tensor(seed + 3, {m, k_in}, :bf16, 0.35)
+
+        total_p = m * t
+
+        oob_rhs =
+          for i <- 0..(total_p - 1) do
+            case rem(i, 11) do
+              0 -> -1
+              1 -> e
+              2 -> -99
+              3 -> e + 7
+              _ -> rem(i * 5 + 3, e)
+            end
+          end
+          |> Nx.tensor(type: :s32)
+          |> Nx.reshape({m, t})
+
+        dirty_gpu_pool!(524_288)
+        jit_3 = DarkFlameMaster.jit(&MoeOps.three_sibling_gather/5, device: :gpu)
+        got = jit_3.(to_gpu(x), to_gpu(wg), to_gpu(wu), to_gpu(wd), to_gpu(oob_rhs))
+
+        eval_3 = Nx.Defn.jit(&MoeOps.three_sibling_gather/5, compiler: Nx.Defn.Evaluator)
+        ref = eval_3.(x, wg, wu, wd, oob_rhs)
+        assert_close(got, ref, 8.0e-2, 4.0e-2)
+
+        # Every OOB entry must be exact 0.0 (zero pooled VRAM garbage)
+        got_cpu = Nx.backend_copy(got, Nx.BinaryBackend)
+
+        for i <- 0..(total_p - 1), rem(i, 11) in 0..3 do
+          mi = div(i, t)
+          ti = rem(i, t)
+          assert_close(got_cpu[mi][ti], Nx.broadcast(0.0, {n_out}), 0.0, 0.0)
+        end
+      end
+
+      # Shared sort with sorted_indices: true + lhs_indices + prefix/suffix OOB + corrupted unsorted fallback
+      e = 16
+      m = 32
+      t = 8
+      w1 = fast_random_qw(3101, {e, 64, 64}, :bf16, 4, 64, :affine)
+      w2 = fast_random_qw(3102, {e, 64, 64}, :bf16, 4, 64, :affine)
+      x = rand_tensor(3103, {m, 64}, :bf16, 0.35)
+
+      sorted_rhs =
+        (List.duplicate(-1, 16) ++
+           Enum.map(0..223, &div(&1, 14)) ++ List.duplicate(e + 3, 16))
+        |> Nx.tensor(type: :s32)
+        |> Nx.reshape({m, t})
+
+      lhs_idx =
+        for i <- 0..(m * t - 1) do
+          if rem(i, 13) == 0, do: -1, else: rem(i, m)
+        end
+        |> Nx.tensor(type: :s32)
+        |> Nx.reshape({m, t})
+
+      fn_s = fn x_t, a, b, r, l ->
+        MoeOps.two_sibling_lhs_gather(x_t, a, b, r, l, sorted_indices: true)
+      end
+
+      jit_s = DarkFlameMaster.jit(fn_s, device: :gpu)
+      eval_s = Nx.Defn.jit(fn_s, compiler: Nx.Defn.Evaluator)
+
+      dirty_gpu_pool!(524_288)
+      got_s = jit_s.(to_gpu(x), to_gpu(w1), to_gpu(w2), to_gpu(sorted_rhs), to_gpu(lhs_idx))
+      ref_s = eval_s.(x, w1, w2, sorted_rhs, lhs_idx)
+      assert_close(got_s, ref_s, 6.0e-2, 4.0e-2)
+
+      got_s_cpu = Nx.backend_copy(got_s, Nx.BinaryBackend)
+      assert_close(got_s_cpu[0][0], Nx.broadcast(0.0, {64}), 0.0, 0.0)
+      assert_close(got_s_cpu[31][7], Nx.broadcast(0.0, {64}), 0.0, 0.0)
+
+      # Corrupted (unsorted) input passed to sorted_indices: true shared sort
+      corrupt_rhs =
+        for i <- 0..(m * t - 1) do
+          if rem(i, 7) == 0, do: -1, else: rem(e - 1 - i, e) |> abs()
+        end
+        |> Nx.tensor(type: :s32)
+        |> Nx.reshape({m, t})
+
+      dirty_gpu_pool!(524_288)
+      got_c = jit_s.(to_gpu(x), to_gpu(w1), to_gpu(w2), to_gpu(corrupt_rhs), to_gpu(lhs_idx))
+      ref_c = eval_s.(x, w1, w2, corrupt_rhs, lhs_idx)
+      assert_close(got_c, ref_c, 6.0e-2, 4.0e-2)
     end
   end
 end

@@ -148,8 +148,33 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if(String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w8["),
           do: emit_gpu_moe_gemm_w8_helper()
         ),
+        if(
+          String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5[") or
+            String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5_bm32["),
+          do: emit_gpu_moe_m5_store_helper()
+        ),
         if(String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5["),
           do: emit_gpu_moe_gemm_w4_apple_m5_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5_bm32["),
+          do: emit_gpu_moe_gemm_w4_apple_m5_bm32_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_small_n_gemv_nt["),
+          do: emit_gpu_small_n_gemv_nt_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_small_n_gemm["),
+          do: emit_gpu_small_n_gemm_helper()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_small_n_gemm_apple_m5["),
+          do: emit_gpu_small_n_gemm_apple_m5_helper()
+        ),
+        if(
+          String.contains?(launches_blob, "_dfm_gpu_topk_warp[") or
+            String.contains?(launches_blob, "_dfm_gpu_topk_block["),
+          do: emit_gpu_topk_helpers()
+        ),
+        if(String.contains?(launches_blob, "_dfm_gpu_weighted_combine["),
+          do: emit_gpu_weighted_combine_helper()
         ),
         if(String.contains?(launches_blob, "_dfm_gpu_copy_cols_2d["),
           do: emit_gpu_copy_cols_2d_helper()
@@ -200,10 +225,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     uses_fa_builtin? = String.contains?(launches_blob, "flash_attention(")
     uses_mha_naive? = String.contains?(launches_blob, "mha_gpu_naive(")
-    uses_warp? = String.contains?(kernels_code, "warp_sum(")
+    uses_warp_sum? = String.contains?(kernels_code, "warp_sum(")
+    uses_warp_shfl? = String.contains?(kernels_code, "shuffle_down(")
+    uses_warp_bcast? = String.contains?(kernels_code, "warp_broadcast(")
+
+    warp_imports =
+      [
+        if(uses_warp_sum?, do: "sum as warp_sum"),
+        if(uses_warp_shfl?, do: "shuffle_down"),
+        if(uses_warp_bcast?, do: "broadcast as warp_broadcast")
+      ]
+      |> Enum.reject(&is_nil/1)
 
     uses_warp_size? =
-      uses_warp? or String.contains?(kernels_code, "WARP_SIZE") or
+      warp_imports != [] or String.contains?(kernels_code, "WARP_SIZE") or
         String.contains?(launches_blob, "WARP_SIZE")
 
     uses_accel_arch? =
@@ -249,6 +284,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          if(String.contains?(kernels_code, "exp("), do: ["exp"], else: []) ++
          if(String.contains?(kernels_code, "exp2("), do: ["exp2"], else: []) ++
          if(String.contains?(kernels_code, "rsqrt("), do: ["rsqrt"], else: []) ++
+         if(String.contains?(kernels_code, "isnan("), do: ["isnan"], else: []) ++
          if(String.contains?(kernels_code, "iota["), do: ["iota"], else: []))
       |> Enum.uniq()
       |> Enum.sort()
@@ -347,7 +383,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             do: "from max.gpu.compute.arch.mma_apple import _mma_apple_transposable"
           ),
           if(uses_warp_size?, do: "from max.gpu.globals import WARP_SIZE"),
-          if(uses_warp?, do: "from max.gpu.primitives.warp import sum as warp_sum"),
+          if(warp_imports != [],
+            do: "from max.gpu.primitives.warp import #{Enum.join(warp_imports, ", ")}"
+          ),
           if(gpu_mem_syms != [],
             do: "from max.gpu.memory import #{Enum.join(gpu_mem_syms, ", ")}"
           ),
@@ -462,6 +500,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           quant_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
           scatter_offsets: %{optional(integer()) => SymDim.t()},
           sort_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
+          moe_sort_plan: %{optional(integer()) => map()},
           total_bytes: SymDim.t()
         }
   def scratch_layout(%Graph{} = graph, opts \\ []) do
@@ -639,11 +678,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.with_index()
       |> Enum.flat_map(fn {stage, idx} -> collect_stage_fp8_intervals(stage, idx) end)
 
+    moe_sort_plan = build_moe_sort_plan(graph, alias_map, apple_m5_mma?)
+
     quant_intervals =
       graph.stages
       |> Enum.with_index()
       |> Enum.flat_map(fn {stage, idx} ->
-        collect_stage_quant_intervals(stage, idx, apple_m5_mma?)
+        collect_stage_quant_intervals(stage, idx, apple_m5_mma?, moe_sort_plan)
       end)
 
     scatter_intervals =
@@ -789,6 +830,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       quant_offsets: quant_offsets,
       scatter_offsets: scatter_offsets,
       sort_offsets: sort_offsets,
+      moe_sort_plan: moe_sort_plan,
       total_bytes: total_bytes
     }
   end
@@ -1282,6 +1324,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_writes({:fft, st}), do: [st.out_node]
   defp stage_writes({:eigh, st}), do: st.outputs
   defp stage_writes({:svd, st}), do: st.outputs
+  defp stage_writes({:top_k, st}), do: st.outputs
+  defp stage_writes({:weighted_combine, st}), do: [st.out_node]
   defp stage_writes({:quant_quantize, st}), do: st.outputs
   defp stage_writes({:quant_dequantize, st}), do: [st.out_node]
   defp stage_writes({:quant_matmul, st}), do: [st.out_node]
@@ -1345,6 +1389,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_reads({:fft, st}), do: [st.input]
   defp stage_reads({:eigh, st}), do: [st.input]
   defp stage_reads({:svd, st}), do: [st.input]
+  defp stage_reads({:top_k, st}), do: [st.input]
+
+  defp stage_reads({:weighted_combine, st}) do
+    [st.x, st.weights] ++ if(st.residual, do: [st.residual], else: [])
+  end
+
   defp stage_reads({:quant_quantize, st}), do: [st.input]
 
   defp stage_reads({:quant_dequantize, st}),
@@ -2166,6 +2216,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_svd(st, scratch)
   end
 
+  defp emit_stage_kernel({:top_k, st}, _all_nodes, _scratch, _cg_ctx) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_top_k(st)
+  end
+
+  defp emit_stage_kernel({:weighted_combine, st}, _all_nodes, _scratch, _cg_ctx) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_weighted_combine(st)
+  end
+
   defp emit_stage_kernel({:quant_quantize, st}, _all_nodes, _scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_quant_quantize(st)
   end
@@ -2188,6 +2246,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_stage_kernel({:dot, st}, _all_nodes, scratch, cg_ctx) do
     cond do
+      small_n_mixed_f32_gemm?(st) -> emit_gpu_small_n_gemm(st, cg_ctx)
       simple_float_gemm?(st) -> emit_linalg_gemm_2d(st, cg_ctx)
       batched_float_gemm?(st) -> emit_linalg_batched_gemm(st, cg_ctx)
       simple_fp8_gemm?(st) -> emit_gpu_fp8_gemm_2d(st, scratch, cg_ctx)
@@ -15827,7 +15886,59 @@ defmodule DarkFlameMaster.Codegen.GPU do
       st.type in [{:bf, 16}, {:f, 16}]
   end
 
-  defp collect_stage_quant_intervals({:quant_matmul, st}, idx, apple_m5_mma?) do
+  defp build_moe_sort_plan(graph, alias_map, apple_m5_mma?) do
+    grouped_entries =
+      graph.stages
+      |> Enum.with_index()
+      |> Enum.filter(fn
+        {{:gather_quant_matmul, st}, _idx} -> gather_quant_matmul_uses_grouped?(st)
+        _ -> false
+      end)
+
+    groups =
+      Enum.reduce(grouped_entries, %{}, fn {{:gather_quant_matmul, st}, idx}, acc ->
+        key = moe_sort_key(st, alias_map)
+        Map.update(acc, key, [{st, idx}], fn existing -> existing ++ [{st, idx}] end)
+      end)
+
+    Enum.reduce(groups, %{}, fn {_key, entries}, acc ->
+      [{leader_st, first_idx} | _] = entries
+      {_last_st, last_idx} = List.last(entries)
+
+      needs_tiles? =
+        Enum.any?(entries, fn {s, _} ->
+          gather_quant_matmul_uses_apple_m5_mma?(s, apple_m5_mma?)
+        end)
+
+      Enum.reduce(entries, acc, fn {s, _}, m ->
+        Map.put(m, s.id, %{
+          leader_id: leader_st.id,
+          is_leader?: s.id == leader_st.id,
+          needs_tiles?: needs_tiles?,
+          first_idx: first_idx,
+          last_idx: last_idx
+        })
+      end)
+    end)
+  end
+
+  defp moe_sort_key(st, alias_map) do
+    rhs_root = resolve_alias_root(st.rhs_indices, alias_map)
+    lhs_root = if st.lhs_indices, do: resolve_alias_root(st.lhs_indices, alias_map), else: nil
+    m_lhs_k = if lhs_root, do: st.m_lhs, else: :inbounds
+    t_dim_k = if lhs_root, do: st.t_dim, else: :inbounds
+    x_mode_k = if lhs_root, do: st.x_mode, else: :inbounds
+
+    {rhs_root, lhs_root, st.rhs_idx_type, st.lhs_idx_type, st.e, st.pairs, st.sorted_indices,
+     m_lhs_k, t_dim_k, x_mode_k}
+  end
+
+  defp moe_tile_sched_elems(e, pairs) do
+    max_tiles = SymDim.add(SymDim.add(e, 2), SymDim.floor_div(pairs, 32))
+    SymDim.add(1, SymDim.mul(3, SymDim.max_one(max_tiles)))
+  end
+
+  defp collect_stage_quant_intervals({:quant_matmul, st}, idx, apple_m5_mma?, _moe_sort_plan) do
     if quant_matmul_uses_dequant_mm?(st) and
          not quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) do
       elem_bytes = Types.byte_width(st.type)
@@ -15877,54 +15988,84 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp collect_stage_quant_intervals({:gather_quant_matmul, st}, idx, _apple_m5_mma?) do
+  defp collect_stage_quant_intervals(
+         {:gather_quant_matmul, st},
+         idx,
+         apple_m5_mma?,
+         moe_sort_plan
+       ) do
     if gather_quant_matmul_uses_grouped?(st) do
-      off_bytes =
-        st.e
-        |> SymDim.add(3)
-        |> SymDim.max_one()
-        |> SymDim.mul(4)
-        |> SymDim.align_up(256)
+      entry = Map.get(moe_sort_plan, st.id)
 
-      sp_bytes =
-        st.pairs
-        |> SymDim.max_one()
-        |> SymDim.mul(4)
-        |> SymDim.align_up(256)
+      if entry != nil and not entry.is_leader? do
+        []
+      else
+        b_idx = if entry, do: entry.first_idx, else: idx
+        d_idx = if entry, do: entry.last_idx, else: idx
 
-      cnt_bytes =
-        st.e
-        |> SymDim.add(1)
-        |> SymDim.max_one()
-        |> SymDim.mul(4)
-        |> SymDim.align_up(256)
+        needs_tiles? =
+          if entry,
+            do: entry.needs_tiles?,
+            else: gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?)
 
-      [
-        {{:quant, st.id, :offsets}, idx, idx, off_bytes},
-        {{:quant, st.id, :sorted_pairs}, idx, idx, sp_bytes},
-        {{:quant, st.id, :counts}, idx, idx, cnt_bytes}
-      ]
+        off_bytes =
+          st.e
+          |> SymDim.add(3)
+          |> SymDim.max_one()
+          |> SymDim.mul(4)
+          |> SymDim.align_up(256)
+
+        sp_bytes =
+          st.pairs
+          |> SymDim.max_one()
+          |> SymDim.mul(4)
+          |> SymDim.align_up(256)
+
+        cnt_bytes =
+          st.e
+          |> SymDim.add(1)
+          |> SymDim.max_one()
+          |> SymDim.mul(4)
+          |> SymDim.align_up(256)
+
+        base = [
+          {{:quant, st.id, :offsets}, b_idx, d_idx, off_bytes},
+          {{:quant, st.id, :sorted_pairs}, b_idx, d_idx, sp_bytes},
+          {{:quant, st.id, :counts}, b_idx, b_idx, cnt_bytes}
+        ]
+
+        if needs_tiles? do
+          ts_bytes =
+            moe_tile_sched_elems(st.e, st.pairs)
+            |> SymDim.mul(4)
+            |> SymDim.align_up(256)
+
+          base ++ [{{:quant, st.id, :tile_sched}, b_idx, d_idx, ts_bytes}]
+        else
+          base
+        end
+      end
     else
       []
     end
   end
 
-  defp collect_stage_quant_intervals({:cond, st}, idx, apple_m5_mma?) do
+  defp collect_stage_quant_intervals({:cond, st}, idx, apple_m5_mma?, _moe_sort_plan) do
     subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
 
     Enum.flat_map(subs, fn sub ->
-      Enum.flat_map(sub.stages, &collect_stage_quant_intervals(&1, idx, apple_m5_mma?))
+      Enum.flat_map(sub.stages, &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, %{}))
     end)
   end
 
-  defp collect_stage_quant_intervals({:while, st}, idx, apple_m5_mma?) do
+  defp collect_stage_quant_intervals({:while, st}, idx, apple_m5_mma?, _moe_sort_plan) do
     Enum.flat_map(
       st.cond_sub.stages ++ st.body_sub.stages,
-      &collect_stage_quant_intervals(&1, idx, apple_m5_mma?)
+      &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, %{})
     )
   end
 
-  defp collect_stage_quant_intervals(_stage, _idx, _apple_m5_mma?), do: []
+  defp collect_stage_quant_intervals(_stage, _idx, _apple_m5_mma?, _moe_sort_plan), do: []
 
   defp emit_gpu_quant_quantize(st) do
     dt = Types.mojo_dtype(st.type)
@@ -17653,6 +17794,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     gemv_fn = if st.bits == 4, do: "_dfm_gpu_moe_gemv_w4", else: "_dfm_gpu_moe_gemv_w8"
 
+    sort_entry = Map.get(Map.get(scratch, :moe_sort_plan, %{}), st.id)
+    leader_id = if sort_entry, do: sort_entry.leader_id, else: st.id
+    is_leader? = if sort_entry, do: sort_entry.is_leader?, else: true
+    uses_m5? = gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?)
+    build_tiles? = if sort_entry, do: sort_entry.needs_tiles?, else: uses_m5?
+    build_tiles_str = if build_tiles?, do: "True", else: "False"
+    n_aligned = if SymDim.static_int?(st.n) and rem(st.n, 64) == 0, do: "True", else: "False"
+
     decode_call = fn p_expr, indent ->
       gx_e = "((#{n_e}) + 3) // 4"
       gy_e = "min(#{p_expr}, 65535)"
@@ -17660,8 +17809,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{rit}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, d_#{st.rhs_indices}, #{l_buf}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
     end
 
-    grouped_call = fn p_expr, indent ->
-      offs = Map.fetch!(scratch.quant_offsets, st.id)
+    sort_only_call = fn p_expr, indent ->
+      offs = Map.fetch!(scratch.quant_offsets, leader_id)
       off_off = SymDim.to_mojo_int(Map.fetch!(offs, :offsets))
       sp_off = SymDim.to_mojo_int(Map.fetch!(offs, :sorted_pairs))
       cnt_off = SymDim.to_mojo_int(Map.fetch!(offs, :counts))
@@ -17670,21 +17819,43 @@ defmodule DarkFlameMaster.Codegen.GPU do
       cnt_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.add(st.e, 1)))
       ind2 = indent <> "    "
 
+      {ts_decl, ts_arg} =
+        if build_tiles? do
+          ts_off = SymDim.to_mojo_int(Map.fetch!(offs, :tile_sched))
+          ts_cnt = SymDim.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs))
+
+          {"#{indent}var _gqt_s_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{ts_off}).unsafe_bitcast[Int32](), #{ts_cnt}, owning=False)\n",
+           "_gqt_s_#{st.id}"}
+        else
+          {"", "_gqo_s_#{st.id}"}
+        end
+
+      bm_expr =
+        if build_tiles? do
+          if SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) do
+            if st.pairs <= 12 * st.e, do: "Int32(32)", else: "Int32(64)"
+          else
+            "(Int32(32) if (#{p_expr}) <= 12 * (#{e_e}) else Int32(64))"
+          end
+        else
+          "Int32(64)"
+        end
+
       part_lines =
         if st.sorted_indices do
-          "#{indent}ctx[].enqueue_function[_dfm_gpu_moe_sorted_scan[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.rhs_indices}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, _gqc_#{st.id}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=1, block_dim=256)"
+          "#{indent}ctx[].enqueue_function[_dfm_gpu_moe_sorted_scan[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}, #{build_tiles_str}]](d_#{st.rhs_indices}, #{l_buf}, _gqo_s_#{st.id}, _gqs_s_#{st.id}, _gqc_s_#{st.id}, #{ts_arg}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), #{bm_expr}, grid_dim=1, block_dim=256)"
         else
           one_cta =
-            "ctx[].enqueue_function[_dfm_gpu_moe_sort_1cta[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.rhs_indices}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=1, block_dim=256)"
+            "ctx[].enqueue_function[_dfm_gpu_moe_sort_1cta[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}, #{build_tiles_str}]](d_#{st.rhs_indices}, #{l_buf}, _gqo_s_#{st.id}, _gqs_s_#{st.id}, #{ts_arg}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), #{bm_expr}, grid_dim=1, block_dim=256)"
 
           multi_cta = fn ind ->
             g_p = "min(((#{p_expr}) + 255) // 256, 65535)"
 
             """
-            #{ind}ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], _gqc_#{st.id}.unsafe_ptr().unsafe_bitcast[UInt8](), ((#{e_e}) + 1) * 4, owning=False), UInt8(0))
-            #{ind}ctx[].enqueue_function[_dfm_gpu_moe_hist[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.rhs_indices}, #{l_buf}, _gqc_#{st.id}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=#{g_p}, block_dim=256)
-            #{ind}ctx[].enqueue_function[_dfm_gpu_moe_scan](_gqc_#{st.id}, _gqo_#{st.id}, Int32(#{e_e}), grid_dim=1, block_dim=1)
-            #{ind}ctx[].enqueue_function[_dfm_gpu_moe_scatter[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.rhs_indices}, #{l_buf}, _gqc_#{st.id}, _gqs_#{st.id}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=#{g_p}, block_dim=256)
+            #{ind}ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], _gqc_s_#{st.id}.unsafe_ptr().unsafe_bitcast[UInt8](), ((#{e_e}) + 1) * 4, owning=False), UInt8(0))
+            #{ind}ctx[].enqueue_function[_dfm_gpu_moe_hist[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.rhs_indices}, #{l_buf}, _gqc_s_#{st.id}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=#{g_p}, block_dim=256)
+            #{ind}ctx[].enqueue_function[_dfm_gpu_moe_scan[#{build_tiles_str}]](_gqc_s_#{st.id}, _gqo_s_#{st.id}, #{ts_arg}, Int32(#{e_e}), #{bm_expr}, grid_dim=1, block_dim=1)
+            #{ind}ctx[].enqueue_function[_dfm_gpu_moe_scatter[#{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.rhs_indices}, #{l_buf}, _gqc_s_#{st.id}, _gqs_s_#{st.id}, Int32(#{p_expr}), Int32(#{e_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=#{g_p}, block_dim=256)
             """
             |> String.trim_trailing()
           end
@@ -17729,54 +17900,114 @@ defmodule DarkFlameMaster.Codegen.GPU do
           end
         end
 
-      gemm_lines =
-        if gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) do
-          """
-          #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 63) // 64
-          #{indent}var _gq_ms_#{st.id} = max(1, min(64, (#{p_expr}) // max(1, (#{e_e}) * 64)))
-          #{indent}ctx[].enqueue_function[_dfm_gpu_moe_gemm_w4_apple_m5[#{ot}, #{sct}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), Int32(_gq_ms_#{st.id}), grid_dim=(_gq_nt_#{st.id} * _gq_ms_#{st.id}, min((#{e_e}) + 1, 65535)), block_dim=128)
-          """
-          |> String.trim_trailing()
-        else
-          gemm_fn = if st.bits == 4, do: "_dfm_gpu_moe_gemm_w4", else: "_dfm_gpu_moe_gemm_w8"
-
-          ms_expr =
-            cond do
-              SymDim.static_int?(st.e) and st.e > 32 ->
-                "1"
-
-              SymDim.static_int?(st.e) ->
-                "max(1, min(16, (#{p_expr}) // #{max(1, st.e * 16)}))"
-
-              true ->
-                "max(1, min(16, (#{p_expr}) // max(1, (#{e_e}) * 16))) if (#{e_e}) <= 32 else 1"
-            end
-
-          """
-          #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 3) // 4
-          #{indent}var _gq_ms_#{st.id} = #{ms_expr}
-          #{indent}ctx[].enqueue_function[#{gemm_fn}[#{xt}, #{sct}, #{ot}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), Int32(_gq_ms_#{st.id}), grid_dim=(_gq_nt_#{st.id} * _gq_ms_#{st.id}, min((#{e_e}) + 1, 65535)), block_dim=128)
-          """
-          |> String.trim_trailing()
-        end
-
       """
-      #{indent}var _gqo_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{off_off}).unsafe_bitcast[Int32](), #{off_cnt}, owning=False)
-      #{indent}var _gqs_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{sp_off}).unsafe_bitcast[Int32](), #{sp_cnt}, owning=False)
-      #{indent}var _gqc_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{cnt_off}).unsafe_bitcast[Int32](), #{cnt_cnt}, owning=False)
-      #{part_lines}
-      #{gemm_lines}
+      #{indent}var _gqo_s_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{off_off}).unsafe_bitcast[Int32](), #{off_cnt}, owning=False)
+      #{indent}var _gqs_s_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{sp_off}).unsafe_bitcast[Int32](), #{sp_cnt}, owning=False)
+      #{indent}var _gqc_s_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{cnt_off}).unsafe_bitcast[Int32](), #{cnt_cnt}, owning=False)
+      #{ts_decl}#{part_lines}
       """
       |> String.trim_trailing()
     end
 
-    body =
+    gemm_only_call = fn p_expr, indent ->
+      offs = Map.fetch!(scratch.quant_offsets, leader_id)
+      off_off = SymDim.to_mojo_int(Map.fetch!(offs, :offsets))
+      sp_off = SymDim.to_mojo_int(Map.fetch!(offs, :sorted_pairs))
+      off_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.add(st.e, 3)))
+      sp_cnt = SymDim.to_mojo_int(SymDim.max_one(st.pairs))
+      ind2 = indent <> "    "
+
+      if uses_m5? do
+        ts_off = SymDim.to_mojo_int(Map.fetch!(offs, :tile_sched))
+        ts_cnt = SymDim.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs))
+
+        m5_call = fn kernel_name, bm_val, ind ->
+          mt_e = "min(#{p_expr}, (#{e_e}) + 2 + ((#{p_expr}) // #{bm_val}))"
+
+          "#{ind}ctx[].enqueue_function[#{kernel_name}[#{ot}, #{sct}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}, #{n_aligned}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqt_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=(_gq_nt_#{st.id}, #{mt_e}), block_dim=128)"
+        end
+
+        dispatch_lines =
+          cond do
+            SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) and st.pairs <= 12 * st.e ->
+              m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5_bm32", 32, indent)
+
+            SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) ->
+              m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5", 64, indent)
+
+            true ->
+              """
+              #{indent}if (#{p_expr}) <= 12 * (#{e_e}):
+              #{m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5_bm32", 32, ind2)}
+              #{indent}else:
+              #{m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5", 64, ind2)}
+              """
+              |> String.trim_trailing()
+          end
+
+        """
+        #{indent}var _gqs_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{sp_off}).unsafe_bitcast[Int32](), #{sp_cnt}, owning=False)
+        #{indent}var _gqt_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{ts_off}).unsafe_bitcast[Int32](), #{ts_cnt}, owning=False)
+        #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 63) // 64
+        #{dispatch_lines}
+        """
+        |> String.trim_trailing()
+      else
+        gemm_fn = if st.bits == 4, do: "_dfm_gpu_moe_gemm_w4", else: "_dfm_gpu_moe_gemm_w8"
+
+        ms_expr =
+          cond do
+            SymDim.static_int?(st.e) and st.e > 32 ->
+              "1"
+
+            SymDim.static_int?(st.e) ->
+              "max(1, min(16, (#{p_expr}) // #{max(1, st.e * 16)}))"
+
+            true ->
+              "max(1, min(16, (#{p_expr}) // max(1, (#{e_e}) * 16))) if (#{e_e}) <= 32 else 1"
+          end
+
+        """
+        #{indent}var _gqo_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{off_off}).unsafe_bitcast[Int32](), #{off_cnt}, owning=False)
+        #{indent}var _gqs_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{sp_off}).unsafe_bitcast[Int32](), #{sp_cnt}, owning=False)
+        #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 3) // 4
+        #{indent}var _gq_ms_#{st.id} = #{ms_expr}
+        #{indent}ctx[].enqueue_function[#{gemm_fn}[#{xt}, #{sct}, #{ot}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), Int32(_gq_ms_#{st.id}), grid_dim=(_gq_nt_#{st.id} * _gq_ms_#{st.id}, min((#{e_e}) + 1, 65535)), block_dim=128)
+        """
+        |> String.trim_trailing()
+      end
+    end
+
+    sort_launch =
+      if is_leader? and gather_quant_matmul_uses_grouped?(st) do
+        sort_dims =
+          [st.pairs, st.e] ++ if(st.lhs_indices, do: [st.m_lhs], else: [])
+
+        if SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) do
+          sort_only_call.(pairs_e, "        ")
+          |> guard_launch(sort_dims)
+        else
+          xover_e = gather_qmm_gpu_crossover_mojo(st.e)
+
+          """
+                  var _gqps_#{st.id} = #{pairs_e}
+                  if _gqps_#{st.id} > #{xover_e}:
+          #{sort_only_call.("_gqps_#{st.id}", "            ")}
+          """
+          |> String.trim_trailing()
+          |> guard_launch(sort_dims)
+        end
+      else
+        ""
+      end
+
+    gemm_body =
       cond do
         not gather_quant_matmul_uses_grouped?(st) ->
           decode_call.(pairs_e, "        ")
 
         SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) ->
-          grouped_call.(pairs_e, "        ")
+          gemm_only_call.(pairs_e, "        ")
 
         true ->
           xover_e = gather_qmm_gpu_crossover_mojo(st.e)
@@ -17786,12 +18017,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   if _gqp_#{st.id} <= #{xover_e}:
           #{decode_call.("_gqp_#{st.id}", "            ")}
                   else:
-          #{grouped_call.("_gqp_#{st.id}", "            ")}
+          #{gemm_only_call.("_gqp_#{st.id}", "            ")}
           """
           |> String.trim_trailing()
       end
 
-    launch = guard_launch_or_zero(body, out_dims, red_dims, st.out_node, st.size, st.type)
+    gemm_launch =
+      guard_launch_or_zero(gemm_body, out_dims, red_dims, st.out_node, st.size, st.type)
+
+    launch =
+      if sort_launch == "",
+        do: gemm_launch,
+        else: sort_launch <> "\n" <> gemm_launch
+
     {"", launch}
   end
 
@@ -18045,20 +18283,44 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_gpu_moe_partition_helpers do
     """
+    @always_inline
+    def _dfm_moe_append_tiles(
+        tile_sched_ptr: Pointer[Int32, MutAnyOrigin],
+        nt_in: Int32,
+        exp_id: Int32,
+        start: Int32,
+        count: Int32,
+        bm: Int32,
+    ) -> Int32:
+        var nt = nt_in
+        var off = Int32(0)
+        while off < count:
+            var c = min(bm, count - off)
+            var base = Int(nt) * 3 + 1
+            tile_sched_ptr[unsafe_offset=base] = exp_id
+            tile_sched_ptr[unsafe_offset=base + 1] = start + off
+            tile_sched_ptr[unsafe_offset=base + 2] = c
+            nt += Int32(1)
+            off += bm
+        return nt
+
     def _dfm_gpu_moe_sort_1cta[
         RIT: DType,
         LIT: DType,
         HAS_LHS_IDX: Bool,
         X_DIV_ONE: Bool,
+        BUILD_TILES: Bool,
     ](
         rhs_idx_ptr: Pointer[Scalar[RIT], MutAnyOrigin],
         lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
         off_ptr: Pointer[Int32, MutAnyOrigin],
         sorted_pairs_ptr: Pointer[Int32, MutAnyOrigin],
+        tile_sched_ptr: Pointer[Int32, MutAnyOrigin],
         pairs: Int32,
         e_total: Int32,
         m_lhs: Int64,
         t_dim: Int32,
+        bm: Int32,
     ):
         var smem = stack_allocation[513, Int32, address_space=AddressSpace.shared]()
         var tid = Int(thread_idx.x)
@@ -18082,13 +18344,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         if tid == 0:
             var acc = Int32(0)
+            var nt = Int32(0)
             for k in range(ei + 1):
                 var c = smem[unsafe_offset=k]
                 off_ptr[unsafe_offset=k] = acc
                 smem[unsafe_offset=k] = acc
+                comptime if BUILD_TILES:
+                    if c > Int32(0):
+                        var eid = Int32(k) if k < ei else Int32(-1)
+                        nt = _dfm_moe_append_tiles(tile_sched_ptr, nt, eid, acc, c, bm)
                 acc += c
             off_ptr[unsafe_offset=ei + 1] = acc
             off_ptr[unsafe_offset=ei + 2] = Int32(0)
+            comptime if BUILD_TILES:
+                tile_sched_ptr[unsafe_offset=0] = nt
         barrier()
 
         p = tid
@@ -18125,21 +18394,30 @@ defmodule DarkFlameMaster.Codegen.GPU do
             _ = Atomic.fetch_add(counts_ptr.unsafe_offset(bin), Int32(1))
             p += stride
 
-    def _dfm_gpu_moe_scan(
+    def _dfm_gpu_moe_scan[BUILD_TILES: Bool](
         counts_ptr: Pointer[Int32, MutAnyOrigin],
         off_ptr: Pointer[Int32, MutAnyOrigin],
+        tile_sched_ptr: Pointer[Int32, MutAnyOrigin],
         e_total: Int32,
+        bm: Int32,
     ):
         if Int(block_idx.x) == 0 and Int(thread_idx.x) == 0:
             var ei = Int(e_total)
             var acc = Int32(0)
+            var nt = Int32(0)
             for k in range(ei + 1):
                 var c = counts_ptr[unsafe_offset=k]
                 off_ptr[unsafe_offset=k] = acc
                 counts_ptr[unsafe_offset=k] = acc
+                comptime if BUILD_TILES:
+                    if c > Int32(0):
+                        var eid = Int32(k) if k < ei else Int32(-1)
+                        nt = _dfm_moe_append_tiles(tile_sched_ptr, nt, eid, acc, c, bm)
                 acc += c
             off_ptr[unsafe_offset=ei + 1] = acc
             off_ptr[unsafe_offset=ei + 2] = Int32(0)
+            comptime if BUILD_TILES:
+                tile_sched_ptr[unsafe_offset=0] = nt
 
     def _dfm_gpu_moe_scatter[
         RIT: DType,
@@ -18173,16 +18451,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
         LIT: DType,
         HAS_LHS_IDX: Bool,
         X_DIV_ONE: Bool,
+        BUILD_TILES: Bool,
     ](
         rhs_idx_ptr: Pointer[Scalar[RIT], MutAnyOrigin],
         lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
         off_ptr: Pointer[Int32, MutAnyOrigin],
         sorted_pairs_ptr: Pointer[Int32, MutAnyOrigin],
         counts_ptr: Pointer[Int32, MutAnyOrigin],
+        tile_sched_ptr: Pointer[Int32, MutAnyOrigin],
         pairs: Int32,
         e_total: Int32,
         m_lhs: Int64,
         t_dim: Int32,
+        bm: Int32,
     ):
         var unsorted = stack_allocation[1, Int32, address_space=AddressSpace.shared]()
         var tid = Int(thread_idx.x)
@@ -18201,6 +18482,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 _ = Atomic.fetch_add(unsorted, Int32(1))
                 break
             p += 256
+        comptime if HAS_LHS_IDX and BUILD_TILES:
+            var q = tid
+            while q < pi:
+                var xr = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(q), t_dim, m_lhs)
+                if xr < Int64(0):
+                    _ = Atomic.fetch_add(unsorted, Int32(1))
+                    break
+                q += 256
         barrier()
 
         if unsorted[unsafe_offset=0] == Int32(0):
@@ -18217,9 +18506,30 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         hi = mid
                 off_ptr[unsafe_offset=e] = Int32(lo)
                 e += 256
+            comptime if BUILD_TILES:
+                var sp = tid
+                while sp < pi:
+                    sorted_pairs_ptr[unsafe_offset=sp] = Int32(sp)
+                    sp += 256
+            barrier()
             if tid == 0:
                 off_ptr[unsafe_offset=ei + 1] = pairs
                 off_ptr[unsafe_offset=ei + 2] = Int32(1)
+                comptime if BUILD_TILES:
+                    var nt = Int32(0)
+                    for k in range(ei):
+                        var s = off_ptr[unsafe_offset=k]
+                        var c = off_ptr[unsafe_offset=k + 1] - s
+                        if c > Int32(0):
+                            nt = _dfm_moe_append_tiles(tile_sched_ptr, nt, Int32(k), s, c, bm)
+                    var neg_end = off_ptr[unsafe_offset=0]
+                    if neg_end > Int32(0):
+                        nt = _dfm_moe_append_tiles(tile_sched_ptr, nt, Int32(-1), Int32(0), neg_end, bm)
+                    var hi_s = off_ptr[unsafe_offset=ei]
+                    var hi_c = pairs - hi_s
+                    if hi_c > Int32(0):
+                        nt = _dfm_moe_append_tiles(tile_sched_ptr, nt, Int32(-1), hi_s, hi_c, bm)
+                    tile_sched_ptr[unsafe_offset=0] = nt
         else:
             if tid == 0:
                 for k in range(ei + 1):
@@ -18230,13 +18540,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     var bin = Int(e_idx) if (e_idx >= Int64(0) and x_row >= Int64(0)) else ei
                     counts_ptr[unsafe_offset=bin] = counts_ptr[unsafe_offset=bin] + Int32(1)
                 var acc = Int32(0)
+                var nt = Int32(0)
                 for k in range(ei + 1):
                     var c = counts_ptr[unsafe_offset=k]
                     off_ptr[unsafe_offset=k] = acc
                     counts_ptr[unsafe_offset=k] = acc
+                    comptime if BUILD_TILES:
+                        if c > Int32(0):
+                            var eid = Int32(k) if k < ei else Int32(-1)
+                            nt = _dfm_moe_append_tiles(tile_sched_ptr, nt, eid, acc, c, bm)
                     acc += c
                 off_ptr[unsafe_offset=ei + 1] = acc
                 off_ptr[unsafe_offset=ei + 2] = Int32(0)
+                comptime if BUILD_TILES:
+                    tile_sched_ptr[unsafe_offset=0] = nt
                 for j in range(pi):
                     var e_idx = _dfm_moe_idx_valid[RIT](rhs_idx_ptr[unsafe_offset=j], Int64(e_total))
                     var x_row = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(j), t_dim, m_lhs)
@@ -18858,40 +19175,49 @@ defmodule DarkFlameMaster.Codegen.GPU do
     |> String.trim_trailing()
   end
 
-  defp emit_gpu_moe_gemm_w4_apple_m5_helper do
+  defp emit_gpu_moe_m5_store_helper do
     """
     @always_inline
-    def _dfm_moe_m5_store_sub[DT: DType](
+    def _dfm_moe_m5_store_sub[DT: DType, N_ALIGNED: Bool](
         out_ptr: Pointer[Scalar[DT], MutAnyOrigin],
         n_i: Int,
         cb: Int,
         p0: Int,
         p1: Int,
-        xr0: Int64,
-        xr1: Int64,
         c_base: Int,
         frag: SIMD[DType.float32, 8],
     ):
         var col = c_base + cb
         if p0 >= 0:
             var off = p0 * n_i + col
-            var v = frag.slice[4, offset=0]() if xr0 >= Int64(0) else SIMD[DType.float32, 4](0.0)
-            if (off & 3) == 0 and col + 3 < n_i:
+            var v = frag.slice[4, offset=0]()
+            comptime if N_ALIGNED:
                 out_ptr.unsafe_store[width=4](off, v.cast[DT]())
             else:
-                for j in range(4):
-                    if col + j < n_i:
-                        out_ptr[unsafe_offset=off + j] = Scalar[DT](v[j])
+                if (off & 3) == 0 and col + 3 < n_i:
+                    out_ptr.unsafe_store[width=4](off, v.cast[DT]())
+                else:
+                    for j in range(4):
+                        if col + j < n_i:
+                            out_ptr[unsafe_offset=off + j] = Scalar[DT](v[j])
         if p1 >= 0:
             var off = p1 * n_i + col
-            var v = frag.slice[4, offset=4]() if xr1 >= Int64(0) else SIMD[DType.float32, 4](0.0)
-            if (off & 3) == 0 and col + 3 < n_i:
+            var v = frag.slice[4, offset=4]()
+            comptime if N_ALIGNED:
                 out_ptr.unsafe_store[width=4](off, v.cast[DT]())
             else:
-                for j in range(4):
-                    if col + j < n_i:
-                        out_ptr[unsafe_offset=off + j] = Scalar[DT](v[j])
+                if (off & 3) == 0 and col + 3 < n_i:
+                    out_ptr.unsafe_store[width=4](off, v.cast[DT]())
+                else:
+                    for j in range(4):
+                        if col + j < n_i:
+                            out_ptr[unsafe_offset=off + j] = Scalar[DT](v[j])
+    """
+    |> String.trim_trailing()
+  end
 
+  defp emit_gpu_moe_gemm_w4_apple_m5_helper do
+    """
     def _dfm_gpu_moe_gemm_w4_apple_m5[
         DT: DType,
         ST: DType,
@@ -18900,22 +19226,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
         HAS_BIAS: Bool,
         HAS_LHS_IDX: Bool,
         X_DIV_ONE: Bool,
+        N_ALIGNED: Bool,
     ](
         x_ptr: Pointer[Scalar[DT], MutAnyOrigin],
         w_ptr: Pointer[UInt32, MutAnyOrigin],
         s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
         b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
         lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
-        off_ptr: Pointer[Int32, MutAnyOrigin],
+        tile_sched_ptr: Pointer[Int32, MutAnyOrigin],
         sorted_pairs_ptr: Pointer[Int32, MutAnyOrigin],
         out_ptr: Pointer[Scalar[DT], MutAnyOrigin],
-        pairs: Int32,
-        e_total: Int32,
         n_out: Int32,
         k_in: Int32,
         m_lhs: Int64,
         t_dim: Int32,
-        m_splits: Int32,
     ):
         comptime SH0 = SIMD[DType.uint32, 4](0, 4, 8, 12)
         comptime SH1 = SIMD[DType.uint32, 4](16, 20, 24, 28)
@@ -18928,35 +19252,73 @@ defmodule DarkFlameMaster.Codegen.GPU do
         comptime HALF_BK = BK // 2
         comptime HALF_WORDS = BK // 16
 
+        var n_blk = Int(block_idx.x) * 64
+        var n_i = Int(n_out)
+        comptime if not N_ALIGNED:
+            if n_blk >= n_i:
+                return
+
+        var t_id = Int(block_idx.y)
+        var num_tiles = Int(tile_sched_ptr[unsafe_offset=0])
+        if t_id >= num_tiles:
+            return
+
+        var t_base = t_id * 3 + 1
+        var e_cur = Int(tile_sched_ptr[unsafe_offset=t_base])
+        var start = Int(tile_sched_ptr[unsafe_offset=t_base + 1])
+        var count = Int(tile_sched_ptr[unsafe_offset=t_base + 2])
+        var tid = Int(thread_idx.x)
+
+        if e_cur < 0:
+            if tid < 64:
+                var col = n_blk + tid
+                comptime if N_ALIGNED:
+                    for r in range(count):
+                        var pid = Int(sorted_pairs_ptr[unsafe_offset=start + r])
+                        out_ptr[unsafe_offset=pid * n_i + col] = Scalar[DT](0.0)
+                else:
+                    if col < n_i:
+                        for r in range(count):
+                            var pid = Int(sorted_pairs_ptr[unsafe_offset=start + r])
+                            out_ptr[unsafe_offset=pid * n_i + col] = Scalar[DT](0.0)
+            return
+
         var b_smem = stack_allocation[
             64 * STRIDE, DT, address_space=AddressSpace.shared
         ]()
 
-        var tid = Int(thread_idx.x)
         var wid = tid >> 5
         var lid = Int(lane_id())
         var rb = ((lid & 7) >> 1) + ((lid & 16) >> 2)
         var cb = ((lid & 1) << 2) + (lid & 8)
 
-        var n_tile = Int(block_idx.x) // Int(m_splits)
-        var m_split = Int(block_idx.x) - n_tile * Int(m_splits)
-        var n_blk = n_tile * 64
-        var n_i = Int(n_out)
         var k_i = Int(k_in)
-        if n_blk >= n_i:
-            return
-
         var k_words = k_i >> 3
         var num_groups = k_i // GROUP_SIZE
-        var w_exp_stride = n_i * k_words
-        var s_exp_stride = n_i * num_groups
+
+        var m_base = wid * 16
+        var mr0 = m_base + rb
+        var mr1 = mr0 + 8
+        var xb0 = -1
+        var xb1 = -1
+        if mr0 < count:
+            var p0_init = Int32(sorted_pairs_ptr[unsafe_offset=start + mr0])
+            var xr0 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p0_init, t_dim, m_lhs)
+            xb0 = Int(xr0) * k_i + cb
+        if mr1 < count:
+            var p1_init = Int32(sorted_pairs_ptr[unsafe_offset=start + mr1])
+            var xr1 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p1_init, t_dim, m_lhs)
+            xb1 = Int(xr1) * k_i + cb
+
+        var warp_full = m_base + 16 <= count
+        var warp_active = m_base < count
 
         var dn_loc = tid >> 1
         var dwp = tid & 1
         var dn_glob = n_blk + dn_loc
+        var dn_row = e_cur * n_i + dn_glob
         var dsm_base = dn_loc * STRIDE + dwp * HALF_BK
         var d_word_off = dwp * HALF_WORDS
-        var n_full = n_blk + 64 <= n_i
 
         var sn0 = rb * STRIDE + cb
         var sn1 = (rb + 8) * STRIDE + cb
@@ -18967,178 +19329,1143 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var sn6 = (rb + 48) * STRIDE + cb
         var sn7 = (rb + 56) * STRIDE + cb
 
-        var mode_flag = off_ptr[unsafe_offset=Int(e_total) + 2]
-        var e_cur = Int32(block_idx.y)
-        while e_cur <= e_total:
-            if e_cur == e_total:
-                if m_split == 0 and tid < 64:
-                    var col = n_blk + tid
-                    if col < n_i:
-                        if mode_flag == Int32(0):
-                            var s0 = Int(off_ptr[unsafe_offset=Int(e_total)])
-                            var s1 = Int(off_ptr[unsafe_offset=Int(e_total) + 1])
-                            for sl in range(s0, s1):
-                                var pid = Int(sorted_pairs_ptr[unsafe_offset=sl])
-                                out_ptr[unsafe_offset=pid * n_i + col] = Scalar[DT](0.0)
-                        else:
-                            var neg_end = Int(off_ptr[unsafe_offset=0])
-                            for sl in range(0, neg_end):
-                                out_ptr[unsafe_offset=sl * n_i + col] = Scalar[DT](0.0)
-                            var hi_start = Int(off_ptr[unsafe_offset=Int(e_total)])
-                            for sl in range(hi_start, Int(pairs)):
-                                out_ptr[unsafe_offset=sl * n_i + col] = Scalar[DT](0.0)
+        var c0 = SIMD[DType.float32, 8](0.0)
+        var c1 = SIMD[DType.float32, 8](0.0)
+        var c2 = SIMD[DType.float32, 8](0.0)
+        var c3 = SIMD[DType.float32, 8](0.0)
+
+        var g = 0
+        while g < num_groups:
+            var s = Float32(0.0)
+            var b = Float32(0.0)
+            comptime if N_ALIGNED:
+                var go = dn_row * num_groups + g
+                s = Float32(s_ptr[unsafe_offset=go])
+                comptime if HAS_BIAS:
+                    b = Float32(b_ptr[unsafe_offset=go])
+                else:
+                    b = Float32(-8.0) * s
             else:
-                var start = Int(off_ptr[unsafe_offset=Int(e_cur)])
-                var end = Int(off_ptr[unsafe_offset=Int(e_cur) + 1])
-                var count = end - start
-                var w_exp_base = Int(e_cur) * w_exp_stride
-                var s_exp_base = Int(e_cur) * s_exp_stride
-                var m_off = m_split * 64
-                while m_off < count:
-                    var m_base = m_off + wid * 16
-                    var mr0 = m_base + rb
-                    var mr1 = mr0 + 8
-                    var p0 = -1
-                    var p1 = -1
-                    var xr0 = Int64(-1)
-                    var xr1 = Int64(-1)
-                    if mr0 < count:
-                        p0 = (start + mr0) if mode_flag == Int32(1) else Int(sorted_pairs_ptr[unsafe_offset=start + mr0])
-                        xr0 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(p0), t_dim, m_lhs)
-                    if mr1 < count:
-                        p1 = (start + mr1) if mode_flag == Int32(1) else Int(sorted_pairs_ptr[unsafe_offset=start + mr1])
-                        xr1 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, Int32(p1), t_dim, m_lhs)
-
-                    var c0 = SIMD[DType.float32, 8](0.0)
-                    var c1 = SIMD[DType.float32, 8](0.0)
-                    var c2 = SIMD[DType.float32, 8](0.0)
-                    var c3 = SIMD[DType.float32, 8](0.0)
-                    var xb0 = Int(xr0) * k_i + cb
-                    var xb1 = Int(xr1) * k_i + cb
-                    var w_dn_base = w_exp_base + dn_glob * k_words + d_word_off
-                    var s_dn_base = s_exp_base + dn_glob * num_groups
-
-                    if n_full:
-                        var g = 0
-                        while g < num_groups:
-                            var go = s_dn_base + g
-                            var s = Float32(s_ptr[unsafe_offset=go])
-                            var b: Float32
-                            comptime if HAS_BIAS:
-                                b = Float32(b_ptr[unsafe_offset=go])
-                            else:
-                                b = Float32(-8.0) * s
-
-                            comptime for sb in range(SUB_GROUPS):
-                                var wg = g * WORDS_PER_GROUP + sb * 8
-                                comptime if GROUP_SIZE == 32:
-                                    var w2 = w_ptr.unsafe_load[width=2](w_dn_base + wg)
-                                    comptime for wi in range(2):
-                                        var d0 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
-                                        var d1 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
-                                        b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
-                                        b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
-                                else:
-                                    var w4 = w_ptr.unsafe_load[width=4](w_dn_base + wg)
-                                    comptime for wi in range(4):
-                                        var d0 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
-                                        var d1 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
-                                        b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
-                                        b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
-                                barrier()
-
-                                if m_base < count:
-                                    var k_sub = g * GROUP_SIZE + sb * 64
-                                    comptime for ks in range(STEPS_PER_SUB):
-                                        var k = k_sub + ks * 16
-                                        var ko = ks * 16
-                                        var al0 = x_ptr.unsafe_load[width=4](xb0 + k) if xr0 >= Int64(0) else SIMD[DT, 4](0.0)
-                                        var al1 = x_ptr.unsafe_load[width=4](xb1 + k) if xr1 >= Int64(0) else SIMD[DT, 4](0.0)
-                                        var af = al0.join(al1)
-                                        var bf0 = b_smem.unsafe_load[width=4](sn0 + ko).join(
-                                                  b_smem.unsafe_load[width=4](sn1 + ko))
-                                        var bf1 = b_smem.unsafe_load[width=4](sn2 + ko).join(
-                                                  b_smem.unsafe_load[width=4](sn3 + ko))
-                                        _mma_apple_transposable(c0, af, bf0, c0, False, True)
-                                        _mma_apple_transposable(c1, af, bf1, c1, False, True)
-                                        var bf2 = b_smem.unsafe_load[width=4](sn4 + ko).join(
-                                                  b_smem.unsafe_load[width=4](sn5 + ko))
-                                        var bf3 = b_smem.unsafe_load[width=4](sn6 + ko).join(
-                                                  b_smem.unsafe_load[width=4](sn7 + ko))
-                                        _mma_apple_transposable(c2, af, bf2, c2, False, True)
-                                        _mma_apple_transposable(c3, af, bf3, c3, False, True)
-                                barrier()
-                            g += 1
+                if dn_glob < n_i:
+                    var go = dn_row * num_groups + g
+                    s = Float32(s_ptr[unsafe_offset=go])
+                    comptime if HAS_BIAS:
+                        b = Float32(b_ptr[unsafe_offset=go])
                     else:
-                        var g = 0
-                        while g < num_groups:
-                            var s = Float32(0.0)
-                            var b = Float32(0.0)
-                            if dn_glob < n_i:
-                                var go = s_dn_base + g
-                                s = Float32(s_ptr[unsafe_offset=go])
-                                comptime if HAS_BIAS:
-                                    b = Float32(b_ptr[unsafe_offset=go])
-                                else:
-                                    b = Float32(-8.0) * s
+                        b = Float32(-8.0) * s
 
-                            comptime for sb in range(SUB_GROUPS):
-                                var wg = g * WORDS_PER_GROUP + sb * 8
-                                comptime if GROUP_SIZE == 32:
-                                    if dn_glob < n_i:
-                                        var w2 = w_ptr.unsafe_load[width=2](w_dn_base + wg)
-                                        comptime for wi in range(2):
-                                            var d0 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
-                                            var d1 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
-                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
-                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
-                                    else:
-                                        comptime for wi in range(2):
-                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, SIMD[DT, 4](0.0))
-                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, SIMD[DT, 4](0.0))
-                                else:
-                                    if dn_glob < n_i:
-                                        var w4 = w_ptr.unsafe_load[width=4](w_dn_base + wg)
-                                        comptime for wi in range(4):
-                                            var d0 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
-                                            var d1 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
-                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
-                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
-                                    else:
-                                        comptime for wi in range(4):
-                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, SIMD[DT, 4](0.0))
-                                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, SIMD[DT, 4](0.0))
-                                barrier()
+            comptime for sb in range(SUB_GROUPS):
+                var wg = g * WORDS_PER_GROUP + sb * 8
+                comptime if GROUP_SIZE == 32:
+                    comptime if N_ALIGNED:
+                        var w2 = w_ptr.unsafe_load[width=2](dn_row * k_words + wg + d_word_off)
+                        comptime for wi in range(2):
+                            var d0 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                            var d1 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                    else:
+                        if dn_glob < n_i:
+                            var w2 = w_ptr.unsafe_load[width=2](dn_row * k_words + wg + d_word_off)
+                            comptime for wi in range(2):
+                                var d0 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                var d1 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                        else:
+                            comptime for wi in range(2):
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, SIMD[DT, 4](0.0))
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, SIMD[DT, 4](0.0))
+                else:
+                    comptime if N_ALIGNED:
+                        var w4 = w_ptr.unsafe_load[width=4](dn_row * k_words + wg + d_word_off)
+                        comptime for wi in range(4):
+                            var d0 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                            var d1 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                    else:
+                        if dn_glob < n_i:
+                            var w4 = w_ptr.unsafe_load[width=4](dn_row * k_words + wg + d_word_off)
+                            comptime for wi in range(4):
+                                var d0 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                var d1 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                        else:
+                            comptime for wi in range(4):
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, SIMD[DT, 4](0.0))
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, SIMD[DT, 4](0.0))
+                barrier()
 
-                                if m_base < count:
-                                    var k_sub = g * GROUP_SIZE + sb * 64
-                                    comptime for ks in range(STEPS_PER_SUB):
-                                        var k = k_sub + ks * 16
-                                        var ko = ks * 16
-                                        var al0 = x_ptr.unsafe_load[width=4](xb0 + k) if xr0 >= Int64(0) else SIMD[DT, 4](0.0)
-                                        var al1 = x_ptr.unsafe_load[width=4](xb1 + k) if xr1 >= Int64(0) else SIMD[DT, 4](0.0)
-                                        var af = al0.join(al1)
-                                        var bf0 = b_smem.unsafe_load[width=4](sn0 + ko).join(
-                                                  b_smem.unsafe_load[width=4](sn1 + ko))
-                                        var bf1 = b_smem.unsafe_load[width=4](sn2 + ko).join(
-                                                  b_smem.unsafe_load[width=4](sn3 + ko))
-                                        _mma_apple_transposable(c0, af, bf0, c0, False, True)
-                                        _mma_apple_transposable(c1, af, bf1, c1, False, True)
-                                        var bf2 = b_smem.unsafe_load[width=4](sn4 + ko).join(
-                                                  b_smem.unsafe_load[width=4](sn5 + ko))
-                                        var bf3 = b_smem.unsafe_load[width=4](sn6 + ko).join(
-                                                  b_smem.unsafe_load[width=4](sn7 + ko))
-                                        _mma_apple_transposable(c2, af, bf2, c2, False, True)
-                                        _mma_apple_transposable(c3, af, bf3, c3, False, True)
-                                barrier()
-                            g += 1
+                var k_sub = g * GROUP_SIZE + sb * 64
+                if warp_full:
+                    comptime for ks in range(STEPS_PER_SUB):
+                        var k = k_sub + ks * 16
+                        var ko = ks * 16
+                        var af = x_ptr.unsafe_load[width=4](xb0 + k).join(
+                                 x_ptr.unsafe_load[width=4](xb1 + k))
+                        var bf0 = b_smem.unsafe_load[width=4](sn0 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn1 + ko))
+                        var bf1 = b_smem.unsafe_load[width=4](sn2 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn3 + ko))
+                        _mma_apple_transposable(c0, af, bf0, c0, False, True)
+                        _mma_apple_transposable(c1, af, bf1, c1, False, True)
+                        var bf2 = b_smem.unsafe_load[width=4](sn4 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn5 + ko))
+                        var bf3 = b_smem.unsafe_load[width=4](sn6 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn7 + ko))
+                        _mma_apple_transposable(c2, af, bf2, c2, False, True)
+                        _mma_apple_transposable(c3, af, bf3, c3, False, True)
+                elif warp_active:
+                    comptime for ks in range(STEPS_PER_SUB):
+                        var k = k_sub + ks * 16
+                        var ko = ks * 16
+                        var al0 = x_ptr.unsafe_load[width=4](xb0 + k) if xb0 >= 0 else SIMD[DT, 4](0.0)
+                        var al1 = x_ptr.unsafe_load[width=4](xb1 + k) if xb1 >= 0 else SIMD[DT, 4](0.0)
+                        var af = al0.join(al1)
+                        var bf0 = b_smem.unsafe_load[width=4](sn0 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn1 + ko))
+                        var bf1 = b_smem.unsafe_load[width=4](sn2 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn3 + ko))
+                        _mma_apple_transposable(c0, af, bf0, c0, False, True)
+                        _mma_apple_transposable(c1, af, bf1, c1, False, True)
+                        var bf2 = b_smem.unsafe_load[width=4](sn4 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn5 + ko))
+                        var bf3 = b_smem.unsafe_load[width=4](sn6 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn7 + ko))
+                        _mma_apple_transposable(c2, af, bf2, c2, False, True)
+                        _mma_apple_transposable(c3, af, bf3, c3, False, True)
+                barrier()
+            g += 1
 
-                    _dfm_moe_m5_store_sub[DT](out_ptr, n_i, cb, p0, p1, xr0, xr1, n_blk, c0)
-                    _dfm_moe_m5_store_sub[DT](out_ptr, n_i, cb, p0, p1, xr0, xr1, n_blk + 16, c1)
-                    _dfm_moe_m5_store_sub[DT](out_ptr, n_i, cb, p0, p1, xr0, xr1, n_blk + 32, c2)
-                    _dfm_moe_m5_store_sub[DT](out_ptr, n_i, cb, p0, p1, xr0, xr1, n_blk + 48, c3)
-                    m_off += Int(m_splits) * 64
-            e_cur += Int32(grid_dim.y)
+        if warp_active:
+            var st_s = Int(tile_sched_ptr[unsafe_offset=t_id * 3 + 2])
+            var st_c = Int(tile_sched_ptr[unsafe_offset=t_id * 3 + 3])
+            var p0 = Int(sorted_pairs_ptr[unsafe_offset=st_s + mr0]) if mr0 < st_c else -1
+            var p1 = Int(sorted_pairs_ptr[unsafe_offset=st_s + mr1]) if mr1 < st_c else -1
+            _dfm_moe_m5_store_sub[DT, N_ALIGNED](out_ptr, n_i, cb, p0, p1, n_blk, c0)
+            _dfm_moe_m5_store_sub[DT, N_ALIGNED](out_ptr, n_i, cb, p0, p1, n_blk + 16, c1)
+            _dfm_moe_m5_store_sub[DT, N_ALIGNED](out_ptr, n_i, cb, p0, p1, n_blk + 32, c2)
+            _dfm_moe_m5_store_sub[DT, N_ALIGNED](out_ptr, n_i, cb, p0, p1, n_blk + 48, c3)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_moe_gemm_w4_apple_m5_bm32_helper do
+    """
+    def _dfm_gpu_moe_gemm_w4_apple_m5_bm32[
+        DT: DType,
+        ST: DType,
+        LIT: DType,
+        GROUP_SIZE: Int,
+        HAS_BIAS: Bool,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+        N_ALIGNED: Bool,
+    ](
+        x_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        w_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        tile_sched_ptr: Pointer[Int32, MutAnyOrigin],
+        sorted_pairs_ptr: Pointer[Int32, MutAnyOrigin],
+        out_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        n_out: Int32,
+        k_in: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+    ):
+        comptime SH0 = SIMD[DType.uint32, 4](0, 4, 8, 12)
+        comptime SH1 = SIMD[DType.uint32, 4](16, 20, 24, 28)
+        comptime M4 = SIMD[DType.uint32, 4](0xF)
+        comptime BK = 32 if GROUP_SIZE == 32 else 64
+        comptime STRIDE = BK + 8
+        comptime SUB_GROUPS = 2 if GROUP_SIZE == 128 else 1
+        comptime STEPS_PER_SUB = 2 if GROUP_SIZE == 32 else 4
+        comptime WORDS_PER_GROUP = GROUP_SIZE // 8
+        comptime HALF_BK = BK // 2
+        comptime HALF_WORDS = BK // 16
+
+        var n_blk = Int(block_idx.x) * 64
+        var n_i = Int(n_out)
+        comptime if not N_ALIGNED:
+            if n_blk >= n_i:
+                return
+
+        var t_id = Int(block_idx.y)
+        var num_tiles = Int(tile_sched_ptr[unsafe_offset=0])
+        if t_id >= num_tiles:
+            return
+
+        var t_base = t_id * 3 + 1
+        var e_cur = Int(tile_sched_ptr[unsafe_offset=t_base])
+        var start = Int(tile_sched_ptr[unsafe_offset=t_base + 1])
+        var count = Int(tile_sched_ptr[unsafe_offset=t_base + 2])
+        var tid = Int(thread_idx.x)
+
+        if e_cur < 0:
+            if tid < 64:
+                var col = n_blk + tid
+                comptime if N_ALIGNED:
+                    for r in range(count):
+                        var pid = Int(sorted_pairs_ptr[unsafe_offset=start + r])
+                        out_ptr[unsafe_offset=pid * n_i + col] = Scalar[DT](0.0)
+                else:
+                    if col < n_i:
+                        for r in range(count):
+                            var pid = Int(sorted_pairs_ptr[unsafe_offset=start + r])
+                            out_ptr[unsafe_offset=pid * n_i + col] = Scalar[DT](0.0)
+            return
+
+        var b_smem = stack_allocation[
+            64 * STRIDE, DT, address_space=AddressSpace.shared
+        ]()
+
+        var wid = tid >> 5
+        var wm = wid >> 1
+        var wn = wid & 1
+        var lid = Int(lane_id())
+        var rb = ((lid & 7) >> 1) + ((lid & 16) >> 2)
+        var cb = ((lid & 1) << 2) + (lid & 8)
+
+        var k_i = Int(k_in)
+        var k_words = k_i >> 3
+        var num_groups = k_i // GROUP_SIZE
+
+        var m_base = wm * 16
+        var n_sub = wn * 32
+        var mr0 = m_base + rb
+        var mr1 = mr0 + 8
+        var xb0 = -1
+        var xb1 = -1
+        if mr0 < count:
+            var p0_init = Int32(sorted_pairs_ptr[unsafe_offset=start + mr0])
+            var xr0 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p0_init, t_dim, m_lhs)
+            xb0 = Int(xr0) * k_i + cb
+        if mr1 < count:
+            var p1_init = Int32(sorted_pairs_ptr[unsafe_offset=start + mr1])
+            var xr1 = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p1_init, t_dim, m_lhs)
+            xb1 = Int(xr1) * k_i + cb
+
+        var warp_full = m_base + 16 <= count
+        var warp_active = m_base < count
+
+        var dn_loc = tid >> 1
+        var dwp = tid & 1
+        var dn_glob = n_blk + dn_loc
+        var dn_row = e_cur * n_i + dn_glob
+        var dsm_base = dn_loc * STRIDE + dwp * HALF_BK
+        var d_word_off = dwp * HALF_WORDS
+
+        var sn0 = (n_sub + rb) * STRIDE + cb
+        var sn1 = (n_sub + rb + 8) * STRIDE + cb
+        var sn2 = (n_sub + rb + 16) * STRIDE + cb
+        var sn3 = (n_sub + rb + 24) * STRIDE + cb
+
+        var c0 = SIMD[DType.float32, 8](0.0)
+        var c1 = SIMD[DType.float32, 8](0.0)
+
+        var g = 0
+        while g < num_groups:
+            var s = Float32(0.0)
+            var b = Float32(0.0)
+            comptime if N_ALIGNED:
+                var go = dn_row * num_groups + g
+                s = Float32(s_ptr[unsafe_offset=go])
+                comptime if HAS_BIAS:
+                    b = Float32(b_ptr[unsafe_offset=go])
+                else:
+                    b = Float32(-8.0) * s
+            else:
+                if dn_glob < n_i:
+                    var go = dn_row * num_groups + g
+                    s = Float32(s_ptr[unsafe_offset=go])
+                    comptime if HAS_BIAS:
+                        b = Float32(b_ptr[unsafe_offset=go])
+                    else:
+                        b = Float32(-8.0) * s
+
+            comptime for sb in range(SUB_GROUPS):
+                var wg = g * WORDS_PER_GROUP + sb * 8
+                comptime if GROUP_SIZE == 32:
+                    comptime if N_ALIGNED:
+                        var w2 = w_ptr.unsafe_load[width=2](dn_row * k_words + wg + d_word_off)
+                        comptime for wi in range(2):
+                            var d0 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                            var d1 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                    else:
+                        if dn_glob < n_i:
+                            var w2 = w_ptr.unsafe_load[width=2](dn_row * k_words + wg + d_word_off)
+                            comptime for wi in range(2):
+                                var d0 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                var d1 = (((SIMD[DType.uint32, 4](w2[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                        else:
+                            comptime for wi in range(2):
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, SIMD[DT, 4](0.0))
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, SIMD[DT, 4](0.0))
+                else:
+                    comptime if N_ALIGNED:
+                        var w4 = w_ptr.unsafe_load[width=4](dn_row * k_words + wg + d_word_off)
+                        comptime for wi in range(4):
+                            var d0 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                            var d1 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                            b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                    else:
+                        if dn_glob < n_i:
+                            var w4 = w_ptr.unsafe_load[width=4](dn_row * k_words + wg + d_word_off)
+                            comptime for wi in range(4):
+                                var d0 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH0) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                var d1 = (((SIMD[DType.uint32, 4](w4[wi]) >> SH1) & M4).cast[DType.float32]() * s + b).cast[DT]()
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, d0)
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, d1)
+                        else:
+                            comptime for wi in range(4):
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 0, SIMD[DT, 4](0.0))
+                                b_smem.unsafe_store[width=4](dsm_base + wi * 8 + 4, SIMD[DT, 4](0.0))
+                barrier()
+
+                var k_sub = g * GROUP_SIZE + sb * 64
+                if warp_full:
+                    comptime for ks in range(STEPS_PER_SUB):
+                        var k = k_sub + ks * 16
+                        var ko = ks * 16
+                        var af = x_ptr.unsafe_load[width=4](xb0 + k).join(
+                                 x_ptr.unsafe_load[width=4](xb1 + k))
+                        var bf0 = b_smem.unsafe_load[width=4](sn0 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn1 + ko))
+                        var bf1 = b_smem.unsafe_load[width=4](sn2 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn3 + ko))
+                        _mma_apple_transposable(c0, af, bf0, c0, False, True)
+                        _mma_apple_transposable(c1, af, bf1, c1, False, True)
+                elif warp_active:
+                    comptime for ks in range(STEPS_PER_SUB):
+                        var k = k_sub + ks * 16
+                        var ko = ks * 16
+                        var al0 = x_ptr.unsafe_load[width=4](xb0 + k) if xb0 >= 0 else SIMD[DT, 4](0.0)
+                        var al1 = x_ptr.unsafe_load[width=4](xb1 + k) if xb1 >= 0 else SIMD[DT, 4](0.0)
+                        var af = al0.join(al1)
+                        var bf0 = b_smem.unsafe_load[width=4](sn0 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn1 + ko))
+                        var bf1 = b_smem.unsafe_load[width=4](sn2 + ko).join(
+                                  b_smem.unsafe_load[width=4](sn3 + ko))
+                        _mma_apple_transposable(c0, af, bf0, c0, False, True)
+                        _mma_apple_transposable(c1, af, bf1, c1, False, True)
+                barrier()
+            g += 1
+
+        if warp_active:
+            var st_s = Int(tile_sched_ptr[unsafe_offset=t_id * 3 + 2])
+            var st_c = Int(tile_sched_ptr[unsafe_offset=t_id * 3 + 3])
+            var p0 = Int(sorted_pairs_ptr[unsafe_offset=st_s + mr0]) if mr0 < st_c else -1
+            var p1 = Int(sorted_pairs_ptr[unsafe_offset=st_s + mr1]) if mr1 < st_c else -1
+            _dfm_moe_m5_store_sub[DT, N_ALIGNED](out_ptr, n_i, cb, p0, p1, n_blk + n_sub, c0)
+            _dfm_moe_m5_store_sub[DT, N_ALIGNED](out_ptr, n_i, cb, p0, p1, n_blk + n_sub + 16, c1)
+    """
+    |> String.trim_trailing()
+  end
+
+  ## Small-N Mixed-Precision / F32 Router GEMV & Tiled GEMM
+
+  defp small_n_mixed_f32_gemm?(st) do
+    if tuple_size(st.lhs_shape) == 2 and tuple_size(st.rhs_shape) == 2 and
+         st.c1 == [1] and st.b1 == [] and st.c2 in [[0], [1]] and st.b2 == [] and
+         st.type == {:f, 32} and
+         st.lhs_type in [{:f, 32}, {:f, 16}, {:bf, 16}] and
+         st.rhs_type in [{:f, 32}, {:f, 16}, {:bf, 16}] do
+      transpose_b? = st.c2 == [1]
+      n = if transpose_b?, do: elem(st.rhs_shape, 0), else: elem(st.rhs_shape, 1)
+
+      st.lhs_type != {:f, 32} or st.rhs_type != {:f, 32} or
+        (transpose_b? and SymDim.static_int?(n) and n <= 512)
+    else
+      false
+    end
+  end
+
+  defp emit_gpu_small_n_gemm(st, %{apple_m5_mma?: apple_m5_mma?}) do
+    {m, k} = st.lhs_shape
+    transpose_b? = st.c2 == [1]
+    n = if transpose_b?, do: elem(st.rhs_shape, 0), else: elem(st.rhs_shape, 1)
+    lt = Types.mojo_dtype(st.lhs_type)
+    rt = Types.mojo_dtype(st.rhs_type)
+    tb = if transpose_b?, do: "True", else: "False"
+    m_e = SymDim.to_mojo_int(m)
+    n_e = SymDim.to_mojo_int(n)
+    k_e = SymDim.to_mojo_int(k)
+
+    use_m5_mma? =
+      apple_m5_mma? and st.lhs_type == st.rhs_type and st.lhs_type in [{:bf, 16}, {:f, 16}]
+
+    gemv_call = fn ind ->
+      gx = "((#{n_e}) + (128 // WARP_SIZE) - 1) // (128 // WARP_SIZE)"
+      gy = "((#{m_e}) + 3) // 4"
+
+      "#{ind}ctx[].enqueue_function[_dfm_gpu_small_n_gemv_nt[#{lt}, #{rt}]](d_#{st.lhs}, d_#{st.rhs}, d_#{st.out_node}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx}, #{gy}), block_dim=128)"
+    end
+
+    gemm_call = fn ind ->
+      if use_m5_mma? do
+        gx = "((#{n_e}) + 31) // 32"
+        gy = "((#{m_e}) + 31) // 32"
+
+        "#{ind}ctx[].enqueue_function[_dfm_gpu_small_n_gemm_apple_m5[#{lt}, #{tb}]](d_#{st.lhs}, d_#{st.rhs}, d_#{st.out_node}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx}, #{gy}), block_dim=128)"
+      else
+        gx = "((#{n_e}) + 31) // 32"
+        gy = "((#{m_e}) + 15) // 16"
+
+        "#{ind}ctx[].enqueue_function[_dfm_gpu_small_n_gemm[#{lt}, #{rt}, #{tb}]](d_#{st.lhs}, d_#{st.rhs}, d_#{st.out_node}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx}, #{gy}), block_dim=128)"
+      end
+    end
+
+    body =
+      cond do
+        transpose_b? and SymDim.static_int?(m) and m <= 8 ->
+          gemv_call.("        ")
+
+        not transpose_b? or (SymDim.static_int?(m) and m > 8) ->
+          gemm_call.("        ")
+
+        true ->
+          """
+                  if (#{m_e}) <= 8:
+          #{gemv_call.("            ")}
+                  else:
+          #{gemm_call.("            ")}
+          """
+          |> String.trim_trailing()
+      end
+
+    launch = guard_launch_or_zero(body, [m, n], [k], st.out_node, st.size, st.type)
+    {"", launch}
+  end
+
+  defp emit_gpu_small_n_gemv_nt_helper do
+    """
+    def _dfm_gpu_small_n_gemv_nt[LT: DType, RT: DType](
+        x_ptr: Pointer[Scalar[LT], MutAnyOrigin],
+        w_ptr: Pointer[Scalar[RT], MutAnyOrigin],
+        out_ptr: Pointer[Float32, MutAnyOrigin],
+        m_total: Int32,
+        n_out: Int32,
+        k_in: Int32,
+    ):
+        comptime NWARPS = 128 // WARP_SIZE
+        var tid = Int(thread_idx.x)
+        var wid = tid // WARP_SIZE
+        var lid = Int(lane_id())
+        var n_idx = Int(block_idx.x) * NWARPS + wid
+        var m_base = Int(block_idx.y) * 4
+        var m_i = Int(m_total)
+        var n_i = Int(n_out)
+        if n_idx >= n_i or m_base >= m_i:
+            return
+        var k_i = Int(k_in)
+        var w_base = n_idx * k_i
+        var r1 = m_base + 1 < m_i
+        var r2 = m_base + 2 < m_i
+        var r3 = m_base + 3 < m_i
+        var x0_base = m_base * k_i
+        var x1_base = (m_base + 1) * k_i
+        var x2_base = (m_base + 2) * k_i
+        var x3_base = (m_base + 3) * k_i
+        var a0 = Float32(0.0)
+        var a1 = Float32(0.0)
+        var a2 = Float32(0.0)
+        var a3 = Float32(0.0)
+        if (k_i & 3) == 0:
+            var k = lid * 4
+            while k < k_i:
+                var wv = w_ptr.unsafe_load[width=4](w_base + k).cast[DType.float32]()
+                a0 += (x_ptr.unsafe_load[width=4](x0_base + k).cast[DType.float32]() * wv).reduce_add()
+                if r1:
+                    a1 += (x_ptr.unsafe_load[width=4](x1_base + k).cast[DType.float32]() * wv).reduce_add()
+                if r2:
+                    a2 += (x_ptr.unsafe_load[width=4](x2_base + k).cast[DType.float32]() * wv).reduce_add()
+                if r3:
+                    a3 += (x_ptr.unsafe_load[width=4](x3_base + k).cast[DType.float32]() * wv).reduce_add()
+                k += WARP_SIZE * 4
+        else:
+            var k = lid
+            while k < k_i:
+                var wv = Float32(w_ptr[unsafe_offset=w_base + k])
+                a0 += Float32(x_ptr[unsafe_offset=x0_base + k]) * wv
+                if r1:
+                    a1 += Float32(x_ptr[unsafe_offset=x1_base + k]) * wv
+                if r2:
+                    a2 += Float32(x_ptr[unsafe_offset=x2_base + k]) * wv
+                if r3:
+                    a3 += Float32(x_ptr[unsafe_offset=x3_base + k]) * wv
+                k += WARP_SIZE
+        var s0 = warp_sum(a0)
+        if lid == 0:
+            out_ptr[unsafe_offset=m_base * n_i + n_idx] = s0
+        if r1:
+            var s1 = warp_sum(a1)
+            if lid == 0:
+                out_ptr[unsafe_offset=(m_base + 1) * n_i + n_idx] = s1
+        if r2:
+            var s2 = warp_sum(a2)
+            if lid == 0:
+                out_ptr[unsafe_offset=(m_base + 2) * n_i + n_idx] = s2
+        if r3:
+            var s3 = warp_sum(a3)
+            if lid == 0:
+                out_ptr[unsafe_offset=(m_base + 3) * n_i + n_idx] = s3
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_small_n_gemm_helper do
+    """
+    def _dfm_gpu_small_n_gemm[LT: DType, RT: DType, TB: Bool](
+        x_ptr: Pointer[Scalar[LT], MutAnyOrigin],
+        w_ptr: Pointer[Scalar[RT], MutAnyOrigin],
+        out_ptr: Pointer[Float32, MutAnyOrigin],
+        m_total: Int32,
+        n_out: Int32,
+        k_in: Int32,
+    ):
+        comptime BM = 16
+        comptime BN = 32
+        comptime BK = 32
+        comptime S_STRIDE = 33
+        var sa = stack_allocation[BM * S_STRIDE, Float32, address_space=AddressSpace.shared]()
+        var sb = stack_allocation[BN * S_STRIDE, Float32, address_space=AddressSpace.shared]()
+
+        var tid = Int(thread_idx.x)
+        var n_blk = Int(block_idx.x) * BN
+        var m_blk = Int(block_idx.y) * BM
+        var m_i = Int(m_total)
+        var n_i = Int(n_out)
+        var k_i = Int(k_in)
+        if m_blk >= m_i or n_blk >= n_i:
+            return
+
+        var ar = tid >> 3
+        var ac = (tid & 7) * 4
+        var tm = tid >> 4
+        var tn = tid & 15
+
+        var c00 = Float32(0.0)
+        var c01 = Float32(0.0)
+        var c10 = Float32(0.0)
+        var c11 = Float32(0.0)
+        var k_vec_ok = (k_i & 3) == 0
+
+        var k0 = 0
+        while k0 < k_i:
+            var gm = m_blk + ar
+            var sa_off = ar * S_STRIDE + ac
+            if gm < m_i and k_vec_ok and k0 + ac + 4 <= k_i:
+                var av = x_ptr.unsafe_load[width=4](gm * k_i + k0 + ac).cast[DType.float32]()
+                comptime for j in range(4):
+                    sa[unsafe_offset=sa_off + j] = av[j]
+            else:
+                comptime for j in range(4):
+                    var gk = k0 + ac + j
+                    sa[unsafe_offset=sa_off + j] = Float32(x_ptr[unsafe_offset=gm * k_i + gk]) if (gm < m_i and gk < k_i) else Float32(0.0)
+
+            comptime for bi in range(2):
+                var br = ar + bi * 16
+                var gn = n_blk + br
+                var sb_off = br * S_STRIDE + ac
+                comptime if TB:
+                    if gn < n_i and k_vec_ok and k0 + ac + 4 <= k_i:
+                        var bv = w_ptr.unsafe_load[width=4](gn * k_i + k0 + ac).cast[DType.float32]()
+                        comptime for j in range(4):
+                            sb[unsafe_offset=sb_off + j] = bv[j]
+                    else:
+                        comptime for j in range(4):
+                            var gk = k0 + ac + j
+                            sb[unsafe_offset=sb_off + j] = Float32(w_ptr[unsafe_offset=gn * k_i + gk]) if (gn < n_i and gk < k_i) else Float32(0.0)
+                else:
+                    comptime for j in range(4):
+                        var gk = k0 + ac + j
+                        sb[unsafe_offset=sb_off + j] = Float32(w_ptr[unsafe_offset=gk * n_i + gn]) if (gn < n_i and gk < k_i) else Float32(0.0)
+
+            barrier()
+
+            var a0_row = tm * S_STRIDE
+            var a1_row = (tm + 8) * S_STRIDE
+            var b0_row = tn * S_STRIDE
+            var b1_row = (tn + 16) * S_STRIDE
+            for kk in range(BK):
+                var a0 = sa[unsafe_offset=a0_row + kk]
+                var a1 = sa[unsafe_offset=a1_row + kk]
+                var b0 = sb[unsafe_offset=b0_row + kk]
+                var b1 = sb[unsafe_offset=b1_row + kk]
+                c00 += a0 * b0
+                c01 += a0 * b1
+                c10 += a1 * b0
+                c11 += a1 * b1
+            barrier()
+            k0 += BK
+
+        var r0 = m_blk + tm
+        var r1 = r0 + 8
+        var col0 = n_blk + tn
+        var col1 = col0 + 16
+        if r0 < m_i:
+            if col0 < n_i:
+                out_ptr[unsafe_offset=r0 * n_i + col0] = c00
+            if col1 < n_i:
+                out_ptr[unsafe_offset=r0 * n_i + col1] = c01
+        if r1 < m_i:
+            if col0 < n_i:
+                out_ptr[unsafe_offset=r1 * n_i + col0] = c10
+            if col1 < n_i:
+                out_ptr[unsafe_offset=r1 * n_i + col1] = c11
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_gpu_small_n_gemm_apple_m5_helper do
+    """
+    def _dfm_gpu_small_n_gemm_apple_m5[DT: DType, TB: Bool](
+        x_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        w_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        out_ptr: Pointer[Float32, MutAnyOrigin],
+        m_total: Int32,
+        n_out: Int32,
+        k_in: Int32,
+    ):
+        comptime STRIDE = 40
+        var sa = stack_allocation[32 * STRIDE, DT, address_space=AddressSpace.shared]()
+        var sb = stack_allocation[32 * STRIDE, DT, address_space=AddressSpace.shared]()
+
+        var tid = Int(thread_idx.x)
+        var wid = tid >> 5
+        var wm = wid >> 1
+        var wn = wid & 1
+        var lid = Int(lane_id())
+        var rb = ((lid & 7) >> 1) + ((lid & 16) >> 2)
+        var cb = ((lid & 1) << 2) + (lid & 8)
+
+        var n_blk = Int(block_idx.x) * 32
+        var m_blk = Int(block_idx.y) * 32
+        var m_i = Int(m_total)
+        var n_i = Int(n_out)
+        var k_i = Int(k_in)
+        if m_blk >= m_i or n_blk >= n_i:
+            return
+
+        var ar = tid >> 2
+        var ac = (tid & 3) * 8
+        var gm = m_blk + ar
+        var gn = n_blk + ar
+        var sm_off = ar * STRIDE + ac
+        var k_vec_ok = (k_i & 3) == 0
+
+        var sa_r0 = (wm * 16 + rb) * STRIDE + cb
+        var sa_r1 = (wm * 16 + rb + 8) * STRIDE + cb
+        var sb_r0 = (wn * 16 + rb) * STRIDE + cb
+        var sb_r1 = (wn * 16 + rb + 8) * STRIDE + cb
+
+        var c0 = SIMD[DType.float32, 8](0.0)
+        var k0 = 0
+        while k0 < k_i:
+            if gm < m_i and k_vec_ok and k0 + ac + 8 <= k_i:
+                var a_base = gm * k_i + k0 + ac
+                sa.unsafe_store[width=4](sm_off, x_ptr.unsafe_load[width=4](a_base))
+                sa.unsafe_store[width=4](sm_off + 4, x_ptr.unsafe_load[width=4](a_base + 4))
+            else:
+                comptime for j in range(8):
+                    var gk = k0 + ac + j
+                    sa[unsafe_offset=sm_off + j] = x_ptr[unsafe_offset=gm * k_i + gk] if (gm < m_i and gk < k_i) else Scalar[DT](0.0)
+
+            comptime if TB:
+                if gn < n_i and k_vec_ok and k0 + ac + 8 <= k_i:
+                    var b_base = gn * k_i + k0 + ac
+                    sb.unsafe_store[width=4](sm_off, w_ptr.unsafe_load[width=4](b_base))
+                    sb.unsafe_store[width=4](sm_off + 4, w_ptr.unsafe_load[width=4](b_base + 4))
+                else:
+                    comptime for j in range(8):
+                        var gk = k0 + ac + j
+                        sb[unsafe_offset=sm_off + j] = w_ptr[unsafe_offset=gn * k_i + gk] if (gn < n_i and gk < k_i) else Scalar[DT](0.0)
+            else:
+                comptime for j in range(8):
+                    var gk = k0 + ac + j
+                    sb[unsafe_offset=sm_off + j] = w_ptr[unsafe_offset=gk * n_i + gn] if (gn < n_i and gk < k_i) else Scalar[DT](0.0)
+
+            barrier()
+
+            comptime for ks in range(2):
+                var ko = ks * 16
+                var af = sa.unsafe_load[width=4](sa_r0 + ko).join(
+                         sa.unsafe_load[width=4](sa_r1 + ko))
+                var bf = sb.unsafe_load[width=4](sb_r0 + ko).join(
+                         sb.unsafe_load[width=4](sb_r1 + ko))
+                _mma_apple_transposable(c0, af, bf, c0, False, True)
+            barrier()
+            k0 += 32
+
+        var r0 = m_blk + wm * 16 + rb
+        var r1 = r0 + 8
+        var col = n_blk + wn * 16 + cb
+        if r0 < m_i:
+            var off = r0 * n_i + col
+            if (off & 3) == 0 and col + 3 < n_i:
+                out_ptr.unsafe_store[width=4](off, c0.slice[4, offset=0]())
+            else:
+                for j in range(4):
+                    if col + j < n_i:
+                        out_ptr[unsafe_offset=off + j] = c0[j]
+        if r1 < m_i:
+            var off = r1 * n_i + col
+            if (off & 3) == 0 and col + 3 < n_i:
+                out_ptr.unsafe_store[width=4](off, c0.slice[4, offset=4]())
+            else:
+                for j in range(4):
+                    if col + j < n_i:
+                        out_ptr[unsafe_offset=off + j] = c0[4 + j]
+    """
+    |> String.trim_trailing()
+  end
+
+  ## General Fused GPU Top-K (+ Optional Softmax / Sum Normalization)
+
+  defp topk_compute_dtype(t) do
+    case t do
+      {:f, 16} -> {:f, 32}
+      {:bf, 16} -> {:f, 32}
+      {:f, 32} -> {:f, 32}
+      {:f, 64} -> {:f, 64}
+      {:s, 8} -> {:s, 32}
+      {:s, 16} -> {:s, 32}
+      {:s, 32} -> {:s, 32}
+      {:s, 64} -> {:s, 64}
+      {:u, 8} -> {:u, 32}
+      {:u, 16} -> {:u, 32}
+      {:u, 32} -> {:u, 32}
+      {:u, 64} -> {:u, 64}
+    end
+  end
+
+  defp emit_gpu_top_k(st) do
+    it = Types.mojo_dtype(st.input_type)
+    ct_nx = topk_compute_dtype(st.input_type)
+    ct = Types.mojo_dtype(ct_nx)
+    vt = Types.mojo_dtype(st.val_type)
+    is_float = if Types.float_type?(st.input_type), do: "True", else: "False"
+
+    norm_mode =
+      case st.norm do
+        :none -> 0
+        :softmax -> 1
+        :sum -> 2
+      end
+
+    rows_e = SymDim.to_mojo_int(st.rows)
+    cols_e = SymDim.to_mojo_int(st.cols)
+
+    warp_call = fn max_per_lane, ind ->
+      gx = "((#{rows_e}) + (128 // WARP_SIZE) - 1) // (128 // WARP_SIZE)"
+
+      "#{ind}ctx[].enqueue_function[_dfm_gpu_topk_warp[#{it}, #{ct}, #{vt}, #{is_float}, #{st.k}, #{norm_mode}, #{max_per_lane}]](d_#{st.input}, d_#{st.val_node}, d_#{st.idx_node}, Int32(#{rows_e}), Int32(#{cols_e}), grid_dim=#{gx}, block_dim=128)"
+    end
+
+    block_call = fn ind ->
+      "#{ind}ctx[].enqueue_function[_dfm_gpu_topk_block[#{it}, #{ct}, #{vt}, #{is_float}, #{st.k}, #{norm_mode}]](d_#{st.input}, d_#{st.val_node}, d_#{st.idx_node}, Int32(#{rows_e}), Int32(#{cols_e}), grid_dim=#{rows_e}, block_dim=256)"
+    end
+
+    body =
+      cond do
+        SymDim.static_int?(st.cols) and st.cols <= 64 ->
+          warp_call.(2, "        ")
+
+        SymDim.static_int?(st.cols) and st.cols <= 128 ->
+          warp_call.(4, "        ")
+
+        SymDim.static_int?(st.cols) and st.cols <= 256 ->
+          warp_call.(8, "        ")
+
+        SymDim.static_int?(st.cols) ->
+          block_call.("        ")
+
+        true ->
+          """
+                  if (#{cols_e}) <= 256:
+          #{warp_call.(8, "            ")}
+                  else:
+          #{block_call.("            ")}
+          """
+          |> String.trim_trailing()
+      end
+
+    launch = guard_launch(body, [st.rows])
+    {"", launch}
+  end
+
+  defp emit_gpu_topk_helpers do
+    """
+    @always_inline
+    def _dfm_topk_better[CT: DType, IS_FLOAT: Bool](
+        va: Scalar[CT], ia: Int32, vb: Scalar[CT], ib: Int32
+    ) -> Bool:
+        if ib < Int32(0):
+            return ia >= Int32(0)
+        if ia < Int32(0):
+            return False
+        comptime if IS_FLOAT:
+            var an = isnan(va)
+            var bn = isnan(vb)
+            if an != bn:
+                return an
+            if an:
+                return ia < ib
+        if va != vb:
+            return va > vb
+        return ia < ib
+
+    def _dfm_gpu_topk_warp[
+        IT: DType,
+        CT: DType,
+        VT: DType,
+        IS_FLOAT: Bool,
+        K_VAL: Int,
+        NORM_MODE: Int,
+        MAX_PER_LANE: Int,
+    ](
+        in_ptr: Pointer[Scalar[IT], MutAnyOrigin],
+        out_v_ptr: Pointer[Scalar[VT], MutAnyOrigin],
+        out_i_ptr: Pointer[Int32, MutAnyOrigin],
+        rows: Int32,
+        cols: Int32,
+    ):
+        comptime NWARPS = 128 // WARP_SIZE
+        var tid = Int(thread_idx.x)
+        var wid = tid // WARP_SIZE
+        var lid = Int(lane_id())
+        var row = Int(block_idx.x) * NWARPS + wid
+        if row >= Int(rows):
+            return
+        var cols_i = Int(cols)
+        var base = row * cols_i
+
+        var v0 = Scalar[CT](0)
+        var v1 = Scalar[CT](0)
+        var v2 = Scalar[CT](0)
+        var v3 = Scalar[CT](0)
+        var v4 = Scalar[CT](0)
+        var v5 = Scalar[CT](0)
+        var v6 = Scalar[CT](0)
+        var v7 = Scalar[CT](0)
+        var mask = UInt32(0)
+
+        if lid < cols_i:
+            v0 = Scalar[CT](in_ptr[unsafe_offset=base + lid])
+            mask |= UInt32(1)
+        comptime if MAX_PER_LANE >= 2:
+            if lid + WARP_SIZE < cols_i:
+                v1 = Scalar[CT](in_ptr[unsafe_offset=base + lid + WARP_SIZE])
+                mask |= UInt32(2)
+        comptime if MAX_PER_LANE >= 3:
+            if lid + 2 * WARP_SIZE < cols_i:
+                v2 = Scalar[CT](in_ptr[unsafe_offset=base + lid + 2 * WARP_SIZE])
+                mask |= UInt32(4)
+        comptime if MAX_PER_LANE >= 4:
+            if lid + 3 * WARP_SIZE < cols_i:
+                v3 = Scalar[CT](in_ptr[unsafe_offset=base + lid + 3 * WARP_SIZE])
+                mask |= UInt32(8)
+        comptime if MAX_PER_LANE >= 5:
+            if lid + 4 * WARP_SIZE < cols_i:
+                v4 = Scalar[CT](in_ptr[unsafe_offset=base + lid + 4 * WARP_SIZE])
+                mask |= UInt32(16)
+        comptime if MAX_PER_LANE >= 6:
+            if lid + 5 * WARP_SIZE < cols_i:
+                v5 = Scalar[CT](in_ptr[unsafe_offset=base + lid + 5 * WARP_SIZE])
+                mask |= UInt32(32)
+        comptime if MAX_PER_LANE >= 7:
+            if lid + 6 * WARP_SIZE < cols_i:
+                v6 = Scalar[CT](in_ptr[unsafe_offset=base + lid + 6 * WARP_SIZE])
+                mask |= UInt32(64)
+        comptime if MAX_PER_LANE >= 8:
+            if lid + 7 * WARP_SIZE < cols_i:
+                v7 = Scalar[CT](in_ptr[unsafe_offset=base + lid + 7 * WARP_SIZE])
+                mask |= UInt32(128)
+
+        var my_val = Scalar[CT](0)
+        var my_idx = Int32(0)
+
+        for r in range(K_VAL):
+            var bv = Scalar[CT](0)
+            var bi = Int32(-1)
+            if (mask & UInt32(1)) != UInt32(0):
+                bv = v0
+                bi = Int32(lid)
+            comptime if MAX_PER_LANE >= 2:
+                if (mask & UInt32(2)) != UInt32(0):
+                    var c1 = Int32(lid + WARP_SIZE)
+                    if _dfm_topk_better[CT, IS_FLOAT](v1, c1, bv, bi):
+                        bv = v1
+                        bi = c1
+            comptime if MAX_PER_LANE >= 3:
+                if (mask & UInt32(4)) != UInt32(0):
+                    var c2 = Int32(lid + 2 * WARP_SIZE)
+                    if _dfm_topk_better[CT, IS_FLOAT](v2, c2, bv, bi):
+                        bv = v2
+                        bi = c2
+            comptime if MAX_PER_LANE >= 4:
+                if (mask & UInt32(8)) != UInt32(0):
+                    var c3 = Int32(lid + 3 * WARP_SIZE)
+                    if _dfm_topk_better[CT, IS_FLOAT](v3, c3, bv, bi):
+                        bv = v3
+                        bi = c3
+            comptime if MAX_PER_LANE >= 5:
+                if (mask & UInt32(16)) != UInt32(0):
+                    var c4 = Int32(lid + 4 * WARP_SIZE)
+                    if _dfm_topk_better[CT, IS_FLOAT](v4, c4, bv, bi):
+                        bv = v4
+                        bi = c4
+            comptime if MAX_PER_LANE >= 6:
+                if (mask & UInt32(32)) != UInt32(0):
+                    var c5 = Int32(lid + 5 * WARP_SIZE)
+                    if _dfm_topk_better[CT, IS_FLOAT](v5, c5, bv, bi):
+                        bv = v5
+                        bi = c5
+            comptime if MAX_PER_LANE >= 7:
+                if (mask & UInt32(64)) != UInt32(0):
+                    var c6 = Int32(lid + 6 * WARP_SIZE)
+                    if _dfm_topk_better[CT, IS_FLOAT](v6, c6, bv, bi):
+                        bv = v6
+                        bi = c6
+            comptime if MAX_PER_LANE >= 8:
+                if (mask & UInt32(128)) != UInt32(0):
+                    var c7 = Int32(lid + 7 * WARP_SIZE)
+                    if _dfm_topk_better[CT, IS_FLOAT](v7, c7, bv, bi):
+                        bv = v7
+                        bi = c7
+
+            comptime if WARP_SIZE >= 64:
+                var ov32 = shuffle_down(bv, UInt32(32))
+                var oi32 = shuffle_down(bi, UInt32(32))
+                if _dfm_topk_better[CT, IS_FLOAT](ov32, oi32, bv, bi):
+                    bv = ov32
+                    bi = oi32
+            var ov16 = shuffle_down(bv, UInt32(16))
+            var oi16 = shuffle_down(bi, UInt32(16))
+            if _dfm_topk_better[CT, IS_FLOAT](ov16, oi16, bv, bi):
+                bv = ov16
+                bi = oi16
+            var ov8 = shuffle_down(bv, UInt32(8))
+            var oi8 = shuffle_down(bi, UInt32(8))
+            if _dfm_topk_better[CT, IS_FLOAT](ov8, oi8, bv, bi):
+                bv = ov8
+                bi = oi8
+            var ov4 = shuffle_down(bv, UInt32(4))
+            var oi4 = shuffle_down(bi, UInt32(4))
+            if _dfm_topk_better[CT, IS_FLOAT](ov4, oi4, bv, bi):
+                bv = ov4
+                bi = oi4
+            var ov2 = shuffle_down(bv, UInt32(2))
+            var oi2 = shuffle_down(bi, UInt32(2))
+            if _dfm_topk_better[CT, IS_FLOAT](ov2, oi2, bv, bi):
+                bv = ov2
+                bi = oi2
+            var ov1 = shuffle_down(bv, UInt32(1))
+            var oi1 = shuffle_down(bi, UInt32(1))
+            if _dfm_topk_better[CT, IS_FLOAT](ov1, oi1, bv, bi):
+                bv = ov1
+                bi = oi1
+
+            var win_v = warp_broadcast(bv)
+            var win_i = warp_broadcast(bi)
+            if lid == r:
+                my_val = win_v
+                my_idx = win_i
+            var diff = win_i - Int32(lid)
+            if diff >= Int32(0) and (diff & Int32(WARP_SIZE - 1)) == Int32(0):
+                var slot = UInt32(diff // Int32(WARP_SIZE))
+                mask &= ~(UInt32(1) << slot)
+
+        var out_base = row * K_VAL
+        comptime if NORM_MODE == 0:
+            if lid < K_VAL:
+                out_v_ptr[unsafe_offset=out_base + lid] = Scalar[VT](my_val)
+                out_i_ptr[unsafe_offset=out_base + lid] = my_idx
+        elif NORM_MODE == 1:
+            var row_max = Float32(warp_broadcast(my_val))
+            var ev = exp(Float32(my_val) - row_max) if lid < K_VAL else Float32(0.0)
+            var sum_e = warp_sum(ev)
+            if lid < K_VAL:
+                out_v_ptr[unsafe_offset=out_base + lid] = Scalar[VT](ev / sum_e)
+                out_i_ptr[unsafe_offset=out_base + lid] = my_idx
+        else:
+            var fv = Float32(my_val) if lid < K_VAL else Float32(0.0)
+            var sum_v = warp_sum(fv)
+            if lid < K_VAL:
+                out_v_ptr[unsafe_offset=out_base + lid] = Scalar[VT](fv / sum_v)
+                out_i_ptr[unsafe_offset=out_base + lid] = my_idx
+
+    def _dfm_gpu_topk_block[
+        IT: DType,
+        CT: DType,
+        VT: DType,
+        IS_FLOAT: Bool,
+        K_VAL: Int,
+        NORM_MODE: Int,
+    ](
+        in_ptr: Pointer[Scalar[IT], MutAnyOrigin],
+        out_v_ptr: Pointer[Scalar[VT], MutAnyOrigin],
+        out_i_ptr: Pointer[Int32, MutAnyOrigin],
+        rows: Int32,
+        cols: Int32,
+    ):
+        var s_val = stack_allocation[256, CT, address_space=AddressSpace.shared]()
+        var s_idx = stack_allocation[256, Int32, address_space=AddressSpace.shared]()
+        var s_ov = stack_allocation[16, CT, address_space=AddressSpace.shared]()
+        var s_oi = stack_allocation[16, Int32, address_space=AddressSpace.shared]()
+
+        var row = Int(block_idx.x)
+        if row >= Int(rows):
+            return
+        var tid = Int(thread_idx.x)
+        var cols_i = Int(cols)
+        var base = row * cols_i
+
+        var prev_v = Scalar[CT](0)
+        var prev_i = Int32(-1)
+
+        for r in range(K_VAL):
+            var bv = Scalar[CT](0)
+            var bi = Int32(-1)
+            var c = tid
+            while c < cols_i:
+                var v = Scalar[CT](in_ptr[unsafe_offset=base + c])
+                var ci = Int32(c)
+                if r == 0 or _dfm_topk_better[CT, IS_FLOAT](prev_v, prev_i, v, ci):
+                    if _dfm_topk_better[CT, IS_FLOAT](v, ci, bv, bi):
+                        bv = v
+                        bi = ci
+                c += 256
+            s_val[unsafe_offset=tid] = bv
+            s_idx[unsafe_offset=tid] = bi
+            barrier()
+
+            var step = 128
+            while step > 0:
+                if tid < step:
+                    var ov = s_val[unsafe_offset=tid + step]
+                    var oi = s_idx[unsafe_offset=tid + step]
+                    if _dfm_topk_better[CT, IS_FLOAT](ov, oi, s_val[unsafe_offset=tid], s_idx[unsafe_offset=tid]):
+                        s_val[unsafe_offset=tid] = ov
+                        s_idx[unsafe_offset=tid] = oi
+                barrier()
+                step >>= 1
+
+            prev_v = s_val[unsafe_offset=0]
+            prev_i = s_idx[unsafe_offset=0]
+            if tid == 0:
+                s_ov[unsafe_offset=r] = prev_v
+                s_oi[unsafe_offset=r] = prev_i
+            barrier()
+
+        var out_base = row * K_VAL
+        comptime if NORM_MODE == 0:
+            if tid < K_VAL:
+                out_v_ptr[unsafe_offset=out_base + tid] = Scalar[VT](s_ov[unsafe_offset=tid])
+                out_i_ptr[unsafe_offset=out_base + tid] = s_oi[unsafe_offset=tid]
+        elif NORM_MODE == 1:
+            if tid == 0:
+                var row_max = Float32(s_ov[unsafe_offset=0])
+                var sum_e = Float32(0.0)
+                for r in range(K_VAL):
+                    var ev = exp(Float32(s_ov[unsafe_offset=r]) - row_max)
+                    s_val[unsafe_offset=r] = Scalar[CT](ev)
+                    sum_e += ev
+                for r in range(K_VAL):
+                    out_v_ptr[unsafe_offset=out_base + r] = Scalar[VT](Float32(s_val[unsafe_offset=r]) / sum_e)
+                    out_i_ptr[unsafe_offset=out_base + r] = s_oi[unsafe_offset=r]
+        else:
+            if tid == 0:
+                var sum_v = Float32(0.0)
+                for r in range(K_VAL):
+                    sum_v += Float32(s_ov[unsafe_offset=r])
+                for r in range(K_VAL):
+                    out_v_ptr[unsafe_offset=out_base + r] = Scalar[VT](Float32(s_ov[unsafe_offset=r]) / sum_v)
+                    out_i_ptr[unsafe_offset=out_base + r] = s_oi[unsafe_offset=r]
+    """
+    |> String.trim_trailing()
+  end
+
+  ## General Fused Zero-Temp vec4 Weighted Combine (+ Optional Residual Add + Cast)
+
+  defp emit_gpu_weighted_combine(st) do
+    xt = Types.mojo_dtype(st.x_type)
+    wt = Types.mojo_dtype(st.weights_type)
+    has_res = if st.residual, do: "True", else: "False"
+    rt = if st.residual, do: Types.mojo_dtype(st.res_type), else: xt
+    ot = Types.mojo_dtype(st.type)
+    res_buf = if st.residual, do: "d_#{st.residual}", else: "d_#{st.x}"
+    m_e = SymDim.to_mojo_int(st.m_outer)
+    k_e = SymDim.to_mojo_int(st.k)
+    d_e = SymDim.to_mojo_int(st.d)
+    gx = "((((#{d_e}) + 3) // 4) + 127) // 128"
+    gy = "min(#{m_e}, 65535)"
+
+    launch =
+      "        ctx[].enqueue_function[_dfm_gpu_weighted_combine[#{xt}, #{wt}, #{rt}, #{ot}, #{has_res}]](d_#{st.x}, d_#{st.weights}, #{res_buf}, d_#{st.out_node}, Int32(#{m_e}), Int32(#{k_e}), Int32(#{d_e}), grid_dim=(#{gx}, #{gy}), block_dim=128)"
+      |> guard_launch([st.m_outer, st.k, st.d])
+
+    {"", launch}
+  end
+
+  defp emit_gpu_weighted_combine_helper do
+    """
+    def _dfm_gpu_weighted_combine[
+        XT: DType,
+        WT: DType,
+        RT: DType,
+        OT: DType,
+        HAS_RES: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        w_ptr: Pointer[Scalar[WT], MutAnyOrigin],
+        res_ptr: Pointer[Scalar[RT], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        m_outer: Int32,
+        k_dim: Int32,
+        d_dim: Int32,
+    ):
+        var col = (Int(block_idx.x) * Int(block_dim.x) + Int(thread_idx.x)) * 4
+        var d_i = Int(d_dim)
+        if col >= d_i:
+            return
+        var m_i = Int(m_outer)
+        var k_i = Int(k_dim)
+        var m = Int(block_idx.y)
+        var vec_ok = (d_i & 3) == 0 and col + 4 <= d_i
+        while m < m_i:
+            var w_base = m * k_i
+            var x_base = w_base * d_i + col
+            var o_off = m * d_i + col
+            if vec_ok:
+                var acc = SIMD[DType.float32, 4](0.0)
+                for k in range(k_i):
+                    var wv = Float32(w_ptr[unsafe_offset=w_base + k])
+                    acc += x_ptr.unsafe_load[width=4](x_base + k * d_i).cast[DType.float32]() * wv
+                comptime if HAS_RES:
+                    acc += res_ptr.unsafe_load[width=4](o_off).cast[DType.float32]()
+                out_ptr.unsafe_store[width=4](o_off, acc.cast[OT]())
+            else:
+                for j in range(4):
+                    var c = col + j
+                    if c < d_i:
+                        var acc = Float32(0.0)
+                        for k in range(k_i):
+                            var wv = Float32(w_ptr[unsafe_offset=w_base + k])
+                            acc += Float32(x_ptr[unsafe_offset=x_base + k * d_i + j]) * wv
+                        comptime if HAS_RES:
+                            acc += Float32(res_ptr[unsafe_offset=o_off + j])
+                        out_ptr[unsafe_offset=o_off + j] = Scalar[OT](acc)
+            m += Int(grid_dim.y)
     """
     |> String.trim_trailing()
   end
