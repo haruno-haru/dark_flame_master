@@ -811,7 +811,53 @@ defmodule DarkFlameMaster.Codegen.GPU do
             [
               {st.id,
                {Map.fetch!(linalg_map, {st.id, :u}), Map.fetch!(linalg_map, {st.id, :v}),
-                Map.fetch!(linalg_map, {st.id, :s})}}
+                Map.fetch!(linalg_map, {st.id, :s}), Map.fetch!(linalg_map, {st.id, :hw}),
+                Map.fetch!(linalg_map, {st.id, :ht})}}
+            ]
+          else
+            []
+          end
+
+        {:cholesky, st} ->
+          if not SymDim.static_eq?(st.size, 0) do
+            [{st.id, Map.fetch!(linalg_map, {st.id, :a})}]
+          else
+            []
+          end
+
+        {:lu, st} ->
+          if not SymDim.static_eq?(st.size, 0) do
+            [
+              {st.id, {Map.fetch!(linalg_map, {st.id, :w}), Map.fetch!(linalg_map, {st.id, :p})}}
+            ]
+          else
+            []
+          end
+
+        {:solve, st} ->
+          if not SymDim.static_eq?(st.size, 0) do
+            [
+              {st.id,
+               {Map.fetch!(linalg_map, {st.id, :w}), Map.fetch!(linalg_map, {st.id, :p}),
+                Map.fetch!(linalg_map, {st.id, :x})}}
+            ]
+          else
+            []
+          end
+
+        {:determinant, st} ->
+          if not SymDim.static_eq?(st.size, 0) and not gpu_det_small?(st) do
+            [{st.id, Map.fetch!(linalg_map, {st.id, :w})}]
+          else
+            []
+          end
+
+        {:qr, st} ->
+          if not SymDim.static_eq?(st.size, 0) do
+            [
+              {st.id,
+               {Map.fetch!(linalg_map, {st.id, :r}), Map.fetch!(linalg_map, {st.id, :q}),
+                Map.fetch!(linalg_map, {st.id, :t})}}
             ]
           else
             []
@@ -1217,17 +1263,103 @@ defmodule DarkFlameMaster.Codegen.GPU do
     if SymDim.static_eq?(st.size, 0) do
       []
     else
-      {u_elems, v_elems, s_elems} = gpu_svd_work_counts(st)
+      {u_elems, v_elems, s_elems, hw_elems} = gpu_svd_work_counts(st)
       work_type = gpu_linalg_compute_type(st.type)
       bw = Types.byte_width(work_type)
       u_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(u_elems), bw), 256)
       v_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(v_elems), bw), 256)
       s_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(s_elems), bw), 256)
+      hw_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(hw_elems), bw), 256)
 
       [
         {{:linalg, st.id, :u}, idx, idx, u_bytes},
         {{:linalg, st.id, :v}, idx, idx, v_bytes},
-        {{:linalg, st.id, :s}, idx, idx, s_bytes}
+        {{:linalg, st.id, :s}, idx, idx, s_bytes},
+        {{:linalg, st.id, :hw}, idx, idx, hw_bytes},
+        {{:linalg, st.id, :ht}, idx, idx, s_bytes}
+      ]
+    end
+  end
+
+  defp collect_stage_linalg_intervals({:cholesky, st}, idx) do
+    if SymDim.static_eq?(st.size, 0) do
+      []
+    else
+      work_type = gpu_linalg_compute_type(st.type)
+      bw = Types.byte_width(work_type)
+      a_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
+      [{{:linalg, st.id, :a}, idx, idx, a_bytes}]
+    end
+  end
+
+  defp collect_stage_linalg_intervals({:lu, st}, idx) do
+    if SymDim.static_eq?(st.size, 0) do
+      []
+    else
+      dims = Tuple.to_list(st.input_shape)
+      rank = length(dims)
+      n = List.last(dims)
+      num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
+      work_type = gpu_linalg_compute_type(st.type)
+      bw = Types.byte_width(work_type)
+      w_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
+      p_elems = SymDim.mul(num_batches, n)
+      p_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(p_elems), 4), 256)
+      [{{:linalg, st.id, :w}, idx, idx, w_bytes}, {{:linalg, st.id, :p}, idx, idx, p_bytes}]
+    end
+  end
+
+  defp collect_stage_linalg_intervals({:solve, st}, idx) do
+    if SymDim.static_eq?(st.size, 0) do
+      []
+    else
+      a_dims = Tuple.to_list(st.a_shape)
+      a_rank = length(a_dims)
+      n = List.last(a_dims)
+      num_batches = Types.shape_size(List.to_tuple(Enum.take(a_dims, a_rank - 2)))
+      work_type = gpu_linalg_compute_type(st.type)
+      bw = Types.byte_width(work_type)
+      a_elems = Types.shape_size(st.a_shape)
+      p_elems = SymDim.mul(num_batches, n)
+      w_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(a_elems), bw), 256)
+      p_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(p_elems), 4), 256)
+      x_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
+
+      [
+        {{:linalg, st.id, :w}, idx, idx, w_bytes},
+        {{:linalg, st.id, :p}, idx, idx, p_bytes},
+        {{:linalg, st.id, :x}, idx, idx, x_bytes}
+      ]
+    end
+  end
+
+  defp collect_stage_linalg_intervals({:determinant, st}, idx) do
+    if SymDim.static_eq?(st.size, 0) or gpu_det_small?(st) do
+      []
+    else
+      work_type = gpu_linalg_compute_type(st.type)
+      bw = Types.byte_width(work_type)
+      a_elems = Types.shape_size(st.input_shape)
+      w_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(a_elems), bw), 256)
+      [{{:linalg, st.id, :w}, idx, idx, w_bytes}]
+    end
+  end
+
+  defp collect_stage_linalg_intervals({:qr, st}, idx) do
+    if SymDim.static_eq?(st.size, 0) do
+      []
+    else
+      {r_elems, q_elems, t_elems} = gpu_qr_work_counts(st)
+      work_type = gpu_linalg_compute_type(st.type)
+      bw = Types.byte_width(work_type)
+      r_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(r_elems), bw), 256)
+      q_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(q_elems), bw), 256)
+      t_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(t_elems), bw), 256)
+
+      [
+        {{:linalg, st.id, :r}, idx, idx, r_bytes},
+        {{:linalg, st.id, :q}, idx, idx, q_bytes},
+        {{:linalg, st.id, :t}, idx, idx, t_bytes}
       ]
     end
   end
@@ -1352,6 +1484,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_writes({:fft, st}), do: [st.out_node]
   defp stage_writes({:eigh, st}), do: st.outputs
   defp stage_writes({:svd, st}), do: st.outputs
+  defp stage_writes({:cholesky, st}), do: [st.out_node]
+  defp stage_writes({:lu, st}), do: st.outputs
+  defp stage_writes({:solve, st}), do: [st.out_node]
+  defp stage_writes({:determinant, st}), do: [st.out_node]
+  defp stage_writes({:qr, st}), do: st.outputs
   defp stage_writes({:top_k, st}), do: st.outputs
   defp stage_writes({:weighted_combine, st}), do: [st.out_node]
   defp stage_writes({:quant_quantize, st}), do: st.outputs
@@ -1418,6 +1555,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_reads({:fft, st}), do: [st.input]
   defp stage_reads({:eigh, st}), do: [st.input]
   defp stage_reads({:svd, st}), do: [st.input]
+  defp stage_reads({:cholesky, st}), do: [st.input]
+  defp stage_reads({:lu, st}), do: [st.input]
+  defp stage_reads({:solve, st}), do: [st.a, st.b]
+  defp stage_reads({:determinant, st}), do: [st.input]
+  defp stage_reads({:qr, st}), do: [st.input]
   defp stage_reads({:top_k, st}), do: [st.input]
 
   defp stage_reads({:weighted_combine, st}) do
@@ -1560,6 +1702,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
         true
 
       {:svd, _} ->
+        true
+
+      {:cholesky, _} ->
+        true
+
+      {:lu, _} ->
+        true
+
+      {:solve, _} ->
+        true
+
+      {:determinant, st} ->
+        not gpu_det_small?(st)
+
+      {:qr, _} ->
         true
 
       _ ->
@@ -2726,6 +2883,26 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_stage_kernel({:svd, st}, _all_nodes, scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_svd(st, scratch)
+  end
+
+  defp emit_stage_kernel({:cholesky, st}, _all_nodes, scratch, _cg_ctx) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_cholesky(st, scratch)
+  end
+
+  defp emit_stage_kernel({:lu, st}, _all_nodes, scratch, _cg_ctx) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_lu(st, scratch)
+  end
+
+  defp emit_stage_kernel({:solve, st}, _all_nodes, scratch, _cg_ctx) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_solve(st, scratch)
+  end
+
+  defp emit_stage_kernel({:determinant, st}, _all_nodes, scratch, _cg_ctx) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_determinant(st, scratch)
+  end
+
+  defp emit_stage_kernel({:qr, st}, _all_nodes, scratch, _cg_ctx) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_qr(st, scratch)
   end
 
   defp emit_stage_kernel({:top_k, st}, _all_nodes, _scratch, _cg_ctx) do
@@ -9105,7 +9282,28 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end
 
     {SymDim.mul(num_batches, u_per), SymDim.mul(num_batches, v_per),
-     SymDim.mul(num_batches, s_per)}
+     SymDim.mul(num_batches, s_per), SymDim.mul(num_batches, SymDim.mul(m, n))}
+  end
+
+  defp gpu_det_small?(st) do
+    n = List.last(Tuple.to_list(st.input_shape))
+    is_integer(n) and n <= 3
+  end
+
+  defp gpu_qr_work_counts(st) do
+    dims = Tuple.to_list(st.input_shape)
+    rank = length(dims)
+    m = Enum.at(dims, rank - 2)
+    n = Enum.at(dims, rank - 1)
+    num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
+    q_cols = List.last(Tuple.to_list(st.q_shape))
+    k_min = if is_integer(m) and is_integer(n), do: min(m, n), else: SymDim.add(m, n)
+
+    {
+      SymDim.mul(num_batches, SymDim.mul(m, n)),
+      SymDim.mul(num_batches, SymDim.mul(m, q_cols)),
+      SymDim.mul(num_batches, k_min)
+    }
   end
 
   defp emit_gpu_eigh(st, scratch) do
@@ -9366,7 +9564,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp emit_gpu_svd(st, scratch) do
-    {u_off, v_off, s_off} = Map.fetch!(scratch.linalg_offsets, st.id)
+    {u_off, v_off, s_off, hw_off, ht_off} = Map.fetch!(scratch.linalg_offsets, st.id)
     kname = "_gpu_stage_#{st.id}"
     dims = Tuple.to_list(st.input_shape)
     rank = length(dims)
@@ -9394,7 +9592,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     fdt = Types.mojo_dtype(work_type)
     tol_lit = if work_type == {:f, 64}, do: "Float64(1.0e-14)", else: "Float32(1.0e-6)"
     zero_s_lit = if work_type == {:f, 64}, do: "Float64(1.0e-30)", else: "Float32(1.0e-12)"
-    huge_lit = if work_type == {:f, 64}, do: "Float64(1.0e300)", else: "Float32(1.0e38)"
+    htol_lit = if work_type == {:f, 64}, do: "Float64(1.0e-30)", else: "Float32(1.0e-14)"
 
     in_nt =
       Types.cast_expr("b_in[unsafe_offset=_a_base + _r * _n + _c]", st.input_type, work_type)
@@ -9427,13 +9625,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _uw_base = _b * _rows * _uc
           var _vw_base = _b * _cols * _cols
           var _sw_base = _b * _cols
+          var _hw_base = _b * _rows * _cols
+          var _ht_base = _b * _cols
           var _u_base = _b * _m * _u_out_cols
           var _s_base = _b * _cols
           var _vt_base = _b * _vt_out_rows * _n
           var _sa = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
           var _sb = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
           var _sg = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
-          var _si = stack_allocation[#{tpb}, Int64, address_space=AddressSpace.shared]()
           var _idx = _tid
           var _uw_total = _rows * _uc
           while _idx < _uw_total:
@@ -9572,82 +9771,100 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   if _tid == 0:
                       s_s[unsafe_offset=_sw_base + _c] = #{fsc}(0.0)
               barrier()
-          for _c in range(_r_rank, _uc):
-              var _lmin = #{huge_lit}
-              var _lidx = Int64(0)
-              var _bb = _tid
-              while _bb < _rows:
-                  var _rsq = #{fsc}(0.0)
-                  for _j in range(_c):
-                      var _ubj = s_u[unsafe_offset=_uw_base + _bb * _uc + _j]
-                      _rsq += _ubj * _ubj
-                  if _rsq < _lmin:
-                      _lmin = _rsq
-                      _lidx = Int64(_bb)
-                  _bb += #{tpb}
-              _sa[unsafe_offset=_tid] = _lmin
-              _si[unsafe_offset=_tid] = _lidx
-              barrier()
-              var _st = #{div(tpb, 2)}
-              while _st > 0:
-                  if _tid < _st:
-                      var _m1 = _sa[unsafe_offset=_tid]
-                      var _m2 = _sa[unsafe_offset=_tid + _st]
-                      if _m2 < _m1 or (_m2 == _m1 and _si[unsafe_offset=_tid + _st] < _si[unsafe_offset=_tid]):
-                          _sa[unsafe_offset=_tid] = _m2
-                          _si[unsafe_offset=_tid] = _si[unsafe_offset=_tid + _st]
+          if _r_rank < _uc:
+              if _r_rank == 0:
+                  _idx = _tid
+                  while _idx < _uw_total:
+                      var _r = _idx // _uc
+                      var _c = _idx % _uc
+                      s_u[unsafe_offset=_uw_base + _idx] = #{fsc}(1.0) if _r == _c else #{fsc}(0.0)
+                      _idx += #{tpb}
                   barrier()
-                  _st //= 2
-              var _best_b = Int(_si[unsafe_offset=0])
-              barrier()
-              var _r = _tid
-              while _r < _rows:
-                  s_u[unsafe_offset=_uw_base + _r * _uc + _c] = #{fsc}(1.0) if _r == _best_b else #{fsc}(0.0)
-                  _r += #{tpb}
-              barrier()
-              for _pass in range(2):
-                  for _j in range(_c):
-                      var _lp = #{fsc}(0.0)
-                      _r = _tid
+              else:
+                  var _hw_total = _rows * _r_rank
+                  _idx = _tid
+                  while _idx < _hw_total:
+                      var _r = _idx // _r_rank
+                      var _c = _idx % _r_rank
+                      s_hw[unsafe_offset=_hw_base + _idx] = s_u[unsafe_offset=_uw_base + _r * _uc + _c]
+                      _idx += #{tpb}
+                  barrier()
+                  for _k in range(_r_rank):
+                      var _lsig = #{fsc}(0.0)
+                      var _r = _k + 1 + _tid
                       while _r < _rows:
-                          _lp += s_u[unsafe_offset=_uw_base + _r * _uc + _j] * s_u[unsafe_offset=_uw_base + _r * _uc + _c]
+                          var _vr = s_hw[unsafe_offset=_hw_base + _r * _r_rank + _k]
+                          _lsig += _vr * _vr
                           _r += #{tpb}
-                      _sa[unsafe_offset=_tid] = _lp
+                      _sa[unsafe_offset=_tid] = _lsig
                       barrier()
-                      _st = #{div(tpb, 2)}
+                      var _st = #{div(tpb, 2)}
                       while _st > 0:
                           if _tid < _st:
                               _sa[unsafe_offset=_tid] = _sa[unsafe_offset=_tid] + _sa[unsafe_offset=_tid + _st]
                           barrier()
                           _st //= 2
-                      var _proj = _sa[unsafe_offset=0]
+                      if _tid == 0:
+                          var _sig = _sa[unsafe_offset=0]
+                          if _sig <= #{htol_lit}:
+                              _sb[unsafe_offset=0] = #{fsc}(0.0)
+                              _sg[unsafe_offset=0] = #{fsc}(0.0)
+                              s_htau[unsafe_offset=_ht_base + _k] = #{fsc}(0.0)
+                          else:
+                              var _x0 = s_hw[unsafe_offset=_hw_base + _k * _r_rank + _k]
+                              var _nx = sqrt(_x0 * _x0 + _sig)
+                              var _v0 = (_x0 - _nx) if _x0 <= #{fsc}(0.0) else (-_sig / (_x0 + _nx))
+                              var _v0sq = _v0 * _v0
+                              var _tau = #{fsc}(2.0) * _v0sq / (_v0sq + _sig)
+                              s_hw[unsafe_offset=_hw_base + _k * _r_rank + _k] = _nx
+                              _sb[unsafe_offset=0] = _tau
+                              _sg[unsafe_offset=0] = #{fsc}(1.0) / _v0
+                              s_htau[unsafe_offset=_ht_base + _k] = _tau
                       barrier()
-                      _r = _tid
-                      while _r < _rows:
-                          s_u[unsafe_offset=_uw_base + _r * _uc + _c] = s_u[unsafe_offset=_uw_base + _r * _uc + _c] - _proj * s_u[unsafe_offset=_uw_base + _r * _uc + _j]
-                          _r += #{tpb}
-                      barrier()
-              var _ln = #{fsc}(0.0)
-              _r = _tid
-              while _r < _rows:
-                  var _v = s_u[unsafe_offset=_uw_base + _r * _uc + _c]
-                  _ln += _v * _v
-                  _r += #{tpb}
-              _sa[unsafe_offset=_tid] = _ln
-              barrier()
-              _st = #{div(tpb, 2)}
-              while _st > 0:
-                  if _tid < _st:
-                      _sa[unsafe_offset=_tid] = _sa[unsafe_offset=_tid] + _sa[unsafe_offset=_tid + _st]
+                      var _tau = _sb[unsafe_offset=0]
+                      var _inv_v0 = _sg[unsafe_offset=0]
+                      if _tau != #{fsc}(0.0):
+                          _r = _k + 1 + _tid
+                          while _r < _rows:
+                              s_hw[unsafe_offset=_hw_base + _r * _r_rank + _k] = s_hw[unsafe_offset=_hw_base + _r * _r_rank + _k] * _inv_v0
+                              _r += #{tpb}
+                          barrier()
+                          var _c = _k + 1 + _tid
+                          while _c < _r_rank:
+                              var _dot = s_hw[unsafe_offset=_hw_base + _k * _r_rank + _c]
+                              for _rr in range(_k + 1, _rows):
+                                  _dot += s_hw[unsafe_offset=_hw_base + _rr * _r_rank + _k] * s_hw[unsafe_offset=_hw_base + _rr * _r_rank + _c]
+                              var _sc = _tau * _dot
+                              s_hw[unsafe_offset=_hw_base + _k * _r_rank + _c] = s_hw[unsafe_offset=_hw_base + _k * _r_rank + _c] - _sc
+                              for _rr in range(_k + 1, _rows):
+                                  s_hw[unsafe_offset=_hw_base + _rr * _r_rank + _c] = s_hw[unsafe_offset=_hw_base + _rr * _r_rank + _c] - _sc * s_hw[unsafe_offset=_hw_base + _rr * _r_rank + _k]
+                              _c += #{tpb}
+                          barrier()
+                  var _rem_cols = _uc - _r_rank
+                  var _rem_total = _rows * _rem_cols
+                  _idx = _tid
+                  while _idx < _rem_total:
+                      var _r = _idx // _rem_cols
+                      var _c = _r_rank + (_idx % _rem_cols)
+                      s_u[unsafe_offset=_uw_base + _r * _uc + _c] = #{fsc}(1.0) if _r == _c else #{fsc}(0.0)
+                      _idx += #{tpb}
                   barrier()
-                  _st //= 2
-              var _inv_n = #{fsc}(1.0) / sqrt(_sa[unsafe_offset=0])
-              barrier()
-              _r = _tid
-              while _r < _rows:
-                  s_u[unsafe_offset=_uw_base + _r * _uc + _c] = s_u[unsafe_offset=_uw_base + _r * _uc + _c] * _inv_n
-                  _r += #{tpb}
-              barrier()
+                  var _k = _r_rank - 1
+                  while _k >= 0:
+                      var _tau = s_htau[unsafe_offset=_ht_base + _k]
+                      if _tau != #{fsc}(0.0):
+                          var _c = _r_rank + _tid
+                          while _c < _uc:
+                              var _dot = s_u[unsafe_offset=_uw_base + _k * _uc + _c]
+                              for _rr in range(_k + 1, _rows):
+                                  _dot += s_hw[unsafe_offset=_hw_base + _rr * _r_rank + _k] * s_u[unsafe_offset=_uw_base + _rr * _uc + _c]
+                              var _sc = _tau * _dot
+                              s_u[unsafe_offset=_uw_base + _k * _uc + _c] = s_u[unsafe_offset=_uw_base + _k * _uc + _c] - _sc
+                              for _rr in range(_k + 1, _rows):
+                                  s_u[unsafe_offset=_uw_base + _rr * _uc + _c] = s_u[unsafe_offset=_uw_base + _rr * _uc + _c] - _sc * s_hw[unsafe_offset=_hw_base + _rr * _r_rank + _k]
+                              _c += #{tpb}
+                          barrier()
+                      _k -= 1
           var _i = _tid
           while _i < _cols:
               b_s[unsafe_offset=_s_base + _i] = #{s_cast}
@@ -9678,7 +9895,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "    b_vt: Pointer[#{out_sc}, MutAnyOrigin],",
           "    s_u: Pointer[#{fsc}, MutAnyOrigin],",
           "    s_v: Pointer[#{fsc}, MutAnyOrigin],",
-          "    s_s: Pointer[#{fsc}, MutAnyOrigin],"
+          "    s_s: Pointer[#{fsc}, MutAnyOrigin],",
+          "    s_hw: Pointer[#{fsc}, MutAnyOrigin],",
+          "    s_htau: Pointer[#{fsc}, MutAnyOrigin],"
         ],
         [
           "d_#{st.input}",
@@ -9687,7 +9906,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "d_#{st.vt_node}",
           "_du_#{st.id}",
           "_dv_#{st.id}",
-          "_ds_#{st.id}"
+          "_ds_#{st.id}",
+          "_dhw_#{st.id}",
+          "_dht_#{st.id}"
         ],
         body
       )
@@ -9701,20 +9922,940 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    {u_elems, v_elems, s_elems} = gpu_svd_work_counts(st)
+    {u_elems, v_elems, s_elems, hw_elems} = gpu_svd_work_counts(st)
     u_cnt = SymDim.to_mojo_int(SymDim.max_one(u_elems))
     v_cnt = SymDim.to_mojo_int(SymDim.max_one(v_elems))
     s_cnt = SymDim.to_mojo_int(SymDim.max_one(s_elems))
+    hw_cnt = SymDim.to_mojo_int(SymDim.max_one(hw_elems))
 
     launch =
       """
               var _du_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(u_off)}).unsafe_bitcast[#{fsc}](), #{u_cnt}, owning=False)
               var _dv_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(v_off)}).unsafe_bitcast[#{fsc}](), #{v_cnt}, owning=False)
               var _ds_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(s_off)}).unsafe_bitcast[#{fsc}](), #{s_cnt}, owning=False)
+              var _dhw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(hw_off)}).unsafe_bitcast[#{fsc}](), #{hw_cnt}, owning=False)
+              var _dht_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(ht_off)}).unsafe_bitcast[#{fsc}](), #{s_cnt}, owning=False)
               ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
       """
       |> String.trim_trailing()
       |> guard_launch([num_batches, m, n])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_cholesky(st, scratch) do
+    a_off = Map.fetch!(scratch.linalg_offsets, st.id)
+    kname = "_gpu_stage_#{st.id}"
+    dims = Tuple.to_list(st.input_shape)
+    rank = length(dims)
+    n = List.last(dims)
+    num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
+
+    n_e = SymDim.to_mojo_int(n)
+    batches_e = SymDim.to_mojo_int(num_batches)
+    tpb = if is_integer(n), do: max(32, min(256, next_pow2(n))), else: 128
+
+    work_type = gpu_linalg_compute_type(st.type)
+    in_sc = Types.mojo_scalar(st.input_type)
+    out_sc = Types.mojo_scalar(st.type)
+    fsc = Types.mojo_scalar(work_type)
+    fdt = Types.mojo_dtype(work_type)
+
+    in_cast = Types.cast_expr("b_in[unsafe_offset=_m_base + _idx]", st.input_type, work_type)
+    out_cast = Types.cast_expr("s_l[unsafe_offset=_m_base + _idx]", work_type, st.type)
+
+    body =
+      """
+          var _b = Int(block_idx.x)
+          var _tid = Int(thread_idx.x)
+          var _n = #{n_e}
+          var _nn = _n * _n
+          var _m_base = _b * _nn
+          var _sd = stack_allocation[1, #{fsc}, address_space=AddressSpace.shared]()
+          var _idx = _tid
+          while _idx < _nn:
+              var _r = _idx // _n
+              var _c = _idx % _n
+              s_l[unsafe_offset=_m_base + _idx] = #{in_cast} if _r >= _c else #{fsc}(0.0)
+              _idx += #{tpb}
+          barrier()
+          for _j in range(_n):
+              if _tid == 0:
+                  var _ljj = sqrt(s_l[unsafe_offset=_m_base + _j * _n + _j])
+                  s_l[unsafe_offset=_m_base + _j * _n + _j] = _ljj
+                  _sd[unsafe_offset=0] = _ljj
+              barrier()
+              var _ljj = _sd[unsafe_offset=0]
+              var _i = _j + 1 + _tid
+              while _i < _n:
+                  var _val = s_l[unsafe_offset=_m_base + _i * _n + _j]
+                  if _ljj == #{fsc}(0.0) and _val == #{fsc}(0.0):
+                      s_l[unsafe_offset=_m_base + _i * _n + _j] = #{fsc}(0.0)
+                  else:
+                      s_l[unsafe_offset=_m_base + _i * _n + _j] = _val / _ljj
+                  _i += #{tpb}
+              barrier()
+              var _rem = _n - 1 - _j
+              if _rem > 0:
+                  var _rem_sq = _rem * _rem
+                  var _k = _tid
+                  while _k < _rem_sq:
+                      var _dr = _k // _rem
+                      var _dc = _k % _rem
+                      if _dc <= _dr:
+                          var _r = _j + 1 + _dr
+                          var _c = _j + 1 + _dc
+                          s_l[unsafe_offset=_m_base + _r * _n + _c] = s_l[unsafe_offset=_m_base + _r * _n + _c] - s_l[unsafe_offset=_m_base + _r * _n + _j] * s_l[unsafe_offset=_m_base + _c * _n + _j]
+                      _k += #{tpb}
+                  barrier()
+          _idx = _tid
+          while _idx < _nn:
+              b_out[unsafe_offset=_m_base + _idx] = #{out_cast}
+              _idx += #{tpb}
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{out_sc}, MutAnyOrigin],",
+          "    s_l: Pointer[#{fsc}, MutAnyOrigin],"
+        ],
+        [dev_arg(st.input, st.input_type), dev_arg(st.out_node, st.type), "_dl_#{st.id}"],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    a_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+
+    launch =
+      """
+              var _dl_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(a_off)}).unsafe_bitcast[#{fsc}](), #{a_cnt}, owning=False)
+              ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
+      """
+      |> String.trim_trailing()
+      |> guard_launch([num_batches, n])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_lu(st, scratch) do
+    {w_off, p_off} = Map.fetch!(scratch.linalg_offsets, st.id)
+    kname = "_gpu_stage_#{st.id}"
+    dims = Tuple.to_list(st.input_shape)
+    rank = length(dims)
+    n = List.last(dims)
+    num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
+
+    n_e = SymDim.to_mojo_int(n)
+    batches_e = SymDim.to_mojo_int(num_batches)
+    tpb = if is_integer(n), do: max(32, min(256, next_pow2(n))), else: 128
+
+    work_type = gpu_linalg_compute_type(st.type)
+    in_sc = Types.mojo_scalar(st.input_type)
+    p_sc = Types.mojo_scalar(st.p_type)
+    out_sc = Types.mojo_scalar(st.type)
+    fsc = Types.mojo_scalar(work_type)
+    fdt = Types.mojo_dtype(work_type)
+
+    in_cast = Types.cast_expr("b_in[unsafe_offset=_w_base + _idx]", st.input_type, work_type)
+    w_cast = Types.cast_expr("s_w[unsafe_offset=_w_base + _idx]", work_type, st.type)
+    p_one = Types.format_literal(1, st.p_type)
+    p_zero = Types.format_literal(0, st.p_type)
+    lu_one = Types.format_literal(1.0, st.type)
+    lu_zero = Types.format_literal(0.0, st.type)
+
+    body =
+      """
+          var _b = Int(block_idx.x)
+          var _tid = Int(thread_idx.x)
+          var _n = #{n_e}
+          var _nn = _n * _n
+          var _w_base = _b * _nn
+          var _p_base = _b * _n
+          var _sa = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
+          var _si = stack_allocation[#{tpb}, Int64, address_space=AddressSpace.shared]()
+          var _idx = _tid
+          while _idx < _nn:
+              s_w[unsafe_offset=_w_base + _idx] = #{in_cast}
+              _idx += #{tpb}
+          var _i = _tid
+          while _i < _n:
+              s_perm[unsafe_offset=_p_base + _i] = Int32(_i)
+              _i += #{tpb}
+          barrier()
+          for _k in range(_n):
+              var _lmax = #{fsc}(-1.0)
+              var _lidx = Int64(_n)
+              var _r = _k + _tid
+              while _r < _n:
+                  var _av = abs(s_w[unsafe_offset=_w_base + _r * _n + _k])
+                  if _av > _lmax:
+                      _lmax = _av
+                      _lidx = Int64(_r)
+                  _r += #{tpb}
+              _sa[unsafe_offset=_tid] = _lmax
+              _si[unsafe_offset=_tid] = _lidx
+              barrier()
+              var _st = #{div(tpb, 2)}
+              while _st > 0:
+                  if _tid < _st:
+                      var _v1 = _sa[unsafe_offset=_tid]
+                      var _v2 = _sa[unsafe_offset=_tid + _st]
+                      var _i1 = _si[unsafe_offset=_tid]
+                      var _i2 = _si[unsafe_offset=_tid + _st]
+                      if _v2 > _v1 or (_v2 == _v1 and _i2 < _i1):
+                          _sa[unsafe_offset=_tid] = _v2
+                          _si[unsafe_offset=_tid] = _i2
+                  barrier()
+                  _st //= 2
+              var _piv = Int(_si[unsafe_offset=0])
+              if _piv >= _n:
+                  _piv = _k
+              barrier()
+              if _piv != _k:
+                  var _c = _tid
+                  while _c < _n:
+                      var _tv = s_w[unsafe_offset=_w_base + _k * _n + _c]
+                      s_w[unsafe_offset=_w_base + _k * _n + _c] = s_w[unsafe_offset=_w_base + _piv * _n + _c]
+                      s_w[unsafe_offset=_w_base + _piv * _n + _c] = _tv
+                      _c += #{tpb}
+                  if _tid == 0:
+                      var _tp = s_perm[unsafe_offset=_p_base + _k]
+                      s_perm[unsafe_offset=_p_base + _k] = s_perm[unsafe_offset=_p_base + _piv]
+                      s_perm[unsafe_offset=_p_base + _piv] = _tp
+                  barrier()
+              var _diag = s_w[unsafe_offset=_w_base + _k * _n + _k]
+              if _diag != #{fsc}(0.0):
+                  _r = _k + 1 + _tid
+                  while _r < _n:
+                      s_w[unsafe_offset=_w_base + _r * _n + _k] = s_w[unsafe_offset=_w_base + _r * _n + _k] / _diag
+                      _r += #{tpb}
+                  barrier()
+                  var _rem = _n - 1 - _k
+                  if _rem > 0:
+                      var _rem_sq = _rem * _rem
+                      var _m = _tid
+                      while _m < _rem_sq:
+                          var _rr = _k + 1 + (_m // _rem)
+                          var _cc = _k + 1 + (_m % _rem)
+                          s_w[unsafe_offset=_w_base + _rr * _n + _cc] = s_w[unsafe_offset=_w_base + _rr * _n + _cc] - s_w[unsafe_offset=_w_base + _rr * _n + _k] * s_w[unsafe_offset=_w_base + _k * _n + _cc]
+                          _m += #{tpb}
+                      barrier()
+          _idx = _tid
+          while _idx < _nn:
+              var _r = _idx // _n
+              var _c = _idx % _n
+              b_p[unsafe_offset=_w_base + _idx] = #{p_one} if _r == Int(s_perm[unsafe_offset=_p_base + _c]) else #{p_zero}
+              if _r == _c:
+                  b_l[unsafe_offset=_w_base + _idx] = #{lu_one}
+                  b_u[unsafe_offset=_w_base + _idx] = #{w_cast}
+              elif _r > _c:
+                  b_l[unsafe_offset=_w_base + _idx] = #{w_cast}
+                  b_u[unsafe_offset=_w_base + _idx] = #{lu_zero}
+              else:
+                  b_l[unsafe_offset=_w_base + _idx] = #{lu_zero}
+                  b_u[unsafe_offset=_w_base + _idx] = #{w_cast}
+              _idx += #{tpb}
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+          "    b_p: Pointer[#{p_sc}, MutAnyOrigin],",
+          "    b_l: Pointer[#{out_sc}, MutAnyOrigin],",
+          "    b_u: Pointer[#{out_sc}, MutAnyOrigin],",
+          "    s_w: Pointer[#{fsc}, MutAnyOrigin],",
+          "    s_perm: Pointer[Int32, MutAnyOrigin],"
+        ],
+        [
+          dev_arg(st.input, st.input_type),
+          dev_arg(st.p_node, st.p_type),
+          dev_arg(st.l_node, st.type),
+          dev_arg(st.u_node, st.type),
+          "_dw_#{st.id}",
+          "_dp_#{st.id}"
+        ],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    w_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+    p_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(num_batches, n)))
+
+    launch =
+      """
+              var _dw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{w_cnt}, owning=False)
+              var _dp_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(p_off)}).unsafe_bitcast[Int32](), #{p_cnt}, owning=False)
+              ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
+      """
+      |> String.trim_trailing()
+      |> guard_launch([num_batches, n])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_solve(st, scratch) do
+    {w_off, p_off, x_off} = Map.fetch!(scratch.linalg_offsets, st.id)
+    kname = "_gpu_stage_#{st.id}"
+    a_dims = Tuple.to_list(st.a_shape)
+    b_dims = Tuple.to_list(st.b_shape)
+    a_rank = length(a_dims)
+    b_rank = length(b_dims)
+    n = List.last(a_dims)
+    num_batches = Types.shape_size(List.to_tuple(Enum.take(a_dims, a_rank - 2)))
+    k_cols = if b_rank == a_rank, do: List.last(b_dims), else: 1
+
+    n_e = SymDim.to_mojo_int(n)
+    k_e = SymDim.to_mojo_int(k_cols)
+    batches_e = SymDim.to_mojo_int(num_batches)
+
+    tpb =
+      if is_integer(n) and is_integer(k_cols) do
+        max(32, min(256, next_pow2(max(n, k_cols))))
+      else
+        128
+      end
+
+    work_type = gpu_linalg_compute_type(st.type)
+    a_sc = Types.mojo_scalar(st.a_type)
+    b_sc = Types.mojo_scalar(st.b_type)
+    out_sc = Types.mojo_scalar(st.type)
+    fsc = Types.mojo_scalar(work_type)
+    fdt = Types.mojo_dtype(work_type)
+
+    a_cast = Types.cast_expr("b_a[unsafe_offset=_w_base + _idx]", st.a_type, work_type)
+
+    b_cast =
+      Types.cast_expr("b_b[unsafe_offset=_x_base + _pr * _k_cols + _col]", st.b_type, work_type)
+
+    x_cast = Types.cast_expr("s_x[unsafe_offset=_x_base + _idx]", work_type, st.type)
+
+    body =
+      """
+          var _b = Int(block_idx.x)
+          var _tid = Int(thread_idx.x)
+          var _n = #{n_e}
+          var _k_cols = #{k_e}
+          var _nn = _n * _n
+          var _nk = _n * _k_cols
+          var _w_base = _b * _nn
+          var _p_base = _b * _n
+          var _x_base = _b * _nk
+          var _sa = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
+          var _si = stack_allocation[#{tpb}, Int64, address_space=AddressSpace.shared]()
+          var _idx = _tid
+          while _idx < _nn:
+              s_w[unsafe_offset=_w_base + _idx] = #{a_cast}
+              _idx += #{tpb}
+          var _i = _tid
+          while _i < _n:
+              s_perm[unsafe_offset=_p_base + _i] = Int32(_i)
+              _i += #{tpb}
+          barrier()
+          for _k in range(_n):
+              var _lmax = #{fsc}(-1.0)
+              var _lidx = Int64(_n)
+              var _r = _k + _tid
+              while _r < _n:
+                  var _av = abs(s_w[unsafe_offset=_w_base + _r * _n + _k])
+                  if _av > _lmax:
+                      _lmax = _av
+                      _lidx = Int64(_r)
+                  _r += #{tpb}
+              _sa[unsafe_offset=_tid] = _lmax
+              _si[unsafe_offset=_tid] = _lidx
+              barrier()
+              var _st = #{div(tpb, 2)}
+              while _st > 0:
+                  if _tid < _st:
+                      var _v1 = _sa[unsafe_offset=_tid]
+                      var _v2 = _sa[unsafe_offset=_tid + _st]
+                      var _i1 = _si[unsafe_offset=_tid]
+                      var _i2 = _si[unsafe_offset=_tid + _st]
+                      if _v2 > _v1 or (_v2 == _v1 and _i2 < _i1):
+                          _sa[unsafe_offset=_tid] = _v2
+                          _si[unsafe_offset=_tid] = _i2
+                  barrier()
+                  _st //= 2
+              var _piv = Int(_si[unsafe_offset=0])
+              if _piv >= _n:
+                  _piv = _k
+              barrier()
+              if _piv != _k:
+                  var _c = _tid
+                  while _c < _n:
+                      var _tv = s_w[unsafe_offset=_w_base + _k * _n + _c]
+                      s_w[unsafe_offset=_w_base + _k * _n + _c] = s_w[unsafe_offset=_w_base + _piv * _n + _c]
+                      s_w[unsafe_offset=_w_base + _piv * _n + _c] = _tv
+                      _c += #{tpb}
+                  if _tid == 0:
+                      var _tp = s_perm[unsafe_offset=_p_base + _k]
+                      s_perm[unsafe_offset=_p_base + _k] = s_perm[unsafe_offset=_p_base + _piv]
+                      s_perm[unsafe_offset=_p_base + _piv] = _tp
+                  barrier()
+              var _diag = s_w[unsafe_offset=_w_base + _k * _n + _k]
+              if _diag != #{fsc}(0.0):
+                  _r = _k + 1 + _tid
+                  while _r < _n:
+                      s_w[unsafe_offset=_w_base + _r * _n + _k] = s_w[unsafe_offset=_w_base + _r * _n + _k] / _diag
+                      _r += #{tpb}
+                  barrier()
+                  var _rem = _n - 1 - _k
+                  if _rem > 0:
+                      var _rem_sq = _rem * _rem
+                      var _m = _tid
+                      while _m < _rem_sq:
+                          var _rr = _k + 1 + (_m // _rem)
+                          var _cc = _k + 1 + (_m % _rem)
+                          s_w[unsafe_offset=_w_base + _rr * _n + _cc] = s_w[unsafe_offset=_w_base + _rr * _n + _cc] - s_w[unsafe_offset=_w_base + _rr * _n + _k] * s_w[unsafe_offset=_w_base + _k * _n + _cc]
+                          _m += #{tpb}
+                      barrier()
+          _idx = _tid
+          while _idx < _nk:
+              var _r = _idx // _k_cols
+              var _col = _idx % _k_cols
+              var _pr = Int(s_perm[unsafe_offset=_p_base + _r])
+              s_x[unsafe_offset=_x_base + _idx] = #{b_cast}
+              _idx += #{tpb}
+          barrier()
+          for _j in range(_n):
+              var _rem = _n - 1 - _j
+              if _rem > 0:
+                  var _rem_k = _rem * _k_cols
+                  var _m = _tid
+                  while _m < _rem_k:
+                      var _rr = _j + 1 + (_m // _k_cols)
+                      var _col = _m % _k_cols
+                      s_x[unsafe_offset=_x_base + _rr * _k_cols + _col] = s_x[unsafe_offset=_x_base + _rr * _k_cols + _col] - s_w[unsafe_offset=_w_base + _rr * _n + _j] * s_x[unsafe_offset=_x_base + _j * _k_cols + _col]
+                      _m += #{tpb}
+                  barrier()
+          var _j = _n - 1
+          while _j >= 0:
+              var _ujj = s_w[unsafe_offset=_w_base + _j * _n + _j]
+              var _col = _tid
+              while _col < _k_cols:
+                  s_x[unsafe_offset=_x_base + _j * _k_cols + _col] = s_x[unsafe_offset=_x_base + _j * _k_cols + _col] / _ujj
+                  _col += #{tpb}
+              barrier()
+              if _j > 0:
+                  var _jk = _j * _k_cols
+                  var _m = _tid
+                  while _m < _jk:
+                      var _rr = _m // _k_cols
+                      var _c = _m % _k_cols
+                      s_x[unsafe_offset=_x_base + _rr * _k_cols + _c] = s_x[unsafe_offset=_x_base + _rr * _k_cols + _c] - s_w[unsafe_offset=_w_base + _rr * _n + _j] * s_x[unsafe_offset=_x_base + _j * _k_cols + _c]
+                      _m += #{tpb}
+                  barrier()
+              _j -= 1
+          _idx = _tid
+          while _idx < _nk:
+              b_out[unsafe_offset=_x_base + _idx] = #{x_cast}
+              _idx += #{tpb}
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_a: Pointer[#{a_sc}, MutAnyOrigin],",
+          "    b_b: Pointer[#{b_sc}, MutAnyOrigin],",
+          "    b_out: Pointer[#{out_sc}, MutAnyOrigin],",
+          "    s_w: Pointer[#{fsc}, MutAnyOrigin],",
+          "    s_perm: Pointer[Int32, MutAnyOrigin],",
+          "    s_x: Pointer[#{fsc}, MutAnyOrigin],"
+        ],
+        [
+          dev_arg(st.a, st.a_type),
+          dev_arg(st.b, st.b_type),
+          dev_arg(st.out_node, st.type),
+          "_dw_#{st.id}",
+          "_dp_#{st.id}",
+          "_dx_#{st.id}"
+        ],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    a_cnt = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.a_shape)))
+    p_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(num_batches, n)))
+    x_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+
+    launch =
+      """
+              var _dw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{a_cnt}, owning=False)
+              var _dp_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(p_off)}).unsafe_bitcast[Int32](), #{p_cnt}, owning=False)
+              var _dx_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(x_off)}).unsafe_bitcast[#{fsc}](), #{x_cnt}, owning=False)
+              ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
+      """
+      |> String.trim_trailing()
+      |> guard_launch([num_batches, n, k_cols])
+
+    {kernel, launch}
+  end
+
+  defp emit_gpu_determinant(st, scratch) do
+    kname = "_gpu_stage_#{st.id}"
+    dims = Tuple.to_list(st.input_shape)
+    rank = length(dims)
+    n = List.last(dims)
+    num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
+    batches_e = SymDim.to_mojo_int(num_batches)
+
+    work_type = gpu_linalg_compute_type(st.type)
+    in_sc = Types.mojo_scalar(st.input_type)
+    out_sc = Types.mojo_scalar(st.type)
+    fsc = Types.mojo_scalar(work_type)
+    fdt = Types.mojo_dtype(work_type)
+
+    if gpu_det_small?(st) do
+      in_at = fn off ->
+        Types.cast_expr("b_in[unsafe_offset=_m_base + #{off}]", st.input_type, work_type)
+      end
+
+      det_cast = Types.cast_expr("_dv", work_type, st.type)
+
+      formula =
+        case n do
+          0 ->
+            "        var _dv = #{fsc}(1.0)"
+
+          1 ->
+            "        var _dv = #{in_at.(0)}"
+
+          2 ->
+            "        var _dv = #{in_at.(0)} * #{in_at.(3)} - #{in_at.(1)} * #{in_at.(2)}"
+
+          3 ->
+            """
+                    var _a00 = #{in_at.(0)}
+                    var _a01 = #{in_at.(1)}
+                    var _a02 = #{in_at.(2)}
+                    var _a10 = #{in_at.(3)}
+                    var _a11 = #{in_at.(4)}
+                    var _a12 = #{in_at.(5)}
+                    var _a20 = #{in_at.(6)}
+                    var _a21 = #{in_at.(7)}
+                    var _a22 = #{in_at.(8)}
+                    var _dv = _a00 * (_a11 * _a22 - _a12 * _a21) - _a01 * (_a10 * _a22 - _a12 * _a20) + _a02 * (_a10 * _a21 - _a11 * _a20)
+            """
+            |> String.trim_trailing()
+        end
+
+      body =
+        """
+            var _b = Int(block_idx.x * block_dim.x + thread_idx.x)
+            if _b < #{batches_e}:
+                var _m_base = _b * #{n * n}
+        #{formula}
+                b_out[unsafe_offset=_b] = #{det_cast}
+        """
+        |> String.trim_trailing()
+
+      {params, call_args} =
+        with_dim_params(
+          [
+            "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+            "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
+          ],
+          [dev_arg(st.input, st.input_type), dev_arg(st.out_node, st.type)],
+          body
+        )
+
+      kernel =
+        """
+        def #{kname}(
+        #{Enum.join(params, "\n")}
+        ):
+        #{body}
+        """
+        |> String.trim_trailing()
+
+      grid = SymDim.to_mojo_int(SymDim.ceil_div(num_batches, @block_1d))
+
+      launch =
+        "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
+        |> guard_launch([num_batches])
+
+      {kernel, launch}
+    else
+      w_off = Map.fetch!(scratch.linalg_offsets, st.id)
+      n_e = SymDim.to_mojo_int(n)
+      tpb = if is_integer(n), do: max(32, min(256, next_pow2(n))), else: 128
+
+      in_cast = Types.cast_expr("b_in[unsafe_offset=_w_base + _idx]", st.input_type, work_type)
+      det_cast = Types.cast_expr("_prod", work_type, st.type)
+      one_cast = Types.format_literal(1.0, st.type)
+      zero_cast = Types.format_literal(0.0, st.type)
+
+      body =
+        """
+            var _b = Int(block_idx.x)
+            var _tid = Int(thread_idx.x)
+            var _n = #{n_e}
+            if _n == 0:
+                if _tid == 0:
+                    b_out[unsafe_offset=_b] = #{one_cast}
+                return
+            var _nn = _n * _n
+            var _w_base = _b * _nn
+            var _sa = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
+            var _si = stack_allocation[#{tpb}, Int64, address_space=AddressSpace.shared]()
+            var _idx = _tid
+            while _idx < _nn:
+                s_w[unsafe_offset=_w_base + _idx] = #{in_cast}
+                _idx += #{tpb}
+            barrier()
+            var _sign = #{fsc}(1.0)
+            for _k in range(_n):
+                var _lmax = #{fsc}(-1.0)
+                var _lidx = Int64(_n)
+                var _r = _k + _tid
+                while _r < _n:
+                    var _av = abs(s_w[unsafe_offset=_w_base + _r * _n + _k])
+                    if _av > _lmax:
+                        _lmax = _av
+                        _lidx = Int64(_r)
+                    _r += #{tpb}
+                _sa[unsafe_offset=_tid] = _lmax
+                _si[unsafe_offset=_tid] = _lidx
+                barrier()
+                var _st = #{div(tpb, 2)}
+                while _st > 0:
+                    if _tid < _st:
+                        var _v1 = _sa[unsafe_offset=_tid]
+                        var _v2 = _sa[unsafe_offset=_tid + _st]
+                        var _i1 = _si[unsafe_offset=_tid]
+                        var _i2 = _si[unsafe_offset=_tid + _st]
+                        if _v2 > _v1 or (_v2 == _v1 and _i2 < _i1):
+                            _sa[unsafe_offset=_tid] = _v2
+                            _si[unsafe_offset=_tid] = _i2
+                    barrier()
+                    _st //= 2
+                var _piv = Int(_si[unsafe_offset=0])
+                if _piv >= _n:
+                    _piv = _k
+                barrier()
+                if _piv != _k:
+                    _sign = -_sign
+                    var _c = _tid
+                    while _c < _n:
+                        var _tv = s_w[unsafe_offset=_w_base + _k * _n + _c]
+                        s_w[unsafe_offset=_w_base + _k * _n + _c] = s_w[unsafe_offset=_w_base + _piv * _n + _c]
+                        s_w[unsafe_offset=_w_base + _piv * _n + _c] = _tv
+                        _c += #{tpb}
+                    barrier()
+                var _diag = s_w[unsafe_offset=_w_base + _k * _n + _k]
+                if _diag != #{fsc}(0.0):
+                    _r = _k + 1 + _tid
+                    while _r < _n:
+                        s_w[unsafe_offset=_w_base + _r * _n + _k] = s_w[unsafe_offset=_w_base + _r * _n + _k] / _diag
+                        _r += #{tpb}
+                    barrier()
+                    var _rem = _n - 1 - _k
+                    if _rem > 0:
+                        var _rem_sq = _rem * _rem
+                        var _m = _tid
+                        while _m < _rem_sq:
+                            var _rr = _k + 1 + (_m // _rem)
+                            var _cc = _k + 1 + (_m % _rem)
+                            s_w[unsafe_offset=_w_base + _rr * _n + _cc] = s_w[unsafe_offset=_w_base + _rr * _n + _cc] - s_w[unsafe_offset=_w_base + _rr * _n + _k] * s_w[unsafe_offset=_w_base + _k * _n + _cc]
+                            _m += #{tpb}
+                        barrier()
+            if _tid == 0:
+                var _prod = _sign
+                var _has_zero = False
+                var _has_nan = False
+                for _i in range(_n):
+                    var _d = s_w[unsafe_offset=_w_base + _i * _n + _i]
+                    if isnan(_d):
+                        _has_nan = True
+                    if _d == #{fsc}(0.0):
+                        _has_zero = True
+                    _prod = _prod * _d
+                if not _has_nan and _has_zero:
+                    b_out[unsafe_offset=_b] = #{zero_cast}
+                else:
+                    b_out[unsafe_offset=_b] = #{det_cast}
+        """
+        |> String.trim_trailing()
+
+      {params, call_args} =
+        with_dim_params(
+          [
+            "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+            "    b_out: Pointer[#{out_sc}, MutAnyOrigin],",
+            "    s_w: Pointer[#{fsc}, MutAnyOrigin],"
+          ],
+          [dev_arg(st.input, st.input_type), dev_arg(st.out_node, st.type), "_dw_#{st.id}"],
+          body
+        )
+
+      kernel =
+        """
+        def #{kname}(
+        #{Enum.join(params, "\n")}
+        ):
+        #{body}
+        """
+        |> String.trim_trailing()
+
+      w_cnt = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+
+      launch =
+        """
+                var _dw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{w_cnt}, owning=False)
+                ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
+        """
+        |> String.trim_trailing()
+        |> guard_launch([num_batches])
+
+      {kernel, launch}
+    end
+  end
+
+  defp emit_gpu_qr(st, scratch) do
+    {r_off, q_off, t_off} = Map.fetch!(scratch.linalg_offsets, st.id)
+    kname = "_gpu_stage_#{st.id}"
+    dims = Tuple.to_list(st.input_shape)
+    rank = length(dims)
+    m = Enum.at(dims, rank - 2)
+    n = Enum.at(dims, rank - 1)
+    num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
+    q_cols = List.last(Tuple.to_list(st.q_shape))
+    r_rows = Enum.at(Tuple.to_list(st.r_shape), rank - 2)
+
+    m_e = SymDim.to_mojo_int(m)
+    n_e = SymDim.to_mojo_int(n)
+    q_cols_e = SymDim.to_mojo_int(q_cols)
+    r_rows_e = SymDim.to_mojo_int(r_rows)
+    batches_e = SymDim.to_mojo_int(num_batches)
+
+    tpb =
+      if is_integer(m) and is_integer(n) do
+        max(32, min(256, next_pow2(max(m, n))))
+      else
+        128
+      end
+
+    work_type = gpu_linalg_compute_type(st.type)
+    in_sc = Types.mojo_scalar(st.input_type)
+    out_sc = Types.mojo_scalar(st.type)
+    fsc = Types.mojo_scalar(work_type)
+    fdt = Types.mojo_dtype(work_type)
+
+    in_cast = Types.cast_expr("b_in[unsafe_offset=_a_base + _idx]", st.input_type, work_type)
+    q_cast = Types.cast_expr("s_q[unsafe_offset=_q_base + _idx]", work_type, st.type)
+    r_cast = Types.cast_expr("s_r[unsafe_offset=_a_base + _r * _n + _c]", work_type, st.type)
+    r_zero = Types.format_literal(0.0, st.type)
+
+    body =
+      """
+          var _b = Int(block_idx.x)
+          var _tid = Int(thread_idx.x)
+          var _m = #{m_e}
+          var _n = #{n_e}
+          var _q_cols = #{q_cols_e}
+          var _r_rows = #{r_rows_e}
+          var _k_min = _m if _m < _n else _n
+          var _steps = _n if _m > _n else (_m - 1 if _m > 1 else 0)
+          var _mn = _m * _n
+          var _mq = _m * _q_cols
+          var _rn = _r_rows * _n
+          var _a_base = _b * _mn
+          var _q_base = _b * _mq
+          var _r_out_base = _b * _rn
+          var _t_base = _b * _k_min
+          var _sa = stack_allocation[#{tpb}, #{fsc}, address_space=AddressSpace.shared]()
+          var _sb = stack_allocation[4, #{fsc}, address_space=AddressSpace.shared]()
+          var _idx = _tid
+          while _idx < _mn:
+              s_r[unsafe_offset=_a_base + _idx] = #{in_cast}
+              _idx += #{tpb}
+          barrier()
+          for _k in range(_steps):
+              var _lmax = #{fsc}(0.0)
+              var _r = _k + _tid
+              while _r < _m:
+                  var _av = abs(s_r[unsafe_offset=_a_base + _r * _n + _k])
+                  if _av > _lmax:
+                      _lmax = _av
+                  _r += #{tpb}
+              _sa[unsafe_offset=_tid] = _lmax
+              barrier()
+              var _st = #{div(tpb, 2)}
+              while _st > 0:
+                  if _tid < _st:
+                      var _v2 = _sa[unsafe_offset=_tid + _st]
+                      if _v2 > _sa[unsafe_offset=_tid]:
+                          _sa[unsafe_offset=_tid] = _v2
+                  barrier()
+                  _st //= 2
+              var _smax = _sa[unsafe_offset=0]
+              barrier()
+              if _smax == #{fsc}(0.0):
+                  if _tid == 0:
+                      s_tau[unsafe_offset=_t_base + _k] = #{fsc}(0.0)
+                  barrier()
+              else:
+                  var _inv_smax = #{fsc}(1.0) / _smax
+                  var _lsig = #{fsc}(0.0)
+                  _r = _k + 1 + _tid
+                  while _r < _m:
+                      var _xs = s_r[unsafe_offset=_a_base + _r * _n + _k] * _inv_smax
+                      _lsig += _xs * _xs
+                      _r += #{tpb}
+                  _sa[unsafe_offset=_tid] = _lsig
+                  barrier()
+                  _st = #{div(tpb, 2)}
+                  while _st > 0:
+                      if _tid < _st:
+                          _sa[unsafe_offset=_tid] = _sa[unsafe_offset=_tid] + _sa[unsafe_offset=_tid + _st]
+                      barrier()
+                      _st //= 2
+                  if _tid == 0:
+                      var _sig = _sa[unsafe_offset=0]
+                      if _sig <= #{fsc}(0.0):
+                          _sb[unsafe_offset=0] = #{fsc}(0.0)
+                          _sb[unsafe_offset=1] = #{fsc}(0.0)
+                          s_tau[unsafe_offset=_t_base + _k] = #{fsc}(0.0)
+                      else:
+                          var _x0_s = s_r[unsafe_offset=_a_base + _k * _n + _k] * _inv_smax
+                          var _norm_s = sqrt(_x0_s * _x0_s + _sig)
+                          var _v0_s = (_x0_s - _norm_s) if _x0_s <= #{fsc}(0.0) else (-_sig / (_x0_s + _norm_s))
+                          var _v0sq = _v0_s * _v0_s
+                          var _tau = #{fsc}(2.0) * _v0sq / (_v0sq + _sig)
+                          s_r[unsafe_offset=_a_base + _k * _n + _k] = _norm_s * _smax
+                          _sb[unsafe_offset=0] = _tau
+                          _sb[unsafe_offset=1] = #{fsc}(1.0) / _v0_s
+                          s_tau[unsafe_offset=_t_base + _k] = _tau
+                  barrier()
+                  var _tau = _sb[unsafe_offset=0]
+                  var _inv_v0_s = _sb[unsafe_offset=1]
+                  if _tau != #{fsc}(0.0):
+                      _r = _k + 1 + _tid
+                      while _r < _m:
+                          s_r[unsafe_offset=_a_base + _r * _n + _k] = (s_r[unsafe_offset=_a_base + _r * _n + _k] * _inv_smax) * _inv_v0_s
+                          _r += #{tpb}
+                      barrier()
+                      var _c = _k + 1 + _tid
+                      while _c < _n:
+                          var _dot = s_r[unsafe_offset=_a_base + _k * _n + _c]
+                          for _rr in range(_k + 1, _m):
+                              _dot += s_r[unsafe_offset=_a_base + _rr * _n + _k] * s_r[unsafe_offset=_a_base + _rr * _n + _c]
+                          var _sc = _tau * _dot
+                          s_r[unsafe_offset=_a_base + _k * _n + _c] = s_r[unsafe_offset=_a_base + _k * _n + _c] - _sc
+                          for _rr in range(_k + 1, _m):
+                              s_r[unsafe_offset=_a_base + _rr * _n + _c] = s_r[unsafe_offset=_a_base + _rr * _n + _c] - _sc * s_r[unsafe_offset=_a_base + _rr * _n + _k]
+                          _c += #{tpb}
+                      barrier()
+          _idx = _tid
+          while _idx < _mq:
+              var _r = _idx // _q_cols
+              var _c = _idx % _q_cols
+              s_q[unsafe_offset=_q_base + _idx] = #{fsc}(1.0) if _r == _c else #{fsc}(0.0)
+              _idx += #{tpb}
+          barrier()
+          var _k = _steps - 1
+          while _k >= 0:
+              var _tau = s_tau[unsafe_offset=_t_base + _k]
+              if _tau != #{fsc}(0.0) and _k < _q_cols:
+                  var _c = _k + _tid
+                  while _c < _q_cols:
+                      var _dot = s_q[unsafe_offset=_q_base + _k * _q_cols + _c]
+                      for _rr in range(_k + 1, _m):
+                          _dot += s_r[unsafe_offset=_a_base + _rr * _n + _k] * s_q[unsafe_offset=_q_base + _rr * _q_cols + _c]
+                      var _sc = _tau * _dot
+                      s_q[unsafe_offset=_q_base + _k * _q_cols + _c] = s_q[unsafe_offset=_q_base + _k * _q_cols + _c] - _sc
+                      for _rr in range(_k + 1, _m):
+                          s_q[unsafe_offset=_q_base + _rr * _q_cols + _c] = s_q[unsafe_offset=_q_base + _rr * _q_cols + _c] - _sc * s_r[unsafe_offset=_a_base + _rr * _n + _k]
+                      _c += #{tpb}
+                  barrier()
+              _k -= 1
+          _idx = _tid
+          while _idx < _mq:
+              b_q[unsafe_offset=_q_base + _idx] = #{q_cast}
+              _idx += #{tpb}
+          _idx = _tid
+          while _idx < _rn:
+              var _r = _idx // _n
+              var _c = _idx % _n
+              b_r[unsafe_offset=_r_out_base + _idx] = #{r_cast} if _r <= _c else #{r_zero}
+              _idx += #{tpb}
+      """
+      |> String.trim_trailing()
+
+    {params, call_args} =
+      with_dim_params(
+        [
+          "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+          "    b_q: Pointer[#{out_sc}, MutAnyOrigin],",
+          "    b_r: Pointer[#{out_sc}, MutAnyOrigin],",
+          "    s_r: Pointer[#{fsc}, MutAnyOrigin],",
+          "    s_q: Pointer[#{fsc}, MutAnyOrigin],",
+          "    s_tau: Pointer[#{fsc}, MutAnyOrigin],"
+        ],
+        [
+          dev_arg(st.input, st.input_type),
+          dev_arg(st.q_node, st.type),
+          dev_arg(st.r_node, st.type),
+          "_dr_#{st.id}",
+          "_dq_#{st.id}",
+          "_dt_#{st.id}"
+        ],
+        body
+      )
+
+    kernel =
+      """
+      def #{kname}(
+      #{Enum.join(params, "\n")}
+      ):
+      #{body}
+      """
+      |> String.trim_trailing()
+
+    {r_elems, q_elems, t_elems} = gpu_qr_work_counts(st)
+    r_cnt = SymDim.to_mojo_int(SymDim.max_one(r_elems))
+    q_cnt = SymDim.to_mojo_int(SymDim.max_one(q_elems))
+    t_cnt = SymDim.to_mojo_int(SymDim.max_one(t_elems))
+
+    launch =
+      """
+              var _dr_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(r_off)}).unsafe_bitcast[#{fsc}](), #{r_cnt}, owning=False)
+              var _dq_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(q_off)}).unsafe_bitcast[#{fsc}](), #{q_cnt}, owning=False)
+              var _dt_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(t_off)}).unsafe_bitcast[#{fsc}](), #{t_cnt}, owning=False)
+              ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
+      """
+      |> String.trim_trailing()
+      |> guard_launch([num_batches, m])
 
     {kernel, launch}
   end

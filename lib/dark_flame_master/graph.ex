@@ -101,6 +101,11 @@ defmodule DarkFlameMaster.Graph do
     :ifft,
     :eigh,
     :svd,
+    :cholesky,
+    :lu,
+    :solve,
+    :determinant,
+    :qr,
     :top_k,
     :quant_quantize,
     :quant_dequantize,
@@ -1496,6 +1501,60 @@ defmodule DarkFlameMaster.Graph do
       %Nx.Block.CumulativeMax{axis: axis, reverse: reverse} ->
         lower_cumulative_scan_block(:max, axis, reverse, arg_ids, traced_res, eid, t, state)
 
+      %Nx.Block.LinAlg.Cholesky{} ->
+        if not Types.complex_type?(t.type) and length(arg_ids) == 1 and tuple_size(t.shape) >= 2 do
+          Types.validate_target_type!(t.type, state.target)
+
+          add_node(
+            eid,
+            %{
+              op: :cholesky,
+              args: arg_ids,
+              shape: t.shape,
+              type: t.type
+            },
+            state
+          )
+        else
+          lower_inlined_block_body(traced_res, arg_ids, eid, state)
+        end
+
+      %Nx.Block.LinAlg.Solve{} ->
+        if not Types.complex_type?(t.type) and length(arg_ids) == 2 do
+          Types.validate_target_type!(t.type, state.target)
+
+          add_node(
+            eid,
+            %{
+              op: :solve,
+              args: arg_ids,
+              shape: t.shape,
+              type: t.type
+            },
+            state
+          )
+        else
+          lower_inlined_block_body(traced_res, arg_ids, eid, state)
+        end
+
+      %Nx.Block.LinAlg.Determinant{} ->
+        if not Types.complex_type?(t.type) and length(arg_ids) == 1 do
+          Types.validate_target_type!(t.type, state.target)
+
+          add_node(
+            eid,
+            %{
+              op: :determinant,
+              args: arg_ids,
+              shape: t.shape,
+              type: t.type
+            },
+            state
+          )
+        else
+          lower_inlined_block_body(traced_res, arg_ids, eid, state)
+        end
+
       _other_nx_block ->
         lower_inlined_block_body(traced_res, arg_ids, eid, state)
     end
@@ -1651,6 +1710,91 @@ defmodule DarkFlameMaster.Graph do
 
               state = put_in(state.block_tuple_outputs[block_eid], all_out_ids)
               {all_out_ids, state}
+
+            %Nx.Block.LinAlg.LU{} ->
+              [p_leaf, l_leaf, u_leaf] = tuple_list
+
+              if not Types.complex_type?(l_leaf.type) and not Types.complex_type?(p_leaf.type) and
+                   length(arg_ids) == 1 do
+                Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
+                base_id = state.next_id
+                all_out_ids = [base_id, base_id + 1, base_id + 2]
+
+                state =
+                  [p_leaf, l_leaf, u_leaf]
+                  |> Enum.with_index()
+                  |> Enum.reduce(state, fn {leaf, idx}, acc ->
+                    nid = base_id + idx
+
+                    node = %{
+                      id: nid,
+                      op: :lu,
+                      group_id: block_eid,
+                      output_index: idx,
+                      output_ids: all_out_ids,
+                      args: arg_ids,
+                      shape: leaf.shape,
+                      type: leaf.type
+                    }
+
+                    %{
+                      acc
+                      | next_id: nid + 1,
+                        nodes: Map.put(acc.nodes, nid, node),
+                        order: [nid | acc.order]
+                    }
+                  end)
+
+                state = put_in(state.block_tuple_outputs[block_eid], all_out_ids)
+                {all_out_ids, state}
+              else
+                {ids, state} = lower_inlined_block_tuple(tuple_list, arg_ids, state)
+                state = put_in(state.block_tuple_outputs[block_eid], ids)
+                {ids, state}
+              end
+
+            %Nx.Block.LinAlg.QR{} = spec ->
+              [q_leaf, r_leaf] = tuple_list
+
+              if not Types.complex_type?(q_leaf.type) and length(arg_ids) == 1 do
+                Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
+                base_id = state.next_id
+                all_out_ids = [base_id, base_id + 1]
+
+                state =
+                  [q_leaf, r_leaf]
+                  |> Enum.with_index()
+                  |> Enum.reduce(state, fn {leaf, idx}, acc ->
+                    nid = base_id + idx
+
+                    node = %{
+                      id: nid,
+                      op: :qr,
+                      mode: spec.mode,
+                      eps: spec.eps * 1.0,
+                      group_id: block_eid,
+                      output_index: idx,
+                      output_ids: all_out_ids,
+                      args: arg_ids,
+                      shape: leaf.shape,
+                      type: leaf.type
+                    }
+
+                    %{
+                      acc
+                      | next_id: nid + 1,
+                        nodes: Map.put(acc.nodes, nid, node),
+                        order: [nid | acc.order]
+                    }
+                  end)
+
+                state = put_in(state.block_tuple_outputs[block_eid], all_out_ids)
+                {all_out_ids, state}
+              else
+                {ids, state} = lower_inlined_block_tuple(tuple_list, arg_ids, state)
+                state = put_in(state.block_tuple_outputs[block_eid], ids)
+                {ids, state}
+              end
 
             %Quantization.Quantize{} = spec ->
               Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
@@ -2488,6 +2632,8 @@ defmodule DarkFlameMaster.Graph do
             :custom_kernel,
             :eigh,
             :svd,
+            :lu,
+            :qr,
             :top_k,
             :quant_quantize,
             :cond,
@@ -3025,6 +3171,106 @@ defmodule DarkFlameMaster.Graph do
            max_iter: node.max_iter,
            full_matrices?: node.full_matrices?,
            size: Types.shape_size(in_node.shape)
+         }}
+
+      :cholesky ->
+        [in_id] = node.args
+        in_node = Map.fetch!(nodes, in_id)
+
+        {:cholesky,
+         %{
+           id: stage_id,
+           out_node: nid,
+           input: in_id,
+           input_shape: in_node.shape,
+           input_type: in_node.type,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :lu ->
+        [in_id] = node.args
+        in_node = Map.fetch!(nodes, in_id)
+        [p_id, l_id, u_id] = node.output_ids
+        p_node = Map.fetch!(nodes, p_id)
+        l_node = Map.fetch!(nodes, l_id)
+
+        {:lu,
+         %{
+           id: stage_id,
+           out_node: p_id,
+           outputs: [p_id, l_id, u_id],
+           p_node: p_id,
+           l_node: l_id,
+           u_node: u_id,
+           input: in_id,
+           input_shape: in_node.shape,
+           input_type: in_node.type,
+           p_type: p_node.type,
+           type: l_node.type,
+           size: Types.shape_size(in_node.shape)
+         }}
+
+      :solve ->
+        [a_id, b_id] = node.args
+        a_node = Map.fetch!(nodes, a_id)
+        b_node = Map.fetch!(nodes, b_id)
+
+        {:solve,
+         %{
+           id: stage_id,
+           out_node: nid,
+           a: a_id,
+           b: b_id,
+           a_shape: a_node.shape,
+           b_shape: b_node.shape,
+           a_type: a_node.type,
+           b_type: b_node.type,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :determinant ->
+        [in_id] = node.args
+        in_node = Map.fetch!(nodes, in_id)
+
+        {:determinant,
+         %{
+           id: stage_id,
+           out_node: nid,
+           input: in_id,
+           input_shape: in_node.shape,
+           input_type: in_node.type,
+           out_shape: node.shape,
+           type: node.type,
+           size: Types.shape_size(node.shape)
+         }}
+
+      :qr ->
+        [in_id] = node.args
+        in_node = Map.fetch!(nodes, in_id)
+        [q_id, r_id] = node.output_ids
+        q_node = Map.fetch!(nodes, q_id)
+        r_node = Map.fetch!(nodes, r_id)
+
+        {:qr,
+         %{
+           id: stage_id,
+           out_node: q_id,
+           outputs: [q_id, r_id],
+           q_node: q_id,
+           r_node: r_id,
+           input: in_id,
+           input_shape: in_node.shape,
+           input_type: in_node.type,
+           q_shape: q_node.shape,
+           r_shape: r_node.shape,
+           type: q_node.type,
+           mode: node.mode,
+           eps: node.eps,
+           size: SymDim.add(Types.shape_size(q_node.shape), Types.shape_size(r_node.shape))
          }}
 
       :top_k ->
@@ -3947,6 +4193,11 @@ defmodule DarkFlameMaster.Graph do
   defp stage_input_ids({:fft, st}), do: [st.input]
   defp stage_input_ids({:eigh, st}), do: [st.input]
   defp stage_input_ids({:svd, st}), do: [st.input]
+  defp stage_input_ids({:cholesky, st}), do: [st.input]
+  defp stage_input_ids({:lu, st}), do: [st.input]
+  defp stage_input_ids({:solve, st}), do: [st.a, st.b]
+  defp stage_input_ids({:determinant, st}), do: [st.input]
+  defp stage_input_ids({:qr, st}), do: [st.input]
   defp stage_input_ids({:top_k, st}), do: [st.input]
 
   defp stage_input_ids({:weighted_combine, st}) do
@@ -11207,6 +11458,8 @@ defmodule DarkFlameMaster.Graph do
   defp stage_output_ids({:qkv_post, st}), do: st.outputs
   defp stage_output_ids({:eigh, st}), do: st.outputs
   defp stage_output_ids({:svd, st}), do: st.outputs
+  defp stage_output_ids({:lu, st}), do: st.outputs
+  defp stage_output_ids({:qr, st}), do: st.outputs
   defp stage_output_ids({:top_k, st}), do: st.outputs
   defp stage_output_ids({:quant_quantize, st}), do: st.outputs
   defp stage_output_ids({:cond, st}), do: st.outputs

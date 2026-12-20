@@ -662,13 +662,33 @@ defmodule DarkFlameMaster.Backend do
     end
   end
 
-  def block(%Nx.Block.LinAlg.SVD{} = spec, output, [tensor], fun) do
+  def block(%struct{} = spec, output, [tensor], fun)
+      when struct in [
+             Nx.Block.LinAlg.SVD,
+             Nx.Block.LinAlg.Cholesky,
+             Nx.Block.LinAlg.LU,
+             Nx.Block.LinAlg.Determinant,
+             Nx.Block.LinAlg.QR
+           ] do
     {device, _device_id} = target = infer_target([tensor])
     Types.validate_target_type!(tensor.type, device)
     out_tmpl = out_template_deep(output)
 
     jit_op(target, fn t -> Nx.block(spec, [t], out_tmpl, fun) end, [
       %{tensor | donatable?: false}
+    ])
+    |> clear_donatable_deep()
+  end
+
+  def block(%Nx.Block.LinAlg.Solve{} = spec, output, [a, b], fun) do
+    {device, _device_id} = target = infer_target([a, b])
+    Types.validate_target_type!(a.type, device)
+    Types.validate_target_type!(b.type, device)
+    out_tmpl = out_template_deep(output)
+
+    jit_op(target, fn ta, tb -> Nx.block(spec, [ta, tb], out_tmpl, fun) end, [
+      %{a | donatable?: false},
+      %{b | donatable?: false}
     ])
     |> clear_donatable_deep()
   end

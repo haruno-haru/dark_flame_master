@@ -1881,7 +1881,19 @@ defmodule DarkFlameMaster.Dynamic do
         fft_len = elem(out_shape, base.axis)
         {%{base | shape: out_shape, fft_length: fft_len}, axis_nonneg_guards(out_shape)}
 
-      op when op in [:eigh, :svd, :top_k, :quant_quantize, :quant_dequantize] ->
+      op
+      when op in [
+             :eigh,
+             :svd,
+             :cholesky,
+             :lu,
+             :solve,
+             :determinant,
+             :qr,
+             :top_k,
+             :quant_quantize,
+             :quant_dequantize
+           ] ->
         out_shape = solve_shape_axes!(probe_nodes, points, op)
         {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
 

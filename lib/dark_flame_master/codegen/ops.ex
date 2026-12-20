@@ -226,6 +226,15 @@ defmodule DarkFlameMaster.Codegen.Ops do
          {:svd, _st} ->
            ["sqrt"]
 
+         {:cholesky, _st} ->
+           ["sqrt"]
+
+         {:qr, _st} ->
+           ["sqrt"]
+
+         {:determinant, _st} ->
+           ["isnan"]
+
          _ ->
            []
        end))

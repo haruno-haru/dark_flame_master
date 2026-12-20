@@ -644,6 +644,11 @@ defmodule DarkFlameMaster.Donation do
   defp stage_writes({:runtime_call, st}), do: st.outputs
   defp stage_writes({:top_k, st}), do: st.outputs
   defp stage_writes({:weighted_combine, st}), do: [st.out_node]
+  defp stage_writes({:cholesky, st}), do: [st.out_node]
+  defp stage_writes({:lu, st}), do: st.outputs
+  defp stage_writes({:solve, st}), do: [st.out_node]
+  defp stage_writes({:determinant, st}), do: [st.out_node]
+  defp stage_writes({:qr, st}), do: st.outputs
 
   defp stage_all_reads({:cond, st}) do
     nested =
@@ -753,4 +758,10 @@ defmodule DarkFlameMaster.Donation do
   defp stage_reads({:weighted_combine, st}) do
     [st.x, st.weights] ++ if(st.residual, do: [st.residual], else: [])
   end
+
+  defp stage_reads({:cholesky, st}), do: [st.input]
+  defp stage_reads({:lu, st}), do: [st.input]
+  defp stage_reads({:solve, st}), do: [st.a, st.b]
+  defp stage_reads({:determinant, st}), do: [st.input]
+  defp stage_reads({:qr, st}), do: [st.input]
 end

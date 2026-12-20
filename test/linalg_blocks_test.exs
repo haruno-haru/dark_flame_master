@@ -1,0 +1,712 @@
+defmodule DarkFlameMaster.LinAlgBlocksTest do
+  use DarkFlameMaster.Case, async: false
+
+  alias DarkFlameMaster.{Backend, Codegen, Dynamic, Graph, NIF, Toolchain}
+
+  defp make_spd(seed, n, type) do
+    key = Nx.Random.key(seed)
+    {m, _} = Nx.Random.normal(key, shape: {n, n}, type: :f64)
+    # A = (M^T M) / n + 2 * I for well-conditioned SPD across sizes up to N=64
+    mtm = Nx.divide(Nx.dot(m, [0], m, [0]), n * 1.0)
+    spd = Nx.add(mtm, Nx.multiply(Nx.eye(n, type: :f64), 2.0))
+    Nx.as_type(spd, type)
+  end
+
+  defp make_batched_spd(seed, batch, n, type) do
+    Nx.stack(for b <- 0..(batch - 1), do: make_spd(seed + b * 17, n, type))
+  end
+
+  defp make_invertible(seed, n, type) do
+    key = Nx.Random.key(seed)
+    {m, _} = Nx.Random.normal(key, shape: {n, n}, type: :f64)
+    mat = Nx.add(Nx.divide(m, :math.sqrt(n)), Nx.multiply(Nx.eye(n, type: :f64), 1.5))
+    Nx.as_type(mat, type)
+  end
+
+  defp batched_matmul(a, b) do
+    rank = tuple_size(a.shape)
+    batch_axes = Enum.to_list(0..(rank - 3)//1)
+    Nx.dot(a, [rank - 1], batch_axes, b, [rank - 2], batch_axes)
+  end
+
+  defp batched_transpose(a) do
+    rank = tuple_size(a.shape)
+    batch_axes = Enum.to_list(0..(rank - 3)//1)
+    Nx.transpose(a, axes: batch_axes ++ [rank - 1, rank - 2])
+  end
+
+  describe "single-kernel lowering and kernel count reduction" do
+    test "cholesky, lu, solve, determinant, and qr lower to a single native stage and GPU kernel" do
+      cases = [
+        {:cholesky, &Nx.LinAlg.cholesky/1, [Nx.template({16, 16}, :f32)]},
+        {:lu, &Nx.LinAlg.lu/1, [Nx.template({16, 16}, :f32)]},
+        {:solve, &Nx.LinAlg.solve/2, [Nx.template({16, 16}, :f32), Nx.template({16, 3}, :f32)]},
+        {:determinant, &Nx.LinAlg.determinant/1, [Nx.template({16, 16}, :f32)]},
+        {:qr, &Nx.LinAlg.qr/1, [Nx.template({32, 8}, :f32)]}
+      ]
+
+      for {expected_stage, fun, tmpls} <- cases do
+        expr = Nx.Defn.debug_expr_apply(fun, tmpls)
+
+        for dev <- [:cpu, :gpu] do
+          g = Graph.from_expr(expr, device: dev)
+          assert [{^expected_stage, _}] = g.stages
+        end
+
+        gpu_g = Graph.from_expr(expr, device: :gpu)
+        mojo = Codegen.GPU.generate(gpu_g)
+        assert length(Regex.scan(~r/^def _gpu_stage_/m, mojo)) == 1
+      end
+    end
+
+    test "ridge-style solve and multi-QR power iteration graphs stay compact" do
+      ridge_fn = fn x, y ->
+        xtx = Nx.dot(x, [0], x, [0])
+        a = Nx.add(xtx, Nx.eye(16, type: :f32))
+        xty = Nx.dot(x, [0], y, [0])
+        Nx.LinAlg.solve(a, xty)
+      end
+
+      ridge_expr =
+        Nx.Defn.debug_expr_apply(ridge_fn, [
+          Nx.template({256, 16}, :f32),
+          Nx.template({256}, :f32)
+        ])
+
+      ridge_g = Graph.from_expr(ridge_expr, device: :gpu)
+
+      ridge_exec =
+        ridge_g |> Graph.all_stages() |> Enum.reject(&match?({:view_alias, _}, &1))
+
+      assert length(ridge_exec) <= 8
+      assert Enum.any?(ridge_exec, &match?({:solve, _}, &1))
+      refute Enum.any?(ridge_exec, &match?({:while, _}, &1))
+
+      tsvd_qr_fn = fn x ->
+        {q0, _} = Nx.LinAlg.qr(x)
+        q1 = Nx.dot(x, [1], Nx.dot(x, [0], q0, [0]), [0])
+        {q1, _} = Nx.LinAlg.qr(q1)
+        q2 = Nx.dot(x, [1], Nx.dot(x, [0], q1, [0]), [0])
+        {q2, _} = Nx.LinAlg.qr(q2)
+        q3 = Nx.dot(x, [1], Nx.dot(x, [0], q2, [0]), [0])
+        {q3, _} = Nx.LinAlg.qr(q3)
+        q4 = Nx.dot(x, [1], Nx.dot(x, [0], q3, [0]), [0])
+        Nx.LinAlg.qr(q4)
+      end
+
+      tsvd_expr = Nx.Defn.debug_expr_apply(tsvd_qr_fn, [Nx.template({256, 16}, :f32)])
+      tsvd_g = Graph.from_expr(tsvd_expr, device: :gpu)
+
+      tsvd_exec =
+        tsvd_g |> Graph.all_stages() |> Enum.reject(&match?({:view_alias, _}, &1))
+
+      assert length(tsvd_exec) < 15
+      assert Enum.count(tsvd_exec, &match?({:qr, _}, &1)) == 5
+      refute Enum.any?(tsvd_exec, &match?({:while, _}, &1))
+    end
+
+    test "standalone pure-libc CPU compilation succeeds with zero Modular runtime symbols" do
+      cases = [
+        {"cholesky_2d", &Nx.LinAlg.cholesky/1, [Nx.template({16, 16}, :f32)]},
+        {"cholesky_batched", &Nx.LinAlg.cholesky/1, [Nx.template({4, 16, 16}, :f32)]},
+        {"lu_2d", &Nx.LinAlg.lu/1, [Nx.template({16, 16}, :f32)]},
+        {"lu_batched", &Nx.LinAlg.lu/1, [Nx.template({4, 16, 16}, :f32)]},
+        {"solve_2d", &Nx.LinAlg.solve/2, [Nx.template({16, 16}, :f32), Nx.template({16}, :f32)]},
+        {"solve_batched", &Nx.LinAlg.solve/2,
+         [Nx.template({4, 16, 16}, :f32), Nx.template({4, 16, 3}, :f32)]},
+        {"det_2d", &Nx.LinAlg.determinant/1, [Nx.template({16, 16}, :f32)]},
+        {"det_batched", &Nx.LinAlg.determinant/1, [Nx.template({4, 16, 16}, :f32)]},
+        {"qr_2d", &Nx.LinAlg.qr/1, [Nx.template({32, 8}, :f32)]},
+        {"qr_batched", &Nx.LinAlg.qr/1, [Nx.template({4, 32, 8}, :f32)]},
+        {"svd_full_2d", fn a -> Nx.LinAlg.svd(a, full_matrices?: true) end,
+         [Nx.template({32, 8}, :f32)]},
+        {"svd_full_batched", fn a -> Nx.LinAlg.svd(a, full_matrices?: true) end,
+         [Nx.template({4, 32, 8}, :f32)]}
+      ]
+
+      for {label, fun, tmpls} <- cases do
+        expr = Nx.Defn.debug_expr_apply(fun, tmpls)
+        g = Graph.from_expr(expr, device: :cpu)
+        src = Codegen.generate(g, device: :cpu)
+        {:ok, meta} = Toolchain.compile_shared_lib(src, device: :cpu)
+        assert meta.standalone == true, "expected standalone CPU build for #{label}"
+
+        assert NIF.standalone_shared_lib(meta.path) == true,
+               "expected pure-libc binary for #{label}"
+      end
+    end
+  end
+
+  describe "native cholesky" do
+    test "2D and batched SPD matrices across N=1..64 match L @ L^T == A and Evaluator" do
+      for n <- [1, 2, 4, 16, 32, 64] do
+        a = make_spd(100 + n, n, :f32)
+
+        for target <- default_targets() do
+          l =
+            Nx.Defn.jit_apply(&Nx.LinAlg.cholesky/1, [a],
+              compiler: DarkFlameMaster,
+              device: target
+            )
+
+          assert l.shape == {n, n}
+          assert l.type == {:f, 32}
+
+          recon = Nx.dot(l, Nx.transpose(l))
+          assert_all_close(recon, a, atol: 1.0e-4, rtol: 1.0e-4)
+
+          upper = Nx.triu(l, k: 1)
+          assert_all_close(upper, Nx.broadcast(0.0, {n, n}), atol: 0.0, rtol: 0.0)
+        end
+
+        if n <= 16 do
+          assert_dfm_matches_evaluator(&Nx.LinAlg.cholesky/1, [a], atol: 1.0e-4, rtol: 1.0e-4)
+        end
+      end
+
+      # Batched 3D f32 on CPU/GPU and f64 on CPU
+      batched32 = make_batched_spd(200, 4, 8, :f32)
+      assert_dfm_matches_evaluator(&Nx.LinAlg.cholesky/1, [batched32], atol: 1.0e-4, rtol: 1.0e-4)
+
+      batched64 = make_batched_spd(250, 3, 16, :f64)
+
+      l64 =
+        Nx.Defn.jit_apply(&Nx.LinAlg.cholesky/1, [batched64],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      assert l64.type == {:f, 64}
+
+      assert_all_close(batched_matmul(l64, batched_transpose(l64)), batched64,
+        atol: 1.0e-12,
+        rtol: 1.0e-12
+      )
+    end
+
+    test "non-SPD, singular PSD, zero diagonal, integer input, eager backend, and dynamic batch" do
+      neg = Nx.tensor([[-1.0, 0.0], [0.0, 1.0]], type: :f32)
+      psd_rank1 = Nx.tensor([[1.0, 1.0], [1.0, 1.0]], type: :f32)
+      zero_diag = Nx.tensor([[0.0, 0.0], [0.0, 1.0]], type: :f32)
+      int_spd = Nx.tensor([[4, 2], [2, 5]], type: :s32)
+
+      for m <- [neg, psd_rank1, zero_diag, int_spd] do
+        assert_dfm_matches_evaluator(&Nx.LinAlg.cholesky/1, [m],
+          atol: 1.0e-5,
+          rtol: 1.0e-5,
+          equal_nan: true
+        )
+      end
+
+      spd = make_spd(311, 4, :f32)
+
+      for dev <- default_targets() do
+        b_spd = Nx.backend_copy(spd, {Backend, device: dev})
+        l = Nx.LinAlg.cholesky(b_spd)
+        assert %Backend{device: ^dev} = l.data
+        assert_all_close(Nx.dot(l, Nx.transpose(l)), spd, atol: 1.0e-4, rtol: 1.0e-4)
+
+        dyn =
+          Dynamic.compile(&Nx.LinAlg.cholesky/1, [DarkFlameMaster.dyn({:b, 4, 4}, :f32)],
+            device: dev
+          )
+
+        for b <- [1, 3] do
+          batch_a = make_batched_spd(320 + b, b, 4, :f32)
+          batch_l = dyn.(batch_a)
+
+          assert_all_close(batched_matmul(batch_l, batched_transpose(batch_l)), batch_a,
+            atol: 1.0e-4,
+            rtol: 1.0e-4
+          )
+        end
+      end
+    end
+
+    @tag :gpu
+    test "f16 and bf16 cholesky, solve, and qr on GPU" do
+      for {dt, tol} <- [{:f16, 2.0e-2}, {:bf16, 5.0e-2}] do
+        expected_type = Nx.Type.normalize!(dt)
+        a = make_spd(340, 8, dt)
+        l = Nx.Defn.jit_apply(&Nx.LinAlg.cholesky/1, [a], compiler: DarkFlameMaster, device: :gpu)
+        assert l.type == expected_type
+        l32 = Nx.as_type(l, :f32)
+
+        assert_all_close(Nx.dot(l32, Nx.transpose(l32)), Nx.as_type(a, :f32),
+          atol: tol,
+          rtol: tol
+        )
+
+        {b_rhs, _} = Nx.Random.normal(Nx.Random.key(341), shape: {8}, type: :f32)
+        b_dt = Nx.as_type(b_rhs, dt)
+
+        x =
+          Nx.Defn.jit_apply(&Nx.LinAlg.solve/2, [a, b_dt],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+
+        assert x.type == expected_type
+
+        assert_all_close(Nx.dot(Nx.as_type(a, :f32), Nx.as_type(x, :f32)), Nx.as_type(b_dt, :f32),
+          atol: tol,
+          rtol: tol
+        )
+
+        {q, r} = Nx.Defn.jit_apply(&Nx.LinAlg.qr/1, [a], compiler: DarkFlameMaster, device: :gpu)
+        assert q.type == expected_type
+        assert r.type == expected_type
+
+        assert_all_close(Nx.dot(Nx.as_type(q, :f32), Nx.as_type(r, :f32)), Nx.as_type(a, :f32),
+          atol: tol,
+          rtol: tol
+        )
+      end
+    end
+  end
+
+  describe "native lu" do
+    test "2D and batched LU across N=1..64 satisfies P @ L @ U == A with partial pivoting" do
+      for n <- [1, 2, 4, 16, 32, 64] do
+        a = make_invertible(400 + n, n, :f32)
+
+        for target <- default_targets() do
+          {p, l, u} =
+            Nx.Defn.jit_apply(&Nx.LinAlg.lu/1, [a], compiler: DarkFlameMaster, device: target)
+
+          assert p.shape == {n, n}
+          assert l.shape == {n, n}
+          assert u.shape == {n, n}
+          assert p.type == {:f, 32}
+          assert l.type == {:f, 32}
+          assert u.type == {:f, 32}
+
+          recon = p |> Nx.dot(l) |> Nx.dot(u)
+          assert_all_close(recon, a, atol: 5.0e-4, rtol: 5.0e-4)
+
+          # P is orthogonal permutation, L is unit lower triangular, U is upper triangular
+          assert_all_close(Nx.dot(Nx.transpose(p), p), Nx.eye(n, type: :f32), atol: 1.0e-6)
+          assert_all_close(Nx.triu(l, k: 1), Nx.broadcast(0.0, {n, n}), atol: 0.0)
+          assert_all_close(Nx.take_diagonal(l), Nx.broadcast(1.0, {n}), atol: 0.0)
+          assert_all_close(Nx.tril(u, k: -1), Nx.broadcast(0.0, {n, n}), atol: 0.0)
+        end
+      end
+
+      # Zero-diagonal pivoting, singular, and integer input type preservation on P
+      piv_cases = [
+        Nx.tensor([[0.0, 1.0, 2.0], [1.0, 2.0, 3.0], [4.0, 5.0, 0.0]], type: :f32),
+        Nx.tensor([[0.0, 0.0, 3.0], [0.0, 2.0, 0.0], [1.0, 0.0, 0.0]], type: :f32),
+        Nx.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9]], type: :s32),
+        Nx.tensor([[1, 0, 1], [-1, 0, -1], [1, 1, 1]], type: :s32)
+      ]
+
+      for a <- piv_cases do
+        assert_dfm_matches_evaluator(&Nx.LinAlg.lu/1, [a], atol: 1.0e-4, rtol: 1.0e-4)
+      end
+
+      # Batched 3D f32 on CPU/GPU and f64 on CPU
+      batched =
+        Nx.stack([
+          Nx.tensor([[0.0, 2.0, 1.0], [3.0, 1.0, 0.0], [1.0, 4.0, 2.0]], type: :f32),
+          Nx.tensor([[2.0, -1.0, 0.5], [-1.0, 3.0, 1.0], [0.5, 1.0, 4.0]], type: :f32),
+          Nx.tensor([[0.0, 0.0, 1.0], [0.0, 5.0, 2.0], [4.0, 1.0, 3.0]], type: :f32)
+        ])
+
+      assert_dfm_matches_evaluator(&Nx.LinAlg.lu/1, [batched], atol: 1.0e-4, rtol: 1.0e-4)
+
+      b64 = Nx.stack(for i <- 0..3, do: make_invertible(450 + i, 16, :f64))
+
+      {p64, l64, u64} =
+        Nx.Defn.jit_apply(&Nx.LinAlg.lu/1, [b64], compiler: DarkFlameMaster, device: :cpu)
+
+      recon64 = batched_matmul(batched_matmul(p64, l64), u64)
+      assert_all_close(recon64, b64, atol: 1.0e-12, rtol: 1.0e-12)
+    end
+  end
+
+  describe "native solve" do
+    test "1D RHS, 2D multi-RHS, batched, pivoting, and ridge normal equations" do
+      for n <- [1, 2, 4, 16, 32, 64] do
+        a = make_invertible(500 + n, n, :f32)
+        key = Nx.Random.key(600 + n)
+        {b_vec, key} = Nx.Random.normal(key, shape: {n}, type: :f32)
+        {b_mat, _} = Nx.Random.normal(key, shape: {n, 3}, type: :f32)
+
+        for target <- default_targets() do
+          x_vec =
+            Nx.Defn.jit_apply(&Nx.LinAlg.solve/2, [a, b_vec],
+              compiler: DarkFlameMaster,
+              device: target
+            )
+
+          assert x_vec.shape == {n}
+          assert_all_close(Nx.dot(a, x_vec), b_vec, atol: 1.0e-3, rtol: 1.0e-3)
+
+          x_mat =
+            Nx.Defn.jit_apply(&Nx.LinAlg.solve/2, [a, b_mat],
+              compiler: DarkFlameMaster,
+              device: target
+            )
+
+          assert x_mat.shape == {n, 3}
+          assert_all_close(Nx.dot(a, x_mat), b_mat, atol: 1.0e-3, rtol: 1.0e-3)
+        end
+      end
+
+      # Zero-diagonal pivoting + mixed integer/float inputs
+      a_piv = Nx.tensor([[0.0, 1.0, 2.0], [1.0, 0.0, 3.0], [4.0, 5.0, 0.0]], type: :f32)
+      b_piv = Nx.tensor([5.0, 7.0, 14.0], type: :f32)
+      assert_dfm_matches_evaluator(&Nx.LinAlg.solve/2, [a_piv, b_piv], atol: 1.0e-4, rtol: 1.0e-4)
+
+      a_int = Nx.tensor([[1, 3, 2, 1], [2, 1, 0, 0], [1, 0, 1, 0], [1, 1, 1, 1]], type: :s32)
+      b_int = Nx.tensor([-3, 0, 4, -2], type: :s32)
+      assert_dfm_matches_evaluator(&Nx.LinAlg.solve/2, [a_int, b_int], atol: 1.0e-4, rtol: 1.0e-4)
+
+      # Batched 3D with 2D vector RHS and 3D matrix RHS
+      a_batch = Nx.stack(for i <- 0..3, do: make_invertible(700 + i, 8, :f32))
+      key = Nx.Random.key(710)
+      {b_batch_vec, key} = Nx.Random.normal(key, shape: {4, 8}, type: :f32)
+      {b_batch_mat, _} = Nx.Random.normal(key, shape: {4, 8, 5}, type: :f32)
+
+      assert_dfm_matches_evaluator(&Nx.LinAlg.solve/2, [a_batch, b_batch_vec],
+        atol: 1.0e-4,
+        rtol: 1.0e-4
+      )
+
+      assert_dfm_matches_evaluator(&Nx.LinAlg.solve/2, [a_batch, b_batch_mat],
+        atol: 1.0e-4,
+        rtol: 1.0e-4
+      )
+
+      # f64 CPU solve
+      a64 = make_invertible(720, 32, :f64)
+      {b64, _} = Nx.Random.normal(Nx.Random.key(721), shape: {32, 4}, type: :f64)
+
+      x64 =
+        Nx.Defn.jit_apply(&Nx.LinAlg.solve/2, [a64, b64], compiler: DarkFlameMaster, device: :cpu)
+
+      assert_all_close(Nx.dot(a64, x64), b64, atol: 1.0e-12, rtol: 1.0e-12)
+
+      # Ridge-style normal equations end-to-end
+      key = Nx.Random.key(730)
+      {x_data, key} = Nx.Random.normal(key, shape: {256, 16}, type: :f32)
+      {y_data, _} = Nx.Random.normal(key, shape: {256}, type: :f32)
+
+      ridge_fn = fn x, y ->
+        a = Nx.add(Nx.dot(x, [0], x, [0]), Nx.eye(16, type: :f32))
+        Nx.LinAlg.solve(a, Nx.dot(x, [0], y, [0]))
+      end
+
+      assert_dfm_matches_evaluator(ridge_fn, [x_data, y_data], atol: 1.0e-3, rtol: 1.0e-3)
+
+      # Eager Backend + Dynamic batch
+      for dev <- default_targets() do
+        ba = Nx.backend_copy(a_piv, {Backend, device: dev})
+        bb = Nx.backend_copy(b_piv, {Backend, device: dev})
+        x = Nx.LinAlg.solve(ba, bb)
+        assert %Backend{device: ^dev} = x.data
+        assert_all_close(Nx.dot(a_piv, x), b_piv, atol: 1.0e-4, rtol: 1.0e-4)
+
+        dyn =
+          Dynamic.compile(
+            &Nx.LinAlg.solve/2,
+            [DarkFlameMaster.dyn({:b, 4, 4}, :f32), DarkFlameMaster.dyn({:b, 4, 2}, :f32)],
+            device: dev
+          )
+
+        for b <- [1, 3] do
+          da = Nx.stack(for i <- 0..(b - 1), do: make_invertible(750 + i, 4, :f32))
+          {db, _} = Nx.Random.normal(Nx.Random.key(760 + b), shape: {b, 4, 2}, type: :f32)
+          dx = dyn.(da, db)
+          assert_all_close(batched_matmul(da, dx), db, atol: 1.0e-4, rtol: 1.0e-4)
+        end
+      end
+    end
+  end
+
+  describe "native determinant" do
+    test "2D, batched, singular, negative, large N=1..64, and multiple dets in one graph" do
+      exact_cases = [
+        Nx.tensor([[5.5]], type: :f32),
+        Nx.tensor([[1, 2], [3, 4]], type: :s32),
+        Nx.tensor([[1.0, 2.0, 3.0], [1.0, -2.0, 3.0], [7.0, 8.0, 9.0]], type: :f32),
+        Nx.tensor([[1.0, 0.0], [3.0, 0.0]], type: :f32),
+        Nx.tensor([[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0], [4.0, 5.0, 6.0]], type: :f32),
+        Nx.tensor(
+          [
+            [0.0, 0.0, 0.0, 0.0, -1.0],
+            [0.0, 1.0, 2.0, 3.0, 0.0],
+            [0.0, 1.0, -2.0, 3.0, 0.0],
+            [0.0, 7.0, 8.0, 9.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0]
+          ],
+          type: :f32
+        ),
+        Nx.tensor(
+          [
+            [
+              [2.0, 4.0, 6.0, 7.0],
+              [5.0, 1.0, 8.0, 8.0],
+              [1.0, 7.0, 3.0, 1.0],
+              [3.0, 9.0, 2.0, 4.0]
+            ],
+            [
+              [2.0, 5.0, 1.0, 3.0],
+              [4.0, 1.0, 7.0, 9.0],
+              [6.0, 8.0, 3.0, 2.0],
+              [7.0, 8.0, 1.0, 4.0]
+            ]
+          ],
+          type: :f32
+        )
+      ]
+
+      for a <- exact_cases do
+        assert_dfm_matches_evaluator(&Nx.LinAlg.determinant/1, [a], atol: 1.0e-3, rtol: 1.0e-4)
+      end
+
+      # Larger N=16, 32, 64 upper-triangular + row-swap known determinants
+      for n <- [16, 32, 64] do
+        # Upper triangular with diagonal = 1.02 (and negated first entry) -> exact det = -1.02^(n-1)
+        diag_vals = Nx.tensor([-1.0 | List.duplicate(1.02, n - 1)], type: :f32)
+        key = Nx.Random.key(800 + n)
+        {r, _} = Nx.Random.uniform(key, -0.1, 0.1, shape: {n, n}, type: :f32)
+        u_mat = Nx.add(Nx.make_diagonal(diag_vals), Nx.triu(r, k: 1))
+        # Reverse rows to exercise full pivoting: floor(n/2) swaps -> sign = (-1)^floor(n/2)
+        a_perm = Nx.reverse(u_mat, axes: [0])
+        swaps = div(n, 2)
+        swap_sign = if rem(swaps, 2) == 0, do: 1.0, else: -1.0
+        expected = swap_sign * -1.0 * :math.pow(1.02, n - 1)
+
+        for target <- default_targets() do
+          got =
+            Nx.Defn.jit_apply(&Nx.LinAlg.determinant/1, [a_perm],
+              compiler: DarkFlameMaster,
+              device: target
+            )
+
+          assert got.shape == {}
+          assert_all_close(got, Nx.tensor(expected, type: :f32), atol: 1.0e-3, rtol: 1.0e-4)
+        end
+      end
+
+      # Multiple determinant stages in one graph + batched small N=2,3 and large N=8
+      multi_fn = fn a, b ->
+        {Nx.LinAlg.determinant(a), Nx.LinAlg.determinant(b)}
+      end
+
+      b2 = Nx.tensor([[[1.0, 2.0], [3.0, 4.0]], [[2.0, 0.0], [0.0, 3.0]]], type: :f32)
+      b4 = make_batched_spd(820, 4, 4, :f32)
+      assert_dfm_matches_evaluator(multi_fn, [b2, b4], atol: 1.0e-3, rtol: 1.0e-4)
+
+      # Singular N=8 produces exact 0.0
+      sing8 = Nx.put_slice(make_invertible(830, 8, :f32), [3, 0], Nx.broadcast(0.0, {1, 8}))
+
+      for target <- default_targets() do
+        d =
+          Nx.Defn.jit_apply(&Nx.LinAlg.determinant/1, [sing8],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert Nx.to_number(d) == 0.0
+      end
+    end
+  end
+
+  describe "native qr" do
+    test "reduced and complete QR for square, tall, wide, batched, and extreme scales" do
+      shapes = [{1, 1}, {4, 4}, {16, 16}, {32, 32}, {16, 4}, {64, 16}, {4, 16}, {16, 64}]
+
+      for {m, n} <- shapes, mode <- [:reduced, :complete] do
+        key = Nx.Random.key(900 + m * 31 + n)
+        {a, _} = Nx.Random.normal(key, shape: {m, n}, type: :f32)
+        k = min(m, n)
+        q_cols = if mode == :complete, do: m, else: k
+        r_rows = if mode == :complete, do: m, else: k
+
+        for target <- default_targets() do
+          {q, r} =
+            Nx.Defn.jit_apply(fn x -> Nx.LinAlg.qr(x, mode: mode) end, [a],
+              compiler: DarkFlameMaster,
+              device: target
+            )
+
+          assert q.shape == {m, q_cols}
+          assert r.shape == {r_rows, n}
+          assert_all_close(Nx.dot(q, r), a, atol: 5.0e-4, rtol: 5.0e-4)
+
+          assert_all_close(Nx.dot(Nx.transpose(q), q), Nx.eye(q_cols, type: :f32),
+            atol: 5.0e-4,
+            rtol: 5.0e-4
+          )
+
+          assert_all_close(Nx.tril(r, k: -1), Nx.broadcast(0.0, {r_rows, n}), atol: 0.0)
+        end
+      end
+
+      # Exact sign-convention parity vs Evaluator (including already upper-triangular matrices)
+      parity_cases = [
+        {Nx.tensor([[-3, 2, 1], [0, 1, 1], [0, 0, -1]], type: :s32), :reduced},
+        {Nx.tensor([[3.0, 2.0, 1.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+           type: :f32
+         ), :reduced},
+        {Nx.tensor([[3.0, 2.0, 1.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]],
+           type: :f32
+         ), :complete},
+        {Nx.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], type: :f32), :reduced}
+      ]
+
+      for {a, mode} <- parity_cases do
+        assert_dfm_matches_evaluator(fn x -> Nx.LinAlg.qr(x, mode: mode) end, [a],
+          atol: 1.0e-4,
+          rtol: 1.0e-4
+        )
+      end
+
+      # Batched tall and wide
+      key = Nx.Random.key(950)
+      {btall, key} = Nx.Random.normal(key, shape: {4, 12, 5}, type: :f32)
+      {bwide, _} = Nx.Random.normal(key, shape: {4, 5, 12}, type: :f32)
+
+      for {mat, mode} <- [{btall, :reduced}, {btall, :complete}, {bwide, :reduced}],
+          target <- default_targets() do
+        {q, r} =
+          Nx.Defn.jit_apply(fn x -> Nx.LinAlg.qr(x, mode: mode) end, [mat],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        q_cols = elem(q.shape, 2)
+        eye = Nx.broadcast(Nx.eye(q_cols, type: :f32), {4, q_cols, q_cols})
+        assert_all_close(batched_matmul(q, r), mat, atol: 5.0e-4, rtol: 5.0e-4)
+        assert_all_close(batched_matmul(batched_transpose(q), q), eye, atol: 5.0e-4, rtol: 5.0e-4)
+      end
+
+      # Extreme scales (overflow/underflow immunity via column max-abs scaling)
+      base = Nx.tensor([[1.0, 2.0], [3.0, 4.0], [-2.0, 5.0]], type: :f32)
+
+      for scale <- [1.0e20, 1.0e-20], target <- default_targets() do
+        scaled = Nx.multiply(base, scale)
+
+        {q, r} =
+          Nx.Defn.jit_apply(&Nx.LinAlg.qr/1, [scaled],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert_all_close(Nx.dot(Nx.transpose(q), q), Nx.eye(2, type: :f32), atol: 1.0e-5)
+        assert_all_close(Nx.divide(Nx.dot(q, r), scale), base, atol: 1.0e-4, rtol: 1.0e-4)
+      end
+
+      # f64 CPU precision
+      {a64, _} = Nx.Random.normal(Nx.Random.key(970), shape: {24, 10}, type: :f64)
+
+      {q64, r64} =
+        Nx.Defn.jit_apply(fn x -> Nx.LinAlg.qr(x, mode: :complete) end, [a64],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      assert_all_close(Nx.dot(q64, r64), a64, atol: 1.0e-12, rtol: 1.0e-12)
+      assert_all_close(Nx.dot(Nx.transpose(q64), q64), Nx.eye(24, type: :f64), atol: 1.0e-12)
+    end
+  end
+
+  describe "fast full_matrices?: true SVD" do
+    test "tall {256, 16} and wide {16, 256} full SVD are accurate and fast on CPU and GPU" do
+      {tall, _} = Nx.Random.normal(Nx.Random.key(1001), shape: {256, 16}, type: :f32)
+      wide = Nx.transpose(tall)
+
+      for {label, a} <- [{"tall_256x16", tall}, {"wide_16x256", wide}],
+          target <- default_targets() do
+        {m, n} = a.shape
+        k = min(m, n)
+
+        svd_fn =
+          Nx.Defn.jit(fn x -> Nx.LinAlg.svd(x, full_matrices?: true) end,
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        # Warmup
+        {u, s, vt} = svd_fn.(a)
+        assert u.shape == {m, m}
+        assert s.shape == {k}
+        assert vt.shape == {n, n}
+
+        # Reconstruction A == U[:, :k] @ diag(S) @ Vt[:k, :]
+        u_thin = Nx.slice_along_axis(u, 0, k, axis: -1)
+        vt_thin = Nx.slice_along_axis(vt, 0, k, axis: -2)
+        recon = Nx.dot(Nx.multiply(u_thin, Nx.new_axis(s, -2)), vt_thin)
+        assert_all_close(recon, a, atol: 1.0e-3, rtol: 1.0e-3)
+
+        # Full orthonormality: U^T U == I_m and Vt Vt^T == I_n
+        assert_all_close(Nx.dot(Nx.transpose(u), u), Nx.eye(m, type: :f32),
+          atol: 1.0e-3,
+          rtol: 1.0e-3
+        )
+
+        assert_all_close(Nx.dot(vt, Nx.transpose(vt)), Nx.eye(n, type: :f32),
+          atol: 1.0e-3,
+          rtol: 1.0e-3
+        )
+
+        # Verify warm latency avoids the O(M^3) MGS cliff (~60-70 ms before)
+        times_us =
+          for _ <- 1..5 do
+            t0 = System.monotonic_time(:microsecond)
+            {u_w, _s_w, _vt_w} = svd_fn.(a)
+            _ = Nx.backend_transfer(u_w, Nx.BinaryBackend)
+            System.monotonic_time(:microsecond) - t0
+          end
+          |> Enum.sort()
+
+        med_ms = Enum.at(times_us, 2) / 1000.0
+        limit_ms = if target == :cpu, do: 15.0, else: 20.0
+
+        assert med_ms < limit_ms,
+               "expected fast full SVD for #{label} on #{target}, got #{Float.round(med_ms, 2)} ms"
+      end
+    end
+
+    test "rank-deficient tall and batched full SVD preserve exact orthonormality" do
+      key = Nx.Random.key(1050)
+      {lhs, key} = Nx.Random.normal(key, shape: {64, 3}, type: :f32)
+      {rhs, _} = Nx.Random.normal(key, shape: {3, 8}, type: :f32)
+      # Rank-3 matrix of shape {64, 8}
+      rank3 = Nx.dot(lhs, rhs)
+      # Batched where batch 0 is full rank and batch 1 is rank-deficient (zero col)
+      b0 = Nx.Random.normal(Nx.Random.key(1060), shape: {32, 6}, type: :f32) |> elem(0)
+      b1 = Nx.put_slice(b0, [0, 2], Nx.broadcast(0.0, {32, 2}))
+      batched = Nx.stack([b0, b1])
+
+      for target <- default_targets() do
+        {u, s, vt} =
+          Nx.Defn.jit_apply(fn x -> Nx.LinAlg.svd(x, full_matrices?: true) end, [rank3],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        u_thin = Nx.slice_along_axis(u, 0, 8, axis: -1)
+        recon = Nx.dot(Nx.multiply(u_thin, Nx.new_axis(s, -2)), vt)
+        assert_all_close(recon, rank3, atol: 1.0e-3, rtol: 1.0e-3)
+        assert_all_close(Nx.dot(Nx.transpose(u), u), Nx.eye(64, type: :f32), atol: 1.0e-3)
+        assert_all_close(Nx.dot(vt, Nx.transpose(vt)), Nx.eye(8, type: :f32), atol: 1.0e-3)
+
+        {bu, bs, bvt} =
+          Nx.Defn.jit_apply(fn x -> Nx.LinAlg.svd(x, full_matrices?: true) end, [batched],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        bu_thin = Nx.slice_along_axis(bu, 0, 6, axis: -1)
+        brecon = batched_matmul(Nx.multiply(bu_thin, Nx.new_axis(bs, -2)), bvt)
+        assert_all_close(brecon, batched, atol: 1.0e-3, rtol: 1.0e-3)
+
+        eye32 = Nx.broadcast(Nx.eye(32, type: :f32), {2, 32, 32})
+        assert_all_close(batched_matmul(batched_transpose(bu), bu), eye32, atol: 1.0e-3)
+      end
+    end
+  end
+end
