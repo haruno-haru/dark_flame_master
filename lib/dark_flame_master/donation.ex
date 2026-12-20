@@ -359,7 +359,8 @@ defmodule DarkFlameMaster.Donation do
   defp in_place_safe_stage?({:rms_norm, st}, p_id, out_id, root_of, _nodes) do
     out_id == st.out_node and
       root_of.(st.input) == p_id and
-      (st.gamma == nil or root_of.(st.gamma) != p_id)
+      (st.gamma == nil or root_of.(st.gamma) != p_id) and
+      Map.get(st, :input_type, Map.get(st, :type)) == Map.get(st, :type)
   end
 
   defp in_place_safe_stage?({:layer_norm, st}, p_id, out_id, root_of, _nodes) do
@@ -616,6 +617,7 @@ defmodule DarkFlameMaster.Donation do
   defp stage_writes({:custom_window_reduce, st}), do: [st.out_node]
   defp stage_writes({:window_scatter, st}), do: [st.out_node]
   defp stage_writes({:sort, st}), do: [st.out_node]
+  defp stage_writes({:cumulative_scan, st}), do: [st.out_node]
   defp stage_writes({:conv, st}), do: [st.out_node]
   defp stage_writes({:triangular_solve, st}), do: [st.out_node]
   defp stage_writes({:fft, st}), do: [st.out_node]
@@ -702,6 +704,7 @@ defmodule DarkFlameMaster.Donation do
   defp stage_reads({:custom_window_reduce, st}), do: [st.input, st.acc]
   defp stage_reads({:window_scatter, st}), do: [st.input, st.source, st.init_value]
   defp stage_reads({:sort, st}), do: [st.input]
+  defp stage_reads({:cumulative_scan, st}), do: [st.input]
   defp stage_reads({:conv, st}), do: [st.input, st.kernel]
   defp stage_reads({:triangular_solve, st}), do: [st.a, st.b]
   defp stage_reads({:fft, st}), do: [st.input]

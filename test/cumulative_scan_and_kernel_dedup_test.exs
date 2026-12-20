@@ -1,0 +1,403 @@
+defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
+  use ExUnit.Case, async: false
+
+  import Nx.Defn
+
+  alias DarkFlameMaster.{Backend, Graph}
+
+  defmodule ScanOps do
+    defn(cumsum_last(x), do: Nx.cumulative_sum(x, axis: -1))
+    defn(cumsum_axis0(x), do: Nx.cumulative_sum(x, axis: 0))
+    defn(cumsum_mid(x), do: Nx.cumulative_sum(x, axis: 1))
+    defn(cumsum_rev(x), do: Nx.cumulative_sum(x, axis: -1, reverse: true))
+    defn(cumprod_last(x), do: Nx.cumulative_product(x, axis: -1))
+    defn(cumprod_rev(x), do: Nx.cumulative_product(x, axis: 0, reverse: true))
+    defn(cummin_last(x), do: Nx.cumulative_min(x, axis: -1))
+    defn(cummin_rev(x), do: Nx.cumulative_min(x, axis: -1, reverse: true))
+    defn(cummax_last(x), do: Nx.cumulative_max(x, axis: -1))
+    defn(cummax_rev(x), do: Nx.cumulative_max(x, axis: 1, reverse: true))
+    defn(cumsum_add_const(x), do: Nx.add(Nx.cumulative_sum(x, axis: -1), 1.0))
+  end
+
+  defmodule DedupOps do
+    deftransform stack_16_mlp(x, ws) do
+      Enum.reduce(Tuple.to_list(ws), x, fn {g, w1, w2, w3}, h ->
+        mlp_block(h, g, w1, w2, w3)
+      end)
+    end
+
+    defn mlp_block(h, g, w1, w2, w3) do
+      mean_sq = Nx.mean(Nx.pow(h, 2), axes: [-1], keep_axes: true)
+      norm = Nx.multiply(Nx.multiply(h, Nx.rsqrt(Nx.add(mean_sq, 1.0e-5))), g)
+      gate = Nx.dot(norm, [-1], w1, [0])
+      up = Nx.dot(norm, [-1], w2, [0])
+      silu = Nx.multiply(gate, Nx.sigmoid(gate))
+      down = Nx.dot(Nx.multiply(silu, up), [-1], w3, [0])
+      Nx.add(h, down)
+    end
+
+    deftransform stack_4_attn(x, layers) do
+      Enum.reduce(Tuple.to_list(layers), x, fn {wq, wk, wv, wo}, h ->
+        attn_block(h, wq, wk, wv, wo)
+      end)
+    end
+
+    defn attn_block(h, wq, wk, wv, wo) do
+      {b, s, _d} = h.shape
+      q = h |> Nx.dot([-1], wq, [0]) |> Nx.reshape({b, s, 4, 32})
+      k = h |> Nx.dot([-1], wk, [0]) |> Nx.reshape({b, s, 2, 32})
+      v = h |> Nx.dot([-1], wv, [0]) |> Nx.reshape({b, s, 2, 32})
+      k_rep = k |> Nx.new_axis(3) |> Nx.tile([1, 1, 1, 2, 1]) |> Nx.reshape({b, s, 4, 32})
+      v_rep = v |> Nx.new_axis(3) |> Nx.tile([1, 1, 1, 2, 1]) |> Nx.reshape({b, s, 4, 32})
+      qt = Nx.transpose(q, axes: [0, 2, 1, 3])
+      kt = Nx.transpose(k_rep, axes: [0, 2, 1, 3])
+      vt = Nx.transpose(v_rep, axes: [0, 2, 1, 3])
+      scores = Nx.dot(qt, [3], [0, 1], kt, [3], [0, 1]) |> Nx.divide(Nx.sqrt(32.0))
+      causal = Nx.greater_equal(Nx.iota({s, 1}, axis: 0), Nx.iota({1, s}, axis: 1))
+      bias = Nx.select(causal, 0.0, Nx.Constants.min_finite(:f32))
+      masked = Nx.add(scores, bias)
+      mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      ex = Nx.exp(Nx.subtract(masked, mx))
+      probs = Nx.multiply(ex, Nx.divide(1.0, Nx.sum(ex, axes: [-1], keep_axes: true)))
+      out = Nx.dot(probs, [3], [0, 1], vt, [2], [0, 1]) |> Nx.transpose(axes: [0, 2, 1, 3])
+      proj = out |> Nx.reshape({b, s, 128}) |> Nx.dot([-1], wo, [0])
+      Nx.add(h, proj)
+    end
+
+    defn while_dedup_layers(x, ws) do
+      {_, out, _} =
+        while {i = 0, h = x, weights = ws}, i < 2 do
+          next = stack_16_mlp(h, weights)
+          {i + 1, next, weights}
+        end
+
+      out
+    end
+  end
+
+  defp ref_eval(fun, args), do: apply(Nx.Defn.jit(fun, compiler: Nx.Defn.Evaluator), args)
+
+  defp assert_all_close(actual, expected, tol) do
+    a = Nx.as_type(actual, :f32)
+    e = Nx.as_type(expected, :f32)
+    err = Nx.reduce_max(Nx.abs(Nx.subtract(a, e))) |> Nx.to_number()
+    assert err <= tol, "max_abs_err=#{err} exceeded tol=#{tol}"
+  end
+
+  defp build_mlp_weights(num_layers, hdim, ffn, seed) do
+    key = Nx.Random.key(seed)
+
+    {ws_list, _} =
+      Enum.map_reduce(1..num_layers, key, fn _, k ->
+        {g, k} = Nx.Random.normal(k, 1.0, 0.05, shape: {hdim}, type: :f32)
+        {w1, k} = Nx.Random.normal(k, 0.0, 0.03, shape: {hdim, ffn}, type: :f32)
+        {w2, k} = Nx.Random.normal(k, 0.0, 0.03, shape: {hdim, ffn}, type: :f32)
+        {w3, k} = Nx.Random.normal(k, 0.0, 0.03, shape: {ffn, hdim}, type: :f32)
+        {{g, w1, w2, w3}, k}
+      end)
+
+    List.to_tuple(ws_list)
+  end
+
+  describe "native cumulative scan lowering and CPU execution" do
+    test "lowers all four cumulative scan ops to a single native op even at V=151_936" do
+      big = Nx.broadcast(0.0, {2, 151_936})
+      g = DarkFlameMaster.to_graph(&ScanOps.cumsum_last/1, [big])
+      assert [{:cumulative_scan, %{scan_op: :sum, axis: 1, reverse: false}}] = g.stages
+
+      for {fun, expected_op, expected_rev} <- [
+            {&ScanOps.cumsum_rev/1, :sum, true},
+            {&ScanOps.cumprod_last/1, :product, false},
+            {&ScanOps.cummin_last/1, :min, false},
+            {&ScanOps.cummax_rev/1, :max, true}
+          ] do
+        g_op = DarkFlameMaster.to_graph(fun, [Nx.broadcast(1.0, {2, 4, 8})])
+
+        assert [{:cumulative_scan, %{scan_op: ^expected_op, reverse: ^expected_rev}}] =
+                 g_op.stages
+      end
+    end
+
+    test "matches reference across all 4 scan ops, axes, directions, and dtypes on CPU" do
+      key = Nx.Random.key(101)
+      {x_f32, key} = Nx.Random.uniform(key, -2.0, 2.0, shape: {3, 5, 7}, type: :f32)
+      {x_pos, _} = Nx.Random.uniform(key, 0.7, 1.3, shape: {3, 5, 7}, type: :f32)
+
+      for {fun, inp, tol} <- [
+            {&ScanOps.cumsum_last/1, x_f32, 1.0e-5},
+            {&ScanOps.cumsum_axis0/1, x_f32, 1.0e-5},
+            {&ScanOps.cumsum_mid/1, x_f32, 1.0e-5},
+            {&ScanOps.cumsum_rev/1, x_f32, 1.0e-5},
+            {&ScanOps.cumprod_last/1, x_pos, 1.0e-5},
+            {&ScanOps.cumprod_rev/1, x_pos, 1.0e-5},
+            {&ScanOps.cummin_last/1, x_f32, 0.0},
+            {&ScanOps.cummin_rev/1, x_f32, 0.0},
+            {&ScanOps.cummax_last/1, x_f32, 0.0},
+            {&ScanOps.cummax_rev/1, x_f32, 0.0}
+          ] do
+        cpu = Nx.Defn.jit(fun, compiler: DarkFlameMaster, device: :cpu).(inp)
+        assert_all_close(cpu, ref_eval(fun, [inp]), tol)
+      end
+
+      for {type, vals, tol} <- [
+            {:f64, [[1.25, -0.5, 3.0, 0.125]], 1.0e-12},
+            {:f16, [[1.0, -0.5, 2.0, 0.25]], 1.0e-2},
+            {:bf16, [[1.0, -0.5, 2.0, 0.25]], 2.0e-2},
+            {:s32, [[1, -2, 5, 3, -4]], 0.0},
+            {:s64, [[10, -20, 50, 30, -40]], 0.0},
+            {:u8, [[1, 2, 3, 4, 5]], 0.0}
+          ] do
+        t = Nx.tensor(vals, type: type)
+        cpu = Nx.Defn.jit(&ScanOps.cumsum_last/1, compiler: DarkFlameMaster, device: :cpu).(t)
+        assert cpu.type == Nx.Type.normalize!(type)
+        assert_all_close(cpu, ref_eval(&ScanOps.cumsum_last/1, [t]), tol)
+      end
+    end
+
+    test "preserves NaN propagation, 1-element axis, 0-size tensor, dynamic dims, and large N on CPU" do
+      nan_t = Nx.tensor([[1.0, :nan, 0.5, 2.0], [3.0, 2.0, :nan, 1.0]], type: :f32)
+
+      for fun <- [&ScanOps.cummin_last/1, &ScanOps.cummax_last/1, &ScanOps.cummin_rev/1] do
+        cpu = Nx.Defn.jit(fun, compiler: DarkFlameMaster, device: :cpu).(nan_t)
+        ref = ref_eval(fun, [nan_t])
+        assert Nx.to_flat_list(Nx.is_nan(cpu)) == Nx.to_flat_list(Nx.is_nan(ref))
+        clean_cpu = Nx.select(Nx.is_nan(cpu), 0.0, cpu)
+        clean_ref = Nx.select(Nx.is_nan(ref), 0.0, ref)
+        assert_all_close(clean_cpu, clean_ref, 0.0)
+      end
+
+      # 1-element scan axis
+      one = Nx.tensor([[4.0], [-2.0]], type: :f32)
+
+      assert_all_close(
+        Nx.Defn.jit(&ScanOps.cumsum_last/1, compiler: DarkFlameMaster, device: :cpu).(one),
+        one,
+        0.0
+      )
+
+      # 0-size scan axis
+      empty = Nx.broadcast(Nx.tensor(0.0, type: :f32), {2, 0})
+
+      empty_out =
+        Nx.Defn.jit(&ScanOps.cumsum_last/1, compiler: DarkFlameMaster, device: :cpu).(empty)
+
+      assert empty_out.shape == {2, 0}
+
+      # Symbolic dynamic scan dimension (0 recompiles)
+      dyn_fn =
+        DarkFlameMaster.jit(&ScanOps.cumsum_last/1,
+          device: :cpu,
+          dynamic: [{0, 1, :n}]
+        )
+
+      for n <- [4, 17, 64] do
+        inp = Nx.iota({2, n}, type: :f32)
+        assert_all_close(dyn_fn.(inp), ref_eval(&ScanOps.cumsum_last/1, [inp]), 1.0e-4)
+      end
+
+      # Large N=16384 f32 scan (verifies high-precision accumulator on CPU)
+      big = Nx.divide(Nx.iota({2, 16_384}, type: :f32), 16_384.0)
+      big_cpu = Nx.Defn.jit(&ScanOps.cumsum_last/1, compiler: DarkFlameMaster, device: :cpu).(big)
+      assert_all_close(big_cpu, ref_eval(&ScanOps.cumsum_last/1, [big]), 1.0e-2)
+
+      # Eager Backend dispatch
+      eager_t = Nx.tensor([[1.0, 2.0, 3.0, 4.0]], backend: {Backend, device: :cpu})
+      eager_out = Nx.cumulative_sum(eager_t, axis: -1)
+      assert_all_close(eager_out, Nx.tensor([[1.0, 3.0, 6.0, 10.0]]), 1.0e-6)
+    end
+  end
+
+  describe "cross-layer kernel deduplication on CPU" do
+    test "deduplicates repeated 16-layer Transformer blocks on CPU with exact parity" do
+      key = Nx.Random.key(7)
+      {x, _} = Nx.Random.normal(key, 0.0, 0.5, shape: {2, 16, 64}, type: :f32)
+      ws = build_mlp_weights(16, 64, 128, 17)
+
+      g = DarkFlameMaster.to_graph(&DedupOps.stack_16_mlp/2, [x, ws], device: :cpu)
+
+      exec_count =
+        g |> Graph.all_stages() |> Enum.reject(&match?({:view_alias, _}, &1)) |> length()
+
+      cpu_mojo = DarkFlameMaster.to_mojo(&DedupOps.stack_16_mlp/2, [x, ws], device: :cpu)
+      dedup_defs = Regex.scan(~r/^def _cpu_stage_dedup_/m, cpu_mojo) |> length()
+      dedup_calls = Regex.scan(~r/^\s+(?:if )?_cpu_stage_dedup_/m, cpu_mojo) |> length()
+
+      assert exec_count >= 80
+      assert dedup_defs > 0 and dedup_defs <= 10
+      assert dedup_calls >= 64
+
+      ref = ref_eval(&DedupOps.stack_16_mlp/2, [x, ws])
+      cpu = Nx.Defn.jit(&DedupOps.stack_16_mlp/2, compiler: DarkFlameMaster, device: :cpu).(x, ws)
+      assert_all_close(cpu, ref, 1.0e-4)
+
+      # Parallel-pool size (>= 32_768 elements per stage)
+      {x_big, _} = Nx.Random.normal(Nx.Random.key(9), 0.0, 0.5, shape: {4, 64, 128}, type: :f32)
+      ws_big = build_mlp_weights(4, 128, 256, 29)
+      ref_big = ref_eval(&DedupOps.stack_16_mlp/2, [x_big, ws_big])
+
+      cpu_big =
+        Nx.Defn.jit(&DedupOps.stack_16_mlp/2, compiler: DarkFlameMaster, device: :cpu).(
+          x_big,
+          ws_big
+        )
+
+      assert_all_close(cpu_big, ref_big, 1.0e-4)
+
+      # Deduplication inside a while loop
+      ws4 = build_mlp_weights(4, 64, 128, 31)
+      ref_w = ref_eval(&DedupOps.while_dedup_layers/2, [x, ws4])
+
+      cpu_w =
+        Nx.Defn.jit(&DedupOps.while_dedup_layers/2, compiler: DarkFlameMaster, device: :cpu).(
+          x,
+          ws4
+        )
+
+      assert_all_close(cpu_w, ref_w, 1.0e-4)
+    end
+  end
+
+  describe "native cumulative scan on GPU" do
+    @describetag :gpu
+    test "matches reference across ops, axes, reverse, dtypes, NaN, dynamic dims, and large N=16384" do
+      key = Nx.Random.key(202)
+      {x_f32, key} = Nx.Random.uniform(key, -2.0, 2.0, shape: {3, 5, 7}, type: :f32)
+      {x_pos, _} = Nx.Random.uniform(key, 0.7, 1.3, shape: {3, 5, 7}, type: :f32)
+
+      for {fun, inp, tol} <- [
+            {&ScanOps.cumsum_last/1, x_f32, 1.0e-5},
+            {&ScanOps.cumsum_axis0/1, x_f32, 1.0e-5},
+            {&ScanOps.cumsum_mid/1, x_f32, 1.0e-5},
+            {&ScanOps.cumsum_rev/1, x_f32, 1.0e-5},
+            {&ScanOps.cumprod_last/1, x_pos, 1.0e-5},
+            {&ScanOps.cumprod_rev/1, x_pos, 1.0e-5},
+            {&ScanOps.cummin_last/1, x_f32, 0.0},
+            {&ScanOps.cummin_rev/1, x_f32, 0.0},
+            {&ScanOps.cummax_last/1, x_f32, 0.0},
+            {&ScanOps.cummax_rev/1, x_f32, 0.0}
+          ] do
+        gpu = Nx.Defn.jit(fun, compiler: DarkFlameMaster, device: :gpu).(inp)
+        assert_all_close(gpu, ref_eval(fun, [inp]), tol)
+      end
+
+      for {type, vals, tol} <- [
+            {:f16, [[1.0, -0.5, 2.0, 0.25]], 1.0e-2},
+            {:bf16, [[1.0, -0.5, 2.0, 0.25]], 2.0e-2},
+            {:s32, [[1, -2, 5, 3, -4]], 0.0},
+            {:s64, [[10, -20, 50, 30, -40]], 0.0}
+          ] do
+        t = Nx.tensor(vals, type: type)
+        gpu = Nx.Defn.jit(&ScanOps.cumsum_last/1, compiler: DarkFlameMaster, device: :gpu).(t)
+        assert gpu.type == Nx.Type.normalize!(type)
+        assert_all_close(gpu, ref_eval(&ScanOps.cumsum_last/1, [t]), tol)
+      end
+
+      # NaN propagation on GPU
+      nan_t = Nx.tensor([[1.0, :nan, 0.5, 2.0], [3.0, 2.0, :nan, 1.0]], type: :f32)
+
+      gpu_min =
+        Nx.Defn.jit(&ScanOps.cummin_last/1, compiler: DarkFlameMaster, device: :gpu).(nan_t)
+
+      ref_min = ref_eval(&ScanOps.cummin_last/1, [nan_t])
+      assert Nx.to_flat_list(Nx.is_nan(gpu_min)) == Nx.to_flat_list(Nx.is_nan(ref_min))
+
+      # Large N=16384 triggers block-parallel GPU scan
+      big = Nx.divide(Nx.iota({2, 16_384}, type: :f32), 16_384.0)
+      gpu_big = Nx.Defn.jit(&ScanOps.cumsum_last/1, compiler: DarkFlameMaster, device: :gpu).(big)
+      assert_all_close(gpu_big, ref_eval(&ScanOps.cumsum_last/1, [big]), 1.0e-2)
+
+      # Large reverse scan N=2048
+      big_rev = Nx.divide(Nx.iota({4, 2048}, type: :f32), 2048.0)
+
+      gpu_rev =
+        Nx.Defn.jit(&ScanOps.cumsum_rev/1, compiler: DarkFlameMaster, device: :gpu).(big_rev)
+
+      assert_all_close(gpu_rev, ref_eval(&ScanOps.cumsum_rev/1, [big_rev]), 1.0e-2)
+
+      # Dynamic symbolic scan length spanning both serial (<256) and block-parallel (>=256) paths
+      dyn_gpu =
+        DarkFlameMaster.jit(&ScanOps.cumsum_last/1,
+          device: :gpu,
+          dynamic: [{0, 1, :n}]
+        )
+
+      for n <- [16, 512, 2048] do
+        inp = Nx.divide(Nx.iota({2, n}, type: :f32), n * 1.0)
+        assert_all_close(dyn_gpu.(inp), ref_eval(&ScanOps.cumsum_last/1, [inp]), 1.0e-2)
+      end
+
+      # Buffer donation safety on cumulative_scan
+      g_don = DarkFlameMaster.to_graph(&ScanOps.cumsum_add_const/1, [big], device: :gpu)
+      assert Enum.any?(g_don.stages, &match?({:cumulative_scan, _}, &1))
+
+      gpu_don =
+        Nx.Defn.jit(&ScanOps.cumsum_add_const/1, compiler: DarkFlameMaster, device: :gpu).(big)
+
+      assert_all_close(gpu_don, ref_eval(&ScanOps.cumsum_add_const/1, [big]), 1.0e-2)
+    end
+  end
+
+  describe "cross-layer kernel deduplication on GPU" do
+    @describetag :gpu
+    test "collapses 16-layer MLP and 4-layer FlashAttention kernels and DeviceFunction cache slots" do
+      key = Nx.Random.key(77)
+      {x, _} = Nx.Random.normal(key, 0.0, 0.5, shape: {2, 16, 64}, type: :f32)
+      ws = build_mlp_weights(16, 64, 128, 79)
+
+      g = DarkFlameMaster.to_graph(&DedupOps.stack_16_mlp/2, [x, ws], device: :gpu)
+
+      exec_count =
+        g |> Graph.all_stages() |> Enum.reject(&match?({:view_alias, _}, &1)) |> length()
+
+      gpu_mojo = DarkFlameMaster.to_mojo(&DedupOps.stack_16_mlp/2, [x, ws], device: :gpu)
+
+      gpu_defs = Regex.scan(~r/^def _gpu_stage_/m, gpu_mojo) |> length()
+      gpu_cached = Regex.scan(~r/ctx\.compile_function\[/m, gpu_mojo) |> length()
+
+      assert exec_count >= 80
+      assert gpu_defs <= 8
+      assert gpu_cached <= 8
+
+      ref = ref_eval(&DedupOps.stack_16_mlp/2, [x, ws])
+
+      gpu =
+        Nx.Defn.jit(&DedupOps.stack_16_mlp/2,
+          compiler: DarkFlameMaster,
+          device: :gpu,
+          allow_tf32: false
+        ).(x, ws)
+
+      assert_all_close(gpu, ref, 1.0e-4)
+
+      # Verify FlashAttention host dispatch deduplication across 4 identical GQA attention blocks
+      {x_a, k2} = Nx.Random.normal(Nx.Random.key(83), 0.0, 0.5, shape: {2, 32, 128}, type: :f32)
+
+      {layers_list, _} =
+        Enum.map_reduce(1..4, k2, fn _, k ->
+          {wq, k} = Nx.Random.normal(k, 0.0, 0.05, shape: {128, 128}, type: :f32)
+          {wk, k} = Nx.Random.normal(k, 0.0, 0.05, shape: {128, 64}, type: :f32)
+          {wv, k} = Nx.Random.normal(k, 0.0, 0.05, shape: {128, 64}, type: :f32)
+          {wo, k} = Nx.Random.normal(k, 0.0, 0.05, shape: {128, 128}, type: :f32)
+          {{wq, wk, wv, wo}, k}
+        end)
+
+      layers = List.to_tuple(layers_list)
+      g_attn = DarkFlameMaster.to_graph(&DedupOps.stack_4_attn/2, [x_a, layers], device: :gpu)
+      assert Enum.count(g_attn.stages, &match?({:flash_attention, %{kv_heads: 2}}, &1)) == 4
+
+      attn_mojo = DarkFlameMaster.to_mojo(&DedupOps.stack_4_attn/2, [x_a, layers], device: :gpu)
+      assert length(Regex.scan(~r/^def _gpu_dispatch_dedup_/m, attn_mojo)) >= 1
+
+      ref_a = ref_eval(&DedupOps.stack_4_attn/2, [x_a, layers])
+
+      gpu_a =
+        Nx.Defn.jit(&DedupOps.stack_4_attn/2,
+          compiler: DarkFlameMaster,
+          device: :gpu,
+          allow_tf32: false
+        ).(x_a, layers)
+
+      assert_all_close(gpu_a, ref_a, 2.0e-3)
+    end
+  end
+end

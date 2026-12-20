@@ -1729,7 +1729,9 @@ defmodule DarkFlameMaster.Dynamic do
           :group_size,
           :mode,
           :x_mode,
-          :sorted_indices
+          :sorted_indices,
+          :scan_op,
+          :reverse
         ] do
       if Map.get(nb, key) != Map.get(no, key) do
         raise ArgumentError,
@@ -1859,7 +1861,8 @@ defmodule DarkFlameMaster.Dynamic do
         out_shape = solve_shape_axes!(probe_nodes, points, op)
         {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
 
-      op when op in [:window_scatter_max, :window_scatter_min, :sort, :argsort] ->
+      op
+      when op in [:window_scatter_max, :window_scatter_min, :sort, :argsort, :cumulative_scan] ->
         [cid | _] = base.args
         sym_shape = Map.fetch!(sym_nodes, cid).shape
         {%{base | shape: sym_shape}, []}

@@ -673,9 +673,61 @@ defmodule DarkFlameMaster.Backend do
     |> clear_donatable_deep()
   end
 
+  def block(%Nx.Block.CumulativeSum{axis: axis, reverse: rev} = spec, output, [tensor], fun) do
+    run_eager_cumulative_scan(:sum, axis, rev, spec, output, tensor, fun)
+  end
+
+  def block(%Nx.Block.CumulativeProduct{axis: axis, reverse: rev} = spec, output, [tensor], fun) do
+    run_eager_cumulative_scan(:product, axis, rev, spec, output, tensor, fun)
+  end
+
+  def block(%Nx.Block.CumulativeMin{axis: axis, reverse: rev} = spec, output, [tensor], fun) do
+    run_eager_cumulative_scan(:min, axis, rev, spec, output, tensor, fun)
+  end
+
+  def block(%Nx.Block.CumulativeMax{axis: axis, reverse: rev} = spec, output, [tensor], fun) do
+    run_eager_cumulative_scan(:max, axis, rev, spec, output, tensor, fun)
+  end
+
   def block(struct, _output, args, fun) do
     safe_args = clear_donatable_deep(args)
     apply(fun, [struct | safe_args]) |> clear_donatable_deep()
+  end
+
+  defp run_eager_cumulative_scan(scan_op, axis, rev, spec, %T{} = out, %T{} = tensor, fun) do
+    {device, _device_id} = target = infer_target([tensor])
+    size = Types.shape_size(out.shape)
+
+    cond do
+      size == 0 ->
+        empty_tensor(out, target)
+
+      tuple_size(tensor.shape) >= 1 and tensor.type == out.type and
+        not Types.complex_type?(tensor.type) and not Types.fp8_type?(tensor.type) ->
+        Types.validate_target_type!(tensor.type, device)
+        rank = tuple_size(tensor.shape)
+        dims = Tuple.to_list(tensor.shape)
+        norm_ax = normalize_axis(axis, rank)
+        {o, s, i} = split_3d_axis(dims, norm_ax)
+
+        res =
+          run_eager_plan(
+            {:cumulative_scan_3d, scan_op, tensor.type, !!rev},
+            [view_tensor(tensor, {o, s, i})],
+            target
+          )
+
+        wrap_out(out, res.data)
+
+      true ->
+        safe_args = clear_donatable_deep([tensor])
+        apply(fun, [spec | safe_args]) |> clear_donatable_deep()
+    end
+  end
+
+  defp run_eager_cumulative_scan(_scan_op, _axis, _rev, spec, _out, tensor, fun) do
+    safe_args = clear_donatable_deep([tensor])
+    apply(fun, [spec | safe_args]) |> clear_donatable_deep()
   end
 
   defp prepare_custom_kernel_block_args(args, _spec, false), do: clear_donatable_deep(args)
@@ -2094,6 +2146,19 @@ defmodule DarkFlameMaster.Backend do
     end
 
     {fun, [DarkFlameMaster.dyn({:o, :r, :i}, type)]}
+  end
+
+  defp eager_spec_definition({:cumulative_scan_3d, scan_op, type, rev}) do
+    nx_fn =
+      case scan_op do
+        :sum -> &Nx.cumulative_sum/2
+        :product -> &Nx.cumulative_product/2
+        :min -> &Nx.cumulative_min/2
+        :max -> &Nx.cumulative_max/2
+      end
+
+    fun = fn x -> nx_fn.(x, axis: 1, reverse: rev) end
+    {fun, [DarkFlameMaster.dyn({:o, :s, :i}, type)]}
   end
 
   defp eager_spec_definition({:transpose, axes, type}) do

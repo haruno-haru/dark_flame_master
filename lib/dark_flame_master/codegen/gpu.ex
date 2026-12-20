@@ -38,7 +38,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.map(&emit_stage_kernel(&1, graph.nodes, scratch, cg_ctx))
       |> Enum.unzip()
 
-    launches_blob = Enum.join(launch_stmts, "\n")
+    {kernel_defs, launch_stmts} = deduplicate_gpu_kernels(kernel_defs, launch_stmts)
+    {launch_stmts, dispatch_dedup_defs} = deduplicate_gpu_host_launches(launch_stmts, graph.nodes)
+
+    launches_blob =
+      if dispatch_dedup_defs == "",
+        do: Enum.join(launch_stmts, "\n"),
+        else: Enum.join(launch_stmts, "\n") <> "\n" <> dispatch_dedup_defs
 
     helper_kernels =
       [
@@ -184,6 +190,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ),
         if(String.contains?(launches_blob, "_dfm_gpu_add_buffers["),
           do: emit_gpu_add_buffers_helper()
+        ),
+        if(
+          String.contains?(launches_blob, "_dfm_gpu_cumscan_serial[") or
+            String.contains?(launches_blob, "_dfm_gpu_cumscan_block["),
+          do: emit_gpu_cumscan_helpers()
         )
       ]
       |> Enum.reject(&is_nil/1)
@@ -275,7 +286,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     fa_masks =
       [
         if(String.contains?(launches_blob, "CausalMask()"), do: "CausalMask"),
-        if(String.contains?(launches_blob, "NullMask()"), do: "NullMask")
+        if(String.contains?(launches_blob, "NullMask()"), do: "NullMask"),
+        if(String.contains?(launches_blob, "MaterializedMask("), do: "MaterializedMask")
       ]
       |> Enum.reject(&is_nil/1)
 
@@ -293,6 +305,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
          if(String.contains?(kernels_code, "iota["), do: ["iota"], else: []))
       |> Enum.uniq()
       |> Enum.sort()
+
+    uses_tile_layout? = String.contains?(launches_blob, "TileLayout(")
+
+    tile_layout_import =
+      if uses_tile_layout?, do: "from layout.tile_tensor import Layout as TileLayout", else: nil
 
     uses_coord? = Regex.match?(~r/\bCoord\b/, launches_blob)
 
@@ -397,6 +414,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           if(uses_accel_arch?, do: "from std.sys.info import _accelerator_arch"),
           if(utils_syms != [], do: "from std.utils import #{Enum.join(utils_syms, ", ")}"),
           layout_import,
+          tile_layout_import,
           apple_mm_import,
           if(uses_matmul_fn?, do: "from linalg.matmul import matmul"),
           if(uses_bmm_fn?, do: "from linalg.bmm import batched_matmul"),
@@ -428,7 +446,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     lifecycle_fns =
       emit_lifecycle_entry(graph, launch_stmts, scratch, cached_kernels, scalar_only_ids)
 
-    [imports, helper_defs, kernels_code, state_struct, lifecycle_fns]
+    [imports, helper_defs, kernels_code, state_struct, dispatch_dedup_defs, lifecycle_fns]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
   end
@@ -1328,6 +1346,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_writes({:custom_window_reduce, st}), do: [st.out_node]
   defp stage_writes({:window_scatter, st}), do: [st.out_node]
   defp stage_writes({:sort, st}), do: [st.out_node]
+  defp stage_writes({:cumulative_scan, st}), do: [st.out_node]
   defp stage_writes({:conv, st}), do: [st.out_node]
   defp stage_writes({:triangular_solve, st}), do: [st.out_node]
   defp stage_writes({:fft, st}), do: [st.out_node]
@@ -1393,6 +1412,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp stage_reads({:custom_window_reduce, st}), do: [st.input, st.acc]
   defp stage_reads({:window_scatter, st}), do: [st.input, st.source, st.init_value]
   defp stage_reads({:sort, st}), do: [st.input]
+  defp stage_reads({:cumulative_scan, st}), do: [st.input]
   defp stage_reads({:conv, st}), do: [st.input, st.kernel]
   defp stage_reads({:triangular_solve, st}), do: [st.a, st.b]
   defp stage_reads({:fft, st}), do: [st.input]
@@ -1628,6 +1648,369 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kept_rev |> Enum.reverse() |> Enum.join("\n")
   end
 
+  defp order_inputs_by_appearance(nodes, input_ids) do
+    input_set = MapSet.new(input_ids)
+
+    seen_in_order =
+      nodes
+      |> Enum.flat_map(& &1.args)
+      |> Enum.filter(&MapSet.member?(input_set, &1))
+      |> Enum.uniq()
+
+    seen_set = MapSet.new(seen_in_order)
+    remaining = Enum.reject(input_ids, &MapSet.member?(seen_set, &1))
+    seen_in_order ++ remaining
+  end
+
+  defp deduplicate_gpu_kernels(kernel_defs, launch_stmts) do
+    blocks =
+      kernel_defs
+      |> Enum.flat_map(&split_top_level_gpu_defs/1)
+
+    {kept_rev, _seen, rename_map} =
+      Enum.reduce(blocks, {[], %{}, %{}}, fn block, {kept, seen, renames} ->
+        case canonicalize_gpu_kernel_def(block) do
+          {:ok, kname, hash} ->
+            case Map.fetch(seen, hash) do
+              {:ok, canon_kname} ->
+                {kept, seen, Map.put(renames, kname, canon_kname)}
+
+              :error ->
+                {[block | kept], Map.put(seen, hash, kname), renames}
+            end
+
+          :skip ->
+            {[block | kept], seen, renames}
+        end
+      end)
+
+    kept_defs = Enum.reverse(kept_rev)
+
+    if map_size(rename_map) == 0 do
+      {kept_defs, launch_stmts}
+    else
+      rewritten_launches = Enum.map(launch_stmts, &rewrite_gpu_kernel_names(&1, rename_map))
+      {kept_defs, rewritten_launches}
+    end
+  end
+
+  defp split_top_level_gpu_defs(""), do: []
+
+  defp split_top_level_gpu_defs(src) do
+    src
+    |> String.trim()
+    |> case do
+      "" ->
+        []
+
+      trimmed ->
+        Regex.split(~r/\n\n(?=(?:def |struct |@|comptime ))/, trimmed)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+    end
+  end
+
+  defp canonicalize_gpu_kernel_def(block) do
+    case Regex.run(
+           ~r/\Adef\s+((?:_gpu_stage_|_gpu_fa_sm_)[A-Za-z0-9_]+)\((.*?)\):\n(.*)\z/s,
+           block
+         ) do
+      [_, kname, params_str, body_str] ->
+        param_lines =
+          params_str
+          |> String.split("\n")
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == ""))
+
+        parsed_params =
+          Enum.reduce_while(param_lines, [], fn line, acc ->
+            case Regex.run(~r/\A([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+?)\s*,?\z/, line) do
+              [_, pname, ptype] -> {:cont, [{pname, ptype} | acc]}
+              _ -> {:halt, :error}
+            end
+          end)
+
+        case parsed_params do
+          :error ->
+            :skip
+
+          rev_params ->
+            params = Enum.reverse(rev_params)
+
+            kwarg_names =
+              Regex.scan(~r/[(\[,]\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/, body_str)
+              |> MapSet.new(fn [_, k] -> k end)
+
+            param_map =
+              params
+              |> Enum.with_index()
+              |> Enum.reduce(%{}, fn {{pname, _ptype}, idx}, acc ->
+                if MapSet.member?(kwarg_names, pname),
+                  do: acc,
+                  else: Map.put(acc, pname, "_p#{idx}")
+              end)
+
+            canon_params =
+              Enum.map_join(params, "\n", fn {pname, ptype} ->
+                "    #{Map.get(param_map, pname, pname)}: #{ptype},"
+              end)
+
+            local_names =
+              Regex.scan(
+                ~r/\b(?:var|comptime|def|for)\s+(?!if\b|for\b)([A-Za-z_][A-Za-z0-9_]*)\b/,
+                body_str
+              )
+              |> Enum.map(fn [_, lname] -> lname end)
+              |> Enum.uniq()
+              |> Enum.reject(&(Map.has_key?(param_map, &1) or MapSet.member?(kwarg_names, &1)))
+
+            local_map =
+              local_names
+              |> Enum.with_index()
+              |> Map.new(fn {lname, idx} -> {lname, "_l#{idx}"} end)
+
+            rename_map = Map.merge(local_map, param_map)
+
+            stripped_body =
+              body_str
+              |> String.replace(~r/^\s*#.*$/m, "")
+
+            canon_body =
+              Regex.replace(
+                ~r/"(?:\\.|[^"\\])*"|(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])/,
+                stripped_body,
+                fn
+                  full, "" -> full
+                  full, ident -> Map.get(rename_map, ident, full)
+                end
+              )
+
+            hash = :crypto.hash(:sha256, canon_params <> "\n---\n" <> canon_body)
+            {:ok, kname, hash}
+        end
+
+      _ ->
+        :skip
+    end
+  end
+
+  defp rewrite_gpu_kernel_names(stmt, rename_map) do
+    Regex.replace(
+      ~r/(?<![A-Za-z0-9_])((?:_gpu_stage_|_gpu_fa_sm_)[A-Za-z0-9_]+)(?![A-Za-z0-9_])/,
+      stmt,
+      fn full, name -> Map.get(rename_map, name, full) end
+    )
+  end
+
+  defp deduplicate_gpu_host_launches(launch_stmts, all_nodes) do
+    analyzed =
+      Enum.map(launch_stmts, fn stmt ->
+        case analyze_gpu_host_launch(stmt, all_nodes) do
+          {:ok, info} -> {:cand, stmt, info}
+          :skip -> {:raw, stmt}
+        end
+      end)
+
+    counts =
+      Enum.reduce(analyzed, %{}, fn
+        {:cand, _stmt, %{hash: h}}, acc -> Map.update(acc, h, 1, &(&1 + 1))
+        _, acc -> acc
+      end)
+
+    {rewritten_stmts, {helpers_rev, _assigned}} =
+      Enum.map_reduce(analyzed, {[], %{}}, fn
+        {:raw, stmt}, acc ->
+          {stmt, acc}
+
+        {:cand, stmt, info}, {helpers, assigned} = acc ->
+          if Map.get(counts, info.hash, 0) < 2 do
+            {stmt, acc}
+          else
+            {fn_name, new_acc} =
+              case Map.fetch(assigned, info.hash) do
+                {:ok, existing} ->
+                  {existing, acc}
+
+                :error ->
+                  idx = map_size(assigned)
+                  name = "_gpu_dispatch_dedup_#{idx}"
+                  helper = emit_gpu_dispatch_dedup_helper(name, info)
+                  {name, {[helper | helpers], Map.put(assigned, info.hash, name)}}
+              end
+
+            call = "        #{fn_name}(#{Enum.join(info.call_args, ", ")})"
+            {call, new_acc}
+          end
+      end)
+
+    dispatch_defs =
+      helpers_rev
+      |> Enum.reverse()
+      |> Enum.join("\n\n")
+
+    {rewritten_stmts, dispatch_defs}
+  end
+
+  defp analyze_gpu_host_launch(stmt, all_nodes) do
+    heavy? =
+      String.contains?(stmt, "flash_attention(") or
+        String.contains?(stmt, "mha_gpu_naive(") or
+        String.contains?(stmt, "matmul[") or
+        String.contains?(stmt, "matmul(") or
+        String.contains?(stmt, "batched_matmul(") or
+        String.contains?(stmt, "enqueue_apple_matmul_8x8[") or
+        String.contains?(stmt, "vendor_blas.") or
+        String.contains?(stmt, "vendor_matmul[")
+
+    unsafe? =
+      String.contains?(strip_comptime_if_blocks(stmt), "enqueue_function") or
+        String.contains?(stmt, "DeviceBuffer") or
+        String.contains?(stmt, "while ") or
+        String.contains?(stmt, "if _cpred_") or
+        String.contains?(stmt, "_sc_on_dev_") or
+        String.contains?(stmt, "_sptr") or
+        Regex.match?(~r/\bvar\s+d_\d+\b/, stmt)
+
+    if not heavy? or unsafe? do
+      :skip
+    else
+      # Ensure every d_<id> is only used via d_<id>.unsafe_ptr()
+      bare_d? = Regex.match?(~r/(?<![A-Za-z0-9_.])d_\d+\b(?!\.unsafe_ptr\(\))/, stmt)
+
+      buf_ids =
+        Regex.scan(~r/(?<![A-Za-z0-9_.])d_(\d+)\.unsafe_ptr\(\)/, stmt)
+        |> Enum.map(fn [_, id_str] -> String.to_integer(id_str) end)
+        |> Enum.uniq()
+
+      if bare_d? or buf_ids == [] or not Enum.all?(buf_ids, &Map.has_key?(all_nodes, &1)) do
+        :skip
+      else
+        dim_ids =
+          Regex.scan(~r/(?<![A-Za-z0-9_.])_dim_(\d+)(?![A-Za-z0-9_])/, stmt)
+          |> Enum.map(fn [_, id_str] -> String.to_integer(id_str) end)
+          |> Enum.uniq()
+
+        warmed_ids =
+          Regex.scan(~r/\bst\[\]\._fa_warmed_(\d+)\b/, stmt)
+          |> Enum.map(fn [_, id_str] -> String.to_integer(id_str) end)
+          |> Enum.uniq()
+
+        uses_st? = length(warmed_ids) == 1
+        first_warmed = List.first(warmed_ids)
+
+        if length(warmed_ids) > 1 or
+             (not uses_st? and Regex.match?(~r/(?<![A-Za-z0-9_.])st\b/, stmt)) do
+          :skip
+        else
+          # Dedent 4 spaces (8 -> 4)
+          lines = String.split(stmt, "\n")
+
+          if Enum.all?(lines, fn l -> l == "" or String.starts_with?(l, "        ") end) do
+            dedented =
+              Enum.map_join(lines, "\n", fn
+                "" -> ""
+                <<"    ", rest::binary>> -> rest
+              end)
+
+            buf_ren =
+              buf_ids
+              |> Enum.with_index()
+              |> Map.new(fn {id, idx} -> {id, "_p#{idx}"} end)
+
+            dim_ren =
+              dim_ids
+              |> Enum.with_index()
+              |> Map.new(fn {id, idx} -> {"_dim_#{id}", "_d#{idx}"} end)
+
+            kwarg_names =
+              Regex.scan(~r/[(\[,]\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/, dedented)
+              |> MapSet.new(fn [_, k] -> k end)
+
+            local_names =
+              Regex.scan(
+                ~r/\b(?:var|comptime|for)\s+(?!if\b|for\b)([A-Za-z_][A-Za-z0-9_]*)\b/,
+                dedented
+              )
+              |> Enum.map(fn [_, lname] -> lname end)
+              |> Enum.uniq()
+              |> Enum.reject(&MapSet.member?(kwarg_names, &1))
+
+            local_ren =
+              local_names
+              |> Enum.with_index()
+              |> Map.new(fn {lname, idx} -> {lname, "_l#{idx}"} end)
+
+            body_bufs =
+              Regex.replace(
+                ~r/(?<![A-Za-z0-9_.])d_(\d+)\.unsafe_ptr\(\)/,
+                dedented,
+                fn _full, id_str -> Map.fetch!(buf_ren, String.to_integer(id_str)) end
+              )
+
+            id_ren = Map.merge(local_ren, dim_ren)
+
+            body_canon =
+              Regex.replace(
+                ~r/"(?:\\.|[^"\\])*"|(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])/,
+                body_bufs,
+                fn
+                  full, "" -> full
+                  full, ident -> Map.get(id_ren, ident, full)
+                end
+              )
+
+            hash_body =
+              if uses_st? do
+                String.replace(body_canon, "_fa_warmed_#{first_warmed}", "_fa_warmed_CANON")
+              else
+                body_canon
+              end
+
+            params =
+              ["    ctx: Pointer[DeviceContext[], MutAnyOrigin],"] ++
+                if(uses_st?, do: ["    st: Pointer[_DfmGpuState, MutAnyOrigin],"], else: []) ++
+                Enum.with_index(buf_ids, fn id, idx ->
+                  sc = Types.buffer_scalar(Map.fetch!(all_nodes, id).type)
+                  "    _p#{idx}: Pointer[#{sc}, MutAnyOrigin],"
+                end) ++
+                Enum.with_index(dim_ids, fn _id, idx ->
+                  "    _d#{idx}: Int64,"
+                end)
+
+            call_args =
+              ["ctx"] ++
+                if(uses_st?, do: ["st"], else: []) ++
+                Enum.map(buf_ids, &"d_#{&1}.unsafe_ptr()") ++
+                Enum.map(dim_ids, &"_dim_#{&1}")
+
+            sig = Enum.join(params, "\n") <> "\n---\n" <> hash_body
+
+            {:ok,
+             %{
+               hash: :crypto.hash(:sha256, sig),
+               params: params,
+               call_args: call_args,
+               body: body_canon
+             }}
+          else
+            :skip
+          end
+        end
+      end
+    end
+  end
+
+  defp emit_gpu_dispatch_dedup_helper(name, info) do
+    """
+    @no_inline
+    def #{name}(
+    #{Enum.join(info.params, "\n")}
+    ) raises:
+    #{info.body}
+    """
+    |> String.trim_trailing()
+  end
+
   defp extract_launch_kernels(launches_blob, kernels_code) do
     defined_names =
       Regex.scan(~r/^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\[(]/m, kernels_code)
@@ -1652,6 +2035,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         base = expr |> String.split("[", parts: 2) |> hd()
 
         String.starts_with?(base, "_gpu_stage_") or
+          String.starts_with?(base, "_gpu_fa_sm_") or
           String.starts_with?(base, "_dfm_gpu_") or
           String.starts_with?(base, "_dfm_apple_")
       end)
@@ -1910,6 +2294,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end)
       |> Enum.join("\n")
 
+    {in_views, primary_out_aliases, temp_views, launches} =
+      eliminate_unneeded_device_buffers(
+        in_views,
+        primary_out_aliases,
+        temp_views,
+        launches,
+        extra_d2d_copies
+      )
+
     body_sections =
       [
         scratch_bind,
@@ -1982,6 +2375,112 @@ defmodule DarkFlameMaster.Codegen.GPU do
         return 0
     """
   end
+
+  defp eliminate_unneeded_device_buffers(
+         in_views,
+         primary_out_aliases,
+         temp_views,
+         launches,
+         extra_d2d_copies
+       ) do
+    # Find every d_<id> variable that is ever used as a DeviceBuffer (i.e. NOT followed by .unsafe_ptr())
+    # outside of its own `var d_<id> = DeviceBuffer[...]` declaration LHS.
+    strip_decl_lhs = fn src ->
+      Regex.replace(
+        ~r/^(\s*var\s+)d_\d+(\s*=\s*DeviceBuffer\[[^\]]+\]\(ctx\[\],\s*)/m,
+        src,
+        "\\1__DECL__\\2"
+      )
+    end
+
+    use_blob =
+      [
+        strip_decl_lhs.(in_views),
+        strip_decl_lhs.(primary_out_aliases),
+        strip_decl_lhs.(temp_views),
+        strip_decl_lhs.(launches),
+        extra_d2d_copies
+      ]
+      |> Enum.join("\n")
+
+    needs_dbuf =
+      Regex.scan(~r/(?<![A-Za-z0-9_.])(d_\d+)\b(?!\.unsafe_ptr\(\))/, use_blob)
+      |> MapSet.new(fn [_, name] -> name end)
+      |> MapSet.union(
+        Regex.scan(
+          ~r/Int\((d_\d+)\.unsafe_ptr\(\)\)\s*(?:==|!=)\s*Int\((d_\d+)\.unsafe_ptr\(\)\)/,
+          launches
+        )
+        |> Enum.flat_map(fn [_, a, b] -> [a, b] end)
+        |> MapSet.new()
+      )
+
+    rewrite_decl = fn src ->
+      src
+      |> String.split("\n")
+      |> Enum.map_join("\n", fn line ->
+        case Regex.run(
+               ~r/\A(\s*var\s+)(d_\d+)\s*=\s*DeviceBuffer\[[^\]]+\]\(ctx\[\],\s*(.+),\s*owning=False\)\z/,
+               line
+             ) do
+          [_, prefix, name, args_str] ->
+            if MapSet.member?(needs_dbuf, name) do
+              line
+            else
+              case split_first_top_level_arg(args_str) do
+                {:ok, ptr_expr} -> "#{prefix}#{name} = #{ptr_expr}"
+                :error -> line
+              end
+            end
+
+          _ ->
+            line
+        end
+      end)
+    end
+
+    strip_unsafe_ptr = fn src ->
+      Regex.replace(
+        ~r/(?<![A-Za-z0-9_.])(d_\d+)\.unsafe_ptr\(\)/,
+        src,
+        fn full, name ->
+          if MapSet.member?(needs_dbuf, name), do: full, else: name
+        end
+      )
+    end
+
+    in_views = in_views |> rewrite_decl.() |> strip_unsafe_ptr.()
+    primary_out_aliases = primary_out_aliases |> rewrite_decl.() |> strip_unsafe_ptr.()
+    temp_views = temp_views |> rewrite_decl.() |> strip_unsafe_ptr.()
+    launches = launches |> rewrite_decl.() |> strip_unsafe_ptr.()
+
+    {in_views, primary_out_aliases, temp_views, launches}
+  end
+
+  defp split_first_top_level_arg(str) do
+    do_split_first_arg(str, 0, 0, [])
+  end
+
+  defp do_split_first_arg(<<>>, _p, _b, _acc), do: :error
+
+  defp do_split_first_arg(<<",", _rest::binary>>, 0, 0, acc) do
+    {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()}
+  end
+
+  defp do_split_first_arg(<<"(", rest::binary>>, p, b, acc),
+    do: do_split_first_arg(rest, p + 1, b, ["(" | acc])
+
+  defp do_split_first_arg(<<")", rest::binary>>, p, b, acc) when p > 0,
+    do: do_split_first_arg(rest, p - 1, b, [")" | acc])
+
+  defp do_split_first_arg(<<"[", rest::binary>>, p, b, acc),
+    do: do_split_first_arg(rest, p, b + 1, ["[" | acc])
+
+  defp do_split_first_arg(<<"]", rest::binary>>, p, b, acc) when b > 0,
+    do: do_split_first_arg(rest, p, b - 1, ["]" | acc])
+
+  defp do_split_first_arg(<<c::utf8, rest::binary>>, p, b, acc),
+    do: do_split_first_arg(rest, p, b, [<<c::utf8>> | acc])
 
   defp rewrite_cached_launches(launches, [], _device_buf_vars), do: launches
 
@@ -2203,6 +2702,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_stage_kernel({:sort, st}, _all_nodes, scratch, _cg_ctx) do
     if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_sort(st, scratch)
+  end
+
+  defp emit_stage_kernel({:cumulative_scan, st}, _all_nodes, _scratch, _cg_ctx) do
+    if SymDim.static_eq?(st.size, 0), do: {"", ""}, else: emit_gpu_cumulative_scan(st)
   end
 
   defp emit_stage_kernel({:conv, st}, _all_nodes, scratch, cg_ctx) do
@@ -4180,6 +4683,226 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     kernels = Enum.join([init_kernel, gstep_kernel, lmerge_kernel, wb_kernel], "\n\n")
     {kernels, launch}
+  end
+
+  defp scan_op_code(:sum), do: 0
+  defp scan_op_code(:product), do: 1
+  defp scan_op_code(:min), do: 2
+  defp scan_op_code(:max), do: 3
+
+  defp emit_gpu_cumulative_scan(st) do
+    dims = Tuple.to_list(st.input_shape)
+    axis = st.axis
+    outer = dims |> Enum.take(axis) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+    scan_len = Enum.at(dims, axis)
+    inner = dims |> Enum.drop(axis + 1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+    slices = SymDim.mul(outer, inner)
+    dt = Types.mojo_dtype(st.type)
+    op_code = scan_op_code(st.scan_op)
+    rev_str = if st.reverse, do: "True", else: "False"
+    outer_e = SymDim.to_mojo_int(outer)
+    sl_e = SymDim.to_mojo_int(scan_len)
+    inner_e = SymDim.to_mojo_int(inner)
+    slices_e = SymDim.to_mojo_int(slices)
+
+    launch =
+      cond do
+        SymDim.static_int?(scan_len) and SymDim.static_int?(slices) and
+          scan_len >= 256 and slices <= 4096 ->
+          "        ctx[].enqueue_function[_dfm_gpu_cumscan_block[#{dt}, #{op_code}, #{rev_str}]](d_#{st.input}, d_#{st.out_node}, Int64(#{outer_e}), Int64(#{sl_e}), Int64(#{inner_e}), grid_dim=#{slices_e}, block_dim=256)"
+          |> guard_launch([outer, scan_len, inner])
+
+        SymDim.static_int?(scan_len) and SymDim.static_int?(slices) ->
+          grid = div(slices + @block_1d - 1, @block_1d)
+
+          "        ctx[].enqueue_function[_dfm_gpu_cumscan_serial[#{dt}, #{op_code}, #{rev_str}]](d_#{st.input}, d_#{st.out_node}, Int64(#{outer_e}), Int64(#{sl_e}), Int64(#{inner_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
+          |> guard_launch([outer, scan_len, inner])
+
+        true ->
+          """
+                  var _cs_sl_#{st.id} = #{sl_e}
+                  var _cs_slc_#{st.id} = #{slices_e}
+                  if _cs_sl_#{st.id} >= 256 and _cs_slc_#{st.id} <= 4096:
+                      ctx[].enqueue_function[_dfm_gpu_cumscan_block[#{dt}, #{op_code}, #{rev_str}]](d_#{st.input}, d_#{st.out_node}, Int64(#{outer_e}), Int64(_cs_sl_#{st.id}), Int64(#{inner_e}), grid_dim=_cs_slc_#{st.id}, block_dim=256)
+                  else:
+                      ctx[].enqueue_function[_dfm_gpu_cumscan_serial[#{dt}, #{op_code}, #{rev_str}]](d_#{st.input}, d_#{st.out_node}, Int64(#{outer_e}), Int64(_cs_sl_#{st.id}), Int64(#{inner_e}), grid_dim=(_cs_slc_#{st.id} + #{@block_1d - 1}) // #{@block_1d}, block_dim=#{@block_1d})
+          """
+          |> String.trim_trailing()
+          |> guard_launch([outer, scan_len, inner])
+      end
+
+    {"", launch}
+  end
+
+  defp emit_gpu_cumscan_helpers do
+    """
+    @inline(.always)
+    def _dfm_gpu_scan_comb[dt: DType, scan_op: Int](a: Scalar[dt], b: Scalar[dt]) -> Scalar[dt]:
+        comptime if scan_op == 0:
+            return a + b
+        elif scan_op == 1:
+            return a * b
+        elif scan_op == 2:
+            comptime if dt.is_floating_point():
+                return (isnan(a) | isnan(b)).select(a + b, min(a, b))
+            else:
+                return min(a, b)
+        else:
+            comptime if dt.is_floating_point():
+                return (isnan(a) | isnan(b)).select(a + b, max(a, b))
+            else:
+                return max(a, b)
+
+    def _dfm_gpu_cumscan_serial[dtype: DType, scan_op: Int, reverse: Bool](
+        in_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        outer: Int64,
+        scan_len: Int64,
+        inner: Int64,
+    ):
+        var slice_id = Int(block_idx.x) * Int(block_dim.x) + Int(thread_idx.x)
+        var inn = Int(inner)
+        var sl = Int(scan_len)
+        var total_slices = Int(outer) * inn
+        if slice_id >= total_slices or sl <= 0:
+            return
+        comptime acc_dt = DType.float32 if (dtype == DType.float16 or dtype == DType.bfloat16) else dtype
+        var o = slice_id // inn
+        var j = slice_id % inn
+        var base = o * sl * inn + j
+        comptime if reverse:
+            var first = base + (sl - 1) * inn
+            var acc = in_ptr[unsafe_offset=first].cast[acc_dt]()
+            out_ptr[unsafe_offset=first] = acc.cast[dtype]()
+            for step in range(1, sl):
+                var pos = base + (sl - 1 - step) * inn
+                var v = in_ptr[unsafe_offset=pos].cast[acc_dt]()
+                acc = _dfm_gpu_scan_comb[acc_dt, scan_op](acc, v)
+                out_ptr[unsafe_offset=pos] = acc.cast[dtype]()
+        else:
+            var acc = in_ptr[unsafe_offset=base].cast[acc_dt]()
+            out_ptr[unsafe_offset=base] = acc.cast[dtype]()
+            for step in range(1, sl):
+                var pos = base + step * inn
+                var v = in_ptr[unsafe_offset=pos].cast[acc_dt]()
+                acc = _dfm_gpu_scan_comb[acc_dt, scan_op](acc, v)
+                out_ptr[unsafe_offset=pos] = acc.cast[dtype]()
+
+    def _dfm_gpu_cumscan_block[dtype: DType, scan_op: Int, reverse: Bool](
+        in_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        outer: Int64,
+        scan_len: Int64,
+        inner: Int64,
+    ):
+        var slice_id = Int(block_idx.x)
+        var inn = Int(inner)
+        var sl = Int(scan_len)
+        if slice_id >= Int(outer) * inn or sl <= 0:
+            return
+        comptime acc_dt = DType.float32 if (dtype == DType.float16 or dtype == DType.bfloat16) else dtype
+        var tid = Int(thread_idx.x)
+        var o = slice_id // inn
+        var j = slice_id % inn
+        var base = o * sl * inn + j
+        var smem_a = stack_allocation[256, Scalar[acc_dt], address_space=AddressSpace.shared]()
+        var smem_b = stack_allocation[256, Scalar[acc_dt], address_space=AddressSpace.shared]()
+        var has_carry = False
+        var carry = Scalar[acc_dt](0)
+        var tile_start = 0
+        while tile_start < sl:
+            var rem = sl - tile_start
+            var tile_n = 1024 if rem >= 1024 else rem
+            var active = (tile_n + 3) // 4
+            var p0 = tile_start + tid * 4
+            var cnt = 0
+            if p0 < sl:
+                var r = sl - p0
+                cnt = 4 if r >= 4 else r
+            var s0 = Scalar[acc_dt](0)
+            var s1 = Scalar[acc_dt](0)
+            var s2 = Scalar[acc_dt](0)
+            var s3 = Scalar[acc_dt](0)
+            if cnt > 0:
+                comptime if reverse:
+                    s0 = in_ptr[unsafe_offset=base + (sl - 1 - p0) * inn].cast[acc_dt]()
+                else:
+                    s0 = in_ptr[unsafe_offset=base + p0 * inn].cast[acc_dt]()
+                var tot = s0
+                if cnt > 1:
+                    comptime if reverse:
+                        s1 = _dfm_gpu_scan_comb[acc_dt, scan_op](s0, in_ptr[unsafe_offset=base + (sl - 2 - p0) * inn].cast[acc_dt]())
+                    else:
+                        s1 = _dfm_gpu_scan_comb[acc_dt, scan_op](s0, in_ptr[unsafe_offset=base + (p0 + 1) * inn].cast[acc_dt]())
+                    tot = s1
+                if cnt > 2:
+                    comptime if reverse:
+                        s2 = _dfm_gpu_scan_comb[acc_dt, scan_op](s1, in_ptr[unsafe_offset=base + (sl - 3 - p0) * inn].cast[acc_dt]())
+                    else:
+                        s2 = _dfm_gpu_scan_comb[acc_dt, scan_op](s1, in_ptr[unsafe_offset=base + (p0 + 2) * inn].cast[acc_dt]())
+                    tot = s2
+                if cnt > 3:
+                    comptime if reverse:
+                        s3 = _dfm_gpu_scan_comb[acc_dt, scan_op](s2, in_ptr[unsafe_offset=base + (sl - 4 - p0) * inn].cast[acc_dt]())
+                    else:
+                        s3 = _dfm_gpu_scan_comb[acc_dt, scan_op](s2, in_ptr[unsafe_offset=base + (p0 + 3) * inn].cast[acc_dt]())
+                    tot = s3
+                smem_a[unsafe_offset=tid] = tot
+            barrier()
+            var src_a = True
+            var off = 1
+            while off < active:
+                if tid < active:
+                    if src_a:
+                        var cur = smem_a[unsafe_offset=tid]
+                        if tid >= off:
+                            cur = _dfm_gpu_scan_comb[acc_dt, scan_op](smem_a[unsafe_offset=tid - off], cur)
+                        smem_b[unsafe_offset=tid] = cur
+                    else:
+                        var cur = smem_b[unsafe_offset=tid]
+                        if tid >= off:
+                            cur = _dfm_gpu_scan_comb[acc_dt, scan_op](smem_b[unsafe_offset=tid - off], cur)
+                        smem_a[unsafe_offset=tid] = cur
+                barrier()
+                src_a = not src_a
+                off <<= 1
+            if cnt > 0:
+                var has_pref = has_carry or tid > 0
+                var pref = carry
+                if tid > 0:
+                    var prev = smem_a[unsafe_offset=tid - 1] if src_a else smem_b[unsafe_offset=tid - 1]
+                    pref = _dfm_gpu_scan_comb[acc_dt, scan_op](carry, prev) if has_carry else prev
+                if has_pref:
+                    s0 = _dfm_gpu_scan_comb[acc_dt, scan_op](pref, s0)
+                    if cnt > 1:
+                        s1 = _dfm_gpu_scan_comb[acc_dt, scan_op](pref, s1)
+                    if cnt > 2:
+                        s2 = _dfm_gpu_scan_comb[acc_dt, scan_op](pref, s2)
+                    if cnt > 3:
+                        s3 = _dfm_gpu_scan_comb[acc_dt, scan_op](pref, s3)
+                comptime if reverse:
+                    out_ptr[unsafe_offset=base + (sl - 1 - p0) * inn] = s0.cast[dtype]()
+                    if cnt > 1:
+                        out_ptr[unsafe_offset=base + (sl - 2 - p0) * inn] = s1.cast[dtype]()
+                    if cnt > 2:
+                        out_ptr[unsafe_offset=base + (sl - 3 - p0) * inn] = s2.cast[dtype]()
+                    if cnt > 3:
+                        out_ptr[unsafe_offset=base + (sl - 4 - p0) * inn] = s3.cast[dtype]()
+                else:
+                    out_ptr[unsafe_offset=base + p0 * inn] = s0.cast[dtype]()
+                    if cnt > 1:
+                        out_ptr[unsafe_offset=base + (p0 + 1) * inn] = s1.cast[dtype]()
+                    if cnt > 2:
+                        out_ptr[unsafe_offset=base + (p0 + 2) * inn] = s2.cast[dtype]()
+                    if cnt > 3:
+                        out_ptr[unsafe_offset=base + (p0 + 3) * inn] = s3.cast[dtype]()
+            var tile_tot = smem_a[unsafe_offset=active - 1] if src_a else smem_b[unsafe_offset=active - 1]
+            carry = _dfm_gpu_scan_comb[acc_dt, scan_op](carry, tile_tot) if has_carry else tile_tot
+            has_carry = True
+            barrier()
+            tile_start += 1024
+    """
+    |> String.trim_trailing()
   end
 
   defp emit_gpu_sort_serial(st) do
@@ -10736,28 +11459,46 @@ defmodule DarkFlameMaster.Codegen.GPU do
     rows = st.rows
     cols = st.cols
     cols_e = SymDim.to_mojo_int(cols)
-    sc = Types.mojo_scalar(st.type)
+    in_type = Map.get(st, :input_type, st.type)
+    gamma_type = Map.get(st, :gamma_type, st.type)
+    gamma_shift = Map.get(st, :gamma_shift, 0.0)
+    in_sc = Types.mojo_scalar(in_type)
+    gamma_sc = Types.mojo_scalar(gamma_type)
+    out_sc = Types.mojo_scalar(st.type)
     denom_lit = Types.format_literal(st.denom, {:f, 32})
     eps_lit = Types.format_literal(st.eps, {:f, 32})
 
     {base_params, base_args} =
       if st.gamma do
         {[
-           "    b_in: Pointer[#{sc}, MutAnyOrigin],",
-           "    b_gamma: Pointer[#{sc}, MutAnyOrigin],",
-           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+           "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+           "    b_gamma: Pointer[#{gamma_sc}, MutAnyOrigin],",
+           "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
          ], ["d_#{st.input}", "d_#{st.gamma}", "d_#{st.out_node}"]}
       else
         {[
-           "    b_in: Pointer[#{sc}, MutAnyOrigin],",
-           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+           "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
+           "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
          ], ["d_#{st.input}", "d_#{st.out_node}"]}
       end
+
+    apply_shift_vec4 = fn g_expr ->
+      if gamma_shift != 0.0,
+        do: "(#{g_expr} + #{Types.format_literal(gamma_shift, {:f, 32})})",
+        else: g_expr
+    end
+
+    apply_shift_scalar = fn g_expr ->
+      if gamma_shift != 0.0,
+        do: "(#{g_expr} + #{Types.format_literal(gamma_shift, {:f, 32})})",
+        else: g_expr
+    end
 
     scale_vec4 = fn v_expr, col_expr ->
       res =
         if st.gamma do
-          "(#{v_expr}) * _inv_rms * #{f32_load_vec4("b_gamma", col_expr, st.type)}"
+          g = apply_shift_vec4.(f32_load_vec4("b_gamma", col_expr, gamma_type))
+          "(#{v_expr}) * _inv_rms * #{g}"
         else
           "(#{v_expr}) * _inv_rms"
         end
@@ -10768,7 +11509,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     scale_scalar = fn v_expr, col_expr ->
       res =
         if st.gamma do
-          "(#{v_expr}) * _inv_rms * #{f32_load_scalar("b_gamma", col_expr, st.type)}"
+          g = apply_shift_scalar.(f32_load_scalar("b_gamma", col_expr, gamma_type))
+          "(#{v_expr}) * _inv_rms * #{g}"
         else
           "(#{v_expr}) * _inv_rms"
         end
@@ -10795,7 +11537,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _v = SIMD[DType.float32, 4](0.0)
               var _sq = Float32(0.0)
               if _col < #{cols}:
-                  _v = #{f32_load_vec4("b_in", "_base + _col", st.type)}
+                  _v = #{f32_load_vec4("b_in", "_base + _col", in_type)}
                   _sq = (_v * _v).reduce_add()
           #{sq_red}
               var _inv_rms = rsqrt(_sq_tot / #{denom_lit} + #{eps_lit})
@@ -10839,10 +11581,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _v1 = SIMD[DType.float32, 4](0.0)
               var _sq = Float32(0.0)
               if _c0 < #{cols}:
-                  _v0 = #{f32_load_vec4("b_in", "_base + _c0", st.type)}
+                  _v0 = #{f32_load_vec4("b_in", "_base + _c0", in_type)}
                   _sq += (_v0 * _v0).reduce_add()
               if _c1 < #{cols}:
-                  _v1 = #{f32_load_vec4("b_in", "_base + _c1", st.type)}
+                  _v1 = #{f32_load_vec4("b_in", "_base + _c1", in_type)}
                   _sq += (_v1 * _v1).reduce_add()
           #{sq_red}
               var _inv_rms = rsqrt(_sq_tot / #{denom_lit} + #{eps_lit})
@@ -10893,16 +11635,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _v3 = SIMD[DType.float32, 4](0.0)
               var _sq = Float32(0.0)
               if _c0 < #{cols}:
-                  _v0 = #{f32_load_vec4("b_in", "_base + _c0", st.type)}
+                  _v0 = #{f32_load_vec4("b_in", "_base + _c0", in_type)}
                   _sq += (_v0 * _v0).reduce_add()
               if _c1 < #{cols}:
-                  _v1 = #{f32_load_vec4("b_in", "_base + _c1", st.type)}
+                  _v1 = #{f32_load_vec4("b_in", "_base + _c1", in_type)}
                   _sq += (_v1 * _v1).reduce_add()
               if _c2 < #{cols}:
-                  _v2 = #{f32_load_vec4("b_in", "_base + _c2", st.type)}
+                  _v2 = #{f32_load_vec4("b_in", "_base + _c2", in_type)}
                   _sq += (_v2 * _v2).reduce_add()
               if _c3 < #{cols}:
-                  _v3 = #{f32_load_vec4("b_in", "_base + _c3", st.type)}
+                  _v3 = #{f32_load_vec4("b_in", "_base + _c3", in_type)}
                   _sq += (_v3 * _v3).reduce_add()
           #{sq_red}
               var _inv_rms = rsqrt(_sq_tot / #{denom_lit} + #{eps_lit})
@@ -10949,14 +11691,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _sq = Float32(0.0)
               var _c = _tid * 4
               while _c < #{cols}:
-                  var _v = #{f32_load_vec4("b_in", "_base + _c", st.type)}
+                  var _v = #{f32_load_vec4("b_in", "_base + _c", in_type)}
                   _sq += (_v * _v).reduce_add()
                   _c += #{tpb * 4}
           #{sq_red}
               var _inv_rms = rsqrt(_sq_tot / #{denom_lit} + #{eps_lit})
               _c = _tid * 4
               while _c < #{cols}:
-                  var _v = #{f32_load_vec4("b_in", "_base + _c", st.type)}
+                  var _v = #{f32_load_vec4("b_in", "_base + _c", in_type)}
                   #{emit_vec_store("b_out", "_base + _c", scale_vec4.("_v", "_c"), st.type, 4)}
                   _c += #{tpb * 4}
           """
@@ -10994,14 +11736,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _sq = Float32(0.0)
               var _c = _tid
               while _c < #{cols_e}:
-                  var _v = #{f32_load_scalar("b_in", "_base + _c", st.type)}
+                  var _v = #{f32_load_scalar("b_in", "_base + _c", in_type)}
                   _sq += _v * _v
                   _c += #{tpb}
           #{sq_red}
               var _inv_rms = rsqrt(_sq_tot / #{denom_lit} + #{eps_lit})
               _c = _tid
               while _c < #{cols_e}:
-                  var _v = #{f32_load_scalar("b_in", "_base + _c", st.type)}
+                  var _v = #{f32_load_scalar("b_in", "_base + _c", in_type)}
                   b_out[unsafe_offset=_base + _c] = #{scale_scalar.("_v", "_c")}
                   _c += #{tpb}
           """
@@ -12695,7 +13437,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_gpu_split_elem(st, all_nodes) do
     kname = "_gpu_stage_#{st.id}"
     out_nodes = Map.get(st, :out_nodes, [st.out_node])
-    in_ids = [st.src | st.extra_inputs]
+    in_ids = [st.src | order_inputs_by_appearance(st.nodes, st.extra_inputs)]
     dims = Tuple.to_list(st.shape)
     rows = dims |> Enum.drop(-1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
     rows_e = SymDim.to_mojo_int(rows)
@@ -12744,7 +13486,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end)
       |> Enum.filter(&(not MapSet.member?(scope_ids, &1)))
       |> Enum.uniq()
-      |> Enum.sort()
 
     need_row_loop? = not (SymDim.static_int?(rows) and rows <= 65_535)
     inner_ind = if need_row_loop?, do: "            ", else: "        "
@@ -12883,16 +13624,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
     rows = st.rows
     cols = st.cols
     cols_e = SymDim.to_mojo_int(cols)
+    in_shape = Map.get(st, :in_shape, st.out_shape)
     in_type = Map.get(st, :input_type, st.type)
     in_sc = Types.mojo_scalar(in_type)
     out_sc = Types.mojo_scalar(st.type)
+    is_bias? = st.mask != nil and st.mask_fill in [:bias_binary, :bias_general]
+    mask_type = Map.get(st, :mask_type) || if(is_bias?, do: in_type, else: {:u, 8})
+    mask_sc = Types.mojo_scalar(mask_type)
     fill_num = if st.mask_fill == :neg_infinity, do: -3.4028234e38, else: st.mask_fill
 
     {base_params, base_args} =
       if st.mask do
         {[
            "    b_in: Pointer[#{in_sc}, MutAnyOrigin],",
-           "    b_mask: Pointer[UInt8, MutAnyOrigin],",
+           "    b_mask: Pointer[#{mask_sc}, MutAnyOrigin],",
            "    b_out: Pointer[#{out_sc}, MutAnyOrigin],"
          ], ["d_#{st.input}", "d_#{st.mask}", "d_#{st.out_node}"]}
       else
@@ -12912,22 +13657,27 @@ defmodule DarkFlameMaster.Codegen.GPU do
             "    var _mbase = 0"
 
           :batch_col ->
-            b = elem(st.out_shape, 0)
+            b = elem(in_shape, 0)
             {:ok, per_batch} = SymDim.div_exact(st.rows, b)
             "    var _mbase = (_row // #{SymDim.to_mojo_int(per_batch)}) * #{cols_e}"
 
           :batch_seq_col ->
-            b = elem(st.out_shape, 0)
-            seq_rows = elem(st.out_shape, tuple_size(st.out_shape) - 2)
+            b = elem(in_shape, 0)
+            seq_rows = elem(in_shape, tuple_size(in_shape) - 2)
             {:ok, per_batch} = SymDim.div_exact(st.rows, b)
 
             "    var _mbase = ((_row // #{SymDim.to_mojo_int(per_batch)}) * #{SymDim.to_mojo_int(seq_rows)} + (_row % #{SymDim.to_mojo_int(seq_rows)})) * #{cols_e}"
 
+          :head_seq_col ->
+            b = elem(in_shape, 0)
+            {:ok, per_batch} = SymDim.div_exact(st.rows, b)
+            "    var _mbase = (_row % #{SymDim.to_mojo_int(per_batch)}) * #{cols_e}"
+
           _ ->
-            if st.mask_shape == st.out_shape do
+            if st.mask_shape == in_shape do
               "    var _mbase = _base"
             else
-              seq_rows = elem(st.out_shape, tuple_size(st.out_shape) - 2)
+              seq_rows = elem(in_shape, tuple_size(in_shape) - 2)
               "    var _mbase = (_row % #{SymDim.to_mojo_int(seq_rows)}) * #{cols_e}"
             end
         end
@@ -12945,12 +13695,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
           loaded
         end
 
-      if st.mask do
-        fill = Types.format_simd_literal(fill_num, {:f, 32}, "4")
+      cond do
+        is_bias? ->
+          "(#{raw} + #{f32_load_vec4("b_mask", "_mbase + #{col_expr}", mask_type)})"
 
-        "#{emit_vec_load("b_mask", "_mbase + #{col_expr}", {:u, 8}, 4)}.ne(UInt8(0)).select(#{raw}, #{fill})"
-      else
-        raw
+        st.mask != nil ->
+          fill = Types.format_simd_literal(fill_num, {:f, 32}, "4")
+
+          "#{emit_vec_load("b_mask", "_mbase + #{col_expr}", {:u, 8}, 4)}.ne(UInt8(0)).select(#{raw}, #{fill})"
+
+        true ->
+          raw
       end
     end
 
@@ -12964,11 +13719,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
           loaded
         end
 
-      if st.mask do
-        fill = Types.format_literal(fill_num, {:f, 32})
-        "(#{raw} if b_mask[unsafe_offset=_mbase + #{col_expr}] != UInt8(0) else #{fill})"
-      else
-        raw
+      cond do
+        is_bias? ->
+          "(#{raw} + #{f32_load_scalar("b_mask", "_mbase + #{col_expr}", mask_type)})"
+
+        st.mask != nil ->
+          fill = Types.format_literal(fill_num, {:f, 32})
+          "(#{raw} if b_mask[unsafe_offset=_mbase + #{col_expr}] != UInt8(0) else #{fill})"
+
+        true ->
+          raw
       end
     end
 
@@ -13119,7 +13879,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
       true ->
         # General coalesced scalar Online Softmax for dynamic or non-multiple-of-4 row widths
-        tpb = 256
+        tpb = if SymDim.static_int?(cols) and cols <= 32, do: 32, else: 256
 
         header_lines =
           [
@@ -13142,7 +13902,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
               var _c = _tid
               while _c < #{cols_e}:
                   var _v = #{load_scalar.("_c")}
-                  if _v > _lmax:
+                  if _lsum == Float32(0.0):
+                      _lmax = _v
+                      _lsum = Float32(1.0)
+                  elif _v > _lmax:
                       _lsum = _lsum * exp2((_lmax - _v) * _LOG2E) + Float32(1.0)
                       _lmax = _v
                   else:
@@ -13158,9 +13921,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
                       var _s1 = _smem_sum[unsafe_offset=_tid]
                       var _m2 = _smem_max[unsafe_offset=_tid + _s]
                       var _s2 = _smem_sum[unsafe_offset=_tid + _s]
-                      var _m = max(_m1, _m2)
-                      _smem_max[unsafe_offset=_tid] = _m
-                      _smem_sum[unsafe_offset=_tid] = _s1 * exp2((_m1 - _m) * _LOG2E) + _s2 * exp2((_m2 - _m) * _LOG2E)
+                      if _s1 == Float32(0.0):
+                          _smem_max[unsafe_offset=_tid] = _m2
+                          _smem_sum[unsafe_offset=_tid] = _s2
+                      elif _s2 == Float32(0.0):
+                          _smem_max[unsafe_offset=_tid] = _m1
+                          _smem_sum[unsafe_offset=_tid] = _s1
+                      else:
+                          var _m = max(_m1, _m2)
+                          _smem_max[unsafe_offset=_tid] = _m
+                          _smem_sum[unsafe_offset=_tid] = _s1 * exp2((_m1 - _m) * _LOG2E) + _s2 * exp2((_m2 - _m) * _LOG2E)
                   barrier()
                   _s //= 2
               var _row_max = _smem_max[unsafe_offset=0]
@@ -13282,11 +14052,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
         mask_batched: Bool,
         causal: Bool,
         BLOCK: Int,
+        has_bias: Bool = False,
+        bias_dt: DType = DType.float32,
     ](
         q_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
         k_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
         v_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
         mask_ptr: Pointer[UInt8, MutAnyOrigin],
+        bias_ptr: Pointer[Scalar[bias_dt], MutAnyOrigin],
         part_o: Pointer[Float32, MutAnyOrigin],
         part_ml: Pointer[Float32, MutAnyOrigin],
         out_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
@@ -13296,6 +14069,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         s_kv: Int32,
         num_splits: Int32,
         scale: Float32,
+        mb_s: Int32,
+        mh_s: Int32,
+        mq_s: Int32,
     ):
         comptime NWARPS = BLOCK // WARP_SIZE
         comptime VEC = 8 if (D % 8 == 0 and D > 128) else (4 if (D % 4 == 0 and D > 64) else (2 if (D % 2 == 0 and D > 32) else 1))
@@ -13432,6 +14208,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         m_i = m_new
                     k_pos += NWARPS
         else:
+            var bias_base = b * Int(mb_s) + hq * Int(mh_s) + sq * Int(mq_s)
             var k_pos = k_start + wid
             while k_pos < k_end:
                 var dot = Float32(0.0)
@@ -13444,6 +14221,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
                     dot = (q_vec * kv).reduce_add()
                 var score = warp_sum(dot)
+                comptime if has_bias:
+                    var bv = Float32(bias_ptr[unsafe_offset=bias_base + k_pos])
+                    if bv < Float32(-1.0e30):
+                        bv = Float32(-1.0e30)
+                    score += bv
                 var m_new = score if l_i == Float32(0.0) else max(m_i, score)
                 var alpha = exp2((m_i - m_new) * LOG2E) if l_i > Float32(0.0) else Float32(0.0)
                 var p = exp2((score - m_new) * LOG2E)
@@ -13593,6 +14375,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       st.type in [{:bf, 16}, {:f, 16}, {:f, 32}] and
       st.head_dim in [64, 128] and
       st.mask_kind in [:causal, :none] and
+      Map.get(st, :mask) == nil and
       (st.layout in [:shd, :bshd] or
          (st.layout in [:hsd, :bhsd] and Map.get(st, :k_layout, :hds) in [:hsd, :bhsd]))
   end
@@ -13970,6 +14753,47 @@ defmodule DarkFlameMaster.Codegen.GPU do
       (s_kv < 128 or (has_mask? and s_kv <= 2048 and st.head_dim <= 256))
   end
 
+  defp fa_bias_strides(mask_mode, h_q, s_q, s_kv) do
+    sq_skv = SymDim.mul(s_q, s_kv)
+
+    case mask_mode do
+      :full -> {SymDim.mul(h_q, sq_skv), sq_skv, s_kv, h_q}
+      :col -> {0, 0, 0, 1}
+      :seq_col -> {0, 0, s_kv, 1}
+      :batch_col -> {s_kv, 0, 0, 1}
+      :batch_seq_col -> {sq_skv, 0, s_kv, 1}
+      :head_seq_col -> {0, sq_skv, s_kv, h_q}
+      _ -> {SymDim.mul(h_q, sq_skv), sq_skv, s_kv, h_q}
+    end
+  end
+
+  defp fa_coord_elem(d) when is_integer(d), do: "Idx[#{d}]"
+  defp fa_coord_elem(d), do: SymDim.to_mojo_int(d)
+
+  defp fa_mask_setup(st, b, h_q, s_q, s_kv) do
+    case st.mask_kind do
+      :causal ->
+        {"", "CausalMask()"}
+
+      :bias_mask ->
+        mask_type = Map.get(st, :mask_type) || st.type
+        mask_sc = Types.mojo_scalar(mask_type)
+        mask_mode = Map.get(st, :mask_mode, :full)
+        {sb, sh, sq, h_dim} = fa_bias_strides(mask_mode, h_q, s_q, s_kv)
+
+        m_layout =
+          "TileLayout(Coord(#{fa_coord_elem(b)}, #{fa_coord_elem(h_dim)}, #{fa_coord_elem(s_q)}, #{fa_coord_elem(s_kv)}), Coord(#{fa_coord_elem(sb)}, #{fa_coord_elem(sh)}, #{fa_coord_elem(sq)}, Idx[1]))"
+
+        decl =
+          "        var _fam_#{st.id} = TileTensor(Pointer[#{mask_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.mask}.unsafe_ptr())), #{m_layout})"
+
+        {decl, "MaterializedMask(_fam_#{st.id})"}
+
+      _ ->
+        {"", "NullMask()"}
+    end
+  end
+
   defp emit_gpu_flash_decode(st, scratch) do
     dt = Types.mojo_dtype(st.type)
     scale_lit = Types.format_literal(st.scale, {:f, 32})
@@ -13985,7 +14809,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     bshd_str = if st.layout in [:shd, :bshd], do: "True", else: "False"
     k_tr_str = if Map.get(st, :k_layout) in [:hds, :bhds], do: "True", else: "False"
     has_mask? = st.mask_kind == :kv_mask and not is_nil(Map.get(st, :mask))
+    has_bias? = st.mask_kind == :bias_mask and not is_nil(Map.get(st, :mask))
     has_mask_str = if has_mask?, do: "True", else: "False"
+    has_bias_str = if has_bias?, do: "True", else: "False"
+    bias_type = if has_bias?, do: Map.get(st, :mask_type) || st.type, else: {:f, 32}
+    bias_dt_str = Types.mojo_dtype(bias_type)
+    bias_sc = Types.mojo_scalar(bias_type)
 
     mask_batched_str =
       if has_mask? and Map.get(st, :mask_batched?, false), do: "True", else: "False"
@@ -13996,6 +14825,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
       if has_mask?,
         do: "d_#{st.mask}",
         else: "Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(d_#{st.q}.unsafe_ptr()))"
+
+    bias_arg =
+      if has_bias?,
+        do: "d_#{st.mask}",
+        else: "Pointer[#{bias_sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.q}.unsafe_ptr()))"
+
+    {mb_s, mh_s, mq_s} =
+      if has_bias? do
+        {sb, sh, sq, _hd} = fa_bias_strides(Map.get(st, :mask_mode, :full), h_q, s_q, s_kv)
+        {SymDim.to_mojo_int(sb), SymDim.to_mojo_int(sh), SymDim.to_mojo_int(sq)}
+      else
+        {"0", "0", "0"}
+      end
 
     single_split? = flash_decode_single_split?(st)
 
@@ -14048,7 +14890,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end
 
     split_launch =
-      "        ctx[].enqueue_function[_dfm_gpu_flash_decode_split[#{dt}, #{d}, #{bshd_str}, #{k_tr_str}, #{has_mask_str}, #{mask_batched_str}, #{causal_str}, #{split_block}]](d_#{st.q}, d_#{st.k}, d_#{st.v}, #{mask_arg}, #{po_arg}, #{pml_arg}, d_#{st.out_node}, Int32(#{h_q}), Int32(#{h_kv}), Int32(#{s_q}), Int32(#{skv_e}), Int32(_ns_#{st.id}), #{scale_lit}, grid_dim=(#{rows_e}, _ns_#{st.id}), block_dim=#{split_block})"
+      "        ctx[].enqueue_function[_dfm_gpu_flash_decode_split[#{dt}, #{d}, #{bshd_str}, #{k_tr_str}, #{has_mask_str}, #{mask_batched_str}, #{causal_str}, #{split_block}, #{has_bias_str}, #{bias_dt_str}]](d_#{st.q}, d_#{st.k}, d_#{st.v}, #{mask_arg}, #{bias_arg}, #{po_arg}, #{pml_arg}, d_#{st.out_node}, Int32(#{h_q}), Int32(#{h_kv}), Int32(#{s_q}), Int32(#{skv_e}), Int32(_ns_#{st.id}), #{scale_lit}, Int32(#{mb_s}), Int32(#{mh_s}), Int32(#{mq_s}), grid_dim=(#{rows_e}, _ns_#{st.id}), block_dim=#{split_block})"
 
     launch =
       (scratch_decls ++ split_expr_lines ++ [split_launch] ++ combine_lines)
@@ -14059,7 +14901,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp emit_gpu_flash_attention_bshd(st) do
-    mask_ctor = if st.mask_kind == :causal, do: "CausalMask()", else: "NullMask()"
     scale_lit = Types.format_literal(st.scale, {:f, 32})
     sc = Types.mojo_scalar(st.type)
     b = Map.get(st, :batch, 1)
@@ -14068,6 +14909,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     s_q = st.seq
     s_kv = Map.get(st, :kv_seq, s_q)
     d = st.head_dim
+    {mask_decl, mask_ctor} = fa_mask_setup(st, b, h_q, s_q, s_kv)
     qo_layout = SymDim.to_mojo_row_major([b, s_q, h_q, d])
     kv_layout = SymDim.to_mojo_row_major([b, s_kv, h_kv, d])
     b_e = SymDim.to_mojo_int(b)
@@ -14081,14 +14923,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
       emit_flash_attention_call(st, mask_ctor, scale_lit, b_e, sq_e, skv_e, hq_e, d_e, group_e)
 
     launch =
-      """
-              var _faq_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.q}.unsafe_ptr())), #{qo_layout})
-              var _fak_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.k}.unsafe_ptr())), #{kv_layout})
-              var _fav_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.v}.unsafe_ptr())), #{kv_layout})
-              var _fao_#{st.id} = TileTensor(d_#{st.out_node}, #{qo_layout})
-              #{fa_call}
-      """
-      |> String.trim_trailing()
+      [
+        "        var _faq_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.q}.unsafe_ptr())), #{qo_layout})",
+        "        var _fak_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.k}.unsafe_ptr())), #{kv_layout})",
+        "        var _fav_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.v}.unsafe_ptr())), #{kv_layout})",
+        "        var _fao_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{qo_layout})",
+        mask_decl,
+        "        #{fa_call}"
+      ]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
       |> guard_launch([b, s_q, s_kv])
 
     {"", launch}
@@ -14096,7 +14940,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_gpu_flash_attention_bhsd(st, scratch) do
     %{q: q_off, k: k_off, v: v_off, o: o_off} = Map.fetch!(scratch.fa_offsets, st.id)
-    mask_ctor = if st.mask_kind == :causal, do: "CausalMask()", else: "NullMask()"
     scale_lit = Types.format_literal(st.scale, {:f, 32})
     dt = Types.mojo_dtype(st.type)
     sc = Types.mojo_scalar(st.type)
@@ -14108,6 +14951,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     s_q = st.seq
     s_kv = Map.get(st, :kv_seq, s_q)
     d = st.head_dim
+    {mask_decl, mask_ctor} = fa_mask_setup(st, b, h_q, s_q, s_kv)
     vec_w = if rem(d, div(16, bw)) == 0, do: div(16, bw), else: 4
 
     qo_total = st.size
@@ -14142,22 +14986,24 @@ defmodule DarkFlameMaster.Codegen.GPU do
       emit_flash_attention_call(st, mask_ctor, scale_lit, b_e, sq_e, skv_e, hq_e, d_e, group_e)
 
     launch =
-      """
-              var _dfaq_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(q_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)
-              var _dfak_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(k_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)
-              var _dfav_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(v_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)
-              var _dfao_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(o_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)
-              ctx[].enqueue_function[_dfm_gpu_bhsd_to_bshd[#{dt}, #{vec_w}]](d_#{st.q}, _dfaq_#{st.id}, Int32(#{b_e}), Int32(#{hq_e}), Int32(#{sq_e}), Int32(#{d_e}), grid_dim=#{qo_grid}, block_dim=#{@block_1d})
-      #{k_launch}
-              ctx[].enqueue_function[_dfm_gpu_bhsd_to_bshd[#{dt}, #{vec_w}]](d_#{st.v}, _dfav_#{st.id}, Int32(#{b_e}), Int32(#{hkv_e}), Int32(#{skv_e}), Int32(#{d_e}), grid_dim=#{kv_grid_vec}, block_dim=#{@block_1d})
-              var _faq_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_dfaq_#{st.id}.unsafe_ptr())), #{qo_layout})
-              var _fak_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_dfak_#{st.id}.unsafe_ptr())), #{kv_layout})
-              var _fav_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_dfav_#{st.id}.unsafe_ptr())), #{kv_layout})
-              var _fao_#{st.id} = TileTensor(_dfao_#{st.id}, #{qo_layout})
-              #{fa_call}
-              ctx[].enqueue_function[_dfm_gpu_bshd_to_bhsd[#{dt}, #{vec_w}]](_dfao_#{st.id}, d_#{st.out_node}, Int32(#{b_e}), Int32(#{hq_e}), Int32(#{sq_e}), Int32(#{d_e}), grid_dim=#{qo_grid}, block_dim=#{@block_1d})
-      """
-      |> String.trim_trailing()
+      [
+        "        var _dfaq_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(q_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)",
+        "        var _dfak_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(k_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)",
+        "        var _dfav_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(v_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)",
+        "        var _dfao_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(o_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)",
+        "        ctx[].enqueue_function[_dfm_gpu_bhsd_to_bshd[#{dt}, #{vec_w}]](d_#{st.q}, _dfaq_#{st.id}, Int32(#{b_e}), Int32(#{hq_e}), Int32(#{sq_e}), Int32(#{d_e}), grid_dim=#{qo_grid}, block_dim=#{@block_1d})",
+        k_launch,
+        "        ctx[].enqueue_function[_dfm_gpu_bhsd_to_bshd[#{dt}, #{vec_w}]](d_#{st.v}, _dfav_#{st.id}, Int32(#{b_e}), Int32(#{hkv_e}), Int32(#{skv_e}), Int32(#{d_e}), grid_dim=#{kv_grid_vec}, block_dim=#{@block_1d})",
+        "        var _faq_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_dfaq_#{st.id}.unsafe_ptr())), #{qo_layout})",
+        "        var _fak_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_dfak_#{st.id}.unsafe_ptr())), #{kv_layout})",
+        "        var _fav_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(_dfav_#{st.id}.unsafe_ptr())), #{kv_layout})",
+        "        var _fao_#{st.id} = TileTensor(_dfao_#{st.id}, #{qo_layout})",
+        mask_decl,
+        "        #{fa_call}",
+        "        ctx[].enqueue_function[_dfm_gpu_bshd_to_bhsd[#{dt}, #{vec_w}]](_dfao_#{st.id}, d_#{st.out_node}, Int32(#{b_e}), Int32(#{hq_e}), Int32(#{sq_e}), Int32(#{d_e}), grid_dim=#{qo_grid}, block_dim=#{@block_1d})"
+      ]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
       |> guard_launch([b, s_q, s_kv])
 
     {"", launch}
@@ -14201,12 +15047,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {sm_kernel, sm_launch} =
       emit_apple_fa_softmax_kernel(
-        st.id,
-        st.type,
+        st,
         bh,
         s_q,
         s_kv,
-        st.mask_kind == :causal,
         scale_lit,
         "_dfasc_#{st.id}",
         "_dfapr_#{st.id}"
@@ -14316,49 +15160,89 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {sm_kernel, launch}
   end
 
-  defp emit_apple_fa_softmax_kernel(id, type, bh, s_q, s_kv, causal?, scale_lit, in_buf, out_buf) do
+  defp emit_apple_fa_softmax_kernel(st, bh, s_q, s_kv, scale_lit, in_buf, out_buf) do
+    id = st.id
+    type = st.type
+    causal? = st.mask_kind == :causal
+    has_bias? = st.mask_kind == :bias_mask and not is_nil(Map.get(st, :mask))
+    bias_type = if has_bias?, do: Map.get(st, :mask_type) || type, else: type
+    bias_sc = Types.mojo_scalar(bias_type)
     kname = "_gpu_fa_sm_#{id}"
     sc = Types.mojo_scalar(type)
     rows = SymDim.mul(bh, s_q)
     sq_e = SymDim.to_mojo_int(s_q)
     skv_e = SymDim.to_mojo_int(s_kv)
 
-    base_params = [
-      "    b_in: Pointer[#{sc}, MutAnyOrigin],",
-      "    b_out: Pointer[#{sc}, MutAnyOrigin],"
-    ]
+    {base_params, base_args} =
+      if has_bias? do
+        {[
+           "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+           "    b_mask: Pointer[#{bias_sc}, MutAnyOrigin],",
+           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+         ], [in_buf, "d_#{st.mask}", out_buf]}
+      else
+        {[
+           "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+           "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+         ], [in_buf, out_buf]}
+      end
 
-    base_args = [in_buf, out_buf]
+    mbase_line =
+      if has_bias? do
+        {sb, sh, sq_s, _hd} = fa_bias_strides(Map.get(st, :mask_mode, :full), st.heads, s_q, s_kv)
+        sb_e = SymDim.to_mojo_int(sb)
+        sh_e = SymDim.to_mojo_int(sh)
+        sqs_e = SymDim.to_mojo_int(sq_s)
+
+        "    var _mbase = ((_row // #{sq_e}) // #{st.heads}) * #{sb_e} + ((_row // #{sq_e}) % #{st.heads}) * #{sh_e} + (_row % #{sq_e}) * #{sqs_e}"
+      else
+        nil
+      end
 
     load_vec4 = fn col_expr ->
       raw = "(#{f32_load_vec4("b_in", "_base + #{col_expr}", type)} * #{scale_lit})"
 
-      if causal? do
-        "iota[DType.int32, 4](Int32(#{col_expr})).le(SIMD[DType.int32, 4](Int32(_q_lim))).select(#{raw}, SIMD[DType.float32, 4](-3.4028234e38))"
-      else
-        raw
+      cond do
+        has_bias? ->
+          "(#{raw} + #{f32_load_vec4("b_mask", "_mbase + #{col_expr}", bias_type)})"
+
+        causal? ->
+          "iota[DType.int32, 4](Int32(#{col_expr})).le(SIMD[DType.int32, 4](Int32(_q_lim))).select(#{raw}, SIMD[DType.float32, 4](-3.4028234e38))"
+
+        true ->
+          raw
       end
     end
 
     load_scalar = fn col_expr ->
       raw = "(#{f32_load_scalar("b_in", "_base + #{col_expr}", type)} * #{scale_lit})"
 
-      if causal? do
-        "(#{raw} if #{col_expr} <= _q_lim else Float32(-3.4028234e38))"
-      else
-        raw
+      cond do
+        has_bias? ->
+          "(#{raw} + #{f32_load_scalar("b_mask", "_mbase + #{col_expr}", bias_type)})"
+
+        causal? ->
+          "(#{raw} if #{col_expr} <= _q_lim else Float32(-3.4028234e38))"
+
+        true ->
+          raw
       end
     end
 
     q_lim_line =
-      if causal? do
-        if s_q == s_kv do
-          "    var _q_lim = _row % #{sq_e}"
-        else
-          "    var _q_lim = (_row % #{sq_e}) + (#{skv_e} - #{sq_e})"
-        end
-      else
-        nil
+      cond do
+        has_bias? ->
+          mbase_line
+
+        causal? ->
+          if s_q == s_kv do
+            "    var _q_lim = _row % #{sq_e}"
+          else
+            "    var _q_lim = (_row % #{sq_e}) + (#{skv_e} - #{sq_e})"
+          end
+
+        true ->
+          nil
       end
 
     {tpb, body} =
@@ -14892,9 +15776,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     w_str = Integer.to_string(@vec_width)
     out_nodes = Map.get(st, :out_nodes, [st.out_node])
+    ordered_inputs = order_inputs_by_appearance(st.nodes, st.inputs)
 
     base_params =
-      Enum.map(st.inputs ++ out_nodes, fn id ->
+      Enum.map(ordered_inputs ++ out_nodes, fn id ->
         sc = Types.mojo_scalar(Map.fetch!(all_nodes, id).type)
         "    b_#{id}: Pointer[#{sc}, MutAnyOrigin],"
       end)
@@ -14910,7 +15795,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end)
       |> Enum.filter(&(not MapSet.member?(scope_ids, &1)))
       |> Enum.uniq()
-      |> Enum.sort()
 
     ext_loads =
       Enum.map(direct_ext, fn eid ->
@@ -14950,7 +15834,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     {params, call_args} =
-      with_dim_params(base_params, Enum.map(st.inputs ++ out_nodes, &"d_#{&1}"), body)
+      with_dim_params(base_params, Enum.map(ordered_inputs ++ out_nodes, &"d_#{&1}"), body)
 
     kernel =
       """
@@ -14971,9 +15855,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_fused_elem_scalar(st, all_nodes) do
     kname = "_gpu_stage_#{st.id}"
     out_nodes = Map.get(st, :out_nodes, [st.out_node])
+    ordered_inputs = order_inputs_by_appearance(st.nodes, st.inputs)
 
     base_params =
-      Enum.map(st.inputs ++ out_nodes, fn id ->
+      Enum.map(ordered_inputs ++ out_nodes, fn id ->
         sc = Types.mojo_scalar(Map.fetch!(all_nodes, id).type)
         "    b_#{id}: Pointer[#{sc}, MutAnyOrigin],"
       end)
@@ -14989,7 +15874,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end)
       |> Enum.filter(&(not MapSet.member?(scope_ids, &1)))
       |> Enum.uniq()
-      |> Enum.sort()
 
     ext_loads =
       Enum.map(direct_ext, fn eid ->
@@ -15029,7 +15913,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {params, call_args} =
       with_dim_params(
         base_params,
-        Enum.map(st.inputs ++ out_nodes, &dev_arg(&1, Map.fetch!(all_nodes, &1).type)),
+        Enum.map(ordered_inputs ++ out_nodes, &dev_arg(&1, Map.fetch!(all_nodes, &1).type)),
         body
       )
 
@@ -16231,7 +17115,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     dot_out = st.dot.out_node
     ep = st.epilogue
     kname = "_gpu_stage_#{st.id}_ep"
-    ext_inputs = Enum.reject(ep.inputs, &(&1 == dot_out))
+    ext_inputs = order_inputs_by_appearance(ep.nodes, Enum.reject(ep.inputs, &(&1 == dot_out)))
 
     base_params =
       Enum.map(ext_inputs, fn id ->
@@ -16251,7 +17135,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end)
       |> Enum.filter(&(not MapSet.member?(scope_ids, &1)))
       |> Enum.uniq()
-      |> Enum.sort()
 
     vec4? =
       ep.simd? and SymDim.divisible_by?(ep.size, @vec_width) and

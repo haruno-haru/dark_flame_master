@@ -145,6 +145,9 @@ defmodule DarkFlameMaster.Conv2dBackwardTest do
          ["matmul"]},
         {{4, 32, 28, 28}, {32, 1, 3, 3},
          [strides: [1, 1], padding: :same, feature_group_size: 32], ["_dw(", "_dwdw("],
+         ["_cpu_stage_dedup_", "_dfm_cpu_par_range(", "_pw_dwdw_"]},
+        {{4, 32, 28, 28}, {32, 1, 3, 3},
+         [strides: [2, 2], padding: [{1, 1}, {1, 1}], feature_group_size: 32], ["_dw(", "_dwdw("],
          ["_pw_dw2d_", "_pw_dwdw_"]},
         {{4, 32, 28, 28}, {32, 8, 3, 3}, [strides: [1, 1], padding: :same, feature_group_size: 4],
          ["_dfm_gpu_conv_grp_im2col[", "_dfm_gpu_conv_dw_im2col["], ["_pw_im2c_", "_pw_dwic_"]}

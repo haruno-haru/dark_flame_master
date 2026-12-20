@@ -187,6 +187,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
          {:sort, %{input_type: type}} ->
            if Types.float_type?(type), do: ["isnan"], else: []
 
+         {:cumulative_scan, _st} ->
+           ["isnan"]
+
          {:custom_reduce, %{reducer: red}} ->
            Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes))
 

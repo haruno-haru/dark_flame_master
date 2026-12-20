@@ -44,9 +44,18 @@ defmodule DarkFlameMaster.Codegen.CPU do
     quant_helpers = emit_cpu_quant_helpers(graph)
     fa_helper = if uses_flash_attention?(graph), do: emit_cpu_flash_attention_helper(), else: ""
 
+    cumscan_helper =
+      if String.contains?(body_code, "_dfm_cpu_cumulative_scan["),
+        do: emit_cpu_cumulative_scan_helper(),
+        else: ""
+
     all_cpu_code =
       cast_helpers <>
-        "\n" <> bfmmla_helper <> "\n" <> quant_helpers <> "\n" <> fa_helper <> "\n" <> body_code
+        "\n" <>
+        bfmmla_helper <>
+        "\n" <>
+        quant_helpers <>
+        "\n" <> fa_helper <> "\n" <> cumscan_helper <> "\n" <> body_code
 
     uses_par_copy? = String.contains?(all_cpu_code, "_dfm_cpu_par_copy(")
     par_copy_helper = if uses_par_copy?, do: emit_cpu_par_copy_helper(), else: ""
@@ -56,7 +65,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
     par_helper = if uses_par_range?, do: emit_cpu_par_range_helper(), else: ""
     all_cpu_code = par_helper <> "\n" <> all_cpu_code
 
-    uses_cpu_buf? = String.contains?(all_cpu_code, "_DfmCpuBuf[")
+    uses_cpu_buf? =
+      String.contains?(all_cpu_code, "_DfmCpuBuf[") or
+        String.contains?(all_cpu_code, "_DfmCpuTempArena(")
+
     buf_helper = if uses_cpu_buf?, do: emit_cpu_buf_helper(), else: ""
     all_cpu_code = buf_helper <> "\n" <> all_cpu_code
 
@@ -163,6 +175,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
       bfmmla_helper,
       quant_helpers,
       fa_helper,
+      cumscan_helper,
       fft_helpers,
       linalg_helpers,
       body_code
@@ -249,6 +262,40 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
         def ptr(self) -> Pointer[Self.T, MutAnyOrigin]:
             return Pointer[Self.T, MutAnyOrigin](unsafe_from_address=self.addr)
+
+    struct _DfmCpuTempArena(Movable):
+        var addrs_addr: Int
+        var count: Int
+        var failed: Bool
+
+        def __init__(out self, count: Int):
+            self.count = count
+            var a = _dfm_cpu_alloc_elems[Int](count, True)
+            self.addrs_addr = a
+            self.failed = count > 0 and a == 0
+
+        def __init__(out self, *, deinit move: Self):
+            self.addrs_addr = move.addrs_addr
+            self.count = move.count
+            self.failed = move.failed
+
+        def __deinit__(deinit self):
+            if self.addrs_addr != 0:
+                var p = Pointer[Int, MutAnyOrigin](unsafe_from_address=self.addrs_addr)
+                for i in range(self.count):
+                    _dfm_cpu_free_addr(p[unsafe_offset=i])
+                _dfm_cpu_free_addr(self.addrs_addr)
+
+        def alloc[T: AnyType](mut self, slot: Int, count: Int) -> Pointer[T, MutAnyOrigin]:
+            if self.failed:
+                return Pointer[T, MutAnyOrigin](unsafe_from_address=1)
+            var a = _dfm_cpu_alloc_elems[T](count, True)
+            if a == 0:
+                self.failed = True
+                return Pointer[T, MutAnyOrigin](unsafe_from_address=1)
+            var p = Pointer[Int, MutAnyOrigin](unsafe_from_address=self.addrs_addr)
+            p[unsafe_offset=slot] = a
+            return Pointer[T, MutAnyOrigin](unsafe_from_address=a)
     """
     |> String.trim_trailing()
   end
@@ -342,13 +389,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
       Regex.scan(~r/\bb_(\d+)\b/, loop_body)
       |> Enum.map(fn [_, id_str] -> String.to_integer(id_str) end)
       |> Enum.uniq()
-      |> Enum.sort()
 
     dim_ids =
       Regex.scan(~r/\b_dim_(\d+)\b/, loop_body)
       |> Enum.map(fn [_, id_str] -> String.to_integer(id_str) end)
       |> Enum.uniq()
-      |> Enum.sort()
 
     buf_specs =
       Enum.map(buf_ids, fn id ->
@@ -1285,24 +1330,15 @@ defmodule DarkFlameMaster.Codegen.CPU do
         "    var b_#{out.node_id} = out_#{out.slot}"
       end)
 
-    temp_allocs =
-      Enum.map_join(graph.temp_buffers, "\n", fn tmp ->
-        sc = Types.mojo_scalar(tmp.type)
-        cnt = SymDim.to_mojo_int(SymDim.max_one(tmp.size))
+    temp_allocs = emit_cpu_arena_allocs(graph.temp_buffers, "_dfm_arena")
 
-        """
-            var _tmp_buf_#{tmp.node_id} = _DfmCpuBuf[#{sc}](#{cnt}, True)
-            if _tmp_buf_#{tmp.node_id}.addr == 0:
-                return -1
-            var b_#{tmp.node_id} = _tmp_buf_#{tmp.node_id}.ptr()
-        """
-        |> String.trim_trailing()
+    stage_tree =
+      Enum.map(graph.stages, fn stage ->
+        emit_stage_tree(stage, graph.nodes, buf_map)
       end)
 
-    stage_blocks =
-      Enum.map_join(graph.stages, "\n\n", fn stage ->
-        emit_stage(stage, graph.nodes, buf_map)
-      end)
+    {stage_blocks_list, dedup_defs} = deduplicate_cpu_stage_trees(stage_tree, graph.nodes)
+    stage_blocks = Enum.join(stage_blocks_list, "\n\n")
 
     # Copy any output that directly aliases an input or duplicates an earlier output
     extra_copies =
@@ -1326,11 +1362,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end)
       |> Enum.join("\n")
 
-    # Keep owning temp buffers alive past all stages so ASAP destruction never frees a live pointer.
-    temp_keepalives =
-      Enum.map_join(graph.temp_buffers, "\n", fn tmp ->
-        "    _ = _tmp_buf_#{tmp.node_id}^"
-      end)
+    # Keep owning temp arena alive past all stages so ASAP destruction never frees a live pointer.
+    temp_keepalives = emit_cpu_arena_keepalive(graph.temp_buffers, "_dfm_arena")
 
     cpu_ctx_binding =
       if needs_cpu_ctx?(graph) do
@@ -1453,9 +1486,298 @@ defmodule DarkFlameMaster.Codegen.CPU do
         """
       end
 
-    [custom_defs, entry_fn]
+    [dedup_defs, custom_defs, entry_fn]
     |> Enum.reject(&(&1 == ""))
     |> Enum.join("\n\n")
+  end
+
+  defp emit_stage_tree({:cond, st}, all_nodes, buf_map) do
+    emit_cond_tree(st, all_nodes, buf_map)
+  end
+
+  defp emit_stage_tree({:while, st}, all_nodes, buf_map) do
+    emit_while_tree(st, all_nodes, buf_map)
+  end
+
+  defp emit_stage_tree(stage, all_nodes, buf_map) do
+    raw = emit_stage(stage, all_nodes, buf_map)
+
+    if cpu_dedup_eligible_stage?(stage) do
+      case analyze_cpu_stage_dedup(raw, all_nodes) do
+        {:ok, info} -> {:cand, raw, info}
+        :skip -> {:raw, raw}
+      end
+    else
+      {:raw, raw}
+    end
+  end
+
+  defp cpu_dedup_eligible_stage?({tag, _st})
+       when tag in [
+              :view_alias,
+              :cond,
+              :while,
+              :custom_kernel,
+              :flash_attention,
+              :cumulative_scan
+            ],
+       do: false
+
+  defp cpu_dedup_eligible_stage?(_), do: true
+
+  defp analyze_cpu_stage_dedup(raw, all_nodes) do
+    stripped =
+      raw
+      |> String.replace(~r/^\s*#.*$/m, "")
+      |> String.split("\n")
+      |> Enum.reject(&(String.trim(&1) == ""))
+      |> Enum.join("\n")
+
+    line_count = if stripped == "", do: 0, else: length(String.split(stripped, "\n"))
+
+    unsafe_ref? =
+      Regex.match?(
+        ~r/(?<![A-Za-z0-9_.])(?:inputs|outputs|dims_ptr|num_dims|cpu_ctx_addr|out_\d+|_tmp_buf_\d+)(?![A-Za-z0-9_])/,
+        stripped
+      ) or Regex.match?(~r/^    var\s+b_\d+\b/m, stripped)
+
+    if line_count < 4 or unsafe_ref? do
+      :skip
+    else
+      buf_ids =
+        Regex.scan(~r/(?<![A-Za-z0-9_.])b_(\d+)(?![A-Za-z0-9_])/, stripped)
+        |> Enum.map(fn [_, id_str] -> String.to_integer(id_str) end)
+        |> Enum.uniq()
+
+      if Enum.all?(buf_ids, &Map.has_key?(all_nodes, &1)) do
+        dim_ids =
+          Regex.scan(~r/(?<![A-Za-z0-9_.])_dim_(\d+)(?![A-Za-z0-9_])/, stripped)
+          |> Enum.map(fn [_, id_str] -> String.to_integer(id_str) end)
+          |> Enum.uniq()
+
+        uses_par? =
+          String.contains?(stripped, "_dfm_nw") or
+            String.contains?(stripped, "_dfm_par_fn") or
+            String.contains?(stripped, "_dfm_par_ctx")
+
+        uses_ctx? = String.contains?(stripped, "_cpu_ctx")
+        returns_err? = Regex.match?(~r/^\s+return\s+-1\s*$/m, stripped)
+
+        raises? =
+          Regex.match?(~r/(?<![A-Za-z0-9_.])(?:matmul|batched_matmul)[\[(]|\braise\b/, stripped)
+
+        buf_map_ren =
+          buf_ids
+          |> Enum.with_index()
+          |> Map.new(fn {id, idx} -> {"b_#{id}", "_p#{idx}"} end)
+
+        dim_map_ren =
+          dim_ids
+          |> Enum.with_index()
+          |> Map.new(fn {id, idx} -> {"_dim_#{id}", "_d#{idx}"} end)
+
+        ext_map = Map.merge(buf_map_ren, dim_map_ren)
+
+        kwarg_names =
+          Regex.scan(~r/[(\[,]\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/, stripped)
+          |> MapSet.new(fn [_, k] -> k end)
+
+        nested_def_params =
+          Regex.scan(~r/^\s*def\s+[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\(([^)]*)\)/m, stripped)
+          |> Enum.flat_map(fn [_, pstr] ->
+            Regex.scan(
+              ~r/(?:^|,)\s*(?:mut\s+|read\s+|var\s+|deinit\s+|out\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:/,
+              pstr
+            )
+            |> Enum.map(fn [_, pname] -> pname end)
+          end)
+
+        decl_locals =
+          Regex.scan(
+            ~r/\b(?:var|comptime|def|for)\s+(?!if\b|for\b)([A-Za-z_][A-Za-z0-9_]*)\b/,
+            stripped
+          )
+          |> Enum.map(fn [_, lname] -> lname end)
+
+        reserved =
+          MapSet.new(["_dfm_nw", "_dfm_par_fn", "_dfm_par_ctx", "_cpu_ctx", "width"])
+
+        local_names =
+          (decl_locals ++ nested_def_params)
+          |> Enum.uniq()
+          |> Enum.reject(fn name ->
+            Map.has_key?(ext_map, name) or
+              MapSet.member?(kwarg_names, name) or
+              MapSet.member?(reserved, name)
+          end)
+
+        local_map =
+          local_names
+          |> Enum.with_index()
+          |> Map.new(fn {lname, idx} -> {lname, "_l#{idx}"} end)
+
+        full_map = Map.merge(local_map, ext_map)
+
+        canon_body =
+          Regex.replace(
+            ~r/"(?:\\.|[^"\\])*"|(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])/,
+            stripped,
+            fn
+              full, "" -> full
+              full, ident -> Map.get(full_map, ident, full)
+            end
+          )
+
+        buf_params =
+          buf_ids
+          |> Enum.with_index()
+          |> Enum.map(fn {id, idx} ->
+            sc = Types.mojo_scalar(Map.fetch!(all_nodes, id).type)
+            "    _p#{idx}: Pointer[#{sc}, MutAnyOrigin],"
+          end)
+
+        dim_params =
+          dim_ids
+          |> Enum.with_index()
+          |> Enum.map(fn {_id, idx} -> "    _d#{idx}: Int64," end)
+
+        par_params =
+          if uses_par? do
+            [
+              "    _dfm_nw: Int,",
+              "    _dfm_par_fn: Int,",
+              "    _dfm_par_ctx: Int,"
+            ]
+          else
+            []
+          end
+
+        ctx_params =
+          if uses_ctx?, do: ["    _cpu_ctx: Pointer[_DfmCpuCtx, MutAnyOrigin],"], else: []
+
+        params = buf_params ++ dim_params ++ par_params ++ ctx_params
+
+        call_args =
+          Enum.map(buf_ids, &"b_#{&1}") ++
+            Enum.map(dim_ids, &"_dim_#{&1}") ++
+            if(uses_par?, do: ["_dfm_nw", "_dfm_par_fn", "_dfm_par_ctx"], else: []) ++
+            if(uses_ctx?, do: ["_cpu_ctx"], else: [])
+
+        sig =
+          Enum.join(params, "\n") <>
+            "\n--err:#{returns_err?}--raises:#{raises?}--\n" <> canon_body
+
+        {:ok,
+         %{
+           hash: :crypto.hash(:sha256, sig),
+           params: params,
+           call_args: call_args,
+           canon_body: canon_body,
+           returns_err?: returns_err?,
+           raises?: raises?
+         }}
+      else
+        :skip
+      end
+    end
+  end
+
+  defp deduplicate_cpu_stage_trees(stage_trees, _all_nodes) do
+    counts = count_cpu_dedup_hashes(stage_trees, %{})
+
+    {rendered_list, {helpers_rev, _assigned}} =
+      Enum.map_reduce(stage_trees, {[], %{}}, fn tree, acc ->
+        render_cpu_dedup_node(tree, counts, acc)
+      end)
+
+    dedup_defs =
+      helpers_rev
+      |> Enum.reverse()
+      |> Enum.join("\n\n")
+
+    {rendered_list, dedup_defs}
+  end
+
+  defp count_cpu_dedup_hashes(nodes, acc) when is_list(nodes) do
+    Enum.reduce(nodes, acc, &count_cpu_dedup_hashes/2)
+  end
+
+  defp count_cpu_dedup_hashes({:cand, _raw, %{hash: h}}, acc) do
+    Map.update(acc, h, 1, &(&1 + 1))
+  end
+
+  defp count_cpu_dedup_hashes({:indent, _pad, sub}, acc) do
+    count_cpu_dedup_hashes(sub, acc)
+  end
+
+  defp count_cpu_dedup_hashes({:join, _sep, subs}, acc) do
+    count_cpu_dedup_hashes(subs, acc)
+  end
+
+  defp count_cpu_dedup_hashes(_, acc), do: acc
+
+  defp render_cpu_dedup_node({:raw, text}, _counts, acc), do: {text, acc}
+
+  defp render_cpu_dedup_node({:indent, pad, sub}, counts, acc) do
+    {rendered, acc} = render_cpu_dedup_node(sub, counts, acc)
+    {indent_block(rendered, pad), acc}
+  end
+
+  defp render_cpu_dedup_node({:join, sep, subs}, counts, acc) do
+    {parts, acc} =
+      Enum.map_reduce(subs, acc, fn sub, a -> render_cpu_dedup_node(sub, counts, a) end)
+
+    joined =
+      parts
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join(sep)
+
+    {joined, acc}
+  end
+
+  defp render_cpu_dedup_node({:cand, raw, info}, counts, {helpers, assigned} = acc) do
+    if Map.get(counts, info.hash, 0) < 2 do
+      {raw, acc}
+    else
+      {fn_name, new_acc} =
+        case Map.fetch(assigned, info.hash) do
+          {:ok, existing} ->
+            {existing, acc}
+
+          :error ->
+            idx = map_size(assigned)
+            name = "_cpu_stage_dedup_#{idx}"
+            helper = emit_cpu_dedup_helper(name, info)
+            {name, {[helper | helpers], Map.put(assigned, info.hash, name)}}
+        end
+
+      call = "#{fn_name}(#{Enum.join(info.call_args, ", ")})"
+
+      stmt =
+        if info.returns_err? do
+          "    if #{call} != 0:\n        return -1"
+        else
+          "    #{call}"
+        end
+
+      {stmt, new_acc}
+    end
+  end
+
+  defp emit_cpu_dedup_helper(name, info) do
+    raises_str = if info.raises?, do: " raises", else: ""
+    ret_str = if info.returns_err?, do: " -> c_int", else: ""
+    tail = if info.returns_err?, do: "\n    return 0", else: ""
+
+    """
+    @__allow_legacy_any_origin_fields
+    @no_inline
+    def #{name}(
+    #{Enum.join(info.params, "\n")}
+    )#{raises_str}#{ret_str}:
+    #{info.canon_body}#{tail}
+    """
+    |> String.trim_trailing()
   end
 
   defp build_buffer_map(graph) do
@@ -1526,6 +1848,12 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_stage({:sort, st}, _all_nodes, _buf_map) do
     emit_sort(st)
+  end
+
+  defp emit_stage({:cumulative_scan, st}, _all_nodes, _buf_map) do
+    if SymDim.static_eq?(st.size, 0),
+      do: "    # stage #{st.id}: empty cumulative_scan",
+      else: emit_cumulative_scan(st)
   end
 
   defp emit_stage({:conv, st}, all_nodes, _buf_map) do
@@ -1868,7 +2196,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end)
       |> Enum.filter(&(not MapSet.member?(scope_ids, &1)))
       |> Enum.uniq()
-      |> Enum.sort()
 
     ext_loads =
       Enum.map(direct_ext, fn eid ->
@@ -2699,6 +3026,171 @@ defmodule DarkFlameMaster.Codegen.CPU do
         # stage #{st.id}: #{st.op} axis=#{axis} dir=#{st.direction}
         for _s in range(#{SymDim.to_mojo_int(outer_size)}):
     #{body}
+    """
+    |> String.trim_trailing()
+  end
+
+  defp scan_op_code(:sum), do: 0
+  defp scan_op_code(:product), do: 1
+  defp scan_op_code(:min), do: 2
+  defp scan_op_code(:max), do: 3
+
+  defp emit_cumulative_scan(st) do
+    dims = Tuple.to_list(st.input_shape)
+    axis = st.axis
+    outer = dims |> Enum.take(axis) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+    scan_len = Enum.at(dims, axis)
+    inner = dims |> Enum.drop(axis + 1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+    dt = Types.mojo_dtype(st.type)
+    op_code = scan_op_code(st.scan_op)
+    rev_str = if st.reverse, do: "True", else: "False"
+
+    """
+        # stage #{st.id}: cumulative_scan op=#{st.scan_op} axis=#{axis} reverse=#{st.reverse}
+        _dfm_cpu_cumulative_scan[#{dt}, #{op_code}, #{rev_str}](b_#{st.input}, b_#{st.out_node}, #{SymDim.to_mojo_int(outer)}, #{SymDim.to_mojo_int(scan_len)}, #{SymDim.to_mojo_int(inner)}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_cpu_cumulative_scan_helper do
+    """
+    @inline(.always)
+    def _dfm_cpu_scan_comb[dt: DType, W: SIMDLength, scan_op: Int](
+        a: SIMD[dt, W],
+        b: SIMD[dt, W],
+    ) -> SIMD[dt, W]:
+        comptime if scan_op == 0:
+            return a + b
+        elif scan_op == 1:
+            return a * b
+        elif scan_op == 2:
+            comptime if dt.is_floating_point():
+                return (isnan(a) | isnan(b)).select(a + b, min(a, b))
+            else:
+                return min(a, b)
+        else:
+            comptime if dt.is_floating_point():
+                return (isnan(a) | isnan(b)).select(a + b, max(a, b))
+            else:
+                return max(a, b)
+
+    @no_inline
+    def _dfm_cpu_cumulative_scan[dtype: DType, scan_op: Int, reverse: Bool](
+        in_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        outer: Int,
+        scan_len: Int,
+        inner: Int,
+        max_nw: Int,
+        par_fn: Int,
+        par_ctx: Int,
+    ):
+        if outer <= 0 or scan_len <= 0 or inner <= 0:
+            return
+        comptime acc_dt = DType.float64 if (dtype == DType.float32 and scan_op == 0) else (DType.float32 if (dtype == DType.float16 or dtype == DType.bfloat16) else dtype)
+        comptime W = simd_width_of[acc_dt]() * 2
+        var total_elems = outer * scan_len * inner
+        if inner == 1:
+            def _scan_outer_cb(s64: Int64, e64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
+                var inp = Pointer[Scalar[dtype], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
+                var outp = Pointer[Scalar[dtype], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
+                var sl = Int(ua[unsafe_offset=2])
+                for o in range(Int(s64), Int(e64)):
+                    var base = o * sl
+                    comptime if reverse:
+                        var idx = base + sl - 1
+                        var acc = inp[unsafe_offset=idx].cast[acc_dt]()
+                        outp[unsafe_offset=idx] = acc.cast[dtype]()
+                        for step in range(1, sl):
+                            idx = base + sl - 1 - step
+                            var v = inp[unsafe_offset=idx].cast[acc_dt]()
+                            acc = _dfm_cpu_scan_comb[acc_dt, 1, scan_op](acc, v)
+                            outp[unsafe_offset=idx] = acc.cast[dtype]()
+                    else:
+                        var acc = inp[unsafe_offset=base].cast[acc_dt]()
+                        outp[unsafe_offset=base] = acc.cast[dtype]()
+                        for step in range(1, sl):
+                            var v = inp[unsafe_offset=base + step].cast[acc_dt]()
+                            acc = _dfm_cpu_scan_comb[acc_dt, 1, scan_op](acc, v)
+                            outp[unsafe_offset=base + step] = acc.cast[dtype]()
+
+            var ca = stack_allocation[3, Int64]()
+            ca[unsafe_offset=0] = Int64(Int(in_ptr))
+            ca[unsafe_offset=1] = Int64(Int(out_ptr))
+            ca[unsafe_offset=2] = Int64(scan_len)
+            var ca_p = ca.unsafe_origin_cast[MutAnyOrigin]()
+            if outer >= 4 and total_elems >= 4096 and max_nw > 1 and par_fn != 0:
+                var nw = min(max_nw, outer)
+                var chunk = max(1, outer // (nw * 4))
+                _dfm_cpu_par_range(par_fn, par_ctx, outer, chunk, nw, _scan_outer_cb, ca_p)
+            else:
+                _scan_outer_cb(0, Int64(outer), ca_p)
+        else:
+            def _scan_strided_cb(s64: Int64, e64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
+                var inp = Pointer[Scalar[dtype], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
+                var outp = Pointer[Scalar[dtype], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
+                var sl = Int(ua[unsafe_offset=2])
+                var inn = Int(ua[unsafe_offset=3])
+                var n_chunks = (inn + W - 1) // W
+                for task_id in range(Int(s64), Int(e64)):
+                    var o = task_id // n_chunks
+                    var ch = task_id % n_chunks
+                    var j = ch * W
+                    var obase = o * sl * inn
+                    if j + W <= inn:
+                        comptime if reverse:
+                            var first = obase + (sl - 1) * inn + j
+                            var acc_v = inp.unsafe_load[width=W](first).cast[acc_dt]()
+                            outp.unsafe_store[width=W](first, acc_v.cast[dtype]())
+                            for step in range(1, sl):
+                                var pos = obase + (sl - 1 - step) * inn + j
+                                var vv = inp.unsafe_load[width=W](pos).cast[acc_dt]()
+                                acc_v = _dfm_cpu_scan_comb[acc_dt, W, scan_op](acc_v, vv)
+                                outp.unsafe_store[width=W](pos, acc_v.cast[dtype]())
+                        else:
+                            var first = obase + j
+                            var acc_v = inp.unsafe_load[width=W](first).cast[acc_dt]()
+                            outp.unsafe_store[width=W](first, acc_v.cast[dtype]())
+                            for step in range(1, sl):
+                                var pos = obase + step * inn + j
+                                var vv = inp.unsafe_load[width=W](pos).cast[acc_dt]()
+                                acc_v = _dfm_cpu_scan_comb[acc_dt, W, scan_op](acc_v, vv)
+                                outp.unsafe_store[width=W](pos, acc_v.cast[dtype]())
+                    else:
+                        for jj in range(j, inn):
+                            comptime if reverse:
+                                var first = obase + (sl - 1) * inn + jj
+                                var acc = inp[unsafe_offset=first].cast[acc_dt]()
+                                outp[unsafe_offset=first] = acc.cast[dtype]()
+                                for step in range(1, sl):
+                                    var pos = obase + (sl - 1 - step) * inn + jj
+                                    var v = inp[unsafe_offset=pos].cast[acc_dt]()
+                                    acc = _dfm_cpu_scan_comb[acc_dt, 1, scan_op](acc, v)
+                                    outp[unsafe_offset=pos] = acc.cast[dtype]()
+                            else:
+                                var first = obase + jj
+                                var acc = inp[unsafe_offset=first].cast[acc_dt]()
+                                outp[unsafe_offset=first] = acc.cast[dtype]()
+                                for step in range(1, sl):
+                                    var pos = obase + step * inn + jj
+                                    var v = inp[unsafe_offset=pos].cast[acc_dt]()
+                                    acc = _dfm_cpu_scan_comb[acc_dt, 1, scan_op](acc, v)
+                                    outp[unsafe_offset=pos] = acc.cast[dtype]()
+
+            var n_chunks = (inner + W - 1) // W
+            var total_tasks = outer * n_chunks
+            var ca = stack_allocation[4, Int64]()
+            ca[unsafe_offset=0] = Int64(Int(in_ptr))
+            ca[unsafe_offset=1] = Int64(Int(out_ptr))
+            ca[unsafe_offset=2] = Int64(scan_len)
+            ca[unsafe_offset=3] = Int64(inner)
+            var ca_p = ca.unsafe_origin_cast[MutAnyOrigin]()
+            if total_tasks >= 4 and total_elems >= 4096 and max_nw > 1 and par_fn != 0:
+                var nw = min(max_nw, total_tasks)
+                var chunk = max(1, total_tasks // (nw * 4))
+                _dfm_cpu_par_range(par_fn, par_ctx, total_tasks, chunk, nw, _scan_strided_cb, ca_p)
+            else:
+                _scan_strided_cb(0, Int64(total_tasks), ca_p)
     """
     |> String.trim_trailing()
   end
@@ -4630,21 +5122,39 @@ defmodule DarkFlameMaster.Codegen.CPU do
     cols_e = SymDim.to_mojo_int(st.cols)
     denom_lit = Types.format_literal(st.denom, {:f, 32})
     eps_lit = Types.format_literal(st.eps, {:f, 32})
+    in_t = Map.get(st, :input_type, st.type)
+    gamma_t = Map.get(st, :gamma_type, st.type)
+    gamma_shift = Map.get(st, :gamma_shift, 0.0)
     t = st.type
+
+    gamma_vec_expr =
+      if st.gamma do
+        raw = cpu_f32_load_vec("b_#{st.gamma}", "_c", "_W_#{st.id}", gamma_t)
+
+        if gamma_shift != 0.0,
+          do: "(#{raw} + #{Types.format_literal(gamma_shift, {:f, 32})})",
+          else: raw
+      end
+
+    gamma_scalar_expr =
+      if st.gamma do
+        raw = cpu_f32_load_scalar("b_#{st.gamma}", "_c", gamma_t)
+
+        if gamma_shift != 0.0,
+          do: "(#{raw} + #{Types.format_literal(gamma_shift, {:f, 32})})",
+          else: raw
+      end
 
     scale_vec =
       if st.gamma do
-        cpu_f32_to_out(
-          "_v * _inv * #{cpu_f32_load_vec("b_#{st.gamma}", "_c", "_W_#{st.id}", t)}",
-          t
-        )
+        cpu_f32_to_out("_v * _inv * #{gamma_vec_expr}", t)
       else
         cpu_f32_to_out("_v * _inv", t)
       end
 
     scale_scalar =
       if st.gamma do
-        cpu_f32_to_out("_v * _inv * #{cpu_f32_load_scalar("b_#{st.gamma}", "_c", t)}", t)
+        cpu_f32_to_out("_v * _inv * #{gamma_scalar_expr}", t)
       else
         cpu_f32_to_out("_v * _inv", t)
       end
@@ -4655,22 +5165,22 @@ defmodule DarkFlameMaster.Codegen.CPU do
               var _sq_v = SIMD[DType.float32, _W_#{st.id}](0.0)
               var _c = 0
               while _c + _W_#{st.id} <= _cols_#{st.id}:
-                  var _v = #{cpu_f32_load_vec("b_#{st.input}", "_base + _c", "_W_#{st.id}", t)}
+                  var _v = #{cpu_f32_load_vec("b_#{st.input}", "_base + _c", "_W_#{st.id}", in_t)}
                   _sq_v += _v * _v
                   _c += _W_#{st.id}
               var _sq = _sq_v.reduce_add()
               while _c < _cols_#{st.id}:
-                  var _v = #{cpu_f32_load_scalar("b_#{st.input}", "_base + _c", t)}
+                  var _v = #{cpu_f32_load_scalar("b_#{st.input}", "_base + _c", in_t)}
                   _sq += _v * _v
                   _c += 1
               var _inv = rsqrt(_sq / #{denom_lit} + #{eps_lit})
               _c = 0
               while _c + _W_#{st.id} <= _cols_#{st.id}:
-                  var _v = #{cpu_f32_load_vec("b_#{st.input}", "_base + _c", "_W_#{st.id}", t)}
+                  var _v = #{cpu_f32_load_vec("b_#{st.input}", "_base + _c", "_W_#{st.id}", in_t)}
                   b_#{st.out_node}.unsafe_store[width=_W_#{st.id}](_base + _c, #{scale_vec})
                   _c += _W_#{st.id}
               while _c < _cols_#{st.id}:
-                  var _v = #{cpu_f32_load_scalar("b_#{st.input}", "_base + _c", t)}
+                  var _v = #{cpu_f32_load_scalar("b_#{st.input}", "_base + _c", in_t)}
                   b_#{st.out_node}[unsafe_offset=_base + _c] = #{scale_scalar}
                   _c += 1
       """
@@ -5434,8 +5944,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
   defp emit_cpu_softmax(st, all_nodes) do
     rows_e = SymDim.to_mojo_int(st.rows)
     cols_e = SymDim.to_mojo_int(st.cols)
+    in_shape = Map.get(st, :in_shape, st.out_shape)
     in_t = Map.get(st, :input_type, st.type)
     t = st.type
+    is_bias? = st.mask != nil and st.mask_fill in [:bias_binary, :bias_general]
+    mask_type = Map.get(st, :mask_type) || if(is_bias?, do: in_t, else: {:u, 8})
     fill_num = if st.mask_fill == :neg_infinity, do: -3.4028234e38, else: st.mask_fill
 
     mask_base_line =
@@ -5448,22 +5961,27 @@ defmodule DarkFlameMaster.Codegen.CPU do
             "        var _mbase = 0"
 
           :batch_col ->
-            b = elem(st.out_shape, 0)
+            b = elem(in_shape, 0)
             {:ok, per_batch} = SymDim.div_exact(st.rows, b)
             "        var _mbase = (_r // #{SymDim.to_mojo_int(per_batch)}) * _cols_#{st.id}"
 
           :batch_seq_col ->
-            b = elem(st.out_shape, 0)
-            seq_rows = elem(st.out_shape, tuple_size(st.out_shape) - 2)
+            b = elem(in_shape, 0)
+            seq_rows = elem(in_shape, tuple_size(in_shape) - 2)
             {:ok, per_batch} = SymDim.div_exact(st.rows, b)
 
             "        var _mbase = ((_r // #{SymDim.to_mojo_int(per_batch)}) * #{SymDim.to_mojo_int(seq_rows)} + (_r % #{SymDim.to_mojo_int(seq_rows)})) * _cols_#{st.id}"
 
+          :head_seq_col ->
+            b = elem(in_shape, 0)
+            {:ok, per_batch} = SymDim.div_exact(st.rows, b)
+            "        var _mbase = (_r % #{SymDim.to_mojo_int(per_batch)}) * _cols_#{st.id}"
+
           _ ->
-            if st.mask_shape == st.out_shape do
+            if st.mask_shape == in_shape do
               "        var _mbase = _base"
             else
-              seq_rows = elem(st.out_shape, tuple_size(st.out_shape) - 2)
+              seq_rows = elem(in_shape, tuple_size(in_shape) - 2)
               "        var _mbase = (_r % #{SymDim.to_mojo_int(seq_rows)}) * _cols_#{st.id}"
             end
         end
@@ -5481,12 +5999,17 @@ defmodule DarkFlameMaster.Codegen.CPU do
           loaded
         end
 
-      if st.mask do
-        fill = Types.format_simd_literal(fill_num, {:f, 32}, "_W_#{st.id}")
+      cond do
+        is_bias? ->
+          "(#{raw} + #{cpu_f32_load_vec("b_#{st.mask}", "_mbase + #{off_expr}", "_W_#{st.id}", mask_type)})"
 
-        "b_#{st.mask}.unsafe_load[width=_W_#{st.id}](_mbase + #{off_expr}).ne(UInt8(0)).select(#{raw}, #{fill})"
-      else
-        raw
+        st.mask != nil ->
+          fill = Types.format_simd_literal(fill_num, {:f, 32}, "_W_#{st.id}")
+
+          "b_#{st.mask}.unsafe_load[width=_W_#{st.id}](_mbase + #{off_expr}).ne(UInt8(0)).select(#{raw}, #{fill})"
+
+        true ->
+          raw
       end
     end
 
@@ -5500,11 +6023,16 @@ defmodule DarkFlameMaster.Codegen.CPU do
           loaded
         end
 
-      if st.mask do
-        fill = Types.format_literal(fill_num, {:f, 32})
-        "(#{raw} if b_#{st.mask}[unsafe_offset=_mbase + #{off_expr}] != UInt8(0) else #{fill})"
-      else
-        raw
+      cond do
+        is_bias? ->
+          "(#{raw} + #{cpu_f32_load_scalar("b_#{st.mask}", "_mbase + #{off_expr}", mask_type)})"
+
+        st.mask != nil ->
+          fill = Types.format_literal(fill_num, {:f, 32})
+          "(#{raw} if b_#{st.mask}[unsafe_offset=_mbase + #{off_expr}] != UInt8(0) else #{fill})"
+
+        true ->
+          raw
       end
     end
 
@@ -5601,20 +6129,41 @@ defmodule DarkFlameMaster.Codegen.CPU do
     end
   end
 
+  defp cpu_fa_bias_strides(mask_mode, h_q, s_q, s_kv) do
+    sq_skv = SymDim.mul(s_q, s_kv)
+
+    case mask_mode do
+      :full -> {SymDim.mul(h_q, sq_skv), sq_skv, s_kv}
+      :col -> {0, 0, 0}
+      :seq_col -> {0, 0, s_kv}
+      :batch_col -> {s_kv, 0, 0}
+      :batch_seq_col -> {sq_skv, 0, s_kv}
+      :head_seq_col -> {0, sq_skv, s_kv}
+      _ -> {SymDim.mul(h_q, sq_skv), sq_skv, s_kv}
+    end
+  end
+
   defp emit_cpu_flash_attention(st) do
     dt = Types.mojo_dtype(st.type)
     scale_lit = Types.format_literal(st.scale, {:f, 32})
     b_e = SymDim.to_mojo_int(Map.get(st, :batch, 1))
     hq_e = SymDim.to_mojo_int(st.heads)
     hkv_e = SymDim.to_mojo_int(Map.get(st, :kv_heads, st.heads))
-    sq_e = SymDim.to_mojo_int(st.seq)
-    skv_e = SymDim.to_mojo_int(Map.get(st, :kv_seq, st.seq))
+    s_q = st.seq
+    s_kv = Map.get(st, :kv_seq, s_q)
+    sq_e = SymDim.to_mojo_int(s_q)
+    skv_e = SymDim.to_mojo_int(s_kv)
     d_e = SymDim.to_mojo_int(st.head_dim)
     bshd_str = if st.layout in [:shd, :bshd], do: "True", else: "False"
     k_tr_str = if Map.get(st, :k_layout) in [:hds, :bhds], do: "True", else: "False"
     causal_str = if st.mask_kind == :causal, do: "True", else: "False"
     has_mask? = st.mask_kind == :kv_mask and not is_nil(Map.get(st, :mask))
+    has_bias? = st.mask_kind == :bias_mask and not is_nil(Map.get(st, :mask))
     has_mask_str = if has_mask?, do: "True", else: "False"
+    has_bias_str = if has_bias?, do: "True", else: "False"
+    bias_type = if has_bias?, do: Map.get(st, :mask_type) || st.type, else: {:f, 32}
+    bias_dt_str = Types.mojo_dtype(bias_type)
+    bias_sc = Types.mojo_scalar(bias_type)
 
     mask_batched_str =
       if has_mask? and Map.get(st, :mask_batched?, false), do: "True", else: "False"
@@ -5624,9 +6173,22 @@ defmodule DarkFlameMaster.Codegen.CPU do
         do: "b_#{st.mask}",
         else: "Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(b_#{st.q}))"
 
+    bias_arg =
+      if has_bias?,
+        do: "b_#{st.mask}",
+        else: "Pointer[#{bias_sc}, MutAnyOrigin](unsafe_from_address=Int(b_#{st.q}))"
+
+    {mb_s, mh_s, mq_s} =
+      if has_bias? do
+        {sb, sh, sqs} = cpu_fa_bias_strides(Map.get(st, :mask_mode, :full), st.heads, s_q, s_kv)
+        {SymDim.to_mojo_int(sb), SymDim.to_mojo_int(sh), SymDim.to_mojo_int(sqs)}
+      else
+        {"0", "0", "0"}
+      end
+
     """
         # stage #{st.id}: fused CPU FlashAttention (#{st.layout}, mask=#{st.mask_kind})
-        if _dfm_cpu_flash_attention[#{dt}, #{bshd_str}, #{k_tr_str}, #{causal_str}, #{has_mask_str}, #{mask_batched_str}](b_#{st.q}, b_#{st.k}, b_#{st.v}, #{mask_arg}, b_#{st.out_node}, #{b_e}, #{hq_e}, #{hkv_e}, #{sq_e}, #{skv_e}, #{d_e}, #{scale_lit}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
+        if _dfm_cpu_flash_attention[#{dt}, #{bshd_str}, #{k_tr_str}, #{causal_str}, #{has_mask_str}, #{mask_batched_str}, #{has_bias_str}, #{bias_dt_str}](b_#{st.q}, b_#{st.k}, b_#{st.v}, #{mask_arg}, #{bias_arg}, b_#{st.out_node}, #{b_e}, #{hq_e}, #{hkv_e}, #{sq_e}, #{skv_e}, #{d_e}, #{scale_lit}, #{mb_s}, #{mh_s}, #{mq_s}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
             return -1
     """
     |> String.trim_trailing()
@@ -5641,11 +6203,14 @@ defmodule DarkFlameMaster.Codegen.CPU do
         CAUSAL: Bool,
         HAS_MASK: Bool,
         MASK_BATCHED: Bool,
+        HAS_BIAS: Bool = False,
+        BIAS_DT: DType = DType.float32,
     ](
         q_ptr: Pointer[Scalar[DT], MutAnyOrigin],
         k_ptr: Pointer[Scalar[DT], MutAnyOrigin],
         v_ptr: Pointer[Scalar[DT], MutAnyOrigin],
         mask_ptr: Pointer[UInt8, MutAnyOrigin],
+        bias_ptr: Pointer[Scalar[BIAS_DT], MutAnyOrigin],
         out_ptr: Pointer[Scalar[DT], MutAnyOrigin],
         b_sz: Int,
         h_q: Int,
@@ -5654,6 +6219,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
         s_kv: Int,
         d_dim: Int,
         scale: Float32,
+        mb_s: Int,
+        mh_s: Int,
+        mq_s: Int,
         nw: Int,
         par_fn: Int,
         par_ctx: Int,
@@ -5669,7 +6237,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
         var err_flag = stack_allocation[1, Atomic[Int64]]()
         err_flag.unsafe_write(Atomic[Int64](0))
-        var args = stack_allocation[13, Int64]()
+        var args = stack_allocation[17, Int64]()
         args[unsafe_offset=0] = Int64(Int(q_ptr))
         args[unsafe_offset=1] = Int64(Int(k_ptr))
         args[unsafe_offset=2] = Int64(Int(v_ptr))
@@ -5684,6 +6252,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
         args[unsafe_offset=10] = Int64(Pointer(to=sc_bits).unsafe_bitcast[Int32]()[])
         args[unsafe_offset=11] = Int64(h_q // max(1, h_kv))
         args[unsafe_offset=12] = Int64(Int(err_flag))
+        args[unsafe_offset=13] = Int64(Int(bias_ptr))
+        args[unsafe_offset=14] = Int64(mb_s)
+        args[unsafe_offset=15] = Int64(mh_s)
+        args[unsafe_offset=16] = Int64(mq_s)
         var args_p = Pointer[Int64, MutAnyOrigin](unsafe_from_address=Int(args))
 
         def _fa_worker(rs64: Int64, re64: Int64, a: Pointer[Int64, MutAnyOrigin]):
@@ -5703,6 +6275,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
             var l_scale = Pointer(to=sc_i32).unsafe_bitcast[Float32]()[]
             var l_group = Int(a[unsafe_offset=11])
             var err_p = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(a[unsafe_offset=12]))
+            var bp = Pointer[Scalar[BIAS_DT], MutAnyOrigin](unsafe_from_address=Int(a[unsafe_offset=13]))
+            var l_mbs = Int(a[unsafe_offset=14])
+            var l_mhs = Int(a[unsafe_offset=15])
+            var l_mqs = Int(a[unsafe_offset=16])
 
             var q_stk = stack_allocation[256, Float32]()
             var o_stk = stack_allocation[256, Float32]()
@@ -5753,6 +6329,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 var m_val = Float32(0.0)
                 var l_sum = Float32(0.0)
                 var mask_base = bi * l_skv if MASK_BATCHED else 0
+                var bias_base = bi * l_mbs + hi * l_mhs + qi * l_mqs
                 var bh_kv_base = (bi * l_hkv + kv_hi) * l_skv * l_d
 
                 for ki in range(kv_end):
@@ -5785,6 +6362,12 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         while dj < l_d:
                             score += q_buf[unsafe_offset=dj] * Float32(kp[unsafe_offset=k_off + dj])
                             dj += 1
+
+                    comptime if HAS_BIAS:
+                        var bv = Float32(bp[unsafe_offset=bias_base + ki])
+                        if bv < Float32(-1.0e30):
+                            bv = Float32(-1.0e30)
+                        score += bv
 
                     if score != score:
                         has_nan = True
@@ -7262,6 +7845,168 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   ## Control Flow (:cond and :while)
 
+  defp emit_cond_tree(st, all_nodes, buf_map) do
+    header = {:raw, "    # stage #{st.id}: cond (#{length(st.clauses)} clause(s))"}
+    body = emit_cond_chain_tree(st.clauses, st.else_sub, st.outputs, all_nodes, buf_map, 0)
+    {:join, "\n", [header, body]}
+  end
+
+  defp emit_cond_chain_tree([], else_sub, out_ids, all_nodes, buf_map, depth) do
+    pad = String.duplicate("    ", depth)
+    branch_tree = emit_cpu_subgraph_tree(else_sub, out_ids, all_nodes, buf_map)
+    {:indent, pad, branch_tree}
+  end
+
+  defp emit_cond_chain_tree([clause | rest], else_sub, out_ids, all_nodes, buf_map, depth) do
+    pad = String.duplicate("    ", depth)
+    [pred_id] = clause.pred_sub.output_ids
+    pred_node = Map.fetch!(all_nodes, pred_id)
+
+    pred_expr =
+      if Types.complex_type?(pred_node.type) do
+        z = Types.format_literal(0.0, Types.complex_component_type(pred_node.type))
+        "(b_#{pred_id}[unsafe_offset=0].re != #{z} or b_#{pred_id}[unsafe_offset=0].im != #{z})"
+      else
+        pred_ct = Types.compute_type(pred_node.type)
+        pred_zero = Types.format_literal(0, pred_ct)
+        pred_val = Types.to_compute("b_#{pred_id}[unsafe_offset=0]", pred_node.type)
+        "#{pred_val} != #{pred_zero}"
+      end
+
+    pred_allocs = {:raw, emit_cpu_local_allocs(clause.pred_sub.local_buffers)}
+    pred_stages = emit_cpu_stage_list_tree(clause.pred_sub.stages, all_nodes, buf_map)
+    pred_keepalives = {:raw, emit_cpu_local_keepalives(clause.pred_sub.local_buffers)}
+
+    pred_tree =
+      {:join, "\n",
+       [
+         pred_allocs,
+         pred_stages,
+         {:raw, "    var _cpred_#{pred_id} = #{pred_expr}"},
+         pred_keepalives
+       ]}
+
+    then_tree = emit_cpu_subgraph_tree(clause.branch_sub, out_ids, all_nodes, buf_map)
+    else_tree = emit_cond_chain_tree(rest, else_sub, out_ids, all_nodes, buf_map, depth + 1)
+
+    {:join, "\n",
+     [
+       {:indent, pad, pred_tree},
+       {:raw, "#{pad}    if _cpred_#{pred_id}:"},
+       {:indent, pad <> "    ", then_tree},
+       {:raw, "#{pad}    else:"},
+       else_tree
+     ]}
+  end
+
+  defp emit_while_tree(st, all_nodes, buf_map) do
+    [cond_out_id] = st.cond_sub.output_ids
+    cond_node = Map.fetch!(all_nodes, cond_out_id)
+
+    cond_break_expr =
+      if Types.complex_type?(cond_node.type) do
+        z = Types.format_literal(0.0, Types.complex_component_type(cond_node.type))
+
+        "(b_#{cond_out_id}[unsafe_offset=0].re == #{z} and b_#{cond_out_id}[unsafe_offset=0].im == #{z})"
+      else
+        cond_ct = Types.compute_type(cond_node.type)
+        cond_zero = Types.format_literal(0, cond_ct)
+        cond_val = Types.to_compute("b_#{cond_out_id}[unsafe_offset=0]", cond_node.type)
+        "#{cond_val} == #{cond_zero}"
+      end
+
+    all_bufs =
+      (st.state_buffers ++ st.cond_sub.local_buffers ++ st.body_sub.local_buffers)
+      |> Enum.uniq_by(& &1.node_id)
+
+    allocs = {:raw, emit_cpu_local_allocs(all_bufs)}
+    keepalives = {:raw, emit_cpu_local_keepalives(all_bufs)}
+
+    init_copies =
+      Enum.zip(st.init_ids, st.state_ids)
+      |> Enum.map(fn {init_id, sid} ->
+        node = Map.fetch!(all_nodes, sid)
+        emit_cpu_buf_copy(init_id, sid, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    cond_stages = emit_cpu_stage_list_tree(st.cond_sub.stages, all_nodes, buf_map)
+    body_stages = emit_cpu_stage_list_tree(st.body_sub.stages, all_nodes, buf_map)
+
+    step_copies =
+      Enum.zip(st.body_sub.output_ids, st.state_ids)
+      |> Enum.map(fn {bout_id, sid} ->
+        node = Map.fetch!(all_nodes, sid)
+        emit_cpu_buf_copy(bout_id, sid, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    out_copies =
+      Enum.zip(st.state_ids, st.outputs)
+      |> Enum.map(fn {sid, oid} ->
+        node = Map.fetch!(all_nodes, oid)
+        emit_cpu_buf_copy(sid, oid, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    loop_body =
+      {:join, "\n",
+       [
+         {:indent, "    ", cond_stages},
+         {:raw, "        if #{cond_break_expr}:"},
+         {:raw, "            break"},
+         {:indent, "    ", body_stages},
+         {:raw, indent_block(step_copies, "    ")}
+       ]}
+
+    {:join, "\n",
+     [
+       {:raw, "    # stage #{st.id}: while (#{length(st.state_ids)} state tensor(s))"},
+       allocs,
+       {:raw, init_copies},
+       {:raw, "    while True:"},
+       loop_body,
+       {:raw, out_copies},
+       keepalives
+     ]}
+  end
+
+  defp emit_cpu_subgraph_tree(sub, target_out_ids, all_nodes, buf_map) do
+    allocs = emit_cpu_local_allocs(sub.local_buffers)
+    stages = emit_cpu_stage_list_tree(sub.stages, all_nodes, buf_map)
+
+    copies =
+      Enum.zip(sub.output_ids, target_out_ids)
+      |> Enum.map(fn {src_id, dst_id} ->
+        node = Map.fetch!(all_nodes, dst_id)
+        emit_cpu_buf_copy(src_id, dst_id, Types.shape_size(node.shape))
+      end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    keepalives = emit_cpu_local_keepalives(sub.local_buffers)
+
+    parts = [
+      {:raw, allocs},
+      stages,
+      {:raw, copies},
+      {:raw, keepalives}
+    ]
+
+    if allocs == "" and sub.stages == [] and copies == "" and keepalives == "" do
+      {:raw, "    pass"}
+    else
+      {:join, "\n", parts}
+    end
+  end
+
+  defp emit_cpu_stage_list_tree(stages, all_nodes, buf_map) do
+    {:join, "\n", Enum.map(stages, &emit_stage_tree(&1, all_nodes, buf_map))}
+  end
+
   defp emit_cond(st, all_nodes, buf_map) do
     header = "    # stage #{st.id}: cond (#{length(st.clauses)} clause(s))"
     body = emit_cond_chain(st.clauses, st.else_sub, st.outputs, all_nodes, buf_map, 0)
@@ -7423,25 +8168,42 @@ defmodule DarkFlameMaster.Codegen.CPU do
     Enum.map_join(stages, "\n", &emit_stage(&1, all_nodes, buf_map))
   end
 
-  defp emit_cpu_local_allocs(buffers) do
-    Enum.map_join(buffers, "\n", fn tmp ->
-      sc = Types.mojo_scalar(tmp.type)
-      cnt = SymDim.to_mojo_int(SymDim.max_one(tmp.size))
+  defp emit_cpu_local_allocs([]), do: ""
 
-      """
-          var _tmp_buf_#{tmp.node_id} = _DfmCpuBuf[#{sc}](#{cnt}, True)
-          if _tmp_buf_#{tmp.node_id}.addr == 0:
-              return -1
-          var b_#{tmp.node_id} = _tmp_buf_#{tmp.node_id}.ptr()
-      """
-      |> String.trim_trailing()
-    end)
+  defp emit_cpu_local_allocs([first | _] = buffers) do
+    emit_cpu_arena_allocs(buffers, "_dfm_arena_#{first.node_id}")
   end
 
-  defp emit_cpu_local_keepalives(buffers) do
-    Enum.map_join(buffers, "\n", fn tmp ->
-      "    _ = _tmp_buf_#{tmp.node_id}^"
-    end)
+  defp emit_cpu_local_keepalives([]), do: ""
+
+  defp emit_cpu_local_keepalives([first | _] = buffers) do
+    emit_cpu_arena_keepalive(buffers, "_dfm_arena_#{first.node_id}")
+  end
+
+  defp emit_cpu_arena_allocs([], _arena_name), do: ""
+
+  defp emit_cpu_arena_allocs(buffers, arena_name) do
+    n = length(buffers)
+
+    alloc_lines =
+      buffers
+      |> Enum.with_index()
+      |> Enum.map(fn {tmp, slot} ->
+        sc = Types.mojo_scalar(tmp.type)
+        cnt = SymDim.to_mojo_int(SymDim.max_one(tmp.size))
+        "    var b_#{tmp.node_id} = #{arena_name}.alloc[#{sc}](#{slot}, #{cnt})"
+      end)
+
+    (["    var #{arena_name} = _DfmCpuTempArena(#{n})"] ++
+       alloc_lines ++
+       ["    if #{arena_name}.failed:", "        return -1"])
+    |> Enum.join("\n")
+  end
+
+  defp emit_cpu_arena_keepalive([], _arena_name), do: ""
+
+  defp emit_cpu_arena_keepalive(_buffers, arena_name) do
+    "    _ = #{arena_name}^"
   end
 
   defp emit_cpu_buf_copy(same_id, same_id, _size), do: ""
