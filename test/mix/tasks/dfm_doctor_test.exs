@@ -1,0 +1,545 @@
+defmodule Mix.Tasks.Dfm.DoctorTest do
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureIO
+
+  alias DarkFlameMaster.Toolchain
+  alias Mix.Tasks.Dfm.Doctor
+
+  defp fresh_tmp_dir(prefix) do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "#{prefix}_#{System.unique_integer([:positive, :monotonic])}"
+      )
+
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf(dir) end)
+    dir
+  end
+
+  defp with_os_env(overrides, fun) when is_map(overrides) and is_function(fun, 0) do
+    prev = Map.new(overrides, fn {k, _} -> {k, System.get_env(k)} end)
+
+    try do
+      Enum.each(overrides, fn
+        {k, nil} -> System.delete_env(k)
+        {k, v} -> System.put_env(k, v)
+      end)
+
+      fun.()
+    after
+      Enum.each(prev, fn
+        {k, nil} -> System.delete_env(k)
+        {k, v} -> System.put_env(k, v)
+      end)
+    end
+  end
+
+  defp with_app_env(overrides, fun) when is_list(overrides) and is_function(fun, 0) do
+    prev =
+      Enum.map(overrides, fn {k, _} ->
+        {k, Application.fetch_env(:dark_flame_master, k)}
+      end)
+
+    try do
+      Enum.each(overrides, fn
+        {k, :delete} -> Application.delete_env(:dark_flame_master, k)
+        {k, v} -> Application.put_env(:dark_flame_master, k, v)
+      end)
+
+      fun.()
+    after
+      Enum.each(prev, fn
+        {k, :error} -> Application.delete_env(:dark_flame_master, k)
+        {k, {:ok, v}} -> Application.put_env(:dark_flame_master, k, v)
+      end)
+    end
+  end
+
+  defp write_standalone_manifest!(dir, overrides \\ %{}) do
+    manifest =
+      Map.merge(
+        %{
+          version: 2,
+          cache_schema: Toolchain.cache_schema(),
+          nif_abi: Toolchain.nif_abi(),
+          os_arch_abi: Toolchain.host_os_arch_abi(),
+          mojo_semver: {1, 3},
+          runtime_required: false,
+          apple_fallback_gpu: false,
+          apple_metal4_mma: false,
+          entries: %{"sample_key" => "libdfm_sample.so"},
+          target_meta: %{
+            "sample_key" => %{
+              device: :cpu,
+              standalone: true,
+              effective_target: "--target-triple aarch64-unknown-linux-gnu",
+              target_flags: [],
+              native_host_cpu: false,
+              apple_metal4_mma: false,
+              required_cpu_features: []
+            }
+          }
+        },
+        overrides
+      )
+
+    File.write!(Path.join(dir, "manifest.etf"), :erlang.term_to_binary(manifest))
+    manifest
+  end
+
+  describe "CLI argument validation" do
+    test "rejects unknown options and unexpected positional arguments" do
+      assert_raise Mix.Error, ~r/invalid options for mix dfm\.doctor/, fn ->
+        Doctor.run(["--unknown-flag"])
+      end
+
+      assert_raise Mix.Error, ~r/unexpected positional arguments for mix dfm\.doctor/, fn ->
+        Doctor.run(["unexpected_arg"])
+      end
+    end
+  end
+
+  describe "live diagnostics" do
+    test "runs all diagnostic sections cleanly with --no-gpu and --strict" do
+      output =
+        capture_io(fn ->
+          assert :ok == Doctor.run(["--no-gpu", "--strict"])
+        end)
+
+      assert output =~ "DarkFlameMaster Doctor"
+      assert output =~ "Elixir / OTP & NIF"
+      assert output =~ "[ok] Elixir #{System.version()} / Erlang/OTP #{System.otp_release()}"
+      assert output =~ "[ok] NIF loaded (ABI v#{Toolchain.nif_abi()}, libc: "
+      assert output =~ "Mojo / MAX Toolchain"
+      assert output =~ "[ok] Mojo: "
+      assert output =~ "[>= 1.3.0]"
+      assert output =~ "Standalone CPU AOT linker:"
+      assert output =~ "CPU Topology & ISA"
+      assert output =~ "Host CPU:"
+      assert output =~ "CPU thread plan:"
+      assert output =~ "Compute ISA:"
+      assert output =~ "GPU Discovery"
+      assert output =~ "Hardware GPUs (Silico.GPU):"
+      assert output =~ "[ok] GPU runtime: skipped (--no-gpu)"
+      assert output =~ "Cache & Precompiled AOT"
+      assert output =~ "Cache directory:"
+      assert output =~ "Precompiled AOT:"
+      assert output =~ "0 fail"
+    end
+
+    @tag :gpu
+    test "runs live GPU runtime discovery cleanly with --strict" do
+      output =
+        capture_io(fn ->
+          assert :ok == Doctor.run(["--strict"])
+        end)
+
+      assert output =~ "GPU Discovery"
+      assert output =~ "[ok] GPU runtime:"
+      refute output =~ "skipped (--no-gpu)"
+
+      if output =~ "GPU 0:" do
+        assert output =~ "api:"
+        assert output =~ "memory:"
+        assert output =~ "VRAM:"
+        assert output =~ "max_streams:"
+      end
+
+      assert output =~ "0 fail"
+    end
+  end
+
+  describe "missing and outdated Mojo fallback behavior" do
+    test "missing Mojo without precompiled_dir reports failure and fails --strict" do
+      missing_mojo = Path.join(fresh_tmp_dir("dfm_doc_missing_mojo"), "no_such_mojo")
+
+      with_os_env(
+        %{"DFM_MOJO_PATH" => missing_mojo, "DFM_PRECOMPILED_DIR" => nil},
+        fn ->
+          with_app_env([mojo_path: :delete, precompiled_dir: :delete], fn ->
+            output =
+              capture_io(fn ->
+                assert :ok == Doctor.run(["--no-gpu"])
+              end)
+
+            assert output =~ "[fail] Mojo:"
+            assert output =~ "Hint: install Mojo >= 1.3.0"
+            assert output =~ "1 fail"
+
+            strict_out =
+              capture_io(fn ->
+                assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                  Doctor.run(["--no-gpu", "--strict"])
+                end
+              end)
+
+            assert strict_out =~ "[fail] Mojo:"
+          end)
+        end
+      )
+    end
+
+    test "disabled Mojo with valid standalone precompiled_dir downgrades to warning and passes --strict" do
+      precompiled = fresh_tmp_dir("dfm_doc_precompiled")
+      write_standalone_manifest!(precompiled)
+
+      with_os_env(
+        %{"DFM_MOJO_PATH" => nil, "DFM_PRECOMPILED_DIR" => precompiled},
+        fn ->
+          with_app_env([mojo_path: :disabled, precompiled_dir: :delete], fn ->
+            output =
+              capture_io(fn ->
+                assert :ok == Doctor.run(["--strict"])
+              end)
+
+            assert output =~ "[warn] Mojo: not available"
+            assert output =~ "using precompiled AOT artifacts"
+            assert output =~ "[ok] GPU runtime: not bundled (standalone CPU-only precompiled AOT)"
+            assert output =~ "[ok] Precompiled AOT: #{precompiled}"
+            assert output =~ "manifest.etf v2, 1 kernel(s)"
+            assert output =~ "standalone zero-runtime CPU"
+            assert output =~ "0 fail"
+          end)
+        end
+      )
+    end
+
+    test "outdated Mojo binary reports failure with upgrade hint and fails --strict" do
+      bin_dir = fresh_tmp_dir("dfm_doc_old_mojo")
+      fake_mojo = Path.join(bin_dir, "mojo")
+      File.write!(fake_mojo, "#!/bin/sh\necho 'mojo 1.2.0 (00000000)'\n")
+      File.chmod!(fake_mojo, 0o755)
+
+      with_os_env(%{"DFM_MOJO_PATH" => fake_mojo}, fn ->
+        with_app_env([mojo_path: :delete], fn ->
+          output =
+            capture_io(fn ->
+              assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                Doctor.run(["--no-gpu", "--strict"])
+              end
+            end)
+
+          assert output =~ "[fail] Mojo: mojo 1.2.0 (00000000) (#{fake_mojo})"
+          assert output =~ "does not meet >= 1.3.0 requirement"
+          assert output =~ "Hint: upgrade Mojo/MAX"
+        end)
+      end)
+    end
+  end
+
+  describe "custom cache, precompiled AOT, and CPU scheduling configuration" do
+    test "reports non-existent cache directory under writable parent and CPU env overrides" do
+      parent = fresh_tmp_dir("dfm_doc_cache_parent")
+      future_cache = Path.join(parent, "nested/cache_root")
+
+      with_os_env(
+        %{
+          "DFM_CACHE_DIR" => future_cache,
+          "DFM_CPU_THREADS" => "2",
+          "DFM_CPU_SCHEDULING" => "all"
+        },
+        fn ->
+          with_app_env([cache_dir: :delete, cpu_threads: :delete, cpu_scheduling: :delete], fn ->
+            output =
+              capture_io(fn ->
+                assert :ok == Doctor.run(["--no-gpu", "--strict"])
+              end)
+
+            assert output =~ "[ok] Cache directory: #{future_cache} (does not exist yet;"
+            assert output =~ "is writable)"
+            assert output =~ "[ok] CPU thread plan: 2 thread(s) (scheduling: all"
+            assert output =~ "override: 2"
+            refute File.exists?(future_cache)
+          end)
+        end
+      )
+    end
+
+    test "reports failure when cache path is a regular file or CPU scheduling is invalid" do
+      base = fresh_tmp_dir("dfm_doc_bad_cache")
+      file_path = Path.join(base, "not_a_dir")
+      File.write!(file_path, "conflict")
+
+      with_os_env(
+        %{
+          "DFM_CACHE_DIR" => file_path,
+          "DFM_CPU_SCHEDULING" => "invalid_policy",
+          "DFM_PRECOMPILED_DIR" => nil
+        },
+        fn ->
+          with_app_env(
+            [cache_dir: :delete, cpu_scheduling: :delete, precompiled_dir: :delete],
+            fn ->
+              output =
+                capture_io(fn ->
+                  assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                    Doctor.run(["--no-gpu", "--strict"])
+                  end
+                end)
+
+              assert output =~
+                       "[fail] Cache directory: #{file_path} (expected directory, got regular)"
+
+              assert output =~ "[fail] CPU thread plan: invalid :cpu_scheduling"
+            end
+          )
+        end
+      )
+    end
+
+    test "reports missing, corrupt, and incompatible precompiled AOT manifests accurately" do
+      base = fresh_tmp_dir("dfm_doc_manifests")
+      missing_dir = Path.join(base, "missing")
+      empty_dir = Path.join(base, "empty")
+      corrupt_dir = Path.join(base, "corrupt")
+      wrong_abi_dir = Path.join(base, "wrong_abi")
+
+      File.mkdir_p!(empty_dir)
+      File.mkdir_p!(corrupt_dir)
+      File.mkdir_p!(wrong_abi_dir)
+      File.write!(Path.join(corrupt_dir, "manifest.etf"), "not-an-etf-term")
+      write_standalone_manifest!(wrong_abi_dir, %{os_arch_abi: "freebsd-riscv64-unknown"})
+
+      # Missing directory warns when Mojo is available
+      with_os_env(%{"DFM_PRECOMPILED_DIR" => missing_dir}, fn ->
+        with_app_env([precompiled_dir: :delete], fn ->
+          out =
+            capture_io(fn ->
+              assert :ok == Doctor.run(["--no-gpu", "--strict"])
+            end)
+
+          assert out =~ "[warn] Precompiled AOT: #{missing_dir} (directory does not exist)"
+        end)
+      end)
+
+      # Empty directory (no manifest.etf) fails when Mojo is disabled
+      with_os_env(%{"DFM_PRECOMPILED_DIR" => empty_dir}, fn ->
+        with_app_env([mojo_path: :disabled, precompiled_dir: :delete], fn ->
+          out =
+            capture_io(fn ->
+              assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                Doctor.run(["--no-gpu", "--strict"])
+              end
+            end)
+
+          assert out =~ "[fail] Precompiled AOT: #{empty_dir} (manifest.etf missing)"
+          assert out =~ "[fail] Mojo:"
+        end)
+      end)
+
+      # Corrupt manifest.etf always fails --strict
+      with_os_env(%{"DFM_PRECOMPILED_DIR" => corrupt_dir}, fn ->
+        with_app_env([precompiled_dir: :delete], fn ->
+          out =
+            capture_io(fn ->
+              assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                Doctor.run(["--no-gpu", "--strict"])
+              end
+            end)
+
+          assert out =~
+                   "[fail] Precompiled AOT: #{corrupt_dir} (manifest.etf unreadable or corrupted)"
+        end)
+      end)
+
+      # Incompatible host ABI fails --strict
+      with_os_env(%{"DFM_PRECOMPILED_DIR" => wrong_abi_dir}, fn ->
+        with_app_env([precompiled_dir: :delete], fn ->
+          out =
+            capture_io(fn ->
+              assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                Doctor.run(["--no-gpu", "--strict"])
+              end
+            end)
+
+          assert out =~ "[fail] Precompiled AOT: #{wrong_abi_dir}"
+          assert out =~ "incompatible with host"
+        end)
+      end)
+
+      # Runtime-required manifest missing staged Mojo runtime libraries fails --strict
+      missing_rt_dir = Path.join(base, "missing_runtime")
+      File.mkdir_p!(missing_rt_dir)
+      write_standalone_manifest!(missing_rt_dir, %{runtime_required: true})
+
+      with_os_env(%{"DFM_PRECOMPILED_DIR" => missing_rt_dir}, fn ->
+        with_app_env([precompiled_dir: :delete], fn ->
+          out =
+            capture_io(fn ->
+              assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                Doctor.run(["--no-gpu", "--strict"])
+              end
+            end)
+
+          assert out =~ "[fail] Precompiled AOT: #{missing_rt_dir}"
+          assert out =~ "missing required staged Mojo runtime libraries"
+        end)
+      end)
+    end
+
+    test "read-only cache directory fails without precompiled AOT and warns with valid precompiled AOT" do
+      ro_cache = fresh_tmp_dir("dfm_doc_ro_cache")
+      File.chmod!(ro_cache, 0o500)
+      on_exit(fn -> File.chmod(ro_cache, 0o700) end)
+
+      if File.stat!(ro_cache).access == :read do
+        with_os_env(%{"DFM_CACHE_DIR" => ro_cache, "DFM_PRECOMPILED_DIR" => nil}, fn ->
+          with_app_env([cache_dir: :delete, precompiled_dir: :delete], fn ->
+            out =
+              capture_io(fn ->
+                assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                  Doctor.run(["--no-gpu", "--strict"])
+                end
+              end)
+
+            assert out =~ "[fail] Cache directory: #{ro_cache} (exists, not writable)"
+          end)
+        end)
+
+        precompiled = fresh_tmp_dir("dfm_doc_ro_precompiled")
+        write_standalone_manifest!(precompiled)
+
+        with_os_env(%{"DFM_CACHE_DIR" => ro_cache, "DFM_PRECOMPILED_DIR" => precompiled}, fn ->
+          with_app_env([cache_dir: :delete, precompiled_dir: :delete], fn ->
+            out =
+              capture_io(fn ->
+                assert :ok == Doctor.run(["--no-gpu", "--strict"])
+              end)
+
+            assert out =~ "[warn] Cache directory: #{ro_cache} (exists, not writable)"
+            assert out =~ "0 fail"
+          end)
+        end)
+      end
+    end
+
+    test "failing Mojo version invocation is reported cleanly without crashing" do
+      bin_dir = fresh_tmp_dir("dfm_doc_broken_mojo")
+      fake_mojo = Path.join(bin_dir, "mojo")
+      File.write!(fake_mojo, "#!/bin/sh\necho 'runtime loader error' >&2\nexit 1\n")
+      File.chmod!(fake_mojo, 0o755)
+
+      with_os_env(%{"DFM_MOJO_PATH" => fake_mojo}, fn ->
+        with_app_env([mojo_path: :delete], fn ->
+          out =
+            capture_io(fn ->
+              assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                Doctor.run(["--no-gpu", "--strict"])
+              end
+            end)
+
+          assert out =~ "[fail] Mojo: found at #{fake_mojo} but version check failed"
+          assert out =~ "Hint:"
+        end)
+      end)
+    end
+  end
+
+  describe "diagnostic edge cases via injected probes" do
+    test "missing NIF fails --strict with rebuild hint and skips live GPU probe" do
+      output =
+        capture_io(fn ->
+          assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+            Doctor.run(["--strict"], nif_check: fn -> {:error, :nif_not_loaded} end)
+          end
+        end)
+
+      assert output =~ "[fail] NIF not loaded (:nif_not_loaded)"
+      assert output =~ "Hint: rebuild the NIF with DFM_BUILD=1"
+      assert output =~ "[warn] GPU runtime: skipped (NIF not loaded)"
+    end
+
+    test "CPU-only host with missing cc warns on linker and passes --strict" do
+      output =
+        capture_io(fn ->
+          assert :ok ==
+                   Doctor.run(["--strict"],
+                     find_cc: fn -> nil end,
+                     silico_gpu_probe: fn ->
+                       {:ok, %{devices: [], probe: %{complete: true}}}
+                     end,
+                     gpu_device_count: fn -> {:ok, 0} end
+                   )
+        end)
+
+      assert output =~ "[warn] Standalone CPU AOT linker: no C compiler"
+      assert output =~ "[ok] Hardware GPUs (Silico.GPU): none detected"
+      assert output =~ "[ok] GPU runtime: 0 device(s) available (running CPU-only)"
+      assert output =~ "0 fail"
+    end
+
+    test "discrete multi-GPU host formats VRAM, memory mode, and max_streams cleanly" do
+      output =
+        capture_io(fn ->
+          assert :ok ==
+                   Doctor.run(["--strict"],
+                     silico_gpu_probe: fn ->
+                       {:ok,
+                        %{
+                          probe: %{complete: true},
+                          devices: [
+                            %{
+                              model: "Generic Discrete GPU",
+                              name: "gpu0",
+                              kind: :discrete,
+                              memory_model: :dedicated,
+                              state: :ready,
+                              vram_bytes: 25_769_803_776
+                            }
+                          ]
+                        }}
+                     end,
+                     gpu_device_count: fn -> {:ok, 2} end,
+                     gpu_device_info: fn 0 ->
+                       {:ok,
+                        %{
+                          id: 0,
+                          name: "Generic Discrete GPU",
+                          api: "cuda",
+                          unified_memory: false,
+                          total_vram: 25_769_803_776
+                        }}
+                     end,
+                     gpu_max_streams: fn 0 -> {:ok, 8} end
+                   )
+        end)
+
+      assert output =~
+               "[ok] Hardware GPUs (Silico.GPU): 1 device(s) - Generic Discrete GPU (discrete, dedicated, ready, VRAM: 24.0 GiB)"
+
+      assert output =~ "[ok] GPU runtime: 2 device(s) available"
+
+      assert output =~
+               "[ok] GPU 0: Generic Discrete GPU (api: cuda, memory: discrete, VRAM: 24.0 GiB, max_streams: 8)"
+
+      assert output =~ "0 fail"
+    end
+
+    test "degraded beam CPU probe emits warning without failing --strict" do
+      output =
+        capture_io(fn ->
+          assert :ok ==
+                   Doctor.run(["--no-gpu", "--strict"],
+                     cpu_topology: fn ->
+                       {:ok,
+                        %{
+                          probe: %{method: :beam},
+                          host: %{arch: :x86_64, brand: nil},
+                          isa: %{profile: nil, features: [], vlen_bits: nil, sme_svl_bits: nil},
+                          physical_cores: 4,
+                          logical_cpus: 8,
+                          is_hybrid: false,
+                          perf_levels: []
+                        }}
+                     end
+                   )
+        end)
+
+      assert output =~ "[ok] Host CPU: x86_64, 4 physical / 8 logical cores, probe: beam"
+      assert output =~ "[warn] Compute ISA: feature details unavailable (probe: beam)"
+      assert output =~ "0 fail"
+    end
+  end
+end

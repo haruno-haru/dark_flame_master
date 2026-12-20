@@ -108,7 +108,8 @@ defmodule DarkFlameMaster.MixProject do
           DarkFlameMaster.Sigil,
           DarkFlameMaster.Mojo,
           Mix.Tasks.Dfm.Compile,
-          Mix.Tasks.Dfm.Cache.Prune
+          Mix.Tasks.Dfm.Cache.Prune,
+          Mix.Tasks.Dfm.Doctor
         ]
       ]
     ]
