@@ -8,29 +8,68 @@ DarkFlameMaster lowers `Nx.defn` graphs into fused Mojo kernels, compiles them a
 Nx.defn -> Fusion -> Mojo -> Native Shared Lib -> C NIF
 ```
 
-- Works as a drop-in `Nx.Defn.Compiler` and an eager CPU/GPU `Nx.Backend`.
-- Automatically fuses elementwise chains, matmul epilogues, RMSNorm, masked softmax, FlashAttention with GQA and Split-K decode, and W4A16/W8A16 quantized matmuls.
-- Compiles symbolic dynamic shapes once so variable sequence lengths do not trigger recompilation on every call, and supports offline AOT builds (`mix dfm.compile`) for releases without Mojo installed.
-- Lets you drop inline `~MOJO` GPU or CPU kernels straight into `Nx.defn` with compile-time checks mapped back to Elixir file and line numbers.
-- Supports FP8, complex numbers, native FFT, `eigh`/`svd`, and `Nx.Defn.grad` training loops.
+- Works as a drop-in `Nx.Defn.Compiler` and eager CPU/GPU `Nx.Backend`, with dedicated per-stream GPU worker threads (zero BEAM `DirtyIo` starvation; up to 8 concurrent CUDA streams) and `Nx.donatable/1` zero-allocation GPU buffer donation.
+- Automatically fuses elementwise chains, matmul epilogues, RMSNorm, LayerNorm, 1-pass Cross-Entropy, RoPE, Split-SwiGLU/GeGLU/ReGLU, masked softmax, FlashAttention with GQA and single-launch Split-K FlashDecode, W4A16/W8A16 quantized matmuls, and 3D stacked MoE `Quantization.gather_matmul/4`.
+- Compiles symbolic dynamic shapes once so variable sequence lengths never recompile, and builds offline AOT releases (`mix dfm.compile`) -- including zero-Modular-runtime standalone pure-CPU libraries (down to `77 KB` on Alpine ARM64 musl).
+- Embeds differentiable `~MOJO` GPU/CPU kernels directly inside `Nx.defn` with runtime `:scalars`, opt-in `:in_place` / `:bitcast` donation, `:zero_outputs`, `:custom_grad`, and compile-time checks mapped back to Elixir file and line numbers.
+- Supports zero-copy `Nx.to_pointer/2`, `Nx.from_pointer/5`, `DarkFlameMaster.DLPack` (v0.8 & v1.0, verified with PyTorch `kDLCUDA` and NumPy), device-resident `print_value`/`:hooks`/`Nx.runtime_call/3`, `custom_grad`, cuDNN-free `conv2d` forward/backward, FP8, complex numbers, native FFT, `eigh`/`svd`, and `99` Lean 4 formal proofs in CI.
 
 ## Performance Snapshot
 
-Measured end-to-end from Elixir `Nx.defn` on an NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB GDDR7, Linux x86_64, Mojo 1.2 / MAX 26.7), keeping tensors on GPU with strict per-iteration synchronization:
+### 4-Bit LLM Inference: Apple Silicon Metal 4 (`Qwen3-8B / 14B / 32B`, `max_seq=2048`)
 
-| Workload | Latency | Throughput |
-| --- | ---: | ---: |
-| MatMul 4096x4096 (f8_e4m3fn NT / NN) | 0.255 ms / 0.274 ms | 539.0 / 501.6 TFLOPS |
-| MatMul 4096x4096 (bf16 / f16) | 0.416 ms / 0.422 ms | 330.4 / 325.7 TFLOPS |
-| MatMul 4096x4096 (f32 TF32 / strict IEEE) | 0.844 ms / 1.947 ms | 162.8 / 70.6 TFLOPS |
-| Fused GELU (64M f32, 512 MB RW) | 0.430 ms | 1,248.5 GB/s |
-| Fused 8-op Chain (4M f32) | 0.031 ms | 1,082.4 GB/s |
-| Causal FlashAttention (32h x 1024 x 128 f16) | 0.159 ms | 54.0 TFLOPS |
-| Split-K FlashDecoding (32h x 1 x 2048 x 128 f16) | 0.047 ms | 713.9 GB/s |
-| W4A16 / W8A16 Decode (1x4096x4096 f16) | 0.036 ms / 0.038 ms | 262.1 / 469.1 GB/s |
-| Conv2D 1x64x56x56 3x3 (f32, cuDNN-free) | 0.060 ms | 3.85 TFLOPS |
+Measured end-to-end from Elixir `Nx.defn` on identical 4-bit MLX safetensors (3-run median, zero-allocation buffer donation, Metal unified-memory slab allocator, cached `DeviceFunction` dispatch, and Metal 4 W4A16 MMA prefill):
 
-See [BENCHMARKS.md](BENCHMARKS.md) for the full NVIDIA A100 and Blackwell comparisons against EXLA, NVIDIA L4 numbers, Apple Silicon comparisons against EMLX, and Linux x86_64 / ARM64 CPU tables.
+| Model | Metric | DarkFlameMaster v0.2 | EMLX 0.6 (`jit`) | `llama.cpp -fa 1` | `mlx-lm 0.32.2` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Qwen3-8B** | `pp128` / `pp512` (tok/s) | **2,954** / 3,503 | 2,528 / 3,578 | 1,997 / 2,813 | 3,527 / 3,979 |
+| **Qwen3-8B** | `tg128` (tok/s) / Peak VRAM | **105.9** / **4.97 GB** | 86.6 / 6.79 GB | 99.5 / - | 111.7 / 5.27 GB |
+| **Qwen3-14B** | `pp128` / `pp512` (tok/s) | **1,593** / 1,875 | 1,541 / 1,946 | 1,119 / 1,611 | 2,133 / 2,238 |
+| **Qwen3-14B** | `tg128` (tok/s) / Peak VRAM | **62.6** / **8.94 GB** | 52.8 / 10.68 GB | 59.0 / - | 63.1 / 8.86 GB |
+| **Qwen3-32B** | `pp128` / `pp512` (tok/s) | **788** / **837** | 698 / 824 | 483 / 687 | 911 / 955 |
+| **Qwen3-32B** | `tg128` (tok/s) / Peak VRAM | **28.8** / **19.42 GB** | 23.3 / 39.32 GB | 27.1 / - | 28.7 / 19.19 GB |
+
+### 4-Bit LLM Inference: NVIDIA A100-SXM4-80GB CUDA (`Qwen3-8B / 14B / 32B`, `max_seq=2048`)
+
+Measured on Linux `x86_64` (`sm_80`, CUDA 13.0, Mojo 1.3.0) with runtime-guarded aligned vector I/O and bit-exact `F16x2` W4 GEMV (`1,491 GB/s` W4 dequantize, `947-1,069 GB/s` W4 GEMV):
+
+| Model | Engine | `pp128` (tok/s) | `pp512` (tok/s) | `tg128` (tok/s) | Peak VRAM |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Qwen3-8B** | **DarkFlameMaster v0.2 W4** | **4,818** | **10,704** | **133.8** | **4.97 GB** |
+| **Qwen3-8B** | EXLA 1.1.0 W4 / BF16 | 2,824 / 3,784 | 8,017 / 8,487 | 25.5 / 36.7 | 8.45 / 32.45 GiB |
+| **Qwen3-8B** | `llama.cpp` CUDA (Q4_K_M) | 3,388 | 4,799 | 152.3 | - |
+| **Qwen3-14B** | **DarkFlameMaster v0.2 W4** | **2,570** | **5,614** | **88.4** | **8.94 GB** |
+| **Qwen3-14B** | EXLA 1.1.0 W4 / BF16 | 1,922 / 2,949 | 4,944 / 6,361 | 16.6 / 27.6 | 16.45 / 32.45 GiB |
+| **Qwen3-32B** | **DarkFlameMaster v0.2 W4** | **1,136** | **2,451** | **42.8** | **19.42 GB** |
+| **Qwen3-32B** | EXLA 1.1.0 W4 / BF16 | 953 / 1,522 | 2,286 / 2,944 | 8.1 / 14.5 | 32.45 / 71.77 GiB |
+
+### Sparse MoE: `Qwen3-30B-A3B-4bit` on Apple Silicon Metal 4 (`E=128, top_k=8, bf16`)
+
+Shared bit-identical W4 `g64` affine fixtures (`0.000e+00` bit-exact parity across all 8/8 sorted MMA/NAX prefill cases and `<= 1 ULP` across all 28 cases vs Python `mlx 0.33.0`). EMLX `0.6.0` is benchmarked via its native `EMLX.gather_qmm` `eager` and `hybrid` paths:
+
+| Workload (async / synced, median `us`) | DarkFlameMaster v0.2 | EMLX 0.6 `eager` | EMLX 0.6 `hybrid` | Python `mlx 0.33` |
+| --- | ---: | ---: | ---: | ---: |
+| Standalone `gate_proj` `M=1` (unsorted) | **22.5** / **143.2** | 29.1 / 186.3 | - | 17.1 / 137.0 |
+| Standalone `gate_proj` `M=512` (unsorted) | **551.1** / **777.8** | 4,086.5 / 4,341.4 | - | 4,212.1 / 4,454.7 |
+| Standalone `down_proj` `M=512` (unsorted) | **567.2** / **812.5** | 5,614.5 / 5,875.2 | - | 7,894.1 / 8,073.1 |
+| Standalone `gate_proj` / `down_proj` `M=512` (sorted) | 568.6 / 564.1 | 470.7 / 435.1 | - | 461.6 / 422.1 |
+| Full 1-layer MoE `M=1` | 172.0 / **242.1** | 462.8 / 453.2 | 161.8 / 328.5 | 65.3 / 182.4 |
+| Full 1-layer MoE `M=4` | 242.0 / **387.6** | 375.0 / 529.5 | 226.1 / 431.2 | 187.7 / 297.6 |
+| Full 1-layer MoE `M=512` | **1,969.2** / 2,186.6 | 2,164.2 / 2,364.9 | 1,915.4 / 2,154.0 | 1,823.5 / 1,935.3 |
+
+On NVIDIA A100-SXM4-40GB CUDA, the same `Qwen3-30B-A3B-4bit` MoE binary runs `M=1` standalone `gate_proj`/`down_proj` in `28.0 / 29.1 us` and a full 1-layer MoE block in `115.3 us` (`M=1`), `260.7 us` (`M=4`), and `12,189 us` (`M=512`).
+
+### ARM64 CPU Roofline (`sdot`/`smmla` Q16 W4) & Zero-Runtime AOT
+
+Exact 2-pass Q16 ARM64 `dotprod` (`sdot`) and `i8mm` (`smmla`) W4/W8 kernels with a lock-free adaptive-spin `DfmCpuPool`:
+
+| ARM64 Hardware Profile | W4 Decode BW (% STREAM) | W4 Prefill (`M=32`) | `Qwen3-0.6B-4bit` (`pp` / `tg23`) |
+| --- | ---: | ---: | ---: |
+| 18-core Apple Silicon (18T) | 251.4 GB/s (86.0%) | 2,293 GFLOPS (`smmla`) | 1,148 / 155-172 tok/s |
+| 12-core ARMv9.2 (8 P-cores, 4 KiB) | 41.8 GB/s (104.6%) | 682 GFLOPS (`smmla`) | 273 / 37.3 tok/s |
+| 4-core ARMv8.2 Cortex-A76 (16 KiB, zero-Mojo AOT) | 11.2 GB/s (80-89%) | 108 GFLOPS (`sdot`) | 65.0 / 16.8 tok/s |
+
+See [BENCHMARKS.md](BENCHMARKS.md) for the full NVIDIA Blackwell (`sm_120a`), A100, and L4 dense kernel comparisons against EXLA, Apple Silicon comparisons against EMLX, and Linux `x86_64` / ARM64 CPU tables.
 
 ## Installation
 
@@ -39,7 +78,7 @@ Add `dark_flame_master` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:dark_flame_master, "~> 0.1.0"}
+    {:dark_flame_master, "~> 0.2.0"}
   ]
 end
 ```
@@ -86,15 +125,18 @@ gpu_x = Nx.tensor([[1.0, 2.0]], type: :f32, backend: {DarkFlameMaster.Backend, d
 gpu_y = Nx.add(Nx.sin(gpu_x), 1.0)
 ```
 
-### Group-Wise Quantization (W4A16 / W8A16)
+### Group-Wise Quantization (W4A16 / W8A16 & Sparse MoE)
 
-Pack linear weights into MLX-compatible 4-bit or 8-bit `QuantizedWeight` structs and run fused dequantized decode (GEMV) or chunked prefill (MatMul) inside `Nx.defn`:
+Pack linear or 3D stacked Mixture-of-Experts weights into MLX-compatible 4-bit or 8-bit `QuantizedWeight` structs and run fused dequantized decode (GEMV), chunked prefill (MatMul), or sparse MoE `gather_matmul/4` inside `Nx.defn`:
 
 ```elixir
 alias DarkFlameMaster.Quantization
 
 qw = Quantization.quantize(w_f16, bits: 4, group_size: 64, mode: :affine)
 y = Nx.Defn.jit_apply(&Quantization.matmul/2, [x_f16, qw], compiler: DarkFlameMaster, device: :gpu)
+
+# 3D stacked MoE expert weights {E, N, K} with router expert indices {M, top_k}
+y_moe = Quantization.gather_matmul(x_bf16, qw_experts, top_k_indices)
 ```
 
 ### Inspecting Generated Mojo
@@ -105,7 +147,7 @@ IO.puts(DarkFlameMaster.to_mojo(&MyKernels.gelu/1, [Nx.template({1_000_000}, :f3
 
 ### Inline Custom Mojo Kernels
 
-You can write hand-tuned Mojo GPU or CPU kernels directly inside `Nx.defn` with `mojo_kernel/2` and the `~MOJO` sigil. Adding the `g` (GPU) or `c` (standalone CPU) sigil modifier runs a fast syntax and type check during `mix compile`, mapping compiler errors back to your Elixir file and line:
+You can write hand-tuned Mojo GPU or CPU kernels directly inside `Nx.defn` with `mojo_kernel/2` and the `~MOJO` sigil. Adding the `g` (GPU) or `c` (standalone CPU) sigil modifier runs a fast syntax and type check during `mix compile`, mapping compiler errors back to your Elixir file and line. `mojo_kernel/2` also supports zero-sync runtime `:scalars` (host or device), opt-in `:in_place` donation (strict shape/type or `{out_idx, in_idx, :bitcast}`), `:zero_outputs`, symbolic `:shared_mem_bytes`, and `:custom_grad` for differentiable custom kernels:
 
 ```elixir
 defmodule MyCustomOps do
@@ -164,9 +206,20 @@ x = Nx.iota({8}, type: :f32)
 {:ok, [out]} = DarkFlameMaster.run_mojo(kernel, [x], [{{8}, :f32}])
 ```
 
+### Zero-Copy Pointers, DLPack & Host Callbacks
+
+Exchange CPU or GPU tensors zero-copy via `Nx.to_pointer/2`, `Nx.from_pointer/5`, or `DarkFlameMaster.DLPack` (v0.8 and v1.0 C ABI across all 16 Nx dtypes including FP8), and inspect or integrate host Elixir code inside `Nx.defn` via device-resident `print_value/2`, `:hooks`, and `Nx.runtime_call/3`:
+
+```elixir
+alias DarkFlameMaster.DLPack
+
+{:ok, capsule} = DLPack.to_dlpack(gpu_tensor, version: :v1)
+{:ok, imported} = DLPack.from_dlpack(capsule, device: :gpu)
+```
+
 ### Offline AOT Precompilation
 
-Declare `@dfm_aot` targets in your modules and run `mix dfm.compile` to build portable shared libraries, bundled Mojo runtime libs, and a manifest into `priv/dfm_kernels`. Production releases can then load and run those kernels with zero cold start and without Mojo installed:
+Declare `@dfm_aot` targets in your modules and run `mix dfm.compile` to build portable shared libraries and a validated `manifest.etf` into `priv/dfm_kernels`. Production releases load and run those kernels with zero cold start and without Mojo installed. Pure-CPU kernels without Modular runtime symbols compile via `mojo build --emit object` + `cc -shared` into standalone zero-Modular-runtime libraries (linking only libc/libm/libSystem, including `77 KB` Alpine ARM64 musl `.so` binaries), while GPU and runtime-backed kernels bundle their Modular runtime libraries automatically:
 
 ```elixir
 defmodule MyModel do
@@ -202,7 +255,7 @@ config :dark_flame_master,
   # and native device VRAM on discrete CUDA and ROCm GPUs.
   gpu_memory_mode: :auto,
 
-  # CPU worker scheduling: :auto | :performance | :all (env: DFM_CPU_SCHEDULING)
+  # CPU worker scheduling: :auto | :performance | :all (env: DFM_CPU_SCHEDULING, DFM_CPU_THREADS)
   # :auto aligns thread count with physical cores and cgroup quotas via silico_cpu.
   cpu_scheduling: :auto,
 
@@ -213,6 +266,8 @@ config :dark_flame_master,
     on_missing_mojo: :raise
   ]
 ```
+
+On discrete CUDA/ROCm GPUs, double-buffered pinned host staging defaults to a `32 KiB` threshold and `1 MiB` chunk size and can be tuned at runtime via `DarkFlameMaster.GPU.set_pinned_staging/1` (or `DFM_PINNED_STAGING_THRESHOLD` / `DFM_PINNED_STAGING_CHUNK_BYTES`).
 
 ## Installing Mojo & MAX
 
@@ -274,24 +329,31 @@ A few deployment notes to keep in mind:
 - Sharing `DFM_CACHE_DIR` across nodes means anyone who can write to that directory controls native code executed by every reading node. In read-only container filesystems, point `DFM_PRIVATE_CACHE_DIR` at a writable executable volume.
 - CPU tensors serialize across distributed BEAM nodes normally. GPU tensors hold node-local device handles, so copy or transfer them to `Nx.BinaryBackend` before sending them across nodes.
 
-## Platform Support & Limitations
+## Verification
+
+- **Lean 4 formal proofs (`mix formal`)**: 6 proof suites (`99` theorems, `0 sorry`, blocking in CI) verifying `Coordinator` protocols, `SymDim` algebra, `Hardware` ISA gating, `Donation` safety (including custom kernels and segmented hooks), `DfmGpuStream` lock-order DAG / wait-graph acyclicity / causal barriers / retired-list liveness, and 3-state `DfmBackingOrigin` / DLPack capsule single-deleter invariants and 16-dtype bijection.
+- **CUDA sanitizers**: Quad NVIDIA `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`) verified with `0` errors and `0` hazards on A100 across quantized LLM, MoE, `~MOJO`, `conv2d` backward, DLPack, pinned staging, and 4-stream CUDA execution.
+- **C NIF sanitizers**: Clang (macOS) and GCC (Linux `x86_64` and `aarch64` 4K/16K) `-Wall -Wextra -Werror` with ASan, UBSan, LSan, and TSan (`0` errors, `0` leaks, `0` data races).
+
+## Platform Support & Current Scope
 
 Tested on Mojo 1.3+ across:
-- macOS Apple Silicon (CPU and Metal GPU)
-- Linux x86_64 and ARM64 CPUs (4 KiB and 16 KiB page kernels)
-- NVIDIA Ampere, Ada Lovelace, and Blackwell GPUs (including FP8 Tensor Cores on Ada/Blackwell, automatic f16 upcast on Ampere, strict IEEE f32, f64/c128, FlashAttention, Split-K decode, W4A16/W8A16, and cuDNN-free Conv2D)
+- macOS Apple Silicon (CPU and Metal GPU, including Metal 4 W4A16 MMA)
+- Linux `x86_64` and ARM64 CPUs (glibc and Alpine ARM64 musl standalone AOT, 4 KiB and 16 KiB page kernels)
+- NVIDIA Ampere (`sm_80`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120a`) GPUs (including up to 8 concurrent CUDA worker streams, FP8 Tensor Cores on Ada/Blackwell, automatic `f16` upcast on Ampere, strict IEEE `f32`, `f64`/`c128`, FlashAttention, Split-K FlashDecode, W4A16/W8A16, MoE `gather_matmul`, `kDLCUDA` DLPack with PyTorch, and cuDNN-free `conv2d` forward/backward)
 - AMD ROCm/HIP (tested on RDNA 2 APU with ROCm 7.1)
 
-Cross-compiled, pending physical hardware testing:
-- NVIDIA Hopper and Blackwell datacenter GPUs, AMD CDNA and RDNA 3+ GPUs, and multi-GPU (`device_id >= 1`) setups.
-
-Not yet supported:
-- `Nx.from_pointer/5`, `Nx.to_pointer/2`, `Nx.runtime_call/3`, `Nx.Defn.Kernel.print_value/2`, sub-byte integer types (`:u2`, `:u4`, `:s2`, `:s4`), and `f64`/`c128` on Metal GPUs (both work on CPU and CUDA).
+Current scope and limitations:
+- **Single-GPU in v0.2**: Multi-GPU P2P execution (`device_id >= 1` coordination) is planned for v0.3.
+- **GPU stream concurrency**: NVIDIA CUDA supports up to 8 concurrent GPU worker streams (`DarkFlameMaster.GPU.create_stream/1`). Apple Metal and unprobed backends are pinned to 1 stream due to an upstream Mojo runtime thread-safety limitation in concurrent `DeviceContext` buffer tracking.
+- **Pending physical hardware testing**: NVIDIA Hopper and Blackwell datacenter GPUs, and AMD CDNA and RDNA 3+ GPUs (cross-compiled only).
+- **Not supported**: Sub-byte integer types (`:u2`, `:u4`, `:s2`, `:s4`), `:ipc` pointer mode (use `DarkFlameMaster.DLPack` for in-process interop), and `f64`/`c128` on Metal GPUs (both work on CPU and CUDA).
 
 ## Running Tests & Benchmarks
 
 ```sh
 mix test
+mix formal
 mix run benchmarks/bench.exs
 ```
 
