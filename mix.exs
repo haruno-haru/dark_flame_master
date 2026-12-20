@@ -85,6 +85,7 @@ defmodule DarkFlameMaster.MixProject do
       main: "readme",
       source_ref: "v#{@version}",
       source_url: "https://github.com/haruno-haru/dark_flame_master",
+      assets: %{"benchmarks/results" => "benchmarks/results"},
       extras: [
         "README.md": [title: "Overview"],
         "BENCHMARKS.md": [title: "Benchmarks"],

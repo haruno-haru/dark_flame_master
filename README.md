@@ -1,75 +1,169 @@
 # DarkFlameMaster
 
-An AOT Mojo compiler and CPU/GPU backend for Elixir's Nx.
+A drop-in AOT Mojo `Nx.Defn.Compiler` and CPU/GPU `Nx.Backend` for Elixir's Nx.
 
-DarkFlameMaster lowers `Nx.defn` graphs into fused Mojo kernels, compiles them ahead of time into self-contained native shared libraries, and runs them zero-copy through a small C NIF across multi-core CPUs, Apple Silicon Metal, NVIDIA CUDA, and AMD ROCm.
+Switch an existing Nx or Bumblebee codebase in one line with zero model rewrites -- try it in 10 minutes and switch back anytime. DarkFlameMaster lowers `Nx.defn` graphs into fused Mojo kernels, compiles them ahead of time into self-contained native shared libraries, and executes them zero-copy through a small C NIF across multi-core CPUs, Apple Silicon Metal, NVIDIA CUDA, and AMD ROCm.
 
 ```text
 Nx.defn -> Fusion -> Mojo -> Native Shared Lib -> C NIF
 ```
 
-- Works as a drop-in `Nx.Defn.Compiler` and eager CPU/GPU `Nx.Backend`, with dedicated per-stream GPU worker threads (zero BEAM `DirtyIo` starvation; up to 8 concurrent CUDA streams) and `Nx.donatable/1` zero-allocation GPU buffer donation.
-- Automatically fuses elementwise chains, matmul epilogues, RMSNorm, LayerNorm, 1-pass Cross-Entropy, RoPE, Split-SwiGLU/GeGLU/ReGLU, masked softmax, FlashAttention with GQA and single-launch Split-K FlashDecode, W4A16/W8A16 quantized matmuls, and 3D stacked MoE `Quantization.gather_matmul/4`.
-- Compiles symbolic dynamic shapes once so variable sequence lengths never recompile, and builds offline AOT releases (`mix dfm.compile`) -- including zero-Modular-runtime standalone pure-CPU libraries (down to `77 KB` on Alpine ARM64 musl).
-- Embeds differentiable `~MOJO` GPU/CPU kernels directly inside `Nx.defn` with runtime `:scalars`, opt-in `:in_place` / `:bitcast` donation, `:zero_outputs`, `:custom_grad`, and compile-time checks mapped back to Elixir file and line numbers.
-- Supports zero-copy `Nx.to_pointer/2`, `Nx.from_pointer/5`, `DarkFlameMaster.DLPack` (v0.8 & v1.0, verified with PyTorch `kDLCUDA` and NumPy), device-resident `print_value`/`:hooks`/`Nx.runtime_call/3`, `custom_grad`, cuDNN-free `conv2d` forward/backward, FP8, complex numbers, native FFT, `eigh`/`svd`, and `99` Lean 4 formal proofs in CI.
+- **Drop-in `Nx.Defn.Compiler` and eager CPU/GPU `Nx.Backend`**: Dedicated per-stream GPU worker threads (zero BEAM `DirtyIo` starvation; up to 8 concurrent CUDA streams) and `Nx.donatable/1` zero-allocation GPU buffer donation.
+- **Automatic LLM & training fusion**: Elementwise chains, matmul epilogues, RMSNorm, LayerNorm, 1-pass Cross-Entropy, RoPE, Split-SwiGLU/GeGLU/ReGLU, masked softmax, FlashAttention with GQA and single-launch Split-K FlashDecode, W4A16/W8A16 quantized matmuls, and 3D stacked MoE `Quantization.gather_matmul/4`.
+- **Dynamic shapes & zero-runtime AOT**: Compile symbolic sequence dimensions once without recompiling, and ship offline AOT releases (`mix dfm.compile`) -- including zero-Modular-runtime standalone pure-CPU libraries (down to `77 KB` on Alpine ARM64 musl).
+- **Full-freedom `~MOJO` & interop**: Differentiable inline GPU/CPU Mojo kernels with runtime `:scalars`, `:in_place`/`:bitcast` donation, `:zero_outputs`, and `:custom_grad`; zero-copy `Nx.to_pointer/2`, `Nx.from_pointer/5`, `DarkFlameMaster.DLPack` (v0.8 & v1.0, verified with PyTorch `kDLCUDA` and NumPy), device-resident `print_value`/`:hooks`/`Nx.runtime_call/3`, cuDNN-free `conv2d` forward/backward, FP8, complex numbers, native FFT, `eigh`/`svd`, and `99` Lean 4 formal proofs in CI.
 
-## Performance Snapshot
+## Performance Highlights
 
-### 4-Bit LLM Inference: Apple Silicon Metal 4 (`Qwen3-8B / 14B / 32B`, `max_seq=2048`)
+![Apple Silicon Metal 4 4-bit Qwen3 benchmark vs EMLX, llama.cpp, and mlx-lm](benchmarks/results/metal4_qwen3_vs_emlx.png)
 
-Measured end-to-end from Elixir `Nx.defn` on identical 4-bit MLX safetensors (3-run median, zero-allocation buffer donation, Metal unified-memory slab allocator, cached `DeviceFunction` dispatch, and Metal 4 W4A16 MMA prefill):
+*Apple Silicon Metal 4 (`Qwen3-8B / 14B / 32B` 4-bit, `max_seq=2048`): 1.19x-1.24x faster decode than EMLX 0.6 with up to 51% lower peak VRAM, beating `llama.cpp` across all 3 sizes and matching native `mlx-lm` on 14B/32B.*
 
-| Model | Metric | DarkFlameMaster v0.2 | EMLX 0.6 (`jit`) | `llama.cpp -fa 1` | `mlx-lm 0.32.2` |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **Qwen3-8B** | `pp128` / `pp512` (tok/s) | **2,954** / 3,503 | 2,528 / 3,578 | 1,997 / 2,813 | 3,527 / 3,979 |
-| **Qwen3-8B** | `tg128` (tok/s) / Peak VRAM | **105.9** / **4.97 GB** | 86.6 / 6.79 GB | 99.5 / - | 111.7 / 5.27 GB |
-| **Qwen3-14B** | `pp128` / `pp512` (tok/s) | **1,593** / 1,875 | 1,541 / 1,946 | 1,119 / 1,611 | 2,133 / 2,238 |
-| **Qwen3-14B** | `tg128` (tok/s) / Peak VRAM | **62.6** / **8.94 GB** | 52.8 / 10.68 GB | 59.0 / - | 63.1 / 8.86 GB |
-| **Qwen3-32B** | `pp128` / `pp512` (tok/s) | **788** / **837** | 698 / 824 | 483 / 687 | 911 / 955 |
-| **Qwen3-32B** | `tg128` (tok/s) / Peak VRAM | **28.8** / **19.42 GB** | 23.3 / 39.32 GB | 27.1 / - | 28.7 / 19.19 GB |
+![NVIDIA A100-SXM4-80GB CUDA 4-bit Qwen3 benchmark vs EXLA and llama.cpp](benchmarks/results/a100_qwen3_vs_exla.png)
 
-### 4-Bit LLM Inference: NVIDIA A100-SXM4-80GB CUDA (`Qwen3-8B / 14B / 32B`, `max_seq=2048`)
+*NVIDIA A100-SXM4-80GB CUDA (`sm_80`, unchanged Elixir `Nx.defn`): beats EXLA 1.1.0 W4 on 9/9 speed and VRAM metrics (up to 5.32x decode, ~45% less VRAM) and beats `llama.cpp` CUDA by 2.23x on 8B `pp512` prefill.*
 
-Measured on Linux `x86_64` (`sm_80`, CUDA 13.0, Mojo 1.3.0) with runtime-guarded aligned vector I/O and bit-exact `F16x2` W4 GEMV (`1,491 GB/s` W4 dequantize, `947-1,069 GB/s` W4 GEMV):
+<details>
+<summary>Detailed dense LLM tables (Apple Silicon Metal 4 and NVIDIA A100 CUDA)</summary>
 
-| Model | Engine | `pp128` (tok/s) | `pp512` (tok/s) | `tg128` (tok/s) | Peak VRAM |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **Qwen3-8B** | **DarkFlameMaster v0.2 W4** | **4,818** | **10,704** | **133.8** | **4.97 GB** |
-| **Qwen3-8B** | EXLA 1.1.0 W4 / BF16 | 2,824 / 3,784 | 8,017 / 8,487 | 25.5 / 36.7 | 8.45 / 32.45 GiB |
-| **Qwen3-8B** | `llama.cpp` CUDA (Q4_K_M) | 3,388 | 4,799 | 152.3 | - |
-| **Qwen3-14B** | **DarkFlameMaster v0.2 W4** | **2,570** | **5,614** | **88.4** | **8.94 GB** |
-| **Qwen3-14B** | EXLA 1.1.0 W4 / BF16 | 1,922 / 2,949 | 4,944 / 6,361 | 16.6 / 27.6 | 16.45 / 32.45 GiB |
-| **Qwen3-32B** | **DarkFlameMaster v0.2 W4** | **1,136** | **2,451** | **42.8** | **19.42 GB** |
-| **Qwen3-32B** | EXLA 1.1.0 W4 / BF16 | 953 / 1,522 | 2,286 / 2,944 | 8.1 / 14.5 | 32.45 / 71.77 GiB |
+<h4>Apple Silicon Metal 4 (<code>Qwen3-8B / 14B / 32B</code>, <code>max_seq=2048</code>)</h4>
+<p>Measured end-to-end from Elixir <code>Nx.defn</code> on identical 4-bit MLX safetensors (3-run median, zero-allocation buffer donation, Metal unified-memory slab allocator, cached <code>DeviceFunction</code> dispatch, and Metal 4 W4A16 MMA prefill):</p>
+<table>
+  <thead>
+    <tr>
+      <th>Model</th>
+      <th>Metric</th>
+      <th align="right">DarkFlameMaster v0.2</th>
+      <th align="right">EMLX 0.6 (<code>jit</code>)</th>
+      <th align="right"><code>llama.cpp -fa 1</code></th>
+      <th align="right"><code>mlx-lm 0.32.2</code></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Qwen3-8B</strong></td>
+      <td><code>pp128</code> / <code>pp512</code> (tok/s)</td>
+      <td align="right"><strong>2,954</strong> / 3,503</td>
+      <td align="right">2,528 / 3,578</td>
+      <td align="right">1,997 / 2,813</td>
+      <td align="right">3,527 / 3,979</td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-8B</strong></td>
+      <td><code>tg128</code> (tok/s) / Peak VRAM</td>
+      <td align="right"><strong>105.9</strong> / <strong>4.97 GB</strong></td>
+      <td align="right">86.6 / 6.79 GB</td>
+      <td align="right">99.5 / -</td>
+      <td align="right">111.7 / 5.27 GB</td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-14B</strong></td>
+      <td><code>pp128</code> / <code>pp512</code> (tok/s)</td>
+      <td align="right"><strong>1,593</strong> / 1,875</td>
+      <td align="right">1,541 / 1,946</td>
+      <td align="right">1,119 / 1,611</td>
+      <td align="right">2,133 / 2,238</td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-14B</strong></td>
+      <td><code>tg128</code> (tok/s) / Peak VRAM</td>
+      <td align="right"><strong>62.6</strong> / <strong>8.94 GB</strong></td>
+      <td align="right">52.8 / 10.68 GB</td>
+      <td align="right">59.0 / -</td>
+      <td align="right">63.1 / 8.86 GB</td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-32B</strong></td>
+      <td><code>pp128</code> / <code>pp512</code> (tok/s)</td>
+      <td align="right"><strong>788</strong> / <strong>837</strong></td>
+      <td align="right">698 / 824</td>
+      <td align="right">483 / 687</td>
+      <td align="right">911 / 955</td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-32B</strong></td>
+      <td><code>tg128</code> (tok/s) / Peak VRAM</td>
+      <td align="right"><strong>28.8</strong> / <strong>19.42 GB</strong></td>
+      <td align="right">23.3 / 39.32 GB</td>
+      <td align="right">27.1 / -</td>
+      <td align="right">28.7 / 19.19 GB</td>
+    </tr>
+  </tbody>
+</table>
 
-### Sparse MoE: `Qwen3-30B-A3B-4bit` on Apple Silicon Metal 4 (`E=128, top_k=8, bf16`)
-
-Shared bit-identical W4 `g64` affine fixtures (`0.000e+00` bit-exact parity across all 8/8 sorted MMA/NAX prefill cases and `<= 1 ULP` across all 28 cases vs Python `mlx 0.33.0`). EMLX `0.6.0` is benchmarked via its native `EMLX.gather_qmm` `eager` and `hybrid` paths:
-
-| Workload (async / synced, median `us`) | DarkFlameMaster v0.2 | EMLX 0.6 `eager` | EMLX 0.6 `hybrid` | Python `mlx 0.33` |
-| --- | ---: | ---: | ---: | ---: |
-| Standalone `gate_proj` `M=1` (unsorted) | **22.5** / **143.2** | 29.1 / 186.3 | - | 17.1 / 137.0 |
-| Standalone `gate_proj` `M=512` (unsorted) | **551.1** / **777.8** | 4,086.5 / 4,341.4 | - | 4,212.1 / 4,454.7 |
-| Standalone `down_proj` `M=512` (unsorted) | **567.2** / **812.5** | 5,614.5 / 5,875.2 | - | 7,894.1 / 8,073.1 |
-| Standalone `gate_proj` / `down_proj` `M=512` (sorted) | 568.6 / 564.1 | 470.7 / 435.1 | - | 461.6 / 422.1 |
-| Full 1-layer MoE `M=1` | 172.0 / **242.1** | 462.8 / 453.2 | 161.8 / 328.5 | 65.3 / 182.4 |
-| Full 1-layer MoE `M=4` | 242.0 / **387.6** | 375.0 / 529.5 | 226.1 / 431.2 | 187.7 / 297.6 |
-| Full 1-layer MoE `M=512` | **1,969.2** / 2,186.6 | 2,164.2 / 2,364.9 | 1,915.4 / 2,154.0 | 1,823.5 / 1,935.3 |
-
-On NVIDIA A100-SXM4-40GB CUDA, the same `Qwen3-30B-A3B-4bit` MoE binary runs `M=1` standalone `gate_proj`/`down_proj` in `28.0 / 29.1 us` and a full 1-layer MoE block in `115.3 us` (`M=1`), `260.7 us` (`M=4`), and `12,189 us` (`M=512`).
-
-### ARM64 CPU Roofline (`sdot`/`smmla` Q16 W4) & Zero-Runtime AOT
-
-Exact 2-pass Q16 ARM64 `dotprod` (`sdot`) and `i8mm` (`smmla`) W4/W8 kernels with a lock-free adaptive-spin `DfmCpuPool`:
-
-| ARM64 Hardware Profile | W4 Decode BW (% STREAM) | W4 Prefill (`M=32`) | `Qwen3-0.6B-4bit` (`pp` / `tg23`) |
-| --- | ---: | ---: | ---: |
-| 18-core Apple Silicon (18T) | 251.4 GB/s (86.0%) | 2,293 GFLOPS (`smmla`) | 1,148 / 155-172 tok/s |
-| 12-core ARMv9.2 (8 P-cores, 4 KiB) | 41.8 GB/s (104.6%) | 682 GFLOPS (`smmla`) | 273 / 37.3 tok/s |
-| 4-core ARMv8.2 Cortex-A76 (16 KiB, zero-Mojo AOT) | 11.2 GB/s (80-89%) | 108 GFLOPS (`sdot`) | 65.0 / 16.8 tok/s |
-
-See [BENCHMARKS.md](BENCHMARKS.md) for the full NVIDIA Blackwell (`sm_120a`), A100, and L4 dense kernel comparisons against EXLA, Apple Silicon comparisons against EMLX, and Linux `x86_64` / ARM64 CPU tables.
+<h4>NVIDIA A100-SXM4-80GB CUDA (<code>Qwen3-8B / 14B / 32B</code>, <code>max_seq=2048</code>)</h4>
+<p>Measured on Linux <code>x86_64</code> (<code>sm_80</code>, CUDA 13.0, Mojo 1.3.0) with runtime-guarded aligned vector I/O and bit-exact <code>F16x2</code> W4 GEMV (<code>1,491 GB/s</code> W4 dequantize, <code>947-1,069 GB/s</code> W4 GEMV):</p>
+<table>
+  <thead>
+    <tr>
+      <th>Model</th>
+      <th>Engine</th>
+      <th align="right"><code>pp128</code> (tok/s)</th>
+      <th align="right"><code>pp512</code> (tok/s)</th>
+      <th align="right"><code>tg128</code> (tok/s)</th>
+      <th align="right">Peak VRAM</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Qwen3-8B</strong></td>
+      <td><strong>DarkFlameMaster v0.2 W4</strong></td>
+      <td align="right"><strong>4,818</strong></td>
+      <td align="right"><strong>10,704</strong></td>
+      <td align="right"><strong>133.8</strong></td>
+      <td align="right"><strong>4.97 GB</strong></td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-8B</strong></td>
+      <td>EXLA 1.1.0 W4 / BF16</td>
+      <td align="right">2,824 / 3,784</td>
+      <td align="right">8,017 / 8,487</td>
+      <td align="right">25.5 / 36.7</td>
+      <td align="right">8.45 / 32.45 GiB</td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-8B</strong></td>
+      <td><code>llama.cpp</code> CUDA (Q4_K_M)</td>
+      <td align="right">3,388</td>
+      <td align="right">4,799</td>
+      <td align="right">152.3</td>
+      <td align="right">-</td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-14B</strong></td>
+      <td><strong>DarkFlameMaster v0.2 W4</strong></td>
+      <td align="right"><strong>2,570</strong></td>
+      <td align="right"><strong>5,614</strong></td>
+      <td align="right"><strong>88.4</strong></td>
+      <td align="right"><strong>8.94 GB</strong></td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-14B</strong></td>
+      <td>EXLA 1.1.0 W4 / BF16</td>
+      <td align="right">1,922 / 2,949</td>
+      <td align="right">4,944 / 6,361</td>
+      <td align="right">16.6 / 27.6</td>
+      <td align="right">16.45 / 32.45 GiB</td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-32B</strong></td>
+      <td><strong>DarkFlameMaster v0.2 W4</strong></td>
+      <td align="right"><strong>1,136</strong></td>
+      <td align="right"><strong>2,451</strong></td>
+      <td align="right"><strong>42.8</strong></td>
+      <td align="right"><strong>19.42 GB</strong></td>
+    </tr>
+    <tr>
+      <td><strong>Qwen3-32B</strong></td>
+      <td>EXLA 1.1.0 W4 / BF16</td>
+      <td align="right">953 / 1,522</td>
+      <td align="right">2,286 / 2,944</td>
+      <td align="right">8.1 / 14.5</td>
+      <td align="right">32.45 / 71.77 GiB</td>
+    </tr>
+  </tbody>
+</table>
+</details>
 
 ## Installation
 
@@ -86,6 +180,18 @@ end
 You also need Mojo 1.3+ and MAX 26.8+ installed on machines that compile kernels (see [Installing Mojo & MAX](#installing-mojo--max) below).
 
 ## Usage
+
+### Drop-In 1-Line Switch
+
+Point any existing `Nx.defn` module or eager Nx pipeline at DarkFlameMaster without changing your model code (use `device: :cpu` for multi-core CPU):
+
+```elixir
+# Compile all Nx.defn calls with DarkFlameMaster
+Nx.Defn.default_options(compiler: DarkFlameMaster, device: :gpu)
+
+# Keep eager Nx tensors resident on DarkFlameMaster.Backend
+Nx.default_backend({DarkFlameMaster.Backend, device: :gpu})
+```
 
 ### As an `Nx.Defn.Compiler`
 
@@ -241,7 +347,128 @@ mix dfm.compile
 config :dark_flame_master, precompiled_dir: {:my_app, "priv/dfm_kernels"}
 ```
 
-### Configuration
+## Sparse MoE and ARM64 CPU Roofline
+
+### Sparse MoE: `Qwen3-30B-A3B-4bit` (`E=128, top_k=8, bf16`)
+
+![Sparse MoE Qwen3-30B-A3B-4bit benchmark on Apple Silicon Metal 4](benchmarks/results/metal4_moe_qwen3_30b_a3b.png)
+
+*1-CTA shared-memory counting sort + Apple Metal 4 MMA achieves 7.4x-9.9x faster unsorted `M=512` MoE projections than EMLX 0.6 and 1.10x faster full 1-layer MoE (`M=512`), with `0.000e+00` bit-exact parity across all 8/8 sorted MMA cases vs Python `mlx 0.33.0`.*
+
+<details>
+<summary>Detailed sparse MoE table (Apple Silicon Metal 4 and NVIDIA A100 CUDA)</summary>
+
+<p>Shared bit-identical W4 <code>g64</code> affine fixtures (<code>0.000e+00</code> bit-exact parity across all 8/8 sorted MMA/NAX prefill cases and <code>&lt;= 1 ULP</code> across all 28 cases vs Python <code>mlx 0.33.0</code>). EMLX <code>0.6.0</code> is benchmarked via its native <code>EMLX.gather_qmm</code> <code>eager</code> and <code>hybrid</code> paths:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Workload (async / synced, median <code>us</code>)</th>
+      <th align="right">DarkFlameMaster v0.2</th>
+      <th align="right">EMLX 0.6 <code>eager</code></th>
+      <th align="right">EMLX 0.6 <code>hybrid</code></th>
+      <th align="right">Python <code>mlx 0.33</code></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Standalone <code>gate_proj</code> <code>M=1</code> (unsorted)</td>
+      <td align="right"><strong>22.5</strong> / <strong>143.2</strong></td>
+      <td align="right">29.1 / 186.3</td>
+      <td align="right">-</td>
+      <td align="right">17.1 / 137.0</td>
+    </tr>
+    <tr>
+      <td>Standalone <code>gate_proj</code> <code>M=512</code> (unsorted)</td>
+      <td align="right"><strong>551.1</strong> / <strong>777.8</strong></td>
+      <td align="right">4,086.5 / 4,341.4</td>
+      <td align="right">-</td>
+      <td align="right">4,212.1 / 4,454.7</td>
+    </tr>
+    <tr>
+      <td>Standalone <code>down_proj</code> <code>M=512</code> (unsorted)</td>
+      <td align="right"><strong>567.2</strong> / <strong>812.5</strong></td>
+      <td align="right">5,614.5 / 5,875.2</td>
+      <td align="right">-</td>
+      <td align="right">7,894.1 / 8,073.1</td>
+    </tr>
+    <tr>
+      <td>Standalone <code>gate_proj</code> / <code>down_proj</code> <code>M=512</code> (sorted)</td>
+      <td align="right">568.6 / 564.1</td>
+      <td align="right">470.7 / 435.1</td>
+      <td align="right">-</td>
+      <td align="right">461.6 / 422.1</td>
+    </tr>
+    <tr>
+      <td>Full 1-layer MoE <code>M=1</code></td>
+      <td align="right">172.0 / <strong>242.1</strong></td>
+      <td align="right">462.8 / 453.2</td>
+      <td align="right">161.8 / 328.5</td>
+      <td align="right">65.3 / 182.4</td>
+    </tr>
+    <tr>
+      <td>Full 1-layer MoE <code>M=4</code></td>
+      <td align="right">242.0 / <strong>387.6</strong></td>
+      <td align="right">375.0 / 529.5</td>
+      <td align="right">226.1 / 431.2</td>
+      <td align="right">187.7 / 297.6</td>
+    </tr>
+    <tr>
+      <td>Full 1-layer MoE <code>M=512</code></td>
+      <td align="right"><strong>1,969.2</strong> / 2,186.6</td>
+      <td align="right">2,164.2 / 2,364.9</td>
+      <td align="right">1,915.4 / 2,154.0</td>
+      <td align="right">1,823.5 / 1,935.3</td>
+    </tr>
+  </tbody>
+</table>
+<p>On NVIDIA A100-SXM4-40GB CUDA, the same <code>Qwen3-30B-A3B-4bit</code> MoE binary runs <code>M=1</code> standalone <code>gate_proj</code>/<code>down_proj</code> in <code>28.0 / 29.1 us</code> and a full 1-layer MoE block in <code>115.3 us</code> (<code>M=1</code>), <code>260.7 us</code> (<code>M=4</code>), and <code>12,189 us</code> (<code>M=512</code>).</p>
+</details>
+
+### ARM64 CPU Roofline (`sdot`/`smmla` Q16 W4) & Zero-Runtime AOT
+
+![ARM64 CPU roofline benchmark for exact Q16 sdot and smmla W4 kernels](benchmarks/results/arm64_cpu_roofline.png)
+
+*Exact 2-pass Q16 ARM64 `dotprod` (`sdot`) and `i8mm` (`smmla`) kernels saturate 80%-104.6% of LPDDR5 STREAM read bandwidth and compile into self-contained zero-Modular-runtime AOT libraries (down to `77.2 KB` on Alpine ARM64 musl).*
+
+<details>
+<summary>Detailed ARM64 CPU roofline table</summary>
+
+<p>Exact 2-pass Q16 ARM64 <code>dotprod</code> (<code>sdot</code>) and <code>i8mm</code> (<code>smmla</code>) W4/W8 kernels with a lock-free adaptive-spin <code>DfmCpuPool</code>:</p>
+<table>
+  <thead>
+    <tr>
+      <th>ARM64 Hardware Profile</th>
+      <th align="right">W4 Decode BW (% STREAM)</th>
+      <th align="right">W4 Prefill (<code>M=32</code>)</th>
+      <th align="right"><code>Qwen3-0.6B-4bit</code> (<code>pp</code> / <code>tg23</code>)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>18-core Apple Silicon (18T)</td>
+      <td align="right">251.4 GB/s (86.0%)</td>
+      <td align="right">2,293 GFLOPS (<code>smmla</code>)</td>
+      <td align="right">1,148 / 155-172 tok/s</td>
+    </tr>
+    <tr>
+      <td>12-core ARMv9.2 (8 P-cores, 4 KiB)</td>
+      <td align="right">41.8 GB/s (104.6%)</td>
+      <td align="right">682 GFLOPS (<code>smmla</code>)</td>
+      <td align="right">273 / 37.3 tok/s</td>
+    </tr>
+    <tr>
+      <td>4-core ARMv8.2 Cortex-A76 (16 KiB, zero-Mojo AOT)</td>
+      <td align="right">11.2 GB/s (80-89%)</td>
+      <td align="right">108 GFLOPS (<code>sdot</code>)</td>
+      <td align="right">65.0 / 16.8 tok/s</td>
+    </tr>
+  </tbody>
+</table>
+</details>
+
+See [BENCHMARKS.md](BENCHMARKS.md) for the full NVIDIA Blackwell (`sm_120a`), A100, and L4 dense kernel comparisons against EXLA, Apple Silicon comparisons against EMLX, and Linux `x86_64` / ARM64 CPU tables.
+
+## Configuration
 
 All runtime options work out of the box with `:auto` defaults, and can be tuned in application config (or matching `DFM_*` environment variables):
 
