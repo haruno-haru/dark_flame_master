@@ -580,22 +580,23 @@ defmodule Benchmarks.LLM.Qwen3 do
           quant_matmul: 4 * n_layers,
           split_elem: 1 * n_layers,
           put_slice: 0,
-          view_alias: 7 * n_layers
+          view_alias: 1 * n_layers
         }
       else
         %{
           rms_norm: 2 * n_layers,
-          rope: 2 * n_layers,
+          qkv_post: 1 * n_layers,
+          rope: 0,
           flash_attention: 1 * n_layers,
           quant_matmul: 4 * n_layers,
           split_elem: 1 * n_layers,
-          put_slice: 2 * n_layers,
-          slice: 3 * n_layers,
-          view_alias: 4 * n_layers
+          put_slice: 0,
+          slice: 0,
+          view_alias: 3 * n_layers
         }
       end
 
-    expected_total = if(decode?, do: 16 * n_layers, else: 19 * n_layers)
+    expected_total = if(decode?, do: 10 * n_layers, else: 12 * n_layers)
 
     for {kind, want} <- expected_counts do
       got = Map.get(summary.counts, kind, 0)

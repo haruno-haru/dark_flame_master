@@ -4234,7 +4234,7 @@ defmodule DarkFlameMaster.Graph do
     {stages, elim7} =
       fuse_flash_attention_stages(stages, nodes, inputs, output_ids, elim6, target)
 
-    {stages, elim8} = fuse_qkv_post_stages(stages, elim7, target)
+    {stages, elim8} = fuse_qkv_post_stages(stages, output_ids, elim7, target)
     {stages, elim9} = fuse_small_n_dot_casts(stages, nodes, output_ids, elim8, target)
     {stages, elim10} = fuse_topk_norm_stages(stages, nodes, output_ids, elim9, target)
     {stages, elim11} = fuse_weighted_combine_stages(stages, nodes, output_ids, elim10, target)
@@ -6727,123 +6727,67 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp fuse_qkv_post_stages(stages, elim, target) when target != :gpu do
+  defp fuse_qkv_post_stages(stages, _output_ids, elim, target) when target != :gpu do
     {stages, elim}
   end
 
-  defp fuse_qkv_post_stages(stages, elim, :gpu) do
+  defp fuse_qkv_post_stages(stages, output_ids, elim, :gpu) do
     indexed = Enum.with_index(stages)
+    consumers = count_stage_consumers(stages)
 
     match =
       Enum.find_value(indexed, fn
         {{:rope, %{mode: :half_split, scatter_target: kt} = kr}, k_idx} when kt != nil ->
-          v_match =
-            Enum.find(indexed, fn
-              {{:put_slice, vp}, v_idx} when v_idx != k_idx ->
-                contiguous_inner_put_slice?(vp) and
-                  vp.type == kr.type and
-                  vp.out_shape == kr.out_shape and
-                  vp.slice_shape == kr.scatter_slice_shape and
-                  vp.starts == kr.scatter_starts and
-                  vp.dyn_start_ids == kr.scatter_dyn_start_ids and
-                  vp.dyn_start_types == kr.scatter_dyn_start_types and
-                  vp.target != kt
+          match_qkv_post_candidate(
+            indexed,
+            consumers,
+            output_ids,
+            %{
+              kr: kr,
+              k_indices: [k_idx],
+              k_out: kr.out_node,
+              k_target: kt,
+              k_slice_id: nil,
+              kv_out_shape: kr.out_shape,
+              kv_size: kr.size,
+              scatter_starts: kr.scatter_starts,
+              scatter_dyn_start_ids: kr.scatter_dyn_start_ids,
+              scatter_dyn_start_types: kr.scatter_dyn_start_types,
+              scatter_slice_shape: kr.scatter_slice_shape
+            }
+          )
+
+        {{:put_slice, kp}, kp_idx} ->
+          if contiguous_inner_put_slice?(kp) do
+            case find_stage_producing_any(indexed, kp.slice) do
+              {{:rope, %{mode: :half_split} = kr}, kr_idx}
+              when kr_idx < kp_idx and kr.out_node == kp.slice and kr.type == kp.type and
+                     kr.out_shape == kp.slice_shape ->
+                if Map.get(kr, :scatter_target) == nil and
+                     SymDim.static_int?(kr.half) and kr.half >= 8 and kr.half <= 128 do
+                  match_qkv_post_candidate(
+                    indexed,
+                    consumers,
+                    output_ids,
+                    %{
+                      kr: kr,
+                      k_indices: [kr_idx, kp_idx],
+                      k_out: kp.out_node,
+                      k_target: kp.target,
+                      k_slice_id: kp.slice,
+                      kv_out_shape: kp.out_shape,
+                      kv_size: kp.size,
+                      scatter_starts: kp.starts,
+                      scatter_dyn_start_ids: kp.dyn_start_ids,
+                      scatter_dyn_start_types: kp.dyn_start_types,
+                      scatter_slice_shape: kp.slice_shape
+                    }
+                  )
+                end
 
               _ ->
-                false
-            end)
-
-          case v_match do
-            {{:put_slice, vp}, v_idx} ->
-              q_match =
-                Enum.find(indexed, fn
-                  {{:rope, %{mode: :half_split} = qr}, q_idx}
-                  when q_idx != k_idx and q_idx != v_idx ->
-                    Map.get(qr, :scatter_target) == nil and
-                      qr.type == kr.type and
-                      qr.half == kr.half and
-                      length(qr.outer_dims) == length(kr.outer_dims) and
-                      qr.cos == kr.cos and
-                      qr.sin == kr.sin and
-                      qr.cs_full? == kr.cs_full? and
-                      qr.cos_shape == kr.cos_shape and
-                      qr.cos_axes == kr.cos_axes and
-                      qr.sin_shape == kr.sin_shape and
-                      qr.sin_axes == kr.sin_axes
-
-                  _ ->
-                    false
-                end)
-
-              case q_match do
-                {{:rope, qr}, q_idx} ->
-                  max_idx = Enum.max([q_idx, k_idx, v_idx])
-                  min_idx = Enum.min([q_idx, k_idx, v_idx])
-                  outs = MapSet.new([qr.out_node, kr.out_node, vp.out_node])
-                  triple = [{:rope, qr}, {:rope, kr}, {:put_slice, vp}]
-
-                  self_dep? =
-                    Enum.any?(triple, fn st ->
-                      Enum.any?(stage_input_ids(st), &MapSet.member?(outs, &1))
-                    end)
-
-                  intervening_dep? =
-                    Enum.any?(indexed, fn {st, idx} ->
-                      idx >= min_idx and idx < max_idx and idx not in [q_idx, k_idx, v_idx] and
-                        Enum.any?(stage_input_ids(st), &MapSet.member?(outs, &1))
-                    end)
-
-                  if not self_dep? and not intervening_dep? do
-                    fused =
-                      {:qkv_post,
-                       %{
-                         id: vp.id,
-                         type: qr.type,
-                         half: qr.half,
-                         cos: qr.cos,
-                         sin: qr.sin,
-                         cs_full?: qr.cs_full?,
-                         cos_shape: qr.cos_shape,
-                         cos_axes: qr.cos_axes,
-                         sin_shape: qr.sin_shape,
-                         sin_axes: qr.sin_axes,
-                         q_input: qr.input,
-                         q_out: qr.out_node,
-                         q_rows: qr.rows,
-                         q_outer_dims: qr.outer_dims,
-                         q_norm_denom: Map.get(qr, :norm_denom),
-                         q_norm_eps: Map.get(qr, :norm_eps),
-                         q_norm_gamma: Map.get(qr, :norm_gamma),
-                         k_input: kr.input,
-                         k_out: kr.out_node,
-                         k_rows: kr.rows,
-                         k_outer_dims: kr.outer_dims,
-                         k_norm_denom: Map.get(kr, :norm_denom),
-                         k_norm_eps: Map.get(kr, :norm_eps),
-                         k_norm_gamma: Map.get(kr, :norm_gamma),
-                         k_target: kt,
-                         v_input: vp.slice,
-                         v_out: vp.out_node,
-                         v_target: vp.target,
-                         kv_out_shape: kr.out_shape,
-                         kv_size: kr.size,
-                         scatter_starts: kr.scatter_starts,
-                         scatter_dyn_start_ids: kr.scatter_dyn_start_ids,
-                         scatter_dyn_start_types: kr.scatter_dyn_start_types,
-                         scatter_slice_shape: kr.scatter_slice_shape,
-                         outputs: [qr.out_node, kr.out_node, vp.out_node]
-                       }}
-
-                    drop_set = MapSet.delete(MapSet.new([q_idx, k_idx, v_idx]), max_idx)
-                    %{replace_idx: max_idx, drop_set: drop_set, stage: fused}
-                  end
-
-                nil ->
-                  nil
-              end
-
-            nil ->
-              nil
+                nil
+            end
           end
 
         _ ->
@@ -6854,19 +6798,426 @@ defmodule DarkFlameMaster.Graph do
       nil ->
         {stages, elim}
 
-      %{replace_idx: rep_idx, drop_set: drop_set, stage: fused} ->
+      %{
+        replace_idx: rep_idx,
+        drop_set: drop_set,
+        replacement: replacement,
+        drop_temps: drop_temps
+      } ->
         new_stages =
           stages
           |> Enum.with_index()
           |> Enum.flat_map(fn {stage, idx} ->
             cond do
-              idx == rep_idx -> [fused]
+              idx == rep_idx -> replacement
               MapSet.member?(drop_set, idx) -> []
               true -> [stage]
             end
           end)
 
-        fuse_qkv_post_stages(new_stages, elim, :gpu)
+        new_elim = Enum.reduce(drop_temps, elim, &MapSet.put(&2, &1))
+        fuse_qkv_post_stages(new_stages, output_ids, new_elim, :gpu)
+    end
+  end
+
+  defp match_qkv_post_candidate(indexed, consumers, output_ids, k_info) do
+    %{
+      kr: kr,
+      k_indices: k_indices,
+      k_out: k_out,
+      k_target: kt,
+      k_slice_id: k_slice_id,
+      kv_out_shape: kv_out_shape,
+      kv_size: kv_size,
+      scatter_starts: scatter_starts,
+      scatter_dyn_start_ids: scatter_dyn_start_ids,
+      scatter_dyn_start_types: scatter_dyn_start_types,
+      scatter_slice_shape: scatter_slice_shape
+    } = k_info
+
+    v_match =
+      Enum.find(indexed, fn
+        {{:put_slice, vp}, v_idx} ->
+          v_idx not in k_indices and
+            contiguous_inner_put_slice?(vp) and
+            vp.type == kr.type and
+            vp.out_shape == kv_out_shape and
+            vp.slice_shape == scatter_slice_shape and
+            vp.starts == scatter_starts and
+            vp.dyn_start_ids == scatter_dyn_start_ids and
+            vp.dyn_start_types == scatter_dyn_start_types and
+            vp.target != kt
+
+        _ ->
+          false
+      end)
+
+    with {{:put_slice, vp}, v_idx} <- v_match,
+         {{:rope, qr}, q_idx} <-
+           Enum.find(indexed, fn
+             {{:rope, %{mode: :half_split} = qr}, q_idx} ->
+               q_idx not in k_indices and q_idx != v_idx and
+                 Map.get(qr, :scatter_target) == nil and
+                 qr.type == kr.type and
+                 qr.half == kr.half and
+                 length(qr.outer_dims) == length(kr.outer_dims) and
+                 qr.cos == kr.cos and
+                 qr.sin == kr.sin and
+                 qr.cs_full? == kr.cs_full? and
+                 qr.cos_shape == kr.cos_shape and
+                 qr.cos_axes == kr.cos_axes and
+                 qr.sin_shape == kr.sin_shape and
+                 qr.sin_axes == kr.sin_axes
+
+             _ ->
+               false
+           end) do
+      core_indices = [q_idx, v_idx | k_indices]
+      row_dim = 2 * qr.half
+
+      all_zero_starts? =
+        scatter_dyn_start_ids == [] and Enum.all?(scatter_starts, &(&1 == {:static, 0}))
+
+      slice_elem_size = Types.shape_size(scatter_slice_shape)
+
+      k_extra? =
+        k_slice_id != nil and
+          (Map.get(consumers, k_slice_id, 0) > 1 or MapSet.member?(output_ids, k_slice_id))
+
+      {k_slice_out, k_post_aliases, k_drop_temps} =
+        cond do
+          k_slice_id == nil ->
+            {nil, [], []}
+
+          not k_extra? ->
+            {nil, [], [k_slice_id]}
+
+          all_zero_starts? and not MapSet.member?(output_ids, k_slice_id) ->
+            va =
+              {:view_alias,
+               %{
+                 id: 0,
+                 out_node: k_slice_id,
+                 src: k_out,
+                 shape: scatter_slice_shape,
+                 type: kr.type,
+                 size: slice_elem_size,
+                 elem_offset: 0
+               }}
+
+            {nil, [va], [k_slice_id]}
+
+          true ->
+            {k_slice_id, [], []}
+        end
+
+      v_extra? =
+        Map.get(consumers, vp.slice, 0) > 1 or MapSet.member?(output_ids, vp.slice)
+
+      q_sl =
+        trace_qkv_last_axis_slice(
+          indexed,
+          consumers,
+          output_ids,
+          qr.input,
+          row_dim,
+          qr.rows,
+          false
+        )
+
+      k_sl =
+        trace_qkv_last_axis_slice(
+          indexed,
+          consumers,
+          output_ids,
+          kr.input,
+          row_dim,
+          kr.rows,
+          false
+        )
+
+      v_sl =
+        trace_qkv_last_axis_slice(
+          indexed,
+          consumers,
+          output_ids,
+          vp.slice,
+          row_dim,
+          kr.rows,
+          v_extra?
+        )
+
+      {v_input, v_stride, v_off, v_heads, v_sl_indices, v_slice_out, v_post_aliases, v_drop_temps} =
+        case v_sl do
+          {:ok, vs} ->
+            cond do
+              not v_extra? ->
+                {vs.input, vs.stride, vs.off, vs.heads, vs.drop_indices, nil, [], vs.drop_temps}
+
+              all_zero_starts? and not MapSet.member?(output_ids, vp.slice) ->
+                va =
+                  {:view_alias,
+                   %{
+                     id: 0,
+                     out_node: vp.slice,
+                     src: vp.out_node,
+                     shape: scatter_slice_shape,
+                     type: vp.type,
+                     size: slice_elem_size,
+                     elem_offset: 0
+                   }}
+
+                {vs.input, vs.stride, vs.off, vs.heads, vs.drop_indices, nil, [va], vs.drop_temps}
+
+              true ->
+                dt = Enum.reject(vs.drop_temps, &(&1 == vp.slice))
+                {vs.input, vs.stride, vs.off, vs.heads, vs.drop_indices, vp.slice, [], dt}
+            end
+
+          :none ->
+            {vp.slice, nil, nil, nil, [], nil, [], []}
+        end
+
+      {q_input, q_stride, q_off, q_heads, q_sl_indices, q_drop_temps} =
+        case q_sl do
+          {:ok, qs} -> {qs.input, qs.stride, qs.off, qs.heads, qs.drop_indices, qs.drop_temps}
+          :none -> {qr.input, nil, nil, nil, [], []}
+        end
+
+      {k_input, k_stride, k_off, k_heads, k_sl_indices, k_sl_drop_temps} =
+        case k_sl do
+          {:ok, ks} -> {ks.input, ks.stride, ks.off, ks.heads, ks.drop_indices, ks.drop_temps}
+          :none -> {kr.input, nil, nil, nil, [], []}
+        end
+
+      all_indices = core_indices ++ q_sl_indices ++ k_sl_indices ++ v_sl_indices
+      unique_indices? = length(all_indices) == length(Enum.uniq(all_indices))
+
+      if unique_indices? do
+        all_idx_set = MapSet.new(all_indices)
+
+        outputs =
+          [qr.out_node, k_out, vp.out_node] ++
+            if(k_slice_out != nil, do: [k_slice_out], else: []) ++
+            if(v_slice_out != nil, do: [v_slice_out], else: [])
+
+        fused =
+          {:qkv_post,
+           %{
+             id: vp.id,
+             type: qr.type,
+             half: qr.half,
+             cos: qr.cos,
+             sin: qr.sin,
+             cs_full?: qr.cs_full?,
+             cos_shape: qr.cos_shape,
+             cos_axes: qr.cos_axes,
+             sin_shape: qr.sin_shape,
+             sin_axes: qr.sin_axes,
+             q_input: q_input,
+             q_out: qr.out_node,
+             q_rows: qr.rows,
+             q_outer_dims: qr.outer_dims,
+             q_norm_denom: Map.get(qr, :norm_denom),
+             q_norm_eps: Map.get(qr, :norm_eps),
+             q_norm_gamma: Map.get(qr, :norm_gamma),
+             q_slice_stride: q_stride,
+             q_slice_off: q_off,
+             q_slice_heads: q_heads,
+             k_input: k_input,
+             k_out: k_out,
+             k_rows: kr.rows,
+             k_outer_dims: kr.outer_dims,
+             k_norm_denom: Map.get(kr, :norm_denom),
+             k_norm_eps: Map.get(kr, :norm_eps),
+             k_norm_gamma: Map.get(kr, :norm_gamma),
+             k_target: kt,
+             k_slice_stride: k_stride,
+             k_slice_off: k_off,
+             k_slice_heads: k_heads,
+             k_slice_out: k_slice_out,
+             v_input: v_input,
+             v_out: vp.out_node,
+             v_target: vp.target,
+             v_slice_stride: v_stride,
+             v_slice_off: v_off,
+             v_slice_heads: v_heads,
+             v_slice_out: v_slice_out,
+             kv_out_shape: kv_out_shape,
+             kv_size: kv_size,
+             scatter_starts: scatter_starts,
+             scatter_dyn_start_ids: scatter_dyn_start_ids,
+             scatter_dyn_start_types: scatter_dyn_start_types,
+             scatter_slice_shape: scatter_slice_shape,
+             outputs: outputs
+           }}
+
+        produced_outs =
+          indexed
+          |> Enum.filter(fn {_st, idx} -> MapSet.member?(all_idx_set, idx) end)
+          |> Enum.flat_map(fn {st, _idx} -> stage_output_ids(st) end)
+          |> MapSet.new()
+
+        fused_inputs = stage_input_ids(fused) |> MapSet.new()
+        self_dep? = not MapSet.disjoint?(fused_inputs, produced_outs)
+
+        latest_in_prod =
+          indexed
+          |> Enum.reduce(-1, fn {st, idx}, acc ->
+            if not MapSet.member?(all_idx_set, idx) and
+                 Enum.any?(stage_output_ids(st), &MapSet.member?(fused_inputs, &1)) do
+              max(acc, idx)
+            else
+              acc
+            end
+          end)
+
+        first_ext_cons =
+          indexed
+          |> Enum.reduce(:infinity, fn {st, idx}, acc ->
+            if not MapSet.member?(all_idx_set, idx) and
+                 Enum.any?(stage_input_ids(st), &MapSet.member?(produced_outs, &1)) do
+              min(acc, idx)
+            else
+              acc
+            end
+          end)
+
+        max_idx = Enum.max(all_indices)
+
+        place_idx =
+          cond do
+            first_ext_cons == :infinity or max_idx < first_ext_cons ->
+              if latest_in_prod < max_idx, do: max_idx, else: nil
+
+            true ->
+              cand =
+                all_indices
+                |> Enum.filter(&(&1 > latest_in_prod and &1 < first_ext_cons))
+                |> Enum.max(fn -> nil end)
+
+              if cand != nil do
+                kv_tgts = MapSet.new([kt, vp.target])
+
+                reads_kv_between? =
+                  Enum.any?(indexed, fn {st, idx} ->
+                    idx > cand and idx < max_idx and not MapSet.member?(all_idx_set, idx) and
+                      Enum.any?(stage_input_ids(st), &MapSet.member?(kv_tgts, &1))
+                  end)
+
+                if reads_kv_between?, do: nil, else: cand
+              else
+                nil
+              end
+          end
+
+        if not self_dep? and place_idx != nil do
+          drop_set = MapSet.delete(all_idx_set, place_idx)
+          replacement = [fused | k_post_aliases ++ v_post_aliases]
+          drop_temps = k_drop_temps ++ q_drop_temps ++ k_sl_drop_temps ++ v_drop_temps
+
+          %{
+            replace_idx: place_idx,
+            drop_set: drop_set,
+            replacement: replacement,
+            drop_temps: drop_temps
+          }
+        end
+      end
+    else
+      _ -> nil
+    end
+  end
+
+  defp trace_qkv_last_axis_slice(
+         indexed,
+         consumers,
+         output_ids,
+         id,
+         row_dim,
+         branch_rows,
+         allow_root_extra?
+       ) do
+    do_trace_qkv_slice(
+      indexed,
+      consumers,
+      output_ids,
+      id,
+      row_dim,
+      branch_rows,
+      allow_root_extra?,
+      []
+    )
+  end
+
+  defp do_trace_qkv_slice(
+         indexed,
+         consumers,
+         output_ids,
+         id,
+         row_dim,
+         branch_rows,
+         allow_extra?,
+         va_indices
+       ) do
+    root_ok? =
+      allow_extra? or (not MapSet.member?(output_ids, id) and Map.get(consumers, id, 0) == 1)
+
+    if root_ok? do
+      case find_stage_producing_any(indexed, id) do
+        {{:view_alias, va}, va_idx} ->
+          if zero_offset_view_alias?(va) do
+            do_trace_qkv_slice(
+              indexed,
+              consumers,
+              output_ids,
+              va.src,
+              row_dim,
+              branch_rows,
+              false,
+              [va_idx | va_indices]
+            )
+          else
+            :none
+          end
+
+        {{:slice, sl}, sl_idx} ->
+          with true <- sl.dyn_start_ids == [],
+               true <- Enum.all?(sl.strides, &SymDim.static_eq?(&1, 1)),
+               rank = tuple_size(sl.input_shape),
+               true <- rank >= 2,
+               last_ax = rank - 1,
+               true <-
+                 Enum.all?(0..(last_ax - 1)//1, fn ax ->
+                   Enum.at(sl.starts, ax) == {:static, 0} and
+                     Enum.at(sl.lengths, ax) == elem(sl.input_shape, ax)
+                 end),
+               src_last = elem(sl.input_shape, last_ax),
+               slice_width = elem(sl.out_shape, last_ax),
+               true <-
+                 SymDim.static_int?(slice_width) and slice_width > 0 and
+                   rem(slice_width, row_dim) == 0,
+               {:ok, off} <-
+                 resolve_slice_start(Enum.at(sl.starts, last_ax), src_last, slice_width),
+               true <- Types.shape_size(sl.out_shape) == SymDim.mul(branch_rows, row_dim) do
+            {:ok,
+             %{
+               input: sl.input,
+               stride: src_last,
+               off: off,
+               heads: div(slice_width, row_dim),
+               drop_indices: [sl_idx | va_indices],
+               drop_temps: [sl.out_node]
+             }}
+          else
+            _ -> :none
+          end
+
+        _ ->
+          :none
+      end
+    else
+      :none
     end
   end
 
@@ -6884,21 +7235,16 @@ defmodule DarkFlameMaster.Graph do
 
   defp check_put_slice_inner_contig([], [], [], state), do: state == :suffix
 
-  defp check_put_slice_inner_contig([od | ods], [sd | sds], [st | sts], :prefix) do
-    cond do
-      SymDim.static_eq?(sd, 1) ->
-        check_put_slice_inner_contig(ods, sds, sts, :prefix)
-
-      SymDim.static_eq?(sd, od) and st == {:static, 0} ->
-        check_put_slice_inner_contig(ods, sds, sts, :suffix)
-
-      true ->
-        false
+  defp check_put_slice_inner_contig([_od | ods], [sd | sds], [_st | sts], :prefix) do
+    if SymDim.static_eq?(sd, 1) do
+      check_put_slice_inner_contig(ods, sds, sts, :prefix)
+    else
+      check_put_slice_inner_contig(ods, sds, sts, :suffix)
     end
   end
 
   defp check_put_slice_inner_contig([od | ods], [sd | sds], [st | sts], :suffix) do
-    if SymDim.static_eq?(sd, od) and st == {:static, 0} do
+    if sd == od and st == {:static, 0} do
       check_put_slice_inner_contig(ods, sds, sts, :suffix)
     else
       false
@@ -7578,6 +7924,11 @@ defmodule DarkFlameMaster.Graph do
   end
 
   defp resolve_slice_start({:static, 0}, _in_d, _len), do: {:ok, 0}
+
+  defp resolve_slice_start({:static, v}, in_d, len)
+       when is_integer(v) and is_integer(in_d) and is_integer(len) and v >= 0 and v + len <= in_d do
+    {:ok, v}
+  end
 
   defp resolve_slice_start({:clamped_static, v}, in_d, len) do
     cond do

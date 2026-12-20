@@ -63,6 +63,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if(String.contains?(launches_blob, "_dfm_gpu_flash_decode_combine["),
           do: emit_gpu_flash_decode_combine_helper()
         ),
+        if(String.contains?(launches_blob, "_dfm_gpu_flash_prefill_apple_m5["),
+          do: emit_gpu_flash_prefill_apple_m5_helper()
+        ),
         if(String.contains?(launches_blob, "_dfm_gpu_conv_nhwc_im2col["),
           do: emit_gpu_conv_nhwc_im2col_helper()
         ),
@@ -227,12 +230,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_mha_naive? = String.contains?(launches_blob, "mha_gpu_naive(")
     uses_warp_sum? = String.contains?(kernels_code, "warp_sum(")
     uses_warp_shfl? = String.contains?(kernels_code, "shuffle_down(")
+    uses_warp_xor? = String.contains?(kernels_code, "shuffle_xor(")
     uses_warp_bcast? = String.contains?(kernels_code, "warp_broadcast(")
 
     warp_imports =
       [
         if(uses_warp_sum?, do: "sum as warp_sum"),
         if(uses_warp_shfl?, do: "shuffle_down"),
+        if(uses_warp_xor?, do: "shuffle_xor"),
         if(uses_warp_bcast?, do: "broadcast as warp_broadcast")
       ]
       |> Enum.reject(&is_nil/1)
@@ -415,6 +420,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     fa_stage_ids =
       flash_attention_stage_ids(graph)
+      |> Enum.filter(&String.contains?(launches_blob, "_fa_warmed_#{&1}"))
       |> Enum.filter(&String.contains?(launches_blob, "_fa_warmed_#{&1}"))
 
     state_struct = emit_state_struct(cached_kernels, hip_custom_kernels, fa_stage_ids)
@@ -634,6 +640,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   {{:fa, st.id, :scores}, idx, idx, hss_bytes},
                   {{:fa, st.id, :probs}, idx, idx, hss_bytes}
                 ]
+
+            use_apple_m5_flash_prefill?(st, apple_m5_mma?) ->
+              []
 
             st.layout in [:hsd, :bhsd] ->
               qo_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
@@ -9235,70 +9244,313 @@ defmodule DarkFlameMaster.Codegen.GPU do
     in_dims = Tuple.to_list(st.input_shape)
     out_strides = Types.row_major_strides(st.out_shape)
     in_strides = Types.row_major_strides(st.input_shape)
+    rank = length(out_dims)
 
-    {start_decls, start_exprs} =
-      st.starts
-      |> Enum.with_index()
-      |> Enum.map(fn {spec, ax} ->
-        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
-        len = SymDim.to_mojo_int(Enum.at(st.lengths, ax))
-        max_s = "max(0, #{in_d} - #{len})"
+    unit_stride? = rank >= 1 and Enum.all?(st.strides, &SymDim.static_eq?(&1, 1))
 
-        case spec do
-          {:static, s} ->
-            {nil, {:static, s}}
+    slab_info =
+      if unit_stride? do
+        split_ax =
+          0..(rank - 1)//1
+          |> Enum.reverse()
+          |> Enum.find(0, fn ax ->
+            not (Enum.at(st.starts, ax) == {:static, 0} and
+                   Enum.at(st.lengths, ax) == Enum.at(in_dims, ax))
+          end)
 
-          {:clamped_static, v} ->
-            var = "_sl_#{ax}"
-            {"        var #{var} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})", {:var, var}}
+        inner_dims = Enum.drop(out_dims, split_ax)
+        outer_dims = Enum.take(out_dims, split_ax)
+        inner_size = Enum.reduce(inner_dims, 1, &SymDim.mul(&2, &1))
+        outer_rows = Enum.reduce(outer_dims, 1, &SymDim.mul(&2, &1))
 
-          {:dynamic, sid} ->
-            var = "_sl_#{ax}"
-            st_type = Map.fetch!(st.dyn_start_types, sid)
-            clamped = Ops.emit_clamped_index("b_s_#{sid}[unsafe_offset=0]", st_type, max_s)
-            {"        var #{var} = #{clamped}", {:var, var}}
-        end
-      end)
-      |> Enum.unzip()
-
-    src_terms =
-      Enum.with_index(out_dims, fn _dim, ax ->
-        c = Ops.coord_expr("_o", ax, out_dims, out_strides)
-        step = Enum.at(st.strides, ax)
-        in_stride = Enum.at(in_strides, ax)
-
-        coord =
-          case Enum.at(start_exprs, ax) do
-            {:static, s} ->
-              cond do
-                SymDim.static_eq?(s, 0) and SymDim.static_eq?(step, 1) -> c
-                SymDim.static_eq?(s, 0) -> "(#{c}) * #{SymDim.to_mojo_int(step)}"
-                SymDim.static_eq?(step, 1) -> "(#{SymDim.to_mojo_int(s)} + (#{c}))"
-                true -> "(#{SymDim.to_mojo_int(s)} + (#{c}) * #{SymDim.to_mojo_int(step)})"
-              end
-
-            {:var, var} ->
-              if SymDim.static_eq?(step, 1),
-                do: "(#{var} + (#{c}))",
-                else: "(#{var} + (#{c}) * #{SymDim.to_mojo_int(step)})"
+        vec4_cols =
+          if not Types.complex_type?(st.type) and SymDim.divisible_by?(inner_size, @vec_width) do
+            case SymDim.div_exact(inner_size, @vec_width) do
+              {:ok, n_vecs} -> n_vecs
+              :error -> nil
+            end
+          else
+            nil
           end
 
-        if SymDim.static_eq?(in_stride, 1),
-          do: coord,
-          else: "(#{coord}) * #{SymDim.to_mojo_int(in_stride)}"
-      end)
+        use_slab? =
+          SymDim.static_eq?(outer_rows, 1) or
+            vec4_cols != nil or
+            not SymDim.static_int?(inner_size) or
+            inner_size >= 16
 
-    src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
-    decls = Enum.reject(start_decls, &is_nil/1)
+        if use_slab? do
+          {split_ax, outer_dims, outer_rows, inner_size, vec4_cols}
+        else
+          nil
+        end
+      else
+        nil
+      end
 
-    body =
-      ([
-         "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
-         "    if _o < #{SymDim.to_mojo_int(st.size)}:"
-       ] ++
-         decls ++
-         ["        b_out[unsafe_offset=_o] = b_in[unsafe_offset=#{src_expr}]"])
-      |> Enum.join("\n")
+    {body, grid, tpb, launch_guards} =
+      case slab_info do
+        {split_ax, outer_dims, outer_rows, inner_size, vec4_cols} ->
+          col_items = if vec4_cols != nil, do: vec4_cols, else: inner_size
+
+          tpb =
+            if SymDim.static_int?(col_items) and col_items > 0 do
+              min(@block_1d, max(32, next_pow2(col_items)))
+            else
+              @block_1d
+            end
+
+          grid_x = SymDim.to_mojo_int(SymDim.ceil_div(col_items, tpb))
+          inner_e = SymDim.to_mojo_int(inner_size)
+
+          col_decl =
+            if vec4_cols != nil,
+              do: "    var _col = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}",
+              else: "    var _col = Int(block_idx.x * block_dim.x + thread_idx.x)"
+
+          {start_decls, start_vals} =
+            0..split_ax//1
+            |> Enum.map(fn ax ->
+              in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+              len = SymDim.to_mojo_int(Enum.at(st.lengths, ax))
+              max_s = "max(0, #{in_d} - #{len})"
+
+              case Enum.at(st.starts, ax) do
+                {:static, s} ->
+                  {nil, {:static, s}}
+
+                {:clamped_static, v} ->
+                  var = "_sl_#{ax}"
+
+                  {"        var #{var} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})",
+                   {:var, var}}
+
+                {:dynamic, sid} ->
+                  var = "_sl_#{ax}"
+                  st_type = Map.fetch!(st.dyn_start_types, sid)
+                  clamped = Ops.emit_clamped_index("b_s_#{sid}[unsafe_offset=0]", st_type, max_s)
+                  {"        var #{var} = #{clamped}", {:var, var}}
+              end
+            end)
+            |> Enum.unzip()
+
+          decls = Enum.reject(start_decls, &is_nil/1)
+
+          emit_copy = fn dst_off, src_off, ind ->
+            if vec4_cols != nil do
+              load_e = emit_vec_load("b_in", src_off, st.type, @vec_width)
+              "#{ind}#{emit_vec_store("b_out", dst_off, load_e, st.type, @vec_width)}"
+            else
+              "#{ind}b_out[unsafe_offset=#{dst_off}] = b_in[unsafe_offset=#{src_off}]"
+            end
+          end
+
+          if SymDim.static_eq?(outer_rows, 1) do
+            base_terms =
+              0..split_ax//1
+              |> Enum.flat_map(fn ax ->
+                in_st = Enum.at(in_strides, ax)
+
+                case Enum.at(start_vals, ax) do
+                  {:static, s} ->
+                    cond do
+                      SymDim.static_eq?(s, 0) -> []
+                      SymDim.static_eq?(in_st, 1) -> [SymDim.to_mojo_int(s)]
+                      true -> ["(#{SymDim.to_mojo_int(s)}) * #{SymDim.to_mojo_int(in_st)}"]
+                    end
+
+                  {:var, var} ->
+                    if SymDim.static_eq?(in_st, 1),
+                      do: [var],
+                      else: ["(#{var}) * #{SymDim.to_mojo_int(in_st)}"]
+                end
+              end)
+
+            {base_lines, src_off} =
+              case base_terms do
+                [] -> {[], "_col"}
+                terms -> {["        var _sbase = #{Enum.join(terms, " + ")}"], "_sbase + _col"}
+              end
+
+            b =
+              ([col_decl, "    if _col < #{inner_e}:"] ++
+                 decls ++ base_lines ++ [emit_copy.("_col", src_off, "        ")])
+              |> Enum.join("\n")
+
+            {b, grid_x, tpb, [inner_size]}
+          else
+            outer_strides_out = Types.row_major_strides(List.to_tuple(outer_dims))
+            rows_e = SymDim.to_mojo_int(outer_rows)
+            split_in_st = Enum.at(in_strides, split_ax)
+
+            split_off_expr =
+              case Enum.at(start_vals, split_ax) do
+                {:static, s} ->
+                  cond do
+                    SymDim.static_eq?(s, 0) -> nil
+                    SymDim.static_eq?(split_in_st, 1) -> SymDim.to_mojo_int(s)
+                    true -> "(#{SymDim.to_mojo_int(s)}) * #{SymDim.to_mojo_int(split_in_st)}"
+                  end
+
+                {:var, var} ->
+                  if SymDim.static_eq?(split_in_st, 1),
+                    do: var,
+                    else: "(#{var}) * #{SymDim.to_mojo_int(split_in_st)}"
+              end
+
+            split_decl =
+              if split_off_expr != nil,
+                do: ["        var _koff = #{split_off_expr}"],
+                else: []
+
+            row_in_terms =
+              0..(split_ax - 1)//1
+              |> Enum.flat_map(fn ax ->
+                c = Ops.coord_expr("_row", ax, outer_dims, outer_strides_out)
+                in_st = Enum.at(in_strides, ax)
+
+                coord =
+                  case Enum.at(start_vals, ax) do
+                    {:static, s} ->
+                      cond do
+                        SymDim.static_eq?(s, 0) and c == "0" -> nil
+                        SymDim.static_eq?(s, 0) -> c
+                        c == "0" -> SymDim.to_mojo_int(s)
+                        true -> "(#{SymDim.to_mojo_int(s)} + (#{c}))"
+                      end
+
+                    {:var, var} ->
+                      if c == "0", do: var, else: "(#{var} + (#{c}))"
+                  end
+
+                case coord do
+                  nil ->
+                    []
+
+                  expr ->
+                    if SymDim.static_eq?(in_st, 1),
+                      do: [expr],
+                      else: ["(#{expr}) * #{SymDim.to_mojo_int(in_st)}"]
+                end
+              end)
+
+            row_in_expr =
+              case row_in_terms do
+                [] -> "0"
+                terms -> Enum.join(terms, " + ")
+              end
+
+            src_off =
+              if split_off_expr != nil,
+                do: "_rin + _koff + _col",
+                else: "_rin + _col"
+
+            if SymDim.static_int?(outer_rows) and outer_rows <= 65_535 do
+              b =
+                ([col_decl, "    if _col < #{inner_e}:"] ++
+                   decls ++
+                   split_decl ++
+                   [
+                     "        var _row = Int(block_idx.y)",
+                     "        var _rin = #{row_in_expr}",
+                     emit_copy.("_row * #{inner_e} + _col", src_off, "        ")
+                   ])
+                |> Enum.join("\n")
+
+              {b, "(#{grid_x}, #{outer_rows})", tpb, [outer_rows, inner_size]}
+            else
+              grid_y =
+                if SymDim.static_int?(outer_rows),
+                  do: "65535",
+                  else: "min(#{rows_e}, 65535)"
+
+              b =
+                ([col_decl, "    if _col < #{inner_e}:"] ++
+                   decls ++
+                   split_decl ++
+                   [
+                     "        var _row = Int(block_idx.y)",
+                     "        var _ystride = Int(grid_dim.y)",
+                     "        while _row < #{rows_e}:",
+                     "            var _rin = #{row_in_expr}",
+                     emit_copy.("_row * #{inner_e} + _col", src_off, "            "),
+                     "            _row += _ystride"
+                   ])
+                |> Enum.join("\n")
+
+              {b, "(#{grid_x}, #{grid_y})", tpb, [outer_rows, inner_size]}
+            end
+          end
+
+        nil ->
+          {start_decls, start_exprs} =
+            st.starts
+            |> Enum.with_index()
+            |> Enum.map(fn {spec, ax} ->
+              in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
+              len = SymDim.to_mojo_int(Enum.at(st.lengths, ax))
+              max_s = "max(0, #{in_d} - #{len})"
+
+              case spec do
+                {:static, s} ->
+                  {nil, {:static, s}}
+
+                {:clamped_static, v} ->
+                  var = "_sl_#{ax}"
+
+                  {"        var #{var} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})",
+                   {:var, var}}
+
+                {:dynamic, sid} ->
+                  var = "_sl_#{ax}"
+                  st_type = Map.fetch!(st.dyn_start_types, sid)
+                  clamped = Ops.emit_clamped_index("b_s_#{sid}[unsafe_offset=0]", st_type, max_s)
+                  {"        var #{var} = #{clamped}", {:var, var}}
+              end
+            end)
+            |> Enum.unzip()
+
+          src_terms =
+            Enum.with_index(out_dims, fn _dim, ax ->
+              c = Ops.coord_expr("_o", ax, out_dims, out_strides)
+              step = Enum.at(st.strides, ax)
+              in_stride = Enum.at(in_strides, ax)
+
+              coord =
+                case Enum.at(start_exprs, ax) do
+                  {:static, s} ->
+                    cond do
+                      SymDim.static_eq?(s, 0) and SymDim.static_eq?(step, 1) -> c
+                      SymDim.static_eq?(s, 0) -> "(#{c}) * #{SymDim.to_mojo_int(step)}"
+                      SymDim.static_eq?(step, 1) -> "(#{SymDim.to_mojo_int(s)} + (#{c}))"
+                      true -> "(#{SymDim.to_mojo_int(s)} + (#{c}) * #{SymDim.to_mojo_int(step)})"
+                    end
+
+                  {:var, var} ->
+                    if SymDim.static_eq?(step, 1),
+                      do: "(#{var} + (#{c}))",
+                      else: "(#{var} + (#{c}) * #{SymDim.to_mojo_int(step)})"
+                end
+
+              if SymDim.static_eq?(in_stride, 1),
+                do: coord,
+                else: "(#{coord}) * #{SymDim.to_mojo_int(in_stride)}"
+            end)
+
+          src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
+          decls = Enum.reject(start_decls, &is_nil/1)
+
+          b =
+            ([
+               "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
+               "    if _o < #{SymDim.to_mojo_int(st.size)}:"
+             ] ++
+               decls ++
+               ["        b_out[unsafe_offset=_o] = b_in[unsafe_offset=#{src_expr}]"])
+            |> Enum.join("\n")
+
+          {b, SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d)), @block_1d, [st.size]}
+      end
 
     dyn_params =
       Enum.map(st.dyn_start_ids, fn sid ->
@@ -9327,11 +9579,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
-
     launch =
-      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
-      |> guard_launch([st.size])
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{tpb})"
+      |> guard_launch(launch_guards)
 
     {kernel, launch}
   end
@@ -9463,19 +9713,22 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         true ->
           ip_kname = "_gpu_stage_#{st.id}_inplace"
-          last_ax = rank - 1
-          last_sl_dim = Enum.at(slice_dims, last_ax)
-          last_out_dim = Enum.at(out_dims, last_ax)
 
-          last_start_zero? =
-            Enum.at(st.starts, last_ax) == {:static, 0} or last_sl_dim == last_out_dim
+          split_ax =
+            0..(rank - 1)//1
+            |> Enum.reverse()
+            |> Enum.find(0, fn ax ->
+              Enum.at(slice_dims, ax) != Enum.at(out_dims, ax)
+            end)
 
-          ip_vec4_vecs =
-            if not Types.complex_type?(st.type) and
-                 last_start_zero? and
-                 SymDim.divisible_by?(last_sl_dim, @vec_width) and
-                 SymDim.divisible_by?(last_out_dim, @vec_width) do
-              case SymDim.div_exact(slice_size, @vec_width) do
+          inner_dims = Enum.drop(slice_dims, split_ax)
+          outer_dims = Enum.take(slice_dims, split_ax)
+          inner_size = Enum.reduce(inner_dims, 1, &SymDim.mul(&2, &1))
+          outer_rows = Enum.reduce(outer_dims, 1, &SymDim.mul(&2, &1))
+
+          slab_vec4_cols =
+            if not Types.complex_type?(st.type) and SymDim.divisible_by?(inner_size, @vec_width) do
+              case SymDim.div_exact(inner_size, @vec_width) do
                 {:ok, n_vecs} -> n_vecs
                 :error -> nil
               end
@@ -9483,64 +9736,314 @@ defmodule DarkFlameMaster.Codegen.GPU do
               nil
             end
 
-          ip_start_decls =
-            st.starts
-            |> Enum.with_index()
-            |> Enum.map(fn {spec, ax} ->
-              td = SymDim.to_mojo_int(Enum.at(out_dims, ax))
-              sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
-              max_s = "max(0, #{td} - #{sd})"
+          use_slab? =
+            SymDim.static_eq?(outer_rows, 1) or
+              slab_vec4_cols != nil or
+              not SymDim.static_int?(inner_size) or
+              inner_size >= 16
 
-              case spec do
-                {:static, v} ->
-                  "        var _ps_#{ax} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})"
+          {ip_body, ip_grid, ip_tpb, ip_guards} =
+            if use_slab? do
+              col_items = if slab_vec4_cols != nil, do: slab_vec4_cols, else: inner_size
 
-                {:dynamic, sid} ->
-                  st_type = Map.fetch!(st.dyn_start_types, sid)
-                  clamped = Ops.emit_clamped_index("b_s_#{sid}[unsafe_offset=0]", st_type, max_s)
-                  "        var _ps_#{ax} = #{clamped}"
+              tpb =
+                if SymDim.static_int?(col_items) and col_items > 0 do
+                  min(@block_1d, max(32, next_pow2(col_items)))
+                else
+                  @block_1d
+                end
+
+              grid_x = SymDim.to_mojo_int(SymDim.ceil_div(col_items, tpb))
+              inner_e = SymDim.to_mojo_int(inner_size)
+
+              col_decl =
+                if slab_vec4_cols != nil,
+                  do:
+                    "    var _col = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}",
+                  else: "    var _col = Int(block_idx.x * block_dim.x + thread_idx.x)"
+
+              {ip_sdecls, ip_svals} =
+                0..split_ax//1
+                |> Enum.map(fn ax ->
+                  od = Enum.at(out_dims, ax)
+                  sd = Enum.at(slice_dims, ax)
+                  spec = Enum.at(st.starts, ax)
+
+                  cond do
+                    sd == od or spec == {:static, 0} ->
+                      {nil, :zero}
+
+                    true ->
+                      td_e = SymDim.to_mojo_int(od)
+                      sd_e = SymDim.to_mojo_int(sd)
+                      max_s = "max(0, #{td_e} - #{sd_e})"
+                      var = "_ps_#{ax}"
+
+                      decl =
+                        case spec do
+                          {:static, v} ->
+                            "        var #{var} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})"
+
+                          {:dynamic, sid} ->
+                            st_type = Map.fetch!(st.dyn_start_types, sid)
+
+                            clamped =
+                              Ops.emit_clamped_index(
+                                "b_s_#{sid}[unsafe_offset=0]",
+                                st_type,
+                                max_s
+                              )
+
+                            "        var #{var} = #{clamped}"
+                        end
+
+                      {decl, {:var, var}}
+                  end
+                end)
+                |> Enum.unzip()
+
+              decls = Enum.reject(ip_sdecls, &is_nil/1)
+
+              dst_aligned_vec4? =
+                slab_vec4_cols != nil and
+                  Enum.all?(0..split_ax//1, fn ax ->
+                    os = Enum.at(out_strides, ax)
+                    val = Enum.at(ip_svals, ax)
+                    sd = Enum.at(slice_dims, ax)
+
+                    SymDim.divisible_by?(os, @vec_width) or
+                      (val == :zero and (ax == split_ax or SymDim.static_eq?(sd, 1)))
+                  end)
+
+              emit_ip_copy = fn dst_off, src_off, ind ->
+                cond do
+                  dst_aligned_vec4? ->
+                    "#{ind}b_out.unsafe_store[width=#{@vec_width}](#{dst_off}, b_slice.unsafe_load[width=#{@vec_width}](#{src_off}))"
+
+                  slab_vec4_cols != nil ->
+                    load_e = emit_vec_load("b_slice", src_off, st.type, @vec_width)
+                    "#{ind}#{emit_vec_store("b_out", dst_off, load_e, st.type, @vec_width)}"
+
+                  true ->
+                    "#{ind}b_out[unsafe_offset=#{dst_off}] = b_slice[unsafe_offset=#{src_off}]"
+                end
               end
-            end)
 
-          ip_coord_decls =
-            Enum.map(0..(rank - 1)//1, fn ax ->
-              c = Ops.coord_expr("_s", ax, slice_dims, slice_strides)
-              "        var _sc_#{ax} = #{c}"
-            end)
+              if SymDim.static_eq?(outer_rows, 1) do
+                base_terms =
+                  0..split_ax//1
+                  |> Enum.flat_map(fn ax ->
+                    os = Enum.at(out_strides, ax)
 
-          dst_terms =
-            Enum.map(0..(rank - 1)//1, fn ax ->
-              os = Enum.at(out_strides, ax)
-              coord = "(_ps_#{ax} + _sc_#{ax})"
-              if SymDim.static_eq?(os, 1), do: coord, else: "#{coord} * #{SymDim.to_mojo_int(os)}"
-            end)
+                    case Enum.at(ip_svals, ax) do
+                      :zero ->
+                        []
 
-          dst_expr = Enum.join(dst_terms, " + ")
+                      {:var, var} ->
+                        if SymDim.static_eq?(os, 1),
+                          do: [var],
+                          else: ["(#{var}) * #{SymDim.to_mojo_int(os)}"]
+                    end
+                  end)
 
-          {ip_idx_stmt, ip_copy_stmt, ip_work_items} =
-            if ip_vec4_vecs != nil do
-              {
-                "    var _s = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}",
-                "        b_out.unsafe_store[width=#{@vec_width}](#{dst_expr}, b_slice.unsafe_load[width=#{@vec_width}](_s))",
-                ip_vec4_vecs
-              }
+                {base_lines, dst_off} =
+                  case base_terms do
+                    [] ->
+                      {[], "_col"}
+
+                    terms ->
+                      {["        var _tbase = #{Enum.join(terms, " + ")}"], "_tbase + _col"}
+                  end
+
+                b =
+                  ([col_decl, "    if _col < #{inner_e}:"] ++
+                     decls ++ base_lines ++ [emit_ip_copy.(dst_off, "_col", "        ")])
+                  |> Enum.join("\n")
+
+                {b, grid_x, tpb, [inner_size]}
+              else
+                outer_strides_sl = Types.row_major_strides(List.to_tuple(outer_dims))
+                rows_e = SymDim.to_mojo_int(outer_rows)
+                split_os = Enum.at(out_strides, split_ax)
+
+                split_off_expr =
+                  case Enum.at(ip_svals, split_ax) do
+                    :zero ->
+                      nil
+
+                    {:var, var} ->
+                      if SymDim.static_eq?(split_os, 1),
+                        do: var,
+                        else: "(#{var}) * #{SymDim.to_mojo_int(split_os)}"
+                  end
+
+                split_decl =
+                  if split_off_expr != nil,
+                    do: ["        var _koff = #{split_off_expr}"],
+                    else: []
+
+                row_dst_terms =
+                  0..(split_ax - 1)//1
+                  |> Enum.flat_map(fn ax ->
+                    c = Ops.coord_expr("_row", ax, outer_dims, outer_strides_sl)
+                    os = Enum.at(out_strides, ax)
+
+                    coord =
+                      case Enum.at(ip_svals, ax) do
+                        :zero ->
+                          if c == "0", do: nil, else: c
+
+                        {:var, var} ->
+                          if c == "0", do: var, else: "(#{var} + (#{c}))"
+                      end
+
+                    case coord do
+                      nil ->
+                        []
+
+                      expr ->
+                        if SymDim.static_eq?(os, 1),
+                          do: [expr],
+                          else: ["(#{expr}) * #{SymDim.to_mojo_int(os)}"]
+                    end
+                  end)
+
+                row_dst_expr =
+                  case row_dst_terms do
+                    [] -> "0"
+                    terms -> Enum.join(terms, " + ")
+                  end
+
+                dst_off =
+                  if split_off_expr != nil,
+                    do: "_rdst + _koff + _col",
+                    else: "_rdst + _col"
+
+                if SymDim.static_int?(outer_rows) and outer_rows <= 65_535 do
+                  b =
+                    ([col_decl, "    if _col < #{inner_e}:"] ++
+                       decls ++
+                       split_decl ++
+                       [
+                         "        var _row = Int(block_idx.y)",
+                         "        var _rdst = #{row_dst_expr}",
+                         emit_ip_copy.(dst_off, "_row * #{inner_e} + _col", "        ")
+                       ])
+                    |> Enum.join("\n")
+
+                  {b, "(#{grid_x}, #{outer_rows})", tpb, [outer_rows, inner_size]}
+                else
+                  grid_y =
+                    if SymDim.static_int?(outer_rows),
+                      do: "65535",
+                      else: "min(#{rows_e}, 65535)"
+
+                  b =
+                    ([col_decl, "    if _col < #{inner_e}:"] ++
+                       decls ++
+                       split_decl ++
+                       [
+                         "        var _row = Int(block_idx.y)",
+                         "        var _ystride = Int(grid_dim.y)",
+                         "        while _row < #{rows_e}:",
+                         "            var _rdst = #{row_dst_expr}",
+                         emit_ip_copy.(dst_off, "_row * #{inner_e} + _col", "            "),
+                         "            _row += _ystride"
+                       ])
+                    |> Enum.join("\n")
+
+                  {b, "(#{grid_x}, #{grid_y})", tpb, [outer_rows, inner_size]}
+                end
+              end
             else
-              {
-                "    var _s = Int(block_idx.x * block_dim.x + thread_idx.x)",
-                "        b_out[unsafe_offset=#{dst_expr}] = b_slice[unsafe_offset=_s]",
-                slice_size
-              }
-            end
+              last_ax = rank - 1
+              last_sl_dim = Enum.at(slice_dims, last_ax)
+              last_out_dim = Enum.at(out_dims, last_ax)
 
-          ip_body =
-            ([
-               ip_idx_stmt,
-               "    if _s < #{SymDim.to_mojo_int(slice_size)}:"
-             ] ++
-               ip_start_decls ++
-               ip_coord_decls ++
-               [ip_copy_stmt])
-            |> Enum.join("\n")
+              last_start_zero? =
+                Enum.at(st.starts, last_ax) == {:static, 0} or last_sl_dim == last_out_dim
+
+              ip_vec4_vecs =
+                if not Types.complex_type?(st.type) and
+                     last_start_zero? and
+                     SymDim.divisible_by?(last_sl_dim, @vec_width) and
+                     SymDim.divisible_by?(last_out_dim, @vec_width) do
+                  case SymDim.div_exact(slice_size, @vec_width) do
+                    {:ok, n_vecs} -> n_vecs
+                    :error -> nil
+                  end
+                else
+                  nil
+                end
+
+              ip_start_decls =
+                st.starts
+                |> Enum.with_index()
+                |> Enum.map(fn {spec, ax} ->
+                  td = SymDim.to_mojo_int(Enum.at(out_dims, ax))
+                  sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
+                  max_s = "max(0, #{td} - #{sd})"
+
+                  case spec do
+                    {:static, v} ->
+                      "        var _ps_#{ax} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})"
+
+                    {:dynamic, sid} ->
+                      st_type = Map.fetch!(st.dyn_start_types, sid)
+
+                      clamped =
+                        Ops.emit_clamped_index("b_s_#{sid}[unsafe_offset=0]", st_type, max_s)
+
+                      "        var _ps_#{ax} = #{clamped}"
+                  end
+                end)
+
+              ip_coord_decls =
+                Enum.map(0..(rank - 1)//1, fn ax ->
+                  c = Ops.coord_expr("_s", ax, slice_dims, slice_strides)
+                  "        var _sc_#{ax} = #{c}"
+                end)
+
+              dst_terms =
+                Enum.map(0..(rank - 1)//1, fn ax ->
+                  os = Enum.at(out_strides, ax)
+                  coord = "(_ps_#{ax} + _sc_#{ax})"
+
+                  if SymDim.static_eq?(os, 1),
+                    do: coord,
+                    else: "#{coord} * #{SymDim.to_mojo_int(os)}"
+                end)
+
+              dst_expr = Enum.join(dst_terms, " + ")
+
+              {ip_idx_stmt, ip_copy_stmt, ip_work_items} =
+                if ip_vec4_vecs != nil do
+                  {
+                    "    var _s = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}",
+                    "        b_out.unsafe_store[width=#{@vec_width}](#{dst_expr}, b_slice.unsafe_load[width=#{@vec_width}](_s))",
+                    ip_vec4_vecs
+                  }
+                else
+                  {
+                    "    var _s = Int(block_idx.x * block_dim.x + thread_idx.x)",
+                    "        b_out[unsafe_offset=#{dst_expr}] = b_slice[unsafe_offset=_s]",
+                    slice_size
+                  }
+                end
+
+              b =
+                ([
+                   ip_idx_stmt,
+                   "    if _s < #{SymDim.to_mojo_int(slice_size)}:"
+                 ] ++
+                   ip_start_decls ++
+                   ip_coord_decls ++
+                   [ip_copy_stmt])
+                |> Enum.join("\n")
+
+              {b, SymDim.to_mojo_int(SymDim.ceil_div(ip_work_items, @block_1d)), @block_1d,
+               [slice_size]}
+            end
 
           {ip_params, ip_call_args} =
             with_dim_params(
@@ -9564,11 +10067,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             """
             |> String.trim_trailing()
 
-          ip_grid = SymDim.to_mojo_int(SymDim.ceil_div(ip_work_items, @block_1d))
-
           ip_launch =
-            "        ctx[].enqueue_function[#{ip_kname}](#{Enum.join(ip_call_args, ", ")}, grid_dim=#{ip_grid}, block_dim=#{@block_1d})"
-            |> guard_launch([slice_size])
+            "        ctx[].enqueue_function[#{ip_kname}](#{Enum.join(ip_call_args, ", ")}, grid_dim=#{ip_grid}, block_dim=#{ip_tpb})"
+            |> guard_launch(ip_guards)
 
           branched =
             """
@@ -10275,31 +10776,29 @@ defmodule DarkFlameMaster.Codegen.GPU do
       f32_to_out(res, st.type)
     end
 
+    sq_red = emit_gpu_warp_reduce_sum("_sq", "0", "_sq_tot")
+
     cond do
       SymDim.static_int?(cols) and rem(cols, 4) == 0 and cols <= 1024 ->
-        tpb = max(32, next_pow2(div(cols, 4)))
+        tpb = max(64, next_pow2(div(cols, 4)))
 
         body =
           """
+              comptime _NWARPS = #{tpb} // WARP_SIZE
               var _row = Int(block_idx.x)
               var _tid = Int(thread_idx.x)
+              var _lane = _tid % WARP_SIZE
+              var _wid = _tid // WARP_SIZE
               var _base = _row * #{cols}
               var _col = _tid * 4
-              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+              var _smem = stack_allocation[_NWARPS, Float32, address_space=AddressSpace.shared]()
               var _v = SIMD[DType.float32, 4](0.0)
               var _sq = Float32(0.0)
               if _col < #{cols}:
                   _v = #{f32_load_vec4("b_in", "_base + _col", st.type)}
                   _sq = (_v * _v).reduce_add()
-              _smem[unsafe_offset=_tid] = _sq
-              barrier()
-              var _s = #{div(tpb, 2)}
-              while _s > 0:
-                  if _tid < _s:
-                      _smem[unsafe_offset=_tid] = _smem[unsafe_offset=_tid] + _smem[unsafe_offset=_tid + _s]
-                  barrier()
-                  _s //= 2
-              var _inv_rms = rsqrt(_smem[unsafe_offset=0] / #{denom_lit} + #{eps_lit})
+          #{sq_red}
+              var _inv_rms = rsqrt(_sq_tot / #{denom_lit} + #{eps_lit})
               if _col < #{cols}:
                   #{emit_vec_store("b_out", "_base + _col", scale_vec4.("_v", "_col"), st.type, 4)}
           """
@@ -10327,12 +10826,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         body =
           """
+              comptime _NWARPS = #{tpb} // WARP_SIZE
               var _row = Int(block_idx.x)
               var _tid = Int(thread_idx.x)
+              var _lane = _tid % WARP_SIZE
+              var _wid = _tid // WARP_SIZE
               var _base = _row * #{cols}
               var _c0 = _tid * 4
               var _c1 = _c0 + #{tpb * 4}
-              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+              var _smem = stack_allocation[_NWARPS, Float32, address_space=AddressSpace.shared]()
               var _v0 = SIMD[DType.float32, 4](0.0)
               var _v1 = SIMD[DType.float32, 4](0.0)
               var _sq = Float32(0.0)
@@ -10342,19 +10844,76 @@ defmodule DarkFlameMaster.Codegen.GPU do
               if _c1 < #{cols}:
                   _v1 = #{f32_load_vec4("b_in", "_base + _c1", st.type)}
                   _sq += (_v1 * _v1).reduce_add()
-              _smem[unsafe_offset=_tid] = _sq
-              barrier()
-              var _s = #{div(tpb, 2)}
-              while _s > 0:
-                  if _tid < _s:
-                      _smem[unsafe_offset=_tid] = _smem[unsafe_offset=_tid] + _smem[unsafe_offset=_tid + _s]
-                  barrier()
-                  _s //= 2
-              var _inv_rms = rsqrt(_smem[unsafe_offset=0] / #{denom_lit} + #{eps_lit})
+          #{sq_red}
+              var _inv_rms = rsqrt(_sq_tot / #{denom_lit} + #{eps_lit})
               if _c0 < #{cols}:
                   #{emit_vec_store("b_out", "_base + _c0", scale_vec4.("_v0", "_c0"), st.type, 4)}
               if _c1 < #{cols}:
                   #{emit_vec_store("b_out", "_base + _c1", scale_vec4.("_v1", "_c1"), st.type, 4)}
+          """
+          |> String.trim_trailing()
+
+        {params, call_args} = with_dim_params(base_params, base_args, body)
+
+        kernel =
+          """
+          def #{kname}(
+          #{Enum.join(params, "\n")}
+          ):
+          #{body}
+          """
+          |> String.trim_trailing()
+
+        launch =
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          |> guard_launch([rows])
+
+        {kernel, launch}
+
+      SymDim.static_int?(cols) and rem(cols, 4) == 0 and cols <= 8192 ->
+        tpb = if cols <= 4096, do: 256, else: 512
+        stride = tpb * 4
+
+        body =
+          """
+              comptime _NWARPS = #{tpb} // WARP_SIZE
+              var _row = Int(block_idx.x)
+              var _tid = Int(thread_idx.x)
+              var _lane = _tid % WARP_SIZE
+              var _wid = _tid // WARP_SIZE
+              var _base = _row * #{cols}
+              var _c0 = _tid * 4
+              var _c1 = _c0 + #{stride}
+              var _c2 = _c0 + #{stride * 2}
+              var _c3 = _c0 + #{stride * 3}
+              var _smem = stack_allocation[_NWARPS, Float32, address_space=AddressSpace.shared]()
+              var _v0 = SIMD[DType.float32, 4](0.0)
+              var _v1 = SIMD[DType.float32, 4](0.0)
+              var _v2 = SIMD[DType.float32, 4](0.0)
+              var _v3 = SIMD[DType.float32, 4](0.0)
+              var _sq = Float32(0.0)
+              if _c0 < #{cols}:
+                  _v0 = #{f32_load_vec4("b_in", "_base + _c0", st.type)}
+                  _sq += (_v0 * _v0).reduce_add()
+              if _c1 < #{cols}:
+                  _v1 = #{f32_load_vec4("b_in", "_base + _c1", st.type)}
+                  _sq += (_v1 * _v1).reduce_add()
+              if _c2 < #{cols}:
+                  _v2 = #{f32_load_vec4("b_in", "_base + _c2", st.type)}
+                  _sq += (_v2 * _v2).reduce_add()
+              if _c3 < #{cols}:
+                  _v3 = #{f32_load_vec4("b_in", "_base + _c3", st.type)}
+                  _sq += (_v3 * _v3).reduce_add()
+          #{sq_red}
+              var _inv_rms = rsqrt(_sq_tot / #{denom_lit} + #{eps_lit})
+              if _c0 < #{cols}:
+                  #{emit_vec_store("b_out", "_base + _c0", scale_vec4.("_v0", "_c0"), st.type, 4)}
+              if _c1 < #{cols}:
+                  #{emit_vec_store("b_out", "_base + _c1", scale_vec4.("_v1", "_c1"), st.type, 4)}
+              if _c2 < #{cols}:
+                  #{emit_vec_store("b_out", "_base + _c2", scale_vec4.("_v2", "_c2"), st.type, 4)}
+              if _c3 < #{cols}:
+                  #{emit_vec_store("b_out", "_base + _c3", scale_vec4.("_v3", "_c3"), st.type, 4)}
           """
           |> String.trim_trailing()
 
@@ -10380,25 +10939,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         body =
           """
+              comptime _NWARPS = #{tpb} // WARP_SIZE
               var _row = Int(block_idx.x)
               var _tid = Int(thread_idx.x)
+              var _lane = _tid % WARP_SIZE
+              var _wid = _tid // WARP_SIZE
               var _base = _row * #{cols}
-              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+              var _smem = stack_allocation[_NWARPS, Float32, address_space=AddressSpace.shared]()
               var _sq = Float32(0.0)
               var _c = _tid * 4
               while _c < #{cols}:
                   var _v = #{f32_load_vec4("b_in", "_base + _c", st.type)}
                   _sq += (_v * _v).reduce_add()
                   _c += #{tpb * 4}
-              _smem[unsafe_offset=_tid] = _sq
-              barrier()
-              var _s = #{div(tpb, 2)}
-              while _s > 0:
-                  if _tid < _s:
-                      _smem[unsafe_offset=_tid] = _smem[unsafe_offset=_tid] + _smem[unsafe_offset=_tid + _s]
-                  barrier()
-                  _s //= 2
-              var _inv_rms = rsqrt(_smem[unsafe_offset=0] / #{denom_lit} + #{eps_lit})
+          #{sq_red}
+              var _inv_rms = rsqrt(_sq_tot / #{denom_lit} + #{eps_lit})
               _c = _tid * 4
               while _c < #{cols}:
                   var _v = #{f32_load_vec4("b_in", "_base + _c", st.type)}
@@ -10429,25 +10984,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         body =
           """
+              comptime _NWARPS = #{tpb} // WARP_SIZE
               var _row = Int(block_idx.x)
               var _tid = Int(thread_idx.x)
+              var _lane = _tid % WARP_SIZE
+              var _wid = _tid // WARP_SIZE
               var _base = _row * #{cols_e}
-              var _smem = stack_allocation[#{tpb}, Float32, address_space=AddressSpace.shared]()
+              var _smem = stack_allocation[_NWARPS, Float32, address_space=AddressSpace.shared]()
               var _sq = Float32(0.0)
               var _c = _tid
               while _c < #{cols_e}:
                   var _v = #{f32_load_scalar("b_in", "_base + _c", st.type)}
                   _sq += _v * _v
                   _c += #{tpb}
-              _smem[unsafe_offset=_tid] = _sq
-              barrier()
-              var _s = #{div(tpb, 2)}
-              while _s > 0:
-                  if _tid < _s:
-                      _smem[unsafe_offset=_tid] = _smem[unsafe_offset=_tid] + _smem[unsafe_offset=_tid + _s]
-                  barrier()
-                  _s //= 2
-              var _inv_rms = rsqrt(_smem[unsafe_offset=0] / #{denom_lit} + #{eps_lit})
+          #{sq_red}
+              var _inv_rms = rsqrt(_sq_tot / #{denom_lit} + #{eps_lit})
               _c = _tid
               while _c < #{cols_e}:
                   var _v = #{f32_load_scalar("b_in", "_base + _c", st.type)}
@@ -11378,6 +11929,73 @@ defmodule DarkFlameMaster.Codegen.GPU do
           "#{f32_load_scalar("b_in", "_xbase + #{half} + _c", st.type)} * _inv_rms * #{f32_load_scalar("b_gamma", "#{half} + _c", st.type)}",
         else: "#{f32_load_scalar("b_in", "_xbase + #{half} + _c", st.type)} * _inv_rms"
 
+    norm_rope_body =
+      if half <= 128 do
+        n1_reg =
+          if gamma_id != nil,
+            do: "_ra[_it] * _inv_rms * #{f32_load_scalar("b_gamma", "_c", st.type)}",
+            else: "_ra[_it] * _inv_rms"
+
+        n2_reg =
+          if gamma_id != nil,
+            do: "_rb[_it] * _inv_rms * #{f32_load_scalar("b_gamma", "#{half} + _c", st.type)}",
+            else: "_rb[_it] * _inv_rms"
+
+        """
+                    var _ra = SIMD[DType.float32, 4](0.0)
+                    var _rb = SIMD[DType.float32, 4](0.0)
+                    var _sq = Float32(0.0)
+                    comptime for _it in range((#{half} + WARP_SIZE - 1) // WARP_SIZE):
+                        var _c = _lane + _it * WARP_SIZE
+                        if _c < #{half}:
+                            var _a = #{f32_load_scalar("b_in", "_xbase + _c", st.type)}
+                            var _b = #{f32_load_scalar("b_in", "_xbase + #{half} + _c", st.type)}
+                            _ra[_it] = _a
+                            _rb[_it] = _b
+                            _sq += _a * _a + _b * _b
+                    var _inv_rms = rsqrt(warp_sum(_sq) * (Float32(1.0) / #{denom_lit}) + #{eps_lit})
+                    comptime for _it in range((#{half} + WARP_SIZE - 1) // WARP_SIZE):
+                        var _c = _lane + _it * WARP_SIZE
+                        if _c < #{half}:
+                            var _x1 = Float32(#{f32_to_out(n1_reg, st.type)})
+                            var _x2 = Float32(#{f32_to_out(n2_reg, st.type)})
+                            var _c1 = #{c1_load}
+                            var _s1 = #{s1_load}
+                            var _c2 = #{c2_load}
+                            var _s2 = #{s2_load}
+                            var _o1 = _x1 * _c1 - _x2 * _s1
+                            var _o2 = _x2 * _c2 + _x1 * _s2
+                            b_out[unsafe_offset=#{out_off1}] = #{f32_to_out("_o1", st.type)}
+                            b_out[unsafe_offset=#{out_off2}] = #{f32_to_out("_o2", st.type)}
+        """
+        |> String.trim_trailing()
+      else
+        """
+                    var _sq = Float32(0.0)
+                    var _c = _lane
+                    while _c < #{half}:
+                        var _a = #{f32_load_scalar("b_in", "_xbase + _c", st.type)}
+                        var _b = #{f32_load_scalar("b_in", "_xbase + #{half} + _c", st.type)}
+                        _sq += _a * _a + _b * _b
+                        _c += WARP_SIZE
+                    var _inv_rms = rsqrt(warp_sum(_sq) * (Float32(1.0) / #{denom_lit}) + #{eps_lit})
+                    _c = _lane
+                    while _c < #{half}:
+                        var _x1 = Float32(#{f32_to_out(n1_expr, st.type)})
+                        var _x2 = Float32(#{f32_to_out(n2_expr, st.type)})
+                        var _c1 = #{c1_load}
+                        var _s1 = #{s1_load}
+                        var _c2 = #{c2_load}
+                        var _s2 = #{s2_load}
+                        var _o1 = _x1 * _c1 - _x2 * _s1
+                        var _o2 = _x2 * _c2 + _x1 * _s2
+                        b_out[unsafe_offset=#{out_off1}] = #{f32_to_out("_o1", st.type)}
+                        b_out[unsafe_offset=#{out_off2}] = #{f32_to_out("_o2", st.type)}
+                        _c += WARP_SIZE
+        """
+        |> String.trim_trailing()
+      end
+
     body =
       """
           comptime _NWARPS = 128 // WARP_SIZE
@@ -11391,27 +12009,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   var _xbase = _row * #{dim}
                   var _cbase = #{cos_base_e}
                   var _sbase = #{sbase_expr}
-                  var _sq = Float32(0.0)
-                  var _c = _lane
-                  while _c < #{half}:
-                      var _a = #{f32_load_scalar("b_in", "_xbase + _c", st.type)}
-                      var _b = #{f32_load_scalar("b_in", "_xbase + #{half} + _c", st.type)}
-                      _sq += _a * _a + _b * _b
-                      _c += WARP_SIZE
-                  var _inv_rms = rsqrt(warp_sum(_sq) * (Float32(1.0) / #{denom_lit}) + #{eps_lit})
-                  _c = _lane
-                  while _c < #{half}:
-                      var _x1 = Float32(#{f32_to_out(n1_expr, st.type)})
-                      var _x2 = Float32(#{f32_to_out(n2_expr, st.type)})
-                      var _c1 = #{c1_load}
-                      var _s1 = #{s1_load}
-                      var _c2 = #{c2_load}
-                      var _s2 = #{s2_load}
-                      var _o1 = _x1 * _c1 - _x2 * _s1
-                      var _o2 = _x2 * _c2 + _x1 * _s2
-                      b_out[unsafe_offset=#{out_off1}] = #{f32_to_out("_o1", st.type)}
-                      b_out[unsafe_offset=#{out_off2}] = #{f32_to_out("_o2", st.type)}
-                      _c += WARP_SIZE
+      #{norm_rope_body}
       """
       |> String.trim_trailing()
 
@@ -11658,6 +12256,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
+  defp qkv_in_base_expr(row_var, dim, nil, _off, _heads), do: "#{row_var} * #{dim}"
+
+  defp qkv_in_base_expr(row_var, dim, stride, off, heads) do
+    stride_e = SymDim.to_mojo_int(stride)
+    off_str = if SymDim.static_eq?(off, 0), do: "", else: " + #{SymDim.to_mojo_int(off)}"
+
+    cond do
+      heads == 1 ->
+        "#{row_var} * #{stride_e}#{off_str}"
+
+      Bitwise.band(heads, heads - 1) == 0 ->
+        sh = trunc(:math.log2(heads))
+        "(#{row_var} >> #{sh}) * #{stride_e}#{off_str} + (#{row_var} & #{heads - 1}) * #{dim}"
+
+      true ->
+        "Int(UInt(#{row_var}) // UInt(#{heads})) * #{stride_e}#{off_str} + Int(UInt(#{row_var}) % UInt(#{heads})) * #{dim}"
+    end
+  end
+
   defp emit_gpu_qkv_post(st) do
     kname = "_gpu_stage_#{st.id}"
     sc = Types.mojo_scalar(st.type)
@@ -11666,6 +12283,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     q_rows_e = SymDim.to_mojo_int(st.q_rows)
     kv_rows_e = SymDim.to_mojo_int(st.k_rows)
     total_rows = SymDim.add(st.q_rows, SymDim.mul(2, st.k_rows))
+    k_slice_out = Map.get(st, :k_slice_out)
+    v_slice_out = Map.get(st, :v_slice_out)
 
     {q_cos_base_e, q_cos_last_unit?} =
       rope_cs_index_spec(st.q_outer_dims, st.cos_shape, st.cos_axes, "_row")
@@ -11727,6 +12346,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
         do: {["    b_kg: Pointer[#{sc}, MutAnyOrigin],"], ["d_#{st.k_norm_gamma}"]},
         else: {[], []}
 
+    {ksl_params, ksl_args} =
+      if k_slice_out != nil,
+        do: {["    b_kslice: Pointer[#{sc}, MutAnyOrigin],"], ["d_#{k_slice_out}"]},
+        else: {[], []}
+
+    {vsl_params, vsl_args} =
+      if v_slice_out != nil,
+        do: {["    b_vslice: Pointer[#{sc}, MutAnyOrigin],"], ["d_#{v_slice_out}"]},
+        else: {[], []}
+
     base_params =
       [
         "    b_qin: Pointer[#{sc}, MutAnyOrigin],",
@@ -11737,7 +12366,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "    b_qout: Pointer[#{sc}, MutAnyOrigin],",
         "    b_kout: Pointer[#{sc}, MutAnyOrigin],",
         "    b_vout: Pointer[#{sc}, MutAnyOrigin],"
-      ] ++ qg_params ++ kg_params ++ dyn_params
+      ] ++ qg_params ++ kg_params ++ ksl_params ++ vsl_params ++ dyn_params
 
     base_args =
       [
@@ -11749,12 +12378,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "d_#{st.q_out}",
         "d_#{st.k_out}",
         "d_#{st.v_out}"
-      ] ++ qg_args ++ kg_args ++ dyn_args
+      ] ++ qg_args ++ kg_args ++ ksl_args ++ vsl_args ++ dyn_args
 
     emit_rope_branch = fn in_buf,
+                          in_base_var,
                           out_buf,
                           out_prefix,
-                          base_var,
+                          out_base_var,
+                          extra_out_buf,
                           norm_denom,
                           norm_eps,
                           gamma_buf,
@@ -11780,68 +12411,155 @@ defmodule DarkFlameMaster.Codegen.GPU do
           do: f32_load_scalar("b_sin", "_sbase + #{half} + _c", st.type),
           else: "_s1"
 
-      if norm_denom != nil do
-        denom_lit = Types.format_literal(norm_denom, {:f, 32})
-        eps_lit = Types.format_literal(norm_eps, {:f, 32})
+      store_extra_lines = fn ind ->
+        if extra_out_buf != nil do
+          "\n#{ind}#{extra_out_buf}[unsafe_offset=#{out_base_var} + _c] = _r1\n#{ind}#{extra_out_buf}[unsafe_offset=#{out_base_var} + #{half} + _c] = _r2"
+        else
+          ""
+        end
+      end
 
-        n1 =
-          if gamma_buf != nil,
-            do:
-              "#{f32_load_scalar(in_buf, "#{base_var} + _c", st.type)} * _inv_rms * #{f32_load_scalar(gamma_buf, "_c", st.type)}",
-            else: "#{f32_load_scalar(in_buf, "#{base_var} + _c", st.type)} * _inv_rms"
+      cond do
+        norm_denom != nil and half <= 128 ->
+          denom_lit = Types.format_literal(norm_denom, {:f, 32})
+          eps_lit = Types.format_literal(norm_eps, {:f, 32})
 
-        n2 =
-          if gamma_buf != nil,
-            do:
-              "#{f32_load_scalar(in_buf, "#{base_var} + #{half} + _c", st.type)} * _inv_rms * #{f32_load_scalar(gamma_buf, "#{half} + _c", st.type)}",
-            else: "#{f32_load_scalar(in_buf, "#{base_var} + #{half} + _c", st.type)} * _inv_rms"
+          n1 =
+            if gamma_buf != nil,
+              do: "_ra[_it] * _inv_rms * #{f32_load_scalar(gamma_buf, "_c", st.type)}",
+              else: "_ra[_it] * _inv_rms"
 
-        """
-                    var _sq = Float32(0.0)
-                    var _c = _lane
-                    while _c < #{half}:
-                        var _a = #{f32_load_scalar(in_buf, "#{base_var} + _c", st.type)}
-                        var _b = #{f32_load_scalar(in_buf, "#{base_var} + #{half} + _c", st.type)}
-                        _sq += _a * _a + _b * _b
-                        _c += WARP_SIZE
-                    var _inv_rms = rsqrt(warp_sum(_sq) * (Float32(1.0) / #{denom_lit}) + #{eps_lit})
-                    _c = _lane
-                    while _c < #{half}:
-                        var _x1 = Float32(#{f32_to_out(n1, st.type)})
-                        var _x2 = Float32(#{f32_to_out(n2, st.type)})
-                        var _c1 = #{c1_load}
-                        var _s1 = #{s1_load}
-                        var _c2 = #{c2_load}
-                        var _s2 = #{s2_load}
-                        #{out_buf}[unsafe_offset=#{out_prefix}#{base_var} + _c] = #{f32_to_out("_x1 * _c1 - _x2 * _s1", st.type)}
-                        #{out_buf}[unsafe_offset=#{out_prefix}#{base_var} + #{half} + _c] = #{f32_to_out("_x2 * _c2 + _x1 * _s2", st.type)}
-                        _c += WARP_SIZE
-        """
-        |> String.trim_trailing()
-      else
-        """
-                    var _c = _lane
-                    while _c < #{half}:
-                        var _x1 = #{f32_load_scalar(in_buf, "#{base_var} + _c", st.type)}
-                        var _x2 = #{f32_load_scalar(in_buf, "#{base_var} + #{half} + _c", st.type)}
-                        var _c1 = #{c1_load}
-                        var _s1 = #{s1_load}
-                        var _c2 = #{c2_load}
-                        var _s2 = #{s2_load}
-                        #{out_buf}[unsafe_offset=#{out_prefix}#{base_var} + _c] = #{f32_to_out("_x1 * _c1 - _x2 * _s1", st.type)}
-                        #{out_buf}[unsafe_offset=#{out_prefix}#{base_var} + #{half} + _c] = #{f32_to_out("_x2 * _c2 + _x1 * _s2", st.type)}
-                        _c += WARP_SIZE
-        """
-        |> String.trim_trailing()
+          n2 =
+            if gamma_buf != nil,
+              do: "_rb[_it] * _inv_rms * #{f32_load_scalar(gamma_buf, "#{half} + _c", st.type)}",
+              else: "_rb[_it] * _inv_rms"
+
+          """
+                      var _ra = SIMD[DType.float32, 4](0.0)
+                      var _rb = SIMD[DType.float32, 4](0.0)
+                      var _sq = Float32(0.0)
+                      comptime for _it in range((#{half} + WARP_SIZE - 1) // WARP_SIZE):
+                          var _c = _lane + _it * WARP_SIZE
+                          if _c < #{half}:
+                              var _a = #{f32_load_scalar(in_buf, "#{in_base_var} + _c", st.type)}
+                              var _b = #{f32_load_scalar(in_buf, "#{in_base_var} + #{half} + _c", st.type)}
+                              _ra[_it] = _a
+                              _rb[_it] = _b
+                              _sq += _a * _a + _b * _b
+                      var _inv_rms = rsqrt(warp_sum(_sq) * (Float32(1.0) / #{denom_lit}) + #{eps_lit})
+                      comptime for _it in range((#{half} + WARP_SIZE - 1) // WARP_SIZE):
+                          var _c = _lane + _it * WARP_SIZE
+                          if _c < #{half}:
+                              var _x1 = Float32(#{f32_to_out(n1, st.type)})
+                              var _x2 = Float32(#{f32_to_out(n2, st.type)})
+                              var _c1 = #{c1_load}
+                              var _s1 = #{s1_load}
+                              var _c2 = #{c2_load}
+                              var _s2 = #{s2_load}
+                              var _r1 = #{f32_to_out("_x1 * _c1 - _x2 * _s1", st.type)}
+                              var _r2 = #{f32_to_out("_x2 * _c2 + _x1 * _s2", st.type)}
+                              #{out_buf}[unsafe_offset=#{out_prefix}#{out_base_var} + _c] = _r1
+                              #{out_buf}[unsafe_offset=#{out_prefix}#{out_base_var} + #{half} + _c] = _r2#{store_extra_lines.("                    ")}
+          """
+          |> String.trim_trailing()
+
+        norm_denom != nil ->
+          denom_lit = Types.format_literal(norm_denom, {:f, 32})
+          eps_lit = Types.format_literal(norm_eps, {:f, 32})
+
+          n1 =
+            if gamma_buf != nil,
+              do:
+                "#{f32_load_scalar(in_buf, "#{in_base_var} + _c", st.type)} * _inv_rms * #{f32_load_scalar(gamma_buf, "_c", st.type)}",
+              else: "#{f32_load_scalar(in_buf, "#{in_base_var} + _c", st.type)} * _inv_rms"
+
+          n2 =
+            if gamma_buf != nil,
+              do:
+                "#{f32_load_scalar(in_buf, "#{in_base_var} + #{half} + _c", st.type)} * _inv_rms * #{f32_load_scalar(gamma_buf, "#{half} + _c", st.type)}",
+              else:
+                "#{f32_load_scalar(in_buf, "#{in_base_var} + #{half} + _c", st.type)} * _inv_rms"
+
+          """
+                      var _sq = Float32(0.0)
+                      var _c = _lane
+                      while _c < #{half}:
+                          var _a = #{f32_load_scalar(in_buf, "#{in_base_var} + _c", st.type)}
+                          var _b = #{f32_load_scalar(in_buf, "#{in_base_var} + #{half} + _c", st.type)}
+                          _sq += _a * _a + _b * _b
+                          _c += WARP_SIZE
+                      var _inv_rms = rsqrt(warp_sum(_sq) * (Float32(1.0) / #{denom_lit}) + #{eps_lit})
+                      _c = _lane
+                      while _c < #{half}:
+                          var _x1 = Float32(#{f32_to_out(n1, st.type)})
+                          var _x2 = Float32(#{f32_to_out(n2, st.type)})
+                          var _c1 = #{c1_load}
+                          var _s1 = #{s1_load}
+                          var _c2 = #{c2_load}
+                          var _s2 = #{s2_load}
+                          var _r1 = #{f32_to_out("_x1 * _c1 - _x2 * _s1", st.type)}
+                          var _r2 = #{f32_to_out("_x2 * _c2 + _x1 * _s2", st.type)}
+                          #{out_buf}[unsafe_offset=#{out_prefix}#{out_base_var} + _c] = _r1
+                          #{out_buf}[unsafe_offset=#{out_prefix}#{out_base_var} + #{half} + _c] = _r2#{store_extra_lines.("                ")}
+                          _c += WARP_SIZE
+          """
+          |> String.trim_trailing()
+
+        true ->
+          """
+                      var _c = _lane
+                      while _c < #{half}:
+                          var _x1 = #{f32_load_scalar(in_buf, "#{in_base_var} + _c", st.type)}
+                          var _x2 = #{f32_load_scalar(in_buf, "#{in_base_var} + #{half} + _c", st.type)}
+                          var _c1 = #{c1_load}
+                          var _s1 = #{s1_load}
+                          var _c2 = #{c2_load}
+                          var _s2 = #{s2_load}
+                          var _r1 = #{f32_to_out("_x1 * _c1 - _x2 * _s1", st.type)}
+                          var _r2 = #{f32_to_out("_x2 * _c2 + _x1 * _s2", st.type)}
+                          #{out_buf}[unsafe_offset=#{out_prefix}#{out_base_var} + _c] = _r1
+                          #{out_buf}[unsafe_offset=#{out_prefix}#{out_base_var} + #{half} + _c] = _r2#{store_extra_lines.("                ")}
+                          _c += WARP_SIZE
+          """
+          |> String.trim_trailing()
       end
     end
+
+    q_in_base_e =
+      qkv_in_base_expr(
+        "_row",
+        dim,
+        Map.get(st, :q_slice_stride),
+        Map.get(st, :q_slice_off),
+        Map.get(st, :q_slice_heads)
+      )
+
+    k_in_base_e =
+      qkv_in_base_expr(
+        "_krow",
+        dim,
+        Map.get(st, :k_slice_stride),
+        Map.get(st, :k_slice_off),
+        Map.get(st, :k_slice_heads)
+      )
+
+    v_in_base_e =
+      qkv_in_base_expr(
+        "_vrow",
+        dim,
+        Map.get(st, :v_slice_stride),
+        Map.get(st, :v_slice_off),
+        Map.get(st, :v_slice_heads)
+      )
 
     q_branch =
       emit_rope_branch.(
         "b_qin",
+        "_qin_base",
         "b_qout",
         "",
         "_xbase",
+        nil,
         st.q_norm_denom,
         st.q_norm_eps,
         if(st.q_norm_gamma != nil, do: "b_qg", else: nil),
@@ -11852,9 +12570,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
     k_branch =
       emit_rope_branch.(
         "b_kin",
+        "_kin_base",
         "b_kout",
         "_tbase + ",
         "_kbase",
+        if(k_slice_out != nil, do: "b_kslice", else: nil),
         st.k_norm_denom,
         st.k_norm_eps,
         if(st.k_norm_gamma != nil, do: "b_kg", else: nil),
@@ -11862,9 +12582,46 @@ defmodule DarkFlameMaster.Codegen.GPU do
         k_sin_last_unit?
       )
 
+    v_copy_body =
+      if rem(dim, @vec_width) == 0 and not Types.complex_type?(st.type) do
+        vsl_store =
+          if v_slice_out != nil,
+            do:
+              "\n                #{emit_vec_store("b_vslice", "_vbase + _c", "_vv", st.type, @vec_width)}",
+            else: ""
+
+        """
+                    var _c = _lane * #{@vec_width}
+                    while _c < #{dim}:
+                        var _vv = #{emit_vec_load("b_vin", "_vin_base + _c", st.type, @vec_width)}
+                        #{emit_vec_store("b_vout", "_tbase + _vbase + _c", "_vv", st.type, @vec_width)}#{vsl_store}
+                        _c += WARP_SIZE * #{@vec_width}
+        """
+        |> String.trim_trailing()
+      else
+        vsl_store =
+          if v_slice_out != nil,
+            do: "\n                b_vslice[unsafe_offset=_vbase + _c] = _vv",
+            else: ""
+
+        """
+                    var _c = _lane
+                    while _c < #{dim}:
+                        var _vv = b_vin[unsafe_offset=_vin_base + _c]
+                        b_vout[unsafe_offset=_tbase + _vbase + _c] = _vv#{vsl_store}
+                        _c += WARP_SIZE
+        """
+        |> String.trim_trailing()
+      end
+
     q_sbase_e = if q_sin_base_e == q_cos_base_e, do: "_cbase", else: q_sin_base_e
     k_sbase_e = if k_sin_base_e == k_cos_base_e, do: "_cbase", else: k_sin_base_e
     kv_size_e = SymDim.to_mojo_int(st.kv_size)
+
+    kv_rows_init =
+      if SymDim.static_gt?(st.kv_size, 0),
+        do: kv_rows_e,
+        else: "#{kv_rows_e} if #{kv_size_e} > 0 else 0"
 
     body =
       """
@@ -11874,28 +12631,28 @@ defmodule DarkFlameMaster.Codegen.GPU do
           var _wid = _tid // WARP_SIZE
           var _lane = _tid % WARP_SIZE
           var _qrows = #{q_rows_e}
-          var _kvrows = #{kv_rows_e} if #{kv_size_e} > 0 else 0
+          var _kvrows = #{kv_rows_init}
           var _tbase = #{tbase_expr}
           comptime for _wi in range(_WARP_ITERS):
               var _row = Int(block_idx.x) * 4 + _wid + _wi * _NWARPS
               if _row < _qrows:
+                  var _qin_base = #{q_in_base_e}
                   var _xbase = _row * #{dim}
                   var _cbase = #{q_cos_base_e}
                   var _sbase = #{q_sbase_e}
       #{q_branch}
               elif _row < _qrows + _kvrows:
                   var _krow = _row - _qrows
+                  var _kin_base = #{k_in_base_e}
                   var _kbase = _krow * #{dim}
                   var _cbase = #{k_cos_base_e}
                   var _sbase = #{k_sbase_e}
       #{k_branch}
               elif _row < _qrows + _kvrows + _kvrows:
                   var _vrow = _row - _qrows - _kvrows
+                  var _vin_base = #{v_in_base_e}
                   var _vbase = _vrow * #{dim}
-                  var _c = _lane
-                  while _c < #{dim}:
-                      b_vout[unsafe_offset=_tbase + _vbase + _c] = b_vin[unsafe_offset=_vbase + _c]
-                      _c += WARP_SIZE
+      #{v_copy_body}
       """
       |> String.trim_trailing()
 
@@ -11939,16 +12696,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     out_nodes = Map.get(st, :out_nodes, [st.out_node])
     in_ids = [st.src | st.extra_inputs]
+    dims = Tuple.to_list(st.shape)
+    rows = dims |> Enum.drop(-1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+    rows_e = SymDim.to_mojo_int(rows)
     dst_last_e = SymDim.to_mojo_int(st.dst_last)
     src_last_e = SymDim.to_mojo_int(st.src_last)
 
-    vec4_vecs =
+    vec4_cols =
       if st.simd? and
            SymDim.divisible_by?(st.dst_last, @vec_width) and
            SymDim.divisible_by?(st.src_last, @vec_width) and
-           Enum.all?(Map.values(st.slice_inputs), &SymDim.divisible_by?(&1, @vec_width)) and
-           (not SymDim.static_int?(st.size) or SymDim.static_gte?(st.size, @vec_width)) do
-        case SymDim.div_exact(st.size, @vec_width) do
+           Enum.all?(Map.values(st.slice_inputs), &SymDim.divisible_by?(&1, @vec_width)) do
+        case SymDim.div_exact(st.dst_last, @vec_width) do
           {:ok, n_vecs} -> n_vecs
           :error -> nil
         end
@@ -11956,7 +12715,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
         nil
       end
 
-    w_str = if vec4_vecs != nil, do: Integer.to_string(@vec_width), else: nil
+    w_str = if vec4_cols != nil, do: Integer.to_string(@vec_width), else: nil
+    col_items = if vec4_cols != nil, do: vec4_cols, else: st.dst_last
+
+    tpb =
+      if SymDim.static_int?(col_items) and col_items > 0 do
+        min(@block_1d, max(32, next_pow2(col_items)))
+      else
+        @block_1d
+      end
+
+    grid_x = SymDim.to_mojo_int(SymDim.ceil_div(col_items, tpb))
 
     base_params =
       Enum.map(in_ids ++ out_nodes, fn id ->
@@ -11977,6 +12746,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.uniq()
       |> Enum.sort()
 
+    need_row_loop? = not (SymDim.static_int?(rows) and rows <= 65_535)
+    inner_ind = if need_row_loop?, do: "            ", else: "        "
+
     ext_loads =
       Enum.map(direct_ext, fn eid ->
         case Map.fetch(st.slice_inputs, eid) do
@@ -11989,9 +12761,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             if w_str != nil do
               src_type = Map.fetch!(all_nodes, st.src).type
 
-              "        var v_#{eid} = #{emit_vec_load("b_#{st.src}", off_expr, src_type, @vec_width)}"
+              "#{inner_ind}var v_#{eid} = #{emit_vec_load("b_#{st.src}", off_expr, src_type, @vec_width)}"
             else
-              "        var v_#{eid} = b_#{st.src}[unsafe_offset=#{off_expr}]"
+              "#{inner_ind}var v_#{eid} = b_#{st.src}[unsafe_offset=#{off_expr}]"
             end
 
           :error ->
@@ -12012,58 +12784,75 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   "b_#{eid}[unsafe_offset=idx]"
               end
 
-            "        var v_#{eid} = #{expr}"
+            "#{inner_ind}var v_#{eid} = #{expr}"
         end
       end)
 
     node_stmts =
       Enum.map(st.nodes, fn node ->
         expr = Ops.emit_node_expr(node, all_nodes, w_str, "idx", ref_fn, buf_fn)
-        "        var v_#{node.id} = #{expr}"
+        "#{inner_ind}var v_#{node.id} = #{expr}"
       end)
 
     store_stmts =
       Enum.map(out_nodes, fn oid ->
         if w_str != nil do
           out_type = Map.fetch!(all_nodes, oid).type
-          "        #{emit_vec_store("b_#{oid}", "idx", "v_#{oid}", out_type, @vec_width)}"
+          "#{inner_ind}#{emit_vec_store("b_#{oid}", "idx", "v_#{oid}", out_type, @vec_width)}"
         else
-          "        b_#{oid}[unsafe_offset=idx] = v_#{oid}"
+          "#{inner_ind}b_#{oid}[unsafe_offset=idx] = v_#{oid}"
         end
       end)
 
-    {idx_line, grid} =
-      if vec4_vecs != nil do
-        {"    var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}",
-         SymDim.to_mojo_int(SymDim.ceil_div(vec4_vecs, @block_1d))}
-      else
-        {"    var idx = Int(block_idx.x * block_dim.x + thread_idx.x)",
-         SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))}
-      end
+    col_line =
+      if vec4_cols != nil,
+        do: "    var _scol = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}",
+        else: "    var _scol = Int(block_idx.x * block_dim.x + thread_idx.x)"
 
-    coord_lines =
-      if SymDim.static_int?(st.dst_last) and st.dst_last > 0 and
-           Bitwise.band(st.dst_last, st.dst_last - 1) == 0 do
-        sh = trunc(:math.log2(st.dst_last))
+    {grid, row_header, row_footer} =
+      cond do
+        SymDim.static_eq?(rows, 1) ->
+          {
+            grid_x,
+            [
+              "        var idx = _scol",
+              "        var _sbase = _scol"
+            ],
+            []
+          }
 
-        [
-          "        var _srow = idx >> #{sh}",
-          "        var _scol = idx & #{st.dst_last - 1}",
-          "        var _sbase = _srow * #{src_last_e} + _scol"
-        ]
-      else
-        [
-          "        var _srow = Int(UInt(idx) // UInt(#{dst_last_e}))",
-          "        var _scol = Int(UInt(idx) % UInt(#{dst_last_e}))",
-          "        var _sbase = _srow * #{src_last_e} + _scol"
-        ]
+        not need_row_loop? ->
+          {
+            "(#{grid_x}, #{rows})",
+            [
+              "        var _srow = Int(block_idx.y)",
+              "        var idx = _srow * #{dst_last_e} + _scol",
+              "        var _sbase = _srow * #{src_last_e} + _scol"
+            ],
+            []
+          }
+
+        true ->
+          grid_y = if SymDim.static_int?(rows), do: "65535", else: "min(#{rows_e}, 65535)"
+
+          {
+            "(#{grid_x}, #{grid_y})",
+            [
+              "        var _srow = Int(block_idx.y)",
+              "        var _ystride = Int(grid_dim.y)",
+              "        while _srow < #{rows_e}:",
+              "            var idx = _srow * #{dst_last_e} + _scol",
+              "            var _sbase = _srow * #{src_last_e} + _scol"
+            ],
+            ["            _srow += _ystride"]
+          }
       end
 
     body =
       ([
-         idx_line,
-         "    if idx < #{SymDim.to_mojo_int(st.size)}:"
-       ] ++ coord_lines ++ ext_loads ++ node_stmts ++ store_stmts)
+         col_line,
+         "    if _scol < #{dst_last_e}:"
+       ] ++ row_header ++ ext_loads ++ node_stmts ++ store_stmts ++ row_footer)
       |> Enum.join("\n")
 
     {params, call_args} =
@@ -12083,8 +12872,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     launch =
-      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
-      |> guard_launch([st.size])
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{tpb})"
+      |> guard_launch([rows, st.dst_last])
 
     {kernel, launch}
   end
@@ -12798,6 +13587,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
     |> String.trim_trailing()
   end
 
+  defp use_apple_m5_flash_prefill?(st, apple_m5_mma?) do
+    apple_m5_mma? and
+      not use_flash_decode?(st) and
+      st.type in [{:bf, 16}, {:f, 16}, {:f, 32}] and
+      st.head_dim in [64, 128] and
+      st.mask_kind in [:causal, :none] and
+      (st.layout in [:shd, :bshd] or
+         (st.layout in [:hsd, :bhsd] and Map.get(st, :k_layout, :hds) in [:hsd, :bhsd]))
+  end
+
   defp emit_gpu_flash_attention(st, scratch, cg_ctx) do
     cond do
       use_flash_decode?(st) ->
@@ -12806,12 +13605,361 @@ defmodule DarkFlameMaster.Codegen.GPU do
       cg_ctx.apple_fb? ->
         emit_gpu_flash_attention_apple_fb(st, scratch)
 
+      use_apple_m5_flash_prefill?(st, cg_ctx.apple_m5_mma?) ->
+        emit_gpu_flash_attention_apple_m5(st)
+
       st.layout in [:shd, :bshd] ->
         emit_gpu_flash_attention_bshd(st)
 
       true ->
         emit_gpu_flash_attention_bhsd(st, scratch)
     end
+  end
+
+  defp emit_gpu_flash_attention_apple_m5(st) do
+    dt = Types.mojo_dtype(st.type)
+    scale_lit = Types.format_literal(st.scale, {:f, 32})
+    b = Map.get(st, :batch, 1)
+    h_q = st.heads
+    h_kv = Map.get(st, :kv_heads, h_q)
+    s_q = st.seq
+    s_kv = Map.get(st, :kv_seq, s_q)
+    d = st.head_dim
+    group = div(h_q, h_kv)
+
+    g_warps =
+      cond do
+        rem(group, 4) == 0 -> 4
+        rem(group, 2) == 0 -> 2
+        true -> 1
+      end
+
+    bm = div(4, g_warps) * 16
+    hq_groups = div(h_q, g_warps)
+    bh_groups = SymDim.mul(b, hq_groups)
+
+    gx_e = SymDim.to_mojo_int(SymDim.ceil_div(s_q, bm))
+
+    gy_e =
+      if SymDim.static_int?(bh_groups) do
+        Integer.to_string(min(bh_groups, 65_535))
+      else
+        "min(#{SymDim.to_mojo_int(bh_groups)}, 65535)"
+      end
+
+    b_e = SymDim.to_mojo_int(b)
+    sq_e = SymDim.to_mojo_int(s_q)
+    skv_e = SymDim.to_mojo_int(s_kv)
+    bshd_str = if st.layout in [:shd, :bshd], do: "True", else: "False"
+    causal_str = if st.mask_kind == :causal, do: "True", else: "False"
+
+    launch =
+      "        ctx[].enqueue_function[_dfm_gpu_flash_prefill_apple_m5[#{dt}, #{d}, #{g_warps}, #{bshd_str}, #{causal_str}]](d_#{st.q}, d_#{st.k}, d_#{st.v}, d_#{st.out_node}, Int32(#{b_e}), Int32(#{h_q}), Int32(#{h_kv}), Int32(#{sq_e}), Int32(#{skv_e}), #{scale_lit}, grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+      |> guard_launch([b, s_q, s_kv])
+
+    {"", launch}
+  end
+
+  defp emit_gpu_flash_prefill_apple_m5_helper do
+    """
+    @always_inline
+    def _dfm_m5_fa_row_max4(v: Float32) -> Float32:
+        var m = max(v, shuffle_xor(v, UInt32(1)))
+        return max(m, shuffle_xor(m, UInt32(8)))
+
+    @always_inline
+    def _dfm_m5_fa_row_sum4(v: Float32) -> Float32:
+        var s = v + shuffle_xor(v, UInt32(1))
+        return s + shuffle_xor(s, UInt32(8))
+
+    def _dfm_gpu_flash_prefill_apple_m5[
+        DT: DType,
+        D: Int,
+        G_WARPS: Int,
+        BSHD: Bool,
+        CAUSAL: Bool,
+    ](
+        q_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        k_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        v_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        o_ptr: Pointer[Scalar[DT], MutAnyOrigin],
+        b_total: Int32,
+        h_q: Int32,
+        h_kv: Int32,
+        s_q: Int32,
+        s_kv: Int32,
+        scale: Float32,
+    ):
+        comptime QM_WARPS = 4 // G_WARPS
+        comptime BM = QM_WARPS * 16
+        comptime BN = 16
+        comptime TPB = 128
+        comptime STRIDE = D + 8
+        comptime LOG2E = Float32(1.4426950408889634)
+        comptime NEG_INF = Float32(-3.4028234e38)
+        comptime ELEMS_PER_T = (BN * D) // TPB
+        comptime V_W = 4 if DT == DType.float32 else 8
+        comptime V_PER_T = ELEMS_PER_T // V_W
+        comptime T_PER_ROW = D // ELEMS_PER_T
+        comptime V_OFF = BN * STRIDE
+
+        var smem = stack_allocation[(2 * BN) * STRIDE, DT, address_space=AddressSpace.shared]()
+
+        var tid = Int(thread_idx.x)
+        var wid = tid >> 5
+        var lid = Int(lane_id())
+        var rb = ((lid & 7) >> 1) + ((lid & 16) >> 2)
+        var cb = ((lid & 1) << 2) + (lid & 8)
+
+        var sq_i = Int(s_q)
+        var skv_i = Int(s_kv)
+        var hq_i = Int(h_q)
+        var hkv_i = Int(h_kv)
+        var num_q_tiles = (sq_i + BM - 1) // BM
+
+        var q_tile = (num_q_tiles - 1 - Int(block_idx.x)) if CAUSAL else Int(block_idx.x)
+        var q_blk = q_tile * BM
+        if q_blk >= sq_i:
+            return
+
+        var gw = wid % G_WARPS
+        var qw = wid // G_WARPS
+        var q_row_lo = q_blk + qw * 16 + rb
+        var q_row_hi = q_row_lo + 8
+        var q_lo_ok = q_row_lo < sq_i
+        var q_hi_ok = q_row_hi < sq_i
+        var diag_shift = skv_i - sq_i
+        var scale_log2e = scale * LOG2E
+
+        var k_limit = skv_i
+        var k_unmasked = (skv_i // BN) * BN
+        comptime if CAUSAL:
+            var max_q_cta = min(sq_i - 1, q_blk + BM - 1)
+            k_limit = max(0, min(skv_i, max_q_cta + diag_shift + 1))
+            k_unmasked = (max(0, min(skv_i, q_blk + diag_shift + 1)) // BN) * BN
+
+        var group = hq_i // hkv_i
+        var hq_groups = hq_i // G_WARPS
+        var total_bh_g = Int(b_total) * hq_groups
+        var q_row_stride = (hq_i * D) if BSHD else D
+        var kv_row_stride = (hkv_i * D) if BSHD else D
+
+        var lr = tid // T_PER_ROW
+        var lcol = (tid % T_PER_ROW) * ELEMS_PER_T
+        var sm_w_k = lr * STRIDE + lcol
+        var sm_w_v = (BN + lr) * STRIDE + lcol
+        var sr0 = rb * STRIDE + cb
+        var sr1 = (rb + 8) * STRIDE + cb
+
+        var lim_lo = SIMD[DType.int32, 4](Int32(min(skv_i - 1, (q_row_lo + diag_shift) if CAUSAL else (skv_i - 1))))
+        var lim_hi = SIMD[DType.int32, 4](Int32(min(skv_i - 1, (q_row_hi + diag_shift) if CAUSAL else (skv_i - 1))))
+        var nv = SIMD[DType.float32, 4](NEG_INF)
+
+        var bh_g = Int(block_idx.y)
+        var bh_g_stride = Int(grid_dim.y)
+        while bh_g < total_bh_g:
+            var b = bh_g // hq_groups
+            var hg = bh_g % hq_groups
+            var hq = hg * G_WARPS + gw
+            var hkv = hq // group
+
+            var q_base = ((b * sq_i) * q_row_stride + hq * D) if BSHD else ((b * hq_i + hq) * (sq_i * D))
+            var kv_base = ((b * skv_i) * kv_row_stride + hkv * D) if BSHD else ((b * hkv_i + hkv) * (skv_i * D))
+            var q_off_lo = q_base + q_row_lo * q_row_stride + cb
+            var q_off_hi = q_base + q_row_hi * q_row_stride + cb
+
+            var q0 = SIMD[DT, 8](0.0)
+            var q1 = SIMD[DT, 8](0.0)
+            var q2 = SIMD[DT, 8](0.0)
+            var q3 = SIMD[DT, 8](0.0)
+            var q4 = SIMD[DT, 8](0.0)
+            var q5 = SIMD[DT, 8](0.0)
+            var q6 = SIMD[DT, 8](0.0)
+            var q7 = SIMD[DT, 8](0.0)
+            if q_lo_ok and q_hi_ok:
+                q0 = q_ptr.unsafe_load[width=4](q_off_lo + 0).join(q_ptr.unsafe_load[width=4](q_off_hi + 0))
+                q1 = q_ptr.unsafe_load[width=4](q_off_lo + 16).join(q_ptr.unsafe_load[width=4](q_off_hi + 16))
+                q2 = q_ptr.unsafe_load[width=4](q_off_lo + 32).join(q_ptr.unsafe_load[width=4](q_off_hi + 32))
+                q3 = q_ptr.unsafe_load[width=4](q_off_lo + 48).join(q_ptr.unsafe_load[width=4](q_off_hi + 48))
+                comptime if D == 128:
+                    q4 = q_ptr.unsafe_load[width=4](q_off_lo + 64).join(q_ptr.unsafe_load[width=4](q_off_hi + 64))
+                    q5 = q_ptr.unsafe_load[width=4](q_off_lo + 80).join(q_ptr.unsafe_load[width=4](q_off_hi + 80))
+                    q6 = q_ptr.unsafe_load[width=4](q_off_lo + 96).join(q_ptr.unsafe_load[width=4](q_off_hi + 96))
+                    q7 = q_ptr.unsafe_load[width=4](q_off_lo + 112).join(q_ptr.unsafe_load[width=4](q_off_hi + 112))
+            else:
+                q0 = (q_ptr.unsafe_load[width=4](q_off_lo + 0) if q_lo_ok else SIMD[DT, 4](0.0)).join(q_ptr.unsafe_load[width=4](q_off_hi + 0) if q_hi_ok else SIMD[DT, 4](0.0))
+                q1 = (q_ptr.unsafe_load[width=4](q_off_lo + 16) if q_lo_ok else SIMD[DT, 4](0.0)).join(q_ptr.unsafe_load[width=4](q_off_hi + 16) if q_hi_ok else SIMD[DT, 4](0.0))
+                q2 = (q_ptr.unsafe_load[width=4](q_off_lo + 32) if q_lo_ok else SIMD[DT, 4](0.0)).join(q_ptr.unsafe_load[width=4](q_off_hi + 32) if q_hi_ok else SIMD[DT, 4](0.0))
+                q3 = (q_ptr.unsafe_load[width=4](q_off_lo + 48) if q_lo_ok else SIMD[DT, 4](0.0)).join(q_ptr.unsafe_load[width=4](q_off_hi + 48) if q_hi_ok else SIMD[DT, 4](0.0))
+                comptime if D == 128:
+                    q4 = (q_ptr.unsafe_load[width=4](q_off_lo + 64) if q_lo_ok else SIMD[DT, 4](0.0)).join(q_ptr.unsafe_load[width=4](q_off_hi + 64) if q_hi_ok else SIMD[DT, 4](0.0))
+                    q5 = (q_ptr.unsafe_load[width=4](q_off_lo + 80) if q_lo_ok else SIMD[DT, 4](0.0)).join(q_ptr.unsafe_load[width=4](q_off_hi + 80) if q_hi_ok else SIMD[DT, 4](0.0))
+                    q6 = (q_ptr.unsafe_load[width=4](q_off_lo + 96) if q_lo_ok else SIMD[DT, 4](0.0)).join(q_ptr.unsafe_load[width=4](q_off_hi + 96) if q_hi_ok else SIMD[DT, 4](0.0))
+                    q7 = (q_ptr.unsafe_load[width=4](q_off_lo + 112) if q_lo_ok else SIMD[DT, 4](0.0)).join(q_ptr.unsafe_load[width=4](q_off_hi + 112) if q_hi_ok else SIMD[DT, 4](0.0))
+
+            var o0 = SIMD[DType.float32, 8](0.0)
+            var o1 = SIMD[DType.float32, 8](0.0)
+            var o2 = SIMD[DType.float32, 8](0.0)
+            var o3 = SIMD[DType.float32, 8](0.0)
+            var o4 = SIMD[DType.float32, 8](0.0)
+            var o5 = SIMD[DType.float32, 8](0.0)
+            var o6 = SIMD[DType.float32, 8](0.0)
+            var o7 = SIMD[DType.float32, 8](0.0)
+            var m_lo = NEG_INF
+            var m_hi = NEG_INF
+            var l_lo = Float32(0.0)
+            var l_hi = Float32(0.0)
+
+            var k_blk = 0
+            while k_blk < k_unmasked:
+                var kg_off = kv_base + (k_blk + lr) * kv_row_stride + lcol
+                comptime for ci in range(V_PER_T):
+                    smem.unsafe_store[width=V_W](sm_w_k + ci * V_W, k_ptr.unsafe_load[width=V_W](kg_off + ci * V_W))
+                comptime for ci in range(V_PER_T):
+                    smem.unsafe_store[width=V_W](sm_w_v + ci * V_W, v_ptr.unsafe_load[width=V_W](kg_off + ci * V_W))
+                barrier()
+
+                var s0 = SIMD[DType.float32, 8](0.0)
+                _mma_apple_transposable(s0, q0, smem.unsafe_load[width=4](sr0 + 0).join(smem.unsafe_load[width=4](sr1 + 0)), s0, False, True)
+                _mma_apple_transposable(s0, q1, smem.unsafe_load[width=4](sr0 + 16).join(smem.unsafe_load[width=4](sr1 + 16)), s0, False, True)
+                _mma_apple_transposable(s0, q2, smem.unsafe_load[width=4](sr0 + 32).join(smem.unsafe_load[width=4](sr1 + 32)), s0, False, True)
+                _mma_apple_transposable(s0, q3, smem.unsafe_load[width=4](sr0 + 48).join(smem.unsafe_load[width=4](sr1 + 48)), s0, False, True)
+                comptime if D == 128:
+                    _mma_apple_transposable(s0, q4, smem.unsafe_load[width=4](sr0 + 64).join(smem.unsafe_load[width=4](sr1 + 64)), s0, False, True)
+                    _mma_apple_transposable(s0, q5, smem.unsafe_load[width=4](sr0 + 80).join(smem.unsafe_load[width=4](sr1 + 80)), s0, False, True)
+                    _mma_apple_transposable(s0, q6, smem.unsafe_load[width=4](sr0 + 96).join(smem.unsafe_load[width=4](sr1 + 96)), s0, False, True)
+                    _mma_apple_transposable(s0, q7, smem.unsafe_load[width=4](sr0 + 112).join(smem.unsafe_load[width=4](sr1 + 112)), s0, False, True)
+
+                s0 = s0 * scale_log2e
+                var bmax_lo = _dfm_m5_fa_row_max4(s0.slice[4, offset=0]().reduce_max())
+                var bmax_hi = _dfm_m5_fa_row_max4(s0.slice[4, offset=4]().reduce_max())
+                var m_new_lo = max(m_lo, bmax_lo)
+                var m_new_hi = max(m_hi, bmax_hi)
+                var alpha_lo = exp2(m_lo - m_new_lo) if m_new_lo > NEG_INF else Float32(0.0)
+                var alpha_hi = exp2(m_hi - m_new_hi) if m_new_hi > NEG_INF else Float32(0.0)
+                var alpha_v = SIMD[DType.float32, 4](alpha_lo).join(SIMD[DType.float32, 4](alpha_hi))
+                o0 = o0 * alpha_v
+                o1 = o1 * alpha_v
+                o2 = o2 * alpha_v
+                o3 = o3 * alpha_v
+                comptime if D == 128:
+                    o4 = o4 * alpha_v
+                    o5 = o5 * alpha_v
+                    o6 = o6 * alpha_v
+                    o7 = o7 * alpha_v
+                var ml_v = SIMD[DType.float32, 4](m_new_lo).join(SIMD[DType.float32, 4](m_new_hi))
+                var p0_f = exp2(s0 - ml_v)
+                l_lo = l_lo * alpha_lo + _dfm_m5_fa_row_sum4(p0_f.slice[4, offset=0]().reduce_add())
+                l_hi = l_hi * alpha_hi + _dfm_m5_fa_row_sum4(p0_f.slice[4, offset=4]().reduce_add())
+                m_lo = m_new_lo
+                m_hi = m_new_hi
+                var p0 = p0_f.cast[DT]()
+
+                _mma_apple_transposable(o0, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 0).join(smem.unsafe_load[width=4](V_OFF + sr1 + 0)), o0, False, False)
+                _mma_apple_transposable(o1, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 16).join(smem.unsafe_load[width=4](V_OFF + sr1 + 16)), o1, False, False)
+                _mma_apple_transposable(o2, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 32).join(smem.unsafe_load[width=4](V_OFF + sr1 + 32)), o2, False, False)
+                _mma_apple_transposable(o3, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 48).join(smem.unsafe_load[width=4](V_OFF + sr1 + 48)), o3, False, False)
+                comptime if D == 128:
+                    _mma_apple_transposable(o4, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 64).join(smem.unsafe_load[width=4](V_OFF + sr1 + 64)), o4, False, False)
+                    _mma_apple_transposable(o5, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 80).join(smem.unsafe_load[width=4](V_OFF + sr1 + 80)), o5, False, False)
+                    _mma_apple_transposable(o6, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 96).join(smem.unsafe_load[width=4](V_OFF + sr1 + 96)), o6, False, False)
+                    _mma_apple_transposable(o7, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 112).join(smem.unsafe_load[width=4](V_OFF + sr1 + 112)), o7, False, False)
+                barrier()
+                k_blk += BN
+
+            while k_blk < k_limit:
+                var kg = k_blk + lr
+                var kg_off = kv_base + kg * kv_row_stride + lcol
+                if kg < skv_i:
+                    comptime for ci in range(V_PER_T):
+                        smem.unsafe_store[width=V_W](sm_w_k + ci * V_W, k_ptr.unsafe_load[width=V_W](kg_off + ci * V_W))
+                    comptime for ci in range(V_PER_T):
+                        smem.unsafe_store[width=V_W](sm_w_v + ci * V_W, v_ptr.unsafe_load[width=V_W](kg_off + ci * V_W))
+                else:
+                    comptime for ci in range(V_PER_T):
+                        smem.unsafe_store[width=V_W](sm_w_k + ci * V_W, SIMD[DT, V_W](0.0))
+                    comptime for ci in range(V_PER_T):
+                        smem.unsafe_store[width=V_W](sm_w_v + ci * V_W, SIMD[DT, V_W](0.0))
+                barrier()
+
+                var s0 = SIMD[DType.float32, 8](0.0)
+                _mma_apple_transposable(s0, q0, smem.unsafe_load[width=4](sr0 + 0).join(smem.unsafe_load[width=4](sr1 + 0)), s0, False, True)
+                _mma_apple_transposable(s0, q1, smem.unsafe_load[width=4](sr0 + 16).join(smem.unsafe_load[width=4](sr1 + 16)), s0, False, True)
+                _mma_apple_transposable(s0, q2, smem.unsafe_load[width=4](sr0 + 32).join(smem.unsafe_load[width=4](sr1 + 32)), s0, False, True)
+                _mma_apple_transposable(s0, q3, smem.unsafe_load[width=4](sr0 + 48).join(smem.unsafe_load[width=4](sr1 + 48)), s0, False, True)
+                comptime if D == 128:
+                    _mma_apple_transposable(s0, q4, smem.unsafe_load[width=4](sr0 + 64).join(smem.unsafe_load[width=4](sr1 + 64)), s0, False, True)
+                    _mma_apple_transposable(s0, q5, smem.unsafe_load[width=4](sr0 + 80).join(smem.unsafe_load[width=4](sr1 + 80)), s0, False, True)
+                    _mma_apple_transposable(s0, q6, smem.unsafe_load[width=4](sr0 + 96).join(smem.unsafe_load[width=4](sr1 + 96)), s0, False, True)
+                    _mma_apple_transposable(s0, q7, smem.unsafe_load[width=4](sr0 + 112).join(smem.unsafe_load[width=4](sr1 + 112)), s0, False, True)
+
+                s0 = s0 * scale_log2e
+                var kv = SIMD[DType.int32, 4](Int32(k_blk + cb), Int32(k_blk + cb + 1), Int32(k_blk + cb + 2), Int32(k_blk + cb + 3))
+                s0 = kv.le(lim_lo).select(s0.slice[4, offset=0](), nv).join(kv.le(lim_hi).select(s0.slice[4, offset=4](), nv))
+
+                var bmax_lo = _dfm_m5_fa_row_max4(s0.slice[4, offset=0]().reduce_max())
+                var bmax_hi = _dfm_m5_fa_row_max4(s0.slice[4, offset=4]().reduce_max())
+                var m_new_lo = max(m_lo, bmax_lo)
+                var m_new_hi = max(m_hi, bmax_hi)
+                var alpha_lo = exp2(m_lo - m_new_lo) if m_new_lo > NEG_INF else Float32(0.0)
+                var alpha_hi = exp2(m_hi - m_new_hi) if m_new_hi > NEG_INF else Float32(0.0)
+                var alpha_v = SIMD[DType.float32, 4](alpha_lo).join(SIMD[DType.float32, 4](alpha_hi))
+                o0 = o0 * alpha_v
+                o1 = o1 * alpha_v
+                o2 = o2 * alpha_v
+                o3 = o3 * alpha_v
+                comptime if D == 128:
+                    o4 = o4 * alpha_v
+                    o5 = o5 * alpha_v
+                    o6 = o6 * alpha_v
+                    o7 = o7 * alpha_v
+                var p_lo = exp2(s0.slice[4, offset=0]() - m_new_lo) if m_new_lo > NEG_INF else SIMD[DType.float32, 4](0.0)
+                var p_hi = exp2(s0.slice[4, offset=4]() - m_new_hi) if m_new_hi > NEG_INF else SIMD[DType.float32, 4](0.0)
+                l_lo = l_lo * alpha_lo + _dfm_m5_fa_row_sum4(p_lo.reduce_add())
+                l_hi = l_hi * alpha_hi + _dfm_m5_fa_row_sum4(p_hi.reduce_add())
+                m_lo = m_new_lo
+                m_hi = m_new_hi
+                var p0 = p_lo.join(p_hi).cast[DT]()
+
+                _mma_apple_transposable(o0, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 0).join(smem.unsafe_load[width=4](V_OFF + sr1 + 0)), o0, False, False)
+                _mma_apple_transposable(o1, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 16).join(smem.unsafe_load[width=4](V_OFF + sr1 + 16)), o1, False, False)
+                _mma_apple_transposable(o2, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 32).join(smem.unsafe_load[width=4](V_OFF + sr1 + 32)), o2, False, False)
+                _mma_apple_transposable(o3, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 48).join(smem.unsafe_load[width=4](V_OFF + sr1 + 48)), o3, False, False)
+                comptime if D == 128:
+                    _mma_apple_transposable(o4, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 64).join(smem.unsafe_load[width=4](V_OFF + sr1 + 64)), o4, False, False)
+                    _mma_apple_transposable(o5, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 80).join(smem.unsafe_load[width=4](V_OFF + sr1 + 80)), o5, False, False)
+                    _mma_apple_transposable(o6, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 96).join(smem.unsafe_load[width=4](V_OFF + sr1 + 96)), o6, False, False)
+                    _mma_apple_transposable(o7, p0, smem.unsafe_load[width=4](V_OFF + sr0 + 112).join(smem.unsafe_load[width=4](V_OFF + sr1 + 112)), o7, False, False)
+                barrier()
+                k_blk += BN
+
+            var inv_lo = Float32(1.0) / l_lo if l_lo > Float32(0.0) else Float32(0.0)
+            var inv_hi = Float32(1.0) / l_hi if l_hi > Float32(0.0) else Float32(0.0)
+            var inv_v = SIMD[DType.float32, 4](inv_lo).join(SIMD[DType.float32, 4](inv_hi))
+            if q_lo_ok:
+                o_ptr.unsafe_store[width=4](q_off_lo + 0, (o0 * inv_v).cast[DT]().slice[4, offset=0]())
+                o_ptr.unsafe_store[width=4](q_off_lo + 16, (o1 * inv_v).cast[DT]().slice[4, offset=0]())
+                o_ptr.unsafe_store[width=4](q_off_lo + 32, (o2 * inv_v).cast[DT]().slice[4, offset=0]())
+                o_ptr.unsafe_store[width=4](q_off_lo + 48, (o3 * inv_v).cast[DT]().slice[4, offset=0]())
+                comptime if D == 128:
+                    o_ptr.unsafe_store[width=4](q_off_lo + 64, (o4 * inv_v).cast[DT]().slice[4, offset=0]())
+                    o_ptr.unsafe_store[width=4](q_off_lo + 80, (o5 * inv_v).cast[DT]().slice[4, offset=0]())
+                    o_ptr.unsafe_store[width=4](q_off_lo + 96, (o6 * inv_v).cast[DT]().slice[4, offset=0]())
+                    o_ptr.unsafe_store[width=4](q_off_lo + 112, (o7 * inv_v).cast[DT]().slice[4, offset=0]())
+            if q_hi_ok:
+                o_ptr.unsafe_store[width=4](q_off_hi + 0, (o0 * inv_v).cast[DT]().slice[4, offset=4]())
+                o_ptr.unsafe_store[width=4](q_off_hi + 16, (o1 * inv_v).cast[DT]().slice[4, offset=4]())
+                o_ptr.unsafe_store[width=4](q_off_hi + 32, (o2 * inv_v).cast[DT]().slice[4, offset=4]())
+                o_ptr.unsafe_store[width=4](q_off_hi + 48, (o3 * inv_v).cast[DT]().slice[4, offset=4]())
+                comptime if D == 128:
+                    o_ptr.unsafe_store[width=4](q_off_hi + 64, (o4 * inv_v).cast[DT]().slice[4, offset=4]())
+                    o_ptr.unsafe_store[width=4](q_off_hi + 80, (o5 * inv_v).cast[DT]().slice[4, offset=4]())
+                    o_ptr.unsafe_store[width=4](q_off_hi + 96, (o6 * inv_v).cast[DT]().slice[4, offset=4]())
+                    o_ptr.unsafe_store[width=4](q_off_hi + 112, (o7 * inv_v).cast[DT]().slice[4, offset=4]())
+
+            bh_g += bh_g_stride
+    """
+    |> String.trim_trailing()
   end
 
   defp flash_decode_single_split?(st) do

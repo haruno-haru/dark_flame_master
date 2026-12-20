@@ -1924,17 +1924,31 @@ defmodule DarkFlameMaster.Codegen.Ops do
     dim = Enum.at(dims, ax)
     stride = Enum.at(strides, ax)
 
-    shifted =
-      if SymDim.static_eq?(stride, 1) do
-        idx_var
-      else
-        "(#{idx_var} // #{SymDim.to_mojo_int(stride)})"
-      end
-
-    if ax == 0 do
-      shifted
+    if SymDim.static_eq?(dim, 1) do
+      "0"
     else
-      "(#{shifted} % #{SymDim.to_mojo_int(dim)})"
+      shifted =
+        cond do
+          SymDim.static_eq?(stride, 1) ->
+            idx_var
+
+          SymDim.static_int?(stride) and stride > 0 and Bitwise.band(stride, stride - 1) == 0 ->
+            sh = trunc(:math.log2(stride))
+            "(#{idx_var} >> #{sh})"
+
+          true ->
+            "(#{idx_var} // #{SymDim.to_mojo_int(stride)})"
+        end
+
+      if ax == 0 or Enum.all?(Enum.take(dims, ax), &SymDim.static_eq?(&1, 1)) do
+        shifted
+      else
+        if SymDim.static_int?(dim) and dim > 0 and Bitwise.band(dim, dim - 1) == 0 do
+          "(#{shifted} & #{dim - 1})"
+        else
+          "(#{shifted} % #{SymDim.to_mojo_int(dim)})"
+        end
+      end
     end
   end
 

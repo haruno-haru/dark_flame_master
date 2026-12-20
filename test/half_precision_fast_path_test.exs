@@ -191,15 +191,25 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
           assert cpu_mm_src =~ "_dfm_cpu_bf16_mmla_matmul["
         end
 
-        # Verify GPU codegen emits arch-guarded flash_attention on non-fallback targets
+        # Verify GPU codegen emits native flash attention on non-fallback targets
         gpu_fa_src = Codegen.GPU.generate(g_fa_shd)
 
-        if DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
-          assert gpu_fa_src =~ "enqueue_apple_matmul_8x8["
-          refute gpu_fa_src =~ "mha_gpu_naive("
-        else
-          assert gpu_fa_src =~ "flash_attention("
-          assert gpu_fa_src =~ "_accelerator_arch()"
+        cond do
+          DarkFlameMaster.Toolchain.apple_fallback_gpu?() ->
+            assert gpu_fa_src =~ "enqueue_apple_matmul_8x8["
+            refute gpu_fa_src =~ "mha_gpu_naive("
+
+          DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?() ->
+            assert gpu_fa_src =~ "_dfm_gpu_flash_prefill_apple_m5["
+            refute gpu_fa_src =~ "mha_gpu_naive("
+
+            gpu_fa_portable = Codegen.GPU.generate(g_fa_shd, apple_metal4_mma: false)
+            assert gpu_fa_portable =~ "flash_attention("
+            assert gpu_fa_portable =~ "_accelerator_arch()"
+
+          true ->
+            assert gpu_fa_src =~ "flash_attention("
+            assert gpu_fa_src =~ "_accelerator_arch()"
         end
       end
     end
