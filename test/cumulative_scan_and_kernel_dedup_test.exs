@@ -462,28 +462,58 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       sq_src = DarkFlameMaster.to_mojo(custom_sq, [Nx.template({4}, :f32)], device: :gpu)
       assert sq_src =~ "'# keep unsafe_offset= intact'"
 
-      # Apostrophes inside Mojo # comments in custom gpu_launch must not break strip_unsafe_ptr
+      # Apostrophes inside Mojo # comments and triple-quoted strings in custom gpu_launch
+      # must not break strip_unsafe_ptr for subsequent d_<id>.unsafe_ptr() rewrites
       custom_comment = fn x ->
-        DarkFlameMaster.mojo_kernel([x],
-          name: "launch_comment_quote",
-          output: Nx.template({4}, :f32),
-          gpu: """
-          def comment_quote_k(x: Pointer[Float32, MutAnyOrigin], out: Pointer[Float32, MutAnyOrigin]):
-              var tid = Int(thread_idx.x)
-              if tid < 4:
-                  out[unsafe_offset=tid] = x[unsafe_offset=tid] + 2.0
-          """,
-          gpu_launch: """
-                  # don't treat this apostrophe as a string quote around {in0}.unsafe_ptr()
-                  ctx[].enqueue_function[comment_quote_k]({in0}, {out0}, grid_dim=1, block_dim=4)
-          """,
-          fallback: fn t -> Nx.add(t, 2.0) end
-        )
+        y =
+          DarkFlameMaster.mojo_kernel([x],
+            name: "launch_comment_quote",
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def comment_quote_k(x: Pointer[Float32, MutAnyOrigin], out: Pointer[Float32, MutAnyOrigin]):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    out[unsafe_offset=tid] = x[unsafe_offset=tid] + 2.0
+            """,
+            gpu_launch: """
+                    # don't treat this apostrophe as a string quote around d_1.unsafe_ptr()
+                    var _doc1 = \"\"\"line1
+                    keep d_1.unsafe_ptr() inside triple quotes\"\"\"
+                    var _doc2 = '''line1
+                    keep d_1.unsafe_ptr() inside single triple quotes'''
+                    _ = _doc1
+                    _ = _doc2
+                    ctx[].enqueue_function[comment_quote_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)
+            """,
+            fallback: fn t -> Nx.add(t, 2.0) end
+          )
+
+        Nx.add(y, 1.0)
       end
 
       cq_src = DarkFlameMaster.to_mojo(custom_comment, [Nx.template({4}, :f32)], device: :gpu)
-      assert cq_src =~ "# don't treat this apostrophe"
-      refute cq_src =~ ~r/enqueue_function\[comment_quote_k\]\([^\n]*\.unsafe_ptr\(\)/
+      assert cq_src =~ "# don't treat this apostrophe as a string quote around d_1.unsafe_ptr()"
+      assert cq_src =~ "keep d_1.unsafe_ptr() inside triple quotes\"\"\""
+      assert cq_src =~ "keep d_1.unsafe_ptr() inside single triple quotes'''"
+
+      assert cq_src =~
+               ~r/var in_0 = DeviceBuffer\[DType\.float32\]\(ctx\[\], d_\d+, 4, owning=False\)/
+
+      assert cq_src =~
+               ~r/var out_0 = DeviceBuffer\[DType\.float32\]\(ctx\[\], d_\d+, 4, owning=False\)/
+
+      assert cq_src =~ ~r/enqueue_function\[_dfm_custom_gpu_\d+_comment_quote_k\]/
+
+      assert cq_src =~
+               ~r/enqueue_function\(_fp_\d+\[\],\s*d_\d+\.unsafe_origin_cast\[MutUntrackedOrigin\]\(\),\s*d_\d+\.unsafe_origin_cast\[MutUntrackedOrigin\]\(\),/
+
+      cq_code_only =
+        cq_src
+        |> String.split("\n")
+        |> Enum.reject(&(String.contains?(&1, "# don't") or String.contains?(&1, "inside ")))
+        |> Enum.join("\n")
+
+      refute cq_code_only =~ ~r/\bd_\d+\.unsafe_ptr\(\)/
     end
   end
 
@@ -519,13 +549,39 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert Nx.to_flat_list(Nx.is_infinity(got_sum)) == Nx.to_flat_list(Nx.is_infinity(ref_sum))
       assert Nx.to_flat_list(Nx.is_infinity(got_sum)) == [0, 1, 1]
 
-      # Serial GPU f16 step rounding: [65504, 8, 8] stays finite 65504 matching Nx
+      # Serial GPU f16 step rounding: [65504, 8, 8] stays finite 65504 matching Nx on both len 3 and len 256
       x_round = Nx.tensor([65_504.0, 8.0, 8.0], type: :f16)
       got_round = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :gpu).(x_round)
       ref_round = ref_eval(&ScanOps.cumsum_last/1, [x_round])
 
       assert Nx.to_flat_list(Nx.as_type(got_round, :f32)) ==
                Nx.to_flat_list(Nx.as_type(ref_round, :f32))
+
+      x_round_256 = Nx.tensor([65_504.0, 8.0, 8.0] ++ List.duplicate(0.0, 253), type: :f16)
+      got_round_256 = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :gpu).(x_round_256)
+      cpu_round_256 = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :cpu).(x_round_256)
+      ref_round_256 = ref_eval(&ScanOps.cumsum_last/1, [x_round_256])
+
+      assert Nx.to_flat_list(Nx.as_type(got_round_256, :f32)) ==
+               Nx.to_flat_list(Nx.as_type(cpu_round_256, :f32))
+
+      assert Nx.to_flat_list(Nx.as_type(got_round_256, :f32)) ==
+               Nx.to_flat_list(Nx.as_type(ref_round_256, :f32))
+
+      # Block-scan width-256 GPU f32 overflow stickiness (must not recover back to finite 2^127 at index 8+)
+      pow2_127 = :math.pow(2.0, 127)
+      f32_ovf_vals = [pow2_127, 0.0, 0.0, 0.0, pow2_127, -pow2_127] ++ List.duplicate(0.0, 250)
+      x_f32_ovf = Nx.tensor(f32_ovf_vals, type: :f32)
+      got_f32_ovf = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :gpu).(x_f32_ovf)
+      cpu_f32_ovf = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :cpu).(x_f32_ovf)
+
+      assert Nx.to_flat_list(Nx.is_infinity(got_f32_ovf)) ==
+               Nx.to_flat_list(Nx.is_infinity(cpu_f32_ovf))
+
+      assert Enum.take(Nx.to_flat_list(Nx.is_infinity(got_f32_ovf)), 12) ==
+               [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]
+
+      assert Nx.to_number(Nx.is_infinity(got_f32_ovf[255])) == 1
 
       # Block-scan width-256 GPU f16 non-associativity: overflow at lane 4 stays +Inf across block,
       # matching sequential CPU IEEE-754 f16 prefix sum, and pre-write serial replay has zero WAW race
@@ -572,6 +628,55 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert Enum.at(prod_256_list, 4) == 0.0
       assert Enum.at(prod_256_list, 5) == 0.0
       assert Enum.at(prod_256_list, 255) == 0.0
+
+      # 1-tile f16 cumprod (sl = 256): Hillis-Steele tree underflow between non-adjacent groups must
+      # trigger serial replay rather than zeroing indices 12..255 (true running product stays finite)
+      prod_tree_vals =
+        [
+          1.0e4,
+          1.0,
+          1.0,
+          1.0,
+          1.0e-4,
+          1.0,
+          1.0,
+          1.0,
+          1.0e-4,
+          1.0,
+          1.0,
+          1.0,
+          1.0e4,
+          1.0,
+          1.0,
+          1.0
+        ] ++ List.duplicate(1.0, 240)
+
+      x_prod_tree = Nx.tensor(prod_tree_vals, type: :f16)
+      got_prod_tree = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :gpu).(x_prod_tree)
+      cpu_prod_tree = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :cpu).(x_prod_tree)
+      got_tree_list = Nx.to_flat_list(Nx.as_type(got_prod_tree, :f32))
+      cpu_tree_list = Nx.to_flat_list(Nx.as_type(cpu_prod_tree, :f32))
+      assert got_tree_list == cpu_tree_list
+      assert abs(Enum.at(got_tree_list, 12) - 1.0) < 0.02
+      assert abs(Enum.at(got_tree_list, 255) - 1.0) < 0.02
+
+      # Multi-tile f16 cumprod (sl = 1033): tile 1 tree underflow must trigger serial replay with tile 0 carry
+      pow2_14 = :math.pow(2.0, 14)
+      pow2_m13 = :math.pow(2.0, -13)
+      pow2_m12 = :math.pow(2.0, -12)
+
+      prod_1033_vals =
+        [pow2_14] ++
+          List.duplicate(1.0, 1023) ++
+          [pow2_m13, 1.0, 1.0, 1.0, pow2_m13, 1.0, 1.0, 1.0, 1.0]
+
+      x_prod_1033 = Nx.tensor(prod_1033_vals, type: :f16)
+      got_prod_1033 = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :gpu).(x_prod_1033)
+      cpu_prod_1033 = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :cpu).(x_prod_1033)
+      assert Nx.to_number(Nx.as_type(got_prod_1033[1032], :f32)) == pow2_m12
+
+      assert Nx.to_flat_list(Nx.as_type(got_prod_1033, :f32)) ==
+               Nx.to_flat_list(Nx.as_type(cpu_prod_1033, :f32))
 
       x_prod = Nx.tensor([1.0e-4, 1.0e-4, 1.0e4], type: :f16)
       got_prod = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :gpu).(x_prod)

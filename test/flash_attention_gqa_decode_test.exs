@@ -1261,9 +1261,17 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
       assert m5_src =~ "Float32(-1.0) / Float32(0.0)"
       refute m5_src =~ "-3.4028234e38"
-      # Both unmasked full-tile loop and masked loop must guard m_new != neg_inf
-      assert length(Regex.scan(~r/if m_new_lo != neg_inf else/, m5_src)) == 2
-      assert length(Regex.scan(~r/if m_new_hi != neg_inf else/, m5_src)) == 2
+
+      # Both unmasked full-tile loop and masked loop must guard m_new != neg_inf while preserving NaN lanes
+      assert length(
+               Regex.scan(~r/if m_new_lo != neg_inf else s0_lo\.eq\(s0_lo\)\.select/, m5_src)
+             ) ==
+               2
+
+      assert length(
+               Regex.scan(~r/if m_new_hi != neg_inf else s0_hi\.eq\(s0_hi\)\.select/, m5_src)
+             ) ==
+               2
 
       # 6. Live GPU unmasked FlashPrefill with all-(-Inf) first KV tile followed by finite KV tile
       unmasked_prefill_bhsd = fn q, k, v ->
@@ -1306,6 +1314,31 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         DarkFlameMaster.jit(unmasked_prefill_bhsd, device: :gpu).(q_pf, k_pf_all_ninf, v_pf)
 
       assert Nx.to_number(Nx.all(Nx.is_nan(got_pf_ninf))) == 1
+
+      # 7. Live GPU unmasked FlashPrefill with 1 NaN + 15 -Inf scores in tile 0 followed by 16 finite keys (V=4.5)
+      # Metal fmaxnm(NaN, -Inf) = -Inf must NOT erase the NaN lane
+      nan_f32 = Nx.Constants.nan(:f32)
+
+      k_pf_mixed_nan =
+        Nx.concatenate(
+          [
+            Nx.broadcast(nan_f32, {1, 4, 1, 64}),
+            Nx.broadcast(Nx.tensor(-1.0e20, type: :f32), {1, 4, 15, 64}),
+            Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 4, 16, 64})
+          ],
+          axis: 2
+        )
+
+      got_pf_mixed_nan =
+        DarkFlameMaster.jit(unmasked_prefill_bhsd, device: :gpu).(q_pf, k_pf_mixed_nan, v_pf)
+
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_pf_mixed_nan))) == 1
+
+      # Causal (masked-loop) FlashPrefill with key 0 = NaN and keys 1..15 = -Inf must also return NaN
+      got_pf_causal_nan =
+        DarkFlameMaster.jit(&mha_4d_bhsd_causal/3, device: :gpu).(q_pf, k_pf_mixed_nan, v_pf)
+
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_pf_causal_nan))) == 1
     end
   end
 end

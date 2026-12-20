@@ -493,7 +493,9 @@ defmodule DarkFlameMaster.Toolchain do
 
     try do
       case :erlang.binary_to_term(bin, [:safe]) do
-        %{version: v, entries: entries} = manifest when is_integer(v) and is_map(entries) ->
+        %{version: v, entries: entries} = manifest
+        when is_integer(v) and not is_struct(manifest) and is_map(entries) and
+               not is_struct(entries) ->
           manifest
 
         _ ->
@@ -707,7 +709,8 @@ defmodule DarkFlameMaster.Toolchain do
 
                     entry_standalone? =
                       device == :cpu and
-                        get_in(manifest, [:target_meta, key, :standalone]) == true
+                        entry_meta_field(Map.get(manifest, :target_meta), key, :standalone) ==
+                          true
 
                     cond do
                       runtime_required? == false and not entry_standalone? ->
@@ -792,6 +795,10 @@ defmodule DarkFlameMaster.Toolchain do
     manifest_rt_sha256 = Map.get(manifest, :runtime_sha256)
 
     cond do
+      not plain_map?(manifest) ->
+        {:error,
+         "precompiled manifest in #{dir} is malformed; rebuild with `mix dfm.compile --clean`"}
+
       version != 2 ->
         {:error,
          "precompiled manifest in #{dir} uses unsupported version v#{inspect(version)} (expected v2); rebuild with `mix dfm.compile --clean`"}
@@ -857,10 +864,12 @@ defmodule DarkFlameMaster.Toolchain do
     target_meta = Map.get(manifest, :target_meta, %{})
 
     all_entries_standalone? =
-      is_map(entries) and map_size(entries) > 0 and is_map(target_meta) and
+      plain_map?(entries) and map_size(entries) > 0 and plain_map?(target_meta) and
         Enum.all?(Map.keys(entries), fn key ->
-          get_in(target_meta, [key, :device]) == :cpu and
-            get_in(target_meta, [key, :standalone]) == true
+          meta = Map.get(target_meta, key)
+
+          plain_map?(meta) and Map.get(meta, :device) == :cpu and
+            Map.get(meta, :standalone) == true
         end)
 
     cond do
@@ -890,10 +899,13 @@ defmodule DarkFlameMaster.Toolchain do
     check_standalone? = Keyword.get(opts, :check_standalone?, true)
 
     cond do
-      not is_map(entries) ->
+      not plain_map?(manifest) ->
+        {:error, "invalid manifest metadata"}
+
+      not plain_map?(entries) ->
         {:error, "invalid entries metadata"}
 
-      not is_map(target_meta) ->
+      not plain_map?(target_meta) ->
         {:error, "invalid target_meta metadata"}
 
       not is_boolean(runtime_required?) ->
@@ -908,13 +920,22 @@ defmodule DarkFlameMaster.Toolchain do
         |> Enum.reduce_while(:ok, fn {key, filename}, :ok ->
           meta = Map.get(target_meta, key)
 
+          standalone_opt =
+            if plain_map?(meta), do: Map.fetch(meta, :standalone), else: :error
+
+          invalid_standalone? =
+            match?({:ok, val} when not is_boolean(val), standalone_opt)
+
           entry_standalone? =
-            is_map(meta) and Map.get(meta, :device) == :cpu and
-              Map.get(meta, :standalone) == true
+            plain_map?(meta) and Map.get(meta, :device) == :cpu and
+              standalone_opt == {:ok, true}
 
           cond do
             not is_binary(filename) or filename == "" or Path.basename(filename) != filename ->
               {:halt, {:error, "invalid entry filename #{inspect(filename)} for #{inspect(key)}"}}
+
+            invalid_standalone? ->
+              {:halt, {:error, "invalid standalone metadata for #{inspect(key)}"}}
 
             not runtime_required? and not entry_standalone? ->
               {:halt,
@@ -983,6 +1004,9 @@ defmodule DarkFlameMaster.Toolchain do
     manifest_rt_sha256 = Map.get(manifest, :runtime_sha256)
 
     cond do
+      not plain_map?(manifest) ->
+        {:error, "invalid manifest metadata"}
+
       not is_boolean(runtime_required?) ->
         {:error, "invalid runtime_required metadata"}
 
@@ -1032,10 +1056,13 @@ defmodule DarkFlameMaster.Toolchain do
     target_meta = Map.get(manifest, :target_meta)
 
     cond do
-      not is_map(entries) ->
+      not plain_map?(manifest) ->
+        {:error, "invalid manifest metadata"}
+
+      not plain_map?(entries) ->
         {:error, "invalid entries metadata"}
 
-      not is_map(target_meta) ->
+      not plain_map?(target_meta) ->
         {:error, "invalid target_meta metadata"}
 
       true ->
@@ -1044,7 +1071,7 @@ defmodule DarkFlameMaster.Toolchain do
         |> Enum.sort()
         |> Enum.reduce_while(:ok, fn key, :ok ->
           case Map.get(target_meta, key) do
-            %{device: device} when device in [:cpu, :gpu] ->
+            %{device: device} = meta when not is_struct(meta) and device in [:cpu, :gpu] ->
               case validate_precompiled_entry_target(manifest, key, device, opts, dir) do
                 :ok -> {:cont, :ok}
                 {:error, _} = err -> {:halt, err}
@@ -1062,7 +1089,7 @@ defmodule DarkFlameMaster.Toolchain do
   defp validate_precompiled_entry_target(manifest, key, device, opts, dir) do
     entry_meta =
       case Map.get(manifest, :target_meta) do
-        %{} = meta_map -> Map.get(meta_map, key)
+        meta_map when is_map(meta_map) and not is_struct(meta_map) -> Map.get(meta_map, key)
         _ -> nil
       end
 
@@ -1076,13 +1103,15 @@ defmodule DarkFlameMaster.Toolchain do
         target_flags: flags,
         native_host_cpu: native_cpu?
       }
-      when is_binary(eff) and eff != "" and is_list(flags) and is_boolean(native_cpu?) ->
+      when not is_struct(entry_meta) and is_binary(eff) and eff != "" and is_list(flags) and
+             is_boolean(native_cpu?) ->
+        flags_valid? = proper_list?(flags) and Enum.all?(flags, &is_binary/1)
         derived_isa = Hardware.extract_required_cpu_features(eff)
 
         required_isa =
           case Map.fetch(entry_meta, :required_cpu_features) do
-            {:ok, feats} when is_list(feats) ->
-              if Enum.all?(feats, &Hardware.valid_feature_atom?/1) do
+            {:ok, feats} ->
+              if proper_list?(feats) and Enum.all?(feats, &Hardware.valid_feature_atom?/1) do
                 {:ok, Enum.uniq(feats ++ derived_isa)}
               else
                 :invalid
@@ -1090,9 +1119,6 @@ defmodule DarkFlameMaster.Toolchain do
 
             :error ->
               {:ok, derived_isa}
-
-            {:ok, _} ->
-              :invalid
           end
 
         isa_check =
@@ -1102,8 +1128,17 @@ defmodule DarkFlameMaster.Toolchain do
           end
 
         apple_m4_mma = Map.get(entry_meta, :apple_metal4_mma, false)
+        standalone_val = Map.get(entry_meta, :standalone, false)
 
         cond do
+          not flags_valid? ->
+            {:error,
+             "precompiled manifest in #{dir} has invalid target_flags metadata for #{inspect(key)}; rebuild with `mix dfm.compile --clean`"}
+
+          not is_boolean(standalone_val) ->
+            {:error,
+             "precompiled manifest in #{dir} has invalid standalone metadata for #{inspect(key)}; rebuild with `mix dfm.compile --clean`"}
+
           isa_check == :invalid ->
             {:error,
              "precompiled manifest in #{dir} has invalid required_cpu_features metadata for #{inspect(key)}; rebuild with `mix dfm.compile --clean`"}
@@ -1200,8 +1235,8 @@ defmodule DarkFlameMaster.Toolchain do
           _ ->
             candidates =
               [
-                default_user_cache_root(),
-                Path.join(System.tmp_dir!(), "dfm_cache_uid_#{current_uid()}")
+                default_user_cache_root([]),
+                Path.join(System.tmp_dir!(), "dfm_cache_uid_#{current_uid_tag([])}")
               ]
               |> Enum.uniq()
 
@@ -1257,11 +1292,11 @@ defmodule DarkFlameMaster.Toolchain do
   defp resolve_cache_root(opts) do
     case config_value(opts, :cache_dir, "DFM_CACHE_DIR") do
       val when is_binary(val) -> {Path.expand(val), :explicit}
-      _ -> {default_user_cache_root(), :default_private}
+      _ -> {default_user_cache_root(opts), :default_private}
     end
   end
 
-  defp default_user_cache_root do
+  defp default_user_cache_root(opts) do
     case :os.type() do
       {:unix, :darwin} ->
         case System.get_env("HOME") do
@@ -1269,7 +1304,7 @@ defmodule DarkFlameMaster.Toolchain do
             Path.join([home, "Library", "Caches", "dark_flame_master"])
 
           _ ->
-            Path.join(System.tmp_dir!(), "dfm_cache_uid_#{current_uid()}")
+            Path.join(System.tmp_dir!(), "dfm_cache_uid_#{current_uid_tag(opts)}")
         end
 
       _ ->
@@ -1284,12 +1319,52 @@ defmodule DarkFlameMaster.Toolchain do
             Path.join([home, ".cache", "dark_flame_master"])
 
           true ->
-            Path.join(System.tmp_dir!(), "dfm_cache_uid_#{current_uid()}")
+            Path.join(System.tmp_dir!(), "dfm_cache_uid_#{current_uid_tag(opts)}")
         end
     end
   end
 
   defp current_uid, do: NIF.geteuid()
+
+  defp current_uid_tag(opts) do
+    uid_fun = Keyword.get(opts, :geteuid, &NIF.geteuid/0)
+
+    case safe_current_uid_with(uid_fun) do
+      {:ok, uid} -> Integer.to_string(uid)
+      :error -> "unknown"
+    end
+  end
+
+  @doc false
+  def safe_current_uid_with(fun) when is_function(fun, 0) do
+    case fun.() do
+      uid when is_integer(uid) and uid >= 0 -> {:ok, uid}
+      _ -> :error
+    end
+  rescue
+    e ->
+      case e do
+        %UndefinedFunctionError{} -> :error
+        %ErlangError{original: :nif_not_loaded} -> :error
+        _ -> reraise e, __STACKTRACE__
+      end
+  end
+
+  defp plain_map?(x), do: is_map(x) and not is_struct(x)
+
+  defp proper_list?([]), do: true
+  defp proper_list?([_ | rest]), do: proper_list?(rest)
+  defp proper_list?(_), do: false
+
+  defp entry_meta_field(target_meta, key, field) do
+    with true <- plain_map?(target_meta),
+         meta when is_map(meta) <- Map.get(target_meta, key),
+         true <- plain_map?(meta) do
+      Map.get(meta, field)
+    else
+      _ -> nil
+    end
+  end
 
   @spec validate_private_dir!(String.t()) :: :ok
   def validate_private_dir!(dir) when is_binary(dir) do

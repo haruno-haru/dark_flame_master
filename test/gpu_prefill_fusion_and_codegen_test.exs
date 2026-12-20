@@ -747,10 +747,25 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
           mode: :affine
         )
 
+      qw_small_w8 =
+        DarkFlameMaster.Quantization.quantize(
+          Nx.broadcast(Nx.tensor(0.25, type: :f32), {8, 64}),
+          bits: 8,
+          group_size: 64,
+          mode: :affine
+        )
+
       qmm_gemv_src =
         DarkFlameMaster.to_mojo(
           qmm_fn,
           [Nx.template({262_141, 64}, :f16), qw_small],
+          device: :gpu
+        )
+
+      qmm_gemv_w8_src =
+        DarkFlameMaster.to_mojo(
+          qmm_fn,
+          [Nx.template({262_141, 64}, :f16), qw_small_w8],
           device: :gpu
         )
 
@@ -766,6 +781,7 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
       assert fb_2d_src =~ "var row_stride = Int(grid_dim.y * block_dim.y)"
       assert fb_batched_src =~ "var batch = Int(block_idx.z)"
       assert qmm_gemv_src =~ "_dfm_gpu_qmm_gemv_w4["
+      assert qmm_gemv_w8_src =~ "_dfm_gpu_qmm_gemv_w8["
       assert topk_src =~ "_dfm_gpu_topk_"
 
       # Balanced top-level comma splitter so nested min((...) + ..., 65535) expressions stay intact
@@ -800,7 +816,14 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
         end
       end
 
-      for src <- [batched_src, small_n_src, fb_2d_src, fb_batched_src, qmm_gemv_src] do
+      for src <- [
+            batched_src,
+            small_n_src,
+            fb_2d_src,
+            fb_batched_src,
+            qmm_gemv_src,
+            qmm_gemv_w8_src
+          ] do
         matches = Regex.scan(~r/grid_dim=\(([^\n]+)\),\s+block_dim=/, src)
         assert matches != [], "expected at least one multi-dim grid_dim=(...) launch"
 
@@ -815,10 +838,14 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
       assert topk_matches != []
       for [_, gx] <- topk_matches, do: assert_capped.(gx)
 
-      # W4/W8 GPU GEMV grid-stride loop must track m_base/m_stride in Int (Int64) to avoid Int32 wrap
-      assert qmm_gemv_src =~ "var m_base = Int(block_idx.y) * 4"
-      assert qmm_gemv_src =~ "var m_stride = Int(grid_dim.y) * 4"
-      assert qmm_gemv_src =~ "var m_limit = Int(m_total)"
+      # W4/W8 GPU GEMV grid-stride loops must pass m_total as Int64 and track m_base/m_stride in Int
+      for qsrc <- [qmm_gemv_src, qmm_gemv_w8_src] do
+        assert qsrc =~ "m_total: Int64,"
+        assert qsrc =~ "Int64(262141)"
+        assert qsrc =~ "var m_base = Int(block_idx.y) * 4"
+        assert qsrc =~ "var m_stride = Int(grid_dim.y) * 4"
+        assert qsrc =~ "var m_limit = Int(m_total)"
+      end
 
       assert small_n_src =~ "min("
 
@@ -852,11 +879,15 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
       assert Nx.to_flat_list(tk_v[65_535]) == [7.0, 6.0]
       assert Nx.to_flat_list(tk_i[65_535]) == [7, 6]
 
-      # Live GPU execution for mixed-precision quant GEMV with M > 65535 * 4
+      # Live GPU execution for mixed-precision W4 and W8 quant GEMV with M > 65535 * 4
       x_qm = Nx.broadcast(Nx.tensor(1.0, type: :f16), {262_141, 64})
       got_qm = DarkFlameMaster.jit(qmm_fn, device: :gpu).(x_qm, qw_small)
       assert abs(Nx.to_number(got_qm[0][0]) - 16.0) < 0.5
       assert abs(Nx.to_number(got_qm[262_140][7]) - 16.0) < 0.5
+
+      got_qm_w8 = DarkFlameMaster.jit(qmm_fn, device: :gpu).(x_qm, qw_small_w8)
+      assert abs(Nx.to_number(got_qm_w8[0][0]) - 16.0) < 0.5
+      assert abs(Nx.to_number(got_qm_w8[262_140][7]) - 16.0) < 0.5
     end
 
     @tag :gpu

@@ -782,14 +782,15 @@ defmodule Mix.Tasks.Dfm.Doctor do
     manifest_abi = Map.get(manifest, :os_arch_abi)
     runtime_required? = Map.get(manifest, :runtime_required, true)
     entries = Map.get(manifest, :entries, %{})
-    entry_count = if is_map(entries), do: map_size(entries), else: 0
+    entries_valid? = is_map(entries) and not is_struct(entries)
+    entry_count = if entries_valid?, do: map_size(entries), else: 0
     target_meta = Map.get(manifest, :target_meta, %{})
-    target_meta_valid? = is_map(target_meta)
+    target_meta_valid? = is_map(target_meta) and not is_struct(target_meta)
 
     basic_ok? =
       version == 2 and schema == Toolchain.cache_schema() and
         manifest_nif_abi == Toolchain.nif_abi() and is_boolean(runtime_required?) and
-        is_map(entries) and target_meta_valid?
+        entries_valid? and target_meta_valid?
 
     runtime_check =
       if basic_ok?, do: Toolchain.validate_precompiled_runtime(manifest, dir), else: :ok
@@ -826,7 +827,7 @@ defmodule Mix.Tasks.Dfm.Doctor do
         not is_boolean(runtime_required?) ->
           "invalid runtime_required metadata"
 
-        not is_map(entries) ->
+        not entries_valid? ->
           "invalid entries metadata"
 
         not target_meta_valid? ->

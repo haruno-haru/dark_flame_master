@@ -1473,9 +1473,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 for c in range(k):
                     if tau_ptr[unsafe_offset=c] == Float64(0.0):
                         if a_max > Float64(1.0e140):
-                            var c_max = abs(r_ptr[unsafe_offset=rk + c])
+                            var c_max = abs(u0) * abs(r_ptr[unsafe_offset=rk + c])
                             for r in range(k + 1, m):
-                                var avc = abs(r_ptr[unsafe_offset=r * n + c])
+                                var avc = abs(r_ptr[unsafe_offset=r * n + k]) * abs(r_ptr[unsafe_offset=r * n + c])
                                 if avc > c_max:
                                     c_max = avc
                             if c_max > Float64(1.0e140) and (c_max - c_max) == Float64(0.0):
@@ -1509,9 +1509,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
             if k + 1 < n:
                 if a_max > Float64(1.0e140):
                     for c in range(k + 1, n):
-                        var c_max = abs(r_ptr[unsafe_offset=rk + c])
+                        var c_max = abs(u0) * abs(r_ptr[unsafe_offset=rk + c])
                         for r in range(k + 1, m):
-                            var avc = abs(r_ptr[unsafe_offset=r * n + c])
+                            var avc = abs(r_ptr[unsafe_offset=r * n + k]) * abs(r_ptr[unsafe_offset=r * n + c])
                             if avc > c_max:
                                 c_max = avc
                         if c_max > Float64(1.0e140) and (c_max - c_max) == Float64(0.0):

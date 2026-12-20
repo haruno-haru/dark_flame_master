@@ -1062,6 +1062,13 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
           type: :f32
         )
 
+      # 5b. Uninvolved row holding H (u_2 == 0) must NOT inflate c_max and underflow reflected row t
+      refl_no_uf_f32 =
+        Nx.tensor(
+          [[0.0, 0.0, pow2_m26], [1.0, 0.0, 0.0], [0.0, 0.0, pow2_126]],
+          type: :f32
+        )
+
       for target <- default_targets() do
         {qs3, rs3} =
           Nx.Defn.jit_apply(qr_eps_01, [skip_3x3], compiler: DarkFlameMaster, device: target)
@@ -1092,9 +1099,20 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
         assert_all_close(Nx.dot(quf, Nx.transpose(quf)), Nx.eye(3, type: :f32), atol: 1.0e-5)
         r22 = Nx.to_number(ruf[2][2])
         assert abs(r22 - pow2_m26) / pow2_m26 < 1.0e-5
+
+        {qrn, rrn} =
+          Nx.Defn.jit_apply(qr_default, [refl_no_uf_f32],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert_all_close(Nx.dot(qrn, Nx.transpose(qrn)), Nx.eye(3, type: :f32), atol: 1.0e-5)
+        assert abs(Nx.to_number(rrn[0][2])) <= 1.0e-12
+        assert abs(abs(Nx.to_number(rrn[1][2])) - pow2_m26) / pow2_m26 < 1.0e-5
+        assert abs(abs(Nx.to_number(rrn[2][2])) - pow2_126) / pow2_126 < 1.0e-5
       end
 
-      # Also exercise CPU f64 near-max scaling path (a_max > 1e140) with unaffected tiny row
+      # Also exercise CPU f64 near-max scaling path (a_max > 1e140) with unaffected tiny row and reflected tiny row
       pow2_500 = :math.pow(2.0, 500)
       pow2_m600 = :math.pow(2.0, -600)
       qr_tiny_eps = fn a -> Nx.LinAlg.qr(a, eps: 1.0e-200) end
@@ -1111,6 +1129,20 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       assert_all_close(Nx.dot(quf64, Nx.transpose(quf64)), Nx.eye(3, type: :f64), atol: 1.0e-12)
       r22_64 = Nx.to_number(ruf64[2][2])
       assert abs(r22_64 - pow2_m600) / pow2_m600 < 1.0e-12
+
+      refl_no_uf_f64 =
+        Nx.tensor(
+          [[0.0, 0.0, pow2_m600], [1.0, 0.0, 0.0], [0.0, 0.0, pow2_500]],
+          type: :f64
+        )
+
+      {qrn64, rrn64} =
+        Nx.Defn.jit_apply(qr_tiny_eps, [refl_no_uf_f64], compiler: DarkFlameMaster, device: :cpu)
+
+      assert_all_close(Nx.dot(qrn64, Nx.transpose(qrn64)), Nx.eye(3, type: :f64), atol: 1.0e-12)
+      assert abs(Nx.to_number(rrn64[0][2])) <= 1.0e-12 * pow2_m600
+      assert abs(abs(Nx.to_number(rrn64[1][2])) - pow2_m600) / pow2_m600 < 1.0e-12
+      assert abs(abs(Nx.to_number(rrn64[2][2])) - pow2_500) / pow2_500 < 1.0e-12
     end
 
     test "Dynamic QR and SVD handle {:m, 32} probe straddling, {:m, :n}, segmented io_call, and preserve compile errors" do
@@ -1214,13 +1246,63 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
         assert_all_close(ts40, Nx.slice(table_300, [0], [40]), atol: 1.0e-6)
       end
 
-      # Tight static table {36} where monotone retry probes > 36 fail tracing:
-      # must rescue retry error and fall back cleanly to concrete execution for m = 10
+      # Tight static table {36} with straddling QR dims:
+      # 1) {:m, 30} + table_36 genuinely straddles (probes [18, 27, 31] cross 30) and monotone retry
+      #    probes >= 32 (39 > 36) fail tracing, exercising retry_dynamic_monotone's rescue fallback.
       table_36 = Nx.iota({36}, type: :f32)
-      j_tight = DarkFlameMaster.jit(composed_qr, device: :cpu, dynamic: [{0, 0, :m}])
-      {qht, rt, tst} = j_tight.(a10, table_36)
-      assert qht.shape == {10, 10} and rt.shape == {10, 32} and tst.shape == {10}
-      assert_all_close(Nx.dot(qht, rt), a10, atol: 1.0e-3)
+      {a10_30, _} = Nx.Random.normal(Nx.Random.key(778), 0.0, 1.0, shape: {10, 30}, type: :f32)
+
+      assert_raise ArgumentError, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          composed_qr,
+          [DarkFlameMaster.dyn({:m, 30}, :f32), Nx.template({36}, :f32)],
+          device: :cpu
+        )
+      end
+
+      j_tight_30 = DarkFlameMaster.jit(composed_qr, device: :cpu, dynamic: [{0, 0, :m}])
+      {qht, rt, tst} = j_tight_30.(a10_30, table_36)
+      assert qht.shape == {10, 10} and rt.shape == {10, 30} and tst.shape == {10}
+      assert_all_close(Nx.dot(qht, rt), a10_30, atol: 1.0e-3)
+
+      # 2) {:m, 20} + table_36 straddles [18, 27, 31], retries cleanly [22, 29, 33], and serves both regimes
+      {a10_20, key_20} =
+        Nx.Random.normal(Nx.Random.key(779), 0.0, 1.0, shape: {10, 20}, type: :f32)
+
+      {a25_20, _} = Nx.Random.normal(key_20, 0.0, 1.0, shape: {25, 20}, type: :f32)
+      j_tight_20 = DarkFlameMaster.jit(composed_qr, device: :cpu, dynamic: [{0, 0, :m}])
+      {qh20a, r20a, ts20a} = j_tight_20.(a10_20, table_36)
+      {qh20b, r20b, ts20b} = j_tight_20.(a25_20, table_36)
+      assert qh20a.shape == {10, 10} and r20a.shape == {10, 20} and ts20a.shape == {10}
+      assert qh20b.shape == {20, 20} and r20b.shape == {20, 20} and ts20b.shape == {25}
+      assert_all_close(Nx.dot(qh20a, r20a), a10_20, atol: 1.0e-3)
+
+      # Pre-equivalence straddle throw must retain original probes and check them against final guards:
+      # on {:m, 20}, initial probe m=27 traces :negate inside m >= 20, so retry must NOT install a
+      # dynamic plan that drops :negate at m=27.
+      branch_qr = fn x ->
+        {q, r} = Nx.LinAlg.qr(x)
+        if Nx.axis_size(x, 0) == 27, do: {Nx.negate(q), r}, else: {q, r}
+      end
+
+      assert_raise ArgumentError, ~r/computation graph structure changed/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          branch_qr,
+          [DarkFlameMaster.dyn({:m, 20}, :f32)],
+          device: :cpu
+        )
+      end
+
+      eye_27 = Nx.eye({27, 20}, type: :f32)
+      eye_25 = Nx.eye({25, 20}, type: :f32)
+
+      for target <- default_targets() do
+        j_branch = DarkFlameMaster.jit(branch_qr, device: target, dynamic: [{0, 0, :m}])
+        {qb27, _rb27} = j_branch.(eye_27)
+        {qb25, _rb25} = j_branch.(eye_25)
+        assert_all_close(qb27[0][0], Nx.tensor(-1.0, type: :f32), atol: 1.0e-5)
+        assert_all_close(qb25[0][0], Nx.tensor(1.0, type: :f32), atol: 1.0e-5)
+      end
     end
 
     @tag :gpu
@@ -1298,6 +1380,12 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       assert_all_close(Nx.dot(Nx.multiply(u64, s64), vt64), rank2_64, atol: 5.0e-3)
       assert_all_close(Nx.dot(u64, Nx.transpose(u64)), Nx.eye(64, type: :f32), atol: 5.0e-3)
       assert_all_close(Nx.dot(vt64, Nx.transpose(vt64)), Nx.eye(64, type: :f32), atol: 5.0e-3)
+
+      s64_sorted = s64 |> Nx.to_flat_list() |> Enum.sort(:desc)
+      assert length(s64_sorted) == 64
+      assert Enum.at(s64_sorted, 0) > 1.0
+      assert Enum.at(s64_sorted, 1) > 1.0e-3
+      assert Enum.all?(Enum.drop(s64_sorted, 2), fn v -> abs(v) <= 1.0e-3 end)
     end
   end
 end

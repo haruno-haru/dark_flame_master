@@ -2731,7 +2731,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     strip_unsafe_ptr = fn src ->
       Regex.replace(
-        ~r/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|(?<![A-Za-z0-9_.])(d_\d+)\.unsafe_ptr\(\)/,
+        ~r/"""(?:\\.|(?!""")[\s\S])*"""|'''(?:\\.|(?!''')[\s\S])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|(?<![A-Za-z0-9_.])(d_\d+)\.unsafe_ptr\(\)/,
         src,
         fn
           full, "" -> full
@@ -5141,7 +5141,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if slice_id >= Int(outer) * inn or sl <= 0:
             return
         comptime acc_dt = DType.float32 if (dtype == DType.float16 or dtype == DType.bfloat16) else dtype
-        comptime need_check = (dtype == DType.float16 or dtype == DType.bfloat16) and (scan_op == 0 or scan_op == 1)
+        comptime need_check = dtype.is_floating_point() and (scan_op == 0 or scan_op == 1)
         comptime bad_smem_n = 256 if need_check else 1
         var tid = Int(thread_idx.x)
         var o = slice_id // inn
@@ -5222,14 +5222,30 @@ defmodule DarkFlameMaster.Codegen.GPU do
             while off < active:
                 if tid < active:
                     if src_a:
-                        var cur = smem_a[unsafe_offset=tid]
+                        var prev_cur = smem_a[unsafe_offset=tid]
+                        var cur = prev_cur
                         if tid >= off:
-                            cur = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](smem_a[unsafe_offset=tid - off], cur)
+                            var left = smem_a[unsafe_offset=tid - off]
+                            cur = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](left, prev_cur)
+                            comptime if need_check:
+                                if (cur - cur) != Scalar[acc_dt](0):
+                                    local_bad = True
+                                comptime if scan_op == 1:
+                                    if cur == Scalar[acc_dt](0) and left != Scalar[acc_dt](0) and prev_cur != Scalar[acc_dt](0):
+                                        local_bad = True
                         smem_b[unsafe_offset=tid] = cur
                     else:
-                        var cur = smem_b[unsafe_offset=tid]
+                        var prev_cur = smem_b[unsafe_offset=tid]
+                        var cur = prev_cur
                         if tid >= off:
-                            cur = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](smem_b[unsafe_offset=tid - off], cur)
+                            var left = smem_b[unsafe_offset=tid - off]
+                            cur = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](left, prev_cur)
+                            comptime if need_check:
+                                if (cur - cur) != Scalar[acc_dt](0):
+                                    local_bad = True
+                                comptime if scan_op == 1:
+                                    if cur == Scalar[acc_dt](0) and left != Scalar[acc_dt](0) and prev_cur != Scalar[acc_dt](0):
+                                        local_bad = True
                         smem_a[unsafe_offset=tid] = cur
                 barrier()
                 src_a = not src_a
@@ -5240,7 +5256,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 var pref = carry
                 if tid > 0:
                     var prev = smem_a[unsafe_offset=tid - 1] if src_a else smem_b[unsafe_offset=tid - 1]
-                    pref = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](carry, prev) if has_carry else prev
+                    if has_carry:
+                        pref = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](carry, prev)
+                        comptime if need_check:
+                            if (pref - pref) != Scalar[acc_dt](0):
+                                bad_tile = True
+                            comptime if scan_op == 1:
+                                if pref == Scalar[acc_dt](0) and carry != Scalar[acc_dt](0) and prev != Scalar[acc_dt](0):
+                                    bad_tile = True
+                    else:
+                        pref = prev
                 if has_pref:
                     s0 = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](pref, v0)
                     if cnt > 1:
@@ -5291,12 +5316,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 var do_serial = smem_bad[unsafe_offset=0] != Int32(0)
                 if do_serial:
                     if tid == 0:
-                        var sacc = carry
+                        var sacc = carry.cast[dtype]().cast[acc_dt]()
                         var s_has = has_carry
                         for tp in range(tile_n):
                             var pos_i = (sl - 1 - (tile_start + tp)) if reverse else (tile_start + tp)
                             var tv = in_ptr[unsafe_offset=base + pos_i * inn].cast[acc_dt]()
-                            sacc = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](sacc, tv) if s_has else tv
+                            sacc = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, True](sacc, tv) if s_has else tv
                             s_has = True
                             out_ptr[unsafe_offset=base + pos_i * inn] = sacc.cast[dtype]()
                         smem_a[unsafe_offset=0] = sacc
@@ -11174,9 +11199,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
                       while _c < _n:
                           if _c > _k or (_c < _k and s_tau[unsafe_offset=_t_base + _c] == #{fsc}(0.0)):
                               if _amax > #{big_thresh_lit}:
-                                  var _cmax = abs(s_r[unsafe_offset=_a_base + _k * _n + _c])
+                                  var _cmax = abs(_u0) * abs(s_r[unsafe_offset=_a_base + _k * _n + _c])
                                   for _rr in range(_k + 1, _m):
-                                      var _avc = abs(s_r[unsafe_offset=_a_base + _rr * _n + _c])
+                                      var _avc = abs(s_r[unsafe_offset=_a_base + _rr * _n + _k]) * abs(s_r[unsafe_offset=_a_base + _rr * _n + _c])
                                       if _avc > _cmax:
                                           _cmax = _avc
                                   if _cmax > #{big_thresh_lit} and (_cmax - _cmax) == #{fsc}(0.0):
@@ -16482,8 +16507,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     _mma_apple_transposable(s0, q7, smem.unsafe_load[width=4](sr0 + 112).join(smem.unsafe_load[width=4](sr1 + 112)), s0, False, True)
 
                 s0 = s0 * scale
-                var bmax_lo = _dfm_m5_fa_row_max4(s0.slice[4, offset=0]().reduce_max())
-                var bmax_hi = _dfm_m5_fa_row_max4(s0.slice[4, offset=4]().reduce_max())
+                var s0_lo = s0.slice[4, offset=0]()
+                var s0_hi = s0.slice[4, offset=4]()
+                var bmax_lo = _dfm_m5_fa_row_max4(s0_lo.reduce_max())
+                var bmax_hi = _dfm_m5_fa_row_max4(s0_hi.reduce_max())
                 var m_new_lo = max(m_lo, bmax_lo)
                 var m_new_hi = max(m_hi, bmax_hi)
                 var alpha_lo = exp2((m_lo - m_new_lo) * LOG2E) if (m_lo != neg_inf and m_new_lo != neg_inf) else Float32(0.0)
@@ -16498,8 +16525,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     o5 = o5 * alpha_v
                     o6 = o6 * alpha_v
                     o7 = o7 * alpha_v
-                var p_lo = exp2((s0.slice[4, offset=0]() - m_new_lo) * LOG2E) if m_new_lo != neg_inf else SIMD[DType.float32, 4](0.0)
-                var p_hi = exp2((s0.slice[4, offset=4]() - m_new_hi) * LOG2E) if m_new_hi != neg_inf else SIMD[DType.float32, 4](0.0)
+                var p_lo = exp2((s0_lo - m_new_lo) * LOG2E) if m_new_lo != neg_inf else s0_lo.eq(s0_lo).select(SIMD[DType.float32, 4](0.0), s0_lo)
+                var p_hi = exp2((s0_hi - m_new_hi) * LOG2E) if m_new_hi != neg_inf else s0_hi.eq(s0_hi).select(SIMD[DType.float32, 4](0.0), s0_hi)
                 l_lo = l_lo * alpha_lo + _dfm_m5_fa_row_sum4(p_lo.reduce_add())
                 l_hi = l_hi * alpha_hi + _dfm_m5_fa_row_sum4(p_hi.reduce_add())
                 m_lo = m_new_lo
@@ -16548,8 +16575,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 var kv = SIMD[DType.int32, 4](Int32(k_blk + cb), Int32(k_blk + cb + 1), Int32(k_blk + cb + 2), Int32(k_blk + cb + 3))
                 s0 = kv.le(lim_lo).select(s0.slice[4, offset=0](), nv).join(kv.le(lim_hi).select(s0.slice[4, offset=4](), nv))
 
-                var bmax_lo = _dfm_m5_fa_row_max4(s0.slice[4, offset=0]().reduce_max())
-                var bmax_hi = _dfm_m5_fa_row_max4(s0.slice[4, offset=4]().reduce_max())
+                var s0_lo = s0.slice[4, offset=0]()
+                var s0_hi = s0.slice[4, offset=4]()
+                var bmax_lo = _dfm_m5_fa_row_max4(s0_lo.reduce_max())
+                var bmax_hi = _dfm_m5_fa_row_max4(s0_hi.reduce_max())
                 var m_new_lo = max(m_lo, bmax_lo)
                 var m_new_hi = max(m_hi, bmax_hi)
                 var alpha_lo = exp2((m_lo - m_new_lo) * LOG2E) if (m_lo != neg_inf and m_new_lo != neg_inf) else Float32(0.0)
@@ -16564,8 +16593,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     o5 = o5 * alpha_v
                     o6 = o6 * alpha_v
                     o7 = o7 * alpha_v
-                var p_lo = exp2((s0.slice[4, offset=0]() - m_new_lo) * LOG2E) if m_new_lo != neg_inf else SIMD[DType.float32, 4](0.0)
-                var p_hi = exp2((s0.slice[4, offset=4]() - m_new_hi) * LOG2E) if m_new_hi != neg_inf else SIMD[DType.float32, 4](0.0)
+                var p_lo = exp2((s0_lo - m_new_lo) * LOG2E) if m_new_lo != neg_inf else s0_lo.eq(s0_lo).select(SIMD[DType.float32, 4](0.0), s0_lo)
+                var p_hi = exp2((s0_hi - m_new_hi) * LOG2E) if m_new_hi != neg_inf else s0_hi.eq(s0_hi).select(SIMD[DType.float32, 4](0.0), s0_hi)
                 l_lo = l_lo * alpha_lo + _dfm_m5_fa_row_sum4(p_lo.reduce_add())
                 l_hi = l_hi * alpha_hi + _dfm_m5_fa_row_sum4(p_hi.reduce_add())
                 m_lo = m_new_lo
@@ -20340,7 +20369,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       gx_e = "((#{n_e}) + #{rpb - 1}) // #{rpb}"
       gy_e = if bm == 1, do: "1", else: "min(((#{m_expr}) + #{bm - 1}) // #{bm}, 65535)"
 
-      "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{st.group_size}, #{has_bias}, #{has_res}, #{nr}, #{bm}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, Int32(#{m_expr}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+      "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{st.group_size}, #{has_bias}, #{has_res}, #{nr}, #{bm}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, Int64(#{m_expr}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
     end
 
     launch =
@@ -21181,8 +21210,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
         res_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
-        m_base: Int32,
-        m_total: Int32,
+        m_base: Int,
+        m_total: Int,
         row: Int32,
         lane: Int32,
         n_out: Int32,
@@ -21232,8 +21261,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 w1 = (q2.join(q3) - Float32(8.0)) * sc
 
             comptime for mi in range(4):
-                if m_base + Int32(mi) < m_total:
-                    var bx = Int(m_base + Int32(mi)) * Int(k_in) + Int(k_off)
+                if m_base + mi < m_total:
+                    var bx = (m_base + mi) * Int(k_in) + Int(k_off)
                     var xv0: SIMD[DType.float32, 8]
                     var xv1: SIMD[DType.float32, 8]
                     comptime if ALIGNED:
@@ -21259,25 +21288,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var t3 = warp_sum(a3)
         if lane == 0:
             if m_base < m_total:
-                var om0 = Int(m_base) * Int(n_out) + Int(row)
+                var om0 = m_base * Int(n_out) + Int(row)
                 comptime if HAS_RES:
                     out_ptr[unsafe_offset=om0] = Scalar[OT](t0 + Float32(res_ptr[unsafe_offset=om0]))
                 else:
                     out_ptr[unsafe_offset=om0] = Scalar[OT](t0)
-            if m_base + Int32(1) < m_total:
-                var om1 = Int(m_base + Int32(1)) * Int(n_out) + Int(row)
+            if m_base + 1 < m_total:
+                var om1 = (m_base + 1) * Int(n_out) + Int(row)
                 comptime if HAS_RES:
                     out_ptr[unsafe_offset=om1] = Scalar[OT](t1 + Float32(res_ptr[unsafe_offset=om1]))
                 else:
                     out_ptr[unsafe_offset=om1] = Scalar[OT](t1)
-            if m_base + Int32(2) < m_total:
-                var om2 = Int(m_base + Int32(2)) * Int(n_out) + Int(row)
+            if m_base + 2 < m_total:
+                var om2 = (m_base + 2) * Int(n_out) + Int(row)
                 comptime if HAS_RES:
                     out_ptr[unsafe_offset=om2] = Scalar[OT](t2 + Float32(res_ptr[unsafe_offset=om2]))
                 else:
                     out_ptr[unsafe_offset=om2] = Scalar[OT](t2)
-            if m_base + Int32(3) < m_total:
-                var om3 = Int(m_base + Int32(3)) * Int(n_out) + Int(row)
+            if m_base + 3 < m_total:
+                var om3 = (m_base + 3) * Int(n_out) + Int(row)
                 comptime if HAS_RES:
                     out_ptr[unsafe_offset=om3] = Scalar[OT](t3 + Float32(res_ptr[unsafe_offset=om3]))
                 else:
@@ -21299,7 +21328,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
         res_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
-        m_total: Int32,
+        m_total: Int64,
         n_out: Int32,
         k_in: Int32,
     ):
@@ -21373,7 +21402,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         var row = Int32(block_idx.x) * Int32(4) + warp_slot
                         if row < n_out:
                             _dfm_w4_gemv_bm4_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, HAS_RES, False](
-                                x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, Int32(m_base), m_total, row, lane, n_out, k_in, k_words, k_pairs, num_groups
+                                x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, m_base, m_limit, row, lane, n_out, k_in, k_words, k_pairs, num_groups
                             )
                     m_base += m_stride
             else:
@@ -21385,7 +21414,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                             var row = Int32(block_idx.x) * Int32(4) + warp_slot
                             if row < n_out:
                                 _dfm_w4_gemv_bm4_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, HAS_RES, True](
-                                    x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, Int32(m_base), m_total, row, lane, n_out, k_in, k_words, k_pairs, num_groups
+                                    x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, m_base, m_limit, row, lane, n_out, k_in, k_words, k_pairs, num_groups
                                 )
                     else:
                         comptime for w_iter in range(WARP_ITERS):
@@ -21393,7 +21422,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                             var row = Int32(block_idx.x) * Int32(4) + warp_slot
                             if row < n_out:
                                 _dfm_w4_gemv_bm4_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, HAS_RES, False](
-                                    x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, Int32(m_base), m_total, row, lane, n_out, k_in, k_words, k_pairs, num_groups
+                                    x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, m_base, m_limit, row, lane, n_out, k_in, k_words, k_pairs, num_groups
                                 )
                     m_base += m_stride
     """
@@ -21508,8 +21537,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
         res_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
-        m_base: Int32,
-        m_total: Int32,
+        m_base: Int,
+        m_total: Int,
         row: Int32,
         lane: Int32,
         n_out: Int32,
@@ -21553,8 +21582,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 wv = (q0.join(q1) - Float32(128.0)) * sc
 
             comptime for mi in range(4):
-                if m_base + Int32(mi) < m_total:
-                    var bx = Int(m_base + Int32(mi)) * Int(k_in) + Int(k_off)
+                if m_base + mi < m_total:
+                    var bx = (m_base + mi) * Int(k_in) + Int(k_off)
                     var xv: SIMD[DType.float32, 8]
                     comptime if ALIGNED:
                         xv = x_ptr.unsafe_load[width=8, alignment=X_ALN](bx).cast[DType.float32]()
@@ -21577,25 +21606,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var t3 = warp_sum(a3)
         if lane == 0:
             if m_base < m_total:
-                var om0 = Int(m_base) * Int(n_out) + Int(row)
+                var om0 = m_base * Int(n_out) + Int(row)
                 comptime if HAS_RES:
                     out_ptr[unsafe_offset=om0] = Scalar[OT](t0 + Float32(res_ptr[unsafe_offset=om0]))
                 else:
                     out_ptr[unsafe_offset=om0] = Scalar[OT](t0)
-            if m_base + Int32(1) < m_total:
-                var om1 = Int(m_base + Int32(1)) * Int(n_out) + Int(row)
+            if m_base + 1 < m_total:
+                var om1 = (m_base + 1) * Int(n_out) + Int(row)
                 comptime if HAS_RES:
                     out_ptr[unsafe_offset=om1] = Scalar[OT](t1 + Float32(res_ptr[unsafe_offset=om1]))
                 else:
                     out_ptr[unsafe_offset=om1] = Scalar[OT](t1)
-            if m_base + Int32(2) < m_total:
-                var om2 = Int(m_base + Int32(2)) * Int(n_out) + Int(row)
+            if m_base + 2 < m_total:
+                var om2 = (m_base + 2) * Int(n_out) + Int(row)
                 comptime if HAS_RES:
                     out_ptr[unsafe_offset=om2] = Scalar[OT](t2 + Float32(res_ptr[unsafe_offset=om2]))
                 else:
                     out_ptr[unsafe_offset=om2] = Scalar[OT](t2)
-            if m_base + Int32(3) < m_total:
-                var om3 = Int(m_base + Int32(3)) * Int(n_out) + Int(row)
+            if m_base + 3 < m_total:
+                var om3 = (m_base + 3) * Int(n_out) + Int(row)
                 comptime if HAS_RES:
                     out_ptr[unsafe_offset=om3] = Scalar[OT](t3 + Float32(res_ptr[unsafe_offset=om3]))
                 else:
@@ -21617,7 +21646,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         b_ptr: Pointer[Scalar[ST], MutAnyOrigin],
         res_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
-        m_total: Int32,
+        m_total: Int64,
         n_out: Int32,
         k_in: Int32,
     ):
@@ -21671,7 +21700,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         var row = Int32(block_idx.x) * Int32(4) + warp_slot
                         if row < n_out:
                             _dfm_w8_gemv_bm4_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, HAS_RES, False](
-                                x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, Int32(m_base), m_total, row, lane, n_out, k_in, k_words, k_pairs, num_groups
+                                x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, m_base, m_limit, row, lane, n_out, k_in, k_words, k_pairs, num_groups
                             )
                     m_base += m_stride
             else:
@@ -21683,7 +21712,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                             var row = Int32(block_idx.x) * Int32(4) + warp_slot
                             if row < n_out:
                                 _dfm_w8_gemv_bm4_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, HAS_RES, True](
-                                    x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, Int32(m_base), m_total, row, lane, n_out, k_in, k_words, k_pairs, num_groups
+                                    x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, m_base, m_limit, row, lane, n_out, k_in, k_words, k_pairs, num_groups
                                 )
                     else:
                         comptime for w_iter in range(WARP_ITERS):
@@ -21691,7 +21720,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                             var row = Int32(block_idx.x) * Int32(4) + warp_slot
                             if row < n_out:
                                 _dfm_w8_gemv_bm4_warp[XT, ST, OT, GROUP_SIZE, HAS_BIAS, HAS_RES, False](
-                                    x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, Int32(m_base), m_total, row, lane, n_out, k_in, k_words, k_pairs, num_groups
+                                    x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, m_base, m_limit, row, lane, n_out, k_in, k_words, k_pairs, num_groups
                                 )
                     m_base += m_stride
     """

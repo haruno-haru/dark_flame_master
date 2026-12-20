@@ -263,10 +263,10 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp trace_and_unify_dynamic(fun, template_args, schema, norm_opts, allow_straddle_throw?) do
-    try do
-      {points, dags, rejected_probes} =
-        trace_probe_dags(fun, template_args, schema, norm_opts, nil)
+    {points, dags, rejected_probes} =
+      trace_probe_dags(fun, template_args, schema, norm_opts, nil)
 
+    try do
       {unify_dags(dags, points, schema), rejected_probes}
     catch
       :throw, {:dfm_linalg_aspect_straddle, op, m, n} ->
@@ -280,7 +280,9 @@ defmodule DarkFlameMaster.Dynamic do
           m,
           n,
           nil,
-          2
+          2,
+          Enum.zip(points, dags),
+          rejected_probes
         )
     end
   end
@@ -295,7 +297,9 @@ defmodule DarkFlameMaster.Dynamic do
          m,
          n,
          _prev_start,
-         0
+         0,
+         _prior_probes,
+         _prior_rejected
        ) do
     throw({:dfm_linalg_aspect_straddle, op, m, n})
   end
@@ -310,7 +314,9 @@ defmodule DarkFlameMaster.Dynamic do
          m,
          n,
          _prev_start,
-         0
+         0,
+         _prior_probes,
+         _prior_rejected
        ) do
     raise ArgumentError,
           "dynamic compilation failed: #{inspect(op)} shape specialization straddled rows == cols " <>
@@ -327,7 +333,9 @@ defmodule DarkFlameMaster.Dynamic do
          m,
          n,
          prev_start,
-         retries_left
+         retries_left,
+         prior_probes,
+         prior_rejected
        ) do
     bound = straddle_dim_bound(m, n)
     base_start = max(@probe_base_start, bound + 2)
@@ -335,11 +343,22 @@ defmodule DarkFlameMaster.Dynamic do
     min_start =
       if is_integer(prev_start), do: max(base_start, prev_start * 2 + 2), else: base_start
 
-    try do
-      {points, dags, rejected_probes} =
+    {points, dags, rejected_probes} =
+      try do
         trace_probe_dags(fun, template_args, schema, norm_opts, min_start)
+      rescue
+        e ->
+          if allow_straddle_throw? do
+            throw({:dfm_linalg_aspect_straddle, op, m, n})
+          else
+            reraise e, __STACKTRACE__
+          end
+      end
 
-      {unify_dags(dags, points, schema), rejected_probes}
+    try do
+      unified_dag = unify_dags(dags, points, schema)
+      verify_prior_probes!(unified_dag, dags, points, prior_probes, schema)
+      {unified_dag, prior_rejected ++ rejected_probes}
     rescue
       e ->
         if allow_straddle_throw? do
@@ -359,9 +378,26 @@ defmodule DarkFlameMaster.Dynamic do
           next_m,
           next_n,
           min_start,
-          retries_left - 1
+          retries_left - 1,
+          prior_probes ++ Enum.zip(points, dags),
+          prior_rejected ++ rejected_probes
         )
     end
+  end
+
+  defp verify_prior_probes!(unified_dag, dags, points, prior_probes, schema) do
+    matching_prior =
+      Enum.filter(prior_probes, fn {pt, _dag} ->
+        not domain_guards_reject_point?(unified_dag.domain_guards, pt)
+      end)
+
+    if matching_prior != [] do
+      matching_points = Enum.map(matching_prior, &elem(&1, 0))
+      matching_dags = Enum.map(matching_prior, &elem(&1, 1))
+      _ = unify_dags(dags ++ matching_dags, points ++ matching_points, schema)
+    end
+
+    :ok
   end
 
   defp straddle_dim_bound(m, n) do
@@ -1585,7 +1621,7 @@ defmodule DarkFlameMaster.Dynamic do
 
   defp build_base_and_var_points_monotone(k, forbidden, start) do
     # Strictly monotone coordinates above `start` so d_0 < d_1 < ... < d_{k-1} across all probes
-    # and all probes stay strictly above known static dimensions.
+    # and all probes stay strictly above the straddle bound `start`.
     {base_vals_rev, used, _prev} =
       Enum.reduce(0..(k - 1)//1, {[], forbidden, nil}, fn i, {vals, used_set, prev} ->
         parity = rem(i, 2)

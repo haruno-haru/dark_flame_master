@@ -837,23 +837,6 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
       # Malformed target_meta: non-boolean apple_metal4_mma and non-string tuple entry keys
       base = fresh_tmp_dir("dfm_doc_malformed_target_meta")
 
-      bad_bool_gpu = Path.join(base, "bad_bool_gpu")
-      File.mkdir_p!(bad_bool_gpu)
-
-      write_standalone_manifest!(bad_bool_gpu, %{
-        target_meta: %{
-          "sample_key" => %{
-            device: :gpu,
-            standalone: false,
-            effective_target: "--target-triple aarch64-apple-darwin",
-            target_flags: [],
-            native_host_cpu: false,
-            apple_metal4_mma: "yes",
-            required_cpu_features: []
-          }
-        }
-      })
-
       assert {:error, msg_bool} =
                DarkFlameMaster.Toolchain.validate_precompiled_entries_target(
                  %{
@@ -869,7 +852,7 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
                      }
                    }
                  },
-                 bad_bool_gpu
+                 base
                )
 
       assert msg_bool =~ "invalid apple_metal4_mma metadata"
@@ -947,6 +930,158 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
           assert out_meta =~ ~s|{:cpu, "sample"}|
         end)
       end)
+
+      # Improper list required_cpu_features and target_flags, struct entries/target_meta, non-boolean standalone,
+      # and non-map scalar target_meta must return clean errors without raising
+      assert {:error, msg_imp_feats} =
+               DarkFlameMaster.Toolchain.validate_precompiled_entries_target(
+                 %{
+                   entries: %{"k" => "libdfm_k.so"},
+                   target_meta: %{
+                     "k" => %{
+                       device: :cpu,
+                       effective_target: "--target-triple aarch64-unknown-linux-gnu",
+                       target_flags: [],
+                       native_host_cpu: false,
+                       apple_metal4_mma: false,
+                       required_cpu_features: [:avx | :invalid]
+                     }
+                   }
+                 },
+                 base
+               )
+
+      assert msg_imp_feats =~ "invalid required_cpu_features metadata"
+
+      assert {:error, msg_imp_flags} =
+               DarkFlameMaster.Toolchain.validate_precompiled_entries_target(
+                 %{
+                   entries: %{"k" => "libdfm_k.so"},
+                   target_meta: %{
+                     "k" => %{
+                       device: :cpu,
+                       effective_target: "--target-triple aarch64-unknown-linux-gnu",
+                       target_flags: ["--target-cpu" | :invalid],
+                       native_host_cpu: false,
+                       apple_metal4_mma: false,
+                       required_cpu_features: []
+                     }
+                   }
+                 },
+                 base
+               )
+
+      assert msg_imp_flags =~ "invalid target_flags metadata"
+
+      assert {:error, msg_bad_sa} =
+               DarkFlameMaster.Toolchain.validate_precompiled_entries_target(
+                 %{
+                   entries: %{"k" => "libdfm_k.so"},
+                   target_meta: %{
+                     "k" => %{
+                       device: :cpu,
+                       standalone: "yes",
+                       effective_target: "--target-triple aarch64-unknown-linux-gnu",
+                       target_flags: [],
+                       native_host_cpu: false,
+                       apple_metal4_mma: false,
+                       required_cpu_features: []
+                     }
+                   }
+                 },
+                 base
+               )
+
+      assert msg_bad_sa =~ "invalid standalone metadata"
+
+      assert {:error, "invalid entries metadata"} ==
+               DarkFlameMaster.Toolchain.validate_precompiled_entries(
+                 %{entries: %URI{}, target_meta: %{}},
+                 base
+               )
+
+      assert {:error, "invalid entries metadata"} ==
+               DarkFlameMaster.Toolchain.validate_precompiled_entries_target(
+                 %{entries: %URI{}, target_meta: %{}},
+                 base
+               )
+
+      assert {:error, "invalid target_meta metadata"} ==
+               DarkFlameMaster.Toolchain.validate_precompiled_entries(
+                 %{entries: %{}, target_meta: %URI{}},
+                 base
+               )
+
+      # Non-map scalar target_meta entry in a standalone manifest must not crash get_in/2
+      scalar_meta_dir = Path.join(base, "scalar_target_meta")
+      File.mkdir_p!(scalar_meta_dir)
+      dummy_src = "// dummy standalone lookup source\n"
+      src_key = DarkFlameMaster.Toolchain.source_key(:cpu, dummy_src)
+
+      write_standalone_manifest!(scalar_meta_dir, %{
+        entries: %{src_key => sample_lib},
+        target_meta: %{src_key => "not_a_map_scalar"}
+      })
+
+      assert {:error, msg_scalar} =
+               DarkFlameMaster.Toolchain.lookup_precompiled(:cpu, dummy_src,
+                 precompiled_dir: scalar_meta_dir
+               )
+
+      assert msg_scalar =~ "non-standalone entries"
+
+      # Struct entries manifest on disk is rejected by read_manifest/1 as invalid_manifest
+      struct_entries_dir = Path.join(base, "struct_entries")
+      File.mkdir_p!(struct_entries_dir)
+
+      File.write!(
+        Path.join(struct_entries_dir, "manifest.etf"),
+        :erlang.term_to_binary(%{
+          version: 2,
+          cache_schema: DarkFlameMaster.Toolchain.cache_schema(),
+          nif_abi: DarkFlameMaster.Toolchain.nif_abi(),
+          os_arch_abi: DarkFlameMaster.Toolchain.host_os_arch_abi(),
+          runtime_required: false,
+          entries: %URI{},
+          target_meta: %{}
+        })
+      )
+
+      assert DarkFlameMaster.Toolchain.read_manifest(struct_entries_dir) == nil
+
+      # Unset HOME/XDG_CACHE_HOME + unloaded NIF geteuid must not crash cache_root or Doctor.run
+      with_os_env(
+        %{"HOME" => nil, "XDG_CACHE_HOME" => nil, "DFM_CACHE_DIR" => nil},
+        fn ->
+          with_app_env([cache_dir: :delete], fn ->
+            undef_uid = fn -> apply(:dfm_unloaded_nif_mod_for_test, :geteuid, []) end
+            nif_err_uid = fn -> :erlang.nif_error(:nif_not_loaded) end
+
+            assert String.ends_with?(
+                     DarkFlameMaster.Toolchain.cache_root(geteuid: undef_uid),
+                     "dfm_cache_uid_unknown"
+                   )
+
+            assert String.ends_with?(
+                     DarkFlameMaster.Toolchain.cache_root(geteuid: nif_err_uid),
+                     "dfm_cache_uid_unknown"
+                   )
+
+            out_no_home =
+              capture_io(fn ->
+                assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                  Doctor.run(["--no-gpu", "--strict"],
+                    nif_check: fn -> {:error, :nif_not_loaded} end,
+                    probe_opts: [geteuid: undef_uid]
+                  )
+                end
+              end)
+
+            assert out_no_home =~ "[fail] NIF not loaded (:nif_not_loaded)"
+            assert out_no_home =~ "dfm_cache_uid_unknown"
+          end)
+        end
+      )
     end
   end
 end
