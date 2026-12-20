@@ -570,8 +570,11 @@ defmodule DarkFlameMaster.Toolchain do
     manifest_file = Path.join(dir, @manifest_filename)
 
     run = fn ->
+      incoming_os_arch_abi =
+        Map.get_lazy(hd(entries).meta, :os_arch_abi, &host_os_arch_abi/0)
+
       incoming_meta = %{
-        os_arch_abi: Map.get(hd(entries).meta, :os_arch_abi, host_os_arch_abi()),
+        os_arch_abi: incoming_os_arch_abi,
         runtime_sha256: Enum.find_value(entries, &Map.get(&1.meta, :runtime_sha256)),
         standalone_only:
           Enum.all?(entries, fn e ->
@@ -585,7 +588,7 @@ defmodule DarkFlameMaster.Toolchain do
         if manifest_header_matches?(existing, incoming_meta, dir) do
           existing
         else
-          base_manifest()
+          base_manifest(incoming_os_arch_abi)
         end
 
       updated = Enum.reduce(entries, base, &merge_manifest_entry/2)
@@ -638,12 +641,14 @@ defmodule DarkFlameMaster.Toolchain do
       entries_valid? =
         plain_map?(entries) and
           Enum.all?(entries, fn {k, v} ->
-            is_binary(k) and is_binary(v) and v != "" and Path.basename(v) == v
+            is_binary(k) and valid_entry_filename?(v)
           end)
 
       target_meta_valid? =
         entries_valid? and plain_map?(target_meta) and
-          Enum.all?(target_meta, fn {k, v} -> is_binary(k) and plain_map?(v) end) and
+          Enum.all?(target_meta, fn {k, v} ->
+            is_binary(k) and valid_manifest_entry_target_meta?(v)
+          end) and
           Enum.all?(Map.keys(entries), fn k ->
             case Map.get(target_meta, k) do
               entry_meta when is_map(entry_meta) and not is_struct(entry_meta) ->
@@ -656,36 +661,45 @@ defmodule DarkFlameMaster.Toolchain do
             end
           end)
 
-      rt_types_valid? =
-        (is_nil(existing_rt) or is_binary(existing_rt)) and
-          (is_nil(existing_rt8) or is_binary(existing_rt8)) and
-          (existing_rt_req? != false or (is_nil(existing_rt) and is_nil(existing_rt8)))
+      rt_valid? =
+        case existing_rt_req? do
+          true ->
+            is_binary(existing_rt) and byte_size(existing_rt) == 64 and
+              is_binary(existing_rt8) and byte_size(existing_rt8) == 8 and
+              binary_part(existing_rt, 0, 8) == existing_rt8
+
+          false ->
+            is_nil(existing_rt) and is_nil(existing_rt8)
+
+          _ ->
+            false
+        end
 
       if is_boolean(existing_rt_req?) and
            is_boolean(Map.get(existing, :native_host_cpu, false)) and
            is_boolean(Map.get(existing, :apple_metal4_mma, false)) and
            target_meta_valid? and
-           rt_types_valid? do
-        expected_abi = Map.get(meta, :os_arch_abi, host_os_arch_abi())
+           rt_valid? do
+        expected_abi = Map.get_lazy(meta, :os_arch_abi, &host_os_arch_abi/0)
         expected_rt = Map.get(meta, :runtime_sha256)
-        incoming_standalone_only? = Map.get(meta, :standalone_only, false)
 
         rt_compatible? =
           cond do
-            is_binary(expected_rt) and is_binary(existing_rt) ->
+            existing_rt_req? and is_binary(expected_rt) ->
               existing_rt == expected_rt
 
-            incoming_standalone_only? and existing_rt_req? ->
-              is_binary(existing_rt) and runtime_dir_sha256(dir) == {:ok, existing_rt}
-
-            is_nil(expected_rt) and is_binary(existing_rt) ->
+            existing_rt_req? and is_nil(expected_rt) ->
               runtime_dir_sha256(dir) == {:ok, existing_rt}
+
+            existing_rt_req? ->
+              false
 
             true ->
               true
           end
 
-        Map.get(existing, :version) == 2 and
+        is_binary(expected_abi) and
+          Map.get(existing, :version) == 2 and
           Map.get(existing, :cache_schema) == @cache_schema and
           Map.get(existing, :nif_abi) == @nif_abi and
           Map.get(existing, :os_arch_abi) == expected_abi and
@@ -695,6 +709,41 @@ defmodule DarkFlameMaster.Toolchain do
       end
     else
       false
+    end
+  end
+
+  defp valid_entry_filename?(filename) do
+    is_binary(filename) and filename != "" and filename not in [".", ".."] and
+      Path.basename(filename) == filename
+  end
+
+  defp valid_manifest_entry_target_meta?(entry_meta) do
+    case entry_meta do
+      %{
+        device: device,
+        effective_target: eff,
+        target_flags: flags,
+        native_host_cpu: native_cpu?
+      }
+      when not is_struct(entry_meta) and device in [:cpu, :gpu] and is_binary(eff) and
+             eff != "" and is_list(flags) and is_boolean(native_cpu?) ->
+        flags_valid? = proper_list?(flags) and Enum.all?(flags, &is_binary/1)
+        standalone_valid? = is_boolean(Map.get(entry_meta, :standalone, false))
+        apple_m4_valid? = is_boolean(Map.get(entry_meta, :apple_metal4_mma, false))
+
+        req_feats_valid? =
+          case Map.fetch(entry_meta, :required_cpu_features) do
+            {:ok, feats} ->
+              proper_list?(feats) and Enum.all?(feats, &Hardware.valid_feature_atom?/1)
+
+            :error ->
+              true
+          end
+
+        flags_valid? and standalone_valid? and apple_m4_valid? and req_feats_valid?
+
+      _ ->
+        false
     end
   end
 
@@ -709,12 +758,12 @@ defmodule DarkFlameMaster.Toolchain do
     }
   end
 
-  defp base_manifest do
+  defp base_manifest(os_arch_abi) do
     %{
       version: 2,
       cache_schema: @cache_schema,
       nif_abi: @nif_abi,
-      os_arch_abi: host_os_arch_abi(),
+      os_arch_abi: os_arch_abi,
       mojo_semver: @min_mojo_semver,
       runtime_required: false,
       apple_fallback_gpu: false,
@@ -749,7 +798,7 @@ defmodule DarkFlameMaster.Toolchain do
     |> Map.put(:version, 2)
     |> Map.put(:cache_schema, @cache_schema)
     |> Map.put(:nif_abi, @nif_abi)
-    |> Map.put(:os_arch_abi, Map.get(meta, :os_arch_abi, host_os_arch_abi()))
+    |> Map.put(:os_arch_abi, Map.get_lazy(meta, :os_arch_abi, &host_os_arch_abi/0))
     |> Map.put(:native_host_cpu, Map.get(existing, :native_host_cpu, false) or native_cpu?)
     |> Map.put(:runtime_required, runtime_required?)
     |> maybe_put(:env_key, Map.get(meta, :env_key))
@@ -788,7 +837,7 @@ defmodule DarkFlameMaster.Toolchain do
 
             case Map.get(entries, key) do
               filename when is_binary(filename) ->
-                if Path.basename(filename) != filename do
+                if not valid_entry_filename?(filename) do
                   {:error,
                    "precompiled manifest in #{dir} contains invalid entry filename #{inspect(filename)}"}
                 else
@@ -1051,7 +1100,7 @@ defmodule DarkFlameMaster.Toolchain do
               standalone_opt == {:ok, true}
 
           cond do
-            not is_binary(filename) or filename == "" or Path.basename(filename) != filename ->
+            not valid_entry_filename?(filename) ->
               {:halt, {:error, "invalid entry filename #{inspect(filename)} for #{inspect(key)}"}}
 
             invalid_standalone? ->

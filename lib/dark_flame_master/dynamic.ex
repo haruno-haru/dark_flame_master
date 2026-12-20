@@ -2111,12 +2111,14 @@ defmodule DarkFlameMaster.Dynamic do
               "pass runtime dimensions via :dynamic_args instead of string interpolation"
     end
 
-    if is_nil(sb.shared_mem_bytes) != is_nil(so.shared_mem_bytes) or
+    if is_nil(sb.grid_dim) != is_nil(so.grid_dim) or
+         is_nil(sb.block_dim) != is_nil(so.block_dim) or
+         is_nil(sb.shared_mem_bytes) != is_nil(so.shared_mem_bytes) or
          sb.scalar_count != so.scalar_count or sb.scalar_types != so.scalar_types or
          sb.in_place != so.in_place or sb.zero_outputs != so.zero_outputs do
       raise ArgumentError,
             "dynamic compilation failed: custom Mojo kernel static attributes " <>
-              "(:shared_mem_bytes presence, :scalars, :in_place, or :zero_outputs) varied across probe shapes"
+              "(:grid_dim/:block_dim/:shared_mem_bytes presence, :scalars, :in_place, or :zero_outputs) varied across probe shapes"
     end
 
     if length(sb.dynamic_args) != length(so.dynamic_args) do
@@ -2126,7 +2128,7 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp verify_static_node_attrs!(%{op: :io_call} = nb, %{op: :io_call} = no) do
-    if nb.callback_spec != no.callback_spec or
+    if nb.callback_spec !== no.callback_spec or
          template_structure_signature(nb.in_template) !==
            template_structure_signature(no.in_template) do
       raise ArgumentError,
@@ -2135,7 +2137,7 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp verify_static_node_attrs!(%{op: :runtime_call} = nb, %{op: :runtime_call} = no) do
-    if nb.callback != no.callback or nb.rc_opts != no.rc_opts or
+    if nb.callback !== no.callback or nb.rc_opts !== no.rc_opts or
          template_structure_signature(nb.in_template) !==
            template_structure_signature(no.in_template) or
          template_structure_signature(nb.out_template) !==
@@ -2884,7 +2886,7 @@ defmodule DarkFlameMaster.Dynamic do
       end
 
     sym_grid =
-      if spec.grid_dim != nil do
+      if Enum.any?(specs, &(&1.grid_dim != nil)) do
         unify_launch_dim!(
           Enum.map(specs, & &1.grid_dim),
           points,
@@ -2897,7 +2899,7 @@ defmodule DarkFlameMaster.Dynamic do
       end
 
     sym_block =
-      if spec.block_dim != nil do
+      if Enum.any?(specs, &(&1.block_dim != nil)) do
         unify_launch_dim!(
           Enum.map(specs, & &1.block_dim),
           points,

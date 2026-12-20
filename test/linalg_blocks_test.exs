@@ -1460,6 +1460,128 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
           device: :gpu
         )
       end
+
+      # verify_static_node_attrs! must use strict !== on runtime_call rc_opts ([tag: 1] vs [tag: 1.0])
+      # and io_call callback_spec closures capturing 1 vs 1.0
+      rc_tag_cb = fn t, opts ->
+        if is_float(Keyword.fetch!(opts, :tag)), do: Nx.negate(t), else: t
+      end
+
+      rc_tagged_qr = fn x ->
+        {q, r} = Nx.LinAlg.qr(x)
+        tag = if Nx.axis_size(x, 0) == 27, do: 1.0, else: 1
+        out = Nx.runtime_call(Nx.template(Nx.shape(q), :f32), q, [tag: tag], rc_tag_cb)
+        {out, r}
+      end
+
+      assert_raise ArgumentError,
+                   ~r/runtime_call callback, options, or container structure/,
+                   fn ->
+                     DarkFlameMaster.Dynamic.build_graph(
+                       rc_tagged_qr,
+                       [DarkFlameMaster.dyn({:m, 20}, :f32)],
+                       device: :cpu
+                     )
+                   end
+
+      for target <- default_targets() do
+        j_rc = DarkFlameMaster.jit(rc_tagged_qr, device: target, dynamic: [{0, 0, :m}])
+        {out_27, _r27} = j_rc.(eye_27)
+        {out_25, _r25} = j_rc.(eye_25)
+        assert_all_close(out_27[0][0], Nx.tensor(-1.0, type: :f32), atol: 1.0e-5)
+        assert_all_close(out_25[0][0], Nx.tensor(1.0, type: :f32), atol: 1.0e-5)
+      end
+
+      io_tagged_fn = fn x ->
+        tag = if Nx.axis_size(x, 0) == 27, do: 1.0, else: 1
+        Nx.io_call(x, :tag_tap, fn _t -> tag end)
+      end
+
+      assert_raise ArgumentError, ~r/io_call callback or input container structure/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          io_tagged_fn,
+          [DarkFlameMaster.dyn({:m}, :f32)],
+          device: :cpu
+        )
+      end
+
+      # CustomKernel must reject explicit grid_dim: nil or block_dim: nil when :gpu has no :gpu_launch
+      for bad_dims <- [[grid_dim: nil, block_dim: 4], [grid_dim: 1, block_dim: nil]] do
+        assert_raise ArgumentError, ~r/requires :grid_dim and :block_dim/, fn ->
+          DarkFlameMaster.mojo_kernel(
+            [Nx.template({4}, :f32)],
+            Keyword.merge(
+              [
+                name: "explicit_nil_dim",
+                output: Nx.template({4}, :f32),
+                gpu: """
+                def nil_dim_k(inp: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+                    var i = Int(thread_idx.x)
+                    if i < 4:
+                        dst[unsafe_offset=i] = inp[unsafe_offset=i]
+                """
+              ],
+              bad_dims
+            )
+          )
+        end
+      end
+
+      # Dynamic.verify_static_node_attrs! must reject nil-vs-tuple grid_dim/block_dim parity
+      # even when the base probe (m = 18) has nil and a subsequent probe (m = 27) has a tuple/int
+      nil_vs_tuple_grid = fn x ->
+        grid = if rem(Nx.axis_size(x, 0), 2) == 0, do: nil, else: {1, 2}
+
+        DarkFlameMaster.mojo_kernel([x],
+          name: "nil_vs_tuple_grid",
+          output: Nx.template({4}, :f32),
+          grid_dim: grid,
+          gpu: """
+          def nvt_k(inp: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+              var i = Int(thread_idx.x)
+              if i < 4:
+                  dst[unsafe_offset=i] = inp[unsafe_offset=0]
+          """,
+          gpu_launch:
+            "        ctx[].enqueue_function[nvt_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)\n",
+          fallback: fn _ -> Nx.iota({4}, type: :f32) end
+        )
+      end
+
+      assert_raise ArgumentError, ~r/:grid_dim\/:block_dim\/:shared_mem_bytes presence/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          nil_vs_tuple_grid,
+          [DarkFlameMaster.dyn({:m}, :f32)],
+          device: :gpu
+        )
+      end
+
+      nil_vs_int_block = fn x ->
+        blk = if rem(Nx.axis_size(x, 0), 2) == 0, do: nil, else: 4
+
+        DarkFlameMaster.mojo_kernel([x],
+          name: "nil_vs_int_block",
+          output: Nx.template({4}, :f32),
+          block_dim: blk,
+          gpu: """
+          def nvb_k(inp: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+              var i = Int(thread_idx.x)
+              if i < 4:
+                  dst[unsafe_offset=i] = inp[unsafe_offset=0]
+          """,
+          gpu_launch:
+            "        ctx[].enqueue_function[nvb_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)\n",
+          fallback: fn _ -> Nx.iota({4}, type: :f32) end
+        )
+      end
+
+      assert_raise ArgumentError, ~r/:grid_dim\/:block_dim\/:shared_mem_bytes presence/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          nil_vs_int_block,
+          [DarkFlameMaster.dyn({:m}, :f32)],
+          device: :gpu
+        )
+      end
     end
 
     @tag :gpu

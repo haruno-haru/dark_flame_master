@@ -528,10 +528,28 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
             "        var d_995 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)   \r",
             "        var d_994 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)",
             "        var d_993 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4) # fake , owning=False)",
+            "        var d_991 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr().unsafe_offset(len(\")),\")), 4, owning=False)",
+            "        var d_990 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), len(\", owning=False)#\"), owning=True)",
+            "        var d_989 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4); _ = len(1, owning=False)",
+            "        if True:",
+            "            var d_992 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)",
+            "            _ = d_992.unsafe_ptr()",
+            "        else:",
+            "            var d_992 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)",
+            "            _ = d_992.unsafe_ptr()",
+            "        if True:",
+            "            var d_988 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)",
+            "            _ = d_988.unsafe_ptr()",
+            "        else:",
+            "            var d_988 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr().unsafe_offset(len(\"(\")), 4, owning=False)",
+            "            _ = d_988.unsafe_ptr()",
             "        _ = d_996.unsafe_ptr()",
             "        _ = d_995.unsafe_ptr()",
             "        _ = d_994.unsafe_ptr()",
             "        _ = d_993.unsafe_ptr()",
+            "        _ = d_991.unsafe_ptr()",
+            "        _ = d_990.unsafe_ptr()",
+            "        _ = d_989.unsafe_ptr()",
             "        ctx[].enqueue_function[decl_edge_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)"
           ],
           "\n"
@@ -566,8 +584,36 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert de_src =~
                "var d_993 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4) # fake , owning=False)"
 
+      assert de_src =~
+               "var d_991 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr().unsafe_offset(len(\")),\")), 4, owning=False)"
+
+      assert de_src =~
+               "var d_990 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), len(\", owning=False)#\"), owning=True)"
+
+      assert de_src =~
+               "var d_989 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4); _ = len(1, owning=False)"
+
+      # Duplicate variable names where one branch is unconverted must never rewrite either branch
+      # or strip .unsafe_ptr() from either branch.
+      assert de_src =~
+               "var d_992 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)"
+
+      assert de_src =~
+               "var d_992 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)"
+
+      assert de_src =~
+               "var d_988 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)"
+
+      assert de_src =~
+               "var d_988 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr().unsafe_offset(len(\"(\")), 4, owning=False)"
+
+      assert length(Regex.scan(~r/_ = d_992\.unsafe_ptr\(\)/, de_src)) == 2
+      assert length(Regex.scan(~r/_ = d_988\.unsafe_ptr\(\)/, de_src)) == 2
       assert de_src =~ "_ = d_994.unsafe_ptr()"
       assert de_src =~ "_ = d_993.unsafe_ptr()"
+      assert de_src =~ "_ = d_991.unsafe_ptr()"
+      assert de_src =~ "_ = d_990.unsafe_ptr()"
+      assert de_src =~ "_ = d_989.unsafe_ptr()"
     end
   end
 

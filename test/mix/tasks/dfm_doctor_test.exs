@@ -1110,7 +1110,23 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
             {"bad_target_meta", %{target_meta: :invalid}},
             {"bad_per_entry_target_meta",
              %{entries: %{"old" => "old.so"}, target_meta: %{"old" => :invalid}}},
+            {"bad_entry_dot",
+             %{entries: %{"old" => "."}, target_meta: %{"old" => stale_entry_meta}}},
+            {"bad_entry_dotdot",
+             %{entries: %{"old" => ".."}, target_meta: %{"old" => stale_entry_meta}}},
+            {"bad_entry_target_flags_minimal",
+             %{entries: %{"old" => "old.so"}, target_meta: %{"old" => %{target_flags: :invalid}}}},
+            {"bad_entry_target_flags_full",
+             %{target_meta: %{"stale" => Map.put(stale_entry_meta, :target_flags, :invalid)}}},
+            {"bad_entry_req_cpu_features_improper",
+             %{
+               target_meta: %{
+                 "stale" => Map.put(stale_entry_meta, :required_cpu_features, [:avx | :bad])
+               }
+             }},
             {"bad_runtime_sha256", %{runtime_sha256: :invalid}},
+            {"bad_runtime_required_true_nil_sha",
+             %{runtime_required: true, runtime_sha256: nil, runtime_sha8: nil}},
             {"bad_runtime_required_nil", %{runtime_required: nil}},
             {"bad_runtime_required_str", %{runtime_required: "yes"}},
             {"bad_native_cpu", %{native_host_cpu: "yes"}},
@@ -1139,7 +1155,8 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
       end
 
       # Matching runtime_sha256 directly discriminates the is_boolean(runtime_required) guard:
-      # runtime_required: true preserves "stale", whereas "yes" and nil reset cleanly.
+      # runtime_required: true preserves "stale", whereas "yes", nil, mismatched runtime_sha8,
+      # nil runtime_sha256, "."/".." filenames, and malformed per-entry target_meta reset cleanly.
       matched_rt_sha256 = String.duplicate("b", 64)
       matched_rt_sha8 = binary_part(matched_rt_sha256, 0, 8)
 
@@ -1183,13 +1200,28 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
       preserved_rt = DarkFlameMaster.Toolchain.read_manifest(valid_rt_dir)
       assert preserved_rt.entries == %{"stale" => "libstale.so", "fresh_rt_key" => sample_lib}
 
-      for {label, bad_rt_req} <- [{"str", "yes"}, {"nil", nil}] do
-        bad_rt_dir = Path.join(base, "batch_rt_req_#{label}")
+      for {label, bad_rt_fields} <- [
+            {"req_str", %{runtime_required: "yes"}},
+            {"req_nil", %{runtime_required: nil}},
+            {"nil_sha256", %{runtime_sha256: nil, runtime_sha8: nil}},
+            {"mismatched_sha8", %{runtime_sha8: "00000000"}},
+            {"short_sha256", %{runtime_sha256: "bbbbbbbb", runtime_sha8: "bbbbbbbb"}},
+            {"dot_entry", %{entries: %{"old" => "."}, target_meta: %{"old" => stale_entry_meta}}},
+            {"dotdot_entry",
+             %{entries: %{"old" => ".."}, target_meta: %{"old" => stale_entry_meta}}},
+            {"bad_entry_target_flags_minimal",
+             %{entries: %{"old" => "old.so"}, target_meta: %{"old" => %{target_flags: :invalid}}}},
+            {"bad_entry_empty_meta",
+             %{entries: %{"old" => "old.so"}, target_meta: %{"old" => %{}}}},
+            {"bad_entry_target_flags_full",
+             %{target_meta: %{"stale" => Map.put(stale_entry_meta, :target_flags, :invalid)}}}
+          ] do
+        bad_rt_dir = Path.join(base, "batch_rt_#{label}")
         File.mkdir_p!(bad_rt_dir)
 
         File.write!(
           Path.join(bad_rt_dir, "manifest.etf"),
-          :erlang.term_to_binary(Map.put(base_rt_manifest, :runtime_required, bad_rt_req))
+          :erlang.term_to_binary(Map.merge(base_rt_manifest, bad_rt_fields))
         )
 
         assert :ok ==
@@ -1198,7 +1230,30 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
         written_rt = DarkFlameMaster.Toolchain.read_manifest(bad_rt_dir)
         assert written_rt.entries == %{"fresh_rt_key" => sample_lib}
         assert written_rt.runtime_required == true
+        assert written_rt.runtime_sha256 == matched_rt_sha256
+        assert written_rt.runtime_sha8 == matched_rt_sha8
       end
+
+      # Merging a standalone entry over a runtime_required: true manifest with mismatched
+      # runtime_sha8 must reset cleanly instead of preserving the poisoned runtime_sha8.
+      mismatched_sha8_sa_dir = Path.join(base, "batch_rt_mismatched_sha8_sa")
+      File.mkdir_p!(mismatched_sha8_sa_dir)
+
+      File.write!(
+        Path.join(mismatched_sha8_sa_dir, "manifest.etf"),
+        :erlang.term_to_binary(Map.put(base_rt_manifest, :runtime_sha8, "00000000"))
+      )
+
+      assert :ok ==
+               DarkFlameMaster.Toolchain.write_manifest_batch!(mismatched_sha8_sa_dir, [
+                 fresh_standalone_entry
+               ])
+
+      written_mismatched_sa = DarkFlameMaster.Toolchain.read_manifest(mismatched_sha8_sa_dir)
+      assert written_mismatched_sa.entries == %{"fresh_key" => sample_lib}
+      assert written_mismatched_sa.runtime_required == false
+      assert Map.get(written_mismatched_sa, :runtime_sha8) == nil
+      assert Map.get(written_mismatched_sa, :runtime_sha256) == nil
 
       # lookup_precompiled/3 with unloaded NIF must return {:error, ...} instead of raising
       # on both standalone verification and Linux host libc ABI detection

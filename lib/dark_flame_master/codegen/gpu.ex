@@ -2673,14 +2673,42 @@ defmodule DarkFlameMaster.Codegen.GPU do
          launches,
          extra_d2d_copies
        ) do
+    # Match only convertible `var d_<id> = DeviceBuffer[...](ctx[], ptr, cnt, owning=False)`
+    # lines outside strings/comments and without quotes/hashes in args_str.
+    decl_re =
+      ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|^([ \t]*var[ \t]+)(d_\d+)[ \t]*=[ \t]*DeviceBuffer\[[^\]]+\]\(ctx\[\],[ \t]*([^\n\r#"']+?),[ \t]*owning=False\)([ \t]*(?:#[^\n\r]*)?\r?)$/m
+
     # Find every d_<id> variable that is ever used as a DeviceBuffer (i.e. NOT followed by .unsafe_ptr())
     # outside of its own convertible `var d_<id> = DeviceBuffer[..., owning=False)` declaration LHS.
     strip_decl_lhs = fn src ->
-      Regex.replace(
-        ~r/^([ \t]*var[ \t]+)d_\d+([ \t]*=[ \t]*DeviceBuffer\[[^\]]+\]\(ctx\[\],[ \t]*[^\n#]+?,[ \t]*owning=False\)[ \t]*(?:#[^\n\r]*)?\r?)$/m,
-        src,
-        "\\1__DECL__\\2"
-      )
+      matches = Regex.scan(decl_re, src, return: :index)
+
+      {chunks, pos} =
+        Enum.reduce(matches, {[], 0}, fn
+          [{full_s, full_l}, {p_s, _p_l}, {n_s, n_l}, {a_s, a_l}, {_t_s, _t_l}], {acc, pos}
+          when p_s >= 0 and n_s >= 0 and a_s >= 0 ->
+            args_str = binary_part(src, a_s, a_l)
+
+            case split_first_top_level_arg(args_str) do
+              {:ok, _ptr_expr} ->
+                before = binary_part(src, pos, n_s - pos)
+                after_name = binary_part(src, n_s + n_l, full_s + full_l - (n_s + n_l))
+                {[after_name, "__DECL__", before | acc], full_s + full_l}
+
+              :error ->
+                {acc, pos}
+            end
+
+          _non_decl, state ->
+            state
+        end)
+
+      if chunks == [] do
+        src
+      else
+        tail = binary_part(src, pos, byte_size(src) - pos)
+        [tail | chunks] |> Enum.reverse() |> IO.iodata_to_binary()
+      end
     end
 
     use_blob =
@@ -2705,20 +2733,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
         |> MapSet.new()
       )
 
-    decl_re =
-      ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|^([ \t]*var[ \t]+)(d_\d+)[ \t]*=[ \t]*DeviceBuffer\[[^\]]+\]\(ctx\[\],[ \t]*([^\n#]+?),[ \t]*owning=False\)([ \t]*(?:#[^\n\r]*)?\r?)$/m
-
-    rewrite_decl = fn src, converted_acc ->
+    rewrite_decl = fn src, converted_acc, unconverted_acc ->
       matches = Regex.scan(decl_re, src, return: :index)
 
-      {chunks, pos, converted} =
-        Enum.reduce(matches, {[], 0, converted_acc}, fn
-          [{full_s, full_l}, {p_s, p_l}, {n_s, n_l}, {a_s, a_l}, {t_s, t_l}], {acc, pos, conv}
+      {chunks, pos, converted, unconverted} =
+        Enum.reduce(matches, {[], 0, converted_acc, unconverted_acc}, fn
+          [{full_s, full_l}, {p_s, p_l}, {n_s, n_l}, {a_s, a_l}, {t_s, t_l}],
+          {acc, pos, conv, unconv}
           when p_s >= 0 and n_s >= 0 and a_s >= 0 ->
             name = binary_part(src, n_s, n_l)
 
             if MapSet.member?(needs_dbuf, name) do
-              {acc, pos, conv}
+              {acc, pos, conv, MapSet.put(unconv, name)}
             else
               args_str = binary_part(src, a_s, a_l)
 
@@ -2728,10 +2754,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   trailing = if t_s >= 0 and t_l > 0, do: binary_part(src, t_s, t_l), else: ""
                   before = binary_part(src, pos, full_s - pos)
                   repl = "#{prefix}#{name} = #{ptr_expr}#{trailing}"
-                  {[repl, before | acc], full_s + full_l, MapSet.put(conv, name)}
+                  {[repl, before | acc], full_s + full_l, MapSet.put(conv, name), unconv}
 
                 :error ->
-                  {acc, pos, conv}
+                  {acc, pos, conv, MapSet.put(unconv, name)}
               end
             end
 
@@ -2740,61 +2766,146 @@ defmodule DarkFlameMaster.Codegen.GPU do
         end)
 
       if chunks == [] do
-        {src, converted}
+        {src, converted, unconverted}
       else
         tail = binary_part(src, pos, byte_size(src) - pos)
-        {[tail | chunks] |> Enum.reverse() |> IO.iodata_to_binary(), converted}
+        {[tail | chunks] |> Enum.reverse() |> IO.iodata_to_binary(), converted, unconverted}
       end
     end
 
-    strip_unsafe_ptr = fn src, converted ->
+    strip_unsafe_ptr = fn src, safe_converted ->
       Regex.replace(
         ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|(?<![A-Za-z0-9_.])(d_\d+)\.unsafe_ptr\(\)/,
         src,
         fn
           full, "" -> full
-          full, name -> if MapSet.member?(converted, name), do: name, else: full
+          full, name -> if MapSet.member?(safe_converted, name), do: name, else: full
         end
       )
     end
 
-    {in_views, converted} = rewrite_decl.(in_views, MapSet.new())
-    {primary_out_aliases, converted} = rewrite_decl.(primary_out_aliases, converted)
-    {temp_views, converted} = rewrite_decl.(temp_views, converted)
-    {launches, converted} = rewrite_decl.(launches, converted)
+    {in_views, converted, unconverted} = rewrite_decl.(in_views, MapSet.new(), MapSet.new())
 
-    in_views = strip_unsafe_ptr.(in_views, converted)
-    primary_out_aliases = strip_unsafe_ptr.(primary_out_aliases, converted)
-    temp_views = strip_unsafe_ptr.(temp_views, converted)
-    launches = strip_unsafe_ptr.(launches, converted)
+    {primary_out_aliases, converted, unconverted} =
+      rewrite_decl.(primary_out_aliases, converted, unconverted)
+
+    {temp_views, converted, unconverted} = rewrite_decl.(temp_views, converted, unconverted)
+    {launches, converted, unconverted} = rewrite_decl.(launches, converted, unconverted)
+
+    safe_converted = MapSet.difference(converted, unconverted)
+
+    in_views = strip_unsafe_ptr.(in_views, safe_converted)
+    primary_out_aliases = strip_unsafe_ptr.(primary_out_aliases, safe_converted)
+    temp_views = strip_unsafe_ptr.(temp_views, safe_converted)
+    launches = strip_unsafe_ptr.(launches, safe_converted)
 
     {in_views, primary_out_aliases, temp_views, launches}
   end
 
   defp split_first_top_level_arg(str) do
-    do_split_first_arg(str, 0, 0, [])
+    do_split_first_arg(str, 0, 0, 0, nil, [])
   end
 
-  defp do_split_first_arg(<<>>, _p, _b, _acc), do: :error
+  defp do_split_first_arg(<<>>, 0, 0, 0, first, acc) when is_binary(first) do
+    second = acc |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()
 
-  defp do_split_first_arg(<<",", _rest::binary>>, 0, 0, acc) do
-    {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()}
+    if first != "" and second != "" do
+      {:ok, first}
+    else
+      :error
+    end
   end
 
-  defp do_split_first_arg(<<"(", rest::binary>>, p, b, acc),
-    do: do_split_first_arg(rest, p + 1, b, ["(" | acc])
+  defp do_split_first_arg(<<>>, _p, _b, _br, _first, _acc), do: :error
 
-  defp do_split_first_arg(<<")", rest::binary>>, p, b, acc) when p > 0,
-    do: do_split_first_arg(rest, p - 1, b, [")" | acc])
+  defp do_split_first_arg(<<"\"\"\"", rest::binary>>, p, b, br, first, acc) do
+    case consume_triple_quoted(rest, "\"\"\"", ["\"\"\"" | acc]) do
+      {:ok, after_str, acc2} -> do_split_first_arg(after_str, p, b, br, first, acc2)
+      :error -> :error
+    end
+  end
 
-  defp do_split_first_arg(<<"[", rest::binary>>, p, b, acc),
-    do: do_split_first_arg(rest, p, b + 1, ["[" | acc])
+  defp do_split_first_arg(<<"'''", rest::binary>>, p, b, br, first, acc) do
+    case consume_triple_quoted(rest, "'''", ["'''" | acc]) do
+      {:ok, after_str, acc2} -> do_split_first_arg(after_str, p, b, br, first, acc2)
+      :error -> :error
+    end
+  end
 
-  defp do_split_first_arg(<<"]", rest::binary>>, p, b, acc) when b > 0,
-    do: do_split_first_arg(rest, p, b - 1, ["]" | acc])
+  defp do_split_first_arg(<<"\"", rest::binary>>, p, b, br, first, acc) do
+    case consume_quoted(rest, ?", ["\"" | acc]) do
+      {:ok, after_str, acc2} -> do_split_first_arg(after_str, p, b, br, first, acc2)
+      :error -> :error
+    end
+  end
 
-  defp do_split_first_arg(<<c::utf8, rest::binary>>, p, b, acc),
-    do: do_split_first_arg(rest, p, b, [<<c::utf8>> | acc])
+  defp do_split_first_arg(<<"'", rest::binary>>, p, b, br, first, acc) do
+    case consume_quoted(rest, ?', ["'" | acc]) do
+      {:ok, after_str, acc2} -> do_split_first_arg(after_str, p, b, br, first, acc2)
+      :error -> :error
+    end
+  end
+
+  defp do_split_first_arg(<<",", rest::binary>>, 0, 0, 0, nil, acc) do
+    first = acc |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()
+    do_split_first_arg(rest, 0, 0, 0, first, [])
+  end
+
+  defp do_split_first_arg(<<",", _rest::binary>>, 0, 0, 0, _first, _acc), do: :error
+  defp do_split_first_arg(<<";", _rest::binary>>, 0, 0, 0, _first, _acc), do: :error
+
+  defp do_split_first_arg(<<"(", rest::binary>>, p, b, br, first, acc),
+    do: do_split_first_arg(rest, p + 1, b, br, first, ["(" | acc])
+
+  defp do_split_first_arg(<<")", rest::binary>>, p, b, br, first, acc) when p > 0,
+    do: do_split_first_arg(rest, p - 1, b, br, first, [")" | acc])
+
+  defp do_split_first_arg(<<")", _rest::binary>>, 0, _b, _br, _first, _acc), do: :error
+
+  defp do_split_first_arg(<<"[", rest::binary>>, p, b, br, first, acc),
+    do: do_split_first_arg(rest, p, b + 1, br, first, ["[" | acc])
+
+  defp do_split_first_arg(<<"]", rest::binary>>, p, b, br, first, acc) when b > 0,
+    do: do_split_first_arg(rest, p, b - 1, br, first, ["]" | acc])
+
+  defp do_split_first_arg(<<"]", _rest::binary>>, _p, 0, _br, _first, _acc), do: :error
+
+  defp do_split_first_arg(<<"{", rest::binary>>, p, b, br, first, acc),
+    do: do_split_first_arg(rest, p, b, br + 1, first, ["{" | acc])
+
+  defp do_split_first_arg(<<"}", rest::binary>>, p, b, br, first, acc) when br > 0,
+    do: do_split_first_arg(rest, p, b, br - 1, first, ["}" | acc])
+
+  defp do_split_first_arg(<<"}", _rest::binary>>, _p, _b, 0, _first, _acc), do: :error
+
+  defp do_split_first_arg(<<c::utf8, rest::binary>>, p, b, br, first, acc),
+    do: do_split_first_arg(rest, p, b, br, first, [<<c::utf8>> | acc])
+
+  defp consume_quoted(<<>>, _q, _acc), do: :error
+  defp consume_quoted(<<?\n, _rest::binary>>, _q, _acc), do: :error
+
+  defp consume_quoted(<<"\\", c::utf8, rest::binary>>, q, acc),
+    do: consume_quoted(rest, q, [<<c::utf8>>, "\\" | acc])
+
+  defp consume_quoted(<<q, rest::binary>>, q, acc),
+    do: {:ok, rest, [<<q>> | acc]}
+
+  defp consume_quoted(<<c::utf8, rest::binary>>, q, acc),
+    do: consume_quoted(rest, q, [<<c::utf8>> | acc])
+
+  defp consume_triple_quoted(<<>>, _delim, _acc), do: :error
+
+  defp consume_triple_quoted(<<"\\", c::utf8, rest::binary>>, delim, acc),
+    do: consume_triple_quoted(rest, delim, [<<c::utf8>>, "\\" | acc])
+
+  defp consume_triple_quoted(<<"\"\"\"", rest::binary>>, "\"\"\"", acc),
+    do: {:ok, rest, ["\"\"\"" | acc]}
+
+  defp consume_triple_quoted(<<"'''", rest::binary>>, "'''", acc),
+    do: {:ok, rest, ["'''" | acc]}
+
+  defp consume_triple_quoted(<<c::utf8, rest::binary>>, delim, acc),
+    do: consume_triple_quoted(rest, delim, [<<c::utf8>> | acc])
 
   defp rewrite_cached_launches(launches, [], _device_buf_vars), do: launches
 

@@ -834,8 +834,12 @@ defmodule DarkFlameMaster.ApiSurfaceAndInvariantsTest do
       dir = fresh_tmp_dir("dfm_manifest_serial")
 
       entry_meta = %{
+        standalone: true,
+        effective_target: "--target-triple aarch64-unknown-linux-gnu",
         target_flags: [],
         native_host_cpu: false,
+        apple_metal4_mma: false,
+        required_cpu_features: [],
         os_arch_abi: Toolchain.host_os_arch_abi()
       }
 

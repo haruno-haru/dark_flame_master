@@ -180,7 +180,7 @@ defmodule DarkFlameMaster.CustomKernel do
     shared_mem_bytes = Keyword.get(opts, :shared_mem_bytes)
 
     if is_binary(gpu_src) and is_nil(gpu_launch) do
-      unless Keyword.has_key?(opts, :grid_dim) and Keyword.has_key?(opts, :block_dim) do
+      unless grid_dim != nil and block_dim != nil do
         raise ArgumentError,
               "mojo_kernel/2 with :gpu requires :grid_dim and :block_dim (or provide :gpu_launch)"
       end
