@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <dlfcn.h>
 #include <errno.h>
 #include <erl_nif.h>
@@ -40,6 +42,10 @@
 #define DFM_STACK_THREADS_CAP 16
 #define DFM_DISCRETE_MIN_ALIGN 256
 #define DFM_WORKER_STACK_BYTES (2 * 1024 * 1024)
+#define DFM_LARGE_STACK_MIN_BYTES ((size_t)(2 * 1024 * 1024))
+#define DFM_TRAMPOLINE_STACK_BYTES ((size_t)(4 * 1024 * 1024))
+#define DFM_TRAMPOLINE_MAX_SLOTS 16
+_Static_assert(DFM_TRAMPOLINE_MAX_SLOTS <= 32, "DFM_TRAMPOLINE_MAX_SLOTS exceeds busy_mask width");
 #define DFM_MEM_MODE_AUTO 0
 #define DFM_MEM_MODE_DISCRETE 1
 #define DFM_MEM_MODE_UNIFIED 2
@@ -763,11 +769,11 @@ static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
 /*
  * Process-lifetime Mojo runtime lock & hot-upgrade ABI contract.
  * Bump DFM_NIF_STATE_ABI whenever ANY resource struct layout, dtor contract,
- * DfmRtState, DfmNifPriv, DfmCpuPool, DfmRangeJob, DfmGpuDevice, DfmGpuStream,
- * or synchronization protocol changes.
+ * DfmRtState, DfmNifPriv, DfmCpuPool, DfmStackTrampolinePool, DfmRangeJob,
+ * DfmGpuDevice, DfmGpuStream, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  10u
+#define DFM_NIF_STATE_ABI  11u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -831,6 +837,50 @@ typedef struct {
 } DfmCpuPool;
 
 typedef struct {
+    DfmKernelAbi abi_kind;
+    void *fn_ptr;
+    const uint64_t *inputs;
+    const uint64_t *outputs;
+    uint64_t cpu_ctx_addr;
+    int64_t *dims_ptr;
+    int64_t num_dims;
+    int64_t resolved_threads;
+    long online_cpus;
+    const uint8_t *aff_bytes;
+    size_t aff_len;
+    int32_t rc;
+} DfmTrampolineJob;
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t work_cond;
+    pthread_cond_t done_cond;
+    pthread_t tid;
+    int started;
+    int shutdown;
+    int has_work;
+    int done;
+    _Atomic int worker_exited;
+    DfmTrampolineJob *job;
+} DfmTrampolineSlot;
+
+/*
+ * Orthogonal large-stack worker pool for CPU kernels that require more stack space
+ * than BEAM Dirty CPU scheduler threads provide (e.g. 328 KiB on Linux vs 512 KiB
+ * Mojo linalg.matmul frames). Kept completely separate from DfmCpuPool so kernels
+ * invoked through a trampoline slot retain full parallel DfmCpuPool execution.
+ */
+typedef struct {
+    pthread_mutex_t pool_lock;
+    int shutting_down;
+    int slot_count;
+    uint32_t busy_mask;
+    _Atomic int64_t owner_pid;
+    _Atomic int atexit_ran;
+    DfmTrampolineSlot slots[DFM_TRAMPOLINE_MAX_SLOTS];
+} DfmStackTrampolinePool;
+
+typedef struct {
     pthread_mutex_t lock;
     _Atomic int locked;
     _Atomic int tainted;
@@ -846,6 +896,7 @@ typedef struct {
     size_t gpu_ctx_count;
     size_t gpu_ctx_cap;
     DfmCpuPool cpu_pool;
+    DfmStackTrampolinePool trampoline_pool;
 } DfmRtState;
 
 typedef struct {
@@ -873,6 +924,14 @@ static DfmRtState g_local_rt_state = {
         .sleeping_high = 0,
         .caller_sleeping = 0,
         .job = NULL
+    },
+    .trampoline_pool = {
+        .pool_lock = PTHREAD_MUTEX_INITIALIZER,
+        .shutting_down = 0,
+        .slot_count = 0,
+        .busy_mask = 0,
+        .owner_pid = 0,
+        .atexit_ran = 0
     }
 };
 static _Atomic(DfmRtState *) g_rt_ptr = &g_local_rt_state;
@@ -892,6 +951,31 @@ static inline int is_runtime_locked(void) {
 }
 
 /* ---------------- Common Term & Allocation Helpers ---------------- */
+
+static size_t dfm_effective_stack_size(size_t requested) {
+    size_t sz = requested;
+#ifdef PTHREAD_STACK_MIN
+    long min_stack = (long)PTHREAD_STACK_MIN;
+    if (min_stack > 0 && sz < (size_t)min_stack) {
+        sz = (size_t)min_stack;
+    }
+#endif
+#ifdef _SC_THREAD_STACK_MIN
+    long dyn_min = sysconf(_SC_THREAD_STACK_MIN);
+    if (dyn_min > 0 && sz < (size_t)dyn_min) {
+        sz = (size_t)dyn_min;
+    }
+#endif
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg > 0) {
+        size_t page = (size_t)pg;
+        size_t rem = sz % page;
+        if (rem != 0 && sz <= SIZE_MAX - (page - rem)) {
+            sz += page - rem;
+        }
+    }
+    return sz;
+}
 
 static ERL_NIF_TERM make_bin_len(ErlNifEnv *env, const char *s, size_t len) {
     ERL_NIF_TERM term;
@@ -3629,8 +3713,11 @@ static int dfm_gpu_stream_start(DfmGpuStream *s) {
     if (pthread_attr_init(&attr) != 0) {
         return -1;
     }
-    pthread_attr_setstacksize(&attr, DFM_WORKER_STACK_BYTES);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_attr_setstacksize(&attr, dfm_effective_stack_size(DFM_WORKER_STACK_BYTES)) != 0 ||
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0) {
+        pthread_attr_destroy(&attr);
+        return -1;
+    }
     int rc = pthread_create(&s->worker_tid, &attr, dfm_gpu_stream_worker, s);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
@@ -5378,16 +5465,20 @@ static int run_range_local_stealing(DfmRangeJob *job, int64_t nthreads) {
     }
 
     pthread_attr_t attr;
-    int have_attr = (pthread_attr_init(&attr) == 0);
-    if (have_attr) {
-        pthread_attr_setstacksize(&attr, DFM_WORKER_STACK_BYTES);
-    }
-    for (int64_t t = 1; t < nthreads; t++) {
-        if (pthread_create(&threads[t], have_attr ? &attr : NULL, local_range_worker_entry, job) == 0) {
-            spawned_flags[t] = 1;
+    int have_attr = 0;
+    if (pthread_attr_init(&attr) == 0) {
+        if (pthread_attr_setstacksize(&attr, dfm_effective_stack_size(DFM_WORKER_STACK_BYTES)) == 0) {
+            have_attr = 1;
+        } else {
+            pthread_attr_destroy(&attr);
         }
     }
     if (have_attr) {
+        for (int64_t t = 1; t < nthreads; t++) {
+            if (pthread_create(&threads[t], &attr, local_range_worker_entry, job) == 0) {
+                spawned_flags[t] = 1;
+            }
+        }
         pthread_attr_destroy(&attr);
     }
 
@@ -5495,10 +5586,14 @@ static int dispatch_range_job(
             }
             if (pool->spawned_workers < want_workers) {
                 pthread_attr_t attr;
-                int have_attr = (pthread_attr_init(&attr) == 0);
-                if (have_attr) {
-                    pthread_attr_setstacksize(&attr, DFM_WORKER_STACK_BYTES);
-                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                int have_attr = 0;
+                if (pthread_attr_init(&attr) == 0) {
+                    if (pthread_attr_setstacksize(&attr, dfm_effective_stack_size(DFM_WORKER_STACK_BYTES)) == 0 &&
+                        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0) {
+                        have_attr = 1;
+                    } else {
+                        pthread_attr_destroy(&attr);
+                    }
                 }
                 while (pool->spawned_workers < want_workers) {
                     DfmPoolWorkerInit *init = (DfmPoolWorkerInit *)malloc(sizeof(DfmPoolWorkerInit));
@@ -5645,6 +5740,349 @@ static void dfm_cpu_par_range(
     }
 }
 
+/* ---------------- Large-Stack CPU Trampoline Pool ---------------- */
+
+static size_t dfm_caller_stack_size(void) {
+    static _Thread_local int cached = 0;
+    static _Thread_local size_t cached_size = 0;
+    if (cached) {
+        return cached_size;
+    }
+    size_t sz = 0;
+#if defined(__linux__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        size_t attr_sz = 0;
+        if (pthread_attr_getstacksize(&attr, &attr_sz) == 0) {
+            sz = attr_sz;
+        }
+        pthread_attr_destroy(&attr);
+    }
+#elif defined(__APPLE__)
+    sz = pthread_get_stacksize_np(pthread_self());
+#endif
+    cached_size = sz;
+    cached = 1;
+    return sz;
+}
+
+static void dfm_run_trampoline_job(DfmTrampolineJob *job) {
+#if defined(__linux__)
+    DfmSavedAffinity saved_aff;
+    dfm_enter_cpu_affinity(job->aff_bytes, job->aff_len, &saved_aff);
+#endif
+    if (job->abi_kind == DFM_ABI_RAW) {
+        job->rc = ((dfm_raw_fn)job->fn_ptr)(job->inputs, job->outputs);
+    } else {
+        DfmParExecCtx par_ctx;
+        par_ctx.online_cpus = job->online_cpus;
+        par_ctx.aff_bytes = job->aff_bytes;
+        par_ctx.aff_len = job->aff_len;
+#if defined(__linux__)
+        par_ctx.saved_aff = &saved_aff;
+#endif
+        job->dims_ptr[job->num_dims + 0] = job->resolved_threads;
+        job->dims_ptr[job->num_dims + 1] = (int64_t)(uintptr_t)&dfm_cpu_par_range;
+        job->dims_ptr[job->num_dims + 2] = (int64_t)(uintptr_t)&par_ctx;
+        job->rc = ((dfm_entry_fn)job->fn_ptr)(
+            job->inputs, job->outputs, job->cpu_ctx_addr, job->dims_ptr, job->num_dims
+        );
+    }
+#if defined(__linux__)
+    dfm_leave_cpu_affinity(&saved_aff);
+#endif
+}
+
+static void *dfm_trampoline_worker_entry(void *arg) {
+    DfmTrampolineSlot *slot = (DfmTrampolineSlot *)arg;
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+    pthread_mutex_lock(&slot->lock);
+    for (;;) {
+        while (!slot->has_work && !slot->shutdown) {
+            pthread_cond_wait(&slot->work_cond, &slot->lock);
+        }
+        if (!slot->has_work && slot->shutdown) {
+            break;
+        }
+        DfmTrampolineJob *job = slot->job;
+        slot->has_work = 0;
+        pthread_mutex_unlock(&slot->lock);
+
+        dfm_run_trampoline_job(job);
+
+        pthread_mutex_lock(&slot->lock);
+        slot->done = 1;
+        pthread_cond_signal(&slot->done_cond);
+    }
+    pthread_mutex_unlock(&slot->lock);
+    atomic_store_explicit(&slot->worker_exited, 1, memory_order_release);
+    return NULL;
+}
+
+static void *dfm_trampoline_oneshot_entry(void *arg) {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+    dfm_run_trampoline_job((DfmTrampolineJob *)arg);
+    return NULL;
+}
+
+static int dfm_trampoline_exec_oneshot(DfmTrampolineJob *job) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        return -1;
+    }
+    size_t stack_sz = dfm_effective_stack_size(DFM_TRAMPOLINE_STACK_BYTES);
+    if (pthread_attr_setstacksize(&attr, stack_sz) != 0) {
+        pthread_attr_destroy(&attr);
+        return -1;
+    }
+    pthread_t tid;
+    int rc = pthread_create(&tid, &attr, dfm_trampoline_oneshot_entry, job);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        return -1;
+    }
+    if (pthread_join(tid, NULL) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static pthread_once_t g_trampoline_atexit_once = PTHREAD_ONCE_INIT;
+
+static void dfm_trampoline_atexit_drain(void) {
+    DfmRtState *rt_state = get_rt();
+    DfmStackTrampolinePool *pool = &rt_state->trampoline_pool;
+    int64_t owner = atomic_load_explicit(&pool->owner_pid, memory_order_acquire);
+    if (owner == 0 || owner != (int64_t)getpid()) {
+        return;
+    }
+    if (atomic_exchange_explicit(&pool->atexit_ran, 1, memory_order_acq_rel) != 0) {
+        return;
+    }
+
+    pthread_mutex_lock(&pool->pool_lock);
+    pool->shutting_down = 1;
+    int count = pool->slot_count;
+    int started_flags[DFM_TRAMPOLINE_MAX_SLOTS];
+    for (int i = 0; i < count; i++) {
+        started_flags[i] = pool->slots[i].started;
+    }
+    pthread_mutex_unlock(&pool->pool_lock);
+
+    for (int i = 0; i < count; i++) {
+        if (!started_flags[i]) continue;
+        DfmTrampolineSlot *s = &pool->slots[i];
+        pthread_mutex_lock(&s->lock);
+        s->shutdown = 1;
+        pthread_cond_signal(&s->work_cond);
+        pthread_mutex_unlock(&s->lock);
+    }
+
+    int joined[DFM_TRAMPOLINE_MAX_SLOTS];
+    memset(joined, 0, sizeof(joined));
+    int remaining = 0;
+    for (int i = 0; i < count; i++) {
+        if (started_flags[i]) {
+            remaining++;
+        }
+    }
+
+    for (int wait_ms = 0; remaining > 0 && wait_ms <= 2000; wait_ms++) {
+        for (int i = 0; i < count; i++) {
+            if (!started_flags[i] || joined[i]) continue;
+            DfmTrampolineSlot *s = &pool->slots[i];
+            if (atomic_load_explicit(&s->worker_exited, memory_order_acquire) != 0) {
+                if (pthread_join(s->tid, NULL) == 0) {
+                    joined[i] = 1;
+                }
+                started_flags[i] = 0;
+                remaining--;
+            }
+        }
+        if (remaining > 0 && wait_ms < 2000) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+
+    uint32_t joined_mask = 0;
+    for (int i = 0; i < count; i++) {
+        if (joined[i]) {
+            joined_mask |= (1u << (unsigned)i);
+        }
+    }
+
+    uint32_t destroy_mask = 0;
+    if (joined_mask != 0) {
+        for (int wait_ms = 0; wait_ms <= 200; wait_ms++) {
+            pthread_mutex_lock(&pool->pool_lock);
+            uint32_t busy = pool->busy_mask;
+            uint32_t ready = joined_mask & ~busy & ~destroy_mask;
+            if (ready != 0) {
+                for (int i = 0; i < count; i++) {
+                    if (ready & (1u << (unsigned)i)) {
+                        pool->slots[i].started = 0;
+                    }
+                }
+                destroy_mask |= ready;
+            }
+            int all_ready = (destroy_mask == joined_mask);
+            pthread_mutex_unlock(&pool->pool_lock);
+            if (all_ready) {
+                break;
+            }
+            if (wait_ms < 200) {
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+                nanosleep(&ts, NULL);
+            }
+        }
+        for (int i = 0; i < count; i++) {
+            if (destroy_mask & (1u << (unsigned)i)) {
+                DfmTrampolineSlot *s = &pool->slots[i];
+                pthread_cond_destroy(&s->done_cond);
+                pthread_cond_destroy(&s->work_cond);
+                pthread_mutex_destroy(&s->lock);
+            }
+        }
+    }
+}
+
+static void dfm_register_trampoline_atexit(void) {
+    (void)atexit(dfm_trampoline_atexit_drain);
+}
+
+static int dfm_trampoline_exec(DfmTrampolineJob *job) {
+    if (!g_dfm_priv.pinned) {
+        return dfm_trampoline_exec_oneshot(job);
+    }
+
+    DfmRtState *rt_state = get_rt();
+    DfmStackTrampolinePool *pool = &rt_state->trampoline_pool;
+    int64_t cur_pid = (int64_t)getpid();
+    int64_t owner = atomic_load_explicit(&pool->owner_pid, memory_order_acquire);
+    if (owner == 0) {
+        int64_t expected = 0;
+        if (!atomic_compare_exchange_strong_explicit(
+                &pool->owner_pid, &expected, cur_pid,
+                memory_order_acq_rel, memory_order_acquire)) {
+            owner = expected;
+        } else {
+            owner = cur_pid;
+        }
+    }
+    if (owner != cur_pid) {
+        return dfm_trampoline_exec_oneshot(job);
+    }
+    pthread_once(&g_trampoline_atexit_once, dfm_register_trampoline_atexit);
+
+    int idx = -1;
+    DfmTrampolineSlot *slot = NULL;
+
+    pthread_mutex_lock(&pool->pool_lock);
+    if (pool->shutting_down) {
+        pthread_mutex_unlock(&pool->pool_lock);
+        return dfm_trampoline_exec_oneshot(job);
+    }
+
+    for (int i = 0; i < pool->slot_count; i++) {
+        if (pool->slots[i].started && (pool->busy_mask & (1u << (unsigned)i)) == 0) {
+            pool->busy_mask |= (1u << (unsigned)i);
+            idx = i;
+            slot = &pool->slots[i];
+            break;
+        }
+    }
+
+    if (slot == NULL && pool->slot_count < DFM_TRAMPOLINE_MAX_SLOTS) {
+        int next_idx = pool->slot_count;
+        DfmTrampolineSlot *s = &pool->slots[next_idx];
+        memset(s, 0, sizeof(*s));
+        if (pthread_mutex_init(&s->lock, NULL) != 0) {
+            pthread_mutex_unlock(&pool->pool_lock);
+            return -1;
+        }
+        if (pthread_cond_init(&s->work_cond, NULL) != 0) {
+            pthread_mutex_destroy(&s->lock);
+            pthread_mutex_unlock(&pool->pool_lock);
+            return -1;
+        }
+        if (pthread_cond_init(&s->done_cond, NULL) != 0) {
+            pthread_cond_destroy(&s->work_cond);
+            pthread_mutex_destroy(&s->lock);
+            pthread_mutex_unlock(&pool->pool_lock);
+            return -1;
+        }
+        atomic_init(&s->worker_exited, 0);
+
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0) {
+            pthread_cond_destroy(&s->done_cond);
+            pthread_cond_destroy(&s->work_cond);
+            pthread_mutex_destroy(&s->lock);
+            pthread_mutex_unlock(&pool->pool_lock);
+            return -1;
+        }
+        size_t stack_sz = dfm_effective_stack_size(DFM_TRAMPOLINE_STACK_BYTES);
+        if (pthread_attr_setstacksize(&attr, stack_sz) != 0) {
+            pthread_attr_destroy(&attr);
+            pthread_cond_destroy(&s->done_cond);
+            pthread_cond_destroy(&s->work_cond);
+            pthread_mutex_destroy(&s->lock);
+            pthread_mutex_unlock(&pool->pool_lock);
+            return -1;
+        }
+
+        int crc = pthread_create(&s->tid, &attr, dfm_trampoline_worker_entry, s);
+        pthread_attr_destroy(&attr);
+        if (crc != 0) {
+            pthread_cond_destroy(&s->done_cond);
+            pthread_cond_destroy(&s->work_cond);
+            pthread_mutex_destroy(&s->lock);
+            pthread_mutex_unlock(&pool->pool_lock);
+            return -1;
+        }
+        s->started = 1;
+        pool->slot_count = next_idx + 1;
+        pool->busy_mask |= (1u << (unsigned)next_idx);
+        idx = next_idx;
+        slot = s;
+    }
+    pthread_mutex_unlock(&pool->pool_lock);
+
+    if (slot == NULL) {
+        return dfm_trampoline_exec_oneshot(job);
+    }
+
+    int ran_on_slot = 0;
+    pthread_mutex_lock(&slot->lock);
+    if (!slot->shutdown) {
+        slot->job = job;
+        slot->done = 0;
+        slot->has_work = 1;
+        pthread_cond_signal(&slot->work_cond);
+        while (!slot->done) {
+            pthread_cond_wait(&slot->done_cond, &slot->lock);
+        }
+        slot->job = NULL;
+        slot->done = 0;
+        ran_on_slot = 1;
+    }
+    pthread_mutex_unlock(&slot->lock);
+
+    pthread_mutex_lock(&pool->pool_lock);
+    pool->busy_mask &= ~(1u << (unsigned)idx);
+    pthread_mutex_unlock(&pool->pool_lock);
+
+    if (!ran_on_slot) {
+        return dfm_trampoline_exec_oneshot(job);
+    }
+    return 0;
+}
+
 /*
  * cpu_invoke(cpu_ctx | nil, kernel, inputs, output_sizes, dims_tuple, total_items, num_threads, cpu_ids_bin | nil)
  */
@@ -5725,14 +6163,49 @@ static ERL_NIF_TERM nif_cpu_invoke(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         out_ptrs[j] = (uint64_t)(uintptr_t)buf;
     }
 
+    int needs_trampoline =
+        ((k->abi_kind == DFM_ABI_ENTRY && cpu_ctx_addr != 0) ||
+         k->abi_kind == DFM_ABI_RAW) &&
+        (dfm_caller_stack_size() < DFM_LARGE_STACK_MIN_BYTES);
+
 #if defined(__linux__)
-    if (!(k->abi_kind == DFM_ABI_RANGE && total_items == 0)) {
+    if (!needs_trampoline && !(k->abi_kind == DFM_ABI_RANGE && total_items == 0)) {
         dfm_enter_cpu_affinity(aff_bytes, aff_len, &saved_aff);
     }
 #endif
 
     int32_t rc = 0;
-    if (k->abi_kind == DFM_ABI_RAW) {
+    if (needs_trampoline) {
+        long online_cpus = 0;
+        int64_t resolved_threads = 1;
+        if (k->abi_kind == DFM_ABI_ENTRY) {
+            online_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+            resolved_threads = (int64_t)num_threads;
+            if (online_cpus > 0) {
+                int64_t hw_cap = (int64_t)online_cpus * 2;
+                if (resolved_threads > hw_cap) resolved_threads = hw_cap;
+            }
+            if (resolved_threads < 1) resolved_threads = 1;
+        }
+        DfmTrampolineJob tjob;
+        tjob.abi_kind = k->abi_kind;
+        tjob.fn_ptr = k->fn_ptr;
+        tjob.inputs = in_ptrs;
+        tjob.outputs = out_ptrs;
+        tjob.cpu_ctx_addr = cpu_ctx_addr;
+        tjob.dims_ptr = dims_ptr;
+        tjob.num_dims = num_dims;
+        tjob.resolved_threads = resolved_threads;
+        tjob.online_cpus = online_cpus;
+        tjob.aff_bytes = aff_bytes;
+        tjob.aff_len = aff_len;
+        tjob.rc = 0;
+        if (dfm_trampoline_exec(&tjob) != 0) {
+            result = make_error_binary(env, "failed to create large-stack CPU worker thread");
+            goto out;
+        }
+        rc = tjob.rc;
+    } else if (k->abi_kind == DFM_ABI_RAW) {
         rc = ((dfm_raw_fn)k->fn_ptr)(in_ptrs, out_ptrs);
     } else if (k->abi_kind == DFM_ABI_ENTRY) {
         long online_cpus = sysconf(_SC_NPROCESSORS_ONLN);
