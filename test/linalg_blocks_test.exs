@@ -1252,7 +1252,7 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       table_36 = Nx.iota({36}, type: :f32)
       {a10_30, _} = Nx.Random.normal(Nx.Random.key(778), 0.0, 1.0, shape: {10, 30}, type: :f32)
 
-      assert_raise ArgumentError, fn ->
+      assert_raise ArgumentError, ~r/axis size of 36/, fn ->
         DarkFlameMaster.Dynamic.build_graph(
           composed_qr,
           [DarkFlameMaster.dyn({:m, 30}, :f32), Nx.template({36}, :f32)],
@@ -1266,6 +1266,15 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       assert_all_close(Nx.dot(qht, rt), a10_30, atol: 1.0e-3)
 
       # 2) {:m, 20} + table_36 straddles [18, 27, 31], retries cleanly [22, 29, 33], and serves both regimes
+      {g_tight_20, _schema_20} =
+        DarkFlameMaster.Dynamic.build_graph(
+          composed_qr,
+          [DarkFlameMaster.dyn({:m, 20}, :f32), Nx.template({36}, :f32)],
+          device: :cpu
+        )
+
+      assert Enum.any?(g_tight_20.stages, &match?({:qr, _}, &1))
+
       {a10_20, key_20} =
         Nx.Random.normal(Nx.Random.key(779), 0.0, 1.0, shape: {10, 20}, type: :f32)
 
@@ -1276,6 +1285,78 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       assert qh20a.shape == {10, 10} and r20a.shape == {10, 20} and ts20a.shape == {10}
       assert qh20b.shape == {20, 20} and r20b.shape == {20, 20} and ts20b.shape == {25}
       assert_all_close(Nx.dot(qh20a, r20a), a10_20, atol: 1.0e-3)
+
+      # verify_prior_probes! must return its refined combined DAG: on {:m, 20}, retry probes alone
+      # cannot distinguish ceil((m + 5) / 8) from ceil((m + 6) / 8), whereas retained prior probe
+      # m = 27 distinguishes them (32 -> 4 blocks vs 33 -> 5 blocks).
+      qr_custom_grid = fn x ->
+        {q, r} = Nx.LinAlg.qr(x)
+        m = Nx.axis_size(x, 0)
+        n_in = m + 5
+        n_out = m + 6
+        seed = Nx.iota({n_in}, type: :f32)
+
+        out =
+          DarkFlameMaster.mojo_kernel([seed],
+            name: "qr_prior_probe_grid",
+            output: Nx.template({n_out}, :f32),
+            dynamic_args: [n_in, n_out],
+            grid_dim: div(n_out + 7, 8),
+            block_dim: 8,
+            zero_outputs: true,
+            gpu: """
+            def fill_idx(
+                inp: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                _n_in: Int64,
+                n_out: Int64,
+            ):
+                var i = Int(block_idx.x * block_dim.x + thread_idx.x)
+                if i < Int(n_out):
+                    dst[unsafe_offset=i] = Float32(i) + inp[unsafe_offset=0]
+            """,
+            cpu: """
+            def fill_idx(
+                inp: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                _n_in: Int64,
+                n_out: Int64,
+            ):
+                for i in range(Int(n_out)):
+                    dst[unsafe_offset=i] = Float32(i) + inp[unsafe_offset=0]
+            """,
+            fallback: fn _ -> Nx.iota({n_out}, type: :f32) end
+          )
+
+        {q, r, out}
+      end
+
+      {g_grid, _} =
+        DarkFlameMaster.Dynamic.build_graph(
+          qr_custom_grid,
+          [DarkFlameMaster.dyn({:m, 20}, :f32)],
+          device: :gpu
+        )
+
+      {:custom_kernel, ck_stage} =
+        Enum.find(g_grid.stages, &match?({:custom_kernel, _}, &1))
+
+      assert ck_stage.spec.grid_dim ==
+               %DarkFlameMaster.SymDim.Div{
+                 num: %DarkFlameMaster.SymDim{terms: [{1, [{0, 1}]}, {6, []}]},
+                 den: 8,
+                 mode: :ceil
+               }
+
+      eye_27 = Nx.eye({27, 20}, type: :f32)
+      eye_25 = Nx.eye({25, 20}, type: :f32)
+
+      for target <- default_targets() do
+        j_grid = DarkFlameMaster.jit(qr_custom_grid, device: target, dynamic: [{0, 0, :m}])
+        {_qg27, _rg27, out_g27} = j_grid.(eye_27)
+        assert out_g27.shape == {33}
+        assert_all_close(out_g27, Nx.iota({33}, type: :f32), atol: 1.0e-5)
+      end
 
       # Pre-equivalence straddle throw must retain original probes and check them against final guards:
       # on {:m, 20}, initial probe m=27 traces :negate inside m >= 20, so retry must NOT install a
@@ -1293,15 +1374,38 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
         )
       end
 
-      eye_27 = Nx.eye({27, 20}, type: :f32)
-      eye_25 = Nx.eye({25, 20}, type: :f32)
-
       for target <- default_targets() do
         j_branch = DarkFlameMaster.jit(branch_qr, device: target, dynamic: [{0, 0, :m}])
         {qb27, _rb27} = j_branch.(eye_27)
         {qb25, _rb25} = j_branch.(eye_25)
         assert_all_close(qb27[0][0], Nx.tensor(-1.0, type: :f32), atol: 1.0e-5)
         assert_all_close(qb25[0][0], Nx.tensor(1.0, type: :f32), atol: 1.0e-5)
+      end
+
+      # verify_structural_equivalence! must also reject output container nesting changes ({{q, r}} vs {q, r})
+      nest_qr = fn x ->
+        {q, r} = Nx.LinAlg.qr(x)
+        if Nx.axis_size(x, 0) == 27, do: {{q, r}}, else: {q, r}
+      end
+
+      assert_raise ArgumentError, ~r/computation graph structure changed/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          nest_qr,
+          [DarkFlameMaster.dyn({:m, 20}, :f32)],
+          device: :cpu
+        )
+      end
+
+      for target <- default_targets() do
+        j_nest = DarkFlameMaster.jit(nest_qr, device: target, dynamic: [{0, 0, :m}])
+        res_27 = j_nest.(eye_27)
+        res_25 = j_nest.(eye_25)
+        assert is_tuple(res_27) and tuple_size(res_27) == 1
+        assert {{qn27, rn27}} = res_27
+        assert qn27.shape == {27, 20} and rn27.shape == {20, 20}
+        assert is_tuple(res_25) and tuple_size(res_25) == 2
+        assert {qn25, rn25} = res_25
+        assert qn25.shape == {25, 20} and rn25.shape == {20, 20}
       end
     end
 

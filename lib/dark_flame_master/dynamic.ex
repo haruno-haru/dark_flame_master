@@ -357,7 +357,7 @@ defmodule DarkFlameMaster.Dynamic do
 
     try do
       unified_dag = unify_dags(dags, points, schema)
-      verify_prior_probes!(unified_dag, dags, points, prior_probes, schema)
+      unified_dag = verify_prior_probes!(unified_dag, dags, points, prior_probes, schema)
       {unified_dag, prior_rejected ++ rejected_probes}
     rescue
       e ->
@@ -394,10 +394,10 @@ defmodule DarkFlameMaster.Dynamic do
     if matching_prior != [] do
       matching_points = Enum.map(matching_prior, &elem(&1, 0))
       matching_dags = Enum.map(matching_prior, &elem(&1, 1))
-      _ = unify_dags(dags ++ matching_dags, points ++ matching_points, schema)
+      unify_dags(dags ++ matching_dags, points ++ matching_points, schema)
+    else
+      unified_dag
     end
-
-    :ok
   end
 
   defp straddle_dim_bound(m, n) do
@@ -2007,10 +2007,12 @@ defmodule DarkFlameMaster.Dynamic do
 
   defp verify_structural_equivalence!(dag_base, rest_dags) do
     output_id_set = MapSet.new(dag_base.output_ids)
+    base_output_sig = template_structure_signature(dag_base.output_template)
 
     Enum.each(rest_dags, fn dag ->
       if dag.order != dag_base.order or dag.output_ids != dag_base.output_ids or
-           length(dag.inputs) != length(dag_base.inputs) do
+           length(dag.inputs) != length(dag_base.inputs) or
+           template_structure_signature(dag.output_template) != base_output_sig do
         raise ArgumentError,
               "dynamic compilation failed: computation graph structure changed across probe shapes " <>
                 "(host Elixir control flow such as if/case/cond cannot depend on dynamic dimensions)"

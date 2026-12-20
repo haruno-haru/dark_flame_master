@@ -455,6 +455,8 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
+  defp resolve_dir_spec(_), do: nil
+
   @spec source_key(:cpu | :gpu, String.t()) :: String.t()
   def source_key(device, source) when device in [:cpu, :gpu] and is_binary(source) do
     :crypto.hash(:sha256, [Atom.to_string(device), "|", source])
@@ -580,32 +582,41 @@ defmodule DarkFlameMaster.Toolchain do
   defp manifest_header_matches?(nil, _meta, _dir), do: false
 
   defp manifest_header_matches?(existing, meta, dir) when is_map(existing) do
-    expected_abi = Map.get(meta, :os_arch_abi, host_os_arch_abi())
-    expected_rt = Map.get(meta, :runtime_sha256)
-    existing_rt = Map.get(existing, :runtime_sha256)
-    existing_rt_req? = Map.get(existing, :runtime_required, true)
-    incoming_standalone_only? = Map.get(meta, :standalone_only, false)
+    if plain_map?(existing) and
+         plain_map?(Map.get(existing, :entries)) and
+         plain_map?(Map.get(existing, :target_meta, %{})) and
+         is_boolean(Map.get(existing, :runtime_required, false)) and
+         is_boolean(Map.get(existing, :native_host_cpu, false)) and
+         is_boolean(Map.get(existing, :apple_metal4_mma, false)) do
+      expected_abi = Map.get(meta, :os_arch_abi, host_os_arch_abi())
+      expected_rt = Map.get(meta, :runtime_sha256)
+      existing_rt = Map.get(existing, :runtime_sha256)
+      existing_rt_req? = Map.get(existing, :runtime_required, true)
+      incoming_standalone_only? = Map.get(meta, :standalone_only, false)
 
-    rt_compatible? =
-      cond do
-        is_binary(expected_rt) and is_binary(existing_rt) ->
-          existing_rt == expected_rt
+      rt_compatible? =
+        cond do
+          is_binary(expected_rt) and is_binary(existing_rt) ->
+            existing_rt == expected_rt
 
-        incoming_standalone_only? and existing_rt_req? ->
-          is_binary(existing_rt) and runtime_dir_sha256(dir) == {:ok, existing_rt}
+          incoming_standalone_only? and existing_rt_req? ->
+            is_binary(existing_rt) and runtime_dir_sha256(dir) == {:ok, existing_rt}
 
-        is_nil(expected_rt) and is_binary(existing_rt) ->
-          runtime_dir_sha256(dir) == {:ok, existing_rt}
+          is_nil(expected_rt) and is_binary(existing_rt) ->
+            runtime_dir_sha256(dir) == {:ok, existing_rt}
 
-        true ->
-          true
-      end
+          true ->
+            true
+        end
 
-    Map.get(existing, :version) == 2 and
-      Map.get(existing, :cache_schema) == @cache_schema and
-      Map.get(existing, :nif_abi) == @nif_abi and
-      Map.get(existing, :os_arch_abi) == expected_abi and
-      rt_compatible?
+      Map.get(existing, :version) == 2 and
+        Map.get(existing, :cache_schema) == @cache_schema and
+        Map.get(existing, :nif_abi) == @nif_abi and
+        Map.get(existing, :os_arch_abi) == expected_abi and
+        rt_compatible?
+    else
+      false
+    end
   end
 
   defp build_manifest_entry(device, source, lib_path, semver, apple_fallback_gpu?, meta) do
@@ -720,9 +731,29 @@ defmodule DarkFlameMaster.Toolchain do
                       not (File.regular?(lib_path) and valid_shared_lib_binary?(lib_path)) ->
                         :miss
 
-                      entry_standalone? and not standalone_shared_lib?(lib_path) ->
-                        {:error,
-                         "precompiled standalone kernel #{key} in #{dir} has unexpected non-system dynamic library dependencies"}
+                      entry_standalone? ->
+                        case check_standalone_shared_lib(lib_path, opts) do
+                          :ok ->
+                            {:ok,
+                             %{
+                               path: lib_path,
+                               cached: true,
+                               precompiled: true,
+                               standalone: true,
+                               hash: key,
+                               env_key: Map.get(manifest, :env_key),
+                               runtime_dir: dir,
+                               source_path: nil
+                             }}
+
+                          :non_standalone ->
+                            {:error,
+                             "precompiled standalone kernel #{key} in #{dir} has unexpected non-system dynamic library dependencies"}
+
+                          :nif_not_loaded ->
+                            {:error,
+                             "NIF not loaded; cannot verify precompiled standalone kernel #{key} in #{dir}"}
+                        end
 
                       true ->
                         {:ok,
@@ -730,7 +761,7 @@ defmodule DarkFlameMaster.Toolchain do
                            path: lib_path,
                            cached: true,
                            precompiled: true,
-                           standalone: entry_standalone?,
+                           standalone: false,
                            hash: key,
                            env_key: Map.get(manifest, :env_key),
                            runtime_dir: dir,
@@ -976,8 +1007,9 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  defp check_standalone_shared_lib(lib_path) do
-    check_standalone_with(fn -> standalone_shared_lib?(lib_path) end)
+  defp check_standalone_shared_lib(lib_path, opts \\ []) do
+    checker = Keyword.get(opts, :standalone_checker, &standalone_shared_lib?/1)
+    check_standalone_with(fn -> checker.(lib_path) end)
   end
 
   @doc false

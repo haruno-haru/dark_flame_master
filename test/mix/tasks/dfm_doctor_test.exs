@@ -1049,11 +1049,104 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
 
       assert DarkFlameMaster.Toolchain.read_manifest(struct_entries_dir) == nil
 
+      # write_manifest_batch! over on-disk malformed manifests (target_meta: :invalid, non-boolean flags)
+      # must reset cleanly to base_manifest() instead of raising BadMapError / BadBooleanError
+      for {label, bad_fields} <- [
+            {"bad_target_meta", %{target_meta: :invalid}},
+            {"bad_runtime_required", %{runtime_required: "yes"}},
+            {"bad_native_cpu", %{native_host_cpu: "yes"}},
+            {"bad_metal4_mma", %{apple_metal4_mma: "yes"}}
+          ] do
+        malformed_dir = Path.join(base, "batch_#{label}")
+        File.mkdir_p!(malformed_dir)
+
+        File.write!(
+          Path.join(malformed_dir, "manifest.etf"),
+          :erlang.term_to_binary(
+            Map.merge(
+              %{
+                version: 2,
+                cache_schema: DarkFlameMaster.Toolchain.cache_schema(),
+                nif_abi: DarkFlameMaster.Toolchain.nif_abi(),
+                os_arch_abi: DarkFlameMaster.Toolchain.host_os_arch_abi(),
+                runtime_required: false,
+                entries: %{"stale" => "libstale.so"},
+                target_meta: %{}
+              },
+              bad_fields
+            )
+          )
+        )
+
+        entry = %{
+          key: "fresh_key",
+          filename: sample_lib,
+          device: :cpu,
+          semver: {1, 3, 0},
+          apple_fallback_gpu: false,
+          meta: %{
+            os_arch_abi: DarkFlameMaster.Toolchain.host_os_arch_abi(),
+            standalone: true,
+            effective_target: "--target-triple aarch64-unknown-linux-gnu",
+            target_flags: [],
+            native_host_cpu: false,
+            apple_metal4_mma: false,
+            required_cpu_features: []
+          }
+        }
+
+        assert :ok == DarkFlameMaster.Toolchain.write_manifest_batch!(malformed_dir, [entry])
+        written = DarkFlameMaster.Toolchain.read_manifest(malformed_dir)
+        assert written.entries == %{"fresh_key" => sample_lib}
+        assert is_map(written.target_meta) and not is_struct(written.target_meta)
+        assert written.target_meta["fresh_key"].standalone == true
+        assert is_boolean(written.runtime_required)
+        assert is_boolean(written.native_host_cpu)
+        assert is_boolean(written.apple_metal4_mma)
+      end
+
+      # lookup_precompiled/3 with unloaded NIF must return {:error, ...} instead of raising
+      unloaded_lookup_dir = Path.join(base, "unloaded_nif_lookup")
+      File.mkdir_p!(unloaded_lookup_dir)
+      lookup_src = "// standalone unloaded-nif lookup source\n"
+      lookup_key = DarkFlameMaster.Toolchain.source_key(:cpu, lookup_src)
+
+      write_standalone_manifest!(unloaded_lookup_dir, %{
+        entries: %{lookup_key => sample_lib},
+        target_meta: %{
+          lookup_key => %{
+            device: :cpu,
+            standalone: true,
+            effective_target: "--target-triple aarch64-unknown-linux-gnu",
+            target_flags: [],
+            native_host_cpu: false,
+            apple_metal4_mma: false,
+            required_cpu_features: []
+          }
+        }
+      })
+
+      for checker <- [
+            fn _ -> :erlang.nif_error(:nif_not_loaded) end,
+            fn path -> apply(:dfm_unloaded_nif_mod_for_test, :standalone_shared_lib?, [path]) end
+          ] do
+        assert {:error, msg_unloaded} =
+                 DarkFlameMaster.Toolchain.lookup_precompiled(:cpu, lookup_src,
+                   precompiled_dir: unloaded_lookup_dir,
+                   standalone_checker: checker
+                 )
+
+        assert msg_unloaded =~ "NIF not loaded"
+      end
+
+      # resolve_dir_spec/1 catch-all returns nil for invalid non-string/non-tuple specs
+      assert DarkFlameMaster.Toolchain.precompiled_dir(precompiled_dir: 123) == nil
+
       # Unset HOME/XDG_CACHE_HOME + unloaded NIF geteuid must not crash cache_root or Doctor.run
       with_os_env(
         %{"HOME" => nil, "XDG_CACHE_HOME" => nil, "DFM_CACHE_DIR" => nil},
         fn ->
-          with_app_env([cache_dir: :delete], fn ->
+          with_app_env([cache_dir: :delete, mojo_path: :disabled], fn ->
             undef_uid = fn -> apply(:dfm_unloaded_nif_mod_for_test, :geteuid, []) end
             nif_err_uid = fn -> :erlang.nif_error(:nif_not_loaded) end
 

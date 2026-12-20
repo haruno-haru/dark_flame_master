@@ -2706,32 +2706,29 @@ defmodule DarkFlameMaster.Codegen.GPU do
       )
 
     rewrite_decl = fn src ->
-      src
-      |> String.split("\n")
-      |> Enum.map_join("\n", fn line ->
-        case Regex.run(
-               ~r/\A(\s*var\s+)(d_\d+)\s*=\s*DeviceBuffer\[[^\]]+\]\(ctx\[\],\s*(.+),\s*owning=False\)\z/,
-               line
-             ) do
-          [_, prefix, name, args_str] ->
+      Regex.replace(
+        ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|^([ \t]*var[ \t]+)(d_\d+)[ \t]*=[ \t]*DeviceBuffer\[[^\]]+\]\(ctx\[\],[ \t]*([^\n]+),[ \t]*owning=False\)$/m,
+        src,
+        fn
+          full, "", "", "" ->
+            full
+
+          full, prefix, name, args_str ->
             if MapSet.member?(needs_dbuf, name) do
-              line
+              full
             else
               case split_first_top_level_arg(args_str) do
                 {:ok, ptr_expr} -> "#{prefix}#{name} = #{ptr_expr}"
-                :error -> line
+                :error -> full
               end
             end
-
-          _ ->
-            line
         end
-      end)
+      )
     end
 
     strip_unsafe_ptr = fn src ->
       Regex.replace(
-        ~r/"""(?:\\.|(?!""")[\s\S])*"""|'''(?:\\.|(?!''')[\s\S])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|(?<![A-Za-z0-9_.])(d_\d+)\.unsafe_ptr\(\)/,
+        ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|(?<![A-Za-z0-9_.])(d_\d+)\.unsafe_ptr\(\)/,
         src,
         fn
           full, "" -> full
@@ -5031,8 +5028,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
     inner_e = SymDim.to_mojo_int(inner)
     slices_e = SymDim.to_mojo_int(slices)
 
+    exact_half_arith? =
+      st.scan_op in [:sum, :product] and st.type in [{:f, 16}, {:bf, 16}]
+
     launch =
       cond do
+        exact_half_arith? and SymDim.static_int?(slices) ->
+          grid = div(slices + @block_1d - 1, @block_1d)
+
+          "        ctx[].enqueue_function[_dfm_gpu_cumscan_serial[#{dt}, #{op_code}, #{rev_str}]](d_#{st.input}, d_#{st.out_node}, Int64(#{outer_e}), Int64(#{sl_e}), Int64(#{inner_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
+          |> guard_launch([outer, scan_len, inner])
+
+        exact_half_arith? ->
+          """
+                  var _cs_slc_#{st.id} = #{slices_e}
+                  ctx[].enqueue_function[_dfm_gpu_cumscan_serial[#{dt}, #{op_code}, #{rev_str}]](d_#{st.input}, d_#{st.out_node}, Int64(#{outer_e}), Int64(#{sl_e}), Int64(#{inner_e}), grid_dim=(_cs_slc_#{st.id} + #{@block_1d - 1}) // #{@block_1d}, block_dim=#{@block_1d})
+          """
+          |> String.trim_trailing()
+          |> guard_launch([outer, scan_len, inner])
+
         SymDim.static_int?(scan_len) and SymDim.static_int?(slices) and
           scan_len >= 256 and slices <= 4096 ->
           "        ctx[].enqueue_function[_dfm_gpu_cumscan_block[#{dt}, #{op_code}, #{rev_str}]](d_#{st.input}, d_#{st.out_node}, Int64(#{outer_e}), Int64(#{sl_e}), Int64(#{inner_e}), grid_dim=#{slices_e}, block_dim=256)"
@@ -5278,13 +5292,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     var inc_tot = smem_a[unsafe_offset=tid] if src_a else smem_b[unsafe_offset=tid]
                     if (inc_tot - inc_tot) != Scalar[acc_dt](0):
                         bad_tile = True
-                    if has_carry and tid == active - 1:
-                        var next_c = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](carry, inc_tot)
-                        if (next_c - next_c) != Scalar[acc_dt](0):
-                            bad_tile = True
-                        comptime if scan_op == 1:
-                            if next_c == Scalar[acc_dt](0) and carry != Scalar[acc_dt](0) and inc_tot != Scalar[acc_dt](0):
-                                bad_tile = True
                     if has_pref and (pref - pref) != Scalar[acc_dt](0):
                         bad_tile = True
                     if (s0 - s0) != Scalar[acc_dt](0):
@@ -5347,8 +5354,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
                                 out_ptr[unsafe_offset=base + (p0 + 2) * inn] = s2.cast[dtype]()
                             if cnt > 3:
                                 out_ptr[unsafe_offset=base + (p0 + 3) * inn] = s3.cast[dtype]()
-                    var tile_tot = smem_a[unsafe_offset=active - 1] if src_a else smem_b[unsafe_offset=active - 1]
-                    carry = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](carry, tile_tot) if has_carry else tile_tot
+                    barrier()
+                    if tid == active - 1:
+                        var last_s = s0
+                        if cnt > 1:
+                            last_s = s1
+                        if cnt > 2:
+                            last_s = s2
+                        if cnt > 3:
+                            last_s = s3
+                        smem_a[unsafe_offset=0] = last_s
+                    barrier()
+                    carry = smem_a[unsafe_offset=0]
                     has_carry = True
                     barrier()
             else:
@@ -5369,8 +5386,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
                             out_ptr[unsafe_offset=base + (p0 + 2) * inn] = s2.cast[dtype]()
                         if cnt > 3:
                             out_ptr[unsafe_offset=base + (p0 + 3) * inn] = s3.cast[dtype]()
-                var tile_tot = smem_a[unsafe_offset=active - 1] if src_a else smem_b[unsafe_offset=active - 1]
-                carry = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](carry, tile_tot) if has_carry else tile_tot
+                barrier()
+                if tid == active - 1:
+                    var last_s = s0
+                    if cnt > 1:
+                        last_s = s1
+                    if cnt > 2:
+                        last_s = s2
+                    if cnt > 3:
+                        last_s = s3
+                    smem_a[unsafe_offset=0] = last_s
+                barrier()
+                carry = smem_a[unsafe_offset=0]
                 has_carry = True
                 barrier()
             tile_start += 1024
