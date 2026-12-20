@@ -631,6 +631,92 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
         assert err <= tol,
                "FA #{layout} #{mask} B=#{b} Sq=#{sq} Skv=#{skv} H=#{hq}/#{hkv} D=#{d} #{dt} err=#{err}"
       end
+
+      # Large finite scores near 2.56e38 where s * LOG2E overflows Float32 must not produce NaN
+      unscaled_causal = fn q, k, v ->
+        qt = Nx.transpose(q, axes: [0, 2, 1, 3])
+        kt = Nx.transpose(k, axes: [0, 2, 1, 3])
+        vt = Nx.transpose(v, axes: [0, 2, 1, 3])
+        scores = Nx.dot(qt, [3], [0, 1], kt, [3], [0, 1])
+        mask = Nx.less_equal(Nx.iota({32, 32}, axis: 1), Nx.iota({32, 32}, axis: 0))
+        fill = Nx.Constants.neg_infinity(:f32)
+        masked = Nx.select(Nx.broadcast(mask, {1, 4, 32, 32}, axes: [2, 3]), scores, fill)
+        mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+        ex = Nx.exp(Nx.subtract(masked, mx))
+        probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+        Nx.dot(probs, [3], [0, 1], vt, [2], [0, 1]) |> Nx.transpose(axes: [0, 2, 1, 3])
+      end
+
+      q_hi = Nx.broadcast(Nx.tensor(2.0e18, type: :f32), {1, 32, 4, 64})
+      k_hi = Nx.broadcast(Nx.tensor(2.0e18, type: :f32), {1, 32, 4, 64})
+      v_hi = rand_tensor(777, {1, 32, 4, 64}, :f32, 0.35)
+
+      f_hi =
+        DarkFlameMaster.compile(
+          unscaled_causal,
+          [
+            Nx.template({1, 32, 4, 64}, :f32),
+            Nx.template({1, 32, 4, 64}, :f32),
+            Nx.template({1, 32, 4, 64}, :f32)
+          ],
+          device: :gpu
+        )
+
+      got_hi =
+        f_hi.(
+          Nx.backend_transfer(q_hi, @gpu_backend),
+          Nx.backend_transfer(k_hi, @gpu_backend),
+          Nx.backend_transfer(v_hi, @gpu_backend)
+        )
+        |> Nx.backend_copy(Nx.BinaryBackend)
+
+      assert Nx.to_number(Nx.any(Nx.is_nan(got_hi))) == 0
+      assert Nx.to_number(Nx.any(Nx.is_infinity(got_hi))) == 0
+      ref_hi = ref_eval_f32(unscaled_causal, [q_hi, k_hi, v_hi])
+      assert max_abs_err(got_hi, ref_hi) <= 1.0e-3
+    end
+
+    @tag :gpu
+    test "caps grid_dim.y <= 65535 with grid-stride loops for large batched transpose and small-N dot" do
+      batched_dot_fn = fn a, b -> Nx.dot(a, [1], [0], b, [1], [0]) end
+      small_n_dot_fn = fn a, b -> Nx.dot(a, [1], b, [1]) end
+
+      batched_src =
+        DarkFlameMaster.to_mojo(
+          batched_dot_fn,
+          [Nx.template({65_536, 9, 9}, :f32), Nx.template({65_536, 9, 1}, :f32)],
+          device: :gpu
+        )
+
+      small_n_src =
+        DarkFlameMaster.to_mojo(
+          small_n_dot_fn,
+          [Nx.template({1_048_561, 2}, :f32), Nx.template({3, 2}, :f32)],
+          device: :gpu
+        )
+
+      assert batched_src =~ "_dfm_gpu_transpose_tiled["
+      assert small_n_src =~ "_dfm_gpu_small_n_gemm["
+
+      for src <- [batched_src, small_n_src] do
+        for [_, y_str] <- Regex.scan(~r/grid_dim=\([^,]+,\s*(\d+)/, src) do
+          assert String.to_integer(y_str) <= 65_535
+        end
+      end
+
+      assert small_n_src =~ "min("
+
+      a_b = rand_tensor(801, {65_536, 9, 9}, :f32, 0.2)
+      b_b = rand_tensor(802, {65_536, 9, 1}, :f32, 0.2)
+      got_b = DarkFlameMaster.jit(batched_dot_fn, device: :gpu).(a_b, b_b)
+      ref_b = Nx.Defn.jit_apply(batched_dot_fn, [a_b, b_b], compiler: Nx.Defn.Evaluator)
+      assert max_abs_err(got_b, ref_b) <= 1.0e-4
+
+      a_s = rand_tensor(803, {1_048_561, 2}, :f32, 0.2)
+      b_s = rand_tensor(804, {3, 2}, :f32, 0.2)
+      got_s = DarkFlameMaster.jit(small_n_dot_fn, device: :gpu).(a_s, b_s)
+      ref_s = Nx.Defn.jit_apply(small_n_dot_fn, [a_s, b_s], compiler: Nx.Defn.Evaluator)
+      assert max_abs_err(got_s, ref_s) <= 1.0e-4
     end
   end
 end

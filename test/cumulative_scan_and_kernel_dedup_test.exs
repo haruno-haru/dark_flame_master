@@ -387,6 +387,14 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
 
       attn_mojo = DarkFlameMaster.to_mojo(&DedupOps.stack_4_attn/2, [x_a, layers], device: :gpu)
       assert length(Regex.scan(~r/^def _gpu_dispatch_dedup_/m, attn_mojo)) >= 1
+      assert attn_mojo =~ "mut _fa_w: Atomic[Int32]"
+
+      warmed_args =
+        Regex.scan(~r/st\[\]\._fa_warmed_(\d+)/, attn_mojo)
+        |> Enum.map(fn [_, id] -> id end)
+        |> Enum.uniq()
+
+      assert length(warmed_args) == 4
 
       ref_a = ref_eval(&DedupOps.stack_4_attn/2, [x_a, layers])
 
@@ -398,6 +406,28 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
         ).(x_a, layers)
 
       assert_all_close(gpu_a, ref_a, 2.0e-3)
+    end
+  end
+
+  describe "GPU Metal device barrier and rewriter hygiene" do
+    test "emits device-memory barrier helper across CTA LinAlg kernels" do
+      a4 = Nx.template({4, 4}, :f32)
+      b4 = Nx.template({4, 2}, :f32)
+
+      for {fun, args} <- [
+            {&Nx.LinAlg.cholesky/1, [a4]},
+            {&Nx.LinAlg.lu/1, [a4]},
+            {&Nx.LinAlg.solve/2, [a4, b4]},
+            {&Nx.LinAlg.determinant/1, [a4]},
+            {&Nx.LinAlg.qr/1, [a4]},
+            {&Nx.LinAlg.svd/1, [a4]}
+          ] do
+        src = DarkFlameMaster.to_mojo(fun, args, device: :gpu)
+        assert src =~ "def _dfm_gpu_device_barrier():"
+        assert src =~ "is_apple_gpu()"
+        assert src =~ "fence()"
+        assert src =~ "_dfm_gpu_device_barrier()"
+      end
     end
   end
 end

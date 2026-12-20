@@ -134,6 +134,15 @@ defmodule DarkFlameMaster.MoeGatherMatMulTest do
 
       Nx.as_type(Nx.as_type(a, :f32) + Nx.as_type(b, :f32), Nx.type(x))
     end
+
+    defn disjoint_slice_gathers(x, w1, w2, rhs_idx_all) do
+      half = div(elem(Nx.shape(rhs_idx_all), 0), 2)
+      idx1 = Nx.slice_along_axis(rhs_idx_all, 0, half, axis: 0)
+      idx2 = Nx.slice_along_axis(rhs_idx_all, half, half, axis: 0)
+      a = Quantization.gather_matmul(x, w1, idx1)
+      b = Quantization.gather_matmul(x, w2, idx2)
+      {a, b}
+    end
   end
 
   defp rand_tensor(seed, shape, type, scale \\ 0.35) do
@@ -1620,6 +1629,88 @@ defmodule DarkFlameMaster.MoeGatherMatMulTest do
       got_c = jit_s.(to_gpu(x), to_gpu(w1), to_gpu(w2), to_gpu(corrupt_rhs), to_gpu(lhs_idx))
       ref_c = eval_s.(x, w1, w2, corrupt_rhs, lhs_idx)
       assert_close(got_c, ref_c, 6.0e-2, 4.0e-2)
+    end
+
+    @tag :gpu
+    test "keeps disjoint view_alias index slices separate in shared MoE sort and guards f16 MMA weight overflow" do
+      # Disjoint slices indices[0..63] and indices[64..127] must not share a sort schedule
+      e = 8
+      m = 64
+      w1 = fast_random_qw(3201, {e, 64, 64}, :bf16, 4, 64, :affine)
+      w2 = fast_random_qw(3202, {e, 64, 64}, :bf16, 4, 64, :affine)
+      x = rand_tensor(3203, {m, 64}, :bf16, 0.35)
+
+      idx_first = Nx.tensor(Enum.map(0..(m - 1), &rem(&1, 4)), type: :s32) |> Nx.reshape({m, 1})
+
+      idx_second =
+        Nx.tensor(Enum.map(0..(m - 1), &(4 + rem(&1, 4))), type: :s32) |> Nx.reshape({m, 1})
+
+      idx_all = Nx.concatenate([idx_first, idx_second], axis: 0)
+
+      src =
+        DarkFlameMaster.to_mojo(&MoeOps.disjoint_slice_gathers/4, [x, w1, w2, idx_all],
+          device: :gpu
+        )
+
+      assert length(Regex.scan(~r/_dfm_gpu_moe_sort_1cta\[/, src)) >= 2
+
+      jit_d = DarkFlameMaster.jit(&MoeOps.disjoint_slice_gathers/4, device: :gpu)
+      eval_d = Nx.Defn.jit(&MoeOps.disjoint_slice_gathers/4, compiler: Nx.Defn.Evaluator)
+      {ga, gb} = jit_d.(to_gpu(x), to_gpu(w1), to_gpu(w2), to_gpu(idx_all))
+      {ra, rb} = eval_d.(x, w1, w2, idx_all)
+      assert_close(ga, ra, 6.0e-2, 4.0e-2)
+      assert_close(gb, rb, 6.0e-2, 4.0e-2)
+
+      # Large f16 scale where nibble * scale overflows Float16 (15 * 16384 = 245760 > 65504)
+      # while x * w remains finite in Float16
+      packed = Nx.broadcast(Nx.tensor(0xFFFFFFFF, type: :u32), {2, 64, 8})
+      scales = Nx.broadcast(Nx.tensor(16384.0, type: :f16), {2, 64, 1})
+      biases = Nx.broadcast(Nx.tensor(0.0, type: :f16), {2, 64, 1})
+
+      qw_large = %DarkFlameMaster.QuantizedWeight{
+        packed: packed,
+        scales: scales,
+        biases: biases,
+        shape: {2, 64, 64},
+        type: {:f, 16},
+        bits: 4,
+        group_size: 64,
+        mode: :affine
+      }
+
+      x_small =
+        Nx.concatenate(
+          [
+            Nx.broadcast(Nx.tensor(1.0 / 64.0, type: :f16), {64, 1}),
+            Nx.broadcast(Nx.tensor(0.0, type: :f16), {64, 63})
+          ],
+          axis: 1
+        )
+
+      rhs_big = Nx.broadcast(Nx.tensor(0, type: :s32), {64, 1})
+      jit_ovf = DarkFlameMaster.jit(&MoeOps.gather_unsorted/3, device: :gpu)
+      got_ovf = jit_ovf.(to_gpu(x_small), to_gpu(qw_large), to_gpu(rhs_big))
+      ref_ovf = Quantization.gather_matmul(x_small, qw_large, rhs_big)
+      got_ovf_cpu = Nx.backend_copy(got_ovf, Nx.BinaryBackend)
+      assert Nx.to_number(Nx.any(Nx.is_nan(got_ovf_cpu))) == 0
+      assert Nx.to_number(Nx.any(Nx.is_infinity(got_ovf_cpu))) == 0
+      assert_close(got_ovf_cpu, ref_ovf, 64.0, 1.0e-2)
+
+      # Verify top_k uses Int64 rows and sorted_scan uses shared s_off + device barrier
+      topk_src =
+        DarkFlameMaster.to_mojo(
+          fn t -> MoeOps.topk_raw(t, k: 4) end,
+          [Nx.template({4, 32}, :f32)],
+          device: :gpu
+        )
+
+      assert topk_src =~ "rows: Int64"
+
+      sorted_src =
+        DarkFlameMaster.to_mojo(&MoeOps.gather_sorted/3, [x, w1, idx_first], device: :gpu)
+
+      assert sorted_src =~ "var s_off = stack_allocation[513, Int32"
+      assert sorted_src =~ "_dfm_gpu_device_barrier()"
     end
   end
 end
