@@ -518,6 +518,56 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
         |> Enum.join("\n")
 
       refute cq_code_only =~ ~r/\bd_\d+\.unsafe_ptr\(\)/
+
+      # DeviceBuffer declarations with trailing spaces, inline # comments, or CRLF convert cleanly,
+      # while unconverted DeviceBuffer declarations never have their .unsafe_ptr() stripped.
+      decl_edge_launch =
+        Enum.join(
+          [
+            "        var d_996 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)   # trailing comment\r",
+            "        var d_995 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)   \r",
+            "        var d_994 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)",
+            "        var d_993 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4) # fake , owning=False)",
+            "        _ = d_996.unsafe_ptr()",
+            "        _ = d_995.unsafe_ptr()",
+            "        _ = d_994.unsafe_ptr()",
+            "        _ = d_993.unsafe_ptr()",
+            "        ctx[].enqueue_function[decl_edge_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)"
+          ],
+          "\n"
+        )
+
+      custom_decl_edges = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "launch_decl_edges",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def decl_edge_k(x: Pointer[Float32, MutAnyOrigin], out: Pointer[Float32, MutAnyOrigin]):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  out[unsafe_offset=tid] = x[unsafe_offset=tid]
+          """,
+          gpu_launch: decl_edge_launch,
+          fallback: fn t -> t end
+        )
+      end
+
+      de_src = DarkFlameMaster.to_mojo(custom_decl_edges, [Nx.template({4}, :f32)], device: :gpu)
+      assert de_src =~ "var d_996 = in_0.unsafe_ptr()   # trailing comment"
+      assert de_src =~ "var d_995 = in_0.unsafe_ptr()   "
+      assert de_src =~ "_ = d_996\n"
+      assert de_src =~ "_ = d_995\n"
+      refute de_src =~ "d_996.unsafe_ptr()"
+      refute de_src =~ "d_995.unsafe_ptr()"
+
+      assert de_src =~
+               "var d_994 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)"
+
+      assert de_src =~
+               "var d_993 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4) # fake , owning=False)"
+
+      assert de_src =~ "_ = d_994.unsafe_ptr()"
+      assert de_src =~ "_ = d_993.unsafe_ptr()"
     end
   end
 
@@ -578,6 +628,7 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       x_f32_ovf = Nx.tensor(f32_ovf_vals, type: :f32)
       f32_scan_src = DarkFlameMaster.to_mojo(&ScanOps.cumsum_last/1, [x_f32_ovf], device: :gpu)
       assert f32_scan_src =~ "compile_function[_dfm_gpu_cumscan_block["
+      assert f32_scan_src =~ "var next_c = _dfm_gpu_scan_comb["
       assert f32_scan_src =~ "var do_serial = smem_bad[unsafe_offset=0] != Int32(0)"
       assert f32_scan_src =~ "if do_serial:"
       assert f32_scan_src =~ "smem_a[unsafe_offset=0] = last_s"
@@ -612,7 +663,50 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert Enum.slice(Nx.to_flat_list(got_f32_carry), 1020..1024) ==
                Enum.slice(Nx.to_flat_list(cpu_f32_carry), 1020..1024)
 
-      # Exact f16/bf16 :sum/:product serial GPU routing: bit-for-bit Nx/CPU parity across all lengths
+      # Multi-tile f32 FLT_MAX cross-tile reassociation: next_c check triggers serial replay so
+      # index 1028 overflows to +Inf matching CPU instead of reassociating to finite FLT_MAX
+      half_ulp_flt_max = :math.pow(2.0, 103)
+
+      f32_fltmax_vals =
+        [3.4028235e38] ++
+          List.duplicate(0.0, 1023) ++
+          [0.0, -3.0 * half_ulp_flt_max, 2.0 * half_ulp_flt_max, 0.0, 2.0 * half_ulp_flt_max]
+
+      x_f32_fltmax = Nx.tensor(f32_fltmax_vals, type: :f32)
+      got_f32_fltmax = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :gpu).(x_f32_fltmax)
+      cpu_f32_fltmax = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :cpu).(x_f32_fltmax)
+
+      assert Nx.to_flat_list(Nx.is_infinity(got_f32_fltmax)) ==
+               Nx.to_flat_list(Nx.is_infinity(cpu_f32_fltmax))
+
+      assert Enum.slice(Nx.to_flat_list(Nx.is_infinity(got_f32_fltmax)), 1024..1028) ==
+               [0, 0, 0, 0, 1]
+
+      # Multi-tile f32 cumprod (len = 1033) on _dfm_gpu_cumscan_block: Hillis-Steele underflow of
+      # 1e-30 * 1e-30 -> 0.0 in tile 1 must trigger serial replay with tile 0 carry (1e30 -> 1e-30)
+      f32_prod_1033_vals =
+        [1.0e30] ++
+          List.duplicate(1.0, 1023) ++
+          [1.0e-30, 1.0, 1.0, 1.0, 1.0e-30, 1.0, 1.0, 1.0, 1.0]
+
+      x_f32_prod_1033 = Nx.tensor(f32_prod_1033_vals, type: :f32)
+
+      f32_prod_src =
+        DarkFlameMaster.to_mojo(&ScanOps.cumprod_last/1, [x_f32_prod_1033], device: :gpu)
+
+      assert f32_prod_src =~ "compile_function[_dfm_gpu_cumscan_block["
+
+      got_f32_prod_1033 =
+        DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :gpu).(x_f32_prod_1033)
+
+      cpu_f32_prod_1033 =
+        DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :cpu).(x_f32_prod_1033)
+
+      assert abs(Nx.to_number(got_f32_prod_1033[1024]) - 1.0) < 1.0e-5
+      assert abs(Nx.to_number(got_f32_prod_1033[1032]) - 1.0e-30) < 1.0e-35
+      assert Nx.to_flat_list(got_f32_prod_1033) == Nx.to_flat_list(cpu_f32_prod_1033)
+
+      # Exact f16/bf16 :sum/:product serial GPU routing: CPU/GPU sequential IEEE-754 parity across all lengths
       vals_256 = [60_000.0, 0.0, 0.0, 0.0, 60_000.0, -60_000.0] ++ List.duplicate(0.0, 250)
       x_256 = Nx.tensor(vals_256, type: :f16)
       scan_src = DarkFlameMaster.to_mojo(&ScanOps.cumsum_last/1, [x_256], device: :gpu)

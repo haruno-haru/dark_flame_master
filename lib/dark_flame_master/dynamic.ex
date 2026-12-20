@@ -2012,7 +2012,7 @@ defmodule DarkFlameMaster.Dynamic do
     Enum.each(rest_dags, fn dag ->
       if dag.order != dag_base.order or dag.output_ids != dag_base.output_ids or
            length(dag.inputs) != length(dag_base.inputs) or
-           template_structure_signature(dag.output_template) != base_output_sig do
+           template_structure_signature(dag.output_template) !== base_output_sig do
         raise ArgumentError,
               "dynamic compilation failed: computation graph structure changed across probe shapes " <>
                 "(host Elixir control flow such as if/case/cond cannot depend on dynamic dimensions)"
@@ -2127,7 +2127,7 @@ defmodule DarkFlameMaster.Dynamic do
 
   defp verify_static_node_attrs!(%{op: :io_call} = nb, %{op: :io_call} = no) do
     if nb.callback_spec != no.callback_spec or
-         template_structure_signature(nb.in_template) !=
+         template_structure_signature(nb.in_template) !==
            template_structure_signature(no.in_template) do
       raise ArgumentError,
             "dynamic compilation failed: io_call callback or input container structure changed across probe shapes"
@@ -2136,9 +2136,9 @@ defmodule DarkFlameMaster.Dynamic do
 
   defp verify_static_node_attrs!(%{op: :runtime_call} = nb, %{op: :runtime_call} = no) do
     if nb.callback != no.callback or nb.rc_opts != no.rc_opts or
-         template_structure_signature(nb.in_template) !=
+         template_structure_signature(nb.in_template) !==
            template_structure_signature(no.in_template) or
-         template_structure_signature(nb.out_template) !=
+         template_structure_signature(nb.out_template) !==
            template_structure_signature(no.out_template) do
       raise ArgumentError,
             "dynamic compilation failed: runtime_call callback, options, or container structure changed across probe shapes"
@@ -2939,6 +2939,15 @@ defmodule DarkFlameMaster.Dynamic do
       t when is_tuple(t) ->
         rank = tuple_size(t)
 
+        unless Enum.all?(dims, fn
+                 {:ceil_div, _, _} -> false
+                 d when is_tuple(d) -> tuple_size(d) == rank
+                 _ -> false
+               end) do
+          raise ArgumentError,
+                "custom kernel #{label} tuple rank changed across probe shapes (#{inspect(dims)})"
+        end
+
         for ax <- 0..(rank - 1)//1 do
           vals = Enum.map(dims, &elem(&1, ax))
           unify_launch_dim_elem!(vals, points, candidates, block_x, "#{label}[#{ax}]")
@@ -2963,6 +2972,11 @@ defmodule DarkFlameMaster.Dynamic do
         SymDim.ceil_div(sym_n, d)
 
       _ ->
+        unless Enum.all?(vals, &is_integer/1) do
+          raise ArgumentError,
+                "custom kernel #{label} representation changed across probe shapes (#{inspect(vals)})"
+        end
+
         case SymDim.solve_integer(vals, points) do
           {:ok, sym} ->
             sym

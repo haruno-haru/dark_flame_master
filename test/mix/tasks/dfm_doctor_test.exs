@@ -1049,11 +1049,70 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
 
       assert DarkFlameMaster.Toolchain.read_manifest(struct_entries_dir) == nil
 
-      # write_manifest_batch! over on-disk malformed manifests (target_meta: :invalid, non-boolean flags)
-      # must reset cleanly to base_manifest() instead of raising BadMapError / BadBooleanError
+      # write_manifest_batch! over on-disk malformed manifests (corrupted top-level or per-entry
+      # target_meta, non-binary runtime_sha256, non-boolean flags) must reset cleanly to
+      # base_manifest() while valid matching manifests preserve existing entries
+      stale_entry_meta = %{
+        device: :cpu,
+        standalone: true,
+        effective_target: "--target-triple aarch64-unknown-linux-gnu",
+        target_flags: [],
+        native_host_cpu: false,
+        apple_metal4_mma: false,
+        required_cpu_features: []
+      }
+
+      base_valid_standalone = %{
+        version: 2,
+        cache_schema: DarkFlameMaster.Toolchain.cache_schema(),
+        nif_abi: DarkFlameMaster.Toolchain.nif_abi(),
+        os_arch_abi: DarkFlameMaster.Toolchain.host_os_arch_abi(),
+        runtime_required: false,
+        entries: %{"stale" => "libstale.so"},
+        target_meta: %{"stale" => stale_entry_meta}
+      }
+
+      fresh_standalone_entry = %{
+        key: "fresh_key",
+        filename: sample_lib,
+        device: :cpu,
+        semver: {1, 3, 0},
+        apple_fallback_gpu: false,
+        meta: %{
+          os_arch_abi: DarkFlameMaster.Toolchain.host_os_arch_abi(),
+          standalone: true,
+          effective_target: "--target-triple aarch64-unknown-linux-gnu",
+          target_flags: [],
+          native_host_cpu: false,
+          apple_metal4_mma: false,
+          required_cpu_features: []
+        }
+      }
+
+      # Positive control: valid standalone manifest preserves "stale" alongside "fresh_key"
+      valid_sa_dir = Path.join(base, "batch_valid_standalone")
+      File.mkdir_p!(valid_sa_dir)
+
+      File.write!(
+        Path.join(valid_sa_dir, "manifest.etf"),
+        :erlang.term_to_binary(base_valid_standalone)
+      )
+
+      assert :ok ==
+               DarkFlameMaster.Toolchain.write_manifest_batch!(valid_sa_dir, [
+                 fresh_standalone_entry
+               ])
+
+      preserved_sa = DarkFlameMaster.Toolchain.read_manifest(valid_sa_dir)
+      assert preserved_sa.entries == %{"stale" => "libstale.so", "fresh_key" => sample_lib}
+
       for {label, bad_fields} <- [
             {"bad_target_meta", %{target_meta: :invalid}},
-            {"bad_runtime_required", %{runtime_required: "yes"}},
+            {"bad_per_entry_target_meta",
+             %{entries: %{"old" => "old.so"}, target_meta: %{"old" => :invalid}}},
+            {"bad_runtime_sha256", %{runtime_sha256: :invalid}},
+            {"bad_runtime_required_nil", %{runtime_required: nil}},
+            {"bad_runtime_required_str", %{runtime_required: "yes"}},
             {"bad_native_cpu", %{native_host_cpu: "yes"}},
             {"bad_metal4_mma", %{apple_metal4_mma: "yes"}}
           ] do
@@ -1062,40 +1121,14 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
 
         File.write!(
           Path.join(malformed_dir, "manifest.etf"),
-          :erlang.term_to_binary(
-            Map.merge(
-              %{
-                version: 2,
-                cache_schema: DarkFlameMaster.Toolchain.cache_schema(),
-                nif_abi: DarkFlameMaster.Toolchain.nif_abi(),
-                os_arch_abi: DarkFlameMaster.Toolchain.host_os_arch_abi(),
-                runtime_required: false,
-                entries: %{"stale" => "libstale.so"},
-                target_meta: %{}
-              },
-              bad_fields
-            )
-          )
+          :erlang.term_to_binary(Map.merge(base_valid_standalone, bad_fields))
         )
 
-        entry = %{
-          key: "fresh_key",
-          filename: sample_lib,
-          device: :cpu,
-          semver: {1, 3, 0},
-          apple_fallback_gpu: false,
-          meta: %{
-            os_arch_abi: DarkFlameMaster.Toolchain.host_os_arch_abi(),
-            standalone: true,
-            effective_target: "--target-triple aarch64-unknown-linux-gnu",
-            target_flags: [],
-            native_host_cpu: false,
-            apple_metal4_mma: false,
-            required_cpu_features: []
-          }
-        }
+        assert :ok ==
+                 DarkFlameMaster.Toolchain.write_manifest_batch!(malformed_dir, [
+                   fresh_standalone_entry
+                 ])
 
-        assert :ok == DarkFlameMaster.Toolchain.write_manifest_batch!(malformed_dir, [entry])
         written = DarkFlameMaster.Toolchain.read_manifest(malformed_dir)
         assert written.entries == %{"fresh_key" => sample_lib}
         assert is_map(written.target_meta) and not is_struct(written.target_meta)
@@ -1105,7 +1138,70 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
         assert is_boolean(written.apple_metal4_mma)
       end
 
+      # Matching runtime_sha256 directly discriminates the is_boolean(runtime_required) guard:
+      # runtime_required: true preserves "stale", whereas "yes" and nil reset cleanly.
+      matched_rt_sha256 = String.duplicate("b", 64)
+      matched_rt_sha8 = binary_part(matched_rt_sha256, 0, 8)
+
+      fresh_rt_entry = %{
+        key: "fresh_rt_key",
+        filename: sample_lib,
+        device: :cpu,
+        semver: {1, 3, 0},
+        apple_fallback_gpu: false,
+        meta: %{
+          os_arch_abi: DarkFlameMaster.Toolchain.host_os_arch_abi(),
+          standalone: false,
+          runtime_sha256: matched_rt_sha256,
+          runtime_sha8: matched_rt_sha8,
+          effective_target: "--target-triple aarch64-unknown-linux-gnu",
+          target_flags: [],
+          native_host_cpu: false,
+          apple_metal4_mma: false,
+          required_cpu_features: []
+        }
+      }
+
+      base_rt_manifest =
+        Map.merge(base_valid_standalone, %{
+          runtime_required: true,
+          runtime_sha256: matched_rt_sha256,
+          runtime_sha8: matched_rt_sha8
+        })
+
+      valid_rt_dir = Path.join(base, "batch_valid_rt_sha")
+      File.mkdir_p!(valid_rt_dir)
+
+      File.write!(
+        Path.join(valid_rt_dir, "manifest.etf"),
+        :erlang.term_to_binary(base_rt_manifest)
+      )
+
+      assert :ok ==
+               DarkFlameMaster.Toolchain.write_manifest_batch!(valid_rt_dir, [fresh_rt_entry])
+
+      preserved_rt = DarkFlameMaster.Toolchain.read_manifest(valid_rt_dir)
+      assert preserved_rt.entries == %{"stale" => "libstale.so", "fresh_rt_key" => sample_lib}
+
+      for {label, bad_rt_req} <- [{"str", "yes"}, {"nil", nil}] do
+        bad_rt_dir = Path.join(base, "batch_rt_req_#{label}")
+        File.mkdir_p!(bad_rt_dir)
+
+        File.write!(
+          Path.join(bad_rt_dir, "manifest.etf"),
+          :erlang.term_to_binary(Map.put(base_rt_manifest, :runtime_required, bad_rt_req))
+        )
+
+        assert :ok ==
+                 DarkFlameMaster.Toolchain.write_manifest_batch!(bad_rt_dir, [fresh_rt_entry])
+
+        written_rt = DarkFlameMaster.Toolchain.read_manifest(bad_rt_dir)
+        assert written_rt.entries == %{"fresh_rt_key" => sample_lib}
+        assert written_rt.runtime_required == true
+      end
+
       # lookup_precompiled/3 with unloaded NIF must return {:error, ...} instead of raising
+      # on both standalone verification and Linux host libc ABI detection
       unloaded_lookup_dir = Path.join(base, "unloaded_nif_lookup")
       File.mkdir_p!(unloaded_lookup_dir)
       lookup_src = "// standalone unloaded-nif lookup source\n"
@@ -1138,6 +1234,30 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
 
         assert msg_unloaded =~ "NIF not loaded"
       end
+
+      host_abi_before = DarkFlameMaster.Toolchain.host_os_arch_abi()
+
+      for libc_probe <- [
+            fn -> :erlang.nif_error(:nif_not_loaded) end,
+            fn -> apply(:dfm_unloaded_nif_mod_for_test, :libc_abi, []) end
+          ] do
+        assert {:error, :nif_not_loaded} ==
+                 DarkFlameMaster.Toolchain.fetch_host_os_arch_abi(
+                   os_type: {:unix, :linux},
+                   libc_abi: libc_probe
+                 )
+
+        assert {:error, msg_linux_abi} =
+                 DarkFlameMaster.Toolchain.lookup_precompiled(:cpu, lookup_src,
+                   precompiled_dir: unloaded_lookup_dir,
+                   os_type: {:unix, :linux},
+                   libc_abi: libc_probe
+                 )
+
+        assert msg_linux_abi =~ "NIF not loaded"
+      end
+
+      assert DarkFlameMaster.Toolchain.host_os_arch_abi() == host_abi_before
 
       # resolve_dir_spec/1 catch-all returns nil for invalid non-string/non-tuple specs
       assert DarkFlameMaster.Toolchain.precompiled_dir(precompiled_dir: 123) == nil

@@ -1407,6 +1407,59 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
         assert {qn25, rn25} = res_25
         assert qn25.shape == {25, 20} and rn25.shape == {20, 20}
       end
+
+      # verify_structural_equivalence! must use strict !== on Nx.Container keep: fields (1 vs 1.0)
+      tagged_qr = fn x ->
+        {q, _r} = Nx.LinAlg.qr(x)
+        scale = if Nx.axis_size(x, 0) == 27, do: 1.0, else: 1
+        %DarkFlameMaster.TestSupport.ScaledWeight{weight: q, scale: scale}
+      end
+
+      assert_raise ArgumentError, ~r/computation graph structure changed/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          tagged_qr,
+          [DarkFlameMaster.dyn({:m, 20}, :f32)],
+          device: :cpu
+        )
+      end
+
+      j_tagged = DarkFlameMaster.jit(tagged_qr, device: :cpu, dynamic: [{0, 0, :m}])
+      assert %DarkFlameMaster.TestSupport.ScaledWeight{scale: scale_27} = j_tagged.(eye_27)
+      assert %DarkFlameMaster.TestSupport.ScaledWeight{scale: scale_25} = j_tagged.(eye_25)
+      assert scale_27 === 1.0
+      assert scale_25 === 1
+
+      # unify_launch_dim! must reject differing grid_dim tuple ranks ({1, 1} vs {1, 1, 2})
+      # rather than silently dropping the extra coordinate
+      rank_mismatch_grid = fn x ->
+        {q, r} = Nx.LinAlg.qr(x)
+        grid = if Nx.axis_size(x, 0) == 27, do: {1, 1, 2}, else: {1, 1}
+
+        out =
+          DarkFlameMaster.mojo_kernel([x],
+            name: "launch_dim_rank_mismatch",
+            output: Nx.template({4}, :f32),
+            grid_dim: grid,
+            block_dim: 4,
+            gpu: """
+            def rank_k(inp: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+                var i = Int(thread_idx.x)
+                if i < 4:
+                    dst[unsafe_offset=i] = inp[unsafe_offset=0]
+            """,
+            fallback: fn _ -> Nx.iota({4}, type: :f32) end
+          )
+
+        {q, r, out}
+      end
+
+      assert_raise ArgumentError, ~r/grid_dim tuple rank changed/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          rank_mismatch_grid,
+          [DarkFlameMaster.dyn({:m, 20}, :f32)],
+          device: :gpu
+        )
+      end
     end
 
     @tag :gpu

@@ -307,39 +307,85 @@ defmodule DarkFlameMaster.Toolchain do
 
   @spec host_os_arch_abi() :: String.t()
   def host_os_arch_abi do
-    Coordinator.fetch_or_store({__MODULE__, :host_os_arch_abi}, fn ->
-      os =
-        case :os.type() do
-          {:unix, :darwin} -> "darwin"
-          {:unix, :linux} -> "linux"
-          {:unix, other} -> Atom.to_string(other)
-          {family, _} -> Atom.to_string(family)
-        end
+    case fetch_host_os_arch_abi() do
+      {:ok, abi} ->
+        abi
 
-      arch =
-        case host_arch_atom() do
-          :aarch64 -> "aarch64"
-          :x86_64 -> "x86_64"
-          {:other, raw} -> raw
-        end
+      {:error, :nif_not_loaded} ->
+        raise RuntimeError, "NIF not loaded; cannot determine Linux libc ABI"
+    end
+  end
 
-      abi =
-        case :os.type() do
-          {:unix, :darwin} ->
-            case darwin_major_version() do
-              {:ok, major} -> "macos#{major}"
-              :error -> "macos"
-            end
+  @doc false
+  def fetch_host_os_arch_abi(opts \\ []) when is_list(opts) do
+    if Keyword.has_key?(opts, :os_type) or Keyword.has_key?(opts, :libc_abi) do
+      compute_host_os_arch_abi(opts)
+    else
+      case Coordinator.fetch_or_store({__MODULE__, :host_os_arch_abi}, fn ->
+             case compute_host_os_arch_abi([]) do
+               {:ok, abi} -> {:store, abi}
+               {:error, _} = err -> {:skip, err}
+             end
+           end) do
+        abi when is_binary(abi) -> {:ok, abi}
+        {:error, _} = err -> err
+      end
+    end
+  end
 
-          {:unix, :linux} ->
-            NIF.libc_abi()
+  defp compute_host_os_arch_abi(opts) do
+    os_type = Keyword.get(opts, :os_type, :os.type())
 
-          _ ->
-            "unknown"
-        end
+    os =
+      case os_type do
+        {:unix, :darwin} -> "darwin"
+        {:unix, :linux} -> "linux"
+        {:unix, other} -> Atom.to_string(other)
+        {family, _} -> Atom.to_string(family)
+      end
 
-      {:store, "#{os}-#{arch}-#{abi}"}
-    end)
+    arch =
+      case host_arch_atom() do
+        :aarch64 -> "aarch64"
+        :x86_64 -> "x86_64"
+        {:other, raw} -> raw
+      end
+
+    abi_res =
+      case os_type do
+        {:unix, :darwin} ->
+          case darwin_major_version() do
+            {:ok, major} -> {:ok, "macos#{major}"}
+            :error -> {:ok, "macos"}
+          end
+
+        {:unix, :linux} ->
+          libc_fun = Keyword.get(opts, :libc_abi, &NIF.libc_abi/0)
+          safe_libc_abi_with(libc_fun)
+
+        _ ->
+          {:ok, "unknown"}
+      end
+
+    case abi_res do
+      {:ok, abi} -> {:ok, "#{os}-#{arch}-#{abi}"}
+      {:error, _} = err -> err
+    end
+  end
+
+  @doc false
+  def safe_libc_abi_with(fun) when is_function(fun, 0) do
+    case fun.() do
+      abi when is_binary(abi) and abi != "" -> {:ok, abi}
+      _ -> {:error, :nif_not_loaded}
+    end
+  rescue
+    e ->
+      case e do
+        %UndefinedFunctionError{} -> {:error, :nif_not_loaded}
+        %ErlangError{original: :nif_not_loaded} -> {:error, :nif_not_loaded}
+        _ -> reraise e, __STACKTRACE__
+      end
   end
 
   defp host_arch_atom do
@@ -582,38 +628,71 @@ defmodule DarkFlameMaster.Toolchain do
   defp manifest_header_matches?(nil, _meta, _dir), do: false
 
   defp manifest_header_matches?(existing, meta, dir) when is_map(existing) do
-    if plain_map?(existing) and
-         plain_map?(Map.get(existing, :entries)) and
-         plain_map?(Map.get(existing, :target_meta, %{})) and
-         is_boolean(Map.get(existing, :runtime_required, false)) and
-         is_boolean(Map.get(existing, :native_host_cpu, false)) and
-         is_boolean(Map.get(existing, :apple_metal4_mma, false)) do
-      expected_abi = Map.get(meta, :os_arch_abi, host_os_arch_abi())
-      expected_rt = Map.get(meta, :runtime_sha256)
-      existing_rt = Map.get(existing, :runtime_sha256)
+    if plain_map?(existing) do
+      entries = Map.get(existing, :entries)
+      target_meta = Map.get(existing, :target_meta, %{})
       existing_rt_req? = Map.get(existing, :runtime_required, true)
-      incoming_standalone_only? = Map.get(meta, :standalone_only, false)
+      existing_rt = Map.get(existing, :runtime_sha256)
+      existing_rt8 = Map.get(existing, :runtime_sha8)
 
-      rt_compatible? =
-        cond do
-          is_binary(expected_rt) and is_binary(existing_rt) ->
-            existing_rt == expected_rt
+      entries_valid? =
+        plain_map?(entries) and
+          Enum.all?(entries, fn {k, v} ->
+            is_binary(k) and is_binary(v) and v != "" and Path.basename(v) == v
+          end)
 
-          incoming_standalone_only? and existing_rt_req? ->
-            is_binary(existing_rt) and runtime_dir_sha256(dir) == {:ok, existing_rt}
+      target_meta_valid? =
+        entries_valid? and plain_map?(target_meta) and
+          Enum.all?(target_meta, fn {k, v} -> is_binary(k) and plain_map?(v) end) and
+          Enum.all?(Map.keys(entries), fn k ->
+            case Map.get(target_meta, k) do
+              entry_meta when is_map(entry_meta) and not is_struct(entry_meta) ->
+                existing_rt_req? != false or
+                  (Map.get(entry_meta, :device) == :cpu and
+                     Map.get(entry_meta, :standalone) == true)
 
-          is_nil(expected_rt) and is_binary(existing_rt) ->
-            runtime_dir_sha256(dir) == {:ok, existing_rt}
+              _ ->
+                false
+            end
+          end)
 
-          true ->
-            true
-        end
+      rt_types_valid? =
+        (is_nil(existing_rt) or is_binary(existing_rt)) and
+          (is_nil(existing_rt8) or is_binary(existing_rt8)) and
+          (existing_rt_req? != false or (is_nil(existing_rt) and is_nil(existing_rt8)))
 
-      Map.get(existing, :version) == 2 and
-        Map.get(existing, :cache_schema) == @cache_schema and
-        Map.get(existing, :nif_abi) == @nif_abi and
-        Map.get(existing, :os_arch_abi) == expected_abi and
-        rt_compatible?
+      if is_boolean(existing_rt_req?) and
+           is_boolean(Map.get(existing, :native_host_cpu, false)) and
+           is_boolean(Map.get(existing, :apple_metal4_mma, false)) and
+           target_meta_valid? and
+           rt_types_valid? do
+        expected_abi = Map.get(meta, :os_arch_abi, host_os_arch_abi())
+        expected_rt = Map.get(meta, :runtime_sha256)
+        incoming_standalone_only? = Map.get(meta, :standalone_only, false)
+
+        rt_compatible? =
+          cond do
+            is_binary(expected_rt) and is_binary(existing_rt) ->
+              existing_rt == expected_rt
+
+            incoming_standalone_only? and existing_rt_req? ->
+              is_binary(existing_rt) and runtime_dir_sha256(dir) == {:ok, existing_rt}
+
+            is_nil(expected_rt) and is_binary(existing_rt) ->
+              runtime_dir_sha256(dir) == {:ok, existing_rt}
+
+            true ->
+              true
+          end
+
+        Map.get(existing, :version) == 2 and
+          Map.get(existing, :cache_schema) == @cache_schema and
+          Map.get(existing, :nif_abi) == @nif_abi and
+          Map.get(existing, :os_arch_abi) == expected_abi and
+          rt_compatible?
+      else
+        false
+      end
     else
       false
     end
@@ -713,7 +792,7 @@ defmodule DarkFlameMaster.Toolchain do
                   {:error,
                    "precompiled manifest in #{dir} contains invalid entry filename #{inspect(filename)}"}
                 else
-                  with :ok <- validate_precompiled_manifest_cached(manifest, dir),
+                  with :ok <- validate_precompiled_manifest_cached(manifest, dir, opts),
                        :ok <- validate_precompiled_entry_target(manifest, key, device, opts, dir) do
                     lib_path = Path.join(dir, filename)
                     runtime_required? = Map.get(manifest, :runtime_required, true)
@@ -781,31 +860,35 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  defp validate_precompiled_manifest_cached(manifest, dir) do
+  defp validate_precompiled_manifest_cached(manifest, dir, opts) do
     runtime_required? = Map.get(manifest, :runtime_required, true)
 
-    stat_sig =
-      case File.stat(Path.join(dir, @manifest_filename)) do
-        {:ok, st} -> {st.inode, st.size, st.mtime}
-        _ -> nil
-      end
-
-    content_sig =
-      :erlang.phash2({Map.get(manifest, :entries), Map.get(manifest, :target_meta)})
-
-    cache_key =
-      {:precompiled_manifest_valid, dir, stat_sig, content_sig, Map.get(manifest, :version),
-       Map.get(manifest, :cache_schema), Map.get(manifest, :nif_abi),
-       Map.get(manifest, :os_arch_abi), runtime_required?, Map.get(manifest, :runtime_sha8),
-       Map.get(manifest, :runtime_sha256)}
-
     res =
-      Coordinator.cache_fetch_or_store(cache_key, fn ->
-        case validate_precompiled_manifest(manifest, dir) do
-          :ok -> {:store, :ok}
-          {:error, _} = err -> {:skip, err}
-        end
-      end)
+      if Keyword.has_key?(opts, :os_type) or Keyword.has_key?(opts, :libc_abi) do
+        validate_precompiled_manifest(manifest, dir, opts)
+      else
+        stat_sig =
+          case File.stat(Path.join(dir, @manifest_filename)) do
+            {:ok, st} -> {st.inode, st.size, st.mtime}
+            _ -> nil
+          end
+
+        content_sig =
+          :erlang.phash2({Map.get(manifest, :entries), Map.get(manifest, :target_meta)})
+
+        cache_key =
+          {:precompiled_manifest_valid, dir, stat_sig, content_sig, Map.get(manifest, :version),
+           Map.get(manifest, :cache_schema), Map.get(manifest, :nif_abi),
+           Map.get(manifest, :os_arch_abi), runtime_required?, Map.get(manifest, :runtime_sha8),
+           Map.get(manifest, :runtime_sha256)}
+
+        Coordinator.cache_fetch_or_store(cache_key, fn ->
+          case validate_precompiled_manifest(manifest, dir, opts) do
+            :ok -> {:store, :ok}
+            {:error, _} = err -> {:skip, err}
+          end
+        end)
+      end
 
     if res == :ok and runtime_required? == false and runtime_dir_sha256(dir) != :miss do
       {:error,
@@ -815,72 +898,78 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  defp validate_precompiled_manifest(manifest, dir) do
-    host_abi = host_os_arch_abi()
-    version = Map.get(manifest, :version)
-    manifest_schema = Map.get(manifest, :cache_schema)
-    manifest_abi = Map.get(manifest, :os_arch_abi)
-    manifest_nif_abi = Map.get(manifest, :nif_abi)
-    runtime_required? = Map.get(manifest, :runtime_required, true)
-    manifest_rt_sha8 = Map.get(manifest, :runtime_sha8)
-    manifest_rt_sha256 = Map.get(manifest, :runtime_sha256)
-
-    cond do
-      not plain_map?(manifest) ->
+  defp validate_precompiled_manifest(manifest, dir, opts) do
+    case fetch_host_os_arch_abi(opts) do
+      {:error, :nif_not_loaded} ->
         {:error,
-         "precompiled manifest in #{dir} is malformed; rebuild with `mix dfm.compile --clean`"}
+         "NIF not loaded; cannot determine host libc ABI for precompiled manifest in #{dir}"}
 
-      version != 2 ->
-        {:error,
-         "precompiled manifest in #{dir} uses unsupported version v#{inspect(version)} (expected v2); rebuild with `mix dfm.compile --clean`"}
+      {:ok, host_abi} ->
+        version = Map.get(manifest, :version)
+        manifest_schema = Map.get(manifest, :cache_schema)
+        manifest_abi = Map.get(manifest, :os_arch_abi)
+        manifest_nif_abi = Map.get(manifest, :nif_abi)
+        runtime_required? = Map.get(manifest, :runtime_required, true)
+        manifest_rt_sha8 = Map.get(manifest, :runtime_sha8)
+        manifest_rt_sha256 = Map.get(manifest, :runtime_sha256)
 
-      manifest_schema != @cache_schema ->
-        {:error,
-         "precompiled manifest in #{dir} uses cache schema v#{inspect(manifest_schema)}, expected v#{@cache_schema}; rebuild with `mix dfm.compile --clean`"}
+        cond do
+          not plain_map?(manifest) ->
+            {:error,
+             "precompiled manifest in #{dir} is malformed; rebuild with `mix dfm.compile --clean`"}
 
-      manifest_nif_abi != @nif_abi ->
-        {:error,
-         "precompiled manifest in #{dir} uses NIF ABI v#{inspect(manifest_nif_abi)}, expected v#{@nif_abi}; rebuild with `mix dfm.compile --clean`"}
+          version != 2 ->
+            {:error,
+             "precompiled manifest in #{dir} uses unsupported version v#{inspect(version)} (expected v2); rebuild with `mix dfm.compile --clean`"}
 
-      not is_binary(manifest_abi) or not abi_compatible?(manifest_abi, host_abi) ->
-        {:error,
-         "precompiled manifest in #{dir} targets #{inspect(manifest_abi)}, which is incompatible with host #{host_abi}"}
+          manifest_schema != @cache_schema ->
+            {:error,
+             "precompiled manifest in #{dir} uses cache schema v#{inspect(manifest_schema)}, expected v#{@cache_schema}; rebuild with `mix dfm.compile --clean`"}
 
-      not is_boolean(runtime_required?) ->
-        {:error,
-         "precompiled manifest in #{dir} has invalid runtime_required metadata; rebuild with `mix dfm.compile --clean`"}
+          manifest_nif_abi != @nif_abi ->
+            {:error,
+             "precompiled manifest in #{dir} uses NIF ABI v#{inspect(manifest_nif_abi)}, expected v#{@nif_abi}; rebuild with `mix dfm.compile --clean`"}
 
-      runtime_required? == false ->
-        validate_standalone_precompiled_manifest(
-          manifest,
-          dir,
-          manifest_rt_sha8,
-          manifest_rt_sha256
-        )
+          not is_binary(manifest_abi) or not abi_compatible?(manifest_abi, host_abi) ->
+            {:error,
+             "precompiled manifest in #{dir} targets #{inspect(manifest_abi)}, which is incompatible with host #{host_abi}"}
 
-      not is_binary(manifest_rt_sha256) or byte_size(manifest_rt_sha256) != 64 or
-        not is_binary(manifest_rt_sha8) or byte_size(manifest_rt_sha8) != 8 ->
-        {:error,
-         "precompiled manifest in #{dir} is missing runtime_sha256/runtime_sha8 metadata; rebuild with `mix dfm.compile --clean`"}
+          not is_boolean(runtime_required?) ->
+            {:error,
+             "precompiled manifest in #{dir} has invalid runtime_required metadata; rebuild with `mix dfm.compile --clean`"}
 
-      true ->
-        case runtime_dir_sha256(dir) do
-          {:ok, ^manifest_rt_sha256} ->
-            if binary_part(manifest_rt_sha256, 0, 8) == manifest_rt_sha8 do
-              :ok
-            else
-              {:error,
-               "precompiled manifest in #{dir} has inconsistent runtime_sha8=#{manifest_rt_sha8} vs runtime_sha256=#{manifest_rt_sha256}; rebuild with `mix dfm.compile --clean`"}
+          runtime_required? == false ->
+            validate_standalone_precompiled_manifest(
+              manifest,
+              dir,
+              manifest_rt_sha8,
+              manifest_rt_sha256
+            )
+
+          not is_binary(manifest_rt_sha256) or byte_size(manifest_rt_sha256) != 64 or
+            not is_binary(manifest_rt_sha8) or byte_size(manifest_rt_sha8) != 8 ->
+            {:error,
+             "precompiled manifest in #{dir} is missing runtime_sha256/runtime_sha8 metadata; rebuild with `mix dfm.compile --clean`"}
+
+          true ->
+            case runtime_dir_sha256(dir) do
+              {:ok, ^manifest_rt_sha256} ->
+                if binary_part(manifest_rt_sha256, 0, 8) == manifest_rt_sha8 do
+                  :ok
+                else
+                  {:error,
+                   "precompiled manifest in #{dir} has inconsistent runtime_sha8=#{manifest_rt_sha8} vs runtime_sha256=#{manifest_rt_sha256}; rebuild with `mix dfm.compile --clean`"}
+                end
+
+              {:ok, actual_sha256} ->
+                {:error,
+                 "precompiled directory #{dir} has staged Mojo runtime sha8=#{binary_part(actual_sha256, 0, 8)} (#{actual_sha256}), " <>
+                   "which does not match manifest runtime_sha8=#{manifest_rt_sha8}; rebuild with `mix dfm.compile --clean`"}
+
+              other ->
+                {:error,
+                 "precompiled directory #{dir} is missing required Mojo runtime libraries (#{inspect(other)}); rebuild with `mix dfm.compile --clean`"}
             end
-
-          {:ok, actual_sha256} ->
-            {:error,
-             "precompiled directory #{dir} has staged Mojo runtime sha8=#{binary_part(actual_sha256, 0, 8)} (#{actual_sha256}), " <>
-               "which does not match manifest runtime_sha8=#{manifest_rt_sha8}; rebuild with `mix dfm.compile --clean`"}
-
-          other ->
-            {:error,
-             "precompiled directory #{dir} is missing required Mojo runtime libraries (#{inspect(other)}); rebuild with `mix dfm.compile --clean`"}
         end
     end
   end

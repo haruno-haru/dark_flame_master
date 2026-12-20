@@ -2674,10 +2674,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
          extra_d2d_copies
        ) do
     # Find every d_<id> variable that is ever used as a DeviceBuffer (i.e. NOT followed by .unsafe_ptr())
-    # outside of its own `var d_<id> = DeviceBuffer[...]` declaration LHS.
+    # outside of its own convertible `var d_<id> = DeviceBuffer[..., owning=False)` declaration LHS.
     strip_decl_lhs = fn src ->
       Regex.replace(
-        ~r/^(\s*var\s+)d_\d+(\s*=\s*DeviceBuffer\[[^\]]+\]\(ctx\[\],\s*)/m,
+        ~r/^([ \t]*var[ \t]+)d_\d+([ \t]*=[ \t]*DeviceBuffer\[[^\]]+\]\(ctx\[\],[ \t]*[^\n#]+?,[ \t]*owning=False\)[ \t]*(?:#[^\n\r]*)?\r?)$/m,
         src,
         "\\1__DECL__\\2"
       )
@@ -2705,42 +2705,68 @@ defmodule DarkFlameMaster.Codegen.GPU do
         |> MapSet.new()
       )
 
-    rewrite_decl = fn src ->
-      Regex.replace(
-        ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|^([ \t]*var[ \t]+)(d_\d+)[ \t]*=[ \t]*DeviceBuffer\[[^\]]+\]\(ctx\[\],[ \t]*([^\n]+),[ \t]*owning=False\)$/m,
-        src,
-        fn
-          full, "", "", "" ->
-            full
+    decl_re =
+      ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|^([ \t]*var[ \t]+)(d_\d+)[ \t]*=[ \t]*DeviceBuffer\[[^\]]+\]\(ctx\[\],[ \t]*([^\n#]+?),[ \t]*owning=False\)([ \t]*(?:#[^\n\r]*)?\r?)$/m
 
-          full, prefix, name, args_str ->
+    rewrite_decl = fn src, converted_acc ->
+      matches = Regex.scan(decl_re, src, return: :index)
+
+      {chunks, pos, converted} =
+        Enum.reduce(matches, {[], 0, converted_acc}, fn
+          [{full_s, full_l}, {p_s, p_l}, {n_s, n_l}, {a_s, a_l}, {t_s, t_l}], {acc, pos, conv}
+          when p_s >= 0 and n_s >= 0 and a_s >= 0 ->
+            name = binary_part(src, n_s, n_l)
+
             if MapSet.member?(needs_dbuf, name) do
-              full
+              {acc, pos, conv}
             else
+              args_str = binary_part(src, a_s, a_l)
+
               case split_first_top_level_arg(args_str) do
-                {:ok, ptr_expr} -> "#{prefix}#{name} = #{ptr_expr}"
-                :error -> full
+                {:ok, ptr_expr} ->
+                  prefix = binary_part(src, p_s, p_l)
+                  trailing = if t_s >= 0 and t_l > 0, do: binary_part(src, t_s, t_l), else: ""
+                  before = binary_part(src, pos, full_s - pos)
+                  repl = "#{prefix}#{name} = #{ptr_expr}#{trailing}"
+                  {[repl, before | acc], full_s + full_l, MapSet.put(conv, name)}
+
+                :error ->
+                  {acc, pos, conv}
               end
             end
-        end
-      )
+
+          _non_decl, state ->
+            state
+        end)
+
+      if chunks == [] do
+        {src, converted}
+      else
+        tail = binary_part(src, pos, byte_size(src) - pos)
+        {[tail | chunks] |> Enum.reverse() |> IO.iodata_to_binary(), converted}
+      end
     end
 
-    strip_unsafe_ptr = fn src ->
+    strip_unsafe_ptr = fn src, converted ->
       Regex.replace(
         ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|(?<![A-Za-z0-9_.])(d_\d+)\.unsafe_ptr\(\)/,
         src,
         fn
           full, "" -> full
-          full, name -> if MapSet.member?(needs_dbuf, name), do: full, else: name
+          full, name -> if MapSet.member?(converted, name), do: name, else: full
         end
       )
     end
 
-    in_views = in_views |> rewrite_decl.() |> strip_unsafe_ptr.()
-    primary_out_aliases = primary_out_aliases |> rewrite_decl.() |> strip_unsafe_ptr.()
-    temp_views = temp_views |> rewrite_decl.() |> strip_unsafe_ptr.()
-    launches = launches |> rewrite_decl.() |> strip_unsafe_ptr.()
+    {in_views, converted} = rewrite_decl.(in_views, MapSet.new())
+    {primary_out_aliases, converted} = rewrite_decl.(primary_out_aliases, converted)
+    {temp_views, converted} = rewrite_decl.(temp_views, converted)
+    {launches, converted} = rewrite_decl.(launches, converted)
+
+    in_views = strip_unsafe_ptr.(in_views, converted)
+    primary_out_aliases = strip_unsafe_ptr.(primary_out_aliases, converted)
+    temp_views = strip_unsafe_ptr.(temp_views, converted)
+    launches = strip_unsafe_ptr.(launches, converted)
 
     {in_views, primary_out_aliases, temp_views, launches}
   end
@@ -5292,6 +5318,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     var inc_tot = smem_a[unsafe_offset=tid] if src_a else smem_b[unsafe_offset=tid]
                     if (inc_tot - inc_tot) != Scalar[acc_dt](0):
                         bad_tile = True
+                    if has_carry and tid == active - 1:
+                        var next_c = _dfm_gpu_scan_comb[acc_dt, dtype, scan_op, False](carry, inc_tot)
+                        if (next_c - next_c) != Scalar[acc_dt](0):
+                            bad_tile = True
+                        comptime if scan_op == 1:
+                            if next_c == Scalar[acc_dt](0) and carry != Scalar[acc_dt](0) and inc_tot != Scalar[acc_dt](0):
+                                bad_tile = True
                     if has_pref and (pref - pref) != Scalar[acc_dt](0):
                         bad_tile = True
                     if (s0 - s0) != Scalar[acc_dt](0):
