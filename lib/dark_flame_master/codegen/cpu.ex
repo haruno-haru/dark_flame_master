@@ -1339,21 +1339,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
             return w[unsafe_offset=0]
         if n == 2:
             return w[unsafe_offset=0] * w[unsafe_offset=3] - w[unsafe_offset=1] * w[unsafe_offset=2]
-        if n == 3:
-            var a00 = w[unsafe_offset=0]
-            var a01 = w[unsafe_offset=1]
-            var a02 = w[unsafe_offset=2]
-            var a10 = w[unsafe_offset=3]
-            var a11 = w[unsafe_offset=4]
-            var a12 = w[unsafe_offset=5]
-            var a20 = w[unsafe_offset=6]
-            var a21 = w[unsafe_offset=7]
-            var a22 = w[unsafe_offset=8]
-            return (
-                a00 * (a11 * a22 - a12 * a21)
-                - a01 * (a10 * a22 - a12 * a20)
-                + a02 * (a10 * a21 - a11 * a20)
-            )
         var sign = _dfm_cpu_lu_factor(w, perm, n)
         var s2 = Float64(4294967296.0)
         var s64 = s2 * s2
@@ -1433,7 +1418,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 var av = abs(r_ptr[unsafe_offset=r * n + k])
                 if av > sub_max:
                     sub_max = av
-            if sub_max == Float64(0.0):
+            if sub_max < Float64(2.2250738585072014e-308):
                 tau_ptr[unsafe_offset=k] = Float64(0.0)
                 continue
             var inv_sub = Float64(1.0) / sub_max
@@ -1475,22 +1460,49 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 r_ptr[unsafe_offset=r * n + k] = (r_ptr[unsafe_offset=r * n + k] * inv_sub) * u_scale
             if k + 1 < n:
                 var rk = k * n
-                for c in range(k + 1, n):
-                    dots_ptr[unsafe_offset=c] = u0 * r_ptr[unsafe_offset=rk + c]
-                for r in range(k + 1, m):
-                    var ur = r_ptr[unsafe_offset=r * n + k]
-                    var rr = r * n
+                if a_max > Float64(1.0e140):
                     for c in range(k + 1, n):
-                        dots_ptr[unsafe_offset=c] = dots_ptr[unsafe_offset=c] + ur * r_ptr[unsafe_offset=rr + c]
-                for c in range(k + 1, n):
-                    var du0 = dots_ptr[unsafe_offset=c] * u0
-                    r_ptr[unsafe_offset=rk + c] = (r_ptr[unsafe_offset=rk + c] - du0) - du0
-                for r in range(k + 1, m):
-                    var ur = r_ptr[unsafe_offset=r * n + k]
-                    var rr = r * n
+                        var c_max = abs(r_ptr[unsafe_offset=rk + c])
+                        for r in range(k + 1, m):
+                            var avc = abs(r_ptr[unsafe_offset=r * n + c])
+                            if avc > c_max:
+                                c_max = avc
+                        if c_max > Float64(1.0e140) and (c_max - c_max) == Float64(0.0):
+                            var inv_cm = Float64(1.0) / c_max
+                            var dot_s = u0 * (r_ptr[unsafe_offset=rk + c] * inv_cm)
+                            for r in range(k + 1, m):
+                                dot_s += r_ptr[unsafe_offset=r * n + k] * (r_ptr[unsafe_offset=r * n + c] * inv_cm)
+                            var du0_s = dot_s * u0
+                            r_ptr[unsafe_offset=rk + c] = ((r_ptr[unsafe_offset=rk + c] * inv_cm - du0_s) - du0_s) * c_max
+                            for r in range(k + 1, m):
+                                var dur_s = dot_s * r_ptr[unsafe_offset=r * n + k]
+                                r_ptr[unsafe_offset=r * n + c] = ((r_ptr[unsafe_offset=r * n + c] * inv_cm - dur_s) - dur_s) * c_max
+                        else:
+                            var dot_c = u0 * r_ptr[unsafe_offset=rk + c]
+                            for r in range(k + 1, m):
+                                dot_c += r_ptr[unsafe_offset=r * n + k] * r_ptr[unsafe_offset=r * n + c]
+                            var du0_c = dot_c * u0
+                            r_ptr[unsafe_offset=rk + c] = (r_ptr[unsafe_offset=rk + c] - du0_c) - du0_c
+                            for r in range(k + 1, m):
+                                var dur_c = dot_c * r_ptr[unsafe_offset=r * n + k]
+                                r_ptr[unsafe_offset=r * n + c] = (r_ptr[unsafe_offset=r * n + c] - dur_c) - dur_c
+                else:
                     for c in range(k + 1, n):
-                        var dur = dots_ptr[unsafe_offset=c] * ur
-                        r_ptr[unsafe_offset=rr + c] = (r_ptr[unsafe_offset=rr + c] - dur) - dur
+                        dots_ptr[unsafe_offset=c] = u0 * r_ptr[unsafe_offset=rk + c]
+                    for r in range(k + 1, m):
+                        var ur = r_ptr[unsafe_offset=r * n + k]
+                        var rr = r * n
+                        for c in range(k + 1, n):
+                            dots_ptr[unsafe_offset=c] = dots_ptr[unsafe_offset=c] + ur * r_ptr[unsafe_offset=rr + c]
+                    for c in range(k + 1, n):
+                        var du0 = dots_ptr[unsafe_offset=c] * u0
+                        r_ptr[unsafe_offset=rk + c] = (r_ptr[unsafe_offset=rk + c] - du0) - du0
+                    for r in range(k + 1, m):
+                        var ur = r_ptr[unsafe_offset=r * n + k]
+                        var rr = r * n
+                        for c in range(k + 1, n):
+                            var dur = dots_ptr[unsafe_offset=c] * ur
+                            r_ptr[unsafe_offset=rr + c] = (r_ptr[unsafe_offset=rr + c] - dur) - dur
         for r in range(m):
             var qr = r * q_cols
             for c in range(q_cols):
@@ -1523,9 +1535,15 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 q_ptr[unsafe_offset=idx] = Float64(0.0)
         for r in range(m):
             var ro = r * n
-            for c in range(r, n):
-                if abs(r_ptr[unsafe_offset=ro + c]) <= r_eps:
-                    r_ptr[unsafe_offset=ro + c] = Float64(0.0)
+            for c in range(n):
+                if r > c:
+                    if c < steps and tau_ptr[unsafe_offset=c] != Float64(0.0):
+                        r_ptr[unsafe_offset=ro + c] = Float64(0.0)
+                    elif abs(r_ptr[unsafe_offset=ro + c]) <= r_eps:
+                        r_ptr[unsafe_offset=ro + c] = Float64(0.0)
+                else:
+                    if abs(r_ptr[unsafe_offset=ro + c]) <= r_eps:
+                        r_ptr[unsafe_offset=ro + c] = Float64(0.0)
     """
     |> String.trim_trailing()
   end
@@ -3566,13 +3584,17 @@ defmodule DarkFlameMaster.Codegen.CPU do
     ) -> SIMD[dt, W]:
         comptime if scan_op == 0:
             var r = a + b
-            comptime if dt != out_dt and out_dt.is_floating_point():
+            comptime if dt != out_dt and (out_dt == DType.float16 or out_dt == DType.bfloat16):
+                return r.cast[out_dt]().cast[dt]()
+            elif dt != out_dt and out_dt.is_floating_point():
                 var ov = r.cast[out_dt]()
                 return (ov - ov).ne(SIMD[out_dt, W](0)).select(ov.cast[dt](), r)
             return r
         elif scan_op == 1:
             var r = a * b
-            comptime if dt != out_dt and out_dt.is_floating_point():
+            comptime if dt != out_dt and (out_dt == DType.float16 or out_dt == DType.bfloat16):
+                return r.cast[out_dt]().cast[dt]()
+            elif dt != out_dt and out_dt.is_floating_point():
                 var ov = r.cast[out_dt]()
                 var snap = (ov - ov).ne(SIMD[out_dt, W](0)) | ov.eq(SIMD[out_dt, W](0))
                 return snap.select(ov.cast[dt](), r)
@@ -6294,7 +6316,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
       q_store = Types.cast_expr("_qp[unsafe_offset=_idx]", {:f, 64}, st.type)
       r_store = Types.cast_expr("_rp[unsafe_offset=_r * _qn_#{st.id} + _c]", {:f, 64}, st.type)
-      r_zero = Types.format_literal(0.0, st.type)
 
       inner =
         """
@@ -6309,7 +6330,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
             for _r in range(_rrows_#{st.id}):
                 var _ro = _r_base + _r * _qn_#{st.id}
                 for _c in range(_qn_#{st.id}):
-                    b_#{st.r_node}[unsafe_offset=_ro + _c] = #{r_store} if _r <= _c else #{r_zero}
+                    b_#{st.r_node}[unsafe_offset=_ro + _c] = #{r_store}
         """
         |> String.trim_trailing()
 
@@ -6429,6 +6450,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
     t = st.type
 
     cast_before_gamma? = Map.get(st, :cast_before_gamma?, false) and t in [{:f, 16}, {:bf, 16}]
+    gamma_shift_type = Map.get(st, :gamma_shift_type, t)
+    round_shift? = gamma_shift != 0.0 and gamma_shift_type in [{:f, 16}, {:bf, 16}]
 
     gamma_vec_expr =
       if st.gamma do
@@ -6439,8 +6462,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
             do: "(#{raw} + #{Types.format_literal(gamma_shift, {:f, 32})})",
             else: raw
 
-        if cast_before_gamma? and (gamma_shift != 0.0 or gamma_t != t) do
-          "(#{cpu_f32_to_out(shifted, t)}).cast[DType.float32]()"
+        if round_shift? do
+          "(#{cpu_f32_to_out(shifted, gamma_shift_type)}).cast[DType.float32]()"
         else
           shifted
         end
@@ -6455,8 +6478,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
             do: "(#{raw} + #{Types.format_literal(gamma_shift, {:f, 32})})",
             else: raw
 
-        if cast_before_gamma? and (gamma_shift != 0.0 or gamma_t != t) do
-          "(#{cpu_f32_to_out(shifted, t)}).cast[DType.float32]()"
+        if round_shift? do
+          "(#{cpu_f32_to_out(shifted, gamma_shift_type)}).cast[DType.float32]()"
         else
           shifted
         end
@@ -7276,7 +7299,6 @@ defmodule DarkFlameMaster.Codegen.CPU do
     t = st.type
     is_bias? = st.mask != nil and st.mask_fill in [:bias_binary, :bias_general]
     mask_type = Map.get(st, :mask_type) || if(is_bias?, do: in_t, else: {:u, 8})
-    fill_num = if st.mask_fill == :neg_infinity, do: -3.4028234e38, else: st.mask_fill
 
     mask_base_line =
       if st.mask do
@@ -7338,7 +7360,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           "(#{raw} + b_#{st.mask}.unsafe_load[width=_W_#{st.id}](_mbase + #{off_expr}).ne(UInt8(0)).select(SIMD[DType.float32, _W_#{st.id}](0.0), #{fill}))"
 
         st.mask != nil ->
-          fill = Types.format_simd_literal(fill_num, {:f, 32}, "_W_#{st.id}")
+          fill = Types.format_simd_literal(st.mask_fill, {:f, 32}, "_W_#{st.id}")
 
           "b_#{st.mask}.unsafe_load[width=_W_#{st.id}](_mbase + #{off_expr}).ne(UInt8(0)).select(#{raw}, #{fill})"
 
@@ -7367,7 +7389,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           "(#{raw} + (Float32(0.0) if b_#{st.mask}[unsafe_offset=_mbase + #{off_expr}] != UInt8(0) else #{fill}))"
 
         st.mask != nil ->
-          fill = Types.format_literal(fill_num, {:f, 32})
+          fill = Types.format_literal(st.mask_fill, {:f, 32})
           "(#{raw} if b_#{st.mask}[unsafe_offset=_mbase + #{off_expr}] != UInt8(0) else #{fill})"
 
         true ->
@@ -7721,9 +7743,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
                     if score == Float32(-1.0) / Float32(0.0):
                         continue
 
-                    if score != score:
+                    if (score - score) != Float32(0.0):
                         has_nan = True
-                        nan_val = score
+                        nan_val = Float32(0.0) / Float32(0.0)
                         break
 
                     var m_new: Float32
@@ -7750,12 +7772,12 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         o_buf[unsafe_offset=vj] = o_buf[unsafe_offset=vj] * alpha + Float32(vp[unsafe_offset=v_off + vj]) * p_w
                         vj += 1
 
-                if has_nan:
-                    var nan_dt = Scalar[DT](nan_val)
+                if has_nan or not has_valid:
+                    var nan_dt = Scalar[DT](nan_val if has_nan else (Float32(0.0) / Float32(0.0)))
                     for oj in range(l_d):
                         op[unsafe_offset=q_off + oj] = nan_dt
                 else:
-                    var inv_l = Float32(1.0) / l_sum if l_sum > Float32(0.0) else Float32(0.0)
+                    var inv_l = Float32(1.0) / l_sum
                     var oj = 0
                     while oj + W <= l_d:
                         op.unsafe_store[width=W](q_off + oj, (o_buf.unsafe_load[width=W](oj) * inv_l).cast[DT]())
@@ -8854,25 +8876,45 @@ defmodule DarkFlameMaster.Codegen.CPU do
     n_e = SymDim.to_mojo_int(n)
     mn_e = SymDim.to_mojo_int(SymDim.mul(m, n))
 
-    """
-        # stage #{st.id}: 2D SIMD GEMM
-        comptime nelts_#{st.id} = simd_width_of[#{dtype}]()
-        for _idx in range(#{mn_e}):
-            b_#{st.out_node}[unsafe_offset=_idx] = #{zero}
-        if #{n_e} > 0:
-            for _i in range(#{m_e}):
-                var _c_row = _i * #{n_e}
-                var _a_row = _i * #{k_e}
-                for _k in range(#{k_e}):
-                    var _a_ik = b_#{st.lhs}[unsafe_offset=_a_row + _k]
-                    var _b_row = _k * #{n_e}
-                    def _gemm_#{st.id}[width: Int](_j: Int) {imm}:
-                        var _c = b_#{st.out_node}.unsafe_load[width=width](_c_row + _j)
-                        var _b = b_#{st.rhs}.unsafe_load[width=width](_b_row + _j)
-                        b_#{st.out_node}.unsafe_store[width=width](_c_row + _j, _c + _a_ik * _b)
-                    vectorize[nelts_#{st.id}](#{n_e}, _gemm_#{st.id})
-    """
-    |> String.trim_trailing()
+    if st.type in [{:f, 16}, {:bf, 16}] do
+      """
+          # stage #{st.id}: 2D SIMD GEMM (f32 accum)
+          comptime nelts_#{st.id} = simd_width_of[DType.float32]()
+          if #{m_e} > 0 and #{n_e} > 0:
+              for _i in range(#{m_e}):
+                  var _c_row = _i * #{n_e}
+                  var _a_row = _i * #{k_e}
+                  def _gemm_#{st.id}[width: Int](_j: Int) {imm}:
+                      var _acc = SIMD[DType.float32, width](0.0)
+                      for _k in range(#{k_e}):
+                          var _a_ik = Float32(b_#{st.lhs}[unsafe_offset=_a_row + _k])
+                          var _b = b_#{st.rhs}.unsafe_load[width=width](_k * #{n_e} + _j).cast[DType.float32]()
+                          _acc += _a_ik * _b
+                      b_#{st.out_node}.unsafe_store[width=width](_c_row + _j, _acc.cast[#{dtype}]())
+                  vectorize[nelts_#{st.id}](#{n_e}, _gemm_#{st.id})
+      """
+      |> String.trim_trailing()
+    else
+      """
+          # stage #{st.id}: 2D SIMD GEMM
+          comptime nelts_#{st.id} = simd_width_of[#{dtype}]()
+          for _idx in range(#{mn_e}):
+              b_#{st.out_node}[unsafe_offset=_idx] = #{zero}
+          if #{n_e} > 0:
+              for _i in range(#{m_e}):
+                  var _c_row = _i * #{n_e}
+                  var _a_row = _i * #{k_e}
+                  for _k in range(#{k_e}):
+                      var _a_ik = b_#{st.lhs}[unsafe_offset=_a_row + _k]
+                      var _b_row = _k * #{n_e}
+                      def _gemm_#{st.id}[width: Int](_j: Int) {imm}:
+                          var _c = b_#{st.out_node}.unsafe_load[width=width](_c_row + _j)
+                          var _b = b_#{st.rhs}.unsafe_load[width=width](_b_row + _j)
+                          b_#{st.out_node}.unsafe_store[width=width](_c_row + _j, _c + _a_ik * _b)
+                      vectorize[nelts_#{st.id}](#{n_e}, _gemm_#{st.id})
+      """
+      |> String.trim_trailing()
+    end
   end
 
   defp emit_batched_gemm(st) do
@@ -8894,29 +8936,53 @@ defmodule DarkFlameMaster.Codegen.CPU do
     mn_e = SymDim.to_mojo_int(SymDim.mul(m, n))
     bmn_e = SymDim.to_mojo_int(SymDim.mul(batch_total, SymDim.mul(m, n)))
 
-    """
-        # stage #{st.id}: Batched SIMD GEMM
-        comptime nelts_#{st.id} = simd_width_of[#{dtype}]()
-        for _idx in range(#{bmn_e}):
-            b_#{st.out_node}[unsafe_offset=_idx] = #{zero}
-        if #{n_e} > 0:
-            for _b in range(#{b_e}):
-                var _a_base = _b * #{mk_e}
-                var _b_base = _b * #{kn_e}
-                var _c_base = _b * #{mn_e}
-                for _i in range(#{m_e}):
-                    var _c_row = _c_base + _i * #{n_e}
-                    var _a_row = _a_base + _i * #{k_e}
-                    for _k in range(#{k_e}):
-                        var _a_ik = b_#{st.lhs}[unsafe_offset=_a_row + _k]
-                        var _b_row = _b_base + _k * #{n_e}
-                        def _bgemm_#{st.id}[width: Int](_j: Int) {imm}:
-                            var _c = b_#{st.out_node}.unsafe_load[width=width](_c_row + _j)
-                            var _bv = b_#{st.rhs}.unsafe_load[width=width](_b_row + _j)
-                            b_#{st.out_node}.unsafe_store[width=width](_c_row + _j, _c + _a_ik * _bv)
-                        vectorize[nelts_#{st.id}](#{n_e}, _bgemm_#{st.id})
-    """
-    |> String.trim_trailing()
+    if st.type in [{:f, 16}, {:bf, 16}] do
+      """
+          # stage #{st.id}: Batched SIMD GEMM (f32 accum)
+          comptime nelts_#{st.id} = simd_width_of[DType.float32]()
+          if #{b_e} > 0 and #{m_e} > 0 and #{n_e} > 0:
+              for _b in range(#{b_e}):
+                  var _a_base = _b * #{mk_e}
+                  var _b_base = _b * #{kn_e}
+                  var _c_base = _b * #{mn_e}
+                  for _i in range(#{m_e}):
+                      var _c_row = _c_base + _i * #{n_e}
+                      var _a_row = _a_base + _i * #{k_e}
+                      def _bgemm_#{st.id}[width: Int](_j: Int) {imm}:
+                          var _acc = SIMD[DType.float32, width](0.0)
+                          for _k in range(#{k_e}):
+                              var _a_ik = Float32(b_#{st.lhs}[unsafe_offset=_a_row + _k])
+                              var _bv = b_#{st.rhs}.unsafe_load[width=width](_b_base + _k * #{n_e} + _j).cast[DType.float32]()
+                              _acc += _a_ik * _bv
+                          b_#{st.out_node}.unsafe_store[width=width](_c_row + _j, _acc.cast[#{dtype}]())
+                      vectorize[nelts_#{st.id}](#{n_e}, _bgemm_#{st.id})
+      """
+      |> String.trim_trailing()
+    else
+      """
+          # stage #{st.id}: Batched SIMD GEMM
+          comptime nelts_#{st.id} = simd_width_of[#{dtype}]()
+          for _idx in range(#{bmn_e}):
+              b_#{st.out_node}[unsafe_offset=_idx] = #{zero}
+          if #{n_e} > 0:
+              for _b in range(#{b_e}):
+                  var _a_base = _b * #{mk_e}
+                  var _b_base = _b * #{kn_e}
+                  var _c_base = _b * #{mn_e}
+                  for _i in range(#{m_e}):
+                      var _c_row = _c_base + _i * #{n_e}
+                      var _a_row = _a_base + _i * #{k_e}
+                      for _k in range(#{k_e}):
+                          var _a_ik = b_#{st.lhs}[unsafe_offset=_a_row + _k]
+                          var _b_row = _b_base + _k * #{n_e}
+                          def _bgemm_#{st.id}[width: Int](_j: Int) {imm}:
+                              var _c = b_#{st.out_node}.unsafe_load[width=width](_c_row + _j)
+                              var _bv = b_#{st.rhs}.unsafe_load[width=width](_b_row + _j)
+                              b_#{st.out_node}.unsafe_store[width=width](_c_row + _j, _c + _a_ik * _bv)
+                          vectorize[nelts_#{st.id}](#{n_e}, _bgemm_#{st.id})
+      """
+      |> String.trim_trailing()
+    end
   end
 
   defp emit_general_dot(st, all_nodes) do
@@ -8968,7 +9034,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
       list -> Enum.join(list, " + ")
     end
 
-    acc_type = Types.compute_type(st.type)
+    acc_type =
+      if st.type in [{:f, 16}, {:bf, 16}], do: {:f, 32}, else: Types.compute_type(st.type)
+
     zero = Types.format_literal(0, acc_type)
 
     lhs_val =
@@ -8985,7 +9053,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
         acc_type
       )
 
-    out_val = Types.from_compute("_acc", st.type)
+    out_val =
+      if st.type in [{:f, 16}, {:bf, 16}] do
+        Types.cast_expr("_acc", acc_type, st.type)
+      else
+        Types.from_compute("_acc", st.type)
+      end
+
     size_e = SymDim.to_mojo_int(st.size)
     c_size_e = SymDim.to_mojo_int(c_size)
 
@@ -10887,15 +10961,24 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         var sum_other = sum_abs - amax
                         var dr_bad = sum_other > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_other
                         if not dr_bad and amax > Float32(0.0):
-                            var half_amax = Float32(0.5) * amax
+                            var qtr_amax = Float32(0.25) * amax
+                            var tiny_thresh = amax * Float32(6.103515625e-5)
                             var small_v = SIMD[DType.float32, 8](0.0)
+                            var cnt_v = SIMD[DType.float32, 8](0.0)
+                            var tiny_any = False
                             var si = 0
                             while si < GROUP_SIZE:
                                 var axv = abs(x_ptr.unsafe_load[width=8](x_base + g_k + si).cast[DType.float32]())
-                                small_v += axv.lt(half_amax).select(axv, SIMD[DType.float32, 8](0.0))
+                                var pos = axv.gt(SIMD[DType.float32, 8](0.0))
+                                var is_sm = pos & axv.lt(qtr_amax)
+                                small_v += is_sm.select(axv, SIMD[DType.float32, 8](0.0))
+                                cnt_v += is_sm.select(SIMD[DType.float32, 8](1.0), SIMD[DType.float32, 8](0.0))
+                                if (pos & axv.lt(tiny_thresh)).reduce_or():
+                                    tiny_any = True
                                 si += 8
                             var sum_small = small_v.reduce_add()
-                            if sum_small > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_small:
+                            var cnt_small = cnt_v.reduce_add()
+                            if tiny_any or (cnt_small > Float32(0.0) and cnt_small * amax > DR_LIMIT * sum_small):
                                 dr_bad = True
                         if (
                             not (x_sum == x_sum)
@@ -11350,15 +11433,24 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         var sum_other = sum_abs - amax
                         var dr_bad = sum_other > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_other
                         if not dr_bad and amax > Float32(0.0):
-                            var half_amax = Float32(0.5) * amax
+                            var qtr_amax = Float32(0.25) * amax
+                            var tiny_thresh = amax * Float32(6.103515625e-5)
                             var small_v = SIMD[DType.float32, 8](0.0)
+                            var cnt_v = SIMD[DType.float32, 8](0.0)
+                            var tiny_any = False
                             var si = 0
                             while si < GROUP_SIZE:
                                 var axv = abs(x_ptr.unsafe_load[width=8](x_base + g_k + si).cast[DType.float32]())
-                                small_v += axv.lt(half_amax).select(axv, SIMD[DType.float32, 8](0.0))
+                                var pos = axv.gt(SIMD[DType.float32, 8](0.0))
+                                var is_sm = pos & axv.lt(qtr_amax)
+                                small_v += is_sm.select(axv, SIMD[DType.float32, 8](0.0))
+                                cnt_v += is_sm.select(SIMD[DType.float32, 8](1.0), SIMD[DType.float32, 8](0.0))
+                                if (pos & axv.lt(tiny_thresh)).reduce_or():
+                                    tiny_any = True
                                 si += 8
                             var sum_small = small_v.reduce_add()
-                            if sum_small > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_small:
+                            var cnt_small = cnt_v.reduce_add()
+                            if tiny_any or (cnt_small > Float32(0.0) and cnt_small * amax > DR_LIMIT * sum_small):
                                 dr_bad = True
                         if (
                             not (x_sum == x_sum)
@@ -11938,15 +12030,24 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         var sum_other = sum_abs - amax
                         var dr_bad = sum_other > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_other
                         if not dr_bad and amax > Float32(0.0):
-                            var half_amax = Float32(0.5) * amax
+                            var qtr_amax = Float32(0.25) * amax
+                            var tiny_thresh = amax * Float32(6.103515625e-5)
                             var small_v = SIMD[DType.float32, 8](0.0)
+                            var cnt_v = SIMD[DType.float32, 8](0.0)
+                            var tiny_any = False
                             var si = 0
                             while si < GROUP_SIZE:
                                 var axv = abs(x_ptr.unsafe_load[width=8](x_base + g_k + si).cast[DType.float32]())
-                                small_v += axv.lt(half_amax).select(axv, SIMD[DType.float32, 8](0.0))
+                                var pos = axv.gt(SIMD[DType.float32, 8](0.0))
+                                var is_sm = pos & axv.lt(qtr_amax)
+                                small_v += is_sm.select(axv, SIMD[DType.float32, 8](0.0))
+                                cnt_v += is_sm.select(SIMD[DType.float32, 8](1.0), SIMD[DType.float32, 8](0.0))
+                                if (pos & axv.lt(tiny_thresh)).reduce_or():
+                                    tiny_any = True
                                 si += 8
                             var sum_small = small_v.reduce_add()
-                            if sum_small > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_small:
+                            var cnt_small = cnt_v.reduce_add()
+                            if tiny_any or (cnt_small > Float32(0.0) and cnt_small * amax > DR_LIMIT * sum_small):
                                 dr_bad = True
                         if (
                             not (x_sum == x_sum)
@@ -12722,15 +12823,24 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         var sum_other = sum_abs - amax
                         var dr_bad = sum_other > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_other
                         if not dr_bad and amax > Float32(0.0):
-                            var half_amax = Float32(0.5) * amax
+                            var qtr_amax = Float32(0.25) * amax
+                            var tiny_thresh = amax * Float32(6.103515625e-5)
                             var small_v = SIMD[DType.float32, 8](0.0)
+                            var cnt_v = SIMD[DType.float32, 8](0.0)
+                            var tiny_any = False
                             var si = 0
                             while si < GROUP_SIZE:
                                 var axv = abs(x_ptr.unsafe_load[width=8](x_base + g_k + si).cast[DType.float32]())
-                                small_v += axv.lt(half_amax).select(axv, SIMD[DType.float32, 8](0.0))
+                                var pos = axv.gt(SIMD[DType.float32, 8](0.0))
+                                var is_sm = pos & axv.lt(qtr_amax)
+                                small_v += is_sm.select(axv, SIMD[DType.float32, 8](0.0))
+                                cnt_v += is_sm.select(SIMD[DType.float32, 8](1.0), SIMD[DType.float32, 8](0.0))
+                                if (pos & axv.lt(tiny_thresh)).reduce_or():
+                                    tiny_any = True
                                 si += 8
                             var sum_small = small_v.reduce_add()
-                            if sum_small > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_small:
+                            var cnt_small = cnt_v.reduce_add()
+                            if tiny_any or (cnt_small > Float32(0.0) and cnt_small * amax > DR_LIMIT * sum_small):
                                 dr_bad = True
                         if (
                             not (x_sum == x_sum)
@@ -14092,15 +14202,24 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         var sum_other = sum_abs - amax
                         var dr_bad = sum_other > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_other
                         if not dr_bad and amax > Float32(0.0):
-                            var half_amax = Float32(0.5) * amax
+                            var qtr_amax = Float32(0.25) * amax
+                            var tiny_thresh = amax * Float32(6.103515625e-5)
                             var small_v = SIMD[DType.float32, 8](0.0)
+                            var cnt_v = SIMD[DType.float32, 8](0.0)
+                            var tiny_any = False
                             var si = 0
                             while si < GROUP_SIZE:
                                 var axv = abs(x_ptr.unsafe_load[width=8](x_base + g_k + si).cast[DType.float32]())
-                                small_v += axv.lt(half_amax).select(axv, SIMD[DType.float32, 8](0.0))
+                                var pos = axv.gt(SIMD[DType.float32, 8](0.0))
+                                var is_sm = pos & axv.lt(qtr_amax)
+                                small_v += is_sm.select(axv, SIMD[DType.float32, 8](0.0))
+                                cnt_v += is_sm.select(SIMD[DType.float32, 8](1.0), SIMD[DType.float32, 8](0.0))
+                                if (pos & axv.lt(tiny_thresh)).reduce_or():
+                                    tiny_any = True
                                 si += 8
                             var sum_small = small_v.reduce_add()
-                            if sum_small > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_small:
+                            var cnt_small = cnt_v.reduce_add()
+                            if tiny_any or (cnt_small > Float32(0.0) and cnt_small * amax > DR_LIMIT * sum_small):
                                 dr_bad = True
                         if (
                             not (x_sum == x_sum)
@@ -14525,15 +14644,24 @@ defmodule DarkFlameMaster.Codegen.CPU do
                         var sum_other = sum_abs - amax
                         var dr_bad = sum_other > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_other
                         if not dr_bad and amax > Float32(0.0):
-                            var half_amax = Float32(0.5) * amax
+                            var qtr_amax = Float32(0.25) * amax
+                            var tiny_thresh = amax * Float32(6.103515625e-5)
                             var small_v = SIMD[DType.float32, 8](0.0)
+                            var cnt_v = SIMD[DType.float32, 8](0.0)
+                            var tiny_any = False
                             var si = 0
                             while si < GROUP_SIZE:
                                 var axv = abs(x_ptr.unsafe_load[width=8](x_base + g_k + si).cast[DType.float32]())
-                                small_v += axv.lt(half_amax).select(axv, SIMD[DType.float32, 8](0.0))
+                                var pos = axv.gt(SIMD[DType.float32, 8](0.0))
+                                var is_sm = pos & axv.lt(qtr_amax)
+                                small_v += is_sm.select(axv, SIMD[DType.float32, 8](0.0))
+                                cnt_v += is_sm.select(SIMD[DType.float32, 8](1.0), SIMD[DType.float32, 8](0.0))
+                                if (pos & axv.lt(tiny_thresh)).reduce_or():
+                                    tiny_any = True
                                 si += 8
                             var sum_small = small_v.reduce_add()
-                            if sum_small > Float32(0.0) and Float32(GROUP_SIZE - 1) * amax > DR_LIMIT * sum_small:
+                            var cnt_small = cnt_v.reduce_add()
+                            if tiny_any or (cnt_small > Float32(0.0) and cnt_small * amax > DR_LIMIT * sum_small):
                                 dr_bad = True
                         if (
                             not (x_sum == x_sum)

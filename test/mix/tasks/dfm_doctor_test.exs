@@ -549,6 +549,131 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
       assert output =~ "[warn] GPU runtime: skipped (NIF not loaded)"
     end
 
+    test "missing NIF with standalone precompiled_dir does not crash with :nif_not_loaded" do
+      precompiled = fresh_tmp_dir("dfm_doc_nif_missing_aot")
+      write_standalone_manifest!(precompiled)
+
+      with_os_env(%{"DFM_PRECOMPILED_DIR" => precompiled}, fn ->
+        with_app_env([mojo_path: :disabled, precompiled_dir: :delete], fn ->
+          output =
+            capture_io(fn ->
+              assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                Doctor.run(["--no-gpu", "--strict"],
+                  nif_check: fn -> {:error, :nif_not_loaded} end
+                )
+              end
+            end)
+
+          assert output =~ "[fail] NIF not loaded (:nif_not_loaded)"
+          assert output =~ "[warn] Precompiled AOT: #{precompiled}"
+          assert output =~ "skipped because NIF is not loaded"
+        end)
+      end)
+    end
+
+    test "strict precompiled readiness rejects runtime SHA mismatch, standalone runtime_sha, native CPU, and missing target_meta" do
+      base = fresh_tmp_dir("dfm_doc_strict_manifest")
+
+      # 1. Standalone manifest with unexpected runtime_sha256 fails --strict
+      bad_sa_sha = Path.join(base, "standalone_with_sha")
+      File.mkdir_p!(bad_sa_sha)
+
+      write_standalone_manifest!(bad_sa_sha, %{
+        runtime_sha8: "deadbeef",
+        runtime_sha256: String.duplicate("a", 64)
+      })
+
+      # 2. Native-host-CPU manifest fails --strict when Mojo disabled and DFM_ALLOW_NATIVE_PRECOMPILED unset
+      native_dir = Path.join(base, "native_cpu")
+      File.mkdir_p!(native_dir)
+
+      write_standalone_manifest!(native_dir, %{
+        target_meta: %{
+          "sample_key" => %{
+            device: :cpu,
+            standalone: true,
+            effective_target: "--target-triple aarch64-unknown-linux-gnu",
+            target_flags: [],
+            native_host_cpu: true,
+            apple_metal4_mma: false,
+            required_cpu_features: []
+          }
+        }
+      })
+
+      # 3. Missing per-entry target_meta fails --strict
+      missing_meta_dir = Path.join(base, "missing_entry_meta")
+      File.mkdir_p!(missing_meta_dir)
+      write_standalone_manifest!(missing_meta_dir, %{target_meta: %{}})
+
+      # 4. Standalone entry with invalid target_meta (missing effective_target) fails target check
+      bad_target_dir = Path.join(base, "bad_target_meta")
+      File.mkdir_p!(bad_target_dir)
+
+      write_standalone_manifest!(bad_target_dir, %{
+        target_meta: %{
+          "sample_key" => %{
+            device: :cpu,
+            standalone: true,
+            effective_target: nil,
+            target_flags: [],
+            native_host_cpu: false,
+            apple_metal4_mma: false,
+            required_cpu_features: []
+          }
+        }
+      })
+
+      # 5. Runtime-required manifest with mismatched runtime_sha256 fails --strict
+      rt_mismatch_dir = Path.join(base, "rt_sha_mismatch")
+      File.mkdir_p!(rt_mismatch_dir)
+
+      ext = if match?({:unix, :darwin}, :os.type()), do: ".dylib", else: ".so"
+
+      for stem <- [
+            "libMSupportGlobals",
+            "libAsyncRTRuntimeGlobals",
+            "libKGENCompilerRTShared",
+            "libAsyncRTMojoBindings"
+          ] do
+        write_standalone_stub_lib!(Path.join(rt_mismatch_dir, "#{stem}#{ext}"))
+      end
+
+      write_standalone_manifest!(rt_mismatch_dir, %{
+        runtime_required: true,
+        runtime_sha8: "00000000",
+        runtime_sha256: String.duplicate("0", 64)
+      })
+
+      for {dir, expected_msg} <- [
+            {bad_sa_sha, "unexpected runtime_sha metadata"},
+            {native_dir, "native host CPU"},
+            {missing_meta_dir, "missing standalone metadata"},
+            {bad_target_dir, "missing valid target metadata"},
+            {rt_mismatch_dir, "does not match manifest runtime_sha8=00000000"}
+          ] do
+        with_os_env(
+          %{"DFM_PRECOMPILED_DIR" => dir, "DFM_ALLOW_NATIVE_PRECOMPILED" => nil},
+          fn ->
+            with_app_env(
+              [mojo_path: :disabled, precompiled_dir: :delete, allow_native_precompiled: :delete],
+              fn ->
+                out =
+                  capture_io(fn ->
+                    assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                      Doctor.run(["--no-gpu", "--strict"])
+                    end
+                  end)
+
+                assert out =~ "[fail] Precompiled AOT: #{dir}"
+                assert out =~ expected_msg
+              end
+            )
+          end
+        )
+      end
+    end
+
     test "CPU-only host with missing cc warns on linker and passes --strict" do
       output =
         capture_io(fn ->

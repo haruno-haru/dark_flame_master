@@ -709,11 +709,12 @@ defmodule Mix.Tasks.Dfm.Doctor do
         ".dfm_doctor_probe_#{System.unique_integer([:positive, :monotonic])}_#{:erlang.phash2(self())}"
       )
 
-    case File.open(probe, [:write, :exclusive]) do
-      {:ok, io} ->
-        _ = File.close(io)
+    case :file.open(probe, [:write, :exclusive, :binary, :raw]) do
+      {:ok, fd} ->
+        write_res = :file.write(fd, "dfm_doctor_probe\n")
+        close_res = :file.close(fd)
         _ = File.rm(probe)
-        true
+        write_res == :ok and close_res == :ok
 
       {:error, _} ->
         false
@@ -757,12 +758,12 @@ defmodule Mix.Tasks.Dfm.Doctor do
             %{state: :invalid_manifest, dir: resolved, ready?: false, standalone_only?: false}
 
           manifest ->
-            validate_precompiled_manifest_info(manifest, resolved, nif_ok?, host_abi)
+            validate_precompiled_manifest_info(manifest, resolved, probe_opts, nif_ok?, host_abi)
         end
     end
   end
 
-  defp validate_precompiled_manifest_info(manifest, dir, nif_ok?, host_abi) do
+  defp validate_precompiled_manifest_info(manifest, dir, probe_opts, nif_ok?, host_abi) do
     version = Map.get(manifest, :version)
     schema = Map.get(manifest, :cache_schema)
     manifest_nif_abi = Map.get(manifest, :nif_abi)
@@ -773,36 +774,24 @@ defmodule Mix.Tasks.Dfm.Doctor do
     target_meta = Map.get(manifest, :target_meta, %{})
     target_meta_valid? = is_map(target_meta)
 
-    required_isa =
-      if target_meta_valid? do
-        target_meta
-        |> Map.values()
-        |> Enum.flat_map(fn
-          %{} = meta ->
-            explicit =
-              case Map.get(meta, :required_cpu_features) do
-                list when is_list(list) -> list
-                _ -> []
-              end
+    basic_ok? =
+      version == 2 and schema == Toolchain.cache_schema() and
+        manifest_nif_abi == Toolchain.nif_abi() and is_boolean(runtime_required?) and
+        is_map(entries) and target_meta_valid?
 
-            derived = Hardware.extract_required_cpu_features(Map.get(meta, :effective_target))
-            explicit ++ derived
-
-          _ ->
-            []
-        end)
-        |> Enum.filter(&Hardware.valid_feature_atom?/1)
-        |> Enum.uniq()
-        |> Enum.sort()
-      else
-        []
-      end
-
-    isa_check = Hardware.check_cpu_features(required_isa)
+    runtime_check =
+      if basic_ok?, do: Toolchain.validate_precompiled_runtime(manifest, dir), else: :ok
 
     entries_check =
-      if is_map(entries) and target_meta_valid? and is_boolean(runtime_required?) do
-        Toolchain.validate_precompiled_entries(manifest, dir)
+      if basic_ok? and runtime_check == :ok do
+        Toolchain.validate_precompiled_entries(manifest, dir, check_standalone?: nif_ok?)
+      else
+        :ok
+      end
+
+    target_check =
+      if basic_ok? and runtime_check == :ok and entries_check == :ok do
+        Toolchain.validate_precompiled_entries_target(manifest, dir, probe_opts)
       else
         :ok
       end
@@ -831,46 +820,58 @@ defmodule Mix.Tasks.Dfm.Doctor do
         not target_meta_valid? ->
           "invalid target_meta metadata"
 
-        runtime_required? and not Toolchain.runtime_libs_present?(dir) ->
-          "missing required staged Mojo runtime libraries"
+        match?({:error, _}, runtime_check) ->
+          {:error, reason} = runtime_check
+          reason
 
         not runtime_required? and entry_count == 0 ->
           "standalone manifest has 0 entries"
-
-        not runtime_required? and Toolchain.runtime_libs_present?(dir) ->
-          "standalone manifest directory contains unexpected Mojo runtime libraries"
 
         match?({:error, _}, entries_check) ->
           {:error, reason} = entries_check
           reason
 
-        match?({:error, _}, isa_check) ->
-          {:error, missing} = isa_check
-          "requires host CPU ISA features not supported here: #{inspect(missing)}"
+        match?({:error, _}, target_check) ->
+          {:error, reason} = target_check
+          reason
 
         true ->
           nil
       end
 
-    if is_nil(error_reason) do
-      %{
-        state: :ready,
-        dir: dir,
-        version: version,
-        entry_count: entry_count,
-        os_arch_abi: manifest_abi,
-        runtime_required?: runtime_required?,
-        ready?: true,
-        standalone_only?: not runtime_required?
-      }
-    else
-      %{
-        state: :incompatible,
-        dir: dir,
-        reason: error_reason,
-        ready?: false,
-        standalone_only?: false
-      }
+    cond do
+      not is_nil(error_reason) ->
+        %{
+          state: :incompatible,
+          dir: dir,
+          reason: error_reason,
+          ready?: false,
+          standalone_only?: false
+        }
+
+      not nif_ok? ->
+        %{
+          state: :unverified_nif,
+          dir: dir,
+          version: version,
+          entry_count: entry_count,
+          os_arch_abi: manifest_abi,
+          runtime_required?: runtime_required?,
+          ready?: false,
+          standalone_only?: false
+        }
+
+      true ->
+        %{
+          state: :ready,
+          dir: dir,
+          version: version,
+          entry_count: entry_count,
+          os_arch_abi: manifest_abi,
+          runtime_required?: runtime_required?,
+          ready?: true,
+          standalone_only?: not runtime_required?
+        }
     end
   end
 
@@ -918,6 +919,21 @@ defmodule Mix.Tasks.Dfm.Doctor do
       :fail,
       "Precompiled AOT: #{dir} (#{reason})",
       "rebuild with mix dfm.compile --clean"
+    )
+  end
+
+  defp format_precompiled_item(
+         %{
+           state: :unverified_nif,
+           dir: dir,
+           version: version,
+           entry_count: entry_count
+         },
+         _mojo_ok?
+       ) do
+    item(
+      :warn,
+      "Precompiled AOT: #{dir} (manifest.etf v#{version}, #{entry_count} kernel(s); host ABI and standalone verification skipped because NIF is not loaded)"
     )
   end
 

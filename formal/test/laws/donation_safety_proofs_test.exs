@@ -1588,10 +1588,10 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
         rfl
       """
 
-    law weighted_combine_transitive_x_alias_unsafe(p_id, a_id, w_id, out_id),
+    law weighted_combine_transitive_x_alias_unsafe(p_id, mid_id, a_id, w_id, out_id),
       requires:
-        is_integer(p_id) and is_integer(a_id) and is_integer(w_id) and is_integer(out_id) and
-          p_id != a_id,
+        is_integer(p_id) and is_integer(mid_id) and is_integer(a_id) and is_integer(w_id) and
+          is_integer(out_id) and p_id != mid_id and p_id != a_id and mid_id != a_id,
       ensures:
         Donation.in_place_safe?(
           {:weighted_combine,
@@ -1606,46 +1606,64 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
            }},
           p_id,
           out_id,
-          %{a_id => p_id},
+          %{a_id => mid_id, mid_id => p_id},
           %{}
         ) == false,
       proof: ~LEAN"""
-      cases p_id <;> simp [«weighted_combine_transitive_x_alias_unsafe:requires/4»] at requires
+      cases p_id <;> simp [«weighted_combine_transitive_x_alias_unsafe:requires/5»] at requires
       rename_i p
+      cases mid_id <;> simp at requires
+      rename_i m
       cases a_id <;> simp at requires
       rename_i a
       cases w_id <;> simp at requires
       cases out_id <;> simp at requires
+      have hpm : p ≠ m := by intro h; subst h; simp at requires
       have hpa : p ≠ a := by intro h; subst h; simp at requires
-      have h_enum := (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).property
-      refine ⟨4, fun depth hdepth => ?_⟩
-      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 3 := ⟨depth - 3, by omega⟩
-      simp [«weighted_combine_transitive_x_alias_unsafe:ensures/4»,
+      have hma : m ≠ a := by intro h; subst h; simp at requires
+      have hmp : (Lynx.Term.integer m).mapPut (Lynx.Term.integer p)
+          ((Lynx.Term.integer a).mapPut (Lynx.Term.integer m) []) =
+          [(Lynx.Term.integer a, Lynx.Term.integer m),
+           (Lynx.Term.integer m, Lynx.Term.integer p)] := by
+        simp [Lynx.Term.mapPut, hma]
+      have hprop := (Lynx.Term.mapEnumeration
+          [(Lynx.Term.integer a, Lynx.Term.integer m),
+           (Lynx.Term.integer m, Lynx.Term.integer p)]).property
+      refine ⟨5, fun depth hdepth => ?_⟩
+      obtain ⟨d, rfl⟩ : ∃ d, depth = d + 4 := ⟨depth - 4, by omega⟩
+      simp [«weighted_combine_transitive_x_alias_unsafe:ensures/5»,
             Elixir.DarkFlameMaster.Donation.«in_place_safe?/5»,
             Elixir.DarkFlameMaster.Donation.«in_place_safe_stage?/5»,
             Elixir.DarkFlameMaster.Donation.«-in_place_safe?/5-fun-0-/3»,
             Erlang.program.«Elixir.DarkFlameMaster.Donation:-in_place_safe?/5-fun-0-/1».pure,
             Erlang.maps.«keys/1»,
             Lynx.Except.andAlso,
-            Lynx.Term.mapPutAll, Lynx.Term.mapPut, Lynx.Term.mapLookup, Lynx.Term.mapEntries]
-      generalize (Lynx.Term.mapEnumeration [(Lynx.Term.integer a, Lynx.Term.integer p)]).val = es at h_enum ⊢
-      obtain ⟨_, hlu, hsub⟩ := h_enum
-      rcases es with _ | ⟨e1, rest⟩
+            Lynx.Term.mapPutAll, Lynx.Term.mapEntries, hmp]
+      generalize (Lynx.Term.mapEnumeration
+          [(Lynx.Term.integer a, Lynx.Term.integer m),
+           (Lynx.Term.integer m, Lynx.Term.integer p)]).val = es at hprop ⊢
+      obtain ⟨_, hlu, hsub⟩ := hprop
+      rcases es with _ | ⟨e1, _ | ⟨e2, rest⟩⟩
       · have ha := hlu (Lynx.Term.integer a)
         simp [Lynx.Term.mapLookup] at ha
-      · have hmem : e1 ∈ [(Lynx.Term.integer a, Lynx.Term.integer p)] := hsub e1 (by simp)
-        have he1 : e1 = (Lynx.Term.integer a, Lynx.Term.integer p) := by simpa using hmem
-        subst he1
-        cases rest with
+      · have hmem : e1 ∈ [(Lynx.Term.integer a, Lynx.Term.integer m),
+                          (Lynx.Term.integer m, Lynx.Term.integer p)] := hsub e1 (by simp)
+        rcases (by simpa using hmem) with rfl | rfl
+        · have hm := hlu (Lynx.Term.integer m)
+          simp [Lynx.Term.mapLookup, hma] at hm
+        · have ha := hlu (Lynx.Term.integer a)
+          simp [Lynx.Term.mapLookup] at ha
+          omega
+      · cases rest with
         | nil =>
           simp [Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
                 Elixir.Map.«get/2», Elixir.Map.«get/3»,
-                Lynx.Term.getMapKeys, Lynx.Term.list, hpa]
+                Lynx.Term.getMapKeys, Lynx.Term.list, hpm, hpa, hma]
           rfl
-        | cons e2 rest2 =>
+        | cons e3 rest2 =>
           simp [Elixir.DarkFlameMaster.Donation.«resolve_alias_root_fuel/3»,
                 Elixir.Map.«get/2», Elixir.Map.«get/3»,
-                Lynx.Term.getMapKeys, Lynx.Term.list, hpa]
+                Lynx.Term.getMapKeys, Lynx.Term.list, hpm, hpa, hma]
           rfl
       """
 

@@ -429,14 +429,38 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
             {&Nx.LinAlg.solve/2, [a4, b4]},
             {&Nx.LinAlg.determinant/1, [a4]},
             {&Nx.LinAlg.qr/1, [a4]},
-            {&Nx.LinAlg.svd/1, [a4]}
+            {&Nx.LinAlg.svd/1, [a4]},
+            {&Nx.LinAlg.eigh/1, [a4]}
           ] do
         src = DarkFlameMaster.to_mojo(fun, args, device: :gpu)
         assert src =~ "def _dfm_gpu_device_barrier():"
         assert src =~ "is_apple_gpu()"
         assert src =~ "fence()"
-        assert src =~ "_dfm_gpu_device_barrier()"
+        # Must actually invoke _dfm_gpu_device_barrier() inside kernel body (not just define it)
+        assert length(Regex.scan(~r/_dfm_gpu_device_barrier\(\)/, src)) >= 2
       end
+
+      # Single-quoted Mojo string literals must be preserved by comment/unsafe_offset rewriters
+      custom_sq = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "single_quote_literal",
+          output: Nx.template({4}, :f32),
+          grid_dim: 1,
+          block_dim: 4,
+          gpu: """
+          def sq_kernel(x: Pointer[Float32, MutAnyOrigin], out: Pointer[Float32, MutAnyOrigin]):
+              var tag = '# keep unsafe_offset= intact'
+              _ = tag
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  out[unsafe_offset=tid] = x[unsafe_offset=tid] + 1.0
+          """,
+          fallback: fn t -> Nx.add(t, 1.0) end
+        )
+      end
+
+      sq_src = DarkFlameMaster.to_mojo(custom_sq, [Nx.template({4}, :f32)], device: :gpu)
+      assert sq_src =~ "'# keep unsafe_offset= intact'"
     end
   end
 
@@ -447,6 +471,14 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       ref_sum = ref_eval(&ScanOps.cumsum_last/1, [x_sum])
       assert Nx.to_flat_list(Nx.is_infinity(got_sum)) == Nx.to_flat_list(Nx.is_infinity(ref_sum))
       assert Nx.to_flat_list(Nx.is_infinity(got_sum)) == [0, 1, 1]
+
+      # f16 rounding at every step: 65504 + 8 rounds back to 65504 in f16 (must NOT overflow to Inf)
+      x_round = Nx.tensor([65_504.0, 8.0, 8.0], type: :f16)
+      got_round = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :cpu).(x_round)
+      ref_round = ref_eval(&ScanOps.cumsum_last/1, [x_round])
+
+      assert Nx.to_flat_list(Nx.as_type(got_round, :f32)) ==
+               Nx.to_flat_list(Nx.as_type(ref_round, :f32))
 
       x_prod = Nx.tensor([1.0e-4, 1.0e-4, 1.0e4], type: :f16)
       got_prod = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :cpu).(x_prod)
@@ -464,6 +496,26 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert Nx.to_flat_list(Nx.is_infinity(got_sum)) == Nx.to_flat_list(Nx.is_infinity(ref_sum))
       assert Nx.to_flat_list(Nx.is_infinity(got_sum)) == [0, 1, 1]
 
+      # Serial GPU f16 step rounding: [65504, 8, 8] stays finite 65504 matching Nx
+      x_round = Nx.tensor([65_504.0, 8.0, 8.0], type: :f16)
+      got_round = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :gpu).(x_round)
+      ref_round = ref_eval(&ScanOps.cumsum_last/1, [x_round])
+
+      assert Nx.to_flat_list(Nx.as_type(got_round, :f32)) ==
+               Nx.to_flat_list(Nx.as_type(ref_round, :f32))
+
+      # Block-scan width-256 GPU f16 non-associativity: overflow at lane 4 stays +Inf across block,
+      # matching sequential CPU IEEE-754 f16 prefix sum
+      vals_256 = [60_000.0, 0.0, 0.0, 0.0, 60_000.0, -60_000.0] ++ List.duplicate(0.0, 250)
+      x_256 = Nx.tensor(vals_256, type: :f16)
+      got_256 = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :gpu).(x_256)
+      got_256_cpu = DarkFlameMaster.jit(&ScanOps.cumsum_last/1, device: :cpu).(x_256)
+
+      assert Nx.to_flat_list(Nx.is_infinity(got_256)) ==
+               Nx.to_flat_list(Nx.is_infinity(got_256_cpu))
+
+      assert Enum.take(Nx.to_flat_list(Nx.is_infinity(got_256)), 8) == [0, 0, 0, 0, 1, 1, 1, 1]
+
       x_prod = Nx.tensor([1.0e-4, 1.0e-4, 1.0e4], type: :f16)
       got_prod = DarkFlameMaster.jit(&ScanOps.cumprod_last/1, device: :gpu).(x_prod)
       ref_prod = ref_eval(&ScanOps.cumprod_last/1, [x_prod])
@@ -472,7 +524,7 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
                Nx.to_flat_list(Nx.as_type(ref_prod, :f32))
     end
 
-    test "tiny CPU dot stays standalone pure-libc AOT, zero-K dot_fused applies epilogue, and while tuple swap avoids WAR aliasing" do
+    test "tiny CPU dot stays standalone pure-libc AOT with f32 accumulation for f16/bf16, zero-K dot_fused applies epilogue, and while tuple swap avoids WAR aliasing" do
       tiny_dot = fn a, b -> Nx.dot(a, b) end
       a_tiny = Nx.tensor([1.0, 2.0, 3.0], type: :f32)
       b_tiny = Nx.tensor([[4.0, 5.0], [6.0, 7.0], [8.0, 9.0]], type: :f32)
@@ -505,14 +557,56 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
         1.0e-5
       )
 
-      # Zero-K fused dot + bias epilogue writes exact bias instead of uninitialized output
+      # Tiny f16 & bf16 CPU dots accumulate in f32 (no intermediate f16 Inf) AND stay standalone
+      a_f16 = Nx.tensor([60_000.0, 60_000.0, -60_000.0], type: :f16)
+      b_f16 = Nx.tensor([1.0, 1.0, 1.0], type: :f16)
+      src_f16 = DarkFlameMaster.to_mojo(tiny_dot, [a_f16, b_f16], device: :cpu)
+      refute src_f16 =~ "DeviceContext"
+
+      {:ok, build_f16} =
+        DarkFlameMaster.Toolchain.compile_shared_lib(src_f16,
+          device: :cpu,
+          cache_dir: dir,
+          standalone_cpu: true
+        )
+
+      assert build_f16.standalone == true
+      assert DarkFlameMaster.Toolchain.standalone_shared_lib?(build_f16.path)
+
+      got_f16_1d = DarkFlameMaster.jit(tiny_dot, device: :cpu).(a_f16, b_f16)
+      assert Nx.to_number(Nx.as_type(got_f16_1d, :f32)) == 60_000.0
+
+      a_f16_2d = Nx.reshape(a_f16, {1, 3})
+      b_f16_2d = Nx.reshape(b_f16, {3, 1})
+      got_f16_2d = DarkFlameMaster.jit(tiny_dot, device: :cpu).(a_f16_2d, b_f16_2d)
+      assert Nx.to_number(Nx.as_type(got_f16_2d[0][0], :f32)) == 60_000.0
+
+      batched_tiny = fn x, y -> Nx.dot(x, [2], [0], y, [1], [0]) end
+      a_f16_3d = Nx.broadcast(a_f16_2d, {2, 1, 3})
+      b_f16_3d = Nx.broadcast(b_f16_2d, {2, 3, 1})
+      got_f16_3d = DarkFlameMaster.jit(batched_tiny, device: :cpu).(a_f16_3d, b_f16_3d)
+      assert Nx.to_flat_list(Nx.as_type(got_f16_3d, :f32)) == [60_000.0, 60_000.0]
+
+      # Zero-K fused dot + bias epilogue actually lowers to :dot_fused and writes exact bias
       fused_zero_k = fn a, b, bias -> Nx.add(Nx.dot(a, b), bias) end
       a0 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {3, 0})
       b0 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {0, 2})
       bias0 = Nx.tensor([1.5, -2.25], type: :f32)
 
+      g_z0 =
+        DarkFlameMaster.to_graph(fused_zero_k, [a0, b0, bias0],
+          device: :cpu,
+          fuse_matmul_epilogue: true
+        )
+
+      assert Enum.any?(g_z0.stages, &match?({:dot_fused, _}, &1))
+
       assert_all_close(
-        DarkFlameMaster.jit(fused_zero_k, device: :cpu).(a0, b0, bias0),
+        DarkFlameMaster.jit(fused_zero_k, device: :cpu, fuse_matmul_epilogue: true).(
+          a0,
+          b0,
+          bias0
+        ),
         ref_eval(fused_zero_k, [a0, b0, bias0]),
         1.0e-6
       )

@@ -460,7 +460,7 @@ defmodule DarkFlameMaster.X86VnniQuantTest do
           case DarkFlameMaster.Hardware.cpu_topology() do
             {:ok, %{probe: %{method: method}, isa: %{features: feats}}}
             when method != :beam and is_list(feats) ->
-              Enum.all?([:avx2, :fma, :f16c], &(&1 in feats))
+              Enum.all?([:avx2, :fma, :f16c, :bmi1, :bmi2, :lzcnt, :movbe], &(&1 in feats))
 
             _ ->
               false
@@ -514,13 +514,15 @@ defmodule DarkFlameMaster.X86VnniQuantTest do
       end
     end
 
-    test "Q16 dynamic-range fallback catches two equal large activation outliers on CPU" do
-      for dt <- [:f16, :bf16] do
-        # Symmetric W4 weights [0, 0, 1, 0, ...] (quantized nibbles [8, 8, 9, 8, ...])
+    test "Q16 dynamic-range fallback catches equal and asymmetric dual activation outliers on CPU" do
+      for dt <- [:f16, :bf16],
+          bits <- [4, 8],
+          second_outlier <- [32_768.0, 12_288.0] do
+        # Symmetric weights [0, 0, 1, 0, ...] with huge dual outliers and tiny signal in lane 2
         w_row = [0.0, 0.0, 1.0] ++ List.duplicate(0.0, 61)
         w = Nx.tensor(List.duplicate(w_row, 8), type: dt)
-        qw = Quantization.quantize(w, bits: 4, group_size: 64, mode: :symmetric)
-        x = Nx.tensor([[32_768.0, 32_768.0, 0.25] ++ List.duplicate(0.0, 61)], type: dt)
+        qw = Quantization.quantize(w, bits: bits, group_size: 64, mode: :symmetric)
+        x = Nx.tensor([[32_768.0, second_outlier, 0.25] ++ List.duplicate(0.0, 61)], type: dt)
 
         got =
           Nx.Defn.jit_apply(&Ops.qmm/2, [x, qw],

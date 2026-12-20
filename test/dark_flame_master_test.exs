@@ -873,7 +873,9 @@ defmodule DarkFlameMasterTest do
         kt = k_in |> Nx.reshape({seq, heads, hd}) |> Nx.transpose(axes: [1, 2, 0])
         v = v_in |> Nx.reshape({seq, heads, hd}) |> Nx.transpose(axes: [1, 0, 2])
         scores = Nx.multiply(Nx.dot(q, [2], [0], kt, [1], [0]), scale)
-        probs = MathKernels.softmax_last(Nx.select(cmask, scores, -1.0e9))
+
+        probs =
+          MathKernels.softmax_last(Nx.select(cmask, scores, Nx.Constants.neg_infinity(:f32)))
 
         Nx.dot(probs, [2], [0], v, [1], [0])
         |> Nx.transpose(axes: [1, 0, 2])
@@ -935,7 +937,7 @@ defmodule DarkFlameMasterTest do
       sdpa_runtime_mask = fn q, kt, v, m ->
         scale = Nx.rsqrt(Nx.as_type(hd, :f32))
         scores = Nx.multiply(Nx.dot(q, [2], [0], kt, [1], [0]), scale)
-        probs = MathKernels.softmax_last(Nx.select(m, scores, -1.0e9))
+        probs = MathKernels.softmax_last(Nx.select(m, scores, Nx.Constants.neg_infinity(:f32)))
         Nx.dot(probs, [2], [0], v, [1], [0])
       end
 

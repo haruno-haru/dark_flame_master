@@ -243,13 +243,135 @@ defmodule DarkFlameMaster.Dynamic do
       graph = Graph.from_expr(expr, norm_opts)
       {graph, schema}
     else
-      {points, dags, rejected_probes} = trace_probe_dags(fun, template_args, schema, norm_opts)
-      unified_dag = unify_dags(dags, points, schema)
-      verify_rejected_probes!(rejected_probes, unified_dag.domain_guards)
-      graph = Graph.optimize_and_fuse(unified_dag, norm_opts)
-      {graph, schema}
+      build_dynamic_graph_normalized(fun, template_args, schema, norm_opts, false)
     end
   end
+
+  defp build_dynamic_graph_normalized(
+         fun,
+         template_args,
+         schema,
+         norm_opts,
+         allow_straddle_throw?
+       ) do
+    {unified_dag, rejected_probes} =
+      trace_and_unify_dynamic(fun, template_args, schema, norm_opts, allow_straddle_throw?)
+
+    verify_rejected_probes!(rejected_probes, unified_dag.domain_guards)
+    graph = Graph.optimize_and_fuse(unified_dag, norm_opts)
+    {graph, schema}
+  end
+
+  defp trace_and_unify_dynamic(fun, template_args, schema, norm_opts, allow_straddle_throw?) do
+    try do
+      {points, dags, rejected_probes} =
+        trace_probe_dags(fun, template_args, schema, norm_opts, nil)
+
+      {unify_dags(dags, points, schema), rejected_probes}
+    catch
+      :throw, {:dfm_linalg_aspect_straddle, op, m, n} ->
+        retry_dynamic_monotone(
+          fun,
+          template_args,
+          schema,
+          norm_opts,
+          allow_straddle_throw?,
+          op,
+          m,
+          n,
+          nil,
+          2
+        )
+    end
+  end
+
+  defp retry_dynamic_monotone(
+         _fun,
+         _template_args,
+         _schema,
+         _norm_opts,
+         true,
+         op,
+         m,
+         n,
+         _prev_start,
+         0
+       ) do
+    throw({:dfm_linalg_aspect_straddle, op, m, n})
+  end
+
+  defp retry_dynamic_monotone(
+         _fun,
+         _template_args,
+         _schema,
+         _norm_opts,
+         false,
+         op,
+         m,
+         n,
+         _prev_start,
+         0
+       ) do
+    raise ArgumentError,
+          "dynamic compilation failed: #{inspect(op)} shape specialization straddled rows == cols " <>
+            "across probe shapes (#{inspect(m)} vs #{inspect(n)})"
+  end
+
+  defp retry_dynamic_monotone(
+         fun,
+         template_args,
+         schema,
+         norm_opts,
+         allow_straddle_throw?,
+         _op,
+         m,
+         n,
+         prev_start,
+         retries_left
+       ) do
+    max_static = schema.static_dims |> Enum.max(fn -> 0 end)
+    bound = max(max_static, straddle_dim_bound(m, n))
+    base_start = max(@probe_base_start, bound + 2)
+
+    min_start =
+      if is_integer(prev_start), do: max(base_start, prev_start * 2 + 2), else: base_start
+
+    try do
+      {points, dags, rejected_probes} =
+        trace_probe_dags(fun, template_args, schema, norm_opts, min_start)
+
+      {unify_dags(dags, points, schema), rejected_probes}
+    catch
+      :throw, {:dfm_linalg_aspect_straddle, next_op, next_m, next_n} ->
+        retry_dynamic_monotone(
+          fun,
+          template_args,
+          schema,
+          norm_opts,
+          allow_straddle_throw?,
+          next_op,
+          next_m,
+          next_n,
+          min_start,
+          retries_left - 1
+        )
+    end
+  end
+
+  defp straddle_dim_bound(m, n) do
+    max(dim_const_bound(m), dim_const_bound(n))
+  end
+
+  defp dim_const_bound(c) when is_integer(c), do: abs(c)
+
+  defp dim_const_bound(%SymDim{terms: terms}) do
+    Enum.reduce(terms, 0, fn
+      {c, []}, acc -> max(acc, abs(c))
+      _, acc -> acc
+    end)
+  end
+
+  defp dim_const_bound(_), do: 0
 
   @spec compile_plan(function(), list(), keyword()) :: map()
   def compile_plan(fun, template_args, opts \\ [])
@@ -258,11 +380,30 @@ defmodule DarkFlameMaster.Dynamic do
     compile_plan_normalized(fun, template_args, norm_opts)
   end
 
-  defp compile_plan_normalized(fun, template_args, norm_opts) do
+  defp compile_plan_normalized(fun, template_args, norm_opts, allow_straddle_throw? \\ false) do
     plan_opts =
       Keyword.put(norm_opts, :hooks, active_hook_markers(Keyword.get(norm_opts, :hooks, %{})))
 
-    {graph, schema} = build_graph_normalized(fun, template_args, plan_opts)
+    {graph, schema} =
+      if allow_straddle_throw? do
+        {:arity, arity} = Function.info(fun, :arity)
+
+        if length(template_args) != arity do
+          raise ArgumentError,
+                "expected #{arity} template argument(s) matching function arity, got #{length(template_args)}"
+        end
+
+        schema = analyze_template_args(template_args)
+
+        if schema.sym_names == [] do
+          build_graph_normalized(fun, template_args, plan_opts)
+        else
+          build_dynamic_graph_normalized(fun, template_args, schema, plan_opts, true)
+        end
+      else
+        build_graph_normalized(fun, template_args, plan_opts)
+      end
+
     build_plan_from_graph(graph, schema, plan_opts)
   end
 
@@ -491,17 +632,20 @@ defmodule DarkFlameMaster.Dynamic do
          do_force?,
          runtime_hooks
        ) do
-    if dyn_map != %{} and Map.get(plan, :domain_guards, []) != [] and
-         not Map.get(plan, :segmented?, false) do
+    if dyn_map != %{} and Map.get(plan, :domain_guards, []) != [] do
       {param_tensors, dims_tuple} = extract_and_validate_runtime_args!(plan.schema, runtime_args)
 
-      if domain_guards_all_satisfied?(plan.domain_guards, dims_tuple) do
-        run_plan_with_params(plan, param_tensors, dims_tuple, runtime_hooks)
-      else
-        static_key = build_jit_shape_key(runtime_args, %{})
+      violated =
+        Enum.reject(plan.domain_guards, &domain_guard_satisfied?(&1, dims_tuple))
 
-        static_plan =
-          try do
+      cond do
+        violated == [] ->
+          run_plan_with_params(plan, param_tensors, dims_tuple, runtime_hooks)
+
+        Enum.all?(violated, &shape_specialization_guard?/1) ->
+          static_key = build_jit_shape_key(runtime_args, %{})
+
+          static_plan =
             fetch_or_compile_jit_plan(
               fun,
               fun_key,
@@ -512,12 +656,11 @@ defmodule DarkFlameMaster.Dynamic do
               cache_opts,
               do_force?
             )
-          rescue
-            _ ->
-              check_domain_guards!(plan.domain_guards, dims_tuple)
-          end
 
-        execute_plan(static_plan, runtime_args, runtime_hooks)
+          execute_plan(static_plan, runtime_args, runtime_hooks)
+
+        true ->
+          check_domain_guards!(plan.domain_guards, dims_tuple)
       end
     else
       execute_plan(plan, runtime_args, runtime_hooks)
@@ -572,33 +715,72 @@ defmodule DarkFlameMaster.Dynamic do
     hooks = Keyword.get(compile_opts, :hooks, %{})
     plan_opts = Keyword.put(compile_opts, :hooks, active_hook_markers(hooks))
 
-    with {:ok, fkey} <- fun_key,
-         {:ok, norm_shape_key} <- normalize_cache_term(shape_key) do
-      cache_key = {:dfm_jit, fkey, norm_shape_key, cache_opts}
+    allow_fallback? = dyn_map != %{}
 
-      if force? do
-        template_args = build_jit_template_args(runtime_args, dyn_map)
-
-        Coordinator.cache_force_refresh(cache_key, fn ->
-          {:store, compile_plan_normalized(fun, template_args, plan_opts)}
-        end)
-      else
-        case Coordinator.cache_get(cache_key) do
-          {:ok, plan} ->
-            plan
-
-          :miss ->
-            template_args = build_jit_template_args(runtime_args, dyn_map)
-
-            Coordinator.cache_fetch_or_store(cache_key, fn ->
-              {:store, compile_plan_normalized(fun, template_args, plan_opts)}
-            end)
+    compile_entry = fn template_args ->
+      if allow_fallback? do
+        try do
+          {:store, compile_plan_normalized(fun, template_args, plan_opts, true)}
+        catch
+          :throw, {:dfm_linalg_aspect_straddle, _op, _m, _n} ->
+            {:skip, :dfm_linalg_aspect_straddle}
         end
+      else
+        {:store, compile_plan_normalized(fun, template_args, plan_opts, false)}
       end
-    else
-      _ ->
-        template_args = build_jit_template_args(runtime_args, dyn_map)
-        compile_plan_normalized(fun, template_args, plan_opts)
+    end
+
+    result =
+      with {:ok, fkey} <- fun_key,
+           {:ok, norm_shape_key} <- normalize_cache_term(shape_key) do
+        cache_key = {:dfm_jit, fkey, norm_shape_key, cache_opts}
+
+        if force? do
+          template_args = build_jit_template_args(runtime_args, dyn_map)
+
+          Coordinator.cache_force_refresh(cache_key, fn ->
+            compile_entry.(template_args)
+          end)
+        else
+          case Coordinator.cache_get(cache_key) do
+            {:ok, plan} ->
+              plan
+
+            :miss ->
+              template_args = build_jit_template_args(runtime_args, dyn_map)
+
+              Coordinator.cache_fetch_or_store(cache_key, fn ->
+                compile_entry.(template_args)
+              end)
+          end
+        end
+      else
+        _ ->
+          template_args = build_jit_template_args(runtime_args, dyn_map)
+
+          case compile_entry.(template_args) do
+            {:store, plan} -> plan
+            {:skip, reason} -> reason
+          end
+      end
+
+    case result do
+      :dfm_linalg_aspect_straddle when allow_fallback? ->
+        static_key = build_jit_shape_key(runtime_args, %{})
+
+        fetch_or_compile_jit_plan(
+          fun,
+          fun_key,
+          static_key,
+          runtime_args,
+          %{},
+          compile_opts,
+          cache_opts,
+          force?
+        )
+
+      plan ->
+        plan
     end
   end
 
@@ -1355,12 +1537,19 @@ defmodule DarkFlameMaster.Dynamic do
 
   ## Probe Point Generation & Tracing
 
-  defp trace_probe_dags(fun, template_args, schema, opts) do
+  defp trace_probe_dags(fun, template_args, schema, opts, monotone_start) do
     sym_names = schema.sym_names
     k = length(sym_names)
     forbidden = schema.static_dims
+    monotone? = is_integer(monotone_start)
 
-    {p_base, p_vars, used} = build_base_and_var_points(k, forbidden)
+    {p_base, p_vars, used} =
+      if monotone? do
+        build_base_and_var_points_monotone(k, forbidden, monotone_start)
+      else
+        build_base_and_var_points(k, forbidden)
+      end
+
     base_and_var_points = [p_base | p_vars]
 
     base_and_var_dags =
@@ -1374,9 +1563,44 @@ defmodule DarkFlameMaster.Dynamic do
       |> Enum.max(fn -> @probe_base_start end)
 
     {p_check, dag_check, rejected_probes} =
-      trace_check_point(fun, template_args, sym_names, k, max_probe_val, used, opts)
+      trace_check_point(
+        fun,
+        template_args,
+        sym_names,
+        k,
+        max_probe_val,
+        used,
+        opts,
+        monotone?
+      )
 
     {base_and_var_points ++ [p_check], base_and_var_dags ++ [dag_check], rejected_probes}
+  end
+
+  defp build_base_and_var_points_monotone(k, forbidden, start) do
+    # Strictly monotone coordinates above `start` so d_0 < d_1 < ... < d_{k-1} across all probes
+    # and all probes stay strictly above known static dimensions.
+    {base_vals_rev, used, _prev} =
+      Enum.reduce(0..(k - 1)//1, {[], forbidden, nil}, fn i, {vals, used_set, prev} ->
+        parity = rem(i, 2)
+        target = if prev == nil, do: start, else: prev + 14
+        v = next_candidate(target, parity, used_set)
+        {[v | vals], MapSet.put(used_set, v), v}
+      end)
+
+    base_list = Enum.reverse(base_vals_rev)
+    p_base = List.to_tuple(base_list)
+
+    {var_points_rev, used} =
+      Enum.reduce(0..(k - 1)//1, {[], used}, fn i, {pts, used_set} ->
+        base_i = Enum.at(base_list, i)
+        opp_parity = 1 - rem(base_i, 2)
+        v = next_candidate(base_i + 7, opp_parity, used_set)
+        pt = List.to_tuple(List.replace_at(base_list, i, v))
+        {[pt | pts], MapSet.put(used_set, v)}
+      end)
+
+    {p_base, Enum.reverse(var_points_rev), used}
   end
 
   defp build_base_and_var_points(k, forbidden) do
@@ -1403,9 +1627,19 @@ defmodule DarkFlameMaster.Dynamic do
     {p_base, Enum.reverse(var_points_rev), used}
   end
 
-  defp trace_check_point(fun, template_args, sym_names, k, max_probe_val, used, opts) do
+  defp trace_check_point(
+         fun,
+         template_args,
+         sym_names,
+         k,
+         max_probe_val,
+         used,
+         opts,
+         monotone?
+       ) do
     large_start = max(@probe_large_start, max_probe_val + 1)
-    p_large = build_distinct_point(k, large_start, @probe_large_step, used)
+    step = if monotone?, do: 14, else: @probe_large_step
+    p_large = build_distinct_point(k, large_start, step, used, monotone?)
 
     try do
       dag = trace_one_point(fun, template_args, sym_names, p_large, opts)
@@ -1422,6 +1656,7 @@ defmodule DarkFlameMaster.Dynamic do
           max_probe_val,
           used,
           opts,
+          monotone?,
           p_large,
           e,
           orig_st
@@ -1437,21 +1672,24 @@ defmodule DarkFlameMaster.Dynamic do
          max_probe_val,
          used,
          opts,
+         monotone?,
          p_large,
          orig_err,
          orig_st
        ) do
     mid_start = max(@probe_mid_start, max_probe_val + 1)
     near_start = max_probe_val + @probe_near_offset
+    mid_step = if monotone?, do: 14, else: @probe_large_step
+    near_step = if monotone?, do: 14, else: @probe_near_step
 
     candidates =
       if mid_start < elem(p_large, 0) do
         [
-          build_distinct_point(k, mid_start, @probe_large_step, used),
-          build_distinct_point(k, near_start, @probe_near_step, used)
+          build_distinct_point(k, mid_start, mid_step, used, monotone?),
+          build_distinct_point(k, near_start, near_step, used, monotone?)
         ]
       else
-        [build_distinct_point(k, near_start, @probe_near_step, used)]
+        [build_distinct_point(k, near_start, near_step, used, monotone?)]
       end
 
     Enum.reduce_while(candidates, {[{p_large, orig_err, orig_st}], nil}, fn pt, {rejected, _} ->
@@ -1486,12 +1724,24 @@ defmodule DarkFlameMaster.Dynamic do
     Enum.any?(guards, fn guard -> not domain_guard_satisfied?(guard, dims_tuple) end)
   end
 
-  defp build_distinct_point(k, start, step, used) do
+  defp build_distinct_point(k, start, step, used, false) do
     {vals_rev, _} =
       Enum.reduce(0..(k - 1)//1, {[], used}, fn i, {acc, used_set} ->
         parity = rem(i + 1, 2)
         v = next_candidate(start + i * step, parity, used_set)
         {[v | acc], MapSet.put(used_set, v)}
+      end)
+
+    vals_rev |> Enum.reverse() |> List.to_tuple()
+  end
+
+  defp build_distinct_point(k, start, step, used, true) do
+    {vals_rev, _, _} =
+      Enum.reduce(0..(k - 1)//1, {[], used, nil}, fn i, {acc, used_set, prev} ->
+        parity = rem(i + 1, 2)
+        target = if prev == nil, do: start, else: prev + step
+        v = next_candidate(target, parity, used_set)
+        {[v | acc], MapSet.put(used_set, v), v}
       end)
 
     vals_rev |> Enum.reverse() |> List.to_tuple()
@@ -1946,14 +2196,26 @@ defmodule DarkFlameMaster.Dynamic do
         {%{base | shape: out_shape, fft_length: fft_len}, axis_nonneg_guards(out_shape)}
 
       op when op in [:qr, :svd] ->
-        out_shape = solve_shape_axes!(probe_nodes, points, op)
         [in_id] = base.args
         in_shape = Map.fetch!(sym_nodes, in_id).shape
         rank = tuple_size(in_shape)
 
+        reduced_aspect? =
+          rank >= 2 and (op == :svd or Map.get(base, :mode, :reduced) == :reduced)
+
+        if reduced_aspect? do
+          m = elem(in_shape, rank - 2)
+          n = elem(in_shape, rank - 1)
+
+          if linalg_aspect_straddles?(m, n, points) do
+            throw({:dfm_linalg_aspect_straddle, op, m, n})
+          end
+        end
+
+        out_shape = solve_shape_axes!(probe_nodes, points, op)
+
         aspect_guards =
-          if rank >= 2 and Map.get(base, :output_index, 0) == 0 and
-               (op == :svd or Map.get(base, :mode, :reduced) == :reduced) do
+          if reduced_aspect? and Map.get(base, :output_index, 0) == 0 do
             m = elem(in_shape, rank - 2)
             n = elem(in_shape, rank - 1)
             label = if op == :svd, do: "SVD", else: "QR reduced"
@@ -2629,6 +2891,11 @@ defmodule DarkFlameMaster.Dynamic do
                 "but Nx traced #{inspect(pn.shape)}"
       end
     end)
+  end
+
+  defp linalg_aspect_straddles?(m, n, points) do
+    diffs = Enum.map(points, fn pt -> SymDim.eval(m, pt) - SymDim.eval(n, pt) end)
+    Enum.any?(diffs, &(&1 > 0)) and Enum.any?(diffs, &(&1 < 0))
   end
 
   defp linalg_aspect_guards(m, n, points, label) do
@@ -3467,11 +3734,11 @@ defmodule DarkFlameMaster.Dynamic do
     SymDim.eval(expr, dims_tuple) != 0
   end
 
-  defp domain_guards_all_satisfied?([], _dims_tuple), do: true
-
-  defp domain_guards_all_satisfied?(guards, dims_tuple) do
-    Enum.all?(guards, &domain_guard_satisfied?(&1, dims_tuple))
+  defp shape_specialization_guard?({:lte, _lhs, _rhs, msg}) when is_binary(msg) do
+    String.contains?(msg, "shape specialization")
   end
+
+  defp shape_specialization_guard?(_), do: false
 
   @doc false
   def check_domain_guards!(guards, dims_tuple) do

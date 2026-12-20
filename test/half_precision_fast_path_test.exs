@@ -69,7 +69,7 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
     rows = Nx.iota({s, s}, axis: 0)
     cols = Nx.iota({s, s}, axis: 1)
     mask = Nx.greater_equal(rows, cols)
-    neg = Nx.as_type(-1.0e4, Nx.type(q_shd))
+    neg = Nx.Constants.neg_infinity(Nx.type(q_shd))
     masked = Nx.select(Nx.broadcast(mask, {h, s, s}), scores, neg)
     probs = softmax_last(masked)
     out = Nx.dot(probs, [2], [0], v, [1], [0])

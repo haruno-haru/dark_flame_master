@@ -13,6 +13,32 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
       x * Nx.rsqrt(sq_mean + 1.0e-6) * weight
     end
 
+    defn rms_norm_f16_cast_before_gamma(x, weight) do
+      xf = Nx.as_type(x, :f32)
+      sq_mean = Nx.sum(xf * xf, axes: [-1], keep_axes: true) / Nx.axis_size(xf, -1)
+      norm = Nx.as_type(xf * Nx.rsqrt(sq_mean + 1.0e-5), :f16)
+      norm * weight
+    end
+
+    defn prefill_qkv_post_f16_cast_before_gamma(
+           q_in,
+           k_in,
+           v_in,
+           k_cache,
+           v_cache,
+           q_norm,
+           k_norm,
+           cos,
+           sin
+         ) do
+      q = q_in |> rms_norm_f16_cast_before_gamma(q_norm) |> rope_half_split(cos, sin)
+      k = k_in |> rms_norm_f16_cast_before_gamma(k_norm) |> rope_half_split(cos, sin)
+
+      kc_out = Nx.put_slice(k_cache, [0, 0, 0, 0], k)
+      vc_out = Nx.put_slice(v_cache, [0, 0, 0, 0], v_in)
+      {q, kc_out, vc_out}
+    end
+
     defn split_swiglu(x) do
       half = div(Nx.axis_size(x, -1), 2)
       g = Nx.slice_along_axis(x, 0, half, axis: -1)
@@ -677,9 +703,13 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
     end
 
     @tag :gpu
-    test "caps grid_dim.y <= 65535 with grid-stride loops for large batched transpose and small-N dot" do
+    test "caps grid_dim.y/z <= 65535 with grid-stride loops across transpose, small-N, fallback GEMM, quant GEMV, and top_k" do
       batched_dot_fn = fn a, b -> Nx.dot(a, [1], [0], b, [1], [0]) end
       small_n_dot_fn = fn a, b -> Nx.dot(a, [1], b, [1]) end
+      fallback_2d_fn = fn a, b -> Nx.dot(a, b) end
+      fallback_batched_fn = fn a, b -> Nx.dot(a, [2], [0], b, [1], [0]) end
+      qmm_fn = fn x, qw -> DarkFlameMaster.Quantization.matmul(x, qw) end
+      topk_fn = fn x -> Nx.top_k(x, k: 2) end
 
       batched_src =
         DarkFlameMaster.to_mojo(
@@ -695,12 +725,67 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
           device: :gpu
         )
 
+      fb_2d_src =
+        DarkFlameMaster.to_mojo(
+          fallback_2d_fn,
+          [Nx.template({1_048_561, 2}, :s32), Nx.template({2, 1}, :s32)],
+          device: :gpu
+        )
+
+      fb_batched_src =
+        DarkFlameMaster.to_mojo(
+          fallback_batched_fn,
+          [Nx.template({65_536, 4, 2}, :s32), Nx.template({65_536, 2, 4}, :s32)],
+          device: :gpu
+        )
+
+      qw_small =
+        DarkFlameMaster.Quantization.quantize(
+          Nx.broadcast(Nx.tensor(0.25, type: :f32), {8, 64}),
+          bits: 4,
+          group_size: 64,
+          mode: :affine
+        )
+
+      qmm_gemv_src =
+        DarkFlameMaster.to_mojo(
+          qmm_fn,
+          [Nx.template({262_141, 64}, :f16), qw_small],
+          device: :gpu
+        )
+
+      topk_src =
+        DarkFlameMaster.to_mojo(
+          topk_fn,
+          [Nx.template({65_536, 8}, :f32)],
+          device: :gpu
+        )
+
       assert batched_src =~ "_dfm_gpu_transpose_tiled["
       assert small_n_src =~ "_dfm_gpu_small_n_gemm["
+      assert fb_2d_src =~ "var row_stride = Int(grid_dim.y * block_dim.y)"
+      assert fb_batched_src =~ "var batch = Int(block_idx.z)"
+      assert qmm_gemv_src =~ "_dfm_gpu_qmm_gemv_w4["
+      assert topk_src =~ "_dfm_gpu_topk_"
 
-      for src <- [batched_src, small_n_src] do
-        for [_, y_str] <- Regex.scan(~r/grid_dim=\([^,]+,\s*(\d+)/, src) do
-          assert String.to_integer(y_str) <= 65_535
+      # Validate every grid_dim=(x, y[, z]) expression has y and z capped <= 65535
+      assert_capped = fn expr ->
+        trimmed = String.trim(expr)
+
+        case Integer.parse(trimmed) do
+          {n, ""} -> assert n <= 65_535, "uncapped grid_dim literal #{n} > 65535"
+          _ -> assert trimmed =~ "65535", "uncapped dynamic grid_dim expression: #{trimmed}"
+        end
+      end
+
+      for src <- [batched_src, small_n_src, fb_2d_src, fb_batched_src, qmm_gemv_src, topk_src] do
+        for [_, inner] <- Regex.scan(~r/grid_dim=\(([^\n]+)\),\s*\n\s*block_dim=/, src) do
+          parts =
+            Regex.scan(~r/(?:[^,()]|\([^)]*\))+/, inner)
+            |> Enum.map(&hd/1)
+
+          if length(parts) >= 2, do: assert_capped.(Enum.at(parts, 1))
+          if length(parts) >= 3, do: assert_capped.(Enum.at(parts, 2))
         end
       end
 
@@ -717,6 +802,74 @@ defmodule DarkFlameMaster.GpuPrefillFusionAndCodegenTest do
       got_s = DarkFlameMaster.jit(small_n_dot_fn, device: :gpu).(a_s, b_s)
       ref_s = Nx.Defn.jit_apply(small_n_dot_fn, [a_s, b_s], compiler: Nx.Defn.Evaluator)
       assert max_abs_err(got_s, ref_s) <= 1.0e-4
+
+      # Live GPU execution for fallback 2D GEMM (grid_dim.y > 65535), fallback batched GEMM (grid_dim.z > 65535), and top_k
+      a_fb = Nx.broadcast(Nx.tensor(1, type: :s32), {1_048_561, 2})
+      b_fb = Nx.tensor([[3], [4]], type: :s32)
+      got_fb = DarkFlameMaster.jit(fallback_2d_fn, device: :gpu).(a_fb, b_fb)
+      assert Nx.to_number(got_fb[0][0]) == 7
+      assert Nx.to_number(got_fb[1_048_560][0]) == 7
+
+      a_bb = Nx.broadcast(Nx.tensor(2, type: :s32), {65_536, 4, 2})
+      b_bb = Nx.broadcast(Nx.tensor(3, type: :s32), {65_536, 2, 4})
+      got_bb = DarkFlameMaster.jit(fallback_batched_fn, device: :gpu).(a_bb, b_bb)
+      assert Nx.to_number(got_bb[0][0][0]) == 12
+      assert Nx.to_number(got_bb[65_535][3][3]) == 12
+
+      x_tk = Nx.iota({65_536, 8}, axis: 1, type: :f32)
+      {tk_v, tk_i} = DarkFlameMaster.jit(topk_fn, device: :gpu).(x_tk)
+      assert Nx.to_flat_list(tk_v[65_535]) == [7.0, 6.0]
+      assert Nx.to_flat_list(tk_i[65_535]) == [7, 6]
+
+      # Live GPU execution for mixed-precision quant GEMV with M > 65535 * 4
+      x_qm = Nx.broadcast(Nx.tensor(1.0, type: :f16), {262_141, 64})
+      got_qm = DarkFlameMaster.jit(qmm_fn, device: :gpu).(x_qm, qw_small)
+      assert abs(Nx.to_number(got_qm[0][0]) - 16.0) < 0.5
+      assert abs(Nx.to_number(got_qm[262_140][7]) - 16.0) < 0.5
+    end
+
+    @tag :gpu
+    test "qkv_post preserves RMSNorm cast_before_gamma? without f16 overflow" do
+      base_vec = Nx.tensor(List.duplicate([1.0, 2.0], 32) |> List.flatten(), type: :f16)
+      q_in = Nx.broadcast(base_vec, {1, 2, 8, 64})
+      k_in = Nx.broadcast(base_vec, {1, 2, 2, 64})
+      v_in = Nx.broadcast(base_vec, {1, 2, 2, 64})
+      k_cache = Nx.broadcast(Nx.tensor(0.0, type: :f16), {1, 4, 2, 64})
+      v_cache = Nx.broadcast(Nx.tensor(0.0, type: :f16), {1, 4, 2, 64})
+      q_norm = Nx.broadcast(Nx.tensor(51_808.0, type: :f16), {64})
+      k_norm = Nx.broadcast(Nx.tensor(51_808.0, type: :f16), {64})
+      cos_t = Nx.broadcast(Nx.tensor(1.0, type: :f16), {1, 2, 1, 32})
+      sin_t = Nx.broadcast(Nx.tensor(0.0, type: :f16), {1, 2, 1, 32})
+
+      args = [q_in, k_in, v_in, k_cache, v_cache, q_norm, k_norm, cos_t, sin_t]
+
+      g =
+        DarkFlameMaster.to_graph(&PrefillOps.prefill_qkv_post_f16_cast_before_gamma/9, args,
+          device: :gpu
+        )
+
+      assert Enum.any?(
+               g.stages,
+               &match?(
+                 {:qkv_post, %{q_norm_cast_before_gamma?: true, k_norm_cast_before_gamma?: true}},
+                 &1
+               )
+             )
+
+      {gq, gkc, gvc} =
+        DarkFlameMaster.jit(&PrefillOps.prefill_qkv_post_f16_cast_before_gamma/9, device: :gpu)
+        |> apply(args)
+
+      {rq, rkc, rvc} =
+        Nx.Defn.jit_apply(&PrefillOps.prefill_qkv_post_f16_cast_before_gamma/9, args,
+          compiler: Nx.Defn.Evaluator
+        )
+
+      assert Nx.to_number(Nx.any(Nx.is_infinity(gq))) == 0
+      assert Nx.to_number(Nx.any(Nx.is_infinity(gkc))) == 0
+      assert max_abs_err(gq, rq) <= 64.0
+      assert max_abs_err(gkc, rkc) <= 64.0
+      assert max_abs_err(gvc, rvc) <= 1.0e-3
     end
 
     @tag :gpu

@@ -882,10 +882,12 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   @doc false
-  def validate_precompiled_entries(manifest, dir) when is_map(manifest) and is_binary(dir) do
+  def validate_precompiled_entries(manifest, dir, opts \\ [])
+      when is_map(manifest) and is_binary(dir) and is_list(opts) do
     entries = Map.get(manifest, :entries)
     target_meta = Map.get(manifest, :target_meta, %{})
     runtime_required? = Map.get(manifest, :runtime_required, true)
+    check_standalone? = Keyword.get(opts, :check_standalone?, true)
 
     cond do
       not is_map(entries) ->
@@ -926,14 +928,119 @@ defmodule DarkFlameMaster.Toolchain do
                 not valid_shared_lib_binary?(lib_path) ->
                   {:halt, {:error, "invalid shared library artifact #{filename}"}}
 
-                entry_standalone? and not standalone_shared_lib?(lib_path) ->
-                  {:halt,
-                   {:error,
-                    "standalone kernel artifact #{filename} has unexpected non-system dynamic library dependencies"}}
+                entry_standalone? and check_standalone? ->
+                  case check_standalone_shared_lib(lib_path) do
+                    :ok ->
+                      {:cont, :ok}
+
+                    :non_standalone ->
+                      {:halt,
+                       {:error,
+                        "standalone kernel artifact #{filename} has unexpected non-system dynamic library dependencies"}}
+
+                    :nif_not_loaded ->
+                      {:halt,
+                       {:error,
+                        "NIF not loaded; cannot verify standalone kernel artifact #{filename}"}}
+                  end
 
                 true ->
                   {:cont, :ok}
               end
+          end
+        end)
+    end
+  end
+
+  defp check_standalone_shared_lib(lib_path) do
+    if standalone_shared_lib?(lib_path), do: :ok, else: :non_standalone
+  rescue
+    e in ErlangError ->
+      if e.original == :nif_not_loaded do
+        :nif_not_loaded
+      else
+        reraise e, __STACKTRACE__
+      end
+  end
+
+  @doc false
+  def validate_precompiled_runtime(manifest, dir) when is_map(manifest) and is_binary(dir) do
+    runtime_required? = Map.get(manifest, :runtime_required, true)
+    manifest_rt_sha8 = Map.get(manifest, :runtime_sha8)
+    manifest_rt_sha256 = Map.get(manifest, :runtime_sha256)
+
+    cond do
+      not is_boolean(runtime_required?) ->
+        {:error, "invalid runtime_required metadata"}
+
+      runtime_required? == false ->
+        cond do
+          not is_nil(manifest_rt_sha8) or not is_nil(manifest_rt_sha256) ->
+            {:error, "standalone manifest has unexpected runtime_sha metadata"}
+
+          runtime_dir_sha256(dir) != :miss ->
+            {:error, "standalone manifest directory contains unexpected Mojo runtime libraries"}
+
+          true ->
+            :ok
+        end
+
+      not runtime_libs_present?(dir) ->
+        {:error, "missing required staged Mojo runtime libraries"}
+
+      not is_binary(manifest_rt_sha256) or byte_size(manifest_rt_sha256) != 64 or
+        not is_binary(manifest_rt_sha8) or byte_size(manifest_rt_sha8) != 8 ->
+        {:error, "missing runtime_sha256/runtime_sha8 metadata"}
+
+      true ->
+        case runtime_dir_sha256(dir) do
+          {:ok, ^manifest_rt_sha256} ->
+            if binary_part(manifest_rt_sha256, 0, 8) == manifest_rt_sha8 do
+              :ok
+            else
+              {:error,
+               "inconsistent runtime_sha8=#{manifest_rt_sha8} vs runtime_sha256=#{manifest_rt_sha256}"}
+            end
+
+          {:ok, actual_sha256} ->
+            {:error,
+             "staged Mojo runtime sha8=#{binary_part(actual_sha256, 0, 8)} does not match manifest runtime_sha8=#{manifest_rt_sha8}"}
+
+          other ->
+            {:error, "missing required staged Mojo runtime libraries (#{inspect(other)})"}
+        end
+    end
+  end
+
+  @doc false
+  def validate_precompiled_entries_target(manifest, dir, opts \\ [])
+      when is_map(manifest) and is_binary(dir) and is_list(opts) do
+    entries = Map.get(manifest, :entries)
+    target_meta = Map.get(manifest, :target_meta)
+
+    cond do
+      not is_map(entries) ->
+        {:error, "invalid entries metadata"}
+
+      not is_map(target_meta) ->
+        {:error, "invalid target_meta metadata"}
+
+      true ->
+        entries
+        |> Map.keys()
+        |> Enum.sort()
+        |> Enum.reduce_while(:ok, fn key, :ok ->
+          case Map.get(target_meta, key) do
+            %{device: device} when device in [:cpu, :gpu] ->
+              case validate_precompiled_entry_target(manifest, key, device, opts, dir) do
+                :ok -> {:cont, :ok}
+                {:error, _} = err -> {:halt, err}
+              end
+
+            _ ->
+              {:halt,
+               {:error,
+                "precompiled manifest in #{dir} is missing valid target metadata for #{key}; rebuild with `mix dfm.compile --clean`"}}
           end
         end)
     end

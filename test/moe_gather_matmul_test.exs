@@ -1652,7 +1652,19 @@ defmodule DarkFlameMaster.MoeGatherMatMulTest do
           device: :gpu
         )
 
-      assert length(Regex.scan(~r/_dfm_gpu_moe_sort_1cta\[/, src)) >= 2
+      # Two disjoint index slices must invoke the sort kernel at least twice (even with compiled handle dedup)
+      sort_handles =
+        Regex.scan(~r/var _f_(\d+) = ctx\.compile_function\[_dfm_gpu_moe_sort_1cta\[/, src)
+        |> Enum.map(fn [_, id] -> "_fp_#{id}" end)
+
+      assert sort_handles != []
+
+      sort_launches =
+        Enum.reduce(sort_handles, 0, fn fp, acc ->
+          acc + length(Regex.scan(~r/ctx\[\]\.enqueue_function\(#{fp}\[\]/, src))
+        end)
+
+      assert sort_launches >= 2
 
       jit_d = DarkFlameMaster.jit(&MoeOps.disjoint_slice_gathers/4, device: :gpu)
       eval_d = Nx.Defn.jit(&MoeOps.disjoint_slice_gathers/4, compiler: Nx.Defn.Evaluator)
@@ -1740,6 +1752,53 @@ defmodule DarkFlameMaster.MoeGatherMatMulTest do
 
       ref_e1 = Nx.Defn.jit_apply(&MoeOps.combine_residual/3, [x_empty, w_empty, res_empty])
       assert_close(got_e1, ref_e1, 1.0e-5, 1.0e-5)
+
+      # Dynamic symbolic k = s - 4 that evaluates to k = 0 at runtime (s = 4) and k = 2 (s = 6)
+      dyn_k_comb_fn = fn x_in, w_in ->
+        s = Nx.axis_size(x_in, 1)
+        xs = Nx.slice(x_in, [0, 0, 0], [4, s - 4, 16])
+        ws = Nx.slice(w_in, [0, 0], [4, s - 4])
+        MoeOps.combine_plain(xs, ws)
+      end
+
+      g_dyn_k =
+        DarkFlameMaster.to_graph(
+          dyn_k_comb_fn,
+          [DarkFlameMaster.dyn({4, :s, 16}, :bf16), DarkFlameMaster.dyn({4, :s}, :f32)],
+          device: :gpu
+        )
+
+      assert Enum.any?(g_dyn_k.stages, &match?({:weighted_combine, _}, &1))
+
+      dyn_comb =
+        DarkFlameMaster.jit(dyn_k_comb_fn,
+          device: :gpu,
+          dynamic: [{0, 1, :s}, {1, 1, :s}]
+        )
+
+      x_s4 = rand_tensor(2992, {4, 4, 16}, :bf16, 0.5)
+      w_s4 = rand_tensor(2993, {4, 4}, :f32, 0.5)
+      got_s4 = dyn_comb.(to_gpu(x_s4), to_gpu(w_s4))
+      ref_s4 = Nx.Defn.jit_apply(dyn_k_comb_fn, [x_s4, w_s4], compiler: Nx.Defn.Evaluator)
+      assert_close(got_s4, ref_s4, 1.0e-5, 1.0e-5)
+
+      x_s6 = rand_tensor(2994, {4, 6, 16}, :bf16, 0.5)
+      w_s6 = rand_tensor(2995, {4, 6}, :f32, 0.5)
+      got_s6 = dyn_comb.(to_gpu(x_s6), to_gpu(w_s6))
+      ref_s6 = Nx.Defn.jit_apply(dyn_k_comb_fn, [x_s6, w_s6], compiler: Nx.Defn.Evaluator)
+      assert_close(got_s6, ref_s6, 2.0e-2, 2.0e-2)
+
+      # M5 Metal 4 MoE f16 uses per-thread local_ovf + single post-loop Atomic.fetch_add (no wrap)
+      m5_moe_src =
+        DarkFlameMaster.to_mojo(
+          &MoeOps.gather_unsorted/3,
+          [Nx.template({64, 64}, :f16), qw_large, Nx.template({64, 1}, :s32)],
+          device: :gpu,
+          apple_metal4_mma: true
+        )
+
+      assert m5_moe_src =~ "var local_ovf = False"
+      assert m5_moe_src =~ "if local_ovf:"
     end
   end
 end

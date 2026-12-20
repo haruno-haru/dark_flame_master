@@ -166,7 +166,14 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
     rows = Nx.iota({sq, skv}, axis: 0)
     cols = Nx.iota({sq, skv}, axis: 1)
     mask = Nx.less_equal(cols, rows)
-    masked = Nx.select(Nx.broadcast(mask, Nx.shape(scores), axes: [2, 3]), scores, -1.0e9)
+
+    masked =
+      Nx.select(
+        Nx.broadcast(mask, Nx.shape(scores), axes: [2, 3]),
+        scores,
+        Nx.Constants.neg_infinity(:f32)
+      )
+
     probs = softmax_last(masked) |> Nx.as_type(Nx.type(q))
     Nx.dot(probs, [3], [0, 1], v_rep, [2], [0, 1])
   end
@@ -961,7 +968,7 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
         assert_close(out_chunk, ref_eval(&gqa_chunked_prefill_causal/3, [qg, kg, vg]), tol)
 
-        # Masked KV-cache decode (partial mask + all-zero masked batch row -> 0.0 without NaN)
+        # Masked KV-cache decode (partial mask + all-zero masked batch row -> NaN matching Nx)
         {qd, key} = rand_normal(key, 0.0, 0.35, {2, 8, 1, 72}, dt)
         {kd, key} = rand_normal(key, 0.0, 0.35, {2, 2, 128, 72}, dt)
         {vd, _key} = rand_normal(key, 0.0, 0.35, {2, 2, 128, 72}, dt)
@@ -992,9 +999,9 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
         assert_close(Nx.slice_along_axis(out_masked, 0, 1, axis: 0), ref_b0, tol)
 
-        # Batch 1 is 100% masked out -> finite 0.0 output (no NaN)
+        # Batch 1 is 100% masked out -> NaN matching Nx Evaluator
         got_b1 = Nx.slice_along_axis(out_masked, 1, 1, axis: 0) |> Nx.as_type(:f32)
-        assert Nx.to_number(Nx.reduce_max(Nx.abs(got_b1))) == 0.0
+        assert Nx.to_number(Nx.all(Nx.is_nan(got_b1))) == 1
       end
     end
 
@@ -1054,6 +1061,166 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         )
 
       assert_close(out_neg, Nx.broadcast(Nx.tensor(3.5, type: :f32), {1, 2, 1, 32}), 1.0e-3)
+    end
+
+    test "CPU Softmax and FlashAttention preserve true -Inf and +Inf NaN semantics" do
+      # 1. Replacement -Inf softmax with all-false mask returns NaN matching Nx
+      masked_sm = fn x, m ->
+        masked = Nx.select(m, x, Nx.Constants.neg_infinity(:f32))
+        mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+        ex = Nx.exp(Nx.subtract(masked, mx))
+        Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+      end
+
+      x_sm = Nx.tensor([[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]], type: :f32)
+      m_sm = Nx.tensor([[1, 0, 1, 0], [0, 0, 0, 0]], type: :u8)
+      got_sm = DarkFlameMaster.jit(masked_sm, device: :cpu).(x_sm, m_sm)
+      ref_sm = ref_eval(masked_sm, [x_sm, m_sm])
+      assert_close(got_sm[0], ref_sm[0], 1.0e-5)
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_sm[1]))) == 1
+
+      # 2. CPU FlashAttention with [+Inf, -Inf, ...] score returns NaN matching Nx
+      q_inf = Nx.broadcast(Nx.tensor(1.0e20, type: :f32), {1, 2, 1, 32})
+
+      k_inf =
+        Nx.concatenate(
+          [
+            Nx.broadcast(Nx.tensor(1.0e20, type: :f32), {1, 2, 1, 32}),
+            Nx.broadcast(Nx.tensor(-1.0e20, type: :f32), {1, 2, 31, 32})
+          ],
+          axis: 2
+        )
+
+      v_inf = Nx.broadcast(Nx.tensor(2.0, type: :f32), {1, 2, 32, 32})
+
+      got_inf =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_inf, k_inf, v_inf],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_inf))) == 1
+
+      # 3. CPU FlashAttention with all -Inf scores returns NaN matching Nx
+      k_all_ninf = Nx.broadcast(Nx.tensor(-1.0e20, type: :f32), {1, 2, 32, 32})
+
+      got_all_ninf =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_inf, k_all_ninf, v_inf],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_all_ninf))) == 1
+    end
+
+    @tag :gpu
+    test "GPU Softmax, FlashDecode boolean-mask -Inf guard, and M5 FlashPrefill true -Inf parity" do
+      # 1. Replacement -Inf softmax with all-false mask returns NaN on GPU
+      masked_sm = fn x, m ->
+        masked = Nx.select(m, x, Nx.Constants.neg_infinity(:f32))
+        mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+        ex = Nx.exp(Nx.subtract(masked, mx))
+        Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+      end
+
+      x_sm = Nx.tensor([[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]], type: :f32)
+      m_sm = Nx.tensor([[1, 0, 1, 0], [0, 0, 0, 0]], type: :u8)
+      got_sm = DarkFlameMaster.jit(masked_sm, device: :gpu).(x_sm, m_sm)
+      ref_sm = ref_eval(masked_sm, [x_sm, m_sm])
+      assert_close(got_sm[0], ref_sm[0], 1.0e-5)
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_sm[1]))) == 1
+
+      # 2. GPU scalar online softmax (cols = 3) and vec4 (cols = 4) on [+Inf, -Inf, ...] -> NaN
+      pos_inf = Nx.Constants.infinity(:f32)
+      neg_inf = Nx.Constants.neg_infinity(:f32)
+      sm_plain = fn x -> softmax_last(x) end
+
+      x_scalar = Nx.stack([pos_inf, neg_inf, neg_inf]) |> Nx.reshape({1, 3})
+      got_scalar = DarkFlameMaster.jit(sm_plain, device: :gpu).(x_scalar)
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_scalar))) == 1
+
+      x_vec4 = Nx.stack([pos_inf, neg_inf, neg_inf, neg_inf]) |> Nx.reshape({1, 4})
+      got_vec4 = DarkFlameMaster.jit(sm_plain, device: :gpu).(x_vec4)
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_vec4))) == 1
+
+      # 3. GPU FlashDecode boolean-mask with -Inf score on a valid key does NOT poison finite keys
+      q_d = Nx.broadcast(Nx.tensor(1.0e20, type: :f32), {1, 2, 1, 32})
+
+      k_d =
+        Nx.concatenate(
+          [
+            Nx.broadcast(Nx.tensor(-1.0e20, type: :f32), {1, 2, 1, 32}),
+            Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 2, 31, 32})
+          ],
+          axis: 2
+        )
+
+      v_d =
+        Nx.concatenate(
+          [
+            Nx.broadcast(Nx.tensor(99.0, type: :f32), {1, 2, 1, 32}),
+            Nx.broadcast(Nx.tensor(4.5, type: :f32), {1, 2, 31, 32})
+          ],
+          axis: 2
+        )
+
+      mask_all_valid = Nx.broadcast(Nx.tensor(1, type: :u8), {1, 1, 1, 1, 32})
+
+      got_ninf_guard =
+        Nx.Defn.jit_apply(&gqa_decode_masked/4, [q_d, k_d, v_d, mask_all_valid],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert_close(
+        got_ninf_guard,
+        Nx.broadcast(Nx.tensor(4.5, type: :f32), {1, 2, 1, 32}),
+        1.0e-3
+      )
+
+      # 4. GPU FlashDecode all-masked row and all-(-Inf) / (+Inf, -Inf) rows return NaN matching Nx
+      mask_all_false = Nx.broadcast(Nx.tensor(0, type: :u8), {1, 1, 1, 1, 32})
+
+      got_masked_nan =
+        Nx.Defn.jit_apply(&gqa_decode_masked/4, [q_d, k_d, v_d, mask_all_false],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_masked_nan))) == 1
+
+      k_pos_neg =
+        Nx.concatenate(
+          [
+            Nx.broadcast(Nx.tensor(1.0e20, type: :f32), {1, 2, 1, 32}),
+            Nx.broadcast(Nx.tensor(-1.0e20, type: :f32), {1, 2, 31, 32})
+          ],
+          axis: 2
+        )
+
+      got_pos_nan =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_d, k_pos_neg, v_d],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_pos_nan))) == 1
+
+      # 5. M5 Metal 4 FlashPrefill uses true -Inf sentinel (not finite -3.4028234e38)
+      m5_src =
+        DarkFlameMaster.to_mojo(
+          &gqa_5d_native_causal/3,
+          [
+            Nx.template({1, 8, 64, 128}, :bf16),
+            Nx.template({1, 2, 64, 128}, :bf16),
+            Nx.template({1, 2, 64, 128}, :bf16)
+          ],
+          device: :gpu,
+          apple_metal4_mma: true
+        )
+
+      assert m5_src =~ "Float32(-1.0) / Float32(0.0)"
+      refute m5_src =~ "-3.4028234e38"
     end
   end
 end

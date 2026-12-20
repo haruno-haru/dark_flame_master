@@ -3,6 +3,16 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
 
   alias DarkFlameMaster.{Backend, Codegen, Dynamic, Graph, NIF, Toolchain}
 
+  defmodule QrHookOps do
+    import Nx.Defn
+
+    defn qr_hooked(x) do
+      {q, r} = Nx.LinAlg.qr(x)
+      q = Nx.io_call(q, :qr_tap)
+      {q, r}
+    end
+  end
+
   defp make_spd(seed, n, type) do
     key = Nx.Random.key(seed)
     {m, _} = Nx.Random.normal(key, shape: {n, n}, type: :f64)
@@ -939,6 +949,212 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
         )
 
       assert_all_close(got_det64, Nx.tensor(1.0, type: :f64), atol: 1.0e-12)
+
+      # 3x3 scaled determinant must NOT overflow intermediate products (1e-20 * 1e20 * 1e20 = 1e20)
+      det3_f32 = Nx.make_diagonal(Nx.tensor([1.0e-20, 1.0e20, 1.0e20], type: :f32))
+      det3_f64 = Nx.make_diagonal(Nx.tensor([1.0e-200, 1.0e200, 1.0e200], type: :f64))
+
+      for target <- default_targets() do
+        got3 =
+          Nx.Defn.jit_apply(&Nx.LinAlg.determinant/1, [det3_f32],
+            compiler: DarkFlameMaster,
+            device: target
+          )
+
+        assert Nx.to_number(Nx.is_infinity(got3)) == 0
+        assert Nx.to_number(Nx.is_nan(got3)) == 0
+        assert abs(Nx.to_number(got3) - 1.0e20) / 1.0e20 < 1.0e-5
+      end
+
+      got3_64 =
+        Nx.Defn.jit_apply(&Nx.LinAlg.determinant/1, [det3_f64],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      assert Nx.to_number(Nx.is_infinity(got3_64)) == 0
+      assert abs(Nx.to_number(got3_64) - 1.0e200) / 1.0e200 < 1.0e-12
+    end
+
+    test "QR handles subnormal tails, explicit eps, and near-max scaling on CPU and GPU" do
+      qr_default = fn a -> Nx.LinAlg.qr(a) end
+      qr_eps = fn a -> Nx.LinAlg.qr(a, eps: 0.001) end
+
+      # 1. Subnormal tails: no NaN/Inf from 1/sub_max reciprocal overflow
+      sub_f64 = Nx.tensor([[1.0, 0.0], [1.0e-315, 1.0]], type: :f64)
+      sub_f32 = Nx.tensor([[1.0, 0.0], [1.0e-40, 1.0]], type: :f32)
+
+      {q64, r64} =
+        Nx.Defn.jit_apply(qr_default, [sub_f64], compiler: DarkFlameMaster, device: :cpu)
+
+      {rq64, rr64} = Nx.Defn.jit_apply(qr_default, [sub_f64], compiler: Nx.Defn.Evaluator)
+      assert Nx.to_number(Nx.any(Nx.is_nan(q64))) == 0
+      assert Nx.to_number(Nx.any(Nx.is_nan(r64))) == 0
+      assert_all_close(q64, rq64, atol: 1.0e-12)
+      assert_all_close(r64, rr64, atol: 1.0e-12)
+
+      # 2. Explicit eps: [[1.0, 0.0], [0.01, 1.0]] with eps: 0.001 matches Nx exactly
+      eps_mat = Nx.tensor([[1.0, 0.0], [0.01, 1.0]], type: :f32)
+      {rq_eps, rr_eps} = Nx.Defn.jit_apply(qr_eps, [eps_mat], compiler: Nx.Defn.Evaluator)
+
+      # 3. Near-max matrix where unscaled v^T R dot product would overflow
+      big_f32 = Nx.tensor([[1.0e20, 2.0e20], [3.0e20, 4.0e20]], type: :f32)
+      big_f64 = Nx.tensor([[1.0e155, 2.0e155], [3.0e155, 4.0e155]], type: :f64)
+
+      {qb64, rb64} =
+        Nx.Defn.jit_apply(qr_default, [big_f64], compiler: DarkFlameMaster, device: :cpu)
+
+      assert Nx.to_number(Nx.any(Nx.is_nan(qb64))) == 0
+      assert Nx.to_number(Nx.any(Nx.is_infinity(rb64))) == 0
+
+      assert_all_close(Nx.divide(Nx.dot(qb64, rb64), 1.0e155), Nx.divide(big_f64, 1.0e155),
+        atol: 1.0e-12
+      )
+
+      for target <- default_targets() do
+        {q32, r32} =
+          Nx.Defn.jit_apply(qr_default, [sub_f32], compiler: DarkFlameMaster, device: target)
+
+        {rq32, rr32} = Nx.Defn.jit_apply(qr_default, [sub_f32], compiler: Nx.Defn.Evaluator)
+        assert Nx.to_number(Nx.any(Nx.is_nan(q32))) == 0
+        assert Nx.to_number(Nx.any(Nx.is_nan(r32))) == 0
+        assert_all_close(q32, rq32, atol: 1.0e-6)
+        assert_all_close(r32, rr32, atol: 1.0e-6)
+
+        {qe, re} =
+          Nx.Defn.jit_apply(qr_eps, [eps_mat], compiler: DarkFlameMaster, device: target)
+
+        assert_all_close(qe, rq_eps, atol: 1.0e-5)
+        assert_all_close(re, rr_eps, atol: 1.0e-5)
+
+        {qb32, rb32} =
+          Nx.Defn.jit_apply(qr_default, [big_f32], compiler: DarkFlameMaster, device: target)
+
+        assert Nx.to_number(Nx.any(Nx.is_nan(qb32))) == 0
+        assert Nx.to_number(Nx.any(Nx.is_infinity(rb32))) == 0
+
+        assert_all_close(Nx.divide(Nx.dot(qb32, rb32), 1.0e20), Nx.divide(big_f32, 1.0e20),
+          atol: 1.0e-5
+        )
+      end
+    end
+
+    test "Dynamic QR and SVD handle {:m, 32} probe straddling, {:m, :n}, segmented io_call, and preserve compile errors" do
+      key = Nx.Random.key(777)
+      {a10, key} = Nx.Random.normal(key, 0.0, 1.0, shape: {10, 32}, type: :f32)
+      {a40, key} = Nx.Random.normal(key, 0.0, 1.0, shape: {40, 32}, type: :f32)
+      {b1020, key} = Nx.Random.normal(key, 0.0, 1.0, shape: {10, 20}, type: :f32)
+      {b2010, _} = Nx.Random.normal(key, 0.0, 1.0, shape: {20, 10}, type: :f32)
+
+      qr_red = fn x -> Nx.LinAlg.qr(x) end
+      svd_red = fn x -> Nx.LinAlg.svd(x, full_matrices?: false) end
+
+      for target <- default_targets() do
+        # Order A: call m=10 (< 32) first, then m=40 (> 32) on {:m, 32}
+        j_qr_a = DarkFlameMaster.jit(qr_red, device: target, dynamic: [{0, 0, :m}])
+        {q10, r10} = j_qr_a.(a10)
+        {q40, r40} = j_qr_a.(a40)
+        assert q10.shape == {10, 10} and r10.shape == {10, 32}
+        assert q40.shape == {40, 32} and r40.shape == {32, 32}
+        assert_all_close(Nx.dot(q10, r10), a10, atol: 1.0e-3)
+        assert_all_close(Nx.dot(q40, r40), a40, atol: 1.0e-3)
+
+        # SVD on {:m, 32} called with m=40 then m=10
+        j_svd = DarkFlameMaster.jit(svd_red, device: target, dynamic: [{0, 0, :m}])
+        {u40, s40, vt40} = j_svd.(a40)
+        {u10, s10, vt10} = j_svd.(a10)
+        assert u40.shape == {40, 32} and s40.shape == {32} and vt40.shape == {32, 32}
+        assert u10.shape == {10, 10} and s10.shape == {10} and vt10.shape == {10, 32}
+        assert_all_close(Nx.dot(Nx.multiply(u10, s10), vt10), a10, atol: 5.0e-3)
+
+        # Two dynamic dims {:m, :n} called with both tall and wide shapes
+        j_qr_mn =
+          DarkFlameMaster.jit(qr_red, device: target, dynamic: [{0, 0, :m}, {0, 1, :n}])
+
+        {q1, r1} = j_qr_mn.(b1020)
+        {q2, r2} = j_qr_mn.(b2010)
+        assert q1.shape == {10, 10} and r1.shape == {10, 20}
+        assert q2.shape == {20, 10} and r2.shape == {10, 10}
+        assert_all_close(Nx.dot(q1, r1), b1020, atol: 1.0e-3)
+        assert_all_close(Nx.dot(q2, r2), b2010, atol: 1.0e-3)
+
+        # Segmented dynamic QR (with defn hook / io_call) also falls back cleanly
+        parent = self()
+
+        j_seg =
+          DarkFlameMaster.jit(&QrHookOps.qr_hooked/1,
+            device: target,
+            dynamic: [{0, 0, :m}],
+            hooks: %{qr_tap: fn t -> send(parent, {:tap, t.shape}) end}
+          )
+
+        {sq10, sr10} = j_seg.(a10)
+        assert_receive {:tap, {10, 10}}
+        {sq40, sr40} = j_seg.(a40)
+        assert_receive {:tap, {40, 32}}
+        assert_all_close(Nx.dot(sq10, sr10), a10, atol: 1.0e-3)
+        assert_all_close(Nx.dot(sq40, sr40), a40, atol: 1.0e-3)
+      end
+
+      # Non-specialization domain guard (slice OOB) raises directly without masking compile errors
+      bad_slice = fn x -> Nx.slice(x, [0, 0], [16, 4]) end
+      j_slice = DarkFlameMaster.jit(bad_slice, device: :cpu, dynamic: [{0, 0, :m}])
+
+      assert_raise ArgumentError, ~r/domain guard failed.*slice/, fn ->
+        j_slice.(Nx.broadcast(0.0, {4, 4}))
+      end
+    end
+
+    @tag :gpu
+    test "GPU multi-warp eigh uniform barrier and rank-deficient svd_full barrier codegen and parity" do
+      # Codegen checks: uniform _sflag skip in real & complex eigh, barrier before s_s = 0.0 in svd_full
+      eigh_real_src =
+        DarkFlameMaster.to_mojo(&Nx.LinAlg.eigh/1, [Nx.template({64, 64}, :f32)], device: :gpu)
+
+      assert eigh_real_src =~ "_sflag = stack_allocation[1, Int32"
+      assert eigh_real_src =~ "if _do_rot == Int32(0):"
+
+      eigh_cplx_src =
+        DarkFlameMaster.to_mojo(&Nx.LinAlg.eigh/1, [Nx.template({16, 16}, :c64)], device: :gpu)
+
+      assert eigh_cplx_src =~ "_sflag = stack_allocation[1, Int32"
+      assert eigh_cplx_src =~ "if _do_rot == Int32(0):"
+
+      svd_src =
+        DarkFlameMaster.to_mojo(
+          fn x -> Nx.LinAlg.svd(x, full_matrices?: true) end,
+          [Nx.template({8, 8}, :f32)],
+          device: :gpu
+        )
+
+      assert svd_src =~ ~r/var _sc = s_s\[[^\]]+\]\n\s*_dfm_gpu_device_barrier\(\)/
+
+      # Live multi-warp (64x64) diagonal/sparse real eigh where nearly all off-diagonal pairs skip
+      diag_vals = Nx.iota({64}, type: :f32) |> Nx.add(1.0)
+      diag64 = Nx.make_diagonal(diag_vals)
+
+      {evals, evecs} =
+        Nx.Defn.jit_apply(&Nx.LinAlg.eigh/1, [diag64], compiler: DarkFlameMaster, device: :gpu)
+
+      assert_all_close(Nx.sort(evals), diag_vals, atol: 1.0e-3)
+      recon = Nx.dot(Nx.multiply(evecs, evals), Nx.transpose(evecs))
+      assert_all_close(recon, diag64, atol: 1.0e-3)
+
+      # Live rank-deficient 8x8 svd_full (multiple zero singular values exercising s_s[_c] = 0.0)
+      u_raw = Nx.iota({8, 2}, type: :f32) |> Nx.add(1.0) |> Nx.multiply(0.1)
+      rank2 = Nx.dot(u_raw, Nx.transpose(u_raw))
+
+      {u, s, vt} =
+        Nx.Defn.jit_apply(
+          fn x -> Nx.LinAlg.svd(x, full_matrices?: true) end,
+          [rank2],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert_all_close(Nx.dot(Nx.multiply(u, s), vt), rank2, atol: 1.0e-3)
+      assert_all_close(Nx.dot(u, Nx.transpose(u)), Nx.eye(8, type: :f32), atol: 1.0e-3)
+      assert_all_close(Nx.dot(vt, Nx.transpose(vt)), Nx.eye(8, type: :f32), atol: 1.0e-3)
     end
   end
 end

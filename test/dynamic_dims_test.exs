@@ -45,7 +45,14 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     {h, s, d} = Nx.shape(q)
     scores = Nx.dot(q, [2], [0], k_t, [1], [0]) * Nx.rsqrt(Nx.as_type(d, :f32))
     mask = Nx.less_equal(Nx.iota({s, s}, axis: 1), Nx.iota({s, s}, axis: 0))
-    masked = Nx.select(Nx.broadcast(mask, {h, s, s}, axes: [1, 2]), scores, -1.0e9)
+
+    masked =
+      Nx.select(
+        Nx.broadcast(mask, {h, s, s}, axes: [1, 2]),
+        scores,
+        Nx.Constants.neg_infinity(:f32)
+      )
+
     m = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
     e = Nx.exp(masked - m)
     p = e / Nx.sum(e, axes: [-1], keep_axes: true)
@@ -84,7 +91,14 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
     scores = Nx.dot(qh, [2], [0], kt, [1], [0]) * Nx.rsqrt(Nx.as_type(head_dim, :f32))
     mask = Nx.less_equal(Nx.iota({s, s}, axis: 1), Nx.iota({s, s}, axis: 0))
-    masked = Nx.select(Nx.broadcast(mask, {n_heads, s, s}, axes: [1, 2]), scores, -1.0e9)
+
+    masked =
+      Nx.select(
+        Nx.broadcast(mask, {n_heads, s, s}, axes: [1, 2]),
+        scores,
+        Nx.Constants.neg_infinity(:f32)
+      )
+
     m = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
     e = Nx.exp(masked - m)
     p = e / Nx.sum(e, axes: [-1], keep_axes: true)
@@ -162,7 +176,14 @@ defmodule DarkFlameMaster.DynamicDimsTest do
     vh = Nx.transpose(v, axes: [1, 0, 2])
     scores = Nx.dot(qh, [2], [0], kt, [1], [0]) * Nx.rsqrt(Nx.as_type(head_dim, :f32))
     mask = Nx.less_equal(Nx.iota({s, s}, axis: 1), Nx.iota({s, s}, axis: 0))
-    masked = Nx.select(Nx.broadcast(mask, {n_heads, s, s}, axes: [1, 2]), scores, -1.0e9)
+
+    masked =
+      Nx.select(
+        Nx.broadcast(mask, {n_heads, s, s}, axes: [1, 2]),
+        scores,
+        Nx.Constants.neg_infinity(:f32)
+      )
+
     m = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
     e = Nx.exp(masked - m)
     p = e / Nx.sum(e, axes: [-1], keep_axes: true)

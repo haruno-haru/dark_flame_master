@@ -81,6 +81,20 @@ defmodule DarkFlameMaster.GeneralizedTransformerFusionsTest do
       Nx.dot(probs, [3], [0, 1], vt, [2], [0, 1]) |> Nx.transpose(axes: [0, 2, 1, 3])
     end
 
+    defn pure_causal_neginf_additive_fa(q, k, v) do
+      qt = Nx.transpose(q, axes: [0, 2, 1, 3])
+      kt = Nx.transpose(k, axes: [0, 2, 1, 3])
+      vt = Nx.transpose(v, axes: [0, 2, 1, 3])
+      scores = Nx.dot(qt, [3], [0, 1], kt, [3], [0, 1]) |> Nx.divide(Nx.sqrt(32.0))
+      causal = Nx.greater_equal(Nx.iota({32, 1}), Nx.iota({1, 32}))
+      bias = Nx.select(causal, 0.0, Nx.Constants.neg_infinity(:f32))
+      masked = Nx.add(scores, bias)
+      mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      ex = Nx.exp(Nx.subtract(masked, mx))
+      probs = Nx.multiply(ex, Nx.divide(1.0, Nx.sum(ex, axes: [-1], keep_axes: true)))
+      Nx.dot(probs, [3], [0, 1], vt, [2], [0, 1]) |> Nx.transpose(axes: [0, 2, 1, 3])
+    end
+
     defn padding_only_additive_fa(q, k, v, key_mask) do
       qt = Nx.transpose(q, axes: [0, 2, 1, 3])
       kt = Nx.transpose(k, axes: [0, 2, 1, 3])
@@ -253,15 +267,25 @@ defmodule DarkFlameMaster.GeneralizedTransformerFusionsTest do
         :cpu
       )
 
-      # 2. Pure causal additive bias promoted to :causal
-      g_causal = DarkFlameMaster.to_graph(&FusionOps.pure_causal_additive_fa/3, [q, k4, v4])
+      # 2. Finite min_finite causal additive bias stays fused as :bias_mask; true -Inf promotes to :causal
+      g_causal_fin = DarkFlameMaster.to_graph(&FusionOps.pure_causal_additive_fa/3, [q, k4, v4])
+
+      assert Enum.any?(
+               g_causal_fin.stages,
+               &match?({:flash_attention, %{layout: :bshd, mask_kind: :bias_mask}}, &1)
+             )
+
+      check_both_or_cpu(&FusionOps.pure_causal_additive_fa/3, [q, k4, v4], 1.0e-4, :cpu)
+
+      g_causal =
+        DarkFlameMaster.to_graph(&FusionOps.pure_causal_neginf_additive_fa/3, [q, k4, v4])
 
       assert Enum.any?(
                g_causal.stages,
                &match?({:flash_attention, %{layout: :bshd, mask_kind: :causal}}, &1)
              )
 
-      check_both_or_cpu(&FusionOps.pure_causal_additive_fa/3, [q, k4, v4], 1.0e-4, :cpu)
+      check_both_or_cpu(&FusionOps.pure_causal_neginf_additive_fa/3, [q, k4, v4], 1.0e-4, :cpu)
 
       # 3. Padding-only {B, 1, 1, S} additive bias
       g_pad = DarkFlameMaster.to_graph(&FusionOps.padding_only_additive_fa/4, [q, k4, v4, km])
@@ -422,7 +446,7 @@ defmodule DarkFlameMaster.GeneralizedTransformerFusionsTest do
         Nx.less_equal(Nx.iota({1, 32}, axis: 1), Nx.iota({1, 32}, axis: 0))
         |> Nx.broadcast({32, 32})
 
-      masked = Nx.select(Nx.reshape(m, {1, 1, 32, 32}), scores, -1.0e9)
+      masked = Nx.select(Nx.reshape(m, {1, 1, 32, 32}), scores, Nx.Constants.neg_infinity(:f32))
       mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
       ex = Nx.exp(Nx.subtract(masked, mx))
       probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
@@ -441,7 +465,7 @@ defmodule DarkFlameMaster.GeneralizedTransformerFusionsTest do
         Nx.greater_equal(Nx.iota({16, 64}, axis: 0), Nx.iota({16, 64}, axis: 1))
         |> Nx.reshape({32, 32})
 
-      masked = Nx.select(Nx.reshape(m, {1, 1, 32, 32}), scores, -1.0e9)
+      masked = Nx.select(Nx.reshape(m, {1, 1, 32, 32}), scores, Nx.Constants.neg_infinity(:f32))
       mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
       ex = Nx.exp(Nx.subtract(masked, mx))
       probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
@@ -450,7 +474,16 @@ defmodule DarkFlameMaster.GeneralizedTransformerFusionsTest do
 
     g_resh = DarkFlameMaster.to_graph(reshaped_mask_fa, [q, k, v], device: device)
     refute Enum.any?(g_resh.stages, &match?({:flash_attention, %{mask_kind: :causal}}, &1))
-    check_both_or_cpu(reshaped_mask_fa, [q, k, v], 1.0e-3, device)
+
+    # Odd rows are 100% masked with -Inf -> NaN matching Nx; even rows are finite and match Nx
+    got_resh = DarkFlameMaster.jit(reshaped_mask_fa, device: device).(q, k, v)
+    ref_resh = ref_eval(reshaped_mask_fa, [q, k, v])
+    assert Nx.to_flat_list(Nx.is_nan(got_resh)) == Nx.to_flat_list(Nx.is_nan(ref_resh))
+
+    finite_mask = Nx.logical_not(Nx.is_nan(ref_resh))
+    got_fin = Nx.select(finite_mask, got_resh, 0.0)
+    ref_fin = Nx.select(finite_mask, ref_resh, 0.0)
+    assert_all_close(got_fin, ref_fin, 1.0e-3)
 
     # 3. Rank-3 FlashAttention {H, Sq, Skv} with distinct per-head {H, Skv} biases
     {q3, key} = Nx.Random.normal(key, 0.0, 0.4, shape: {4, 32, 32}, type: :f32)
@@ -611,5 +644,162 @@ defmodule DarkFlameMaster.GeneralizedTransformerFusionsTest do
     assert_all_close(go, ro, 1.5e-3)
     assert_all_close(gk, rk, 1.0e-3)
     assert_all_close(gb, rb, 1.0e-5)
+
+    # 9. Cross-stage view_alias reshaped iota (idx = iota({32}) -> reshape({1, 32}) -> broadcast({32, 32}))
+    # MUST NOT be misclassified as :causal (mask compares col <= col, i.e. all-true!)
+    view_alias_iota_fa = fn q_, k_, v_ ->
+      scores = Nx.dot(q_, [3], [0, 1], k_, [3], [0, 1]) |> Nx.divide(Nx.sqrt(32.0))
+      idx = Nx.iota({32}, axis: 0)
+      cols = idx |> Nx.reshape({1, 32}) |> Nx.broadcast({32, 32})
+      m = Nx.less_equal(cols, cols)
+      masked = Nx.select(Nx.reshape(m, {1, 1, 32, 32}), scores, Nx.Constants.neg_infinity(:f32))
+      mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      ex = Nx.exp(Nx.subtract(masked, mx))
+      probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+      {Nx.dot(probs, [3], [0, 1], v_, [2], [0, 1]), Nx.sum(idx)}
+    end
+
+    g_va = DarkFlameMaster.to_graph(view_alias_iota_fa, [q, k, v], device: device)
+    refute Enum.any?(g_va.stages, &match?({:flash_attention, %{mask_kind: :causal}}, &1))
+
+    {gva_o, gva_s} =
+      Nx.Defn.jit_apply(view_alias_iota_fa, [q, k, v], compiler: DarkFlameMaster, device: device)
+
+    {rva_o, rva_s} = ref_eval(view_alias_iota_fa, [q, k, v])
+    assert_all_close(gva_o, rva_o, 1.0e-3)
+    assert_all_close(gva_s, rva_s, 1.0e-5)
+
+    # 10. Rank-3 {H, Sq, Skv} with H == Sq == Skv and :head_col mask broadcast over [0, 2]
+    # MUST NOT be misclassified as query-causal (Sq, Skv)
+    {q32, key} = Nx.Random.normal(key, 0.0, 0.35, shape: {32, 32, 32}, type: :f32)
+    {k32, key} = Nx.Random.normal(key, 0.0, 0.35, shape: {32, 32, 32}, type: :f32)
+    {v32, _} = Nx.Random.normal(key, 0.0, 0.35, shape: {32, 32, 32}, type: :f32)
+
+    head_col_tri_fa = fn q_, k_, v_ ->
+      scores = Nx.dot(q_, [2], [0], k_, [2], [0]) |> Nx.divide(Nx.sqrt(32.0))
+      tri = Nx.less_equal(Nx.iota({32, 32}, axis: 1), Nx.iota({32, 32}, axis: 0))
+      m = Nx.broadcast(tri, {32, 32, 32}, axes: [0, 2])
+      masked = Nx.select(m, scores, Nx.Constants.neg_infinity(:f32))
+      mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      ex = Nx.exp(Nx.subtract(masked, mx))
+      probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+      Nx.dot(probs, [2], [0], v_, [1], [0])
+    end
+
+    g_hc = DarkFlameMaster.to_graph(head_col_tri_fa, [q32, k32, v32], device: device)
+    refute Enum.any?(g_hc.stages, &match?({:flash_attention, %{mask_kind: :causal}}, &1))
+    check_both_or_cpu(head_col_tri_fa, [q32, k32, v32], 1.5e-3, device)
+
+    # 11. s8 wraparound (extent 160 >= 128) and u32 col - off underflow MUST NOT classify as :causal
+    s8_wrap_fa = fn q_, k_, v_ ->
+      scores = Nx.dot(q_, [3], [0, 1], k_, [3], [0, 1]) |> Nx.divide(Nx.sqrt(32.0))
+
+      m =
+        Nx.less_equal(
+          Nx.iota({160, 160}, axis: 1, type: :s8),
+          Nx.iota({160, 160}, axis: 0, type: :s8)
+        )
+
+      masked = Nx.select(Nx.reshape(m, {1, 1, 160, 160}), scores, Nx.Constants.neg_infinity(:f32))
+      mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      ex = Nx.exp(Nx.subtract(masked, mx))
+      probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+      Nx.dot(probs, [3], [0, 1], v_, [2], [0, 1])
+    end
+
+    q160 = Nx.template({1, 2, 160, 32}, :f32)
+    g_s8 = DarkFlameMaster.to_graph(s8_wrap_fa, [q160, q160, q160], device: device)
+    refute Enum.any?(g_s8.stages, &match?({:flash_attention, %{mask_kind: :causal}}, &1))
+
+    u32_underflow_fa = fn q_, k_, v_ ->
+      scores = Nx.dot(q_, [3], [0, 1], k_, [3], [0, 1]) |> Nx.divide(Nx.sqrt(32.0))
+      rows = Nx.iota({16, 32}, axis: 0, type: :u32)
+      cols = Nx.iota({16, 32}, axis: 1, type: :u32)
+      m = Nx.less_equal(Nx.subtract(cols, Nx.tensor(16, type: :u32)), rows)
+      masked = Nx.select(Nx.reshape(m, {1, 1, 16, 32}), scores, Nx.Constants.neg_infinity(:f32))
+      mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      ex = Nx.exp(Nx.subtract(masked, mx))
+      probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+      Nx.dot(probs, [3], [0, 1], v_, [2], [0, 1])
+    end
+
+    q_u32 = Nx.slice_along_axis(q, 0, 16, axis: 2)
+    g_u32 = DarkFlameMaster.to_graph(u32_underflow_fa, [q_u32, k, v], device: device)
+    refute Enum.any?(g_u32.stages, &match?({:flash_attention, %{mask_kind: :causal}}, &1))
+    check_both_or_cpu(u32_underflow_fa, [q_u32, k, v], 1.5e-3, device)
+
+    # 12. Finite replacement causal fill (-10000) MUST NOT promote to hard :causal
+    finite_repl_fa = fn q_, k_, v_ ->
+      scores = Nx.dot(q_, [3], [0, 1], k_, [3], [0, 1])
+      causal = Nx.greater_equal(Nx.iota({32, 1}, axis: 0), Nx.iota({1, 32}, axis: 1))
+      masked = Nx.select(Nx.broadcast(causal, Nx.shape(scores), axes: [2, 3]), scores, -10_000.0)
+      mx = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      ex = Nx.exp(Nx.subtract(masked, mx))
+      probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+      Nx.dot(probs, [3], [0, 1], v_, [2], [0, 1])
+    end
+
+    g_fr = DarkFlameMaster.to_graph(finite_repl_fa, [q, k, v], device: device)
+    refute Enum.any?(g_fr.stages, &match?({:flash_attention, %{mask_kind: :causal}}, &1))
+    q_neg_big = Nx.broadcast(Nx.tensor(25.0, type: :f32), {1, 4, 32, 32})
+    k_neg_big = Nx.broadcast(Nx.tensor(-25.0, type: :f32), {1, 4, 32, 32})
+    check_both_or_cpu(finite_repl_fa, [q_neg_big, k_neg_big, v], 1.5e-3, device)
+
+    # 13. RMSNorm cast_before_gamma? with f32 gamma (no rounding to f16), non-hoisted f16 shift,
+    # and preserved cast_before_gamma? when fused into :rope
+    rms_f32_gamma = fn x_, w_ ->
+      xf = Nx.as_type(x_, :f32)
+      ms = Nx.mean(Nx.multiply(xf, xf), axes: [-1], keep_axes: true)
+      norm_f16 = Nx.as_type(Nx.multiply(xf, Nx.rsqrt(Nx.add(ms, 1.0e-5))), :f16)
+      Nx.multiply(norm_f16, w_)
+    end
+
+    w_f32_huge = Nx.broadcast(Nx.tensor(70_000.0, type: :f32), {16})
+    got_f32g = DarkFlameMaster.jit(rms_f32_gamma, device: device).(x_f16_alt, w_f32_huge)
+    ref_f32g = ref_eval(rms_f32_gamma, [x_f16_alt, w_f32_huge])
+    assert Nx.to_number(Nx.any(Nx.is_infinity(got_f32g))) == 0
+    assert_all_close(got_f32g, ref_f32g, 1.0)
+
+    rms_f16_shift_upcast = fn x_, w_ ->
+      xf = Nx.as_type(x_, :f32)
+      ms = Nx.mean(Nx.multiply(xf, xf), axes: [-1], keep_axes: true)
+      w_shifted = Nx.add(w_, Nx.tensor(1.0, type: :f16)) |> Nx.as_type(:f32)
+      Nx.multiply(Nx.multiply(xf, Nx.rsqrt(Nx.add(ms, 1.0e-5))), w_shifted)
+    end
+
+    w_2048 = Nx.broadcast(Nx.tensor(2048.0, type: :f16), {16})
+    got_s2048 = DarkFlameMaster.jit(rms_f16_shift_upcast, device: device).(x_f16_alt, w_2048)
+    ref_s2048 = ref_eval(rms_f16_shift_upcast, [x_f16_alt, w_2048])
+    assert_all_close(got_s2048, ref_s2048, 1.0e-2)
+
+    if device == :gpu do
+      rms_rope_f16 = fn x_, w_, cos_, sin_ ->
+        xf = Nx.as_type(x_, :f32)
+        ms = Nx.mean(Nx.multiply(xf, xf), axes: [-1], keep_axes: true)
+        norm_f16 = Nx.as_type(Nx.multiply(xf, Nx.rsqrt(Nx.add(ms, 1.0e-5))), :f16)
+        h = Nx.multiply(norm_f16, w_)
+        h1 = Nx.slice_along_axis(h, 0, 8, axis: -1)
+        h2 = Nx.slice_along_axis(h, 8, 8, axis: -1)
+        o1 = Nx.subtract(Nx.multiply(h1, cos_), Nx.multiply(h2, sin_))
+        o2 = Nx.add(Nx.multiply(h2, cos_), Nx.multiply(h1, sin_))
+        Nx.concatenate([o1, o2], axis: -1)
+      end
+
+      x_rr = Nx.reshape(x_f16_alt, {1, 1, 1, 16})
+      cos_rr = Nx.broadcast(Nx.tensor(1.0, type: :f16), {1, 1, 1, 8})
+      sin_rr = Nx.broadcast(Nx.tensor(0.0, type: :f16), {1, 1, 1, 8})
+
+      g_rr =
+        DarkFlameMaster.to_graph(rms_rope_f16, [x_rr, w_f16_big, cos_rr, sin_rr], device: :gpu)
+
+      assert Enum.any?(g_rr.stages, &match?({:rope, %{norm_cast_before_gamma?: true}}, &1))
+
+      got_rr =
+        DarkFlameMaster.jit(rms_rope_f16, device: :gpu).(x_rr, w_f16_big, cos_rr, sin_rr)
+
+      ref_rr = ref_eval(rms_rope_f16, [x_rr, w_f16_big, cos_rr, sin_rr])
+      assert Nx.to_number(Nx.any(Nx.is_infinity(got_rr))) == 0
+      assert_all_close(got_rr, ref_rr, 1.0e-1)
+    end
   end
 end
