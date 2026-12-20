@@ -177,7 +177,7 @@ def deps do
 end
 ```
 
-You also need Mojo 1.3+ and MAX 26.8+ installed on machines that compile kernels (see [Installing Mojo & MAX](#installing-mojo--max) below).
+**Build-time vs. production:** Mojo 1.3+ and MAX 26.8+ are only needed on machines that compile kernels (see [Installing Mojo & MAX](#installing-mojo--max) below). Everything can be precompiled ahead of time (`mix dfm.compile`) so production releases (`mix release`) never need Mojo, MAX, or Python installed -- GPU releases ship only the compiled kernels and small runtime libraries, and standalone pure-CPU releases link only system libc (down to `77 KB` on Alpine ARM64 musl; see [Offline AOT Precompilation](#offline-aot-precompilation)).
 
 ## Usage
 
