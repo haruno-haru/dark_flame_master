@@ -1017,52 +1017,71 @@ defmodule DarkFlameMaster.MoeGatherMatMulTest do
     Quantization.new(packed, scales, biases, bits: bits, group_size: gs, mode: mode)
   end
 
+  defp qwen3_moe_block_fixture do
+    e = 128
+    top_k = 8
+    hidden = 2048
+    inter = 768
+
+    w_router = rand_tensor(901, {e, hidden}, :bf16, 0.1)
+    qw_gate = fast_random_qw(902, {e, inter, hidden}, :bf16, 4, 64, :affine)
+    qw_up = fast_random_qw(903, {e, inter, hidden}, :bf16, 4, 64, :affine)
+    qw_down = fast_random_qw(904, {e, hidden, inter}, :bf16, 4, 64, :affine)
+    x1 = rand_tensor(905, {1, hidden}, :bf16, 0.5)
+    x36 = rand_tensor(906, {36, hidden}, :bf16, 0.5)
+    block_fn = fn x, wr, wg, wu, wd -> MoeOps.moe_block(x, wr, wg, wu, wd, top_k: top_k) end
+
+    {w_router, qw_gate, qw_up, qw_down, x1, x36, block_fn}
+  end
+
   describe "realistic Qwen3-30B-A3B-4bit 1-layer MoE block parity (E=128, top_k=8, hidden=2048, inter=768)" do
     @tag timeout: 300_000
-    test "CPU and GPU match Nx.BinaryBackend reference for decode (M=1) and grouped prefill (M=36)" do
-      e = 128
-      top_k = 8
-      hidden = 2048
-      inter = 768
+    test "CPU matches Nx.BinaryBackend reference for decode (M=1) and grouped prefill (M=36)" do
+      {w_router, qw_gate, qw_up, qw_down, x1, x36, block_fn} = qwen3_moe_block_fixture()
 
-      w_router = rand_tensor(901, {e, hidden}, :bf16, 0.1)
-      qw_gate = fast_random_qw(902, {e, inter, hidden}, :bf16, 4, 64, :affine)
-      qw_up = fast_random_qw(903, {e, inter, hidden}, :bf16, 4, 64, :affine)
-      qw_down = fast_random_qw(904, {e, hidden, inter}, :bf16, 4, 64, :affine)
-
-      block_fn = fn x, wr, wg, wu, wd -> MoeOps.moe_block(x, wr, wg, wu, wd, top_k: top_k) end
       eval_ref = Nx.Defn.jit(block_fn, compiler: Nx.Defn.Evaluator)
       cpu_dyn = DarkFlameMaster.jit(block_fn, device: :cpu, dynamic: [{0, 0, :m}])
 
       # M = 1 decode parity (pairs = 8 <= 192 -> decode GEMV regime)
-      x1 = rand_tensor(905, {1, hidden}, :bf16, 0.5)
       ref1 = eval_ref.(x1, w_router, qw_gate, qw_up, qw_down)
       cpu1 = cpu_dyn.(x1, w_router, qw_gate, qw_up, qw_down)
       assert_close(cpu1, ref1, 1.3e-1, 5.0e-2)
 
-      # M = 36 prefill parity (pairs = 288 > 192 -> grouped MMA/prefill regime; spot-check BinaryBackend + full GPU==CPU parity)
-      x36 = rand_tensor(906, {36, hidden}, :bf16, 0.5)
+      # M = 36 prefill parity (pairs = 288 > 192 -> grouped prefill regime)
       cpu36 = cpu_dyn.(x36, w_router, qw_gate, qw_up, qw_down)
 
       ref36_mid =
         eval_ref.(Nx.slice_along_axis(x36, 17, 1, axis: 0), w_router, qw_gate, qw_up, qw_down)
 
       assert_close(Nx.slice_along_axis(cpu36, 17, 1, axis: 0), ref36_mid, 1.3e-1, 5.0e-2)
+    end
 
-      if GPU.device_count() > 0 do
-        gpu_dyn = DarkFlameMaster.jit(block_fn, device: :gpu, dynamic: [{0, 0, :m}])
-        wr_g = to_gpu(w_router)
-        wg_g = to_gpu(qw_gate)
-        wu_g = to_gpu(qw_up)
-        wd_g = to_gpu(qw_down)
+    @tag :gpu
+    @tag timeout: 300_000
+    test "GPU matches Nx.BinaryBackend and CPU for decode (M=1) and grouped prefill (M=36)" do
+      {w_router, qw_gate, qw_up, qw_down, x1, x36, block_fn} = qwen3_moe_block_fixture()
 
-        gpu1 = gpu_dyn.(to_gpu(x1), wr_g, wg_g, wu_g, wd_g)
-        assert_close(gpu1, ref1, 1.3e-1, 5.0e-2)
+      eval_ref = Nx.Defn.jit(block_fn, compiler: Nx.Defn.Evaluator)
+      cpu_dyn = DarkFlameMaster.jit(block_fn, device: :cpu, dynamic: [{0, 0, :m}])
+      gpu_dyn = DarkFlameMaster.jit(block_fn, device: :gpu, dynamic: [{0, 0, :m}])
 
-        gpu36 = gpu_dyn.(to_gpu(x36), wr_g, wg_g, wu_g, wd_g)
-        assert_close(Nx.slice_along_axis(gpu36, 17, 1, axis: 0), ref36_mid, 1.3e-1, 5.0e-2)
-        assert_close(gpu36, cpu36, 1.3e-1, 5.0e-2)
-      end
+      ref1 = eval_ref.(x1, w_router, qw_gate, qw_up, qw_down)
+      cpu36 = cpu_dyn.(x36, w_router, qw_gate, qw_up, qw_down)
+
+      ref36_mid =
+        eval_ref.(Nx.slice_along_axis(x36, 17, 1, axis: 0), w_router, qw_gate, qw_up, qw_down)
+
+      wr_g = to_gpu(w_router)
+      wg_g = to_gpu(qw_gate)
+      wu_g = to_gpu(qw_up)
+      wd_g = to_gpu(qw_down)
+
+      gpu1 = gpu_dyn.(to_gpu(x1), wr_g, wg_g, wu_g, wd_g)
+      assert_close(gpu1, ref1, 1.3e-1, 5.0e-2)
+
+      gpu36 = gpu_dyn.(to_gpu(x36), wr_g, wg_g, wu_g, wd_g)
+      assert_close(Nx.slice_along_axis(gpu36, 17, 1, axis: 0), ref36_mid, 1.3e-1, 5.0e-2)
+      assert_close(gpu36, cpu36, 1.3e-1, 5.0e-2)
     end
   end
 end
