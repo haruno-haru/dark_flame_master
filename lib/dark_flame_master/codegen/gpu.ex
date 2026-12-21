@@ -705,52 +705,89 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 ]
               end
 
-            apple_fb? ->
-              bh = SymDim.mul(b, st.heads)
-              bhkv = SymDim.mul(b, h_kv)
-              hss_size = SymDim.mul(SymDim.mul(bh, st.seq), s_kv)
-              hss_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(hss_size), bw), 256)
+            true ->
+              prefill_intervals =
+                cond do
+                  apple_fb? ->
+                    bh = SymDim.mul(b, st.heads)
+                    bhkv = SymDim.mul(b, h_kv)
+                    hss_size = SymDim.mul(SymDim.mul(bh, st.seq), s_kv)
+                    hss_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(hss_size), bw), 256)
 
-              qkv_intervals =
-                if st.layout in [:shd, :bshd] do
-                  qo_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
-                  kv_size = SymDim.mul(SymDim.mul(bhkv, s_kv), st.head_dim)
-                  kv_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(kv_size), bw), 256)
+                    qkv_intervals =
+                      if st.layout in [:shd, :bshd] do
+                        qo_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
+                        kv_size = SymDim.mul(SymDim.mul(bhkv, s_kv), st.head_dim)
+                        kv_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(kv_size), bw), 256)
+
+                        [
+                          {{:fa, st.id, :q}, idx, idx, qo_bytes},
+                          {{:fa, st.id, :k}, idx, idx, kv_bytes},
+                          {{:fa, st.id, :v}, idx, idx, kv_bytes},
+                          {{:fa, st.id, :o}, idx, idx, qo_bytes}
+                        ]
+                      else
+                        []
+                      end
+
+                    qkv_intervals ++
+                      [
+                        {{:fa, st.id, :scores}, idx, idx, hss_bytes},
+                        {{:fa, st.id, :probs}, idx, idx, hss_bytes}
+                      ]
+
+                  use_apple_m5_flash_prefill?(st, apple_m5_mma?) ->
+                    []
+
+                  st.layout in [:hsd, :bhsd] ->
+                    qo_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
+                    bhkv = SymDim.mul(b, h_kv)
+                    kv_size = SymDim.mul(SymDim.mul(bhkv, s_kv), st.head_dim)
+                    kv_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(kv_size), bw), 256)
+
+                    [
+                      {{:fa, st.id, :q}, idx, idx, qo_bytes},
+                      {{:fa, st.id, :k}, idx, idx, kv_bytes},
+                      {{:fa, st.id, :v}, idx, idx, kv_bytes},
+                      {{:fa, st.id, :o}, idx, idx, qo_bytes}
+                    ]
+
+                  true ->
+                    []
+                end
+
+              # Workaround for NVIDIA FA2 split-K dynamic s_q decode bug (#7324):
+              # https://github.com/modular/modular/issues/7324
+              # Size split-K decode scratch for s_q <= 8 so dynamic decode uses FlashDecode.
+              dyn_decode_intervals =
+                if dynamic_flash_decode_guard?(st, apple_fb?, apple_m5_mma?) and
+                     not flash_decode_single_split?(st) do
+                  decode_rows = SymDim.mul(SymDim.mul(b, st.heads), 8)
+
+                  max_splits =
+                    if SymDim.static_int?(s_kv),
+                      do: min(16, max(1, div(s_kv + 63, 64))),
+                      else: 16
+
+                  slots = SymDim.mul(decode_rows, max_splits)
+
+                  po_bytes =
+                    SymDim.align_up(
+                      SymDim.mul(SymDim.mul(SymDim.max_one(slots), st.head_dim), 4),
+                      256
+                    )
+
+                  pml_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(slots), 8), 256)
 
                   [
-                    {{:fa, st.id, :q}, idx, idx, qo_bytes},
-                    {{:fa, st.id, :k}, idx, idx, kv_bytes},
-                    {{:fa, st.id, :v}, idx, idx, kv_bytes},
-                    {{:fa, st.id, :o}, idx, idx, qo_bytes}
+                    {{:fa, st.id, :part_o}, idx, idx, po_bytes},
+                    {{:fa, st.id, :part_ml}, idx, idx, pml_bytes}
                   ]
                 else
                   []
                 end
 
-              qkv_intervals ++
-                [
-                  {{:fa, st.id, :scores}, idx, idx, hss_bytes},
-                  {{:fa, st.id, :probs}, idx, idx, hss_bytes}
-                ]
-
-            use_apple_m5_flash_prefill?(st, apple_m5_mma?) ->
-              []
-
-            st.layout in [:hsd, :bhsd] ->
-              qo_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
-              bhkv = SymDim.mul(b, h_kv)
-              kv_size = SymDim.mul(SymDim.mul(bhkv, s_kv), st.head_dim)
-              kv_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(kv_size), bw), 256)
-
-              [
-                {{:fa, st.id, :q}, idx, idx, qo_bytes},
-                {{:fa, st.id, :k}, idx, idx, kv_bytes},
-                {{:fa, st.id, :v}, idx, idx, kv_bytes},
-                {{:fa, st.id, :o}, idx, idx, qo_bytes}
-              ]
-
-            true ->
-              []
+              prefill_intervals ++ dyn_decode_intervals
           end
 
         _ ->
@@ -1801,12 +1838,34 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp use_flash_decode?(st) do
+  defp flash_decode_d_eligible?(st) do
     d = st.head_dim
+    is_integer(d) and d >= 8 and d <= 256 and rem(d, decode_min_vec(d)) == 0
+  end
 
+  defp use_flash_decode?(st) do
     Map.get(st, :mask_kind) == :kv_mask or
       (SymDim.static_int?(st.seq) and st.seq >= 1 and st.seq <= 8 and
-         is_integer(d) and d >= 8 and d <= 256 and rem(d, decode_min_vec(d)) == 0)
+         flash_decode_d_eligible?(st))
+  end
+
+  # Workaround for NVIDIA FA2 split-K decode applying exp() to log2-domain qk_max:
+  # https://github.com/modular/modular/issues/7324
+  defp dynamic_flash_decode_guard?(st, apple_fb?, apple_m5_mma?) do
+    not apple_fb? and not use_apple_m5_flash_prefill?(st, apple_m5_mma?) and
+      not use_flash_decode?(st) and not SymDim.static_int?(st.seq) and
+      flash_decode_d_eligible?(st)
+  end
+
+  # Workaround for Apple Metal flash_attention leaking masked V mean on fully-masked rows:
+  # https://github.com/modular/modular/issues/8134
+  defp apple_masked_fa_guard?(st) do
+    s_q = st.seq
+    s_kv = Map.get(st, :kv_seq, s_q)
+
+    st.mask_kind == :bias_mask or
+      (st.mask_kind == :causal and
+         not (SymDim.static_int?(s_q) and SymDim.static_int?(s_kv) and s_q <= s_kv))
   end
 
   defp dynamic_batch_float_gemm?(st, plan) do
@@ -5453,16 +5512,54 @@ defmodule DarkFlameMaster.Codegen.GPU do
           """
           |> String.trim_trailing()
 
-        if type in [{:f, 16}, {:bf, 16}] do
-          """
-          #{ind}comptime if #{arch_is_gfx10_expr()}:
-          #{ind}    ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_str}]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
-          #{ind}else:
-          #{String.replace(hw_block, "\n", "\n    ") |> then(&("    " <> &1))}
-          """
-          |> String.trim_trailing()
-        else
-          hw_block
+        cond do
+          type == {:bf, 16} ->
+            # Workaround for Mojo 1.3.0 CUDA bf16 linalg.matmul bugs (#7965, #7165, #6883)
+            # and AMD gfx942 bf16 gemv_split_k LLVM fdot2 ISel crash / gfx1201 bf16 corruption:
+            # https://github.com/modular/modular/issues/7965
+            # https://github.com/modular/modular/issues/7165
+            # https://github.com/modular/modular/issues/6883
+            """
+            #{ind}comptime if #{arch_is_gfx10_expr()}:
+            #{ind}    ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_str}]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+            #{ind}elif #{arch_is_nvidia_expr()} or #{arch_is_amd_expr()}:
+            #{ind}    if ctx[].api() == "hip":
+            #{ind}        ctx[].synchronize()
+            #{ind}    var _ta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, k_dim])})
+            #{ind}    var _tb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+            #{ind}    var _tc_#{mm_id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, n_dim])})
+            #{ind}    vendor_blas.matmul(ctx[], _tc_#{mm_id}, _ta_#{mm_id}, _tb_#{mm_id}, c_row_major=True, transpose_b=#{tb_str})
+            #{ind}else:
+            #{String.replace(hw_block, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          type == {:f, 16} ->
+            """
+            #{ind}comptime if #{arch_is_gfx10_expr()}:
+            #{ind}    ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_str}]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+            #{ind}else:
+            #{String.replace(hw_block, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          type == {:f, 32} ->
+            # Workaround for AMD RDNA4 stock f32 matmul 10-20x slowdown vs rocBLAS:
+            # https://github.com/modular/modular/issues/7331
+            """
+            #{ind}comptime if #{arch_is_amd_expr()}:
+            #{ind}    ctx[].synchronize()
+            #{ind}    var _ta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, k_dim])})
+            #{ind}    var _tb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+            #{ind}    var _tc_#{mm_id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, n_dim])})
+            #{ind}    vendor_blas.matmul(ctx[], _tc_#{mm_id}, _ta_#{mm_id}, _tb_#{mm_id}, c_row_major=True, transpose_b=#{tb_str})
+            #{ind}else:
+            #{String.replace(hw_block, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          true ->
+            hw_block
         end
     end
   end
@@ -5575,28 +5672,66 @@ defmodule DarkFlameMaster.Codegen.GPU do
           """
           |> String.trim_trailing()
 
-        if type in [{:f, 16}, {:bf, 16}] do
-          m_e = SymDim.to_mojo_int(m_dim)
-          n_e = SymDim.to_mojo_int(n_dim)
-          k_e = SymDim.to_mojo_int(k_dim)
-          tb_str = if transpose_b?, do: "True", else: "False"
+        cond do
+          type == {:bf, 16} ->
+            m_e = SymDim.to_mojo_int(m_dim)
+            n_e = SymDim.to_mojo_int(n_dim)
+            k_e = SymDim.to_mojo_int(k_dim)
+            tb_str = if transpose_b?, do: "True", else: "False"
 
-          """
-          #{ind}comptime if #{arch_is_gfx10_expr()}:
-          #{ind}    var _ba_#{mm_id} = Int(#{a_buf}.unsafe_ptr())
-          #{ind}    var _bb_#{mm_id} = Int(#{b_buf}.unsafe_ptr())
-          #{ind}    var _bc_#{mm_id} = Int(#{c_buf}.unsafe_ptr())
-          #{ind}    for _bi_#{mm_id} in range(#{b_e}):
-          #{ind}        var _bva_#{mm_id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_ba_#{mm_id} + _bi_#{mm_id} * #{mk_bytes}), #{mk_cnt}, owning=False)
-          #{ind}        var _bvb_#{mm_id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bb_#{mm_id} + _bi_#{mm_id} * #{kn_bytes}), #{kn_cnt}, owning=False)
-          #{ind}        var _bvc_#{mm_id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bc_#{mm_id} + _bi_#{mm_id} * #{mn_bytes}), #{mn_cnt}, owning=False)
-          #{ind}        ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_str}]](_bva_#{mm_id}, _bvb_#{mm_id}, _bvc_#{mm_id}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
-          #{ind}else:
-          #{String.replace(hw_bmm, "\n", "\n    ") |> then(&("    " <> &1))}
-          """
-          |> String.trim_trailing()
-        else
-          hw_bmm
+            # Route NVIDIA & AMD non-gfx10 bf16 conv BMM through vendor_blas.matmul loop:
+            # https://github.com/modular/modular/issues/7965, #7165, #6883
+            """
+            #{ind}comptime if #{arch_is_gfx10_expr()}:
+            #{ind}    var _ba_#{mm_id} = Int(#{a_buf}.unsafe_ptr())
+            #{ind}    var _bb_#{mm_id} = Int(#{b_buf}.unsafe_ptr())
+            #{ind}    var _bc_#{mm_id} = Int(#{c_buf}.unsafe_ptr())
+            #{ind}    for _bi_#{mm_id} in range(#{b_e}):
+            #{ind}        var _bva_#{mm_id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_ba_#{mm_id} + _bi_#{mm_id} * #{mk_bytes}), #{mk_cnt}, owning=False)
+            #{ind}        var _bvb_#{mm_id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bb_#{mm_id} + _bi_#{mm_id} * #{kn_bytes}), #{kn_cnt}, owning=False)
+            #{ind}        var _bvc_#{mm_id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bc_#{mm_id} + _bi_#{mm_id} * #{mn_bytes}), #{mn_cnt}, owning=False)
+            #{ind}        ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_str}]](_bva_#{mm_id}, _bvb_#{mm_id}, _bvc_#{mm_id}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+            #{ind}elif #{arch_is_nvidia_expr()} or #{arch_is_amd_expr()}:
+            #{emit_loop.(ind <> "    ")}
+            #{ind}else:
+            #{String.replace(hw_bmm, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          type == {:f, 16} ->
+            m_e = SymDim.to_mojo_int(m_dim)
+            n_e = SymDim.to_mojo_int(n_dim)
+            k_e = SymDim.to_mojo_int(k_dim)
+            tb_str = if transpose_b?, do: "True", else: "False"
+
+            """
+            #{ind}comptime if #{arch_is_gfx10_expr()}:
+            #{ind}    var _ba_#{mm_id} = Int(#{a_buf}.unsafe_ptr())
+            #{ind}    var _bb_#{mm_id} = Int(#{b_buf}.unsafe_ptr())
+            #{ind}    var _bc_#{mm_id} = Int(#{c_buf}.unsafe_ptr())
+            #{ind}    for _bi_#{mm_id} in range(#{b_e}):
+            #{ind}        var _bva_#{mm_id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_ba_#{mm_id} + _bi_#{mm_id} * #{mk_bytes}), #{mk_cnt}, owning=False)
+            #{ind}        var _bvb_#{mm_id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bb_#{mm_id} + _bi_#{mm_id} * #{kn_bytes}), #{kn_cnt}, owning=False)
+            #{ind}        var _bvc_#{mm_id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bc_#{mm_id} + _bi_#{mm_id} * #{mn_bytes}), #{mn_cnt}, owning=False)
+            #{ind}        ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_str}]](_bva_#{mm_id}, _bvb_#{mm_id}, _bvc_#{mm_id}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+            #{ind}else:
+            #{String.replace(hw_bmm, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          type == {:f, 32} ->
+            # Route AMD f32 conv BMM through rocBLAS vendor_blas.matmul loop:
+            # https://github.com/modular/modular/issues/7331
+            """
+            #{ind}comptime if #{arch_is_amd_expr()}:
+            #{emit_loop.(ind <> "    ")}
+            #{ind}else:
+            #{String.replace(hw_bmm, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          true ->
+            hw_bmm
         end
     end
   end
@@ -9101,7 +9236,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
         """
                         if _tid == 0:
                             var _apq0 = s_a[unsafe_offset=_m_base + _p * _n + _q]
-                            var _r0 = _apq0.norm()
+                            # Workaround for Mojo ComplexSIMD.norm() overflow on large entries:
+                            # https://github.com/modular/modular/issues/7939
+                            var _a0 = abs(_apq0.re)
+                            var _b0 = abs(_apq0.im)
+                            var _hi0 = max(_a0, _b0)
+                            var _lo0 = min(_a0, _b0)
+                            var _r0 = #{fsc}(0.0) if _hi0 == #{fsc}(0.0) else _hi0 * sqrt(#{fsc}(1.0) + (_lo0 / _hi0) * (_lo0 / _hi0))
                             var _app0 = s_a[unsafe_offset=_m_base + _p * _n + _p].re
                             var _aqq0 = s_a[unsafe_offset=_m_base + _q * _n + _q].re
                             var _scale0 = abs(_app0) + abs(_aqq0)
@@ -9112,7 +9253,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         if _do_rot == Int32(0):
                             continue
                         var _apq = s_a[unsafe_offset=_m_base + _p * _n + _q]
-                        var _r = _apq.norm()
+                        var _aa = abs(_apq.re)
+                        var _bb = abs(_apq.im)
+                        var _hi = max(_aa, _bb)
+                        var _lo = min(_aa, _bb)
+                        var _r = #{fsc}(0.0) if _hi == #{fsc}(0.0) else _hi * sqrt(#{fsc}(1.0) + (_lo / _hi) * (_lo / _hi))
                         var _app = s_a[unsafe_offset=_m_base + _p * _n + _p].re
                         var _aqq = s_a[unsafe_offset=_m_base + _q * _n + _q].re
                         _changed = True
@@ -15169,27 +15314,42 @@ defmodule DarkFlameMaster.Codegen.GPU do
     fa_exec = wrap_hip_fa_exec(st.id, fa_call)
     naive_exec = wrap_hip_fa_exec(st.id, naive_call)
 
-    case st.type do
-      {:f, 16} ->
-        """
-        comptime if #{arch_eq_expr("nvidia", "sm_90")}:
-                    #{String.replace(naive_exec, "\n", "\n    ")}
-                else:
-                    #{String.replace(fa_exec, "\n", "\n    ")}
-        """
-        |> String.trim_trailing()
+    base_dispatch =
+      case st.type do
+        {:f, 16} ->
+          """
+          comptime if #{arch_eq_expr("nvidia", "sm_90")}:
+                      #{String.replace(naive_exec, "\n", "\n    ")}
+                  else:
+                      #{String.replace(fa_exec, "\n", "\n    ")}
+          """
+          |> String.trim_trailing()
 
-      {:bf, 16} ->
-        """
-        comptime if #{arch_eq_expr("amdgpu", "mi300x")} or #{arch_eq_expr("amdgpu", "gfx942")} or #{arch_is_gfx10_expr()}:
-                    #{String.replace(naive_exec, "\n", "\n    ")}
-                else:
-                    #{String.replace(fa_exec, "\n", "\n    ")}
-        """
-        |> String.trim_trailing()
+        {:bf, 16} ->
+          """
+          comptime if #{arch_eq_expr("amdgpu", "mi300x")} or #{arch_eq_expr("amdgpu", "gfx942")} or #{arch_is_gfx10_expr()}:
+                      #{String.replace(naive_exec, "\n", "\n    ")}
+                  else:
+                      #{String.replace(fa_exec, "\n", "\n    ")}
+          """
+          |> String.trim_trailing()
 
-      _ ->
-        fa_exec
+        _ ->
+          fa_exec
+      end
+
+    # Fallback guard for non-decode-eligible head_dim on Apple Metal with :bias_mask (#8134):
+    # https://github.com/modular/modular/issues/8134
+    if st.mask_kind == :bias_mask and not flash_decode_d_eligible?(st) do
+      """
+      comptime if #{arch_is_apple_expr()}:
+                  #{String.replace(naive_exec, "\n", "\n    ")}
+              else:
+                  #{String.replace(base_dispatch, "\n", "\n    ")}
+      """
+      |> String.trim_trailing()
+    else
+      base_dispatch
     end
   end
 
@@ -15220,21 +15380,43 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp emit_gpu_flash_attention(st, scratch, cg_ctx) do
-    cond do
-      use_flash_decode?(st) ->
-        emit_gpu_flash_decode(st, scratch)
+    if use_flash_decode?(st) do
+      emit_gpu_flash_decode(st, scratch)
+    else
+      {prefill_kernel, prefill_launch} =
+        cond do
+          cg_ctx.apple_fb? ->
+            emit_gpu_flash_attention_apple_fb(st, scratch)
 
-      cg_ctx.apple_fb? ->
-        emit_gpu_flash_attention_apple_fb(st, scratch)
+          use_apple_m5_flash_prefill?(st, cg_ctx.apple_m5_mma?) ->
+            emit_gpu_flash_attention_apple_m5(st)
 
-      use_apple_m5_flash_prefill?(st, cg_ctx.apple_m5_mma?) ->
-        emit_gpu_flash_attention_apple_m5(st)
+          st.layout in [:shd, :bshd] ->
+            emit_gpu_flash_attention_bshd(st)
 
-      st.layout in [:shd, :bshd] ->
-        emit_gpu_flash_attention_bshd(st)
+          true ->
+            emit_gpu_flash_attention_bhsd(st, scratch)
+        end
 
-      true ->
-        emit_gpu_flash_attention_bhsd(st, scratch)
+      # Workaround for NVIDIA FA2 split-K dynamic s_q decode applying exp() to log2-domain qk_max:
+      # https://github.com/modular/modular/issues/7324
+      if dynamic_flash_decode_guard?(st, cg_ctx.apple_fb?, cg_ctx.apple_m5_mma?) do
+        {_, decode_launch} = emit_gpu_flash_decode(st, scratch, max_sq_cap: 8)
+        sq_e = SymDim.to_mojo_int(st.seq)
+
+        launch =
+          """
+                  if #{sq_e} <= 8:
+          #{indent_gpu_block(decode_launch, "    ")}
+                  else:
+          #{indent_gpu_block(prefill_launch, "    ")}
+          """
+          |> String.trim_trailing()
+
+        {prefill_kernel, launch}
+      else
+        {prefill_kernel, prefill_launch}
+      end
     end
   end
 
@@ -15332,7 +15514,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp emit_gpu_flash_decode(st, scratch) do
+  defp emit_gpu_flash_decode(st, scratch, opts \\ []) do
     dt = Types.mojo_dtype(st.type)
     scale_lit = Types.format_literal(st.scale, {:f, 32})
     b = Map.get(st, :batch, 1)
@@ -15343,6 +15525,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     d = st.head_dim
     rows = SymDim.mul(SymDim.mul(b, h_q), s_q)
     rows_e = SymDim.to_mojo_int(rows)
+    sq_e = SymDim.to_mojo_int(s_q)
     skv_e = SymDim.to_mojo_int(s_kv)
     bshd_str = if st.layout in [:shd, :bshd], do: "True", else: "False"
     k_tr_str = if Map.get(st, :k_layout) in [:hds, :bhds], do: "True", else: "False"
@@ -15359,14 +15542,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     causal_str = if st.mask_kind == :causal, do: "True", else: "False"
 
+    force_single_split? = Keyword.get(opts, :force_single_split, false)
+    max_sq_cap = Keyword.get(opts, :max_sq_cap)
+    single_split? = force_single_split? or flash_decode_single_split?(st)
+
+    buf_arg =
+      if force_single_split? do
+        fn id -> "d_#{id}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()" end
+      else
+        fn id -> "d_#{id}" end
+      end
+
     mask_arg =
       if has_mask?,
-        do: "d_#{st.mask}",
+        do: buf_arg.(st.mask),
         else: "Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(d_#{st.q}.unsafe_ptr()))"
 
     bias_arg =
       if has_bias?,
-        do: "d_#{st.mask}",
+        do: buf_arg.(st.mask),
         else: "Pointer[#{bias_sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.q}.unsafe_ptr()))"
 
     {mb_s, mh_s, mq_s} =
@@ -15377,10 +15571,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
         {"0", "0", "0"}
       end
 
-    single_split? = flash_decode_single_split?(st)
-
     split_block =
-      if single_split? and SymDim.static_int?(s_kv) and s_kv >= 128, do: 512, else: 128
+      if not force_single_split? and single_split? and SymDim.static_int?(s_kv) and s_kv >= 128,
+        do: 512,
+        else: 128
 
     {scratch_decls, split_expr_lines, po_arg, pml_arg, combine_lines} =
       if single_split? do
@@ -15394,7 +15588,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
         max_splits =
           if SymDim.static_int?(s_kv), do: min(16, max(1, div(s_kv + 63, 64))), else: 16
 
-        slots = SymDim.mul(rows, max_splits)
+        alloc_rows =
+          if is_integer(max_sq_cap),
+            do: SymDim.mul(SymDim.mul(b, h_q), max_sq_cap),
+            else: rows
+
+        slots = SymDim.mul(alloc_rows, max_splits)
         po_cnt = SymDim.to_mojo_int(SymDim.mul(SymDim.max_one(slots), d))
         pml_cnt = SymDim.to_mojo_int(SymDim.mul(SymDim.max_one(slots), 2))
         comb_bd = min(256, max(32, d))
@@ -15421,14 +15620,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         comb = [
           "        if _ns_#{st.id} > 1:",
-          "            ctx[].enqueue_function[_dfm_gpu_flash_decode_combine[#{dt}, #{d}, #{bshd_str}]](_fapo_#{st.id}, _fapml_#{st.id}, d_#{st.out_node}, Int32(#{h_q}), Int32(#{s_q}), Int32(_ns_#{st.id}), grid_dim=_rows_#{st.id}, block_dim=#{comb_bd})"
+          "            ctx[].enqueue_function[_dfm_gpu_flash_decode_combine[#{dt}, #{d}, #{bshd_str}]](_fapo_#{st.id}, _fapml_#{st.id}, d_#{st.out_node}, Int32(#{h_q}), Int32(#{sq_e}), Int32(_ns_#{st.id}), grid_dim=_rows_#{st.id}, block_dim=#{comb_bd})"
         ]
 
         {decls, ns_lines, "_fapo_#{st.id}", "_fapml_#{st.id}", comb}
       end
 
     split_launch =
-      "        ctx[].enqueue_function[_dfm_gpu_flash_decode_split[#{dt}, #{d}, #{bshd_str}, #{k_tr_str}, #{has_mask_str}, #{mask_batched_str}, #{causal_str}, #{split_block}, #{has_bias_str}, #{bias_dt_str}]](d_#{st.q}, d_#{st.k}, d_#{st.v}, #{mask_arg}, #{bias_arg}, #{po_arg}, #{pml_arg}, d_#{st.out_node}, Int32(#{h_q}), Int32(#{h_kv}), Int32(#{s_q}), Int32(#{skv_e}), Int32(_ns_#{st.id}), #{scale_lit}, Int32(#{mb_s}), Int32(#{mh_s}), Int32(#{mq_s}), grid_dim=(#{rows_e}, _ns_#{st.id}), block_dim=#{split_block})"
+      "        ctx[].enqueue_function[_dfm_gpu_flash_decode_split[#{dt}, #{d}, #{bshd_str}, #{k_tr_str}, #{has_mask_str}, #{mask_batched_str}, #{causal_str}, #{split_block}, #{has_bias_str}, #{bias_dt_str}]](#{buf_arg.(st.q)}, #{buf_arg.(st.k)}, #{buf_arg.(st.v)}, #{mask_arg}, #{bias_arg}, #{po_arg}, #{pml_arg}, #{buf_arg.(st.out_node)}, Int32(#{h_q}), Int32(#{h_kv}), Int32(#{sq_e}), Int32(#{skv_e}), Int32(_ns_#{st.id}), #{scale_lit}, Int32(#{mb_s}), Int32(#{mh_s}), Int32(#{mq_s}), grid_dim=(#{rows_e}, _ns_#{st.id}), block_dim=#{split_block})"
 
     launch =
       (scratch_decls ++ split_expr_lines ++ [split_launch] ++ combine_lines)
@@ -15460,7 +15659,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     fa_call =
       emit_flash_attention_call(st, mask_ctor, scale_lit, b_e, sq_e, skv_e, hq_e, d_e, group_e)
 
-    launch =
+    default_launch =
       [
         "        var _faq_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.q}.unsafe_ptr())), #{qo_layout})",
         "        var _fak_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.k}.unsafe_ptr())), #{kv_layout})",
@@ -15472,6 +15671,24 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
       |> guard_launch([b, s_q, s_kv])
+
+    # Workaround for Apple Metal flash_attention leaking masked V mean on fully-masked rows:
+    # https://github.com/modular/modular/issues/8134
+    launch =
+      if apple_masked_fa_guard?(st) and flash_decode_d_eligible?(st) do
+        {_, apple_safe_launch} =
+          emit_gpu_flash_decode(st, %{fa_offsets: %{}}, force_single_split: true)
+
+        """
+                comptime if #{arch_is_apple_expr()}:
+        #{indent_gpu_block(apple_safe_launch, "    ")}
+                else:
+        #{indent_gpu_block(default_launch, "    ")}
+        """
+        |> String.trim_trailing()
+      else
+        default_launch
+      end
 
     {"", launch}
   end
@@ -15523,7 +15740,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     fa_call =
       emit_flash_attention_call(st, mask_ctor, scale_lit, b_e, sq_e, skv_e, hq_e, d_e, group_e)
 
-    launch =
+    default_launch =
       [
         "        var _dfaq_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(q_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)",
         "        var _dfak_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(k_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)",
@@ -15543,6 +15760,24 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
       |> guard_launch([b, s_q, s_kv])
+
+    # Workaround for Apple Metal flash_attention leaking masked V mean on fully-masked rows:
+    # https://github.com/modular/modular/issues/8134
+    launch =
+      if apple_masked_fa_guard?(st) and flash_decode_d_eligible?(st) do
+        {_, apple_safe_launch} =
+          emit_gpu_flash_decode(st, %{fa_offsets: %{}}, force_single_split: true)
+
+        """
+                comptime if #{arch_is_apple_expr()}:
+        #{indent_gpu_block(apple_safe_launch, "    ")}
+                else:
+        #{indent_gpu_block(default_launch, "    ")}
+        """
+        |> String.trim_trailing()
+      else
+        default_launch
+      end
 
     {"", launch}
   end
@@ -16735,11 +16970,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           indent <> "    "
         )
 
-      amd_call =
-        if transpose_b?,
-          do: "matmul[transpose_b=True](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])",
-          else: "matmul(_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
-
+      # Workaround for AMD RDNA4 stock f32 matmul 10-20x slowdown vs rocBLAS:
+      # https://github.com/modular/modular/issues/7331
       """
       #{indent}comptime if #{arch_is_apple_expr()}:
       #{apple_8x8_body}
@@ -16753,7 +16985,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
       #{indent}    var _tc_#{id} = TileTensor(Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
       #{indent}    ctx[].synchronize()
-      #{indent}    #{amd_call}
+      #{indent}    vendor_blas.matmul[use_tf32=False](ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=#{tb_str})
       #{indent}else:
       #{indent}    ctx[].enqueue_function[_dfm_apple_gemm_fb[DType.float32, #{tb_str}]](#{a_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), #{b_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), #{c_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
       """
@@ -16911,16 +17143,54 @@ defmodule DarkFlameMaster.Codegen.GPU do
               """
               |> String.trim_trailing()
 
-            if st.type in [{:f, 16}, {:bf, 16}] do
-              """
-                      comptime if #{arch_is_gfx10_expr()}:
-                          ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_bool}]](#{a_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), #{b_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), #{c_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
-                      else:
-              #{String.replace(hw_launch, "\n", "\n    ") |> then(&("    " <> &1))}
-              """
-              |> String.trim_trailing()
-            else
-              hw_launch
+            cond do
+              st.type == {:bf, 16} ->
+                # Workaround for Mojo 1.3.0 CUDA bf16 linalg.matmul bugs (#7965, #7165, #6883)
+                # and AMD gfx942 bf16 gemv_split_k LLVM fdot2 ISel crash / gfx1201 bf16 corruption:
+                # https://github.com/modular/modular/issues/7965
+                # https://github.com/modular/modular/issues/7165
+                # https://github.com/modular/modular/issues/6883
+                """
+                        comptime if #{arch_is_gfx10_expr()}:
+                            ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_bool}]](#{a_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), #{b_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), #{c_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+                        elif #{arch_is_nvidia_expr()} or #{arch_is_amd_expr()}:
+                            if ctx[].api() == "hip":
+                                ctx[].synchronize()
+                            var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                            var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                            var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                            vendor_blas.matmul(ctx[], _tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})
+                        else:
+                #{String.replace(hw_launch, "\n", "\n    ") |> then(&("    " <> &1))}
+                """
+                |> String.trim_trailing()
+
+              st.type == {:f, 16} ->
+                """
+                        comptime if #{arch_is_gfx10_expr()}:
+                            ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_bool}]](#{a_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), #{b_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), #{c_buf}.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](), Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+                        else:
+                #{String.replace(hw_launch, "\n", "\n    ") |> then(&("    " <> &1))}
+                """
+                |> String.trim_trailing()
+
+              st.type == {:f, 32} ->
+                # Workaround for AMD RDNA4 stock f32 matmul 10-20x slowdown vs rocBLAS:
+                # https://github.com/modular/modular/issues/7331
+                """
+                        comptime if #{arch_is_amd_expr()}:
+                            var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                            var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                            var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                            ctx[].synchronize()
+                            vendor_blas.matmul(ctx[], _tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})
+                        else:
+                #{String.replace(hw_launch, "\n", "\n    ") |> then(&("    " <> &1))}
+                """
+                |> String.trim_trailing()
+
+              true ->
+                hw_launch
             end
         end
 
@@ -17086,6 +17356,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])",
                 else: "matmul(_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
 
+            tb_bool = if transpose_b?, do: "True", else: "False"
+
+            # Route AMD f32 fallback matmul via rocBLAS (#7331):
+            # https://github.com/modular/modular/issues/7331
             """
                     var _fa_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{a_off}).unsafe_bitcast[Float32](), #{a_cnt}, owning=False)
                     var _fb_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{b_off}).unsafe_bitcast[Float32](), #{b_cnt}, owning=False)
@@ -17093,10 +17367,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     ctx[].enqueue_function[_dfm_gpu_fp8_to_f32[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})
                     var _tfa_#{st.id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
                     var _tfb_#{st.id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                    var _tfc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
-                    if ctx[].api() == "hip":
+                    var _tfc_#{st.id} = TileTensor(Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                    comptime if #{arch_is_amd_expr()}:
                         ctx[].synchronize()
-                    #{mm_call}
+                        vendor_blas.matmul(ctx[], _tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})
+                    else:
+                        #{mm_call}
             """
             |> String.trim_trailing()
           end
@@ -17652,39 +17928,116 @@ defmodule DarkFlameMaster.Codegen.GPU do
         |> Enum.reject(&(&1 == ""))
         |> Enum.join("\n")
 
-      if dot.type in [{:f, 16}, {:bf, 16}] do
-        dt = Types.mojo_dtype(dot.type)
-        tb_bool = if transpose_b?, do: "True", else: "False"
-        m_e = SymDim.to_mojo_int(m)
-        n_e = SymDim.to_mojo_int(n)
-        k_e = SymDim.to_mojo_int(k)
-        {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
+      cond do
+        dot.type == {:bf, 16} ->
+          dt = Types.mojo_dtype(dot.type)
+          tb_bool = if transpose_b?, do: "True", else: "False"
+          m_e = SymDim.to_mojo_int(m)
+          n_e = SymDim.to_mojo_int(n)
+          k_e = SymDim.to_mojo_int(k)
+          {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
 
-        indented_ep =
-          ep_launch
-          |> String.split("\n")
-          |> Enum.map_join("\n", &("    " <> &1))
+          indented_ep =
+            ep_launch
+            |> String.split("\n")
+            |> Enum.map_join("\n", &("    " <> &1))
 
-        indented_fused =
-          fused_block
-          |> String.split("\n")
-          |> Enum.map_join("\n", &("    " <> &1))
+          indented_fused =
+            fused_block
+            |> String.split("\n")
+            |> Enum.map_join("\n", &("    " <> &1))
 
-        launch =
-          """
-                  comptime if #{arch_is_gfx10_expr()}:
-                      ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_bool}]](d_#{dot.lhs}, d_#{dot.rhs}, d_#{st.out_node}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
-          #{indented_ep}
-                  else:
-          #{indented_fused}
-          """
-          |> String.trim_trailing()
-          |> guard_launch([m, k, n])
+          # Workaround for Mojo 1.3.0 CUDA bf16 linalg.matmul bugs (#7965, #7165, #6883)
+          # and AMD gfx942 bf16 gemv_split_k LLVM fdot2 ISel crash:
+          # https://github.com/modular/modular/issues/7965, #7165, #6883
+          launch =
+            """
+                    comptime if #{arch_is_gfx10_expr()}:
+                        ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_bool}]](d_#{dot.lhs}, d_#{dot.rhs}, d_#{st.out_node}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+            #{indented_ep}
+                    elif #{arch_is_nvidia_expr()} or #{arch_is_amd_expr()}:
+                        if ctx[].api() == "hip":
+                            ctx[].synchronize()
+                        var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                        var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                        var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                        vendor_blas.matmul(ctx[], _tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})
+            #{indented_ep}
+                    else:
+            #{indented_fused}
+            """
+            |> String.trim_trailing()
+            |> guard_launch([m, k, n])
 
-        {ep_kernel, launch}
-      else
-        launch = guard_launch(fused_block, [m, k, n])
-        {"", launch}
+          {ep_kernel, launch}
+
+        dot.type == {:f, 16} ->
+          dt = Types.mojo_dtype(dot.type)
+          tb_bool = if transpose_b?, do: "True", else: "False"
+          m_e = SymDim.to_mojo_int(m)
+          n_e = SymDim.to_mojo_int(n)
+          k_e = SymDim.to_mojo_int(k)
+          {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
+
+          indented_ep =
+            ep_launch
+            |> String.split("\n")
+            |> Enum.map_join("\n", &("    " <> &1))
+
+          indented_fused =
+            fused_block
+            |> String.split("\n")
+            |> Enum.map_join("\n", &("    " <> &1))
+
+          launch =
+            """
+                    comptime if #{arch_is_gfx10_expr()}:
+                        ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, #{tb_bool}]](d_#{dot.lhs}, d_#{dot.rhs}, d_#{st.out_node}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+            #{indented_ep}
+                    else:
+            #{indented_fused}
+            """
+            |> String.trim_trailing()
+            |> guard_launch([m, k, n])
+
+          {ep_kernel, launch}
+
+        dot.type == {:f, 32} ->
+          tb_bool = if transpose_b?, do: "True", else: "False"
+          {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
+
+          indented_ep =
+            ep_launch
+            |> String.split("\n")
+            |> Enum.map_join("\n", &("    " <> &1))
+
+          indented_fused =
+            fused_block
+            |> String.split("\n")
+            |> Enum.map_join("\n", &("    " <> &1))
+
+          # Workaround for AMD RDNA4 stock f32 matmul 10-20x slowdown vs rocBLAS:
+          # https://github.com/modular/modular/issues/7331
+          launch =
+            """
+                    comptime if #{arch_is_amd_expr()}:
+                        var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+                        var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
+                        var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                        ctx[].synchronize()
+                        vendor_blas.matmul(ctx[], _tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})
+            #{indented_ep}
+                    else:
+            #{indented_fused}
+            """
+            |> String.trim_trailing()
+            |> guard_launch([m, k, n])
+
+          {ep_kernel, launch}
+
+        true ->
+          launch = guard_launch(fused_block, [m, k, n])
+          {"", launch}
       end
     end
   end
@@ -17993,14 +18346,62 @@ defmodule DarkFlameMaster.Codegen.GPU do
         end
       end
 
-      wrap_gfx10 = fn regular_block ->
+      tb_bool = if transpose_b?, do: "True", else: "False"
+
+      vendor_blas_loop_block = fn indent, hip_sync? ->
+        sync_line = if hip_sync?, do: "#{indent}ctx[].synchronize()\n", else: ""
+
         """
-                comptime if #{arch_is_gfx10_expr()}:
-        #{gfx10_loop_block.("            ")}
-                else:
-        #{String.replace(regular_block, "\n", "\n    ") |> then(&("    " <> &1))}
+        #{sync_line}#{indent}var _ba_#{st.id} = Int(#{a_buf}.unsafe_ptr())
+        #{indent}var _bb_#{st.id} = Int(#{b_buf}.unsafe_ptr())
+        #{indent}var _bc_#{st.id} = Int(d_#{st.out_node}.unsafe_ptr())
+        #{indent}for _bi_#{st.id} in range(#{b_e}):
+        #{indent}    var _va_#{st.id} = Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes})
+        #{indent}    var _vb_#{st.id} = Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes})
+        #{indent}    var _vc_#{st.id} = Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes})
+        #{indent}    vendor_blas.matmul(ctx[], TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)}), c_row_major=True, transpose_b=#{tb_bool})
         """
         |> String.trim_trailing()
+      end
+
+      wrap_gfx10 = fn regular_block ->
+        cond do
+          st.type == {:bf, 16} ->
+            # Workaround for Mojo 1.3.0 CUDA bf16 linalg.matmul bugs (#7965, #7165, #6883)
+            # and AMD gfx942 bf16 gemv_split_k LLVM fdot2 ISel crash:
+            # https://github.com/modular/modular/issues/7965, #7165, #6883
+            """
+                    comptime if #{arch_is_gfx10_expr()}:
+            #{gfx10_loop_block.("            ")}
+                    elif #{arch_is_nvidia_expr()}:
+            #{vendor_blas_loop_block.("            ", false)}
+                    elif #{arch_is_amd_expr()}:
+            #{vendor_blas_loop_block.("            ", true)}
+                    else:
+            #{String.replace(regular_block, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          st.type == {:f, 32} ->
+            # Workaround for AMD RDNA4 stock f32 matmul 10-20x slowdown vs rocBLAS:
+            # https://github.com/modular/modular/issues/7331
+            """
+                    comptime if #{arch_is_amd_expr()}:
+            #{vendor_blas_loop_block.("            ", true)}
+                    else:
+            #{String.replace(regular_block, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          true ->
+            """
+                    comptime if #{arch_is_gfx10_expr()}:
+            #{gfx10_loop_block.("            ")}
+                    else:
+            #{String.replace(regular_block, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+        end
       end
 
       core_launch =
@@ -19253,20 +19654,60 @@ defmodule DarkFlameMaster.Codegen.GPU do
           """
           |> String.trim_trailing()
 
-        if type in [{:f, 16}, {:bf, 16}] do
-          m_e = SymDim.to_mojo_int(m)
-          n_e = SymDim.to_mojo_int(n)
-          k_e = SymDim.to_mojo_int(k)
+        cond do
+          type == {:bf, 16} ->
+            m_e = SymDim.to_mojo_int(m)
+            n_e = SymDim.to_mojo_int(n)
+            k_e = SymDim.to_mojo_int(k)
 
-          """
-          #{indent}comptime if #{arch_is_gfx10_expr()}:
-          #{indent}    ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, True]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
-          #{indent}else:
-          #{String.replace(hw_mm, "\n", "\n    ") |> then(&("    " <> &1))}
-          """
-          |> String.trim_trailing()
-        else
-          hw_mm
+            # Workaround for Mojo 1.3.0 CUDA bf16 linalg.matmul bugs (#7965, #7165, #6883)
+            # and AMD gfx942 bf16 gemv_split_k LLVM fdot2 ISel crash:
+            # https://github.com/modular/modular/issues/7965, #7165, #6883
+            """
+            #{indent}comptime if #{arch_is_gfx10_expr()}:
+            #{indent}    ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, True]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+            #{indent}elif #{arch_is_nvidia_expr()} or #{arch_is_amd_expr()}:
+            #{indent}    if ctx[].api() == "hip":
+            #{indent}        ctx[].synchronize()
+            #{indent}    var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+            #{indent}    var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, k])})
+            #{indent}    var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+            #{indent}    vendor_blas.matmul(ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=True)
+            #{indent}else:
+            #{String.replace(hw_mm, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          type == {:f, 16} ->
+            m_e = SymDim.to_mojo_int(m)
+            n_e = SymDim.to_mojo_int(n)
+            k_e = SymDim.to_mojo_int(k)
+
+            """
+            #{indent}comptime if #{arch_is_gfx10_expr()}:
+            #{indent}    ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, True]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_e}), Int64(#{k_e}), grid_dim=((#{m_e}) * (#{n_e}) + 255) // 256, block_dim=256)
+            #{indent}else:
+            #{String.replace(hw_mm, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          type == {:f, 32} ->
+            # Workaround for AMD RDNA4 stock f32 matmul 10-20x slowdown vs rocBLAS:
+            # https://github.com/modular/modular/issues/7331
+            """
+            #{indent}comptime if #{arch_is_amd_expr()}:
+            #{indent}    ctx[].synchronize()
+            #{indent}    var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
+            #{indent}    var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, k])})
+            #{indent}    var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+            #{indent}    vendor_blas.matmul(ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=True)
+            #{indent}else:
+            #{String.replace(hw_mm, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          true ->
+            hw_mm
         end
     end
   end
@@ -19308,18 +19749,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
         strict_mm =
           "matmul[transpose_b=True, use_tf32=False](_tc_#{id}, _ta_#{id}, _tb_#{id}, ctx[])"
 
+        # Workaround for AMD RDNA4 stock f32 matmul 10-20x slowdown vs rocBLAS:
+        # https://github.com/modular/modular/issues/7331
         """
         #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{a_rm})
         #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{b_rm})
-        #{indent}var _tc_#{id} = TileTensor(#{c_buf}, #{c_rm})
+        #{indent}var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{c_rm})
         #{indent}comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
         #{indent}    if (#{m_e}) > 1 and #{n_var} > 1:
         #{indent}        enqueue_apple_matmul_8x8[transpose_b=True](_tc_#{id}, _ta_#{id}, _tb_#{id}, #{m_e}, #{n_var}, #{k}, ctx[])
         #{indent}    else:
         #{indent}        ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, True]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_var}), Int64(#{k}), grid_dim=((#{m_e}) * #{n_var} + 255) // 256, block_dim=256)
+        #{indent}elif #{arch_is_amd_expr()}:
+        #{indent}    ctx[].synchronize()
+        #{indent}    vendor_blas.matmul[use_tf32=False](ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=True)
         #{indent}else:
-        #{indent}    if ctx[].api() == "hip":
-        #{indent}        ctx[].synchronize()
         #{indent}    #{strict_mm}
         """
         |> String.trim_trailing()
@@ -19338,16 +19782,52 @@ defmodule DarkFlameMaster.Codegen.GPU do
           """
           |> String.trim_trailing()
 
-        if type in [{:f, 16}, {:bf, 16}] do
-          """
-          #{indent}comptime if #{arch_is_gfx10_expr()}:
-          #{indent}    ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, True]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_var}), Int64(#{k}), grid_dim=((#{m_e}) * #{n_var} + 255) // 256, block_dim=256)
-          #{indent}else:
-          #{String.replace(hw_mm, "\n", "\n    ") |> then(&("    " <> &1))}
-          """
-          |> String.trim_trailing()
-        else
-          hw_mm
+        cond do
+          type == {:bf, 16} ->
+            # Workaround for Mojo 1.3.0 CUDA bf16 linalg.matmul bugs (#7965, #7165, #6883)
+            # and AMD gfx942 bf16 gemv_split_k LLVM fdot2 ISel crash:
+            # https://github.com/modular/modular/issues/7965, #7165, #6883
+            """
+            #{indent}comptime if #{arch_is_gfx10_expr()}:
+            #{indent}    ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, True]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_var}), Int64(#{k}), grid_dim=((#{m_e}) * #{n_var} + 255) // 256, block_dim=256)
+            #{indent}elif #{arch_is_nvidia_expr()} or #{arch_is_amd_expr()}:
+            #{indent}    if ctx[].api() == "hip":
+            #{indent}        ctx[].synchronize()
+            #{indent}    var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{a_rm})
+            #{indent}    var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{b_rm})
+            #{indent}    var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{c_rm})
+            #{indent}    vendor_blas.matmul(ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=True)
+            #{indent}else:
+            #{String.replace(hw_mm, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          type == {:f, 16} ->
+            """
+            #{indent}comptime if #{arch_is_gfx10_expr()}:
+            #{indent}    ctx[].enqueue_function[_dfm_apple_gemm_fb[#{dt}, True]](#{a_buf}, #{b_buf}, #{c_buf}, Int64(#{m_e}), Int64(#{n_var}), Int64(#{k}), grid_dim=((#{m_e}) * #{n_var} + 255) // 256, block_dim=256)
+            #{indent}else:
+            #{String.replace(hw_mm, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          type == {:f, 32} ->
+            # Workaround for AMD RDNA4 stock f32 matmul 10-20x slowdown vs rocBLAS:
+            # https://github.com/modular/modular/issues/7331
+            """
+            #{indent}comptime if #{arch_is_amd_expr()}:
+            #{indent}    ctx[].synchronize()
+            #{indent}    var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{a_rm})
+            #{indent}    var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{b_rm})
+            #{indent}    var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{c_rm})
+            #{indent}    vendor_blas.matmul(ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=True)
+            #{indent}else:
+            #{String.replace(hw_mm, "\n", "\n    ") |> then(&("    " <> &1))}
+            """
+            |> String.trim_trailing()
+
+          true ->
+            hw_mm
         end
     end
   end
