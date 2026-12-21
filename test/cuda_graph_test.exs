@@ -1,0 +1,608 @@
+defmodule DarkFlameMaster.CudaGraphTest do
+  use ExUnit.Case, async: false
+
+  import Nx.Defn
+
+  alias DarkFlameMaster.{Codegen, Dynamic, GPU, Quantization}
+
+  @gpu_backend {DarkFlameMaster.Backend, device: :gpu}
+
+  defnp single_add(x, y) do
+    Nx.add(x, y)
+  end
+
+  defnp multi_op_chain(x, w1, w2, scale) do
+    rms = Nx.rsqrt(Nx.add(Nx.mean(Nx.multiply(x, x), axes: [-1], keep_axes: true), 1.0e-5))
+    h0 = Nx.multiply(Nx.multiply(x, rms), scale)
+    h1 = Nx.dot(h0, w1)
+    h2 = Nx.multiply(h1, Nx.sigmoid(h1))
+    h3 = Nx.dot(h2, w2)
+    Nx.add(x, h3)
+  end
+
+  defnp env_killswitch_chain(x, w1, w2, scale) do
+    rms = Nx.rsqrt(Nx.add(Nx.mean(Nx.multiply(x, x), axes: [-1], keep_axes: true), 1.0e-5))
+    h0 = Nx.multiply(Nx.multiply(x, rms), scale)
+    h1 = Nx.dot(h0, w1)
+    h2 = Nx.multiply(h1, Nx.sigmoid(h1))
+    h3 = Nx.dot(h2, w2)
+    Nx.add(Nx.multiply(x, 0.5), h3)
+  end
+
+  defnp pure_multi_stage_chain(x, s1, s2) do
+    rms1 = Nx.rsqrt(Nx.add(Nx.mean(Nx.multiply(x, x), axes: [-1], keep_axes: true), 1.0e-5))
+    h1 = Nx.multiply(Nx.multiply(x, rms1), s1)
+    h2 = Nx.multiply(h1, Nx.sigmoid(h1))
+    rms2 = Nx.rsqrt(Nx.add(Nx.mean(Nx.multiply(h2, h2), axes: [-1], keep_axes: true), 1.0e-5))
+    Nx.add(x, Nx.multiply(Nx.multiply(h2, rms2), s2))
+  end
+
+  defnp donated_accum_step(acc, delta, w) do
+    h = Nx.dot(acc, w)
+    h2 = Nx.add(Nx.multiply(h, 0.01), delta)
+    Nx.add(acc, h2)
+  end
+
+  defnp ping_pong_step(src, w, bias) do
+    h = Nx.dot(src, w)
+    h2 = Nx.add(h, bias)
+    Nx.tanh(h2)
+  end
+
+  defnp dynamic_mlp(x, w1, w2) do
+    h = Nx.dot(x, w1)
+    h2 = Nx.multiply(h, Nx.sigmoid(h))
+    Nx.dot(h2, w2)
+  end
+
+  defnp cond_graph(pred, x, w) do
+    if Nx.greater(pred, 0) do
+      Nx.add(Nx.dot(x, w), 1.0)
+    else
+      Nx.subtract(Nx.dot(x, w), 1.0)
+    end
+  end
+
+  defnp while_graph(x, w) do
+    {i, acc, _w} =
+      while {i = 0, acc = x, w}, i < 2 do
+        {i + 1, Nx.add(Nx.dot(acc, w), 0.1), w}
+      end
+
+    {i, acc}
+  end
+
+  defnp softmax_last(x) do
+    m = Nx.reduce_max(x, axes: [-1], keep_axes: true)
+    e = Nx.exp(Nx.subtract(x, m))
+    Nx.divide(e, Nx.sum(e, axes: [-1], keep_axes: true))
+  end
+
+  defnp transformer_decode_block(
+          x,
+          rms_w1,
+          rms_w2,
+          wq,
+          wk,
+          wv,
+          wo,
+          w_gate,
+          w_up,
+          w_down,
+          k_cache,
+          v_cache,
+          pos,
+          kv_mask,
+          cos_t,
+          sin_t
+        ) do
+    x_f32 = Nx.as_type(x, :f32)
+
+    inv1 =
+      Nx.rsqrt(Nx.add(Nx.mean(Nx.multiply(x_f32, x_f32), axes: [-1], keep_axes: true), 1.0e-5))
+
+    h_norm = Nx.multiply(Nx.as_type(Nx.multiply(x_f32, inv1), :f16), rms_w1)
+
+    q_flat = Quantization.matmul(h_norm, wq)
+    k_flat = Quantization.matmul(h_norm, wk)
+    v_flat = Quantization.matmul(h_norm, wv)
+
+    q = Nx.reshape(q_flat, {1, 4, 1, 64})
+    k = Nx.reshape(k_flat, {1, 2, 1, 64})
+    v = Nx.reshape(v_flat, {1, 2, 1, 64})
+
+    q1 = Nx.slice_along_axis(q, 0, 32, axis: 3)
+    q2 = Nx.slice_along_axis(q, 32, 32, axis: 3)
+
+    q_rot =
+      Nx.concatenate(
+        [
+          Nx.subtract(Nx.multiply(q1, cos_t), Nx.multiply(q2, sin_t)),
+          Nx.add(Nx.multiply(q2, cos_t), Nx.multiply(q1, sin_t))
+        ],
+        axis: 3
+      )
+
+    k1 = Nx.slice_along_axis(k, 0, 32, axis: 3)
+    k2 = Nx.slice_along_axis(k, 32, 32, axis: 3)
+
+    k_rot =
+      Nx.concatenate(
+        [
+          Nx.subtract(Nx.multiply(k1, cos_t), Nx.multiply(k2, sin_t)),
+          Nx.add(Nx.multiply(k2, cos_t), Nx.multiply(k1, sin_t))
+        ],
+        axis: 3
+      )
+
+    k_cache_new = Nx.put_slice(k_cache, [0, 0, pos, 0], k_rot)
+    v_cache_new = Nx.put_slice(v_cache, [0, 0, pos, 0], v)
+
+    q5 = Nx.reshape(q_rot, {1, 2, 2, 1, 64})
+    scale = Nx.rsqrt(Nx.as_type(64, :f16))
+    scores = Nx.multiply(Nx.dot(q5, [4], [0, 1], k_cache_new, [3], [0, 1]), scale)
+    fill = Nx.Constants.neg_infinity(:f16)
+    masked = Nx.select(Nx.broadcast(kv_mask, Nx.shape(scores)), scores, fill)
+    probs = softmax_last(masked)
+    attn = Nx.dot(probs, [4], [0, 1], v_cache_new, [2], [0, 1]) |> Nx.reshape({1, 256})
+
+    h_attn = Nx.add(x, Quantization.matmul(attn, wo))
+
+    h_f32 = Nx.as_type(h_attn, :f32)
+
+    inv2 =
+      Nx.rsqrt(Nx.add(Nx.mean(Nx.multiply(h_f32, h_f32), axes: [-1], keep_axes: true), 1.0e-5))
+
+    h_norm2 = Nx.multiply(Nx.as_type(Nx.multiply(h_f32, inv2), :f16), rms_w2)
+
+    gate = Quantization.matmul(h_norm2, w_gate)
+    up = Quantization.matmul(h_norm2, w_up)
+    swiglu = Nx.multiply(Nx.multiply(gate, Nx.sigmoid(gate)), up)
+    out = Nx.add(h_attn, Quantization.matmul(swiglu, w_down))
+
+    {out, k_cache_new, v_cache_new}
+  end
+
+  defp to_gpu(t), do: Nx.backend_transfer(t, @gpu_backend)
+
+  defp rand_tensor(seed, shape, type, std \\ 0.2) do
+    key = Nx.Random.key(seed)
+    {t, _} = Nx.Random.normal(key, 0.0, std, shape: shape, type: :f32)
+    Nx.as_type(t, type)
+  end
+
+  defp max_abs_diff(a, b) do
+    a_f = a |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
+    b_f = b |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
+    Nx.subtract(a_f, b_f) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+  end
+
+  describe "CUDA Graph codegen eligibility and option handling" do
+    test "emits DeviceGraph capture wrapper only for eligible multi-launch CUDA graphs" do
+      x = Nx.template({16, 64}, :f32)
+      w = Nx.template({64, 64}, :f32)
+      s = Nx.template({64}, :f32)
+
+      g_chain = DarkFlameMaster.to_graph(&multi_op_chain/4, [x, w, w, s], device: :gpu)
+
+      src_cuda =
+        Codegen.GPU.generate(g_chain,
+          target_accelerator: "sm_120",
+          apple_metal4_mma: false
+        )
+
+      assert src_cuda =~ "struct _DfmCgCache(Movable):"
+      assert src_cuda =~ "DeviceGraph.create(ctx[], _dfm_cg_build)"
+      assert src_cuda =~ ~s[getenv("DFM_CUDA_GRAPH", "1")]
+      assert src_cuda =~ "def _dfm_gpu_exec_body("
+
+      src_disabled =
+        Codegen.GPU.generate(g_chain,
+          target_accelerator: "sm_120",
+          apple_metal4_mma: false,
+          cuda_graph: false
+        )
+
+      refute src_disabled =~ "_DfmCgCache"
+      refute src_disabled =~ "DeviceGraph"
+
+      src_metal =
+        Codegen.GPU.generate(g_chain,
+          target_accelerator: "apple-m5-metal4",
+          apple_metal4_mma: true
+        )
+
+      refute src_metal =~ "_DfmCgCache"
+      refute src_metal =~ "DeviceGraph"
+
+      g_single = DarkFlameMaster.to_graph(&single_add/2, [x, x], device: :gpu)
+
+      src_single =
+        Codegen.GPU.generate(g_single,
+          target_accelerator: "sm_120",
+          apple_metal4_mma: false
+        )
+
+      refute src_single =~ "_DfmCgCache"
+
+      g_cond =
+        DarkFlameMaster.to_graph(&cond_graph/3, [Nx.template({}, :s32), x, w], device: :gpu)
+
+      src_cond =
+        Codegen.GPU.generate(g_cond, target_accelerator: "sm_120", apple_metal4_mma: false)
+
+      refute src_cond =~ "_DfmCgCache"
+
+      g_while = DarkFlameMaster.to_graph(&while_graph/2, [x, w], device: :gpu)
+
+      src_while =
+        Codegen.GPU.generate(g_while, target_accelerator: "sm_120", apple_metal4_mma: false)
+
+      refute src_while =~ "_DfmCgCache"
+
+      assert_raise ArgumentError, ~r/invalid :cuda_graph option/, fn ->
+        Dynamic.normalize_opts!(device: :gpu, cuda_graph: :yes)
+      end
+    end
+  end
+
+  describe "CUDA Graph execution parity, caching, eviction, and concurrency" do
+    @tag :gpu
+    test "multi-stage chain matches cuda_graph: false and DFM_CUDA_GRAPH=0 bit-for-bit" do
+      w1 = rand_tensor(101, {64, 128}, :f32) |> to_gpu()
+      w2 = rand_tensor(102, {128, 64}, :f32) |> to_gpu()
+      sc = rand_tensor(103, {64}, :f32, 0.5) |> to_gpu()
+
+      f_cg = DarkFlameMaster.jit(&multi_op_chain/4, device: :gpu, cuda_graph: true)
+      f_eager = DarkFlameMaster.jit(&multi_op_chain/4, device: :gpu, cuda_graph: false)
+
+      for step <- 1..8 do
+        x = rand_tensor(200 + step, {16, 64}, :f32) |> to_gpu()
+        out_cg = f_cg.(x, w1, w2, sc)
+        out_eager = f_eager.(x, w1, w2, sc)
+        assert max_abs_diff(out_cg, out_eager) == 0.0
+      end
+
+      # Runtime DFM_CUDA_GRAPH=0 kill-switch tested on a fresh kernel load
+      prev = System.get_env("DFM_CUDA_GRAPH")
+      x0 = rand_tensor(250, {16, 64}, :f32) |> to_gpu()
+
+      try do
+        System.put_env("DFM_CUDA_GRAPH", "0")
+
+        f_env0 =
+          DarkFlameMaster.jit(&env_killswitch_chain/4,
+            device: :gpu,
+            cuda_graph: true,
+            force: true
+          )
+
+        out_env0 = f_env0.(x0, w1, w2, sc)
+
+        System.put_env("DFM_CUDA_GRAPH", "1")
+
+        f_env1 =
+          DarkFlameMaster.jit(&env_killswitch_chain/4,
+            device: :gpu,
+            cuda_graph: true,
+            force: true
+          )
+
+        out_env1_warm = f_env1.(x0, w1, w2, sc)
+        out_env1_cap = f_env1.(x0, w1, w2, sc)
+        out_env1_rep = f_env1.(x0, w1, w2, sc)
+
+        assert max_abs_diff(out_env0, out_env1_warm) == 0.0
+        assert max_abs_diff(out_env0, out_env1_cap) == 0.0
+        assert max_abs_diff(out_env0, out_env1_rep) == 0.0
+      after
+        if prev == nil,
+          do: System.delete_env("DFM_CUDA_GRAPH"),
+          else: System.put_env("DFM_CUDA_GRAPH", prev)
+      end
+    end
+
+    @tag :gpu
+    test "donated in-place loop achieves stable address reuse with exact bit parity" do
+      w = rand_tensor(301, {64, 64}, :f32, 0.05) |> to_gpu()
+      delta = rand_tensor(302, {16, 64}, :f32, 0.02) |> to_gpu()
+      init = rand_tensor(303, {16, 64}, :f32, 0.1)
+
+      f_cg = DarkFlameMaster.jit(&donated_accum_step/3, device: :gpu, cuda_graph: true)
+      f_eager = DarkFlameMaster.jit(&donated_accum_step/3, device: :gpu, cuda_graph: false)
+
+      acc_cg = to_gpu(init)
+      acc_eager = to_gpu(init)
+
+      {final_cg, final_eager} =
+        Enum.reduce(1..12, {acc_cg, acc_eager}, fn _step, {a_cg, a_ea} ->
+          next_cg = f_cg.(Nx.donatable(a_cg), delta, w)
+          next_ea = f_eager.(Nx.donatable(a_ea), delta, w)
+          {next_cg, next_ea}
+        end)
+
+      assert max_abs_diff(final_cg, final_eager) == 0.0
+    end
+
+    @tag :gpu
+    test "ping-pong double-buffered donation and 4-slot LRU eviction match eager bit-for-bit" do
+      w = rand_tensor(401, {64, 64}, :f32, 0.08) |> to_gpu()
+      b = rand_tensor(402, {64}, :f32, 0.05) |> to_gpu()
+
+      f_cg = DarkFlameMaster.jit(&ping_pong_step/3, device: :gpu, cuda_graph: true)
+      f_eager = DarkFlameMaster.jit(&ping_pong_step/3, device: :gpu, cuda_graph: false)
+
+      a_init = rand_tensor(403, {8, 64}, :f32, 0.2)
+      b_init = rand_tensor(404, {8, 64}, :f32, 0.2)
+
+      a_cg = to_gpu(a_init)
+      b_cg = to_gpu(b_init)
+      a_ea = to_gpu(a_init)
+      b_ea = to_gpu(b_init)
+
+      {a_cg, b_cg, a_ea, b_ea} =
+        Enum.reduce(1..10, {a_cg, b_cg, a_ea, b_ea}, fn step, {ac, bc, ae, be} ->
+          if rem(step, 2) == 1 do
+            {f_cg.(Nx.donatable(ac), w, b), bc, f_eager.(Nx.donatable(ae), w, b), be}
+          else
+            {ac, f_cg.(Nx.donatable(bc), w, b), ae, f_eager.(Nx.donatable(be), w, b)}
+          end
+        end)
+
+      assert max_abs_diff(a_cg, a_ea) == 0.0
+      assert max_abs_diff(b_cg, b_ea) == 0.0
+
+      # Exercise 4-slot LRU capture and eviction across 6 donated buffer addresses
+      for i <- 1..6 do
+        buf_init = rand_tensor(500 + i, {8, 64}, :f32, 0.2)
+        buf_cg = to_gpu(buf_init)
+        buf_ea = to_gpu(buf_init)
+
+        {final_cg, final_ea} =
+          Enum.reduce(1..3, {buf_cg, buf_ea}, fn _, {bc, be} ->
+            {f_cg.(Nx.donatable(bc), w, b), f_eager.(Nx.donatable(be), w, b)}
+          end)
+
+        assert max_abs_diff(final_cg, final_ea) == 0.0
+      end
+
+      # Exercise non-repeating unique-address streaming without cache thrashing
+      distinct_inputs =
+        for i <- 1..8 do
+          rand_tensor(520 + i, {8, 64}, :f32, 0.2) |> to_gpu()
+        end
+
+      for x <- distinct_inputs do
+        out_cg = f_cg.(x, w, b)
+        out_ea = f_eager.(x, w, b)
+        assert max_abs_diff(out_cg, out_ea) == 0.0
+      end
+    end
+
+    @tag :gpu
+    test "dynamic shapes key per dynamic dimension with exact bit parity" do
+      w1 = rand_tensor(601, {64, 128}, :f32, 0.15) |> to_gpu()
+      w2 = rand_tensor(602, {128, 64}, :f32, 0.15) |> to_gpu()
+
+      dyn_x = DarkFlameMaster.dyn({:m, 64}, :f32)
+      t_w1 = Nx.template({64, 128}, :f32)
+      t_w2 = Nx.template({128, 64}, :f32)
+
+      f_cg =
+        DarkFlameMaster.compile(&dynamic_mlp/3, [dyn_x, t_w1, t_w2],
+          device: :gpu,
+          cuda_graph: true
+        )
+
+      f_eager =
+        DarkFlameMaster.compile(&dynamic_mlp/3, [dyn_x, t_w1, t_w2],
+          device: :gpu,
+          cuda_graph: false
+        )
+
+      for {m, idx} <- Enum.with_index([8, 16, 24, 32, 48, 64, 16, 8, 32]) do
+        x = rand_tensor(610 + idx, {m, 64}, :f32, 0.2) |> to_gpu()
+        out_cg = f_cg.(x, w1, w2)
+        out_ea = f_eager.(x, w1, w2)
+        assert Nx.shape(out_cg) == {m, 64}
+        assert max_abs_diff(out_cg, out_ea) == 0.0
+      end
+    end
+
+    @tag :gpu
+    test "transformer decode block with W4A16, RMSNorm, RoPE, donated KV cache, and FlashDecode matches eager bit-for-bit" do
+      h = 256
+      kv_h = 128
+      inter = 512
+      kv_cap = 128
+
+      rms_w1 = rand_tensor(701, {h}, :f16, 0.5) |> to_gpu()
+      rms_w2 = rand_tensor(702, {h}, :f16, 0.5) |> to_gpu()
+
+      wq =
+        rand_tensor(703, {h, h}, :f16, 0.15)
+        |> Quantization.quantize(bits: 4, group_size: 64)
+        |> to_gpu()
+
+      wk =
+        rand_tensor(704, {kv_h, h}, :f16, 0.15)
+        |> Quantization.quantize(bits: 4, group_size: 64)
+        |> to_gpu()
+
+      wv =
+        rand_tensor(705, {kv_h, h}, :f16, 0.15)
+        |> Quantization.quantize(bits: 4, group_size: 64)
+        |> to_gpu()
+
+      wo =
+        rand_tensor(706, {h, h}, :f16, 0.15)
+        |> Quantization.quantize(bits: 4, group_size: 64)
+        |> to_gpu()
+
+      wg =
+        rand_tensor(707, {inter, h}, :f16, 0.15)
+        |> Quantization.quantize(bits: 4, group_size: 64)
+        |> to_gpu()
+
+      wu =
+        rand_tensor(708, {inter, h}, :f16, 0.15)
+        |> Quantization.quantize(bits: 4, group_size: 64)
+        |> to_gpu()
+
+      wd =
+        rand_tensor(709, {h, inter}, :f16, 0.15)
+        |> Quantization.quantize(bits: 4, group_size: 64)
+        |> to_gpu()
+
+      cos_t = rand_tensor(710, {1, 1, 1, 32}, :f16, 0.5) |> to_gpu()
+      sin_t = rand_tensor(711, {1, 1, 1, 32}, :f16, 0.5) |> to_gpu()
+
+      f_cg = DarkFlameMaster.jit(&transformer_decode_block/16, device: :gpu, cuda_graph: true)
+      f_ea = DarkFlameMaster.jit(&transformer_decode_block/16, device: :gpu, cuda_graph: false)
+
+      k_init = Nx.broadcast(Nx.tensor(0.0, type: :f16), {1, 2, kv_cap, 64})
+      v_init = Nx.broadcast(Nx.tensor(0.0, type: :f16), {1, 2, kv_cap, 64})
+
+      kc_cg = to_gpu(k_init)
+      vc_cg = to_gpu(v_init)
+      kc_ea = to_gpu(k_init)
+      vc_ea = to_gpu(v_init)
+
+      Enum.reduce(0..5, {kc_cg, vc_cg, kc_ea, vc_ea}, fn step, {k1, v1, k2, v2} ->
+        x = rand_tensor(720 + step, {1, h}, :f16, 0.25) |> to_gpu()
+        pos = Nx.tensor(step, type: :s32) |> to_gpu()
+
+        mask =
+          Nx.less_equal(Nx.iota({1, 1, 1, 1, kv_cap}), step)
+          |> Nx.as_type(:u8)
+          |> to_gpu()
+
+        {out_cg, k1_next, v1_next} =
+          f_cg.(
+            x,
+            rms_w1,
+            rms_w2,
+            wq,
+            wk,
+            wv,
+            wo,
+            wg,
+            wu,
+            wd,
+            Nx.donatable(k1),
+            Nx.donatable(v1),
+            pos,
+            mask,
+            cos_t,
+            sin_t
+          )
+
+        {out_ea, k2_next, v2_next} =
+          f_ea.(
+            x,
+            rms_w1,
+            rms_w2,
+            wq,
+            wk,
+            wv,
+            wo,
+            wg,
+            wu,
+            wd,
+            Nx.donatable(k2),
+            Nx.donatable(v2),
+            pos,
+            mask,
+            cos_t,
+            sin_t
+          )
+
+        assert max_abs_diff(out_cg, out_ea) == 0.0
+        assert max_abs_diff(k1_next, k2_next) == 0.0
+        assert max_abs_diff(v1_next, v2_next) == 0.0
+        {k1_next, v1_next, k2_next, v2_next}
+      end)
+    end
+
+    @tag :gpu
+    test "multi-stream concurrent execution sharing one compiled graph is race-free and bit-exact" do
+      case GPU.max_streams(device_id: 0) do
+        {:ok, n} when n >= 2 ->
+          {:ok, cur_streams} = GPU.stream_count(device_id: 0)
+
+          if cur_streams < 2 do
+            {:ok, _ref, _idx} = GPU.create_stream(device_id: 0)
+          end
+
+          x_t = Nx.template({16, 64}, :f32)
+          s1_t = Nx.template({64}, :f32)
+          s2_t = Nx.template({64}, :f32)
+
+          g = DarkFlameMaster.to_graph(&pure_multi_stage_chain/3, [x_t, s1_t, s2_t], device: :gpu)
+          src = Codegen.GPU.generate(g, cuda_graph: true)
+          scratch_bytes = Codegen.GPU.scratch_bytes(g)
+          {:ok, kern} = GPU.compile_kernel(src, device_id: 0)
+
+          s1 = rand_tensor(801, {64}, :f32, 0.5)
+          s2 = rand_tensor(802, {64}, :f32, 0.5)
+
+          {:ok, s1_buf} = GPU.from_binary(Nx.to_binary(s1), device_id: 0)
+          {:ok, s2_buf} = GPU.from_binary(Nx.to_binary(s2), device_id: 0)
+
+          f_ref = DarkFlameMaster.jit(&pure_multi_stage_chain/3, device: :gpu, cuda_graph: false)
+
+          pairs =
+            for i <- 1..8 do
+              x = rand_tensor(810 + i, {16, 64}, :f32, 0.2)
+              {:ok, x_buf} = GPU.from_binary(Nx.to_binary(x), device_id: 0)
+              ref = f_ref.(to_gpu(x), to_gpu(s1), to_gpu(s2))
+              {x_buf, ref}
+            end
+
+          out_bytes = 16 * 64 * 4
+
+          try do
+            tasks =
+              for stream_id <- [0, 1] do
+                Task.async(fn ->
+                  for _iter <- 1..3, {x_buf, ref} <- pairs do
+                    arg_tuple = {x_buf, s1_buf, s2_buf}
+                    in_bufs = Enum.map(g.inputs, &elem(arg_tuple, &1.param_idx))
+
+                    {:ok, [out_buf]} =
+                      GPU.invoke(
+                        kern.ctx,
+                        kern.ref,
+                        in_bufs,
+                        [out_bytes],
+                        scratch_bytes,
+                        {},
+                        :device,
+                        [],
+                        stream_id
+                      )
+
+                    {:ok, bin} = GPU.to_binary(out_buf)
+                    :ok = GPU.deallocate(out_buf)
+                    got = Nx.from_binary(bin, :f32) |> Nx.reshape({16, 64})
+                    assert max_abs_diff(got, ref) == 0.0
+                  end
+                end)
+              end
+
+            Enum.each(tasks, &Task.await(&1, 60_000))
+          after
+            :ok = GPU.deallocate(s1_buf)
+            :ok = GPU.deallocate(s2_buf)
+
+            for {x_buf, _} <- pairs do
+              :ok = GPU.deallocate(x_buf)
+            end
+          end
+
+        _ ->
+          :ok
+      end
+    end
+  end
+end

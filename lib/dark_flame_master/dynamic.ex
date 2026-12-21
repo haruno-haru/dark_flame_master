@@ -34,6 +34,7 @@ defmodule DarkFlameMaster.Dynamic do
     :fuse_matmul_epilogue,
     :allow_tf32,
     :apple_metal4_mma,
+    :cuda_graph,
     :force,
     :hooks,
     # Forwarded toolchain / GPU policy options
@@ -168,6 +169,12 @@ defmodule DarkFlameMaster.Dynamic do
             "invalid :apple_metal4_mma option #{inspect(Keyword.get(opts, :apple_metal4_mma))}; expected a boolean"
     end
 
+    if Keyword.has_key?(opts, :cuda_graph) and
+         not is_boolean(Keyword.get(opts, :cuda_graph)) do
+      raise ArgumentError,
+            "invalid :cuda_graph option #{inspect(Keyword.get(opts, :cuda_graph))}; expected a boolean"
+    end
+
     if Keyword.has_key?(opts, :standalone_gemm) and
          not is_boolean(Keyword.get(opts, :standalone_gemm)) do
       raise ArgumentError,
@@ -241,6 +248,7 @@ defmodule DarkFlameMaster.Dynamic do
       Keyword.fetch!(norm_opts, :threads),
       Keyword.fetch!(norm_opts, :fuse_matmul_epilogue),
       Keyword.fetch!(norm_opts, :allow_tf32),
+      Keyword.get(norm_opts, :cuda_graph, true),
       active_hook_names(Keyword.get(norm_opts, :hooks, %{})),
       Toolchain.compile_opts_key(norm_opts)
     }

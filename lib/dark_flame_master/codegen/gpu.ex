@@ -22,6 +22,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
+    cuda_graph_opt? = Keyword.get(opts, :cuda_graph, true)
 
     scalar_only_ids = scalar_only_input_ids(graph)
 
@@ -298,8 +299,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
       warp_imports != [] or String.contains?(kernels_code, "WARP_SIZE") or
         String.contains?(launches_blob, "WARP_SIZE")
 
+    cuda_graph? =
+      cuda_graph_opt? and not apple_fb? and not apple_m5_mma? and
+        cuda_graph_eligible?(graph, launch_stmts, compiler_launches_blob)
+
     uses_accel_arch? =
-      String.contains?(launches_blob, "_accelerator_arch()") or
+      cuda_graph? or
+        String.contains?(launches_blob, "_accelerator_arch()") or
         String.contains?(kernels_code, "_accelerator_arch()") or
         String.contains?(helper_defs, "_accelerator_arch()")
 
@@ -313,7 +319,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         Regex.match?(~r/(?<![A-Za-z0-9_])bitcast\[/, launches_blob)
 
     uses_atomic? =
-      uses_atomic? or String.contains?(kernels_code, "Atomic[") or
+      uses_atomic? or cuda_graph? or String.contains?(kernels_code, "Atomic[") or
         String.contains?(kernels_code, "Atomic.") or
         Regex.match?(~r/(?<![A-Za-z0-9_])_fa_warmed_\d+\b/, compiler_launches_blob) or
         Regex.match?(~r/(?<![A-Za-z0-9_])Atomic\[/, compiler_launches_blob)
@@ -461,12 +467,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
       ]
       |> Enum.reject(&is_nil/1)
 
+    gpu_host_import =
+      if cuda_graph?,
+        do:
+          "from max.gpu.host import DeviceContext, DeviceBuffer, DeviceGraph, DeviceGraphBuilder",
+        else: "from max.gpu.host import DeviceContext, DeviceBuffer"
+
     imports =
       Ops.merge_mojo_imports(
         [
           "from std.ffi import c_int",
+          if(cuda_graph?, do: "from std.collections import Optional"),
+          if(cuda_graph?, do: "from std.os import getenv"),
           memory_import,
-          "from max.gpu.host import DeviceContext, DeviceBuffer",
+          gpu_host_import,
           gpu_import,
           if(uses_apple_mma_op?,
             do: "from max.gpu.compute.arch.mma_apple import _mma_apple_transposable"
@@ -514,10 +528,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
       flash_attention_stage_ids(graph)
       |> Enum.filter(&MapSet.member?(used_fa_ids, &1))
 
-    state_struct = emit_state_struct(cached_kernels, hip_custom_kernels, fa_stage_ids)
+    state_struct =
+      emit_state_struct(
+        cached_kernels,
+        hip_custom_kernels,
+        fa_stage_ids,
+        cuda_graph?,
+        graph,
+        scalar_only_ids
+      )
 
     lifecycle_fns =
-      emit_lifecycle_entry(graph, launch_stmts, scratch, cached_kernels, scalar_only_ids)
+      emit_lifecycle_entry(
+        graph,
+        launch_stmts,
+        scratch,
+        cached_kernels,
+        scalar_only_ids,
+        cuda_graph?
+      )
 
     [imports, helper_defs, kernels_code, state_struct, dispatch_dedup_defs, lifecycle_fns]
     |> Enum.reject(&(&1 == ""))
@@ -2453,7 +2482,541 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {cached, hip_custom}
   end
 
-  defp emit_state_struct(cached_kernels, hip_custom_kernels, fa_stage_ids) do
+  defp cuda_graph_eligible?(graph, launch_stmts, compiler_launches_blob) do
+    has_incompatible_stage? =
+      Enum.any?(graph.stages, fn
+        {:io_call, _} -> true
+        {:runtime_call, _} -> true
+        {:cond, _} -> true
+        {:while, _} -> true
+        {:custom_kernel, %{spec: %{gpu_launch: gl}}} when is_binary(gl) -> true
+        _ -> false
+      end)
+
+    has_user_launch? = Enum.any?(launch_stmts, &has_user_launch?/1)
+
+    has_incompatible_call? =
+      String.contains?(compiler_launches_blob, "enqueue_create_buffer") or
+        String.contains?(compiler_launches_blob, "enqueue_copy_to")
+
+    if has_incompatible_stage? or has_user_launch? or has_incompatible_call? do
+      false
+    else
+      exec_stages =
+        Enum.count(graph.stages, fn
+          {:view_alias, _} -> false
+          _ -> true
+        end)
+
+      if exec_stages >= 2 do
+        true
+      else
+        unconditional = strip_comptime_if_blocks(compiler_launches_blob)
+
+        launch_count =
+          Regex.scan(
+            ~r/(?:enqueue_function|enqueue_memset|enqueue_copy_from|vendor_blas\.|vendor_matmul\[|(?<![A-Za-z0-9_.])matmul[\[(]|batched_matmul\(|flash_attention\(|mha_gpu_naive\(|_dfm_gpu_dispatch_\d+\()/,
+            unconditional
+          )
+          |> length()
+
+        launch_count >= 2
+      end
+    end
+  end
+
+  defp emit_cuda_graph_cache_structs(graph, scalar_only_ids) do
+    num_in_slots = Enum.reduce(graph.inputs, 0, fn inp, acc -> max(acc, inp.slot + 1) end)
+    num_out_slots = Enum.reduce(graph.outputs, 0, fn out, acc -> max(acc, out.slot + 1) end)
+    num_dyn = length(graph.dynamic_dims)
+    has_scalar_only? = MapSet.size(scalar_only_ids) > 0
+    key_len = 2 + num_in_slots * if(has_scalar_only?, do: 2, else: 1) + num_out_slots + num_dyn
+    has_loops? = num_in_slots > 0 or num_out_slots > 0 or num_dyn > 0
+
+    match_in_lines =
+      if num_in_slots > 0 do
+        scalar_cmp =
+          if has_scalar_only? do
+            """
+                        var _sb = scalars_ptr[unsafe_offset=_i] if _di == 0 else UInt64(0)
+                        if kp[unsafe_offset=_pos] != _sb:
+                            return False
+                        _pos += 1
+            """
+            |> String.trim_trailing()
+          else
+            ""
+          end
+
+        [
+          """
+                  for _i in range(#{num_in_slots}):
+                      var _di = dev_ins[unsafe_offset=_i]
+                      var _ia = UInt64(0)
+                      if _di != 0:
+                          var _ri = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(_di))
+                          _ia = UInt64(Int(_ri[].unsafe_ptr()))
+                      if kp[unsafe_offset=_pos] != _ia:
+                          return False
+                      _pos += 1
+          """
+          |> String.trim_trailing(),
+          scalar_cmp
+        ]
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.join("\n")
+      else
+        ""
+      end
+
+    match_out_lines =
+      if num_out_slots > 0 do
+        """
+                for _o in range(#{num_out_slots}):
+                    var _do = dev_outs[unsafe_offset=_o]
+                    var _oa = UInt64(0)
+                    if _do != 0:
+                        var _ro = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(_do))
+                        _oa = UInt64(Int(_ro[].unsafe_ptr()))
+                    if kp[unsafe_offset=_pos] != _oa:
+                        return False
+                    _pos += 1
+        """
+        |> String.trim_trailing()
+      else
+        ""
+      end
+
+    match_dyn_lines =
+      if num_dyn > 0 do
+        """
+                for _d in range(#{num_dyn}):
+                    if kp[unsafe_offset=_pos] != UInt64(dims_ptr[unsafe_offset=_d]):
+                        return False
+                    _pos += 1
+        """
+        |> String.trim_trailing()
+      else
+        ""
+      end
+
+    store_in_lines =
+      if num_in_slots > 0 do
+        scalar_store =
+          if has_scalar_only? do
+            """
+                        kp[unsafe_offset=_pos] = scalars_ptr[unsafe_offset=_i] if _di == 0 else UInt64(0)
+                        _pos += 1
+            """
+            |> String.trim_trailing()
+          else
+            ""
+          end
+
+        [
+          """
+                  for _i in range(#{num_in_slots}):
+                      var _di = dev_ins[unsafe_offset=_i]
+                      var _ia = UInt64(0)
+                      if _di != 0:
+                          var _ri = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(_di))
+                          _ia = UInt64(Int(_ri[].unsafe_ptr()))
+                      kp[unsafe_offset=_pos] = _ia
+                      _pos += 1
+          """
+          |> String.trim_trailing(),
+          scalar_store
+        ]
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.join("\n")
+      else
+        ""
+      end
+
+    store_out_lines =
+      if num_out_slots > 0 do
+        """
+                for _o in range(#{num_out_slots}):
+                    var _do = dev_outs[unsafe_offset=_o]
+                    var _oa = UInt64(0)
+                    if _do != 0:
+                        var _ro = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(_do))
+                        _oa = UInt64(Int(_ro[].unsafe_ptr()))
+                    kp[unsafe_offset=_pos] = _oa
+                    _pos += 1
+        """
+        |> String.trim_trailing()
+      else
+        ""
+      end
+
+    store_dyn_lines =
+      if num_dyn > 0 do
+        """
+                for _d in range(#{num_dyn}):
+                    kp[unsafe_offset=_pos] = UInt64(dims_ptr[unsafe_offset=_d])
+                    _pos += 1
+        """
+        |> String.trim_trailing()
+      else
+        ""
+      end
+
+    hash_in_lines =
+      if num_in_slots > 0 do
+        scalar_hash =
+          if has_scalar_only? do
+            """
+                        var _sv = scalars_ptr[unsafe_offset=_i] if _di == 0 else UInt64(0)
+                        _h = (_h ^ _sv) * UInt64(1099511628211)
+            """
+            |> String.trim_trailing()
+          else
+            ""
+          end
+
+        [
+          """
+                  for _i in range(#{num_in_slots}):
+                      var _di = dev_ins[unsafe_offset=_i]
+                      var _ia = UInt64(0)
+                      if _di != 0:
+                          var _ri = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(_di))
+                          _ia = UInt64(Int(_ri[].unsafe_ptr()))
+                      _h = (_h ^ _ia) * UInt64(1099511628211)
+          """
+          |> String.trim_trailing(),
+          scalar_hash
+        ]
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.join("\n")
+      else
+        ""
+      end
+
+    hash_out_lines =
+      if num_out_slots > 0 do
+        """
+                for _o in range(#{num_out_slots}):
+                    var _do = dev_outs[unsafe_offset=_o]
+                    var _oa = UInt64(0)
+                    if _do != 0:
+                        var _ro = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(_do))
+                        _oa = UInt64(Int(_ro[].unsafe_ptr()))
+                    _h = (_h ^ _oa) * UInt64(1099511628211)
+        """
+        |> String.trim_trailing()
+      else
+        ""
+      end
+
+    hash_dyn_lines =
+      if num_dyn > 0 do
+        """
+                for _d in range(#{num_dyn}):
+                    _h = (_h ^ UInt64(dims_ptr[unsafe_offset=_d])) * UInt64(1099511628211)
+        """
+        |> String.trim_trailing()
+      else
+        ""
+      end
+
+    hash_body =
+      [hash_in_lines, hash_out_lines, hash_dyn_lines]
+      |> Enum.reject(&(&1 in [nil, ""]))
+      |> Enum.join("\n")
+
+    hash_tail = if hash_body == "", do: "", else: "\n" <> hash_body
+
+    match_body =
+      [
+        if(has_loops?, do: "        var _pos = 2"),
+        match_in_lines,
+        match_out_lines,
+        match_dyn_lines
+      ]
+      |> Enum.reject(&(&1 in [nil, ""]))
+      |> Enum.join("\n")
+
+    store_body =
+      [
+        if(has_loops?, do: "        var _pos = 2"),
+        store_in_lines,
+        store_out_lines,
+        store_dyn_lines
+      ]
+      |> Enum.reject(&(&1 in [nil, ""]))
+      |> Enum.join("\n")
+
+    match_tail = if match_body == "", do: "", else: "\n" <> match_body
+    store_tail = if store_body == "", do: "", else: "\n" <> store_body
+
+    """
+    struct _DfmCgSlot(Movable):
+        var valid: Bool
+        var last_used: Int64
+        var key_addr: UInt64
+        var graph: Optional[DeviceGraph]
+
+        def __init__(out self):
+            self.valid = False
+            self.last_used = Int64(0)
+            self.key_addr = UInt64(0)
+            self.graph = None
+
+        def __deinit__(deinit self):
+            if self.key_addr != 0:
+                Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(self.key_addr)).unsafe_free()
+
+        def matches(
+            self,
+            ctx_addr: UInt64,
+            sptr_addr: UInt64,
+            dev_ins: Pointer[UInt64, MutAnyOrigin],
+            dev_outs: Pointer[UInt64, MutAnyOrigin],
+            scalars_ptr: Pointer[UInt64, MutAnyOrigin],
+            dims_ptr: Pointer[Int64, MutAnyOrigin],
+        ) -> Bool:
+            if not self.valid or self.key_addr == 0:
+                return False
+            var kp = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(self.key_addr))
+            if kp[unsafe_offset=0] != ctx_addr:
+                return False
+            if kp[unsafe_offset=1] != sptr_addr:
+                return False#{match_tail}
+            return True
+
+        def store_key(
+            mut self,
+            ctx_addr: UInt64,
+            sptr_addr: UInt64,
+            dev_ins: Pointer[UInt64, MutAnyOrigin],
+            dev_outs: Pointer[UInt64, MutAnyOrigin],
+            scalars_ptr: Pointer[UInt64, MutAnyOrigin],
+            dims_ptr: Pointer[Int64, MutAnyOrigin],
+        ):
+            var kp: Pointer[UInt64, MutAnyOrigin]
+            if self.key_addr == 0:
+                kp = alloc(Layout[UInt64](length=#{key_len})).unsafe_leak()
+                self.key_addr = UInt64(Int(kp))
+            else:
+                kp = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(self.key_addr))
+            kp[unsafe_offset=0] = ctx_addr
+            kp[unsafe_offset=1] = sptr_addr#{store_tail}
+
+    struct _DfmCgCache(Movable):
+        var enabled: Bool
+        var fail_count: Int32
+        var lock: Atomic[Int32]
+        var tick: Int64
+        var warmed_0: UInt64
+        var warmed_1: UInt64
+        var warmed_2: UInt64
+        var warmed_3: UInt64
+        var warmed_4: UInt64
+        var warmed_5: UInt64
+        var warmed_6: UInt64
+        var warmed_7: UInt64
+        var seen_0: UInt64
+        var seen_1: UInt64
+        var seen_2: UInt64
+        var seen_3: UInt64
+        var seen_next: Int32
+        var slot_0: _DfmCgSlot
+        var slot_1: _DfmCgSlot
+        var slot_2: _DfmCgSlot
+        var slot_3: _DfmCgSlot
+
+        def __init__(out self):
+            var _env = getenv("DFM_CUDA_GRAPH", "1")
+            self.enabled = not (
+                _env == "0"
+                or _env == "false"
+                or _env == "FALSE"
+                or _env == "off"
+                or _env == "OFF"
+                or _env == "no"
+                or _env == "NO"
+            )
+            self.fail_count = Int32(0)
+            self.lock = Atomic[Int32](Int32(0))
+            self.tick = Int64(0)
+            self.warmed_0 = UInt64(0)
+            self.warmed_1 = UInt64(0)
+            self.warmed_2 = UInt64(0)
+            self.warmed_3 = UInt64(0)
+            self.warmed_4 = UInt64(0)
+            self.warmed_5 = UInt64(0)
+            self.warmed_6 = UInt64(0)
+            self.warmed_7 = UInt64(0)
+            self.seen_0 = UInt64(0)
+            self.seen_1 = UInt64(0)
+            self.seen_2 = UInt64(0)
+            self.seen_3 = UInt64(0)
+            self.seen_next = Int32(0)
+            self.slot_0 = _DfmCgSlot()
+            self.slot_1 = _DfmCgSlot()
+            self.slot_2 = _DfmCgSlot()
+            self.slot_3 = _DfmCgSlot()
+
+        def admit_key(
+            mut self,
+            ctx_addr: UInt64,
+            sptr_addr: UInt64,
+            dev_ins: Pointer[UInt64, MutAnyOrigin],
+            dev_outs: Pointer[UInt64, MutAnyOrigin],
+            scalars_ptr: Pointer[UInt64, MutAnyOrigin],
+            dims_ptr: Pointer[Int64, MutAnyOrigin],
+        ) -> Bool:
+            var _h = UInt64(14695981039346656037)
+            _h = (_h ^ ctx_addr) * UInt64(1099511628211)
+            _h = (_h ^ sptr_addr) * UInt64(1099511628211)#{hash_tail}
+            _h |= UInt64(1)
+            if _h == self.seen_0 or _h == self.seen_1 or _h == self.seen_2 or _h == self.seen_3:
+                return True
+            if self.seen_next == Int32(0):
+                self.seen_0 = _h
+            elif self.seen_next == Int32(1):
+                self.seen_1 = _h
+            elif self.seen_next == Int32(2):
+                self.seen_2 = _h
+            else:
+                self.seen_3 = _h
+            self.seen_next = (self.seen_next + Int32(1)) & Int32(3)
+            return False
+
+        def is_warmed(self, ctx_addr: UInt64) -> Bool:
+            return (
+                self.warmed_0 == ctx_addr
+                or self.warmed_1 == ctx_addr
+                or self.warmed_2 == ctx_addr
+                or self.warmed_3 == ctx_addr
+                or self.warmed_4 == ctx_addr
+                or self.warmed_5 == ctx_addr
+                or self.warmed_6 == ctx_addr
+                or self.warmed_7 == ctx_addr
+            )
+
+        def mark_warmed(mut self, ctx_addr: UInt64):
+            if self.warmed_0 == 0 or self.warmed_0 == ctx_addr:
+                self.warmed_0 = ctx_addr
+            elif self.warmed_1 == 0 or self.warmed_1 == ctx_addr:
+                self.warmed_1 = ctx_addr
+            elif self.warmed_2 == 0 or self.warmed_2 == ctx_addr:
+                self.warmed_2 = ctx_addr
+            elif self.warmed_3 == 0 or self.warmed_3 == ctx_addr:
+                self.warmed_3 = ctx_addr
+            elif self.warmed_4 == 0 or self.warmed_4 == ctx_addr:
+                self.warmed_4 = ctx_addr
+            elif self.warmed_5 == 0 or self.warmed_5 == ctx_addr:
+                self.warmed_5 = ctx_addr
+            elif self.warmed_6 == 0 or self.warmed_6 == ctx_addr:
+                self.warmed_6 = ctx_addr
+            elif self.warmed_7 == 0 or self.warmed_7 == ctx_addr:
+                self.warmed_7 = ctx_addr
+            else:
+                self.warmed_0 = ctx_addr
+
+        def try_replay(
+            mut self,
+            ctx_addr: UInt64,
+            sptr_addr: UInt64,
+            dev_ins: Pointer[UInt64, MutAnyOrigin],
+            dev_outs: Pointer[UInt64, MutAnyOrigin],
+            scalars_ptr: Pointer[UInt64, MutAnyOrigin],
+            dims_ptr: Pointer[Int64, MutAnyOrigin],
+        ) raises -> Bool:
+            if self.slot_0.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
+                self.tick += Int64(1)
+                self.slot_0.last_used = self.tick
+                self.slot_0.graph.value().replay()
+                return True
+            if self.slot_1.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
+                self.tick += Int64(1)
+                self.slot_1.last_used = self.tick
+                self.slot_1.graph.value().replay()
+                return True
+            if self.slot_2.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
+                self.tick += Int64(1)
+                self.slot_2.last_used = self.tick
+                self.slot_2.graph.value().replay()
+                return True
+            if self.slot_3.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
+                self.tick += Int64(1)
+                self.slot_3.last_used = self.tick
+                self.slot_3.graph.value().replay()
+                return True
+            return False
+
+        def pick_victim(self) -> Int:
+            if not self.slot_0.valid:
+                return 0
+            if not self.slot_1.valid:
+                return 1
+            if not self.slot_2.valid:
+                return 2
+            if not self.slot_3.valid:
+                return 3
+            var vic = 0
+            var best = self.slot_0.last_used
+            if self.slot_1.last_used < best:
+                best = self.slot_1.last_used
+                vic = 1
+            if self.slot_2.last_used < best:
+                best = self.slot_2.last_used
+                vic = 2
+            if self.slot_3.last_used < best:
+                vic = 3
+            return vic
+
+        def store_and_replay(
+            mut self,
+            vic: Int,
+            var g: DeviceGraph,
+            ctx_addr: UInt64,
+            sptr_addr: UInt64,
+            dev_ins: Pointer[UInt64, MutAnyOrigin],
+            dev_outs: Pointer[UInt64, MutAnyOrigin],
+            scalars_ptr: Pointer[UInt64, MutAnyOrigin],
+            dims_ptr: Pointer[Int64, MutAnyOrigin],
+        ) raises:
+            self.tick += Int64(1)
+            if vic == 0:
+                self.slot_0.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                self.slot_0.last_used = self.tick
+                self.slot_0.graph = Optional[DeviceGraph](g^)
+                self.slot_0.valid = True
+                self.slot_0.graph.value().replay()
+            elif vic == 1:
+                self.slot_1.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                self.slot_1.last_used = self.tick
+                self.slot_1.graph = Optional[DeviceGraph](g^)
+                self.slot_1.valid = True
+                self.slot_1.graph.value().replay()
+            elif vic == 2:
+                self.slot_2.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                self.slot_2.last_used = self.tick
+                self.slot_2.graph = Optional[DeviceGraph](g^)
+                self.slot_2.valid = True
+                self.slot_2.graph.value().replay()
+            else:
+                self.slot_3.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                self.slot_3.last_used = self.tick
+                self.slot_3.graph = Optional[DeviceGraph](g^)
+                self.slot_3.valid = True
+                self.slot_3.graph.value().replay()
+    """
+    |> String.trim_trailing()
+  end
+
+  defp emit_state_struct(
+         cached_kernels,
+         hip_custom_kernels,
+         fa_stage_ids,
+         cuda_graph?,
+         graph,
+         scalar_only_ids
+       ) do
     fn_fields =
       cached_kernels
       |> Enum.with_index()
@@ -2504,13 +3067,32 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "        self._fa_warmed_#{id} = Atomic[Int32](Int32(0))"
       end)
 
+    cg_field = if cuda_graph?, do: "    var _cg_addr: UInt64", else: ""
+    cg_zero_init = if cuda_graph?, do: "        self._cg_addr = UInt64(0)", else: ""
+
+    cg_alloc_lines =
+      if cuda_graph? do
+        indent = if cached_kernels == [], do: "        ", else: "            "
+
+        """
+        #{indent}comptime if #{arch_is_nvidia_expr()}:
+        #{indent}    var _cg_val = _DfmCgCache()
+        #{indent}    var _cg_p = alloc(Layout[_DfmCgCache](length=1)).unsafe_leak()
+        #{indent}    _cg_p.unsafe_write(_cg_val^)
+        #{indent}    self._cg_addr = UInt64(Int(_cg_p))
+        """
+        |> String.trim_trailing()
+      else
+        ""
+      end
+
     fields_block =
-      ["    var _dummy: Int64", fn_fields, fa_fields]
+      ["    var _dummy: Int64", fn_fields, fa_fields, cg_field]
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
     compile_body =
-      [fn_compile_inits, hip_precompile_lines]
+      [fn_compile_inits, hip_precompile_lines, cg_alloc_lines]
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
@@ -2539,44 +3121,83 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "        self._dummy = 0",
         fn_zero_inits,
         fa_inits,
+        cg_zero_init,
         guarded_compile
       ]
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
-    deinit_block =
-      if cached_kernels == [] do
-        ""
+    cg_free_block =
+      if cuda_graph? do
+        """
+                comptime if #{arch_is_nvidia_expr()}:
+                    if self._cg_addr != 0:
+                        var _cgp = Pointer[_DfmCgCache, MutAnyOrigin](unsafe_from_address=Int(self._cg_addr))
+                        _cgp.unsafe_deinit_pointee()
+                        _cgp.unsafe_free()
+        """
+        |> String.trim_trailing()
       else
-        free_stmts =
-          cached_kernels
-          |> Enum.with_index()
-          |> Enum.map_join("\n", fn {k, idx} ->
-            """
-                    if self._fn_#{idx} != 0:
-                        var _d_#{idx} = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(self._fn_#{idx}))
-                        var _fp_#{idx} = Pointer[type_of(_d_#{idx}[].compile_function[#{k}]()), MutAnyOrigin](unsafe_from_address=Int(self._fn_#{idx}))
-                        _fp_#{idx}.unsafe_deinit_pointee()
-                        _fp_#{idx}.unsafe_free()
-                        self._fn_#{idx} = 0
-            """
-            |> String.trim_trailing()
-          end)
-
-        "\n\n    def _free_fns(mut self):\n#{free_stmts}\n\n    def __deinit__(deinit self):\n        self._free_fns()"
+        ""
       end
 
-    """
-    struct _DfmGpuState(Movable):
-    #{fields_block}
+    deinit_block =
+      cond do
+        cached_kernels == [] and not cuda_graph? ->
+          ""
 
-        def __init__(out self, ctx: DeviceContext[]) raises:
-    #{init_block}#{deinit_block}
-    """
-    |> String.trim_trailing()
+        cached_kernels == [] and cuda_graph? ->
+          "\n\n    def __deinit__(deinit self):\n#{cg_free_block}"
+
+        true ->
+          free_stmts =
+            cached_kernels
+            |> Enum.with_index()
+            |> Enum.map_join("\n", fn {k, idx} ->
+              """
+                      if self._fn_#{idx} != 0:
+                          var _d_#{idx} = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(self._fn_#{idx}))
+                          var _fp_#{idx} = Pointer[type_of(_d_#{idx}[].compile_function[#{k}]()), MutAnyOrigin](unsafe_from_address=Int(self._fn_#{idx}))
+                          _fp_#{idx}.unsafe_deinit_pointee()
+                          _fp_#{idx}.unsafe_free()
+                          self._fn_#{idx} = 0
+              """
+              |> String.trim_trailing()
+            end)
+
+          deinit_body =
+            ["        self._free_fns()", cg_free_block]
+            |> Enum.reject(&(&1 == ""))
+            |> Enum.join("\n")
+
+          "\n\n    def _free_fns(mut self):\n#{free_stmts}\n\n    def __deinit__(deinit self):\n#{deinit_body}"
+      end
+
+    state_src =
+      """
+      struct _DfmGpuState(Movable):
+      #{fields_block}
+
+          def __init__(out self, ctx: DeviceContext[]) raises:
+      #{init_block}#{deinit_block}
+      """
+      |> String.trim_trailing()
+
+    if cuda_graph? do
+      emit_cuda_graph_cache_structs(graph, scalar_only_ids) <> "\n\n" <> state_src
+    else
+      state_src
+    end
   end
 
-  defp emit_lifecycle_entry(graph, launch_stmts, scratch, cached_kernels, scalar_only_ids) do
+  defp emit_lifecycle_entry(
+         graph,
+         launch_stmts,
+         scratch,
+         cached_kernels,
+         scalar_only_ids,
+         cuda_graph?
+       ) do
     needs_sptr? =
       not SymDim.static_eq?(scratch.total_bytes, 0) or MapSet.size(scalar_only_ids) > 0
 
@@ -2728,7 +3349,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         extra_d2d_copies
       )
 
-    body_sections =
+    body_sections_no_sync =
       [
         scratch_bind,
         in_views,
@@ -2737,10 +3358,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
         temp_views,
         fn_binds,
         launches,
-        extra_d2d_copies,
-        "        if do_sync != 0:\n            ctx[].synchronize()"
+        extra_d2d_copies
       ]
       |> Enum.reject(&(&1 == ""))
+
+    body_sections =
+      body_sections_no_sync ++
+        ["        if do_sync != 0:\n            ctx[].synchronize()"]
 
     max_dims = length(graph.dynamic_dims)
 
@@ -2760,51 +3384,186 @@ defmodule DarkFlameMaster.Codegen.GPU do
             Enum.map(idxs, fn i -> "        var _dim_#{i} = dims_ptr[unsafe_offset=#{i}]" end)
       end
 
-    exec_body =
-      (["        _ = st", "        _ = scalars_ptr"] ++ dim_header ++ body_sections)
-      |> Enum.join("\n")
+    if cuda_graph? do
+      exec_body_no_sync =
+        (["        _ = st", "        _ = scalars_ptr"] ++ dim_header ++ body_sections_no_sync)
+        |> Enum.join("\n")
+        |> String.split("\n")
+        |> Enum.map_join("\n", fn
+          "" -> ""
+          <<"    ", rest::binary>> -> rest
+          other -> other
+        end)
 
-    """
-    @export("dfm_gpu_init")
-    def dfm_gpu_init(ctx_addr: UInt64) abi("C") -> UInt64:
-        try:
-            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-            var state = _DfmGpuState(ctx[])
-            var p = alloc(Layout[_DfmGpuState](length=1)).unsafe_leak()
-            p.unsafe_write(state^)
-            return UInt64(Int(p))
-        except:
-            return UInt64(0)
+      sptr_expr_lines =
+        if needs_sptr? do
+          [
+            "                            var _cg_sptr = UInt64(0)",
+            "                            if scratch_addr != 0:",
+            "                                var _cg_rs = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(scratch_addr))",
+            "                                _cg_sptr = UInt64(Int(_cg_rs[].unsafe_ptr()))"
+          ]
+          |> Enum.join("\n")
+        else
+          "                            var _cg_sptr = UInt64(0)"
+        end
 
-    @export("dfm_gpu_exec")
-    def dfm_gpu_exec(
-        ctx_addr: UInt64,
-        state_addr: UInt64,
-        scratch_addr: UInt64,
-        dev_ins: Pointer[UInt64, MutAnyOrigin],
-        dev_outs: Pointer[UInt64, MutAnyOrigin],
-        scalars_ptr: Pointer[UInt64, MutAnyOrigin],
-        dims_ptr: Pointer[Int64, MutAnyOrigin],
-        num_dims: Int64,
-        do_sync: c_int,
-    ) abi("C") -> c_int:
-        try:
-            var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
-            var st = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
-    #{exec_body}
-            return 0
-        except:
-            return -1
+      """
+      @export("dfm_gpu_init")
+      def dfm_gpu_init(ctx_addr: UInt64) abi("C") -> UInt64:
+          try:
+              var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+              var state = _DfmGpuState(ctx[])
+              var p = alloc(Layout[_DfmGpuState](length=1)).unsafe_leak()
+              p.unsafe_write(state^)
+              return UInt64(Int(p))
+          except:
+              return UInt64(0)
 
-    @export("dfm_gpu_destroy")
-    def dfm_gpu_destroy(state_addr: UInt64) abi("C") -> c_int:
-        if state_addr == 0:
-            return 0
-        var p = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
-        p.unsafe_deinit_pointee()
-        p.unsafe_free()
-        return 0
-    """
+      @export("dfm_gpu_exec")
+      def dfm_gpu_exec(
+          ctx_addr: UInt64,
+          state_addr: UInt64,
+          scratch_addr: UInt64,
+          dev_ins: Pointer[UInt64, MutAnyOrigin],
+          dev_outs: Pointer[UInt64, MutAnyOrigin],
+          scalars_ptr: Pointer[UInt64, MutAnyOrigin],
+          dims_ptr: Pointer[Int64, MutAnyOrigin],
+          num_dims: Int64,
+          do_sync: c_int,
+      ) abi("C") -> c_int:
+          try:
+              var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+              var st = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
+              comptime if #{arch_is_nvidia_expr()}:
+                  var _cg_handled = False
+                  if st[]._cg_addr != 0:
+                      var _cg = Pointer[_DfmCgCache, MutAnyOrigin](unsafe_from_address=Int(st[]._cg_addr))
+                      if _cg[].enabled:
+                          var _lk_exp = Int32(0)
+                          if _cg[].lock.compare_exchange(_lk_exp, Int32(1)):
+                              try:
+      #{sptr_expr_lines}
+                                  if not _cg[].is_warmed(ctx_addr):
+                                      _dfm_gpu_exec_body(ctx, st, scratch_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr, num_dims)
+                                      _cg[].mark_warmed(ctx_addr)
+                                      _ = _cg[].admit_key(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                                      _cg_handled = True
+                                  else:
+                                      if _cg[].try_replay(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
+                                          _cg_handled = True
+                                      elif _cg[].admit_key(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
+                                          var _dev_ins_addr = UInt64(Int(dev_ins))
+                                          var _dev_outs_addr = UInt64(Int(dev_outs))
+                                          var _scalars_addr = UInt64(Int(scalars_ptr))
+                                          var _dims_addr = UInt64(Int(dims_ptr))
+                                          def _dfm_cg_build(mut builder: DeviceGraphBuilder) raises {imm}:
+                                              var rctx = builder.recording_context()
+                                              var _st_cap = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
+                                              _dfm_gpu_exec_body(
+                                                  Pointer(to=rctx),
+                                                  _st_cap,
+                                                  scratch_addr,
+                                                  Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_dev_ins_addr)),
+                                                  Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_dev_outs_addr)),
+                                                  Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_scalars_addr)),
+                                                  Pointer[Int64, MutAnyOrigin](unsafe_from_address=Int(_dims_addr)),
+                                                  num_dims,
+                                              )
+                                              _ = rctx
+                                          var _cap_ok = False
+                                          try:
+                                              var _vic = _cg[].pick_victim()
+                                              ctx[].synchronize()
+                                              var _g = DeviceGraph.create(ctx[], _dfm_cg_build)
+                                              _cg[].store_and_replay(_vic, _g^, ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                                              _cap_ok = True
+                                          except:
+                                              _cg[].fail_count += Int32(1)
+                                              if _cg[].fail_count >= Int32(4):
+                                                  _cg[].enabled = False
+                                          if _cap_ok:
+                                              _cg_handled = True
+                              finally:
+                                  _cg[].lock.store(Int32(0))
+                  if not _cg_handled:
+                      _dfm_gpu_exec_body(ctx, st, scratch_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr, num_dims)
+              else:
+                  _dfm_gpu_exec_body(ctx, st, scratch_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr, num_dims)
+              if do_sync != 0:
+                  ctx[].synchronize()
+              return 0
+          except:
+              return -1
+
+      @export("dfm_gpu_destroy")
+      def dfm_gpu_destroy(state_addr: UInt64) abi("C") -> c_int:
+          if state_addr == 0:
+              return 0
+          var p = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
+          p.unsafe_deinit_pointee()
+          p.unsafe_free()
+          return 0
+
+      def _dfm_gpu_exec_body(
+          ctx: Pointer[DeviceContext[], MutAnyOrigin],
+          st: Pointer[_DfmGpuState, MutAnyOrigin],
+          scratch_addr: UInt64,
+          dev_ins: Pointer[UInt64, MutAnyOrigin],
+          dev_outs: Pointer[UInt64, MutAnyOrigin],
+          scalars_ptr: Pointer[UInt64, MutAnyOrigin],
+          dims_ptr: Pointer[Int64, MutAnyOrigin],
+          num_dims: Int64,
+      ) raises:
+      #{exec_body_no_sync}
+      """
+    else
+      exec_body =
+        (["        _ = st", "        _ = scalars_ptr"] ++ dim_header ++ body_sections)
+        |> Enum.join("\n")
+
+      """
+      @export("dfm_gpu_init")
+      def dfm_gpu_init(ctx_addr: UInt64) abi("C") -> UInt64:
+          try:
+              var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+              var state = _DfmGpuState(ctx[])
+              var p = alloc(Layout[_DfmGpuState](length=1)).unsafe_leak()
+              p.unsafe_write(state^)
+              return UInt64(Int(p))
+          except:
+              return UInt64(0)
+
+      @export("dfm_gpu_exec")
+      def dfm_gpu_exec(
+          ctx_addr: UInt64,
+          state_addr: UInt64,
+          scratch_addr: UInt64,
+          dev_ins: Pointer[UInt64, MutAnyOrigin],
+          dev_outs: Pointer[UInt64, MutAnyOrigin],
+          scalars_ptr: Pointer[UInt64, MutAnyOrigin],
+          dims_ptr: Pointer[Int64, MutAnyOrigin],
+          num_dims: Int64,
+          do_sync: c_int,
+      ) abi("C") -> c_int:
+          try:
+              var ctx = Pointer[DeviceContext[], MutAnyOrigin](unsafe_from_address=Int(ctx_addr))
+              var st = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
+      #{exec_body}
+              return 0
+          except:
+              return -1
+
+      @export("dfm_gpu_destroy")
+      def dfm_gpu_destroy(state_addr: UInt64) abi("C") -> c_int:
+          if state_addr == 0:
+              return 0
+          var p = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
+          p.unsafe_deinit_pointee()
+          p.unsafe_free()
+          return 0
+      """
+    end
   end
 
   defp launch_chunks(""), do: []
