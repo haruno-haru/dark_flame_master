@@ -1289,6 +1289,15 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
     end
   end
 
+  defp encode_atom_tag!({:__dfm_uninterned_atom__, s} = wrapped, field) when is_binary(s) do
+    if valid_tag_string?(s) do
+      s
+    else
+      raise ArgumentError,
+            "invalid #{field} in golden snapshot (expected non-empty UTF-8 <= 255 codepoints, not nil/true/false): #{inspect(wrapped)}"
+    end
+  end
+
   defp encode_atom_tag!(v, field) do
     raise ArgumentError,
           "invalid #{field} in golden snapshot (expected non-nil, non-boolean atom): #{inspect(v)}"
@@ -1344,6 +1353,16 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   defp encode_opt_value!(true), do: {"bool", 1}
   defp encode_opt_value!(false), do: {"bool", 0}
   defp encode_opt_value!(v) when is_atom(v), do: {"atom", Atom.to_string(v)}
+
+  defp encode_opt_value!({:__dfm_uninterned_atom__, s} = wrapped) do
+    if is_binary(s) and valid_atom_name?(s) do
+      {"atom", s}
+    else
+      raise ArgumentError,
+            "invalid uninterned atom wrapper in golden snapshot: #{inspect(wrapped)}"
+    end
+  end
+
   defp encode_opt_value!(v) when is_integer(v), do: {"int", v}
   defp encode_opt_value!(v) when is_float(v), do: {"float", <<v::float-64>>}
   defp encode_opt_value!(v) when is_binary(v), do: {"bin", v}
@@ -1353,7 +1372,16 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   defp encode_opt_value!(v) when is_tuple(v) do
-    {"tuple", v |> Tuple.to_list() |> Enum.map(&encode_opt_value!/1)}
+    encoded_elems = v |> Tuple.to_list() |> Enum.map(&encode_opt_value!/1)
+
+    case encoded_elems do
+      [{"atom", "__dfm_uninterned_atom__"}, _] ->
+        raise ArgumentError,
+              "unsupported reserved uninterned atom tuple in golden snapshot: #{inspect(v)}"
+
+      _ ->
+        {"tuple", encoded_elems}
+    end
   end
 
   defp encode_opt_value!(%{__struct__: _} = v) do
@@ -1361,13 +1389,27 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   defp encode_opt_value!(v) when is_map(v) do
-    pairs =
+    {pairs_rev, _seen_keys} =
       v
       |> Map.to_list()
-      |> Enum.map(fn {k, val} -> {encode_opt_value!(k), encode_opt_value!(val)} end)
-      |> Enum.sort()
+      |> Enum.reduce({[], MapSet.new()}, fn {k, val}, {acc, seen_keys} ->
+        ek = encode_opt_value!(k)
 
-    {"map", pairs}
+        if ek === {"atom", "__struct__"} do
+          raise ArgumentError,
+                "unsupported :__struct__ key in option map in golden snapshot: #{inspect(k)}"
+        end
+
+        if MapSet.member?(seen_keys, ek) do
+          raise ArgumentError,
+                "colliding encoded option map key in golden snapshot: #{inspect(k)}"
+        end
+
+        ev = encode_opt_value!(val)
+        {[{ek, ev} | acc], MapSet.put(seen_keys, ek)}
+      end)
+
+    {"map", Enum.sort(pairs_rev)}
   end
 
   defp encode_opt_value!(v) do
@@ -1422,7 +1464,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
       encode_proper_list!(raw_opts, "opts", fn
         {k, v} ->
           key_str = decode_tag_string!(k, "option key")
-          {decode_existing_atom_or_binary(key_str), decode_opt_value!(v)}
+          {decode_existing_atom_or_uninterned(key_str), decode_opt_value!(v)}
 
         other ->
           raise ArgumentError,
@@ -1437,7 +1479,11 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
     stage_tags =
       encode_proper_list!(fetch_wire_field!(entry, "stage_tags"), "stage_tags", fn tag ->
         tag_str = decode_tag_string!(tag, "stage_tag")
-        Map.get(known_tags, tag_str, tag_str)
+
+        case Map.fetch(known_tags, tag_str) do
+          {:ok, known_tag} -> known_tag
+          :error -> decode_existing_atom_or_uninterned(tag_str)
+        end
       end)
 
     mojo = encode_binary!(fetch_wire_field!(entry, "mojo"), "mojo")
@@ -1456,8 +1502,8 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
     decoded = %{
       id: Map.get(known_ids, raw_id, raw_id),
-      kind: decode_existing_atom_or_binary(raw_kind),
-      target: decode_existing_atom_or_binary(raw_target),
+      kind: decode_existing_atom_or_uninterned(raw_kind),
+      target: decode_existing_atom_or_uninterned(raw_target),
       opts: opts,
       l1_sha256: l1_sha,
       l2_sha256: l2_sha,
@@ -1496,10 +1542,10 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
     end
   end
 
-  defp decode_existing_atom_or_binary(val) when is_binary(val) do
+  defp decode_existing_atom_or_uninterned(val) when is_binary(val) do
     String.to_existing_atom(val)
   rescue
-    ArgumentError -> val
+    ArgumentError -> {:__dfm_uninterned_atom__, val}
   end
 
   defp decode_opt_value!({"nil", 0}), do: nil
@@ -1508,7 +1554,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
   defp decode_opt_value!({"atom", s}) when is_binary(s) do
     if valid_atom_name?(s) do
-      decode_existing_atom_or_binary(s)
+      decode_existing_atom_or_uninterned(s)
     else
       raise ArgumentError,
             "invalid encoded atom option value in decoded golden snapshot: #{inspect(s)}"
@@ -1524,9 +1570,19 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   defp decode_opt_value!({"tuple", items}) when is_list(items) do
-    items
-    |> encode_proper_list!("option tuple", &decode_opt_value!/1)
-    |> List.to_tuple()
+    tuple =
+      items
+      |> encode_proper_list!("option tuple", &decode_opt_value!/1)
+      |> List.to_tuple()
+
+    case tuple do
+      {:__dfm_uninterned_atom__, _} ->
+        raise ArgumentError,
+              "unsupported reserved uninterned atom tuple in decoded golden snapshot: #{inspect(tuple)}"
+
+      _ ->
+        tuple
+    end
   end
 
   defp decode_opt_value!({"map", pairs}) when is_list(pairs) do
@@ -1535,7 +1591,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
         k = decode_opt_value!(ek)
         v = decode_opt_value!(ev)
 
-        if k === :__struct__ do
+        if k === :__struct__ or k === {:__dfm_uninterned_atom__, "__struct__"} do
           raise ArgumentError,
                 "unsupported :__struct__ key in decoded option map in golden snapshot"
         end

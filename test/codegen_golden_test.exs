@@ -263,6 +263,8 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       snap_path = Path.join(tmp_dir, "golden.etf")
       legacy_path = Path.join(tmp_dir, "legacy.etf")
       nested_path = Path.join(tmp_dir, "nested.etf")
+      collision_path = Path.join(tmp_dir, "atom_bin_collision.etf")
+      custom_tags_path = Path.join(tmp_dir, "custom_tags.etf")
 
       try do
         snap = CodegenGolden.write_snapshot!(snap_path)
@@ -293,13 +295,79 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
         CodegenGolden.write_snapshot_entries!(nested_path, nested_entries)
         assert CodegenGolden.read_snapshot!(nested_path) === nested_entries
 
+        # Option maps containing both an uninterned atom key and its matching binary key
+        # (both direct and tuple-nested) must round-trip losslessly in a fresh VM without
+        # key collision and re-serialize to byte-identical ETF.
+        uninterned_key_str = "dfm_uninterned_map_key_" <> rand_hex
+        uninterned_key_atom = String.to_atom(uninterned_key_str)
+
+        collision_opts = [
+          device: :cpu,
+          direct_map: %{uninterned_key_atom => 1, uninterned_key_str => 2},
+          tuple_map: %{{uninterned_key_atom} => 1, {uninterned_key_str} => 2}
+        ]
+
+        collision_entries = [%{hd(snap) | opts: collision_opts}]
+        CodegenGolden.write_snapshot_entries!(collision_path, collision_entries)
+        assert CodegenGolden.read_snapshot!(collision_path) === collision_entries
+
+        # Custom stage_tag outside @all_stage_tags plus uninterned kind/target/option key/value
+        # must round-trip as atoms in the originating VM and rewrite byte-identically in a fresh VM.
+        custom_kind_str = "dfm_uninterned_kind_" <> rand_hex
+        custom_target_str = "dfm_uninterned_target_" <> rand_hex
+        custom_opt_key_str = "dfm_uninterned_opt_key_" <> rand_hex
+        custom_opt_val_str = "dfm_uninterned_opt_val_" <> rand_hex
+        custom_stage_tag_str = "dfm_uninterned_stage_tag_" <> rand_hex
+
+        custom_kind_atom = String.to_atom(custom_kind_str)
+        custom_target_atom = String.to_atom(custom_target_str)
+        custom_opt_key_atom = String.to_atom(custom_opt_key_str)
+        custom_opt_val_atom = String.to_atom(custom_opt_val_str)
+        custom_stage_tag_atom = String.to_atom(custom_stage_tag_str)
+
+        custom_tag_entries = [
+          %{
+            hd(snap)
+            | kind: custom_kind_atom,
+              target: custom_target_atom,
+              stage_tags: [:fused_elem, custom_stage_tag_atom],
+              opts: [
+                {:device, :cpu},
+                {custom_opt_key_atom, custom_opt_val_atom}
+              ]
+          }
+        ]
+
+        CodegenGolden.write_snapshot_entries!(custom_tags_path, custom_tag_entries)
+        same_vm_custom = CodegenGolden.read_snapshot!(custom_tags_path)
+        assert same_vm_custom === custom_tag_entries
+
+        custom_same_rewrite_path = Path.join(tmp_dir, "custom_tags_same_rewrite.etf")
+        CodegenGolden.write_snapshot_entries!(custom_same_rewrite_path, same_vm_custom)
+        assert File.read!(custom_same_rewrite_path) === File.read!(custom_tags_path)
+
         elixir_bin = System.find_executable("elixir")
         assert elixir_bin != nil
 
         # 1. Truly bare `elixir -e` subprocess with ZERO project -pa paths (CodegenGolden.beam is
         #    NOT loaded, so even literal option/stage atoms like :apple_metal4_mma are uninterned).
         bare_vm_script = """
-        [snap_path, legacy_path, nested_path, removed_id, nested_hook, nested_tuple] = System.argv()
+        [
+          snap_path,
+          legacy_path,
+          nested_path,
+          collision_path,
+          custom_tags_path,
+          removed_id,
+          nested_hook,
+          nested_tuple,
+          uninterned_key,
+          custom_kind,
+          custom_target,
+          custom_opt_key,
+          custom_opt_val,
+          custom_stage_tag
+        ] = System.argv()
 
         for name <- [
               "eager_fill_1d_cpu",
@@ -308,9 +376,16 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
               "fuse_matmul_epilogue",
               "qkv_post",
               "weighted_combine",
+              "__dfm_uninterned_atom__",
               removed_id,
               nested_hook,
-              nested_tuple
+              nested_tuple,
+              uninterned_key,
+              custom_kind,
+              custom_target,
+              custom_opt_key,
+              custom_opt_val,
+              custom_stage_tag
             ] do
           try do
             String.to_existing_atom(name)
@@ -339,13 +414,16 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
                     rec.(rec, improper, path)
                 end
               end
+
               walk_list.(walk_list, term)
 
             is_tuple(term) ->
               term |> Tuple.to_list() |> Enum.each(&rec.(rec, &1, path))
 
             is_map(term) ->
-              Enum.each(term, fn {k, v} ->
+              term
+              |> Map.to_list()
+              |> Enum.each(fn {k, v} ->
                 rec.(rec, k, path)
                 rec.(rec, v, path)
               end)
@@ -355,7 +433,27 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
           end
         end
 
-        for {path, expected_count} <- [{snap_path, 131}, {legacy_path, 1}, {nested_path, 1}] do
+        # Self-check: Map.to_list/1 inspects raw map entries so empty enumerable structs
+        # like MapSet.new() cannot bypass the zero-atom check.
+        caught_mapset =
+          try do
+            check_no_atoms.(check_no_atoms, MapSet.new(), "self_check")
+            false
+          rescue
+            e in RuntimeError -> String.contains?(Exception.message(e), "unexpected atom")
+          end
+
+        if not caught_mapset do
+          raise "expected check_no_atoms to reject MapSet.new()"
+        end
+
+        for {path, expected_count} <- [
+              {snap_path, 131},
+              {legacy_path, 1},
+              {nested_path, 1},
+              {collision_path, 1},
+              {custom_tags_path, 1}
+            ] do
           bin = File.read!(path)
           {raw_decoded, used} = :erlang.binary_to_term(bin, [:safe, :used])
           if used != byte_size(bin), do: raise("unexpected trailing bytes in " <> path)
@@ -377,9 +475,17 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
               snap_path,
               legacy_path,
               nested_path,
+              collision_path,
+              custom_tags_path,
               removed_id,
               nested_hook_str,
-              nested_tuple_str
+              nested_tuple_str,
+              uninterned_key_str,
+              custom_kind_str,
+              custom_target_str,
+              custom_opt_key_str,
+              custom_opt_val_str,
+              custom_stage_tag_str
             ],
             stderr_to_stdout: true
           )
@@ -394,10 +500,38 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
           |> Enum.flat_map(&["-pa", &1])
 
         fresh_vm_script = """
-        [snap_path, legacy_path, nested_path, removed_id, nested_hook, nested_tuple] = System.argv()
+        [
+          tmp_dir,
+          snap_path,
+          legacy_path,
+          nested_path,
+          collision_path,
+          custom_tags_path,
+          removed_id,
+          nested_hook,
+          nested_tuple,
+          uninterned_key,
+          custom_kind,
+          custom_target,
+          custom_opt_key,
+          custom_opt_val,
+          custom_stage_tag
+        ] = System.argv()
 
-        # Verify dynamic case IDs and nested option atoms are NOT yet interned in this fresh BEAM VM.
-        for dynamic_id <- ["eager_fill_1d_cpu", "qwen3_prefill_gpu_m0", removed_id, nested_hook, nested_tuple] do
+        uninterned_names = [
+          removed_id,
+          nested_hook,
+          nested_tuple,
+          uninterned_key,
+          custom_kind,
+          custom_target,
+          custom_opt_key,
+          custom_opt_val,
+          custom_stage_tag
+        ]
+
+        # Verify dynamic case IDs and custom/option atoms are NOT yet interned in this fresh BEAM VM.
+        for dynamic_id <- ["eager_fill_1d_cpu", "qwen3_prefill_gpu_m0" | uninterned_names] do
           try do
             String.to_existing_atom(dynamic_id)
             raise "expected dynamic atom " <> dynamic_id <> " to be uninterned in fresh VM"
@@ -420,23 +554,91 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
           if not found, do: raise("missing restored atom id: " <> expected_id)
         end
 
-        # Unknown cross-revision case ID decodes with [:safe, :used] without interning a new atom.
+        # Unknown cross-revision case ID decodes with [:safe, :used] without interning a new atom
+        # and rewrites to byte-identical ETF.
         legacy = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(legacy_path)
         [legacy_entry] = legacy
         if legacy_entry.id != removed_id, do: raise("unexpected legacy id: " <> inspect(legacy_entry.id))
+        legacy_rewrite = Path.join(tmp_dir, "fresh_legacy_rewrite.etf")
+        DarkFlameMaster.TestSupport.CodegenGolden.write_snapshot_entries!(legacy_rewrite, legacy)
+        if File.read!(legacy_rewrite) !== File.read!(legacy_path) do
+          raise "legacy snapshot rewrite was not byte-identical"
+        end
 
-        # Nested option containers decode cleanly while keeping unknown nested atoms uninterned.
-        [nested_entry] = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(nested_path)
+        # Nested option containers preserve uninterned atoms in a lossless wrapper and rewrite identically.
+        nested_decoded = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(nested_path)
+        [nested_entry] = nested_decoded
         hooks_map = Keyword.fetch!(nested_entry.opts, :hooks)
-        if Map.fetch!(hooks_map, nested_hook) != nil, do: raise("unexpected decoded hooks map")
+        expected_hooks = %{{:__dfm_uninterned_atom__, nested_hook} => nil}
+        if hooks_map !== expected_hooks, do: raise("unexpected decoded hooks map: " <> inspect(hooks_map))
         nested_seq = Keyword.fetch!(nested_entry.opts, :nested_seq)
-        expected_seq = [nested_tuple, {nested_tuple, 42, -0.0, "bin_val", true, false, nil}]
-        if nested_seq !== expected_seq, do: raise("unexpected decoded nested_seq: " <> inspect(nested_seq))
 
-        for uninterned <- [removed_id, nested_hook, nested_tuple] do
+        expected_seq = [
+          {:__dfm_uninterned_atom__, nested_tuple},
+          {{:__dfm_uninterned_atom__, nested_tuple}, 42, -0.0, "bin_val", true, false, nil}
+        ]
+
+        if nested_seq !== expected_seq, do: raise("unexpected decoded nested_seq: " <> inspect(nested_seq))
+        nested_rewrite = Path.join(tmp_dir, "fresh_nested_rewrite.etf")
+        DarkFlameMaster.TestSupport.CodegenGolden.write_snapshot_entries!(nested_rewrite, nested_decoded)
+        if File.read!(nested_rewrite) !== File.read!(nested_path) do
+          raise "nested snapshot rewrite was not byte-identical"
+        end
+
+        # Direct and tuple-nested atom+binary map keys decode without collision and rewrite identically.
+        collision_decoded = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(collision_path)
+        [collision_entry] = collision_decoded
+        direct_map = Keyword.fetch!(collision_entry.opts, :direct_map)
+        tuple_map = Keyword.fetch!(collision_entry.opts, :tuple_map)
+
+        expected_direct = %{{:__dfm_uninterned_atom__, uninterned_key} => 1, uninterned_key => 2}
+        expected_tuple = %{{{:__dfm_uninterned_atom__, uninterned_key}} => 1, {uninterned_key} => 2}
+
+        if direct_map !== expected_direct, do: raise("unexpected decoded direct_map: " <> inspect(direct_map))
+        if tuple_map !== expected_tuple, do: raise("unexpected decoded tuple_map: " <> inspect(tuple_map))
+
+        collision_rewrite = Path.join(tmp_dir, "fresh_collision_rewrite.etf")
+        DarkFlameMaster.TestSupport.CodegenGolden.write_snapshot_entries!(collision_rewrite, collision_decoded)
+        if File.read!(collision_rewrite) !== File.read!(collision_path) do
+          raise "atom/binary collision snapshot rewrite was not byte-identical"
+        end
+
+        # Uninterned kind, target, stage_tags, option key, and option value rewrite byte-identically.
+        custom_decoded = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(custom_tags_path)
+        [custom_entry] = custom_decoded
+
+        if custom_entry.kind !== {:__dfm_uninterned_atom__, custom_kind} do
+          raise "unexpected decoded custom kind: " <> inspect(custom_entry.kind)
+        end
+
+        if custom_entry.target !== {:__dfm_uninterned_atom__, custom_target} do
+          raise "unexpected decoded custom target: " <> inspect(custom_entry.target)
+        end
+
+        expected_stage_tags = [:fused_elem, {:__dfm_uninterned_atom__, custom_stage_tag}]
+        if custom_entry.stage_tags !== expected_stage_tags do
+          raise "unexpected decoded custom stage_tags: " <> inspect(custom_entry.stage_tags)
+        end
+
+        expected_custom_opts = [
+          {:device, :cpu},
+          {{:__dfm_uninterned_atom__, custom_opt_key}, {:__dfm_uninterned_atom__, custom_opt_val}}
+        ]
+
+        if custom_entry.opts !== expected_custom_opts do
+          raise "unexpected decoded custom opts: " <> inspect(custom_entry.opts)
+        end
+
+        custom_rewrite = Path.join(tmp_dir, "fresh_custom_tags_rewrite.etf")
+        DarkFlameMaster.TestSupport.CodegenGolden.write_snapshot_entries!(custom_rewrite, custom_decoded)
+        if File.read!(custom_rewrite) !== File.read!(custom_tags_path) do
+          raise "custom tags snapshot rewrite was not byte-identical"
+        end
+
+        for uninterned <- uninterned_names do
           try do
             String.to_existing_atom(uninterned)
-            raise "read_snapshot!/1 must not intern unknown atom: " <> uninterned
+            raise "read_snapshot!/1 or rewrite must not intern unknown atom: " <> uninterned
           rescue
             ArgumentError -> :ok
           end
@@ -453,12 +655,21 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
                 "-e",
                 fresh_vm_script,
                 "--",
+                tmp_dir,
                 snap_path,
                 legacy_path,
                 nested_path,
+                collision_path,
+                custom_tags_path,
                 removed_id,
                 nested_hook_str,
-                nested_tuple_str
+                nested_tuple_str,
+                uninterned_key_str,
+                custom_kind_str,
+                custom_target_str,
+                custom_opt_key_str,
+                custom_opt_val_str,
+                custom_stage_tag_str
               ],
             stderr_to_stdout: true
           )
@@ -539,7 +750,25 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
         end
 
         # Non-atom or reserved option keys, kind/target/stage tags, invalid IDs, and mismatched L3 fail on write.
-        for bad_key <- ["device", "nil", "true", "false", nil, true, false, :"", <<255>>] do
+        for bad_key <- [
+              "device",
+              "nil",
+              "true",
+              "false",
+              nil,
+              true,
+              false,
+              :"",
+              <<255>>,
+              {:__dfm_uninterned_atom__, ""},
+              {:__dfm_uninterned_atom__, "nil"},
+              {:__dfm_uninterned_atom__, "true"},
+              {:__dfm_uninterned_atom__, "false"},
+              {:__dfm_uninterned_atom__, <<255>>},
+              {:__dfm_uninterned_atom__, String.duplicate("a", 256)},
+              {:__dfm_uninterned_atom__, String.duplicate("a\u0301", 128)},
+              {:__dfm_uninterned_atom__, 123}
+            ] do
           assert_raise ArgumentError, ~r/invalid option key|invalid empty atom tag/, fn ->
             CodegenGolden.write_snapshot_entries!(
               Path.join(tmp_dir, "bad_opt_key.etf"),
@@ -567,26 +796,48 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
           end
         end
 
-        assert_raise ArgumentError, ~r/invalid kind/, fn ->
-          CodegenGolden.write_snapshot_entries!(
-            Path.join(tmp_dir, "bad_kind.etf"),
-            [%{e1 | kind: "eager"}]
-          )
+        for bad_tag <- [
+              "eager",
+              {:__dfm_uninterned_atom__, ""},
+              {:__dfm_uninterned_atom__, "nil"}
+            ] do
+          assert_raise ArgumentError, ~r/invalid kind/, fn ->
+            CodegenGolden.write_snapshot_entries!(
+              Path.join(tmp_dir, "bad_kind.etf"),
+              [%{e1 | kind: bad_tag}]
+            )
+          end
+
+          assert_raise ArgumentError, ~r/invalid target/, fn ->
+            CodegenGolden.write_snapshot_entries!(
+              Path.join(tmp_dir, "bad_target.etf"),
+              [%{e1 | target: bad_tag}]
+            )
+          end
+
+          assert_raise ArgumentError, ~r/invalid stage_tag/, fn ->
+            CodegenGolden.write_snapshot_entries!(
+              Path.join(tmp_dir, "bad_stage_tag.etf"),
+              [%{e1 | stage_tags: [bad_tag]}]
+            )
+          end
         end
 
-        assert_raise ArgumentError, ~r/invalid target/, fn ->
-          CodegenGolden.write_snapshot_entries!(
-            Path.join(tmp_dir, "bad_target.etf"),
-            [%{e1 | target: "cpu"}]
-          )
-        end
+        # Valid edge-case option values (empty atom, non-sentinel tuples, string "__struct__" map) round-trip.
+        edge_opts_path = Path.join(tmp_dir, "edge_opts.etf")
 
-        assert_raise ArgumentError, ~r/invalid stage_tag/, fn ->
-          CodegenGolden.write_snapshot_entries!(
-            Path.join(tmp_dir, "bad_stage_tag.etf"),
-            [%{e1 | stage_tags: ["fused_elem"]}]
-          )
-        end
+        edge_entry = %{
+          e1
+          | opts: [
+              empty_atom: :"",
+              str_tuple: {"__dfm_uninterned_atom__", "foo"},
+              three_tuple: {:__dfm_uninterned_atom__, "a", "b"},
+              plain_map: %{"__struct__" => "plain", 0.0 => :pos_zero, -0.0 => :neg_zero}
+            ]
+        }
+
+        CodegenGolden.write_snapshot_entries!(edge_opts_path, [edge_entry])
+        assert CodegenGolden.read_snapshot!(edge_opts_path) === [edge_entry]
 
         assert_raise ArgumentError, ~r/mismatched byte_size/, fn ->
           CodegenGolden.write_snapshot_entries!(
@@ -602,19 +853,36 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
           )
         end
 
-        # Unsupported option values fail fast before writing.
+        # Unsupported option values, invalid uninterned-atom wrappers, and colliding option maps fail on write.
         for bad_opt_val <- [
               fn x -> x end,
               make_ref(),
               %DarkFlameMaster.Mojo{code: "x"},
               [1 | 2],
-              <<1::3>>
+              <<1::3>>,
+              {:__dfm_uninterned_atom__, "nil"},
+              {:__dfm_uninterned_atom__, "true"},
+              {:__dfm_uninterned_atom__, "false"},
+              {:__dfm_uninterned_atom__, <<255>>},
+              {:__dfm_uninterned_atom__, String.duplicate("a", 256)},
+              {:__dfm_uninterned_atom__, String.duplicate("a\u0301", 128)},
+              {:__dfm_uninterned_atom__, 123},
+              {{:__dfm_uninterned_atom__, "__dfm_uninterned_atom__"}, "foo"},
+              %{{:__dfm_uninterned_atom__, "__struct__"} => :foo},
+              %{:cpu => 1, {:__dfm_uninterned_atom__, "cpu"} => 2},
+              %{{:cpu} => 1, {{:__dfm_uninterned_atom__, "cpu"}} => 2},
+              %{%{:cpu => 1} => :a, %{{:__dfm_uninterned_atom__, "cpu"} => 1} => :b}
             ] do
           bad_entry = %{e1 | opts: [bad: bad_opt_val]}
 
-          assert_raise ArgumentError, ~r/unsupported|improper/, fn ->
-            CodegenGolden.write_snapshot_entries!(Path.join(tmp_dir, "bad_opt.etf"), [bad_entry])
-          end
+          assert_raise ArgumentError,
+                       ~r/unsupported|improper|invalid uninterned atom wrapper|colliding encoded option map key/,
+                       fn ->
+                         CodegenGolden.write_snapshot_entries!(
+                           Path.join(tmp_dir, "bad_opt.etf"),
+                           [bad_entry]
+                         )
+                       end
         end
 
         # Valid baseline wire payload to mutate for strict decode validation checks.
@@ -727,7 +995,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
                   ]
               }
             ]}, ~r/duplicate decoded option map key/},
-          {"dup_opt_map_atom_bin_collision",
+          {"dup_opt_map_uninterned_atom_keys",
            {"dfm_golden_snapshot_v2",
             [
               %{
@@ -736,12 +1004,32 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
                     {"device",
                      {"map",
                       [
-                        {{"bin", uninterned_dup_key}, {"int", 1}},
+                        {{"atom", uninterned_dup_key}, {"int", 1}},
                         {{"atom", uninterned_dup_key}, {"int", 2}}
                       ]}}
                   ]
               }
             ]}, ~r/duplicate decoded option map key/},
+          {"reserved_uninterned_atom_tuple",
+           {"dfm_golden_snapshot_v2",
+            [
+              %{
+                wire_e1
+                | "opts" => [
+                    {"device", {"tuple", [{"atom", "__dfm_uninterned_atom__"}, {"bin", "foo"}]}}
+                  ]
+              }
+            ]}, ~r/unsupported reserved uninterned atom tuple/},
+          {"reserved_uninterned_atom_tuple_non_bin",
+           {"dfm_golden_snapshot_v2",
+            [
+              %{
+                wire_e1
+                | "opts" => [
+                    {"device", {"tuple", [{"atom", "__dfm_uninterned_atom__"}, {"int", 42}]}}
+                  ]
+              }
+            ]}, ~r/unsupported reserved uninterned atom tuple/},
           {"decoded_struct_map",
            {"dfm_golden_snapshot_v2",
             [
