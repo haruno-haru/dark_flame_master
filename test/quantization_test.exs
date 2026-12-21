@@ -269,9 +269,12 @@ defmodule DarkFlameMaster.QuantizationTest do
           device: :gpu
         )
 
-      # Fallback dequant+matmul prefill allocates dequant scratch; Metal 4 MMA is zero-scratch
-      assert Codegen.GPU.scratch_bytes(g_pre, apple_metal4_mma: false) > 0
-      src_pre_fb = Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: false)
+      # Fallback dequant+matmul prefill allocates dequant scratch; Metal 4 and CUDA W4 MMA are zero-scratch
+      assert Codegen.GPU.scratch_bytes(g_pre, apple_metal4_mma: false, cuda_w4_mma: false) > 0
+
+      src_pre_fb =
+        Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: false, cuda_w4_mma: false)
+
       assert src_pre_fb =~ "_dfm_gpu_quant_dequantize["
       refute src_pre_fb =~ "_dfm_gpu_qmm_gemv_w4["
 
@@ -280,9 +283,20 @@ defmodule DarkFlameMaster.QuantizationTest do
       assert src_pre_mma =~ "_dfm_gpu_qmm_gemm_w4_apple_m5["
       refute src_pre_mma =~ "_dfm_gpu_quant_dequantize["
 
+      assert Codegen.GPU.scratch_bytes(g_pre, apple_metal4_mma: false, cuda_w4_mma: true) == 0
+
+      src_pre_cuda_mma =
+        Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: false, cuda_w4_mma: true)
+
+      assert src_pre_cuda_mma =~ "_dfm_gpu_qmm_gemm_w4_cuda_mma["
+      refute src_pre_cuda_mma =~ "_dfm_gpu_quant_dequantize["
+
       x_dyn = DarkFlameMaster.dyn({:seq, 128}, :f16)
       {g_dyn, _} = DarkFlameMaster.Dynamic.build_graph(&QuantOps.qmm/2, [x_dyn, qw], device: :gpu)
-      src_dyn_fb = Codegen.generate(g_dyn, device: :gpu, apple_metal4_mma: false)
+
+      src_dyn_fb =
+        Codegen.generate(g_dyn, device: :gpu, apple_metal4_mma: false, cuda_w4_mma: false)
+
       assert src_dyn_fb =~ "_dfm_gpu_qmm_gemv_w4["
       assert src_dyn_fb =~ "_dfm_gpu_quant_dequantize["
       assert src_dyn_fb =~ "<= 8:"
@@ -291,6 +305,13 @@ defmodule DarkFlameMaster.QuantizationTest do
       assert src_dyn_mma =~ "_dfm_gpu_qmm_gemv_w4["
       assert src_dyn_mma =~ "_dfm_gpu_qmm_gemm_w4_apple_m5["
       assert src_dyn_mma =~ "<= 8:"
+
+      src_dyn_cuda_mma =
+        Codegen.generate(g_dyn, device: :gpu, apple_metal4_mma: false, cuda_w4_mma: true)
+
+      assert src_dyn_cuda_mma =~ "_dfm_gpu_qmm_gemv_w4["
+      assert src_dyn_cuda_mma =~ "_dfm_gpu_qmm_gemm_w4_cuda_mma["
+      assert src_dyn_cuda_mma =~ "<= 8:"
     end
   end
 

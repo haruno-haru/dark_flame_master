@@ -256,9 +256,13 @@ defmodule DarkFlameMaster.GpuArgReduceAndQuantEpilogueTest do
 
       assert [{:quant_matmul, st_pre}] = g_pre.stages
       assert is_integer(st_pre.residual)
-      src_pre_fb = Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: false)
+
+      src_pre_fb =
+        Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: false, cuda_w4_mma: false)
+
       assert src_pre_fb =~ "_dfm_gpu_add_buffers[DType.bfloat16]"
       refute src_pre_fb =~ "_dfm_gpu_qmm_gemm_w4_apple_m5["
+      refute src_pre_fb =~ "_dfm_gpu_qmm_gemm_w4_cuda_mma["
 
       src_pre_mma = Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: true)
 
@@ -266,6 +270,14 @@ defmodule DarkFlameMaster.GpuArgReduceAndQuantEpilogueTest do
                "_dfm_gpu_qmm_gemm_w4_apple_m5[DType.bfloat16, DType.bfloat16, 64, True, True]"
 
       refute src_pre_mma =~ "_dfm_gpu_add_buffers["
+
+      src_pre_cuda_mma =
+        Codegen.generate(g_pre, device: :gpu, apple_metal4_mma: false, cuda_w4_mma: true)
+
+      assert src_pre_cuda_mma =~
+               "_dfm_gpu_qmm_gemm_w4_cuda_mma[DType.bfloat16, DType.bfloat16, 64, True, True,"
+
+      refute src_pre_cuda_mma =~ "_dfm_gpu_add_buffers["
     end
 
     test "refuses unsafe residual fusion and refuses donating aliased x/packed/scales/biases" do
