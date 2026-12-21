@@ -1105,7 +1105,8 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       gpu_w = CodegenGolden.extract_stage_clauses(gpu_path, :stage_writes, 1)
       gpu_r = CodegenGolden.extract_stage_clauses(gpu_path, :stage_reads, 1)
       gpu_emit = CodegenGolden.extract_stage_clauses(gpu_path, :emit_stage_kernel, 4)
-      cpu_tree = CodegenGolden.extract_stage_clauses(cpu_path, :emit_stage_tree, 3)
+      cpu_tree = CodegenGolden.extract_stage_clauses(cpu_path, :emit_stage_tree, 4)
+      cpu_emit_opts = CodegenGolden.extract_stage_clauses(cpu_path, :emit_stage_with_opts, 4)
       cpu_emit = CodegenGolden.extract_stage_clauses(cpu_path, :emit_stage, 3)
 
       assert_no_duplicate_tags!(graph_in, "graph.ex stage_input_ids/1")
@@ -1115,7 +1116,8 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       assert_no_duplicate_tags!(gpu_w, "gpu.ex stage_writes/1")
       assert_no_duplicate_tags!(gpu_r, "gpu.ex stage_reads/1")
       assert_no_duplicate_tags!(gpu_emit, "gpu.ex emit_stage_kernel/4")
-      assert_no_duplicate_tags!(cpu_tree, "cpu.ex emit_stage_tree/3")
+      assert_no_duplicate_tags!(cpu_tree, "cpu.ex emit_stage_tree/4")
+      assert_no_duplicate_tags!(cpu_emit_opts, "cpu.ex emit_stage_with_opts/4")
       assert_no_duplicate_tags!(cpu_emit, "cpu.ex emit_stage/3")
 
       host_only = MapSet.new([:io_call, :runtime_call])
@@ -1134,8 +1136,14 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
 
       expected_cpu = MapSet.difference(universe, MapSet.union(host_only, gpu_only))
       assert tag_set(cpu_tree) == control_flow
+      assert tag_set(cpu_emit_opts) == MapSet.new([:conv, :dot, :dot_fused])
+      assert MapSet.disjoint?(tag_set(cpu_tree), tag_set(cpu_emit_opts))
       assert MapSet.disjoint?(tag_set(cpu_tree), tag_set(cpu_emit))
-      assert MapSet.union(tag_set(cpu_tree), tag_set(cpu_emit)) == expected_cpu
+      assert MapSet.disjoint?(tag_set(cpu_emit_opts), tag_set(cpu_emit))
+
+      assert tag_set(cpu_tree)
+             |> MapSet.union(tag_set(cpu_emit_opts))
+             |> MapSet.union(tag_set(cpu_emit)) == expected_cpu
     end
 
     test "gpu.ex and donation.ex shared stage_writes/1 and stage_reads/1 clauses (heads, guards, bodies) are AST-equal" do

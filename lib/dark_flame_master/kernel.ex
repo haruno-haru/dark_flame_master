@@ -59,41 +59,49 @@ defmodule DarkFlameMaster.Kernel do
     force? = Keyword.get(opts, :force, false)
     aot_ctx = Keyword.get(opts, :aot_build)
 
-    src_hash = :crypto.hash(:sha256, source)
+    if is_nil(aot_ctx) and Toolchain.cross_target?(opts) do
+      t_triple = Toolchain.target_triple(opts)
 
-    fast_key =
-      {:loaded_kernel_src, src_hash, symbol, abi_kind, parallel_range?, needs_cpu_ctx?,
-       Toolchain.compile_opts_key(opts)}
+      {:error,
+       "cross-compilation target #{t_triple} cannot be loaded on host #{Toolchain.host_os_arch_abi()}; " <>
+         "use DarkFlameMaster.AOT.precompile/2 or `mix dfm.compile --target-triple #{t_triple}`"}
+    else
+      src_hash = :crypto.hash(:sha256, source)
 
-    case {force? or is_map(aot_ctx), Coordinator.cache_get(fast_key)} do
-      {false, {:ok, %__MODULE__{} = kernel}} ->
-        {:ok, %{kernel | cached: true}}
+      fast_key =
+        {:loaded_kernel_src, src_hash, symbol, abi_kind, parallel_range?, needs_cpu_ctx?,
+         Toolchain.compile_opts_key(opts)}
 
-      _ ->
-        with {:ok, build} <-
-               Toolchain.compile_shared_lib(source, Keyword.put(opts, :device, :cpu)),
-             {:ok, _cpu_ctx} <- maybe_cpu_ctx(needs_cpu_ctx?, opts) do
-          path_key =
-            {:loaded_kernel, build.path, symbol, abi_kind, parallel_range?, needs_cpu_ctx?}
+      case {force? or is_map(aot_ctx), Coordinator.cache_get(fast_key)} do
+        {false, {:ok, %__MODULE__{} = kernel}} ->
+          {:ok, %{kernel | cached: true}}
 
-          case {force?, Coordinator.cache_get(path_key)} do
-            {false, {:ok, %__MODULE__{} = kernel}} ->
-              Coordinator.cache_put(fast_key, kernel)
-              {:ok, %{kernel | cached: true}}
+        _ ->
+          with {:ok, build} <-
+                 Toolchain.compile_shared_lib(source, Keyword.put(opts, :device, :cpu)),
+               {:ok, _cpu_ctx} <- maybe_cpu_ctx(needs_cpu_ctx?, opts) do
+            path_key =
+              {:loaded_kernel, build.path, symbol, abi_kind, parallel_range?, needs_cpu_ctx?}
 
-            _ ->
-              load_cpu_kernel(
-                build,
-                source,
-                symbol,
-                abi_kind,
-                parallel_range?,
-                needs_cpu_ctx?,
-                fast_key,
-                opts
-              )
+            case {force?, Coordinator.cache_get(path_key)} do
+              {false, {:ok, %__MODULE__{} = kernel}} ->
+                Coordinator.cache_put(fast_key, kernel)
+                {:ok, %{kernel | cached: true}}
+
+              _ ->
+                load_cpu_kernel(
+                  build,
+                  source,
+                  symbol,
+                  abi_kind,
+                  parallel_range?,
+                  needs_cpu_ctx?,
+                  fast_key,
+                  opts
+                )
+            end
           end
-        end
+      end
     end
   end
 

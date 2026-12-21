@@ -40,9 +40,13 @@ defmodule DarkFlameMaster.Dynamic do
     :mojo_path,
     :cache_dir,
     :precompiled_dir,
+    :target_triple,
     :target_cpu,
     :target_features,
+    :target_abi,
     :target_accelerator,
+    :cross_cc,
+    :standalone_gemm,
     :allow_native_precompiled,
     :gpu_memory_mode,
     :gpu_memory_limit,
@@ -162,6 +166,30 @@ defmodule DarkFlameMaster.Dynamic do
          not is_boolean(Keyword.get(opts, :apple_metal4_mma)) do
       raise ArgumentError,
             "invalid :apple_metal4_mma option #{inspect(Keyword.get(opts, :apple_metal4_mma))}; expected a boolean"
+    end
+
+    if Keyword.has_key?(opts, :standalone_gemm) and
+         not is_boolean(Keyword.get(opts, :standalone_gemm)) do
+      raise ArgumentError,
+            "invalid :standalone_gemm option #{inspect(Keyword.get(opts, :standalone_gemm))}; expected a boolean"
+    end
+
+    norm_triple = Toolchain.validate_target_triple!(Keyword.get(opts, :target_triple))
+    spec_cpu_class = Toolchain.classify_target_cpu_strict!(Keyword.get(opts, :target_cpu))
+    _ = Toolchain.validate_target_features!(Keyword.get(opts, :target_features))
+
+    effective_triple =
+      case Keyword.fetch(cfg, :default_target_triple) do
+        {:ok, fallback_triple} -> norm_triple || fallback_triple
+        :error -> norm_triple || Toolchain.target_triple([])
+      end
+
+    _ = Toolchain.validate_target_abi!(Keyword.get(opts, :target_abi), effective_triple)
+    _ = Toolchain.validate_optional_string!(Keyword.get(opts, :cross_cc), :cross_cc)
+
+    if spec_cpu_class == :native and Toolchain.cross_target?(target_triple: effective_triple) do
+      raise ArgumentError,
+            ":target_cpu \"native\" cannot be used when cross-compiling for #{effective_triple}"
     end
 
     force? = Keyword.get(opts, :force, false)
@@ -419,7 +447,20 @@ defmodule DarkFlameMaster.Dynamic do
   def compile_plan(fun, template_args, opts \\ [])
       when is_function(fun) and is_list(template_args) and is_list(opts) do
     norm_opts = normalize_opts!(opts)
+    reject_cross_target_for_host_exec!(norm_opts)
     compile_plan_normalized(fun, template_args, norm_opts)
+  end
+
+  defp reject_cross_target_for_host_exec!(opts) do
+    if Toolchain.cross_target?(opts) do
+      triple = Toolchain.target_triple(opts)
+
+      raise ArgumentError,
+            "cross-compilation target #{triple} cannot be executed on host #{Toolchain.host_os_arch_abi()}; " <>
+              "use DarkFlameMaster.AOT.precompile/2 or `mix dfm.compile --target-triple #{triple}`"
+    end
+
+    :ok
   end
 
   defp compile_plan_normalized(fun, template_args, norm_opts, allow_straddle_throw? \\ false) do
@@ -453,6 +494,7 @@ defmodule DarkFlameMaster.Dynamic do
   @spec fetch_or_compile_defn_plan(term(), list(), function(), keyword()) :: map()
   def fetch_or_compile_defn_plan(key_fun, vars, runtime_fun, opts) do
     norm_opts = normalize_opts!(opts, allow_nx_opts?: true)
+    reject_cross_target_for_host_exec!(norm_opts)
     reject_vectorized_in_vars!(vars)
     force? = Keyword.fetch!(norm_opts, :force)
     hooks = Keyword.get(norm_opts, :hooks, %{})
@@ -545,6 +587,7 @@ defmodule DarkFlameMaster.Dynamic do
   def compile(fun, template_args, opts \\ [])
       when is_function(fun) and is_list(template_args) and is_list(opts) do
     norm_opts = normalize_opts!(opts)
+    reject_cross_target_for_host_exec!(norm_opts)
     runtime_hooks = Keyword.get(norm_opts, :hooks, %{})
     {:arity, arity} = Function.info(fun, :arity)
     validate_closure_arity!(arity)
@@ -555,6 +598,7 @@ defmodule DarkFlameMaster.Dynamic do
   @spec jit(function(), keyword()) :: function()
   def jit(fun, opts \\ []) when is_function(fun) and is_list(opts) do
     norm_opts = normalize_opts!(opts, allow_dynamic?: true)
+    reject_cross_target_for_host_exec!(norm_opts)
     {:arity, arity} = Function.info(fun, :arity)
     validate_closure_arity!(arity)
     {dyn_specs, compile_opts} = Keyword.pop(norm_opts, :dynamic, [])
@@ -623,6 +667,7 @@ defmodule DarkFlameMaster.Dynamic do
   def jit_apply(fun, args, opts \\ [])
       when is_function(fun) and is_list(args) and is_list(opts) do
     norm_opts = normalize_opts!(opts, allow_dynamic?: true)
+    reject_cross_target_for_host_exec!(norm_opts)
     {:arity, arity} = Function.info(fun, :arity)
 
     if length(args) != arity do
@@ -3134,10 +3179,11 @@ defmodule DarkFlameMaster.Dynamic do
   end
 
   defp build_cpu_plan(graph, schema, source, opts) do
+    {source, opts} = maybe_use_precompiled_standalone_gemm(graph, source, opts)
     threads = Keyword.fetch!(opts, :threads)
     output_backend = Keyword.fetch!(opts, :output_backend)
     symbol = if graph.parallel_range_eligible?, do: "dfm_entry_range", else: "dfm_entry"
-    needs_cpu_ctx? = Codegen.CPU.needs_cpu_ctx?(graph)
+    needs_cpu_ctx? = Codegen.CPU.needs_cpu_ctx?(graph, opts)
     source_origins = CustomKernel.source_origins(graph)
 
     compile_opts =
@@ -3984,6 +4030,28 @@ defmodule DarkFlameMaster.Dynamic do
 
   def tensor_to_binary(%Nx.Tensor{} = tensor),
     do: tensor |> Nx.devectorize() |> Nx.to_binary()
+
+  defp maybe_use_precompiled_standalone_gemm(graph, source, opts) do
+    force? = Keyword.get(opts, :force, false)
+
+    if not force? and
+         not Keyword.has_key?(opts, :standalone_gemm) and
+         not Codegen.CPU.standalone_gemm?(opts) and
+         Codegen.CPU.needs_cpu_ctx?(graph, opts) and
+         not is_nil(Toolchain.precompiled_dir(opts)) and
+         not Toolchain.has_precompiled_key?(:cpu, source, opts) do
+      sa_opts = Keyword.put(opts, :standalone_gemm, true)
+      sa_source = Codegen.generate(graph, sa_opts)
+
+      if Toolchain.has_precompiled_key?(:cpu, sa_source, sa_opts) do
+        {sa_source, sa_opts}
+      else
+        {source, opts}
+      end
+    else
+      {source, opts}
+    end
+  end
 
   defp maybe_put_source_origins(opts, []), do: opts
 

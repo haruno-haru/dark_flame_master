@@ -48,8 +48,11 @@ defmodule DarkFlameMaster do
     :cache_dir,
     :precompiled_dir,
     :mojo_path,
+    :target_triple,
     :target_cpu,
     :target_features,
+    :target_abi,
+    :cross_cc,
     :allow_native_precompiled
   ]
 
@@ -225,8 +228,9 @@ defmodule DarkFlameMaster do
 
     * `:symbol` (required) - exported C-ABI symbol name (e.g. `"scale_add"`)
     * `:force` - bypass cache and recompile (default `false`)
-    * `:cache_dir`, `:precompiled_dir`, `:mojo_path`, `:target_cpu`, `:target_features`,
-      `:allow_native_precompiled` - optional toolchain overrides
+    * `:cache_dir`, `:precompiled_dir`, `:mojo_path`, `:target_triple`, `:target_cpu`,
+      `:target_features`, `:target_abi`, `:cross_cc`, `:allow_native_precompiled` -
+      optional toolchain overrides (cross-compilation triples are supported via AOT precompilation)
   """
   @spec compile_mojo(String.t() | Mojo.t(), keyword()) ::
           {:ok, mojo_kernel()} | {:error, String.t()}
@@ -236,8 +240,8 @@ defmodule DarkFlameMaster do
   end
 
   @doc false
-  @spec validate_compile_mojo_opts!(keyword(), String.t()) :: :ok
-  def validate_compile_mojo_opts!(opts, context \\ "compile_mojo/2") do
+  @spec validate_compile_mojo_opts!(keyword(), String.t(), keyword()) :: :ok
+  def validate_compile_mojo_opts!(opts, context \\ "compile_mojo/2", cfg \\ []) do
     unless Keyword.keyword?(opts) do
       raise ArgumentError,
             "expected keyword list options for #{context}, got: #{inspect(opts)}"
@@ -269,6 +273,20 @@ defmodule DarkFlameMaster do
         raise ArgumentError,
               "#{context} requires the :symbol option (exported C-ABI function name)"
     end
+
+    norm_triple = Toolchain.validate_target_triple!(Keyword.get(opts, :target_triple))
+    _ = Toolchain.classify_target_cpu_strict!(Keyword.get(opts, :target_cpu))
+    _ = Toolchain.validate_target_features!(Keyword.get(opts, :target_features))
+
+    effective_triple =
+      case Keyword.fetch(cfg, :default_target_triple) do
+        {:ok, fallback_triple} -> norm_triple || fallback_triple
+        :error -> norm_triple || Toolchain.target_triple([])
+      end
+
+    _ = Toolchain.validate_target_abi!(Keyword.get(opts, :target_abi), effective_triple)
+    _ = Toolchain.validate_optional_string!(Keyword.get(opts, :cross_cc), :cross_cc)
+    :ok
   end
 
   @doc """

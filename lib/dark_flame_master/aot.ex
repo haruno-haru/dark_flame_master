@@ -67,11 +67,51 @@ defmodule DarkFlameMaster.AOT do
     clean? = Keyword.get(opts, :clean, false)
 
     target_accel =
-      Keyword.get(opts, :target_accelerator) ||
-        Toolchain.config_value([], :target_accelerator, "DFM_TARGET_ACCELERATOR")
+      opts
+      |> Toolchain.config_value(:target_accelerator, "DFM_TARGET_ACCELERATOR")
+      |> Toolchain.validate_optional_string!(:target_accelerator)
 
+    target_triple = Toolchain.target_triple(opts)
+    cross? = Toolchain.cross_target?(target_triple: target_triple)
     raw_target_cpu = Toolchain.config_value(opts, :target_cpu, "DFM_TARGET_CPU")
-    target_features = Keyword.get(opts, :target_features) || Toolchain.target_features([])
+    top_cpu_class = Toolchain.classify_target_cpu_strict!(raw_target_cpu)
+
+    if top_cpu_class == :native and cross? do
+      raise ArgumentError,
+            "precompile/2 :target_cpu \"native\" cannot be used when cross-compiling for #{target_triple}"
+    end
+
+    if cross? and Toolchain.target_triple_os(target_triple) != :linux do
+      raise ArgumentError,
+            "cross-AOT standalone linking is currently supported only for Linux ELF targets (got #{target_triple})"
+    end
+
+    raw_target_abi =
+      Toolchain.validate_target_abi!(
+        Toolchain.config_value(opts, :target_abi, "DFM_TARGET_ABI"),
+        target_triple
+      )
+
+    raw_target_features = Toolchain.target_features(opts)
+
+    cross_cc = Toolchain.cross_cc(opts)
+
+    if cross? and is_binary(cross_cc) do
+      Toolchain.validate_cross_cc_for_preflight!(target_triple, cross_cc)
+    end
+
+    standalone_gemm =
+      case Keyword.fetch(opts, :standalone_gemm) do
+        {:ok, v} when is_boolean(v) ->
+          v
+
+        {:ok, other} ->
+          raise ArgumentError,
+                "invalid :standalone_gemm option #{inspect(other)}; expected a boolean"
+
+        :error ->
+          nil
+      end
 
     apple_metal4_mma =
       case Keyword.fetch(opts, :apple_metal4_mma) do
@@ -87,10 +127,10 @@ defmodule DarkFlameMaster.AOT do
       end
 
     {target_cpu, native_host_cpu?} =
-      case Toolchain.classify_target_cpu(raw_target_cpu) do
+      case top_cpu_class do
         :default ->
-          default_cpu = Toolchain.default_aot_target_cpu()
-          {default_cpu, is_nil(default_cpu)}
+          default_cpu = Toolchain.default_aot_target_cpu(target_triple)
+          {default_cpu, not cross? and is_nil(default_cpu)}
 
         :native ->
           {nil, true}
@@ -99,9 +139,45 @@ defmodule DarkFlameMaster.AOT do
           {explicit, false}
       end
 
-    # Expand and validate all specs BEFORE touching or cleaning output_dir.
+    target_abi = raw_target_abi || Toolchain.default_target_abi(target_triple)
+
+    target_features =
+      raw_target_features ||
+        Toolchain.default_target_features_for_cpu(target_triple, target_cpu, target_abi)
+
+    base_aot_ctx = %{
+      output_dir: output_dir,
+      force: force?,
+      target_accelerator: target_accel,
+      apple_metal4_mma: apple_metal4_mma,
+      raw_target_triple: target_triple,
+      raw_target_cpu: raw_target_cpu,
+      raw_target_abi: raw_target_abi,
+      raw_target_features: raw_target_features,
+      raw_cross_cc: cross_cc,
+      target_triple: target_triple,
+      target_cpu: target_cpu,
+      target_features: target_features,
+      target_abi: target_abi,
+      cross_cc: cross_cc,
+      standalone_gemm: standalone_gemm,
+      native_host_cpu: native_host_cpu?,
+      resolved_targets?: true
+    }
+
+    # Expand and validate all specs (including per-spec target options, explicit
+    # :cross_cc commands, and bundle platform/ABI coherence) BEFORE cleaning output_dir.
     normalized = expand_specs(specs)
-    Enum.each(normalized, &validate_spec_before_compile!/1)
+
+    bundle_identities =
+      normalized
+      |> Enum.map(&validate_spec_before_compile!(&1, base_aot_ctx))
+      |> Enum.uniq()
+
+    if length(bundle_identities) > 1 do
+      raise ArgumentError,
+            "cannot mix incompatible target platforms or ABIs in one AOT.precompile/2 output_dir: #{inspect(bundle_identities)}"
+    end
 
     if clean? do
       expanded_out = Path.expand(output_dir)
@@ -115,17 +191,7 @@ defmodule DarkFlameMaster.AOT do
     File.mkdir_p!(output_dir)
 
     manifest_bag = :ets.new(:dfm_aot_manifest_bag, [:set, :public])
-
-    aot_ctx = %{
-      output_dir: output_dir,
-      force: force?,
-      target_accelerator: target_accel,
-      apple_metal4_mma: apple_metal4_mma,
-      target_cpu: target_cpu,
-      target_features: target_features,
-      native_host_cpu: native_host_cpu?,
-      manifest_bag: manifest_bag
-    }
+    aot_ctx = Map.put(base_aot_ctx, :manifest_bag, manifest_bag)
 
     try do
       with {:ok, summary} <- do_precompile_all(normalized, aot_ctx) do
@@ -241,7 +307,12 @@ defmodule DarkFlameMaster.AOT do
   end
 
   defp compile_spec({:mojo, source, spec_opts}, aot_ctx) do
-    DarkFlameMaster.validate_compile_mojo_opts!(spec_opts, "AOT {:mojo, ...} spec")
+    DarkFlameMaster.validate_compile_mojo_opts!(
+      spec_opts,
+      "AOT {:mojo, ...} spec",
+      default_target_triple: aot_ctx.raw_target_triple
+    )
+
     code = Mojo.to_code(source)
     origins = if match?(%Mojo{}, source), do: [source], else: []
     label = Keyword.fetch!(spec_opts, :symbol)
@@ -270,7 +341,9 @@ defmodule DarkFlameMaster.AOT do
   end
 
   defp compile_spec({fun, template_args, spec_opts}, aot_ctx) when is_function(fun) do
-    norm_opts = Dynamic.normalize_opts!(spec_opts)
+    norm_opts =
+      Dynamic.normalize_opts!(spec_opts, default_target_triple: aot_ctx.raw_target_triple)
+
     device = Keyword.fetch!(norm_opts, :device)
     {compile_opts, spec_aot_ctx} = apply_aot_target_opts(norm_opts, aot_ctx)
     {graph, _schema} = Dynamic.build_graph(fun, template_args, compile_opts)
@@ -282,7 +355,7 @@ defmodule DarkFlameMaster.AOT do
       |> Keyword.put(:aot_build, spec_aot_ctx)
       |> then(fn o -> if origins == [], do: o, else: Keyword.put(o, :source_origins, origins) end)
 
-    needs_rt? = device == :gpu or Codegen.CPU.needs_cpu_ctx?(graph)
+    needs_rt? = device == :gpu or Codegen.CPU.needs_cpu_ctx?(graph, compile_opts)
     label = format_fun_label(fun)
 
     with {:ok, build} <- Toolchain.compile_shared_lib(source, compile_opts) do
@@ -308,23 +381,56 @@ defmodule DarkFlameMaster.AOT do
     {:error, "unsupported AOT spec: #{inspect(other)}"}
   end
 
-  defp validate_spec_before_compile!({:mojo, _source, spec_opts}) do
-    DarkFlameMaster.validate_compile_mojo_opts!(spec_opts, "AOT {:mojo, ...} spec")
+  defp validate_spec_before_compile!({:mojo, _source, spec_opts}, aot_ctx) do
+    DarkFlameMaster.validate_compile_mojo_opts!(
+      spec_opts,
+      "AOT {:mojo, ...} spec",
+      default_target_triple: aot_ctx.raw_target_triple
+    )
+
+    {_compile_opts, spec_aot_ctx} =
+      spec_opts
+      |> Keyword.put(:device, :cpu)
+      |> apply_aot_target_opts(aot_ctx)
+
+    validate_spec_cross_linker_for_preflight!(spec_aot_ctx)
+    Toolchain.target_bundle_identity(spec_aot_ctx.target_triple, spec_aot_ctx.target_abi)
   end
 
-  defp validate_spec_before_compile!({fun, _template_args, spec_opts}) when is_function(fun) do
-    _ = Dynamic.normalize_opts!(spec_opts)
-    :ok
+  defp validate_spec_before_compile!({fun, _template_args, spec_opts}, aot_ctx)
+       when is_function(fun) do
+    norm_opts =
+      Dynamic.normalize_opts!(spec_opts, default_target_triple: aot_ctx.raw_target_triple)
+
+    {_compile_opts, spec_aot_ctx} = apply_aot_target_opts(norm_opts, aot_ctx)
+    validate_spec_cross_linker_for_preflight!(spec_aot_ctx)
+    Toolchain.target_bundle_identity(spec_aot_ctx.target_triple, spec_aot_ctx.target_abi)
   end
 
-  defp validate_spec_before_compile!({mod, fun_name, template_args, spec_opts})
+  defp validate_spec_before_compile!({mod, fun_name, template_args, spec_opts}, aot_ctx)
        when is_atom(mod) and is_atom(fun_name) and is_list(template_args) do
-    _ = Dynamic.normalize_opts!(spec_opts)
-    :ok
+    norm_opts =
+      Dynamic.normalize_opts!(spec_opts, default_target_triple: aot_ctx.raw_target_triple)
+
+    {_compile_opts, spec_aot_ctx} = apply_aot_target_opts(norm_opts, aot_ctx)
+    validate_spec_cross_linker_for_preflight!(spec_aot_ctx)
+    Toolchain.target_bundle_identity(spec_aot_ctx.target_triple, spec_aot_ctx.target_abi)
   end
 
-  defp validate_spec_before_compile!(other) do
+  defp validate_spec_before_compile!(other, _aot_ctx) do
     raise ArgumentError, "unsupported AOT spec: #{inspect(other)}"
+  end
+
+  defp validate_spec_cross_linker_for_preflight!(spec_aot_ctx) do
+    if Toolchain.cross_target?(target_triple: spec_aot_ctx.target_triple) and
+         is_binary(spec_aot_ctx.cross_cc) do
+      Toolchain.validate_cross_cc_for_preflight!(
+        spec_aot_ctx.target_triple,
+        spec_aot_ctx.cross_cc
+      )
+    end
+
+    :ok
   end
 
   # Cleans ONLY DarkFlameMaster AOT artifacts inside `output_dir` (never `File.rm_rf!(output_dir)`
@@ -423,33 +529,111 @@ defmodule DarkFlameMaster.AOT do
   end
 
   defp apply_aot_target_opts(opts, aot_ctx) do
-    {resolved_cpu, native_cpu?} =
-      case Toolchain.classify_target_cpu(Keyword.get(opts, :target_cpu)) do
-        :default ->
-          {aot_ctx[:target_cpu], Map.get(aot_ctx, :native_host_cpu, false)}
+    spec_triple = Toolchain.validate_target_triple!(Keyword.get(opts, :target_triple))
+    raw_top_triple = Map.get(aot_ctx, :raw_target_triple, aot_ctx[:target_triple])
+    resolved_triple = spec_triple || raw_top_triple
+    triple_overridden? = not is_nil(spec_triple) and spec_triple != raw_top_triple
+    spec_cross? = Toolchain.cross_target?(target_triple: resolved_triple)
+    device = Keyword.get(opts, :device, :cpu)
 
+    if spec_cross? and device != :cpu do
+      raise ArgumentError,
+            "cross-AOT target #{resolved_triple} only supports :cpu kernels (got device: #{inspect(device)})"
+    end
+
+    if spec_cross? and Toolchain.target_triple_os(resolved_triple) != :linux do
+      raise ArgumentError,
+            "cross-AOT standalone linking is currently supported only for Linux ELF targets (got #{resolved_triple})"
+    end
+
+    spec_cpu_class = Toolchain.classify_target_cpu_strict!(Keyword.get(opts, :target_cpu))
+    top_cpu_class = Toolchain.classify_target_cpu_strict!(Map.get(aot_ctx, :raw_target_cpu))
+
+    {resolved_cpu, native_cpu?} =
+      case spec_cpu_class do
         :native ->
+          if spec_cross? do
+            raise ArgumentError,
+                  "AOT spec :target_cpu \"native\" cannot be used when cross-compiling for #{resolved_triple}"
+          end
+
           {nil, true}
 
         {:explicit, explicit} ->
           {explicit, false}
+
+        :default ->
+          case top_cpu_class do
+            :native ->
+              if spec_cross? do
+                raise ArgumentError,
+                      "AOT :target_cpu \"native\" cannot be used when cross-compiling for #{resolved_triple}"
+              end
+
+              {nil, true}
+
+            {:explicit, explicit} when not triple_overridden? ->
+              {explicit, false}
+
+            _ ->
+              default_cpu = Toolchain.default_aot_target_cpu(resolved_triple)
+              {default_cpu, not spec_cross? and is_nil(default_cpu)}
+          end
       end
+
+    spec_abi = Toolchain.validate_target_abi!(Keyword.get(opts, :target_abi), resolved_triple)
+    inherited_abi = if triple_overridden?, do: nil, else: Map.get(aot_ctx, :raw_target_abi)
+    resolved_abi = spec_abi || inherited_abi || Toolchain.default_target_abi(resolved_triple)
+
+    spec_feats =
+      Toolchain.validate_target_features!(Keyword.get(opts, :target_features))
+
+    inherited_feats = if triple_overridden?, do: nil, else: Map.get(aot_ctx, :raw_target_features)
+
+    resolved_feats =
+      spec_feats ||
+        inherited_feats ||
+        Toolchain.default_target_features_for_cpu(resolved_triple, resolved_cpu, resolved_abi)
+
+    spec_cross_cc = Toolchain.validate_optional_string!(Keyword.get(opts, :cross_cc), :cross_cc)
+    resolved_cross_cc = spec_cross_cc || Map.get(aot_ctx, :raw_cross_cc, aot_ctx[:cross_cc])
 
     spec_aot_ctx = %{
       aot_ctx
-      | target_cpu: resolved_cpu,
-        native_host_cpu: native_cpu?
+      | target_triple: resolved_triple,
+        target_cpu: resolved_cpu,
+        target_features: resolved_feats,
+        target_abi: resolved_abi,
+        cross_cc: resolved_cross_cc,
+        native_host_cpu: native_cpu?,
+        resolved_targets?: true
     }
 
     updated_opts =
       opts
+      |> Keyword.delete(:target_triple)
       |> Keyword.delete(:target_cpu)
+      |> Keyword.delete(:target_features)
+      |> Keyword.delete(:target_abi)
+      |> Keyword.delete(:cross_cc)
+      |> then(fn o ->
+        if resolved_triple, do: Keyword.put(o, :target_triple, resolved_triple), else: o
+      end)
       |> then(fn o ->
         if resolved_cpu, do: Keyword.put(o, :target_cpu, resolved_cpu), else: o
       end)
       |> then(fn o ->
-        if aot_ctx[:target_features],
-          do: Keyword.put_new(o, :target_features, aot_ctx.target_features),
+        if resolved_feats, do: Keyword.put(o, :target_features, resolved_feats), else: o
+      end)
+      |> then(fn o ->
+        if resolved_abi, do: Keyword.put(o, :target_abi, resolved_abi), else: o
+      end)
+      |> then(fn o ->
+        if resolved_cross_cc, do: Keyword.put(o, :cross_cc, resolved_cross_cc), else: o
+      end)
+      |> then(fn o ->
+        if is_boolean(aot_ctx[:standalone_gemm]),
+          do: Keyword.put_new(o, :standalone_gemm, aot_ctx.standalone_gemm),
           else: o
       end)
       |> then(fn o ->
