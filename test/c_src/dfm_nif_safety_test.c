@@ -111,6 +111,7 @@ static _Atomic int g_mock_check_worker_tid = 0;
 static _Atomic int g_mock_fail_ctx_create = 0;
 static _Atomic int g_mock_fail_ctx_sync = 0;
 static _Atomic int g_mock_fail_exec = 0;
+static _Atomic int g_mock_fail_buf_alloc = 0;
 static _Atomic int g_mock_fail_buf_upload = 0;
 static _Atomic uint64_t g_mock_buf_upload_calls = 0;
 static _Atomic int32_t g_mock_last_buf_upload_sync = -1;
@@ -141,6 +142,7 @@ static _Atomic uint64_t g_env_free_watch_hits = 0;
 
 static void check_inline_lock_unlocked_on_env_free(ErlNifEnv *env) {
     if (env != NULL && env == g_env_free_watch_env && g_env_free_watch_lock != NULL) {
+        g_env_free_watch_env = NULL;
         int trc = pthread_mutex_trylock(g_env_free_watch_lock);
         assert(trc == 0);
         pthread_mutex_unlock(g_env_free_watch_lock);
@@ -208,6 +210,9 @@ static int32_t mock_mem_info(uint64_t ctx, int64_t *f, int64_t *t) {
 
 static uint64_t mock_buf_alloc(uint64_t ctx, int64_t nbytes) {
     (void)ctx; (void)nbytes;
+    if (atomic_load_explicit(&g_mock_fail_buf_alloc, memory_order_acquire) != 0) {
+        return 0;
+    }
     return atomic_fetch_add_explicit(&g_mock_next_buf, 1, memory_order_relaxed);
 }
 
@@ -1200,8 +1205,9 @@ static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
         assert(d5->pool_count == 33 && d5->pool_bytes == 33LL * 4096);
 
         /* Lower cache_limit so pushing 8192B must evict all 33 entries (>32 stack batch); fail batch
-         * realloc so pool_push_idle unlocks mid-eviction, during which mock_buf_destroy zeroes
-         * cache_limit and runs trim_pool_to_limit. Reloading cache_limit on relock must prevent insertion. */
+         * malloc on first growth past the 32-entry stack batch so pool_push_idle unlocks mid-eviction,
+         * during which mock_buf_destroy zeroes cache_limit and runs trim_pool_to_limit. Reloading
+         * cache_limit on relock must prevent insertion. */
         atomic_store_explicit(&d5->cache_limit, 8192, memory_order_release);
         atomic_fetch_add_explicit(&d5->total_tracked_bytes, 8192, memory_order_release);
         g_mock_destroy_zero_cache_dev = d5;
@@ -1218,15 +1224,14 @@ static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
         destroy_mock_device(d5);
     }
 
-    /* Subtest 2F: Signed int64_t overflow guard on total_tracked_bytes under unlimited memory_limit == 0. */
+    /* Subtest 2F: Signed int64_t overflow guard on total_tracked_bytes and post-eviction oom_hard reset. */
     {
         DfmGpuDevice *d6 = make_mock_device_ex(/*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/0);
         DfmGpuStream *s6 = d6->streams[0];
         atomic_store_explicit(&d6->memory_limit, 0, memory_order_relaxed);
-        atomic_store_explicit(&d6->live_bytes, 4096, memory_order_relaxed);
-        atomic_store_explicit(&d6->total_tracked_bytes, 4096, memory_order_release);
 
-        /* 1. INT64_MAX-quantizing and near-INT64_MAX requests fail cleanly in pool_acquire_buf. */
+        /* 1. Exact INT64_MAX sentinel checks run first with 0 tracked bytes so try_reserve_tracked_bytes
+         *    cannot mask removal of the explicit INT64_MAX guards in pool_acquire_buf/ensure_scratch. */
         void *h = NULL;
         DfmMetalSlab *sl6 = NULL;
         int oom_hard = 0;
@@ -1234,8 +1239,17 @@ static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
         assert(qmax == INT64_MAX);
         uint64_t a1 = pool_acquire_buf(s6, qmax, 0, 1, &h, &sl6, &oom_hard, NULL);
         assert(a1 == 0 && oom_hard == 1);
-        assert(atomic_load_explicit(&d6->total_tracked_bytes, memory_order_acquire) == 4096);
+        assert(atomic_load_explicit(&d6->total_tracked_bytes, memory_order_acquire) == 0);
         assert(atomic_load_explicit(&d6->inflight_upload_bytes, memory_order_acquire) == 0);
+
+        oom_hard = 0;
+        int sr1 = ensure_scratch_stream_ex(s6, INT64_MAX, 0, 0, &oom_hard, NULL);
+        assert(sr1 == -1 && oom_hard == 1);
+        assert(atomic_load_explicit(&d6->total_tracked_bytes, memory_order_acquire) == 0);
+
+        /* 2. Seed 4096 tracked bytes and verify near-INT64_MAX overflow rejection in pool_acquire_buf. */
+        atomic_store_explicit(&d6->live_bytes, 4096, memory_order_relaxed);
+        atomic_store_explicit(&d6->total_tracked_bytes, 4096, memory_order_release);
 
         oom_hard = 0;
         uint64_t a2 = pool_acquire_buf(s6, INT64_MAX - 2048, 0, 1, &h, &sl6, &oom_hard, NULL);
@@ -1243,12 +1257,7 @@ static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
         assert(atomic_load_explicit(&d6->total_tracked_bytes, memory_order_acquire) == 4096);
         assert(atomic_load_explicit(&d6->inflight_upload_bytes, memory_order_acquire) == 0);
 
-        /* 2. ensure_scratch_stream_ex rejects INT64_MAX and tracked+target overflow cleanly. */
-        oom_hard = 0;
-        int sr1 = ensure_scratch_stream_ex(s6, INT64_MAX, 0, 0, &oom_hard, NULL);
-        assert(sr1 == -1 && oom_hard == 1);
-        assert(atomic_load_explicit(&d6->total_tracked_bytes, memory_order_acquire) == 4096);
-
+        /* 3. ensure_scratch_stream_ex rejects tracked+target overflow cleanly. */
         int64_t huge_non_sat = quantize_alloc_bytes(d6, (INT64_MAX / 2) + 4096);
         assert(huge_non_sat > 0 && huge_non_sat < INT64_MAX);
         atomic_store_explicit(&d6->live_bytes, huge_non_sat, memory_order_relaxed);
@@ -1259,7 +1268,34 @@ static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
         assert(atomic_load_explicit(&d6->total_tracked_bytes, memory_order_acquire) == huge_non_sat);
         assert(atomic_load_explicit(&d6->inflight_upload_bytes, memory_order_acquire) == 0);
 
+        /* 4. Post-eviction reservation recovery near INT64_MAX must not leave stale oom_hard == 1
+         *    when a subsequent driver buf_alloc fails. */
+        atomic_store_explicit(&d6->live_bytes, 0, memory_order_relaxed);
+        atomic_store_explicit(&d6->total_tracked_bytes, 0, memory_order_release);
+        atomic_store_explicit(&d6->cache_limit, 16384, memory_order_release);
+        atomic_fetch_add_explicit(&d6->total_tracked_bytes, 12288, memory_order_release);
+        pool_push_idle(d6, mock_buf_alloc(0, 12288), NULL, NULL, 12288);
+        assert(d6->pool_count == 1 && d6->pool_bytes == 12288);
+
+        int64_t base_live = INT64_MAX - 16384;
+        atomic_store_explicit(&d6->live_bytes, base_live, memory_order_relaxed);
+        atomic_store_explicit(&d6->total_tracked_bytes, base_live + 12288, memory_order_release);
+        atomic_store_explicit(&d6->memory_limit, INT64_MAX - 8192, memory_order_relaxed);
+        assert_accounting_balanced(d6);
+
+        oom_hard = 0;
+        atomic_store_explicit(&g_mock_fail_buf_alloc, 1, memory_order_release);
+        uint64_t a3 = pool_acquire_buf(s6, 8192, 0, 1, &h, &sl6, &oom_hard, NULL);
+        atomic_store_explicit(&g_mock_fail_buf_alloc, 0, memory_order_release);
+        assert(a3 == 0 && oom_hard == 0);
+        assert(d6->pool_count == 0 && d6->pool_bytes == 0);
+        assert(atomic_load_explicit(&d6->total_tracked_bytes, memory_order_acquire) == base_live);
+        assert(atomic_load_explicit(&d6->inflight_upload_bytes, memory_order_acquire) == 0);
+        assert_accounting_balanced(d6);
+
         /* Restore accounting to zero before teardown. */
+        atomic_store_explicit(&d6->memory_limit, 0, memory_order_relaxed);
+        atomic_store_explicit(&d6->cache_limit, 0, memory_order_release);
         atomic_store_explicit(&d6->live_bytes, 0, memory_order_relaxed);
         atomic_store_explicit(&d6->total_tracked_bytes, 0, memory_order_release);
         assert_accounting_balanced(d6);

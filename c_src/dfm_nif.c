@@ -3219,8 +3219,6 @@ static uint64_t pool_acquire_buf(
                 if (try_reserve_tracked_bytes(d, ab)) {
                     atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
                     reserved_fresh = 1;
-                } else if (out_oom_hard) {
-                    *out_oom_hard = 1;
                 }
             }
         }
