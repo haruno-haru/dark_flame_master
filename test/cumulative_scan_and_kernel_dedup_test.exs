@@ -463,7 +463,8 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert sq_src =~ "'# keep unsafe_offset= intact'"
 
       # Apostrophes inside Mojo # comments and triple-quoted strings in custom gpu_launch
-      # must not break strip_unsafe_ptr for subsequent d_<id>.unsafe_ptr() rewrites
+      # are emitted verbatim without interfering with compiler-emitted buffer elimination,
+      # and any d_<id> mentioned inside raw user gpu_launch is conservatively kept as DeviceBuffer.
       custom_comment = fn x ->
         y =
           DarkFlameMaster.mojo_kernel([x],
@@ -476,16 +477,16 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
                     out[unsafe_offset=tid] = x[unsafe_offset=tid] + 2.0
             """,
             gpu_launch: """
-                    # don't treat this apostrophe as a string quote around d_1.unsafe_ptr()
-                    var _doc1 = \"\"\"line1
-                    var d_999 = DeviceBuffer[DType.float32](ctx[], p, 4, owning=False)
-                    keep d_1.unsafe_ptr() inside triple quotes\"\"\"
-                    var _doc2 = '''line1
-                    var d_998 = DeviceBuffer[DType.float32](ctx[], p, 4, owning=False)
-                    keep d_1.unsafe_ptr() inside single triple quotes'''
-                    _ = _doc1
-                    _ = _doc2
-                    ctx[].enqueue_function[comment_quote_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)
+            # don't treat this apostrophe as a string quote around d_1.unsafe_ptr()
+            var _doc1 = \"\"\"line1
+            var d_999 = DeviceBuffer[DType.float32](ctx[], p, 4, owning=False)
+            keep d_1.unsafe_ptr() inside triple quotes\"\"\"
+            var _doc2 = '''line1
+            var d_998 = DeviceBuffer[DType.float32](ctx[], p, 4, owning=False)
+            keep d_1.unsafe_ptr() inside single triple quotes'''
+            _ = _doc1
+            _ = _doc2
+            ctx[].enqueue_function[comment_quote_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)
             """,
             fallback: fn t -> Nx.add(t, 2.0) end
           )
@@ -495,82 +496,130 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
 
       cq_src = DarkFlameMaster.to_mojo(custom_comment, [Nx.template({4}, :f32)], device: :gpu)
       assert cq_src =~ "# don't treat this apostrophe as a string quote around d_1.unsafe_ptr()"
-      assert cq_src =~ "var d_999 = DeviceBuffer[DType.float32](ctx[], p, 4, owning=False)"
-      assert cq_src =~ "var d_998 = DeviceBuffer[DType.float32](ctx[], p, 4, owning=False)"
-      assert cq_src =~ "keep d_1.unsafe_ptr() inside triple quotes\"\"\""
-      assert cq_src =~ "keep d_1.unsafe_ptr() inside single triple quotes'''"
 
       assert cq_src =~
-               ~r/var in_0 = DeviceBuffer\[DType\.float32\]\(ctx\[\], d_\d+, 4, owning=False\)/
+               "var _doc1 = \"\"\"line1\nvar d_999 = DeviceBuffer[DType.float32](ctx[], p, 4, owning=False)\nkeep d_1.unsafe_ptr() inside triple quotes\"\"\""
 
       assert cq_src =~
-               ~r/var out_0 = DeviceBuffer\[DType\.float32\]\(ctx\[\], d_\d+, 4, owning=False\)/
+               "var _doc2 = '''line1\nvar d_998 = DeviceBuffer[DType.float32](ctx[], p, 4, owning=False)\nkeep d_1.unsafe_ptr() inside single triple quotes'''"
+
+      # d_1 (input x) is mentioned in raw gpu_launch and is conservatively preserved as a DeviceBuffer,
+      # while unreferenced d_2 and d_3 still eliminate their DeviceBuffer wrappers cleanly.
+      assert cq_src =~ ~r/var d_1 = DeviceBuffer\[DType\.float32\]\(ctx\[\],/
+
+      assert cq_src =~
+               "var in_0 = DeviceBuffer[DType.float32](ctx[], d_1.unsafe_ptr(), 4, owning=False)"
+
+      assert cq_src =~
+               "var out_0 = DeviceBuffer[DType.float32](ctx[], d_2, 4, owning=False)"
+
+      refute cq_src =~ ~r/var d_[23] = DeviceBuffer\[/
 
       assert cq_src =~ ~r/enqueue_function\[_dfm_custom_gpu_\d+_comment_quote_k\]/
 
       assert cq_src =~
-               ~r/enqueue_function\(_fp_\d+\[\],\s*d_\d+\.unsafe_origin_cast\[MutUntrackedOrigin\]\(\),\s*d_\d+\.unsafe_origin_cast\[MutUntrackedOrigin\]\(\),/
+               ~r/enqueue_function\(_fp_\d+\[\],\s*d_2\.unsafe_origin_cast\[MutUntrackedOrigin\]\(\),\s*d_3\.unsafe_origin_cast\[MutUntrackedOrigin\]\(\),/
 
-      cq_code_only =
-        cq_src
-        |> String.split("\n")
-        |> Enum.reject(&(String.contains?(&1, "# don't") or String.contains?(&1, "inside ")))
-        |> Enum.join("\n")
+      # When raw gpu_launch does not mention compiler d_<id> names, all compiler DeviceBuffers
+      # eliminate cleanly even alongside apostrophes in comments and triple-quoted strings.
+      custom_comment_no_dbuf = fn x ->
+        y =
+          DarkFlameMaster.mojo_kernel([x],
+            name: "launch_comment_no_dbuf",
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def comment_no_dbuf_k(x: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    dst[unsafe_offset=tid] = x[unsafe_offset=tid] + 2.0
+            """,
+            gpu_launch: """
+            # don't treat this apostrophe as a string quote around d_999.unsafe_ptr()
+            var _doc = \"\"\"line1
+            line2\"\"\"
+            _ = _doc
+            ctx[].enqueue_function[comment_no_dbuf_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)
+            """,
+            fallback: fn t -> Nx.add(t, 2.0) end
+          )
 
-      refute cq_code_only =~ ~r/\bd_\d+\.unsafe_ptr\(\)/
+        Nx.add(y, 1.0)
+      end
 
-      # DeviceBuffer declarations with trailing spaces, inline # comments, or CRLF convert cleanly,
-      # while unconverted DeviceBuffer declarations never have their .unsafe_ptr() stripped.
+      cq2_src =
+        DarkFlameMaster.to_mojo(custom_comment_no_dbuf, [Nx.template({4}, :f32)], device: :gpu)
+
+      assert cq2_src =~ "var _doc = \"\"\"line1\nline2\"\"\""
+      assert cq2_src =~ "var in_0 = DeviceBuffer[DType.float32](ctx[], d_1, 4, owning=False)"
+      assert cq2_src =~ "var out_0 = DeviceBuffer[DType.float32](ctx[], d_2, 4, owning=False)"
+
+      assert cq2_src =~
+               ~r/enqueue_function\(_fp_\d+\[\],\s*d_2\.unsafe_origin_cast\[MutUntrackedOrigin\]\(\),\s*d_3\.unsafe_origin_cast\[MutUntrackedOrigin\]\(\),/
+
+      refute cq2_src =~ ~r/var d_\d+ = DeviceBuffer\[/
+
+      # Raw user gpu_launch code is never rewritten by DeviceBuffer view elimination: local
+      # DeviceBuffer declarations (including shadowed `def max`, trailing comments, CRLF,
+      # keyword args, side-effecting counts, reserved words, and duplicate names) are emitted
+      # verbatim, and string continuations never receive injected indentation.
       decl_edge_launch =
         Enum.join(
           [
-            "        var d_996 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)   # trailing comment\r",
-            "        var d_995 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)   \r",
-            "        var d_994 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)",
-            "        var d_993 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4) # fake , owning=False)",
-            "        var d_991 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr().unsafe_offset(len(\")),\")), 4, owning=False)",
-            "        var d_990 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), len(\", owning=False)#\"), owning=True)",
-            "        var d_989 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4); _ = len(1, owning=False)",
-            "        var d_987 = DeviceBuffer[DType.float32](ctx[], ptr=in_0.unsafe_ptr(), size=4, owning=False)",
-            "        var d_986 = DeviceBuffer[DType.float32](ctx[], size=4, ptr=in_0.unsafe_ptr(), owning=False)",
-            "        var d_985 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), size=4, owning=False)",
-            "        var d_984 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), sizes.pop(), owning=False)",
-            "        var d_983 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(sizes.pop(), 1), owning=False)",
-            "        var d_982 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(Int(4) + 0, 1), owning=False)",
-            "        var _cont_dq = \"line1 \\\nd_996.unsafe_ptr()\"",
-            "        var _cont_sq = 'line1 \\\nd_996.unsafe_ptr()'",
-            "        var _cont_crlf = \"line1 \\\r\nd_996.unsafe_ptr()\"",
-            "        var _cont_decl = \"line1 \\\n        var d_981 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)\"",
-            "        _ = _cont_dq",
-            "        _ = _cont_sq",
-            "        _ = _cont_crlf",
-            "        _ = _cont_decl",
-            "        if True:",
-            "            var d_992 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)",
-            "            _ = d_992.unsafe_ptr()",
-            "        else:",
-            "            var d_992 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)",
-            "            _ = d_992.unsafe_ptr()",
-            "        if True:",
-            "            var d_988 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)",
-            "            _ = d_988.unsafe_ptr()",
-            "        else:",
-            "            var d_988 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr().unsafe_offset(len(\"(\")), 4, owning=False)",
-            "            _ = d_988.unsafe_ptr()",
-            "        _ = d_996.unsafe_ptr()",
-            "        _ = d_995.unsafe_ptr()",
-            "        _ = d_994.unsafe_ptr()",
-            "        _ = d_993.unsafe_ptr()",
-            "        _ = d_991.unsafe_ptr()",
-            "        _ = d_990.unsafe_ptr()",
-            "        _ = d_989.unsafe_ptr()",
-            "        _ = d_987.unsafe_ptr()",
-            "        _ = d_986.unsafe_ptr()",
-            "        _ = d_985.unsafe_ptr()",
-            "        _ = d_984.unsafe_ptr()",
-            "        _ = d_983.unsafe_ptr()",
-            "        _ = d_982.unsafe_ptr()",
-            "        ctx[].enqueue_function[decl_edge_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)"
+            "var d_996 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)   # trailing comment\r",
+            "var d_995 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)   \r",
+            "var d_994 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)",
+            "var d_993 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4) # fake , owning=False)",
+            "var d_991 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr().unsafe_offset(len(\")),\")), 4, owning=False)",
+            "var d_990 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), len(\", owning=False)#\"), owning=True)",
+            "var d_989 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4); _ = len(1, owning=False)",
+            "var d_987 = DeviceBuffer[DType.float32](ctx[], ptr=in_0.unsafe_ptr(), size=4, owning=False)",
+            "var d_986 = DeviceBuffer[DType.float32](ctx[], size=4, ptr=in_0.unsafe_ptr(), owning=False)",
+            "var d_985 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), size=4, owning=False)",
+            "var d_984 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), sizes.pop(), owning=False)",
+            "var d_983 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(sizes.pop(), 1), owning=False)",
+            "var d_982 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(Int(4) + 0, 1), owning=False)",
+            "def max(a: Int, b: Int) -> Int:",
+            "    return a if a >= b else b",
+            "var d_887 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(2, 2), owning=False)",
+            "var d_886 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), return, owning=False)",
+            "var _ab_dq = \"A\\\nB\"",
+            "var _ab_sq = 'A\\\nB'",
+            "var _ab_crlf = \"A\\\r\nB\"",
+            "var _tq_dq = \"\"\"line1\nline2\"\"\"",
+            "var _tq_sq = '''line1\nline2'''",
+            "var _tq_esc = \"\"\"a\\\"\\\"\\\"b\nc\"\"\"",
+            "var _cont_dq = \"line1 \\\nd_996.unsafe_ptr()\"",
+            "var _cont_sq = 'line1 \\\nd_996.unsafe_ptr()'",
+            "var _cont_crlf = \"line1 \\\r\nd_996.unsafe_ptr()\"",
+            "var _cont_decl = \"line1 \\\n        var d_981 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)\"",
+            "if True:",
+            "    var d_992 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)",
+            "    _ = d_992.unsafe_ptr()",
+            "else:",
+            "    var d_992 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)",
+            "    _ = d_992.unsafe_ptr()",
+            "if True:",
+            "    var d_988 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)",
+            "    _ = d_988.unsafe_ptr()",
+            "else:",
+            "    var d_988 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr().unsafe_offset(len(\"(\")), 4, owning=False)",
+            "    _ = d_988.unsafe_ptr()",
+            "_ = d_996.unsafe_ptr()",
+            "_ = d_995.unsafe_ptr()",
+            "_ = d_994.unsafe_ptr()",
+            "_ = d_993.unsafe_ptr()",
+            "_ = d_991.unsafe_ptr()",
+            "_ = d_990.unsafe_ptr()",
+            "_ = d_989.unsafe_ptr()",
+            "_ = d_987.unsafe_ptr()",
+            "_ = d_986.unsafe_ptr()",
+            "_ = d_985.unsafe_ptr()",
+            "_ = d_984.unsafe_ptr()",
+            "_ = d_983.unsafe_ptr()",
+            "_ = d_982.unsafe_ptr()",
+            "_ = d_887.unsafe_ptr()",
+            "_ = d_886.unsafe_ptr()",
+            "ctx[].enqueue_function[decl_edge_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)"
           ],
           "\n"
         )
@@ -591,23 +640,49 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       end
 
       de_src = DarkFlameMaster.to_mojo(custom_decl_edges, [Nx.template({4}, :f32)], device: :gpu)
-      assert de_src =~ "var d_996 = in_0.unsafe_ptr()   # trailing comment"
-      assert de_src =~ "var d_995 = in_0.unsafe_ptr()   "
-      assert de_src =~ "var d_982 = in_0.unsafe_ptr()\n"
-      assert de_src =~ "_ = d_996\n"
-      assert de_src =~ "_ = d_995\n"
-      assert de_src =~ "_ = d_982\n"
-      refute de_src =~ "_ = d_996.unsafe_ptr()"
-      refute de_src =~ "d_995.unsafe_ptr()"
-      refute de_src =~ "d_982.unsafe_ptr()"
 
-      # Backslash-continued single/double-quoted strings (LF and CRLF) must never be rewritten
-      assert de_src =~ "var _cont_dq = \"line1 \\\n            d_996.unsafe_ptr()\""
-      assert de_src =~ "var _cont_sq = 'line1 \\\n            d_996.unsafe_ptr()'"
-      assert de_src =~ "var _cont_crlf = \"line1 \\\r\n            d_996.unsafe_ptr()\""
+      # Compiler-emitted d_0 / d_1 bindings still optimize while all user gpu_launch lines stay verbatim
+      assert de_src =~ "var in_0 = DeviceBuffer[DType.float32](ctx[], d_0, 4, owning=False)"
+      assert de_src =~ "var out_0 = DeviceBuffer[DType.float32](ctx[], d_1, 4, owning=False)"
+      refute de_src =~ ~r/var d_[01] = DeviceBuffer\[/
 
       assert de_src =~
-               "var _cont_decl = \"line1 \\\n                    var d_981 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)\""
+               "            var d_996 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)   # trailing comment\r\n"
+
+      assert de_src =~
+               "            var d_995 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)   \r\n"
+
+      assert de_src =~
+               "            var d_982 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(Int(4) + 0, 1), owning=False)\n"
+
+      assert de_src =~
+               "            def max(a: Int, b: Int) -> Int:\n                return a if a >= b else b\n"
+
+      assert de_src =~
+               "            var d_887 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(2, 2), owning=False)\n"
+
+      assert de_src =~
+               "            var d_886 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), return, owning=False)\n"
+
+      # String-aware indenter must NEVER inject 12 spaces into backslash-continued or triple-quoted strings
+      assert de_src =~ "            var _ab_dq = \"A\\\nB\"\n"
+      assert de_src =~ "            var _ab_sq = 'A\\\nB'\n"
+      assert de_src =~ "            var _ab_crlf = \"A\\\r\nB\"\n"
+      assert de_src =~ "            var _tq_dq = \"\"\"line1\nline2\"\"\"\n"
+      assert de_src =~ "            var _tq_sq = '''line1\nline2'''\n"
+      assert de_src =~ "            var _tq_esc = \"\"\"a\\\"\\\"\\\"b\nc\"\"\"\n"
+      assert de_src =~ "            var _cont_dq = \"line1 \\\nd_996.unsafe_ptr()\"\n"
+      assert de_src =~ "            var _cont_sq = 'line1 \\\nd_996.unsafe_ptr()'\n"
+      assert de_src =~ "            var _cont_crlf = \"line1 \\\r\nd_996.unsafe_ptr()\"\n"
+
+      assert de_src =~
+               "            var _cont_decl = \"line1 \\\n        var d_981 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)\"\n"
+
+      refute de_src =~ "\"A\\\n            B\""
+      refute de_src =~ "'A\\\n            B'"
+      refute de_src =~ "\"A\\\r\n            B\""
+      refute de_src =~ "\"\"\"line1\n            line2\"\"\""
+      refute de_src =~ "'''line1\n            line2'''"
 
       assert de_src =~
                "var d_994 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)"
@@ -624,7 +699,6 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert de_src =~
                "var d_989 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4); _ = len(1, owning=False)"
 
-      # Keyword-arg DeviceBuffer declarations and side-effecting count expressions must remain untouched
       assert de_src =~
                "var d_987 = DeviceBuffer[DType.float32](ctx[], ptr=in_0.unsafe_ptr(), size=4, owning=False)"
 
@@ -640,8 +714,6 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert de_src =~
                "var d_983 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(sizes.pop(), 1), owning=False)"
 
-      # Duplicate variable names where one branch is unconverted must never rewrite either branch
-      # or strip .unsafe_ptr() from either branch.
       assert de_src =~
                "var d_992 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)"
 
@@ -656,6 +728,8 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
 
       assert length(Regex.scan(~r/_ = d_992\.unsafe_ptr\(\)/, de_src)) == 2
       assert length(Regex.scan(~r/_ = d_988\.unsafe_ptr\(\)/, de_src)) == 2
+      assert de_src =~ "_ = d_996.unsafe_ptr()"
+      assert de_src =~ "_ = d_995.unsafe_ptr()"
       assert de_src =~ "_ = d_994.unsafe_ptr()"
       assert de_src =~ "_ = d_993.unsafe_ptr()"
       assert de_src =~ "_ = d_991.unsafe_ptr()"
@@ -666,6 +740,206 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert de_src =~ "_ = d_985.unsafe_ptr()"
       assert de_src =~ "_ = d_984.unsafe_ptr()"
       assert de_src =~ "_ = d_983.unsafe_ptr()"
+      assert de_src =~ "_ = d_982.unsafe_ptr()"
+      assert de_src =~ "_ = d_887.unsafe_ptr()"
+      assert de_src =~ "_ = d_886.unsafe_ptr()"
+
+      # Direct reference to compiler-emitted d_0 inside custom gpu_launch forces d_0 into
+      # needs_dbuf so d_0 stays a DeviceBuffer while unreferenced d_1 still eliminates.
+      custom_ref_d0 = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "launch_ref_d0",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def ref_d0_k(x: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + 1.0
+          """,
+          gpu_launch: """
+          ctx[].enqueue_function[ref_d0_k](d_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)
+          """,
+          fallback: fn t -> Nx.add(t, 1.0) end
+        )
+      end
+
+      ref_d0_src = DarkFlameMaster.to_mojo(custom_ref_d0, [Nx.template({4}, :f32)], device: :gpu)
+      assert ref_d0_src =~ ~r/var d_0 = DeviceBuffer\[DType\.float32\]\(ctx\[\],/
+
+      assert ref_d0_src =~
+               "var in_0 = DeviceBuffer[DType.float32](ctx[], d_0.unsafe_ptr(), 4, owning=False)"
+
+      assert ref_d0_src =~ "var out_0 = DeviceBuffer[DType.float32](ctx[], d_1, 4, owning=False)"
+      refute ref_d0_src =~ ~r/var d_1 = DeviceBuffer\[/
+
+      # Nested :cond branch with custom gpu_launch preserves multiline string indentation
+      # and isolates local DeviceBuffer declarations from view elimination.
+      custom_ref_d0_cond = fn pred, x ->
+        Nx.Defn.Expr.cond(
+          [
+            {pred,
+             DarkFlameMaster.mojo_kernel([x],
+               name: "launch_ref_d0_cond",
+               output: Nx.template({4}, :f32),
+               gpu: """
+               def ref_d0_cond_k(x: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+                   var tid = Int(thread_idx.x)
+                   if tid < 4:
+                       dst[unsafe_offset=tid] = x[unsafe_offset=tid] + 1.0
+               """,
+               gpu_launch: """
+               var _cond_str = "A\\
+               B"
+               var _cond_tq = \"\"\"line1
+               line2\"\"\"
+               _ = _cond_str
+               _ = _cond_tq
+               var d_887 = DeviceBuffer[DType.float32](ctx[], d_1.unsafe_ptr(), 4, owning=False)
+               ctx[].enqueue_function[ref_d0_cond_k](d_887.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)
+               """,
+               fallback: fn t -> Nx.add(t, 1.0) end
+             )}
+          ],
+          Nx.add(x, 2.0)
+        )
+      end
+
+      cond_src =
+        DarkFlameMaster.to_mojo(
+          custom_ref_d0_cond,
+          [Nx.template({}, :u8), Nx.template({4}, :f32)],
+          device: :gpu
+        )
+
+      assert cond_src =~ ~r/var d_1 = DeviceBuffer\[DType\.float32\]\(ctx\[\],/
+      assert cond_src =~ "var _cond_str = \"A\\\nB\"\n"
+      assert cond_src =~ "var _cond_tq = \"\"\"line1\nline2\"\"\"\n"
+
+      assert cond_src =~
+               "var d_887 = DeviceBuffer[DType.float32](ctx[], d_1.unsafe_ptr(), 4, owning=False)"
+
+      # Compiler-only graphs without user gpu_launch still eliminate unneeded DeviceBuffers
+      compiler_only_fn = fn x ->
+        x |> Nx.multiply(2.0) |> Nx.reshape({2, 2}) |> Nx.add(1.0)
+      end
+
+      co_src = DarkFlameMaster.to_mojo(compiler_only_fn, [Nx.template({4}, :f32)], device: :gpu)
+      refute co_src =~ ~r/var d_\d+ = DeviceBuffer\[/
+      refute co_src =~ ~r/\bd_\d+\.unsafe_ptr\(\)/
+    end
+
+    @tag :gpu
+    test "custom gpu_launch preserves local DeviceBuffer side effects, d_0 refs, and multiline strings on GPU" do
+      launch_body =
+        Enum.join(
+          [
+            "var s_dq = \"A\\\nB\"",
+            "var s_sq = 'A\\\nB'",
+            "var s_crlf = \"A\\\r\nB\"",
+            "var s_tq = \"\"\"line1\nline2\"\"\"",
+            "var s_tsq = '''line1\nline2'''",
+            "var s_esc = \"A\\\\\\\"\\\nB\"",
+            "var eq_ok: Int32 = 1 if (s_dq == \"AB\" and s_sq == \"AB\" and s_crlf == \"AB\" and s_tq == \"line1\\nline2\" and s_tsq == \"line1\\nline2\") else 0",
+            "var calls: Int32 = 0",
+            "def max(a: Int, b: Int) {mut calls} -> Int:",
+            "    calls += 1",
+            "    return a if a >= b else b",
+            "var d_887 = DeviceBuffer[DType.float32](ctx[], d_0.unsafe_ptr(), max(8, 8), owning=False)",
+            "ctx[].enqueue_function[launch_live_k](d_887.unsafe_ptr(), out_0.unsafe_ptr(), Int32(s_dq.byte_length()), Int32(s_sq.byte_length()), Int32(s_crlf.byte_length()), Int32(s_tq.byte_length()), Int32(s_tsq.byte_length()), Int32(s_esc.byte_length()), eq_ok, calls, grid_dim=1, block_dim=8)"
+          ],
+          "\n"
+        )
+
+      live_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "launch_live_verbatim_and_strings",
+          output: Nx.template({8}, :f32),
+          gpu: """
+          def launch_live_k(
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              l_dq: Int32,
+              l_sq: Int32,
+              l_crlf: Int32,
+              l_tq: Int32,
+              l_tsq: Int32,
+              l_esc: Int32,
+              eq_ok: Int32,
+              calls: Int32,
+          ):
+              var tid = Int(thread_idx.x)
+              if tid == 0:
+                  dst[unsafe_offset=0] = x[unsafe_offset=0] + Float32(l_dq)
+              elif tid == 1:
+                  dst[unsafe_offset=1] = x[unsafe_offset=1] + Float32(l_sq)
+              elif tid == 2:
+                  dst[unsafe_offset=2] = x[unsafe_offset=2] + Float32(l_crlf)
+              elif tid == 3:
+                  dst[unsafe_offset=3] = x[unsafe_offset=3] + Float32(l_tq)
+              elif tid == 4:
+                  dst[unsafe_offset=4] = x[unsafe_offset=4] + Float32(l_tsq)
+              elif tid == 5:
+                  dst[unsafe_offset=5] = x[unsafe_offset=5] + Float32(l_esc)
+              elif tid == 6:
+                  dst[unsafe_offset=6] = Float32(eq_ok)
+              elif tid == 7:
+                  dst[unsafe_offset=7] = Float32(calls)
+          """,
+          gpu_launch: launch_body,
+          fallback: fn t -> t end
+        )
+      end
+
+      x = Nx.tensor([10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 0.0, 0.0], type: :f32)
+      got = DarkFlameMaster.jit(live_fn, device: :gpu).(x)
+      assert Nx.to_flat_list(got) == [12.0, 22.0, 32.0, 51.0, 61.0, 64.0, 1.0, 1.0]
+
+      # Also verify string continuations and local DeviceBuffer inside a nested :cond branch on GPU
+      cond_launch_body =
+        Enum.join(
+          [
+            "var s_dq = \"A\\\nB\"",
+            "var s_tq = \"\"\"line1\nline2\"\"\"",
+            "ctx[].enqueue_function[cond_str_k](d_1.unsafe_ptr(), out_0.unsafe_ptr(), Int32(s_dq.byte_length()), Int32(s_tq.byte_length()), grid_dim=1, block_dim=2)"
+          ],
+          "\n"
+        )
+
+      cond_live_fn = fn pred, x2 ->
+        Nx.Defn.Expr.cond(
+          [
+            {pred,
+             DarkFlameMaster.mojo_kernel([x2],
+               name: "launch_cond_live_strings",
+               output: Nx.template({2}, :f32),
+               gpu: """
+               def cond_str_k(
+                   x: Pointer[Float32, MutAnyOrigin],
+                   dst: Pointer[Float32, MutAnyOrigin],
+                   l_dq: Int32,
+                   l_tq: Int32,
+               ):
+                   var tid = Int(thread_idx.x)
+                   if tid == 0:
+                       dst[unsafe_offset=0] = x[unsafe_offset=0] + Float32(l_dq)
+                   elif tid == 1:
+                       dst[unsafe_offset=1] = x[unsafe_offset=1] + Float32(l_tq)
+               """,
+               gpu_launch: cond_launch_body,
+               fallback: fn t -> t end
+             )}
+          ],
+          x2
+        )
+      end
+
+      got_cond =
+        DarkFlameMaster.jit(cond_live_fn, device: :gpu).(
+          Nx.tensor(1, type: :u8),
+          Nx.tensor([100.0, 200.0], type: :f32)
+        )
+
+      assert Nx.to_flat_list(got_cond) == [102.0, 211.0]
     end
   end
 

@@ -41,10 +41,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kernel_defs, launch_stmts} = deduplicate_gpu_kernels(kernel_defs, launch_stmts)
     {launch_stmts, dispatch_dedup_defs} = deduplicate_gpu_host_launches(launch_stmts, graph.nodes)
 
+    rendered_launches = Enum.map_join(launch_stmts, "\n", &render_launch_doc/1)
+
     launches_blob =
       if dispatch_dedup_defs == "",
-        do: Enum.join(launch_stmts, "\n"),
-        else: Enum.join(launch_stmts, "\n") <> "\n" <> dispatch_dedup_defs
+        do: rendered_launches,
+        else: rendered_launches <> "\n" <> dispatch_dedup_defs
 
     helper_kernels =
       [
@@ -1975,7 +1977,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     if map_size(rename_map) == 0 do
       {kept_defs, launch_stmts}
     else
-      rewritten_launches = Enum.map(launch_stmts, &rewrite_gpu_kernel_names(&1, rename_map))
+      rewritten_launches =
+        Enum.map(
+          launch_stmts,
+          &map_compiler_chunks(&1, fn s -> rewrite_gpu_kernel_names(s, rename_map) end)
+        )
+
       {kept_defs, rewritten_launches}
     end
   end
@@ -2135,6 +2142,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {rewritten_stmts, dispatch_defs}
   end
+
+  defp analyze_gpu_host_launch(stmt, _all_nodes) when is_list(stmt), do: :skip
 
   defp analyze_gpu_host_launch(stmt, all_nodes) do
     heavy? =
@@ -2538,13 +2547,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "        var d_#{tmp.node_id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{off}).unsafe_bitcast[#{sc}](), #{cnt}, owning=False)"
       end)
 
-    raw_launches =
+    raw_launch_chunks =
       launch_stmts
-      |> Enum.reject(&(&1 == ""))
+      |> join_launch_docs("\n")
+      |> launch_chunks()
+
+    compiler_launch_blob =
+      raw_launch_chunks
+      |> Enum.flat_map(fn
+        {:compiler, text} -> [text]
+        {:user_launch, _} -> []
+      end)
       |> Enum.join("\n")
 
     buf_decl_blob =
-      [in_views, out_views, primary_out_aliases, temp_views, raw_launches]
+      [in_views, out_views, primary_out_aliases, temp_views, compiler_launch_blob]
       |> Enum.join("\n")
 
     device_buf_vars =
@@ -2558,7 +2575,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "        var _fp_#{idx} = Pointer[type_of(ctx[].compile_function[#{k}]()), MutAnyOrigin](unsafe_from_address=Int(st[]._fn_#{idx}))"
       end)
 
-    launches = rewrite_cached_launches(raw_launches, cached_kernels, device_buf_vars)
+    launch_chunks_rewritten =
+      Enum.map(raw_launch_chunks, fn
+        {:compiler, text} ->
+          {:compiler, rewrite_cached_launches(text, cached_kernels, device_buf_vars)}
+
+        {:user_launch, raw} ->
+          {:user_launch, raw}
+      end)
 
     extra_d2d_copies =
       graph.outputs
@@ -2589,7 +2613,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         in_views,
         primary_out_aliases,
         temp_views,
-        launches,
+        launch_chunks_rewritten,
         extra_d2d_copies
       )
 
@@ -2666,20 +2690,73 @@ defmodule DarkFlameMaster.Codegen.GPU do
     """
   end
 
+  defp launch_chunks(""), do: []
+  defp launch_chunks(str) when is_binary(str), do: [{:compiler, str}]
+  defp launch_chunks(chunks) when is_list(chunks), do: chunks
+
+  defp launch_doc_empty?(""), do: true
+  defp launch_doc_empty?([]), do: true
+  defp launch_doc_empty?(_), do: false
+
+  defp has_user_launch?(chunks) when is_list(chunks),
+    do: Enum.any?(chunks, &match?({:user_launch, _}, &1))
+
+  defp has_user_launch?(_), do: false
+
+  defp render_launch_doc(str) when is_binary(str), do: str
+
+  defp render_launch_doc(chunks) when is_list(chunks) do
+    chunks
+    |> Enum.map(fn {_tag, text} -> text end)
+    |> IO.iodata_to_binary()
+  end
+
+  defp map_compiler_chunks(str, fun) when is_binary(str), do: fun.(str)
+
+  defp map_compiler_chunks(chunks, fun) when is_list(chunks) do
+    Enum.map(chunks, fn
+      {:compiler, text} -> {:compiler, fun.(text)}
+      {:user_launch, raw} -> {:user_launch, raw}
+    end)
+  end
+
+  defp join_launch_docs(docs, sep) do
+    non_empty = Enum.reject(docs, &launch_doc_empty?/1)
+
+    if Enum.any?(non_empty, &has_user_launch?/1) do
+      non_empty
+      |> Enum.map(&launch_chunks/1)
+      |> Enum.intersperse([{:compiler, sep}])
+      |> List.flatten()
+      |> coalesce_launch_chunks()
+    else
+      Enum.map_join(non_empty, sep, &render_launch_doc/1)
+    end
+  end
+
+  defp coalesce_launch_chunks(chunks) do
+    chunks
+    |> Enum.reject(fn {_tag, text} -> text == "" end)
+    |> Enum.reduce([], fn
+      {:compiler, b}, [{:compiler, a} | rest] -> [{:compiler, a <> b} | rest]
+      chunk, acc -> [chunk | acc]
+    end)
+    |> Enum.reverse()
+  end
+
   defp eliminate_unneeded_device_buffers(
          in_views,
          primary_out_aliases,
          temp_views,
-         launches,
+         launch_chunks,
          extra_d2d_copies
        ) do
-    # Match only convertible `var d_<id> = DeviceBuffer[...](ctx[], ptr, cnt, owning=False)`
-    # lines outside strings/comments and without quotes/hashes in args_str.
+    # Match only compiler-emitted `var d_<id> = DeviceBuffer[...](ctx[], ptr, cnt, owning=False)`
+    # lines. Raw user `gpu_launch` chunks (`{:user_launch, raw}`) are never rewritten and instead
+    # conservatively pin every `d_<id>` identifier they reference in `needs_dbuf`.
     decl_re =
       ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\(?:\r\n|[\s\S])|[^"\\\n])*"|'(?:\\(?:\r\n|[\s\S])|[^'\\\n])*'|#[^\n]*|^([ \t]*var[ \t]+)(d_\d+)[ \t]*=[ \t]*DeviceBuffer\[[^\]]+\]\(ctx\[\],[ \t]*([^\n\r#"']+?),[ \t]*owning=False\)([ \t]*(?:#[^\n\r]*)?\r?)$/m
 
-    # Find every d_<id> variable that is ever used as a DeviceBuffer (i.e. NOT followed by .unsafe_ptr())
-    # outside of its own convertible `var d_<id> = DeviceBuffer[..., owning=False)` declaration LHS.
     strip_decl_lhs = fn src ->
       matches = Regex.scan(decl_re, src, return: :index)
 
@@ -2711,23 +2788,40 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end
     end
 
+    compiler_launch_parts =
+      for {:compiler, text} <- launch_chunks, do: text
+
+    user_launch_dbufs =
+      launch_chunks
+      |> Enum.flat_map(fn
+        {:user_launch, raw} ->
+          Regex.scan(~r/\bd_\d+\b/, raw) |> Enum.map(fn [name] -> name end)
+
+        {:compiler, _} ->
+          []
+      end)
+      |> MapSet.new()
+
     use_blob =
-      [
-        strip_decl_lhs.(in_views),
-        strip_decl_lhs.(primary_out_aliases),
-        strip_decl_lhs.(temp_views),
-        strip_decl_lhs.(launches),
-        extra_d2d_copies
-      ]
+      ([
+         strip_decl_lhs.(in_views),
+         strip_decl_lhs.(primary_out_aliases),
+         strip_decl_lhs.(temp_views)
+       ] ++
+         Enum.map(compiler_launch_parts, strip_decl_lhs) ++
+         [extra_d2d_copies])
       |> Enum.join("\n")
+
+    compiler_launch_blob = Enum.join(compiler_launch_parts, "\n")
 
     needs_dbuf =
       Regex.scan(~r/(?<![A-Za-z0-9_.])(d_\d+)\b(?!\.unsafe_ptr\(\))/, use_blob)
       |> MapSet.new(fn [_, name] -> name end)
+      |> MapSet.union(user_launch_dbufs)
       |> MapSet.union(
         Regex.scan(
           ~r/Int\((d_\d+)\.unsafe_ptr\(\)\)\s*(?:==|!=)\s*Int\((d_\d+)\.unsafe_ptr\(\)\)/,
-          launches
+          compiler_launch_blob
         )
         |> Enum.flat_map(fn [_, a, b] -> [a, b] end)
         |> MapSet.new()
@@ -2790,14 +2884,30 @@ defmodule DarkFlameMaster.Codegen.GPU do
       rewrite_decl.(primary_out_aliases, converted, unconverted)
 
     {temp_views, converted, unconverted} = rewrite_decl.(temp_views, converted, unconverted)
-    {launches, converted, unconverted} = rewrite_decl.(launches, converted, unconverted)
+
+    {launch_chunks, {converted, unconverted}} =
+      Enum.map_reduce(launch_chunks, {converted, unconverted}, fn
+        {:compiler, text}, {conv, unconv} ->
+          {rewritten, conv2, unconv2} = rewrite_decl.(text, conv, unconv)
+          {{:compiler, rewritten}, {conv2, unconv2}}
+
+        {:user_launch, raw}, acc ->
+          {{:user_launch, raw}, acc}
+      end)
 
     safe_converted = MapSet.difference(converted, unconverted)
 
     in_views = strip_unsafe_ptr.(in_views, safe_converted)
     primary_out_aliases = strip_unsafe_ptr.(primary_out_aliases, safe_converted)
     temp_views = strip_unsafe_ptr.(temp_views, safe_converted)
-    launches = strip_unsafe_ptr.(launches, safe_converted)
+
+    launches =
+      launch_chunks
+      |> Enum.map(fn
+        {:compiler, text} -> strip_unsafe_ptr.(text, safe_converted)
+        {:user_launch, raw} -> raw
+      end)
+      |> IO.iodata_to_binary()
 
     {in_views, primary_out_aliases, temp_views, launches}
   end
@@ -2809,7 +2919,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp do_split_first_arg(<<>>, 0, 0, 0, first, acc) when is_binary(first) do
     second = acc |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()
 
-    if first != "" and not String.starts_with?(first, "*") and pure_int_count_expr?(second) do
+    if first != "" and second != "" do
       {:ok, first}
     else
       :error
@@ -2817,34 +2927,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp do_split_first_arg(<<>>, _p, _b, _br, _first, _acc), do: :error
-
-  defp do_split_first_arg(<<"\"\"\"", rest::binary>>, p, b, br, first, acc) do
-    case consume_triple_quoted(rest, "\"\"\"", ["\"\"\"" | acc]) do
-      {:ok, after_str, acc2} -> do_split_first_arg(after_str, p, b, br, first, acc2)
-      :error -> :error
-    end
-  end
-
-  defp do_split_first_arg(<<"'''", rest::binary>>, p, b, br, first, acc) do
-    case consume_triple_quoted(rest, "'''", ["'''" | acc]) do
-      {:ok, after_str, acc2} -> do_split_first_arg(after_str, p, b, br, first, acc2)
-      :error -> :error
-    end
-  end
-
-  defp do_split_first_arg(<<"\"", rest::binary>>, p, b, br, first, acc) do
-    case consume_quoted(rest, ?", ["\"" | acc]) do
-      {:ok, after_str, acc2} -> do_split_first_arg(after_str, p, b, br, first, acc2)
-      :error -> :error
-    end
-  end
-
-  defp do_split_first_arg(<<"'", rest::binary>>, p, b, br, first, acc) do
-    case consume_quoted(rest, ?', ["'" | acc]) do
-      {:ok, after_str, acc2} -> do_split_first_arg(after_str, p, b, br, first, acc2)
-      :error -> :error
-    end
-  end
 
   defp do_split_first_arg(<<",", rest::binary>>, 0, 0, 0, nil, acc) do
     first = acc |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()
@@ -2881,198 +2963,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp do_split_first_arg(<<c::utf8, rest::binary>>, p, b, br, first, acc),
     do: do_split_first_arg(rest, p, b, br, first, [<<c::utf8>> | acc])
-
-  defp consume_quoted(<<>>, _q, _acc), do: :error
-  defp consume_quoted(<<?\n, _rest::binary>>, _q, _acc), do: :error
-
-  defp consume_quoted(<<"\\\r\n", rest::binary>>, q, acc),
-    do: consume_quoted(rest, q, ["\r\n", "\\" | acc])
-
-  defp consume_quoted(<<"\\", c::utf8, rest::binary>>, q, acc),
-    do: consume_quoted(rest, q, [<<c::utf8>>, "\\" | acc])
-
-  defp consume_quoted(<<q, rest::binary>>, q, acc),
-    do: {:ok, rest, [<<q>> | acc]}
-
-  defp consume_quoted(<<c::utf8, rest::binary>>, q, acc),
-    do: consume_quoted(rest, q, [<<c::utf8>> | acc])
-
-  defp consume_triple_quoted(<<>>, _delim, _acc), do: :error
-
-  defp consume_triple_quoted(<<"\\", c::utf8, rest::binary>>, delim, acc),
-    do: consume_triple_quoted(rest, delim, [<<c::utf8>>, "\\" | acc])
-
-  defp consume_triple_quoted(<<"\"\"\"", rest::binary>>, "\"\"\"", acc),
-    do: {:ok, rest, ["\"\"\"" | acc]}
-
-  defp consume_triple_quoted(<<"'''", rest::binary>>, "'''", acc),
-    do: {:ok, rest, ["'''" | acc]}
-
-  defp consume_triple_quoted(<<c::utf8, rest::binary>>, delim, acc),
-    do: consume_triple_quoted(rest, delim, [<<c::utf8>> | acc])
-
-  defp pure_int_count_expr?(expr) when is_binary(expr) do
-    case tokenize_pure_int_expr(expr, []) do
-      {:ok, []} ->
-        false
-
-      {:ok, tokens} ->
-        case parse_int_add(tokens) do
-          {:ok, []} -> true
-          _ -> false
-        end
-
-      :error ->
-        false
-    end
-  end
-
-  defp tokenize_pure_int_expr(<<>>, acc), do: {:ok, Enum.reverse(acc)}
-
-  defp tokenize_pure_int_expr(<<c, rest::binary>>, acc) when c in [?\s, ?\t],
-    do: tokenize_pure_int_expr(rest, acc)
-
-  defp tokenize_pure_int_expr(<<"//", rest::binary>>, acc),
-    do: tokenize_pure_int_expr(rest, [:floordiv | acc])
-
-  defp tokenize_pure_int_expr(<<"+", rest::binary>>, acc),
-    do: tokenize_pure_int_expr(rest, [:plus | acc])
-
-  defp tokenize_pure_int_expr(<<"-", rest::binary>>, acc),
-    do: tokenize_pure_int_expr(rest, [:minus | acc])
-
-  defp tokenize_pure_int_expr(<<"*", rest::binary>>, acc),
-    do: tokenize_pure_int_expr(rest, [:mul | acc])
-
-  defp tokenize_pure_int_expr(<<"%", rest::binary>>, acc),
-    do: tokenize_pure_int_expr(rest, [:mod | acc])
-
-  defp tokenize_pure_int_expr(<<"(", rest::binary>>, acc),
-    do: tokenize_pure_int_expr(rest, [:lparen | acc])
-
-  defp tokenize_pure_int_expr(<<")", rest::binary>>, acc),
-    do: tokenize_pure_int_expr(rest, [:rparen | acc])
-
-  defp tokenize_pure_int_expr(<<",", rest::binary>>, acc),
-    do: tokenize_pure_int_expr(rest, [:comma | acc])
-
-  defp tokenize_pure_int_expr(<<c, _::binary>> = bin, acc) when c in ?0..?9 do
-    rest = skip_digits(bin)
-
-    case rest do
-      <<next, _::binary>>
-      when next in ?A..?Z or next in ?a..?z or next == ?_ or next == ?. ->
-        :error
-
-      _ ->
-        tokenize_pure_int_expr(rest, [:int | acc])
-    end
-  end
-
-  defp tokenize_pure_int_expr(<<c, _::binary>> = bin, acc)
-       when c in ?A..?Z or c in ?a..?z or c == ?_ do
-    {ident, rest} = take_ident(bin, [])
-    tokenize_pure_int_expr(rest, [{:ident, ident} | acc])
-  end
-
-  defp tokenize_pure_int_expr(_other, _acc), do: :error
-
-  defp skip_digits(<<c, rest::binary>>) when c in ?0..?9, do: skip_digits(rest)
-  defp skip_digits(rest), do: rest
-
-  defp take_ident(<<c, rest::binary>>, acc)
-       when c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c == ?_,
-       do: take_ident(rest, [c | acc])
-
-  defp take_ident(rest, acc), do: {acc |> Enum.reverse() |> List.to_string(), rest}
-
-  defp parse_int_add(tokens) do
-    case parse_int_mul(tokens) do
-      {:ok, rest} -> parse_int_add_tail(rest)
-      :error -> :error
-    end
-  end
-
-  defp parse_int_add_tail([op | rest]) when op in [:plus, :minus] do
-    case parse_int_mul(rest) do
-      {:ok, rest2} -> parse_int_add_tail(rest2)
-      :error -> :error
-    end
-  end
-
-  defp parse_int_add_tail(tokens), do: {:ok, tokens}
-
-  defp parse_int_mul(tokens) do
-    case parse_int_unary(tokens) do
-      {:ok, rest} -> parse_int_mul_tail(rest)
-      :error -> :error
-    end
-  end
-
-  defp parse_int_mul_tail([op | rest]) when op in [:mul, :floordiv, :mod] do
-    case parse_int_unary(rest) do
-      {:ok, rest2} -> parse_int_mul_tail(rest2)
-      :error -> :error
-    end
-  end
-
-  defp parse_int_mul_tail(tokens), do: {:ok, tokens}
-
-  defp parse_int_unary([op | rest]) when op in [:plus, :minus], do: parse_int_unary(rest)
-  defp parse_int_unary(tokens), do: parse_int_primary(tokens)
-
-  defp parse_int_primary([:int | rest]), do: {:ok, rest}
-
-  defp parse_int_primary([{:ident, "Int"}, :lparen | rest]) do
-    case parse_int_add(rest) do
-      {:ok, [:rparen | rest2]} -> {:ok, rest2}
-      _ -> :error
-    end
-  end
-
-  defp parse_int_primary([{:ident, name}, :lparen | rest]) when name in ["max", "min"] do
-    case parse_int_call_args(rest, 0) do
-      {:ok, count, rest2} when count >= 2 -> {:ok, rest2}
-      _ -> :error
-    end
-  end
-
-  defp parse_int_primary([{:ident, name} | rest])
-       when name not in [
-              "Int",
-              "max",
-              "min",
-              "True",
-              "False",
-              "None",
-              "and",
-              "or",
-              "not",
-              "if",
-              "else",
-              "for",
-              "in",
-              "lambda"
-            ] do
-    {:ok, rest}
-  end
-
-  defp parse_int_primary([:lparen | rest]) do
-    case parse_int_add(rest) do
-      {:ok, [:rparen | rest2]} -> {:ok, rest2}
-      _ -> :error
-    end
-  end
-
-  defp parse_int_primary(_), do: :error
-
-  defp parse_int_call_args(tokens, count) do
-    case parse_int_add(tokens) do
-      {:ok, [:comma | rest]} -> parse_int_call_args(rest, count + 1)
-      {:ok, [:rparen | rest]} -> {:ok, count + 1, rest}
-      _ -> :error
-    end
-  end
 
   defp rewrite_cached_launches(launches, [], _device_buf_vars), do: launches
 
@@ -17808,18 +17698,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
             spec.gpu_launch
           end
 
-        launch_lines =
-          raw_launch
-          |> String.trim()
-          |> String.split("\n")
-          |> Enum.map(&("            " <> &1))
-
-        body =
+        header =
           Enum.join(
-            ["        if True:"] ++
-              in_binds ++ out_binds ++ scalar_binds ++ dyn_binds ++ launch_lines,
+            ["        if True:"] ++ in_binds ++ out_binds ++ scalar_binds ++ dyn_binds,
             "\n"
           )
+
+        indented_user = raw_launch |> String.trim() |> indent_mojo_block("            ")
+
+        body =
+          if indented_user == "" do
+            header
+          else
+            [{:compiler, header <> "\n"}, {:user_launch, indented_user}]
+          end
 
         {kernel_def, body}
       else
@@ -17961,10 +17853,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         end
       end
 
-    launch =
-      (zero_stmts ++ [launch_core])
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n")
+    launch = join_launch_docs(zero_stmts ++ [launch_core], "\n")
 
     {full_kernel_def, launch}
   end
@@ -20200,16 +20089,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
       emit_gpu_cond_chain(rest, else_sub, out_ids, all_nodes, scratch, cg_ctx, depth + 1)
 
     launch =
-      [
-        indent_gpu_block(p_launch, pad),
-        indent_gpu_block(pred_read, pad),
-        "#{pad}        if #{truthy_cond}:",
-        indent_gpu_block(b_launch, pad <> "    "),
-        "#{pad}        else:",
-        e_launch
-      ]
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n")
+      join_launch_docs(
+        [
+          indent_gpu_block(p_launch, pad),
+          indent_gpu_block(pred_read, pad),
+          "#{pad}        if #{truthy_cond}:",
+          indent_gpu_block(b_launch, pad <> "    "),
+          "#{pad}        else:",
+          e_launch
+        ],
+        "\n"
+      )
 
     {pk_list ++ bk_list ++ ek_list, launch}
   end
@@ -20260,24 +20150,26 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     loop_body =
-      [
-        indent_gpu_block(cond_launch, "    "),
-        cond_read,
-        indent_gpu_block(body_launch, "    "),
-        indent_gpu_block(step_copies, "    ")
-      ]
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n")
+      join_launch_docs(
+        [
+          indent_gpu_block(cond_launch, "    "),
+          cond_read,
+          indent_gpu_block(body_launch, "    "),
+          indent_gpu_block(step_copies, "    ")
+        ],
+        "\n"
+      )
 
     launch =
-      [
-        init_copies,
-        "        while True:",
-        loop_body,
-        out_copies
-      ]
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n")
+      join_launch_docs(
+        [
+          init_copies,
+          "        while True:",
+          loop_body,
+          out_copies
+        ],
+        "\n"
+      )
 
     kernels = (ck_list ++ bk_list) |> Enum.reject(&(&1 == "")) |> Enum.join("\n\n")
     {kernels, launch}
@@ -20331,11 +20223,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.join("\n")
 
     launch =
-      [stage_launch, copies]
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n")
-      |> case do
+      case join_launch_docs([stage_launch, copies], "\n") do
         "" -> "        pass"
+        [] -> "        pass"
         code -> code
       end
 
@@ -20348,7 +20238,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.map(&emit_stage_kernel(&1, all_nodes, scratch, cg_ctx))
       |> Enum.unzip()
 
-    {k_list, l_list |> Enum.reject(&(&1 == "")) |> Enum.join("\n")}
+    {k_list, join_launch_docs(l_list, "\n")}
   end
 
   defp emit_gpu_d2d_copy(same_id, same_id, _size), do: ""
@@ -20363,15 +20253,174 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp indent_gpu_block("", _prefix), do: ""
+  defp indent_gpu_block([], _prefix), do: []
   defp indent_gpu_block(code, ""), do: code
 
-  defp indent_gpu_block(code, prefix) do
+  defp indent_gpu_block(chunks, prefix) when is_list(chunks) do
+    Enum.map(chunks, fn
+      {:compiler, text} -> {:compiler, indent_gpu_block_compiler(text, prefix)}
+      {:user_launch, text} -> {:user_launch, indent_mojo_block(text, prefix)}
+    end)
+  end
+
+  defp indent_gpu_block(code, prefix) when is_binary(code) do
+    indent_gpu_block_compiler(code, prefix)
+  end
+
+  defp indent_gpu_block_compiler(code, prefix) do
     code
     |> String.split("\n")
     |> Enum.map_join("\n", fn
       "" -> ""
       line -> prefix <> line
     end)
+  end
+
+  defp indent_mojo_block("", _indent), do: ""
+  defp indent_mojo_block(code, ""), do: code
+
+  defp indent_mojo_block(code, indent) when is_binary(code) and is_binary(indent) do
+    do_indent_mojo(code, :code, indent, true, [])
+  end
+
+  defp do_indent_mojo(<<>>, _state, _indent, _line_start?, acc) do
+    acc |> Enum.reverse() |> IO.iodata_to_binary()
+  end
+
+  defp do_indent_mojo(<<"\r\n", rest::binary>>, :code, indent, true, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\r\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\n", rest::binary>>, :code, indent, true, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\n" | acc])
+  end
+
+  defp do_indent_mojo(bin, :code, indent, true, acc) do
+    do_indent_mojo(bin, :code, indent, false, [indent | acc])
+  end
+
+  defp do_indent_mojo(<<"\r\n", rest::binary>>, :code, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\r\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\n", rest::binary>>, :code, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"#", rest::binary>>, :code, indent, false, acc) do
+    do_indent_mojo(rest, :comment, indent, false, ["#" | acc])
+  end
+
+  defp do_indent_mojo(<<"\"\"\"", rest::binary>>, :code, indent, false, acc) do
+    do_indent_mojo(rest, :triple_double, indent, false, ["\"\"\"" | acc])
+  end
+
+  defp do_indent_mojo(<<"'''", rest::binary>>, :code, indent, false, acc) do
+    do_indent_mojo(rest, :triple_single, indent, false, ["'''" | acc])
+  end
+
+  defp do_indent_mojo(<<"\"", rest::binary>>, :code, indent, false, acc) do
+    do_indent_mojo(rest, :double_quote, indent, false, ["\"" | acc])
+  end
+
+  defp do_indent_mojo(<<"'", rest::binary>>, :code, indent, false, acc) do
+    do_indent_mojo(rest, :single_quote, indent, false, ["'" | acc])
+  end
+
+  defp do_indent_mojo(<<ch, rest::binary>>, :code, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, false, [<<ch>> | acc])
+  end
+
+  defp do_indent_mojo(<<"\r\n", rest::binary>>, :comment, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\r\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\n", rest::binary>>, :comment, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\n" | acc])
+  end
+
+  defp do_indent_mojo(<<ch, rest::binary>>, :comment, indent, false, acc) do
+    do_indent_mojo(rest, :comment, indent, false, [<<ch>> | acc])
+  end
+
+  defp do_indent_mojo(<<"\\\r\n", rest::binary>>, :double_quote, indent, false, acc) do
+    do_indent_mojo(rest, :double_quote, indent, false, ["\\\r\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\\\n", rest::binary>>, :double_quote, indent, false, acc) do
+    do_indent_mojo(rest, :double_quote, indent, false, ["\\\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\\", ch, rest::binary>>, :double_quote, indent, false, acc) do
+    do_indent_mojo(rest, :double_quote, indent, false, [<<"\\", ch>> | acc])
+  end
+
+  defp do_indent_mojo(<<"\"", rest::binary>>, :double_quote, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, false, ["\"" | acc])
+  end
+
+  defp do_indent_mojo(<<ch, rest::binary>>, :double_quote, indent, false, acc) do
+    do_indent_mojo(rest, :double_quote, indent, false, [<<ch>> | acc])
+  end
+
+  defp do_indent_mojo(<<"\\\r\n", rest::binary>>, :single_quote, indent, false, acc) do
+    do_indent_mojo(rest, :single_quote, indent, false, ["\\\r\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\\\n", rest::binary>>, :single_quote, indent, false, acc) do
+    do_indent_mojo(rest, :single_quote, indent, false, ["\\\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\\", ch, rest::binary>>, :single_quote, indent, false, acc) do
+    do_indent_mojo(rest, :single_quote, indent, false, [<<"\\", ch>> | acc])
+  end
+
+  defp do_indent_mojo(<<"'", rest::binary>>, :single_quote, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, false, ["'" | acc])
+  end
+
+  defp do_indent_mojo(<<ch, rest::binary>>, :single_quote, indent, false, acc) do
+    do_indent_mojo(rest, :single_quote, indent, false, [<<ch>> | acc])
+  end
+
+  defp do_indent_mojo(<<"\\\r\n", rest::binary>>, :triple_double, indent, false, acc) do
+    do_indent_mojo(rest, :triple_double, indent, false, ["\\\r\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\\\n", rest::binary>>, :triple_double, indent, false, acc) do
+    do_indent_mojo(rest, :triple_double, indent, false, ["\\\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\\", ch, rest::binary>>, :triple_double, indent, false, acc) do
+    do_indent_mojo(rest, :triple_double, indent, false, [<<"\\", ch>> | acc])
+  end
+
+  defp do_indent_mojo(<<"\"\"\"", rest::binary>>, :triple_double, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, false, ["\"\"\"" | acc])
+  end
+
+  defp do_indent_mojo(<<ch, rest::binary>>, :triple_double, indent, false, acc) do
+    do_indent_mojo(rest, :triple_double, indent, false, [<<ch>> | acc])
+  end
+
+  defp do_indent_mojo(<<"\\\r\n", rest::binary>>, :triple_single, indent, false, acc) do
+    do_indent_mojo(rest, :triple_single, indent, false, ["\\\r\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\\\n", rest::binary>>, :triple_single, indent, false, acc) do
+    do_indent_mojo(rest, :triple_single, indent, false, ["\\\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\\", ch, rest::binary>>, :triple_single, indent, false, acc) do
+    do_indent_mojo(rest, :triple_single, indent, false, [<<"\\", ch>> | acc])
+  end
+
+  defp do_indent_mojo(<<"'''", rest::binary>>, :triple_single, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, false, ["'''" | acc])
+  end
+
+  defp do_indent_mojo(<<ch, rest::binary>>, :triple_single, indent, false, acc) do
+    do_indent_mojo(rest, :triple_single, indent, false, [<<ch>> | acc])
   end
 
   ## Group-Wise W4A16 / W8A16 Quantization (GPU Scratch, Emitters & Kernels)
