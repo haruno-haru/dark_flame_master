@@ -7,10 +7,107 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
 
   @root Path.expand("..", __DIR__)
 
+  # Pinned SHA-256 digests of raw emitted Mojo source (L3) for all 58 host-independent
+  # CPU golden cases. Pure UTF-8 Mojo output has zero Elixir/OTP/OS/CPU host probes
+  # (target specialization is emitted via Mojo `comptime if CompilationTarget.*`).
+  @cpu_l3_baseline_sha256 %{
+    eager_fill_1d_cpu: "5192a0628db9d5598ffb4d96c8859ca804a8cc40c22324f2dec70607cdfb8253",
+    eager_unary_cpu: "bb55ae7ece9af95d9ee4a9965821828f2080e21b7396adc56511f8d3cfb0268a",
+    eager_unary_donate_cpu: "7364913c0e097bcd7150555e58a09c5b030d93a082d117cbf14f2f9ce8954066",
+    eager_binary_same_cpu: "996563cd1c087005ea3682d38e6632dbdea6903070f61e99b7f7b39b9d54b40b",
+    eager_binary_same_donate_cpu:
+      "eb38d6267589d818c1115037b81af1d9bf8463cd2dc199142a5293f63ff54ede",
+    eager_binary_scalar_rhs_cpu:
+      "feaf0f11f2f328fe8f7beb0cb1238a2d5d1eb55a3e1bdef6dc0f20f9315d0bf7",
+    eager_binary_scalar_lhs_cpu:
+      "e3e68dd91c1875a01ed50855c42412358e939481cba76cddaacd2124270274ae",
+    eager_binary_bcast3d_rhs_cpu:
+      "7dfde39dd1096d95051f6195bb5f203ef35f87f3a104ab234227244a38c3167c",
+    eager_binary_bcast3d_lhs_cpu:
+      "2099d540e8eed58ad70a7a6e210529d543e3fa65508114165ee170fa659452b6",
+    eager_binary_outer_bcast_cpu:
+      "ebff93a41f199fea9830f2e51acfede503483f926fc77a5d099da0044892426d",
+    eager_binary_outer_bcast_rev_cpu:
+      "9a7996f86f6bb6157f1778d4e33be54a87da8e588d3b4d7545c6526f2111b29f",
+    eager_clip_cpu: "ba958de50031b6c8e0596633df0a0359941235a6c2450fa9048492e472403aa7",
+    eager_clip_donate_cpu: "ba958de50031b6c8e0596633df0a0359941235a6c2450fa9048492e472403aa7",
+    eager_select_cpu: "016c0834eb01c6ab943f4cd424210a0c6605a16454b56e537c519c7843756b5a",
+    eager_slice_3d_cpu: "3efad856e06643b2795859d6afa88f57446240dd5a8e5cc2c807c220b49afcae",
+    eager_concat_3d_cpu: "434f2ca75d7e88430a044665c4e056a04d56165e2b2bed0d0b14f47fa1280746",
+    eager_reverse_3d_cpu: "3e737ec85b7db1fc57e339956401f61de8f9b258f0abd5798c30a39bc1426f67",
+    eager_cumscan_3d_sum_cpu: "5913194c74ebad3deb4e6427790d5e6c94db2614939ad043eb7ca9f770eb00d4",
+    eager_cumscan_3d_max_rev_cpu:
+      "f80f25e4200e82687d4fa8ba50eddf956ba84eae90af4bd4e244b37ed5f67c64",
+    eager_transpose_2d_cpu: "c45bf2825153e42ce081813ecb190871603e33ec78c09247fb83f7875d266d21",
+    eager_transpose_3d_cpu: "7c17e14369b0a89516e2572dc350825c4c1851517d7b89acb24b8b312c2a46f2",
+    eager_reduce_1d_sum_cpu: "4a6724976cfa4d835ea43722b2c04860955f04b9454fa752fc94b63d6cae8546",
+    eager_reduce_1d_s64_max_cpu:
+      "bc003489422ed43d9af6fe51ed1d9a17d9c7261f8c35ca6b1f1253d2d623eb97",
+    eager_reduce_3d_min_cpu: "c092d01b7f96340e3dbfae41754ea619790ca9552f0e8b3f52b698b97b158270",
+    eager_arg_reduce_1d_cpu: "0cc1c41b62465540927025f750ad22dd54b56774132938c9061d4694de47a374",
+    eager_arg_reduce_3d_cpu: "dc705c8f788466cd69c33d59b93c37abc59a54f8441fa7ff15c09fd80c713410",
+    eager_sort_3d_cpu: "b825d3d1ff0ae87d85b118940fb0b2d8be6bd6178b7a8b1d099b2a4d8ab18d32",
+    eager_dot_1d_cpu: "0b62bb272b8ad2e1fa8f3fa9430df1c35b757d5452719e10b31bc1ed97de2270",
+    eager_dot_2d_nn_cpu: "50666e566a35a4e16d200cbea9a0207f658ba23b19263fa704ad52545407e9f3",
+    eager_dot_2d_nt_cpu: "d63e36c5f96a3aeb3154d5cbfe49ca1dbd064d10bc1e01f7df984f936fef8403",
+    eager_dot_2d_tn_cpu: "c831b7b7e44c72f364927d34c27b93d529a51737657171f469d6e29d2116a279",
+    eager_dot_3d_nn_cpu: "3fecc4cbdbd4639453b09888e5a2f39e9c62d9c9ed24b104c1fe346bdc3b23e8",
+    eager_dot_3d_nt_cpu: "e38956e5dfe89d222da89a48d04183eeb904b818af8c3df2b88f9f550a695768",
+    eager_dot_3d_tn_cpu: "c34a05915c7c2d5ba38cbed1bd3d3f86739e84dd9b545bf57c1ba6567d5bb619",
+    eager_fft_cpu: "9fe4569fa826892516e208ec5c2acf4b816bcc88153bf729b71ead4e53355f35",
+    eager_eigh_cpu: "1486d27b036176fc551493d4212fed28df9bd2ed358aa15fd00a1f7869b4c586",
+    elem_multi_out_cpu: "12934b2719a9a928fd9719f72b52674e58b403fef667c653f655cc5eb60831e5",
+    reduce_and_window_cpu: "a8bfba7202b7f0c0f94395115241242b79d5d7168bb0ad98ead3c76a3aed6cea",
+    window_scatter_op_cpu: "3c5e2a7a789d210536c2d5ef235bfd77b1de2f6cafa8544113c618a26149cca2",
+    sort_and_scans_cpu: "c1a797d4ea4329453a0d0a7456cf010ad91c1ba7b7211afaebee594c4302bbe4",
+    indexing_ops_cpu: "33549392c023eca28c738a263db4180c68de35f57d74c8fcb78771c6e4cc8bfb",
+    conv_forward_and_bwd_cpu: "8b35204b43aeacad0520485df057cad44eb91e036d5c862f6d0ce039dee06858",
+    linalg_and_fft_ops_cpu: "3d630fcfe62c80a54184e58bf86cfe8facf8afc2663c22dffea9f2da0a911d11",
+    norms_and_dot_fused_cpu_m0:
+      "49ad937847946293025dc1080defaa1f63bb8b47fefa25ba3ab85f798de0a9ac",
+    norms_and_dot_fused_cpu_m1:
+      "6ab66b55fb0b6dda60f0afcf3ea312f392bca6c5b7a4914979182517f7b201d6",
+    ce_soft_op_cpu: "a315e8cf0302dd75f4151446881606d2a9d302d6144bceb7934ff686a16e95c4",
+    ce_idx_op_cpu: "0b968a59bf037e0db38e8489501b86cf9ddebdf861175b3bf7aa066c981a8a13",
+    rope_standalone_op_cpu: "39fd81b2a78e5c13cf159106cf7bc66c8dbcebab00c701b8a421b50c200ba98c",
+    dense_fp8_bf16_gemm_cpu: "e437c95c68198bbf47f8243d1ccfe51af7e6b6bf00b5567b87333f22d558841e",
+    quant_dense_ops_cpu: "c991a841978238a9163e9e54ffd9c9e050bacb10421e6e8406d56ee425dc8c48",
+    moe_router_and_gather_qmm_decode_cpu:
+      "30e0c7a095f4322461a042cca40af9be8c395707abfaf42c7e6240e6e68bdae9",
+    qwen3_prefill_cpu: "59b7dd316be88e4872245adb4e53f1a0356b24d16a9933c81cee9c7d63bb6d81",
+    qwen3_decode_cpu: "206ac756ee05ccda8f3084cb366dc01beb6dc1cc7214da2dfe4524611279cb0b",
+    qwen3_lm_head_cpu: "ff3a44c8f9a1886702adda506aa0c2e3b50c8e67d09dd6a2f3263a899683ea40",
+    repeated_4layer_mlp_dedup_cpu:
+      "8acaa06379ff93d10a9c09bb02922afdacbd797f517345653aa82a1a0c200e11",
+    dynamic_transformer_step_cpu:
+      "1ebf57bfdbf7045870717151dc2be31248e609f12ec2c348ee7055471db74af4",
+    control_flow_cond_and_while_cpu:
+      "a82886856dccd4171308d43b056ba424f35ee7fabbc59fa1e917b90becc0d7ce",
+    custom_mojo_affine_cpu: "91c798be0ec2f4e48bc87242c60d92700f793fc6299f537afdd3a03ac3a3fca3"
+  }
+
   describe "L1 / L2 / L3 golden corpus determinism and structural invariants" do
-    test "covers all executable CPU and GPU stage tags across the golden corpus" do
+    test "covers exact corpus counts, unique IDs, CPU baseline digests, and all executable stage tags" do
       results = CodegenGolden.snapshot_all()
-      assert length(results) >= 100
+      ids = Enum.map(results, & &1.id)
+
+      assert length(results) == 131
+      assert length(Enum.uniq(ids)) == 131
+      assert Enum.count(results, &(&1.target == :cpu)) == 58
+      assert Enum.count(results, &(&1.target == :gpu)) == 73
+      assert Enum.count(results, &(&1.l1_sha256 != nil)) == 59
+      assert Enum.count(results, &(&1.l2_sha256 != nil)) == 37
+
+      cpu_entries = Enum.filter(results, &(&1.target == :cpu))
+      cpu_ids = MapSet.new(cpu_entries, & &1.id)
+      assert cpu_ids == MapSet.new(Map.keys(@cpu_l3_baseline_sha256))
+
+      for entry <- cpu_entries do
+        expected = Map.fetch!(@cpu_l3_baseline_sha256, entry.id)
+
+        assert entry.l3_sha256 == expected,
+               "CPU golden Mojo digest drifted for #{entry.id}: expected #{expected}, got #{entry.l3_sha256}"
+      end
 
       gpu_tags =
         results
@@ -19,8 +116,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
         |> MapSet.new()
 
       cpu_tags =
-        results
-        |> Enum.filter(&(&1.target == :cpu))
+        cpu_entries
         |> Enum.flat_map(& &1.stage_tags)
         |> MapSet.new()
 
@@ -49,29 +145,41 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       {:ok, host_charlist} = :inet.gethostname()
       hostname = List.to_string(host_charlist)
 
-      for entry <- run1 do
-        mojo = entry.mojo
-        assert is_binary(mojo) and byte_size(mojo) > 0, "Empty Mojo output for #{entry.id}"
+      {total_compiled_refs, total_fn_indices} =
+        Enum.reduce(run1, {0, 0}, fn entry, {refs_acc, fn_acc} ->
+          mojo = entry.mojo
+          assert is_binary(mojo) and byte_size(mojo) > 0, "Empty Mojo output for #{entry.id}"
 
-        # Zero host paths or host leakage in emitted Mojo
-        refute String.contains?(mojo, "/Users/"), "Host path leaked in #{entry.id}"
-        refute String.contains?(mojo, "/home/"), "Host path leaked in #{entry.id}"
-        refute String.contains?(mojo, "/var/folders/"), "Temp path leaked in #{entry.id}"
-        refute String.contains?(mojo, "/tmp/"), "Temp path leaked in #{entry.id}"
+          # Zero host paths or host leakage in emitted Mojo
+          refute String.contains?(mojo, "/Users/"), "Host path leaked in #{entry.id}"
+          refute String.contains?(mojo, "/home/"), "Host path leaked in #{entry.id}"
+          refute String.contains?(mojo, "/var/folders/"), "Temp path leaked in #{entry.id}"
+          refute String.contains?(mojo, "/tmp/"), "Temp path leaked in #{entry.id}"
 
-        if byte_size(hostname) >= 6 do
-          refute String.contains?(mojo, hostname), "Hostname leaked in #{entry.id}"
-        end
+          if byte_size(hostname) >= 6 do
+            refute String.contains?(mojo, hostname), "Hostname leaked in #{entry.id}"
+          end
 
-        if entry.target == :cpu do
-          refute String.contains?(mojo, "List["),
-                 "CPU Mojo output for #{entry.id} contains List[ (breaks zero-runtime standalone AOT)"
-        end
+          if entry.target == :cpu do
+            refute String.contains?(mojo, "List["),
+                   "CPU Mojo output for #{entry.id} contains List[ (breaks zero-runtime standalone AOT)"
 
-        if entry.target == :gpu do
-          assert_gpu_structural_invariants!(entry.id, mojo)
-        end
-      end
+            {refs_acc, fn_acc}
+          else
+            {n_refs, n_fns} = assert_gpu_structural_invariants!(entry.id, mojo)
+
+            if entry.id == :qwen3_prefill_gpu_m0 do
+              assert n_refs > 0, "Expected non-empty GPU compiled_refs in #{entry.id}"
+              assert n_fns > 0, "Expected non-empty GPU _fn_ indices in #{entry.id}"
+            end
+
+            {refs_acc + n_refs, fn_acc + n_fns}
+          end
+        end)
+
+      # Guard against regex patterns silently going vacuous across the GPU corpus.
+      assert total_compiled_refs > 0
+      assert total_fn_indices > 0
     end
   end
 
@@ -101,6 +209,8 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       assert_no_duplicate_tags!(gpu_w, "gpu.ex stage_writes/1")
       assert_no_duplicate_tags!(gpu_r, "gpu.ex stage_reads/1")
       assert_no_duplicate_tags!(gpu_emit, "gpu.ex emit_stage_kernel/4")
+      assert_no_duplicate_tags!(cpu_tree, "cpu.ex emit_stage_tree/3")
+      assert_no_duplicate_tags!(cpu_emit, "cpu.ex emit_stage/3")
 
       host_only = MapSet.new([:io_call, :runtime_call])
       gpu_only = MapSet.new([:qkv_post, :top_k, :weighted_combine])
@@ -122,20 +232,20 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       assert MapSet.union(tag_set(cpu_tree), tag_set(cpu_emit)) == expected_cpu
     end
 
-    test "gpu.ex and donation.ex shared stage_writes/1 and stage_reads/1 bodies are AST-equal" do
+    test "gpu.ex and donation.ex shared stage_writes/1 and stage_reads/1 clauses (heads, guards, bodies) are AST-equal" do
       gpu_path = Path.join(@root, "lib/dark_flame_master/codegen/gpu.ex")
       donation_path = Path.join(@root, "lib/dark_flame_master/donation.ex")
 
       gpu_w = Map.new(CodegenGolden.extract_stage_clauses(gpu_path, :stage_writes, 1))
       don_w = Map.new(CodegenGolden.extract_stage_clauses(donation_path, :stage_writes, 1))
 
-      for {tag, gpu_body} <- gpu_w do
-        don_body = Map.fetch!(don_w, tag)
+      for {tag, gpu_clause} <- gpu_w do
+        don_clause = Map.fetch!(don_w, tag)
 
-        assert gpu_body == don_body,
+        assert gpu_clause == don_clause,
                "stage_writes/1 AST drift between gpu.ex and donation.ex for #{inspect(tag)}:\n" <>
-                 "gpu.ex:      #{Macro.to_string(gpu_body)}\n" <>
-                 "donation.ex: #{Macro.to_string(don_body)}"
+                 "gpu.ex:      #{format_clause(gpu_clause)}\n" <>
+                 "donation.ex: #{format_clause(don_clause)}"
       end
 
       gpu_r = Map.new(CodegenGolden.extract_stage_clauses(gpu_path, :stage_reads, 1))
@@ -147,18 +257,24 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       assert MapSet.size(shared_read_tags) == 46
 
       for tag <- shared_read_tags do
-        gpu_body = Map.fetch!(gpu_r, tag)
-        don_body = Map.fetch!(don_r, tag)
+        gpu_clause = Map.fetch!(gpu_r, tag)
+        don_clause = Map.fetch!(don_r, tag)
 
-        assert gpu_body == don_body,
+        assert gpu_clause == don_clause,
                "stage_reads/1 AST drift between gpu.ex and donation.ex for #{inspect(tag)}:\n" <>
-                 "gpu.ex:      #{Macro.to_string(gpu_body)}\n" <>
-                 "donation.ex: #{Macro.to_string(don_body)}"
+                 "gpu.ex:      #{format_clause(gpu_clause)}\n" <>
+                 "donation.ex: #{format_clause(don_clause)}"
       end
     end
   end
 
   defp tag_set(clauses), do: clauses |> Enum.map(&elem(&1, 0)) |> MapSet.new()
+
+  defp format_clause(%{args: args, guards: guards, body: body}) do
+    args_str = Enum.map_join(args, ", ", &Macro.to_string/1)
+    guard_str = if guards == nil, do: "", else: " when #{Macro.to_string(guards)}"
+    "(#{args_str})#{guard_str} -> #{Macro.to_string(body)}"
+  end
 
   defp assert_no_duplicate_tags!(clauses, label) do
     tags = Enum.map(clauses, &elem(&1, 0))
@@ -195,5 +311,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       assert fn_indices == Enum.to_list(0..(length(fn_indices) - 1)),
              "Non-contiguous cached GPU function indices in #{case_id}: #{inspect(fn_indices)}"
     end
+
+    {length(compiled_refs), length(fn_indices)}
   end
 end

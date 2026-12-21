@@ -518,7 +518,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden.Fixtures do
           var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
           if idx < Int(n):
               dst[unsafe_offset=idx] = x[unsafe_offset=idx] * alpha + beta
-      """g,
+      """,
       cpu: ~MOJO"""
       def golden_affine_cpu(
           x: Pointer[Float32, MutAnyOrigin],
@@ -1209,14 +1209,16 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
   # Alpha-normalize ephemeral BEAM references (e.g. `node.group_id` from `make_ref/0`)
   # in encounter order for L1 `%Graph{}` hashing while keeping L2/L3 completely raw.
+  # Escapes any literal tuple starting with our sentinel tags so encoding is strictly injective,
+  # and sorts map entries using a ref-independent projection before assigning indices.
   defp canonicalize_refs(ref, map) when is_reference(ref) do
     case Map.fetch(map, ref) do
       {:ok, idx} ->
-        {{:__ref__, idx}, map}
+        {{:__dfm_golden_ref__, idx}, map}
 
       :error ->
         idx = map_size(map)
-        {{:__ref__, idx}, Map.put(map, ref, idx)}
+        {{:__dfm_golden_ref__, idx}, Map.put(map, ref, idx)}
     end
   end
 
@@ -1233,7 +1235,12 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   defp canonicalize_refs(m, map) when is_map(m) do
-    entries = m |> Map.to_list() |> Enum.sort_by(&elem(&1, 0))
+    entries =
+      m
+      |> Map.to_list()
+      |> Enum.sort_by(fn {k, v} ->
+        {strip_refs_for_sort(k, map), strip_refs_for_sort(v, map)}
+      end)
 
     {pairs, map} =
       Enum.map_reduce(entries, map, fn {k, v}, acc ->
@@ -1251,10 +1258,49 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
   defp canonicalize_refs(tuple, map) when is_tuple(tuple) do
     {elems, map} = Enum.map_reduce(Tuple.to_list(tuple), map, &canonicalize_refs/2)
-    {List.to_tuple(elems), map}
+
+    case elems do
+      [tag | _] when tag in [:__dfm_golden_ref__, :__dfm_golden_escaped__] ->
+        {{:__dfm_golden_escaped__, List.to_tuple(elems)}, map}
+
+      _ ->
+        {List.to_tuple(elems), map}
+    end
   end
 
   defp canonicalize_refs(other, map), do: {other, map}
+
+  defp strip_refs_for_sort(ref, seen) when is_reference(ref) do
+    case Map.fetch(seen, ref) do
+      {:ok, idx} -> {:__dfm_sort_ref__, idx}
+      :error -> {:__dfm_sort_ref__, :unseen}
+    end
+  end
+
+  defp strip_refs_for_sort(%{__struct__: mod} = struct, seen) do
+    {mod,
+     struct
+     |> Map.from_struct()
+     |> Enum.sort_by(&elem(&1, 0))
+     |> Enum.map(fn {k, v} -> {k, strip_refs_for_sort(v, seen)} end)}
+  end
+
+  defp strip_refs_for_sort(m, seen) when is_map(m) do
+    m
+    |> Map.to_list()
+    |> Enum.map(fn {k, v} -> {strip_refs_for_sort(k, seen), strip_refs_for_sort(v, seen)} end)
+    |> Enum.sort()
+  end
+
+  defp strip_refs_for_sort(list, seen) when is_list(list) do
+    Enum.map(list, &strip_refs_for_sort(&1, seen))
+  end
+
+  defp strip_refs_for_sort(tuple, seen) when is_tuple(tuple) do
+    tuple |> Tuple.to_list() |> Enum.map(&strip_refs_for_sort(&1, seen)) |> List.to_tuple()
+  end
+
+  defp strip_refs_for_sort(other, _seen), do: other
 
   ## AST Stage-Table Census Helpers
 
@@ -1265,7 +1311,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
       Macro.prewalk(ast, [], fn
         {def_kind, _meta, [head, [do: body]]} = node, acc
         when def_kind in [:def, :defp] ->
-          {call, _guards} =
+          {call, guards} =
             case head do
               {:when, _, [inner, guard]} -> {inner, guard}
               other -> {other, nil}
@@ -1275,7 +1321,13 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
             {^fun_name, _, args} when is_list(args) and length(args) == arity ->
               case hd(args) do
                 {tag, _st_var} when is_atom(tag) ->
-                  {node, [{tag, strip_ast_meta(body)} | acc]}
+                  clause_ast = %{
+                    args: strip_ast_meta(args),
+                    guards: strip_ast_meta(guards),
+                    body: strip_ast_meta(body)
+                  }
+
+                  {node, [{tag, clause_ast} | acc]}
 
                 _ ->
                   {node, acc}
