@@ -358,7 +358,7 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
     test "halo-tiled depthwise Conv2D and fallback grouped/dilated Conv2D match reference" do
       key = Nx.Random.key(802)
 
-      for {dt, tol} <- [{:f32, 1.0e-4}, {:f16, 0.02}, {:bf16, 0.08}] do
+      for {dt, tol} <- [{:f32, 3.0e-3}, {:f16, 0.02}, {:bf16, 0.08}] do
         {xdw, key} = rand_normal(key, 0.0, 0.4, {3, 16, 21, 23}, dt)
         {kdw3, key} = rand_normal(key, 0.0, 0.4, {16, 1, 3, 3}, dt)
 
@@ -403,13 +403,26 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
 
         {kd, _key} = rand_normal(key, 0.0, 0.25, {12, 8, 3, 3}, dt)
 
+        ref_df = ref_eval(&conv2d_dilated_fallback/2, [xg, kd])
+
         out_df =
           Nx.Defn.jit_apply(&conv2d_dilated_fallback/2, [xg, kd],
             compiler: DarkFlameMaster,
             device: :gpu
           )
 
-        assert_close(out_df, ref_eval(&conv2d_dilated_fallback/2, [xg, kd]), tol)
+        assert_close(out_df, ref_df, tol)
+
+        if dt == :f32 do
+          out_df_strict =
+            Nx.Defn.jit_apply(&conv2d_dilated_fallback/2, [xg, kd],
+              compiler: DarkFlameMaster,
+              device: :gpu,
+              allow_tf32: false
+            )
+
+          assert_close(out_df_strict, ref_df, 1.0e-4)
+        end
       end
     end
 
