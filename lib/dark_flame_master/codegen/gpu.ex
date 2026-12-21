@@ -127,13 +127,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if(String.contains?(compiler_launches_blob, "_dfm_gpu_f16_to_out["),
           do: emit_gpu_f16_to_out_helper()
         ),
-        if(String.contains?(compiler_launches_blob, "_dfm_gpu_f16_to_e5m2]"),
+        if(Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_gpu_f16_to_e5m2\]/, compiler_launches_blob),
           do: emit_gpu_f16_to_e5m2_helper()
         ),
         if(String.contains?(compiler_launches_blob, "_dfm_gpu_bf16_to_out["),
           do: emit_gpu_bf16_to_out_helper()
         ),
-        if(String.contains?(compiler_launches_blob, "_dfm_gpu_bf16_to_e5m2]"),
+        if(Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_gpu_bf16_to_e5m2\]/, compiler_launches_blob),
           do: emit_gpu_bf16_to_e5m2_helper()
         ),
         if(String.contains?(compiler_launches_blob, "_dfm_gpu_quant_quantize["),
@@ -243,7 +243,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             String.contains?(compiler_kernels_code, "_dfm_store_vec["),
           do: emit_gpu_aligned_vec_io_helpers()
         ),
-        if(String.contains?(compiler_kernels_code, "_dfm_unpack_w4_one8("),
+        if(Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_unpack_w4_one8\(/, compiler_kernels_code),
           do: emit_gpu_unpack_w4_helper()
         ),
         if(
@@ -277,9 +277,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_fa_builtin? = String.contains?(launches_blob, "flash_attention(")
     uses_mha_naive? = String.contains?(launches_blob, "mha_gpu_naive(")
     uses_warp_sum? = String.contains?(kernels_code, "warp_sum(")
-    uses_warp_shfl? = String.contains?(compiler_kernels_code, "shuffle_down(")
-    uses_warp_xor? = String.contains?(compiler_kernels_code, "shuffle_xor(")
-    uses_warp_bcast? = String.contains?(compiler_kernels_code, "warp_broadcast(")
+    uses_warp_shfl? = Regex.match?(~r/(?<![A-Za-z0-9_])shuffle_down\(/, compiler_kernels_code)
+    uses_warp_xor? = Regex.match?(~r/(?<![A-Za-z0-9_])shuffle_xor\(/, compiler_kernels_code)
+    uses_warp_bcast? = Regex.match?(~r/(?<![A-Za-z0-9_])warp_broadcast\(/, compiler_kernels_code)
 
     warp_imports =
       [
@@ -300,8 +300,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         String.contains?(helper_defs, "_accelerator_arch()")
 
     uses_is_apple_gpu? =
-      String.contains?(compiler_launches_blob, "is_apple_gpu()") or
-        String.contains?(compiler_kernels_code, "is_apple_gpu()")
+      Regex.match?(~r/(?<![A-Za-z0-9_])is_apple_gpu\(\)/, compiler_launches_blob) or
+        Regex.match?(~r/(?<![A-Za-z0-9_])is_apple_gpu\(\)/, compiler_kernels_code)
 
     uses_bitcast? =
       uses_bitcast? or MapSet.size(scalar_only_ids) > 0 or
@@ -311,10 +311,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_atomic? =
       uses_atomic? or String.contains?(kernels_code, "Atomic[") or
         String.contains?(kernels_code, "Atomic.") or
-        String.contains?(compiler_launches_blob, "_fa_warmed_") or
-        String.contains?(compiler_launches_blob, "Atomic[")
+        Regex.match?(~r/(?<![A-Za-z0-9_])_fa_warmed_\d+\b/, compiler_launches_blob) or
+        Regex.match?(~r/(?<![A-Za-z0-9_])Atomic\[/, compiler_launches_blob)
 
-    uses_fence? = String.contains?(compiler_kernels_code, "fence()")
+    uses_fence? = Regex.match?(~r/(?<![A-Za-z0-9_])fence\(\)/, compiler_kernels_code)
 
     uses_ext_mem? = String.contains?(kernels_code, "external_memory[")
     uses_stack_alloc? = uses_smem? or String.contains?(kernels_code, "stack_allocation[")
@@ -331,7 +331,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       [
         if(String.contains?(launches_blob, "CausalMask()"), do: "CausalMask"),
         if(String.contains?(launches_blob, "NullMask()"), do: "NullMask"),
-        if(String.contains?(compiler_launches_blob, "MaterializedMask("), do: "MaterializedMask")
+        if(Regex.match?(~r/(?<![A-Za-z0-9_])MaterializedMask\(/, compiler_launches_blob),
+          do: "MaterializedMask"
+        )
       ]
       |> Enum.reject(&is_nil/1)
 
@@ -345,12 +347,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
          if(String.contains?(kernels_code, "exp("), do: ["exp"], else: []) ++
          if(String.contains?(kernels_code, "exp2("), do: ["exp2"], else: []) ++
          if(String.contains?(kernels_code, "rsqrt("), do: ["rsqrt"], else: []) ++
-         if(String.contains?(compiler_kernels_code, "isnan("), do: ["isnan"], else: []) ++
+         if(Regex.match?(~r/(?<![A-Za-z0-9_])isnan\(/, compiler_kernels_code),
+           do: ["isnan"],
+           else: []
+         ) ++
          if(String.contains?(kernels_code, "iota["), do: ["iota"], else: []))
       |> Enum.uniq()
       |> Enum.sort()
 
-    uses_tile_layout? = String.contains?(compiler_launches_blob, "TileLayout(")
+    uses_tile_layout? = Regex.match?(~r/(?<![A-Za-z0-9_])TileLayout\(/, compiler_launches_blob)
 
     tile_layout_import =
       if uses_tile_layout?, do: "from layout.tile_tensor import Layout as TileLayout", else: nil

@@ -29,21 +29,23 @@ defmodule DarkFlameMaster.Codegen.CPU do
         emit_multistage_body(graph)
       end
 
+    compiler_scan_body = Regex.replace(~r/^[ \t]*#[^\n]*/m, compiler_body_code, "")
+
     uses_cast_helpers? =
-      String.contains?(compiler_body_code, "_dfm_cpu_cast_pair_to_f32[") or
-        String.contains?(compiler_body_code, "_dfm_cpu_cast_from_f32[") or
-        String.contains?(compiler_body_code, "_dfm_cpu_cast_to_f32_serial[") or
-        String.contains?(compiler_body_code, "_dfm_cpu_cast_from_f32_serial[")
+      Regex.match?(
+        ~r/(?<![A-Za-z0-9_])_dfm_cpu_cast_(?:pair_to_f32|from_f32|to_f32_serial|from_f32_serial)\[/,
+        compiler_scan_body
+      )
 
     cast_helpers = if uses_cast_helpers?, do: emit_cpu_f16_cast_helpers(), else: ""
 
     tr3d_helper =
-      if String.contains?(compiler_body_code, "_dfm_cpu_transpose_3d["),
+      if Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_cpu_transpose_3d\[/, compiler_scan_body),
         do: emit_cpu_transpose_3d_helper(),
         else: ""
 
     bfmmla_helper =
-      if String.contains?(compiler_body_code, "_dfm_cpu_bf16_mmla_matmul["),
+      if Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_cpu_bf16_mmla_matmul\[/, compiler_scan_body),
         do: emit_cpu_bf16_mmla_helper(),
         else: ""
 
@@ -53,7 +55,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     linalg_helpers = emit_cpu_linalg_helpers(graph)
 
     cumscan_helper =
-      if String.contains?(compiler_body_code, "_dfm_cpu_cumulative_scan["),
+      if Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_cpu_cumulative_scan\[/, compiler_scan_body),
         do: emit_cpu_cumulative_scan_helper(),
         else: ""
 
@@ -86,7 +88,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     uses_cpu_buf? =
       String.contains?(all_cpu_code, "_DfmCpuBuf[") or
-        String.contains?(all_cpu_code, "_DfmCpuTempArena(")
+        Regex.match?(~r/(?<![A-Za-z0-9_])_DfmCpuTempArena\(/, compiler_scan_body)
 
     buf_helper = if uses_cpu_buf?, do: emit_cpu_buf_helper(), else: ""
     all_cpu_code = buf_helper <> "\n" <> all_cpu_code
@@ -95,8 +97,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
     uses_coord? =
       uses_fused_matmul? or
-        String.contains?(compiler_helpers_code, "Coord(") or
-        String.contains?(compiler_body_code, "Coord(")
+        Regex.match?(~r/(?<![A-Za-z0-9_])Coord\(/, compiler_helpers_code) or
+        Regex.match?(~r/(?<![A-Za-z0-9_])Coord\(/, compiler_scan_body) or
+        (uses_tile_tensor? and Regex.match?(~r/(?<![A-Za-z0-9_])Coord\(/, all_cpu_code))
 
     uses_idx? = String.contains?(all_cpu_code, "Idx[")
 

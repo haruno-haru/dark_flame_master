@@ -1530,7 +1530,7 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       uli_src =
         DarkFlameMaster.to_mojo(user_launch_imports_fn, [Nx.template({4}, :f32)], device: :gpu)
 
-      assert uli_src =~ "Layout as TileLayout"
+      assert uli_src =~ "from std.memory import alloc, Layout, Layout as TileLayout"
       refute uli_src =~ "from layout.tile_tensor import Layout as TileLayout"
       refute uli_src =~ "from nn.attention.mha_mask import"
       refute uli_src =~ "from std.atomic import"
@@ -1556,7 +1556,7 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
                   var bonus = Float32(10.0) if (isnan(w) or is_apple_gpu()) else Float32(2.0)
                   dst[unsafe_offset=tid] = w + bonus
 
-          # _dfm_gpu_device_barrier()
+          # _dfm_gpu_device_barrier() _dfm_load_vec[ _dfm_unpack_w4_one8( _dfm_moe_idx_valid[
           def isnan(v: Float32) -> Bool:
               return v != v
 
@@ -1579,7 +1579,7 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
           """,
           grid_dim: 1,
           block_dim: 4,
-          fallback: fn t -> Nx.add(t, 2.0) end
+          fallback: fn t -> Nx.add(t, 99.0) end
         )
       end
 
@@ -1589,13 +1589,50 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       refute ugd_src =~ "from std.sys.info import"
       refute ugd_src =~ "from max.gpu.primitives.warp import"
       refute ugd_src =~ "def _dfm_gpu_device_barrier():"
+      refute ugd_src =~ "def _dfm_load_vec["
+      refute ugd_src =~ "def _dfm_unpack_w4_one8("
+      refute ugd_src =~ "def _dfm_moe_idx_valid["
 
-      user_cpu_coord_fn = fn x ->
+      # Zero-temp custom :cpu kernel mentioning _DfmCpuTempArena( must not pull in arena/size_of
+      user_cpu_arena_fn = fn x ->
         DarkFlameMaster.mojo_kernel([x],
-          name: "user_cpu_coord_isolation",
+          name: "user_cpu_temp_arena_isolation",
           output: Nx.template({4}, :f32),
           cpu: """
-          def custom_coord_k(
+          # _DfmCpuTempArena(
+          def custom_size_of_k(
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+          ):
+              for i in range(4):
+                  dst[unsafe_offset=i] = x[unsafe_offset=i] + Float32(size_of())
+
+          def size_of() -> Int:
+              return 4
+          """,
+          fallback: fn t -> Nx.add(t, 99.0) end
+        )
+      end
+
+      uca_src = DarkFlameMaster.to_mojo(user_cpu_arena_fn, [Nx.template({4}, :f32)], device: :cpu)
+      refute uca_src =~ "struct _DfmCpuTempArena"
+      refute uca_src =~ "struct _DfmCpuBuf"
+      refute uca_src =~ "from std.sys import size_of"
+
+      got_uca =
+        DarkFlameMaster.jit(user_cpu_arena_fn, device: :cpu).(
+          Nx.tensor([1.0, 2.0, 3.0, 4.0], type: :f32)
+        )
+
+      assert Nx.to_flat_list(got_uca) == [5.0, 6.0, 7.0, 8.0]
+
+      # User :name comments and entry symbol suffixes must not trigger Coord or internal CPU helpers
+      user_cpu_coord_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "Coord(i) _dfm_cpu_cumulative_scan[ _DfmCpuTempArena(1)",
+          output: Nx.template({4}, :f32),
+          cpu: """
+          def my_Coord(
               x: Pointer[Float32, MutAnyOrigin],
               dst: Pointer[Float32, MutAnyOrigin],
           ):
@@ -1605,12 +1642,15 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
           def Coord(x: Int) -> Int:
               return x + 10
           """,
-          fallback: fn t -> t end
+          fallback: fn t -> Nx.add(t, 99.0) end
         )
       end
 
       ucc_src = DarkFlameMaster.to_mojo(user_cpu_coord_fn, [Nx.template({4}, :f32)], device: :cpu)
       refute ucc_src =~ "from layout import"
+      refute ucc_src =~ "def _dfm_cpu_cumulative_scan["
+      refute ucc_src =~ "def _dfm_cpu_par_range("
+      refute ucc_src =~ "struct _DfmCpuTempArena"
 
       got_ucc =
         DarkFlameMaster.jit(user_cpu_coord_fn, device: :cpu).(
@@ -1618,6 +1658,148 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
         )
 
       assert Nx.to_flat_list(got_ucc) == [11.0, 13.0, 15.0, 17.0]
+
+      # Static Nx.dot (TileTensor) + custom :cpu kernel using Coord/Idx without explicit imports
+      cpu_tile_coord_fn = fn a, b ->
+        dot_out = Nx.dot(a, b)
+
+        DarkFlameMaster.mojo_kernel([dot_out],
+          name: "cpu_tile_tensor_coord_idx_compat",
+          output: Nx.template({8, 8}, :f32),
+          cpu: """
+          def copy_with_coord_idx(
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+          ):
+              var c = Coord(Idx[8], Idx[8])
+              _ = c
+              for i in range(64):
+                  dst[unsafe_offset=i] = x[unsafe_offset=i] + Float32(3.0)
+          """,
+          fallback: fn t -> Nx.add(t, 99.0) end
+        )
+      end
+
+      ctc_src =
+        DarkFlameMaster.to_mojo(
+          cpu_tile_coord_fn,
+          [Nx.template({8, 8}, :f32), Nx.template({8, 8}, :f32)],
+          device: :cpu
+        )
+
+      assert ctc_src =~ "from layout import TileTensor, row_major, Coord, Idx"
+
+      eye8 = Nx.eye({8, 8}, type: :f32)
+      mat8 = Nx.iota({8, 8}, type: :f32)
+      got_ctc = DarkFlameMaster.jit(cpu_tile_coord_fn, device: :cpu).(eye8, mat8)
+      assert Nx.to_flat_list(got_ctc) == Nx.to_flat_list(Nx.add(mat8, 3.0))
+
+      # GPU :scalars thunks calling _dfm_custom_gpu_<id>_<sym>(...) must use identifier boundaries
+      gpu_scalars_suffix_fn = fn x, scale ->
+        s1 =
+          DarkFlameMaster.mojo_kernel([x],
+            name: "gpu_scalars_my_isnan",
+            scalars: [scale],
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def my_isnan(
+                x: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                s: Float32,
+            ):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    var v = x[unsafe_offset=tid]
+                    dst[unsafe_offset=tid] = v + (Float32(10.0) if isnan(v) else s)
+
+            def isnan(v: Float32) -> Bool:
+                return v != v
+            """,
+            grid_dim: 1,
+            block_dim: 4,
+            fallback: fn t, _s -> Nx.add(t, 99.0) end
+          )
+
+        s2 =
+          DarkFlameMaster.mojo_kernel([s1],
+            name: "gpu_scalars_my_shuffle_down",
+            scalars: [scale],
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def my_shuffle_down(
+                x: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                s: Float32,
+            ):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    dst[unsafe_offset=tid] = shuffle_down(x[unsafe_offset=tid], UInt32(1)) + s
+
+            def shuffle_down(v: Float32, off: UInt32) -> Float32:
+                _ = off
+                return v
+            """,
+            grid_dim: 1,
+            block_dim: 4,
+            fallback: fn t, _s -> Nx.add(t, 99.0) end
+          )
+
+        s3 =
+          DarkFlameMaster.mojo_kernel([s2],
+            name: "gpu_scalars_my_shuffle_xor",
+            scalars: [scale],
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def my_shuffle_xor(
+                x: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                s: Float32,
+            ):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    dst[unsafe_offset=tid] = shuffle_xor(x[unsafe_offset=tid], UInt32(1)) + s
+
+            def shuffle_xor(v: Float32, mask: UInt32) -> Float32:
+                _ = mask
+                return v
+            """,
+            grid_dim: 1,
+            block_dim: 4,
+            fallback: fn t, _s -> Nx.add(t, 99.0) end
+          )
+
+        DarkFlameMaster.mojo_kernel([s3],
+          name: "gpu_scalars_my_warp_broadcast",
+          scalars: [scale],
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def my_warp_broadcast(
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              s: Float32,
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = warp_broadcast(x[unsafe_offset=tid]) + s
+
+          def warp_broadcast(v: Float32) -> Float32:
+              return v
+          """,
+          grid_dim: 1,
+          block_dim: 4,
+          fallback: fn t, _s -> Nx.add(t, 99.0) end
+        )
+      end
+
+      gss_src =
+        DarkFlameMaster.to_mojo(
+          gpu_scalars_suffix_fn,
+          [Nx.template({4}, :f32), Nx.template({}, :f32)],
+          device: :gpu
+        )
+
+      refute gss_src =~ "from std.math import"
+      refute gss_src =~ "from max.gpu.primitives.warp import"
     end
 
     @tag :gpu
@@ -1813,30 +1995,39 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
           name: "gpu_live_launch_import_isolation",
           output: Nx.template({4}, :f32),
           imports: ["from std.memory import Layout as TileLayout"],
+          gpu: """
+          def add_launch_val_k(
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              delta: Int32,
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(delta)
+          """,
           gpu_launch: """
           # TileLayout( Atomic[ MaterializedMask( is_apple_gpu()
           def Atomic() -> Int:
-              return 1
+              return 2
 
           def is_apple_gpu() -> Bool:
               return False
 
           def MaterializedMask(v: Int) -> Int:
-              return v
+              return v + 3
 
           var _layout_check = TileLayout[Float32](length=4)
           _ = _layout_check
-          _ = Atomic()
-          _ = is_apple_gpu()
-          _ = MaterializedMask(1)
-          out_0.enqueue_copy_from(in_0)
+          var total = Atomic() + MaterializedMask(1) + (0 if is_apple_gpu() else 1)
+          ctx[].enqueue_function[add_launch_val_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(total), grid_dim=1, block_dim=4)
           """,
-          fallback: fn y -> y end
+          fallback: fn y -> Nx.add(y, 99.0) end
         )
       end
 
+      # Atomic()=2 + MaterializedMask(1)=4 + 1 = +7
       assert Nx.to_flat_list(DarkFlameMaster.jit(launch_import_live_fn, device: :gpu).(x)) ==
-               [1.0, 2.0, 3.0, 4.0]
+               [8.0, 9.0, 10.0, 11.0]
 
       # 8. Custom :gpu kernel defining isnan, fence, is_apple_gpu, shuffle_down, shuffle_xor, warp_broadcast
       gpu_def_import_live_fn = fn t ->
@@ -1853,10 +2044,10 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
                   fence()
                   var v = x[unsafe_offset=tid]
                   var w = warp_broadcast(shuffle_xor(shuffle_down(v, UInt32(1)), UInt32(1)))
-                  var bonus = Float32(10.0) if (isnan(w) or is_apple_gpu()) else Float32(2.0)
+                  var bonus = Float32(10.0) if (isnan(w) or is_apple_gpu()) else Float32(7.0)
                   dst[unsafe_offset=tid] = w + bonus
 
-          # _dfm_gpu_device_barrier()
+          # _dfm_gpu_device_barrier() _dfm_load_vec[ _dfm_unpack_w4_one8( _dfm_moe_idx_valid[
           def isnan(v: Float32) -> Bool:
               return v != v
 
@@ -1879,12 +2070,117 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
           """,
           grid_dim: 1,
           block_dim: 4,
-          fallback: fn y -> Nx.add(y, 2.0) end
+          fallback: fn y -> Nx.add(y, 99.0) end
         )
       end
 
       assert Nx.to_flat_list(DarkFlameMaster.jit(gpu_def_import_live_fn, device: :gpu).(x)) ==
-               [3.0, 4.0, 5.0, 6.0]
+               [8.0, 9.0, 10.0, 11.0]
+
+      # 9. GPU :scalars custom kernels with entry names ending in isnan/shuffle_down/shuffle_xor/warp_broadcast
+      gpu_scalars_suffix_live_fn = fn t, scale ->
+        s1 =
+          DarkFlameMaster.mojo_kernel([t],
+            name: "gpu_live_scalars_my_isnan",
+            scalars: [scale],
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def my_isnan(
+                x: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                s: Float32,
+            ):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    var v = x[unsafe_offset=tid]
+                    dst[unsafe_offset=tid] = v + (Float32(10.0) if isnan(v) else s)
+
+            def isnan(v: Float32) -> Bool:
+                return v != v
+            """,
+            grid_dim: 1,
+            block_dim: 4,
+            fallback: fn y, _s -> Nx.add(y, 99.0) end
+          )
+
+        s2 =
+          DarkFlameMaster.mojo_kernel([s1],
+            name: "gpu_live_scalars_my_shuffle_down",
+            scalars: [scale],
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def my_shuffle_down(
+                x: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                s: Float32,
+            ):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    dst[unsafe_offset=tid] = shuffle_down(x[unsafe_offset=tid], UInt32(1)) + s
+
+            def shuffle_down(v: Float32, off: UInt32) -> Float32:
+                _ = off
+                return v
+            """,
+            grid_dim: 1,
+            block_dim: 4,
+            fallback: fn y, _s -> Nx.add(y, 99.0) end
+          )
+
+        s3 =
+          DarkFlameMaster.mojo_kernel([s2],
+            name: "gpu_live_scalars_my_shuffle_xor",
+            scalars: [scale],
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def my_shuffle_xor(
+                x: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                s: Float32,
+            ):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    dst[unsafe_offset=tid] = shuffle_xor(x[unsafe_offset=tid], UInt32(1)) + s
+
+            def shuffle_xor(v: Float32, mask: UInt32) -> Float32:
+                _ = mask
+                return v
+            """,
+            grid_dim: 1,
+            block_dim: 4,
+            fallback: fn y, _s -> Nx.add(y, 99.0) end
+          )
+
+        DarkFlameMaster.mojo_kernel([s3],
+          name: "gpu_live_scalars_my_warp_broadcast",
+          scalars: [scale],
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def my_warp_broadcast(
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              s: Float32,
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = warp_broadcast(x[unsafe_offset=tid]) + s
+
+          def warp_broadcast(v: Float32) -> Float32:
+              return v
+          """,
+          grid_dim: 1,
+          block_dim: 4,
+          fallback: fn y, _s -> Nx.add(y, 99.0) end
+        )
+      end
+
+      # 4 stages each adding scale=2.0 -> +8.0
+      assert Nx.to_flat_list(
+               DarkFlameMaster.jit(gpu_scalars_suffix_live_fn, device: :gpu).(
+                 x,
+                 Nx.tensor(2.0, type: :f32)
+               )
+             ) == [9.0, 10.0, 11.0, 12.0]
     end
   end
 
