@@ -64,7 +64,7 @@ defmodule DarkFlameMaster.MixProject do
       licenses: ["Apache-2.0"],
       files: ~w(
         lib
-        c_src/dfm_nif.c
+        c_src
         Makefile
         mix.exs
         README.md

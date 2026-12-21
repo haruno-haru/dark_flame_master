@@ -10,6 +10,7 @@ MIX_APP_PATH ?= .
 PRIV_DIR ?= $(MIX_APP_PATH)/priv
 NIF_SO = $(PRIV_DIR)/dfm_nif.so
 SRC = c_src/dfm_nif.c
+HEADERS = c_src/dfm_dlpack_abi.h c_src/dfm_standalone_verify.h
 
 .DEFAULT_GOAL := all
 
@@ -91,7 +92,7 @@ endif
 all: $(NIF_SO)
 	@:
 
-$(NIF_SO): $(SRC) Makefile
+$(NIF_SO): $(SRC) $(HEADERS) Makefile
 	@ mkdir -p "$(PRIV_DIR)"
 	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -o "$(NIF_SO)" "$(SRC)" $(NIF_LDLIBS) $(LDLIBS)
 
