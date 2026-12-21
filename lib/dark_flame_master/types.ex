@@ -271,6 +271,39 @@ defmodule DarkFlameMaster.Types do
   def format_literal(:nan, {kind, _} = type) when kind in [:f, :bf],
     do: "#{mojo_scalar(type)}(0.0) / #{mojo_scalar(type)}(0.0)"
 
+  # Workaround for Mojo <= 1.3.0 converting overflow-binade float literals to NaN instead of +/-Inf:
+  # https://github.com/modular/modular/issues/7815
+  # https://github.com/modular/modular/commit/04dbb75120
+  def format_literal(val, {:f, 16} = type) when is_number(val) do
+    fval = val * 1.0
+
+    cond do
+      fval >= 65_520.0 -> format_literal(:infinity, type)
+      fval <= -65_520.0 -> format_literal(:neg_infinity, type)
+      true -> "Float16(#{Float.to_string(fval)})"
+    end
+  end
+
+  def format_literal(val, {:bf, 16} = type) when is_number(val) do
+    fval = val * 1.0
+
+    cond do
+      fval >= 3.39617752923046e38 -> format_literal(:infinity, type)
+      fval <= -3.39617752923046e38 -> format_literal(:neg_infinity, type)
+      true -> "BFloat16(#{Float.to_string(fval)})"
+    end
+  end
+
+  def format_literal(val, {:f, 32} = type) when is_number(val) do
+    fval = val * 1.0
+
+    cond do
+      fval >= 3.4028235677973366e38 -> format_literal(:infinity, type)
+      fval <= -3.4028235677973366e38 -> format_literal(:neg_infinity, type)
+      true -> "Float32(#{Float.to_string(fval)})"
+    end
+  end
+
   def format_literal(val, {kind, _} = type) when kind in [:f, :bf] and is_number(val) do
     "#{mojo_scalar(type)}(#{Float.to_string(val * 1.0)})"
   end

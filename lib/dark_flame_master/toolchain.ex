@@ -2700,7 +2700,13 @@ defmodule DarkFlameMaster.Toolchain do
             {:error,
              "precompiled kernel #{inspect(key)} in #{dir} was not built with requested --target-cpu #{req_cpu} (built flags: #{inspect(flags)})"}
 
-          is_binary(req_feats) and not flag_pair_present?(flags, "--target-features", req_feats) ->
+          is_binary(req_feats) and
+              not (flag_pair_present?(flags, "--target-features", req_feats) or
+                       flag_pair_present?(
+                         flags,
+                         "--target-features",
+                         append_disable_avxneconvert(req_feats)
+                       )) ->
             {:error,
              "precompiled kernel #{inspect(key)} in #{dir} was not built with requested --target-features #{req_feats} (built flags: #{inspect(flags)})"}
 
@@ -3975,6 +3981,7 @@ defmodule DarkFlameMaster.Toolchain do
            {:ok, version} <- mojo_version(opts),
            :ok <- validate_mojo_version(version, mojo),
            {:ok, env_key, _rt_sha} <- compute_env_key_with_sha(mojo, version, t_triple) do
+        {:ok, semver} = parse_semver(version)
         accel = target_accelerator(device, mojo, opts)
         raw_cpu = config_value(opts, :target_cpu, "DFM_TARGET_CPU")
         t_cpu_base = target_cpu(opts)
@@ -3989,9 +3996,18 @@ defmodule DarkFlameMaster.Toolchain do
 
         t_abi = target_abi(opts, t_triple)
         t_feats = effective_target_features(opts, t_triple, t_cpu, t_abi)
-        target_flags = build_target_flags(t_triple, t_cpu, t_feats, t_abi, accel)
 
-        with {:ok, eff_target} <- effective_target(mojo, target_flags, device) do
+        with {:ok, target_flags, eff_target} <-
+               resolve_target_flags_and_effective_target(
+                 mojo,
+                 device,
+                 t_triple,
+                 t_cpu,
+                 t_feats,
+                 t_abi,
+                 accel,
+                 semver
+               ) do
           hash = compute_artifact_hash(env_key, device, eff_target, target_flags, source)
 
           fallback_compile_private(
@@ -4114,11 +4130,20 @@ defmodule DarkFlameMaster.Toolchain do
                  else: {:ok, nil}
                ),
              {:ok, env_key, rt_sha256} <- compute_env_key_with_sha(mojo, version, t_triple) do
+          {:ok, semver} = parse_semver(version)
           accel = target_accelerator(device, mojo, opts)
-          target_flags = build_target_flags(t_triple, t_cpu, t_feats, t_abi, accel)
 
-          with {:ok, eff_target} <- effective_target(mojo, target_flags, device) do
-            {:ok, semver} = parse_semver(version)
+          with {:ok, target_flags, eff_target} <-
+                 resolve_target_flags_and_effective_target(
+                   mojo,
+                   device,
+                   t_triple,
+                   t_cpu,
+                   t_feats,
+                   t_abi,
+                   accel,
+                   semver
+                 ) do
             {root_dir, root_kind} = resolve_cache_root(opts)
 
             dest_dir =
@@ -7899,6 +7924,148 @@ defmodule DarkFlameMaster.Toolchain do
 
     :ok
   end
+
+  # Workaround for Mojo 1.3.x LLVM ISel crash on x86_64 CPUs with avxneconvert without avx512vl
+  # (Intel Arrow Lake / Lunar Lake / Sierra Forest): https://github.com/modular/modular/issues/7964
+  @avxneconvert_without_avx512vl_cpus MapSet.new([
+                                        "arrowlake",
+                                        "arrowlake-s",
+                                        "lunarlake",
+                                        "sierraforest",
+                                        "grandridge",
+                                        "clearwaterforest",
+                                        "pantherlake"
+                                      ])
+
+  @doc false
+  @spec guard_avxneconvert_features(
+          String.t() | nil,
+          String.t() | nil,
+          {non_neg_integer(), non_neg_integer(), non_neg_integer()},
+          {:ok, map()} | :error
+        ) :: String.t() | nil
+  def guard_avxneconvert_features(t_cpu, t_feats, {1, 3, _}, host_topo) do
+    if features_mention_disable_avxneconvert?(t_feats) do
+      t_feats
+    else
+      known_cpu? =
+        is_binary(t_cpu) and
+          MapSet.member?(@avxneconvert_without_avx512vl_cpus, String.downcase(String.trim(t_cpu)))
+
+      host_needs_guard? =
+        is_nil(t_cpu) and host_topology_avxneconvert_without_avx512vl?(host_topo)
+
+      explicit_needs_guard? = features_enable_avxneconvert_without_avx512vl?(t_feats)
+
+      if known_cpu? or host_needs_guard? or explicit_needs_guard? do
+        append_disable_avxneconvert(t_feats)
+      else
+        t_feats
+      end
+    end
+  end
+
+  def guard_avxneconvert_features(_t_cpu, t_feats, _semver, _host_topo), do: t_feats
+
+  defp resolve_target_flags_and_effective_target(
+         mojo,
+         device,
+         t_triple,
+         t_cpu,
+         t_feats,
+         t_abi,
+         accel,
+         semver
+       ) do
+    guarded_feats =
+      if target_triple_arch(t_triple) == :x86_64 do
+        host_topo =
+          if cross_target?(target_triple: t_triple), do: :error, else: Hardware.cpu_topology()
+
+        guard_avxneconvert_features(t_cpu, t_feats, semver, host_topo)
+      else
+        t_feats
+      end
+
+    initial_flags = build_target_flags(t_triple, t_cpu, guarded_feats, t_abi, accel)
+
+    with {:ok, eff_target} <- effective_target(mojo, initial_flags, device) do
+      if match?({1, 3, _}, semver) and
+           not features_mention_disable_avxneconvert?(guarded_feats) and
+           effective_target_needs_avxneconvert_guard?(eff_target) do
+        retry_feats = append_disable_avxneconvert(guarded_feats)
+        retry_flags = build_target_flags(t_triple, t_cpu, retry_feats, t_abi, accel)
+
+        with {:ok, retry_eff} <- effective_target(mojo, retry_flags, device) do
+          {:ok, retry_flags, retry_eff}
+        end
+      else
+        {:ok, initial_flags, eff_target}
+      end
+    end
+  end
+
+  defp append_disable_avxneconvert(nil), do: "-avxneconvert"
+  defp append_disable_avxneconvert(""), do: "-avxneconvert"
+
+  defp append_disable_avxneconvert(feats) when is_binary(feats) do
+    if features_mention_disable_avxneconvert?(feats), do: feats, else: feats <> ",-avxneconvert"
+  end
+
+  defp features_mention_disable_avxneconvert?(feats) when is_binary(feats) do
+    feats
+    |> String.split(",", trim: true)
+    |> Enum.any?(&(String.downcase(String.trim(&1)) == "-avxneconvert"))
+  end
+
+  defp features_mention_disable_avxneconvert?(_), do: false
+
+  defp features_enable_avxneconvert_without_avx512vl?(feats) when is_binary(feats) do
+    tokens =
+      feats
+      |> String.split(",", trim: true)
+      |> Enum.map(&String.downcase(String.trim(&1)))
+
+    "+avxneconvert" in tokens and "+avx512vl" not in tokens and "-avxneconvert" not in tokens
+  end
+
+  defp features_enable_avxneconvert_without_avx512vl?(_), do: false
+
+  defp host_topology_avxneconvert_without_avx512vl?({:ok, %{isa: %{arch: arch, features: feats}}})
+       when arch in [:x86_64, "x86_64"] and is_list(feats) do
+    :avx_ne_convert in feats and :avx512vl not in feats
+  end
+
+  defp host_topology_avxneconvert_without_avx512vl?(_), do: false
+
+  defp effective_target_needs_avxneconvert_guard?(eff_target) when is_binary(eff_target) do
+    lines = eff_target |> String.split("\n", trim: true) |> Enum.map(&String.trim/1)
+
+    x86_64? =
+      Enum.any?(lines, fn line ->
+        String.starts_with?(line, "--target-triple") and String.contains?(line, "x86_64")
+      end)
+
+    if x86_64? do
+      tokens =
+        lines
+        |> Enum.filter(&String.starts_with?(&1, "--target-features"))
+        |> Enum.flat_map(fn line ->
+          line
+          |> String.replace_prefix("--target-features", "")
+          |> String.trim()
+          |> String.trim_leading("=")
+          |> String.split(",", trim: true)
+          |> Enum.map(&String.downcase(String.trim(&1)))
+        end)
+
+      "+avxneconvert" in tokens and "+avx512vl" not in tokens and "-avxneconvert" not in tokens
+    else
+      false
+    end
+  end
+
+  defp effective_target_needs_avxneconvert_guard?(_), do: false
 
   defp build_target_flags(t_triple, t_cpu, t_feats, t_abi, accel) do
     []

@@ -101,7 +101,17 @@ defmodule DarkFlameMaster.Codegen.CPU.LibLinalg do
             for p in range(n):
                 for q in range(p + 1, n):
                     var apq = a[unsafe_offset=p * n + q]
-                    var r = apq.norm()
+                    # Workaround for Mojo ComplexSIMD.norm() overflowing on |z| > sqrt(DBL_MAX):
+                    # https://github.com/modular/modular/issues/7939
+                    var apq_a = abs(apq.re)
+                    var apq_b = abs(apq.im)
+                    var apq_hi = max(apq_a, apq_b)
+                    var apq_lo = min(apq_a, apq_b)
+                    var r = (
+                        Float64(0.0)
+                        if apq_hi == Float64(0.0)
+                        else apq_hi * sqrt(Float64(1.0) + (apq_lo / apq_hi) * (apq_lo / apq_hi))
+                    )
                     var app = a[unsafe_offset=p * n + p].re
                     var aqq = a[unsafe_offset=q * n + q].re
                     var scale = abs(app) + abs(aqq)

@@ -12,7 +12,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
   # (target specialization is emitted via Mojo `comptime if CompilationTarget.*`).
   @cpu_l3_baseline_sha256 %{
     eager_fill_1d_cpu: "5192a0628db9d5598ffb4d96c8859ca804a8cc40c22324f2dec70607cdfb8253",
-    eager_unary_cpu: "bb55ae7ece9af95d9ee4a9965821828f2080e21b7396adc56511f8d3cfb0268a",
+    eager_unary_cpu: "5befeff0bb25d539eb9702f909c86b232dc50584828f6e2a082500529beb804e",
     eager_unary_donate_cpu: "7364913c0e097bcd7150555e58a09c5b030d93a082d117cbf14f2f9ce8954066",
     eager_binary_same_cpu: "996563cd1c087005ea3682d38e6632dbdea6903070f61e99b7f7b39b9d54b40b",
     eager_binary_same_donate_cpu:
@@ -56,7 +56,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
     eager_dot_3d_tn_cpu: "c34a05915c7c2d5ba38cbed1bd3d3f86739e84dd9b545bf57c1ba6567d5bb619",
     eager_fft_cpu: "9fe4569fa826892516e208ec5c2acf4b816bcc88153bf729b71ead4e53355f35",
     eager_eigh_cpu: "1486d27b036176fc551493d4212fed28df9bd2ed358aa15fd00a1f7869b4c586",
-    elem_multi_out_cpu: "12934b2719a9a928fd9719f72b52674e58b403fef667c653f655cc5eb60831e5",
+    elem_multi_out_cpu: "b958d551707d53415eee1ec2b9b6a91f01ba1ec48a575d763298c94394630be8",
     reduce_and_window_cpu: "a8bfba7202b7f0c0f94395115241242b79d5d7168bb0ad98ead3c76a3aed6cea",
     window_scatter_op_cpu: "3c5e2a7a789d210536c2d5ef235bfd77b1de2f6cafa8544113c618a26149cca2",
     sort_and_scans_cpu: "c1a797d4ea4329453a0d0a7456cf010ad91c1ba7b7211afaebee594c4302bbe4",
@@ -73,12 +73,12 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
     dense_fp8_bf16_gemm_cpu: "e437c95c68198bbf47f8243d1ccfe51af7e6b6bf00b5567b87333f22d558841e",
     quant_dense_ops_cpu: "c991a841978238a9163e9e54ffd9c9e050bacb10421e6e8406d56ee425dc8c48",
     moe_router_and_gather_qmm_decode_cpu:
-      "30e0c7a095f4322461a042cca40af9be8c395707abfaf42c7e6240e6e68bdae9",
-    qwen3_prefill_cpu: "59b7dd316be88e4872245adb4e53f1a0356b24d16a9933c81cee9c7d63bb6d81",
-    qwen3_decode_cpu: "206ac756ee05ccda8f3084cb366dc01beb6dc1cc7214da2dfe4524611279cb0b",
+      "9b0d2f92ca1b8f2698e374201fbc819d4e56756e69da2d75adfb725881a24b47",
+    qwen3_prefill_cpu: "dba3b6ec261b3133ce5668fd3b9bcc7edbf8b9abcbe7cbca91f033467694e67b",
+    qwen3_decode_cpu: "6842a918666e73e56f1f7e1c0134c001346f86ce8cec13a5780a6e43c5bfec75",
     qwen3_lm_head_cpu: "ff3a44c8f9a1886702adda506aa0c2e3b50c8e67d09dd6a2f3263a899683ea40",
     repeated_4layer_mlp_dedup_cpu:
-      "8acaa06379ff93d10a9c09bb02922afdacbd797f517345653aa82a1a0c200e11",
+      "418284ba66f45d1deadd9a64df3aa81d8a9b98493fb26f50c4818e699f2b84be",
     dynamic_transformer_step_cpu:
       "1ebf57bfdbf7045870717151dc2be31248e609f12ec2c348ee7055471db74af4",
     control_flow_cond_and_while_cpu:

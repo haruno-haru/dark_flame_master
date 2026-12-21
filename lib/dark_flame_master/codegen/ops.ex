@@ -40,32 +40,37 @@ defmodule DarkFlameMaster.Codegen.Ops do
     population_count: "pop_count"
   }
 
-  @complex_helper_deps %{
-    cexp: [],
-    clog: [],
-    csqrt: [],
-    ccbrt: [],
+  @helper_deps %{
+    cnorm: [],
+    cdiv: [],
+    cexp: [:exp],
+    clog: [:cnorm],
+    csqrt: [:cnorm],
+    ccbrt: [:cnorm],
     cpow: [:cexp, :clog],
-    csin: [],
-    ccos: [],
-    ctan: [],
-    csinh: [],
-    ccosh: [],
-    ctanh: [],
+    csin: [:cosh],
+    ccos: [:cosh],
+    ctan: [:cdiv, :tanh],
+    csinh: [:cosh],
+    ccosh: [:cosh],
+    ctanh: [:cdiv, :tanh],
     casin: [:clog, :csqrt],
     cacos: [:clog, :csqrt],
     catan: [:clog],
     casinh: [:clog, :csqrt],
     cacosh: [:clog, :csqrt],
-    catanh: [:clog],
-    csigmoid: [:cexp],
+    catanh: [:clog, :cdiv],
+    csigmoid: [:cexp, :cdiv],
     cexpm1: [:cexp],
     clog1p: [:clog],
-    crsqrt: [:csqrt],
-    csign: []
+    crsqrt: [:csqrt, :cdiv],
+    csign: [:cnorm],
+    sigmoid: [:exp]
   }
 
   @complex_helper_math %{
+    cnorm: ["sqrt", "isinf", "isnan"],
+    cdiv: [],
     cexp: ["exp", "cos", "sin"],
     clog: ["log", "atan2"],
     csqrt: ["sqrt"],
@@ -91,6 +96,8 @@ defmodule DarkFlameMaster.Codegen.Ops do
   }
 
   @complex_helper_order [
+    :cnorm,
+    :cdiv,
     :cexp,
     :clog,
     :csqrt,
@@ -132,7 +139,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
       |> Enum.map(& &1.type)
 
     needed = collect_needed_helpers(graph)
-    uses_simd? = Enum.any?(needed, &Map.has_key?(@complex_helper_deps, &1))
+    uses_simd? = Enum.any?(needed, &(&1 in @complex_helper_order))
 
     cpu_fft_uses_c128? =
       graph.target == :cpu and
@@ -158,22 +165,24 @@ defmodule DarkFlameMaster.Codegen.Ops do
     all_nodes = graph.nodes
 
     fp8_imports = if graph_uses_fp8?(graph), do: ["isnan"], else: []
-    ftoi_imports = if graph_uses_ftoi?(graph), do: ["isnan", "isinf"], else: []
+    ftoi_imports = if graph_uses_ftoi?(graph), do: ["isnan"], else: []
 
     complex_helper_math_imports =
       graph
       |> collect_needed_helpers()
       |> Enum.flat_map(&Map.get(@complex_helper_math, &1, []))
 
+    target = graph.target
+
     (fp8_imports ++
        ftoi_imports ++
        complex_helper_math_imports ++
        Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
          {:fused_elem, st} ->
-           Enum.flat_map(st.nodes, &node_math_imports(&1, all_nodes))
+           Enum.flat_map(st.nodes, &node_math_imports(&1, all_nodes, target))
 
          {:dot_fused, st} ->
-           Enum.flat_map(st.epilogue.nodes, &node_math_imports(&1, all_nodes))
+           Enum.flat_map(st.epilogue.nodes, &node_math_imports(&1, all_nodes, target))
 
          {:reduce, %{op: op, type: type}} when op in [:reduce_max, :reduce_min] ->
            if Types.float_type?(type), do: ["isnan"], else: []
@@ -191,10 +200,10 @@ defmodule DarkFlameMaster.Codegen.Ops do
            ["isnan"]
 
          {:custom_reduce, %{reducer: red}} ->
-           Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes))
+           Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes, target))
 
          {:custom_window_reduce, %{reducer: red}} ->
-           Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes))
+           Enum.flat_map(red.nodes, &node_math_imports(&1, red.all_nodes, target))
 
          {:softmax, _st} ->
            ["exp2"]
@@ -215,7 +224,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
            []
 
          {:split_elem, st} ->
-           Enum.flat_map(st.nodes, &node_math_imports(&1, all_nodes))
+           Enum.flat_map(st.nodes, &node_math_imports(&1, all_nodes, target))
 
          {:fft, _st} ->
            ["sin", "cos"]
@@ -242,31 +251,35 @@ defmodule DarkFlameMaster.Codegen.Ops do
     |> Enum.sort()
   end
 
-  defp node_math_imports(%{op: :is_nan, args: [cid]}, all_nodes) do
+  defp node_math_imports(%{op: :is_nan, args: [cid]}, all_nodes, _target) do
     t = Map.fetch!(all_nodes, cid).type
     if Types.float_type?(t) or Types.complex_type?(t), do: ["isnan"], else: []
   end
 
-  defp node_math_imports(%{op: :is_infinity, args: [cid]}, all_nodes) do
+  defp node_math_imports(%{op: :is_infinity, args: [cid]}, all_nodes, _target) do
     t = Map.fetch!(all_nodes, cid).type
     if Types.float_type?(t) or Types.complex_type?(t), do: ["isinf"], else: []
   end
 
-  defp node_math_imports(%{op: op, type: type}, _all_nodes) when op in [:max, :min, :sign] do
+  defp node_math_imports(%{op: op, type: type}, _all_nodes, _target)
+       when op in [:max, :min, :sign] do
     if Types.float_type?(type), do: ["isnan"], else: []
   end
 
-  defp node_math_imports(%{op: :remainder, type: type}, _all_nodes) do
+  defp node_math_imports(%{op: :remainder, type: type}, _all_nodes, _target) do
     if Types.float_type?(type), do: ["isnan", "isinf"], else: []
   end
 
-  defp node_math_imports(%{op: :round, type: type}, _all_nodes) do
+  defp node_math_imports(%{op: :round, type: type}, _all_nodes, _target) do
     if Types.float_type?(type), do: ["trunc", "isnan", "isinf"], else: []
   end
 
-  defp node_math_imports(%{op: _op, type: {:c, _}}, _all_nodes), do: []
+  defp node_math_imports(%{op: _op, type: {:c, _}}, _all_nodes, _target), do: []
 
-  defp node_math_imports(%{op: op}, _all_nodes) do
+  defp node_math_imports(%{op: :acos}, _all_nodes, :gpu), do: ["acos", "atan2", "sqrt"]
+  defp node_math_imports(%{op: :asin, type: {:f, 64}}, _all_nodes, :gpu), do: ["atan2", "sqrt"]
+
+  defp node_math_imports(%{op: op}, _all_nodes, _target) do
     Map.get(@math_import_map, op, [])
   end
 
@@ -410,7 +423,16 @@ defmodule DarkFlameMaster.Codegen.Ops do
       if(MapSet.member?(needed_set, :f32_to_e4m3), do: f32_to_e4m3_helper_def(gpu?)),
       if(MapSet.member?(needed_set, :f32_to_e5m2), do: f32_to_e5m2_helper_def(gpu?)),
       if(MapSet.member?(needed_set, :erfinv), do: erfinv_helper_def()),
-      if(MapSet.member?(needed_set, :round), do: round_helper_def()),
+      if(MapSet.member?(needed_set, :round), do: round_helper_def(gpu?)),
+      if(MapSet.member?(needed_set, :ceil_bf16), do: ceil_bf16_helper_def(gpu?)),
+      if(MapSet.member?(needed_set, :floor_bf16), do: floor_bf16_helper_def(gpu?)),
+      if(MapSet.member?(needed_set, :acos), do: acos_helper_def(gpu?)),
+      if(MapSet.member?(needed_set, :asin_f64), do: asin_f64_helper_def(gpu?)),
+      if(MapSet.member?(needed_set, :exp), do: exp_helper_def()),
+      if(MapSet.member?(needed_set, :sigmoid), do: sigmoid_helper_def()),
+      if(MapSet.member?(needed_set, :cosh), do: cosh_helper_def()),
+      if(MapSet.member?(needed_set, :tanh), do: tanh_helper_def()),
+      if(MapSet.member?(needed_set, :pow), do: pow_helper_def()),
       if(MapSet.member?(needed_set, :sdiv), do: sdiv_helper_def()),
       if(MapSet.member?(needed_set, :srem), do: srem_helper_def()),
       if(MapSet.member?(needed_set, :udiv), do: udiv_helper_def()),
@@ -444,13 +466,13 @@ defmodule DarkFlameMaster.Codegen.Ops do
          ftoi_helpers ++
          Enum.flat_map(DarkFlameMaster.Graph.all_stages(graph), fn
            {:fused_elem, st} ->
-             Enum.flat_map(st.nodes, &node_helpers/1)
+             Enum.flat_map(st.nodes, &node_helpers(&1, graph.nodes))
 
            {:split_elem, st} ->
-             Enum.flat_map(st.nodes, &node_helpers/1)
+             Enum.flat_map(st.nodes, &node_helpers(&1, graph.nodes))
 
            {:dot_fused, st} ->
-             Enum.flat_map(st.epilogue.nodes, &node_helpers/1)
+             Enum.flat_map(st.epilogue.nodes, &node_helpers(&1, graph.nodes))
 
            {:reduce, %{op: :reduce_max, type: type}} ->
              if Types.float_type?(type), do: [:fmax], else: []
@@ -465,7 +487,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
              if Types.float_type?(type), do: [:fmin], else: []
 
            {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
-             Enum.flat_map(red.nodes, &node_helpers/1)
+             Enum.flat_map(red.nodes, &node_helpers(&1, red.all_nodes))
 
            _ ->
              []
@@ -482,42 +504,81 @@ defmodule DarkFlameMaster.Codegen.Ops do
     if MapSet.member?(acc, h) do
       expand_helper_deps(rest, acc)
     else
-      deps = Map.get(@complex_helper_deps, h, [])
+      deps = Map.get(@helper_deps, h, [])
       expand_helper_deps(deps ++ rest, MapSet.put(acc, h))
     end
   end
 
-  defp node_helpers(%{op: :exp, type: {:c, _}}), do: [:cexp]
-  defp node_helpers(%{op: :expm1, type: {:c, _}}), do: [:cexpm1]
-  defp node_helpers(%{op: :log, type: {:c, _}}), do: [:clog]
-  defp node_helpers(%{op: :log1p, type: {:c, _}}), do: [:clog1p]
-  defp node_helpers(%{op: :sqrt, type: {:c, _}}), do: [:csqrt]
-  defp node_helpers(%{op: :rsqrt, type: {:c, _}}), do: [:crsqrt]
-  defp node_helpers(%{op: :cbrt, type: {:c, _}}), do: [:ccbrt]
-  defp node_helpers(%{op: :pow, type: {:c, _}}), do: [:cpow]
-  defp node_helpers(%{op: :sin, type: {:c, _}}), do: [:csin]
-  defp node_helpers(%{op: :cos, type: {:c, _}}), do: [:ccos]
-  defp node_helpers(%{op: :tan, type: {:c, _}}), do: [:ctan]
-  defp node_helpers(%{op: :sinh, type: {:c, _}}), do: [:csinh]
-  defp node_helpers(%{op: :cosh, type: {:c, _}}), do: [:ccosh]
-  defp node_helpers(%{op: :tanh, type: {:c, _}}), do: [:ctanh]
-  defp node_helpers(%{op: :asin, type: {:c, _}}), do: [:casin]
-  defp node_helpers(%{op: :acos, type: {:c, _}}), do: [:cacos]
-  defp node_helpers(%{op: :atan, type: {:c, _}}), do: [:catan]
-  defp node_helpers(%{op: :asinh, type: {:c, _}}), do: [:casinh]
-  defp node_helpers(%{op: :acosh, type: {:c, _}}), do: [:cacosh]
-  defp node_helpers(%{op: :atanh, type: {:c, _}}), do: [:catanh]
-  defp node_helpers(%{op: :sigmoid, type: {:c, _}}), do: [:csigmoid]
-  defp node_helpers(%{op: :sign, type: {:c, _}}), do: [:csign]
-  defp node_helpers(%{op: :erf_inv}), do: [:erfinv]
-  defp node_helpers(%{op: :round, type: t}), do: if(Types.float_type?(t), do: [:round], else: [])
+  defp node_helpers(%{op: :exp, type: {:c, _}}, _all_nodes), do: [:cexp]
+  defp node_helpers(%{op: :expm1, type: {:c, _}}, _all_nodes), do: [:cexpm1]
+  defp node_helpers(%{op: :log, type: {:c, _}}, _all_nodes), do: [:clog]
+  defp node_helpers(%{op: :log1p, type: {:c, _}}, _all_nodes), do: [:clog1p]
+  defp node_helpers(%{op: :sqrt, type: {:c, _}}, _all_nodes), do: [:csqrt]
+  defp node_helpers(%{op: :rsqrt, type: {:c, _}}, _all_nodes), do: [:crsqrt]
+  defp node_helpers(%{op: :cbrt, type: {:c, _}}, _all_nodes), do: [:ccbrt]
+  defp node_helpers(%{op: :pow, type: {:c, _}}, _all_nodes), do: [:cpow]
+  defp node_helpers(%{op: :sin, type: {:c, _}}, _all_nodes), do: [:csin]
+  defp node_helpers(%{op: :cos, type: {:c, _}}, _all_nodes), do: [:ccos]
+  defp node_helpers(%{op: :tan, type: {:c, _}}, _all_nodes), do: [:ctan]
+  defp node_helpers(%{op: :sinh, type: {:c, _}}, _all_nodes), do: [:csinh]
+  defp node_helpers(%{op: :cosh, type: {:c, _}}, _all_nodes), do: [:ccosh]
+  defp node_helpers(%{op: :tanh, type: {:c, _}}, _all_nodes), do: [:ctanh]
+  defp node_helpers(%{op: :asin, type: {:c, _}}, _all_nodes), do: [:casin]
+  defp node_helpers(%{op: :acos, type: {:c, _}}, _all_nodes), do: [:cacos]
+  defp node_helpers(%{op: :atan, type: {:c, _}}, _all_nodes), do: [:catan]
+  defp node_helpers(%{op: :asinh, type: {:c, _}}, _all_nodes), do: [:casinh]
+  defp node_helpers(%{op: :acosh, type: {:c, _}}, _all_nodes), do: [:cacosh]
+  defp node_helpers(%{op: :atanh, type: {:c, _}}, _all_nodes), do: [:catanh]
+  defp node_helpers(%{op: :sigmoid, type: {:c, _}}, _all_nodes), do: [:csigmoid]
+  defp node_helpers(%{op: :sign, type: {:c, _}}, _all_nodes), do: [:csign]
+  defp node_helpers(%{op: :divide, type: {:c, _}}, _all_nodes), do: [:cdiv]
 
-  defp node_helpers(%{op: :quotient, type: t}),
+  defp node_helpers(%{op: :abs, args: [cid]}, all_nodes) do
+    if Types.complex_type?(Map.fetch!(all_nodes, cid).type), do: [:cnorm], else: []
+  end
+
+  defp node_helpers(%{op: :erf_inv}, _all_nodes), do: [:erfinv]
+
+  defp node_helpers(%{op: :round, type: t}, _all_nodes),
+    do: if(Types.float_type?(t), do: [:round], else: [])
+
+  defp node_helpers(%{op: :ceil, type: {:bf, 16}}, _all_nodes), do: [:ceil_bf16]
+  defp node_helpers(%{op: :floor, type: {:bf, 16}}, _all_nodes), do: [:floor_bf16]
+
+  defp node_helpers(%{op: :acos, type: t}, _all_nodes),
+    do: if(Types.float_type?(t), do: [:acos], else: [])
+
+  defp node_helpers(%{op: :asin, type: {:f, 64}}, _all_nodes), do: [:asin_f64]
+
+  defp node_helpers(%{op: :exp, type: t}, _all_nodes),
+    do: if(Types.float_type?(t), do: [:exp], else: [])
+
+  defp node_helpers(%{op: :sigmoid, type: t}, _all_nodes),
+    do: if(Types.float_type?(t), do: [:sigmoid], else: [])
+
+  defp node_helpers(%{op: :cosh, type: t}, _all_nodes),
+    do: if(Types.float_type?(t), do: [:cosh], else: [])
+
+  defp node_helpers(%{op: :tanh, type: t}, _all_nodes),
+    do: if(Types.float_type?(t), do: [:tanh], else: [])
+
+  defp node_helpers(%{op: :pow, args: [_l, r], type: t}, all_nodes) do
+    if Types.float_type?(t) do
+      case Map.fetch!(all_nodes, r) do
+        %{op: :constant, value: v} when v == 2 or v == 2.0 or v == 3 or v == 3.0 -> []
+        _ -> [:pow]
+      end
+    else
+      []
+    end
+  end
+
+  defp node_helpers(%{op: :quotient, type: t}, _all_nodes),
     do: if(Types.signed_int_type?(t), do: [:sdiv], else: [:udiv])
 
-  defp node_helpers(%{op: :remainder, type: {:f, 64}}), do: [:frem_f64]
+  defp node_helpers(%{op: :remainder, type: {:f, 64}}, _all_nodes), do: [:frem_f64]
 
-  defp node_helpers(%{op: :remainder, type: t}) do
+  defp node_helpers(%{op: :remainder, type: t}, _all_nodes) do
     cond do
       Types.float_type?(t) -> [:frem_f32]
       Types.signed_int_type?(t) -> [:srem]
@@ -525,10 +586,16 @@ defmodule DarkFlameMaster.Codegen.Ops do
     end
   end
 
-  defp node_helpers(%{op: :max, type: t}), do: if(Types.float_type?(t), do: [:fmax], else: [])
-  defp node_helpers(%{op: :min, type: t}), do: if(Types.float_type?(t), do: [:fmin], else: [])
-  defp node_helpers(%{op: :sign, type: t}), do: if(Types.float_type?(t), do: [:fsign], else: [])
-  defp node_helpers(_), do: []
+  defp node_helpers(%{op: :max, type: t}, _all_nodes),
+    do: if(Types.float_type?(t), do: [:fmax], else: [])
+
+  defp node_helpers(%{op: :min, type: t}, _all_nodes),
+    do: if(Types.float_type?(t), do: [:fmin], else: [])
+
+  defp node_helpers(%{op: :sign, type: t}, _all_nodes),
+    do: if(Types.float_type?(t), do: [:fsign], else: [])
+
+  defp node_helpers(_, _all_nodes), do: []
 
   defp fp8_to_f32_helper_def(false) do
     """
@@ -700,7 +767,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     |> String.trim_trailing()
   end
 
-  defp round_helper_def do
+  defp round_helper_def(false) do
     """
     @inline(.always)
     def _dfm_round[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
@@ -711,6 +778,211 @@ defmodule DarkFlameMaster.Codegen.Ops do
             SIMD[dt, W](0.0),
         )
         return isnan(x).select(x, isinf(x).select(x, t + inc))
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Metal AIR rejecting bfloat16 ceil/floor/round/trunc ops:
+  # https://github.com/modular/modular/issues/7472
+  defp round_helper_def(true) do
+    """
+    @inline(.always)
+    def _dfm_round_core[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var t = trunc(x)
+        var frac = abs(x - t)
+        var inc = frac.ge(Scalar[dt](0.5)).select(
+            x.lt(Scalar[dt](0.0)).select(SIMD[dt, W](-1.0), SIMD[dt, W](1.0)),
+            SIMD[dt, W](0.0),
+        )
+        return isnan(x).select(x, isinf(x).select(x, t + inc))
+
+    @inline(.always)
+    def _dfm_round[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        comptime if dt == DType.bfloat16 and (_accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple")):
+            return _dfm_round_core(x.cast[DType.float32]()).cast[dt]()
+        else:
+            return _dfm_round_core(x)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp ceil_bf16_helper_def(false) do
+    """
+    @inline(.always)
+    def _dfm_ceil_bf16[W: SIMDLength](x: SIMD[DType.bfloat16, W]) -> SIMD[DType.bfloat16, W]:
+        return ceil(x)
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Metal AIR rejecting bfloat16 ceil:
+  # https://github.com/modular/modular/issues/7472
+  defp ceil_bf16_helper_def(true) do
+    """
+    @inline(.always)
+    def _dfm_ceil_bf16[W: SIMDLength](x: SIMD[DType.bfloat16, W]) -> SIMD[DType.bfloat16, W]:
+        comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
+            return ceil(x.cast[DType.float32]()).cast[DType.bfloat16]()
+        else:
+            return ceil(x)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp floor_bf16_helper_def(false) do
+    """
+    @inline(.always)
+    def _dfm_floor_bf16[W: SIMDLength](x: SIMD[DType.bfloat16, W]) -> SIMD[DType.bfloat16, W]:
+        return floor(x)
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Metal AIR rejecting bfloat16 floor:
+  # https://github.com/modular/modular/issues/7472
+  defp floor_bf16_helper_def(true) do
+    """
+    @inline(.always)
+    def _dfm_floor_bf16[W: SIMDLength](x: SIMD[DType.bfloat16, W]) -> SIMD[DType.bfloat16, W]:
+        comptime if _accelerator_arch().startswith("metal") or _accelerator_arch().startswith("apple"):
+            return floor(x.cast[DType.float32]()).cast[DType.bfloat16]()
+        else:
+            return floor(x)
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Mojo <= 1.3.0 acos returning 0.0/pi outside [-1, 1] on f32/f16/bf16:
+  # https://github.com/modular/modular/issues/7742
+  defp acos_helper_def(false) do
+    """
+    @inline(.always)
+    def _dfm_acos[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        comptime if dt == DType.float64:
+            return acos(x)
+        else:
+            var in_dom = abs(x).le(Scalar[dt](1.0))
+            var sx = in_dom.select(x, SIMD[dt, W](0.0))
+            var nan = SIMD[dt, W](0.0) / SIMD[dt, W](0.0)
+            return in_dom.select(acos(sx), nan)
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Mojo <= 1.3.0 acos out-of-domain clamp (#7742) and GPU f64 acos NVPTX crash / AMD empty s_endpgm (#7879):
+  # https://github.com/modular/modular/issues/7742
+  # https://github.com/modular/modular/issues/7879
+  defp acos_helper_def(true) do
+    """
+    @inline(.always)
+    def _dfm_acos[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var in_dom = abs(x).le(Scalar[dt](1.0))
+        var sx = in_dom.select(x, SIMD[dt, W](0.0))
+        var nan = SIMD[dt, W](0.0) / SIMD[dt, W](0.0)
+        comptime if dt == DType.float64:
+            var rem = sqrt(max((Scalar[dt](1.0) - sx) * (Scalar[dt](1.0) + sx), Scalar[dt](0.0)))
+            return in_dom.select(atan2(rem, sx), nan)
+        else:
+            return in_dom.select(acos(sx), nan)
+    """
+    |> String.trim_trailing()
+  end
+
+  defp asin_f64_helper_def(false) do
+    """
+    @inline(.always)
+    def _dfm_asin_f64[W: SIMDLength](x: SIMD[DType.float64, W]) -> SIMD[DType.float64, W]:
+        return asin(x)
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for GPU Float64 asin NVPTX crash and AMD empty s_endpgm:
+  # https://github.com/modular/modular/issues/7879
+  defp asin_f64_helper_def(true) do
+    """
+    @inline(.always)
+    def _dfm_asin_f64[W: SIMDLength](x: SIMD[DType.float64, W]) -> SIMD[DType.float64, W]:
+        var in_dom = abs(x).le(Scalar[DType.float64](1.0))
+        var sx = in_dom.select(x, SIMD[DType.float64, W](0.0))
+        var rem = sqrt(max((Scalar[DType.float64](1.0) - sx) * (Scalar[DType.float64](1.0) + sx), Scalar[DType.float64](0.0)))
+        var nan = SIMD[DType.float64, W](0.0) / SIMD[DType.float64, W](0.0)
+        return in_dom.select(atan2(sx, rem), nan)
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Mojo CPU exp(NaN) returning +Inf:
+  # https://github.com/modular/modular/issues/7646
+  # https://github.com/modular/modular/issues/7098
+  defp exp_helper_def do
+    """
+    @inline(.always)
+    def _dfm_exp[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var valid = x.eq(x)
+        var sx = valid.select(x, SIMD[dt, W](0.0))
+        return valid.select(exp(sx), x)
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Mojo CPU sigmoid(NaN) returning 0.0 via exp(NaN) == +Inf:
+  # https://github.com/modular/modular/issues/7646
+  defp sigmoid_helper_def do
+    """
+    @inline(.always)
+    def _dfm_sigmoid[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var one = SIMD[dt, W](1.0)
+        return one / (one + _dfm_exp(-x))
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Mojo CPU cosh(NaN) returning +Inf via _exp_impl clamp:
+  # https://github.com/modular/modular/issues/7646
+  defp cosh_helper_def do
+    """
+    @inline(.always)
+    def _dfm_cosh[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var valid = x.eq(x)
+        var sx = valid.select(x, SIMD[dt, W](0.0))
+        return valid.select(cosh(sx), x)
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Mojo tanh(NaN) == 1.0 (#7772) and f32 tanh > 1.0 / tiny-|x| ULP loss (#8051):
+  # https://github.com/modular/modular/issues/7772
+  # https://github.com/modular/modular/issues/8051
+  defp tanh_helper_def do
+    """
+    @inline(.always)
+    def _dfm_tanh[dt: DType, W: SIMDLength](x: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var valid = x.eq(x)
+        var sx = valid.select(x, SIMD[dt, W](0.0))
+        var t = tanh(sx)
+        comptime if dt == DType.float32:
+            t = min(max(t, SIMD[dt, W](-1.0)), SIMD[dt, W](1.0))
+            t = abs(sx).lt(Scalar[dt](1.0e-4)).select(sx, t)
+        elif dt == DType.float64:
+            t = min(max(t, SIMD[dt, W](-1.0)), SIMD[dt, W](1.0))
+            t = abs(sx).lt(Scalar[dt](1.0e-8)).select(sx, t)
+        return valid.select(t, x)
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Mojo CPU pow(x, NaN) / pow(NaN, y) returning +Inf via _exp_impl clamp:
+  # https://github.com/modular/modular/issues/7646
+  defp pow_helper_def do
+    """
+    @inline(.always)
+    def _dfm_pow[dt: DType, W: SIMDLength](a: SIMD[dt, W], b: SIMD[dt, W]) -> SIMD[dt, W] where dt.is_floating_point():
+        var valid = a.eq(a) & b.eq(b)
+        var sa = valid.select(a, SIMD[dt, W](1.0))
+        var sb = valid.select(b, SIMD[dt, W](1.0))
+        var nan = SIMD[dt, W](0.0) / SIMD[dt, W](0.0)
+        return valid.select(sa ** sb, nan)
     """
     |> String.trim_trailing()
   end
@@ -916,19 +1188,47 @@ defmodule DarkFlameMaster.Codegen.Ops do
     |> String.trim_trailing()
   end
 
+  # Workaround for finite out-of-range float-to-int .cast[]() lowering to LLVM fptosi/fptoui poison:
+  # https://github.com/modular/modular/issues/6771
   defp ftoi_helper_def do
     """
     @inline(.always)
     def _dfm_ftoi[dst_dt: DType, src_dt: DType, W: SIMDLength](x: SIMD[src_dt, W]) -> SIMD[dst_dt, W] where src_dt.is_floating_point() and dst_dt.is_integral():
+        comptime work_dt = DType.float64 if src_dt == DType.float64 else DType.float32
+        var xf = x.cast[work_dt]()
         var z = SIMD[dst_dt, W](0)
         var lo = SIMD[dst_dt, W](Scalar[dst_dt].min)
         var hi = SIMD[dst_dt, W](Scalar[dst_dt].max)
-        var is_nan = isnan(x)
-        var is_ninf = isinf(x) & x.lt(SIMD[src_dt, W](0.0))
-        var is_pinf = isinf(x) & x.gt(SIMD[src_dt, W](0.0))
-        var safe = (is_nan | is_ninf | is_pinf).select(SIMD[src_dt, W](0.0), x)
+        comptime lo_f = Scalar[work_dt](
+            -128.0 if dst_dt == DType.int8 else (
+                -32768.0 if dst_dt == DType.int16 else (
+                    -2147483648.0 if dst_dt == DType.int32 else (
+                        -9223372036854775808.0 if dst_dt == DType.int64 else 0.0
+                    )
+                )
+            )
+        )
+        comptime hi_f = Scalar[work_dt](
+            128.0 if dst_dt == DType.int8 else (
+                32768.0 if dst_dt == DType.int16 else (
+                    2147483648.0 if dst_dt == DType.int32 else (
+                        9223372036854775808.0 if dst_dt == DType.int64 else (
+                            256.0 if dst_dt == DType.uint8 else (
+                                65536.0 if dst_dt == DType.uint16 else (
+                                    4294967296.0 if dst_dt == DType.uint32 else 18446744073709551616.0
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        var is_nan = isnan(xf)
+        var is_lo = xf.le(SIMD[work_dt, W](lo_f))
+        var is_hi = xf.ge(SIMD[work_dt, W](hi_f))
+        var safe = (is_nan | is_lo | is_hi).select(SIMD[work_dt, W](0.0), xf)
         var raw = safe.cast[dst_dt]()
-        return is_nan.select(z, is_ninf.select(lo, is_pinf.select(hi, raw)))
+        return is_nan.select(z, is_lo.select(lo, is_hi.select(hi, raw)))
     """
     |> String.trim_trailing()
   end
@@ -962,11 +1262,56 @@ defmodule DarkFlameMaster.Codegen.Ops do
     |> String.trim_trailing()
   end
 
+  # Workaround for Mojo ComplexSIMD.norm() overflowing/underflowing raw re^2 + im^2:
+  # https://github.com/modular/modular/issues/7939
+  defp complex_helper_def(:cnorm) do
+    """
+    @inline(.always)
+    def _dfm_cnorm[dt: DType](z: ComplexSIMD[dt, 1]) -> Scalar[dt] where dt.is_floating_point():
+        var a = abs(z.re)
+        var b = abs(z.im)
+        if isinf(a) or isinf(b):
+            return Scalar[dt](1.0) / Scalar[dt](0.0)
+        if isnan(a) or isnan(b):
+            return Scalar[dt](0.0) / Scalar[dt](0.0)
+        var hi = max(a, b)
+        var lo = min(a, b)
+        if hi == Scalar[dt](0.0):
+            return Scalar[dt](0.0)
+        var r = lo / hi
+        return hi * sqrt(Scalar[dt](1.0) + r * r)
+    """
+    |> String.trim_trailing()
+  end
+
+  # Workaround for Mojo ComplexSIMD.__truediv__ overflowing squared_norm() to NaN (Smith's algorithm):
+  # https://github.com/modular/modular/issues/7953
+  defp complex_helper_def(:cdiv) do
+    """
+    @inline(.always)
+    def _dfm_cdiv[dt: DType](a: ComplexSIMD[dt, 1], b: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
+        var abs_br = abs(b.re)
+        var abs_bi = abs(b.im)
+        if abs_br >= abs_bi:
+            if abs_br == Scalar[dt](0.0):
+                var nan = Scalar[dt](0.0) / Scalar[dt](0.0)
+                return ComplexSIMD[dt, 1](nan, nan)
+            var r = b.im / b.re
+            var denom = b.re + b.im * r
+            return ComplexSIMD[dt, 1]((a.re + a.im * r) / denom, (a.im - a.re * r) / denom)
+        else:
+            var r = b.re / b.im
+            var denom = b.im + b.re * r
+            return ComplexSIMD[dt, 1]((a.re * r + a.im) / denom, (a.im * r - a.re) / denom)
+    """
+    |> String.trim_trailing()
+  end
+
   defp complex_helper_def(:cexp) do
     """
     @inline(.always)
     def _dfm_cexp[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        var e = exp(z.re)
+        var e = _dfm_exp(z.re)
         return ComplexSIMD[dt, 1](e * cos(z.im), e * sin(z.im))
     """
     |> String.trim_trailing()
@@ -976,7 +1321,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_clog[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        return ComplexSIMD[dt, 1](log(z.norm()), atan2(z.im, z.re))
+        return ComplexSIMD[dt, 1](log(_dfm_cnorm(z)), atan2(z.im, z.re))
     """
     |> String.trim_trailing()
   end
@@ -985,7 +1330,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_csqrt[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        var r = z.norm()
+        var r = _dfm_cnorm(z)
         var re = sqrt(max((r + z.re) * Scalar[dt](0.5), Scalar[dt](0.0)))
         var im_mag = sqrt(max((r - z.re) * Scalar[dt](0.5), Scalar[dt](0.0)))
         var im = -im_mag if z.im < Scalar[dt](0.0) else im_mag
@@ -998,7 +1343,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_ccbrt[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        var r = cbrt(z.norm())
+        var r = cbrt(_dfm_cnorm(z))
         var th = atan2(z.im, z.re) / Scalar[dt](3.0)
         return ComplexSIMD[dt, 1](r * cos(th), r * sin(th))
     """
@@ -1022,7 +1367,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_csin[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        return ComplexSIMD[dt, 1](sin(z.re) * cosh(z.im), cos(z.re) * sinh(z.im))
+        return ComplexSIMD[dt, 1](sin(z.re) * _dfm_cosh(z.im), cos(z.re) * sinh(z.im))
     """
     |> String.trim_trailing()
   end
@@ -1031,7 +1376,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_ccos[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        return ComplexSIMD[dt, 1](cos(z.re) * cosh(z.im), -sin(z.re) * sinh(z.im))
+        return ComplexSIMD[dt, 1](cos(z.re) * _dfm_cosh(z.im), -sin(z.re) * sinh(z.im))
     """
     |> String.trim_trailing()
   end
@@ -1040,10 +1385,10 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_ctan[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        var ty = tanh(z.im)
+        var ty = _dfm_tanh(z.im)
         var num = ComplexSIMD[dt, 1](sin(z.re), cos(z.re) * ty)
         var den = ComplexSIMD[dt, 1](cos(z.re), -sin(z.re) * ty)
-        return num / den
+        return _dfm_cdiv(num, den)
     """
     |> String.trim_trailing()
   end
@@ -1052,7 +1397,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_csinh[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        return ComplexSIMD[dt, 1](sinh(z.re) * cos(z.im), cosh(z.re) * sin(z.im))
+        return ComplexSIMD[dt, 1](sinh(z.re) * cos(z.im), _dfm_cosh(z.re) * sin(z.im))
     """
     |> String.trim_trailing()
   end
@@ -1061,7 +1406,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_ccosh[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        return ComplexSIMD[dt, 1](cosh(z.re) * cos(z.im), sinh(z.re) * sin(z.im))
+        return ComplexSIMD[dt, 1](_dfm_cosh(z.re) * cos(z.im), sinh(z.re) * sin(z.im))
     """
     |> String.trim_trailing()
   end
@@ -1070,10 +1415,10 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_ctanh[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        var tx = tanh(z.re)
+        var tx = _dfm_tanh(z.re)
         var num = ComplexSIMD[dt, 1](tx * cos(z.im), sin(z.im))
         var den = ComplexSIMD[dt, 1](cos(z.im), tx * sin(z.im))
-        return num / den
+        return _dfm_cdiv(num, den)
     """
     |> String.trim_trailing()
   end
@@ -1132,7 +1477,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     @inline(.always)
     def _dfm_catanh[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
         var one = ComplexSIMD[dt, 1](1.0, 0.0)
-        return ComplexSIMD[dt, 1](0.5, 0.0) * _dfm_clog((one + z) / (one - z))
+        return ComplexSIMD[dt, 1](0.5, 0.0) * _dfm_clog(_dfm_cdiv(one + z, one - z))
     """
     |> String.trim_trailing()
   end
@@ -1142,7 +1487,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     @inline(.always)
     def _dfm_csigmoid[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
         var one = ComplexSIMD[dt, 1](1.0, 0.0)
-        return one / (one + _dfm_cexp(-z))
+        return _dfm_cdiv(one, one + _dfm_cexp(-z))
     """
     |> String.trim_trailing()
   end
@@ -1169,7 +1514,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_crsqrt[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        return ComplexSIMD[dt, 1](1.0, 0.0) / _dfm_csqrt(z)
+        return _dfm_cdiv(ComplexSIMD[dt, 1](1.0, 0.0), _dfm_csqrt(z))
     """
     |> String.trim_trailing()
   end
@@ -1178,7 +1523,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_csign[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        var r = z.norm()
+        var r = _dfm_cnorm(z)
         if r == Scalar[dt](0.0):
             return ComplexSIMD[dt, 1](0.0, 0.0)
         return ComplexSIMD[dt, 1](z.re / r, z.im / r)
@@ -1484,7 +1829,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
         child = Map.fetch!(all_nodes, cid)
 
         if Types.complex_type?(child.type) do
-          "(#{ref_fn.(cid)}).norm()"
+          "_dfm_cnorm(#{ref_fn.(cid)})"
         else
           wrap_out.("abs(#{c_ref.(cid)})")
         end
@@ -1540,12 +1885,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
           "_dfm_csigmoid(#{ref_fn.(cid)})"
         else
           if ct in [{:f, 16}, {:bf, 16}] do
-            one = lit(1.0, {:f, 32}, width)
-            v32 = "(#{c_ref.(cid)}).cast[DType.float32]()"
-            "(#{one} / (#{one} + exp(-(#{v32})))).cast[#{dtype}]()"
+            "_dfm_sigmoid((#{c_ref.(cid)}).cast[DType.float32]()).cast[#{dtype}]()"
           else
-            one = lit(1.0, ct, width)
-            wrap_out.("(#{one} / (#{one} + exp(-(#{c_ref.(cid)}))))")
+            wrap_out.("_dfm_sigmoid(#{c_ref.(cid)})")
           end
         end
 
@@ -1582,13 +1924,25 @@ defmodule DarkFlameMaster.Codegen.Ops do
             "(#{v}).gt(#{zero}).cast[#{dtype}]()"
         end
 
+      op when op in [:cosh, :tanh] ->
+        [cid] = node.args
+
+        cond do
+          complex? ->
+            "_dfm_c#{op}(#{ref_fn.(cid)})"
+
+          ct in [{:f, 16}, {:bf, 16}] ->
+            "_dfm_#{op}((#{c_ref.(cid)}).cast[DType.float32]()).cast[#{dtype}]()"
+
+          true ->
+            wrap_out.("_dfm_#{op}(#{c_ref.(cid)})")
+        end
+
       op
       when op in [
              :expm1,
              :log1p,
              :sinh,
-             :cosh,
-             :tanh,
              :asinh,
              :acosh,
              :atanh,
@@ -1608,9 +1962,49 @@ defmodule DarkFlameMaster.Codegen.Ops do
             wrap_out.("#{op}(#{c_ref.(cid)})")
         end
 
+      :exp ->
+        [cid] = node.args
+
+        if complex? do
+          "_dfm_cexp(#{ref_fn.(cid)})"
+        else
+          wrap_out.("_dfm_exp(#{c_ref.(cid)})")
+        end
+
+      :acos ->
+        [cid] = node.args
+
+        if complex? do
+          "_dfm_cacos(#{ref_fn.(cid)})"
+        else
+          wrap_out.("_dfm_acos(#{c_ref.(cid)})")
+        end
+
+      :asin ->
+        [cid] = node.args
+
+        cond do
+          complex? ->
+            "_dfm_casin(#{ref_fn.(cid)})"
+
+          ct == {:f, 64} ->
+            "_dfm_asin_f64(#{c_ref.(cid)})"
+
+          true ->
+            wrap_out.("asin(#{c_ref.(cid)})")
+        end
+
+      op when op in [:ceil, :floor] ->
+        [cid] = node.args
+
+        if ct == {:bf, 16} do
+          "_dfm_#{op}_bf16(#{c_ref.(cid)})"
+        else
+          wrap_out.("#{op}(#{c_ref.(cid)})")
+        end
+
       op
       when op in [
-             :exp,
              :log,
              :sqrt,
              :rsqrt,
@@ -1618,11 +2012,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
              :sin,
              :cos,
              :tan,
-             :asin,
-             :acos,
-             :atan,
-             :ceil,
-             :floor
+             :atan
            ] ->
         [cid] = node.args
 
@@ -1646,7 +2036,12 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
       :divide ->
         [l, r] = node.args
-        wrap_out.("((#{c_ref.(l)}) / (#{c_ref.(r)}))")
+
+        if complex? do
+          "_dfm_cdiv(#{c_ref.(l)}, #{c_ref.(r)})"
+        else
+          wrap_out.("((#{c_ref.(l)}) / (#{c_ref.(r)}))")
+        end
 
       :pow ->
         [l, r] = node.args
@@ -1664,14 +2059,25 @@ defmodule DarkFlameMaster.Codegen.Ops do
               "_dfm_cpow(#{lv}, #{c_ref.(r)})"
 
             _ ->
-              "((#{lv}) ** (#{c_ref.(r)}))"
+              if Types.float_type?(node.type) do
+                "_dfm_pow(#{lv}, #{c_ref.(r)})"
+              else
+                "((#{lv}) ** (#{c_ref.(r)}))"
+              end
           end
 
         wrap_out.(expr)
 
       :atan2 ->
         [l, r] = node.args
-        wrap_out.("atan2(#{c_ref.(l)}, #{c_ref.(r)})")
+
+        # Workaround for Mojo <= 1.3.0 calling 32/64-bit libm with 16-bit args:
+        # https://github.com/modular/modular/issues/7115
+        if ct in [{:f, 16}, {:bf, 16}] do
+          "atan2((#{c_ref.(l)}).cast[DType.float32](), (#{c_ref.(r)}).cast[DType.float32]()).cast[#{dtype}]()"
+        else
+          wrap_out.("atan2(#{c_ref.(l)}, #{c_ref.(r)})")
+        end
 
       :max ->
         [l, r] = node.args
