@@ -320,11 +320,47 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
           end
         end
 
+        check_no_atoms = fn rec, term, path ->
+          cond do
+            is_atom(term) ->
+              raise "unexpected atom " <> inspect(term) <> " in wire payload " <> path
+
+            is_list(term) ->
+              walk_list = fn walk, lst ->
+                case lst do
+                  [] ->
+                    :ok
+
+                  [h | t] ->
+                    rec.(rec, h, path)
+                    walk.(walk, t)
+
+                  improper ->
+                    rec.(rec, improper, path)
+                end
+              end
+              walk_list.(walk_list, term)
+
+            is_tuple(term) ->
+              term |> Tuple.to_list() |> Enum.each(&rec.(rec, &1, path))
+
+            is_map(term) ->
+              Enum.each(term, fn {k, v} ->
+                rec.(rec, k, path)
+                rec.(rec, v, path)
+              end)
+
+            true ->
+              :ok
+          end
+        end
+
         for {path, expected_count} <- [{snap_path, 131}, {legacy_path, 1}, {nested_path, 1}] do
           bin = File.read!(path)
           {raw_decoded, used} = :erlang.binary_to_term(bin, [:safe, :used])
           if used != byte_size(bin), do: raise("unexpected trailing bytes in " <> path)
-          {"dfm_golden_snapshot_v1", raw_entries} = raw_decoded
+          check_no_atoms.(check_no_atoms, raw_decoded, path)
+          {"dfm_golden_snapshot_v2", raw_entries} = raw_decoded
           if length(raw_entries) != expected_count, do: raise("unexpected count for " <> path)
         end
 
@@ -463,8 +499,32 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
 
         assert id2 == e2.id
 
+        # Cross-snapshot diff indexes by normalized ID so atom :foo and binary "foo" compare cleanly.
+        unknown_atom_id = String.to_atom("dfm_cross_snap_" <> rand_hex)
+        unknown_bin_id = Atom.to_string(unknown_atom_id)
+        atom_entry = %{e1 | id: unknown_atom_id}
+        bin_entry = %{e1 | id: unknown_bin_id}
+        assert CodegenGolden.diff_snapshots([atom_entry], [bin_entry]) == []
+
+        bin_entry_diff = %{bin_entry | mojo: bin_entry.mojo <> "\n// diff\n"}
+
+        assert [{^unknown_atom_id, :l3_mojo, _off, _, _, _, _}] =
+                 CodegenGolden.diff_snapshots([atom_entry], [bin_entry_diff])
+
         # Duplicate and mixed atom/binary colliding IDs fail fast on write and diff.
-        dup_mixed = [e1, %{e1 | id: Atom.to_string(e1.id), mojo: "// changed"}]
+        changed_mojo = "// changed"
+        changed_l3 = :crypto.hash(:sha256, changed_mojo) |> Base.encode16(case: :lower)
+
+        dup_mixed = [
+          e1,
+          %{
+            e1
+            | id: Atom.to_string(e1.id),
+              mojo: changed_mojo,
+              byte_size: byte_size(changed_mojo),
+              l3_sha256: changed_l3
+          }
+        ]
 
         assert_raise ArgumentError, ~r/duplicate or colliding case ID/, fn ->
           CodegenGolden.write_snapshot_entries!(Path.join(tmp_dir, "dup_mixed.etf"), dup_mixed)
@@ -476,6 +536,70 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
 
         assert_raise ArgumentError, ~r/duplicate or colliding case ID/, fn ->
           CodegenGolden.diff_snapshots(sample, [e1, e1])
+        end
+
+        # Non-atom or reserved option keys, kind/target/stage tags, invalid IDs, and mismatched L3 fail on write.
+        for bad_key <- ["device", "nil", "true", "false", nil, true, false, :"", <<255>>] do
+          assert_raise ArgumentError, ~r/invalid option key|invalid empty atom tag/, fn ->
+            CodegenGolden.write_snapshot_entries!(
+              Path.join(tmp_dir, "bad_opt_key.etf"),
+              [%{e1 | opts: [{bad_key, :cpu}]}]
+            )
+          end
+        end
+
+        for bad_id <- [
+              "nil",
+              "true",
+              "false",
+              "",
+              <<255>>,
+              String.duplicate("a", 256),
+              String.duplicate("a\u0301", 128),
+              nil,
+              true
+            ] do
+          assert_raise ArgumentError, ~r/invalid case ID|invalid empty case ID/, fn ->
+            CodegenGolden.write_snapshot_entries!(
+              Path.join(tmp_dir, "bad_id.etf"),
+              [%{e1 | id: bad_id}]
+            )
+          end
+        end
+
+        assert_raise ArgumentError, ~r/invalid kind/, fn ->
+          CodegenGolden.write_snapshot_entries!(
+            Path.join(tmp_dir, "bad_kind.etf"),
+            [%{e1 | kind: "eager"}]
+          )
+        end
+
+        assert_raise ArgumentError, ~r/invalid target/, fn ->
+          CodegenGolden.write_snapshot_entries!(
+            Path.join(tmp_dir, "bad_target.etf"),
+            [%{e1 | target: "cpu"}]
+          )
+        end
+
+        assert_raise ArgumentError, ~r/invalid stage_tag/, fn ->
+          CodegenGolden.write_snapshot_entries!(
+            Path.join(tmp_dir, "bad_stage_tag.etf"),
+            [%{e1 | stage_tags: ["fused_elem"]}]
+          )
+        end
+
+        assert_raise ArgumentError, ~r/mismatched byte_size/, fn ->
+          CodegenGolden.write_snapshot_entries!(
+            Path.join(tmp_dir, "bad_write_bs.etf"),
+            [%{e1 | byte_size: e1.byte_size + 1}]
+          )
+        end
+
+        assert_raise ArgumentError, ~r/mismatched l3_sha256 digest/, fn ->
+          CodegenGolden.write_snapshot_entries!(
+            Path.join(tmp_dir, "bad_write_sha.etf"),
+            [%{e1 | l3_sha256: String.duplicate("0", 64)}]
+          )
         end
 
         # Unsupported option values fail fast before writing.
@@ -498,7 +622,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
         CodegenGolden.write_snapshot_entries!(valid_path, [e1])
         valid_bin = File.read!(valid_path)
 
-        # 1. Trailing bytes rejected by [:safe, :used].
+        # 1. Trailing bytes and truncated/corrupt ETF rejected by [:safe, :used].
         trailing_path = Path.join(tmp_dir, "trailing.etf")
         File.write!(trailing_path, valid_bin <> <<0, 1, 2>>)
 
@@ -506,31 +630,160 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
           CodegenGolden.read_snapshot!(trailing_path)
         end
 
-        {"dfm_golden_snapshot_v1", [wire_e1]} = :erlang.binary_to_term(valid_bin, [:safe])
+        truncated_path = Path.join(tmp_dir, "truncated.etf")
+        File.write!(truncated_path, binary_part(valid_bin, 0, div(byte_size(valid_bin), 2)))
 
-        # 2. Pre-v1 / malformed top-level payloads, duplicate decoded IDs, and invalid fields.
+        assert_raise ArgumentError, ~r/failed to safely decode golden snapshot/, fn ->
+          CodegenGolden.read_snapshot!(truncated_path)
+        end
+
+        corrupt_path = Path.join(tmp_dir, "corrupt.etf")
+        File.write!(corrupt_path, <<131, 99, 0>>)
+
+        assert_raise ArgumentError, ~r/failed to safely decode golden snapshot/, fn ->
+          CodegenGolden.read_snapshot!(corrupt_path)
+        end
+
+        {"dfm_golden_snapshot_v2", [wire_e1]} = :erlang.binary_to_term(valid_bin, [:safe])
+        long_atom_str = String.duplicate("a", 256)
+        combining_overlong_str = String.duplicate("a\u0301", 128)
+        uninterned_dup_key = "dfm_uninterned_dup_map_key_" <> rand_hex
+
+        # 2. Pre-v2 / malformed top-level payloads, duplicate decoded IDs, and invalid fields.
         bad_payloads = [
           {"pre_v1_list", [wire_e1], ~r/invalid or unsupported golden snapshot payload/},
-          {"dup_decoded_id", {"dfm_golden_snapshot_v1", [wire_e1, wire_e1]},
+          {"v1_legacy_payload", {"dfm_golden_snapshot_v1", [wire_e1]},
+           ~r/invalid or unsupported golden snapshot payload/},
+          {"improper_entries_list", {"dfm_golden_snapshot_v2", [wire_e1 | 1]},
+           ~r/invalid improper list for snapshot entries/},
+          {"dup_decoded_id", {"dfm_golden_snapshot_v2", [wire_e1, wire_e1]},
            ~r/duplicate case ID in decoded golden snapshot/},
-          {"non_string_id", {"dfm_golden_snapshot_v1", [%{wire_e1 | "id" => 123}]},
+          {"extra_string_key", {"dfm_golden_snapshot_v2", [Map.put(wire_e1, "extra", 1)]},
+           ~r/unexpected keys in decoded golden snapshot entry/},
+          {"extra_atom_key", {"dfm_golden_snapshot_v2", [Map.put(wire_e1, :ok, true)]},
+           ~r/unexpected keys in decoded golden snapshot entry/},
+          {"non_string_id", {"dfm_golden_snapshot_v2", [%{wire_e1 | "id" => 123}]},
            ~r/invalid id/},
-          {"empty_id", {"dfm_golden_snapshot_v1", [%{wire_e1 | "id" => ""}]}, ~r/invalid id/},
+          {"empty_id", {"dfm_golden_snapshot_v2", [%{wire_e1 | "id" => ""}]}, ~r/invalid id/},
+          {"reserved_nil_id", {"dfm_golden_snapshot_v2", [%{wire_e1 | "id" => "nil"}]},
+           ~r/invalid id/},
+          {"reserved_true_kind", {"dfm_golden_snapshot_v2", [%{wire_e1 | "kind" => "true"}]},
+           ~r/invalid kind/},
+          {"reserved_false_target",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "target" => "false"}]}, ~r/invalid target/},
+          {"reserved_nil_opt_key",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "opts" => [{"nil", {"int", 1}}]}]},
+           ~r/invalid option key/},
+          {"invalid_utf8_opt_key",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "opts" => [{<<255>>, {"int", 1}}]}]},
+           ~r/invalid option key/},
+          {"overlong_opt_key",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "opts" => [{long_atom_str, {"int", 1}}]}]},
+           ~r/invalid option key/},
+          {"improper_opts_list",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "opts" => [{"device", {"atom", "cpu"}} | 1]}]},
+           ~r/invalid improper list for opts/},
           {"bad_opt_tag",
-           {"dfm_golden_snapshot_v1", [%{wire_e1 | "opts" => [{"device", {"atom", 42}}]}]},
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "opts" => [{"device", {"atom", 42}}]}]},
            ~r/invalid encoded option value/},
           {"raw_opt_tag",
-           {"dfm_golden_snapshot_v1", [%{wire_e1 | "opts" => [{"device", {"raw", 1}}]}]},
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "opts" => [{"device", {"raw", 1}}]}]},
            ~r/invalid encoded option value/},
+          {"reserved_nil_opt_atom",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "opts" => [{"device", {"atom", "nil"}}]}]},
+           ~r/invalid encoded atom option value/},
+          {"reserved_true_opt_atom",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "opts" => [{"device", {"atom", "true"}}]}]},
+           ~r/invalid encoded atom option value/},
+          {"reserved_false_opt_atom",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "opts" => [{"device", {"atom", "false"}}]}]},
+           ~r/invalid encoded atom option value/},
+          {"invalid_utf8_opt_atom",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "opts" => [{"device", {"atom", <<255>>}}]}]},
+           ~r/invalid encoded atom option value/},
+          {"overlong_opt_atom",
+           {"dfm_golden_snapshot_v2",
+            [%{wire_e1 | "opts" => [{"device", {"atom", long_atom_str}}]}]},
+           ~r/invalid encoded atom option value/},
+          {"combining_overlong_opt_atom",
+           {"dfm_golden_snapshot_v2",
+            [%{wire_e1 | "opts" => [{"device", {"atom", combining_overlong_str}}]}]},
+           ~r/invalid encoded atom option value/},
+          {"improper_opt_list",
+           {"dfm_golden_snapshot_v2",
+            [%{wire_e1 | "opts" => [{"device", {"list", [{"int", 1} | 2]}}]}]},
+           ~r/invalid improper list for option list/},
+          {"improper_opt_map",
+           {"dfm_golden_snapshot_v2",
+            [%{wire_e1 | "opts" => [{"device", {"map", [{{"int", 1}, {"int", 2}} | 3]}}]}]},
+           ~r/invalid improper list for option map/},
+          {"dup_opt_map_keys",
+           {"dfm_golden_snapshot_v2",
+            [
+              %{
+                wire_e1
+                | "opts" => [
+                    {"device", {"map", [{{"int", 1}, {"int", 2}}, {{"int", 1}, {"int", 3}}]}}
+                  ]
+              }
+            ]}, ~r/duplicate decoded option map key/},
+          {"dup_opt_map_atom_bin_collision",
+           {"dfm_golden_snapshot_v2",
+            [
+              %{
+                wire_e1
+                | "opts" => [
+                    {"device",
+                     {"map",
+                      [
+                        {{"bin", uninterned_dup_key}, {"int", 1}},
+                        {{"atom", uninterned_dup_key}, {"int", 2}}
+                      ]}}
+                  ]
+              }
+            ]}, ~r/duplicate decoded option map key/},
+          {"decoded_struct_map",
+           {"dfm_golden_snapshot_v2",
+            [
+              %{
+                wire_e1
+                | "opts" => [
+                    {"device",
+                     {"map",
+                      [
+                        {{"atom", "__struct__"}, {"atom", "Elixir.DarkFlameMaster.Mojo"}},
+                        {{"atom", "code"}, {"bin", "x"}}
+                      ]}}
+                  ]
+              }
+            ]}, ~r/unsupported :__struct__ key in decoded option map/},
           {"non_string_stage_tag",
-           {"dfm_golden_snapshot_v1", [%{wire_e1 | "stage_tags" => [42]}]},
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "stage_tags" => [42]}]},
            ~r/invalid stage_tag/},
-          {"bad_l3_digest", {"dfm_golden_snapshot_v1", [%{wire_e1 | "l3_sha256" => "not_hex"}]},
+          {"reserved_nil_stage_tag",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "stage_tags" => ["nil"]}]},
+           ~r/invalid stage_tag/},
+          {"invalid_utf8_stage_tag",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "stage_tags" => [<<255>>]}]},
+           ~r/invalid stage_tag/},
+          {"overlong_stage_tag",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "stage_tags" => [long_atom_str]}]},
+           ~r/invalid stage_tag/},
+          {"improper_stage_tags",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "stage_tags" => ["fused_elem" | 1]}]},
+           ~r/invalid improper list for stage_tags/},
+          {"bad_l3_digest", {"dfm_golden_snapshot_v2", [%{wire_e1 | "l3_sha256" => "not_hex"}]},
            ~r/invalid l3_sha256 digest/},
-          {"bad_l1_digest", {"dfm_golden_snapshot_v1", [%{wire_e1 | "l1_sha256" => "UPPER"}]},
+          {"mismatched_l3_digest",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "l3_sha256" => String.duplicate("0", 64)}]},
+           ~r/mismatched l3_sha256 digest/},
+          {"bad_l1_digest", {"dfm_golden_snapshot_v2", [%{wire_e1 | "l1_sha256" => "UPPER"}]},
            ~r/invalid l1_sha256 digest/},
-          {"negative_byte_size", {"dfm_golden_snapshot_v1", [%{wire_e1 | "byte_size" => -1}]},
-           ~r/invalid byte_size/}
+          {"negative_byte_size", {"dfm_golden_snapshot_v2", [%{wire_e1 | "byte_size" => -1}]},
+           ~r/invalid byte_size/},
+          {"mismatched_byte_size",
+           {"dfm_golden_snapshot_v2", [%{wire_e1 | "byte_size" => e1.byte_size + 1}]},
+           ~r/mismatched byte_size/}
         ]
 
         for {name, payload, pattern} <- bad_payloads do

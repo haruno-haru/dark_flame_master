@@ -541,6 +541,20 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   alias DarkFlameMaster.{Backend, Codegen, Dynamic, Graph, Quantization}
   alias DarkFlameMaster.TestSupport.CodegenGolden.Fixtures
 
+  @snapshot_wire_version "dfm_golden_snapshot_v2"
+  @wire_entry_keys MapSet.new([
+                     "id",
+                     "kind",
+                     "target",
+                     "opts",
+                     "l1_sha256",
+                     "l2_sha256",
+                     "l3_sha256",
+                     "byte_size",
+                     "stage_tags",
+                     "mojo"
+                   ])
+
   @all_stage_tags [
     :fused_elem,
     :view_alias,
@@ -1149,7 +1163,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
         {[encoded | acc], MapSet.put(seen, norm_id)}
       end)
 
-    wire = {"dfm_golden_snapshot_v1", Enum.reverse(encoded_rev)}
+    wire = {@snapshot_wire_version, Enum.reverse(encoded_rev)}
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, :erlang.term_to_binary(wire, [:deterministic]))
     :ok
@@ -1184,13 +1198,13 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   defp encode_snapshot_entry!(entry) when is_map(entry) do
     id = fetch_entry_field!(entry, :id)
     norm_id = normalize_case_id!(id)
-    kind = encode_non_empty_tag!(fetch_entry_field!(entry, :kind), "kind")
-    target = encode_non_empty_tag!(fetch_entry_field!(entry, :target), "target")
+    kind = encode_atom_tag!(fetch_entry_field!(entry, :kind), "kind")
+    target = encode_atom_tag!(fetch_entry_field!(entry, :target), "target")
 
     opts =
       encode_proper_list!(fetch_entry_field!(entry, :opts), "opts", fn
         {k, v} ->
-          {encode_non_empty_tag!(k, "option key"), encode_opt_value!(v)}
+          {encode_atom_tag!(k, "option key"), encode_opt_value!(v)}
 
         other ->
           raise ArgumentError,
@@ -1204,10 +1218,22 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
     stage_tags =
       encode_proper_list!(fetch_entry_field!(entry, :stage_tags), "stage_tags", fn tag ->
-        encode_non_empty_tag!(tag, "stage_tag")
+        encode_atom_tag!(tag, "stage_tag")
       end)
 
     mojo = encode_binary!(fetch_entry_field!(entry, :mojo), "mojo")
+
+    if bs != byte_size(mojo) do
+      raise ArgumentError,
+            "mismatched byte_size for golden snapshot entry #{inspect(id)}: expected #{byte_size(mojo)}, got #{bs}"
+    end
+
+    computed_l3_sha = sha256_hex(mojo)
+
+    if l3_sha != computed_l3_sha do
+      raise ArgumentError,
+            "mismatched l3_sha256 digest for golden snapshot entry #{inspect(id)}: expected #{computed_l3_sha}, got #{l3_sha}"
+    end
 
     encoded = %{
       "id" => norm_id,
@@ -1232,36 +1258,62 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   defp normalize_case_id!(id) when is_atom(id) and not is_nil(id) and not is_boolean(id) do
     s = Atom.to_string(id)
 
-    if s == "" do
+    if valid_tag_string?(s) do
+      s
+    else
       raise ArgumentError, "invalid empty case ID in golden snapshot"
     end
-
-    s
   end
 
-  defp normalize_case_id!(id) when is_binary(id) and byte_size(id) > 0, do: id
+  defp normalize_case_id!(id) when is_binary(id) do
+    if valid_tag_string?(id) do
+      id
+    else
+      raise ArgumentError,
+            "invalid case ID in golden snapshot (expected non-empty UTF-8 <= 255 codepoints, not nil/true/false): #{inspect(id)}"
+    end
+  end
 
   defp normalize_case_id!(id) do
     raise ArgumentError,
           "invalid case ID in golden snapshot (expected non-empty atom or binary): #{inspect(id)}"
   end
 
-  defp encode_non_empty_tag!(v, _field) when is_atom(v) and not is_nil(v) and not is_boolean(v) do
+  defp encode_atom_tag!(v, _field) when is_atom(v) and not is_nil(v) and not is_boolean(v) do
     s = Atom.to_string(v)
 
-    if s == "" do
+    if valid_tag_string?(s) do
+      s
+    else
       raise ArgumentError, "invalid empty atom tag in golden snapshot"
     end
-
-    s
   end
 
-  defp encode_non_empty_tag!(v, _field) when is_binary(v) and byte_size(v) > 0, do: v
-
-  defp encode_non_empty_tag!(v, field) do
+  defp encode_atom_tag!(v, field) do
     raise ArgumentError,
-          "invalid #{field} in golden snapshot (expected non-empty atom or binary): #{inspect(v)}"
+          "invalid #{field} in golden snapshot (expected non-nil, non-boolean atom): #{inspect(v)}"
   end
+
+  defp valid_atom_name?(s) when is_binary(s) do
+    byte_size(s) <= 1020 and s not in ["nil", "true", "false"] and
+      valid_utf8_max_codepoints?(s, 255)
+  end
+
+  defp valid_atom_name?(_), do: false
+
+  defp valid_utf8_max_codepoints?(<<>>, _rem), do: true
+  defp valid_utf8_max_codepoints?(_, 0), do: false
+
+  defp valid_utf8_max_codepoints?(<<_cp::utf8, rest::binary>>, rem),
+    do: valid_utf8_max_codepoints?(rest, rem - 1)
+
+  defp valid_utf8_max_codepoints?(_invalid, _rem), do: false
+
+  defp valid_tag_string?(s) when is_binary(s) do
+    byte_size(s) > 0 and valid_atom_name?(s)
+  end
+
+  defp valid_tag_string?(_), do: false
 
   defp encode_optional_sha256!(nil, _field), do: ""
   defp encode_optional_sha256!(v, field), do: encode_required_sha256!(v, field)
@@ -1322,7 +1374,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
     raise ArgumentError, "unsupported option value in golden snapshot: #{inspect(v)}"
   end
 
-  defp decode_snapshot_payload({"dfm_golden_snapshot_v1", entries}) when is_list(entries) do
+  defp decode_snapshot_payload({@snapshot_wire_version, entries}) when is_list(entries) do
     known_ids =
       Map.new(all_case_descriptors(), fn desc -> {Atom.to_string(desc.id), desc.id} end)
 
@@ -1346,20 +1398,30 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
   defp decode_snapshot_payload(other) do
     raise ArgumentError,
-          "invalid or unsupported golden snapshot payload (expected dfm_golden_snapshot_v1): #{inspect(other)}"
+          "invalid or unsupported golden snapshot payload (expected #{@snapshot_wire_version}): #{inspect(other)}"
   end
 
   defp decode_snapshot_entry!(entry, known_ids, known_tags) when is_map(entry) do
-    raw_id = decode_non_empty_string!(fetch_wire_field!(entry, "id"), "id")
-    raw_kind = decode_non_empty_string!(fetch_wire_field!(entry, "kind"), "kind")
-    raw_target = decode_non_empty_string!(fetch_wire_field!(entry, "target"), "target")
+    extra_keys =
+      entry
+      |> Map.keys()
+      |> Enum.reject(&MapSet.member?(@wire_entry_keys, &1))
+
+    if extra_keys != [] do
+      raise ArgumentError,
+            "unexpected keys in decoded golden snapshot entry: #{inspect(extra_keys)}"
+    end
+
+    raw_id = decode_tag_string!(fetch_wire_field!(entry, "id"), "id")
+    raw_kind = decode_tag_string!(fetch_wire_field!(entry, "kind"), "kind")
+    raw_target = decode_tag_string!(fetch_wire_field!(entry, "target"), "target")
 
     raw_opts = fetch_wire_field!(entry, "opts")
 
     opts =
       encode_proper_list!(raw_opts, "opts", fn
         {k, v} ->
-          key_str = decode_non_empty_string!(k, "option key")
+          key_str = decode_tag_string!(k, "option key")
           {decode_existing_atom_or_binary(key_str), decode_opt_value!(v)}
 
         other ->
@@ -1374,11 +1436,23 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
     stage_tags =
       encode_proper_list!(fetch_wire_field!(entry, "stage_tags"), "stage_tags", fn tag ->
-        tag_str = decode_non_empty_string!(tag, "stage_tag")
+        tag_str = decode_tag_string!(tag, "stage_tag")
         Map.get(known_tags, tag_str, tag_str)
       end)
 
     mojo = encode_binary!(fetch_wire_field!(entry, "mojo"), "mojo")
+
+    if bs != byte_size(mojo) do
+      raise ArgumentError,
+            "mismatched byte_size in decoded golden snapshot entry #{inspect(raw_id)}: expected #{byte_size(mojo)}, got #{bs}"
+    end
+
+    computed_l3_sha = sha256_hex(mojo)
+
+    if l3_sha != computed_l3_sha do
+      raise ArgumentError,
+            "mismatched l3_sha256 digest in decoded golden snapshot entry #{inspect(raw_id)}: expected #{computed_l3_sha}, got #{l3_sha}"
+    end
 
     decoded = %{
       id: Map.get(known_ids, raw_id, raw_id),
@@ -1401,11 +1475,13 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
           "invalid entry in decoded golden snapshot (expected map): #{inspect(other)}"
   end
 
-  defp decode_non_empty_string!(s, _field) when is_binary(s) and byte_size(s) > 0, do: s
-
-  defp decode_non_empty_string!(other, field) do
-    raise ArgumentError,
-          "invalid #{field} in decoded golden snapshot (expected non-empty string): #{inspect(other)}"
+  defp decode_tag_string!(s, field) do
+    if valid_tag_string?(s) do
+      s
+    else
+      raise ArgumentError,
+            "invalid #{field} in decoded golden snapshot (expected non-empty UTF-8 <= 255 codepoints, not nil/true/false): #{inspect(s)}"
+    end
   end
 
   defp decode_optional_sha256!("", _field), do: nil
@@ -1429,7 +1505,16 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   defp decode_opt_value!({"nil", 0}), do: nil
   defp decode_opt_value!({"bool", 1}), do: true
   defp decode_opt_value!({"bool", 0}), do: false
-  defp decode_opt_value!({"atom", s}) when is_binary(s), do: decode_existing_atom_or_binary(s)
+
+  defp decode_opt_value!({"atom", s}) when is_binary(s) do
+    if valid_atom_name?(s) do
+      decode_existing_atom_or_binary(s)
+    else
+      raise ArgumentError,
+            "invalid encoded atom option value in decoded golden snapshot: #{inspect(s)}"
+    end
+  end
+
   defp decode_opt_value!({"int", n}) when is_integer(n), do: n
   defp decode_opt_value!({"float", <<f::float-64>>}), do: f
   defp decode_opt_value!({"bin", b}) when is_binary(b), do: b
@@ -1449,6 +1534,11 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
       {ek, ev}, acc ->
         k = decode_opt_value!(ek)
         v = decode_opt_value!(ev)
+
+        if k === :__struct__ do
+          raise ArgumentError,
+                "unsupported :__struct__ key in decoded option map in golden snapshot"
+        end
 
         if Map.has_key?(acc, k) do
           raise ArgumentError,
@@ -1517,33 +1607,42 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   def diff_snapshots(baseline, candidate) when is_list(baseline) and is_list(candidate) do
-    {base_ids, base_map} = index_snapshot_entries!(baseline, "baseline")
-    {cand_ids, cand_map} = index_snapshot_entries!(candidate, "candidate")
+    {base_norm_ids, base_map} = index_snapshot_entries!(baseline, "baseline")
+    {cand_norm_ids, cand_map} = index_snapshot_entries!(candidate, "candidate")
 
-    base_set = MapSet.new(base_ids)
-    cand_set = MapSet.new(cand_ids)
+    base_set = MapSet.new(base_norm_ids)
+    cand_set = MapSet.new(cand_norm_ids)
 
     if not MapSet.equal?(base_set, cand_set) do
-      only_base = Enum.reject(base_ids, &MapSet.member?(cand_set, &1))
-      only_cand = Enum.reject(cand_ids, &MapSet.member?(base_set, &1))
+      only_base =
+        base_norm_ids
+        |> Enum.reject(&MapSet.member?(cand_set, &1))
+        |> Enum.map(&Map.fetch!(base_map, &1).id)
+
+      only_cand =
+        cand_norm_ids
+        |> Enum.reject(&MapSet.member?(base_set, &1))
+        |> Enum.map(&Map.fetch!(cand_map, &1).id)
+
       [{:case_set_mismatch, only_base, only_cand}]
     else
-      Enum.flat_map(base_ids, fn id ->
-        b = Map.fetch!(base_map, id)
-        c = Map.fetch!(cand_map, id)
+      Enum.flat_map(base_norm_ids, fn norm_id ->
+        b = Map.fetch!(base_map, norm_id)
+        c = Map.fetch!(cand_map, norm_id)
+        display_id = b.id
 
         diffs = []
 
         diffs =
           if b.l1_sha256 != c.l1_sha256 do
-            [{id, :l1_graph, b.l1_sha256, c.l1_sha256} | diffs]
+            [{display_id, :l1_graph, b.l1_sha256, c.l1_sha256} | diffs]
           else
             diffs
           end
 
         diffs =
           if b.l2_sha256 != c.l2_sha256 do
-            [{id, :l2_scratch, b.l2_sha256, c.l2_sha256} | diffs]
+            [{display_id, :l2_scratch, b.l2_sha256, c.l2_sha256} | diffs]
           else
             diffs
           end
@@ -1553,7 +1652,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
             off = first_diff_byte(b.mojo, c.mojo)
 
             [
-              {id, :l3_mojo, off, b.l3_sha256, c.l3_sha256, excerpt(b.mojo, off),
+              {display_id, :l3_mojo, off, b.l3_sha256, c.l3_sha256, excerpt(b.mojo, off),
                excerpt(c.mojo, off)}
               | diffs
             ]
@@ -1572,10 +1671,8 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   defp index_snapshot_entries!(entries, label) do
-    {ids_rev, map, _seen_norm} =
-      reduce_proper_list!(entries, {[], %{}, MapSet.new()}, "#{label} snapshot", fn entry,
-                                                                                    {ids, map,
-                                                                                     seen_norm} ->
+    {norm_ids_rev, map} =
+      reduce_proper_list!(entries, {[], %{}}, "#{label} snapshot", fn entry, {norm_ids, map} ->
         unless is_map(entry) do
           raise ArgumentError,
                 "invalid entry in #{label} snapshot (expected map): #{inspect(entry)}"
@@ -1584,15 +1681,15 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
         id = fetch_entry_field!(entry, :id)
         norm_id = normalize_case_id!(id)
 
-        if MapSet.member?(seen_norm, norm_id) do
+        if Map.has_key?(map, norm_id) do
           raise ArgumentError,
                 "duplicate or colliding case ID in #{label} snapshot: #{inspect(id)} (normalized #{inspect(norm_id)})"
         end
 
-        {[id | ids], Map.put(map, id, entry), MapSet.put(seen_norm, norm_id)}
+        {[norm_id | norm_ids], Map.put(map, norm_id, entry)}
       end)
 
-    {Enum.reverse(ids_rev), map}
+    {Enum.reverse(norm_ids_rev), map}
   end
 
   defp first_diff_byte(a, b), do: first_diff_byte(a, b, 0)
