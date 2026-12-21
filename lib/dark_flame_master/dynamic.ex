@@ -34,6 +34,7 @@ defmodule DarkFlameMaster.Dynamic do
     :fuse_matmul_epilogue,
     :allow_tf32,
     :apple_metal4_mma,
+    :cuda_w4_mma,
     :cuda_graph,
     :force,
     :hooks,
@@ -167,6 +168,12 @@ defmodule DarkFlameMaster.Dynamic do
          not is_boolean(Keyword.get(opts, :apple_metal4_mma)) do
       raise ArgumentError,
             "invalid :apple_metal4_mma option #{inspect(Keyword.get(opts, :apple_metal4_mma))}; expected a boolean"
+    end
+
+    if Keyword.has_key?(opts, :cuda_w4_mma) and
+         not is_boolean(Keyword.get(opts, :cuda_w4_mma)) do
+      raise ArgumentError,
+            "invalid :cuda_w4_mma option #{inspect(Keyword.get(opts, :cuda_w4_mma))}; expected a boolean"
     end
 
     if Keyword.has_key?(opts, :cuda_graph) and

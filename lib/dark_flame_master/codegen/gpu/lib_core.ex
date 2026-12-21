@@ -9,6 +9,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
     ~s|_accelerator_arch().startswith("nvidia:") or _accelerator_arch().startswith("sm_")|
   end
 
+  def arch_is_nvidia_sm80_plus_expr do
+    ~s|_accelerator_arch().startswith("nvidia:sm_8") or _accelerator_arch().startswith("nvidia:sm_9") or _accelerator_arch().startswith("nvidia:sm_1") or _accelerator_arch().startswith("sm_8") or _accelerator_arch().startswith("sm_9") or _accelerator_arch().startswith("sm_1")|
+  end
+
   def emit_apple_gemm_fb_kernel do
     """
     def _dfm_apple_gemm_fb[dtype: DType, transpose_b: Bool = False](

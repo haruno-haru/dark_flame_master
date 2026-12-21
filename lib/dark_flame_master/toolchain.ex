@@ -220,10 +220,11 @@ defmodule DarkFlameMaster.Toolchain do
       end
 
     apple_metal4_mma = Keyword.get(opts, :apple_metal4_mma)
+    cuda_w4_mma = Keyword.get(opts, :cuda_w4_mma)
     standalone_gemm = Keyword.get(opts, :standalone_gemm)
 
     {mojo_path, cache_dir, precompiled, t_triple, t_cpu, t_feats, t_abi, linker_key, accel,
-     allow_native, apple_metal4_mma, standalone_gemm}
+     allow_native, apple_metal4_mma, cuda_w4_mma, standalone_gemm}
   end
 
   defp raw_env_or_nil(env_var) when is_binary(env_var) do
@@ -8425,6 +8426,88 @@ defmodule DarkFlameMaster.Toolchain do
       true ->
         false
     end
+  end
+
+  @doc false
+  @spec cuda_sm80_mma_gpu?(keyword()) :: boolean()
+  def cuda_sm80_mma_gpu?(opts \\ []) do
+    cond do
+      Keyword.has_key?(opts, :cuda_w4_mma) ->
+        Keyword.get(opts, :cuda_w4_mma) == true
+
+      apple_metal4_mma_gpu?(opts) or apple_fallback_gpu?(opts) ->
+        false
+
+      is_binary(System.get_env("DFM_CUDA_W4_MMA")) and
+          String.trim(System.get_env("DFM_CUDA_W4_MMA")) != "" ->
+        String.downcase(String.trim(System.get_env("DFM_CUDA_W4_MMA"))) not in [
+          "0",
+          "false",
+          "off",
+          "no"
+        ]
+
+      is_binary(config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")) ->
+        accel = config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")
+        nvidia_sm80_plus_accel?(accel)
+
+      :os.type() == {:unix, :linux} ->
+        host_supports_cuda_sm80_mma?()
+
+      true ->
+        false
+    end
+  end
+
+  defp nvidia_sm80_plus_accel?(accel) when is_binary(accel) do
+    case Regex.run(~r/^(?:nvidia:(?:sm_)?)?sm_(\d+)a?$|^nvidia:(\d+)a?$/i, String.trim(accel)) do
+      [_, sm_str] when sm_str != "" -> String.to_integer(sm_str) >= 80
+      [_, "", num_str] when num_str != "" -> String.to_integer(num_str) >= 80
+      _ -> false
+    end
+  end
+
+  defp host_supports_cuda_sm80_mma? do
+    Coordinator.fetch_or_store({__MODULE__, :host_cuda_sm80_mma}, fn ->
+      supported =
+        try do
+          cvd = System.get_env("CUDA_VISIBLE_DEVICES")
+
+          if cvd in ["", "-1"] do
+            false
+          else
+            case System.find_executable("nvidia-smi") do
+              nil ->
+                false
+
+              smi ->
+                case System.cmd(smi, ["--query-gpu=compute_cap", "--format=csv,noheader"],
+                       stderr_to_stdout: true
+                     ) do
+                  {out, 0} ->
+                    caps =
+                      out
+                      |> String.split("\n", trim: true)
+                      |> Enum.flat_map(fn line ->
+                        case Regex.run(~r/^\s*(\d+)\.(\d+)\s*$/, line) do
+                          [_, maj, min] -> [{String.to_integer(maj), String.to_integer(min)}]
+                          _ -> []
+                        end
+                      end)
+
+                    caps != [] and Enum.all?(caps, fn {maj, _min} -> maj >= 8 end)
+
+                  _ ->
+                    false
+                end
+            end
+          end
+        rescue
+          ErlangError -> false
+        end
+
+      {:store, supported}
+    end)
   end
 
   defp host_supports_apple_metal4_mma? do

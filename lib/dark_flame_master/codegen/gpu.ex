@@ -21,6 +21,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     helper_defs = Ops.helper_definitions(graph, device: :gpu)
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
+    cuda_sm80_mma? = DarkFlameMaster.Toolchain.cuda_sm80_mma_gpu?(opts)
     apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
     cuda_graph_opt? = Keyword.get(opts, :cuda_graph, true)
@@ -30,6 +31,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     cg_ctx = %{
       apple_fb?: apple_fb?,
       apple_m5_mma?: apple_m5_mma?,
+      cuda_sm80_mma?: cuda_sm80_mma?,
       apple_gpu?: apple_gpu?,
       allow_tf32?: allow_tf32?,
       scalar_only_ids: scalar_only_ids
@@ -185,7 +187,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ),
         if(
           String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5[") or
-            String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5_bm32["),
+            String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5_bm32[") or
+            String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_cuda_mma["),
           do: LibMoE.emit_gpu_moe_m5_store_helper()
         ),
         if(String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5["),
@@ -193,6 +196,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ),
         if(String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5_bm32["),
           do: LibMoE.emit_gpu_moe_gemm_w4_apple_m5_bm32_helper()
+        ),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_cuda_mma["),
+          do: LibMoE.emit_gpu_moe_gemm_w4_cuda_mma_helper()
         ),
         if(String.contains?(compiler_launches_blob, "_dfm_gpu_small_n_gemv_nt["),
           do: LibCore.emit_gpu_small_n_gemv_nt_helper()
@@ -255,6 +261,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ),
         if(Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_unpack_w4_one8\(/, compiler_kernels_code),
           do: LibQuant.emit_gpu_unpack_w4_helper()
+        ),
+        if(
+          Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_unpack_w4_mma_pair\[/, compiler_kernels_code),
+          do: LibQuant.emit_gpu_unpack_w4_mma_helper()
         ),
         if(
           String.contains?(compiler_kernels_code, "_dfm_moe_idx_valid[") or
@@ -423,11 +433,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
     gpu_mem_syms =
       [
         if(uses_addr_space?, do: "AddressSpace"),
-        if(uses_ext_mem?, do: "external_memory")
+        if(uses_ext_mem?, do: "external_memory"),
+        if(String.contains?(compiler_kernels_code, "async_copy["), do: "async_copy"),
+        if(String.contains?(compiler_kernels_code, "async_copy_commit_group("),
+          do: "async_copy_commit_group"
+        ),
+        if(String.contains?(compiler_kernels_code, "async_copy_wait_group("),
+          do: "async_copy_wait_group"
+        )
       ]
       |> Enum.reject(&is_nil/1)
 
     uses_apple_mma_op? = String.contains?(kernels_code, "_mma_apple_transposable(")
+
+    cuda_mma_syms =
+      [
+        if(Regex.match?(~r/(?<![A-Za-z0-9_])mma\(/, compiler_kernels_code), do: "mma"),
+        if(String.contains?(compiler_kernels_code, "ld_matrix["), do: "ld_matrix")
+      ]
+      |> Enum.reject(&is_nil/1)
 
     gpu_import = "from max.gpu import #{Enum.join(gpu_syms, ", ")}"
 
@@ -491,6 +515,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           gpu_import,
           if(uses_apple_mma_op?,
             do: "from max.gpu.compute.arch.mma_apple import _mma_apple_transposable"
+          ),
+          if(cuda_mma_syms != [],
+            do: "from max.gpu.compute.mma import #{Enum.join(cuda_mma_syms, ", ")}"
           ),
           if(uses_warp_size?, do: "from max.gpu.globals import WARP_SIZE"),
           if(warp_imports != [],
@@ -640,6 +667,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   def scratch_layout(%Graph{} = graph, opts \\ []) do
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
+    cuda_sm80_mma? = DarkFlameMaster.Toolchain.cuda_sm80_mma_gpu?(opts)
     apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
 
@@ -848,13 +876,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.with_index()
       |> Enum.flat_map(fn {stage, idx} -> collect_stage_fp8_intervals(stage, idx) end)
 
-    moe_sort_plan = build_moe_sort_plan(graph, apple_m5_mma?)
+    moe_sort_plan = build_moe_sort_plan(graph, apple_m5_mma?, cuda_sm80_mma?)
 
     quant_intervals =
       graph.stages
       |> Enum.with_index()
       |> Enum.flat_map(fn {stage, idx} ->
-        collect_stage_quant_intervals(stage, idx, apple_m5_mma?, moe_sort_plan)
+        collect_stage_quant_intervals(stage, idx, apple_m5_mma?, cuda_sm80_mma?, moe_sort_plan)
       end)
 
     scatter_intervals =
@@ -20004,6 +20032,30 @@ defmodule DarkFlameMaster.Codegen.GPU do
       st.type in [{:bf, 16}, {:f, 16}]
   end
 
+  defp gather_quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?) do
+    cuda_sm80_mma? and
+      st.bits == 4 and
+      st.group_size in [32, 64, 128] and
+      st.x_type == st.type and
+      st.type in [{:bf, 16}, {:f, 16}]
+  end
+
+  defp moe_cuda_mma_bk_stages(st, bm) do
+    bk =
+      if SymDim.static_int?(st.k) do
+        cond do
+          bm <= 32 and rem(st.k, 128) == 0 -> 128
+          rem(st.k, 64) == 0 -> 64
+          true -> 32
+        end
+      else
+        if st.group_size == 128 and bm <= 32, do: 128, else: min(st.group_size, 64)
+      end
+
+    stages = if bm == 64 and bk == 64, do: 2, else: 3
+    {bk, stages}
+  end
+
   defp quant_matmul_uses_dequant_mm?(st) do
     not SymDim.static_eq?(st.size, 0) and
       not SymDim.static_eq?(st.k, 0) and
@@ -20037,7 +20089,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       st.type in [{:bf, 16}, {:f, 16}]
   end
 
-  defp build_moe_sort_plan(graph, apple_m5_mma?) do
+  defp build_moe_sort_plan(graph, apple_m5_mma?, cuda_sm80_mma?) do
     slice_alias_map =
       for {:view_alias, st} <- graph.stages, into: %{} do
         {st.out_node, {st.src, Map.get(st, :elem_offset, 0)}}
@@ -20063,7 +20115,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
       needs_tiles? =
         Enum.any?(entries, fn {s, _} ->
-          gather_quant_matmul_uses_apple_m5_mma?(s, apple_m5_mma?)
+          gather_quant_matmul_uses_apple_m5_mma?(s, apple_m5_mma?) or
+            gather_quant_matmul_uses_cuda_mma?(s, cuda_sm80_mma?)
         end)
 
       Enum.reduce(entries, acc, fn {s, _}, m ->
@@ -20113,12 +20166,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
      m_lhs_k, t_dim_k, x_mode_k}
   end
 
-  defp moe_tile_sched_elems(e, pairs) do
-    max_tiles = SymDim.add(SymDim.add(e, 2), SymDim.floor_div(pairs, 32))
+  defp moe_tile_sched_elems(e, pairs, min_bm) do
+    max_tiles = SymDim.add(SymDim.add(e, 2), SymDim.floor_div(pairs, min_bm))
     SymDim.add(1, SymDim.mul(3, SymDim.max_one(max_tiles)))
   end
 
-  defp collect_stage_quant_intervals({:quant_matmul, st}, idx, apple_m5_mma?, _moe_sort_plan) do
+  defp collect_stage_quant_intervals(
+         {:quant_matmul, st},
+         idx,
+         apple_m5_mma?,
+         _cuda_sm80_mma?,
+         _moe_sort_plan
+       ) do
     if quant_matmul_uses_dequant_mm?(st) and
          not quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) do
       elem_bytes = Types.byte_width(st.type)
@@ -20172,6 +20231,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          {:gather_quant_matmul, st},
          idx,
          apple_m5_mma?,
+         cuda_sm80_mma?,
          moe_sort_plan
        ) do
     if gather_quant_matmul_uses_grouped?(st) do
@@ -20186,7 +20246,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         needs_tiles? =
           if entry,
             do: entry.needs_tiles?,
-            else: gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?)
+            else:
+              gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) or
+                gather_quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?)
 
         off_bytes =
           st.e
@@ -20215,8 +20277,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ]
 
         if needs_tiles? do
+          min_bm = if cuda_sm80_mma?, do: 16, else: 32
+
           ts_bytes =
-            moe_tile_sched_elems(st.e, st.pairs)
+            moe_tile_sched_elems(st.e, st.pairs, min_bm)
             |> SymDim.mul(4)
             |> SymDim.align_up(256)
 
@@ -20230,22 +20294,44 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp collect_stage_quant_intervals({:cond, st}, idx, apple_m5_mma?, _moe_sort_plan) do
+  defp collect_stage_quant_intervals(
+         {:cond, st},
+         idx,
+         apple_m5_mma?,
+         cuda_sm80_mma?,
+         _moe_sort_plan
+       ) do
     subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
 
     Enum.flat_map(subs, fn sub ->
-      Enum.flat_map(sub.stages, &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, %{}))
+      Enum.flat_map(
+        sub.stages,
+        &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, cuda_sm80_mma?, %{})
+      )
     end)
   end
 
-  defp collect_stage_quant_intervals({:while, st}, idx, apple_m5_mma?, _moe_sort_plan) do
+  defp collect_stage_quant_intervals(
+         {:while, st},
+         idx,
+         apple_m5_mma?,
+         cuda_sm80_mma?,
+         _moe_sort_plan
+       ) do
     Enum.flat_map(
       st.cond_sub.stages ++ st.body_sub.stages,
-      &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, %{})
+      &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, cuda_sm80_mma?, %{})
     )
   end
 
-  defp collect_stage_quant_intervals(_stage, _idx, _apple_m5_mma?, _moe_sort_plan), do: []
+  defp collect_stage_quant_intervals(
+         _stage,
+         _idx,
+         _apple_m5_mma?,
+         _cuda_sm80_mma?,
+         _moe_sort_plan
+       ),
+       do: []
 
   defp emit_gpu_quant_quantize(st) do
     dt = Types.mojo_dtype(st.type)
@@ -20717,7 +20803,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   ## MoE Grouped Quantized MatMul (GPU Multi-Regime Emitters & Kernels)
 
-  defp emit_gpu_gather_quant_matmul(st, scratch, %{apple_m5_mma?: apple_m5_mma?}) do
+  defp emit_gpu_gather_quant_matmul(st, scratch, %{
+         apple_m5_mma?: apple_m5_mma?,
+         cuda_sm80_mma?: cuda_sm80_mma?
+       }) do
     xt = Types.mojo_dtype(st.x_type)
     sct = Types.mojo_dtype(st.scale_type)
     ot = Types.mojo_dtype(st.type)
@@ -20748,9 +20837,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
     leader_id = if sort_entry, do: sort_entry.leader_id, else: st.id
     is_leader? = if sort_entry, do: sort_entry.is_leader?, else: true
     uses_m5? = gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?)
-    build_tiles? = if sort_entry, do: sort_entry.needs_tiles?, else: uses_m5?
+    uses_cuda_mma? = not uses_m5? and gather_quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?)
+    build_tiles? = if sort_entry, do: sort_entry.needs_tiles?, else: uses_m5? or uses_cuda_mma?
     build_tiles_str = if build_tiles?, do: "True", else: "False"
     n_aligned = if SymDim.static_int?(st.n) and rem(st.n, 64) == 0, do: "True", else: "False"
+    tile_min_bm = if cuda_sm80_mma?, do: 16, else: 32
 
     decode_call = fn p_expr, indent ->
       gx_e = "((#{n_e}) + 3) // 4"
@@ -20772,7 +20863,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       {ts_decl, ts_arg} =
         if build_tiles? do
           ts_off = SymDim.to_mojo_int(Map.fetch!(offs, :tile_sched))
-          ts_cnt = SymDim.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs))
+          ts_cnt = SymDim.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs, tile_min_bm))
 
           {"#{indent}var _gqt_s_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{ts_off}).unsafe_bitcast[Int32](), #{ts_cnt}, owning=False)\n",
            "_gqt_s_#{st.id}"}
@@ -20781,14 +20872,31 @@ defmodule DarkFlameMaster.Codegen.GPU do
         end
 
       bm_expr =
-        if build_tiles? do
-          if SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) do
-            if st.pairs <= 12 * st.e, do: "Int32(32)", else: "Int32(64)"
-          else
-            "(Int32(32) if (#{p_expr}) <= 12 * (#{e_e}) else Int32(64))"
-          end
-        else
-          "Int32(64)"
+        cond do
+          not build_tiles? ->
+            "Int32(64)"
+
+          cuda_sm80_mma? ->
+            cond do
+              SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) and st.pairs <= 12 * st.e ->
+                "Int32(16)"
+
+              SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) and st.pairs <= 48 * st.e ->
+                "Int32(32)"
+
+              SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) ->
+                "Int32(64)"
+
+              true ->
+                "(Int32(16) if (#{p_expr}) <= 12 * (#{e_e}) else (Int32(32) if (#{p_expr}) <= 48 * (#{e_e}) else Int32(64)))"
+            end
+
+          true ->
+            if SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) do
+              if st.pairs <= 12 * st.e, do: "Int32(32)", else: "Int32(64)"
+            else
+              "(Int32(32) if (#{p_expr}) <= 12 * (#{e_e}) else Int32(64))"
+            end
         end
 
       part_lines =
@@ -20867,64 +20975,108 @@ defmodule DarkFlameMaster.Codegen.GPU do
       sp_cnt = SymDim.to_mojo_int(SymDim.max_one(st.pairs))
       ind2 = indent <> "    "
 
-      if uses_m5? do
-        ts_off = SymDim.to_mojo_int(Map.fetch!(offs, :tile_sched))
-        ts_cnt = SymDim.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs))
+      cond do
+        uses_m5? ->
+          ts_off = SymDim.to_mojo_int(Map.fetch!(offs, :tile_sched))
+          ts_cnt = SymDim.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs, tile_min_bm))
 
-        m5_call = fn kernel_name, bm_val, ind ->
-          mt_e = "min(#{p_expr}, (#{e_e}) + 2 + ((#{p_expr}) // #{bm_val}))"
+          m5_call = fn kernel_name, bm_val, ind ->
+            mt_e = "min(#{p_expr}, (#{e_e}) + 2 + ((#{p_expr}) // #{bm_val}))"
 
-          "#{ind}ctx[].enqueue_function[#{kernel_name}[#{ot}, #{sct}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}, #{n_aligned}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqt_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=(_gq_nt_#{st.id}, #{mt_e}), block_dim=128)"
-        end
-
-        dispatch_lines =
-          cond do
-            SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) and st.pairs <= 12 * st.e ->
-              m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5_bm32", 32, indent)
-
-            SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) ->
-              m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5", 64, indent)
-
-            true ->
-              """
-              #{indent}if (#{p_expr}) <= 12 * (#{e_e}):
-              #{m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5_bm32", 32, ind2)}
-              #{indent}else:
-              #{m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5", 64, ind2)}
-              """
-              |> String.trim_trailing()
+            "#{ind}ctx[].enqueue_function[#{kernel_name}[#{ot}, #{sct}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}, #{n_aligned}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqt_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=(_gq_nt_#{st.id}, #{mt_e}), block_dim=128)"
           end
 
-        """
-        #{indent}var _gqs_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{sp_off}).unsafe_bitcast[Int32](), #{sp_cnt}, owning=False)
-        #{indent}var _gqt_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{ts_off}).unsafe_bitcast[Int32](), #{ts_cnt}, owning=False)
-        #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 63) // 64
-        #{dispatch_lines}
-        """
-        |> String.trim_trailing()
-      else
-        gemm_fn = if st.bits == 4, do: "_dfm_gpu_moe_gemm_w4", else: "_dfm_gpu_moe_gemm_w8"
+          dispatch_lines =
+            cond do
+              SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) and st.pairs <= 12 * st.e ->
+                m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5_bm32", 32, indent)
 
-        ms_expr =
-          cond do
-            SymDim.static_int?(st.e) and st.e > 32 ->
-              "1"
+              SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) ->
+                m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5", 64, indent)
 
-            SymDim.static_int?(st.e) ->
-              "max(1, min(16, (#{p_expr}) // #{max(1, st.e * 16)}))"
+              true ->
+                """
+                #{indent}if (#{p_expr}) <= 12 * (#{e_e}):
+                #{m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5_bm32", 32, ind2)}
+                #{indent}else:
+                #{m5_call.("_dfm_gpu_moe_gemm_w4_apple_m5", 64, ind2)}
+                """
+                |> String.trim_trailing()
+            end
 
-            true ->
-              "max(1, min(16, (#{p_expr}) // max(1, (#{e_e}) * 16))) if (#{e_e}) <= 32 else 1"
+          """
+          #{indent}var _gqs_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{sp_off}).unsafe_bitcast[Int32](), #{sp_cnt}, owning=False)
+          #{indent}var _gqt_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{ts_off}).unsafe_bitcast[Int32](), #{ts_cnt}, owning=False)
+          #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 63) // 64
+          #{dispatch_lines}
+          """
+          |> String.trim_trailing()
+
+        uses_cuda_mma? ->
+          ts_off = SymDim.to_mojo_int(Map.fetch!(offs, :tile_sched))
+          ts_cnt = SymDim.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs, tile_min_bm))
+
+          cuda_call = fn bm_val, ind ->
+            {bk_val, stg_val} = moe_cuda_mma_bk_stages(st, bm_val)
+            mt_e = "min(#{p_expr}, (#{e_e}) + 2 + ((#{p_expr}) // #{bm_val}))"
+
+            "#{ind}ctx[].enqueue_function[_dfm_gpu_moe_gemm_w4_cuda_mma[#{ot}, #{sct}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}, #{bm_val}, #{bk_val}, #{stg_val}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqt_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=(_gq_nt_#{st.id}, #{mt_e}), block_dim=128)"
           end
 
-        """
-        #{indent}var _gqo_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{off_off}).unsafe_bitcast[Int32](), #{off_cnt}, owning=False)
-        #{indent}var _gqs_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{sp_off}).unsafe_bitcast[Int32](), #{sp_cnt}, owning=False)
-        #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 3) // 4
-        #{indent}var _gq_ms_#{st.id} = #{ms_expr}
-        #{indent}ctx[].enqueue_function[#{gemm_fn}[#{xt}, #{sct}, #{ot}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), Int32(_gq_ms_#{st.id}), grid_dim=(_gq_nt_#{st.id} * _gq_ms_#{st.id}, min((#{e_e}) + 1, 65535)), block_dim=128)
-        """
-        |> String.trim_trailing()
+          dispatch_lines =
+            cond do
+              SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) and st.pairs <= 12 * st.e ->
+                cuda_call.(16, indent)
+
+              SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) and st.pairs <= 48 * st.e ->
+                cuda_call.(32, indent)
+
+              SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) ->
+                cuda_call.(64, indent)
+
+              true ->
+                """
+                #{indent}if (#{p_expr}) <= 12 * (#{e_e}):
+                #{cuda_call.(16, ind2)}
+                #{indent}elif (#{p_expr}) <= 48 * (#{e_e}):
+                #{cuda_call.(32, ind2)}
+                #{indent}else:
+                #{cuda_call.(64, ind2)}
+                """
+                |> String.trim_trailing()
+            end
+
+          """
+          #{indent}var _gqs_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{sp_off}).unsafe_bitcast[Int32](), #{sp_cnt}, owning=False)
+          #{indent}var _gqt_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{ts_off}).unsafe_bitcast[Int32](), #{ts_cnt}, owning=False)
+          #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 63) // 64
+          #{dispatch_lines}
+          """
+          |> String.trim_trailing()
+
+        true ->
+          gemm_fn = if st.bits == 4, do: "_dfm_gpu_moe_gemm_w4", else: "_dfm_gpu_moe_gemm_w8"
+
+          ms_expr =
+            cond do
+              SymDim.static_int?(st.e) and st.e > 32 ->
+                "1"
+
+              SymDim.static_int?(st.e) ->
+                "max(1, min(16, (#{p_expr}) // #{max(1, st.e * 16)}))"
+
+              true ->
+                "max(1, min(16, (#{p_expr}) // max(1, (#{e_e}) * 16))) if (#{e_e}) <= 32 else 1"
+            end
+
+          """
+          #{indent}var _gqo_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{off_off}).unsafe_bitcast[Int32](), #{off_cnt}, owning=False)
+          #{indent}var _gqs_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{sp_off}).unsafe_bitcast[Int32](), #{sp_cnt}, owning=False)
+          #{indent}var _gq_nt_#{st.id} = ((#{n_e}) + 3) // 4
+          #{indent}var _gq_ms_#{st.id} = #{ms_expr}
+          #{indent}ctx[].enqueue_function[#{gemm_fn}[#{xt}, #{sct}, #{ot}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqo_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), Int32(_gq_ms_#{st.id}), grid_dim=(_gq_nt_#{st.id} * _gq_ms_#{st.id}, min((#{e_e}) + 1, 65535)), block_dim=128)
+          """
+          |> String.trim_trailing()
       end
     end
 

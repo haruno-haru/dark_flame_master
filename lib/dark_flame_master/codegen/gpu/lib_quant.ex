@@ -261,6 +261,38 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
     |> String.trim_trailing()
   end
 
+  def emit_gpu_unpack_w4_mma_helper do
+    """
+    @always_inline
+    def _dfm_unpack_w4_mma_pair[
+        DT: DType,
+        HAS_BIAS: Bool,
+    ](
+        word: UInt32,
+        sh: UInt32,
+        sc2: SIMD[DT, 2],
+        bi2: SIMD[DT, 2],
+    ) -> SIMD[DT, 2]:
+        var u = word >> sh
+        var p = (u & UInt32(0x0000000F)) | ((u & UInt32(0x000000F0)) << UInt32(12))
+        comptime if DT == DType.float16:
+            comptime if HAS_BIAS:
+                var q = bitcast[DType.float16, 2](p | UInt32(0x64006400)) - SIMD[DType.float16, 2](1024.0)
+                return rebind[SIMD[DT, 2]](q * rebind[SIMD[DType.float16, 2]](sc2) + rebind[SIMD[DType.float16, 2]](bi2))
+            else:
+                var q = bitcast[DType.float16, 2](p | UInt32(0x64006400)) - SIMD[DType.float16, 2](1032.0)
+                return rebind[SIMD[DT, 2]](q * rebind[SIMD[DType.float16, 2]](sc2))
+        else:
+            comptime if HAS_BIAS:
+                var q = bitcast[DType.bfloat16, 2](p | UInt32(0x43004300)) - SIMD[DType.bfloat16, 2](128.0)
+                return rebind[SIMD[DT, 2]](q * rebind[SIMD[DType.bfloat16, 2]](sc2) + rebind[SIMD[DType.bfloat16, 2]](bi2))
+            else:
+                var q = bitcast[DType.bfloat16, 2](p | UInt32(0x43004300)) - SIMD[DType.bfloat16, 2](136.0)
+                return rebind[SIMD[DT, 2]](q * rebind[SIMD[DType.bfloat16, 2]](sc2))
+    """
+    |> String.trim_trailing()
+  end
+
   def emit_gpu_qmm_gemv_w4_helper do
     """
     @always_inline
