@@ -1137,7 +1137,12 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   def read_snapshot!(path) do
-    path |> File.read!() |> :erlang.binary_to_term()
+    path |> File.read!() |> :erlang.binary_to_term([:safe])
+  end
+
+  def canonicalize_for_l1(term) do
+    {canonical, _ref_map} = canonicalize_refs(term, %{})
+    canonical
   end
 
   def diff_snapshots(baseline, candidate) do
@@ -1208,9 +1213,11 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   # Alpha-normalize ephemeral BEAM references (e.g. `node.group_id` from `make_ref/0`)
-  # in encounter order for L1 `%Graph{}` hashing while keeping L2/L3 completely raw.
+  # in encounter order and strip absolute checkout paths / line numbers from `%DarkFlameMaster.Mojo{}`
+  # diagnostic origins for L1 `%Graph{}` hashing while keeping L2/L3 completely raw.
   # Escapes any literal tuple starting with our sentinel tags so encoding is strictly injective,
-  # and sorts map entries using a ref-independent projection before assigning indices.
+  # sorts map entries via a type-tagged ref-independent projection, and fails fast if an
+  # unseen-reference tie makes map entry ordering ambiguous.
   defp canonicalize_refs(ref, map) when is_reference(ref) do
     case Map.fetch(map, ref) do
       {:ok, idx} ->
@@ -1220,6 +1227,10 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
         idx = map_size(map)
         {{:__dfm_golden_ref__, idx}, Map.put(map, ref, idx)}
     end
+  end
+
+  defp canonicalize_refs(%DarkFlameMaster.Mojo{} = mojo, map) do
+    {%{mojo | file: nil, line: nil}, map}
   end
 
   defp canonicalize_refs(%{__struct__: mod} = struct, map) do
@@ -1235,15 +1246,18 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   defp canonicalize_refs(m, map) when is_map(m) do
-    entries =
+    keyed =
       m
       |> Map.to_list()
-      |> Enum.sort_by(fn {k, v} ->
-        {strip_refs_for_sort(k, map), strip_refs_for_sort(v, map)}
+      |> Enum.map(fn {k, v} ->
+        {{strip_refs_for_sort(k, map), strip_refs_for_sort(v, map)}, k, v}
       end)
+      |> Enum.sort_by(&elem(&1, 0))
+
+    assert_no_ambiguous_ref_map_ties!(keyed)
 
     {pairs, map} =
-      Enum.map_reduce(entries, map, fn {k, v}, acc ->
+      Enum.map_reduce(keyed, map, fn {_sk, k, v}, acc ->
         {k2, acc1} = canonicalize_refs(k, acc)
         {v2, acc2} = canonicalize_refs(v, acc1)
         {{k2, v2}, acc2}
@@ -1270,15 +1284,36 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
   defp canonicalize_refs(other, map), do: {other, map}
 
+  defp assert_no_ambiguous_ref_map_ties!([]), do: :ok
+  defp assert_no_ambiguous_ref_map_ties!([_]), do: :ok
+
+  defp assert_no_ambiguous_ref_map_ties!([{sk1, _k1, _v1}, {sk2, _k2, _v2} = second | rest]) do
+    if sk1 === sk2 do
+      raise ArgumentError,
+            "ambiguous unseen-reference map key sort tie in L1 golden canonicalization: #{inspect(sk1)}"
+    end
+
+    assert_no_ambiguous_ref_map_ties!([second | rest])
+  end
+
   defp strip_refs_for_sort(ref, seen) when is_reference(ref) do
     case Map.fetch(seen, ref) do
-      {:ok, idx} -> {:__dfm_sort_ref__, idx}
+      {:ok, idx} -> {:__dfm_sort_ref__, {:seen, idx}}
       :error -> {:__dfm_sort_ref__, :unseen}
     end
   end
 
+  defp strip_refs_for_sort(%DarkFlameMaster.Mojo{} = mojo, _seen) do
+    {:__dfm_sort_struct__, DarkFlameMaster.Mojo,
+     [
+       code: {:__dfm_sort_other__, mojo.code},
+       file: {:__dfm_sort_other__, nil},
+       line: {:__dfm_sort_other__, nil}
+     ]}
+  end
+
   defp strip_refs_for_sort(%{__struct__: mod} = struct, seen) do
-    {mod,
+    {:__dfm_sort_struct__, mod,
      struct
      |> Map.from_struct()
      |> Enum.sort_by(&elem(&1, 0))
@@ -1286,21 +1321,25 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   defp strip_refs_for_sort(m, seen) when is_map(m) do
-    m
-    |> Map.to_list()
-    |> Enum.map(fn {k, v} -> {strip_refs_for_sort(k, seen), strip_refs_for_sort(v, seen)} end)
-    |> Enum.sort()
+    {:__dfm_sort_map__,
+     m
+     |> Map.to_list()
+     |> Enum.map(fn {k, v} -> {strip_refs_for_sort(k, seen), strip_refs_for_sort(v, seen)} end)
+     |> Enum.sort()}
   end
 
   defp strip_refs_for_sort(list, seen) when is_list(list) do
-    Enum.map(list, &strip_refs_for_sort(&1, seen))
+    {:__dfm_sort_list__, Enum.map(list, &strip_refs_for_sort(&1, seen))}
   end
 
   defp strip_refs_for_sort(tuple, seen) when is_tuple(tuple) do
-    tuple |> Tuple.to_list() |> Enum.map(&strip_refs_for_sort(&1, seen)) |> List.to_tuple()
+    {:__dfm_sort_tuple__,
+     tuple |> Tuple.to_list() |> Enum.map(&strip_refs_for_sort(&1, seen)) |> List.to_tuple()}
   end
 
-  defp strip_refs_for_sort(other, _seen), do: other
+  defp strip_refs_for_sort(n, _seen) when is_integer(n), do: {:__dfm_sort_int__, n}
+  defp strip_refs_for_sort(f, _seen) when is_float(f), do: {:__dfm_sort_float__, f}
+  defp strip_refs_for_sort(other, _seen), do: {:__dfm_sort_other__, other}
 
   ## AST Stage-Table Census Helpers
 

@@ -145,8 +145,8 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       {:ok, host_charlist} = :inet.gethostname()
       hostname = List.to_string(host_charlist)
 
-      {total_compiled_refs, total_fn_indices} =
-        Enum.reduce(run1, {0, 0}, fn entry, {refs_acc, fn_acc} ->
+      {total_compiled_refs, total_fn_indices, saw_qwen3_prefill} =
+        Enum.reduce(run1, {0, 0, false}, fn entry, {refs_acc, fn_acc, saw_qwen3} ->
           mojo = entry.mojo
           assert is_binary(mojo) and byte_size(mojo) > 0, "Empty Mojo output for #{entry.id}"
 
@@ -164,22 +164,70 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
             refute String.contains?(mojo, "List["),
                    "CPU Mojo output for #{entry.id} contains List[ (breaks zero-runtime standalone AOT)"
 
-            {refs_acc, fn_acc}
+            {refs_acc, fn_acc, saw_qwen3}
           else
             {n_refs, n_fns} = assert_gpu_structural_invariants!(entry.id, mojo)
 
-            if entry.id == :qwen3_prefill_gpu_m0 do
-              assert n_refs > 0, "Expected non-empty GPU compiled_refs in #{entry.id}"
-              assert n_fns > 0, "Expected non-empty GPU _fn_ indices in #{entry.id}"
-            end
+            saw_qwen3 =
+              if entry.id == :qwen3_prefill_gpu_m0 do
+                assert n_refs > 0, "Expected non-empty GPU compiled_refs in #{entry.id}"
+                assert n_fns > 0, "Expected non-empty GPU _fn_ indices in #{entry.id}"
+                true
+              else
+                saw_qwen3
+              end
 
-            {refs_acc + n_refs, fn_acc + n_fns}
+            {refs_acc + n_refs, fn_acc + n_fns, saw_qwen3}
           end
         end)
 
       # Guard against regex patterns silently going vacuous across the GPU corpus.
+      assert saw_qwen3_prefill, "Expected sentinel case :qwen3_prefill_gpu_m0 in golden corpus"
       assert total_compiled_refs > 0
       assert total_fn_indices > 0
+    end
+
+    test "canonicalize_for_l1/1 normalizes Mojo origin paths/lines, escapes sentinels, and rejects unseen-ref ties" do
+      m1 = %DarkFlameMaster.Mojo{code: "def k(): pass\n", file: "/checkout/a/kernel.ex", line: 12}
+
+      m2 = %DarkFlameMaster.Mojo{
+        code: "def k(): pass\n",
+        file: "/different/worktree/b/kernel.ex",
+        line: 987
+      }
+
+      m3 = %DarkFlameMaster.Mojo{
+        code: "def k(): return\n",
+        file: "/checkout/a/kernel.ex",
+        line: 12
+      }
+
+      assert CodegenGolden.canonicalize_for_l1(m1) === CodegenGolden.canonicalize_for_l1(m2)
+
+      assert CodegenGolden.canonicalize_for_l1(m1) === %DarkFlameMaster.Mojo{
+               code: "def k(): pass\n",
+               file: nil,
+               line: nil
+             }
+
+      refute CodegenGolden.canonicalize_for_l1(m1) === CodegenGolden.canonicalize_for_l1(m3)
+
+      # Sentinel tuple escaping keeps literal tuples disjoint from normalized references.
+      ref = make_ref()
+
+      refute CodegenGolden.canonicalize_for_l1(ref) ===
+               CodegenGolden.canonicalize_for_l1({:__dfm_golden_ref__, 0})
+
+      # Distinct int/float map keys sort deterministically without tying.
+      assert CodegenGolden.canonicalize_for_l1(%{1 => :a, 1.0 => :b}) === %{1 => :a, 1.0 => :b}
+
+      # Ambiguous unseen-reference map-key ties fail fast rather than depending on term order.
+      a = make_ref()
+      b = make_ref()
+
+      assert_raise ArgumentError, ~r/ambiguous unseen-reference map key sort tie/, fn ->
+        CodegenGolden.canonicalize_for_l1(%{a => a, b => a})
+      end
     end
   end
 
@@ -206,6 +254,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       assert_no_duplicate_tags!(graph_in, "graph.ex stage_input_ids/1")
       assert_no_duplicate_tags!(donation_w, "donation.ex stage_writes/1")
       assert_no_duplicate_tags!(donation_r, "donation.ex stage_reads/1")
+      assert_no_duplicate_tags!(donation_all_r, "donation.ex stage_all_reads/1")
       assert_no_duplicate_tags!(gpu_w, "gpu.ex stage_writes/1")
       assert_no_duplicate_tags!(gpu_r, "gpu.ex stage_reads/1")
       assert_no_duplicate_tags!(gpu_emit, "gpu.ex emit_stage_kernel/4")
@@ -242,7 +291,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       for {tag, gpu_clause} <- gpu_w do
         don_clause = Map.fetch!(don_w, tag)
 
-        assert gpu_clause == don_clause,
+        assert gpu_clause === don_clause,
                "stage_writes/1 AST drift between gpu.ex and donation.ex for #{inspect(tag)}:\n" <>
                  "gpu.ex:      #{format_clause(gpu_clause)}\n" <>
                  "donation.ex: #{format_clause(don_clause)}"
@@ -260,7 +309,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
         gpu_clause = Map.fetch!(gpu_r, tag)
         don_clause = Map.fetch!(don_r, tag)
 
-        assert gpu_clause == don_clause,
+        assert gpu_clause === don_clause,
                "stage_reads/1 AST drift between gpu.ex and donation.ex for #{inspect(tag)}:\n" <>
                  "gpu.ex:      #{format_clause(gpu_clause)}\n" <>
                  "donation.ex: #{format_clause(don_clause)}"
