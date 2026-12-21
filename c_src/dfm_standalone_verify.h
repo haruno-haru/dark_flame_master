@@ -1,6 +1,22 @@
 #ifndef DFM_STANDALONE_VERIFY_H
 #define DFM_STANDALONE_VERIFY_H
 
+/*
+ * Ensure POSIX.1-2008 declarations (pread, O_CLOEXEC, fstat) are visible when
+ * standalone consumers compile under strict -std=c11 on Linux glibc.
+ * Standalone Linux consumers that include system headers prior to this header
+ * must define _POSIX_C_SOURCE >= 200809L (or _GNU_SOURCE).
+ */
+#if defined(__linux__) && !defined(_GNU_SOURCE) && \
+    (!defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L) && \
+    (!defined(_XOPEN_SOURCE) || _XOPEN_SOURCE < 500)
+#ifdef _POSIX_C_SOURCE
+#error "dfm_standalone_verify.h requires _POSIX_C_SOURCE >= 200809L (or _GNU_SOURCE)"
+#else
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -16,13 +32,13 @@
 #endif
 
 /*
- * Strict binary dependency verification for zero-Modular-runtime standalone CPU libraries.
- * Self-contained pure-C leaf (zero ERTS or global-state dependencies) so standalone
- * fuzzers and sanitizer harnesses can compile and verify untrusted native binaries directly.
+ * Strict dynamic dependency-allowlist verification for zero-Modular-runtime standalone
+ * CPU libraries. Self-contained pure-C leaf (zero ERTS or global-state dependencies) so
+ * standalone fuzzers and sanitizer harnesses can verify untrusted native binaries directly.
  * Returns 1 ONLY when `path` is a valid regular native shared library whose dynamic
  * dependencies are exclusively allowlisted OS C/math runtime libraries.
  */
-static int pread_exact(int fd, void *buf, size_t len, off_t off) {
+static inline int pread_exact(int fd, void *buf, size_t len, off_t off) {
     unsigned char *dst = (unsigned char *)buf;
     size_t done = 0;
     while (done < len) {
@@ -37,12 +53,12 @@ static int pread_exact(int fd, void *buf, size_t len, off_t off) {
     return 1;
 }
 
-static int has_prefix(const char *s, const char *prefix) {
+static inline int has_prefix(const char *s, const char *prefix) {
     size_t plen = strlen(prefix);
     return strncmp(s, prefix, plen) == 0;
 }
 
-static int is_modular_runtime_basename(const char *bn) {
+static inline int is_modular_runtime_basename(const char *bn) {
     if (!bn || bn[0] == '\0') return 0;
     static const char *const k_mod_prefixes[] = {
         "libKGENCompilerRTShared",
@@ -68,7 +84,7 @@ static int is_modular_runtime_basename(const char *bn) {
 }
 
 #if defined(__linux__)
-static int is_versioned_so_dep(const char *dep, const char *stem) {
+static inline int is_versioned_so_dep(const char *dep, const char *stem) {
     if (!has_prefix(dep, stem)) return 0;
     size_t plen = strlen(stem);
     const char *p = dep + plen;
@@ -90,7 +106,7 @@ static int is_versioned_so_dep(const char *dep, const char *stem) {
     return !prev_dot;
 }
 
-static int is_safe_prefixed_so_dep(const char *dep, const char *prefix) {
+static inline int is_safe_prefixed_so_dep(const char *dep, const char *prefix) {
     if (!has_prefix(dep, prefix)) return 0;
     size_t plen = strlen(prefix);
     size_t len = strlen(dep);
@@ -116,7 +132,7 @@ static int is_safe_prefixed_so_dep(const char *dep, const char *prefix) {
 }
 #endif
 
-static int is_allowed_standalone_dep(const char *dep) {
+static inline int is_allowed_standalone_dep(const char *dep) {
     if (!dep || dep[0] == '\0') return 0;
 #if defined(__APPLE__)
     if (strstr(dep, "..") != NULL) return 0;
@@ -143,7 +159,7 @@ static int is_allowed_standalone_dep(const char *dep) {
 }
 
 #if defined(__APPLE__)
-static int verify_macho_cmds(const struct mach_header_64 *hdr, const unsigned char *cmds) {
+static inline int verify_macho_cmds(const struct mach_header_64 *hdr, const unsigned char *cmds) {
     if (!hdr || !cmds) return 0;
     if (hdr->magic != MH_MAGIC_64 ||
         hdr->filetype != MH_DYLIB ||
@@ -160,7 +176,7 @@ static int verify_macho_cmds(const struct mach_header_64 *hdr, const unsigned ch
         struct load_command lc;
         memcpy(&lc, cmds + off, sizeof(lc));
         if (lc.cmdsize < sizeof(struct load_command) ||
-            (lc.cmdsize % 4u) != 0 ||
+            (lc.cmdsize % 8u) != 0 ||
             lc.cmdsize > hdr->sizeofcmds - off) {
             return 0;
         }
@@ -201,7 +217,7 @@ static int verify_macho_cmds(const struct mach_header_64 *hdr, const unsigned ch
         }
         off += lc.cmdsize;
     }
-    return 1;
+    return off == hdr->sizeofcmds;
 }
 #elif defined(__linux__)
 #ifndef DT_DEPAUDIT
@@ -211,7 +227,7 @@ static int verify_macho_cmds(const struct mach_header_64 *hdr, const unsigned ch
 #define DT_AUDIT 0x6ffffefc
 #endif
 
-static int elf64_validate_loads(const Elf64_Phdr *phdrs, uint16_t phnum, uint64_t fsize) {
+static inline int elf64_validate_loads(const Elf64_Phdr *phdrs, uint16_t phnum, uint64_t fsize) {
     for (uint16_t i = 0; i < phnum; i++) {
         if (phdrs[i].p_type != PT_LOAD) continue;
         if (phdrs[i].p_filesz > phdrs[i].p_memsz ||
@@ -236,7 +252,7 @@ static int elf64_validate_loads(const Elf64_Phdr *phdrs, uint16_t phnum, uint64_
     return 1;
 }
 
-static int elf64_vaddr_to_offset(
+static inline int elf64_vaddr_to_offset(
     const Elf64_Phdr *phdrs,
     uint16_t phnum,
     uint64_t fsize,
@@ -264,7 +280,7 @@ static int elf64_vaddr_to_offset(
 }
 #endif
 
-static int verify_binary_fd_is_standalone(int fd, uint64_t fsize) {
+static inline int verify_binary_fd_is_standalone(int fd, uint64_t fsize) {
     int ok = 0;
 #if defined(__APPLE__)
     if (fsize < sizeof(struct mach_header_64)) {
@@ -296,6 +312,8 @@ static int verify_binary_fd_is_standalone(int fd, uint64_t fsize) {
         memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
         ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
+        ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
+        ehdr.e_version != EV_CURRENT ||
         ehdr.e_type != ET_DYN ||
         ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
         ehdr.e_phnum == 0 || ehdr.e_phnum > 256) {
@@ -413,7 +431,7 @@ static int verify_binary_fd_is_standalone(int fd, uint64_t fsize) {
     return ok;
 }
 
-static int open_and_verify_standalone(const char *path, struct stat *st_out) {
+static inline int open_and_verify_standalone(const char *path, struct stat *st_out) {
     if (!path || path[0] == '\0') return -1;
 #ifdef O_CLOEXEC
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -437,7 +455,7 @@ static int open_and_verify_standalone(const char *path, struct stat *st_out) {
     return fd;
 }
 
-static int verify_binary_is_standalone(const char *path) {
+static inline int verify_binary_is_standalone(const char *path) {
     int fd = open_and_verify_standalone(path, NULL);
     if (fd < 0) return 0;
     close(fd);

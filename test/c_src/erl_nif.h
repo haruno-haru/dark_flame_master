@@ -1,6 +1,7 @@
 #ifndef DFM_TEST_MOCK_ERL_NIF_H
 #define DFM_TEST_MOCK_ERL_NIF_H
 
+#include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -186,24 +187,29 @@ static inline void *enif_alloc_resource(ErlNifResourceType *type, size_t size) {
         g_mock_fail_res_next = 0;
         return NULL;
     }
-    MockResHdr *h = (MockResHdr *)calloc(1, sizeof(MockResHdr) + size);
+    /* Match real ERTS: resource payloads are uninitialized (poison with 0xA5 to catch missing init). */
+    MockResHdr *h = (MockResHdr *)malloc(sizeof(MockResHdr) + size);
     if (!h) return NULL;
     h->type = type;
     h->size = size;
     atomic_init(&h->refcount, 1);
+    if (size > 0) {
+        memset(h->payload, 0xA5, size);
+    }
     return h->payload;
 }
 
 static inline void enif_keep_resource(void *obj) {
-    if (!obj) return;
+    assert(obj != NULL);
     MockResHdr *h = (MockResHdr *)((unsigned char *)obj - offsetof(MockResHdr, payload));
     atomic_fetch_add_explicit(&h->refcount, 1, memory_order_relaxed);
 }
 
 static inline void enif_release_resource(void *obj) {
-    if (!obj) return;
+    assert(obj != NULL);
     MockResHdr *h = (MockResHdr *)((unsigned char *)obj - offsetof(MockResHdr, payload));
     int32_t prev = atomic_fetch_sub_explicit(&h->refcount, 1, memory_order_acq_rel);
+    assert(prev >= 1);
     if (prev == 1) {
         if (h->type && h->type->dtor) h->type->dtor(NULL, h->payload);
         free(h);
@@ -211,6 +217,7 @@ static inline void enif_release_resource(void *obj) {
 }
 
 static inline ERL_NIF_TERM enif_make_resource(ErlNifEnv *env, void *obj) {
+    assert(obj != NULL);
     MockResHdr *h = (MockResHdr *)((unsigned char *)obj - offsetof(MockResHdr, payload));
     MockTermNode *n = mock_env_alloc_node(env, MOCK_TERM_RES);
     if (!n) return 0;

@@ -140,7 +140,7 @@ defmodule DarkFlameMasterFormal.GpuStreamBarrierProofsTest do
 
   def other_stream_inflight?(_, _, _, _), do: false
 
-  # Models drain_retired_stream's 3-way partition for an entry:
+  # Models drain_retired_stream_ex's 3-way partition for an entry:
   # - :recycled if all streams completed
   # - {:local_pending, drainer} if ONLY drainer is incomplete
   # - :requeued_shared if at least one OTHER stream t != drainer is still incomplete
