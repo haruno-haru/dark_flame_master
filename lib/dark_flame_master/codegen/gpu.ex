@@ -305,6 +305,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_warp_sum? = String.contains?(kernels_code, "warp_sum(")
     uses_warp_max? = String.contains?(kernels_code, "warp_max(")
     uses_warp_shfl? = Regex.match?(~r/(?<![A-Za-z0-9_])shuffle_down\(/, compiler_kernels_code)
+    uses_warp_shfl_up? = Regex.match?(~r/(?<![A-Za-z0-9_])shuffle_up\(/, compiler_kernels_code)
     uses_warp_xor? = Regex.match?(~r/(?<![A-Za-z0-9_])shuffle_xor\(/, compiler_kernels_code)
     uses_warp_bcast? = Regex.match?(~r/(?<![A-Za-z0-9_])warp_broadcast\(/, compiler_kernels_code)
 
@@ -313,6 +314,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if(uses_warp_sum?, do: "sum as warp_sum"),
         if(uses_warp_max?, do: "max as warp_max"),
         if(uses_warp_shfl?, do: "shuffle_down"),
+        if(uses_warp_shfl_up?, do: "shuffle_up"),
         if(uses_warp_xor?, do: "shuffle_xor"),
         if(uses_warp_bcast?, do: "broadcast as warp_broadcast")
       ]
@@ -20050,7 +20052,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     bk =
       if SymDim.static_int?(st.k) do
         cond do
-          bm <= 32 and rem(st.k, 128) == 0 -> 128
+          bm <= 16 and rem(st.k, 128) == 0 -> 128
+          bm <= 32 and st.k >= 1024 and rem(st.k, 128) == 0 -> 128
           rem(st.k, 64) == 0 -> 64
           true -> 32
         end
@@ -20058,8 +20061,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if st.group_size == 128 and bm <= 32, do: 128, else: min(st.group_size, 64)
       end
 
-    stages = if bm == 64 and bk == 64, do: 2, else: 3
-    {bk, stages}
+    {bk, 3}
   end
 
   defp quant_matmul_uses_dequant_mm?(st) do
@@ -20109,15 +20111,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
       nk_small? =
         SymDim.static_int?(st.n) and SymDim.static_int?(st.k) and st.n * st.k <= 20_971_520
 
-      narrow_n? = SymDim.static_int?(st.n) and st.n <= 4096
-
       max_m =
         case st.type do
           {:f, 16} ->
             if nk_small?, do: 96, else: 192
 
           _ ->
-            if nk_small? or narrow_n?, do: 384, else: 512
+            if nk_small?, do: 384, else: 512
         end
 
       st.m <= max_m
@@ -20138,39 +20138,51 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if st.group_size == 128 and bm <= 32, do: 128, else: min(st.group_size, 64)
       end
 
-    stages = if bm >= 64 and bk == 64, do: 2, else: 3
+    stages = if bm >= 128 and bk == 64, do: 2, else: 3
     {bk, stages}
   end
 
   defp quant_matmul_cuda_mma_plan(st) do
     if SymDim.static_int?(st.m) and SymDim.static_int?(st.n) and SymDim.static_int?(st.k) do
-      bm =
+      wide_large_m? =
+        st.m >= 384 and st.n >= 4096 and (st.n >= 8_192 or st.k >= 8_192)
+
+      {bm, bn} =
         cond do
-          st.m <= 16 -> 16
-          st.m <= 32 -> 32
-          st.m <= 64 -> 64
-          st.m <= 192 and st.n <= 16_384 -> 64
-          true -> 128
+          st.m <= 16 -> {16, 64}
+          st.m <= 32 -> {32, 64}
+          st.m <= 128 -> {64, 64}
+          wide_large_m? -> {128, 128}
+          st.m <= 512 and st.n <= 8_192 -> {64, 64}
+          true -> {128, 64}
         end
 
       {bk, stages} = quant_matmul_cuda_mma_bk_stages(st, bm)
-      base_ctas = div(st.m + bm - 1, bm) * div(st.n + 63, 64)
+      base_ctas = div(st.m + bm - 1, bm) * div(st.n + bn - 1, bn)
       k_tiles = div(st.k, bk)
 
       sk =
-        if base_ctas < 160 and k_tiles >= 16 and st.m * st.n <= 2_097_152 do
-          raw_sk = min(4, max(1, div(256 + base_ctas - 1, base_ctas)))
+        cond do
+          bn >= 128 ->
+            1
 
-          cond do
-            raw_sk >= 3 and k_tiles >= 32 -> 4
-            raw_sk >= 2 and k_tiles >= 16 -> 2
-            true -> 1
-          end
-        else
-          1
+          base_ctas < 160 and k_tiles >= 16 and st.m * st.n <= 1_048_576 ->
+            raw_sk = min(4, max(1, div(256 + base_ctas - 1, base_ctas)))
+
+            cond do
+              raw_sk >= 3 and k_tiles >= 32 -> 4
+              raw_sk >= 2 and k_tiles >= 16 -> 2
+              true -> 1
+            end
+
+          base_ctas < 200 and k_tiles >= 32 and st.m * st.n <= 1_048_576 ->
+            4
+
+          true ->
+            1
         end
 
-      {:static, bm, bk, stages, sk}
+      {:static, bm, bn, bk, stages, sk}
     else
       :dynamic
     end
@@ -20274,7 +20286,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
       quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?) ->
         case quant_matmul_cuda_mma_plan(st) do
-          {:static, _bm, _bk, _stages, sk} when sk > 1 ->
+          {:static, _bm, _bn, _bk, _stages, sk} when sk > 1 ->
             part_bytes =
               st.m
               |> SymDim.mul(st.n)
@@ -20585,31 +20597,34 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "#{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_apple_m5[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
 
       quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?) ->
-        gx_e = "((#{n_e}) + 63) // 64"
-
         case quant_matmul_cuda_mma_plan(st) do
-          {:static, bm, bk, stages, 1} ->
+          {:static, bm, bn, bk, stages, 1} ->
+            gx_e = "((#{n_e}) + #{bn - 1}) // #{bn}"
             gy_e = "((#{m_e}) + #{bm - 1}) // #{bm}"
+            bdim = div(bn, 16) * 32
 
-            "#{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}, #{bm}, #{bk}, #{stages}, False]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, d_#{st.packed}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(1), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+            "#{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}, #{bm}, #{bn}, #{bk}, #{stages}, False]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, d_#{st.packed}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(1), grid_dim=(#{gy_e}, #{gx_e}), block_dim=#{bdim})"
 
-          {:static, bm, bk, stages, sk} ->
+          {:static, bm, bn, bk, stages, sk} ->
             offs = Map.fetch!(scratch.quant_offsets, st.id)
             sk_off = SymDim.to_mojo_int(Map.fetch!(offs, :sk_part))
             mn = SymDim.mul(st.m, st.n)
             sk_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(mn, sk)))
             mn_e = SymDim.to_mojo_int(mn)
+            gx_e = "((#{n_e}) + #{bn - 1}) // #{bn}"
             gy_e = "((#{m_e}) + #{bm - 1}) // #{bm}"
+            bdim = div(bn, 16) * 32
             red_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(mn, 4), @block_1d))
 
             """
             #{indent}var _qsk_#{st.id} = DeviceBuffer[DType.uint32](ctx[], _sptr.unsafe_offset(#{sk_off}).unsafe_bitcast[UInt32](), #{sk_cnt}, owning=False)
-            #{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, False, #{bm}, #{bk}, #{stages}, True]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, _qsk_#{st.id}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(#{sk}), grid_dim=(#{gx_e}, #{gy_e}, #{sk}), block_dim=128)
+            #{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, False, #{bm}, #{bn}, #{bk}, #{stages}, True]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, _qsk_#{st.id}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(#{sk}), grid_dim=(#{gy_e}, #{gx_e}, #{sk}), block_dim=#{bdim})
             #{indent}ctx[].enqueue_function[_dfm_gpu_qmm_splitk_reduce[#{ot}, #{has_res}]](_qsk_#{st.id}, #{res_buf}, d_#{st.out_node}, Int64(#{mn_e}), Int32(#{sk}), grid_dim=#{red_grid}, block_dim=#{@block_1d})
             """
             |> String.trim_trailing()
 
           :dynamic ->
+            gx_e = "((#{n_e}) + 63) // 64"
             {bk32, stg32} = quant_matmul_cuda_mma_bk_stages(st, 32)
             {bk64, stg64} = quant_matmul_cuda_mma_bk_stages(st, 64)
             {bk128, stg128} = quant_matmul_cuda_mma_bk_stages(st, 128)
@@ -20618,7 +20633,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             call = fn bm, bk, stages ->
               gy_e = "((#{m_e}) + #{bm - 1}) // #{bm}"
 
-              "#{ind2}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}, #{bm}, #{bk}, #{stages}, False]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, d_#{st.packed}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(1), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+              "#{ind2}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}, #{bm}, 64, #{bk}, #{stages}, False]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, d_#{st.packed}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(1), grid_dim=(#{gy_e}, #{gx_e}), block_dim=128)"
             end
 
             """

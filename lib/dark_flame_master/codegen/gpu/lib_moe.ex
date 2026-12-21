@@ -313,23 +313,121 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
             p += 256
         barrier()
 
-        if tid == 0:
-            var acc = Int32(0)
-            var nt = Int32(0)
-            for k in range(ei + 1):
-                var c = smem[unsafe_offset=k]
-                off_ptr[unsafe_offset=k] = acc
-                smem[unsafe_offset=k] = acc
-                comptime if BUILD_TILES:
-                    if c > Int32(0):
-                        var eid = Int32(k) if k < ei else Int32(-1)
-                        nt = _dfm_moe_append_tiles(tile_sched_ptr, nt, eid, acc, c, bm)
-                acc += c
-            off_ptr[unsafe_offset=ei + 1] = acc
-            off_ptr[unsafe_offset=ei + 2] = Int32(0)
+        comptime if #{arch_is_nvidia_expr()}:
+            var w_c_sum = stack_allocation[16, Int32, address_space=AddressSpace.shared]()
+            var w_t_sum = stack_allocation[16, Int32, address_space=AddressSpace.shared]()
+            var lid = tid & 31
+            var wid = tid >> 5
+            var n_bins = ei + 1
+
+            var c0 = smem[unsafe_offset=tid] if tid < n_bins else Int32(0)
+            var t0 = Int32(0)
             comptime if BUILD_TILES:
-                tile_sched_ptr[unsafe_offset=0] = nt
-        barrier()
+                if c0 > Int32(0):
+                    t0 = (c0 + bm - Int32(1)) // bm
+            var sc0 = c0
+            var st0 = t0
+            comptime for d in [1, 2, 4, 8, 16]:
+                var vc = shuffle_up(sc0, UInt32(d))
+                var vt = shuffle_up(st0, UInt32(d))
+                if lid >= d:
+                    sc0 += vc
+                    st0 += vt
+            if lid == 31:
+                w_c_sum[unsafe_offset=wid] = sc0
+                w_t_sum[unsafe_offset=wid] = st0
+
+            var c1 = Int32(0)
+            var t1 = Int32(0)
+            var sc1 = Int32(0)
+            var st1 = Int32(0)
+            if n_bins > 256:
+                var b1 = tid + 256
+                c1 = smem[unsafe_offset=b1] if b1 < min(n_bins, 512) else Int32(0)
+                comptime if BUILD_TILES:
+                    if c1 > Int32(0):
+                        t1 = (c1 + bm - Int32(1)) // bm
+                sc1 = c1
+                st1 = t1
+                comptime for d in [1, 2, 4, 8, 16]:
+                    var vc = shuffle_up(sc1, UInt32(d))
+                    var vt = shuffle_up(st1, UInt32(d))
+                    if lid >= d:
+                        sc1 += vc
+                        st1 += vt
+            if lid == 31:
+                w_c_sum[unsafe_offset=wid + 8] = sc1
+                w_t_sum[unsafe_offset=wid + 8] = st1
+            barrier()
+
+            if wid == 0:
+                var wc = w_c_sum[unsafe_offset=lid] if lid < 16 else Int32(0)
+                var wt = w_t_sum[unsafe_offset=lid] if lid < 16 else Int32(0)
+                var swc = wc
+                var swt = wt
+                comptime for d in [1, 2, 4, 8]:
+                    var vc = shuffle_up(swc, UInt32(d))
+                    var vt = shuffle_up(swt, UInt32(d))
+                    if lid >= d:
+                        swc += vc
+                        swt += vt
+                if lid < 16:
+                    w_c_sum[unsafe_offset=lid] = swc - wc
+                    w_t_sum[unsafe_offset=lid] = swt - wt
+                if lid == 15:
+                    var extra_c = smem[unsafe_offset=512] if ei == 512 else Int32(0)
+                    var extra_t = Int32(0)
+                    comptime if BUILD_TILES:
+                        if extra_c > Int32(0):
+                            extra_t = (extra_c + bm - Int32(1)) // bm
+                    if ei == 512:
+                        off_ptr[unsafe_offset=512] = swc
+                        smem[unsafe_offset=512] = swc
+                        comptime if BUILD_TILES:
+                            if extra_c > Int32(0):
+                                _ = _dfm_moe_append_tiles(tile_sched_ptr, swt, Int32(-1), swc, extra_c, bm)
+                    off_ptr[unsafe_offset=ei + 1] = swc + extra_c
+                    off_ptr[unsafe_offset=ei + 2] = Int32(0)
+                    comptime if BUILD_TILES:
+                        tile_sched_ptr[unsafe_offset=0] = swt + extra_t
+            barrier()
+
+            if tid < n_bins:
+                var exc_c = (sc0 - c0) + w_c_sum[unsafe_offset=wid]
+                off_ptr[unsafe_offset=tid] = exc_c
+                smem[unsafe_offset=tid] = exc_c
+                comptime if BUILD_TILES:
+                    if c0 > Int32(0):
+                        var eid = Int32(tid) if tid < ei else Int32(-1)
+                        _ = _dfm_moe_append_tiles(tile_sched_ptr, (st0 - t0) + w_t_sum[unsafe_offset=wid], eid, exc_c, c0, bm)
+            if n_bins > 256 and tid + 256 < min(n_bins, 512):
+                var b1 = tid + 256
+                var exc_c = (sc1 - c1) + w_c_sum[unsafe_offset=wid + 8]
+                off_ptr[unsafe_offset=b1] = exc_c
+                smem[unsafe_offset=b1] = exc_c
+                comptime if BUILD_TILES:
+                    if c1 > Int32(0):
+                        var eid = Int32(b1) if b1 < ei else Int32(-1)
+                        _ = _dfm_moe_append_tiles(tile_sched_ptr, (st1 - t1) + w_t_sum[unsafe_offset=wid + 8], eid, exc_c, c1, bm)
+            barrier()
+        else:
+            if tid == 0:
+                var acc = Int32(0)
+                var nt = Int32(0)
+                for k in range(ei + 1):
+                    var c = smem[unsafe_offset=k]
+                    off_ptr[unsafe_offset=k] = acc
+                    smem[unsafe_offset=k] = acc
+                    comptime if BUILD_TILES:
+                        if c > Int32(0):
+                            var eid = Int32(k) if k < ei else Int32(-1)
+                            nt = _dfm_moe_append_tiles(tile_sched_ptr, nt, eid, acc, c, bm)
+                    acc += c
+                off_ptr[unsafe_offset=ei + 1] = acc
+                off_ptr[unsafe_offset=ei + 2] = Int32(0)
+                comptime if BUILD_TILES:
+                    tile_sched_ptr[unsafe_offset=0] = nt
+            barrier()
 
         p = tid
         while p < pi:
@@ -1824,6 +1922,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
         comptime W_STAGE_ELEMS = BN * STRIDE_W
         comptime A_VECS_PER_ROW = BK // 8
         comptime A_TOTAL_VECS = BM * A_VECS_PER_ROW
+        comptime A_ITERS = (A_TOTAL_VECS + NTHREADS - 1) // NTHREADS
         comptime W_VECS_PER_ROW = BK_WORDS // 4
         comptime W_TOTAL_VECS = BN * W_VECS_PER_ROW
         comptime G_SHIFT = 5 if GROUP_SIZE == 32 else (6 if GROUP_SIZE == 64 else 7)
@@ -1910,6 +2009,14 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
         if count < BM or HAS_LHS_IDX or (n_blk + BN > n_i):
             barrier()
 
+        var xr_reg = StaticTuple[Int, A_ITERS](-1)
+        comptime for ii in range(A_ITERS):
+            var v_idx = ii * NTHREADS + tid
+            if v_idx < A_TOTAL_VECS:
+                var r = v_idx // A_VECS_PER_ROW
+                var xr = Int(xr_smem[unsafe_offset=r])
+                xr_reg[ii] = xr * k_i if xr >= 0 else -1
+
         var wid = tid >> 5
         var lid = Int(lane_id())
         var g = lid >> 2
@@ -1920,6 +2027,8 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
 
         var wn_local = wid * 16 + g
         var wn_glob = n_blk + wn_local
+        var ldm_warp_off = ldm_row * STRIDE_A + ldm_col
+        var w_warp_off = wn_local * STRIDE_W
 
         var acc = StaticTuple[SIMD[DType.float32, 4], MT * NT](SIMD[DType.float32, 4](0.0))
         var sc_cur = StaticTuple[SIMD[DT, 2], NT](SIMD[DT, 2](0.0))
@@ -1936,14 +2045,14 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
                 var kw0 = k0 >> 3
                 var a_off = s_i * A_STAGE_ELEMS
                 var w_off = s_i * W_STAGE_ELEMS
-                comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
-                    var v_idx = it + tid
+                comptime for ii in range(A_ITERS):
+                    var v_idx = ii * NTHREADS + tid
                     if v_idx < A_TOTAL_VECS:
-                        var r = v_idx // A_VECS_PER_ROW
-                        var xr = Int(xr_smem[unsafe_offset=r])
-                        if xr >= 0:
+                        var xo = xr_reg[ii]
+                        if xo >= 0:
+                            var r = v_idx // A_VECS_PER_ROW
                             var c = (v_idx - r * A_VECS_PER_ROW) * 8
-                            async_copy[16](x_g.unsafe_offset(xr * k_i + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
+                            async_copy[16](x_g.unsafe_offset(xo + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
                 comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
                     var v_idx = it + tid
                     if v_idx < W_TOTAL_VECS:
@@ -1965,14 +2074,14 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
                     var stg = fetch_kt % STAGES
                     var a_off = stg * A_STAGE_ELEMS
                     var w_off = stg * W_STAGE_ELEMS
-                    comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
-                        var v_idx = it + tid
+                    comptime for ii in range(A_ITERS):
+                        var v_idx = ii * NTHREADS + tid
                         if v_idx < A_TOTAL_VECS:
-                            var r = v_idx // A_VECS_PER_ROW
-                            var xr = Int(xr_smem[unsafe_offset=r])
-                            if xr >= 0:
+                            var xo = xr_reg[ii]
+                            if xo >= 0:
+                                var r = v_idx // A_VECS_PER_ROW
                                 var c = (v_idx - r * A_VECS_PER_ROW) * 8
-                                async_copy[16](x_g.unsafe_offset(xr * k_i + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
+                                async_copy[16](x_g.unsafe_offset(xo + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
                     comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
                         var v_idx = it + tid
                         if v_idx < W_TOTAL_VECS:
@@ -1990,14 +2099,14 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
                     var stg = fetch_kt & 1
                     var a_off = stg * A_STAGE_ELEMS
                     var w_off = stg * W_STAGE_ELEMS
-                    comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
-                        var v_idx = it + tid
+                    comptime for ii in range(A_ITERS):
+                        var v_idx = ii * NTHREADS + tid
                         if v_idx < A_TOTAL_VECS:
-                            var r = v_idx // A_VECS_PER_ROW
-                            var xr = Int(xr_smem[unsafe_offset=r])
-                            if xr >= 0:
+                            var xo = xr_reg[ii]
+                            if xo >= 0:
+                                var r = v_idx // A_VECS_PER_ROW
                                 var c = (v_idx - r * A_VECS_PER_ROW) * 8
-                                async_copy[16](x_g.unsafe_offset(xr * k_i + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
+                                async_copy[16](x_g.unsafe_offset(xo + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
                     comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
                         var v_idx = it + tid
                         if v_idx < W_TOTAL_VECS:
@@ -2040,21 +2149,38 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
                                         if abs(Float32(8.0) * sf) > Float32(65504.0):
                                             local_ovf = True
 
-                var af = StaticTuple[SIMD[DT, 8], MT](SIMD[DT, 8](0.0))
-                comptime for mi in range(MT):
-                    var p = a_smem.unsafe_offset(a_off + (mi * 16 + ldm_row) * STRIDE_A + ko + ldm_col)
-                    af[mi] = ld_matrix[8](p)
+                comptime if MT == 1 or BK <= 64:
+                    var a_base = a_smem.unsafe_offset(a_off + ldm_warp_off)
+                    var w_base = w_off + w_warp_off
+                    var bfs = StaticTuple[SIMD[DT, 4], NT](SIMD[DT, 4](0.0))
+                    comptime for ni in range(NT):
+                        var wd = w_smem.unsafe_load[width=2, alignment=8](w_base + ni * (8 * STRIDE_W) + ks * 2)
+                        var b0 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[0], sh, sc_cur[ni], bi_cur[ni])
+                        var b1 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[1], sh, sc_cur[ni], bi_cur[ni])
+                        bfs[ni] = b0.join(b1)
 
-                comptime for ni in range(NT):
-                    var w_row = wn_local + ni * 8
-                    var wd = w_smem.unsafe_load[width=2, alignment=8](w_off + w_row * STRIDE_W + ks * 2)
-                    var b0 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[0], sh, sc_cur[ni], bi_cur[ni])
-                    var b1 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[1], sh, sc_cur[ni], bi_cur[ni])
-                    var bf = b0.join(b1)
                     comptime for mi in range(MT):
-                        var c_val = acc[mi * NT + ni]
-                        mma(c_val, af[mi], bf, c_val)
-                        acc[mi * NT + ni] = c_val
+                        var af_i = ld_matrix[8](a_base.unsafe_offset(mi * (16 * STRIDE_A) + ko))
+                        comptime for ni in range(NT):
+                            var c_val = acc[mi * NT + ni]
+                            mma(c_val, af_i, bfs[ni], c_val)
+                            acc[mi * NT + ni] = c_val
+                else:
+                    var af = StaticTuple[SIMD[DT, 8], MT](SIMD[DT, 8](0.0))
+                    comptime for mi in range(MT):
+                        var p = a_smem.unsafe_offset(a_off + (mi * 16 + ldm_row) * STRIDE_A + ko + ldm_col)
+                        af[mi] = ld_matrix[8](p)
+
+                    comptime for ni in range(NT):
+                        var w_row = wn_local + ni * 8
+                        var wd = w_smem.unsafe_load[width=2, alignment=8](w_off + w_row * STRIDE_W + ks * 2)
+                        var b0 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[0], sh, sc_cur[ni], bi_cur[ni])
+                        var b1 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[1], sh, sc_cur[ni], bi_cur[ni])
+                        var bf = b0.join(b1)
+                        comptime for mi in range(MT):
+                            var c_val = acc[mi * NT + ni]
+                            mma(c_val, af[mi], bf, c_val)
+                            acc[mi * NT + ni] = c_val
 
             comptime if STAGES == 2:
                 barrier()
