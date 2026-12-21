@@ -118,6 +118,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
 
       expected_cpu = MapSet.difference(universe, MapSet.union(host_only, gpu_only))
       assert tag_set(cpu_tree) == control_flow
+      assert MapSet.disjoint?(tag_set(cpu_tree), tag_set(cpu_emit))
       assert MapSet.union(tag_set(cpu_tree), tag_set(cpu_emit)) == expected_cpu
     end
 
