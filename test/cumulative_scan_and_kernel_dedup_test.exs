@@ -1085,6 +1085,44 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert length(Regex.scan(~r/_fp_0\[\]/, fc_src)) == 2
       assert fc_src =~ "            var s = \"\"\"sample\ncomptime if True:\"\"\"\n"
 
+      # Subsequent-only compiler op after fake comptime string (no preceding compiler stage)
+      post_only_fake_comptime_fn = fn x ->
+        mid =
+          DarkFlameMaster.mojo_kernel([x],
+            name: "launch_fake_comptime_post_only",
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def passthrough_post_k(
+                x: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                slen: Int32,
+            ):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(slen)
+            """,
+            gpu_launch: """
+            var s = \"\"\"sample
+            comptime if True:\"\"\"
+            ctx[].enqueue_function[passthrough_post_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(s.byte_length()), grid_dim=1, block_dim=4)
+            """,
+            fallback: fn t -> t end
+          )
+
+        Nx.multiply(mid, 2.0)
+      end
+
+      po_src =
+        DarkFlameMaster.to_mojo(
+          post_only_fake_comptime_fn,
+          [Nx.template({4}, :f32)],
+          device: :gpu
+        )
+
+      assert po_src =~ "var _fn_0: UInt64"
+      assert po_src =~ "var _f_0 = ctx.compile_function[_gpu_stage_"
+      refute po_src =~ ~r/var d_\d+ = DeviceBuffer\[/
+
       # 3. String-valued specialization k["abc"]/k["def"] + fake enqueue_function string literal
       # must NEVER emit corrupted compile_function entries
       str_spec_fn = fn x ->
@@ -1453,6 +1491,9 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       # Defensive sanitization directly in Codegen.CPU even if spec.name bypasses CustomKernel
       ctrl_graph = DarkFlameMaster.to_graph(ctrl_name_fn, [Nx.template({4}, :f32)], device: :cpu)
 
+      assert [{:custom_kernel, %{spec: %{name: "k inj next tab zero end ok"}}}] =
+               ctrl_graph.stages
+
       raw_ctrl_stages =
         Enum.map(ctrl_graph.stages, fn
           {:custom_kernel, st} ->
@@ -1467,6 +1508,116 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
 
       assert defensive_cpu_src =~ "# stage 0: custom Mojo CPU kernel (raw break)\n"
       refute Regex.match?(~r/[\r\f\x0b\x00\x7f]/, defensive_cpu_src)
+
+      # 6d. Compiler-only import scoping: user gpu_launch, custom :gpu defs, and custom :cpu defs
+      # must not trigger conflicting imports or compiler-internal helper definitions
+      user_launch_imports_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "user_launch_import_isolation",
+          output: Nx.template({4}, :f32),
+          imports: ["from std.memory import Layout as TileLayout"],
+          gpu_launch: """
+          # TileLayout( Atomic[ MaterializedMask( is_apple_gpu() _fa_warmed_0
+          # _dfm_gpu_cumscan_serial[ _dfm_gpu_topk_warp[ _dfm_gpu_device_barrier()
+          var _layout_check = TileLayout[Float32](length=4)
+          _ = _layout_check
+          out_0.enqueue_copy_from(in_0)
+          """,
+          fallback: fn t -> t end
+        )
+      end
+
+      uli_src =
+        DarkFlameMaster.to_mojo(user_launch_imports_fn, [Nx.template({4}, :f32)], device: :gpu)
+
+      assert uli_src =~ "Layout as TileLayout"
+      refute uli_src =~ "from layout.tile_tensor import Layout as TileLayout"
+      refute uli_src =~ "from nn.attention.mha_mask import"
+      refute uli_src =~ "from std.atomic import"
+      refute uli_src =~ "from std.sys.info import"
+      refute uli_src =~ "def _dfm_gpu_cumscan_serial["
+      refute uli_src =~ "def _dfm_gpu_topk_warp["
+      refute uli_src =~ "def _dfm_gpu_device_barrier():"
+
+      user_gpu_defs_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "user_gpu_def_import_isolation",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def custom_isolated_k(
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  fence()
+                  var v = x[unsafe_offset=tid]
+                  var w = warp_broadcast(shuffle_xor(shuffle_down(v, UInt32(1)), UInt32(1)))
+                  var bonus = Float32(10.0) if (isnan(w) or is_apple_gpu()) else Float32(2.0)
+                  dst[unsafe_offset=tid] = w + bonus
+
+          # _dfm_gpu_device_barrier()
+          def isnan(v: Float32) -> Bool:
+              return v != v
+
+          def fence():
+              pass
+
+          def is_apple_gpu() -> Bool:
+              return False
+
+          def shuffle_down(v: Float32, off: UInt32) -> Float32:
+              _ = off
+              return v
+
+          def shuffle_xor(v: Float32, mask: UInt32) -> Float32:
+              _ = mask
+              return v
+
+          def warp_broadcast(v: Float32) -> Float32:
+              return v
+          """,
+          grid_dim: 1,
+          block_dim: 4,
+          fallback: fn t -> Nx.add(t, 2.0) end
+        )
+      end
+
+      ugd_src = DarkFlameMaster.to_mojo(user_gpu_defs_fn, [Nx.template({4}, :f32)], device: :gpu)
+      refute ugd_src =~ "from std.math import"
+      refute ugd_src =~ "from std.atomic import"
+      refute ugd_src =~ "from std.sys.info import"
+      refute ugd_src =~ "from max.gpu.primitives.warp import"
+      refute ugd_src =~ "def _dfm_gpu_device_barrier():"
+
+      user_cpu_coord_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "user_cpu_coord_isolation",
+          output: Nx.template({4}, :f32),
+          cpu: """
+          def custom_coord_k(
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+          ):
+              for i in range(4):
+                  dst[unsafe_offset=i] = x[unsafe_offset=i] + Float32(Coord(i))
+
+          def Coord(x: Int) -> Int:
+              return x + 10
+          """,
+          fallback: fn t -> t end
+        )
+      end
+
+      ucc_src = DarkFlameMaster.to_mojo(user_cpu_coord_fn, [Nx.template({4}, :f32)], device: :cpu)
+      refute ucc_src =~ "from layout import"
+
+      got_ucc =
+        DarkFlameMaster.jit(user_cpu_coord_fn, device: :cpu).(
+          Nx.tensor([1.0, 2.0, 3.0, 4.0], type: :f32)
+        )
+
+      assert Nx.to_flat_list(got_ucc) == [11.0, 13.0, 15.0, 17.0]
     end
 
     @tag :gpu
@@ -1655,6 +1806,85 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert Nx.to_flat_list(
                DarkFlameMaster.jit(&ScanOps.custom_launch_while_loop/1, device: :gpu).(x)
              ) == [55.0, 56.0, 57.0, 58.0]
+
+      # 7. Custom gpu_launch with TileLayout alias + commented Atomic[/MaterializedMask(/is_apple_gpu()
+      launch_import_live_fn = fn t ->
+        DarkFlameMaster.mojo_kernel([t],
+          name: "gpu_live_launch_import_isolation",
+          output: Nx.template({4}, :f32),
+          imports: ["from std.memory import Layout as TileLayout"],
+          gpu_launch: """
+          # TileLayout( Atomic[ MaterializedMask( is_apple_gpu()
+          def Atomic() -> Int:
+              return 1
+
+          def is_apple_gpu() -> Bool:
+              return False
+
+          def MaterializedMask(v: Int) -> Int:
+              return v
+
+          var _layout_check = TileLayout[Float32](length=4)
+          _ = _layout_check
+          _ = Atomic()
+          _ = is_apple_gpu()
+          _ = MaterializedMask(1)
+          out_0.enqueue_copy_from(in_0)
+          """,
+          fallback: fn y -> y end
+        )
+      end
+
+      assert Nx.to_flat_list(DarkFlameMaster.jit(launch_import_live_fn, device: :gpu).(x)) ==
+               [1.0, 2.0, 3.0, 4.0]
+
+      # 8. Custom :gpu kernel defining isnan, fence, is_apple_gpu, shuffle_down, shuffle_xor, warp_broadcast
+      gpu_def_import_live_fn = fn t ->
+        DarkFlameMaster.mojo_kernel([t],
+          name: "gpu_live_def_import_isolation",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def custom_live_isolated_k(
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  fence()
+                  var v = x[unsafe_offset=tid]
+                  var w = warp_broadcast(shuffle_xor(shuffle_down(v, UInt32(1)), UInt32(1)))
+                  var bonus = Float32(10.0) if (isnan(w) or is_apple_gpu()) else Float32(2.0)
+                  dst[unsafe_offset=tid] = w + bonus
+
+          # _dfm_gpu_device_barrier()
+          def isnan(v: Float32) -> Bool:
+              return v != v
+
+          def fence():
+              pass
+
+          def is_apple_gpu() -> Bool:
+              return False
+
+          def shuffle_down(v: Float32, off: UInt32) -> Float32:
+              _ = off
+              return v
+
+          def shuffle_xor(v: Float32, mask: UInt32) -> Float32:
+              _ = mask
+              return v
+
+          def warp_broadcast(v: Float32) -> Float32:
+              return v
+          """,
+          grid_dim: 1,
+          block_dim: 4,
+          fallback: fn y -> Nx.add(y, 2.0) end
+        )
+      end
+
+      assert Nx.to_flat_list(DarkFlameMaster.jit(gpu_def_import_live_fn, device: :gpu).(x)) ==
+               [3.0, 4.0, 5.0, 6.0]
     end
   end
 

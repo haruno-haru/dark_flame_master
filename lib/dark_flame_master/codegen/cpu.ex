@@ -21,28 +21,29 @@ defmodule DarkFlameMaster.Codegen.CPU do
     uses_bmm? = uses_linalg_bmm?(graph)
     uses_tile_tensor? = uses_matmul? or uses_bmm?
 
-    body_code =
+    {compiler_body_code, body_code} =
       if graph.parallel_range_eligible? do
-        emit_parallel_range_body(graph)
+        code = emit_parallel_range_body(graph)
+        {code, code}
       else
         emit_multistage_body(graph)
       end
 
     uses_cast_helpers? =
-      String.contains?(body_code, "_dfm_cpu_cast_pair_to_f32[") or
-        String.contains?(body_code, "_dfm_cpu_cast_from_f32[") or
-        String.contains?(body_code, "_dfm_cpu_cast_to_f32_serial[") or
-        String.contains?(body_code, "_dfm_cpu_cast_from_f32_serial[")
+      String.contains?(compiler_body_code, "_dfm_cpu_cast_pair_to_f32[") or
+        String.contains?(compiler_body_code, "_dfm_cpu_cast_from_f32[") or
+        String.contains?(compiler_body_code, "_dfm_cpu_cast_to_f32_serial[") or
+        String.contains?(compiler_body_code, "_dfm_cpu_cast_from_f32_serial[")
 
     cast_helpers = if uses_cast_helpers?, do: emit_cpu_f16_cast_helpers(), else: ""
 
     tr3d_helper =
-      if String.contains?(body_code, "_dfm_cpu_transpose_3d["),
+      if String.contains?(compiler_body_code, "_dfm_cpu_transpose_3d["),
         do: emit_cpu_transpose_3d_helper(),
         else: ""
 
     bfmmla_helper =
-      if String.contains?(body_code, "_dfm_cpu_bf16_mmla_matmul["),
+      if String.contains?(compiler_body_code, "_dfm_cpu_bf16_mmla_matmul["),
         do: emit_cpu_bf16_mmla_helper(),
         else: ""
 
@@ -52,11 +53,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
     linalg_helpers = emit_cpu_linalg_helpers(graph)
 
     cumscan_helper =
-      if String.contains?(body_code, "_dfm_cpu_cumulative_scan["),
+      if String.contains?(compiler_body_code, "_dfm_cpu_cumulative_scan["),
         do: emit_cpu_cumulative_scan_helper(),
         else: ""
 
-    all_cpu_code =
+    compiler_helpers_code =
       cast_helpers <>
         "\n" <>
         tr3d_helper <>
@@ -71,9 +72,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
         "\n" <>
         fft_helpers <>
         "\n" <>
-        linalg_helpers <>
-        "\n" <>
-        body_code
+        linalg_helpers
+
+    all_cpu_code = compiler_helpers_code <> "\n" <> body_code
 
     uses_par_copy? = String.contains?(all_cpu_code, "_dfm_cpu_par_copy(")
     par_copy_helper = if uses_par_copy?, do: emit_cpu_par_copy_helper(), else: ""
@@ -91,7 +92,12 @@ defmodule DarkFlameMaster.Codegen.CPU do
     all_cpu_code = buf_helper <> "\n" <> all_cpu_code
 
     needs_cpu_ctx? = needs_cpu_ctx?(graph)
-    uses_coord? = uses_fused_matmul? or String.contains?(all_cpu_code, "Coord(")
+
+    uses_coord? =
+      uses_fused_matmul? or
+        String.contains?(compiler_helpers_code, "Coord(") or
+        String.contains?(compiler_body_code, "Coord(")
+
     uses_idx? = String.contains?(all_cpu_code, "Idx[")
 
     uses_atomic? =
@@ -1995,9 +2001,17 @@ defmodule DarkFlameMaster.Codegen.CPU do
         """
       end
 
-    [dedup_defs, custom_defs, entry_fn]
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.join("\n\n")
+    compiler_body =
+      [dedup_defs, entry_fn]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n\n")
+
+    body_code =
+      [dedup_defs, custom_defs, entry_fn]
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n\n")
+
+    {compiler_body, body_code}
   end
 
   defp emit_stage_tree({:cond, st}, all_nodes, buf_map) do

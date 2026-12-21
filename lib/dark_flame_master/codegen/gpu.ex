@@ -61,195 +61,209 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     helper_kernels =
       [
-        if(String.contains?(launches_blob, "_dfm_apple_gemm_fb["),
+        if(String.contains?(compiler_launches_blob, "_dfm_apple_gemm_fb["),
           do: emit_apple_gemm_fb_kernel()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_transpose_tiled["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_transpose_tiled["),
           do: emit_gpu_transpose_tiled_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_transpose_skinny["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_transpose_skinny["),
           do: emit_gpu_transpose_skinny_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_bhsd_to_bshd["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_bhsd_to_bshd["),
           do: emit_gpu_bhsd_to_bshd_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_bshd_to_bhsd["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_bshd_to_bhsd["),
           do: emit_gpu_bshd_to_bhsd_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_bhds_to_bshd["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_bhds_to_bshd["),
           do: emit_gpu_bhds_to_bshd_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_flash_decode_split["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_flash_decode_split["),
           do: emit_gpu_flash_decode_split_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_flash_decode_combine["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_flash_decode_combine["),
           do: emit_gpu_flash_decode_combine_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_flash_prefill_apple_m5["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_flash_prefill_apple_m5["),
           do: emit_gpu_flash_prefill_apple_m5_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_conv_nhwc_im2col["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_conv_nhwc_im2col["),
           do: emit_gpu_conv_nhwc_im2col_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_ker_permute["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_ker_permute["),
           do: emit_gpu_ker_permute_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_conv_dw_im2col["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_conv_dw_im2col["),
           do: emit_gpu_conv_dw_im2col_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_conv_grp_im2col["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_conv_grp_im2col["),
           do: emit_gpu_conv_grp_im2col_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_conv_grp_scatter["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_conv_grp_scatter["),
           do: emit_gpu_conv_grp_scatter_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_dw_reduce_n["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_dw_reduce_n["),
           do: emit_gpu_dw_reduce_n_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_dw_accum_f32["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_dw_accum_f32["),
           do: emit_gpu_dw_accum_f32_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_cast_f32_to["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_cast_f32_to["),
           do: emit_gpu_cast_f32_to_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_conv_dx_col2im_nchw["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_conv_dx_col2im_nchw["),
           do: emit_gpu_conv_dx_col2im_nchw_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_conv_dx_col2im_nhwc["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_conv_dx_col2im_nhwc["),
           do: emit_gpu_conv_dx_col2im_nhwc_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_fp8_to_f16["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_fp8_to_f16["),
           do: emit_gpu_fp8_to_f16_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_fp8_to_f32["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_fp8_to_f32["),
           do: emit_gpu_fp8_to_f32_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_f16_to_out["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_f16_to_out["),
           do: emit_gpu_f16_to_out_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_f16_to_e5m2]"),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_f16_to_e5m2]"),
           do: emit_gpu_f16_to_e5m2_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_bf16_to_out["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_bf16_to_out["),
           do: emit_gpu_bf16_to_out_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_bf16_to_e5m2]"),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_bf16_to_e5m2]"),
           do: emit_gpu_bf16_to_e5m2_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_quant_quantize["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_quant_quantize["),
           do: emit_gpu_quant_quantize_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_quant_dequantize["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_quant_dequantize["),
           do: emit_gpu_quant_dequantize_helper()
         ),
         if(
-          String.contains?(launches_blob, "_dfm_gpu_qmm_gemv_w4[") or
-            String.contains?(launches_blob, "_dfm_gpu_moe_gemv_w4["),
+          String.contains?(compiler_launches_blob, "_dfm_gpu_qmm_gemv_w4[") or
+            String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemv_w4["),
           do: emit_gpu_qmm_gemv_w4_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_qmm_gemm_w4_apple_m5["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_qmm_gemm_w4_apple_m5["),
           do: emit_gpu_qmm_gemm_w4_apple_m5_helper()
         ),
         if(
-          String.contains?(launches_blob, "_dfm_gpu_qmm_gemv_w8[") or
-            String.contains?(launches_blob, "_dfm_gpu_moe_gemv_w8["),
+          String.contains?(compiler_launches_blob, "_dfm_gpu_qmm_gemv_w8[") or
+            String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemv_w8["),
           do: emit_gpu_qmm_gemv_w8_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemv_w4["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemv_w4["),
           do: emit_gpu_moe_gemv_w4_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemv_w8["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemv_w8["),
           do: emit_gpu_moe_gemv_w8_helper()
         ),
         if(
-          String.contains?(launches_blob, "_dfm_gpu_moe_sort_1cta[") or
-            String.contains?(launches_blob, "_dfm_gpu_moe_hist[") or
-            String.contains?(launches_blob, "_dfm_gpu_moe_sorted_scan["),
+          String.contains?(compiler_launches_blob, "_dfm_gpu_moe_sort_1cta[") or
+            String.contains?(compiler_launches_blob, "_dfm_gpu_moe_hist[") or
+            String.contains?(compiler_launches_blob, "_dfm_gpu_moe_sorted_scan["),
           do: emit_gpu_moe_partition_helpers()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4["),
           do: emit_gpu_moe_gemm_w4_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w8["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w8["),
           do: emit_gpu_moe_gemm_w8_helper()
         ),
         if(
-          String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5[") or
-            String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5_bm32["),
+          String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5[") or
+            String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5_bm32["),
           do: emit_gpu_moe_m5_store_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5["),
           do: emit_gpu_moe_gemm_w4_apple_m5_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5_bm32["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemm_w4_apple_m5_bm32["),
           do: emit_gpu_moe_gemm_w4_apple_m5_bm32_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_small_n_gemv_nt["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_small_n_gemv_nt["),
           do: emit_gpu_small_n_gemv_nt_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_small_n_gemm["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_small_n_gemm["),
           do: emit_gpu_small_n_gemm_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_small_n_gemm_apple_m5["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_small_n_gemm_apple_m5["),
           do: emit_gpu_small_n_gemm_apple_m5_helper()
         ),
         if(
-          String.contains?(launches_blob, "_dfm_gpu_topk_warp[") or
-            String.contains?(launches_blob, "_dfm_gpu_topk_block["),
+          String.contains?(compiler_launches_blob, "_dfm_gpu_topk_warp[") or
+            String.contains?(compiler_launches_blob, "_dfm_gpu_topk_block["),
           do: emit_gpu_topk_helpers()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_weighted_combine["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_weighted_combine["),
           do: emit_gpu_weighted_combine_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_copy_cols_2d["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_copy_cols_2d["),
           do: emit_gpu_copy_cols_2d_helper()
         ),
-        if(String.contains?(launches_blob, "_dfm_gpu_add_buffers["),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_add_buffers["),
           do: emit_gpu_add_buffers_helper()
         ),
         if(
-          String.contains?(launches_blob, "_dfm_gpu_cumscan_serial[") or
-            String.contains?(launches_blob, "_dfm_gpu_cumscan_block["),
+          String.contains?(compiler_launches_blob, "_dfm_gpu_cumscan_serial[") or
+            String.contains?(compiler_launches_blob, "_dfm_gpu_cumscan_block["),
           do: emit_gpu_cumscan_helpers()
         )
       ]
       |> Enum.reject(&is_nil/1)
 
-    kernels_code =
-      (helper_kernels ++ kernel_defs)
+    compiler_kernel_defs = Enum.reject(kernel_defs, &match?({:custom_def, _}, &1))
+
+    all_kernel_defs =
+      Enum.map(kernel_defs, fn
+        {:custom_def, raw} -> raw
+        src -> src
+      end)
+
+    compiler_kernels_code =
+      (helper_kernels ++ compiler_kernel_defs)
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n\n")
 
     kernels_code =
-      if String.contains?(kernels_code, "_dfm_moe_idx_valid[") or
-           String.contains?(kernels_code, "_dfm_moe_sort_key[") or
-           String.contains?(kernels_code, "_dfm_moe_x_row[") do
-        emit_gpu_moe_idx_helpers() <> "\n\n" <> kernels_code
-      else
-        kernels_code
-      end
+      (helper_kernels ++ all_kernel_defs)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n\n")
+
+    prepend_helpers =
+      [
+        if(String.contains?(compiler_kernels_code, "_dfm_gpu_device_barrier()"),
+          do: emit_gpu_device_barrier_helper()
+        ),
+        if(
+          String.contains?(compiler_kernels_code, "_dfm_load_vec[") or
+            String.contains?(compiler_kernels_code, "_dfm_store_vec["),
+          do: emit_gpu_aligned_vec_io_helpers()
+        ),
+        if(String.contains?(compiler_kernels_code, "_dfm_unpack_w4_one8("),
+          do: emit_gpu_unpack_w4_helper()
+        ),
+        if(
+          String.contains?(compiler_kernels_code, "_dfm_moe_idx_valid[") or
+            String.contains?(compiler_kernels_code, "_dfm_moe_sort_key[") or
+            String.contains?(compiler_kernels_code, "_dfm_moe_x_row["),
+          do: emit_gpu_moe_idx_helpers()
+        )
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    compiler_kernels_code =
+      (prepend_helpers ++ [compiler_kernels_code])
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n\n")
 
     kernels_code =
-      if String.contains?(kernels_code, "_dfm_unpack_w4_one8(") do
-        emit_gpu_unpack_w4_helper() <> "\n\n" <> kernels_code
-      else
-        kernels_code
-      end
-
-    kernels_code =
-      if String.contains?(kernels_code, "_dfm_load_vec[") or
-           String.contains?(kernels_code, "_dfm_store_vec[") do
-        emit_gpu_aligned_vec_io_helpers() <> "\n\n" <> kernels_code
-      else
-        kernels_code
-      end
-
-    kernels_code =
-      if String.contains?(kernels_code, "_dfm_gpu_device_barrier()") do
-        emit_gpu_device_barrier_helper() <> "\n\n" <> kernels_code
-      else
-        kernels_code
-      end
+      (prepend_helpers ++ [kernels_code])
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n\n")
 
     uses_apple_8x8? = String.contains?(launches_blob, "enqueue_apple_matmul_8x8[")
     uses_apple_conv2d? = String.contains?(launches_blob, "enqueue_apple_conv2d[")
@@ -263,9 +277,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_fa_builtin? = String.contains?(launches_blob, "flash_attention(")
     uses_mha_naive? = String.contains?(launches_blob, "mha_gpu_naive(")
     uses_warp_sum? = String.contains?(kernels_code, "warp_sum(")
-    uses_warp_shfl? = String.contains?(kernels_code, "shuffle_down(")
-    uses_warp_xor? = String.contains?(kernels_code, "shuffle_xor(")
-    uses_warp_bcast? = String.contains?(kernels_code, "warp_broadcast(")
+    uses_warp_shfl? = String.contains?(compiler_kernels_code, "shuffle_down(")
+    uses_warp_xor? = String.contains?(compiler_kernels_code, "shuffle_xor(")
+    uses_warp_bcast? = String.contains?(compiler_kernels_code, "warp_broadcast(")
 
     warp_imports =
       [
@@ -286,8 +300,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         String.contains?(helper_defs, "_accelerator_arch()")
 
     uses_is_apple_gpu? =
-      String.contains?(launches_blob, "is_apple_gpu()") or
-        String.contains?(kernels_code, "is_apple_gpu()")
+      String.contains?(compiler_launches_blob, "is_apple_gpu()") or
+        String.contains?(compiler_kernels_code, "is_apple_gpu()")
 
     uses_bitcast? =
       uses_bitcast? or MapSet.size(scalar_only_ids) > 0 or
@@ -297,10 +311,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_atomic? =
       uses_atomic? or String.contains?(kernels_code, "Atomic[") or
         String.contains?(kernels_code, "Atomic.") or
-        String.contains?(launches_blob, "_fa_warmed_") or
-        String.contains?(launches_blob, "Atomic[")
+        String.contains?(compiler_launches_blob, "_fa_warmed_") or
+        String.contains?(compiler_launches_blob, "Atomic[")
 
-    uses_fence? = String.contains?(kernels_code, "fence()")
+    uses_fence? = String.contains?(compiler_kernels_code, "fence()")
 
     uses_ext_mem? = String.contains?(kernels_code, "external_memory[")
     uses_stack_alloc? = uses_smem? or String.contains?(kernels_code, "stack_allocation[")
@@ -317,7 +331,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       [
         if(String.contains?(launches_blob, "CausalMask()"), do: "CausalMask"),
         if(String.contains?(launches_blob, "NullMask()"), do: "NullMask"),
-        if(String.contains?(launches_blob, "MaterializedMask("), do: "MaterializedMask")
+        if(String.contains?(compiler_launches_blob, "MaterializedMask("), do: "MaterializedMask")
       ]
       |> Enum.reject(&is_nil/1)
 
@@ -331,12 +345,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
          if(String.contains?(kernels_code, "exp("), do: ["exp"], else: []) ++
          if(String.contains?(kernels_code, "exp2("), do: ["exp2"], else: []) ++
          if(String.contains?(kernels_code, "rsqrt("), do: ["rsqrt"], else: []) ++
-         if(String.contains?(kernels_code, "isnan("), do: ["isnan"], else: []) ++
+         if(String.contains?(compiler_kernels_code, "isnan("), do: ["isnan"], else: []) ++
          if(String.contains?(kernels_code, "iota["), do: ["iota"], else: []))
       |> Enum.uniq()
       |> Enum.sort()
 
-    uses_tile_layout? = String.contains?(launches_blob, "TileLayout(")
+    uses_tile_layout? = String.contains?(compiler_launches_blob, "TileLayout(")
 
     tile_layout_import =
       if uses_tile_layout?, do: "from layout.tile_tensor import Layout as TileLayout", else: nil
@@ -1974,7 +1988,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kept_rev, _seen, rename_map} =
       Enum.reduce(blocks, {[], %{}, %{}}, fn
         {:custom_def, raw}, {kept, seen, renames} ->
-          {[raw | kept], seen, renames}
+          {[{:custom_def, raw} | kept], seen, renames}
 
         block, {kept, seen, renames} ->
           case canonicalize_gpu_kernel_def(block) do
