@@ -1136,41 +1136,191 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   def write_snapshot_entries!(path, entries) when is_list(entries) do
-    wire = {"dfm_golden_snapshot_v1", Enum.map(entries, &encode_snapshot_entry/1)}
+    {encoded_rev, _seen} =
+      reduce_proper_list!(entries, {[], MapSet.new()}, "snapshot entries", fn entry,
+                                                                              {acc, seen} ->
+        {norm_id, encoded} = encode_snapshot_entry!(entry)
+
+        if MapSet.member?(seen, norm_id) do
+          raise ArgumentError,
+                "duplicate or colliding case ID in golden snapshot: #{inspect(entry.id)} (normalized #{inspect(norm_id)})"
+        end
+
+        {[encoded | acc], MapSet.put(seen, norm_id)}
+      end)
+
+    wire = {"dfm_golden_snapshot_v1", Enum.reverse(encoded_rev)}
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, :erlang.term_to_binary(wire, [:deterministic]))
     :ok
   end
 
+  def write_snapshot_entries!(_path, entries) do
+    raise ArgumentError,
+          "expected a list of golden snapshot entries, got: #{inspect(entries)}"
+  end
+
   def read_snapshot!(path) do
-    decoded = path |> File.read!() |> :erlang.binary_to_term([:safe])
+    bin = File.read!(path)
+
+    {decoded, used} =
+      try do
+        :erlang.binary_to_term(bin, [:safe, :used])
+      rescue
+        e in ArgumentError ->
+          reraise ArgumentError,
+                  "failed to safely decode golden snapshot #{inspect(path)}: #{Exception.message(e)}",
+                  __STACKTRACE__
+      end
+
+    if used != byte_size(bin) do
+      raise ArgumentError,
+            "trailing bytes in golden snapshot #{inspect(path)}: decoded #{used} of #{byte_size(bin)} bytes"
+    end
+
     decode_snapshot_payload(decoded)
   end
 
-  defp encode_snapshot_entry(entry) do
-    %{
-      "id" => encode_atom_or_bin(entry.id),
-      "kind" => encode_atom_or_bin(entry.kind),
-      "target" => encode_atom_or_bin(entry.target),
-      "opts" =>
-        Enum.map(entry.opts, fn {k, v} ->
-          {encode_atom_or_bin(k), encode_opt_value(v)}
-        end),
-      "l1_sha256" => entry.l1_sha256,
-      "l2_sha256" => entry.l2_sha256,
-      "l3_sha256" => entry.l3_sha256,
-      "byte_size" => entry.byte_size,
-      "stage_tags" => Enum.map(entry.stage_tags, &encode_atom_or_bin/1),
-      "mojo" => entry.mojo
+  defp encode_snapshot_entry!(entry) when is_map(entry) do
+    id = fetch_entry_field!(entry, :id)
+    norm_id = normalize_case_id!(id)
+    kind = encode_non_empty_tag!(fetch_entry_field!(entry, :kind), "kind")
+    target = encode_non_empty_tag!(fetch_entry_field!(entry, :target), "target")
+
+    opts =
+      encode_proper_list!(fetch_entry_field!(entry, :opts), "opts", fn
+        {k, v} ->
+          {encode_non_empty_tag!(k, "option key"), encode_opt_value!(v)}
+
+        other ->
+          raise ArgumentError,
+                "invalid option pair in golden snapshot (expected {key, value}): #{inspect(other)}"
+      end)
+
+    l1_sha = encode_optional_sha256!(fetch_entry_field!(entry, :l1_sha256), "l1_sha256")
+    l2_sha = encode_optional_sha256!(fetch_entry_field!(entry, :l2_sha256), "l2_sha256")
+    l3_sha = encode_required_sha256!(fetch_entry_field!(entry, :l3_sha256), "l3_sha256")
+    bs = encode_non_neg_int!(fetch_entry_field!(entry, :byte_size), "byte_size")
+
+    stage_tags =
+      encode_proper_list!(fetch_entry_field!(entry, :stage_tags), "stage_tags", fn tag ->
+        encode_non_empty_tag!(tag, "stage_tag")
+      end)
+
+    mojo = encode_binary!(fetch_entry_field!(entry, :mojo), "mojo")
+
+    encoded = %{
+      "id" => norm_id,
+      "kind" => kind,
+      "target" => target,
+      "opts" => opts,
+      "l1_sha256" => l1_sha,
+      "l2_sha256" => l2_sha,
+      "l3_sha256" => l3_sha,
+      "byte_size" => bs,
+      "stage_tags" => stage_tags,
+      "mojo" => mojo
     }
+
+    {norm_id, encoded}
   end
 
-  defp encode_atom_or_bin(v) when is_atom(v), do: Atom.to_string(v)
-  defp encode_atom_or_bin(v) when is_binary(v), do: v
+  defp encode_snapshot_entry!(other) do
+    raise ArgumentError, "invalid golden snapshot entry (expected map): #{inspect(other)}"
+  end
 
-  defp encode_opt_value(v) when is_boolean(v) or is_nil(v), do: v
-  defp encode_opt_value(v) when is_atom(v), do: {"atom", Atom.to_string(v)}
-  defp encode_opt_value(v), do: {"raw", v}
+  defp normalize_case_id!(id) when is_atom(id) and not is_nil(id) and not is_boolean(id) do
+    s = Atom.to_string(id)
+
+    if s == "" do
+      raise ArgumentError, "invalid empty case ID in golden snapshot"
+    end
+
+    s
+  end
+
+  defp normalize_case_id!(id) when is_binary(id) and byte_size(id) > 0, do: id
+
+  defp normalize_case_id!(id) do
+    raise ArgumentError,
+          "invalid case ID in golden snapshot (expected non-empty atom or binary): #{inspect(id)}"
+  end
+
+  defp encode_non_empty_tag!(v, _field) when is_atom(v) and not is_nil(v) and not is_boolean(v) do
+    s = Atom.to_string(v)
+
+    if s == "" do
+      raise ArgumentError, "invalid empty atom tag in golden snapshot"
+    end
+
+    s
+  end
+
+  defp encode_non_empty_tag!(v, _field) when is_binary(v) and byte_size(v) > 0, do: v
+
+  defp encode_non_empty_tag!(v, field) do
+    raise ArgumentError,
+          "invalid #{field} in golden snapshot (expected non-empty atom or binary): #{inspect(v)}"
+  end
+
+  defp encode_optional_sha256!(nil, _field), do: ""
+  defp encode_optional_sha256!(v, field), do: encode_required_sha256!(v, field)
+
+  defp encode_required_sha256!(v, field) do
+    if valid_sha256_hex?(v) do
+      v
+    else
+      raise ArgumentError,
+            "invalid #{field} digest in golden snapshot (expected 64-char lowercase hex): #{inspect(v)}"
+    end
+  end
+
+  defp encode_non_neg_int!(v, _field) when is_integer(v) and v >= 0, do: v
+
+  defp encode_non_neg_int!(v, field) do
+    raise ArgumentError,
+          "invalid #{field} in golden snapshot (expected non-negative integer): #{inspect(v)}"
+  end
+
+  defp encode_binary!(v, _field) when is_binary(v), do: v
+
+  defp encode_binary!(v, field) do
+    raise ArgumentError, "invalid #{field} in golden snapshot (expected binary): #{inspect(v)}"
+  end
+
+  defp encode_opt_value!(nil), do: {"nil", 0}
+  defp encode_opt_value!(true), do: {"bool", 1}
+  defp encode_opt_value!(false), do: {"bool", 0}
+  defp encode_opt_value!(v) when is_atom(v), do: {"atom", Atom.to_string(v)}
+  defp encode_opt_value!(v) when is_integer(v), do: {"int", v}
+  defp encode_opt_value!(v) when is_float(v), do: {"float", <<v::float-64>>}
+  defp encode_opt_value!(v) when is_binary(v), do: {"bin", v}
+
+  defp encode_opt_value!(v) when is_list(v) do
+    {"list", encode_proper_list!(v, "option list", &encode_opt_value!/1)}
+  end
+
+  defp encode_opt_value!(v) when is_tuple(v) do
+    {"tuple", v |> Tuple.to_list() |> Enum.map(&encode_opt_value!/1)}
+  end
+
+  defp encode_opt_value!(%{__struct__: _} = v) do
+    raise ArgumentError, "unsupported struct option value in golden snapshot: #{inspect(v)}"
+  end
+
+  defp encode_opt_value!(v) when is_map(v) do
+    pairs =
+      v
+      |> Map.to_list()
+      |> Enum.map(fn {k, val} -> {encode_opt_value!(k), encode_opt_value!(val)} end)
+      |> Enum.sort()
+
+    {"map", pairs}
+  end
+
+  defp encode_opt_value!(v) do
+    raise ArgumentError, "unsupported option value in golden snapshot: #{inspect(v)}"
+  end
 
   defp decode_snapshot_payload({"dfm_golden_snapshot_v1", entries}) when is_list(entries) do
     known_ids =
@@ -1178,33 +1328,97 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
     known_tags = Map.new(@all_stage_tags, fn tag -> {Atom.to_string(tag), tag} end)
 
-    Enum.map(entries, &decode_snapshot_entry(&1, known_ids, known_tags))
+    {decoded_rev, _seen} =
+      reduce_proper_list!(entries, {[], MapSet.new()}, "snapshot entries", fn entry,
+                                                                              {acc, seen} ->
+        {raw_id, decoded_entry} = decode_snapshot_entry!(entry, known_ids, known_tags)
+
+        if MapSet.member?(seen, raw_id) do
+          raise ArgumentError,
+                "duplicate case ID in decoded golden snapshot: #{inspect(raw_id)}"
+        end
+
+        {[decoded_entry | acc], MapSet.put(seen, raw_id)}
+      end)
+
+    Enum.reverse(decoded_rev)
   end
 
-  defp decode_snapshot_entry(entry, known_ids, known_tags) when is_map(entry) do
-    %{
-      id: decode_known_or_binary(Map.fetch!(entry, "id"), known_ids),
-      kind: decode_existing_atom_or_binary(Map.fetch!(entry, "kind")),
-      target: decode_existing_atom_or_binary(Map.fetch!(entry, "target")),
-      opts:
-        Enum.map(Map.fetch!(entry, "opts"), fn {k, v} ->
-          {decode_existing_atom_or_binary(k), decode_opt_value(v)}
-        end),
-      l1_sha256: Map.fetch!(entry, "l1_sha256"),
-      l2_sha256: Map.fetch!(entry, "l2_sha256"),
-      l3_sha256: Map.fetch!(entry, "l3_sha256"),
-      byte_size: Map.fetch!(entry, "byte_size"),
-      stage_tags:
-        Enum.map(Map.fetch!(entry, "stage_tags"), &decode_known_or_binary(&1, known_tags)),
-      mojo: Map.fetch!(entry, "mojo")
+  defp decode_snapshot_payload(other) do
+    raise ArgumentError,
+          "invalid or unsupported golden snapshot payload (expected dfm_golden_snapshot_v1): #{inspect(other)}"
+  end
+
+  defp decode_snapshot_entry!(entry, known_ids, known_tags) when is_map(entry) do
+    raw_id = decode_non_empty_string!(fetch_wire_field!(entry, "id"), "id")
+    raw_kind = decode_non_empty_string!(fetch_wire_field!(entry, "kind"), "kind")
+    raw_target = decode_non_empty_string!(fetch_wire_field!(entry, "target"), "target")
+
+    raw_opts = fetch_wire_field!(entry, "opts")
+
+    opts =
+      encode_proper_list!(raw_opts, "opts", fn
+        {k, v} ->
+          key_str = decode_non_empty_string!(k, "option key")
+          {decode_existing_atom_or_binary(key_str), decode_opt_value!(v)}
+
+        other ->
+          raise ArgumentError,
+                "invalid option entry in decoded golden snapshot (expected {key, value}): #{inspect(other)}"
+      end)
+
+    l1_sha = decode_optional_sha256!(fetch_wire_field!(entry, "l1_sha256"), "l1_sha256")
+    l2_sha = decode_optional_sha256!(fetch_wire_field!(entry, "l2_sha256"), "l2_sha256")
+    l3_sha = decode_required_sha256!(fetch_wire_field!(entry, "l3_sha256"), "l3_sha256")
+    bs = encode_non_neg_int!(fetch_wire_field!(entry, "byte_size"), "byte_size")
+
+    stage_tags =
+      encode_proper_list!(fetch_wire_field!(entry, "stage_tags"), "stage_tags", fn tag ->
+        tag_str = decode_non_empty_string!(tag, "stage_tag")
+        Map.get(known_tags, tag_str, tag_str)
+      end)
+
+    mojo = encode_binary!(fetch_wire_field!(entry, "mojo"), "mojo")
+
+    decoded = %{
+      id: Map.get(known_ids, raw_id, raw_id),
+      kind: decode_existing_atom_or_binary(raw_kind),
+      target: decode_existing_atom_or_binary(raw_target),
+      opts: opts,
+      l1_sha256: l1_sha,
+      l2_sha256: l2_sha,
+      l3_sha256: l3_sha,
+      byte_size: bs,
+      stage_tags: stage_tags,
+      mojo: mojo
     }
+
+    {raw_id, decoded}
   end
 
-  defp decode_known_or_binary(val, known_map) when is_binary(val) do
-    Map.get(known_map, val, val)
+  defp decode_snapshot_entry!(other, _known_ids, _known_tags) do
+    raise ArgumentError,
+          "invalid entry in decoded golden snapshot (expected map): #{inspect(other)}"
   end
 
-  defp decode_known_or_binary(val, _known_map), do: val
+  defp decode_non_empty_string!(s, _field) when is_binary(s) and byte_size(s) > 0, do: s
+
+  defp decode_non_empty_string!(other, field) do
+    raise ArgumentError,
+          "invalid #{field} in decoded golden snapshot (expected non-empty string): #{inspect(other)}"
+  end
+
+  defp decode_optional_sha256!("", _field), do: nil
+  defp decode_optional_sha256!(v, field), do: decode_required_sha256!(v, field)
+
+  defp decode_required_sha256!(v, field) do
+    if valid_sha256_hex?(v) do
+      v
+    else
+      raise ArgumentError,
+            "invalid #{field} digest in decoded golden snapshot (expected 64-char lowercase hex): #{inspect(v)}"
+    end
+  end
 
   defp decode_existing_atom_or_binary(val) when is_binary(val) do
     String.to_existing_atom(val)
@@ -1212,65 +1426,173 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
     ArgumentError -> val
   end
 
-  defp decode_existing_atom_or_binary(val), do: val
+  defp decode_opt_value!({"nil", 0}), do: nil
+  defp decode_opt_value!({"bool", 1}), do: true
+  defp decode_opt_value!({"bool", 0}), do: false
+  defp decode_opt_value!({"atom", s}) when is_binary(s), do: decode_existing_atom_or_binary(s)
+  defp decode_opt_value!({"int", n}) when is_integer(n), do: n
+  defp decode_opt_value!({"float", <<f::float-64>>}), do: f
+  defp decode_opt_value!({"bin", b}) when is_binary(b), do: b
 
-  defp decode_opt_value({"atom", s}), do: decode_existing_atom_or_binary(s)
-  defp decode_opt_value({"raw", v}), do: v
-  defp decode_opt_value(v), do: v
+  defp decode_opt_value!({"list", items}) when is_list(items) do
+    encode_proper_list!(items, "option list", &decode_opt_value!/1)
+  end
+
+  defp decode_opt_value!({"tuple", items}) when is_list(items) do
+    items
+    |> encode_proper_list!("option tuple", &decode_opt_value!/1)
+    |> List.to_tuple()
+  end
+
+  defp decode_opt_value!({"map", pairs}) when is_list(pairs) do
+    reduce_proper_list!(pairs, %{}, "option map", fn
+      {ek, ev}, acc ->
+        k = decode_opt_value!(ek)
+        v = decode_opt_value!(ev)
+
+        if Map.has_key?(acc, k) do
+          raise ArgumentError,
+                "duplicate decoded option map key in golden snapshot: #{inspect(k)}"
+        end
+
+        Map.put(acc, k, v)
+
+      other, _acc ->
+        raise ArgumentError,
+              "invalid option map pair in decoded golden snapshot: #{inspect(other)}"
+    end)
+  end
+
+  defp decode_opt_value!(other) do
+    raise ArgumentError,
+          "invalid encoded option value in decoded golden snapshot: #{inspect(other)}"
+  end
+
+  defp fetch_entry_field!(map, key) do
+    case Map.fetch(map, key) do
+      {:ok, val} ->
+        val
+
+      :error ->
+        raise ArgumentError, "missing #{inspect(key)} field in golden snapshot entry"
+    end
+  end
+
+  defp fetch_wire_field!(map, key) do
+    case Map.fetch(map, key) do
+      {:ok, val} ->
+        val
+
+      :error ->
+        raise ArgumentError, "missing #{inspect(key)} field in decoded golden snapshot entry"
+    end
+  end
+
+  defp valid_sha256_hex?(s) when is_binary(s) and byte_size(s) == 64 do
+    Regex.match?(~r/\A[0-9a-f]{64}\z/, s)
+  end
+
+  defp valid_sha256_hex?(_), do: false
+
+  defp encode_proper_list!(list, label, fun) do
+    list
+    |> reduce_proper_list!([], label, fn item, acc -> [fun.(item) | acc] end)
+    |> Enum.reverse()
+  end
+
+  defp reduce_proper_list!([], acc, _label, _fun), do: acc
+
+  defp reduce_proper_list!([head | tail], acc, label, fun) when is_list(tail) do
+    reduce_proper_list!(tail, fun.(head, acc), label, fun)
+  end
+
+  defp reduce_proper_list!(improper, _acc, label, _fun) do
+    raise ArgumentError,
+          "invalid improper list for #{label} in golden snapshot: #{inspect(improper)}"
+  end
 
   def canonicalize_for_l1(term) do
     {canonical, _ref_map} = canonicalize_refs(term, %{})
     canonical
   end
 
-  def diff_snapshots(baseline, candidate) do
-    base_map = Map.new(baseline, &{&1.id, &1})
-    cand_map = Map.new(candidate, &{&1.id, &1})
+  def diff_snapshots(baseline, candidate) when is_list(baseline) and is_list(candidate) do
+    {base_ids, base_map} = index_snapshot_entries!(baseline, "baseline")
+    {cand_ids, cand_map} = index_snapshot_entries!(candidate, "candidate")
 
-    base_ids = Enum.map(baseline, & &1.id)
-    cand_ids = Enum.map(candidate, & &1.id)
+    base_set = MapSet.new(base_ids)
+    cand_set = MapSet.new(cand_ids)
 
-    cond do
-      base_ids != cand_ids ->
-        [{:case_set_mismatch, base_ids -- cand_ids, cand_ids -- base_ids}]
+    if not MapSet.equal?(base_set, cand_set) do
+      only_base = Enum.reject(base_ids, &MapSet.member?(cand_set, &1))
+      only_cand = Enum.reject(cand_ids, &MapSet.member?(base_set, &1))
+      [{:case_set_mismatch, only_base, only_cand}]
+    else
+      Enum.flat_map(base_ids, fn id ->
+        b = Map.fetch!(base_map, id)
+        c = Map.fetch!(cand_map, id)
 
-      true ->
-        Enum.flat_map(base_ids, fn id ->
-          b = Map.fetch!(base_map, id)
-          c = Map.fetch!(cand_map, id)
+        diffs = []
 
-          diffs = []
+        diffs =
+          if b.l1_sha256 != c.l1_sha256 do
+            [{id, :l1_graph, b.l1_sha256, c.l1_sha256} | diffs]
+          else
+            diffs
+          end
 
-          diffs =
-            if b.l1_sha256 != c.l1_sha256 do
-              [{id, :l1_graph, b.l1_sha256, c.l1_sha256} | diffs]
-            else
-              diffs
-            end
+        diffs =
+          if b.l2_sha256 != c.l2_sha256 do
+            [{id, :l2_scratch, b.l2_sha256, c.l2_sha256} | diffs]
+          else
+            diffs
+          end
 
-          diffs =
-            if b.l2_sha256 != c.l2_sha256 do
-              [{id, :l2_scratch, b.l2_sha256, c.l2_sha256} | diffs]
-            else
-              diffs
-            end
+        diffs =
+          if b.mojo !== c.mojo do
+            off = first_diff_byte(b.mojo, c.mojo)
 
-          diffs =
-            if b.mojo !== c.mojo do
-              off = first_diff_byte(b.mojo, c.mojo)
+            [
+              {id, :l3_mojo, off, b.l3_sha256, c.l3_sha256, excerpt(b.mojo, off),
+               excerpt(c.mojo, off)}
+              | diffs
+            ]
+          else
+            diffs
+          end
 
-              [
-                {id, :l3_mojo, off, b.l3_sha256, c.l3_sha256, excerpt(b.mojo, off),
-                 excerpt(c.mojo, off)}
-                | diffs
-              ]
-            else
-              diffs
-            end
-
-          Enum.reverse(diffs)
-        end)
+        Enum.reverse(diffs)
+      end)
     end
+  end
+
+  def diff_snapshots(baseline, candidate) do
+    raise ArgumentError,
+          "expected snapshot entry lists for diff_snapshots/2, got: #{inspect({baseline, candidate})}"
+  end
+
+  defp index_snapshot_entries!(entries, label) do
+    {ids_rev, map, _seen_norm} =
+      reduce_proper_list!(entries, {[], %{}, MapSet.new()}, "#{label} snapshot", fn entry,
+                                                                                    {ids, map,
+                                                                                     seen_norm} ->
+        unless is_map(entry) do
+          raise ArgumentError,
+                "invalid entry in #{label} snapshot (expected map): #{inspect(entry)}"
+        end
+
+        id = fetch_entry_field!(entry, :id)
+        norm_id = normalize_case_id!(id)
+
+        if MapSet.member?(seen_norm, norm_id) do
+          raise ArgumentError,
+                "duplicate or colliding case ID in #{label} snapshot: #{inspect(id)} (normalized #{inspect(norm_id)})"
+        end
+
+        {[id | ids], Map.put(map, id, entry), MapSet.put(seen_norm, norm_id)}
+      end)
+
+    {Enum.reverse(ids_rev), map}
   end
 
   defp first_diff_byte(a, b), do: first_diff_byte(a, b, 0)
@@ -1332,7 +1654,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
       end)
       |> Enum.sort_by(&elem(&1, 0))
 
-    assert_no_ambiguous_ref_map_ties!(keyed)
+    assert_no_ambiguous_ref_map_ties!(keyed, map)
 
     {pairs, map} =
       Enum.map_reduce(keyed, map, fn {_sk, k, v}, acc ->
@@ -1369,12 +1691,13 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
   defp canonicalize_refs(other, map), do: {other, map}
 
-  defp assert_no_ambiguous_ref_map_ties!([]), do: :ok
-  defp assert_no_ambiguous_ref_map_ties!([_]), do: :ok
+  defp assert_no_ambiguous_ref_map_ties!([], _seen), do: :ok
+  defp assert_no_ambiguous_ref_map_ties!([_], _seen), do: :ok
 
-  defp assert_no_ambiguous_ref_map_ties!([{sk1, k1, v1}, {sk2, k2, v2} = second | rest]) do
+  defp assert_no_ambiguous_ref_map_ties!([{sk1, k1, v1}, {sk2, k2, v2} = second | rest], seen) do
     if sk1 === sk2 do
-      if contains_ref?(k1) or contains_ref?(v1) or contains_ref?(k2) or contains_ref?(v2) do
+      if contains_unseen_ref?(k1, seen) or contains_unseen_ref?(v1, seen) or
+           contains_unseen_ref?(k2, seen) or contains_unseen_ref?(v2, seen) do
         raise ArgumentError,
               "ambiguous unseen-reference map key sort tie in L1 golden canonicalization: #{inspect(sk1)}"
       else
@@ -1383,22 +1706,31 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
       end
     end
 
-    assert_no_ambiguous_ref_map_ties!([second | rest])
+    assert_no_ambiguous_ref_map_ties!([second | rest], seen)
   end
 
-  defp contains_ref?(term) when is_reference(term), do: true
-  defp contains_ref?(term) when is_list(term), do: Enum.any?(term, &contains_ref?/1)
+  defp contains_unseen_ref?(term, seen) when is_reference(term),
+    do: not Map.has_key?(seen, term)
 
-  defp contains_ref?(term) when is_tuple(term),
-    do: term |> Tuple.to_list() |> Enum.any?(&contains_ref?/1)
+  defp contains_unseen_ref?(%DarkFlameMaster.Mojo{code: code}, seen),
+    do: contains_unseen_ref?(code, seen)
 
-  defp contains_ref?(%{__struct__: _} = term),
-    do: term |> Map.from_struct() |> Map.values() |> Enum.any?(&contains_ref?/1)
+  defp contains_unseen_ref?(term, seen) when is_list(term),
+    do: Enum.any?(term, &contains_unseen_ref?(&1, seen))
 
-  defp contains_ref?(term) when is_map(term),
-    do: Enum.any?(term, fn {k, v} -> contains_ref?(k) or contains_ref?(v) end)
+  defp contains_unseen_ref?(term, seen) when is_tuple(term),
+    do: term |> Tuple.to_list() |> Enum.any?(&contains_unseen_ref?(&1, seen))
 
-  defp contains_ref?(_term), do: false
+  defp contains_unseen_ref?(%{__struct__: _} = term, seen),
+    do: term |> Map.from_struct() |> Map.values() |> Enum.any?(&contains_unseen_ref?(&1, seen))
+
+  defp contains_unseen_ref?(term, seen) when is_map(term) do
+    Enum.any?(term, fn {k, v} ->
+      contains_unseen_ref?(k, seen) or contains_unseen_ref?(v, seen)
+    end)
+  end
+
+  defp contains_unseen_ref?(_term, _seen), do: false
 
   defp strip_refs_for_sort(ref, seen) when is_reference(ref) do
     case Map.fetch(seen, ref) do

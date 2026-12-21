@@ -244,17 +244,25 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       assert_raise ArgumentError, ~r/canonical L1 map key collision/, fn ->
         CodegenGolden.canonicalize_for_l1(%{m1 => :same, m2 => :same})
       end
+
+      # Colliding %DarkFlameMaster.Mojo{} keys with an already-seen ref report key collision, not unseen-ref tie.
+      assert_raise ArgumentError, ~r/canonical L1 map key collision/, fn ->
+        CodegenGolden.canonicalize_for_l1({ref, %{m1 => ref, m2 => ref}})
+      end
+
+      assert_raise ArgumentError, ~r/canonical L1 map key collision/, fn ->
+        CodegenGolden.canonicalize_for_l1({ref, %{{m1, ref} => 1, {m2, ref} => 1}})
+      end
     end
 
-    test "write_snapshot!/1 and read_snapshot!/1 round-trip safely in a fresh BEAM VM" do
-      tmp_dir =
-        Path.join(
-          System.tmp_dir!(),
-          "dfm_golden_snap_#{System.unique_integer([:positive, :monotonic])}"
-        )
+    test "write_snapshot!/1 and read_snapshot!/1 round-trip safely in bare and fresh BEAM VMs" do
+      rand_hex = :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
+      tmp_dir = Path.join(System.tmp_dir!(), "dfm_golden_snap_#{System.pid()}_#{rand_hex}")
+      File.mkdir!(tmp_dir)
 
       snap_path = Path.join(tmp_dir, "golden.etf")
       legacy_path = Path.join(tmp_dir, "legacy.etf")
+      nested_path = Path.join(tmp_dir, "nested.etf")
 
       try do
         snap = CodegenGolden.write_snapshot!(snap_path)
@@ -265,19 +273,95 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
         legacy_entries = [%{hd(snap) | id: removed_id}]
         CodegenGolden.write_snapshot_entries!(legacy_path, legacy_entries)
 
+        # Nested option containers carrying uninterned atoms must round-trip in the current VM
+        # and decode safely in a fresh VM without pre-interning or creating atoms.
+        nested_hook_str = "dfm_uninterned_nested_hook_" <> rand_hex
+        nested_tuple_str = "dfm_uninterned_nested_tuple_" <> rand_hex
+        nested_hook_atom = String.to_atom(nested_hook_str)
+        nested_tuple_atom = String.to_atom(nested_tuple_str)
+
+        nested_opts = [
+          device: :cpu,
+          hooks: %{nested_hook_atom => nil},
+          nested_seq: [
+            nested_tuple_atom,
+            {nested_tuple_atom, 42, -0.0, "bin_val", true, false, nil}
+          ]
+        ]
+
+        nested_entries = [%{hd(snap) | opts: nested_opts}]
+        CodegenGolden.write_snapshot_entries!(nested_path, nested_entries)
+        assert CodegenGolden.read_snapshot!(nested_path) === nested_entries
+
         elixir_bin = System.find_executable("elixir")
         assert elixir_bin != nil
 
+        # 1. Truly bare `elixir -e` subprocess with ZERO project -pa paths (CodegenGolden.beam is
+        #    NOT loaded, so even literal option/stage atoms like :apple_metal4_mma are uninterned).
+        bare_vm_script = """
+        [snap_path, legacy_path, nested_path, removed_id, nested_hook, nested_tuple] = System.argv()
+
+        for name <- [
+              "eager_fill_1d_cpu",
+              "qwen3_prefill_gpu_m0",
+              "apple_metal4_mma",
+              "fuse_matmul_epilogue",
+              "qkv_post",
+              "weighted_combine",
+              removed_id,
+              nested_hook,
+              nested_tuple
+            ] do
+          try do
+            String.to_existing_atom(name)
+            raise "expected atom " <> name <> " to be uninterned in bare VM"
+          rescue
+            ArgumentError -> :ok
+          end
+        end
+
+        for {path, expected_count} <- [{snap_path, 131}, {legacy_path, 1}, {nested_path, 1}] do
+          bin = File.read!(path)
+          {raw_decoded, used} = :erlang.binary_to_term(bin, [:safe, :used])
+          if used != byte_size(bin), do: raise("unexpected trailing bytes in " <> path)
+          {"dfm_golden_snapshot_v1", raw_entries} = raw_decoded
+          if length(raw_entries) != expected_count, do: raise("unexpected count for " <> path)
+        end
+
+        IO.puts("BARE_VM_OK")
+        """
+
+        {bare_out, bare_status} =
+          System.cmd(
+            elixir_bin,
+            [
+              "-e",
+              bare_vm_script,
+              "--",
+              snap_path,
+              legacy_path,
+              nested_path,
+              removed_id,
+              nested_hook_str,
+              nested_tuple_str
+            ],
+            stderr_to_stdout: true
+          )
+
+        assert bare_status == 0, "Bare BEAM [:safe, :used] check failed:\n#{bare_out}"
+        assert String.contains?(bare_out, "BARE_VM_OK")
+
+        # 2. Fresh BEAM with project -pa paths calling CodegenGolden.read_snapshot!/1 directly.
         ebin_args =
           Path.join(Mix.Project.build_path(), "lib/*/ebin")
           |> Path.wildcard()
           |> Enum.flat_map(&["-pa", &1])
 
         fresh_vm_script = """
-        [snap_path, legacy_path, removed_id] = System.argv()
+        [snap_path, legacy_path, nested_path, removed_id, nested_hook, nested_tuple] = System.argv()
 
-        # Verify dynamic case IDs are NOT yet interned in this fresh BEAM VM.
-        for dynamic_id <- ["eager_fill_1d_cpu", "qwen3_prefill_gpu_m0", removed_id] do
+        # Verify dynamic case IDs and nested option atoms are NOT yet interned in this fresh BEAM VM.
+        for dynamic_id <- ["eager_fill_1d_cpu", "qwen3_prefill_gpu_m0", removed_id, nested_hook, nested_tuple] do
           try do
             String.to_existing_atom(dynamic_id)
             raise "expected dynamic atom " <> dynamic_id <> " to be uninterned in fresh VM"
@@ -286,12 +370,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
           end
         end
 
-        # Raw ETF payload decodes with [:safe] before CodegenGolden is even loaded.
-        raw_decoded = snap_path |> File.read!() |> :erlang.binary_to_term([:safe])
-        {"dfm_golden_snapshot_v1", raw_entries} = raw_decoded
-        if length(raw_entries) != 131, do: raise("unexpected raw snapshot count")
-
-        # Full snapshot decodes cleanly with [:safe] as the very first CodegenGolden call.
+        # Full snapshot decodes cleanly with [:safe, :used] as the very first CodegenGolden call.
         # Avoid literal atom syntax here so parsing this script does not pre-intern case IDs.
         restored = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(snap_path)
         if length(restored) != 131, do: raise("unexpected restored count")
@@ -305,16 +384,26 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
           if not found, do: raise("missing restored atom id: " <> expected_id)
         end
 
-        # Unknown cross-revision case ID decodes with [:safe] without interning a new atom.
+        # Unknown cross-revision case ID decodes with [:safe, :used] without interning a new atom.
         legacy = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(legacy_path)
         [legacy_entry] = legacy
         if legacy_entry.id != removed_id, do: raise("unexpected legacy id: " <> inspect(legacy_entry.id))
 
-        try do
-          String.to_existing_atom(removed_id)
-          raise "read_snapshot!/1 must not intern unknown case IDs"
-        rescue
-          ArgumentError -> :ok
+        # Nested option containers decode cleanly while keeping unknown nested atoms uninterned.
+        [nested_entry] = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(nested_path)
+        hooks_map = Keyword.fetch!(nested_entry.opts, :hooks)
+        if Map.fetch!(hooks_map, nested_hook) != nil, do: raise("unexpected decoded hooks map")
+        nested_seq = Keyword.fetch!(nested_entry.opts, :nested_seq)
+        expected_seq = [nested_tuple, {nested_tuple, 42, -0.0, "bin_val", true, false, nil}]
+        if nested_seq !== expected_seq, do: raise("unexpected decoded nested_seq: " <> inspect(nested_seq))
+
+        for uninterned <- [removed_id, nested_hook, nested_tuple] do
+          try do
+            String.to_existing_atom(uninterned)
+            raise "read_snapshot!/1 must not intern unknown atom: " <> uninterned
+          rescue
+            ArgumentError -> :ok
+          end
         end
 
         IO.puts("FRESH_VM_OK")
@@ -323,7 +412,18 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
         {out, status} =
           System.cmd(
             elixir_bin,
-            ebin_args ++ ["-e", fresh_vm_script, "--", snap_path, legacy_path, removed_id],
+            ebin_args ++
+              [
+                "-e",
+                fresh_vm_script,
+                "--",
+                snap_path,
+                legacy_path,
+                nested_path,
+                removed_id,
+                nested_hook_str,
+                nested_tuple_str
+              ],
             stderr_to_stdout: true
           )
 
@@ -335,6 +435,112 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
 
         assert [{:case_set_mismatch, [^removed_id], _missing}] =
                  CodegenGolden.diff_snapshots(legacy_restored, snap)
+      after
+        File.rm_rf(tmp_dir)
+      end
+    end
+
+    test "enforces unique normalized case IDs, order-independent diffs, and strict wire validation" do
+      rand_hex = :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
+      tmp_dir = Path.join(System.tmp_dir!(), "dfm_golden_val_#{System.pid()}_#{rand_hex}")
+      File.mkdir!(tmp_dir)
+
+      try do
+        sample =
+          CodegenGolden.all_case_descriptors()
+          |> Enum.take(3)
+          |> Enum.map(&CodegenGolden.evaluate_case/1)
+
+        [e1, e2, e3] = sample
+
+        # Order-only differences produce zero diffs rather than {:case_set_mismatch, [], []}.
+        assert CodegenGolden.diff_snapshots(sample, Enum.reverse(sample)) == []
+
+        changed_e2 = %{e2 | mojo: e2.mojo <> "\n// diff\n"}
+
+        assert [{id2, :l3_mojo, _off, _, _, _, _}] =
+                 CodegenGolden.diff_snapshots(sample, [e3, changed_e2, e1])
+
+        assert id2 == e2.id
+
+        # Duplicate and mixed atom/binary colliding IDs fail fast on write and diff.
+        dup_mixed = [e1, %{e1 | id: Atom.to_string(e1.id), mojo: "// changed"}]
+
+        assert_raise ArgumentError, ~r/duplicate or colliding case ID/, fn ->
+          CodegenGolden.write_snapshot_entries!(Path.join(tmp_dir, "dup_mixed.etf"), dup_mixed)
+        end
+
+        assert_raise ArgumentError, ~r/duplicate or colliding case ID/, fn ->
+          CodegenGolden.diff_snapshots(dup_mixed, sample)
+        end
+
+        assert_raise ArgumentError, ~r/duplicate or colliding case ID/, fn ->
+          CodegenGolden.diff_snapshots(sample, [e1, e1])
+        end
+
+        # Unsupported option values fail fast before writing.
+        for bad_opt_val <- [
+              fn x -> x end,
+              make_ref(),
+              %DarkFlameMaster.Mojo{code: "x"},
+              [1 | 2],
+              <<1::3>>
+            ] do
+          bad_entry = %{e1 | opts: [bad: bad_opt_val]}
+
+          assert_raise ArgumentError, ~r/unsupported|improper/, fn ->
+            CodegenGolden.write_snapshot_entries!(Path.join(tmp_dir, "bad_opt.etf"), [bad_entry])
+          end
+        end
+
+        # Valid baseline wire payload to mutate for strict decode validation checks.
+        valid_path = Path.join(tmp_dir, "valid.etf")
+        CodegenGolden.write_snapshot_entries!(valid_path, [e1])
+        valid_bin = File.read!(valid_path)
+
+        # 1. Trailing bytes rejected by [:safe, :used].
+        trailing_path = Path.join(tmp_dir, "trailing.etf")
+        File.write!(trailing_path, valid_bin <> <<0, 1, 2>>)
+
+        assert_raise ArgumentError, ~r/trailing bytes/, fn ->
+          CodegenGolden.read_snapshot!(trailing_path)
+        end
+
+        {"dfm_golden_snapshot_v1", [wire_e1]} = :erlang.binary_to_term(valid_bin, [:safe])
+
+        # 2. Pre-v1 / malformed top-level payloads, duplicate decoded IDs, and invalid fields.
+        bad_payloads = [
+          {"pre_v1_list", [wire_e1], ~r/invalid or unsupported golden snapshot payload/},
+          {"dup_decoded_id", {"dfm_golden_snapshot_v1", [wire_e1, wire_e1]},
+           ~r/duplicate case ID in decoded golden snapshot/},
+          {"non_string_id", {"dfm_golden_snapshot_v1", [%{wire_e1 | "id" => 123}]},
+           ~r/invalid id/},
+          {"empty_id", {"dfm_golden_snapshot_v1", [%{wire_e1 | "id" => ""}]}, ~r/invalid id/},
+          {"bad_opt_tag",
+           {"dfm_golden_snapshot_v1", [%{wire_e1 | "opts" => [{"device", {"atom", 42}}]}]},
+           ~r/invalid encoded option value/},
+          {"raw_opt_tag",
+           {"dfm_golden_snapshot_v1", [%{wire_e1 | "opts" => [{"device", {"raw", 1}}]}]},
+           ~r/invalid encoded option value/},
+          {"non_string_stage_tag",
+           {"dfm_golden_snapshot_v1", [%{wire_e1 | "stage_tags" => [42]}]},
+           ~r/invalid stage_tag/},
+          {"bad_l3_digest", {"dfm_golden_snapshot_v1", [%{wire_e1 | "l3_sha256" => "not_hex"}]},
+           ~r/invalid l3_sha256 digest/},
+          {"bad_l1_digest", {"dfm_golden_snapshot_v1", [%{wire_e1 | "l1_sha256" => "UPPER"}]},
+           ~r/invalid l1_sha256 digest/},
+          {"negative_byte_size", {"dfm_golden_snapshot_v1", [%{wire_e1 | "byte_size" => -1}]},
+           ~r/invalid byte_size/}
+        ]
+
+        for {name, payload, pattern} <- bad_payloads do
+          p = Path.join(tmp_dir, "#{name}.etf")
+          File.write!(p, :erlang.term_to_binary(payload, [:deterministic]))
+
+          assert_raise ArgumentError, pattern, fn ->
+            CodegenGolden.read_snapshot!(p)
+          end
+        end
       after
         File.rm_rf(tmp_dir)
       end
