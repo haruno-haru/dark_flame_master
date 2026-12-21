@@ -80,6 +80,15 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
     end
   end
 
+  defp host_effective_target do
+    case String.split(Toolchain.host_os_arch_abi(), "-", parts: 3) do
+      ["darwin", arch, _] -> "--target-triple #{arch}-apple-darwin"
+      ["linux", arch, "musl"] -> "--target-triple #{arch}-unknown-linux-musl"
+      ["linux", arch, _] -> "--target-triple #{arch}-unknown-linux-gnu"
+      _ -> "--target-triple aarch64-unknown-linux-gnu"
+    end
+  end
+
   defp write_standalone_manifest!(dir, overrides \\ %{}, opts \\ []) do
     lib_name =
       case :os.type() do
@@ -103,7 +112,7 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
             "sample_key" => %{
               device: :cpu,
               standalone: true,
-              effective_target: "--target-triple aarch64-unknown-linux-gnu",
+              effective_target: host_effective_target(),
               target_flags: [],
               native_host_cpu: false,
               apple_metal4_mma: false,
@@ -592,7 +601,7 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
           "sample_key" => %{
             device: :cpu,
             standalone: true,
-            effective_target: "--target-triple aarch64-unknown-linux-gnu",
+            effective_target: host_effective_target(),
             target_flags: [],
             native_host_cpu: true,
             apple_metal4_mma: false,
@@ -907,7 +916,7 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
           {:cpu, "sample"} => %{
             device: :cpu,
             standalone: true,
-            effective_target: "--target-triple aarch64-unknown-linux-gnu",
+            effective_target: host_effective_target(),
             target_flags: [],
             native_host_cpu: false,
             apple_metal4_mma: "yes",
@@ -1363,7 +1372,7 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
           lookup_key => %{
             device: :cpu,
             standalone: true,
-            effective_target: "--target-triple aarch64-unknown-linux-gnu",
+            effective_target: host_effective_target(),
             target_flags: [],
             native_host_cpu: false,
             apple_metal4_mma: false,
@@ -1442,6 +1451,43 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
 
             assert out_no_home =~ "[fail] NIF not loaded (:nif_not_loaded)"
             assert out_no_home =~ "dfm_cache_uid_unknown"
+          end)
+        end
+      )
+
+      # Malformed target environment variables MUST report as incompatible in Doctor.run/1
+      # rather than crashing with an uncaught ArgumentError.
+      env_err_dir = Path.join(base, "doctor_malformed_target_env")
+      File.mkdir_p!(env_err_dir)
+
+      write_standalone_manifest!(env_err_dir, %{
+        entries: %{"k_env" => sample_lib},
+        target_meta: %{
+          "k_env" => %{
+            device: :cpu,
+            standalone: true,
+            effective_target: host_effective_target(),
+            target_flags: [],
+            native_host_cpu: false,
+            apple_metal4_mma: false,
+            required_cpu_features: []
+          }
+        }
+      })
+
+      with_os_env(
+        %{"DFM_PRECOMPILED_DIR" => env_err_dir, "DFM_TARGET_CPU" => "--target-abi=lp64"},
+        fn ->
+          with_app_env([mojo_path: :disabled, precompiled_dir: :delete], fn ->
+            out_env_err =
+              capture_io(fn ->
+                assert_raise Mix.Error, ~r/mix dfm\.doctor --strict failed/, fn ->
+                  Doctor.run(["--no-gpu", "--strict"])
+                end
+              end)
+
+            assert out_env_err =~ "[fail] Precompiled AOT: #{env_err_dir}"
+            assert out_env_err =~ "invalid :target_cpu"
           end)
         end
       )

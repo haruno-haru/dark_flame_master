@@ -41,13 +41,37 @@ defmodule DarkFlameMaster.HardwareIntegrationTest do
       refute :amx_tile in feats
       refute :amx_bf16 in feats
 
-      # Disabling one AVX10 sub-width must not erase another enabled AVX10 token
+      # Disabling one AVX10 sub-width must not erase another enabled AVX10 token,
+      # and enabling AVX10 retains its implied AVX-512/AVX2/AVX/SSE prerequisites.
       avx10_partial = """
       --target-triple x86_64-unknown-linux-gnu
       --target-features +avx10.1-256,+avx10.1-512,-avx10.1-512
       """
 
-      assert Hardware.extract_required_cpu_features(avx10_partial) == [:avx10]
+      avx10_feats = Hardware.extract_required_cpu_features(avx10_partial)
+      assert :avx10 in avx10_feats
+
+      assert avx10_feats == [
+               :avx,
+               :avx10,
+               :avx2,
+               :avx512_bf16,
+               :avx512_fp16,
+               :avx512_vnni,
+               :avx512bw,
+               :avx512cd,
+               :avx512dq,
+               :avx512f,
+               :avx512vl,
+               :f16c,
+               :fma,
+               :sse,
+               :sse2,
+               :sse3,
+               :sse4_1,
+               :sse4_2,
+               :ssse3
+             ]
     end
 
     test "parses aarch64 features, excludes kernel-gated hints, and propagates transitive negations" do
@@ -73,21 +97,28 @@ defmodule DarkFlameMaster.HardwareIntegrationTest do
                :sve2
              ]
 
-      # Negating -sve disables sve2; negating -sme disables sme2/sme2p1/sme_*
+      # Negating -sve disables sve2; negating -sme disables sme2/sme2p1/sme_* while
+      # preserving LLVM-implied fullfp16 (:fp16) from prior +sve/+sme enables.
       neg_matrix = """
       --target-triple arm64-apple-darwin24.0.0
       --target-features +neon,+bf16,+i8mm,+sve,+sve2,+sme,+sme2,+sme2p1,+sme-b16b16,+sme-f16f16,+sme-f64f64,+sme-i16i64,-sve,-sme
       """
 
-      assert Hardware.extract_required_cpu_features(neg_matrix) == [:bf16, :i8mm, :neon]
+      assert Hardware.extract_required_cpu_features(neg_matrix) == [:bf16, :fp16, :i8mm, :neon]
 
-      # Re-enabling after disable works left-to-right
+      # Re-enabling after disable works left-to-right (sme implies bf16 and fullfp16)
       re_enabled = """
       --target-triple arm64-apple-darwin24.0.0
       --target-features +neon,+sme,+sme2,-sme2,+sme2
       """
 
-      assert Hardware.extract_required_cpu_features(re_enabled) == [:neon, :sme, :sme2]
+      assert Hardware.extract_required_cpu_features(re_enabled) == [
+               :bf16,
+               :fp16,
+               :neon,
+               :sme,
+               :sme2
+             ]
     end
   end
 
