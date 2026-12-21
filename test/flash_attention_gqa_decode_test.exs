@@ -406,12 +406,16 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       kd_s = Nx.template({1, 4, 64, 80}, :f16)
       g_dec_s = DarkFlameMaster.to_graph(&gqa_decode_unmasked/3, [qd_s, kd_s, kd_s], device: :gpu)
       assert [{:flash_attention, %{seq: 1, kv_seq: 64, head_dim: 80}}] = g_dec_s.stages
-      src_s = Codegen.GPU.generate(g_dec_s)
-      assert src_s =~ "_dfm_gpu_flash_decode_split["
-      refute src_s =~ "_dfm_gpu_flash_decode_combine["
-      refute src_s =~ "flash_attention("
+      src_s_metal = Codegen.GPU.generate(g_dec_s, target_accelerator: "apple-m5-metal4")
+      assert src_s_metal =~ "_dfm_gpu_flash_decode_split["
+      refute src_s_metal =~ "_dfm_gpu_flash_decode_combine["
+      refute src_s_metal =~ "flash_attention("
 
-      # Masked decode Skv=512 (<= 2048) uses single-launch BLOCK=512 fast-mask-skip decode (no combine)
+      src_s_cuda = Codegen.GPU.generate(g_dec_s, target_accelerator: "sm_120")
+      assert src_s_cuda =~ "_dfm_gpu_flash_decode_split["
+      refute src_s_cuda =~ "_dfm_gpu_flash_decode_combine["
+
+      # Masked decode Skv=512: Apple Metal uses single-launch BLOCK=512; CUDA uses GQA-grouped Split-K
       qd_l = Nx.template({2, 16, 1, 128}, :f16)
       kd_l = Nx.template({2, 4, 512, 128}, :f16)
       md_b = Nx.template({2, 1, 1, 1, 512}, :u8)
@@ -431,21 +435,29 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
                 }}
              ] = g_dec_m.stages
 
-      src_m = Codegen.GPU.generate(g_dec_m)
-      assert src_m =~ "_dfm_gpu_flash_decode_split["
-      assert src_m =~ "block_dim=512"
-      refute src_m =~ "_dfm_gpu_flash_decode_combine["
+      src_m_metal = Codegen.GPU.generate(g_dec_m, target_accelerator: "apple-m5-metal4")
+      assert src_m_metal =~ "_dfm_gpu_flash_decode_split["
+      assert src_m_metal =~ "block_dim=512"
+      refute src_m_metal =~ "_dfm_gpu_flash_decode_combine["
 
-      # Long-context masked decode Skv=4096 (> 2048) emits Split-K decode + combine
+      src_m_cuda = Codegen.GPU.generate(g_dec_m, target_accelerator: "sm_120")
+      assert src_m_cuda =~ "_dfm_gpu_flash_decode_gqa_split["
+      assert src_m_cuda =~ "_dfm_gpu_flash_decode_combine["
+
+      # Long-context masked decode Skv=4096 (> 2048) emits Split-K decode + combine on all targets
       kd_xl = Nx.template({2, 4, 4096, 128}, :f16)
       md_xl = Nx.template({2, 1, 1, 1, 4096}, :u8)
 
       g_dec_xl =
         DarkFlameMaster.to_graph(&gqa_decode_masked/4, [qd_l, kd_xl, kd_xl, md_xl], device: :gpu)
 
-      src_xl = Codegen.GPU.generate(g_dec_xl)
-      assert src_xl =~ "_dfm_gpu_flash_decode_split["
-      assert src_xl =~ "_dfm_gpu_flash_decode_combine["
+      src_xl_metal = Codegen.GPU.generate(g_dec_xl, target_accelerator: "apple-m5-metal4")
+      assert src_xl_metal =~ "_dfm_gpu_flash_decode_split["
+      assert src_xl_metal =~ "_dfm_gpu_flash_decode_combine["
+
+      src_xl_cuda = Codegen.GPU.generate(g_dec_xl, target_accelerator: "sm_120")
+      assert src_xl_cuda =~ "_dfm_gpu_flash_decode_gqa_split["
+      assert src_xl_cuda =~ "_dfm_gpu_flash_decode_combine["
 
       # Arbitrary runtime 4D prefill mask MUST NOT unsafely fuse to FlashAttention
       q4 = Nx.template({2, 4, 64, 64}, :f32)
@@ -1339,6 +1351,131 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         DarkFlameMaster.jit(&mha_4d_bhsd_causal/3, device: :gpu).(q_pf, k_pf_mixed_nan, v_pf)
 
       assert Nx.to_number(Nx.all(Nx.is_nan(got_pf_causal_nan))) == 1
+    end
+  end
+
+  describe "GQA-grouped and masked Split-K FlashDecode edge cases" do
+    @tag :gpu
+    test "G=1,2,4,5,8 across f16/bf16/f32, bshd/bhsd, and KV=64..8192 match reference" do
+      key = Nx.Random.key(2101)
+
+      for {hq, hkv, kv, d, dt, tol} <- [
+            {8, 8, 256, 64, :f16, 0.01},
+            {8, 4, 64, 64, :f16, 0.01},
+            {16, 4, 137, 128, :f32, 1.0e-3},
+            {20, 4, 512, 128, :bf16, 0.04},
+            {32, 4, 1024, 128, :f16, 0.01},
+            {32, 8, 2048, 128, :bf16, 0.04},
+            {32, 8, 8192, 128, :bf16, 0.05}
+          ] do
+        {q, key} = rand_normal(key, 0.0, 0.3, {1, hq, 1, d}, dt)
+        {k, key} = rand_normal(key, 0.0, 0.3, {1, hkv, kv, d}, dt)
+        {v, _key} = rand_normal(key, 0.0, 0.3, {1, hkv, kv, d}, dt)
+
+        got =
+          Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q, k, v],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+
+        ref =
+          if kv >= 2048 do
+            Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q, k, v],
+              compiler: DarkFlameMaster,
+              device: :cpu
+            )
+          else
+            ref_eval(&gqa_decode_unmasked/3, [q, k, v])
+          end
+
+        assert_close(got, ref, tol)
+
+        if kv <= 512 do
+          q_bshd = Nx.transpose(q, axes: [0, 2, 1, 3])
+          k_bshd = Nx.transpose(k, axes: [0, 2, 1, 3])
+          v_bshd = Nx.transpose(v, axes: [0, 2, 1, 3])
+
+          got_bshd =
+            Nx.Defn.jit_apply(&gqa_decode_bshd_unmasked/3, [q_bshd, k_bshd, v_bshd],
+              compiler: DarkFlameMaster,
+              device: :gpu
+            )
+
+          ref_bshd = ref_eval(&gqa_decode_bshd_unmasked/3, [q_bshd, k_bshd, v_bshd])
+          assert_close(got_bshd, ref_bshd, tol)
+        end
+      end
+    end
+
+    @tag :gpu
+    test "masked Split-K handles prefix, sparse non-prefix, single-token, all-masked, and dynamic KV" do
+      key = Nx.Random.key(2202)
+      {q, key} = rand_normal(key, 0.0, 0.3, {2, 16, 1, 128}, :f16)
+      {k, key} = rand_normal(key, 0.0, 0.3, {2, 4, 2048, 128}, :f16)
+      {v, key} = rand_normal(key, 0.0, 0.3, {2, 4, 2048, 128}, :f16)
+
+      f_masked = DarkFlameMaster.jit(&gqa_decode_masked/4, device: :gpu)
+
+      # 1. Batched prefix mask with different live lengths per batch item (17 and 1025)
+      idx = Nx.iota({1, 2048})
+      m0 = Nx.less(idx, 17)
+      m1 = Nx.less(idx, 1025)
+
+      m_prefix =
+        Nx.concatenate([m0, m1], axis: 0) |> Nx.reshape({2, 1, 1, 1, 2048}) |> Nx.as_type(:u8)
+
+      assert_close(
+        f_masked.(q, k, v, m_prefix),
+        ref_eval(&gqa_decode_masked/4, [q, k, v, m_prefix]),
+        0.015
+      )
+
+      # 2. Sparse non-prefix mask with completely empty interior splits and active trailing split
+      m_sparse =
+        Nx.logical_or(
+          Nx.equal(idx, 5),
+          Nx.logical_or(Nx.equal(idx, 1029), Nx.equal(idx, 2047))
+        )
+        |> Nx.broadcast({2, 2048})
+        |> Nx.reshape({2, 1, 1, 1, 2048})
+        |> Nx.as_type(:u8)
+
+      assert_close(
+        f_masked.(q, k, v, m_sparse),
+        ref_eval(&gqa_decode_masked/4, [q, k, v, m_sparse]),
+        0.015
+      )
+
+      # 3. Single valid token at last index KV-1
+      m_last =
+        Nx.equal(idx, 2047)
+        |> Nx.broadcast({2, 2048})
+        |> Nx.reshape({2, 1, 1, 1, 2048})
+        |> Nx.as_type(:u8)
+
+      assert_close(
+        f_masked.(q, k, v, m_last),
+        ref_eval(&gqa_decode_masked/4, [q, k, v, m_last]),
+        0.015
+      )
+
+      # 4. All-masked returns NaN cleanly across all heads
+      m_zero = Nx.broadcast(Nx.tensor(0, type: :u8), {2, 1, 1, 1, 2048})
+      got_zero = f_masked.(q, k, v, m_zero)
+      assert Nx.to_number(Nx.all(Nx.is_nan(got_zero))) == 1
+
+      # 5. Dynamic s_kv compiled once and invoked across single-split and multi-split lengths
+      dyn_q = Nx.template({1, 16, 1, 64}, :f16)
+      dyn_k = DarkFlameMaster.dyn({1, 4, :kv, 64}, :f16)
+      dyn_v = DarkFlameMaster.dyn({1, 4, :kv, 64}, :f16)
+      f_dyn = DarkFlameMaster.compile(&gqa_decode_unmasked/3, [dyn_q, dyn_k, dyn_v], device: :gpu)
+
+      for kv_len <- [32, 64, 128, 513, 2048] do
+        {qd, key} = rand_normal(key, 0.0, 0.3, {1, 16, 1, 64}, :f16)
+        {kd, key} = rand_normal(key, 0.0, 0.3, {1, 4, kv_len, 64}, :f16)
+        {vd, _} = rand_normal(key, 0.0, 0.3, {1, 4, kv_len, 64}, :f16)
+        assert_close(f_dyn.(qd, kd, vd), ref_eval(&gqa_decode_unmasked/3, [qd, kd, vd]), 0.015)
+      end
     end
   end
 end

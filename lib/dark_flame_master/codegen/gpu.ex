@@ -21,6 +21,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     helper_defs = Ops.helper_definitions(graph, device: :gpu)
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
+    apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
     cuda_graph_opt? = Keyword.get(opts, :cuda_graph, true)
 
@@ -29,6 +30,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     cg_ctx = %{
       apple_fb?: apple_fb?,
       apple_m5_mma?: apple_m5_mma?,
+      apple_gpu?: apple_gpu?,
       allow_tf32?: allow_tf32?,
       scalar_only_ids: scalar_only_ids
     }
@@ -86,6 +88,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ),
         if(String.contains?(compiler_launches_blob, "_dfm_gpu_flash_decode_split["),
           do: LibCore.emit_gpu_flash_decode_split_helper()
+        ),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_flash_decode_gqa_split["),
+          do: LibCore.emit_gpu_flash_decode_gqa_split_helper()
         ),
         if(String.contains?(compiler_launches_blob, "_dfm_gpu_flash_decode_combine["),
           do: LibCore.emit_gpu_flash_decode_combine_helper()
@@ -282,6 +287,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_fa_builtin? = String.contains?(launches_blob, "flash_attention(")
     uses_mha_naive? = String.contains?(launches_blob, "mha_gpu_naive(")
     uses_warp_sum? = String.contains?(kernels_code, "warp_sum(")
+    uses_warp_max? = String.contains?(kernels_code, "warp_max(")
     uses_warp_shfl? = Regex.match?(~r/(?<![A-Za-z0-9_])shuffle_down\(/, compiler_kernels_code)
     uses_warp_xor? = Regex.match?(~r/(?<![A-Za-z0-9_])shuffle_xor\(/, compiler_kernels_code)
     uses_warp_bcast? = Regex.match?(~r/(?<![A-Za-z0-9_])warp_broadcast\(/, compiler_kernels_code)
@@ -289,6 +295,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     warp_imports =
       [
         if(uses_warp_sum?, do: "sum as warp_sum"),
+        if(uses_warp_max?, do: "max as warp_max"),
         if(uses_warp_shfl?, do: "shuffle_down"),
         if(uses_warp_xor?, do: "shuffle_xor"),
         if(uses_warp_bcast?, do: "broadcast as warp_broadcast")
@@ -633,6 +640,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   def scratch_layout(%Graph{} = graph, opts \\ []) do
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
+    apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
 
     alias_map =
@@ -710,13 +718,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           cond do
             use_flash_decode?(st) ->
-              if flash_decode_single_split?(st) do
+              if flash_decode_single_split?(st, apple_gpu?) do
                 []
               else
                 rows = SymDim.mul(SymDim.mul(b, st.heads), st.seq)
-
-                max_splits =
-                  if SymDim.static_int?(s_kv), do: min(16, max(1, div(s_kv + 63, 64))), else: 16
+                gqa_grouped? = use_flash_decode_gqa?(st, apple_gpu?)
+                max_splits = flash_decode_max_splits(st, apple_gpu?, gqa_grouped?)
 
                 slots = SymDim.mul(rows, max_splits)
 
@@ -790,13 +797,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
               # Size split-K decode scratch for s_q <= 8 so dynamic decode uses FlashDecode.
               dyn_decode_intervals =
                 if dynamic_flash_decode_guard?(st, apple_fb?, apple_m5_mma?) and
-                     not flash_decode_single_split?(st) do
+                     not flash_decode_single_split?(st, apple_gpu?) do
                   decode_rows = SymDim.mul(SymDim.mul(b, st.heads), 8)
-
-                  max_splits =
-                    if SymDim.static_int?(s_kv),
-                      do: min(16, max(1, div(s_kv + 63, 64))),
-                      else: 16
+                  max_splits = flash_decode_max_splits(st, apple_gpu?, false)
 
                   slots = SymDim.mul(decode_rows, max_splits)
 
@@ -16140,7 +16143,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_gpu_flash_attention(st, scratch, cg_ctx) do
     if use_flash_decode?(st) do
-      emit_gpu_flash_decode(st, scratch)
+      emit_gpu_flash_decode(st, scratch, cg_ctx)
     else
       {prefill_kernel, prefill_launch} =
         cond do
@@ -16160,7 +16163,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       # Workaround for NVIDIA FA2 split-K dynamic s_q decode applying exp() to log2-domain qk_max:
       # https://github.com/modular/modular/issues/7324
       if dynamic_flash_decode_guard?(st, cg_ctx.apple_fb?, cg_ctx.apple_m5_mma?) do
-        {_, decode_launch} = emit_gpu_flash_decode(st, scratch, max_sq_cap: 8)
+        {_, decode_launch} = emit_gpu_flash_decode(st, scratch, cg_ctx, max_sq_cap: 8)
         sq_e = SymDim.to_mojo_int(st.seq)
 
         launch =
@@ -16223,12 +16226,85 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {"", launch}
   end
 
-  defp flash_decode_single_split?(st) do
+  defp apple_gpu_target?(opts, apple_fb?, apple_m5_mma?) do
+    case DarkFlameMaster.Toolchain.config_value(
+           opts,
+           :target_accelerator,
+           "DFM_TARGET_ACCELERATOR"
+         ) do
+      accel when is_binary(accel) ->
+        Regex.match?(~r/\b(?:apple|metal)/i, accel)
+
+      _ ->
+        apple_fb? or apple_m5_mma? or :os.type() == {:unix, :darwin}
+    end
+  end
+
+  defp use_flash_decode_gqa?(st, apple_gpu?) do
+    h_q = st.heads
+    h_kv = Map.get(st, :kv_heads, h_q)
+    s_kv = Map.get(st, :kv_seq, st.seq)
+    k_tr? = Map.get(st, :k_layout) in [:hds, :bhds]
+    has_bias? = st.mask_kind == :bias_mask and not is_nil(Map.get(st, :mask))
+
+    not apple_gpu? and
+      not (SymDim.static_int?(s_kv) and s_kv <= 128) and
+      SymDim.static_eq?(st.seq, 1) and
+      is_integer(h_q) and is_integer(h_kv) and h_kv > 0 and rem(h_q, h_kv) == 0 and
+      div(h_q, h_kv) >= 2 and div(h_q, h_kv) <= 8 and
+      not k_tr? and not has_bias? and
+      is_integer(st.head_dim) and st.head_dim >= 8 and st.head_dim <= 256 and
+      rem(st.head_dim, decode_min_vec(st.head_dim)) == 0
+  end
+
+  defp flash_decode_single_split?(st, apple_gpu?) do
     s_kv = Map.get(st, :kv_seq, st.seq)
     has_mask? = st.mask_kind == :kv_mask and not is_nil(Map.get(st, :mask))
 
-    SymDim.static_int?(s_kv) and
-      (s_kv < 128 or (has_mask? and s_kv <= 2048 and st.head_dim <= 256))
+    if apple_gpu? do
+      SymDim.static_int?(s_kv) and
+        (s_kv < 128 or (has_mask? and s_kv <= 2048 and st.head_dim <= 256))
+    else
+      SymDim.static_int?(s_kv) and s_kv <= 128
+    end
+  end
+
+  defp flash_decode_max_splits(st, apple_gpu?, gqa_grouped?) do
+    s_kv = Map.get(st, :kv_seq, st.seq)
+
+    if apple_gpu? do
+      if SymDim.static_int?(s_kv), do: min(16, max(1, div(s_kv + 63, 64))), else: 16
+    else
+      b = Map.get(st, :batch, 1)
+      h_q = st.heads
+      h_kv = Map.get(st, :kv_heads, h_q)
+      s_q = st.seq
+
+      if gqa_grouped? do
+        cta_x = SymDim.mul(b, h_kv)
+
+        cta_cap =
+          if SymDim.static_int?(cta_x), do: min(64, max(1, div(512 + cta_x - 1, cta_x))), else: 64
+
+        kv_cap =
+          if SymDim.static_int?(s_kv) do
+            mc = if s_kv < 2048, do: 32, else: 64
+            max(1, div(s_kv + mc - 1, mc))
+          else
+            64
+          end
+
+        min(cta_cap, kv_cap)
+      else
+        cta_x = SymDim.mul(SymDim.mul(b, h_q), s_q)
+
+        cta_cap =
+          if SymDim.static_int?(cta_x), do: min(32, max(1, div(512 + cta_x - 1, cta_x))), else: 32
+
+        kv_cap = if SymDim.static_int?(s_kv), do: max(1, div(s_kv + 63, 64)), else: 32
+        min(cta_cap, kv_cap)
+      end
+    end
   end
 
   defp fa_bias_strides(mask_mode, h_q, s_q, s_kv) do
@@ -16273,7 +16349,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp emit_gpu_flash_decode(st, scratch, opts \\ []) do
+  defp emit_gpu_flash_decode(st, scratch, cg_ctx, opts \\ []) do
+    apple_gpu? = Map.get(cg_ctx, :apple_gpu?, false)
     dt = Types.mojo_dtype(st.type)
     scale_lit = Types.format_literal(st.scale, {:f, 32})
     b = Map.get(st, :batch, 1)
@@ -16303,7 +16380,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     force_single_split? = Keyword.get(opts, :force_single_split, false)
     max_sq_cap = Keyword.get(opts, :max_sq_cap)
-    single_split? = force_single_split? or flash_decode_single_split?(st)
+    gqa_grouped? = not force_single_split? and use_flash_decode_gqa?(st, apple_gpu?)
+    single_split? = force_single_split? or flash_decode_single_split?(st, apple_gpu?)
 
     buf_arg =
       if force_single_split? do
@@ -16331,9 +16409,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end
 
     split_block =
-      if not force_single_split? and single_split? and SymDim.static_int?(s_kv) and s_kv >= 128,
-        do: 512,
-        else: 128
+      if not force_single_split? and apple_gpu? and single_split? and SymDim.static_int?(s_kv) and
+           s_kv >= 128,
+         do: 512,
+         else: 128
 
     {scratch_decls, split_expr_lines, po_arg, pml_arg, combine_lines} =
       if single_split? do
@@ -16343,9 +16422,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         {[], ["        var _ns_#{st.id} = 1"], dummy_f32, dummy_f32, []}
       else
         %{part_o: po_off, part_ml: pml_off} = Map.fetch!(scratch.fa_offsets, st.id)
-
-        max_splits =
-          if SymDim.static_int?(s_kv), do: min(16, max(1, div(s_kv + 63, 64))), else: 16
+        max_splits = flash_decode_max_splits(st, apple_gpu?, gqa_grouped?)
 
         alloc_rows =
           if is_integer(max_sq_cap),
@@ -16355,27 +16432,63 @@ defmodule DarkFlameMaster.Codegen.GPU do
         slots = SymDim.mul(alloc_rows, max_splits)
         po_cnt = SymDim.to_mojo_int(SymDim.mul(SymDim.max_one(slots), d))
         pml_cnt = SymDim.to_mojo_int(SymDim.mul(SymDim.max_one(slots), 2))
-        comb_bd = min(256, max(32, d))
+        comb_bd = 256
 
         decls = [
           "        var _fapo_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(po_off)}).unsafe_bitcast[Float32](), #{po_cnt}, owning=False)",
           "        var _fapml_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(pml_off)}).unsafe_bitcast[Float32](), #{pml_cnt}, owning=False)"
         ]
 
-        ns_lines = [
-          "        var _rows_#{st.id} = #{rows_e}",
-          "        var _skv_#{st.id} = #{skv_e}",
-          "        var _ns_#{st.id} = (_skv_#{st.id} + 63) // 64",
-          "        var _nscap_#{st.id} = (512 + _rows_#{st.id} - 1) // _rows_#{st.id}",
-          "        if _skv_#{st.id} >= 1024 and _rows_#{st.id} <= 64 and _nscap_#{st.id} < 16:",
-          "            _nscap_#{st.id} = 16",
-          "        if _ns_#{st.id} > _nscap_#{st.id}:",
-          "            _ns_#{st.id} = _nscap_#{st.id}",
-          "        if _ns_#{st.id} > #{max_splits}:",
-          "            _ns_#{st.id} = #{max_splits}",
-          "        if _skv_#{st.id} < 128 or _ns_#{st.id} < 1:",
-          "            _ns_#{st.id} = 1"
-        ]
+        ns_lines =
+          cond do
+            apple_gpu? ->
+              [
+                "        var _rows_#{st.id} = #{rows_e}",
+                "        var _skv_#{st.id} = #{skv_e}",
+                "        var _ns_#{st.id} = (_skv_#{st.id} + 63) // 64",
+                "        var _nscap_#{st.id} = (512 + _rows_#{st.id} - 1) // _rows_#{st.id}",
+                "        if _skv_#{st.id} >= 1024 and _rows_#{st.id} <= 64 and _nscap_#{st.id} < 16:",
+                "            _nscap_#{st.id} = 16",
+                "        if _ns_#{st.id} > _nscap_#{st.id}:",
+                "            _ns_#{st.id} = _nscap_#{st.id}",
+                "        if _ns_#{st.id} > #{max_splits}:",
+                "            _ns_#{st.id} = #{max_splits}",
+                "        if _skv_#{st.id} < 128 or _ns_#{st.id} < 1:",
+                "            _ns_#{st.id} = 1"
+              ]
+
+            gqa_grouped? ->
+              bhkv_e = SymDim.to_mojo_int(SymDim.mul(b, h_kv))
+
+              [
+                "        var _rows_#{st.id} = #{rows_e}",
+                "        var _ctax_#{st.id} = #{bhkv_e}",
+                "        var _skv_#{st.id} = #{skv_e}",
+                "        var _mc_#{st.id} = 32 if _skv_#{st.id} < 2048 else 64",
+                "        var _ns_#{st.id} = (_skv_#{st.id} + _mc_#{st.id} - 1) // _mc_#{st.id}",
+                "        var _nscap_#{st.id} = (512 + _ctax_#{st.id} - 1) // _ctax_#{st.id}",
+                "        if _ns_#{st.id} > _nscap_#{st.id}:",
+                "            _ns_#{st.id} = _nscap_#{st.id}",
+                "        if _ns_#{st.id} > #{max_splits}:",
+                "            _ns_#{st.id} = #{max_splits}",
+                "        if _skv_#{st.id} <= 128 or _ns_#{st.id} < 1:",
+                "            _ns_#{st.id} = 1"
+              ]
+
+            true ->
+              [
+                "        var _rows_#{st.id} = #{rows_e}",
+                "        var _skv_#{st.id} = #{skv_e}",
+                "        var _ns_#{st.id} = (_skv_#{st.id} + 63) // 64",
+                "        var _nscap_#{st.id} = (512 + _rows_#{st.id} - 1) // _rows_#{st.id}",
+                "        if _ns_#{st.id} > _nscap_#{st.id}:",
+                "            _ns_#{st.id} = _nscap_#{st.id}",
+                "        if _ns_#{st.id} > #{max_splits}:",
+                "            _ns_#{st.id} = #{max_splits}",
+                "        if _skv_#{st.id} <= 128 or _ns_#{st.id} < 1:",
+                "            _ns_#{st.id} = 1"
+              ]
+          end
 
         comb = [
           "        if _ns_#{st.id} > 1:",
@@ -16386,7 +16499,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end
 
     split_launch =
-      "        ctx[].enqueue_function[_dfm_gpu_flash_decode_split[#{dt}, #{d}, #{bshd_str}, #{k_tr_str}, #{has_mask_str}, #{mask_batched_str}, #{causal_str}, #{split_block}, #{has_bias_str}, #{bias_dt_str}]](#{buf_arg.(st.q)}, #{buf_arg.(st.k)}, #{buf_arg.(st.v)}, #{mask_arg}, #{bias_arg}, #{po_arg}, #{pml_arg}, #{buf_arg.(st.out_node)}, Int32(#{h_q}), Int32(#{h_kv}), Int32(#{sq_e}), Int32(#{skv_e}), Int32(_ns_#{st.id}), #{scale_lit}, Int32(#{mb_s}), Int32(#{mh_s}), Int32(#{mq_s}), grid_dim=(#{rows_e}, _ns_#{st.id}), block_dim=#{split_block})"
+      if gqa_grouped? do
+        group = div(h_q, h_kv)
+        bhkv_e = SymDim.to_mojo_int(SymDim.mul(b, h_kv))
+
+        "        ctx[].enqueue_function[_dfm_gpu_flash_decode_gqa_split[#{dt}, #{d}, #{group}, #{bshd_str}, #{has_mask_str}, #{mask_batched_str}, #{causal_str}, #{split_block}]](d_#{st.q}, d_#{st.k}, d_#{st.v}, #{mask_arg}, #{po_arg}, #{pml_arg}, d_#{st.out_node}, Int32(#{h_q}), Int32(#{h_kv}), Int32(#{skv_e}), Int32(_ns_#{st.id}), #{scale_lit}, grid_dim=(#{bhkv_e}, _ns_#{st.id}), block_dim=#{split_block})"
+      else
+        "        ctx[].enqueue_function[_dfm_gpu_flash_decode_split[#{dt}, #{d}, #{bshd_str}, #{k_tr_str}, #{has_mask_str}, #{mask_batched_str}, #{causal_str}, #{split_block}, #{has_bias_str}, #{bias_dt_str}]](#{buf_arg.(st.q)}, #{buf_arg.(st.k)}, #{buf_arg.(st.v)}, #{mask_arg}, #{bias_arg}, #{po_arg}, #{pml_arg}, #{buf_arg.(st.out_node)}, Int32(#{h_q}), Int32(#{h_kv}), Int32(#{sq_e}), Int32(#{skv_e}), Int32(_ns_#{st.id}), #{scale_lit}, Int32(#{mb_s}), Int32(#{mh_s}), Int32(#{mq_s}), grid_dim=(#{rows_e}, _ns_#{st.id}), block_dim=#{split_block})"
+      end
 
     launch =
       (scratch_decls ++ split_expr_lines ++ [split_launch] ++ combine_lines)
@@ -16436,7 +16556,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     launch =
       if apple_masked_fa_guard?(st) and flash_decode_d_eligible?(st) do
         {_, apple_safe_launch} =
-          emit_gpu_flash_decode(st, %{fa_offsets: %{}}, force_single_split: true)
+          emit_gpu_flash_decode(st, %{fa_offsets: %{}}, %{apple_gpu?: true},
+            force_single_split: true
+          )
 
         """
                 comptime if #{arch_is_apple_expr()}:
@@ -16525,7 +16647,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     launch =
       if apple_masked_fa_guard?(st) and flash_decode_d_eligible?(st) do
         {_, apple_safe_launch} =
-          emit_gpu_flash_decode(st, %{fa_offsets: %{}}, force_single_split: true)
+          emit_gpu_flash_decode(st, %{fa_offsets: %{}}, %{apple_gpu?: true},
+            force_single_split: true
+          )
 
         """
                 comptime if #{arch_is_apple_expr()}:

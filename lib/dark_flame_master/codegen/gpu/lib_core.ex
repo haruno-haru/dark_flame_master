@@ -1150,7 +1150,43 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
             if c_lim < max_k:
                 max_k = c_lim
 
-        var chunk = (Int(s_kv) + Int(num_splits) - 1) // Int(num_splits)
+        var sm_maxw = stack_allocation[NWARPS, Int32, address_space=AddressSpace.shared]()
+        comptime if has_mask:
+            if Int(num_splits) > 1 and max_k >= 256 and (Int(mask_ptr) & 7) == 0 and (m_base & 7) == 0:
+                var mask64_scan = mask_ptr.unsafe_bitcast[UInt64]()
+                var n_words = max_k >> 3
+                var max_w = Int32(-1)
+                var w_idx = tid
+                while w_idx < n_words:
+                    if mask64_scan[unsafe_offset=(m_base >> 3) + w_idx] != UInt64(0):
+                        max_w = Int32(w_idx)
+                    w_idx += BLOCK
+                if tid == 0:
+                    var kt_s = n_words << 3
+                    while kt_s < max_k:
+                        if mask_ptr[unsafe_offset=m_base + kt_s] != UInt8(0):
+                            max_w = Int32(n_words)
+                        kt_s += 1
+                max_w = warp_max(max_w)
+                if lane == 0:
+                    sm_maxw[unsafe_offset=wid] = max_w
+                barrier()
+                var blk_max_w = Int32(-1)
+                for ww in range(NWARPS):
+                    var vw = sm_maxw[unsafe_offset=ww]
+                    if vw > blk_max_w:
+                        blk_max_w = vw
+                if blk_max_w < Int32(0):
+                    max_k = 0
+                else:
+                    var eff_k = (Int(blk_max_w) + 1) << 3
+                    if eff_k < max_k:
+                        max_k = eff_k
+
+        var chunk = (max_k + Int(num_splits) - 1) // Int(num_splits)
+        comptime if has_mask:
+            if Int(num_splits) > 1 and max_k >= 8:
+                chunk = (chunk + 7) & (~7)
         var k_start = split_id * chunk
         var k_end = k_start + chunk
         if k_end > max_k:
@@ -1159,6 +1195,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         var m_i = Float32(-3.4028234e38)
         var l_i = Float32(0.0)
         var acc = SIMD[DType.float32, VEC](0.0)
+        var any_valid = Int32(0)
 
         comptime if has_mask:
             if k_start < k_end and (Int(mask_ptr) & 7) == 0 and (m_base & 7) == 0 and (k_start & 7) == 0:
@@ -1171,6 +1208,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                 while base < k_aligned_end:
                     var m8 = mask64[unsafe_offset=(m_base + base) >> 3]
                     if m8 != UInt64(0):
+                        any_valid = Int32(1)
                         for j in range(8):
                             if ((m8 >> UInt64(j * 8)) & UInt64(0xFF)) != UInt64(0):
                                 var k_pos = base + j
@@ -1204,6 +1242,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                 var kt = k_aligned_end + wid
                 while kt < k_end:
                     if mask_ptr[unsafe_offset=m_base + kt] != UInt8(0):
+                        any_valid = Int32(1)
                         var dot = Float32(0.0)
                         if lane < 32 and d_off < D:
                             var kv = SIMD[DType.float32, VEC](0.0)
@@ -1235,6 +1274,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                 var k_pos = k_start + wid
                 while k_pos < k_end:
                     if mask_ptr[unsafe_offset=m_base + k_pos] != UInt8(0):
+                        any_valid = Int32(1)
                         var dot = Float32(0.0)
                         if lane < 32 and d_off < D:
                             var kv = SIMD[DType.float32, VEC](0.0)
@@ -1266,6 +1306,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
             var bias_base = b * Int(mb_s) + hq * Int(mh_s) + sq * Int(mq_s)
             var k_pos = k_start + wid
             while k_pos < k_end:
+                any_valid = Int32(1)
                 var dot = Float32(0.0)
                 if lane < 32 and d_off < D:
                     var kv = SIMD[DType.float32, VEC](0.0)
@@ -1295,6 +1336,25 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                             acc = acc * alpha + vv * p
                         m_i = m_new
                 k_pos += NWARPS
+
+        var sm_any = stack_allocation[NWARPS, Int32, address_space=AddressSpace.shared]()
+        if lane == 0:
+            sm_any[unsafe_offset=wid] = any_valid
+        barrier()
+        var blk_any = Int32(0)
+        for w in range(NWARPS):
+            blk_any |= sm_any[unsafe_offset=w]
+        if blk_any == Int32(0):
+            if Int(num_splits) == 1:
+                if wid == 0 and lane < 32 and d_off < D:
+                    var nan_v = SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0)).cast[dtype]()
+                    _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, q_base + d_off, nan_v)
+            else:
+                if wid == 0 and lane == 0:
+                    var slot = row_id * Int(num_splits) + split_id
+                    part_ml[unsafe_offset=slot * 2] = Float32(0.0)
+                    part_ml[unsafe_offset=slot * 2 + 1] = Float32(0.0)
+            return
 
         var sm_m = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
         var sm_l = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
@@ -1342,9 +1402,679 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
     |> String.trim_trailing()
   end
 
+  def emit_gpu_flash_decode_gqa_split_helper do
+    """
+    @inline(.always)
+    def _dfm_flash_gqa_accum[VEC: Int](
+        q_vec: SIMD[DType.float32, VEC],
+        kv: SIMD[DType.float32, VEC],
+        vv: SIMD[DType.float32, VEC],
+        active_lane: Bool,
+        mut m_i: Float32,
+        mut l_i: Float32,
+        mut acc: SIMD[DType.float32, VEC],
+    ):
+        var dot = (q_vec * kv).reduce_add() if active_lane else Float32(0.0)
+        var score = warp_sum(dot)
+        if (score - score) == Float32(0.0):
+            var m_new = max(m_i, score)
+            var alpha = exp2((m_i - m_new) * Float32(1.4426950408889634))
+            var p = exp2((score - m_new) * Float32(1.4426950408889634))
+            l_i = l_i * alpha + p
+            if active_lane:
+                acc = acc * alpha + vv * p
+            m_i = m_new
+        elif score != (Float32(-1.0) / Float32(0.0)):
+            var nan_f = Float32(0.0) / Float32(0.0)
+            m_i = nan_f
+            l_i = nan_f
+            acc = SIMD[DType.float32, VEC](nan_f)
+
+    @inline(.always)
+    def _dfm_flash_gqa_reduce_store[
+        dtype: DType,
+        D: Int,
+        NWARPS: Int,
+        VEC: Int,
+        KV_ALN: Int,
+        O: MutOrigin,
+    ](
+        sm_m: Pointer[Float32, O, address_space=AddressSpace.shared],
+        sm_l: Pointer[Float32, O, address_space=AddressSpace.shared],
+        sm_o: Pointer[Float32, O, address_space=AddressSpace.shared],
+        part_o: Pointer[Float32, MutAnyOrigin],
+        part_ml: Pointer[Float32, MutAnyOrigin],
+        out_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        row_id: Int,
+        split_id: Int,
+        num_splits: Int32,
+        wid: Int,
+        lane: Int,
+        d_off: Int,
+        active_lane: Bool,
+        m_i: Float32,
+        l_i: Float32,
+        acc: SIMD[DType.float32, VEC],
+        need_post_barrier: Bool,
+    ):
+        comptime LOG2E = Float32(1.4426950408889634)
+        if lane == 0:
+            sm_m[unsafe_offset=wid] = m_i
+            sm_l[unsafe_offset=wid] = l_i
+        if active_lane:
+            sm_o.unsafe_store[width=VEC](wid * D + d_off, acc)
+        barrier()
+
+        if wid == 0:
+            var has_gm = False
+            var gm = Float32(0.0)
+            for w in range(NWARPS):
+                var wl = sm_l[unsafe_offset=w]
+                if wl > Float32(0.0) or wl != wl:
+                    if not has_gm:
+                        gm = sm_m[unsafe_offset=w]
+                        has_gm = True
+                    else:
+                        gm = max(gm, sm_m[unsafe_offset=w])
+            var gl = Float32(0.0)
+            var vsum = SIMD[DType.float32, VEC](0.0)
+            for w in range(NWARPS):
+                var wl = sm_l[unsafe_offset=w]
+                if wl > Float32(0.0) or wl != wl:
+                    var sc = exp2((sm_m[unsafe_offset=w] - gm) * LOG2E)
+                    gl += wl * sc
+                    if active_lane:
+                        vsum += sm_o.unsafe_load[width=VEC](w * D + d_off) * sc
+
+            if Int(num_splits) == 1:
+                var out_v = (vsum * (Float32(1.0) / gl)) if (gl > Float32(0.0) and (gl - gl) == Float32(0.0)) else SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0))
+                if active_lane:
+                    _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, row_id * D + d_off, out_v.cast[dtype]())
+            else:
+                var slot = row_id * Int(num_splits) + split_id
+                if lane == 0:
+                    part_ml[unsafe_offset=slot * 2] = gm
+                    part_ml[unsafe_offset=slot * 2 + 1] = gl
+                if active_lane:
+                    part_o.unsafe_store[width=VEC](slot * D + d_off, vsum)
+
+        if need_post_barrier:
+            barrier()
+
+    @inline(.always)
+    def _dfm_flash_gqa_par_finish[
+        dtype: DType,
+        D: Int,
+        G: Int,
+        NWARPS: Int,
+        VEC: Int,
+        KV_ALN: Int,
+        O: MutOrigin,
+    ](
+        sm_m: Pointer[Float32, O, address_space=AddressSpace.shared],
+        sm_l: Pointer[Float32, O, address_space=AddressSpace.shared],
+        sm_o: Pointer[Float32, O, address_space=AddressSpace.shared],
+        part_o: Pointer[Float32, MutAnyOrigin],
+        part_ml: Pointer[Float32, MutAnyOrigin],
+        out_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        row_base: Int,
+        split_id: Int,
+        num_splits: Int32,
+        wid: Int,
+        lane: Int,
+        d_off: Int,
+        active_lane: Bool,
+    ):
+        comptime LOG2E = Float32(1.4426950408889634)
+        var g_idx = wid
+        while g_idx < G:
+            var g_off = g_idx * NWARPS
+            var has_gm = False
+            var gm = Float32(0.0)
+            for w in range(NWARPS):
+                var wl = sm_l[unsafe_offset=g_off + w]
+                if wl > Float32(0.0) or wl != wl:
+                    if not has_gm:
+                        gm = sm_m[unsafe_offset=g_off + w]
+                        has_gm = True
+                    else:
+                        gm = max(gm, sm_m[unsafe_offset=g_off + w])
+            var gl = Float32(0.0)
+            var vsum = SIMD[DType.float32, VEC](0.0)
+            for w in range(NWARPS):
+                var wl = sm_l[unsafe_offset=g_off + w]
+                if wl > Float32(0.0) or wl != wl:
+                    var sc = exp2((sm_m[unsafe_offset=g_off + w] - gm) * LOG2E)
+                    gl += wl * sc
+                    if active_lane:
+                        vsum += sm_o.unsafe_load[width=VEC]((g_off + w) * D + d_off) * sc
+
+            var row_id = row_base + g_idx
+            if Int(num_splits) == 1:
+                var out_v = (vsum * (Float32(1.0) / gl)) if (gl > Float32(0.0) and (gl - gl) == Float32(0.0)) else SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0))
+                if active_lane:
+                    _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, row_id * D + d_off, out_v.cast[dtype]())
+            else:
+                var slot = row_id * Int(num_splits) + split_id
+                if lane == 0:
+                    part_ml[unsafe_offset=slot * 2] = gm
+                    part_ml[unsafe_offset=slot * 2 + 1] = gl
+                if active_lane:
+                    part_o.unsafe_store[width=VEC](slot * D + d_off, vsum)
+            g_idx += NWARPS
+
+    def _dfm_gpu_flash_decode_gqa_split[
+        dtype: DType,
+        D: Int,
+        G: Int,
+        bshd: Bool,
+        has_mask: Bool,
+        mask_batched: Bool,
+        causal: Bool,
+        BLOCK: Int,
+    ](
+        q_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        k_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        v_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        mask_ptr: Pointer[UInt8, MutAnyOrigin],
+        part_o: Pointer[Float32, MutAnyOrigin],
+        part_ml: Pointer[Float32, MutAnyOrigin],
+        out_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
+        h_q: Int32,
+        h_kv: Int32,
+        s_kv: Int32,
+        num_splits: Int32,
+        scale: Float32,
+    ):
+        comptime NWARPS = BLOCK // WARP_SIZE
+        comptime VEC = 8 if (D % 8 == 0 and D > 128) else (4 if (D % 4 == 0 and D > 64) else (2 if (D % 2 == 0 and D > 32) else 1))
+        comptime ELEM_B = 8 if dtype == DType.float64 else (4 if dtype == DType.float32 else (2 if (dtype == DType.float16 or dtype == DType.bfloat16) else 1))
+        comptime KV_ALN = 16 if (VEC * ELEM_B >= 16) else (8 if (VEC * ELEM_B >= 8) else (4 if (VEC * ELEM_B >= 4) else 1))
+        comptime USE_PAR_EPILOGUE = (NWARPS * G * D) <= 4096
+
+        var b_hkv = Int(block_idx.x)
+        var split_id = Int(block_idx.y)
+        var b = b_hkv // Int(h_kv)
+        var hkv = b_hkv % Int(h_kv)
+        var row_base = b * Int(h_q) + hkv * G
+
+        var tid = Int(thread_idx.x)
+        var wid = tid // WARP_SIZE
+        var lane = tid % WARP_SIZE
+        var d_off = lane * VEC
+        var active_lane = lane < 32 and d_off < D
+
+        var kv_stride: Int
+        var kv_base: Int
+        comptime if bshd:
+            kv_stride = Int(h_kv) * D
+            kv_base = (b * Int(s_kv) * Int(h_kv) + hkv) * D
+        else:
+            kv_stride = D
+            kv_base = (b * Int(h_kv) + hkv) * Int(s_kv) * D
+
+        var m_base = b * Int(s_kv) if mask_batched else 0
+        var max_k = Int(s_kv)
+        _ = causal
+
+        var sm_maxw = stack_allocation[NWARPS, Int32, address_space=AddressSpace.shared]()
+        comptime if has_mask:
+            if Int(num_splits) > 1 and max_k >= 256 and (Int(mask_ptr) & 7) == 0 and (m_base & 7) == 0:
+                var mask64_scan = mask_ptr.unsafe_bitcast[UInt64]()
+                var n_words = max_k >> 3
+                var max_w = Int32(-1)
+                var w_idx = tid
+                while w_idx < n_words:
+                    if mask64_scan[unsafe_offset=(m_base >> 3) + w_idx] != UInt64(0):
+                        max_w = Int32(w_idx)
+                    w_idx += BLOCK
+                if tid == 0:
+                    var kt_s = n_words << 3
+                    while kt_s < max_k:
+                        if mask_ptr[unsafe_offset=m_base + kt_s] != UInt8(0):
+                            max_w = Int32(n_words)
+                        kt_s += 1
+                max_w = warp_max(max_w)
+                if lane == 0:
+                    sm_maxw[unsafe_offset=wid] = max_w
+                barrier()
+                var blk_max_w = Int32(-1)
+                for ww in range(NWARPS):
+                    var vw = sm_maxw[unsafe_offset=ww]
+                    if vw > blk_max_w:
+                        blk_max_w = vw
+                if blk_max_w < Int32(0):
+                    max_k = 0
+                else:
+                    var eff_k = (Int(blk_max_w) + 1) << 3
+                    if eff_k < max_k:
+                        max_k = eff_k
+
+        var chunk = (max_k + Int(num_splits) - 1) // Int(num_splits)
+        comptime if has_mask:
+            if Int(num_splits) > 1 and max_k >= 8:
+                chunk = (chunk + 7) & (~7)
+        var k_start = split_id * chunk
+        var k_end = k_start + chunk
+        if k_end > max_k:
+            k_end = max_k
+
+        var neg_inf = Float32(-1.0) / Float32(0.0)
+        var any_valid = Int32(0)
+
+        comptime if G <= 4:
+            var q0 = SIMD[DType.float32, VEC](0.0)
+            var q1 = SIMD[DType.float32, VEC](0.0)
+            var q2 = SIMD[DType.float32, VEC](0.0)
+            var q3 = SIMD[DType.float32, VEC](0.0)
+            if active_lane:
+                comptime if G > 0:
+                    q0 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 0) * D + d_off).cast[DType.float32]() * scale
+                comptime if G > 1:
+                    q1 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 1) * D + d_off).cast[DType.float32]() * scale
+                comptime if G > 2:
+                    q2 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 2) * D + d_off).cast[DType.float32]() * scale
+                comptime if G > 3:
+                    q3 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 3) * D + d_off).cast[DType.float32]() * scale
+
+            var m0 = neg_inf
+            var m1 = neg_inf
+            var m2 = neg_inf
+            var m3 = neg_inf
+            var l0 = Float32(0.0)
+            var l1 = Float32(0.0)
+            var l2 = Float32(0.0)
+            var l3 = Float32(0.0)
+            var acc0 = SIMD[DType.float32, VEC](0.0)
+            var acc1 = SIMD[DType.float32, VEC](0.0)
+            var acc2 = SIMD[DType.float32, VEC](0.0)
+            var acc3 = SIMD[DType.float32, VEC](0.0)
+
+            comptime if has_mask:
+                if k_start < k_end and (Int(mask_ptr) & 7) == 0 and (m_base & 7) == 0 and (k_start & 7) == 0:
+                    var k_aligned_end = k_end & (~7)
+                    if k_aligned_end < k_start:
+                        k_aligned_end = k_start
+                    var mask64 = mask_ptr.unsafe_bitcast[UInt64]()
+                    var base = k_start + wid * 8
+                    var step = NWARPS * 8
+                    while base < k_aligned_end:
+                        var m8 = mask64[unsafe_offset=(m_base + base) >> 3]
+                        if m8 != UInt64(0):
+                            any_valid = Int32(1)
+                            for j in range(8):
+                                if ((m8 >> UInt64(j * 8)) & UInt64(0xFF)) != UInt64(0):
+                                    var k_pos = base + j
+                                    var kv = SIMD[DType.float32, VEC](0.0)
+                                    var vv = SIMD[DType.float32, VEC](0.0)
+                                    if active_lane:
+                                        var kv_off = kv_base + k_pos * kv_stride + d_off
+                                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
+                                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                                    comptime if G > 0:
+                                        _dfm_flash_gqa_accum[VEC](q0, kv, vv, active_lane, m0, l0, acc0)
+                                    comptime if G > 1:
+                                        _dfm_flash_gqa_accum[VEC](q1, kv, vv, active_lane, m1, l1, acc1)
+                                    comptime if G > 2:
+                                        _dfm_flash_gqa_accum[VEC](q2, kv, vv, active_lane, m2, l2, acc2)
+                                    comptime if G > 3:
+                                        _dfm_flash_gqa_accum[VEC](q3, kv, vv, active_lane, m3, l3, acc3)
+                        base += step
+                    var kt = k_aligned_end + wid
+                    while kt < k_end:
+                        if mask_ptr[unsafe_offset=m_base + kt] != UInt8(0):
+                            any_valid = Int32(1)
+                            var kv = SIMD[DType.float32, VEC](0.0)
+                            var vv = SIMD[DType.float32, VEC](0.0)
+                            if active_lane:
+                                var kv_off = kv_base + kt * kv_stride + d_off
+                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
+                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                            comptime if G > 0:
+                                _dfm_flash_gqa_accum[VEC](q0, kv, vv, active_lane, m0, l0, acc0)
+                            comptime if G > 1:
+                                _dfm_flash_gqa_accum[VEC](q1, kv, vv, active_lane, m1, l1, acc1)
+                            comptime if G > 2:
+                                _dfm_flash_gqa_accum[VEC](q2, kv, vv, active_lane, m2, l2, acc2)
+                            comptime if G > 3:
+                                _dfm_flash_gqa_accum[VEC](q3, kv, vv, active_lane, m3, l3, acc3)
+                        kt += NWARPS
+                else:
+                    var k_pos = k_start + wid
+                    while k_pos < k_end:
+                        if mask_ptr[unsafe_offset=m_base + k_pos] != UInt8(0):
+                            any_valid = Int32(1)
+                            var kv = SIMD[DType.float32, VEC](0.0)
+                            var vv = SIMD[DType.float32, VEC](0.0)
+                            if active_lane:
+                                var kv_off = kv_base + k_pos * kv_stride + d_off
+                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
+                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                            comptime if G > 0:
+                                _dfm_flash_gqa_accum[VEC](q0, kv, vv, active_lane, m0, l0, acc0)
+                            comptime if G > 1:
+                                _dfm_flash_gqa_accum[VEC](q1, kv, vv, active_lane, m1, l1, acc1)
+                            comptime if G > 2:
+                                _dfm_flash_gqa_accum[VEC](q2, kv, vv, active_lane, m2, l2, acc2)
+                            comptime if G > 3:
+                                _dfm_flash_gqa_accum[VEC](q3, kv, vv, active_lane, m3, l3, acc3)
+                        k_pos += NWARPS
+            else:
+                var k_pos = k_start + wid
+                while k_pos < k_end:
+                    any_valid = Int32(1)
+                    var kv = SIMD[DType.float32, VEC](0.0)
+                    var vv = SIMD[DType.float32, VEC](0.0)
+                    if active_lane:
+                        var kv_off = kv_base + k_pos * kv_stride + d_off
+                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
+                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                    comptime if G > 0:
+                        _dfm_flash_gqa_accum[VEC](q0, kv, vv, active_lane, m0, l0, acc0)
+                    comptime if G > 1:
+                        _dfm_flash_gqa_accum[VEC](q1, kv, vv, active_lane, m1, l1, acc1)
+                    comptime if G > 2:
+                        _dfm_flash_gqa_accum[VEC](q2, kv, vv, active_lane, m2, l2, acc2)
+                    comptime if G > 3:
+                        _dfm_flash_gqa_accum[VEC](q3, kv, vv, active_lane, m3, l3, acc3)
+                    k_pos += NWARPS
+
+            comptime if G < 4:
+                _ = (q2, q3, m2, m3, l2, l3, acc2, acc3)
+
+            var sm_any = stack_allocation[NWARPS, Int32, address_space=AddressSpace.shared]()
+            if lane == 0:
+                sm_any[unsafe_offset=wid] = any_valid
+            barrier()
+            var blk_any = Int32(0)
+            for w in range(NWARPS):
+                blk_any |= sm_any[unsafe_offset=w]
+            if blk_any == Int32(0):
+                if Int(num_splits) == 1:
+                    if wid == 0 and active_lane:
+                        var nan_v = SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0)).cast[dtype]()
+                        comptime for g in range(G):
+                            _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, (row_base + g) * D + d_off, nan_v)
+                else:
+                    if wid == 0 and lane == 0:
+                        comptime for g in range(G):
+                            var slot_g = (row_base + g) * Int(num_splits) + split_id
+                            part_ml[unsafe_offset=slot_g * 2] = Float32(0.0)
+                            part_ml[unsafe_offset=slot_g * 2 + 1] = Float32(0.0)
+                return
+
+            comptime if USE_PAR_EPILOGUE:
+                var sm_m = stack_allocation[G * NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_l = stack_allocation[G * NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_o = stack_allocation[G * NWARPS * D, Float32, address_space=AddressSpace.shared]()
+                if lane == 0:
+                    comptime if G > 0:
+                        sm_m[unsafe_offset=0 * NWARPS + wid] = m0
+                        sm_l[unsafe_offset=0 * NWARPS + wid] = l0
+                    comptime if G > 1:
+                        sm_m[unsafe_offset=1 * NWARPS + wid] = m1
+                        sm_l[unsafe_offset=1 * NWARPS + wid] = l1
+                    comptime if G > 2:
+                        sm_m[unsafe_offset=2 * NWARPS + wid] = m2
+                        sm_l[unsafe_offset=2 * NWARPS + wid] = l2
+                    comptime if G > 3:
+                        sm_m[unsafe_offset=3 * NWARPS + wid] = m3
+                        sm_l[unsafe_offset=3 * NWARPS + wid] = l3
+                if active_lane:
+                    comptime if G > 0:
+                        sm_o.unsafe_store[width=VEC]((0 * NWARPS + wid) * D + d_off, acc0)
+                    comptime if G > 1:
+                        sm_o.unsafe_store[width=VEC]((1 * NWARPS + wid) * D + d_off, acc1)
+                    comptime if G > 2:
+                        sm_o.unsafe_store[width=VEC]((2 * NWARPS + wid) * D + d_off, acc2)
+                    comptime if G > 3:
+                        sm_o.unsafe_store[width=VEC]((3 * NWARPS + wid) * D + d_off, acc3)
+                barrier()
+                _dfm_flash_gqa_par_finish[dtype, D, G, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base, split_id, num_splits, wid, lane, d_off, active_lane)
+            else:
+                var sm_m = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_l = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_o = stack_allocation[NWARPS * D, Float32, address_space=AddressSpace.shared]()
+                comptime if G > 0:
+                    _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 0, split_id, num_splits, wid, lane, d_off, active_lane, m0, l0, acc0, G > 1)
+                comptime if G > 1:
+                    _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 1, split_id, num_splits, wid, lane, d_off, active_lane, m1, l1, acc1, G > 2)
+                comptime if G > 2:
+                    _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 2, split_id, num_splits, wid, lane, d_off, active_lane, m2, l2, acc2, G > 3)
+                comptime if G > 3:
+                    _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 3, split_id, num_splits, wid, lane, d_off, active_lane, m3, l3, acc3, False)
+        else:
+            var q0 = SIMD[DType.float32, VEC](0.0)
+            var q1 = SIMD[DType.float32, VEC](0.0)
+            var q2 = SIMD[DType.float32, VEC](0.0)
+            var q3 = SIMD[DType.float32, VEC](0.0)
+            var q4 = SIMD[DType.float32, VEC](0.0)
+            var q5 = SIMD[DType.float32, VEC](0.0)
+            var q6 = SIMD[DType.float32, VEC](0.0)
+            var q7 = SIMD[DType.float32, VEC](0.0)
+            if active_lane:
+                q0 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 0) * D + d_off).cast[DType.float32]() * scale
+                q1 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 1) * D + d_off).cast[DType.float32]() * scale
+                q2 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 2) * D + d_off).cast[DType.float32]() * scale
+                q3 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 3) * D + d_off).cast[DType.float32]() * scale
+                q4 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 4) * D + d_off).cast[DType.float32]() * scale
+                comptime if G > 5:
+                    q5 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 5) * D + d_off).cast[DType.float32]() * scale
+                comptime if G > 6:
+                    q6 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 6) * D + d_off).cast[DType.float32]() * scale
+                comptime if G > 7:
+                    q7 = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, (row_base + 7) * D + d_off).cast[DType.float32]() * scale
+
+            var m0 = neg_inf
+            var m1 = neg_inf
+            var m2 = neg_inf
+            var m3 = neg_inf
+            var m4 = neg_inf
+            var m5 = neg_inf
+            var m6 = neg_inf
+            var m7 = neg_inf
+            var l0 = Float32(0.0)
+            var l1 = Float32(0.0)
+            var l2 = Float32(0.0)
+            var l3 = Float32(0.0)
+            var l4 = Float32(0.0)
+            var l5 = Float32(0.0)
+            var l6 = Float32(0.0)
+            var l7 = Float32(0.0)
+            var acc0 = SIMD[DType.float32, VEC](0.0)
+            var acc1 = SIMD[DType.float32, VEC](0.0)
+            var acc2 = SIMD[DType.float32, VEC](0.0)
+            var acc3 = SIMD[DType.float32, VEC](0.0)
+            var acc4 = SIMD[DType.float32, VEC](0.0)
+            var acc5 = SIMD[DType.float32, VEC](0.0)
+            var acc6 = SIMD[DType.float32, VEC](0.0)
+            var acc7 = SIMD[DType.float32, VEC](0.0)
+
+            comptime if has_mask:
+                if k_start < k_end and (Int(mask_ptr) & 7) == 0 and (m_base & 7) == 0 and (k_start & 7) == 0:
+                    var k_aligned_end = k_end & (~7)
+                    if k_aligned_end < k_start:
+                        k_aligned_end = k_start
+                    var mask64 = mask_ptr.unsafe_bitcast[UInt64]()
+                    var base = k_start + wid * 8
+                    var step = NWARPS * 8
+                    while base < k_aligned_end:
+                        var m8 = mask64[unsafe_offset=(m_base + base) >> 3]
+                        if m8 != UInt64(0):
+                            any_valid = Int32(1)
+                            for j in range(8):
+                                if ((m8 >> UInt64(j * 8)) & UInt64(0xFF)) != UInt64(0):
+                                    var k_pos = base + j
+                                    var kv = SIMD[DType.float32, VEC](0.0)
+                                    var vv = SIMD[DType.float32, VEC](0.0)
+                                    if active_lane:
+                                        var kv_off = kv_base + k_pos * kv_stride + d_off
+                                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
+                                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                                    _dfm_flash_gqa_accum[VEC](q0, kv, vv, active_lane, m0, l0, acc0)
+                                    _dfm_flash_gqa_accum[VEC](q1, kv, vv, active_lane, m1, l1, acc1)
+                                    _dfm_flash_gqa_accum[VEC](q2, kv, vv, active_lane, m2, l2, acc2)
+                                    _dfm_flash_gqa_accum[VEC](q3, kv, vv, active_lane, m3, l3, acc3)
+                                    _dfm_flash_gqa_accum[VEC](q4, kv, vv, active_lane, m4, l4, acc4)
+                                    comptime if G > 5:
+                                        _dfm_flash_gqa_accum[VEC](q5, kv, vv, active_lane, m5, l5, acc5)
+                                    comptime if G > 6:
+                                        _dfm_flash_gqa_accum[VEC](q6, kv, vv, active_lane, m6, l6, acc6)
+                                    comptime if G > 7:
+                                        _dfm_flash_gqa_accum[VEC](q7, kv, vv, active_lane, m7, l7, acc7)
+                        base += step
+                    var kt = k_aligned_end + wid
+                    while kt < k_end:
+                        if mask_ptr[unsafe_offset=m_base + kt] != UInt8(0):
+                            any_valid = Int32(1)
+                            var kv = SIMD[DType.float32, VEC](0.0)
+                            var vv = SIMD[DType.float32, VEC](0.0)
+                            if active_lane:
+                                var kv_off = kv_base + kt * kv_stride + d_off
+                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
+                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                            _dfm_flash_gqa_accum[VEC](q0, kv, vv, active_lane, m0, l0, acc0)
+                            _dfm_flash_gqa_accum[VEC](q1, kv, vv, active_lane, m1, l1, acc1)
+                            _dfm_flash_gqa_accum[VEC](q2, kv, vv, active_lane, m2, l2, acc2)
+                            _dfm_flash_gqa_accum[VEC](q3, kv, vv, active_lane, m3, l3, acc3)
+                            _dfm_flash_gqa_accum[VEC](q4, kv, vv, active_lane, m4, l4, acc4)
+                            comptime if G > 5:
+                                _dfm_flash_gqa_accum[VEC](q5, kv, vv, active_lane, m5, l5, acc5)
+                            comptime if G > 6:
+                                _dfm_flash_gqa_accum[VEC](q6, kv, vv, active_lane, m6, l6, acc6)
+                            comptime if G > 7:
+                                _dfm_flash_gqa_accum[VEC](q7, kv, vv, active_lane, m7, l7, acc7)
+                        kt += NWARPS
+                else:
+                    var k_pos = k_start + wid
+                    while k_pos < k_end:
+                        if mask_ptr[unsafe_offset=m_base + k_pos] != UInt8(0):
+                            any_valid = Int32(1)
+                            var kv = SIMD[DType.float32, VEC](0.0)
+                            var vv = SIMD[DType.float32, VEC](0.0)
+                            if active_lane:
+                                var kv_off = kv_base + k_pos * kv_stride + d_off
+                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
+                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                            _dfm_flash_gqa_accum[VEC](q0, kv, vv, active_lane, m0, l0, acc0)
+                            _dfm_flash_gqa_accum[VEC](q1, kv, vv, active_lane, m1, l1, acc1)
+                            _dfm_flash_gqa_accum[VEC](q2, kv, vv, active_lane, m2, l2, acc2)
+                            _dfm_flash_gqa_accum[VEC](q3, kv, vv, active_lane, m3, l3, acc3)
+                            _dfm_flash_gqa_accum[VEC](q4, kv, vv, active_lane, m4, l4, acc4)
+                            comptime if G > 5:
+                                _dfm_flash_gqa_accum[VEC](q5, kv, vv, active_lane, m5, l5, acc5)
+                            comptime if G > 6:
+                                _dfm_flash_gqa_accum[VEC](q6, kv, vv, active_lane, m6, l6, acc6)
+                            comptime if G > 7:
+                                _dfm_flash_gqa_accum[VEC](q7, kv, vv, active_lane, m7, l7, acc7)
+                        k_pos += NWARPS
+            else:
+                var k_pos = k_start + wid
+                while k_pos < k_end:
+                    any_valid = Int32(1)
+                    var kv = SIMD[DType.float32, VEC](0.0)
+                    var vv = SIMD[DType.float32, VEC](0.0)
+                    if active_lane:
+                        var kv_off = kv_base + k_pos * kv_stride + d_off
+                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
+                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                    _dfm_flash_gqa_accum[VEC](q0, kv, vv, active_lane, m0, l0, acc0)
+                    _dfm_flash_gqa_accum[VEC](q1, kv, vv, active_lane, m1, l1, acc1)
+                    _dfm_flash_gqa_accum[VEC](q2, kv, vv, active_lane, m2, l2, acc2)
+                    _dfm_flash_gqa_accum[VEC](q3, kv, vv, active_lane, m3, l3, acc3)
+                    _dfm_flash_gqa_accum[VEC](q4, kv, vv, active_lane, m4, l4, acc4)
+                    comptime if G > 5:
+                        _dfm_flash_gqa_accum[VEC](q5, kv, vv, active_lane, m5, l5, acc5)
+                    comptime if G > 6:
+                        _dfm_flash_gqa_accum[VEC](q6, kv, vv, active_lane, m6, l6, acc6)
+                    comptime if G > 7:
+                        _dfm_flash_gqa_accum[VEC](q7, kv, vv, active_lane, m7, l7, acc7)
+                    k_pos += NWARPS
+
+            comptime if G < 8:
+                _ = (q5, q6, q7, m5, m6, m7, l5, l6, l7, acc5, acc6, acc7)
+
+            var sm_any = stack_allocation[NWARPS, Int32, address_space=AddressSpace.shared]()
+            if lane == 0:
+                sm_any[unsafe_offset=wid] = any_valid
+            barrier()
+            var blk_any = Int32(0)
+            for w in range(NWARPS):
+                blk_any |= sm_any[unsafe_offset=w]
+            if blk_any == Int32(0):
+                if Int(num_splits) == 1:
+                    if wid == 0 and active_lane:
+                        var nan_v = SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0)).cast[dtype]()
+                        comptime for g in range(G):
+                            _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, (row_base + g) * D + d_off, nan_v)
+                else:
+                    if wid == 0 and lane == 0:
+                        comptime for g in range(G):
+                            var slot_g = (row_base + g) * Int(num_splits) + split_id
+                            part_ml[unsafe_offset=slot_g * 2] = Float32(0.0)
+                            part_ml[unsafe_offset=slot_g * 2 + 1] = Float32(0.0)
+                return
+
+            comptime if USE_PAR_EPILOGUE:
+                var sm_m = stack_allocation[G * NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_l = stack_allocation[G * NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_o = stack_allocation[G * NWARPS * D, Float32, address_space=AddressSpace.shared]()
+                if lane == 0:
+                    sm_m[unsafe_offset=0 * NWARPS + wid] = m0
+                    sm_l[unsafe_offset=0 * NWARPS + wid] = l0
+                    sm_m[unsafe_offset=1 * NWARPS + wid] = m1
+                    sm_l[unsafe_offset=1 * NWARPS + wid] = l1
+                    sm_m[unsafe_offset=2 * NWARPS + wid] = m2
+                    sm_l[unsafe_offset=2 * NWARPS + wid] = l2
+                    sm_m[unsafe_offset=3 * NWARPS + wid] = m3
+                    sm_l[unsafe_offset=3 * NWARPS + wid] = l3
+                    sm_m[unsafe_offset=4 * NWARPS + wid] = m4
+                    sm_l[unsafe_offset=4 * NWARPS + wid] = l4
+                    comptime if G > 5:
+                        sm_m[unsafe_offset=5 * NWARPS + wid] = m5
+                        sm_l[unsafe_offset=5 * NWARPS + wid] = l5
+                    comptime if G > 6:
+                        sm_m[unsafe_offset=6 * NWARPS + wid] = m6
+                        sm_l[unsafe_offset=6 * NWARPS + wid] = l6
+                    comptime if G > 7:
+                        sm_m[unsafe_offset=7 * NWARPS + wid] = m7
+                        sm_l[unsafe_offset=7 * NWARPS + wid] = l7
+                if active_lane:
+                    sm_o.unsafe_store[width=VEC]((0 * NWARPS + wid) * D + d_off, acc0)
+                    sm_o.unsafe_store[width=VEC]((1 * NWARPS + wid) * D + d_off, acc1)
+                    sm_o.unsafe_store[width=VEC]((2 * NWARPS + wid) * D + d_off, acc2)
+                    sm_o.unsafe_store[width=VEC]((3 * NWARPS + wid) * D + d_off, acc3)
+                    sm_o.unsafe_store[width=VEC]((4 * NWARPS + wid) * D + d_off, acc4)
+                    comptime if G > 5:
+                        sm_o.unsafe_store[width=VEC]((5 * NWARPS + wid) * D + d_off, acc5)
+                    comptime if G > 6:
+                        sm_o.unsafe_store[width=VEC]((6 * NWARPS + wid) * D + d_off, acc6)
+                    comptime if G > 7:
+                        sm_o.unsafe_store[width=VEC]((7 * NWARPS + wid) * D + d_off, acc7)
+                barrier()
+                _dfm_flash_gqa_par_finish[dtype, D, G, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base, split_id, num_splits, wid, lane, d_off, active_lane)
+            else:
+                var sm_m = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_l = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_o = stack_allocation[NWARPS * D, Float32, address_space=AddressSpace.shared]()
+                _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 0, split_id, num_splits, wid, lane, d_off, active_lane, m0, l0, acc0, True)
+                _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 1, split_id, num_splits, wid, lane, d_off, active_lane, m1, l1, acc1, True)
+                _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 2, split_id, num_splits, wid, lane, d_off, active_lane, m2, l2, acc2, True)
+                _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 3, split_id, num_splits, wid, lane, d_off, active_lane, m3, l3, acc3, True)
+                _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 4, split_id, num_splits, wid, lane, d_off, active_lane, m4, l4, acc4, G > 5)
+                comptime if G > 5:
+                    _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 5, split_id, num_splits, wid, lane, d_off, active_lane, m5, l5, acc5, G > 6)
+                comptime if G > 6:
+                    _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 6, split_id, num_splits, wid, lane, d_off, active_lane, m6, l6, acc6, G > 7)
+                comptime if G > 7:
+                    _dfm_flash_gqa_reduce_store[dtype, D, NWARPS, VEC, KV_ALN](sm_m, sm_l, sm_o, part_o, part_ml, out_ptr, row_base + 7, split_id, num_splits, wid, lane, d_off, active_lane, m7, l7, acc7, False)
+    """
+    |> String.trim_trailing()
+  end
+
   def emit_gpu_flash_decode_combine_helper do
     """
-    def _dfm_gpu_flash_decode_combine[dtype: DType, D: Int, bshd: Bool](
+    def _dfm_gpu_flash_decode_combine[dtype: DType, D: Int, bshd: Bool, BLOCK: Int = 256](
         part_o: Pointer[Float32, MutAnyOrigin],
         part_ml: Pointer[Float32, MutAnyOrigin],
         out_ptr: Pointer[Scalar[dtype], MutAnyOrigin],
@@ -1353,30 +2083,14 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         num_splits: Int32,
     ):
         comptime LOG2E = Float32(1.4426950408889634)
+        comptime NWARPS = BLOCK // WARP_SIZE
+        comptime VEC = 8 if (D % 8 == 0 and D > 128) else (4 if (D % 4 == 0 and D > 64) else (2 if (D % 2 == 0 and D > 32) else 1))
+        comptime ELEM_B = 8 if dtype == DType.float64 else (4 if dtype == DType.float32 else (2 if (dtype == DType.float16 or dtype == DType.bfloat16) else 1))
+        comptime KV_ALN = 16 if (VEC * ELEM_B >= 16) else (8 if (VEC * ELEM_B >= 8) else (4 if (VEC * ELEM_B >= 4) else 1))
+
         var row_id = Int(block_idx.x)
-        var d_idx = Int(thread_idx.x)
-        if d_idx >= D:
-            return
+        var tid = Int(thread_idx.x)
         var base_slot = row_id * Int(num_splits)
-        var has_gm = False
-        var gm = Float32(0.0)
-        for s in range(Int(num_splits)):
-            var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
-            if sl > Float32(0.0) or sl != sl:
-                if not has_gm:
-                    gm = part_ml[unsafe_offset=(base_slot + s) * 2]
-                    has_gm = True
-                else:
-                    gm = max(gm, part_ml[unsafe_offset=(base_slot + s) * 2])
-        var gl = Float32(0.0)
-        var acc = Float32(0.0)
-        for s in range(Int(num_splits)):
-            var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
-            if sl > Float32(0.0) or sl != sl:
-                var sc = exp2((part_ml[unsafe_offset=(base_slot + s) * 2] - gm) * LOG2E)
-                gl += sl * sc
-                acc += part_o[unsafe_offset=(base_slot + s) * D + d_idx] * sc
-        var out_val = (acc * (Float32(1.0) / gl)) if (gl > Float32(0.0) and (gl - gl) == Float32(0.0)) else (Float32(0.0) / Float32(0.0))
         var out_base: Int
         comptime if bshd:
             var sq = row_id % Int(s_q)
@@ -1386,7 +2100,94 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
             out_base = ((b * Int(s_q) + sq) * Int(h_q) + hq) * D
         else:
             out_base = row_id * D
-        out_ptr[unsafe_offset=out_base + d_idx] = Scalar[dtype](out_val)
+
+        comptime if D <= 32 * VEC and D % VEC == 0:
+            var wid = tid // WARP_SIZE
+            var lane = tid % WARP_SIZE
+            var d_off = lane * VEC
+            var active_lane = lane < 32 and d_off < D
+
+            var wm = Float32(-1.0) / Float32(0.0)
+            var wl = Float32(0.0)
+            var wacc = SIMD[DType.float32, VEC](0.0)
+            var s = wid
+            while s < Int(num_splits):
+                var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
+                if sl > Float32(0.0) or sl != sl:
+                    var sm_v = part_ml[unsafe_offset=(base_slot + s) * 2]
+                    var po = part_o.unsafe_load[width=VEC]((base_slot + s) * D + d_off) if active_lane else SIMD[DType.float32, VEC](0.0)
+                    if sl != sl or wl != wl or (sm_v - sm_v) != Float32(0.0):
+                        var nan_f = Float32(0.0) / Float32(0.0)
+                        wm = nan_f
+                        wl = nan_f
+                        wacc = SIMD[DType.float32, VEC](nan_f)
+                    else:
+                        var m_new = sm_v if wl == Float32(0.0) else max(wm, sm_v)
+                        var alpha = exp2((wm - m_new) * LOG2E) if wl > Float32(0.0) else Float32(0.0)
+                        var beta = exp2((sm_v - m_new) * LOG2E)
+                        wl = wl * alpha + sl * beta
+                        if active_lane:
+                            wacc = wacc * alpha + po * beta
+                        wm = m_new
+                s += NWARPS
+
+            var sm_m = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+            var sm_l = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+            var sm_o = stack_allocation[NWARPS * D, Float32, address_space=AddressSpace.shared]()
+            if lane == 0:
+                sm_m[unsafe_offset=wid] = wm
+                sm_l[unsafe_offset=wid] = wl
+            if active_lane:
+                sm_o.unsafe_store[width=VEC](wid * D + d_off, wacc)
+            barrier()
+
+            if wid == 0:
+                var has_gm = False
+                var gm = Float32(0.0)
+                for w in range(NWARPS):
+                    var lw = sm_l[unsafe_offset=w]
+                    if lw > Float32(0.0) or lw != lw:
+                        if not has_gm:
+                            gm = sm_m[unsafe_offset=w]
+                            has_gm = True
+                        else:
+                            gm = max(gm, sm_m[unsafe_offset=w])
+                var gl = Float32(0.0)
+                var vsum = SIMD[DType.float32, VEC](0.0)
+                for w in range(NWARPS):
+                    var lw = sm_l[unsafe_offset=w]
+                    if lw > Float32(0.0) or lw != lw:
+                        var sc = exp2((sm_m[unsafe_offset=w] - gm) * LOG2E)
+                        gl += lw * sc
+                        if active_lane:
+                            vsum += sm_o.unsafe_load[width=VEC](w * D + d_off) * sc
+                var out_v = (vsum * (Float32(1.0) / gl)) if (gl > Float32(0.0) and (gl - gl) == Float32(0.0)) else SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0))
+                if active_lane:
+                    _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, out_base + d_off, out_v.cast[dtype]())
+        else:
+            var d_idx = tid
+            while d_idx < D:
+                var has_gm = False
+                var gm = Float32(0.0)
+                for s in range(Int(num_splits)):
+                    var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
+                    if sl > Float32(0.0) or sl != sl:
+                        if not has_gm:
+                            gm = part_ml[unsafe_offset=(base_slot + s) * 2]
+                            has_gm = True
+                        else:
+                            gm = max(gm, part_ml[unsafe_offset=(base_slot + s) * 2])
+                var gl = Float32(0.0)
+                var acc = Float32(0.0)
+                for s in range(Int(num_splits)):
+                    var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
+                    if sl > Float32(0.0) or sl != sl:
+                        var sc = exp2((part_ml[unsafe_offset=(base_slot + s) * 2] - gm) * LOG2E)
+                        gl += sl * sc
+                        acc += part_o[unsafe_offset=(base_slot + s) * D + d_idx] * sc
+                var out_val = (acc * (Float32(1.0) / gl)) if (gl > Float32(0.0) and (gl - gl) == Float32(0.0)) else (Float32(0.0) / Float32(0.0))
+                out_ptr[unsafe_offset=out_base + d_idx] = Scalar[dtype](out_val)
+                d_idx += BLOCK
     """
     |> String.trim_trailing()
   end
