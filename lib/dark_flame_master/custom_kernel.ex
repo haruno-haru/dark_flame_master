@@ -156,12 +156,18 @@ defmodule DarkFlameMaster.CustomKernel do
             "mojo_kernel/2 requires at least one of :gpu, :gpu_launch, or :cpu Mojo source"
     end
 
-    name = Keyword.get(opts, :name)
+    name =
+      case Keyword.get(opts, :name) do
+        nil ->
+          nil
 
-    if name != nil and not is_binary(name) do
-      raise ArgumentError,
-            "mojo_kernel/2 :name must be a string or nil, got: #{inspect(name)}"
-    end
+        s when is_binary(s) ->
+          s |> String.replace(~r/[\x00-\x1f\x7f]+/, " ") |> String.trim()
+
+        other ->
+          raise ArgumentError,
+                "mojo_kernel/2 :name must be a string or nil, got: #{inspect(other)}"
+      end
 
     raw_gpu_symbol = Keyword.get(opts, :gpu_symbol)
 

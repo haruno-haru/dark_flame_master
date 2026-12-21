@@ -48,6 +48,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
         do: rendered_launches,
         else: rendered_launches <> "\n" <> dispatch_dedup_defs
 
+    rendered_compiler_launches =
+      launch_stmts
+      |> Enum.map(&render_compiler_launch_doc/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.join("\n")
+
+    compiler_launches_blob =
+      if dispatch_dedup_defs == "",
+        do: rendered_compiler_launches,
+        else: rendered_compiler_launches <> "\n" <> dispatch_dedup_defs
+
     helper_kernels =
       [
         if(String.contains?(launches_blob, "_dfm_apple_gemm_fb["),
@@ -469,10 +480,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ] ++ custom_imports
       )
 
-    {cached_kernels, hip_custom_kernels} = extract_launch_kernels(launches_blob, kernels_code)
+    {cached_kernels, hip_custom_kernels} =
+      extract_launch_kernels(compiler_launches_blob, kernels_code)
 
     used_fa_ids =
-      Regex.scan(~r/\b_fa_warmed_(\d+)\b/, launches_blob)
+      Regex.scan(~r/\b_fa_warmed_(\d+)\b/, compiler_launches_blob)
       |> MapSet.new(fn [_, id_str] -> String.to_integer(id_str) end)
 
     fa_stage_ids =
@@ -1953,23 +1965,31 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp deduplicate_gpu_kernels(kernel_defs, launch_stmts) do
     blocks =
       kernel_defs
-      |> Enum.flat_map(&split_top_level_gpu_defs/1)
+      |> flatten_gpu_kernel_defs()
+      |> Enum.flat_map(fn
+        {:custom_def, raw} -> [{:custom_def, raw}]
+        src -> split_top_level_gpu_defs(src)
+      end)
 
     {kept_rev, _seen, rename_map} =
-      Enum.reduce(blocks, {[], %{}, %{}}, fn block, {kept, seen, renames} ->
-        case canonicalize_gpu_kernel_def(block) do
-          {:ok, kname, hash} ->
-            case Map.fetch(seen, hash) do
-              {:ok, canon_kname} ->
-                {kept, seen, Map.put(renames, kname, canon_kname)}
+      Enum.reduce(blocks, {[], %{}, %{}}, fn
+        {:custom_def, raw}, {kept, seen, renames} ->
+          {[raw | kept], seen, renames}
 
-              :error ->
-                {[block | kept], Map.put(seen, hash, kname), renames}
-            end
+        block, {kept, seen, renames} ->
+          case canonicalize_gpu_kernel_def(block) do
+            {:ok, kname, hash} ->
+              case Map.fetch(seen, hash) do
+                {:ok, canon_kname} ->
+                  {kept, seen, Map.put(renames, kname, canon_kname)}
 
-          :skip ->
-            {[block | kept], seen, renames}
-        end
+                :error ->
+                  {[block | kept], Map.put(seen, hash, kname), renames}
+              end
+
+            :skip ->
+              {[block | kept], seen, renames}
+          end
       end)
 
     kept_defs = Enum.reverse(kept_rev)
@@ -1986,6 +2006,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
       {kept_defs, rewritten_launches}
     end
   end
+
+  defp flatten_gpu_kernel_defs(defs) when is_list(defs) do
+    Enum.flat_map(defs, &flatten_gpu_kernel_defs/1)
+  end
+
+  defp flatten_gpu_kernel_defs(""), do: []
+  defp flatten_gpu_kernel_defs({:custom_def, ""}), do: []
+  defp flatten_gpu_kernel_defs({:custom_def, raw}) when is_binary(raw), do: [{:custom_def, raw}]
+  defp flatten_gpu_kernel_defs(src) when is_binary(src), do: [src]
 
   defp split_top_level_gpu_defs(""), do: []
 
@@ -2631,7 +2660,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
       ]
       |> Enum.reject(&(&1 == ""))
 
-    used_dims = body_sections |> Enum.join("\n") |> Ops.used_dim_indices()
+    max_dims = length(graph.dynamic_dims)
+
+    used_dims =
+      body_sections
+      |> Enum.join("\n")
+      |> Ops.used_dim_indices()
+      |> Enum.filter(&(&1 < max_dims))
 
     dim_header =
       case used_dims do
@@ -2708,6 +2743,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp render_launch_doc(chunks) when is_list(chunks) do
     chunks
     |> Enum.map(fn {_tag, text} -> text end)
+    |> IO.iodata_to_binary()
+  end
+
+  defp render_compiler_launch_doc(str) when is_binary(str), do: str
+
+  defp render_compiler_launch_doc(chunks) when is_list(chunks) do
+    chunks
+    |> Enum.flat_map(fn
+      {:compiler, text} -> [text]
+      {:user_launch, _} -> []
+    end)
     |> IO.iodata_to_binary()
   end
 
@@ -17594,7 +17640,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kernel_def, kname} =
       if is_binary(spec.gpu) do
         kn = "_dfm_custom_gpu_#{st.id}_#{spec.gpu_symbol}"
-        {Ops.rename_mojo_def(spec.gpu, spec.gpu_symbol, kn), kn}
+        {{:custom_def, Ops.rename_mojo_def(spec.gpu, spec.gpu_symbol, kn)}, kn}
       else
         {"", nil}
       end
@@ -17849,7 +17895,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               ("        ctx[].enqueue_function[#{thunk_name}](#{dev_args}, grid_dim=#{grid_str}, block_dim=#{block_str}#{smem_opt})"
                |> guard_launch(launch_dim_exprs))
 
-          {kernel_def <> "\n\n" <> thunk_def, launch_line}
+          {[kernel_def, thunk_def], launch_line}
         end
       end
 
@@ -20063,7 +20109,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {kernels, launch} =
       emit_gpu_cond_chain(st.clauses, st.else_sub, st.outputs, all_nodes, scratch, cg_ctx, 0)
 
-    {kernels |> Enum.reject(&(&1 == "")) |> Enum.join("\n\n"), launch}
+    {flatten_gpu_kernel_defs(kernels), launch}
   end
 
   defp emit_gpu_cond_chain([], else_sub, out_ids, all_nodes, scratch, cg_ctx, depth) do
@@ -20171,7 +20217,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "\n"
       )
 
-    kernels = (ck_list ++ bk_list) |> Enum.reject(&(&1 == "")) |> Enum.join("\n\n")
+    kernels = flatten_gpu_kernel_defs(ck_list ++ bk_list)
     {kernels, launch}
   end
 
@@ -20295,6 +20341,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     do_indent_mojo(rest, :code, indent, true, ["\n" | acc])
   end
 
+  defp do_indent_mojo(<<"\r", rest::binary>>, :code, indent, true, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\r" | acc])
+  end
+
   defp do_indent_mojo(bin, :code, indent, true, acc) do
     do_indent_mojo(bin, :code, indent, false, [indent | acc])
   end
@@ -20307,8 +20357,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
     do_indent_mojo(rest, :code, indent, true, ["\n" | acc])
   end
 
+  defp do_indent_mojo(<<"\r", rest::binary>>, :code, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\r" | acc])
+  end
+
   defp do_indent_mojo(<<"#", rest::binary>>, :code, indent, false, acc) do
     do_indent_mojo(rest, :comment, indent, false, ["#" | acc])
+  end
+
+  defp do_indent_mojo(<<"`", rest::binary>>, :code, indent, false, acc) do
+    do_indent_mojo(rest, :backtick, indent, false, ["`" | acc])
   end
 
   defp do_indent_mojo(<<"\"\"\"", rest::binary>>, :code, indent, false, acc) do
@@ -20339,8 +20397,32 @@ defmodule DarkFlameMaster.Codegen.GPU do
     do_indent_mojo(rest, :code, indent, true, ["\n" | acc])
   end
 
+  defp do_indent_mojo(<<"\r", rest::binary>>, :comment, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\r" | acc])
+  end
+
   defp do_indent_mojo(<<ch, rest::binary>>, :comment, indent, false, acc) do
     do_indent_mojo(rest, :comment, indent, false, [<<ch>> | acc])
+  end
+
+  defp do_indent_mojo(<<"`", rest::binary>>, :backtick, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, false, ["`" | acc])
+  end
+
+  defp do_indent_mojo(<<"\r\n", rest::binary>>, :backtick, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\r\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\n", rest::binary>>, :backtick, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\n" | acc])
+  end
+
+  defp do_indent_mojo(<<"\r", rest::binary>>, :backtick, indent, false, acc) do
+    do_indent_mojo(rest, :code, indent, true, ["\r" | acc])
+  end
+
+  defp do_indent_mojo(<<ch, rest::binary>>, :backtick, indent, false, acc) do
+    do_indent_mojo(rest, :backtick, indent, false, [<<ch>> | acc])
   end
 
   defp do_indent_mojo(<<"\\\r\n", rest::binary>>, :double_quote, indent, false, acc) do

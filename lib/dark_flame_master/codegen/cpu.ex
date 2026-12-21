@@ -1749,8 +1749,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
         emit_fused_scalar_range(st, graph.nodes, "start_idx", "end_idx")
       end
 
+    max_dims = length(graph.dynamic_dims)
+
     range_dim_header =
-      case Ops.used_dim_indices(body) do
+      case body |> Ops.used_dim_indices() |> Enum.filter(&(&1 < max_dims)) do
         [] ->
           "    _ = dims_ptr\n    _ = num_dims"
 
@@ -1764,7 +1766,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
     size_expr = SymDim.to_mojo_int(st.size)
 
     entry_dim_header =
-      case Ops.used_dim_indices(size_expr) do
+      case size_expr |> Ops.used_dim_indices() |> Enum.filter(&(&1 < max_dims)) do
         [] ->
           ""
 
@@ -1908,8 +1910,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
         []
       end
 
+    max_dims = length(graph.dynamic_dims)
+
     dim_header =
-      case Ops.used_dim_indices(joined_body) do
+      case joined_body |> Ops.used_dim_indices() |> Enum.filter(&(&1 < max_dims)) do
         [] ->
           if uses_par_vars? do
             par_bindings
@@ -2579,7 +2583,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
         end
       end)
 
-    label = st.spec.name || st.spec.cpu_symbol
+    label =
+      (st.spec.name || st.spec.cpu_symbol)
+      |> String.replace(~r/[\x00-\x1f\x7f]+/, " ")
+      |> String.trim()
 
     (["    # stage #{st.id}: custom Mojo CPU kernel (#{label})"] ++
        zero_stmts ++ ["    #{kname}(#{call_args})"])

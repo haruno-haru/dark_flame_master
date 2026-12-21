@@ -26,6 +26,46 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
 
       {out_a, out_b}
     end
+
+    defn custom_launch_while_loop(x) do
+      {_, out} =
+        while {i = 0, acc = x}, i < 2 do
+          next_acc = custom_launch_while_step(acc)
+          {i + 1, next_acc}
+        end
+
+      out
+    end
+
+    deftransformp custom_launch_while_step(acc) do
+      DarkFlameMaster.mojo_kernel([acc],
+        name: "launch_cr_bt_while",
+        output: Nx.template({4}, :f32),
+        gpu: """
+        def cr_bt_k(
+            x: Pointer[Float32, MutAnyOrigin],
+            dst: Pointer[Float32, MutAnyOrigin],
+            delta: Int32,
+        ):
+            comptime s = \"\"\"X
+
+
+        def fake():
+        Y\"\"\"
+            var tid = Int(thread_idx.x)
+            if tid < 4:
+                dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(delta) + Float32(s.byte_length())
+        """,
+        gpu_launch:
+          "# cr comment\r" <>
+            "var s_cr = \"A\\\rB\"\r" <>
+            "var `X\"\"\"Y` = 3\n" <>
+            "`X\"\"\"Y` += 1\n" <>
+            "var z = 4\n" <>
+            "ctx[].enqueue_function[cr_bt_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(s_cr.byte_length() + `X\"\"\"Y` + z), grid_dim=1, block_dim=4)",
+        fallback: fn t -> t end
+      )
+    end
   end
 
   defmodule DedupOps do
@@ -940,6 +980,681 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
         )
 
       assert Nx.to_flat_list(got_cond) == [102.0, 211.0]
+    end
+
+    test "isolates custom gpu_launch and custom_def from compiler passes, bounds dim loads, and sanitizes names" do
+      # 1. comptime if + scoped comptime N + multiline string + split comptime header in gpu_launch
+      # must NEVER leak compile_function into _DfmGpuState.__init__
+      comptime_launch_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "launch_comptime_scoped_n",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def copy_k[N: Int](
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              slen: Int32,
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(N) + Float32(slen)
+          """,
+          gpu_launch: """
+          comptime if True:
+              comptime N = 1
+              var s = \"\"\"hello
+              world\"\"\"
+              ctx[].enqueue_function[copy_k[N]](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(s.byte_length()), grid_dim=1, block_dim=4)
+          comptime \\
+          if False:
+              comptime M = 2
+              ctx[].enqueue_function[copy_k[M]](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(0), grid_dim=1, block_dim=4)
+          # _fa_warmed_0 should never leak into _DfmGpuState
+          """,
+          fallback: fn t -> t end
+        )
+      end
+
+      ct_src = DarkFlameMaster.to_mojo(comptime_launch_fn, [Nx.template({4}, :f32)], device: :gpu)
+      refute ct_src =~ "compile_function["
+      refute ct_src =~ "if ctx.api() == \"hip\":"
+      refute ct_src =~ "var _fa_warmed_0:"
+      assert ct_src =~ "                var s = \"\"\"hello\n    world\"\"\"\n"
+
+      # Positive control: managed custom kernel (no raw gpu_launch) still gets HIP precompilation
+      managed_custom_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "managed_hip_precompile",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def managed_k(x: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + 1.0
+          """,
+          grid_dim: 1,
+          block_dim: 4,
+          fallback: fn t -> Nx.add(t, 1.0) end
+        )
+      end
+
+      managed_src =
+        DarkFlameMaster.to_mojo(managed_custom_fn, [Nx.template({4}, :f32)], device: :gpu)
+
+      assert managed_src =~ "if ctx.api() == \"hip\":"
+      assert managed_src =~ "_ = ctx.compile_function[_dfm_custom_gpu_0_managed_k]()"
+
+      # 2. Multiline string containing "comptime if True:" in gpu_launch must NOT suppress caching
+      # or DeviceBuffer elimination on subsequent compiler stages, and surrounding duplicate stages
+      # must still deduplicate cleanly
+      fake_comptime_then_add_fn = fn x ->
+        a = Nx.add(x, 1.0)
+
+        mid =
+          DarkFlameMaster.mojo_kernel([a],
+            name: "launch_fake_comptime_str",
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def passthrough_k(
+                x: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                slen: Int32,
+            ):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(slen)
+            """,
+            gpu_launch: """
+            var s = \"\"\"sample
+            comptime if True:\"\"\"
+            ctx[].enqueue_function[passthrough_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(s.byte_length()), grid_dim=1, block_dim=4)
+            """,
+            fallback: fn t -> t end
+          )
+
+        Nx.add(mid, 1.0)
+      end
+
+      fc_src =
+        DarkFlameMaster.to_mojo(fake_comptime_then_add_fn, [Nx.template({4}, :f32)], device: :gpu)
+
+      assert fc_src =~ "var _fn_0: UInt64"
+      assert fc_src =~ "var _f_0 = ctx.compile_function[_gpu_stage_"
+      refute fc_src =~ ~r/var d_\d+ = DeviceBuffer\[/
+      assert length(Regex.scan(~r/^def _gpu_stage_\d+\(/m, fc_src)) == 1
+      assert length(Regex.scan(~r/_fp_0\[\]/, fc_src)) == 2
+      assert fc_src =~ "            var s = \"\"\"sample\ncomptime if True:\"\"\"\n"
+
+      # 3. String-valued specialization k["abc"]/k["def"] + fake enqueue_function string literal
+      # must NEVER emit corrupted compile_function entries
+      str_spec_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "launch_str_spec",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def copy_k[TAG: StringLiteral](
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              accum: Int32,
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  if accum == 0:
+                      dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(TAG.byte_length())
+                  else:
+                      dst[unsafe_offset=tid] = dst[unsafe_offset=tid] + Float32(TAG.byte_length())
+          """,
+          gpu_launch: """
+          var fake = "enqueue_function[copy_k[UNBOUND]]("
+          _ = fake
+          ctx[].enqueue_function[copy_k["abc"]](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(0), grid_dim=1, block_dim=4)
+          ctx[].enqueue_function[copy_k["def"]](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(1), grid_dim=1, block_dim=4)
+          """,
+          fallback: fn t -> t end
+        )
+      end
+
+      ss_src = DarkFlameMaster.to_mojo(str_spec_fn, [Nx.template({4}, :f32)], device: :gpu)
+      refute ss_src =~ "compile_function["
+      refute ss_src =~ "UNBOUND]()"
+      assert ss_src =~ "enqueue_function[_dfm_custom_gpu_0_copy_k[\"abc\"]]("
+      assert ss_src =~ "enqueue_function[_dfm_custom_gpu_0_copy_k[\"def\"]]("
+
+      # 4. Overloaded def k[N: Int] + def k(...) and local def/var bindings do NOT emit comptime alias
+      overload_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "launch_overload_no_alias",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def k[N: Int](
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              extra: Int32,
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(N) + Float32(extra)
+
+          def k(x: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + 10.0
+          """,
+          gpu_launch: """
+          def local(k: Int) -> Int:
+              return k
+          var g = local(k=1)
+          var x = 2
+          ctx[].enqueue_function[k[3]](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(g + x), grid_dim=1, block_dim=4)
+          """,
+          fallback: fn t -> t end
+        )
+      end
+
+      ov_src = DarkFlameMaster.to_mojo(overload_fn, [Nx.template({4}, :f32)], device: :gpu)
+      refute ov_src =~ "comptime k ="
+      assert ov_src =~ "def _dfm_custom_gpu_0_k[N: Int]("
+
+      # 5. Custom gpu_src containing """X\n\n\ndef fake():\nY""" bypasses split_top_level_gpu_defs
+      # across top-level, :cond, :while, and :scalars thunk paths without losing blank lines
+      multiline_def_gpu = """
+      def def_str_k(x: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+          comptime s = \"\"\"X
+
+
+      def fake():
+      Y\"\"\"
+          var tid = Int(thread_idx.x)
+          if tid < 4:
+              dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(s.byte_length())
+      """
+
+      multiline_def_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "custom_def_multiline_str",
+          output: Nx.template({4}, :f32),
+          gpu: multiline_def_gpu,
+          grid_dim: 1,
+          block_dim: 4,
+          fallback: fn t -> t end
+        )
+      end
+
+      md_src = DarkFlameMaster.to_mojo(multiline_def_fn, [Nx.template({4}, :f32)], device: :gpu)
+      assert md_src =~ "comptime s = \"\"\"X\n\n\ndef fake():\nY\"\"\""
+      refute md_src =~ "comptime s = \"\"\"X\n\ndef fake():\nY\"\"\""
+
+      multiline_def_cond_fn = fn pred, x ->
+        Nx.Defn.Expr.cond(
+          [
+            {pred,
+             DarkFlameMaster.mojo_kernel([x],
+               name: "custom_def_cond_str",
+               output: Nx.template({4}, :f32),
+               gpu: multiline_def_gpu,
+               grid_dim: 1,
+               block_dim: 4,
+               fallback: fn t -> t end
+             )}
+          ],
+          x
+        )
+      end
+
+      md_cond_src =
+        DarkFlameMaster.to_mojo(
+          multiline_def_cond_fn,
+          [Nx.template({}, :u8), Nx.template({4}, :f32)],
+          device: :gpu
+        )
+
+      assert md_cond_src =~ "comptime s = \"\"\"X\n\n\ndef fake():\nY\"\"\""
+
+      multiline_def_scalars_fn = fn x, scale ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "custom_def_scalars_str",
+          scalars: [scale],
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def def_sc_k(
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              s_val: Float32,
+          ):
+              comptime s = \"\"\"X
+
+
+          def fake():
+          Y\"\"\"
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + s_val + Float32(s.byte_length())
+          """,
+          grid_dim: 1,
+          block_dim: 4,
+          fallback: fn t, _s -> t end
+        )
+      end
+
+      md_sc_src =
+        DarkFlameMaster.to_mojo(
+          multiline_def_scalars_fn,
+          [Nx.template({4}, :f32), Nx.template({}, :f32)],
+          device: :gpu
+        )
+
+      assert md_sc_src =~ "comptime s = \"\"\"X\n\n\ndef fake():\nY\"\"\""
+      assert md_sc_src =~ "_ = ctx.compile_function[_dfm_custom_gpu_thunk_"
+
+      # 6a. Standalone \r, backtick identifier containing triple quotes, and gpu_launch in :while
+      cbw_src =
+        DarkFlameMaster.to_mojo(
+          &ScanOps.custom_launch_while_loop/1,
+          [Nx.template({4}, :f32)],
+          device: :gpu
+        )
+
+      assert cbw_src =~ "comptime s = \"\"\"X\n\n\ndef fake():\nY\"\"\""
+      assert cbw_src =~ "                # cr comment\r                var s_cr = \"A\\\rB\"\r"
+      assert cbw_src =~ "                var `X\"\"\"Y` = 3\n                `X\"\"\"Y` += 1\n"
+      assert cbw_src =~ "                var z = 4\n"
+
+      # Non-vacuous used_fa_ids exclusion: FlashDecode stage does not use _fa_warmed_<id>, so
+      # mentioning _fa_warmed_<id> in a custom gpu_launch must NOT emit a spurious field in _DfmGpuState
+      fa_decode_plus_launch = fn q, k, v ->
+        scores = Nx.multiply(Nx.dot(q, [3], [0, 1], k, [3], [0, 1]), 0.125)
+        mx = Nx.reduce_max(scores, axes: [-1], keep_axes: true)
+        ex = Nx.exp(Nx.subtract(scores, mx))
+        probs = Nx.divide(ex, Nx.sum(ex, axes: [-1], keep_axes: true))
+        attn = Nx.dot(probs, [3], [0, 1], v, [2], [0, 1])
+
+        DarkFlameMaster.mojo_kernel([attn],
+          name: "fa_warmed_user_launch",
+          output: Nx.template({1, 4, 1, 64}, :f32),
+          gpu_launch: """
+          # fake _fa_warmed_0 _fa_warmed_1 _fa_warmed_2
+          out_0.enqueue_copy_from(in_0)
+          """,
+          fallback: fn y -> y end
+        )
+      end
+
+      fa_templates = [
+        Nx.template({1, 4, 1, 64}, :f32),
+        Nx.template({1, 4, 64, 64}, :f32),
+        Nx.template({1, 4, 64, 64}, :f32)
+      ]
+
+      fa_graph = DarkFlameMaster.to_graph(fa_decode_plus_launch, fa_templates, device: :gpu)
+      assert Enum.any?(fa_graph.stages, &match?({:flash_attention, _}, &1))
+      fa_src = DarkFlameMaster.Codegen.GPU.generate(fa_graph)
+      refute fa_src =~ ~r/var _fa_warmed_\d+: Atomic\[Int32\]/
+
+      # 6b. Bounded _dim_i loads on GPU (static + non-empty 2-dim dynamic) and CPU (static,
+      # non-empty 2-dim dynamic multistage, and single-stage dfm_entry_range + dfm_entry)
+      static_gpu_dim_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "static_gpu_dim_guard",
+          output: Nx.template({4}, :f32),
+          gpu_launch: """
+          # fake _dim_0 and _dim_999
+          var tag = "_dim_998"
+          _ = tag
+          out_0.enqueue_copy_from(in_0)
+          """,
+          fallback: fn t -> t end
+        )
+      end
+
+      sgd_src =
+        DarkFlameMaster.to_mojo(static_gpu_dim_fn, [Nx.template({4}, :f32)], device: :gpu)
+
+      refute sgd_src =~ "dims_ptr[unsafe_offset="
+      assert sgd_src =~ "_ = dims_ptr"
+
+      dyn2_gpu_fn = fn a, b ->
+        DarkFlameMaster.mojo_kernel([a, b],
+          name: "dyn2_gpu_dim_guard",
+          output: Nx.template(Nx.shape(a), :f32),
+          gpu_launch: """
+          # out-of-range _dim_2 and _dim_999 must never emit dims_ptr loads
+          var tag = "_dim_500"
+          _ = tag
+          out_0.enqueue_copy_from(in_0)
+          """,
+          fallback: fn x, _y -> x end
+        )
+      end
+
+      {dyn2_gpu_graph, _schema} =
+        DarkFlameMaster.Dynamic.build_graph(
+          dyn2_gpu_fn,
+          [DarkFlameMaster.dyn({:n}, :f32), DarkFlameMaster.dyn({:m}, :f32)],
+          device: :gpu
+        )
+
+      assert length(dyn2_gpu_graph.dynamic_dims) == 2
+      dyn2_gpu_src = DarkFlameMaster.Codegen.GPU.generate(dyn2_gpu_graph)
+      assert dyn2_gpu_src =~ "var _dim_0 = dims_ptr[unsafe_offset=0]"
+      assert dyn2_gpu_src =~ "var _dim_1 = dims_ptr[unsafe_offset=1]"
+      refute dyn2_gpu_src =~ "dims_ptr[unsafe_offset=2]"
+      refute dyn2_gpu_src =~ "dims_ptr[unsafe_offset=500]"
+      refute dyn2_gpu_src =~ "dims_ptr[unsafe_offset=999]"
+
+      static_cpu_dim_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "probe _dim_0 _dim_999",
+          output: Nx.template({4}, :f32),
+          cpu: """
+          def cpu_dim_k(x: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+              for i in range(4):
+                  dst[unsafe_offset=i] = x[unsafe_offset=i] + 1.0
+          """,
+          fallback: fn t -> Nx.add(t, 1.0) end
+        )
+      end
+
+      scd_src = DarkFlameMaster.to_mojo(static_cpu_dim_fn, [Nx.template({4}, :f32)], device: :cpu)
+      refute scd_src =~ "dims_ptr[unsafe_offset="
+      assert scd_src =~ "_ = dims_ptr"
+
+      dyn2_cpu_fn = fn a, b ->
+        DarkFlameMaster.mojo_kernel([a, b],
+          name: "probe _dim_2 _dim_999",
+          output: Nx.template(Nx.shape(a), :f32),
+          dynamic_args: [Nx.axis_size(a, 0), Nx.axis_size(b, 0)],
+          cpu: """
+          def cpu_dyn2_k(
+              a: Pointer[Float32, MutAnyOrigin],
+              b: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              n: Int64,
+              m: Int64,
+          ):
+              _ = b
+              _ = m
+              for i in range(Int(n)):
+                  dst[unsafe_offset=i] = a[unsafe_offset=i] + 1.0
+          """,
+          fallback: fn x, _y -> Nx.add(x, 1.0) end
+        )
+      end
+
+      {dyn2_cpu_graph, _schema} =
+        DarkFlameMaster.Dynamic.build_graph(
+          dyn2_cpu_fn,
+          [DarkFlameMaster.dyn({:n}, :f32), DarkFlameMaster.dyn({:m}, :f32)],
+          device: :cpu
+        )
+
+      assert length(dyn2_cpu_graph.dynamic_dims) == 2
+      dyn2_cpu_src = DarkFlameMaster.Codegen.CPU.generate(dyn2_cpu_graph)
+      assert dyn2_cpu_src =~ "var _dim_0 = dims_ptr[unsafe_offset=0]"
+      assert dyn2_cpu_src =~ "var _dim_1 = dims_ptr[unsafe_offset=1]"
+      refute dyn2_cpu_src =~ "dims_ptr[unsafe_offset=2]"
+      refute dyn2_cpu_src =~ "dims_ptr[unsafe_offset=999]"
+
+      # Verify dfm_entry_range and single-stage dfm_entry enforce i < length(graph.dynamic_dims)
+      {range_graph, _schema} =
+        DarkFlameMaster.Dynamic.build_graph(
+          fn a, b -> Nx.add(a, b) end,
+          [DarkFlameMaster.dyn({:n, 1}, :f32), DarkFlameMaster.dyn({1, :m}, :f32)],
+          device: :cpu
+        )
+
+      assert length(range_graph.dynamic_dims) == 2
+      full_range_src = DarkFlameMaster.Codegen.CPU.generate(range_graph)
+      assert full_range_src =~ "@export(\"dfm_entry_range\")"
+      assert length(Regex.scan(~r/var _dim_0 = dims_ptr\[unsafe_offset=0\]/, full_range_src)) == 1
+      assert length(Regex.scan(~r/var _dim_1 = dims_ptr\[unsafe_offset=1\]/, full_range_src)) == 2
+
+      capped_range_src =
+        DarkFlameMaster.Codegen.CPU.generate(%{
+          range_graph
+          | dynamic_dims: [hd(range_graph.dynamic_dims)]
+        })
+
+      assert capped_range_src =~ "@export(\"dfm_entry_range\")"
+
+      assert length(Regex.scan(~r/var _dim_0 = dims_ptr\[unsafe_offset=0\]/, capped_range_src)) ==
+               1
+
+      refute capped_range_src =~ "dims_ptr[unsafe_offset=1]"
+
+      empty_range_src = DarkFlameMaster.Codegen.CPU.generate(%{range_graph | dynamic_dims: []})
+      assert empty_range_src =~ "@export(\"dfm_entry_range\")"
+      refute empty_range_src =~ "dims_ptr[unsafe_offset="
+
+      # 6c. Control-character sanitization (\r, \n, \f, \v, \0, \t, \x7f) in :name (CustomKernel + CPU)
+      ctrl_name_fn = fn x ->
+        DarkFlameMaster.mojo_kernel([x],
+          name: "k\r\ninj\fnext\vtab\tzero\0end\x7fok",
+          output: Nx.template({4}, :f32),
+          cpu: """
+          def ctrl_name_k(x: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+              for i in range(4):
+                  dst[unsafe_offset=i] = x[unsafe_offset=i] + 5.0
+          """,
+          fallback: fn t -> Nx.add(t, 5.0) end
+        )
+      end
+
+      ctrl_src = DarkFlameMaster.to_mojo(ctrl_name_fn, [Nx.template({4}, :f32)], device: :cpu)
+      assert ctrl_src =~ "# stage 0: custom Mojo CPU kernel (k inj next tab zero end ok)\n"
+      refute Regex.match?(~r/[\r\f\x0b\x00\x7f]/, ctrl_src)
+
+      got_ctrl =
+        DarkFlameMaster.jit(ctrl_name_fn, device: :cpu).(
+          Nx.tensor([1.0, 2.0, 3.0, 4.0], type: :f32)
+        )
+
+      assert Nx.to_flat_list(got_ctrl) == [6.0, 7.0, 8.0, 9.0]
+
+      # Defensive sanitization directly in Codegen.CPU even if spec.name bypasses CustomKernel
+      ctrl_graph = DarkFlameMaster.to_graph(ctrl_name_fn, [Nx.template({4}, :f32)], device: :cpu)
+
+      raw_ctrl_stages =
+        Enum.map(ctrl_graph.stages, fn
+          {:custom_kernel, st} ->
+            {:custom_kernel, %{st | spec: %{st.spec | name: "raw\r\n\f\v\0break\x7f"}}}
+
+          other ->
+            other
+        end)
+
+      defensive_cpu_src =
+        DarkFlameMaster.Codegen.CPU.generate(%{ctrl_graph | stages: raw_ctrl_stages})
+
+      assert defensive_cpu_src =~ "# stage 0: custom Mojo CPU kernel (raw break)\n"
+      refute Regex.match?(~r/[\r\f\x0b\x00\x7f]/, defensive_cpu_src)
+    end
+
+    @tag :gpu
+    test "executes isolated custom gpu_launch, custom_def, overloads, backtick, CR, and while on GPU" do
+      x = Nx.tensor([1.0, 2.0, 3.0, 4.0], type: :f32)
+
+      # 1. comptime if True + comptime N = 1 + multiline string + copy_k[N]
+      comptime_live_fn = fn t ->
+        DarkFlameMaster.mojo_kernel([t],
+          name: "gpu_live_comptime_scoped",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def copy_k[N: Int](
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              slen: Int32,
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(N) + Float32(slen)
+          """,
+          gpu_launch: """
+          comptime if True:
+              comptime N = 1
+              var s = \"\"\"hello
+              world\"\"\"
+              ctx[].enqueue_function[copy_k[N]](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(s.byte_length()), grid_dim=1, block_dim=4)
+          """,
+          fallback: fn y -> y end
+        )
+      end
+
+      # "hello\n    world" = 15 bytes, N = 1 -> +16
+      assert Nx.to_flat_list(DarkFlameMaster.jit(comptime_live_fn, device: :gpu).(x)) ==
+               [17.0, 18.0, 19.0, 20.0]
+
+      # 2. Fake "comptime if True:" multiline string followed by cached Nx.add
+      fake_ct_live_fn = fn t ->
+        mid =
+          DarkFlameMaster.mojo_kernel([t],
+            name: "gpu_live_fake_comptime_add",
+            output: Nx.template({4}, :f32),
+            gpu: """
+            def add_len_k(
+                x: Pointer[Float32, MutAnyOrigin],
+                dst: Pointer[Float32, MutAnyOrigin],
+                slen: Int32,
+            ):
+                var tid = Int(thread_idx.x)
+                if tid < 4:
+                    dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(slen)
+            """,
+            gpu_launch: """
+            var s = \"\"\"sample
+            comptime if True:\"\"\"
+            ctx[].enqueue_function[add_len_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(s.byte_length()), grid_dim=1, block_dim=4)
+            """,
+            fallback: fn y -> y end
+          )
+
+        Nx.add(mid, 2.0)
+      end
+
+      # "sample\ncomptime if True:" = 24 bytes, +2.0 -> +26
+      assert Nx.to_flat_list(DarkFlameMaster.jit(fake_ct_live_fn, device: :gpu).(x)) ==
+               [27.0, 28.0, 29.0, 30.0]
+
+      # 3. String-valued specialization k["abc"] & k["def"] + fake enqueue_function string
+      str_spec_live_fn = fn t ->
+        DarkFlameMaster.mojo_kernel([t],
+          name: "gpu_live_str_spec",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def copy_k[TAG: StringLiteral](
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              accum: Int32,
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  if accum == 0:
+                      dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(TAG.byte_length())
+                  else:
+                      dst[unsafe_offset=tid] = dst[unsafe_offset=tid] + Float32(TAG.byte_length())
+          """,
+          gpu_launch: """
+          var fake = "enqueue_function[copy_k[UNBOUND]]("
+          _ = fake
+          ctx[].enqueue_function[copy_k["abc"]](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(0), grid_dim=1, block_dim=4)
+          ctx[].enqueue_function[copy_k["def"]](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(1), grid_dim=1, block_dim=4)
+          """,
+          fallback: fn y -> y end
+        )
+      end
+
+      assert Nx.to_flat_list(DarkFlameMaster.jit(str_spec_live_fn, device: :gpu).(x)) ==
+               [7.0, 8.0, 9.0, 10.0]
+
+      # 4. Overloaded def k[N: Int] + def k(...), def local(k: Int), local def k(), and local var k
+      overload_live_fn = fn t ->
+        DarkFlameMaster.mojo_kernel([t],
+          name: "gpu_live_overload_and_local",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def k[N: Int](
+              x: Pointer[Float32, MutAnyOrigin],
+              dst: Pointer[Float32, MutAnyOrigin],
+              extra: Int32,
+          ):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(N) + Float32(extra)
+
+          def k(x: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + 10.0
+          """,
+          gpu_launch: """
+          def local(k: Int) -> Int:
+              return k
+          var g = local(k=1)
+          var x = 2
+          ctx[].enqueue_function[k[3]](in_0.unsafe_ptr(), out_0.unsafe_ptr(), Int32(g + x), grid_dim=1, block_dim=4)
+          """,
+          fallback: fn y -> y end
+        )
+      end
+
+      assert Nx.to_flat_list(DarkFlameMaster.jit(overload_live_fn, device: :gpu).(x)) ==
+               [7.0, 8.0, 9.0, 10.0]
+
+      local_def_k_fn = fn t ->
+        DarkFlameMaster.mojo_kernel([t],
+          name: "gpu_live_local_def_k",
+          output: Nx.template({4}, :f32),
+          gpu: "def k():\n    pass",
+          gpu_launch: "def k():\n    pass\nk()\nout_0.enqueue_copy_from(in_0)",
+          fallback: fn y -> y end
+        )
+      end
+
+      assert Nx.to_flat_list(DarkFlameMaster.jit(local_def_k_fn, device: :gpu).(x)) ==
+               [1.0, 2.0, 3.0, 4.0]
+
+      local_var_k_fn = fn t ->
+        DarkFlameMaster.mojo_kernel([t],
+          name: "gpu_live_local_var_k",
+          output: Nx.template({4}, :f32),
+          gpu: "def k():\n    pass",
+          gpu_launch: "var k = 1\n_ = k\nout_0.enqueue_copy_from(in_0)",
+          fallback: fn y -> y end
+        )
+      end
+
+      assert Nx.to_flat_list(DarkFlameMaster.jit(local_var_k_fn, device: :gpu).(x)) ==
+               [1.0, 2.0, 3.0, 4.0]
+
+      # 5. Custom gpu_src multiline string """X\n\n\ndef fake():\nY""" exact byte_length() == 17
+      custom_def_live_fn = fn t ->
+        DarkFlameMaster.mojo_kernel([t],
+          name: "gpu_live_custom_def_str",
+          output: Nx.template({4}, :f32),
+          gpu: """
+          def def_str_k(x: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+              comptime s = \"\"\"X
+
+
+          def fake():
+          Y\"\"\"
+              var tid = Int(thread_idx.x)
+              if tid < 4:
+                  dst[unsafe_offset=tid] = x[unsafe_offset=tid] + Float32(s.byte_length())
+          """,
+          grid_dim: 1,
+          block_dim: 4,
+          fallback: fn y -> y end
+        )
+      end
+
+      assert Nx.to_flat_list(DarkFlameMaster.jit(custom_def_live_fn, device: :gpu).(x)) ==
+               [18.0, 19.0, 20.0, 21.0]
+
+      # 6. Standalone \r, backtick identifier `X"""Y`, custom_def multiline string, and gpu_launch inside :while on live GPU
+      # Each iteration adds s_cr(2) + `X"""Y`(4) + z(4) + s(17) = 27 -> 2 iterations = +54
+      assert Nx.to_flat_list(
+               DarkFlameMaster.jit(&ScanOps.custom_launch_while_loop/1, device: :gpu).(x)
+             ) == [55.0, 56.0, 57.0, 58.0]
     end
   end
 
