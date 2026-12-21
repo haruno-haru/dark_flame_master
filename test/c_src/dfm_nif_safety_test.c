@@ -123,6 +123,12 @@ static int g_stall_active = 0;
 static int g_stall_entered = 0;
 static uint64_t g_stall_target_ctx = 0; /* 0 = stall any ctx; non-zero = stall only matching ctx */
 static DfmGpuDevice *g_stall_probe_dev = NULL; /* optional: read streams[0]->completed_seq while stalled */
+static _Atomic int g_stall_probe_read_done = 0;
+
+/* Optional buf_destroy observer proving total_tracked_bytes remains accounted during destruction. */
+static DfmGpuDevice *g_mock_destroy_watch_dev = NULL;
+static int64_t g_mock_destroy_min_tracked = 0;
+static _Atomic uint64_t g_mock_destroy_watch_hits = 0;
 
 static int wait_for_stall_entered(int timeout_ms) {
     int64_t deadline = dfm_monotonic_ns() + (int64_t)timeout_ms * 1000000LL;
@@ -164,9 +170,11 @@ static int32_t mock_ctx_sync(uint64_t ctx) {
         while (g_stall_active) {
             pthread_cond_wait(&g_stall_cond, &g_stall_lock);
         }
-        if (g_stall_probe_dev != NULL && g_stall_probe_dev->streams[0] != NULL) {
-            /* Touch sibling stream[0]->completed_seq while stopping to verify ASan/TSan safety. */
+        if (g_stall_probe_dev != NULL) {
+            /* Unconditionally touch sibling stream[0]->completed_seq while stopping to verify ASan/TSan safety. */
+            assert(g_stall_probe_dev->streams[0] != NULL);
             (void)atomic_load_explicit(&g_stall_probe_dev->streams[0]->completed_seq, memory_order_acquire);
+            atomic_store_explicit(&g_stall_probe_read_done, 1, memory_order_release);
         }
     }
     pthread_mutex_unlock(&g_stall_lock);
@@ -188,6 +196,15 @@ static uint64_t mock_buf_alloc(uint64_t ctx, int64_t nbytes) {
 static uint64_t mock_buf_wrap_host(uint64_t ctx, uint64_t ptr, int64_t nbytes) {
     (void)ctx; (void)ptr; (void)nbytes;
     return atomic_fetch_add_explicit(&g_mock_next_buf, 1, memory_order_relaxed);
+}
+
+static uint64_t mock_buf_wrap_device(uint64_t ctx, uint64_t ptr, int64_t nbytes) {
+    (void)ctx; (void)ptr; (void)nbytes;
+    return atomic_fetch_add_explicit(&g_mock_next_buf, 1, memory_order_relaxed);
+}
+
+static uint64_t mock_buf_device_ptr(uint64_t buf_addr) {
+    return buf_addr;
 }
 
 static int32_t mock_buf_upload(uint64_t ctx, uint64_t buf_addr, uint64_t host_addr, int64_t nbytes, int32_t do_sync) {
@@ -263,6 +280,11 @@ static int32_t mock_buf_to_host_offset(
 
 static int32_t mock_buf_destroy(uint64_t addr) {
     (void)addr;
+    if (g_mock_destroy_watch_dev != NULL) {
+        int64_t cur_tracked = tracked_total_bytes(g_mock_destroy_watch_dev);
+        assert(cur_tracked >= g_mock_destroy_min_tracked);
+        atomic_fetch_add_explicit(&g_mock_destroy_watch_hits, 1, memory_order_relaxed);
+    }
     if (atomic_load_explicit(&g_mock_check_worker_tid, memory_order_acquire) != 0) {
         if (!pthread_equal(pthread_self(), g_mock_expected_worker_tid)) {
             atomic_fetch_add_explicit(&g_mock_off_worker_destroys, 1, memory_order_relaxed);
@@ -330,6 +352,8 @@ static DfmGpuDevice *make_mock_device_ex(int pinned_mode, int max_streams, int u
     d->mem_info = mock_mem_info;
     d->buf_alloc = mock_buf_alloc;
     d->buf_wrap_host = mock_buf_wrap_host;
+    d->buf_wrap_device = mock_buf_wrap_device;
+    d->buf_device_ptr = mock_buf_device_ptr;
     d->buf_upload = mock_buf_upload;
     d->buf_to_host = mock_buf_to_host;
     d->buf_destroy = mock_buf_destroy;
@@ -346,7 +370,6 @@ static DfmGpuDevice *make_mock_device_ex(int pinned_mode, int max_streams, int u
     snprintf(d->device_api, sizeof(d->device_api), "cuda");
     d->empty_buf_addr = mock_buf_alloc(0, 1);
     atomic_init(&d->num_streams, 0);
-    atomic_init(&d->pooled_bytes_atomic, 0);
     atomic_init(&d->memory_limit, 0);
     atomic_init(&d->cache_limit, 0);
     atomic_init(&d->pinned_staging_threshold, DFM_PINNED_STAGING_DEFAULT_THRESHOLD);
@@ -707,6 +730,161 @@ static void test_inline_fallback_dlpack_no_lock_deadlock(void) {
     enif_free_env(fenv);
     atomic_store_explicit(&d->memory_limit, 0, memory_order_relaxed);
 
+    /* Case E3: Zero-copy FROM_POINTER / FROM_DLPACK under tight memory_limit MUST NOT force ctx_sync. */
+    {
+        submit_inline_sync(d, s0);
+        flush_pool(d);
+        assert(tracked_total_bytes(d) == 0);
+        atomic_store_explicit(&d->memory_limit, 4096, memory_order_relaxed);
+        atomic_store_explicit(&s0->submitted_seq, 9, memory_order_relaxed);
+        atomic_store_explicit(&s0->completed_seq, 8, memory_order_relaxed);
+        DfmGpuBacking *inflight_e3 = make_backing(d, mock_buf_alloc(0, 4096), malloc(4096), NULL, 4096, 0, 9);
+        atomic_fetch_add_explicit(&d->total_tracked_bytes, 4096, memory_order_release);
+        commit_backing_telemetry(d, 4096);
+        pthread_mutex_lock(&d->retire_lock);
+        backing_unref_locked(d, inflight_e3);
+        pthread_mutex_unlock(&d->retire_lock);
+
+        void *aligned_host = NULL;
+        int pm_rc = posix_memalign(&aligned_host, 4096, 4096);
+        assert(pm_rc == 0 && aligned_host != NULL);
+        memset(aligned_host, 0x22, 4096);
+
+        uint64_t syncs_before = atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_relaxed);
+
+        /* Aligned unified FROM_POINTER with copy_if_unaligned=1 is zero-copy (est_alloc == 0). */
+        ErlNifEnv *penv = enif_alloc_env();
+        DfmGpuJob *pjob = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        enif_keep_resource(d);
+        pjob->kind = DFM_JOB_FROM_POINTER;
+        pjob->dev = d;
+        pjob->env = enif_alloc_env();
+        pjob->ref = mock_term(&g_mock_ref_node);
+        pjob->u.from_ptr.addr = (uint64_t)(uintptr_t)aligned_host;
+        pjob->u.from_ptr.nbytes = 4096;
+        pjob->u.from_ptr.writable = 0;
+        pjob->u.from_ptr.copy_if_unaligned = 1;
+        ERL_NIF_TERM prep = dfm_gpu_submit_job(penv, s0, pjob);
+        got_tpl = enif_get_tuple(penv, prep, &arity, &elems);
+        assert(got_tpl && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+        assert(atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_relaxed) == syncs_before);
+        enif_free_env(penv);
+
+        /* Aligned unified kDLCPU FROM_DLPACK with copy flags set is zero-copy (est_alloc == 0). */
+        ReentrantDeleterCtx e3_ctx = {
+            .stream = s0, .dev = d, .cascade_owned = NULL, .cascade_dlpack = NULL,
+            .reenter_sync = 0, .calls = 0, .inline_lock_was_free = 0
+        };
+        DLManagedTensor *e3_dlm = (DLManagedTensor *)calloc(1, sizeof(DLManagedTensor));
+        e3_dlm->manager_ctx = &e3_ctx;
+        e3_dlm->deleter = reentrant_dlpack_deleter;
+        ErlNifEnv *dlenv = enif_alloc_env();
+        DfmGpuJob *dljob = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        enif_keep_resource(d);
+        dljob->kind = DFM_JOB_FROM_DLPACK;
+        dljob->dev = d;
+        dljob->env = enif_alloc_env();
+        dljob->ref = mock_term(&g_mock_ref_node);
+        dljob->u.from_dlpack.cap = NULL;
+        dljob->u.from_dlpack.dlm = e3_dlm;
+        dljob->u.from_dlpack.versioned = 0;
+        dljob->u.from_dlpack.eff_addr = (uint64_t)(uintptr_t)aligned_host;
+        dljob->u.from_dlpack.nbytes = 4096;
+        dljob->u.from_dlpack.dl_device_type = kDLCPU;
+        dljob->u.from_dlpack.type_code = kDLFloat;
+        dljob->u.from_dlpack.bits = 32;
+        dljob->u.from_dlpack.ndim = 1;
+        dljob->u.from_dlpack.shape[0] = 1024;
+        dljob->u.from_dlpack.copy_if_unaligned = 1;
+        dljob->u.from_dlpack.copy_if_host = 1;
+        ERL_NIF_TERM dlrep = dfm_gpu_submit_job(dlenv, s0, dljob);
+        got_tpl = enif_get_tuple(dlenv, dlrep, &arity, &elems);
+        assert(got_tpl && arity == 5 && enif_is_identical(elems[0], g_atoms.ok));
+        assert(atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_relaxed) == syncs_before);
+        enif_free_env(dlenv);
+
+        /* Zero-copy kDLCUDA FROM_DLPACK with copy flags set also MUST NOT force ctx_sync. */
+        ReentrantDeleterCtx e3_cuda_ctx = {
+            .stream = s0, .dev = d, .cascade_owned = NULL, .cascade_dlpack = NULL,
+            .reenter_sync = 0, .calls = 0, .inline_lock_was_free = 0
+        };
+        DLManagedTensor *e3_cuda_dlm = (DLManagedTensor *)calloc(1, sizeof(DLManagedTensor));
+        e3_cuda_dlm->manager_ctx = &e3_cuda_ctx;
+        e3_cuda_dlm->deleter = reentrant_dlpack_deleter;
+        ErlNifEnv *cenv = enif_alloc_env();
+        DfmGpuJob *cjob = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        enif_keep_resource(d);
+        cjob->kind = DFM_JOB_FROM_DLPACK;
+        cjob->dev = d;
+        cjob->env = enif_alloc_env();
+        cjob->ref = mock_term(&g_mock_ref_node);
+        cjob->u.from_dlpack.cap = NULL;
+        cjob->u.from_dlpack.dlm = e3_cuda_dlm;
+        cjob->u.from_dlpack.versioned = 0;
+        cjob->u.from_dlpack.eff_addr = 0x100000ULL;
+        cjob->u.from_dlpack.nbytes = 4096;
+        cjob->u.from_dlpack.dl_device_type = kDLCUDA;
+        cjob->u.from_dlpack.type_code = kDLFloat;
+        cjob->u.from_dlpack.bits = 32;
+        cjob->u.from_dlpack.ndim = 1;
+        cjob->u.from_dlpack.shape[0] = 1024;
+        cjob->u.from_dlpack.copy_if_unaligned = 1;
+        cjob->u.from_dlpack.copy_if_host = 1;
+        ERL_NIF_TERM crep = dfm_gpu_submit_job(cenv, s0, cjob);
+        got_tpl = enif_get_tuple(cenv, crep, &arity, &elems);
+        assert(got_tpl && arity == 5 && enif_is_identical(elems[0], g_atoms.ok));
+        assert(atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_relaxed) == syncs_before);
+        enif_free_env(cenv);
+
+        submit_inline_sync(d, s0);
+        assert(e3_ctx.calls == 1 && e3_cuda_ctx.calls == 1);
+        free(aligned_host);
+        flush_pool(d);
+        atomic_store_explicit(&d->memory_limit, 0, memory_order_relaxed);
+        assert_accounting_balanced(d);
+    }
+
+    /* Case F: Unpinned inline DFM_JOB_CLEAR_CACHE flushes pool again after DLPack deleter cascade. */
+    {
+        submit_inline_sync(d, s0);
+        flush_pool(d);
+        atomic_store_explicit(&d->cache_limit, 64 * 1024 * 1024, memory_order_relaxed);
+        DfmGpuBacking *casc_owned = make_backing(d, mock_buf_alloc(0, 4096), malloc(4096), NULL, 4096, -1, 0);
+        atomic_fetch_add_explicit(&d->total_tracked_bytes, 4096, memory_order_release);
+        commit_backing_telemetry(d, 4096);
+        ReentrantDeleterCtx clear_ctx = {
+            .stream = s0, .dev = d, .cascade_owned = casc_owned, .cascade_dlpack = NULL,
+            .reenter_sync = 0, .calls = 0, .inline_lock_was_free = 0
+        };
+        DLManagedTensor *clear_dlm = (DLManagedTensor *)calloc(1, sizeof(DLManagedTensor));
+        clear_dlm->manager_ctx = &clear_ctx;
+        clear_dlm->deleter = reentrant_dlpack_deleter;
+        DfmGpuBacking *clear_dl = make_backing_ex(
+            d, mock_buf_alloc(0, 4096), NULL, NULL, 4096,
+            DFM_BACKING_DLPACK, 0, clear_dlm, 0, -1, 0
+        );
+        pthread_mutex_lock(&d->retire_lock);
+        backing_unref_locked(d, clear_dl);
+        pthread_mutex_unlock(&d->retire_lock);
+
+        ErlNifEnv *clenv = enif_alloc_env();
+        DfmGpuJob *cljob = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        enif_keep_resource(d);
+        cljob->kind = DFM_JOB_CLEAR_CACHE;
+        cljob->dev = d;
+        cljob->env = enif_alloc_env();
+        cljob->ref = mock_term(&g_mock_ref_node);
+        ERL_NIF_TERM clrep = dfm_gpu_submit_job(clenv, s0, cljob);
+        assert(enif_is_identical(clrep, g_atoms.ok));
+        assert(clear_ctx.calls == 1 && clear_ctx.inline_lock_was_free == 1);
+        /* Cascaded owned backing MUST NOT remain pooled after DFM_JOB_CLEAR_CACHE! */
+        assert(d->pool_count == 0 && d->pool_bytes == 0);
+        assert(tracked_total_bytes(d) == 0);
+        assert_accounting_balanced(d);
+        enif_free_env(clenv);
+        atomic_store_explicit(&d->cache_limit, 0, memory_order_relaxed);
+    }
+
     /* Case C2: >8-deep (depth 12) cascade left on d->retired drains cleanly during teardown. */
     ReentrantDeleterCtx td_ctxs[12];
     memset(td_ctxs, 0, sizeof(td_ctxs));
@@ -737,7 +915,7 @@ static void test_inline_fallback_dlpack_no_lock_deadlock(void) {
     printf("PASS: test_inline_fallback_dlpack_no_lock_deadlock\n");
 }
 
-/* ---------------- Test 2: DirtyCpu pre-alloc OOM + legacy ABI-11 deferred drain ---------------- */
+/* ---------------- Test 2: DirtyCpu pre-alloc OOM + legacy deferred-queue drain ---------------- */
 
 static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
     /* Subtest 2A: nif_gpu_from_binary_dirty_cpu pre-allocates before popping from d->pool. */
@@ -830,7 +1008,7 @@ static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
     assert(atomic_load_explicit(&d->retired_bytes, memory_order_relaxed) == ab);
     destroy_mock_device(d);
 
-    /* Subtest 2B: Legacy ABI-11 hot-upgrade drain of deferred_inline + deferred_bufs + pool_needs_trim. */
+    /* Subtest 2B: Legacy deferred_inline + deferred_bufs + pool_needs_trim drain on ABI-12 worker. */
     atomic_store_explicit(&g_mock_buf_destroys, 0, memory_order_relaxed);
     atomic_store_explicit(&g_mock_off_worker_destroys, 0, memory_order_relaxed);
     DfmGpuDevice *d2 = make_mock_device(/*pinned=*/1, /*max_streams=*/1);
@@ -899,6 +1077,87 @@ static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
     assert(d3->slab_count == 0 && d3->slabs == NULL);
     assert_accounting_balanced(d3);
     destroy_mock_device(d3);
+
+    /* Subtest 2D: total_tracked_bytes stays accounted until buf_destroy finishes across all pool paths. */
+    {
+        DfmGpuDevice *d4 = make_mock_device_ex(/*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/0);
+        DfmGpuStream *s4 = d4->streams[0];
+        g_mock_destroy_watch_dev = d4;
+
+        /* 1. pool_push_idle with cap <= 0 must still account alloc_bytes inside buf_destroy. */
+        atomic_store_explicit(&d4->cache_limit, 0, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d4->total_tracked_bytes, 4096, memory_order_release);
+        g_mock_destroy_min_tracked = 4096;
+        atomic_store_explicit(&g_mock_destroy_watch_hits, 0, memory_order_relaxed);
+        pool_push_idle(d4, mock_buf_alloc(0, 4096), NULL, NULL, 4096);
+        assert(atomic_load_explicit(&g_mock_destroy_watch_hits, memory_order_relaxed) == 1);
+        assert(tracked_total_bytes(d4) == 0);
+        assert_accounting_balanced(d4);
+
+        /* 2. pool_push_idle eviction must keep evicted bytes accounted during buf_destroy. */
+        atomic_store_explicit(&d4->cache_limit, 4096, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d4->total_tracked_bytes, 4096, memory_order_release);
+        pool_push_idle(d4, mock_buf_alloc(0, 4096), NULL, NULL, 4096);
+        atomic_fetch_add_explicit(&d4->total_tracked_bytes, 4096, memory_order_release);
+        /* Incoming 4096 + evicted 4096 = 8192 must still be accounted while evicted destroys! */
+        g_mock_destroy_min_tracked = 8192;
+        atomic_store_explicit(&g_mock_destroy_watch_hits, 0, memory_order_relaxed);
+        pool_push_idle(d4, mock_buf_alloc(0, 4096), NULL, NULL, 4096);
+        assert(atomic_load_explicit(&g_mock_destroy_watch_hits, memory_order_relaxed) == 1);
+        assert(tracked_total_bytes(d4) == 4096 && d4->pool_count == 1 && d4->pool_bytes == 4096);
+        assert_accounting_balanced(d4);
+
+        /* 3. trim_pool_to_limit must keep evicted bytes accounted during buf_destroy. */
+        atomic_store_explicit(&d4->cache_limit, 0, memory_order_relaxed);
+        g_mock_destroy_min_tracked = 4096;
+        atomic_store_explicit(&g_mock_destroy_watch_hits, 0, memory_order_relaxed);
+        trim_pool_to_limit(d4);
+        assert(atomic_load_explicit(&g_mock_destroy_watch_hits, memory_order_relaxed) == 1);
+        assert(tracked_total_bytes(d4) == 0 && d4->pool_count == 0);
+        assert_accounting_balanced(d4);
+
+        /* 4. flush_pool must keep evicted bytes accounted during buf_destroy. */
+        atomic_store_explicit(&d4->cache_limit, 65536, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d4->total_tracked_bytes, 4096, memory_order_release);
+        pool_push_idle(d4, mock_buf_alloc(0, 4096), NULL, NULL, 4096);
+        g_mock_destroy_min_tracked = 4096;
+        atomic_store_explicit(&g_mock_destroy_watch_hits, 0, memory_order_relaxed);
+        flush_pool(d4);
+        assert(atomic_load_explicit(&g_mock_destroy_watch_hits, memory_order_relaxed) == 1);
+        assert(tracked_total_bytes(d4) == 0 && d4->pool_count == 0);
+        assert_accounting_balanced(d4);
+
+        /* 5. pool_acquire_buf eviction under memory_limit must keep evicted + new reservation accounted during destroy. */
+        atomic_store_explicit(&d4->memory_limit, 8192, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d4->total_tracked_bytes, 4096, memory_order_release);
+        pool_push_idle(d4, mock_buf_alloc(0, 4096), NULL, NULL, 4096);
+        /* Request fresh 8192B: evicts 4096B and reserves 8192B before destroying 4096B -> >= 12288 during destroy! */
+        g_mock_destroy_min_tracked = 12288;
+        atomic_store_explicit(&g_mock_destroy_watch_hits, 0, memory_order_relaxed);
+        void *acq_host = NULL;
+        DfmMetalSlab *acq_slab = NULL;
+        int oom_hard = 0;
+        uint64_t acq_addr = pool_acquire_buf(s4, 8192, 0, 1, &acq_host, &acq_slab, &oom_hard, NULL);
+        assert(acq_addr != 0 && oom_hard == 0);
+        assert(atomic_load_explicit(&g_mock_destroy_watch_hits, memory_order_relaxed) == 1);
+        assert(tracked_total_bytes(d4) == 8192);
+        assert(atomic_load_explicit(&d4->inflight_upload_bytes, memory_order_acquire) == 8192);
+        assert_accounting_balanced(d4);
+
+        /* Clean up acquired buffer via pool_push_idle (cap=0 -> destroy with min_tracked=8192). */
+        atomic_store_explicit(&d4->cache_limit, 0, memory_order_relaxed);
+        g_mock_destroy_min_tracked = 8192;
+        atomic_store_explicit(&g_mock_destroy_watch_hits, 0, memory_order_relaxed);
+        pool_push_idle(d4, acq_addr, acq_host, acq_slab, 8192);
+        atomic_fetch_sub_explicit(&d4->inflight_upload_bytes, 8192, memory_order_relaxed);
+        assert(atomic_load_explicit(&g_mock_destroy_watch_hits, memory_order_relaxed) == 1);
+        assert(tracked_total_bytes(d4) == 0);
+        assert_accounting_balanced(d4);
+
+        g_mock_destroy_watch_dev = NULL;
+        g_mock_destroy_min_tracked = 0;
+        destroy_mock_device(d4);
+    }
 
     printf("PASS: test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain\n");
 }
@@ -973,12 +1232,14 @@ static void test_preload_runtime_oom_and_taint(void) {
         memset(cmds_buf, 0, sizeof(cmds_buf));
         struct load_command lc = { .cmd = LC_UUID, .cmdsize = 8 };
         memcpy(cmds_buf, &lc, sizeof(lc));
-        assert(verify_macho_cmds(&bad_hdr, cmds_buf) == 0);
+        int macho_rc1 = verify_macho_cmds(&bad_hdr, cmds_buf);
+        assert(macho_rc1 == 0);
         /* 4-byte-only cmdsize alignment on 64-bit Mach-O -> MUST reject. */
         bad_hdr.sizeofcmds = 12;
         lc.cmdsize = 12;
         memcpy(cmds_buf, &lc, sizeof(lc));
-        assert(verify_macho_cmds(&bad_hdr, cmds_buf) == 0);
+        int macho_rc2 = verify_macho_cmds(&bad_hdr, cmds_buf);
+        assert(macho_rc2 == 0);
     }
 #endif
 
@@ -1023,7 +1284,8 @@ static void test_preload_runtime_oom_and_taint(void) {
             assert(atomic_load_explicit(&rt->tainted, memory_order_acquire) == 0);
             assert(atomic_load_explicit(&rt->locked, memory_order_acquire) == 0);
             assert(rt->lib_count == 0);
-            assert(dlopen(so_path_a, RTLD_NOLOAD) == NULL);
+            void *noload_h = dlopen(so_path_a, RTLD_NOLOAD | RTLD_NOW);
+            assert(noload_h == NULL);
             saw_oom++;
         } else {
             int got_inner = enif_get_tuple(env, elems[1], &inner_arity, &inner);
@@ -1033,6 +1295,10 @@ static void test_preload_runtime_oom_and_taint(void) {
             assert(atomic_load_explicit(&rt->locked, memory_order_acquire) == 0);
             assert(rt->lib_count == 1);
             assert(rt->sha != NULL && memcmp(rt->sha, sha1, 64) == 0);
+            void *loaded_h = dlopen(so_path_a, RTLD_NOLOAD | RTLD_NOW);
+            assert(loaded_h != NULL);
+            int dl_rc = dlclose(loaded_h);
+            assert(dl_rc == 0);
             saw_dlopen_taint++;
             enif_free_env(env);
             break;
@@ -1144,9 +1410,13 @@ static void test_preload_runtime_oom_and_taint(void) {
         assert(verified_a == 1);
     }
 
-    /* 3D-2: Post-scan missing-base error (passing duplicate basename via hardlink or unmapped alias) taints cleanly. */
+    /* 3D-2: Post-scan missing-base error (duplicate basename leaves found[2]==0) taints & preserves (dev, ino). */
     {
-        /* Pass [so_path_a, so_path_b, so_path_a] with duplicate basename -> post-scan fails on duplicate/missing found[2]. */
+        struct stat st_a, st_b;
+        int src_a = stat(so_path_a, &st_a);
+        int src_b = stat(so_path_b, &st_b);
+        assert(src_a == 0 && src_b == 0);
+
         ErlNifEnv *env = enif_alloc_env();
         ERL_NIF_TERM arr[3] = {
             make_test_bin(env, so_path_a),
@@ -1161,8 +1431,24 @@ static void test_preload_runtime_oom_and_taint(void) {
         assert(got_tpl && arity == 2 && enif_is_identical(elems[0], g_atoms.error));
         int got_inner = enif_get_tuple(env, elems[1], &inner_arity, &inner);
         assert(got_inner && inner_arity == 2 && enif_is_identical(inner[0], g_atoms.foreign_runtime));
+        ErlNifBinary diag_bin;
+        int got_diag = enif_inspect_binary(env, inner[1], &diag_bin);
+        const char *exp_diag = "preloaded Mojo runtime library not found in OS dynamic loader table";
+        assert(got_diag && diag_bin.size == strlen(exp_diag) &&
+               memcmp(diag_bin.data, exp_diag, diag_bin.size) == 0);
         assert(atomic_load_explicit(&rt->tainted, memory_order_acquire) == 1);
         assert(atomic_load_explicit(&rt->locked, memory_order_acquire) == 0);
+        int found_a = 0, found_b = 0;
+        for (size_t i = 0; i < rt->lib_count; i++) {
+            if (rt->basenames[i] && strcmp(rt->basenames[i], "libdfm_dummy_rt_a.so") == 0) {
+                assert(rt->devs[i] == st_a.st_dev && rt->inos[i] == st_a.st_ino);
+                found_a = 1;
+            } else if (rt->basenames[i] && strcmp(rt->basenames[i], "libdfm_dummy_rt_b.so") == 0) {
+                assert(rt->devs[i] == st_b.st_dev && rt->inos[i] == st_b.st_ino);
+                found_b = 1;
+            }
+        }
+        assert(found_a == 1 && found_b == 1);
         enif_free_env(env);
     }
 
@@ -1242,9 +1528,25 @@ static void test_create_stream_oom_no_slot_burn(void) {
 
 /* ---------------- Test 5: Teardown retention, atexit >16 OOM batching, multi-stream dtor ---------------- */
 
-static void *delayed_unstall_thread(void *arg) {
-    int delay_ms = *(int *)arg;
-    struct timespec ts = { .tv_sec = delay_ms / 1000, .tv_nsec = (long)(delay_ms % 1000) * 1000000L };
+typedef struct {
+    DfmGpuDevice *dm;
+    _Atomic int s0_exited_before_unstall;
+} Stream0ExitUnstallCtx;
+
+static void *wait_stream0_exit_and_unstall_thread(void *arg) {
+    Stream0ExitUnstallCtx *ctx = (Stream0ExitUnstallCtx *)arg;
+    int64_t deadline = dfm_monotonic_ns() + 5000LL * 1000000LL;
+    /* Deterministically wait until stream 0 worker has exited while stream 1 remains stalled. */
+    while (atomic_load_explicit(&ctx->dm->streams[0]->worker_exited, memory_order_acquire) == 0) {
+        if (dfm_monotonic_ns() >= deadline) break;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    if (atomic_load_explicit(&ctx->dm->streams[0]->worker_exited, memory_order_acquire) != 0) {
+        atomic_store_explicit(&ctx->s0_exited_before_unstall, 1, memory_order_release);
+    }
+    /* Brief beat so dfm_gpu_ctx_dtor finishes wait(stream 0) and is actively waiting on stream 1. */
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 5000000L };
     nanosleep(&ts, NULL);
     pthread_mutex_lock(&g_stall_lock);
     g_stall_active = 0;
@@ -1399,10 +1701,11 @@ static void test_teardown_and_atexit_drain_safety(void) {
     assert(entered == 1);
     enif_free_env(s1env);
 
-    /* Unstall stream 1 after 35 ms WHILE dfm_gpu_ctx_dtor is waiting on both streams. */
-    int delay_ms = 35;
+    /* Deterministically wait until stream 0 exits before releasing stream 1 inside dfm_gpu_ctx_dtor. */
+    atomic_store_explicit(&g_stall_probe_read_done, 0, memory_order_release);
+    Stream0ExitUnstallCtx unstall_ctx = { .dm = dm, .s0_exited_before_unstall = 0 };
     pthread_t unstall_tid;
-    int pt_rc = pthread_create(&unstall_tid, NULL, delayed_unstall_thread, &delay_ms);
+    int pt_rc = pthread_create(&unstall_tid, NULL, wait_stream0_exit_and_unstall_thread, &unstall_ctx);
     assert(pt_rc == 0);
 
     /* Directly exercise dfm_gpu_ctx_dtor while stream 1 is stalled and stream 0 stops immediately. */
@@ -1412,6 +1715,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
 
     int join_rc = pthread_join(unstall_tid, NULL);
     assert(join_rc == 0);
+    assert(atomic_load_explicit(&unstall_ctx.s0_exited_before_unstall, memory_order_acquire) == 1);
+    assert(atomic_load_explicit(&g_stall_probe_read_done, memory_order_acquire) == 1);
     pthread_mutex_lock(&g_stall_lock);
     g_stall_target_ctx = 0;
     g_stall_probe_dev = NULL;
@@ -1794,7 +2099,8 @@ static void test_failed_gpu_sync_quarantines_inflight_buffers(void) {
         atomic_store_explicit(&g_mock_fail_ctx_sync, 0, memory_order_release);
         submit_inline_sync(dd, ds0);
         assert(ds0->pending_retire == NULL && dd->pool_count == 1);
-        assert(ensure_pinned_staging_stream(ds0, 65536) == 1);
+        stage_rc = ensure_pinned_staging_stream(ds0, 65536);
+        assert(stage_rc == 1);
         enif_free_env(tenv);
 
         /* Staged upload chunk 0 async -> sync fails before chunk 1 -> stage_ptrs reuse blocked! */
@@ -1806,10 +2112,12 @@ static void test_failed_gpu_sync_quarantines_inflight_buffers(void) {
         assert(urc == -7);
         assert(atomic_load_explicit(&ds0->submitted_seq, memory_order_acquire) >
                atomic_load_explicit(&ds0->completed_seq, memory_order_acquire));
-        assert(ensure_pinned_staging_stream(ds0, 65536) == -1);
+        stage_rc = ensure_pinned_staging_stream(ds0, 65536);
+        assert(stage_rc == -1);
         atomic_store_explicit(&g_mock_fail_ctx_sync, 0, memory_order_release);
         submit_inline_sync(dd, ds0);
-        assert(ensure_pinned_staging_stream(ds0, 65536) == 1);
+        stage_rc = ensure_pinned_staging_stream(ds0, 65536);
+        assert(stage_rc == 1);
         free(big_src);
 
         /* Direct unstaged DFM_JOB_TO_BINARY (< 32 KiB) failing buf_to_host + ctx_sync retains bounce buffer. */
@@ -1886,23 +2194,186 @@ static void test_failed_gpu_sync_quarantines_inflight_buffers(void) {
     {
         atomic_fetch_add_explicit(&dd->inflight_upload_bytes, 4096, memory_order_relaxed);
         atomic_fetch_add_explicit(&dd->total_tracked_bytes, 4096, memory_order_release);
-        atomic_store_explicit(&g_mock_fail_ctx_sync, 1, memory_order_release);
         g_tls_alloc_fail_mode = 1;
         retire_or_quarantine_inflight_buf(ds0, mock_buf_alloc(0, 4096), NULL, NULL, 4096, 1);
         g_tls_alloc_fail_mode = 0;
-        atomic_store_explicit(&g_mock_fail_ctx_sync, 0, memory_order_release);
 
         assert(atomic_load_explicit(&dd->quarantined_buf_count, memory_order_acquire) == 1);
         assert(atomic_load_explicit(&dd->quarantined_bytes, memory_order_acquire) == 4096);
         assert(atomic_load_explicit(&dd->inflight_upload_bytes, memory_order_acquire) == 0);
         assert_accounting_balanced(dd);
-        assert(dfm_gpu_test_teardown_device_timeout(dd, 50) == -1);
+        int td_q_rc = dfm_gpu_test_teardown_device_timeout(dd, 50);
+        assert(td_q_rc == -1);
 
         /* Clear synthetic quarantine record (0 real heap bytes held) so teardown finishes leak-free. */
         atomic_store_explicit(&dd->quarantined_buf_count, 0, memory_order_release);
         atomic_store_explicit(&dd->quarantined_bytes, 0, memory_order_release);
         atomic_fetch_sub_explicit(&dd->total_tracked_bytes, 4096, memory_order_release);
         assert_accounting_balanced(dd);
+    }
+
+    /* 6K: Readback-only recovery (DFM_JOB_TO_BINARY, nonzero DFM_JOB_SYNC, TO_POINTER, TO_DLPACK)
+     * drains completed pending_host_owners with zero accumulation and zero leaks. */
+    {
+        flush_pool(dd);
+        int64_t rb_ab = quantize_alloc_bytes(dd, 64);
+        DfmGpuBacking *rbk = make_backing(dd, mock_buf_alloc(0, rb_ab), NULL, NULL, rb_ab, 0, 0);
+        atomic_fetch_add_explicit(&dd->total_tracked_bytes, rb_ab, memory_order_release);
+        commit_backing_telemetry(dd, rb_ab);
+
+        /* 1. Alternating failed/successful DFM_JOB_TO_BINARY readbacks drain bounce buffers cleanly. */
+        for (int iter = 0; iter < 12; iter++) {
+            /* Failing readback defers malloc bounce buffer on ds0->pending_host_owners. */
+            atomic_fetch_add_explicit(&rbk->refcount, 1, memory_order_relaxed);
+            ErlNifEnv *e_fail = enif_alloc_env();
+            DfmGpuJob *j_fail = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+            enif_keep_resource(dd);
+            j_fail->kind = DFM_JOB_TO_BINARY;
+            j_fail->dev = dd;
+            j_fail->env = enif_alloc_env();
+            j_fail->ref = mock_term(&g_mock_ref_node);
+            j_fail->u.to_bin.backing = rbk;
+            j_fail->u.to_bin.nbytes = 64;
+            j_fail->u.to_bin.copy_len = 64;
+
+            atomic_store_explicit(&g_mock_fail_buf_to_host, 1, memory_order_release);
+            atomic_store_explicit(&g_mock_fail_ctx_sync, 1, memory_order_release);
+            ERL_NIF_TERM rep_fail = dfm_gpu_submit_job(e_fail, ds0, j_fail);
+            atomic_store_explicit(&g_mock_fail_buf_to_host, 0, memory_order_release);
+            atomic_store_explicit(&g_mock_fail_ctx_sync, 0, memory_order_release);
+            got_tpl = enif_get_tuple(e_fail, rep_fail, &arity, &elems);
+            assert(got_tpl && arity == 2 && enif_is_identical(elems[0], g_atoms.error));
+            assert(ds0->pending_host_owners != NULL);
+            enif_free_env(e_fail);
+
+            /* Subsequent successful DFM_JOB_TO_BINARY ONLY (no DFM_JOB_SYNC) MUST drain it! */
+            atomic_fetch_add_explicit(&rbk->refcount, 1, memory_order_relaxed);
+            ErlNifEnv *e_ok = enif_alloc_env();
+            DfmGpuJob *j_ok = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+            enif_keep_resource(dd);
+            j_ok->kind = DFM_JOB_TO_BINARY;
+            j_ok->dev = dd;
+            j_ok->env = enif_alloc_env();
+            j_ok->ref = mock_term(&g_mock_ref_node);
+            j_ok->u.to_bin.backing = rbk;
+            j_ok->u.to_bin.nbytes = 64;
+            j_ok->u.to_bin.copy_len = 64;
+
+            ERL_NIF_TERM rep_ok = dfm_gpu_submit_job(e_ok, ds0, j_ok);
+            got_tpl = enif_get_tuple(e_ok, rep_ok, &arity, &elems);
+            assert(got_tpl && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+            assert(ds0->pending_host_owners == NULL);
+            enif_free_env(e_ok);
+        }
+
+        /* 2. Nonzero-target DFM_JOB_SYNC drains deferred ENV host owner outside inline_lock. */
+        {
+            uint64_t env_frees_before = atomic_load_explicit(&g_mock_env_free_count, memory_order_acquire);
+            uint64_t next_seq = atomic_fetch_add_explicit(&ds0->submitted_seq, 1, memory_order_relaxed) + 1;
+            ErlNifEnv *def_env = enif_alloc_env();
+            stream_defer_or_quarantine_host_owner(ds0, DFM_HOST_OWNER_ENV, def_env, next_seq);
+            assert(ds0->pending_host_owners != NULL);
+
+            ErlNifEnv *se = enif_alloc_env();
+            DfmGpuJob *sj = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+            enif_keep_resource(dd);
+            sj->kind = DFM_JOB_SYNC;
+            sj->dev = dd;
+            sj->env = enif_alloc_env();
+            sj->ref = mock_term(&g_mock_ref_node);
+            sj->u.sync.target_seq = next_seq;
+            ERL_NIF_TERM srep = dfm_gpu_submit_job(se, ds0, sj);
+            assert(enif_is_identical(srep, g_atoms.ok));
+            assert(ds0->pending_host_owners == NULL);
+            /* sj->env + def_env freed = +2 before freeing se. */
+            assert(atomic_load_explicit(&g_mock_env_free_count, memory_order_acquire) == env_frees_before + 2);
+            enif_free_env(se);
+        }
+
+        /* 3. DFM_JOB_TO_POINTER drains deferred MALLOC host owner when syncing writer_seq. */
+        {
+            uint64_t next_seq = atomic_fetch_add_explicit(&ds0->submitted_seq, 1, memory_order_relaxed) + 1;
+            atomic_store_explicit(&rbk->writer_seq, next_seq, memory_order_release);
+            void *bounce_p = malloc(32);
+            assert(bounce_p != NULL);
+            stream_defer_or_quarantine_host_owner(ds0, DFM_HOST_OWNER_MALLOC, bounce_p, next_seq);
+            assert(ds0->pending_host_owners != NULL);
+
+            atomic_fetch_add_explicit(&rbk->refcount, 1, memory_order_relaxed);
+            ErlNifEnv *pe = enif_alloc_env();
+            DfmGpuJob *pj = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+            enif_keep_resource(dd);
+            pj->kind = DFM_JOB_TO_POINTER;
+            pj->dev = dd;
+            pj->env = enif_alloc_env();
+            pj->ref = mock_term(&g_mock_ref_node);
+            pj->u.to_ptr.backing = rbk;
+            pj->u.to_ptr.nbytes = 64;
+            pj->u.to_ptr.do_sync = 1;
+            ERL_NIF_TERM prep = dfm_gpu_submit_job(pe, ds0, pj);
+            got_tpl = enif_get_tuple(pe, prep, &arity, &elems);
+            assert(got_tpl && arity == 3 && enif_is_identical(elems[0], g_atoms.ok));
+            assert(ds0->pending_host_owners == NULL);
+            enif_free_env(pe);
+        }
+
+        /* 4. DFM_JOB_TO_DLPACK drains deferred MALLOC host owner when syncing writer_seq. */
+        {
+            uint64_t next_seq = atomic_fetch_add_explicit(&ds0->submitted_seq, 1, memory_order_relaxed) + 1;
+            atomic_store_explicit(&rbk->writer_seq, next_seq, memory_order_release);
+            void *bounce_d = malloc(32);
+            assert(bounce_d != NULL);
+            stream_defer_or_quarantine_host_owner(ds0, DFM_HOST_OWNER_MALLOC, bounce_d, next_seq);
+            assert(ds0->pending_host_owners != NULL);
+
+            atomic_fetch_add_explicit(&rbk->refcount, 1, memory_order_relaxed);
+            ErlNifEnv *de = enif_alloc_env();
+            DfmGpuJob *dj = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+            enif_keep_resource(dd);
+            dj->kind = DFM_JOB_TO_DLPACK;
+            dj->dev = dd;
+            dj->env = enif_alloc_env();
+            dj->ref = mock_term(&g_mock_ref_node);
+            dj->u.to_dlpack.backing = rbk;
+            dj->u.to_dlpack.nbytes = 64;
+            dj->u.to_dlpack.do_sync = 1;
+            dj->u.to_dlpack.versioned = 0;
+            dj->u.to_dlpack.ndim = 1;
+            dj->u.to_dlpack.shape[0] = 16;
+            dj->u.to_dlpack.type_code = kDLFloat;
+            dj->u.to_dlpack.bits = 32;
+            ERL_NIF_TERM drep = dfm_gpu_submit_job(de, ds0, dj);
+            got_tpl = enif_get_tuple(de, drep, &arity, &elems);
+            assert(got_tpl && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+            assert(ds0->pending_host_owners == NULL);
+            enif_free_env(de);
+        }
+
+        pthread_mutex_lock(&dd->retire_lock);
+        backing_unref_locked(dd, rbk);
+        pthread_mutex_unlock(&dd->retire_lock);
+        submit_inline_sync(dd, ds0);
+        flush_pool(dd);
+        assert_accounting_balanced(dd);
+    }
+
+    /* 6L: must_bounce_direct upload with DfmPendingHostOwner OOM falls back to sync upload (0 quarantine). */
+    {
+        unsigned char bsrc[64];
+        memset(bsrc, 0x7E, sizeof(bsrc));
+        int did_async = 1;
+        int host_oom = 0;
+        /* Countdown=1 lets malloc(bounce) succeed and fails malloc(sizeof(DfmPendingHostOwner)). */
+        g_tls_alloc_fail_mode = 2;
+        g_tls_alloc_countdown = 1;
+        int32_t brc = gpu_upload_staged(
+            ds0, mock_buf_alloc(0, 64), bsrc, 64, /*do_sync=*/0, /*must_bounce_direct=*/1,
+            &did_async, NULL, &host_oom
+        );
+        g_tls_alloc_fail_mode = 0;
+        assert(brc == 0 && did_async == 0 && host_oom == 0);
+        assert(ds0->pending_host_owners == NULL);
+        assert(atomic_load_explicit(&dd->quarantined_buf_count, memory_order_acquire) == 0);
     }
 
     destroy_mock_device(dd);
@@ -1940,23 +2411,57 @@ static void mid_strided_copy_verify_hook(DfmDlpackCapsule *cap) {
 
 typedef struct {
     DfmDlpackCapsule *cap;
+    _Atomic int mid_copy_entered;
+    _Atomic int rejected_during_copy;
     _Atomic int stop;
     _Atomic int finish_succeeded;
 } FinishRaceCtx;
 
+static FinishRaceCtx *g_race_ctx = NULL;
+
+static void race_mid_strided_copy_hook(DfmDlpackCapsule *cap) {
+    assert(cap != NULL);
+    assert(atomic_load_explicit(&cap->state, memory_order_acquire) == DFM_CAP_CLAIMING);
+    FinishRaceCtx *ctx = g_race_ctx;
+    assert(ctx != NULL);
+    atomic_store_explicit(&ctx->mid_copy_entered, 1, memory_order_release);
+    int64_t deadline = dfm_monotonic_ns() + 5000LL * 1000000LL;
+    while (atomic_load_explicit(&ctx->rejected_during_copy, memory_order_acquire) == 0) {
+        if (dfm_monotonic_ns() >= deadline) break;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 100000L };
+        nanosleep(&ts, NULL);
+    }
+    assert(atomic_load_explicit(&ctx->rejected_during_copy, memory_order_acquire) >= 1);
+}
+
 static void *dlpack_finish_racer_thread(void *arg) {
     FinishRaceCtx *ctx = (FinishRaceCtx *)arg;
-    ErlNifEnv *renv = enif_alloc_env();
-    ERL_NIF_TERM cap_t = enif_make_resource(renv, ctx->cap);
+    ErlNifEnv *cap_env = enif_alloc_env();
+    ERL_NIF_TERM cap_t = enif_make_resource(cap_env, ctx->cap);
     ERL_NIF_TERM f_commit[3] = { cap_t, g_atoms.false_atom, g_atoms.true_atom };
-    while (atomic_load_explicit(&ctx->stop, memory_order_acquire) == 0) {
-        ERL_NIF_TERM r = nif_dlpack_finish_claimed(renv, 3, f_commit);
+    int64_t deadline = dfm_monotonic_ns() + 5000LL * 1000000LL;
+    while (atomic_load_explicit(&ctx->stop, memory_order_acquire) == 0 &&
+           dfm_monotonic_ns() < deadline) {
+        int in_copy = atomic_load_explicit(&ctx->mid_copy_entered, memory_order_acquire);
+        ErlNifEnv *iter_env = enif_alloc_env();
+        ERL_NIF_TERM r = nif_dlpack_finish_claimed(iter_env, 3, f_commit);
         if (enif_is_identical(r, g_atoms.ok)) {
             atomic_store_explicit(&ctx->finish_succeeded, 1, memory_order_release);
+            enif_free_env(iter_env);
             break;
         }
+        int arity = 0;
+        const ERL_NIF_TERM *elems = NULL;
+        int gt = enif_get_tuple(iter_env, r, &arity, &elems);
+        assert(gt && arity == 2 && enif_is_identical(elems[0], g_atoms.error));
+        assert(enif_is_identical(elems[1], g_atoms.already_consumed));
+        enif_free_env(iter_env);
+        if (in_copy) {
+            atomic_fetch_add_explicit(&ctx->rejected_during_copy, 1, memory_order_release);
+        }
+        sched_yield();
     }
-    enif_free_env(renv);
+    enif_free_env(cap_env);
     return NULL;
 }
 
@@ -2082,7 +2587,12 @@ static void test_dlpack_claiming_strided_cpu_isolation(void) {
         rcap->versioned = 0;
         rcap->ptr = rdlm;
 
-        FinishRaceCtx rctx = { .cap = rcap, .stop = 0, .finish_succeeded = 0 };
+        FinishRaceCtx rctx = {
+            .cap = rcap, .mid_copy_entered = 0, .rejected_during_copy = 0,
+            .stop = 0, .finish_succeeded = 0
+        };
+        g_race_ctx = &rctx;
+        g_dfm_test_mid_strided_copy_hook = race_mid_strided_copy_hook;
         pthread_t rtid;
         int pt_rc = pthread_create(&rtid, NULL, dlpack_finish_racer_thread, &rctx);
         assert(pt_rc == 0);
@@ -2090,14 +2600,18 @@ static void test_dlpack_claiming_strided_cpu_isolation(void) {
         ErlNifEnv *renv = enif_alloc_env();
         ERL_NIF_TERM rargv[2] = { enif_make_resource(renv, rcap), g_atoms.false_atom };
         ERL_NIF_TERM rres = nif_dlpack_claim_copy_strided_cpu(renv, 2, rargv);
+        g_dfm_test_mid_strided_copy_hook = NULL;
+        g_race_ctx = NULL;
         atomic_store_explicit(&rctx.stop, 1, memory_order_release);
         int jrc = pthread_join(rtid, NULL);
         assert(jrc == 0);
+        assert(atomic_load_explicit(&rctx.rejected_during_copy, memory_order_acquire) >= 1);
 
         got_tpl = enif_get_tuple(renv, rres, &arity, &elems);
         assert(got_tpl && arity == 5 && enif_is_identical(elems[0], g_atoms.ok));
         ErlNifBinary rbin;
-        assert(enif_inspect_binary(renv, elems[1], &rbin) && rbin.size == (size_t)n * sizeof(float));
+        int got_rbin = enif_inspect_binary(renv, elems[1], &rbin);
+        assert(got_rbin && rbin.size == (size_t)n * sizeof(float));
         float f0 = 0.0f, flast = 0.0f;
         memcpy(&f0, rbin.data, sizeof(float));
         memcpy(&flast, rbin.data + (size_t)(n - 1) * sizeof(float), sizeof(float));
@@ -2105,7 +2619,8 @@ static void test_dlpack_claiming_strided_cpu_isolation(void) {
 
         if (!atomic_load_explicit(&rctx.finish_succeeded, memory_order_acquire)) {
             ERL_NIF_TERM fc[3] = { enif_make_resource(renv, rcap), g_atoms.false_atom, g_atoms.true_atom };
-            assert(enif_is_identical(nif_dlpack_finish_claimed(renv, 3, fc), g_atoms.ok));
+            ERL_NIF_TERM fin_r = nif_dlpack_finish_claimed(renv, 3, fc);
+            assert(enif_is_identical(fin_r, g_atoms.ok));
         }
         assert(atomic_load_explicit(&g_dlpack_test_deleters, memory_order_relaxed) == 2);
         enif_free_env(renv);

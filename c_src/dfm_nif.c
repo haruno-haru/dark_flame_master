@@ -557,7 +557,6 @@ struct DfmGpuDevice {
     int pool_count;
     int pool_cap;
     int64_t pool_bytes;
-    _Atomic int64_t pooled_bytes_atomic;
 
     _Atomic int64_t memory_limit;
     _Atomic int64_t cache_limit;
@@ -1010,7 +1009,7 @@ static size_t dfm_effective_stack_size(size_t requested) {
 }
 
 static ERL_NIF_TERM make_bin_len(ErlNifEnv *env, const char *s, size_t len) {
-    ERL_NIF_TERM term;
+    ERL_NIF_TERM term = 0;
     unsigned char *buf = enif_make_new_binary(env, len, &term);
     if (buf && len > 0) {
         memcpy(buf, s, len);
@@ -2022,17 +2021,17 @@ static void pool_push_idle(
 ) {
     int64_t cap = atomic_load_explicit(&d->cache_limit, memory_order_relaxed);
     if (buf_addr == 0) {
-        atomic_fetch_sub_explicit(&d->total_tracked_bytes, alloc_bytes, memory_order_release);
         if (slab != NULL) {
             slab_release_slice_unlocked(d, slab, host_mem, alloc_bytes);
         } else {
             free(host_mem);
         }
+        atomic_fetch_sub_explicit(&d->total_tracked_bytes, alloc_bytes, memory_order_release);
         return;
     }
     if (cap <= 0 || alloc_bytes > cap) {
-        atomic_fetch_sub_explicit(&d->total_tracked_bytes, alloc_bytes, memory_order_release);
         destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, alloc_bytes);
+        atomic_fetch_sub_explicit(&d->total_tracked_bytes, alloc_bytes, memory_order_release);
         return;
     }
 
@@ -2059,8 +2058,10 @@ static void pool_push_idle(
                 /* Cannot batch more under lock: unlock, destroy current batch, retry. */
                 pthread_mutex_unlock(&d->pool_lock);
                 for (int e = 0; e < evict_count; e++) {
+                    int64_t ev_ab = evicted[e].alloc_bytes;
                     destroy_raw_buf_unlocked(d, evicted[e].buf_addr, evicted[e].host_mem,
-                                             evicted[e].slab, evicted[e].alloc_bytes);
+                                             evicted[e].slab, ev_ab);
+                    atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
                 }
                 evict_count = 0;
                 pthread_mutex_lock(&d->pool_lock);
@@ -2070,7 +2071,6 @@ static void pool_push_idle(
         int64_t ev_ab = d->pool[0].alloc_bytes;
         evicted[evict_count++] = d->pool[0];
         d->pool_bytes -= ev_ab;
-        atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
         d->pool_count--;
         if (d->pool_count > 0) {
             memmove(&d->pool[0], &d->pool[1], (size_t)d->pool_count * sizeof(PooledGpuBuf));
@@ -2094,17 +2094,18 @@ static void pool_push_idle(
         d->pool_count++;
         d->pool_bytes += alloc_bytes;
     }
-    atomic_store_explicit(&d->pooled_bytes_atomic, d->pool_bytes, memory_order_relaxed);
     pthread_mutex_unlock(&d->pool_lock);
 
     for (int e = 0; e < evict_count; e++) {
+        int64_t ev_ab = evicted[e].alloc_bytes;
         destroy_raw_buf_unlocked(d, evicted[e].buf_addr, evicted[e].host_mem,
-                                 evicted[e].slab, evicted[e].alloc_bytes);
+                                 evicted[e].slab, ev_ab);
+        atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
     }
     if (evicted != evict_stack) free(evicted);
     if (push_failed) {
-        atomic_fetch_sub_explicit(&d->total_tracked_bytes, alloc_bytes, memory_order_release);
         destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, alloc_bytes);
+        atomic_fetch_sub_explicit(&d->total_tracked_bytes, alloc_bytes, memory_order_release);
     }
 }
 
@@ -2121,7 +2122,6 @@ static void trim_pool_to_limit(DfmGpuDevice *d) {
                 int64_t ev_ab = d->pool[d->pool_count - 1].alloc_bytes;
                 evict_stack[evict_count++] = d->pool[d->pool_count - 1];
                 d->pool_bytes -= ev_ab;
-                atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
                 d->pool_count--;
             }
             if (d->pool_count == 0) d->pool_bytes = 0;
@@ -2131,7 +2131,6 @@ static void trim_pool_to_limit(DfmGpuDevice *d) {
                 int64_t ev_ab = d->pool[0].alloc_bytes;
                 evict_stack[evict_count++] = d->pool[0];
                 d->pool_bytes -= ev_ab;
-                atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
                 d->pool_count--;
                 if (d->pool_count > 0) {
                     memmove(&d->pool[0], &d->pool[1], (size_t)d->pool_count * sizeof(PooledGpuBuf));
@@ -2139,12 +2138,13 @@ static void trim_pool_to_limit(DfmGpuDevice *d) {
             }
             more = (d->pool_count > 0 && d->pool_bytes > cap);
         }
-        atomic_store_explicit(&d->pooled_bytes_atomic, d->pool_bytes, memory_order_relaxed);
         pthread_mutex_unlock(&d->pool_lock);
 
         for (int e = 0; e < evict_count; e++) {
+            int64_t ev_ab = evict_stack[e].alloc_bytes;
             destroy_raw_buf_unlocked(d, evict_stack[e].buf_addr, evict_stack[e].host_mem,
-                                     evict_stack[e].slab, evict_stack[e].alloc_bytes);
+                                     evict_stack[e].slab, ev_ab);
+            atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
         }
         if (!more) break;
     }
@@ -2161,17 +2161,17 @@ static void flush_pool(DfmGpuDevice *d) {
             int64_t ev_ab = d->pool[d->pool_count - 1].alloc_bytes;
             evict_stack[evict_count++] = d->pool[d->pool_count - 1];
             d->pool_bytes -= ev_ab;
-            atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
             d->pool_count--;
         }
         if (d->pool_count == 0) d->pool_bytes = 0;
-        atomic_store_explicit(&d->pooled_bytes_atomic, d->pool_bytes, memory_order_relaxed);
         more = (d->pool_count > 0);
         pthread_mutex_unlock(&d->pool_lock);
 
         for (int e = 0; e < evict_count; e++) {
+            int64_t ev_ab = evict_stack[e].alloc_bytes;
             destroy_raw_buf_unlocked(d, evict_stack[e].buf_addr, evict_stack[e].host_mem,
-                                     evict_stack[e].slab, evict_stack[e].alloc_bytes);
+                                     evict_stack[e].slab, ev_ab);
+            atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
         }
         if (!more) break;
     }
@@ -2206,6 +2206,24 @@ static int32_t free_scratch_stream(DfmGpuStream *s) {
  * On double fault (sync failure + host OOM), intentionally leaks the host owner rather than
  * freeing memory under active DMA, and increments d->quarantined_buf_count.
  */
+static void stream_attach_host_owner(
+    DfmGpuStream *s,
+    DfmPendingHostOwner *node,
+    DfmHostOwnerKind kind,
+    void *ptr,
+    uint64_t seq
+) {
+    uint64_t comp = atomic_load_explicit(&s->completed_seq, memory_order_relaxed);
+    if (seq <= comp) {
+        seq = atomic_fetch_add_explicit(&s->submitted_seq, 1, memory_order_relaxed) + 1;
+    }
+    node->kind = kind;
+    node->ptr = ptr;
+    node->seq = seq;
+    node->next = s->pending_host_owners;
+    s->pending_host_owners = node;
+}
+
 static void stream_defer_or_quarantine_host_owner(
     DfmGpuStream *s,
     DfmHostOwnerKind kind,
@@ -2214,17 +2232,9 @@ static void stream_defer_or_quarantine_host_owner(
 ) {
     if (!ptr) return;
     DfmGpuDevice *d = s->dev;
-    uint64_t comp = atomic_load_explicit(&s->completed_seq, memory_order_relaxed);
-    if (seq <= comp) {
-        seq = atomic_fetch_add_explicit(&s->submitted_seq, 1, memory_order_relaxed) + 1;
-    }
     DfmPendingHostOwner *node = (DfmPendingHostOwner *)malloc(sizeof(DfmPendingHostOwner));
     if (node != NULL) {
-        node->kind = kind;
-        node->ptr = ptr;
-        node->seq = seq;
-        node->next = s->pending_host_owners;
-        s->pending_host_owners = node;
+        stream_attach_host_owner(s, node, kind, ptr, seq);
     } else {
         atomic_fetch_add_explicit(&d->quarantined_buf_count, 1, memory_order_relaxed);
     }
@@ -2354,20 +2364,31 @@ static int32_t gpu_upload_staged(
                 if (out_host_oom) *out_host_oom = 1;
                 return -1;
             }
+            /*
+             * Pre-allocate the pending host-owner node BEFORE launching DMA so post-DMA OOM
+             * cannot force permanent quarantine of bounce. If node allocation fails, fall back
+             * to a synchronous upload so bounce can be freed immediately on success.
+             */
+            DfmPendingHostOwner *owner_node = (DfmPendingHostOwner *)malloc(sizeof(DfmPendingHostOwner));
+            int eff_sync = (do_sync || owner_node == NULL) ? 1 : 0;
             memcpy(bounce, src, (size_t)nbytes);
             uint64_t seq = atomic_fetch_add_explicit(&s->submitted_seq, 1, memory_order_relaxed) + 1;
-            int32_t rc = d->buf_upload(s->ctx_addr, buf_addr, (uint64_t)(uintptr_t)bounce, nbytes, do_sync);
+            int32_t rc = d->buf_upload(s->ctx_addr, buf_addr, (uint64_t)(uintptr_t)bounce, nbytes, eff_sync);
             if (rc == 0) {
-                if (do_sync) {
+                if (eff_sync) {
                     atomic_store_explicit(&s->completed_seq, seq, memory_order_release);
+                    free(owner_node);
                     free(bounce);
                 } else {
-                    stream_defer_or_quarantine_host_owner(s, DFM_HOST_OWNER_MALLOC, bounce, seq);
+                    stream_attach_host_owner(s, owner_node, DFM_HOST_OWNER_MALLOC, bounce, seq);
                     if (did_async_unstaged) *did_async_unstaged = 1;
                 }
             } else {
                 if (gpu_sync_stream(s) == 0) {
+                    free(owner_node);
                     free(bounce);
+                } else if (owner_node != NULL) {
+                    stream_attach_host_owner(s, owner_node, DFM_HOST_OWNER_MALLOC, bounce, seq);
                 } else {
                     stream_defer_or_quarantine_host_owner(s, DFM_HOST_OWNER_MALLOC, bounce, seq);
                 }
@@ -2592,7 +2613,10 @@ static inline void dfm_host_owner_defer_push(DfmDlpackDeferList *list, DfmPendin
     }
 }
 
-/* Releases one completed host DMA owner strictly outside all DFM mutexes. Returns 1 if DLPack cap released. */
+/*
+ * Releases one completed host DMA owner strictly outside all DFM mutexes.
+ * Returns 1 if an ENV or DLPACK_CAP release ran (may have retired GPU backings via dtors/deleters).
+ */
 static int dfm_host_owner_release_one(DfmPendingHostOwner *node) {
     DfmHostOwnerKind kind = node->kind;
     void *ptr = node->ptr;
@@ -2600,7 +2624,7 @@ static int dfm_host_owner_release_one(DfmPendingHostOwner *node) {
     if (!ptr) return 0;
     if (kind == DFM_HOST_OWNER_ENV) {
         enif_free_env((ErlNifEnv *)ptr);
-        return 0;
+        return 1;
     } else if (kind == DFM_HOST_OWNER_DLPACK_CAP) {
         DfmDlpackCapsule *cap = (DfmDlpackCapsule *)ptr;
         atomic_store_explicit(&cap->state, 0u, memory_order_release);
@@ -2610,6 +2634,42 @@ static int dfm_host_owner_release_one(DfmPendingHostOwner *node) {
         free(ptr);
         return 0;
     }
+}
+
+/*
+ * Drains stream-local completed host DMA owners (o->seq <= s->completed_seq).
+ * Frees DFM_HOST_OWNER_MALLOC immediately; when defer_dlpack != NULL (unpinned inline mode
+ * holding s->inline_lock), defers ENV/DLPACK_CAP releases so enif_free_env and
+ * enif_release_resource NEVER execute while any mutex is held.
+ * Returns 1 if any ENV or DLPACK_CAP owner was released directly (defer_dlpack == NULL).
+ */
+static int drain_completed_host_owners_stream(DfmGpuStream *s, DfmDlpackDeferList *defer_dlpack) {
+    if (s->pending_host_owners == NULL) return 0;
+    uint64_t comp_seq = atomic_load_explicit(&s->completed_seq, memory_order_acquire);
+    DfmPendingHostOwner *hwork = s->pending_host_owners;
+    s->pending_host_owners = NULL;
+    DfmPendingHostOwner *hkeep = NULL;
+    int released_external = 0;
+    while (hwork != NULL) {
+        DfmPendingHostOwner *o = hwork;
+        hwork = o->next;
+        o->next = NULL;
+        if (o->seq <= comp_seq) {
+            if (o->kind == DFM_HOST_OWNER_MALLOC) {
+                free(o->ptr);
+                free(o);
+            } else if (defer_dlpack != NULL) {
+                dfm_host_owner_defer_push(defer_dlpack, o);
+            } else if (dfm_host_owner_release_one(o)) {
+                released_external = 1;
+            }
+        } else {
+            o->next = hkeep;
+            hkeep = o;
+        }
+    }
+    s->pending_host_owners = hkeep;
+    return released_external;
 }
 
 static void dfm_dlpack_defer_run(DfmDlpackDeferList *list) {
@@ -2854,30 +2914,8 @@ static int32_t drain_retired_stream_ex(DfmGpuStream *s, int force_sync, DfmDlpac
         s->pending_retire_kernels = still_local_k;
         s->pending_retire_kernels_count = still_local_k_count;
 
-        if (s->pending_host_owners != NULL) {
-            uint64_t comp_seq = atomic_load_explicit(&s->completed_seq, memory_order_acquire);
-            DfmPendingHostOwner *hwork = s->pending_host_owners;
-            s->pending_host_owners = NULL;
-            DfmPendingHostOwner *hkeep = NULL;
-            while (hwork != NULL) {
-                DfmPendingHostOwner *o = hwork;
-                hwork = o->next;
-                o->next = NULL;
-                if (o->seq <= comp_seq) {
-                    if (o->kind == DFM_HOST_OWNER_MALLOC) {
-                        free(o->ptr);
-                        free(o);
-                    } else if (defer_dlpack != NULL) {
-                        dfm_host_owner_defer_push(defer_dlpack, o);
-                    } else if (dfm_host_owner_release_one(o)) {
-                        ran_dlpack_deleter = 1;
-                    }
-                } else {
-                    o->next = hkeep;
-                    hkeep = o;
-                }
-            }
-            s->pending_host_owners = hkeep;
+        if (drain_completed_host_owners_stream(s, defer_dlpack)) {
+            ran_dlpack_deleter = 1;
         }
 
         int has_cascaded = 0;
@@ -2975,10 +3013,6 @@ static inline int64_t tracked_total_bytes(DfmGpuDevice *d) {
     return (v > 0) ? v : 0;
 }
 
-static inline int64_t tracked_total_bytes_pool_locked(DfmGpuDevice *d) {
-    return tracked_total_bytes(d);
-}
-
 static int32_t reclaim_stream(DfmGpuStream *s, int allow_free_scratch, DfmDlpackDeferList *defer_dlpack) {
     int32_t rc = drain_retired_stream_ex(s, 1, defer_dlpack);
     flush_pool(s->dev);
@@ -3027,7 +3061,7 @@ static uint64_t pool_acquire_buf(
 
     /* Fast exact size-class match (or atomic fresh reservation) under pool_lock. */
     pthread_mutex_lock(&d->pool_lock);
-    if (mem_limit == 0 || add_sat_i64(tracked_total_bytes_pool_locked(d), reserved_extra) <= mem_limit) {
+    if (mem_limit == 0 || add_sat_i64(tracked_total_bytes(d), reserved_extra) <= mem_limit) {
         for (int i = d->pool_count - 1; i >= 0; i--) {
             if (d->pool[i].alloc_bytes == ab) {
                 uint64_t addr = d->pool[i].buf_addr;
@@ -3038,7 +3072,6 @@ static uint64_t pool_acquire_buf(
                 d->pool_bytes -= ab;
                 d->pool[i] = d->pool[d->pool_count - 1];
                 d->pool_count--;
-                atomic_store_explicit(&d->pooled_bytes_atomic, d->pool_bytes, memory_order_relaxed);
                 pthread_mutex_unlock(&d->pool_lock);
                 *out_host_mem = hmem;
                 if (out_slab) *out_slab = sl;
@@ -3047,7 +3080,7 @@ static uint64_t pool_acquire_buf(
         }
     }
     int over_limit = (mem_limit > 0 &&
-                      add_sat_i64(tracked_total_bytes_pool_locked(d), add_sat_i64(reserved_extra, ab)) > mem_limit);
+                      add_sat_i64(tracked_total_bytes(d), add_sat_i64(reserved_extra, ab)) > mem_limit);
     if (!over_limit) {
         atomic_fetch_add_explicit(&d->total_tracked_bytes, ab, memory_order_release);
         atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
@@ -3061,6 +3094,7 @@ static uint64_t pool_acquire_buf(
 
         PooledGpuBuf evict_stack[32];
         int evict_count = 0;
+        int64_t pending_evict_bytes = 0;
         uint64_t reused_addr = 0;
         void *reused_hmem = NULL;
         DfmMetalSlab *reused_slab = NULL;
@@ -3078,20 +3112,22 @@ static uint64_t pool_acquire_buf(
             had_match = 1;
             int scan = 0;
             while (d->pool_count > 1 &&
-                   add_sat_i64(tracked_total_bytes_pool_locked(d), reserved_extra) > mem_limit &&
+                   add_sat_i64(tracked_total_bytes(d) - pending_evict_bytes, reserved_extra) > mem_limit &&
                    scan < d->pool_count) {
                 if (scan == match_idx) {
                     scan++;
                     continue;
                 }
                 if (evict_count == 32) {
-                    atomic_store_explicit(&d->pooled_bytes_atomic, d->pool_bytes, memory_order_relaxed);
                     pthread_mutex_unlock(&d->pool_lock);
                     for (int e = 0; e < evict_count; e++) {
+                        int64_t ev_ab = evict_stack[e].alloc_bytes;
                         destroy_raw_buf_unlocked(d, evict_stack[e].buf_addr, evict_stack[e].host_mem,
-                                                 evict_stack[e].slab, evict_stack[e].alloc_bytes);
+                                                 evict_stack[e].slab, ev_ab);
+                        atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
                     }
                     evict_count = 0;
+                    pending_evict_bytes = 0;
                     pthread_mutex_lock(&d->pool_lock);
                     match_idx = -1;
                     for (int i = d->pool_count - 1; i >= 0; i--) {
@@ -3104,14 +3140,14 @@ static uint64_t pool_acquire_buf(
                 int64_t ev_ab = d->pool[scan].alloc_bytes;
                 evict_stack[evict_count++] = d->pool[scan];
                 d->pool_bytes -= ev_ab;
-                atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
+                pending_evict_bytes = add_sat_i64(pending_evict_bytes, ev_ab);
                 d->pool_count--;
                 if (scan < d->pool_count) {
                     memmove(&d->pool[scan], &d->pool[scan + 1], (size_t)(d->pool_count - scan) * sizeof(PooledGpuBuf));
                 }
                 if (match_idx > scan) match_idx--;
             }
-            if (had_match && add_sat_i64(tracked_total_bytes_pool_locked(d), reserved_extra) <= mem_limit) {
+            if (had_match && add_sat_i64(tracked_total_bytes(d) - pending_evict_bytes, reserved_extra) <= mem_limit) {
                 reused_addr = d->pool[match_idx].buf_addr;
                 reused_hmem = d->pool[match_idx].host_mem;
                 reused_slab = d->pool[match_idx].slab;
@@ -3123,39 +3159,42 @@ static uint64_t pool_acquire_buf(
         }
         if (!had_match) {
             while (d->pool_count > 0 &&
-                   add_sat_i64(tracked_total_bytes_pool_locked(d), add_sat_i64(reserved_extra, ab)) > mem_limit) {
+                   add_sat_i64(tracked_total_bytes(d) - pending_evict_bytes, add_sat_i64(reserved_extra, ab)) > mem_limit) {
                 if (evict_count == 32) {
-                    atomic_store_explicit(&d->pooled_bytes_atomic, d->pool_bytes, memory_order_relaxed);
                     pthread_mutex_unlock(&d->pool_lock);
                     for (int e = 0; e < evict_count; e++) {
+                        int64_t ev_ab = evict_stack[e].alloc_bytes;
                         destroy_raw_buf_unlocked(d, evict_stack[e].buf_addr, evict_stack[e].host_mem,
-                                                 evict_stack[e].slab, evict_stack[e].alloc_bytes);
+                                                 evict_stack[e].slab, ev_ab);
+                        atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
                     }
                     evict_count = 0;
+                    pending_evict_bytes = 0;
                     pthread_mutex_lock(&d->pool_lock);
                     continue;
                 }
                 int64_t ev_ab = d->pool[0].alloc_bytes;
                 evict_stack[evict_count++] = d->pool[0];
                 d->pool_bytes -= ev_ab;
-                atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
+                pending_evict_bytes = add_sat_i64(pending_evict_bytes, ev_ab);
                 d->pool_count--;
                 if (d->pool_count > 0) {
                     memmove(&d->pool[0], &d->pool[1], (size_t)d->pool_count * sizeof(PooledGpuBuf));
                 }
             }
-            if (add_sat_i64(tracked_total_bytes_pool_locked(d), add_sat_i64(reserved_extra, ab)) <= mem_limit) {
+            if (add_sat_i64(tracked_total_bytes(d) - pending_evict_bytes, add_sat_i64(reserved_extra, ab)) <= mem_limit) {
                 atomic_fetch_add_explicit(&d->total_tracked_bytes, ab, memory_order_release);
                 atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
                 reserved_fresh = 1;
             }
         }
-        atomic_store_explicit(&d->pooled_bytes_atomic, d->pool_bytes, memory_order_relaxed);
         pthread_mutex_unlock(&d->pool_lock);
 
         for (int e = 0; e < evict_count; e++) {
+            int64_t ev_ab = evict_stack[e].alloc_bytes;
             destroy_raw_buf_unlocked(d, evict_stack[e].buf_addr, evict_stack[e].host_mem,
-                                     evict_stack[e].slab, evict_stack[e].alloc_bytes);
+                                     evict_stack[e].slab, ev_ab);
+            atomic_fetch_sub_explicit(&d->total_tracked_bytes, ev_ab, memory_order_release);
         }
 
         if (reused_addr != 0) {
@@ -3170,7 +3209,7 @@ static uint64_t pool_acquire_buf(
                 (void)free_scratch_stream(s);
             }
             pthread_mutex_lock(&d->pool_lock);
-            if (add_sat_i64(tracked_total_bytes_pool_locked(d), reserved_extra) <= mem_limit) {
+            if (add_sat_i64(tracked_total_bytes(d), reserved_extra) <= mem_limit) {
                 for (int i = d->pool_count - 1; i >= 0; i--) {
                     if (d->pool[i].alloc_bytes == ab) {
                         uint64_t addr = d->pool[i].buf_addr;
@@ -3180,7 +3219,6 @@ static uint64_t pool_acquire_buf(
                         d->pool_bytes -= ab;
                         d->pool[i] = d->pool[d->pool_count - 1];
                         d->pool_count--;
-                        atomic_store_explicit(&d->pooled_bytes_atomic, d->pool_bytes, memory_order_relaxed);
                         pthread_mutex_unlock(&d->pool_lock);
                         *out_host_mem = hmem;
                         if (out_slab) *out_slab = sl;
@@ -3188,7 +3226,7 @@ static uint64_t pool_acquire_buf(
                     }
                 }
             }
-            if (add_sat_i64(tracked_total_bytes_pool_locked(d), add_sat_i64(reserved_extra, ab)) <= mem_limit) {
+            if (add_sat_i64(tracked_total_bytes(d), add_sat_i64(reserved_extra, ab)) <= mem_limit) {
                 atomic_fetch_add_explicit(&d->total_tracked_bytes, ab, memory_order_release);
                 atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
                 reserved_fresh = 1;
@@ -3264,13 +3302,13 @@ static int ensure_scratch_stream_ex(
 
     int64_t target_ab = min_ab;
     pthread_mutex_lock(&d->pool_lock);
-    int64_t proj = add_sat_i64(tracked_total_bytes_pool_locked(d) - cur, add_sat_i64(reserved_extra, min_ab));
+    int64_t proj = add_sat_i64(tracked_total_bytes(d) - cur, add_sat_i64(reserved_extra, min_ab));
     if (mem_limit > 0 && proj > mem_limit) {
         pthread_mutex_unlock(&d->pool_lock);
         drain_retired_stream_ex(s, 1, defer_dlpack);
         flush_pool(d);
         pthread_mutex_lock(&d->pool_lock);
-        proj = add_sat_i64(tracked_total_bytes_pool_locked(d) - cur, add_sat_i64(reserved_extra, min_ab));
+        proj = add_sat_i64(tracked_total_bytes(d) - cur, add_sat_i64(reserved_extra, min_ab));
         if (proj > mem_limit) {
             pthread_mutex_unlock(&d->pool_lock);
             return -1;
@@ -3279,7 +3317,7 @@ static int ensure_scratch_stream_ex(
     if (!force_shrink && cur > 0) {
         int64_t doubled = quantize_alloc_bytes(d, add_sat_i64(cur, cur));
         if (doubled > target_ab) {
-            int64_t proj_doubled = add_sat_i64(tracked_total_bytes_pool_locked(d) - cur,
+            int64_t proj_doubled = add_sat_i64(tracked_total_bytes(d) - cur,
                                                add_sat_i64(reserved_extra, doubled));
             if (mem_limit == 0 || proj_doubled <= mem_limit) {
                 target_ab = doubled;
@@ -3816,13 +3854,24 @@ static ERL_NIF_TERM dfm_gpu_submit_job(ErlNifEnv *caller_env, DfmGpuStream *s, D
         } else if (job->kind == DFM_JOB_INVOKE) {
             est_alloc = job->u.invoke.retry_needed;
         } else if (job->kind == DFM_JOB_FROM_POINTER) {
-            if (job->u.from_ptr.copy_if_unaligned && job->u.from_ptr.nbytes > 0) {
-                est_alloc = quantize_alloc_bytes(s->dev, job->u.from_ptr.nbytes);
+            DfmGpuDevice *d = s->dev;
+            int aligned = (d->page_size <= 1) || ((job->u.from_ptr.addr % (uint64_t)d->page_size) == 0);
+            if (d->unified_mem && !aligned && job->u.from_ptr.copy_if_unaligned && job->u.from_ptr.nbytes > 0) {
+                est_alloc = quantize_alloc_bytes(d, job->u.from_ptr.nbytes);
             }
         } else if (job->kind == DFM_JOB_FROM_DLPACK) {
-            if ((job->u.from_dlpack.copy_if_unaligned || job->u.from_dlpack.copy_if_host) &&
-                job->u.from_dlpack.nbytes > 0) {
-                est_alloc = quantize_alloc_bytes(s->dev, job->u.from_dlpack.nbytes);
+            DfmGpuDevice *d = s->dev;
+            int32_t dl_dev = job->u.from_dlpack.dl_device_type;
+            if (dl_dev == kDLCPU && job->u.from_dlpack.nbytes > 0) {
+                if (d->unified_mem) {
+                    int aligned = (d->page_size <= 1) ||
+                                  ((job->u.from_dlpack.eff_addr % (uint64_t)d->page_size) == 0);
+                    if (!aligned && job->u.from_dlpack.copy_if_unaligned) {
+                        est_alloc = quantize_alloc_bytes(d, job->u.from_dlpack.nbytes);
+                    }
+                } else if (job->u.from_dlpack.copy_if_host) {
+                    est_alloc = quantize_alloc_bytes(d, job->u.from_dlpack.nbytes);
+                }
             }
         }
         int need_sync = (add_sat_i64(tracked_total_bytes(s->dev), est_alloc) > mem_limit) ? 1 : 0;
@@ -5240,7 +5289,6 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     }
     d->streams[0] = s0;
     atomic_init(&d->num_streams, 1);
-    atomic_init(&d->pooled_bytes_atomic, 0);
     atomic_init(&d->pool_needs_trim, 0);
     atomic_init(&d->memory_limit, 0);
     atomic_init(&d->cache_limit, 0);
@@ -7528,6 +7576,12 @@ finish:
         job->env = NULL;
     }
 
+    if (s->pending_host_owners != NULL) {
+        if (drain_completed_host_owners_stream(s, defer_dlpack) && defer_dlpack == NULL) {
+            (void)drain_retired_stream_ex(s, 0, NULL);
+        }
+    }
+
     /* Unlock inline_lock before any enif_release_resource / enif_free_env / deleter calls. */
     if (inline_env != NULL) {
         if (inline_reply) *inline_reply = reply_val;
@@ -8519,13 +8573,27 @@ static void dfm_gpu_exec_job(
             break;
     }
 
+    if (s->pending_host_owners != NULL) {
+        if (drain_completed_host_owners_stream(s, defer_dlpack) && defer_dlpack == NULL) {
+            (void)drain_retired_stream_ex(s, 0, NULL);
+        }
+    }
+
     /* Unlock inline_lock before any enif_free_env / enif_release_resource / deleter calls. */
     if (inline_env != NULL) {
+        int had_deferred = (inline_deferred_dlpack.head != NULL ||
+                            inline_deferred_dlpack.host_head != NULL ||
+                            post_unlock_deleter_ptr != NULL);
         if (inline_reply) *inline_reply = reply_val;
         pthread_mutex_unlock(&s->inline_lock);
         dfm_gpu_inline_finish_dlpack_deleters(
             s, &inline_deferred_dlpack, post_unlock_deleter_ptr, post_unlock_deleter_ver
         );
+        if (job->kind == DFM_JOB_CLEAR_CACHE && had_deferred) {
+            pthread_mutex_lock(&s->inline_lock);
+            flush_pool(d);
+            pthread_mutex_unlock(&s->inline_lock);
+        }
     } else if (post_unlock_deleter_ptr != NULL) {
         dfm_dlpack_call_deleter(post_unlock_deleter_ptr, post_unlock_deleter_ver);
     }
@@ -8661,7 +8729,7 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
         int inflight_reserved = 0;
 
         pthread_mutex_lock(&d->pool_lock);
-        if (mem_limit == 0 || tracked_total_bytes_pool_locked(d) <= mem_limit) {
+        if (mem_limit == 0 || tracked_total_bytes(d) <= mem_limit) {
             for (int i = d->pool_count - 1; i >= 0; i--) {
                 if (d->pool[i].alloc_bytes == ab && d->pool[i].host_mem != NULL) {
                     popped_addr = d->pool[i].buf_addr;
@@ -8673,13 +8741,12 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
                     d->pool_bytes -= ab;
                     d->pool[i] = d->pool[d->pool_count - 1];
                     d->pool_count--;
-                    atomic_store_explicit(&d->pooled_bytes_atomic, d->pool_bytes, memory_order_relaxed);
                     break;
                 }
             }
         }
         if (popped_addr == 0) {
-            if (mem_limit > 0 && add_sat_i64(tracked_total_bytes_pool_locked(d), ab) > mem_limit) {
+            if (mem_limit > 0 && add_sat_i64(tracked_total_bytes(d), ab) > mem_limit) {
                 over_budget = 1;
             } else if (d->use_metal_slabs && ab <= d->slab_max_bytes) {
                 reserved_span = slab_reserve_span_locked(d, ab, &res_slab, &res_off, &res_host);

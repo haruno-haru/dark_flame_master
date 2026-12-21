@@ -102,14 +102,20 @@ test-c-nif-sanitizers: $(SRC) $(HEADERS) test/c_src/dfm_nif_safety_test.c test/c
 	trap 'rm -rf "$$tmp"' EXIT; \
 	san_cc="$(CC)"; \
 	if [ "$$san_cc" = "cc" ] && command -v clang >/dev/null 2>&1; then san_cc="clang"; fi; \
+	run_cc() { \
+	  case "$$san_cc" in \
+	    */*) if [ -x "$$san_cc" ]; then "$$san_cc" "$$@"; else $$san_cc "$$@"; fi ;; \
+	    *) $$san_cc "$$@" ;; \
+	  esac; \
+	}; \
 	echo "==> [1/4] C11 ASan+UBSan NIF safety harness"; \
-	$$san_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+	run_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
 	  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	  -DDFM_NIF_TEST_HARNESS -Itest/c_src test/c_src/dfm_nif_safety_test.c \
 	  -o "$$tmp/dfm_safety_asan" -lpthread -ldl; \
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/dfm_safety_asan"; \
 	echo "==> [2/4] C11 TSan NIF safety harness"; \
-	$$san_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+	run_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
 	  -O1 -g -fno-omit-frame-pointer -fsanitize=thread \
 	  -DDFM_NIF_TEST_HARNESS -Itest/c_src test/c_src/dfm_nif_safety_test.c \
 	  -o "$$tmp/dfm_safety_tsan" -lpthread -ldl; \
@@ -118,13 +124,13 @@ test-c-nif-sanitizers: $(SRC) $(HEADERS) test/c_src/dfm_nif_safety_test.c test/c
 	case "$(TARGET_OS)" in \
 	  Darwin|darwin) \
 	    if command -v leaks >/dev/null 2>&1; then \
-	      $$san_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+	      run_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
 	        -O1 -g -fno-omit-frame-pointer \
 	        -DDFM_NIF_TEST_HARNESS -Itest/c_src test/c_src/dfm_nif_safety_test.c \
 	        -o "$$tmp/dfm_safety_leaks" -lpthread -ldl; \
 	      leaks --atExit -- "$$tmp/dfm_safety_leaks"; \
 	    else \
-	      echo "  (macOS leaks not found; covered by ASan)"; \
+	      echo "  (macOS leaks not found; skipped)"; \
 	    fi ;; \
 	  *) \
 	    echo "  (macOS leaks not applicable; covered by LSan in ASan on Linux)" ;; \
@@ -132,15 +138,24 @@ test-c-nif-sanitizers: $(SRC) $(HEADERS) test/c_src/dfm_nif_safety_test.c test/c
 	echo "==> [4/4] Standalone pure-C11 leaf headers (-std=c11 -Wall -Wextra -Werror)"; \
 	printf '%s\n' \
 	  '#include "c_src/dfm_dlpack_abi.h"' \
+	  'int main(void) { return (sizeof(DLManagedTensor) > 0 && sizeof(DLManagedTensorVersioned) > 0) ? 0 : 1; }' \
+	  > "$$tmp/dlpack_abi_check.c"; \
+	printf '%s\n' \
 	  '#include "c_src/dfm_standalone_verify.h"' \
 	  'int main(void) { return verify_binary_is_standalone("/nonexistent/dfm_test.so") ? 1 : 0; }' \
-	  > "$$tmp/header_check.c"; \
-	$$san_cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I. \
-	  "$$tmp/header_check.c" -o "$$tmp/header_check"; \
-	"$$tmp/header_check"; \
-	$$san_cc -std=c11 -Wall -Wextra -Werror -I. \
-	  "$$tmp/header_check.c" -o "$$tmp/header_check_bare"; \
-	"$$tmp/header_check_bare"; \
+	  > "$$tmp/standalone_verify_check.c"; \
+	run_cc -std=c11 -Wall -Wextra -Werror -I. \
+	  "$$tmp/dlpack_abi_check.c" -o "$$tmp/dlpack_abi_check_bare"; \
+	"$$tmp/dlpack_abi_check_bare"; \
+	run_cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I. \
+	  "$$tmp/dlpack_abi_check.c" -o "$$tmp/dlpack_abi_check_posix"; \
+	"$$tmp/dlpack_abi_check_posix"; \
+	run_cc -std=c11 -Wall -Wextra -Werror -I. \
+	  "$$tmp/standalone_verify_check.c" -o "$$tmp/standalone_verify_check_bare"; \
+	"$$tmp/standalone_verify_check_bare"; \
+	run_cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I. \
+	  "$$tmp/standalone_verify_check.c" -o "$$tmp/standalone_verify_check_posix"; \
+	"$$tmp/standalone_verify_check_posix"; \
 	echo "ALL C11 NIF SANITIZER & HEADER CHECKS PASSED"
 
 clean:

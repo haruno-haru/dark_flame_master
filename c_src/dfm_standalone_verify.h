@@ -12,6 +12,8 @@
     (!defined(_XOPEN_SOURCE) || _XOPEN_SOURCE < 500)
 #ifdef _POSIX_C_SOURCE
 #error "dfm_standalone_verify.h requires _POSIX_C_SOURCE >= 200809L (or _GNU_SOURCE)"
+#elif defined(__GLIBC__)
+#error "dfm_standalone_verify.h must be included before glibc headers or compiled with -D_POSIX_C_SOURCE=200809L"
 #else
 #define _POSIX_C_SOURCE 200809L
 #endif
