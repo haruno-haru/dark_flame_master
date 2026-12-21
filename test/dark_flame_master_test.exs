@@ -1107,4 +1107,31 @@ defmodule DarkFlameMasterTest do
       assert_all_close(eval_dfm(lnot_fn, [x], device: :gpu), eval_ref(lnot_fn, [x]))
     end
   end
+
+  describe "s64 INT64_MIN reduce_max and window_max identities" do
+    test "CPU preserves exact INT64_MIN for s64 window_max and empty reduce_max" do
+      min_s64 = -9_223_372_036_854_775_808
+      t = Nx.tensor([min_s64, min_s64, min_s64], type: :s64)
+
+      win_fn = fn x -> Nx.window_max(x, {2}) end
+      assert Nx.to_flat_list(eval_dfm(win_fn, [t], device: :cpu)) == [min_s64, min_s64]
+
+      empty = Nx.iota({2, 0}, type: :s64)
+      red_fn = fn x -> Nx.reduce_max(x, axes: [1]) end
+      assert Nx.to_flat_list(eval_dfm(red_fn, [empty], device: :cpu)) == [min_s64, min_s64]
+    end
+
+    @tag :gpu
+    test "GPU preserves exact INT64_MIN for s64 window_max and empty reduce_max" do
+      min_s64 = -9_223_372_036_854_775_808
+      t = Nx.tensor([min_s64, min_s64, min_s64], type: :s64)
+
+      win_fn = fn x -> Nx.window_max(x, {2}) end
+      assert Nx.to_flat_list(eval_dfm(win_fn, [t], device: :gpu)) == [min_s64, min_s64]
+
+      empty = Nx.iota({2, 0}, type: :s64)
+      red_fn = fn x -> Nx.reduce_max(x, axes: [1]) end
+      assert Nx.to_flat_list(eval_dfm(red_fn, [empty], device: :gpu)) == [min_s64, min_s64]
+    end
+  end
 end

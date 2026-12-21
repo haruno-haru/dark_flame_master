@@ -3787,7 +3787,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp gpu_reduce_identity(:reduce_max, {:s, 8}), do: "Int8(-128)"
   defp gpu_reduce_identity(:reduce_max, {:s, 16}), do: "Int16(-32768)"
   defp gpu_reduce_identity(:reduce_max, {:s, 32}), do: "Int32(-2147483648)"
-  defp gpu_reduce_identity(:reduce_max, {:s, 64}), do: "Int64(-9223372036854775807)"
+  defp gpu_reduce_identity(:reduce_max, {:s, 64}), do: "Int64(-9223372036854775808)"
 
   defp gpu_reduce_identity(:reduce_min, {kind, _} = type) when kind in [:f, :bf, :f8_e4m3fn],
     do: Types.format_literal(:infinity, type)
