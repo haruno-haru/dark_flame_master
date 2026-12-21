@@ -103,36 +103,44 @@ test-c-nif-sanitizers: $(SRC) $(HEADERS) test/c_src/dfm_nif_safety_test.c test/c
 	san_cc="$(CC)"; \
 	if [ "$$san_cc" = "cc" ] && command -v clang >/dev/null 2>&1; then san_cc="clang"; fi; \
 	echo "==> [1/4] C11 ASan+UBSan NIF safety harness"; \
-	"$$san_cc" -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
-	  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+	$$san_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+	  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	  -DDFM_NIF_TEST_HARNESS -Itest/c_src test/c_src/dfm_nif_safety_test.c \
 	  -o "$$tmp/dfm_safety_asan" -lpthread -ldl; \
-	"$$tmp/dfm_safety_asan"; \
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/dfm_safety_asan"; \
 	echo "==> [2/4] C11 TSan NIF safety harness"; \
-	"$$san_cc" -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+	$$san_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
 	  -O1 -g -fno-omit-frame-pointer -fsanitize=thread \
 	  -DDFM_NIF_TEST_HARNESS -Itest/c_src test/c_src/dfm_nif_safety_test.c \
 	  -o "$$tmp/dfm_safety_tsan" -lpthread -ldl; \
 	"$$tmp/dfm_safety_tsan"; \
 	echo "==> [3/4] Leak check"; \
-	if [ "$(TARGET_OS)" = "Darwin" ] && command -v leaks >/dev/null 2>&1; then \
-	  "$$san_cc" -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
-	    -O1 -g -fno-omit-frame-pointer \
-	    -DDFM_NIF_TEST_HARNESS -Itest/c_src test/c_src/dfm_nif_safety_test.c \
-	    -o "$$tmp/dfm_safety_leaks" -lpthread -ldl; \
-	  leaks --atExit -- "$$tmp/dfm_safety_leaks"; \
-	else \
-	  echo "  (macOS leaks not applicable; covered by LSan in ASan on Linux)"; \
-	fi; \
-	echo "==> [4/4] Standalone pure-C11 leaf headers (-std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror)"; \
+	case "$(TARGET_OS)" in \
+	  Darwin|darwin) \
+	    if command -v leaks >/dev/null 2>&1; then \
+	      $$san_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+	        -O1 -g -fno-omit-frame-pointer \
+	        -DDFM_NIF_TEST_HARNESS -Itest/c_src test/c_src/dfm_nif_safety_test.c \
+	        -o "$$tmp/dfm_safety_leaks" -lpthread -ldl; \
+	      leaks --atExit -- "$$tmp/dfm_safety_leaks"; \
+	    else \
+	      echo "  (macOS leaks not found; covered by ASan)"; \
+	    fi ;; \
+	  *) \
+	    echo "  (macOS leaks not applicable; covered by LSan in ASan on Linux)" ;; \
+	esac; \
+	echo "==> [4/4] Standalone pure-C11 leaf headers (-std=c11 -Wall -Wextra -Werror)"; \
 	printf '%s\n' \
 	  '#include "c_src/dfm_dlpack_abi.h"' \
 	  '#include "c_src/dfm_standalone_verify.h"' \
 	  'int main(void) { return verify_binary_is_standalone("/nonexistent/dfm_test.so") ? 1 : 0; }' \
 	  > "$$tmp/header_check.c"; \
-	"$$san_cc" -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I. \
+	$$san_cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I. \
 	  "$$tmp/header_check.c" -o "$$tmp/header_check"; \
 	"$$tmp/header_check"; \
+	$$san_cc -std=c11 -Wall -Wextra -Werror -I. \
+	  "$$tmp/header_check.c" -o "$$tmp/header_check_bare"; \
+	"$$tmp/header_check_bare"; \
 	echo "ALL C11 NIF SANITIZER & HEADER CHECKS PASSED"
 
 clean:

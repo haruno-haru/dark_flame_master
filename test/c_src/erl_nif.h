@@ -109,6 +109,7 @@ static _Thread_local int g_mock_fail_res_next = 0;
 
 static _Atomic int g_mock_process_alive = 1;
 static _Atomic uint64_t g_mock_send_count = 0;
+static _Atomic uint64_t g_mock_env_free_count = 0;
 
 static inline MockTermNode *mock_node(ERL_NIF_TERM t) {
     return (MockTermNode *)(uintptr_t)t;
@@ -149,6 +150,7 @@ static inline void enif_free_env(ErlNifEnv *env) {
         if (cur->kind == MOCK_TERM_RES && cur->res_obj != NULL) {
             MockResHdr *h = (MockResHdr *)((unsigned char *)cur->res_obj - offsetof(MockResHdr, payload));
             int32_t prev = atomic_fetch_sub_explicit(&h->refcount, 1, memory_order_acq_rel);
+            assert(prev >= 1);
             if (prev == 1) {
                 if (h->type && h->type->dtor) h->type->dtor(NULL, h->payload);
                 free(h);
@@ -160,6 +162,7 @@ static inline void enif_free_env(ErlNifEnv *env) {
     if (!env->is_static) {
         pthread_mutex_destroy(&env->lock);
         free(env);
+        atomic_fetch_add_explicit(&g_mock_env_free_count, 1, memory_order_release);
     }
 }
 
