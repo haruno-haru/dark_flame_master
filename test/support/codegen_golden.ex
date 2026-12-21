@@ -1131,14 +1131,92 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
 
   def write_snapshot!(path) do
     snap = snapshot_all()
-    File.mkdir_p!(Path.dirname(path))
-    File.write!(path, :erlang.term_to_binary(snap, [:deterministic]))
+    write_snapshot_entries!(path, snap)
     snap
   end
 
-  def read_snapshot!(path) do
-    path |> File.read!() |> :erlang.binary_to_term([:safe])
+  def write_snapshot_entries!(path, entries) when is_list(entries) do
+    wire = {"dfm_golden_snapshot_v1", Enum.map(entries, &encode_snapshot_entry/1)}
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, :erlang.term_to_binary(wire, [:deterministic]))
+    :ok
   end
+
+  def read_snapshot!(path) do
+    decoded = path |> File.read!() |> :erlang.binary_to_term([:safe])
+    decode_snapshot_payload(decoded)
+  end
+
+  defp encode_snapshot_entry(entry) do
+    %{
+      "id" => encode_atom_or_bin(entry.id),
+      "kind" => encode_atom_or_bin(entry.kind),
+      "target" => encode_atom_or_bin(entry.target),
+      "opts" =>
+        Enum.map(entry.opts, fn {k, v} ->
+          {encode_atom_or_bin(k), encode_opt_value(v)}
+        end),
+      "l1_sha256" => entry.l1_sha256,
+      "l2_sha256" => entry.l2_sha256,
+      "l3_sha256" => entry.l3_sha256,
+      "byte_size" => entry.byte_size,
+      "stage_tags" => Enum.map(entry.stage_tags, &encode_atom_or_bin/1),
+      "mojo" => entry.mojo
+    }
+  end
+
+  defp encode_atom_or_bin(v) when is_atom(v), do: Atom.to_string(v)
+  defp encode_atom_or_bin(v) when is_binary(v), do: v
+
+  defp encode_opt_value(v) when is_boolean(v) or is_nil(v), do: v
+  defp encode_opt_value(v) when is_atom(v), do: {"atom", Atom.to_string(v)}
+  defp encode_opt_value(v), do: {"raw", v}
+
+  defp decode_snapshot_payload({"dfm_golden_snapshot_v1", entries}) when is_list(entries) do
+    known_ids =
+      Map.new(all_case_descriptors(), fn desc -> {Atom.to_string(desc.id), desc.id} end)
+
+    known_tags = Map.new(@all_stage_tags, fn tag -> {Atom.to_string(tag), tag} end)
+
+    Enum.map(entries, &decode_snapshot_entry(&1, known_ids, known_tags))
+  end
+
+  defp decode_snapshot_entry(entry, known_ids, known_tags) when is_map(entry) do
+    %{
+      id: decode_known_or_binary(Map.fetch!(entry, "id"), known_ids),
+      kind: decode_existing_atom_or_binary(Map.fetch!(entry, "kind")),
+      target: decode_existing_atom_or_binary(Map.fetch!(entry, "target")),
+      opts:
+        Enum.map(Map.fetch!(entry, "opts"), fn {k, v} ->
+          {decode_existing_atom_or_binary(k), decode_opt_value(v)}
+        end),
+      l1_sha256: Map.fetch!(entry, "l1_sha256"),
+      l2_sha256: Map.fetch!(entry, "l2_sha256"),
+      l3_sha256: Map.fetch!(entry, "l3_sha256"),
+      byte_size: Map.fetch!(entry, "byte_size"),
+      stage_tags:
+        Enum.map(Map.fetch!(entry, "stage_tags"), &decode_known_or_binary(&1, known_tags)),
+      mojo: Map.fetch!(entry, "mojo")
+    }
+  end
+
+  defp decode_known_or_binary(val, known_map) when is_binary(val) do
+    Map.get(known_map, val, val)
+  end
+
+  defp decode_known_or_binary(val, _known_map), do: val
+
+  defp decode_existing_atom_or_binary(val) when is_binary(val) do
+    String.to_existing_atom(val)
+  rescue
+    ArgumentError -> val
+  end
+
+  defp decode_existing_atom_or_binary(val), do: val
+
+  defp decode_opt_value({"atom", s}), do: decode_existing_atom_or_binary(s)
+  defp decode_opt_value({"raw", v}), do: v
+  defp decode_opt_value(v), do: v
 
   def canonicalize_for_l1(term) do
     {canonical, _ref_map} = canonicalize_refs(term, %{})
@@ -1263,7 +1341,14 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
         {{k2, v2}, acc2}
       end)
 
-    {Map.new(pairs), map}
+    canonical_map = Map.new(pairs)
+
+    if map_size(canonical_map) != map_size(m) do
+      raise ArgumentError,
+            "canonical L1 map key collision in golden canonicalization (expected #{map_size(m)} entries, got #{map_size(canonical_map)})"
+    end
+
+    {canonical_map, map}
   end
 
   defp canonicalize_refs(list, map) when is_list(list) do
@@ -1287,14 +1372,33 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   defp assert_no_ambiguous_ref_map_ties!([]), do: :ok
   defp assert_no_ambiguous_ref_map_ties!([_]), do: :ok
 
-  defp assert_no_ambiguous_ref_map_ties!([{sk1, _k1, _v1}, {sk2, _k2, _v2} = second | rest]) do
+  defp assert_no_ambiguous_ref_map_ties!([{sk1, k1, v1}, {sk2, k2, v2} = second | rest]) do
     if sk1 === sk2 do
-      raise ArgumentError,
-            "ambiguous unseen-reference map key sort tie in L1 golden canonicalization: #{inspect(sk1)}"
+      if contains_ref?(k1) or contains_ref?(v1) or contains_ref?(k2) or contains_ref?(v2) do
+        raise ArgumentError,
+              "ambiguous unseen-reference map key sort tie in L1 golden canonicalization: #{inspect(sk1)}"
+      else
+        raise ArgumentError,
+              "canonical L1 map key collision in golden canonicalization: #{inspect(sk1)}"
+      end
     end
 
     assert_no_ambiguous_ref_map_ties!([second | rest])
   end
+
+  defp contains_ref?(term) when is_reference(term), do: true
+  defp contains_ref?(term) when is_list(term), do: Enum.any?(term, &contains_ref?/1)
+
+  defp contains_ref?(term) when is_tuple(term),
+    do: term |> Tuple.to_list() |> Enum.any?(&contains_ref?/1)
+
+  defp contains_ref?(%{__struct__: _} = term),
+    do: term |> Map.from_struct() |> Map.values() |> Enum.any?(&contains_ref?/1)
+
+  defp contains_ref?(term) when is_map(term),
+    do: Enum.any?(term, fn {k, v} -> contains_ref?(k) or contains_ref?(v) end)
+
+  defp contains_ref?(_term), do: false
 
   defp strip_refs_for_sort(ref, seen) when is_reference(ref) do
     case Map.fetch(seen, ref) do
@@ -1338,7 +1442,10 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
   end
 
   defp strip_refs_for_sort(n, _seen) when is_integer(n), do: {:__dfm_sort_int__, n}
-  defp strip_refs_for_sort(f, _seen) when is_float(f), do: {:__dfm_sort_float__, f}
+
+  defp strip_refs_for_sort(f, _seen) when is_float(f),
+    do: {:__dfm_sort_float__, <<f::float-64>>}
+
   defp strip_refs_for_sort(other, _seen), do: {:__dfm_sort_other__, other}
 
   ## AST Stage-Table Census Helpers

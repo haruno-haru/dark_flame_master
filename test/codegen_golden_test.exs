@@ -221,12 +221,122 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       # Distinct int/float map keys sort deterministically without tying.
       assert CodegenGolden.canonicalize_for_l1(%{1 => :a, 1.0 => :b}) === %{1 => :a, 1.0 => :b}
 
-      # Ambiguous unseen-reference map-key ties fail fast rather than depending on term order.
+      # Signed zero (0.0 vs -0.0) has distinct IEEE-754 bit sort projections.
       a = make_ref()
       b = make_ref()
 
+      assert CodegenGolden.canonicalize_for_l1(%{a => 0.0, b => -0.0}) ===
+               CodegenGolden.canonicalize_for_l1(%{b => 0.0, a => -0.0})
+
+      assert CodegenGolden.canonicalize_for_l1(%{0.0 => a, -0.0 => b}) ===
+               CodegenGolden.canonicalize_for_l1(%{0.0 => b, -0.0 => a})
+
+      # Ambiguous unseen-reference map-key ties fail fast rather than depending on term order.
       assert_raise ArgumentError, ~r/ambiguous unseen-reference map key sort tie/, fn ->
         CodegenGolden.canonicalize_for_l1(%{a => a, b => a})
+      end
+
+      # Colliding %DarkFlameMaster.Mojo{} map keys after stripping file/line fail fast.
+      assert_raise ArgumentError, ~r/canonical L1 map key collision/, fn ->
+        CodegenGolden.canonicalize_for_l1(%{m1 => :first, m2 => :second})
+      end
+
+      assert_raise ArgumentError, ~r/canonical L1 map key collision/, fn ->
+        CodegenGolden.canonicalize_for_l1(%{m1 => :same, m2 => :same})
+      end
+    end
+
+    test "write_snapshot!/1 and read_snapshot!/1 round-trip safely in a fresh BEAM VM" do
+      tmp_dir =
+        Path.join(
+          System.tmp_dir!(),
+          "dfm_golden_snap_#{System.unique_integer([:positive, :monotonic])}"
+        )
+
+      snap_path = Path.join(tmp_dir, "golden.etf")
+      legacy_path = Path.join(tmp_dir, "legacy.etf")
+
+      try do
+        snap = CodegenGolden.write_snapshot!(snap_path)
+        assert CodegenGolden.read_snapshot!(snap_path) === snap
+        assert CodegenGolden.diff_snapshots(CodegenGolden.read_snapshot!(snap_path), snap) == []
+
+        removed_id = "removed_cross_rev_case_cpu"
+        legacy_entries = [%{hd(snap) | id: removed_id}]
+        CodegenGolden.write_snapshot_entries!(legacy_path, legacy_entries)
+
+        elixir_bin = System.find_executable("elixir")
+        assert elixir_bin != nil
+
+        ebin_args =
+          Path.join(Mix.Project.build_path(), "lib/*/ebin")
+          |> Path.wildcard()
+          |> Enum.flat_map(&["-pa", &1])
+
+        fresh_vm_script = """
+        [snap_path, legacy_path, removed_id] = System.argv()
+
+        # Verify dynamic case IDs are NOT yet interned in this fresh BEAM VM.
+        for dynamic_id <- ["eager_fill_1d_cpu", "qwen3_prefill_gpu_m0", removed_id] do
+          try do
+            String.to_existing_atom(dynamic_id)
+            raise "expected dynamic atom " <> dynamic_id <> " to be uninterned in fresh VM"
+          rescue
+            ArgumentError -> :ok
+          end
+        end
+
+        # Raw ETF payload decodes with [:safe] before CodegenGolden is even loaded.
+        raw_decoded = snap_path |> File.read!() |> :erlang.binary_to_term([:safe])
+        {"dfm_golden_snapshot_v1", raw_entries} = raw_decoded
+        if length(raw_entries) != 131, do: raise("unexpected raw snapshot count")
+
+        # Full snapshot decodes cleanly with [:safe] as the very first CodegenGolden call.
+        # Avoid literal atom syntax here so parsing this script does not pre-intern case IDs.
+        restored = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(snap_path)
+        if length(restored) != 131, do: raise("unexpected restored count")
+
+        for expected_id <- ["eager_fill_1d_cpu", "qwen3_prefill_gpu_m0"] do
+          found =
+            Enum.any?(restored, fn e ->
+              is_atom(e.id) and Atom.to_string(e.id) == expected_id
+            end)
+
+          if not found, do: raise("missing restored atom id: " <> expected_id)
+        end
+
+        # Unknown cross-revision case ID decodes with [:safe] without interning a new atom.
+        legacy = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(legacy_path)
+        [legacy_entry] = legacy
+        if legacy_entry.id != removed_id, do: raise("unexpected legacy id: " <> inspect(legacy_entry.id))
+
+        try do
+          String.to_existing_atom(removed_id)
+          raise "read_snapshot!/1 must not intern unknown case IDs"
+        rescue
+          ArgumentError -> :ok
+        end
+
+        IO.puts("FRESH_VM_OK")
+        """
+
+        {out, status} =
+          System.cmd(
+            elixir_bin,
+            ebin_args ++ ["-e", fresh_vm_script, "--", snap_path, legacy_path, removed_id],
+            stderr_to_stdout: true
+          )
+
+        assert status == 0, "Fresh BEAM read_snapshot!/1 check failed:\n#{out}"
+        assert String.contains?(out, "FRESH_VM_OK")
+
+        # Cross-revision snapshot with unknown binary ID cleanly reports :case_set_mismatch.
+        legacy_restored = CodegenGolden.read_snapshot!(legacy_path)
+
+        assert [{:case_set_mismatch, [^removed_id], _missing}] =
+                 CodegenGolden.diff_snapshots(legacy_restored, snap)
+      after
+        File.rm_rf(tmp_dir)
       end
     end
   end
