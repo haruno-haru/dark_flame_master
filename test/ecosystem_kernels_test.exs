@@ -297,28 +297,8 @@ defmodule DarkFlameMaster.EcosystemKernelsTest do
       assert cpu_exotic =~ "_dfm_cpu_par_range("
     end
 
-    test "all 4 rank-2 transpose combos including X^T @ dY and N<K vs K<=N match evaluator across dtypes" do
-      key = Nx.Random.key(505)
-      {a, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {32, 48}, type: :f32)
-      {b, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {48, 20}, type: :f32)
-      {at, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {48, 32}, type: :f32)
-      {bt_small, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {20, 48}, type: :f32)
-      {bt_large, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {64, 48}, type: :f32)
-
-      # LogisticRegression-shaped X^T @ dY
-      {x_lr, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {256, 16}, type: :f32)
-      {dy_lr, _key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {256, 4}, type: :f32)
-
-      cases = [
-        {fn x, y -> Nx.dot(x, [1], y, [0]) end, [a, b]},
-        {fn x, y -> Nx.dot(x, [1], y, [1]) end, [a, bt_small]},
-        {fn x, y -> Nx.dot(x, [0], y, [0]) end, [at, b]},
-        {fn x, y -> Nx.dot(x, [0], y, [1]) end, [at, bt_small]},
-        {fn x, y -> Nx.dot(x, [0], y, [1]) end, [at, bt_large]},
-        {fn x, y -> Nx.dot(x, [0], y, [0]) end, [x_lr, dy_lr]}
-      ]
-
-      for {fun, [lhs, rhs]} <- cases do
+    test "all 4 rank-2 transpose combos including X^T @ dY and N<K vs K<=N match evaluator in f32 and f64" do
+      for {fun, [lhs, rhs]} <- rank2_dot_cases() do
         # f32 on CPU & GPU (with strict IEEE f32 check on GPU too)
         ref = eval_reference(fun, [lhs, rhs])
 
@@ -332,14 +312,6 @@ defmodule DarkFlameMaster.EcosystemKernelsTest do
           assert_all_close(got, ref, atol: 1.0e-4, rtol: 1.0e-4)
         end
 
-        # f16 and bf16 on CPU & GPU
-        for dt <- [:f16, :bf16] do
-          assert_dfm_matches_evaluator(fun, [Nx.as_type(lhs, dt), Nx.as_type(rhs, dt)],
-            atol: 5.0e-2,
-            rtol: 5.0e-2
-          )
-        end
-
         # f64 on CPU
         assert_dfm_matches_evaluator(fun, [Nx.as_type(lhs, :f64), Nx.as_type(rhs, :f64)],
           targets: [:cpu],
@@ -347,6 +319,39 @@ defmodule DarkFlameMaster.EcosystemKernelsTest do
           rtol: 1.0e-11
         )
       end
+    end
+
+    test "all 4 rank-2 transpose combos including X^T @ dY and N<K vs K<=N match evaluator in f16 and bf16" do
+      for {fun, [lhs, rhs]} <- rank2_dot_cases() do
+        for dt <- [:f16, :bf16] do
+          assert_dfm_matches_evaluator(fun, [Nx.as_type(lhs, dt), Nx.as_type(rhs, dt)],
+            atol: 5.0e-2,
+            rtol: 5.0e-2
+          )
+        end
+      end
+    end
+
+    defp rank2_dot_cases do
+      key = Nx.Random.key(505)
+      {a, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {32, 48}, type: :f32)
+      {b, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {48, 20}, type: :f32)
+      {at, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {48, 32}, type: :f32)
+      {bt_small, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {20, 48}, type: :f32)
+      {bt_large, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {64, 48}, type: :f32)
+
+      # LogisticRegression-shaped X^T @ dY
+      {x_lr, key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {256, 16}, type: :f32)
+      {dy_lr, _key} = Nx.Random.uniform(key, -1.0, 1.0, shape: {256, 4}, type: :f32)
+
+      [
+        {fn x, y -> Nx.dot(x, [1], y, [0]) end, [a, b]},
+        {fn x, y -> Nx.dot(x, [1], y, [1]) end, [a, bt_small]},
+        {fn x, y -> Nx.dot(x, [0], y, [0]) end, [at, b]},
+        {fn x, y -> Nx.dot(x, [0], y, [1]) end, [at, bt_small]},
+        {fn x, y -> Nx.dot(x, [0], y, [1]) end, [at, bt_large]},
+        {fn x, y -> Nx.dot(x, [0], y, [0]) end, [x_lr, dy_lr]}
+      ]
     end
 
     test "rank-3 resize contractions (HWC, CHW, NHWC, swapped operand order) match evaluator" do
