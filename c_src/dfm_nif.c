@@ -781,6 +781,9 @@ static inline void dfm_cpu_pause(void) {
     __asm__ __volatile__("isb" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__riscv)
+    /* Base RV32I/RV64I Zihintpause encoding (FENCE W, 0 = 0x0100000f), safe NOP on all RV cores. */
+    __asm__ __volatile__(".insn i 0x0f, 0, x0, x0, 0x010" ::: "memory");
 #else
     sched_yield();
 #endif

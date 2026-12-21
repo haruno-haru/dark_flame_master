@@ -804,7 +804,12 @@ defmodule Mix.Tasks.Dfm.Doctor do
 
     target_check =
       if basic_ok? and runtime_check == :ok and entries_check == :ok do
-        Toolchain.validate_precompiled_entries_target(manifest, dir, probe_opts)
+        try do
+          Toolchain.validate_precompiled_entries_target(manifest, dir, probe_opts)
+        rescue
+          e in ArgumentError ->
+            {:error, Exception.message(e)}
+        end
       else
         :ok
       end

@@ -543,7 +543,7 @@ uv pip install --python ~/.local/share/mojo-venv/bin/python --prerelease=allow \
 
 By default, compiled kernels live in a user-private cache (`~/Library/Caches/dark_flame_master` on macOS, or `~/.cache/dark_flame_master` on Linux), namespaced by OS, architecture, ABI, and Mojo runtime hash.
 
-For multi-node deployments, baking precompiled kernels into your release with `mix dfm.compile` is strongly preferred over sharing a writable cache directory across nodes. By default, `mix dfm.compile` targets a portable CPU baseline (`x86-64-v2` on x86_64, `apple-m1` on macOS, and `generic` on Linux ARM64) and records required ISA features in the manifest so nodes validate compatibility offline before loading.
+For multi-node deployments, baking precompiled kernels into your release with `mix dfm.compile` is strongly preferred over sharing a writable cache directory across nodes. By default, `mix dfm.compile` targets a portable CPU baseline (`x86-64-v2` on x86_64, `apple-m1` on macOS, `generic` on Linux ARM64, and `generic-rv64` on Linux RISC-V 64-bit) and records required ISA features in the manifest so nodes validate compatibility offline before loading.
 
 ```sh
 # Override the target CPU baseline when precompiling for a homogeneous fleet

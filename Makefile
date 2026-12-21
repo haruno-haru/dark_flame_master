@@ -80,7 +80,7 @@ ifneq ($(filter Darwin darwin,$(TARGET_OS)),)
 else
   NIF_LDFLAGS = -shared -pthread
   ifneq ($(filter Linux linux,$(TARGET_OS)),)
-    ifneq ($(or $(findstring aarch64,$(TARGET_ARCH)),$(findstring arm64,$(TARGET_ARCH)),$(findstring x86_64,$(TARGET_ARCH)),$(findstring amd64,$(TARGET_ARCH))),)
+    ifneq ($(or $(findstring aarch64,$(TARGET_ARCH)),$(findstring arm64,$(TARGET_ARCH)),$(findstring x86_64,$(TARGET_ARCH)),$(findstring amd64,$(TARGET_ARCH)),$(findstring riscv64,$(TARGET_ARCH))),)
       NIF_LDFLAGS += -Wl,-z,max-page-size=65536
     endif
   endif

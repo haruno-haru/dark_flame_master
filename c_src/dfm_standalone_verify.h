@@ -86,6 +86,22 @@ static inline int is_modular_runtime_basename(const char *bn) {
 }
 
 #if defined(__linux__)
+#if defined(__GLIBC__)
+static inline int is_strictly_versioned_so_dep(const char *dep, const char *stem) {
+    if (!has_prefix(dep, stem)) return 0;
+    size_t plen = strlen(stem);
+    const char *p = dep + plen;
+    if (*p != '.') return 0;
+    p++;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p != '\0') {
+        if (*p < '0' || *p > '9') return 0;
+        p++;
+    }
+    return 1;
+}
+#endif
+
 static inline int is_versioned_so_dep(const char *dep, const char *stem) {
     if (!has_prefix(dep, stem)) return 0;
     size_t plen = strlen(stem);
@@ -124,10 +140,14 @@ static inline int is_safe_prefixed_so_dep(const char *dep, const char *prefix) {
     }
     size_t mid_end = len - suffix_len;
     if (mid_end <= plen) return 0;
-    for (size_t i = 0; i < len; i++) {
+    char first = dep[plen];
+    if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9'))) {
+        return 0;
+    }
+    for (size_t i = plen + 1; i < mid_end; i++) {
         char c = dep[i];
         int ok_ch = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                    c == '_' || c == '.' || c == '-';
+                    c == '_' || c == '-';
         if (!ok_ch) return 0;
     }
     return 1;
@@ -143,17 +163,23 @@ static inline int is_allowed_standalone_dep(const char *dep) {
     return 1;
 #elif defined(__linux__)
     if (strchr(dep, '/') != NULL || strstr(dep, "..") != NULL) return 0;
-    return is_versioned_so_dep(dep, "libc.so") ||
-           is_versioned_so_dep(dep, "libm.so") ||
+#if defined(__GLIBC__)
+    return is_strictly_versioned_so_dep(dep, "libc.so") ||
+           is_strictly_versioned_so_dep(dep, "libm.so") ||
+           is_strictly_versioned_so_dep(dep, "libpthread.so") ||
+           is_strictly_versioned_so_dep(dep, "libdl.so") ||
+           is_strictly_versioned_so_dep(dep, "librt.so") ||
+           is_strictly_versioned_so_dep(dep, "ld-linux.so") ||
+           is_safe_prefixed_so_dep(dep, "ld-linux-") ||
            is_versioned_so_dep(dep, "libgcc_s.so") ||
-           is_versioned_so_dep(dep, "libpthread.so") ||
-           is_versioned_so_dep(dep, "libdl.so") ||
-           is_versioned_so_dep(dep, "librt.so") ||
-           is_versioned_so_dep(dep, "libatomic.so") ||
-           is_versioned_so_dep(dep, "ld-linux.so") ||
+           is_versioned_so_dep(dep, "libatomic.so");
+#else
+    return strcmp(dep, "libc.so") == 0 ||
            is_safe_prefixed_so_dep(dep, "libc.musl-") ||
            is_safe_prefixed_so_dep(dep, "ld-musl-") ||
-           is_safe_prefixed_so_dep(dep, "ld-linux-");
+           is_versioned_so_dep(dep, "libgcc_s.so") ||
+           is_versioned_so_dep(dep, "libatomic.so");
+#endif
 #else
     (void)dep;
     return 0;
@@ -227,6 +253,9 @@ static inline int verify_macho_cmds(const struct mach_header_64 *hdr, const unsi
 #endif
 #ifndef DT_AUDIT
 #define DT_AUDIT 0x6ffffefc
+#endif
+#ifndef EM_RISCV
+#define EM_RISCV 243
 #endif
 
 static inline int elf64_validate_loads(const Elf64_Phdr *phdrs, uint16_t phnum, uint64_t fsize) {
@@ -321,6 +350,37 @@ static inline int verify_binary_fd_is_standalone(int fd, uint64_t fsize) {
         ehdr.e_phnum == 0 || ehdr.e_phnum > 256) {
         return 0;
     }
+#if defined(__x86_64__)
+    if (ehdr.e_machine != EM_X86_64) {
+        return 0;
+    }
+#elif defined(__aarch64__)
+    if (ehdr.e_machine != EM_AARCH64) {
+        return 0;
+    }
+#elif defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 64)
+    if (ehdr.e_machine != EM_RISCV) {
+        return 0;
+    }
+    if ((ehdr.e_flags & ~0x7u) != 0u) {
+        return 0;
+    }
+#if defined(__riscv_float_abi_double)
+    if ((ehdr.e_flags & 0x6u) != 0x4u) {
+        return 0;
+    }
+#elif defined(__riscv_float_abi_single)
+    if ((ehdr.e_flags & 0x6u) != 0x2u) {
+        return 0;
+    }
+#elif defined(__riscv_float_abi_soft)
+    if ((ehdr.e_flags & 0x6u) != 0x0u) {
+        return 0;
+    }
+#else
+#error "unsupported RISC-V float ABI (expected lp64, lp64f, or lp64d)"
+#endif
+#endif
     uint64_t ph_bytes = (uint64_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
     if (ehdr.e_phoff > fsize || ph_bytes > fsize - ehdr.e_phoff) {
         return 0;
