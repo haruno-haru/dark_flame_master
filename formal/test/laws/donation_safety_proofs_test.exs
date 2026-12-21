@@ -1435,8 +1435,7 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
         """
 
     law weighted_combine_no_residual_unsafe(p_id, x_id, w_id, out_id),
-      requires:
-        is_integer(p_id) and is_integer(x_id) and is_integer(w_id) and is_integer(out_id),
+      requires: is_integer(p_id) and is_integer(x_id) and is_integer(w_id) and is_integer(out_id),
       ensures:
         Donation.in_place_safe?(
           {:weighted_combine,
@@ -1468,8 +1467,7 @@ defmodule DarkFlameMasterFormal.DonationSafetyProofsTest do
       """
 
     law weighted_combine_res_type_mismatch_unsafe(p_id, x_id, w_id, out_id),
-      requires:
-        is_integer(p_id) and is_integer(x_id) and is_integer(w_id) and is_integer(out_id),
+      requires: is_integer(p_id) and is_integer(x_id) and is_integer(w_id) and is_integer(out_id),
       ensures:
         Donation.in_place_safe?(
           {:weighted_combine,
