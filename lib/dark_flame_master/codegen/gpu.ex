@@ -2676,7 +2676,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     # Match only convertible `var d_<id> = DeviceBuffer[...](ctx[], ptr, cnt, owning=False)`
     # lines outside strings/comments and without quotes/hashes in args_str.
     decl_re =
-      ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|^([ \t]*var[ \t]+)(d_\d+)[ \t]*=[ \t]*DeviceBuffer\[[^\]]+\]\(ctx\[\],[ \t]*([^\n\r#"']+?),[ \t]*owning=False\)([ \t]*(?:#[^\n\r]*)?\r?)$/m
+      ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\(?:\r\n|[\s\S])|[^"\\\n])*"|'(?:\\(?:\r\n|[\s\S])|[^'\\\n])*'|#[^\n]*|^([ \t]*var[ \t]+)(d_\d+)[ \t]*=[ \t]*DeviceBuffer\[[^\]]+\]\(ctx\[\],[ \t]*([^\n\r#"']+?),[ \t]*owning=False\)([ \t]*(?:#[^\n\r]*)?\r?)$/m
 
     # Find every d_<id> variable that is ever used as a DeviceBuffer (i.e. NOT followed by .unsafe_ptr())
     # outside of its own convertible `var d_<id> = DeviceBuffer[..., owning=False)` declaration LHS.
@@ -2775,7 +2775,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     strip_unsafe_ptr = fn src, safe_converted ->
       Regex.replace(
-        ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|#[^\n]*|(?<![A-Za-z0-9_.])(d_\d+)\.unsafe_ptr\(\)/,
+        ~r/"""(?:\\[\s\S]|(?!""")[^\\])*"""|'''(?:\\[\s\S]|(?!''')[^\\])*'''|"(?:\\(?:\r\n|[\s\S])|[^"\\\n])*"|'(?:\\(?:\r\n|[\s\S])|[^'\\\n])*'|#[^\n]*|(?<![A-Za-z0-9_.])(d_\d+)\.unsafe_ptr\(\)/,
         src,
         fn
           full, "" -> full
@@ -2809,7 +2809,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp do_split_first_arg(<<>>, 0, 0, 0, first, acc) when is_binary(first) do
     second = acc |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()
 
-    if first != "" and second != "" do
+    if first != "" and not String.starts_with?(first, "*") and pure_int_count_expr?(second) do
       {:ok, first}
     else
       :error
@@ -2853,6 +2853,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp do_split_first_arg(<<",", _rest::binary>>, 0, 0, 0, _first, _acc), do: :error
   defp do_split_first_arg(<<";", _rest::binary>>, 0, 0, 0, _first, _acc), do: :error
+  defp do_split_first_arg(<<"=", _rest::binary>>, 0, 0, 0, _first, _acc), do: :error
 
   defp do_split_first_arg(<<"(", rest::binary>>, p, b, br, first, acc),
     do: do_split_first_arg(rest, p + 1, b, br, first, ["(" | acc])
@@ -2884,6 +2885,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp consume_quoted(<<>>, _q, _acc), do: :error
   defp consume_quoted(<<?\n, _rest::binary>>, _q, _acc), do: :error
 
+  defp consume_quoted(<<"\\\r\n", rest::binary>>, q, acc),
+    do: consume_quoted(rest, q, ["\r\n", "\\" | acc])
+
   defp consume_quoted(<<"\\", c::utf8, rest::binary>>, q, acc),
     do: consume_quoted(rest, q, [<<c::utf8>>, "\\" | acc])
 
@@ -2906,6 +2910,169 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp consume_triple_quoted(<<c::utf8, rest::binary>>, delim, acc),
     do: consume_triple_quoted(rest, delim, [<<c::utf8>> | acc])
+
+  defp pure_int_count_expr?(expr) when is_binary(expr) do
+    case tokenize_pure_int_expr(expr, []) do
+      {:ok, []} ->
+        false
+
+      {:ok, tokens} ->
+        case parse_int_add(tokens) do
+          {:ok, []} -> true
+          _ -> false
+        end
+
+      :error ->
+        false
+    end
+  end
+
+  defp tokenize_pure_int_expr(<<>>, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp tokenize_pure_int_expr(<<c, rest::binary>>, acc) when c in [?\s, ?\t],
+    do: tokenize_pure_int_expr(rest, acc)
+
+  defp tokenize_pure_int_expr(<<"//", rest::binary>>, acc),
+    do: tokenize_pure_int_expr(rest, [:floordiv | acc])
+
+  defp tokenize_pure_int_expr(<<"+", rest::binary>>, acc),
+    do: tokenize_pure_int_expr(rest, [:plus | acc])
+
+  defp tokenize_pure_int_expr(<<"-", rest::binary>>, acc),
+    do: tokenize_pure_int_expr(rest, [:minus | acc])
+
+  defp tokenize_pure_int_expr(<<"*", rest::binary>>, acc),
+    do: tokenize_pure_int_expr(rest, [:mul | acc])
+
+  defp tokenize_pure_int_expr(<<"%", rest::binary>>, acc),
+    do: tokenize_pure_int_expr(rest, [:mod | acc])
+
+  defp tokenize_pure_int_expr(<<"(", rest::binary>>, acc),
+    do: tokenize_pure_int_expr(rest, [:lparen | acc])
+
+  defp tokenize_pure_int_expr(<<")", rest::binary>>, acc),
+    do: tokenize_pure_int_expr(rest, [:rparen | acc])
+
+  defp tokenize_pure_int_expr(<<",", rest::binary>>, acc),
+    do: tokenize_pure_int_expr(rest, [:comma | acc])
+
+  defp tokenize_pure_int_expr(<<c, _::binary>> = bin, acc) when c in ?0..?9 do
+    rest = skip_digits(bin)
+
+    case rest do
+      <<next, _::binary>>
+      when next in ?A..?Z or next in ?a..?z or next == ?_ or next == ?. ->
+        :error
+
+      _ ->
+        tokenize_pure_int_expr(rest, [:int | acc])
+    end
+  end
+
+  defp tokenize_pure_int_expr(<<c, _::binary>> = bin, acc)
+       when c in ?A..?Z or c in ?a..?z or c == ?_ do
+    {ident, rest} = take_ident(bin, [])
+    tokenize_pure_int_expr(rest, [{:ident, ident} | acc])
+  end
+
+  defp tokenize_pure_int_expr(_other, _acc), do: :error
+
+  defp skip_digits(<<c, rest::binary>>) when c in ?0..?9, do: skip_digits(rest)
+  defp skip_digits(rest), do: rest
+
+  defp take_ident(<<c, rest::binary>>, acc)
+       when c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c == ?_,
+       do: take_ident(rest, [c | acc])
+
+  defp take_ident(rest, acc), do: {acc |> Enum.reverse() |> List.to_string(), rest}
+
+  defp parse_int_add(tokens) do
+    case parse_int_mul(tokens) do
+      {:ok, rest} -> parse_int_add_tail(rest)
+      :error -> :error
+    end
+  end
+
+  defp parse_int_add_tail([op | rest]) when op in [:plus, :minus] do
+    case parse_int_mul(rest) do
+      {:ok, rest2} -> parse_int_add_tail(rest2)
+      :error -> :error
+    end
+  end
+
+  defp parse_int_add_tail(tokens), do: {:ok, tokens}
+
+  defp parse_int_mul(tokens) do
+    case parse_int_unary(tokens) do
+      {:ok, rest} -> parse_int_mul_tail(rest)
+      :error -> :error
+    end
+  end
+
+  defp parse_int_mul_tail([op | rest]) when op in [:mul, :floordiv, :mod] do
+    case parse_int_unary(rest) do
+      {:ok, rest2} -> parse_int_mul_tail(rest2)
+      :error -> :error
+    end
+  end
+
+  defp parse_int_mul_tail(tokens), do: {:ok, tokens}
+
+  defp parse_int_unary([op | rest]) when op in [:plus, :minus], do: parse_int_unary(rest)
+  defp parse_int_unary(tokens), do: parse_int_primary(tokens)
+
+  defp parse_int_primary([:int | rest]), do: {:ok, rest}
+
+  defp parse_int_primary([{:ident, "Int"}, :lparen | rest]) do
+    case parse_int_add(rest) do
+      {:ok, [:rparen | rest2]} -> {:ok, rest2}
+      _ -> :error
+    end
+  end
+
+  defp parse_int_primary([{:ident, name}, :lparen | rest]) when name in ["max", "min"] do
+    case parse_int_call_args(rest, 0) do
+      {:ok, count, rest2} when count >= 2 -> {:ok, rest2}
+      _ -> :error
+    end
+  end
+
+  defp parse_int_primary([{:ident, name} | rest])
+       when name not in [
+              "Int",
+              "max",
+              "min",
+              "True",
+              "False",
+              "None",
+              "and",
+              "or",
+              "not",
+              "if",
+              "else",
+              "for",
+              "in",
+              "lambda"
+            ] do
+    {:ok, rest}
+  end
+
+  defp parse_int_primary([:lparen | rest]) do
+    case parse_int_add(rest) do
+      {:ok, [:rparen | rest2]} -> {:ok, rest2}
+      _ -> :error
+    end
+  end
+
+  defp parse_int_primary(_), do: :error
+
+  defp parse_int_call_args(tokens, count) do
+    case parse_int_add(tokens) do
+      {:ok, [:comma | rest]} -> parse_int_call_args(rest, count + 1)
+      {:ok, [:rparen | rest]} -> {:ok, count + 1, rest}
+      _ -> :error
+    end
+  end
 
   defp rewrite_cached_launches(launches, [], _device_buf_vars), do: launches
 
@@ -17664,7 +17831,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           end)
 
         {grid_str, grid_exprs} = format_gpu_dim(spec.grid_dim)
-        {block_str, _block_exprs} = format_gpu_dim(spec.block_dim)
+        {block_str, block_exprs} = format_gpu_dim(spec.block_dim)
+        launch_dim_exprs = grid_exprs ++ block_exprs
 
         smem_opt =
           cond do
@@ -17680,7 +17848,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           launch_line =
             "        ctx[].enqueue_function[#{kname}](#{dev_args}, grid_dim=#{grid_str}, block_dim=#{block_str}#{smem_opt})"
-            |> guard_launch(grid_exprs)
+            |> guard_launch(launch_dim_exprs)
 
           {kernel_def, launch_line}
         else
@@ -17787,7 +17955,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             pack_init <>
               "\n" <>
               ("        ctx[].enqueue_function[#{thunk_name}](#{dev_args}, grid_dim=#{grid_str}, block_dim=#{block_str}#{smem_opt})"
-               |> guard_launch(grid_exprs))
+               |> guard_launch(launch_dim_exprs))
 
           {kernel_def <> "\n\n" <> thunk_def, launch_line}
         end

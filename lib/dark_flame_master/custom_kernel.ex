@@ -525,9 +525,18 @@ defmodule DarkFlameMaster.CustomKernel do
 
   defp validate_dim_elem!(n, _key) when is_integer(n) and n > 0, do: :ok
 
-  defp validate_dim_elem!({:ceil_div, count, block}, _key)
+  defp validate_dim_elem!({:ceil_div, count, block}, :grid_dim)
        when is_integer(count) and count >= 0 and is_integer(block) and block > 0,
        do: :ok
+
+  defp validate_dim_elem!({:ceil_div, count, block}, :block_dim)
+       when is_integer(count) and count > 0 and is_integer(block) and block > 0,
+       do: :ok
+
+  defp validate_dim_elem!(other, :block_dim) do
+    raise ArgumentError,
+          "mojo_kernel/2 :block_dim element must be a positive integer or {:ceil_div, pos_int, pos_int}, got: #{inspect(other)}"
+  end
 
   defp validate_dim_elem!(other, key) do
     raise ArgumentError,

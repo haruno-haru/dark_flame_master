@@ -1582,6 +1582,121 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
           device: :gpu
         )
       end
+
+      # Generic verify_static_node_attrs! must use strict !== (rejecting integer 2 vs float 2.0)
+      max_iter_type_mismatch = fn x ->
+        max_iter = if Nx.axis_size(x, 0) == 27, do: 2.0, else: 2
+        Nx.LinAlg.eigh(x, max_iter: max_iter)
+      end
+
+      assert_raise ArgumentError, ~r/attribute :max_iter changed across probe shapes/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          max_iter_type_mismatch,
+          [DarkFlameMaster.dyn({:m, 3, 3}, :f32)],
+          device: :cpu
+        )
+      end
+
+      # CustomKernel must reject zero-thread {:ceil_div, 0, block} in :block_dim (scalar or tuple),
+      # while still permitting {:ceil_div, 0, block} in :grid_dim and guarding dynamic block_exprs.
+      for bad_block <- [{:ceil_div, 0, 8}, {4, {:ceil_div, 0, 8}}, {4, 1, {:ceil_div, 0, 8}}] do
+        assert_raise ArgumentError,
+                     ~r/:block_dim element must be a positive integer or \{:ceil_div, pos_int, pos_int\}/,
+                     fn ->
+                       DarkFlameMaster.mojo_kernel([Nx.template({4}, :f32)],
+                         name: "zero_ceil_block",
+                         output: Nx.template({4}, :f32),
+                         grid_dim: 1,
+                         block_dim: bad_block,
+                         gpu: """
+                         def zblk_k(inp: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+                             var i = Int(thread_idx.x)
+                             if i < 4:
+                                 dst[unsafe_offset=i] = inp[unsafe_offset=i]
+                         """
+                       )
+                     end
+      end
+
+      zero_grid_src =
+        DarkFlameMaster.to_mojo(
+          fn x ->
+            DarkFlameMaster.mojo_kernel([x],
+              name: "zero_ceil_grid",
+              output: Nx.template({4}, :f32),
+              grid_dim: {:ceil_div, 0, 8},
+              block_dim: 8,
+              gpu: """
+              def zgrid_k(inp: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin]):
+                  var i = Int(thread_idx.x)
+                  if i < 4:
+                      dst[unsafe_offset=i] = inp[unsafe_offset=i]
+              """,
+              fallback: fn t -> t end
+            )
+          end,
+          [Nx.template({4}, :f32)],
+          device: :gpu
+        )
+
+      assert zero_grid_src =~ "if 0 > 0:"
+
+      dyn_block_no_scalar = fn x ->
+        m = Nx.axis_size(x, 0)
+
+        DarkFlameMaster.mojo_kernel([x],
+          name: "dyn_block_guard",
+          output: Nx.template({m}, :f32),
+          grid_dim: 1,
+          block_dim: {:ceil_div, m - 1, 8},
+          dynamic_args: [m],
+          gpu: """
+          def dblk_k(inp: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin], n: Int64):
+              var i = Int(thread_idx.x)
+              if i < Int(n):
+                  dst[unsafe_offset=i] = inp[unsafe_offset=i]
+          """,
+          fallback: fn t -> t end
+        )
+      end
+
+      {g_dblk, _} =
+        DarkFlameMaster.Dynamic.build_graph(
+          dyn_block_no_scalar,
+          [DarkFlameMaster.dyn({:m}, :f32)],
+          device: :gpu
+        )
+
+      assert Codegen.GPU.generate(g_dblk) =~ "if (((Int(_dim_0) - 1) + 7) // 8) > 0:"
+
+      dyn_block_with_scalar = fn x, s ->
+        m = Nx.axis_size(x, 0)
+
+        DarkFlameMaster.mojo_kernel([x],
+          name: "dyn_block_scalar_guard",
+          output: Nx.template({m}, :f32),
+          scalars: [s],
+          grid_dim: 1,
+          block_dim: {:ceil_div, m - 1, 8},
+          dynamic_args: [m],
+          gpu: """
+          def dblk_sc_k(inp: Pointer[Float32, MutAnyOrigin], dst: Pointer[Float32, MutAnyOrigin], scale: Float32, n: Int64):
+              var i = Int(thread_idx.x)
+              if i < Int(n):
+                  dst[unsafe_offset=i] = inp[unsafe_offset=i] * scale
+          """,
+          fallback: fn t, scale -> Nx.multiply(t, scale) end
+        )
+      end
+
+      {g_dblk_sc, _} =
+        DarkFlameMaster.Dynamic.build_graph(
+          dyn_block_with_scalar,
+          [DarkFlameMaster.dyn({:m}, :f32), Nx.template({}, :f32)],
+          device: :gpu
+        )
+
+      assert Codegen.GPU.generate(g_dblk_sc) =~ "if (((Int(_dim_0) - 1) + 7) // 8) > 0:"
     end
 
     @tag :gpu

@@ -1114,6 +1114,10 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
              %{entries: %{"old" => "."}, target_meta: %{"old" => stale_entry_meta}}},
             {"bad_entry_dotdot",
              %{entries: %{"old" => ".."}, target_meta: %{"old" => stale_entry_meta}}},
+            {"bad_entry_backslash",
+             %{entries: %{"old" => "sub\\old.so"}, target_meta: %{"old" => stale_entry_meta}}},
+            {"bad_entry_nul",
+             %{entries: %{"old" => "old\0.so"}, target_meta: %{"old" => stale_entry_meta}}},
             {"bad_entry_target_flags_minimal",
              %{entries: %{"old" => "old.so"}, target_meta: %{"old" => %{target_flags: :invalid}}}},
             {"bad_entry_target_flags_full",
@@ -1209,6 +1213,10 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
             {"dot_entry", %{entries: %{"old" => "."}, target_meta: %{"old" => stale_entry_meta}}},
             {"dotdot_entry",
              %{entries: %{"old" => ".."}, target_meta: %{"old" => stale_entry_meta}}},
+            {"backslash_entry",
+             %{entries: %{"old" => "sub\\old.so"}, target_meta: %{"old" => stale_entry_meta}}},
+            {"nul_entry",
+             %{entries: %{"old" => "old\0.so"}, target_meta: %{"old" => stale_entry_meta}}},
             {"bad_entry_target_flags_minimal",
              %{entries: %{"old" => "old.so"}, target_meta: %{"old" => %{target_flags: :invalid}}}},
             {"bad_entry_empty_meta",
@@ -1234,14 +1242,72 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
         assert written_rt.runtime_sha8 == matched_rt_sha8
       end
 
-      # Merging a standalone entry over a runtime_required: true manifest with mismatched
-      # runtime_sha8 must reset cleanly instead of preserving the poisoned runtime_sha8.
+      # Merging a standalone entry over a runtime_required: true manifest with a real staged
+      # runtime directory must preserve "stale" when runtime_sha8 matches and reset cleanly when
+      # runtime_sha8 is mismatched (directly discriminating the runtime_sha8 prefix check).
+      stage_fake_runtime_dir! = fn dir ->
+        File.mkdir_p!(dir)
+
+        magic =
+          if match?({:unix, :darwin}, :os.type()),
+            do: <<0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0>>,
+            else: <<0x7F, ?E, ?L, ?F, 0, 0, 0, 0>>
+
+        core_stems = [
+          "libMSupportGlobals",
+          "libAsyncRTRuntimeGlobals",
+          "libKGENCompilerRTShared",
+          "libAsyncRTMojoBindings"
+        ]
+
+        ctx =
+          Enum.reduce(core_stems, :crypto.hash_init(:sha256), fn stem, acc ->
+            fname = "#{stem}#{ext}"
+            bin = magic <> stem
+            File.write!(Path.join(dir, fname), bin)
+
+            acc
+            |> :crypto.hash_update(fname)
+            |> :crypto.hash_update(<<0>>)
+            |> :crypto.hash_update(bin)
+          end)
+
+        ctx |> :crypto.hash_final() |> Base.encode16(case: :lower)
+      end
+
+      matched_sha8_sa_dir = Path.join(base, "batch_rt_matched_sha8_sa")
+      staged_rt_sha256 = stage_fake_runtime_dir!.(matched_sha8_sa_dir)
+      staged_rt_sha8 = binary_part(staged_rt_sha256, 0, 8)
+      bad_rt_sha8 = if staged_rt_sha8 == "00000000", do: "11111111", else: "00000000"
+
+      staged_rt_manifest =
+        Map.merge(base_rt_manifest, %{
+          runtime_sha256: staged_rt_sha256,
+          runtime_sha8: staged_rt_sha8
+        })
+
+      File.write!(
+        Path.join(matched_sha8_sa_dir, "manifest.etf"),
+        :erlang.term_to_binary(staged_rt_manifest)
+      )
+
+      assert :ok ==
+               DarkFlameMaster.Toolchain.write_manifest_batch!(matched_sha8_sa_dir, [
+                 fresh_standalone_entry
+               ])
+
+      written_matched_sa = DarkFlameMaster.Toolchain.read_manifest(matched_sha8_sa_dir)
+      assert written_matched_sa.entries == %{"stale" => "libstale.so", "fresh_key" => sample_lib}
+      assert written_matched_sa.runtime_required == true
+      assert written_matched_sa.runtime_sha256 == staged_rt_sha256
+      assert written_matched_sa.runtime_sha8 == staged_rt_sha8
+
       mismatched_sha8_sa_dir = Path.join(base, "batch_rt_mismatched_sha8_sa")
-      File.mkdir_p!(mismatched_sha8_sa_dir)
+      ^staged_rt_sha256 = stage_fake_runtime_dir!.(mismatched_sha8_sa_dir)
 
       File.write!(
         Path.join(mismatched_sha8_sa_dir, "manifest.etf"),
-        :erlang.term_to_binary(Map.put(base_rt_manifest, :runtime_sha8, "00000000"))
+        :erlang.term_to_binary(Map.put(staged_rt_manifest, :runtime_sha8, bad_rt_sha8))
       )
 
       assert :ok ==
@@ -1251,9 +1317,38 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
 
       written_mismatched_sa = DarkFlameMaster.Toolchain.read_manifest(mismatched_sha8_sa_dir)
       assert written_mismatched_sa.entries == %{"fresh_key" => sample_lib}
-      assert written_mismatched_sa.runtime_required == false
-      assert Map.get(written_mismatched_sa, :runtime_sha8) == nil
-      assert Map.get(written_mismatched_sa, :runtime_sha256) == nil
+      assert written_mismatched_sa.runtime_required == true
+      assert written_mismatched_sa.runtime_sha256 == staged_rt_sha256
+      assert written_mismatched_sa.runtime_sha8 == staged_rt_sha8
+      refute written_mismatched_sa.runtime_sha8 == bad_rt_sha8
+
+      # validate_precompiled_entries and lookup_precompiled must also reject backslash and NUL filenames
+      for bad_name <- ["sub\\lib.so", "lib\0.so"] do
+        assert {:error, msg_bad_entry} =
+                 DarkFlameMaster.Toolchain.validate_precompiled_entries(
+                   %{entries: %{"k" => bad_name}, target_meta: %{"k" => stale_entry_meta}},
+                   base
+                 )
+
+        assert msg_bad_entry =~ "invalid entry filename"
+
+        bad_lookup_dir = Path.join(base, "bad_name_lookup_#{:erlang.phash2(bad_name)}")
+        File.mkdir_p!(bad_lookup_dir)
+        bad_src = "// bad entry filename #{:erlang.phash2(bad_name)}\n"
+        bad_key = DarkFlameMaster.Toolchain.source_key(:cpu, bad_src)
+
+        write_standalone_manifest!(bad_lookup_dir, %{
+          entries: %{bad_key => bad_name},
+          target_meta: %{bad_key => stale_entry_meta}
+        })
+
+        assert {:error, msg_bad_lookup} =
+                 DarkFlameMaster.Toolchain.lookup_precompiled(:cpu, bad_src,
+                   precompiled_dir: bad_lookup_dir
+                 )
+
+        assert msg_bad_lookup =~ "invalid entry filename"
+      end
 
       # lookup_precompiled/3 with unloaded NIF must return {:error, ...} instead of raising
       # on both standalone verification and Linux host libc ABI detection

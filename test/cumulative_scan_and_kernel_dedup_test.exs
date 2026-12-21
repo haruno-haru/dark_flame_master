@@ -531,6 +531,20 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
             "        var d_991 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr().unsafe_offset(len(\")),\")), 4, owning=False)",
             "        var d_990 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), len(\", owning=False)#\"), owning=True)",
             "        var d_989 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4); _ = len(1, owning=False)",
+            "        var d_987 = DeviceBuffer[DType.float32](ctx[], ptr=in_0.unsafe_ptr(), size=4, owning=False)",
+            "        var d_986 = DeviceBuffer[DType.float32](ctx[], size=4, ptr=in_0.unsafe_ptr(), owning=False)",
+            "        var d_985 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), size=4, owning=False)",
+            "        var d_984 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), sizes.pop(), owning=False)",
+            "        var d_983 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(sizes.pop(), 1), owning=False)",
+            "        var d_982 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(Int(4) + 0, 1), owning=False)",
+            "        var _cont_dq = \"line1 \\\nd_996.unsafe_ptr()\"",
+            "        var _cont_sq = 'line1 \\\nd_996.unsafe_ptr()'",
+            "        var _cont_crlf = \"line1 \\\r\nd_996.unsafe_ptr()\"",
+            "        var _cont_decl = \"line1 \\\n        var d_981 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)\"",
+            "        _ = _cont_dq",
+            "        _ = _cont_sq",
+            "        _ = _cont_crlf",
+            "        _ = _cont_decl",
             "        if True:",
             "            var d_992 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)",
             "            _ = d_992.unsafe_ptr()",
@@ -550,6 +564,12 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
             "        _ = d_991.unsafe_ptr()",
             "        _ = d_990.unsafe_ptr()",
             "        _ = d_989.unsafe_ptr()",
+            "        _ = d_987.unsafe_ptr()",
+            "        _ = d_986.unsafe_ptr()",
+            "        _ = d_985.unsafe_ptr()",
+            "        _ = d_984.unsafe_ptr()",
+            "        _ = d_983.unsafe_ptr()",
+            "        _ = d_982.unsafe_ptr()",
             "        ctx[].enqueue_function[decl_edge_k](in_0.unsafe_ptr(), out_0.unsafe_ptr(), grid_dim=1, block_dim=4)"
           ],
           "\n"
@@ -573,10 +593,21 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       de_src = DarkFlameMaster.to_mojo(custom_decl_edges, [Nx.template({4}, :f32)], device: :gpu)
       assert de_src =~ "var d_996 = in_0.unsafe_ptr()   # trailing comment"
       assert de_src =~ "var d_995 = in_0.unsafe_ptr()   "
+      assert de_src =~ "var d_982 = in_0.unsafe_ptr()\n"
       assert de_src =~ "_ = d_996\n"
       assert de_src =~ "_ = d_995\n"
-      refute de_src =~ "d_996.unsafe_ptr()"
+      assert de_src =~ "_ = d_982\n"
+      refute de_src =~ "_ = d_996.unsafe_ptr()"
       refute de_src =~ "d_995.unsafe_ptr()"
+      refute de_src =~ "d_982.unsafe_ptr()"
+
+      # Backslash-continued single/double-quoted strings (LF and CRLF) must never be rewritten
+      assert de_src =~ "var _cont_dq = \"line1 \\\n            d_996.unsafe_ptr()\""
+      assert de_src =~ "var _cont_sq = 'line1 \\\n            d_996.unsafe_ptr()'"
+      assert de_src =~ "var _cont_crlf = \"line1 \\\r\n            d_996.unsafe_ptr()\""
+
+      assert de_src =~
+               "var _cont_decl = \"line1 \\\n                    var d_981 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=False)\""
 
       assert de_src =~
                "var d_994 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4, owning=True)"
@@ -592,6 +623,22 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
 
       assert de_src =~
                "var d_989 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), 4); _ = len(1, owning=False)"
+
+      # Keyword-arg DeviceBuffer declarations and side-effecting count expressions must remain untouched
+      assert de_src =~
+               "var d_987 = DeviceBuffer[DType.float32](ctx[], ptr=in_0.unsafe_ptr(), size=4, owning=False)"
+
+      assert de_src =~
+               "var d_986 = DeviceBuffer[DType.float32](ctx[], size=4, ptr=in_0.unsafe_ptr(), owning=False)"
+
+      assert de_src =~
+               "var d_985 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), size=4, owning=False)"
+
+      assert de_src =~
+               "var d_984 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), sizes.pop(), owning=False)"
+
+      assert de_src =~
+               "var d_983 = DeviceBuffer[DType.float32](ctx[], in_0.unsafe_ptr(), max(sizes.pop(), 1), owning=False)"
 
       # Duplicate variable names where one branch is unconverted must never rewrite either branch
       # or strip .unsafe_ptr() from either branch.
@@ -614,6 +661,11 @@ defmodule DarkFlameMaster.CumulativeScanAndKernelDedupTest do
       assert de_src =~ "_ = d_991.unsafe_ptr()"
       assert de_src =~ "_ = d_990.unsafe_ptr()"
       assert de_src =~ "_ = d_989.unsafe_ptr()"
+      assert de_src =~ "_ = d_987.unsafe_ptr()"
+      assert de_src =~ "_ = d_986.unsafe_ptr()"
+      assert de_src =~ "_ = d_985.unsafe_ptr()"
+      assert de_src =~ "_ = d_984.unsafe_ptr()"
+      assert de_src =~ "_ = d_983.unsafe_ptr()"
     end
   end
 

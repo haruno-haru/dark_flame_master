@@ -714,7 +714,9 @@ defmodule DarkFlameMaster.Toolchain do
 
   defp valid_entry_filename?(filename) do
     is_binary(filename) and filename != "" and filename not in [".", ".."] and
-      Path.basename(filename) == filename
+      Path.basename(filename) == filename and
+      not String.contains?(filename, "\\") and
+      not String.contains?(filename, <<0>>)
   end
 
   defp valid_manifest_entry_target_meta?(entry_meta) do

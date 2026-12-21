@@ -2185,7 +2185,7 @@ defmodule DarkFlameMaster.Dynamic do
           :scan_op,
           :reverse
         ] do
-      if Map.get(nb, key) != Map.get(no, key) do
+      if Map.get(nb, key) !== Map.get(no, key) do
         raise ArgumentError,
               "dynamic compilation failed: attribute #{inspect(key)} changed across probe shapes " <>
                 "(#{inspect(Map.get(nb, key))} vs #{inspect(Map.get(no, key))})"
