@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-21
+
+### Added
+
+- **`mix dfm.doctor` diagnostic task**: Inspects the local Elixir/OTP runtime, C NIF status, Mojo/MAX toolchain version and discovery, CPU topology and ISA features (`silico_cpu`), GPU discovery and optional live runtime probe (`--no-gpu`), cache and precompiled AOT manifest readiness, and strict CI exit codes (`--strict`).
+- **Native `Nx.LinAlg` block kernels and fast full `svd`**: Added native single-kernel CPU (zero-Modular-runtime `_DfmCpuBuf` with `DfmCpuPool` batch parallelism) and GPU (1 CTA per batch, warp-portable, zero host-sync loops) lowering for `%Nx.Block.LinAlg.{Cholesky,LU,Solve,Determinant,QR}` (with complex fallback), plus Householder QR `O(M^2 * K)` orthogonal basis completion fixing the `O(M^3)` scaling cliff in `svd(full_matrices?: true)`.
+- **Native `:cumulative_scan` lowering**: Added direct CPU and GPU lowering for `%Nx.Block.{CumulativeSum,CumulativeProduct,CumulativeMin,CumulativeMax}` across `Nx.Defn` and eager `DarkFlameMaster.Backend` (parallel CPU with `Float64` sum accumulation, tiled GPU block scan with exact serial path for `f16`/`bf16` sum/product), collapsing large-axis scans such as 128K-vocab `top_p` sampling from 145 kernels to 1.
+- **Standalone zero-Modular-runtime CPU AOT for FFT and linear algebra**: Eliminated all `List[T]` allocations from generated CPU kernels so all 9 `fft`/`ifft`/`eigh`/`svd` variants and the native `cholesky`/`lu`/`solve`/`qr`/`determinant` kernels compile into pure-libc standalone `.so`/`.dylib` libraries (down to `~36 KB`).
+- **Formal verification (`formal/`)**: Added 6 Lean 4 donation-safety theorems covering `:weighted_combine` in-place residual aliasing and type matching (`6` suites, `105` proofs, `0 sorry`, `0 warnings`).
+
+### Performance
+
+- **x86_64 AVX-512 VNNI, AVX-VNNI, and AVX2 Q16 W4/W8 CPU kernels**: Added hardware-specialized `vpdpbusd` (AVX-512 VNNI and 256-bit AVX-VNNI) and saturation-free Haswell AVX2 (`pmadd.ub.sw` W4 and 1-pass `int16` `pmadd.wd` W8) Q16 quantized decode, `2x4` prefill, and MoE decode kernels plus widened FP32 prefill paths (verified zero illegal ISA leakage across target CPUs; up to `98%` cold-DRAM STREAM read bandwidth and `863-943 GFLOPS` on 16-core Zen 4 AVX-512 VNNI, and `83%-96%` STREAM / `234 GFLOPS` on 4-vCPU AVX-VNNI).
+- **Fused GPU MoE router, weighted combine, shared sort, and zero-spill Metal 4 MMA**: Added fused `%Nx.Block.TopK` warp/block routing with `softmax`/`sum`-norm fusion and small-N mixed-precision router GEMV/MMA cast absorption, zero-temporary `vec4` weighted combine with in-place residual donation, shared 1-CTA counting sort and compact tile schedule across sibling `gather_matmul` ops (`19/21/24 -> 7/7/8` launches per layer), and zero-spill Metal 4 MoE MMA (`BM=64 4x1` and `BM=32 2x2`), speeding up `Qwen3-30B-A3B-4bit` 1-layer MoE prefill by up to `1.47x` on Apple Silicon Metal 4.
+- **GPU prefill fusions and Metal 4 FlashAttention**: Added division-free 2D grid-stride `split_elem` (`2.41x` faster `split_swiglu` at `S=512`), generalized prefill horizontal `:qkv_post` fusion (absorbing Q/K/V slices and dual-consumer `:view_alias`/dual-write, cutting Qwen3 prefill launches `15 -> 9`), contiguous `vec4` slab `:slice`/`:put_slice`, SMEM-tiled GQA-grouped Metal 4 MMA `FlashPrefill` with cached `DeviceFunction`, and warp-portable register-cached `rms_norm`.
+- **Cross-layer kernel deduplication and generalized transformer fusions**: Added alpha-normalized GPU/CPU kernel-body and GPU host-dispatch deduplication (collapsing a 32-layer Llama graph from `1,510` kernel definitions to `21`), `_DfmCpuTempArena` reuse, and pointer-only GPU views; generalized `RMSNorm` (`Nx.pow(x, 2)` and Gemma `shift: 1.0`), Axon 2-op `Softmax`, additive-bias and `Nx.tile` GQA `FlashAttention`, trailing-reshape GQA `RoPE`, and 2D `LayerNorm` matchers for drop-in Bumblebee model fusion.
+- **Parallel CPU FFT, GPU `c64` atomic `indexed_add`, and general `Nx.dot` GEMM lowering**: Added hoisted Bluestein setup and `DfmCpuPool` outer-batch parallel CPU FFT (`22.3x` on `fft(400)x101`), parallel dual-`Float32` atomic GPU `c64` `indexed_add` (`29.5x` on `32k` overlap-add), and unified float `dot` rank-flattening and transpose absorption to 2D/batched GEMM with skinny-channel GPU transpose and parallel CPU general `dot`.
+
+### Fixed
+
+- Hardened GPU codegen, Metal shared-memory barriers, MoE sort keys, 2D/3D grid bounds, `FlashPrefill` NaN preservation, `cumulative_scan` tile-to-tile carry parity and `f16`/`bf16` rounding causality, and CPU/GPU QR scaling and degenerate LinAlg edge cases.
+- Isolated user `:gpu_launch` and custom Mojo code from internal compiler import scans and view rewriters with string-aware Mojo indentation, sanitized `:name`/`:block_dim`/`:grid_dim` validation, strengthened `Dynamic` probe/DAG unification (prior-probe DAG refinement, `output_template` container structure checks, and LinAlg aspect-ratio straddle guards), and hardened `Toolchain` and `mix dfm.doctor` manifest, Linux libc ABI, and standalone binary checks.
+- Split the Nx doctest suite across 4 CI shards (`nx_doctest_{1..4}_test.exs`) for balanced parallel test runs.
+
 ## [0.2.0] - 2026-12-20
 
 ### Changed
@@ -58,5 +82,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Persistent dynamic work-stealing CPU worker pool in the C NIF (`DFM_NIF_STATE_ABI` v5), heterogeneous performance-core and cgroup-aware CPU scheduling/affinity via `silico_cpu` (`:cpu_scheduling` / `DFM_CPU_SCHEDULING` with Linux `pthread_setaffinity_np` and macOS `QOS_CLASS_USER_INITIATED`), parallel CPU Conv2D (`im2col` + `matmul` + parallel general fallback), cache-blocked parallel CPU Transpose, parallel CPU reductions/casts and multi-stage SIMD elementwise stages, ARMv8.6+ `bfmmla` `bf16` CPU GEMM, L1-fused 4x4 FMA quantized CPU prefill and 4-row SIMD decode, unified `target_cpu: "native"` normalization, offline AOT CPU ISA feature validation in `manifest.etf` (cold-release safe), zero-wake Linux unified-memory CUDA GPU `:auto` detection via `silico_gpu`, and 64 KiB ELF `PT_LOAD` page-size alignment on Linux `aarch64` for portable 4K/16K/64K kernel execution (rebuilds existing Linux `aarch64` caches).
 - Parallel GPU bitonic `sort`/`argsort` (shared-memory block sort for `<= 1024` and block-fused global bitonic merge for large axes such as 128K-vocab `top_k` sampling), parallel `Float32`-atomic GPU `f16`/`bf16` `window_scatter_max`/`min` and `indexed_add` for mixed-precision CNN and Transformer training, zero-recompile shape-polymorphic GPU `Backend.constant/3` and scalar `broadcast/4` fills for large tensors, public `linalg.matmul.gpu.apple` `ConvIm2colParams` import compatibility, and Mojo 1.3+ split runtime library staging (`libLLVMSupport`, `libMDriverCompilation`, `libMDriver`) plus updated `matmul`/`batched_matmul` and value-captured `{var ...}` epilogue codegen.
 
+[0.2.1]: https://github.com/haruno-haru/dark_flame_master/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/haruno-haru/dark_flame_master/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/haruno-haru/dark_flame_master/releases/tag/v0.1.0

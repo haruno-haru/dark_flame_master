@@ -9,9 +9,9 @@ Nx.defn -> Fusion -> Mojo -> Native Shared Lib -> C NIF
 ```
 
 - **Drop-in `Nx.Defn.Compiler` and eager CPU/GPU `Nx.Backend`**: Dedicated per-stream GPU worker threads (zero BEAM `DirtyIo` starvation; up to 8 concurrent CUDA streams) and `Nx.donatable/1` zero-allocation GPU buffer donation.
-- **Automatic LLM & training fusion**: Elementwise chains, matmul epilogues, RMSNorm, LayerNorm, 1-pass Cross-Entropy, RoPE, Split-SwiGLU/GeGLU/ReGLU, masked softmax, FlashAttention with GQA and single-launch Split-K FlashDecode, W4A16/W8A16 quantized matmuls, and 3D stacked MoE `Quantization.gather_matmul/4`.
-- **Dynamic shapes & zero-runtime AOT**: Compile symbolic sequence dimensions once without recompiling, and ship offline AOT releases (`mix dfm.compile`) -- including zero-Modular-runtime standalone pure-CPU libraries (down to `77 KB` on Alpine ARM64 musl).
-- **Full-freedom `~MOJO` & interop**: Differentiable inline GPU/CPU Mojo kernels with runtime `:scalars`, `:in_place`/`:bitcast` donation, `:zero_outputs`, and `:custom_grad`; zero-copy `Nx.to_pointer/2`, `Nx.from_pointer/5`, `DarkFlameMaster.DLPack` (v0.8 & v1.0, verified with PyTorch `kDLCUDA` and NumPy), device-resident `print_value`/`:hooks`/`Nx.runtime_call/3`, cuDNN-free `conv2d` forward/backward, FP8, complex numbers, native FFT, `eigh`/`svd`, and `99` Lean 4 formal proofs in CI.
+- **Automatic LLM & training fusion**: Elementwise chains, matmul epilogues, RMSNorm, LayerNorm, 1-pass Cross-Entropy, RoPE, Split-SwiGLU/GeGLU/ReGLU, masked softmax, FlashAttention with GQA and single-launch Split-K FlashDecode, W4A16/W8A16 quantized matmuls, 3D stacked MoE `Quantization.gather_matmul/4` with fused router/combine, and cross-layer kernel deduplication.
+- **Dynamic shapes & zero-runtime AOT**: Compile symbolic sequence dimensions once without recompiling, and ship offline AOT releases (`mix dfm.compile`) -- including zero-Modular-runtime standalone pure-CPU libraries (down to `36 KB` for FFT/LinAlg and `77 KB` for quantized LLM decode on Alpine ARM64 musl).
+- **Full-freedom `~MOJO` & interop**: Differentiable inline GPU/CPU Mojo kernels with runtime `:scalars`, `:in_place`/`:bitcast` donation, `:zero_outputs`, and `:custom_grad`; zero-copy `Nx.to_pointer/2`, `Nx.from_pointer/5`, `DarkFlameMaster.DLPack` (v0.8 & v1.0, verified with PyTorch `kDLCUDA` and NumPy), device-resident `print_value`/`:hooks`/`Nx.runtime_call/3`, cuDNN-free `conv2d` forward/backward, FP8, complex numbers, native FFT, `cumulative_scan`, native `Nx.LinAlg` (`cholesky`/`lu`/`solve`/`qr`/`determinant`/`eigh`/`svd`), and `105` Lean 4 formal proofs in CI.
 
 ## Performance Highlights
 
@@ -172,7 +172,7 @@ Add `dark_flame_master` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:dark_flame_master, "~> 0.2.0"}
+    {:dark_flame_master, "~> 0.2.1"}
   ]
 end
 ```
@@ -518,10 +518,11 @@ python3.12 -m venv ~/.local/share/mojo-venv
 ~/.local/share/mojo-venv/bin/pip install "mojo>=1.3.0" "max>=26.8.0"
 ```
 
-Verify that you got Mojo 1.3+ (not legacy 25.x):
+Verify that you got Mojo 1.3+ (not legacy 25.x), and run `mix dfm.doctor` (`--strict` in CI, `--no-gpu` on headless build hosts) to verify your runtime, C NIF, Mojo/MAX toolchain, CPU ISA features, GPU discovery, and cache/AOT setup:
 
 ```sh
 ~/.local/share/mojo-venv/bin/mojo --version
+mix dfm.doctor
 ```
 
 On Linux, install `build-essential` (or your distro equivalent) plus CUDA or ROCm drivers for GPU targets. On macOS, install Xcode and download the Metal shader compiler once:
@@ -558,7 +559,7 @@ A few deployment notes to keep in mind:
 
 ## Verification
 
-- **Lean 4 formal proofs (`mix formal`)**: 6 proof suites (`99` theorems, `0 sorry`, blocking in CI) verifying `Coordinator` protocols, `SymDim` algebra, `Hardware` ISA gating, `Donation` safety (including custom kernels and segmented hooks), `DfmGpuStream` lock-order DAG / wait-graph acyclicity / causal barriers / retired-list liveness, and 3-state `DfmBackingOrigin` / DLPack capsule single-deleter invariants and 16-dtype bijection.
+- **Lean 4 formal proofs (`mix formal`)**: 6 proof suites (`105` theorems, `0 sorry`, blocking in CI) verifying `Coordinator` protocols, `SymDim` algebra, `Hardware` ISA gating, `Donation` safety (including custom kernels, segmented hooks, and MoE weighted combine), `DfmGpuStream` lock-order DAG / wait-graph acyclicity / causal barriers / retired-list liveness, and 3-state `DfmBackingOrigin` / DLPack capsule single-deleter invariants and 16-dtype bijection.
 - **CUDA sanitizers**: Quad NVIDIA `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`) verified with `0` errors and `0` hazards on A100 across quantized LLM, MoE, `~MOJO`, `conv2d` backward, DLPack, pinned staging, and 4-stream CUDA execution.
 - **C NIF sanitizers**: Clang (macOS) and GCC (Linux `x86_64` and `aarch64` 4K/16K) `-Wall -Wextra -Werror` with ASan, UBSan, LSan, and TSan (`0` errors, `0` leaks, `0` data races).
 
@@ -566,7 +567,7 @@ A few deployment notes to keep in mind:
 
 Tested on Mojo 1.3+ across:
 - macOS Apple Silicon (CPU and Metal GPU, including Metal 4 W4A16 MMA)
-- Linux `x86_64` and ARM64 CPUs (glibc and Alpine ARM64 musl standalone AOT, 4 KiB and 16 KiB page kernels)
+- Linux `x86_64` (AVX-512 VNNI, AVX-VNNI, and AVX2 Q16 W4/W8) and ARM64 (dotprod `sdot` / i8mm `smmla`, glibc and Alpine ARM64 musl standalone AOT, 4 KiB and 16 KiB page kernels) CPUs
 - NVIDIA Ampere (`sm_80`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120a`) GPUs (including up to 8 concurrent CUDA worker streams, FP8 Tensor Cores on Ada/Blackwell, automatic `f16` upcast on Ampere, strict IEEE `f32`, `f64`/`c128`, FlashAttention, Split-K FlashDecode, W4A16/W8A16, MoE `gather_matmul`, `kDLCUDA` DLPack with PyTorch, and cuDNN-free `conv2d` forward/backward)
 - AMD ROCm/HIP (tested on RDNA 2 APU with ROCm 7.1)
 
