@@ -110,6 +110,7 @@ static _Thread_local int g_mock_fail_res_next = 0;
 static _Atomic int g_mock_process_alive = 1;
 static _Atomic uint64_t g_mock_send_count = 0;
 static _Atomic uint64_t g_mock_env_free_count = 0;
+static void (*g_mock_env_free_hook)(ErlNifEnv *env) = NULL;
 
 static inline MockTermNode *mock_node(ERL_NIF_TERM t) {
     return (MockTermNode *)(uintptr_t)t;
@@ -141,6 +142,9 @@ static inline ErlNifEnv *enif_alloc_env(void) {
 
 static inline void enif_free_env(ErlNifEnv *env) {
     if (!env) return;
+    if (g_mock_env_free_hook != NULL) {
+        g_mock_env_free_hook(env);
+    }
     MockTermNode *cur = env->nodes;
     env->nodes = NULL;
     while (cur) {

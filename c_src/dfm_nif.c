@@ -36,6 +36,10 @@
 #error "DarkFlameMaster NIF requires RTLD_NODELETE"
 #endif
 
+#if defined(DFM_NIF_TEST_HARNESS) && !defined(DFM_NIF_TEST_HOOKS)
+#define DFM_NIF_TEST_HOOKS 1
+#endif
+
 #define DFM_DLOPEN_FLAGS (RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE)
 #define DFM_STACK_IO_CAP 64
 #define DFM_STACK_DIMS_CAP 16
@@ -764,7 +768,7 @@ static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
  * DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  12u
+#define DFM_NIF_STATE_ABI  13u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -898,8 +902,8 @@ typedef struct {
     DfmRtState *rt;
 } DfmNifPriv;
 
-/* Compile-time ABI v12 layout & constant pins (portable across LP64 targets). */
-_Static_assert(DFM_NIF_STATE_ABI == 12u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
+/* Compile-time ABI v13 layout & constant pins (portable across LP64 targets). */
+_Static_assert(DFM_NIF_STATE_ABI == 13u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
 _Static_assert(DFM_MAX_STREAMS == 8, "DFM_MAX_STREAMS changes DfmGpuDevice/Backing/Kernel ABI");
 _Static_assert(DFM_DEFERRED_INLINE_CAP == 16, "DFM_DEFERRED_INLINE_CAP changes DfmGpuDevice ABI");
 _Static_assert(DFM_POOL_WAKE_SLOTS == 64, "DFM_POOL_WAKE_SLOTS changes DfmCpuPool ABI");
@@ -1594,6 +1598,22 @@ static int64_t add_sat_i64(int64_t a, int64_t b) {
     return a + b;
 }
 
+static int try_reserve_tracked_bytes(DfmGpuDevice *d, int64_t delta) {
+    if (delta < 0) return 0;
+    if (delta == 0) return 1;
+    int64_t cur = atomic_load_explicit(&d->total_tracked_bytes, memory_order_acquire);
+    for (;;) {
+        if (cur < 0 || delta > INT64_MAX - cur) {
+            return 0;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &d->total_tracked_bytes, &cur, cur + delta,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return 1;
+        }
+    }
+}
+
 /* Quantize allocation sizes into 1/8 power-of-2 size classes (<= 12.5% waste) for exact reuse. */
 static int64_t quantize_alloc_bytes(DfmGpuDevice *d, int64_t nbytes) {
     int64_t min_unit = (d->unified_mem && !d->use_metal_slabs && d->page_size > 0)
@@ -2019,7 +2039,6 @@ static void pool_push_idle(
     DfmMetalSlab *slab,
     int64_t alloc_bytes
 ) {
-    int64_t cap = atomic_load_explicit(&d->cache_limit, memory_order_relaxed);
     if (buf_addr == 0) {
         if (slab != NULL) {
             slab_release_slice_unlocked(d, slab, host_mem, alloc_bytes);
@@ -2029,6 +2048,7 @@ static void pool_push_idle(
         atomic_fetch_sub_explicit(&d->total_tracked_bytes, alloc_bytes, memory_order_release);
         return;
     }
+    int64_t cap = atomic_load_explicit(&d->cache_limit, memory_order_acquire);
     if (cap <= 0 || alloc_bytes > cap) {
         destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, alloc_bytes);
         atomic_fetch_sub_explicit(&d->total_tracked_bytes, alloc_bytes, memory_order_release);
@@ -2042,7 +2062,11 @@ static void pool_push_idle(
     int push_failed = 0;
 
     pthread_mutex_lock(&d->pool_lock);
-    while (d->pool_count > 0 && add_sat_i64(d->pool_bytes, alloc_bytes) > cap) {
+    cap = atomic_load_explicit(&d->cache_limit, memory_order_acquire);
+    if (cap <= 0 || alloc_bytes > cap) {
+        push_failed = 1;
+    }
+    while (!push_failed && d->pool_count > 0 && add_sat_i64(d->pool_bytes, alloc_bytes) > cap) {
         if (evict_count == evict_cap) {
             int ncap = evict_cap * 2;
             PooledGpuBuf *grown = (evicted == evict_stack)
@@ -2065,6 +2089,11 @@ static void pool_push_idle(
                 }
                 evict_count = 0;
                 pthread_mutex_lock(&d->pool_lock);
+                cap = atomic_load_explicit(&d->cache_limit, memory_order_acquire);
+                if (cap <= 0 || alloc_bytes > cap) {
+                    push_failed = 1;
+                    break;
+                }
                 continue;
             }
         }
@@ -2076,7 +2105,7 @@ static void pool_push_idle(
             memmove(&d->pool[0], &d->pool[1], (size_t)d->pool_count * sizeof(PooledGpuBuf));
         }
     }
-    if (d->pool_count == d->pool_cap) {
+    if (!push_failed && d->pool_count == d->pool_cap) {
         int new_cap = (d->pool_cap > 0) ? (d->pool_cap * 2) : 16;
         PooledGpuBuf *grown = (PooledGpuBuf *)realloc(d->pool, (size_t)new_cap * sizeof(PooledGpuBuf));
         if (!grown) {
@@ -2110,13 +2139,13 @@ static void pool_push_idle(
 }
 
 static void trim_pool_to_limit(DfmGpuDevice *d) {
-    int64_t cap = atomic_load_explicit(&d->cache_limit, memory_order_relaxed);
     for (;;) {
         PooledGpuBuf evict_stack[32];
         int evict_count = 0;
         int more = 0;
 
         pthread_mutex_lock(&d->pool_lock);
+        int64_t cap = atomic_load_explicit(&d->cache_limit, memory_order_acquire);
         if (cap <= 0) {
             while (d->pool_count > 0 && evict_count < 32) {
                 int64_t ev_ab = d->pool[d->pool_count - 1].alloc_bytes;
@@ -3052,7 +3081,7 @@ static uint64_t pool_acquire_buf(
     if (out_oom_hard) *out_oom_hard = 0;
 
     int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
-    if (mem_limit > 0 && ab > mem_limit) {
+    if (ab <= 0 || ab == INT64_MAX || (mem_limit > 0 && ab > mem_limit)) {
         if (out_oom_hard) *out_oom_hard = 1;
         return 0;
     }
@@ -3082,7 +3111,11 @@ static uint64_t pool_acquire_buf(
     int over_limit = (mem_limit > 0 &&
                       add_sat_i64(tracked_total_bytes(d), add_sat_i64(reserved_extra, ab)) > mem_limit);
     if (!over_limit) {
-        atomic_fetch_add_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+        if (!try_reserve_tracked_bytes(d, ab)) {
+            pthread_mutex_unlock(&d->pool_lock);
+            if (out_oom_hard) *out_oom_hard = 1;
+            return 0;
+        }
         atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
         reserved_fresh = 1;
     }
@@ -3183,9 +3216,12 @@ static uint64_t pool_acquire_buf(
                 }
             }
             if (add_sat_i64(tracked_total_bytes(d) - pending_evict_bytes, add_sat_i64(reserved_extra, ab)) <= mem_limit) {
-                atomic_fetch_add_explicit(&d->total_tracked_bytes, ab, memory_order_release);
-                atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
-                reserved_fresh = 1;
+                if (try_reserve_tracked_bytes(d, ab)) {
+                    atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+                    reserved_fresh = 1;
+                } else if (out_oom_hard) {
+                    *out_oom_hard = 1;
+                }
             }
         }
         pthread_mutex_unlock(&d->pool_lock);
@@ -3227,9 +3263,12 @@ static uint64_t pool_acquire_buf(
                 }
             }
             if (add_sat_i64(tracked_total_bytes(d), add_sat_i64(reserved_extra, ab)) <= mem_limit) {
-                atomic_fetch_add_explicit(&d->total_tracked_bytes, ab, memory_order_release);
-                atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
-                reserved_fresh = 1;
+                if (try_reserve_tracked_bytes(d, ab)) {
+                    atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+                    reserved_fresh = 1;
+                } else if (out_oom_hard) {
+                    *out_oom_hard = 1;
+                }
             }
             pthread_mutex_unlock(&d->pool_lock);
             if (!reserved_fresh) {
@@ -3295,7 +3334,7 @@ static int ensure_scratch_stream_ex(
 
     int64_t min_ab = quantize_alloc_bytes(d, needed_bytes);
     int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
-    if (mem_limit > 0 && min_ab > mem_limit) {
+    if (min_ab <= 0 || min_ab == INT64_MAX || (mem_limit > 0 && min_ab > mem_limit)) {
         if (out_oom_hard) *out_oom_hard = 1;
         return -1;
     }
@@ -3316,16 +3355,26 @@ static int ensure_scratch_stream_ex(
     }
     if (!force_shrink && cur > 0) {
         int64_t doubled = quantize_alloc_bytes(d, add_sat_i64(cur, cur));
-        if (doubled > target_ab) {
-            int64_t proj_doubled = add_sat_i64(tracked_total_bytes(d) - cur,
+        if (doubled > target_ab && doubled < INT64_MAX) {
+            int64_t cur_tracked = tracked_total_bytes(d);
+            int64_t proj_doubled = add_sat_i64(cur_tracked - cur,
                                                add_sat_i64(reserved_extra, doubled));
-            if (mem_limit == 0 || proj_doubled <= mem_limit) {
+            if (doubled <= INT64_MAX - cur_tracked &&
+                (mem_limit == 0 || proj_doubled <= mem_limit)) {
                 target_ab = doubled;
             }
         }
     }
     /* Reserve new scratch bytes BEFORE releasing old scratch (monotonic add-before-sub). */
-    atomic_fetch_add_explicit(&d->total_tracked_bytes, target_ab, memory_order_release);
+    if (!try_reserve_tracked_bytes(d, target_ab)) {
+        if (target_ab > min_ab && try_reserve_tracked_bytes(d, min_ab)) {
+            target_ab = min_ab;
+        } else {
+            pthread_mutex_unlock(&d->pool_lock);
+            if (out_oom_hard) *out_oom_hard = 1;
+            return -1;
+        }
+    }
     atomic_fetch_add_explicit(&d->inflight_upload_bytes, target_ab, memory_order_relaxed);
     pthread_mutex_unlock(&d->pool_lock);
 
@@ -3726,6 +3775,10 @@ static void dfm_gpu_stream_request_stop(DfmGpuStream *s) {
     pthread_mutex_unlock(&s->queue_lock);
 }
 
+#ifdef DFM_NIF_TEST_HOOKS
+static void (*g_dfm_test_wait_stop_hook)(DfmGpuStream *s) = NULL;
+#endif
+
 static int dfm_gpu_stream_wait_stop_ms(DfmGpuStream *s, int timeout_ms) {
     if (!s || !s->worker_started) return 1;
     if (atomic_load_explicit(&s->worker_exited, memory_order_acquire) != 0) {
@@ -3735,6 +3788,11 @@ static int dfm_gpu_stream_wait_stop_ms(DfmGpuStream *s, int timeout_ms) {
         ? (dfm_monotonic_ns() + (int64_t)timeout_ms * 1000000LL)
         : 0;
     for (;;) {
+#ifdef DFM_NIF_TEST_HOOKS
+        if (g_dfm_test_wait_stop_hook != NULL) {
+            g_dfm_test_wait_stop_hook(s);
+        }
+#endif
         if (atomic_load_explicit(&s->worker_exited, memory_order_acquire) != 0) {
             return 1;
         }
@@ -6802,10 +6860,25 @@ static int dlpack_parse_and_validate(void *managed, int versioned, DfmDlParsed *
     return 0;
 }
 
-static void dlpack_copy_strided_to_contig(const DfmDlParsed *p, uint8_t *dst) {
+#ifdef DFM_NIF_TEST_HOOKS
+static void (*g_dfm_test_mid_strided_copy_hook)(DfmDlpackCapsule *cap, size_t copied_bytes) = NULL;
+#endif
+
+static void dlpack_copy_strided_to_contig(
+    const DfmDlParsed *p,
+    uint8_t *dst
+#ifdef DFM_NIF_TEST_HOOKS
+    , DfmDlpackCapsule *hook_cap
+#endif
+) {
     if (p->total_bytes <= 0) return;
     if (p->contiguous) {
         memcpy(dst, (const void *)(uintptr_t)p->eff_addr, (size_t)p->total_bytes);
+#ifdef DFM_NIF_TEST_HOOKS
+        if (hook_cap != NULL && g_dfm_test_mid_strided_copy_hook != NULL) {
+            g_dfm_test_mid_strided_copy_hook(hook_cap, (size_t)p->total_bytes);
+        }
+#endif
         return;
     }
     const DLTensor *t = p->tensor;
@@ -6825,6 +6898,11 @@ static void dlpack_copy_strided_to_contig(const DfmDlParsed *p, uint8_t *dst) {
 
     if (c_ndim == 0) {
         memcpy(dst, (const void *)(uintptr_t)p->eff_addr, (size_t)elem_bytes);
+#ifdef DFM_NIF_TEST_HOOKS
+        if (hook_cap != NULL && g_dfm_test_mid_strided_copy_hook != NULL) {
+            g_dfm_test_mid_strided_copy_hook(hook_cap, (size_t)elem_bytes);
+        }
+#endif
         return;
     }
 
@@ -6838,6 +6916,11 @@ static void dlpack_copy_strided_to_contig(const DfmDlParsed *p, uint8_t *dst) {
 
     if (outer_ndim == 0) {
         memcpy(dst, (const void *)(uintptr_t)p->eff_addr, (size_t)inner_bytes);
+#ifdef DFM_NIF_TEST_HOOKS
+        if (hook_cap != NULL && g_dfm_test_mid_strided_copy_hook != NULL) {
+            g_dfm_test_mid_strided_copy_hook(hook_cap, (size_t)inner_bytes);
+        }
+#endif
         return;
     }
 
@@ -6852,10 +6935,19 @@ static void dlpack_copy_strided_to_contig(const DfmDlParsed *p, uint8_t *dst) {
 
     uintptr_t cur_addr = (uintptr_t)p->eff_addr;
     uint8_t *out_p = dst;
+#ifdef DFM_NIF_TEST_HOOKS
+    int hook_fired = 0;
+#endif
 
     for (;;) {
         memcpy(out_p, (const void *)cur_addr, (size_t)inner_bytes);
         out_p += inner_bytes;
+#ifdef DFM_NIF_TEST_HOOKS
+        if (!hook_fired && hook_cap != NULL && g_dfm_test_mid_strided_copy_hook != NULL) {
+            hook_fired = 1;
+            g_dfm_test_mid_strided_copy_hook(hook_cap, (size_t)(out_p - dst));
+        }
+#endif
 
         int32_t ax = outer_ndim - 1;
         while (ax >= 0) {
@@ -7878,29 +7970,31 @@ static void dfm_gpu_exec_job(
                 reply_val = make_oom_error(reply_env, oom_hard, ab);
             } else {
                 uint64_t seq = atomic_load_explicit(&s->completed_seq, memory_order_relaxed);
-                if (!accounted) {
-                    atomic_fetch_add_explicit(&d->total_tracked_bytes, ab, memory_order_release);
-                }
-                commit_backing_telemetry(d, ab);
-                if (accounted) {
-                    atomic_fetch_sub_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
-                }
-                DfmGpuBacking *bk = make_backing(d, buf_addr, host_mem, slab, ab, s->stream_id, seq);
-                DfmGpuBuf *b = bk ? (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf)) : NULL;
-                if (!bk || !b) {
-                    free(bk);
-                    pool_push_idle(d, buf_addr, host_mem, slab, ab);
-                    atomic_fetch_sub_explicit(&d->live_bytes, ab, memory_order_relaxed);
-                    reply_val = make_error_binary(reply_env, "out of memory");
+                if (!accounted && !try_reserve_tracked_bytes(d, ab)) {
+                    destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, ab);
+                    reply_val = make_oom_error(reply_env, 1, ab);
                 } else {
-                    enif_keep_resource(d);
-                    b->dev = d;
-                    b->backing = bk;
-                    b->nbytes = nbytes;
-                    b->deallocated = 0;
-                    ERL_NIF_TERM term = enif_make_resource(reply_env, b);
-                    enif_release_resource(b);
-                    reply_val = enif_make_tuple2(reply_env, g_atoms.ok, term);
+                    commit_backing_telemetry(d, ab);
+                    if (accounted) {
+                        atomic_fetch_sub_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+                    }
+                    DfmGpuBacking *bk = make_backing(d, buf_addr, host_mem, slab, ab, s->stream_id, seq);
+                    DfmGpuBuf *b = bk ? (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf)) : NULL;
+                    if (!bk || !b) {
+                        free(bk);
+                        pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                        atomic_fetch_sub_explicit(&d->live_bytes, ab, memory_order_relaxed);
+                        reply_val = make_error_binary(reply_env, "out of memory");
+                    } else {
+                        enif_keep_resource(d);
+                        b->dev = d;
+                        b->backing = bk;
+                        b->nbytes = nbytes;
+                        b->deallocated = 0;
+                        ERL_NIF_TERM term = enif_make_resource(reply_env, b);
+                        enif_release_resource(b);
+                        reply_val = enif_make_tuple2(reply_env, g_atoms.ok, term);
+                    }
                 }
             }
             break;
@@ -8633,7 +8727,7 @@ static ERL_NIF_TERM nif_gpu_from_binary_async(ErlNifEnv *env, int argc, const ER
 
     int64_t ab = quantize_alloc_bytes(d, (int64_t)bin.size);
     int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
-    if (mem_limit > 0 && ab > mem_limit) {
+    if (ab <= 0 || ab == INT64_MAX || (mem_limit > 0 && ab > mem_limit)) {
         return make_oom_error(env, 1, ab);
     }
 
@@ -8693,7 +8787,7 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
 
     int64_t ab = quantize_alloc_bytes(d, (int64_t)bin.size);
     int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
-    if (mem_limit > 0 && ab > mem_limit) {
+    if (ab <= 0 || ab == INT64_MAX || (mem_limit > 0 && ab > mem_limit)) {
         return make_oom_error(env, 1, ab);
     }
 
@@ -8749,19 +8843,27 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
             if (mem_limit > 0 && add_sat_i64(tracked_total_bytes(d), ab) > mem_limit) {
                 over_budget = 1;
             } else if (d->use_metal_slabs && ab <= d->slab_max_bytes) {
-                reserved_span = slab_reserve_span_locked(d, ab, &res_slab, &res_off, &res_host);
-                if (!reserved_span) {
-                    new_slab_cap = compute_next_slab_cap_locked(d, ab, mem_limit);
-                }
-                if (reserved_span || new_slab_cap > 0) {
-                    atomic_fetch_add_explicit(&d->total_tracked_bytes, ab, memory_order_release);
-                    atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
-                    inflight_reserved = 1;
+                if (try_reserve_tracked_bytes(d, ab)) {
+                    reserved_span = slab_reserve_span_locked(d, ab, &res_slab, &res_off, &res_host);
+                    if (!reserved_span) {
+                        new_slab_cap = compute_next_slab_cap_locked(d, ab, mem_limit);
+                    }
+                    if (reserved_span || new_slab_cap > 0) {
+                        atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+                        inflight_reserved = 1;
+                    } else {
+                        atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+                    }
+                } else {
+                    over_budget = 1;
                 }
             } else {
-                atomic_fetch_add_explicit(&d->total_tracked_bytes, ab, memory_order_release);
-                atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
-                inflight_reserved = 1;
+                if (try_reserve_tracked_bytes(d, ab)) {
+                    atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+                    inflight_reserved = 1;
+                } else {
+                    over_budget = 1;
+                }
             }
         }
         pthread_mutex_unlock(&d->pool_lock);
@@ -9185,7 +9287,7 @@ static ERL_NIF_TERM nif_gpu_set_limits_async(ErlNifEnv *env, int argc, const ERL
         atomic_store_explicit(&d->memory_limit, (int64_t)mem_lim, memory_order_relaxed);
     }
     if (cache_lim >= 0) {
-        atomic_store_explicit(&d->cache_limit, (int64_t)cache_lim, memory_order_relaxed);
+        atomic_store_explicit(&d->cache_limit, (int64_t)cache_lim, memory_order_release);
         DfmGpuJob *job = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
         ErlNifEnv *jenv = job ? enif_alloc_env() : NULL;
         if (!job || !jenv) {
@@ -9602,6 +9704,10 @@ static ERL_NIF_TERM nif_gpu_invoke_async(ErlNifEnv *env, int argc, const ERL_NIF
             in_bin_terms[i] = enif_make_copy(jenv, head);
             if (bin.size > 0) {
                 in_allocs[i] = quantize_alloc_bytes(d, (int64_t)bin.size);
+                if (in_allocs[i] == INT64_MAX) {
+                    err_result = make_oom_error(env, 1, in_allocs[i]);
+                    goto fail;
+                }
             }
         } else if (enif_get_tuple(env, head, &tup_arity, &tup_elems) && tup_arity == 2 &&
                    enif_is_identical(tup_elems[0], g_atoms.scalar)) {
@@ -9628,6 +9734,10 @@ static ERL_NIF_TERM nif_gpu_invoke_async(ErlNifEnv *env, int argc, const ERL_NIF
         out_sizes[j] = (int64_t)sz;
         if (sz > 0) {
             out_allocs[j] = quantize_alloc_bytes(d, (int64_t)sz);
+            if (out_allocs[j] == INT64_MAX) {
+                err_result = make_oom_error(env, 1, out_allocs[j]);
+                goto fail;
+            }
         }
     }
 
@@ -9741,6 +9851,10 @@ static ERL_NIF_TERM nif_gpu_invoke_async(ErlNifEnv *env, int argc, const ERL_NIF
     }
     int64_t q_scratch = (scratch_bytes > 0) ? quantize_alloc_bytes(d, (int64_t)scratch_bytes) : 0;
     int64_t hard_needed = add_sat_i64(io_needed, q_scratch);
+    if (q_scratch == INT64_MAX || hard_needed == INT64_MAX) {
+        err_result = make_oom_error(env, 1, hard_needed);
+        goto fail;
+    }
     int64_t cur_scratch = atomic_load_explicit(&d->streams[stream_idx]->scratch_bytes_atomic, memory_order_relaxed);
     int64_t retry_needed = (q_scratch > cur_scratch) ? add_sat_i64(io_needed, q_scratch - cur_scratch) : io_needed;
     int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
@@ -10022,7 +10136,7 @@ static ERL_NIF_TERM nif_gpu_from_pointer_async(ErlNifEnv *env, int argc, const E
         if (!aligned && copy_if_unaligned) {
             int64_t ab = quantize_alloc_bytes(d, (int64_t)nbytes);
             int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
-            if (mem_limit > 0 && ab > mem_limit) {
+            if (ab <= 0 || ab == INT64_MAX || (mem_limit > 0 && ab > mem_limit)) {
                 return make_oom_error(env, 1, ab);
             }
         }
@@ -10519,7 +10633,11 @@ static ERL_NIF_TERM dlpack_import_cpu_impl(ErlNifEnv *env, int argc, const ERL_N
         if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
         return make_error_binary(env, "out of memory");
     }
+#ifdef DFM_NIF_TEST_HOOKS
+    dlpack_copy_strided_to_contig(&parsed, dst, NULL);
+#else
     dlpack_copy_strided_to_contig(&parsed, dst);
+#endif
     if (cap) {
         cap->ptr = NULL;
         atomic_store_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_release);
@@ -10538,10 +10656,6 @@ static ERL_NIF_TERM nif_dlpack_import_cpu(ErlNifEnv *env, int argc, const ERL_NI
 static ERL_NIF_TERM nif_dlpack_import_cpu_strided(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     return dlpack_import_cpu_impl(env, argc, argv);
 }
-
-#ifdef DFM_NIF_TEST_HARNESS
-static void (*g_dfm_test_mid_strided_copy_hook)(DfmDlpackCapsule *cap) = NULL;
-#endif
 
 /*
  * Claim/commit rollback-safe strided kDLCPU copy (DirtyCpu):
@@ -10617,12 +10731,11 @@ static ERL_NIF_TERM nif_dlpack_claim_copy_strided_cpu(ErlNifEnv *env, int argc, 
             if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
             return make_error_binary(env, "out of memory");
         }
-#ifdef DFM_NIF_TEST_HARNESS
-        if (g_dfm_test_mid_strided_copy_hook != NULL) {
-            g_dfm_test_mid_strided_copy_hook(cap);
-        }
-#endif
+#ifdef DFM_NIF_TEST_HOOKS
+        dlpack_copy_strided_to_contig(&parsed, dst, cap);
+#else
         dlpack_copy_strided_to_contig(&parsed, dst);
+#endif
     }
 
     if (cap) {
@@ -10802,7 +10915,7 @@ static ERL_NIF_TERM nif_dlpack_import_gpu_async(ErlNifEnv *env, int argc, const 
     if (needs_copy) {
         int64_t ab = quantize_alloc_bytes(d, parsed.total_bytes);
         int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
-        if (mem_limit > 0 && ab > mem_limit) {
+        if (ab <= 0 || ab == INT64_MAX || (mem_limit > 0 && ab > mem_limit)) {
             if (cap) atomic_store_explicit(&cap->state, 0u, memory_order_release);
             return make_oom_error(env, 1, ab);
         }
