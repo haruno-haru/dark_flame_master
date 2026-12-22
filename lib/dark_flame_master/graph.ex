@@ -285,6 +285,7 @@ defmodule DarkFlameMaster.Graph do
   """
   @spec optimize_and_fuse(map(), keyword()) :: t()
   def optimize_and_fuse(dag, opts \\ []) do
+    dag = DarkFlameMaster.Graph.Canonicalize.run(dag)
     target = dag.target
     nodes = dag.nodes
     order = dag.order
@@ -4327,7 +4328,7 @@ defmodule DarkFlameMaster.Graph do
   defp epilogue_broadcast_compatible?(child, axes, m, n, dot_out, scope_ids) do
     cond do
       child.op in [:constant, :sym_constant] -> true
-      child.id == dot_out -> true
+      child.id == dot_out -> child.shape == {m, n} and axes == [0, 1]
       MapSet.member?(scope_ids, child.id) -> child.shape == {m, n} and axes == [0, 1]
       SymDim.static_eq?(Types.shape_size(child.shape), 1) -> true
       child.shape == {m, n} and axes == [0, 1] -> true
@@ -4806,34 +4807,54 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp match_rsqrt_stage(%{nodes: st_nodes, out_node: out_id}, sum_id) do
+  defp match_rsqrt_stage(%{nodes: st_nodes, out_node: out_id, type: inv_t}, sum_id) do
     smap = Map.new(st_nodes, &{&1.id, &1})
+    pow_wide_ok? = inv_t in [{:f, 32}, {:f, 64}]
 
-    {mode, add_id} =
+    {mode, add_id, require_pos_eps?} =
       case Map.get(smap, out_id) do
         %{op: :rsqrt, args: [aid]} ->
-          {:rsqrt, aid}
+          {:rsqrt, aid, false}
 
         %{op: :sqrt, args: [aid]} ->
-          {:sqrt, aid}
+          {:sqrt, aid, false}
 
-        %{op: :divide, args: [one_id, sqrt_id]} ->
-          with {:ok, v} when v == 1.0 <- eval_const_node(one_id, smap),
-               %{op: :sqrt, args: [aid]} <- Map.get(smap, sqrt_id) do
-            {:rsqrt, aid}
+        %{op: :divide, args: [one_id, inner_id]} ->
+          with {:ok, v} when v == 1.0 <- eval_const_node(one_id, smap) do
+            case Map.get(smap, inner_id) do
+              %{op: :sqrt, args: [aid]} ->
+                {:rsqrt, aid, false}
+
+              %{op: :pow, args: [aid, exp_id]} when pow_wide_ok? ->
+                case eval_const_node(exp_id, smap) do
+                  {:ok, e} when e == 0.5 -> {:rsqrt, aid, true}
+                  _ -> {nil, nil, false}
+                end
+
+              _ ->
+                {nil, nil, false}
+            end
           else
-            _ -> {nil, nil}
+            _ -> {nil, nil, false}
+          end
+
+        %{op: :pow, args: [aid, exp_id]} when pow_wide_ok? ->
+          case eval_const_node(exp_id, smap) do
+            {:ok, e} when e == -0.5 -> {:rsqrt, aid, true}
+            {:ok, e} when e == 0.5 -> {:sqrt, aid, true}
+            _ -> {nil, nil, false}
           end
 
         _ ->
-          {nil, nil}
+          {nil, nil, false}
       end
 
     with true <- is_integer(add_id),
          %{op: :add, args: [a1, a2]} <- Map.get(smap, add_id),
          {:ok, denom, eps} <-
            match_scaled_plus_eps(a1, a2, sum_id, smap) ||
-             match_scaled_plus_eps(a2, a1, sum_id, smap) do
+             match_scaled_plus_eps(a2, a1, sum_id, smap),
+         true <- not require_pos_eps? or eps > 0 do
       {:ok, mode, denom, eps}
     else
       _ -> :error
@@ -4898,10 +4919,7 @@ defmodule DarkFlameMaster.Graph do
     last_ax = rank - 1
 
     is_inv_bcast = fn id ->
-      case Map.get(smap, id) do
-        %{op: :broadcast, args: [^inv_id]} -> true
-        _ -> false
-      end
+      identity_bcast?(Map.get(smap, id), inv_id, rank)
     end
 
     is_norm_pair = fn node ->
@@ -5462,11 +5480,11 @@ defmodule DarkFlameMaster.Graph do
         end
 
       case Map.get(smap, mul_id) do
-        %{op: :multiply, args: [^exp_id, ib_id]} ->
-          ib_id == inv_id or match?(%{op: :broadcast, args: [^inv_id]}, Map.get(smap, ib_id))
+        %{op: :multiply, args: [^exp_id, ib_id], shape: mul_shape} ->
+          ib_id == inv_id or identity_bcast?(Map.get(smap, ib_id), inv_id, tuple_size(mul_shape))
 
-        %{op: :multiply, args: [ib_id, ^exp_id]} ->
-          ib_id == inv_id or match?(%{op: :broadcast, args: [^inv_id]}, Map.get(smap, ib_id))
+        %{op: :multiply, args: [ib_id, ^exp_id], shape: mul_shape} ->
+          ib_id == inv_id or identity_bcast?(Map.get(smap, ib_id), inv_id, tuple_size(mul_shape))
 
         _ ->
           false
@@ -5513,9 +5531,10 @@ defmodule DarkFlameMaster.Graph do
           core_id
         end
 
-      with %{op: :divide, args: [^exp_id, sb_id]} <- Map.get(smap, div_id),
+      with %{op: :divide, args: [^exp_id, sb_id], shape: div_shape} <- Map.get(smap, div_id),
            true <-
-             sb_id == sum_id or match?(%{op: :broadcast, args: [^sum_id]}, Map.get(smap, sb_id)) do
+             sb_id == sum_id or
+               identity_bcast?(Map.get(smap, sb_id), sum_id, tuple_size(div_shape)) do
         true
       else
         _ -> false
@@ -5680,7 +5699,7 @@ defmodule DarkFlameMaster.Graph do
         _ -> {nil, nil}
       end
 
-    if is_integer(mid) do
+    if is_integer(mid) and not Map.has_key?(smap, mid) do
       mnode = Map.fetch!(all_nodes, mid)
 
       composed_axes =
@@ -5802,7 +5821,7 @@ defmodule DarkFlameMaster.Graph do
         _ -> {nil, nil}
       end
 
-    if is_integer(mid) do
+    if is_integer(mid) and not Map.has_key?(smap, mid) do
       mnode = Map.fetch!(all_nodes, mid)
 
       if mnode.type == {:u, 8} do
@@ -5821,14 +5840,17 @@ defmodule DarkFlameMaster.Graph do
   defp classify_mask_broadcast(mshape, :direct, out_shape) when mshape == out_shape,
     do: {:ok, :full}
 
-  defp classify_mask_broadcast(mshape, _axes, out_shape) when mshape == out_shape,
-    do: {:ok, :full}
+  defp classify_mask_broadcast(mshape, axes, out_shape)
+       when mshape == out_shape and is_list(axes) do
+    rank = tuple_size(out_shape)
+    if axes == Enum.to_list(0..(rank - 1)//1), do: {:ok, :full}, else: :error
+  end
 
   defp classify_mask_broadcast(mshape, axes, out_shape) when is_list(axes) do
     rank = tuple_size(out_shape)
     mdims = Tuple.to_list(mshape)
 
-    if rank >= 2 and length(mdims) == length(axes) and axes == Enum.sort(axes) do
+    if rank >= 2 and length(mdims) == length(axes) and axes == Enum.uniq(Enum.sort(axes)) do
       cols = elem(out_shape, rank - 1)
       seq_rows = elem(out_shape, rank - 2)
       batch = elem(out_shape, 0)
@@ -5945,85 +5967,343 @@ defmodule DarkFlameMaster.Graph do
     end)
   end
 
+  @max_exact_f64_int 9_007_199_254_740_992
+
   defp eval_const_node(id, smap) do
-    case Map.get(smap, id) do
-      %{op: :constant, value: v} when is_number(v) ->
-        {:ok, v * 1.0}
+    case eval_const_node_memo(id, smap, %{}) do
+      {{:ok, v}, _memo} when is_integer(v) ->
+        if abs(v) <= @max_exact_f64_int, do: {:ok, v * 1.0}, else: :error
 
-      %{op: :constant, value: :neg_infinity} ->
-        {:ok, :neg_infinity}
-
-      %{op: :as_type, args: [c]} ->
-        eval_const_node(c, smap)
-
-      %{op: :broadcast, args: [c]} ->
-        eval_const_node(c, smap)
-
-      %{op: :reshape, args: [c]} ->
-        eval_const_node(c, smap)
-
-      %{op: :logical_and, args: [a, b]} ->
-        with {:ok, va} when is_number(va) <- eval_const_node(a, smap),
-             {:ok, vb} when is_number(vb) <- eval_const_node(b, smap),
-             do: {:ok, if(va != 0.0 and vb != 0.0, do: 1.0, else: 0.0)},
-             else: (_ -> :error)
-
-      %{op: :logical_or, args: [a, b]} ->
-        with {:ok, va} when is_number(va) <- eval_const_node(a, smap),
-             {:ok, vb} when is_number(vb) <- eval_const_node(b, smap),
-             do: {:ok, if(va != 0.0 or vb != 0.0, do: 1.0, else: 0.0)},
-             else: (_ -> :error)
-
-      %{op: :select, args: [p, t_id, f_id]} ->
-        with {:ok, vp} when is_number(vp) <- eval_const_node(p, smap) do
-          if vp != 0.0, do: eval_const_node(t_id, smap), else: eval_const_node(f_id, smap)
-        else
-          _ -> :error
-        end
-
-      %{op: :negate, args: [c]} ->
-        with {:ok, v} when is_number(v) <- eval_const_node(c, smap),
-             do: {:ok, -v},
-             else: (_ -> :error)
-
-      %{op: :sqrt, args: [c]} ->
-        with {:ok, v} when is_number(v) and v >= 0 <- eval_const_node(c, smap),
-             do: {:ok, :math.sqrt(v)},
-             else: (_ -> :error)
-
-      %{op: :rsqrt, args: [c]} ->
-        with {:ok, v} when is_number(v) and v > 0 <- eval_const_node(c, smap),
-             do: {:ok, 1.0 / :math.sqrt(v)},
-             else: (_ -> :error)
-
-      %{op: :add, args: [a, b]} ->
-        with {:ok, va} when is_number(va) <- eval_const_node(a, smap),
-             {:ok, vb} when is_number(vb) <- eval_const_node(b, smap),
-             do: {:ok, va + vb},
-             else: (_ -> :error)
-
-      %{op: :subtract, args: [a, b]} ->
-        with {:ok, va} when is_number(va) <- eval_const_node(a, smap),
-             {:ok, vb} when is_number(vb) <- eval_const_node(b, smap),
-             do: {:ok, va - vb},
-             else: (_ -> :error)
-
-      %{op: :multiply, args: [a, b]} ->
-        with {:ok, va} when is_number(va) <- eval_const_node(a, smap),
-             {:ok, vb} when is_number(vb) <- eval_const_node(b, smap),
-             do: {:ok, va * vb},
-             else: (_ -> :error)
-
-      %{op: :divide, args: [a, b]} ->
-        with {:ok, va} when is_number(va) <- eval_const_node(a, smap),
-             {:ok, vb} when is_number(vb) and vb != 0 <- eval_const_node(b, smap),
-             do: {:ok, va / vb},
-             else: (_ -> :error)
-
-      _ ->
-        :error
+      {res, _memo} ->
+        res
     end
   end
+
+  defp eval_const_node_memo(id, smap, memo) do
+    case Map.fetch(memo, id) do
+      {:ok, cached} ->
+        {cached, memo}
+
+      :error ->
+        {res, memo1} = do_eval_const_node(id, smap, memo)
+        {res, Map.put(memo1, id, res)}
+    end
+  end
+
+  defp do_eval_const_node(id, smap, memo) do
+    case Map.get(smap, id) do
+      %{op: :constant, value: v, type: t} when is_number(v) ->
+        res =
+          cond do
+            Types.complex_type?(t) or Types.fp8_type?(t) ->
+              :error
+
+            match?({sign, _} when sign in [:s, :u], t) ->
+              if is_integer(v) and int_fits_type?(v, t), do: {:ok, v}, else: :error
+
+            t in [{:f, 16}, {:bf, 16}, {:f, 32}] ->
+              case check_eval_op_result(v, t) do
+                {:ok, r} when r == 0.0 -> {:ok, 0.0}
+                {:ok, _rounded} -> {:ok, v * 1.0}
+                :error -> :error
+              end
+
+            true ->
+              check_eval_op_result(v, t)
+          end
+
+        {res, memo}
+
+      %{op: :constant, value: :neg_infinity, type: t} ->
+        res =
+          if t in [{:f, 16}, {:bf, 16}, {:f, 32}, {:f, 64}],
+            do: {:ok, :neg_infinity},
+            else: :error
+
+        {res, memo}
+
+      %{op: :as_type, args: [c], type: dst_t} ->
+        case eval_const_node_memo(c, smap, memo) do
+          {{:ok, v}, m1} ->
+            src_t =
+              case Map.get(smap, c) do
+                %{type: st} -> st
+                _ -> nil
+              end
+
+            {cast_eval_const(v, src_t, dst_t), m1}
+
+          {:error, m1} ->
+            {:error, m1}
+        end
+
+      %{op: :broadcast, args: [c]} ->
+        eval_const_node_memo(c, smap, memo)
+
+      %{op: :reshape, args: [c]} ->
+        eval_const_node_memo(c, smap, memo)
+
+      %{op: :logical_and, args: [a, b]} ->
+        eval_const_binop(a, b, smap, memo, fn va, vb ->
+          {:ok, if(va != 0 and vb != 0, do: 1, else: 0)}
+        end)
+
+      %{op: :logical_or, args: [a, b]} ->
+        eval_const_binop(a, b, smap, memo, fn va, vb ->
+          {:ok, if(va != 0 or vb != 0, do: 1, else: 0)}
+        end)
+
+      %{op: :select, args: [p, t_id, f_id]} ->
+        case eval_const_node_memo(p, smap, memo) do
+          {{:ok, vp}, m1} when is_number(vp) ->
+            if vp != 0,
+              do: eval_const_node_memo(t_id, smap, m1),
+              else: eval_const_node_memo(f_id, smap, m1)
+
+          {_, m1} ->
+            {:error, m1}
+        end
+
+      %{op: :negate, args: [c], type: t} ->
+        case eval_const_node_memo(c, smap, memo) do
+          {{:ok, v}, m1} when is_number(v) ->
+            {eval_unary_typed(:negate, v, t), m1}
+
+          {_, m1} ->
+            {:error, m1}
+        end
+
+      %{op: :sqrt, args: [c], type: t} when t in [{:f, 16}, {:bf, 16}, {:f, 32}, {:f, 64}] ->
+        case eval_const_node_memo(c, smap, memo) do
+          {{:ok, v}, m1} when is_number(v) ->
+            {eval_unary_typed(:sqrt, v, t), m1}
+
+          {_, m1} ->
+            {:error, m1}
+        end
+
+      %{op: :rsqrt, args: [c], type: t} when t in [{:f, 16}, {:bf, 16}, {:f, 32}, {:f, 64}] ->
+        case eval_const_node_memo(c, smap, memo) do
+          {{:ok, v}, m1} when is_number(v) ->
+            {eval_unary_typed(:rsqrt, v, t), m1}
+
+          {_, m1} ->
+            {:error, m1}
+        end
+
+      %{op: op, args: [a, b], type: t} when op in [:add, :subtract, :multiply] ->
+        eval_const_binop(a, b, smap, memo, fn va, vb -> eval_binary_typed(op, va, vb, t) end)
+
+      %{op: :divide, args: [a, b], type: t}
+      when t in [{:f, 16}, {:bf, 16}, {:f, 32}, {:f, 64}] ->
+        eval_const_binop(a, b, smap, memo, fn va, vb -> eval_binary_typed(:divide, va, vb, t) end)
+
+      _ ->
+        {:error, memo}
+    end
+  end
+
+  defp eval_const_binop(a, b, smap, memo, fun) do
+    case eval_const_node_memo(a, smap, memo) do
+      {{:ok, va}, m1} when is_number(va) ->
+        case eval_const_node_memo(b, smap, m1) do
+          {{:ok, vb}, m2} when is_number(vb) -> {fun.(va, vb), m2}
+          {_, m2} -> {:error, m2}
+        end
+
+      {_, m1} ->
+        {:error, m1}
+    end
+  end
+
+  defp eval_unary_typed(:negate, v, {sign, _} = t) when sign in [:s, :u] do
+    if is_integer(v) and int_fits_type?(-v, t), do: {:ok, -v}, else: :error
+  end
+
+  defp eval_unary_typed(:negate, v, t) do
+    with {:ok, rv} <- round_float_val(v, t), do: check_eval_op_result(-rv, t)
+  end
+
+  defp eval_unary_typed(:sqrt, v, t) do
+    with {:ok, rv} <- round_float_val(v, t),
+         true <- rv >= 0.0 do
+      check_eval_op_result(:math.sqrt(rv), t)
+    else
+      _ -> :error
+    end
+  end
+
+  defp eval_unary_typed(:rsqrt, v, t) do
+    with {:ok, rv} <- round_float_val(v, t),
+         true <- rv > 0.0 do
+      try do
+        check_eval_op_result(1.0 / :math.sqrt(rv), t)
+      rescue
+        ArithmeticError -> :error
+      end
+    else
+      _ -> :error
+    end
+  end
+
+  defp eval_binary_typed(op, va, vb, {sign, _} = t)
+       when sign in [:s, :u] and op in [:add, :subtract, :multiply] do
+    if is_integer(va) and is_integer(vb) do
+      res =
+        case op do
+          :add -> va + vb
+          :subtract -> va - vb
+          :multiply -> va * vb
+        end
+
+      if int_fits_type?(res, t), do: {:ok, res}, else: :error
+    else
+      :error
+    end
+  end
+
+  defp eval_binary_typed(op, va, vb, t) when t in [{:f, 16}, {:bf, 16}, {:f, 32}, {:f, 64}] do
+    with {:ok, rva} <- round_float_val(va, t),
+         {:ok, rvb} <- round_float_val(vb, t) do
+      try do
+        case op do
+          :add -> check_eval_op_result(rva + rvb, t)
+          :subtract -> check_eval_op_result(rva - rvb, t)
+          :multiply -> check_eval_op_result(rva * rvb, t)
+          :divide when rvb != 0.0 -> check_eval_op_result(rva / rvb, t)
+          _ -> :error
+        end
+      rescue
+        ArithmeticError -> :error
+      end
+    end
+  end
+
+  defp eval_binary_typed(_, _, _, _), do: :error
+
+  defp round_float_val(v, t) when is_integer(v) do
+    if abs(v) <= @max_exact_f64_int, do: check_eval_op_result(v * 1.0, t), else: :error
+  end
+
+  defp round_float_val(v, t) when is_float(v), do: check_eval_op_result(v, t)
+  defp round_float_val(_, _), do: :error
+
+  defp cast_eval_const(v, t, t), do: {:ok, v}
+
+  defp cast_eval_const(:neg_infinity, _src_t, dst_t)
+       when dst_t in [{:f, 16}, {:bf, 16}, {:f, 32}, {:f, 64}],
+       do: {:ok, :neg_infinity}
+
+  defp cast_eval_const(v, src_t, dst_t) when is_number(v) do
+    with {:ok, norm_v} <-
+           (if src_t in [{:f, 16}, {:bf, 16}, {:f, 32}] do
+              round_float_val(v, src_t)
+            else
+              {:ok, v}
+            end) do
+      case dst_t do
+        {:s, _bits} ->
+          iv = if is_integer(norm_v), do: norm_v, else: trunc(norm_v)
+          if int_fits_type?(iv, dst_t), do: {:ok, iv}, else: :error
+
+        {:u, _bits} when norm_v >= 0 ->
+          iv = if is_integer(norm_v), do: norm_v, else: trunc(norm_v)
+          if int_fits_type?(iv, dst_t), do: {:ok, iv}, else: :error
+
+        dt when dt in [{:f, 16}, {:bf, 16}, {:f, 32}, {:f, 64}] ->
+          round_float_val(norm_v, dt)
+
+        _ ->
+          :error
+      end
+    end
+  end
+
+  defp cast_eval_const(_, _, _), do: :error
+
+  defp check_eval_op_result(v, {:f, 64}) when is_number(v) do
+    if is_integer(v) and abs(v) > @max_exact_f64_int do
+      :error
+    else
+      try do
+        <<_::float-64-big>> = <<v * 1.0::float-64-big>>
+        {:ok, v * 1.0}
+      rescue
+        _ -> :error
+      end
+    end
+  end
+
+  defp check_eval_op_result(v, {:f, 32}) when is_number(v) do
+    if is_integer(v) and abs(v) > @max_exact_f64_int do
+      :error
+    else
+      fv = v * 1.0
+
+      if abs(fv) > 3.4028234663852886e38 do
+        :error
+      else
+        <<u::unsigned-32-big>> = <<fv::float-32-big>>
+
+        if Bitwise.band(u, 0x7F800000) == 0x7F800000 do
+          :error
+        else
+          <<r::float-32-big>> = <<u::unsigned-32-big>>
+          {:ok, r}
+        end
+      end
+    end
+  end
+
+  defp check_eval_op_result(v, {:f, 16}) when is_number(v) do
+    if is_integer(v) and abs(v) > @max_exact_f64_int do
+      :error
+    else
+      fv = v * 1.0
+
+      if abs(fv) <= 65_504.0 do
+        <<u::unsigned-16-big>> = <<fv::float-16-big>>
+
+        if Bitwise.band(u, 0x7C00) == 0x7C00 do
+          :error
+        else
+          <<r::float-16-big>> = <<u::unsigned-16-big>>
+          {:ok, r}
+        end
+      else
+        :error
+      end
+    end
+  end
+
+  defp check_eval_op_result(v, {:bf, 16}) when is_number(v) do
+    if is_integer(v) and abs(v) > @max_exact_f64_int do
+      :error
+    else
+      fv = v * 1.0
+
+      if abs(fv) <= 3.3895313892515355e38 do
+        <<u::unsigned-32-big>> = <<fv::float-32-big>>
+        round_bias = 0x7FFF + Bitwise.band(Bitwise.bsr(u, 16), 1)
+        u_bf = Bitwise.band(u + round_bias, 0xFFFF0000)
+
+        if Bitwise.band(u_bf, 0x7F800000) == 0x7F800000 do
+          :error
+        else
+          <<r::float-32-big>> = <<u_bf::unsigned-32-big>>
+          {:ok, r}
+        end
+      else
+        :error
+      end
+    end
+  end
+
+  defp check_eval_op_result(v, {sign, _} = t) when sign in [:s, :u] and is_integer(v) do
+    if int_fits_type?(v, t), do: {:ok, v}, else: :error
+  end
+
+  defp check_eval_op_result(_, _), do: :error
 
   defp single_output_stage?({:fused_elem, st}) do
     length(Map.get(st, :out_nodes, [st.out_node])) == 1
@@ -6464,44 +6744,57 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp match_ln_inv_stage(%{nodes: st_nodes, out_node: out_id}, sum_id) do
+  defp match_ln_inv_stage(%{nodes: st_nodes, out_node: out_id, type: inv_t}, sum_id) do
     smap = Map.new(st_nodes, &{&1.id, &1})
+    pow_wide_ok? = inv_t in [{:f, 32}, {:f, 64}]
 
-    case Map.get(smap, out_id) do
-      %{op: :rsqrt, args: [add_id]} ->
-        with %{op: :add, args: [a1, a2]} <- Map.get(smap, add_id),
-             {:ok, denom, eps} <-
-               match_scaled_plus_eps_denom(a1, a2, sum_id, smap) ||
-                 match_scaled_plus_eps_denom(a2, a1, sum_id, smap) do
-          {:ok, :rsqrt, denom, eps}
-        else
-          _ -> :error
-        end
+    {mode, add_id, require_pos_eps?} =
+      case Map.get(smap, out_id) do
+        %{op: :rsqrt, args: [aid]} ->
+          {:rsqrt, aid, false}
 
-      %{op: :sqrt, args: [add_id]} ->
-        with %{op: :add, args: [a1, a2]} <- Map.get(smap, add_id),
-             {:ok, denom, eps} <-
-               match_scaled_plus_eps_denom(a1, a2, sum_id, smap) ||
-                 match_scaled_plus_eps_denom(a2, a1, sum_id, smap) do
-          {:ok, :sqrt, denom, eps}
-        else
-          _ -> :error
-        end
+        %{op: :sqrt, args: [aid]} ->
+          {:sqrt, aid, false}
 
-      %{op: :divide, args: [one_id, sqrt_id]} ->
-        with {:ok, v} when v == 1.0 <- eval_const_node(one_id, smap),
-             %{op: :sqrt, args: [add_id]} <- Map.get(smap, sqrt_id),
-             %{op: :add, args: [a1, a2]} <- Map.get(smap, add_id),
-             {:ok, denom, eps} <-
-               match_scaled_plus_eps_denom(a1, a2, sum_id, smap) ||
-                 match_scaled_plus_eps_denom(a2, a1, sum_id, smap) do
-          {:ok, :rsqrt, denom, eps}
-        else
-          _ -> :error
-        end
+        %{op: :divide, args: [one_id, inner_id]} ->
+          with {:ok, v} when v == 1.0 <- eval_const_node(one_id, smap) do
+            case Map.get(smap, inner_id) do
+              %{op: :sqrt, args: [aid]} ->
+                {:rsqrt, aid, false}
 
-      _ ->
-        :error
+              %{op: :pow, args: [aid, exp_id]} when pow_wide_ok? ->
+                case eval_const_node(exp_id, smap) do
+                  {:ok, e} when e == 0.5 -> {:rsqrt, aid, true}
+                  _ -> {nil, nil, false}
+                end
+
+              _ ->
+                {nil, nil, false}
+            end
+          else
+            _ -> {nil, nil, false}
+          end
+
+        %{op: :pow, args: [aid, exp_id]} when pow_wide_ok? ->
+          case eval_const_node(exp_id, smap) do
+            {:ok, e} when e == -0.5 -> {:rsqrt, aid, true}
+            {:ok, e} when e == 0.5 -> {:sqrt, aid, true}
+            _ -> {nil, nil, false}
+          end
+
+        _ ->
+          {nil, nil, false}
+      end
+
+    with true <- is_integer(add_id),
+         %{op: :add, args: [a1, a2]} <- Map.get(smap, add_id),
+         {:ok, denom, eps} <-
+           match_scaled_plus_eps_denom(a1, a2, sum_id, smap) ||
+             match_scaled_plus_eps_denom(a2, a1, sum_id, smap),
+         true <- not require_pos_eps? or eps > 0 do
+      {:ok, mode, denom, eps}
+    else
+      _ -> :error
     end
   end
 
@@ -7715,6 +8008,9 @@ defmodule DarkFlameMaster.Graph do
       Enum.find_value(indexed, fn
         {{:rope, %{mode: :half_split} = rp}, rp_idx} ->
           if Map.get(rp, :norm_denom) == nil and
+               rp.input != rp.cos and rp.input != rp.sin and
+               rp.input != Map.get(rp, :scatter_target) and
+               rp.input not in Map.get(rp, :scatter_dyn_start_ids, []) and
                SymDim.static_int?(rp.half) and rp.half >= 8 and rp.half <= 128 and
                not MapSet.member?(output_ids, rp.input) and
                Map.get(consumers, rp.input, 0) == 1 do
@@ -9034,6 +9330,9 @@ defmodule DarkFlameMaster.Graph do
           match_rope_half_split_b(indexed, out_st, idx, nodes, output_ids, consumers) ||
             match_rope_interleaved(indexed, out_st, idx, nodes, output_ids, consumers)
 
+        {:view_alias, va_st} ->
+          match_rope_interleaved_view(indexed, va_st, idx, nodes, output_ids, consumers)
+
         _ ->
           nil
       end
@@ -9211,7 +9510,9 @@ defmodule DarkFlameMaster.Graph do
          {:ok, x_id, sl1_idx} <-
            match_half_slice(indexed, x1_id, half, :first, output_ids, consumers, slice_uses),
          {:ok, ^x_id, sl2_idx} <-
-           match_half_slice(indexed, x2_id, half, :second, output_ids, consumers, slice_uses) do
+           match_half_slice(indexed, x2_id, half, :second, output_ids, consumers, slice_uses),
+         drop_temps = Enum.uniq([x1_id, x2_id, o1_id, o2_id]),
+         true <- x_id not in drop_temps and cos_id not in drop_temps and sin_id not in drop_temps do
       fused =
         {:rope,
          %{
@@ -9238,7 +9539,7 @@ defmodule DarkFlameMaster.Graph do
         indices: Enum.uniq([sl1_idx, sl2_idx, fe1_idx, fe2_idx]),
         replace_idx: cat_idx,
         stage: fused,
-        drop_temps: Enum.uniq([x1_id, x2_id, o1_id, o2_id])
+        drop_temps: drop_temps
       }
     else
       _ -> nil
@@ -9411,34 +9712,142 @@ defmodule DarkFlameMaster.Graph do
          {:ok, ^x_id, sl1_idx} <-
            match_half_slice(indexed, x1_id, half, :first, output_ids, consumers),
          {:ok, ^x_id, sl2_idx} <-
-           match_half_slice(indexed, x2_id, half, :second, output_ids, consumers) do
+           match_half_slice(indexed, x2_id, half, :second, output_ids, consumers),
+         drop_temps = [x1_id, x2_id, neg_st.out_node, rot_id],
+         true <- x_id not in drop_temps and cos_id not in drop_temps and sin_id not in drop_temps do
       {:ok, x_id, cos_id, cos_shape, cos_axes, sin_id, sin_shape, sin_axes, half,
-       [sl1_idx, sl2_idx, neg_idx, cat_idx], [x1_id, x2_id, neg_st.out_node, rot_id]}
+       [sl1_idx, sl2_idx, neg_idx, cat_idx], drop_temps}
     else
       _ -> nil
     end
   end
 
-  defp match_rope_interleaved(indexed, out_st, out_idx, all_nodes, output_ids, consumers) do
-    t = out_st.type
-    rank = tuple_size(out_st.shape)
-    last_ax = rank - 1
-    outer_dims = out_st.shape |> Tuple.to_list() |> Enum.take(last_ax)
-    rows = Enum.reduce(outer_dims, 1, &SymDim.mul(&2, &1))
+  defp match_rope_interleaved_view(indexed, va_st, out_idx, all_nodes, output_ids, consumers) do
+    if zero_offset_view_alias?(va_st) do
+      match_rope_interleaved_core(
+        indexed,
+        va_st.id,
+        va_st.out_node,
+        va_st.src,
+        va_st.shape,
+        va_st.type,
+        va_st.size,
+        out_idx,
+        all_nodes,
+        output_ids,
+        consumers,
+        true
+      )
+    else
+      nil
+    end
+  end
 
-    with true <-
-           rank >= 1 and t in @fast_float_types and single_output_stage?({:fused_elem, out_st}),
-         true <- not SymDim.static_eq?(rows, 0),
-         [%{op: :reshape, args: [cat_id]}] <- out_st.nodes,
+  defp match_rope_interleaved(indexed, out_st, out_idx, all_nodes, output_ids, consumers) do
+    if not single_output_stage?({:fused_elem, out_st}) do
+      nil
+    else
+      cond do
+        Enum.all?(out_st.nodes, &(&1.op in [:reshape, :squeeze])) and
+            match?([_], out_st.inputs) ->
+          [cat_id] = out_st.inputs
+
+          expanded? =
+            case out_st.nodes do
+              [%{op: :reshape, args: [^cat_id]} = rn] -> Map.get(rn, :composed_view?, false)
+              _ -> true
+            end
+
+          match_rope_interleaved_core(
+            indexed,
+            out_st.id,
+            out_st.out_node,
+            cat_id,
+            out_st.shape,
+            out_st.type,
+            out_st.size,
+            out_idx,
+            all_nodes,
+            output_ids,
+            consumers,
+            expanded?
+          )
+
+        true ->
+          smap = Map.new(out_st.nodes, &{&1.id, &1})
+
+          Enum.find_value(out_st.nodes, fn
+            %{op: op, id: cut_id, args: [cat_id], shape: cut_shape, type: cut_type}
+            when op in [:reshape, :squeeze] ->
+              if not Map.has_key?(smap, cat_id) do
+                with %{} = m <-
+                       match_rope_interleaved_core(
+                         indexed,
+                         out_st.id,
+                         cut_id,
+                         cat_id,
+                         cut_shape,
+                         cut_type,
+                         Types.shape_size(cut_shape),
+                         out_idx,
+                         all_nodes,
+                         output_ids,
+                         consumers,
+                         true
+                       ),
+                     {:ok, tail_stage} <-
+                       split_fused_elem_stage(out_st, cut_id, m.drop_temps, all_nodes) do
+                  if tail_stage, do: Map.put(m, :tail_stage, tail_stage), else: m
+                else
+                  _ -> nil
+                end
+              else
+                nil
+              end
+
+            _ ->
+              nil
+          end)
+      end
+    end
+  end
+
+  defp match_rope_interleaved_core(
+         indexed,
+         stage_id,
+         out_node,
+         cat_id,
+         out_shape,
+         t,
+         out_size,
+         out_idx,
+         all_nodes,
+         output_ids,
+         consumers,
+         expanded?
+       ) do
+    with true <- t in @fast_float_types,
+         true <- not expanded? or t == {:f, 32},
          true <- can_drop_node?(cat_id, 1, output_ids, consumers),
          {{:concatenate,
-           %{axis: ^rank, type: ^t, inputs: [%{id: oe_r, shape: sh1}, %{id: oo_r, shape: sh2}]}},
-          cat_idx} <- find_stage_producing_any(indexed, cat_id),
+           %{
+             axis: cat_axis,
+             type: ^t,
+             inputs: [%{id: oe_r, shape: sh1}, %{id: oo_r, shape: sh2}]
+           }}, cat_idx} <- find_stage_producing_any(indexed, cat_id),
+         rope_rank = tuple_size(sh1) - 1,
+         true <- rope_rank >= 1 and cat_axis == rope_rank,
          true <- sh1 == sh2 and oe_r != oo_r,
-         true <- elem(sh1, rank) == 1,
+         true <- elem(sh1, rope_rank) == 1,
+         last_ax = rope_rank - 1,
+         outer_dims = sh1 |> Tuple.to_list() |> Enum.take(last_ax),
+         rows = Enum.reduce(outer_dims, 1, &SymDim.mul(&2, &1)),
+         true <- not SymDim.static_eq?(rows, 0),
          half = elem(sh1, last_ax),
          true <- not SymDim.static_eq?(half, 0),
-         true <- elem(out_st.shape, last_ax) == SymDim.mul(2, half),
+         rope_shape = List.to_tuple(outer_dims ++ [SymDim.mul(2, half)]),
+         true <- Types.shape_size(rope_shape) == out_size,
+         true <- out_shape == rope_shape or t == {:f, 32},
          expected_half_shape = List.to_tuple(outer_dims ++ [half]),
          expected_stack_in_shape = List.to_tuple(outer_dims ++ [half, 1]),
          expected_pair_shape = List.to_tuple(outer_dims ++ [half, 2]),
@@ -9489,7 +9898,7 @@ defmodule DarkFlameMaster.Graph do
            match_interleaved_pair_slice(
              indexed,
              xe_id,
-             rank,
+             rope_rank,
              0,
              expected_pair_shape,
              expected_stack_in_shape,
@@ -9501,7 +9910,7 @@ defmodule DarkFlameMaster.Graph do
            match_interleaved_pair_slice(
              indexed,
              xo_id,
-             rank,
+             rope_rank,
              1,
              expected_pair_shape,
              expected_stack_in_shape,
@@ -9513,12 +9922,14 @@ defmodule DarkFlameMaster.Graph do
          {{:view_alias, %{src: x_id} = xr_va}, xr_idx} <- find_stage_producing_any(indexed, xr_id),
          true <- zero_offset_view_alias?(xr_va),
          x_node = Map.fetch!(all_nodes, x_id),
-         true <- x_node.shape == out_st.shape do
+         true <- x_node.shape == rope_shape,
+         drop_temps = Enum.uniq([xr_id | xe_temps ++ xo_temps ++ [oe_r, oo_r, cat_id]]),
+         true <- x_id not in drop_temps and cos_id not in drop_temps and sin_id not in drop_temps do
       fused =
         {:rope,
          %{
-           id: out_st.id,
-           out_node: out_st.out_node,
+           id: stage_id,
+           out_node: out_node,
            input: x_id,
            cos: cos_id,
            sin: sin_id,
@@ -9531,16 +9942,16 @@ defmodule DarkFlameMaster.Graph do
            outer_dims: outer_dims,
            rows: rows,
            half: half,
-           out_shape: out_st.shape,
+           out_shape: out_shape,
            type: t,
-           size: out_st.size
+           size: out_size
          }}
 
       %{
         indices: Enum.uniq([xr_idx | xe_idxs ++ xo_idxs ++ [fe1_idx, fe2_idx, cat_idx]]),
         replace_idx: out_idx,
         stage: fused,
-        drop_temps: Enum.uniq([xr_id | xe_temps ++ xo_temps ++ [oe_r, oo_r, cat_id]])
+        drop_temps: drop_temps
       }
     else
       _ -> nil
