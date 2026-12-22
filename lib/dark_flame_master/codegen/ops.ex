@@ -70,10 +70,10 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
   @complex_helper_math %{
     cnorm: ["sqrt", "isinf", "isnan"],
-    cdiv: [],
+    cdiv: ["isinf"],
     cexp: ["exp", "cos", "sin"],
     clog: ["log", "atan2"],
-    csqrt: ["sqrt"],
+    csqrt: ["sqrt", "isinf"],
     ccbrt: ["cbrt", "atan2", "cos", "sin"],
     cpow: [],
     csin: ["sin", "cos", "sinh", "cosh"],
@@ -1290,19 +1290,48 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_cdiv[dt: DType](a: ComplexSIMD[dt, 1], b: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        var abs_br = abs(b.re)
-        var abs_bi = abs(b.im)
+        comptime HI_THRESH = (
+            Scalar[dt](4.0e307)
+            if dt == DType.float64
+            else (Scalar[dt](16384.0) if dt == DType.float16 else Scalar[dt](8.0e37))
+        )
+        var ar = a.re
+        var ai = a.im
+        var br = b.re
+        var bi = b.im
+        var abs_br = abs(br)
+        var abs_bi = abs(bi)
+        var out_scale = Scalar[dt](1.0)
+        if (abs_br > HI_THRESH or abs_bi > HI_THRESH) and not isinf(abs_br) and not isinf(abs_bi):
+            ar *= Scalar[dt](0.25)
+            ai *= Scalar[dt](0.25)
+            br *= Scalar[dt](0.25)
+            bi *= Scalar[dt](0.25)
+            abs_br *= Scalar[dt](0.25)
+            abs_bi *= Scalar[dt](0.25)
+        elif (abs(ar) > HI_THRESH or abs(ai) > HI_THRESH) and not isinf(ar) and not isinf(ai):
+            ar *= Scalar[dt](0.25)
+            ai *= Scalar[dt](0.25)
+            out_scale = Scalar[dt](4.0)
+        var re: Scalar[dt]
+        var im: Scalar[dt]
         if abs_br >= abs_bi:
             if abs_br == Scalar[dt](0.0):
                 var nan = Scalar[dt](0.0) / Scalar[dt](0.0)
                 return ComplexSIMD[dt, 1](nan, nan)
-            var r = b.im / b.re
-            var denom = b.re + b.im * r
-            return ComplexSIMD[dt, 1]((a.re + a.im * r) / denom, (a.im - a.re * r) / denom)
+            var r = bi / br
+            var denom = br + bi * r
+            re = (ar + ai * r) / denom
+            im = (ai - ar * r) / denom
         else:
-            var r = b.re / b.im
-            var denom = b.im + b.re * r
-            return ComplexSIMD[dt, 1]((a.re * r + a.im) / denom, (a.im * r - a.re) / denom)
+            var r = br / bi
+            var denom = bi + br * r
+            re = (ar * r + ai) / denom
+            im = (ai * r - ar) / denom
+        if out_scale != Scalar[dt](1.0):
+            re *= out_scale
+            im *= out_scale
+        return ComplexSIMD[dt, 1](re, im)
     """
     |> String.trim_trailing()
   end
@@ -1330,10 +1359,30 @@ defmodule DarkFlameMaster.Codegen.Ops do
     """
     @inline(.always)
     def _dfm_csqrt[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
-        var r = _dfm_cnorm(z)
-        var re = sqrt(max((r + z.re) * Scalar[dt](0.5), Scalar[dt](0.0)))
-        var im_mag = sqrt(max((r - z.re) * Scalar[dt](0.5), Scalar[dt](0.0)))
-        var im = -im_mag if z.im < Scalar[dt](0.0) else im_mag
+        if isinf(z.im):
+            return ComplexSIMD[dt, 1](abs(z.im), z.im)
+        comptime HI_THRESH = (
+            Scalar[dt](4.0e307)
+            if dt == DType.float64
+            else (Scalar[dt](16384.0) if dt == DType.float16 else Scalar[dt](8.0e37))
+        )
+        var ax = abs(z.re)
+        var ay = abs(z.im)
+        var w: Scalar[dt]
+        if (ax > HI_THRESH or ay > HI_THRESH) and not isinf(ax) and not isinf(ay):
+            var zr = z.re * Scalar[dt](0.25)
+            var zi = z.im * Scalar[dt](0.25)
+            var rs = _dfm_cnorm(ComplexSIMD[dt, 1](zr, zi))
+            w = sqrt(max((rs + abs(zr)) * Scalar[dt](0.5), Scalar[dt](0.0))) * Scalar[dt](2.0)
+        else:
+            var r = _dfm_cnorm(z)
+            w = sqrt(max((r + ax) * Scalar[dt](0.5), Scalar[dt](0.0)))
+        if w == Scalar[dt](0.0):
+            return ComplexSIMD[dt, 1](Scalar[dt](0.0), Scalar[dt](0.0))
+        if z.re >= Scalar[dt](0.0):
+            return ComplexSIMD[dt, 1](w, (Scalar[dt](0.5) * z.im) / w)
+        var re = (Scalar[dt](0.5) * ay) / w
+        var im = -w if z.im < Scalar[dt](0.0) else w
         return ComplexSIMD[dt, 1](re, im)
     """
     |> String.trim_trailing()

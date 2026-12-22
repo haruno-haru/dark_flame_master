@@ -22,14 +22,15 @@ defmodule DarkFlameMaster.CompilerNumericsAndBackendGuardsTest do
 
     defn(atan2_op(y, x), do: Nx.atan2(y, x))
     defn(acos_op(x), do: Nx.acos(x))
-    defn(asin_op(x), do: Nx.asin(x))
     defn(tanh_op(x), do: Nx.tanh(x))
     defn(exp_op(x), do: Nx.exp(x))
     defn(sigmoid_op(x), do: Nx.sigmoid(x))
     defn(cosh_op(x), do: Nx.cosh(x))
     defn(pow_op(a, b), do: Nx.pow(a, b))
     defn(cabs_and_cdiv(a, b), do: {Nx.abs(a), Nx.divide(a, b)})
+    defn(csqrt_op(z), do: Nx.sqrt(z))
     defn(eigh_op(a), do: Nx.LinAlg.eigh(a))
+    defn(dot_plus_res(a, b, res), do: Nx.add(Nx.dot(a, b), res))
     defn(cast_s8(x), do: Nx.as_type(x, :s8))
     defn(cast_s16(x), do: Nx.as_type(x, :s16))
     defn(cast_s32(x), do: Nx.as_type(x, :s32))
@@ -247,7 +248,7 @@ defmodule DarkFlameMaster.CompilerNumericsAndBackendGuardsTest do
       got_tiny =
         Nx.Defn.jit_apply(&MathOps.tanh_op/1, [tiny], compiler: DarkFlameMaster, device: :cpu)
 
-      assert_close_list(got_tiny, tiny, 1.0e-12)
+      assert Nx.to_binary(got_tiny) == Nx.to_binary(tiny)
 
       # Runtime pow NaN propagation (both lhs NaN and rhs NaN)
       for type <- [:f32, :f64] do
@@ -326,9 +327,52 @@ defmodule DarkFlameMaster.CompilerNumericsAndBackendGuardsTest do
       [q0] = Nx.to_flat_list(d128)
       assert_in_delta q0.re, 1.0, 1.0e-12
       assert_in_delta q0.im, 0.0, 1.0e-12
+
+      # Top-binade complex division and square root avoid intermediate overflow
+      p1023 = :math.pow(2.0, 1023)
+      z_top128 = Nx.tensor([Complex.new(p1023, p1023)], type: :c128)
+
+      {_n_top, d_top128} =
+        Nx.Defn.jit_apply(&MathOps.cabs_and_cdiv/2, [z_top128, z_top128],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      [dt0] = Nx.to_flat_list(d_top128)
+      assert is_number(dt0.re) and abs(dt0.re - 1.0) < 1.0e-12
+      assert is_number(dt0.im) and abs(dt0.im) < 1.0e-12
+
+      p127 = :math.pow(2.0, 127)
+      z_top64 = Nx.tensor([Complex.new(p127, p127)], type: :c64)
+
+      {_n_top64, d_top64} =
+        Nx.Defn.jit_apply(&MathOps.cabs_and_cdiv/2, [z_top64, z_top64],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      [dt64] = Nx.to_flat_list(d_top64)
+      assert is_number(dt64.re) and abs(dt64.re - 1.0) < 1.0e-6
+      assert is_number(dt64.im) and abs(dt64.im) < 1.0e-6
+
+      z_sqrt128 =
+        Nx.tensor([Complex.new(p1023, 0.0), Complex.new(-p1023, 0.0)], type: :c128)
+
+      got_sqrt128 =
+        Nx.Defn.jit_apply(&MathOps.csqrt_op/1, [z_sqrt128],
+          compiler: DarkFlameMaster,
+          device: :cpu
+        )
+
+      [sr0, sr1] = Nx.to_flat_list(got_sqrt128)
+      exp_sqrt128 = :math.pow(2.0, 511.5)
+      assert is_number(sr0.re) and abs(sr0.re - exp_sqrt128) / exp_sqrt128 < 1.0e-12
+      assert sr0.im == 0.0
+      assert sr1.re == 0.0
+      assert is_number(sr1.im) and abs(sr1.im - exp_sqrt128) / exp_sqrt128 < 1.0e-12
     end
 
-    test "Hermitian eigh with large c128 entries avoids complex norm overflow" do
+    test "Hermitian eigh handles top-binade entries without scale overflow and propagates off-diagonal NaN" do
       scale = 1.0e200
 
       h =
@@ -352,6 +396,46 @@ defmodule DarkFlameMaster.CompilerNumericsAndBackendGuardsTest do
       end
 
       refute evecs |> Nx.is_nan() |> Nx.any() |> Nx.to_number() == 1
+
+      # Top-binade [[2^1023, 2^1021], [2^1021, 2^1023]] must rotate to [3*2^1021, 5*2^1021]
+      p1023 = :math.pow(2.0, 1023)
+      p1021 = :math.pow(2.0, 1021)
+
+      h_top =
+        Nx.tensor(
+          [
+            [Complex.new(p1023, 0.0), Complex.new(p1021, 0.0)],
+            [Complex.new(p1021, 0.0), Complex.new(p1023, 0.0)]
+          ],
+          type: :c128
+        )
+
+      {evals_top, evecs_top} =
+        Nx.Defn.jit_apply(&MathOps.eigh_op/1, [h_top], compiler: DarkFlameMaster, device: :cpu)
+
+      vals_top = evals_top |> Nx.to_flat_list() |> Enum.sort_by(& &1.re)
+
+      for {v, e} <- Enum.zip(vals_top, [3.0 * p1021, 5.0 * p1021]) do
+        assert is_number(v.re) and abs(v.re - e) / e < 1.0e-12
+        assert v.im == 0.0
+      end
+
+      refute evecs_top |> Nx.is_nan() |> Nx.any() |> Nx.to_number() == 1
+
+      # Off-diagonal NaN must propagate to NaN eigenvalues rather than returning finite diagonals
+      h_nan =
+        Nx.tensor(
+          [
+            [Complex.new(1.0, 0.0), Complex.new(:nan, 0.0)],
+            [Complex.new(:nan, 0.0), Complex.new(2.0, 0.0)]
+          ],
+          type: :c128
+        )
+
+      {evals_nan, _evecs_nan} =
+        Nx.Defn.jit_apply(&MathOps.eigh_op/1, [h_nan], compiler: DarkFlameMaster, device: :cpu)
+
+      assert Enum.all?(Nx.to_flat_list(evals_nan), fn v -> v.re == :nan end)
     end
   end
 
@@ -466,37 +550,113 @@ defmodule DarkFlameMaster.CompilerNumericsAndBackendGuardsTest do
   end
 
   describe "x86_64 avxneconvert toolchain guard" do
-    test "guard_avxneconvert_features/4 disables avxneconvert on Mojo 1.3.x Arrow/Lunar Lake targets only" do
-      assert Toolchain.guard_avxneconvert_features("arrowlake", nil, {1, 3, 0}, :error) ==
-               "-avxneconvert"
+    test "guard_avxneconvert_features/4 handles all non-AVX512VL CPUs, last-token-wins ordering, and end-to-end parse_semver" do
+      assert {:ok, {1, 3}} = Toolchain.parse_semver("1.3.0")
+      assert {:ok, {1, 3}} = Toolchain.parse_semver("mojo 1.3.1 (abc)")
 
-      assert Toolchain.guard_avxneconvert_features("arrowlake-s", "+fma", {1, 3, 0}, :error) ==
+      for cpu <- [
+            "arrowlake",
+            "arrowlake-s",
+            "lunarlake",
+            "sierraforest",
+            "grandridge",
+            "clearwaterforest",
+            "pantherlake"
+          ] do
+        assert Toolchain.guard_avxneconvert_features(cpu, nil, {1, 3}, :error) ==
+                 "-avxneconvert",
+               "expected #{cpu} to disable avxneconvert"
+      end
+
+      assert Toolchain.guard_avxneconvert_features("arrowlake-s", "+fma", {1, 3}, :error) ==
                "+fma,-avxneconvert"
 
-      assert Toolchain.guard_avxneconvert_features("lunarlake", nil, {1, 3, 1}, :error) ==
-               "-avxneconvert"
-
-      # Idempotent when already disabled
+      # Idempotent when last token disables avxneconvert
       assert Toolchain.guard_avxneconvert_features(
                "arrowlake",
                "-avxneconvert",
-               {1, 3, 0},
+               {1, 3},
                :error
              ) ==
                "-avxneconvert"
 
-      # Host topology with :avx_ne_convert and without :avx512vl
-      al_topo = {:ok, %{isa: %{arch: :x86_64, features: [:avx2, :avx_ne_convert]}}}
+      assert Toolchain.guard_avxneconvert_features(
+               "arrowlake",
+               "+avxneconvert,-avxneconvert",
+               {1, 3},
+               :error
+             ) == "+avxneconvert,-avxneconvert"
 
-      assert Toolchain.guard_avxneconvert_features(nil, nil, {1, 3, 0}, al_topo) ==
+      # Last-token-wins: re-enabling +avxneconvert after -avxneconvert must NOT short-circuit
+      assert Toolchain.guard_avxneconvert_features(
+               nil,
+               "-avxneconvert,+avxneconvert",
+               {1, 3},
+               :error
+             ) == "-avxneconvert,+avxneconvert,-avxneconvert"
+
+      assert Toolchain.guard_avxneconvert_features(
+               "arrowlake",
+               "-avxneconvert,+avxneconvert",
+               {1, 3},
+               :error
+             ) == "-avxneconvert,+avxneconvert,-avxneconvert"
+
+      assert Toolchain.guard_avxneconvert_features(
+               nil,
+               "+avx512vl,+avxneconvert,-avx512vl",
+               {1, 3},
+               :error
+             ) == "+avx512vl,+avxneconvert,-avx512vl,-avxneconvert"
+
+      # Host topology matching Silico.CPU %{host: %{arch: ...}, isa: %{features: ...}}
+      al_topo = {:ok, %{host: %{arch: :x86_64}, isa: %{features: [:avx2, :avx_ne_convert]}}}
+
+      assert Toolchain.guard_avxneconvert_features(nil, nil, {1, 3}, al_topo) ==
                "-avxneconvert"
 
       # Host topology WITH :avx512vl needs no guard
-      spr_topo = {:ok, %{isa: %{arch: :x86_64, features: [:avx2, :avx_ne_convert, :avx512vl]}}}
-      assert Toolchain.guard_avxneconvert_features(nil, nil, {1, 3, 0}, spr_topo) == nil
+      spr_topo =
+        {:ok, %{host: %{arch: :x86_64}, isa: %{features: [:avx2, :avx_ne_convert, :avx512vl]}}}
+
+      assert Toolchain.guard_avxneconvert_features(nil, nil, {1, 3}, spr_topo) == nil
 
       # Automatically retired on Mojo >= 1.4.0
-      assert Toolchain.guard_avxneconvert_features("arrowlake", nil, {1, 4, 0}, al_topo) == nil
+      assert Toolchain.guard_avxneconvert_features("arrowlake", nil, {1, 4}, al_topo) == nil
+
+      # End-to-end: parse_semver("1.3.0") -> resolve_target_flags_and_effective_target
+      {:ok, mojo} = Toolchain.find_mojo()
+      {:ok, semver13} = Toolchain.parse_semver("1.3.0")
+
+      assert {:ok, cpu_flags, _eff} =
+               Toolchain.resolve_target_flags_and_effective_target(
+                 mojo,
+                 :cpu,
+                 "x86_64-unknown-linux-gnu",
+                 "arrowlake",
+                 nil,
+                 nil,
+                 nil,
+                 semver13
+               )
+
+      assert "--target-features" in cpu_flags
+      assert "-avxneconvert" in cpu_flags
+
+      # GPU compilation must NOT append CPU-only -avxneconvert flag
+      assert {:ok, gpu_flags, _eff_gpu} =
+               Toolchain.resolve_target_flags_and_effective_target(
+                 mojo,
+                 :gpu,
+                 "x86_64-unknown-linux-gnu",
+                 "arrowlake",
+                 nil,
+                 nil,
+                 nil,
+                 semver13
+               )
+
+      refute "-avxneconvert" in gpu_flags
     end
 
     test "x86_64 arrowlake bf16 splat kernel compiles cleanly with -avxneconvert" do
@@ -634,6 +794,122 @@ defmodule DarkFlameMaster.CompilerNumericsAndBackendGuardsTest do
 
       refute evecs |> Nx.is_nan() |> Nx.any() |> Nx.to_number() == 1
 
+      # GPU top-binade c64 cdiv, csqrt, Hermitian eigh, and off-diagonal NaN propagation
+      p127 = :math.pow(2.0, 127)
+      z_top64 = Nx.tensor([Complex.new(p127, p127)], type: :c64)
+
+      {_nt64, dt64} =
+        Nx.Defn.jit_apply(&MathOps.cabs_and_cdiv/2, [z_top64, z_top64],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      [dt64_0] = Nx.to_flat_list(dt64)
+      assert is_number(dt64_0.re) and abs(dt64_0.re - 1.0) < 1.0e-5
+      assert is_number(dt64_0.im) and abs(dt64_0.im) < 1.0e-5
+
+      got_sqrt64 =
+        Nx.Defn.jit_apply(&MathOps.csqrt_op/1, [Nx.tensor([Complex.new(p127, 0.0)], type: :c64)],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      [sr64] = Nx.to_flat_list(got_sqrt64)
+      exp_sqrt64 = :math.pow(2.0, 63.5)
+      assert is_number(sr64.re) and abs(sr64.re - exp_sqrt64) / exp_sqrt64 < 1.0e-5
+      assert sr64.im == 0.0
+
+      p126 = :math.pow(2.0, 126)
+      p124 = :math.pow(2.0, 124)
+
+      h64_top =
+        Nx.tensor(
+          [
+            [Complex.new(p126, 0.0), Complex.new(p124, 0.0)],
+            [Complex.new(p124, 0.0), Complex.new(p126, 0.0)]
+          ],
+          type: :c64
+        )
+
+      {evals_top64, evecs_top64} =
+        Nx.Defn.jit_apply(&MathOps.eigh_op/1, [h64_top], compiler: DarkFlameMaster, device: :gpu)
+
+      vals_top64 = evals_top64 |> Nx.to_flat_list() |> Enum.sort_by(& &1.re)
+
+      for {v, e} <- Enum.zip(vals_top64, [3.0 * p124, 5.0 * p124]) do
+        assert is_number(v.re) and abs(v.re - e) / e < 1.0e-5
+        assert v.im == 0.0
+      end
+
+      refute evecs_top64 |> Nx.is_nan() |> Nx.any() |> Nx.to_number() == 1
+
+      h64_nan =
+        Nx.tensor(
+          [
+            [Complex.new(1.0, 0.0), Complex.new(:nan, 0.0)],
+            [Complex.new(:nan, 0.0), Complex.new(2.0, 0.0)]
+          ],
+          type: :c64
+        )
+
+      {evals_nan64, _evecs_nan64} =
+        Nx.Defn.jit_apply(&MathOps.eigh_op/1, [h64_nan], compiler: DarkFlameMaster, device: :gpu)
+
+      assert Enum.all?(Nx.to_flat_list(evals_nan64), fn v -> v.re == :nan end)
+
+      # K == 0 fused GPU GEMM + residual (static K == 0 with normal and donated residual, plus dynamic K)
+      a_k0 = Nx.tensor([[], []], type: :f32)
+      b_k0 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {0, 3})
+      res_k0 = Nx.tensor([[1.25, -2.5, 3.75], [4.0, 5.5, -6.25]], type: :f32)
+
+      got_k0 =
+        Nx.Defn.jit_apply(&MathOps.dot_plus_res/3, [a_k0, b_k0, res_k0],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert_close_list(got_k0, res_k0, 1.0e-6)
+
+      got_k0_don =
+        Nx.Defn.jit_apply(&MathOps.dot_plus_res/3, [a_k0, b_k0, Nx.donatable(res_k0)],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+
+      assert_close_list(got_k0_don, res_k0, 1.0e-6)
+
+      # K == 0 fuses into :dot_fused and emits zero-dot epilogue rather than skipping epilogue
+      g_k0_fused =
+        DarkFlameMaster.to_graph(
+          &MathOps.dot_plus_res/3,
+          [Nx.template({2, 0}, :f32), Nx.template({0, 3}, :f32), Nx.template({2, 3}, :f32)],
+          device: :gpu
+        )
+
+      assert Enum.any?(g_k0_fused.stages, &match?({:dot_fused, _}, &1))
+
+      k0_fused_src =
+        Codegen.GPU.generate(g_k0_fused, target_accelerator: "sm_120", apple_metal4_mma: false)
+
+      assert k0_fused_src =~ "_gpu_stage_0_ep0"
+      refute k0_fused_src =~ "matmul("
+
+      dyn_k_fn =
+        DarkFlameMaster.compile(
+          &MathOps.dot_plus_res/3,
+          [
+            DarkFlameMaster.dyn({2, :k}, :f32),
+            DarkFlameMaster.dyn({:k, 3}, :f32),
+            Nx.template({2, 3}, :f32)
+          ],
+          device: :gpu
+        )
+
+      a_k2 = Nx.tensor([[1.0, 2.0], [3.0, 4.0]], type: :f32)
+      b_k2 = Nx.tensor([[1.0, 0.0, -1.0], [0.5, 1.0, 2.0]], type: :f32)
+      ref_k2 = Nx.add(Nx.dot(a_k2, b_k2), res_k0)
+      assert_close_list(dyn_k_fn.(a_k2, b_k2, res_k0), ref_k2, 1.0e-5)
+
       vals_f32 = Nx.tensor([-1.0e20, -5.0, 42.9, 1.0e20, :nan], type: :f32)
 
       assert Nx.Defn.jit_apply(&MathOps.cast_u8/1, [vals_f32],
@@ -682,6 +958,70 @@ defmodule DarkFlameMaster.CompilerNumericsAndBackendGuardsTest do
 
       assert dyn_mojo =~ "if Int(_dim_0) <= 8:"
       assert dyn_mojo =~ "_dfm_gpu_flash_decode_split"
+      # Dynamic causal prefill (s_q > 8) uses FlashAttention, not single-split FlashDecode
+      refute dyn_mojo =~ ~s[comptime if _accelerator_arch().startswith("metal")]
+
+      # Dynamic s_q decode scratch is capped by ceil(512 / (B * H_q)) and omitted when 1
+      q_dyn_big = DarkFlameMaster.dyn({64, :sq, 32, 64}, :f32)
+
+      g_dyn_big =
+        DarkFlameMaster.to_graph(
+          &MathOps.bshd_dynamic_causal_attention/3,
+          [q_dyn_big, q_dyn_big, q_dyn_big],
+          device: :gpu
+        )
+
+      assert Enum.any?(g_dyn_big.stages, &match?({:flash_attention, _}, &1))
+
+      big_layout =
+        Codegen.GPU.scratch_layout(g_dyn_big,
+          target_accelerator: "sm_120",
+          apple_metal4_mma: false
+        )
+
+      assert big_layout.fa_offsets == %{}
+
+      big_src =
+        Codegen.GPU.generate(g_dyn_big,
+          target_accelerator: "sm_120",
+          apple_metal4_mma: false
+        )
+
+      refute big_src =~ "_dfm_gpu_flash_decode_combine["
+
+      q_dyn_med = DarkFlameMaster.dyn({2, :sq, 32, 64}, :f32)
+
+      g_dyn_med =
+        DarkFlameMaster.to_graph(
+          &MathOps.bshd_dynamic_causal_attention/3,
+          [q_dyn_med, q_dyn_med, q_dyn_med],
+          device: :gpu
+        )
+
+      # B*H_q = 64 -> max_splits = ceil(512 / 64) = 8 (4x smaller than uncapped 32 splits)
+      med_layout =
+        Codegen.GPU.scratch_layout(g_dyn_med,
+          target_accelerator: "sm_120",
+          apple_metal4_mma: false
+        )
+
+      assert map_size(med_layout.fa_offsets) == 1
+      med_bytes_at_sq1 = DarkFlameMaster.SymDim.eval(med_layout.total_bytes, {1})
+      expected_8_splits = 2 * 32 * 8 * 8 * (64 * 4 + 8)
+      assert med_bytes_at_sq1 <= expected_8_splits + 256
+      assert med_bytes_at_sq1 < expected_8_splits * 2
+
+      # Batched FP8 f32 GEMM includes AMD rocBLAS vendor_blas.matmul guard
+      fp8_bmm_src =
+        DarkFlameMaster.to_mojo(
+          fn a, b -> Nx.dot(Nx.as_type(a, :f32), [2], [0], Nx.as_type(b, :f32), [1], [0]) end,
+          [Nx.template({2, 16, 32}, :f8_e4m3fn), Nx.template({2, 32, 16}, :f8_e4m3fn)],
+          device: :gpu,
+          target_accelerator: "amdgpu:gfx1201",
+          apple_metal4_mma: false
+        )
+
+      assert fp8_bmm_src =~ "vendor_blas.matmul("
 
       compiled =
         DarkFlameMaster.compile(&MathOps.bshd_dynamic_causal_attention/3, [q_dyn, q_dyn, q_dyn],

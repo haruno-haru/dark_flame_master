@@ -22,11 +22,25 @@ defmodule DarkFlameMaster.Codegen.CPU.LibLinalg do
                     var abs_apq = abs(apq)
                     var app = a[unsafe_offset=p * n + p]
                     var aqq = a[unsafe_offset=q * n + q]
-                    var scale = abs(app) + abs(aqq)
-                    if abs_apq <= _TINY * (scale if scale > Float64(1.0) else Float64(1.0)):
+                    var abs_app = abs(app)
+                    var abs_aqq = abs(aqq)
+                    var thresh: Float64
+                    if abs_app != abs_app or abs_aqq != abs_aqq:
+                        thresh = abs_app + abs_aqq
+                    else:
+                        var diag_max = max(abs_app, abs_aqq)
+                        if diag_max == Float64(0.0):
+                            thresh = _TINY
+                        elif (diag_max - diag_max) != Float64(0.0):
+                            thresh = diag_max
+                        else:
+                            var diag_min = min(abs_app, abs_aqq)
+                            var scaled = (_TINY * diag_max) * (Float64(1.0) + diag_min / diag_max)
+                            thresh = scaled if scaled > _TINY else _TINY
+                    if abs_apq == Float64(0.0) or abs_apq <= thresh:
                         continue
                     changed = True
-                    var tau = (aqq - app) / (Float64(2.0) * apq)
+                    var tau = Float64(0.5) * (aqq / apq - app / apq)
                     var t = (
                         Float64(1.0) / (tau + sqrt(Float64(1.0) + tau * tau))
                         if tau >= Float64(0.0)
@@ -105,22 +119,44 @@ defmodule DarkFlameMaster.Codegen.CPU.LibLinalg do
                     # https://github.com/modular/modular/issues/7939
                     var apq_a = abs(apq.re)
                     var apq_b = abs(apq.im)
-                    var apq_hi = max(apq_a, apq_b)
-                    var apq_lo = min(apq_a, apq_b)
-                    var r = (
-                        Float64(0.0)
-                        if apq_hi == Float64(0.0)
-                        else apq_hi * sqrt(Float64(1.0) + (apq_lo / apq_hi) * (apq_lo / apq_hi))
-                    )
+                    var r: Float64
+                    if apq_a != apq_a or apq_b != apq_b:
+                        r = apq_a + apq_b
+                    else:
+                        var apq_hi = max(apq_a, apq_b)
+                        var apq_lo = min(apq_a, apq_b)
+                        r = (
+                            Float64(0.0)
+                            if apq_hi == Float64(0.0)
+                            else (
+                                apq_hi
+                                if (apq_hi - apq_hi) != Float64(0.0)
+                                else apq_hi * sqrt(Float64(1.0) + (apq_lo / apq_hi) * (apq_lo / apq_hi))
+                            )
+                        )
                     var app = a[unsafe_offset=p * n + p].re
                     var aqq = a[unsafe_offset=q * n + q].re
-                    var scale = abs(app) + abs(aqq)
-                    if r <= _TINY * (scale if scale > Float64(1.0) else Float64(1.0)):
+                    var abs_app = abs(app)
+                    var abs_aqq = abs(aqq)
+                    var thresh: Float64
+                    if abs_app != abs_app or abs_aqq != abs_aqq:
+                        thresh = abs_app + abs_aqq
+                    else:
+                        var diag_max = max(abs_app, abs_aqq)
+                        if diag_max == Float64(0.0):
+                            thresh = _TINY
+                        elif (diag_max - diag_max) != Float64(0.0):
+                            thresh = diag_max
+                        else:
+                            var diag_min = min(abs_app, abs_aqq)
+                            var scaled = (_TINY * diag_max) * (Float64(1.0) + diag_min / diag_max)
+                            thresh = scaled if scaled > _TINY else _TINY
+                    if r == Float64(0.0) or r <= thresh:
                         continue
                     changed = True
                     var u_re = apq.re / r
                     var u_im = apq.im / r
-                    var tau = (aqq - app) / (Float64(2.0) * r)
+                    var tau = Float64(0.5) * (aqq / r - app / r)
                     var t = (
                         Float64(1.0) / (tau + sqrt(Float64(1.0) + tau * tau))
                         if tau >= Float64(0.0)

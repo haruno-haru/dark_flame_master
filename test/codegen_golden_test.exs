@@ -55,14 +55,14 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
     eager_dot_3d_nt_cpu: "e38956e5dfe89d222da89a48d04183eeb904b818af8c3df2b88f9f550a695768",
     eager_dot_3d_tn_cpu: "c34a05915c7c2d5ba38cbed1bd3d3f86739e84dd9b545bf57c1ba6567d5bb619",
     eager_fft_cpu: "9fe4569fa826892516e208ec5c2acf4b816bcc88153bf729b71ead4e53355f35",
-    eager_eigh_cpu: "1486d27b036176fc551493d4212fed28df9bd2ed358aa15fd00a1f7869b4c586",
+    eager_eigh_cpu: "b5aa57a4b54beeefff18b8461ffd9e77cfb263175a7962bde1c7e50caa602973",
     elem_multi_out_cpu: "b958d551707d53415eee1ec2b9b6a91f01ba1ec48a575d763298c94394630be8",
     reduce_and_window_cpu: "a8bfba7202b7f0c0f94395115241242b79d5d7168bb0ad98ead3c76a3aed6cea",
     window_scatter_op_cpu: "3c5e2a7a789d210536c2d5ef235bfd77b1de2f6cafa8544113c618a26149cca2",
     sort_and_scans_cpu: "c1a797d4ea4329453a0d0a7456cf010ad91c1ba7b7211afaebee594c4302bbe4",
     indexing_ops_cpu: "33549392c023eca28c738a263db4180c68de35f57d74c8fcb78771c6e4cc8bfb",
     conv_forward_and_bwd_cpu: "8b35204b43aeacad0520485df057cad44eb91e036d5c862f6d0ce039dee06858",
-    linalg_and_fft_ops_cpu: "3d630fcfe62c80a54184e58bf86cfe8facf8afc2663c22dffea9f2da0a911d11",
+    linalg_and_fft_ops_cpu: "3a5fe1c993dfa7c07f8b36449a7eb819aa75d1b1d636227ae345d99a0d6b32c0",
     norms_and_dot_fused_cpu_m0:
       "49ad937847946293025dc1080defaa1f63bb8b47fefa25ba3ab85f798de0a9ac",
     norms_and_dot_fused_cpu_m1:

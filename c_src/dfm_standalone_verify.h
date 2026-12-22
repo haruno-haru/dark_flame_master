@@ -259,8 +259,16 @@ static inline int verify_macho_cmds(const struct mach_header_64 *hdr, const unsi
 #endif
 
 static inline int elf64_validate_loads(const Elf64_Phdr *phdrs, uint16_t phnum, uint64_t fsize) {
+    uint16_t load_count = 0;
     for (uint16_t i = 0; i < phnum; i++) {
         if (phdrs[i].p_type != PT_LOAD) continue;
+        load_count++;
+        uint64_t align = phdrs[i].p_align;
+        if (align > 1u &&
+            ((align & (align - 1u)) != 0u ||
+             (phdrs[i].p_offset % align) != (phdrs[i].p_vaddr % align))) {
+            return 0;
+        }
         if (phdrs[i].p_filesz > phdrs[i].p_memsz ||
             phdrs[i].p_offset > fsize ||
             phdrs[i].p_filesz > fsize - phdrs[i].p_offset ||
@@ -280,7 +288,7 @@ static inline int elf64_validate_loads(const Elf64_Phdr *phdrs, uint16_t phnum, 
             }
         }
     }
-    return 1;
+    return load_count > 0;
 }
 
 static inline int elf64_vaddr_to_offset(
@@ -346,6 +354,7 @@ static inline int verify_binary_fd_is_standalone(int fd, uint64_t fsize) {
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT ||
         ehdr.e_type != ET_DYN ||
+        ehdr.e_ehsize != sizeof(Elf64_Ehdr) ||
         ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
         ehdr.e_phnum == 0 || ehdr.e_phnum > 256) {
         return 0;
@@ -380,6 +389,8 @@ static inline int verify_binary_fd_is_standalone(int fd, uint64_t fsize) {
 #else
 #error "unsupported RISC-V float ABI (expected lp64, lp64f, or lp64d)"
 #endif
+#else
+    return 0;
 #endif
     uint64_t ph_bytes = (uint64_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
     if (ehdr.e_phoff > fsize || ph_bytes > fsize - ehdr.e_phoff) {

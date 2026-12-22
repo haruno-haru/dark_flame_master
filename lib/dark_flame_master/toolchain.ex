@@ -381,7 +381,9 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
-  defp parse_semver(ver) when is_binary(ver) do
+  @doc false
+  @spec parse_semver(String.t()) :: {:ok, {non_neg_integer(), non_neg_integer()}} | :error
+  def parse_semver(ver) when is_binary(ver) do
     case Regex.run(~r/^\s*(?:mojo\s+)?(\d+)\.(\d+)/i, ver) do
       [_, maj, min] -> {:ok, {String.to_integer(maj), String.to_integer(min)}}
       _ -> :error
@@ -7942,11 +7944,11 @@ defmodule DarkFlameMaster.Toolchain do
   @spec guard_avxneconvert_features(
           String.t() | nil,
           String.t() | nil,
-          {non_neg_integer(), non_neg_integer(), non_neg_integer()},
+          {non_neg_integer(), non_neg_integer()},
           {:ok, map()} | :error
         ) :: String.t() | nil
-  def guard_avxneconvert_features(t_cpu, t_feats, {1, 3, _}, host_topo) do
-    if features_mention_disable_avxneconvert?(t_feats) do
+  def guard_avxneconvert_features(t_cpu, t_feats, {1, 3}, host_topo) do
+    if features_disable_avxneconvert?(t_feats) do
       t_feats
     else
       known_cpu? =
@@ -7968,18 +7970,19 @@ defmodule DarkFlameMaster.Toolchain do
 
   def guard_avxneconvert_features(_t_cpu, t_feats, _semver, _host_topo), do: t_feats
 
-  defp resolve_target_flags_and_effective_target(
-         mojo,
-         device,
-         t_triple,
-         t_cpu,
-         t_feats,
-         t_abi,
-         accel,
-         semver
-       ) do
+  @doc false
+  def resolve_target_flags_and_effective_target(
+        mojo,
+        device,
+        t_triple,
+        t_cpu,
+        t_feats,
+        t_abi,
+        accel,
+        semver
+      ) do
     guarded_feats =
-      if target_triple_arch(t_triple) == :x86_64 do
+      if device == :cpu and target_triple_arch(t_triple) == :x86_64 do
         host_topo =
           if cross_target?(target_triple: t_triple), do: :error, else: Hardware.cpu_topology()
 
@@ -7991,8 +7994,8 @@ defmodule DarkFlameMaster.Toolchain do
     initial_flags = build_target_flags(t_triple, t_cpu, guarded_feats, t_abi, accel)
 
     with {:ok, eff_target} <- effective_target(mojo, initial_flags, device) do
-      if match?({1, 3, _}, semver) and
-           not features_mention_disable_avxneconvert?(guarded_feats) and
+      if device == :cpu and match?({1, 3}, semver) and
+           not features_disable_avxneconvert?(guarded_feats) and
            effective_target_needs_avxneconvert_guard?(eff_target) do
         retry_feats = append_disable_avxneconvert(guarded_feats)
         retry_flags = build_target_flags(t_triple, t_cpu, retry_feats, t_abi, accel)
@@ -8010,29 +8013,46 @@ defmodule DarkFlameMaster.Toolchain do
   defp append_disable_avxneconvert(""), do: "-avxneconvert"
 
   defp append_disable_avxneconvert(feats) when is_binary(feats) do
-    if features_mention_disable_avxneconvert?(feats), do: feats, else: feats <> ",-avxneconvert"
+    if features_disable_avxneconvert?(feats), do: feats, else: feats <> ",-avxneconvert"
   end
 
-  defp features_mention_disable_avxneconvert?(feats) when is_binary(feats) do
+  defp parse_avxneconvert_tokens(feats) when is_binary(feats) do
     feats
     |> String.split(",", trim: true)
-    |> Enum.any?(&(String.downcase(String.trim(&1)) == "-avxneconvert"))
+    |> Enum.map(&String.downcase(String.trim(&1)))
   end
 
-  defp features_mention_disable_avxneconvert?(_), do: false
+  defp parse_avxneconvert_tokens(_), do: []
+
+  defp last_feature_state(tokens, feat_name) when is_list(tokens) and is_binary(feat_name) do
+    enable_tok = "+" <> feat_name
+    disable_tok = "-" <> feat_name
+
+    Enum.reduce(tokens, :unset, fn
+      ^enable_tok, _acc -> :enabled
+      ^disable_tok, _acc -> :disabled
+      _, acc -> acc
+    end)
+  end
+
+  defp features_disable_avxneconvert?(feats) when is_binary(feats) do
+    last_feature_state(parse_avxneconvert_tokens(feats), "avxneconvert") == :disabled
+  end
+
+  defp features_disable_avxneconvert?(_), do: false
 
   defp features_enable_avxneconvert_without_avx512vl?(feats) when is_binary(feats) do
-    tokens =
-      feats
-      |> String.split(",", trim: true)
-      |> Enum.map(&String.downcase(String.trim(&1)))
+    tokens = parse_avxneconvert_tokens(feats)
 
-    "+avxneconvert" in tokens and "+avx512vl" not in tokens and "-avxneconvert" not in tokens
+    last_feature_state(tokens, "avxneconvert") == :enabled and
+      last_feature_state(tokens, "avx512vl") != :enabled
   end
 
   defp features_enable_avxneconvert_without_avx512vl?(_), do: false
 
-  defp host_topology_avxneconvert_without_avx512vl?({:ok, %{isa: %{arch: arch, features: feats}}})
+  defp host_topology_avxneconvert_without_avx512vl?(
+         {:ok, %{host: %{arch: arch}, isa: %{features: feats}}}
+       )
        when arch in [:x86_64, "x86_64"] and is_list(feats) do
     :avx_ne_convert in feats and :avx512vl not in feats
   end
@@ -8056,11 +8076,11 @@ defmodule DarkFlameMaster.Toolchain do
           |> String.replace_prefix("--target-features", "")
           |> String.trim()
           |> String.trim_leading("=")
-          |> String.split(",", trim: true)
-          |> Enum.map(&String.downcase(String.trim(&1)))
+          |> parse_avxneconvert_tokens()
         end)
 
-      "+avxneconvert" in tokens and "+avx512vl" not in tokens and "-avxneconvert" not in tokens
+      last_feature_state(tokens, "avxneconvert") == :enabled and
+        last_feature_state(tokens, "avx512vl") != :enabled
     else
       false
     end
