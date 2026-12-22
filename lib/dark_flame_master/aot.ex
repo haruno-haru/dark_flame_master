@@ -342,10 +342,21 @@ defmodule DarkFlameMaster.AOT do
 
   defp compile_spec({fun, template_args, spec_opts}, aot_ctx) when is_function(fun) do
     norm_opts =
-      Dynamic.normalize_opts!(spec_opts, default_target_triple: aot_ctx.raw_target_triple)
+      Dynamic.normalize_opts!(spec_opts,
+        default_target_triple: aot_ctx.raw_target_triple,
+        freeze_cuda_w4_mma?: false
+      )
 
     device = Keyword.fetch!(norm_opts, :device)
     {compile_opts, spec_aot_ctx} = apply_aot_target_opts(norm_opts, aot_ctx)
+
+    compile_opts =
+      if device == :gpu do
+        Dynamic.normalize_opts!(compile_opts, default_target_triple: aot_ctx.raw_target_triple)
+      else
+        compile_opts
+      end
+
     {graph, _schema} = Dynamic.build_graph(fun, template_args, compile_opts)
     source = Codegen.generate(graph, compile_opts)
     origins = CustomKernel.source_origins(graph)

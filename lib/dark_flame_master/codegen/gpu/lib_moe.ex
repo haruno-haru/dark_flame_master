@@ -272,7 +272,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
             tile_sched_ptr[unsafe_offset=base + 1] = start + off
             tile_sched_ptr[unsafe_offset=base + 2] = c
             nt += Int32(1)
-            off += bm
+            off += c
         return nt
 
     def _dfm_gpu_moe_sort_1cta[
@@ -1373,7 +1373,9 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
                 var go = w_row * num_groups + gg
                 var sg = Float32(s_ptr[unsafe_offset=go])
                 var bg = Float32(b_ptr[unsafe_offset=go]) if HAS_BIAS else Float32(0.0)
-                var big_sb = abs(sg) > Float32(1.0e36) or abs(bg) > Float32(1.0e38)
+                var big_sb = abs(sg) > Float32(1.0e36) or abs(bg) > Float32(1.0e36)
+                var sg_s = sg * Float32(0.0625)
+                var bg_s = bg * Float32(0.0625)
                 var w_base = w_row * k_words + gg * WORDS_PER_GROUP
                 var x_gbase = x_row_off + gg * GROUP_SIZE
                 for wi in range(WORDS_PER_GROUP):
@@ -1383,15 +1385,15 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
                         var xv = Float32(x_ptr[unsafe_offset=x_gbase + wi * 8 + ni])
                         comptime if HAS_BIAS:
                             if big_sb:
-                                var term = (xv * sg) * qv if qv != Float32(0.0) else Float32(0.0)
-                                acc += term + xv * bg
+                                var wf_s = qv * sg_s + bg_s
+                                acc += (xv * wf_s) * Float32(16.0)
                             else:
                                 acc += xv * (qv * sg + bg)
                         else:
                             var qc = qv - Float32(8.0)
                             if big_sb:
-                                if qc != Float32(0.0):
-                                    acc += (xv * sg) * qc
+                                var wf_s = qc * sg_s
+                                acc += (xv * wf_s) * Float32(16.0)
                             else:
                                 acc += xv * (qc * sg)
             out_ptr[unsafe_offset=pid * n_i + col] = Scalar[DT](acc)
@@ -2160,7 +2162,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
                                         bi_cur[ni] = SIMD[DT, 2](Scalar[DT](b_raw))
                                         var bf = Float32(b_raw)
                                         comptime if DT == DType.float16:
-                                            if abs(sf) > Float32(4366.0) or abs(bf) > Float32(65504.0) or abs(Float32(15.0) * sf + bf) > Float32(65504.0):
+                                            if abs(sf) > Float32(4366.0) or abs(bf) > Float32(65504.0) or abs(Float32(15.0) * sf + bf) > Float32(65488.0):
                                                 local_ovf = True
                                         else:
                                             if abs(sf) > Float32(2.25e37) or abs(bf) > Float32(3.38e38) or abs(Float32(15.0) * sf + bf) > Float32(3.38e38):

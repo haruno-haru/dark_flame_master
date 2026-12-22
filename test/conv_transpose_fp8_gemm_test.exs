@@ -90,6 +90,18 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
   defnp(bmm_nn(a, b), do: Nx.dot(a, [2], [0], b, [1], [0]))
   defnp(bmm_nt(a, b), do: Nx.dot(a, [2], [0], b, [2], [0]))
 
+  defp fp8_dot_fun(out_shape, out_type, transpose_b?) do
+    c2 = if transpose_b?, do: [1], else: [0]
+    out_tmpl = Nx.template(out_shape, out_type)
+    fn a, b -> Nx.Defn.Expr.dot(out_tmpl, a, [1], [], b, c2, []) end
+  end
+
+  defp fp8_bmm_fun(out_shape, out_type, transpose_b?) do
+    c2 = if transpose_b?, do: [2], else: [1]
+    out_tmpl = Nx.template(out_shape, out_type)
+    fn a, b -> Nx.Defn.Expr.dot(out_tmpl, a, [2], [0], b, c2, [0]) end
+  end
+
   defp rand_normal(key, mean, std, shape, dtype) do
     {t, next_key} = Nx.Random.normal(key, mean, std, shape: shape, type: :f32)
     {Nx.as_type(t, dtype), next_key}
@@ -192,6 +204,92 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
 
       assert fp8_src =~ "_dfm_gpu_fp8_to_f16["
       assert fp8_src =~ "_dfm_gpu_f16_to_out["
+    end
+
+    test "routes Hopper sm_90 FP8 NN/NT aligned vs unaligned GEMM and zero-fills K == 0 FP8 GEMM/BMM" do
+      fa = Nx.template({64, 64}, :f8_e4m3fn)
+      fb = Nx.template({64, 64}, :f8_e4m3fn)
+      opts_sm90 = [target_accelerator: "sm_90a", apple_metal4_mma: false]
+
+      if not DarkFlameMaster.Toolchain.apple_fallback_gpu?() do
+        # Aligned sm_90 FP8 NN (-> f8, bf16, f16, f32) and NT (-> f16, f32) route via cuBLASLt vendor_matmul
+        for {out_type, transpose_b?} <- [
+              {:f8_e4m3fn, false},
+              {:bf16, false},
+              {:f16, false},
+              {:f32, false},
+              {:f16, true},
+              {:f32, true}
+            ] do
+          fun = fp8_dot_fun({64, 64}, out_type, transpose_b?)
+
+          src =
+            DarkFlameMaster.to_graph(fun, [fa, fb], device: :gpu)
+            |> Codegen.GPU.generate(opts_sm90)
+
+          assert src =~ "vendor_matmul[transpose_b=True]"
+          assert src =~ ~s|_accelerator_arch() == "nvidia:sm_90"|
+
+          if not transpose_b? do
+            assert src =~ "_dfm_gpu_transpose_tiled["
+          else
+            refute src =~ "_dfm_gpu_transpose_tiled["
+          end
+        end
+
+        # Aligned sm_90 FP8 NT (-> f8, bf16) keeps native WGMMA matmul[transpose_b=True] while excluding sm_90 from cuBLASLt elif
+        for out_type <- [:f8_e4m3fn, :bf16] do
+          fun = fp8_dot_fun({64, 64}, out_type, true)
+
+          src =
+            DarkFlameMaster.to_graph(fun, [fa, fb], device: :gpu)
+            |> Codegen.GPU.generate(opts_sm90)
+
+          assert src =~ "matmul[transpose_b=True]"
+          assert src =~ ~s|elif (_accelerator_arch() == "nvidia:sm_90"|
+          # cuBLASLt elif for sm_89/sm_120/sm_121 must NOT match sm_90
+          [elif_vendor | _] = Regex.run(~r/elif[^\n]*sm_89[^\n]*/, src)
+          refute elif_vendor =~ "sm_90"
+        end
+
+        # Unaligned shapes bypass cuBLASLt vendor_matmul
+        fu_a = Nx.template({37, 65}, :f8_e4m3fn)
+        fu_b = Nx.template({65, 43}, :f8_e4m3fn)
+
+        for out_type <- [:f32, :bf16, :f16] do
+          fun = fp8_dot_fun({37, 43}, out_type, false)
+
+          src =
+            DarkFlameMaster.to_graph(fun, [fu_a, fu_b], device: :gpu)
+            |> Codegen.GPU.generate(opts_sm90)
+
+          refute src =~ "vendor_matmul[transpose_b=True]"
+        end
+      end
+
+      # K == 0 FP8 2D GEMM and batched GEMM emit enqueue_memset zero-fill rather than unguarded skip
+      src_2d_k0 =
+        DarkFlameMaster.to_graph(
+          fp8_dot_fun({2, 3}, :f32, false),
+          [Nx.template({2, 0}, :f8_e4m3fn), Nx.template({0, 3}, :f8_e4m3fn)],
+          device: :gpu
+        )
+        |> Codegen.GPU.generate(opts_sm90)
+
+      assert src_2d_k0 =~ "enqueue_memset("
+      refute src_2d_k0 =~ "vendor_matmul["
+      refute src_2d_k0 =~ "_dfm_gpu_fp8_to_f32["
+
+      src_bmm_k0 =
+        DarkFlameMaster.to_graph(
+          fp8_bmm_fun({4, 2, 3}, :f32, false),
+          [Nx.template({4, 2, 0}, :f8_e4m3fn), Nx.template({4, 0, 3}, :f8_e4m3fn)],
+          device: :gpu
+        )
+        |> Codegen.GPU.generate(opts_sm90)
+
+      assert src_bmm_k0 =~ "enqueue_memset("
+      refute src_bmm_k0 =~ "_dfm_gpu_fp8_to_f32["
     end
   end
 
@@ -488,6 +586,35 @@ defmodule DarkFlameMaster.ConvTransposeFp8GemmTest do
         out_bnt = Nx.Defn.jit_apply(&bmm_nt/2, [ba, bbt], compiler: DarkFlameMaster, device: :gpu)
         assert Nx.type(out_bnt) == Nx.type(ba)
         assert_close(out_bnt, Nx.as_type(ref_eval(&bmm_nt/2, [ba, bbt]), dt), tol)
+
+        # K == 0 nonempty outputs must be zero-filled on both 2D and batched FP8 GEMM
+        a0 = Nx.broadcast(Nx.tensor(0.0, type: dt), {2, 0})
+        b0 = Nx.broadcast(Nx.tensor(0.0, type: dt), {0, 3})
+        bt0 = Nx.broadcast(Nx.tensor(0.0, type: dt), {3, 0})
+        zero_2d = Nx.broadcast(Nx.tensor(0.0, type: :f32), {2, 3})
+
+        for {fun, rhs} <- [
+              {&mm_nn/2, b0},
+              {&mm_nt/2, bt0},
+              {fp8_dot_fun({2, 3}, :f32, false), b0}
+            ] do
+          out0 = Nx.Defn.jit_apply(fun, [a0, rhs], compiler: DarkFlameMaster, device: :gpu)
+          assert_close(out0, zero_2d, 0.0)
+        end
+
+        ba0 = Nx.broadcast(Nx.tensor(0.0, type: dt), {4, 2, 0})
+        bb0 = Nx.broadcast(Nx.tensor(0.0, type: dt), {4, 0, 3})
+        bbt0 = Nx.broadcast(Nx.tensor(0.0, type: dt), {4, 3, 0})
+        zero_3d = Nx.broadcast(Nx.tensor(0.0, type: :f32), {4, 2, 3})
+
+        for {fun, rhs} <- [
+              {&bmm_nn/2, bb0},
+              {&bmm_nt/2, bbt0},
+              {fp8_bmm_fun({4, 2, 3}, :f32, false), bb0}
+            ] do
+          out_b0 = Nx.Defn.jit_apply(fun, [ba0, rhs], compiler: DarkFlameMaster, device: :gpu)
+          assert_close(out_b0, zero_3d, 0.0)
+        end
       end
     end
 

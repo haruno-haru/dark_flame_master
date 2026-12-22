@@ -18719,7 +18719,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             Enum.join(c_decl ++ core ++ c_post, "\n")
         end
       end
-      |> guard_launch([m, k, n])
+      |> guard_launch_or_zero([m, n], [k], st.out_node, st.size, st.type)
 
     {"", launch}
   end
@@ -18883,7 +18883,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          "        ctx[].enqueue_function[#{cast_fn}[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})"
        ] ++ c_decl ++ loop_lines ++ c_post)
       |> Enum.join("\n")
-      |> guard_launch([batch_total, m, k, n])
+      |> guard_launch_or_zero([batch_total, m, n], [k], st.out_node, st.size, st.type)
 
     {"", launch}
   end
@@ -20366,17 +20366,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
       [{leader_st, first_idx} | _] = entries
       {_last_st, last_idx} = List.last(entries)
 
-      needs_tiles? =
+      uses_m5_tiles? =
         Enum.any?(entries, fn {s, _} ->
-          gather_quant_matmul_uses_apple_m5_mma?(s, apple_m5_mma?) or
+          gather_quant_matmul_uses_apple_m5_mma?(s, apple_m5_mma?)
+        end)
+
+      uses_cuda_tiles? =
+        Enum.any?(entries, fn {s, _} ->
+          not gather_quant_matmul_uses_apple_m5_mma?(s, apple_m5_mma?) and
             gather_quant_matmul_uses_cuda_mma?(s, cuda_sm80_mma?)
         end)
+
+      needs_tiles? = uses_m5_tiles? or uses_cuda_tiles?
 
       Enum.reduce(entries, acc, fn {s, _}, m ->
         Map.put(m, s.id, %{
           leader_id: leader_st.id,
           is_leader?: s.id == leader_st.id,
           needs_tiles?: needs_tiles?,
+          uses_cuda_tiles?: uses_cuda_tiles?,
           first_idx: first_idx,
           last_idx: last_idx
         })
@@ -20553,11 +20561,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ]
 
         if needs_tiles? do
-          uses_cuda_only? =
-            not gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) and
-              gather_quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?)
+          uses_cuda_tiles? =
+            if entry,
+              do: entry.uses_cuda_tiles?,
+              else:
+                not gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) and
+                  gather_quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?)
 
-          min_bm = if uses_cuda_only?, do: 16, else: 32
+          min_bm = if uses_cuda_tiles?, do: 16, else: 32
 
           ts_bytes =
             moe_tile_sched_elems(st.e, st.pairs, min_bm)
@@ -21180,9 +21191,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_m5? = gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?)
     uses_cuda_mma? = not uses_m5? and gather_quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?)
     build_tiles? = if sort_entry, do: sort_entry.needs_tiles?, else: uses_m5? or uses_cuda_mma?
+    uses_cuda_tiles? = if sort_entry, do: sort_entry.uses_cuda_tiles?, else: uses_cuda_mma?
     build_tiles_str = if build_tiles?, do: "True", else: "False"
     n_aligned = if SymDim.static_int?(st.n) and rem(st.n, 64) == 0, do: "True", else: "False"
-    tile_min_bm = if uses_cuda_mma?, do: 16, else: 32
+    tile_min_bm = if uses_cuda_tiles?, do: 16, else: 32
 
     decode_call = fn p_expr, indent ->
       gx_e = "((#{n_e}) + 3) // 4"
@@ -21217,7 +21229,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           not build_tiles? ->
             "Int32(64)"
 
-          uses_cuda_mma? ->
+          uses_cuda_tiles? ->
             cond do
               SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) and st.pairs <= 12 * st.e ->
                 "Int32(16)"

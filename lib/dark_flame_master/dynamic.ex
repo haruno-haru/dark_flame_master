@@ -225,16 +225,26 @@ defmodule DarkFlameMaster.Dynamic do
       end
     end)
 
-    opts
-    |> Keyword.put(:device, device)
-    |> Keyword.put(:device_id, device_id)
-    |> Keyword.put(:sync, sync?)
-    |> Keyword.put(:output_backend, output_backend)
-    |> Keyword.put(:threads, threads)
-    |> Keyword.put(:fuse_matmul_epilogue, fuse_matmul?)
-    |> Keyword.put(:allow_tf32, allow_tf32?)
-    |> Keyword.put(:force, force?)
-    |> Keyword.put(:hooks, hooks)
+    norm =
+      opts
+      |> Keyword.put(:device, device)
+      |> Keyword.put(:device_id, device_id)
+      |> Keyword.put(:sync, sync?)
+      |> Keyword.put(:output_backend, output_backend)
+      |> Keyword.put(:threads, threads)
+      |> Keyword.put(:fuse_matmul_epilogue, fuse_matmul?)
+      |> Keyword.put(:allow_tf32, allow_tf32?)
+      |> Keyword.put(:force, force?)
+      |> Keyword.put(:hooks, hooks)
+
+    if device == :gpu and Keyword.get(cfg, :freeze_cuda_w4_mma?, true) do
+      resolved_cuda_w4_mma =
+        Toolchain.cuda_sm80_mma_gpu?(norm) and not Toolchain.apple_metal4_mma_gpu?(norm)
+
+      Keyword.put(norm, :cuda_w4_mma, resolved_cuda_w4_mma)
+    else
+      norm
+    end
   end
 
   defp active_hook_names(hooks) when is_map(hooks) do

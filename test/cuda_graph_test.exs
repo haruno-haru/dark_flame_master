@@ -397,8 +397,19 @@ defmodule DarkFlameMaster.CudaGraphTest do
       delta = rand_tensor(302, {16, 64}, :f32, 0.02) |> to_gpu()
       init = rand_tensor(303, {16, 64}, :f32, 0.1)
 
-      f_cg = DarkFlameMaster.jit(&donated_accum_step/3, device: :gpu, cuda_graph: true)
-      f_eager = DarkFlameMaster.jit(&donated_accum_step/3, device: :gpu, cuda_graph: false)
+      f_cg =
+        DarkFlameMaster.jit(&donated_accum_step/3,
+          device: :gpu,
+          cuda_graph: true,
+          allow_tf32: false
+        )
+
+      f_eager =
+        DarkFlameMaster.jit(&donated_accum_step/3,
+          device: :gpu,
+          cuda_graph: false,
+          allow_tf32: false
+        )
 
       acc_cg = to_gpu(init)
       acc_eager = to_gpu(init)
@@ -421,8 +432,19 @@ defmodule DarkFlameMaster.CudaGraphTest do
       w = rand_tensor(401, {64, 64}, :f32, 0.08) |> to_gpu()
       b = rand_tensor(402, {64}, :f32, 0.05) |> to_gpu()
 
-      f_cg = DarkFlameMaster.jit(&ping_pong_step/3, device: :gpu, cuda_graph: true)
-      f_eager = DarkFlameMaster.jit(&ping_pong_step/3, device: :gpu, cuda_graph: false)
+      f_cg =
+        DarkFlameMaster.jit(&ping_pong_step/3,
+          device: :gpu,
+          cuda_graph: true,
+          allow_tf32: false
+        )
+
+      f_eager =
+        DarkFlameMaster.jit(&ping_pong_step/3,
+          device: :gpu,
+          cuda_graph: false,
+          allow_tf32: false
+        )
 
       a_init = rand_tensor(403, {8, 64}, :f32, 0.2)
       b_init = rand_tensor(404, {8, 64}, :f32, 0.2)

@@ -73,7 +73,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
     cdiv: ["isinf"],
     cexp: ["exp", "cos", "sin"],
     clog: ["log", "atan2"],
-    csqrt: ["sqrt", "isinf"],
+    csqrt: ["sqrt", "isinf", "copysign"],
     ccbrt: ["cbrt", "atan2", "cos", "sin"],
     cpow: [],
     csin: ["sin", "cos", "sinh", "cosh"],
@@ -1361,6 +1361,8 @@ defmodule DarkFlameMaster.Codegen.Ops do
     def _dfm_csqrt[dt: DType](z: ComplexSIMD[dt, 1]) -> ComplexSIMD[dt, 1] where dt.is_floating_point():
         if isinf(z.im):
             return ComplexSIMD[dt, 1](abs(z.im), z.im)
+        if z.re != z.re or z.im != z.im:
+            return ComplexSIMD[dt, 1](z.re + z.im, z.re + z.im)
         comptime HI_THRESH = (
             Scalar[dt](4.0e307)
             if dt == DType.float64
@@ -1378,11 +1380,11 @@ defmodule DarkFlameMaster.Codegen.Ops do
             var r = _dfm_cnorm(z)
             w = sqrt(max((r + ax) * Scalar[dt](0.5), Scalar[dt](0.0)))
         if w == Scalar[dt](0.0):
-            return ComplexSIMD[dt, 1](Scalar[dt](0.0), Scalar[dt](0.0))
+            return ComplexSIMD[dt, 1](Scalar[dt](0.0), copysign(Scalar[dt](0.0), z.im))
         if z.re >= Scalar[dt](0.0):
             return ComplexSIMD[dt, 1](w, (Scalar[dt](0.5) * z.im) / w)
         var re = (Scalar[dt](0.5) * ay) / w
-        var im = -w if z.im < Scalar[dt](0.0) else w
+        var im = copysign(w, z.im)
         return ComplexSIMD[dt, 1](re, im)
     """
     |> String.trim_trailing()

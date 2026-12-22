@@ -1553,7 +1553,9 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
                 var g_idx = (wi << 3) >> G_SHIFT
                 var sc = Float32(s_ptr[unsafe_offset=s_row_base + g_idx])
                 var bi = Float32(b_ptr[unsafe_offset=s_row_base + g_idx]) if HAS_BIAS else Float32(0.0)
-                var big_sb = abs(sc) > Float32(1.0e36) or abs(bi) > Float32(1.0e38)
+                var big_sb = abs(sc) > Float32(1.0e36) or abs(bi) > Float32(1.0e36)
+                var sc_s = sc * Float32(0.0625)
+                var bi_s = bi * Float32(0.0625)
                 var word = w_ptr[unsafe_offset=w_row_base + wi]
                 var kb = wi << 3
                 comptime for j in range(8):
@@ -1561,15 +1563,15 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
                     var xf = Float32(x_ptr[unsafe_offset=x_row_base + kb + j])
                     comptime if HAS_BIAS:
                         if big_sb:
-                            var term = (xf * sc) * q if q != Float32(0.0) else Float32(0.0)
-                            acc += term + xf * bi
+                            var wf_s = q * sc_s + bi_s
+                            acc += (xf * wf_s) * Float32(16.0)
                         else:
                             acc += xf * (q * sc + bi)
                     else:
                         var qc = q - Float32(8.0)
                         if big_sb:
-                            if qc != Float32(0.0):
-                                acc += (xf * sc) * qc
+                            var wf_s = qc * sc_s
+                            acc += (xf * wf_s) * Float32(16.0)
                         else:
                             acc += xf * (qc * sc)
             var out_off = row * n_i + col
@@ -1812,7 +1814,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
                                         bi_cur[ni] = SIMD[DT, 2](Scalar[DT](b_raw))
                                         var bf = Float32(b_raw)
                                         comptime if DT == DType.float16:
-                                            if abs(sf) > Float32(4366.0) or abs(bf) > Float32(65504.0) or abs(Float32(15.0) * sf + bf) > Float32(65504.0):
+                                            if abs(sf) > Float32(4366.0) or abs(bf) > Float32(65504.0) or abs(Float32(15.0) * sf + bf) > Float32(65488.0):
                                                 local_ovf = True
                                         else:
                                             if abs(sf) > Float32(2.25e37) or abs(bf) > Float32(3.38e38) or abs(Float32(15.0) * sf + bf) > Float32(3.38e38):

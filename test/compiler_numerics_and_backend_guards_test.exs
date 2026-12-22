@@ -370,6 +370,44 @@ defmodule DarkFlameMaster.CompilerNumericsAndBackendGuardsTest do
       assert sr0.im == 0.0
       assert sr1.re == 0.0
       assert is_number(sr1.im) and abs(sr1.im - exp_sqrt128) / exp_sqrt128 < 1.0e-12
+
+      # Complex sqrt preserves NaN (NaN + 0i, 0 + NaN*i), handles NaN + Inf*i, and respects -0.0i branch cut
+      neg_zero_c64 =
+        Nx.from_binary(<<-4.0::float-native-32, 0x80000000::unsigned-native-32>>, :c64)
+        |> Nx.reshape({1})
+
+      neg_zero_c128 =
+        Nx.from_binary(<<-4.0::float-native-64, 0x8000000000000000::unsigned-native-64>>, :c128)
+        |> Nx.reshape({1})
+
+      for {type, neg_zero_t} <- [{:c64, neg_zero_c64}, {:c128, neg_zero_c128}] do
+        z_edges =
+          Nx.concatenate([
+            Nx.tensor(
+              [
+                Complex.new(:nan, 0.0),
+                Complex.new(0.0, :nan),
+                Complex.new(:nan, :infinity),
+                Complex.new(-4.0, 0.0)
+              ],
+              type: type
+            ),
+            neg_zero_t
+          ])
+
+        got_edges =
+          Nx.Defn.jit_apply(&MathOps.csqrt_op/1, [z_edges],
+            compiler: DarkFlameMaster,
+            device: :cpu
+          )
+
+        [e_nan_re, e_nan_im, e_nan_inf, e_pos_cut, e_neg_cut] = Nx.to_flat_list(got_edges)
+        assert e_nan_re.re == :nan and e_nan_re.im == :nan
+        assert e_nan_im.re == :nan and e_nan_im.im == :nan
+        assert e_nan_inf.re == :infinity and e_nan_inf.im == :infinity
+        assert e_pos_cut.re == 0.0 and abs(e_pos_cut.im - 2.0) < 1.0e-6
+        assert e_neg_cut.re == 0.0 and abs(e_neg_cut.im + 2.0) < 1.0e-6
+      end
     end
 
     test "Hermitian eigh handles top-binade entries without scale overflow and propagates off-diagonal NaN" do
@@ -818,6 +856,34 @@ defmodule DarkFlameMaster.CompilerNumericsAndBackendGuardsTest do
       exp_sqrt64 = :math.pow(2.0, 63.5)
       assert is_number(sr64.re) and abs(sr64.re - exp_sqrt64) / exp_sqrt64 < 1.0e-5
       assert sr64.im == 0.0
+
+      gpu_csqrt_edges =
+        Nx.concatenate([
+          Nx.tensor(
+            [
+              Complex.new(:nan, 0.0),
+              Complex.new(0.0, :nan),
+              Complex.new(:nan, :infinity),
+              Complex.new(-4.0, 0.0)
+            ],
+            type: :c64
+          ),
+          Nx.from_binary(<<-4.0::float-native-32, 0x80000000::unsigned-native-32>>, :c64)
+          |> Nx.reshape({1})
+        ])
+
+      [g_nan_re, g_nan_im, g_nan_inf, g_pos_cut, g_neg_cut] =
+        Nx.Defn.jit_apply(&MathOps.csqrt_op/1, [gpu_csqrt_edges],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+        |> Nx.to_flat_list()
+
+      assert g_nan_re.re == :nan and g_nan_re.im == :nan
+      assert g_nan_im.re == :nan and g_nan_im.im == :nan
+      assert g_nan_inf.re == :infinity and g_nan_inf.im == :infinity
+      assert g_pos_cut.re == 0.0 and abs(g_pos_cut.im - 2.0) < 1.0e-5
+      assert g_neg_cut.re == 0.0 and abs(g_neg_cut.im + 2.0) < 1.0e-5
 
       p126 = :math.pow(2.0, 126)
       p124 = :math.pow(2.0, 124)
