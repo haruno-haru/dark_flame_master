@@ -1238,7 +1238,11 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                                         if lane < 32 and d_off < D:
                                             var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
                                             comptime if dtype == DType.float32:
-                                                acc = acc * (l_old / l_new) + vv * (p / l_new)
+                                                var p_le = p <= l_old
+                                                var ws = (p if p_le else l_old) / l_new
+                                                var w_old = (Float32(1.0) - ws) if p_le else ws
+                                                var w_new = ws if p_le else (Float32(1.0) - ws)
+                                                acc = acc * w_old + vv * w_new
                                             else:
                                                 acc = acc * alpha + vv * p
                                         l_i = l_new
@@ -1274,7 +1278,11 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                                 if lane < 32 and d_off < D:
                                     var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_base + kt * kv_stride + d_off).cast[DType.float32]()
                                     comptime if dtype == DType.float32:
-                                        acc = acc * (l_old / l_new) + vv * (p / l_new)
+                                        var p_le = p <= l_old
+                                        var ws = (p if p_le else l_old) / l_new
+                                        var w_old = (Float32(1.0) - ws) if p_le else ws
+                                        var w_new = ws if p_le else (Float32(1.0) - ws)
+                                        acc = acc * w_old + vv * w_new
                                     else:
                                         acc = acc * alpha + vv * p
                                 l_i = l_new
@@ -1311,7 +1319,11 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                                 if lane < 32 and d_off < D:
                                     var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
                                     comptime if dtype == DType.float32:
-                                        acc = acc * (l_old / l_new) + vv * (p / l_new)
+                                        var p_le = p <= l_old
+                                        var ws = (p if p_le else l_old) / l_new
+                                        var w_old = (Float32(1.0) - ws) if p_le else ws
+                                        var w_new = ws if p_le else (Float32(1.0) - ws)
+                                        acc = acc * w_old + vv * w_new
                                     else:
                                         acc = acc * alpha + vv * p
                                 l_i = l_new
@@ -1350,7 +1362,11 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                         if lane < 32 and d_off < D:
                             var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
                             comptime if dtype == DType.float32:
-                                acc = acc * (l_old / l_new) + vv * (p / l_new)
+                                var p_le = p <= l_old
+                                var ws = (p if p_le else l_old) / l_new
+                                var w_old = (Float32(1.0) - ws) if p_le else ws
+                                var w_new = ws if p_le else (Float32(1.0) - ws)
+                                acc = acc * w_old + vv * w_new
                             else:
                                 acc = acc * alpha + vv * p
                         l_i = l_new
@@ -1387,33 +1403,62 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         barrier()
 
         if wid == 0:
-            var has_gm = False
-            var gm = Float32(0.0)
-            for w in range(NWARPS):
-                var wl = sm_l[unsafe_offset=w]
-                if wl > Float32(0.0) or wl != wl:
-                    if not has_gm:
-                        gm = sm_m[unsafe_offset=w]
-                        has_gm = True
-                    else:
-                        gm = max(gm, sm_m[unsafe_offset=w])
-            var gl = Float32(0.0)
-            var vsum = SIMD[DType.float32, VEC](0.0)
             comptime if dtype == DType.float32:
+                var has_gm = False
+                var has_nan = False
+                var gm = Float32(0.0)
                 for w in range(NWARPS):
                     var wl = sm_l[unsafe_offset=w]
                     if wl > Float32(0.0) or wl != wl:
-                        gl += wl * exp2((sm_m[unsafe_offset=w] - gm) * LOG2E)
-                if gl > Float32(0.0) and (gl - gl) == Float32(0.0):
-                    var inv_gl = Float32(1.0) / gl
+                        var wm_w = sm_m[unsafe_offset=w]
+                        if wl != wl or (wm_w - wm_w) != Float32(0.0):
+                            has_nan = True
+                        elif not has_gm:
+                            gm = wm_w
+                            has_gm = True
+                        else:
+                            gm = max(gm, wm_w)
+                var has_g = False
+                var gl = Float32(0.0)
+                var vsum = SIMD[DType.float32, VEC](0.0)
+                var zero_nan = SIMD[DType.float32, VEC](-0.0)
+                if not has_nan and has_gm:
                     for w in range(NWARPS):
                         var wl = sm_l[unsafe_offset=w]
-                        if wl > Float32(0.0) or wl != wl:
-                            var w_wt = (wl * exp2((sm_m[unsafe_offset=w] - gm) * LOG2E)) * inv_gl
+                        if wl > Float32(0.0):
+                            var wm_w = sm_m[unsafe_offset=w]
+                            var sc = exp2((wm_w - gm) * LOG2E)
+                            var l_cur = wl * sc
                             if lane < 32 and d_off < D:
-                                vsum += sm_o.unsafe_load[width=VEC](w * D + d_off) * w_wt
-                else:
+                                var wo = sm_o.unsafe_load[width=VEC](w * D + d_off)
+                                if l_cur == Float32(0.0):
+                                    zero_nan = zero_nan + (-abs(wo)) * Float32(0.0)
+                                elif not has_g:
+                                    vsum = wo
+                                else:
+                                    var l_new = gl + l_cur
+                                    var cur_le = l_cur <= gl
+                                    var ws = (l_cur if cur_le else gl) / l_new
+                                    var w_old = (Float32(1.0) - ws) if cur_le else ws
+                                    var w_cur = ws if cur_le else (Float32(1.0) - ws)
+                                    vsum = vsum * w_old + wo * w_cur
+                            if l_cur > Float32(0.0):
+                                if not has_g:
+                                    gl = l_cur
+                                    has_g = True
+                                else:
+                                    gl = gl + l_cur
+                if has_nan or (gl - gl) != Float32(0.0):
+                    var nan_f = Float32(0.0) / Float32(0.0)
+                    gm = nan_f
+                    gl = nan_f
+                    vsum = SIMD[DType.float32, VEC](nan_f)
+                elif not (gl > Float32(0.0)):
+                    gm = Float32(0.0)
+                    gl = Float32(0.0)
                     vsum = SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0))
+                else:
+                    vsum = vsum + zero_nan
                 if Int(num_splits) == 1:
                     if lane < 32 and d_off < D:
                         _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, q_base + d_off, vsum.cast[dtype]())
@@ -1425,6 +1470,18 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                     if lane < 32 and d_off < D:
                         part_o.unsafe_store[width=VEC](slot * D + d_off, vsum)
             else:
+                var has_gm = False
+                var gm = Float32(0.0)
+                for w in range(NWARPS):
+                    var wl = sm_l[unsafe_offset=w]
+                    if wl > Float32(0.0) or wl != wl:
+                        if not has_gm:
+                            gm = sm_m[unsafe_offset=w]
+                            has_gm = True
+                        else:
+                            gm = max(gm, sm_m[unsafe_offset=w])
+                var gl = Float32(0.0)
+                var vsum = SIMD[DType.float32, VEC](0.0)
                 for w in range(NWARPS):
                     var wl = sm_l[unsafe_offset=w]
                     if wl > Float32(0.0) or wl != wl:
@@ -1470,7 +1527,11 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
             var l_new = l_old + p
             if active_lane:
                 comptime if dtype == DType.float32:
-                    acc = acc * (l_old / l_new) + vv * (p / l_new)
+                    var p_le = p <= l_old
+                    var ws = (p if p_le else l_old) / l_new
+                    var w_old = (Float32(1.0) - ws) if p_le else ws
+                    var w_new = ws if p_le else (Float32(1.0) - ws)
+                    acc = acc * w_old + vv * w_new
                 else:
                     acc = acc * alpha + vv * p
             l_i = l_new
@@ -1517,33 +1578,62 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         barrier()
 
         if wid == 0:
-            var has_gm = False
-            var gm = Float32(0.0)
-            for w in range(NWARPS):
-                var wl = sm_l[unsafe_offset=w]
-                if wl > Float32(0.0) or wl != wl:
-                    if not has_gm:
-                        gm = sm_m[unsafe_offset=w]
-                        has_gm = True
-                    else:
-                        gm = max(gm, sm_m[unsafe_offset=w])
-            var gl = Float32(0.0)
-            var vsum = SIMD[DType.float32, VEC](0.0)
             comptime if dtype == DType.float32:
+                var has_gm = False
+                var has_nan = False
+                var gm = Float32(0.0)
                 for w in range(NWARPS):
                     var wl = sm_l[unsafe_offset=w]
                     if wl > Float32(0.0) or wl != wl:
-                        gl += wl * exp2((sm_m[unsafe_offset=w] - gm) * LOG2E)
-                if gl > Float32(0.0) and (gl - gl) == Float32(0.0):
-                    var inv_gl = Float32(1.0) / gl
+                        var wm_w = sm_m[unsafe_offset=w]
+                        if wl != wl or (wm_w - wm_w) != Float32(0.0):
+                            has_nan = True
+                        elif not has_gm:
+                            gm = wm_w
+                            has_gm = True
+                        else:
+                            gm = max(gm, wm_w)
+                var has_g = False
+                var gl = Float32(0.0)
+                var vsum = SIMD[DType.float32, VEC](0.0)
+                var zero_nan = SIMD[DType.float32, VEC](-0.0)
+                if not has_nan and has_gm:
                     for w in range(NWARPS):
                         var wl = sm_l[unsafe_offset=w]
-                        if wl > Float32(0.0) or wl != wl:
-                            var w_wt = (wl * exp2((sm_m[unsafe_offset=w] - gm) * LOG2E)) * inv_gl
+                        if wl > Float32(0.0):
+                            var wm_w = sm_m[unsafe_offset=w]
+                            var sc = exp2((wm_w - gm) * LOG2E)
+                            var l_cur = wl * sc
                             if active_lane:
-                                vsum += sm_o.unsafe_load[width=VEC](w * D + d_off) * w_wt
-                else:
+                                var wo = sm_o.unsafe_load[width=VEC](w * D + d_off)
+                                if l_cur == Float32(0.0):
+                                    zero_nan = zero_nan + (-abs(wo)) * Float32(0.0)
+                                elif not has_g:
+                                    vsum = wo
+                                else:
+                                    var l_new = gl + l_cur
+                                    var cur_le = l_cur <= gl
+                                    var ws = (l_cur if cur_le else gl) / l_new
+                                    var w_old = (Float32(1.0) - ws) if cur_le else ws
+                                    var w_cur = ws if cur_le else (Float32(1.0) - ws)
+                                    vsum = vsum * w_old + wo * w_cur
+                            if l_cur > Float32(0.0):
+                                if not has_g:
+                                    gl = l_cur
+                                    has_g = True
+                                else:
+                                    gl = gl + l_cur
+                if has_nan or (gl - gl) != Float32(0.0):
+                    var nan_f = Float32(0.0) / Float32(0.0)
+                    gm = nan_f
+                    gl = nan_f
+                    vsum = SIMD[DType.float32, VEC](nan_f)
+                elif not (gl > Float32(0.0)):
+                    gm = Float32(0.0)
+                    gl = Float32(0.0)
                     vsum = SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0))
+                else:
+                    vsum = vsum + zero_nan
                 if Int(num_splits) == 1:
                     if active_lane:
                         _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, row_id * D + d_off, vsum.cast[dtype]())
@@ -1555,6 +1645,18 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                     if active_lane:
                         part_o.unsafe_store[width=VEC](slot * D + d_off, vsum)
             else:
+                var has_gm = False
+                var gm = Float32(0.0)
+                for w in range(NWARPS):
+                    var wl = sm_l[unsafe_offset=w]
+                    if wl > Float32(0.0) or wl != wl:
+                        if not has_gm:
+                            gm = sm_m[unsafe_offset=w]
+                            has_gm = True
+                        else:
+                            gm = max(gm, sm_m[unsafe_offset=w])
+                var gl = Float32(0.0)
+                var vsum = SIMD[DType.float32, VEC](0.0)
                 for w in range(NWARPS):
                     var wl = sm_l[unsafe_offset=w]
                     if wl > Float32(0.0) or wl != wl:
@@ -1606,34 +1708,63 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         var g_idx = wid
         while g_idx < G:
             var g_off = g_idx * NWARPS
-            var has_gm = False
-            var gm = Float32(0.0)
-            for w in range(NWARPS):
-                var wl = sm_l[unsafe_offset=g_off + w]
-                if wl > Float32(0.0) or wl != wl:
-                    if not has_gm:
-                        gm = sm_m[unsafe_offset=g_off + w]
-                        has_gm = True
-                    else:
-                        gm = max(gm, sm_m[unsafe_offset=g_off + w])
-            var gl = Float32(0.0)
-            var vsum = SIMD[DType.float32, VEC](0.0)
             var row_id = row_base + g_idx
             comptime if dtype == DType.float32:
+                var has_gm = False
+                var has_nan = False
+                var gm = Float32(0.0)
                 for w in range(NWARPS):
                     var wl = sm_l[unsafe_offset=g_off + w]
                     if wl > Float32(0.0) or wl != wl:
-                        gl += wl * exp2((sm_m[unsafe_offset=g_off + w] - gm) * LOG2E)
-                if gl > Float32(0.0) and (gl - gl) == Float32(0.0):
-                    var inv_gl = Float32(1.0) / gl
+                        var wm_w = sm_m[unsafe_offset=g_off + w]
+                        if wl != wl or (wm_w - wm_w) != Float32(0.0):
+                            has_nan = True
+                        elif not has_gm:
+                            gm = wm_w
+                            has_gm = True
+                        else:
+                            gm = max(gm, wm_w)
+                var has_g = False
+                var gl = Float32(0.0)
+                var vsum = SIMD[DType.float32, VEC](0.0)
+                var zero_nan = SIMD[DType.float32, VEC](-0.0)
+                if not has_nan and has_gm:
                     for w in range(NWARPS):
                         var wl = sm_l[unsafe_offset=g_off + w]
-                        if wl > Float32(0.0) or wl != wl:
-                            var w_wt = (wl * exp2((sm_m[unsafe_offset=g_off + w] - gm) * LOG2E)) * inv_gl
+                        if wl > Float32(0.0):
+                            var wm_w = sm_m[unsafe_offset=g_off + w]
+                            var sc = exp2((wm_w - gm) * LOG2E)
+                            var l_cur = wl * sc
                             if active_lane:
-                                vsum += sm_o.unsafe_load[width=VEC]((g_off + w) * D + d_off) * w_wt
-                else:
+                                var wo = sm_o.unsafe_load[width=VEC]((g_off + w) * D + d_off)
+                                if l_cur == Float32(0.0):
+                                    zero_nan = zero_nan + (-abs(wo)) * Float32(0.0)
+                                elif not has_g:
+                                    vsum = wo
+                                else:
+                                    var l_new = gl + l_cur
+                                    var cur_le = l_cur <= gl
+                                    var ws = (l_cur if cur_le else gl) / l_new
+                                    var w_old = (Float32(1.0) - ws) if cur_le else ws
+                                    var w_cur = ws if cur_le else (Float32(1.0) - ws)
+                                    vsum = vsum * w_old + wo * w_cur
+                            if l_cur > Float32(0.0):
+                                if not has_g:
+                                    gl = l_cur
+                                    has_g = True
+                                else:
+                                    gl = gl + l_cur
+                if has_nan or (gl - gl) != Float32(0.0):
+                    var nan_f = Float32(0.0) / Float32(0.0)
+                    gm = nan_f
+                    gl = nan_f
+                    vsum = SIMD[DType.float32, VEC](nan_f)
+                elif not (gl > Float32(0.0)):
+                    gm = Float32(0.0)
+                    gl = Float32(0.0)
                     vsum = SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0))
+                else:
+                    vsum = vsum + zero_nan
                 if Int(num_splits) == 1:
                     if active_lane:
                         _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, row_id * D + d_off, vsum.cast[dtype]())
@@ -1645,6 +1776,18 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                     if active_lane:
                         part_o.unsafe_store[width=VEC](slot * D + d_off, vsum)
             else:
+                var has_gm = False
+                var gm = Float32(0.0)
+                for w in range(NWARPS):
+                    var wl = sm_l[unsafe_offset=g_off + w]
+                    if wl > Float32(0.0) or wl != wl:
+                        if not has_gm:
+                            gm = sm_m[unsafe_offset=g_off + w]
+                            has_gm = True
+                        else:
+                            gm = max(gm, sm_m[unsafe_offset=g_off + w])
+                var gl = Float32(0.0)
+                var vsum = SIMD[DType.float32, VEC](0.0)
                 for w in range(NWARPS):
                     var wl = sm_l[unsafe_offset=g_off + w]
                     if wl > Float32(0.0) or wl != wl:
@@ -2210,77 +2353,148 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
             var d_off = lane * VEC
             var active_lane = lane < 32 and d_off < D
 
-            var wm = Float32(-1.0) / Float32(0.0)
-            var wl = Float32(0.0)
-            var wacc = SIMD[DType.float32, VEC](0.0)
-            var s = wid
-            while s < Int(num_splits):
-                var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
-                if sl > Float32(0.0) or sl != sl:
-                    var sm_v = part_ml[unsafe_offset=(base_slot + s) * 2]
-                    var po = part_o.unsafe_load[width=VEC]((base_slot + s) * D + d_off) if active_lane else SIMD[DType.float32, VEC](0.0)
-                    if sl != sl or wl != wl or (sm_v - sm_v) != Float32(0.0):
-                        var nan_f = Float32(0.0) / Float32(0.0)
-                        wm = nan_f
-                        wl = nan_f
-                        wacc = SIMD[DType.float32, VEC](nan_f)
-                    else:
-                        var m_new = sm_v if wl == Float32(0.0) else max(wm, sm_v)
-                        var alpha = exp2((wm - m_new) * LOG2E) if wl > Float32(0.0) else Float32(0.0)
-                        var beta = exp2((sm_v - m_new) * LOG2E)
-                        var wl_old = wl * alpha
-                        var sl_new = sl * beta
-                        var wl_new = wl_old + sl_new
-                        if active_lane:
-                            comptime if dtype == DType.float32:
-                                wacc = wacc * (wl_old / wl_new) + po * (sl_new / wl_new)
-                            else:
-                                wacc = wacc * alpha + po * beta
-                        wl = wl_new
-                        wm = m_new
-                s += NWARPS
-
-            var sm_m = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
-            var sm_l = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
-            var sm_o = stack_allocation[NWARPS * D, Float32, address_space=AddressSpace.shared]()
-            if lane == 0:
-                sm_m[unsafe_offset=wid] = wm
-                sm_l[unsafe_offset=wid] = wl
-            if active_lane:
-                sm_o.unsafe_store[width=VEC](wid * D + d_off, wacc)
-            barrier()
-
-            if wid == 0:
-                var has_gm = False
-                var gm = Float32(0.0)
-                for w in range(NWARPS):
-                    var lw = sm_l[unsafe_offset=w]
-                    if lw > Float32(0.0) or lw != lw:
-                        if not has_gm:
-                            gm = sm_m[unsafe_offset=w]
-                            has_gm = True
+            comptime if dtype == DType.float32:
+                var row_has_gm = False
+                var row_has_nan = False
+                var row_gm = Float32(0.0)
+                for s_i in range(Int(num_splits)):
+                    var sl_i = part_ml[unsafe_offset=(base_slot + s_i) * 2 + 1]
+                    if sl_i > Float32(0.0) or sl_i != sl_i:
+                        var sm_i = part_ml[unsafe_offset=(base_slot + s_i) * 2]
+                        if (sl_i - sl_i) != Float32(0.0) or (sm_i - sm_i) != Float32(0.0):
+                            row_has_nan = True
+                        elif not row_has_gm:
+                            row_gm = sm_i
+                            row_has_gm = True
                         else:
-                            gm = max(gm, sm_m[unsafe_offset=w])
-                var gl = Float32(0.0)
-                var vsum = SIMD[DType.float32, VEC](0.0)
-                comptime if dtype == DType.float32:
+                            row_gm = max(row_gm, sm_i)
+
+                var has_w = False
+                var wl = Float32(0.0)
+                var wacc = SIMD[DType.float32, VEC](-0.0)
+                var w_zero_nan = SIMD[DType.float32, VEC](-0.0)
+                if not row_has_nan and row_has_gm:
+                    var s = wid
+                    while s < Int(num_splits):
+                        var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
+                        if sl > Float32(0.0):
+                            var sm_v = part_ml[unsafe_offset=(base_slot + s) * 2]
+                            var sc = exp2((sm_v - row_gm) * LOG2E)
+                            var sl_cur = sl * sc
+                            if active_lane:
+                                var po = part_o.unsafe_load[width=VEC]((base_slot + s) * D + d_off)
+                                if sl_cur == Float32(0.0):
+                                    w_zero_nan = w_zero_nan + (-abs(po)) * Float32(0.0)
+                                elif not has_w:
+                                    wacc = po
+                                else:
+                                    var wl_new = wl + sl_cur
+                                    var sl_le = sl_cur <= wl
+                                    var ws = (sl_cur if sl_le else wl) / wl_new
+                                    var w_old = (Float32(1.0) - ws) if sl_le else ws
+                                    var w_sl = ws if sl_le else (Float32(1.0) - ws)
+                                    wacc = wacc * w_old + po * w_sl
+                            if sl_cur > Float32(0.0):
+                                if not has_w:
+                                    wl = sl_cur
+                                    has_w = True
+                                else:
+                                    wl = wl + sl_cur
+                        s += NWARPS
+                wacc = wacc + w_zero_nan
+
+                var sm_l = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_o = stack_allocation[NWARPS * D, Float32, address_space=AddressSpace.shared]()
+                if lane == 0:
+                    sm_l[unsafe_offset=wid] = wl
+                if active_lane:
+                    sm_o.unsafe_store[width=VEC](wid * D + d_off, wacc)
+                barrier()
+
+                if wid == 0:
+                    var has_g = False
+                    var gl = Float32(0.0)
+                    var vsum = SIMD[DType.float32, VEC](0.0)
+                    var zero_nan = SIMD[DType.float32, VEC](-0.0)
+                    if not row_has_nan and row_has_gm:
+                        for w in range(NWARPS):
+                            var lw = sm_l[unsafe_offset=w]
+                            if active_lane:
+                                var wo = sm_o.unsafe_load[width=VEC](w * D + d_off)
+                                if lw == Float32(0.0):
+                                    zero_nan = zero_nan + (-abs(wo)) * Float32(0.0)
+                                elif not has_g:
+                                    vsum = wo
+                                else:
+                                    var l_new = gl + lw
+                                    var cur_le = lw <= gl
+                                    var ws = (lw if cur_le else gl) / l_new
+                                    var w_old = (Float32(1.0) - ws) if cur_le else ws
+                                    var w_cur = ws if cur_le else (Float32(1.0) - ws)
+                                    vsum = vsum * w_old + wo * w_cur
+                            if lw > Float32(0.0):
+                                if not has_g:
+                                    gl = lw
+                                    has_g = True
+                                else:
+                                    gl = gl + lw
+                    if row_has_nan or not (gl > Float32(0.0) and (gl - gl) == Float32(0.0)):
+                        vsum = SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0))
+                    else:
+                        vsum = vsum + zero_nan
+                    if active_lane:
+                        _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, out_base + d_off, vsum.cast[dtype]())
+            else:
+                var wm = Float32(-1.0) / Float32(0.0)
+                var wl = Float32(0.0)
+                var wacc = SIMD[DType.float32, VEC](0.0)
+                var s = wid
+                while s < Int(num_splits):
+                    var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
+                    if sl > Float32(0.0) or sl != sl:
+                        var sm_v = part_ml[unsafe_offset=(base_slot + s) * 2]
+                        var po = part_o.unsafe_load[width=VEC]((base_slot + s) * D + d_off) if active_lane else SIMD[DType.float32, VEC](0.0)
+                        if sl != sl or wl != wl or (sm_v - sm_v) != Float32(0.0):
+                            var nan_f = Float32(0.0) / Float32(0.0)
+                            wm = nan_f
+                            wl = nan_f
+                            wacc = SIMD[DType.float32, VEC](nan_f)
+                        else:
+                            var m_new = sm_v if wl == Float32(0.0) else max(wm, sm_v)
+                            var alpha = exp2((wm - m_new) * LOG2E) if wl > Float32(0.0) else Float32(0.0)
+                            var beta = exp2((sm_v - m_new) * LOG2E)
+                            var wl_old = wl * alpha
+                            var sl_new = sl * beta
+                            var wl_new = wl_old + sl_new
+                            if active_lane:
+                                wacc = wacc * alpha + po * beta
+                            wl = wl_new
+                            wm = m_new
+                    s += NWARPS
+
+                var sm_m = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_l = stack_allocation[NWARPS, Float32, address_space=AddressSpace.shared]()
+                var sm_o = stack_allocation[NWARPS * D, Float32, address_space=AddressSpace.shared]()
+                if lane == 0:
+                    sm_m[unsafe_offset=wid] = wm
+                    sm_l[unsafe_offset=wid] = wl
+                if active_lane:
+                    sm_o.unsafe_store[width=VEC](wid * D + d_off, wacc)
+                barrier()
+
+                if wid == 0:
+                    var has_gm = False
+                    var gm = Float32(0.0)
                     for w in range(NWARPS):
                         var lw = sm_l[unsafe_offset=w]
                         if lw > Float32(0.0) or lw != lw:
-                            gl += lw * exp2((sm_m[unsafe_offset=w] - gm) * LOG2E)
-                    if gl > Float32(0.0) and (gl - gl) == Float32(0.0):
-                        var inv_gl = Float32(1.0) / gl
-                        for w in range(NWARPS):
-                            var lw = sm_l[unsafe_offset=w]
-                            if lw > Float32(0.0) or lw != lw:
-                                var w_wt = (lw * exp2((sm_m[unsafe_offset=w] - gm) * LOG2E)) * inv_gl
-                                if active_lane:
-                                    vsum += sm_o.unsafe_load[width=VEC](w * D + d_off) * w_wt
-                    else:
-                        vsum = SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0))
-                    if active_lane:
-                        _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, out_base + d_off, vsum.cast[dtype]())
-                else:
+                            if not has_gm:
+                                gm = sm_m[unsafe_offset=w]
+                                has_gm = True
+                            else:
+                                gm = max(gm, sm_m[unsafe_offset=w])
+                    var gl = Float32(0.0)
+                    var vsum = SIMD[DType.float32, VEC](0.0)
                     for w in range(NWARPS):
                         var lw = sm_l[unsafe_offset=w]
                         if lw > Float32(0.0) or lw != lw:
@@ -2294,34 +2508,65 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         else:
             var d_idx = tid
             while d_idx < D:
-                var has_gm = False
-                var gm = Float32(0.0)
-                for s in range(Int(num_splits)):
-                    var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
-                    if sl > Float32(0.0) or sl != sl:
-                        if not has_gm:
-                            gm = part_ml[unsafe_offset=(base_slot + s) * 2]
-                            has_gm = True
-                        else:
-                            gm = max(gm, part_ml[unsafe_offset=(base_slot + s) * 2])
-                var gl = Float32(0.0)
-                var acc = Float32(0.0)
                 comptime if dtype == DType.float32:
+                    var has_gm = False
+                    var has_nan = False
+                    var gm = Float32(0.0)
                     for s in range(Int(num_splits)):
                         var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
                         if sl > Float32(0.0) or sl != sl:
-                            gl += sl * exp2((part_ml[unsafe_offset=(base_slot + s) * 2] - gm) * LOG2E)
-                    if gl > Float32(0.0) and (gl - gl) == Float32(0.0):
-                        var inv_gl = Float32(1.0) / gl
+                            var sm_v = part_ml[unsafe_offset=(base_slot + s) * 2]
+                            if (sl - sl) != Float32(0.0) or (sm_v - sm_v) != Float32(0.0):
+                                has_nan = True
+                            elif not has_gm:
+                                gm = sm_v
+                                has_gm = True
+                            else:
+                                gm = max(gm, sm_v)
+                    var has_g = False
+                    var gl = Float32(0.0)
+                    var acc = Float32(0.0)
+                    var zero_nan = Float32(-0.0)
+                    if not has_nan and has_gm:
                         for s in range(Int(num_splits)):
                             var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
-                            if sl > Float32(0.0) or sl != sl:
-                                var w_wt = (sl * exp2((part_ml[unsafe_offset=(base_slot + s) * 2] - gm) * LOG2E)) * inv_gl
-                                acc += part_o[unsafe_offset=(base_slot + s) * D + d_idx] * w_wt
-                    else:
+                            if sl > Float32(0.0):
+                                var sm_v = part_ml[unsafe_offset=(base_slot + s) * 2]
+                                var sc = exp2((sm_v - gm) * LOG2E)
+                                var l_cur = sl * sc
+                                var po = part_o[unsafe_offset=(base_slot + s) * D + d_idx]
+                                if l_cur == Float32(0.0):
+                                    zero_nan = zero_nan + (-abs(po)) * Float32(0.0)
+                                elif not has_g:
+                                    acc = po
+                                    gl = l_cur
+                                    has_g = True
+                                else:
+                                    var l_new = gl + l_cur
+                                    var cur_le = l_cur <= gl
+                                    var ws = (l_cur if cur_le else gl) / l_new
+                                    var w_old = (Float32(1.0) - ws) if cur_le else ws
+                                    var w_cur = ws if cur_le else (Float32(1.0) - ws)
+                                    acc = acc * w_old + po * w_cur
+                                    gl = l_new
+                    if has_nan or not (gl > Float32(0.0) and (gl - gl) == Float32(0.0)):
                         acc = Float32(0.0) / Float32(0.0)
+                    else:
+                        acc = acc + zero_nan
                     out_ptr[unsafe_offset=out_base + d_idx] = Scalar[dtype](acc)
                 else:
+                    var has_gm = False
+                    var gm = Float32(0.0)
+                    for s in range(Int(num_splits)):
+                        var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
+                        if sl > Float32(0.0) or sl != sl:
+                            if not has_gm:
+                                gm = part_ml[unsafe_offset=(base_slot + s) * 2]
+                                has_gm = True
+                            else:
+                                gm = max(gm, part_ml[unsafe_offset=(base_slot + s) * 2])
+                    var gl = Float32(0.0)
+                    var acc = Float32(0.0)
                     for s in range(Int(num_splits)):
                         var sl = part_ml[unsafe_offset=(base_slot + s) * 2 + 1]
                         if sl > Float32(0.0) or sl != sl:

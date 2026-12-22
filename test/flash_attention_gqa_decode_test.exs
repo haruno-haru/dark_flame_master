@@ -253,6 +253,19 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
     Nx.dot(probs, [4], [0, 1], v, [2], [0, 1]) |> Nx.reshape({b, hq, sq, d})
   end
 
+  defnp gqa_decode_bias_masked(q, k, v, bias_mask) do
+    {b, hkv, _skv, d} = Nx.shape(k)
+    hq = elem(Nx.shape(q), 1)
+    sq = elem(Nx.shape(q), 2)
+    g = div(hq, hkv)
+    q5 = Nx.reshape(q, {b, hkv, g, sq, d})
+    scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
+    scores = Nx.multiply(Nx.dot(q5, [4], [0, 1], k, [3], [0, 1]), scale)
+    masked = Nx.add(scores, Nx.broadcast(bias_mask, Nx.shape(scores)))
+    probs = softmax_last(masked)
+    Nx.dot(probs, [4], [0, 1], v, [2], [0, 1]) |> Nx.reshape({b, hq, sq, d})
+  end
+
   defnp mha_4d_runtime_mask(q, k, v, rt_mask) do
     {_b, _h, _s, d} = Nx.shape(q)
     scale = Nx.rsqrt(Nx.as_type(d, Nx.type(q)))
@@ -1511,6 +1524,581 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         assert rel_err < 1.0e-5,
                "f32 FlashDecode V=2^127 overflowed for #{inspect({hq, hkv, kv})}: rel_err=#{rel_err}"
       end
+    end
+
+    @tag :gpu
+    test "f32 FlashDecode smaller-mass 1-div complement avoids FLT_MAX warp-merge overflow, preserves wide-gap weights, Inf values, varying V, NaN, and all-masked -Inf" do
+      # 1. Exact FLT_MAX (3.4028234e38) across single-split and multi-split KV lengths
+      #    (all verified to hit :flash_attention), plus 14 active keys (warp masses [4,4,3,3]
+      #    under 4 warps) where reciprocal-normalized warp merge overflows to +Inf.
+      flt_max = 3.4028234e38
+
+      for {hq, hkv, kv} <- [
+            {1, 1, 32},
+            {4, 4, 32},
+            {16, 4, 256},
+            {32, 4, 2048},
+            {32, 8, 2048}
+          ] do
+        q = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, hq, 1, 64})
+        k = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, hkv, kv, 64})
+        v = Nx.broadcast(Nx.tensor(flt_max, type: :f32), {1, hkv, kv, 64})
+
+        g = DarkFlameMaster.to_graph(&gqa_decode_unmasked/3, [q, k, v], device: :gpu)
+        assert [{:flash_attention, _}] = g.stages
+
+        got =
+          Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q, k, v],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+          |> Nx.backend_copy(Nx.BinaryBackend)
+
+        assert Nx.all(Nx.is_nan(got) |> Nx.logical_not()) |> Nx.to_number() == 1
+        assert Nx.all(Nx.is_infinity(got) |> Nx.logical_not()) |> Nx.to_number() == 1
+
+        rel_err =
+          got
+          |> Nx.subtract(flt_max)
+          |> Nx.abs()
+          |> Nx.reduce_max()
+          |> Nx.to_number()
+          |> Kernel./(flt_max)
+
+        assert rel_err < 1.0e-4,
+               "f32 FlashDecode FLT_MAX overflowed for #{inspect({hq, hkv, kv})}: rel_err=#{rel_err}"
+      end
+
+      # 1b. Exact 14-active-key warp-mass [4, 4, 3, 3] under Skv=32 (both unmasked via -1000 scores
+      #     and masked via prefix mask < 14) with V = FLT_MAX -> must stay finite FLT_MAX.
+      q_unit =
+        Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 1, 1, 64})
+        |> Nx.put_slice([0, 0, 0, 0], Nx.tensor([[[[8.0]]]], type: :f32))
+
+      k_14_scores = for i <- 0..31, do: if(i < 14, do: 0.0, else: -1000.0)
+
+      k_14 =
+        Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 1, 32, 64})
+        |> Nx.put_slice(
+          [0, 0, 0, 0],
+          Nx.tensor(k_14_scores, type: :f32) |> Nx.reshape({1, 1, 32, 1})
+        )
+
+      v_14 = Nx.broadcast(Nx.tensor(flt_max, type: :f32), {1, 1, 32, 64})
+      g_14 = DarkFlameMaster.to_graph(&gqa_decode_unmasked/3, [q_unit, k_14, v_14], device: :gpu)
+      assert [{:flash_attention, _}] = g_14.stages
+
+      got_14 =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_unit, k_14, v_14],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+        |> Nx.backend_copy(Nx.BinaryBackend)
+
+      assert Nx.all(Nx.is_nan(got_14) |> Nx.logical_not()) |> Nx.to_number() == 1
+      assert Nx.all(Nx.is_infinity(got_14) |> Nx.logical_not()) |> Nx.to_number() == 1
+
+      rel_err_14 =
+        got_14
+        |> Nx.subtract(flt_max)
+        |> Nx.abs()
+        |> Nx.reduce_max()
+        |> Nx.to_number()
+        |> Kernel./(flt_max)
+
+      assert rel_err_14 < 1.0e-4
+
+      # Masked exact [4, 4, 3, 3] warp masses per 8-key chunk (keys 0..3, 8..11, 16..18, 24..26)
+      # across Skv=32 (single-split) and Skv=256 (single-split on Apple Metal; multi-split GQA on CUDA/ROCm).
+      for kv_len <- [32, 256] do
+        q_g14 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 16, 1, 64})
+        k_g14 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 4, kv_len, 64})
+        v_g14 = Nx.broadcast(Nx.tensor(flt_max, type: :f32), {1, 4, kv_len, 64})
+
+        mask_bits =
+          for i <- 0..(kv_len - 1) do
+            if i in [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 24, 25, 26], do: 1, else: 0
+          end
+
+        mask_14 =
+          Nx.tensor(mask_bits, type: :u8) |> Nx.reshape({1, 1, 1, 1, kv_len})
+
+        g_g14 =
+          DarkFlameMaster.to_graph(&gqa_decode_masked/4, [q_g14, k_g14, v_g14, mask_14],
+            device: :gpu
+          )
+
+        assert [{:flash_attention, _}] = g_g14.stages
+
+        got_g14 =
+          Nx.Defn.jit_apply(&gqa_decode_masked/4, [q_g14, k_g14, v_g14, mask_14],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+          |> Nx.backend_copy(Nx.BinaryBackend)
+
+        assert Nx.all(Nx.is_nan(got_g14) |> Nx.logical_not()) |> Nx.to_number() == 1
+        assert Nx.all(Nx.is_infinity(got_g14) |> Nx.logical_not()) |> Nx.to_number() == 1
+
+        rel_err_g14 =
+          got_g14
+          |> Nx.subtract(flt_max)
+          |> Nx.abs()
+          |> Nx.reduce_max()
+          |> Nx.to_number()
+          |> Kernel./(flt_max)
+
+        assert rel_err_g14 < 1.0e-4,
+               "masked [4,4,3,3] FLT_MAX mismatch for kv_len=#{kv_len}: rel_err=#{rel_err_g14}"
+      end
+
+      # 2. Wide logit gap within the same warp (keys 0 and 4 under 4 warps):
+      #    scores = [0, 20, -1000...], V[0, 0] = 1e30, all other V = 0.
+      #    Naive 1-div complement rounds 1 - p/l_new to 0 and outputs 0; smaller-mass 1-div outputs ~2.061e21.
+      q_gap = q_unit
+
+      # Note: gqa_decode_unmasked multiplies Q*K^T by 1/sqrt(64) = 1/8, so Q[0]=8 gives score = K[k, 0].
+      k_scores =
+        for i <- 0..31 do
+          case i do
+            0 -> 0.0
+            4 -> 20.0
+            _ -> -1000.0
+          end
+        end
+
+      k_gap =
+        Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 1, 32, 64})
+        |> Nx.put_slice(
+          [0, 0, 0, 0],
+          Nx.tensor(k_scores, type: :f32) |> Nx.reshape({1, 1, 32, 1})
+        )
+
+      v_gap =
+        Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 1, 32, 64})
+        |> Nx.put_slice([0, 0, 0, 0], Nx.tensor([[[[1.0e30]]]], type: :f32))
+
+      got_gap =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_gap, k_gap, v_gap],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+        |> Nx.backend_copy(Nx.BinaryBackend)
+
+      expected_gap = 1.0e30 * :math.exp(-20.0) / (1.0 + :math.exp(-20.0))
+      got_gap_0 = Nx.to_number(got_gap[[0, 0, 0, 0]])
+
+      assert abs(got_gap_0 - expected_gap) / expected_gap < 1.0e-4,
+             "wide-gap V=1e30 lost contribution: got=#{got_gap_0}, expected=#{expected_gap}"
+
+      # 3. Wide logit gap with small-alpha precision (alpha = 2^-30, V = [1.0, 1e-7])
+      gap_30 = 30.0 * :math.log(2.0)
+
+      k_scores_30 =
+        for i <- 0..31 do
+          case i do
+            0 -> 0.0
+            4 -> gap_30
+            _ -> -1000.0
+          end
+        end
+
+      k_gap30 =
+        Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 1, 32, 64})
+        |> Nx.put_slice(
+          [0, 0, 0, 0],
+          Nx.tensor(k_scores_30, type: :f32) |> Nx.reshape({1, 1, 32, 1})
+        )
+
+      v_gap30 =
+        Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 1, 32, 64})
+        |> Nx.put_slice([0, 0, 0, 0], Nx.tensor([[[[1.0]]]], type: :f32))
+        |> Nx.put_slice([0, 0, 4, 0], Nx.tensor([[[[1.0e-7]]]], type: :f32))
+
+      got_gap30 =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_gap, k_gap30, v_gap30],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+        |> Nx.backend_copy(Nx.BinaryBackend)
+
+      alpha30 = :math.pow(2.0, -30)
+      expected_gap30 = (1.0 * alpha30 + 1.0e-7) / (1.0 + alpha30)
+      got_gap30_0 = Nx.to_number(got_gap30[[0, 0, 0, 0]])
+
+      assert abs(got_gap30_0 - expected_gap30) / expected_gap30 < 1.0e-4,
+             "wide-gap 2^-30 precision mismatch: got=#{got_gap30_0}, expected=#{expected_gap30}"
+
+      # 4. Wide logit gap with V = [+Inf, 1.0] must yield +Inf (NOT NaN from (+Inf)*0)
+      v_inf =
+        Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 1, 32, 64})
+        |> Nx.put_slice([0, 0, 0, 0], Nx.reshape(Nx.Constants.infinity(:f32), {1, 1, 1, 1}))
+        |> Nx.put_slice([0, 0, 4, 0], Nx.tensor([[[[1.0]]]], type: :f32))
+
+      got_inf =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_gap, k_gap, v_inf],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+        |> Nx.backend_copy(Nx.BinaryBackend)
+
+      got_inf_0 = got_inf[[0, 0, 0, 0]]
+      assert Nx.to_number(Nx.is_nan(got_inf_0)) == 0
+      assert Nx.to_number(Nx.is_infinity(got_inf_0)) == 1
+      assert Nx.to_number(Nx.greater(got_inf_0, 0.0)) == 1
+
+      # 4b. Key-order independent +Inf propagation under exp(-120) underflow across warps and splits:
+      #     scores = [0, 60, 120, -1000...] and swapped [0, 120, 60, -1000...] with V[0] = +Inf
+      #     must both yield NaN (0 * +Inf = NaN) against global max 120, in both single-split
+      #     warp merge (Skv=32) and 3-split combine (Skv=192, keys 0/64/128).
+      for {kv_len, positions} <- [
+            {32, [{0, 0.0}, {1, 60.0}, {2, 120.0}]},
+            {32, [{0, 0.0}, {1, 120.0}, {2, 60.0}]},
+            {192, [{0, 0.0}, {64, 60.0}, {128, 120.0}]},
+            {192, [{0, 0.0}, {64, 120.0}, {128, 60.0}]}
+          ] do
+        pos_map = Map.new(positions)
+        scores_u = for i <- 0..(kv_len - 1), do: Map.get(pos_map, i, -1000.0)
+
+        k_u =
+          Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 1, kv_len, 64})
+          |> Nx.put_slice(
+            [0, 0, 0, 0],
+            Nx.tensor(scores_u, type: :f32) |> Nx.reshape({1, 1, kv_len, 1})
+          )
+
+        v_u =
+          Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 1, kv_len, 64})
+          |> Nx.put_slice([0, 0, 0, 0], Nx.reshape(Nx.Constants.infinity(:f32), {1, 1, 1, 1}))
+
+        got_u =
+          Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_gap, k_u, v_u],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+          |> Nx.backend_copy(Nx.BinaryBackend)
+
+        assert Nx.to_number(Nx.is_nan(got_u[[0, 0, 0, 0]])) == 1,
+               "expected NaN for exp(-120) underflow with V[0]=+Inf (kv_len=#{kv_len}, pos=#{inspect(positions)})"
+      end
+
+      # 5. Non-uniform value-varying V across multi-split GQA matches f64 exact reference
+      key = Nx.Random.key(2026)
+      {qv, key} = Nx.Random.normal(key, 0.0, 0.8, shape: {1, 16, 1, 64}, type: :f32)
+      {kv_t, key} = Nx.Random.normal(key, 0.0, 0.8, shape: {1, 4, 512, 64}, type: :f32)
+      {vv_t, _key} = Nx.Random.normal(key, 0.0, 2.5, shape: {1, 4, 512, 64}, type: :f32)
+
+      got_var =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [qv, kv_t, vv_t],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+        |> Nx.backend_copy(Nx.BinaryBackend)
+
+      ref_var =
+        Nx.Defn.jit_apply(
+          &gqa_decode_unmasked/3,
+          [Nx.as_type(qv, :f64), Nx.as_type(kv_t, :f64), Nx.as_type(vv_t, :f64)],
+          compiler: Nx.Defn.Evaluator
+        )
+        |> Nx.as_type(:f32)
+
+      max_var_err =
+        got_var |> Nx.subtract(ref_var) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+
+      assert max_var_err < 1.0e-4, "varying-V f32 FlashDecode mismatch: max_err=#{max_var_err}"
+
+      # 6. Masked single-split and multi-split with V = FLT_MAX, plus all-masked -Inf -> NaN
+      q_m = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 16, 1, 64})
+      k_m = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 4, 2048, 64})
+      v_m = Nx.broadcast(Nx.tensor(flt_max, type: :f32), {1, 4, 2048, 64})
+      idx = Nx.iota({1, 2048})
+      mask_prefix = Nx.less(idx, 1030) |> Nx.reshape({1, 1, 1, 1, 2048}) |> Nx.as_type(:u8)
+
+      got_masked =
+        Nx.Defn.jit_apply(&gqa_decode_masked/4, [q_m, k_m, v_m, mask_prefix],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+        |> Nx.backend_copy(Nx.BinaryBackend)
+
+      assert Nx.all(Nx.is_nan(got_masked) |> Nx.logical_not()) |> Nx.to_number() == 1
+      assert Nx.all(Nx.is_infinity(got_masked) |> Nx.logical_not()) |> Nx.to_number() == 1
+
+      rel_err_m =
+        got_masked
+        |> Nx.subtract(flt_max)
+        |> Nx.abs()
+        |> Nx.reduce_max()
+        |> Nx.to_number()
+        |> Kernel./(flt_max)
+
+      assert rel_err_m < 1.0e-4
+
+      mask_none = Nx.broadcast(Nx.tensor(0, type: :u8), {1, 1, 1, 1, 2048})
+
+      got_all_masked =
+        Nx.Defn.jit_apply(&gqa_decode_masked/4, [q_m, k_m, v_m, mask_none],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+        |> Nx.backend_copy(Nx.BinaryBackend)
+
+      assert Nx.all(Nx.is_nan(got_all_masked)) |> Nx.to_number() == 1
+
+      # 7. NaN score propagation across multi-split combine
+      k_nan =
+        Nx.concatenate(
+          [
+            Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 4, 1500, 64}),
+            Nx.broadcast(Nx.Constants.nan(:f32), {1, 4, 1, 64}),
+            Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 4, 547, 64})
+          ],
+          axis: 2
+        )
+
+      got_nan =
+        Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_m, k_nan, v_m],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+        |> Nx.backend_copy(Nx.BinaryBackend)
+
+      assert Nx.all(Nx.is_nan(got_nan)) |> Nx.to_number() == 1
+
+      # 8. Multi-split zero-mass / all-(-Inf) splits must NOT poison otherwise valid rows:
+      #    - Unmasked Skv=192 (3 splits of 64 on Apple Metal and CUDA): first split -Inf, last split -Inf, all -Inf
+      #    - :bias_mask Skv=256 (4 splits of 64 on Apple Metal and CUDA): first split -Inf, last split -Inf, all -Inf
+      #    - :kv_mask Skv=192 and Skv=256 (multi-split on CUDA) plus dynamic :kv_mask (multi-split on Apple Metal)
+      neg_inf = Nx.Constants.neg_infinity(:f32)
+
+      # 8a. Unmasked Skv=192 with -Inf scores on first/last/all splits
+      v_192 =
+        Nx.iota({1, 1, 192, 1}, axis: 2, type: :f32)
+        |> Nx.broadcast({1, 1, 192, 64})
+
+      for {label, k_scores_192, expect_val} <- [
+            {"first_split_neg_inf",
+             for(i <- 0..191, do: if(i < 64, do: neg_inf, else: Nx.tensor(0.0, type: :f32))),
+             127.5},
+            {"last_split_neg_inf",
+             for(i <- 0..191, do: if(i < 128, do: Nx.tensor(0.0, type: :f32), else: neg_inf)),
+             63.5},
+            {"all_splits_neg_inf", List.duplicate(neg_inf, 192), :nan}
+          ] do
+        k_col = Nx.stack(k_scores_192) |> Nx.reshape({1, 1, 192, 1})
+
+        k_192 =
+          Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 1, 192, 64})
+          |> Nx.put_slice([0, 0, 0, 0], k_col)
+
+        got_192 =
+          Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q_unit, k_192, v_192],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+          |> Nx.backend_copy(Nx.BinaryBackend)
+
+        if expect_val == :nan do
+          assert Nx.all(Nx.is_nan(got_192)) |> Nx.to_number() == 1,
+                 "expected all NaN for #{label}"
+        else
+          assert Nx.all(Nx.is_nan(got_192) |> Nx.logical_not()) |> Nx.to_number() == 1,
+                 "zero-mass split poisoned row with NaN for #{label}"
+
+          err =
+            got_192 |> Nx.subtract(expect_val) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+
+          assert err < 1.0e-3, "wrong value for #{label}: max_err=#{err}"
+        end
+      end
+
+      # 8b. :bias_mask Skv=256 (executes 4-split combine on Apple Metal 4 and CUDA)
+      q_b256 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 16, 1, 64})
+      k_b256 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 4, 256, 64})
+
+      v_b256 =
+        Nx.iota({1, 1, 256, 1}, axis: 2, type: :f32)
+        |> Nx.broadcast({1, 4, 256, 64})
+
+      bias_src =
+        DarkFlameMaster.to_mojo(
+          &gqa_decode_bias_masked/4,
+          [q_b256, k_b256, v_b256, Nx.template({1, 1, 1, 1, 256}, :f32)],
+          device: :gpu
+        )
+
+      assert bias_src =~ "_dfm_gpu_flash_decode_combine"
+
+      for {label, valid_range, expect_val} <- [
+            {"bias_first_split_masked", 64..255, 159.5},
+            {"bias_last_split_masked", 0..191, 95.5},
+            {"bias_all_splits_masked", nil, :nan}
+          ] do
+        b_vals =
+          for i <- 0..255 do
+            if valid_range != nil and i in valid_range,
+              do: Nx.tensor(0.0, type: :f32),
+              else: neg_inf
+          end
+
+        bias_t = Nx.stack(b_vals) |> Nx.reshape({1, 1, 1, 1, 256})
+
+        got_b =
+          Nx.Defn.jit_apply(&gqa_decode_bias_masked/4, [q_b256, k_b256, v_b256, bias_t],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+          |> Nx.backend_copy(Nx.BinaryBackend)
+
+        if expect_val == :nan do
+          assert Nx.all(Nx.is_nan(got_b)) |> Nx.to_number() == 1,
+                 "expected all NaN for #{label}"
+        else
+          assert Nx.all(Nx.is_nan(got_b) |> Nx.logical_not()) |> Nx.to_number() == 1,
+                 "zero-mass bias split poisoned row with NaN for #{label}"
+
+          err = got_b |> Nx.subtract(expect_val) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+          assert err < 1.0e-3, "wrong value for #{label}: max_err=#{err}"
+        end
+      end
+
+      # 8c. :kv_mask Skv=192 and Skv=256 (multi-split on CUDA) plus dynamic :kv_mask
+      #     (which executes multi-split combine on Apple Metal 4 as well!)
+      for kv_len <- [192, 256] do
+        q_k = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 16, 1, 64})
+        k_k = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, 4, kv_len, 64})
+
+        v_k =
+          Nx.iota({1, 1, kv_len, 1}, axis: 2, type: :f32)
+          |> Nx.broadcast({1, 4, kv_len, 64})
+
+        for {label, valid_range, expect_val} <- [
+              {"kv_first_split_masked", 64..(kv_len - 1), (64 + kv_len - 1) / 2.0},
+              {"kv_last_split_masked", 0..(kv_len - 65), (kv_len - 65) / 2.0},
+              {"kv_all_splits_masked", nil, :nan}
+            ] do
+          m_bits =
+            for i <- 0..(kv_len - 1) do
+              if valid_range != nil and i in valid_range, do: 1, else: 0
+            end
+
+          m_t = Nx.tensor(m_bits, type: :u8) |> Nx.reshape({1, 1, 1, 1, kv_len})
+
+          got_k =
+            Nx.Defn.jit_apply(&gqa_decode_masked/4, [q_k, k_k, v_k, m_t],
+              compiler: DarkFlameMaster,
+              device: :gpu
+            )
+            |> Nx.backend_copy(Nx.BinaryBackend)
+
+          if expect_val == :nan do
+            assert Nx.all(Nx.is_nan(got_k)) |> Nx.to_number() == 1,
+                   "expected all NaN for #{label} kv_len=#{kv_len}"
+          else
+            assert Nx.all(Nx.is_nan(got_k) |> Nx.logical_not()) |> Nx.to_number() == 1,
+                   "zero-mass kv_mask split poisoned row for #{label} kv_len=#{kv_len}"
+
+            err =
+              got_k |> Nx.subtract(expect_val) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+
+            assert err < 1.0e-3, "wrong value for #{label} kv_len=#{kv_len}: max_err=#{err}"
+          end
+        end
+      end
+
+      # Dynamic :kv_mask executes multi-split combine on Apple Metal 4
+      dyn_kv_tmpls = [
+        Nx.template({1, 16, 1, 64}, :f32),
+        DarkFlameMaster.dyn({1, 4, :skv, 64}, :f32),
+        DarkFlameMaster.dyn({1, 4, :skv, 64}, :f32),
+        DarkFlameMaster.dyn({1, 1, 1, 1, :skv}, :u8)
+      ]
+
+      dyn_kv_src = DarkFlameMaster.to_mojo(&gqa_decode_masked/4, dyn_kv_tmpls, device: :gpu)
+      assert dyn_kv_src =~ "_dfm_gpu_flash_decode_combine"
+
+      dyn_kv_compiled = DarkFlameMaster.compile(&gqa_decode_masked/4, dyn_kv_tmpls, device: :gpu)
+
+      for {label, valid_range, expect_val} <- [
+            {"dyn_kv_first_split_masked", 64..255, 159.5},
+            {"dyn_kv_last_split_masked", 0..191, 95.5},
+            {"dyn_kv_all_splits_masked", nil, :nan}
+          ] do
+        m_bits = for i <- 0..255, do: if(valid_range != nil and i in valid_range, do: 1, else: 0)
+        m_t = Nx.tensor(m_bits, type: :u8) |> Nx.reshape({1, 1, 1, 1, 256})
+
+        got_dk =
+          dyn_kv_compiled.(q_b256, k_b256, v_b256, m_t)
+          |> Nx.backend_copy(Nx.BinaryBackend)
+
+        if expect_val == :nan do
+          assert Nx.all(Nx.is_nan(got_dk)) |> Nx.to_number() == 1,
+                 "expected all NaN for #{label}"
+        else
+          assert Nx.all(Nx.is_nan(got_dk) |> Nx.logical_not()) |> Nx.to_number() == 1,
+                 "dynamic multi-split kv_mask poisoned row for #{label}"
+
+          err = got_dk |> Nx.subtract(expect_val) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+          assert err < 1.0e-3, "wrong value for #{label}: max_err=#{err}"
+        end
+      end
+    end
+
+    test "f32 FlashDecode emitted Mojo uses smaller-mass 1-div complement and global-max warp/split merges" do
+      src =
+        DarkFlameMaster.to_mojo(
+          &gqa_decode_unmasked/3,
+          [
+            Nx.template({1, 16, 1, 64}, :f32),
+            Nx.template({1, 4, 2048, 64}, :f32),
+            Nx.template({1, 4, 2048, 64}, :f32)
+          ],
+          device: :gpu
+        )
+
+      assert src =~ "var ws = (p if p_le else l_old) / l_new"
+      assert src =~ "var ws = (sl_cur if sl_le else wl) / wl_new"
+      assert src =~ "var ws = (l_cur if cur_le else gl) / l_new"
+      assert src =~ "zero_nan = zero_nan + (-abs(wo)) * Float32(0.0)"
+      assert src =~ "elif not (gl > Float32(0.0)):"
+      assert src =~ "if (sl_i - sl_i) != Float32(0.0) or (sm_i - sm_i) != Float32(0.0):"
+      refute src =~ "var inv_gl = Float32(1.0) / gl"
+      refute src =~ "l_old / l_new"
+      refute src =~ "wl_old / wl_new"
+
+      # Verify multi-split combine is generated on sm_90a for :kv_mask Skv=256 and on Apple for :bias_mask Skv=256
+      g_kv_cuda =
+        DarkFlameMaster.to_graph(
+          &gqa_decode_masked/4,
+          [
+            Nx.template({1, 16, 1, 64}, :f32),
+            Nx.template({1, 4, 256, 64}, :f32),
+            Nx.template({1, 4, 256, 64}, :f32),
+            Nx.template({1, 1, 1, 1, 256}, :u8)
+          ],
+          device: :gpu
+        )
+
+      cuda_src = Codegen.GPU.generate(g_kv_cuda, target_accelerator: "nvidia:sm_90a")
+      assert cuda_src =~ "_dfm_gpu_flash_decode_combine"
+      assert cuda_src =~ "elif not (gl > Float32(0.0)):"
+
+      g_bias_apple =
+        DarkFlameMaster.to_graph(
+          &gqa_decode_bias_masked/4,
+          [
+            Nx.template({1, 16, 1, 64}, :f32),
+            Nx.template({1, 4, 256, 64}, :f32),
+            Nx.template({1, 4, 256, 64}, :f32),
+            Nx.template({1, 1, 1, 1, 256}, :f32)
+          ],
+          device: :gpu
+        )
+
+      apple_src = Codegen.GPU.generate(g_bias_apple, target_accelerator: "apple:m5")
+      assert apple_src =~ "_dfm_gpu_flash_decode_combine"
+      assert apple_src =~ "elif not (gl > Float32(0.0)):"
     end
   end
 end
