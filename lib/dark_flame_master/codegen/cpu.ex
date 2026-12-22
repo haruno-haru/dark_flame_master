@@ -1124,11 +1124,14 @@ defmodule DarkFlameMaster.Codegen.CPU do
     red_dims = Enum.map(st.axes, &Enum.at(in_dims, &1))
     red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
     total = SymDim.mul(st.size, red_size)
+    prologue = Map.get(st, :prologue)
+    red_in_type = if(prologue, do: prologue.out_type, else: st.input_type)
+    red_type = Map.get(st, :reduce_type, st.type)
 
     not SymDim.static_eq?(red_size, 0) and
       st.op in [:sum, :product, :reduce_max, :reduce_min] and
-      not Types.complex_type?(st.input_type) and
-      not Types.complex_type?(st.type) and
+      not Types.complex_type?(red_in_type) and
+      not Types.complex_type?(red_type) and
       (not SymDim.static_int?(total) or total >= 32_768)
   end
 
@@ -2328,25 +2331,52 @@ defmodule DarkFlameMaster.Codegen.CPU do
     red_strides = Types.row_major_strides(List.to_tuple(red_dims))
     red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
 
-    acc_type =
-      if st.op in [:sum, :product] and st.type in [{:f, 16}, {:bf, 16}],
-        do: {:f, 32},
-        else: Types.compute_type(st.type)
+    prologue = Map.get(st, :prologue)
+    epilogue = Map.get(st, :epilogue)
+    red_type = Map.get(st, :reduce_type, st.type)
+    red_in_type = if(prologue, do: prologue.out_type, else: st.input_type)
 
-    in_ct = Types.compute_type(st.input_type)
+    acc_type =
+      if st.op in [:sum, :product] and red_type in [{:f, 16}, {:bf, 16}],
+        do: {:f, 32},
+        else: Types.compute_type(red_type)
+
+    in_ct = Types.compute_type(red_in_type)
 
     cast_elem = fn expr ->
       cond do
-        st.op in [:all, :any] and Types.complex_type?(st.input_type) ->
-          z = Types.format_literal(0.0, Types.complex_component_type(st.input_type))
+        st.op in [:all, :any] and Types.complex_type?(red_in_type) ->
+          z = Types.format_literal(0.0, Types.complex_component_type(red_in_type))
           "(UInt8(1) if ((#{expr}).re != #{z} or (#{expr}).im != #{z}) else UInt8(0))"
 
         st.op in [:all, :any] ->
           zero_in = Types.format_literal(0, in_ct)
-          "(UInt8(1) if (#{Types.to_compute(expr, st.input_type)}) != #{zero_in} else UInt8(0))"
+          "(UInt8(1) if (#{Types.to_compute(expr, red_in_type)}) != #{zero_in} else UInt8(0))"
 
         true ->
-          Types.cast_expr(expr, st.input_type, acc_type)
+          Types.cast_expr(expr, red_in_type, acc_type)
+      end
+    end
+
+    emit_prologue = fn raw_expr, var_prefix, indent ->
+      if prologue do
+        {stmts, out_var} =
+          Ops.emit_unary_chain_stmts(prologue, all_nodes, raw_expr, var_prefix, indent)
+
+        {stmts <> "\n", cast_elem.(out_var)}
+      else
+        {"", cast_elem.(raw_expr)}
+      end
+    end
+
+    emit_epilogue_store = fn raw_val, dst_idx, indent ->
+      if epilogue do
+        {stmts, out_var} =
+          Ops.emit_unary_chain_stmts(epilogue, all_nodes, raw_val, "_re_", indent)
+
+        "#{stmts}\n#{indent}b_#{st.out_node}[unsafe_offset=#{dst_idx}] = #{out_var}"
+      else
+        "#{indent}b_#{st.out_node}[unsafe_offset=#{dst_idx}] = #{raw_val}"
       end
     end
 
@@ -2356,12 +2386,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
     header = "    # stage #{st.id}: reduce #{st.op} axes=#{inspect(red_axes)}"
 
     if SymDim.static_eq?(red_size, 0) do
-      init = reduce_identity(st.op, st.type)
+      init = reduce_identity(st.op, red_type)
+      store_init = emit_epilogue_store.(init, "_o", "        ")
 
       """
       #{header}
           for _o in range(#{BufferPlan.to_mojo_int(st.size)}):
-              b_#{st.out_node}[unsafe_offset=_o] = #{init}
+      #{store_init}
       """
       |> String.trim_trailing()
     else
@@ -2393,10 +2424,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
           {base, "_base + #{red_off}"}
         end
 
-      first_val = cast_elem.("b_#{st.input}[unsafe_offset=_base]")
-      next_val = cast_elem.("b_#{st.input}[unsafe_offset=#{elem_idx_expr}]")
-      update = reduce_update(st.op, "_acc", next_val, acc_type)
-      out_val = Types.cast_expr("_acc", acc_type, st.type)
+      raw_out_val = Types.cast_expr("_acc", acc_type, red_type)
       out_sz_e = BufferPlan.to_mojo_int(st.size)
       red_sz_e = BufferPlan.to_mojo_int(red_size)
 
@@ -2408,45 +2436,85 @@ defmodule DarkFlameMaster.Codegen.CPU do
           combine_up =
             reduce_update(st.op, "_acc", "_parts_#{st.id}[unsafe_offset=_pi]", acc_type)
 
+          simd_prologue_ok? =
+            prologue == nil or Map.get(prologue, :simd?, false)
+
           simd_sum_fast? =
-            st.op == :sum and st.input_type == acc_type and acc_type in [{:f, 32}, {:f, 64}]
+            simd_prologue_ok? and st.op == :sum and red_in_type == acc_type and
+              acc_type in [{:f, 32}, {:f, 64}]
 
           worker_inner =
             if simd_sum_fast? do
+              {vp_prep, vp_val} =
+                if prologue do
+                  {stmts, out_var} =
+                    Ops.emit_unary_chain_stmts(
+                      prologue,
+                      all_nodes,
+                      "b_#{st.input}.unsafe_load[width=_RW_#{st.id}](_ri)",
+                      "_rpv_",
+                      "            ",
+                      "_RW_#{st.id}"
+                    )
+
+                  {stmts <> "\n", out_var}
+                else
+                  {"", "b_#{st.input}.unsafe_load[width=_RW_#{st.id}](_ri)"}
+                end
+
+              {tp_prep, tp_val} =
+                if prologue do
+                  {stmts, out_var} =
+                    Ops.emit_unary_chain_stmts(
+                      prologue,
+                      all_nodes,
+                      "b_#{st.input}[unsafe_offset=_ri]",
+                      "_rps_",
+                      "            "
+                    )
+
+                  {stmts <> "\n", out_var}
+                else
+                  {"", "b_#{st.input}[unsafe_offset=_ri]"}
+                end
+
               """
                       comptime _RW_#{st.id} = simd_width_of[#{acc_dt}]() * 2
                       var _vsum = SIMD[#{acc_dt}, _RW_#{st.id}](0)
-                      var _ri = _rs
-                      while _ri + _RW_#{st.id} <= _re:
-                          _vsum = _vsum + b_#{st.input}.unsafe_load[width=_RW_#{st.id}](_ri)
+                      var _ri = _ws
+                      while _ri + _RW_#{st.id} <= _we:
+              #{vp_prep}            _vsum = _vsum + #{vp_val}
                           _ri += _RW_#{st.id}
                       var _acc = _vsum.reduce_add()
-                      while _ri < _re:
-                          _acc = _acc + b_#{st.input}[unsafe_offset=_ri]
+                      while _ri < _we:
+              #{tp_prep}            _acc = _acc + #{tp_val}
                           _ri += 1
               """
               |> String.trim_trailing()
             else
-              first_w = cast_elem.("b_#{st.input}[unsafe_offset=_rs]")
-              next_w = cast_elem.("b_#{st.input}[unsafe_offset=_ri]")
+              {w0_prep, first_w} =
+                emit_prologue.("b_#{st.input}[unsafe_offset=_ws]", "_rp0_", "        ")
+
+              {w1_prep, next_w} =
+                emit_prologue.("b_#{st.input}[unsafe_offset=_ri]", "_rp1_", "            ")
+
               up_w = reduce_update(st.op, "_acc", next_w, acc_type)
 
               """
-                      var _acc = #{first_w}
-                      for _ri in range(_rs + 1, _re):
-                          #{up_w}
+              #{w0_prep}        var _acc = #{first_w}
+                      for _ri in range(_ws + 1, _we):
+              #{w1_prep}            #{up_w}
               """
               |> String.trim_trailing()
             end
 
-          init_val = reduce_identity(st.op, st.type)
+          init_val = reduce_identity(st.op, red_type)
 
           worker_inner_clean =
             worker_inner
             |> String.split("\n")
             |> Enum.map_join("\n", fn line ->
-              trimmed = String.replace_prefix(line, "        ", "")
-              "    " <> (trimmed |> String.replace("_rs", "_ws") |> String.replace("_re", "_we"))
+              "    " <> String.replace_prefix(line, "        ", "")
             end)
 
           full_par_body =
@@ -2476,6 +2544,20 @@ defmodule DarkFlameMaster.Codegen.CPU do
               "        "
             )
 
+          {s0_prep, s0_val} =
+            emit_prologue.("b_#{st.input}[unsafe_offset=_base]", "_rp0_", "        ")
+
+          {s1_prep, s1_val} =
+            emit_prologue.(
+              "b_#{st.input}[unsafe_offset=#{elem_idx_expr}]",
+              "_rp1_",
+              "            "
+            )
+
+          s_update = reduce_update(st.op, "_acc", s1_val, acc_type)
+          store_out = emit_epilogue_store.(raw_out_val, "0", "        ")
+          store_empty_out = emit_epilogue_store.(init_val, "0", "        ")
+
           """
           #{header}
               var _rtot_#{st.id} = #{red_sz_e}
@@ -2489,55 +2571,105 @@ defmodule DarkFlameMaster.Codegen.CPU do
                   var _acc = _parts_#{st.id}[unsafe_offset=0]
                   for _pi in range(1, _rnw_#{st.id}):
                       #{combine_up}
-                  b_#{st.out_node}[unsafe_offset=0] = #{out_val}
+          #{store_out}
                   _ = _parts_buf_#{st.id}^
               elif _rtot_#{st.id} > 0:
                   var _base = 0
-                  var _acc = #{first_val}
+          #{s0_prep}        var _acc = #{s0_val}
                   for _r in range(1, _rtot_#{st.id}):
-                      #{update}
-                  b_#{st.out_node}[unsafe_offset=0] = #{out_val}
+          #{s1_prep}            #{s_update}
+          #{store_out}
               else:
-                  b_#{st.out_node}[unsafe_offset=0] = #{init_val}
+          #{store_empty_out}
           """
           |> String.trim_trailing()
 
         cpu_reduce_parallel_eligible?(st) ->
+          simd_prologue_ok? =
+            prologue == nil or Map.get(prologue, :simd?, false)
+
           simd_row_sum? =
-            contiguous_suffix? and st.op == :sum and st.input_type == acc_type and
-              acc_type in [{:f, 32}, {:f, 64}]
+            simd_prologue_ok? and contiguous_suffix? and st.op == :sum and
+              red_in_type == acc_type and acc_type in [{:f, 32}, {:f, 64}]
 
           acc_dt = Types.mojo_dtype(acc_type)
+          store_row_out = emit_epilogue_store.(raw_out_val, "_o", "        ")
 
           row_reduce_body =
             if simd_row_sum? do
+              {vp_prep, vp_val} =
+                if prologue do
+                  {stmts, out_var} =
+                    Ops.emit_unary_chain_stmts(
+                      prologue,
+                      all_nodes,
+                      "b_#{st.input}.unsafe_load[width=_RW_#{st.id}](_base + _ri)",
+                      "_rpv_",
+                      "            ",
+                      "_RW_#{st.id}"
+                    )
+
+                  {stmts <> "\n", out_var}
+                else
+                  {"", "b_#{st.input}.unsafe_load[width=_RW_#{st.id}](_base + _ri)"}
+                end
+
+              {tp_prep, tp_val} =
+                if prologue do
+                  {stmts, out_var} =
+                    Ops.emit_unary_chain_stmts(
+                      prologue,
+                      all_nodes,
+                      "b_#{st.input}[unsafe_offset=_base + _ri]",
+                      "_rps_",
+                      "            "
+                    )
+
+                  {stmts <> "\n", out_var}
+                else
+                  {"", "b_#{st.input}[unsafe_offset=_base + _ri]"}
+                end
+
               """
                       var _base = _o * _rtot_#{st.id}
                       comptime _RW_#{st.id} = simd_width_of[#{acc_dt}]() * 2
                       var _vsum = SIMD[#{acc_dt}, _RW_#{st.id}](0)
                       var _ri = 0
                       while _ri + _RW_#{st.id} <= _rtot_#{st.id}:
-                          _vsum = _vsum + b_#{st.input}.unsafe_load[width=_RW_#{st.id}](_base + _ri)
+              #{vp_prep}            _vsum = _vsum + #{vp_val}
                           _ri += _RW_#{st.id}
                       var _acc = _vsum.reduce_add()
                       while _ri < _rtot_#{st.id}:
-                          _acc = _acc + b_#{st.input}[unsafe_offset=_base + _ri]
+              #{tp_prep}            _acc = _acc + #{tp_val}
                           _ri += 1
-                      b_#{st.out_node}[unsafe_offset=_o] = #{out_val}
+              #{store_row_out}
               """
               |> String.trim_trailing()
             else
+              {r0_prep, r0_val} =
+                emit_prologue.("b_#{st.input}[unsafe_offset=_base]", "_rp0_", "        ")
+
+              {r1_prep, r1_val} =
+                emit_prologue.(
+                  "b_#{st.input}[unsafe_offset=#{elem_idx_expr}]",
+                  "_rp1_",
+                  "            "
+                )
+
+              r_update = reduce_update(st.op, "_acc", r1_val, acc_type)
+
               """
                       var _base = #{base_expr}
-                      var _acc = #{first_val}
+              #{r0_prep}        var _acc = #{r0_val}
                       for _r in range(1, _rtot_#{st.id}):
-                          #{update}
-                      b_#{st.out_node}[unsafe_offset=_o] = #{out_val}
+              #{r1_prep}            #{r_update}
+              #{store_row_out}
               """
               |> String.trim_trailing()
             end
 
-          init_val = reduce_identity(st.op, st.type)
+          init_val = reduce_identity(st.op, red_type)
+          store_row_init = emit_epilogue_store.(init_val, "_o", "            ")
 
           row_red_clean =
             row_reduce_body
@@ -2553,6 +2685,21 @@ defmodule DarkFlameMaster.Codegen.CPU do
             """
             |> String.trim_trailing()
 
+          {row_chunk_e, row_nw_e, row_cond_e} =
+            if prologue != nil do
+              {
+                "max(1, _osz_#{st.id} // (_nw_rr_#{st.id} * 4))",
+                "min(_dfm_nw, _osz_#{st.id})",
+                "_osz_#{st.id} >= 2 and _osz_#{st.id} * _rtot_#{st.id} >= 32768"
+              }
+            else
+              {
+                "max(4, _osz_#{st.id} // (_nw_rr_#{st.id} * 8))",
+                "min(_dfm_nw, max(1, _osz_#{st.id} // 4))",
+                "_osz_#{st.id} >= 64 and _osz_#{st.id} * _rtot_#{st.id} >= 32768"
+              }
+            end
+
           row_par_block =
             emit_inline_par_dispatch(
               "rr_#{st.id}",
@@ -2560,9 +2707,9 @@ defmodule DarkFlameMaster.Codegen.CPU do
               [{"_rtot_#{st.id}", :int}],
               row_par_body,
               "_osz_#{st.id}",
-              "max(4, _osz_#{st.id} // (_nw_rr_#{st.id} * 8))",
-              "min(_dfm_nw, max(1, _osz_#{st.id} // 4))",
-              "_osz_#{st.id} >= 64 and _osz_#{st.id} * _rtot_#{st.id} >= 32768",
+              row_chunk_e,
+              row_nw_e,
+              row_cond_e,
               "        "
             )
 
@@ -2574,24 +2721,50 @@ defmodule DarkFlameMaster.Codegen.CPU do
           #{row_par_block}
               elif _osz_#{st.id} > 0:
                   for _o in range(_osz_#{st.id}):
-                      b_#{st.out_node}[unsafe_offset=_o] = #{init_val}
+          #{store_row_init}
           """
           |> String.trim_trailing()
 
         true ->
           if SymDim.static_gt?(red_size, 0) do
+            {f0_prep, f0_val} =
+              emit_prologue.("b_#{st.input}[unsafe_offset=_base]", "_rp0_", "        ")
+
+            {f1_prep, f1_val} =
+              emit_prologue.(
+                "b_#{st.input}[unsafe_offset=#{elem_idx_expr}]",
+                "_rp1_",
+                "            "
+              )
+
+            f_update = reduce_update(st.op, "_acc", f1_val, acc_type)
+            store_ser = emit_epilogue_store.(raw_out_val, "_o", "        ")
+
             """
             #{header}
                 for _o in range(#{out_sz_e}):
                     var _base = #{base_expr}
-                    var _acc = #{first_val}
+            #{f0_prep}        var _acc = #{f0_val}
                     for _r in range(1, #{red_sz_e}):
-                        #{update}
-                    b_#{st.out_node}[unsafe_offset=_o] = #{out_val}
+            #{f1_prep}            #{f_update}
+            #{store_ser}
             """
             |> String.trim_trailing()
           else
-            init_val = reduce_identity(st.op, st.type)
+            {f0_prep, f0_val} =
+              emit_prologue.("b_#{st.input}[unsafe_offset=_base]", "_rp0_", "            ")
+
+            {f1_prep, f1_val} =
+              emit_prologue.(
+                "b_#{st.input}[unsafe_offset=#{elem_idx_expr}]",
+                "_rp1_",
+                "                "
+              )
+
+            f_update = reduce_update(st.op, "_acc", f1_val, acc_type)
+            store_ser = emit_epilogue_store.(raw_out_val, "_o", "            ")
+            init_val = reduce_identity(st.op, red_type)
+            store_empty = emit_epilogue_store.(init_val, "_o", "            ")
 
             """
             #{header}
@@ -2599,13 +2772,13 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 if _rtot_#{st.id} > 0:
                     for _o in range(#{out_sz_e}):
                         var _base = #{base_expr}
-                        var _acc = #{first_val}
+            #{f0_prep}            var _acc = #{f0_val}
                         for _r in range(1, _rtot_#{st.id}):
-                            #{update}
-                        b_#{st.out_node}[unsafe_offset=_o] = #{out_val}
+            #{f1_prep}                #{f_update}
+            #{store_ser}
                 else:
                     for _o in range(#{out_sz_e}):
-                        b_#{st.out_node}[unsafe_offset=_o] = #{init_val}
+            #{store_empty}
             """
             |> String.trim_trailing()
           end
@@ -7130,8 +7303,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
     sq_e = BufferPlan.to_mojo_int(s_q)
     skv_e = BufferPlan.to_mojo_int(s_kv)
     d_e = BufferPlan.to_mojo_int(st.head_dim)
-    bshd_str = if st.layout in [:shd, :bshd], do: "True", else: "False"
-    k_tr_str = if Map.get(st, :k_layout) in [:hds, :bhds], do: "True", else: "False"
+    q_bshd_str = if st.q_layout in [:shd, :bshd], do: "True", else: "False"
+    k_bshd_str = if st.k_layout in [:shd, :bshd], do: "True", else: "False"
+    v_bshd_str = if st.v_layout in [:shd, :bshd], do: "True", else: "False"
+    o_bshd_str = if st.o_layout in [:shd, :bshd], do: "True", else: "False"
+    k_tr_str = if st.k_layout in [:hds, :bhds], do: "True", else: "False"
     causal_str = if st.mask_kind == :causal, do: "True", else: "False"
     has_mask? = st.mask_kind == :kv_mask and not is_nil(Map.get(st, :mask))
     has_bias? = st.mask_kind == :bias_mask and not is_nil(Map.get(st, :mask))
@@ -7163,8 +7339,8 @@ defmodule DarkFlameMaster.Codegen.CPU do
       end
 
     """
-        # stage #{st.id}: fused CPU FlashAttention (#{st.layout}, mask=#{st.mask_kind})
-        if _dfm_cpu_flash_attention[#{dt}, #{bshd_str}, #{k_tr_str}, #{causal_str}, #{has_mask_str}, #{mask_batched_str}, #{has_bias_str}, #{bias_dt_str}](b_#{st.q}, b_#{st.k}, b_#{st.v}, #{mask_arg}, #{bias_arg}, b_#{st.out_node}, #{b_e}, #{hq_e}, #{hkv_e}, #{sq_e}, #{skv_e}, #{d_e}, #{scale_lit}, #{mb_s}, #{mh_s}, #{mq_s}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
+        # stage #{st.id}: fused CPU FlashAttention (q=#{st.q_layout}, k=#{st.k_layout}, v=#{st.v_layout}, o=#{st.o_layout}, mask=#{st.mask_kind})
+        if _dfm_cpu_flash_attention[#{dt}, #{q_bshd_str}, #{k_bshd_str}, #{v_bshd_str}, #{o_bshd_str}, #{k_tr_str}, #{causal_str}, #{has_mask_str}, #{mask_batched_str}, #{has_bias_str}, #{bias_dt_str}](b_#{st.q}, b_#{st.k}, b_#{st.v}, #{mask_arg}, #{bias_arg}, b_#{st.out_node}, #{b_e}, #{hq_e}, #{hkv_e}, #{sq_e}, #{skv_e}, #{d_e}, #{scale_lit}, #{mb_s}, #{mh_s}, #{mq_s}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
             return -1
     """
     |> String.trim_trailing()
@@ -7174,7 +7350,10 @@ defmodule DarkFlameMaster.Codegen.CPU do
     """
     def _dfm_cpu_flash_attention[
         DT: DType,
-        BSHD: Bool,
+        Q_BSHD: Bool,
+        K_BSHD: Bool,
+        V_BSHD: Bool,
+        O_BSHD: Bool,
         K_TR: Bool,
         CAUSAL: Bool,
         HAS_MASK: Bool,
@@ -7277,10 +7456,16 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 var kv_hi = hi // l_group
 
                 var q_off: Int
-                comptime if BSHD:
+                comptime if Q_BSHD:
                     q_off = ((bi * l_sq + qi) * l_hq + hi) * l_d
                 else:
                     q_off = ((bi * l_hq + hi) * l_sq + qi) * l_d
+
+                var o_off: Int
+                comptime if O_BSHD:
+                    o_off = ((bi * l_sq + qi) * l_hq + hi) * l_d
+                else:
+                    o_off = ((bi * l_hq + hi) * l_sq + qi) * l_d
 
                 # Pre-load & scale Q row into L1 Float32 buffer and zero output accumulator
                 var j = 0
@@ -7314,17 +7499,19 @@ defmodule DarkFlameMaster.Codegen.CPU do
                             continue
 
                     var k_off: Int
+                    comptime if K_BSHD:
+                        k_off = ((bi * l_skv + ki) * l_hkv + kv_hi) * l_d
+                    else:
+                        k_off = bh_kv_base + ki * l_d
+
                     var v_off: Int
-                    comptime if BSHD:
-                        var kv_off = ((bi * l_skv + ki) * l_hkv + kv_hi) * l_d
-                        k_off = kv_off
-                        v_off = kv_off
+                    comptime if V_BSHD:
+                        v_off = ((bi * l_skv + ki) * l_hkv + kv_hi) * l_d
                     else:
                         v_off = bh_kv_base + ki * l_d
-                        k_off = v_off
 
                     var score = Float32(0.0)
-                    comptime if K_TR and not BSHD:
+                    comptime if K_TR and not K_BSHD:
                         var k_head_base = bh_kv_base + ki
                         for dj in range(l_d):
                             score += q_buf[unsafe_offset=dj] * Float32(kp[unsafe_offset=k_head_base + dj * l_skv])
@@ -7377,15 +7564,15 @@ defmodule DarkFlameMaster.Codegen.CPU do
                 if has_nan or not has_valid:
                     var nan_dt = Scalar[DT](nan_val if has_nan else (Float32(0.0) / Float32(0.0)))
                     for oj in range(l_d):
-                        op[unsafe_offset=q_off + oj] = nan_dt
+                        op[unsafe_offset=o_off + oj] = nan_dt
                 else:
                     var inv_l = Float32(1.0) / l_sum
                     var oj = 0
                     while oj + W <= l_d:
-                        op.unsafe_store[width=W](q_off + oj, (o_buf.unsafe_load[width=W](oj) * inv_l).cast[DT]())
+                        op.unsafe_store[width=W](o_off + oj, (o_buf.unsafe_load[width=W](oj) * inv_l).cast[DT]())
                         oj += W
                     while oj < l_d:
-                        op[unsafe_offset=q_off + oj] = Scalar[DT](o_buf[unsafe_offset=oj] * inv_l)
+                        op[unsafe_offset=o_off + oj] = Scalar[DT](o_buf[unsafe_offset=oj] * inv_l)
                         oj += 1
 
             _ = heap_qo^

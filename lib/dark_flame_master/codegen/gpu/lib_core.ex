@@ -1077,7 +1077,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
     def _dfm_gpu_flash_decode_split[
         dtype: DType,
         D: Int,
-        bshd: Bool,
+        q_bshd: Bool,
+        k_bshd: Bool,
+        v_bshd: Bool,
+        o_bshd: Bool,
         k_transposed: Bool,
         has_mask: Bool,
         mask_batched: Bool,
@@ -1125,23 +1128,38 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         var d_off = lane * VEC
 
         var q_base: Int
-        comptime if bshd:
+        comptime if q_bshd:
             q_base = ((b * Int(s_q) + sq) * Int(h_q) + hq) * D
         else:
             q_base = row_id * D
+
+        var o_base: Int
+        comptime if o_bshd:
+            o_base = ((b * Int(s_q) + sq) * Int(h_q) + hq) * D
+        else:
+            o_base = row_id * D
 
         var q_vec = SIMD[DType.float32, VEC](0.0)
         if lane < 32 and d_off < D:
             q_vec = _dfm_load_vec[dtype, VEC, KV_ALN](q_ptr, q_base + d_off).cast[DType.float32]() * scale
 
-        var kv_stride: Int
-        var kv_base: Int
-        comptime if bshd:
-            kv_stride = Int(h_kv) * D
-            kv_base = (b * Int(s_kv) * Int(h_kv) + hkv) * D
+        var k_stride: Int
+        var k_base: Int
+        comptime if k_bshd:
+            k_stride = Int(h_kv) * D
+            k_base = (b * Int(s_kv) * Int(h_kv) + hkv) * D
         else:
-            kv_stride = D
-            kv_base = (b * Int(h_kv) + hkv) * Int(s_kv) * D
+            k_stride = D
+            k_base = (b * Int(h_kv) + hkv) * Int(s_kv) * D
+
+        var v_stride: Int
+        var v_base: Int
+        comptime if v_bshd:
+            v_stride = Int(h_kv) * D
+            v_base = (b * Int(s_kv) * Int(h_kv) + hkv) * D
+        else:
+            v_stride = D
+            v_base = (b * Int(h_kv) + hkv) * Int(s_kv) * D
 
         var m_base = b * Int(s_kv) if mask_batched else 0
         var max_k = Int(s_kv)
@@ -1217,9 +1235,9 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                                     var kv = SIMD[DType.float32, VEC](0.0)
                                     comptime if k_transposed:
                                         comptime for vi in range(VEC):
-                                            kv[vi] = Float32(k_ptr[unsafe_offset=kv_base + (d_off + vi) * Int(s_kv) + k_pos])
+                                            kv[vi] = Float32(k_ptr[unsafe_offset=k_base + (d_off + vi) * Int(s_kv) + k_pos])
                                     else:
-                                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
+                                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_base + k_pos * k_stride + d_off).cast[DType.float32]()
                                     dot = (q_vec * kv).reduce_add()
                                 var score = warp_sum(dot)
                                 var neg_inf = Float32(-1.0) / Float32(0.0)
@@ -1236,7 +1254,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                                         var l_old = l_i * alpha
                                         var l_new = l_old + p
                                         if lane < 32 and d_off < D:
-                                            var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
+                                            var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_base + k_pos * v_stride + d_off).cast[DType.float32]()
                                             comptime if dtype == DType.float32:
                                                 var p_le = p <= l_old
                                                 var ws = (p if p_le else l_old) / l_new
@@ -1257,9 +1275,9 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                             var kv = SIMD[DType.float32, VEC](0.0)
                             comptime if k_transposed:
                                 comptime for vi in range(VEC):
-                                    kv[vi] = Float32(k_ptr[unsafe_offset=kv_base + (d_off + vi) * Int(s_kv) + kt])
+                                    kv[vi] = Float32(k_ptr[unsafe_offset=k_base + (d_off + vi) * Int(s_kv) + kt])
                             else:
-                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_base + kt * kv_stride + d_off).cast[DType.float32]()
+                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_base + kt * k_stride + d_off).cast[DType.float32]()
                             dot = (q_vec * kv).reduce_add()
                         var score = warp_sum(dot)
                         var neg_inf = Float32(-1.0) / Float32(0.0)
@@ -1276,7 +1294,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                                 var l_old = l_i * alpha
                                 var l_new = l_old + p
                                 if lane < 32 and d_off < D:
-                                    var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_base + kt * kv_stride + d_off).cast[DType.float32]()
+                                    var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_base + kt * v_stride + d_off).cast[DType.float32]()
                                     comptime if dtype == DType.float32:
                                         var p_le = p <= l_old
                                         var ws = (p if p_le else l_old) / l_new
@@ -1298,9 +1316,9 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                             var kv = SIMD[DType.float32, VEC](0.0)
                             comptime if k_transposed:
                                 comptime for vi in range(VEC):
-                                    kv[vi] = Float32(k_ptr[unsafe_offset=kv_base + (d_off + vi) * Int(s_kv) + k_pos])
+                                    kv[vi] = Float32(k_ptr[unsafe_offset=k_base + (d_off + vi) * Int(s_kv) + k_pos])
                             else:
-                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
+                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_base + k_pos * k_stride + d_off).cast[DType.float32]()
                             dot = (q_vec * kv).reduce_add()
                         var score = warp_sum(dot)
                         var neg_inf = Float32(-1.0) / Float32(0.0)
@@ -1317,7 +1335,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                                 var l_old = l_i * alpha
                                 var l_new = l_old + p
                                 if lane < 32 and d_off < D:
-                                    var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
+                                    var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_base + k_pos * v_stride + d_off).cast[DType.float32]()
                                     comptime if dtype == DType.float32:
                                         var p_le = p <= l_old
                                         var ws = (p if p_le else l_old) / l_new
@@ -1339,9 +1357,9 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                     var kv = SIMD[DType.float32, VEC](0.0)
                     comptime if k_transposed:
                         comptime for vi in range(VEC):
-                            kv[vi] = Float32(k_ptr[unsafe_offset=kv_base + (d_off + vi) * Int(s_kv) + k_pos])
+                            kv[vi] = Float32(k_ptr[unsafe_offset=k_base + (d_off + vi) * Int(s_kv) + k_pos])
                     else:
-                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
+                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_base + k_pos * k_stride + d_off).cast[DType.float32]()
                     dot = (q_vec * kv).reduce_add()
                 var score = warp_sum(dot)
                 var neg_inf = Float32(-1.0) / Float32(0.0)
@@ -1360,7 +1378,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                         var l_old = l_i * alpha
                         var l_new = l_old + p
                         if lane < 32 and d_off < D:
-                            var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_base + k_pos * kv_stride + d_off).cast[DType.float32]()
+                            var vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_base + k_pos * v_stride + d_off).cast[DType.float32]()
                             comptime if dtype == DType.float32:
                                 var p_le = p <= l_old
                                 var ws = (p if p_le else l_old) / l_new
@@ -1384,7 +1402,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
             if Int(num_splits) == 1:
                 if wid == 0 and lane < 32 and d_off < D:
                     var nan_v = SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0)).cast[dtype]()
-                    _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, q_base + d_off, nan_v)
+                    _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, o_base + d_off, nan_v)
             else:
                 if wid == 0 and lane == 0:
                     var slot = row_id * Int(num_splits) + split_id
@@ -1461,7 +1479,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                     vsum = vsum + zero_nan
                 if Int(num_splits) == 1:
                     if lane < 32 and d_off < D:
-                        _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, q_base + d_off, vsum.cast[dtype]())
+                        _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, o_base + d_off, vsum.cast[dtype]())
                 else:
                     var slot = row_id * Int(num_splits) + split_id
                     if lane == 0:
@@ -1493,7 +1511,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                 if Int(num_splits) == 1:
                     var out_v = (vsum * (Float32(1.0) / gl)) if (gl > Float32(0.0) and (gl - gl) == Float32(0.0)) else SIMD[DType.float32, VEC](Float32(0.0) / Float32(0.0))
                     if lane < 32 and d_off < D:
-                        _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, q_base + d_off, out_v.cast[dtype]())
+                        _dfm_store_vec[dtype, VEC, KV_ALN](out_ptr, o_base + d_off, out_v.cast[dtype]())
                 else:
                     var slot = row_id * Int(num_splits) + split_id
                     if lane == 0:
@@ -1813,7 +1831,8 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         dtype: DType,
         D: Int,
         G: Int,
-        bshd: Bool,
+        k_bshd: Bool,
+        v_bshd: Bool,
         has_mask: Bool,
         mask_batched: Bool,
         causal: Bool,
@@ -1850,14 +1869,23 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         var d_off = lane * VEC
         var active_lane = lane < 32 and d_off < D
 
-        var kv_stride: Int
-        var kv_base: Int
-        comptime if bshd:
-            kv_stride = Int(h_kv) * D
-            kv_base = (b * Int(s_kv) * Int(h_kv) + hkv) * D
+        var k_stride: Int
+        var k_base: Int
+        comptime if k_bshd:
+            k_stride = Int(h_kv) * D
+            k_base = (b * Int(s_kv) * Int(h_kv) + hkv) * D
         else:
-            kv_stride = D
-            kv_base = (b * Int(h_kv) + hkv) * Int(s_kv) * D
+            k_stride = D
+            k_base = (b * Int(h_kv) + hkv) * Int(s_kv) * D
+
+        var v_stride: Int
+        var v_base: Int
+        comptime if v_bshd:
+            v_stride = Int(h_kv) * D
+            v_base = (b * Int(s_kv) * Int(h_kv) + hkv) * D
+        else:
+            v_stride = D
+            v_base = (b * Int(h_kv) + hkv) * Int(s_kv) * D
 
         var m_base = b * Int(s_kv) if mask_batched else 0
         var max_k = Int(s_kv)
@@ -1954,9 +1982,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                                     var kv = SIMD[DType.float32, VEC](0.0)
                                     var vv = SIMD[DType.float32, VEC](0.0)
                                     if active_lane:
-                                        var kv_off = kv_base + k_pos * kv_stride + d_off
-                                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
-                                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                                        var k_off = k_base + k_pos * k_stride + d_off
+                                        var v_off = v_base + k_pos * v_stride + d_off
+                                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_off).cast[DType.float32]()
+                                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_off).cast[DType.float32]()
                                     comptime if G > 0:
                                         _dfm_flash_gqa_accum[dtype, VEC](q0, kv, vv, active_lane, m0, l0, acc0)
                                     comptime if G > 1:
@@ -1973,9 +2002,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                             var kv = SIMD[DType.float32, VEC](0.0)
                             var vv = SIMD[DType.float32, VEC](0.0)
                             if active_lane:
-                                var kv_off = kv_base + kt * kv_stride + d_off
-                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
-                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                                var k_off = k_base + kt * k_stride + d_off
+                                var v_off = v_base + kt * v_stride + d_off
+                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_off).cast[DType.float32]()
+                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_off).cast[DType.float32]()
                             comptime if G > 0:
                                 _dfm_flash_gqa_accum[dtype, VEC](q0, kv, vv, active_lane, m0, l0, acc0)
                             comptime if G > 1:
@@ -1993,9 +2023,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                             var kv = SIMD[DType.float32, VEC](0.0)
                             var vv = SIMD[DType.float32, VEC](0.0)
                             if active_lane:
-                                var kv_off = kv_base + k_pos * kv_stride + d_off
-                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
-                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                                var k_off = k_base + k_pos * k_stride + d_off
+                                var v_off = v_base + k_pos * v_stride + d_off
+                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_off).cast[DType.float32]()
+                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_off).cast[DType.float32]()
                             comptime if G > 0:
                                 _dfm_flash_gqa_accum[dtype, VEC](q0, kv, vv, active_lane, m0, l0, acc0)
                             comptime if G > 1:
@@ -2012,9 +2043,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                     var kv = SIMD[DType.float32, VEC](0.0)
                     var vv = SIMD[DType.float32, VEC](0.0)
                     if active_lane:
-                        var kv_off = kv_base + k_pos * kv_stride + d_off
-                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
-                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                        var k_off = k_base + k_pos * k_stride + d_off
+                        var v_off = v_base + k_pos * v_stride + d_off
+                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_off).cast[DType.float32]()
+                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_off).cast[DType.float32]()
                     comptime if G > 0:
                         _dfm_flash_gqa_accum[dtype, VEC](q0, kv, vv, active_lane, m0, l0, acc0)
                     comptime if G > 1:
@@ -2154,9 +2186,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                                     var kv = SIMD[DType.float32, VEC](0.0)
                                     var vv = SIMD[DType.float32, VEC](0.0)
                                     if active_lane:
-                                        var kv_off = kv_base + k_pos * kv_stride + d_off
-                                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
-                                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                                        var k_off = k_base + k_pos * k_stride + d_off
+                                        var v_off = v_base + k_pos * v_stride + d_off
+                                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_off).cast[DType.float32]()
+                                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_off).cast[DType.float32]()
                                     _dfm_flash_gqa_accum[dtype, VEC](q0, kv, vv, active_lane, m0, l0, acc0)
                                     _dfm_flash_gqa_accum[dtype, VEC](q1, kv, vv, active_lane, m1, l1, acc1)
                                     _dfm_flash_gqa_accum[dtype, VEC](q2, kv, vv, active_lane, m2, l2, acc2)
@@ -2176,9 +2209,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                             var kv = SIMD[DType.float32, VEC](0.0)
                             var vv = SIMD[DType.float32, VEC](0.0)
                             if active_lane:
-                                var kv_off = kv_base + kt * kv_stride + d_off
-                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
-                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                                var k_off = k_base + kt * k_stride + d_off
+                                var v_off = v_base + kt * v_stride + d_off
+                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_off).cast[DType.float32]()
+                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_off).cast[DType.float32]()
                             _dfm_flash_gqa_accum[dtype, VEC](q0, kv, vv, active_lane, m0, l0, acc0)
                             _dfm_flash_gqa_accum[dtype, VEC](q1, kv, vv, active_lane, m1, l1, acc1)
                             _dfm_flash_gqa_accum[dtype, VEC](q2, kv, vv, active_lane, m2, l2, acc2)
@@ -2199,9 +2233,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                             var kv = SIMD[DType.float32, VEC](0.0)
                             var vv = SIMD[DType.float32, VEC](0.0)
                             if active_lane:
-                                var kv_off = kv_base + k_pos * kv_stride + d_off
-                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
-                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                                var k_off = k_base + k_pos * k_stride + d_off
+                                var v_off = v_base + k_pos * v_stride + d_off
+                                kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_off).cast[DType.float32]()
+                                vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_off).cast[DType.float32]()
                             _dfm_flash_gqa_accum[dtype, VEC](q0, kv, vv, active_lane, m0, l0, acc0)
                             _dfm_flash_gqa_accum[dtype, VEC](q1, kv, vv, active_lane, m1, l1, acc1)
                             _dfm_flash_gqa_accum[dtype, VEC](q2, kv, vv, active_lane, m2, l2, acc2)
@@ -2221,9 +2256,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                     var kv = SIMD[DType.float32, VEC](0.0)
                     var vv = SIMD[DType.float32, VEC](0.0)
                     if active_lane:
-                        var kv_off = kv_base + k_pos * kv_stride + d_off
-                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, kv_off).cast[DType.float32]()
-                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, kv_off).cast[DType.float32]()
+                        var k_off = k_base + k_pos * k_stride + d_off
+                        var v_off = v_base + k_pos * v_stride + d_off
+                        kv = _dfm_load_vec[dtype, VEC, KV_ALN](k_ptr, k_off).cast[DType.float32]()
+                        vv = _dfm_load_vec[dtype, VEC, KV_ALN](v_ptr, v_off).cast[DType.float32]()
                     _dfm_flash_gqa_accum[dtype, VEC](q0, kv, vv, active_lane, m0, l0, acc0)
                     _dfm_flash_gqa_accum[dtype, VEC](q1, kv, vv, active_lane, m1, l1, acc1)
                     _dfm_flash_gqa_accum[dtype, VEC](q2, kv, vv, active_lane, m2, l2, acc2)
@@ -2596,7 +2632,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         DT: DType,
         D: Int,
         G_WARPS: Int,
-        BSHD: Bool,
+        Q_BSHD: Bool,
+        K_BSHD: Bool,
+        V_BSHD: Bool,
+        O_BSHD: Bool,
         CAUSAL: Bool,
     ](
         q_ptr: Pointer[Scalar[DT], MutAnyOrigin],
@@ -2660,8 +2699,10 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         var group = hq_i // hkv_i
         var hq_groups = hq_i // G_WARPS
         var total_bh_g = Int(b_total) * hq_groups
-        var q_row_stride = (hq_i * D) if BSHD else D
-        var kv_row_stride = (hkv_i * D) if BSHD else D
+        var q_row_stride = (hq_i * D) if Q_BSHD else D
+        var k_row_stride = (hkv_i * D) if K_BSHD else D
+        var v_row_stride = (hkv_i * D) if V_BSHD else D
+        var o_row_stride = (hq_i * D) if O_BSHD else D
 
         var lr = tid // T_PER_ROW
         var lcol = (tid % T_PER_ROW) * ELEMS_PER_T
@@ -2682,10 +2723,14 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
             var hq = hg * G_WARPS + gw
             var hkv = hq // group
 
-            var q_base = ((b * sq_i) * q_row_stride + hq * D) if BSHD else ((b * hq_i + hq) * (sq_i * D))
-            var kv_base = ((b * skv_i) * kv_row_stride + hkv * D) if BSHD else ((b * hkv_i + hkv) * (skv_i * D))
+            var q_base = ((b * sq_i) * q_row_stride + hq * D) if Q_BSHD else ((b * hq_i + hq) * (sq_i * D))
+            var k_base = ((b * skv_i) * k_row_stride + hkv * D) if K_BSHD else ((b * hkv_i + hkv) * (skv_i * D))
+            var v_base = ((b * skv_i) * v_row_stride + hkv * D) if V_BSHD else ((b * hkv_i + hkv) * (skv_i * D))
+            var o_base = ((b * sq_i) * o_row_stride + hq * D) if O_BSHD else ((b * hq_i + hq) * (sq_i * D))
             var q_off_lo = q_base + q_row_lo * q_row_stride + cb
             var q_off_hi = q_base + q_row_hi * q_row_stride + cb
+            var o_off_lo = o_base + q_row_lo * o_row_stride + cb
+            var o_off_hi = o_base + q_row_hi * o_row_stride + cb
 
             var q0 = SIMD[DT, 8](0.0)
             var q1 = SIMD[DT, 8](0.0)
@@ -2731,11 +2776,12 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
 
             var k_blk = 0
             while k_blk < k_unmasked:
-                var kg_off = kv_base + (k_blk + lr) * kv_row_stride + lcol
+                var kg_off = k_base + (k_blk + lr) * k_row_stride + lcol
+                var vg_off = v_base + (k_blk + lr) * v_row_stride + lcol
                 comptime for ci in range(V_PER_T):
                     smem.unsafe_store[width=V_W](sm_w_k + ci * V_W, k_ptr.unsafe_load[width=V_W](kg_off + ci * V_W))
                 comptime for ci in range(V_PER_T):
-                    smem.unsafe_store[width=V_W](sm_w_v + ci * V_W, v_ptr.unsafe_load[width=V_W](kg_off + ci * V_W))
+                    smem.unsafe_store[width=V_W](sm_w_v + ci * V_W, v_ptr.unsafe_load[width=V_W](vg_off + ci * V_W))
                 barrier()
 
                 var s0 = SIMD[DType.float32, 8](0.0)
@@ -2790,12 +2836,13 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
 
             while k_blk < k_limit:
                 var kg = k_blk + lr
-                var kg_off = kv_base + kg * kv_row_stride + lcol
+                var kg_off = k_base + kg * k_row_stride + lcol
+                var vg_off = v_base + kg * v_row_stride + lcol
                 if kg < skv_i:
                     comptime for ci in range(V_PER_T):
                         smem.unsafe_store[width=V_W](sm_w_k + ci * V_W, k_ptr.unsafe_load[width=V_W](kg_off + ci * V_W))
                     comptime for ci in range(V_PER_T):
-                        smem.unsafe_store[width=V_W](sm_w_v + ci * V_W, v_ptr.unsafe_load[width=V_W](kg_off + ci * V_W))
+                        smem.unsafe_store[width=V_W](sm_w_v + ci * V_W, v_ptr.unsafe_load[width=V_W](vg_off + ci * V_W))
                 else:
                     comptime for ci in range(V_PER_T):
                         smem.unsafe_store[width=V_W](sm_w_k + ci * V_W, SIMD[DT, V_W](0.0))
@@ -2860,25 +2907,25 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
             var inv_hi = (Float32(1.0) / l_hi) if (l_hi > Float32(0.0) and (l_hi - l_hi) == Float32(0.0)) else (Float32(0.0) / Float32(0.0))
             var inv_v = SIMD[DType.float32, 4](inv_lo).join(SIMD[DType.float32, 4](inv_hi))
             if q_lo_ok:
-                o_ptr.unsafe_store[width=4](q_off_lo + 0, (o0 * inv_v).cast[DT]().slice[4, offset=0]())
-                o_ptr.unsafe_store[width=4](q_off_lo + 16, (o1 * inv_v).cast[DT]().slice[4, offset=0]())
-                o_ptr.unsafe_store[width=4](q_off_lo + 32, (o2 * inv_v).cast[DT]().slice[4, offset=0]())
-                o_ptr.unsafe_store[width=4](q_off_lo + 48, (o3 * inv_v).cast[DT]().slice[4, offset=0]())
+                o_ptr.unsafe_store[width=4](o_off_lo + 0, (o0 * inv_v).cast[DT]().slice[4, offset=0]())
+                o_ptr.unsafe_store[width=4](o_off_lo + 16, (o1 * inv_v).cast[DT]().slice[4, offset=0]())
+                o_ptr.unsafe_store[width=4](o_off_lo + 32, (o2 * inv_v).cast[DT]().slice[4, offset=0]())
+                o_ptr.unsafe_store[width=4](o_off_lo + 48, (o3 * inv_v).cast[DT]().slice[4, offset=0]())
                 comptime if D == 128:
-                    o_ptr.unsafe_store[width=4](q_off_lo + 64, (o4 * inv_v).cast[DT]().slice[4, offset=0]())
-                    o_ptr.unsafe_store[width=4](q_off_lo + 80, (o5 * inv_v).cast[DT]().slice[4, offset=0]())
-                    o_ptr.unsafe_store[width=4](q_off_lo + 96, (o6 * inv_v).cast[DT]().slice[4, offset=0]())
-                    o_ptr.unsafe_store[width=4](q_off_lo + 112, (o7 * inv_v).cast[DT]().slice[4, offset=0]())
+                    o_ptr.unsafe_store[width=4](o_off_lo + 64, (o4 * inv_v).cast[DT]().slice[4, offset=0]())
+                    o_ptr.unsafe_store[width=4](o_off_lo + 80, (o5 * inv_v).cast[DT]().slice[4, offset=0]())
+                    o_ptr.unsafe_store[width=4](o_off_lo + 96, (o6 * inv_v).cast[DT]().slice[4, offset=0]())
+                    o_ptr.unsafe_store[width=4](o_off_lo + 112, (o7 * inv_v).cast[DT]().slice[4, offset=0]())
             if q_hi_ok:
-                o_ptr.unsafe_store[width=4](q_off_hi + 0, (o0 * inv_v).cast[DT]().slice[4, offset=4]())
-                o_ptr.unsafe_store[width=4](q_off_hi + 16, (o1 * inv_v).cast[DT]().slice[4, offset=4]())
-                o_ptr.unsafe_store[width=4](q_off_hi + 32, (o2 * inv_v).cast[DT]().slice[4, offset=4]())
-                o_ptr.unsafe_store[width=4](q_off_hi + 48, (o3 * inv_v).cast[DT]().slice[4, offset=4]())
+                o_ptr.unsafe_store[width=4](o_off_hi + 0, (o0 * inv_v).cast[DT]().slice[4, offset=4]())
+                o_ptr.unsafe_store[width=4](o_off_hi + 16, (o1 * inv_v).cast[DT]().slice[4, offset=4]())
+                o_ptr.unsafe_store[width=4](o_off_hi + 32, (o2 * inv_v).cast[DT]().slice[4, offset=4]())
+                o_ptr.unsafe_store[width=4](o_off_hi + 48, (o3 * inv_v).cast[DT]().slice[4, offset=4]())
                 comptime if D == 128:
-                    o_ptr.unsafe_store[width=4](q_off_hi + 64, (o4 * inv_v).cast[DT]().slice[4, offset=4]())
-                    o_ptr.unsafe_store[width=4](q_off_hi + 80, (o5 * inv_v).cast[DT]().slice[4, offset=4]())
-                    o_ptr.unsafe_store[width=4](q_off_hi + 96, (o6 * inv_v).cast[DT]().slice[4, offset=4]())
-                    o_ptr.unsafe_store[width=4](q_off_hi + 112, (o7 * inv_v).cast[DT]().slice[4, offset=4]())
+                    o_ptr.unsafe_store[width=4](o_off_hi + 64, (o4 * inv_v).cast[DT]().slice[4, offset=4]())
+                    o_ptr.unsafe_store[width=4](o_off_hi + 80, (o5 * inv_v).cast[DT]().slice[4, offset=4]())
+                    o_ptr.unsafe_store[width=4](o_off_hi + 96, (o6 * inv_v).cast[DT]().slice[4, offset=4]())
+                    o_ptr.unsafe_store[width=4](o_off_hi + 112, (o7 * inv_v).cast[DT]().slice[4, offset=4]())
 
             bh_g += bh_g_stride
     """

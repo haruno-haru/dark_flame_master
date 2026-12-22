@@ -184,8 +184,25 @@ defmodule DarkFlameMaster.Codegen.Ops do
          {:dot_fused, st} ->
            Enum.flat_map(st.epilogue.nodes, &node_math_imports(&1, all_nodes, target))
 
-         {:reduce, %{op: op, type: type}} when op in [:reduce_max, :reduce_min] ->
-           if Types.float_type?(type), do: ["isnan"], else: []
+         {:reduce, st} ->
+           red_type = Map.get(st, :reduce_type, st.type)
+
+           base =
+             if st.op in [:reduce_max, :reduce_min] and Types.float_type?(red_type),
+               do: ["isnan"],
+               else: []
+
+           extra_nodes =
+             case Map.get(st, :prologue) do
+               %{nodes: pnodes} -> pnodes
+               _ -> []
+             end ++
+               case Map.get(st, :epilogue) do
+                 %{nodes: enodes} -> enodes
+                 _ -> []
+               end
+
+           base ++ Enum.flat_map(extra_nodes, &node_math_imports(&1, all_nodes, target))
 
          {:arg_reduce, %{input_type: type}} ->
            if Types.float_type?(type), do: ["isnan"], else: []
@@ -314,6 +331,15 @@ defmodule DarkFlameMaster.Codegen.Ops do
           end
         end)
 
+      {:reduce, st} ->
+        reduce_chain_nodes(st)
+        |> Enum.flat_map(fn n ->
+          case Map.fetch(@bit_import_map, n.op) do
+            {:ok, sym} -> [sym]
+            :error -> []
+          end
+        end)
+
       {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
         Enum.flat_map(red.nodes, fn n ->
           case Map.fetch(@bit_import_map, n.op) do
@@ -351,6 +377,11 @@ defmodule DarkFlameMaster.Codegen.Ops do
             n.op == :bitcast or (n.op == :remainder and Types.float_type?(n.type))
           end)
 
+        {:reduce, st} ->
+          Enum.any?(reduce_chain_nodes(st), fn n ->
+            n.op == :bitcast or (n.op == :remainder and Types.float_type?(n.type))
+          end)
+
         {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
           Enum.any?(red.nodes, fn n ->
             n.op == :bitcast or (n.op == :remainder and Types.float_type?(n.type))
@@ -371,6 +402,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
       {:dot_fused, st} ->
         Enum.any?(st.epilogue.nodes, &ftoi_node?(&1, graph.nodes))
+
+      {:reduce, st} ->
+        Enum.any?(reduce_chain_nodes(st), &ftoi_node?(&1, graph.nodes))
 
       {kind, %{reducer: red}} when kind in [:custom_reduce, :custom_window_reduce] ->
         Enum.any?(red.nodes, &ftoi_node?(&1, red.all_nodes))
@@ -474,11 +508,17 @@ defmodule DarkFlameMaster.Codegen.Ops do
            {:dot_fused, st} ->
              Enum.flat_map(st.epilogue.nodes, &node_helpers(&1, graph.nodes))
 
-           {:reduce, %{op: :reduce_max, type: type}} ->
-             if Types.float_type?(type), do: [:fmax], else: []
+           {:reduce, st} ->
+             red_type = Map.get(st, :reduce_type, st.type)
 
-           {:reduce, %{op: :reduce_min, type: type}} ->
-             if Types.float_type?(type), do: [:fmin], else: []
+             base =
+               case st.op do
+                 :reduce_max -> if Types.float_type?(red_type), do: [:fmax], else: []
+                 :reduce_min -> if Types.float_type?(red_type), do: [:fmin], else: []
+                 _ -> []
+               end
+
+             base ++ Enum.flat_map(reduce_chain_nodes(st), &node_helpers(&1, graph.nodes))
 
            {:window_reduce, %{op: :window_max, type: type}} ->
              if Types.float_type?(type), do: [:fmax], else: []
@@ -1776,6 +1816,63 @@ defmodule DarkFlameMaster.Codegen.Ops do
     return_line = "#{body_indent}return (v_#{ep.out_node}).cast[_dtype]()"
 
     {captured_ids, Enum.join(fn_lines ++ coord_lines ++ compute_lines ++ [return_line], "\n")}
+  end
+
+  @doc """
+  Emits scalar or SIMD Mojo statements for a single-input unary prologue or epilogue chain fused
+  into a `:reduce` stage. Returns `{stmts_string, out_var_name}`.
+  """
+  def emit_unary_chain_stmts(chain, all_nodes, in_expr, var_prefix, indent, width \\ nil) do
+    scope_ids = MapSet.new(chain.nodes, & &1.id)
+    in_id = chain.in_node
+    ref_fn = fn id -> "#{var_prefix}#{id}" end
+    buf_fn = fn _id -> raise ArgumentError, "unexpected buffer load in unary reduce chain" end
+
+    in_stmt = "#{indent}var #{var_prefix}#{in_id} = #{in_expr}"
+
+    node_stmts =
+      Enum.map(chain.nodes, fn node ->
+        expr =
+          case node.op do
+            :broadcast ->
+              [cid] = node.args
+              child = Map.fetch!(all_nodes, cid)
+
+              cond do
+                child.op == :constant ->
+                  lit(child.value, node.type, width)
+
+                cid == in_id or MapSet.member?(scope_ids, cid) ->
+                  ref_fn.(cid)
+
+                true ->
+                  raise ArgumentError, "unsupported broadcast in unary reduce chain"
+              end
+
+            _ ->
+              emit_node_expr(node, all_nodes, width, "0", ref_fn, buf_fn)
+          end
+
+        "#{indent}var #{var_prefix}#{node.id} = #{expr}"
+      end)
+
+    {Enum.join([in_stmt | node_stmts], "\n"), ref_fn.(chain.out_node)}
+  end
+
+  defp reduce_chain_nodes(st) do
+    p =
+      case Map.get(st, :prologue) do
+        %{nodes: nodes} -> nodes
+        _ -> []
+      end
+
+    e =
+      case Map.get(st, :epilogue) do
+        %{nodes: nodes} -> nodes
+        _ -> []
+      end
+
+    p ++ e
   end
 
   @doc """

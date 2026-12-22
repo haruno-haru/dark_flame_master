@@ -891,7 +891,17 @@ defmodule DarkFlameMasterTest do
 
       assert Enum.any?(
                shd_graph.stages,
-               &match?({:flash_attention, %{layout: :shd, mask_kind: :causal}}, &1)
+               &match?(
+                 {:flash_attention,
+                  %{
+                    q_layout: :shd,
+                    k_layout: :shd,
+                    v_layout: :shd,
+                    o_layout: :shd,
+                    mask_kind: :causal
+                  }},
+                 &1
+               )
              )
 
       refute Enum.any?(shd_graph.stages, &match?({:transpose, _}, &1))
@@ -925,7 +935,10 @@ defmodule DarkFlameMasterTest do
           device: :gpu
         )
 
-      assert [{:flash_attention, %{layout: :hsd, mask_kind: :none}}] = bidir_graph.stages
+      assert [
+               {:flash_attention,
+                %{q_layout: :hsd, v_layout: :hsd, o_layout: :hsd, mask_kind: :none}}
+             ] = bidir_graph.stages
 
       assert_all_close(
         eval_dfm(sdpa_bidir, [qh, kth, vh], device: :gpu),

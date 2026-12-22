@@ -315,7 +315,10 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
                   kv_heads: 16,
                   seq: 64,
                   kv_seq: 64,
-                  layout: :bhsd,
+                  q_layout: :bhsd,
+                  k_layout: :bhsd,
+                  v_layout: :bhsd,
+                  o_layout: :bhsd,
                   mask_kind: :causal
                 }}
              ] = g_mha.stages
@@ -327,7 +330,16 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
       assert [
                {:flash_attention,
-                %{batch: 2, heads: 16, kv_heads: 16, layout: :bshd, mask_kind: :causal}}
+                %{
+                  batch: 2,
+                  heads: 16,
+                  kv_heads: 16,
+                  q_layout: :bshd,
+                  k_layout: :bshd,
+                  v_layout: :bshd,
+                  o_layout: :bshd,
+                  mask_kind: :causal
+                }}
              ] = g_bshd.stages
 
       # 4D GQA repeat_kv completely absorbs repeat broadcasts
@@ -335,7 +347,16 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
       assert [
                {:flash_attention,
-                %{batch: 2, heads: 16, kv_heads: 4, layout: :bhsd, mask_kind: :causal}}
+                %{
+                  batch: 2,
+                  heads: 16,
+                  kv_heads: 4,
+                  q_layout: :bhsd,
+                  k_layout: :bhsd,
+                  v_layout: :bhsd,
+                  o_layout: :bhsd,
+                  mask_kind: :causal
+                }}
              ] = g_gqa.stages
 
       # 4D GQA BSHD absorbs both repeat_kv and all 4 transposes
@@ -348,7 +369,16 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
       assert [
                {:flash_attention,
-                %{batch: 2, heads: 16, kv_heads: 4, layout: :bshd, mask_kind: :causal}}
+                %{
+                  batch: 2,
+                  heads: 16,
+                  kv_heads: 4,
+                  q_layout: :bshd,
+                  k_layout: :bshd,
+                  v_layout: :bshd,
+                  o_layout: :bshd,
+                  mask_kind: :causal
+                }}
              ] = g_gqa_bs.stages
 
       # Bumblebee direct-BSHD Nx.dot(..., [0, 2]) + BSHD repeat_kv fuses zero-transpose
@@ -363,8 +393,10 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
                   batch: 2,
                   heads: 16,
                   kv_heads: 4,
-                  layout: :bshd,
+                  q_layout: :bshd,
                   k_layout: :bshd,
+                  v_layout: :bshd,
+                  o_layout: :bshd,
                   mask_kind: :causal
                 }}
              ] = g_bb.stages
@@ -378,7 +410,10 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
                   batch: 2,
                   heads: 16,
                   kv_heads: 4,
-                  layout: :bhsd,
+                  q_layout: :bhsd,
+                  k_layout: :bhsd,
+                  v_layout: :bhsd,
+                  o_layout: :bhsd,
                   mask_kind: :causal,
                   out_shape: {2, 16, 64, 64}
                 }}
@@ -831,7 +866,17 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
           device: :gpu
         )
 
-      assert [{:flash_attention, %{heads: 40, kv_heads: 8, layout: :bshd}}] = g_bshd.stages
+      assert [
+               {:flash_attention,
+                %{
+                  heads: 40,
+                  kv_heads: 8,
+                  q_layout: :bshd,
+                  k_layout: :bshd,
+                  v_layout: :bshd,
+                  o_layout: :bshd
+                }}
+             ] = g_bshd.stages
 
       out_bshd =
         Nx.Defn.jit_apply(&gqa_4d_bshd_repeat_causal/3, [q_bshd, k_bshd, v_bshd],
@@ -894,7 +939,16 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
       assert [
                {:flash_attention,
-                %{batch: 2, heads: 8, kv_heads: 2, layout: :bhsd, mask_kind: :causal}}
+                %{
+                  batch: 2,
+                  heads: 8,
+                  kv_heads: 2,
+                  q_layout: :bhsd,
+                  k_layout: :bhsd,
+                  v_layout: :bhsd,
+                  o_layout: :bhsd,
+                  mask_kind: :causal
+                }}
              ] = g_bhsd.stages
 
       src_bhsd = Codegen.CPU.generate(g_bhsd)
@@ -909,7 +963,16 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
       assert [
                {:flash_attention,
-                %{batch: 2, heads: 8, kv_heads: 2, layout: :bshd, mask_kind: :causal}}
+                %{
+                  batch: 2,
+                  heads: 8,
+                  kv_heads: 2,
+                  q_layout: :bshd,
+                  k_layout: :bshd,
+                  v_layout: :bshd,
+                  o_layout: :bshd,
+                  mask_kind: :causal
+                }}
              ] = g_bshd.stages
 
       q_dec = Nx.template({1, 16, 1, 128}, :bf16)
@@ -936,7 +999,16 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         {k, key} = rand_normal(key, 0.0, 0.35, {2, 4, 32, 64}, dt)
         {v, key} = rand_normal(key, 0.0, 0.35, {2, 4, 32, 64}, dt)
 
-        assert [{:flash_attention, %{layout: :bhsd, k_layout: :bhsd, mask_kind: :causal}}] =
+        assert [
+                 {:flash_attention,
+                  %{
+                    q_layout: :bhsd,
+                    k_layout: :bhsd,
+                    v_layout: :bhsd,
+                    o_layout: :bhsd,
+                    mask_kind: :causal
+                  }}
+               ] =
                  DarkFlameMaster.to_graph(&mha_4d_bhsd_causal/3, [q, k, v], device: :cpu).stages
 
         out_bhsd =
@@ -949,7 +1021,16 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
 
         kt = Nx.transpose(k, axes: [0, 1, 3, 2])
 
-        assert [{:flash_attention, %{layout: :bhsd, k_layout: :bhds, mask_kind: :none}}] =
+        assert [
+                 {:flash_attention,
+                  %{
+                    q_layout: :bhsd,
+                    k_layout: :bhds,
+                    v_layout: :bhsd,
+                    o_layout: :bhsd,
+                    mask_kind: :none
+                  }}
+               ] =
                  DarkFlameMaster.to_graph(&mha_4d_bhsd_bidir/3, [q, kt, v], device: :cpu).stages
 
         out_bidir =
@@ -964,7 +1045,16 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         k_bs = Nx.transpose(k, axes: [0, 2, 1, 3])
         v_bs = Nx.transpose(v, axes: [0, 2, 1, 3])
 
-        assert [{:flash_attention, %{layout: :bshd, k_layout: :bshd, mask_kind: :causal}}] =
+        assert [
+                 {:flash_attention,
+                  %{
+                    q_layout: :bshd,
+                    k_layout: :bshd,
+                    v_layout: :bshd,
+                    o_layout: :bshd,
+                    mask_kind: :causal
+                  }}
+               ] =
                  DarkFlameMaster.to_graph(&mha_4d_bshd_causal/3, [q_bs, k_bs, v_bs], device: :cpu).stages
 
         out_bshd =

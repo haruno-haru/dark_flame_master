@@ -422,7 +422,17 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
     assert Enum.any?(
              graph.stages,
-             &match?({:flash_attention, %{layout: :shd, mask_kind: :causal}}, &1)
+             &match?(
+               {:flash_attention,
+                %{
+                  q_layout: :shd,
+                  k_layout: :shd,
+                  v_layout: :shd,
+                  o_layout: :shd,
+                  mask_kind: :causal
+                }},
+               &1
+             )
            )
 
     compiled = DarkFlameMaster.compile(&llama_block/2, [x_tmpl, weights], device: :gpu)
@@ -497,7 +507,10 @@ defmodule DarkFlameMaster.DynamicDimsTest do
 
     assert Enum.any?(
              g_causal.stages,
-             &match?({:flash_attention, %{layout: :hsd, mask_kind: :causal}}, &1)
+             &match?(
+               {:flash_attention, %{q_layout: :hsd, o_layout: :hsd, mask_kind: :causal}},
+               &1
+             )
            )
 
     c_causal =

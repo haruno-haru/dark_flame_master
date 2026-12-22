@@ -74,8 +74,8 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
     quant_dense_ops_cpu: "c0c6e09a11557f98a968255c3d48d38095020df2948d61f08c8c47cd3b9a4049",
     moe_router_and_gather_qmm_decode_cpu:
       "ad38cfd1515035666b9d6dc53ac3ea5c95a58019625f5ae05c55f8e471a3236c",
-    qwen3_prefill_cpu: "fdaac9a39f4a717f1b3ec0add96d979e9be465d288f5d04e8027a1be240f10d0",
-    qwen3_decode_cpu: "8f69d97060a047ea8ec1548811eb4de76781c8c31c85ccc1b67bf2aae8fe5e07",
+    qwen3_prefill_cpu: "cc90801fde6b80db3d2ee3eb822e64fc3898ed6f6f092fabf2158f1909128446",
+    qwen3_decode_cpu: "9d33021642e9720094d0329122c9f152127e53dad077c82704a36970ee0c4367",
     qwen3_lm_head_cpu: "4b0a1217a336e80f3cc80bf48e16410d6736bf79176fa3b76de843aa950eaafd",
     repeated_4layer_mlp_dedup_cpu:
       "3cc8b16549de935dc0dc33846fef8e4deee1b2e1a25201c87f36801e71d3bdc9",

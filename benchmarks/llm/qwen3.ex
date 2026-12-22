@@ -551,7 +551,8 @@ defmodule Benchmarks.LLM.Qwen3 do
 
     fa_layouts =
       for {:flash_attention, st} <- graph.stages do
-        {st.layout, st.mask_kind, st.heads, st.kv_heads}
+        {{st.q_layout, st.k_layout, st.v_layout, st.o_layout}, st.mask_kind, st.heads,
+         st.kv_heads}
       end
 
     plan = Donation.plan(graph)
@@ -614,8 +615,10 @@ defmodule Benchmarks.LLM.Qwen3 do
       raise "#{name} fusion audit failed: expected #{2 * n_layers} residual-fused :quant_matmul, got #{summary.qmm_with_res}"
     end
 
-    unless Enum.all?(summary.fa_layouts, fn {layout, _, _, _} -> layout == :bshd end) do
-      raise "#{name} fusion audit failed: expected :bshd FlashAttention layout, got #{inspect(summary.fa_layouts)}"
+    unless Enum.all?(summary.fa_layouts, fn {layouts, _, _, _} ->
+             layouts == {:bshd, :bshd, :bshd, :bshd}
+           end) do
+      raise "#{name} fusion audit failed: expected {:bshd, :bshd, :bshd, :bshd} FlashAttention layout, got #{inspect(summary.fa_layouts)}"
     end
 
     unless summary.all_donated? do

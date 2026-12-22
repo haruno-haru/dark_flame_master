@@ -255,7 +255,15 @@ defmodule DarkFlameMaster.GeneralizedTransformerFusionsTest do
                g_gqa.stages,
                &match?(
                  {:flash_attention,
-                  %{layout: :bshd, heads: 4, kv_heads: 2, mask_kind: :bias_mask}},
+                  %{
+                    q_layout: :bshd,
+                    k_layout: :bshd,
+                    v_layout: :bshd,
+                    o_layout: :bshd,
+                    heads: 4,
+                    kv_heads: 2,
+                    mask_kind: :bias_mask
+                  }},
                  &1
                )
              )
@@ -272,7 +280,17 @@ defmodule DarkFlameMaster.GeneralizedTransformerFusionsTest do
 
       assert Enum.any?(
                g_causal_fin.stages,
-               &match?({:flash_attention, %{layout: :bshd, mask_kind: :bias_mask}}, &1)
+               &match?(
+                 {:flash_attention,
+                  %{
+                    q_layout: :bshd,
+                    k_layout: :bshd,
+                    v_layout: :bshd,
+                    o_layout: :bshd,
+                    mask_kind: :bias_mask
+                  }},
+                 &1
+               )
              )
 
       check_both_or_cpu(&FusionOps.pure_causal_additive_fa/3, [q, k4, v4], 1.0e-4, :cpu)
@@ -282,7 +300,17 @@ defmodule DarkFlameMaster.GeneralizedTransformerFusionsTest do
 
       assert Enum.any?(
                g_causal.stages,
-               &match?({:flash_attention, %{layout: :bshd, mask_kind: :causal}}, &1)
+               &match?(
+                 {:flash_attention,
+                  %{
+                    q_layout: :bshd,
+                    k_layout: :bshd,
+                    v_layout: :bshd,
+                    o_layout: :bshd,
+                    mask_kind: :causal
+                  }},
+                 &1
+               )
              )
 
       check_both_or_cpu(&FusionOps.pure_causal_neginf_additive_fa/3, [q, k4, v4], 1.0e-4, :cpu)
@@ -506,7 +534,8 @@ defmodule DarkFlameMaster.GeneralizedTransformerFusionsTest do
     assert Enum.any?(
              g_r3_dec.stages,
              &match?(
-               {:flash_attention, %{layout: :hsd, mask_kind: :bias_mask, mask_mode: :head_col}},
+               {:flash_attention,
+                %{q_layout: :hsd, o_layout: :hsd, mask_kind: :bias_mask, mask_mode: :head_col}},
                &1
              )
            )

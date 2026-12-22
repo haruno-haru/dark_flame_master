@@ -436,10 +436,8 @@ defmodule DarkFlameMaster.Graph do
         red_size =
           st.axes |> Enum.map(&Enum.at(in_dims, &1)) |> Enum.reduce(1, &SymDim.mul(&2, &1))
 
-        min_red = if target == :cpu, do: 0, else: 1
-
         if not SymDim.static_int?(red_size) and not SymDim.always_positive?(red_size),
-          do: [{:gte, red_size, min_red, "Reduction axis size must be >= #{min_red}"}],
+          do: [{:gte, red_size, 0, "Reduction axis size must be >= 0"}],
           else: []
 
       {:fft, st} ->
@@ -9868,22 +9866,51 @@ defmodule DarkFlameMaster.Graph do
       scale = (sm.scale || 1.0) * (pre_scale || 1.0)
       fa_size = SymDim.mul(SymDim.mul(SymDim.mul(b, h_q), s_q), d)
 
-      # For 4D: optionally absorb repeat_kv (GQA/MQA) on K and V in BHSD layout
+      # For 4D: optionally absorb repeat_kv (GQA/MQA) on K and V in BHSD layout,
+      # verifying no dropped producer output is still referenced by Q, mask, outputs, or surviving stages.
       {k_id, v_id, h_kv, rep_drop_idxs, rep_drop_temps} =
         if rank_kind == :d4 and k_layout == :bhsd do
-          try_absorb_repeat_kv(
-            indexed,
-            nodes,
-            qk_dot.rhs,
-            pv_dot.rhs,
-            b,
-            h_q,
-            s_kv,
-            d,
-            :bhsd,
-            output_ids,
-            consumers
-          )
+          {rk, rv, rh_kv, r_idxs, r_temps} =
+            try_absorb_repeat_kv(
+              indexed,
+              nodes,
+              qk_dot.rhs,
+              pv_dot.rhs,
+              b,
+              h_q,
+              s_kv,
+              d,
+              :bhsd,
+              output_ids,
+              consumers
+            )
+
+          if r_idxs != [] do
+            bhsd_drop_idx_set =
+              MapSet.new(
+                pre_drop_idxs ++
+                  post_drop_idxs ++ mask_drop_idxs ++ r_idxs ++ [qk_idx, sm_idx, pv_idx]
+              )
+
+            bhsd_kept_inputs =
+              [qk_dot.lhs, rk, rv, mask_node]
+              |> Enum.reject(&is_nil/1)
+              |> MapSet.new()
+
+            if safe_drop_repeat_kv?(
+                 indexed,
+                 r_idxs,
+                 bhsd_drop_idx_set,
+                 bhsd_kept_inputs,
+                 output_ids
+               ) do
+              {rk, rv, rh_kv, r_idxs, r_temps}
+            else
+              {qk_dot.rhs, pv_dot.rhs, h_kv_dot, [], []}
+            end
+          else
+            {qk_dot.rhs, pv_dot.rhs, h_kv_dot, [], []}
+          end
         else
           {qk_dot.rhs, pv_dot.rhs, h_kv_dot, [], []}
         end
@@ -9928,121 +9955,124 @@ defmodule DarkFlameMaster.Graph do
             shape5_drop_temps ++ [qk_dot.out_node, sm.out_node]
         )
 
-      case try_absorb_layout_transposes(
-             rank_kind,
-             indexed,
-             q_id,
-             k_id,
-             v_id,
-             out_node,
-             out_shape,
-             rep_idx,
-             b,
-             h_q,
-             h_kv,
-             s_q,
-             s_kv,
-             d,
-             k_layout,
-             output_ids,
-             consumers
-           ) do
-        {:ok, abs_layout, q_in, k_in, v_in, final_out, final_shape, final_rep_idx, tr_drop_idxs,
-         tr_drop_temps} ->
-          # Also absorb Bumblebee-style BSHD repeat_kv performed BEFORE transpose([0, 2, 1, 3])
-          {final_k, final_v, final_h_kv, bshd_rep_idxs, bshd_rep_temps} =
-            if abs_layout == :bshd and h_kv == h_q do
-              try_absorb_repeat_kv(
-                indexed,
-                nodes,
-                k_in,
-                v_in,
-                b,
-                h_q,
-                s_kv,
-                d,
-                :bshd,
-                output_ids,
-                consumers
-              )
+      {q_layout_out, k_layout_out, v_layout_out, o_layout_out, q_in, k_in, v_in, final_out,
+       final_shape, final_rep_idx, tr_drop_idxs, tr_drop_temps} =
+        try_absorb_layout_transposes(
+          rank_kind,
+          indexed,
+          q_id,
+          k_id,
+          v_id,
+          out_node,
+          out_shape,
+          rep_idx,
+          b,
+          h_q,
+          h_kv,
+          s_q,
+          s_kv,
+          d,
+          k_layout,
+          output_ids,
+          consumers,
+          base_drop_idxs,
+          mask_node
+        )
+
+      # Also absorb Bumblebee-style BSHD repeat_kv performed BEFORE transpose([0, 2, 1, 3]).
+      # Only safe when BOTH K and V transposes were actually dropped AND no surviving stage
+      # references any temp dropped by repeat_kv absorption.
+      tr_drop_set = MapSet.new(tr_drop_temps)
+
+      {final_k, final_v, final_h_kv, bshd_rep_idxs, bshd_rep_temps} =
+        if k_layout_out == :bshd and v_layout_out == :bshd and h_kv == h_q and
+             MapSet.member?(tr_drop_set, k_id) and MapSet.member?(tr_drop_set, v_id) do
+          {rk, rv, rh_kv, r_idxs, r_temps} =
+            try_absorb_repeat_kv(
+              indexed,
+              nodes,
+              k_in,
+              v_in,
+              b,
+              h_q,
+              s_kv,
+              d,
+              :bshd,
+              output_ids,
+              consumers
+            )
+
+          if r_idxs != [] do
+            drop_idx_set =
+              MapSet.new(base_drop_idxs ++ tr_drop_idxs ++ r_idxs ++ [rep_idx, final_rep_idx])
+
+            kept_fa_inputs =
+              [q_in, rk, rv, mask_node]
+              |> Enum.reject(&is_nil/1)
+              |> MapSet.new()
+
+            if safe_drop_repeat_kv?(indexed, r_idxs, drop_idx_set, kept_fa_inputs, output_ids) do
+              {rk, rv, rh_kv, r_idxs, r_temps}
             else
               {k_in, v_in, h_kv, [], []}
             end
+          else
+            {k_in, v_in, h_kv, [], []}
+          end
+        else
+          {k_in, v_in, h_kv, [], []}
+        end
 
-          fused =
-            {:flash_attention,
-             %{
-               id: final_rep_idx,
-               out_node: final_out,
-               layout: abs_layout,
-               k_layout: abs_layout,
-               q: q_in,
-               k: final_k,
-               v: final_v,
-               batch: b,
-               heads: h_q,
-               kv_heads: final_h_kv,
-               seq: s_q,
-               kv_seq: s_kv,
-               head_dim: d,
-               scale: scale * 1.0,
-               mask_kind: mask_kind,
-               mask: mask_node,
-               mask_type: mask_type,
-               mask_shape: mask_shape,
-               mask_mode: mask_mode_out,
-               mask_batched?: mask_batched?,
-               out_shape: final_shape,
-               type: fa_type,
-               size: fa_size
-             }}
+      fused =
+        {:flash_attention,
+         %{
+           id: final_rep_idx,
+           out_node: final_out,
+           q_layout: q_layout_out,
+           k_layout: k_layout_out,
+           v_layout: v_layout_out,
+           o_layout: o_layout_out,
+           q: q_in,
+           k: final_k,
+           v: final_v,
+           batch: b,
+           heads: h_q,
+           kv_heads: final_h_kv,
+           seq: s_q,
+           kv_seq: s_kv,
+           head_dim: d,
+           scale: scale * 1.0,
+           mask_kind: mask_kind,
+           mask: mask_node,
+           mask_type: mask_type,
+           mask_shape: mask_shape,
+           mask_mode: mask_mode_out,
+           mask_batched?: mask_batched?,
+           out_shape: final_shape,
+           type: fa_type,
+           size: fa_size
+         }}
 
-          %{
-            indices: Enum.uniq(base_drop_idxs ++ tr_drop_idxs ++ bshd_rep_idxs ++ [rep_idx]),
-            replace_idx: final_rep_idx,
-            stage: fused,
-            drop_temps:
-              Enum.uniq(base_drop_temps ++ tr_drop_temps ++ bshd_rep_temps ++ [out_node])
-          }
+      o_absorbed? = final_rep_idx != rep_idx
 
-        :none ->
-          base_layout = if rank_kind == :d3, do: :hsd, else: :bhsd
+      drop_idxs =
+        (base_drop_idxs ++
+           tr_drop_idxs ++ bshd_rep_idxs ++ if(o_absorbed?, do: [rep_idx], else: []))
+        |> Enum.uniq()
+        |> Enum.reject(&(&1 == final_rep_idx))
 
-          fused =
-            {:flash_attention,
-             %{
-               id: rep_idx,
-               out_node: out_node,
-               layout: base_layout,
-               k_layout: k_layout,
-               q: q_id,
-               k: k_id,
-               v: v_id,
-               batch: b,
-               heads: h_q,
-               kv_heads: h_kv,
-               seq: s_q,
-               kv_seq: s_kv,
-               head_dim: d,
-               scale: scale * 1.0,
-               mask_kind: mask_kind,
-               mask: mask_node,
-               mask_type: mask_type,
-               mask_shape: mask_shape,
-               mask_mode: mask_mode_out,
-               mask_batched?: mask_batched?,
-               out_shape: out_shape,
-               type: fa_type,
-               size: fa_size
-             }}
+      drop_temps =
+        (base_drop_temps ++
+           tr_drop_temps ++ bshd_rep_temps ++ if(o_absorbed?, do: [out_node], else: []))
+        |> Enum.uniq()
+        |> Enum.reject(&(&1 == final_out))
 
-          %{
-            indices: Enum.reject(base_drop_idxs, &(&1 == rep_idx)),
-            replace_idx: rep_idx,
-            stage: fused,
-            drop_temps: Enum.reject(base_drop_temps, &(&1 == out_node))
-          }
-      end
+      %{
+        indices: drop_idxs,
+        replace_idx: final_rep_idx,
+        stage: fused,
+        drop_temps: drop_temps
+      }
     else
       _ -> nil
     end
@@ -10354,6 +10384,28 @@ defmodule DarkFlameMaster.Graph do
       st.type == t and st.lhs_type == t and st.rhs_type == t
   end
 
+  defp safe_drop_repeat_kv?(indexed, r_idxs, drop_idx_set, kept_fa_inputs, output_ids) do
+    r_idx_set = MapSet.new(r_idxs)
+
+    dropped_out_ids =
+      Enum.reduce(indexed, MapSet.new(), fn {stage, idx}, acc ->
+        if MapSet.member?(r_idx_set, idx) do
+          Enum.reduce(stage_output_ids(stage), acc, &MapSet.put(&2, &1))
+        else
+          acc
+        end
+      end)
+
+    Enum.all?(dropped_out_ids, fn tid ->
+      not MapSet.member?(output_ids, tid) and
+        not MapSet.member?(kept_fa_inputs, tid)
+    end) and
+      not Enum.any?(indexed, fn {stage, idx} ->
+        not MapSet.member?(drop_idx_set, idx) and
+          Enum.any?(stage_input_ids(stage), &MapSet.member?(dropped_out_ids, &1))
+      end)
+  end
+
   defp try_absorb_repeat_kv(
          indexed,
          nodes,
@@ -10431,7 +10483,7 @@ defmodule DarkFlameMaster.Graph do
        ) do
     {exp_shape, _mqa_raw_shape, _, _} = repeat_kv_shapes(k_layout, b, h_q, 1, h_q, s_kv, d)
 
-    if not MapSet.member?(output_ids, id) and Map.get(consumers, id, 0) == req_consumers do
+    if not MapSet.member?(output_ids, id) and Map.get(consumers, id, 0) in 1..req_consumers do
       {bcast_stage_id, va_out_idxs} = unwrap_view_alias_chain(indexed, id, output_ids, consumers)
 
       case find_stage_producing(indexed, bcast_stage_id) do
@@ -11295,7 +11347,7 @@ defmodule DarkFlameMaster.Graph do
          k_id,
          v_id,
          out_node,
-         _out_shape,
+         out_shape,
          rep_idx,
          1,
          h,
@@ -11305,33 +11357,36 @@ defmodule DarkFlameMaster.Graph do
          d,
          k_layout,
          output_ids,
-         consumers
+         consumers,
+         base_drop_idxs,
+         mask_node
        ) do
     k_axes = if k_layout == :hsd, do: [1, 0, 2], else: [1, 2, 0]
-    kv_shared? = k_id == v_id
-    kv_req = if kv_shared?, do: 2, else: 1
 
-    with true <- not MapSet.member?(output_ids, q_id),
-         true <- not MapSet.member?(output_ids, k_id),
-         true <- not MapSet.member?(output_ids, v_id),
-         true <- not MapSet.member?(output_ids, out_node),
-         true <- Map.get(consumers, q_id, 0) == 1,
-         true <- Map.get(consumers, k_id, 0) == kv_req,
-         true <- Map.get(consumers, v_id, 0) == kv_req,
-         true <- Map.get(consumers, out_node, 0) == 1,
-         {{:transpose, %{input_shape: {^s_q, ^h, ^d}, axes: [1, 0, 2]} = q_tr}, q_idx} <-
-           find_stage_producing(indexed, q_id),
-         {{:transpose, %{input_shape: {^s_kv, ^h, ^d}, axes: ^k_axes} = k_tr}, k_idx} <-
-           find_stage_producing(indexed, k_id),
-         {{:transpose, %{input_shape: {^s_kv, ^h, ^d}, axes: [1, 0, 2]} = v_tr}, v_idx} <-
-           find_stage_producing(indexed, v_id),
-         {{:transpose, %{input_shape: {^h, ^s_q, ^d}, axes: [1, 0, 2]} = o_tr}, o_idx} <-
-           find_sole_consumer_stage(indexed, out_node, rep_idx) do
-      {:ok, :shd, q_tr.input, k_tr.input, v_tr.input, o_tr.out_node, o_tr.out_shape, o_idx,
-       Enum.uniq([q_idx, k_idx, v_idx]), Enum.uniq([q_tr.out_node, k_tr.out_node, v_tr.out_node])}
-    else
-      _ -> :none
-    end
+    absorb_per_tensor_transposes(
+      indexed,
+      :hsd,
+      :shd,
+      k_layout,
+      q_id,
+      {s_q, h, d},
+      [1, 0, 2],
+      k_id,
+      {s_kv, h, d},
+      k_axes,
+      v_id,
+      {s_kv, h, d},
+      [1, 0, 2],
+      out_node,
+      out_shape,
+      {h, s_q, d},
+      [1, 0, 2],
+      rep_idx,
+      output_ids,
+      consumers,
+      base_drop_idxs,
+      mask_node
+    )
   end
 
   defp try_absorb_layout_transposes(
@@ -11351,38 +11406,134 @@ defmodule DarkFlameMaster.Graph do
          d,
          k_layout,
          output_ids,
-         consumers
+         consumers,
+         base_drop_idxs,
+         mask_node
        )
        when rank_kind in [:d4, :d5] do
-    k_axes = if k_layout == :bhsd, do: [0, 2, 1, 3], else: [0, 2, 3, 1]
-    kv_shared? = k_id == v_id
-    kv_req = if kv_shared?, do: 2, else: 1
+    if out_shape == {b, h_q, s_q, d} do
+      k_axes = if k_layout == :bhsd, do: [0, 2, 1, 3], else: [0, 2, 3, 1]
 
-    with true <- out_shape == {b, h_q, s_q, d},
-         true <- not MapSet.member?(output_ids, q_id),
-         true <- not MapSet.member?(output_ids, k_id),
-         true <- not MapSet.member?(output_ids, v_id),
-         true <- not MapSet.member?(output_ids, out_node),
-         true <- Map.get(consumers, q_id, 0) == 1,
-         true <- Map.get(consumers, k_id, 0) == kv_req,
-         true <- Map.get(consumers, v_id, 0) == kv_req,
-         true <- Map.get(consumers, out_node, 0) == 1,
-         {{:transpose, %{input_shape: {^b, ^s_q, ^h_q, ^d}, axes: [0, 2, 1, 3]} = q_tr}, q_idx} <-
-           find_stage_producing(indexed, q_id),
-         {{:transpose, %{input_shape: {^b, ^s_kv, ^h_kv, ^d}, axes: ^k_axes} = k_tr}, k_idx} <-
-           find_stage_producing(indexed, k_id),
-         {{:transpose, %{input_shape: {^b, ^s_kv, ^h_kv, ^d}, axes: [0, 2, 1, 3]} = v_tr}, v_idx} <-
-           find_stage_producing(indexed, v_id),
-         {{:transpose, %{input_shape: {^b, ^h_q, ^s_q, ^d}, axes: [0, 2, 1, 3]} = o_tr}, o_idx} <-
-           find_sole_consumer_stage(indexed, out_node, rep_idx) do
-      {:ok, :bshd, q_tr.input, k_tr.input, v_tr.input, o_tr.out_node, o_tr.out_shape, o_idx,
-       Enum.uniq([q_idx, k_idx, v_idx]), Enum.uniq([q_tr.out_node, k_tr.out_node, v_tr.out_node])}
+      absorb_per_tensor_transposes(
+        indexed,
+        :bhsd,
+        :bshd,
+        k_layout,
+        q_id,
+        {b, s_q, h_q, d},
+        [0, 2, 1, 3],
+        k_id,
+        {b, s_kv, h_kv, d},
+        k_axes,
+        v_id,
+        {b, s_kv, h_kv, d},
+        [0, 2, 1, 3],
+        out_node,
+        out_shape,
+        {b, h_q, s_q, d},
+        [0, 2, 1, 3],
+        rep_idx,
+        output_ids,
+        consumers,
+        base_drop_idxs,
+        mask_node
+      )
     else
-      _ -> :none
+      {:bhsd, k_layout, :bhsd, :bhsd, q_id, k_id, v_id, out_node, out_shape, rep_idx, [], []}
     end
   end
 
-  defp try_absorb_layout_transposes(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _), do: :none
+  defp absorb_per_tensor_transposes(
+         indexed,
+         base_layout,
+         abs_layout,
+         k_base_layout,
+         q_id,
+         q_in_shape,
+         q_axes,
+         k_id,
+         k_in_shape,
+         k_axes,
+         v_id,
+         v_in_shape,
+         v_axes,
+         out_node,
+         out_shape,
+         o_in_shape,
+         o_axes,
+         rep_idx,
+         output_ids,
+         consumers,
+         base_drop_idxs,
+         mask_node
+       ) do
+    {q_layout, q_in, q_abs} =
+      match_input_layout_transpose(indexed, q_id, q_in_shape, q_axes, base_layout, abs_layout)
+
+    {k_layout, k_in, k_abs} =
+      match_input_layout_transpose(indexed, k_id, k_in_shape, k_axes, k_base_layout, abs_layout)
+
+    {v_layout, v_in, v_abs} =
+      match_input_layout_transpose(indexed, v_id, v_in_shape, v_axes, base_layout, abs_layout)
+
+    {o_layout, final_out, final_shape, final_rep_idx} =
+      if not MapSet.member?(output_ids, out_node) and Map.get(consumers, out_node, 0) == 1 do
+        case find_sole_consumer_stage(indexed, out_node, rep_idx) do
+          {{:transpose, %{input_shape: ^o_in_shape, axes: ^o_axes} = o_tr}, o_idx} ->
+            {abs_layout, o_tr.out_node, o_tr.out_shape, o_idx}
+
+          _ ->
+            {base_layout, out_node, out_shape, rep_idx}
+        end
+      else
+        {base_layout, out_node, out_shape, rep_idx}
+      end
+
+    abs_refs = Enum.reject([q_abs, k_abs, v_abs], &is_nil/1)
+    replaced_idxs = MapSet.new([rep_idx, final_rep_idx | base_drop_idxs])
+
+    fa_kept_inputs =
+      [q_in, k_in, v_in, mask_node]
+      |> Enum.reject(&is_nil/1)
+      |> MapSet.new()
+
+    surviving_reads =
+      Enum.reduce(indexed, MapSet.new(), fn {stage, idx}, acc ->
+        if MapSet.member?(replaced_idxs, idx) do
+          acc
+        else
+          stage
+          |> stage_input_ids()
+          |> Enum.reduce(acc, &MapSet.put(&2, &1))
+        end
+      end)
+
+    {drop_idxs, drop_temps} =
+      abs_refs
+      |> Enum.uniq_by(&elem(&1, 0))
+      |> Enum.reduce({[], []}, fn {tid, tidx}, {idxs, tmps} ->
+        if not MapSet.member?(output_ids, tid) and
+             not MapSet.member?(fa_kept_inputs, tid) and
+             not MapSet.member?(surviving_reads, tid) do
+          {[tidx | idxs], [tid | tmps]}
+        else
+          {idxs, tmps}
+        end
+      end)
+
+    {q_layout, k_layout, v_layout, o_layout, q_in, k_in, v_in, final_out, final_shape,
+     final_rep_idx, Enum.uniq(drop_idxs), Enum.uniq(drop_temps)}
+  end
+
+  defp match_input_layout_transpose(indexed, tid, in_shape, axes, base_layout, abs_layout) do
+    case find_stage_producing(indexed, tid) do
+      {{:transpose, %{input_shape: ^in_shape, axes: ^axes} = tr}, idx} ->
+        {abs_layout, tr.input, {tid, idx}}
+
+      _ ->
+        {base_layout, tid, nil}
+    end
+  end
 
   ## Scalar Constant Folding Helpers
 
@@ -11797,6 +11948,9 @@ defmodule DarkFlameMaster.Graph do
       fuse_high_level_patterns(stages, nodes, inputs, temp_buffers, outputs, target)
 
     {stages, temp_buffers} =
+      fuse_reduce_unary_stages(stages, nodes, temp_buffers, outputs, target)
+
+    {stages, temp_buffers} =
       fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
 
     elide_contiguous_slice_views(stages, nodes, temp_buffers, outputs, target)
@@ -11833,9 +11987,236 @@ defmodule DarkFlameMaster.Graph do
       fuse_subgraph_high_level_patterns(stages, nodes, inputs, temp_buffers, outputs, target)
 
     {stages, temp_buffers} =
+      fuse_reduce_unary_stages(stages, nodes, temp_buffers, outputs, target)
+
+    {stages, temp_buffers} =
       fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
 
     elide_contiguous_slice_views(stages, nodes, temp_buffers, outputs, target)
+  end
+
+  ## Post-Matcher Single-Input Unary Prologue / Epilogue Fusion on `{:reduce, st}`
+
+  defp fuse_reduce_unary_stages(stages, nodes, temp_buffers, outputs, target) do
+    output_ids = MapSet.new(outputs, & &1.node_id)
+
+    {rewritten, eliminated} =
+      do_fuse_reduce_unary_stages(stages, nodes, output_ids, target, MapSet.new())
+
+    remaining_temps =
+      Enum.reject(temp_buffers, fn tmp -> MapSet.member?(eliminated, tmp.node_id) end)
+
+    {rewritten, remaining_temps}
+  end
+
+  defp do_fuse_reduce_unary_stages(stages, nodes, output_ids, target, eliminated) do
+    consumers = count_stage_consumers(stages)
+    indexed = Enum.with_index(stages)
+
+    case find_reduce_unary_fusion(indexed, nodes, output_ids, consumers, target) do
+      nil ->
+        {stages, eliminated}
+
+      {:prologue, p_idx, red_idx, new_reduce, drop_temp} ->
+        new_stages =
+          indexed
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == p_idx -> []
+              idx == red_idx -> [new_reduce]
+              true -> [stage]
+            end
+          end)
+
+        do_fuse_reduce_unary_stages(
+          new_stages,
+          nodes,
+          output_ids,
+          target,
+          MapSet.put(eliminated, drop_temp)
+        )
+
+      {:epilogue, red_idx, e_idx, new_reduce, drop_temp} ->
+        new_stages =
+          indexed
+          |> Enum.flat_map(fn {stage, idx} ->
+            cond do
+              idx == e_idx -> []
+              idx == red_idx -> [new_reduce]
+              true -> [stage]
+            end
+          end)
+
+        do_fuse_reduce_unary_stages(
+          new_stages,
+          nodes,
+          output_ids,
+          target,
+          MapSet.put(eliminated, drop_temp)
+        )
+    end
+  end
+
+  defp find_reduce_unary_fusion(indexed, nodes, output_ids, consumers, target) do
+    Enum.find_value(indexed, fn
+      {{:reduce, st}, red_idx} ->
+        try_reduce_prologue(st, red_idx, indexed, nodes, output_ids, consumers, target) ||
+          try_reduce_epilogue(st, red_idx, indexed, nodes, output_ids, consumers, target)
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp cpu_reduce_prologue_allowed?(st, pe) do
+    in_dims = Tuple.to_list(st.input_shape)
+    rank = length(in_dims)
+    red_axes = Enum.sort(st.axes)
+    red_dims = Enum.map(red_axes, &Enum.at(in_dims, &1))
+    red_size = Enum.reduce(red_dims, 1, &SymDim.mul(&2, &1))
+    total = Types.shape_size(st.input_shape)
+    red_type = Map.get(st, :reduce_type, st.type)
+
+    contiguous_suffix? =
+      red_axes == Enum.to_list((rank - length(red_axes))..(rank - 1)//1)
+
+    non_complex? =
+      not Types.complex_type?(st.input_type) and not Types.complex_type?(red_type)
+
+    parallel_shape? =
+      not SymDim.static_eq?(red_size, 0) and
+        SymDim.static_int?(total) and total >= 32_768 and
+        SymDim.static_int?(st.size) and
+        (st.size >= 2 or (st.size == 1 and contiguous_suffix?))
+
+    simd_vsum_path? =
+      Map.get(pe, :simd?, false) and st.op == :sum and contiguous_suffix? and
+        st.input_type in [{:f, 32}, {:f, 64}] and red_type == st.input_type
+
+    non_simd_parallel_path? =
+      not Map.get(pe, :simd?, false) and st.op in [:product, :reduce_max, :reduce_min]
+
+    non_complex? and parallel_shape? and (simd_vsum_path? or non_simd_parallel_path?)
+  end
+
+  defp try_reduce_prologue(st, red_idx, indexed, nodes, output_ids, consumers, target) do
+    if Map.get(st, :prologue) != nil or MapSet.member?(output_ids, st.input) or
+         Map.get(consumers, st.input, 0) != 1 do
+      nil
+    else
+      case find_stage_producing(indexed, st.input) do
+        {{:fused_elem, pe}, p_idx} when p_idx < red_idx ->
+          # On CPU, fuse unary prologues only when the fused reduce preserves parallel dispatch
+          # and SIMD vectorization (or the producer itself was non-SIMD into a parallel reduce).
+          cpu_allowed? = target != :cpu or cpu_reduce_prologue_allowed?(st, pe)
+
+          case pe.inputs do
+            [src_id] when cpu_allowed? ->
+              if pure_unary_elem_chain?(pe, src_id, st.input_shape, nodes) do
+                src_node = Map.fetch!(nodes, src_id)
+
+                prologue = %{
+                  in_node: src_id,
+                  in_type: src_node.type,
+                  out_node: st.input,
+                  out_type: st.input_type,
+                  simd?: Map.get(pe, :simd?, false),
+                  nodes: pe.nodes
+                }
+
+                updated =
+                  {:reduce,
+                   st
+                   |> Map.put(:input, src_id)
+                   |> Map.put(:input_type, src_node.type)
+                   |> Map.put(:prologue, prologue)}
+
+                {:prologue, p_idx, red_idx, updated, st.input}
+              end
+
+            _ ->
+              nil
+          end
+
+        _ ->
+          nil
+      end
+    end
+  end
+
+  defp try_reduce_epilogue(st, red_idx, indexed, nodes, output_ids, consumers, target) do
+    red_type = Map.get(st, :reduce_type, st.type)
+
+    if Map.get(st, :epilogue) != nil or MapSet.member?(output_ids, st.out_node) or
+         Map.get(consumers, st.out_node, 0) != 1 or
+         (target == :cpu and Types.complex_type?(red_type)) do
+      nil
+    else
+      case find_sole_consumer_stage(indexed, st.out_node, red_idx) do
+        {{:fused_elem, ep}, e_idx} when e_idx > red_idx ->
+          if ep.inputs == [st.out_node] and
+               pure_unary_elem_chain?(ep, st.out_node, st.out_shape, nodes) do
+            epilogue = %{
+              in_node: st.out_node,
+              in_type: red_type,
+              out_node: ep.out_node,
+              out_type: ep.type,
+              nodes: ep.nodes
+            }
+
+            updated =
+              {:reduce,
+               st
+               |> Map.put(:out_node, ep.out_node)
+               |> Map.put(:type, ep.type)
+               |> Map.put(:reduce_type, red_type)
+               |> Map.put(:epilogue, epilogue)}
+
+            {:epilogue, red_idx, e_idx, updated, st.out_node}
+          end
+
+        _ ->
+          nil
+      end
+    end
+  end
+
+  defp pure_unary_elem_chain?(fe, in_id, expected_shape, nodes) do
+    scope_ids = MapSet.new(fe.nodes, & &1.id)
+    in_node = Map.fetch!(nodes, in_id)
+
+    fe.inputs == [in_id] and
+      Map.get(fe, :out_nodes, [fe.out_node]) == [fe.out_node] and
+      fe.shape == expected_shape and
+      in_node.shape == expected_shape and
+      length(fe.nodes) <= 32 and
+      Enum.all?(fe.nodes, fn node ->
+        cond do
+          node.op in [:iota, :eye, :sym_constant] ->
+            false
+
+          node.op == :broadcast ->
+            case node.args do
+              [cid] ->
+                child = Map.fetch!(nodes, cid)
+
+                child.op == :constant or
+                  (cid == in_id and
+                     Ops.contiguous_identity_broadcast?(child.shape, node.shape, node.axes)) or
+                  (MapSet.member?(scope_ids, cid) and
+                     ((child.shape == {} and node.axes == []) or
+                        Ops.contiguous_identity_broadcast?(child.shape, node.shape, node.axes)))
+
+              _ ->
+                false
+            end
+
+          true ->
+            Enum.all?(node.args, fn arg ->
+              arg == in_id or MapSet.member?(scope_ids, arg)
+            end)
+        end
+      end)
   end
 
   defp fuse_subgraph_high_level_patterns(stages, nodes, inputs, temp_buffers, outputs, target) do

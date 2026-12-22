@@ -164,7 +164,17 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
 
         g_fa_hsd = DarkFlameMaster.to_graph(&sdpa_causal_hsd_direct/3, [q, k, v], device: :gpu)
 
-        assert [{:flash_attention, %{layout: :hsd, k_layout: :hsd, mask_kind: :causal, type: ^t}}] =
+        assert [
+                 {:flash_attention,
+                  %{
+                    q_layout: :hsd,
+                    k_layout: :hsd,
+                    v_layout: :hsd,
+                    o_layout: :hsd,
+                    mask_kind: :causal,
+                    type: ^t
+                  }}
+               ] =
                  g_fa_hsd.stages
 
         q_shd = Nx.template({64, 4, 64}, unquote(dtype))
@@ -172,7 +182,17 @@ defmodule DarkFlameMaster.HalfPrecisionFastPathTest do
         g_fa_shd =
           DarkFlameMaster.to_graph(&sdpa_causal_shd/3, [q_shd, q_shd, q_shd], device: :gpu)
 
-        assert [{:flash_attention, %{layout: :shd, mask_kind: :causal, type: ^t}}] =
+        assert [
+                 {:flash_attention,
+                  %{
+                    q_layout: :shd,
+                    k_layout: :shd,
+                    v_layout: :shd,
+                    o_layout: :shd,
+                    mask_kind: :causal,
+                    type: ^t
+                  }}
+               ] =
                  g_fa_shd.stages
 
         # Verify CPU codegen emits NEON/bf16 fast-path guards for large GEMM
