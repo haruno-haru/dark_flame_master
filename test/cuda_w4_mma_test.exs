@@ -1257,8 +1257,10 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
         qw8_mix = Quantization.quantize(w8_mix, bits: 8, group_size: 64, mode: :affine)
         qw4_mix = Quantization.quantize(w4_mix, bits: 4, group_size: 64, mode: :affine)
 
+        # Skew routing across 2 of 4 experts so per-expert counts (20 > 16 and 40 > 32)
+        # exceed BM=16 and BM=32 and would drop tail rows if sort tiles used BM=32/64.
         idx_mix =
-          for(i <- 0..(m_mix * k_top - 1), do: rem(i * 3 + 1, e_mix))
+          for(i <- 0..(m_mix * k_top - 1), do: rem(i, 2))
           |> Nx.tensor(type: :s32)
           |> Nx.reshape({m_mix, k_top})
 
