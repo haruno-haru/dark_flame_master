@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.Codegen.Ops do
   @moduledoc false
 
-  alias DarkFlameMaster.{SymDim, Types}
+  alias DarkFlameMaster.{BufferPlan, SymDim, Types}
 
   @math_import_map %{
     exp: ["exp"],
@@ -1747,7 +1747,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
       [
         if(uses_row?, do: "#{body_indent}var _row = Int(idx[0].value())"),
         if(uses_col?, do: "#{body_indent}var _col = Int(idx[1].value())"),
-        if(uses_flat?, do: "#{body_indent}var _flat = _row * #{SymDim.to_mojo_int(n)} + _col")
+        if(uses_flat?, do: "#{body_indent}var _flat = _row * #{BufferPlan.to_mojo_int(n)} + _col")
       ]
       |> Enum.reject(&is_nil/1)
 
@@ -2372,7 +2372,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
             if SymDim.static_eq?(src_stride, 1) do
               coord
             else
-              "(#{coord}) * #{SymDim.to_mojo_int(src_stride)}"
+              "(#{coord}) * #{BufferPlan.to_mojo_int(src_stride)}"
             end
 
           [term]
@@ -2406,7 +2406,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
             "(#{idx_var} >> #{sh})"
 
           true ->
-            "(#{idx_var} // #{SymDim.to_mojo_int(stride)})"
+            "(#{idx_var} // #{BufferPlan.to_mojo_int(stride)})"
         end
 
       if ax == 0 or Enum.all?(Enum.take(dims, ax), &SymDim.static_eq?(&1, 1)) do
@@ -2415,7 +2415,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
         if SymDim.static_int?(dim) and dim > 0 and Bitwise.band(dim, dim - 1) == 0 do
           "(#{shifted} & #{dim - 1})"
         else
-          "(#{shifted} % #{SymDim.to_mojo_int(dim)})"
+          "(#{shifted} % #{BufferPlan.to_mojo_int(dim)})"
         end
       end
     end
@@ -2424,26 +2424,26 @@ defmodule DarkFlameMaster.Codegen.Ops do
   defp emit_sym_constant({:poly, expr}, {:c, _} = type, _width) do
     comp = Types.complex_component_type(type)
 
-    "#{Types.mojo_scalar(type)}(#{Types.mojo_scalar(comp)}(#{SymDim.to_mojo_int(expr)}), #{Types.format_literal(0.0, comp)})"
+    "#{Types.mojo_scalar(type)}(#{Types.mojo_scalar(comp)}(#{BufferPlan.to_mojo_int(expr)}), #{Types.format_literal(0.0, comp)})"
   end
 
   defp emit_sym_constant({:poly, expr}, type, width) do
     ct = Types.compute_type(type)
-    scalar = Types.from_compute("#{Types.mojo_scalar(ct)}(#{SymDim.to_mojo_int(expr)})", type)
+    scalar = Types.from_compute("#{Types.mojo_scalar(ct)}(#{BufferPlan.to_mojo_int(expr)})", type)
     if width, do: "SIMD[#{Types.mojo_dtype(type)}, #{width}](#{scalar})", else: scalar
   end
 
   defp emit_sym_constant({:inv, num, den_sym}, {:c, _} = type, _width) do
     comp = Types.complex_component_type(type)
     num_lit = Types.format_literal(num, comp)
-    den_expr = "#{Types.mojo_scalar(comp)}(#{SymDim.to_mojo_int(den_sym)})"
+    den_expr = "#{Types.mojo_scalar(comp)}(#{BufferPlan.to_mojo_int(den_sym)})"
     "#{Types.mojo_scalar(type)}((#{num_lit} / #{den_expr}), #{Types.format_literal(0.0, comp)})"
   end
 
   defp emit_sym_constant({:inv, num, den_sym}, type, width) do
     ct = Types.compute_type(type)
     num_lit = Types.format_literal(num, ct)
-    den_expr = "#{Types.mojo_scalar(ct)}(#{SymDim.to_mojo_int(den_sym)})"
+    den_expr = "#{Types.mojo_scalar(ct)}(#{BufferPlan.to_mojo_int(den_sym)})"
     scalar = Types.from_compute("(#{num_lit} / #{den_expr})", type)
     if width, do: "SIMD[#{Types.mojo_dtype(type)}, #{width}](#{scalar})", else: scalar
   end
@@ -2560,8 +2560,8 @@ defmodule DarkFlameMaster.Codegen.Ops do
   across multiple NaNs) with zero auxiliary memory allocation on both CPU and GPU.
   """
   def emit_heapsort_body(st, in_buf, out_buf, base_expr, axis_stride, axis_len, indent) do
-    stride_s = "(#{SymDim.to_mojo_int(axis_stride)})"
-    len_s = SymDim.to_mojo_int(axis_len)
+    stride_s = "(#{BufferPlan.to_mojo_int(axis_stride)})"
+    len_s = BufferPlan.to_mojo_int(axis_len)
     out_sc = Types.mojo_scalar(st.type)
     is_float? = Types.float_type?(st.input_type)
 

@@ -57,7 +57,8 @@ defmodule DarkFlameMaster.Dynamic do
 
   @internal_opt_keys [
     :aot_build,
-    :source_origins
+    :source_origins,
+    :__poison_cpu_workspace__
   ]
 
   @max_cache_term_depth 64
@@ -188,6 +189,12 @@ defmodule DarkFlameMaster.Dynamic do
             "invalid :standalone_gemm option #{inspect(Keyword.get(opts, :standalone_gemm))}; expected a boolean"
     end
 
+    if Keyword.has_key?(opts, :__poison_cpu_workspace__) and
+         not is_boolean(Keyword.get(opts, :__poison_cpu_workspace__)) do
+      raise ArgumentError,
+            "invalid :__poison_cpu_workspace__ option #{inspect(Keyword.get(opts, :__poison_cpu_workspace__))}; expected a boolean"
+    end
+
     norm_triple = Toolchain.validate_target_triple!(Keyword.get(opts, :target_triple))
     spec_cpu_class = Toolchain.classify_target_cpu_strict!(Keyword.get(opts, :target_cpu))
     _ = Toolchain.validate_target_features!(Keyword.get(opts, :target_features))
@@ -266,6 +273,7 @@ defmodule DarkFlameMaster.Dynamic do
       Keyword.fetch!(norm_opts, :fuse_matmul_epilogue),
       Keyword.fetch!(norm_opts, :allow_tf32),
       Keyword.get(norm_opts, :cuda_graph, true),
+      Keyword.get(norm_opts, :__poison_cpu_workspace__, false),
       active_hook_names(Keyword.get(norm_opts, :hooks, %{})),
       Toolchain.compile_opts_key(norm_opts)
     }
@@ -611,7 +619,26 @@ defmodule DarkFlameMaster.Dynamic do
   @spec compile(function(), list(), keyword()) :: function()
   def compile(fun, template_args, opts \\ [])
       when is_function(fun) and is_list(template_args) and is_list(opts) do
-    norm_opts = normalize_opts!(opts)
+    do_compile(fun, template_args, normalize_opts!(opts))
+  end
+
+  @doc false
+  @spec compile_internal(function(), list(), keyword()) :: function()
+  def compile_internal(fun, template_args, opts \\ [])
+      when is_function(fun) and is_list(template_args) and is_list(opts) do
+    do_compile(fun, template_args, normalize_opts!(opts, allow_internal?: true))
+  end
+
+  @doc false
+  @spec to_mojo_internal(function(), list(), keyword()) :: String.t()
+  def to_mojo_internal(fun, template_args, opts \\ [])
+      when is_function(fun) and is_list(template_args) and is_list(opts) do
+    norm_opts = normalize_opts!(opts, allow_internal?: true)
+    {graph, _schema} = build_graph_normalized(fun, template_args, norm_opts)
+    Codegen.generate(graph, norm_opts)
+  end
+
+  defp do_compile(fun, template_args, norm_opts) do
     reject_cross_target_for_host_exec!(norm_opts)
     runtime_hooks = Keyword.get(norm_opts, :hooks, %{})
     {:arity, arity} = Function.info(fun, :arity)
@@ -691,7 +718,17 @@ defmodule DarkFlameMaster.Dynamic do
   @spec jit_apply(function(), list(), keyword()) :: Nx.Container.t()
   def jit_apply(fun, args, opts \\ [])
       when is_function(fun) and is_list(args) and is_list(opts) do
-    norm_opts = normalize_opts!(opts, allow_dynamic?: true)
+    do_jit_apply(fun, args, normalize_opts!(opts, allow_dynamic?: true))
+  end
+
+  @doc false
+  @spec jit_apply_internal(function(), list(), keyword()) :: Nx.Container.t()
+  def jit_apply_internal(fun, args, opts \\ [])
+      when is_function(fun) and is_list(args) and is_list(opts) do
+    do_jit_apply(fun, args, normalize_opts!(opts, allow_dynamic?: true, allow_internal?: true))
+  end
+
+  defp do_jit_apply(fun, args, norm_opts) do
     reject_cross_target_for_host_exec!(norm_opts)
     {:arity, arity} = Function.info(fun, :arity)
 

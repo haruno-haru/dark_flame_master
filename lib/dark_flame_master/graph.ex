@@ -305,7 +305,7 @@ defmodule DarkFlameMaster.Graph do
 
     {stages, _next_stage_id} = renumber_all_stages(stages, 0)
 
-    stage_guards = collect_stage_guards(stages)
+    stage_guards = collect_stage_guards(stages, target)
 
     parallel_range_eligible? =
       case {target, stages, outputs} do
@@ -331,7 +331,7 @@ defmodule DarkFlameMaster.Graph do
     }
   end
 
-  defp collect_stage_guards(stages) do
+  defp collect_stage_guards(stages, target) do
     stages
     |> flatten_stages()
     |> Enum.flat_map(fn
@@ -392,9 +392,12 @@ defmodule DarkFlameMaster.Graph do
         |> Enum.reject(&is_nil/1)
 
       {:cross_entropy_soft, st} ->
-        if not SymDim.always_positive?(st.cols),
-          do: [{:gte, st.cols, 1, "Cross-entropy class axis must be >= 1"}],
-          else: []
+        min_cols = if target == :cpu, do: 0, else: 1
+
+        if not SymDim.always_positive?(st.cols) and
+             not (min_cols == 0 and SymDim.static_gte?(st.cols, 0)),
+           do: [{:gte, st.cols, min_cols, "Cross-entropy class axis must be >= #{min_cols}"}],
+           else: []
 
       {:cross_entropy_idx, st} ->
         if not SymDim.always_positive?(st.cols),
@@ -433,8 +436,10 @@ defmodule DarkFlameMaster.Graph do
         red_size =
           st.axes |> Enum.map(&Enum.at(in_dims, &1)) |> Enum.reduce(1, &SymDim.mul(&2, &1))
 
+        min_red = if target == :cpu, do: 0, else: 1
+
         if not SymDim.static_int?(red_size) and not SymDim.always_positive?(red_size),
-          do: [{:gte, red_size, 1, "Reduction axis size must be >= 1"}],
+          do: [{:gte, red_size, min_red, "Reduction axis size must be >= #{min_red}"}],
           else: []
 
       {:fft, st} ->
@@ -6978,7 +6983,7 @@ defmodule DarkFlameMaster.Graph do
          {{:reduce, %{op: :sum, axes: [^last_ax], type: ^t, input_type: ^t} = ce_sum}, ce_sum_idx} <-
            find_sole_consumer_stage(indexed, mul_st.out_node, mul_idx) do
       {final_out_node, final_shape, final_size, rep_idx, extra_drop_idxs, extra_drop_temps,
-       negate?} =
+       negate?, outer_negate?} =
         maybe_fold_ce_negate(indexed, ce_sum, ce_sum_idx, already_neg?, t, output_ids, consumers)
 
       base_idxs = [rmax_idx, sh_idx, exp_idx, rsum_idx, log_idx, mul_idx] ++ extra_drop_idxs
@@ -7025,6 +7030,7 @@ defmodule DarkFlameMaster.Graph do
            input_type: in_type,
            target_type: tgt_type,
            negate?: negate?,
+           outer_negate?: outer_negate?,
            rows: rows,
            cols: cols,
            out_shape: final_shape,
@@ -7082,7 +7088,7 @@ defmodule DarkFlameMaster.Graph do
          {{:reduce, %{op: :sum, axes: [^last_ax], type: ^t, input_type: ^t} = ce_sum}, ce_sum_idx} <-
            find_sole_consumer_stage(indexed, mul_st.out_node, mul_idx) do
       {final_out_node, final_shape, final_size, rep_idx, extra_drop_idxs, extra_drop_temps,
-       negate?} =
+       negate?, outer_negate?} =
         maybe_fold_ce_negate(indexed, ce_sum, ce_sum_idx, already_neg?, t, output_ids, consumers)
 
       base_idxs = [rmax_idx, exp_idx, rsum_idx, mul_idx] ++ extra_drop_idxs
@@ -7122,6 +7128,7 @@ defmodule DarkFlameMaster.Graph do
            input_type: in_type,
            target_type: tgt_type,
            negate?: negate?,
+           outer_negate?: outer_negate?,
            rows: rows,
            cols: cols,
            out_shape: final_shape,
@@ -7487,10 +7494,10 @@ defmodule DarkFlameMaster.Graph do
            find_sole_consumer_stage(indexed, ce_sum.out_node, ce_sum_idx),
          true <- single_output_stage?(neg_stage) do
       {neg_st.out_node, neg_st.shape, neg_st.size, neg_idx, [ce_sum_idx], [ce_sum.out_node],
-       not already_neg?}
+       not already_neg?, true}
     else
       _ ->
-        {ce_sum.out_node, ce_sum.out_shape, ce_sum.size, ce_sum_idx, [], [], already_neg?}
+        {ce_sum.out_node, ce_sum.out_shape, ce_sum.size, ce_sum_idx, [], [], already_neg?, false}
     end
   end
 
