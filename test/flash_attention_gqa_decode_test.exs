@@ -1362,9 +1362,12 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
       for {hq, hkv, kv, d, dt, tol} <- [
             {8, 8, 256, 64, :f16, 0.01},
             {8, 4, 64, 64, :f16, 0.01},
+            {12, 4, 256, 64, :f16, 0.01},
+            {12, 2, 256, 128, :f16, 0.01},
             {16, 4, 137, 128, :f32, 1.0e-3},
             {20, 4, 512, 128, :bf16, 0.04},
             {32, 4, 1024, 128, :f16, 0.01},
+            {16, 2, 512, 256, :f16, 0.015},
             {32, 8, 2048, 128, :bf16, 0.04},
             {32, 8, 8192, 128, :bf16, 0.05}
           ] do
@@ -1475,6 +1478,38 @@ defmodule DarkFlameMaster.FlashAttentionGqaDecodeTest do
         {kd, key} = rand_normal(key, 0.0, 0.3, {1, 4, kv_len, 64}, :f16)
         {vd, _} = rand_normal(key, 0.0, 0.3, {1, 4, kv_len, 64}, :f16)
         assert_close(f_dyn.(qd, kd, vd), ref_eval(&gqa_decode_unmasked/3, [qd, kd, vd]), 0.015)
+      end
+    end
+
+    @tag :gpu
+    test "f32 FlashDecode avoids value-accumulator overflow on large V magnitudes across single and split-K" do
+      big_v = :math.pow(2.0, 127)
+
+      for {hq, hkv, kv} <- [{4, 4, 256}, {16, 4, 256}, {16, 4, 64}] do
+        q = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, hq, 1, 64})
+        k = Nx.broadcast(Nx.tensor(0.0, type: :f32), {1, hkv, kv, 64})
+        v = Nx.broadcast(Nx.tensor(big_v, type: :f32), {1, hkv, kv, 64})
+
+        got =
+          Nx.Defn.jit_apply(&gqa_decode_unmasked/3, [q, k, v],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+          |> Nx.backend_copy(Nx.BinaryBackend)
+
+        assert Nx.all(Nx.is_nan(got) |> Nx.logical_not()) |> Nx.to_number() == 1
+        assert Nx.all(Nx.is_infinity(got) |> Nx.logical_not()) |> Nx.to_number() == 1
+
+        rel_err =
+          got
+          |> Nx.subtract(big_v)
+          |> Nx.abs()
+          |> Nx.reduce_max()
+          |> Nx.to_number()
+          |> Kernel./(big_v)
+
+        assert rel_err < 1.0e-5,
+               "f32 FlashDecode V=2^127 overflowed for #{inspect({hq, hkv, kv})}: rel_err=#{rel_err}"
       end
     end
   end

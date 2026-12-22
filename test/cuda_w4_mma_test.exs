@@ -31,6 +31,11 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
       Quantization.matmul(x, qw)
     end
 
+    defn qmm_unaligned_bn128_slice(x_flat, qw) do
+      x = Nx.slice(x_flat, [3], [384 * 128]) |> Nx.reshape({384, 128})
+      Quantization.matmul(x, qw)
+    end
+
     defn qmm_two_layer_chain(x, qw1, qw2, res) do
       h = Quantization.matmul(x, qw1)
       h_act = Nx.multiply(h, Nx.sigmoid(h))
@@ -85,6 +90,12 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
     af = a |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
     bf = b |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
     Nx.subtract(af, bf) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+  end
+
+  defp assert_bit_exact(a, b) do
+    ab = a |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+    bb = b |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+    assert ab == bb, "expected bit-identical outputs (max_abs_diff=#{max_abs_diff(a, b)})"
   end
 
   defp tol_for(:f16), do: 1.0e-3
@@ -142,6 +153,53 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
                )
 
         assert Toolchain.cuda_sm80_mma_gpu?(cuda_w4_mma: true, target_accelerator: "sm_75")
+
+        # Truthy DFM_CUDA_W4_MMA must NOT bypass sm_80+ gating onto sm_75 or ROCm
+        System.put_env("DFM_CUDA_W4_MMA", "1")
+
+        refute Toolchain.cuda_sm80_mma_gpu?(
+                 target_accelerator: "sm_75",
+                 apple_metal4_mma: false
+               )
+
+        refute Toolchain.cuda_sm80_mma_gpu?(
+                 target_accelerator: "gfx942",
+                 apple_metal4_mma: false
+               )
+
+        assert Toolchain.cuda_sm80_mma_gpu?(
+                 target_accelerator: "sm_120a",
+                 apple_metal4_mma: false
+               )
+
+        # DFM_CUDA_W4_MMA flips isolate compile_opts_key and nil matches default
+        key_en =
+          Toolchain.compile_opts_key(
+            device: :gpu,
+            target_accelerator: "sm_120a",
+            apple_metal4_mma: false
+          )
+
+        key_nil =
+          Toolchain.compile_opts_key(
+            device: :gpu,
+            target_accelerator: "sm_120a",
+            apple_metal4_mma: false,
+            cuda_w4_mma: nil
+          )
+
+        assert key_en == key_nil
+
+        System.put_env("DFM_CUDA_W4_MMA", "0")
+
+        key_dis =
+          Toolchain.compile_opts_key(
+            device: :gpu,
+            target_accelerator: "sm_120a",
+            apple_metal4_mma: false
+          )
+
+        assert key_en != key_dis
       after
         if prev == nil,
           do: System.delete_env("DFM_CUDA_W4_MMA"),
@@ -166,6 +224,8 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
       assert src_direct =~ "_dfm_gpu_qmm_gemm_w4_cuda_mma["
       assert src_direct =~ "from max.gpu.compute.mma import mma, ld_matrix"
       assert src_direct =~ "async_copy"
+      assert src_direct =~ "alignment=16, address_space=AddressSpace.shared"
+      assert src_direct =~ "min(((32) + 31) // 32, 65535)"
       refute src_direct =~ "_dfm_gpu_quant_dequantize["
       refute src_direct =~ "_dfm_gpu_qmm_splitk_reduce["
 
@@ -311,7 +371,30 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
 
       src_cuda = Codegen.generate(g, device: :gpu, cuda_w4_mma: true, apple_metal4_mma: false)
       assert src_cuda =~ "_dfm_gpu_moe_gemm_w4_cuda_mma["
+      assert src_cuda =~ "_dfm_moe_w4_overflow_fallback["
+      assert src_cuda =~ "alignment=16, address_space=AddressSpace.shared"
+      assert src_cuda =~ ", 65535)"
       refute src_cuda =~ "_dfm_gpu_moe_gemm_w4["
+
+      # Apple M5 + explicit cuda_w4_mma: true keeps M5 sort BM=32/64 aligned with M5 launch grid
+      g_m5 =
+        DarkFlameMaster.to_graph(
+          &Ops.moe_unsorted/3,
+          [Nx.template({192, 1, 256}, :bf16), qw, Nx.template({192, 2}, :s32)],
+          device: :gpu
+        )
+
+      src_m5_conflict =
+        Codegen.generate(g_m5,
+          device: :gpu,
+          target_accelerator: "apple-m5-metal4",
+          apple_metal4_mma: true,
+          cuda_w4_mma: true
+        )
+
+      assert src_m5_conflict =~ "_dfm_gpu_moe_gemm_w4_apple_m5["
+      assert src_m5_conflict =~ "Int32(64), grid_dim=1, block_dim=256"
+      refute src_m5_conflict =~ "_dfm_gpu_moe_gemm_w4_cuda_mma["
 
       src_sm75 =
         Codegen.generate(g, device: :gpu, target_accelerator: "sm_75", apple_metal4_mma: false)
@@ -445,6 +528,168 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
           )
 
         assert max_abs_diff(got_un, ref_un) <= tol_for(:f16)
+
+        # Wide BM=128, BN=128 (256 threads) runtime execution + nthreads=256 unaligned fallback
+        x_wide = rand_tensor(3210, {384, 128}, :bf16, 0.15)
+        w_wide = rand_tensor(3211, {8192, 128}, :bf16, 0.15)
+        qw_wide = Quantization.quantize(w_wide, bits: 4, group_size: 64, mode: :affine)
+        ref_wide = ref_qmm(x_wide, qw_wide)
+
+        got_wide =
+          Nx.Defn.jit_apply(&Ops.qmm/2, [to_gpu(x_wide), to_gpu(qw_wide)],
+            compiler: DarkFlameMaster,
+            device: :gpu,
+            cuda_w4_mma: true
+          )
+
+        assert max_abs_diff(got_wide, ref_wide) <= tol_for(:bf16)
+
+        x_wide_flat = rand_tensor(3212, {384 * 128 + 7}, :bf16, 0.15)
+
+        ref_wide_un =
+          ref_qmm(Nx.slice(x_wide_flat, [3], [384 * 128]) |> Nx.reshape({384, 128}), qw_wide)
+
+        got_wide_un =
+          Nx.Defn.jit_apply(
+            &Ops.qmm_unaligned_bn128_slice/2,
+            [to_gpu(x_wide_flat), to_gpu(qw_wide)],
+            compiler: DarkFlameMaster,
+            device: :gpu,
+            cuda_w4_mma: true
+          )
+
+        assert max_abs_diff(got_wide_un, ref_wide_un) <= tol_for(:bf16)
+      end
+    end
+
+    @tag :gpu
+    test "W4 GEMV symmetric centering avoids cancellation on mixed-magnitude activations" do
+      # K=32, scale=1024, x[0]=32768 (q=8 -> w=0), x[16]=2^-10 (q=9 -> w=1024) => exact 1.0
+      x_list =
+        for i <- 0..31 do
+          cond do
+            i == 0 -> 32768.0
+            i == 16 -> :math.pow(2.0, -10)
+            true -> 0.0
+          end
+        end
+
+      x = Nx.tensor([x_list], type: :f32)
+
+      # 4 words for K=32: words 0,1,3 all nibbles=8 (0x88888888); word 2 nibble 0 (idx 16) = 9 (0x88888889)
+      packed =
+        Nx.tensor(List.duplicate([0x88888888, 0x88888888, 0x88888889, 0x88888888], 16),
+          type: :u32
+        )
+
+      scales = Nx.broadcast(Nx.tensor(1024.0, type: :f32), {16, 1})
+
+      qw = %QuantizedWeight{
+        packed: packed,
+        scales: scales,
+        biases: nil,
+        shape: {16, 32},
+        type: {:f, 32},
+        bits: 4,
+        group_size: 32,
+        mode: :symmetric
+      }
+
+      got =
+        Nx.Defn.jit_apply(&Ops.qmm/2, [to_gpu(x), to_gpu(qw)],
+          compiler: DarkFlameMaster,
+          device: :gpu
+        )
+        |> Nx.backend_copy(Nx.BinaryBackend)
+
+      ref = Nx.broadcast(Nx.tensor(1.0, type: :f32), {1, 16})
+      assert max_abs_diff(got, ref) <= 1.0e-5
+    end
+
+    @tag :gpu
+    test "guards bf16 weight dequant overflow on dense and MoE W4 MMA" do
+      if cuda_sm80_host?() do
+        scale_v = 146.0 * :math.pow(2.0, 118)
+        bias_v = :math.pow(2.0, 118)
+        x_v = :math.pow(2.0, -123)
+        m = 17
+        n = 32
+        k = 64
+        gs = 64
+
+        x = Nx.broadcast(Nx.tensor(x_v, type: :bf16), {m, k})
+        packed = Nx.broadcast(Nx.tensor(0x77777777, type: :u32), {n, div(k, 8)})
+        scales = Nx.broadcast(Nx.tensor(scale_v, type: :bf16), {n, div(k, gs)})
+        biases = Nx.broadcast(Nx.tensor(bias_v, type: :bf16), {n, div(k, gs)})
+
+        qw = %QuantizedWeight{
+          packed: packed,
+          scales: scales,
+          biases: biases,
+          shape: {n, k},
+          type: {:bf, 16},
+          bits: 4,
+          group_size: gs,
+          mode: :affine
+        }
+
+        got =
+          Nx.Defn.jit_apply(&Ops.qmm/2, [to_gpu(x), to_gpu(qw)],
+            compiler: DarkFlameMaster,
+            device: :gpu,
+            cuda_w4_mma: true
+          )
+          |> Nx.backend_copy(Nx.BinaryBackend)
+          |> Nx.as_type(:f32)
+
+        assert Nx.all(Nx.is_nan(got) |> Nx.logical_not()) |> Nx.to_number() == 1
+        assert Nx.all(Nx.is_infinity(got) |> Nx.logical_not()) |> Nx.to_number() == 1
+        expected = k * x_v * (7.0 * scale_v + bias_v)
+
+        assert max_abs_diff(got, Nx.broadcast(Nx.tensor(expected, type: :f32), {m, n})) <=
+                 expected * 2.0e-2
+
+        # MoE BF16 dequant overflow guard
+        e_ovf = 4
+        m_ovf = 16
+        k_top = 2
+        x_moe = Nx.broadcast(Nx.tensor(x_v, type: :bf16), {m_ovf, 1, k})
+        p_moe = Nx.broadcast(Nx.tensor(0x77777777, type: :u32), {e_ovf, n, div(k, 8)})
+        s_moe = Nx.broadcast(Nx.tensor(scale_v, type: :bf16), {e_ovf, n, div(k, gs)})
+        b_moe = Nx.broadcast(Nx.tensor(bias_v, type: :bf16), {e_ovf, n, div(k, gs)})
+
+        qw_moe = %QuantizedWeight{
+          packed: p_moe,
+          scales: s_moe,
+          biases: b_moe,
+          shape: {e_ovf, n, k},
+          type: {:bf, 16},
+          bits: 4,
+          group_size: gs,
+          mode: :affine
+        }
+
+        idx_moe =
+          for(i <- 0..(m_ovf * k_top - 1), do: rem(i, e_ovf))
+          |> Nx.tensor(type: :s32)
+          |> Nx.reshape({m_ovf, k_top})
+
+        got_moe =
+          Nx.Defn.jit_apply(&Ops.moe_unsorted/3, [to_gpu(x_moe), to_gpu(qw_moe), to_gpu(idx_moe)],
+            compiler: DarkFlameMaster,
+            device: :gpu,
+            cuda_w4_mma: true
+          )
+          |> Nx.backend_copy(Nx.BinaryBackend)
+          |> Nx.as_type(:f32)
+
+        assert Nx.all(Nx.is_nan(got_moe) |> Nx.logical_not()) |> Nx.to_number() == 1
+        assert Nx.all(Nx.is_infinity(got_moe) |> Nx.logical_not()) |> Nx.to_number() == 1
+
+        assert max_abs_diff(
+                 got_moe,
+                 Nx.broadcast(Nx.tensor(expected, type: :f32), {m_ovf, k_top, n})
+               ) <= expected * 2.0e-2
       end
     end
 
@@ -549,7 +794,7 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
           out1 = apply(f_cg1, args)
           GPU.sync()
 
-          assert max_abs_diff(out0, out1) == 0.0
+          assert_bit_exact(out0, out1)
         end
       end
     end
@@ -650,6 +895,77 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
     end
 
     @tag :gpu
+    test "moe_sort_1cta handles E=300 (n_bins > 256) and E=512 with OOB sentinels, and M5+cuda_w4_mma: true parity" do
+      # 1. Explicit cuda_w4_mma: true on Apple M5 must not mismatch MoE sort vs launch grid
+      e_m5 = 8
+      m_m5 = 192
+      k_top = 2
+      n_m5 = 64
+      k_m5 = 128
+      x_m5 = rand_tensor(4501, {m_m5, 1, k_m5}, :bf16, 0.15)
+      w_m5 = rand_tensor(4502, {e_m5, n_m5, k_m5}, :bf16, 0.15)
+      qw_m5 = Quantization.quantize(w_m5, bits: 4, group_size: 64, mode: :affine)
+
+      idx_m5 =
+        for(i <- 0..(m_m5 * k_top - 1), do: rem(i * 3, e_m5))
+        |> Nx.tensor(type: :s32)
+        |> Nx.reshape({m_m5, k_top})
+
+      ref_m5 =
+        Nx.Defn.jit_apply(&Ops.moe_unsorted/3, [to_gpu(x_m5), to_gpu(qw_m5), to_gpu(idx_m5)],
+          compiler: DarkFlameMaster,
+          device: :gpu,
+          cuda_w4_mma: false
+        )
+
+      got_m5 =
+        Nx.Defn.jit_apply(&Ops.moe_unsorted/3, [to_gpu(x_m5), to_gpu(qw_m5), to_gpu(idx_m5)],
+          compiler: DarkFlameMaster,
+          device: :gpu,
+          cuda_w4_mma: true
+        )
+
+      assert max_abs_diff(got_m5, ref_m5) <= tol_for(:bf16)
+
+      # 2. moe_sort_1cta upper half (E=300, n_bins=301 > 256) and boundary (E=512, ei==512 OOB bin)
+      for e_big <- [300, 512] do
+        m_big = 64
+        n_big = 32
+        k_big = 64
+        x_big = rand_tensor(4600 + e_big, {m_big, 1, k_big}, :bf16, 0.15)
+        w_big = rand_tensor(4700 + e_big, {e_big, n_big, k_big}, :bf16, 0.15)
+        qw_big = Quantization.quantize(w_big, bits: 4, group_size: 64, mode: :affine)
+
+        idx_big =
+          for i <- 0..(m_big * k_top - 1) do
+            cond do
+              rem(i, 17) == 0 -> -1
+              rem(i, 23) == 0 -> e_big
+              true -> rem(i * 37 + 250, e_big)
+            end
+          end
+          |> Nx.tensor(type: :s32)
+          |> Nx.reshape({m_big, k_top})
+
+        ref_big =
+          Nx.Defn.jit_apply(&Ops.moe_unsorted/3, [to_gpu(x_big), to_gpu(qw_big), to_gpu(idx_big)],
+            compiler: DarkFlameMaster,
+            device: :gpu,
+            cuda_w4_mma: false,
+            apple_metal4_mma: false
+          )
+
+        got_big =
+          Nx.Defn.jit_apply(&Ops.moe_unsorted/3, [to_gpu(x_big), to_gpu(qw_big), to_gpu(idx_big)],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+
+        assert max_abs_diff(got_big, ref_big) <= tol_for(:bf16)
+      end
+    end
+
+    @tag :gpu
     test "DFM_CUDA_GRAPH=1 vs 0 has exact 0.0e+0 parity on MoE SwiGLU block (unsorted and sorted)" do
       if cuda_sm80_host?() do
         e = 16
@@ -706,7 +1022,7 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
           out1 = apply(f_cg1, args)
           GPU.sync()
 
-          assert max_abs_diff(out0, out1) == 0.0
+          assert_bit_exact(out0, out1)
         end
       end
     end

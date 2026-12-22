@@ -1325,7 +1325,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
                             out_ptr[unsafe_offset=off + j] = Scalar[DT](v[j])
 
     @no_inline
-    def _dfm_moe_m5_f16_overflow_fallback[
+    def _dfm_moe_w4_overflow_fallback[
         DT: DType,
         ST: DType,
         LIT: DType,
@@ -1372,16 +1372,28 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
             for gg in range(num_groups):
                 var go = w_row * num_groups + gg
                 var sg = Float32(s_ptr[unsafe_offset=go])
-                var bg = Float32(b_ptr[unsafe_offset=go]) if HAS_BIAS else (Float32(-8.0) * sg)
+                var bg = Float32(b_ptr[unsafe_offset=go]) if HAS_BIAS else Float32(0.0)
+                var big_sb = abs(sg) > Float32(1.0e36) or abs(bg) > Float32(1.0e38)
                 var w_base = w_row * k_words + gg * WORDS_PER_GROUP
                 var x_gbase = x_row_off + gg * GROUP_SIZE
                 for wi in range(WORDS_PER_GROUP):
                     var word = w_ptr[unsafe_offset=w_base + wi]
                     comptime for ni in range(8):
                         var qv = Float32((word >> UInt32(ni * 4)) & UInt32(0xF))
-                        var wv = qv * sg + bg
                         var xv = Float32(x_ptr[unsafe_offset=x_gbase + wi * 8 + ni])
-                        acc += xv * wv
+                        comptime if HAS_BIAS:
+                            if big_sb:
+                                var term = (xv * sg) * qv if qv != Float32(0.0) else Float32(0.0)
+                                acc += term + xv * bg
+                            else:
+                                acc += xv * (qv * sg + bg)
+                        else:
+                            var qc = qv - Float32(8.0)
+                            if big_sb:
+                                if qc != Float32(0.0):
+                                    acc += (xv * sg) * qc
+                            else:
+                                acc += xv * (qc * sg)
             out_ptr[unsafe_offset=pid * n_i + col] = Scalar[DT](acc)
             r += 2
     """
@@ -1625,7 +1637,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
                 _ = Atomic.fetch_add(ovf_flag, Int32(1))
             barrier()
             if ovf_flag[unsafe_offset=0] != Int32(0):
-                _dfm_moe_m5_f16_overflow_fallback[DT, ST, LIT, GROUP_SIZE, HAS_BIAS, HAS_LHS_IDX, X_DIV_ONE, N_ALIGNED](
+                _dfm_moe_w4_overflow_fallback[DT, ST, LIT, GROUP_SIZE, HAS_BIAS, HAS_LHS_IDX, X_DIV_ONE, N_ALIGNED](
                     x_ptr, w_ptr, s_ptr, b_ptr, lhs_idx_ptr, sorted_pairs_ptr, out_ptr,
                     e_cur, start, count, n_blk, n_i, k_i, m_lhs, t_dim
                 )
@@ -1866,7 +1878,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
                 _ = Atomic.fetch_add(ovf_flag, Int32(1))
             barrier()
             if ovf_flag[unsafe_offset=0] != Int32(0):
-                _dfm_moe_m5_f16_overflow_fallback[DT, ST, LIT, GROUP_SIZE, HAS_BIAS, HAS_LHS_IDX, X_DIV_ONE, N_ALIGNED](
+                _dfm_moe_w4_overflow_fallback[DT, ST, LIT, GROUP_SIZE, HAS_BIAS, HAS_LHS_IDX, X_DIV_ONE, N_ALIGNED](
                     x_ptr, w_ptr, s_ptr, b_ptr, lhs_idx_ptr, sorted_pairs_ptr, out_ptr,
                     e_cur, start, count, n_blk, n_i, k_i, m_lhs, t_dim
                 )
@@ -1931,91 +1943,23 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
         var n_i = Int(n_out)
         if n_blk >= n_i:
             return
-        var t_id = Int(block_idx.y)
         var num_tiles = Int(tile_sched_ptr[unsafe_offset=0])
+        var t_id = Int(block_idx.y)
+        var t_stride = Int(grid_dim.y)
         if t_id >= num_tiles:
             return
 
-        var t_base = t_id * 3 + 1
-        var e_cur = Int(tile_sched_ptr[unsafe_offset=t_base])
-        var start = Int(tile_sched_ptr[unsafe_offset=t_base + 1])
-        var count = Int(tile_sched_ptr[unsafe_offset=t_base + 2])
         var tid = Int(thread_idx.x)
-
-        if e_cur < 0:
-            if tid < BN:
-                var col = n_blk + tid
-                if col < n_i:
-                    for r in range(count):
-                        var pid = Int(sorted_pairs_ptr[unsafe_offset=start + r])
-                        out_ptr[unsafe_offset=pid * n_i + col] = Scalar[DT](0.0)
-            return
-
         var k_i = Int(k_in)
         var k_words = k_i >> 3
         var num_groups = k_i >> G_SHIFT
         var num_k_tiles = k_i // BK
-        var w_exp_off = e_cur * n_i * k_words
-        var s_exp_off = e_cur * n_i * num_groups
-        var w_exp_ptr = w_ptr.unsafe_offset(w_exp_off)
 
-        var aln16 = ((Int(x_ptr) & 15) == 0) and ((Int(w_exp_ptr) & 15) == 0)
-        if not aln16:
-            _dfm_moe_m5_f16_overflow_fallback[DT, ST, LIT, GROUP_SIZE, HAS_BIAS, HAS_LHS_IDX, X_DIV_ONE, False](
-                x_ptr, w_ptr, s_ptr, b_ptr, lhs_idx_ptr, sorted_pairs_ptr, out_ptr,
-                e_cur, start, count, n_blk, n_i, k_i, m_lhs, t_dim
-            )
-            return
-
-        var a_smem = stack_allocation[STAGES * A_STAGE_ELEMS, Scalar[DT], address_space=AddressSpace.shared]()
-        var w_smem = stack_allocation[STAGES * W_STAGE_ELEMS, UInt32, address_space=AddressSpace.shared]()
+        var a_smem = stack_allocation[STAGES * A_STAGE_ELEMS, Scalar[DT], alignment=16, address_space=AddressSpace.shared]()
+        var w_smem = stack_allocation[STAGES * W_STAGE_ELEMS, UInt32, alignment=16, address_space=AddressSpace.shared]()
         var xr_smem = stack_allocation[BM, Int64, address_space=AddressSpace.shared]()
         var pid_smem = stack_allocation[BM, Int32, address_space=AddressSpace.shared]()
         var ovf_flag = stack_allocation[1, Int32, address_space=AddressSpace.shared]()
-
-        if tid < BM:
-            if tid < count:
-                var pid = sorted_pairs_ptr[unsafe_offset=start + tid]
-                pid_smem[unsafe_offset=tid] = pid
-                xr_smem[unsafe_offset=tid] = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, pid, t_dim, m_lhs)
-            else:
-                pid_smem[unsafe_offset=tid] = Int32(-1)
-                xr_smem[unsafe_offset=tid] = Int64(-1)
-        comptime if DT == DType.float16:
-            if tid == 0:
-                ovf_flag[unsafe_offset=0] = Int32(0)
-        barrier()
-
-        if count < BM or HAS_LHS_IDX:
-            comptime for stg in range(STAGES):
-                var a_off = stg * A_STAGE_ELEMS
-                comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
-                    var v_idx = it + tid
-                    if v_idx < A_TOTAL_VECS:
-                        var r = v_idx // A_VECS_PER_ROW
-                        if xr_smem[unsafe_offset=r] < Int64(0):
-                            var c = (v_idx - r * A_VECS_PER_ROW) * 8
-                            a_smem.unsafe_store[width=8, alignment=16](a_off + r * STRIDE_A + c, SIMD[DT, 8](0.0))
-        if n_blk + BN > n_i:
-            comptime for stg in range(STAGES):
-                var w_off = stg * W_STAGE_ELEMS
-                comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
-                    var v_idx = it + tid
-                    if v_idx < W_TOTAL_VECS:
-                        var r = v_idx // W_VECS_PER_ROW
-                        if n_blk + r >= n_i:
-                            var c = (v_idx - r * W_VECS_PER_ROW) * 4
-                            w_smem.unsafe_store[width=4, alignment=16](w_off + r * STRIDE_W + c, SIMD[DType.uint32, 4](0))
-        if count < BM or HAS_LHS_IDX or (n_blk + BN > n_i):
-            barrier()
-
-        var xr_reg = StaticTuple[Int, A_ITERS](-1)
-        comptime for ii in range(A_ITERS):
-            var v_idx = ii * NTHREADS + tid
-            if v_idx < A_TOTAL_VECS:
-                var r = v_idx // A_VECS_PER_ROW
-                var xr = Int(xr_smem[unsafe_offset=r])
-                xr_reg[ii] = xr * k_i if xr >= 0 else -1
 
         var wid = tid >> 5
         var lid = Int(lane_id())
@@ -2030,199 +1974,280 @@ defmodule DarkFlameMaster.Codegen.GPU.LibMoE do
         var ldm_warp_off = ldm_row * STRIDE_A + ldm_col
         var w_warp_off = wn_local * STRIDE_W
 
-        var acc = StaticTuple[SIMD[DType.float32, 4], MT * NT](SIMD[DType.float32, 4](0.0))
-        var sc_cur = StaticTuple[SIMD[DT, 2], NT](SIMD[DT, 2](0.0))
-        var bi_cur = StaticTuple[SIMD[DT, 2], NT](SIMD[DT, 2](0.0))
-        var prev_g = -1
-        var local_ovf = False
-
         var x_g = Pointer[Scalar[DT], MutAnyOrigin, address_space=AddressSpace.global](unsafe_from_address=Int(x_ptr))
-        var w_g = Pointer[UInt32, MutAnyOrigin, address_space=AddressSpace.global](unsafe_from_address=Int(w_exp_ptr))
-
-        comptime for s_i in range(STAGES - 1):
-            if s_i < num_k_tiles:
-                var k0 = s_i * BK
-                var kw0 = k0 >> 3
-                var a_off = s_i * A_STAGE_ELEMS
-                var w_off = s_i * W_STAGE_ELEMS
-                comptime for ii in range(A_ITERS):
-                    var v_idx = ii * NTHREADS + tid
-                    if v_idx < A_TOTAL_VECS:
-                        var xo = xr_reg[ii]
-                        if xo >= 0:
-                            var r = v_idx // A_VECS_PER_ROW
-                            var c = (v_idx - r * A_VECS_PER_ROW) * 8
-                            async_copy[16](x_g.unsafe_offset(xo + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
+        var pad_n = n_blk + BN > n_i
+        if pad_n:
+            comptime for stg in range(STAGES):
+                var w_off = stg * W_STAGE_ELEMS
                 comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
                     var v_idx = it + tid
                     if v_idx < W_TOTAL_VECS:
                         var r = v_idx // W_VECS_PER_ROW
-                        var gn = n_blk + r
-                        if gn < n_i:
+                        if n_blk + r >= n_i:
                             var c = (v_idx - r * W_VECS_PER_ROW) * 4
-                            async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
-            async_copy_commit_group()
+                            w_smem.unsafe_store[width=4, alignment=16](w_off + r * STRIDE_W + c, SIMD[DType.uint32, 4](0))
 
-        for kt in range(num_k_tiles):
-            comptime if STAGES >= 3:
-                async_copy_wait_group(Int32(STAGES - 2))
-                barrier()
-                var fetch_kt = kt + (STAGES - 1)
-                if fetch_kt < num_k_tiles:
-                    var k0 = fetch_kt * BK
-                    var kw0 = k0 >> 3
-                    var stg = fetch_kt % STAGES
-                    var a_off = stg * A_STAGE_ELEMS
-                    var w_off = stg * W_STAGE_ELEMS
-                    comptime for ii in range(A_ITERS):
-                        var v_idx = ii * NTHREADS + tid
-                        if v_idx < A_TOTAL_VECS:
-                            var xo = xr_reg[ii]
-                            if xo >= 0:
-                                var r = v_idx // A_VECS_PER_ROW
-                                var c = (v_idx - r * A_VECS_PER_ROW) * 8
-                                async_copy[16](x_g.unsafe_offset(xo + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
-                    comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
-                        var v_idx = it + tid
-                        if v_idx < W_TOTAL_VECS:
-                            var r = v_idx // W_VECS_PER_ROW
-                            var gn = n_blk + r
-                            if gn < n_i:
-                                var c = (v_idx - r * W_VECS_PER_ROW) * 4
-                                async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
-                async_copy_commit_group()
-            else:
-                var fetch_kt = kt + 1
-                if fetch_kt < num_k_tiles:
-                    var k0 = fetch_kt * BK
-                    var kw0 = k0 >> 3
-                    var stg = fetch_kt & 1
-                    var a_off = stg * A_STAGE_ELEMS
-                    var w_off = stg * W_STAGE_ELEMS
-                    comptime for ii in range(A_ITERS):
-                        var v_idx = ii * NTHREADS + tid
-                        if v_idx < A_TOTAL_VECS:
-                            var xo = xr_reg[ii]
-                            if xo >= 0:
-                                var r = v_idx // A_VECS_PER_ROW
-                                var c = (v_idx - r * A_VECS_PER_ROW) * 8
-                                async_copy[16](x_g.unsafe_offset(xo + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
-                    comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
-                        var v_idx = it + tid
-                        if v_idx < W_TOTAL_VECS:
-                            var r = v_idx // W_VECS_PER_ROW
-                            var gn = n_blk + r
-                            if gn < n_i:
-                                var c = (v_idx - r * W_VECS_PER_ROW) * 4
-                                async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
-                async_copy_commit_group()
-                async_copy_wait_group(Int32(1))
-                barrier()
+        var out_aln4 = ((Int(out_ptr) & 3) == 0) and ((n_i & 1) == 0)
 
-            var cur_stg = kt % STAGES
-            var a_off = cur_stg * A_STAGE_ELEMS
-            var w_off = cur_stg * W_STAGE_ELEMS
+        while t_id < num_tiles:
+            var t_base = t_id * 3 + 1
+            var e_cur = Int(tile_sched_ptr[unsafe_offset=t_base])
+            var start = Int(tile_sched_ptr[unsafe_offset=t_base + 1])
+            var count = Int(tile_sched_ptr[unsafe_offset=t_base + 2])
 
-            comptime for ks in range(K_STEPS):
-                var ko = ks * 16
-                comptime if (ks * 16) % GROUP_SIZE == 0:
-                    var g_cur = (kt * BK + ko) >> G_SHIFT
-                    if g_cur != prev_g:
-                        prev_g = g_cur
-                        comptime for ni in range(NT):
-                            var nr = wn_glob + ni * 8
-                            if nr < n_i:
-                                var go = s_exp_off + nr * num_groups + g_cur
-                                var s_raw = s_ptr[unsafe_offset=go]
-                                sc_cur[ni] = SIMD[DT, 2](Scalar[DT](s_raw))
-                                comptime if HAS_BIAS:
-                                    var b_raw = b_ptr[unsafe_offset=go]
-                                    bi_cur[ni] = SIMD[DT, 2](Scalar[DT](b_raw))
-                                    comptime if DT == DType.float16:
-                                        var sf = Float32(s_raw)
-                                        var bf = Float32(b_raw)
-                                        if abs(bf) > Float32(65504.0) or abs(Float32(15.0) * sf + bf) > Float32(65504.0):
-                                            local_ovf = True
-                                else:
-                                    comptime if DT == DType.float16:
-                                        var sf = Float32(s_raw)
-                                        if abs(Float32(8.0) * sf) > Float32(65504.0):
-                                            local_ovf = True
+            if e_cur < 0:
+                if tid < BN:
+                    var col = n_blk + tid
+                    if col < n_i:
+                        for r in range(count):
+                            var pid = Int(sorted_pairs_ptr[unsafe_offset=start + r])
+                            out_ptr[unsafe_offset=pid * n_i + col] = Scalar[DT](0.0)
+                t_id += t_stride
+                continue
 
-                comptime if MT == 1 or BK <= 64:
-                    var a_base = a_smem.unsafe_offset(a_off + ldm_warp_off)
-                    var w_base = w_off + w_warp_off
-                    var bfs = StaticTuple[SIMD[DT, 4], NT](SIMD[DT, 4](0.0))
-                    comptime for ni in range(NT):
-                        var wd = w_smem.unsafe_load[width=2, alignment=8](w_base + ni * (8 * STRIDE_W) + ks * 2)
-                        var b0 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[0], sh, sc_cur[ni], bi_cur[ni])
-                        var b1 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[1], sh, sc_cur[ni], bi_cur[ni])
-                        bfs[ni] = b0.join(b1)
+            var w_exp_off = e_cur * n_i * k_words
+            var s_exp_off = e_cur * n_i * num_groups
+            var w_exp_ptr = w_ptr.unsafe_offset(w_exp_off)
 
-                    comptime for mi in range(MT):
-                        var af_i = ld_matrix[8](a_base.unsafe_offset(mi * (16 * STRIDE_A) + ko))
-                        comptime for ni in range(NT):
-                            var c_val = acc[mi * NT + ni]
-                            mma(c_val, af_i, bfs[ni], c_val)
-                            acc[mi * NT + ni] = c_val
+            var aln16 = ((Int(x_ptr) & 15) == 0) and ((Int(w_exp_ptr) & 15) == 0)
+            if not aln16:
+                _dfm_moe_w4_overflow_fallback[DT, ST, LIT, GROUP_SIZE, HAS_BIAS, HAS_LHS_IDX, X_DIV_ONE, False](
+                    x_ptr, w_ptr, s_ptr, b_ptr, lhs_idx_ptr, sorted_pairs_ptr, out_ptr,
+                    e_cur, start, count, n_blk, n_i, k_i, m_lhs, t_dim
+                )
+                t_id += t_stride
+                continue
+
+            if tid < BM:
+                if tid < count:
+                    var pid = sorted_pairs_ptr[unsafe_offset=start + tid]
+                    pid_smem[unsafe_offset=tid] = pid
+                    xr_smem[unsafe_offset=tid] = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, pid, t_dim, m_lhs)
                 else:
-                    var af = StaticTuple[SIMD[DT, 8], MT](SIMD[DT, 8](0.0))
-                    comptime for mi in range(MT):
-                        var p = a_smem.unsafe_offset(a_off + (mi * 16 + ldm_row) * STRIDE_A + ko + ldm_col)
-                        af[mi] = ld_matrix[8](p)
+                    pid_smem[unsafe_offset=tid] = Int32(-1)
+                    xr_smem[unsafe_offset=tid] = Int64(-1)
+            if tid == 0:
+                ovf_flag[unsafe_offset=0] = Int32(0)
+            barrier()
 
-                    comptime for ni in range(NT):
-                        var w_row = wn_local + ni * 8
-                        var wd = w_smem.unsafe_load[width=2, alignment=8](w_off + w_row * STRIDE_W + ks * 2)
-                        var b0 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[0], sh, sc_cur[ni], bi_cur[ni])
-                        var b1 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[1], sh, sc_cur[ni], bi_cur[ni])
-                        var bf = b0.join(b1)
-                        comptime for mi in range(MT):
-                            var c_val = acc[mi * NT + ni]
-                            mma(c_val, af[mi], bf, c_val)
-                            acc[mi * NT + ni] = c_val
-
-            comptime if STAGES == 2:
+            if count < BM or HAS_LHS_IDX:
+                comptime for stg in range(STAGES):
+                    var a_off = stg * A_STAGE_ELEMS
+                    comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
+                        var v_idx = it + tid
+                        if v_idx < A_TOTAL_VECS:
+                            var r = v_idx // A_VECS_PER_ROW
+                            if xr_smem[unsafe_offset=r] < Int64(0):
+                                var c = (v_idx - r * A_VECS_PER_ROW) * 8
+                                a_smem.unsafe_store[width=8, alignment=16](a_off + r * STRIDE_A + c, SIMD[DT, 8](0.0))
                 barrier()
 
-        async_copy_wait_group(Int32(0))
+            var xr_reg = StaticTuple[Int, A_ITERS](-1)
+            comptime for ii in range(A_ITERS):
+                var v_idx = ii * NTHREADS + tid
+                if v_idx < A_TOTAL_VECS:
+                    var r = v_idx // A_VECS_PER_ROW
+                    var xr = Int(xr_smem[unsafe_offset=r])
+                    xr_reg[ii] = xr * k_i if xr >= 0 else -1
 
-        comptime if DT == DType.float16:
+            var acc = StaticTuple[SIMD[DType.float32, 4], MT * NT](SIMD[DType.float32, 4](0.0))
+            var sc_cur = StaticTuple[SIMD[DT, 2], NT](SIMD[DT, 2](0.0))
+            var bi_cur = StaticTuple[SIMD[DT, 2], NT](SIMD[DT, 2](0.0))
+            var prev_g = -1
+            var local_ovf = False
+
+            var w_g = Pointer[UInt32, MutAnyOrigin, address_space=AddressSpace.global](unsafe_from_address=Int(w_exp_ptr))
+
+            comptime for s_i in range(STAGES - 1):
+                if s_i < num_k_tiles:
+                    var k0 = s_i * BK
+                    var kw0 = k0 >> 3
+                    var a_off = s_i * A_STAGE_ELEMS
+                    var w_off = s_i * W_STAGE_ELEMS
+                    comptime for ii in range(A_ITERS):
+                        var v_idx = ii * NTHREADS + tid
+                        if v_idx < A_TOTAL_VECS:
+                            var xo = xr_reg[ii]
+                            if xo >= 0:
+                                var r = v_idx // A_VECS_PER_ROW
+                                var c = (v_idx - r * A_VECS_PER_ROW) * 8
+                                async_copy[16](x_g.unsafe_offset(xo + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
+                    comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
+                        var v_idx = it + tid
+                        if v_idx < W_TOTAL_VECS:
+                            var r = v_idx // W_VECS_PER_ROW
+                            var gn = n_blk + r
+                            if gn < n_i:
+                                var c = (v_idx - r * W_VECS_PER_ROW) * 4
+                                async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
+                async_copy_commit_group()
+
+            for kt in range(num_k_tiles):
+                comptime if STAGES >= 3:
+                    async_copy_wait_group(Int32(STAGES - 2))
+                    barrier()
+                    var fetch_kt = kt + (STAGES - 1)
+                    if fetch_kt < num_k_tiles:
+                        var k0 = fetch_kt * BK
+                        var kw0 = k0 >> 3
+                        var stg = fetch_kt % STAGES
+                        var a_off = stg * A_STAGE_ELEMS
+                        var w_off = stg * W_STAGE_ELEMS
+                        comptime for ii in range(A_ITERS):
+                            var v_idx = ii * NTHREADS + tid
+                            if v_idx < A_TOTAL_VECS:
+                                var xo = xr_reg[ii]
+                                if xo >= 0:
+                                    var r = v_idx // A_VECS_PER_ROW
+                                    var c = (v_idx - r * A_VECS_PER_ROW) * 8
+                                    async_copy[16](x_g.unsafe_offset(xo + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
+                        comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
+                            var v_idx = it + tid
+                            if v_idx < W_TOTAL_VECS:
+                                var r = v_idx // W_VECS_PER_ROW
+                                var gn = n_blk + r
+                                if gn < n_i:
+                                    var c = (v_idx - r * W_VECS_PER_ROW) * 4
+                                    async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
+                    async_copy_commit_group()
+                else:
+                    var fetch_kt = kt + 1
+                    if fetch_kt < num_k_tiles:
+                        var k0 = fetch_kt * BK
+                        var kw0 = k0 >> 3
+                        var stg = fetch_kt & 1
+                        var a_off = stg * A_STAGE_ELEMS
+                        var w_off = stg * W_STAGE_ELEMS
+                        comptime for ii in range(A_ITERS):
+                            var v_idx = ii * NTHREADS + tid
+                            if v_idx < A_TOTAL_VECS:
+                                var xo = xr_reg[ii]
+                                if xo >= 0:
+                                    var r = v_idx // A_VECS_PER_ROW
+                                    var c = (v_idx - r * A_VECS_PER_ROW) * 8
+                                    async_copy[16](x_g.unsafe_offset(xo + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
+                        comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
+                            var v_idx = it + tid
+                            if v_idx < W_TOTAL_VECS:
+                                var r = v_idx // W_VECS_PER_ROW
+                                var gn = n_blk + r
+                                if gn < n_i:
+                                    var c = (v_idx - r * W_VECS_PER_ROW) * 4
+                                    async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
+                    async_copy_commit_group()
+                    async_copy_wait_group(Int32(1))
+                    barrier()
+
+                var cur_stg = kt % STAGES
+                var a_off = cur_stg * A_STAGE_ELEMS
+                var w_off = cur_stg * W_STAGE_ELEMS
+
+                comptime for ks in range(K_STEPS):
+                    var ko = ks * 16
+                    comptime if (ks * 16) % GROUP_SIZE == 0:
+                        var g_cur = (kt * BK + ko) >> G_SHIFT
+                        if g_cur != prev_g:
+                            prev_g = g_cur
+                            comptime for ni in range(NT):
+                                var nr = wn_glob + ni * 8
+                                if nr < n_i:
+                                    var go = s_exp_off + nr * num_groups + g_cur
+                                    var s_raw = s_ptr[unsafe_offset=go]
+                                    sc_cur[ni] = SIMD[DT, 2](Scalar[DT](s_raw))
+                                    var sf = Float32(s_raw)
+                                    comptime if HAS_BIAS:
+                                        var b_raw = b_ptr[unsafe_offset=go]
+                                        bi_cur[ni] = SIMD[DT, 2](Scalar[DT](b_raw))
+                                        var bf = Float32(b_raw)
+                                        comptime if DT == DType.float16:
+                                            if abs(sf) > Float32(4366.0) or abs(bf) > Float32(65504.0) or abs(Float32(15.0) * sf + bf) > Float32(65504.0):
+                                                local_ovf = True
+                                        else:
+                                            if abs(sf) > Float32(2.25e37) or abs(bf) > Float32(3.38e38) or abs(Float32(15.0) * sf + bf) > Float32(3.38e38):
+                                                local_ovf = True
+                                    else:
+                                        comptime if DT == DType.float16:
+                                            if abs(sf) > Float32(8188.0):
+                                                local_ovf = True
+                                        else:
+                                            if abs(sf) > Float32(4.23e37):
+                                                local_ovf = True
+
+                    comptime if MT == 1 or BK <= 64:
+                        var a_base = a_smem.unsafe_offset(a_off + ldm_warp_off)
+                        var w_base = w_off + w_warp_off
+                        var bfs = StaticTuple[SIMD[DT, 4], NT](SIMD[DT, 4](0.0))
+                        comptime for ni in range(NT):
+                            var wd = w_smem.unsafe_load[width=2, alignment=8](w_base + ni * (8 * STRIDE_W) + ks * 2)
+                            var b0 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[0], sh, sc_cur[ni], bi_cur[ni])
+                            var b1 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[1], sh, sc_cur[ni], bi_cur[ni])
+                            bfs[ni] = b0.join(b1)
+
+                        comptime for mi in range(MT):
+                            var af_i = ld_matrix[8](a_base.unsafe_offset(mi * (16 * STRIDE_A) + ko))
+                            comptime for ni in range(NT):
+                                var c_val = acc[mi * NT + ni]
+                                mma(c_val, af_i, bfs[ni], c_val)
+                                acc[mi * NT + ni] = c_val
+                    else:
+                        var af = StaticTuple[SIMD[DT, 8], MT](SIMD[DT, 8](0.0))
+                        comptime for mi in range(MT):
+                            var p = a_smem.unsafe_offset(a_off + (mi * 16 + ldm_row) * STRIDE_A + ko + ldm_col)
+                            af[mi] = ld_matrix[8](p)
+
+                        comptime for ni in range(NT):
+                            var w_row = wn_local + ni * 8
+                            var wd = w_smem.unsafe_load[width=2, alignment=8](w_off + w_row * STRIDE_W + ks * 2)
+                            var b0 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[0], sh, sc_cur[ni], bi_cur[ni])
+                            var b1 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[1], sh, sc_cur[ni], bi_cur[ni])
+                            var bf = b0.join(b1)
+                            comptime for mi in range(MT):
+                                var c_val = acc[mi * NT + ni]
+                                mma(c_val, af[mi], bf, c_val)
+                                acc[mi * NT + ni] = c_val
+
+                comptime if STAGES == 2:
+                    barrier()
+
+            async_copy_wait_group(Int32(0))
+
             if local_ovf:
                 _ = Atomic.fetch_add(ovf_flag, Int32(1))
             barrier()
             if ovf_flag[unsafe_offset=0] != Int32(0):
-                _dfm_moe_m5_f16_overflow_fallback[DT, ST, LIT, GROUP_SIZE, HAS_BIAS, HAS_LHS_IDX, X_DIV_ONE, False](
+                _dfm_moe_w4_overflow_fallback[DT, ST, LIT, GROUP_SIZE, HAS_BIAS, HAS_LHS_IDX, X_DIV_ONE, False](
                     x_ptr, w_ptr, s_ptr, b_ptr, lhs_idx_ptr, sorted_pairs_ptr, out_ptr,
                     e_cur, start, count, n_blk, n_i, k_i, m_lhs, t_dim
                 )
-                return
+            else:
+                comptime for mi in range(MT):
+                    var lr0 = mi * 16 + g
+                    var lr1 = lr0 + 8
+                    var p0 = Int(pid_smem[unsafe_offset=lr0])
+                    var p1 = Int(pid_smem[unsafe_offset=lr1])
+                    comptime for ni in range(NT):
+                        var c0 = n_blk + wid * 16 + ni * 8 + 2 * t
+                        var d = acc[mi * NT + ni]
+                        if out_aln4 and c0 + 1 < n_i:
+                            if p0 >= 0:
+                                out_ptr.unsafe_store[width=2, alignment=4](p0 * n_i + c0, d.slice[2, offset=0]().cast[DT]())
+                            if p1 >= 0:
+                                out_ptr.unsafe_store[width=2, alignment=4](p1 * n_i + c0, d.slice[2, offset=2]().cast[DT]())
+                        else:
+                            if c0 < n_i:
+                                if p0 >= 0:
+                                    out_ptr[unsafe_offset=p0 * n_i + c0] = Scalar[DT](d[0])
+                                if p1 >= 0:
+                                    out_ptr[unsafe_offset=p1 * n_i + c0] = Scalar[DT](d[2])
+                            if c0 + 1 < n_i:
+                                if p0 >= 0:
+                                    out_ptr[unsafe_offset=p0 * n_i + c0 + 1] = Scalar[DT](d[1])
+                                if p1 >= 0:
+                                    out_ptr[unsafe_offset=p1 * n_i + c0 + 1] = Scalar[DT](d[3])
 
-        var out_aln4 = ((Int(out_ptr) & 3) == 0) and ((n_i & 1) == 0)
-        comptime for mi in range(MT):
-            var lr0 = mi * 16 + g
-            var lr1 = lr0 + 8
-            var p0 = Int(pid_smem[unsafe_offset=lr0])
-            var p1 = Int(pid_smem[unsafe_offset=lr1])
-            comptime for ni in range(NT):
-                var c0 = n_blk + wid * 16 + ni * 8 + 2 * t
-                var d = acc[mi * NT + ni]
-                if out_aln4 and c0 + 1 < n_i:
-                    if p0 >= 0:
-                        out_ptr.unsafe_store[width=2, alignment=4](p0 * n_i + c0, d.slice[2, offset=0]().cast[DT]())
-                    if p1 >= 0:
-                        out_ptr.unsafe_store[width=2, alignment=4](p1 * n_i + c0, d.slice[2, offset=2]().cast[DT]())
-                else:
-                    if c0 < n_i:
-                        if p0 >= 0:
-                            out_ptr[unsafe_offset=p0 * n_i + c0] = Scalar[DT](d[0])
-                        if p1 >= 0:
-                            out_ptr[unsafe_offset=p1 * n_i + c0] = Scalar[DT](d[2])
-                    if c0 + 1 < n_i:
-                        if p0 >= 0:
-                            out_ptr[unsafe_offset=p0 * n_i + c0 + 1] = Scalar[DT](d[1])
-                        if p1 >= 0:
-                            out_ptr[unsafe_offset=p1 * n_i + c0 + 1] = Scalar[DT](d[3])
+            t_id += t_stride
+            if t_id < num_tiles:
+                barrier()
     """
     |> String.trim_trailing()
   end

@@ -21,7 +21,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     helper_defs = Ops.helper_definitions(graph, device: :gpu)
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
-    cuda_sm80_mma? = DarkFlameMaster.Toolchain.cuda_sm80_mma_gpu?(opts)
+    cuda_sm80_mma? = DarkFlameMaster.Toolchain.cuda_sm80_mma_gpu?(opts) and not apple_m5_mma?
     cuda_sm90? = DarkFlameMaster.Toolchain.cuda_sm90_gpu?(opts)
     apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
@@ -42,7 +42,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     uses_smem? = uses_shared_memory?(graph)
     uses_atomic? = uses_atomic?(graph)
 
-    scratch = scratch_layout(graph, opts)
+    scratch = scratch_layout(graph, Keyword.put(opts, :cuda_w4_mma, cuda_sm80_mma?))
 
     {kernel_defs, launch_stmts} =
       graph.stages
@@ -267,7 +267,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             String.contains?(compiler_kernels_code, "_dfm_store_vec["),
           do: LibCore.emit_gpu_aligned_vec_io_helpers()
         ),
-        if(Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_unpack_w4_one8\(/, compiler_kernels_code),
+        if(Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_unpack_w4_one8[\(\[]/, compiler_kernels_code),
           do: LibQuant.emit_gpu_unpack_w4_helper()
         ),
         if(
@@ -677,7 +677,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   def scratch_layout(%Graph{} = graph, opts \\ []) do
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
-    cuda_sm80_mma? = DarkFlameMaster.Toolchain.cuda_sm80_mma_gpu?(opts)
+    cuda_sm80_mma? = DarkFlameMaster.Toolchain.cuda_sm80_mma_gpu?(opts) and not apple_m5_mma?
     cuda_sm90? = DarkFlameMaster.Toolchain.cuda_sm90_gpu?(opts)
     apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
@@ -2850,7 +2850,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             kp[unsafe_offset=1] = sptr_addr#{store_tail}
 
     struct _DfmCgCache(Movable):
-        var enabled: Bool
+        var enabled: Atomic[Int32]
         var fail_count: Int32
         var lock: Atomic[Int32]
         var tick: Int64
@@ -2873,16 +2873,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var slot_3: _DfmCgSlot
 
         def __init__(out self):
-            var _env = getenv("DFM_CUDA_GRAPH", "1")
-            self.enabled = not (
-                _env == "0"
-                or _env == "false"
-                or _env == "FALSE"
-                or _env == "off"
-                or _env == "OFF"
-                or _env == "no"
-                or _env == "NO"
+            var _env = getenv("DFM_CUDA_GRAPH", "1").strip().lower()
+            var _en = (
+                Int32(0)
+                if (_env == "0" or _env == "false" or _env == "off" or _env == "no")
+                else Int32(1)
             )
+            self.enabled = Atomic[Int32](_en)
             self.fail_count = Int32(0)
             self.lock = Atomic[Int32](Int32(0))
             self.tick = Int64(0)
@@ -2962,6 +2959,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
             else:
                 self.warmed_0 = ctx_addr
 
+        def record_failure(mut self):
+            self.fail_count += Int32(1)
+            if self.fail_count >= Int32(4):
+                self.enabled.store(Int32(0))
+
         def try_replay(
             mut self,
             ctx_addr: UInt64,
@@ -2970,28 +2972,52 @@ defmodule DarkFlameMaster.Codegen.GPU do
             dev_outs: Pointer[UInt64, MutAnyOrigin],
             scalars_ptr: Pointer[UInt64, MutAnyOrigin],
             dims_ptr: Pointer[Int64, MutAnyOrigin],
-        ) raises -> Bool:
+        ) -> Int32:
             if self.slot_0.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
                 self.tick += Int64(1)
                 self.slot_0.last_used = self.tick
-                self.slot_0.graph.value().replay()
-                return True
+                try:
+                    self.slot_0.graph.value().replay()
+                    return Int32(1)
+                except:
+                    self.slot_0.valid = False
+                    self.slot_0.graph = None
+                    self.record_failure()
+                    return Int32(-1)
             if self.slot_1.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
                 self.tick += Int64(1)
                 self.slot_1.last_used = self.tick
-                self.slot_1.graph.value().replay()
-                return True
+                try:
+                    self.slot_1.graph.value().replay()
+                    return Int32(1)
+                except:
+                    self.slot_1.valid = False
+                    self.slot_1.graph = None
+                    self.record_failure()
+                    return Int32(-1)
             if self.slot_2.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
                 self.tick += Int64(1)
                 self.slot_2.last_used = self.tick
-                self.slot_2.graph.value().replay()
-                return True
+                try:
+                    self.slot_2.graph.value().replay()
+                    return Int32(1)
+                except:
+                    self.slot_2.valid = False
+                    self.slot_2.graph = None
+                    self.record_failure()
+                    return Int32(-1)
             if self.slot_3.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
                 self.tick += Int64(1)
                 self.slot_3.last_used = self.tick
-                self.slot_3.graph.value().replay()
-                return True
-            return False
+                try:
+                    self.slot_3.graph.value().replay()
+                    return Int32(1)
+                except:
+                    self.slot_3.valid = False
+                    self.slot_3.graph = None
+                    self.record_failure()
+                    return Int32(-1)
+            return Int32(0)
 
         def pick_victim(self) -> Int:
             if not self.slot_0.valid:
@@ -3027,29 +3053,49 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ) raises:
             self.tick += Int64(1)
             if vic == 0:
+                self.slot_0.valid = False
                 self.slot_0.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
                 self.slot_0.last_used = self.tick
                 self.slot_0.graph = Optional[DeviceGraph](g^)
+                try:
+                    self.slot_0.graph.value().replay()
+                except e:
+                    self.slot_0.graph = None
+                    raise e^
                 self.slot_0.valid = True
-                self.slot_0.graph.value().replay()
             elif vic == 1:
+                self.slot_1.valid = False
                 self.slot_1.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
                 self.slot_1.last_used = self.tick
                 self.slot_1.graph = Optional[DeviceGraph](g^)
+                try:
+                    self.slot_1.graph.value().replay()
+                except e:
+                    self.slot_1.graph = None
+                    raise e^
                 self.slot_1.valid = True
-                self.slot_1.graph.value().replay()
             elif vic == 2:
+                self.slot_2.valid = False
                 self.slot_2.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
                 self.slot_2.last_used = self.tick
                 self.slot_2.graph = Optional[DeviceGraph](g^)
+                try:
+                    self.slot_2.graph.value().replay()
+                except e:
+                    self.slot_2.graph = None
+                    raise e^
                 self.slot_2.valid = True
-                self.slot_2.graph.value().replay()
             else:
+                self.slot_3.valid = False
                 self.slot_3.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
                 self.slot_3.last_used = self.tick
                 self.slot_3.graph = Optional[DeviceGraph](g^)
+                try:
+                    self.slot_3.graph.value().replay()
+                except e:
+                    self.slot_3.graph = None
+                    raise e^
                 self.slot_3.valid = True
-                self.slot_3.graph.value().replay()
     """
     |> String.trim_trailing()
   end
@@ -3443,14 +3489,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
       sptr_expr_lines =
         if needs_sptr? do
           [
-            "                            var _cg_sptr = UInt64(0)",
-            "                            if scratch_addr != 0:",
-            "                                var _cg_rs = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(scratch_addr))",
-            "                                _cg_sptr = UInt64(Int(_cg_rs[].unsafe_ptr()))"
+            "                                var _cg_sptr = UInt64(0)",
+            "                                if scratch_addr != 0:",
+            "                                    var _cg_rs = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(scratch_addr))",
+            "                                    _cg_sptr = UInt64(Int(_cg_rs[].unsafe_ptr()))"
           ]
           |> Enum.join("\n")
         else
-          "                            var _cg_sptr = UInt64(0)"
+          "                                var _cg_sptr = UInt64(0)"
         end
 
       """
@@ -3484,51 +3530,51 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   var _cg_handled = False
                   if st[]._cg_addr != 0:
                       var _cg = Pointer[_DfmCgCache, MutAnyOrigin](unsafe_from_address=Int(st[]._cg_addr))
-                      if _cg[].enabled:
+                      if _cg[].enabled.load() != Int32(0):
                           var _lk_exp = Int32(0)
                           if _cg[].lock.compare_exchange(_lk_exp, Int32(1)):
                               try:
+                                  if _cg[].enabled.load() != Int32(0):
       #{sptr_expr_lines}
-                                  if not _cg[].is_warmed(ctx_addr):
-                                      _dfm_gpu_exec_body(ctx, st, scratch_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr, num_dims)
-                                      _cg[].mark_warmed(ctx_addr)
-                                      _ = _cg[].admit_key(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
-                                      _cg_handled = True
-                                  else:
-                                      if _cg[].try_replay(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
+                                      if not _cg[].is_warmed(ctx_addr):
+                                          _dfm_gpu_exec_body(ctx, st, scratch_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr, num_dims)
+                                          _cg[].mark_warmed(ctx_addr)
+                                          _ = _cg[].admit_key(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
                                           _cg_handled = True
-                                      elif _cg[].admit_key(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
-                                          var _dev_ins_addr = UInt64(Int(dev_ins))
-                                          var _dev_outs_addr = UInt64(Int(dev_outs))
-                                          var _scalars_addr = UInt64(Int(scalars_ptr))
-                                          var _dims_addr = UInt64(Int(dims_ptr))
-                                          def _dfm_cg_build(mut builder: DeviceGraphBuilder) raises {imm}:
-                                              var rctx = builder.recording_context()
-                                              var _st_cap = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
-                                              _dfm_gpu_exec_body(
-                                                  Pointer(to=rctx),
-                                                  _st_cap,
-                                                  scratch_addr,
-                                                  Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_dev_ins_addr)),
-                                                  Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_dev_outs_addr)),
-                                                  Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_scalars_addr)),
-                                                  Pointer[Int64, MutAnyOrigin](unsafe_from_address=Int(_dims_addr)),
-                                                  num_dims,
-                                              )
-                                              _ = rctx
-                                          var _cap_ok = False
-                                          try:
-                                              var _vic = _cg[].pick_victim()
-                                              ctx[].synchronize()
-                                              var _g = DeviceGraph.create(ctx[], _dfm_cg_build)
-                                              _cg[].store_and_replay(_vic, _g^, ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
-                                              _cap_ok = True
-                                          except:
-                                              _cg[].fail_count += Int32(1)
-                                              if _cg[].fail_count >= Int32(4):
-                                                  _cg[].enabled = False
-                                          if _cap_ok:
+                                      else:
+                                          var _rep_rc = _cg[].try_replay(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                                          if _rep_rc == Int32(1):
                                               _cg_handled = True
+                                          elif _rep_rc == Int32(0) and _cg[].admit_key(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
+                                              var _dev_ins_addr = UInt64(Int(dev_ins))
+                                              var _dev_outs_addr = UInt64(Int(dev_outs))
+                                              var _scalars_addr = UInt64(Int(scalars_ptr))
+                                              var _dims_addr = UInt64(Int(dims_ptr))
+                                              def _dfm_cg_build(mut builder: DeviceGraphBuilder) raises {imm}:
+                                                  var rctx = builder.recording_context()
+                                                  var _st_cap = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
+                                                  _dfm_gpu_exec_body(
+                                                      Pointer(to=rctx),
+                                                      _st_cap,
+                                                      scratch_addr,
+                                                      Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_dev_ins_addr)),
+                                                      Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_dev_outs_addr)),
+                                                      Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_scalars_addr)),
+                                                      Pointer[Int64, MutAnyOrigin](unsafe_from_address=Int(_dims_addr)),
+                                                      num_dims,
+                                                  )
+                                                  _ = rctx
+                                              ctx[].synchronize()
+                                              var _cap_ok = False
+                                              try:
+                                                  var _vic = _cg[].pick_victim()
+                                                  var _g = DeviceGraph.create(ctx[], _dfm_cg_build)
+                                                  _cg[].store_and_replay(_vic, _g^, ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                                                  _cap_ok = True
+                                              except:
+                                                  _cg[].record_failure()
+                                              if _cap_ok:
+                                                  _cg_handled = True
                               finally:
                                   _cg[].lock.store(Int32(0))
                   if not _cg_handled:
@@ -20507,7 +20553,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ]
 
         if needs_tiles? do
-          min_bm = if cuda_sm80_mma?, do: 16, else: 32
+          uses_cuda_only? =
+            not gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) and
+              gather_quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?)
+
+          min_bm = if uses_cuda_only?, do: 16, else: 32
 
           ts_bytes =
             moe_tile_sched_elems(st.e, st.pairs, min_bm)
@@ -20717,10 +20767,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
         case quant_matmul_cuda_mma_plan(st) do
           {:static, bm, bn, bk, stages, 1} ->
             gx_e = "((#{n_e}) + #{bn - 1}) // #{bn}"
-            gy_e = "((#{m_e}) + #{bm - 1}) // #{bm}"
+            gy_e = "min(((#{m_e}) + #{bm - 1}) // #{bm}, 65535)"
             bdim = div(bn, 16) * 32
 
-            "#{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}, #{bm}, #{bn}, #{bk}, #{stages}, False]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, d_#{st.packed}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(1), grid_dim=(#{gy_e}, #{gx_e}), block_dim=#{bdim})"
+            "#{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}, #{bm}, #{bn}, #{bk}, #{stages}, False]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, d_#{st.packed}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(1), grid_dim=(#{gx_e}, #{gy_e}), block_dim=#{bdim})"
 
           {:static, bm, bn, bk, stages, sk} ->
             offs = Map.fetch!(scratch.quant_offsets, st.id)
@@ -20729,13 +20779,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
             sk_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(mn, sk)))
             mn_e = SymDim.to_mojo_int(mn)
             gx_e = "((#{n_e}) + #{bn - 1}) // #{bn}"
-            gy_e = "((#{m_e}) + #{bm - 1}) // #{bm}"
+            gy_e = "min(((#{m_e}) + #{bm - 1}) // #{bm}, 65535)"
             bdim = div(bn, 16) * 32
             red_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(mn, 4), @block_1d))
 
             """
             #{indent}var _qsk_#{st.id} = DeviceBuffer[DType.uint32](ctx[], _sptr.unsafe_offset(#{sk_off}).unsafe_bitcast[UInt32](), #{sk_cnt}, owning=False)
-            #{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, False, #{bm}, #{bn}, #{bk}, #{stages}, True]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, _qsk_#{st.id}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(#{sk}), grid_dim=(#{gy_e}, #{gx_e}, #{sk}), block_dim=#{bdim})
+            #{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, False, #{bm}, #{bn}, #{bk}, #{stages}, True]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, _qsk_#{st.id}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(#{sk}), grid_dim=(#{gx_e}, #{gy_e}, #{sk}), block_dim=#{bdim})
             #{indent}ctx[].enqueue_function[_dfm_gpu_qmm_splitk_reduce[#{ot}, #{has_res}]](_qsk_#{st.id}, #{res_buf}, d_#{st.out_node}, Int64(#{mn_e}), Int32(#{sk}), grid_dim=#{red_grid}, block_dim=#{@block_1d})
             """
             |> String.trim_trailing()
@@ -20748,9 +20798,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             ind2 = indent <> "    "
 
             call = fn bm, bk, stages ->
-              gy_e = "((#{m_e}) + #{bm - 1}) // #{bm}"
+              gy_e = "min(((#{m_e}) + #{bm - 1}) // #{bm}, 65535)"
 
-              "#{ind2}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}, #{bm}, 64, #{bk}, #{stages}, False]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, d_#{st.packed}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(1), grid_dim=(#{gy_e}, #{gx_e}), block_dim=128)"
+              "#{ind2}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_cuda_mma[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}, #{bm}, 64, #{bk}, #{stages}, False]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, d_#{st.packed}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), Int32(1), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
             end
 
             """
@@ -21132,7 +21182,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     build_tiles? = if sort_entry, do: sort_entry.needs_tiles?, else: uses_m5? or uses_cuda_mma?
     build_tiles_str = if build_tiles?, do: "True", else: "False"
     n_aligned = if SymDim.static_int?(st.n) and rem(st.n, 64) == 0, do: "True", else: "False"
-    tile_min_bm = if cuda_sm80_mma?, do: 16, else: 32
+    tile_min_bm = if uses_cuda_mma?, do: 16, else: 32
 
     decode_call = fn p_expr, indent ->
       gx_e = "((#{n_e}) + 3) // 4"
@@ -21167,7 +21217,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           not build_tiles? ->
             "Int32(64)"
 
-          cuda_sm80_mma? ->
+          uses_cuda_mma? ->
             cond do
               SymDim.static_int?(st.pairs) and SymDim.static_int?(st.e) and st.pairs <= 12 * st.e ->
                 "Int32(16)"
@@ -21309,7 +21359,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           cuda_call = fn bm_val, ind ->
             {bk_val, stg_val} = moe_cuda_mma_bk_stages(st, bm_val)
-            mt_e = "min(#{p_expr}, (#{e_e}) + 2 + ((#{p_expr}) // #{bm_val}))"
+            mt_e = "min(min(#{p_expr}, (#{e_e}) + 2 + ((#{p_expr}) // #{bm_val})), 65535)"
 
             "#{ind}ctx[].enqueue_function[_dfm_gpu_moe_gemm_w4_cuda_mma[#{ot}, #{sct}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}, #{bm_val}, #{bk_val}, #{stg_val}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{l_buf}, _gqt_#{st.id}, _gqs_#{st.id}, d_#{st.out_node}, Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=(_gq_nt_#{st.id}, #{mt_e}), block_dim=128)"
           end

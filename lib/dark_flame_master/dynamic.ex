@@ -3185,11 +3185,19 @@ defmodule DarkFlameMaster.Dynamic do
 
   @doc false
   def build_single_plan(graph, schema, norm_opts, precomputed_source \\ nil) do
-    source = precomputed_source || Codegen.generate(graph, norm_opts)
-
     case Keyword.fetch!(norm_opts, :device) do
-      :cpu -> build_cpu_plan(graph, schema, source, norm_opts)
-      :gpu -> build_gpu_plan(graph, schema, source, norm_opts)
+      :cpu ->
+        source = precomputed_source || Codegen.generate(graph, norm_opts)
+        build_cpu_plan(graph, schema, source, norm_opts)
+
+      :gpu ->
+        resolved_cuda_w4_mma =
+          Toolchain.cuda_sm80_mma_gpu?(norm_opts) and
+            not Toolchain.apple_metal4_mma_gpu?(norm_opts)
+
+        gpu_opts = Keyword.put(norm_opts, :cuda_w4_mma, resolved_cuda_w4_mma)
+        source = precomputed_source || Codegen.generate(graph, gpu_opts)
+        build_gpu_plan(graph, schema, source, gpu_opts)
     end
   end
 

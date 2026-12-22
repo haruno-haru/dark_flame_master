@@ -3,7 +3,7 @@ defmodule DarkFlameMaster.CudaGraphTest do
 
   import Nx.Defn
 
-  alias DarkFlameMaster.{Codegen, Dynamic, GPU, Quantization}
+  alias DarkFlameMaster.{Codegen, Donation, Dynamic, GPU, Quantization}
 
   @gpu_backend {DarkFlameMaster.Backend, device: :gpu}
 
@@ -26,7 +26,8 @@ defmodule DarkFlameMaster.CudaGraphTest do
     h1 = Nx.dot(h0, w1)
     h2 = Nx.multiply(h1, Nx.sigmoid(h1))
     h3 = Nx.dot(h2, w2)
-    Nx.add(Nx.multiply(x, 0.5), h3)
+    rms2 = Nx.rsqrt(Nx.add(Nx.mean(Nx.multiply(h3, h3), axes: [-1], keep_axes: true), 1.0e-5))
+    Nx.add(Nx.multiply(x, 0.5), Nx.multiply(h3, rms2))
   end
 
   defnp pure_multi_stage_chain(x, s1, s2) do
@@ -38,13 +39,18 @@ defmodule DarkFlameMaster.CudaGraphTest do
   end
 
   defnp donated_accum_step(acc, delta, w) do
-    h = Nx.dot(acc, w)
-    h2 = Nx.add(Nx.multiply(h, 0.01), delta)
-    Nx.add(acc, h2)
+    rms = Nx.rsqrt(Nx.add(Nx.mean(Nx.multiply(acc, acc), axes: [-1], keep_axes: true), 1.0e-5))
+    h0 = Nx.multiply(acc, rms)
+    h1 = Nx.dot(h0, w)
+    h2 = Nx.add(Nx.multiply(h1, 0.01), delta)
+    rms2 = Nx.rsqrt(Nx.add(Nx.mean(Nx.multiply(h2, h2), axes: [-1], keep_axes: true), 1.0e-5))
+    Nx.add(acc, Nx.multiply(h2, rms2))
   end
 
   defnp ping_pong_step(src, w, bias) do
-    h = Nx.dot(src, w)
+    rms = Nx.rsqrt(Nx.add(Nx.mean(Nx.multiply(src, src), axes: [-1], keep_axes: true), 1.0e-5))
+    h0 = Nx.multiply(src, rms)
+    h = Nx.dot(h0, w)
     h2 = Nx.add(h, bias)
     Nx.tanh(h2)
   end
@@ -172,9 +178,15 @@ defmodule DarkFlameMaster.CudaGraphTest do
   end
 
   defp max_abs_diff(a, b) do
-    a_f = a |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
-    b_f = b |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
-    Nx.subtract(a_f, b_f) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+    af = a |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
+    bf = b |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
+    Nx.subtract(af, bf) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+  end
+
+  defp assert_bit_exact(a, b) do
+    ab = a |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+    bb = b |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+    assert ab == bb, "expected bit-identical binary outputs (max_abs_diff=#{max_abs_diff(a, b)})"
   end
 
   describe "CUDA Graph codegen eligibility and option handling" do
@@ -192,9 +204,28 @@ defmodule DarkFlameMaster.CudaGraphTest do
         )
 
       assert src_cuda =~ "struct _DfmCgCache(Movable):"
+      assert src_cuda =~ "var enabled: Atomic[Int32]"
+      assert src_cuda =~ ~s[getenv("DFM_CUDA_GRAPH", "1").strip().lower()]
       assert src_cuda =~ "DeviceGraph.create(ctx[], _dfm_cg_build)"
-      assert src_cuda =~ ~s[getenv("DFM_CUDA_GRAPH", "1")]
       assert src_cuda =~ "def _dfm_gpu_exec_body("
+      assert src_cuda =~ "def record_failure(mut self):"
+      assert src_cuda =~ "self.enabled.store(Int32(0))"
+      assert src_cuda =~ "self.slot_0.valid = False"
+      assert src_cuda =~ "self.slot_0.graph = None"
+
+      # Verify atomic enabled is re-checked under lock and ctx[].synchronize() precedes capture try:
+      assert length(String.split(src_cuda, "if _cg[].enabled.load() != Int32(0):")) == 3
+
+      assert Regex.match?(
+               ~r/ctx\[\]\.synchronize\(\)\n\s+var _cap_ok = False\n\s+try:\n\s+var _vic = _cg\[\]\.pick_victim\(\)\n\s+var _g = DeviceGraph\.create\(ctx\[\], _dfm_cg_build\)/,
+               src_cuda
+             )
+
+      # Verify store_and_replay publishes valid = True only after replay() succeeds
+      assert Regex.match?(
+               ~r/self\.slot_0\.graph\.value\(\)\.replay\(\)\n\s+except e:\n\s+self\.slot_0\.graph = None\n\s+raise e\^\n\s+self\.slot_0\.valid = True/,
+               src_cuda
+             )
 
       src_disabled =
         Codegen.GPU.generate(g_chain,
@@ -240,6 +271,25 @@ defmodule DarkFlameMaster.CudaGraphTest do
 
       refute src_while =~ "_DfmCgCache"
 
+      # Verify donated test graphs are both genuinely CUDA-Graph-eligible and slot-0 donated
+      x_don = Nx.donatable(Nx.template({16, 64}, :f32))
+      w1_t = Nx.template({64, 128}, :f32)
+      w2_t = Nx.template({128, 64}, :f32)
+
+      for {fun, args} <- [
+            {&donated_accum_step/3, [x_don, Nx.template({16, 64}, :f32), w]},
+            {&ping_pong_step/3, [x_don, w, s]},
+            {&env_killswitch_chain/4, [x_don, w1_t, w2_t, s]}
+          ] do
+        g_don = DarkFlameMaster.to_graph(fun, args, device: :gpu)
+        assert Donation.plan(g_don) == [0]
+
+        src_don =
+          Codegen.GPU.generate(g_don, target_accelerator: "sm_120", apple_metal4_mma: false)
+
+        assert src_don =~ "_DfmCgCache"
+      end
+
       assert_raise ArgumentError, ~r/invalid :cuda_graph option/, fn ->
         Dynamic.normalize_opts!(device: :gpu, cuda_graph: :yes)
       end
@@ -272,7 +322,7 @@ defmodule DarkFlameMaster.CudaGraphTest do
         x = rand_tensor(200 + step, {16, 64}, :f32) |> to_gpu()
         out_cg = f_cg.(x, w1, w2, sc)
         out_eager = f_eager.(x, w1, w2, sc)
-        assert max_abs_diff(out_cg, out_eager) == 0.0
+        assert_bit_exact(out_cg, out_eager)
       end
 
       # Default TF32 mode also executes accurately across eager and captured replay
@@ -286,21 +336,31 @@ defmodule DarkFlameMaster.CudaGraphTest do
         assert max_abs_diff(out_cg, out_eager) <= 0.1
       end
 
-      # Runtime DFM_CUDA_GRAPH=0 kill-switch tested on a fresh kernel load
+      # Runtime DFM_CUDA_GRAPH kill-switch tested case-insensitively on fresh kernel loads
       prev = System.get_env("DFM_CUDA_GRAPH")
-      x0 = rand_tensor(250, {16, 64}, :f32) |> to_gpu()
+      x0_host = rand_tensor(250, {16, 64}, :f32)
 
       try do
-        System.put_env("DFM_CUDA_GRAPH", "0")
+        System.put_env("DFM_CUDA_GRAPH", "False")
 
         f_env0 =
           DarkFlameMaster.jit(&env_killswitch_chain/4,
             device: :gpu,
             cuda_graph: true,
+            allow_tf32: false,
             force: true
           )
 
-        out_env0 = f_env0.(x0, w1, w2, sc)
+        acc0 = to_gpu(x0_host)
+
+        acc0_final =
+          Enum.reduce(1..4, acc0, fn _, acc ->
+            {:ok, b_info} = GPU.memory_info()
+            next = f_env0.(Nx.donatable(acc), w1, w2, sc)
+            {:ok, a_info} = GPU.memory_info()
+            assert a_info.alloc_seq == b_info.alloc_seq
+            next
+          end)
 
         System.put_env("DFM_CUDA_GRAPH", "1")
 
@@ -308,16 +368,22 @@ defmodule DarkFlameMaster.CudaGraphTest do
           DarkFlameMaster.jit(&env_killswitch_chain/4,
             device: :gpu,
             cuda_graph: true,
+            allow_tf32: false,
             force: true
           )
 
-        out_env1_warm = f_env1.(x0, w1, w2, sc)
-        out_env1_cap = f_env1.(x0, w1, w2, sc)
-        out_env1_rep = f_env1.(x0, w1, w2, sc)
+        acc1 = to_gpu(x0_host)
 
-        assert max_abs_diff(out_env0, out_env1_warm) == 0.0
-        assert max_abs_diff(out_env0, out_env1_cap) == 0.0
-        assert max_abs_diff(out_env0, out_env1_rep) == 0.0
+        acc1_final =
+          Enum.reduce(1..4, acc1, fn _, acc ->
+            {:ok, b_info} = GPU.memory_info()
+            next = f_env1.(Nx.donatable(acc), w1, w2, sc)
+            {:ok, a_info} = GPU.memory_info()
+            assert a_info.alloc_seq == b_info.alloc_seq
+            next
+          end)
+
+        assert_bit_exact(acc0_final, acc1_final)
       after
         if prev == nil,
           do: System.delete_env("DFM_CUDA_GRAPH"),
@@ -339,12 +405,15 @@ defmodule DarkFlameMaster.CudaGraphTest do
 
       {final_cg, final_eager} =
         Enum.reduce(1..12, {acc_cg, acc_eager}, fn _step, {a_cg, a_ea} ->
+          {:ok, b_info} = GPU.memory_info()
           next_cg = f_cg.(Nx.donatable(a_cg), delta, w)
+          {:ok, a_info} = GPU.memory_info()
+          assert a_info.alloc_seq == b_info.alloc_seq
           next_ea = f_eager.(Nx.donatable(a_ea), delta, w)
           {next_cg, next_ea}
         end)
 
-      assert max_abs_diff(final_cg, final_eager) == 0.0
+      assert_bit_exact(final_cg, final_eager)
     end
 
     @tag :gpu
@@ -372,21 +441,25 @@ defmodule DarkFlameMaster.CudaGraphTest do
           end
         end)
 
-      assert max_abs_diff(a_cg, a_ea) == 0.0
-      assert max_abs_diff(b_cg, b_ea) == 0.0
+      assert_bit_exact(a_cg, a_ea)
+      assert_bit_exact(b_cg, b_ea)
 
-      # Exercise 4-slot LRU capture and eviction across 6 donated buffer addresses
+      # Exercise 4-slot LRU capture, replay, and eviction across 6 donated buffer addresses
       for i <- 1..6 do
         buf_init = rand_tensor(500 + i, {8, 64}, :f32, 0.2)
         buf_cg = to_gpu(buf_init)
         buf_ea = to_gpu(buf_init)
 
         {final_cg, final_ea} =
-          Enum.reduce(1..3, {buf_cg, buf_ea}, fn _, {bc, be} ->
-            {f_cg.(Nx.donatable(bc), w, b), f_eager.(Nx.donatable(be), w, b)}
+          Enum.reduce(1..4, {buf_cg, buf_ea}, fn _, {bc, be} ->
+            {:ok, b_info} = GPU.memory_info()
+            next_cg = f_cg.(Nx.donatable(bc), w, b)
+            {:ok, a_info} = GPU.memory_info()
+            assert a_info.alloc_seq == b_info.alloc_seq
+            {next_cg, f_eager.(Nx.donatable(be), w, b)}
           end)
 
-        assert max_abs_diff(final_cg, final_ea) == 0.0
+        assert_bit_exact(final_cg, final_ea)
       end
 
       # Exercise non-repeating unique-address streaming without cache thrashing
@@ -398,7 +471,7 @@ defmodule DarkFlameMaster.CudaGraphTest do
       for x <- distinct_inputs do
         out_cg = f_cg.(x, w, b)
         out_ea = f_eager.(x, w, b)
-        assert max_abs_diff(out_cg, out_ea) == 0.0
+        assert_bit_exact(out_cg, out_ea)
       end
     end
 
@@ -428,7 +501,7 @@ defmodule DarkFlameMaster.CudaGraphTest do
         out_cg = f_cg.(x, w1, w2)
         out_ea = f_eager.(x, w1, w2)
         assert Nx.shape(out_cg) == {m, 64}
-        assert max_abs_diff(out_cg, out_ea) == 0.0
+        assert_bit_exact(out_cg, out_ea)
       end
     end
 
@@ -540,9 +613,9 @@ defmodule DarkFlameMaster.CudaGraphTest do
             sin_t
           )
 
-        assert max_abs_diff(out_cg, out_ea) == 0.0
-        assert max_abs_diff(k1_next, k2_next) == 0.0
-        assert max_abs_diff(v1_next, v2_next) == 0.0
+        assert_bit_exact(out_cg, out_ea)
+        assert_bit_exact(k1_next, k2_next)
+        assert_bit_exact(v1_next, v2_next)
         {k1_next, v1_next, k2_next, v2_next}
       end)
     end
@@ -608,7 +681,7 @@ defmodule DarkFlameMaster.CudaGraphTest do
                     {:ok, bin} = GPU.to_binary(out_buf)
                     :ok = GPU.deallocate(out_buf)
                     got = Nx.from_binary(bin, :f32) |> Nx.reshape({16, 64})
-                    assert max_abs_diff(got, ref) == 0.0
+                    assert_bit_exact(got, ref)
                   end
                 end)
               end

@@ -220,7 +220,7 @@ defmodule DarkFlameMaster.Toolchain do
       end
 
     apple_metal4_mma = Keyword.get(opts, :apple_metal4_mma)
-    cuda_w4_mma = Keyword.get(opts, :cuda_w4_mma)
+    cuda_w4_mma = cuda_sm80_mma_gpu?(opts) and not apple_metal4_mma_gpu?(opts)
     standalone_gemm = Keyword.get(opts, :standalone_gemm)
 
     {mojo_path, cache_dir, precompiled, t_triple, t_cpu, t_feats, t_abi, linker_key, accel,
@@ -8448,24 +8448,28 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
+  defp env_disables_cuda_w4_mma? do
+    case System.get_env("DFM_CUDA_W4_MMA") do
+      val when is_binary(val) ->
+        String.downcase(String.trim(val)) in ["0", "false", "off", "no"]
+
+      _ ->
+        false
+    end
+  end
+
   @doc false
   @spec cuda_sm80_mma_gpu?(keyword()) :: boolean()
   def cuda_sm80_mma_gpu?(opts \\ []) do
     cond do
-      Keyword.has_key?(opts, :cuda_w4_mma) ->
+      Keyword.has_key?(opts, :cuda_w4_mma) and not is_nil(Keyword.get(opts, :cuda_w4_mma)) ->
         Keyword.get(opts, :cuda_w4_mma) == true
 
       apple_metal4_mma_gpu?(opts) or apple_fallback_gpu?(opts) ->
         false
 
-      is_binary(System.get_env("DFM_CUDA_W4_MMA")) and
-          String.trim(System.get_env("DFM_CUDA_W4_MMA")) != "" ->
-        String.downcase(String.trim(System.get_env("DFM_CUDA_W4_MMA"))) not in [
-          "0",
-          "false",
-          "off",
-          "no"
-        ]
+      env_disables_cuda_w4_mma?() ->
+        false
 
       is_binary(config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")) ->
         accel = config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")

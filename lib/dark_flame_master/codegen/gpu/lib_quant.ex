@@ -251,11 +251,12 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
   def emit_gpu_unpack_w4_helper do
     """
     @always_inline
-    def _dfm_unpack_w4_one8(word: UInt32) -> SIMD[DType.float32, 8]:
-        var p04 = bitcast[DType.float16, 2]((word & UInt32(0x000F000F)) | UInt32(0x64006400)) - SIMD[DType.float16, 2](1024.0)
-        var p15 = bitcast[DType.float16, 2](((word >> UInt32(4)) & UInt32(0x000F000F)) | UInt32(0x64006400)) - SIMD[DType.float16, 2](1024.0)
-        var p26 = bitcast[DType.float16, 2](((word >> UInt32(8)) & UInt32(0x000F000F)) | UInt32(0x64006400)) - SIMD[DType.float16, 2](1024.0)
-        var p37 = bitcast[DType.float16, 2](((word >> UInt32(12)) & UInt32(0x000F000F)) | UInt32(0x64006400)) - SIMD[DType.float16, 2](1024.0)
+    def _dfm_unpack_w4_one8[CENTERED: Bool = False](word: UInt32) -> SIMD[DType.float32, 8]:
+        comptime BIAS = SIMD[DType.float16, 2](1032.0) if CENTERED else SIMD[DType.float16, 2](1024.0)
+        var p04 = bitcast[DType.float16, 2]((word & UInt32(0x000F000F)) | UInt32(0x64006400)) - BIAS
+        var p15 = bitcast[DType.float16, 2](((word >> UInt32(4)) & UInt32(0x000F000F)) | UInt32(0x64006400)) - BIAS
+        var p26 = bitcast[DType.float16, 2](((word >> UInt32(8)) & UInt32(0x000F000F)) | UInt32(0x64006400)) - BIAS
+        var p37 = bitcast[DType.float16, 2](((word >> UInt32(12)) & UInt32(0x000F000F)) | UInt32(0x64006400)) - BIAS
         return SIMD[DType.float16, 8](p04[0], p15[0], p26[0], p37[0], p04[1], p15[1], p26[1], p37[1]).cast[DType.float32]()
     """
     |> String.trim_trailing()
@@ -336,39 +337,43 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
                 var w_base = Int(row_base) * Int(k_words) + Int(w_off)
                 var wd = w_ptr.unsafe_load[width=4, alignment=16](w_base)
                 var x0 = x_ptr.unsafe_load[width=8, alignment=X_ALN](k_off).cast[DType.float32]()
-                var qv = x0 * _dfm_unpack_w4_one8(wd[0])
+                var qv = x0 * _dfm_unpack_w4_one8[not HAS_BIAS](wd[0])
                 var xv = x0
                 var x1 = x_ptr.unsafe_load[width=8, alignment=X_ALN](k_off + 8).cast[DType.float32]()
-                qv += x1 * _dfm_unpack_w4_one8(wd[1])
-                xv += x1
+                qv += x1 * _dfm_unpack_w4_one8[not HAS_BIAS](wd[1])
+                comptime if HAS_BIAS:
+                    xv += x1
                 var x2 = x_ptr.unsafe_load[width=8, alignment=X_ALN](k_off + 16).cast[DType.float32]()
-                qv += x2 * _dfm_unpack_w4_one8(wd[2])
-                xv += x2
+                qv += x2 * _dfm_unpack_w4_one8[not HAS_BIAS](wd[2])
+                comptime if HAS_BIAS:
+                    xv += x2
                 var x3 = x_ptr.unsafe_load[width=8, alignment=X_ALN](k_off + 24).cast[DType.float32]()
-                qv += x3 * _dfm_unpack_w4_one8(wd[3])
-                xv += x3
+                qv += x3 * _dfm_unpack_w4_one8[not HAS_BIAS](wd[3])
+                comptime if HAS_BIAS:
+                    xv += x3
                 var qdot = qv.reduce_add()
-                var xsum = xv.reduce_add()
                 var g = Int(row_base) * Int(num_groups) + Int(g_idx)
                 var s = Float32(s_ptr[unsafe_offset=g])
                 comptime if HAS_BIAS:
+                    var xsum = xv.reduce_add()
                     a0 += s * qdot + Float32(b_ptr[unsafe_offset=g]) * xsum
                 else:
-                    a0 += s * (qdot - Float32(8.0) * xsum)
+                    _ = xv
+                    a0 += s * qdot
             else:
                 var x0 = x_ptr.unsafe_load[width=8, alignment=X_ALN](k_off).cast[DType.float32]()
                 var x1 = x_ptr.unsafe_load[width=8, alignment=X_ALN](k_off + 8).cast[DType.float32]()
                 var x2 = x_ptr.unsafe_load[width=8, alignment=X_ALN](k_off + 16).cast[DType.float32]()
                 var x3 = x_ptr.unsafe_load[width=8, alignment=X_ALN](k_off + 24).cast[DType.float32]()
-                var xsum = ((x0 + x1) + (x2 + x3)).reduce_add()
+                var xsum = ((x0 + x1) + (x2 + x3)).reduce_add() if HAS_BIAS else Float32(0.0)
 
                 comptime for r in range(NR):
                     var row = row_base + Int32(r)
                     if row < n_out:
                         var w_base = Int(row) * Int(k_words) + Int(w_off)
                         var wd = w_ptr.unsafe_load[width=4, alignment=16](w_base)
-                        var d01 = x0 * _dfm_unpack_w4_one8(wd[0]) + x1 * _dfm_unpack_w4_one8(wd[1])
-                        var d23 = x2 * _dfm_unpack_w4_one8(wd[2]) + x3 * _dfm_unpack_w4_one8(wd[3])
+                        var d01 = x0 * _dfm_unpack_w4_one8[not HAS_BIAS](wd[0]) + x1 * _dfm_unpack_w4_one8[not HAS_BIAS](wd[1])
+                        var d23 = x2 * _dfm_unpack_w4_one8[not HAS_BIAS](wd[2]) + x3 * _dfm_unpack_w4_one8[not HAS_BIAS](wd[3])
                         var qdot = (d01 + d23).reduce_add()
                         var g = Int(row) * Int(num_groups) + Int(g_idx)
                         var s = Float32(s_ptr[unsafe_offset=g])
@@ -376,7 +381,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
                         comptime if HAS_BIAS:
                             contrib = s * qdot + Float32(b_ptr[unsafe_offset=g]) * xsum
                         else:
-                            contrib = s * (qdot - Float32(8.0) * xsum)
+                            contrib = s * qdot
                         comptime if r == 0:
                             a0 += contrib
                         elif r == 1:
@@ -462,7 +467,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
             else:
                 x0 = x_ptr.unsafe_load[width=8](k_off).cast[DType.float32]()
                 x1 = x_ptr.unsafe_load[width=8](k_off + 8).cast[DType.float32]()
-            var xsum = (x0 + x1).reduce_add()
+            var xsum = (x0 + x1).reduce_add() if HAS_BIAS else Float32(0.0)
 
             comptime for r in range(NR):
                 var row = row_base + Int32(r)
@@ -477,7 +482,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
                     else:
                         w0 = w_ptr[unsafe_offset=w_base]
                         w1 = w_ptr[unsafe_offset=w_base + 1]
-                    var d0 = x0 * _dfm_unpack_w4_one8(w0) + x1 * _dfm_unpack_w4_one8(w1)
+                    var d0 = x0 * _dfm_unpack_w4_one8[not HAS_BIAS](w0) + x1 * _dfm_unpack_w4_one8[not HAS_BIAS](w1)
                     var qdot = d0.reduce_add()
                     var g = Int(row) * Int(num_groups) + Int(g_idx)
                     var s = Float32(s_ptr[unsafe_offset=g])
@@ -485,7 +490,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
                     comptime if HAS_BIAS:
                         contrib = s * qdot + Float32(b_ptr[unsafe_offset=g]) * xsum
                     else:
-                        contrib = s * (qdot - Float32(8.0) * xsum)
+                        contrib = s * qdot
                     comptime if r == 0:
                         a0 += contrib
                     elif r == 1:
@@ -580,7 +585,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
                 x1 = x_ptr.unsafe_load[width=8](k_off + 8).cast[DType.float32]()
                 x2 = x_ptr.unsafe_load[width=8](k_off + 16).cast[DType.float32]()
                 x3 = x_ptr.unsafe_load[width=8](k_off + 24).cast[DType.float32]()
-            var xsum = ((x0 + x1) + (x2 + x3)).reduce_add()
+            var xsum = ((x0 + x1) + (x2 + x3)).reduce_add() if HAS_BIAS else Float32(0.0)
             var x0a = x0.slice[4, offset=0]()
             var x0b = x0.slice[4, offset=4]()
             var x1a = x1.slice[4, offset=0]()
@@ -599,21 +604,33 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
                         wd = w_ptr.unsafe_load[width=4, alignment=16](w_base)
                     else:
                         wd = w_ptr.unsafe_load[width=4](w_base)
-                    var d0 = x0a * ((SIMD[DType.uint32, 4](wd[0]) >> SH0) & M4).cast[DType.float32]()
-                    d0 += x0b * ((SIMD[DType.uint32, 4](wd[0]) >> SH1) & M4).cast[DType.float32]()
-                    d0 += x1a * ((SIMD[DType.uint32, 4](wd[1]) >> SH0) & M4).cast[DType.float32]()
-                    d0 += x1b * ((SIMD[DType.uint32, 4](wd[1]) >> SH1) & M4).cast[DType.float32]()
-                    d0 += x2a * ((SIMD[DType.uint32, 4](wd[2]) >> SH0) & M4).cast[DType.float32]()
-                    d0 += x2b * ((SIMD[DType.uint32, 4](wd[2]) >> SH1) & M4).cast[DType.float32]()
-                    d0 += x3a * ((SIMD[DType.uint32, 4](wd[3]) >> SH0) & M4).cast[DType.float32]()
-                    d0 += x3b * ((SIMD[DType.uint32, 4](wd[3]) >> SH1) & M4).cast[DType.float32]()
+                    var d0: SIMD[DType.float32, 4]
+                    comptime if HAS_BIAS:
+                        d0 = x0a * ((SIMD[DType.uint32, 4](wd[0]) >> SH0) & M4).cast[DType.float32]()
+                        d0 += x0b * ((SIMD[DType.uint32, 4](wd[0]) >> SH1) & M4).cast[DType.float32]()
+                        d0 += x1a * ((SIMD[DType.uint32, 4](wd[1]) >> SH0) & M4).cast[DType.float32]()
+                        d0 += x1b * ((SIMD[DType.uint32, 4](wd[1]) >> SH1) & M4).cast[DType.float32]()
+                        d0 += x2a * ((SIMD[DType.uint32, 4](wd[2]) >> SH0) & M4).cast[DType.float32]()
+                        d0 += x2b * ((SIMD[DType.uint32, 4](wd[2]) >> SH1) & M4).cast[DType.float32]()
+                        d0 += x3a * ((SIMD[DType.uint32, 4](wd[3]) >> SH0) & M4).cast[DType.float32]()
+                        d0 += x3b * ((SIMD[DType.uint32, 4](wd[3]) >> SH1) & M4).cast[DType.float32]()
+                    else:
+                        comptime Q_HALF = SIMD[DType.float32, 4](8.0)
+                        d0 = x0a * (((SIMD[DType.uint32, 4](wd[0]) >> SH0) & M4).cast[DType.float32]() - Q_HALF)
+                        d0 += x0b * (((SIMD[DType.uint32, 4](wd[0]) >> SH1) & M4).cast[DType.float32]() - Q_HALF)
+                        d0 += x1a * (((SIMD[DType.uint32, 4](wd[1]) >> SH0) & M4).cast[DType.float32]() - Q_HALF)
+                        d0 += x1b * (((SIMD[DType.uint32, 4](wd[1]) >> SH1) & M4).cast[DType.float32]() - Q_HALF)
+                        d0 += x2a * (((SIMD[DType.uint32, 4](wd[2]) >> SH0) & M4).cast[DType.float32]() - Q_HALF)
+                        d0 += x2b * (((SIMD[DType.uint32, 4](wd[2]) >> SH1) & M4).cast[DType.float32]() - Q_HALF)
+                        d0 += x3a * (((SIMD[DType.uint32, 4](wd[3]) >> SH0) & M4).cast[DType.float32]() - Q_HALF)
+                        d0 += x3b * (((SIMD[DType.uint32, 4](wd[3]) >> SH1) & M4).cast[DType.float32]() - Q_HALF)
                     var g = Int(row) * Int(num_groups) + Int(g_idx)
                     var s = Float32(s_ptr[unsafe_offset=g])
                     var contrib: Float32
                     comptime if HAS_BIAS:
                         contrib = s * d0.reduce_add() + Float32(b_ptr[unsafe_offset=g]) * xsum
                     else:
-                        contrib = s * (d0.reduce_add() - Float32(8.0) * xsum)
+                        contrib = s * d0.reduce_add()
                     comptime if r == 0:
                         a0 += contrib
                     elif r == 1:
@@ -1484,7 +1501,7 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
   def emit_gpu_qmm_gemm_w4_cuda_mma_helper do
     """
     @no_inline
-    def _dfm_qmm_cuda_f16_overflow_fallback[
+    def _dfm_qmm_cuda_overflow_fallback[
         DT: DType,
         ST: DType,
         GROUP_SIZE: Int,
@@ -1535,16 +1552,26 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
             for wi in range(w_start, w_end):
                 var g_idx = (wi << 3) >> G_SHIFT
                 var sc = Float32(s_ptr[unsafe_offset=s_row_base + g_idx])
-                var bi: Float32
-                comptime if HAS_BIAS:
-                    bi = Float32(b_ptr[unsafe_offset=s_row_base + g_idx])
-                else:
-                    bi = Float32(-8.0) * sc
+                var bi = Float32(b_ptr[unsafe_offset=s_row_base + g_idx]) if HAS_BIAS else Float32(0.0)
+                var big_sb = abs(sc) > Float32(1.0e36) or abs(bi) > Float32(1.0e38)
                 var word = w_ptr[unsafe_offset=w_row_base + wi]
                 var kb = wi << 3
                 comptime for j in range(8):
                     var q = Float32((word >> UInt32(j * 4)) & UInt32(0xF))
-                    acc += Float32(x_ptr[unsafe_offset=x_row_base + kb + j]) * (q * sc + bi)
+                    var xf = Float32(x_ptr[unsafe_offset=x_row_base + kb + j])
+                    comptime if HAS_BIAS:
+                        if big_sb:
+                            var term = (xf * sc) * q if q != Float32(0.0) else Float32(0.0)
+                            acc += term + xf * bi
+                        else:
+                            acc += xf * (q * sc + bi)
+                    else:
+                        var qc = q - Float32(8.0)
+                        if big_sb:
+                            if qc != Float32(0.0):
+                                acc += (xf * sc) * qc
+                        else:
+                            acc += xf * (qc * sc)
             var out_off = row * n_i + col
             comptime if SPLIT_K:
                 part_f32[unsafe_offset=split_base + out_off] = acc
@@ -1593,10 +1620,11 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
         comptime W_TOTAL_VECS = BN * W_VECS_PER_ROW
         comptime G_SHIFT = 5 if GROUP_SIZE == 32 else (6 if GROUP_SIZE == 64 else 7)
 
-        var m_blk = Int(block_idx.x) * BM
-        var n_blk = Int(block_idx.y) * BN
+        var n_blk = Int(block_idx.x) * BN
         var m_i = Int(m_total)
         var n_i = Int(n_out)
+        var m_blk = Int(block_idx.y) * BM
+        var m_stride = Int(grid_dim.y) * BM
         if m_blk >= m_i or n_blk >= n_i:
             return
 
@@ -1619,46 +1647,19 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
 
         var aln16 = ((Int(x_ptr) & 15) == 0) and ((Int(w_ptr) & 15) == 0)
         if not aln16:
-            _dfm_qmm_cuda_f16_overflow_fallback[DT, ST, GROUP_SIZE, HAS_BIAS, HAS_RES, SPLIT_K](
-                x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, part_u32_ptr,
-                m_blk, n_blk, BM, BN, m_i, n_i, k_i, kt_start * BK, kt_end * BK, split_id, NTHREADS
-            )
+            while m_blk < m_i:
+                _dfm_qmm_cuda_overflow_fallback[DT, ST, GROUP_SIZE, HAS_BIAS, HAS_RES, SPLIT_K](
+                    x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, part_u32_ptr,
+                    m_blk, n_blk, BM, BN, m_i, n_i, k_i, kt_start * BK, kt_end * BK, split_id, NTHREADS
+                )
+                m_blk += m_stride
             return
 
-        var a_smem = stack_allocation[STAGES * A_STAGE_ELEMS, Scalar[DT], address_space=AddressSpace.shared]()
-        var w_smem = stack_allocation[STAGES * W_STAGE_ELEMS, UInt32, address_space=AddressSpace.shared]()
+        var a_smem = stack_allocation[STAGES * A_STAGE_ELEMS, Scalar[DT], alignment=16, address_space=AddressSpace.shared]()
+        var w_smem = stack_allocation[STAGES * W_STAGE_ELEMS, UInt32, alignment=16, address_space=AddressSpace.shared]()
         var ovf_flag = stack_allocation[1, Int32, address_space=AddressSpace.shared]()
 
         var tid = Int(thread_idx.x)
-        comptime if DT == DType.float16:
-            if tid == 0:
-                ovf_flag[unsafe_offset=0] = Int32(0)
-
-        var pad_m = m_blk + BM > m_i
-        var pad_n = n_blk + BN > n_i
-        if pad_m:
-            comptime for stg in range(STAGES):
-                var a_off = stg * A_STAGE_ELEMS
-                comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
-                    var v_idx = it + tid
-                    if v_idx < A_TOTAL_VECS:
-                        var r = v_idx // A_VECS_PER_ROW
-                        if m_blk + r >= m_i:
-                            var c = (v_idx - r * A_VECS_PER_ROW) * 8
-                            a_smem.unsafe_store[width=8, alignment=16](a_off + r * STRIDE_A + c, SIMD[DT, 8](0.0))
-        if pad_n:
-            comptime for stg in range(STAGES):
-                var w_off = stg * W_STAGE_ELEMS
-                comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
-                    var v_idx = it + tid
-                    if v_idx < W_TOTAL_VECS:
-                        var r = v_idx // W_VECS_PER_ROW
-                        if n_blk + r >= n_i:
-                            var c = (v_idx - r * W_VECS_PER_ROW) * 4
-                            w_smem.unsafe_store[width=4, alignment=16](w_off + r * STRIDE_W + c, SIMD[DType.uint32, 4](0))
-        if pad_m or pad_n or DT == DType.float16:
-            barrier()
-
         var wid = tid >> 5
         var lid = Int(lane_id())
         var g = lid >> 2
@@ -1670,50 +1671,50 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
         var wn_local = wid * 16 + g
         var wn_glob = n_blk + wn_local
 
-        var acc = StaticTuple[SIMD[DType.float32, 4], MT * NT](SIMD[DType.float32, 4](0.0))
-        var sc_cur = StaticTuple[SIMD[DT, 2], NT](SIMD[DT, 2](0.0))
-        var bi_cur = StaticTuple[SIMD[DT, 2], NT](SIMD[DT, 2](0.0))
-        var prev_g = -1
-        var local_ovf = False
-
         var x_g = Pointer[Scalar[DT], MutAnyOrigin, address_space=AddressSpace.global](unsafe_from_address=Int(x_ptr))
         var w_g = Pointer[UInt32, MutAnyOrigin, address_space=AddressSpace.global](unsafe_from_address=Int(w_ptr))
 
-        comptime for s_i in range(STAGES - 1):
-            if s_i < my_k_tiles:
-                var k0 = (kt_start + s_i) * BK
-                var kw0 = k0 >> 3
-                var a_off = s_i * A_STAGE_ELEMS
-                var w_off = s_i * W_STAGE_ELEMS
-                comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
-                    var v_idx = it + tid
-                    if v_idx < A_TOTAL_VECS:
-                        var r = v_idx // A_VECS_PER_ROW
-                        var gr = m_blk + r
-                        if gr < m_i:
-                            var c = (v_idx - r * A_VECS_PER_ROW) * 8
-                            async_copy[16](x_g.unsafe_offset(gr * k_i + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
+        var pad_n = n_blk + BN > n_i
+        if pad_n:
+            comptime for stg in range(STAGES):
+                var w_off = stg * W_STAGE_ELEMS
                 comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
                     var v_idx = it + tid
                     if v_idx < W_TOTAL_VECS:
                         var r = v_idx // W_VECS_PER_ROW
-                        var gn = n_blk + r
-                        if gn < n_i:
+                        if n_blk + r >= n_i:
                             var c = (v_idx - r * W_VECS_PER_ROW) * 4
-                            async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
-            async_copy_commit_group()
+                            w_smem.unsafe_store[width=4, alignment=16](w_off + r * STRIDE_W + c, SIMD[DType.uint32, 4](0))
 
-        for k_step in range(my_k_tiles):
-            comptime if STAGES >= 3:
-                async_copy_wait_group(Int32(STAGES - 2))
-                barrier()
-                var fetch_step = k_step + (STAGES - 1)
-                if fetch_step < my_k_tiles:
-                    var k0 = (kt_start + fetch_step) * BK
-                    var kw0 = k0 >> 3
-                    var stg = fetch_step % STAGES
+        while m_blk < m_i:
+            if tid == 0:
+                ovf_flag[unsafe_offset=0] = Int32(0)
+
+            var pad_m = m_blk + BM > m_i
+            if pad_m:
+                comptime for stg in range(STAGES):
                     var a_off = stg * A_STAGE_ELEMS
-                    var w_off = stg * W_STAGE_ELEMS
+                    comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
+                        var v_idx = it + tid
+                        if v_idx < A_TOTAL_VECS:
+                            var r = v_idx // A_VECS_PER_ROW
+                            if m_blk + r >= m_i:
+                                var c = (v_idx - r * A_VECS_PER_ROW) * 8
+                                a_smem.unsafe_store[width=8, alignment=16](a_off + r * STRIDE_A + c, SIMD[DT, 8](0.0))
+            barrier()
+
+            var acc = StaticTuple[SIMD[DType.float32, 4], MT * NT](SIMD[DType.float32, 4](0.0))
+            var sc_cur = StaticTuple[SIMD[DT, 2], NT](SIMD[DT, 2](0.0))
+            var bi_cur = StaticTuple[SIMD[DT, 2], NT](SIMD[DT, 2](0.0))
+            var prev_g = -1
+            var local_ovf = False
+
+            comptime for s_i in range(STAGES - 1):
+                if s_i < my_k_tiles:
+                    var k0 = (kt_start + s_i) * BK
+                    var kw0 = k0 >> 3
+                    var a_off = s_i * A_STAGE_ELEMS
+                    var w_off = s_i * W_STAGE_ELEMS
                     comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
                         var v_idx = it + tid
                         if v_idx < A_TOTAL_VECS:
@@ -1731,175 +1732,211 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
                                 var c = (v_idx - r * W_VECS_PER_ROW) * 4
                                 async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
                 async_copy_commit_group()
-            else:
-                var fetch_step = k_step + 1
-                if fetch_step < my_k_tiles:
-                    var k0 = (kt_start + fetch_step) * BK
-                    var kw0 = k0 >> 3
-                    var stg = fetch_step & 1
-                    var a_off = stg * A_STAGE_ELEMS
-                    var w_off = stg * W_STAGE_ELEMS
-                    comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
-                        var v_idx = it + tid
-                        if v_idx < A_TOTAL_VECS:
-                            var r = v_idx // A_VECS_PER_ROW
-                            var gr = m_blk + r
-                            if gr < m_i:
-                                var c = (v_idx - r * A_VECS_PER_ROW) * 8
-                                async_copy[16](x_g.unsafe_offset(gr * k_i + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
-                    comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
-                        var v_idx = it + tid
-                        if v_idx < W_TOTAL_VECS:
-                            var r = v_idx // W_VECS_PER_ROW
-                            var gn = n_blk + r
-                            if gn < n_i:
-                                var c = (v_idx - r * W_VECS_PER_ROW) * 4
-                                async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
-                async_copy_commit_group()
-                async_copy_wait_group(Int32(1))
-                barrier()
 
-            var cur_stg = k_step % STAGES
-            var a_off = cur_stg * A_STAGE_ELEMS
-            var w_off = cur_stg * W_STAGE_ELEMS
-            var k_cur = (kt_start + k_step) * BK
+            for k_step in range(my_k_tiles):
+                comptime if STAGES >= 3:
+                    async_copy_wait_group(Int32(STAGES - 2))
+                    barrier()
+                    var fetch_step = k_step + (STAGES - 1)
+                    if fetch_step < my_k_tiles:
+                        var k0 = (kt_start + fetch_step) * BK
+                        var kw0 = k0 >> 3
+                        var stg = fetch_step % STAGES
+                        var a_off = stg * A_STAGE_ELEMS
+                        var w_off = stg * W_STAGE_ELEMS
+                        comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
+                            var v_idx = it + tid
+                            if v_idx < A_TOTAL_VECS:
+                                var r = v_idx // A_VECS_PER_ROW
+                                var gr = m_blk + r
+                                if gr < m_i:
+                                    var c = (v_idx - r * A_VECS_PER_ROW) * 8
+                                    async_copy[16](x_g.unsafe_offset(gr * k_i + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
+                        comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
+                            var v_idx = it + tid
+                            if v_idx < W_TOTAL_VECS:
+                                var r = v_idx // W_VECS_PER_ROW
+                                var gn = n_blk + r
+                                if gn < n_i:
+                                    var c = (v_idx - r * W_VECS_PER_ROW) * 4
+                                    async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
+                    async_copy_commit_group()
+                else:
+                    var fetch_step = k_step + 1
+                    if fetch_step < my_k_tiles:
+                        var k0 = (kt_start + fetch_step) * BK
+                        var kw0 = k0 >> 3
+                        var stg = fetch_step & 1
+                        var a_off = stg * A_STAGE_ELEMS
+                        var w_off = stg * W_STAGE_ELEMS
+                        comptime for it in range(0, A_TOTAL_VECS, NTHREADS):
+                            var v_idx = it + tid
+                            if v_idx < A_TOTAL_VECS:
+                                var r = v_idx // A_VECS_PER_ROW
+                                var gr = m_blk + r
+                                if gr < m_i:
+                                    var c = (v_idx - r * A_VECS_PER_ROW) * 8
+                                    async_copy[16](x_g.unsafe_offset(gr * k_i + k0 + c), a_smem.unsafe_offset(a_off + r * STRIDE_A + c))
+                        comptime for it in range(0, W_TOTAL_VECS, NTHREADS):
+                            var v_idx = it + tid
+                            if v_idx < W_TOTAL_VECS:
+                                var r = v_idx // W_VECS_PER_ROW
+                                var gn = n_blk + r
+                                if gn < n_i:
+                                    var c = (v_idx - r * W_VECS_PER_ROW) * 4
+                                    async_copy[16](w_g.unsafe_offset(gn * k_words + kw0 + c), w_smem.unsafe_offset(w_off + r * STRIDE_W + c))
+                    async_copy_commit_group()
+                    async_copy_wait_group(Int32(1))
+                    barrier()
 
-            comptime for ks in range(K_STEPS):
-                var ko = ks * 16
-                comptime if (ks * 16) % GROUP_SIZE == 0:
-                    var g_cur = (k_cur + ko) >> G_SHIFT
-                    if g_cur != prev_g:
-                        prev_g = g_cur
-                        comptime for ni in range(NT):
-                            var nr = wn_glob + ni * 8
-                            if nr < n_i:
-                                var go = nr * num_groups + g_cur
-                                var s_raw = s_ptr[unsafe_offset=go]
-                                sc_cur[ni] = SIMD[DT, 2](Scalar[DT](s_raw))
-                                comptime if HAS_BIAS:
-                                    var b_raw = b_ptr[unsafe_offset=go]
-                                    bi_cur[ni] = SIMD[DT, 2](Scalar[DT](b_raw))
-                                    comptime if DT == DType.float16:
-                                        var sf = Float32(s_raw)
+                var cur_stg = k_step % STAGES
+                var a_off = cur_stg * A_STAGE_ELEMS
+                var w_off = cur_stg * W_STAGE_ELEMS
+                var k_cur = (kt_start + k_step) * BK
+
+                comptime for ks in range(K_STEPS):
+                    var ko = ks * 16
+                    comptime if (ks * 16) % GROUP_SIZE == 0:
+                        var g_cur = (k_cur + ko) >> G_SHIFT
+                        if g_cur != prev_g:
+                            prev_g = g_cur
+                            comptime for ni in range(NT):
+                                var nr = wn_glob + ni * 8
+                                if nr < n_i:
+                                    var go = nr * num_groups + g_cur
+                                    var s_raw = s_ptr[unsafe_offset=go]
+                                    sc_cur[ni] = SIMD[DT, 2](Scalar[DT](s_raw))
+                                    var sf = Float32(s_raw)
+                                    comptime if HAS_BIAS:
+                                        var b_raw = b_ptr[unsafe_offset=go]
+                                        bi_cur[ni] = SIMD[DT, 2](Scalar[DT](b_raw))
                                         var bf = Float32(b_raw)
-                                        if abs(bf) > Float32(65504.0) or abs(Float32(15.0) * sf + bf) > Float32(65504.0):
-                                            local_ovf = True
-                                else:
-                                    comptime if DT == DType.float16:
-                                        var sf = Float32(s_raw)
-                                        if abs(Float32(8.0) * sf) > Float32(65504.0):
-                                            local_ovf = True
+                                        comptime if DT == DType.float16:
+                                            if abs(sf) > Float32(4366.0) or abs(bf) > Float32(65504.0) or abs(Float32(15.0) * sf + bf) > Float32(65504.0):
+                                                local_ovf = True
+                                        else:
+                                            if abs(sf) > Float32(2.25e37) or abs(bf) > Float32(3.38e38) or abs(Float32(15.0) * sf + bf) > Float32(3.38e38):
+                                                local_ovf = True
+                                    else:
+                                        comptime if DT == DType.float16:
+                                            if abs(sf) > Float32(8188.0):
+                                                local_ovf = True
+                                        else:
+                                            if abs(sf) > Float32(4.23e37):
+                                                local_ovf = True
 
-                var af = StaticTuple[SIMD[DT, 8], MT](SIMD[DT, 8](0.0))
-                comptime for mi in range(MT):
-                    var p = a_smem.unsafe_offset(a_off + (mi * 16 + ldm_row) * STRIDE_A + ko + ldm_col)
-                    af[mi] = ld_matrix[8](p)
-
-                comptime for ni in range(NT):
-                    var w_row = wn_local + ni * 8
-                    var wd = w_smem.unsafe_load[width=2, alignment=8](w_off + w_row * STRIDE_W + ks * 2)
-                    var b0 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[0], sh, sc_cur[ni], bi_cur[ni])
-                    var b1 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[1], sh, sc_cur[ni], bi_cur[ni])
-                    var bf = b0.join(b1)
+                    var af = StaticTuple[SIMD[DT, 8], MT](SIMD[DT, 8](0.0))
                     comptime for mi in range(MT):
-                        var c_val = acc[mi * NT + ni]
-                        mma(c_val, af[mi], bf, c_val)
-                        acc[mi * NT + ni] = c_val
+                        var p = a_smem.unsafe_offset(a_off + (mi * 16 + ldm_row) * STRIDE_A + ko + ldm_col)
+                        af[mi] = ld_matrix[8](p)
 
-            comptime if STAGES == 2:
-                barrier()
+                    comptime for ni in range(NT):
+                        var w_row = wn_local + ni * 8
+                        var wd = w_smem.unsafe_load[width=2, alignment=8](w_off + w_row * STRIDE_W + ks * 2)
+                        var b0 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[0], sh, sc_cur[ni], bi_cur[ni])
+                        var b1 = _dfm_unpack_w4_mma_pair[DT, HAS_BIAS](wd[1], sh, sc_cur[ni], bi_cur[ni])
+                        var bf = b0.join(b1)
+                        comptime for mi in range(MT):
+                            var c_val = acc[mi * NT + ni]
+                            mma(c_val, af[mi], bf, c_val)
+                            acc[mi * NT + ni] = c_val
 
-        async_copy_wait_group(Int32(0))
+                comptime if STAGES == 2:
+                    barrier()
 
-        comptime if DT == DType.float16:
+            async_copy_wait_group(Int32(0))
+
             if local_ovf:
                 _ = Atomic.fetch_add(ovf_flag, Int32(1))
             barrier()
             if ovf_flag[unsafe_offset=0] != Int32(0):
-                _dfm_qmm_cuda_f16_overflow_fallback[DT, ST, GROUP_SIZE, HAS_BIAS, HAS_RES, SPLIT_K](
+                _dfm_qmm_cuda_overflow_fallback[DT, ST, GROUP_SIZE, HAS_BIAS, HAS_RES, SPLIT_K](
                     x_ptr, w_ptr, s_ptr, b_ptr, res_ptr, out_ptr, part_u32_ptr,
                     m_blk, n_blk, BM, BN, m_i, n_i, k_i, kt_start * BK, kt_end * BK, split_id, NTHREADS
                 )
-                return
+            else:
+                comptime if SPLIT_K:
+                    var part_f32 = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(part_u32_ptr))
+                    var mn_i = m_i * n_i
+                    var split_base = split_id * mn_i
+                    var part_aln8 = ((Int(part_f32) & 7) == 0) and ((n_i & 1) == 0) and ((mn_i & 1) == 0)
+                    comptime for mi in range(MT):
+                        var r0 = m_blk + mi * 16 + g
+                        var r1 = r0 + 8
+                        comptime for ni in range(NT):
+                            var c0 = n_blk + wid * 16 + ni * 8 + 2 * t
+                            var d = acc[mi * NT + ni]
+                            if part_aln8 and c0 + 1 < n_i:
+                                if r0 < m_i:
+                                    part_f32.unsafe_store[width=2, alignment=8](split_base + r0 * n_i + c0, d.slice[2, offset=0]())
+                                if r1 < m_i:
+                                    part_f32.unsafe_store[width=2, alignment=8](split_base + r1 * n_i + c0, d.slice[2, offset=2]())
+                            else:
+                                if c0 < n_i:
+                                    if r0 < m_i:
+                                        part_f32[unsafe_offset=split_base + r0 * n_i + c0] = d[0]
+                                    if r1 < m_i:
+                                        part_f32[unsafe_offset=split_base + r1 * n_i + c0] = d[2]
+                                if c0 + 1 < n_i:
+                                    if r0 < m_i:
+                                        part_f32[unsafe_offset=split_base + r0 * n_i + c0 + 1] = d[1]
+                                    if r1 < m_i:
+                                        part_f32[unsafe_offset=split_base + r1 * n_i + c0 + 1] = d[3]
+                else:
+                    var out_aln4 = ((Int(out_ptr) & 3) == 0) and ((n_i & 1) == 0)
+                    var vec_ok = out_aln4
+                    comptime if HAS_RES:
+                        vec_ok = out_aln4 and ((Int(res_ptr) & 3) == 0)
+                    comptime for mi in range(MT):
+                        var r0 = m_blk + mi * 16 + g
+                        var r1 = r0 + 8
+                        comptime for ni in range(NT):
+                            var c0 = n_blk + wid * 16 + ni * 8 + 2 * t
+                            var d = acc[mi * NT + ni]
+                            if vec_ok and c0 + 1 < n_i:
+                                if r0 < m_i:
+                                    var off0 = r0 * n_i + c0
+                                    var v0 = d.slice[2, offset=0]()
+                                    comptime if HAS_RES:
+                                        v0 = v0 + res_ptr.unsafe_load[width=2, alignment=4](off0).cast[DType.float32]()
+                                    out_ptr.unsafe_store[width=2, alignment=4](off0, v0.cast[DT]())
+                                if r1 < m_i:
+                                    var off1 = r1 * n_i + c0
+                                    var v1 = d.slice[2, offset=2]()
+                                    comptime if HAS_RES:
+                                        v1 = v1 + res_ptr.unsafe_load[width=2, alignment=4](off1).cast[DType.float32]()
+                                    out_ptr.unsafe_store[width=2, alignment=4](off1, v1.cast[DT]())
+                            else:
+                                if c0 < n_i:
+                                    if r0 < m_i:
+                                        var off = r0 * n_i + c0
+                                        var v = d[0]
+                                        comptime if HAS_RES:
+                                            v = v + Float32(res_ptr[unsafe_offset=off])
+                                        out_ptr[unsafe_offset=off] = Scalar[DT](v)
+                                    if r1 < m_i:
+                                        var off = r1 * n_i + c0
+                                        var v = d[2]
+                                        comptime if HAS_RES:
+                                            v = v + Float32(res_ptr[unsafe_offset=off])
+                                        out_ptr[unsafe_offset=off] = Scalar[DT](v)
+                                if c0 + 1 < n_i:
+                                    if r0 < m_i:
+                                        var off = r0 * n_i + c0 + 1
+                                        var v = d[1]
+                                        comptime if HAS_RES:
+                                            v = v + Float32(res_ptr[unsafe_offset=off])
+                                        out_ptr[unsafe_offset=off] = Scalar[DT](v)
+                                    if r1 < m_i:
+                                        var off = r1 * n_i + c0 + 1
+                                        var v = d[3]
+                                        comptime if HAS_RES:
+                                            v = v + Float32(res_ptr[unsafe_offset=off])
+                                        out_ptr[unsafe_offset=off] = Scalar[DT](v)
 
-        comptime if SPLIT_K:
-            var part_f32 = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(part_u32_ptr))
-            var mn_i = m_i * n_i
-            var split_base = split_id * mn_i
-            var part_aln8 = ((Int(part_f32) & 7) == 0) and ((n_i & 1) == 0) and ((mn_i & 1) == 0)
-            comptime for mi in range(MT):
-                var r0 = m_blk + mi * 16 + g
-                var r1 = r0 + 8
-                comptime for ni in range(NT):
-                    var c0 = n_blk + wid * 16 + ni * 8 + 2 * t
-                    var d = acc[mi * NT + ni]
-                    if part_aln8 and c0 + 1 < n_i:
-                        if r0 < m_i:
-                            part_f32.unsafe_store[width=2, alignment=8](split_base + r0 * n_i + c0, d.slice[2, offset=0]())
-                        if r1 < m_i:
-                            part_f32.unsafe_store[width=2, alignment=8](split_base + r1 * n_i + c0, d.slice[2, offset=2]())
-                    else:
-                        if c0 < n_i:
-                            if r0 < m_i:
-                                part_f32[unsafe_offset=split_base + r0 * n_i + c0] = d[0]
-                            if r1 < m_i:
-                                part_f32[unsafe_offset=split_base + r1 * n_i + c0] = d[2]
-                        if c0 + 1 < n_i:
-                            if r0 < m_i:
-                                part_f32[unsafe_offset=split_base + r0 * n_i + c0 + 1] = d[1]
-                            if r1 < m_i:
-                                part_f32[unsafe_offset=split_base + r1 * n_i + c0 + 1] = d[3]
-        else:
-            var out_aln4 = ((Int(out_ptr) & 3) == 0) and ((n_i & 1) == 0)
-            var vec_ok = out_aln4
-            comptime if HAS_RES:
-                vec_ok = out_aln4 and ((Int(res_ptr) & 3) == 0)
-            comptime for mi in range(MT):
-                var r0 = m_blk + mi * 16 + g
-                var r1 = r0 + 8
-                comptime for ni in range(NT):
-                    var c0 = n_blk + wid * 16 + ni * 8 + 2 * t
-                    var d = acc[mi * NT + ni]
-                    if vec_ok and c0 + 1 < n_i:
-                        if r0 < m_i:
-                            var off0 = r0 * n_i + c0
-                            var v0 = d.slice[2, offset=0]()
-                            comptime if HAS_RES:
-                                v0 = v0 + res_ptr.unsafe_load[width=2, alignment=4](off0).cast[DType.float32]()
-                            out_ptr.unsafe_store[width=2, alignment=4](off0, v0.cast[DT]())
-                        if r1 < m_i:
-                            var off1 = r1 * n_i + c0
-                            var v1 = d.slice[2, offset=2]()
-                            comptime if HAS_RES:
-                                v1 = v1 + res_ptr.unsafe_load[width=2, alignment=4](off1).cast[DType.float32]()
-                            out_ptr.unsafe_store[width=2, alignment=4](off1, v1.cast[DT]())
-                    else:
-                        if c0 < n_i:
-                            if r0 < m_i:
-                                var off = r0 * n_i + c0
-                                var v = d[0]
-                                comptime if HAS_RES:
-                                    v = v + Float32(res_ptr[unsafe_offset=off])
-                                out_ptr[unsafe_offset=off] = Scalar[DT](v)
-                            if r1 < m_i:
-                                var off = r1 * n_i + c0
-                                var v = d[2]
-                                comptime if HAS_RES:
-                                    v = v + Float32(res_ptr[unsafe_offset=off])
-                                out_ptr[unsafe_offset=off] = Scalar[DT](v)
-                        if c0 + 1 < n_i:
-                            if r0 < m_i:
-                                var off = r0 * n_i + c0 + 1
-                                var v = d[1]
-                                comptime if HAS_RES:
-                                    v = v + Float32(res_ptr[unsafe_offset=off])
-                                out_ptr[unsafe_offset=off] = Scalar[DT](v)
-                            if r1 < m_i:
-                                var off = r1 * n_i + c0 + 1
-                                var v = d[3]
-                                comptime if HAS_RES:
-                                    v = v + Float32(res_ptr[unsafe_offset=off])
-                                out_ptr[unsafe_offset=off] = Scalar[DT](v)
+            m_blk += m_stride
+            if m_blk < m_i:
+                barrier()
     """
     |> String.trim_trailing()
   end
