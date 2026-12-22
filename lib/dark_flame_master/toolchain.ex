@@ -8459,6 +8459,76 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
+  @doc false
+  @spec cuda_sm90_gpu?(keyword()) :: boolean()
+  def cuda_sm90_gpu?(opts \\ []) do
+    cond do
+      apple_metal4_mma_gpu?(opts) or apple_fallback_gpu?(opts) ->
+        false
+
+      is_binary(config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")) ->
+        accel = config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")
+        nvidia_sm90_accel?(accel)
+
+      :os.type() == {:unix, :linux} ->
+        host_is_cuda_sm90?()
+
+      true ->
+        false
+    end
+  end
+
+  defp nvidia_sm90_accel?(accel) when is_binary(accel) do
+    case Regex.run(~r/^(?:nvidia:(?:sm_)?)?sm_(\d+)a?$|^nvidia:(\d+)a?$/i, String.trim(accel)) do
+      [_, sm_str] when sm_str != "" -> String.to_integer(sm_str) == 90
+      [_, "", num_str] when num_str != "" -> String.to_integer(num_str) == 90
+      _ -> false
+    end
+  end
+
+  defp host_is_cuda_sm90? do
+    Coordinator.fetch_or_store({__MODULE__, :host_cuda_sm90}, fn ->
+      is_sm90 =
+        try do
+          cvd = System.get_env("CUDA_VISIBLE_DEVICES")
+
+          if cvd in ["", "-1"] do
+            false
+          else
+            case System.find_executable("nvidia-smi") do
+              nil ->
+                false
+
+              smi ->
+                case System.cmd(smi, ["--query-gpu=compute_cap", "--format=csv,noheader"],
+                       stderr_to_stdout: true
+                     ) do
+                  {out, 0} ->
+                    caps =
+                      out
+                      |> String.split("\n", trim: true)
+                      |> Enum.flat_map(fn line ->
+                        case Regex.run(~r/^\s*(\d+)\.(\d+)\s*$/, line) do
+                          [_, maj, min] -> [{String.to_integer(maj), String.to_integer(min)}]
+                          _ -> []
+                        end
+                      end)
+
+                    caps != [] and Enum.all?(caps, fn {maj, min} -> maj == 9 and min == 0 end)
+
+                  _ ->
+                    false
+                end
+            end
+          end
+        rescue
+          ErlangError -> false
+        end
+
+      {:store, is_sm90}
+    end)
+  end
+
   defp nvidia_sm80_plus_accel?(accel) when is_binary(accel) do
     case Regex.run(~r/^(?:nvidia:(?:sm_)?)?sm_(\d+)a?$|^nvidia:(\d+)a?$/i, String.trim(accel)) do
       [_, sm_str] when sm_str != "" -> String.to_integer(sm_str) >= 80

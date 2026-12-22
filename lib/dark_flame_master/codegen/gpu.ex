@@ -22,6 +22,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
     cuda_sm80_mma? = DarkFlameMaster.Toolchain.cuda_sm80_mma_gpu?(opts)
+    cuda_sm90? = DarkFlameMaster.Toolchain.cuda_sm90_gpu?(opts)
     apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
     cuda_graph_opt? = Keyword.get(opts, :cuda_graph, true)
@@ -32,6 +33,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       apple_fb?: apple_fb?,
       apple_m5_mma?: apple_m5_mma?,
       cuda_sm80_mma?: cuda_sm80_mma?,
+      cuda_sm90?: cuda_sm90?,
       apple_gpu?: apple_gpu?,
       allow_tf32?: allow_tf32?,
       scalar_only_ids: scalar_only_ids
@@ -676,6 +678,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
     apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
     cuda_sm80_mma? = DarkFlameMaster.Toolchain.cuda_sm80_mma_gpu?(opts)
+    cuda_sm90? = DarkFlameMaster.Toolchain.cuda_sm90_gpu?(opts)
     apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
 
@@ -890,7 +893,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
       graph.stages
       |> Enum.with_index()
       |> Enum.flat_map(fn {stage, idx} ->
-        collect_stage_quant_intervals(stage, idx, apple_m5_mma?, cuda_sm80_mma?, moe_sort_plan)
+        collect_stage_quant_intervals(
+          stage,
+          idx,
+          apple_m5_mma?,
+          cuda_sm80_mma?,
+          cuda_sm90?,
+          moe_sort_plan
+        )
       end)
 
     scatter_intervals =
@@ -18138,12 +18148,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
     ~s|(_accelerator_arch() == "#{vendor}:#{short}" or _accelerator_arch() == "#{short}")|
   end
 
-  defp fp8_vendor_cublaslt_arch_cond do
-    [
-      arch_eq_expr("nvidia", "sm_89"),
-      arch_eq_expr("nvidia", "sm_120"),
-      arch_eq_expr("nvidia", "sm_121")
-    ]
+  defp fp8_vendor_cublaslt_arch_cond(include_sm90? \\ true) do
+    sm90 = if include_sm90?, do: [arch_eq_expr("nvidia", "sm_90")], else: []
+
+    ([arch_eq_expr("nvidia", "sm_89")] ++
+       sm90 ++
+       [
+         arch_eq_expr("nvidia", "sm_120"),
+         arch_eq_expr("nvidia", "sm_121")
+       ])
     |> Enum.join(" or ")
   end
 
@@ -18477,7 +18490,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     end
 
                   """
-                          elif #{fp8_vendor_cublaslt_arch_cond()}:
+                          elif #{fp8_vendor_cublaslt_arch_cond(false)}:
                   #{sm89_body}
                   """
 
@@ -18505,7 +18518,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     end
 
                   """
-                          elif #{fp8_vendor_cublaslt_arch_cond()}:
+                          elif #{fp8_vendor_cublaslt_arch_cond(false)}:
                               if ((#{n_e}) % 16 == 0) and ((#{k_e}) % 16 == 0):
                   #{sm89_body}
                               else:
@@ -18558,7 +18571,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   "matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])",
                 else: "matmul(_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
 
-            include_sm90? = not (st.lhs_type == {:f8_e4m3fn, 8} and transpose_b?)
+            include_sm90? = false
             native_cond = fp8_native_arch_cond(st.lhs_type, include_sm90?)
 
             upcast_else_body =
@@ -20097,26 +20110,32 @@ defmodule DarkFlameMaster.Codegen.GPU do
       st.type in [{:bf, 16}, {:f, 16}]
   end
 
-  defp quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?) do
+  defp quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?, cuda_sm90?) do
     cuda_sm80_mma? and
       st.bits == 4 and
       st.group_size in [32, 64, 128] and
       st.x_type == st.type and
       st.type in [{:bf, 16}, {:f, 16}] and
-      quant_matmul_cuda_mma_m_ok?(st)
+      quant_matmul_cuda_mma_m_ok?(st, cuda_sm90?)
   end
 
-  defp quant_matmul_cuda_mma_m_ok?(st) do
+  defp quant_matmul_cuda_mma_m_ok?(st, cuda_sm90?) do
     if SymDim.static_int?(st.m) do
       nk_small? =
         SymDim.static_int?(st.n) and SymDim.static_int?(st.k) and st.n * st.k <= 20_971_520
 
       max_m =
-        case st.type do
-          {:f, 16} ->
+        cond do
+          cuda_sm90? ->
+            case st.type do
+              {:f, 16} -> if nk_small?, do: 96, else: 128
+              _ -> 128
+            end
+
+          st.type == {:f, 16} ->
             if nk_small?, do: 96, else: 192
 
-          _ ->
+          true ->
             if nk_small?, do: 384, else: 512
         end
 
@@ -20275,6 +20294,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          idx,
          apple_m5_mma?,
          cuda_sm80_mma?,
+         cuda_sm90?,
          _moe_sort_plan
        ) do
     cond do
@@ -20284,7 +20304,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) ->
         []
 
-      quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?) ->
+      quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?, cuda_sm90?) ->
         case quant_matmul_cuda_mma_plan(st) do
           {:static, _bm, _bn, _bk, _stages, sk} when sk > 1 ->
             part_bytes =
@@ -20352,6 +20372,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          idx,
          apple_m5_mma?,
          cuda_sm80_mma?,
+         _cuda_sm90?,
          moe_sort_plan
        ) do
     if gather_quant_matmul_uses_grouped?(st) do
@@ -20419,6 +20440,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          idx,
          apple_m5_mma?,
          cuda_sm80_mma?,
+         cuda_sm90?,
          _moe_sort_plan
        ) do
     subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
@@ -20426,7 +20448,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     Enum.flat_map(subs, fn sub ->
       Enum.flat_map(
         sub.stages,
-        &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, cuda_sm80_mma?, %{})
+        &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, cuda_sm80_mma?, cuda_sm90?, %{})
       )
     end)
   end
@@ -20436,11 +20458,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
          idx,
          apple_m5_mma?,
          cuda_sm80_mma?,
+         cuda_sm90?,
          _moe_sort_plan
        ) do
     Enum.flat_map(
       st.cond_sub.stages ++ st.body_sub.stages,
-      &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, cuda_sm80_mma?, %{})
+      &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, cuda_sm80_mma?, cuda_sm90?, %{})
     )
   end
 
@@ -20449,6 +20472,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          _idx,
          _apple_m5_mma?,
          _cuda_sm80_mma?,
+         _cuda_sm90?,
          _moe_sort_plan
        ),
        do: []
@@ -20501,10 +20525,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
     n_e = SymDim.to_mojo_int(st.n)
     k_e = SymDim.to_mojo_int(st.k)
 
+    cuda_sm90? = Map.get(cg_ctx, :cuda_sm90?, false)
+
     gemv_call = fn bm, m_expr, indent ->
       nr =
         cond do
           bm > 1 -> 1
+          st.bits == 4 and cuda_sm90? and is_nil(res_id) -> 2
           st.bits == 4 -> 1
           true -> 2
         end
@@ -20573,6 +20600,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
            apple_fb?: apple_fb?,
            apple_m5_mma?: apple_m5_mma?,
            cuda_sm80_mma?: cuda_sm80_mma?,
+           cuda_sm90?: cuda_sm90?,
            allow_tf32?: allow_tf32?
          },
          indent
@@ -20596,7 +20624,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         "#{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_apple_m5[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
 
-      quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?) ->
+      quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?, cuda_sm90?) ->
         case quant_matmul_cuda_mma_plan(st) do
           {:static, bm, bn, bk, stages, 1} ->
             gx_e = "((#{n_e}) + #{bn - 1}) // #{bn}"

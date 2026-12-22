@@ -730,7 +730,8 @@ defmodule DarkFlameMaster.CompilerNumericsAndBackendGuardsTest do
           fn x, w -> Quantization.matmul(x, w) end,
           [Nx.template({64, 128}, :bf16), qw],
           device: :gpu,
-          apple_metal4_mma: false
+          apple_metal4_mma: false,
+          cuda_w4_mma: false
         )
 
       q_dyn = DarkFlameMaster.dyn({1, :sq, 4, 64}, :f32)

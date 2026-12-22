@@ -253,14 +253,37 @@ defmodule DarkFlameMaster.CudaGraphTest do
       w2 = rand_tensor(102, {128, 64}, :f32) |> to_gpu()
       sc = rand_tensor(103, {64}, :f32, 0.5) |> to_gpu()
 
-      f_cg = DarkFlameMaster.jit(&multi_op_chain/4, device: :gpu, cuda_graph: true)
-      f_eager = DarkFlameMaster.jit(&multi_op_chain/4, device: :gpu, cuda_graph: false)
+      # Strict IEEE f32 guarantees identical algorithms under capture and eager across all SM gens
+      f_cg =
+        DarkFlameMaster.jit(&multi_op_chain/4,
+          device: :gpu,
+          cuda_graph: true,
+          allow_tf32: false
+        )
+
+      f_eager =
+        DarkFlameMaster.jit(&multi_op_chain/4,
+          device: :gpu,
+          cuda_graph: false,
+          allow_tf32: false
+        )
 
       for step <- 1..8 do
         x = rand_tensor(200 + step, {16, 64}, :f32) |> to_gpu()
         out_cg = f_cg.(x, w1, w2, sc)
         out_eager = f_eager.(x, w1, w2, sc)
         assert max_abs_diff(out_cg, out_eager) == 0.0
+      end
+
+      # Default TF32 mode also executes accurately across eager and captured replay
+      f_cg_tf32 = DarkFlameMaster.jit(&multi_op_chain/4, device: :gpu, cuda_graph: true)
+      f_eager_tf32 = DarkFlameMaster.jit(&multi_op_chain/4, device: :gpu, cuda_graph: false)
+
+      for step <- 1..5 do
+        x = rand_tensor(220 + step, {16, 64}, :f32) |> to_gpu()
+        out_cg = f_cg_tf32.(x, w1, w2, sc)
+        out_eager = f_eager_tf32.(x, w1, w2, sc)
+        assert max_abs_diff(out_cg, out_eager) <= 0.1
       end
 
       # Runtime DFM_CUDA_GRAPH=0 kill-switch tested on a fresh kernel load

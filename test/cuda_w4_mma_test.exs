@@ -222,17 +222,71 @@ defmodule DarkFlameMaster.CudaW4MmaTest do
           device: :gpu
         )
 
-      assert Codegen.GPU.scratch_bytes(g_512, cuda_w4_mma: true, apple_metal4_mma: false) == 0
+      assert Codegen.GPU.scratch_bytes(g_512,
+               cuda_w4_mma: true,
+               target_accelerator: "sm_120",
+               apple_metal4_mma: false
+             ) == 0
 
-      assert Codegen.generate(g_512, device: :gpu, cuda_w4_mma: true, apple_metal4_mma: false) =~
+      assert Codegen.generate(g_512,
+               device: :gpu,
+               cuda_w4_mma: true,
+               target_accelerator: "sm_120",
+               apple_metal4_mma: false
+             ) =~
                "_dfm_gpu_qmm_gemm_w4_cuda_mma["
+
+      # Hopper sm_90 caps dense W4A16 MMA prefill at M <= 128 so M >= 256 uses WGMMA cuBLAS
+      g_128 =
+        DarkFlameMaster.to_graph(&Ops.qmm/2, [Nx.template({128, 4096}, :bf16), qw_ffn],
+          device: :gpu
+        )
+
+      assert Codegen.generate(g_128,
+               device: :gpu,
+               target_accelerator: "sm_90a",
+               apple_metal4_mma: false
+             ) =~
+               "_dfm_gpu_qmm_gemm_w4_cuda_mma["
+
+      assert Codegen.generate(g_512,
+               device: :gpu,
+               target_accelerator: "sm_90a",
+               apple_metal4_mma: false
+             ) =~
+               "_dfm_gpu_quant_dequantize["
+
+      # Hopper sm_90 uses NR=2 for M=1 W4 GEMV while sm_120 keeps NR=1
+      g_1 =
+        DarkFlameMaster.to_graph(&Ops.qmm/2, [Nx.template({1, 4096}, :bf16), qw_ffn],
+          device: :gpu
+        )
+
+      assert Codegen.generate(g_1,
+               device: :gpu,
+               target_accelerator: "sm_90a",
+               apple_metal4_mma: false
+             ) =~
+               "_dfm_gpu_qmm_gemv_w4[DType.bfloat16, DType.bfloat16, DType.bfloat16, 64, True, False, 2, 1]"
+
+      assert Codegen.generate(g_1,
+               device: :gpu,
+               target_accelerator: "sm_120a",
+               apple_metal4_mma: false
+             ) =~
+               "_dfm_gpu_qmm_gemv_w4[DType.bfloat16, DType.bfloat16, DType.bfloat16, 64, True, False, 1, 1]"
 
       g_1024 =
         DarkFlameMaster.to_graph(&Ops.qmm/2, [Nx.template({1024, 4096}, :bf16), qw_ffn],
           device: :gpu
         )
 
-      assert Codegen.generate(g_1024, device: :gpu, cuda_w4_mma: true, apple_metal4_mma: false) =~
+      assert Codegen.generate(g_1024,
+               device: :gpu,
+               cuda_w4_mma: true,
+               target_accelerator: "sm_120",
+               apple_metal4_mma: false
+             ) =~
                "_dfm_gpu_quant_dequantize["
     end
 
