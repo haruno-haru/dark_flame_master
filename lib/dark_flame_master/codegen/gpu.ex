@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.Codegen.GPU do
   @moduledoc false
 
-  alias DarkFlameMaster.{CustomKernel, Graph, SymDim, Types}
+  alias DarkFlameMaster.{BufferPlan, CustomKernel, Graph, SymDim, Types}
   alias DarkFlameMaster.Codegen.GPU.{LibCore, LibMoE, LibQuant}
   alias DarkFlameMaster.Codegen.Ops
 
@@ -650,29 +650,33 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   @doc """
-  Computes the minimum 256-byte-aligned scratch arena byte size (integer or `SymDim.t()`)
-  required to execute `graph` using stage-level liveness aliasing across intermediate temp
-  buffers and FlashAttention scratch.
+  Computes the minimum 256-byte-aligned scratch arena byte size (integer or `BufferPlan.size_expr()`)
+  required to execute `graph` using verified hierarchical liveness aliasing across intermediate temp
+  buffers, control-flow regions, and stage scratch.
   """
-  @spec scratch_bytes(Graph.t(), keyword()) :: SymDim.t()
+  @spec scratch_bytes(Graph.t(), keyword()) :: BufferPlan.size_expr()
   def scratch_bytes(%Graph{} = graph, opts \\ []) do
     scratch_layout(graph, opts).total_bytes
   end
 
   @doc false
   @spec scratch_layout(Graph.t(), keyword()) :: %{
-          temp_offsets: %{optional(integer()) => SymDim.t()},
-          fa_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
-          fft_offsets: %{optional(integer()) => {SymDim.t(), SymDim.t(), pos_integer()}},
-          linalg_offsets: %{optional(integer()) => {SymDim.t(), SymDim.t(), SymDim.t()}},
-          conv_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
-          fp8_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
-          quant_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
-          scatter_offsets: %{optional(integer()) => SymDim.t()},
-          sort_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
-          dot_offsets: %{optional(integer()) => %{optional(atom()) => SymDim.t()}},
+          temp_offsets: %{optional(integer()) => BufferPlan.size_expr()},
+          fa_offsets: %{optional(integer()) => %{optional(atom()) => BufferPlan.size_expr()}},
+          fft_offsets: %{
+            optional(integer()) => {BufferPlan.size_expr(), BufferPlan.size_expr(), pos_integer()}
+          },
+          linalg_offsets: %{optional(integer()) => term()},
+          conv_offsets: %{optional(integer()) => %{optional(atom()) => BufferPlan.size_expr()}},
+          fp8_offsets: %{optional(integer()) => %{optional(atom()) => BufferPlan.size_expr()}},
+          quant_offsets: %{optional(integer()) => %{optional(atom()) => BufferPlan.size_expr()}},
+          scatter_offsets: %{optional(integer()) => BufferPlan.size_expr()},
+          sort_offsets: %{optional(integer()) => %{optional(atom()) => BufferPlan.size_expr()}},
+          dot_offsets: %{optional(integer()) => %{optional(atom()) => BufferPlan.size_expr()}},
+          while_swap_offsets: %{optional({integer(), integer()}) => BufferPlan.size_expr()},
+          alias_map: %{optional(integer()) => integer()},
           moe_sort_plan: %{optional(integer()) => map()},
-          total_bytes: SymDim.t()
+          total_bytes: BufferPlan.size_expr()
         }
   def scratch_layout(%Graph{} = graph, opts \\ []) do
     apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
@@ -682,218 +686,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
     apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
     allow_tf32? = Keyword.get(opts, :allow_tf32, true)
 
-    alias_map =
-      for {:view_alias, st} <- graph.stages, into: %{} do
-        {st.out_node, st.src}
-      end
-
-    root_of = fn id -> resolve_alias_root(id, alias_map) end
-    temp_ids = MapSet.new(graph.temp_buffers, & &1.node_id)
-    num_stages = length(graph.stages)
-
-    {births, deaths} =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.reduce({%{}, %{}}, fn {stage, idx}, {b_acc, d_acc} ->
-        writes = stage_writes(stage)
-        reads = stage_reads(stage)
-
-        b_acc =
-          Enum.reduce(writes, b_acc, fn nid, acc ->
-            if MapSet.member?(temp_ids, nid),
-              do: Map.update(acc, nid, idx, &min(&1, idx)),
-              else: acc
-          end)
-
-        d_acc =
-          Enum.reduce(reads ++ writes, d_acc, fn nid, acc ->
-            root = root_of.(nid)
-
-            if MapSet.member?(temp_ids, root),
-              do: Map.update(acc, root, idx, &max(&1, idx)),
-              else: acc
-          end)
-
-        {b_acc, d_acc}
-      end)
-
-    deaths =
-      Enum.reduce(graph.outputs, deaths, fn out, acc ->
-        root = root_of.(out.node_id)
-        if MapSet.member?(temp_ids, root), do: Map.put(acc, root, num_stages), else: acc
-      end)
-
-    temp_intervals =
-      Enum.map(graph.temp_buffers, fn tmp ->
-        b = Map.get(births, tmp.node_id, 0)
-        d = Map.get(deaths, tmp.node_id, b)
-        raw_bytes = SymDim.mul(SymDim.max_one(tmp.size), Types.byte_width(tmp.type))
-        bytes = SymDim.align_up(raw_bytes, 256)
-        {{:temp, tmp.node_id}, b, max(b, d), bytes}
-      end)
-
-    nested_intervals =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {stage, idx} ->
-        stage
-        |> collect_stage_nested_buffers()
-        |> Enum.map(fn buf ->
-          raw_bytes = SymDim.mul(SymDim.max_one(buf.size), Types.byte_width(buf.type))
-          bytes = SymDim.align_up(raw_bytes, 256)
-          {{:temp, buf.node_id}, idx, idx, bytes}
-        end)
-      end)
-
-    fa_intervals =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.flat_map(fn
-        {{:flash_attention, st}, idx} ->
-          bw = Types.byte_width(st.type)
-          b = Map.get(st, :batch, 1)
-          h_kv = Map.get(st, :kv_heads, st.heads)
-          s_kv = Map.get(st, :kv_seq, st.seq)
-
-          cond do
-            use_flash_decode?(st) ->
-              gqa_grouped? = use_flash_decode_gqa?(st, apple_gpu?)
-
-              if flash_decode_single_split?(st, apple_gpu?, gqa_grouped?) do
-                []
-              else
-                rows = SymDim.mul(SymDim.mul(b, st.heads), st.seq)
-                max_splits = flash_decode_max_splits(st, apple_gpu?, gqa_grouped?)
-
-                slots = SymDim.mul(rows, max_splits)
-
-                po_bytes =
-                  SymDim.align_up(
-                    SymDim.mul(SymDim.mul(SymDim.max_one(slots), st.head_dim), 4),
-                    256
-                  )
-
-                pml_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(slots), 8), 256)
-
-                [
-                  {{:fa, st.id, :part_o}, idx, idx, po_bytes},
-                  {{:fa, st.id, :part_ml}, idx, idx, pml_bytes}
-                ]
-              end
-
-            true ->
-              prefill_intervals =
-                cond do
-                  apple_fb? ->
-                    bh = SymDim.mul(b, st.heads)
-                    bhkv = SymDim.mul(b, h_kv)
-                    hss_size = SymDim.mul(SymDim.mul(bh, st.seq), s_kv)
-                    hss_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(hss_size), bw), 256)
-
-                    qkv_intervals =
-                      if st.layout in [:shd, :bshd] do
-                        qo_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
-                        kv_size = SymDim.mul(SymDim.mul(bhkv, s_kv), st.head_dim)
-                        kv_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(kv_size), bw), 256)
-
-                        [
-                          {{:fa, st.id, :q}, idx, idx, qo_bytes},
-                          {{:fa, st.id, :k}, idx, idx, kv_bytes},
-                          {{:fa, st.id, :v}, idx, idx, kv_bytes},
-                          {{:fa, st.id, :o}, idx, idx, qo_bytes}
-                        ]
-                      else
-                        []
-                      end
-
-                    qkv_intervals ++
-                      [
-                        {{:fa, st.id, :scores}, idx, idx, hss_bytes},
-                        {{:fa, st.id, :probs}, idx, idx, hss_bytes}
-                      ]
-
-                  use_apple_m5_flash_prefill?(st, apple_m5_mma?) ->
-                    []
-
-                  st.layout in [:hsd, :bhsd] ->
-                    qo_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
-                    bhkv = SymDim.mul(b, h_kv)
-                    kv_size = SymDim.mul(SymDim.mul(bhkv, s_kv), st.head_dim)
-                    kv_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(kv_size), bw), 256)
-
-                    [
-                      {{:fa, st.id, :q}, idx, idx, qo_bytes},
-                      {{:fa, st.id, :k}, idx, idx, kv_bytes},
-                      {{:fa, st.id, :v}, idx, idx, kv_bytes},
-                      {{:fa, st.id, :o}, idx, idx, qo_bytes}
-                    ]
-
-                  true ->
-                    []
-                end
-
-              # Workaround for NVIDIA FA2 split-K dynamic s_q decode bug (#7324):
-              # https://github.com/modular/modular/issues/7324
-              # Size split-K decode scratch for s_q <= 8 so dynamic decode uses FlashDecode.
-              dyn_decode_intervals =
-                if dynamic_flash_decode_guard?(st, apple_fb?, apple_m5_mma?) and
-                     not flash_decode_single_split?(st, apple_gpu?, false) do
-                  decode_rows = SymDim.mul(SymDim.mul(b, st.heads), 8)
-                  max_splits = flash_decode_max_splits(st, apple_gpu?, false)
-
-                  slots = SymDim.mul(decode_rows, max_splits)
-
-                  po_bytes =
-                    SymDim.align_up(
-                      SymDim.mul(SymDim.mul(SymDim.max_one(slots), st.head_dim), 4),
-                      256
-                    )
-
-                  pml_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(slots), 8), 256)
-
-                  [
-                    {{:fa, st.id, :part_o}, idx, idx, po_bytes},
-                    {{:fa, st.id, :part_ml}, idx, idx, pml_bytes}
-                  ]
-                else
-                  []
-                end
-
-              prefill_intervals ++ dyn_decode_intervals
-          end
-
-        _ ->
-          []
-      end)
-
-    fft_intervals =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {stage, idx} -> collect_stage_fft_intervals(stage, idx) end)
-
-    linalg_intervals =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {stage, idx} -> collect_stage_linalg_intervals(stage, idx) end)
-
-    conv_intervals =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {stage, idx} ->
-        collect_stage_conv_intervals(stage, idx, apple_fb?, allow_tf32?)
-      end)
-
-    fp8_intervals =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {stage, idx} -> collect_stage_fp8_intervals(stage, idx) end)
-
+    full_alias_map = BufferPlan.collect_alias_map(graph.stages)
     moe_sort_plan = build_moe_sort_plan(graph, apple_m5_mma?, cuda_sm80_mma?)
 
-    quant_intervals =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {stage, idx} ->
+    extra_stage_fn = fn stage, idx ->
+      collect_stage_fa_intervals(stage, idx, apple_fb?, apple_m5_mma?, apple_gpu?) ++
+        collect_stage_fft_intervals(stage, idx) ++
+        collect_stage_linalg_intervals(stage, idx) ++
+        collect_stage_conv_intervals(stage, idx, apple_fb?, allow_tf32?) ++
+        collect_stage_fp8_intervals(stage, idx) ++
         collect_stage_quant_intervals(
           stage,
           idx,
@@ -901,70 +702,58 @@ defmodule DarkFlameMaster.Codegen.GPU do
           cuda_sm80_mma?,
           cuda_sm90?,
           moe_sort_plan
-        )
+        ) ++
+        collect_stage_scatter_intervals(stage, idx) ++
+        collect_stage_sort_intervals(stage, idx) ++
+        collect_stage_dot_intervals(stage, idx)
+    end
+
+    extra_while_fn = fn st, _idx ->
+      st
+      |> BufferPlan.while_war_conflicts(full_alias_map)
+      |> Enum.flat_map(fn src_id ->
+        node = Map.fetch!(graph.nodes, src_id)
+        size = Types.shape_size(node.shape)
+
+        if SymDim.static_eq?(size, 0) do
+          []
+        else
+          raw_bytes = SymDim.mul(SymDim.max_one(size), Types.byte_width(node.type))
+          bytes = BufferPlan.size_align(raw_bytes, 256)
+          [{{:while_swap, st.id, src_id}, 0, 0, bytes}]
+        end
       end)
+    end
 
-    scatter_intervals =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {stage, idx} -> collect_stage_scatter_intervals(stage, idx) end)
+    output_ids = Enum.map(graph.outputs, & &1.node_id)
 
-    sort_intervals =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {stage, idx} -> collect_stage_sort_intervals(stage, idx) end)
+    spec =
+      BufferPlan.build_region_spec(
+        graph.stages,
+        graph.temp_buffers,
+        output_ids,
+        256,
+        alias_map: full_alias_map,
+        stage_reads_fn: &gpu_stage_reads_deep/1,
+        stage_writes_fn: &stage_writes/1,
+        extra_stage_intervals_fn: extra_stage_fn,
+        extra_while_state_fn: extra_while_fn
+      )
 
-    dot_intervals =
-      graph.stages
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {stage, idx} -> collect_stage_dot_intervals(stage, idx) end)
-
-    all_intervals =
-      temp_intervals ++
-        nested_intervals ++
-        fa_intervals ++
-        fft_intervals ++
-        linalg_intervals ++
-        conv_intervals ++
-        fp8_intervals ++
-        quant_intervals ++ scatter_intervals ++ sort_intervals ++ dot_intervals
-
-    all_static? =
-      Enum.all?(all_intervals, fn {_k, _b, _d, bytes} -> SymDim.static_int?(bytes) end)
-
-    {placed, total_bytes} =
-      if all_static? do
-        intervals = Enum.sort_by(all_intervals, fn {_key, b, _d, bytes} -> {b, -bytes} end)
-
-        Enum.reduce(intervals, {[], 0}, fn {key, b, d, bytes}, {acc, peak} ->
-          active =
-            for({_k, ob, od, off, sz} <- acc, ob <= d and od >= b, do: {off, off + sz})
-            |> Enum.sort()
-
-          off = find_free_offset(active, 0, bytes)
-          {[{key, b, d, off, bytes} | acc], max(peak, off + bytes)}
-        end)
-      else
-        pack_symbolic_intervals(all_intervals)
-      end
+    {offsets_map, total_bytes} = BufferPlan.plan_hierarchical(spec, 256)
 
     temp_offsets =
-      for {{:temp, nid}, _b, _d, off, _sz} <- placed, into: %{} do
+      for {{:temp, nid}, off} <- offsets_map, into: %{} do
         {nid, off}
       end
 
-    fa_map =
-      for {{:fa, sid, tag}, _b, _d, off, _sz} <- placed, into: %{} do
-        {{sid, tag}, off}
+    fa_offsets =
+      for {{:fa, sid, tag}, off} <- offsets_map, reduce: %{} do
+        acc -> Map.update(acc, sid, %{tag => off}, &Map.put(&1, tag, off))
       end
 
-    fa_offsets =
-      Enum.reduce(fa_map, %{}, fn {{sid, tag}, off}, acc ->
-        Map.update(acc, sid, %{tag => off}, &Map.put(&1, tag, off))
-      end)
-
     fft_map =
-      for {{:fft, sid, tag}, _b, _d, off, _sz} <- placed, into: %{} do
+      for {{:fft, sid, tag}, off} <- offsets_map, into: %{} do
         {{sid, tag}, off}
       end
 
@@ -985,7 +774,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Map.new()
 
     linalg_map =
-      for {{:linalg, sid, tag}, _b, _d, off, _sz} <- placed, into: %{} do
+      for {{:linalg, sid, tag}, off} <- offsets_map, into: %{} do
         {{sid, tag}, off}
       end
 
@@ -1066,33 +855,38 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Map.new()
 
     conv_offsets =
-      for {{:conv, sid, tag}, _b, _d, off, _sz} <- placed, reduce: %{} do
+      for {{:conv, sid, tag}, off} <- offsets_map, reduce: %{} do
         acc -> Map.update(acc, sid, %{tag => off}, &Map.put(&1, tag, off))
       end
 
     fp8_offsets =
-      for {{:fp8, sid, tag}, _b, _d, off, _sz} <- placed, reduce: %{} do
+      for {{:fp8, sid, tag}, off} <- offsets_map, reduce: %{} do
         acc -> Map.update(acc, sid, %{tag => off}, &Map.put(&1, tag, off))
       end
 
     quant_offsets =
-      for {{:quant, sid, tag}, _b, _d, off, _sz} <- placed, reduce: %{} do
+      for {{:quant, sid, tag}, off} <- offsets_map, reduce: %{} do
         acc -> Map.update(acc, sid, %{tag => off}, &Map.put(&1, tag, off))
       end
 
     scatter_offsets =
-      for {{:scatter, sid, :acc}, _b, _d, off, _sz} <- placed, into: %{} do
+      for {{:scatter, sid, :acc}, off} <- offsets_map, into: %{} do
         {sid, off}
       end
 
     sort_offsets =
-      for {{:sort, sid, tag}, _b, _d, off, _sz} <- placed, reduce: %{} do
+      for {{:sort, sid, tag}, off} <- offsets_map, reduce: %{} do
         acc -> Map.update(acc, sid, %{tag => off}, &Map.put(&1, tag, off))
       end
 
     dot_offsets =
-      for {{:dot, sid, tag}, _b, _d, off, _sz} <- placed, reduce: %{} do
+      for {{:dot, sid, tag}, off} <- offsets_map, reduce: %{} do
         acc -> Map.update(acc, sid, %{tag => off}, &Map.put(&1, tag, off))
+      end
+
+    while_swap_offsets =
+      for {{:while_swap, sid, src_id}, off} <- offsets_map, into: %{} do
+        {{sid, src_id}, off}
       end
 
     %{
@@ -1106,10 +900,154 @@ defmodule DarkFlameMaster.Codegen.GPU do
       scatter_offsets: scatter_offsets,
       sort_offsets: sort_offsets,
       dot_offsets: dot_offsets,
+      while_swap_offsets: while_swap_offsets,
+      alias_map: full_alias_map,
       moe_sort_plan: moe_sort_plan,
       total_bytes: total_bytes
     }
   end
+
+  defp collect_stage_fa_intervals(
+         {:flash_attention, st},
+         idx,
+         apple_fb?,
+         apple_m5_mma?,
+         apple_gpu?
+       ) do
+    bw = Types.byte_width(st.type)
+    b = Map.get(st, :batch, 1)
+    h_kv = Map.get(st, :kv_heads, st.heads)
+    s_kv = Map.get(st, :kv_seq, st.seq)
+
+    cond do
+      use_flash_decode?(st) ->
+        gqa_grouped? = use_flash_decode_gqa?(st, apple_gpu?)
+
+        if flash_decode_single_split?(st, apple_gpu?, gqa_grouped?) do
+          []
+        else
+          rows = SymDim.mul(SymDim.mul(b, st.heads), st.seq)
+          max_splits = flash_decode_max_splits(st, apple_gpu?, gqa_grouped?)
+          slots = SymDim.mul(rows, max_splits)
+
+          po_bytes =
+            SymDim.align_up(
+              SymDim.mul(SymDim.mul(SymDim.max_one(slots), st.head_dim), 4),
+              256
+            )
+
+          pml_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(slots), 8), 256)
+
+          [
+            {{:fa, st.id, :part_o}, idx, idx, po_bytes},
+            {{:fa, st.id, :part_ml}, idx, idx, pml_bytes}
+          ]
+        end
+
+      true ->
+        prefill_intervals =
+          cond do
+            apple_fb? ->
+              bh = SymDim.mul(b, st.heads)
+              bhkv = SymDim.mul(b, h_kv)
+              hss_size = SymDim.mul(SymDim.mul(bh, st.seq), s_kv)
+              hss_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(hss_size), bw), 256)
+
+              qkv_intervals =
+                if st.layout in [:shd, :bshd] do
+                  qo_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
+                  kv_size = SymDim.mul(SymDim.mul(bhkv, s_kv), st.head_dim)
+                  kv_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(kv_size), bw), 256)
+
+                  [
+                    {{:fa, st.id, :q}, idx, idx, qo_bytes},
+                    {{:fa, st.id, :k}, idx, idx, kv_bytes},
+                    {{:fa, st.id, :v}, idx, idx, kv_bytes},
+                    {{:fa, st.id, :o}, idx, idx, qo_bytes}
+                  ]
+                else
+                  []
+                end
+
+              qkv_intervals ++
+                [
+                  {{:fa, st.id, :scores}, idx, idx, hss_bytes},
+                  {{:fa, st.id, :probs}, idx, idx, hss_bytes}
+                ]
+
+            use_apple_m5_flash_prefill?(st, apple_m5_mma?) ->
+              []
+
+            st.layout in [:hsd, :bhsd] ->
+              qo_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(st.size), bw), 256)
+              bhkv = SymDim.mul(b, h_kv)
+              kv_size = SymDim.mul(SymDim.mul(bhkv, s_kv), st.head_dim)
+              kv_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(kv_size), bw), 256)
+
+              [
+                {{:fa, st.id, :q}, idx, idx, qo_bytes},
+                {{:fa, st.id, :k}, idx, idx, kv_bytes},
+                {{:fa, st.id, :v}, idx, idx, kv_bytes},
+                {{:fa, st.id, :o}, idx, idx, qo_bytes}
+              ]
+
+            true ->
+              []
+          end
+
+        # Workaround for NVIDIA FA2 split-K dynamic s_q decode bug (#7324):
+        # https://github.com/modular/modular/issues/7324
+        # Size split-K decode scratch for s_q <= 8 so dynamic decode uses FlashDecode.
+        dyn_decode_intervals =
+          if dynamic_flash_decode_guard?(st, apple_fb?, apple_m5_mma?) and
+               not flash_decode_single_split?(st, apple_gpu?, false) do
+            decode_rows = SymDim.mul(SymDim.mul(b, st.heads), 8)
+            max_splits = flash_decode_max_splits(st, apple_gpu?, false)
+            slots = SymDim.mul(decode_rows, max_splits)
+
+            po_bytes =
+              SymDim.align_up(
+                SymDim.mul(SymDim.mul(SymDim.max_one(slots), st.head_dim), 4),
+                256
+              )
+
+            pml_bytes = SymDim.align_up(SymDim.mul(SymDim.max_one(slots), 8), 256)
+
+            [
+              {{:fa, st.id, :part_o}, idx, idx, po_bytes},
+              {{:fa, st.id, :part_ml}, idx, idx, pml_bytes}
+            ]
+          else
+            []
+          end
+
+        prefill_intervals ++ dyn_decode_intervals
+    end
+  end
+
+  defp collect_stage_fa_intervals(_stage, _idx, _apple_fb?, _apple_m5_mma?, _apple_gpu?), do: []
+
+  defp gpu_stage_reads_deep({:cond, st}) do
+    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
+
+    sub_reads =
+      Enum.flat_map(subs, fn sub ->
+        sub.output_ids ++ Enum.flat_map(sub.stages, &gpu_stage_reads_deep/1)
+      end)
+
+    Enum.uniq(stage_reads({:cond, st}) ++ sub_reads)
+  end
+
+  defp gpu_stage_reads_deep({:while, st}) do
+    sub_reads =
+      st.cond_sub.output_ids ++
+        st.body_sub.output_ids ++
+        Enum.flat_map(st.cond_sub.stages ++ st.body_sub.stages, &gpu_stage_reads_deep/1)
+
+    Enum.uniq(stage_reads({:while, st}) ++ st.init_ids ++ sub_reads)
+  end
+
+  defp gpu_stage_reads_deep(stage), do: stage_reads(stage)
 
   defp collect_stage_conv_intervals({:conv, st}, idx, apple_fb?, allow_tf32?) do
     case conv_strategy(st, apple_fb?, allow_tf32?) do
@@ -1265,21 +1203,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp collect_stage_conv_intervals({:cond, st}, idx, apple_fb?, allow_tf32?) do
-    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
-
-    Enum.flat_map(subs, fn sub ->
-      Enum.flat_map(sub.stages, &collect_stage_conv_intervals(&1, idx, apple_fb?, allow_tf32?))
-    end)
-  end
-
-  defp collect_stage_conv_intervals({:while, st}, idx, apple_fb?, allow_tf32?) do
-    Enum.flat_map(
-      st.cond_sub.stages ++ st.body_sub.stages,
-      &collect_stage_conv_intervals(&1, idx, apple_fb?, allow_tf32?)
-    )
-  end
-
   defp collect_stage_conv_intervals(_stage, _idx, _apple_fb?, _allow_tf32?), do: []
 
   defp collect_stage_fp8_intervals({:dot, st}, idx) do
@@ -1307,21 +1230,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
     else
       []
     end
-  end
-
-  defp collect_stage_fp8_intervals({:cond, st}, idx) do
-    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
-
-    Enum.flat_map(subs, fn sub ->
-      Enum.flat_map(sub.stages, &collect_stage_fp8_intervals(&1, idx))
-    end)
-  end
-
-  defp collect_stage_fp8_intervals({:while, st}, idx) do
-    Enum.flat_map(
-      st.cond_sub.stages ++ st.body_sub.stages,
-      &collect_stage_fp8_intervals(&1, idx)
-    )
   end
 
   defp collect_stage_fp8_intervals(_stage, _idx), do: []
@@ -1390,21 +1298,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp collect_stage_dot_intervals({:cond, st}, idx) do
-    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
-
-    Enum.flat_map(subs, fn sub ->
-      Enum.flat_map(sub.stages, &collect_stage_dot_intervals(&1, idx))
-    end)
-  end
-
-  defp collect_stage_dot_intervals({:while, st}, idx) do
-    Enum.flat_map(
-      st.cond_sub.stages ++ st.body_sub.stages,
-      &collect_stage_dot_intervals(&1, idx)
-    )
-  end
-
   defp collect_stage_dot_intervals(_stage, _idx), do: []
 
   defp scatter_f32_atomic?(type), do: type in [{:f, 16}, {:bf, 16}]
@@ -1426,21 +1319,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
     else
       []
     end
-  end
-
-  defp collect_stage_scatter_intervals({:cond, st}, idx) do
-    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
-
-    Enum.flat_map(subs, fn sub ->
-      Enum.flat_map(sub.stages, &collect_stage_scatter_intervals(&1, idx))
-    end)
-  end
-
-  defp collect_stage_scatter_intervals({:while, st}, idx) do
-    Enum.flat_map(
-      st.cond_sub.stages ++ st.body_sub.stages,
-      &collect_stage_scatter_intervals(&1, idx)
-    )
   end
 
   defp collect_stage_scatter_intervals(_stage, _idx), do: []
@@ -1493,21 +1371,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
           []
       end
     end
-  end
-
-  defp collect_stage_sort_intervals({:cond, st}, idx) do
-    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
-
-    Enum.flat_map(subs, fn sub ->
-      Enum.flat_map(sub.stages, &collect_stage_sort_intervals(&1, idx))
-    end)
-  end
-
-  defp collect_stage_sort_intervals({:while, st}, idx) do
-    Enum.flat_map(
-      st.cond_sub.stages ++ st.body_sub.stages,
-      &collect_stage_sort_intervals(&1, idx)
-    )
   end
 
   defp collect_stage_sort_intervals(_stage, _idx), do: []
@@ -1648,21 +1511,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp collect_stage_linalg_intervals({:cond, st}, idx) do
-    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
-
-    Enum.flat_map(subs, fn sub ->
-      Enum.flat_map(sub.stages, &collect_stage_linalg_intervals(&1, idx))
-    end)
-  end
-
-  defp collect_stage_linalg_intervals({:while, st}, idx) do
-    Enum.flat_map(
-      st.cond_sub.stages ++ st.body_sub.stages,
-      &collect_stage_linalg_intervals(&1, idx)
-    )
-  end
-
   defp collect_stage_linalg_intervals(_stage, _idx), do: []
 
   defp collect_stage_fft_intervals({:fft, st}, idx) do
@@ -1678,71 +1526,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp collect_stage_fft_intervals({:cond, st}, idx) do
-    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
-
-    Enum.flat_map(subs, fn sub ->
-      Enum.flat_map(sub.stages, &collect_stage_fft_intervals(&1, idx))
-    end)
-  end
-
-  defp collect_stage_fft_intervals({:while, st}, idx) do
-    Enum.flat_map(st.cond_sub.stages ++ st.body_sub.stages, &collect_stage_fft_intervals(&1, idx))
-  end
-
   defp collect_stage_fft_intervals(_stage, _idx), do: []
-
-  # Exact-size liveness slot reuse for symbolic scratch buffers: two intervals share a slot iff
-  # their lifetimes [b, d] are disjoint AND their canonical SymDim byte sizes are identical.
-  defp pack_symbolic_intervals(intervals) do
-    sorted = Enum.sort_by(intervals, fn {_key, b, d, _bytes} -> {b, d} end)
-
-    {placed, _slots, total_bytes} =
-      Enum.reduce(sorted, {[], [], 0}, fn {key, b, d, bytes}, {placed_acc, slots, cursor} ->
-        case find_reusable_slot(slots, b, d, bytes) do
-          {:ok, slot_idx} ->
-            slot = Enum.at(slots, slot_idx)
-            updated_slot = %{slot | busy: [{b, d} | slot.busy]}
-            new_slots = List.replace_at(slots, slot_idx, updated_slot)
-            {[{key, b, d, slot.offset, bytes} | placed_acc], new_slots, cursor}
-
-          :none ->
-            new_slot = %{offset: cursor, size: bytes, busy: [{b, d}]}
-            new_cursor = SymDim.add(cursor, bytes)
-            {[{key, b, d, cursor, bytes} | placed_acc], slots ++ [new_slot], new_cursor}
-        end
-      end)
-
-    {placed, total_bytes}
-  end
-
-  defp find_reusable_slot(slots, b, d, bytes) do
-    slots
-    |> Enum.with_index()
-    |> Enum.find_value(:none, fn {slot, idx} ->
-      if slot.size == bytes and
-           not Enum.any?(slot.busy, fn {ob, od} -> ob <= d and od >= b end) do
-        {:ok, idx}
-      end
-    end)
-  end
-
-  defp resolve_alias_root(id, alias_map) do
-    case Map.get(alias_map, id) do
-      nil -> id
-      src -> resolve_alias_root(src, alias_map)
-    end
-  end
-
-  defp find_free_offset([], cursor, _bytes), do: cursor
-
-  defp find_free_offset([{s, e} | rest], cursor, bytes) do
-    if cursor + bytes <= s do
-      cursor
-    else
-      find_free_offset(rest, max(cursor, e), bytes)
-    end
-  end
 
   defp stage_writes({:fused_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
   defp stage_writes({:view_alias, _st}), do: []
@@ -3321,7 +3105,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         else
           dt = Types.buffer_dtype(inp.type)
           sc = Types.buffer_scalar(inp.type)
-          cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(inp.size), inp.type))
+
+          cnt =
+            BufferPlan.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(inp.size), inp.type))
 
           """
                   var _raw_in_#{inp.node_id} = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(dev_ins[unsafe_offset=#{inp.slot}]))
@@ -3335,7 +3121,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       Enum.map_join(graph.outputs, "\n", fn out ->
         dt = Types.buffer_dtype(out.type)
         sc = Types.buffer_scalar(out.type)
-        cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(out.size), out.type))
+        cnt = BufferPlan.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(out.size), out.type))
 
         """
                 var _raw_out_#{out.slot} = Pointer[DeviceBuffer[DType.uint8], MutAnyOrigin](unsafe_from_address=Int(dev_outs[unsafe_offset=#{out.slot}]))
@@ -3351,7 +3137,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.map_join("\n", fn out ->
         dt = Types.buffer_dtype(out.type)
         sc = Types.buffer_scalar(out.type)
-        cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(out.size), out.type))
+        cnt = BufferPlan.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(out.size), out.type))
 
         "        var d_#{out.node_id} = DeviceBuffer[#{dt}](ctx[], _raw_out_#{out.slot}[].unsafe_ptr().unsafe_bitcast[#{sc}](), #{cnt}, owning=False)"
       end)
@@ -3364,8 +3150,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       Enum.map_join(all_scratch_bufs, "\n", fn tmp ->
         dt = Types.buffer_dtype(tmp.type)
         sc = Types.buffer_scalar(tmp.type)
-        cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(tmp.size), tmp.type))
-        off = SymDim.to_mojo_int(Map.fetch!(scratch.temp_offsets, tmp.node_id))
+        cnt = BufferPlan.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(tmp.size), tmp.type))
+        off = BufferPlan.to_mojo_int(Map.fetch!(scratch.temp_offsets, tmp.node_id))
 
         "        var d_#{tmp.node_id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{off}).unsafe_bitcast[#{sc}](), #{cnt}, owning=False)"
       end)
@@ -3425,7 +3211,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           true ->
             [
-              "        if #{SymDim.to_mojo_int(out.size)} > 0 and Int(out_#{out.slot}.unsafe_ptr()) != Int(d_#{out.node_id}.unsafe_ptr()):\n            out_#{out.slot}.enqueue_copy_from(d_#{out.node_id})"
+              "        if #{BufferPlan.to_mojo_int(out.size)} > 0 and Int(out_#{out.slot}.unsafe_ptr()) != Int(d_#{out.node_id}.unsafe_ptr()):\n            out_#{out.slot}.enqueue_copy_from(d_#{out.node_id})"
             ]
         end
       end)
@@ -4068,14 +3854,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp emit_stage_kernel({:view_alias, st}, _all_nodes, _scratch, _cg_ctx) do
     dt = Types.buffer_dtype(st.type)
-    cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(st.size), st.type))
+    cnt = BufferPlan.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(st.size), st.type))
     elem_off = Map.get(st, :elem_offset, 0)
 
     ptr_expr =
       if SymDim.static_eq?(elem_off, 0) do
         "d_#{st.src}.unsafe_ptr()"
       else
-        buf_off = SymDim.to_mojo_int(Types.buffer_elem_count(elem_off, st.type))
+        buf_off = BufferPlan.to_mojo_int(Types.buffer_elem_count(elem_off, st.type))
         "d_#{st.src}.unsafe_ptr().unsafe_offset(#{buf_off})"
       end
 
@@ -4339,7 +4125,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         launch
 
       list ->
-        cond_str = Enum.map_join(list, " and ", fn e -> "#{SymDim.to_mojo_int(e)} > 0" end)
+        cond_str = Enum.map_join(list, " and ", fn e -> "#{BufferPlan.to_mojo_int(e)} > 0" end)
 
         indented =
           launch
@@ -4363,7 +4149,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       nbytes = SymDim.mul(out_size, Types.byte_width(out_type))
 
       memset_line =
-        "ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], d_#{out_node}.unsafe_ptr().unsafe_bitcast[UInt8](), #{SymDim.to_mojo_int(nbytes)}, owning=False), UInt8(0))"
+        "ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], d_#{out_node}.unsafe_ptr().unsafe_bitcast[UInt8](), #{BufferPlan.to_mojo_int(nbytes)}, owning=False), UInt8(0))"
 
       inner =
         cond do
@@ -4375,7 +4161,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           true ->
             cond_str =
-              Enum.map_join(red_needed, " and ", fn e -> "#{SymDim.to_mojo_int(e)} > 0" end)
+              Enum.map_join(red_needed, " and ", fn e -> "#{BufferPlan.to_mojo_int(e)} > 0" end)
 
             indented =
               launch
@@ -4509,7 +4295,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     launch =
-      "        ctx[].enqueue_function[#{kname}](#{dev_arg(st.input, st.input_type)}, #{dev_arg(st.out_node, st.type)}, grid_dim=#{SymDim.to_mojo_int(st.size)}, block_dim=#{tpb})"
+      "        ctx[].enqueue_function[#{kname}](#{dev_arg(st.input, st.input_type)}, #{dev_arg(st.out_node, st.type)}, grid_dim=#{BufferPlan.to_mojo_int(st.size)}, block_dim=#{tpb})"
       |> guard_launch([st.size])
 
     {kernel, launch}
@@ -4554,7 +4340,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {base_expr, elem_idx_expr} =
       if contiguous_suffix? do
-        {"_o * #{SymDim.to_mojo_int(red_size)}", "_base + _r"}
+        {"_o * #{BufferPlan.to_mojo_int(red_size)}", "_base + _r"}
       else
         base_terms =
           kept_axes
@@ -4562,7 +4348,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> Enum.map(fn {ax, k_pos} ->
             c = Ops.coord_expr("_o", k_pos, kept_dims, kept_strides)
             s = Enum.at(in_strides, ax)
-            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
           end)
 
         base = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
@@ -4573,7 +4359,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> Enum.map(fn {ax, r_pos} ->
             c = Ops.coord_expr("_r", r_pos, red_dims, red_strides)
             s = Enum.at(in_strides, ax)
-            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
           end)
 
         red_off = if red_terms == [], do: "0", else: Enum.join(red_terms, " + ")
@@ -4613,10 +4399,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       """
           var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _o < #{SymDim.to_mojo_int(st.size)}:
+          if _o < #{BufferPlan.to_mojo_int(st.size)}:
               var _base = #{base_expr}
               var _acc = #{first_val}
-              for _r in range(1, #{SymDim.to_mojo_int(red_size)}):
+              for _r in range(1, #{BufferPlan.to_mojo_int(red_size)}):
                   #{update}
               b_out[unsafe_offset=_o] = #{out_val}
       """
@@ -4641,7 +4427,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -4658,7 +4444,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       """
           var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _o < #{SymDim.to_mojo_int(st.size)}:
+          if _o < #{BufferPlan.to_mojo_int(st.size)}:
               b_out[unsafe_offset=_o] = #{init}
       """
       |> String.trim_trailing()
@@ -4679,7 +4465,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -4864,7 +4650,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
           var _o = Int(block_idx.x)
           var _tid = Int(thread_idx.x)
-          var _red_size = #{SymDim.to_mojo_int(red_size)}
+          var _red_size = #{BufferPlan.to_mojo_int(red_size)}
           var _base = _o * _red_size
           var _sval = stack_allocation[#{tpb}, #{val_sc}, address_space=AddressSpace.shared]()
           var _sidx = stack_allocation[#{tpb}, Int64, address_space=AddressSpace.shared]()
@@ -4915,7 +4701,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     launch =
-      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(st.size)}, block_dim=#{tpb})"
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(st.size)}, block_dim=#{tpb})"
       |> guard_launch([st.size])
 
     {kernel, launch}
@@ -4942,7 +4728,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       if SymDim.static_eq?(red_size, 0) do
         """
             var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-            if _o < #{SymDim.to_mojo_int(st.size)}:
+            if _o < #{BufferPlan.to_mojo_int(st.size)}:
                 b_out[unsafe_offset=_o] = #{out_sc}(0)
         """
         |> String.trim_trailing()
@@ -4952,7 +4738,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         {base_expr, elem_idx_expr} =
           if contiguous_suffix? do
-            {"_o * #{SymDim.to_mojo_int(red_size)}", "_base + _r"}
+            {"_o * #{BufferPlan.to_mojo_int(red_size)}", "_base + _r"}
           else
             base_terms =
               kept_axes
@@ -4960,7 +4746,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               |> Enum.map(fn {ax, k_pos} ->
                 c = Ops.coord_expr("_o", k_pos, kept_dims, kept_strides)
                 s = Enum.at(in_strides, ax)
-                if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+                if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
               end)
 
             base = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
@@ -4971,7 +4757,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               |> Enum.map(fn {ax, r_pos} ->
                 c = Ops.coord_expr("_r", r_pos, red_dims, red_strides)
                 s = Enum.at(in_strides, ax)
-                if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+                if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
               end)
 
             red_off = if red_terms == [], do: "0", else: Enum.join(red_terms, " + ")
@@ -4994,20 +4780,41 @@ defmodule DarkFlameMaster.Codegen.GPU do
         first_arg = Types.to_compute("b_in[unsafe_offset=_base]", st.input_type)
         next_arg = Types.to_compute("b_in[unsafe_offset=#{elem_idx_expr}]", st.input_type)
 
-        """
-            var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-            if _o < #{SymDim.to_mojo_int(st.size)}:
-                var _base = #{base_expr}
-                var _best_val = #{first_arg}
-                var _best_idx = 0
-                for _r in range(1, #{SymDim.to_mojo_int(red_size)}):
-                    var _v = #{next_arg}
-                    if #{cmp_cond}:
-                        _best_val = _v
-                        _best_idx = _r
-                b_out[unsafe_offset=_o] = #{out_sc}(_best_idx)
-        """
-        |> String.trim_trailing()
+        if SymDim.static_gt?(red_size, 0) do
+          """
+              var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+              if _o < #{BufferPlan.to_mojo_int(st.size)}:
+                  var _base = #{base_expr}
+                  var _best_val = #{first_arg}
+                  var _best_idx = 0
+                  for _r in range(1, #{BufferPlan.to_mojo_int(red_size)}):
+                      var _v = #{next_arg}
+                      if #{cmp_cond}:
+                          _best_val = _v
+                          _best_idx = _r
+                  b_out[unsafe_offset=_o] = #{out_sc}(_best_idx)
+          """
+          |> String.trim_trailing()
+        else
+          """
+              var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+              var _rtot = #{BufferPlan.to_mojo_int(red_size)}
+              if _o < #{BufferPlan.to_mojo_int(st.size)}:
+                  if _rtot > 0:
+                      var _base = #{base_expr}
+                      var _best_val = #{first_arg}
+                      var _best_idx = 0
+                      for _r in range(1, _rtot):
+                          var _v = #{next_arg}
+                          if #{cmp_cond}:
+                              _best_val = _v
+                              _best_idx = _r
+                      b_out[unsafe_offset=_o] = #{out_sc}(_best_idx)
+                  else:
+                      b_out[unsafe_offset=_o] = #{out_sc}(0)
+          """
+          |> String.trim_trailing()
+        end
       end
 
     {params, call_args} =
@@ -5029,7 +4836,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -5058,7 +4865,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {base_expr, elem_idx_expr} =
       if contiguous_suffix? do
-        {"_o * #{SymDim.to_mojo_int(red_size)}", "_base + _r"}
+        {"_o * #{BufferPlan.to_mojo_int(red_size)}", "_base + _r"}
       else
         base_terms =
           kept_axes
@@ -5066,7 +4873,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> Enum.map(fn {ax, k_pos} ->
             c = Ops.coord_expr("_o", k_pos, kept_dims, kept_strides)
             s = Enum.at(in_strides, ax)
-            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
           end)
 
         base = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
@@ -5077,7 +4884,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> Enum.map(fn {ax, r_pos} ->
             c = Ops.coord_expr("_r", r_pos, red_dims, red_strides)
             s = Enum.at(in_strides, ax)
-            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
           end)
 
         red_off = if red_terms == [], do: "0", else: Enum.join(red_terms, " + ")
@@ -5089,10 +4896,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       """
           var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _o < #{SymDim.to_mojo_int(st.size)}:
+          if _o < #{BufferPlan.to_mojo_int(st.size)}:
               var _base = #{base_expr}
               var _acc = b_acc[unsafe_offset=0]
-              for _r in range(#{SymDim.to_mojo_int(red_size)}):
+              for _r in range(#{BufferPlan.to_mojo_int(red_size)}):
                   var _elem = b_in[unsafe_offset=#{elem_idx_expr}]
       #{red_stmts}
                   _acc = #{out_var}
@@ -5120,7 +4927,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -5165,8 +4972,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       Enum.flat_map(0..(rank - 1)//1, fn ax ->
         wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
         dil = Enum.at(st.window_dilations, ax)
-        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
-        in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+        in_d = BufferPlan.to_mojo_int(Enum.at(in_dims, ax))
+        in_s = BufferPlan.to_mojo_int(Enum.at(in_strides, ax))
         pos_expr = if dil == 1, do: "_wb_#{ax} + (#{wc})", else: "_wb_#{ax} + (#{wc}) * #{dil}"
 
         [
@@ -5205,7 +5012,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       ([
          "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
-         "    if _o < #{SymDim.to_mojo_int(st.size)}:"
+         "    if _o < #{BufferPlan.to_mojo_int(st.size)}:"
        ] ++
          coord_decls ++
          [
@@ -5241,7 +5048,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -5274,8 +5081,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       Enum.flat_map(0..(rank - 1)//1, fn ax ->
         wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
         dil = Enum.at(st.window_dilations, ax)
-        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
-        in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+        in_d = BufferPlan.to_mojo_int(Enum.at(in_dims, ax))
+        in_s = BufferPlan.to_mojo_int(Enum.at(in_strides, ax))
         pos_expr = if dil == 1, do: "_wb_#{ax} + (#{wc})", else: "_wb_#{ax} + (#{wc}) * #{dil}"
 
         [
@@ -5292,7 +5099,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       ([
          "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
-         "    if _o < #{SymDim.to_mojo_int(st.size)}:",
+         "    if _o < #{BufferPlan.to_mojo_int(st.size)}:",
          "        var _init = b_acc[unsafe_offset=0]"
        ] ++
          coord_decls ++
@@ -5331,7 +5138,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -5362,8 +5169,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     acc_bind =
       if f32_atomic? do
-        acc_off = SymDim.to_mojo_int(Map.fetch!(scratch.scatter_offsets, st.id))
-        cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+        acc_off = BufferPlan.to_mojo_int(Map.fetch!(scratch.scatter_offsets, st.id))
+        cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
 
         "        var #{acc_buf} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{acc_off}).unsafe_bitcast[Float32](), #{cnt}, owning=False)"
       else
@@ -5376,7 +5183,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     fill_body =
       """
           var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _o < #{SymDim.to_mojo_int(st.size)}:
+          if _o < #{BufferPlan.to_mojo_int(st.size)}:
               b_out[unsafe_offset=_o] = #{fill_val}
       """
       |> String.trim_trailing()
@@ -5400,7 +5207,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    fill_grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    fill_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     fill_launch =
       "        ctx[].enqueue_function[#{fill_kname}](#{Enum.join(fill_args, ", ")}, grid_dim=#{fill_grid}, block_dim=#{@block_1d})"
@@ -5438,8 +5245,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         win_lines =
           Enum.flat_map(0..(rank - 1)//1, fn ax ->
             wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
-            out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
-            out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+            out_d = BufferPlan.to_mojo_int(Enum.at(out_dims, ax))
+            out_s = BufferPlan.to_mojo_int(Enum.at(out_strides, ax))
 
             [
               "            var _ip_#{ax} = _wb_#{ax} + (#{wc})",
@@ -5453,7 +5260,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         body =
           ([
              "    var _s = Int(block_idx.x * block_dim.x + thread_idx.x)",
-             "    if _s < #{SymDim.to_mojo_int(src_size)}:",
+             "    if _s < #{BufferPlan.to_mojo_int(src_size)}:",
              "        var _init_in = #{init_as_in}"
            ] ++
              anchor_decls ++
@@ -5477,7 +5284,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
              ])
           |> Enum.join("\n")
 
-        {body, SymDim.to_mojo_int(SymDim.ceil_div(src_size, @block_1d)), @block_1d, [src_size]}
+        {body, BufferPlan.to_mojo_int(SymDim.ceil_div(src_size, @block_1d)), @block_1d,
+         [src_size]}
       else
         anchor_decls =
           Enum.map(0..(rank - 1)//1, fn ax ->
@@ -5490,8 +5298,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         win_lines =
           Enum.flat_map(0..(rank - 1)//1, fn ax ->
             wc = Ops.coord_expr("_w", ax, win_dims, win_strides)
-            out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
-            out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+            out_d = BufferPlan.to_mojo_int(Enum.at(out_dims, ax))
+            out_s = BufferPlan.to_mojo_int(Enum.at(out_strides, ax))
 
             [
               "                var _ip_#{ax} = _wb_#{ax} + (#{wc})",
@@ -5506,7 +5314,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           ([
              "    if Int(block_idx.x * block_dim.x + thread_idx.x) == 0:",
              "        var _init_in = #{init_as_in}",
-             "        for _s in range(#{SymDim.to_mojo_int(src_size)}):"
+             "        for _s in range(#{BufferPlan.to_mojo_int(src_size)}):"
            ] ++
              anchor_decls ++
              [
@@ -5592,7 +5400,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     cast_body =
       """
           var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _o < #{SymDim.to_mojo_int(size)}:
+          if _o < #{BufferPlan.to_mojo_int(size)}:
               b_out[unsafe_offset=_o] = #{out_sc}(b_acc[unsafe_offset=_o])
       """
       |> String.trim_trailing()
@@ -5616,7 +5424,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    cast_grid = SymDim.to_mojo_int(SymDim.ceil_div(size, @block_1d))
+    cast_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(size, @block_1d))
 
     cast_launch =
       "        ctx[].enqueue_function[#{cast_kname}](#{Enum.join(cast_args, ", ")}, grid_dim=#{cast_grid}, block_dim=#{@block_1d})"
@@ -5654,7 +5462,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.map(fn {ax, pos} ->
         c = Ops.coord_expr("_s", pos, other_dims, other_strides)
         s = Enum.at(strides, ax)
-        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
       end)
 
     base_expr = if base_terms == [], do: "0", else: Enum.join(base_terms, " + ")
@@ -5726,7 +5534,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       """
           var _s = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _s < #{SymDim.to_mojo_int(outer_size)}:
+          if _s < #{BufferPlan.to_mojo_int(outer_size)}:
               var _base = #{base_expr}
       #{write_line}
       """
@@ -5761,7 +5569,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(outer_size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(outer_size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -5776,7 +5584,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     out_sc = Types.mojo_scalar(st.type)
     zero_val = sort_zero_val_expr(st.input_type)
     {_dims, axis_len, axis_stride, outer_size, base_expr} = sort_base_expr(st)
-    stride_s = "(#{SymDim.to_mojo_int(axis_stride)})"
+    stride_s = "(#{BufferPlan.to_mojo_int(axis_stride)})"
     half_p = div(p, 2)
 
     swap_lines =
@@ -5866,7 +5674,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(outer_size)
+    grid = BufferPlan.to_mojo_int(outer_size)
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{half_p})"
@@ -5886,7 +5694,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     out_sc = Types.mojo_scalar(st.type)
     zero_val = sort_zero_val_expr(st.input_type)
     {_dims, axis_len, axis_stride, outer_size, base_expr} = sort_base_expr(st)
-    stride_s = "(#{SymDim.to_mojo_int(axis_stride)})"
+    stride_s = "(#{BufferPlan.to_mojo_int(axis_stride)})"
 
     block_n = 1024
     half_b = 512
@@ -5894,10 +5702,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     half_p = div(p, 2)
 
     so = Map.fetch!(scratch.sort_offsets, st.id)
-    vals_off = SymDim.to_mojo_int(Map.fetch!(so, :vals))
-    idxs_off = SymDim.to_mojo_int(Map.fetch!(so, :idxs))
+    vals_off = BufferPlan.to_mojo_int(Map.fetch!(so, :vals))
+    idxs_off = BufferPlan.to_mojo_int(Map.fetch!(so, :idxs))
     total_p = SymDim.mul(SymDim.max_one(outer_size), p)
-    total_p_s = SymDim.to_mojo_int(total_p)
+    total_p_s = BufferPlan.to_mojo_int(total_p)
     vals_buf = "_svals_#{st.id}"
     idxs_buf = "_sidxs_#{st.id}"
 
@@ -5993,7 +5801,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     gstep_body =
       """
           var _tid = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _tid < #{SymDim.to_mojo_int(total_pairs)}:
+          if _tid < #{BufferPlan.to_mojo_int(total_pairs)}:
               var _k = Int(k_b)
               var _j = Int(j_b)
               var _s = _tid // #{half_p}
@@ -6103,7 +5911,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     wb_body =
       """
           var _tid = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _tid < #{SymDim.to_mojo_int(total_out)}:
+          if _tid < #{BufferPlan.to_mojo_int(total_out)}:
               var _s = _tid // #{axis_len}
               var _col = _tid % #{axis_len}
               var _base = #{base_expr}
@@ -6143,9 +5951,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    chunk_grid = SymDim.to_mojo_int(SymDim.mul(outer_size, chunks_per_row))
-    gstep_grid = SymDim.to_mojo_int(SymDim.ceil_div(total_pairs, @block_1d))
-    wb_grid = SymDim.to_mojo_int(SymDim.ceil_div(total_out, @block_1d))
+    chunk_grid = BufferPlan.to_mojo_int(SymDim.mul(outer_size, chunks_per_row))
+    gstep_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(total_pairs, @block_1d))
+    wb_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(total_out, @block_1d))
 
     loop_lines =
       """
@@ -6173,7 +5981,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.split("\n")
           |> Enum.map_join("\n", &("    " <> &1))
 
-        "        if #{SymDim.to_mojo_int(outer_size)} > 0:\n" <> indented
+        "        if #{BufferPlan.to_mojo_int(outer_size)} > 0:\n" <> indented
       end
 
     kernels = Enum.join([init_kernel, gstep_kernel, lmerge_kernel, wb_kernel], "\n\n")
@@ -6195,10 +6003,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     dt = Types.mojo_dtype(st.type)
     op_code = scan_op_code(st.scan_op)
     rev_str = if st.reverse, do: "True", else: "False"
-    outer_e = SymDim.to_mojo_int(outer)
-    sl_e = SymDim.to_mojo_int(scan_len)
-    inner_e = SymDim.to_mojo_int(inner)
-    slices_e = SymDim.to_mojo_int(slices)
+    outer_e = BufferPlan.to_mojo_int(outer)
+    sl_e = BufferPlan.to_mojo_int(scan_len)
+    inner_e = BufferPlan.to_mojo_int(inner)
+    slices_e = BufferPlan.to_mojo_int(slices)
 
     exact_half_arith? =
       st.scan_op in [:sum, :product] and st.type in [{:f, 16}, {:bf, 16}]
@@ -6258,7 +6066,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       """
           var _s = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _s < #{SymDim.to_mojo_int(outer_size)}:
+          if _s < #{BufferPlan.to_mojo_int(outer_size)}:
       #{sort_body}
       """
       |> String.trim_trailing()
@@ -6282,7 +6090,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(outer_size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(outer_size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -6340,9 +6148,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         )
 
       true ->
-        m_e = SymDim.to_mojo_int(m_dim)
-        n_e = SymDim.to_mojo_int(n_dim)
-        k_e = SymDim.to_mojo_int(k_dim)
+        m_e = BufferPlan.to_mojo_int(m_dim)
+        n_e = BufferPlan.to_mojo_int(n_dim)
+        k_e = BufferPlan.to_mojo_int(k_dim)
         tb_str = if transpose_b?, do: "True", else: "False"
         b_dims = if transpose_b?, do: [n_dim, k_dim], else: [k_dim, n_dim]
 
@@ -6355,9 +6163,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           """
           #{ind}if ctx[].api() == "hip":
           #{ind}    ctx[].synchronize()
-          #{ind}var _ta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, k_dim])})
-          #{ind}var _tb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-          #{ind}var _tc_#{mm_id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m_dim, n_dim])})
+          #{ind}var _ta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m_dim, k_dim])})
+          #{ind}var _tb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+          #{ind}var _tc_#{mm_id} = TileTensor(#{c_buf}, #{BufferPlan.to_mojo_row_major([m_dim, n_dim])})
           #{ind}#{hw_mm}
           """
           |> String.trim_trailing()
@@ -6375,9 +6183,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             #{ind}elif #{arch_is_nvidia_expr()} or #{arch_is_amd_expr()}:
             #{ind}    if ctx[].api() == "hip":
             #{ind}        ctx[].synchronize()
-            #{ind}    var _ta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, k_dim])})
-            #{ind}    var _tb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-            #{ind}    var _tc_#{mm_id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, n_dim])})
+            #{ind}    var _ta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m_dim, k_dim])})
+            #{ind}    var _tb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+            #{ind}    var _tc_#{mm_id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m_dim, n_dim])})
             #{ind}    vendor_blas.matmul(ctx[], _tc_#{mm_id}, _ta_#{mm_id}, _tb_#{mm_id}, c_row_major=True, transpose_b=#{tb_str})
             #{ind}else:
             #{String.replace(hw_block, "\n", "\n    ") |> then(&("    " <> &1))}
@@ -6399,9 +6207,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             """
             #{ind}comptime if #{arch_is_amd_expr()}:
             #{ind}    ctx[].synchronize()
-            #{ind}    var _ta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, k_dim])})
-            #{ind}    var _tb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-            #{ind}    var _tc_#{mm_id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m_dim, n_dim])})
+            #{ind}    var _ta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m_dim, k_dim])})
+            #{ind}    var _tb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+            #{ind}    var _tc_#{mm_id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m_dim, n_dim])})
             #{ind}    vendor_blas.matmul(ctx[], _tc_#{mm_id}, _ta_#{mm_id}, _tb_#{mm_id}, c_row_major=True, transpose_b=#{tb_str})
             #{ind}else:
             #{String.replace(hw_block, "\n", "\n    ") |> then(&("    " <> &1))}
@@ -6437,13 +6245,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
     mk = SymDim.mul(m_dim, k_dim)
     kn = SymDim.mul(k_dim, n_dim)
     mn = SymDim.mul(m_dim, n_dim)
-    mk_cnt = SymDim.to_mojo_int(SymDim.max_one(mk))
-    kn_cnt = SymDim.to_mojo_int(SymDim.max_one(kn))
-    mn_cnt = SymDim.to_mojo_int(SymDim.max_one(mn))
-    mk_bytes = SymDim.to_mojo_int(SymDim.mul(mk, bw))
-    kn_bytes = SymDim.to_mojo_int(SymDim.mul(kn, bw))
-    mn_bytes = SymDim.to_mojo_int(SymDim.mul(mn, bw))
-    b_e = SymDim.to_mojo_int(batch_dim)
+    mk_cnt = BufferPlan.to_mojo_int(SymDim.max_one(mk))
+    kn_cnt = BufferPlan.to_mojo_int(SymDim.max_one(kn))
+    mn_cnt = BufferPlan.to_mojo_int(SymDim.max_one(mn))
+    mk_bytes = BufferPlan.to_mojo_int(SymDim.mul(mk, bw))
+    kn_bytes = BufferPlan.to_mojo_int(SymDim.mul(kn, bw))
+    mn_bytes = BufferPlan.to_mojo_int(SymDim.mul(mn, bw))
+    b_e = BufferPlan.to_mojo_int(batch_dim)
 
     emit_loop = fn inner_ind ->
       mm =
@@ -6515,18 +6323,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
           """
           #{ind}if ctx[].api() == "hip":
           #{ind}    ctx[].synchronize()
-          #{ind}var _bta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_dim, m_dim, k_dim])})
-          #{ind}var _btb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims_3d)})
-          #{ind}var _btc_#{mm_id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([batch_dim, m_dim, n_dim])})
+          #{ind}var _bta_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([batch_dim, m_dim, k_dim])})
+          #{ind}var _btb_#{mm_id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims_3d)})
+          #{ind}var _btc_#{mm_id} = TileTensor(#{c_buf}, #{BufferPlan.to_mojo_row_major([batch_dim, m_dim, n_dim])})
           #{ind}#{bmm_call}
           """
           |> String.trim_trailing()
 
         cond do
           type == {:bf, 16} ->
-            m_e = SymDim.to_mojo_int(m_dim)
-            n_e = SymDim.to_mojo_int(n_dim)
-            k_e = SymDim.to_mojo_int(k_dim)
+            m_e = BufferPlan.to_mojo_int(m_dim)
+            n_e = BufferPlan.to_mojo_int(n_dim)
+            k_e = BufferPlan.to_mojo_int(k_dim)
             tb_str = if transpose_b?, do: "True", else: "False"
 
             # Route NVIDIA & AMD non-gfx10 bf16 conv BMM through vendor_blas.matmul loop:
@@ -6549,9 +6357,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             |> String.trim_trailing()
 
           type == {:f, 16} ->
-            m_e = SymDim.to_mojo_int(m_dim)
-            n_e = SymDim.to_mojo_int(n_dim)
-            k_e = SymDim.to_mojo_int(k_dim)
+            m_e = BufferPlan.to_mojo_int(m_dim)
+            n_e = BufferPlan.to_mojo_int(n_dim)
+            k_e = BufferPlan.to_mojo_int(k_dim)
             tb_str = if transpose_b?, do: "True", else: "False"
 
             """
@@ -7131,8 +6939,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if info.ker_co_ci? do
           {[], "d_#{st.kernel}"}
         else
-          k_off = SymDim.to_mojo_int(Map.fetch!(offs, :k))
-          k_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
+          k_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :k))
+          k_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
 
           {[
              "        var _ck_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{k_off}).unsafe_bitcast[#{sc}](), #{k_tot}, owning=False)",
@@ -7140,10 +6948,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
            ], "_ck_#{st.id}"}
         end
 
-      x_stride_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(ci, sp), bw))
-      y_stride_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(co, sp), bw))
-      x_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(ci, sp)))
-      y_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(co, sp)))
+      x_stride_bytes = BufferPlan.to_mojo_int(SymDim.mul(SymDim.mul(ci, sp), bw))
+      y_stride_bytes = BufferPlan.to_mojo_int(SymDim.mul(SymDim.mul(co, sp), bw))
+      x_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.mul(ci, sp)))
+      y_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.mul(co, sp)))
 
       mm =
         emit_gpu_conv_matmul_call(
@@ -7177,12 +6985,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     else
       # Single GEMM in NHWC: x[N*SP, CI] @ ker -> y[N*SP, CO] (zero kernel transpose for both fwd and dx)
       nsp = SymDim.mul(n, sp)
-      x_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
-      y_tot = SymDim.to_mojo_int(SymDim.max_one(st.size))
+      x_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+      y_tot = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
 
       {pre_lines, x_buf} =
         if info.in_nchw? do
-          x_off = SymDim.to_mojo_int(Map.fetch!(offs, :x))
+          x_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :x))
 
           lines = [
             "        var _cx_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{x_off}).unsafe_bitcast[#{sc}](), #{x_tot}, owning=False)",
@@ -7196,7 +7004,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
       {y_decl, y_buf, post_lines} =
         if info.out_nchw? do
-          y_off = SymDim.to_mojo_int(Map.fetch!(offs, :y))
+          y_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :y))
 
           {
             [
@@ -7249,11 +7057,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
     ph = info.ph
     pw = info.pw
 
-    c_e = SymDim.to_mojo_int(info.c)
-    h_in_e = SymDim.to_mojo_int(info.h_in)
-    w_in_e = SymDim.to_mojo_int(info.w_in)
-    oh_e = SymDim.to_mojo_int(info.oh)
-    ow_e = SymDim.to_mojo_int(info.ow)
+    c_e = BufferPlan.to_mojo_int(info.c)
+    h_in_e = BufferPlan.to_mojo_int(info.h_in)
+    w_in_e = BufferPlan.to_mojo_int(info.w_in)
+    oh_e = BufferPlan.to_mojo_int(info.oh)
+    ow_e = BufferPlan.to_mojo_int(info.ow)
 
     ker_load_expr = fn krs_expr ->
       off =
@@ -7270,9 +7078,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         tile_in_w = 31 * sw + (s - 1) * dw + 1
         smem_elems = tile_in_h * tile_in_w
         nc = SymDim.mul(info.n_out, info.c)
-        gx = SymDim.to_mojo_int(SymDim.ceil_div(info.ow, 32))
-        gy_raw = SymDim.to_mojo_int(SymDim.ceil_div(info.oh, 8))
-        nc_e = SymDim.to_mojo_int(nc)
+        gx = BufferPlan.to_mojo_int(SymDim.ceil_div(info.ow, 32))
+        gy_raw = BufferPlan.to_mojo_int(SymDim.ceil_div(info.oh, 8))
+        nc_e = BufferPlan.to_mojo_int(nc)
         grid_expr = "(#{gx}, min(#{gy_raw}, 65535), min(#{nc_e}, 65535))"
 
         body =
@@ -7362,9 +7170,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       info.in_nchw? ->
         # Direct coalesced NCHW depthwise (handles strided dx id_h/id_w > 1 and large tiles)
         nc = SymDim.mul(info.n_out, info.c)
-        gx = SymDim.to_mojo_int(SymDim.ceil_div(info.ow, 32))
-        gy_raw = SymDim.to_mojo_int(SymDim.ceil_div(info.oh, 8))
-        nc_e = SymDim.to_mojo_int(nc)
+        gx = BufferPlan.to_mojo_int(SymDim.ceil_div(info.ow, 32))
+        gy_raw = BufferPlan.to_mojo_int(SymDim.ceil_div(info.oh, 8))
+        nc_e = BufferPlan.to_mojo_int(nc)
         cache_kw? = rs <= 128
         grid_expr = "(#{gx}, min(#{gy_raw}, 65535), min(#{nc_e}, 65535))"
 
@@ -7504,7 +7312,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
       true ->
         # Direct coalesced NHWC depthwise (fwd & dx, arbitrary strides/dilations/padding)
-        total_e = SymDim.to_mojo_int(st.size)
+        total_e = BufferPlan.to_mojo_int(st.size)
 
         h_cond =
           if id_h == 1 do
@@ -7611,16 +7419,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_gpu_conv_depthwise_dw_2d(st, info) do
     kname = "_gpu_stage_#{st.id}_dwdw"
     sc = Types.mojo_scalar(st.type)
-    n_e = SymDim.to_mojo_int(info.n_batch)
-    c_e = SymDim.to_mojo_int(info.c)
-    hin_e = SymDim.to_mojo_int(info.h_in)
-    win_e = SymDim.to_mojo_int(info.w_in)
-    hg_e = SymDim.to_mojo_int(info.h_g)
-    wg_e = SymDim.to_mojo_int(info.w_g)
-    r_e = SymDim.to_mojo_int(info.r)
-    s_e = SymDim.to_mojo_int(info.s)
-    rs_e = SymDim.to_mojo_int(SymDim.mul(info.r, info.s))
-    nblocks_e = SymDim.to_mojo_int(SymDim.mul(info.c, SymDim.mul(info.r, info.s)))
+    n_e = BufferPlan.to_mojo_int(info.n_batch)
+    c_e = BufferPlan.to_mojo_int(info.c)
+    hin_e = BufferPlan.to_mojo_int(info.h_in)
+    win_e = BufferPlan.to_mojo_int(info.w_in)
+    hg_e = BufferPlan.to_mojo_int(info.h_g)
+    wg_e = BufferPlan.to_mojo_int(info.w_g)
+    r_e = BufferPlan.to_mojo_int(info.r)
+    s_e = BufferPlan.to_mojo_int(info.s)
+    rs_e = BufferPlan.to_mojo_int(SymDim.mul(info.r, info.s))
+    nblocks_e = BufferPlan.to_mojo_int(SymDim.mul(info.c, SymDim.mul(info.r, info.s)))
 
     {x_row_expr, x_elem_expr, g_row_expr, g_elem_expr} =
       if info.nhwc? do
@@ -7761,7 +7569,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     offs = Map.get(scratch.conv_offsets, st.id, %{})
 
     n_b = info.n_batch
-    n_e = SymDim.to_mojo_int(n_b)
+    n_e = BufferPlan.to_mojo_int(n_b)
     g_cnt = info.g_cnt
     ci_tot = info.c_in_total
     co_tot = info.c_out_total
@@ -7770,17 +7578,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
     s = info.s
     k_col = info.k_col
     p_hw = info.p_hw
-    hin_e = SymDim.to_mojo_int(info.h_in)
-    win_e = SymDim.to_mojo_int(info.w_in)
-    hg_e = SymDim.to_mojo_int(info.h_g)
-    wg_e = SymDim.to_mojo_int(info.w_g)
+    hin_e = BufferPlan.to_mojo_int(info.h_in)
+    win_e = BufferPlan.to_mojo_int(info.w_in)
+    hg_e = BufferPlan.to_mojo_int(info.h_g)
+    wg_e = BufferPlan.to_mojo_int(info.w_g)
     dw_elems = co_tot * k_col
     dw_grid = min(div(dw_elems + 255, 256), 65_535)
 
     {x_pre, x_nchw_buf} =
       if info.nhwc? do
-        x_off = SymDim.to_mojo_int(Map.fetch!(offs, :x))
-        x_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+        x_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :x))
+        x_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
         in_hw = SymDim.mul(info.h_in, info.w_in)
 
         {[
@@ -7800,8 +7608,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {g_pre, g_nchw_buf} =
       if info.nhwc? do
-        k_off = SymDim.to_mojo_int(Map.fetch!(offs, :k))
-        k_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
+        k_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :k))
+        k_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
 
         {[
            "        var _dwg_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{k_off}).unsafe_bitcast[#{sc}](), #{k_tot}, owning=False)",
@@ -7820,8 +7628,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {y_decl, dw_oihw_buf, y_post} =
       if info.nhwc? do
-        y_off = SymDim.to_mojo_int(Map.fetch!(offs, :y))
-        y_tot = SymDim.to_mojo_int(SymDim.max_one(st.size))
+        y_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :y))
+        y_tot = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
 
         post =
           if info.out_hwoi? do
@@ -7859,13 +7667,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
           if info.is_1x1_direct? do
             {[], x_nchw_buf}
           else
-            col_off = SymDim.to_mojo_int(Map.fetch!(offs, :col))
+            col_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :col))
             col_elems = SymDim.mul(SymDim.mul(n_b, ci_tot * r * s), p_hw)
-            col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
+            col_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_elems))
             nci = SymDim.mul(n_b, ci_tot)
-            nci_e = SymDim.to_mojo_int(nci)
-            gx_e = SymDim.to_mojo_int(SymDim.ceil_div(info.w_g, 32))
-            gy_e = SymDim.to_mojo_int(SymDim.ceil_div(info.h_g, 8))
+            nci_e = BufferPlan.to_mojo_int(nci)
+            gx_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.w_g, 32))
+            gy_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.h_g, 8))
             g_expr = "(#{gx_e}, min(#{gy_e}, 65535), min(#{nci_e}, 65535))"
 
             {[
@@ -7878,9 +7686,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           if info.single_batch? do
             {[], dw_oihw_buf, []}
           else
-            part_off = SymDim.to_mojo_int(Map.fetch!(offs, :part))
+            part_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :part))
             part_elems = SymDim.mul(n_b, dw_elems)
-            part_cnt = SymDim.to_mojo_int(SymDim.max_one(part_elems))
+            part_cnt = BufferPlan.to_mojo_int(SymDim.max_one(part_elems))
 
             {
               [
@@ -7913,13 +7721,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
         col_lines ++ part_decl ++ [bmm] ++ reduce_lines
       else
         # Per-batch bounded-scratch path (works for arbitrarily large or dynamic N)
-        col_off = if info.needs_col?, do: SymDim.to_mojo_int(Map.fetch!(offs, :col)), else: "0"
+        col_off =
+          if info.needs_col?, do: BufferPlan.to_mojo_int(Map.fetch!(offs, :col)), else: "0"
+
         col_elems = SymDim.mul(ci_tot * r * s, p_hw)
-        col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
-        x_slice_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(ci_tot, p_hw), bw))
+        col_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_elems))
+        x_slice_bytes = BufferPlan.to_mojo_int(SymDim.mul(SymDim.mul(ci_tot, p_hw), bw))
         g_slice_elems = SymDim.mul(co_tot, p_hw)
-        g_slice_cnt = SymDim.to_mojo_int(SymDim.max_one(g_slice_elems))
-        g_slice_bytes = SymDim.to_mojo_int(SymDim.mul(g_slice_elems, bw))
+        g_slice_cnt = BufferPlan.to_mojo_int(SymDim.max_one(g_slice_elems))
+        g_slice_bytes = BufferPlan.to_mojo_int(SymDim.mul(g_slice_elems, bw))
 
         col_decl =
           if info.needs_col? do
@@ -7934,8 +7744,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           if info.single_batch? do
             {[], dw_oihw_buf, [], []}
           else
-            part_off = SymDim.to_mojo_int(Map.fetch!(offs, :part))
-            acc_off = SymDim.to_mojo_int(Map.fetch!(offs, :acc))
+            part_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :part))
+            acc_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :acc))
 
             {
               [
@@ -7954,8 +7764,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         per_batch_col =
           if info.needs_col? do
-            gx_e = SymDim.to_mojo_int(SymDim.ceil_div(info.w_g, 32))
-            gy_e = SymDim.to_mojo_int(SymDim.ceil_div(info.h_g, 8))
+            gx_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.w_g, 32))
+            gy_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.h_g, 8))
             g_expr = "(#{gx_e}, min(#{gy_e}, 65535), min(#{ci_tot}, 65535))"
 
             [
@@ -8023,7 +7833,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     offs = Map.get(scratch.conv_offsets, st.id, %{})
 
     n = info.n_out
-    n_e = SymDim.to_mojo_int(n)
+    n_e = BufferPlan.to_mojo_int(n)
     fg = info.fg
     ci_tot = info.c_in
     ci_g = info.c_in_g
@@ -8032,16 +7842,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
     r = info.r
     s = info.s
     rs = r * s
-    hg_e = SymDim.to_mojo_int(info.h_g)
-    wg_e = SymDim.to_mojo_int(info.w_g)
-    oh_e = SymDim.to_mojo_int(info.oh)
-    ow_e = SymDim.to_mojo_int(info.ow)
+    hg_e = BufferPlan.to_mojo_int(info.h_g)
+    wg_e = BufferPlan.to_mojo_int(info.w_g)
+    oh_e = BufferPlan.to_mojo_int(info.oh)
+    ow_e = BufferPlan.to_mojo_int(info.ow)
     in_hw = info.in_hw
 
     {k_pre, k_ohwi_buf} =
       if info.needs_k_scratch? do
-        k_off = SymDim.to_mojo_int(Map.fetch!(offs, :k))
-        k_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
+        k_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :k))
+        k_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
 
         {[
            "        var _dxk_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{k_off}).unsafe_bitcast[#{sc}](), #{k_tot}, owning=False)",
@@ -8062,7 +7872,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         {[], "d_#{st.kernel}"}
       end
 
-    col_off = SymDim.to_mojo_int(Map.fetch!(offs, :col))
+    col_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :col))
 
     if info.nhwc_direct? do
       # Direct NHWC GEMM + gather-col2im (fg == 1, zero X/Y transpose!)
@@ -8070,8 +7880,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if info.col_batched? do
           m_all = SymDim.mul(n, in_hw)
           col_elems = SymDim.mul(m_all, co_tot * rs)
-          col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
-          out_tot_e = SymDim.to_mojo_int(st.size)
+          col_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_elems))
+          out_tot_e = BufferPlan.to_mojo_int(st.size)
 
           mm =
             emit_gpu_conv_matmul_call(
@@ -8097,11 +7907,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
           ]
         else
           col_elems = SymDim.mul(in_hw, co_tot * rs)
-          col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
+          col_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_elems))
           x_sl_elems = SymDim.mul(in_hw, ci_tot)
-          x_sl_cnt = SymDim.to_mojo_int(SymDim.max_one(x_sl_elems))
-          x_sl_bytes = SymDim.to_mojo_int(SymDim.mul(x_sl_elems, bw))
-          out_sl_e = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(info.oh, info.ow), co_tot))
+          x_sl_cnt = BufferPlan.to_mojo_int(SymDim.max_one(x_sl_elems))
+          x_sl_bytes = BufferPlan.to_mojo_int(SymDim.mul(x_sl_elems, bw))
+          out_sl_e = BufferPlan.to_mojo_int(SymDim.mul(SymDim.mul(info.oh, info.ow), co_tot))
 
           mm =
             emit_gpu_conv_matmul_call(
@@ -8146,8 +7956,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       # NCHW (direct for NCHW, or via transpose for grouped NHWC)
       {x_pre, x_nchw_buf} =
         if info.needs_x_scratch? do
-          x_off = SymDim.to_mojo_int(Map.fetch!(offs, :x))
-          x_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+          x_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :x))
+          x_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
 
           {[
              "        var _dxx_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{x_off}).unsafe_bitcast[#{sc}](), #{x_tot}, owning=False)",
@@ -8166,8 +7976,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
       {y_decl, y_nchw_buf, y_post} =
         if info.needs_y_scratch? do
-          y_off = SymDim.to_mojo_int(Map.fetch!(offs, :y))
-          y_tot = SymDim.to_mojo_int(SymDim.max_one(st.size))
+          y_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :y))
+          y_tot = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
           out_hw = SymDim.mul(info.oh, info.ow)
 
           {
@@ -8191,20 +8001,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
         end
 
       x_sl_elems = SymDim.mul(ci_tot, in_hw)
-      x_sl_cnt = SymDim.to_mojo_int(SymDim.max_one(x_sl_elems))
-      x_sl_bytes = SymDim.to_mojo_int(SymDim.mul(x_sl_elems, bw))
+      x_sl_cnt = BufferPlan.to_mojo_int(SymDim.max_one(x_sl_elems))
+      x_sl_bytes = BufferPlan.to_mojo_int(SymDim.mul(x_sl_elems, bw))
       col_n_elems = SymDim.mul(co_tot * rs, in_hw)
-      col_n_cnt = SymDim.to_mojo_int(SymDim.max_one(col_n_elems))
-      col_n_bytes = SymDim.to_mojo_int(SymDim.mul(col_n_elems, bw))
+      col_n_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_n_elems))
+      col_n_bytes = BufferPlan.to_mojo_int(SymDim.mul(col_n_elems, bw))
 
       core_lines =
         if info.col_batched? do
           col_all_elems = SymDim.mul(n, col_n_elems)
-          col_all_cnt = SymDim.to_mojo_int(SymDim.max_one(col_all_elems))
+          col_all_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_all_elems))
           nco = SymDim.mul(n, co_tot)
-          nco_e = SymDim.to_mojo_int(nco)
-          gx_e = SymDim.to_mojo_int(SymDim.ceil_div(info.ow, 32))
-          gy_e = SymDim.to_mojo_int(SymDim.ceil_div(info.oh, 8))
+          nco_e = BufferPlan.to_mojo_int(nco)
+          gx_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.ow, 32))
+          gy_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.oh, 8))
           c2_gexpr = "(#{gx_e}, min(#{gy_e}, 65535), min(#{nco_e}, 65535))"
 
           bmm_per_n =
@@ -8235,8 +8045,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
             "        ctx[].enqueue_function[_dfm_gpu_conv_dx_col2im_nchw[#{dt}]](_dxcol_#{st.id}, #{y_nchw_buf}, Int64(0), Int64(#{n_e}), Int64(#{co_tot}), Int32(#{r}), Int32(#{s}), Int32(#{hg_e}), Int32(#{wg_e}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.dh}), Int32(#{info.dw}), Int32(#{info.id_h}), Int32(#{info.id_w}), grid_dim=#{c2_gexpr}, block_dim=(32, 8))"
           ]
         else
-          gx_e = SymDim.to_mojo_int(SymDim.ceil_div(info.ow, 32))
-          gy_e = SymDim.to_mojo_int(SymDim.ceil_div(info.oh, 8))
+          gx_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.ow, 32))
+          gy_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.oh, 8))
           c2_gexpr = "(#{gx_e}, min(#{gy_e}, 65535), min(#{co_tot}, 65535))"
 
           bmm_per_n =
@@ -8293,7 +8103,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     offs = Map.get(scratch.conv_offsets, st.id, %{})
 
     n = info.n_out
-    n_e = SymDim.to_mojo_int(n)
+    n_e = BufferPlan.to_mojo_int(n)
     fg = info.fg
     ci_tot = info.c_in
     ci_g = info.c_in_g
@@ -8302,17 +8112,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
     r = info.r
     s = info.s
     k_dim_g = info.k_dim_g
-    hin_e = SymDim.to_mojo_int(info.h_in)
-    win_e = SymDim.to_mojo_int(info.w_in)
-    oh_e = SymDim.to_mojo_int(info.oh)
-    ow_e = SymDim.to_mojo_int(info.ow)
+    hin_e = BufferPlan.to_mojo_int(info.h_in)
+    win_e = BufferPlan.to_mojo_int(info.w_in)
+    oh_e = BufferPlan.to_mojo_int(info.oh)
+    ow_e = BufferPlan.to_mojo_int(info.ow)
     out_hw = info.out_hw
-    p_e = SymDim.to_mojo_int(out_hw)
+    p_e = BufferPlan.to_mojo_int(out_hw)
 
     {x_pre, x_nchw_buf} =
       if info.in_nhwc? do
-        x_off = SymDim.to_mojo_int(Map.fetch!(offs, :x))
-        x_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+        x_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :x))
+        x_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
 
         {[
            "        var _grx_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{x_off}).unsafe_bitcast[#{sc}](), #{x_tot}, owning=False)",
@@ -8331,8 +8141,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {k_pre, k_oihw_buf} =
       if info.needs_k_scratch? do
-        k_off = SymDim.to_mojo_int(Map.fetch!(offs, :k))
-        k_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
+        k_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :k))
+        k_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
 
         {[
            "        var _grk_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{k_off}).unsafe_bitcast[#{sc}](), #{k_tot}, owning=False)",
@@ -8354,8 +8164,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {y_decl, y_nchw_buf, y_post} =
       if info.out_nhwc? do
-        y_off = SymDim.to_mojo_int(Map.fetch!(offs, :y))
-        y_tot = SymDim.to_mojo_int(SymDim.max_one(st.size))
+        y_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :y))
+        y_tot = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
 
         {
           [
@@ -8377,26 +8187,26 @@ defmodule DarkFlameMaster.Codegen.GPU do
         {[], "d_#{st.out_node}", []}
       end
 
-    col_off = SymDim.to_mojo_int(Map.fetch!(offs, :col))
+    col_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :col))
     rows_tot = ci_tot * r * s
 
     core_lines =
       if info.col_batched? do
         np = SymDim.mul(n, out_hw)
         col_elems = SymDim.mul(rows_tot, np)
-        col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
+        col_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_elems))
         nci = SymDim.mul(n, ci_tot)
-        nci_e = SymDim.to_mojo_int(nci)
-        gx_e = SymDim.to_mojo_int(SymDim.ceil_div(info.ow, 32))
-        gy_e = SymDim.to_mojo_int(SymDim.ceil_div(info.oh, 8))
+        nci_e = BufferPlan.to_mojo_int(nci)
+        gx_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.ow, 32))
+        gy_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.oh, 8))
         g_expr = "(#{gx_e}, min(#{gy_e}, 65535), min(#{nci_e}, 65535))"
 
         {yg_decl, gemm_dst, scatter_lines} =
           if info.needs_yg? do
-            yg_off = SymDim.to_mojo_int(Map.fetch!(offs, :yg))
+            yg_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :yg))
             yg_elems = SymDim.mul(co_tot, np)
-            yg_cnt = SymDim.to_mojo_int(SymDim.max_one(yg_elems))
-            nco_e = SymDim.to_mojo_int(SymDim.mul(n, co_tot))
+            yg_cnt = BufferPlan.to_mojo_int(SymDim.max_one(yg_elems))
+            nco_e = BufferPlan.to_mojo_int(SymDim.mul(n, co_tot))
 
             {
               [
@@ -8436,12 +8246,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ] ++ yg_decl ++ [bmm] ++ scatter_lines
       else
         col_elems = SymDim.mul(rows_tot, out_hw)
-        col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
+        col_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_elems))
         y_sl_elems = SymDim.mul(co_tot, out_hw)
-        y_sl_cnt = SymDim.to_mojo_int(SymDim.max_one(y_sl_elems))
-        y_sl_bytes = SymDim.to_mojo_int(SymDim.mul(y_sl_elems, bw))
-        gx_e = SymDim.to_mojo_int(SymDim.ceil_div(info.ow, 32))
-        gy_e = SymDim.to_mojo_int(SymDim.ceil_div(info.oh, 8))
+        y_sl_cnt = BufferPlan.to_mojo_int(SymDim.max_one(y_sl_elems))
+        y_sl_bytes = BufferPlan.to_mojo_int(SymDim.mul(y_sl_elems, bw))
+        gx_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.ow, 32))
+        gy_e = BufferPlan.to_mojo_int(SymDim.ceil_div(info.oh, 8))
         g_expr = "(#{gx_e}, min(#{gy_e}, 65535), min(#{ci_tot}, 65535))"
 
         bmm =
@@ -8501,14 +8311,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
     r = info.r
     s = info.s
     k_dim = info.k_dim
-    x_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
-    k_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
-    y_tot = SymDim.to_mojo_int(SymDim.max_one(st.size))
+    x_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+    k_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
+    y_tot = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
     n_out_hw = SymDim.mul(n, info.out_hw)
 
     {x_pre, x_nhwc_buf} =
       if info.in_nchw? do
-        x_off = SymDim.to_mojo_int(Map.fetch!(offs, :x))
+        x_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :x))
 
         lines = [
           "        var _cx_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{x_off}).unsafe_bitcast[#{sc}](), #{x_tot}, owning=False)",
@@ -8522,7 +8332,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {y_decl, y_nhwc_buf, y_post} =
       if info.out_nchw? do
-        y_off = SymDim.to_mojo_int(Map.fetch!(offs, :y))
+        y_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :y))
 
         {
           [
@@ -8546,7 +8356,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     k_off =
       if info.needs_k_scratch?,
-        do: SymDim.to_mojo_int(Map.fetch!(offs, :k)),
+        do: BufferPlan.to_mojo_int(Map.fetch!(offs, :k)),
         else: "0"
 
     make_ohwi_k = fn ind ->
@@ -8574,11 +8384,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end
     end
 
-    h_in_e = SymDim.to_mojo_int(info.h_in)
-    w_in_e = SymDim.to_mojo_int(info.w_in)
-    oh_e = SymDim.to_mojo_int(info.oh)
-    ow_e = SymDim.to_mojo_int(info.ow)
-    col_off = SymDim.to_mojo_int(Map.fetch!(offs, :col))
+    h_in_e = BufferPlan.to_mojo_int(info.h_in)
+    w_in_e = BufferPlan.to_mojo_int(info.w_in)
+    oh_e = BufferPlan.to_mojo_int(info.oh)
+    ow_e = BufferPlan.to_mojo_int(info.ow)
+    col_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :col))
     max_vec = max(1, div(16, bw))
 
     vec_w =
@@ -8593,7 +8403,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     im2col_grid = fn n_cnt_e, ind ->
       [
-        "#{ind}var _cth_#{st.id} = (#{SymDim.to_mojo_int(ci)}) // #{vec_w}",
+        "#{ind}var _cth_#{st.id} = (#{BufferPlan.to_mojo_int(ci)}) // #{vec_w}",
         "#{ind}var _bdx_#{st.id} = _cth_#{st.id} if _cth_#{st.id} < 128 else 128",
         "#{ind}if _bdx_#{st.id} < 1: _bdx_#{st.id} = 1",
         "#{ind}var _gdx_#{st.id} = (_cth_#{st.id} + _bdx_#{st.id} - 1) // _bdx_#{st.id}",
@@ -8612,15 +8422,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
       if info.col_batched? do
         m_all = SymDim.mul(n, info.out_hw)
         col_elems = SymDim.mul(m_all, k_dim)
-        col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
-        n_e = SymDim.to_mojo_int(n)
+        col_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_elems))
+        n_e = BufferPlan.to_mojo_int(n)
 
         [
           "#{ind}var _ccol_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{col_off}).unsafe_bitcast[#{sc}](), #{col_cnt}, owning=False)"
         ] ++
           im2col_grid.(n_e, ind) ++
           [
-            "#{ind}ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}, #{vec_w}, #{aln}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int32(0), Int32(#{n_e}), Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{SymDim.to_mojo_int(ci)}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.sh}), Int32(#{info.sw}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.dh}), Int32(#{info.dw}), grid_dim=(_gdx_#{st.id}, _gdy_#{st.id}, _gdz_#{st.id}), block_dim=(_bdx_#{st.id}, _bdy_#{st.id}))",
+            "#{ind}ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}, #{vec_w}, #{aln}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int32(0), Int32(#{n_e}), Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{BufferPlan.to_mojo_int(ci)}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.sh}), Int32(#{info.sw}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.dh}), Int32(#{info.dw}), grid_dim=(_gdx_#{st.id}, _gdy_#{st.id}, _gdz_#{st.id}), block_dim=(_bdx_#{st.id}, _bdy_#{st.id}))",
             emit_gpu_conv_matmul_call(
               "#{st.id}_im2col",
               st.type,
@@ -8638,10 +8448,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
           ]
       else
         col_elems = SymDim.mul(info.out_hw, k_dim)
-        col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
+        col_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_elems))
         y_slice_elems = SymDim.mul(info.out_hw, co)
-        y_slice_cnt = SymDim.to_mojo_int(SymDim.max_one(y_slice_elems))
-        y_slice_bytes = SymDim.to_mojo_int(SymDim.mul(y_slice_elems, bw))
+        y_slice_cnt = BufferPlan.to_mojo_int(SymDim.max_one(y_slice_elems))
+        y_slice_bytes = BufferPlan.to_mojo_int(SymDim.mul(y_slice_elems, bw))
 
         [
           "#{ind}var _ccol_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{col_off}).unsafe_bitcast[#{sc}](), #{col_cnt}, owning=False)",
@@ -8649,8 +8459,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ] ++
           im2col_grid.("1", ind) ++
           [
-            "#{ind}for _cn_#{st.id} in range(#{SymDim.to_mojo_int(n)}):",
-            "#{ind}    ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}, #{vec_w}, #{aln}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int32(_cn_#{st.id}), Int32(1), Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{SymDim.to_mojo_int(ci)}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.sh}), Int32(#{info.sw}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.dh}), Int32(#{info.dw}), grid_dim=(_gdx_#{st.id}, _gdy_#{st.id}, _gdz_#{st.id}), block_dim=(_bdx_#{st.id}, _bdy_#{st.id}))",
+            "#{ind}for _cn_#{st.id} in range(#{BufferPlan.to_mojo_int(n)}):",
+            "#{ind}    ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}, #{vec_w}, #{aln}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int32(_cn_#{st.id}), Int32(1), Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{BufferPlan.to_mojo_int(ci)}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.sh}), Int32(#{info.sw}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.dh}), Int32(#{info.dw}), grid_dim=(_gdx_#{st.id}, _gdy_#{st.id}, _gdz_#{st.id}), block_dim=(_bdx_#{st.id}, _bdy_#{st.id}))",
             "#{ind}    var _cy_sl_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_cyb_#{st.id} + _cn_#{st.id} * #{y_slice_bytes}), #{y_slice_cnt}, owning=False)",
             emit_gpu_conv_matmul_call(
               "#{st.id}_im2col",
@@ -8678,9 +8488,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         """
                 comptime if #{arch_is_apple_expr()}:
         #{if ohwi_k_prep != "", do: ohwi_k_prep <> "\n", else: ""}            var _cp_#{st.id} = ConvIm2colParams(Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{ci}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.sh}), Int32(#{info.sw}))
-                    var _ctx_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{x_nhwc_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, info.h_in, info.w_in, ci])})
-                    var _ctk_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{ohwi_k_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([co, k_dim])})
-                    var _cty_#{st.id} = TileTensor(#{y_nhwc_buf}, #{SymDim.to_mojo_row_major([n_out_hw, co])})
+                    var _ctx_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{x_nhwc_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([n, info.h_in, info.w_in, ci])})
+                    var _ctk_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{ohwi_k_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([co, k_dim])})
+                    var _cty_#{st.id} = TileTensor(#{y_nhwc_buf}, #{BufferPlan.to_mojo_row_major([n_out_hw, co])})
                     enqueue_apple_conv2d[in_type=#{dt}, c_type=#{dt}](_cty_#{st.id}, _ctx_#{st.id}, _ctk_#{st.id}, _cp_#{st.id}, ctx[])
                 else:
         #{if ohwi_k_prep != "", do: ohwi_k_prep <> "\n", else: ""}#{Enum.join(im2col_core_lines, "\n")}
@@ -8720,17 +8530,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
     r = info.r
     s = info.s
     k_dim = info.k_dim
-    x_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
-    k_tot = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
-    y_tot = SymDim.to_mojo_int(SymDim.max_one(st.size))
-    h_in_e = SymDim.to_mojo_int(info.h_in)
-    w_in_e = SymDim.to_mojo_int(info.w_in)
-    oh_e = SymDim.to_mojo_int(info.oh)
-    ow_e = SymDim.to_mojo_int(info.ow)
+    x_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+    k_tot = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.kernel_shape)))
+    y_tot = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
+    h_in_e = BufferPlan.to_mojo_int(info.h_in)
+    w_in_e = BufferPlan.to_mojo_int(info.w_in)
+    oh_e = BufferPlan.to_mojo_int(info.oh)
+    ow_e = BufferPlan.to_mojo_int(info.ow)
 
     {x_pre, x_nhwc_buf} =
       if info.in_nchw? do
-        x_off = SymDim.to_mojo_int(Map.fetch!(offs, :x))
+        x_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :x))
 
         lines = [
           "        var _cx_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{x_off}).unsafe_bitcast[#{sc}](), #{x_tot}, owning=False)",
@@ -8744,7 +8554,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {k_pre, k_ohwi_buf} =
       if info.needs_k_scratch? do
-        k_off = SymDim.to_mojo_int(Map.fetch!(offs, :k))
+        k_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :k))
 
         lines = [
           "        var _ck_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{k_off}).unsafe_bitcast[#{sc}](), #{k_tot}, owning=False)",
@@ -8769,7 +8579,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     {y_decl, y_nhwc_buf, y_post} =
       if info.out_nchw? do
-        y_off = SymDim.to_mojo_int(Map.fetch!(offs, :y))
+        y_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :y))
 
         {
           [
@@ -8791,7 +8601,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         {[], "d_#{st.out_node}", []}
       end
 
-    col_off = SymDim.to_mojo_int(Map.fetch!(offs, :col))
+    col_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :col))
     max_vec = max(1, div(16, bw))
 
     vec_w =
@@ -8806,7 +8616,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     im2col_grid_setup = fn n_cnt_e, ind ->
       [
-        "#{ind}var _cth_#{st.id} = (#{SymDim.to_mojo_int(ci)}) // #{vec_w}",
+        "#{ind}var _cth_#{st.id} = (#{BufferPlan.to_mojo_int(ci)}) // #{vec_w}",
         "#{ind}var _bdx_#{st.id} = _cth_#{st.id} if _cth_#{st.id} < 128 else 128",
         "#{ind}if _bdx_#{st.id} < 1: _bdx_#{st.id} = 1",
         "#{ind}var _gdx_#{st.id} = (_cth_#{st.id} + _bdx_#{st.id} - 1) // _bdx_#{st.id}",
@@ -8825,8 +8635,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       if info.col_batched? do
         m_all = SymDim.mul(n, info.out_hw)
         col_elems = SymDim.mul(m_all, k_dim)
-        col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
-        n_e = SymDim.to_mojo_int(n)
+        col_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_elems))
+        n_e = BufferPlan.to_mojo_int(n)
 
         mm =
           emit_apple_fallback_matmul_call(
@@ -8848,15 +8658,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ] ++
           im2col_grid_setup.(n_e, "        ") ++
           [
-            "        ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}, #{vec_w}, #{aln}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int32(0), Int32(#{n_e}), Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{SymDim.to_mojo_int(ci)}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.sh}), Int32(#{info.sw}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.dh}), Int32(#{info.dw}), grid_dim=(_gdx_#{st.id}, _gdy_#{st.id}, _gdz_#{st.id}), block_dim=(_bdx_#{st.id}, _bdy_#{st.id}))",
+            "        ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}, #{vec_w}, #{aln}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int32(0), Int32(#{n_e}), Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{BufferPlan.to_mojo_int(ci)}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.sh}), Int32(#{info.sw}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.dh}), Int32(#{info.dw}), grid_dim=(_gdx_#{st.id}, _gdy_#{st.id}, _gdz_#{st.id}), block_dim=(_bdx_#{st.id}, _bdy_#{st.id}))",
             mm
           ]
       else
         col_elems = SymDim.mul(info.out_hw, k_dim)
-        col_cnt = SymDim.to_mojo_int(SymDim.max_one(col_elems))
+        col_cnt = BufferPlan.to_mojo_int(SymDim.max_one(col_elems))
         y_slice_elems = SymDim.mul(info.out_hw, co)
-        y_slice_cnt = SymDim.to_mojo_int(SymDim.max_one(y_slice_elems))
-        y_slice_bytes = SymDim.to_mojo_int(SymDim.mul(y_slice_elems, bw))
+        y_slice_cnt = BufferPlan.to_mojo_int(SymDim.max_one(y_slice_elems))
+        y_slice_bytes = BufferPlan.to_mojo_int(SymDim.mul(y_slice_elems, bw))
 
         mm =
           emit_apple_fallback_matmul_call(
@@ -8879,8 +8689,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         ] ++
           im2col_grid_setup.("1", "        ") ++
           [
-            "        for _cn_#{st.id} in range(#{SymDim.to_mojo_int(n)}):",
-            "            ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}, #{vec_w}, #{aln}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int32(_cn_#{st.id}), Int32(1), Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{SymDim.to_mojo_int(ci)}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.sh}), Int32(#{info.sw}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.dh}), Int32(#{info.dw}), grid_dim=(_gdx_#{st.id}, _gdy_#{st.id}, _gdz_#{st.id}), block_dim=(_bdx_#{st.id}, _bdy_#{st.id}))",
+            "        for _cn_#{st.id} in range(#{BufferPlan.to_mojo_int(n)}):",
+            "            ctx[].enqueue_function[_dfm_gpu_conv_nhwc_im2col[#{dt}, #{vec_w}, #{aln}]](#{x_nhwc_buf}, _ccol_#{st.id}, Int32(_cn_#{st.id}), Int32(1), Int32(#{h_in_e}), Int32(#{w_in_e}), Int32(#{BufferPlan.to_mojo_int(ci)}), Int32(#{r}), Int32(#{s}), Int32(#{oh_e}), Int32(#{ow_e}), Int32(#{info.sh}), Int32(#{info.sw}), Int32(#{info.ph}), Int32(#{info.pw}), Int32(#{info.dh}), Int32(#{info.dw}), grid_dim=(_gdx_#{st.id}, _gdy_#{st.id}, _gdz_#{st.id}), block_dim=(_bdx_#{st.id}, _bdy_#{st.id}))",
             "            var _cy_sl_#{st.id} = DeviceBuffer[#{dt}](ctx[], Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_cyb_#{st.id} + _cn_#{st.id} * #{y_slice_bytes}), #{y_slice_cnt}, owning=False)",
             mm
           ]
@@ -8941,18 +8751,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
       cond do
         bg > 1 ->
           [
-            "        var _co_per_bg = #{SymDim.to_mojo_int(c_out)} // #{bg}",
+            "        var _co_per_bg = #{BufferPlan.to_mojo_int(c_out)} // #{bg}",
             "        var _bg_idx = _co // _co_per_bg",
-            "        var _n_in = _bg_idx * #{SymDim.to_mojo_int(n_out)} + _n_out",
+            "        var _n_in = _bg_idx * #{BufferPlan.to_mojo_int(n_out)} + _n_out",
             "        var _ci_base = 0"
           ]
 
         fg > 1 ->
           [
-            "        var _co_per_fg = #{SymDim.to_mojo_int(c_out)} // #{fg}",
+            "        var _co_per_fg = #{BufferPlan.to_mojo_int(c_out)} // #{fg}",
             "        var _fg_idx = _co // _co_per_fg",
             "        var _n_in = _n_out",
-            "        var _ci_base = _fg_idx * #{SymDim.to_mojo_int(c_in_g)}"
+            "        var _ci_base = _fg_idx * #{BufferPlan.to_mojo_int(c_in_g)}"
           ]
 
         true ->
@@ -8970,10 +8780,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "        var _ob_#{d} = (#{c}) * #{stride} - (#{pad_lo})"
       end)
 
-    in_n_s = SymDim.to_mojo_int(Enum.at(in_strides, in_n_ax))
-    in_c_s = SymDim.to_mojo_int(Enum.at(in_strides, in_c_ax))
-    ker_o_s = SymDim.to_mojo_int(Enum.at(ker_strides, ker_o_ax))
-    ker_i_s = SymDim.to_mojo_int(Enum.at(ker_strides, ker_i_ax))
+    in_n_s = BufferPlan.to_mojo_int(Enum.at(in_strides, in_n_ax))
+    in_c_s = BufferPlan.to_mojo_int(Enum.at(in_strides, in_c_ax))
+    ker_o_s = BufferPlan.to_mojo_int(Enum.at(ker_strides, ker_o_ax))
+    ker_i_s = BufferPlan.to_mojo_int(Enum.at(ker_strides, ker_i_ax))
 
     sp_loop_lines =
       Enum.flat_map(0..(spatial - 1)//1, fn d ->
@@ -8982,9 +8792,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         idil = Enum.at(st.input_dilation, d)
         in_ax = Enum.at(in_sp_axes, d)
         ker_ax = Enum.at(ker_sp_axes, d)
-        in_d = SymDim.to_mojo_int(Enum.at(in_dims, in_ax))
-        in_s = SymDim.to_mojo_int(Enum.at(in_strides, in_ax))
-        ker_s = SymDim.to_mojo_int(Enum.at(ker_strides, ker_ax))
+        in_d = BufferPlan.to_mojo_int(Enum.at(in_dims, in_ax))
+        in_s = BufferPlan.to_mojo_int(Enum.at(in_strides, in_ax))
+        ker_s = BufferPlan.to_mojo_int(Enum.at(ker_strides, ker_ax))
         pos = if kdil == 1, do: "_ob_#{d} + _kc_#{d}", else: "_ob_#{d} + _kc_#{d} * #{kdil}"
 
         k_line = "            var _kc_#{d} = #{kc}"
@@ -9032,7 +8842,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       ([
          "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
-         "    if _o < #{SymDim.to_mojo_int(st.size)}:",
+         "    if _o < #{BufferPlan.to_mojo_int(st.size)}:",
          "        var _n_out = #{n_out_coord}",
          "        var _co = #{co_coord}"
        ] ++
@@ -9042,7 +8852,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
            "        var _i_base = _n_in * #{in_n_s} + _ci_base * #{in_c_s}",
            "        var _k_base = _co * #{ker_o_s}",
            "        var _acc = #{zero}",
-           "        for _ks in range(#{SymDim.to_mojo_int(ker_sp_size)}):",
+           "        for _ks in range(#{BufferPlan.to_mojo_int(ker_sp_size)}):",
            "            var _in_b = True",
            "            var _i_sp = 0",
            "            var _k_sp = 0"
@@ -9050,7 +8860,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
          sp_loop_lines ++
          [
            "            if _in_b:",
-           "                for _ci_g in range(#{SymDim.to_mojo_int(c_in_g)}):",
+           "                for _ci_g in range(#{BufferPlan.to_mojo_int(c_in_g)}):",
            "                    _acc = _acc + #{in_val} * #{ker_val}",
            "        b_out[unsafe_offset=_o] = #{out_val}"
          ])
@@ -9080,7 +8890,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -9118,8 +8928,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end
 
     total_cols = SymDim.mul(num_batches, n_cols)
-    m_s = SymDim.to_mojo_int(m)
-    n_s = SymDim.to_mojo_int(n_cols)
+    m_s = BufferPlan.to_mojo_int(m)
+    n_s = BufferPlan.to_mojo_int(n_cols)
 
     ri = fn var -> if reverse_a?, do: "(#{m_s} - 1 - #{var})", else: var end
 
@@ -9140,7 +8950,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
 
     b_batch_stride =
-      if b_is_2d?, do: SymDim.to_mojo_int(SymDim.mul(m, n_cols)), else: m_s
+      if b_is_2d?, do: BufferPlan.to_mojo_int(SymDim.mul(m, n_cols)), else: m_s
 
     b_load = Types.to_compute("b_b[unsafe_offset=#{bx_off.("_i")}]", st.type)
     a_ij = Types.to_compute("b_a[unsafe_offset=#{a_off.("_i", "_j")}]", st.type)
@@ -9151,7 +8961,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       """
           var _bc = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _bc < #{SymDim.to_mojo_int(total_cols)}:
+          if _bc < #{BufferPlan.to_mojo_int(total_cols)}:
               var _batch = _bc // #{n_s}
               var _col = _bc % #{n_s}
               var _a_base = _batch * #{m_s} * #{m_s}
@@ -9184,7 +8994,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(total_cols, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(total_cols, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -9243,7 +9053,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.map(fn {ax, pos} ->
         c = Ops.coord_expr("_s", pos, other_dims, other_strides)
         s = Enum.at(in_strides, ax)
-        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
       end)
 
     out_base_terms =
@@ -9252,7 +9062,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.map(fn {ax, pos} ->
         c = Ops.coord_expr("_s", pos, other_dims, other_strides)
         s = Enum.at(out_strides, ax)
-        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
       end)
 
     %{
@@ -9298,10 +9108,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       """
           var _s = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _s < #{SymDim.to_mojo_int(idx.outer_size)}:
+          if _s < #{BufferPlan.to_mojo_int(idx.outer_size)}:
               var _in_base = #{idx.in_base_expr}
               var _out_base = #{idx.out_base_expr}
-              var _v = #{in_val} if #{SymDim.to_mojo_int(idx.in_axis_len)} > 0 else #{zero_c}
+              var _v = #{in_val} if #{BufferPlan.to_mojo_int(idx.in_axis_len)} > 0 else #{zero_c}
               if abs(_v.re) <= #{eps_lit}:
                   _v.re = #{fsc}(0.0)
               if abs(_v.im) <= #{eps_lit}:
@@ -9329,7 +9139,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(idx.outer_size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(idx.outer_size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -9357,9 +9167,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     inv_n_lit = Types.format_literal(1.0 / n, comp_type)
     idx = fft_slice_indexing(st)
 
-    in_stride_e = SymDim.to_mojo_int(idx.in_stride)
-    out_stride_e = SymDim.to_mojo_int(idx.out_stride)
-    in_len_e = SymDim.to_mojo_int(idx.in_axis_len)
+    in_stride_e = BufferPlan.to_mojo_int(idx.in_stride)
+    out_stride_e = BufferPlan.to_mojo_int(idx.out_stride)
+    in_len_e = BufferPlan.to_mojo_int(idx.in_axis_len)
 
     in_val =
       Types.cast_expr(
@@ -9458,7 +9268,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     launch =
-      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(idx.outer_size)}, block_dim=#{tpb})"
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(idx.outer_size)}, block_dim=#{tpb})"
       |> guard_launch([idx.outer_size])
 
     {kernel, launch}
@@ -9484,12 +9294,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     inv_n_lit = Types.format_literal(1.0 / n, comp_type)
     idx = fft_slice_indexing(st)
 
-    in_stride_e = SymDim.to_mojo_int(idx.in_stride)
-    out_stride_e = SymDim.to_mojo_int(idx.out_stride)
-    in_len_e = SymDim.to_mojo_int(idx.in_axis_len)
-    total_e = SymDim.to_mojo_int(st.size)
+    in_stride_e = BufferPlan.to_mojo_int(idx.in_stride)
+    out_stride_e = BufferPlan.to_mojo_int(idx.out_stride)
+    in_len_e = BufferPlan.to_mojo_int(idx.in_axis_len)
+    total_e = BufferPlan.to_mojo_int(st.size)
     total_bf = SymDim.mul(idx.outer_size, half_n)
-    total_bf_e = SymDim.to_mojo_int(total_bf)
+    total_bf_e = BufferPlan.to_mojo_int(total_bf)
 
     in_val =
       Types.cast_expr(
@@ -9614,8 +9424,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid_all = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
-    grid_bf = SymDim.to_mojo_int(SymDim.ceil_div(total_bf, @block_1d))
+    grid_all = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid_bf = BufferPlan.to_mojo_int(SymDim.ceil_div(total_bf, @block_1d))
 
     launch =
       """
@@ -9660,14 +9470,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
     scale_lit = Types.format_literal(scale_val, comp_type)
     idx = fft_slice_indexing(st)
 
-    in_stride_e = SymDim.to_mojo_int(idx.in_stride)
-    out_stride_e = SymDim.to_mojo_int(idx.out_stride)
-    in_len_e = SymDim.to_mojo_int(idx.in_axis_len)
-    outer_e = SymDim.to_mojo_int(idx.outer_size)
+    in_stride_e = BufferPlan.to_mojo_int(idx.in_stride)
+    out_stride_e = BufferPlan.to_mojo_int(idx.out_stride)
+    in_len_e = BufferPlan.to_mojo_int(idx.in_axis_len)
+    outer_e = BufferPlan.to_mojo_int(idx.outer_size)
     a_elems = SymDim.mul(idx.outer_size, m)
-    a_elems_e = SymDim.to_mojo_int(a_elems)
-    a_buf_cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(a_elems), st.type))
-    b_buf_cnt = SymDim.to_mojo_int(Types.buffer_elem_count(m, st.type))
+    a_elems_e = BufferPlan.to_mojo_int(a_elems)
+    a_buf_cnt = BufferPlan.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(a_elems), st.type))
+    b_buf_cnt = BufferPlan.to_mojo_int(Types.buffer_elem_count(m, st.type))
     total_bf_a = SymDim.mul(idx.outer_size, half_m)
 
     in_val =
@@ -9805,7 +9615,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     fin_body =
       """
           var _t = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _t < #{SymDim.to_mojo_int(st.size)}:
+          if _t < #{BufferPlan.to_mojo_int(st.size)}:
               var _s = _t // #{n}
               var _k = _t % #{n}
               var _out_base = #{idx.out_base_expr}
@@ -9869,16 +9679,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid_b = SymDim.to_mojo_int(SymDim.ceil_div(m, @block_1d))
-    grid_b_bf = SymDim.to_mojo_int(SymDim.ceil_div(half_m, @block_1d))
-    grid_a = SymDim.to_mojo_int(SymDim.ceil_div(a_elems, @block_1d))
-    grid_a_bf = SymDim.to_mojo_int(SymDim.ceil_div(total_bf_a, @block_1d))
-    grid_fin = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid_b = BufferPlan.to_mojo_int(SymDim.ceil_div(m, @block_1d))
+    grid_b_bf = BufferPlan.to_mojo_int(SymDim.ceil_div(half_m, @block_1d))
+    grid_a = BufferPlan.to_mojo_int(SymDim.ceil_div(a_elems, @block_1d))
+    grid_a_bf = BufferPlan.to_mojo_int(SymDim.ceil_div(total_bf_a, @block_1d))
+    grid_fin = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       """
-              var _ffta_#{st.id} = DeviceBuffer[#{buf_dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(a_off)}).unsafe_bitcast[#{buf_sc}](), #{a_buf_cnt}, owning=False)
-              var _fftb_#{st.id} = DeviceBuffer[#{buf_dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(b_off)}).unsafe_bitcast[#{buf_sc}](), #{b_buf_cnt}, owning=False)
+              var _ffta_#{st.id} = DeviceBuffer[#{buf_dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(a_off)}).unsafe_bitcast[#{buf_sc}](), #{a_buf_cnt}, owning=False)
+              var _fftb_#{st.id} = DeviceBuffer[#{buf_dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(b_off)}).unsafe_bitcast[#{buf_sc}](), #{b_buf_cnt}, owning=False)
               var _pa_#{st.id} = Pointer[#{out_sc}, MutAnyOrigin](unsafe_from_address=Int(_ffta_#{st.id}.unsafe_ptr()))
               var _pb_#{st.id} = Pointer[#{out_sc}, MutAnyOrigin](unsafe_from_address=Int(_fftb_#{st.id}.unsafe_ptr()))
               ctx[].enqueue_function[#{k_b_init}](_pb_#{st.id}, grid_dim=#{grid_b}, block_dim=#{@block_1d})
@@ -9917,10 +9727,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     sign_two_pi = Types.format_literal(sign_val * 6.283185307179586476925286766559, comp_type)
     idx = fft_slice_indexing(st)
 
-    n_e = SymDim.to_mojo_int(st.fft_length)
-    in_len_e = SymDim.to_mojo_int(idx.in_axis_len)
-    in_stride_e = SymDim.to_mojo_int(idx.in_stride)
-    out_stride_e = SymDim.to_mojo_int(idx.out_stride)
+    n_e = BufferPlan.to_mojo_int(st.fft_length)
+    in_len_e = BufferPlan.to_mojo_int(idx.in_axis_len)
+    in_stride_e = BufferPlan.to_mojo_int(idx.in_stride)
+    out_stride_e = BufferPlan.to_mojo_int(idx.out_stride)
 
     in_val =
       Types.cast_expr(
@@ -9939,7 +9749,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       [
         "    var _t = Int(block_idx.x * block_dim.x + thread_idx.x)",
-        "    if _t < #{SymDim.to_mojo_int(st.size)}:",
+        "    if _t < #{BufferPlan.to_mojo_int(st.size)}:",
         "        var _n = #{n_e}",
         "        var _s = _t // _n",
         "        var _k = _t % _n",
@@ -9985,7 +9795,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -10056,8 +9866,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     n = List.last(dims)
     num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
 
-    n_e = SymDim.to_mojo_int(n)
-    batches_e = SymDim.to_mojo_int(num_batches)
+    n_e = BufferPlan.to_mojo_int(n)
+    batches_e = BufferPlan.to_mojo_int(num_batches)
     tpb = if is_integer(n), do: max(32, min(256, next_pow2(n))), else: 128
     max_sweeps = min(max(st.max_iter, 1), 64)
 
@@ -10339,8 +10149,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     nn = SymDim.mul(num_batches, SymDim.mul(n, n))
     wn = SymDim.mul(num_batches, n)
-    mat_cnt = SymDim.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(nn), work_type))
-    w_cnt = SymDim.to_mojo_int(SymDim.max_one(wn))
+    mat_cnt = BufferPlan.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(nn), work_type))
+    w_cnt = BufferPlan.to_mojo_int(SymDim.max_one(wn))
 
     ptr_a =
       if complex?,
@@ -10356,9 +10166,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     launch =
       """
-              var _da_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(a_off)}).unsafe_bitcast[#{work_bsc}](), #{mat_cnt}, owning=False)
-              var _dv_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(v_off)}).unsafe_bitcast[#{work_bsc}](), #{mat_cnt}, owning=False)
-              var _dw_#{st.id} = DeviceBuffer[#{comp_dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{w_cnt}, owning=False)
+              var _da_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(a_off)}).unsafe_bitcast[#{work_bsc}](), #{mat_cnt}, owning=False)
+              var _dv_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(v_off)}).unsafe_bitcast[#{work_bsc}](), #{mat_cnt}, owning=False)
+              var _dw_#{st.id} = DeviceBuffer[#{comp_dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{w_cnt}, owning=False)
               var _pa_#{st.id} = #{ptr_a}
               var _pv_#{st.id} = #{ptr_v}
               ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
@@ -10378,9 +10188,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     n = Enum.at(dims, rank - 1)
     num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
 
-    m_e = SymDim.to_mojo_int(m)
-    n_e = SymDim.to_mojo_int(n)
-    batches_e = SymDim.to_mojo_int(num_batches)
+    m_e = BufferPlan.to_mojo_int(m)
+    n_e = BufferPlan.to_mojo_int(n)
+    batches_e = BufferPlan.to_mojo_int(num_batches)
     max_sweeps = min(max(st.max_iter, 1), 64)
     full_str = if st.full_matrices?, do: "True", else: "False"
 
@@ -10749,20 +10559,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     {u_elems, v_elems, s_elems, hw_elems} = gpu_svd_work_counts(st)
-    u_cnt = SymDim.to_mojo_int(SymDim.max_one(u_elems))
-    v_cnt = SymDim.to_mojo_int(SymDim.max_one(v_elems))
-    s_cnt = SymDim.to_mojo_int(SymDim.max_one(s_elems))
-    hw_cnt = SymDim.to_mojo_int(SymDim.max_one(hw_elems))
+    u_cnt = BufferPlan.to_mojo_int(SymDim.max_one(u_elems))
+    v_cnt = BufferPlan.to_mojo_int(SymDim.max_one(v_elems))
+    s_cnt = BufferPlan.to_mojo_int(SymDim.max_one(s_elems))
+    hw_cnt = BufferPlan.to_mojo_int(SymDim.max_one(hw_elems))
 
     svd_guard_dims = if st.full_matrices?, do: [num_batches], else: [num_batches, m, n]
 
     launch =
       """
-              var _du_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(u_off)}).unsafe_bitcast[#{fsc}](), #{u_cnt}, owning=False)
-              var _dv_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(v_off)}).unsafe_bitcast[#{fsc}](), #{v_cnt}, owning=False)
-              var _ds_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(s_off)}).unsafe_bitcast[#{fsc}](), #{s_cnt}, owning=False)
-              var _dhw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(hw_off)}).unsafe_bitcast[#{fsc}](), #{hw_cnt}, owning=False)
-              var _dht_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(ht_off)}).unsafe_bitcast[#{fsc}](), #{s_cnt}, owning=False)
+              var _du_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(u_off)}).unsafe_bitcast[#{fsc}](), #{u_cnt}, owning=False)
+              var _dv_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(v_off)}).unsafe_bitcast[#{fsc}](), #{v_cnt}, owning=False)
+              var _ds_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(s_off)}).unsafe_bitcast[#{fsc}](), #{s_cnt}, owning=False)
+              var _dhw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(hw_off)}).unsafe_bitcast[#{fsc}](), #{hw_cnt}, owning=False)
+              var _dht_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(ht_off)}).unsafe_bitcast[#{fsc}](), #{s_cnt}, owning=False)
               ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
       """
       |> String.trim_trailing()
@@ -10779,8 +10589,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     n = List.last(dims)
     num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
 
-    n_e = SymDim.to_mojo_int(n)
-    batches_e = SymDim.to_mojo_int(num_batches)
+    n_e = BufferPlan.to_mojo_int(n)
+    batches_e = BufferPlan.to_mojo_int(num_batches)
     tpb = if is_integer(n), do: max(32, min(256, next_pow2(n))), else: 128
 
     work_type = gpu_linalg_compute_type(st.type)
@@ -10863,11 +10673,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    a_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+    a_cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
 
     launch =
       """
-              var _dl_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(a_off)}).unsafe_bitcast[#{fsc}](), #{a_cnt}, owning=False)
+              var _dl_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(a_off)}).unsafe_bitcast[#{fsc}](), #{a_cnt}, owning=False)
               ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
       """
       |> String.trim_trailing()
@@ -10884,8 +10694,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     n = List.last(dims)
     num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
 
-    n_e = SymDim.to_mojo_int(n)
-    batches_e = SymDim.to_mojo_int(num_batches)
+    n_e = BufferPlan.to_mojo_int(n)
+    batches_e = BufferPlan.to_mojo_int(num_batches)
     tpb = if is_integer(n), do: max(32, min(256, next_pow2(n))), else: 128
 
     work_type = gpu_linalg_compute_type(st.type)
@@ -11027,13 +10837,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    w_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
-    p_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(num_batches, n)))
+    w_cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
+    p_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.mul(num_batches, n)))
 
     launch =
       """
-              var _dw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{w_cnt}, owning=False)
-              var _dp_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(p_off)}).unsafe_bitcast[Int32](), #{p_cnt}, owning=False)
+              var _dw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{w_cnt}, owning=False)
+              var _dp_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(p_off)}).unsafe_bitcast[Int32](), #{p_cnt}, owning=False)
               ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
       """
       |> String.trim_trailing()
@@ -11053,9 +10863,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     num_batches = Types.shape_size(List.to_tuple(Enum.take(a_dims, a_rank - 2)))
     k_cols = if b_rank == a_rank, do: List.last(b_dims), else: 1
 
-    n_e = SymDim.to_mojo_int(n)
-    k_e = SymDim.to_mojo_int(k_cols)
-    batches_e = SymDim.to_mojo_int(num_batches)
+    n_e = BufferPlan.to_mojo_int(n)
+    k_e = BufferPlan.to_mojo_int(k_cols)
+    batches_e = BufferPlan.to_mojo_int(num_batches)
 
     tpb =
       if is_integer(n) and is_integer(k_cols) do
@@ -11244,15 +11054,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    a_cnt = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.a_shape)))
-    p_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(num_batches, n)))
-    x_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+    a_cnt = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.a_shape)))
+    p_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.mul(num_batches, n)))
+    x_cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
 
     launch =
       """
-              var _dw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{a_cnt}, owning=False)
-              var _dp_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(p_off)}).unsafe_bitcast[Int32](), #{p_cnt}, owning=False)
-              var _dx_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(x_off)}).unsafe_bitcast[#{fsc}](), #{x_cnt}, owning=False)
+              var _dw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{a_cnt}, owning=False)
+              var _dp_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(p_off)}).unsafe_bitcast[Int32](), #{p_cnt}, owning=False)
+              var _dx_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(x_off)}).unsafe_bitcast[#{fsc}](), #{x_cnt}, owning=False)
               ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
       """
       |> String.trim_trailing()
@@ -11267,7 +11077,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     rank = length(dims)
     n = List.last(dims)
     num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
-    batches_e = SymDim.to_mojo_int(num_batches)
+    batches_e = BufferPlan.to_mojo_int(num_batches)
 
     work_type = gpu_linalg_compute_type(st.type)
     in_sc = Types.mojo_scalar(st.input_type)
@@ -11323,7 +11133,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         """
         |> String.trim_trailing()
 
-      grid = SymDim.to_mojo_int(SymDim.ceil_div(num_batches, @block_1d))
+      grid = BufferPlan.to_mojo_int(SymDim.ceil_div(num_batches, @block_1d))
 
       launch =
         "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -11332,7 +11142,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       {kernel, launch}
     else
       w_off = Map.fetch!(scratch.linalg_offsets, st.id)
-      n_e = SymDim.to_mojo_int(n)
+      n_e = BufferPlan.to_mojo_int(n)
       tpb = if is_integer(n), do: max(32, min(256, next_pow2(n))), else: 128
 
       in_cast = Types.cast_expr("b_in[unsafe_offset=_w_base + _idx]", st.input_type, work_type)
@@ -11493,11 +11303,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
         """
         |> String.trim_trailing()
 
-      w_cnt = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
+      w_cnt = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.input_shape)))
 
       launch =
         """
-                var _dw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{w_cnt}, owning=False)
+                var _dw_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(w_off)}).unsafe_bitcast[#{fsc}](), #{w_cnt}, owning=False)
                 ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
         """
         |> String.trim_trailing()
@@ -11516,9 +11326,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     n = Enum.at(dims, rank - 1)
     num_batches = Types.shape_size(List.to_tuple(Enum.take(dims, rank - 2)))
 
-    m_e = SymDim.to_mojo_int(m)
-    n_e = SymDim.to_mojo_int(n)
-    batches_e = SymDim.to_mojo_int(num_batches)
+    m_e = BufferPlan.to_mojo_int(m)
+    n_e = BufferPlan.to_mojo_int(n)
+    batches_e = BufferPlan.to_mojo_int(num_batches)
     complete_str = if st.mode == :complete, do: "True", else: "False"
 
     tpb =
@@ -11804,15 +11614,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     {r_elems, q_elems, t_elems} = gpu_qr_work_counts(st)
-    r_cnt = SymDim.to_mojo_int(SymDim.max_one(r_elems))
-    q_cnt = SymDim.to_mojo_int(SymDim.max_one(q_elems))
-    t_cnt = SymDim.to_mojo_int(SymDim.max_one(t_elems))
+    r_cnt = BufferPlan.to_mojo_int(SymDim.max_one(r_elems))
+    q_cnt = BufferPlan.to_mojo_int(SymDim.max_one(q_elems))
+    t_cnt = BufferPlan.to_mojo_int(SymDim.max_one(t_elems))
 
     launch =
       """
-              var _dr_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(r_off)}).unsafe_bitcast[#{fsc}](), #{r_cnt}, owning=False)
-              var _dq_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(q_off)}).unsafe_bitcast[#{fsc}](), #{q_cnt}, owning=False)
-              var _dt_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(t_off)}).unsafe_bitcast[#{fsc}](), #{t_cnt}, owning=False)
+              var _dr_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(r_off)}).unsafe_bitcast[#{fsc}](), #{r_cnt}, owning=False)
+              var _dq_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(q_off)}).unsafe_bitcast[#{fsc}](), #{q_cnt}, owning=False)
+              var _dt_#{st.id} = DeviceBuffer[#{fdt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(t_off)}).unsafe_bitcast[#{fsc}](), #{t_cnt}, owning=False)
               ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{batches_e}, block_dim=#{tpb})
       """
       |> String.trim_trailing()
@@ -11831,22 +11641,22 @@ defmodule DarkFlameMaster.Codegen.GPU do
          indent \\ "        "
        ) do
     dt = Types.mojo_dtype(type)
-    r_e = SymDim.to_mojo_int(r_dim)
-    c_e = SymDim.to_mojo_int(c_dim)
-    b_e = SymDim.to_mojo_int(b_dim)
+    r_e = BufferPlan.to_mojo_int(r_dim)
+    c_e = BufferPlan.to_mojo_int(c_dim)
+    b_e = BufferPlan.to_mojo_int(b_dim)
 
     skinny? =
       (SymDim.static_int?(r_dim) and r_dim <= 8) or (SymDim.static_int?(c_dim) and c_dim <= 8)
 
     if skinny? do
       tot = SymDim.mul(b_dim, SymDim.mul(r_dim, c_dim))
-      grid = SymDim.to_mojo_int(SymDim.ceil_div(tot, @block_1d))
+      grid = BufferPlan.to_mojo_int(SymDim.ceil_div(tot, @block_1d))
 
       "#{indent}ctx[].enqueue_function[_dfm_gpu_transpose_skinny[#{dt}]](#{src_buf}, #{dst_buf}, Int64(#{b_e}), Int64(#{r_e}), Int64(#{c_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
     else
-      gx = SymDim.to_mojo_int(SymDim.ceil_div(c_dim, 32))
+      gx = BufferPlan.to_mojo_int(SymDim.ceil_div(c_dim, 32))
       gy_sym = SymDim.ceil_div(r_dim, 32)
-      gy = SymDim.to_mojo_int(gy_sym)
+      gy = BufferPlan.to_mojo_int(gy_sym)
 
       if SymDim.static_int?(b_dim) and b_dim <= 65_535 do
         gy_grid =
@@ -11947,7 +11757,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> Enum.map(fn {in_ax, out_ax} ->
             c = Ops.coord_expr("_o", out_ax, out_dims, out_strides)
             s = Enum.at(in_strides, in_ax)
-            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+            if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
           end)
 
         src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
@@ -11971,12 +11781,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         if vec_w do
           {:ok, n_vecs} = SymDim.div_exact(st.size, vec_w)
-          grid = SymDim.to_mojo_int(SymDim.ceil_div(n_vecs, @block_1d))
+          grid = BufferPlan.to_mojo_int(SymDim.ceil_div(n_vecs, @block_1d))
 
           body =
             """
                 var _o = Int(block_idx.x * block_dim.x + thread_idx.x) * #{vec_w}
-                if _o < #{SymDim.to_mojo_int(st.size)}:
+                if _o < #{BufferPlan.to_mojo_int(st.size)}:
                     b_out.unsafe_store[width=#{vec_w}](_o, b_in.unsafe_load[width=#{vec_w}](#{src_expr}))
             """
             |> String.trim_trailing()
@@ -12009,7 +11819,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           body =
             """
                 var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-                if _o < #{SymDim.to_mojo_int(st.size)}:
+                if _o < #{BufferPlan.to_mojo_int(st.size)}:
                     b_out[unsafe_offset=_o] = b_in[unsafe_offset=#{src_expr}]
             """
             |> String.trim_trailing()
@@ -12033,7 +11843,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             """
             |> String.trim_trailing()
 
-          grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+          grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
           launch =
             "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -12107,8 +11917,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
               @block_1d
             end
 
-          grid_x = SymDim.to_mojo_int(SymDim.ceil_div(col_items, tpb))
-          inner_e = SymDim.to_mojo_int(inner_size)
+          grid_x = BufferPlan.to_mojo_int(SymDim.ceil_div(col_items, tpb))
+          inner_e = BufferPlan.to_mojo_int(inner_size)
 
           col_decl =
             if vec4_cols != nil,
@@ -12118,8 +11928,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           {start_decls, start_vals} =
             0..split_ax//1
             |> Enum.map(fn ax ->
-              in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
-              len = SymDim.to_mojo_int(Enum.at(st.lengths, ax))
+              in_d = BufferPlan.to_mojo_int(Enum.at(in_dims, ax))
+              len = BufferPlan.to_mojo_int(Enum.at(st.lengths, ax))
               max_s = "max(0, #{in_d} - #{len})"
 
               case Enum.at(st.starts, ax) do
@@ -12129,7 +11939,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 {:clamped_static, v} ->
                   var = "_sl_#{ax}"
 
-                  {"        var #{var} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})",
+                  {"        var #{var} = min(max(#{BufferPlan.to_mojo_int(v)}, 0), #{max_s})",
                    {:var, var}}
 
                 {:dynamic, sid} ->
@@ -12161,15 +11971,20 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 case Enum.at(start_vals, ax) do
                   {:static, s} ->
                     cond do
-                      SymDim.static_eq?(s, 0) -> []
-                      SymDim.static_eq?(in_st, 1) -> [SymDim.to_mojo_int(s)]
-                      true -> ["(#{SymDim.to_mojo_int(s)}) * #{SymDim.to_mojo_int(in_st)}"]
+                      SymDim.static_eq?(s, 0) ->
+                        []
+
+                      SymDim.static_eq?(in_st, 1) ->
+                        [BufferPlan.to_mojo_int(s)]
+
+                      true ->
+                        ["(#{BufferPlan.to_mojo_int(s)}) * #{BufferPlan.to_mojo_int(in_st)}"]
                     end
 
                   {:var, var} ->
                     if SymDim.static_eq?(in_st, 1),
                       do: [var],
-                      else: ["(#{var}) * #{SymDim.to_mojo_int(in_st)}"]
+                      else: ["(#{var}) * #{BufferPlan.to_mojo_int(in_st)}"]
                 end
               end)
 
@@ -12187,22 +12002,27 @@ defmodule DarkFlameMaster.Codegen.GPU do
             {b, grid_x, tpb, [inner_size]}
           else
             outer_strides_out = Types.row_major_strides(List.to_tuple(outer_dims))
-            rows_e = SymDim.to_mojo_int(outer_rows)
+            rows_e = BufferPlan.to_mojo_int(outer_rows)
             split_in_st = Enum.at(in_strides, split_ax)
 
             split_off_expr =
               case Enum.at(start_vals, split_ax) do
                 {:static, s} ->
                   cond do
-                    SymDim.static_eq?(s, 0) -> nil
-                    SymDim.static_eq?(split_in_st, 1) -> SymDim.to_mojo_int(s)
-                    true -> "(#{SymDim.to_mojo_int(s)}) * #{SymDim.to_mojo_int(split_in_st)}"
+                    SymDim.static_eq?(s, 0) ->
+                      nil
+
+                    SymDim.static_eq?(split_in_st, 1) ->
+                      BufferPlan.to_mojo_int(s)
+
+                    true ->
+                      "(#{BufferPlan.to_mojo_int(s)}) * #{BufferPlan.to_mojo_int(split_in_st)}"
                   end
 
                 {:var, var} ->
                   if SymDim.static_eq?(split_in_st, 1),
                     do: var,
-                    else: "(#{var}) * #{SymDim.to_mojo_int(split_in_st)}"
+                    else: "(#{var}) * #{BufferPlan.to_mojo_int(split_in_st)}"
               end
 
             split_decl =
@@ -12222,8 +12042,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
                       cond do
                         SymDim.static_eq?(s, 0) and c == "0" -> nil
                         SymDim.static_eq?(s, 0) -> c
-                        c == "0" -> SymDim.to_mojo_int(s)
-                        true -> "(#{SymDim.to_mojo_int(s)} + (#{c}))"
+                        c == "0" -> BufferPlan.to_mojo_int(s)
+                        true -> "(#{BufferPlan.to_mojo_int(s)} + (#{c}))"
                       end
 
                     {:var, var} ->
@@ -12237,7 +12057,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   expr ->
                     if SymDim.static_eq?(in_st, 1),
                       do: [expr],
-                      else: ["(#{expr}) * #{SymDim.to_mojo_int(in_st)}"]
+                      else: ["(#{expr}) * #{BufferPlan.to_mojo_int(in_st)}"]
                 end
               end)
 
@@ -12294,8 +12114,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
             st.starts
             |> Enum.with_index()
             |> Enum.map(fn {spec, ax} ->
-              in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
-              len = SymDim.to_mojo_int(Enum.at(st.lengths, ax))
+              in_d = BufferPlan.to_mojo_int(Enum.at(in_dims, ax))
+              len = BufferPlan.to_mojo_int(Enum.at(st.lengths, ax))
               max_s = "max(0, #{in_d} - #{len})"
 
               case spec do
@@ -12305,7 +12125,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 {:clamped_static, v} ->
                   var = "_sl_#{ax}"
 
-                  {"        var #{var} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})",
+                  {"        var #{var} = min(max(#{BufferPlan.to_mojo_int(v)}, 0), #{max_s})",
                    {:var, var}}
 
                 {:dynamic, sid} ->
@@ -12327,21 +12147,28 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 case Enum.at(start_exprs, ax) do
                   {:static, s} ->
                     cond do
-                      SymDim.static_eq?(s, 0) and SymDim.static_eq?(step, 1) -> c
-                      SymDim.static_eq?(s, 0) -> "(#{c}) * #{SymDim.to_mojo_int(step)}"
-                      SymDim.static_eq?(step, 1) -> "(#{SymDim.to_mojo_int(s)} + (#{c}))"
-                      true -> "(#{SymDim.to_mojo_int(s)} + (#{c}) * #{SymDim.to_mojo_int(step)})"
+                      SymDim.static_eq?(s, 0) and SymDim.static_eq?(step, 1) ->
+                        c
+
+                      SymDim.static_eq?(s, 0) ->
+                        "(#{c}) * #{BufferPlan.to_mojo_int(step)}"
+
+                      SymDim.static_eq?(step, 1) ->
+                        "(#{BufferPlan.to_mojo_int(s)} + (#{c}))"
+
+                      true ->
+                        "(#{BufferPlan.to_mojo_int(s)} + (#{c}) * #{BufferPlan.to_mojo_int(step)})"
                     end
 
                   {:var, var} ->
                     if SymDim.static_eq?(step, 1),
                       do: "(#{var} + (#{c}))",
-                      else: "(#{var} + (#{c}) * #{SymDim.to_mojo_int(step)})"
+                      else: "(#{var} + (#{c}) * #{BufferPlan.to_mojo_int(step)})"
                 end
 
               if SymDim.static_eq?(in_stride, 1),
                 do: coord,
-                else: "(#{coord}) * #{SymDim.to_mojo_int(in_stride)}"
+                else: "(#{coord}) * #{BufferPlan.to_mojo_int(in_stride)}"
             end)
 
           src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
@@ -12350,13 +12177,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
           b =
             ([
                "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
-               "    if _o < #{SymDim.to_mojo_int(st.size)}:"
+               "    if _o < #{BufferPlan.to_mojo_int(st.size)}:"
              ] ++
                decls ++
                ["        b_out[unsafe_offset=_o] = b_in[unsafe_offset=#{src_expr}]"])
             |> Enum.join("\n")
 
-          {b, SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d)), @block_1d, [st.size]}
+          {b, BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d)), @block_1d, [st.size]}
       end
 
     dyn_params =
@@ -12415,13 +12242,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
           st.starts
           |> Enum.with_index()
           |> Enum.map(fn {spec, ax} ->
-            td = SymDim.to_mojo_int(Enum.at(out_dims, ax))
-            sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
+            td = BufferPlan.to_mojo_int(Enum.at(out_dims, ax))
+            sd = BufferPlan.to_mojo_int(Enum.at(slice_dims, ax))
             max_s = "max(0, #{td} - #{sd})"
 
             case spec do
               {:static, v} ->
-                "        var _ps_#{ax} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})"
+                "        var _ps_#{ax} = min(max(#{BufferPlan.to_mojo_int(v)}, 0), #{max_s})"
 
               {:dynamic, sid} ->
                 st_type = Map.fetch!(st.dyn_start_types, sid)
@@ -12438,7 +12265,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         in_cond =
           Enum.map_join(0..(rank - 1)//1, " and ", fn ax ->
-            sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
+            sd = BufferPlan.to_mojo_int(Enum.at(slice_dims, ax))
             "(_c_#{ax} >= _ps_#{ax} and _c_#{ax} < _ps_#{ax} + #{sd})"
           end)
 
@@ -12446,14 +12273,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
           Enum.map(0..(rank - 1)//1, fn ax ->
             ss = Enum.at(slice_strides, ax)
             diff = "(_c_#{ax} - _ps_#{ax})"
-            if SymDim.static_eq?(ss, 1), do: diff, else: "#{diff} * #{SymDim.to_mojo_int(ss)}"
+            if SymDim.static_eq?(ss, 1), do: diff, else: "#{diff} * #{BufferPlan.to_mojo_int(ss)}"
           end)
 
         sl_expr = Enum.join(sl_terms, " + ")
 
         ([
            "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
-           "    if _o < #{SymDim.to_mojo_int(st.size)}:"
+           "    if _o < #{BufferPlan.to_mojo_int(st.size)}:"
          ] ++
            start_decls ++
            coord_decls ++
@@ -12498,7 +12325,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     out_of_place_launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -12560,8 +12387,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
                   @block_1d
                 end
 
-              grid_x = SymDim.to_mojo_int(SymDim.ceil_div(col_items, tpb))
-              inner_e = SymDim.to_mojo_int(inner_size)
+              grid_x = BufferPlan.to_mojo_int(SymDim.ceil_div(col_items, tpb))
+              inner_e = BufferPlan.to_mojo_int(inner_size)
 
               col_decl =
                 if slab_vec4_cols != nil,
@@ -12581,15 +12408,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
                       {nil, :zero}
 
                     true ->
-                      td_e = SymDim.to_mojo_int(od)
-                      sd_e = SymDim.to_mojo_int(sd)
+                      td_e = BufferPlan.to_mojo_int(od)
+                      sd_e = BufferPlan.to_mojo_int(sd)
                       max_s = "max(0, #{td_e} - #{sd_e})"
                       var = "_ps_#{ax}"
 
                       decl =
                         case spec do
                           {:static, v} ->
-                            "        var #{var} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})"
+                            "        var #{var} = min(max(#{BufferPlan.to_mojo_int(v)}, 0), #{max_s})"
 
                           {:dynamic, sid} ->
                             st_type = Map.fetch!(st.dyn_start_types, sid)
@@ -12649,7 +12476,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                       {:var, var} ->
                         if SymDim.static_eq?(os, 1),
                           do: [var],
-                          else: ["(#{var}) * #{SymDim.to_mojo_int(os)}"]
+                          else: ["(#{var}) * #{BufferPlan.to_mojo_int(os)}"]
                     end
                   end)
 
@@ -12670,7 +12497,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 {b, grid_x, tpb, [inner_size]}
               else
                 outer_strides_sl = Types.row_major_strides(List.to_tuple(outer_dims))
-                rows_e = SymDim.to_mojo_int(outer_rows)
+                rows_e = BufferPlan.to_mojo_int(outer_rows)
                 split_os = Enum.at(out_strides, split_ax)
 
                 split_off_expr =
@@ -12681,7 +12508,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     {:var, var} ->
                       if SymDim.static_eq?(split_os, 1),
                         do: var,
-                        else: "(#{var}) * #{SymDim.to_mojo_int(split_os)}"
+                        else: "(#{var}) * #{BufferPlan.to_mojo_int(split_os)}"
                   end
 
                 split_decl =
@@ -12711,7 +12538,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                       expr ->
                         if SymDim.static_eq?(os, 1),
                           do: [expr],
-                          else: ["(#{expr}) * #{SymDim.to_mojo_int(os)}"]
+                          else: ["(#{expr}) * #{BufferPlan.to_mojo_int(os)}"]
                     end
                   end)
 
@@ -12787,13 +12614,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 st.starts
                 |> Enum.with_index()
                 |> Enum.map(fn {spec, ax} ->
-                  td = SymDim.to_mojo_int(Enum.at(out_dims, ax))
-                  sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
+                  td = BufferPlan.to_mojo_int(Enum.at(out_dims, ax))
+                  sd = BufferPlan.to_mojo_int(Enum.at(slice_dims, ax))
                   max_s = "max(0, #{td} - #{sd})"
 
                   case spec do
                     {:static, v} ->
-                      "        var _ps_#{ax} = min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s})"
+                      "        var _ps_#{ax} = min(max(#{BufferPlan.to_mojo_int(v)}, 0), #{max_s})"
 
                     {:dynamic, sid} ->
                       st_type = Map.fetch!(st.dyn_start_types, sid)
@@ -12818,7 +12645,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
                   if SymDim.static_eq?(os, 1),
                     do: coord,
-                    else: "#{coord} * #{SymDim.to_mojo_int(os)}"
+                    else: "#{coord} * #{BufferPlan.to_mojo_int(os)}"
                 end)
 
               dst_expr = Enum.join(dst_terms, " + ")
@@ -12841,14 +12668,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
               b =
                 ([
                    ip_idx_stmt,
-                   "    if _s < #{SymDim.to_mojo_int(slice_size)}:"
+                   "    if _s < #{BufferPlan.to_mojo_int(slice_size)}:"
                  ] ++
                    ip_start_decls ++
                    ip_coord_decls ++
                    [ip_copy_stmt])
                 |> Enum.join("\n")
 
-              {b, SymDim.to_mojo_int(SymDim.ceil_div(ip_work_items, @block_1d)), @block_1d,
+              {b, BufferPlan.to_mojo_int(SymDim.ceil_div(ip_work_items, @block_1d)), @block_1d,
                [slice_size]}
             end
 
@@ -12912,10 +12739,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
         c = Ops.coord_expr("_o", ax, dims, strides)
 
         coord =
-          if MapSet.member?(rev_set, ax), do: "(#{SymDim.to_mojo_int(d)} - 1 - (#{c}))", else: c
+          if MapSet.member?(rev_set, ax),
+            do: "(#{BufferPlan.to_mojo_int(d)} - 1 - (#{c}))",
+            else: c
 
         s = Enum.at(strides, ax)
-        if SymDim.static_eq?(s, 1), do: coord, else: "(#{coord}) * #{SymDim.to_mojo_int(s)}"
+        if SymDim.static_eq?(s, 1), do: coord, else: "(#{coord}) * #{BufferPlan.to_mojo_int(s)}"
       end)
 
     src_expr = if src_terms == [], do: "0", else: Enum.join(src_terms, " + ")
@@ -12923,7 +12752,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       """
           var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _o < #{SymDim.to_mojo_int(st.size)}:
+          if _o < #{BufferPlan.to_mojo_int(st.size)}:
               b_out[unsafe_offset=_o] = b_in[unsafe_offset=#{src_expr}]
       """
       |> String.trim_trailing()
@@ -12947,7 +12776,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -12979,8 +12808,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> Enum.with_index()
           |> Enum.flat_map(fn {{low, _high, interior}, ax} ->
             c = Ops.coord_expr("_o", ax, out_dims, out_strides)
-            in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
-            in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
+            in_d = BufferPlan.to_mojo_int(Enum.at(in_dims, ax))
+            in_s = BufferPlan.to_mojo_int(Enum.at(in_strides, ax))
 
             if interior == 0 do
               [
@@ -13005,7 +12834,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         ([
            "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
-           "    if _o < #{SymDim.to_mojo_int(st.size)}:",
+           "    if _o < #{BufferPlan.to_mojo_int(st.size)}:",
            "        var _in_bounds = True",
            "        var _src_flat = 0"
          ] ++
@@ -13043,7 +12872,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -13056,77 +12885,122 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     sc = Types.mojo_scalar(st.type)
     idx_sc = Types.mojo_scalar(st.indices_type)
-    in_dims = Tuple.to_list(st.input_shape)
-    in_strides = Types.row_major_strides(st.input_shape)
-    k = length(st.axes)
-    rem_axes = Enum.to_list(0..(length(in_dims) - 1)//1) -- st.axes
-    rem_dims = Enum.map(rem_axes, &Enum.at(in_dims, &1))
-    rem_strides = Types.row_major_strides(List.to_tuple(rem_dims))
-    slice_elems = Types.shape_size(List.to_tuple(rem_dims))
+    in_size = Types.shape_size(st.input_shape)
+    zero_lit = Types.format_literal(0, st.type)
 
-    batch_expr =
-      if SymDim.static_eq?(slice_elems, 1),
-        do: "_o",
-        else: "_o // #{SymDim.to_mojo_int(slice_elems)}"
+    {body, params, call_args} =
+      if SymDim.static_eq?(in_size, 0) do
+        empty_body =
+          """
+              var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
+              if _o < #{BufferPlan.to_mojo_int(st.size)}:
+                  b_out[unsafe_offset=_o] = #{zero_lit}
+          """
+          |> String.trim_trailing()
 
-    rem_expr =
-      if rem_axes == [],
-        do: nil,
-        else: "_o % #{SymDim.to_mojo_int(slice_elems)}"
-
-    idx_lines =
-      st.axes
-      |> Enum.with_index()
-      |> Enum.map(fn {ax, j} ->
-        in_d = SymDim.to_mojo_int(Enum.at(in_dims, ax))
-        in_s = SymDim.to_mojo_int(Enum.at(in_strides, ax))
-
-        clamped =
-          Ops.emit_clamped_index(
-            "b_idx[unsafe_offset=_batch * #{k} + #{j}]",
-            st.indices_type,
-            "max(0, #{in_d} - 1)"
+        {p, a} =
+          with_dim_params(
+            ["    b_out: Pointer[#{sc}, MutAnyOrigin],"],
+            [dev_arg(st.out_node, st.type)],
+            empty_body
           )
 
-        "        var _gi_#{j} = #{clamped}\n        _src_flat += _gi_#{j} * #{in_s}"
-      end)
+        {empty_body, p, a}
+      else
+        in_dims = Tuple.to_list(st.input_shape)
+        in_strides = Types.row_major_strides(st.input_shape)
+        k = length(st.axes)
+        rem_axes = Enum.to_list(0..(length(in_dims) - 1)//1) -- st.axes
+        rem_dims = Enum.map(rem_axes, &Enum.at(in_dims, &1))
+        rem_strides = Types.row_major_strides(List.to_tuple(rem_dims))
+        slice_elems = Types.shape_size(List.to_tuple(rem_dims))
 
-    rem_lines =
-      rem_axes
-      |> Enum.with_index()
-      |> Enum.map(fn {ax, r_pos} ->
-        c = Ops.coord_expr("_rem", r_pos, rem_dims, rem_strides)
-        in_s = Enum.at(in_strides, ax)
+        batch_expr =
+          if SymDim.static_eq?(slice_elems, 1),
+            do: "_o",
+            else: "_o // #{BufferPlan.to_mojo_int(slice_elems)}"
 
-        if SymDim.static_eq?(in_s, 1),
-          do: "        _src_flat += #{c}",
-          else: "        _src_flat += (#{c}) * #{SymDim.to_mojo_int(in_s)}"
-      end)
+        rem_expr =
+          if rem_axes == [],
+            do: nil,
+            else: "_o % #{BufferPlan.to_mojo_int(slice_elems)}"
 
-    body =
-      ([
-         "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
-         "    if _o < #{SymDim.to_mojo_int(st.size)}:",
-         "        var _batch = #{batch_expr}",
-         if(rem_expr, do: "        var _rem = #{rem_expr}"),
-         "        var _src_flat = 0"
-       ] ++
-         idx_lines ++
-         rem_lines ++
-         ["        b_out[unsafe_offset=_o] = b_in[unsafe_offset=_src_flat]"])
-      |> Enum.reject(&is_nil/1)
-      |> Enum.join("\n")
+        indent_inner = if SymDim.static_gt?(in_size, 0), do: "        ", else: "            "
 
-    {params, call_args} =
-      with_dim_params(
-        [
-          "    b_in: Pointer[#{sc}, MutAnyOrigin],",
-          "    b_idx: Pointer[#{idx_sc}, MutAnyOrigin],",
-          "    b_out: Pointer[#{sc}, MutAnyOrigin],"
-        ],
-        [dev_arg(st.input, st.type), "d_#{st.indices}", dev_arg(st.out_node, st.type)],
-        body
-      )
+        idx_lines =
+          st.axes
+          |> Enum.with_index()
+          |> Enum.map(fn {ax, j} ->
+            in_d = BufferPlan.to_mojo_int(Enum.at(in_dims, ax))
+            in_s = BufferPlan.to_mojo_int(Enum.at(in_strides, ax))
+
+            clamped =
+              Ops.emit_clamped_index(
+                "b_idx[unsafe_offset=_batch * #{k} + #{j}]",
+                st.indices_type,
+                "max(0, #{in_d} - 1)"
+              )
+
+            "#{indent_inner}var _gi_#{j} = #{clamped}\n#{indent_inner}_src_flat += _gi_#{j} * #{in_s}"
+          end)
+
+        rem_lines =
+          rem_axes
+          |> Enum.with_index()
+          |> Enum.map(fn {ax, r_pos} ->
+            c = Ops.coord_expr("_rem", r_pos, rem_dims, rem_strides)
+            in_s = Enum.at(in_strides, ax)
+
+            if SymDim.static_eq?(in_s, 1),
+              do: "#{indent_inner}_src_flat += #{c}",
+              else: "#{indent_inner}_src_flat += (#{c}) * #{BufferPlan.to_mojo_int(in_s)}"
+          end)
+
+        gather_body =
+          if SymDim.static_gt?(in_size, 0) do
+            ([
+               "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
+               "    if _o < #{BufferPlan.to_mojo_int(st.size)}:",
+               "        var _batch = #{batch_expr}",
+               if(rem_expr, do: "        var _rem = #{rem_expr}"),
+               "        var _src_flat = 0"
+             ] ++
+               idx_lines ++
+               rem_lines ++
+               ["        b_out[unsafe_offset=_o] = b_in[unsafe_offset=_src_flat]"])
+            |> Enum.reject(&is_nil/1)
+            |> Enum.join("\n")
+          else
+            ([
+               "    var _o = Int(block_idx.x * block_dim.x + thread_idx.x)",
+               "    if _o < #{BufferPlan.to_mojo_int(st.size)}:",
+               "        if #{BufferPlan.to_mojo_int(in_size)} <= 0:",
+               "            b_out[unsafe_offset=_o] = #{zero_lit}",
+               "        else:",
+               "            var _batch = #{batch_expr}",
+               if(rem_expr, do: "            var _rem = #{rem_expr}"),
+               "            var _src_flat = 0"
+             ] ++
+               idx_lines ++
+               rem_lines ++
+               ["            b_out[unsafe_offset=_o] = b_in[unsafe_offset=_src_flat]"])
+            |> Enum.reject(&is_nil/1)
+            |> Enum.join("\n")
+          end
+
+        {p, a} =
+          with_dim_params(
+            [
+              "    b_in: Pointer[#{sc}, MutAnyOrigin],",
+              "    b_idx: Pointer[#{idx_sc}, MutAnyOrigin],",
+              "    b_out: Pointer[#{sc}, MutAnyOrigin],"
+            ],
+            [dev_arg(st.input, st.type), "d_#{st.indices}", dev_arg(st.out_node, st.type)],
+            gather_body
+          )
+
+        {gather_body, p, a}
+      end
 
     kernel =
       """
@@ -13137,7 +13011,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -13168,8 +13042,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     acc_bind =
       if f32_atomic? do
-        acc_off = SymDim.to_mojo_int(Map.fetch!(scratch.scatter_offsets, st.id))
-        cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+        acc_off = BufferPlan.to_mojo_int(Map.fetch!(scratch.scatter_offsets, st.id))
+        cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
 
         "        var #{acc_buf} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{acc_off}).unsafe_bitcast[Float32](), #{cnt}, owning=False)"
       else
@@ -13184,7 +13058,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     copy_body =
       """
           var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _o < #{SymDim.to_mojo_int(st.size)}:
+          if _o < #{BufferPlan.to_mojo_int(st.size)}:
               b_out[unsafe_offset=_o] = #{copy_val}
       """
       |> String.trim_trailing()
@@ -13208,7 +13082,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    copy_grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    copy_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     copy_launch_raw =
       "        ctx[].enqueue_function[#{copy_kname}](#{Enum.join(copy_args, ", ")}, grid_dim=#{copy_grid}, block_dim=#{@block_1d})"
@@ -13228,7 +13102,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.map(fn {ax, r_pos} ->
         c = Ops.coord_expr("_r", r_pos, rem_dims, rem_strides)
         s = Enum.at(out_strides, ax)
-        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(s)}"
+        if SymDim.static_eq?(s, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(s)}"
       end)
 
     rem_off = if rem_terms == [], do: "0", else: Enum.join(rem_terms, " + ")
@@ -13245,19 +13119,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
         u_expr =
           if SymDim.static_eq?(slice_elems, 1),
             do: "_t",
-            else: "_t // #{SymDim.to_mojo_int(slice_elems)}"
+            else: "_t // #{BufferPlan.to_mojo_int(slice_elems)}"
 
         r_expr =
           if SymDim.static_eq?(slice_elems, 1),
             do: "0",
-            else: "_t % #{SymDim.to_mojo_int(slice_elems)}"
+            else: "_t % #{BufferPlan.to_mojo_int(slice_elems)}"
 
         idx_lines =
           st.axes
           |> Enum.with_index()
           |> Enum.flat_map(fn {ax, j} ->
-            out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
-            out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+            out_d = BufferPlan.to_mojo_int(Enum.at(out_dims, ax))
+            out_s = BufferPlan.to_mojo_int(Enum.at(out_strides, ax))
 
             {decl, oob_cond} =
               Ops.emit_scatter_index_guard(
@@ -13297,7 +13171,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         body =
           ([
              "    var _t = Int(block_idx.x * block_dim.x + thread_idx.x)",
-             "    if _t < #{SymDim.to_mojo_int(total_updates)}:",
+             "    if _t < #{BufferPlan.to_mojo_int(total_updates)}:",
              "        var _u = #{u_expr}",
              "        var _r = #{r_expr}",
              "        var _ok = True",
@@ -13307,14 +13181,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
              atomic_lines)
           |> Enum.join("\n")
 
-        {body, SymDim.to_mojo_int(SymDim.ceil_div(total_updates, @block_1d)), [total_updates]}
+        {body, BufferPlan.to_mojo_int(SymDim.ceil_div(total_updates, @block_1d)), [total_updates]}
       else
         idx_lines =
           st.axes
           |> Enum.with_index()
           |> Enum.flat_map(fn {ax, j} ->
-            out_d = SymDim.to_mojo_int(Enum.at(out_dims, ax))
-            out_s = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+            out_d = BufferPlan.to_mojo_int(Enum.at(out_dims, ax))
+            out_s = BufferPlan.to_mojo_int(Enum.at(out_strides, ax))
 
             {decl, oob_cond} =
               Ops.emit_scatter_index_guard(
@@ -13337,7 +13211,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         upd_idx =
           if SymDim.static_eq?(slice_elems, 1),
             do: "_u",
-            else: "_u * #{SymDim.to_mojo_int(slice_elems)} + _r"
+            else: "_u * #{BufferPlan.to_mojo_int(slice_elems)} + _r"
 
         write_stmt =
           case st.op do
@@ -13358,9 +13232,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         body =
           ([
              "    var _r = Int(block_idx.x * block_dim.x + thread_idx.x)",
-             "    if _r < #{SymDim.to_mojo_int(slice_elems)}:",
+             "    if _r < #{BufferPlan.to_mojo_int(slice_elems)}:",
              "        var _rem_off = #{rem_off}",
-             "        for _u in range(#{SymDim.to_mojo_int(n_updates)}):",
+             "        for _u in range(#{BufferPlan.to_mojo_int(n_updates)}):",
              "            var _ok = True",
              "            var _base = 0"
            ] ++
@@ -13371,7 +13245,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
              ])
           |> Enum.join("\n")
 
-        {body, SymDim.to_mojo_int(SymDim.ceil_div(slice_elems, @block_1d)),
+        {body, BufferPlan.to_mojo_int(SymDim.ceil_div(slice_elems, @block_1d)),
          [n_updates, slice_elems]}
       end
 
@@ -13442,14 +13316,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
             shifted =
               if ax == axis and not SymDim.static_eq?(axis_offset, 0),
-                do: "(#{c} + #{SymDim.to_mojo_int(axis_offset)})",
+                do: "(#{c} + #{BufferPlan.to_mojo_int(axis_offset)})",
                 else: c
 
             os = Enum.at(out_strides, ax)
 
             if SymDim.static_eq?(os, 1),
               do: shifted,
-              else: "(#{shifted}) * #{SymDim.to_mojo_int(os)}"
+              else: "(#{shifted}) * #{BufferPlan.to_mojo_int(os)}"
           end)
 
         dst_expr = if dst_terms == [], do: "0", else: Enum.join(dst_terms, " + ")
@@ -13458,7 +13332,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         body =
           """
               var _i = Int(block_idx.x * block_dim.x + thread_idx.x)
-              if _i < #{SymDim.to_mojo_int(in_size)}:
+              if _i < #{BufferPlan.to_mojo_int(in_size)}:
                   b_out[unsafe_offset=#{dst_expr}] = #{val_expr}
           """
           |> String.trim_trailing()
@@ -13482,7 +13356,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           """
           |> String.trim_trailing()
 
-        grid = SymDim.to_mojo_int(SymDim.ceil_div(in_size, @block_1d))
+        grid = BufferPlan.to_mojo_int(SymDim.ceil_div(in_size, @block_1d))
 
         launch =
           "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -13528,7 +13402,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     rows = st.rows
     cols = st.cols
-    cols_e = SymDim.to_mojo_int(cols)
+    cols_e = BufferPlan.to_mojo_int(cols)
     in_type = Map.get(st, :input_type, st.type)
     gamma_type = Map.get(st, :gamma_type, st.type)
     gamma_shift = Map.get(st, :gamma_shift, 0.0)
@@ -13662,7 +13536,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows])
 
         {kernel, launch}
@@ -13711,7 +13585,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows])
 
         {kernel, launch}
@@ -13775,7 +13649,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows])
 
         {kernel, launch}
@@ -13820,7 +13694,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows])
 
         {kernel, launch}
@@ -13865,7 +13739,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows, cols])
 
         {kernel, launch}
@@ -13873,7 +13747,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp ln_denom_f32_expr({:static, v}), do: Types.format_literal(v, {:f, 32})
-  defp ln_denom_f32_expr({:sym, expr}), do: "Float32(#{SymDim.to_mojo_int(expr)})"
+  defp ln_denom_f32_expr({:sym, expr}), do: "Float32(#{BufferPlan.to_mojo_int(expr)})"
 
   defp emit_gpu_warp_reduce_sum(val_expr, slot_off, out_var) do
     """
@@ -13892,7 +13766,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     rows = st.rows
     cols = st.cols
-    cols_e = SymDim.to_mojo_int(cols)
+    cols_e = BufferPlan.to_mojo_int(cols)
     in_type = Map.get(st, :input_type, st.type)
     in_sc = Types.mojo_scalar(in_type)
     out_sc = Types.mojo_scalar(st.type)
@@ -14007,7 +13881,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows])
 
         {kernel, launch}
@@ -14065,7 +13939,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows])
 
         {kernel, launch}
@@ -14145,7 +14019,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows])
 
         {kernel, launch}
@@ -14199,7 +14073,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows])
 
         {kernel, launch}
@@ -14251,7 +14125,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows, cols])
 
         {kernel, launch}
@@ -14262,7 +14136,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     rows = st.rows
     cols = st.cols
-    cols_e = SymDim.to_mojo_int(cols)
+    cols_e = BufferPlan.to_mojo_int(cols)
     in_sc = Types.mojo_scalar(st.input_type)
     tgt_sc = Types.mojo_scalar(st.target_type)
     out_sc = Types.mojo_scalar(st.type)
@@ -14440,7 +14314,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     launch =
-      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
       |> guard_launch([rows, cols])
 
     {kernel, launch}
@@ -14450,7 +14324,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     rows = st.rows
     cols = st.cols
-    cols_e = SymDim.to_mojo_int(cols)
+    cols_e = BufferPlan.to_mojo_int(cols)
     in_sc = Types.mojo_scalar(st.input_type)
     idx_sc = Types.mojo_scalar(st.indices_type)
     out_sc = Types.mojo_scalar(st.type)
@@ -14591,7 +14465,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     launch =
-      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
       |> guard_launch([rows, cols])
 
     {kernel, launch}
@@ -14641,7 +14515,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
               if SymDim.static_eq?(cs_st, 1),
                 do: ["(#{coord})"],
-                else: ["((#{coord}) * #{SymDim.to_mojo_int(cs_st)})"]
+                else: ["((#{coord}) * #{BufferPlan.to_mojo_int(cs_st)})"]
             end
         end
       end)
@@ -14662,7 +14536,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     sc = Types.mojo_scalar(st.type)
     half = st.half
     dim = 2 * half
-    rows_e = SymDim.to_mojo_int(st.rows)
+    rows_e = BufferPlan.to_mojo_int(st.rows)
     denom_lit = Types.format_literal(norm_denom, {:f, 32})
     eps_lit = Types.format_literal(st.norm_eps, {:f, 32})
     gamma_id = Map.get(st, :norm_gamma)
@@ -14693,9 +14567,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
           st.scatter_starts
           |> Enum.with_index()
           |> Enum.flat_map(fn {spec, ax} ->
-            td = SymDim.to_mojo_int(Enum.at(out_dims, ax))
-            sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
-            stride = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+            td = BufferPlan.to_mojo_int(Enum.at(out_dims, ax))
+            sd = BufferPlan.to_mojo_int(Enum.at(slice_dims, ax))
+            stride = BufferPlan.to_mojo_int(Enum.at(out_strides, ax))
             max_s = "max(0, #{td} - #{sd})"
 
             case spec do
@@ -14703,7 +14577,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 []
 
               {:static, v} ->
-                ["min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s}) * #{stride}"]
+                ["min(max(#{BufferPlan.to_mojo_int(v)}, 0), #{max_s}) * #{stride}"]
 
               {:dynamic, sid} ->
                 st_type = Map.fetch!(st.scatter_dyn_start_types, sid)
@@ -14902,7 +14776,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.rows, 4))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.rows, 4))
 
     exec_guards = if scatter_target != nil, do: [st.rows, st.size], else: [st.rows]
 
@@ -14932,10 +14806,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     sc = Types.mojo_scalar(st.type)
     half = st.half
-    half_e = SymDim.to_mojo_int(half)
-    dim_e = SymDim.to_mojo_int(SymDim.mul(2, half))
+    half_e = BufferPlan.to_mojo_int(half)
+    dim_e = BufferPlan.to_mojo_int(SymDim.mul(2, half))
     total_pairs = SymDim.mul(st.rows, half)
-    total_pairs_e = SymDim.to_mojo_int(total_pairs)
+    total_pairs_e = BufferPlan.to_mojo_int(total_pairs)
 
     {cos_base_e, cos_last_unit?} =
       rope_cs_index_spec(st.outer_dims, st.cos_shape, st.cos_axes, "_row")
@@ -14984,7 +14858,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             do: f32_load_vec4("b_sin", "_sbase + #{half_e} + _col", st.type),
             else: "_s1"
 
-        grid = SymDim.to_mojo_int(SymDim.ceil_div(vec4_vecs, @block_1d))
+        grid = BufferPlan.to_mojo_int(SymDim.ceil_div(vec4_vecs, @block_1d))
 
         sbase_line =
           if sin_base_e == cos_base_e,
@@ -15072,7 +14946,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             {"_xbase + _col", "_xbase + #{half_e} + _col"}
           end
 
-        grid = SymDim.to_mojo_int(SymDim.ceil_div(total_pairs, @block_1d))
+        grid = BufferPlan.to_mojo_int(SymDim.ceil_div(total_pairs, @block_1d))
 
         sbase_line_s =
           if sin_base_e == cos_base_e,
@@ -15137,8 +15011,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp qkv_in_base_expr(row_var, dim, nil, _off, _heads), do: "#{row_var} * #{dim}"
 
   defp qkv_in_base_expr(row_var, dim, stride, off, heads) do
-    stride_e = SymDim.to_mojo_int(stride)
-    off_str = if SymDim.static_eq?(off, 0), do: "", else: " + #{SymDim.to_mojo_int(off)}"
+    stride_e = BufferPlan.to_mojo_int(stride)
+    off_str = if SymDim.static_eq?(off, 0), do: "", else: " + #{BufferPlan.to_mojo_int(off)}"
 
     cond do
       heads == 1 ->
@@ -15158,8 +15032,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     sc = Types.mojo_scalar(st.type)
     half = st.half
     dim = 2 * half
-    q_rows_e = SymDim.to_mojo_int(st.q_rows)
-    kv_rows_e = SymDim.to_mojo_int(st.k_rows)
+    q_rows_e = BufferPlan.to_mojo_int(st.q_rows)
+    kv_rows_e = BufferPlan.to_mojo_int(st.k_rows)
     total_rows = SymDim.add(st.q_rows, SymDim.mul(2, st.k_rows))
     k_slice_out = Map.get(st, :k_slice_out)
     v_slice_out = Map.get(st, :v_slice_out)
@@ -15193,9 +15067,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       st.scatter_starts
       |> Enum.with_index()
       |> Enum.flat_map(fn {spec, ax} ->
-        td = SymDim.to_mojo_int(Enum.at(out_dims, ax))
-        sd = SymDim.to_mojo_int(Enum.at(slice_dims, ax))
-        stride = SymDim.to_mojo_int(Enum.at(out_strides, ax))
+        td = BufferPlan.to_mojo_int(Enum.at(out_dims, ax))
+        sd = BufferPlan.to_mojo_int(Enum.at(slice_dims, ax))
+        stride = BufferPlan.to_mojo_int(Enum.at(out_strides, ax))
         max_s = "max(0, #{td} - #{sd})"
 
         case spec do
@@ -15203,7 +15077,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             []
 
           {:static, v} ->
-            ["min(max(#{SymDim.to_mojo_int(v)}, 0), #{max_s}) * #{stride}"]
+            ["min(max(#{BufferPlan.to_mojo_int(v)}, 0), #{max_s}) * #{stride}"]
 
           {:dynamic, sid} ->
             st_type = Map.fetch!(st.scatter_dyn_start_types, sid)
@@ -15528,7 +15402,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     q_sbase_e = if q_sin_base_e == q_cos_base_e, do: "_cbase", else: q_sin_base_e
     k_sbase_e = if k_sin_base_e == k_cos_base_e, do: "_cbase", else: k_sin_base_e
-    kv_size_e = SymDim.to_mojo_int(st.kv_size)
+    kv_size_e = BufferPlan.to_mojo_int(st.kv_size)
 
     kv_rows_init =
       if SymDim.static_gt?(st.kv_size, 0),
@@ -15579,7 +15453,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(total_rows, 4))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(total_rows, 4))
 
     copy_k =
       """
@@ -15610,9 +15484,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     in_ids = [st.src | order_inputs_by_appearance(st.nodes, st.extra_inputs)]
     dims = Tuple.to_list(st.shape)
     rows = dims |> Enum.drop(-1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
-    rows_e = SymDim.to_mojo_int(rows)
-    dst_last_e = SymDim.to_mojo_int(st.dst_last)
-    src_last_e = SymDim.to_mojo_int(st.src_last)
+    rows_e = BufferPlan.to_mojo_int(rows)
+    dst_last_e = BufferPlan.to_mojo_int(st.dst_last)
+    src_last_e = BufferPlan.to_mojo_int(st.src_last)
 
     vec4_cols =
       if st.simd? and
@@ -15637,7 +15511,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         @block_1d
       end
 
-    grid_x = SymDim.to_mojo_int(SymDim.ceil_div(col_items, tpb))
+    grid_x = BufferPlan.to_mojo_int(SymDim.ceil_div(col_items, tpb))
 
     base_params =
       Enum.map(in_ids ++ out_nodes, fn id ->
@@ -15667,7 +15541,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             off_expr =
               if SymDim.static_eq?(off, 0),
                 do: "_sbase",
-                else: "_sbase + #{SymDim.to_mojo_int(off)}"
+                else: "_sbase + #{BufferPlan.to_mojo_int(off)}"
 
             if w_str != nil do
               src_type = Map.fetch!(all_nodes, st.src).type
@@ -15793,7 +15667,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_stage_#{st.id}"
     rows = st.rows
     cols = st.cols
-    cols_e = SymDim.to_mojo_int(cols)
+    cols_e = BufferPlan.to_mojo_int(cols)
     in_shape = Map.get(st, :in_shape, st.out_shape)
     in_type = Map.get(st, :input_type, st.type)
     in_sc = Types.mojo_scalar(in_type)
@@ -15829,26 +15703,26 @@ defmodule DarkFlameMaster.Codegen.GPU do
           :batch_col ->
             b = elem(in_shape, 0)
             {:ok, per_batch} = SymDim.div_exact(st.rows, b)
-            "    var _mbase = (_row // #{SymDim.to_mojo_int(per_batch)}) * #{cols_e}"
+            "    var _mbase = (_row // #{BufferPlan.to_mojo_int(per_batch)}) * #{cols_e}"
 
           :batch_seq_col ->
             b = elem(in_shape, 0)
             seq_rows = elem(in_shape, tuple_size(in_shape) - 2)
             {:ok, per_batch} = SymDim.div_exact(st.rows, b)
 
-            "    var _mbase = ((_row // #{SymDim.to_mojo_int(per_batch)}) * #{SymDim.to_mojo_int(seq_rows)} + (_row % #{SymDim.to_mojo_int(seq_rows)})) * #{cols_e}"
+            "    var _mbase = ((_row // #{BufferPlan.to_mojo_int(per_batch)}) * #{BufferPlan.to_mojo_int(seq_rows)} + (_row % #{BufferPlan.to_mojo_int(seq_rows)})) * #{cols_e}"
 
           :head_seq_col ->
             b = elem(in_shape, 0)
             {:ok, per_batch} = SymDim.div_exact(st.rows, b)
-            "    var _mbase = (_row % #{SymDim.to_mojo_int(per_batch)}) * #{cols_e}"
+            "    var _mbase = (_row % #{BufferPlan.to_mojo_int(per_batch)}) * #{cols_e}"
 
           _ ->
             if st.mask_shape == in_shape do
               "    var _mbase = _base"
             else
               seq_rows = elem(in_shape, tuple_size(in_shape) - 2)
-              "    var _mbase = (_row % #{SymDim.to_mojo_int(seq_rows)}) * #{cols_e}"
+              "    var _mbase = (_row % #{BufferPlan.to_mojo_int(seq_rows)}) * #{cols_e}"
             end
         end
       else
@@ -15984,7 +15858,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows])
 
         {kernel, launch}
@@ -16084,7 +15958,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows])
 
         {kernel, launch}
@@ -16183,7 +16057,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         launch =
-          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+          "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
           |> guard_launch([rows, cols])
 
         {kernel, launch}
@@ -16288,7 +16162,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       # https://github.com/modular/modular/issues/7324
       if dynamic_flash_decode_guard?(st, cg_ctx.apple_fb?, cg_ctx.apple_m5_mma?) do
         {_, decode_launch} = emit_gpu_flash_decode(st, scratch, cg_ctx, max_sq_cap: 8)
-        sq_e = SymDim.to_mojo_int(st.seq)
+        sq_e = BufferPlan.to_mojo_int(st.seq)
 
         launch =
           """
@@ -16328,18 +16202,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
     hq_groups = div(h_q, g_warps)
     bh_groups = SymDim.mul(b, hq_groups)
 
-    gx_e = SymDim.to_mojo_int(SymDim.ceil_div(s_q, bm))
+    gx_e = BufferPlan.to_mojo_int(SymDim.ceil_div(s_q, bm))
 
     gy_e =
       if SymDim.static_int?(bh_groups) do
         Integer.to_string(min(bh_groups, 65_535))
       else
-        "min(#{SymDim.to_mojo_int(bh_groups)}, 65535)"
+        "min(#{BufferPlan.to_mojo_int(bh_groups)}, 65535)"
       end
 
-    b_e = SymDim.to_mojo_int(b)
-    sq_e = SymDim.to_mojo_int(s_q)
-    skv_e = SymDim.to_mojo_int(s_kv)
+    b_e = BufferPlan.to_mojo_int(b)
+    sq_e = BufferPlan.to_mojo_int(s_q)
+    skv_e = BufferPlan.to_mojo_int(s_kv)
     bshd_str = if st.layout in [:shd, :bshd], do: "True", else: "False"
     causal_str = if st.mask_kind == :causal, do: "True", else: "False"
 
@@ -16455,7 +16329,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp fa_coord_elem(d) when is_integer(d), do: "Idx[#{d}]"
-  defp fa_coord_elem(d), do: SymDim.to_mojo_int(d)
+  defp fa_coord_elem(d), do: BufferPlan.to_mojo_int(d)
 
   defp fa_mask_setup(st, b, h_q, s_q, s_kv) do
     case st.mask_kind do
@@ -16492,9 +16366,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     s_kv = Map.get(st, :kv_seq, s_q)
     d = st.head_dim
     rows = SymDim.mul(SymDim.mul(b, h_q), s_q)
-    rows_e = SymDim.to_mojo_int(rows)
-    sq_e = SymDim.to_mojo_int(s_q)
-    skv_e = SymDim.to_mojo_int(s_kv)
+    rows_e = BufferPlan.to_mojo_int(rows)
+    sq_e = BufferPlan.to_mojo_int(s_q)
+    skv_e = BufferPlan.to_mojo_int(s_kv)
     bshd_str = if st.layout in [:shd, :bshd], do: "True", else: "False"
     k_tr_str = if Map.get(st, :k_layout) in [:hds, :bhds], do: "True", else: "False"
     has_mask? = st.mask_kind == :kv_mask and not is_nil(Map.get(st, :mask))
@@ -16537,7 +16411,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {mb_s, mh_s, mq_s} =
       if has_bias? do
         {sb, sh, sq, _hd} = fa_bias_strides(Map.get(st, :mask_mode, :full), h_q, s_q, s_kv)
-        {SymDim.to_mojo_int(sb), SymDim.to_mojo_int(sh), SymDim.to_mojo_int(sq)}
+        {BufferPlan.to_mojo_int(sb), BufferPlan.to_mojo_int(sh), BufferPlan.to_mojo_int(sq)}
       else
         {"0", "0", "0"}
       end
@@ -16564,13 +16438,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
             else: rows
 
         slots = SymDim.mul(alloc_rows, max_splits)
-        po_cnt = SymDim.to_mojo_int(SymDim.mul(SymDim.max_one(slots), d))
-        pml_cnt = SymDim.to_mojo_int(SymDim.mul(SymDim.max_one(slots), 2))
+        po_cnt = BufferPlan.to_mojo_int(SymDim.mul(SymDim.max_one(slots), d))
+        pml_cnt = BufferPlan.to_mojo_int(SymDim.mul(SymDim.max_one(slots), 2))
         comb_bd = 256
 
         decls = [
-          "        var _fapo_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(po_off)}).unsafe_bitcast[Float32](), #{po_cnt}, owning=False)",
-          "        var _fapml_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(pml_off)}).unsafe_bitcast[Float32](), #{pml_cnt}, owning=False)"
+          "        var _fapo_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(po_off)}).unsafe_bitcast[Float32](), #{po_cnt}, owning=False)",
+          "        var _fapml_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(pml_off)}).unsafe_bitcast[Float32](), #{pml_cnt}, owning=False)"
         ]
 
         ns_lines =
@@ -16592,7 +16466,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               ]
 
             gqa_grouped? ->
-              bhkv_e = SymDim.to_mojo_int(SymDim.mul(b, h_kv))
+              bhkv_e = BufferPlan.to_mojo_int(SymDim.mul(b, h_kv))
 
               [
                 "        var _rows_#{st.id} = #{rows_e}",
@@ -16635,7 +16509,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     split_launch =
       if gqa_grouped? do
         group = div(h_q, h_kv)
-        bhkv_e = SymDim.to_mojo_int(SymDim.mul(b, h_kv))
+        bhkv_e = BufferPlan.to_mojo_int(SymDim.mul(b, h_kv))
 
         "        ctx[].enqueue_function[_dfm_gpu_flash_decode_gqa_split[#{dt}, #{d}, #{group}, #{bshd_str}, #{has_mask_str}, #{mask_batched_str}, #{causal_str}, #{split_block}]](d_#{st.q}, d_#{st.k}, d_#{st.v}, #{mask_arg}, #{po_arg}, #{pml_arg}, d_#{st.out_node}, Int32(#{h_q}), Int32(#{h_kv}), Int32(#{skv_e}), Int32(_ns_#{st.id}), #{scale_lit}, grid_dim=(#{bhkv_e}, _ns_#{st.id}), block_dim=#{split_block})"
       else
@@ -16660,13 +16534,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
     s_kv = Map.get(st, :kv_seq, s_q)
     d = st.head_dim
     {mask_decl, mask_ctor} = fa_mask_setup(st, b, h_q, s_q, s_kv)
-    qo_layout = SymDim.to_mojo_row_major([b, s_q, h_q, d])
-    kv_layout = SymDim.to_mojo_row_major([b, s_kv, h_kv, d])
-    b_e = SymDim.to_mojo_int(b)
-    sq_e = SymDim.to_mojo_int(s_q)
-    skv_e = SymDim.to_mojo_int(s_kv)
-    hq_e = SymDim.to_mojo_int(h_q)
-    d_e = SymDim.to_mojo_int(d)
+    qo_layout = BufferPlan.to_mojo_row_major([b, s_q, h_q, d])
+    kv_layout = BufferPlan.to_mojo_row_major([b, s_kv, h_kv, d])
+    b_e = BufferPlan.to_mojo_int(b)
+    sq_e = BufferPlan.to_mojo_int(s_q)
+    skv_e = BufferPlan.to_mojo_int(s_kv)
+    hq_e = BufferPlan.to_mojo_int(h_q)
+    d_e = BufferPlan.to_mojo_int(d)
     group_e = Integer.to_string(div(h_q, h_kv))
 
     fa_call =
@@ -16728,22 +16602,22 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kv_total = SymDim.mul(SymDim.mul(SymDim.mul(b, h_kv), s_kv), d)
     {:ok, qo_vecs} = SymDim.div_exact(qo_total, vec_w)
     {:ok, kv_vecs} = SymDim.div_exact(kv_total, vec_w)
-    qo_grid = SymDim.to_mojo_int(SymDim.ceil_div(qo_vecs, @block_1d))
-    kv_grid_vec = SymDim.to_mojo_int(SymDim.ceil_div(kv_vecs, @block_1d))
-    kv_grid_sc = SymDim.to_mojo_int(SymDim.ceil_div(kv_total, @block_1d))
+    qo_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(qo_vecs, @block_1d))
+    kv_grid_vec = BufferPlan.to_mojo_int(SymDim.ceil_div(kv_vecs, @block_1d))
+    kv_grid_sc = BufferPlan.to_mojo_int(SymDim.ceil_div(kv_total, @block_1d))
 
-    qo_cnt = SymDim.to_mojo_int(SymDim.max_one(qo_total))
-    kv_cnt = SymDim.to_mojo_int(SymDim.max_one(kv_total))
-    b_e = SymDim.to_mojo_int(b)
-    sq_e = SymDim.to_mojo_int(s_q)
-    skv_e = SymDim.to_mojo_int(s_kv)
-    hq_e = SymDim.to_mojo_int(h_q)
-    hkv_e = SymDim.to_mojo_int(h_kv)
-    d_e = SymDim.to_mojo_int(d)
+    qo_cnt = BufferPlan.to_mojo_int(SymDim.max_one(qo_total))
+    kv_cnt = BufferPlan.to_mojo_int(SymDim.max_one(kv_total))
+    b_e = BufferPlan.to_mojo_int(b)
+    sq_e = BufferPlan.to_mojo_int(s_q)
+    skv_e = BufferPlan.to_mojo_int(s_kv)
+    hq_e = BufferPlan.to_mojo_int(h_q)
+    hkv_e = BufferPlan.to_mojo_int(h_kv)
+    d_e = BufferPlan.to_mojo_int(d)
     group_e = Integer.to_string(div(h_q, h_kv))
 
-    qo_layout = SymDim.to_mojo_row_major([b, s_q, h_q, d])
-    kv_layout = SymDim.to_mojo_row_major([b, s_kv, h_kv, d])
+    qo_layout = BufferPlan.to_mojo_row_major([b, s_q, h_q, d])
+    kv_layout = BufferPlan.to_mojo_row_major([b, s_kv, h_kv, d])
 
     k_launch =
       if k_layout in [:hsd, :bhsd] do
@@ -16757,10 +16631,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     default_launch =
       [
-        "        var _dfaq_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(q_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)",
-        "        var _dfak_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(k_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)",
-        "        var _dfav_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(v_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)",
-        "        var _dfao_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(o_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)",
+        "        var _dfaq_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(q_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)",
+        "        var _dfak_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(k_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)",
+        "        var _dfav_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(v_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)",
+        "        var _dfao_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(o_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)",
         "        ctx[].enqueue_function[_dfm_gpu_bhsd_to_bshd[#{dt}, #{vec_w}]](d_#{st.q}, _dfaq_#{st.id}, Int32(#{b_e}), Int32(#{hq_e}), Int32(#{sq_e}), Int32(#{d_e}), grid_dim=#{qo_grid}, block_dim=#{@block_1d})",
         k_launch,
         "        ctx[].enqueue_function[_dfm_gpu_bhsd_to_bshd[#{dt}, #{vec_w}]](d_#{st.v}, _dfav_#{st.id}, Int32(#{b_e}), Int32(#{hkv_e}), Int32(#{skv_e}), Int32(#{d_e}), grid_dim=#{kv_grid_vec}, block_dim=#{@block_1d})",
@@ -16820,19 +16694,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
     ss = SymDim.mul(s_q, s_kv)
     sqd = SymDim.mul(s_q, d)
     skvd = SymDim.mul(s_kv, d)
-    b_e = SymDim.to_mojo_int(b)
-    bh_e = SymDim.to_mojo_int(bh)
-    sq_e = SymDim.to_mojo_int(s_q)
-    skv_e = SymDim.to_mojo_int(s_kv)
-    sqd_bytes = SymDim.to_mojo_int(SymDim.mul(sqd, bw))
-    skvd_bytes = SymDim.to_mojo_int(SymDim.mul(skvd, bw))
-    ss_bytes = SymDim.to_mojo_int(SymDim.mul(ss, bw))
-    sqd_cnt = SymDim.to_mojo_int(SymDim.max_one(sqd))
-    skvd_cnt = SymDim.to_mojo_int(SymDim.max_one(skvd))
-    ss_cnt = SymDim.to_mojo_int(SymDim.max_one(ss))
-    hss_cnt = SymDim.to_mojo_int(SymDim.max_one(hss))
-    qo_cnt = SymDim.to_mojo_int(SymDim.max_one(qo_total))
-    kv_cnt = SymDim.to_mojo_int(SymDim.max_one(kv_total))
+    b_e = BufferPlan.to_mojo_int(b)
+    bh_e = BufferPlan.to_mojo_int(bh)
+    sq_e = BufferPlan.to_mojo_int(s_q)
+    skv_e = BufferPlan.to_mojo_int(s_kv)
+    sqd_bytes = BufferPlan.to_mojo_int(SymDim.mul(sqd, bw))
+    skvd_bytes = BufferPlan.to_mojo_int(SymDim.mul(skvd, bw))
+    ss_bytes = BufferPlan.to_mojo_int(SymDim.mul(ss, bw))
+    sqd_cnt = BufferPlan.to_mojo_int(SymDim.max_one(sqd))
+    skvd_cnt = BufferPlan.to_mojo_int(SymDim.max_one(skvd))
+    ss_cnt = BufferPlan.to_mojo_int(SymDim.max_one(ss))
+    hss_cnt = BufferPlan.to_mojo_int(SymDim.max_one(hss))
+    qo_cnt = BufferPlan.to_mojo_int(SymDim.max_one(qo_total))
+    kv_cnt = BufferPlan.to_mojo_int(SymDim.max_one(kv_total))
     vec_w = if rem(d, div(16, bw)) == 0, do: div(16, bw), else: 4
 
     {sm_kernel, sm_launch} =
@@ -16851,15 +16725,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
         %{q: q_off, k: k_off, v: v_off, o: o_off} = fa_offs
         {:ok, qo_vecs} = SymDim.div_exact(qo_total, vec_w)
         {:ok, kv_vecs} = SymDim.div_exact(kv_total, vec_w)
-        qo_grid = SymDim.to_mojo_int(SymDim.ceil_div(qo_vecs, @block_1d))
-        kv_grid = SymDim.to_mojo_int(SymDim.ceil_div(kv_vecs, @block_1d))
+        qo_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(qo_vecs, @block_1d))
+        kv_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(kv_vecs, @block_1d))
 
         pre =
           """
-                  var _dfaq_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(q_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)
-                  var _dfak_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(k_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)
-                  var _dfav_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(v_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)
-                  var _dfao_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(o_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)
+                  var _dfaq_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(q_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)
+                  var _dfak_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(k_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)
+                  var _dfav_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(v_off)}).unsafe_bitcast[#{sc}](), #{kv_cnt}, owning=False)
+                  var _dfao_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(o_off)}).unsafe_bitcast[#{sc}](), #{qo_cnt}, owning=False)
                   ctx[].enqueue_function[_dfm_gpu_bshd_to_bhsd[#{dt}, #{vec_w}]](d_#{st.q}, _dfaq_#{st.id}, Int32(#{b_e}), Int32(#{h_q}), Int32(#{sq_e}), Int32(#{d}), grid_dim=#{qo_grid}, block_dim=#{@block_1d})
                   ctx[].enqueue_function[_dfm_gpu_bshd_to_bhsd[#{dt}, #{vec_w}]](d_#{st.k}, _dfak_#{st.id}, Int32(#{b_e}), Int32(#{h_kv}), Int32(#{skv_e}), Int32(#{d}), grid_dim=#{kv_grid}, block_dim=#{@block_1d})
                   ctx[].enqueue_function[_dfm_gpu_bshd_to_bhsd[#{dt}, #{vec_w}]](d_#{st.v}, _dfav_#{st.id}, Int32(#{b_e}), Int32(#{h_kv}), Int32(#{skv_e}), Int32(#{d}), grid_dim=#{kv_grid}, block_dim=#{@block_1d})
@@ -16918,8 +16792,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       [
         pre_tr_launch,
         """
-                var _dfasc_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(sc_off)}).unsafe_bitcast[#{sc}](), #{hss_cnt}, owning=False)
-                var _dfapr_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{SymDim.to_mojo_int(pr_off)}).unsafe_bitcast[#{sc}](), #{hss_cnt}, owning=False)
+                var _dfasc_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(sc_off)}).unsafe_bitcast[#{sc}](), #{hss_cnt}, owning=False)
+                var _dfapr_#{st.id} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{BufferPlan.to_mojo_int(pr_off)}).unsafe_bitcast[#{sc}](), #{hss_cnt}, owning=False)
                 var _faq_base_#{st.id} = Int(#{q_buf}.unsafe_ptr())
                 var _fak_base_#{st.id} = Int(#{k_buf}.unsafe_ptr())
                 var _fav_base_#{st.id} = Int(#{v_buf}.unsafe_ptr())
@@ -16960,8 +16834,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
     kname = "_gpu_fa_sm_#{id}"
     sc = Types.mojo_scalar(type)
     rows = SymDim.mul(bh, s_q)
-    sq_e = SymDim.to_mojo_int(s_q)
-    skv_e = SymDim.to_mojo_int(s_kv)
+    sq_e = BufferPlan.to_mojo_int(s_q)
+    skv_e = BufferPlan.to_mojo_int(s_kv)
 
     {base_params, base_args} =
       if has_bias? do
@@ -16980,9 +16854,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     mbase_line =
       if has_bias? do
         {sb, sh, sq_s, _hd} = fa_bias_strides(Map.get(st, :mask_mode, :full), st.heads, s_q, s_kv)
-        sb_e = SymDim.to_mojo_int(sb)
-        sh_e = SymDim.to_mojo_int(sh)
-        sqs_e = SymDim.to_mojo_int(sq_s)
+        sb_e = BufferPlan.to_mojo_int(sb)
+        sh_e = BufferPlan.to_mojo_int(sh)
+        sqs_e = BufferPlan.to_mojo_int(sq_s)
 
         "    var _mbase = ((_row // #{sq_e}) // #{st.heads}) * #{sb_e} + ((_row // #{sq_e}) % #{st.heads}) * #{sh_e} + (_row % #{sq_e}) * #{sqs_e}"
       else
@@ -17220,7 +17094,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> String.trim_trailing()
 
     launch =
-      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{SymDim.to_mojo_int(rows)}, block_dim=#{tpb})"
+      "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{BufferPlan.to_mojo_int(rows)}, block_dim=#{tpb})"
 
     {kernel, launch}
   end
@@ -17276,12 +17150,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           SymDim.always_positive?(nbytes) ->
             [
-              "        ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], d_#{oid}.unsafe_ptr().unsafe_bitcast[UInt8](), #{SymDim.to_mojo_int(nbytes)}, owning=False), UInt8(0))"
+              "        ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], d_#{oid}.unsafe_ptr().unsafe_bitcast[UInt8](), #{BufferPlan.to_mojo_int(nbytes)}, owning=False), UInt8(0))"
             ]
 
           true ->
             [
-              "        if #{SymDim.to_mojo_int(nbytes)} > 0:\n            ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], d_#{oid}.unsafe_ptr().unsafe_bitcast[UInt8](), #{SymDim.to_mojo_int(nbytes)}, owning=False), UInt8(0))"
+              "        if #{BufferPlan.to_mojo_int(nbytes)} > 0:\n            ctx[].enqueue_memset(DeviceBuffer[DType.uint8](ctx[], d_#{oid}.unsafe_ptr().unsafe_bitcast[UInt8](), #{BufferPlan.to_mojo_int(nbytes)}, owning=False), UInt8(0))"
             ]
         end
       end)
@@ -17293,7 +17167,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           dt = Types.buffer_dtype(node.type)
 
           cnt =
-            SymDim.to_mojo_int(
+            BufferPlan.to_mojo_int(
               Types.buffer_elem_count(SymDim.max_one(Types.shape_size(node.shape)), node.type)
             )
 
@@ -17352,7 +17226,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
           spec.dynamic_args
           |> Enum.with_index()
           |> Enum.map(fn {arg, idx} ->
-            "            var dyn_#{idx}: Int64 = #{SymDim.to_mojo_i64(arg)}"
+            "            var dyn_#{idx}: Int64 = #{BufferPlan.to_mojo_i64(arg)}"
           end)
 
         raw_launch =
@@ -17379,7 +17253,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         {kernel_def, body}
       else
-        dyn_args = Enum.map(spec.dynamic_args, &SymDim.to_mojo_i64/1)
+        dyn_args = Enum.map(spec.dynamic_args, &BufferPlan.to_mojo_i64/1)
 
         buf_args =
           Enum.map(st.inputs ++ st.outputs, fn nid ->
@@ -17396,7 +17270,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               ""
 
             true ->
-              ", shared_mem_bytes=#{SymDim.to_mojo_int(spec.shared_mem_bytes)}"
+              ", shared_mem_bytes=#{BufferPlan.to_mojo_int(spec.shared_mem_bytes)}"
           end
 
         if scalar_inputs == [] do
@@ -17524,13 +17398,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
   defp format_gpu_dim({:ceil_div, n, d}) do
     expr = SymDim.ceil_div(n, d)
-    {SymDim.to_mojo_int(expr), [expr]}
+    {BufferPlan.to_mojo_int(expr), [expr]}
   end
 
   defp format_gpu_dim({x, y}) do
     ex = normalize_gpu_dim_elem(x)
     ey = normalize_gpu_dim_elem(y)
-    {"(#{SymDim.to_mojo_int(ex)}, #{SymDim.to_mojo_int(ey)})", [ex, ey]}
+    {"(#{BufferPlan.to_mojo_int(ex)}, #{BufferPlan.to_mojo_int(ey)})", [ex, ey]}
   end
 
   defp format_gpu_dim({x, y, z}) do
@@ -17538,13 +17412,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
     ey = normalize_gpu_dim_elem(y)
     ez = normalize_gpu_dim_elem(z)
 
-    {"(#{SymDim.to_mojo_int(ex)}, #{SymDim.to_mojo_int(ey)}, #{SymDim.to_mojo_int(ez)})",
+    {"(#{BufferPlan.to_mojo_int(ex)}, #{BufferPlan.to_mojo_int(ey)}, #{BufferPlan.to_mojo_int(ez)})",
      [ex, ey, ez]}
   end
 
   defp format_gpu_dim(elem) do
     ex = normalize_gpu_dim_elem(elem)
-    {SymDim.to_mojo_int(ex), [ex]}
+    {BufferPlan.to_mojo_int(ex), [ex]}
   end
 
   defp normalize_gpu_dim_elem({:ceil_div, n, d}), do: SymDim.ceil_div(n, d)
@@ -17613,12 +17487,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
       end)
 
     {:ok, n_vecs} = SymDim.div_exact(st.size, @vec_width)
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(n_vecs, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(n_vecs, @block_1d))
 
     body =
       """
           var idx = Int(block_idx.x * block_dim.x + thread_idx.x) * #{@vec_width}
-          if idx < #{SymDim.to_mojo_int(st.size)}:
+          if idx < #{BufferPlan.to_mojo_int(st.size)}:
       #{Enum.join(ext_loads ++ node_stmts ++ store_stmts, "\n")}
       """
       |> String.trim_trailing()
@@ -17690,12 +17564,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
         "        b_#{oid}[unsafe_offset=idx] = v_#{oid}"
       end)
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     body =
       """
           var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if idx < #{SymDim.to_mojo_int(st.size)}:
+          if idx < #{BufferPlan.to_mojo_int(st.size)}:
       #{Enum.join(ext_loads ++ node_stmts ++ store_stmts, "\n")}
       """
       |> String.trim_trailing()
@@ -17900,17 +17774,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
          transpose_b?,
          indent
        ) do
-    m_e = SymDim.to_mojo_int(m)
-    n_e = SymDim.to_mojo_int(n)
-    k_e = SymDim.to_mojo_int(k)
+    m_e = BufferPlan.to_mojo_int(m)
+    n_e = BufferPlan.to_mojo_int(n)
+    k_e = BufferPlan.to_mojo_int(k)
     tb_str = if transpose_b?, do: "True", else: "False"
     b_dims = if transpose_b?, do: [n, k], else: [k, n]
 
     call_8x8 = fn ind ->
       """
-      #{ind}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-      #{ind}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-      #{ind}var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+      #{ind}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+      #{ind}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+      #{ind}var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
       #{ind}enqueue_apple_matmul_8x8[transpose_b=#{tb_str}](_tc_#{id}, _ta_#{id}, _tb_#{id}, #{m_e}, #{n_e}, #{k_e}, ctx[])
       """
       |> String.trim_trailing()
@@ -17966,9 +17840,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         indent
       )
     else
-      m_e = SymDim.to_mojo_int(m)
-      n_e = SymDim.to_mojo_int(n)
-      k_e = SymDim.to_mojo_int(k)
+      m_e = BufferPlan.to_mojo_int(m)
+      n_e = BufferPlan.to_mojo_int(n)
+      k_e = BufferPlan.to_mojo_int(k)
       tb_str = if transpose_b?, do: "True", else: "False"
       b_dims = if transpose_b?, do: [n, k], else: [k, n]
 
@@ -17993,14 +17867,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
       #{indent}comptime if #{arch_is_apple_expr()}:
       #{apple_8x8_body}
       #{indent}elif #{arch_is_nvidia_expr()}:
-      #{indent}    var _ta_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-      #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-      #{indent}    var _tc_#{id} = TileTensor(Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+      #{indent}    var _ta_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+      #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+      #{indent}    var _tc_#{id} = TileTensor(Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
       #{indent}    vendor_blas.matmul[use_tf32=False](ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=#{tb_str})
       #{indent}elif #{arch_is_amd_expr()}:
-      #{indent}    var _ta_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-      #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-      #{indent}    var _tc_#{id} = TileTensor(Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+      #{indent}    var _ta_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+      #{indent}    var _tb_#{id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+      #{indent}    var _tc_#{id} = TileTensor(Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
       #{indent}    ctx[].synchronize()
       #{indent}    vendor_blas.matmul[use_tf32=False](ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=#{tb_str})
       #{indent}else:
@@ -18023,8 +17897,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           {c_prep, c_buf, c_post} =
             case plan.out_trans do
               {1, tr, tc} ->
-                c_off = SymDim.to_mojo_int(Map.fetch!(dot_offs, :c))
-                c_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
+                c_off = BufferPlan.to_mojo_int(Map.fetch!(dot_offs, :c))
+                c_cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
 
                 {
                   [
@@ -18052,8 +17926,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           {a_prep, a_buf} =
             case plan.a_trans do
               {tb, tr, tc} ->
-                a_off = SymDim.to_mojo_int(Map.fetch!(dot_offs, :a))
-                a_cnt = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.lhs_shape)))
+                a_off = BufferPlan.to_mojo_int(Map.fetch!(dot_offs, :a))
+                a_cnt = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.lhs_shape)))
 
                 {
                   [
@@ -18077,8 +17951,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           {b_prep, b_buf} =
             case plan.b_trans do
               {tb, tr, tc} ->
-                b_off = SymDim.to_mojo_int(Map.fetch!(dot_offs, :b))
-                b_cnt = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.rhs_shape)))
+                b_off = BufferPlan.to_mojo_int(Map.fetch!(dot_offs, :b))
+                b_cnt = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.rhs_shape)))
 
                 {
                   [
@@ -18145,15 +18019,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
             tb_bool = if transpose_b?, do: "True", else: "False"
             dispatch_call = "        #{mm_call}"
 
-            m_e = SymDim.to_mojo_int(m)
-            n_e = SymDim.to_mojo_int(n)
-            k_e = SymDim.to_mojo_int(k)
+            m_e = BufferPlan.to_mojo_int(m)
+            n_e = BufferPlan.to_mojo_int(n)
+            k_e = BufferPlan.to_mojo_int(k)
 
             hw_launch =
               """
-                      var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                      var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                      var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                      var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                      var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                      var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
                       if ctx[].api() == "hip":
                           ctx[].synchronize()
               #{dispatch_call}
@@ -18173,9 +18047,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         elif #{arch_is_nvidia_expr()} or #{arch_is_amd_expr()}:
                             if ctx[].api() == "hip":
                                 ctx[].synchronize()
-                            var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                            var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                            var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                            var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                            var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                            var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
                             vendor_blas.matmul(ctx[], _tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})
                         else:
                 #{String.replace(hw_launch, "\n", "\n    ") |> then(&("    " <> &1))}
@@ -18196,9 +18070,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 # https://github.com/modular/modular/issues/7331
                 """
                         comptime if #{arch_is_amd_expr()}:
-                            var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                            var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                            var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                            var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                            var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                            var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
                             ctx[].synchronize()
                             vendor_blas.matmul(ctx[], _tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})
                         else:
@@ -18308,9 +18182,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     Enum.join(
       b_prep ++
         [
-          "#{indent}var _tfa_#{st.id} = TileTensor(Pointer[Scalar[DType.float8_e4m3fn], ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})",
-          "#{indent}var _tfb_#{st.id} = TileTensor(Pointer[Scalar[DType.float8_e4m3fn], ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, k])})",
-          "#{indent}var _tfc_#{st.id} = TileTensor(#{out_buf}, #{SymDim.to_mojo_row_major([m, n])})",
+          "#{indent}var _tfa_#{st.id} = TileTensor(Pointer[Scalar[DType.float8_e4m3fn], ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})",
+          "#{indent}var _tfb_#{st.id} = TileTensor(Pointer[Scalar[DType.float8_e4m3fn], ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([n, k])})",
+          "#{indent}var _tfc_#{st.id} = TileTensor(#{out_buf}, #{BufferPlan.to_mojo_row_major([m, n])})",
           "#{indent}vendor_matmul[transpose_b=True](_tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, ctx[])"
         ],
       "\n"
@@ -18326,18 +18200,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
     in_sc = Types.mojo_scalar(st.lhs_type)
     out_dt = Types.mojo_dtype(st.type)
     offs = Map.fetch!(scratch.fp8_offsets, st.id)
-    a_off = SymDim.to_mojo_int(Map.fetch!(offs, :a))
-    b_off = SymDim.to_mojo_int(Map.fetch!(offs, :b))
+    a_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :a))
+    b_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :b))
     a_sz = Types.shape_size(st.lhs_shape)
     b_sz = Types.shape_size(st.rhs_shape)
-    a_cnt = SymDim.to_mojo_int(SymDim.max_one(a_sz))
-    b_cnt = SymDim.to_mojo_int(SymDim.max_one(b_sz))
-    a_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(a_sz, 4), @block_1d))
-    b_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(b_sz, 4), @block_1d))
-    a_e = SymDim.to_mojo_int(a_sz)
-    b_e = SymDim.to_mojo_int(b_sz)
-    n_e = SymDim.to_mojo_int(n)
-    k_e = SymDim.to_mojo_int(k)
+    a_cnt = BufferPlan.to_mojo_int(SymDim.max_one(a_sz))
+    b_cnt = BufferPlan.to_mojo_int(SymDim.max_one(b_sz))
+    a_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(a_sz, 4), @block_1d))
+    b_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(b_sz, 4), @block_1d))
+    a_e = BufferPlan.to_mojo_int(a_sz)
+    b_e = BufferPlan.to_mojo_int(b_sz)
+    n_e = BufferPlan.to_mojo_int(n)
+    k_e = BufferPlan.to_mojo_int(k)
     sm89_align = if st.lhs_type == {:f8_e4m3fn, 8}, do: sm89_fp8_alignment(n, k), else: :unaligned
 
     launch =
@@ -18385,9 +18259,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
                     var _fb_#{st.id} = DeviceBuffer[DType.float32](ctx[], _sptr.unsafe_offset(#{b_off}).unsafe_bitcast[Float32](), #{b_cnt}, owning=False)
                     ctx[].enqueue_function[_dfm_gpu_fp8_to_f32[#{in_dt}]](d_#{st.lhs}, _fa_#{st.id}, Int64(#{a_e}), grid_dim=#{a_grid}, block_dim=#{@block_1d})
                     ctx[].enqueue_function[_dfm_gpu_fp8_to_f32[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})
-                    var _tfa_#{st.id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                    var _tfb_#{st.id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                    var _tfc_#{st.id} = TileTensor(Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                    var _tfa_#{st.id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                    var _tfb_#{st.id} = TileTensor(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                    var _tfc_#{st.id} = TileTensor(Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
                     comptime if #{arch_is_amd_expr()}:
                         ctx[].synchronize()
                         vendor_blas.matmul(ctx[], _tfc_#{st.id}, _tfa_#{st.id}, _tfb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})
@@ -18457,10 +18331,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
           if st.type == {:f, 16} do
             {[], "d_#{st.out_node}", []}
           else
-            c_off = SymDim.to_mojo_int(Map.fetch!(offs, :c))
-            c_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
-            c_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(st.size, 4), @block_1d))
-            c_e = SymDim.to_mojo_int(st.size)
+            c_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :c))
+            c_cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
+
+            c_grid =
+              BufferPlan.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(st.size, 4), @block_1d))
+
+            c_e = BufferPlan.to_mojo_int(st.size)
 
             out_k =
               if st.type == {:f, 8},
@@ -18509,10 +18386,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
             # On sm_90, MAX's e4m3fn transpose_b=True WGMMA tile writer rejects Float16
             # output (tile_io dtype constraint), while BFloat16 output compiles cleanly.
             # On sm_89, MAX matmul has no native FP8 dispatch; use cuBLASLt vendor_matmul directly.
-            c_off = SymDim.to_mojo_int(Map.fetch!(offs, :c))
-            c_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
-            c_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(st.size, 4), @block_1d))
-            c_e = SymDim.to_mojo_int(st.size)
+            c_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :c))
+            c_cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
+
+            c_grid =
+              BufferPlan.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(st.size, 4), @block_1d))
+
+            c_e = BufferPlan.to_mojo_int(st.size)
 
             out_k_f16 =
               if st.type == {:f, 8},
@@ -18537,11 +18417,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
                           ctx[].enqueue_function[_dfm_gpu_fp8_to_f16[#{in_dt}]](d_#{st.lhs}, _fa_#{st.id}, Int64(#{a_e}), grid_dim=#{a_grid}, block_dim=#{@block_1d})
                           ctx[].enqueue_function[_dfm_gpu_fp8_to_f16[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})
                           comptime if #{arch_is_gfx10_expr()}:
-                              ctx[].enqueue_function[_dfm_apple_gemm_fb[DType.float16, True]](_fa_#{st.id}, _fb_#{st.id}, _fc_#{st.id}, Int64(#{SymDim.to_mojo_int(m)}), Int64(#{SymDim.to_mojo_int(n)}), Int64(#{SymDim.to_mojo_int(k)}), grid_dim=((#{SymDim.to_mojo_int(m)}) * (#{SymDim.to_mojo_int(n)}) + 255) // 256, block_dim=256)
+                              ctx[].enqueue_function[_dfm_apple_gemm_fb[DType.float16, True]](_fa_#{st.id}, _fb_#{st.id}, _fc_#{st.id}, Int64(#{BufferPlan.to_mojo_int(m)}), Int64(#{BufferPlan.to_mojo_int(n)}), Int64(#{BufferPlan.to_mojo_int(k)}), grid_dim=((#{BufferPlan.to_mojo_int(m)}) * (#{BufferPlan.to_mojo_int(n)}) + 255) // 256, block_dim=256)
                           else:
-                              var _tfa_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                              var _tfb_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                              var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
+                              var _tfa_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                              var _tfb_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                              var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{BufferPlan.to_mojo_row_major([m, n])})
                               if ctx[].api() == "hip":
                                   ctx[].synchronize()
                               #{mm_call}
@@ -18617,18 +18497,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
             sm90_body =
               if st.type == {:bf, 16} do
                 """
-                            var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                            var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                            var _tfc_#{st.id} = TileTensor(d_#{st.out_node}, #{SymDim.to_mojo_row_major([m, n])})
+                            var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                            var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                            var _tfc_#{st.id} = TileTensor(d_#{st.out_node}, #{BufferPlan.to_mojo_row_major([m, n])})
                             #{mm_call}
                 """
                 |> String.trim_trailing()
               else
                 """
                             var _fc_#{st.id} = DeviceBuffer[DType.bfloat16](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[BFloat16](), #{c_cnt}, owning=False)
-                            var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                            var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                            var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
+                            var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                            var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                            var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{BufferPlan.to_mojo_row_major([m, n])})
                             #{mm_call}
                             ctx[].enqueue_function[#{out_k_bf16}](_fc_#{st.id}, d_#{st.out_node}, Int64(#{c_e}), grid_dim=#{c_grid}, block_dim=#{@block_1d})
                 """
@@ -18638,9 +18518,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             """
                     comptime if #{native_cond}:
                         var _fc_#{st.id} = DeviceBuffer[DType.float16](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[Float16](), #{c_cnt}, owning=False)
-                        var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                        var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                        var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})
+                        var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                        var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                        var _tfc_#{st.id} = TileTensor(_fc_#{st.id}, #{BufferPlan.to_mojo_row_major([m, n])})
                         if ctx[].api() == "hip":
                             ctx[].synchronize()
                         #{mm_call}
@@ -18669,11 +18549,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
                           ctx[].enqueue_function[_dfm_gpu_fp8_to_f16[#{in_dt}]](d_#{st.lhs}, _fa_#{st.id}, Int64(#{a_e}), grid_dim=#{a_grid}, block_dim=#{@block_1d})
                           ctx[].enqueue_function[_dfm_gpu_fp8_to_f16[#{in_dt}]](d_#{st.rhs}, _fb_#{st.id}, Int64(#{b_e}), grid_dim=#{b_grid}, block_dim=#{@block_1d})
                           comptime if #{arch_is_gfx10_expr()}:
-                              ctx[].enqueue_function[_dfm_apple_gemm_fb[DType.float16, #{if transpose_b?, do: "True", else: "False"}]](_fa_#{st.id}, _fb_#{st.id}, #{c_buf}, Int64(#{SymDim.to_mojo_int(m)}), Int64(#{SymDim.to_mojo_int(n)}), Int64(#{SymDim.to_mojo_int(k)}), grid_dim=((#{SymDim.to_mojo_int(m)}) * (#{SymDim.to_mojo_int(n)}) + 255) // 256, block_dim=256)
+                              ctx[].enqueue_function[_dfm_apple_gemm_fb[DType.float16, #{if transpose_b?, do: "True", else: "False"}]](_fa_#{st.id}, _fb_#{st.id}, #{c_buf}, Int64(#{BufferPlan.to_mojo_int(m)}), Int64(#{BufferPlan.to_mojo_int(n)}), Int64(#{BufferPlan.to_mojo_int(k)}), grid_dim=((#{BufferPlan.to_mojo_int(m)}) * (#{BufferPlan.to_mojo_int(n)}) + 255) // 256, block_dim=256)
                           else:
-                              var _tfa_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                              var _tfb_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                              var _tfc_#{st.id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
+                              var _tfa_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fa_#{st.id}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                              var _tfb_#{st.id} = TileTensor(Pointer[Float16, ImmAnyOrigin](unsafe_from_address=Int(_fb_#{st.id}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                              var _tfc_#{st.id} = TileTensor(#{c_buf}, #{BufferPlan.to_mojo_row_major([m, n])})
                               if ctx[].api() == "hip":
                                   ctx[].synchronize()
                               #{mm_call}
@@ -18704,9 +18584,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             core = [
               """
                       comptime if #{native_cond}:
-                          var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                          var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                          var _tfc_#{st.id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
+                          var _tfa_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.lhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                          var _tfb_#{st.id} = TileTensor(Pointer[#{in_sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{st.rhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                          var _tfc_#{st.id} = TileTensor(#{c_buf}, #{BufferPlan.to_mojo_row_major([m, n])})
                           if ctx[].api() == "hip":
                               ctx[].synchronize()
                           #{mm_call}
@@ -18737,17 +18617,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
     in_dt = Types.mojo_dtype(st.lhs_type)
     out_dt = Types.mojo_dtype(st.type)
     offs = Map.fetch!(scratch.fp8_offsets, st.id)
-    a_off = SymDim.to_mojo_int(Map.fetch!(offs, :a))
-    b_off = SymDim.to_mojo_int(Map.fetch!(offs, :b))
+    a_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :a))
+    b_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :b))
     a_sz = Types.shape_size(st.lhs_shape)
     b_sz = Types.shape_size(st.rhs_shape)
-    a_cnt = SymDim.to_mojo_int(SymDim.max_one(a_sz))
-    b_cnt = SymDim.to_mojo_int(SymDim.max_one(b_sz))
-    a_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(a_sz, 4), @block_1d))
-    b_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(b_sz, 4), @block_1d))
-    a_e = SymDim.to_mojo_int(a_sz)
-    b_e = SymDim.to_mojo_int(b_sz)
-    batch_e = SymDim.to_mojo_int(batch_total)
+    a_cnt = BufferPlan.to_mojo_int(SymDim.max_one(a_sz))
+    b_cnt = BufferPlan.to_mojo_int(SymDim.max_one(b_sz))
+    a_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(a_sz, 4), @block_1d))
+    b_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(b_sz, 4), @block_1d))
+    a_e = BufferPlan.to_mojo_int(a_sz)
+    b_e = BufferPlan.to_mojo_int(b_sz)
+    batch_e = BufferPlan.to_mojo_int(batch_total)
 
     {work_dt, work_sc, work_bw, cast_fn} =
       if st.type == {:f, 32} do
@@ -18756,21 +18636,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
         {"DType.float16", "Float16", 2, "_dfm_gpu_fp8_to_f16"}
       end
 
-    mk_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(m, k)))
-    kn_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(k, n)))
-    mn_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(m, n)))
-    mk_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(m, k), work_bw))
-    kn_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(k, n), work_bw))
-    mn_bytes = SymDim.to_mojo_int(SymDim.mul(SymDim.mul(m, n), work_bw))
+    mk_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.mul(m, k)))
+    kn_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.mul(k, n)))
+    mn_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.mul(m, n)))
+    mk_bytes = BufferPlan.to_mojo_int(SymDim.mul(SymDim.mul(m, k), work_bw))
+    kn_bytes = BufferPlan.to_mojo_int(SymDim.mul(SymDim.mul(k, n), work_bw))
+    mn_bytes = BufferPlan.to_mojo_int(SymDim.mul(SymDim.mul(m, n), work_bw))
 
     {c_decl, c_buf, c_post} =
       if st.type in [{:f, 16}, {:f, 32}] do
         {[], "d_#{st.out_node}", []}
       else
-        c_off = SymDim.to_mojo_int(Map.fetch!(offs, :c))
-        c_cnt = SymDim.to_mojo_int(SymDim.max_one(st.size))
-        c_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(st.size, 4), @block_1d))
-        c_e = SymDim.to_mojo_int(st.size)
+        c_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :c))
+        c_cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.size))
+        c_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(st.size, 4), @block_1d))
+        c_e = BufferPlan.to_mojo_int(st.size)
 
         out_k =
           if st.type == {:f, 8},
@@ -18823,9 +18703,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         if work_dt == "DType.float16" do
           tb_bool = if transpose_b?, do: "True", else: "False"
-          m_e = SymDim.to_mojo_int(m)
-          n_e = SymDim.to_mojo_int(n)
-          k_e = SymDim.to_mojo_int(k)
+          m_e = BufferPlan.to_mojo_int(m)
+          n_e = BufferPlan.to_mojo_int(n)
+          k_e = BufferPlan.to_mojo_int(k)
 
           [
             "        var _ba_#{st.id} = Int(_fa_#{st.id}.unsafe_ptr())",
@@ -18841,10 +18721,10 @@ defmodule DarkFlameMaster.Codegen.GPU do
             "            if ctx[].api() == \"hip\":",
             "                ctx[].synchronize()",
             "            for _bi_#{st.id} in range(#{batch_e}):",
-            "                var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{SymDim.to_mojo_row_major([m, k])})",
-            "                var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{SymDim.to_mojo_row_major(b_dims_2d)})",
+            "                var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{BufferPlan.to_mojo_row_major([m, k])})",
+            "                var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{BufferPlan.to_mojo_row_major(b_dims_2d)})",
             "                var _vc_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], Pointer[#{work_sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)",
-            "                var _tc_#{st.id} = TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})",
+            "                var _tc_#{st.id} = TileTensor(_vc_#{st.id}, #{BufferPlan.to_mojo_row_major([m, n])})",
             "                #{mm_call}"
           ]
         else
@@ -18859,17 +18739,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
             "        comptime if #{arch_is_amd_expr()}:",
             "            ctx[].synchronize()",
             "            for _bi_#{st.id} in range(#{batch_e}):",
-            "                var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{SymDim.to_mojo_row_major([m, k])})",
-            "                var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{SymDim.to_mojo_row_major(b_dims_2d)})",
+            "                var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{BufferPlan.to_mojo_row_major([m, k])})",
+            "                var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{BufferPlan.to_mojo_row_major(b_dims_2d)})",
             "                var _vc_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], Pointer[#{work_sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)",
-            "                var _tc_#{st.id} = TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})",
+            "                var _tc_#{st.id} = TileTensor(_vc_#{st.id}, #{BufferPlan.to_mojo_row_major([m, n])})",
             "                vendor_blas.matmul(ctx[], _tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})",
             "        else:",
             "            for _bi_#{st.id} in range(#{batch_e}):",
-            "                var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{SymDim.to_mojo_row_major([m, k])})",
-            "                var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{SymDim.to_mojo_row_major(b_dims_2d)})",
+            "                var _ta_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes}), #{BufferPlan.to_mojo_row_major([m, k])})",
+            "                var _tb_#{st.id} = TileTensor(Pointer[#{work_sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes}), #{BufferPlan.to_mojo_row_major(b_dims_2d)})",
             "                var _vc_#{st.id} = DeviceBuffer[#{work_dt}](ctx[], Pointer[#{work_sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes}), #{mn_cnt}, owning=False)",
-            "                var _tc_#{st.id} = TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])})",
+            "                var _tc_#{st.id} = TileTensor(_vc_#{st.id}, #{BufferPlan.to_mojo_row_major([m, n])})",
             "                #{mm_call}"
           ]
         end
@@ -18949,9 +18829,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           call_block =
             """
-                    var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                    var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                    var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                    var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                    var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                    var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
                     if ctx[].api() == "hip":
                         ctx[].synchronize()
                     #{mm_call}
@@ -18967,9 +18847,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             dot.type == {:bf, 16} ->
               dt = Types.mojo_dtype(dot.type)
               tb_bool = if transpose_b?, do: "True", else: "False"
-              m_e = SymDim.to_mojo_int(m)
-              n_e = SymDim.to_mojo_int(n)
-              k_e = SymDim.to_mojo_int(k)
+              m_e = BufferPlan.to_mojo_int(m)
+              n_e = BufferPlan.to_mojo_int(n)
+              k_e = BufferPlan.to_mojo_int(k)
               {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
 
               indented_ep =
@@ -18993,9 +18873,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
                         elif #{arch_is_nvidia_expr()} or #{arch_is_amd_expr()}:
                             if ctx[].api() == "hip":
                                 ctx[].synchronize()
-                            var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                            var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                            var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                            var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                            var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                            var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
                             vendor_blas.matmul(ctx[], _tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})
                 #{indented_ep}
                         else:
@@ -19008,9 +18888,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             dot.type == {:f, 16} ->
               dt = Types.mojo_dtype(dot.type)
               tb_bool = if transpose_b?, do: "True", else: "False"
-              m_e = SymDim.to_mojo_int(m)
-              n_e = SymDim.to_mojo_int(n)
-              k_e = SymDim.to_mojo_int(k)
+              m_e = BufferPlan.to_mojo_int(m)
+              n_e = BufferPlan.to_mojo_int(n)
+              k_e = BufferPlan.to_mojo_int(k)
               {ep_kernel, ep_launch} = emit_inplace_epilogue_kernel(st, all_nodes)
 
               indented_ep =
@@ -19054,9 +18934,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
               launch =
                 """
                         comptime if #{arch_is_amd_expr()}:
-                            var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-                            var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims)})
-                            var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+                            var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.lhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+                            var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(d_#{dot.rhs}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims)})
+                            var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
                             ctx[].synchronize()
                             vendor_blas.matmul(ctx[], _tc_#{st.id}, _ta_#{st.id}, _tb_#{st.id}, c_row_major=True, transpose_b=#{tb_bool})
                 #{indented_ep}
@@ -19076,7 +18956,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         {base_kernel, guard_launch(base_launch, [m, n])}
       else
         {ep0_kernel, ep0_launch} = emit_inplace_epilogue_kernel(st, all_nodes, zero_dot?: true)
-        k_e = SymDim.to_mojo_int(k)
+        k_e = BufferPlan.to_mojo_int(k)
 
         combined_kernel =
           [base_kernel, ep0_kernel]
@@ -19155,7 +19035,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         out_type = Map.fetch!(all_nodes, st.out_node).type
 
-        {w, " * #{@vec_width}", SymDim.to_mojo_int(SymDim.ceil_div(n_vecs, @block_1d)), loads,
+        {w, " * #{@vec_width}", BufferPlan.to_mojo_int(SymDim.ceil_div(n_vecs, @block_1d)), loads,
          "        #{emit_vec_store("b_#{st.out_node}", "idx", "v_#{st.out_node}", out_type, @vec_width)}"}
       else
         loads =
@@ -19178,7 +19058,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             "        var v_#{eid} = #{expr}"
           end)
 
-        {nil, "", SymDim.to_mojo_int(SymDim.ceil_div(ep.size, @block_1d)), loads,
+        {nil, "", BufferPlan.to_mojo_int(SymDim.ceil_div(ep.size, @block_1d)), loads,
          "        b_#{st.out_node}[unsafe_offset=idx] = v_#{st.out_node}"}
       end
 
@@ -19191,7 +19071,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       """
           var idx = Int(block_idx.x * block_dim.x + thread_idx.x)#{step_expr}
-          if idx < #{SymDim.to_mojo_int(ep.size)}:
+          if idx < #{BufferPlan.to_mojo_int(ep.size)}:
       #{Enum.join(ext_loads ++ node_stmts, "\n")}
       #{store_stmt}
       """
@@ -19248,8 +19128,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       {a_prep, a_buf} =
         case plan.a_trans do
           {tb, tr, tc} ->
-            a_off = SymDim.to_mojo_int(Map.fetch!(dot_offs, :a))
-            a_cnt = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.lhs_shape)))
+            a_off = BufferPlan.to_mojo_int(Map.fetch!(dot_offs, :a))
+            a_cnt = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.lhs_shape)))
 
             {
               [
@@ -19266,8 +19146,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       {b_prep, b_buf} =
         case plan.b_trans do
           {tb, tr, tc} ->
-            b_off = SymDim.to_mojo_int(Map.fetch!(dot_offs, :b))
-            b_cnt = SymDim.to_mojo_int(SymDim.max_one(Types.shape_size(st.rhs_shape)))
+            b_off = BufferPlan.to_mojo_int(Map.fetch!(dot_offs, :b))
+            b_cnt = BufferPlan.to_mojo_int(SymDim.max_one(Types.shape_size(st.rhs_shape)))
 
             {
               [
@@ -19284,13 +19164,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
       mk = SymDim.mul(m, k)
       kn = SymDim.mul(k, n)
       mn = SymDim.mul(m, n)
-      mk_bytes = SymDim.to_mojo_int(SymDim.mul(mk, bw))
-      kn_bytes = SymDim.to_mojo_int(SymDim.mul(kn, bw))
-      mn_bytes = SymDim.to_mojo_int(SymDim.mul(mn, bw))
-      mk_cnt = SymDim.to_mojo_int(SymDim.max_one(mk))
-      kn_cnt = SymDim.to_mojo_int(SymDim.max_one(kn))
-      mn_cnt = SymDim.to_mojo_int(SymDim.max_one(mn))
-      b_e = SymDim.to_mojo_int(batch_total)
+      mk_bytes = BufferPlan.to_mojo_int(SymDim.mul(mk, bw))
+      kn_bytes = BufferPlan.to_mojo_int(SymDim.mul(kn, bw))
+      mn_bytes = BufferPlan.to_mojo_int(SymDim.mul(mn, bw))
+      mk_cnt = BufferPlan.to_mojo_int(SymDim.max_one(mk))
+      kn_cnt = BufferPlan.to_mojo_int(SymDim.max_one(kn))
+      mn_cnt = BufferPlan.to_mojo_int(SymDim.max_one(mn))
+      b_e = BufferPlan.to_mojo_int(batch_total)
 
       apple_loop_block = fn indent ->
         mm_call =
@@ -19324,9 +19204,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
       loop_mm_call =
         if transpose_b?,
           do:
-            "matmul[transpose_b=True](TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)}), ctx[])",
+            "matmul[transpose_b=True](TileTensor(_vc_#{st.id}, #{BufferPlan.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{BufferPlan.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{BufferPlan.to_mojo_row_major(b_dims_2d)}), ctx[])",
           else:
-            "matmul(TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)}), ctx[])"
+            "matmul(TileTensor(_vc_#{st.id}, #{BufferPlan.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{BufferPlan.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{BufferPlan.to_mojo_row_major(b_dims_2d)}), ctx[])"
 
       loop_block = fn indent ->
         """
@@ -19354,9 +19234,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
         """
         #{indent}if ctx[].api() == "hip":
         #{indent}    ctx[].synchronize()
-        #{indent}var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, m, k])})
-        #{indent}var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major(b_dims_3d)})
-        #{indent}var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{SymDim.to_mojo_row_major([batch_total, m, n])})
+        #{indent}var _ta_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([batch_total, m, k])})
+        #{indent}var _tb_#{st.id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major(b_dims_3d)})
+        #{indent}var _tc_#{st.id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(d_#{st.out_node}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([batch_total, m, n])})
         #{indent}#{bmm_call}
         """
         |> String.trim_trailing()
@@ -19392,9 +19272,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
       gfx10_loop_block = fn indent ->
         if st.type in [{:f, 16}, {:bf, 16}] do
-          m_e = SymDim.to_mojo_int(m)
-          n_e = SymDim.to_mojo_int(n)
-          k_e = SymDim.to_mojo_int(k)
+          m_e = BufferPlan.to_mojo_int(m)
+          n_e = BufferPlan.to_mojo_int(n)
+          k_e = BufferPlan.to_mojo_int(k)
           tb_str = if transpose_b?, do: "True", else: "False"
 
           """
@@ -19426,7 +19306,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         #{indent}    var _va_#{st.id} = Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=_ba_#{st.id} + _bi_#{st.id} * #{mk_bytes})
         #{indent}    var _vb_#{st.id} = Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=_bb_#{st.id} + _bi_#{st.id} * #{kn_bytes})
         #{indent}    var _vc_#{st.id} = Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=_bc_#{st.id} + _bi_#{st.id} * #{mn_bytes})
-        #{indent}    vendor_blas.matmul(ctx[], TileTensor(_vc_#{st.id}, #{SymDim.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{SymDim.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{SymDim.to_mojo_row_major(b_dims_2d)}), c_row_major=True, transpose_b=#{tb_bool})
+        #{indent}    vendor_blas.matmul(ctx[], TileTensor(_vc_#{st.id}, #{BufferPlan.to_mojo_row_major([m, n])}), TileTensor(_va_#{st.id}, #{BufferPlan.to_mojo_row_major([m, k])}), TileTensor(_vb_#{st.id}, #{BufferPlan.to_mojo_row_major(b_dims_2d)}), c_row_major=True, transpose_b=#{tb_bool})
         """
         |> String.trim_trailing()
       end
@@ -19514,9 +19394,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     sc = Types.mojo_scalar(st.type)
     acc_type = Types.compute_type(st.type)
     zero = Types.format_literal(0, acc_type)
-    m_e = SymDim.to_mojo_int(m)
-    k_e = SymDim.to_mojo_int(k)
-    n_e = SymDim.to_mojo_int(n)
+    m_e = BufferPlan.to_mojo_int(m)
+    k_e = BufferPlan.to_mojo_int(k)
+    n_e = BufferPlan.to_mojo_int(n)
     a_val = Types.to_compute("a[unsafe_offset=a_row + kk]", st.type)
 
     b_off = if transpose_b?, do: "col * #{k_e} + kk", else: "kk * #{n_e} + col"
@@ -19559,8 +19439,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    gx = SymDim.to_mojo_int(SymDim.ceil_div(n, @tile_2d))
-    gy = "min(#{SymDim.to_mojo_int(SymDim.ceil_div(m, @tile_2d))}, 65535)"
+    gx = BufferPlan.to_mojo_int(SymDim.ceil_div(n, @tile_2d))
+    gy = "min(#{BufferPlan.to_mojo_int(SymDim.ceil_div(m, @tile_2d))}, 65535)"
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=(#{gx}, #{gy}), block_dim=(#{@tile_2d}, #{@tile_2d}))"
@@ -19582,13 +19462,13 @@ defmodule DarkFlameMaster.Codegen.GPU do
     sc = Types.mojo_scalar(st.type)
     acc_type = Types.compute_type(st.type)
     zero = Types.format_literal(0, acc_type)
-    b_e = SymDim.to_mojo_int(batch_total)
-    m_e = SymDim.to_mojo_int(m)
-    k_e = SymDim.to_mojo_int(k)
-    n_e = SymDim.to_mojo_int(n)
-    mk_e = SymDim.to_mojo_int(SymDim.mul(m, k))
-    kn_e = SymDim.to_mojo_int(SymDim.mul(k, n))
-    mn_e = SymDim.to_mojo_int(SymDim.mul(m, n))
+    b_e = BufferPlan.to_mojo_int(batch_total)
+    m_e = BufferPlan.to_mojo_int(m)
+    k_e = BufferPlan.to_mojo_int(k)
+    n_e = BufferPlan.to_mojo_int(n)
+    mk_e = BufferPlan.to_mojo_int(SymDim.mul(m, k))
+    kn_e = BufferPlan.to_mojo_int(SymDim.mul(k, n))
+    mn_e = BufferPlan.to_mojo_int(SymDim.mul(m, n))
     a_val = Types.to_compute("a[unsafe_offset=a_row + kk]", st.type)
 
     b_off = if transpose_b?, do: "b_base + col * #{k_e} + kk", else: "b_base + kk * #{n_e} + col"
@@ -19636,8 +19516,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    gx = SymDim.to_mojo_int(SymDim.ceil_div(n, @tile_2d))
-    gy = "min(#{SymDim.to_mojo_int(SymDim.ceil_div(m, @tile_2d))}, 65535)"
+    gx = BufferPlan.to_mojo_int(SymDim.ceil_div(n, @tile_2d))
+    gy = "min(#{BufferPlan.to_mojo_int(SymDim.ceil_div(m, @tile_2d))}, 65535)"
     gz = "min(#{b_e}, 65535)"
 
     launch =
@@ -19667,7 +19547,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     term = fn idx_var, ax, dims, strides, ts ->
       c = Ops.coord_expr(idx_var, ax, dims, strides)
-      if SymDim.static_eq?(ts, 1), do: c, else: "(#{c}) * #{SymDim.to_mojo_int(ts)}"
+      if SymDim.static_eq?(ts, 1), do: c, else: "(#{c}) * #{BufferPlan.to_mojo_int(ts)}"
     end
 
     lhs_base_terms =
@@ -19712,11 +19592,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
     body =
       """
           var _o = Int(block_idx.x * block_dim.x + thread_idx.x)
-          if _o < #{SymDim.to_mojo_int(st.size)}:
+          if _o < #{BufferPlan.to_mojo_int(st.size)}:
               var _l_base = #{join.(lhs_base_terms)}
               var _r_base = #{join.(rhs_base_terms)}
               var _acc = #{zero}
-              for _k in range(#{SymDim.to_mojo_int(c_size)}):
+              for _k in range(#{BufferPlan.to_mojo_int(c_size)}):
                   _acc = _acc + #{l_val} * #{r_val}
               c[unsafe_offset=_o] = #{c_val}
       """
@@ -19746,7 +19626,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
       """
       |> String.trim_trailing()
 
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(st.size, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[#{kname}](#{Enum.join(call_args, ", ")}, grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -19821,12 +19701,56 @@ defmodule DarkFlameMaster.Codegen.GPU do
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
-    step_copies =
+    alias_map = Map.fetch!(scratch, :alias_map)
+    swap_offsets = Map.fetch!(scratch, :while_swap_offsets)
+
+    war_srcs =
+      st
+      |> BufferPlan.while_war_conflicts(alias_map)
+      |> Enum.reject(fn src_id ->
+        node = Map.fetch!(all_nodes, src_id)
+        SymDim.static_eq?(Types.shape_size(node.shape), 0)
+      end)
+
+    war_set = MapSet.new(war_srcs)
+
+    stage_decls =
+      Enum.map(war_srcs, fn src_id ->
+        node = Map.fetch!(all_nodes, src_id)
+        size = Types.shape_size(node.shape)
+        dt = Types.buffer_dtype(node.type)
+        sc = Types.buffer_scalar(node.type)
+        cnt = BufferPlan.to_mojo_int(Types.buffer_elem_count(SymDim.max_one(size), node.type))
+        off = BufferPlan.to_mojo_int(Map.fetch!(swap_offsets, {st.id, src_id}))
+        buf = "_wswap_#{st.id}_#{src_id}"
+
+        decl =
+          "        var #{buf} = DeviceBuffer[#{dt}](ctx[], _sptr.unsafe_offset(#{off}).unsafe_bitcast[#{sc}](), #{cnt}, owning=False)"
+
+        copy = emit_gpu_d2d_copy_vars("d_#{src_id}", buf, size)
+        decl <> "\n" <> copy
+      end)
+
+    step_copy_lines =
       Enum.zip(st.body_sub.output_ids, st.state_ids)
       |> Enum.map(fn {bout_id, sid} ->
         node = Map.fetch!(all_nodes, sid)
-        emit_gpu_d2d_copy(bout_id, sid, Types.shape_size(node.shape))
+        size = Types.shape_size(node.shape)
+
+        cond do
+          bout_id == sid ->
+            ""
+
+          MapSet.member?(war_set, bout_id) ->
+            emit_gpu_d2d_copy_vars("_wswap_#{st.id}_#{bout_id}", "d_#{sid}", size)
+
+          true ->
+            emit_gpu_d2d_copy(bout_id, sid, size)
+        end
       end)
+
+    step_copies =
+      (stage_decls ++ step_copy_lines)
       |> Enum.reject(&(&1 == ""))
       |> Enum.join("\n")
 
@@ -19942,10 +19866,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_gpu_d2d_copy(same_id, same_id, _size), do: ""
 
   defp emit_gpu_d2d_copy(src_id, dst_id, size) do
+    emit_gpu_d2d_copy_vars("d_#{src_id}", "d_#{dst_id}", size)
+  end
+
+  defp emit_gpu_d2d_copy_vars(same, same, _size), do: ""
+
+  defp emit_gpu_d2d_copy_vars(src_var, dst_var, size) do
     if SymDim.static_eq?(size, 0) do
       ""
     else
-      "        d_#{dst_id}.enqueue_copy_from(d_#{src_id})"
+      "        #{dst_var}.enqueue_copy_from(#{src_var})"
       |> guard_launch([size])
     end
   end
@@ -20168,7 +20098,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     do: Integer.to_string(gather_qmm_gpu_crossover(e))
 
   defp gather_qmm_gpu_crossover_mojo(e),
-    do: "min(192, max(32, (3 * (#{SymDim.to_mojo_int(e)})) // 2))"
+    do: "min(192, max(32, (3 * (#{BufferPlan.to_mojo_int(e)})) // 2))"
 
   defp gather_quant_matmul_uses_grouped?(st) do
     not SymDim.static_eq?(st.size, 0) and
@@ -20404,10 +20334,22 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {root, elem_offset, total_elems}
   end
 
-  defp do_resolve_alias_slice(id, acc_off, slice_alias_map) do
+  defp do_resolve_alias_slice(id, acc_off, slice_alias_map, visited \\ MapSet.new()) do
+    if MapSet.member?(visited, id) do
+      raise ArgumentError, "cyclic view_alias map detected in slice resolution at node #{id}"
+    end
+
     case Map.get(slice_alias_map, id) do
-      nil -> {id, acc_off}
-      {src, off} -> do_resolve_alias_slice(src, SymDim.add(acc_off, off), slice_alias_map)
+      nil ->
+        {id, acc_off}
+
+      {src, off} ->
+        do_resolve_alias_slice(
+          src,
+          SymDim.add(acc_off, off),
+          slice_alias_map,
+          MapSet.put(visited, id)
+        )
     end
   end
 
@@ -20586,38 +20528,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp collect_stage_quant_intervals(
-         {:cond, st},
-         idx,
-         apple_m5_mma?,
-         cuda_sm80_mma?,
-         cuda_sm90?,
-         _moe_sort_plan
-       ) do
-    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
-
-    Enum.flat_map(subs, fn sub ->
-      Enum.flat_map(
-        sub.stages,
-        &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, cuda_sm80_mma?, cuda_sm90?, %{})
-      )
-    end)
-  end
-
-  defp collect_stage_quant_intervals(
-         {:while, st},
-         idx,
-         apple_m5_mma?,
-         cuda_sm80_mma?,
-         cuda_sm90?,
-         _moe_sort_plan
-       ) do
-    Enum.flat_map(
-      st.cond_sub.stages ++ st.body_sub.stages,
-      &collect_stage_quant_intervals(&1, idx, apple_m5_mma?, cuda_sm80_mma?, cuda_sm90?, %{})
-    )
-  end
-
-  defp collect_stage_quant_intervals(
          _stage,
          _idx,
          _apple_m5_mma?,
@@ -20631,11 +20541,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
     dt = Types.mojo_dtype(st.type)
     has_bias = if st.mode == :affine, do: "True", else: "False"
     b_buf = if st.biases_node, do: "d_#{st.biases_node}", else: "d_#{st.scales_node}"
-    rows_e = SymDim.to_mojo_int(st.rows)
-    k_e = SymDim.to_mojo_int(st.k)
+    rows_e = BufferPlan.to_mojo_int(st.rows)
+    k_e = BufferPlan.to_mojo_int(st.k)
     num_groups = SymDim.floor_div(st.k, st.group_size)
     total_groups = SymDim.mul(st.rows, num_groups)
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(total_groups, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(total_groups, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[_dfm_gpu_quant_quantize[#{dt}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.input}, d_#{st.packed_node}, d_#{st.scales_node}, #{b_buf}, Int32(#{rows_e}), Int32(#{k_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -20648,11 +20558,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
     dt = Types.mojo_dtype(st.type)
     has_bias = if st.mode == :affine, do: "True", else: "False"
     b_buf = if st.biases, do: "d_#{st.biases}", else: "d_#{st.scales}"
-    rows_e = SymDim.to_mojo_int(st.rows)
-    k_e = SymDim.to_mojo_int(st.k)
+    rows_e = BufferPlan.to_mojo_int(st.rows)
+    k_e = BufferPlan.to_mojo_int(st.k)
     k_chunks = SymDim.floor_div(st.k, 16)
     total_chunks = SymDim.mul(st.rows, k_chunks)
-    grid = SymDim.to_mojo_int(SymDim.ceil_div(total_chunks, @block_1d))
+    grid = BufferPlan.to_mojo_int(SymDim.ceil_div(total_chunks, @block_1d))
 
     launch =
       "        ctx[].enqueue_function[_dfm_gpu_quant_dequantize[#{dt}, #{dt}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.packed}, d_#{st.scales}, #{b_buf}, d_#{st.out_node}, Int32(0), Int32(#{rows_e}), Int32(#{k_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
@@ -20671,9 +20581,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     has_res = if res_id, do: "True", else: "False"
     res_buf = if res_id, do: "d_#{res_id}", else: "d_#{st.out_node}"
     gemv_fn = if st.bits == 4, do: "_dfm_gpu_qmm_gemv_w4", else: "_dfm_gpu_qmm_gemv_w8"
-    m_e = SymDim.to_mojo_int(st.m)
-    n_e = SymDim.to_mojo_int(st.n)
-    k_e = SymDim.to_mojo_int(st.k)
+    m_e = BufferPlan.to_mojo_int(st.m)
+    n_e = BufferPlan.to_mojo_int(st.n)
+    k_e = BufferPlan.to_mojo_int(st.k)
 
     cuda_sm90? = Map.get(cg_ctx, :cuda_sm90?, false)
 
@@ -20763,9 +20673,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     res_id = Map.get(st, :residual)
     has_res = if res_id, do: "True", else: "False"
     res_buf = if res_id, do: "d_#{res_id}", else: "d_#{st.out_node}"
-    m_e = SymDim.to_mojo_int(st.m)
-    n_e = SymDim.to_mojo_int(st.n)
-    k_e = SymDim.to_mojo_int(st.k)
+    m_e = BufferPlan.to_mojo_int(st.m)
+    n_e = BufferPlan.to_mojo_int(st.n)
+    k_e = BufferPlan.to_mojo_int(st.k)
 
     cond do
       quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) ->
@@ -20785,14 +20695,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
           {:static, bm, bn, bk, stages, sk} ->
             offs = Map.fetch!(scratch.quant_offsets, st.id)
-            sk_off = SymDim.to_mojo_int(Map.fetch!(offs, :sk_part))
+            sk_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :sk_part))
             mn = SymDim.mul(st.m, st.n)
-            sk_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(mn, sk)))
-            mn_e = SymDim.to_mojo_int(mn)
+            sk_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.mul(mn, sk)))
+            mn_e = BufferPlan.to_mojo_int(mn)
             gx_e = "((#{n_e}) + #{bn - 1}) // #{bn}"
             gy_e = "min(((#{m_e}) + #{bm - 1}) // #{bm}, 65535)"
             bdim = div(bn, 16) * 32
-            red_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(mn, 4), @block_1d))
+            red_grid = BufferPlan.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(mn, 4), @block_1d))
 
             """
             #{indent}var _qsk_#{st.id} = DeviceBuffer[DType.uint32](ctx[], _sptr.unsafe_offset(#{sk_off}).unsafe_bitcast[UInt32](), #{sk_cnt}, owning=False)
@@ -20827,21 +20737,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
       true ->
         offs = Map.fetch!(scratch.quant_offsets, st.id)
-        w_off = SymDim.to_mojo_int(Map.fetch!(offs, :w_deq))
+        w_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :w_deq))
 
         case quant_matmul_chunk_plan(st) do
           :single ->
-            w_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.mul(st.n, st.k)))
+            w_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.mul(st.n, st.k)))
             k_chunks = SymDim.floor_div(st.k, 16)
-            deq_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.mul(st.n, k_chunks), @block_1d))
+
+            deq_grid =
+              BufferPlan.to_mojo_int(SymDim.ceil_div(SymDim.mul(st.n, k_chunks), @block_1d))
 
             {mm_dst, c_decl, add_launch} =
               if res_id != nil do
-                c_off = SymDim.to_mojo_int(Map.fetch!(offs, :c_tmp))
+                c_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :c_tmp))
                 mn = SymDim.mul(st.m, st.n)
-                c_cnt = SymDim.to_mojo_int(SymDim.max_one(mn))
-                mn_e = SymDim.to_mojo_int(mn)
-                add_grid = SymDim.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(mn, 4), @block_1d))
+                c_cnt = BufferPlan.to_mojo_int(SymDim.max_one(mn))
+                mn_e = BufferPlan.to_mojo_int(mn)
+
+                add_grid =
+                  BufferPlan.to_mojo_int(SymDim.ceil_div(SymDim.ceil_div(mn, 4), @block_1d))
 
                 {
                   "_qc_#{st.id}",
@@ -20877,7 +20791,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             |> String.trim_trailing()
 
           {:chunked, n_chunk} ->
-            c_off = SymDim.to_mojo_int(Map.fetch!(offs, :c_tile))
+            c_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :c_tile))
             k_chunks = div(st.k, 16)
             m_coord = if is_integer(st.m), do: "Idx[#{st.m}]", else: m_e
             ind2 = indent <> "    "
@@ -20968,18 +20882,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
           """
           #{indent}if ctx[].api() == "hip":
           #{indent}    ctx[].synchronize()
-          #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-          #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, k])})
-          #{indent}var _tc_#{id} = TileTensor(#{c_buf}, #{SymDim.to_mojo_row_major([m, n])})
+          #{indent}var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+          #{indent}var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([n, k])})
+          #{indent}var _tc_#{id} = TileTensor(#{c_buf}, #{BufferPlan.to_mojo_row_major([m, n])})
           #{indent}#{mm_call}
           """
           |> String.trim_trailing()
 
         cond do
           type == {:bf, 16} ->
-            m_e = SymDim.to_mojo_int(m)
-            n_e = SymDim.to_mojo_int(n)
-            k_e = SymDim.to_mojo_int(k)
+            m_e = BufferPlan.to_mojo_int(m)
+            n_e = BufferPlan.to_mojo_int(n)
+            k_e = BufferPlan.to_mojo_int(k)
 
             # Workaround for Mojo 1.3.0 CUDA bf16 linalg.matmul bugs (#7965, #7165, #6883)
             # and AMD gfx942 bf16 gemv_split_k LLVM fdot2 ISel crash:
@@ -20990,9 +20904,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             #{indent}elif #{arch_is_nvidia_expr()} or #{arch_is_amd_expr()}:
             #{indent}    if ctx[].api() == "hip":
             #{indent}        ctx[].synchronize()
-            #{indent}    var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-            #{indent}    var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, k])})
-            #{indent}    var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+            #{indent}    var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+            #{indent}    var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([n, k])})
+            #{indent}    var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
             #{indent}    vendor_blas.matmul(ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=True)
             #{indent}else:
             #{String.replace(hw_mm, "\n", "\n    ") |> then(&("    " <> &1))}
@@ -21000,9 +20914,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             |> String.trim_trailing()
 
           type == {:f, 16} ->
-            m_e = SymDim.to_mojo_int(m)
-            n_e = SymDim.to_mojo_int(n)
-            k_e = SymDim.to_mojo_int(k)
+            m_e = BufferPlan.to_mojo_int(m)
+            n_e = BufferPlan.to_mojo_int(n)
+            k_e = BufferPlan.to_mojo_int(k)
 
             """
             #{indent}comptime if #{arch_is_gfx10_expr()}:
@@ -21018,9 +20932,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
             """
             #{indent}comptime if #{arch_is_amd_expr()}:
             #{indent}    ctx[].synchronize()
-            #{indent}    var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, k])})
-            #{indent}    var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([n, k])})
-            #{indent}    var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{SymDim.to_mojo_row_major([m, n])})
+            #{indent}    var _ta_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{a_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, k])})
+            #{indent}    var _tb_#{id} = TileTensor(Pointer[#{sc}, ImmAnyOrigin](unsafe_from_address=Int(#{b_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([n, k])})
+            #{indent}    var _tc_#{id} = TileTensor(Pointer[#{sc}, MutAnyOrigin](unsafe_from_address=Int(#{c_buf}.unsafe_ptr())), #{BufferPlan.to_mojo_row_major([m, n])})
             #{indent}    vendor_blas.matmul(ctx[], _tc_#{id}, _ta_#{id}, _tb_#{id}, c_row_major=True, transpose_b=True)
             #{indent}else:
             #{String.replace(hw_mm, "\n", "\n    ") |> then(&("    " <> &1))}
@@ -21170,12 +21084,12 @@ defmodule DarkFlameMaster.Codegen.GPU do
     b_buf = if st.biases, do: "d_#{st.biases}", else: "d_#{st.scales}"
     l_buf = if st.lhs_indices, do: "d_#{st.lhs_indices}", else: "d_#{st.rhs_indices}"
 
-    pairs_e = SymDim.to_mojo_int(st.pairs)
-    e_e = SymDim.to_mojo_int(st.e)
-    n_e = SymDim.to_mojo_int(st.n)
-    k_e = SymDim.to_mojo_int(st.k)
-    m_lhs_e = SymDim.to_mojo_int(st.m_lhs)
-    t_dim_e = SymDim.to_mojo_int(st.t_dim)
+    pairs_e = BufferPlan.to_mojo_int(st.pairs)
+    e_e = BufferPlan.to_mojo_int(st.e)
+    n_e = BufferPlan.to_mojo_int(st.n)
+    k_e = BufferPlan.to_mojo_int(st.k)
+    m_lhs_e = BufferPlan.to_mojo_int(st.m_lhs)
+    t_dim_e = BufferPlan.to_mojo_int(st.t_dim)
 
     out_dims = [st.pairs, st.n]
 
@@ -21205,18 +21119,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     sort_only_call = fn p_expr, indent ->
       offs = Map.fetch!(scratch.quant_offsets, leader_id)
-      off_off = SymDim.to_mojo_int(Map.fetch!(offs, :offsets))
-      sp_off = SymDim.to_mojo_int(Map.fetch!(offs, :sorted_pairs))
-      cnt_off = SymDim.to_mojo_int(Map.fetch!(offs, :counts))
-      off_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.add(st.e, 3)))
-      sp_cnt = SymDim.to_mojo_int(SymDim.max_one(st.pairs))
-      cnt_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.add(st.e, 1)))
+      off_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :offsets))
+      sp_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :sorted_pairs))
+      cnt_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :counts))
+      off_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.add(st.e, 3)))
+      sp_cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.pairs))
+      cnt_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.add(st.e, 1)))
       ind2 = indent <> "    "
 
       {ts_decl, ts_arg} =
         if build_tiles? do
-          ts_off = SymDim.to_mojo_int(Map.fetch!(offs, :tile_sched))
-          ts_cnt = SymDim.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs, tile_min_bm))
+          ts_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :tile_sched))
+          ts_cnt = BufferPlan.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs, tile_min_bm))
 
           {"#{indent}var _gqt_s_#{st.id} = DeviceBuffer[DType.int32](ctx[], _sptr.unsafe_offset(#{ts_off}).unsafe_bitcast[Int32](), #{ts_cnt}, owning=False)\n",
            "_gqt_s_#{st.id}"}
@@ -21322,16 +21236,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
     gemm_only_call = fn p_expr, indent ->
       offs = Map.fetch!(scratch.quant_offsets, leader_id)
-      off_off = SymDim.to_mojo_int(Map.fetch!(offs, :offsets))
-      sp_off = SymDim.to_mojo_int(Map.fetch!(offs, :sorted_pairs))
-      off_cnt = SymDim.to_mojo_int(SymDim.max_one(SymDim.add(st.e, 3)))
-      sp_cnt = SymDim.to_mojo_int(SymDim.max_one(st.pairs))
+      off_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :offsets))
+      sp_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :sorted_pairs))
+      off_cnt = BufferPlan.to_mojo_int(SymDim.max_one(SymDim.add(st.e, 3)))
+      sp_cnt = BufferPlan.to_mojo_int(SymDim.max_one(st.pairs))
       ind2 = indent <> "    "
 
       cond do
         uses_m5? ->
-          ts_off = SymDim.to_mojo_int(Map.fetch!(offs, :tile_sched))
-          ts_cnt = SymDim.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs, tile_min_bm))
+          ts_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :tile_sched))
+          ts_cnt = BufferPlan.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs, tile_min_bm))
 
           m5_call = fn kernel_name, bm_val, ind ->
             mt_e = "min(#{p_expr}, (#{e_e}) + 2 + ((#{p_expr}) // #{bm_val}))"
@@ -21366,8 +21280,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
           |> String.trim_trailing()
 
         uses_cuda_mma? ->
-          ts_off = SymDim.to_mojo_int(Map.fetch!(offs, :tile_sched))
-          ts_cnt = SymDim.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs, tile_min_bm))
+          ts_off = BufferPlan.to_mojo_int(Map.fetch!(offs, :tile_sched))
+          ts_cnt = BufferPlan.to_mojo_int(moe_tile_sched_elems(st.e, st.pairs, tile_min_bm))
 
           cuda_call = fn bm_val, ind ->
             {bk_val, stg_val} = moe_cuda_mma_bk_stages(st, bm_val)
@@ -21513,9 +21427,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     lt = Types.mojo_dtype(st.lhs_type)
     rt = Types.mojo_dtype(st.rhs_type)
     tb = if transpose_b?, do: "True", else: "False"
-    m_e = SymDim.to_mojo_int(m)
-    n_e = SymDim.to_mojo_int(n)
-    k_e = SymDim.to_mojo_int(k)
+    m_e = BufferPlan.to_mojo_int(m)
+    n_e = BufferPlan.to_mojo_int(n)
+    k_e = BufferPlan.to_mojo_int(k)
 
     use_m5_mma? =
       apple_m5_mma? and st.lhs_type == st.rhs_type and st.lhs_type in [{:bf, 16}, {:f, 16}]
@@ -21596,8 +21510,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         :sum -> 2
       end
 
-    rows_e = SymDim.to_mojo_int(st.rows)
-    cols_e = SymDim.to_mojo_int(st.cols)
+    rows_e = BufferPlan.to_mojo_int(st.rows)
+    cols_e = BufferPlan.to_mojo_int(st.cols)
 
     warp_call = fn max_per_lane, ind ->
       gx = "min(((#{rows_e}) + (128 // WARP_SIZE) - 1) // (128 // WARP_SIZE), 65535)"
@@ -21648,9 +21562,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
     rt = if st.residual, do: Types.mojo_dtype(st.res_type), else: xt
     ot = Types.mojo_dtype(st.type)
     res_buf = if st.residual, do: "d_#{st.residual}", else: "d_#{st.x}"
-    m_e = SymDim.to_mojo_int(st.m_outer)
-    k_e = SymDim.to_mojo_int(st.k)
-    d_e = SymDim.to_mojo_int(st.d)
+    m_e = BufferPlan.to_mojo_int(st.m_outer)
+    k_e = BufferPlan.to_mojo_int(st.k)
+    d_e = BufferPlan.to_mojo_int(st.d)
     gx = "((((#{d_e}) + 3) // 4) + 127) // 128"
     gy = "min(#{m_e}, 65535)"
 

@@ -3,6 +3,7 @@ defmodule DarkFlameMaster.Dynamic do
 
   alias DarkFlameMaster.{
     Backend,
+    BufferPlan,
     Codegen,
     Coordinator,
     CustomKernel,
@@ -3497,7 +3498,7 @@ defmodule DarkFlameMaster.Dynamic do
         nil ->
           shapes = Enum.map(plan.outputs, &SymDim.eval_shape(&1.shape, dims_tuple))
           sizes = Enum.map(plan.outputs, &SymDim.eval(&1.bytes, dims_tuple))
-          scr = SymDim.eval(plan.scratch_bytes_expr, dims_tuple)
+          scr = BufferPlan.eval_size(plan.scratch_bytes_expr, dims_tuple)
           {shapes, sizes, scr}
       end
 

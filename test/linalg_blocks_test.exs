@@ -1667,7 +1667,8 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
           device: :gpu
         )
 
-      assert Codegen.GPU.generate(g_dblk) =~ "if (((Int(_dim_0) - 1) + 7) // 8) > 0:"
+      assert Codegen.GPU.generate(g_dblk) =~
+               "if (0 if ((Int(_dim_0) - 1)) <= 0 else ((((Int(_dim_0) - 1) - 1) // 8) + 1)) > 0:"
 
       dyn_block_with_scalar = fn x, s ->
         m = Nx.axis_size(x, 0)
@@ -1696,7 +1697,8 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
           device: :gpu
         )
 
-      assert Codegen.GPU.generate(g_dblk_sc) =~ "if (((Int(_dim_0) - 1) + 7) // 8) > 0:"
+      assert Codegen.GPU.generate(g_dblk_sc) =~
+               "if (0 if ((Int(_dim_0) - 1)) <= 0 else ((((Int(_dim_0) - 1) - 1) // 8) + 1)) > 0:"
     end
 
     @tag :gpu
