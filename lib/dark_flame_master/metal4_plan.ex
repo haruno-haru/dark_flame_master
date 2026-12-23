@@ -153,6 +153,15 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_qmm_w4_gemv_g64_swiglu_f16 108
   @k_qmm_w4_gemv_g64_rms_swiglu_bf16 109
   @k_qmm_w4_gemv_g64_rms_swiglu_f16 110
+  @k_causal_depthwise_conv1d_bf16 111
+  @k_causal_depthwise_conv1d_f16 112
+  @k_causal_depthwise_conv1d_f32 113
+  @k_rms_norm_ex_bf16 114
+  @k_rms_norm_ex_bf16_inplace 115
+  @k_rms_norm_ex_f16 116
+  @k_rms_norm_ex_f16_inplace 117
+  @k_rms_norm_ex_f32 118
+  @k_rms_norm_ex_f32_inplace 119
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -733,6 +742,8 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_defs({:elem_binary, s}), do: [s.out_id]
   defp op_defs({:elem_unary, s}), do: [s.out_id]
   defp op_defs({:inplace_elem_binary_group, s}), do: Enum.map(s.entries, & &1.out_id)
+  defp op_defs({:causal_depthwise_conv1d, s}), do: [s.y_id, s.state_out_id]
+  defp op_defs({:rms_norm_ex, s}), do: [s.out_id]
   defp op_defs({:jit, s}), do: s.out_ids
   defp op_defs({:copy_to_out, _src, _slot, _b}), do: []
   defp op_defs({:copy_out_to_out, _s1, _s2, _b}), do: []
@@ -784,6 +795,12 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   defp op_uses({:inplace_elem_binary_group, s}),
     do: Enum.flat_map(s.entries, fn e -> [e.state_in_id, e.rhs_id] end)
+
+  defp op_uses({:causal_depthwise_conv1d, s}),
+    do: Enum.reject([s.x_id, s.w_id, s.bias_id, s.mask_id, s.state_in_id], &is_nil/1)
+
+  defp op_uses({:rms_norm_ex, s}),
+    do: Enum.reject([s.in_id, s.gamma_id, s.gate_id, s.res_id], &is_nil/1)
 
   defp op_uses({:jit, s}), do: s.in_ids
   defp op_uses({:copy_to_out, src, _slot, _b}), do: [src]
@@ -2084,6 +2101,158 @@ defmodule DarkFlameMaster.Metal4Plan do
       end)
 
     copy_cmds ++ update_cmds
+  end
+
+  defp encode_op({:causal_depthwise_conv1d, s}, ctx) do
+    b = eval_dim(s.b, ctx.dims)
+    t = eval_dim(s.t, ctx.dims)
+    c = eval_dim(s.c, ctx.dims)
+
+    copy_cmds =
+      if s.state_rows > 0 do
+        encode_state_init_copies([{s.state_in_id, s.state_out_id, s.state_bytes}], ctx)
+      else
+        []
+      end
+
+    if b <= 0 or t <= 0 or c <= 0 do
+      copy_cmds
+    else
+      kid =
+        case s.type do
+          {:bf, 16} -> @k_causal_depthwise_conv1d_bf16
+          {:f, 16} -> @k_causal_depthwise_conv1d_f16
+          {:f, 32} -> @k_causal_depthwise_conv1d_f32
+        end
+
+      has_bias? = s.bias_id != nil
+      has_mask? = s.mask_id != nil
+
+      if has_mask? and (s.dil > 1024 or t * s.state_rows > 4_194_304) do
+        throw(:metal4_encode_unsupported)
+      end
+
+      flags =
+        bit(s.apply_silu?, 0) |||
+          bit(has_bias?, 1) |||
+          bit(has_mask?, 2) |||
+          bit(s.round_conv?, 3)
+
+      state_arg =
+        if s.state_rows > 0 do
+          resolve_state_rw_arg(s.state_out_id, ctx)
+        else
+          null_arg()
+        end
+
+      args = [
+        resolve_buf(s.x_id, @arg_read, ctx),
+        resolve_buf(s.w_id, @arg_read, ctx),
+        if(has_bias?, do: resolve_buf(s.bias_id, @arg_read, ctx), else: null_arg()),
+        if(has_mask?, do: resolve_buf(s.mask_id, @arg_read, ctx), else: null_arg()),
+        state_arg,
+        resolve_buf(s.y_id, @arg_write, ctx)
+      ]
+
+      params =
+        <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32, u32!(c)::unsigned-little-32,
+          u32!(s.ksz)::unsigned-little-32, u32!(s.dil)::unsigned-little-32,
+          u32!(flags)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+          0::unsigned-little-32, u32!(s.state_rows)::unsigned-little-32, 0::unsigned-little-32,
+          0::unsigned-little-32>>
+
+      gx = ceil_div(u32!(b * c), 256)
+
+      conv_cmd =
+        pack_cmd(
+          kid,
+          @no_inplace,
+          @no_alias,
+          @no_alias,
+          0,
+          {gx, 1, 1},
+          {256, 1, 1},
+          args,
+          params
+        )
+
+      copy_cmds ++ [conv_cmd]
+    end
+  end
+
+  defp encode_op({:rms_norm_ex, s}, ctx) do
+    rows = eval_dim(s.rows, ctx.dims)
+    cols = eval_dim(s.cols, ctx.dims)
+    gsz = eval_dim(s.group_size, ctx.dims)
+
+    if rows <= 0 or cols <= 0 do
+      []
+    else
+      if gsz <= 0 or rem(cols, gsz) != 0 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      num_groups = div(cols, gsz)
+      total_groups = u32!(rows * num_groups)
+
+      gamma_groups =
+        case s.gamma_mode do
+          :none -> 0
+          :per_group -> 1
+          :full -> num_groups
+        end
+
+      has_gamma? = s.gamma_mode != :none
+      has_gate? = s.gate_act != 0
+      has_preadd? = s.has_preadd?
+
+      {kid, kid_inpl} =
+        case s.type do
+          {:bf, 16} -> {@k_rms_norm_ex_bf16, @k_rms_norm_ex_bf16_inplace}
+          {:f, 16} -> {@k_rms_norm_ex_f16, @k_rms_norm_ex_f16_inplace}
+          {:f, 32} -> {@k_rms_norm_ex_f32, @k_rms_norm_ex_f32_inplace}
+        end
+
+      flags =
+        bit(has_gamma?, 0) |||
+          bit(s.cast_before_gamma?, 1) |||
+          bit(s.round_shift?, 2) |||
+          bit(has_preadd?, 3) |||
+          bit(s.round_preadd?, 4) |||
+          bit(s.round_before_gate?, 5)
+
+      args = [
+        resolve_buf(s.in_id, @arg_read, ctx),
+        if(has_gamma?, do: resolve_buf(s.gamma_id, @arg_read, ctx), else: null_arg()),
+        if(has_gate?, do: resolve_buf(s.gate_id, @arg_read, ctx), else: null_arg()),
+        if(has_preadd?, do: resolve_buf(s.res_id, @arg_read, ctx), else: null_arg()),
+        resolve_buf(s.out_id, @arg_rw, ctx)
+      ]
+
+      params =
+        <<u32!(rows)::unsigned-little-32, u32!(cols)::unsigned-little-32,
+          u32!(gsz)::unsigned-little-32, u32!(gamma_groups)::unsigned-little-32,
+          u32!(flags)::unsigned-little-32, u32!(s.gate_act)::unsigned-little-32,
+          f32_bits(s.eps)::unsigned-little-32, f32_bits(gsz * 1.0)::unsigned-little-32,
+          f32_bits(s.gamma_shift)::unsigned-little-32, 0::unsigned-little-32,
+          0::unsigned-little-32, 0::unsigned-little-32>>
+
+      tg_x = if gsz <= 128, do: 32, else: 256
+
+      [
+        pack_cmd(
+          kid,
+          kid_inpl,
+          0,
+          4,
+          @flag_null_alias_a_on_inpl,
+          {total_groups, 1, 1},
+          {tg_x, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
   end
 
   defp encode_op({:jit, s}, ctx) do

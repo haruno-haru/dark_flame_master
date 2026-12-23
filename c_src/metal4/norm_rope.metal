@@ -150,6 +150,305 @@ DEFINE_RMS_NORM(f16,  half)
 DEFINE_RMS_NORM(f32,  float)
 
 /* =========================================================================
+ * Extended Grouped / Gated / Pre-Add RMSNorm
+ * ========================================================================= */
+
+template <typename T>
+static inline float dfm_rms_ex_gate_factor(float z, uint gate_act) {
+    float s = 1.0f / (1.0f + exp(-z));
+    if (gate_act == 1u) return s;
+    if (gate_act == 2u) return z * s;
+    return float(T(s));
+}
+
+template <typename T>
+static inline float4 dfm_rms_ex_gate_factor4(float4 z, uint gate_act) {
+    float4 s = 1.0f / (1.0f + exp(-z));
+    if (gate_act == 1u) return s;
+    if (gate_act == 2u) return z * s;
+    return float4(vec<T, 4>(s));
+}
+
+template <typename T, bool INPLACE>
+static void dfm_rms_norm_ex_impl(
+    const device T *in,
+    const device T *gamma,
+    const device T *gate,
+    const device T *residual,
+    device T *out,
+    constant RmsNormExParams &p,
+    threadgroup float *sm_sq,
+    uint g_row,
+    uint tid,
+    uint sid,
+    uint lid
+) {
+    uint num_groups = p.cols / p.group_size;
+    ulong total_groups = ulong(p.rows) * ulong(num_groups);
+    if (ulong(g_row) >= total_groups) return;
+
+    uint gsz = p.group_size;
+    float eps = as_type<float>(p.eps_bits);
+    float denom = as_type<float>(p.denom_bits);
+    float g_shift = as_type<float>(p.gamma_shift_bits);
+
+    bool has_gamma = (p.flags & 1u) != 0u;
+    bool cbg = (p.flags & 2u) != 0u;
+    bool round_shift = (p.flags & 4u) != 0u;
+    bool has_preadd = (p.flags & 8u) != 0u;
+    bool round_preadd = (p.flags & 16u) != 0u;
+    bool round_before_gate = (p.flags & 32u) != 0u;
+    uint gate_act = p.gate_act;
+    bool has_gate = (gate_act != 0u);
+
+    ulong row_off = ulong(g_row) * ulong(gsz);
+    device T *y_row = out + row_off;
+    const device T *x_row = INPLACE ? nullptr : (in + row_off);
+    const device T *g_row_ptr = has_gamma
+        ? (gamma + ulong(g_row % p.gamma_groups) * ulong(gsz))
+        : nullptr;
+    const device T *z_row = has_gate ? (gate + row_off) : nullptr;
+    const device T *r_row = has_preadd ? (residual + row_off) : nullptr;
+
+    /* Single-simdgroup barrier-free fast path for small groups (gsz <= 128, tg = 32). */
+    if (gsz <= 128u) {
+        constexpr ulong k_vec4_align_mask = ulong(alignof(vec<T, 4>)) - 1ul;
+        if ((gsz & 3u) == 0u &&
+            ((ulong(y_row) & k_vec4_align_mask) == 0ul) &&
+            (INPLACE || ((ulong(x_row) & k_vec4_align_mask) == 0ul)) &&
+            (!has_gamma || ((ulong(g_row_ptr) & k_vec4_align_mask) == 0ul)) &&
+            (!has_gate || ((ulong(z_row) & k_vec4_align_mask) == 0ul)) &&
+            (!has_preadd || ((ulong(r_row) & k_vec4_align_mask) == 0ul))) {
+            using Vec4 = vec<T, 4>;
+            uint cols4 = gsz >> 2;
+            float4 v = float4(0.0f);
+            float sq = 0.0f;
+            if (tid < cols4) {
+                device Vec4 *y4 = reinterpret_cast<device Vec4 *>(y_row);
+                const device Vec4 *x4 = INPLACE ? nullptr : reinterpret_cast<const device Vec4 *>(x_row);
+                v = INPLACE ? float4(y4[tid]) : float4(x4[tid]);
+                if (has_preadd) {
+                    const device Vec4 *r4 = reinterpret_cast<const device Vec4 *>(r_row);
+                    v += float4(r4[tid]);
+                    if (round_preadd) v = float4(Vec4(v));
+                }
+                sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, v.w * v.w)));
+            }
+            float inv_rms = rsqrt(simd_sum(sq) * (1.0f / denom) + eps);
+            if (tid < cols4) {
+                float4 nv = v * inv_rms;
+                if (has_gamma) {
+                    if (cbg) nv = float4(Vec4(nv));
+                    const device Vec4 *g4 = reinterpret_cast<const device Vec4 *>(g_row_ptr);
+                    float4 gv = float4(g4[tid]);
+                    if (g_shift != 0.0f) {
+                        gv += g_shift;
+                        if (round_shift) gv = float4(Vec4(gv));
+                    }
+                    nv *= gv;
+                }
+                if (has_gate) {
+                    if (round_before_gate) nv = float4(Vec4(nv));
+                    const device Vec4 *z4 = reinterpret_cast<const device Vec4 *>(z_row);
+                    nv *= dfm_rms_ex_gate_factor4<T>(float4(z4[tid]), gate_act);
+                }
+                reinterpret_cast<device Vec4 *>(y_row)[tid] = Vec4(nv);
+            }
+            return;
+        }
+
+        float regs[4];
+        float sq = 0.0f;
+        uint count = 0u;
+        for (uint c = tid; c < gsz; c += 32u) {
+            float v = INPLACE ? float(y_row[c]) : float(x_row[c]);
+            if (has_preadd) {
+                v += float(r_row[c]);
+                if (round_preadd) v = float(T(v));
+            }
+            regs[count++] = v;
+            sq = fma(v, v, sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) * (1.0f / denom) + eps);
+        uint idx = 0u;
+        for (uint c = tid; c < gsz; c += 32u) {
+            float nv = regs[idx++] * inv_rms;
+            if (has_gamma) {
+                if (cbg) nv = float(T(nv));
+                float gv = float(g_row_ptr[c]);
+                if (g_shift != 0.0f) {
+                    gv += g_shift;
+                    if (round_shift) gv = float(T(gv));
+                }
+                nv *= gv;
+            }
+            if (has_gate) {
+                if (round_before_gate) nv = float(T(nv));
+                nv *= dfm_rms_ex_gate_factor<T>(float(z_row[c]), gate_act);
+            }
+            y_row[c] = T(nv);
+        }
+        return;
+    }
+
+    /* 256-thread Vec4 register-cached path for 128 < gsz <= 4096. */
+    constexpr ulong k_vec4_align_mask = ulong(alignof(vec<T, 4>)) - 1ul;
+    if (gsz <= 4096u && (gsz & 3u) == 0u &&
+        ((ulong(y_row) & k_vec4_align_mask) == 0ul) &&
+        (INPLACE || ((ulong(x_row) & k_vec4_align_mask) == 0ul)) &&
+        (!has_gamma || ((ulong(g_row_ptr) & k_vec4_align_mask) == 0ul)) &&
+        (!has_gate || ((ulong(z_row) & k_vec4_align_mask) == 0ul)) &&
+        (!has_preadd || ((ulong(r_row) & k_vec4_align_mask) == 0ul))) {
+        using Vec4 = vec<T, 4>;
+        uint cols4 = gsz >> 2;
+        device Vec4 *y4 = reinterpret_cast<device Vec4 *>(y_row);
+        const device Vec4 *x4 = INPLACE ? nullptr : reinterpret_cast<const device Vec4 *>(x_row);
+        const device Vec4 *g4 = has_gamma ? reinterpret_cast<const device Vec4 *>(g_row_ptr) : nullptr;
+        const device Vec4 *z4 = has_gate ? reinterpret_cast<const device Vec4 *>(z_row) : nullptr;
+        const device Vec4 *r4 = has_preadd ? reinterpret_cast<const device Vec4 *>(r_row) : nullptr;
+
+        float4 regs4[4];
+        float sq = 0.0f;
+        uint count = 0u;
+        for (uint c4 = tid; c4 < cols4; c4 += 256u) {
+            float4 v = INPLACE ? float4(y4[c4]) : float4(x4[c4]);
+            if (has_preadd) {
+                v += float4(r4[c4]);
+                if (round_preadd) v = float4(Vec4(v));
+            }
+            regs4[count++] = v;
+            sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
+        }
+        float inv_rms = dfm_rms_norm_inv_rms_sg<8u>(sq, sm_sq, sid, lid, denom, eps);
+
+        uint idx = 0u;
+        for (uint c4 = tid; c4 < cols4; c4 += 256u) {
+            float4 nv = regs4[idx++] * inv_rms;
+            if (has_gamma) {
+                if (cbg) nv = float4(Vec4(nv));
+                float4 gv = float4(g4[c4]);
+                if (g_shift != 0.0f) {
+                    gv += g_shift;
+                    if (round_shift) gv = float4(Vec4(gv));
+                }
+                nv *= gv;
+            }
+            if (has_gate) {
+                if (round_before_gate) nv = float4(Vec4(nv));
+                nv *= dfm_rms_ex_gate_factor4<T>(float4(z4[c4]), gate_act);
+            }
+            y4[c4] = Vec4(nv);
+        }
+        return;
+    }
+
+    if (gsz <= 2048u) {
+        float regs[8];
+        float sq = 0.0f;
+        uint count = 0u;
+        for (uint c = tid; c < gsz; c += 256u) {
+            float v = INPLACE ? float(y_row[c]) : float(x_row[c]);
+            if (has_preadd) {
+                v += float(r_row[c]);
+                if (round_preadd) v = float(T(v));
+            }
+            regs[count++] = v;
+            sq = fma(v, v, sq);
+        }
+        float inv_rms = dfm_rms_norm_inv_rms_sg<8u>(sq, sm_sq, sid, lid, denom, eps);
+        uint idx = 0u;
+        for (uint c = tid; c < gsz; c += 256u) {
+            float nv = regs[idx++] * inv_rms;
+            if (has_gamma) {
+                if (cbg) nv = float(T(nv));
+                float gv = float(g_row_ptr[c]);
+                if (g_shift != 0.0f) {
+                    gv += g_shift;
+                    if (round_shift) gv = float(T(gv));
+                }
+                nv *= gv;
+            }
+            if (has_gate) {
+                if (round_before_gate) nv = float(T(nv));
+                nv *= dfm_rms_ex_gate_factor<T>(float(z_row[c]), gate_act);
+            }
+            y_row[c] = T(nv);
+        }
+        return;
+    }
+
+    /* General arbitrary-size 2-pass fallback. */
+    float sq = 0.0f;
+    for (ulong c = ulong(tid); c < ulong(gsz); c += 256ul) {
+        float v = INPLACE ? float(y_row[c]) : float(x_row[c]);
+        if (has_preadd) {
+            v += float(r_row[c]);
+            if (round_preadd) v = float(T(v));
+        }
+        sq = fma(v, v, sq);
+    }
+    float inv_rms = dfm_rms_norm_inv_rms_sg<8u>(sq, sm_sq, sid, lid, denom, eps);
+    for (ulong c = ulong(tid); c < ulong(gsz); c += 256ul) {
+        float v = INPLACE ? float(y_row[c]) : float(x_row[c]);
+        if (has_preadd) {
+            v += float(r_row[c]);
+            if (round_preadd) v = float(T(v));
+        }
+        float nv = v * inv_rms;
+        if (has_gamma) {
+            if (cbg) nv = float(T(nv));
+            float gv = float(g_row_ptr[c]);
+            if (g_shift != 0.0f) {
+                gv += g_shift;
+                if (round_shift) gv = float(T(gv));
+            }
+            nv *= gv;
+        }
+        if (has_gate) {
+            if (round_before_gate) nv = float(T(nv));
+            nv *= dfm_rms_ex_gate_factor<T>(float(z_row[c]), gate_act);
+        }
+        y_row[c] = T(nv);
+    }
+}
+
+#define DEFINE_RMS_NORM_EX(SFX, T)                                                        \
+kernel void dfm_m4_rms_norm_ex_##SFX(                                                     \
+    const device T *in [[buffer(0)]],                                                     \
+    const device T *gamma [[buffer(1)]],                                                  \
+    const device T *gate [[buffer(2)]],                                                   \
+    const device T *residual [[buffer(3)]],                                               \
+    device T *out [[buffer(4)]],                                                          \
+    constant RmsNormExParams &p [[buffer(5)]],                                            \
+    uint g_row [[threadgroup_position_in_grid]],                                          \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup float sm_sq[8];                                                           \
+    dfm_rms_norm_ex_impl<T, false>(in, gamma, gate, residual, out, p, sm_sq, g_row, tid, sid, lid); \
+}                                                                                         \
+kernel void dfm_m4_rms_norm_ex_##SFX##_inplace(                                           \
+    const device T *in [[buffer(0)]],                                                     \
+    const device T *gamma [[buffer(1)]],                                                  \
+    const device T *gate [[buffer(2)]],                                                   \
+    const device T *residual [[buffer(3)]],                                               \
+    device T *out [[buffer(4)]],                                                          \
+    constant RmsNormExParams &p [[buffer(5)]],                                            \
+    uint g_row [[threadgroup_position_in_grid]],                                          \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup float sm_sq[8];                                                           \
+    dfm_rms_norm_ex_impl<T, true>(in, gamma, gate, residual, out, p, sm_sq, g_row, tid, sid, lid); \
+}
+
+DEFINE_RMS_NORM_EX(bf16, bfloat)
+DEFINE_RMS_NORM_EX(f16,  half)
+DEFINE_RMS_NORM_EX(f32,  float)
+
+/* =========================================================================
  * Group D: Fused QKV-Post (Slice + QK-RMSNorm + RoPE + KV Cache Scatter)
  * ========================================================================= */
 

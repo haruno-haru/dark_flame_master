@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            4u
+#define DFM_M4_BRIDGE_ABI            5u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -196,7 +196,18 @@ typedef enum {
     DFM_M4_K_QMM_W4_GEMV_G64_RMS_SWIGLU_BF16 = 109,
     DFM_M4_K_QMM_W4_GEMV_G64_RMS_SWIGLU_F16 = 110,
 
-    DFM_M4_KERNEL_COUNT = 111
+    /* Causal depthwise 1D convolution and extended grouped/gated/pre-add RMSNorm */
+    DFM_M4_K_CAUSAL_DEPTHWISE_CONV1D_BF16 = 111,
+    DFM_M4_K_CAUSAL_DEPTHWISE_CONV1D_F16 = 112,
+    DFM_M4_K_CAUSAL_DEPTHWISE_CONV1D_F32 = 113,
+    DFM_M4_K_RMS_NORM_EX_BF16 = 114,
+    DFM_M4_K_RMS_NORM_EX_BF16_INPLACE = 115,
+    DFM_M4_K_RMS_NORM_EX_F16 = 116,
+    DFM_M4_K_RMS_NORM_EX_F16_INPLACE = 117,
+    DFM_M4_K_RMS_NORM_EX_F32 = 118,
+    DFM_M4_K_RMS_NORM_EX_F32_INPLACE = 119,
+
+    DFM_M4_KERNEL_COUNT = 120
 } DfmM4KernelId;
 
 typedef struct {

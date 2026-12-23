@@ -609,6 +609,202 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     end
   end
 
+  defp lower_builtin_stage(
+         :causal_depthwise_conv1d,
+         %{
+           dilation: dil,
+           activation: activation,
+           has_bias?: has_bias?,
+           has_mask?: has_mask?,
+           round_conv?: round_conv?
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when is_integer(dil) and dil >= 1 and activation in [nil, :silu] and
+              is_boolean(has_bias?) and is_boolean(has_mask?) and is_boolean(round_conv?) do
+    expected_in = 3 + if(has_bias?, do: 1, else: 0) + if(has_mask?, do: 1, else: 0)
+
+    with true <- length(st.inputs) == expected_in,
+         [y_id, st_out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [{1, 2, :strict}] <- Map.get(st.spec, :in_place, []),
+         [x_id, w_id, st_in_id | rest] <- st.inputs do
+      {bias_id, rest} = if has_bias?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      mask_id = if has_mask?, do: hd(rest), else: nil
+
+      x_node = Map.fetch!(all_nodes, x_id)
+      w_node = Map.fetch!(all_nodes, w_id)
+      st_in_node = Map.fetch!(all_nodes, st_in_id)
+      y_node = Map.fetch!(all_nodes, y_id)
+      st_out_node = Map.fetch!(all_nodes, st_out_id)
+
+      k_dim =
+        case w_node.shape do
+          {_wc, k} -> k
+          {_wc, k, 1} -> k
+          _ -> nil
+        end
+
+      valid_shapes? =
+        x_node.type in @float_types and
+          w_node.type == x_node.type and
+          st_in_node.type == x_node.type and
+          y_node.type == x_node.type and
+          st_out_node.type == x_node.type and
+          tuple_size(x_node.shape) == 3 and
+          tuple_size(st_in_node.shape) == 3 and
+          is_integer(k_dim) and k_dim >= 1 and k_dim <= 8 and
+          y_node.shape == x_node.shape and
+          st_out_node.shape == st_in_node.shape and
+          (is_nil(bias_id) or Map.fetch!(all_nodes, bias_id).type == x_node.type) and
+          (is_nil(mask_id) or Map.fetch!(all_nodes, mask_id).type == {:u, 8})
+
+      if valid_shapes? do
+        {b_dim, t_dim, c_dim} = x_node.shape
+        state_rows = (k_dim - 1) * dil
+
+        mask_work_ok? =
+          not has_mask? or
+            (dil <= 1024 and
+               (not SymDim.static_int?(t_dim) or t_dim * state_rows <= 4_194_304))
+
+        if mask_work_ok? do
+          eb = Metal4Plan.elem_bytes(x_node.type)
+          state_bytes = SymDim.mul(Types.shape_size(st_in_node.shape), eb)
+
+          {:ops,
+           [
+             {:causal_depthwise_conv1d,
+              %{
+                x_id: x_id,
+                w_id: w_id,
+                bias_id: bias_id,
+                mask_id: mask_id,
+                state_in_id: st_in_id,
+                state_out_id: st_out_id,
+                y_id: y_id,
+                type: x_node.type,
+                b: b_dim,
+                t: t_dim,
+                c: c_dim,
+                ksz: k_dim,
+                dil: dil,
+                state_rows: state_rows,
+                state_bytes: state_bytes,
+                apply_silu?: activation == :silu,
+                round_conv?: activation == :silu and round_conv?
+              }}
+           ]}
+        else
+          :unsupported
+        end
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
+         :rms_norm_ex,
+         %{
+           group_size: group_size_attr,
+           gamma_mode: gamma_mode,
+           eps: eps,
+           gamma_shift: gamma_shift,
+           cast_before_gamma?: cbg?,
+           round_shift?: round_shift?,
+           gate_activation: gate_act,
+           round_before_gate?: rbg?,
+           has_preadd?: has_preadd?,
+           round_preadd?: round_preadd?
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when gamma_mode in [:none, :per_group, :full] and
+              gate_act in [:none, :sigmoid, :silu, :sigmoid_native] do
+    has_gamma? = gamma_mode != :none
+    has_gate? = gate_act != :none
+
+    expected_in =
+      1 + if(has_gamma?, do: 1, else: 0) + if(has_gate?, do: 1, else: 0) +
+        if(has_preadd?, do: 1, else: 0)
+
+    with true <- length(st.inputs) == expected_in,
+         [out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [{0, 0, :strict}] <- Map.get(st.spec, :in_place, []),
+         [x_id | rest] <- st.inputs do
+      {gamma_id, rest} = if has_gamma?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      {gate_id, rest} = if has_gate?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      res_id = if has_preadd?, do: hd(rest), else: nil
+
+      x_node = Map.fetch!(all_nodes, x_id)
+      out_node = Map.fetch!(all_nodes, out_id)
+      rank = tuple_size(x_node.shape)
+
+      if rank >= 1 and x_node.type in @float_types and out_node.type == x_node.type and
+           out_node.shape == x_node.shape and
+           (is_nil(gamma_id) or Map.fetch!(all_nodes, gamma_id).type == x_node.type) and
+           (is_nil(gate_id) or
+              (Map.fetch!(all_nodes, gate_id).type == x_node.type and
+                 Map.fetch!(all_nodes, gate_id).shape == x_node.shape)) and
+           (is_nil(res_id) or
+              (Map.fetch!(all_nodes, res_id).type == x_node.type and
+                 Map.fetch!(all_nodes, res_id).shape == x_node.shape)) do
+        dims = Tuple.to_list(x_node.shape)
+        cols = List.last(dims)
+        rows = dims |> Enum.drop(-1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        group_size = if group_size_attr == :full, do: cols, else: group_size_attr
+
+        gate_act_code =
+          case gate_act do
+            :none -> 0
+            :sigmoid -> 1
+            :silu -> 2
+            :sigmoid_native -> 3
+          end
+
+        {:ops,
+         [
+           {:rms_norm_ex,
+            %{
+              in_id: x_id,
+              gamma_id: gamma_id,
+              gate_id: gate_id,
+              res_id: res_id,
+              out_id: out_id,
+              type: x_node.type,
+              rows: rows,
+              cols: cols,
+              group_size: group_size,
+              gamma_mode: gamma_mode,
+              eps: eps * 1.0,
+              gamma_shift: gamma_shift * 1.0,
+              cast_before_gamma?: cbg? and x_node.type in [{:f, 16}, {:bf, 16}],
+              round_shift?: round_shift? and x_node.type in [{:f, 16}, {:bf, 16}],
+              gate_act: gate_act_code,
+              round_before_gate?: rbg? and x_node.type in [{:f, 16}, {:bf, 16}],
+              has_preadd?: has_preadd?,
+              round_preadd?: round_preadd? and x_node.type in [{:f, 16}, {:bf, 16}]
+            }}
+         ]}
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
   defp lower_builtin_stage(_kind, _attrs, _st, _all_nodes, _aliases, _input_slots),
     do: :unsupported
 

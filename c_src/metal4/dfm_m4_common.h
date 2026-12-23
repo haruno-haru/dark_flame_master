@@ -233,6 +233,37 @@ struct QmmFusedParams {
     uint pad1;
 };
 
+struct Conv1dDwParams {
+    uint b;
+    uint t;
+    uint c;
+    uint ksz;            /* 1 <= ksz <= 8 */
+    uint dil;            /* dil >= 1 */
+    uint flags;          /* bit0:ACT_SILU, bit1:HAS_BIAS, bit2:HAS_MASK, bit3:ROUND_CONV */
+    uint x_tok_stride;   /* 0 -> c, else >= x_off + c */
+    uint x_off;          /* 0 when x_tok_stride == 0 */
+    uint out_tok_stride; /* 0 -> c, else >= c */
+    uint state_rows;     /* (ksz - 1) * dil */
+    uint pad0;
+    uint pad1;
+};
+
+struct RmsNormExParams {
+    uint rows;             /* outer rows (> 0) */
+    uint cols;             /* total last-dim C (> 0) */
+    uint group_size;       /* group size (> 0, cols % group_size == 0) */
+    uint gamma_groups;     /* 0 if !HAS_GAMMA, else 1 or (cols / group_size) */
+    uint flags;            /* bit0:HAS_GAMMA, bit1:CAST_BEFORE_GAMMA, bit2:ROUND_SHIFT,
+                              bit3:HAS_PREADD, bit4:ROUND_PREADD, bit5:ROUND_BEFORE_GATE */
+    uint gate_act;         /* 0:none, 1:sigmoid_f32, 2:silu_f32, 3:sigmoid_t */
+    uint eps_bits;         /* f32 bits of RMSNorm eps */
+    uint denom_bits;       /* f32 bits of RMSNorm denom */
+    uint gamma_shift_bits; /* f32 bits of RMSNorm gamma_shift */
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)
