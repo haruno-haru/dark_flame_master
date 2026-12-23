@@ -275,6 +275,11 @@ static inline ERL_NIF_TERM enif_make_badarg(ErlNifEnv *env) {
     return mock_term(&g_mock_badarg_node);
 }
 
+static inline ERL_NIF_TERM enif_make_ref(ErlNifEnv *env) {
+    (void)env;
+    return mock_term(&g_mock_ref_node);
+}
+
 static inline int enif_is_ref(ErlNifEnv *env, ERL_NIF_TERM term) {
     (void)env;
     MockTermNode *n = mock_node(term);
@@ -449,11 +454,34 @@ static inline int enif_get_tuple(ErlNifEnv *env, ERL_NIF_TERM tpl, int *arity, c
 static inline int enif_make_map_from_arrays(
     ErlNifEnv *env, const ERL_NIF_TERM keys[], const ERL_NIF_TERM values[], size_t cnt, ERL_NIF_TERM *map_out
 ) {
-    (void)keys; (void)values; (void)cnt;
     MockTermNode *n = mock_env_alloc_node(env, MOCK_TERM_MAP);
     if (!n) return 0;
+    if (cnt > 0) {
+        n->elems = (ERL_NIF_TERM *)malloc(cnt * 2u * sizeof(ERL_NIF_TERM));
+        if (!n->elems) return 0;
+        for (size_t i = 0; i < cnt; i++) {
+            n->elems[2u * i] = keys[i];
+            n->elems[2u * i + 1u] = values[i];
+        }
+    }
+    n->arity = (unsigned int)cnt;
     *map_out = mock_term(n);
     return 1;
+}
+
+static inline int enif_get_map_value(
+    ErlNifEnv *env, ERL_NIF_TERM map, ERL_NIF_TERM key, ERL_NIF_TERM *value
+) {
+    (void)env;
+    MockTermNode *n = mock_node(map);
+    if (!n || n->kind != MOCK_TERM_MAP) return 0;
+    for (unsigned int i = 0; i < n->arity; i++) {
+        if (n->elems[2u * i] == key) {
+            *value = n->elems[2u * i + 1u];
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static inline ERL_NIF_TERM enif_make_copy(ErlNifEnv *dst_env, ERL_NIF_TERM src_term) {

@@ -114,6 +114,9 @@ static _Atomic int g_mock_fail_exec = 0;
 static _Atomic int g_mock_fail_buf_alloc = 0;
 static _Atomic int g_mock_fail_buf_upload = 0;
 static _Atomic uint64_t g_mock_buf_upload_calls = 0;
+static _Atomic uint64_t g_mock_buf_upload_bytes = 0;
+static _Atomic uint64_t g_mock_buf_upload_offset_calls = 0;
+static _Atomic uint64_t g_mock_buf_upload_offset_bytes = 0;
 static _Atomic int32_t g_mock_last_buf_upload_sync = -1;
 static _Atomic int g_mock_fail_buf_to_host = 0;
 static _Atomic int g_mock_fail_sync_after_async_dl = 0;
@@ -216,13 +219,23 @@ static uint64_t mock_buf_alloc(uint64_t ctx, int64_t nbytes) {
     return atomic_fetch_add_explicit(&g_mock_next_buf, 1, memory_order_relaxed);
 }
 
+static _Atomic uint64_t g_mock_buf_wrap_host_calls = 0;
+static _Atomic uint64_t g_mock_buf_wrap_device_calls = 0;
+
 static uint64_t mock_buf_wrap_host(uint64_t ctx, uint64_t ptr, int64_t nbytes) {
     (void)ctx; (void)ptr; (void)nbytes;
+    atomic_fetch_add_explicit(&g_mock_buf_wrap_host_calls, 1, memory_order_relaxed);
     return atomic_fetch_add_explicit(&g_mock_next_buf, 1, memory_order_relaxed);
 }
 
 static uint64_t mock_buf_wrap_device(uint64_t ctx, uint64_t ptr, int64_t nbytes) {
     (void)ctx; (void)ptr; (void)nbytes;
+    atomic_fetch_add_explicit(&g_mock_buf_wrap_device_calls, 1, memory_order_relaxed);
+    return atomic_fetch_add_explicit(&g_mock_next_buf, 1, memory_order_relaxed);
+}
+
+static uint64_t mock_buf_subview(uint64_t ctx, uint64_t buf_addr, int64_t offset, int64_t nbytes) {
+    (void)ctx; (void)buf_addr; (void)offset; (void)nbytes;
     return atomic_fetch_add_explicit(&g_mock_next_buf, 1, memory_order_relaxed);
 }
 
@@ -231,8 +244,11 @@ static uint64_t mock_buf_device_ptr(uint64_t buf_addr) {
 }
 
 static int32_t mock_buf_upload(uint64_t ctx, uint64_t buf_addr, uint64_t host_addr, int64_t nbytes, int32_t do_sync) {
-    (void)ctx; (void)buf_addr; (void)host_addr; (void)nbytes;
+    (void)ctx; (void)buf_addr; (void)host_addr;
     atomic_fetch_add_explicit(&g_mock_buf_upload_calls, 1, memory_order_relaxed);
+    if (nbytes > 0) {
+        atomic_fetch_add_explicit(&g_mock_buf_upload_bytes, (uint64_t)nbytes, memory_order_relaxed);
+    }
     atomic_store_explicit(&g_mock_last_buf_upload_sync, do_sync, memory_order_release);
     if (atomic_load_explicit(&g_mock_fail_buf_upload, memory_order_acquire) != 0) {
         return -11;
@@ -271,7 +287,11 @@ static uint64_t mock_host_buf_alloc(uint64_t ctx, int64_t nbytes, uint64_t *out_
 static int32_t mock_buf_upload_offset(
     uint64_t ctx, uint64_t buf_addr, int64_t dev_off, uint64_t host_addr, int64_t nbytes, int32_t do_sync
 ) {
-    (void)ctx; (void)buf_addr; (void)dev_off; (void)host_addr; (void)nbytes;
+    (void)ctx; (void)buf_addr; (void)dev_off; (void)host_addr;
+    atomic_fetch_add_explicit(&g_mock_buf_upload_offset_calls, 1, memory_order_relaxed);
+    if (nbytes > 0) {
+        atomic_fetch_add_explicit(&g_mock_buf_upload_offset_bytes, (uint64_t)nbytes, memory_order_relaxed);
+    }
     if (atomic_load_explicit(&g_mock_fail_buf_upload, memory_order_acquire) != 0) {
         return -11;
     }
@@ -371,7 +391,12 @@ static void assert_accounting_balanced(DfmGpuDevice *d) {
     assert(total == sum);
 }
 
-static DfmGpuDevice *make_mock_device_ex(int pinned_mode, int max_streams, int unified_mem) {
+static DfmGpuDevice *make_mock_device_ex(
+    int pinned_mode,
+    int max_streams,
+    int unified_mem,
+    int supports_host_wrap
+) {
     g_dfm_priv.pinned = pinned_mode;
     DfmGpuDevice *d = (DfmGpuDevice *)enif_alloc_resource(DFM_GPU_CTX_TYPE, sizeof(DfmGpuDevice));
     assert(d != NULL);
@@ -398,6 +423,7 @@ static DfmGpuDevice *make_mock_device_ex(int pinned_mode, int max_streams, int u
     d->buf_to_host_offset = mock_buf_to_host_offset;
     d->device_id = 0;
     d->unified_mem = unified_mem;
+    d->supports_host_wrap = supports_host_wrap;
     d->use_metal_slabs = 0;
     d->page_size = 4096;
     d->max_streams = max_streams;
@@ -435,7 +461,7 @@ static DfmGpuDevice *make_mock_device_ex(int pinned_mode, int max_streams, int u
 }
 
 static DfmGpuDevice *make_mock_device(int pinned_mode, int max_streams) {
-    return make_mock_device_ex(pinned_mode, max_streams, 1);
+    return make_mock_device_ex(pinned_mode, max_streams, 1, 1);
 }
 
 static void destroy_mock_device(DfmGpuDevice *d) {
@@ -1115,7 +1141,7 @@ static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
 
     /* Subtest 2D: total_tracked_bytes stays accounted until buf_destroy finishes across all pool paths. */
     {
-        DfmGpuDevice *d4 = make_mock_device_ex(/*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/0);
+        DfmGpuDevice *d4 = make_mock_device_ex(/*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/0, /*supports_host_wrap=*/0);
         DfmGpuStream *s4 = d4->streams[0];
         g_mock_destroy_watch_dev = d4;
 
@@ -1196,7 +1222,7 @@ static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
 
     /* Subtest 2E: pool_push_idle reloads cache_limit under pool_lock (incl. after batch unlock/relock). */
     {
-        DfmGpuDevice *d5 = make_mock_device_ex(/*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/0);
+        DfmGpuDevice *d5 = make_mock_device_ex(/*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/0, /*supports_host_wrap=*/0);
         atomic_store_explicit(&d5->cache_limit, 160LL * 1024, memory_order_release);
         for (int i = 0; i < 33; i++) {
             atomic_fetch_add_explicit(&d5->total_tracked_bytes, 4096, memory_order_release);
@@ -1226,7 +1252,7 @@ static void test_dirty_cpu_prealloc_oom_and_legacy_deferred_drain(void) {
 
     /* Subtest 2F: Signed int64_t overflow guard on total_tracked_bytes and post-eviction oom_hard reset. */
     {
-        DfmGpuDevice *d6 = make_mock_device_ex(/*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/0);
+        DfmGpuDevice *d6 = make_mock_device_ex(/*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/0, /*supports_host_wrap=*/0);
         DfmGpuStream *s6 = d6->streams[0];
         atomic_store_explicit(&d6->memory_limit, 0, memory_order_relaxed);
 
@@ -1872,38 +1898,43 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-14 atexit registration state + on_upgrade ABI gating (reject ABI 11/12/13, accept ABI 14). */
-    assert(DFM_NIF_STATE_ABI == 14u);
+    /* Subtest 5D: ABI-15 atexit registration state + on_upgrade ABI gating (reject ABI 11..14, accept ABI 15). */
+    assert(DFM_NIF_STATE_ABI == 15u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
         void *new_priv = NULL;
-        DfmNifPriv old_abi11 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 11u, .pinned = 1, .rt = rt };
+        DfmNifPriv old_abi11 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 11u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
         void *old_ptr11 = &old_abi11;
         int upg11 = on_upgrade(uenv, &new_priv, &old_ptr11, 0);
         assert(upg11 != 0);
 
-        DfmNifPriv old_abi12 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 12u, .pinned = 1, .rt = rt };
+        DfmNifPriv old_abi12 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 12u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
         void *old_ptr12 = &old_abi12;
         int upg12 = on_upgrade(uenv, &new_priv, &old_ptr12, 0);
         assert(upg12 != 0);
 
-        DfmNifPriv old_abi13 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 13u, .pinned = 1, .rt = rt };
+        DfmNifPriv old_abi13 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 13u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
         void *old_ptr13 = &old_abi13;
         int upg13 = on_upgrade(uenv, &new_priv, &old_ptr13, 0);
         assert(upg13 != 0);
 
-        DfmNifPriv old_abi14 = {
+        DfmNifPriv old_abi14 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 14u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr14 = &old_abi14;
+        int upg14 = on_upgrade(uenv, &new_priv, &old_ptr14, 0);
+        assert(upg14 != 0);
+
+        DfmNifPriv old_abi15 = {
             .magic = DFM_NIF_PRIV_MAGIC,
             .abi = DFM_NIF_STATE_ABI,
             .pinned = 1,
             .build_flags = DFM_NIF_BUILD_FLAGS,
             .rt = rt
         };
-        void *old_ptr14 = &old_abi14;
+        void *old_ptr15 = &old_abi15;
         int saved_pinned = g_dfm_priv.pinned;
-        int upg14 = on_upgrade(uenv, &new_priv, &old_ptr14, 0);
-        assert(upg14 == 0 && new_priv == (void *)&g_dfm_priv);
+        int upg15 = on_upgrade(uenv, &new_priv, &old_ptr15, 0);
+        assert(upg15 == 0 && new_priv == (void *)&g_dfm_priv);
         assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
 
         DfmNifPriv old_bad_flags = {
@@ -2043,8 +2074,8 @@ static void test_failed_gpu_sync_quarantines_inflight_buffers(void) {
     enif_release_resource(k);
     destroy_mock_device(d);
 
-    /* ---- Discrete GPU (unified_mem = 0) transfer, staging, host DMA, CLEAR_CACHE, quarantine ---- */
-    DfmGpuDevice *dd = make_mock_device_ex(/*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/0);
+    /* ---- Discrete GPU (unified_mem = 0, supports_host_wrap = 0) transfer, staging, host DMA, CLEAR_CACHE, quarantine ---- */
+    DfmGpuDevice *dd = make_mock_device_ex(/*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/0, /*supports_host_wrap=*/0);
     DfmGpuStream *ds0 = dd->streams[0];
     atomic_store_explicit(&dd->cache_limit, 64 * 1024 * 1024, memory_order_relaxed);
     atomic_store_explicit(&dd->pinned_staging_threshold, 32768, memory_order_relaxed);
@@ -4254,6 +4285,338 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
     printf("PASS: test_metal4_bridge_queue_and_lifecycle_safety\n");
 }
 
+static int32_t mock_cuda_ctx_info(
+    uint64_t ctx,
+    char *name_buf,
+    int64_t name_cap,
+    char *api_buf,
+    int64_t api_cap,
+    int32_t *out_dev_id
+) {
+    (void)ctx;
+    snprintf(name_buf, (size_t)name_cap, "Mock CUDA UMA GPU");
+    snprintf(api_buf, (size_t)api_cap, "cuda");
+    *out_dev_id = 0;
+    return 0;
+}
+
+static void noop_dlpack_deleter(DLManagedTensor *self) {
+    if (self != NULL) {
+        free(self->dl_tensor.data);
+        free(self->dl_tensor.shape);
+        free(self->dl_tensor.strides);
+        free(self);
+    }
+}
+
+static void test_cuda_uma_without_host_wrap(void) {
+    /*
+     * CUDA UMA SoC model: physical unified_mem = 1, operational supports_host_wrap = 0.
+     * Verifies:
+     *   1. gpu_is_unified/1 == true while gpu_supports_host_wrap/1 == false.
+     *   2. gpu_mode_conflicts allows :discrete and rejects :unified.
+     *   3. Large (> 1 MiB) from_binary takes native device upload (never :use_dirty_cpu,
+     *      never calls buf_wrap_host, backing has host_mem == NULL).
+     *   4. DLPack GPU export (both non-empty and 0-byte) produces kDLCUDA (2), NEVER kDLCPU (1).
+     *   5. kDLCPU -> GPU DLPack import requires copy_if_host: true and uploads via device path.
+     *   6. Unaligned GPU device pointer from_pointer uses buf_wrap_device (never page-alignment error).
+     *   7. nif_gpu_init_runtime(:auto_unified) on CUDA sets unified_mem=1, supports_host_wrap=0
+     *      without ever calling buf_wrap_host, while :unified fails closed.
+     */
+    DfmGpuDevice *d = make_mock_device_ex(
+        /*pinned=*/0, /*max_streams=*/1, /*unified_mem=*/1, /*supports_host_wrap=*/0
+    );
+    ErlNifEnv *env = enif_alloc_env();
+    ERL_NIF_TERM dev_term = enif_make_resource(env, d);
+
+    /* 1. Capability queries */
+    ERL_NIF_TERM q_argv[1] = { dev_term };
+    assert(enif_is_identical(nif_gpu_is_unified(env, 1, q_argv), g_atoms.true_atom));
+    assert(enif_is_identical(nif_gpu_supports_host_wrap(env, 1, q_argv), g_atoms.false_atom));
+
+    /* 2. Mode conflicts follow host-wrap, not physical unified_mem */
+    assert(gpu_mode_conflicts(d, DFM_MEM_MODE_DISCRETE) == 0);
+    assert(gpu_mode_conflicts(d, DFM_MEM_MODE_UNIFIED) == 1);
+    assert(gpu_mode_conflicts(d, DFM_MEM_MODE_AUTO) == 0);
+    assert(gpu_mode_conflicts(d, DFM_MEM_MODE_AUTO_UNIFIED) == 0);
+
+    /* 3. Large binary upload (> 1 MiB) stays on discrete path without buf_wrap_host */
+    uint64_t wh_before = atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire);
+    uint64_t ul_before = atomic_load_explicit(&g_mock_buf_upload_calls, memory_order_acquire);
+    uint64_t ulo_before = atomic_load_explicit(&g_mock_buf_upload_offset_calls, memory_order_acquire);
+    uint64_t ulb_before = atomic_load_explicit(&g_mock_buf_upload_bytes, memory_order_acquire);
+    uint64_t ulob_before = atomic_load_explicit(&g_mock_buf_upload_offset_bytes, memory_order_acquire);
+    size_t big_sz = (size_t)(DFM_LARGE_UNIFIED_BYTES + 4096);
+    ERL_NIF_TERM big_bin_term = 0;
+    unsigned char *big_ptr = enif_make_new_binary(env, big_sz, &big_bin_term);
+    assert(big_ptr != NULL);
+    memset(big_ptr, 0x5A, big_sz);
+    ERL_NIF_TERM fb_argv[3] = { dev_term, big_bin_term, mock_term(&g_mock_ref_node) };
+    ERL_NIF_TERM fb_rep = nif_gpu_from_binary_async(env, 3, fb_argv);
+    assert(!enif_is_identical(fb_rep, g_atoms.use_dirty_cpu));
+    int arity = 0;
+    const ERL_NIF_TERM *elems = NULL;
+    assert(enif_get_tuple(env, fb_rep, &arity, &elems) && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+    DfmGpuBuf *big_buf = NULL;
+    assert(enif_get_resource(env, elems[1], DFM_GPU_BUF_TYPE, (void **)&big_buf) && big_buf != NULL);
+    assert(big_buf->backing != NULL && big_buf->backing->host_mem == NULL);
+    assert(atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire) == wh_before);
+    uint64_t ul_after = atomic_load_explicit(&g_mock_buf_upload_calls, memory_order_acquire);
+    uint64_t ulo_after = atomic_load_explicit(&g_mock_buf_upload_offset_calls, memory_order_acquire);
+    uint64_t ulb_after = atomic_load_explicit(&g_mock_buf_upload_bytes, memory_order_acquire);
+    uint64_t ulob_after = atomic_load_explicit(&g_mock_buf_upload_offset_bytes, memory_order_acquire);
+    assert((ul_after + ulo_after) > (ul_before + ulo_before));
+    assert((ulb_after - ulb_before) + (ulob_after - ulob_before) == (uint64_t)big_sz);
+
+    /* 4a. Non-empty DLPack export produces kDLCUDA (2) */
+    ERL_NIF_TERM shape1_dim = enif_make_int64(env, (int64_t)(big_sz / 4));
+    ERL_NIF_TERM shape1 = enif_make_tuple_from_array(env, &shape1_dim, 1);
+    ERL_NIF_TERM dl_argv[7] = {
+        elems[1], enif_make_uint(env, 2), enif_make_uint(env, 32), shape1,
+        g_atoms.true_atom, g_atoms.false_atom, mock_term(&g_mock_ref_node)
+    };
+    ERL_NIF_TERM dl_rep = nif_dlpack_from_gpu_async(env, 7, dl_argv);
+    assert(enif_get_tuple(env, dl_rep, &arity, &elems) && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+    DfmDlpackCapsule *cap = NULL;
+    assert(enif_get_resource(env, elems[1], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap) && cap != NULL);
+    DLManagedTensor *exp_dlm = (DLManagedTensor *)cap->ptr;
+    assert(exp_dlm != NULL);
+    assert(exp_dlm->dl_tensor.device.device_type == kDLCUDA);
+    assert(exp_dlm->dl_tensor.device.device_id == 0);
+    /* Drop capsule so deleter runs cleanly before teardown */
+    if (exp_dlm->deleter) exp_dlm->deleter(exp_dlm);
+    cap->ptr = NULL;
+    atomic_store_explicit(&cap->state, DFM_CAP_CONSUMED, memory_order_release);
+
+    /* 4b. 0-byte DLPack export also produces kDLCUDA (2) */
+    ERL_NIF_TERM empty_bin = make_bin_len(env, "", 0);
+    ERL_NIF_TERM fb0_argv[3] = { dev_term, empty_bin, mock_term(&g_mock_ref_node) };
+    ERL_NIF_TERM fb0_rep = nif_gpu_from_binary_async(env, 3, fb0_argv);
+    assert(enif_get_tuple(env, fb0_rep, &arity, &elems) && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+    ERL_NIF_TERM shape0_dim = enif_make_int64(env, 0);
+    ERL_NIF_TERM shape0 = enif_make_tuple_from_array(env, &shape0_dim, 1);
+    ERL_NIF_TERM dl0_argv[7] = {
+        elems[1], enif_make_uint(env, 2), enif_make_uint(env, 32), shape0,
+        g_atoms.true_atom, g_atoms.false_atom, mock_term(&g_mock_ref_node)
+    };
+    ERL_NIF_TERM dl0_rep = nif_dlpack_from_gpu_async(env, 7, dl0_argv);
+    assert(enif_get_tuple(env, dl0_rep, &arity, &elems) && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+    DfmDlpackCapsule *cap0 = NULL;
+    assert(enif_get_resource(env, elems[1], DFM_DLPACK_CAPSULE_TYPE, (void **)&cap0) && cap0 != NULL);
+    DLManagedTensor *exp0_dlm = (DLManagedTensor *)cap0->ptr;
+    assert(exp0_dlm != NULL && exp0_dlm->dl_tensor.device.device_type == kDLCUDA);
+    if (exp0_dlm->deleter) exp0_dlm->deleter(exp0_dlm);
+    cap0->ptr = NULL;
+    atomic_store_explicit(&cap0->state, DFM_CAP_CONSUMED, memory_order_release);
+
+    /* 5. kDLCPU import requires copy_if_host: true (never tries host-wrap) */
+    DLManagedTensor *cpu_dlm = (DLManagedTensor *)calloc(1, sizeof(DLManagedTensor));
+    cpu_dlm->dl_tensor.data = calloc(4, sizeof(float));
+    cpu_dlm->dl_tensor.device.device_type = kDLCPU;
+    cpu_dlm->dl_tensor.device.device_id = 0;
+    cpu_dlm->dl_tensor.ndim = 1;
+    cpu_dlm->dl_tensor.dtype.code = 2;
+    cpu_dlm->dl_tensor.dtype.bits = 32;
+    cpu_dlm->dl_tensor.dtype.lanes = 1;
+    cpu_dlm->dl_tensor.shape = (int64_t *)calloc(1, sizeof(int64_t));
+    cpu_dlm->dl_tensor.shape[0] = 4;
+    cpu_dlm->dl_tensor.strides = (int64_t *)calloc(1, sizeof(int64_t));
+    cpu_dlm->dl_tensor.strides[0] = 1;
+    cpu_dlm->deleter = noop_dlpack_deleter;
+
+    ERL_NIF_TERM imp_no_copy_argv[6] = {
+        dev_term, enif_make_uint64(env, (uint64_t)(uintptr_t)cpu_dlm),
+        g_atoms.false_atom, g_atoms.false_atom, g_atoms.false_atom, mock_term(&g_mock_ref_node)
+    };
+    ERL_NIF_TERM imp_no_copy_rep = nif_dlpack_import_gpu_async(env, 6, imp_no_copy_argv);
+    assert(enif_get_tuple(env, imp_no_copy_rep, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.error) &&
+           enif_is_identical(elems[1], g_atoms.host_to_discrete_copy_required));
+
+    ERL_NIF_TERM imp_copy_argv[6] = {
+        dev_term, enif_make_uint64(env, (uint64_t)(uintptr_t)cpu_dlm),
+        g_atoms.false_atom, g_atoms.false_atom, g_atoms.true_atom, mock_term(&g_mock_ref_node)
+    };
+    ERL_NIF_TERM imp_copy_rep = nif_dlpack_import_gpu_async(env, 6, imp_copy_argv);
+    assert(enif_get_tuple(env, imp_copy_rep, &arity, &elems) && arity == 5 &&
+           enif_is_identical(elems[0], g_atoms.ok));
+    assert(atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire) == wh_before);
+
+    /* 6. Unaligned CUDA device pointer uses buf_wrap_device (no Metal page alignment error) */
+    uint64_t wd_before = atomic_load_explicit(&g_mock_buf_wrap_device_calls, memory_order_acquire);
+    ERL_NIF_TERM fp_argv[6] = {
+        dev_term, enif_make_uint64(env, 0x1000010ULL), enif_make_int64(env, 256),
+        g_atoms.false_atom, g_atoms.false_atom, mock_term(&g_mock_ref_node)
+    };
+    ERL_NIF_TERM fp_rep = nif_gpu_from_pointer_async(env, 6, fp_argv);
+    assert(enif_get_tuple(env, fp_rep, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.ok));
+    assert(atomic_load_explicit(&g_mock_buf_wrap_device_calls, memory_order_acquire) == wd_before + 1);
+    assert(atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire) == wh_before);
+
+    /* Release resources created in env before teardown */
+    enif_free_env(env);
+    destroy_mock_device(d);
+
+    /* 7. nif_gpu_init_runtime on CUDA: :unified fails closed, :auto_unified sets unified_mem=1, host_wrap=0 */
+    DfmRuntime *rt = (DfmRuntime *)enif_alloc_resource(DFM_RUNTIME_TYPE, sizeof(DfmRuntime));
+    assert(rt != NULL);
+    memset(rt, 0, sizeof(*rt));
+    rt->gpu_ctx_create = mock_ctx_create;
+    rt->gpu_ctx_destroy = mock_ctx_destroy;
+    rt->gpu_ctx_sync = mock_ctx_sync;
+    rt->gpu_ctx_info = mock_cuda_ctx_info;
+    rt->gpu_mem_info = mock_mem_info;
+    rt->gpu_buf_alloc = mock_buf_alloc;
+    rt->gpu_buf_wrap_host = mock_buf_wrap_host;
+    rt->gpu_buf_wrap_device = mock_buf_wrap_device;
+    rt->gpu_buf_device_ptr = mock_buf_device_ptr;
+    rt->gpu_buf_upload = mock_buf_upload;
+    rt->gpu_buf_to_host = mock_buf_to_host;
+    rt->gpu_buf_destroy = mock_buf_destroy;
+    rt->gpu_host_buf_alloc = mock_host_buf_alloc;
+    rt->gpu_host_buf_destroy = mock_host_buf_destroy;
+    rt->gpu_buf_upload_offset = mock_buf_upload_offset;
+    rt->gpu_buf_to_host_offset = mock_buf_to_host_offset;
+
+    ErlNifEnv *renv = enif_alloc_env();
+    ERL_NIF_TERM rt_term = enif_make_resource(renv, rt);
+    uint64_t wh_init0 = atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire);
+
+    /* Explicit :unified on CUDA must fail closed without probing gpu_buf_wrap_host */
+    ERL_NIF_TERM init_unif_argv[3] = { rt_term, enif_make_int(renv, 77), g_atoms.unified };
+    ERL_NIF_TERM init_unif_rep = nif_gpu_init_runtime(renv, 3, init_unif_argv);
+    assert(enif_get_tuple(renv, init_unif_rep, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.error));
+    assert(atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire) == wh_init0);
+
+    /* :auto_unified on CUDA succeeds with unified_mem=1 and supports_host_wrap=0 (no wrap_host probe) */
+    g_dfm_priv.pinned = 0;
+    ERL_NIF_TERM init_au_argv[3] = { rt_term, enif_make_int(renv, 77), g_atoms.auto_unified };
+    ERL_NIF_TERM init_au_rep = nif_gpu_init_runtime(renv, 3, init_au_argv);
+    assert(enif_get_tuple(renv, init_au_rep, &arity, &elems) && arity == 3 &&
+           enif_is_identical(elems[0], g_atoms.ok));
+    DfmGpuDevice *cuda_uma_dev = NULL;
+    assert(enif_get_resource(renv, elems[1], DFM_GPU_CTX_TYPE, (void **)&cuda_uma_dev) && cuda_uma_dev != NULL);
+    assert(cuda_uma_dev->unified_mem == 1);
+    assert(cuda_uma_dev->supports_host_wrap == 0);
+    assert(cuda_uma_dev->use_metal_slabs == 0);
+    assert(cuda_uma_dev->m4_ctx == NULL);
+    assert(atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire) == wh_init0);
+
+    /* Remove pinned entry for device_id=77 and tear down cleanly */
+    DfmRtState *rts = get_rt();
+    pthread_mutex_lock(&rts->lock);
+    for (size_t i = 0; i < rts->gpu_ctx_count; i++) {
+        if (rts->gpu_ctxs[i].dev == cuda_uma_dev) {
+            rts->gpu_ctxs[i] = rts->gpu_ctxs[rts->gpu_ctx_count - 1];
+            rts->gpu_ctx_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&rts->lock);
+    enif_free_env(renv);
+    enif_release_resource(rt);
+    destroy_mock_device(cuda_uma_dev);
+
+    printf("PASS: test_cuda_uma_without_host_wrap\n");
+}
+
+static int32_t mock_metal_ctx_info(
+    uint64_t ctx, char *name_buf, int64_t name_cap, char *api_buf, int64_t api_cap, int32_t *out_dev_id
+) {
+    (void)ctx;
+    snprintf(name_buf, (size_t)name_cap, "Mock Metal Unified GPU");
+    snprintf(api_buf, (size_t)api_cap, "metal");
+    *out_dev_id = 0;
+    return 0;
+}
+
+static void test_metal_host_wrap_probe(void) {
+    DfmRuntime *rt = (DfmRuntime *)enif_alloc_resource(DFM_RUNTIME_TYPE, sizeof(DfmRuntime));
+    assert(rt != NULL);
+    memset(rt, 0, sizeof(*rt));
+    rt->gpu_ctx_create = mock_ctx_create;
+    rt->gpu_ctx_destroy = mock_ctx_destroy;
+    rt->gpu_ctx_sync = mock_ctx_sync;
+    rt->gpu_ctx_info = mock_metal_ctx_info;
+    rt->gpu_mem_info = mock_mem_info;
+    rt->gpu_buf_alloc = mock_buf_alloc;
+    rt->gpu_buf_wrap_host = mock_buf_wrap_host;
+    rt->gpu_buf_subview = mock_buf_subview;
+    rt->gpu_buf_wrap_device = mock_buf_wrap_device;
+    rt->gpu_buf_device_ptr = mock_buf_device_ptr;
+    rt->gpu_buf_upload = mock_buf_upload;
+    rt->gpu_buf_to_host = mock_buf_to_host;
+    rt->gpu_buf_destroy = mock_buf_destroy;
+    rt->gpu_host_buf_alloc = mock_host_buf_alloc;
+    rt->gpu_host_buf_destroy = mock_host_buf_destroy;
+    rt->gpu_buf_upload_offset = mock_buf_upload_offset;
+    rt->gpu_buf_to_host_offset = mock_buf_to_host_offset;
+
+    ErlNifEnv *renv = enif_alloc_env();
+    ERL_NIF_TERM rt_term = enif_make_resource(renv, rt);
+    uint64_t wh_before = atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire);
+
+    /* Cold Metal device_info must report host_wrap from symbol presence without creating a temp wrapped buffer */
+    ERL_NIF_TERM info_ref = enif_make_ref(renv);
+    ERL_NIF_TERM info_argv[3] = { rt_term, enif_make_int(renv, 78), info_ref };
+    ERL_NIF_TERM cold_rep = nif_gpu_device_info_async(renv, 3, info_argv);
+    int arity = 0;
+    const ERL_NIF_TERM *elems = NULL;
+    assert(enif_get_tuple(renv, cold_rep, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.ok));
+    ERL_NIF_TERM hw_val = 0, um_val = 0;
+    assert(enif_get_map_value(renv, elems[1], g_atoms.k_host_wrap, &hw_val) &&
+           enif_is_identical(hw_val, g_atoms.true_atom));
+    assert(enif_get_map_value(renv, elems[1], g_atoms.k_unified_memory, &um_val) &&
+           enif_is_identical(um_val, g_atoms.true_atom));
+    assert(atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire) == wh_before);
+
+    /* Without gpu_buf_wrap_host symbol, cold Metal device_info reports host_wrap=false */
+    rt->gpu_buf_wrap_host = NULL;
+    ERL_NIF_TERM cold_nowrap = nif_gpu_device_info_async(renv, 3, info_argv);
+    assert(enif_get_tuple(renv, cold_nowrap, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.ok));
+    assert(enif_get_map_value(renv, elems[1], g_atoms.k_host_wrap, &hw_val) &&
+           enif_is_identical(hw_val, g_atoms.false_atom));
+    assert(atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire) == wh_before);
+    rt->gpu_buf_wrap_host = mock_buf_wrap_host;
+
+    g_dfm_priv.pinned = 0;
+    ERL_NIF_TERM init_argv[3] = { rt_term, enif_make_int(renv, 78), g_atoms.auto_atom };
+    ERL_NIF_TERM init_rep = nif_gpu_init_runtime(renv, 3, init_argv);
+    assert(enif_get_tuple(renv, init_rep, &arity, &elems) && arity == 3 &&
+           enif_is_identical(elems[0], g_atoms.ok));
+    DfmGpuDevice *metal_dev = NULL;
+    assert(enif_get_resource(renv, elems[1], DFM_GPU_CTX_TYPE, (void **)&metal_dev) && metal_dev != NULL);
+    assert(metal_dev->supports_host_wrap == 1);
+    assert(metal_dev->unified_mem == 1);
+    assert(metal_dev->use_metal_slabs == 1);
+    assert(atomic_load_explicit(&g_mock_buf_wrap_host_calls, memory_order_acquire) == wh_before + 1);
+
+    ERL_NIF_TERM q_argv[1] = { elems[1] };
+    assert(enif_is_identical(nif_gpu_is_unified(renv, 1, q_argv), g_atoms.true_atom));
+    assert(enif_is_identical(nif_gpu_supports_host_wrap(renv, 1, q_argv), g_atoms.true_atom));
+
+    /* Remove pinned entry for device_id=78 and tear down cleanly */
+    DfmRtState *rts = get_rt();
+    pthread_mutex_lock(&rts->lock);
+    for (size_t i = 0; i < rts->gpu_ctx_count; i++) {
+        if (rts->gpu_ctxs[i].dev == metal_dev) {
+            rts->gpu_ctxs[i] = rts->gpu_ctxs[rts->gpu_ctx_count - 1];
+            rts->gpu_ctx_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&rts->lock);
+    enif_free_env(renv);
+    enif_release_resource(rt);
+    destroy_mock_device(metal_dev);
+
+    printf("PASS: test_metal_host_wrap_probe\n");
+}
+
 int main(void) {
     (void)dfm_test_nif_init_placeholder();
     ErlNifEnv *init_env = enif_alloc_env();
@@ -4271,7 +4634,9 @@ int main(void) {
     test_failed_gpu_sync_quarantines_inflight_buffers();
     test_dlpack_claiming_strided_cpu_isolation();
     test_metal4_bridge_queue_and_lifecycle_safety();
+    test_cuda_uma_without_host_wrap();
+    test_metal_host_wrap_probe();
 
-    printf("ALL 8 DFM NIF SAFETY TESTS PASSED\n");
+    printf("ALL 10 DFM NIF SAFETY TESTS PASSED\n");
     return 0;
 }

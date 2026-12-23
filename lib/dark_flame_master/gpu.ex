@@ -12,9 +12,9 @@ defmodule DarkFlameMaster.GPU do
   GPU buffer allocation mode can be configured via `:gpu_memory_mode` (in application config
   or compile options) or the `DFM_GPU_MEMORY_MODE` environment variable:
 
-    * `:auto` (default) - uses zero-copy host-wrapped unified memory on Apple Metal GPUs and
-      unified-memory Linux accelerators (APU / Grace / Jetson) detected via `Silico.GPU`,
-      falling back safely to native device VRAM on discrete CUDA/ROCm GPUs
+    * `:auto` (default) - uses zero-copy host-wrapped unified memory on Apple Metal GPUs,
+      while using native device allocations on CUDA (including unified-memory CUDA SoCs,
+      which still apply the unified RAM memory limit cap) and ROCm GPUs
     * `:discrete` - forces native device VRAM allocation on all GPUs
     * `:unified` - explicitly requires zero-copy host-wrapped memory (errors if unsupported)
   """
@@ -344,7 +344,7 @@ defmodule DarkFlameMaster.GPU do
 
   @doc """
   Returns metadata for the GPU selected by `:device_id` (default `0`):
-  `%{id, name, api, unified_memory, total_vram}`.
+  `%{id, name, api, unified_memory, host_wrap, total_vram}`.
 
   Does not pin a persistent GPU context on uninitialized devices.
   """
@@ -358,16 +358,31 @@ defmodule DarkFlameMaster.GPU do
         Coordinator.runtime_put({__MODULE__, :device_api, device_id}, info.device_api)
       end
 
+      existing? = Map.get(info, :existing, false)
+
+      cold_metal_discrete? =
+        not existing? and info.device_api == "metal" and resolve_memory_mode(opts) == :discrete
+
       unified? =
         cond do
+          cold_metal_discrete? ->
+            false
+
           info.unified_memory ->
             true
 
-          Map.get(info, :existing, false) ->
+          existing? ->
             false
 
           true ->
             Hardware.linux_device_unified?(info.device_api, info.device_name)
+        end
+
+      host_wrap? =
+        if cold_metal_discrete? do
+          false
+        else
+          Map.get(info, :host_wrap, info.device_api == "metal" and unified?)
         end
 
       {:ok,
@@ -376,6 +391,7 @@ defmodule DarkFlameMaster.GPU do
          name: info.device_name,
          api: info.device_api,
          unified_memory: unified?,
+         host_wrap: host_wrap?,
          total_vram: info.device_total
        }}
     end
@@ -525,8 +541,9 @@ defmodule DarkFlameMaster.GPU do
   end
 
   @doc """
-  Configures double-buffered pinned host staging thresholds for discrete GPU (CUDA/ROCm)
-  host-to-device and device-to-host transfers. Skipped automatically on unified-memory GPUs.
+  Configures double-buffered pinned host staging thresholds for GPUs without host-pointer
+  wrapping (CUDA, including CUDA UMA, and ROCm) host-to-device and device-to-host transfers.
+  Skipped automatically on host-wrapped Metal GPUs.
 
   ## Options
 
@@ -764,24 +781,25 @@ defmodule DarkFlameMaster.GPU do
                apply_default_memory_policy(ctx_ref, info, opts)
              end
 
-             unified? =
+             host_wrap? =
                case info do
-                 %{unified_memory: u} when is_boolean(u) -> u
-                 _ -> memory_mode == :unified
+                 %{host_wrap: hw} when is_boolean(hw) -> hw
+                 %{device_api: "metal", unified_memory: u} when is_boolean(u) -> u
+                 _ -> NIF.gpu_supports_host_wrap(ctx_ref)
                end
 
-             {:store, {:ok, ctx_ref, unified?, api}}
+             {:store, {:ok, ctx_ref, host_wrap?, api}}
            else
              error -> {:skip, error}
            end
          end) do
-      {:ok, ctx_ref, unified?, api} ->
+      {:ok, ctx_ref, host_wrap?, api} ->
         cond do
-          memory_mode == :discrete and unified? ->
+          memory_mode == :discrete and host_wrap? ->
             {:error,
              "GPU context for device_id=#{device_id} is already initialized in unified memory mode"}
 
-          memory_mode == :unified and not unified? ->
+          memory_mode == :unified and not host_wrap? ->
             {:error,
              "GPU context for device_id=#{device_id} is already initialized in discrete memory mode"}
 
@@ -837,6 +855,14 @@ defmodule DarkFlameMaster.GPU do
   def unified_memory?(opts \\ []) do
     with {:ok, ctx} <- context(opts) do
       {:ok, NIF.gpu_is_unified(ctx)}
+    end
+  end
+
+  @doc false
+  @spec host_wrap?(keyword()) :: {:ok, boolean()} | {:error, term()}
+  def host_wrap?(opts \\ []) do
+    with {:ok, ctx} <- context(opts) do
+      {:ok, NIF.gpu_supports_host_wrap(ctx)}
     end
   end
 

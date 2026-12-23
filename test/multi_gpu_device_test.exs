@@ -28,6 +28,7 @@ defmodule DarkFlameMaster.MultiGpuDeviceTest do
       assert is_binary(dev.name) and byte_size(dev.name) > 0
       assert dev.api in ["metal", "cuda", "hip"]
       assert is_boolean(dev.unified_memory)
+      assert is_boolean(dev.host_wrap)
       assert is_integer(dev.total_vram) and dev.total_vram > 0
     end)
 
@@ -38,6 +39,7 @@ defmodule DarkFlameMaster.MultiGpuDeviceTest do
     assert mem0.device_id == 0
     assert mem0.device_name == info0.name
     assert mem0.device_api == info0.api
+    assert mem0.host_wrap == info0.host_wrap
   end
 
   test "validates invalid and out-of-range device_id options cleanly" do

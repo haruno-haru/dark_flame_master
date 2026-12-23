@@ -478,8 +478,8 @@ config :dark_flame_master,
   mojo_path: "/path/to/mojo",
 
   # GPU memory allocation mode: :auto | :discrete | :unified (env: DFM_GPU_MEMORY_MODE)
-  # :auto uses zero-copy host-wrapped memory on Metal and unified-memory Linux GPUs,
-  # and native device VRAM on discrete CUDA and ROCm GPUs.
+  # :auto uses zero-copy host-wrapped memory on Apple Metal, and native device
+  # allocations (with pinned staging) on CUDA (including CUDA UMA) and ROCm GPUs.
   gpu_memory_mode: :auto,
 
   # CPU worker scheduling: :auto | :performance | :all (env: DFM_CPU_SCHEDULING, DFM_CPU_THREADS)

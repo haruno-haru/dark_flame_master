@@ -12,12 +12,13 @@ defmodule DarkFlameMaster.DLPack do
     * CPU tensors (`DarkFlameMaster.Backend` `device: :cpu` or `Nx.BinaryBackend`) export
       as `kDLCPU (1)`, pinning the backing binary in an isolated `ErlNifEnv` until the
       consumer invokes `deleter`.
-    * Unified-memory GPU tensors (Apple Silicon Metal / unified Linux APU) export as
+    * Host-wrapped unified-memory GPU tensors (Apple Silicon Metal) export as
       `kDLCPU (1)` pointing at the shared physical virtual address, enabling genuine
       zero-copy RAM sharing with CPU/unified consumers without mislabeling a raw pointer
       as `kDLMetal (8)` (which expects an `id<MTLBuffer>` handle).
-    * Discrete CUDA and ROCm GPU tensors export as `kDLCUDA (2)` and `kDLROCM (10)` with
-      their real device pointer (`CUdeviceptr` / `hipDeviceptr_t`) and `device_id`.
+    * CUDA (including unified-memory CUDA SoCs) and ROCm GPU tensors export as
+      `kDLCUDA (2)` and `kDLROCM (10)` with their real device pointer
+      (`CUdeviceptr` / `hipDeviceptr_t`) and `device_id`.
 
   ## Ownership & Lifetime
 
@@ -104,15 +105,15 @@ defmodule DarkFlameMaster.DLPack do
     * `:device` - target device: `:auto` (default: `kDLCPU` -> `:cpu`,
       `kDLCUDA`/`kDLROCM` -> `:gpu`), `:cpu`, or `:gpu`
     * `:device_id` - target GPU device index (`nil` inherits source device ID or `0`)
-    * `:copy_if_unaligned` - when importing `kDLCPU` onto unified GPU memory (e.g. Apple
-      Metal) and the pointer is not page-aligned (16 KiB on Apple Silicon), copy into a
+    * `:copy_if_unaligned` - when importing `kDLCPU` onto a host-wrapped Metal GPU
+      and the pointer is not page-aligned (16 KiB on Apple Silicon), copy into a
       DFM-owned buffer instead of returning `{:error, {:unaligned_pointer, page_size}}`
       (default `false`)
     * `:copy_if_strided` - when importing a non-contiguous `kDLCPU` tensor, copy into a
       contiguous buffer instead of returning `{:error, :non_contiguous}` (default `false`)
-    * `:copy_if_host` - when importing `kDLCPU` onto a discrete CUDA/ROCm GPU, upload into
-      a DFM-owned GPU buffer instead of returning `{:error, :host_to_discrete_copy_required}`
-      (default `false`)
+    * `:copy_if_host` - when importing `kDLCPU` onto a GPU without host-pointer wrapping
+      (CUDA, including CUDA UMA, and ROCm), upload into a DFM-owned GPU buffer instead of
+      returning `{:error, :host_to_discrete_copy_required}` (default `false`)
     * `:version` - `:v0` (default) or `:v1` when importing a raw integer pointer address;
       ignored for BEAM capsules which carry their own version tag
     * `:names` - optional list of Nx axis names matching the tensor rank
@@ -282,8 +283,8 @@ defmodule DarkFlameMaster.DLPack do
   end
 
   defp import_strided_cpu_to_gpu(cap_or_ptr, device_id, names, cfg) do
-    with {:ok, unified?} <- GPU.unified_memory?(device_id: device_id),
-         :ok <- check_host_to_gpu_allowed(unified?, cfg.copy_if_host),
+    with {:ok, host_wrap?} <- GPU.host_wrap?(device_id: device_id),
+         :ok <- check_host_to_gpu_allowed(host_wrap?, cfg.copy_if_host),
          {:ok, bin, shape, code, bits} <-
            NIF.dlpack_claim_copy_strided_cpu(cap_or_ptr, cfg.versioned) do
       try do

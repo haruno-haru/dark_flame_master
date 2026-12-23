@@ -496,6 +496,7 @@ typedef struct {
     ERL_NIF_TERM k_device_free;
     ERL_NIF_TERM k_device_total;
     ERL_NIF_TERM k_unified_memory;
+    ERL_NIF_TERM k_host_wrap;
     ERL_NIF_TERM k_alloc_seq;
     ERL_NIF_TERM k_retired_kernels;
     ERL_NIF_TERM k_pending_retire_kernels;
@@ -844,6 +845,7 @@ struct DfmGpuDevice {
 
     int32_t device_id;
     int unified_mem;
+    int supports_host_wrap;
     int use_metal_slabs;
     int is_hip;
     int64_t page_size;
@@ -1077,7 +1079,7 @@ static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
  * DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  14u
+#define DFM_NIF_STATE_ABI  15u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -1227,8 +1229,8 @@ typedef struct {
     DfmRtState *rt;
 } DfmNifPriv;
 
-/* Compile-time ABI v14 layout & constant pins (portable across LP64 targets). */
-_Static_assert(DFM_NIF_STATE_ABI == 14u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
+/* Compile-time ABI v15 layout & constant pins (portable across LP64 targets). */
+_Static_assert(DFM_NIF_STATE_ABI == 15u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
 _Static_assert(DFM_MAX_STREAMS == 8, "DFM_MAX_STREAMS changes DfmGpuDevice/Backing/Kernel ABI");
 _Static_assert(DFM_DEFERRED_INLINE_CAP == 16, "DFM_DEFERRED_INLINE_CAP changes DfmGpuDevice ABI");
 _Static_assert(DFM_POOL_WAKE_SLOTS == 64, "DFM_POOL_WAKE_SLOTS changes DfmCpuPool ABI");
@@ -1239,6 +1241,16 @@ _Static_assert(offsetof(DfmNifPriv, abi) == 4, "DfmNifPriv.abi offset mismatch")
 _Static_assert(offsetof(DfmNifPriv, pinned) == 8, "DfmNifPriv.pinned offset mismatch");
 _Static_assert(offsetof(DfmNifPriv, build_flags) == 12, "DfmNifPriv.build_flags offset mismatch");
 _Static_assert(offsetof(DfmGpuDevice, empty_buf_addr) == 0, "DfmGpuDevice.empty_buf_addr offset mismatch");
+_Static_assert(
+    offsetof(DfmGpuDevice, supports_host_wrap) ==
+        offsetof(DfmGpuDevice, unified_mem) + sizeof(int),
+    "DfmGpuDevice.supports_host_wrap offset mismatch"
+);
+_Static_assert(
+    offsetof(DfmGpuDevice, use_metal_slabs) ==
+        offsetof(DfmGpuDevice, supports_host_wrap) + sizeof(int),
+    "DfmGpuDevice.use_metal_slabs offset mismatch"
+);
 _Static_assert(
     sizeof(((DfmGpuDevice *)0)->streams) == DFM_MAX_STREAMS * sizeof(DfmGpuStream *),
     "DfmGpuDevice.streams size mismatch"
@@ -1958,7 +1970,7 @@ static int try_reserve_tracked_bytes(DfmGpuDevice *d, int64_t delta) {
 
 /* Quantize allocation sizes into 1/8 power-of-2 size classes (<= 12.5% waste) for exact reuse. */
 static int64_t quantize_alloc_bytes(DfmGpuDevice *d, int64_t nbytes) {
-    int64_t min_unit = (d->unified_mem && !d->use_metal_slabs && d->page_size > 0)
+    int64_t min_unit = (d->supports_host_wrap && !d->use_metal_slabs && d->page_size > 0)
         ? d->page_size
         : DFM_DISCRETE_MIN_ALIGN;
     if (nbytes <= min_unit) {
@@ -2914,7 +2926,7 @@ static int32_t free_pinned_staging_stream(DfmGpuStream *s) {
  */
 static int ensure_pinned_staging_stream(DfmGpuStream *s, int64_t chunk_bytes) {
     DfmGpuDevice *d = s->dev;
-    if (d->unified_mem ||
+    if (d->supports_host_wrap ||
         !d->host_buf_alloc || !d->host_buf_destroy ||
         !d->buf_upload_offset || !d->buf_to_host_offset ||
         chunk_bytes < DFM_PINNED_STAGING_MIN_CHUNK ||
@@ -2987,7 +2999,7 @@ static int32_t gpu_upload_staged(
     int64_t chunk = atomic_load_explicit(&d->pinned_staging_chunk_bytes, memory_order_relaxed);
 
     int stage_rc = 0;
-    if (!d->unified_mem && thresh > 0 && nbytes >= thresh) {
+    if (!d->supports_host_wrap && thresh > 0 && nbytes >= thresh) {
         stage_rc = ensure_pinned_staging_stream(s, chunk);
         if (stage_rc < 0) {
             return -1;
@@ -3106,7 +3118,7 @@ static int32_t gpu_download_staged(
     int64_t chunk = atomic_load_explicit(&d->pinned_staging_chunk_bytes, memory_order_relaxed);
 
     int stage_rc = 0;
-    if (!d->unified_mem && thresh > 0 && nbytes >= thresh) {
+    if (!d->supports_host_wrap && thresh > 0 && nbytes >= thresh) {
         stage_rc = ensure_pinned_staging_stream(s, chunk);
         if (stage_rc < 0) {
             return -1;
@@ -3919,7 +3931,7 @@ static uint64_t pool_acquire_buf_m4(
     }
 
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (d->unified_mem) {
+        if (d->supports_host_wrap) {
             if (d->use_metal_slabs && ab <= d->slab_max_bytes) {
                 DfmMetalSlab *sl = NULL;
                 uint64_t view = slab_alloc_for_stream(s, ab, mem_limit, out_host_mem, &sl);
@@ -4719,14 +4731,14 @@ static ERL_NIF_TERM dfm_gpu_submit_job(ErlNifEnv *caller_env, DfmGpuStream *s, D
         } else if (job->kind == DFM_JOB_FROM_POINTER) {
             DfmGpuDevice *d = s->dev;
             int aligned = (d->page_size <= 1) || ((job->u.from_ptr.addr % (uint64_t)d->page_size) == 0);
-            if (d->unified_mem && !aligned && job->u.from_ptr.copy_if_unaligned && job->u.from_ptr.nbytes > 0) {
+            if (d->supports_host_wrap && !aligned && job->u.from_ptr.copy_if_unaligned && job->u.from_ptr.nbytes > 0) {
                 est_alloc = quantize_alloc_bytes(d, job->u.from_ptr.nbytes);
             }
         } else if (job->kind == DFM_JOB_FROM_DLPACK) {
             DfmGpuDevice *d = s->dev;
             int32_t dl_dev = job->u.from_dlpack.dl_device_type;
             if (dl_dev == kDLCPU && job->u.from_dlpack.nbytes > 0) {
-                if (d->unified_mem) {
+                if (d->supports_host_wrap) {
                     int aligned = (d->page_size <= 1) ||
                                   ((job->u.from_dlpack.eff_addr % (uint64_t)d->page_size) == 0);
                     if (!aligned && job->u.from_dlpack.copy_if_unaligned) {
@@ -4983,6 +4995,7 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_device_free = enif_make_atom(env, "device_free");
     g_atoms.k_device_total = enif_make_atom(env, "device_total");
     g_atoms.k_unified_memory = enif_make_atom(env, "unified_memory");
+    g_atoms.k_host_wrap = enif_make_atom(env, "host_wrap");
     g_atoms.k_alloc_seq = enif_make_atom(env, "alloc_seq");
     g_atoms.k_retired_kernels = enif_make_atom(env, "retired_kernels");
     g_atoms.k_pending_retire_kernels = enif_make_atom(env, "pending_retire_kernels");
@@ -5909,6 +5922,7 @@ static ERL_NIF_TERM build_device_info_reply(
     const char *dev_name,
     const char *dev_api,
     int unified,
+    int host_wrap,
     int64_t dev_free,
     int64_t dev_total,
     int is_existing
@@ -5918,6 +5932,7 @@ static ERL_NIF_TERM build_device_info_reply(
         g_atoms.k_device_name,
         g_atoms.k_device_api,
         g_atoms.k_unified_memory,
+        g_atoms.k_host_wrap,
         g_atoms.k_device_free,
         g_atoms.k_device_total,
         g_atoms.existing
@@ -5927,6 +5942,7 @@ static ERL_NIF_TERM build_device_info_reply(
         make_cstr_binary(env, dev_name),
         make_cstr_binary(env, dev_api),
         unified ? g_atoms.true_atom : g_atoms.false_atom,
+        host_wrap ? g_atoms.true_atom : g_atoms.false_atom,
         enif_make_int64(env, dev_free),
         enif_make_int64(env, dev_total),
         is_existing ? g_atoms.true_atom : g_atoms.false_atom
@@ -5992,6 +6008,14 @@ static ERL_NIF_TERM nif_gpu_device_info_async(ErlNifEnv *env, int argc, const ER
         if (reported_id < 0) reported_id = (int32_t)device_id;
     }
     unified = (strcmp(dev_api, "metal") == 0);
+    /*
+     * Never wrap/destroy a Metal host buffer on an uncoordinated temporary
+     * context after releasing rt_state->lock: another thread may initialize
+     * and execute on the live Metal context concurrently, racing on the shared
+     * pointer -> MTLBuffer map. Report cold capability from the resolved
+     * symbol; live devices probe once during initialization.
+     */
+    int host_wrap = (unified && rt->gpu_buf_wrap_host != NULL);
     int64_t f = 0, t = 0;
     if (rt->gpu_mem_info(tmp_ctx, &f, &t) == 0 && t > 0) {
         dev_free = f;
@@ -5999,12 +6023,12 @@ static ERL_NIF_TERM nif_gpu_device_info_async(ErlNifEnv *env, int argc, const ER
     }
     rt->gpu_ctx_destroy(tmp_ctx);
 
-    return build_device_info_reply(env, reported_id, dev_name, dev_api, unified, dev_free, dev_total, 0);
+    return build_device_info_reply(env, reported_id, dev_name, dev_api, unified, host_wrap, dev_free, dev_total, 0);
 }
 
 static int gpu_mode_conflicts(DfmGpuDevice *existing, int requested_mode) {
-    if (requested_mode == DFM_MEM_MODE_DISCRETE && existing->unified_mem != 0) return 1;
-    if (requested_mode == DFM_MEM_MODE_UNIFIED && existing->unified_mem == 0) return 1;
+    if (requested_mode == DFM_MEM_MODE_DISCRETE && existing->supports_host_wrap != 0) return 1;
+    if (requested_mode == DFM_MEM_MODE_UNIFIED && existing->supports_host_wrap == 0) return 1;
     return 0;
 }
 
@@ -6041,7 +6065,7 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
             char msg[160];
             snprintf(msg, sizeof(msg),
                      "GPU context for device_id=%d is already initialized in %s memory mode",
-                     device_id, existing->unified_mem ? "unified" : "discrete");
+                     device_id, existing->supports_host_wrap ? "unified" : "discrete");
             return make_error_binary(env, msg);
         }
         return enif_make_tuple3(env, g_atoms.ok, term, g_atoms.existing);
@@ -6137,21 +6161,24 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     long ps = sysconf(_SC_PAGESIZE);
     d->page_size = (ps > 0) ? (int64_t)ps : 4096;
 
-    int want_unified_probe = (mem_mode == DFM_MEM_MODE_UNIFIED) ||
-                             (mem_mode == DFM_MEM_MODE_AUTO_UNIFIED) ||
-                             (mem_mode == DFM_MEM_MODE_AUTO && strcmp(d->device_api, "metal") == 0);
-    if (want_unified_probe) {
+    int is_metal = (strcmp(d->device_api, "metal") == 0);
+    int want_wrap_probe = is_metal && (mem_mode == DFM_MEM_MODE_UNIFIED ||
+                                       mem_mode == DFM_MEM_MODE_AUTO_UNIFIED ||
+                                       mem_mode == DFM_MEM_MODE_AUTO);
+    if (want_wrap_probe && rt->gpu_buf_wrap_host != NULL) {
         void *probe_mem = NULL;
         if (posix_memalign(&probe_mem, (size_t)d->page_size, (size_t)d->page_size) == 0 && probe_mem != NULL) {
             uint64_t probe_buf = rt->gpu_buf_wrap_host(ctx_addr, (uint64_t)(uintptr_t)probe_mem, d->page_size);
             if (probe_buf != 0) {
                 rt->gpu_buf_destroy(probe_buf);
-                d->unified_mem = 1;
+                d->supports_host_wrap = 1;
             }
             free(probe_mem);
         }
     }
-    if (mem_mode == DFM_MEM_MODE_UNIFIED && !d->unified_mem) {
+    d->unified_mem = d->supports_host_wrap ||
+                     (!is_metal && mem_mode == DFM_MEM_MODE_AUTO_UNIFIED);
+    if (mem_mode == DFM_MEM_MODE_UNIFIED && !d->supports_host_wrap) {
         rt->gpu_buf_destroy(empty_buf);
         rt->gpu_ctx_destroy(ctx_addr);
         d->empty_buf_addr = 0;
@@ -6166,7 +6193,7 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
         d->total_vram = 0;
     }
 
-    if (d->unified_mem && strcmp(d->device_api, "metal") == 0 && d->buf_subview != NULL) {
+    if (d->supports_host_wrap && is_metal && d->buf_subview != NULL) {
         d->use_metal_slabs = 1;
         if (d->total_vram >= (int64_t)24 * 1024 * 1024 * 1024) {
             d->slab_max_bytes = (int64_t)1024 * 1024 * 1024;
@@ -6182,7 +6209,7 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     int m4_fast_nax = 0;
     int m4_staged_w4 = 0;
     int m4_prefill_nax = 0;
-    if (g_dfm_priv.pinned && d->unified_mem && d->device_id == 0 && strcmp(d->device_api, "metal") == 0) {
+    if (g_dfm_priv.pinned && d->supports_host_wrap && d->device_id == 0 && is_metal) {
         m4_attempted = 1;
         d->m4_ctx = dfm_m4_call_ctx_create(
             d->device_name, &rt_state->m4_counters, m4_init_reason, sizeof(m4_init_reason)
@@ -6237,7 +6264,7 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
             char msg[160];
             snprintf(msg, sizeof(msg),
                      "GPU context for device_id=%d is already initialized in %s memory mode",
-                     device_id, winner->unified_mem ? "unified" : "discrete");
+                     device_id, winner->supports_host_wrap ? "unified" : "discrete");
             return make_error_binary(env, msg);
         }
         return enif_make_tuple3(env, g_atoms.ok, term, g_atoms.existing);
@@ -8277,7 +8304,7 @@ static void dfm_gpu_exec_invoke_job(
         }
     }
 
-    if (!alloc_ok && (did_discrete_upload || used_direct_upload || (rc != 0 && !d->unified_mem))) {
+    if (!alloc_ok && (did_discrete_upload || used_direct_upload || (rc != 0 && !d->supports_host_wrap))) {
         stream_quiescent = (gpu_sync_stream(s) == 0);
     }
 
@@ -8348,7 +8375,7 @@ static void dfm_gpu_exec_invoke_job(
         goto finish;
     }
 
-    if (mode == DFM_GPU_MODE_HOST && !d->unified_mem) {
+    if (mode == DFM_GPU_MODE_HOST && !d->supports_host_wrap) {
         int dl_host_oom = 0;
         for (unsigned int j = 0; j < out_len; j++) {
             if (out_sizes[j] == 0) {
@@ -8814,7 +8841,7 @@ static void dfm_gpu_exec_metal4_job(
     }
 
     /* Native Metal 4 bridge is disabled on unpinned inline fallback or when context is absent. */
-    if (inline_env != NULL || d->m4_ctx == NULL || !d->unified_mem) {
+    if (inline_env != NULL || d->m4_ctx == NULL || !d->supports_host_wrap) {
         dfm_m4_call_record_fallback();
         reply_val = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.metal4_unsupported);
         goto finish;
@@ -9959,6 +9986,7 @@ static void dfm_gpu_exec_job(
                 g_atoms.k_device_free,
                 g_atoms.k_device_total,
                 g_atoms.k_unified_memory,
+                g_atoms.k_host_wrap,
                 g_atoms.k_alloc_seq,
                 g_atoms.k_retired_kernels,
                 g_atoms.k_pending_retire_kernels,
@@ -9981,6 +10009,7 @@ static void dfm_gpu_exec_job(
                 enif_make_int64(reply_env, dev_free),
                 enif_make_int64(reply_env, dev_total),
                 d->unified_mem ? g_atoms.true_atom : g_atoms.false_atom,
+                d->supports_host_wrap ? g_atoms.true_atom : g_atoms.false_atom,
                 enif_make_uint64(reply_env, atomic_load_explicit(&d->alloc_seq, memory_order_relaxed)),
                 enif_make_uint64(reply_env, atomic_load_explicit(&d->retired_kernels_count, memory_order_relaxed)),
                 enif_make_uint64(reply_env, pending_retire_kernels),
@@ -10006,7 +10035,7 @@ static void dfm_gpu_exec_job(
             }
             reply_val = build_device_info_reply(
                 reply_env, d->device_id, d->device_name, d->device_api,
-                d->unified_mem, dev_free, dev_total, 1
+                d->unified_mem, d->supports_host_wrap, dev_free, dev_total, 1
             );
             break;
         }
@@ -10076,7 +10105,7 @@ static void dfm_gpu_exec_job(
             int copy_if_unaligned = job->u.from_ptr.copy_if_unaligned;
             drain_retired_stream_ex(s, 0, defer_dlpack);
 
-            if (d->unified_mem) {
+            if (d->supports_host_wrap) {
                 int aligned = (d->page_size <= 1) || ((addr % (uint64_t)d->page_size) == 0);
                 if (aligned) {
                     int64_t wrap_sz = align_up_i64(nbytes, d->page_size);
@@ -10342,7 +10371,7 @@ static void dfm_gpu_exec_job(
                         }
                     }
                 }
-            } else if (dl_dev_type == kDLCPU && d->unified_mem) {
+            } else if (dl_dev_type == kDLCPU && d->supports_host_wrap) {
                 int aligned = (d->page_size <= 1) || ((eff_addr % (uint64_t)d->page_size) == 0);
                 if (aligned) {
                     int64_t wrap_sz = align_up_i64(nbytes, d->page_size);
@@ -10408,7 +10437,7 @@ static void dfm_gpu_exec_job(
                         }
                     }
                 }
-            } else if (dl_dev_type == kDLCPU && !d->unified_mem) {
+            } else if (dl_dev_type == kDLCPU && !d->supports_host_wrap) {
                 if (!copy_if_host) {
                     err_term = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.host_to_discrete_copy_required);
                 } else {
@@ -10582,8 +10611,8 @@ static ERL_NIF_TERM nif_gpu_from_binary_async(ErlNifEnv *env, int argc, const ER
         return make_oom_error(env, 1, ab);
     }
 
-    /* Large (> 1 MB) unified memory uploads offload posix_memalign + memcpy to DirtyCpu. */
-    if (d->unified_mem && bin.size > DFM_LARGE_UNIFIED_BYTES) {
+    /* Large (> 1 MB) host-wrapped uploads offload posix_memalign + memcpy to DirtyCpu. */
+    if (d->supports_host_wrap && bin.size > DFM_LARGE_UNIFIED_BYTES) {
         return g_atoms.use_dirty_cpu;
     }
 
@@ -10642,8 +10671,8 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
         return make_oom_error(env, 1, ab);
     }
 
-    /* Fast path: pop an exact-size pooled unified buffer under pool_lock and memcpy right here. */
-    if (d->unified_mem) {
+    /* Fast path: pop an exact-size pooled host-wrapped buffer under pool_lock and memcpy right here. */
+    if (d->supports_host_wrap) {
         /*
          * Pre-allocate DfmGpuBacking + DfmGpuBuf BEFORE locking d->pool_lock or popping
          * from d->pool so the pool-hit fast path is 100% infallible under host OOM and
@@ -11957,7 +11986,7 @@ static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ER
         return enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_stream);
     }
 
-    if (d->m4_ctx == NULL || !d->unified_mem || !g_dfm_priv.pinned) {
+    if (d->m4_ctx == NULL || !d->supports_host_wrap || !g_dfm_priv.pinned) {
         dfm_m4_call_record_fallback();
         return enif_make_tuple2(env, g_atoms.error, g_atoms.metal4_unsupported);
     }
@@ -12342,7 +12371,7 @@ static int dlpack_capsule_try_claim(DfmDlpackCapsule *cap, uint32_t target_state
     }
 }
 
-/* gpu_is_unified(gpu_ctx): lock-free read of immutable unified-memory flag. */
+/* gpu_is_unified(gpu_ctx): lock-free read of context unified-memory flag. */
 static ERL_NIF_TERM nif_gpu_is_unified(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     if (argc != 1) return enif_make_badarg(env);
     DfmGpuDevice *d = NULL;
@@ -12350,6 +12379,16 @@ static ERL_NIF_TERM nif_gpu_is_unified(ErlNifEnv *env, int argc, const ERL_NIF_T
         return enif_make_badarg(env);
     }
     return d->unified_mem ? g_atoms.true_atom : g_atoms.false_atom;
+}
+
+/* gpu_supports_host_wrap(gpu_ctx): lock-free read of immutable host-pointer wrapping flag. */
+static ERL_NIF_TERM nif_gpu_supports_host_wrap(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) return enif_make_badarg(env);
+    DfmGpuDevice *d = NULL;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d) {
+        return enif_make_badarg(env);
+    }
+    return d->supports_host_wrap ? g_atoms.true_atom : g_atoms.false_atom;
 }
 
 /* gpu_to_pointer_async(gpu_buf, sync_bool, ref) */
@@ -12380,7 +12419,7 @@ static ERL_NIF_TERM nif_gpu_to_pointer_async(ErlNifEnv *env, int argc, const ERL
             backing_unref_locked(d, bk);
             pthread_mutex_unlock(&d->retire_lock);
         }
-        if (!d->unified_mem && strcmp(d->device_api, "metal") == 0) {
+        if (!d->supports_host_wrap && strcmp(d->device_api, "metal") == 0) {
             return enif_make_tuple2(env, g_atoms.error, g_atoms.metal_discrete_pointer_unsupported);
         }
         return enif_make_tuple3(env, g_atoms.ok, enif_make_uint64(env, 0), enif_make_uint64(env, 0));
@@ -12465,7 +12504,7 @@ static ERL_NIF_TERM nif_gpu_from_pointer_async(ErlNifEnv *env, int argc, const E
         return enif_make_badarg(env);
     }
 
-    if (!d->unified_mem && strcmp(d->device_api, "metal") == 0) {
+    if (!d->supports_host_wrap && strcmp(d->device_api, "metal") == 0) {
         return enif_make_tuple2(env, g_atoms.error, g_atoms.metal_discrete_pointer_unsupported);
     }
 
@@ -12486,7 +12525,7 @@ static ERL_NIF_TERM nif_gpu_from_pointer_async(ErlNifEnv *env, int argc, const E
         return enif_make_badarg(env);
     }
 
-    if (d->unified_mem) {
+    if (d->supports_host_wrap) {
         int aligned = (d->page_size <= 1) || (((uint64_t)addr % (uint64_t)d->page_size) == 0);
         if (!aligned && !copy_if_unaligned) {
             return make_error_tagged(env, g_atoms.unaligned_pointer, enif_make_int64(env, d->page_size));
@@ -12651,7 +12690,7 @@ static ERL_NIF_TERM nif_dlpack_from_gpu_async(ErlNifEnv *env, int argc, const ER
         return enif_make_badarg(env);
     }
 
-    if (!d->unified_mem && strcmp(d->device_api, "metal") == 0) {
+    if (!d->supports_host_wrap && strcmp(d->device_api, "metal") == 0) {
         if (bk != NULL) {
             pthread_mutex_lock(&d->retire_lock);
             backing_unref_locked(d, bk);
@@ -12668,7 +12707,7 @@ static ERL_NIF_TERM nif_dlpack_from_gpu_async(ErlNifEnv *env, int argc, const ER
         }
         int32_t dl_dev_type = kDLCPU;
         int32_t dl_dev_id = 0;
-        if (!d->unified_mem) {
+        if (!d->supports_host_wrap) {
             if (strcmp(d->device_api, "cuda") == 0) {
                 dl_dev_type = kDLCUDA;
                 dl_dev_id = d->device_id;
@@ -13231,7 +13270,7 @@ static ERL_NIF_TERM nif_dlpack_import_gpu_async(ErlNifEnv *env, int argc, const 
             return enif_make_tuple2(env, g_atoms.error, g_atoms.device_mismatch);
         }
     } else if (dev_type == kDLCPU) {
-        if (d->unified_mem) {
+        if (d->supports_host_wrap) {
             int aligned = (d->page_size <= 1) || ((parsed.eff_addr % (uint64_t)d->page_size) == 0);
             if (parsed.total_bytes > 0 && !aligned) {
                 if (!copy_if_unaligned) {
@@ -13492,6 +13531,7 @@ static ErlNifFunc nif_funcs[] = {
     {"gpu_create_stream", 1, nif_gpu_create_stream, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_sync_stream_async", 2, nif_gpu_sync_stream_async, 0},
     {"gpu_is_unified", 1, nif_gpu_is_unified, 0},
+    {"gpu_supports_host_wrap", 1, nif_gpu_supports_host_wrap, 0},
     {"gpu_to_pointer_async", 3, nif_gpu_to_pointer_async, 0},
     {"gpu_from_pointer_async", 6, nif_gpu_from_pointer_async, 0},
     {"gpu_set_pinned_staging", 3, nif_gpu_set_pinned_staging, 0},

@@ -749,6 +749,38 @@ defmodule Mix.Tasks.Dfm.DoctorTest do
       assert output =~ "0 fail"
     end
 
+    test "prints host_wrap boolean when present and ignores non-boolean values" do
+      for {hw, expected_suffix} <- [
+            {true, ", host_wrap: true"},
+            {false, ", host_wrap: false"},
+            {:unknown, ""}
+          ] do
+        output =
+          capture_io(fn ->
+            assert :ok ==
+                     Doctor.run([],
+                       silico_gpu_probe: fn -> {:ok, %{probe: %{complete: true}, devices: []}} end,
+                       gpu_device_count: fn -> {:ok, 1} end,
+                       gpu_device_info: fn 0 ->
+                         {:ok,
+                          %{
+                            id: 0,
+                            name: "Test GPU",
+                            api: "metal",
+                            unified_memory: true,
+                            host_wrap: hw,
+                            total_vram: 8_589_934_592
+                          }}
+                       end,
+                       gpu_max_streams: fn 0 -> {:ok, 1} end
+                     )
+          end)
+
+        assert output =~
+                 "[ok] GPU 0: Test GPU (api: metal, memory: unified#{expected_suffix}, VRAM: 8.0 GiB, max_streams: 1)"
+      end
+    end
+
     test "degraded beam CPU probe emits warning without failing --strict" do
       output =
         capture_io(fn ->

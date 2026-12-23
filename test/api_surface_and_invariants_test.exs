@@ -1149,7 +1149,7 @@ defmodule DarkFlameMaster.ApiSurfaceAndInvariantsTest do
         :ok = GPU.set_cache_limit(custom_cache)
 
         # Conflicting memory_mode request on an active GPU context must fail closed
-        if before.unified_memory do
+        if before.host_wrap do
           assert {:error, msg} = GPU.context(device_id: 0, gpu_memory_mode: :discrete)
           assert msg =~ "already initialized in unified memory mode"
         else

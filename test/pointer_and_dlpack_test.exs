@@ -57,6 +57,7 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
     #include <stdlib.h>
     #include <string.h>
     #include <stdatomic.h>
+    #include <unistd.h>
 
     typedef struct { int32_t device_type; int32_t device_id; } DLDevice;
     typedef struct { uint8_t code; uint8_t bits; uint16_t lanes; } DLDataType;
@@ -171,9 +172,11 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
         const uint64_t *in_u64 = (const uint64_t *)(uintptr_t)inputs[0];
         uint64_t *out_u64 = (uint64_t *)(uintptr_t)outputs[0];
         uint64_t mode = in_u64[0];
+        long sys_pg = sysconf(_SC_PAGESIZE);
+        size_t align = (sys_pg > 16384) ? (size_t)sys_pg : 16384u;
         if (mode == 3) {
             CProducerV1 *p = (CProducerV1 *)calloc(1, sizeof(CProducerV1));
-            if (posix_memalign(&p->raw_buf, 16384, 16384) != 0) return -1;
+            if (posix_memalign(&p->raw_buf, align, align) != 0) return -1;
             float *f = (float *)p->raw_buf;
             for (int i = 0; i < 4096; i++) f[i] = (float)(i + 1) * 0.5f;
             p->shape[0] = 4096;
@@ -196,8 +199,8 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
             return 0;
         }
         CProducerV0 *p = (CProducerV0 *)calloc(1, sizeof(CProducerV0));
-        size_t alloc_sz = (mode == 10) ? 65536 : 16384;
-        if (posix_memalign(&p->raw_buf, 16384, alloc_sz) != 0) return -1;
+        size_t alloc_sz = (mode == 10) ? (align > 65536u ? align : 65536u) : align;
+        if (posix_memalign(&p->raw_buf, align, alloc_sz) != 0) return -1;
         float *f = (float *)p->raw_buf;
         if (mode == 0) {
             for (int i = 0; i < 4096; i++) f[i] = (float)i * 2.0f + 1.0f;
@@ -680,8 +683,8 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
       assert Nx.to_flat_list(Nx.slice(doubled, [0], [8])) ==
                [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0]
 
-      # Unaligned pointer (+16 bytes) on unified memory
-      if mem1.unified_memory do
+      # Unaligned pointer (+16 bytes) when host-pointer wrapping is active
+      if mem1.host_wrap do
         unaligned_ptr = %Nx.Pointer{kind: :local, address: addr + 16, data_size: 16_384 - 16}
 
         assert_raise ArgumentError, ~r/page alignment/, fn ->
@@ -761,7 +764,7 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
       :ok = GPU.free_pooled_memory()
       {:ok, mem0} = GPU.memory_info()
 
-      if mem0.unified_memory do
+      if mem0.host_wrap and mem0.device_api == "metal" do
         # Allocate two 16 KiB tensors on the same slab, free the first (offset 0),
         # flush the idle pool so offset 0 returns to the slab free-span list, and reallocate.
         a = Nx.iota({4096}, type: :f32, backend: @gpu_backend)
@@ -839,8 +842,9 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
         {:ok, cap} = DLPack.to_dlpack(orig, version: version)
         {:ok, info} = DLPack.inspect_capsule(cap)
 
-        # Honest device_type: unified Metal exports as kDLCPU (1), NEVER kDLMetal (8)
-        if mem_info.unified_memory do
+        # Honest device_type: host-wrapped Metal exports as kDLCPU (1), NEVER kDLMetal (8);
+        # CUDA (including UMA) and ROCm export as kDLCUDA (2) / kDLROCM (10).
+        if mem_info.host_wrap do
           assert info.device_type == 1
         else
           assert info.device_type in [2, 10]
@@ -867,8 +871,8 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
         :ok = GPU.sync()
       end
 
-      # GPU -> CPU zero-copy on unified memory
-      if mem_info.unified_memory do
+      # GPU -> CPU zero-copy when host-pointer wrapping is active
+      if mem_info.host_wrap do
         {:ok, cap_cpu} = DLPack.to_dlpack(orig)
         {:ok, cpu_t} = DLPack.from_dlpack(cap_cpu)
         assert cpu_t.data.device == :cpu
@@ -905,7 +909,7 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
     test "live C shared-library zero-copy GPU DLPack interop (exact address match + deleter deferral)" do
       {:ok, mem_info} = GPU.memory_info()
 
-      if mem_info.unified_memory do
+      if mem_info.host_wrap do
         {dir, so_path} = compile_c_dlpack_interop_lib!()
         on_exit(fn -> File.rm_rf!(dir) end)
 
@@ -973,8 +977,11 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
         <<dlm_unaligned::native-unsigned-64, _::native-unsigned-64>> =
           call_c_raw(k_produce, <<9::native-unsigned-64>>, 16)
 
-        assert {:error, {:unaligned_pointer, 16_384}} =
+        assert {:error, {:unaligned_pointer, reported_page_size}} =
                  DLPack.from_dlpack(dlm_unaligned, device: :gpu)
+
+        assert is_integer(reported_page_size) and reported_page_size >= 4096 and
+                 rem(reported_page_size, 4096) == 0
 
         <<cnt_unaligned0::native-signed-64>> = call_c_raw(k_get_cnt, <<>>, 8)
         assert cnt_unaligned0 == 2
@@ -1118,6 +1125,7 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
       alias DarkFlameMaster.{Backend, DLPack, GPU, NIF}
       gpu_b = {Backend, device: :gpu, device_id: 0}
       {:ok, false} = GPU.unified_memory?(device_id: 0)
+      {:ok, false} = GPU.host_wrap?(device_id: 0)
 
       # 1. Symmetric 0-byte to_pointer / from_pointer rejection on Metal forced :discrete
       {:ok, info} = GPU.memory_info()
@@ -1166,6 +1174,35 @@ defmodule DarkFlameMaster.PointerAndDLPackTest do
         )
 
       assert out =~ "DISCRETE_OK"
+    end
+
+    @tag :gpu
+    test "GPU.host_wrap?/1 and NIF.gpu_supports_host_wrap/1 agree with memory_info and device_info" do
+      {:ok, ctx} = GPU.context(device_id: 0)
+      {:ok, unified?} = GPU.unified_memory?(device_id: 0)
+      {:ok, host_wrap?} = GPU.host_wrap?(device_id: 0)
+      {:ok, mem_info} = GPU.memory_info(device_id: 0)
+      {:ok, dev_info} = GPU.device_info(device_id: 0)
+
+      assert NIF.gpu_is_unified(ctx) == unified?
+      assert NIF.gpu_supports_host_wrap(ctx) == host_wrap?
+      assert mem_info.unified_memory == unified?
+      assert mem_info.host_wrap == host_wrap?
+      assert dev_info.unified_memory == unified?
+      assert dev_info.host_wrap == host_wrap?
+
+      if mem_info.device_api == "metal" do
+        forced_discrete? =
+          System.get_env("DFM_GPU_MEMORY_MODE") == "discrete" or
+            Application.get_env(:dark_flame_master, :gpu_memory_mode) == :discrete
+
+        if not forced_discrete? do
+          assert host_wrap? == true
+          assert {:ok, true} == GPU.host_wrap?(device_id: 0)
+        end
+      else
+        refute host_wrap?
+      end
     end
   end
 end

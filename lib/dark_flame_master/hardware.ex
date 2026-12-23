@@ -2120,14 +2120,14 @@ defmodule DarkFlameMaster.Hardware do
   @doc """
   Resolves the NIF memory mode for `gpu_memory_mode: :auto`.
 
-  On macOS Metal, returns `:auto` (C NIF probes unified memory directly).
+  On macOS Metal, returns `:auto` (C NIF probes host-pointer wrapping directly).
   On Linux, performs a zero-wake `Silico.GPU` probe and returns `:auto_unified`
   only when `probe.complete` is true and the target Mojo GPU API unambiguously
-  maps to a zero-copy-eligible unified-memory compute accelerator (currently
-  Linux CUDA unified SoCs such as Grace/Jetson). AMD ROCm/HIP APUs keep `:auto`
-  (`hipMalloc` already allocates from unified KFD GTT memory without the
-  `hipHostRegister` MMU-notifier overhead and concurrent ROCclr hazards); users
-  may still opt in via `gpu_memory_mode: :unified`.
+  maps to a physically unified-memory CUDA compute accelerator (such as
+  Grace/Jetson/GB10, where `unified_memory` is `true` while `host_wrap` stays
+  `false` and native device allocation + pinned staging are used). AMD ROCm/HIP
+  APUs keep `:auto` (`hipMalloc` already allocates from unified KFD GTT memory).
+  Explicit `gpu_memory_mode: :unified` is supported only on host-wrapped Metal GPUs.
   """
   @spec resolve_auto_gpu_memory_mode(reference(), non_neg_integer()) :: :auto | :auto_unified
   def resolve_auto_gpu_memory_mode(rt, device_id)
@@ -2162,8 +2162,8 @@ defmodule DarkFlameMaster.Hardware do
 
   @doc """
   Returns `true` when Linux `Silico.GPU` telemetry (with `probe.complete == true`)
-  unambiguously identifies the given Mojo `device_api` as using zero-copy
-  host-wrapped unified memory under `gpu_memory_mode: :auto`.
+  unambiguously identifies the given Mojo `device_api` as a physically unified-memory
+  accelerator under `gpu_memory_mode: :auto`.
   """
   @spec linux_device_unified?(String.t(), String.t()) :: boolean()
   def linux_device_unified?(device_api, _device_name \\ "")

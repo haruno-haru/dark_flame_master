@@ -573,6 +573,13 @@ defmodule Mix.Tasks.Dfm.Doctor do
               name = Map.get(info, :name, "unknown")
               api = Map.get(info, :api, "unknown")
               mem_mode = if Map.get(info, :unified_memory), do: "unified", else: "discrete"
+
+              host_wrap_part =
+                case Map.fetch(info, :host_wrap) do
+                  {:ok, hw} when is_boolean(hw) -> ", host_wrap: #{hw}"
+                  _ -> ""
+                end
+
               vram_str = format_bytes(Map.get(info, :total_vram))
 
               streams_res =
@@ -593,7 +600,7 @@ defmodule Mix.Tasks.Dfm.Doctor do
 
               {item(
                  :ok,
-                 "GPU 0: #{name} (api: #{api}, memory: #{mem_mode}, VRAM: #{vram_str}, max_streams: #{streams_str})"
+                 "GPU 0: #{name} (api: #{api}, memory: #{mem_mode}#{host_wrap_part}, VRAM: #{vram_str}, max_streams: #{streams_str})"
                ), api}
 
             {:ok, other} ->

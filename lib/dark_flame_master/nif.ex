@@ -676,6 +676,9 @@ defmodule DarkFlameMaster.NIF do
   @spec gpu_is_unified(reference()) :: boolean()
   def gpu_is_unified(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec gpu_supports_host_wrap(reference()) :: boolean()
+  def gpu_supports_host_wrap(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+
   @spec gpu_to_pointer(reference(), boolean()) ::
           {:ok, non_neg_integer(), non_neg_integer()} | {:error, term()}
   def gpu_to_pointer(gpu_buf, sync?) when is_boolean(sync?) do
