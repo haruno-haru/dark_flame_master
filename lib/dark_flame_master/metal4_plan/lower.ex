@@ -914,6 +914,172 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     end
   end
 
+  defp lower_builtin_stage(
+         :quant_gather_w4,
+         %{group_size: group_size, mode: mode, zero_oob?: zero_oob?},
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when group_size in [32, 64, 128] and mode in [:affine, :symmetric] and
+              is_boolean(zero_oob?) do
+    has_bias? = mode == :affine
+    expected_in = if has_bias?, do: 4, else: 3
+
+    with true <- length(st.inputs) == expected_in,
+         [out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [] <- Map.get(st.spec, :in_place, []) do
+      {ids_id, w_id, s_id, b_id} =
+        case st.inputs do
+          [i, w, s, b] -> {i, w, s, b}
+          [i, w, s] -> {i, w, s, nil}
+        end
+
+      ids_node = Map.fetch!(all_nodes, ids_id)
+      w_node = Map.fetch!(all_nodes, w_id)
+      s_node = Map.fetch!(all_nodes, s_id)
+      out_node = Map.fetch!(all_nodes, out_id)
+
+      idx_dtype =
+        case ids_node.type do
+          {:s, 32} -> 0
+          {:u, 32} -> 1
+          {:s, 64} -> 2
+          _ -> nil
+        end
+
+      with true <- idx_dtype != nil,
+           true <- w_node.type == {:u, 32} and tuple_size(w_node.shape) == 2,
+           true <- s_node.type in [{:bf, 16}, {:f, 16}] and tuple_size(s_node.shape) == 2,
+           true <- out_node.type == s_node.type,
+           true <-
+             is_nil(b_id) or
+               (Map.fetch!(all_nodes, b_id).type == s_node.type and
+                  Map.fetch!(all_nodes, b_id).shape == s_node.shape),
+           {v_rows, k_words} <- w_node.shape,
+           true <- SymDim.static_int?(k_words) and k_words > 0 do
+        dim = k_words * 8
+        n_groups = div(dim, group_size)
+        n_tok = Types.shape_size(ids_node.shape)
+
+        if rem(dim, group_size) == 0 and rem(dim, 32) == 0 and
+             s_node.shape == {v_rows, n_groups} and
+             out_node.shape == Tuple.insert_at(ids_node.shape, tuple_size(ids_node.shape), dim) do
+          {:ops,
+           [
+             {:quant_gather_w4,
+              %{
+                arena_mode?: false,
+                ids_id: ids_id,
+                data_ids: if(has_bias?, do: [w_id, s_id, b_id], else: [w_id, s_id]),
+                out_id: out_id,
+                type: out_node.type,
+                n_tok: n_tok,
+                dim: dim,
+                group_size: group_size,
+                n_tables: 1,
+                n_arenas: 0,
+                table_rows: [v_rows],
+                idx_dtype: idx_dtype,
+                has_bias?: has_bias?,
+                zero_oob?: zero_oob?
+              }}
+           ]}
+        else
+          :unsupported
+        end
+      else
+        _ -> :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
+         :quant_gather_w4_arenas,
+         %{
+           dim: dim,
+           group_size: group_size,
+           mode: mode,
+           zero_oob?: zero_oob?,
+           table_rows: table_rows
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when is_integer(dim) and dim > 0 and group_size in [32, 64, 128] and
+              rem(dim, group_size) == 0 and rem(dim, 32) == 0 and
+              mode in [:affine, :symmetric] and is_boolean(zero_oob?) and
+              is_list(table_rows) and length(table_rows) >= 1 and length(table_rows) <= 16 do
+    n_tables = length(table_rows)
+    n_arenas = div(n_tables + 1, 2)
+
+    with [ids_id | arena_ids] <- st.inputs,
+         true <- length(arena_ids) == n_arenas,
+         [out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [] <- Map.get(st.spec, :in_place, []) do
+      ids_node = Map.fetch!(all_nodes, ids_id)
+      out_node = Map.fetch!(all_nodes, out_id)
+
+      idx_dtype =
+        case ids_node.type do
+          {:s, 32} -> 0
+          {:u, 32} -> 1
+          {:s, 64} -> 2
+          _ -> nil
+        end
+
+      arenas_ok? =
+        Enum.all?(arena_ids, fn aid ->
+          n = Map.fetch!(all_nodes, aid)
+          n.type == {:u, 8} and tuple_size(n.shape) == 1
+        end)
+
+      ids_rank = tuple_size(ids_node.shape)
+
+      if idx_dtype != nil and arenas_ok? and out_node.type in [{:bf, 16}, {:f, 16}] and
+           ids_rank >= 1 and elem(ids_node.shape, ids_rank - 1) == n_tables and
+           out_node.shape == Tuple.insert_at(ids_node.shape, tuple_size(ids_node.shape), dim) do
+        n_tok =
+          ids_node.shape
+          |> Tuple.to_list()
+          |> Enum.drop(-1)
+          |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        {:ops,
+         [
+           {:quant_gather_w4,
+            %{
+              arena_mode?: true,
+              ids_id: ids_id,
+              data_ids: arena_ids,
+              out_id: out_id,
+              type: out_node.type,
+              n_tok: n_tok,
+              dim: dim,
+              group_size: group_size,
+              n_tables: n_tables,
+              n_arenas: n_arenas,
+              table_rows: table_rows,
+              idx_dtype: idx_dtype,
+              has_bias?: mode == :affine,
+              zero_oob?: zero_oob?
+            }}
+         ]}
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
   defp lower_builtin_stage(_kind, _attrs, _st, _all_nodes, _aliases, _input_slots),
     do: :unsupported
 

@@ -30,7 +30,7 @@ defmodule DarkFlameMaster.Quantization do
 
   import Nx.Defn, only: [deftransform: 2]
 
-  alias DarkFlameMaster.{Backend, Dynamic, QuantizedWeight, Toolchain}
+  alias DarkFlameMaster.{Backend, CustomKernel.Builtin, Dynamic, QuantizedWeight, Toolchain}
 
   @valid_bits [4, 8]
   @valid_group_sizes [32, 64, 128]
@@ -1132,6 +1132,685 @@ defmodule DarkFlameMaster.Quantization do
   defp integer_tensor_type?({:u, _}), do: true
   defp integer_tensor_type?(_), do: false
 
+  @doc """
+  Computes the canonical 16-byte-aligned byte layout for packing 1 or 2 rank-2 4-bit
+  quantized tables into a single contiguous `:u8` arena buffer.
+
+  ## Options
+
+    * `:type` - `{:bf, 16}` (default) or `{:f, 16}`
+    * `:group_size` - `32`, `64` (default), or `128`
+    * `:mode` - `:affine` (default) or `:symmetric`
+  """
+  @spec arena_layout([non_neg_integer()], pos_integer(), keyword()) :: %{
+          total_bytes: non_neg_integer(),
+          tables: [map()]
+        }
+  def arena_layout(table_rows, dim, opts \\ [])
+      when is_list(table_rows) and is_integer(dim) and is_list(opts) do
+    opts = Keyword.validate!(opts, type: {:bf, 16}, group_size: 64, mode: :affine)
+    type = opts |> Keyword.fetch!(:type) |> Nx.Type.normalize!()
+    group_size = Keyword.fetch!(opts, :group_size)
+    mode = Keyword.fetch!(opts, :mode)
+
+    unless length(table_rows) in [1, 2] and
+             Enum.all?(table_rows, &(is_integer(&1) and &1 >= 0)) do
+      raise ArgumentError,
+            "Quantization.arena_layout/3 requires 1 or 2 non-negative row counts, got #{inspect(table_rows)}"
+    end
+
+    validate_config!(4, group_size, mode)
+
+    unless type in [{:bf, 16}, {:f, 16}] do
+      raise ArgumentError,
+            "Quantization.arena_layout/3 requires :bf16 or :f16 type, got #{inspect(type)}"
+    end
+
+    if dim <= 0 or rem(dim, group_size) != 0 or rem(dim, 32) != 0 do
+      raise ArgumentError,
+            "Quantization.arena_layout/3 requires dim > 0 divisible by 32 and group_size (#{group_size}), got #{dim}"
+    end
+
+    w_row_bytes = div(dim, 8) * 4
+    sb_row_bytes = div(dim, group_size) * 2
+    has_bias? = mode == :affine
+
+    {tables_rev, total_bytes} =
+      Enum.reduce(table_rows, {[], 0}, fn rows, {acc, off} ->
+        w_off = align16(off)
+        w_len = rows * w_row_bytes
+        s_off = align16(w_off + w_len)
+        s_len = rows * sb_row_bytes
+
+        {b_off, b_len, end_off} =
+          if has_bias? do
+            bo = align16(s_off + s_len)
+            {bo, s_len, bo + s_len}
+          else
+            {s_off, 0, s_off + s_len}
+          end
+
+        entry = %{
+          rows: rows,
+          w_off: w_off,
+          w_len: w_len,
+          s_off: s_off,
+          s_len: s_len,
+          b_off: b_off,
+          b_len: b_len
+        }
+
+        {[entry | acc], end_off}
+      end)
+
+    %{total_bytes: total_bytes, tables: Enum.reverse(tables_rev)}
+  end
+
+  @doc """
+  Packs 1 or 2 compatible rank-2 4-bit `DarkFlameMaster.QuantizedWeight` tables into a
+  single contiguous 16-byte-aligned `:u8` arena tensor suitable for `gather_paired_tables/4`.
+  """
+  @spec pack_table_arena([QuantizedWeight.t()]) :: Nx.Tensor.t()
+  def pack_table_arena([first | _] = qws) when length(qws) in [1, 2] do
+    Enum.each(qws, &validate_quantized_weight!/1)
+
+    if first.bits != 4 or first.type not in [{:bf, 16}, {:f, 16}] or tuple_size(first.shape) != 2 do
+      raise ArgumentError,
+            "Quantization.pack_table_arena/1 requires rank-2 4-bit :bf16/:f16 QuantizedWeights"
+    end
+
+    {_rows0, dim} = first.shape
+
+    Enum.each(qws, fn qw ->
+      unless tuple_size(qw.shape) == 2 and elem(qw.shape, 1) == dim and qw.bits == 4 and
+               qw.group_size == first.group_size and qw.mode == first.mode and
+               qw.type == first.type do
+        raise ArgumentError,
+              "Quantization.pack_table_arena/1 requires all tables to share dim, group_size, mode, and type"
+      end
+    end)
+
+    rows_list = Enum.map(qws, &elem(&1.shape, 0))
+
+    layout =
+      arena_layout(rows_list, dim,
+        type: first.type,
+        group_size: first.group_size,
+        mode: first.mode
+      )
+
+    {iodata_rev, cur_off} =
+      Enum.zip(qws, layout.tables)
+      |> Enum.reduce({[], 0}, fn {qw, seg}, {acc, pos} ->
+        {acc, pos} = append_padded_bin(acc, pos, seg.w_off, Nx.to_binary(qw.packed))
+        {acc, pos} = append_padded_bin(acc, pos, seg.s_off, Nx.to_binary(qw.scales))
+
+        if qw.mode == :affine do
+          append_padded_bin(acc, pos, seg.b_off, Nx.to_binary(qw.biases))
+        else
+          {acc, pos}
+        end
+      end)
+
+    bin =
+      cond do
+        cur_off > layout.total_bytes ->
+          raise ArgumentError,
+                "Quantization.pack_table_arena/1 payload size #{cur_off} exceeded layout size #{layout.total_bytes}"
+
+        cur_off < layout.total_bytes ->
+          IO.iodata_to_binary(
+            Enum.reverse([<<0::unit(8)-size(layout.total_bytes - cur_off)>> | iodata_rev])
+          )
+
+        true ->
+          IO.iodata_to_binary(Enum.reverse(iodata_rev))
+      end
+
+    backend =
+      case first.packed.data do
+        %Backend{device: :gpu, device_id: did} -> {Backend, device: :gpu, device_id: did}
+        %Backend{device: dev} -> {Backend, device: dev}
+        _ -> Nx.BinaryBackend
+      end
+
+    Nx.from_binary(bin, {:u, 8}) |> Nx.backend_transfer(backend)
+  end
+
+  @doc """
+  Gathers and dequantizes rows from a rank-2 quantized embedding table `qw` of logical shape
+  `{V, K}` using integer `indices` (`:s32`, `:u32`, or `:s64`).
+
+  Returns a tensor of shape `Tuple.append(indices.shape, K)` and type `qw.type`.
+  Matches `dequantize` arithmetic (`T(fma(float(q), float(s), float(b)))` for affine mode).
+
+  ## Options
+
+    * `:zero_oob` - when `false` (default), out-of-bounds indices clamp to `[0, V - 1]`
+      (or zero-fill when `V == 0`); when `true`, out-of-bounds indices write `0.0` without
+      reading out-of-bounds memory.
+  """
+  deftransform gather_rows(qw, indices, opts \\ []) do
+    do_gather_rows(qw, indices, opts)
+  end
+
+  @doc false
+  def do_gather_rows(%QuantizedWeight{} = qw, %Nx.Tensor{} = indices, opts \\ [])
+      when is_list(opts) do
+    opts = Keyword.validate!(opts, zero_oob: false)
+    zero_oob? = Keyword.fetch!(opts, :zero_oob)
+
+    unless is_boolean(zero_oob?) do
+      raise ArgumentError,
+            "Quantization.gather_rows/3 :zero_oob must be a boolean, got #{inspect(zero_oob?)}"
+    end
+
+    validate_quantized_weight!(qw)
+
+    if tuple_size(qw.shape) != 2 do
+      raise ArgumentError,
+            "Quantization.gather_rows/3 requires a rank-2 QuantizedWeight {V, K}, got #{inspect(qw.shape)}"
+    end
+
+    unless indices.type in [{:s, 32}, {:u, 32}, {:s, 64}] do
+      raise ArgumentError,
+            "Quantization.gather_rows/3 requires :s32, :u32, or :s64 indices, got #{inspect(indices.type)}"
+    end
+
+    {v_rows, k} = qw.shape
+    out_shape = Tuple.insert_at(indices.shape, tuple_size(indices.shape), k)
+
+    if qw.bits == 4 and qw.type in [{:bf, 16}, {:f, 16}] and rem(k, 32) == 0 do
+      args =
+        [indices, qw.packed, qw.scales] ++
+          if(qw.mode == :affine, do: [qw.biases], else: [])
+
+      attrs = %{
+        group_size: qw.group_size,
+        mode: qw.mode,
+        zero_oob?: zero_oob?
+      }
+
+      out_tmpl = Nx.template(out_shape, qw.type)
+      fallback = build_gather_rows_fallback(v_rows, k, qw.group_size, qw.mode, qw.type, zero_oob?)
+      Builtin.invoke(:quant_gather_w4, args, out_tmpl, attrs, fallback: fallback)
+    else
+      gather_rows_fallback(
+        indices,
+        qw.packed,
+        qw.scales,
+        qw.biases,
+        v_rows,
+        k,
+        qw.bits,
+        qw.group_size,
+        qw.mode,
+        qw.type,
+        zero_oob?
+      )
+    end
+  end
+
+  @doc """
+  Gathers and dequantizes rows across `1..16` independent 4-bit quantized tables packed into
+  `1..8` contiguous 16-byte-aligned `:u8` arenas (`pack_table_arena/1` or streaming loader)
+  in a single dispatch.
+
+  `indices` must have type `:s32`, `:u32`, or `:s64` and shape `{..., n_tables}` where
+  `n_tables == length(table_rows)`. Returns a tensor of shape `{..., n_tables, dim}` and
+  type `:bf16` or `:f16`.
+
+  ## Options
+
+    * `:dim` (required) - output dimension per table (`dim > 0`, divisible by `32` and `group_size`)
+    * `:type` - `{:bf, 16}` (default) or `{:f, 16}`
+    * `:group_size` - `32`, `64` (default), or `128`
+    * `:mode` - `:affine` (default) or `:symmetric`
+    * `:zero_oob` - clamp OOB indices to `[0, rows - 1]` when `false` (default) or zero-fill when `true`
+  """
+  deftransform gather_paired_tables(arenas, table_rows, indices, opts \\ []) do
+    do_gather_paired_tables(arenas, table_rows, indices, opts)
+  end
+
+  @doc false
+  def do_gather_paired_tables(arenas, table_rows, %Nx.Tensor{} = indices, opts \\ [])
+      when is_list(arenas) and is_list(table_rows) and is_list(opts) do
+    opts =
+      Keyword.validate!(opts,
+        dim: nil,
+        type: {:bf, 16},
+        group_size: 64,
+        mode: :affine,
+        zero_oob: false
+      )
+
+    dim = Keyword.fetch!(opts, :dim)
+    type = opts |> Keyword.fetch!(:type) |> Nx.Type.normalize!()
+    group_size = Keyword.fetch!(opts, :group_size)
+    mode = Keyword.fetch!(opts, :mode)
+    zero_oob? = Keyword.fetch!(opts, :zero_oob)
+
+    n_tables = length(table_rows)
+    n_arenas = length(arenas)
+
+    unless n_tables >= 1 and n_tables <= 16 and
+             Enum.all?(table_rows, &(is_integer(&1) and &1 >= 0)) do
+      raise ArgumentError,
+            "Quantization.gather_paired_tables/4 requires 1..16 non-negative table_rows, got #{inspect(table_rows)}"
+    end
+
+    expected_arenas = div(n_tables + 1, 2)
+
+    unless n_arenas == expected_arenas and
+             Enum.all?(arenas, &match?(%Nx.Tensor{type: {:u, 8}, shape: {_}}, &1)) do
+      raise ArgumentError,
+            "Quantization.gather_paired_tables/4 requires #{expected_arenas} rank-1 :u8 arena tensor(s)"
+    end
+
+    validate_config!(4, group_size, mode)
+
+    unless is_integer(dim) and dim > 0 and rem(dim, group_size) == 0 and rem(dim, 32) == 0 do
+      raise ArgumentError,
+            "Quantization.gather_paired_tables/4 requires dim > 0 divisible by 32 and group_size (#{group_size}), got #{inspect(dim)}"
+    end
+
+    unless type in [{:bf, 16}, {:f, 16}] do
+      raise ArgumentError,
+            "Quantization.gather_paired_tables/4 requires :bf16 or :f16 type, got #{inspect(type)}"
+    end
+
+    unless is_boolean(zero_oob?) do
+      raise ArgumentError,
+            "Quantization.gather_paired_tables/4 :zero_oob must be a boolean, got #{inspect(zero_oob?)}"
+    end
+
+    unless indices.type in [{:s, 32}, {:u, 32}, {:s, 64}] do
+      raise ArgumentError,
+            "Quantization.gather_paired_tables/4 requires :s32, :u32, or :s64 indices, got #{inspect(indices.type)}"
+    end
+
+    if tuple_size(indices.shape) < 1 or
+         elem(indices.shape, tuple_size(indices.shape) - 1) != n_tables do
+      raise ArgumentError,
+            "Quantization.gather_paired_tables/4 requires indices shape {..., #{n_tables}}, got #{inspect(indices.shape)}"
+    end
+
+    arena_min_bytes =
+      arenas
+      |> Enum.with_index()
+      |> Enum.map(fn {arena, a_idx} ->
+        pair_rows = Enum.slice(table_rows, a_idx * 2, 2)
+
+        %{total_bytes: need} =
+          arena_layout(pair_rows, dim, type: type, group_size: group_size, mode: mode)
+
+        {have} = arena.shape
+
+        if have < need do
+          raise ArgumentError,
+                "Quantization.gather_paired_tables/4 arena[#{a_idx}] has #{have} bytes, need at least #{need}"
+        end
+
+        need
+      end)
+
+    out_shape = Tuple.insert_at(indices.shape, tuple_size(indices.shape), dim)
+    out_tmpl = Nx.template(out_shape, type)
+
+    attrs = %{
+      dim: dim,
+      group_size: group_size,
+      mode: mode,
+      zero_oob?: zero_oob?,
+      table_rows: table_rows,
+      arena_min_bytes: arena_min_bytes
+    }
+
+    fallback = build_gather_arenas_fallback(table_rows, dim, group_size, mode, type, zero_oob?)
+
+    Builtin.invoke(:quant_gather_w4_arenas, [indices | arenas], out_tmpl, attrs,
+      fallback: fallback
+    )
+  end
+
+  defp align16(n), do: Bitwise.band(n + 15, Bitwise.bnot(15))
+
+  defp append_padded_bin(acc, pos, target_off, bin) do
+    pad = target_off - pos
+
+    if pad < 0 do
+      raise ArgumentError,
+            "Quantization.pack_table_arena/1 offset overlap: pos=#{pos} > target_off=#{target_off}"
+    end
+
+    acc = if pad > 0, do: [<<0::unit(8)-size(pad)>> | acc], else: acc
+    {[bin | acc], target_off + byte_size(bin)}
+  end
+
+  defp build_gather_rows_fallback(v_rows, k, group_size, :affine, type, zero_oob?) do
+    fn indices, packed, scales, biases ->
+      gather_rows_fallback(
+        indices,
+        packed,
+        scales,
+        biases,
+        v_rows,
+        k,
+        4,
+        group_size,
+        :affine,
+        type,
+        zero_oob?
+      )
+    end
+  end
+
+  defp build_gather_rows_fallback(v_rows, k, group_size, :symmetric, type, zero_oob?) do
+    fn indices, packed, scales ->
+      gather_rows_fallback(
+        indices,
+        packed,
+        scales,
+        nil,
+        v_rows,
+        k,
+        4,
+        group_size,
+        :symmetric,
+        type,
+        zero_oob?
+      )
+    end
+  end
+
+  defp build_gather_arenas_fallback(table_rows, dim, group_size, mode, type, zero_oob?) do
+    n_arenas = div(length(table_rows) + 1, 2)
+
+    case n_arenas do
+      1 ->
+        fn idx, a0 ->
+          gather_arenas_fallback(idx, [a0], table_rows, dim, group_size, mode, type, zero_oob?)
+        end
+
+      2 ->
+        fn idx, a0, a1 ->
+          gather_arenas_fallback(
+            idx,
+            [a0, a1],
+            table_rows,
+            dim,
+            group_size,
+            mode,
+            type,
+            zero_oob?
+          )
+        end
+
+      3 ->
+        fn idx, a0, a1, a2 ->
+          gather_arenas_fallback(
+            idx,
+            [a0, a1, a2],
+            table_rows,
+            dim,
+            group_size,
+            mode,
+            type,
+            zero_oob?
+          )
+        end
+
+      4 ->
+        fn idx, a0, a1, a2, a3 ->
+          gather_arenas_fallback(
+            idx,
+            [a0, a1, a2, a3],
+            table_rows,
+            dim,
+            group_size,
+            mode,
+            type,
+            zero_oob?
+          )
+        end
+
+      5 ->
+        fn idx, a0, a1, a2, a3, a4 ->
+          gather_arenas_fallback(
+            idx,
+            [a0, a1, a2, a3, a4],
+            table_rows,
+            dim,
+            group_size,
+            mode,
+            type,
+            zero_oob?
+          )
+        end
+
+      6 ->
+        fn idx, a0, a1, a2, a3, a4, a5 ->
+          gather_arenas_fallback(
+            idx,
+            [a0, a1, a2, a3, a4, a5],
+            table_rows,
+            dim,
+            group_size,
+            mode,
+            type,
+            zero_oob?
+          )
+        end
+
+      7 ->
+        fn idx, a0, a1, a2, a3, a4, a5, a6 ->
+          gather_arenas_fallback(
+            idx,
+            [a0, a1, a2, a3, a4, a5, a6],
+            table_rows,
+            dim,
+            group_size,
+            mode,
+            type,
+            zero_oob?
+          )
+        end
+
+      8 ->
+        fn idx, a0, a1, a2, a3, a4, a5, a6, a7 ->
+          gather_arenas_fallback(
+            idx,
+            [a0, a1, a2, a3, a4, a5, a6, a7],
+            table_rows,
+            dim,
+            group_size,
+            mode,
+            type,
+            zero_oob?
+          )
+        end
+    end
+  end
+
+  defp gather_arenas_fallback(indices, arenas, table_rows, dim, group_size, mode, type, zero_oob?) do
+    n_tables = length(table_rows)
+    out_shape = Tuple.insert_at(indices.shape, tuple_size(indices.shape), dim)
+    n_tok = div(Nx.size(indices), n_tables)
+
+    if n_tok == 0 do
+      Nx.broadcast(Nx.tensor(0.0, type: type), out_shape)
+    else
+      idx_2d = Nx.reshape(indices, {n_tok, n_tables})
+      k_words = div(dim, 8)
+      n_groups = div(dim, group_size)
+
+      slices =
+        Enum.with_index(arenas)
+        |> Enum.flat_map(fn {arena, a_idx} ->
+          pair_rows = Enum.slice(table_rows, a_idx * 2, 2)
+
+          %{tables: segs} =
+            arena_layout(pair_rows, dim, type: type, group_size: group_size, mode: mode)
+
+          Enum.with_index(segs)
+          |> Enum.map(fn {seg, slot} ->
+            tab = a_idx * 2 + slot
+            tab_ids = idx_2d |> Nx.slice([0, tab], [n_tok, 1]) |> Nx.reshape({n_tok})
+
+            if seg.rows == 0 do
+              Nx.broadcast(Nx.tensor(0.0, type: type), {n_tok, 1, dim})
+            else
+              {valid, idx_safe} = clamp_gather_indices(tab_ids, seg.rows)
+
+              # Gather ONLY the n_tok rows in raw :u8 BEFORE widening to :u32 / :u16.
+              w_g =
+                arena
+                |> Nx.slice([seg.w_off], [seg.w_len])
+                |> Nx.reshape({seg.rows, k_words * 4})
+                |> Nx.take(idx_safe, axis: 0)
+                |> u8_bytes_to_u32({n_tok, k_words})
+
+              s_g =
+                arena
+                |> Nx.slice([seg.s_off], [seg.s_len])
+                |> Nx.reshape({seg.rows, n_groups * 2})
+                |> Nx.take(idx_safe, axis: 0)
+                |> u8_bytes_to_fp16(type, {n_tok, n_groups})
+
+              b_g =
+                if mode == :affine do
+                  arena
+                  |> Nx.slice([seg.b_off], [seg.b_len])
+                  |> Nx.reshape({seg.rows, n_groups * 2})
+                  |> Nx.take(idx_safe, axis: 0)
+                  |> u8_bytes_to_fp16(type, {n_tok, n_groups})
+                else
+                  nil
+                end
+
+              deq = dequantize_fallback(w_g, s_g, b_g, 4, group_size, mode, type, {n_tok, dim})
+
+              out =
+                if zero_oob? do
+                  mask_b = valid |> Nx.reshape({n_tok, 1}) |> Nx.broadcast({n_tok, dim})
+                  Nx.select(mask_b, deq, Nx.tensor(0.0, type: type))
+                else
+                  deq
+                end
+
+              Nx.reshape(out, {n_tok, 1, dim})
+            end
+          end)
+        end)
+
+      slices
+      |> Nx.concatenate(axis: 1)
+      |> Nx.reshape(out_shape)
+    end
+  end
+
+  defp u8_bytes_to_u32(raw_u8, shape) do
+    n_words = div(Nx.size(raw_u8), 4)
+
+    bytes =
+      raw_u8
+      |> Nx.reshape({n_words, 4})
+      |> Nx.as_type({:u, 32})
+
+    b0 = bytes |> Nx.slice([0, 0], [n_words, 1]) |> Nx.reshape({n_words})
+    b1 = bytes |> Nx.slice([0, 1], [n_words, 1]) |> Nx.reshape({n_words})
+    b2 = bytes |> Nx.slice([0, 2], [n_words, 1]) |> Nx.reshape({n_words})
+    b3 = bytes |> Nx.slice([0, 3], [n_words, 1]) |> Nx.reshape({n_words})
+
+    b0
+    |> Nx.bitwise_or(Nx.left_shift(b1, 8))
+    |> Nx.bitwise_or(Nx.left_shift(b2, 16))
+    |> Nx.bitwise_or(Nx.left_shift(b3, 24))
+    |> Nx.reshape(shape)
+  end
+
+  defp u8_bytes_to_fp16(raw_u8, type, shape) do
+    n_elems = div(Nx.size(raw_u8), 2)
+
+    bytes =
+      raw_u8
+      |> Nx.reshape({n_elems, 2})
+      |> Nx.as_type({:u, 16})
+
+    b0 = bytes |> Nx.slice([0, 0], [n_elems, 1]) |> Nx.reshape({n_elems})
+    b1 = bytes |> Nx.slice([0, 1], [n_elems, 1]) |> Nx.reshape({n_elems})
+
+    b0
+    |> Nx.bitwise_or(Nx.left_shift(b1, 8))
+    |> Nx.bitcast(type)
+    |> Nx.reshape(shape)
+  end
+
+  defp clamp_gather_indices(idx_flat, v_rows) do
+    valid = index_in_bounds(idx_flat, v_rows)
+    max_row = v_rows - 1
+
+    idx_safe =
+      case idx_flat.type do
+        {:u, 32} ->
+          Nx.select(
+            Nx.less(idx_flat, Nx.tensor(v_rows, type: {:u, 32})),
+            idx_flat,
+            Nx.tensor(max_row, type: {:u, 32})
+          )
+          |> Nx.as_type(:s64)
+
+        _ ->
+          idx_flat
+          |> Nx.as_type(:s64)
+          |> Nx.max(0)
+          |> Nx.min(max_row)
+      end
+
+    {valid, idx_safe}
+  end
+
+  defp gather_rows_fallback(
+         indices,
+         packed,
+         scales,
+         biases,
+         v_rows,
+         k,
+         bits,
+         group_size,
+         mode,
+         type,
+         zero_oob?
+       ) do
+    out_shape = Tuple.insert_at(indices.shape, tuple_size(indices.shape), k)
+    n_tok = Nx.size(indices)
+
+    if n_tok == 0 or v_rows == 0 do
+      Nx.broadcast(Nx.tensor(0.0, type: type), out_shape)
+    else
+      idx_flat = Nx.reshape(indices, {n_tok})
+      {valid, idx_safe} = clamp_gather_indices(idx_flat, v_rows)
+
+      w_g = Nx.take(packed, idx_safe, axis: 0)
+      s_g = Nx.take(scales, idx_safe, axis: 0)
+      b_g = if mode == :affine, do: Nx.take(biases, idx_safe, axis: 0), else: nil
+
+      deq =
+        dequantize_fallback(w_g, s_g, b_g, bits, group_size, mode, type, {n_tok, k})
+
+      out =
+        if zero_oob? do
+          mask_b = valid |> Nx.reshape({n_tok, 1}) |> Nx.broadcast({n_tok, k})
+          Nx.select(mask_b, deq, Nx.tensor(0.0, type: type))
+        else
+          deq
+        end
+
+      Nx.reshape(out, out_shape)
+    end
+  end
+
   defp resolve_gather_shapes!(x_shape, x_lead, rhs_shape, nil) do
     rhs_dims = Tuple.to_list(rhs_shape)
     x_rank_lead = length(x_lead)
@@ -1232,8 +1911,18 @@ defmodule DarkFlameMaster.Quantization do
       raise ArgumentError, "QuantizedWeight :packed must be a {:u, 32} tensor"
     end
 
+    if qw.packed.vectorized_axes != [] do
+      raise ArgumentError,
+            "QuantizedWeight :packed must not have vectorized axes, got #{inspect(qw.packed.vectorized_axes)}"
+    end
+
     unless is_struct(qw.scales, Nx.Tensor) and qw.scales.type in @valid_float_types do
       raise ArgumentError, "QuantizedWeight :scales must be an :f16, :bf16, or :f32 tensor"
+    end
+
+    if qw.scales.vectorized_axes != [] do
+      raise ArgumentError,
+            "QuantizedWeight :scales must not have vectorized axes, got #{inspect(qw.scales.vectorized_axes)}"
     end
 
     unless is_tuple(qw.shape) and tuple_size(qw.shape) >= 2 do
@@ -1271,6 +1960,11 @@ defmodule DarkFlameMaster.Quantization do
 
     case {qw.mode, qw.biases} do
       {:affine, %Nx.Tensor{} = b} ->
+        if b.vectorized_axes != [] do
+          raise ArgumentError,
+                "affine QuantizedWeight :biases must not have vectorized axes, got #{inspect(b.vectorized_axes)}"
+        end
+
         if b.shape != expected_group_shape or b.type != qw.scales.type do
           raise ArgumentError,
                 "affine QuantizedWeight :biases must match :scales shape #{inspect(expected_group_shape)} and type #{inspect(qw.scales.type)}"

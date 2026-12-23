@@ -296,7 +296,7 @@ static DfmM4Cmd make_qmm_fused_cmd(
 
 static void test_kernel_metadata_table(void) {
     CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
-    uint8_t fam_seen[M4_FAM_GATED_DELTA_STEP + 1];
+    uint8_t fam_seen[M4_FAM_QUANT_GATHER_W4 + 1];
     memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
@@ -306,7 +306,7 @@ static void test_kernel_metadata_table(void) {
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
         CHECK(m.family != M4_FAM_UNKNOWN);
-        CHECK((unsigned)m.family <= (unsigned)M4_FAM_GATED_DELTA_STEP);
+        CHECK((unsigned)m.family <= (unsigned)M4_FAM_QUANT_GATHER_W4);
         fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
@@ -321,7 +321,7 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
-    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_GATED_DELTA_STEP; f++) {
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_QUANT_GATHER_W4; f++) {
         CHECK(fam_seen[f] == 1u);
     }
     uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
@@ -353,7 +353,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
 
     M4KernelFamily bad_fams[] = {
         M4_FAM_UNKNOWN,
-        (M4KernelFamily)(M4_FAM_GATED_DELTA_STEP + 1),
+        (M4KernelFamily)(M4_FAM_QUANT_GATHER_W4 + 1),
         (M4KernelFamily)999,
         (M4KernelFamily)-1
     };
@@ -1639,11 +1639,15 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
     if (m->family == M4_FAM_QMM_W4_GEMV || m->family == M4_FAM_QMM_W8_GEMV ||
         m->family == M4_FAM_QMM_W4_NAX || m->family == M4_FAM_QMM_W8_NAX ||
         m->family == M4_FAM_QMM_W4_STAGED64 || m->family == M4_FAM_QMM_W4_GEMV_G64 ||
-        m->family == M4_FAM_QMM_W4_GEMV_G64X2) {
+        m->family == M4_FAM_QMM_W4_GEMV_G64X2 || m->family == M4_FAM_QMM_W4_GEMV_SHORTK8 ||
+        m->family == M4_FAM_QMM_W4_GEMV_SHORTK16) {
         M4QmmParams p;
         memset(&p, 0, sizeof(p));
         uint32_t gs_opts[3] = { 32u, 64u, 128u };
-        int is_g64_gemv = (m->family == M4_FAM_QMM_W4_GEMV_G64 || m->family == M4_FAM_QMM_W4_GEMV_G64X2);
+        int is_g64_gemv = (m->family == M4_FAM_QMM_W4_GEMV_G64 ||
+                           m->family == M4_FAM_QMM_W4_GEMV_G64X2 ||
+                           m->family == M4_FAM_QMM_W4_GEMV_SHORTK8 ||
+                           m->family == M4_FAM_QMM_W4_GEMV_SHORTK16);
         p.M = is_g64_gemv ? 1u : (1u + rng_u32(16u));
         p.N = (1u + rng_u32(4u)) * 64u;
         p.K = (1u + rng_u32(4u)) * 64u;
@@ -1651,6 +1655,14 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
             ? 64u : gs_opts[rng_u32(3u)];
         p.has_bias = rng_u32(2u);
         p.epilogue = rng_u32(3u);
+        if (is_g64_gemv) {
+            uint64_t rpt = 2u;
+            if (m->family == M4_FAM_QMM_W4_GEMV_SHORTK8) rpt = 16u;
+            else if (m->family == M4_FAM_QMM_W4_GEMV_SHORTK16) rpt = 8u;
+            c->tg[0] = (m->family == M4_FAM_QMM_W4_GEMV_G64) ? 64u : 128u;
+            c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, rpt);
+            c->grid[1] = 1u;
+        }
         memcpy(c->params, &p, sizeof(p));
     } else if (m->family == M4_FAM_QMM_W4_GEMV_G64_FUSED) {
         M4QmmFusedParams p;
@@ -1777,6 +1789,30 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         c->tg[0] = packed ? 64u : 128u;
         c->grid[0] = packed ? (uint32_t)dfm_m4_ceil_div_u64(p.dv / 8u, 2u) : (uint32_t)dfm_m4_ceil_div_u64(p.dv, 4u);
         c->grid[1] = p.b * p.hv;
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_QUANT_GATHER_W4) {
+        M4QuantGatherW4Params p;
+        memset(&p, 0, sizeof(p));
+        uint32_t gs_opts[3] = { 32u, 64u, 128u };
+        p.n_tok = 1u + rng_u32(4u);
+        p.group_size = gs_opts[rng_u32(3u)];
+        p.dim = p.group_size * (1u + rng_u32(3u));
+        p.idx_dtype = rng_u32(3u);
+        p.flags = rng_u32(8u);
+        if ((p.flags & 1u) == 0u) {
+            p.n_tables = 1u;
+            p.n_arenas = 0u;
+            p.table_rows[0] = rng_u32(16u);
+        } else {
+            p.n_tables = 1u + rng_u32(16u);
+            p.n_arenas = (uint32_t)dfm_m4_ceil_div_u64(p.n_tables, 2u);
+            for (uint32_t ti = 0u; ti < p.n_tables; ti++) {
+                p.table_rows[ti] = rng_u32(12u);
+            }
+        }
+        c->tg[0] = ((p.dim / 8u) <= 32u) ? 32u : 256u;
+        c->grid[0] = p.n_tables;
+        c->grid[1] = p.n_tok;
         memcpy(c->params, &p, sizeof(p));
     }
 }
@@ -2305,6 +2341,162 @@ static void test_gated_delta_validation(void) {
     printf("PASS: test_gated_delta_validation\n");
 }
 
+static void test_shortk_and_quant_gather_validation(void) {
+    DfmM4Ctx ctx;
+    init_fake_ctx(&ctx);
+    uint8_t plan[sizeof(DfmM4PlanHdr) + sizeof(DfmM4Cmd)];
+
+    /* 1) Short-K 8L/row (N=32, K=256) and Short-K 16L/row (N=32, K=512) */
+    uint16_t kids[2] = {
+        DFM_M4_K_QMM_W4_GEMV_SHORTK8_BF16,
+        DFM_M4_K_QMM_W4_GEMV_SHORTK16_BF16
+    };
+    uint32_t ns[2] = { 32u, 32u };
+    uint32_t ks[2] = { 256u, 512u };
+    uint32_t gxs[2] = { 2u, 4u };
+    for (int i = 0; i < 2; i++) {
+        uint64_t x_b = (uint64_t)ks[i] * 2u;
+        uint64_t w_b = (uint64_t)ns[i] * (ks[i] / 8u) * 4u;
+        uint64_t sb_b = (uint64_t)ns[i] * (ks[i] / 64u) * 2u;
+        uint64_t o_b = (uint64_t)ns[i] * 2u;
+        DfmM4BufBinding q_ins[5] = {
+            make_binding(0u, 0u, x_b, 8192u),
+            make_binding(1u, 0u, w_b, 65536u),
+            make_binding(2u, 0u, sb_b, 8192u),
+            make_binding(3u, 0u, sb_b, 8192u),
+            make_binding(4u, 0u, o_b, 4096u)
+        };
+        DfmM4BufBinding q_outs[1] = { make_binding(5u, 0u, o_b, 4096u) };
+        DfmM4Cmd qc = make_qmm_cmd(kids[i], (uint16_t)(kids[i] + 1u), 1u, ns[i], ks[i], 64u, 1u, 1u);
+        qc.grid[0] = gxs[i]; qc.grid[1] = 1u; qc.grid[2] = 1u;
+        qc.tg[0] = 128u; qc.tg[1] = 1u; qc.tg[2] = 1u;
+        size_t plen = pack_plan(plan, sizeof(plan), &qc, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 5u, q_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        /* Donated res == out promotes to INPLACE variant cleanly */
+        DfmM4BufBinding q_outs_don[1] = { q_ins[4] };
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 5u, q_outs_don, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        /* Reject wrong grid, unaligned x, M > 1, and non-zero pad0/pad1 */
+        qc.grid[0] = gxs[i] + 1u;
+        plen = pack_plan(plan, sizeof(plan), &qc, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 5u, q_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        qc.grid[0] = gxs[i];
+
+        q_ins[0] = make_binding(0u, 2u, x_b, 8192u);
+        plen = pack_plan(plan, sizeof(plan), &qc, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 5u, q_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        q_ins[0] = make_binding(0u, 0u, x_b, 8192u);
+
+        M4QmmParams qp_bad;
+        memcpy(&qp_bad, qc.params, sizeof(qp_bad));
+        qp_bad.M = 2u;
+        memcpy(qc.params, &qp_bad, sizeof(qp_bad));
+        plen = pack_plan(plan, sizeof(plan), &qc, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 5u, q_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        qp_bad.M = 1u;
+        qp_bad.pad0 = 1u;
+        memcpy(qc.params, &qp_bad, sizeof(qp_bad));
+        plen = pack_plan(plan, sizeof(plan), &qc, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 5u, q_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        qp_bad.pad0 = 0u;
+        qp_bad.pad1 = 1u;
+        memcpy(qc.params, &qp_bad, sizeof(qp_bad));
+        plen = pack_plan(plan, sizeof(plan), &qc, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 5u, q_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
+    /* 2) Single-table QUANT_GATHER_W4 (bf16, dim=128, group=64, 16 rows, 3 tokens) */
+    DfmM4BufBinding g_ins[4] = {
+        make_binding(0u, 0u, 3u * 4u, 4096u),           /* ids: [3] s32 = 12B */
+        make_binding(1u, 0u, 16u * 16u * 4u, 4096u),    /* w: [16, 16] u32 = 1024B */
+        make_binding(2u, 0u, 16u * 2u * 2u, 4096u),     /* s: [16, 2] bf16 = 64B */
+        make_binding(3u, 0u, 16u * 2u * 2u, 4096u)      /* b: [16, 2] bf16 = 64B */
+    };
+    DfmM4BufBinding g_outs[1] = { make_binding(4u, 0u, 3u * 128u * 2u, 4096u) };
+    DfmM4Cmd gc;
+    memset(&gc, 0, sizeof(gc));
+    gc.kernel_id = DFM_M4_K_QUANT_GATHER_W4_BF16;
+    gc.kernel_inplace = 0xFFFFu;
+    gc.nargs = 10u;
+    gc.params_len = sizeof(M4QuantGatherW4Params);
+    gc.alias_a = 0xFFu;
+    gc.alias_b = 0xFFu;
+    gc.grid[0] = 1u; gc.grid[1] = 3u; gc.grid[2] = 1u;
+    gc.tg[0] = 32u; gc.tg[1] = 1u; gc.tg[2] = 1u;
+    gc.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 12u);
+    gc.args[1] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, 768u);
+    gc.args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 1024u);
+    gc.args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 64u);
+    gc.args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 64u);
+    for (uint8_t a = 5u; a < 10u; a++) {
+        gc.args[a] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    }
+    M4QuantGatherW4Params qp;
+    memset(&qp, 0, sizeof(qp));
+    qp.n_tok = 3u; qp.dim = 128u; qp.group_size = 64u;
+    qp.n_tables = 1u; qp.n_arenas = 0u; qp.idx_dtype = 0u; qp.flags = 2u; /* has_bias */
+    qp.table_rows[0] = 16u;
+    memcpy(gc.params, &qp, sizeof(qp));
+
+    size_t plen = pack_plan(plan, sizeof(plan), &gc, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, g_ins, 4u, g_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Reject non-zero trailing table_rows, bad idx_dtype, or pad0 != 0 */
+    qp.table_rows[1] = 1u;
+    memcpy(gc.params, &qp, sizeof(qp));
+    plen = pack_plan(plan, sizeof(plan), &gc, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, g_ins, 4u, g_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    qp.table_rows[1] = 0u;
+
+    qp.idx_dtype = 3u;
+    memcpy(gc.params, &qp, sizeof(qp));
+    plen = pack_plan(plan, sizeof(plan), &gc, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, g_ins, 4u, g_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    qp.idx_dtype = 0u;
+
+    /* 3) Multi-table paired arena QUANT_GATHER_W4 (3 tables in 2 arenas: rows 5, 7, 3; dim=128) */
+    /* Arena 0: r0=5 -> w0=320, s0@320(20->352), b0@352(20->384); r1=7 -> w1@384(448->832), s1@832(28->864), b1@864(28)=892 */
+    /* Arena 1: r2=3 -> w2=192, s2@192(12->208), b2@208(12)=220 */
+    DfmM4BufBinding a_ins[3] = {
+        make_binding(0u, 0u, 2u * 3u * 4u, 4096u), /* ids: [2, 3] s32 = 24B */
+        make_binding(1u, 0u, 892u, 4096u),         /* arena0 */
+        make_binding(2u, 0u, 220u, 4096u)          /* arena1 */
+    };
+    DfmM4BufBinding a_outs[1] = { make_binding(3u, 0u, 2u * 3u * 128u * 2u, 4096u) };
+    memset(&gc, 0, sizeof(gc));
+    gc.kernel_id = DFM_M4_K_QUANT_GATHER_W4_BF16;
+    gc.kernel_inplace = 0xFFFFu;
+    gc.nargs = 10u;
+    gc.params_len = sizeof(M4QuantGatherW4Params);
+    gc.alias_a = 0xFFu;
+    gc.alias_b = 0xFFu;
+    gc.grid[0] = 3u; gc.grid[1] = 2u; gc.grid[2] = 1u;
+    gc.tg[0] = 32u; gc.tg[1] = 1u; gc.tg[2] = 1u;
+    gc.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 24u);
+    gc.args[1] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, 1536u);
+    gc.args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 892u);
+    gc.args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 220u);
+    for (uint8_t a = 4u; a < 10u; a++) {
+        gc.args[a] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    }
+    memset(&qp, 0, sizeof(qp));
+    qp.n_tok = 2u; qp.dim = 128u; qp.group_size = 64u;
+    qp.n_tables = 3u; qp.n_arenas = 2u; qp.idx_dtype = 0u; qp.flags = 1u | 2u | 4u;
+    qp.table_rows[0] = 5u; qp.table_rows[1] = 7u; qp.table_rows[2] = 3u;
+    memcpy(gc.params, &qp, sizeof(qp));
+    plen = pack_plan(plan, sizeof(plan), &gc, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, a_ins, 3u, a_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Reject 1-byte-too-short arena0 (891 < 892) */
+    a_ins[1] = make_binding(1u, 0u, 891u, 4096u);
+    gc.args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 891u);
+    plen = pack_plan(plan, sizeof(plan), &gc, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, a_ins, 3u, a_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    printf("PASS: test_shortk_and_quant_gather_validation\n");
+}
+
 int main(void) {
     test_kernel_metadata_table();
     test_unknown_kernel_and_family_rejection();
@@ -2318,6 +2510,7 @@ int main(void) {
     test_jit_plan_validation();
     test_conv1d_and_rms_norm_ex_validation();
     test_gated_delta_validation();
+    test_shortk_and_quant_gather_validation();
     test_fuzz_malformed_pod_20000();
     printf("ALL METAL 4 PURE-C VALIDATOR & 20K FUZZ TESTS PASSED\n");
     return 0;

@@ -1208,3 +1208,126 @@ kernel void dfm_m4_qmm_w4_gemv_g64_rms_swiglu_##SFX(                            
 
 DEFINE_W4_GEMV_G64_FUSED(bf16, bfloat)
 DEFINE_W4_GEMV_G64_FUSED(f16,  half)
+
+/* =========================================================================
+ * Short-K Subgroup-Local Exact W4 g64 Decode GEMV (8 or 16 lanes/row)
+ * ========================================================================= */
+
+template <typename T, bool INPLACE, uint LANES_PER_ROW>
+static void dfm_qmm_w4_gemv_shortk_impl(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device T *res,
+    device T *out,
+    constant QmmParams &p,
+    uint tgid_x,
+    uint sid,
+    uint lid
+) {
+    constexpr uint ROWS_PER_SG = 32u / LANES_PER_ROW;
+    constexpr uint ROWS_PER_TG = 4u * ROWS_PER_SG;
+    uint row_in_sg = lid / LANES_PER_ROW;
+    uint lane_in_row = lid & (LANES_PER_ROW - 1u);
+    uint r0 = tgid_x * ROWS_PER_TG + sid * ROWS_PER_SG + row_in_sg;
+    if (r0 >= p.N) return;
+
+    uint K = p.K;
+    uint num_groups = K >> 6;
+    uint k_quads = K >> 5;
+    uint k_words = K >> 3;
+    bool has_bias = (p.has_bias != 0u);
+
+    const device uint4 *w4 = reinterpret_cast<const device uint4 *>(w_packed + ulong(r0) * ulong(k_words));
+    const device T *s_r = scales + ulong(r0) * ulong(num_groups);
+    const device T *b_r = has_bias ? (biases + ulong(r0) * ulong(num_groups)) : s_r;
+    using Vec4 = vec<T, 4>;
+    const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x);
+
+    float4 acc4 = float4(0.0f);
+    if (has_bias) {
+        for (uint q = lane_in_row; q < k_quads; q += LANES_PER_ROW) {
+            uint g = q >> 1;
+            float sc = float(s_r[g]);
+            float bi = float(b_r[g]);
+            uint4 wd = w4[q];
+            uint xb = q << 3;
+            acc4 = dfm_w4_step_aff_exact(
+                wd, sc, bi,
+                float4(x4[xb + 0u]), float4(x4[xb + 1u]),
+                float4(x4[xb + 2u]), float4(x4[xb + 3u]),
+                float4(x4[xb + 4u]), float4(x4[xb + 5u]),
+                float4(x4[xb + 6u]), float4(x4[xb + 7u]),
+                acc4
+            );
+        }
+    } else {
+        for (uint q = lane_in_row; q < k_quads; q += LANES_PER_ROW) {
+            uint g = q >> 1;
+            float sc = float(s_r[g]);
+            uint4 wd = w4[q];
+            uint xb = q << 3;
+            acc4 = dfm_w4_step_sym_exact(
+                wd, sc,
+                float4(x4[xb + 0u]), float4(x4[xb + 1u]),
+                float4(x4[xb + 2u]), float4(x4[xb + 3u]),
+                float4(x4[xb + 4u]), float4(x4[xb + 5u]),
+                float4(x4[xb + 6u]), float4(x4[xb + 7u]),
+                acc4
+            );
+        }
+    }
+
+    float acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
+    acc += simd_shuffle_xor(acc, 1);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 4);
+    if constexpr (LANES_PER_ROW == 16u) {
+        acc += simd_shuffle_xor(acc, 8);
+    }
+
+    if (lane_in_row == 0u) {
+        if constexpr (INPLACE) {
+            acc += float(out[r0]);
+        } else if (p.epilogue == 1u) {
+            acc += float(res[r0]);
+        }
+        out[r0] = T(acc);
+    }
+}
+
+#define DEFINE_W4_GEMV_SHORTK(LANES, SFX, T)                                              \
+kernel void dfm_m4_qmm_w4_gemv_shortk##LANES##_##SFX(                                     \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *res [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmParams &p [[buffer(6)]],                                                  \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    dfm_qmm_w4_gemv_shortk_impl<T, false, LANES##u>(x, w, s, b, res, out, p, tgid_x, sid, lid); \
+}                                                                                         \
+kernel void dfm_m4_qmm_w4_gemv_shortk##LANES##_##SFX##_inplace(                           \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *res [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmParams &p [[buffer(6)]],                                                  \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    dfm_qmm_w4_gemv_shortk_impl<T, true, LANES##u>(x, w, s, b, res, out, p, tgid_x, sid, lid); \
+}
+
+DEFINE_W4_GEMV_SHORTK(8,  bf16, bfloat)
+DEFINE_W4_GEMV_SHORTK(8,  f16,  half)
+DEFINE_W4_GEMV_SHORTK(16, bf16, bfloat)
+DEFINE_W4_GEMV_SHORTK(16, f16,  half)

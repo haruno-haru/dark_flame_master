@@ -280,6 +280,18 @@ struct GatedDeltaParams {
     uint pad1;
 };
 
+struct QuantGatherW4Params {
+    uint n_tok;
+    uint dim;
+    uint group_size;
+    uint n_tables;
+    uint n_arenas;
+    uint idx_dtype;       /* 0: s32, 1: u32, 2: s64 */
+    uint flags;           /* bit0: ARENA_MODE, bit1: HAS_BIAS, bit2: ZERO_OOB */
+    uint pad0;
+    uint table_rows[16];
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)

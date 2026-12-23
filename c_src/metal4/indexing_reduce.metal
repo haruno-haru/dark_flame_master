@@ -430,3 +430,221 @@ kernel void dfm_m4_arg_reduce_final(
         }
     }
 }
+
+/* =========================================================================
+ * Quantized 4-Bit Embedding Row Gather (Single Table & Paired Arenas)
+ * ========================================================================= */
+
+static inline ulong dfm_qg_align16(ulong n) {
+    return (n + 15ul) & ~15ul;
+}
+
+template <typename T>
+static void dfm_quant_gather_w4_impl(
+    const device uchar *ids,
+    device T *out,
+    const device uchar *d0,
+    const device uchar *d1,
+    const device uchar *d2,
+    const device uchar *d3,
+    const device uchar *d4,
+    const device uchar *d5,
+    const device uchar *d6,
+    const device uchar *d7,
+    constant QuantGatherW4Params &p,
+    uint2 tgid,
+    uint tid,
+    uint tpg
+) {
+    uint tab = tgid.x;
+    uint tok = tgid.y;
+    if (tab >= p.n_tables || tok >= p.n_tok) return;
+
+    uint dim = p.dim;
+    uint k_words = dim >> 3;
+    uint num_groups = dim / p.group_size;
+    bool arena_mode = (p.flags & 1u) != 0u;
+    bool has_bias = (p.flags & 2u) != 0u;
+    bool zero_oob = (p.flags & 4u) != 0u;
+
+    device T *out_row = out + (ulong(tok) * ulong(p.n_tables) + ulong(tab)) * ulong(dim);
+    bool aligned_out = ((ulong(out_row) & 7ul) == 0ul);
+    uint t_rows = p.table_rows[tab];
+
+    if (t_rows == 0u) {
+        using Vec4 = vec<T, 4>;
+        for (uint wi = tid; wi < k_words; wi += tpg) {
+            if (aligned_out) {
+                device Vec4 *o4 = reinterpret_cast<device Vec4 *>(out_row + ulong(wi) * 8ul);
+                o4[0] = Vec4(T(0.0f));
+                o4[1] = Vec4(T(0.0f));
+            } else {
+                ulong c0 = ulong(wi) * 8ul;
+                for (uint j = 0u; j < 8u; j++) out_row[c0 + j] = T(0.0f);
+            }
+        }
+        return;
+    }
+
+    ulong id_pos = ulong(tok) * ulong(p.n_tables) + ulong(tab);
+    ulong row_idx = 0ul;
+    bool is_oob = false;
+    if (p.idx_dtype == 0u) {
+        int raw = reinterpret_cast<const device int *>(ids)[id_pos];
+        if (raw < 0) {
+            is_oob = true;
+            row_idx = 0ul;
+        } else if (ulong(uint(raw)) >= ulong(t_rows)) {
+            is_oob = true;
+            row_idx = ulong(t_rows - 1u);
+        } else {
+            row_idx = ulong(uint(raw));
+        }
+    } else if (p.idx_dtype == 1u) {
+        uint raw = reinterpret_cast<const device uint *>(ids)[id_pos];
+        if (ulong(raw) >= ulong(t_rows)) {
+            is_oob = true;
+            row_idx = ulong(t_rows - 1u);
+        } else {
+            row_idx = ulong(raw);
+        }
+    } else {
+        long raw = reinterpret_cast<const device long *>(ids)[id_pos];
+        if (raw < 0) {
+            is_oob = true;
+            row_idx = 0ul;
+        } else if (ulong(raw) >= ulong(t_rows)) {
+            is_oob = true;
+            row_idx = ulong(t_rows - 1u);
+        } else {
+            row_idx = ulong(raw);
+        }
+    }
+
+    if (is_oob && zero_oob) {
+        using Vec4 = vec<T, 4>;
+        for (uint wi = tid; wi < k_words; wi += tpg) {
+            if (aligned_out) {
+                device Vec4 *o4 = reinterpret_cast<device Vec4 *>(out_row + ulong(wi) * 8ul);
+                o4[0] = Vec4(T(0.0f));
+                o4[1] = Vec4(T(0.0f));
+            } else {
+                ulong c0 = ulong(wi) * 8ul;
+                for (uint j = 0u; j < 8u; j++) out_row[c0 + j] = T(0.0f);
+            }
+        }
+        return;
+    }
+
+    const device uint *w_base = nullptr;
+    const device T *s_base = nullptr;
+    const device T *b_base = nullptr;
+
+    if (!arena_mode) {
+        w_base = reinterpret_cast<const device uint *>(d0);
+        s_base = reinterpret_cast<const device T *>(d1);
+        b_base = has_bias ? reinterpret_cast<const device T *>(d2) : s_base;
+    } else {
+        uint arena_idx = tab >> 1;
+        uint slot = tab & 1u;
+        const device uchar *arena = d0;
+        switch (arena_idx) {
+            case 0u: arena = d0; break;
+            case 1u: arena = d1; break;
+            case 2u: arena = d2; break;
+            case 3u: arena = d3; break;
+            case 4u: arena = d4; break;
+            case 5u: arena = d5; break;
+            case 6u: arena = d6; break;
+            default: arena = d7; break;
+        }
+        ulong w_row_bytes = ulong(k_words) * 4ul;
+        ulong sb_row_bytes = ulong(num_groups) * ulong(sizeof(T));
+        ulong r0 = ulong(p.table_rows[arena_idx * 2u]);
+        ulong w0_off = 0ul;
+        ulong s0_off = dfm_qg_align16(w0_off + r0 * w_row_bytes);
+        ulong b0_off = has_bias ? dfm_qg_align16(s0_off + r0 * sb_row_bytes) : s0_off;
+        if (slot == 0u) {
+            w_base = reinterpret_cast<const device uint *>(arena + w0_off);
+            s_base = reinterpret_cast<const device T *>(arena + s0_off);
+            b_base = reinterpret_cast<const device T *>(arena + b0_off);
+        } else {
+            ulong r1 = ulong(t_rows);
+            ulong w1_off = dfm_qg_align16((has_bias ? b0_off : s0_off) + r0 * sb_row_bytes);
+            ulong s1_off = dfm_qg_align16(w1_off + r1 * w_row_bytes);
+            ulong b1_off = has_bias ? dfm_qg_align16(s1_off + r1 * sb_row_bytes) : s1_off;
+            w_base = reinterpret_cast<const device uint *>(arena + w1_off);
+            s_base = reinterpret_cast<const device T *>(arena + s1_off);
+            b_base = reinterpret_cast<const device T *>(arena + b1_off);
+        }
+    }
+
+    const device uint *w_row = w_base + row_idx * ulong(k_words);
+    const device T *s_row = s_base + row_idx * ulong(num_groups);
+    const device T *b_row = b_base + row_idx * ulong(num_groups);
+    uint words_per_group = p.group_size >> 3;
+    uint wpg_shift = (words_per_group == 4u) ? 2u : ((words_per_group == 8u) ? 3u : 4u);
+
+    using Vec4 = vec<T, 4>;
+    for (uint wi = tid; wi < k_words; wi += tpg) {
+        uint word = w_row[wi];
+        uint g = wi >> wpg_shift;
+        float sc = float(s_row[g]);
+        float bi = has_bias ? float(b_row[g]) : 0.0f;
+
+        ushort lo = ushort(word);
+        ushort hi = ushort(word >> 16);
+        float4 v0;
+        float4 v1;
+        if (has_bias) {
+            float4 q0 = float4(lo & 0xFu, (lo >> 4) & 0xFu, (lo >> 8) & 0xFu, lo >> 12);
+            float4 q1 = float4(hi & 0xFu, (hi >> 4) & 0xFu, (hi >> 8) & 0xFu, hi >> 12);
+            v0 = fma(q0, sc, bi);
+            v1 = fma(q1, sc, bi);
+        } else {
+            float4 q0 = float4(int(lo & 0xFu) - 8, int((lo >> 4) & 0xFu) - 8, int((lo >> 8) & 0xFu) - 8, int(lo >> 12) - 8);
+            float4 q1 = float4(int(hi & 0xFu) - 8, int((hi >> 4) & 0xFu) - 8, int((hi >> 8) & 0xFu) - 8, int(hi >> 12) - 8);
+            v0 = q0 * sc;
+            v1 = q1 * sc;
+        }
+
+        if (aligned_out) {
+            device Vec4 *o4 = reinterpret_cast<device Vec4 *>(out_row + ulong(wi) * 8ul);
+            o4[0] = Vec4(v0);
+            o4[1] = Vec4(v1);
+        } else {
+            ulong c0 = ulong(wi) * 8ul;
+            out_row[c0 + 0ul] = T(v0.x);
+            out_row[c0 + 1ul] = T(v0.y);
+            out_row[c0 + 2ul] = T(v0.z);
+            out_row[c0 + 3ul] = T(v0.w);
+            out_row[c0 + 4ul] = T(v1.x);
+            out_row[c0 + 5ul] = T(v1.y);
+            out_row[c0 + 6ul] = T(v1.z);
+            out_row[c0 + 7ul] = T(v1.w);
+        }
+    }
+}
+
+#define DEFINE_QUANT_GATHER_W4(SFX, T)                                                    \
+kernel void dfm_m4_quant_gather_w4_##SFX(                                                 \
+    const device uchar *ids [[buffer(0)]],                                                \
+    device T *out [[buffer(1)]],                                                          \
+    const device uchar *d0 [[buffer(2)]],                                                 \
+    const device uchar *d1 [[buffer(3)]],                                                 \
+    const device uchar *d2 [[buffer(4)]],                                                 \
+    const device uchar *d3 [[buffer(5)]],                                                 \
+    const device uchar *d4 [[buffer(6)]],                                                 \
+    const device uchar *d5 [[buffer(7)]],                                                 \
+    const device uchar *d6 [[buffer(8)]],                                                 \
+    const device uchar *d7 [[buffer(9)]],                                                 \
+    constant QuantGatherW4Params &p [[buffer(10)]],                                       \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint2 tpg [[threads_per_threadgroup]]                                                 \
+) {                                                                                       \
+    dfm_quant_gather_w4_impl<T>(ids, out, d0, d1, d2, d3, d4, d5, d6, d7, p, tgid, tid, tpg.x); \
+}
+
+DEFINE_QUANT_GATHER_W4(bf16, bfloat)
+DEFINE_QUANT_GATHER_W4(f16,  half)

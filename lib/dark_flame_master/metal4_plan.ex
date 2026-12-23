@@ -168,6 +168,16 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_gated_delta_packed_bf16 123
   @k_gated_delta_packed_f16 124
   @k_gated_delta_packed_f32 125
+  @k_qmm_w4_gemv_shortk8_bf16 126
+  @k_qmm_w4_gemv_shortk8_bf16_inplace 127
+  @k_qmm_w4_gemv_shortk8_f16 128
+  @k_qmm_w4_gemv_shortk8_f16_inplace 129
+  @k_qmm_w4_gemv_shortk16_bf16 130
+  @k_qmm_w4_gemv_shortk16_bf16_inplace 131
+  @k_qmm_w4_gemv_shortk16_f16 132
+  @k_qmm_w4_gemv_shortk16_f16_inplace 133
+  @k_quant_gather_w4_bf16 134
+  @k_quant_gather_w4_f16 135
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -751,6 +761,7 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_defs({:causal_depthwise_conv1d, s}), do: [s.y_id, s.state_out_id]
   defp op_defs({:rms_norm_ex, s}), do: [s.out_id]
   defp op_defs({:gated_delta_step, s}), do: [s.y_id, s.state_out_id]
+  defp op_defs({:quant_gather_w4, s}), do: [s.out_id]
   defp op_defs({:jit, s}), do: s.out_ids
   defp op_defs({:copy_to_out, _src, _slot, _b}), do: []
   defp op_defs({:copy_out_to_out, _s1, _s2, _b}), do: []
@@ -825,6 +836,8 @@ defmodule DarkFlameMaster.Metal4Plan do
         ],
         &is_nil/1
       )
+
+  defp op_uses({:quant_gather_w4, s}), do: [s.ids_id | s.data_ids]
 
   defp op_uses({:jit, s}), do: s.in_ids
   defp op_uses({:copy_to_out, src, _slot, _b}), do: [src]
@@ -2382,6 +2395,91 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  defp encode_op({:quant_gather_w4, s}, ctx) do
+    n_tok = eval_dim(s.n_tok, ctx.dims)
+    dim = eval_dim(s.dim, ctx.dims)
+    table_rows = Enum.map(s.table_rows, &eval_dim(&1, ctx.dims))
+
+    if n_tok <= 0 or dim <= 0 do
+      []
+    else
+      kid =
+        case s.type do
+          {:bf, 16} -> @k_quant_gather_w4_bf16
+          {:f, 16} -> @k_quant_gather_w4_f16
+        end
+
+      any_nonzero? = Enum.any?(table_rows, &(&1 > 0))
+
+      ids_arg =
+        if any_nonzero?, do: resolve_buf(s.ids_id, @arg_read, ctx), else: null_arg()
+
+      out_arg = resolve_buf(s.out_id, @arg_write, ctx)
+
+      data_args =
+        if s.arena_mode? do
+          s.data_ids
+          |> Enum.with_index()
+          |> Enum.map(fn {aid, a_idx} ->
+            r0 = Enum.at(table_rows, a_idx * 2, 0)
+            r1 = Enum.at(table_rows, a_idx * 2 + 1, 0)
+
+            if r0 > 0 or r1 > 0 do
+              arg = resolve_buf(aid, @arg_read, ctx)
+
+              if rem(arg_offset(arg), 16) != 0 do
+                throw(:metal4_encode_unsupported)
+              end
+
+              arg
+            else
+              null_arg()
+            end
+          end)
+        else
+          if any_nonzero? do
+            Enum.map(s.data_ids, &resolve_buf(&1, @arg_read, ctx))
+          else
+            []
+          end
+        end
+
+      padded_data_args = data_args ++ List.duplicate(null_arg(), 8 - length(data_args))
+      args = [ids_arg, out_arg | padded_data_args]
+
+      flags =
+        bit(s.arena_mode?, 0) |||
+          bit(s.has_bias?, 1) |||
+          bit(s.zero_oob?, 2)
+
+      params =
+        IO.iodata_to_binary([
+          <<u32!(n_tok)::unsigned-little-32, u32!(dim)::unsigned-little-32,
+            u32!(s.group_size)::unsigned-little-32, u32!(s.n_tables)::unsigned-little-32,
+            u32!(s.n_arenas)::unsigned-little-32, u32!(s.idx_dtype)::unsigned-little-32,
+            u32!(flags)::unsigned-little-32, 0::unsigned-little-32>>,
+          pack_u32_array!(table_rows, 16)
+        ])
+
+      k_words = div(dim, 8)
+      tg_x = if k_words <= 32, do: 32, else: 256
+
+      [
+        pack_cmd(
+          kid,
+          @no_inplace,
+          @no_alias,
+          @no_alias,
+          0,
+          {u32!(s.n_tables), u32!(n_tok), 1},
+          {tg_x, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
+  end
+
   defp encode_op({:jit, s}, ctx) do
     kernel = s.kernel
     sig = kernel.sig
@@ -2753,6 +2851,27 @@ defmodule DarkFlameMaster.Metal4Plan do
           end
 
         {kid, inpl, {ceil_div(n, 2), 1, 1}, {128, 1, 1}}
+
+      m == 1 and bits == 4 and type in [{:bf, 16}, {:f, 16}] and group_size == 64 and k > 0 and
+        k <= 256 and rem(k, 64) == 0 and n >= 16 and x_aligned8? and
+          ceil_div(n, 16) * 128 <= @max_u32 ->
+        {kid, inpl} =
+          case type do
+            {:bf, 16} -> {@k_qmm_w4_gemv_shortk8_bf16, @k_qmm_w4_gemv_shortk8_bf16_inplace}
+            {:f, 16} -> {@k_qmm_w4_gemv_shortk8_f16, @k_qmm_w4_gemv_shortk8_f16_inplace}
+          end
+
+        {kid, inpl, {ceil_div(n, 16), 1, 1}, {128, 1, 1}}
+
+      m == 1 and bits == 4 and type in [{:bf, 16}, {:f, 16}] and group_size == 64 and k == 512 and
+        n >= 16 and x_aligned8? and ceil_div(n, 8) * 128 <= @max_u32 ->
+        {kid, inpl} =
+          case type do
+            {:bf, 16} -> {@k_qmm_w4_gemv_shortk16_bf16, @k_qmm_w4_gemv_shortk16_bf16_inplace}
+            {:f, 16} -> {@k_qmm_w4_gemv_shortk16_f16, @k_qmm_w4_gemv_shortk16_f16_inplace}
+          end
+
+        {kid, inpl, {ceil_div(n, 8), 1, 1}, {128, 1, 1}}
 
       m == 1 and bits == 4 and type in [{:bf, 16}, {:f, 16}] and group_size == 64 and k > 0 and
         rem(k, 64) == 0 and x_aligned8? and ceil_div(n, 2) * 64 <= @max_u32 ->

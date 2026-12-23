@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            6u
+#define DFM_M4_BRIDGE_ABI            7u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -215,7 +215,21 @@ typedef enum {
     DFM_M4_K_GATED_DELTA_PACKED_F16 = 124,
     DFM_M4_K_GATED_DELTA_PACKED_F32 = 125,
 
-    DFM_M4_KERNEL_COUNT = 126
+    /* Short-K subgroup-local W4 g64 GEMV */
+    DFM_M4_K_QMM_W4_GEMV_SHORTK8_BF16 = 126,
+    DFM_M4_K_QMM_W4_GEMV_SHORTK8_BF16_INPLACE = 127,
+    DFM_M4_K_QMM_W4_GEMV_SHORTK8_F16 = 128,
+    DFM_M4_K_QMM_W4_GEMV_SHORTK8_F16_INPLACE = 129,
+    DFM_M4_K_QMM_W4_GEMV_SHORTK16_BF16 = 130,
+    DFM_M4_K_QMM_W4_GEMV_SHORTK16_BF16_INPLACE = 131,
+    DFM_M4_K_QMM_W4_GEMV_SHORTK16_F16 = 132,
+    DFM_M4_K_QMM_W4_GEMV_SHORTK16_F16_INPLACE = 133,
+
+    /* Quantized 4-bit embedding row gather (single table and paired contiguous arenas) */
+    DFM_M4_K_QUANT_GATHER_W4_BF16 = 134,
+    DFM_M4_K_QUANT_GATHER_W4_F16 = 135,
+
+    DFM_M4_KERNEL_COUNT = 136
 } DfmM4KernelId;
 
 typedef struct {

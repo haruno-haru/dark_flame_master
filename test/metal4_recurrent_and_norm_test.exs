@@ -1,7 +1,17 @@
 defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
   use ExUnit.Case, async: false
 
-  alias DarkFlameMaster.{Backend, Donation, Dynamic, GPU, Graph, Metal4Plan, NN, Recurrence}
+  alias DarkFlameMaster.{
+    Backend,
+    Donation,
+    Dynamic,
+    GPU,
+    Graph,
+    Metal4Plan,
+    NN,
+    Quantization,
+    Recurrence
+  }
 
   defp metal4_enabled? do
     if System.get_env("DFM_REQUIRE_METAL4") == "1" do
@@ -1076,6 +1086,436 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
 
         assert_in_delta hd(host_f32_list(stg_b12)), ref_b12_val, 1.0e-4
       end
+    end
+
+    @tag :gpu
+    test "short-K subgroup-local W4 g64 GEMV match reference including extreme scales" do
+      if metal4_enabled?() do
+        # Verify kernel selection rules cleanly without disturbing small-N g64 or large-K g64x2
+        for {n, k, expected_ids} <- [
+              {32, 128, [126, 127]},
+              {32, 256, [126, 127]},
+              {32, 512, [130, 131]},
+              {32, 8192, [101, 102]},
+              {1, 64, [97, 98]},
+              {17, 4096, [101, 102]}
+            ] do
+          x_t = Nx.template({1, k}, :bf16)
+
+          qw_t =
+            Quantization.new(
+              Nx.template({n, div(k, 8)}, :u32),
+              Nx.template({n, div(k, 64)}, :bf16),
+              Nx.template({n, div(k, 64)}, :bf16),
+              bits: 4,
+              group_size: 64,
+              mode: :affine
+            )
+
+          {graph, _} =
+            Dynamic.build_graph(
+              fn x, qw -> Quantization.matmul(x, qw) end,
+              [x_t, qw_t],
+              Dynamic.normalize_opts!(device: :gpu)
+            )
+
+          {:ok, plan} = Metal4Plan.compile(graph)
+          {:ok, bin, _} = Metal4Plan.encode(plan, {})
+          <<_hdr::binary-size(24), cmd0::binary-size(504), _::binary>> = bin
+          <<kid::unsigned-little-16, _::binary>> = cmd0
+
+          assert kid in expected_ids,
+                 "Expected kid in #{inspect(expected_ids)} for N=#{n} K=#{k}, got #{kid}"
+        end
+
+        # Numerical parity across SHORTK8 (K=128, 256) and SHORTK16 (K=512)
+        for {n, k} <- [{33, 128}, {37, 256}, {35, 512}],
+            type <- [{:bf, 16}, {:f, 16}],
+            mode <- [:affine, :symmetric] do
+          x_h = deterministic_tensor({1, k}, type, 901 + k, 0.25)
+          w_dense = deterministic_tensor({n, k}, type, 902 + n, 0.25)
+          res_h = deterministic_tensor({1, n}, type, 903 + n, 0.2)
+          qw_h = Quantization.quantize(w_dense, bits: 4, group_size: 64, mode: mode)
+          ref_plain = Quantization.matmul(x_h, qw_h)
+          ref_res = Nx.add(ref_plain, res_h)
+
+          qw_g =
+            Quantization.new(
+              to_gpu(qw_h.packed),
+              to_gpu(qw_h.scales),
+              if(qw_h.biases, do: to_gpu(qw_h.biases), else: nil),
+              bits: 4,
+              group_size: 64,
+              mode: mode
+            )
+
+          f_plain =
+            DarkFlameMaster.jit(fn x, qw -> Quantization.matmul(x, qw) end,
+              device: :gpu,
+              metal4_native: true
+            )
+
+          f_inpl =
+            DarkFlameMaster.compile(
+              fn x, qw, r -> Nx.add(Quantization.matmul(x, qw), r) end,
+              [Nx.to_template(x_h), Nx.to_template(qw_h), Nx.donatable(Nx.to_template(res_h))],
+              device: :gpu,
+              metal4_native: true
+            )
+
+          y_plain = f_plain.(to_gpu(x_h), qw_g)
+          y_inpl = f_inpl.(to_gpu(x_h), qw_g, Nx.donatable(to_gpu(res_h)))
+          assert_allclose(y_plain, ref_plain, type)
+          assert_allclose(y_inpl, ref_res, type)
+        end
+
+        # Exact dequantize-first underflow/overflow safety on SHORTK8 (N=16, K=256)
+        x_u =
+          Nx.tensor(
+            [[0.0, 0.0, 0.0, :math.pow(2.0, -126) | List.duplicate(0.0, 252)]],
+            type: :bf16
+          )
+
+        w_u = Nx.broadcast(Nx.tensor(0x00001000, type: :u32), {16, 32})
+        s_u = Nx.broadcast(Nx.tensor(:math.pow(2.0, 126), type: :bf16), {16, 4})
+        b_u = Nx.broadcast(Nx.tensor(0.0, type: :bf16), {16, 4})
+
+        qw_u =
+          Quantization.new(to_gpu(w_u), to_gpu(s_u), to_gpu(b_u),
+            bits: 4,
+            group_size: 64,
+            mode: :affine
+          )
+
+        f_u =
+          DarkFlameMaster.jit(fn x, qw -> Quantization.matmul(x, qw) end,
+            device: :gpu,
+            metal4_native: true
+          )
+
+        out_u = f_u.(to_gpu(x_u), qw_u) |> host_f32_list()
+        assert Enum.all?(out_u, fn v -> abs(v - 1.0) <= 1.0e-5 end)
+      end
+    end
+
+    test "pack_table_arena/1 rejects vectorized tensors and gather_paired_tables/4 fallback gathers u8 rows before widening" do
+      w0 = deterministic_tensor({24, 128}, :bf16, 1081, 0.4)
+      w1 = deterministic_tensor({20, 128}, :bf16, 1082, 0.4)
+      qw0 = Quantization.quantize(w0, bits: 4, group_size: 64, mode: :affine)
+      qw1 = Quantization.quantize(w1, bits: 4, group_size: 64, mode: :affine)
+
+      # Vectorized packed / scales / biases must raise ArgumentError instead of corrupting arena offsets.
+      vec_p = Nx.stack([qw0.packed, qw0.packed]) |> Nx.vectorize(:batch)
+      vec_s = Nx.stack([qw0.scales, qw0.scales]) |> Nx.vectorize(:batch)
+      vec_b = Nx.stack([qw0.biases, qw0.biases]) |> Nx.vectorize(:batch)
+
+      assert_raise ArgumentError, ~r/vectorized axes/, fn ->
+        Quantization.pack_table_arena([%{qw0 | packed: vec_p}, qw1])
+      end
+
+      assert_raise ArgumentError, ~r/vectorized axes/, fn ->
+        Quantization.pack_table_arena([%{qw0 | scales: vec_s}, qw1])
+      end
+
+      assert_raise ArgumentError, ~r/vectorized axes/, fn ->
+        Quantization.pack_table_arena([%{qw0 | biases: vec_b}, qw1])
+      end
+
+      # Fallback must gather only n_tok rows in raw u8 before widening to u32/u16, matching gather_rows bit-for-bit.
+      for type <- [{:bf, 16}, {:f, 16}],
+          mode <- [:affine, :symmetric],
+          zero_oob? <- [true, false] do
+        wa = deterministic_tensor({32, 128}, type, 1091, 0.5)
+        wb = deterministic_tensor({28, 128}, type, 1092, 0.5)
+        qwa = Quantization.quantize(wa, bits: 4, group_size: 64, mode: mode)
+        qwb = Quantization.quantize(wb, bits: 4, group_size: 64, mode: mode)
+        arena = Quantization.pack_table_arena([qwa, qwb])
+
+        ids = Nx.tensor([[0, 27], [31, -1], [99, 13]], type: :s32, backend: Nx.BinaryBackend)
+
+        got =
+          Quantization.gather_paired_tables([arena], [32, 28], ids,
+            dim: 128,
+            type: type,
+            group_size: 64,
+            mode: mode,
+            zero_oob: zero_oob?
+          )
+
+        ref_a =
+          Quantization.gather_rows(
+            qwa,
+            Nx.slice(ids, [0, 0], [3, 1]) |> Nx.reshape({3}),
+            zero_oob: zero_oob?
+          )
+          |> Nx.reshape({3, 1, 128})
+
+        ref_b =
+          Quantization.gather_rows(
+            qwb,
+            Nx.slice(ids, [0, 1], [3, 1]) |> Nx.reshape({3}),
+            zero_oob: zero_oob?
+          )
+          |> Nx.reshape({3, 1, 128})
+
+        ref = Nx.concatenate([ref_a, ref_b], axis: 1)
+        assert Nx.to_binary(got) == Nx.to_binary(ref)
+      end
+
+      # Verify lowered inlined fallback graph never widens full vocab rows (64) to :u32/:u16 (only n_tok=2 rows).
+      w_big = deterministic_tensor({64, 128}, :bf16, 1095, 0.4)
+      qw_big = Quantization.quantize(w_big, bits: 4, group_size: 64, mode: :affine)
+      arena_big = Quantization.pack_table_arena([qw_big])
+      ids_2 = Nx.tensor([[1], [5]], type: :s64, backend: Nx.BinaryBackend)
+
+      {fb_graph, _schema} =
+        DarkFlameMaster.Dynamic.build_graph(
+          fn a0, ids ->
+            Quantization.gather_paired_tables([a0], [64], ids,
+              dim: 128,
+              type: :bf16,
+              group_size: 64,
+              mode: :affine
+            )
+          end,
+          [Nx.to_template(arena_big), Nx.to_template(ids_2)],
+          device: :cpu
+        )
+
+      u32_cast_sizes =
+        fb_graph.nodes
+        |> Map.values()
+        |> Enum.filter(&(&1.op == :as_type and &1.type in [{:u, 32}, {:u, 16}]))
+        |> Enum.map(&Tuple.product(&1.shape))
+
+      assert u32_cast_sizes != []
+      # Full vocab table has 64*64=4096 w bytes; n_tok=2 rows has only 2*64=128 w bytes.
+      assert Enum.max(u32_cast_sizes) <= 128
+    end
+
+    @tag :gpu
+    test "Quantization.gather_rows and gather_paired_tables match reference and clamp adversarial OOB indices" do
+      if metal4_enabled?() do
+        # 1) Single-table gather_rows across dtypes, modes, group sizes, index dtypes, and OOB clamping/zeroing
+        for type <- [{:bf, 16}, {:f, 16}],
+            mode <- [:affine, :symmetric],
+            gs <- [32, 64, 128] do
+          v_rows = 23
+          dim = 256
+          w_dense = deterministic_tensor({v_rows, dim}, type, 940 + gs, 0.5)
+          qw_h = Quantization.quantize(w_dense, bits: 4, group_size: gs, mode: mode)
+
+          qw_g =
+            Quantization.new(
+              to_gpu(qw_h.packed),
+              to_gpu(qw_h.scales),
+              if(qw_h.biases, do: to_gpu(qw_h.biases), else: nil),
+              bits: 4,
+              group_size: gs,
+              mode: mode
+            )
+
+          for {idx_h, zero_oob?} <- [
+                {Nx.tensor([0, 5, 22, -1, 23, 999_999, -2_147_483_648], type: :s32), false},
+                {Nx.tensor([0, 5, 22, -1, 23, 2_147_483_647], type: :s32), true},
+                {Nx.tensor([0, 11, 22, 23, 4_294_967_295], type: :u32), false},
+                {Nx.tensor([[1, -7], [22, 9_223_372_036_854_775_807]], type: :s64), true}
+              ] do
+            ref = Quantization.gather_rows(qw_h, idx_h, zero_oob: zero_oob?)
+
+            f_g =
+              DarkFlameMaster.jit(
+                fn qw, ids -> Quantization.gather_rows(qw, ids, zero_oob: zero_oob?) end,
+                device: :gpu,
+                metal4_native: true
+              )
+
+            out_g = f_g.(qw_g, to_gpu(idx_h))
+
+            if type == {:f, 16} do
+              assert Nx.to_binary(Nx.backend_copy(out_g, Nx.BinaryBackend)) == Nx.to_binary(ref)
+            else
+              assert_allclose(out_g, ref, type)
+            end
+          end
+        end
+
+        # 2) Multi-table 16-table 8-arena paired gather in ONE single Metal 4 dispatch (with adversarial OOB!)
+        for type <- [{:bf, 16}, {:f, 16}], mode <- [:affine, :symmetric] do
+          dim = 128
+          rows_list = [13, 17, 19, 23, 11, 29, 7, 31, 15, 5, 9, 21, 3, 25, 14, 18]
+
+          qws_h =
+            Enum.with_index(rows_list)
+            |> Enum.map(fn {r, idx} ->
+              w = deterministic_tensor({r, dim}, type, 960 + idx, 0.4)
+              Quantization.quantize(w, bits: 4, group_size: 64, mode: mode)
+            end)
+
+          arenas_h =
+            qws_h
+            |> Enum.chunk_every(2)
+            |> Enum.map(&Quantization.pack_table_arena/1)
+
+          arenas_g = Enum.map(arenas_h, &to_gpu/1)
+
+          # Include negative, in-range, boundary, and huge OOB indices across all 16 tables
+          ids_h =
+            Nx.tensor(
+              [
+                [0, 16, 18, 22, 10, 28, 6, 30, 14, 4, 8, 20, 2, 24, 13, 17],
+                [
+                  -1,
+                  17,
+                  -99,
+                  999,
+                  0,
+                  29,
+                  7,
+                  -2_147_483_648,
+                  2_147_483_647,
+                  5,
+                  9,
+                  21,
+                  -5,
+                  25,
+                  14,
+                  18
+                ],
+                [5, 8, 9, 11, 5, 14, 3, 15, 7, 2, 4, 10, 1, 12, 6, 9]
+              ],
+              type: :s32
+            )
+
+          for zero_oob? <- [false, true] do
+            ref =
+              Quantization.gather_paired_tables(arenas_h, rows_list, ids_h,
+                dim: dim,
+                type: type,
+                group_size: 64,
+                mode: mode,
+                zero_oob: zero_oob?
+              )
+
+            f_p =
+              DarkFlameMaster.jit(
+                fn a_tuple, ids ->
+                  Quantization.gather_paired_tables(Tuple.to_list(a_tuple), rows_list, ids,
+                    dim: dim,
+                    type: type,
+                    group_size: 64,
+                    mode: mode,
+                    zero_oob: zero_oob?
+                  )
+                end,
+                device: :gpu,
+                metal4_native: true
+              )
+
+            info0 = GPU.metal4_bridge_info()
+            out_g = f_p.(List.to_tuple(arenas_g), to_gpu(ids_h))
+            info1 = GPU.metal4_bridge_info()
+            assert info1.dispatch_count - info0.dispatch_count == 1
+
+            if type == {:f, 16} do
+              assert Nx.to_binary(Nx.backend_copy(out_g, Nx.BinaryBackend)) == Nx.to_binary(ref)
+            else
+              assert_allclose(out_g, ref, type)
+            end
+          end
+        end
+
+        # 3) Empty-table (0 rows) safety: zero-fills without touching memory
+        qw_empty_h =
+          Quantization.new(
+            Nx.from_binary(<<>>, :u32) |> Nx.reshape({0, 16}),
+            Nx.from_binary(<<>>, :bf16) |> Nx.reshape({0, 2}),
+            Nx.from_binary(<<>>, :bf16) |> Nx.reshape({0, 2}),
+            bits: 4,
+            group_size: 64,
+            mode: :affine
+          )
+
+        qw_nonempty_h =
+          deterministic_tensor({5, 128}, :bf16, 999, 0.3)
+          |> Quantization.quantize(bits: 4, group_size: 64, mode: :affine)
+
+        arena_mix_h = Quantization.pack_table_arena([qw_empty_h, qw_nonempty_h])
+        ids_mix = Nx.tensor([[0, 3], [99, -1]], type: :s32)
+
+        ref_mix =
+          Quantization.gather_paired_tables([arena_mix_h], [0, 5], ids_mix,
+            dim: 128,
+            type: :bf16,
+            group_size: 64,
+            mode: :affine
+          )
+
+        f_mix =
+          DarkFlameMaster.jit(
+            fn a0, ids ->
+              Quantization.gather_paired_tables([a0], [0, 5], ids,
+                dim: 128,
+                type: :bf16,
+                group_size: 64,
+                mode: :affine
+              )
+            end,
+            device: :gpu,
+            metal4_native: true
+          )
+
+        out_mix = f_mix.(to_gpu(arena_mix_h), to_gpu(ids_mix))
+        assert_allclose(out_mix, ref_mix, {:bf, 16})
+      end
+    end
+  end
+
+  describe "CPU and fallback parity for quantized embedding gather" do
+    test "Quantization.gather_rows and gather_paired_tables work on CPU and fallback paths" do
+      w0 = deterministic_tensor({9, 128}, :bf16, 1001, 0.4)
+      w1 = deterministic_tensor({11, 128}, :bf16, 1002, 0.4)
+      qw0 = Quantization.quantize(w0, bits: 4, group_size: 64, mode: :affine)
+      qw1 = Quantization.quantize(w1, bits: 4, group_size: 64, mode: :affine)
+      arena = Quantization.pack_table_arena([qw0, qw1])
+
+      ids_single = Nx.tensor([0, 8, -2, 99], type: :s32)
+      ref_single = Quantization.gather_rows(qw0, ids_single, zero_oob: false)
+
+      f_cpu =
+        DarkFlameMaster.jit(
+          fn qw, ids -> Quantization.gather_rows(qw, ids, zero_oob: false) end,
+          device: :cpu
+        )
+
+      assert_allclose(f_cpu.(qw0, ids_single), ref_single, {:bf, 16})
+
+      ids_pair = Nx.tensor([[0, 10], [-1, 50]], type: :s32)
+
+      ref_pair =
+        Quantization.gather_paired_tables([arena], [9, 11], ids_pair,
+          dim: 128,
+          type: :bf16,
+          group_size: 64,
+          mode: :affine,
+          zero_oob: true
+        )
+
+      f_pair_cpu =
+        DarkFlameMaster.jit(
+          fn a0, ids ->
+            Quantization.gather_paired_tables([a0], [9, 11], ids,
+              dim: 128,
+              type: :bf16,
+              group_size: 64,
+              mode: :affine,
+              zero_oob: true
+            )
+          end,
+          device: :cpu
+        )
+
+      assert_allclose(f_pair_cpu.(arena, ids_pair), ref_pair, {:bf, 16})
     end
   end
 end
