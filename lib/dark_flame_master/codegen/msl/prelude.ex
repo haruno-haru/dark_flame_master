@@ -9,6 +9,7 @@ defmodule DarkFlameMaster.Codegen.MSL.Prelude do
 
   @helper_order [
     :fmax_fmin,
+    :shfl64,
     :int_wrap,
     :int_divrem,
     :int_shift,
@@ -64,6 +65,20 @@ defmodule DarkFlameMaster.Codegen.MSL.Prelude do
     }
     static inline half dfm_fmin_f16(half a, half b) {
         return (isnan(a) || isnan(b)) ? (a + b) : fmin(a, b);
+    }
+    """
+    |> String.trim_trailing()
+  end
+
+  defp helper_def(:shfl64) do
+    """
+    static inline uint64_t dfm_shfl_down_u64(uint64_t v, uint delta) {
+        uint32_t lo = simd_shuffle_down(uint32_t(v), delta);
+        uint32_t hi = simd_shuffle_down(uint32_t(v >> 32u), delta);
+        return (uint64_t(hi) << 32u) | uint64_t(lo);
+    }
+    static inline int64_t dfm_shfl_down_s64(int64_t v, uint delta) {
+        return as_type<int64_t>(dfm_shfl_down_u64(as_type<uint64_t>(v), delta));
     }
     """
     |> String.trim_trailing()

@@ -1705,59 +1705,97 @@ defmodule DarkFlameMaster.Metal4Plan do
     sig = kernel.sig
     dims = ctx.dims
 
-    case s.grid_spec do
-      {:grid_1d, elems_expr} ->
-        n = eval_dim(elems_expr, dims)
+    case resolve_jit_grid(s.grid_spec, kernel, s.jit_idx, ctx.plan.jit_metas, sig, dims) do
+      :empty ->
+        []
 
-        if n <= 0 do
-          []
-        else
-          _ = if sig.idx32, do: u32!(n), else: u64!(n)
+      {:ok, grid, tg} ->
+        nin = length(s.in_ids)
+        in_args = Enum.map(s.in_ids, &resolve_buf(&1, @arg_read, ctx))
 
-          tx = resolve_jit_tg_x(kernel, s.jit_idx, ctx.plan.jit_metas)
-          gx = min(ceil_div(n, tx), 65_535)
+        out_args =
+          s.out_ids
+          |> Enum.with_index(nin)
+          |> Enum.map(fn {oid, arg_idx} ->
+            flags = if arg_idx == s.alias_b, do: @arg_rw, else: @arg_write
+            resolve_buf(oid, flags, ctx)
+          end)
 
-          nin = length(s.in_ids)
-          in_args = Enum.map(s.in_ids, &resolve_buf(&1, @arg_read, ctx))
+        params = encode_jit_params(s.params_layout, dims)
 
-          out_args =
-            s.out_ids
-            |> Enum.with_index(nin)
-            |> Enum.map(fn {oid, arg_idx} ->
-              flags = if arg_idx == s.alias_b, do: @arg_rw, else: @arg_write
-              resolve_buf(oid, flags, ctx)
-            end)
+        kid = @jit_base + s.jit_idx
 
-          params = encode_jit_params(s.params_layout, dims)
+        {kid_inpl, alias_a, alias_b, cmd_flags} =
+          if is_integer(s.alias_a) and is_integer(s.alias_b) and JitKernel.has_inplace?(kernel) do
+            {kid, s.alias_a, s.alias_b, @flag_null_alias_a_on_inpl}
+          else
+            {@no_inplace, @no_alias, @no_alias, 0}
+          end
 
-          kid = @jit_base + s.jit_idx
-
-          {kid_inpl, alias_a, alias_b, cmd_flags} =
-            if is_integer(s.alias_a) and is_integer(s.alias_b) and JitKernel.has_inplace?(kernel) do
-              {kid, s.alias_a, s.alias_b, @flag_null_alias_a_on_inpl}
-            else
-              {@no_inplace, @no_alias, @no_alias, 0}
-            end
-
-          [
-            pack_cmd(
-              kid,
-              kid_inpl,
-              alias_a,
-              alias_b,
-              cmd_flags,
-              {gx, 1, 1},
-              {tx, 1, 1},
-              in_args ++ out_args,
-              params,
-              kernel.key_tag
-            )
-          ]
-        end
-
-      _ ->
-        throw(:metal4_encode_unsupported)
+        [
+          pack_cmd(
+            kid,
+            kid_inpl,
+            alias_a,
+            alias_b,
+            cmd_flags,
+            grid,
+            tg,
+            in_args ++ out_args,
+            params,
+            kernel.key_tag
+          )
+        ]
     end
+  end
+
+  defp resolve_jit_grid({:grid_1d, elems_expr}, kernel, jit_idx, jit_metas, sig, dims) do
+    n = eval_dim(elems_expr, dims)
+
+    if n <= 0 do
+      :empty
+    else
+      _ = if sig.idx32, do: u32!(n), else: u64!(n)
+      tx = resolve_jit_tg_x(kernel, jit_idx, jit_metas)
+      gx = min(ceil_div(n, tx), 65_535)
+      {:ok, {gx, 1, 1}, {tx, 1, 1}}
+    end
+  end
+
+  defp resolve_jit_grid({:rows, rows_expr}, kernel, jit_idx, jit_metas, _sig, dims) do
+    rows = eval_dim(rows_expr, dims)
+
+    if rows <= 0 do
+      :empty
+    else
+      tx = resolve_jit_tg_x(kernel, jit_idx, jit_metas)
+      gx = min(rows, 65_535)
+      {:ok, {gx, 1, 1}, {tx, 1, 1}}
+    end
+  end
+
+  defp resolve_jit_grid(
+         {:rows_nonempty, rows_expr, cols_expr},
+         kernel,
+         jit_idx,
+         jit_metas,
+         _sig,
+         dims
+       ) do
+    rows = eval_dim(rows_expr, dims)
+    cols = eval_dim(cols_expr, dims)
+
+    if rows <= 0 or cols <= 0 do
+      :empty
+    else
+      tx = resolve_jit_tg_x(kernel, jit_idx, jit_metas)
+      gx = min(rows, 65_535)
+      {:ok, {gx, 1, 1}, {tx, 1, 1}}
+    end
+  end
+
+  defp resolve_jit_grid(_other, _kernel, _jit_idx, _jit_metas, _sig, _dims) do
+    throw(:metal4_encode_unsupported)
   end
 
   defp resolve_jit_tg_x(kernel, jit_idx, jit_metas) do
@@ -1810,6 +1848,15 @@ defmodule DarkFlameMaster.Metal4Plan do
 
       {:const_u32, val} ->
         <<u32!(val)::unsigned-little-32>>
+
+      {:f32_bits, :neg_infinity} ->
+        <<0xFF800000::unsigned-little-32>>
+
+      {:f32_bits, :infinity} ->
+        <<0x7F800000::unsigned-little-32>>
+
+      {:f32_bits, val} ->
+        <<f32_bits(val)::unsigned-little-32>>
 
       _ ->
         throw(:metal4_encode_unsupported)

@@ -747,9 +747,14 @@ defmodule DarkFlameMaster.Codegen.MSL.Ops do
 
   ## Casts
 
-  defp emit_cast(expr, same, same, state), do: {:ok, expr, state}
+  @doc """
+  Emits an MSL scalar type cast expression from `src` to `dst`, updating helper dependencies.
+  """
+  @spec emit_cast(binary(), Types.nx_type(), Types.nx_type(), map()) ::
+          {:ok, binary(), map()} | {:unsupported, term()}
+  def emit_cast(expr, same, same, state), do: {:ok, expr, state}
 
-  defp emit_cast(expr, src, dst, state) do
+  def emit_cast(expr, src, dst, state) do
     cond do
       float_type?(src) and int_type?(dst) ->
         {:ok, "dfm_ftoi_#{int_suffix(dst)}(#{to_f32(expr, src)})", need(state, :ftoi)}

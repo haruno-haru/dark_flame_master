@@ -157,7 +157,7 @@ defmodule DarkFlameMaster.GPU.JIT.IR do
        stage_id: Map.get(st, :id),
        inputs: inputs,
        outputs: out_nodes,
-       shape: Map.get(st, :shape),
+       shape: Map.get(st, :out_shape) || Map.get(st, :shape),
        size: Map.get(st, :size),
        type: Map.get(st, :type),
        nodes: [],
@@ -178,7 +178,7 @@ defmodule DarkFlameMaster.GPU.JIT.IR do
        stage_id: Map.get(st, :id),
        inputs: inputs,
        outputs: out_nodes,
-       shape: Map.get(st, :shape),
+       shape: Map.get(st, :out_shape) || Map.get(st, :shape),
        size: Map.get(st, :size),
        type: Map.get(st, :type),
        nodes: [],
@@ -212,11 +212,19 @@ defmodule DarkFlameMaster.GPU.JIT.IR do
   def from_stage({:concatenate, st}, all_nodes, ctx) when is_map(st) do
     out_nodes = [st.out_node]
 
+    input_ids =
+      st
+      |> Map.get(:inputs, [])
+      |> Enum.map(fn
+        %{id: id} -> id
+        id when is_integer(id) -> id
+      end)
+
     {:ok,
      %__MODULE__{
        kind: :concatenate,
        stage_id: Map.get(st, :id),
-       inputs: Map.get(st, :inputs, []),
+       inputs: input_ids,
        outputs: out_nodes,
        shape: Map.get(st, :out_shape),
        size: Map.get(st, :size),

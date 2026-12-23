@@ -233,6 +233,127 @@ defmodule DarkFlameMaster.Metal4JitParityTest do
       b = a + x13
       {a, b}
     end
+
+    defn reduce_all6_last(x) do
+      {
+        Nx.sum(x, axes: [-1]),
+        Nx.product(x, axes: [-1]),
+        Nx.reduce_max(x, axes: [-1]),
+        Nx.reduce_min(x, axes: [-1]),
+        Nx.all(x, axes: [-1]),
+        Nx.any(x, axes: [-1])
+      }
+    end
+
+    defn reduce_strided_multi(x) do
+      {
+        Nx.sum(x, axes: [0, 2]),
+        Nx.product(x, axes: [0, 2]),
+        Nx.reduce_max(x, axes: [0, 2]),
+        Nx.reduce_min(x, axes: [0, 2]),
+        Nx.all(x, axes: [0, 2]),
+        Nx.any(x, axes: [0, 2])
+      }
+    end
+
+    defn reduce_scalar_all(x) do
+      {
+        Nx.sum(x),
+        Nx.product(x),
+        Nx.reduce_max(x),
+        Nx.reduce_min(x),
+        Nx.all(x),
+        Nx.any(x)
+      }
+    end
+
+    defn reduce_prologue_epilogue(x) do
+      Nx.sqrt(Nx.add(Nx.sum(Nx.multiply(x, x), axes: [-1]), 1.0e-5))
+    end
+
+    defn reduce_dyn_sum_max(x) do
+      {Nx.sum(x, axes: [-1]), Nx.reduce_max(x, axes: [-1])}
+    end
+
+    defn reduce_dyn_strided(x) do
+      Nx.sum(x, axes: [1])
+    end
+
+    defn softmax_plain(x) do
+      m = Nx.reduce_max(x, axes: [-1], keep_axes: true)
+      e = Nx.exp(Nx.subtract(x, m))
+      Nx.divide(e, Nx.sum(e, axes: [-1], keep_axes: true))
+    end
+
+    defn softmax_scaled_select_mask(x, mask) do
+      scaled = Nx.multiply(x, 0.125)
+      neg_inf = Nx.Constants.neg_infinity(Nx.type(x)) |> Nx.broadcast(Nx.shape(x))
+      masked = Nx.select(Nx.broadcast(mask, Nx.shape(x)), scaled, neg_inf)
+      m = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      e = Nx.exp(Nx.subtract(masked, m))
+      Nx.divide(e, Nx.sum(e, axes: [-1], keep_axes: true))
+    end
+
+    defn softmax_additive_select_mask(x, mask) do
+      zero = Nx.tensor(0.0, type: Nx.type(x)) |> Nx.broadcast(Nx.shape(x))
+      fill = Nx.tensor(-1.0e9, type: Nx.type(x)) |> Nx.broadcast(Nx.shape(x))
+      bias = Nx.select(Nx.broadcast(mask, Nx.shape(x)), zero, fill)
+      masked = Nx.add(x, bias)
+      m = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      e = Nx.exp(Nx.subtract(masked, m))
+      Nx.divide(e, Nx.sum(e, axes: [-1], keep_axes: true))
+    end
+
+    defn softmax_float_bias(x, bias) do
+      masked = Nx.add(Nx.multiply(x, 0.25), Nx.broadcast(bias, Nx.shape(x)))
+      m = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+      e = Nx.exp(Nx.subtract(masked, m))
+      Nx.divide(e, Nx.sum(e, axes: [-1], keep_axes: true))
+    end
+
+    defn layer_norm_full(x, gamma, beta) do
+      mean = Nx.mean(x, axes: [-1], keep_axes: true)
+      diff = Nx.subtract(x, mean)
+      var = Nx.mean(Nx.multiply(diff, diff), axes: [-1], keep_axes: true)
+      norm = Nx.multiply(diff, Nx.rsqrt(Nx.add(var, 1.0e-5)))
+      Nx.add(Nx.multiply(norm, gamma), beta)
+    end
+
+    defn layer_norm_no_affine(x) do
+      mean = Nx.mean(x, axes: [-1], keep_axes: true)
+      diff = Nx.subtract(x, mean)
+      var = Nx.mean(Nx.multiply(diff, diff), axes: [-1], keep_axes: true)
+      Nx.multiply(diff, Nx.rsqrt(Nx.add(var, 1.0e-5)))
+    end
+
+    defn layer_norm_gamma_only(x, gamma) do
+      mean = Nx.mean(x, axes: [-1], keep_axes: true)
+      diff = Nx.subtract(x, mean)
+      var = Nx.mean(Nx.multiply(diff, diff), axes: [-1], keep_axes: true)
+      Nx.multiply(Nx.multiply(diff, Nx.rsqrt(Nx.add(var, 1.0e-5))), gamma)
+    end
+
+    defn layer_norm_beta_only(x, beta) do
+      mean = Nx.mean(x, axes: [-1], keep_axes: true)
+      diff = Nx.subtract(x, mean)
+      var = Nx.mean(Nx.multiply(diff, diff), axes: [-1], keep_axes: true)
+      Nx.add(Nx.multiply(diff, Nx.rsqrt(Nx.add(var, 1.0e-5))), beta)
+    end
+
+    defn layer_norm_bessel(x, gamma, beta) do
+      cols = Nx.axis_size(x, -1)
+      mean = Nx.divide(Nx.sum(x, axes: [-1], keep_axes: true), Nx.as_type(cols, Nx.type(x)))
+      diff = Nx.subtract(x, mean)
+
+      var =
+        Nx.divide(
+          Nx.sum(Nx.multiply(diff, diff), axes: [-1], keep_axes: true),
+          Nx.as_type(cols - 1, Nx.type(x))
+        )
+
+      norm = Nx.multiply(diff, Nx.rsqrt(Nx.add(var, 1.0e-5)))
+      Nx.add(Nx.multiply(norm, gamma), beta)
+    end
   end
 
   defp metal4_test_enabled? do
@@ -1676,6 +1797,830 @@ defmodule DarkFlameMaster.Metal4JitParityTest do
 
         out_nd = Nx.from_binary(out_nd_bin, :f32) |> Nx.reshape({2, 8})
         assert_close_or_nan(out_nd, Ops.dyn_fused_bcast(nd_x, nd_sc), atol: 1.0e-5, rtol: 1.0e-5)
+      end
+    end
+  end
+
+  describe "MSL reductions: all 6 ops, contiguous/strided/scalar, fused unary, NaN, int wrap, empty, and dynamic" do
+    @tag :gpu
+    test "lowers all 6 reduction ops across f32, f16, bf16 (contiguous, strided multi-axis, scalar, fused unary)" do
+      if metal4_test_enabled?() do
+        for {type, tol} <- [{{:f, 32}, 1.0e-4}, {{:f, 16}, 5.0e-3}, {{:bf, 16}, 3.0e-2}] do
+          # Contiguous suffix (TG-parallel, > 256 cols and small < 16 cols)
+          for cols <- [7, 300] do
+            # Scale near 1.0 so product stays finite across cols (use small values for product test on cols=7)
+            x =
+              if cols == 7 do
+                rand_tensor({5, cols}, type, 900 + cols, 0.5) |> Nx.add(Nx.as_type(0.8, type))
+              else
+                rand_tensor({5, cols}, type, 900 + cols, 0.05) |> Nx.add(Nx.as_type(0.98, type))
+              end
+
+            xg = to_gpu(x)
+            {out, jit_d} = run_m4_jit!(&Ops.reduce_all6_last/1, [xg])
+            assert jit_d >= 6
+            assert_tuple_close(out, Ops.reduce_all6_last(x), atol: tol, rtol: tol)
+
+            if mojo_gpu_enabled?() do
+              ref_m = compile_mojo(&Ops.reduce_all6_last/1, [xg]).(xg)
+              assert_tuple_close(out, ref_m, atol: tol, rtol: tol)
+            end
+          end
+
+          # General strided multi-axis reduction (axes: [0, 2] on 3D)
+          x3 = rand_tensor({3, 5, 4}, type, 910, 0.3) |> Nx.add(Nx.as_type(0.9, type))
+          x3g = to_gpu(x3)
+          {out3, jit3} = run_m4_jit!(&Ops.reduce_strided_multi/1, [x3g])
+          assert jit3 >= 6
+          assert_tuple_close(out3, Ops.reduce_strided_multi(x3), atol: tol, rtol: tol)
+
+          if mojo_gpu_enabled?() do
+            ref3 = compile_mojo(&Ops.reduce_strided_multi/1, [x3g]).(x3g)
+            assert_tuple_close(out3, ref3, atol: tol, rtol: tol)
+          end
+
+          # Rank-0 scalar output reducing all axes
+          x2 = rand_tensor({4, 6}, type, 920, 0.25) |> Nx.add(Nx.as_type(0.95, type))
+          x2g = to_gpu(x2)
+          {outs, jits} = run_m4_jit!(&Ops.reduce_scalar_all/1, [x2g])
+          assert jits >= 6
+          assert Nx.shape(elem(outs, 0)) == {}
+          assert_tuple_close(outs, Ops.reduce_scalar_all(x2), atol: tol, rtol: tol)
+
+          # Fused unary prologue + epilogue
+          xf = rand_tensor({6, 73}, type, 930, 0.6)
+          xfg = to_gpu(xf)
+          {g_pe, _} = Dynamic.build_graph(&Ops.reduce_prologue_epilogue/1, [xfg], device: :gpu)
+          assert [{:reduce, %{prologue: %{}, epilogue: %{}}}] = g_pe.stages
+          {out_pe, jit_pe} = run_m4_jit!(&Ops.reduce_prologue_epilogue/1, [xfg])
+          assert jit_pe == 1
+          assert_close_or_nan(out_pe, Ops.reduce_prologue_epilogue(xf), atol: tol, rtol: tol)
+
+          if mojo_gpu_enabled?() do
+            ref_pe = compile_mojo(&Ops.reduce_prologue_epilogue/1, [xfg]).(xfg)
+            assert_close_or_nan(out_pe, ref_pe, atol: tol, rtol: tol)
+          end
+        end
+
+        # Verify AOT argmax keeps precompiled precedence (0 JIT dispatches)
+        xa = rand_tensor({4, 128}, :f32, 935, 1.0) |> to_gpu()
+        {amax_out, amax_jit} = run_m4_jit!(fn t -> Nx.argmax(t, axis: -1) end, [xa])
+        assert amax_jit == 0
+        assert_close_or_nan(amax_out, Nx.argmax(to_cpu(xa), axis: -1))
+      end
+    end
+
+    @tag :gpu
+    test "preserves NaN in float reduce_max/reduce_min across TG-parallel and strided ND paths" do
+      if metal4_test_enabled?() do
+        for type <- [{:f, 32}, {:f, 16}, {:bf, 16}] do
+          # Row 0: clean, Row 1: NaN at col 0, Row 2: NaN at col 37 (sg 1), Row 3: NaN at col 299 (second stride)
+          row0 =
+            List.duplicate(1.0, 300) |> List.replace_at(50, 5.0) |> List.replace_at(100, -4.0)
+
+          row1 = List.duplicate(2.0, 300) |> List.replace_at(0, :nan)
+          row2 = List.duplicate(-3.0, 300) |> List.replace_at(37, :nan)
+          row3 = List.duplicate(4.0, 300) |> List.replace_at(299, :nan)
+          x = Nx.tensor([row0, row1, row2, row3], type: type)
+          xg = to_gpu(x)
+
+          fun_last = fn t -> {Nx.reduce_max(t, axes: [-1]), Nx.reduce_min(t, axes: [-1])} end
+          {out_last, jit_l} = run_m4_jit!(fun_last, [xg])
+          assert jit_l >= 2
+          assert_tuple_close(out_last, fun_last.(x), atol: 1.0e-3, rtol: 1.0e-3)
+
+          {mx_l, mn_l} = out_last
+          assert [5.0, :nan, :nan, :nan] == Nx.to_flat_list(Nx.as_type(to_cpu(mx_l), :f32))
+          assert [-4.0, :nan, :nan, :nan] == Nx.to_flat_list(Nx.as_type(to_cpu(mn_l), :f32))
+
+          # Strided axis 0 reduction with NaN
+          fun_ax0 = fn t -> {Nx.reduce_max(t, axes: [0]), Nx.reduce_min(t, axes: [0])} end
+          {out_ax0, jit_0} = run_m4_jit!(fun_ax0, [xg])
+          assert jit_0 >= 2
+          assert_tuple_close(out_ax0, fun_ax0.(x), atol: 1.0e-3, rtol: 1.0e-3)
+        end
+      end
+    end
+
+    @tag :gpu
+    test "matches integer reductions bit-for-bit across s8..s64, u8..u64 including signed overflow wrapping and all/any" do
+      if metal4_test_enabled?() do
+        # Signed wrapping overflow tests across s8, s16, s32, s64 (both TG-parallel cols=64 and strided axis 0)
+        int_cases = [
+          {{:s, 8}, [100, 100, -128, -128, 7, 13, -9, 127]},
+          {{:s, 16}, [30_000, 30_000, -32_768, -32_768, 257, 19, -5, 32_767]},
+          {{:s, 32}, [2_000_000_000, 2_000_000_000, -2_147_483_648, -1, 65_537, 65_537, 3, -7]},
+          {{:s, 64},
+           [
+             9_000_000_000_000_000_000,
+             9_000_000_000_000_000_000,
+             -9_223_372_036_854_775_808,
+             -1,
+             3,
+             5,
+             -7,
+             11
+           ]},
+          {{:u, 8}, [200, 200, 0, 1, 255, 17, 3, 9]},
+          {{:u, 16}, [50_000, 50_000, 0, 1, 65_535, 19, 5, 7]},
+          {{:u, 32}, [3_000_000_000, 3_000_000_000, 0, 1, 4_294_967_295, 3, 5, 7]},
+          {{:u, 64},
+           [
+             10_000_000_000_000_000_000,
+             10_000_000_000_000_000_000,
+             0,
+             1,
+             18_446_744_073_709_551_615,
+             3,
+             5,
+             7
+           ]}
+        ]
+
+        for {type, vals} <- int_cases do
+          # Repeat to 64 columns to exercise TG-parallel simd/shfl64 path
+          row_a = List.flatten(List.duplicate(vals, 8))
+          row_b = Enum.reverse(row_a)
+          x = Nx.tensor([row_a, row_b], type: type)
+          xg = to_gpu(x)
+
+          fun_int = fn t ->
+            {
+              Nx.sum(t, axes: [-1]),
+              Nx.product(t, axes: [-1]),
+              Nx.reduce_max(t, axes: [-1]),
+              Nx.reduce_min(t, axes: [-1]),
+              Nx.all(t, axes: [-1]),
+              Nx.any(t, axes: [-1]),
+              Nx.sum(t, axes: [0]),
+              Nx.reduce_max(t, axes: [0]),
+              Nx.reduce_min(t, axes: [0])
+            }
+          end
+
+          {out, jit_d} = run_m4_jit!(fun_int, [xg])
+          assert jit_d >= 9
+
+          if mojo_gpu_enabled?() do
+            ref_m = compile_mojo(fun_int, [xg]).(xg)
+            assert_tuple_close(out, ref_m)
+          end
+
+          # Compare max/min/all/any directly against BinaryBackend
+          assert_close_or_nan(elem(out, 2), Nx.reduce_max(x, axes: [-1]))
+          assert_close_or_nan(elem(out, 3), Nx.reduce_min(x, axes: [-1]))
+          assert_close_or_nan(elem(out, 4), Nx.all(x, axes: [-1]))
+          assert_close_or_nan(elem(out, 5), Nx.any(x, axes: [-1]))
+          assert_close_or_nan(elem(out, 7), Nx.reduce_max(x, axes: [0]))
+          assert_close_or_nan(elem(out, 8), Nx.reduce_min(x, axes: [0]))
+        end
+
+        # Verify narrow signed integer wrapping (s8, s16, s32) directly through Codegen.MSL.Reduce
+        for {type, msl_u} <- [
+              {{:s, 8}, "as_type<int8_t>(uint8_t("},
+              {{:s, 16}, "as_type<int16_t>(uint16_t("},
+              {{:s, 32}, "as_type<int32_t>("}
+            ] do
+          all_nodes = %{
+            1 => %{id: 1, type: type, shape: {2, 64}},
+            2 => %{id: 2, type: type, shape: {2}}
+          }
+
+          for op <- [:sum, :product] do
+            stage =
+              {:reduce,
+               %{
+                 id: 1,
+                 out_node: 2,
+                 op: op,
+                 input: 1,
+                 input_shape: {2, 64},
+                 input_type: type,
+                 axes: [1],
+                 keep_axes: false,
+                 out_shape: {2},
+                 type: type,
+                 size: 2
+               }}
+
+            {:ok, k} = DarkFlameMaster.GPU.JIT.lower(stage, all_nodes)
+            assert k.source =~ msl_u
+            {:ok, ctx} = GPU.context()
+
+            assert {:ok, [_ref], [_meta]} =
+                     DarkFlameMaster.GPU.JIT.load_all([k], ctx, gpu_jit: true)
+          end
+        end
+      end
+    end
+
+    @tag :gpu
+    test "emits exact empty-reduction identities and handles empty outputs and dynamic-shape reductions with 0 recompile" do
+      if metal4_test_enabled?() do
+        # 1. Static empty reductions (red_size == 0, out_size > 0) for float, s32, u8
+        for type <- [{:f, 32}, {:s, 32}, {:u, 8}] do
+          x_empty = Nx.broadcast(Nx.tensor(0, type: type), {4, 0})
+          xg = to_gpu(x_empty)
+
+          fun_e = fn t ->
+            {
+              Nx.sum(t, axes: [1]),
+              Nx.product(t, axes: [1]),
+              Nx.reduce_max(t, axes: [1]),
+              Nx.reduce_min(t, axes: [1]),
+              Nx.all(t, axes: [1]),
+              Nx.any(t, axes: [1])
+            }
+          end
+
+          {out_e, jit_e} = run_m4_jit!(fun_e, [xg])
+          assert jit_e >= 6
+
+          if mojo_gpu_enabled?() do
+            ref_e = compile_mojo(fun_e, [xg]).(xg)
+            assert_tuple_close(out_e, ref_e)
+          end
+
+          # Verify exact identity values
+          {s_out, p_out, mx_out, mn_out, all_out, any_out} = out_e
+          assert Nx.to_flat_list(to_cpu(all_out)) == [1, 1, 1, 1]
+          assert Nx.to_flat_list(to_cpu(any_out)) == [0, 0, 0, 0]
+
+          case type do
+            {:f, 32} ->
+              assert Nx.to_flat_list(to_cpu(s_out)) == [0.0, 0.0, 0.0, 0.0]
+              assert Nx.to_flat_list(to_cpu(p_out)) == [1.0, 1.0, 1.0, 1.0]
+
+              assert Nx.to_flat_list(to_cpu(mx_out)) == [
+                       :neg_infinity,
+                       :neg_infinity,
+                       :neg_infinity,
+                       :neg_infinity
+                     ]
+
+              assert Nx.to_flat_list(to_cpu(mn_out)) == [
+                       :infinity,
+                       :infinity,
+                       :infinity,
+                       :infinity
+                     ]
+
+            {:s, 32} ->
+              assert Nx.to_flat_list(to_cpu(s_out)) == [0, 0, 0, 0]
+              assert Nx.to_flat_list(to_cpu(p_out)) == [1, 1, 1, 1]
+              assert Nx.to_flat_list(to_cpu(mx_out)) == List.duplicate(-2_147_483_648, 4)
+              assert Nx.to_flat_list(to_cpu(mn_out)) == List.duplicate(2_147_483_647, 4)
+
+            {:u, 8} ->
+              assert Nx.to_flat_list(to_cpu(s_out)) == [0, 0, 0, 0]
+              assert Nx.to_flat_list(to_cpu(p_out)) == [1, 1, 1, 1]
+              assert Nx.to_flat_list(to_cpu(mx_out)) == [0, 0, 0, 0]
+              assert Nx.to_flat_list(to_cpu(mn_out)) == [255, 255, 255, 255]
+          end
+        end
+
+        # 2. Static empty output ({0, 8} -> {0}) emits 0 cmds
+        x_empty_out = Nx.broadcast(Nx.tensor(0.0, type: :f32), {0, 8}) |> to_gpu()
+        c_empty_out = compile_m4_jit(fn t -> Nx.sum(t, axes: [1]) end, [x_empty_out])
+        assert Nx.shape(c_empty_out.(x_empty_out)) == {0}
+
+        # 3. Dynamic-shape contiguous reduction (including 1..311) with 0 recompile
+        dyn_red = compile_m4_jit(&Ops.reduce_dyn_sum_max/1, [DarkFlameMaster.dyn({:b, :n}, :f32)])
+        b0 = GPU.metal4_bridge_info()
+
+        for {b, n, seed} <- [{3, 1, 950}, {2, 7, 951}, {4, 37, 952}, {5, 311, 953}] do
+          x = rand_tensor({b, n}, :f32, seed, 0.8)
+          xg = to_gpu(x)
+          {os, om} = dyn_red.(xg)
+          assert Nx.shape(os) == {b}
+          assert Nx.shape(om) == {b}
+
+          {rs, rm} = Ops.reduce_dyn_sum_max(x)
+          assert_close_or_nan(os, rs, atol: 1.0e-4, rtol: 1.0e-4)
+          assert_close_or_nan(om, rm, atol: 1.0e-5, rtol: 1.0e-5)
+        end
+
+        a0 = GPU.metal4_bridge_info()
+        assert a0.jit_compile_count == b0.jit_compile_count
+        assert a0.queue_switch_count == b0.queue_switch_count
+        assert a0.fallback_count == b0.fallback_count
+
+        # 4. Dynamic-shape strided ND reduction with 0 recompile
+        dyn_str =
+          compile_m4_jit(&Ops.reduce_dyn_strided/1, [DarkFlameMaster.dyn({:a, :b, :c}, :f32)])
+
+        b1 = GPU.metal4_bridge_info()
+
+        for {da, db, dc, seed} <- [{2, 5, 7, 960}, {3, 19, 11, 961}, {4, 1, 6, 962}] do
+          x = rand_tensor({da, db, dc}, :f32, seed, 0.5)
+          out = dyn_str.(to_gpu(x))
+          assert Nx.shape(out) == {da, dc}
+          assert_close_or_nan(out, Ops.reduce_dyn_strided(x), atol: 1.0e-4, rtol: 1.0e-4)
+        end
+
+        a1 = GPU.metal4_bridge_info()
+        assert a1.jit_compile_count == b1.jit_compile_count
+        assert a1.queue_switch_count == b1.queue_switch_count
+        assert a1.fallback_count == b1.fallback_count
+
+        # 5. Dynamic multi-axis non-contiguous strided reduce ({2, 3, N} over axes [0, 2])
+        #    at runtime N = 4 and N = 0 across all 6 reduce ops and f32/bf16/s32
+        {:ok, ctx_m} = GPU.context()
+
+        dyn_multi_fun = fn t ->
+          {
+            Nx.sum(t, axes: [0, 2]),
+            Nx.product(t, axes: [0, 2]),
+            Nx.reduce_max(t, axes: [0, 2]),
+            Nx.reduce_min(t, axes: [0, 2]),
+            Nx.all(t, axes: [0, 2]),
+            Nx.any(t, axes: [0, 2])
+          }
+        end
+
+        for {type, eb, tol} <- [{{:f, 32}, 4, 1.0e-4}, {{:bf, 16}, 2, 3.0e-2}, {{:s, 32}, 4, 0.0}] do
+          {g_m, _} =
+            Dynamic.build_graph(dyn_multi_fun, [DarkFlameMaster.dyn({2, 3, :n}, type)],
+              device: :gpu
+            )
+
+          {:ok, plan_m} = Metal4Plan.compile(g_m, gpu_ctx: ctx_m, gpu_jit: true)
+          bm = GPU.metal4_bridge_info()
+          out_sizes = [3 * eb, 3 * eb, 3 * eb, 3 * eb, 3, 3]
+          out_types = [type, type, type, type, {:u, 8}, {:u, 8}]
+
+          decode_tuple = fn bins ->
+            Enum.zip_with(bins, out_types, &Nx.from_binary(&1, &2)) |> List.to_tuple()
+          end
+
+          x4 =
+            case type do
+              {:s, 32} ->
+                Nx.tensor(
+                  [
+                    [[1, -2, 3, -1], [0, 2, -1, 1], [2, 1, -2, 1]],
+                    [[-1, 2, 1, 2], [1, 0, -2, 3], [2, -1, 1, 1]]
+                  ],
+                  type: :s32
+                )
+
+              _ ->
+                rand_tensor({2, 3, 4}, type, 970, 0.5)
+            end
+
+          x0 = Nx.broadcast(Nx.tensor(0, type: type), {2, 3, 0})
+
+          # Run N = 4 first, then N = 0 (proving empty identity fill runs before red-axis divisor guards)
+          {:ok, bin4, scr4} = Metal4Plan.encode(plan_m, {4})
+
+          {:ok, bins4} =
+            GPU.exec_metal4(
+              ctx_m,
+              bin4,
+              [Nx.to_binary(x4)],
+              out_sizes,
+              scr4,
+              :host,
+              [],
+              0,
+              plan_m.jit_refs
+            )
+
+          assert_tuple_close(decode_tuple.(bins4), dyn_multi_fun.(x4), atol: tol, rtol: tol)
+
+          {:ok, bin0, scr0} = Metal4Plan.encode(plan_m, {0})
+
+          {:ok, bins0} =
+            GPU.exec_metal4(
+              ctx_m,
+              bin0,
+              [Nx.to_binary(x0)],
+              out_sizes,
+              scr0,
+              :host,
+              [],
+              0,
+              plan_m.jit_refs
+            )
+
+          out0 = decode_tuple.(bins0)
+          assert_tuple_close(out0, dyn_multi_fun.(x0), atol: 0.0, rtol: 0.0)
+
+          {s0, p0, mx0, mn0, all0, any0} = out0
+          assert Nx.to_flat_list(all0) == [1, 1, 1]
+          assert Nx.to_flat_list(any0) == [0, 0, 0]
+
+          case type do
+            {:s, 32} ->
+              assert Nx.to_flat_list(s0) == [0, 0, 0]
+              assert Nx.to_flat_list(p0) == [1, 1, 1]
+              assert Nx.to_flat_list(mx0) == List.duplicate(-2_147_483_648, 3)
+              assert Nx.to_flat_list(mn0) == List.duplicate(2_147_483_647, 3)
+
+            _ ->
+              assert Nx.to_flat_list(s0) == [0.0, 0.0, 0.0]
+              assert Nx.to_flat_list(p0) == [1.0, 1.0, 1.0]
+              assert Nx.to_flat_list(mx0) == [:neg_infinity, :neg_infinity, :neg_infinity]
+              assert Nx.to_flat_list(mn0) == [:infinity, :infinity, :infinity]
+          end
+
+          am = GPU.metal4_bridge_info()
+          assert am.jit_compile_count == bm.jit_compile_count
+          assert am.queue_switch_count == bm.queue_switch_count
+          assert am.fallback_count == bm.fallback_count
+        end
+      end
+    end
+  end
+
+  describe "MSL softmax: dtypes, all mask modes, >8192 online path, NaN/all-masked rows, and dynamic" do
+    @tag :gpu
+    test "matches BinaryBackend and Mojo across f32, f16, bf16 and small/medium/large (>8192) widths" do
+      if metal4_test_enabled?() do
+        for {type, tol} <- [{{:f, 32}, 1.0e-5}, {{:f, 16}, 3.0e-3}, {{:bf, 16}, 2.0e-2}] do
+          for {rows, cols, seed} <- [{4, 13, 1001}, {3, 512, 1002}, {2, 9000, 1003}] do
+            x = rand_tensor({rows, cols}, type, seed, 1.5)
+            xg = to_gpu(x)
+
+            {g, _} = Dynamic.build_graph(&Ops.softmax_plain/1, [xg], device: :gpu)
+            assert [{:softmax, %{mask: nil}}] = g.stages
+
+            {out, jit_d} = run_m4_jit!(&Ops.softmax_plain/1, [xg])
+            assert jit_d == 1
+            assert_close_or_nan(out, Ops.softmax_plain(x), atol: tol, rtol: tol)
+
+            if mojo_gpu_enabled?() do
+              ref_m = compile_mojo(&Ops.softmax_plain/1, [xg]).(xg)
+              assert_close_or_nan(out, ref_m, atol: tol, rtol: tol)
+            end
+          end
+        end
+      end
+    end
+
+    @tag :gpu
+    test "supports all softmax mask modes (full, col, seq_col, batch_col, batch_seq_col, head_seq_col, additive select, float bias)" do
+      if metal4_test_enabled?() do
+        x4 = rand_tensor({2, 3, 5, 7}, :f32, 1010, 1.2)
+        x4g = to_gpu(x4)
+
+        # Causal mask {1, 1, 5, 7} (:seq_col)
+        r_idx = Nx.iota({1, 1, 5, 1}, axis: 2, type: :s64)
+        c_idx = Nx.iota({1, 1, 1, 7}, axis: 3, type: :s64)
+        causal_mask = Nx.less_equal(c_idx, r_idx)
+
+        mask_cases = [
+          {:full, Nx.greater(rand_tensor({2, 3, 5, 7}, :f32, 1011, 1.0), -0.5)},
+          {:col, Nx.tensor([[[[1, 1, 0, 1, 0, 1, 1]]]], type: :u8)},
+          {:seq_col, causal_mask},
+          {:batch_col,
+           Nx.tensor([[[[1, 1, 1, 0, 0, 0, 0]]], [[[1, 0, 1, 0, 1, 1, 0]]]], type: :u8)},
+          {:batch_seq_col,
+           Nx.logical_or(
+             Nx.broadcast(causal_mask, {2, 1, 5, 7}),
+             Nx.equal(Nx.iota({2, 1, 5, 7}, axis: 3), 0)
+           )},
+          {:head_seq_col,
+           Nx.logical_or(
+             Nx.broadcast(causal_mask, {1, 3, 5, 7}),
+             Nx.equal(Nx.iota({1, 3, 5, 7}, axis: 3), 0)
+           )}
+        ]
+
+        for {expected_mode, mask} <- mask_cases do
+          mg = to_gpu(mask)
+
+          {g, _} =
+            Dynamic.build_graph(&Ops.softmax_scaled_select_mask/2, [x4g, mg], device: :gpu)
+
+          assert [{:softmax, %{mask_mode: ^expected_mode}}] = g.stages
+
+          {out, jit_d} = run_m4_jit!(&Ops.softmax_scaled_select_mask/2, [x4g, mg])
+          assert jit_d == 1
+
+          assert_close_or_nan(out, Ops.softmax_scaled_select_mask(x4, mask),
+            atol: 1.0e-5,
+            rtol: 1.0e-5
+          )
+
+          if mojo_gpu_enabled?() do
+            ref_m = compile_mojo(&Ops.softmax_scaled_select_mask/2, [x4g, mg]).(x4g, mg)
+            assert_close_or_nan(out, ref_m, atol: 1.0e-5, rtol: 1.0e-5)
+          end
+        end
+
+        # Inline additive select mask (scores + select(mask, 0.0, -1.0e9))
+        m_add = causal_mask
+        m_add_g = to_gpu(m_add)
+
+        {g_add, _} =
+          Dynamic.build_graph(&Ops.softmax_additive_select_mask/2, [x4g, m_add_g], device: :gpu)
+
+        assert [{:softmax, %{mask_additive?: true}}] = g_add.stages
+        {out_add, jit_add} = run_m4_jit!(&Ops.softmax_additive_select_mask/2, [x4g, m_add_g])
+        assert jit_add == 1
+
+        assert_close_or_nan(out_add, Ops.softmax_additive_select_mask(x4, m_add),
+          atol: 1.0e-5,
+          rtol: 1.0e-5
+        )
+
+        # External additive float bias ({1, 1, 5, 7})
+        bias = rand_tensor({1, 1, 5, 7}, :f32, 1020, 0.5)
+        bg = to_gpu(bias)
+        {g_bias, _} = Dynamic.build_graph(&Ops.softmax_float_bias/2, [x4g, bg], device: :gpu)
+        assert [{:softmax, %{mask_fill: :bias_general}}] = g_bias.stages
+        {out_bias, jit_bias} = run_m4_jit!(&Ops.softmax_float_bias/2, [x4g, bg])
+        assert jit_bias == 1
+
+        assert_close_or_nan(out_bias, Ops.softmax_float_bias(x4, bias),
+          atol: 1.0e-5,
+          rtol: 1.0e-5
+        )
+      end
+    end
+
+    @tag :gpu
+    test "handles NaN, +Inf, and all-masked (-Inf) rows in both cached and >8192 online softmax, plus dynamic shapes with 0 recompile" do
+      if metal4_test_enabled?() do
+        for cols <- [64, 9000] do
+          # Row 0: normal finite + some -Inf, Row 1: all -Inf, Row 2: contains NaN in later simdgroup, Row 3: contains +Inf
+          row0 =
+            List.duplicate(-1.0, cols)
+            |> List.replace_at(0, 2.0)
+            |> List.replace_at(cols - 1, :neg_infinity)
+
+          row1 = List.duplicate(:neg_infinity, cols)
+          row2 = List.duplicate(0.5, cols) |> List.replace_at(45, :nan)
+          row3 = List.duplicate(0.5, cols) |> List.replace_at(cols - 2, :infinity)
+          x = Nx.tensor([row0, row1, row2, row3], type: :f32)
+          xg = to_gpu(x)
+
+          {out, jit_d} = run_m4_jit!(&Ops.softmax_plain/1, [xg])
+          assert jit_d == 1
+          assert_close_or_nan(out, Ops.softmax_plain(x), atol: 1.0e-5, rtol: 1.0e-5)
+
+          out_cpu = to_cpu(out)
+          assert Enum.all?(Nx.to_flat_list(out_cpu[1]), &(&1 == :nan))
+          assert Enum.all?(Nx.to_flat_list(out_cpu[2]), &(&1 == :nan))
+          assert Enum.all?(Nx.to_flat_list(out_cpu[3]), &(&1 == :nan))
+          assert Nx.to_number(out_cpu[0][cols - 1]) == 0.0
+        end
+
+        # Dynamic softmax spanning small -> medium -> >8192 online path with 0 recompilations
+        dyn_sm = compile_m4_jit(&Ops.softmax_plain/1, [DarkFlameMaster.dyn({:b, :cols}, :f32)])
+        b0 = GPU.metal4_bridge_info()
+
+        for {b, cols, seed} <- [{3, 17, 1030}, {2, 512, 1031}, {2, 9000, 1032}] do
+          x = rand_tensor({b, cols}, :f32, seed, 1.0)
+          out = dyn_sm.(to_gpu(x))
+          assert Nx.shape(out) == {b, cols}
+          assert_close_or_nan(out, Ops.softmax_plain(x), atol: 1.0e-5, rtol: 1.0e-5)
+        end
+
+        a0 = GPU.metal4_bridge_info()
+        assert a0.jit_compile_count == b0.jit_compile_count
+        assert a0.queue_switch_count == b0.queue_switch_count
+        assert a0.fallback_count == b0.fallback_count
+      end
+    end
+  end
+
+  describe "MSL layer_norm: dtypes, gamma/beta combinations, Bessel denom, cast_before_gamma, donation, >8192, and dynamic" do
+    @tag :gpu
+    test "matches BinaryBackend and Mojo across f32, f16, bf16, affine variants, Bessel variance, and >8192 cols" do
+      if metal4_test_enabled?() do
+        for {type, tol} <- [{{:f, 32}, 1.0e-4}, {{:f, 16}, 5.0e-3}, {{:bf, 16}, 3.0e-2}] do
+          for cols <- [32, 300, 9000] do
+            x = rand_tensor({3, cols}, type, 1100 + cols, 1.0)
+            g = rand_tensor({cols}, type, 1110 + cols, 0.5) |> Nx.add(Nx.as_type(1.0, type))
+            b = rand_tensor({cols}, type, 1120 + cols, 0.25)
+            {xg, gg, bg} = {to_gpu(x), to_gpu(g), to_gpu(b)}
+
+            {gr, _} = Dynamic.build_graph(&Ops.layer_norm_full/3, [xg, gg, bg], device: :gpu)
+            assert [{:layer_norm, %{gamma: gid, beta: bid}}] = gr.stages
+            assert gid != nil and bid != nil
+
+            {out, jit_d} = run_m4_jit!(&Ops.layer_norm_full/3, [xg, gg, bg])
+            assert jit_d == 1
+            assert_close_or_nan(out, Ops.layer_norm_full(x, g, b), atol: tol, rtol: tol)
+
+            if mojo_gpu_enabled?() do
+              ref_m = compile_mojo(&Ops.layer_norm_full/3, [xg, gg, bg]).(xg, gg, bg)
+              assert_close_or_nan(out, ref_m, atol: tol, rtol: tol)
+            end
+          end
+        end
+
+        # Without gamma/beta, gamma-only, beta-only, and Bessel-corrected (cols - 1) variance
+        x = rand_tensor({4, 128}, :f32, 1130, 1.2)
+        g = rand_tensor({128}, :f32, 1131, 0.4) |> Nx.add(1.0)
+        b = rand_tensor({128}, :f32, 1132, 0.3)
+        {xg, gg, bg} = {to_gpu(x), to_gpu(g), to_gpu(b)}
+
+        {o_na, j_na} = run_m4_jit!(&Ops.layer_norm_no_affine/1, [xg])
+        assert j_na == 1
+        assert_close_or_nan(o_na, Ops.layer_norm_no_affine(x), atol: 1.0e-4, rtol: 1.0e-4)
+
+        {o_go, j_go} = run_m4_jit!(&Ops.layer_norm_gamma_only/2, [xg, gg])
+        assert j_go == 1
+        assert_close_or_nan(o_go, Ops.layer_norm_gamma_only(x, g), atol: 1.0e-4, rtol: 1.0e-4)
+
+        {o_bo, j_bo} = run_m4_jit!(&Ops.layer_norm_beta_only/2, [xg, bg])
+        assert j_bo == 1
+        assert_close_or_nan(o_bo, Ops.layer_norm_beta_only(x, b), atol: 1.0e-4, rtol: 1.0e-4)
+
+        {g_bes, _} = Dynamic.build_graph(&Ops.layer_norm_bessel/3, [xg, gg, bg], device: :gpu)
+
+        assert [{:layer_norm, %{denom_mean: {:static, 128.0}, denom_var: {:static, 127.0}}}] =
+                 g_bes.stages
+
+        {o_bes, j_bes} = run_m4_jit!(&Ops.layer_norm_bessel/3, [xg, gg, bg])
+        assert j_bes == 1
+        assert_close_or_nan(o_bes, Ops.layer_norm_bessel(x, g, b), atol: 1.0e-4, rtol: 1.0e-4)
+      end
+    end
+
+    @tag :gpu
+    test "supports layer_norm in-place donation (accepted & refused, cached & >8192), cast_before_gamma, and dynamic shapes" do
+      if metal4_test_enabled?() do
+        # 1. In-place donation (both cached cols=256 and 3-pass cols=9000)
+        for cols <- [256, 9000] do
+          x = rand_tensor({3, cols}, :f32, 1140 + cols, 1.0)
+          g = rand_tensor({cols}, :f32, 1141 + cols, 0.3) |> Nx.add(1.0)
+          b = rand_tensor({cols}, :f32, 1142 + cols, 0.2)
+          {gg, bg} = {to_gpu(g), to_gpu(b)}
+          expected = Ops.layer_norm_full(x, g, b)
+
+          compiled = compile_m4_jit(&Ops.layer_norm_full/3, [Nx.donatable(to_gpu(x)), gg, bg])
+
+          # Accepted donation (in-place entry runs)
+          out_acc = compiled.(Nx.donatable(to_gpu(x)), gg, bg)
+          assert_close_or_nan(out_acc, expected, atol: 1.0e-4, rtol: 1.0e-4)
+
+          # Refused donation at runtime (aliased ref keeps original x untouched)
+          %Nx.Tensor{data: %Backend{ref: keep_ref} = keep_data} = x_keep = to_gpu(x)
+          {:ok, alias_ref} = GPU.alias(keep_ref)
+          x_alias = %Nx.Tensor{x_keep | data: %Backend{keep_data | ref: alias_ref}}
+          out_ref = compiled.(Nx.donatable(x_alias), gg, bg)
+          assert_close_or_nan(out_ref, expected, atol: 1.0e-4, rtol: 1.0e-4)
+          assert_close_or_nan(x_keep, x, atol: 0.0, rtol: 0.0)
+        end
+
+        # 2. cast_before_gamma? flag in Codegen.MSL.Norm emits intermediate bf16/f16 cast
+        all_nodes = %{
+          1 => %{id: 1, type: {:bf, 16}, shape: {2, 64}},
+          2 => %{id: 2, type: {:bf, 16}, shape: {64}},
+          3 => %{id: 3, type: {:bf, 16}, shape: {2, 64}}
+        }
+
+        base_ln = %{
+          id: 1,
+          out_node: 3,
+          input: 1,
+          input_type: {:bf, 16},
+          gamma: 2,
+          beta: nil,
+          denom_mean: {:static, 64.0},
+          denom_var: {:static, 64.0},
+          eps: 1.0e-5,
+          rows: 2,
+          cols: 64,
+          out_shape: {2, 64},
+          type: {:bf, 16},
+          size: 128
+        }
+
+        {:ok, k_cbg_false} =
+          DarkFlameMaster.GPU.JIT.lower(
+            {:layer_norm, Map.put(base_ln, :cast_before_gamma?, false)},
+            all_nodes
+          )
+
+        {:ok, k_cbg_true} =
+          DarkFlameMaster.GPU.JIT.lower(
+            {:layer_norm, Map.put(base_ln, :cast_before_gamma?, true)},
+            all_nodes
+          )
+
+        assert k_cbg_false.key != k_cbg_true.key
+        assert k_cbg_true.source =~ "float(bfloat("
+        refute k_cbg_false.source =~ "float(bfloat("
+
+        # 3. Dynamic layer_norm (including dynamic Bessel denom_var = cols - 1) with 0 recompile
+        dyn_ln =
+          compile_m4_jit(
+            &Ops.layer_norm_bessel/3,
+            [
+              DarkFlameMaster.dyn({:b, :cols}, :f32),
+              DarkFlameMaster.dyn({:cols}, :f32),
+              DarkFlameMaster.dyn({:cols}, :f32)
+            ]
+          )
+
+        b0 = GPU.metal4_bridge_info()
+
+        for {b, cols, seed} <- [{2, 32, 1150}, {4, 256, 1151}, {2, 9000, 1152}] do
+          x = rand_tensor({b, cols}, :f32, seed, 1.0)
+          g = rand_tensor({cols}, :f32, seed + 10, 0.3) |> Nx.add(1.0)
+          be = rand_tensor({cols}, :f32, seed + 20, 0.2)
+          out = dyn_ln.(to_gpu(x), to_gpu(g), to_gpu(be))
+          assert Nx.shape(out) == {b, cols}
+          assert_close_or_nan(out, Ops.layer_norm_bessel(x, g, be), atol: 1.0e-4, rtol: 1.0e-4)
+        end
+
+        a0 = GPU.metal4_bridge_info()
+        assert a0.jit_compile_count == b0.jit_compile_count
+        assert a0.queue_switch_count == b0.queue_switch_count
+        assert a0.fallback_count == b0.fallback_count
+      end
+    end
+
+    @tag :gpu
+    test "strided reduce and masked softmax safely guard crafted JitParams bounds" do
+      if metal4_test_enabled?() do
+        {:ok, ctx} = GPU.context()
+
+        # 1. Dynamic strided multi-axis reduce: tamper stride/divisor words (w2..) to 0 and 999_999
+        red_fn = fn x -> Nx.sum(x, axes: [0, 2]) end
+
+        {g_red, _} =
+          Dynamic.build_graph(red_fn, [DarkFlameMaster.dyn({:a, :b, :c}, :f32)], device: :gpu)
+
+        {:ok, plan_red} = Metal4Plan.compile(g_red, gpu_ctx: ctx, gpu_jit: true)
+        [red_k] = plan_red.jit_kernels
+        assert length(red_k.params_layout) >= 3
+
+        {:ok, bin_red, scr_red} = Metal4Plan.encode(plan_red, {2, 3, 4})
+        red_in = rand_tensor({2, 3, 4}, :f32, 1180, 0.5) |> Nx.to_binary()
+
+        <<hdr_r::binary-size(24), pre_r::binary-size(376), w01::binary-size(8),
+          _rest_w::binary-size(120)>> = bin_red
+
+        for forged <- [0, 999_999] do
+          forged_tail =
+            for _ <- 1..30, into: <<>>, do: <<forged::unsigned-little-32>>
+
+          tampered_r = <<hdr_r::binary, pre_r::binary, w01::binary, forged_tail::binary>>
+
+          {:ok, [_out_r]} =
+            GPU.exec_metal4(
+              ctx,
+              tampered_r,
+              [red_in],
+              [3 * 4],
+              scr_red,
+              :host,
+              [],
+              0,
+              plan_red.jit_refs
+            )
+        end
+
+        # 2. Masked :batch_col softmax: tamper per-batch word `w_pb` to 0 (div-by-zero) and 1 (OOB)
+        sm_x = rand_tensor({2, 3, 4, 8}, :f32, 1181, 0.5)
+        sm_m = Nx.tensor([[[[1, 1, 1, 1, 0, 0, 0, 0]]], [[[1, 1, 0, 0, 0, 0, 0, 0]]]], type: :u8)
+
+        {g_sm, _} =
+          Dynamic.build_graph(&Ops.softmax_scaled_select_mask/2, [to_gpu(sm_x), to_gpu(sm_m)],
+            device: :gpu
+          )
+
+        assert [{:softmax, %{mask_mode: :batch_col}}] = g_sm.stages
+        {:ok, plan_sm} = Metal4Plan.compile(g_sm, gpu_ctx: ctx, gpu_jit: true)
+        [sm_k] = plan_sm.jit_kernels
+        pb_idx = length(sm_k.params_layout) - 1
+        assert pb_idx >= 4
+
+        {:ok, bin_sm, scr_sm} = Metal4Plan.encode(plan_sm, {})
+        <<hdr_s::binary-size(24), pre_s::binary-size(376), params_s::binary-size(128)>> = bin_sm
+        pb_byte_off = pb_idx * 4
+        pb_tail_len = 128 - pb_byte_off - 4
+
+        <<p_head::binary-size(^pb_byte_off), _old_pb::unsigned-little-32,
+          p_tail::binary-size(^pb_tail_len)>> = params_s
+
+        sm_params = {Nx.to_binary(sm_x), Nx.to_binary(sm_m)}
+        sm_inputs = Enum.map(g_sm.inputs, fn %{param_idx: i} -> elem(sm_params, i) end)
+
+        for forged_pb <- [0, 1] do
+          tampered_s =
+            <<hdr_s::binary, pre_s::binary, p_head::binary, forged_pb::unsigned-little-32,
+              p_tail::binary>>
+
+          {:ok, [_out_s]} =
+            GPU.exec_metal4(
+              ctx,
+              tampered_s,
+              sm_inputs,
+              [2 * 3 * 4 * 8 * 4],
+              scr_sm,
+              :host,
+              [],
+              0,
+              plan_sm.jit_refs
+            )
+        end
       end
     end
   end

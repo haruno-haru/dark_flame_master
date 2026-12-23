@@ -3144,7 +3144,10 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         )
 
       assert [{:reduce, %{prologue: %{}}}] = g_red_pro.stages
-      assert :unsupported == Metal4Plan.compile(g_red_pro)
+      assert :unsupported == Metal4Plan.compile(g_red_pro, gpu_jit: false)
+
+      assert {:ok, %Metal4Plan{jit_kernels: [_ | _]}} =
+               Metal4Plan.compile(g_red_pro, gpu_jit: :auto, compile_jit: false)
 
       {g_red_epi, _} =
         Dynamic.build_graph(&Ops.reduce_epilogue_sqrt_sum/1, [Nx.template({8, 64}, :f32)],
@@ -3152,7 +3155,10 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         )
 
       assert [{:reduce, %{prologue: %{}, epilogue: %{}}}] = g_red_epi.stages
-      assert :unsupported == Metal4Plan.compile(g_red_epi)
+      assert :unsupported == Metal4Plan.compile(g_red_epi, gpu_jit: false)
+
+      assert {:ok, %Metal4Plan{jit_kernels: [_ | _]}} =
+               Metal4Plan.compile(g_red_epi, gpu_jit: :auto, compile_jit: false)
     end
 
     @tag :gpu
@@ -3203,13 +3209,14 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
         assert max_abs_diff(out_bhsd_m4, out_bhsd_mojo) <= 5.0e-3
 
-        # Fused unary reduce prologue/epilogue rejects strict native and falls back accurately under :auto
+        # Fused unary reduce prologue/epilogue rejects strict AOT (gpu_jit: false) and runs natively under :auto
         x = rand_tensor({8, 64}, :f32, 1704, 0.5) |> to_gpu()
 
         assert_raise ArgumentError, ~r/metal4_native: true/, fn ->
           DarkFlameMaster.compile(&Ops.reduce_epilogue_sqrt_sum/1, [x],
             device: :gpu,
-            metal4_native: true
+            metal4_native: true,
+            gpu_jit: false
           )
         end
 
