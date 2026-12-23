@@ -1169,9 +1169,13 @@ defmodule DarkFlameMaster.ToolchainMultinodeCacheTest do
 
   @tag :gpu
   test "GPU kernel and context destructors retire cleanly without stalling normal schedulers" do
-    # 1. Compile and execute a GPU kernel, drop it via clear_cache + GC, then verify retirement + drain counts
+    # 1. Compile and execute a Mojo GPU kernel, drop it via clear_cache + GC, then verify retirement + drain counts
     t = Nx.tensor([1.0, 2.0, 3.0, 4.0], type: :f32, backend: {Backend, device: :gpu})
-    out1 = Nx.add(t, 5.0)
+
+    add_mojo_gpu =
+      DarkFlameMaster.compile(&Nx.add(&1, 5.0), [t], device: :gpu, metal4_native: false)
+
+    out1 = add_mojo_gpu.(t)
 
     assert_all_close(
       Nx.backend_copy(out1, Nx.BinaryBackend),

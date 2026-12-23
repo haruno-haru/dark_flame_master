@@ -12,6 +12,7 @@ defmodule DarkFlameMaster.Dynamic do
     GPU,
     Graph,
     Kernel,
+    Metal4Plan,
     QuantizedWeight,
     Segmented,
     SymDim,
@@ -35,6 +36,7 @@ defmodule DarkFlameMaster.Dynamic do
     :fuse_matmul_epilogue,
     :allow_tf32,
     :apple_metal4_mma,
+    :metal4_native,
     :cuda_w4_mma,
     :cuda_graph,
     :force,
@@ -172,6 +174,18 @@ defmodule DarkFlameMaster.Dynamic do
             "invalid :apple_metal4_mma option #{inspect(Keyword.get(opts, :apple_metal4_mma))}; expected a boolean"
     end
 
+    metal4_native = Keyword.get(opts, :metal4_native, :auto)
+
+    unless metal4_native in [:auto, true, false] do
+      raise ArgumentError,
+            "invalid :metal4_native option #{inspect(metal4_native)}; expected :auto, true, or false"
+    end
+
+    if metal4_native == true and device != :gpu do
+      raise ArgumentError,
+            "metal4_native: true requires device: :gpu, got device: #{inspect(device)}"
+    end
+
     if Keyword.has_key?(opts, :cuda_w4_mma) and
          not is_boolean(Keyword.get(opts, :cuda_w4_mma)) do
       raise ArgumentError,
@@ -242,6 +256,7 @@ defmodule DarkFlameMaster.Dynamic do
       |> Keyword.put(:threads, threads)
       |> Keyword.put(:fuse_matmul_epilogue, fuse_matmul?)
       |> Keyword.put(:allow_tf32, allow_tf32?)
+      |> Keyword.put(:metal4_native, metal4_native)
       |> Keyword.put(:force, force?)
       |> Keyword.put(:hooks, hooks)
 
@@ -273,6 +288,7 @@ defmodule DarkFlameMaster.Dynamic do
       Keyword.fetch!(norm_opts, :threads),
       Keyword.fetch!(norm_opts, :fuse_matmul_epilogue),
       Keyword.fetch!(norm_opts, :allow_tf32),
+      Keyword.get(norm_opts, :metal4_native, :auto),
       Keyword.get(norm_opts, :cuda_graph, true),
       Keyword.get(norm_opts, :__poison_cpu_workspace__, false),
       active_hook_names(Keyword.get(norm_opts, :hooks, %{})),
@@ -497,7 +513,13 @@ defmodule DarkFlameMaster.Dynamic do
     :ok
   end
 
-  defp compile_plan_normalized(fun, template_args, norm_opts, allow_straddle_throw? \\ false) do
+  defp compile_plan_normalized(
+         fun,
+         template_args,
+         norm_opts,
+         allow_straddle_throw? \\ false,
+         cache_fallback_spec? \\ false
+       ) do
     plan_opts =
       Keyword.put(norm_opts, :hooks, active_hook_markers(Keyword.get(norm_opts, :hooks, %{})))
 
@@ -521,7 +543,7 @@ defmodule DarkFlameMaster.Dynamic do
         build_graph_normalized(fun, template_args, plan_opts)
       end
 
-    build_plan_from_graph(graph, schema, plan_opts)
+    build_plan_from_graph(graph, schema, plan_opts, nil, cache_fallback_spec?)
   end
 
   @doc false
@@ -537,35 +559,34 @@ defmodule DarkFlameMaster.Dynamic do
     compile_now = fn call_opts ->
       composite_expr = runtime_fun.(vars)
       graph = Graph.from_expr(composite_expr, call_opts)
-      build_plan_from_graph(graph, nil, call_opts)
+      build_plan_from_graph(graph, nil, call_opts, nil, true)
     end
 
     compile_uncached = fn ->
       composite_expr = runtime_fun.(vars)
       graph = Graph.from_expr(composite_expr, plan_opts)
 
-      if Graph.has_host_callbacks?(graph) do
-        build_plan_from_graph(graph, nil, plan_opts)
-      else
-        source = Codegen.generate(graph, plan_opts)
+      cond do
+        Graph.has_host_callbacks?(graph) ->
+          build_plan_from_graph(graph, nil, plan_opts)
 
-        effective_opts =
-          if force? do
-            device = Keyword.fetch!(plan_opts, :device)
-            src_hash = :crypto.hash(:sha256, source)
-            marker = {:dfm_defn_forced_src, device, src_hash, cache_opts_key(plan_opts)}
+        Keyword.fetch!(plan_opts, :device) == :gpu ->
+          resolved_cuda_w4_mma =
+            Toolchain.cuda_sm80_mma_gpu?(plan_opts) and
+              not Toolchain.apple_metal4_mma_gpu?(plan_opts)
 
-            if Coordinator.cache_get(marker) == :miss do
-              Coordinator.cache_put(marker, true)
-              plan_opts
-            else
-              Keyword.put(plan_opts, :force, false)
-            end
-          else
-            plan_opts
+          gpu_opts = Keyword.put(plan_opts, :cuda_w4_mma, resolved_cuda_w4_mma)
+
+          case maybe_build_metal4_plan(graph, nil, gpu_opts, nil, false) do
+            {:ok, plan} ->
+              plan
+
+            :fallback ->
+              build_uncached_defn_mojo_plan(graph, gpu_opts, force?)
           end
 
-        build_plan_from_graph(graph, nil, effective_opts, source)
+        true ->
+          build_uncached_defn_mojo_plan(graph, plan_opts, force?)
       end
     end
 
@@ -867,16 +888,16 @@ defmodule DarkFlameMaster.Dynamic do
 
     allow_fallback? = dyn_map != %{}
 
-    compile_entry = fn template_args ->
+    compile_entry = fn template_args, cache_spec? ->
       if allow_fallback? do
         try do
-          {:store, compile_plan_normalized(fun, template_args, plan_opts, true)}
+          {:store, compile_plan_normalized(fun, template_args, plan_opts, true, cache_spec?)}
         catch
           :throw, {:dfm_linalg_aspect_straddle, _op, _m, _n} ->
             {:skip, :dfm_linalg_aspect_straddle}
         end
       else
-        {:store, compile_plan_normalized(fun, template_args, plan_opts, false)}
+        {:store, compile_plan_normalized(fun, template_args, plan_opts, false, cache_spec?)}
       end
     end
 
@@ -889,7 +910,7 @@ defmodule DarkFlameMaster.Dynamic do
           template_args = build_jit_template_args(runtime_args, dyn_map)
 
           Coordinator.cache_force_refresh(cache_key, fn ->
-            compile_entry.(template_args)
+            compile_entry.(template_args, true)
           end)
         else
           case Coordinator.cache_get(cache_key) do
@@ -900,7 +921,7 @@ defmodule DarkFlameMaster.Dynamic do
               template_args = build_jit_template_args(runtime_args, dyn_map)
 
               Coordinator.cache_fetch_or_store(cache_key, fn ->
-                compile_entry.(template_args)
+                compile_entry.(template_args, true)
               end)
           end
         end
@@ -908,7 +929,7 @@ defmodule DarkFlameMaster.Dynamic do
         _ ->
           template_args = build_jit_template_args(runtime_args, dyn_map)
 
-          case compile_entry.(template_args) do
+          case compile_entry.(template_args, false) do
             {:store, plan} -> plan
             {:skip, reason} -> reason
           end
@@ -3223,16 +3244,91 @@ defmodule DarkFlameMaster.Dynamic do
 
   ## Runtime Plan Construction & Execution
 
-  defp build_plan_from_graph(graph, schema, norm_opts, precomputed_source \\ nil) do
+  defp build_uncached_defn_mojo_plan(graph, plan_opts, force?) do
+    source = Codegen.generate(graph, plan_opts)
+
+    effective_opts =
+      if force? do
+        device = Keyword.fetch!(plan_opts, :device)
+        src_hash = :crypto.hash(:sha256, source)
+        marker = {:dfm_defn_forced_src, device, src_hash, cache_opts_key(plan_opts)}
+
+        if Coordinator.cache_get(marker) == :miss do
+          Coordinator.cache_put(marker, true)
+          plan_opts
+        else
+          Keyword.put(plan_opts, :force, false)
+        end
+      else
+        plan_opts
+      end
+
+    build_plan_from_graph(graph, nil, effective_opts, source)
+  end
+
+  defp build_plan_from_graph(
+         graph,
+         schema,
+         norm_opts,
+         precomputed_source \\ nil,
+         cache_fallback_spec? \\ false
+       ) do
     if Graph.has_host_callbacks?(graph) do
+      validate_strict_metal4_native!(norm_opts, precomputed_source)
       Segmented.compile_plan(graph, schema, norm_opts)
     else
-      build_single_plan(graph, schema, norm_opts, precomputed_source)
+      build_single_plan(graph, schema, norm_opts, precomputed_source, cache_fallback_spec?)
+    end
+  end
+
+  defp validate_strict_metal4_native!(gpu_opts, precomputed_source) do
+    if Keyword.get(gpu_opts, :device) == :gpu and Keyword.get(gpu_opts, :metal4_native) == true do
+      device_id = Keyword.get(gpu_opts, :device_id, 0)
+      aot_build = Keyword.get(gpu_opts, :aot_build)
+
+      unless is_nil(precomputed_source) and is_nil(aot_build) and device_id == 0 do
+        raise ArgumentError,
+              "metal4_native: true requires device_id: 0 without AOT or precomputed source"
+      end
+
+      unless Metal4Plan.bridge_enabled?() do
+        reason = Map.get(Metal4Plan.bridge_info(), :reason, "unavailable")
+
+        raise ArgumentError,
+              "metal4_native: true requested but Metal 4 bridge is not enabled (#{reason})"
+      end
+
+      case GPU.context(gpu_opts) do
+        {:ok, _ctx} ->
+          info = Metal4Plan.bridge_info()
+
+          unless Map.get(info, :enabled, false) == true and
+                   Map.get(info, :context_ready, false) == true do
+            reason = Map.get(info, :reason, "context unavailable")
+
+            raise ArgumentError,
+                  "metal4_native: true requested but Metal 4 device context is not ready (#{reason})"
+          end
+
+          :ok
+
+        {:error, reason} ->
+          raise RuntimeError,
+                "metal4_native: true requested but GPU context initialization failed: #{inspect(reason)}"
+      end
+    else
+      :ok
     end
   end
 
   @doc false
-  def build_single_plan(graph, schema, norm_opts, precomputed_source \\ nil) do
+  def build_single_plan(
+        graph,
+        schema,
+        norm_opts,
+        precomputed_source \\ nil,
+        cache_fallback_spec? \\ false
+      ) do
     case Keyword.fetch!(norm_opts, :device) do
       :cpu ->
         source = precomputed_source || Codegen.generate(graph, norm_opts)
@@ -3244,8 +3340,21 @@ defmodule DarkFlameMaster.Dynamic do
             not Toolchain.apple_metal4_mma_gpu?(norm_opts)
 
         gpu_opts = Keyword.put(norm_opts, :cuda_w4_mma, resolved_cuda_w4_mma)
-        source = precomputed_source || Codegen.generate(graph, gpu_opts)
-        build_gpu_plan(graph, schema, source, gpu_opts)
+
+        case maybe_build_metal4_plan(
+               graph,
+               schema,
+               gpu_opts,
+               precomputed_source,
+               cache_fallback_spec?
+             ) do
+          {:ok, plan} ->
+            plan
+
+          :fallback ->
+            source = precomputed_source || Codegen.generate(graph, gpu_opts)
+            build_gpu_plan(graph, schema, source, gpu_opts)
+        end
     end
   end
 
@@ -3309,6 +3418,209 @@ defmodule DarkFlameMaster.Dynamic do
     }
   end
 
+  defp maybe_build_metal4_plan(
+         graph,
+         schema,
+         gpu_opts,
+         precomputed_source,
+         cache_fallback_spec?
+       ) do
+    metal4_native = Keyword.get(gpu_opts, :metal4_native, :auto)
+    device_id = Keyword.get(gpu_opts, :device_id, 0)
+    aot_build = Keyword.get(gpu_opts, :aot_build)
+
+    eligible? =
+      metal4_native != false and is_nil(precomputed_source) and is_nil(aot_build) and
+        device_id == 0
+
+    cond do
+      not eligible? ->
+        if metal4_native == true do
+          raise ArgumentError,
+                "metal4_native: true requires device_id: 0 without AOT or precomputed source"
+        end
+
+        :fallback
+
+      not Metal4Plan.bridge_enabled?() ->
+        if metal4_native == true do
+          reason = Map.get(Metal4Plan.bridge_info(), :reason, "unavailable")
+
+          raise ArgumentError,
+                "metal4_native: true requested but Metal 4 bridge is not enabled (#{reason})"
+        end
+
+        :fallback
+
+      true ->
+        # Initialize GPU context first so Metal4Plan sees true per-context readiness & self-test state.
+        case GPU.context(gpu_opts) do
+          {:ok, ctx} ->
+            info = Metal4Plan.bridge_info()
+
+            if Map.get(info, :enabled, false) == true and
+                 Map.get(info, :context_ready, false) == true do
+              compile_opts =
+                gpu_opts
+                |> Keyword.put(
+                  :staged_w4_ok,
+                  Map.get(info, :staged_w4_ok, Map.get(info, :fast_nax_ok, false)) == true
+                )
+                |> Keyword.put(
+                  :prefill_nax_ok,
+                  Map.get(info, :prefill_nax_ok, Map.get(info, :fast_nax_ok, false)) == true
+                )
+
+              case Metal4Plan.compile(graph, compile_opts) do
+                {:ok, m4_plan} ->
+                  {:ok,
+                   build_metal4_gpu_plan(
+                     graph,
+                     schema,
+                     m4_plan,
+                     ctx,
+                     gpu_opts,
+                     cache_fallback_spec?
+                   )}
+
+                :unsupported ->
+                  if metal4_native == true do
+                    raise ArgumentError,
+                          "metal4_native: true requested but graph contains operations unsupported by Metal4Plan"
+                  end
+
+                  :fallback
+              end
+            else
+              if metal4_native == true do
+                reason = Map.get(info, :reason, "context unavailable")
+
+                raise ArgumentError,
+                      "metal4_native: true requested but Metal 4 device context is not ready (#{reason})"
+              end
+
+              :fallback
+            end
+
+          {:error, reason} ->
+            if metal4_native == true do
+              raise RuntimeError,
+                    "metal4_native: true requested but GPU context initialization failed: #{inspect(reason)}"
+            end
+
+            :fallback
+        end
+    end
+  end
+
+  defp strip_embedded_binaries(%Graph{} = graph) do
+    %{
+      graph
+      | inputs:
+          Enum.map(graph.inputs, fn
+            %{kind: :embedded} = inp -> %{inp | binary: <<>>}
+            inp -> inp
+          end)
+    }
+  end
+
+  defp build_metal4_gpu_plan(graph, schema, m4_plan, ctx, opts, cache_fallback_spec?) do
+    sync? = Keyword.fetch!(opts, :sync)
+    device_mode = if sync?, do: :device, else: :device_async
+    output_backend = Keyword.fetch!(opts, :output_backend)
+    device_id = Keyword.get(opts, :device_id, 0)
+
+    slim_inputs =
+      Enum.map(graph.inputs, fn
+        %{kind: :embedded, binary: bin} ->
+          case GPU.from_binary(bin, opts) do
+            {:ok, handle} -> {:embedded, handle}
+            {:error, %OutOfMemoryError{} = err} -> raise err
+            {:error, reason} -> raise RuntimeError, "GPU upload failed: #{inspect(reason)}"
+          end
+
+        %{kind: :param, param_idx: idx} ->
+          {:param, idx}
+      end)
+
+    static? = graph.dynamic_dims == []
+
+    slim_outputs =
+      Enum.map(graph.outputs, fn out ->
+        %{shape: out.shape, bytes: out.bytes}
+      end)
+
+    static_outputs =
+      if static? do
+        shapes = Enum.map(graph.outputs, & &1.shape)
+        sizes = Enum.map(graph.outputs, & &1.bytes)
+        {shapes, sizes, 0}
+      else
+        nil
+      end
+
+    donations = Donation.plan(graph)
+
+    donation_specs =
+      if Enum.any?(donations, &(&1 >= 0)) do
+        input_param_by_slot =
+          Map.new(graph.inputs, fn
+            %{slot: slot, kind: :param, param_idx: pidx} -> {slot, pidx}
+            %{slot: slot} -> {slot, nil}
+          end)
+
+        Enum.map(donations, fn
+          slot when slot >= 0 ->
+            case Map.fetch!(input_param_by_slot, slot) do
+              nil -> nil
+              pidx -> {slot, pidx}
+            end
+
+          -1 ->
+            nil
+        end)
+      else
+        []
+      end
+
+    strict_native? = Keyword.get(opts, :metal4_native, :auto) == true
+
+    fallback_ref =
+      if strict_native? do
+        nil
+      else
+        slim_blob = :erlang.term_to_binary(strip_embedded_binaries(graph))
+        fallback_opts = opts |> Keyword.put(:metal4_native, false) |> Keyword.put(:force, false)
+
+        if cache_fallback_spec? do
+          fb_hash = :crypto.hash(:sha256, slim_blob)
+          fb_opts_key = cache_opts_key(fallback_opts)
+          compiled_key = {:m4_fallback_compiled, device_id, fb_hash, fb_opts_key}
+          {:cached_compile, slim_blob, fallback_opts, compiled_key}
+        else
+          {:uncached_compile, slim_blob, fallback_opts, :erlang.make_ref()}
+        end
+      end
+
+    %{
+      device: :gpu,
+      metal4_plan: m4_plan,
+      strict_native?: strict_native?,
+      gpu_ctx: ctx,
+      device_id: device_id,
+      device_mode: device_mode,
+      inputs: slim_inputs,
+      outputs: slim_outputs,
+      static_outputs: static_outputs,
+      donation_specs: donation_specs,
+      output_template: graph.output_template,
+      domain_guards: graph.domain_guards,
+      output_backend: output_backend,
+      schema: schema,
+      fallback_ref: fallback_ref
+    }
+  end
+
   defp build_gpu_plan(graph, schema, source, opts) do
     sync? = Keyword.fetch!(opts, :sync)
     device_mode = if sync?, do: :device, else: :device_async
@@ -3364,7 +3676,7 @@ defmodule DarkFlameMaster.Dynamic do
       if static? do
         shapes = Enum.map(graph.outputs, & &1.shape)
         sizes = Enum.map(graph.outputs, & &1.bytes)
-        {shapes, sizes, scratch_bytes_expr}
+        {shapes, sizes, BufferPlan.eval_size(scratch_bytes_expr, {})}
       else
         nil
       end
@@ -3482,6 +3794,146 @@ defmodule DarkFlameMaster.Dynamic do
 
       {:error, code} ->
         raise RuntimeError, "Mojo CPU kernel execution failed with error: #{inspect(code)}"
+    end
+  end
+
+  defp run_plan_with_params(
+         %{device: :gpu, metal4_plan: %Metal4Plan{} = m4_plan} = plan,
+         param_tensors,
+         dims_tuple,
+         runtime_hooks
+       ) do
+    if plan.domain_guards != [] do
+      check_domain_guards!(plan.domain_guards, dims_tuple)
+    end
+
+    {output_shapes, output_sizes} =
+      case plan.static_outputs do
+        {shapes, sizes, _} ->
+          {shapes, sizes}
+
+        nil ->
+          shapes = Enum.map(plan.outputs, &SymDim.eval_shape(&1.shape, dims_tuple))
+          sizes = Enum.map(plan.outputs, &SymDim.eval(&1.bytes, dims_tuple))
+          {shapes, sizes}
+      end
+
+    return_device? =
+      case plan.output_backend do
+        Backend ->
+          true
+
+        Nx.BinaryBackend ->
+          false
+
+        :auto ->
+          param_tensors
+          |> Tuple.to_list()
+          |> Enum.any?(&match?(%Nx.Tensor{data: %Backend{device: :gpu}}, &1))
+      end
+
+    device_id = plan.device_id
+    mode = if return_device?, do: plan.device_mode, else: :host
+
+    invoke_inputs =
+      Enum.map(plan.inputs, fn
+        {:embedded, handle} ->
+          handle
+
+        {:param, idx} ->
+          case elem(param_tensors, idx) do
+            %Nx.Tensor{
+              vectorized_axes: [],
+              data: %Backend{device: :gpu, device_id: ^device_id, ref: ref}
+            } ->
+              ref
+
+            %Nx.Tensor{data: %Backend{device: :gpu, device_id: other_id}} ->
+              raise ArgumentError,
+                    "GPU tensor on device #{other_id} cannot be passed to a kernel compiled for device #{device_id}"
+
+            other ->
+              tensor_to_binary(other)
+          end
+      end)
+
+    runtime_donations =
+      case Map.get(plan, :donation_specs, []) do
+        [] ->
+          []
+
+        specs ->
+          resolved =
+            Enum.map(specs, fn
+              {slot, pidx} when is_integer(pidx) ->
+                if Map.get(elem(param_tensors, pidx), :donatable?, false), do: slot, else: -1
+
+              _ ->
+                -1
+            end)
+
+          if Enum.any?(resolved, &(&1 >= 0)), do: resolved, else: []
+      end
+
+    case Metal4Plan.encode(m4_plan, dims_tuple) do
+      {:ok, plan_bin, scratch_bytes} ->
+        case GPU.exec_metal4(
+               plan.gpu_ctx,
+               plan_bin,
+               invoke_inputs,
+               output_sizes,
+               scratch_bytes,
+               mode,
+               runtime_donations
+             ) do
+          {:ok, outputs} ->
+            if return_device? do
+              wrap_device_outputs(plan.output_template, output_shapes, outputs, device_id)
+            else
+              wrap_binary_outputs(plan.output_template, output_shapes, outputs)
+            end
+
+          {:error, :metal4_unsupported} ->
+            if Map.get(plan, :strict_native?, false) do
+              raise ArgumentError,
+                    "metal4_native: true requested but runtime inputs or execution state are unsupported by Metal 4 native bridge"
+            end
+
+            execute_metal4_fallback(plan, param_tensors, dims_tuple, runtime_hooks)
+
+          {:error, :metal4_bounds_error} ->
+            if Map.get(plan, :strict_native?, false) do
+              raise RuntimeError,
+                    "metal4_native: true requested but Metal 4 plan validation rejected runtime bounds"
+            end
+
+            execute_metal4_fallback(plan, param_tensors, dims_tuple, runtime_hooks)
+
+          {:error, %OutOfMemoryError{} = err} ->
+            raise err
+
+          {:error, :buffer_deallocated} ->
+            raise ArgumentError, "cannot execute GPU kernel with a deallocated input tensor"
+
+          {:error, :device_mismatch} ->
+            raise ArgumentError,
+                  "GPU tensor device mismatch when executing kernel compiled for device #{device_id}"
+
+          {:error, {:kernel_error, -5} = reason} ->
+            raise RuntimeError,
+                  "Metal 4 GPU execution failed (#{inspect(reason)}); call DarkFlameMaster.GPU.reset_metal4_stream/1 to recover a faulted stream"
+
+          {:error, reason} ->
+            raise RuntimeError, "Metal 4 GPU execution failed: #{inspect(reason)}"
+        end
+
+      :unsupported ->
+        if Map.get(plan, :strict_native?, false) do
+          raise ArgumentError,
+                "metal4_native: true requested but runtime shapes cannot be encoded for Metal 4"
+        end
+
+        execute_metal4_fallback(plan, param_tensors, dims_tuple, runtime_hooks)
     end
   end
 
@@ -3608,9 +4060,89 @@ defmodule DarkFlameMaster.Dynamic do
         raise ArgumentError,
               "GPU tensor device mismatch when executing kernel compiled for device #{device_id}"
 
+      {:error, {:kernel_error, -5} = reason} ->
+        raise RuntimeError,
+              "Mojo GPU kernel execution failed (#{inspect(reason)}); call DarkFlameMaster.GPU.reset_metal4_stream/1 to recover a faulted stream"
+
       {:error, reason} ->
         raise RuntimeError, "Mojo GPU kernel execution failed: #{inspect(reason)}"
     end
+  end
+
+  @m4_uncached_fb_key {__MODULE__, :m4_uncached_fallback_cache}
+  @m4_uncached_fb_max 16
+
+  defp execute_metal4_fallback(plan, param_tensors, dims_tuple, runtime_hooks) do
+    compile_fallback = fn slim_blob, fallback_opts, cache_in_ets? ->
+      slim_graph = :erlang.binary_to_term(slim_blob)
+      source = Codegen.generate(slim_graph, fallback_opts)
+      scr_expr = Codegen.GPU.scratch_bytes(slim_graph, fallback_opts)
+
+      gpu_compile_opts =
+        fallback_opts
+        |> Keyword.put(:force, false)
+        |> maybe_put_source_origins(CustomKernel.source_origins(slim_graph))
+        |> Keyword.put(:cache_in_ets, cache_in_ets?)
+
+      kernel =
+        case GPU.compile_kernel(source, gpu_compile_opts) do
+          {:ok, entry} ->
+            entry
+
+          {:error, reason} when is_binary(reason) ->
+            raise RuntimeError, "Mojo GPU compilation failed:\n#{reason}"
+
+          {:error, reason} ->
+            raise RuntimeError, "Mojo GPU compilation failed: #{inspect(reason)}"
+        end
+
+      {kernel, scr_expr}
+    end
+
+    {gpu_kernel, scratch_bytes_expr} =
+      case plan.fallback_ref do
+        {:cached_compile, slim_blob, fallback_opts, compiled_key} ->
+          Coordinator.cache_fetch_or_store(compiled_key, fn ->
+            {:store, compile_fallback.(slim_blob, fallback_opts, true)}
+          end)
+
+        {:uncached_compile, slim_blob, fallback_opts, plan_ref} ->
+          cached_list = Process.get(@m4_uncached_fb_key, [])
+
+          case List.keyfind(cached_list, plan_ref, 0) do
+            {^plan_ref, compiled} ->
+              compiled
+
+            nil ->
+              compiled = compile_fallback.(slim_blob, fallback_opts, false)
+              updated = [{plan_ref, compiled} | Enum.take(cached_list, @m4_uncached_fb_max - 1)]
+              Process.put(@m4_uncached_fb_key, updated)
+              compiled
+          end
+      end
+
+    static_outputs =
+      case plan.static_outputs do
+        {shapes, sizes, _} -> {shapes, sizes, BufferPlan.eval_size(scratch_bytes_expr, {})}
+        nil -> nil
+      end
+
+    mojo_plan = %{
+      device: :gpu,
+      gpu_kernel: gpu_kernel,
+      scratch_bytes_expr: scratch_bytes_expr,
+      device_mode: plan.device_mode,
+      inputs: plan.inputs,
+      outputs: plan.outputs,
+      static_outputs: static_outputs,
+      donation_specs: plan.donation_specs,
+      output_template: plan.output_template,
+      domain_guards: plan.domain_guards,
+      output_backend: plan.output_backend,
+      schema: plan.schema
+    }
+
+    run_plan_with_params(mojo_plan, param_tensors, dims_tuple, runtime_hooks)
   end
 
   defp eval_lazy_param!(thunk) do

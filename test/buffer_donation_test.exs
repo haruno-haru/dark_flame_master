@@ -1016,6 +1016,7 @@ defmodule DarkFlameMaster.BufferDonationTest do
       tw_sel = Nx.backend_copy(a_h, @gpu_backend)
       Nx.backend_deallocate(Nx.select(pred_g, Nx.donatable(tw_sel), f_g))
       t_sel = Nx.backend_copy(a_h, @gpu_backend)
+      :erlang.garbage_collect(self())
       {:ok, b_sel} = GPU.memory_info()
       sel_out = Nx.select(pred_g, Nx.donatable(t_sel), f_g)
       {:ok, a_sel} = GPU.memory_info()

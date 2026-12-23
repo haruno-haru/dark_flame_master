@@ -878,6 +878,64 @@ defmodule DarkFlameMaster.GPU do
     end
   end
 
+  @doc """
+  Returns runtime capability and telemetry info for the native Apple Metal 4 bridge.
+  """
+  @spec metal4_bridge_info() :: map()
+  def metal4_bridge_info do
+    NIF.gpu_metal4_bridge_info()
+  end
+
+  @doc """
+  Recovers a faulted native Apple Metal 4 stream after synchronizing any in-flight work.
+  Previously faulted buffer outputs remain permanently unreadable while new work can resume.
+  """
+  @spec reset_metal4_stream(keyword()) :: :ok | {:error, term()}
+  def reset_metal4_stream(opts \\ []) when is_list(opts) do
+    stream_idx = Keyword.get(opts, :stream_idx, 0)
+
+    with {:ok, ctx} <- context(opts) do
+      NIF.gpu_reset_metal4_stream(ctx, stream_idx)
+    end
+  end
+
+  @doc false
+  @spec exec_metal4(
+          reference(),
+          binary(),
+          [reference() | binary()],
+          [non_neg_integer()],
+          non_neg_integer(),
+          :device | :device_async | :host,
+          [integer()],
+          non_neg_integer()
+        ) :: {:ok, [reference() | binary()]} | {:error, term()}
+  def exec_metal4(
+        ctx,
+        plan_bin,
+        inputs,
+        out_sizes,
+        scratch_bytes,
+        mode,
+        donations \\ [],
+        stream_idx \\ 0
+      )
+      when is_binary(plan_bin) and mode in [:device, :device_async, :host] and is_list(donations) and
+             is_integer(stream_idx) and stream_idx >= 0 do
+    with_oom_recovery(ctx, fn ->
+      NIF.gpu_exec_metal4(
+        ctx,
+        plan_bin,
+        inputs,
+        out_sizes,
+        scratch_bytes,
+        mode,
+        donations,
+        stream_idx
+      )
+    end)
+  end
+
   @doc false
   @spec invoke(
           reference(),
@@ -931,6 +989,7 @@ defmodule DarkFlameMaster.GPU do
           | {:error, term()}
   def compile_kernel(source, opts \\ []) when is_binary(source) do
     force? = Keyword.get(opts, :force, false)
+    cache_in_ets? = Keyword.get(opts, :cache_in_ets, true)
     aot_ctx = Keyword.get(opts, :aot_build)
     device_id = device_id_from_opts!(opts)
 
@@ -952,9 +1011,7 @@ defmodule DarkFlameMaster.GPU do
           end
 
           with {:ok, build} <- Toolchain.compile_shared_lib(source, compile_opts) do
-            path_key = {:loaded_gpu_kernel, device_id, build.path}
-
-            load_fn = fn ->
+            if not cache_in_ets? do
               case Toolchain.load_with_private_fallback(
                      build,
                      source,
@@ -962,38 +1019,63 @@ defmodule DarkFlameMaster.GPU do
                      &NIF.gpu_load_kernel(ctx, &1)
                    ) do
                 {:ok, kref, loaded} ->
-                  entry = %{
-                    ctx: ctx,
-                    ref: kref,
-                    device_id: device_id,
-                    path: loaded.path,
-                    hash: loaded.hash,
-                    cached: loaded.cached
-                  }
-
-                  Coordinator.cache_put(fast_key, entry)
-
-                  if loaded.path != build.path do
-                    Coordinator.cache_put({:loaded_gpu_kernel, device_id, loaded.path}, entry)
-                  end
-
-                  {:store, {:ok, entry}}
-
-                {:error, reason} ->
-                  {:skip, {:error, reason}}
-              end
-            end
-
-            if force? do
-              Coordinator.cache_force_refresh(path_key, load_fn)
-            else
-              case Coordinator.cache_fetch_or_store(path_key, load_fn) do
-                {:ok, entry} ->
-                  Coordinator.cache_put(fast_key, entry)
-                  {:ok, entry}
+                  {:ok,
+                   %{
+                     ctx: ctx,
+                     ref: kref,
+                     device_id: device_id,
+                     path: loaded.path,
+                     hash: loaded.hash,
+                     cached: loaded.cached
+                   }}
 
                 {:error, reason} ->
                   {:error, reason}
+              end
+            else
+              path_key = {:loaded_gpu_kernel, device_id, build.path}
+
+              load_fn = fn ->
+                case Toolchain.load_with_private_fallback(
+                       build,
+                       source,
+                       compile_opts,
+                       &NIF.gpu_load_kernel(ctx, &1)
+                     ) do
+                  {:ok, kref, loaded} ->
+                    entry = %{
+                      ctx: ctx,
+                      ref: kref,
+                      device_id: device_id,
+                      path: loaded.path,
+                      hash: loaded.hash,
+                      cached: loaded.cached
+                    }
+
+                    Coordinator.cache_put(fast_key, entry)
+
+                    if loaded.path != build.path do
+                      Coordinator.cache_put({:loaded_gpu_kernel, device_id, loaded.path}, entry)
+                    end
+
+                    {:store, {:ok, entry}}
+
+                  {:error, reason} ->
+                    {:skip, {:error, reason}}
+                end
+              end
+
+              if force? do
+                Coordinator.cache_force_refresh(path_key, load_fn)
+              else
+                case Coordinator.cache_fetch_or_store(path_key, load_fn) do
+                  {:ok, entry} ->
+                    Coordinator.cache_put(fast_key, entry)
+                    {:ok, entry}
+
+                  {:error, reason} ->
+                    {:error, reason}
+                end
               end
             end
           end

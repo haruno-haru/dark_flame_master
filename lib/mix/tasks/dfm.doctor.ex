@@ -567,7 +567,7 @@ defmodule Mix.Tasks.Dfm.Doctor do
             kind, reason -> {:error, {kind, reason}}
           end
 
-        dev0_item =
+        {dev0_item, dev0_api} =
           case info_res do
             {:ok, info} when is_map(info) ->
               name = Map.get(info, :name, "unknown")
@@ -591,19 +591,19 @@ defmodule Mix.Tasks.Dfm.Doctor do
                   other -> "unavailable (#{format_reason(other)})"
                 end
 
-              item(
-                :ok,
-                "GPU 0: #{name} (api: #{api}, memory: #{mem_mode}, VRAM: #{vram_str}, max_streams: #{streams_str})"
-              )
+              {item(
+                 :ok,
+                 "GPU 0: #{name} (api: #{api}, memory: #{mem_mode}, VRAM: #{vram_str}, max_streams: #{streams_str})"
+               ), api}
 
             {:ok, other} ->
-              item(:warn, "GPU 0: unexpected device info (#{inspect(other)})")
+              {item(:warn, "GPU 0: unexpected device info (#{inspect(other)})"), nil}
 
             {:error, reason} ->
-              item(:warn, "GPU 0: failed to inspect device 0 (#{format_reason(reason)})")
+              {item(:warn, "GPU 0: failed to inspect device 0 (#{format_reason(reason)})"), nil}
           end
 
-        [count_item, dev0_item]
+        [count_item, dev0_item] ++ metal4_bridge_doctor_items(opts, dev0_api)
 
       {:error, reason} ->
         [
@@ -620,6 +620,81 @@ defmodule Mix.Tasks.Dfm.Doctor do
             "GPU runtime: unexpected probe result (#{inspect(other)}); CPU execution remains available"
           )
         ]
+    end
+  end
+
+  defp metal4_bridge_doctor_items(_opts, dev0_api) when dev0_api != "metal", do: []
+
+  defp metal4_bridge_doctor_items(opts, "metal") do
+    info_fun = Keyword.get(opts, :metal4_bridge_info, &NIF.gpu_metal4_bridge_info/0)
+
+    info =
+      try do
+        {:ok, info_fun.()}
+      rescue
+        e -> {:error, Exception.message(e)}
+      catch
+        kind, reason -> {:error, "#{kind}: #{inspect(reason)}"}
+      end
+
+    case info do
+      {:error, err} ->
+        [item(:warn, "Metal 4 native bridge: probe failed (#{err})")]
+
+      {:ok, %{compiled: true, enabled: true, context_ready: true} = m} ->
+        kb = Float.round(Map.get(m, :metallib_bytes, 0) / 1024.0, 1)
+        nax = if Map.get(m, :apple10_nax), do: "Apple10 NAX", else: "Metal 4"
+        kcnt = Map.get(m, :kernel_count, 0)
+        staged_ok? = Map.get(m, :staged_w4_ok, Map.get(m, :fast_nax_ok, true)) != false
+        prefill_ok? = Map.get(m, :prefill_nax_ok, Map.get(m, :fast_nax_ok, true)) != false
+
+        mode_note =
+          case {staged_ok?, prefill_ok?} do
+            {true, true} -> ""
+            {false, false} -> ", generic NAX + FlashDecode fallback"
+            {false, true} -> ", generic NAX fallback (staged64 disabled)"
+            {true, false} -> ", FlashDecode fallback (prefill NAX disabled)"
+          end
+
+        [
+          item(
+            :ok,
+            "Metal 4 native bridge: enabled (#{nax}, #{kcnt} kernels, #{kb} KiB embedded metallib#{mode_note})"
+          )
+        ]
+
+      {:ok, %{compiled: true, enabled: true} = m} ->
+        kb = Float.round(Map.get(m, :metallib_bytes, 0) / 1024.0, 1)
+        nax = if Map.get(m, :apple10_nax), do: "Apple10 NAX", else: "Metal 4"
+        kcnt = Map.get(m, :kernel_count, 0)
+
+        [
+          item(
+            :warn,
+            "Metal 4 native bridge: available (context not initialized; #{nax}, #{kcnt} kernels, #{kb} KiB embedded metallib)"
+          )
+        ]
+
+      {:ok, %{compiled: true, enabled: false} = m} ->
+        reason = Map.get(m, :reason, "disabled")
+
+        if reason == "disabled via DFM_METAL4=0" do
+          [item(:ok, "Metal 4 native bridge: inactive (#{reason})")]
+        else
+          [item(:warn, "Metal 4 native bridge: inactive (#{reason})")]
+        end
+
+      {:ok, %{compiled: false} = m} ->
+        reason = Map.get(m, :reason, "")
+
+        if reason in ["", "not compiled"] do
+          [item(:ok, "Metal 4 native bridge: not compiled")]
+        else
+          [item(:ok, "Metal 4 native bridge: not compiled (#{reason})")]
+        end
+
+      {:ok, other} ->
+        [item(:warn, "Metal 4 native bridge: unexpected probe result (#{inspect(other)})")]
     end
   end
 
