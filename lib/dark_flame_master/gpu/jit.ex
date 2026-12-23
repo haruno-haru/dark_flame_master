@@ -52,6 +52,40 @@ defmodule DarkFlameMaster.GPU.JIT do
   end
 
   @doc """
+  Lowers a graph stage tuple into zero or more compiled kernel specs (partitioning
+  multi-output or >14-arg stages when supported by the backend).
+  """
+  @spec lower_stage(tuple(), map(), map()) :: {:ok, [Kernel.t()]} | {:unsupported, term()}
+  def lower_stage(stage, all_nodes \\ %{}, ctx \\ %{})
+      when is_tuple(stage) and is_map(all_nodes) and is_map(ctx) do
+    with {:ok, ir} <- IR.from_stage(stage, all_nodes, ctx),
+         {:ok, backend_mod} <- resolve_backend_mod(ctx),
+         {:ok, sub_irs} <- partition_for_backend(backend_mod, ir) do
+      emit_sub_irs(sub_irs, backend_mod, [])
+    else
+      {:unsupported, reason} -> {:unsupported, reason}
+      {:error, reason} -> {:unsupported, reason}
+    end
+  end
+
+  defp partition_for_backend(backend_mod, ir) do
+    if Code.ensure_loaded?(backend_mod) and function_exported?(backend_mod, :partition_ir, 1) do
+      backend_mod.partition_ir(ir)
+    else
+      {:ok, [ir]}
+    end
+  end
+
+  defp emit_sub_irs([], _backend_mod, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp emit_sub_irs([ir | rest], backend_mod, acc) do
+    case backend_mod.emit(ir) do
+      {:ok, %Kernel{} = kernel} -> emit_sub_irs(rest, backend_mod, [kernel | acc])
+      {:unsupported, reason} -> {:unsupported, reason}
+    end
+  end
+
+  @doc """
   Computes the full environment-bound SHA-256 cache key for a compiled kernel.
   """
   @spec archive_key(binary(), Kernel.t()) :: binary()

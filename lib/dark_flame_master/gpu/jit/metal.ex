@@ -5,6 +5,7 @@ defmodule DarkFlameMaster.GPU.JIT.Metal do
 
   import Bitwise
 
+  alias DarkFlameMaster.Codegen.MSL.Elementwise
   alias DarkFlameMaster.GPU.JIT.{IR, Kernel, KernelSig}
   alias DarkFlameMaster.GPU.JIT.KernelSig.Arg
   alias DarkFlameMaster.NIF
@@ -63,10 +64,27 @@ defmodule DarkFlameMaster.GPU.JIT.Metal do
   defp normalize_flag(true), do: "1"
   defp normalize_flag(v), do: to_string(v)
 
+  @doc """
+  Partitions a backend-neutral `IR` into Metal-compatible sub-IRs fitting within the
+  14-argument ABI and single-alias-pair limits. Returns `{:ok, []}` for statically empty stages.
+  """
+  @spec partition_ir(IR.t()) :: {:ok, [IR.t()]} | {:unsupported, term()}
+  def partition_ir(%IR{kind: kind} = ir) when kind in [:fused_elem, :split_elem] do
+    Elementwise.partition_ir(ir)
+  end
+
+  def partition_ir(%IR{} = ir), do: {:ok, [ir]}
+
   @impl true
   @spec emit(IR.t()) :: {:ok, Kernel.t()} | {:unsupported, term()}
   def emit(%IR{kind: :raw, attrs: attrs}) when is_map(attrs) do
     build_kernel(attrs)
+  end
+
+  def emit(%IR{kind: kind} = ir) when kind in [:fused_elem, :split_elem] do
+    with {:ok, spec} <- Elementwise.emit(ir) do
+      build_kernel(spec)
+    end
   end
 
   def emit(%IR{kind: kind}) do

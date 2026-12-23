@@ -73,7 +73,7 @@ defmodule DarkFlameMaster.Segmented do
         norm_opts
       )
 
-    %{
+    plan = %{
       segmented?: true,
       device: device,
       device_id: device_id,
@@ -86,6 +86,26 @@ defmodule DarkFlameMaster.Segmented do
       domain_guards: graph.domain_guards,
       schema: schema
     }
+
+    if scope_cacheable?(root_scope), do: plan, else: Map.put(plan, :cache_plan?, false)
+  end
+
+  defp scope_cacheable?(%{steps: steps}) do
+    Enum.all?(steps, fn
+      {:mojo_segment, %{plan: seg_plan}} ->
+        Map.get(seg_plan, :cache_plan?, true)
+
+      {:cond_host, %{clauses: clauses, else_plan: else_plan}} ->
+        Enum.all?(clauses, fn c ->
+          scope_cacheable?(c.pred_plan) and scope_cacheable?(c.branch_plan)
+        end) and scope_cacheable?(else_plan)
+
+      {:while_host, %{cond_plan: cond_plan, body_plan: body_plan}} ->
+        scope_cacheable?(cond_plan) and scope_cacheable?(body_plan)
+
+      _ ->
+        true
+    end)
   end
 
   @doc false

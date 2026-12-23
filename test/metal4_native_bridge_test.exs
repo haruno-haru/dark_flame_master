@@ -717,13 +717,19 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         a = rand_tensor({16, 64}, :bf16, 10, 0.3) |> to_gpu()
         b = rand_tensor({16, 64}, :bf16, 11, 0.3) |> to_gpu()
 
-        unsupported_fused = fn x, y ->
+        unsupported_aot_fused = fn x, y ->
           c = Nx.add(x, y)
           Nx.multiply(Nx.multiply(c, Nx.sigmoid(c)), x)
         end
 
         assert_raise ArgumentError, ~r/unsupported by Metal4Plan/, fn ->
-          compile_m4(unsupported_fused, [a, b])
+          compile_m4(unsupported_aot_fused, [a, b], gpu_jit: false)
+        end
+
+        unsupported_stage = fn x -> Nx.reverse(x, axes: [0]) end
+
+        assert_raise ArgumentError, ~r/unsupported by Metal4Plan/, fn ->
+          compile_m4(unsupported_stage, [a])
         end
       end
     end
@@ -1982,13 +1988,13 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         {g_bigc, _} = Dynamic.build_graph(big_c_fun, [x_f32], device: :gpu)
         assert :unsupported == Metal4Plan.compile(g_bigc)
 
-        # Donated multi-output fused_elem must be rejected by Metal4Plan and fall back safely
+        # Donated multi-output fused_elem is rejected by precompiled-only Metal4Plan (gpu_jit: false)
         x_multi = Nx.tensor([1.0, 2.0, 3.0, 4.0], type: :f32) |> to_gpu()
 
         {g_multi, _} =
           Dynamic.build_graph(&Ops.multi_output_fused_elem/1, [x_multi], device: :gpu)
 
-        assert :unsupported == Metal4Plan.compile(g_multi)
+        assert :unsupported == Metal4Plan.compile(g_multi, gpu_jit: false)
 
         multi_fn =
           DarkFlameMaster.compile(&Ops.multi_output_fused_elem/1, [Nx.donatable(x_multi)],

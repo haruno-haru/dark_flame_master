@@ -1,6 +1,7 @@
 defmodule DarkFlameMaster.Metal4Plan.Lower do
   @moduledoc false
 
+  alias DarkFlameMaster.GPU.JIT
   alias DarkFlameMaster.{Metal4Plan, SymDim, Types}
 
   @float_types [{:bf, 16}, {:f, 16}, {:f, 32}]
@@ -8,7 +9,10 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   ## Stage Lowering (Graph IR -> Symbolic Metal 4 Ops)
 
   @doc false
-  def lower_stages(stages, all_nodes, input_slots) do
+  def lower_stages(stages, all_nodes, input_slots, opts \\ []) do
+    gpu_jit = Keyword.get(opts, :gpu_jit, :auto)
+    donated_by_out = Keyword.get(opts, :donated_by_out, %{})
+
     Enum.reduce_while(stages, {:ok, %{}, []}, fn stage, {:ok, aliases, ops_rev} ->
       case lower_stage(stage, all_nodes, aliases, input_slots) do
         {:alias, out_id, src_id, byte_off_expr} ->
@@ -19,6 +23,15 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
         {:ops, new_ops} ->
           {:cont, {:ok, aliases, Enum.reverse(new_ops, ops_rev)}}
 
+        :unsupported when gpu_jit != false ->
+          case lower_stage_jit(stage, all_nodes, aliases, donated_by_out) do
+            {:ok, new_ops} ->
+              {:cont, {:ok, aliases, Enum.reverse(new_ops, ops_rev)}}
+
+            :unsupported ->
+              {:halt, :unsupported}
+          end
+
         :unsupported ->
           {:halt, :unsupported}
       end
@@ -26,6 +39,40 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     |> case do
       {:ok, aliases, ops_rev} -> {:ok, aliases, Enum.reverse(ops_rev)}
       :unsupported -> :unsupported
+    end
+  end
+
+  defp lower_stage_jit(stage, all_nodes, aliases, donated_by_out) do
+    donations =
+      Enum.map(donated_by_out, fn {out_id, in_root_id} -> {in_root_id, out_id} end)
+
+    jit_ctx = %{
+      backend: :metal,
+      aliases: aliases,
+      donations: donations
+    }
+
+    case JIT.lower_stage(stage, all_nodes, jit_ctx) do
+      {:ok, kernels} ->
+        ops =
+          Enum.map(kernels, fn kernel ->
+            {:jit,
+             %{
+               kernel: kernel,
+               in_ids: Map.fetch!(kernel.meta, :in_ids),
+               out_ids: Map.fetch!(kernel.meta, :out_ids),
+               alias_a: Map.get(kernel.meta, :alias_a),
+               alias_b: Map.get(kernel.meta, :alias_b),
+               extra_node_bytes: Map.get(kernel.meta, :extra_node_bytes, %{}),
+               params_layout: kernel.params_layout,
+               grid_spec: kernel.grid_spec
+             }}
+          end)
+
+        {:ok, ops}
+
+      {:unsupported, _reason} ->
+        :unsupported
     end
   end
 
@@ -285,7 +332,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   end
 
   defp lower_stage({:split_elem, st}, _all_nodes, _aliases, _input_slots) do
-    out_nodes = Map.get(st, :out_nodes, [st.out_node])
+    out_nodes = Map.get(st, :out_nodes) || [st.out_node]
 
     with true <- st.type in @float_types,
          [out_id] <- out_nodes,
@@ -454,7 +501,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   end
 
   defp lower_stage({:fused_elem, st}, all_nodes, _aliases, _input_slots) do
-    out_nodes = Map.get(st, :out_nodes, [st.out_node])
+    out_nodes = Map.get(st, :out_nodes) || [st.out_node]
 
     # Multi-output fused stages share inputs across outputs; sequential lowering would
     # risk clobbering a donated input in-place before sibling outputs read it.

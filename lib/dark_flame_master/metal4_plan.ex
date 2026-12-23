@@ -3,7 +3,9 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   import Bitwise
 
-  alias DarkFlameMaster.{Graph, NIF, SymDim, Types}
+  alias DarkFlameMaster.{Donation, GPU, Graph, NIF, SymDim, Types}
+  alias DarkFlameMaster.GPU.JIT
+  alias DarkFlameMaster.GPU.JIT.Kernel, as: JitKernel
   alias DarkFlameMaster.Metal4Plan.Lower
 
   @plan_magic 0x344D4644
@@ -31,6 +33,7 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   @no_inplace 0xFFFF
   @no_alias 0xFF
+  @jit_base 0x8000
 
   # Kernel IDs matching c_src/dfm_metal4_bridge.h
   @k_qmm_w4_gemv_bf16 0
@@ -157,6 +160,8 @@ defmodule DarkFlameMaster.Metal4Plan do
     :staged_w4_ok?,
     :prefill_nax_ok?,
     :static_encoded,
+    jit_kernels: [],
+    jit_metas: [],
     jit_refs: []
   ]
 
@@ -181,7 +186,8 @@ defmodule DarkFlameMaster.Metal4Plan do
     Map.get(bridge_info(), :enabled, false) == true
   end
 
-  @spec compile(Graph.t(), keyword()) :: {:ok, t()} | :unsupported
+  @spec compile(Graph.t(), keyword()) ::
+          {:ok, t()} | :unsupported | {:transient_error, term()}
   def compile(%Graph{} = graph, opts \\ []) do
     input_slots =
       Map.new(graph.inputs, fn inp -> {inp.node_id, inp.slot} end)
@@ -201,7 +207,21 @@ defmodule DarkFlameMaster.Metal4Plan do
         {nid, node_byte_size_expr(node)}
       end)
 
-    with {:ok, aliases, ops} <- Lower.lower_stages(graph.stages, graph.nodes, input_slots) do
+    gpu_jit = Keyword.get(opts, :gpu_jit, :auto)
+    donated_by_out = build_donated_by_out(graph)
+    lower_opts = [gpu_jit: gpu_jit, donated_by_out: donated_by_out]
+
+    with {:ok, aliases, ops} <-
+           Lower.lower_stages(graph.stages, graph.nodes, input_slots, lower_opts) do
+      node_bytes =
+        Enum.reduce(ops, node_bytes, fn
+          {:jit, %{extra_node_bytes: extra}}, acc when is_map(extra) and map_size(extra) > 0 ->
+            Map.merge(acc, extra)
+
+          _, acc ->
+            acc
+        end)
+
       # Outputs that are directly inputs or view_aliases need a copy (skipped if donated)
       producer_set =
         ops
@@ -238,7 +258,7 @@ defmodule DarkFlameMaster.Metal4Plan do
             {:copy_out_to_out, src_out_slot, dst_out_slot, bytes_expr}
           end)
 
-      # Verify every graph output is either produced or copied
+      # Verify every nonempty graph output is either produced or copied
       covered_outs =
         MapSet.union(
           producer_set,
@@ -246,71 +266,191 @@ defmodule DarkFlameMaster.Metal4Plan do
         )
 
       all_outs_covered? =
-        Enum.all?(Map.keys(output_primary), &MapSet.member?(covered_outs, &1))
+        Enum.all?(Map.keys(output_primary), fn nid ->
+          MapSet.member?(covered_outs, nid) or
+            SymDim.static_eq?(Map.fetch!(node_bytes, nid), 0)
+        end)
 
       if not all_outs_covered? do
         :unsupported
       else
-        scratch_intervals =
-          compute_scratch_intervals(all_ops, input_slots, output_primary, aliases)
+        {indexed_ops, jit_kernels} = index_jit_ops(all_ops)
 
-        info =
-          if Keyword.has_key?(opts, :staged_w4_ok) and Keyword.has_key?(opts, :prefill_nax_ok) do
-            nil
+        with {:ok, jit_refs, jit_metas} <- compile_jit_kernels(jit_kernels, opts, gpu_jit) do
+          scratch_intervals =
+            compute_scratch_intervals(indexed_ops, input_slots, output_primary, aliases)
+
+          info =
+            if Keyword.has_key?(opts, :staged_w4_ok) and Keyword.has_key?(opts, :prefill_nax_ok) do
+              nil
+            else
+              bridge_info()
+            end
+
+          default_cap = fn key ->
+            if is_map(info) and Map.get(info, :context_ready, false) do
+              Map.get(info, key, Map.get(info, :fast_nax_ok, false)) == true
+            else
+              true
+            end
+          end
+
+          staged_w4_ok? =
+            cond do
+              Keyword.has_key?(opts, :staged_w4_ok) -> Keyword.get(opts, :staged_w4_ok) == true
+              Keyword.has_key?(opts, :fast_nax_ok) -> Keyword.get(opts, :fast_nax_ok) == true
+              true -> default_cap.(:staged_w4_ok)
+            end
+
+          prefill_nax_ok? =
+            cond do
+              Keyword.has_key?(opts, :prefill_nax_ok) ->
+                Keyword.get(opts, :prefill_nax_ok) == true
+
+              Keyword.has_key?(opts, :fast_nax_ok) ->
+                Keyword.get(opts, :fast_nax_ok) == true
+
+              true ->
+                default_cap.(:prefill_nax_ok)
+            end
+
+          plan = %__MODULE__{
+            ops: indexed_ops,
+            node_bytes: node_bytes,
+            input_slots: input_slots,
+            output_primary: output_primary,
+            output_bytes: Enum.map(graph.outputs, & &1.bytes),
+            output_copies: output_copies,
+            aliases: aliases,
+            scratch_intervals: scratch_intervals,
+            fast_nax_ok?: staged_w4_ok? and prefill_nax_ok?,
+            staged_w4_ok?: staged_w4_ok?,
+            prefill_nax_ok?: prefill_nax_ok?,
+            static_encoded: nil,
+            jit_kernels: jit_kernels,
+            jit_metas: jit_metas,
+            jit_refs: jit_refs
+          }
+
+          if graph.dynamic_dims == [] do
+            case do_encode(plan, {}) do
+              {:ok, bin, scr_bytes} ->
+                # Slim static plan: drop symbolic IR/maps while keeping strong jit_refs alive.
+                {:ok,
+                 %__MODULE__{
+                   static_encoded: {bin, scr_bytes},
+                   jit_kernels: jit_kernels,
+                   jit_refs: jit_refs
+                 }}
+
+              :unsupported ->
+                :unsupported
+            end
           else
-            bridge_info()
+            {:ok, plan}
           end
-
-        default_cap = fn key ->
-          if is_map(info) and Map.get(info, :context_ready, false) do
-            Map.get(info, key, Map.get(info, :fast_nax_ok, false)) == true
-          else
-            true
-          end
-        end
-
-        staged_w4_ok? =
-          cond do
-            Keyword.has_key?(opts, :staged_w4_ok) -> Keyword.get(opts, :staged_w4_ok) == true
-            Keyword.has_key?(opts, :fast_nax_ok) -> Keyword.get(opts, :fast_nax_ok) == true
-            true -> default_cap.(:staged_w4_ok)
-          end
-
-        prefill_nax_ok? =
-          cond do
-            Keyword.has_key?(opts, :prefill_nax_ok) -> Keyword.get(opts, :prefill_nax_ok) == true
-            Keyword.has_key?(opts, :fast_nax_ok) -> Keyword.get(opts, :fast_nax_ok) == true
-            true -> default_cap.(:prefill_nax_ok)
-          end
-
-        plan = %__MODULE__{
-          ops: all_ops,
-          node_bytes: node_bytes,
-          input_slots: input_slots,
-          output_primary: output_primary,
-          output_bytes: Enum.map(graph.outputs, & &1.bytes),
-          output_copies: output_copies,
-          aliases: aliases,
-          scratch_intervals: scratch_intervals,
-          fast_nax_ok?: staged_w4_ok? and prefill_nax_ok?,
-          staged_w4_ok?: staged_w4_ok?,
-          prefill_nax_ok?: prefill_nax_ok?,
-          static_encoded: nil
-        }
-
-        if graph.dynamic_dims == [] do
-          case do_encode(plan, {}) do
-            {:ok, bin, scr_bytes} ->
-              # Slim static plan: drop symbolic IR/maps so cached plans stay compact.
-              {:ok, %__MODULE__{static_encoded: {bin, scr_bytes}}}
-
-            :unsupported ->
-              :unsupported
-          end
-        else
-          {:ok, plan}
         end
       end
+    end
+  end
+
+  defp build_donated_by_out(%Graph{} = graph) do
+    donations = Donation.plan(graph)
+    input_node_by_slot = Map.new(graph.inputs, fn inp -> {inp.slot, inp.node_id} end)
+
+    graph.outputs
+    |> Enum.zip(donations)
+    |> Enum.reduce(%{}, fn {out, slot}, acc ->
+      if slot >= 0 do
+        Map.put(acc, out.node_id, Map.fetch!(input_node_by_slot, slot))
+      else
+        acc
+      end
+    end)
+  end
+
+  defp index_jit_ops(ops) do
+    {ops_rev, kernels_rev, _key_to_idx} =
+      Enum.reduce(ops, {[], [], %{}}, fn
+        {:jit, %{kernel: %JitKernel{} = k} = s}, {ops_acc, k_acc, idx_map} ->
+          k_id = {k.backend, k.key}
+
+          case Map.fetch(idx_map, k_id) do
+            {:ok, idx} ->
+              {[{:jit, Map.put(s, :jit_idx, idx)} | ops_acc], k_acc, idx_map}
+
+            :error ->
+              idx = map_size(idx_map)
+
+              {[{:jit, Map.put(s, :jit_idx, idx)} | ops_acc], [k | k_acc],
+               Map.put(idx_map, k_id, idx)}
+          end
+
+        op, {ops_acc, k_acc, idx_map} ->
+          {[op | ops_acc], k_acc, idx_map}
+      end)
+
+    {Enum.reverse(ops_rev), Enum.reverse(kernels_rev)}
+  end
+
+  defp compile_jit_kernels([], _opts, _gpu_jit), do: {:ok, [], []}
+
+  defp compile_jit_kernels(kernels, opts, gpu_jit) do
+    if Keyword.get(opts, :compile_jit, true) == false do
+      {:ok, [], []}
+    else
+      case resolve_jit_gpu_ctx(opts) do
+        {:ok, gpu_ctx} ->
+          load_opts =
+            opts
+            |> Keyword.take([
+              :device_id,
+              :device_info,
+              :cache_dir,
+              :force,
+              :disk_cache,
+              :backend_module
+            ])
+            |> Keyword.put(:gpu_jit, gpu_jit)
+
+          case JIT.load_all(kernels, gpu_ctx, load_opts) do
+            {:ok, refs, metas} ->
+              {:ok, refs, metas}
+
+            {:error, reason} ->
+              if JIT.cacheable_error?(reason) do
+                :unsupported
+              else
+                {:transient_error, reason}
+              end
+          end
+
+        :unavailable ->
+          if gpu_jit == true do
+            raise RuntimeError, "gpu_jit: true requested but GPU context is unavailable"
+          else
+            :unsupported
+          end
+      end
+    end
+  end
+
+  defp resolve_jit_gpu_ctx(opts) do
+    case Keyword.get(opts, :gpu_ctx) do
+      ctx when is_reference(ctx) ->
+        {:ok, ctx}
+
+      _ ->
+        info = bridge_info()
+
+        if Map.get(info, :enabled, false) == true and Map.get(info, :available, false) == true do
+          case GPU.context(opts) do
+            {:ok, ctx} -> {:ok, ctx}
+            _ -> :unavailable
+          end
+        else
+          :unavailable
+        end
     end
   end
 
@@ -344,6 +484,7 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_defs({:cast, s}), do: [s.out_id]
   defp op_defs({:elem_binary, s}), do: [s.out_id]
   defp op_defs({:elem_unary, s}), do: [s.out_id]
+  defp op_defs({:jit, s}), do: s.out_ids
   defp op_defs({:copy_to_out, _src, _slot, _b}), do: []
   defp op_defs({:copy_out_to_out, _s1, _s2, _b}), do: []
 
@@ -387,6 +528,7 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_uses({:cast, s}), do: [s.in_id]
   defp op_uses({:elem_binary, s}), do: Enum.reject([s.a_id, s.b_id], &is_nil/1)
   defp op_uses({:elem_unary, s}), do: [s.in_id]
+  defp op_uses({:jit, s}), do: s.in_ids
   defp op_uses({:copy_to_out, src, _slot, _b}), do: [src]
   defp op_uses({:copy_out_to_out, _s1, _s2, _b}), do: []
 
@@ -1558,6 +1700,123 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  defp encode_op({:jit, s}, ctx) do
+    kernel = s.kernel
+    sig = kernel.sig
+    dims = ctx.dims
+
+    case s.grid_spec do
+      {:grid_1d, elems_expr} ->
+        n = eval_dim(elems_expr, dims)
+
+        if n <= 0 do
+          []
+        else
+          _ = if sig.idx32, do: u32!(n), else: u64!(n)
+
+          tx = resolve_jit_tg_x(kernel, s.jit_idx, ctx.plan.jit_metas)
+          gx = min(ceil_div(n, tx), 65_535)
+
+          nin = length(s.in_ids)
+          in_args = Enum.map(s.in_ids, &resolve_buf(&1, @arg_read, ctx))
+
+          out_args =
+            s.out_ids
+            |> Enum.with_index(nin)
+            |> Enum.map(fn {oid, arg_idx} ->
+              flags = if arg_idx == s.alias_b, do: @arg_rw, else: @arg_write
+              resolve_buf(oid, flags, ctx)
+            end)
+
+          params = encode_jit_params(s.params_layout, dims)
+
+          kid = @jit_base + s.jit_idx
+
+          {kid_inpl, alias_a, alias_b, cmd_flags} =
+            if is_integer(s.alias_a) and is_integer(s.alias_b) and JitKernel.has_inplace?(kernel) do
+              {kid, s.alias_a, s.alias_b, @flag_null_alias_a_on_inpl}
+            else
+              {@no_inplace, @no_alias, @no_alias, 0}
+            end
+
+          [
+            pack_cmd(
+              kid,
+              kid_inpl,
+              alias_a,
+              alias_b,
+              cmd_flags,
+              {gx, 1, 1},
+              {tx, 1, 1},
+              in_args ++ out_args,
+              params,
+              kernel.key_tag
+            )
+          ]
+        end
+
+      _ ->
+        throw(:metal4_encode_unsupported)
+    end
+  end
+
+  defp resolve_jit_tg_x(kernel, jit_idx, jit_metas) do
+    sig = kernel.sig
+    {req_tx, 1, 1} = kernel.tg
+    mult = sig.tg_multiple
+    meta = Enum.at(jit_metas || [], jit_idx)
+
+    hw_cap =
+      case meta do
+        %{max_tg: m_oop, max_tg_inplace: m_ip} when is_integer(m_oop) and m_oop > 0 ->
+          if JitKernel.has_inplace?(kernel) and is_integer(m_ip) and m_ip > 0 do
+            min(m_oop, m_ip)
+          else
+            m_oop
+          end
+
+        %{max_tg: m_oop} when is_integer(m_oop) and m_oop > 0 ->
+          m_oop
+
+        _ ->
+          sig.tg_max
+      end
+
+    capped = min(req_tx, min(sig.tg_max, hw_cap))
+    tx = div(capped, mult) * mult
+
+    if tx < mult do
+      throw(:metal4_encode_unsupported)
+    end
+
+    tx
+  end
+
+  defp encode_jit_params(words, dims) when is_list(words) do
+    words
+    |> Enum.map(fn
+      {:dim, expr} ->
+        <<u32!(eval_dim(expr, dims))::unsigned-little-32>>
+
+      {:sym_i64_lo, expr} ->
+        v = i64!(eval_dim(expr, dims))
+        <<lo::unsigned-little-32, _hi::unsigned-little-32>> = <<v::signed-little-64>>
+        <<lo::unsigned-little-32>>
+
+      {:sym_i64_hi, expr} ->
+        v = i64!(eval_dim(expr, dims))
+        <<_lo::unsigned-little-32, hi::unsigned-little-32>> = <<v::signed-little-64>>
+        <<hi::unsigned-little-32>>
+
+      {:const_u32, val} ->
+        <<u32!(val)::unsigned-little-32>>
+
+      _ ->
+        throw(:metal4_encode_unsupported)
+    end)
+    |> IO.iodata_to_binary()
+  end
+
   ## FlashAttention Encoders
 
   defp choose_fd_splits(_s, s_kv) do
@@ -1858,7 +2117,8 @@ defmodule DarkFlameMaster.Metal4Plan do
          {gx, gy, gz},
          {tx, ty, tz},
          args,
-         params
+         params,
+         reserved \\ 0
        ) do
     nargs = length(args)
     plen = byte_size(params)
@@ -1881,9 +2141,9 @@ defmodule DarkFlameMaster.Metal4Plan do
     [
       <<kernel_id::unsigned-little-16, kernel_inplace::unsigned-little-16, nargs::unsigned-8,
         plen::unsigned-8, alias_a::unsigned-8, alias_b::unsigned-8,
-        u32!(cmd_flags)::unsigned-little-32, 0::unsigned-little-32, gx::unsigned-little-32,
-        gy::unsigned-little-32, gz::unsigned-little-32, tx::unsigned-little-32,
-        ty::unsigned-little-32, tz::unsigned-little-32>>,
+        u32!(cmd_flags)::unsigned-little-32, u32!(reserved)::unsigned-little-32,
+        gx::unsigned-little-32, gy::unsigned-little-32, gz::unsigned-little-32,
+        tx::unsigned-little-32, ty::unsigned-little-32, tz::unsigned-little-32>>,
       args,
       args_pad,
       params,
@@ -1904,6 +2164,12 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   defp i32_nonneg!(v) when is_integer(v) and v >= 0 and v <= @max_i32, do: v
   defp i32_nonneg!(_), do: throw(:metal4_encode_unsupported)
+
+  defp i64!(v)
+       when is_integer(v) and v >= -9_223_372_036_854_775_808 and v <= 9_223_372_036_854_775_807,
+       do: v
+
+  defp i64!(_), do: throw(:metal4_encode_unsupported)
 
   defp u64!(v) when is_integer(v) and v >= 0 and v <= @max_u64, do: v
   defp u64!(_), do: throw(:metal4_encode_unsupported)

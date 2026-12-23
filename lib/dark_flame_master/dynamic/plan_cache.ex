@@ -48,7 +48,7 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
             {:ok, plan} ->
               plan
 
-            :fallback ->
+            fallback when fallback in [:fallback, :fallback_uncached] ->
               Plan.build_uncached_defn_mojo_plan(graph, gpu_opts, force?)
           end
 
@@ -65,14 +65,20 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
       if force? and Coordinator.cache_get(forced_marker) == :miss do
         Coordinator.cache_force_refresh(cache_key, fn ->
           plan = compile_now.(plan_opts)
-          Coordinator.cache_put(forced_marker, true)
-          {:store, plan}
+
+          if Map.get(plan, :cache_plan?, true) do
+            Coordinator.cache_put(forced_marker, true)
+            {:store, plan}
+          else
+            {:skip, plan}
+          end
         end)
       else
         normal_opts = Keyword.put(plan_opts, :force, false)
 
         Coordinator.cache_fetch_or_store(cache_key, fn ->
-          {:store, compile_now.(normal_opts)}
+          plan = compile_now.(normal_opts)
+          if Map.get(plan, :cache_plan?, true), do: {:store, plan}, else: {:skip, plan}
         end)
       end
     else
@@ -183,15 +189,19 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
     compile_entry = fn template_args, cache_spec? ->
       if allow_fallback? do
         try do
-          {:store,
-           Dynamic.compile_plan_normalized(fun, template_args, plan_opts, true, cache_spec?)}
+          plan =
+            Dynamic.compile_plan_normalized(fun, template_args, plan_opts, true, cache_spec?)
+
+          if Map.get(plan, :cache_plan?, true), do: {:store, plan}, else: {:skip, plan}
         catch
           :throw, {:dfm_linalg_aspect_straddle, _op, _m, _n} ->
             {:skip, :dfm_linalg_aspect_straddle}
         end
       else
-        {:store,
-         Dynamic.compile_plan_normalized(fun, template_args, plan_opts, false, cache_spec?)}
+        plan =
+          Dynamic.compile_plan_normalized(fun, template_args, plan_opts, false, cache_spec?)
+
+        if Map.get(plan, :cache_plan?, true), do: {:store, plan}, else: {:skip, plan}
       end
     end
 

@@ -132,6 +132,10 @@ defmodule DarkFlameMaster.Dynamic.Plan do
           :fallback ->
             source = precomputed_source || Codegen.generate(graph, gpu_opts)
             build_gpu_plan(graph, schema, source, gpu_opts)
+
+          :fallback_uncached ->
+            source = precomputed_source || Codegen.generate(graph, gpu_opts)
+            build_gpu_plan(graph, schema, source, gpu_opts) |> Map.put(:cache_plan?, false)
         end
     end
   end

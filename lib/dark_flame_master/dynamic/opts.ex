@@ -13,6 +13,7 @@ defmodule DarkFlameMaster.Dynamic.Opts do
     :allow_tf32,
     :apple_metal4_mma,
     :metal4_native,
+    :gpu_jit,
     :cuda_w4_mma,
     :cuda_graph,
     :force,
@@ -36,6 +37,7 @@ defmodule DarkFlameMaster.Dynamic.Opts do
 
   @internal_opt_keys [
     :aot_build,
+    :compile_jit,
     :source_origins,
     :__poison_cpu_workspace__,
     :hardware_policy,
@@ -153,6 +155,23 @@ defmodule DarkFlameMaster.Dynamic.Opts do
             "metal4_native: true requires device: :gpu, got device: #{inspect(device)}"
     end
 
+    gpu_jit = Keyword.get(opts, :gpu_jit, :auto)
+
+    unless gpu_jit in [:auto, true, false] do
+      raise ArgumentError,
+            "invalid :gpu_jit option #{inspect(gpu_jit)}; expected :auto, true, or false"
+    end
+
+    if gpu_jit == true and device != :gpu do
+      raise ArgumentError,
+            "gpu_jit: true requires device: :gpu, got device: #{inspect(device)}"
+    end
+
+    if gpu_jit == true and metal4_native == false do
+      raise ArgumentError,
+            "gpu_jit: true cannot be combined with metal4_native: false"
+    end
+
     if Keyword.has_key?(opts, :cuda_w4_mma) and
          not is_boolean(Keyword.get(opts, :cuda_w4_mma)) do
       raise ArgumentError,
@@ -224,6 +243,7 @@ defmodule DarkFlameMaster.Dynamic.Opts do
       |> Keyword.put(:fuse_matmul_epilogue, fuse_matmul?)
       |> Keyword.put(:allow_tf32, allow_tf32?)
       |> Keyword.put(:metal4_native, metal4_native)
+      |> Keyword.put(:gpu_jit, gpu_jit)
       |> Keyword.put(:force, force?)
       |> Keyword.put(:hooks, hooks)
 
@@ -259,6 +279,7 @@ defmodule DarkFlameMaster.Dynamic.Opts do
       Keyword.fetch!(norm_opts, :fuse_matmul_epilogue),
       Keyword.fetch!(norm_opts, :allow_tf32),
       Keyword.get(norm_opts, :metal4_native, :auto),
+      Keyword.get(norm_opts, :gpu_jit, :auto),
       Keyword.get(norm_opts, :cuda_graph, true),
       Keyword.get(norm_opts, :__poison_cpu_workspace__, false),
       active_hook_names(Keyword.get(norm_opts, :hooks, %{})),

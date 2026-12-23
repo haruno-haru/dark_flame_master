@@ -28,6 +28,9 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
         cache_fallback_spec?
       ) do
     metal4_native = Keyword.get(gpu_opts, :metal4_native, :auto)
+    gpu_jit = Keyword.get(gpu_opts, :gpu_jit, :auto)
+    strict_m4? = metal4_native == true or gpu_jit == true
+    strict_label = if metal4_native == true, do: "metal4_native: true", else: "gpu_jit: true"
     device_id = Keyword.get(gpu_opts, :device_id, 0)
     aot_build = Keyword.get(gpu_opts, :aot_build)
 
@@ -37,19 +40,19 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
 
     cond do
       not eligible? ->
-        if metal4_native == true do
+        if strict_m4? do
           raise ArgumentError,
-                "metal4_native: true requires device_id: 0 without AOT or precomputed source"
+                "#{strict_label} requires device_id: 0 without AOT or precomputed source"
         end
 
         :fallback
 
       not Metal4Plan.bridge_enabled?() ->
-        if metal4_native == true do
+        if strict_m4? do
           reason = Map.get(Metal4Plan.bridge_info(), :reason, "unavailable")
 
           raise ArgumentError,
-                "metal4_native: true requested but Metal 4 bridge is not enabled (#{reason})"
+                "#{strict_label} requested but Metal 4 bridge is not enabled (#{reason})"
         end
 
         :fallback
@@ -59,11 +62,15 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
         case GPU.context(gpu_opts) do
           {:ok, ctx} ->
             info = Metal4Plan.bridge_info()
+            jit_ready? = gpu_jit != true or Map.get(info, :jit_ok, false) == true
 
             if Map.get(info, :enabled, false) == true and
-                 Map.get(info, :context_ready, false) == true do
+                 Map.get(info, :context_ready, false) == true and jit_ready? do
               compile_opts =
                 gpu_opts
+                |> Keyword.put(:compile_jit, true)
+                |> Keyword.put(:gpu_ctx, ctx)
+                |> Keyword.put(:device_info, info)
                 |> Keyword.put(
                   :staged_w4_ok,
                   Map.get(info, :staged_w4_ok, Map.get(info, :fast_nax_ok, false)) == true
@@ -75,6 +82,11 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
 
               case Metal4Plan.compile(graph, compile_opts) do
                 {:ok, m4_plan} ->
+                  if length(m4_plan.jit_refs) != length(m4_plan.jit_kernels) do
+                    raise RuntimeError,
+                          "Metal4Plan produced #{length(m4_plan.jit_kernels)} JIT kernel(s) but only #{length(m4_plan.jit_refs)} compiled reference(s)"
+                  end
+
                   {:ok,
                    build_metal4_gpu_plan(
                      graph,
@@ -85,29 +97,43 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
                      cache_fallback_spec?
                    )}
 
+                {:transient_error, reason} ->
+                  if strict_m4? do
+                    raise RuntimeError,
+                          "#{strict_label} requested but Metal 4 JIT compilation failed: #{inspect(reason)}"
+                  end
+
+                  :fallback_uncached
+
                 :unsupported ->
-                  if metal4_native == true do
+                  if strict_m4? do
                     raise ArgumentError,
-                          "metal4_native: true requested but graph contains operations unsupported by Metal4Plan"
+                          "#{strict_label} requested but graph contains operations unsupported by Metal4Plan"
                   end
 
                   :fallback
               end
             else
-              if metal4_native == true do
+              if strict_m4? do
                 reason = Map.get(info, :reason, "context unavailable")
 
-                raise ArgumentError,
-                      "metal4_native: true requested but Metal 4 device context is not ready (#{reason})"
+                msg =
+                  if gpu_jit == true and not jit_ready? do
+                    "gpu_jit: true requested but Metal 4 runtime JIT is not available (#{reason})"
+                  else
+                    "#{strict_label} requested but Metal 4 device context is not ready (#{reason})"
+                  end
+
+                raise ArgumentError, msg
               end
 
               :fallback
             end
 
           {:error, reason} ->
-            if metal4_native == true do
+            if strict_m4? do
               raise RuntimeError,
-                    "metal4_native: true requested but GPU context initialization failed: #{inspect(reason)}"
+                    "#{strict_label} requested but GPU context initialization failed: #{inspect(reason)}"
             end
 
             :fallback
@@ -185,7 +211,21 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
         []
       end
 
-    strict_native? = Keyword.get(opts, :metal4_native, :auto) == true
+    if length(m4_plan.jit_refs) != length(m4_plan.jit_kernels) do
+      raise ArgumentError,
+            "Metal4Plan is missing compiled JIT references (#{length(m4_plan.jit_refs)}/#{length(m4_plan.jit_kernels)})"
+    end
+
+    metal4_native = Keyword.get(opts, :metal4_native, :auto)
+    gpu_jit = Keyword.get(opts, :gpu_jit, :auto)
+    strict_native? = metal4_native == true or gpu_jit == true
+
+    strict_label =
+      cond do
+        metal4_native == true -> "metal4_native: true"
+        gpu_jit == true -> "gpu_jit: true"
+        true -> nil
+      end
 
     fallback_ref =
       if strict_native? do
@@ -208,6 +248,7 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
       device: :gpu,
       metal4_plan: m4_plan,
       strict_native?: strict_native?,
+      strict_label: strict_label,
       gpu_ctx: ctx,
       device_id: device_id,
       device_mode: device_mode,
@@ -230,6 +271,11 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
         dims_tuple,
         runtime_hooks
       ) do
+    if length(m4_plan.jit_refs) != length(m4_plan.jit_kernels) do
+      raise ArgumentError,
+            "Metal4Plan is missing compiled JIT references (#{length(m4_plan.jit_refs)}/#{length(m4_plan.jit_kernels)})"
+    end
+
     if plan.domain_guards != [] do
       Exec.check_domain_guards!(plan.domain_guards, dims_tuple)
     end
@@ -324,16 +370,20 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
 
           {:error, :metal4_unsupported} ->
             if Map.get(plan, :strict_native?, false) do
+              strict_label = Map.get(plan, :strict_label) || "metal4_native: true"
+
               raise ArgumentError,
-                    "metal4_native: true requested but runtime inputs or execution state are unsupported by Metal 4 native bridge"
+                    "#{strict_label} requested but runtime inputs or execution state are unsupported by Metal 4 native bridge"
             end
 
             execute_metal4_fallback(plan, param_tensors, dims_tuple, runtime_hooks)
 
           {:error, :metal4_bounds_error} ->
             if Map.get(plan, :strict_native?, false) do
+              strict_label = Map.get(plan, :strict_label) || "metal4_native: true"
+
               raise RuntimeError,
-                    "metal4_native: true requested but Metal 4 plan validation rejected runtime bounds"
+                    "#{strict_label} requested but Metal 4 plan validation rejected runtime bounds"
             end
 
             execute_metal4_fallback(plan, param_tensors, dims_tuple, runtime_hooks)
@@ -358,8 +408,10 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
 
       :unsupported ->
         if Map.get(plan, :strict_native?, false) do
+          strict_label = Map.get(plan, :strict_label) || "metal4_native: true"
+
           raise ArgumentError,
-                "metal4_native: true requested but runtime shapes cannot be encoded for Metal 4"
+                "#{strict_label} requested but runtime shapes cannot be encoded for Metal 4"
         end
 
         execute_metal4_fallback(plan, param_tensors, dims_tuple, runtime_hooks)
