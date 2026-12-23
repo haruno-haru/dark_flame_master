@@ -1872,8 +1872,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-13 atexit registration state + on_upgrade ABI gating (reject ABI 11 & 12, accept ABI 13). */
-    assert(DFM_NIF_STATE_ABI == 13u);
+    /* Subtest 5D: ABI-14 atexit registration state + on_upgrade ABI gating (reject ABI 11/12/13, accept ABI 14). */
+    assert(DFM_NIF_STATE_ABI == 14u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
@@ -1888,12 +1888,35 @@ static void test_teardown_and_atexit_drain_safety(void) {
         int upg12 = on_upgrade(uenv, &new_priv, &old_ptr12, 0);
         assert(upg12 != 0);
 
-        DfmNifPriv old_abi13 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = DFM_NIF_STATE_ABI, .pinned = 1, .rt = rt };
+        DfmNifPriv old_abi13 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 13u, .pinned = 1, .rt = rt };
         void *old_ptr13 = &old_abi13;
-        int saved_pinned = g_dfm_priv.pinned;
         int upg13 = on_upgrade(uenv, &new_priv, &old_ptr13, 0);
-        assert(upg13 == 0 && new_priv == (void *)&g_dfm_priv);
+        assert(upg13 != 0);
+
+        DfmNifPriv old_abi14 = {
+            .magic = DFM_NIF_PRIV_MAGIC,
+            .abi = DFM_NIF_STATE_ABI,
+            .pinned = 1,
+            .build_flags = DFM_NIF_BUILD_FLAGS,
+            .rt = rt
+        };
+        void *old_ptr14 = &old_abi14;
+        int saved_pinned = g_dfm_priv.pinned;
+        int upg14 = on_upgrade(uenv, &new_priv, &old_ptr14, 0);
+        assert(upg14 == 0 && new_priv == (void *)&g_dfm_priv);
         assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
+
+        DfmNifPriv old_bad_flags = {
+            .magic = DFM_NIF_PRIV_MAGIC,
+            .abi = DFM_NIF_STATE_ABI,
+            .pinned = 1,
+            .build_flags = DFM_NIF_BUILD_FLAGS ^ 1u,
+            .rt = rt
+        };
+        void *old_ptr_bf = &old_bad_flags;
+        int upg_bf = on_upgrade(uenv, &new_priv, &old_ptr_bf, 0);
+        assert(upg_bf != 0);
+
         g_dfm_priv.pinned = saved_pinned;
         enif_free_env(uenv);
     }

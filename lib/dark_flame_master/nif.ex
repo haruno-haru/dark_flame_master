@@ -334,6 +334,161 @@ defmodule DarkFlameMaster.NIF do
       ),
       do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec gpu_metal4_bridge_info() :: map()
+  def gpu_metal4_bridge_info, do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_exec_metal4(
+          reference(),
+          binary(),
+          [reference() | binary()],
+          [non_neg_integer()],
+          non_neg_integer(),
+          :device | :device_async | :host,
+          [integer()],
+          non_neg_integer()
+        ) ::
+          {:ok, [reference() | binary()]}
+          | {:error,
+             :metal4_unsupported
+             | :metal4_bounds_error
+             | {:oom_hard | :oom_retry, non_neg_integer()}
+             | :buffer_deallocated
+             | :device_mismatch
+             | :invalid_stream
+             | {:kernel_error, integer()}
+             | binary()}
+  def gpu_exec_metal4(
+        gpu_ctx,
+        plan_bin,
+        inputs,
+        out_sizes,
+        scratch_bytes,
+        mode,
+        donations \\ [],
+        stream_idx \\ 0
+      ) do
+    do_gpu_exec_metal4(
+      gpu_ctx,
+      plan_bin,
+      inputs,
+      out_sizes,
+      scratch_bytes,
+      mode,
+      donations,
+      stream_idx,
+      @max_causal_sync_retries
+    )
+  end
+
+  defp do_gpu_exec_metal4(
+         gpu_ctx,
+         plan_bin,
+         inputs,
+         out_sizes,
+         scratch_bytes,
+         mode,
+         donations,
+         stream_idx,
+         attempts_left
+       ) do
+    ref = make_ref()
+
+    case gpu_exec_metal4_async(
+           gpu_ctx,
+           plan_bin,
+           inputs,
+           out_sizes,
+           scratch_bytes,
+           mode,
+           donations,
+           stream_idx,
+           ref
+         ) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      {:need_sync, sync_pairs} when attempts_left > 1 ->
+        case sync_causal_pairs(gpu_ctx, sync_pairs) do
+          :ok ->
+            do_gpu_exec_metal4(
+              gpu_ctx,
+              plan_bin,
+              inputs,
+              out_sizes,
+              scratch_bytes,
+              mode,
+              donations,
+              stream_idx,
+              attempts_left - 1
+            )
+
+          error ->
+            error
+        end
+
+      {:need_sync, _sync_pairs} when attempts_left == 1 ->
+        case gpu_sync(gpu_ctx) do
+          :ok ->
+            do_gpu_exec_metal4(
+              gpu_ctx,
+              plan_bin,
+              inputs,
+              out_sizes,
+              scratch_bytes,
+              mode,
+              donations,
+              stream_idx,
+              0
+            )
+
+          error ->
+            error
+        end
+
+      {:need_sync, _sync_pairs} ->
+        {:error, "cross-stream causal barrier retry limit exceeded"}
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_exec_metal4_async(
+        _gpu_ctx,
+        _plan_bin,
+        _inputs,
+        _out_sizes,
+        _scratch_bytes,
+        _mode,
+        _donations,
+        _stream_idx,
+        _ref
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_reset_metal4_stream(reference(), non_neg_integer()) ::
+          :ok | {:error, :invalid_stream | {:kernel_error, integer()} | binary()}
+  def gpu_reset_metal4_stream(gpu_ctx, stream_idx \\ 0) do
+    ref = make_ref()
+
+    case gpu_reset_metal4_stream_async(gpu_ctx, stream_idx, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_reset_metal4_stream_async(_gpu_ctx, _stream_idx, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @spec gpu_sync(reference()) :: :ok | {:error, {:kernel_error, integer()} | :invalid_stream}
   def gpu_sync(dev_or_kernel) do
     ns = gpu_stream_count(dev_or_kernel)

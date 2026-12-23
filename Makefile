@@ -5,12 +5,21 @@
 #   ERL_CFLAGS                    optional Erlang include flags (e.g. Nerves/Buildroot)
 #   CROSSCOMPILE                  optional cross-compiler prefix (e.g. aarch64-linux-gnu-)
 #   CC_PRECOMPILER_CURRENT_TARGET precompiler target triple when cross-building
+#   DFM_METAL4                    native Apple Metal 4 bridge: auto (default), 1, or 0
 
 MIX_APP_PATH ?= .
 PRIV_DIR ?= $(MIX_APP_PATH)/priv
 NIF_SO = $(PRIV_DIR)/dfm_nif.so
 SRC = c_src/dfm_nif.c
-HEADERS = c_src/dfm_dlpack_abi.h c_src/dfm_standalone_verify.h
+HEADERS = c_src/dfm_dlpack_abi.h c_src/dfm_standalone_verify.h c_src/dfm_metal4_bridge.h
+DFM_METAL4 ?= auto
+M4_BUILD_DIR = $(MIX_APP_PATH)/dfm_m4_build
+M4_METAL_SRC = c_src/metal4/dfm_metal4_kernels.metal
+M4_OBJC_SRC = c_src/dfm_metal4_bridge.m
+M4_AIR = $(M4_BUILD_DIR)/dfm_metal4_kernels.air
+M4_METALLIB = $(M4_BUILD_DIR)/dfm_metal4.metallib
+M4_OBJ = $(M4_BUILD_DIR)/dfm_metal4_bridge.o
+M4_CONFIG_STAMP = $(M4_BUILD_DIR)/.build_config
 
 .DEFAULT_GOAL := all
 
@@ -66,7 +75,7 @@ else
   ERTS_CFLAGS = -I"$(ERTS_INCLUDE_DIR)"
 endif
 
-NIF_CFLAGS = -fPIC -std=gnu11 -Wall -Wextra -Wno-unused-parameter $(ERTS_CFLAGS)
+NIF_CFLAGS = -fPIC -fvisibility=hidden -std=gnu11 -Wall -Wextra -Wno-unused-parameter $(ERTS_CFLAGS)
 
 ifdef DEBUG
   NIF_CFLAGS += -g
@@ -74,9 +83,24 @@ else
   NIF_CFLAGS += -O3
 endif
 
+DFM_METAL4_ENABLED := 0
+M4_DEV_DIR :=
+
 ifneq ($(filter Darwin darwin,$(TARGET_OS)),)
   NIF_LDFLAGS = -dynamiclib -undefined dynamic_lookup
   NIF_LDLIBS =
+  ifneq ($(or $(findstring arm64,$(TARGET_ARCH)),$(findstring aarch64,$(TARGET_ARCH))),)
+    ifneq ($(strip $(DFM_METAL4)),0)
+      ifneq ($(strip $(MAKECMDGOALS)),clean)
+        M4_DEV_DIR := $(shell sh c_src/metal4/probe_toolchain.sh)
+        ifneq ($(strip $(M4_DEV_DIR)),)
+          DFM_METAL4_ENABLED := 1
+        else ifeq ($(strip $(DFM_METAL4)),1)
+          $(error DFM_METAL4=1 requested, but Xcode Metal 4.0 toolchain (-std=metal4.0 + MetalPerformancePrimitives) was not found)
+        endif
+      endif
+    endif
+  endif
 else
   NIF_LDFLAGS = -shared -pthread
   ifneq ($(filter Linux linux,$(TARGET_OS)),)
@@ -87,14 +111,71 @@ else
   NIF_LDLIBS = -ldl -lpthread
 endif
 
-.PHONY: all clean test-c-nif-sanitizers
+ifeq ($(DFM_METAL4_ENABLED),1)
+  NIF_CFLAGS += -DDFM_METAL4_BRIDGE=1
+  NIF_LDLIBS += -framework Metal -framework Foundation -framework CoreFoundation
+  M4_OBJC_CFLAGS = -fPIC -fvisibility=hidden -fobjc-arc -Wall -Wextra -Werror -Werror=unguarded-availability-new -Wno-unused-parameter
+  ifdef DEBUG
+    M4_OBJC_CFLAGS += -g
+  else
+    M4_OBJC_CFLAGS += -O3
+  endif
+  ifeq ($(M4_DEV_DIR),DEFAULT)
+    M4_XCRUN = env -u MACOSX_DEPLOYMENT_TARGET xcrun -sdk macosx
+  else
+    M4_XCRUN = env -u MACOSX_DEPLOYMENT_TARGET DEVELOPER_DIR="$(M4_DEV_DIR)" xcrun -sdk macosx
+  endif
+endif
+
+ifeq ($(DFM_METAL4_ENABLED),1)
+  M4_METAL_VER := $(shell $(M4_XCRUN) metal --version 2>/dev/null | head -n 1 | tr '[:space:]' '_')
+else
+  M4_METAL_VER := none
+endif
+ifneq ($(strip $(MAKECMDGOALS)),clean)
+  M4_BRIDGE_ABI := $(shell awk '$$1 == "\043define" && $$2 == "DFM_M4_BRIDGE_ABI" {print $$3; exit}' c_src/dfm_metal4_bridge.h 2>/dev/null || echo 0)
+else
+  M4_BRIDGE_ABI := 0
+endif
+M4_CONFIG_VAL := enabled=$(DFM_METAL4_ENABLED)|abi=$(M4_BRIDGE_ABI)|os=$(TARGET_OS)|arch=$(TARGET_ARCH)|debug=$(if $(DEBUG),1,0)|dev=$(M4_DEV_DIR)|metal=$(M4_METAL_VER)|cc=$(CC)|cpp=$(CPPFLAGS)|ncf=$(NIF_CFLAGS)|cf=$(CFLAGS)|m4cf=$(M4_OBJC_CFLAGS)|nld=$(NIF_LDFLAGS)|ld=$(LDFLAGS)|nlib=$(NIF_LDLIBS)|lib=$(LDLIBS)
+M4_CONFIG_SAFE := $(strip $(subst ',_,$(subst ",_,$(M4_CONFIG_VAL))))
+M4_CONFIG_CUR := $(if $(filter clean,$(MAKECMDGOALS)),,$(shell cat "$(M4_CONFIG_STAMP)" 2>/dev/null || true))
+ifneq ($(M4_CONFIG_CUR),$(M4_CONFIG_SAFE))
+  M4_CONFIG_FORCE_DEP := .m4_config_force
+else
+  M4_CONFIG_FORCE_DEP :=
+endif
+
+.PHONY: all clean test-c-nif-sanitizers .m4_config_force
+
+.m4_config_force:
+	@:
+
+$(M4_CONFIG_STAMP): $(M4_CONFIG_FORCE_DEP)
+	@ mkdir -p "$(M4_BUILD_DIR)"
+	@ tmp="$(M4_CONFIG_STAMP).tmp.$$$$" && printf '%s\n' '$(M4_CONFIG_SAFE)' > "$$tmp" && mv -f "$$tmp" "$(M4_CONFIG_STAMP)"
 
 all: $(NIF_SO)
 	@:
 
-$(NIF_SO): $(SRC) $(HEADERS) Makefile
+ifeq ($(DFM_METAL4_ENABLED),1)
+$(M4_METALLIB): $(M4_METAL_SRC) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+	@ mkdir -p "$(M4_BUILD_DIR)"
+	$(M4_XCRUN) metal -std=metal4.0 -O2 -fno-fast-math -c "$(M4_METAL_SRC)" -o "$(M4_AIR)"
+	$(M4_XCRUN) metallib "$(M4_AIR)" -o "$(M4_METALLIB)"
+
+$(M4_OBJ): $(M4_OBJC_SRC) c_src/dfm_metal4_bridge.h $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+	@ mkdir -p "$(M4_BUILD_DIR)"
+	$(CC) $(CPPFLAGS) $(M4_OBJC_CFLAGS) $(CFLAGS) -c "$(M4_OBJC_SRC)" -o "$(M4_OBJ)"
+
+$(NIF_SO): $(SRC) $(HEADERS) $(M4_OBJ) $(M4_METALLIB) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+	@ mkdir -p "$(PRIV_DIR)"
+	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -Wl,-sectcreate,__DATA,__dfm_m4lib,"$(M4_METALLIB)" -o "$(NIF_SO)" "$(SRC)" "$(M4_OBJ)" $(NIF_LDLIBS) $(LDLIBS)
+else
+$(NIF_SO): $(SRC) $(HEADERS) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
 	@ mkdir -p "$(PRIV_DIR)"
 	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -o "$(NIF_SO)" "$(SRC)" $(NIF_LDLIBS) $(LDLIBS)
+endif
 
 test-c-nif-sanitizers: $(SRC) $(HEADERS) test/c_src/dfm_nif_safety_test.c test/c_src/erl_nif.h
 	@set -eu; \
@@ -144,6 +225,10 @@ test-c-nif-sanitizers: $(SRC) $(HEADERS) test/c_src/dfm_nif_safety_test.c test/c
 	  '#include "c_src/dfm_standalone_verify.h"' \
 	  'int main(void) { return verify_binary_is_standalone("/nonexistent/dfm_test.so") ? 1 : 0; }' \
 	  > "$$tmp/standalone_verify_check.c"; \
+	printf '%s\n' \
+	  '#include "c_src/dfm_metal4_bridge.h"' \
+	  'int main(void) { return (sizeof(DfmM4PlanHdr) == 24 && sizeof(DfmM4Arg) == 24 && sizeof(DfmM4Cmd) == 504) ? 0 : 1; }' \
+	  > "$$tmp/metal4_bridge_hdr_check.c"; \
 	run_cc -std=c11 -Wall -Wextra -Werror -I. \
 	  "$$tmp/dlpack_abi_check.c" -o "$$tmp/dlpack_abi_check_bare"; \
 	"$$tmp/dlpack_abi_check_bare"; \
@@ -156,7 +241,14 @@ test-c-nif-sanitizers: $(SRC) $(HEADERS) test/c_src/dfm_nif_safety_test.c test/c
 	run_cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I. \
 	  "$$tmp/standalone_verify_check.c" -o "$$tmp/standalone_verify_check_posix"; \
 	"$$tmp/standalone_verify_check_posix"; \
+	run_cc -std=c11 -Wall -Wextra -Werror -I. \
+	  "$$tmp/metal4_bridge_hdr_check.c" -o "$$tmp/metal4_bridge_hdr_bare"; \
+	"$$tmp/metal4_bridge_hdr_bare"; \
+	run_cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -I. \
+	  "$$tmp/metal4_bridge_hdr_check.c" -o "$$tmp/metal4_bridge_hdr_posix"; \
+	"$$tmp/metal4_bridge_hdr_posix"; \
 	echo "ALL C11 NIF SANITIZER & HEADER CHECKS PASSED"
 
 clean:
 	rm -f "$(NIF_SO)"
+	rm -rf "$(M4_BUILD_DIR)"

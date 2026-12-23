@@ -1,0 +1,363 @@
+/*
+ * Pure C11 ABI for the native Apple Metal 4 compute bridge.
+ *
+ * This header intentionally includes only standard C11 headers so it compiles
+ * cleanly on all platforms and in strict pure-C11 translation units.
+ */
+#ifndef DFM_METAL4_BRIDGE_H
+#define DFM_METAL4_BRIDGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+#ifndef __cplusplus
+#include <stdatomic.h>
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DFM_M4_BRIDGE_ABI            1u
+#define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
+#define DFM_M4_PLAN_ABI              1u
+#define DFM_M4_PLAN_FLAG_FLUSH       1u
+#define DFM_M4_MAX_ARGS              14u
+#define DFM_M4_MAX_PARAMS            128u
+#define DFM_M4_MAX_CMDS              4096u
+#define DFM_M4_NULL_BUF_BYTES        16384u
+
+/*
+ * Non-dereferenceable sentinel stored in backing/slab m4_buf slots when no-copy
+ * wrapping fails, preventing repeated wrap retries on the same allocation.
+ * dfm_m4_unwrap_buf() ignores both NULL and DFM_M4_NOWRAP; callers must never
+ * place DFM_M4_NOWRAP into DfmM4BufBinding.mtl_buf.
+ */
+#define DFM_M4_NOWRAP                ((void *)(uintptr_t)1)
+
+/* Bridge status codes. UNSUPPORTED and BOUNDS occur strictly before encoding. */
+#define DFM_M4_OK                    0
+#define DFM_M4_E_UNSUPPORTED         1
+#define DFM_M4_E_BOUNDS              2
+#define DFM_M4_E_ENCODE              4
+#define DFM_M4_E_GPU                 5
+
+/* Buffer binding spaces inside DfmM4Arg.space. */
+#define DFM_M4_SPACE_NULL            0u
+#define DFM_M4_SPACE_IN              1u
+#define DFM_M4_SPACE_OUT             2u
+#define DFM_M4_SPACE_SCRATCH         3u
+
+/* Access flags inside DfmM4Arg.flags. */
+#define DFM_M4_ARG_READ              1u
+#define DFM_M4_ARG_WRITE             2u
+
+/* Command flags inside DfmM4Cmd.cmd_flags. */
+#define DFM_M4_CMD_FLAG_SKIP_IF_SAME_BUF      1u
+#define DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL  2u
+
+/* Kernel IDs matching the embedded Metal 4.0 shader library. */
+typedef enum {
+    /* W4 / W8 quantized decode GEMV (M <= 8) */
+    DFM_M4_K_QMM_W4_GEMV_BF16 = 0,
+    DFM_M4_K_QMM_W4_GEMV_BF16_INPLACE = 1,
+    DFM_M4_K_QMM_W4_GEMV_F16 = 2,
+    DFM_M4_K_QMM_W4_GEMV_F16_INPLACE = 3,
+    DFM_M4_K_QMM_W4_GEMV_F32 = 4,
+    DFM_M4_K_QMM_W4_GEMV_F32_INPLACE = 5,
+    DFM_M4_K_QMM_W8_GEMV_BF16 = 6,
+    DFM_M4_K_QMM_W8_GEMV_BF16_INPLACE = 7,
+    DFM_M4_K_QMM_W8_GEMV_F16 = 8,
+    DFM_M4_K_QMM_W8_GEMV_F16_INPLACE = 9,
+    DFM_M4_K_QMM_W8_GEMV_F32 = 10,
+    DFM_M4_K_QMM_W8_GEMV_F32_INPLACE = 11,
+
+    /* W4 / W8 quantized prefill NAX matmul2d */
+    DFM_M4_K_QMM_W4_NAX_64X64_BF16 = 12,
+    DFM_M4_K_QMM_W4_NAX_64X64_BF16_INPLACE = 13,
+    DFM_M4_K_QMM_W4_NAX_128X64_BF16 = 14,
+    DFM_M4_K_QMM_W4_NAX_128X64_BF16_INPLACE = 15,
+    DFM_M4_K_QMM_W4_NAX_32X64_BF16 = 16,
+    DFM_M4_K_QMM_W4_NAX_32X64_BF16_INPLACE = 17,
+    DFM_M4_K_QMM_W4_NAX_64X64_F16 = 18,
+    DFM_M4_K_QMM_W4_NAX_64X64_F16_INPLACE = 19,
+    DFM_M4_K_QMM_W4_NAX_128X64_F16 = 20,
+    DFM_M4_K_QMM_W4_NAX_128X64_F16_INPLACE = 21,
+    DFM_M4_K_QMM_W4_NAX_32X64_F16 = 22,
+    DFM_M4_K_QMM_W4_NAX_32X64_F16_INPLACE = 23,
+    DFM_M4_K_QMM_W8_NAX_64X64_BF16 = 24,
+    DFM_M4_K_QMM_W8_NAX_64X64_BF16_INPLACE = 25,
+    DFM_M4_K_QMM_W8_NAX_64X64_F16 = 26,
+    DFM_M4_K_QMM_W8_NAX_64X64_F16_INPLACE = 27,
+    DFM_M4_K_QMM_W4_NAX_32X64_F32 = 28,
+    DFM_M4_K_QMM_W4_NAX_32X64_F32_INPLACE = 29,
+    DFM_M4_K_QMM_W8_NAX_32X64_F32 = 30,
+    DFM_M4_K_QMM_W8_NAX_32X64_F32_INPLACE = 31,
+
+    /* Dense NAX matmul2d (NT & NN) */
+    DFM_M4_K_GEMM_NT_BF16 = 32,
+    DFM_M4_K_GEMM_NT_BF16_INPLACE = 33,
+    DFM_M4_K_GEMM_NN_BF16 = 34,
+    DFM_M4_K_GEMM_NN_BF16_INPLACE = 35,
+    DFM_M4_K_GEMM_NT_F16 = 36,
+    DFM_M4_K_GEMM_NT_F16_INPLACE = 37,
+    DFM_M4_K_GEMM_NN_F16 = 38,
+    DFM_M4_K_GEMM_NN_F16_INPLACE = 39,
+    DFM_M4_K_GEMM_NT_F32 = 40,
+    DFM_M4_K_GEMM_NT_F32_INPLACE = 41,
+    DFM_M4_K_GEMM_NN_F32 = 42,
+    DFM_M4_K_GEMM_NN_F32_INPLACE = 43,
+
+    /* Transformer norm, RoPE/QKV-post, attention */
+    DFM_M4_K_RMS_NORM_BF16 = 44,
+    DFM_M4_K_RMS_NORM_F16 = 45,
+    DFM_M4_K_RMS_NORM_F32 = 46,
+    DFM_M4_K_QKV_POST_BF16 = 47,
+    DFM_M4_K_QKV_POST_F16 = 48,
+    DFM_M4_K_QKV_POST_F32 = 49,
+    DFM_M4_K_FLASH_DECODE_SPLIT_BF16 = 50,
+    DFM_M4_K_FLASH_DECODE_SPLIT_F16 = 51,
+    DFM_M4_K_FLASH_DECODE_SPLIT_F32 = 52,
+    DFM_M4_K_FLASH_DECODE_COMBINE_BF16 = 53,
+    DFM_M4_K_FLASH_DECODE_COMBINE_F16 = 54,
+    DFM_M4_K_FLASH_DECODE_COMBINE_F32 = 55,
+    DFM_M4_K_FLASH_PREFILL_D64_BF16 = 56,
+    DFM_M4_K_FLASH_PREFILL_D128_BF16 = 57,
+    DFM_M4_K_FLASH_PREFILL_D64_F16 = 58,
+    DFM_M4_K_FLASH_PREFILL_D128_F16 = 59,
+    DFM_M4_K_FLASH_PREFILL_D64_F32 = 60,
+    DFM_M4_K_FLASH_PREFILL_D128_F32 = 61,
+
+    /* Activation, dequantize, indexing, elementwise, argmax */
+    DFM_M4_K_SPLIT_SWIGLU_BF16 = 62,
+    DFM_M4_K_SPLIT_SWIGLU_F16 = 63,
+    DFM_M4_K_SPLIT_SWIGLU_F32 = 64,
+    DFM_M4_K_QUANT_DEQUANT_BF16 = 65,
+    DFM_M4_K_QUANT_DEQUANT_F16 = 66,
+    DFM_M4_K_QUANT_DEQUANT_F32 = 67,
+    DFM_M4_K_GATHER_1D = 68,
+    DFM_M4_K_COPY_BYTES = 69,
+    DFM_M4_K_SLICE_ND = 70,
+    DFM_M4_K_PUT_SLICE_ND = 71,
+    DFM_M4_K_IOTA_S64 = 72,
+    DFM_M4_K_IOTA_LE_MASK_U8 = 73,
+    DFM_M4_K_ELEM_BINARY_BF16 = 74,
+    DFM_M4_K_ELEM_BINARY_F16 = 75,
+    DFM_M4_K_ELEM_BINARY_F32 = 76,
+    DFM_M4_K_ELEM_UNARY_BF16 = 77,
+    DFM_M4_K_ELEM_UNARY_F16 = 78,
+    DFM_M4_K_ELEM_UNARY_F32 = 79,
+    DFM_M4_K_CAST = 80,
+    DFM_M4_K_ARG_REDUCE = 81,
+
+    /* MSL Section 5.2 strict in-place variants for donated input == output */
+    DFM_M4_K_RMS_NORM_BF16_INPLACE = 82,
+    DFM_M4_K_RMS_NORM_F16_INPLACE = 83,
+    DFM_M4_K_RMS_NORM_F32_INPLACE = 84,
+    DFM_M4_K_ELEM_BINARY_BF16_INPLACE = 85,
+    DFM_M4_K_ELEM_BINARY_F16_INPLACE = 86,
+    DFM_M4_K_ELEM_BINARY_F32_INPLACE = 87,
+    DFM_M4_K_ELEM_UNARY_BF16_INPLACE = 88,
+    DFM_M4_K_ELEM_UNARY_F16_INPLACE = 89,
+    DFM_M4_K_ELEM_UNARY_F32_INPLACE = 90,
+
+    /* Software-pipelined staged W4 NAX 64x64 (group_size=64) and two-pass parallel arg_reduce */
+    DFM_M4_K_QMM_W4_NAX_STAGED64_BF16 = 91,
+    DFM_M4_K_QMM_W4_NAX_STAGED64_BF16_INPLACE = 92,
+    DFM_M4_K_QMM_W4_NAX_STAGED64_F16 = 93,
+    DFM_M4_K_QMM_W4_NAX_STAGED64_F16_INPLACE = 94,
+    DFM_M4_K_ARG_REDUCE_PART = 95,
+    DFM_M4_K_ARG_REDUCE_FINAL = 96,
+
+    /* Dedicated minimal-register M=1 group_size=64 W4 decode GEMV (2 simdgroups/TG) */
+    DFM_M4_K_QMM_W4_GEMV_G64_BF16 = 97,
+    DFM_M4_K_QMM_W4_GEMV_G64_BF16_INPLACE = 98,
+    DFM_M4_K_QMM_W4_GEMV_G64_F16 = 99,
+    DFM_M4_K_QMM_W4_GEMV_G64_F16_INPLACE = 100,
+
+    DFM_M4_KERNEL_COUNT = 101
+} DfmM4KernelId;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t plan_abi;
+    uint32_t ncmd;
+    uint32_t flags;
+    uint64_t scratch_bytes;
+} DfmM4PlanHdr;
+
+typedef struct {
+    uint8_t space;
+    uint8_t flags;
+    uint16_t slot;
+    uint32_t reserved;
+    uint64_t offset;
+    uint64_t length;
+} DfmM4Arg;
+
+typedef struct {
+    uint16_t kernel_id;
+    uint16_t kernel_inplace; /* 0xFFFF if none */
+    uint8_t nargs;
+    uint8_t params_len;
+    uint8_t alias_a;         /* 0xFF if unused */
+    uint8_t alias_b;         /* 0xFF if unused */
+    uint32_t cmd_flags;
+    uint32_t reserved;       /* Must be 0 */
+    uint32_t grid[3];
+    uint32_t tg[3];
+    DfmM4Arg args[DFM_M4_MAX_ARGS];
+    uint8_t params[DFM_M4_MAX_PARAMS];
+} DfmM4Cmd;
+
+/* Resolved buffer binding passed from dfm_nif.c to the bridge for one slot. */
+typedef struct {
+    void *mtl_buf;           /* Retained id<MTLBuffer> or NULL (zero-byte/unsupported) */
+    uint64_t base_offset;    /* Byte offset into mtl_buf (e.g. slab offset) */
+    uint64_t logical_len;    /* Logical tensor byte size */
+    uint64_t mtl_cap;        /* Total byte capacity of mtl_buf */
+    uint8_t supported;       /* 1 if owned & wrapped (or zero-byte); 0 -> UNSUPPORTED */
+} DfmM4BufBinding;
+
+/* Shared atomic counters owned by DfmRtState so NIF hot upgrades preserve telemetry. */
+#ifndef __cplusplus
+typedef struct {
+    _Atomic uint64_t exec_count;
+    _Atomic uint64_t fallback_count;
+    _Atomic uint64_t dispatch_count;
+    _Atomic uint64_t cb_commit_count;
+    _Atomic uint64_t queue_switch_count;
+    _Atomic uint64_t gpu_time_ns;
+    _Atomic uint64_t host_encode_ns;
+} DfmM4Counters;
+#else
+typedef struct DfmM4Counters DfmM4Counters;
+#endif
+
+/* Runtime capability and telemetry snapshot for NIF.gpu_metal4_bridge_info/0. */
+typedef struct {
+    int compiled;
+    int available;
+    int enabled;
+    int apple10_nax;
+    int context_ready;
+    int fast_nax_ok;
+    int staged_w4_ok;
+    int prefill_nax_ok;
+    uint32_t bridge_abi;
+    uint32_t kernel_count;
+    uint64_t metallib_bytes;
+    uint64_t exec_count;
+    uint64_t fallback_count;
+    uint64_t dispatch_count;
+    uint64_t cb_commit_count;
+    uint64_t queue_switch_count;
+    uint64_t gpu_time_ns;
+    uint64_t host_encode_ns;
+    char device_name[128];
+    char reason[128];
+} DfmM4Info;
+
+typedef struct DfmM4Ctx DfmM4Ctx;
+typedef struct DfmM4Stream DfmM4Stream;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(DfmM4PlanHdr) == 24, "DfmM4PlanHdr layout mismatch");
+_Static_assert(sizeof(DfmM4Arg) == 24, "DfmM4Arg layout mismatch");
+_Static_assert(sizeof(DfmM4Cmd) == 504, "DfmM4Cmd layout mismatch");
+_Static_assert(sizeof(DfmM4Counters) == 56, "DfmM4Counters layout mismatch");
+#endif
+
+/* Query process-wide Metal 4 bridge capability and shared counters. */
+void dfm_m4_global_info(const DfmM4Counters *counters, DfmM4Info *out_info);
+
+/*
+ * Create/destroy per-device bridge context.
+ * Validates macOS 26+, Apple10, embedded metallib, PSO compilation, and runs a
+ * deterministic cooperative-tensor lane layout self-test.
+ */
+DfmM4Ctx *dfm_m4_ctx_create(
+    const char *expected_device_name,
+    DfmM4Counters *counters,
+    char *err_reason,
+    size_t err_reason_cap
+);
+void dfm_m4_ctx_destroy(DfmM4Ctx *ctx);
+int dfm_m4_ctx_fast_nax_ok(const DfmM4Ctx *ctx);
+int dfm_m4_ctx_staged_w4_ok(const DfmM4Ctx *ctx);
+int dfm_m4_ctx_prefill_nax_ok(const DfmM4Ctx *ctx);
+
+/*
+ * Zero-copy wrap/unwrap of page-aligned unified host memory (deallocator:nil).
+ * dfm_m4_wrap_host() requires ptr and length to satisfy Metal's page-alignment
+ * rules (16 KiB on Apple Silicon) and returns a retained MTLBuffer handle or
+ * NULL on failure (callers may cache DFM_M4_NOWRAP). dfm_m4_unwrap_buf() safely
+ * ignores NULL and DFM_M4_NOWRAP and releases handles from wrap_host/alloc_buf.
+ */
+void *dfm_m4_wrap_host(DfmM4Ctx *ctx, void *ptr, size_t length);
+void dfm_m4_unwrap_buf(void *mtl_buf);
+
+/* Bridge-owned shared buffer allocation for per-stream scratch. */
+void *dfm_m4_alloc_buf(DfmM4Ctx *ctx, size_t length);
+
+/* Per-stream persistent serial encoder lifecycle (strictly single-thread worker-owned). */
+DfmM4Stream *dfm_m4_stream_create(DfmM4Ctx *ctx);
+void dfm_m4_stream_destroy(DfmM4Stream *stream);
+
+/* Pure read-only pre-encode validation of a binary POD plan against bound buffers. */
+int32_t dfm_m4_validate_plan(
+    const DfmM4Ctx *ctx,
+    const uint8_t *plan_data,
+    size_t plan_len,
+    const DfmM4BufBinding *inputs,
+    uint32_t num_inputs,
+    const DfmM4BufBinding *outputs,
+    uint32_t num_outputs,
+    const DfmM4BufBinding *scratch
+);
+
+/*
+ * Validate and encode a binary POD plan into the stream's persistent serial encoder.
+ * Never mutates encoder state if validation returns UNSUPPORTED or BOUNDS.
+ * *out_did_encode is set to 1 strictly once this job enters the command stream.
+ * *out_completed_seq receives the latest proven error-free GPU completion watermark.
+ */
+int32_t dfm_m4_stream_exec(
+    DfmM4Stream *stream,
+    const uint8_t *plan_data,
+    size_t plan_len,
+    const DfmM4BufBinding *inputs,
+    uint32_t num_inputs,
+    const DfmM4BufBinding *outputs,
+    uint32_t num_outputs,
+    const DfmM4BufBinding *scratch,
+    uint64_t exec_seq,
+    int do_sync,
+    int *out_did_encode,
+    uint64_t *out_completed_seq
+);
+
+/* End open encoder and commit open command buffer without blocking on GPU completion. */
+int32_t dfm_m4_stream_flush(DfmM4Stream *stream, uint64_t *out_completed_seq);
+
+/* Wait only until command buffers covering target_seq have completed (preserves pipelining). */
+int32_t dfm_m4_stream_wait_seq(
+    DfmM4Stream *stream,
+    uint64_t target_seq,
+    uint64_t *out_completed_seq,
+    int *out_all_idle
+);
+
+/* Flush any open encoder/CB and wait until all in-flight command buffers complete. */
+int32_t dfm_m4_stream_sync(DfmM4Stream *stream, uint64_t *out_completed_seq);
+
+/* Latest physically finished GPU command sequence (advances even for faulted command buffers). */
+uint64_t dfm_m4_stream_retired_seq(const DfmM4Stream *stream);
+
+/* Drain all in-flight work, recreate the Metal command queue, and clear sticky stream poison. */
+int32_t dfm_m4_stream_reset(DfmM4Stream *stream, uint64_t reset_seq);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DFM_METAL4_BRIDGE_H */
