@@ -398,6 +398,72 @@ struct GatherQmmExpertParams {
     uint pad0;
 };
 
+struct QkvPostExParams {
+    uint B;
+    uint T;
+    uint H_q;
+    uint H_kv;
+    uint D;
+    uint rotary_dim;      /* 0 <= rotary_dim <= D, rotary_dim % 2 == 0 */
+    uint capacity;        /* C >= T */
+    uint pos_static;      /* used when !HAS_POS_BUF */
+    uint q_tok_stride;    /* 0 -> H_q * q_head_stride */
+    uint q_off;
+    uint q_head_stride;   /* D (no gate) or >= 2 * D (interleaved q|gate) */
+    uint k_tok_stride;    /* 0 -> H_kv * D */
+    uint k_off;
+    uint v_tok_stride;    /* 0 -> H_kv * D */
+    uint v_off;
+    uint flags;           /* bit0:Q_NORM, bit1:K_NORM, bit2:Q_GAMMA, bit3:K_GAMMA,
+                             bit4:Q_CBG, bit5:K_CBG, bit6:HAS_GATE_OUT,
+                             bit7:Q_BSHD, bit8:KV_BSHD, bit9:HAS_POS_BUF,
+                             bit10:POS_IS_S32, bit11:ROUND_SHIFT, bit12:ROPE_TRADITIONAL */
+    uint q_eps_bits;
+    uint k_eps_bits;
+    uint q_gamma_shift_bits;
+    uint k_gamma_shift_bits;
+    uint log2_theta_bits; /* f32 bits of log2(rope_theta) */
+    uint rope_scale_bits; /* f32 bits of position scale */
+    uint pad0;
+    uint pad1;
+};
+
+struct FlashDecodeGqaParams {
+    uint B;
+    uint H_q;
+    uint H_kv;
+    uint S_q;
+    uint capacity;        /* C */
+    uint D;               /* 1 <= D <= 256 */
+    uint num_splits;      /* 1 <= num_splits <= 64 */
+    uint pos_static;      /* causal/vis offset when !HAS_POS_BUF */
+    uint sel_len;         /* M_sel when SPARSE, else 0 */
+    uint scale_bits;      /* f32 bits of attention scale */
+    uint flags;           /* bit0:Q_BSHD, bit1:KV_BSHD, bit2:CAUSAL, bit3:HAS_POS_BUF,
+                             bit4:POS_IS_S32, bit5:SPARSE, bit6:HAS_GATE,
+                             bit7:GATE_NATIVE_SIGMOID, bit8:HAS_MASK, bit9:MASK_BATCHED,
+                             bit10:ZERO_ON_EMPTY, bit11:HAS_VIS_POS */
+    uint pad0;
+};
+
+struct FlashPrefillD256Params {
+    uint B;
+    uint H_q;
+    uint H_kv;
+    uint S_q;
+    uint capacity;        /* C */
+    uint pos_static;      /* causal/vis offset when !HAS_POS_BUF */
+    uint sel_len;         /* M_sel when SPARSE, else 0 */
+    uint scale_bits;      /* f32 bits of attention scale */
+    uint flags;           /* bit0:Q_BSHD, bit1:KV_BSHD, bit2:CAUSAL, bit3:HAS_POS_BUF,
+                             bit4:POS_IS_S32, bit5:SPARSE, bit6:HAS_GATE,
+                             bit7:GATE_NATIVE_SIGMOID, bit8:HAS_MASK, bit9:MASK_BATCHED,
+                             bit10:ZERO_ON_EMPTY, bit11:HAS_VIS_POS */
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)
@@ -568,6 +634,59 @@ static inline vec<T, 4> dfm_rms_norm_apply_vec4(
         nv *= gv;
     }
     return Vec4(nv);
+}
+
+/* Native-precision sigmoid using overflow-free exp(-|x|) formulation. */
+template <typename T>
+static inline T dfm_sigmoid_native(T x) {
+    float xf = float(x);
+    float en = exp(-fabs(xf));
+    float sig = (xf >= 0.0f) ? (1.0f / (1.0f + en)) : (en / (1.0f + en));
+    return T(sig);
+}
+
+/* Partial-RoPE angle cosine/sine for pair index i in [0, rotary_dim/2). */
+static inline void dfm_rope_sincos(
+    float rope_pos,
+    uint pair_idx,
+    uint rotary_dim,
+    float log2_theta,
+    thread float &c_out,
+    thread float &s_out
+) {
+    float inv_freq = exp2(-log2_theta * (float(pair_idx * 2u) / float(rotary_dim)));
+    float ang = rope_pos * inv_freq;
+    s_out = sincos(ang, c_out);
+}
+
+/* Overflow-safe clamp of (base_pos + delta) to [0, cap] for arbitrary signed 64-bit base_pos. */
+static inline uint dfm_clamp_pos_add(long base_pos, ulong delta, uint cap) {
+    if (base_pos >= long(cap)) return cap;
+    if (base_pos >= 0L) {
+        ulong rem = ulong(cap) - ulong(base_pos);
+        return (delta >= rem) ? cap : uint(ulong(base_pos) + delta);
+    }
+    ulong neg_dist = ulong(-(base_pos + 1L)) + 1ul;
+    if (delta <= neg_dist) return 0u;
+    ulong pos = delta - neg_dist;
+    return (pos >= ulong(cap)) ? cap : uint(pos);
+}
+
+/* Overflow-safe check whether (base_pos + delta) lies in [0, cap), writing out_pos when true. */
+static inline bool dfm_pos_in_cap(long base_pos, ulong delta, uint cap, thread uint &out_pos) {
+    if (base_pos >= long(cap)) return false;
+    if (base_pos >= 0L) {
+        ulong rem = ulong(cap) - ulong(base_pos);
+        if (delta >= rem) return false;
+        out_pos = uint(ulong(base_pos) + delta);
+        return true;
+    }
+    ulong neg_dist = ulong(-(base_pos + 1L)) + 1ul;
+    if (delta < neg_dist) return false;
+    ulong pos = delta - neg_dist;
+    if (pos >= ulong(cap)) return false;
+    out_pos = uint(pos);
+    return true;
 }
 
 #endif /* DFM_M4_COMMON_H */

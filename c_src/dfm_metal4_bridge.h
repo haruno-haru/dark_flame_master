@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            10u
+#define DFM_M4_BRIDGE_ABI            11u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -261,7 +261,20 @@ typedef enum {
     DFM_M4_K_GATHER_QMM_W4G64_EXPERT_BF16 = 156,
     DFM_M4_K_GATHER_QMM_W4G64_EXPERT_F16 = 157,
 
-    DFM_M4_KERNEL_COUNT = 158
+    /* Partial-RoPE strided QKV post, GQA FlashDecode (D <= 256, G <= 16), and D=256 FlashPrefill */
+    DFM_M4_K_QKV_POST_EX_BF16 = 158,
+    DFM_M4_K_QKV_POST_EX_F16 = 159,
+    DFM_M4_K_QKV_POST_EX_F32 = 160,
+    DFM_M4_K_FLASH_DECODE_GQA_BF16 = 161,
+    DFM_M4_K_FLASH_DECODE_GQA_F16 = 162,
+    DFM_M4_K_FLASH_DECODE_GQA_F32 = 163,
+    DFM_M4_K_FLASH_DECODE_GQA_COMBINE_BF16 = 164,
+    DFM_M4_K_FLASH_DECODE_GQA_COMBINE_F16 = 165,
+    DFM_M4_K_FLASH_DECODE_GQA_COMBINE_F32 = 166,
+    DFM_M4_K_FLASH_PREFILL_D256_BF16 = 167,
+    DFM_M4_K_FLASH_PREFILL_D256_F16 = 168,
+
+    DFM_M4_KERNEL_COUNT = 169
 } DfmM4KernelId;
 
 typedef struct {

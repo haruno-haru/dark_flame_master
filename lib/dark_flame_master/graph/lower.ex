@@ -36,7 +36,8 @@ defmodule DarkFlameMaster.Graph.Lower do
       block_tuple_outputs: %{},
       embedded_slot: %{},
       inputs: [],
-      builtin_arena_checks: []
+      builtin_arena_checks: [],
+      builtin_pos_checks: []
     }
 
     {output_ids, state} =
@@ -73,7 +74,8 @@ defmodule DarkFlameMaster.Graph.Lower do
       order: order,
       dynamic_dims: [],
       domain_guards: [],
-      builtin_arena_checks: Enum.reverse(state.builtin_arena_checks)
+      builtin_arena_checks: Enum.reverse(state.builtin_arena_checks),
+      builtin_pos_checks: Enum.reverse(state.builtin_pos_checks)
     }
 
     if Verify.enabled?(), do: Verify.dag!(dag, :lower_dag)
@@ -1002,6 +1004,7 @@ defmodule DarkFlameMaster.Graph.Lower do
     case struct do
       %CustomKernel{} = spec ->
         state = maybe_record_builtin_arena_check(state, spec, arg_ids)
+        state = maybe_record_builtin_pos_check(state, spec, arg_ids)
 
         use_custom? =
           CustomKernel.supports_target?(spec, state.target) and
@@ -1198,6 +1201,8 @@ defmodule DarkFlameMaster.Graph.Lower do
 
           case struct do
             %CustomKernel{} = spec ->
+              state = maybe_record_builtin_pos_check(state, spec, arg_ids)
+
               use_custom? =
                 CustomKernel.supports_target?(spec, state.target) and
                   not (state.inline_builtins? and CustomKernel.builtin?(spec))
@@ -1862,6 +1867,47 @@ defmodule DarkFlameMaster.Graph.Lower do
   end
 
   defp maybe_record_builtin_arena_check(state, _spec, _arg_ids), do: state
+
+  defp maybe_record_builtin_pos_check(
+         state,
+         %CustomKernel{
+           builtin:
+             {:qkv_post_ex,
+              %{has_pos_buf?: has_pos_buf?, pos_static: pos_static, kv_bshd?: kv_bshd?}}
+         },
+         [q_id, k_id, v_id, kc_id | _]
+       ) do
+    pos_val = if not has_pos_buf? and is_integer(pos_static), do: pos_static, else: nil
+    entry = {:qkv_post_ex, pos_val, q_id, k_id, v_id, kc_id, kv_bshd?}
+    Map.update(state, :builtin_pos_checks, [entry], &[entry | &1])
+  end
+
+  defp maybe_record_builtin_pos_check(
+         state,
+         %CustomKernel{
+           builtin: {:key_compress_append, %{has_pos_buf?: false, pos_static: pos_static}}
+         },
+         [raw_k_id, raw_cache_id | _]
+       )
+       when is_integer(pos_static) do
+    entry = {:key_compress_append, pos_static, raw_k_id, raw_cache_id, true}
+    Map.update(state, :builtin_pos_checks, [entry], &[entry | &1])
+  end
+
+  defp maybe_record_builtin_pos_check(
+         state,
+         %CustomKernel{
+           builtin: {:flash_gqa, %{has_pos_buf?: false, pos_static: pos_static}}
+         },
+         _arg_ids
+       )
+       when is_integer(pos_static) do
+    entry = {:flash_gqa, pos_static}
+    Map.update(state, :builtin_pos_checks, [entry], &[entry | &1])
+  end
+
+  defp maybe_record_builtin_pos_check(state, _spec, _arg_ids), do: state
+
   defp lower_scalar_fun(
          %Nx.Tensor{data: %Expr{op: :fun, args: [[p0, p1], body, _mfa]}},
          out_type,
@@ -1882,7 +1928,8 @@ defmodule DarkFlameMaster.Graph.Lower do
       block_tuple_outputs: %{},
       embedded_slot: %{},
       inputs: [],
-      builtin_arena_checks: []
+      builtin_arena_checks: [],
+      builtin_pos_checks: []
     }
 
     {res_id, sub_state} = lower_expr(body, sub_state)
@@ -2098,7 +2145,8 @@ defmodule DarkFlameMaster.Graph.Lower do
         embedded_slot: sub_done.embedded_slot,
         inputs: sub_done.inputs,
         order: Enum.reverse(new_root_inputs) ++ parent_state.order,
-        builtin_arena_checks: sub_done.builtin_arena_checks
+        builtin_arena_checks: sub_done.builtin_arena_checks,
+        builtin_pos_checks: sub_done.builtin_pos_checks
     }
 
     {sub, updated_parent}

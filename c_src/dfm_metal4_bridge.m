@@ -737,6 +737,14 @@ disable_failed:
                 ctx->psos[k] = NULL;
             }
         }
+        for (uint32_t k = DFM_M4_K_FLASH_PREFILL_D256_BF16;
+             k <= DFM_M4_K_FLASH_PREFILL_D256_F16;
+             k++) {
+            if (ctx->psos[k] != NULL) {
+                CFRelease(ctx->psos[k]);
+                ctx->psos[k] = NULL;
+            }
+        }
     }
     ctx->staged_w4_ok = staged64_ok;
     ctx->prefill_nax_ok = reg32_fa_ok;
@@ -854,6 +862,18 @@ DfmM4Ctx *dfm_m4_ctx_create(
                     snprintf(err_reason, err_reason_cap, "pipeline creation failed (%s): %s",
                              kKernelNames[i],
                              psoErr != nil ? psoErr.localizedDescription.UTF8String : "unknown");
+                }
+                dfm_m4_ctx_destroy(ctx);
+                return NULL;
+            }
+            NSUInteger static_tg_mem = [pso staticThreadgroupMemoryLength];
+            if (!ctx->shader_validation &&
+                (static_tg_mem > 32768u || static_tg_mem > [dev maxThreadgroupMemoryLength])) {
+                if (err_reason && err_reason_cap > 0) {
+                    snprintf(err_reason, err_reason_cap,
+                             "static threadgroup memory exceeds limit (%s): %lu bytes",
+                             kKernelNames[i],
+                             (unsigned long)static_tg_mem);
                 }
                 dfm_m4_ctx_destroy(ctx);
                 return NULL;

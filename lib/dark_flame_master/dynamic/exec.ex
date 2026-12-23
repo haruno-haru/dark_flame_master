@@ -269,6 +269,10 @@ defmodule DarkFlameMaster.Dynamic.Exec do
     domain_guard_satisfied?(inner, dims_tuple)
   end
 
+  def domain_guard_satisfied?({:shape_spec_stride, inner}, dims_tuple) do
+    domain_guard_satisfied?(inner, dims_tuple)
+  end
+
   def domain_guard_satisfied?({:gte, expr, bound, _msg}, dims_tuple) do
     SymDim.eval(expr, dims_tuple) >= bound
   end
@@ -291,7 +295,12 @@ defmodule DarkFlameMaster.Dynamic.Exec do
 
   @doc false
   def shape_specialization_guard?({:shape_spec, _inner}), do: true
+  def shape_specialization_guard?({:shape_spec_stride, _inner}), do: true
   def shape_specialization_guard?(_), do: false
+
+  @doc false
+  def linalg_aspect_guard?({:shape_spec, _inner}), do: true
+  def linalg_aspect_guard?(_), do: false
 
   @doc false
   def check_domain_guards!(guards, dims_tuple) do
@@ -303,6 +312,10 @@ defmodule DarkFlameMaster.Dynamic.Exec do
   end
 
   defp format_domain_guard_error({:shape_spec, inner}, dims_tuple) do
+    format_domain_guard_error(inner, dims_tuple)
+  end
+
+  defp format_domain_guard_error({:shape_spec_stride, inner}, dims_tuple) do
     format_domain_guard_error(inner, dims_tuple)
   end
 

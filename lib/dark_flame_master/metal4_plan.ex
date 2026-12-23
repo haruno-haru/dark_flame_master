@@ -200,6 +200,17 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_moe_route_plan 155
   @k_gather_qmm_w4g64_expert_bf16 156
   @k_gather_qmm_w4g64_expert_f16 157
+  @k_qkv_post_ex_bf16 158
+  @k_qkv_post_ex_f16 159
+  @k_qkv_post_ex_f32 160
+  @k_flash_decode_gqa_bf16 161
+  @k_flash_decode_gqa_f16 162
+  @k_flash_decode_gqa_f32 163
+  @k_flash_decode_gqa_combine_bf16 164
+  @k_flash_decode_gqa_combine_f16 165
+  @k_flash_decode_gqa_combine_f32 166
+  @k_flash_prefill_d256_bf16 167
+  @k_flash_prefill_d256_f16 168
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -1430,7 +1441,12 @@ defmodule DarkFlameMaster.Metal4Plan do
     [s.q_out, s.k_out, s.v_out, s.k_slice_out, s.v_slice_out] |> Enum.reject(&is_nil/1)
   end
 
+  defp op_defs({:qkv_post_ex, s}) do
+    [s.q_out_id, s.gate_out_id, s.k_cache_out_id, s.v_cache_out_id] |> Enum.reject(&is_nil/1)
+  end
+
   defp op_defs({:flash_attention, s}), do: [s.out_id]
+  defp op_defs({:flash_gqa, s}), do: [s.out_id]
   defp op_defs({:split_swiglu, s}), do: [s.out_id]
   defp op_defs({:gather_1d, s}), do: [s.out_id]
   defp op_defs({:slice_nd, s}), do: [s.out_id]
@@ -1509,8 +1525,25 @@ defmodule DarkFlameMaster.Metal4Plan do
     |> Enum.reject(&is_nil/1)
   end
 
+  defp op_uses({:qkv_post_ex, s}) do
+    [
+      s.q_in_id,
+      s.k_in_id,
+      s.v_in_id,
+      s.k_cache_in_id,
+      s.v_cache_in_id,
+      s.q_gam_id,
+      s.k_gam_id,
+      s.pos_id
+    ]
+    |> Enum.reject(&is_nil/1)
+  end
+
   defp op_uses({:flash_attention, s}),
     do: Enum.reject([s.q_id, s.k_id, s.v_id, s.mask_id], &is_nil/1)
+
+  defp op_uses({:flash_gqa, s}),
+    do: Enum.reject([s.q_id, s.k_id, s.v_id, s.pos_id, s.sel_id, s.mask_id, s.gate_id], &is_nil/1)
 
   defp op_uses({:split_swiglu, s}), do: [s.src_id]
   defp op_uses({:gather_1d, s}), do: [s.table_id, s.indices_id]
@@ -1581,10 +1614,11 @@ defmodule DarkFlameMaster.Metal4Plan do
             Map.update(acc, root, idx, &max(&1, idx))
           end)
 
-        # Also reserve ephemeral split/routing scratch for flash_attention, parallel arg_reduce, and moe_route_plan
+        # Also reserve ephemeral split/routing scratch for flash_attention, flash_gqa, parallel arg_reduce, and moe_route_plan
         d_acc =
           case op do
             {:flash_attention, s} -> Map.put(d_acc, {:fd_tmp, s.id}, idx)
+            {:flash_gqa, s} -> Map.put(d_acc, {:fd_gqa_tmp, s.out_id}, idx)
             {:arg_reduce, s} -> Map.put(d_acc, {:arg_tmp, s.id}, idx)
             {:moe_route_plan, s} -> Map.put(d_acc, {:moe_route_tmp, s.id}, idx)
             _ -> d_acc
@@ -1607,6 +1641,7 @@ defmodule DarkFlameMaster.Metal4Plan do
       last_use =
         case key do
           {:fd_tmp, _} -> def_idx
+          {:fd_gqa_tmp, _} -> def_idx
           {:arg_tmp, _} -> def_idx
           {:moe_route_tmp, _} -> max(def_idx, Map.get(uses, key, def_idx))
           nid -> max(def_idx, Map.get(uses, nid, def_idx))
@@ -1632,15 +1667,20 @@ defmodule DarkFlameMaster.Metal4Plan do
     prefill_nax_ok? = Map.get(plan, :prefill_nax_ok?, Map.get(plan, :fast_nax_ok?, true))
 
     # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE routing plans
-    {fa_splits, arg_splits, moe_routes} =
-      Enum.reduce(plan.ops, {%{}, %{}, %{}}, fn
-        {:flash_attention, s}, {fa_acc, arg_acc, moe_acc} ->
+    {fa_splits, fd_gqa_splits, arg_splits, moe_routes} =
+      Enum.reduce(plan.ops, {%{}, %{}, %{}, %{}}, fn
+        {:flash_attention, s}, {fa_acc, gqa_acc, arg_acc, moe_acc} ->
           s_q = eval_dim(s.s_q, dims_tuple)
           s_kv = eval_dim(s.s_kv, dims_tuple)
           b = eval_dim(s.b, dims_tuple)
 
+          can_prefill_d256? =
+            s.d == 256 and s.type in [{:bf, 16}, {:f, 16}] and prefill_nax_ok? and
+              (not s.causal? or s_kv >= s_q) and s_q <= @max_i32 and s_kv <= @max_i32
+
           use_decode? =
-            s_q <= 8 or s.d not in [64, 128] or
+            s_q <= 8 or
+              not (s.d in [64, 128] or can_prefill_d256?) or
               (s.type in [{:bf, 16}, {:f, 16}] and not prefill_nax_ok?)
 
           splits = if use_decode?, do: choose_fd_splits(s, s_kv), else: 0
@@ -1657,9 +1697,42 @@ defmodule DarkFlameMaster.Metal4Plan do
               {0, 0, 0, 0}
             end
 
-          {Map.put(fa_acc, s.id, {use_decode?, splits, tmp_bytes}), arg_acc, moe_acc}
+          {Map.put(fa_acc, s.id, {use_decode?, splits, tmp_bytes}), gqa_acc, arg_acc, moe_acc}
 
-        {:arg_reduce, s}, {fa_acc, arg_acc, moe_acc} ->
+        {:flash_gqa, s}, {fa_acc, gqa_acc, arg_acc, moe_acc} ->
+          b = eval_dim(s.b, dims_tuple)
+          s_q = eval_dim(s.s_q, dims_tuple)
+          cap = eval_dim(s.capacity, dims_tuple)
+          sel_len = eval_dim(s.sel_len, dims_tuple)
+
+          use_prefill_d256? =
+            s.d == 256 and s.type in [{:bf, 16}, {:f, 16}] and prefill_nax_ok? and
+              not (s.has_mask? and not s.sparse?) and
+              s_q > 8 and s_q <= @max_i32 and cap <= @max_i32
+
+          pos_static = eval_dim(s.pos_static, dims_tuple)
+
+          splits =
+            if use_prefill_d256?,
+              do: 0,
+              else: choose_fd_gqa_splits(s, b, s_q, cap, sel_len, pos_static)
+
+          tmp_bytes =
+            if splits > 1 and b > 0 and s_q > 0 and cap > 0 do
+              rows = b * s.h_q * s_q
+              po_len = rows * splits * s.d * 4
+              pml_len = rows * splits * 2 * 4
+              po_stride = align256(po_len)
+              pml_stride = align256(pml_len)
+              {po_len, po_stride, pml_len, po_stride + pml_stride}
+            else
+              {0, 0, 0, 0}
+            end
+
+          {fa_acc, Map.put(gqa_acc, s.out_id, {use_prefill_d256?, splits, tmp_bytes}), arg_acc,
+           moe_acc}
+
+        {:arg_reduce, s}, {fa_acc, gqa_acc, arg_acc, moe_acc} ->
           outer = eval_dim(s.outer_size, dims_tuple)
           red = eval_dim(s.red_size, dims_tuple)
 
@@ -1675,9 +1748,9 @@ defmodule DarkFlameMaster.Metal4Plan do
               {1, 0, 0, 0, 0}
             end
 
-          {fa_acc, Map.put(arg_acc, s.id, entry), moe_acc}
+          {fa_acc, gqa_acc, Map.put(arg_acc, s.id, entry), moe_acc}
 
-        {:moe_route_plan, s}, {fa_acc, arg_acc, moe_acc} ->
+        {:moe_route_plan, s}, {fa_acc, gqa_acc, arg_acc, moe_acc} ->
           pairs = eval_dim(s.pairs, dims_tuple)
           e = eval_dim(s.e, dims_tuple)
 
@@ -1708,7 +1781,7 @@ defmodule DarkFlameMaster.Metal4Plan do
               {false, 0, 0, 0, 0, 0, 0}
             end
 
-          {fa_acc, arg_acc, Map.put(moe_acc, s.id, entry)}
+          {fa_acc, gqa_acc, arg_acc, Map.put(moe_acc, s.id, entry)}
 
         _, acc ->
           acc
@@ -1722,6 +1795,10 @@ defmodule DarkFlameMaster.Metal4Plan do
           case key do
             {:fd_tmp, fid} ->
               {_, _, {_, _, _, tot}} = Map.fetch!(fa_splits, fid)
+              tot
+
+            {:fd_gqa_tmp, oid} ->
+              {_, _, {_, _, _, tot}} = Map.fetch!(fd_gqa_splits, oid)
               tot
 
             {:arg_tmp, aid} ->
@@ -1756,6 +1833,7 @@ defmodule DarkFlameMaster.Metal4Plan do
       dims: dims_tuple,
       scratch: scratch_map,
       fa_splits: fa_splits,
+      fd_gqa_splits: fd_gqa_splits,
       arg_splits: arg_splits,
       moe_routes: moe_routes,
       staged_w4_ok?: staged_w4_ok?,
@@ -2465,6 +2543,273 @@ defmodule DarkFlameMaster.Metal4Plan do
         pack_cmd(kid, @no_inplace, @no_alias, @no_alias, 0, {gx, 1, 1}, {128, 1, 1}, args, params)
 
       copy_cmds ++ [qkv_cmd]
+    end
+  end
+
+  defp encode_op({:qkv_post_ex, s}, ctx) do
+    b = eval_dim(s.b, ctx.dims)
+    t = eval_dim(s.t, ctx.dims)
+    cap = eval_dim(s.capacity, ctx.dims)
+
+    copy_cmds =
+      encode_state_init_copies(
+        [
+          {s.k_cache_in_id, s.k_cache_out_id, s.kv_bytes},
+          {s.v_cache_in_id, s.v_cache_out_id, s.kv_bytes}
+        ],
+        ctx
+      )
+
+    if b <= 0 or t <= 0 or cap <= 0 do
+      copy_cmds
+    else
+      pos_static = eval_dim(s.pos_static, ctx.dims)
+
+      if t > cap or (s.pos_id == nil and (pos_static < 0 or pos_static + t > cap)) do
+        throw(:metal4_encode_unsupported)
+      end
+
+      kid =
+        case s.type do
+          {:bf, 16} -> @k_qkv_post_ex_bf16
+          {:f, 16} -> @k_qkv_post_ex_f16
+          {:f, 32} -> @k_qkv_post_ex_f32
+        end
+
+      has_q_gam? = s.q_gam_id != nil
+      has_k_gam? = s.k_gam_id != nil
+      has_pos_buf? = s.pos_id != nil
+
+      flags =
+        bit(s.q_norm?, 0) |||
+          bit(s.k_norm?, 1) |||
+          bit(has_q_gam?, 2) |||
+          bit(has_k_gam?, 3) |||
+          bit(s.q_cbg? and has_q_gam?, 4) |||
+          bit(s.k_cbg? and has_k_gam?, 5) |||
+          bit(s.has_gate?, 6) |||
+          bit(s.q_bshd?, 7) |||
+          bit(s.kv_bshd?, 8) |||
+          bit(has_pos_buf?, 9) |||
+          bit(has_pos_buf? and s.pos_is_s32?, 10) |||
+          bit(s.round_shift?, 11) |||
+          bit(s.traditional?, 12)
+
+      log2_theta_bits = if s.rotary_dim > 0, do: f32_bits(:math.log2(s.rope_theta)), else: 0
+      rope_scale_bits = if s.rotary_dim > 0, do: f32_bits(s.rope_scale), else: 0
+
+      args = [
+        resolve_buf(s.q_in_id, @arg_read, ctx),
+        resolve_buf(s.k_in_id, @arg_read, ctx),
+        resolve_buf(s.v_in_id, @arg_read, ctx),
+        if(has_q_gam?, do: resolve_buf(s.q_gam_id, @arg_read, ctx), else: null_arg()),
+        if(has_k_gam?, do: resolve_buf(s.k_gam_id, @arg_read, ctx), else: null_arg()),
+        if(has_pos_buf?, do: resolve_buf(s.pos_id, @arg_read, ctx), else: null_arg()),
+        resolve_buf(s.q_out_id, @arg_write, ctx),
+        if(s.has_gate?, do: resolve_buf(s.gate_out_id, @arg_write, ctx), else: null_arg()),
+        resolve_state_rw_arg(s.k_cache_out_id, ctx),
+        resolve_state_rw_arg(s.v_cache_out_id, ctx)
+      ]
+
+      params =
+        <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32,
+          u32!(s.h_q)::unsigned-little-32, u32!(s.h_kv)::unsigned-little-32,
+          u32!(s.d)::unsigned-little-32, u32!(s.rotary_dim)::unsigned-little-32,
+          u32!(cap)::unsigned-little-32, u32!(pos_static)::unsigned-little-32,
+          u32!(s.q_tok_stride)::unsigned-little-32, u32!(s.q_off)::unsigned-little-32,
+          u32!(s.q_head_stride)::unsigned-little-32, u32!(s.k_tok_stride)::unsigned-little-32,
+          u32!(s.k_off)::unsigned-little-32, u32!(s.v_tok_stride)::unsigned-little-32,
+          u32!(s.v_off)::unsigned-little-32, u32!(flags)::unsigned-little-32,
+          f32_bits(s.q_eps)::unsigned-little-32, f32_bits(s.k_eps)::unsigned-little-32,
+          f32_bits(s.q_gamma_shift)::unsigned-little-32,
+          f32_bits(s.k_gamma_shift)::unsigned-little-32, log2_theta_bits::unsigned-little-32,
+          rope_scale_bits::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+
+      tot_rows = u32!(b * t * (s.h_q + 2 * s.h_kv))
+      gx = ceil_div(tot_rows, 4)
+
+      cmd =
+        pack_cmd(kid, @no_inplace, @no_alias, @no_alias, 0, {gx, 1, 1}, {128, 1, 1}, args, params)
+
+      copy_cmds ++ [cmd]
+    end
+  end
+
+  defp encode_op({:flash_gqa, s}, ctx) do
+    b = eval_dim(s.b, ctx.dims)
+    s_q = eval_dim(s.s_q, ctx.dims)
+    cap = eval_dim(s.capacity, ctx.dims)
+    sel_len = eval_dim(s.sel_len, ctx.dims)
+    pos_static = eval_dim(s.pos_static, ctx.dims)
+
+    cond do
+      b <= 0 or s_q <= 0 ->
+        []
+
+      cap <= 0 or cap > @max_i32 or (s.sparse? and (sel_len <= 0 or sel_len > @max_i32)) or
+          (not s.has_pos_buf? and pos_static < 0) ->
+        throw(:metal4_encode_unsupported)
+
+      true ->
+        {use_prefill_d256?, splits, {po_len, po_stride, pml_len, _tot}} =
+          Map.fetch!(ctx.fd_gqa_splits, s.out_id)
+
+        flags =
+          bit(s.q_bshd?, 0) |||
+            bit(s.kv_bshd?, 1) |||
+            bit(s.causal?, 2) |||
+            bit(s.has_pos_buf?, 3) |||
+            bit(s.has_pos_buf? and s.pos_is_s32?, 4) |||
+            bit(s.sparse?, 5) |||
+            bit(s.has_gate?, 6) |||
+            bit(s.has_gate? and s.gate_native?, 7) |||
+            bit(s.has_mask?, 8) |||
+            bit(s.has_mask? and s.mask_batched?, 9) |||
+            bit(s.zero_on_empty?, 10) |||
+            bit(s.has_vis_pos?, 11)
+
+        pos_arg = if(s.has_pos_buf?, do: resolve_buf(s.pos_id, @arg_read, ctx), else: null_arg())
+
+        sel_or_mask_arg =
+          cond do
+            s.sparse? -> resolve_buf(s.sel_id, @arg_read, ctx)
+            s.has_mask? -> resolve_buf(s.mask_id, @arg_read, ctx)
+            true -> null_arg()
+          end
+
+        gate_arg = if(s.has_gate?, do: resolve_buf(s.gate_id, @arg_read, ctx), else: null_arg())
+
+        if use_prefill_d256? do
+          kid =
+            case s.type do
+              {:bf, 16} -> @k_flash_prefill_d256_bf16
+              {:f, 16} -> @k_flash_prefill_d256_f16
+            end
+
+          args = [
+            resolve_buf(s.q_id, @arg_read, ctx),
+            resolve_buf(s.k_id, @arg_read, ctx),
+            resolve_buf(s.v_id, @arg_read, ctx),
+            pos_arg,
+            sel_or_mask_arg,
+            gate_arg,
+            resolve_buf(s.out_id, @arg_write, ctx)
+          ]
+
+          params =
+            <<u32!(b)::unsigned-little-32, u32!(s.h_q)::unsigned-little-32,
+              u32!(s.h_kv)::unsigned-little-32, u32!(s_q)::unsigned-little-32,
+              u32!(cap)::unsigned-little-32, u32!(pos_static)::unsigned-little-32,
+              u32!(sel_len)::unsigned-little-32, f32_bits(s.scale)::unsigned-little-32,
+              u32!(flags)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+              0::unsigned-little-32>>
+
+          grid =
+            if s.sparse? do
+              {u32!(s_q), u32!(b * s.h_kv), 1}
+            else
+              {ceil_div(s_q, 16), u32!(b * s.h_q), 1}
+            end
+
+          [pack_cmd(kid, @no_inplace, @no_alias, @no_alias, 0, grid, {128, 1, 1}, args, params)]
+        else
+          {k_split, k_comb} =
+            case s.type do
+              {:bf, 16} -> {@k_flash_decode_gqa_bf16, @k_flash_decode_gqa_combine_bf16}
+              {:f, 16} -> {@k_flash_decode_gqa_f16, @k_flash_decode_gqa_combine_f16}
+              {:f, 32} -> {@k_flash_decode_gqa_f32, @k_flash_decode_gqa_combine_f32}
+            end
+
+          params =
+            <<u32!(b)::unsigned-little-32, u32!(s.h_q)::unsigned-little-32,
+              u32!(s.h_kv)::unsigned-little-32, u32!(s_q)::unsigned-little-32,
+              u32!(cap)::unsigned-little-32, u32!(s.d)::unsigned-little-32,
+              u32!(splits)::unsigned-little-32, u32!(pos_static)::unsigned-little-32,
+              u32!(sel_len)::unsigned-little-32, f32_bits(s.scale)::unsigned-little-32,
+              u32!(flags)::unsigned-little-32, 0::unsigned-little-32>>
+
+          gx = u32!(b * s.h_kv * s_q)
+
+          if splits == 1 do
+            args = [
+              resolve_buf(s.q_id, @arg_read, ctx),
+              resolve_buf(s.k_id, @arg_read, ctx),
+              resolve_buf(s.v_id, @arg_read, ctx),
+              pos_arg,
+              sel_or_mask_arg,
+              gate_arg,
+              null_arg(),
+              null_arg(),
+              resolve_buf(s.out_id, @arg_write, ctx)
+            ]
+
+            [
+              pack_cmd(
+                k_split,
+                @no_inplace,
+                @no_alias,
+                @no_alias,
+                0,
+                {gx, 1, 1},
+                {128, 1, 1},
+                args,
+                params
+              )
+            ]
+          else
+            {tmp_base, _} = Map.fetch!(ctx.scratch, {:fd_gqa_tmp, s.out_id})
+            part_o_w = make_arg(@space_scratch, @arg_write, 0, tmp_base, po_len)
+            part_ml_w = make_arg(@space_scratch, @arg_write, 0, tmp_base + po_stride, pml_len)
+            part_o_r = make_arg(@space_scratch, @arg_read, 0, tmp_base, po_len)
+            part_ml_r = make_arg(@space_scratch, @arg_read, 0, tmp_base + po_stride, pml_len)
+
+            split_args = [
+              resolve_buf(s.q_id, @arg_read, ctx),
+              resolve_buf(s.k_id, @arg_read, ctx),
+              resolve_buf(s.v_id, @arg_read, ctx),
+              pos_arg,
+              sel_or_mask_arg,
+              null_arg(),
+              part_o_w,
+              part_ml_w,
+              null_arg()
+            ]
+
+            comb_args = [
+              part_o_r,
+              part_ml_r,
+              gate_arg,
+              resolve_buf(s.out_id, @arg_write, ctx)
+            ]
+
+            total_rows = u32!(b * s.h_q * s_q)
+
+            [
+              pack_cmd(
+                k_split,
+                @no_inplace,
+                @no_alias,
+                @no_alias,
+                0,
+                {gx, splits, 1},
+                {128, 1, 1},
+                split_args,
+                params
+              ),
+              pack_cmd(
+                k_comb,
+                @no_inplace,
+                @no_alias,
+                @no_alias,
+                0,
+                {total_rows, 1, 1},
+                {128, 1, 1},
+                comb_args,
+                params
+              )
+            ]
+          end
+        end
     end
   end
 
@@ -3994,6 +4339,26 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   ## FlashAttention Encoders
 
+  defp choose_fd_gqa_splits(s, b, s_q, cap, sel_len, pos_static) do
+    if s_q > 8 do
+      1
+    else
+      eff_k =
+        cond do
+          s.sparse? -> sel_len
+          not s.has_pos_buf? and s.causal? -> min(max(pos_static, 0) + s_q, cap)
+          not s.has_pos_buf? and s.has_vis_pos? -> min(max(pos_static, 0) + s_q, cap)
+          true -> cap
+        end
+
+      cond do
+        eff_k < 128 -> 1
+        b * s.h_kv * s_q <= 4 -> min(32, max(2, div(eff_k, 64)))
+        true -> min(16, max(2, div(eff_k, 128)))
+      end
+    end
+  end
+
   defp choose_fd_splits(_s, s_kv) do
     if s_kv < 128 do
       1
@@ -4110,6 +4475,45 @@ defmodule DarkFlameMaster.Metal4Plan do
         )
       ]
     end
+  end
+
+  defp encode_flash_prefill(%{d: 256} = s, b, s_q, s_kv, ctx) do
+    kid =
+      case s.type do
+        {:bf, 16} -> @k_flash_prefill_d256_bf16
+        {:f, 16} -> @k_flash_prefill_d256_f16
+      end
+
+    pos_static = if s.causal?, do: s_kv - s_q, else: 0
+
+    flags =
+      bit(s.bshd?, 0) |||
+        bit(s.bshd?, 1) |||
+        bit(s.causal?, 2) |||
+        bit(s.has_mask?, 8) |||
+        bit(s.mask_batched?, 9)
+
+    args = [
+      resolve_buf(s.q_id, @arg_read, ctx),
+      resolve_buf(s.k_id, @arg_read, ctx),
+      resolve_buf(s.v_id, @arg_read, ctx),
+      null_arg(),
+      if(s.mask_id, do: resolve_buf(s.mask_id, @arg_read, ctx), else: null_arg()),
+      null_arg(),
+      resolve_buf(s.out_id, @arg_write, ctx)
+    ]
+
+    params =
+      <<u32!(b)::unsigned-little-32, u32!(s.h_q)::unsigned-little-32,
+        u32!(s.h_kv)::unsigned-little-32, u32!(s_q)::unsigned-little-32,
+        u32!(s_kv)::unsigned-little-32, u32!(pos_static)::unsigned-little-32,
+        0::unsigned-little-32, f32_bits(s.scale)::unsigned-little-32,
+        u32!(flags)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+        0::unsigned-little-32>>
+
+    gx = ceil_div(s_q, 16)
+    gy = u32!(b * s.h_q)
+    [pack_cmd(kid, @no_inplace, @no_alias, @no_alias, 0, {gx, gy, 1}, {128, 1, 1}, args, params)]
   end
 
   defp encode_flash_prefill(s, b, s_q, s_kv, ctx) do

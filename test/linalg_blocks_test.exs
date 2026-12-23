@@ -1874,7 +1874,7 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       end
 
       assert_raise ArgumentError,
-                   ~r/length at axis|slice length|cannot slice|out of bounds|start_index/,
+                   ~r/cannot slice|slice length|exceeds axis size|length at axis/,
                    fn ->
                      DarkFlameMaster.Dynamic.build_graph(
                        clamped_1022_fn,
@@ -1883,7 +1883,7 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
                      )
                    end
 
-      j_1022 = DarkFlameMaster.jit(clamped_1022_fn, device: :cpu)
+      j_1022 = DarkFlameMaster.jit(clamped_1022_fn, device: :cpu, dynamic: [{0, 0, :n}])
 
       for n <- [64, 1023, 1024] do
         x = Nx.iota({n}, type: :f32, backend: Nx.BinaryBackend)
@@ -1900,7 +1900,7 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       end
 
       assert_raise ArgumentError,
-                   ~r/length at axis|slice length|cannot slice|out of bounds|start_index/,
+                   ~r/cannot slice|slice length|exceeds axis size|length at axis|could not unify/,
                    fn ->
                      DarkFlameMaster.Dynamic.build_graph(
                        mod3_fn,
@@ -1909,7 +1909,7 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
                      )
                    end
 
-      j_mod3 = DarkFlameMaster.jit(mod3_fn, device: :cpu)
+      j_mod3 = DarkFlameMaster.jit(mod3_fn, device: :cpu, dynamic: [{0, 0, :n}])
 
       for n <- [64, 65, 66] do
         x = Nx.iota({n}, type: :f32, backend: Nx.BinaryBackend) |> Nx.add(1.0)
@@ -1928,7 +1928,7 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       end
 
       assert_raise ArgumentError,
-                   ~r/length at axis|slice length|cannot slice|out of bounds|start_index/,
+                   ~r/cannot slice|slice length|exceeds axis size|length at axis|could not unify/,
                    fn ->
                      DarkFlameMaster.Dynamic.build_graph(
                        conv_batch_freeze_fn,
@@ -1937,7 +1937,7 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
                      )
                    end
 
-      j_cbf = DarkFlameMaster.jit(conv_batch_freeze_fn, device: :cpu)
+      j_cbf = DarkFlameMaster.jit(conv_batch_freeze_fn, device: :cpu, dynamic: [{0, 0, :n}])
 
       for n <- [120, 200] do
         x = Nx.iota({n, 1, 4}, type: :f32, backend: Nx.BinaryBackend) |> Nx.divide(100.0)
@@ -2025,6 +2025,11 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       assert byte_size(Nx.to_binary(got_w32)) == 4
       assert_all_close(got_s32, x_32, atol: 1.0e-5)
 
+      # Sum of [1..32, 1..32] with 1 zero-pad element in the {65} window = 2 * (32 * 33 / 2) = 1056.0
+      assert_all_close(got_w32, Nx.tensor([1056.0], type: :f32, backend: Nx.BinaryBackend),
+        atol: 1.0e-3
+      )
+
       for n <- [33, 40] do
         x = Nx.iota({n}, type: :f32, backend: Nx.BinaryBackend) |> Nx.add(1.0)
         {ref_s, ref_w} = win_trunc_fn.(x)
@@ -2055,12 +2060,124 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
         )
       end
 
-      j_bp = DarkFlameMaster.jit(branch_prior_fn, device: :cpu)
+      j_bp = DarkFlameMaster.jit(branch_prior_fn, device: :cpu, dynamic: [{0, 0, :m}, {0, 1, :n}])
 
       x_20_30 = Nx.iota({20, 30}, type: :f32, backend: Nx.BinaryBackend)
       x_30_30 = Nx.iota({30, 30}, type: :f32, backend: Nx.BinaryBackend)
-      assert Nx.shape(j_bp.(x_20_30)) == {10, 10}
-      assert Nx.shape(j_bp.(x_30_30)) == {13, 26}
+      assert_all_close(j_bp.(x_20_30), branch_prior_fn.(x_20_30), atol: 1.0e-5)
+      assert_all_close(j_bp.(x_30_30), branch_prior_fn.(x_30_30), atol: 1.0e-5)
+
+      # 4b) Coprime p_large rejects ALL mod-3 / mod-7 escalated probe alignments (including stride-3
+      #     concat+window_sum and div(n,3)*3) while Dynamic.JIT handles them via static fallback.
+      cat3_fn = fn x ->
+        n = Nx.axis_size(x, 0)
+        a = Nx.slice(x, [0], [n], strides: [3])
+        {Nx.slice(x, [0], [24]), Nx.window_sum(Nx.concatenate([a, a, a]), {1})}
+      end
+
+      assert_raise ArgumentError, ~r/could not unify/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          cat3_fn,
+          [DarkFlameMaster.dyn({:n}, :f32)],
+          device: :cpu
+        )
+      end
+
+      j_cat3 = DarkFlameMaster.jit(cat3_fn, device: :cpu, dynamic: [{0, 0, :n}])
+
+      for n <- [24, 25, 26] do
+        x = Nx.iota({n}, type: :f32, backend: Nx.BinaryBackend) |> Nx.add(1.0)
+        {ref_s, ref_w} = cat3_fn.(x)
+        {got_s, got_w} = j_cat3.(x)
+        assert Nx.shape(got_w) == Nx.shape(ref_w)
+        assert_all_close(got_s, ref_s, atol: 1.0e-5)
+        assert_all_close(got_w, ref_w, atol: 1.0e-5)
+      end
+
+      for periodic_fn <- [
+            fn x ->
+              n = Nx.axis_size(x, 0)
+              {Nx.slice(x, [0], [34]), Nx.slice(x, [0], [rem(n, 3) + 1])}
+            end,
+            fn x ->
+              n = Nx.axis_size(x, 0)
+              {Nx.slice(x, [0], [34]), Nx.slice(x, [0], [div(n, 3) * 3])}
+            end,
+            fn x ->
+              n = Nx.axis_size(x, 0)
+              {Nx.slice(x, [0], [36]), Nx.slice(x, [0], [rem(n - 3, 7) + 1])}
+            end
+          ] do
+        assert_raise ArgumentError, ~r/could not unify/, fn ->
+          DarkFlameMaster.Dynamic.build_graph(
+            periodic_fn,
+            [DarkFlameMaster.dyn({:n}, :f32)],
+            device: :cpu
+          )
+        end
+      end
+
+      # 4c) verify_rejected_probes! catches hidden host lower-bound checks (n < 32) even when a
+      #     weaker domain guard (slice 20) already rejects the failed lower probe (n = 18)!
+      masked_branch_fn = fn x ->
+        n = Nx.axis_size(x, 0)
+        if n < 32, do: raise(ArgumentError, "requires n >= 32")
+        Nx.slice(x, [0], [20])
+      end
+
+      assert_raise ArgumentError, ~r/rejected lower probe|requires n >= 32/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          masked_branch_fn,
+          [DarkFlameMaster.dyn({:n}, :f32)],
+          device: :cpu
+        )
+      end
+
+      # 4d) Escalated p_large keeps @probe_large_start when max_probe_val < 65_537, so 3 reduced
+      #     QRs {n, 40k/70k/120k} unify cleanly in 1 retry without exhausting retry budget!
+      three_qr_fn = fn a, b, c ->
+        {qa, ra} = Nx.LinAlg.qr(a)
+        {qb, rb} = Nx.LinAlg.qr(b)
+        {qc, rc} = Nx.LinAlg.qr(c)
+        {qa, ra, qb, rb, qc, rc}
+      end
+
+      {g_3qr, _} =
+        DarkFlameMaster.Dynamic.build_graph(
+          three_qr_fn,
+          [
+            DarkFlameMaster.dyn({:n, 40_000}, :f32),
+            DarkFlameMaster.dyn({:n, 70_000}, :f32),
+            DarkFlameMaster.dyn({:n, 120_000}, :f32)
+          ],
+          device: :cpu
+        )
+
+      assert g_3qr.dynamic_dims == [:n]
+
+      # 4e) Constant reshape over %SymDim.Sum{%SymDim.Div} (ceil(n/2) + ceil((131071-n)/2) == 65536)
+      sum_div_reshape_fn = fn x ->
+        n = Nx.axis_size(x, 0)
+        y = Nx.broadcast(1.0, {131_071})
+        a = Nx.slice(x, [0], [n], strides: [2])
+        b = Nx.slice(y, [0], [131_071 - n], strides: [2])
+        Nx.reshape(Nx.concatenate([a, b]), {65_536})
+      end
+
+      c_sdr =
+        DarkFlameMaster.compile(
+          sum_div_reshape_fn,
+          [DarkFlameMaster.dyn({:n}, :f32)],
+          device: :cpu
+        )
+
+      for n <- [10, 11, 100] do
+        x = Nx.iota({n}, type: :f32, backend: Nx.BinaryBackend)
+        got = c_sdr.(x)
+        ref = sum_div_reshape_fn.(x)
+        assert Nx.shape(got) == {65_536}
+        assert_all_close(got, ref, atol: 1.0e-5)
+      end
 
       # 5) Non-escalated bounded domains & valid strided/div ops MUST compile with zero regression:
       #    (a) bounded positional embedding offset slice pe:{1026, 8}
@@ -2172,6 +2289,45 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
                        device: :cpu
                      )
                    end
+
+      # 6) Attention.qkv_post_ex dynamic compile enforces BOTH t >= 1 AND t <= capacity
+      #    (even when :pos is a scalar tensor, matching Metal4Plan encode bounds).
+      for use_pos_buf? <- [false, true] do
+        qkv_t0_fn = fn q, k, v, kc, vc, pos_t ->
+          t_len = Nx.axis_size(q, 1) - 5
+          qs = Nx.slice_along_axis(q, 0, t_len, axis: 1)
+          ks = Nx.slice_along_axis(k, 0, t_len, axis: 1)
+          vs = Nx.slice_along_axis(v, 0, t_len, axis: 1)
+          pos_opt = if use_pos_buf?, do: pos_t, else: 0
+
+          DarkFlameMaster.Attention.qkv_post_ex(qs, ks, vs, kc, vc,
+            num_heads: 1,
+            rotary_dim: 0,
+            pos: pos_opt,
+            q_norm: false,
+            k_norm: false
+          )
+        end
+
+        {g_qkv_t0, _} =
+          DarkFlameMaster.Dynamic.build_graph(
+            qkv_t0_fn,
+            [
+              DarkFlameMaster.dyn({1, :n, 1, 4}, :f32),
+              DarkFlameMaster.dyn({1, :n, 1, 4}, :f32),
+              DarkFlameMaster.dyn({1, :n, 1, 4}, :f32),
+              Nx.template({1, 1, 64, 4}, :f32),
+              Nx.template({1, 1, 64, 4}, :f32),
+              Nx.template({}, :s64)
+            ],
+            device: :cpu
+          )
+
+        assert guards_ok?.(g_qkv_t0.domain_guards, {6})
+        assert guards_ok?.(g_qkv_t0.domain_guards, {69})
+        refute guards_ok?.(g_qkv_t0.domain_guards, {5})
+        refute guards_ok?.(g_qkv_t0.domain_guards, {70})
+      end
 
       # 7) Unbounded escalated positive controls (slice/top_k of length 34 and slice of length 40_000)
       {g_s34, _} =

@@ -364,7 +364,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
         is_integer(h_q) and is_integer(h_kv) and h_kv > 0 and rem(h_q, h_kv) == 0 and
         is_integer(d) and d > 0 and d <= 256
 
-    can_prefill? = d in [64, 128]
+    can_prefill? = d in [64, 128] or (d == 256 and st.type in [{:bf, 16}, {:f, 16}])
     static_decode? = SymDim.static_int?(st.seq) and st.seq <= 8
 
     if valid_basic? and (can_prefill? or static_decode?) do
@@ -1207,6 +1207,294 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               idx_dtype: idx_dtype,
               has_bias?: mode == :affine,
               zero_oob?: zero_oob?
+            }}
+         ]}
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
+         :qkv_post_ex,
+         %{
+           h_q: h_q,
+           h_kv: h_kv,
+           d: d,
+           rotary_dim: rotary_dim,
+           rope_theta: rope_theta,
+           rope_scale: rope_scale,
+           traditional?: traditional?,
+           pos_static: pos_static,
+           has_pos_buf?: has_pos_buf?,
+           q_tok_stride: q_tok_stride,
+           q_off: q_off,
+           q_head_stride: q_head_stride,
+           k_tok_stride: k_tok_stride,
+           k_off: k_off,
+           v_tok_stride: v_tok_stride,
+           v_off: v_off,
+           q_norm?: q_norm?,
+           k_norm?: k_norm?,
+           has_q_gamma?: has_q_gamma?,
+           has_k_gamma?: has_k_gamma?,
+           q_cbg?: q_cbg?,
+           k_cbg?: k_cbg?,
+           q_eps: q_eps,
+           k_eps: k_eps,
+           q_gamma_shift: q_gamma_shift,
+           k_gamma_shift: k_gamma_shift,
+           round_shift?: round_shift?,
+           has_gate?: has_gate?,
+           q_bshd?: q_bshd?,
+           kv_bshd?: kv_bshd?
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when is_integer(h_q) and h_q > 0 and is_integer(h_kv) and h_kv > 0 and
+              is_integer(d) and d > 0 and d <= 512 and
+              is_integer(rotary_dim) and rotary_dim >= 0 and rotary_dim <= d and
+              rem(rotary_dim, 2) == 0 and is_number(rope_theta) and rope_theta > 0 and
+              is_boolean(has_gate?) and is_boolean(has_pos_buf?) do
+    expected_in =
+      5 + if(has_q_gamma?, do: 1, else: 0) + if(has_k_gamma?, do: 1, else: 0) +
+        if(has_pos_buf?, do: 1, else: 0)
+
+    expected_in_place =
+      if has_gate?,
+        do: [{2, 3, :strict}, {3, 4, :strict}],
+        else: [{1, 3, :strict}, {2, 4, :strict}]
+
+    with true <- length(st.inputs) == expected_in,
+         [] <- Map.get(st, :scalar_inputs, []),
+         ^expected_in_place <- Map.get(st.spec, :in_place, []),
+         {q_out_id, gate_out_id, k_out_id, v_out_id} <-
+           (case {has_gate?, st.outputs} do
+              {true, [qo, go, ko, vo]} -> {qo, go, ko, vo}
+              {false, [qo, ko, vo]} -> {qo, nil, ko, vo}
+              _ -> :bad_outs
+            end),
+         [q_in_id, k_in_id, v_in_id, k_cache_id, v_cache_id | rest] <- st.inputs do
+      {q_gam_id, rest} = if has_q_gamma?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      {k_gam_id, rest} = if has_k_gamma?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      pos_id = if has_pos_buf?, do: hd(rest), else: nil
+
+      q_in_node = Map.fetch!(all_nodes, q_in_id)
+      k_in_node = Map.fetch!(all_nodes, k_in_id)
+      v_in_node = Map.fetch!(all_nodes, v_in_id)
+      kc_node = Map.fetch!(all_nodes, k_cache_id)
+      vc_node = Map.fetch!(all_nodes, v_cache_id)
+      qo_node = Map.fetch!(all_nodes, q_out_id)
+      ko_node = Map.fetch!(all_nodes, k_out_id)
+      vo_node = Map.fetch!(all_nodes, v_out_id)
+      dtype = q_in_node.type
+
+      pos_type_ok? =
+        is_nil(pos_id) or Map.fetch!(all_nodes, pos_id).type in [{:s, 32}, {:s, 64}]
+
+      valid? =
+        dtype in @float_types and
+          k_in_node.type == dtype and v_in_node.type == dtype and
+          kc_node.type == dtype and vc_node.type == dtype and
+          qo_node.type == dtype and ko_node.type == dtype and vo_node.type == dtype and
+          tuple_size(kc_node.shape) == 4 and vc_node.shape == kc_node.shape and
+          ko_node.shape == kc_node.shape and vo_node.shape == kc_node.shape and
+          (is_nil(gate_out_id) or
+             (Map.fetch!(all_nodes, gate_out_id).type == dtype and
+                Map.fetch!(all_nodes, gate_out_id).shape == qo_node.shape)) and
+          (is_nil(q_gam_id) or Map.fetch!(all_nodes, q_gam_id).type == dtype) and
+          (is_nil(k_gam_id) or Map.fetch!(all_nodes, k_gam_id).type == dtype) and
+          pos_type_ok? and
+          (pos_id != nil or is_integer(pos_static) or match?(%SymDim{}, pos_static))
+
+      if valid? do
+        b_dim = elem(kc_node.shape, 0)
+        cap_dim = if kv_bshd?, do: elem(kc_node.shape, 1), else: elem(kc_node.shape, 2)
+        t_dim = elem(q_in_node.shape, 1)
+
+        cap_ok? =
+          not SymDim.static_int?(cap_dim) or not SymDim.static_int?(t_dim) or
+            (pos_id == nil and not SymDim.static_int?(pos_static)) or
+            (t_dim <= cap_dim and
+               (pos_id != nil or (pos_static >= 0 and pos_static + t_dim <= cap_dim)))
+
+        if cap_ok? do
+          eb = Metal4Plan.elem_bytes(dtype)
+          kv_bytes = SymDim.mul(Types.shape_size(kc_node.shape), eb)
+          pos_is_s32? = pos_id != nil and Map.fetch!(all_nodes, pos_id).type == {:s, 32}
+
+          {:ops,
+           [
+             {:qkv_post_ex,
+              %{
+                q_in_id: q_in_id,
+                k_in_id: k_in_id,
+                v_in_id: v_in_id,
+                k_cache_in_id: k_cache_id,
+                v_cache_in_id: v_cache_id,
+                q_gam_id: q_gam_id,
+                k_gam_id: k_gam_id,
+                pos_id: pos_id,
+                q_out_id: q_out_id,
+                gate_out_id: gate_out_id,
+                k_cache_out_id: k_out_id,
+                v_cache_out_id: v_out_id,
+                type: dtype,
+                b: b_dim,
+                t: t_dim,
+                h_q: h_q,
+                h_kv: h_kv,
+                d: d,
+                rotary_dim: rotary_dim,
+                rope_theta: rope_theta * 1.0,
+                rope_scale: rope_scale * 1.0,
+                traditional?: traditional?,
+                capacity: cap_dim,
+                kv_bytes: kv_bytes,
+                pos_static: pos_static,
+                pos_is_s32?: pos_is_s32?,
+                q_tok_stride: q_tok_stride,
+                q_off: q_off,
+                q_head_stride: q_head_stride,
+                k_tok_stride: k_tok_stride,
+                k_off: k_off,
+                v_tok_stride: v_tok_stride,
+                v_off: v_off,
+                q_norm?: q_norm?,
+                k_norm?: k_norm?,
+                q_cbg?: q_cbg? and dtype in [{:bf, 16}, {:f, 16}],
+                k_cbg?: k_cbg? and dtype in [{:bf, 16}, {:f, 16}],
+                q_eps: q_eps * 1.0,
+                k_eps: k_eps * 1.0,
+                q_gamma_shift: q_gamma_shift * 1.0,
+                k_gamma_shift: k_gamma_shift * 1.0,
+                round_shift?: round_shift?,
+                has_gate?: has_gate?,
+                q_bshd?: q_bshd?,
+                kv_bshd?: kv_bshd?
+              }}
+           ]}
+        else
+          :unsupported
+        end
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
+         :flash_gqa,
+         %{
+           h_q: h_q,
+           h_kv: h_kv,
+           d: d,
+           scale: scale,
+           q_bshd?: q_bshd?,
+           kv_bshd?: kv_bshd?,
+           causal?: causal?,
+           pos_static: pos_static,
+           has_pos_buf?: has_pos_buf?,
+           has_vis_pos?: has_vis_pos?,
+           sparse?: sparse?,
+           has_mask?: has_mask?,
+           mask_batched?: mask_batched?,
+           has_gate?: has_gate?,
+           gate_native?: gate_native?,
+           zero_on_empty?: zero_on_empty?
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when is_integer(h_q) and h_q > 0 and is_integer(h_kv) and h_kv > 0 and
+              rem(h_q, h_kv) == 0 and div(h_q, h_kv) <= 16 and
+              is_integer(d) and d > 0 and d <= 256 and
+              not (sparse? and has_mask?) do
+    expected_in =
+      3 + if(has_pos_buf?, do: 1, else: 0) + if(sparse?, do: 1, else: 0) +
+        if(has_mask?, do: 1, else: 0) + if(has_gate?, do: 1, else: 0)
+
+    with true <- length(st.inputs) == expected_in,
+         [out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [] <- Map.get(st.spec, :in_place, []),
+         [q_id, k_id, v_id | rest] <- st.inputs do
+      {pos_id, rest} = if has_pos_buf?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      {sel_id, rest} = if sparse?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      {mask_id, rest} = if has_mask?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      gate_id = if has_gate?, do: hd(rest), else: nil
+
+      q_node = Map.fetch!(all_nodes, q_id)
+      k_node = Map.fetch!(all_nodes, k_id)
+      v_node = Map.fetch!(all_nodes, v_id)
+      o_node = Map.fetch!(all_nodes, out_id)
+      dtype = q_node.type
+
+      valid? =
+        dtype in @float_types and
+          k_node.type == dtype and v_node.type == dtype and o_node.type == dtype and
+          tuple_size(q_node.shape) == 4 and tuple_size(k_node.shape) == 4 and
+          v_node.shape == k_node.shape and o_node.shape == q_node.shape and
+          (is_nil(pos_id) or Map.fetch!(all_nodes, pos_id).type in [{:s, 32}, {:s, 64}]) and
+          (is_nil(sel_id) or
+             (Map.fetch!(all_nodes, sel_id).type in [{:u, 32}, {:s, 32}] and
+                tuple_size(Map.fetch!(all_nodes, sel_id).shape) == 3)) and
+          (is_nil(mask_id) or Map.fetch!(all_nodes, mask_id).type == {:u, 8}) and
+          (is_nil(gate_id) or
+             (Map.fetch!(all_nodes, gate_id).type == dtype and
+                Map.fetch!(all_nodes, gate_id).shape == q_node.shape)) and
+          (pos_id != nil or is_integer(pos_static) or match?(%SymDim{}, pos_static))
+
+      if valid? do
+        b_dim = elem(q_node.shape, 0)
+        s_q_dim = if q_bshd?, do: elem(q_node.shape, 1), else: elem(q_node.shape, 2)
+        cap_dim = if kv_bshd?, do: elem(k_node.shape, 1), else: elem(k_node.shape, 2)
+        sel_len_dim = if sel_id != nil, do: elem(Map.fetch!(all_nodes, sel_id).shape, 2), else: 0
+        pos_is_s32? = pos_id != nil and Map.fetch!(all_nodes, pos_id).type == {:s, 32}
+
+        {:ops,
+         [
+           {:flash_gqa,
+            %{
+              q_id: q_id,
+              k_id: k_id,
+              v_id: v_id,
+              pos_id: pos_id,
+              sel_id: sel_id,
+              mask_id: mask_id,
+              gate_id: gate_id,
+              out_id: out_id,
+              type: dtype,
+              b: b_dim,
+              h_q: h_q,
+              h_kv: h_kv,
+              s_q: s_q_dim,
+              capacity: cap_dim,
+              d: d,
+              scale: scale * 1.0,
+              q_bshd?: q_bshd?,
+              kv_bshd?: kv_bshd?,
+              causal?: causal?,
+              pos_static: pos_static,
+              has_pos_buf?: pos_id != nil,
+              pos_is_s32?: pos_is_s32?,
+              has_vis_pos?: has_vis_pos?,
+              sparse?: sparse?,
+              sel_len: sel_len_dim,
+              has_mask?: has_mask?,
+              mask_batched?: mask_batched?,
+              has_gate?: has_gate?,
+              gate_native?: gate_native?,
+              zero_on_empty?: zero_on_empty?
             }}
          ]}
       else

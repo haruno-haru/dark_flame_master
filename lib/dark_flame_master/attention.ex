@@ -1,0 +1,1080 @@
+defmodule DarkFlameMaster.Attention do
+  @moduledoc """
+  Parameterized attention and QKV post-processing primitives with native Metal 4 kernels
+  and pure `Nx` fallbacks.
+  """
+
+  import Nx.Defn, only: [deftransform: 2]
+
+  alias DarkFlameMaster.CustomKernel.Builtin
+
+  @float_types [{:bf, 16}, {:f, 16}, {:f, 32}]
+  @pos_types [{:s, 32}, {:s, 64}]
+  @sel_types [{:u, 32}, {:s, 32}]
+
+  @doc """
+  Fused QKV post-processing with optional strided slicing, per-head Q/K RMSNorm,
+  partial rotary embeddings, interleaved output-gate splitting, and rolling KV cache append.
+
+  ## Shapes
+
+    * `q_in`, `k_in`, `v_in` - `{B, T, P}` (packed or separate projections) or rank-4
+      `{B, T, H_q, q_head_stride}` / `{B, T, H_kv, D}` tensors of matching dtype
+      (`:bf16`, `:f16`, or `:f32`)
+    * `k_cache`, `v_cache` - `{B, H_kv, C, D}` (`kv_layout: :bhsd`, default) or
+      `{B, C, H_kv, D}` (`kv_layout: :bshd`), donated in-place when unique
+
+  ## Options
+
+    * `:num_heads` - number of query heads `H_q` (inferred when `q_in` is rank-4)
+    * `:rotary_dim` - rotary channels `0 <= rotary_dim <= D` (even, default `0`)
+    * `:rope_theta` - rotary base `> 0.0` (default `10_000.0`)
+    * `:rope_scale` - rotary position scale (default `1.0`)
+    * `:traditional` - adjacent-pair RoPE when `true`, split-half when `false` (default `false`)
+    * `:pos` - token start offset: non-negative integer or scalar `:s64`/`:s32` tensor (default `0`)
+    * `:q_norm`, `:k_norm` - enable per-head RMSNorm (default `true` when corresponding gamma is given, else `false`)
+    * `:q_gamma`, `:k_gamma` - optional `{D}` RMSNorm weights matching `q_in.type`
+    * `:eps`, `:q_eps`, `:k_eps` - non-negative RMSNorm epsilons (default `1.0e-6`)
+    * `:cast_before_gamma`, `:q_cast_before_gamma`, `:k_cast_before_gamma` - round normalized
+      values to input dtype before multiplying gamma (default `true`)
+    * `:q_gamma_shift`, `:k_gamma_shift` - additive shift applied to gamma (default `0.0`)
+    * `:round_shift` - round shifted gamma to input dtype before multiplying (default `false`)
+    * `:interleaved_gate` - split interleaved `(q: D, gate: D)` per head (default `false`)
+    * `:q_head_stride` - per-head element stride in `q_in` (default `2 * D` if gated else `D`)
+    * `:q_off`, `:k_off`, `:v_off` - per-token starting element offsets in `q_in`/`k_in`/`v_in` (default `0`)
+    * `:q_layout` - output layout for `q_out` (and `gate_out`): `:bhsd` (default) or `:bshd`
+    * `:kv_layout` - cache layout for `k_cache`/`v_cache`: `:bhsd` (default) or `:bshd`
+
+  Returns `{q_out, k_cache_out, v_cache_out}` when `:interleaved_gate` is `false`, or
+  `{q_out, gate_out, k_cache_out, v_cache_out}` when `:interleaved_gate` is `true`.
+  """
+  deftransform qkv_post_ex(q_in, k_in, v_in, k_cache, v_cache, opts \\ []) do
+    do_qkv_post_ex(q_in, k_in, v_in, k_cache, v_cache, opts)
+  end
+
+  @doc """
+  General grouped-query FlashAttention (`D <= 256`, `H_q / H_kv <= 16`) supporting
+  dense causal/full attention, block-sparse token-index lists, dynamic positions,
+  and optional fused output gating.
+
+  ## Shapes
+
+    * `q` - `{B, H_q, S_q, D}` (`q_layout: :bhsd`, default) or `{B, S_q, H_q, D}` (`:bshd`)
+    * `k_cache`, `v_cache` - `{B, H_kv, C, D}` (`kv_layout: :bhsd`, default) or
+      `{B, C, H_kv, D}` (`:bshd`)
+    * `pos` - `nil`, non-negative integer, or scalar `:s64`/`:s32` tensor giving the starting
+      cache position of `q[0]`
+    * `sel_idx` - `nil` for dense attention, or `{B, S_q, M_sel}` `:u32`/`:s32` tensor of
+      selected key positions (`0xFFFFFFFF` or out-of-range entries are masked)
+
+  ## Options
+
+    * `:scale` - attention logit scale (default `D ** -0.5`)
+    * `:causal` - causal upper bound `pos + sq` per query (default `true`)
+    * `:q_layout` - `:bhsd` (default) or `:bshd`
+    * `:kv_layout` - `:bhsd` (default) or `:bshd`
+    * `:mask` - optional `{C}` or `{B, C}` `:u8` key validity mask (mutually exclusive with `sel_idx`)
+    * `:gate` - optional output gate matching `q.shape` (or `{B, S_q, H_q * D}` when `q_layout: :bshd`)
+    * `:gate_activation` - `:sigmoid_native` (default) or `:sigmoid`
+    * `:zero_on_empty` - emit `0.0` instead of `NaN` when a query has no valid keys (default `true`)
+  """
+  deftransform flash_gqa(q, k_cache, v_cache, pos, sel_idx \\ nil, opts \\ []) do
+    do_flash_gqa(q, k_cache, v_cache, pos, sel_idx, opts)
+  end
+
+  @doc false
+  def do_qkv_post_ex(
+        %Nx.Tensor{} = q_in,
+        %Nx.Tensor{} = k_in,
+        %Nx.Tensor{} = v_in,
+        %Nx.Tensor{} = k_cache,
+        %Nx.Tensor{} = v_cache,
+        opts
+      )
+      when is_list(opts) do
+    opts =
+      Keyword.validate!(opts,
+        num_heads: nil,
+        rotary_dim: 0,
+        rope_theta: 10_000.0,
+        rope_scale: 1.0,
+        traditional: false,
+        pos: 0,
+        q_norm: nil,
+        k_norm: nil,
+        q_gamma: nil,
+        k_gamma: nil,
+        eps: 1.0e-6,
+        q_eps: nil,
+        k_eps: nil,
+        cast_before_gamma: true,
+        q_cast_before_gamma: nil,
+        k_cast_before_gamma: nil,
+        q_gamma_shift: 0.0,
+        k_gamma_shift: 0.0,
+        round_shift: false,
+        interleaved_gate: false,
+        q_head_stride: nil,
+        q_off: 0,
+        k_off: 0,
+        v_off: 0,
+        q_layout: :bhsd,
+        kv_layout: :bhsd
+      )
+
+    dtype = q_in.type
+
+    unless dtype in @float_types and k_in.type == dtype and v_in.type == dtype and
+             k_cache.type == dtype and v_cache.type == dtype do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 requires matching :bf16, :f16, or :f32 tensors"
+    end
+
+    q_layout = Keyword.fetch!(opts, :q_layout)
+    kv_layout = Keyword.fetch!(opts, :kv_layout)
+
+    unless q_layout in [:bhsd, :bshd] and kv_layout in [:bhsd, :bshd] do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 :q_layout and :kv_layout must be :bhsd or :bshd"
+    end
+
+    unless tuple_size(k_cache.shape) == 4 and v_cache.shape == k_cache.shape do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 requires matching rank-4 k_cache and v_cache, got #{inspect(k_cache.shape)} and #{inspect(v_cache.shape)}"
+    end
+
+    {b, h_kv, cap, d} =
+      case kv_layout do
+        :bhsd ->
+          k_cache.shape
+
+        :bshd ->
+          {elem(k_cache.shape, 0), elem(k_cache.shape, 2), elem(k_cache.shape, 1),
+           elem(k_cache.shape, 3)}
+      end
+
+    if b <= 0 or h_kv <= 0 or cap <= 0 or d <= 0 or d > 512 do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 invalid cache dimensions B=#{b}, H_kv=#{h_kv}, C=#{cap}, D=#{d}"
+    end
+
+    has_gate? = Keyword.fetch!(opts, :interleaved_gate)
+
+    unless is_boolean(has_gate?) do
+      raise ArgumentError, "Attention.qkv_post_ex/6 :interleaved_gate must be a boolean"
+    end
+
+    min_q_hs = if has_gate?, do: 2 * d, else: d
+    q_head_stride = Keyword.get(opts, :q_head_stride) || min_q_hs
+
+    unless is_integer(q_head_stride) and q_head_stride >= min_q_hs do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 :q_head_stride must be >= #{min_q_hs}, got #{inspect(q_head_stride)}"
+    end
+
+    {b_q, t, h_q, q_tok_stride} =
+      parse_q_input_shape!(q_in.shape, Keyword.get(opts, :num_heads), q_head_stride)
+
+    if b_q != b or t <= 0 do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 q_in batch/seq mismatch with cache batch #{b}, got #{inspect(q_in.shape)}"
+    end
+
+    k_tok_stride = parse_kv_input_shape!(k_in.shape, b, t, h_kv, d, :k_in)
+    v_tok_stride = parse_kv_input_shape!(v_in.shape, b, t, h_kv, d, :v_in)
+
+    q_off = Keyword.fetch!(opts, :q_off)
+    k_off = Keyword.fetch!(opts, :k_off)
+    v_off = Keyword.fetch!(opts, :v_off)
+
+    unless is_integer(q_off) and q_off >= 0 and q_off + h_q * q_head_stride <= q_tok_stride and
+             is_integer(k_off) and k_off >= 0 and k_off + h_kv * d <= k_tok_stride and
+             is_integer(v_off) and v_off >= 0 and v_off + h_kv * d <= v_tok_stride do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 offsets out of bounds for projection strides"
+    end
+
+    rotary_dim = Keyword.fetch!(opts, :rotary_dim)
+    rope_theta = Keyword.fetch!(opts, :rope_theta)
+    rope_scale = Keyword.fetch!(opts, :rope_scale)
+    traditional? = Keyword.fetch!(opts, :traditional)
+
+    unless is_integer(rotary_dim) and rotary_dim >= 0 and rotary_dim <= d and
+             rem(rotary_dim, 2) == 0 do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 :rotary_dim must be an even integer in 0..#{d}, got #{inspect(rotary_dim)}"
+    end
+
+    unless is_number(rope_theta) and rope_theta > 0 and is_number(rope_scale) and
+             is_boolean(traditional?) do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 invalid RoPE parameters theta=#{inspect(rope_theta)}, scale=#{inspect(rope_scale)}"
+    end
+
+    q_gamma = Keyword.fetch!(opts, :q_gamma)
+    k_gamma = Keyword.fetch!(opts, :k_gamma)
+
+    q_norm? =
+      case Keyword.fetch!(opts, :q_norm) do
+        nil ->
+          q_gamma != nil
+
+        val when is_boolean(val) ->
+          val
+
+        other ->
+          raise ArgumentError,
+                "Attention.qkv_post_ex/6 :q_norm must be boolean, got #{inspect(other)}"
+      end
+
+    k_norm? =
+      case Keyword.fetch!(opts, :k_norm) do
+        nil ->
+          k_gamma != nil
+
+        val when is_boolean(val) ->
+          val
+
+        other ->
+          raise ArgumentError,
+                "Attention.qkv_post_ex/6 :k_norm must be boolean, got #{inspect(other)}"
+      end
+
+    if q_gamma != nil do
+      unless q_norm? and match?(%Nx.Tensor{}, q_gamma) and q_gamma.shape == {d} and
+               q_gamma.type == dtype do
+        raise ArgumentError,
+              "Attention.qkv_post_ex/6 :q_gamma must be {#{d}} #{inspect(dtype)} with :q_norm enabled"
+      end
+    end
+
+    if k_gamma != nil do
+      unless k_norm? and match?(%Nx.Tensor{}, k_gamma) and k_gamma.shape == {d} and
+               k_gamma.type == dtype do
+        raise ArgumentError,
+              "Attention.qkv_post_ex/6 :k_gamma must be {#{d}} #{inspect(dtype)} with :k_norm enabled"
+      end
+    end
+
+    eps_default = Keyword.fetch!(opts, :eps)
+    q_eps = (Keyword.get(opts, :q_eps) || eps_default) * 1.0
+    k_eps = (Keyword.get(opts, :k_eps) || eps_default) * 1.0
+    cbg_default = Keyword.fetch!(opts, :cast_before_gamma)
+
+    q_cbg? =
+      if(is_nil(Keyword.get(opts, :q_cast_before_gamma)),
+        do: cbg_default,
+        else: Keyword.get(opts, :q_cast_before_gamma)
+      ) and q_gamma != nil and dtype in [{:bf, 16}, {:f, 16}]
+
+    k_cbg? =
+      if(is_nil(Keyword.get(opts, :k_cast_before_gamma)),
+        do: cbg_default,
+        else: Keyword.get(opts, :k_cast_before_gamma)
+      ) and k_gamma != nil and dtype in [{:bf, 16}, {:f, 16}]
+
+    q_gshift = Keyword.fetch!(opts, :q_gamma_shift) * 1.0
+    k_gshift = Keyword.fetch!(opts, :k_gamma_shift) * 1.0
+    round_shift? = Keyword.fetch!(opts, :round_shift)
+
+    unless q_eps >= 0.0 and k_eps >= 0.0 and is_boolean(round_shift?) do
+      raise ArgumentError, "Attention.qkv_post_ex/6 invalid norm options"
+    end
+
+    probe_tracing? =
+      match?(%Nx.Defn.Expr{}, q_in.data) and
+        Process.get(:dfm_dynamic_probe_tracing, false) == true
+
+    {pos_static, pos_tensor} =
+      parse_pos_opt!(Keyword.fetch!(opts, :pos), cap, t, :qkv_post_ex, probe_tracing?)
+
+    args =
+      [q_in, k_in, v_in, k_cache, v_cache] ++
+        if(q_gamma != nil, do: [q_gamma], else: []) ++
+        if(k_gamma != nil, do: [k_gamma], else: []) ++
+        if(pos_tensor != nil, do: [pos_tensor], else: [])
+
+    q_out_shape = if q_layout == :bshd, do: {b, t, h_q, d}, else: {b, h_q, t, d}
+    q_tmpl = Nx.template(q_out_shape, dtype)
+    k_tmpl = Nx.to_template(k_cache)
+    v_tmpl = Nx.to_template(v_cache)
+
+    {out_tmpl, in_place} =
+      if has_gate? do
+        {{q_tmpl, q_tmpl, k_tmpl, v_tmpl}, [{2, 3, :strict}, {3, 4, :strict}]}
+      else
+        {{q_tmpl, k_tmpl, v_tmpl}, [{1, 3, :strict}, {2, 4, :strict}]}
+      end
+
+    attrs = %{
+      h_q: h_q,
+      h_kv: h_kv,
+      d: d,
+      rotary_dim: rotary_dim,
+      rope_theta: rope_theta * 1.0,
+      rope_scale: rope_scale * 1.0,
+      traditional?: traditional?,
+      pos_static: pos_static,
+      has_pos_buf?: pos_tensor != nil,
+      q_tok_stride: q_tok_stride,
+      q_off: q_off,
+      q_head_stride: q_head_stride,
+      k_tok_stride: k_tok_stride,
+      k_off: k_off,
+      v_tok_stride: v_tok_stride,
+      v_off: v_off,
+      q_norm?: q_norm?,
+      k_norm?: k_norm?,
+      has_q_gamma?: q_gamma != nil,
+      has_k_gamma?: k_gamma != nil,
+      q_cbg?: q_cbg?,
+      k_cbg?: k_cbg?,
+      q_eps: q_eps,
+      k_eps: k_eps,
+      q_gamma_shift: q_gshift,
+      k_gamma_shift: k_gshift,
+      round_shift?: round_shift?,
+      has_gate?: has_gate?,
+      q_bshd?: q_layout == :bshd,
+      kv_bshd?: kv_layout == :bshd
+    }
+
+    fallback = build_qkv_post_ex_fallback(attrs)
+
+    Builtin.invoke(
+      :qkv_post_ex,
+      args,
+      out_tmpl,
+      attrs,
+      fallback: fallback,
+      in_place: in_place
+    )
+  end
+
+  @doc false
+  def do_flash_gqa(
+        %Nx.Tensor{} = q,
+        %Nx.Tensor{} = k_cache,
+        %Nx.Tensor{} = v_cache,
+        pos,
+        sel_idx,
+        opts
+      )
+      when is_list(opts) do
+    opts =
+      Keyword.validate!(opts,
+        scale: nil,
+        causal: true,
+        q_layout: :bhsd,
+        kv_layout: :bhsd,
+        mask: nil,
+        gate: nil,
+        gate_activation: :sigmoid_native,
+        zero_on_empty: true
+      )
+
+    dtype = q.type
+    q_layout = Keyword.fetch!(opts, :q_layout)
+    kv_layout = Keyword.fetch!(opts, :kv_layout)
+    causal? = Keyword.fetch!(opts, :causal)
+    mask = Keyword.fetch!(opts, :mask)
+    gate = Keyword.fetch!(opts, :gate)
+    gate_act = Keyword.fetch!(opts, :gate_activation)
+    zero_on_empty? = Keyword.fetch!(opts, :zero_on_empty)
+
+    unless dtype in @float_types and k_cache.type == dtype and v_cache.type == dtype do
+      raise ArgumentError,
+            "Attention.flash_gqa/6 requires matching :bf16, :f16, or :f32 q/k_cache/v_cache"
+    end
+
+    unless q_layout in [:bhsd, :bshd] and kv_layout in [:bhsd, :bshd] and
+             is_boolean(causal?) and is_boolean(zero_on_empty?) and
+             gate_act in [:sigmoid_native, :sigmoid] do
+      raise ArgumentError, "Attention.flash_gqa/6 invalid layout or boolean/gate options"
+    end
+
+    unless tuple_size(q.shape) == 4 and tuple_size(k_cache.shape) == 4 and
+             v_cache.shape == k_cache.shape do
+      raise ArgumentError,
+            "Attention.flash_gqa/6 requires rank-4 q, k_cache, and matching v_cache"
+    end
+
+    {b, h_q, s_q, d} =
+      case q_layout do
+        :bhsd -> q.shape
+        :bshd -> {elem(q.shape, 0), elem(q.shape, 2), elem(q.shape, 1), elem(q.shape, 3)}
+      end
+
+    {b_kv, h_kv, cap, d_kv} =
+      case kv_layout do
+        :bhsd ->
+          k_cache.shape
+
+        :bshd ->
+          {elem(k_cache.shape, 0), elem(k_cache.shape, 2), elem(k_cache.shape, 1),
+           elem(k_cache.shape, 3)}
+      end
+
+    if b != b_kv or d != d_kv or b <= 0 or h_q <= 0 or h_kv <= 0 or s_q <= 0 or cap <= 0 or
+         d <= 0 or d > 256 or rem(h_q, h_kv) != 0 or div(h_q, h_kv) > 16 do
+      raise ArgumentError,
+            "Attention.flash_gqa/6 invalid dimensions B=#{b}, H_q=#{h_q}, H_kv=#{h_kv}, S_q=#{s_q}, C=#{cap}, D=#{d}"
+    end
+
+    scale = (Keyword.get(opts, :scale) || :math.pow(d * 1.0, -0.5)) * 1.0
+
+    if sel_idx != nil and mask != nil do
+      raise ArgumentError, "Attention.flash_gqa/6 cannot specify both sel_idx and :mask"
+    end
+
+    if sel_idx != nil do
+      unless match?(%Nx.Tensor{}, sel_idx) and sel_idx.type in @sel_types and
+               tuple_size(sel_idx.shape) == 3 and
+               elem(sel_idx.shape, 0) == b and elem(sel_idx.shape, 1) == s_q and
+               elem(sel_idx.shape, 2) > 0 do
+        raise ArgumentError,
+              "Attention.flash_gqa/6 sel_idx must be {#{b}, #{s_q}, M_sel} :u32/:s32, got #{inspect(sel_idx.shape)} #{inspect(sel_idx.type)}"
+      end
+    end
+
+    mask_batched? =
+      if mask != nil do
+        unless match?(%Nx.Tensor{}, mask) and mask.type == {:u, 8} and
+                 mask.shape in [{cap}, {b, cap}] do
+          raise ArgumentError,
+                "Attention.flash_gqa/6 :mask must be {#{cap}} or {#{b}, #{cap}} :u8"
+        end
+
+        tuple_size(mask.shape) == 2
+      else
+        false
+      end
+
+    gate_tensor =
+      if gate != nil do
+        cond do
+          match?(%Nx.Tensor{}, gate) and gate.type == dtype and gate.shape == q.shape ->
+            gate
+
+          q_layout == :bshd and match?(%Nx.Tensor{}, gate) and gate.type == dtype and
+              gate.shape == {b, s_q, h_q * d} ->
+            Nx.reshape(gate, q.shape)
+
+          true ->
+            raise ArgumentError,
+                  "Attention.flash_gqa/6 :gate must match q shape #{inspect(q.shape)} and type #{inspect(dtype)}"
+        end
+      else
+        nil
+      end
+
+    {pos_static, pos_tensor, has_vis_pos?} = parse_flash_pos!(pos)
+
+    args =
+      [q, k_cache, v_cache] ++
+        if(pos_tensor != nil, do: [pos_tensor], else: []) ++
+        if(sel_idx != nil, do: [sel_idx], else: []) ++
+        if(mask != nil, do: [mask], else: []) ++
+        if(gate_tensor != nil, do: [gate_tensor], else: [])
+
+    attrs = %{
+      h_q: h_q,
+      h_kv: h_kv,
+      d: d,
+      scale: scale,
+      q_bshd?: q_layout == :bshd,
+      kv_bshd?: kv_layout == :bshd,
+      causal?: causal?,
+      pos_static: pos_static,
+      has_pos_buf?: pos_tensor != nil,
+      has_vis_pos?: has_vis_pos?,
+      sparse?: sel_idx != nil,
+      has_mask?: mask != nil,
+      mask_batched?: mask_batched?,
+      has_gate?: gate_tensor != nil,
+      gate_native?: gate_tensor != nil and gate_act == :sigmoid_native,
+      zero_on_empty?: zero_on_empty?
+    }
+
+    out_tmpl = Nx.to_template(q)
+    fallback = build_flash_gqa_fallback(attrs)
+
+    Builtin.invoke(
+      :flash_gqa,
+      args,
+      out_tmpl,
+      attrs,
+      fallback: fallback
+    )
+  end
+
+  ## Argument Validation Helpers
+
+  defp parse_q_input_shape!({b, t, p}, num_heads, q_head_stride) do
+    unless is_integer(num_heads) and num_heads > 0 do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 requires positive :num_heads when q_in is rank-3"
+    end
+
+    if p < num_heads * q_head_stride do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 q_in last dim #{p} < num_heads * q_head_stride (#{num_heads * q_head_stride})"
+    end
+
+    {b, t, num_heads, p}
+  end
+
+  defp parse_q_input_shape!({b, t, h_q, hs}, num_heads, q_head_stride) do
+    if num_heads != nil and num_heads != h_q do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 :num_heads #{num_heads} disagrees with rank-4 q_in shape {#{b}, #{t}, #{h_q}, #{hs}}"
+    end
+
+    if hs != q_head_stride do
+      raise ArgumentError,
+            "Attention.qkv_post_ex/6 rank-4 q_in last dim #{hs} != q_head_stride #{q_head_stride}"
+    end
+
+    {b, t, h_q, h_q * hs}
+  end
+
+  defp parse_q_input_shape!(shape, _num_heads, _q_head_stride) do
+    raise ArgumentError,
+          "Attention.qkv_post_ex/6 requires rank-3 or rank-4 q_in, got #{inspect(shape)}"
+  end
+
+  defp parse_kv_input_shape!({b, t, p}, b, t, h_kv, d, _label) when p >= h_kv * d, do: p
+
+  defp parse_kv_input_shape!({b, t, h_kv, d}, b, t, h_kv, d, _label), do: h_kv * d
+
+  defp parse_kv_input_shape!(shape, b, t, h_kv, d, label) do
+    raise ArgumentError,
+          "Attention.qkv_post_ex/6 invalid #{label} shape #{inspect(shape)} for B=#{b}, T=#{t}, H_kv=#{h_kv}, D=#{d}"
+  end
+
+  defp parse_pos_opt!(pos, _cap, _t, _op, true) when is_integer(pos) and pos >= 0 do
+    {pos, nil}
+  end
+
+  defp parse_pos_opt!(pos, cap, t, _op, false)
+       when is_integer(pos) and pos >= 0 and pos + t <= cap do
+    {pos, nil}
+  end
+
+  defp parse_pos_opt!(%Nx.Tensor{shape: {}, type: type} = pos, _cap, _t, _op, _tracing?)
+       when type in @pos_types do
+    {0, pos}
+  end
+
+  defp parse_pos_opt!(pos, cap, t, op, _tracing?) do
+    raise ArgumentError,
+          "Attention.#{op} :pos must be an integer in 0..#{max(cap - t, 0)} or a scalar :s64/:s32 tensor, got #{inspect(pos)}"
+  end
+
+  defp parse_flash_pos!(nil), do: {0, nil, false}
+
+  defp parse_flash_pos!(pos) when is_integer(pos) and pos >= 0 do
+    {pos, nil, true}
+  end
+
+  defp parse_flash_pos!(%Nx.Tensor{shape: {}, type: type} = pos) when type in @pos_types do
+    {0, pos, true}
+  end
+
+  defp parse_flash_pos!(pos) do
+    raise ArgumentError,
+          "Attention.flash_gqa/6 pos must be nil, a non-negative integer, or a scalar :s64/:s32 tensor, got #{inspect(pos)}"
+  end
+
+  ## Pure-Nx Fallbacks
+
+  defp build_qkv_post_ex_fallback(a) do
+    arity =
+      5 + if(a.has_q_gamma?, do: 1, else: 0) + if(a.has_k_gamma?, do: 1, else: 0) +
+        if(a.has_pos_buf?, do: 1, else: 0)
+
+    make_variadic_fn(arity, fn all_args ->
+      [q_in, k_in, v_in, k_cache, v_cache | rest] = all_args
+      {q_gamma, rest} = if a.has_q_gamma?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      {k_gamma, rest} = if a.has_k_gamma?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      pos_t = if a.has_pos_buf?, do: hd(rest), else: nil
+
+      qkv_post_ex_fallback(q_in, k_in, v_in, k_cache, v_cache, q_gamma, k_gamma, pos_t, a)
+    end)
+  end
+
+  defp qkv_post_ex_fallback(q_in, k_in, v_in, k_cache, v_cache, q_gamma, k_gamma, pos_t, a) do
+    dtype = q_in.type
+    b = elem(k_cache.shape, 0)
+    t = elem(q_in.shape, 1)
+    h_q = a.h_q
+    h_kv = a.h_kv
+    d = a.d
+    cap = if a.kv_bshd?, do: elem(k_cache.shape, 1), else: elem(k_cache.shape, 2)
+
+    q_flat = Nx.reshape(q_in, {b, t, a.q_tok_stride})
+    k_flat = Nx.reshape(k_in, {b, t, a.k_tok_stride})
+    v_flat = Nx.reshape(v_in, {b, t, a.v_tok_stride})
+
+    q_blk =
+      q_flat
+      |> Nx.slice([0, 0, a.q_off], [b, t, h_q * a.q_head_stride])
+      |> Nx.reshape({b, t, h_q, a.q_head_stride})
+
+    q_raw = Nx.slice(q_blk, [0, 0, 0, 0], [b, t, h_q, d])
+
+    gate_raw =
+      if a.has_gate? do
+        Nx.slice(q_blk, [0, 0, 0, d], [b, t, h_q, d])
+      else
+        nil
+      end
+
+    k_raw =
+      k_flat
+      |> Nx.slice([0, 0, a.k_off], [b, t, h_kv * d])
+      |> Nx.reshape({b, t, h_kv, d})
+
+    v_raw =
+      v_flat
+      |> Nx.slice([0, 0, a.v_off], [b, t, h_kv * d])
+      |> Nx.reshape({b, t, h_kv, d})
+
+    q_normed =
+      if a.q_norm? do
+        rms_norm_last(q_raw, q_gamma, a.q_eps, a.q_cbg?, a.q_gamma_shift, a.round_shift?, dtype)
+      else
+        q_raw
+      end
+
+    k_normed =
+      if a.k_norm? do
+        rms_norm_last(k_raw, k_gamma, a.k_eps, a.k_cbg?, a.k_gamma_shift, a.round_shift?, dtype)
+      else
+        k_raw
+      end
+
+    base_pos =
+      if pos_t != nil do
+        Nx.as_type(pos_t, :s64)
+      else
+        Nx.tensor(a.pos_static, type: :s64)
+      end
+
+    positions = Nx.add(base_pos, Nx.iota({t}, type: :s64))
+
+    q_rot =
+      apply_partial_rope(
+        q_normed,
+        positions,
+        a.rotary_dim,
+        a.rope_theta,
+        a.rope_scale,
+        a.traditional?,
+        dtype
+      )
+
+    k_rot =
+      apply_partial_rope(
+        k_normed,
+        positions,
+        a.rotary_dim,
+        a.rope_theta,
+        a.rope_scale,
+        a.traditional?,
+        dtype
+      )
+
+    q_out = if a.q_bshd?, do: q_rot, else: Nx.transpose(q_rot, axes: [0, 2, 1, 3])
+
+    {k_new_lay, v_new_lay, seq_axis} =
+      if a.kv_bshd? do
+        {k_rot, v_raw, 1}
+      else
+        {Nx.transpose(k_rot, axes: [0, 2, 1, 3]), Nx.transpose(v_raw, axes: [0, 2, 1, 3]), 2}
+      end
+
+    k_cache_out = scatter_kv_cache(k_cache, k_new_lay, base_pos, t, cap, seq_axis)
+    v_cache_out = scatter_kv_cache(v_cache, v_new_lay, base_pos, t, cap, seq_axis)
+
+    if a.has_gate? do
+      gate_out = if a.q_bshd?, do: gate_raw, else: Nx.transpose(gate_raw, axes: [0, 2, 1, 3])
+      {q_out, gate_out, k_cache_out, v_cache_out}
+    else
+      {q_out, k_cache_out, v_cache_out}
+    end
+  end
+
+  defp rms_norm_last(x, gamma, eps, cbg?, gamma_shift, round_shift?, dtype) do
+    xf = Nx.as_type(x, :f32)
+    mean_sq = Nx.mean(Nx.multiply(xf, xf), axes: [-1], keep_axes: true)
+    nv = Nx.multiply(xf, Nx.rsqrt(Nx.add(mean_sq, Nx.tensor(eps, type: :f32))))
+
+    nv =
+      if gamma != nil do
+        nv = if cbg?, do: nv |> Nx.as_type(dtype) |> Nx.as_type(:f32), else: nv
+        gf = Nx.as_type(gamma, :f32)
+
+        gf =
+          if gamma_shift != 0.0 do
+            s = Nx.add(gf, Nx.tensor(gamma_shift, type: :f32))
+            if round_shift?, do: s |> Nx.as_type(dtype) |> Nx.as_type(:f32), else: s
+          else
+            gf
+          end
+
+        Nx.multiply(nv, gf)
+      else
+        nv
+      end
+
+    Nx.as_type(nv, dtype)
+  end
+
+  defp apply_partial_rope(x, _positions, 0, _theta, _scale, _traditional?, _dtype), do: x
+
+  defp apply_partial_rope(x, positions, rotary_dim, theta, scale, traditional?, dtype) do
+    {b, t, h, d} = x.shape
+    half = div(rotary_dim, 2)
+    x_rot = Nx.slice(x, [0, 0, 0, 0], [b, t, h, rotary_dim]) |> Nx.as_type(:f32)
+
+    # inv_freq[i] = theta^(-2*i / rotary_dim) = 2^(-log2(theta) * 2*i / rotary_dim)
+    log2_theta = :math.log2(theta)
+    i_vec = Nx.iota({half}, type: :f32)
+
+    inv_freq =
+      Nx.exp(
+        Nx.multiply(
+          Nx.tensor(-log2_theta * :math.log(2.0) * 2.0 / rotary_dim, type: :f32),
+          i_vec
+        )
+      )
+
+    pos_f = Nx.multiply(Nx.as_type(positions, :f32), Nx.tensor(scale, type: :f32))
+    angles = Nx.multiply(Nx.reshape(pos_f, {1, t, 1, 1}), Nx.reshape(inv_freq, {1, 1, 1, half}))
+    cos_a = Nx.cos(angles)
+    sin_a = Nx.sin(angles)
+
+    rot_out =
+      if traditional? do
+        pairs = Nx.reshape(x_rot, {b, t, h, half, 2})
+        x1 = Nx.squeeze(Nx.slice_along_axis(pairs, 0, 1, axis: 4), axes: [4])
+        x2 = Nx.squeeze(Nx.slice_along_axis(pairs, 1, 1, axis: 4), axes: [4])
+        y1 = Nx.subtract(Nx.multiply(x1, cos_a), Nx.multiply(x2, sin_a))
+        y2 = Nx.add(Nx.multiply(x2, cos_a), Nx.multiply(x1, sin_a))
+
+        Nx.stack([y1, y2], axis: 4)
+        |> Nx.reshape({b, t, h, rotary_dim})
+        |> Nx.as_type(dtype)
+      else
+        x1 = Nx.slice(x_rot, [0, 0, 0, 0], [b, t, h, half])
+        x2 = Nx.slice(x_rot, [0, 0, 0, half], [b, t, h, half])
+        y1 = Nx.subtract(Nx.multiply(x1, cos_a), Nx.multiply(x2, sin_a))
+        y2 = Nx.add(Nx.multiply(x2, cos_a), Nx.multiply(x1, sin_a))
+        Nx.concatenate([y1, y2], axis: 3) |> Nx.as_type(dtype)
+      end
+
+    if rotary_dim == d do
+      rot_out
+    else
+      x_pass = Nx.slice(x, [0, 0, 0, rotary_dim], [b, t, h, d - rotary_dim])
+      Nx.concatenate([rot_out, x_pass], axis: 3)
+    end
+  end
+
+  defp scatter_kv_cache(cache, _slice, _base_pos, 0, _cap, _seq_axis), do: cache
+
+  defp scatter_kv_cache(cache, slice, base_pos, t, cap, seq_axis) do
+    c_idx = Nx.iota({cap}, type: :s64)
+    rel = Nx.subtract(c_idx, base_pos)
+    in_range = Nx.logical_and(Nx.greater_equal(rel, 0), Nx.less(rel, t))
+    clamped = Nx.clip(rel, 0, max(t - 1, 0))
+    gathered = Nx.take(slice, clamped, axis: seq_axis)
+
+    mask_shape =
+      if seq_axis == 1 do
+        {1, cap, 1, 1}
+      else
+        {1, 1, cap, 1}
+      end
+
+    Nx.select(Nx.broadcast(Nx.reshape(in_range, mask_shape), cache.shape), gathered, cache)
+  end
+
+  defp build_flash_gqa_fallback(a) do
+    arity =
+      3 + if(a.has_pos_buf?, do: 1, else: 0) + if(a.sparse?, do: 1, else: 0) +
+        if(a.has_mask?, do: 1, else: 0) + if(a.has_gate?, do: 1, else: 0)
+
+    make_variadic_fn(arity, fn all_args ->
+      [q, k_cache, v_cache | rest] = all_args
+      {pos_t, rest} = if a.has_pos_buf?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      {sel_idx, rest} = if a.sparse?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      {mask, rest} = if a.has_mask?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      gate = if a.has_gate?, do: hd(rest), else: nil
+
+      flash_gqa_fallback(q, k_cache, v_cache, pos_t, sel_idx, mask, gate, a)
+    end)
+  end
+
+  defp flash_gqa_fallback(q, k_cache, v_cache, pos_t, sel_idx, mask, gate, a) do
+    dtype = q.type
+    b = elem(q.shape, 0)
+    h_q = a.h_q
+    h_kv = a.h_kv
+    g = div(h_q, h_kv)
+    s_q = if a.q_bshd?, do: elem(q.shape, 1), else: elem(q.shape, 2)
+    cap = if a.kv_bshd?, do: elem(k_cache.shape, 1), else: elem(k_cache.shape, 2)
+    d = a.d
+    sel_len = if sel_idx != nil, do: elem(sel_idx.shape, 2), else: 0
+
+    q_bhsd = if(a.q_bshd?, do: Nx.transpose(q, axes: [0, 2, 1, 3]), else: q) |> Nx.as_type(:f32)
+
+    k_bhsd =
+      if(a.kv_bshd?, do: Nx.transpose(k_cache, axes: [0, 2, 1, 3]), else: k_cache)
+      |> Nx.as_type(:f32)
+
+    v_bhsd =
+      if(a.kv_bshd?, do: Nx.transpose(v_cache, axes: [0, 2, 1, 3]), else: v_cache)
+      |> Nx.as_type(:f32)
+
+    base_pos =
+      if pos_t != nil do
+        Nx.as_type(pos_t, :s64)
+      else
+        Nx.tensor(a.pos_static, type: :s64)
+      end
+
+    base_pos_clamped = Nx.clip(base_pos, -(s_q + 1), cap)
+
+    vis_per_q =
+      cond do
+        a.causal? ->
+          lim = Nx.add(Nx.add(base_pos_clamped, Nx.iota({s_q}, type: :s64)), 1)
+          Nx.clip(lim, 0, cap)
+
+        a.has_pos_buf? or a.has_vis_pos? ->
+          lim = Nx.clip(Nx.add(base_pos_clamped, s_q), 0, cap)
+          Nx.broadcast(lim, {s_q})
+
+        true ->
+          Nx.broadcast(Nx.tensor(cap, type: :s64), {s_q})
+      end
+
+    scale_t = Nx.tensor(a.scale, type: :f32)
+
+    out_bhsd_f32 =
+      if a.sparse? do
+        # Cast to :u32 then :s64 so 0xFFFFFFFF and negative s32 map to large positive >= cap
+        raw_u32 = Nx.as_type(sel_idx, :u32) |> Nx.as_type(:s64)
+        vis_b = Nx.reshape(vis_per_q, {1, s_q, 1})
+
+        valid_sel =
+          Nx.logical_and(
+            Nx.not_equal(raw_u32, Nx.tensor(0xFFFFFFFF, type: :s64)),
+            Nx.logical_and(Nx.less(raw_u32, vis_b), Nx.less(raw_u32, cap))
+          )
+
+        safe_idx = Nx.select(valid_sel, raw_u32, 0)
+
+        # Vectorized batched gather without host B-unrolling (dynamic :b safe)
+        b_offs = Nx.multiply(Nx.iota({b, 1, 1}, type: :s64), cap)
+        flat_idx = Nx.add(safe_idx, b_offs)
+
+        k_flat =
+          k_bhsd
+          |> Nx.transpose(axes: [0, 2, 1, 3])
+          |> Nx.reshape({b * cap, h_kv, d})
+
+        v_flat =
+          v_bhsd
+          |> Nx.transpose(axes: [0, 2, 1, 3])
+          |> Nx.reshape({b * cap, h_kv, d})
+
+        k_sel_kv =
+          Nx.take(k_flat, flat_idx, axis: 0)
+          |> Nx.transpose(axes: [0, 3, 1, 2, 4])
+
+        v_sel_kv =
+          Nx.take(v_flat, flat_idx, axis: 0)
+          |> Nx.transpose(axes: [0, 3, 1, 2, 4])
+
+        k_sel = repeat_kv_heads_5d(k_sel_kv, b, h_kv, g, s_q, sel_len, d)
+        v_sel = repeat_kv_heads_5d(v_sel_kv, b, h_kv, g, s_q, sel_len, d)
+
+        scores =
+          Nx.sum(
+            Nx.multiply(Nx.reshape(q_bhsd, {b, h_q, s_q, 1, d}), k_sel),
+            axes: [-1]
+          )
+          |> Nx.multiply(scale_t)
+
+        valid_4d =
+          Nx.broadcast(Nx.reshape(valid_sel, {b, 1, s_q, sel_len}), {b, h_q, s_q, sel_len})
+
+        probs = masked_softmax_last(scores, valid_4d, a.zero_on_empty?)
+        v_masked = Nx.select(Nx.broadcast(Nx.new_axis(valid_4d, -1), v_sel.shape), v_sel, 0.0)
+        Nx.sum(Nx.multiply(Nx.new_axis(probs, -1), v_masked), axes: [-2])
+      else
+        k_idx = Nx.reshape(Nx.iota({cap}, type: :s64), {1, 1, 1, cap})
+        vis_4d = Nx.reshape(vis_per_q, {1, 1, s_q, 1})
+        valid = Nx.less(k_idx, vis_4d)
+
+        valid =
+          if a.has_mask? do
+            m_shape = if a.mask_batched?, do: {b, 1, 1, cap}, else: {1, 1, 1, cap}
+            Nx.logical_and(valid, Nx.not_equal(Nx.reshape(mask, m_shape), 0))
+          else
+            valid
+          end
+
+        b_m = elem(valid.shape, 0)
+        any_valid_kv = valid |> Nx.any(axes: [2]) |> Nx.reshape({b_m, 1, cap, 1})
+        k_safe = Nx.select(Nx.broadcast(any_valid_kv, k_bhsd.shape), k_bhsd, 0.0)
+        k_exp = repeat_kv_heads_4d(k_safe, b, h_kv, g, cap, d)
+        v_exp = repeat_kv_heads_4d(v_bhsd, b, h_kv, g, cap, d)
+
+        scores =
+          Nx.dot(q_bhsd, [3], [0, 1], k_exp, [3], [0, 1])
+          |> Nx.multiply(scale_t)
+
+        valid_4d = Nx.broadcast(valid, {b, h_q, s_q, cap})
+        probs = masked_softmax_last(scores, valid_4d, a.zero_on_empty?)
+
+        # Exact per-query V masking in 4D so masked/causal future NaN/Inf V rows never poison earlier queries
+        v_is_nan = Nx.is_nan(v_exp)
+        v_is_inf = Nx.is_infinity(v_exp)
+        v_finite = Nx.select(Nx.logical_or(v_is_nan, v_is_inf), 0.0, v_exp)
+        probs_clean = Nx.select(Nx.is_nan(probs), 0.0, probs)
+        out_finite = Nx.dot(probs_clean, [3], [0, 1], v_finite, [2], [0, 1])
+
+        valid_f = Nx.as_type(valid_4d, :f32)
+        vis_pos_p = Nx.as_type(Nx.logical_and(valid_4d, Nx.greater(probs_clean, 0.0)), :f32)
+        vis_zero_p = Nx.as_type(Nx.logical_and(valid_4d, Nx.equal(probs_clean, 0.0)), :f32)
+
+        has_vis_nan =
+          Nx.dot(valid_f, [3], [0, 1], Nx.as_type(v_is_nan, :f32), [2], [0, 1])
+          |> Nx.greater(0.0)
+
+        pos_inf_v = Nx.logical_and(v_is_inf, Nx.greater(v_exp, 0.0))
+        neg_inf_v = Nx.logical_and(v_is_inf, Nx.less(v_exp, 0.0))
+
+        vis_pos_inf =
+          Nx.dot(vis_pos_p, [3], [0, 1], Nx.as_type(pos_inf_v, :f32), [2], [0, 1])
+          |> Nx.greater(0.0)
+
+        vis_neg_inf =
+          Nx.dot(vis_pos_p, [3], [0, 1], Nx.as_type(neg_inf_v, :f32), [2], [0, 1])
+          |> Nx.greater(0.0)
+
+        vis_zero_times_inf =
+          Nx.dot(vis_zero_p, [3], [0, 1], Nx.as_type(v_is_inf, :f32), [2], [0, 1])
+          |> Nx.greater(0.0)
+
+        row_p_nan =
+          Nx.any(Nx.is_nan(probs), axes: [-1], keep_axes: true)
+          |> Nx.broadcast(out_finite.shape)
+
+        out_is_nan =
+          has_vis_nan
+          |> Nx.logical_or(vis_zero_times_inf)
+          |> Nx.logical_or(row_p_nan)
+          |> Nx.logical_or(Nx.logical_and(vis_pos_inf, vis_neg_inf))
+
+        out_dense =
+          Nx.select(
+            out_is_nan,
+            Nx.Constants.nan(:f32),
+            Nx.select(
+              vis_pos_inf,
+              Nx.Constants.infinity(:f32),
+              Nx.select(vis_neg_inf, Nx.Constants.neg_infinity(:f32), out_finite)
+            )
+          )
+
+        if a.zero_on_empty? do
+          has_any_valid_q = Nx.any(valid_4d, axes: [-1], keep_axes: true)
+          Nx.select(Nx.broadcast(has_any_valid_q, out_dense.shape), out_dense, 0.0)
+        else
+          out_dense
+        end
+      end
+
+    out_lay =
+      if a.q_bshd? do
+        Nx.transpose(out_bhsd_f32, axes: [0, 2, 1, 3])
+      else
+        out_bhsd_f32
+      end
+      |> Nx.as_type(dtype)
+
+    if a.has_gate? do
+      apply_attn_gate_fallback(out_lay, gate, a.gate_native?, dtype)
+    else
+      out_lay
+    end
+  end
+
+  defp repeat_kv_heads_4d(x, _b, _h_kv, 1, _c, _d), do: x
+
+  defp repeat_kv_heads_4d(x, b, h_kv, g, c, d) do
+    x
+    |> Nx.reshape({b, h_kv, 1, c, d})
+    |> Nx.broadcast({b, h_kv, g, c, d})
+    |> Nx.reshape({b, h_kv * g, c, d})
+  end
+
+  defp repeat_kv_heads_5d(x, _b, _h_kv, 1, _sq, _msel, _d), do: x
+
+  defp repeat_kv_heads_5d(x, b, h_kv, g, sq, msel, d) do
+    x
+    |> Nx.reshape({b, h_kv, 1, sq, msel, d})
+    |> Nx.broadcast({b, h_kv, g, sq, msel, d})
+    |> Nx.reshape({b, h_kv * g, sq, msel, d})
+  end
+
+  defp masked_softmax_last(scores, valid, zero_on_empty?) do
+    neg_inf = Nx.Constants.neg_infinity(:f32)
+    masked = Nx.select(valid, scores, neg_inf)
+    any_valid = Nx.any(valid, axes: [-1], keep_axes: true)
+    row_max = Nx.reduce_max(masked, axes: [-1], keep_axes: true)
+    safe_max = Nx.select(any_valid, row_max, 0.0)
+    exps = Nx.select(valid, Nx.exp(Nx.subtract(masked, safe_max)), 0.0)
+    denom = Nx.sum(exps, axes: [-1], keep_axes: true)
+    safe_denom = Nx.select(any_valid, denom, 1.0)
+    probs = Nx.divide(exps, safe_denom)
+
+    if zero_on_empty? do
+      Nx.select(Nx.broadcast(any_valid, probs.shape), probs, 0.0)
+    else
+      Nx.select(Nx.broadcast(any_valid, probs.shape), probs, Nx.Constants.nan(:f32))
+    end
+  end
+
+  defp apply_attn_gate_fallback(out, gate, true, dtype) when dtype in [{:bf, 16}, {:f, 16}] do
+    gf = Nx.as_type(gate, :f32)
+    en = Nx.exp(Nx.negate(Nx.abs(gf)))
+    denom = Nx.add(1.0, en)
+    pos_sig = Nx.divide(1.0, denom)
+    neg_sig = Nx.divide(en, denom)
+
+    gs =
+      Nx.select(Nx.greater_equal(gf, 0.0), pos_sig, neg_sig)
+      |> Nx.as_type(dtype)
+      |> Nx.as_type(:f32)
+
+    Nx.multiply(Nx.as_type(out, :f32), gs) |> Nx.as_type(dtype)
+  end
+
+  defp apply_attn_gate_fallback(out, gate, _native?, dtype) do
+    gs = Nx.sigmoid(Nx.as_type(gate, :f32))
+    Nx.multiply(Nx.as_type(out, :f32), gs) |> Nx.as_type(dtype)
+  end
+
+  defp make_variadic_fn(3, f), do: fn a, b, c -> f.([a, b, c]) end
+  defp make_variadic_fn(4, f), do: fn a, b, c, d -> f.([a, b, c, d]) end
+  defp make_variadic_fn(5, f), do: fn a, b, c, d, e -> f.([a, b, c, d, e]) end
+  defp make_variadic_fn(6, f), do: fn a, b, c, d, e, g -> f.([a, b, c, d, e, g]) end
+  defp make_variadic_fn(7, f), do: fn a, b, c, d, e, g, h -> f.([a, b, c, d, e, g, h]) end
+  defp make_variadic_fn(8, f), do: fn a, b, c, d, e, g, h, i -> f.([a, b, c, d, e, g, h, i]) end
+end
