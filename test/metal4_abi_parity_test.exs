@@ -325,7 +325,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
   end
 
   defp parse_objc_kernel_names(src) do
-    [_, body] = Regex.run(~r/kKernelNames\[DFM_M4_KERNEL_COUNT\]\s*=\s*\{(.*?)\};/s, src)
+    [_, body] = Regex.run(~r/kKernelNames\[\]\s*=\s*\{(.*?)\};/s, src)
     clean = strip_c_comments(body)
     Regex.scan(~r/"([^"]+)"/, clean) |> Enum.map(fn [_, name] -> name end)
   end

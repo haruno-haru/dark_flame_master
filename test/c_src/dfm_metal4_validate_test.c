@@ -295,6 +295,9 @@ static DfmM4Cmd make_qmm_fused_cmd(
 /* ---------------- Unit Tests ---------------- */
 
 static void test_kernel_metadata_table(void) {
+    CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
+    uint8_t fam_seen[M4_FAM_ARG_REDUCE_FINAL + 1];
+    memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
         CHECK(strncmp(kKernelNames[i], "dfm_m4_", 7) == 0);
@@ -302,6 +305,9 @@ static void test_kernel_metadata_table(void) {
             CHECK(strcmp(kKernelNames[i], kKernelNames[j]) != 0);
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
+        CHECK(m.family != M4_FAM_UNKNOWN);
+        CHECK((unsigned)m.family <= (unsigned)M4_FAM_ARG_REDUCE_FINAL);
+        fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
         CHECK(m.write_mask != 0u);
@@ -315,7 +321,63 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_ARG_REDUCE_FINAL; f++) {
+        CHECK(fam_seen[f] == 1u);
+    }
+    uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
+    for (size_t i = 0; i < sizeof(bad_kids) / sizeof(bad_kids[0]); i++) {
+        M4KernelMeta bad = dfm_m4_kernel_meta(bad_kids[i]);
+        CHECK(bad.family == M4_FAM_UNKNOWN);
+        CHECK(bad.nargs == 0u);
+    }
     printf("PASS: test_kernel_metadata_table\n");
+}
+
+static void test_unknown_kernel_and_family_rejection(void) {
+    DfmM4Ctx ctx;
+    init_fake_ctx(&ctx);
+
+    DfmM4Cmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.grid[0] = 1u;
+    cmd.grid[1] = 1u;
+    cmd.grid[2] = 1u;
+    cmd.tg[0] = 64u;
+    cmd.tg[1] = 1u;
+    cmd.tg[2] = 1u;
+
+    DfmM4ResolvedArg rargs[DFM_M4_MAX_ARGS];
+    memset(rargs, 0, sizeof(rargs));
+    uint16_t eff_rmask = 0u, eff_wmask = 0u, full_wmask = 0u;
+    uint64_t rbytes[DFM_M4_MAX_ARGS], wbytes[DFM_M4_MAX_ARGS];
+
+    M4KernelFamily bad_fams[] = {
+        M4_FAM_UNKNOWN,
+        (M4KernelFamily)(M4_FAM_ARG_REDUCE_FINAL + 1),
+        (M4KernelFamily)999,
+        (M4KernelFamily)-1
+    };
+    for (size_t i = 0; i < sizeof(bad_fams) / sizeof(bad_fams[0]); i++) {
+        M4KernelMeta meta;
+        memset(&meta, 0, sizeof(meta));
+        meta.family = bad_fams[i];
+        int32_t rc = dfm_m4_validate_kernel_params(
+            &meta, &cmd, 64u, rargs, &eff_rmask, &eff_wmask, &full_wmask, rbytes, wbytes
+        );
+        CHECK(rc == DFM_M4_E_UNSUPPORTED);
+    }
+
+    uint8_t plan[sizeof(DfmM4PlanHdr) + sizeof(DfmM4Cmd)];
+    DfmM4BufBinding ins[1] = { make_binding(0u, 0u, 512u, 4096u) };
+    DfmM4BufBinding outs[1] = { make_binding(1u, 0u, 512u, 4096u) };
+    uint16_t bad_plan_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 5u), 0x7FFFu };
+    for (size_t i = 0; i < sizeof(bad_plan_kids) / sizeof(bad_plan_kids[0]); i++) {
+        DfmM4Cmd bad_cmd = make_rms_norm_cmd(4u, 64u, DFM_M4_K_RMS_NORM_BF16, 0xFFFFu);
+        bad_cmd.kernel_id = bad_plan_kids[i];
+        size_t plen = pack_plan(plan, sizeof(plan), &bad_cmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+    printf("PASS: test_unknown_kernel_and_family_rejection\n");
 }
 
 static void test_null_and_header_guards(void) {
@@ -1940,6 +2002,7 @@ static void test_fuzz_malformed_pod_20000(void) {
 
 int main(void) {
     test_kernel_metadata_table();
+    test_unknown_kernel_and_family_rejection();
     test_null_and_header_guards();
     test_grid_alignment_and_bounds();
     test_scratch_and_range_set_growth();

@@ -9,7 +9,7 @@
 #error "Include only from c_src/dfm_metal4_bridge.m or pure-C validator tests"
 #endif
 
-static const char *const kKernelNames[DFM_M4_KERNEL_COUNT] = {
+static const char *const kKernelNames[] = {
     /* 0..11: W4/W8 quantized decode GEMV */
     "dfm_m4_qmm_w4_gemv_bf16",
     "dfm_m4_qmm_w4_gemv_bf16_inplace",
@@ -142,6 +142,11 @@ static const char *const kKernelNames[DFM_M4_KERNEL_COUNT] = {
     "dfm_m4_qmm_w4_gemv_g64_rms_swiglu_f16"
 };
 
+_Static_assert(
+    sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT,
+    "kKernelNames length mismatch with DFM_M4_KERNEL_COUNT"
+);
+
 /* Mirror of shader POD parameter structs for exact pre-encode validation. */
 typedef struct {
     uint32_t M, N, K, group_size, has_bias, epilogue, pad0, pad1;
@@ -258,7 +263,8 @@ _Static_assert(sizeof(M4ArgReduceParams) == 32, "M4ArgReduceParams size mismatch
 _Static_assert(sizeof(M4QmmFusedParams) == 48, "M4QmmFusedParams size mismatch");
 
 typedef enum {
-    M4_FAM_QMM_W4_GEMV = 0,
+    M4_FAM_UNKNOWN = 0,
+    M4_FAM_QMM_W4_GEMV,
     M4_FAM_QMM_W8_GEMV,
     M4_FAM_QMM_W4_NAX,
     M4_FAM_QMM_W8_NAX,
@@ -1997,6 +2003,9 @@ static int32_t dfm_m4_validate_kernel_params(
             out_write_bytes[2] = ob;
             break;
         }
+        case M4_FAM_UNKNOWN:
+        default:
+            return DFM_M4_E_UNSUPPORTED;
     }
 
     *out_eff_read_mask = rmask;
@@ -2564,6 +2573,10 @@ static int32_t dfm_m4_validate_plan_internal(
                 break;
             }
             M4KernelMeta base_meta = dfm_m4_kernel_meta(cmd.kernel_id);
+            if (base_meta.family == M4_FAM_UNKNOWN) {
+                rc = DFM_M4_E_UNSUPPORTED;
+                break;
+            }
             if (cmd.nargs != base_meta.nargs ||
                 cmd.nargs == 0 || cmd.nargs > DFM_M4_MAX_ARGS ||
                 cmd.params_len != base_meta.params_len ||
@@ -2651,6 +2664,10 @@ static int32_t dfm_m4_validate_plan_internal(
             }
 
             M4KernelMeta eff_meta = dfm_m4_kernel_meta(eff_kernel);
+            if (eff_meta.family == M4_FAM_UNKNOWN) {
+                rc = DFM_M4_E_UNSUPPORTED;
+                break;
+            }
             facts.nargs = cmd.nargs;
             facts.pso = ctx->psos[eff_kernel];
             facts.max_tg = max_tpg;
