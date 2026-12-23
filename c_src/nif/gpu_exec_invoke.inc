@@ -131,6 +131,11 @@ static void dfm_job_drop_dead_caller(DfmGpuJob *job) {
                     enif_release_resource(job->u.invoke.in_bufs[i]);
                 }
             }
+            for (unsigned int k = 0; k < job->u.invoke.num_jit; k++) {
+                if (job->u.invoke.jit_res != NULL && job->u.invoke.jit_res[k] != NULL) {
+                    enif_release_resource(job->u.invoke.jit_res[k]);
+                }
+            }
             if (job->u.invoke.kernel != NULL) {
                 enif_release_resource(job->u.invoke.kernel);
             }

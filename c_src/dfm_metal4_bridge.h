@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            1u
+#define DFM_M4_BRIDGE_ABI            2u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -28,6 +28,7 @@ extern "C" {
 
 /* Runtime-compiled kernel ID base and descriptor contract constants. */
 #define DFM_M4_JIT_BASE              0x8000u
+#define DFM_M4_MAX_JIT_KERNELS       4096u
 #define DFM_M4_JIT_DESC_ABI          1u
 #define DFM_M4_JIT_MAX_DYN           4u
 #define DFM_M4_JIT_F_GRID_STRIDE     1u
@@ -273,6 +274,14 @@ typedef struct {
     _Atomic uint64_t queue_switch_count;
     _Atomic uint64_t gpu_time_ns;
     _Atomic uint64_t host_encode_ns;
+    _Atomic uint64_t jit_compile_count;
+    _Atomic uint64_t jit_compile_error;
+    _Atomic uint64_t jit_compile_ns;
+    _Atomic uint64_t jit_archive_hit;
+    _Atomic uint64_t jit_archive_miss;
+    _Atomic uint64_t jit_archive_store_fail;
+    _Atomic uint64_t jit_dispatch_count;
+    _Atomic uint64_t jit_live_kernels;
 } DfmM4Counters;
 #else
 typedef struct DfmM4Counters DfmM4Counters;
@@ -300,7 +309,31 @@ typedef struct {
     uint64_t host_encode_ns;
     char device_name[128];
     char reason[128];
+    int jit_ok;
+    uint32_t jit_lang;
+    uint64_t jit_compile_count;
+    uint64_t jit_compile_error;
+    uint64_t jit_compile_ns;
+    uint64_t jit_archive_hit;
+    uint64_t jit_archive_miss;
+    uint64_t jit_archive_store_fail;
+    uint64_t jit_dispatch_count;
+    uint64_t jit_live_kernels;
+    char gpu_arch[64];
+    char os_build[32];
+    uint64_t registry_id;
+    uint8_t shader_validation;
 } DfmM4Info;
+
+/* Compilation timing and archive telemetry returned by dfm_m4_jit_compile(). */
+typedef struct {
+    uint32_t archive;        /* 0=off, 1=hit, 2=miss_stored, 3=miss_unstored */
+    uint32_t lang_version;   /* 400 or 410 */
+    uint64_t lib_ns;
+    uint64_t pso_ns;
+    uint32_t max_tg;
+    uint32_t max_tg_inplace;
+} DfmM4JitCompileInfo;
 
 typedef struct DfmM4Ctx DfmM4Ctx;
 typedef struct DfmM4Stream DfmM4Stream;
@@ -311,7 +344,7 @@ _Static_assert(sizeof(DfmM4Arg) == 24, "DfmM4Arg layout mismatch");
 _Static_assert(sizeof(DfmM4Cmd) == 504, "DfmM4Cmd layout mismatch");
 _Static_assert(sizeof(DfmM4JitArgDesc) == 24, "DfmM4JitArgDesc layout mismatch");
 _Static_assert(sizeof(DfmM4JitKernelDesc) == 360, "DfmM4JitKernelDesc layout mismatch");
-_Static_assert(sizeof(DfmM4Counters) == 56, "DfmM4Counters layout mismatch");
+_Static_assert(sizeof(DfmM4Counters) == 120, "DfmM4Counters layout mismatch");
 #endif
 
 /* Query process-wide Metal 4 bridge capability and shared counters. */
@@ -332,6 +365,43 @@ void dfm_m4_ctx_destroy(DfmM4Ctx *ctx);
 int dfm_m4_ctx_fast_nax_ok(const DfmM4Ctx *ctx);
 int dfm_m4_ctx_staged_w4_ok(const DfmM4Ctx *ctx);
 int dfm_m4_ctx_prefill_nax_ok(const DfmM4Ctx *ctx);
+int dfm_m4_ctx_jit_ok(const DfmM4Ctx *ctx);
+uint32_t dfm_m4_ctx_jit_lang(const DfmM4Ctx *ctx);
+int dfm_m4_ctx_shader_validation(const DfmM4Ctx *ctx);
+void dfm_m4_ctx_identity(
+    const DfmM4Ctx *ctx,
+    uint64_t *out_registry_id,
+    char *out_device_name,
+    size_t device_name_cap,
+    char *out_gpu_arch,
+    size_t gpu_arch_cap,
+    char *out_os_build,
+    size_t os_build_cap
+);
+const void *dfm_m4_ctx_device_ptr(const DfmM4Ctx *ctx);
+
+/*
+ * Compile MSL source into retained MTLComputePipelineState handle(s) with
+ * optional atomic MTLBinaryArchive caching. Thread-safe on MTLDevice and safe
+ * to invoke concurrently with Metal 4 command encoding.
+ */
+int32_t dfm_m4_jit_compile(
+    DfmM4Ctx *ctx,
+    const char *src,
+    size_t src_len,
+    const char *entry,
+    const char *entry_inplace,
+    const DfmM4JitKernelDesc *desc,
+    const char *archive_read_path,
+    const char *archive_write_path,
+    const char *archive_tmp_path,
+    void **out_pso,
+    void **out_pso_inplace,
+    DfmM4JitCompileInfo *out_info,
+    char *err,
+    size_t err_cap
+);
+void dfm_m4_jit_release(void *pso);
 
 /*
  * Zero-copy wrap/unwrap of page-aligned unified host memory (deallocator:nil).

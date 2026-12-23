@@ -58,6 +58,7 @@
 #include "nif/nif_gpu_buf.inc"
 #include "nif/nif_gpu_invoke.inc"
 #include "nif/nif_gpu_m4.inc"
+#include "nif/nif_gpu_jit.inc"
 #include "nif/nif_pointer.inc"
 #include "nif/nif_dlpack.inc"
 #include "nif/test_teardown.inc"
@@ -86,7 +87,8 @@ static ErlNifFunc nif_funcs[] = {
     {"gpu_alias", 1, nif_gpu_alias, 0},
     {"gpu_deallocate", 1, nif_gpu_deallocate, 0},
     {"gpu_invoke_async", 9, nif_gpu_invoke_async, 0},
-    {"gpu_exec_metal4_async", 9, nif_gpu_exec_metal4_async, 0},
+    {"gpu_exec_metal4_async", 10, nif_gpu_exec_metal4_async, 0},
+    {"gpu_jit_compile", 5, nif_gpu_jit_compile, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_reset_metal4_stream_async", 3, nif_gpu_reset_metal4_stream_async, 0},
     {"gpu_metal4_bridge_info", 0, nif_gpu_metal4_bridge_info, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_sync_to_seq_async", 4, nif_gpu_sync_to_seq_async, 0},

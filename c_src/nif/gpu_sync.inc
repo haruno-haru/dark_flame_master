@@ -97,6 +97,14 @@ static inline void dfm_stream_set_completed_and_retired(DfmGpuStream *s, uint64_
     dfm_stream_set_retired_seq(s, seq);
 }
 
+static inline int dfm_stream_has_pending_retire(const DfmGpuStream *s) {
+    return s->pending_retire != NULL ||
+           s->pending_retire_kernels != NULL ||
+           s->pending_host_owners != NULL ||
+           atomic_load_explicit(&s->dev->retired_count, memory_order_acquire) != 0 ||
+           atomic_load_explicit(&s->dev->retired_kernels_count, memory_order_acquire) != 0;
+}
+
 static int dfm_stream_seq_is_faulted(DfmGpuDevice *d, DfmGpuStream *s, uint64_t seq) {
     if (!s || seq == 0) return 0;
     uint64_t fseq = atomic_load_explicit(&s->m4_failed_seq_atomic, memory_order_acquire);

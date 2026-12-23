@@ -234,17 +234,20 @@ static int32_t drain_retired_stream_ex(DfmGpuStream *s, int force_sync, DfmDlpac
 
         if (incoming != NULL) {
             int64_t popped_bytes = 0;
+            uint64_t popped_count = 1;
             DfmGpuBacking *tail = incoming;
             popped_bytes += backing_tracked_bytes(tail);
             while (tail->next != NULL) {
                 tail = tail->next;
                 popped_bytes += backing_tracked_bytes(tail);
+                popped_count++;
             }
             /* Transfer popped_bytes from retired_bytes to pending_retire_bytes without undercounting. */
             if (popped_bytes > 0) {
                 atomic_fetch_add_explicit(&d->pending_retire_bytes, popped_bytes, memory_order_relaxed);
                 atomic_fetch_sub_explicit(&d->retired_bytes, popped_bytes, memory_order_relaxed);
             }
+            atomic_fetch_sub_explicit(&d->retired_count, popped_count, memory_order_acq_rel);
             tail->next = work;
             work = incoming;
         }
@@ -281,6 +284,7 @@ static int32_t drain_retired_stream_ex(DfmGpuStream *s, int force_sync, DfmDlpac
         DfmGpuBacking *requeue_head = NULL;
         DfmGpuBacking *requeue_tail = NULL;
         int64_t requeue_bytes = 0;
+        uint64_t requeue_count = 0;
         int ran_dlpack_deleter = 0;
 
         while (work != NULL) {
@@ -341,6 +345,7 @@ static int32_t drain_retired_stream_ex(DfmGpuStream *s, int force_sync, DfmDlpac
                     requeue_tail = b;
                 }
                 requeue_bytes += backing_tracked_bytes(b);
+                requeue_count++;
             }
         }
         s->pending_retire = still_local;
@@ -395,6 +400,7 @@ static int32_t drain_retired_stream_ex(DfmGpuStream *s, int force_sync, DfmDlpac
             if (requeue_head != NULL) {
                 requeue_tail->next = d->retired;
                 d->retired = requeue_head;
+                atomic_fetch_add_explicit(&d->retired_count, requeue_count, memory_order_release);
                 if (requeue_bytes > 0) {
                     atomic_fetch_add_explicit(&d->retired_bytes, requeue_bytes, memory_order_relaxed);
                     atomic_fetch_sub_explicit(&d->pending_retire_bytes, requeue_bytes, memory_order_relaxed);
@@ -463,6 +469,7 @@ static void backing_unref_locked(DfmGpuDevice *d, DfmGpuBacking *backing) {
     if (prev == 1) {
         backing->next = d->retired;
         d->retired = backing;
+        atomic_fetch_add_explicit(&d->retired_count, 1, memory_order_release);
         if (backing->origin == DFM_BACKING_OWNED) {
             /* Add retired_bytes BEFORE subtracting live_bytes (monotonic accounting). */
             atomic_fetch_add_explicit(&d->retired_bytes, backing->alloc_bytes, memory_order_relaxed);

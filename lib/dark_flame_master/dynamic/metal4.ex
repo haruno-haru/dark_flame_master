@@ -311,7 +311,9 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
                output_sizes,
                scratch_bytes,
                mode,
-               runtime_donations
+               runtime_donations,
+               0,
+               m4_plan.jit_refs
              ) do
           {:ok, outputs} ->
             if return_device? do

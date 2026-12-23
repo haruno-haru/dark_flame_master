@@ -1898,8 +1898,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-15 atexit registration state + on_upgrade ABI gating (reject ABI 11..14, accept ABI 15). */
-    assert(DFM_NIF_STATE_ABI == 15u);
+    /* Subtest 5D: ABI-16 atexit registration state + on_upgrade ABI gating (reject ABI 11..15, accept ABI 16). */
+    assert(DFM_NIF_STATE_ABI == 16u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
@@ -1924,17 +1924,22 @@ static void test_teardown_and_atexit_drain_safety(void) {
         int upg14 = on_upgrade(uenv, &new_priv, &old_ptr14, 0);
         assert(upg14 != 0);
 
-        DfmNifPriv old_abi15 = {
+        DfmNifPriv old_abi15 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 15u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr15 = &old_abi15;
+        int upg15 = on_upgrade(uenv, &new_priv, &old_ptr15, 0);
+        assert(upg15 != 0);
+
+        DfmNifPriv old_abi16 = {
             .magic = DFM_NIF_PRIV_MAGIC,
             .abi = DFM_NIF_STATE_ABI,
             .pinned = 1,
             .build_flags = DFM_NIF_BUILD_FLAGS,
             .rt = rt
         };
-        void *old_ptr15 = &old_abi15;
+        void *old_ptr16 = &old_abi16;
         int saved_pinned = g_dfm_priv.pinned;
-        int upg15 = on_upgrade(uenv, &new_priv, &old_ptr15, 0);
-        assert(upg15 == 0 && new_priv == (void *)&g_dfm_priv);
+        int upg16 = on_upgrade(uenv, &new_priv, &old_ptr16, 0);
+        assert(upg16 == 0 && new_priv == (void *)&g_dfm_priv);
         assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
 
         DfmNifPriv old_bad_flags = {
@@ -3131,7 +3136,7 @@ static int32_t mock_m4_stream_exec(
     uint64_t exec_seq, int do_sync,
     int *out_did_encode, uint64_t *out_completed_seq
 ) {
-    (void)st; (void)plan; (void)plan_len; (void)do_sync; (void)jit; (void)njit;
+    (void)st; (void)plan; (void)plan_len; (void)do_sync;
     pthread_mutex_lock(&g_m4_pause_lock);
     if (g_m4_pause_armed) {
         g_m4_pause_armed = 0;
@@ -3144,6 +3149,18 @@ static int32_t mock_m4_stream_exec(
         g_m4_pause_release = 0;
     }
     pthread_mutex_unlock(&g_m4_pause_lock);
+    for (uint32_t k = 0; k < njit; k++) {
+        /* Touch descriptor and PSO allocations so ASan flags any mid-flight GC UAF. */
+        assert(jit != NULL && jit[k].desc != NULL && jit[k].pso != NULL);
+        volatile uint32_t ktag = jit[k].desc->key_tag;
+        volatile uint8_t pprobe = *(const volatile uint8_t *)jit[k].pso;
+        (void)ktag;
+        (void)pprobe;
+        if (jit[k].pso_inplace != NULL) {
+            volatile uint8_t iprobe = *(const volatile uint8_t *)jit[k].pso_inplace;
+            (void)iprobe;
+        }
+    }
     if (scr != NULL && scr->mtl_buf != NULL) {
         /* Touch bound scratch allocation so ASan immediately flags any UAF on scr_bind.mtl_buf. */
         volatile uint8_t probe = *(const volatile uint8_t *)scr->mtl_buf;
@@ -3384,11 +3401,11 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         ERL_NIF_TERM ins = enif_make_list_cell(env, enif_make_resource(env, foreign_buf), empty);
         ERL_NIF_TERM outs = enif_make_list_cell(env, enif_make_int64(env, 1024), empty);
         ERL_NIF_TERM dons = enif_make_list_cell(env, enif_make_int64(env, 0), empty);
-        ERL_NIF_TERM argv[9] = {
-            dev_t, plan_t, ins, outs, enif_make_int64(env, 0),
+        ERL_NIF_TERM argv[10] = {
+            dev_t, plan_t, empty, ins, outs, enif_make_int64(env, 0),
             g_atoms.device, dons, enif_make_int(env, 0), mock_term(&g_mock_ref_node)
         };
-        ERL_NIF_TERM rep = nif_gpu_exec_metal4_async(env, 9, argv);
+        ERL_NIF_TERM rep = nif_gpu_exec_metal4_async(env, 10, argv);
         int arity = 0;
         const ERL_NIF_TERM *elems = NULL;
         assert(enif_get_tuple(env, rep, &arity, &elems) && arity == 2);
@@ -3408,11 +3425,11 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         ERL_NIF_TERM ins = enif_make_list_cell(env, enif_make_resource(env, owned_buf), empty);
         ERL_NIF_TERM outs = enif_make_list_cell(env, enif_make_int64(env, 1024), empty);
         ERL_NIF_TERM dons = enif_make_list_cell(env, enif_make_int64(env, 0), empty);
-        ERL_NIF_TERM argv[9] = {
-            dev_t, plan_t, ins, outs, enif_make_int64(env, 4096),
+        ERL_NIF_TERM argv[10] = {
+            dev_t, plan_t, empty, ins, outs, enif_make_int64(env, 4096),
             g_atoms.device, dons, enif_make_int(env, 0), mock_term(&g_mock_ref_node)
         };
-        ERL_NIF_TERM rep = nif_gpu_exec_metal4_async(env, 9, argv);
+        ERL_NIF_TERM rep = nif_gpu_exec_metal4_async(env, 10, argv);
         assert(enif_is_identical(rep, g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         assert(atomic_load_explicit(&g_m4_last_exec_donated, memory_order_acquire) == 1);
@@ -3434,11 +3451,11 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         ERL_NIF_TERM ins = enif_make_list_cell(env, enif_make_resource(env, owned_buf), empty);
         ERL_NIF_TERM outs = enif_make_list_cell(env, enif_make_int64(env, 1024), empty);
         ERL_NIF_TERM dons = enif_make_list_cell(env, enif_make_int64(env, 0), empty);
-        ERL_NIF_TERM argv[9] = {
-            dev_t, plan_t, ins, outs, enif_make_int64(env, 4096),
+        ERL_NIF_TERM argv[10] = {
+            dev_t, plan_t, empty, ins, outs, enif_make_int64(env, 4096),
             g_atoms.device, dons, enif_make_int(env, 0), mock_term(&g_mock_ref_node)
         };
-        ERL_NIF_TERM rep = nif_gpu_exec_metal4_async(env, 9, argv);
+        ERL_NIF_TERM rep = nif_gpu_exec_metal4_async(env, 10, argv);
         assert(enif_is_identical(rep, g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         assert(atomic_load_explicit(&g_m4_last_exec_donated, memory_order_acquire) == 1);
@@ -3461,11 +3478,11 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         ERL_NIF_TERM ins = enif_make_list_cell(env, enif_make_resource(env, owned_buf), empty);
         ERL_NIF_TERM outs = enif_make_list_cell(env, enif_make_int64(env, 1024), empty);
         ERL_NIF_TERM dons = empty;
-        ERL_NIF_TERM argv[9] = {
-            dev_t, plan_t, ins, outs, enif_make_int64(env, 4096),
+        ERL_NIF_TERM argv[10] = {
+            dev_t, plan_t, empty, ins, outs, enif_make_int64(env, 4096),
             g_atoms.device_async, dons, enif_make_int(env, 0), mock_term(&g_mock_ref_node)
         };
-        ERL_NIF_TERM rep = nif_gpu_exec_metal4_async(env, 9, argv);
+        ERL_NIF_TERM rep = nif_gpu_exec_metal4_async(env, 10, argv);
         assert(enif_is_identical(rep, g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         assert(atomic_load_explicit(&g_m4_reply_kind, memory_order_acquire) == 1);
@@ -3474,7 +3491,7 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
 
         /* Enqueue a second async M4 job so submitted_seq == 2 while async_out1 has writer_seq == 1. */
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        rep = nif_gpu_exec_metal4_async(env, 9, argv);
+        rep = nif_gpu_exec_metal4_async(env, 10, argv);
         assert(enif_is_identical(rep, g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         DfmGpuBuf *async_out2 = take_captured_m4_out_buf();
@@ -3541,7 +3558,7 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         uint64_t mojo_syncs_before = atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_relaxed);
         uint64_t val_before = atomic_load_explicit(&g_m4_validates, memory_order_relaxed);
         uint64_t m4_send_before = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        rep = nif_gpu_exec_metal4_async(env, 9, argv);
+        rep = nif_gpu_exec_metal4_async(env, 10, argv);
         assert(enif_is_identical(rep, g_atoms.pending));
         assert(wait_for_send_count_gt(m4_send_before, 2000));
         assert(atomic_load_explicit(&g_m4_validates, memory_order_relaxed) == val_before + 1);
@@ -3555,7 +3572,7 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         uint64_t sw_before_oom = atomic_load_explicit(&g_m4_switches, memory_order_acquire);
         val_before = atomic_load_explicit(&g_m4_validates, memory_order_relaxed);
         m4_send_before = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        rep = nif_gpu_exec_metal4_async(env, 9, argv);
+        rep = nif_gpu_exec_metal4_async(env, 10, argv);
         assert(enif_is_identical(rep, g_atoms.pending));
         assert(wait_for_send_count_gt(m4_send_before, 2000));
         assert(atomic_load_explicit(&g_m4_validates, memory_order_relaxed) == val_before + 1);
@@ -3567,9 +3584,9 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
 
         /* Valid switch back to Metal 4 (sync, growing m4_scratch to 16384) -> drains Mojo & preserves Mojo scratch! */
         m4_send_before = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        argv[4] = enif_make_int64(env, 16384);
-        argv[5] = g_atoms.device;
-        rep = nif_gpu_exec_metal4_async(env, 9, argv);
+        argv[5] = enif_make_int64(env, 16384);
+        argv[6] = g_atoms.device;
+        rep = nif_gpu_exec_metal4_async(env, 10, argv);
         assert(enif_is_identical(rep, g_atoms.pending));
         assert(wait_for_send_count_gt(m4_send_before, 2000));
         assert(atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_relaxed) > mojo_syncs_before);
@@ -3590,13 +3607,13 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         ERL_NIF_TERM empty = enif_make_list(env, 0);
         ERL_NIF_TERM ins = enif_make_list_cell(env, bin_in, empty);
         ERL_NIF_TERM outs = enif_make_list_cell(env, enif_make_int64(env, 256), empty);
-        ERL_NIF_TERM argv[9] = {
-            dev_t, plan_t, ins, outs, enif_make_int64(env, 0),
+        ERL_NIF_TERM argv[10] = {
+            dev_t, plan_t, empty, ins, outs, enif_make_int64(env, 0),
             g_atoms.device_async, empty, enif_make_int(env, 0), mock_term(&g_mock_ref_node)
         };
         /* Job A creates a temp binary input that enters s->pending_retire at ticket = sub_a. */
         uint64_t before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(env, 9, argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(env, 10, argv), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         DfmGpuBuf *out_a = take_captured_m4_out_buf();
         uint64_t seq_a = atomic_load_explicit(&d->streams[0]->submitted_seq, memory_order_acquire);
@@ -3605,9 +3622,9 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         /* Job B simulates an internal ring-capacity wait retiring seq_a: MUST drain pending_retire! */
         atomic_store_explicit(&g_m4_force_exec_comp_seq, seq_a, memory_order_release);
         ERL_NIF_TERM owned_ins = enif_make_list_cell(env, enif_make_resource(env, owned_buf), empty);
-        argv[2] = owned_ins;
+        argv[3] = owned_ins;
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(env, 9, argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(env, 10, argv), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         DfmGpuBuf *out_b = take_captured_m4_out_buf();
         assert(atomic_load_explicit(&d->streams[0]->completed_seq, memory_order_acquire) == seq_a);
@@ -3777,12 +3794,12 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         memset(tmp_payload, 0x42, sizeof(tmp_payload));
         ERL_NIF_TERM tmp_bin = make_test_bin_bytes(eenv, tmp_payload, sizeof(tmp_payload));
         ERL_NIF_TERM tmp_ins = enif_make_list_cell(eenv, tmp_bin, empty);
-        ERL_NIF_TERM argv[9] = {
-            edev_t, eplan_t, tmp_ins, outs256, enif_make_int64(eenv, 0),
+        ERL_NIF_TERM argv[10] = {
+            edev_t, eplan_t, empty, tmp_ins, outs256, enif_make_int64(eenv, 0),
             g_atoms.device_async, empty, enif_make_int(eenv, 0), mock_term(&g_mock_ref_node)
         };
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 9, argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 10, argv), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         DfmGpuBuf *fault_buf = take_captured_m4_out_buf();
         assert(fault_buf != NULL);
@@ -3951,22 +3968,22 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         DfmGpuBacking *saved_fault_bk = fault_buf->backing;
         uint64_t saved_fault_wseq = atomic_load_explicit(&saved_fault_bk->writer_seq, memory_order_acquire);
 
-        ERL_NIF_TERM m4_fin_argv[9] = {
-            edev_t, eplan_t, fault_ins, outs256, enif_make_int64(eenv, 0),
+        ERL_NIF_TERM m4_fin_argv[10] = {
+            edev_t, eplan_t, empty, fault_ins, outs256, enif_make_int64(eenv, 0),
             g_atoms.device, empty, enif_make_int(eenv, 0), mock_term(&g_mock_ref_node)
         };
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 9, m4_fin_argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 10, m4_fin_argv), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         assert(atomic_load_explicit(&g_m4_reply_kind, memory_order_acquire) == 3);
         assert(atomic_load_explicit(&g_m4_reply_code, memory_order_relaxed) == -DFM_M4_E_GPU);
 
-        ERL_NIF_TERM m4_fdon_argv[9] = {
-            edev_t, eplan_t, fault_ins, outs256, enif_make_int64(eenv, 0),
+        ERL_NIF_TERM m4_fdon_argv[10] = {
+            edev_t, eplan_t, empty, fault_ins, outs256, enif_make_int64(eenv, 0),
             g_atoms.device, fault_dons, enif_make_int(eenv, 0), mock_term(&g_mock_ref_node)
         };
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 9, m4_fdon_argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 10, m4_fdon_argv), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         assert(atomic_load_explicit(&g_m4_reply_kind, memory_order_acquire) == 3);
         assert(atomic_load_explicit(&g_m4_reply_code, memory_order_relaxed) == -DFM_M4_E_GPU);
@@ -3996,12 +4013,12 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         assert(atomic_load_explicit(&saved_fault_bk->writer_seq, memory_order_acquire) == saved_fault_wseq);
 
         /* New Metal 4 work AND Mojo donated work BOTH succeed cleanly after reset! */
-        ERL_NIF_TERM argv_ok[9] = {
-            edev_t, eplan_t, empty, outs256, enif_make_int64(eenv, 0),
+        ERL_NIF_TERM argv_ok[10] = {
+            edev_t, eplan_t, empty, empty, outs256, enif_make_int64(eenv, 0),
             g_atoms.device, empty, enif_make_int(eenv, 0), mock_term(&g_mock_ref_node)
         };
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 9, argv_ok), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 10, argv_ok), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         assert(atomic_load_explicit(&g_m4_reply_kind, memory_order_acquire) == 1);
         DfmGpuBuf *post_rst_buf = take_captured_m4_out_buf();
@@ -4024,12 +4041,12 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
 
         ERL_NIF_TERM race_ins = enif_make_list_cell(eenv, enif_make_resource(eenv, post_rst_buf), empty);
         ERL_NIF_TERM race_dons = enif_make_list_cell(eenv, enif_make_int64(eenv, 0), empty);
-        ERL_NIF_TERM race_argv[9] = {
-            edev_t, eplan_t, race_ins, outs256, enif_make_int64(eenv, 0),
+        ERL_NIF_TERM race_argv[10] = {
+            edev_t, eplan_t, empty, race_ins, outs256, enif_make_int64(eenv, 0),
             g_atoms.device, race_dons, enif_make_int(eenv, 0), mock_term(&g_mock_ref_node)
         };
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 9, race_argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 10, race_argv), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         g_dfm_test_m4_post_donate_hook = NULL;
         atomic_store_explicit(&g_m4_force_rc, DFM_M4_OK, memory_order_release);
@@ -4044,11 +4061,11 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         uint64_t wb_syncs_before = atomic_load_explicit(&g_m4_syncs, memory_order_acquire);
         atomic_store_explicit(&g_m4_force_wait_below, 1, memory_order_release);
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        ERL_NIF_TERM argv_async[9] = {
-            edev_t, eplan_t, empty, outs256, enif_make_int64(eenv, 0),
+        ERL_NIF_TERM argv_async[10] = {
+            edev_t, eplan_t, empty, empty, outs256, enif_make_int64(eenv, 0),
             g_atoms.device_async, empty, enif_make_int(eenv, 0), mock_term(&g_mock_ref_node)
         };
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 9, argv_async), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 10, argv_async), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         DfmGpuBuf *wb_buf = take_captured_m4_out_buf();
         assert(wb_buf != NULL);
@@ -4066,7 +4083,7 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         /* 7: Reset as FIRST observer of an undiscovered Metal 4 fault MUST archive the fault range! */
         uint64_t comp_before_fo = atomic_load_explicit(&d_err->streams[0]->completed_seq, memory_order_acquire);
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 9, argv_async), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 10, argv_async), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         DfmGpuBuf *fo_buf = take_captured_m4_out_buf();
         assert(fo_buf != NULL);
@@ -4144,23 +4161,23 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         enif_release_resource(mj_inf_buf);
 
         /* 9: Metal 4 scratch growth sync failure propagates -DFM_M4_E_GPU (NOT OOM). */
-        ERL_NIF_TERM scr8k_argv[9] = {
-            edev_t, eplan_t, empty, outs256, enif_make_int64(eenv, 8192),
+        ERL_NIF_TERM scr8k_argv[10] = {
+            edev_t, eplan_t, empty, empty, outs256, enif_make_int64(eenv, 8192),
             g_atoms.device_async, empty, enif_make_int(eenv, 0), mock_term(&g_mock_ref_node)
         };
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 9, scr8k_argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 10, scr8k_argv), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         DfmGpuBuf *scr8k_buf = take_captured_m4_out_buf();
         assert(scr8k_buf != NULL);
 
         atomic_store_explicit(&g_m4_force_wait_fail, 1, memory_order_release);
-        ERL_NIF_TERM scr16k_argv[9] = {
-            edev_t, eplan_t, empty, outs256, enif_make_int64(eenv, 16384),
+        ERL_NIF_TERM scr16k_argv[10] = {
+            edev_t, eplan_t, empty, empty, outs256, enif_make_int64(eenv, 16384),
             g_atoms.device, empty, enif_make_int(eenv, 0), mock_term(&g_mock_ref_node)
         };
         before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 9, scr16k_argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(eenv, 10, scr16k_argv), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         assert(atomic_load_explicit(&g_m4_reply_kind, memory_order_acquire) == 3);
         assert(atomic_load_explicit(&g_m4_reply_code, memory_order_relaxed) == -DFM_M4_E_GPU);
@@ -4202,12 +4219,12 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         ERL_NIF_TERM empty = enif_make_list(senv, 0);
 
         /* 1. Allocate 4-page m4_scratch on stream 0. */
-        ERL_NIF_TERM init_scr_argv[9] = {
-            sdev_t, splan_t, empty, empty, enif_make_int64(senv, big_scr),
+        ERL_NIF_TERM init_scr_argv[10] = {
+            sdev_t, splan_t, empty, empty, empty, enif_make_int64(senv, big_scr),
             g_atoms.device, empty, enif_make_int(senv, 0), mock_term(&g_mock_ref_node)
         };
         uint64_t before_send = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(senv, 9, init_scr_argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(senv, 10, init_scr_argv), g_atoms.pending));
         assert(wait_for_send_count_gt(before_send, 2000));
         assert(atomic_load_explicit(&g_m4_reply_kind, memory_order_acquire) == 1);
         uintptr_t old_scr_ptr = atomic_load_explicit(&g_m4_last_scr_ptr, memory_order_acquire);
@@ -4235,12 +4252,12 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         g_m4_pause_release = 0;
         pthread_mutex_unlock(&g_m4_pause_lock);
 
-        ERL_NIF_TERM barrier_argv[9] = {
-            sdev_t, splan_t, empty, empty, enif_make_int64(senv, 0),
+        ERL_NIF_TERM barrier_argv[10] = {
+            sdev_t, splan_t, empty, empty, empty, enif_make_int64(senv, 0),
             g_atoms.device, empty, enif_make_int(senv, 0), mock_term(&g_mock_ref_node)
         };
         uint64_t sends_base = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(senv, 9, barrier_argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(senv, 10, barrier_argv), g_atoms.pending));
 
         pthread_mutex_lock(&g_m4_pause_lock);
         while (!g_m4_paused_now) {
@@ -4254,18 +4271,18 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         ERL_NIF_TERM don_ins = enif_make_list_cell(senv, enif_make_resource(senv, don_buf), empty);
         ERL_NIF_TERM don_outs = enif_make_list_cell(senv, enif_make_int64(senv, pg), empty);
         ERL_NIF_TERM don_slots = enif_make_list_cell(senv, enif_make_int64(senv, 0), empty);
-        ERL_NIF_TERM job2_argv[9] = {
-            sdev_t, splan_t, don_ins, don_outs, enif_make_int64(senv, pg),
+        ERL_NIF_TERM job2_argv[10] = {
+            sdev_t, splan_t, empty, don_ins, don_outs, enif_make_int64(senv, pg),
             g_atoms.device, don_slots, enif_make_int(senv, 0), mock_term(&g_mock_ref_node)
         };
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(senv, 9, job2_argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(senv, 10, job2_argv), g_atoms.pending));
 
         /* Job 3 pins don_buf again (refcount == 3), forcing Job 2 into donation fallback + m4_scratch shrink! */
-        ERL_NIF_TERM job3_argv[9] = {
-            sdev_t, splan_t, don_ins, empty, enif_make_int64(senv, 0),
+        ERL_NIF_TERM job3_argv[10] = {
+            sdev_t, splan_t, empty, don_ins, empty, enif_make_int64(senv, 0),
             g_atoms.device, empty, enif_make_int(senv, 0), mock_term(&g_mock_ref_node)
         };
-        assert(enif_is_identical(nif_gpu_exec_metal4_async(senv, 9, job3_argv), g_atoms.pending));
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(senv, 10, job3_argv), g_atoms.pending));
 
         /* Release barrier and wait for all 3 jobs (barrier, job2, job3) to finish cleanly. */
         pthread_mutex_lock(&g_m4_pause_lock);
@@ -4636,6 +4653,744 @@ static void test_metal_host_wrap_probe(void) {
     printf("PASS: test_metal_host_wrap_probe\n");
 }
 
+static _Atomic uint64_t g_mock_jit_compiles = 0;
+static _Atomic uint64_t g_mock_jit_releases = 0;
+static _Atomic int32_t g_mock_jit_force_rc = DFM_M4_OK;
+static _Atomic uint32_t g_mock_jit_force_archive = 0u;
+static _Atomic int g_mock_jit_ok = 1;
+static _Atomic int g_mock_shader_validation = 0;
+static _Atomic uint64_t g_mock_kdestroy_calls = 0;
+static _Atomic uint64_t g_mock_flush_adv_seq = 0;
+static _Atomic int g_mock_last_arch_read_null = 0;
+
+static int mock_m4_ctx_jit_ok(const DfmM4Ctx *ctx) {
+    return (ctx != NULL && atomic_load_explicit(&g_mock_jit_ok, memory_order_acquire) != 0) ? 1 : 0;
+}
+
+static uint32_t mock_m4_ctx_jit_lang(const DfmM4Ctx *ctx) {
+    return (ctx != NULL) ? 410u : 0u;
+}
+
+static int mock_m4_ctx_shader_validation(const DfmM4Ctx *ctx) {
+    return (ctx != NULL && atomic_load_explicit(&g_mock_shader_validation, memory_order_acquire) != 0) ? 1 : 0;
+}
+
+static void mock_m4_ctx_identity(
+    const DfmM4Ctx *ctx,
+    uint64_t *out_registry_id,
+    char *out_device_name, size_t device_name_cap,
+    char *out_gpu_arch, size_t gpu_arch_cap,
+    char *out_os_build, size_t os_build_cap
+) {
+    if (!ctx) return;
+    if (out_registry_id) *out_registry_id = 0x10004242ULL;
+    if (out_device_name && device_name_cap > 0) snprintf(out_device_name, device_name_cap, "Mock Metal GPU");
+    if (out_gpu_arch && gpu_arch_cap > 0) snprintf(out_gpu_arch, gpu_arch_cap, "applegpu_test");
+    if (out_os_build && os_build_cap > 0) snprintf(out_os_build, os_build_cap, "26A000");
+}
+
+static const void *mock_m4_ctx_device_ptr(const DfmM4Ctx *ctx) {
+    return (const void *)ctx;
+}
+
+static int32_t mock_m4_jit_compile(
+    DfmM4Ctx *ctx,
+    const char *src, size_t src_len,
+    const char *entry, const char *entry_inplace,
+    const DfmM4JitKernelDesc *desc,
+    const char *archive_read_path, const char *archive_write_path,
+    const char *archive_tmp_path,
+    void **out_pso, void **out_pso_inplace,
+    DfmM4JitCompileInfo *out_info,
+    char *err, size_t err_cap
+) {
+    (void)ctx; (void)src; (void)src_len; (void)entry; (void)desc;
+    (void)archive_write_path; (void)archive_tmp_path;
+    atomic_store_explicit(&g_mock_last_arch_read_null, archive_read_path == NULL ? 1 : 0, memory_order_release);
+    int32_t frc = atomic_load_explicit(&g_mock_jit_force_rc, memory_order_acquire);
+    if (frc != DFM_M4_OK) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "mock jit compile error");
+        return frc;
+    }
+    void *pso = calloc(1, 32);
+    void *pso_ip = (entry_inplace != NULL) ? calloc(1, 32) : NULL;
+    assert(pso != NULL);
+    if (entry_inplace != NULL) assert(pso_ip != NULL);
+    atomic_fetch_add_explicit(&g_mock_jit_compiles, entry_inplace ? 2u : 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&get_rt()->m4_counters.jit_live_kernels, 1u, memory_order_relaxed);
+    if (out_pso) *out_pso = pso;
+    if (out_pso_inplace) *out_pso_inplace = pso_ip;
+    if (out_info) {
+        out_info->archive = atomic_load_explicit(&g_mock_jit_force_archive, memory_order_acquire);
+        out_info->lang_version = 410u;
+        out_info->lib_ns = 1234u;
+        out_info->pso_ns = 5678u;
+        out_info->max_tg = 256u;
+        out_info->max_tg_inplace = entry_inplace ? 256u : 0u;
+    }
+    return DFM_M4_OK;
+}
+
+static void mock_m4_jit_release(void *pso) {
+    if (pso != NULL) {
+        atomic_fetch_add_explicit(&g_mock_jit_releases, 1u, memory_order_relaxed);
+        free(pso);
+    }
+}
+
+static int32_t mock_m4_stream_flush_advancing(DfmM4Stream *st, uint64_t *out_comp) {
+    (void)st;
+    uint64_t adv = atomic_load_explicit(&g_mock_flush_adv_seq, memory_order_acquire);
+    if (adv > atomic_load_explicit(&g_m4_mock_retired_seq, memory_order_relaxed)) {
+        atomic_store_explicit(&g_m4_mock_retired_seq, adv, memory_order_release);
+    }
+    if (out_comp) *out_comp = adv;
+    atomic_fetch_add_explicit(&g_m4_flushes, 1u, memory_order_release);
+    return DFM_M4_OK;
+}
+
+static int32_t mock_kdestroy_fn(uint64_t state_addr) {
+    (void)state_addr;
+    atomic_fetch_add_explicit(&g_mock_kdestroy_calls, 1u, memory_order_release);
+    return 0;
+}
+
+static DfmM4JitKernelDesc make_valid_test_jit_desc(uint32_t key_tag, int with_inplace) {
+    DfmM4JitKernelDesc d;
+    memset(&d, 0, sizeof(d));
+    d.desc_abi = DFM_M4_JIT_DESC_ABI;
+    d.nargs = 2u;
+    d.params_len = 4u;
+    d.alias_a = with_inplace ? 0u : 0xFFu;
+    d.alias_b = with_inplace ? 1u : 0xFFu;
+    d.read_mask = 1u;
+    d.write_mask = 2u;
+    d.full_write_mask = 2u;
+    d.tg_multiple = 32u;
+    d.tg_max = 256u;
+    d.flags = DFM_M4_JIT_F_GRID_STRIDE | DFM_M4_JIT_F_IDX32;
+    d.key_tag = key_tag;
+    for (uint32_t i = 0; i < 2u; i++) {
+        d.args[i].const_elems = 1u;
+        d.args[i].access = (i == 0u) ? DFM_M4_ARG_READ : DFM_M4_ARG_WRITE;
+        d.args[i].full_write = (i == 1u) ? 1u : 0u;
+        d.args[i].elem_bytes = 4u;
+        d.args[i].align = 4u;
+        d.args[i].ndyn = 1u;
+        d.args[i].dyn_word[0] = 0u;
+        d.args[i].dyn_word[1] = 0xFFu;
+        d.args[i].dyn_word[2] = 0xFFu;
+        d.args[i].dyn_word[3] = 0xFFu;
+    }
+    return d;
+}
+
+static void test_metal4_jit_compile_and_lifecycle_safety(void) {
+    atomic_store_explicit(&g_mock_jit_compiles, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_mock_jit_releases, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_mock_jit_force_rc, DFM_M4_OK, memory_order_relaxed);
+    atomic_store_explicit(&g_mock_jit_force_archive, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_mock_jit_ok, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_mock_kdestroy_calls, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_mock_flush_adv_seq, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_mock_retired_seq, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_force_retired_seq, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_force_rc, DFM_M4_OK, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_force_did_encode, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_flushes, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_fallbacks, 0u, memory_order_relaxed);
+
+    memset(&g_dfm_m4_test_ops, 0, sizeof(g_dfm_m4_test_ops));
+    g_dfm_m4_test_ops.global_info = mock_m4_global_info;
+    g_dfm_m4_test_ops.ctx_create = mock_m4_ctx_create;
+    g_dfm_m4_test_ops.ctx_destroy = mock_m4_ctx_destroy;
+    g_dfm_m4_test_ops.ctx_fast_nax_ok = mock_m4_ctx_fast_nax_ok;
+    g_dfm_m4_test_ops.ctx_staged_w4_ok = mock_m4_ctx_fast_nax_ok;
+    g_dfm_m4_test_ops.ctx_prefill_nax_ok = mock_m4_ctx_fast_nax_ok;
+    g_dfm_m4_test_ops.ctx_jit_ok = mock_m4_ctx_jit_ok;
+    g_dfm_m4_test_ops.ctx_jit_lang = mock_m4_ctx_jit_lang;
+    g_dfm_m4_test_ops.ctx_shader_validation = mock_m4_ctx_shader_validation;
+    g_dfm_m4_test_ops.ctx_identity = mock_m4_ctx_identity;
+    g_dfm_m4_test_ops.ctx_device_ptr = mock_m4_ctx_device_ptr;
+    g_dfm_m4_test_ops.jit_compile = mock_m4_jit_compile;
+    g_dfm_m4_test_ops.jit_release = mock_m4_jit_release;
+    g_dfm_m4_test_ops.wrap_host = mock_m4_wrap_host;
+    g_dfm_m4_test_ops.unwrap_buf = mock_m4_unwrap_buf;
+    g_dfm_m4_test_ops.alloc_buf = mock_m4_alloc_buf;
+    g_dfm_m4_test_ops.stream_create = mock_m4_stream_create;
+    g_dfm_m4_test_ops.stream_destroy = mock_m4_stream_destroy;
+    g_dfm_m4_test_ops.validate_plan = mock_m4_validate_plan;
+    g_dfm_m4_test_ops.stream_exec = mock_m4_stream_exec;
+    g_dfm_m4_test_ops.stream_flush = mock_m4_stream_flush_advancing;
+    g_dfm_m4_test_ops.stream_wait_seq = mock_m4_stream_wait_seq;
+    g_dfm_m4_test_ops.stream_sync = mock_m4_stream_sync;
+    g_dfm_m4_test_ops.stream_retired_seq = mock_m4_stream_retired_seq;
+    g_dfm_m4_test_ops.stream_reset = mock_m4_stream_reset;
+    g_dfm_m4_test_ops.record_fallback = mock_m4_record_fallback;
+    g_dfm_m4_test_ops.record_queue_switch = mock_m4_record_queue_switch;
+    g_mock_send_hook = mock_m4_send_hook;
+
+    uint64_t live_base = atomic_load_explicit(&get_rt()->m4_counters.jit_live_kernels, memory_order_relaxed);
+    DfmGpuDevice *d1 = make_mock_device(/*pinned=*/1, /*max_streams=*/1);
+    DfmGpuDevice *d2 = make_mock_device(/*pinned=*/1, /*max_streams=*/1);
+    char reason[128] = {0};
+    d1->m4_ctx = dfm_m4_call_ctx_create(d1->device_name, &get_rt()->m4_counters, reason, sizeof(reason));
+    d2->m4_ctx = dfm_m4_call_ctx_create(d2->device_name, &get_rt()->m4_counters, reason, sizeof(reason));
+    assert(d1->m4_ctx != NULL && d2->m4_ctx != NULL && d1->m4_ctx != d2->m4_ctx);
+
+    ErlNifEnv *env = enif_alloc_env();
+    ERL_NIF_TERM d1_t = enif_make_resource(env, d1);
+    ERL_NIF_TERM d2_t = enif_make_resource(env, d2);
+    ERL_NIF_TERM src_t = make_cstr_binary(env, "kernel void k() {}");
+    ERL_NIF_TERM entry_t = make_cstr_binary(env, "k");
+    ERL_NIF_TERM entry_ip_t = make_cstr_binary(env, "k_ip");
+    ERL_NIF_TERM entries_only = enif_make_tuple2(env, entry_t, g_atoms.nil);
+    ERL_NIF_TERM entries_both = enif_make_tuple2(env, entry_t, entry_ip_t);
+    DfmM4JitKernelDesc desc = make_valid_test_jit_desc(0xCAFEBABEu, 1);
+    ERL_NIF_TERM desc_t = make_test_bin_bytes(env, (const unsigned char *)&desc, sizeof(desc));
+
+    int arity = 0;
+    const ERL_NIF_TERM *elems = NULL;
+
+    /* 1. Wrong desc size -> {:error, :desc_invalid}; embedded NUL -> badarg. */
+    ERL_NIF_TERM bad_desc_t = make_cstr_binary(env, "short");
+    ERL_NIF_TERM c_bad_desc[5] = { d1_t, src_t, entries_only, bad_desc_t, g_atoms.nil };
+    ERL_NIF_TERM rep = nif_gpu_jit_compile(env, 5, c_bad_desc);
+    assert(enif_get_tuple(env, rep, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.error) &&
+           enif_is_identical(elems[1], g_atoms.desc_invalid));
+
+    unsigned char nul_src[4] = { 'a', '\0', 'b', 'c' };
+    ERL_NIF_TERM nul_src_t = make_test_bin_bytes(env, nul_src, sizeof(nul_src));
+    ERL_NIF_TERM c_nul[5] = { d1_t, nul_src_t, entries_only, desc_t, g_atoms.nil };
+    assert(mock_node(nif_gpu_jit_compile(env, 5, c_nul))->kind == MOCK_TERM_BADARG);
+
+    /* 2. Bridge DFM_M4_E_ENCODE -> {:error, {:compile, msg}}; ctx_jit_ok=0 -> :metal4_unavailable. */
+    atomic_store_explicit(&g_mock_jit_force_rc, DFM_M4_E_ENCODE, memory_order_release);
+    ERL_NIF_TERM c_ok_args[5] = { d1_t, src_t, entries_both, desc_t, g_atoms.nil };
+    rep = nif_gpu_jit_compile(env, 5, c_ok_args);
+    assert(enif_get_tuple(env, rep, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.error));
+    int ea = 0;
+    const ERL_NIF_TERM *ee = NULL;
+    assert(enif_get_tuple(env, elems[1], &ea, &ee) && ea == 2 &&
+           enif_is_identical(ee[0], g_atoms.compile));
+    atomic_store_explicit(&g_mock_jit_force_rc, DFM_M4_OK, memory_order_release);
+
+    atomic_store_explicit(&g_mock_jit_ok, 0, memory_order_release);
+    rep = nif_gpu_jit_compile(env, 5, c_ok_args);
+    assert(enif_get_tuple(env, rep, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.error) &&
+           enif_is_identical(elems[1], g_atoms.metal4_unavailable));
+    atomic_store_explicit(&g_mock_jit_ok, 1, memory_order_release);
+
+    /* 2b. Bridge DFM_M4_E_GPU -> {:error, binary} (transient, not {:compile, _});
+     * 3-tuple archive {nil, final, tmp} passes NULL archive_read_path. */
+    atomic_store_explicit(&g_mock_jit_force_rc, DFM_M4_E_GPU, memory_order_release);
+    rep = nif_gpu_jit_compile(env, 5, c_ok_args);
+    assert(enif_get_tuple(env, rep, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.error));
+    ErlNifBinary trans_msg = {0};
+    assert(enif_inspect_binary(env, elems[1], &trans_msg) && trans_msg.size > 0);
+    atomic_store_explicit(&g_mock_jit_force_rc, DFM_M4_OK, memory_order_release);
+
+    {
+        ErlNifEnv *ov_env = enif_alloc_env();
+        ERL_NIF_TERM ov_arch = enif_make_tuple3(
+            ov_env, g_atoms.nil, make_cstr_binary(ov_env, "/tmp/b.bin"), make_cstr_binary(ov_env, "/tmp/b.tmp")
+        );
+        ERL_NIF_TERM ov_args[5] = {
+            enif_make_resource(ov_env, d1),
+            make_cstr_binary(ov_env, "kernel void k() {}"),
+            enif_make_tuple2(ov_env, make_cstr_binary(ov_env, "k"), g_atoms.nil),
+            make_test_bin_bytes(ov_env, (const unsigned char *)&desc, sizeof(desc)),
+            ov_arch
+        };
+        atomic_store_explicit(&g_mock_last_arch_read_null, 0, memory_order_release);
+        ERL_NIF_TERM ov_rep = nif_gpu_jit_compile(ov_env, 5, ov_args);
+        assert(enif_get_tuple(ov_env, ov_rep, &arity, &elems) && arity == 3 &&
+               enif_is_identical(elems[0], g_atoms.ok));
+        assert(atomic_load_explicit(&g_mock_last_arch_read_null, memory_order_acquire) == 1);
+        enif_free_env(ov_env);
+    }
+
+    /* 2c. Bounded jit_refs cap rejects > DFM_M4_MAX_JIT_KERNELS with :metal4_bounds_error. */
+    {
+        ErlNifEnv *cap_env = enif_alloc_env();
+        ERL_NIF_TERM big_list = enif_make_list(cap_env, 0);
+        for (unsigned int i = 0; i < DFM_M4_MAX_JIT_KERNELS + 1u; i++) {
+            big_list = enif_make_list_cell(cap_env, g_atoms.nil, big_list);
+        }
+        DfmM4PlanHdr chdr;
+        memset(&chdr, 0, sizeof(chdr));
+        chdr.magic = DFM_M4_PLAN_MAGIC;
+        chdr.plan_abi = DFM_M4_PLAN_ABI;
+        ERL_NIF_TERM c_empty = enif_make_list(cap_env, 0);
+        ERL_NIF_TERM cap_argv[10] = {
+            enif_make_resource(cap_env, d1),
+            make_test_bin_bytes(cap_env, (const unsigned char *)&chdr, sizeof(chdr)),
+            big_list, c_empty, c_empty, enif_make_int64(cap_env, 0),
+            g_atoms.device, c_empty, enif_make_int(cap_env, 0), mock_term(&g_mock_ref_node)
+        };
+        ERL_NIF_TERM cap_rep = nif_gpu_exec_metal4_async(cap_env, 10, cap_argv);
+        assert(enif_get_tuple(cap_env, cap_rep, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) &&
+               enif_is_identical(elems[1], g_atoms.metal4_bounds_error));
+        enif_free_env(cap_env);
+    }
+
+    /* 2d. Bridge info propagates bound context shader_validation and device identity. */
+    {
+        DfmRtState *rt = get_rt();
+        pthread_mutex_lock(&rt->lock);
+        int saved_state = rt->m4_ctx_state;
+        int saved_sv = rt->m4_shader_validation;
+        uint64_t saved_reg = rt->m4_registry_id;
+        char saved_dn[128], saved_ga[64], saved_ob[32];
+        snprintf(saved_dn, sizeof(saved_dn), "%s", rt->m4_device_name);
+        snprintf(saved_ga, sizeof(saved_ga), "%s", rt->m4_gpu_arch);
+        snprintf(saved_ob, sizeof(saved_ob), "%s", rt->m4_os_build);
+        rt->m4_ctx_state = 1;
+        rt->m4_shader_validation = 1;
+        rt->m4_registry_id = 0x10004242ULL;
+        snprintf(rt->m4_device_name, sizeof(rt->m4_device_name), "Mock Metal GPU");
+        snprintf(rt->m4_gpu_arch, sizeof(rt->m4_gpu_arch), "applegpu_test");
+        snprintf(rt->m4_os_build, sizeof(rt->m4_os_build), "26A000");
+        pthread_mutex_unlock(&rt->lock);
+
+        ErlNifEnv *ienv = enif_alloc_env();
+        ERL_NIF_TERM info_map = nif_gpu_metal4_bridge_info(ienv, 0, NULL);
+        ERL_NIF_TERM sv_val = 0, reg_val = 0;
+        assert(enif_get_map_value(ienv, info_map, g_atoms.k_shader_validation, &sv_val) &&
+               enif_is_identical(sv_val, g_atoms.true_atom));
+        ErlNifUInt64 reg_u64 = 0;
+        assert(enif_get_map_value(ienv, info_map, g_atoms.k_registry_id, &reg_val) &&
+               enif_get_uint64(ienv, reg_val, &reg_u64) && reg_u64 == 0x10004242ULL);
+        enif_free_env(ienv);
+
+        pthread_mutex_lock(&rt->lock);
+        rt->m4_ctx_state = saved_state;
+        rt->m4_shader_validation = saved_sv;
+        rt->m4_registry_id = saved_reg;
+        snprintf(rt->m4_device_name, sizeof(rt->m4_device_name), "%s", saved_dn);
+        snprintf(rt->m4_gpu_arch, sizeof(rt->m4_gpu_arch), "%s", saved_ga);
+        snprintf(rt->m4_os_build, sizeof(rt->m4_os_build), "%s", saved_ob);
+        pthread_mutex_unlock(&rt->lock);
+    }
+
+    /* 3. enif_alloc_resource OOM releases compiled PSO(s) and restores jit_live_kernels. */
+    g_mock_fail_res_type = DFM_GPU_JIT_KERNEL_TYPE;
+    g_mock_fail_res_next = 1;
+    rep = nif_gpu_jit_compile(env, 5, c_ok_args);
+    g_mock_fail_res_type = NULL;
+    g_mock_fail_res_next = 0;
+    assert(enif_get_tuple(env, rep, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.error));
+    assert(atomic_load_explicit(&g_mock_jit_compiles, memory_order_acquire) ==
+           atomic_load_explicit(&g_mock_jit_releases, memory_order_acquire));
+    assert(atomic_load_explicit(&get_rt()->m4_counters.jit_live_kernels, memory_order_relaxed) == live_base);
+
+    /* 4. Successful compile with in-place + archive hit status + metadata map verification. */
+    atomic_store_explicit(&g_mock_jit_force_archive, 1u, memory_order_release);
+    ERL_NIF_TERM arch_tup = enif_make_tuple2(env, make_cstr_binary(env, "/tmp/a.bin"), make_cstr_binary(env, "/tmp/a.tmp"));
+    ERL_NIF_TERM c_arch_args[5] = { d1_t, src_t, entries_both, desc_t, arch_tup };
+    ErlNifEnv *k_env = enif_alloc_env();
+    ERL_NIF_TERM k_d1_t = enif_make_resource(k_env, d1);
+    ERL_NIF_TERM k_src_t = make_cstr_binary(k_env, "kernel void k() {}");
+    ERL_NIF_TERM k_entries_both = enif_make_tuple2(k_env, make_cstr_binary(k_env, "k"), make_cstr_binary(k_env, "k_ip"));
+    ERL_NIF_TERM k_desc_t = make_test_bin_bytes(k_env, (const unsigned char *)&desc, sizeof(desc));
+    ERL_NIF_TERM k_arch_tup = enif_make_tuple2(k_env, make_cstr_binary(k_env, "/tmp/a.bin"), make_cstr_binary(k_env, "/tmp/a.tmp"));
+    (void)c_arch_args; (void)arch_tup;
+    ERL_NIF_TERM k_args[5] = { k_d1_t, k_src_t, k_entries_both, k_desc_t, k_arch_tup };
+    rep = nif_gpu_jit_compile(k_env, 5, k_args);
+    assert(enif_get_tuple(k_env, rep, &arity, &elems) && arity == 3 &&
+           enif_is_identical(elems[0], g_atoms.ok));
+    DfmGpuJitKernel *jk = NULL;
+    assert(enif_get_resource(k_env, elems[1], DFM_GPU_JIT_KERNEL_TYPE, (void **)&jk) && jk != NULL);
+    assert(jk->magic == DFM_GPU_JIT_MAGIC && jk->backend == 1u);
+    assert(jk->handle != NULL && jk->handle_inplace != NULL);
+    assert(atomic_load_explicit(&get_rt()->m4_counters.jit_live_kernels, memory_order_relaxed) == live_base + 1u);
+    ERL_NIF_TERM mval = 0;
+    assert(enif_get_map_value(k_env, elems[2], g_atoms.k_archive, &mval) && enif_is_identical(mval, g_atoms.hit));
+
+    /* 5. Cross-device mismatch on gpu_exec_metal4_async/10 -> {:error, :metal4_unsupported}. */
+    DfmM4PlanHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = DFM_M4_PLAN_MAGIC;
+    hdr.plan_abi = DFM_M4_PLAN_ABI;
+    hdr.ncmd = 0;
+    ERL_NIF_TERM plan_t = make_test_bin_bytes(env, (const unsigned char *)&hdr, sizeof(hdr));
+    ERL_NIF_TERM empty = enif_make_list(env, 0);
+    ERL_NIF_TERM jit_list = enif_make_list_cell(env, enif_make_resource(env, jk), empty);
+    uint64_t fb_before = atomic_load_explicit(&g_m4_fallbacks, memory_order_relaxed);
+    ERL_NIF_TERM cross_argv[10] = {
+        d2_t, plan_t, jit_list, empty, empty, enif_make_int64(env, 0),
+        g_atoms.device, empty, enif_make_int(env, 0), mock_term(&g_mock_ref_node)
+    };
+    rep = nif_gpu_exec_metal4_async(env, 10, cross_argv);
+    assert(enif_get_tuple(env, rep, &arity, &elems) && arity == 2 &&
+           enif_is_identical(elems[0], g_atoms.error) &&
+           enif_is_identical(elems[1], g_atoms.metal4_unsupported));
+    assert(atomic_load_explicit(&g_m4_fallbacks, memory_order_relaxed) == fb_before + 1u);
+
+    /* 6. Mid-flight BEAM GC drop: drop caller ref while worker is paused BEFORE JIT job executes! */
+    pthread_mutex_lock(&g_m4_pause_lock);
+    g_m4_pause_armed = 1;
+    g_m4_paused_now = 0;
+    g_m4_pause_release = 0;
+    pthread_mutex_unlock(&g_m4_pause_lock);
+
+    ERL_NIF_TERM barrier_argv[10] = {
+        d1_t, plan_t, empty, empty, empty, enif_make_int64(env, 0),
+        g_atoms.device, empty, enif_make_int(env, 0), mock_term(&g_mock_ref_node)
+    };
+    uint64_t sends_base = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+    assert(enif_is_identical(nif_gpu_exec_metal4_async(env, 10, barrier_argv), g_atoms.pending));
+
+    pthread_mutex_lock(&g_m4_pause_lock);
+    while (!g_m4_paused_now) {
+        pthread_cond_wait(&g_m4_pause_cv, &g_m4_pause_lock);
+    }
+    pthread_mutex_unlock(&g_m4_pause_lock);
+
+    /* Enqueue JIT job with [jk] while worker is paused, then free k_env + env (dropping all caller refs!). */
+    ERL_NIF_TERM jit_argv[10] = {
+        d1_t, plan_t, jit_list, empty, empty, enif_make_int64(env, 0),
+        g_atoms.device, empty, enif_make_int(env, 0), mock_term(&g_mock_ref_node)
+    };
+    assert(enif_is_identical(nif_gpu_exec_metal4_async(env, 10, jit_argv), g_atoms.pending));
+    enif_free_env(k_env);
+    enif_free_env(env);
+    /* Caller refs are now GONE, yet jk MUST remain alive until the queued worker job finishes! */
+    assert(atomic_load_explicit(&get_rt()->m4_counters.jit_live_kernels, memory_order_relaxed) == live_base + 1u);
+
+    pthread_mutex_lock(&g_m4_pause_lock);
+    g_m4_pause_release = 1;
+    pthread_cond_broadcast(&g_m4_pause_cv);
+    pthread_mutex_unlock(&g_m4_pause_lock);
+
+    assert(wait_for_send_count_gt(sends_base + 1u, 2000));
+    /* Wait briefly for worker finish: to release jk after enif_send(). */
+    {
+        int64_t deadline = dfm_monotonic_ns() + 2000LL * 1000000LL;
+        while (atomic_load_explicit(&get_rt()->m4_counters.jit_live_kernels, memory_order_acquire) != live_base &&
+               dfm_monotonic_ns() < deadline) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    assert(atomic_load_explicit(&get_rt()->m4_counters.jit_live_kernels, memory_order_acquire) == live_base);
+    assert(atomic_load_explicit(&g_mock_jit_compiles, memory_order_acquire) ==
+           atomic_load_explicit(&g_mock_jit_releases, memory_order_acquire));
+
+    /* 7. Dead-caller job drop with jit_refs releases jit_res cleanly (zero leaks). */
+    ErlNifEnv *denv = enif_alloc_env();
+    ERL_NIF_TERM d1_t2 = enif_make_resource(denv, d1);
+    ERL_NIF_TERM d_src = make_cstr_binary(denv, "kernel void k2() {}");
+    ERL_NIF_TERM d_ent = enif_make_tuple2(denv, make_cstr_binary(denv, "k2"), g_atoms.nil);
+    ERL_NIF_TERM d_desc = make_test_bin_bytes(denv, (const unsigned char *)&desc, sizeof(desc));
+    ERL_NIF_TERM d_cargs[5] = { d1_t2, d_src, d_ent, d_desc, g_atoms.nil };
+    rep = nif_gpu_jit_compile(denv, 5, d_cargs);
+    assert(enif_get_tuple(denv, rep, &arity, &elems) && arity == 3 && enif_is_identical(elems[0], g_atoms.ok));
+    ERL_NIF_TERM d_plan = make_test_bin_bytes(denv, (const unsigned char *)&hdr, sizeof(hdr));
+    ERL_NIF_TERM d_empty = enif_make_list(denv, 0);
+    ERL_NIF_TERM d_jits = enif_make_list_cell(denv, elems[1], d_empty);
+
+    pthread_mutex_lock(&g_m4_pause_lock);
+    g_m4_pause_armed = 1;
+    g_m4_paused_now = 0;
+    g_m4_pause_release = 0;
+    pthread_mutex_unlock(&g_m4_pause_lock);
+
+    ERL_NIF_TERM b2[10] = {
+        d1_t2, d_plan, d_empty, d_empty, d_empty, enif_make_int64(denv, 0),
+        g_atoms.device, d_empty, enif_make_int(denv, 0), mock_term(&g_mock_ref_node)
+    };
+    sends_base = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+    assert(enif_is_identical(nif_gpu_exec_metal4_async(denv, 10, b2), g_atoms.pending));
+    pthread_mutex_lock(&g_m4_pause_lock);
+    while (!g_m4_paused_now) {
+        pthread_cond_wait(&g_m4_pause_cv, &g_m4_pause_lock);
+    }
+    pthread_mutex_unlock(&g_m4_pause_lock);
+
+    ERL_NIF_TERM dead_argv[10] = {
+        d1_t2, d_plan, d_jits, d_empty, d_empty, enif_make_int64(denv, 0),
+        g_atoms.device, d_empty, enif_make_int(denv, 0), mock_term(&g_mock_ref_node)
+    };
+    assert(enif_is_identical(nif_gpu_exec_metal4_async(denv, 10, dead_argv), g_atoms.pending));
+    atomic_store_explicit(&g_mock_process_alive, 0, memory_order_release);
+    enif_free_env(denv);
+
+    pthread_mutex_lock(&g_m4_pause_lock);
+    g_m4_pause_release = 1;
+    pthread_cond_broadcast(&g_m4_pause_cv);
+    pthread_mutex_unlock(&g_m4_pause_lock);
+
+    {
+        int64_t deadline = dfm_monotonic_ns() + 2000LL * 1000000LL;
+        while (atomic_load_explicit(&get_rt()->m4_counters.jit_live_kernels, memory_order_acquire) != live_base &&
+               dfm_monotonic_ns() < deadline) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    atomic_store_explicit(&g_mock_process_alive, 1, memory_order_release);
+    assert(atomic_load_explicit(&get_rt()->m4_counters.jit_live_kernels, memory_order_acquire) == live_base);
+    assert(atomic_load_explicit(&g_mock_jit_compiles, memory_order_acquire) ==
+           atomic_load_explicit(&g_mock_jit_releases, memory_order_acquire));
+
+    /* 8. Kernel-only retirement drain on idle Metal 4 flush (no pending_retire buffers). */
+    {
+        ErlNifEnv *renv = enif_alloc_env();
+        ERL_NIF_TERM r_d1 = enif_make_resource(renv, d1);
+        ERL_NIF_TERM r_plan = make_test_bin_bytes(renv, (const unsigned char *)&hdr, sizeof(hdr));
+        ERL_NIF_TERM r_empty = enif_make_list(renv, 0);
+        ERL_NIF_TERM r_async[10] = {
+            r_d1, r_plan, r_empty, r_empty, r_empty, enif_make_int64(renv, 0),
+            g_atoms.device_async, r_empty, enif_make_int(renv, 0), mock_term(&g_mock_ref_node)
+        };
+        uint64_t sub_before = atomic_load_explicit(&d1->streams[0]->submitted_seq, memory_order_acquire);
+        atomic_store_explicit(&g_mock_flush_adv_seq, sub_before + 1u, memory_order_release);
+
+        /* Retire a DfmGpuKernel BEFORE enqueueing the async M4 job so it enters s->pending_retire_kernels
+         * with used_seq[0] == sub_before + 1 and ZERO retired buffers; only the idle flush advances retired_seq! */
+        DfmGpuKernel *rk = (DfmGpuKernel *)enif_alloc_resource(DFM_GPU_KERNEL_TYPE, sizeof(DfmGpuKernel));
+        memset(rk, 0, sizeof(*rk));
+        enif_keep_resource(d1);
+        rk->dev = d1;
+        rk->state_addr = 0x1234u;
+        rk->exec_fn = mock_gpu_exec;
+        rk->destroy_fn = mock_kdestroy_fn;
+        rk->retire_node = (DfmRetiredKernel *)calloc(1, sizeof(DfmRetiredKernel));
+        atomic_init(&rk->used_seq[0], sub_before + 1u);
+        enif_release_resource(rk);
+
+        sends_base = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(renv, 10, r_async), g_atoms.pending));
+        assert(wait_for_send_count_gt(sends_base, 2000));
+
+        int64_t deadline = dfm_monotonic_ns() + 2000LL * 1000000LL;
+        while (atomic_load_explicit(&g_mock_kdestroy_calls, memory_order_acquire) == 0u &&
+               dfm_monotonic_ns() < deadline) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        assert(atomic_load_explicit(&g_mock_kdestroy_calls, memory_order_acquire) == 1u);
+        enif_free_env(renv);
+    }
+
+    /* 9. Atomic d->retired_count drains GC'd DLPack backing (alloc_bytes==0) on idle M4 flush. */
+    {
+        atomic_store_explicit(&g_dlpack_test_deleters, 0, memory_order_release);
+        ErlNifEnv *benv = enif_alloc_env();
+        ERL_NIF_TERM b_d1 = enif_make_resource(benv, d1);
+        ERL_NIF_TERM b_plan = make_test_bin_bytes(benv, (const unsigned char *)&hdr, sizeof(hdr));
+        ERL_NIF_TERM b_empty = enif_make_list(benv, 0);
+        ERL_NIF_TERM b_async[10] = {
+            b_d1, b_plan, b_empty, b_empty, b_empty, enif_make_int64(benv, 0),
+            g_atoms.device_async, b_empty, enif_make_int(benv, 0), mock_term(&g_mock_ref_node)
+        };
+        uint64_t sub_before = atomic_load_explicit(&d1->streams[0]->submitted_seq, memory_order_acquire);
+        atomic_store_explicit(&g_mock_flush_adv_seq, sub_before + 1u, memory_order_release);
+
+        DLManagedTensor *dlm = (DLManagedTensor *)calloc(1, sizeof(DLManagedTensor));
+        dlm->deleter = counting_dlpack_deleter;
+        DfmGpuBacking *dbk = (DfmGpuBacking *)calloc(1, sizeof(DfmGpuBacking));
+        dbk->dev = d1;
+        dbk->origin = DFM_BACKING_DLPACK;
+        dbk->dlpack_managed = dlm;
+        dbk->dlpack_versioned = 0;
+        atomic_init(&dbk->refcount, 1);
+        atomic_init(&dbk->writer_stream, -1);
+        atomic_init(&dbk->used_seq[0], sub_before + 1u);
+
+        /* Pause worker inside mock_m4_stream_exec (AFTER pre-job drain_retired_stream_ex) so
+         * s->pending_retire is NULL and dbk is solely on d->retired when idle flush runs! */
+        pthread_mutex_lock(&g_m4_pause_lock);
+        g_m4_pause_armed = 1;
+        g_m4_paused_now = 0;
+        g_m4_pause_release = 0;
+        pthread_mutex_unlock(&g_m4_pause_lock);
+
+        sends_base = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(benv, 10, b_async), g_atoms.pending));
+
+        pthread_mutex_lock(&g_m4_pause_lock);
+        while (!g_m4_paused_now) {
+            pthread_cond_wait(&g_m4_pause_cv, &g_m4_pause_lock);
+        }
+        pthread_mutex_unlock(&g_m4_pause_lock);
+
+        /* Retire dbk while worker is paused inside stream_exec (s->pending_retire == NULL). */
+        pthread_mutex_lock(&d1->retire_lock);
+        backing_unref_locked(d1, dbk);
+        pthread_mutex_unlock(&d1->retire_lock);
+        assert(atomic_load_explicit(&d1->retired_count, memory_order_acquire) >= 1u);
+
+        pthread_mutex_lock(&g_m4_pause_lock);
+        g_m4_pause_release = 1;
+        pthread_cond_broadcast(&g_m4_pause_cv);
+        pthread_mutex_unlock(&g_m4_pause_lock);
+
+        assert(wait_for_send_count_gt(sends_base, 2000));
+
+        int64_t deadline = dfm_monotonic_ns() + 2000LL * 1000000LL;
+        while (atomic_load_explicit(&g_dlpack_test_deleters, memory_order_acquire) == 0 &&
+               dfm_monotonic_ns() < deadline) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        assert(atomic_load_explicit(&g_dlpack_test_deleters, memory_order_acquire) == 1);
+        assert(atomic_load_explicit(&d1->retired_count, memory_order_acquire) == 0u);
+        enif_free_env(benv);
+    }
+
+    /* 10. atexit drain skips foreign DLPack deleters and queued jobs; normal worker stop drains both cleanly. */
+    {
+        g_mock_send_hook = NULL;
+
+        /* 10a. Idle stream with retired foreign DLPack backing: atexit stop skips DLPack deleter. */
+        DfmGpuDevice *d_exit = make_mock_device(/*pinned=*/1, /*max_streams=*/1);
+        atomic_store_explicit(&g_dlpack_test_deleters, 0, memory_order_release);
+
+        DLManagedTensor *dlm_ex = (DLManagedTensor *)calloc(1, sizeof(DLManagedTensor));
+        dlm_ex->deleter = counting_dlpack_deleter;
+        DfmGpuBacking *bk_ex = (DfmGpuBacking *)calloc(1, sizeof(DfmGpuBacking));
+        bk_ex->dev = d_exit;
+        bk_ex->origin = DFM_BACKING_DLPACK;
+        bk_ex->dlpack_managed = dlm_ex;
+        atomic_init(&bk_ex->refcount, 1);
+        atomic_init(&bk_ex->writer_stream, -1);
+
+        pthread_mutex_lock(&d_exit->retire_lock);
+        backing_unref_locked(d_exit, bk_ex);
+        pthread_mutex_unlock(&d_exit->retire_lock);
+
+        dfm_gpu_stream_request_stop_ex(d_exit->streams[0], 1);
+        assert(dfm_gpu_stream_wait_stop_ms(d_exit->streams[0], 2000) == 1);
+        assert(atomic_load_explicit(&g_dlpack_test_deleters, memory_order_acquire) == 0);
+
+        /* Test teardown subsequently drains bk_ex cleanly with zero leaks. */
+        destroy_mock_device(d_exit);
+        assert(atomic_load_explicit(&g_dlpack_test_deleters, memory_order_acquire) == 1);
+
+        /* 10b. Busy stream with queued job2 behind stalled job1: atexit stop exits without running job2! */
+        DfmGpuDevice *d_exit_q = make_mock_device(/*pinned=*/1, /*max_streams=*/1);
+        pthread_mutex_lock(&g_stall_lock);
+        g_stall_target_ctx = 0;
+        g_stall_active = 1;
+        g_stall_entered = 0;
+        pthread_mutex_unlock(&g_stall_lock);
+
+        ErlNifEnv *ex_env = enif_alloc_env();
+        DfmGpuJob *ex_j1 = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        enif_keep_resource(d_exit_q);
+        ex_j1->kind = DFM_JOB_SYNC;
+        ex_j1->dev = d_exit_q;
+        ex_j1->env = enif_alloc_env();
+        ex_j1->ref = mock_term(&g_mock_ref_node);
+        ex_j1->u.sync.target_seq = 0;
+        assert(enif_is_identical(dfm_gpu_submit_job(ex_env, d_exit_q->streams[0], ex_j1), g_atoms.pending));
+        assert(wait_for_stall_entered(5000) == 1);
+
+        uint64_t ex_syncs_after_j1 = atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_acquire);
+        DfmGpuJob *ex_j2 = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        enif_keep_resource(d_exit_q);
+        ex_j2->kind = DFM_JOB_SYNC;
+        ex_j2->dev = d_exit_q;
+        ex_j2->env = enif_alloc_env();
+        ex_j2->ref = mock_term(&g_mock_ref_node);
+        ex_j2->u.sync.target_seq = 0;
+        assert(enif_is_identical(dfm_gpu_submit_job(ex_env, d_exit_q->streams[0], ex_j2), g_atoms.pending));
+
+        dfm_gpu_stream_request_stop_ex(d_exit_q->streams[0], 1);
+        pthread_mutex_lock(&g_stall_lock);
+        g_stall_active = 0;
+        pthread_cond_broadcast(&g_stall_cond);
+        pthread_mutex_unlock(&g_stall_lock);
+
+        assert(dfm_gpu_stream_wait_stop_ms(d_exit_q->streams[0], 2000) == 1);
+        assert(d_exit_q->streams[0]->head == ex_j2);
+        assert(atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_acquire) == ex_syncs_after_j1);
+
+        /* Release skipped queued job2 cleanly so leak checks pass with zero leaks. */
+        d_exit_q->streams[0]->head = NULL;
+        d_exit_q->streams[0]->tail = NULL;
+        atomic_store_explicit(&d_exit_q->streams[0]->queued_count, 0, memory_order_release);
+        enif_free_env(ex_j2->env);
+        enif_release_resource(ex_j2->dev);
+        free(ex_j2);
+        enif_free_env(ex_env);
+        destroy_mock_device(d_exit_q);
+
+        /* 10c. Normal stop: worker DOES drain queued job2 and retired DLPack backing on exit! */
+        DfmGpuDevice *d_norm = make_mock_device(/*pinned=*/1, /*max_streams=*/1);
+        atomic_store_explicit(&g_dlpack_test_deleters, 0, memory_order_release);
+
+        DLManagedTensor *dlm_nm = (DLManagedTensor *)calloc(1, sizeof(DLManagedTensor));
+        dlm_nm->deleter = counting_dlpack_deleter;
+        DfmGpuBacking *bk_nm = (DfmGpuBacking *)calloc(1, sizeof(DfmGpuBacking));
+        bk_nm->dev = d_norm;
+        bk_nm->origin = DFM_BACKING_DLPACK;
+        bk_nm->dlpack_managed = dlm_nm;
+        atomic_init(&bk_nm->refcount, 1);
+        atomic_init(&bk_nm->writer_stream, -1);
+
+        pthread_mutex_lock(&d_norm->retire_lock);
+        backing_unref_locked(d_norm, bk_nm);
+        pthread_mutex_unlock(&d_norm->retire_lock);
+
+        pthread_mutex_lock(&g_stall_lock);
+        g_stall_target_ctx = 0;
+        g_stall_active = 1;
+        g_stall_entered = 0;
+        pthread_mutex_unlock(&g_stall_lock);
+
+        ErlNifEnv *nm_env = enif_alloc_env();
+        DfmGpuJob *nm_j1 = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        enif_keep_resource(d_norm);
+        nm_j1->kind = DFM_JOB_SYNC;
+        nm_j1->dev = d_norm;
+        nm_j1->env = enif_alloc_env();
+        nm_j1->ref = mock_term(&g_mock_ref_node);
+        nm_j1->u.sync.target_seq = 0;
+        assert(enif_is_identical(dfm_gpu_submit_job(nm_env, d_norm->streams[0], nm_j1), g_atoms.pending));
+        assert(wait_for_stall_entered(5000) == 1);
+
+        uint64_t nm_syncs_after_j1 = atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_acquire);
+        DfmGpuJob *nm_j2 = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        enif_keep_resource(d_norm);
+        nm_j2->kind = DFM_JOB_SYNC;
+        nm_j2->dev = d_norm;
+        nm_j2->env = enif_alloc_env();
+        nm_j2->ref = mock_term(&g_mock_ref_node);
+        nm_j2->u.sync.target_seq = 0;
+        assert(enif_is_identical(dfm_gpu_submit_job(nm_env, d_norm->streams[0], nm_j2), g_atoms.pending));
+
+        dfm_gpu_stream_request_stop(d_norm->streams[0]);
+        pthread_mutex_lock(&g_stall_lock);
+        g_stall_active = 0;
+        pthread_cond_broadcast(&g_stall_cond);
+        pthread_mutex_unlock(&g_stall_lock);
+
+        assert(dfm_gpu_stream_wait_stop_ms(d_norm->streams[0], 2000) == 1);
+        assert(d_norm->streams[0]->head == NULL);
+        assert(atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_acquire) == nm_syncs_after_j1 + 1);
+        assert(atomic_load_explicit(&g_dlpack_test_deleters, memory_order_acquire) == 1);
+        enif_free_env(nm_env);
+        destroy_mock_device(d_norm);
+    }
+
+    DfmGpuBuf *leftover = take_captured_m4_out_buf();
+    if (leftover != NULL) enif_release_resource(leftover);
+    g_mock_send_hook = NULL;
+    destroy_mock_device(d1);
+    destroy_mock_device(d2);
+    memset(&g_dfm_m4_test_ops, 0, sizeof(g_dfm_m4_test_ops));
+    printf("PASS: test_metal4_jit_compile_and_lifecycle_safety\n");
+}
+
 int main(void) {
     (void)dfm_test_nif_init_placeholder();
     ErlNifEnv *init_env = enif_alloc_env();
@@ -4655,7 +5410,8 @@ int main(void) {
     test_metal4_bridge_queue_and_lifecycle_safety();
     test_cuda_uma_without_host_wrap();
     test_metal_host_wrap_probe();
+    test_metal4_jit_compile_and_lifecycle_safety();
 
-    printf("ALL 10 DFM NIF SAFETY TESTS PASSED\n");
+    printf("ALL 11 DFM NIF SAFETY TESTS PASSED\n");
     return 0;
 }

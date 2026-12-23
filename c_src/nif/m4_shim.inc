@@ -19,6 +19,29 @@ typedef struct {
     int (*ctx_fast_nax_ok)(const DfmM4Ctx *ctx);
     int (*ctx_staged_w4_ok)(const DfmM4Ctx *ctx);
     int (*ctx_prefill_nax_ok)(const DfmM4Ctx *ctx);
+    int (*ctx_jit_ok)(const DfmM4Ctx *ctx);
+    uint32_t (*ctx_jit_lang)(const DfmM4Ctx *ctx);
+    int (*ctx_shader_validation)(const DfmM4Ctx *ctx);
+    void (*ctx_identity)(
+        const DfmM4Ctx *ctx,
+        uint64_t *out_registry_id,
+        char *out_device_name, size_t device_name_cap,
+        char *out_gpu_arch, size_t gpu_arch_cap,
+        char *out_os_build, size_t os_build_cap
+    );
+    const void *(*ctx_device_ptr)(const DfmM4Ctx *ctx);
+    int32_t (*jit_compile)(
+        DfmM4Ctx *ctx,
+        const char *src, size_t src_len,
+        const char *entry, const char *entry_inplace,
+        const DfmM4JitKernelDesc *desc,
+        const char *archive_read_path, const char *archive_write_path,
+        const char *archive_tmp_path,
+        void **out_pso, void **out_pso_inplace,
+        DfmM4JitCompileInfo *out_info,
+        char *err, size_t err_cap
+    );
+    void (*jit_release)(void *pso);
     void *(*wrap_host)(DfmM4Ctx *ctx, void *ptr, size_t length);
     void (*unwrap_buf)(void *mtl_buf);
     void *(*alloc_buf)(DfmM4Ctx *ctx, size_t length);
@@ -66,6 +89,14 @@ static void dfm_m4_call_global_info(const DfmM4Counters *counters, DfmM4Info *ou
         out->queue_switch_count = atomic_load_explicit(&counters->queue_switch_count, memory_order_relaxed);
         out->gpu_time_ns = atomic_load_explicit(&counters->gpu_time_ns, memory_order_relaxed);
         out->host_encode_ns = atomic_load_explicit(&counters->host_encode_ns, memory_order_relaxed);
+        out->jit_compile_count = atomic_load_explicit(&counters->jit_compile_count, memory_order_relaxed);
+        out->jit_compile_error = atomic_load_explicit(&counters->jit_compile_error, memory_order_relaxed);
+        out->jit_compile_ns = atomic_load_explicit(&counters->jit_compile_ns, memory_order_relaxed);
+        out->jit_archive_hit = atomic_load_explicit(&counters->jit_archive_hit, memory_order_relaxed);
+        out->jit_archive_miss = atomic_load_explicit(&counters->jit_archive_miss, memory_order_relaxed);
+        out->jit_archive_store_fail = atomic_load_explicit(&counters->jit_archive_store_fail, memory_order_relaxed);
+        out->jit_dispatch_count = atomic_load_explicit(&counters->jit_dispatch_count, memory_order_relaxed);
+        out->jit_live_kernels = atomic_load_explicit(&counters->jit_live_kernels, memory_order_relaxed);
     }
     snprintf(out->reason, sizeof(out->reason), "test harness");
     if (g_dfm_m4_test_ops.global_info) g_dfm_m4_test_ops.global_info(counters, out);
@@ -93,6 +124,66 @@ static int dfm_m4_call_ctx_prefill_nax_ok(const DfmM4Ctx *ctx) {
     if (!ctx) return 0;
     if (g_dfm_m4_test_ops.ctx_prefill_nax_ok) return g_dfm_m4_test_ops.ctx_prefill_nax_ok(ctx);
     return dfm_m4_call_ctx_fast_nax_ok(ctx);
+}
+static int dfm_m4_call_ctx_jit_ok(const DfmM4Ctx *ctx) {
+    if (!ctx) return 0;
+    return g_dfm_m4_test_ops.ctx_jit_ok ? g_dfm_m4_test_ops.ctx_jit_ok(ctx) : 1;
+}
+static uint32_t dfm_m4_call_ctx_jit_lang(const DfmM4Ctx *ctx) {
+    if (!ctx) return 0u;
+    return g_dfm_m4_test_ops.ctx_jit_lang ? g_dfm_m4_test_ops.ctx_jit_lang(ctx) : 410u;
+}
+static int dfm_m4_call_ctx_shader_validation(const DfmM4Ctx *ctx) {
+    if (!ctx) return 0;
+    return g_dfm_m4_test_ops.ctx_shader_validation ? g_dfm_m4_test_ops.ctx_shader_validation(ctx) : 0;
+}
+static void dfm_m4_call_ctx_identity(
+    const DfmM4Ctx *ctx,
+    uint64_t *out_registry_id,
+    char *out_device_name, size_t device_name_cap,
+    char *out_gpu_arch, size_t gpu_arch_cap,
+    char *out_os_build, size_t os_build_cap
+) {
+    if (out_registry_id) *out_registry_id = 0u;
+    if (out_device_name && device_name_cap > 0) out_device_name[0] = '\0';
+    if (out_gpu_arch && gpu_arch_cap > 0) out_gpu_arch[0] = '\0';
+    if (out_os_build && os_build_cap > 0) out_os_build[0] = '\0';
+    if (ctx && g_dfm_m4_test_ops.ctx_identity) {
+        g_dfm_m4_test_ops.ctx_identity(
+            ctx, out_registry_id, out_device_name, device_name_cap,
+            out_gpu_arch, gpu_arch_cap, out_os_build, os_build_cap
+        );
+    }
+}
+static const void *dfm_m4_call_ctx_device_ptr(const DfmM4Ctx *ctx) {
+    if (!ctx) return NULL;
+    return g_dfm_m4_test_ops.ctx_device_ptr ? g_dfm_m4_test_ops.ctx_device_ptr(ctx) : (const void *)ctx;
+}
+static int32_t dfm_m4_call_jit_compile(
+    DfmM4Ctx *ctx,
+    const char *src, size_t src_len,
+    const char *entry, const char *entry_inplace,
+    const DfmM4JitKernelDesc *desc,
+    const char *archive_read_path, const char *archive_write_path,
+    const char *archive_tmp_path,
+    void **out_pso, void **out_pso_inplace,
+    DfmM4JitCompileInfo *out_info,
+    char *err, size_t err_cap
+) {
+    if (out_pso) *out_pso = NULL;
+    if (out_pso_inplace) *out_pso_inplace = NULL;
+    if (out_info) memset(out_info, 0, sizeof(*out_info));
+    if (err && err_cap > 0) err[0] = '\0';
+    return g_dfm_m4_test_ops.jit_compile
+        ? g_dfm_m4_test_ops.jit_compile(
+              ctx, src, src_len, entry, entry_inplace, desc,
+              archive_read_path, archive_write_path, archive_tmp_path,
+              out_pso, out_pso_inplace, out_info, err, err_cap
+          )
+        : DFM_M4_E_UNSUPPORTED;
+}
+static void dfm_m4_call_jit_release(void *pso) {
+    if (pso && g_dfm_m4_test_ops.jit_release) g_dfm_m4_test_ops.jit_release(pso);
 }
 static void *dfm_m4_call_wrap_host(DfmM4Ctx *ctx, void *ptr, size_t len) {
     return g_dfm_m4_test_ops.wrap_host ? g_dfm_m4_test_ops.wrap_host(ctx, ptr, len) : NULL;
@@ -174,6 +265,13 @@ static int32_t dfm_m4_call_stream_reset(DfmM4Stream *st, uint64_t resume_seq) {
 #define dfm_m4_call_ctx_fast_nax_ok(ctx)                dfm_m4_ctx_fast_nax_ok(ctx)
 #define dfm_m4_call_ctx_staged_w4_ok(ctx)               dfm_m4_ctx_staged_w4_ok(ctx)
 #define dfm_m4_call_ctx_prefill_nax_ok(ctx)             dfm_m4_ctx_prefill_nax_ok(ctx)
+#define dfm_m4_call_ctx_jit_ok(ctx)                     dfm_m4_ctx_jit_ok(ctx)
+#define dfm_m4_call_ctx_jit_lang(ctx)                   dfm_m4_ctx_jit_lang(ctx)
+#define dfm_m4_call_ctx_shader_validation(ctx)          dfm_m4_ctx_shader_validation(ctx)
+#define dfm_m4_call_ctx_identity(c,r,dn,dnc,ga,gac,ob,obc) dfm_m4_ctx_identity(c,r,dn,dnc,ga,gac,ob,obc)
+#define dfm_m4_call_ctx_device_ptr(ctx)                 dfm_m4_ctx_device_ptr(ctx)
+#define dfm_m4_call_jit_compile(c,s,sl,e,ei,d,ar,aw,at,op,opi,oi,er,ec) dfm_m4_jit_compile(c,s,sl,e,ei,d,ar,aw,at,op,opi,oi,er,ec)
+#define dfm_m4_call_jit_release(pso)                    dfm_m4_jit_release(pso)
 #define dfm_m4_call_wrap_host(ctx, ptr, len)            dfm_m4_wrap_host(ctx, ptr, len)
 #define dfm_m4_call_unwrap_buf(buf)                     dfm_m4_unwrap_buf(buf)
 #define dfm_m4_call_alloc_buf(ctx, len)                 dfm_m4_alloc_buf(ctx, len)
@@ -199,6 +297,14 @@ static inline void dfm_m4_call_global_info(const DfmM4Counters *counters, DfmM4I
         out->queue_switch_count = atomic_load_explicit(&counters->queue_switch_count, memory_order_relaxed);
         out->gpu_time_ns = atomic_load_explicit(&counters->gpu_time_ns, memory_order_relaxed);
         out->host_encode_ns = atomic_load_explicit(&counters->host_encode_ns, memory_order_relaxed);
+        out->jit_compile_count = atomic_load_explicit(&counters->jit_compile_count, memory_order_relaxed);
+        out->jit_compile_error = atomic_load_explicit(&counters->jit_compile_error, memory_order_relaxed);
+        out->jit_compile_ns = atomic_load_explicit(&counters->jit_compile_ns, memory_order_relaxed);
+        out->jit_archive_hit = atomic_load_explicit(&counters->jit_archive_hit, memory_order_relaxed);
+        out->jit_archive_miss = atomic_load_explicit(&counters->jit_archive_miss, memory_order_relaxed);
+        out->jit_archive_store_fail = atomic_load_explicit(&counters->jit_archive_store_fail, memory_order_relaxed);
+        out->jit_dispatch_count = atomic_load_explicit(&counters->jit_dispatch_count, memory_order_relaxed);
+        out->jit_live_kernels = atomic_load_explicit(&counters->jit_live_kernels, memory_order_relaxed);
     }
     snprintf(out->reason, sizeof(out->reason), "not compiled");
 }
@@ -213,6 +319,41 @@ static inline void dfm_m4_call_ctx_destroy(DfmM4Ctx *c) { (void)c; }
 static inline int dfm_m4_call_ctx_fast_nax_ok(const DfmM4Ctx *c) { (void)c; return 0; }
 static inline int dfm_m4_call_ctx_staged_w4_ok(const DfmM4Ctx *c) { (void)c; return 0; }
 static inline int dfm_m4_call_ctx_prefill_nax_ok(const DfmM4Ctx *c) { (void)c; return 0; }
+static inline int dfm_m4_call_ctx_jit_ok(const DfmM4Ctx *c) { (void)c; return 0; }
+static inline uint32_t dfm_m4_call_ctx_jit_lang(const DfmM4Ctx *c) { (void)c; return 0u; }
+static inline int dfm_m4_call_ctx_shader_validation(const DfmM4Ctx *c) { (void)c; return 0; }
+static inline void dfm_m4_call_ctx_identity(
+    const DfmM4Ctx *c,
+    uint64_t *r,
+    char *dn, size_t dnc,
+    char *ga, size_t gac,
+    char *ob, size_t obc
+) {
+    (void)c;
+    if (r) *r = 0u;
+    if (dn && dnc > 0) dn[0] = '\0';
+    if (ga && gac > 0) ga[0] = '\0';
+    if (ob && obc > 0) ob[0] = '\0';
+}
+static inline const void *dfm_m4_call_ctx_device_ptr(const DfmM4Ctx *c) { (void)c; return NULL; }
+static inline int32_t dfm_m4_call_jit_compile(
+    DfmM4Ctx *c,
+    const char *s, size_t sl,
+    const char *e, const char *ei,
+    const DfmM4JitKernelDesc *d,
+    const char *ar, const char *aw, const char *at,
+    void **op, void **opi,
+    DfmM4JitCompileInfo *oi,
+    char *er, size_t ec
+) {
+    (void)c; (void)s; (void)sl; (void)e; (void)ei; (void)d; (void)ar; (void)aw; (void)at;
+    if (op) *op = NULL;
+    if (opi) *opi = NULL;
+    if (oi) memset(oi, 0, sizeof(*oi));
+    if (er && ec > 0) snprintf(er, ec, "not compiled");
+    return DFM_M4_E_UNSUPPORTED;
+}
+static inline void dfm_m4_call_jit_release(void *pso) { (void)pso; }
 static inline void *dfm_m4_call_wrap_host(DfmM4Ctx *c, void *p, size_t l) { (void)c; (void)p; (void)l; return NULL; }
 static inline void dfm_m4_call_unwrap_buf(void *b) { (void)b; }
 static inline void *dfm_m4_call_alloc_buf(DfmM4Ctx *c, size_t l) { (void)c; (void)l; return NULL; }

@@ -6,7 +6,7 @@
  * mpp::tensor_ops::matmul2d NAX) with zero macOS 26-only ObjC symbols.
  *
  * Safe under RTLD_NODELETE and NIF hot upgrades:
- *   - ZERO Objective-C @interface / @implementation classes
+ *   - ZERO Objective-C class definitions
  *   - ZERO Objective-C blocks / completion handlers / GCD queues
  *   - Every C export wrapped in @autoreleasepool {}
  *   - All retained Foundation/Metal handles bridged via CFBridgingRetain / CFRelease
@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
@@ -30,7 +31,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "dfm_metal4_bridge.h"
 
@@ -52,7 +56,9 @@ struct DfmM4Stream {
     uint32_t open_dispatches;
     uint64_t open_min_seq;
     uint64_t open_max_seq;
+    CFMutableSetRef open_jit_hold;                  /* Retains JIT PSOs encoded into open_cb */
     void *inflight[DFM_M4_RING_CAP];                /* CFBridgingRetain(id<MTLCommandBuffer>) */
+    CFMutableSetRef inflight_jit_hold[DFM_M4_RING_CAP];
     uint64_t inflight_min_seq[DFM_M4_RING_CAP];
     uint64_t inflight_max_seq[DFM_M4_RING_CAP];
     uint32_t inflight_head;
@@ -65,8 +71,14 @@ struct DfmM4Stream {
 static pthread_once_t g_m4_probe_once = PTHREAD_ONCE_INIT;
 static int g_m4_probe_available = 0;
 static int g_m4_probe_apple10 = 0;
+static int g_m4_probe_jit_ok = 0;
+static uint32_t g_m4_probe_jit_lang = 0;
+static int g_m4_probe_shader_validation = 0;
 static uint64_t g_m4_probe_metallib_bytes = 0;
+static uint64_t g_m4_probe_registry_id = 0;
 static char g_m4_probe_dev_name[128] = {0};
+static char g_m4_probe_gpu_arch[64] = {0};
+static char g_m4_probe_os_build[32] = {0};
 static char g_m4_probe_reason[128] = {0};
 
 static inline uint16_t dfm_f32_to_bf16(float f) {
@@ -169,7 +181,54 @@ static const uint8_t *dfm_m4_find_embedded_metallib(unsigned long *out_size) {
     return sec_data;
 }
 
+static void dfm_m4_read_os_build(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    size_t sz = cap - 1u;
+    if (sysctlbyname("kern.osversion", out, &sz, NULL, 0) == 0 && sz < cap) {
+        out[sz] = '\0';
+    } else {
+        out[0] = '\0';
+    }
+}
+
+static void dfm_m4_read_gpu_arch(id<MTLDevice> dev, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (dev == nil) return;
+    if (@available(macOS 14.0, *)) {
+        MTLArchitecture *arch = dev.architecture;
+        if (arch != nil && arch.name != nil) {
+            snprintf(out, cap, "%s", arch.name.UTF8String);
+        }
+    }
+}
+
+static uint32_t dfm_m4_detect_jit_lang(void) {
+#if defined(__MAC_27_0)
+    if (@available(macOS 27.0, *)) {
+        return 410u;
+    }
+#endif
+    return 400u;
+}
+
+static int dfm_m4_detect_shader_validation(id<MTLDevice> dev) {
+    const char *env = getenv("MTL_SHADER_VALIDATION");
+    if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) {
+        return 1;
+    }
+    if (dev != nil) {
+        NSString *cls_name = NSStringFromClass([dev class]);
+        if (cls_name != nil && [cls_name hasPrefix:@"MTLGPUDebug"]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int dfm_m4_probe_device_caps(
+    const char *expected_device_name,
     id<MTLDevice> *out_dev,
     char *reason_buf,
     size_t reason_cap,
@@ -194,16 +253,64 @@ static int dfm_m4_probe_device_caps(
     if (out_lib_bytes) *out_lib_bytes = (uint64_t)lib_sz;
 
     NSArray<id<MTLDevice>> *all_devs = MTLCopyAllDevices();
-    if (all_devs == nil || [all_devs count] != 1) {
-        snprintf(reason_buf, reason_cap, "unambiguous single Metal device required");
-        return 0;
+    id<MTLDevice> sys_dev = MTLCreateSystemDefaultDevice();
+    id<MTLDevice> dev = nil;
+
+    if (expected_device_name != NULL && expected_device_name[0] != '\0') {
+        id<MTLDevice> best_unified = nil;
+        id<MTLDevice> first_match = nil;
+        if (all_devs != nil) {
+            NSUInteger count = [all_devs count];
+            for (NSUInteger i = 0; i < count; i++) {
+                id<MTLDevice> cand = [all_devs objectAtIndex:i];
+                if (cand == nil || cand.name == nil) continue;
+                if (strcmp(cand.name.UTF8String, expected_device_name) != 0) continue;
+                if (first_match == nil) first_match = cand;
+                if (cand.hasUnifiedMemory) {
+                    if (best_unified == nil) best_unified = cand;
+                    if ([cand supportsFamily:DFM_M4_APPLE10_FAMILY]) {
+                        dev = cand;
+                        break;
+                    }
+                }
+            }
+        }
+        if (dev == nil && sys_dev != nil && sys_dev.name != nil &&
+            strcmp(sys_dev.name.UTF8String, expected_device_name) == 0) {
+            dev = sys_dev;
+        }
+        if (dev == nil) dev = (best_unified != nil) ? best_unified : first_match;
+        if (dev == nil) {
+            snprintf(reason_buf, reason_cap, "Metal device name mismatch");
+            return 0;
+        }
+    } else {
+        if (sys_dev != nil && sys_dev.hasUnifiedMemory &&
+            [sys_dev supportsFamily:DFM_M4_APPLE10_FAMILY]) {
+            dev = sys_dev;
+        } else if (all_devs != nil) {
+            NSUInteger count = [all_devs count];
+            for (NSUInteger i = 0; i < count; i++) {
+                id<MTLDevice> cand = [all_devs objectAtIndex:i];
+                if (cand != nil && cand.hasUnifiedMemory &&
+                    [cand supportsFamily:DFM_M4_APPLE10_FAMILY]) {
+                    dev = cand;
+                    break;
+                }
+            }
+            if (dev == nil) {
+                dev = (sys_dev != nil) ? sys_dev : (count > 0 ? [all_devs objectAtIndex:0] : nil);
+            }
+        } else {
+            dev = sys_dev;
+        }
+        if (dev == nil) {
+            snprintf(reason_buf, reason_cap, "no Metal device available");
+            return 0;
+        }
     }
 
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (dev == nil || [all_devs objectAtIndex:0] != dev) {
-        snprintf(reason_buf, reason_cap, "MTLCreateSystemDefaultDevice mismatch");
-        return 0;
-    }
+    if (out_dev) *out_dev = dev;
     if (!dev.hasUnifiedMemory) {
         snprintf(reason_buf, reason_cap, "Metal device lacks unified memory");
         return 0;
@@ -215,25 +322,34 @@ static int dfm_m4_probe_device_caps(
         return 0;
     }
 
-    if (out_dev) *out_dev = dev;
     snprintf(reason_buf, reason_cap, "ok");
     return 1;
 }
 
 static void dfm_m4_run_global_probe(void) {
     @autoreleasepool {
+        dfm_m4_read_os_build(g_m4_probe_os_build, sizeof(g_m4_probe_os_build));
         id<MTLDevice> dev = nil;
         int apple10 = 0;
         uint64_t lib_bytes = 0;
         int ok = dfm_m4_probe_device_caps(
-            &dev, g_m4_probe_reason, sizeof(g_m4_probe_reason), &apple10, &lib_bytes
+            NULL, &dev, g_m4_probe_reason, sizeof(g_m4_probe_reason), &apple10, &lib_bytes
         );
         g_m4_probe_apple10 = apple10;
         g_m4_probe_metallib_bytes = lib_bytes;
-        if (dev != nil && dev.name != nil) {
-            snprintf(g_m4_probe_dev_name, sizeof(g_m4_probe_dev_name), "%s", dev.name.UTF8String);
+        g_m4_probe_shader_validation = dfm_m4_detect_shader_validation(dev);
+        if (dev != nil) {
+            g_m4_probe_registry_id = dev.registryID;
+            dfm_m4_read_gpu_arch(dev, g_m4_probe_gpu_arch, sizeof(g_m4_probe_gpu_arch));
+            if (dev.name != nil) {
+                snprintf(g_m4_probe_dev_name, sizeof(g_m4_probe_dev_name), "%s", dev.name.UTF8String);
+            } else {
+                g_m4_probe_dev_name[0] = '\0';
+            }
         } else {
             g_m4_probe_dev_name[0] = '\0';
+            g_m4_probe_gpu_arch[0] = '\0';
+            g_m4_probe_registry_id = 0u;
         }
         if (ok && dev != nil) {
             unsigned long lib_sz = 0;
@@ -246,9 +362,13 @@ static void dfm_m4_run_global_probe(void) {
                 id<MTLLibrary> lib = (data != nil) ? [dev newLibraryWithData:data error:&err] : nil;
                 if (lib != nil) {
                     g_m4_probe_available = 1;
+                    g_m4_probe_jit_ok = 1;
+                    g_m4_probe_jit_lang = dfm_m4_detect_jit_lang();
                     snprintf(g_m4_probe_reason, sizeof(g_m4_probe_reason), "ready");
                 } else {
                     g_m4_probe_available = 0;
+                    g_m4_probe_jit_ok = 0;
+                    g_m4_probe_jit_lang = 0u;
                     snprintf(
                         g_m4_probe_reason, sizeof(g_m4_probe_reason),
                         "newLibraryWithData failed: %s",
@@ -274,9 +394,13 @@ void dfm_m4_global_info(const DfmM4Counters *counters, DfmM4Info *out_info) {
     out_info->fast_nax_ok = 0;
     out_info->staged_w4_ok = 0;
     out_info->prefill_nax_ok = 0;
+    out_info->jit_ok = (g_m4_probe_jit_ok && !disabled) ? 1 : 0;
+    out_info->jit_lang = g_m4_probe_jit_lang;
     out_info->bridge_abi = DFM_M4_BRIDGE_ABI;
     out_info->kernel_count = DFM_M4_KERNEL_COUNT;
     out_info->metallib_bytes = g_m4_probe_metallib_bytes;
+    out_info->registry_id = g_m4_probe_registry_id;
+    out_info->shader_validation = (uint8_t)(g_m4_probe_shader_validation ? 1u : 0u);
     if (counters != NULL) {
         out_info->exec_count = atomic_load_explicit(&counters->exec_count, memory_order_relaxed);
         out_info->fallback_count = atomic_load_explicit(&counters->fallback_count, memory_order_relaxed);
@@ -285,8 +409,18 @@ void dfm_m4_global_info(const DfmM4Counters *counters, DfmM4Info *out_info) {
         out_info->queue_switch_count = atomic_load_explicit(&counters->queue_switch_count, memory_order_relaxed);
         out_info->gpu_time_ns = atomic_load_explicit(&counters->gpu_time_ns, memory_order_relaxed);
         out_info->host_encode_ns = atomic_load_explicit(&counters->host_encode_ns, memory_order_relaxed);
+        out_info->jit_compile_count = atomic_load_explicit(&counters->jit_compile_count, memory_order_relaxed);
+        out_info->jit_compile_error = atomic_load_explicit(&counters->jit_compile_error, memory_order_relaxed);
+        out_info->jit_compile_ns = atomic_load_explicit(&counters->jit_compile_ns, memory_order_relaxed);
+        out_info->jit_archive_hit = atomic_load_explicit(&counters->jit_archive_hit, memory_order_relaxed);
+        out_info->jit_archive_miss = atomic_load_explicit(&counters->jit_archive_miss, memory_order_relaxed);
+        out_info->jit_archive_store_fail = atomic_load_explicit(&counters->jit_archive_store_fail, memory_order_relaxed);
+        out_info->jit_dispatch_count = atomic_load_explicit(&counters->jit_dispatch_count, memory_order_relaxed);
+        out_info->jit_live_kernels = atomic_load_explicit(&counters->jit_live_kernels, memory_order_relaxed);
     }
     snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", g_m4_probe_dev_name);
+    snprintf(out_info->gpu_arch, sizeof(out_info->gpu_arch), "%s", g_m4_probe_gpu_arch);
+    snprintf(out_info->os_build, sizeof(out_info->os_build), "%s", g_m4_probe_os_build);
     if (disabled) {
         snprintf(out_info->reason, sizeof(out_info->reason), "disabled via DFM_METAL4=0");
     } else {
@@ -619,21 +753,14 @@ DfmM4Ctx *dfm_m4_ctx_create(
         int apple10 = 0;
         uint64_t lib_bytes = 0;
         char reason[128] = {0};
-        if (!dfm_m4_probe_device_caps(&dev, reason, sizeof(reason), &apple10, &lib_bytes) || dev == nil) {
+        if (!dfm_m4_probe_device_caps(expected_device_name, &dev, reason, sizeof(reason), &apple10, &lib_bytes) ||
+            dev == nil) {
             if (err_reason && err_reason_cap > 0) {
                 snprintf(err_reason, err_reason_cap, "%s", reason);
             }
             return NULL;
         }
         const char *dev_name_c = (dev.name != nil) ? dev.name.UTF8String : "";
-        if (expected_device_name != NULL && expected_device_name[0] != '\0') {
-            if (strcmp(dev_name_c, expected_device_name) != 0) {
-                if (err_reason && err_reason_cap > 0) {
-                    snprintf(err_reason, err_reason_cap, "Metal device name mismatch");
-                }
-                return NULL;
-            }
-        }
         unsigned long lib_sz = 0;
         const uint8_t *lib_ptr = dfm_m4_find_embedded_metallib(&lib_sz);
         if (lib_ptr == NULL || lib_sz == 0) {
@@ -682,7 +809,13 @@ DfmM4Ctx *dfm_m4_ctx_create(
         ctx->null_buf = (void *)CFBridgingRetain(null_buf);
         ctx->metallib_bytes = (uint64_t)lib_sz;
         ctx->counters = counters;
+        ctx->jit_ok = 1;
+        ctx->jit_lang = dfm_m4_detect_jit_lang();
+        ctx->shader_validation = dfm_m4_detect_shader_validation(dev);
+        ctx->registry_id = dev.registryID;
         snprintf(ctx->device_name, sizeof(ctx->device_name), "%s", dev_name_c);
+        dfm_m4_read_gpu_arch(dev, ctx->gpu_arch, sizeof(ctx->gpu_arch));
+        dfm_m4_read_os_build(ctx->os_build, sizeof(ctx->os_build));
 
         NSArray<NSString *> *libFnNames = [lib functionNames];
         if (libFnNames == nil || [libFnNames count] != DFM_M4_KERNEL_COUNT) {
@@ -748,6 +881,427 @@ int dfm_m4_ctx_staged_w4_ok(const DfmM4Ctx *ctx) {
 
 int dfm_m4_ctx_prefill_nax_ok(const DfmM4Ctx *ctx) {
     return (ctx != NULL) ? ctx->prefill_nax_ok : 0;
+}
+
+int dfm_m4_ctx_jit_ok(const DfmM4Ctx *ctx) {
+    return (ctx != NULL) ? ctx->jit_ok : 0;
+}
+
+uint32_t dfm_m4_ctx_jit_lang(const DfmM4Ctx *ctx) {
+    return (ctx != NULL) ? ctx->jit_lang : 0u;
+}
+
+int dfm_m4_ctx_shader_validation(const DfmM4Ctx *ctx) {
+    return (ctx != NULL) ? ctx->shader_validation : 0;
+}
+
+void dfm_m4_ctx_identity(
+    const DfmM4Ctx *ctx,
+    uint64_t *out_registry_id,
+    char *out_device_name,
+    size_t device_name_cap,
+    char *out_gpu_arch,
+    size_t gpu_arch_cap,
+    char *out_os_build,
+    size_t os_build_cap
+) {
+    if (out_registry_id) *out_registry_id = (ctx != NULL) ? ctx->registry_id : 0u;
+    if (out_device_name && device_name_cap > 0) {
+        snprintf(out_device_name, device_name_cap, "%s", (ctx != NULL) ? ctx->device_name : "");
+    }
+    if (out_gpu_arch && gpu_arch_cap > 0) {
+        snprintf(out_gpu_arch, gpu_arch_cap, "%s", (ctx != NULL) ? ctx->gpu_arch : "");
+    }
+    if (out_os_build && os_build_cap > 0) {
+        snprintf(out_os_build, os_build_cap, "%s", (ctx != NULL) ? ctx->os_build : "");
+    }
+}
+
+const void *dfm_m4_ctx_device_ptr(const DfmM4Ctx *ctx) {
+    return (ctx != NULL) ? ctx->device : NULL;
+}
+
+void dfm_m4_jit_release(void *pso) {
+    if (pso == NULL) return;
+    @autoreleasepool {
+        CFRelease(pso);
+    }
+}
+
+int32_t dfm_m4_jit_compile(
+    DfmM4Ctx *ctx,
+    const char *src,
+    size_t src_len,
+    const char *entry,
+    const char *entry_inplace,
+    const DfmM4JitKernelDesc *desc,
+    const char *archive_read_path,
+    const char *archive_write_path,
+    const char *archive_tmp_path,
+    void **out_pso,
+    void **out_pso_inplace,
+    DfmM4JitCompileInfo *out_info,
+    char *err,
+    size_t err_cap
+) {
+    if (out_pso) *out_pso = NULL;
+    if (out_pso_inplace) *out_pso_inplace = NULL;
+    if (out_info) memset(out_info, 0, sizeof(*out_info));
+    if (err && err_cap > 0) err[0] = '\0';
+
+    if (!ctx || !ctx->device || !ctx->jit_ok) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "Metal 4 context unavailable");
+        return DFM_M4_E_UNSUPPORTED;
+    }
+    if (!src || src_len == 0 || !entry || entry[0] == '\0' || !desc || !out_pso) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "invalid JIT compile arguments");
+        return DFM_M4_E_BOUNDS;
+    }
+    if (dfm_m4_jit_desc_audit(desc) != DFM_M4_OK) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "invalid kernel descriptor");
+        return DFM_M4_E_BOUNDS;
+    }
+    int has_inplace = (entry_inplace != NULL && entry_inplace[0] != '\0');
+    if (has_inplace) {
+        if (!out_pso_inplace || out_pso_inplace == out_pso ||
+            desc->alias_a == 0xFFu || desc->alias_b == 0xFFu) {
+            if (err && err_cap > 0) {
+                snprintf(err, err_cap, "in-place entry requires distinct output and alias pair in descriptor");
+            }
+            return DFM_M4_E_BOUNDS;
+        }
+    }
+    if (archive_tmp_path != NULL && archive_tmp_path[0] != '\0') {
+        if ((archive_write_path != NULL && archive_write_path[0] != '\0' &&
+             strcmp(archive_write_path, archive_tmp_path) == 0) ||
+            (archive_read_path != NULL && archive_read_path[0] != '\0' &&
+             strcmp(archive_read_path, archive_tmp_path) == 0)) {
+            if (err && err_cap > 0) {
+                snprintf(err, err_cap, "archive_tmp_path must differ from archive path");
+            }
+            return DFM_M4_E_BOUNDS;
+        }
+    }
+
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) {
+            uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+            MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+            uint32_t lang_ver = 400u;
+#if defined(__MAC_27_0)
+            if (@available(macOS 27.0, *)) {
+                opts.languageVersion = MTLLanguageVersion4_1;
+                lang_ver = 410u;
+            } else
+#endif
+            {
+                opts.languageVersion = MTLLanguageVersion4_0;
+                lang_ver = 400u;
+            }
+            opts.mathMode = MTLMathModeSafe;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+            opts.libraryType = MTLLibraryTypeExecutable;
+            opts.optimizationLevel = MTLLibraryOptimizationLevelDefault;
+            opts.preserveInvariance = NO;
+            opts.enableLogging = NO;
+            opts.maxTotalThreadsPerThreadgroup = (NSUInteger)desc->tg_max;
+
+            NSString *ns_src = [[NSString alloc] initWithBytes:src
+                                                        length:src_len
+                                                      encoding:NSUTF8StringEncoding];
+            if (ns_src == nil) {
+                if (ctx->counters) {
+                    atomic_fetch_add_explicit(&ctx->counters->jit_compile_error, 1, memory_order_relaxed);
+                }
+                if (err && err_cap > 0) snprintf(err, err_cap, "MSL source is not valid UTF-8");
+                return DFM_M4_E_ENCODE;
+            }
+
+            __unsafe_unretained id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->device;
+            NSError *ns_err = nil;
+            id<MTLLibrary> lib = [dev newLibraryWithSource:ns_src options:opts error:&ns_err];
+            uint64_t t_lib = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (lib == nil) {
+                if (ctx->counters) {
+                    atomic_fetch_add_explicit(&ctx->counters->jit_compile_error, 1, memory_order_relaxed);
+                }
+                if (err && err_cap > 0) {
+                    snprintf(err, err_cap, "MSL compile failed: %s",
+                             ns_err != nil ? ns_err.localizedDescription.UTF8String : "unknown");
+                }
+                int is_perm = (ns_err != nil &&
+                               [ns_err.domain isEqualToString:MTLLibraryErrorDomain] &&
+                               (ns_err.code == MTLLibraryErrorCompileFailure ||
+                                ns_err.code == MTLLibraryErrorUnsupported));
+                return is_perm ? DFM_M4_E_ENCODE : DFM_M4_E_GPU;
+            }
+
+            NSString *ns_entry = [NSString stringWithUTF8String:entry];
+            id<MTLFunction> fn = (ns_entry != nil) ? [lib newFunctionWithName:ns_entry] : nil;
+            if (fn == nil) {
+                if (ctx->counters) {
+                    atomic_fetch_add_explicit(&ctx->counters->jit_compile_error, 1, memory_order_relaxed);
+                }
+                if (err && err_cap > 0) snprintf(err, err_cap, "missing MSL entry function: %s", entry);
+                return DFM_M4_E_ENCODE;
+            }
+
+            id<MTLFunction> fn_ip = nil;
+            if (has_inplace) {
+                NSString *ns_entry_ip = [NSString stringWithUTF8String:entry_inplace];
+                fn_ip = (ns_entry_ip != nil) ? [lib newFunctionWithName:ns_entry_ip] : nil;
+                if (fn_ip == nil) {
+                    if (ctx->counters) {
+                        atomic_fetch_add_explicit(&ctx->counters->jit_compile_error, 1, memory_order_relaxed);
+                    }
+                    if (err && err_cap > 0) {
+                        snprintf(err, err_cap, "missing MSL in-place entry function: %s", entry_inplace);
+                    }
+                    return DFM_M4_E_ENCODE;
+                }
+            }
+
+            MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
+            cpd.computeFunction = fn;
+            cpd.maxTotalThreadsPerThreadgroup = (NSUInteger)desc->tg_max;
+            cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = (desc->tg_multiple == 32u) ? YES : NO;
+
+            MTLComputePipelineDescriptor *cpd_ip = nil;
+            if (has_inplace) {
+                cpd_ip = [[MTLComputePipelineDescriptor alloc] init];
+                cpd_ip.computeFunction = fn_ip;
+                cpd_ip.maxTotalThreadsPerThreadgroup = (NSUInteger)desc->tg_max;
+                cpd_ip.threadGroupSizeIsMultipleOfThreadExecutionWidth =
+                    (desc->tg_multiple == 32u) ? YES : NO;
+            }
+
+            /* MTLGPUDebugDevice crashes inside newBinaryArchiveWithDescriptor: on normal archives. */
+            int try_read_archive = (!ctx->shader_validation &&
+                                    archive_read_path != NULL && archive_read_path[0] != '\0');
+            int can_store = (!ctx->shader_validation &&
+                             archive_write_path != NULL && archive_write_path[0] != '\0' &&
+                             archive_tmp_path != NULL && archive_tmp_path[0] != '\0');
+            int use_archive = (try_read_archive || can_store);
+            uint32_t archive_status = 0u;
+            id<MTLComputePipelineState> pso = nil;
+            id<MTLComputePipelineState> pso_ip = nil;
+            id<MTLBinaryArchive> out_ba = nil;
+            BOOL added = NO;
+
+            if (try_read_archive) {
+                struct stat st;
+                if (stat(archive_read_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+                    access(archive_read_path, R_OK) == 0) {
+                    NSString *arch_ns = [NSString stringWithUTF8String:archive_read_path];
+                    NSURL *arch_url = (arch_ns != nil) ? [NSURL fileURLWithPath:arch_ns] : nil;
+                    if (arch_url != nil) {
+                        MTLBinaryArchiveDescriptor *bad = [[MTLBinaryArchiveDescriptor alloc] init];
+                        bad.url = arch_url;
+                        NSError *arch_err = nil;
+                        id<MTLBinaryArchive> ba = [dev newBinaryArchiveWithDescriptor:bad error:&arch_err];
+                        if (ba != nil) {
+                            NSArray<id<MTLBinaryArchive>> *ba_arr = [NSArray arrayWithObject:ba];
+                            cpd.binaryArchives = ba_arr;
+                            NSError *hit_err = nil;
+                            id<MTLComputePipelineState> hit_pso =
+                                [dev newComputePipelineStateWithDescriptor:cpd
+                                                                   options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                reflection:nil
+                                                                     error:&hit_err];
+                            if (hit_pso != nil) {
+                                if (!has_inplace) {
+                                    pso = hit_pso;
+                                    archive_status = 1u;
+                                } else {
+                                    cpd_ip.binaryArchives = ba_arr;
+                                    NSError *hit_ip_err = nil;
+                                    id<MTLComputePipelineState> hit_pso_ip =
+                                        [dev newComputePipelineStateWithDescriptor:cpd_ip
+                                                                           options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                        reflection:nil
+                                                                             error:&hit_ip_err];
+                                    if (hit_pso_ip != nil) {
+                                        pso = hit_pso;
+                                        pso_ip = hit_pso_ip;
+                                        archive_status = 1u;
+                                    }
+                                }
+                            }
+                            cpd.binaryArchives = nil;
+                            if (cpd_ip != nil) cpd_ip.binaryArchives = nil;
+                        }
+                    }
+                }
+            }
+
+            if (pso == nil) {
+                if (use_archive && ctx->counters) {
+                    atomic_fetch_add_explicit(&ctx->counters->jit_archive_miss, 1, memory_order_relaxed);
+                }
+                NSError *pso_err = nil;
+                if (can_store) {
+                    MTLBinaryArchiveDescriptor *empty_bad = [[MTLBinaryArchiveDescriptor alloc] init];
+                    empty_bad.url = nil;
+                    NSError *ba_err = nil;
+                    out_ba = [dev newBinaryArchiveWithDescriptor:empty_bad error:&ba_err];
+                    if (out_ba != nil) {
+                        added = [out_ba addComputePipelineFunctionsWithDescriptor:cpd error:&ba_err];
+                        if (added && has_inplace) {
+                            added = [out_ba addComputePipelineFunctionsWithDescriptor:cpd_ip error:&ba_err];
+                        }
+                    }
+                    if (added) {
+                        NSArray<id<MTLBinaryArchive>> *ba_arr = [NSArray arrayWithObject:out_ba];
+                        cpd.binaryArchives = ba_arr;
+                        pso = [dev newComputePipelineStateWithDescriptor:cpd
+                                                                 options:MTLPipelineOptionNone
+                                                              reflection:nil
+                                                                   error:&pso_err];
+                        if (pso != nil && has_inplace) {
+                            cpd_ip.binaryArchives = ba_arr;
+                            pso_ip = [dev newComputePipelineStateWithDescriptor:cpd_ip
+                                                                        options:MTLPipelineOptionNone
+                                                                     reflection:nil
+                                                                          error:&pso_err];
+                        }
+                        cpd.binaryArchives = nil;
+                        if (cpd_ip != nil) cpd_ip.binaryArchives = nil;
+                    } else {
+                        pso = [dev newComputePipelineStateWithDescriptor:cpd
+                                                                 options:MTLPipelineOptionNone
+                                                              reflection:nil
+                                                                   error:&pso_err];
+                        if (pso != nil && has_inplace) {
+                            pso_ip = [dev newComputePipelineStateWithDescriptor:cpd_ip
+                                                                        options:MTLPipelineOptionNone
+                                                                     reflection:nil
+                                                                          error:&pso_err];
+                        }
+                    }
+                } else {
+                    pso = [dev newComputePipelineStateWithDescriptor:cpd
+                                                             options:MTLPipelineOptionNone
+                                                          reflection:nil
+                                                               error:&pso_err];
+                    if (pso != nil && has_inplace) {
+                        pso_ip = [dev newComputePipelineStateWithDescriptor:cpd_ip
+                                                                    options:MTLPipelineOptionNone
+                                                                 reflection:nil
+                                                                      error:&pso_err];
+                    }
+                }
+                if (pso == nil || (has_inplace && pso_ip == nil)) {
+                    if (ctx->counters) {
+                        atomic_fetch_add_explicit(&ctx->counters->jit_compile_error, 1, memory_order_relaxed);
+                    }
+                    if (err && err_cap > 0) {
+                        snprintf(err, err_cap, "PSO creation failed: %s",
+                                 pso_err != nil ? pso_err.localizedDescription.UTF8String : "unknown");
+                    }
+                    return DFM_M4_E_GPU;
+                }
+            }
+
+            /* Validate hardware threadgroup bounds BEFORE persisting any archive to disk. */
+            NSUInteger hw_max = [pso maxTotalThreadsPerThreadgroup];
+            if (hw_max < (NSUInteger)desc->tg_multiple) {
+                if (ctx->counters) {
+                    atomic_fetch_add_explicit(&ctx->counters->jit_compile_error, 1, memory_order_relaxed);
+                }
+                if (err && err_cap > 0) {
+                    snprintf(err, err_cap, "PSO maxTotalThreadsPerThreadgroup (%lu) < tg_multiple (%u)",
+                             (unsigned long)hw_max, (unsigned)desc->tg_multiple);
+                }
+                return DFM_M4_E_ENCODE;
+            }
+            uint32_t max_tg = (hw_max > (NSUInteger)desc->tg_max) ? (uint32_t)desc->tg_max : (uint32_t)hw_max;
+
+            uint32_t max_tg_ip = 0u;
+            if (has_inplace) {
+                NSUInteger hw_max_ip = [pso_ip maxTotalThreadsPerThreadgroup];
+                if (hw_max_ip < (NSUInteger)desc->tg_multiple) {
+                    if (ctx->counters) {
+                        atomic_fetch_add_explicit(&ctx->counters->jit_compile_error, 1, memory_order_relaxed);
+                    }
+                    if (err && err_cap > 0) {
+                        snprintf(err, err_cap, "in-place PSO maxTotalThreadsPerThreadgroup (%lu) < tg_multiple (%u)",
+                                 (unsigned long)hw_max_ip, (unsigned)desc->tg_multiple);
+                    }
+                    return DFM_M4_E_ENCODE;
+                }
+                max_tg_ip = (hw_max_ip > (NSUInteger)desc->tg_max)
+                    ? (uint32_t)desc->tg_max
+                    : (uint32_t)hw_max_ip;
+            }
+
+            if (archive_status == 0u && use_archive) {
+                if (can_store) {
+                    int stored = 0;
+                    if (added && out_ba != nil) {
+                        NSString *tmp_ns = [NSString stringWithUTF8String:archive_tmp_path];
+                        NSURL *tmp_url = (tmp_ns != nil) ? [NSURL fileURLWithPath:tmp_ns] : nil;
+                        NSError *ser_err = nil;
+                        if (tmp_url != nil && [out_ba serializeToURL:tmp_url error:&ser_err]) {
+                            int fd = open(archive_tmp_path, O_RDONLY);
+                            int synced = 0;
+                            if (fd >= 0) {
+                                synced = (fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0);
+                                (void)close(fd);
+                            }
+                            if (synced && rename(archive_tmp_path, archive_write_path) == 0) {
+                                stored = 1;
+                            } else {
+                                (void)unlink(archive_tmp_path);
+                            }
+                        } else {
+                            (void)unlink(archive_tmp_path);
+                        }
+                    }
+                    if (stored) {
+                        archive_status = 2u;
+                    } else {
+                        archive_status = 3u;
+                        if (ctx->counters) {
+                            atomic_fetch_add_explicit(
+                                &ctx->counters->jit_archive_store_fail, 1, memory_order_relaxed
+                            );
+                        }
+                    }
+                } else {
+                    archive_status = 3u;
+                }
+            }
+
+            uint64_t t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (ctx->counters) {
+                if (archive_status == 1u) {
+                    atomic_fetch_add_explicit(&ctx->counters->jit_archive_hit, 1, memory_order_relaxed);
+                }
+                atomic_fetch_add_explicit(&ctx->counters->jit_compile_count, 1, memory_order_relaxed);
+                if (t_end > t0) {
+                    atomic_fetch_add_explicit(&ctx->counters->jit_compile_ns, t_end - t0, memory_order_relaxed);
+                }
+                atomic_fetch_add_explicit(&ctx->counters->jit_live_kernels, 1, memory_order_relaxed);
+            }
+            if (out_info) {
+                out_info->archive = archive_status;
+                out_info->lang_version = lang_ver;
+                out_info->lib_ns = (t_lib > t0) ? (t_lib - t0) : 0u;
+                out_info->pso_ns = (t_end > t_lib) ? (t_end - t_lib) : 0u;
+                out_info->max_tg = max_tg;
+                out_info->max_tg_inplace = max_tg_ip;
+            }
+            *out_pso = (void *)CFBridgingRetain(pso);
+            if (has_inplace) {
+                *out_pso_inplace = (void *)CFBridgingRetain(pso_ip);
+            }
+            return DFM_M4_OK;
+        } else {
+            if (err && err_cap > 0) snprintf(err, err_cap, "requires macOS 26.0 or newer");
+            return DFM_M4_E_UNSUPPORTED;
+        }
+    }
 }
 
 void dfm_m4_ctx_destroy(DfmM4Ctx *ctx) {
@@ -840,9 +1394,11 @@ static void dfm_m4_wait_oldest_inflight(DfmM4Stream *st) {
     if (st->inflight_count == 0) return;
     uint32_t idx = st->inflight_head;
     void *cb_ptr = st->inflight[idx];
+    CFMutableSetRef jit_hold = st->inflight_jit_hold[idx];
     uint64_t cb_min_seq = st->inflight_min_seq[idx];
     uint64_t cb_max_seq = st->inflight_max_seq[idx];
     st->inflight[idx] = NULL;
+    st->inflight_jit_hold[idx] = NULL;
     st->inflight_min_seq[idx] = 0;
     st->inflight_max_seq[idx] = 0;
     st->inflight_head = (idx + 1u) % DFM_M4_RING_CAP;
@@ -871,6 +1427,9 @@ static void dfm_m4_wait_oldest_inflight(DfmM4Stream *st) {
         }
         CFRelease(cb_ptr);
     }
+    if (jit_hold != NULL) {
+        CFRelease(jit_hold);
+    }
 }
 
 int32_t dfm_m4_stream_flush(DfmM4Stream *st, uint64_t *out_completed_seq) {
@@ -893,16 +1452,21 @@ int32_t dfm_m4_stream_flush(DfmM4Stream *st, uint64_t *out_completed_seq) {
             [cb commit];
             uint32_t slot = (st->inflight_head + st->inflight_count) % DFM_M4_RING_CAP;
             st->inflight[slot] = st->open_cb;
+            st->inflight_jit_hold[slot] = st->open_jit_hold;
             st->inflight_min_seq[slot] = st->open_min_seq;
             st->inflight_max_seq[slot] = st->open_max_seq;
             st->inflight_count++;
             st->open_cb = NULL;
+            st->open_jit_hold = NULL;
             st->open_dispatches = 0;
             st->open_min_seq = 0;
             st->open_max_seq = 0;
             if (st->ctx && st->ctx->counters) {
                 atomic_fetch_add_explicit(&st->ctx->counters->cb_commit_count, 1, memory_order_relaxed);
             }
+        } else if (st->open_jit_hold != NULL) {
+            CFRelease(st->open_jit_hold);
+            st->open_jit_hold = NULL;
         }
         if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
         return (st->first_failed_seq != 0) ? DFM_M4_E_GPU : DFM_M4_OK;
@@ -965,6 +1529,16 @@ int32_t dfm_m4_stream_sync(DfmM4Stream *st, uint64_t *out_completed_seq) {
         while (st->inflight_count > 0) {
             dfm_m4_wait_oldest_inflight(st);
         }
+        if (st->open_jit_hold != NULL) {
+            CFRelease(st->open_jit_hold);
+            st->open_jit_hold = NULL;
+        }
+        for (uint32_t i = 0; i < DFM_M4_RING_CAP; i++) {
+            if (st->inflight_jit_hold[i] != NULL) {
+                CFRelease(st->inflight_jit_hold[i]);
+                st->inflight_jit_hold[i] = NULL;
+            }
+        }
         st->inflight_head = 0;
         if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
         return (st->first_failed_seq != 0) ? DFM_M4_E_GPU : DFM_M4_OK;
@@ -983,6 +1557,16 @@ int32_t dfm_m4_stream_reset(DfmM4Stream *st, uint64_t reset_seq) {
         (void)dfm_m4_stream_flush(st, NULL);
         while (st->inflight_count > 0) {
             dfm_m4_wait_oldest_inflight(st);
+        }
+        if (st->open_jit_hold != NULL) {
+            CFRelease(st->open_jit_hold);
+            st->open_jit_hold = NULL;
+        }
+        for (uint32_t i = 0; i < DFM_M4_RING_CAP; i++) {
+            if (st->inflight_jit_hold[i] != NULL) {
+                CFRelease(st->inflight_jit_hold[i]);
+                st->inflight_jit_hold[i] = NULL;
+            }
         }
         st->inflight_head = 0;
         __unsafe_unretained id<MTLDevice> dev = (__bridge id<MTLDevice>)st->ctx->device;
@@ -1005,6 +1589,16 @@ void dfm_m4_stream_destroy(DfmM4Stream *st) {
     if (!st) return;
     @autoreleasepool {
         (void)dfm_m4_stream_sync(st, NULL);
+        if (st->open_jit_hold != NULL) {
+            CFRelease(st->open_jit_hold);
+            st->open_jit_hold = NULL;
+        }
+        for (uint32_t i = 0; i < DFM_M4_RING_CAP; i++) {
+            if (st->inflight_jit_hold[i] != NULL) {
+                CFRelease(st->inflight_jit_hold[i]);
+                st->inflight_jit_hold[i] = NULL;
+            }
+        }
         if (st->queue != NULL) {
             CFRelease(st->queue);
             st->queue = NULL;
@@ -1073,10 +1667,6 @@ int32_t dfm_m4_stream_exec(
         return vrc;
     }
 
-    if (has_jit) {
-        return DFM_M4_E_UNSUPPORTED;
-    }
-
     /* Refuse new work on a stream that already suffered a fatal GPU fault (before encoding). */
     if (st->first_failed_seq != 0u) {
         return DFM_M4_E_GPU;
@@ -1136,6 +1726,15 @@ int32_t dfm_m4_stream_exec(
             }
         }
 
+        /* Allocate worker-private PSO hold set strictly BEFORE opening CB or setting out_did_encode. */
+        CFMutableSetRef new_jit_hold = NULL;
+        if (has_jit && st->open_jit_hold == NULL) {
+            new_jit_hold = CFSetCreateMutable(kCFAllocatorDefault, 0, &kCFTypeSetCallBacks);
+            if (new_jit_hold == NULL) {
+                return DFM_M4_E_ENCODE;
+            }
+        }
+
         if (st->open_cb == NULL) {
             if (st->inflight_count >= DFM_M4_MAX_INFLIGHT_CBS) {
                 uint64_t wt0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1147,16 +1746,19 @@ int32_t dfm_m4_stream_exec(
                 if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
             }
             if (st->first_failed_seq != 0u) {
+                if (new_jit_hold != NULL) CFRelease(new_jit_hold);
                 return DFM_M4_E_GPU;
             }
             __unsafe_unretained id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)st->queue;
             id<MTLCommandBuffer> cb = [q commandBuffer];
             if (cb == nil) {
+                if (new_jit_hold != NULL) CFRelease(new_jit_hold);
                 return DFM_M4_E_ENCODE;
             }
             id<MTLComputeCommandEncoder> enc =
                 [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
             if (enc == nil) {
+                if (new_jit_hold != NULL) CFRelease(new_jit_hold);
                 return DFM_M4_E_ENCODE;
             }
             st->open_cb = (void *)CFBridgingRetain(cb);
@@ -1166,12 +1768,17 @@ int32_t dfm_m4_stream_exec(
             st->open_max_seq = 0;
         }
 
+        if (new_jit_hold != NULL) {
+            st->open_jit_hold = new_jit_hold;
+        }
+
         /* Point of no return: encoder is open and commands for this job are being encoded. */
         if (out_did_encode) *out_did_encode = 1;
 
         __unsafe_unretained id<MTLComputeCommandEncoder> enc =
             (__bridge id<MTLComputeCommandEncoder>)st->open_enc;
         void *last_pso_ptr = NULL;
+        uint64_t jit_dispatches = 0u;
 
         for (uint32_t ci = 0; ci < hdr.ncmd; ci++) {
             DfmM4Cmd cmd;
@@ -1186,17 +1793,32 @@ int32_t dfm_m4_stream_exec(
                 (void)arg_rc;
             }
 
-            M4KernelMeta base_meta = dfm_m4_kernel_meta(cmd.kernel_id);
-            uint16_t eff_kernel = cmd.kernel_id;
-            int skip = 0;
-            int32_t prep_rc = dfm_m4_prepare_cmd_bindings(
-                ctx, &cmd, &base_meta, rargs, &eff_kernel, &skip, NULL
-            );
-            assert(prep_rc == DFM_M4_OK);
-            (void)prep_rc;
-            if (skip) continue;
+            void *pso_ptr = NULL;
+            if (cmd.kernel_id >= DFM_M4_JIT_BASE) {
+                uint32_t j = (uint32_t)cmd.kernel_id - DFM_M4_JIT_BASE;
+                assert(j < num_jit_kernels);
+                int use_inplace = 0;
+                uint32_t eff_max_tg = 0u;
+                int32_t prep_rc = dfm_m4_prepare_jit_bindings(
+                    ctx, &cmd, &jit_kernels[j], rargs, &use_inplace, &pso_ptr, &eff_max_tg, NULL
+                );
+                assert(prep_rc == DFM_M4_OK && pso_ptr != NULL);
+                (void)prep_rc;
+                CFSetAddValue(st->open_jit_hold, pso_ptr);
+                jit_dispatches++;
+            } else {
+                M4KernelMeta base_meta = dfm_m4_kernel_meta(cmd.kernel_id);
+                uint16_t eff_kernel = cmd.kernel_id;
+                int skip = 0;
+                int32_t prep_rc = dfm_m4_prepare_cmd_bindings(
+                    ctx, &cmd, &base_meta, rargs, &eff_kernel, &skip, NULL
+                );
+                assert(prep_rc == DFM_M4_OK);
+                (void)prep_rc;
+                if (skip) continue;
+                pso_ptr = ctx->psos[eff_kernel];
+            }
 
-            void *pso_ptr = ctx->psos[eff_kernel];
             if (pso_ptr != last_pso_ptr) {
                 __unsafe_unretained id<MTLComputePipelineState> pso =
                     (__bridge id<MTLComputePipelineState>)pso_ptr;
@@ -1224,6 +1846,9 @@ int32_t dfm_m4_stream_exec(
         if (ctx->counters) {
             atomic_fetch_add_explicit(&ctx->counters->exec_count, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&ctx->counters->dispatch_count, (uint64_t)active_cmds, memory_order_relaxed);
+            if (jit_dispatches > 0u) {
+                atomic_fetch_add_explicit(&ctx->counters->jit_dispatch_count, jit_dispatches, memory_order_relaxed);
+            }
             uint64_t enc_t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (enc_t1 > enc_t0 + wait_ns) {
                 atomic_fetch_add_explicit(&ctx->counters->host_encode_ns, (enc_t1 - enc_t0) - wait_ns, memory_order_relaxed);

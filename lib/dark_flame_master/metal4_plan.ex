@@ -156,7 +156,8 @@ defmodule DarkFlameMaster.Metal4Plan do
     :fast_nax_ok?,
     :staged_w4_ok?,
     :prefill_nax_ok?,
-    :static_encoded
+    :static_encoded,
+    jit_refs: []
   ]
 
   @type t :: %__MODULE__{}

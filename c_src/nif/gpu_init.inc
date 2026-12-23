@@ -315,6 +315,13 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     int m4_fast_nax = 0;
     int m4_staged_w4 = 0;
     int m4_prefill_nax = 0;
+    int m4_jit_ok = 0;
+    uint32_t m4_jit_lang = 0;
+    int m4_shader_val = 0;
+    uint64_t m4_reg_id = 0;
+    char m4_dev_name[128] = {0};
+    char m4_gpu_arch[64] = {0};
+    char m4_os_build[32] = {0};
     if (g_dfm_priv.pinned && d->supports_host_wrap && d->device_id == 0 && is_metal) {
         m4_attempted = 1;
         d->m4_ctx = dfm_m4_call_ctx_create(
@@ -324,6 +331,15 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
             m4_staged_w4 = dfm_m4_call_ctx_staged_w4_ok(d->m4_ctx);
             m4_prefill_nax = dfm_m4_call_ctx_prefill_nax_ok(d->m4_ctx);
             m4_fast_nax = dfm_m4_call_ctx_fast_nax_ok(d->m4_ctx);
+            m4_jit_ok = dfm_m4_call_ctx_jit_ok(d->m4_ctx);
+            m4_jit_lang = dfm_m4_call_ctx_jit_lang(d->m4_ctx);
+            m4_shader_val = dfm_m4_call_ctx_shader_validation(d->m4_ctx);
+            dfm_m4_call_ctx_identity(
+                d->m4_ctx, &m4_reg_id,
+                m4_dev_name, sizeof(m4_dev_name),
+                m4_gpu_arch, sizeof(m4_gpu_arch),
+                m4_os_build, sizeof(m4_os_build)
+            );
         }
     }
 
@@ -352,6 +368,7 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     atomic_init(&d->quarantined_buf_count, 0);
     atomic_init(&d->peak_bytes, 0);
     atomic_init(&d->alloc_seq, 0);
+    atomic_init(&d->retired_count, 0);
     atomic_init(&d->retired_kernels_count, 0);
     atomic_init(&d->pending_retire_kernels_count, 0);
     atomic_init(&d->destroyed_kernels_count, 0);
@@ -411,6 +428,13 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
         rt_state->m4_fast_nax_ok = m4_fast_nax;
         rt_state->m4_staged_w4_ok = m4_staged_w4;
         rt_state->m4_prefill_nax_ok = m4_prefill_nax;
+        rt_state->m4_jit_ok = m4_jit_ok;
+        rt_state->m4_jit_lang = m4_jit_lang;
+        rt_state->m4_shader_validation = m4_shader_val;
+        rt_state->m4_registry_id = m4_reg_id;
+        snprintf(rt_state->m4_device_name, sizeof(rt_state->m4_device_name), "%s", m4_dev_name);
+        snprintf(rt_state->m4_gpu_arch, sizeof(rt_state->m4_gpu_arch), "%s", m4_gpu_arch);
+        snprintf(rt_state->m4_os_build, sizeof(rt_state->m4_os_build), "%s", m4_os_build);
         snprintf(rt_state->m4_ctx_reason, sizeof(rt_state->m4_ctx_reason), "%s", m4_init_reason);
     }
     ERL_NIF_TERM term = enif_make_resource(env, d);

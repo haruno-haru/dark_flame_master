@@ -125,7 +125,7 @@ static void dfm_gpu_kernel_dtor(ErlNifEnv *env, void *obj) {
             pthread_mutex_lock(&d->retire_lock);
             node->next = d->retired_kernels;
             d->retired_kernels = node;
-            atomic_fetch_add_explicit(&d->retired_kernels_count, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&d->retired_kernels_count, 1, memory_order_release);
             pthread_mutex_unlock(&d->retire_lock);
         } else {
             free(node);
@@ -133,6 +133,25 @@ static void dfm_gpu_kernel_dtor(ErlNifEnv *env, void *obj) {
         enif_release_resource(d);
     } else {
         free(node);
+    }
+}
+
+/* Lock-free GC dtor: active command buffers hold Metal PSOs independently via CFSet. */
+static void dfm_gpu_jit_kernel_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    DfmGpuJitKernel *k = (DfmGpuJitKernel *)obj;
+    void *h = k->handle;
+    void *h_ip = k->handle_inplace;
+    k->handle = NULL;
+    k->handle_inplace = NULL;
+    k->device = NULL;
+    k->magic = 0u;
+    if (h != NULL) {
+        dfm_m4_call_jit_release(h);
+        atomic_fetch_sub_explicit(&get_rt()->m4_counters.jit_live_kernels, 1, memory_order_relaxed);
+    }
+    if (h_ip != NULL) {
+        dfm_m4_call_jit_release(h_ip);
     }
 }
 
@@ -210,6 +229,13 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.host_to_discrete_copy_required = enif_make_atom(env, "host_to_discrete_copy_required");
     g_atoms.metal4_unsupported = enif_make_atom(env, "metal4_unsupported");
     g_atoms.metal4_bounds_error = enif_make_atom(env, "metal4_bounds_error");
+    g_atoms.desc_invalid = enif_make_atom(env, "desc_invalid");
+    g_atoms.metal4_unavailable = enif_make_atom(env, "metal4_unavailable");
+    g_atoms.compile = enif_make_atom(env, "compile");
+    g_atoms.off = enif_make_atom(env, "off");
+    g_atoms.hit = enif_make_atom(env, "hit");
+    g_atoms.miss_stored = enif_make_atom(env, "miss_stored");
+    g_atoms.miss_unstored = enif_make_atom(env, "miss_unstored");
 
     g_atoms.k_device_id = enif_make_atom(env, "device_id");
     g_atoms.k_device_name = enif_make_atom(env, "device_name");
@@ -260,6 +286,26 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_queue_switch_count = enif_make_atom(env, "queue_switch_count");
     g_atoms.k_gpu_time_ns = enif_make_atom(env, "gpu_time_ns");
     g_atoms.k_host_encode_ns = enif_make_atom(env, "host_encode_ns");
+    g_atoms.k_jit_ok = enif_make_atom(env, "jit_ok");
+    g_atoms.k_jit_lang = enif_make_atom(env, "jit_lang");
+    g_atoms.k_jit_compile_count = enif_make_atom(env, "jit_compile_count");
+    g_atoms.k_jit_compile_error = enif_make_atom(env, "jit_compile_error");
+    g_atoms.k_jit_compile_ns = enif_make_atom(env, "jit_compile_ns");
+    g_atoms.k_jit_archive_hit = enif_make_atom(env, "jit_archive_hit");
+    g_atoms.k_jit_archive_miss = enif_make_atom(env, "jit_archive_miss");
+    g_atoms.k_jit_archive_store_fail = enif_make_atom(env, "jit_archive_store_fail");
+    g_atoms.k_jit_dispatch_count = enif_make_atom(env, "jit_dispatch_count");
+    g_atoms.k_jit_live_kernels = enif_make_atom(env, "jit_live_kernels");
+    g_atoms.k_gpu_arch = enif_make_atom(env, "gpu_arch");
+    g_atoms.k_os_build = enif_make_atom(env, "os_build");
+    g_atoms.k_registry_id = enif_make_atom(env, "registry_id");
+    g_atoms.k_shader_validation = enif_make_atom(env, "shader_validation");
+    g_atoms.k_archive = enif_make_atom(env, "archive");
+    g_atoms.k_lang_version = enif_make_atom(env, "lang_version");
+    g_atoms.k_lib_ns = enif_make_atom(env, "lib_ns");
+    g_atoms.k_pso_ns = enif_make_atom(env, "pso_ns");
+    g_atoms.k_max_tg = enif_make_atom(env, "max_tg");
+    g_atoms.k_max_tg_inplace = enif_make_atom(env, "max_tg_inplace");
 }
 
 static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
@@ -272,11 +318,12 @@ static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
     ErlNifResourceType *t_gpu_stream = enif_open_resource_type(env, NULL, "dfm_gpu_stream", dfm_gpu_stream_handle_dtor, flags, NULL);
     ErlNifResourceType *t_gpu_buf = enif_open_resource_type(env, NULL, "dfm_gpu_buf", dfm_gpu_buf_dtor, flags, NULL);
     ErlNifResourceType *t_gpu_kernel = enif_open_resource_type(env, NULL, "dfm_gpu_kernel", dfm_gpu_kernel_dtor, flags, NULL);
+    ErlNifResourceType *t_gpu_jit = enif_open_resource_type(env, NULL, "dfm_gpu_jit_kernel", dfm_gpu_jit_kernel_dtor, flags, NULL);
     ErlNifResourceType *t_dlpack_cap = enif_open_resource_type(env, NULL, "dfm_dlpack_capsule", dfm_dlpack_capsule_dtor, flags, NULL);
     ErlNifResourceType *t_dlpack_cpu = enif_open_resource_type(env, NULL, "dfm_dlpack_cpu_buf", dfm_dlpack_cpu_buf_dtor, flags, NULL);
 
     if (!t_kernel || !t_rt || !t_cpu_ctx || !t_gpu_ctx || !t_gpu_stream ||
-        !t_gpu_buf || !t_gpu_kernel || !t_dlpack_cap || !t_dlpack_cpu) {
+        !t_gpu_buf || !t_gpu_kernel || !t_gpu_jit || !t_dlpack_cap || !t_dlpack_cpu) {
         return -1;
     }
 
@@ -287,6 +334,7 @@ static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
     if (DFM_GPU_STREAM_TYPE != t_gpu_stream) DFM_GPU_STREAM_TYPE = t_gpu_stream;
     if (DFM_GPU_BUF_TYPE != t_gpu_buf) DFM_GPU_BUF_TYPE = t_gpu_buf;
     if (DFM_GPU_KERNEL_TYPE != t_gpu_kernel) DFM_GPU_KERNEL_TYPE = t_gpu_kernel;
+    if (DFM_GPU_JIT_KERNEL_TYPE != t_gpu_jit) DFM_GPU_JIT_KERNEL_TYPE = t_gpu_jit;
     if (DFM_DLPACK_CAPSULE_TYPE != t_dlpack_cap) DFM_DLPACK_CAPSULE_TYPE = t_dlpack_cap;
     if (DFM_DLPACK_CPU_BUF_TYPE != t_dlpack_cpu) DFM_DLPACK_CPU_BUF_TYPE = t_dlpack_cpu;
 

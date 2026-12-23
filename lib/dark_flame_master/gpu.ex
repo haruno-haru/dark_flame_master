@@ -926,6 +926,20 @@ defmodule DarkFlameMaster.GPU do
   end
 
   @doc false
+  @spec jit_compile(
+          reference(),
+          binary(),
+          {binary(), binary() | nil},
+          binary(),
+          nil | {binary(), binary()} | {binary() | nil, binary(), binary()}
+        ) :: {:ok, reference(), map()} | {:error, term()}
+  def jit_compile(ctx, source_bin, entries, desc_bin, archive_paths \\ nil)
+      when is_reference(ctx) and is_binary(source_bin) and is_tuple(entries) and
+             is_binary(desc_bin) do
+    NIF.gpu_jit_compile(ctx, source_bin, entries, desc_bin, archive_paths)
+  end
+
+  @doc false
   @spec exec_metal4(
           reference(),
           binary(),
@@ -934,7 +948,8 @@ defmodule DarkFlameMaster.GPU do
           non_neg_integer(),
           :device | :device_async | :host,
           [integer()],
-          non_neg_integer()
+          non_neg_integer(),
+          [reference()]
         ) :: {:ok, [reference() | binary()]} | {:error, term()}
   def exec_metal4(
         ctx,
@@ -944,10 +959,11 @@ defmodule DarkFlameMaster.GPU do
         scratch_bytes,
         mode,
         donations \\ [],
-        stream_idx \\ 0
+        stream_idx \\ 0,
+        jit_refs \\ []
       )
       when is_binary(plan_bin) and mode in [:device, :device_async, :host] and is_list(donations) and
-             is_integer(stream_idx) and stream_idx >= 0 do
+             is_integer(stream_idx) and stream_idx >= 0 and is_list(jit_refs) do
     with_oom_recovery(ctx, fn ->
       NIF.gpu_exec_metal4(
         ctx,
@@ -957,7 +973,8 @@ defmodule DarkFlameMaster.GPU do
         scratch_bytes,
         mode,
         donations,
-        stream_idx
+        stream_idx,
+        jit_refs
       )
     end)
   end

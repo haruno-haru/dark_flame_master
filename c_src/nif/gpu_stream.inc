@@ -4,11 +4,13 @@
 
 /* Forward declarations for GPU stream worker & lifecycle. */
 static void dfm_gpu_exec_job(DfmGpuStream *s, DfmGpuJob *job, ErlNifEnv *inline_env, ERL_NIF_TERM *inline_reply);
+static void dfm_gpu_stream_request_stop_ex(DfmGpuStream *s, int atexit_mode);
 static void dfm_gpu_stream_request_stop(DfmGpuStream *s);
 static int dfm_gpu_stream_wait_stop_ms(DfmGpuStream *s, int timeout_ms);
 
 static void *dfm_gpu_stream_worker(void *arg) {
     DfmGpuStream *s = (DfmGpuStream *)arg;
+    int atexit_stop = 0;
 #if defined(__APPLE__)
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
@@ -36,7 +38,7 @@ static void *dfm_gpu_stream_worker(void *arg) {
                 if (frc != DFM_M4_OK) {
                     dfm_stream_mark_m4_failed(s, m4_comp + 1u);
                 }
-                if (advanced && (s->pending_retire != NULL || s->pending_host_owners != NULL)) {
+                if (advanced && dfm_stream_has_pending_retire(s)) {
                     (void)drain_retired_stream_ex(s, 0, NULL);
                 }
             }
@@ -49,7 +51,8 @@ pop_next:
             pthread_cond_wait(&s->queue_cond, &s->queue_lock);
             s->worker_sleeping = 0;
         }
-        if (s->head == NULL && s->shutdown) {
+        if (s->shutdown_atexit || (s->head == NULL && s->shutdown)) {
+            atexit_stop = s->shutdown_atexit;
             pthread_mutex_unlock(&s->queue_lock);
             break;
         }
@@ -71,8 +74,26 @@ pop_next:
         (void)dfm_stream_advance_m4_completed(s, m4_comp);
         if (src != DFM_M4_OK) {
             dfm_stream_mark_m4_failed(s, m4_comp + 1u);
-        } else if (s->m4_failed_seq == 0) {
+        } else if (s->m4_failed_seq == 0 && s->inflight_q == DFM_Q_M4) {
             s->inflight_q = DFM_Q_IDLE;
+        }
+    }
+    /*
+     * During atexit() (System.halt/0), skip foreign DLPack deleters, Mojo driver
+     * calls, and enif_free_env since foreign runtimes and ERTS may already be
+     * tearing down. Normal stream shutdown syncs DFM_Q_MOJO and drains cleanly.
+     */
+    if (!atexit_stop) {
+        if (s->inflight_q == DFM_Q_MOJO && s->dev->ctx_sync != NULL) {
+            int32_t mrc = s->dev->ctx_sync(s->ctx_addr);
+            if (mrc == 0) {
+                s->inflight_q = DFM_Q_IDLE;
+                uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
+                dfm_stream_set_completed_and_retired(s, sub);
+            }
+        }
+        if (dfm_stream_has_pending_retire(s)) {
+            (void)drain_retired_stream_ex(s, 0, NULL);
         }
     }
 
@@ -104,7 +125,7 @@ static void dfm_gpu_atexit_drain_with_budget_ms(int budget_ms) {
             int ns = atomic_load_explicit(&d->num_streams, memory_order_acquire);
             for (int k = 0; k < ns; k++) {
                 if (d->streams[k] != NULL) {
-                    dfm_gpu_stream_request_stop(d->streams[k]);
+                    dfm_gpu_stream_request_stop_ex(d->streams[k], 1);
                 }
             }
         }
@@ -227,13 +248,18 @@ static int dfm_gpu_stream_start(DfmGpuStream *s) {
     return 0;
 }
 
-static void dfm_gpu_stream_request_stop(DfmGpuStream *s) {
+static void dfm_gpu_stream_request_stop_ex(DfmGpuStream *s, int atexit_mode) {
     if (!s || !s->worker_started) return;
     pthread_mutex_lock(&s->queue_lock);
     s->shutdown = 1;
+    if (atexit_mode) s->shutdown_atexit = 1;
     atomic_store_explicit(&s->shutdown_atomic, 1, memory_order_release);
     pthread_cond_broadcast(&s->queue_cond);
     pthread_mutex_unlock(&s->queue_lock);
+}
+
+static void dfm_gpu_stream_request_stop(DfmGpuStream *s) {
+    dfm_gpu_stream_request_stop_ex(s, 0);
 }
 
 #ifdef DFM_NIF_TEST_HOOKS
@@ -337,6 +363,11 @@ static ERL_NIF_TERM dfm_gpu_submit_job(ErlNifEnv *caller_env, DfmGpuStream *s, D
                         enif_release_resource(job->u.invoke.in_bufs[i]);
                     }
                 }
+                for (unsigned int k = 0; k < job->u.invoke.num_jit; k++) {
+                    if (job->u.invoke.jit_res != NULL && job->u.invoke.jit_res[k] != NULL) {
+                        enif_release_resource(job->u.invoke.jit_res[k]);
+                    }
+                }
                 if (job->u.invoke.kernel) enif_release_resource(job->u.invoke.kernel);
                 free(job->u.invoke.slab_mem);
             }
@@ -401,10 +432,10 @@ static ERL_NIF_TERM dfm_gpu_submit_job(ErlNifEnv *caller_env, DfmGpuStream *s, D
         int need_sync = (add_sat_i64(tracked_total_bytes(s->dev), est_alloc) > mem_limit) ? 1 : 0;
         DfmDlpackDeferList pre_defer = {NULL, NULL, NULL, NULL};
         pthread_mutex_lock(&s->inline_lock);
-        int has_pending = (s->pending_retire != NULL || s->pending_host_owners != NULL);
+        int has_pending = dfm_stream_has_pending_retire(s);
         if (!has_pending) {
             pthread_mutex_lock(&s->dev->retire_lock);
-            has_pending = (s->dev->retired != NULL);
+            has_pending = (s->dev->retired != NULL || s->dev->retired_kernels != NULL);
             pthread_mutex_unlock(&s->dev->retire_lock);
         }
         if (has_pending) {

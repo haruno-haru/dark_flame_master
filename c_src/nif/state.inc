@@ -219,6 +219,7 @@ struct DfmGpuStream {
     _Atomic int shutdown_atomic;
     int worker_sleeping;
     int shutdown;
+    int shutdown_atexit;
     int worker_started;
     _Atomic int worker_exited;
     pthread_t worker_tid;
@@ -361,6 +362,7 @@ struct DfmGpuDevice {
     _Atomic uint64_t quarantined_buf_count;
     _Atomic int64_t peak_bytes;
     _Atomic uint64_t alloc_seq;
+    _Atomic uint64_t retired_count;
     _Atomic uint64_t retired_kernels_count;
     _Atomic uint64_t pending_retire_kernels_count;
     _Atomic uint64_t destroyed_kernels_count;
@@ -387,6 +389,19 @@ typedef struct {
     DfmRetiredKernel *retire_node; /* Pre-allocated at load time so dtor never mallocs */
     _Atomic uint64_t used_seq[DFM_MAX_STREAMS];
 } DfmGpuKernel;
+
+#define DFM_GPU_JIT_MAGIC 0x54494A44u /* "DJIT" */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t backend;        /* 1 = Metal 4 */
+    const void *device;      /* Unretained MTLDevice identity pointer (process-pinned) */
+    DfmM4JitKernelDesc desc;
+    void *handle;            /* CFBridgingRetain(id<MTLComputePipelineState>) */
+    void *handle_inplace;    /* Optional in-place PSO (NULL if none) */
+    uint32_t max_tg;
+    uint32_t max_tg_inplace;
+} DfmGpuJitKernel;
 
 typedef enum {
     DFM_GPU_MODE_DEVICE_SYNC = 0,
@@ -465,6 +480,7 @@ struct DfmGpuJob {
             int64_t retry_needed;
             unsigned int in_len;
             unsigned int out_len;
+            unsigned int num_jit;
             int64_t num_dims;
             int has_donations;
             int pinned_any;
@@ -481,6 +497,8 @@ struct DfmGpuJob {
             int64_t *don_slots;
             unsigned char *don_est;
             int64_t *dims;
+            DfmGpuJitKernel **jit_res;
+            DfmM4JitView *jit_views;
         } invoke;
 
         struct {
@@ -535,6 +553,7 @@ static ErlNifResourceType *DFM_GPU_CTX_TYPE = NULL;
 static ErlNifResourceType *DFM_GPU_STREAM_TYPE = NULL;
 static ErlNifResourceType *DFM_GPU_BUF_TYPE = NULL;
 static ErlNifResourceType *DFM_GPU_KERNEL_TYPE = NULL;
+static ErlNifResourceType *DFM_GPU_JIT_KERNEL_TYPE = NULL;
 static ErlNifResourceType *DFM_DLPACK_CAPSULE_TYPE = NULL;
 static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
 
@@ -542,11 +561,11 @@ static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
  * Process-lifetime Mojo runtime lock & hot-upgrade ABI contract.
  * Bump DFM_NIF_STATE_ABI whenever ANY resource struct layout, dtor contract,
  * DfmRtState, DfmNifPriv, DfmCpuPool, DfmStackTrampolinePool, DfmRangeJob,
- * DfmGpuDevice, DfmGpuStream, DfmGpuBacking, DfmGpuJob, DfmMetalSlab,
- * DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
+ * DfmGpuDevice, DfmGpuStream, DfmGpuBacking, DfmGpuJob, DfmGpuJitKernel,
+ * DfmMetalSlab, DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  15u
+#define DFM_NIF_STATE_ABI  16u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -679,7 +698,14 @@ typedef struct {
     int m4_fast_nax_ok;
     int m4_staged_w4_ok;
     int m4_prefill_nax_ok;
+    int m4_jit_ok;
+    uint32_t m4_jit_lang;
     char m4_ctx_reason[128];
+    int m4_shader_validation;
+    uint64_t m4_registry_id;
+    char m4_device_name[128];
+    char m4_gpu_arch[64];
+    char m4_os_build[32];
 } DfmRtState;
 
 #ifdef DFM_METAL4_BRIDGE
@@ -696,8 +722,8 @@ typedef struct {
     DfmRtState *rt;
 } DfmNifPriv;
 
-/* Compile-time ABI v15 layout & constant pins (portable across LP64 targets). */
-_Static_assert(DFM_NIF_STATE_ABI == 15u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
+/* Compile-time ABI v16 layout & constant pins (portable across LP64 targets). */
+_Static_assert(DFM_NIF_STATE_ABI == 16u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
 _Static_assert(DFM_MAX_STREAMS == 8, "DFM_MAX_STREAMS changes DfmGpuDevice/Backing/Kernel ABI");
 _Static_assert(DFM_DEFERRED_INLINE_CAP == 16, "DFM_DEFERRED_INLINE_CAP changes DfmGpuDevice ABI");
 _Static_assert(DFM_POOL_WAKE_SLOTS == 64, "DFM_POOL_WAKE_SLOTS changes DfmCpuPool ABI");
@@ -742,6 +768,7 @@ _Static_assert(sizeof(PooledGpuBuf) == 40, "PooledGpuBuf 64-bit ABI size mismatc
 _Static_assert(sizeof(DfmPinnedGpuEntry) == 16, "DfmPinnedGpuEntry 64-bit ABI size mismatch");
 _Static_assert(sizeof(DfmMetalSlab) == 56, "DfmMetalSlab 64-bit ABI size mismatch");
 _Static_assert(sizeof(DfmGpuKernel) == 104, "DfmGpuKernel 64-bit ABI size mismatch");
+_Static_assert(sizeof(DfmGpuJitKernel) == 400, "DfmGpuJitKernel 64-bit ABI size mismatch");
 _Static_assert(sizeof(DfmGpuBacking) == 168, "DfmGpuBacking 64-bit ABI size mismatch");
 _Static_assert(sizeof(DfmPendingHostOwner) == 32, "DfmPendingHostOwner 64-bit ABI size mismatch");
 #endif

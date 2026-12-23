@@ -15,7 +15,17 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
     int fast_nax = rt_state->m4_fast_nax_ok;
     int staged_w4 = rt_state->m4_staged_w4_ok;
     int prefill_nax = rt_state->m4_prefill_nax_ok;
+    int jit_ok = rt_state->m4_jit_ok;
+    uint32_t jit_lang = rt_state->m4_jit_lang;
+    int shader_val = rt_state->m4_shader_validation;
+    uint64_t ctx_reg_id = rt_state->m4_registry_id;
+    char ctx_dev_name[128];
+    char ctx_gpu_arch[64];
+    char ctx_os_build[32];
     char ctx_reason[128];
+    snprintf(ctx_dev_name, sizeof(ctx_dev_name), "%s", rt_state->m4_device_name);
+    snprintf(ctx_gpu_arch, sizeof(ctx_gpu_arch), "%s", rt_state->m4_gpu_arch);
+    snprintf(ctx_os_build, sizeof(ctx_os_build), "%s", rt_state->m4_os_build);
     snprintf(ctx_reason, sizeof(ctx_reason), "%s", rt_state->m4_ctx_reason);
     pthread_mutex_unlock(&rt_state->lock);
 
@@ -24,12 +34,27 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         info.fast_nax_ok = fast_nax;
         info.staged_w4_ok = staged_w4;
         info.prefill_nax_ok = prefill_nax;
+        info.jit_ok = jit_ok;
+        info.jit_lang = jit_lang;
+        info.shader_validation = (uint8_t)(shader_val ? 1u : 0u);
+        if (ctx_reg_id != 0u) info.registry_id = ctx_reg_id;
+        if (ctx_dev_name[0] != '\0') {
+            snprintf(info.device_name, sizeof(info.device_name), "%s", ctx_dev_name);
+        }
+        if (ctx_gpu_arch[0] != '\0') {
+            snprintf(info.gpu_arch, sizeof(info.gpu_arch), "%s", ctx_gpu_arch);
+        }
+        if (ctx_os_build[0] != '\0') {
+            snprintf(info.os_build, sizeof(info.os_build), "%s", ctx_os_build);
+        }
     } else if (ctx_state == -1) {
         info.enabled = 0;
         info.context_ready = 0;
         info.fast_nax_ok = 0;
         info.staged_w4_ok = 0;
         info.prefill_nax_ok = 0;
+        info.jit_ok = 0;
+        info.jit_lang = 0u;
         if (ctx_reason[0] != '\0') {
             snprintf(info.reason, sizeof(info.reason), "%s", ctx_reason);
         }
@@ -44,6 +69,8 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         g_atoms.k_fast_nax_ok,
         g_atoms.k_staged_w4_ok,
         g_atoms.k_prefill_nax_ok,
+        g_atoms.k_jit_ok,
+        g_atoms.k_jit_lang,
         g_atoms.k_bridge_abi,
         g_atoms.k_kernel_count,
         g_atoms.k_metallib_bytes,
@@ -54,7 +81,19 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         g_atoms.k_queue_switch_count,
         g_atoms.k_gpu_time_ns,
         g_atoms.k_host_encode_ns,
+        g_atoms.k_jit_compile_count,
+        g_atoms.k_jit_compile_error,
+        g_atoms.k_jit_compile_ns,
+        g_atoms.k_jit_archive_hit,
+        g_atoms.k_jit_archive_miss,
+        g_atoms.k_jit_archive_store_fail,
+        g_atoms.k_jit_dispatch_count,
+        g_atoms.k_jit_live_kernels,
         g_atoms.k_device_name,
+        g_atoms.k_gpu_arch,
+        g_atoms.k_os_build,
+        g_atoms.k_registry_id,
+        g_atoms.k_shader_validation,
         g_atoms.k_reason
     };
     ERL_NIF_TERM vals[] = {
@@ -66,6 +105,8 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         info.fast_nax_ok ? g_atoms.true_atom : g_atoms.false_atom,
         info.staged_w4_ok ? g_atoms.true_atom : g_atoms.false_atom,
         info.prefill_nax_ok ? g_atoms.true_atom : g_atoms.false_atom,
+        info.jit_ok ? g_atoms.true_atom : g_atoms.false_atom,
+        enif_make_uint(env, info.jit_lang),
         enif_make_uint(env, info.bridge_abi),
         enif_make_uint(env, info.kernel_count),
         enif_make_uint64(env, info.metallib_bytes),
@@ -76,7 +117,19 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         enif_make_uint64(env, info.queue_switch_count),
         enif_make_uint64(env, info.gpu_time_ns),
         enif_make_uint64(env, info.host_encode_ns),
+        enif_make_uint64(env, info.jit_compile_count),
+        enif_make_uint64(env, info.jit_compile_error),
+        enif_make_uint64(env, info.jit_compile_ns),
+        enif_make_uint64(env, info.jit_archive_hit),
+        enif_make_uint64(env, info.jit_archive_miss),
+        enif_make_uint64(env, info.jit_archive_store_fail),
+        enif_make_uint64(env, info.jit_dispatch_count),
+        enif_make_uint64(env, info.jit_live_kernels),
         make_cstr_binary(env, info.device_name),
+        make_cstr_binary(env, info.gpu_arch),
+        make_cstr_binary(env, info.os_build),
+        enif_make_uint64(env, info.registry_id),
+        info.shader_validation ? g_atoms.true_atom : g_atoms.false_atom,
         make_cstr_binary(env, info.reason)
     };
     ERL_NIF_TERM map;
@@ -116,37 +169,65 @@ static ERL_NIF_TERM nif_gpu_reset_metal4_stream_async(ErlNifEnv *env, int argc, 
     return dfm_gpu_submit_job(env, d->streams[stream_idx], job);
 }
 
+static int get_list_len_bounded(
+    ErlNifEnv *env,
+    ERL_NIF_TERM list,
+    unsigned int max_len,
+    unsigned int *out_len
+) {
+    unsigned int n = 0;
+    ERL_NIF_TERM cur = list, head = 0;
+    while (enif_get_list_cell(env, cur, &head, &cur)) {
+        n++;
+        if (n > max_len) {
+            *out_len = n;
+            return 1;
+        }
+    }
+    unsigned int tail_len = 0;
+    if (!enif_get_list_length(env, cur, &tail_len) || tail_len != 0) {
+        return -1;
+    }
+    *out_len = n;
+    return 0;
+}
+
 /*
  * Normal-scheduler (< 2 us) async native Metal 4 POD plan execution:
- *   gpu_exec_metal4_async(gpu_ctx, plan_bin, inputs, out_sizes, scratch_bytes, mode, donations, stream_idx, ref)
+ *   gpu_exec_metal4_async(
+ *     gpu_ctx, plan_bin, jit_refs, inputs, out_sizes,
+ *     scratch_bytes, mode, donations, stream_idx, ref
+ *   )
  */
 static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
-    if (argc != 9) return enif_make_badarg(env);
+    if (argc != 10) return enif_make_badarg(env);
 
     DfmGpuDevice *d = NULL;
     ErlNifBinary plan_bin = {0};
-    unsigned int in_len = 0, out_len = 0, don_len = 0;
+    unsigned int num_jit = 0, in_len = 0, out_len = 0, don_len = 0;
     ErlNifSInt64 scratch_bytes = 0;
     int stream_idx = 0;
     DfmGpuInvokeMode mode;
 
+    int jit_len_rc = get_list_len_bounded(env, argv[2], DFM_M4_MAX_JIT_KERNELS, &num_jit);
     if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d ||
         !enif_inspect_binary(env, argv[1], &plan_bin) ||
-        !enif_get_list_length(env, argv[2], &in_len) ||
-        !enif_get_list_length(env, argv[3], &out_len) ||
-        !enif_get_int64(env, argv[4], &scratch_bytes) || scratch_bytes < 0 ||
-        !enif_get_list_length(env, argv[6], &don_len) ||
+        jit_len_rc < 0 ||
+        !enif_get_list_length(env, argv[3], &in_len) ||
+        !enif_get_list_length(env, argv[4], &out_len) ||
+        !enif_get_int64(env, argv[5], &scratch_bytes) || scratch_bytes < 0 ||
+        !enif_get_list_length(env, argv[7], &don_len) ||
         (don_len != 0 && don_len != out_len) ||
-        !enif_get_int(env, argv[7], &stream_idx) || stream_idx < 0 ||
-        !enif_is_ref(env, argv[8])) {
+        !enif_get_int(env, argv[8], &stream_idx) || stream_idx < 0 ||
+        !enif_is_ref(env, argv[9])) {
         return enif_make_badarg(env);
     }
 
-    if (enif_is_identical(argv[5], g_atoms.device)) {
+    if (enif_is_identical(argv[6], g_atoms.device)) {
         mode = DFM_GPU_MODE_DEVICE_SYNC;
-    } else if (enif_is_identical(argv[5], g_atoms.device_async)) {
+    } else if (enif_is_identical(argv[6], g_atoms.device_async)) {
         mode = DFM_GPU_MODE_DEVICE_ASYNC;
-    } else if (enif_is_identical(argv[5], g_atoms.host)) {
+    } else if (enif_is_identical(argv[6], g_atoms.host)) {
         mode = DFM_GPU_MODE_HOST;
     } else {
         return enif_make_badarg(env);
@@ -161,7 +242,7 @@ static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ER
         dfm_m4_call_record_fallback();
         return enif_make_tuple2(env, g_atoms.error, g_atoms.metal4_unsupported);
     }
-    if (plan_bin.size < sizeof(DfmM4PlanHdr)) {
+    if (plan_bin.size < sizeof(DfmM4PlanHdr) || jit_len_rc > 0 || num_jit > DFM_M4_MAX_JIT_KERNELS) {
         return enif_make_tuple2(env, g_atoms.error, g_atoms.metal4_bounds_error);
     }
 
@@ -178,6 +259,13 @@ static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ER
     size_t off_in_is_bin = align8_sz(off_don_slots + out_n * sizeof(int64_t));
     size_t off_don_est = align8_sz(off_in_is_bin + in_n);
     size_t total_slab = align8_sz(off_don_est + out_n);
+    size_t off_jit_res = total_slab;
+    size_t off_jit_views = total_slab;
+    if (num_jit > 0) {
+        off_jit_res = total_slab;
+        off_jit_views = align8_sz(off_jit_res + (size_t)num_jit * sizeof(DfmGpuJitKernel *));
+        total_slab = align8_sz(off_jit_views + (size_t)num_jit * sizeof(DfmM4JitView));
+    }
 
     DfmGpuJob *job = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
     void *slab_mem = job ? calloc(1, total_slab) : NULL;
@@ -199,6 +287,8 @@ static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ER
     int64_t *don_slots = (int64_t *)(base + off_don_slots);
     unsigned char *in_is_bin = (unsigned char *)(base + off_in_is_bin);
     unsigned char *don_est = (unsigned char *)(base + off_don_est);
+    DfmGpuJitKernel **jit_res = (num_jit > 0) ? (DfmGpuJitKernel **)(base + off_jit_res) : NULL;
+    DfmM4JitView *jit_views = (num_jit > 0) ? (DfmM4JitView *)(base + off_jit_views) : NULL;
 
     for (unsigned int j = 0; j < out_n; j++) {
         don_slots[j] = -1;
@@ -223,6 +313,35 @@ static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ER
     int has_bin_in = 1; /* plan_term always lives in job->env -> use separate msg_env */
 
     ERL_NIF_TERM cur = argv[2], head = 0;
+    if (num_jit > 0) {
+        const void *ctx_dev = dfm_m4_call_ctx_device_ptr(d->m4_ctx);
+        for (unsigned int k = 0; k < num_jit; k++) {
+            if (!enif_get_list_cell(env, cur, &head, &cur)) {
+                err_result = enif_make_badarg(env);
+                goto fail;
+            }
+            DfmGpuJitKernel *jk = NULL;
+            if (!enif_get_resource(env, head, DFM_GPU_JIT_KERNEL_TYPE, (void **)&jk) ||
+                !jk || jk->magic != DFM_GPU_JIT_MAGIC) {
+                err_result = enif_make_badarg(env);
+                goto fail;
+            }
+            if (jk->backend != 1u || jk->handle == NULL ||
+                ctx_dev == NULL || jk->device != ctx_dev) {
+                dfm_m4_call_record_fallback();
+                err_result = enif_make_tuple2(env, g_atoms.error, g_atoms.metal4_unsupported);
+                goto fail;
+            }
+            jit_res[k] = jk;
+            jit_views[k].desc = &jk->desc;
+            jit_views[k].pso = jk->handle;
+            jit_views[k].pso_inplace = jk->handle_inplace;
+            jit_views[k].max_tg = jk->max_tg;
+            jit_views[k].max_tg_inplace = jk->max_tg_inplace;
+        }
+    }
+
+    cur = argv[3];
     int has_gpu_buf_in = 0;
     for (unsigned int i = 0; i < in_len; i++) {
         if (!enif_get_list_cell(env, cur, &head, &cur)) {
@@ -262,7 +381,7 @@ static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ER
         }
     }
 
-    cur = argv[3];
+    cur = argv[4];
     for (unsigned int j = 0; j < out_len; j++) {
         ErlNifSInt64 sz = 0;
         if (!enif_get_list_cell(env, cur, &head, &cur) || !enif_get_int64(env, head, &sz) || sz < 0) {
@@ -281,7 +400,7 @@ static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ER
 
     int has_donations = 0;
     if (don_len > 0) {
-        cur = argv[6];
+        cur = argv[7];
         for (unsigned int j = 0; j < out_len; j++) {
             ErlNifSInt64 ds = -1;
             if (!enif_get_list_cell(env, cur, &head, &cur) ||
@@ -418,12 +537,15 @@ static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ER
             enif_keep_resource(in_bufs[i]);
         }
     }
+    for (unsigned int k = 0; k < num_jit; k++) {
+        enif_keep_resource(jit_res[k]);
+    }
 
     job->kind = DFM_JOB_METAL4;
     job->dev = d;
     job->env = jenv;
     enif_self(env, &job->caller);
-    job->ref = enif_make_copy(jenv, argv[8]);
+    job->ref = enif_make_copy(jenv, argv[9]);
     job->has_bin_in = has_bin_in;
 
     job->u.invoke.kernel = NULL;
@@ -435,6 +557,7 @@ static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ER
     job->u.invoke.retry_needed = retry_needed;
     job->u.invoke.in_len = in_len;
     job->u.invoke.out_len = out_len;
+    job->u.invoke.num_jit = num_jit;
     job->u.invoke.num_dims = 0;
     job->u.invoke.has_donations = has_donations;
     job->u.invoke.pinned_any = pinned_any;
@@ -451,6 +574,8 @@ static ERL_NIF_TERM nif_gpu_exec_metal4_async(ErlNifEnv *env, int argc, const ER
     job->u.invoke.don_slots = don_slots;
     job->u.invoke.don_est = don_est;
     job->u.invoke.dims = NULL;
+    job->u.invoke.jit_res = jit_res;
+    job->u.invoke.jit_views = jit_views;
 
     return dfm_gpu_submit_job(env, d->streams[stream_idx], job);
 

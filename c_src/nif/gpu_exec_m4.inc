@@ -467,7 +467,7 @@ static void dfm_gpu_exec_metal4_job(
             int32_t vrc = dfm_m4_call_validate_plan(
                 d->m4_ctx, plan_bin.data, plan_bin.size,
                 in_binds, in_len, out_binds, out_len, &scr_bind,
-                NULL, 0
+                job->u.invoke.jit_views, job->u.invoke.num_jit
             );
             if (vrc != DFM_M4_OK) {
                 if (vrc == DFM_M4_E_UNSUPPORTED || vrc == DFM_M4_E_BOUNDS) {
@@ -487,13 +487,13 @@ static void dfm_gpu_exec_metal4_job(
             m4_rc = dfm_m4_call_stream_exec(
                 s->m4_stream, plan_bin.data, plan_bin.size,
                 in_binds, in_len, out_binds, out_len, &scr_bind,
-                NULL, 0,
+                job->u.invoke.jit_views, job->u.invoke.num_jit,
                 next_seq, do_sync, &did_encode, &m4_comp_seq
             );
             if (m4_rc == DFM_M4_E_UNSUPPORTED || m4_rc == DFM_M4_E_BOUNDS) {
                 pre_encode_err = m4_rc;
                 if (dfm_stream_advance_m4_completed(s, m4_comp_seq) &&
-                    (s->pending_retire != NULL || s->pending_host_owners != NULL)) {
+                    dfm_stream_has_pending_retire(s)) {
                     (void)drain_retired_stream_ex(s, 0, defer_dlpack);
                 }
             } else if (!did_encode) {
@@ -502,7 +502,7 @@ static void dfm_gpu_exec_metal4_job(
                     dfm_stream_mark_m4_failed(s, m4_comp_seq + 1u);
                 }
                 if (dfm_stream_advance_m4_completed(s, m4_comp_seq) &&
-                    (s->pending_retire != NULL || s->pending_host_owners != NULL)) {
+                    dfm_stream_has_pending_retire(s)) {
                     (void)drain_retired_stream_ex(s, 0, defer_dlpack);
                 }
             } else {
@@ -519,7 +519,7 @@ static void dfm_gpu_exec_metal4_job(
                     pthread_mutex_unlock(&d->retire_lock);
                 }
                 if (dfm_stream_advance_m4_completed(s, m4_comp_seq) &&
-                    (s->pending_retire != NULL || s->pending_host_owners != NULL)) {
+                    dfm_stream_has_pending_retire(s)) {
                     (void)drain_retired_stream_ex(s, 0, defer_dlpack);
                 }
                 for (unsigned int i = 0; i < in_len; i++) {
@@ -836,6 +836,11 @@ finish:
     for (unsigned int i = 0; i < in_len; i++) {
         if (in_bufs[i] != NULL) {
             enif_release_resource(in_bufs[i]);
+        }
+    }
+    for (unsigned int k = 0; k < job->u.invoke.num_jit; k++) {
+        if (job->u.invoke.jit_res != NULL && job->u.invoke.jit_res[k] != NULL) {
+            enif_release_resource(job->u.invoke.jit_res[k]);
         }
     }
 

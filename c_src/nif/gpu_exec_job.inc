@@ -604,7 +604,7 @@ static void dfm_gpu_exec_job(
                 if (frc != DFM_M4_OK) {
                     dfm_stream_mark_m4_failed(s, m4_comp + 1u);
                 }
-                if (advanced && (s->pending_retire != NULL || s->pending_host_owners != NULL)) {
+                if (advanced && dfm_stream_has_pending_retire(s)) {
                     (void)drain_retired_stream_ex(s, 0, defer_dlpack);
                 }
                 if (dfm_stream_seq_is_faulted(d, s, wseq)) {
@@ -772,7 +772,7 @@ static void dfm_gpu_exec_job(
                 if (frc != DFM_M4_OK) {
                     dfm_stream_mark_m4_failed(s, m4_comp + 1u);
                 }
-                if (advanced && (s->pending_retire != NULL || s->pending_host_owners != NULL)) {
+                if (advanced && dfm_stream_has_pending_retire(s)) {
                     (void)drain_retired_stream_ex(s, 0, defer_dlpack);
                 }
                 if (dfm_stream_seq_is_faulted(d, s, wseq)) {

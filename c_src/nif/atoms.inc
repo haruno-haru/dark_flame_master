@@ -51,6 +51,13 @@ typedef struct {
     ERL_NIF_TERM host_to_discrete_copy_required;
     ERL_NIF_TERM metal4_unsupported;
     ERL_NIF_TERM metal4_bounds_error;
+    ERL_NIF_TERM desc_invalid;
+    ERL_NIF_TERM metal4_unavailable;
+    ERL_NIF_TERM compile;
+    ERL_NIF_TERM off;
+    ERL_NIF_TERM hit;
+    ERL_NIF_TERM miss_stored;
+    ERL_NIF_TERM miss_unstored;
     /* Map key atoms for counters / memory_info / device_info / dlpack_inspect / metal4_info */
     ERL_NIF_TERM k_device_id;
     ERL_NIF_TERM k_device_name;
@@ -101,6 +108,26 @@ typedef struct {
     ERL_NIF_TERM k_queue_switch_count;
     ERL_NIF_TERM k_gpu_time_ns;
     ERL_NIF_TERM k_host_encode_ns;
+    ERL_NIF_TERM k_jit_ok;
+    ERL_NIF_TERM k_jit_lang;
+    ERL_NIF_TERM k_jit_compile_count;
+    ERL_NIF_TERM k_jit_compile_error;
+    ERL_NIF_TERM k_jit_compile_ns;
+    ERL_NIF_TERM k_jit_archive_hit;
+    ERL_NIF_TERM k_jit_archive_miss;
+    ERL_NIF_TERM k_jit_archive_store_fail;
+    ERL_NIF_TERM k_jit_dispatch_count;
+    ERL_NIF_TERM k_jit_live_kernels;
+    ERL_NIF_TERM k_gpu_arch;
+    ERL_NIF_TERM k_os_build;
+    ERL_NIF_TERM k_registry_id;
+    ERL_NIF_TERM k_shader_validation;
+    ERL_NIF_TERM k_archive;
+    ERL_NIF_TERM k_lang_version;
+    ERL_NIF_TERM k_lib_ns;
+    ERL_NIF_TERM k_pso_ns;
+    ERL_NIF_TERM k_max_tg;
+    ERL_NIF_TERM k_max_tg_inplace;
 } DfmAtoms;
 
 static DfmAtoms g_atoms;

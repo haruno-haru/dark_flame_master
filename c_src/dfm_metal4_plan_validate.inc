@@ -292,7 +292,13 @@ struct DfmM4Ctx {
     int fast_nax_ok;
     int staged_w4_ok;
     int prefill_nax_ok;
+    int jit_ok;
+    uint32_t jit_lang;
+    int shader_validation;
+    uint64_t registry_id;
     char device_name[128];
+    char gpu_arch[64];
+    char os_build[32];
 };
 
 static inline int dfm_m4_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {

@@ -337,6 +337,18 @@ defmodule DarkFlameMaster.NIF do
   @spec gpu_metal4_bridge_info() :: map()
   def gpu_metal4_bridge_info, do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec gpu_jit_compile(
+          reference(),
+          binary(),
+          {binary(), binary() | nil},
+          binary(),
+          nil | {binary(), binary()} | {binary() | nil, binary(), binary()}
+        ) ::
+          {:ok, reference(), map()}
+          | {:error, :desc_invalid | :metal4_unavailable | {:compile, binary()} | binary()}
+  def gpu_jit_compile(_gpu_ctx, _source_bin, _entries, _desc_bin, _archive_paths \\ nil),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @spec gpu_exec_metal4(
           reference(),
           binary(),
@@ -345,7 +357,8 @@ defmodule DarkFlameMaster.NIF do
           non_neg_integer(),
           :device | :device_async | :host,
           [integer()],
-          non_neg_integer()
+          non_neg_integer(),
+          [reference()]
         ) ::
           {:ok, [reference() | binary()]}
           | {:error,
@@ -365,11 +378,13 @@ defmodule DarkFlameMaster.NIF do
         scratch_bytes,
         mode,
         donations \\ [],
-        stream_idx \\ 0
+        stream_idx \\ 0,
+        jit_refs \\ []
       ) do
     do_gpu_exec_metal4(
       gpu_ctx,
       plan_bin,
+      jit_refs,
       inputs,
       out_sizes,
       scratch_bytes,
@@ -383,6 +398,7 @@ defmodule DarkFlameMaster.NIF do
   defp do_gpu_exec_metal4(
          gpu_ctx,
          plan_bin,
+         jit_refs,
          inputs,
          out_sizes,
          scratch_bytes,
@@ -396,6 +412,7 @@ defmodule DarkFlameMaster.NIF do
     case gpu_exec_metal4_async(
            gpu_ctx,
            plan_bin,
+           jit_refs,
            inputs,
            out_sizes,
            scratch_bytes,
@@ -415,6 +432,7 @@ defmodule DarkFlameMaster.NIF do
             do_gpu_exec_metal4(
               gpu_ctx,
               plan_bin,
+              jit_refs,
               inputs,
               out_sizes,
               scratch_bytes,
@@ -434,6 +452,7 @@ defmodule DarkFlameMaster.NIF do
             do_gpu_exec_metal4(
               gpu_ctx,
               plan_bin,
+              jit_refs,
               inputs,
               out_sizes,
               scratch_bytes,
@@ -459,6 +478,7 @@ defmodule DarkFlameMaster.NIF do
   def gpu_exec_metal4_async(
         _gpu_ctx,
         _plan_bin,
+        _jit_refs,
         _inputs,
         _out_sizes,
         _scratch_bytes,
