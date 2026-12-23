@@ -296,7 +296,7 @@ static DfmM4Cmd make_qmm_fused_cmd(
 
 static void test_kernel_metadata_table(void) {
     CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
-    uint8_t fam_seen[M4_FAM_FLASH_PREFILL_D256 + 1];
+    uint8_t fam_seen[M4_FAM_TOPK_SELECT_LARGE_F32 + 1];
     memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
@@ -306,7 +306,7 @@ static void test_kernel_metadata_table(void) {
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
         CHECK(m.family != M4_FAM_UNKNOWN);
-        CHECK((unsigned)m.family <= (unsigned)M4_FAM_FLASH_PREFILL_D256);
+        CHECK((unsigned)m.family <= (unsigned)M4_FAM_TOPK_SELECT_LARGE_F32);
         fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
@@ -321,7 +321,7 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
-    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_FLASH_PREFILL_D256; f++) {
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_TOPK_SELECT_LARGE_F32; f++) {
         CHECK(fam_seen[f] == 1u);
     }
     uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
@@ -353,7 +353,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
 
     M4KernelFamily bad_fams[] = {
         M4_FAM_UNKNOWN,
-        (M4KernelFamily)(M4_FAM_FLASH_PREFILL_D256 + 1),
+        (M4KernelFamily)(M4_FAM_TOPK_SELECT_LARGE_F32 + 1),
         (M4KernelFamily)999,
         (M4KernelFamily)-1
     };
@@ -2035,6 +2035,68 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.scale_bits = 0x3D800000u;
         c->tg[0] = 128u;
         memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_KEY_COMPRESS_APPEND) {
+        M4KeyCompressAppendParams p;
+        memset(&p, 0, sizeof(p));
+        p.B = 1u + rng_u32(2u);
+        p.T = 1u + rng_u32(4u);
+        p.D = 32u * (1u + rng_u32(4u));
+        p.rotary_dim = 16u * rng_u32(3u);
+        if (p.rotary_dim > p.D) p.rotary_dim = p.D;
+        p.compress_ratio = 1u + rng_u32(8u);
+        p.capacity = p.T + rng_u32(32u);
+        p.flags = rng_u32(0x80u);
+        if ((p.flags & 1u) == 0u) p.flags &= ~6u;
+        if ((p.flags & 2u) == 0u) p.flags &= ~4u;
+        if ((p.flags & 8u) == 0u) p.flags &= ~16u;
+        p.eps_bits = 0x358637BDu;
+        p.log2_theta_bits = 0x41B9D3A6u;
+        p.rope_scale_bits = 0x3F800000u;
+        c->tg[0] = 32u;
+        c->grid[0] = p.B * p.T;
+        c->grid[1] = 1u;
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_BLOCK_SCORE_RELU) {
+        M4BlockScoreReluParams p;
+        memset(&p, 0, sizeof(p));
+        p.B = 1u + rng_u32(2u);
+        p.T = 1u + rng_u32(4u);
+        p.H_idx = 1u + rng_u32(4u);
+        p.D_idx = 32u * (1u + rng_u32(4u));
+        p.rotary_dim = 16u * rng_u32(3u);
+        if (p.rotary_dim > p.D_idx) p.rotary_dim = p.D_idx;
+        p.compress_ratio = 1u + rng_u32(8u);
+        p.block_topk = 1u + rng_u32(16u);
+        p.budget = p.block_topk * p.compress_ratio;
+        p.capacity = p.compress_ratio * (2u + rng_u32(32u));
+        p.max_blocks = p.capacity / p.compress_ratio;
+        p.flags = rng_u32(0x80u);
+        if ((p.flags & 1u) == 0u) p.flags &= ~6u;
+        if ((p.flags & 2u) == 0u) p.flags &= ~4u;
+        if ((p.flags & 8u) == 0u) p.flags &= ~16u;
+        p.eps_bits = 0x358637BDu;
+        p.log2_theta_bits = 0x41B9D3A6u;
+        p.rope_scale_bits = 0x3F800000u;
+        c->tg[0] = 128u;
+        c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.max_blocks, 32u);
+        c->grid[1] = p.B * p.T;
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_TOPK_SELECT_LARGE_F32) {
+        M4TopkSelectLargeParams p;
+        memset(&p, 0, sizeof(p));
+        p.B = 1u + rng_u32(2u);
+        p.T = 1u + rng_u32(4u);
+        p.compress_ratio = 1u + rng_u32(8u);
+        p.block_topk = 1u + rng_u32(16u);
+        p.budget = p.block_topk * p.compress_ratio;
+        p.capacity = p.compress_ratio * (2u + rng_u32(32u));
+        p.max_blocks = p.capacity / p.compress_ratio;
+        p.flags = rng_u32(4u);
+        if ((p.flags & 1u) == 0u) p.flags &= ~2u;
+        c->tg[0] = 256u;
+        c->grid[0] = p.B * p.T;
+        c->grid[1] = 1u;
+        memcpy(c->params, &p, sizeof(p));
     }
 }
 
@@ -3369,6 +3431,168 @@ static void test_qkv_post_ex_and_flash_gqa_validation(void) {
     printf("PASS: test_qkv_post_ex_and_flash_gqa_validation\n");
 }
 
+static void test_key_compress_and_block_sparse_validation(void) {
+    DfmM4Ctx ctx;
+    init_fake_ctx(&ctx);
+    uint8_t plan[sizeof(DfmM4PlanHdr) + 3u * sizeof(DfmM4Cmd)];
+
+    /* 1) KEY_COMPRESS_APPEND (2 COPY_BYTES + KEY_COMPRESS_APPEND_BF16, donated & refused) */
+    uint32_t B = 1u, T = 4u, D = 128u, r = 4u, cap = 64u;
+    uint64_t raw_b = (uint64_t)B * T * D * 2u;
+    uint64_t gam_b = (uint64_t)D * 2u;
+    uint64_t cache_b = (uint64_t)B * cap * D * 2u;
+
+    DfmM4BufBinding k_ins[5] = {
+        make_binding(0u, 0u, raw_b, 4096u),
+        make_binding(1u, 0u, gam_b, 4096u),
+        make_binding(2u, 0u, 8u, 4096u),
+        make_binding(3u, 0u, cache_b, 32768u),
+        make_binding(4u, 0u, cache_b, 32768u)
+    };
+    DfmM4BufBinding k_outs[2] = {
+        make_binding(10u, 0u, cache_b, 32768u),
+        make_binding(11u, 0u, cache_b, 32768u)
+    };
+    DfmM4Cmd kcmds[3];
+    kcmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 3u, 0u, DFM_M4_SPACE_OUT, 0u, 0u, cache_b, 1);
+    kcmds[1] = make_copy_cmd(DFM_M4_SPACE_IN, 4u, 0u, DFM_M4_SPACE_OUT, 1u, 0u, cache_b, 1);
+    memset(&kcmds[2], 0, sizeof(kcmds[2]));
+    kcmds[2].kernel_id = DFM_M4_K_KEY_COMPRESS_APPEND_BF16;
+    kcmds[2].kernel_inplace = 0xFFFFu;
+    kcmds[2].nargs = 5u;
+    kcmds[2].params_len = sizeof(M4KeyCompressAppendParams);
+    kcmds[2].alias_a = 0xFFu; kcmds[2].alias_b = 0xFFu;
+    kcmds[2].grid[0] = B * T; kcmds[2].grid[1] = 1u; kcmds[2].grid[2] = 1u;
+    kcmds[2].tg[0] = 32u; kcmds[2].tg[1] = 1u; kcmds[2].tg[2] = 1u;
+    kcmds[2].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, raw_b);
+    kcmds[2].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, gam_b);
+    kcmds[2].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 8u);
+    kcmds[2].args[3] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 0u, 0u, cache_b);
+    kcmds[2].args[4] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 1u, 0u, cache_b);
+    M4KeyCompressAppendParams kp;
+    memset(&kp, 0, sizeof(kp));
+    kp.B = B; kp.T = T; kp.D = D; kp.rotary_dim = 64u; kp.compress_ratio = r; kp.capacity = cap;
+    kp.flags = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3);
+    kp.eps_bits = 0x358637BDu;
+    kp.log2_theta_bits = 0x41B9D3A6u;
+    kp.rope_scale_bits = 0x3F800000u;
+    memcpy(kcmds[2].params, &kp, sizeof(kp));
+
+    uint32_t active = 0u;
+    size_t plen = pack_plan(plan, sizeof(plan), kcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs, 2u, NULL, &active, NULL) == DFM_M4_OK);
+    CHECK(active == 3u);
+
+    /* Donated raw_cache + block_cache skip both COPY_BYTES -> active == 1 */
+    DfmM4BufBinding k_outs_don[2] = { k_ins[3], k_ins[4] };
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs_don, 2u, NULL, &active, NULL) == DFM_M4_OK);
+    CHECK(active == 1u);
+
+    /* Partial write without preceding COPY_BYTES leaves outputs undefined -> BOUNDS */
+    plen = pack_plan(plan, sizeof(plan), &kcmds[2], 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Reject compress_ratio == 0, odd rotary_dim, non-zero pad */
+    kp.compress_ratio = 0u;
+    memcpy(kcmds[2].params, &kp, sizeof(kp));
+    plen = pack_plan(plan, sizeof(plan), kcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    kp.compress_ratio = r;
+    kp.rotary_dim = 63u;
+    memcpy(kcmds[2].params, &kp, sizeof(kp));
+    plen = pack_plan(plan, sizeof(plan), kcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    kp.rotary_dim = 64u;
+    kp.pad0 = 1u;
+    memcpy(kcmds[2].params, &kp, sizeof(kp));
+    plen = pack_plan(plan, sizeof(plan), kcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    kp.pad0 = 0u;
+    kp.pad1 = 1u;
+    memcpy(kcmds[2].params, &kp, sizeof(kp));
+    plen = pack_plan(plan, sizeof(plan), kcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    kp.pad1 = 0u;
+    memcpy(kcmds[2].params, &kp, sizeof(kp));
+
+    /* 2) BLOCK_SCORE_RELU + TOPK_SELECT_LARGE_F32 via shared scratch */
+    uint32_t H_idx = 4u, K_top = 8u, max_blocks = cap / r;
+    uint64_t q_b = (uint64_t)B * T * H_idx * D * 2u;
+    uint64_t sc_b = (uint64_t)B * T * max_blocks * 4u;
+    uint64_t sel_b = (uint64_t)B * T * (K_top + 1u) * r * 4u;
+
+    DfmM4BufBinding s_ins[4] = {
+        make_binding(0u, 0u, q_b, 8192u),
+        make_binding(1u, 0u, gam_b, 4096u),
+        make_binding(2u, 0u, cache_b, 32768u),
+        make_binding(3u, 0u, 8u, 4096u)
+    };
+    DfmM4BufBinding s_outs[1] = { make_binding(10u, 0u, sel_b, 8192u) };
+    DfmM4BufBinding s_scr = make_binding(20u, 0u, sc_b, 4096u);
+
+    DfmM4Cmd scmds[2];
+    memset(scmds, 0, sizeof(scmds));
+    scmds[0].kernel_id = DFM_M4_K_BLOCK_SCORE_RELU_BF16;
+    scmds[0].kernel_inplace = 0xFFFFu;
+    scmds[0].nargs = 5u;
+    scmds[0].params_len = sizeof(M4BlockScoreReluParams);
+    scmds[0].alias_a = 0xFFu; scmds[0].alias_b = 0xFFu;
+    scmds[0].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(max_blocks, 32u);
+    scmds[0].grid[1] = B * T; scmds[0].grid[2] = 1u;
+    scmds[0].tg[0] = 128u; scmds[0].tg[1] = 1u; scmds[0].tg[2] = 1u;
+    scmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, q_b);
+    scmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, gam_b);
+    scmds[0].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, cache_b);
+    scmds[0].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 8u);
+    scmds[0].args[4] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_WRITE, 0u, 0u, sc_b);
+    M4BlockScoreReluParams bp;
+    memset(&bp, 0, sizeof(bp));
+    bp.B = B; bp.T = T; bp.H_idx = H_idx; bp.D_idx = D; bp.rotary_dim = 64u;
+    bp.compress_ratio = r; bp.block_topk = K_top; bp.budget = K_top * r;
+    bp.capacity = cap; bp.max_blocks = max_blocks;
+    bp.flags = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3);
+    bp.eps_bits = 0x358637BDu;
+    bp.log2_theta_bits = 0x41B9D3A6u;
+    bp.rope_scale_bits = 0x3F800000u;
+    memcpy(scmds[0].params, &bp, sizeof(bp));
+
+    scmds[1].kernel_id = DFM_M4_K_TOPK_SELECT_LARGE_F32;
+    scmds[1].kernel_inplace = 0xFFFFu;
+    scmds[1].nargs = 3u;
+    scmds[1].params_len = sizeof(M4TopkSelectLargeParams);
+    scmds[1].alias_a = 0xFFu; scmds[1].alias_b = 0xFFu;
+    scmds[1].grid[0] = B * T; scmds[1].grid[1] = 1u; scmds[1].grid[2] = 1u;
+    scmds[1].tg[0] = 256u; scmds[1].tg[1] = 1u; scmds[1].tg[2] = 1u;
+    scmds[1].args[0] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_READ, 0u, 0u, sc_b);
+    scmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 8u);
+    scmds[1].args[2] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, sel_b);
+    M4TopkSelectLargeParams tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.B = B; tp.T = T; tp.compress_ratio = r; tp.block_topk = K_top; tp.budget = K_top * r;
+    tp.capacity = cap; tp.max_blocks = max_blocks; tp.flags = 1u;
+    memcpy(scmds[1].params, &tp, sizeof(tp));
+
+    plen = pack_plan(plan, sizeof(plan), scmds, 2u, sc_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, s_ins, 4u, s_outs, 1u, &s_scr, NULL, NULL) == DFM_M4_OK);
+
+    /* Reject TOPK_SELECT alone reading uninitialized scores scratch */
+    plen = pack_plan(plan, sizeof(plan), &scmds[1], 1u, sc_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, s_ins, 4u, s_outs, 1u, &s_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Reject H_idx > 16 and mismatched max_blocks */
+    bp.H_idx = 17u;
+    memcpy(scmds[0].params, &bp, sizeof(bp));
+    plen = pack_plan(plan, sizeof(plan), scmds, 2u, sc_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, s_ins, 4u, s_outs, 1u, &s_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+    bp.H_idx = H_idx;
+    bp.max_blocks = max_blocks - 1u;
+    memcpy(scmds[0].params, &bp, sizeof(bp));
+    plen = pack_plan(plan, sizeof(plan), scmds, 2u, sc_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, s_ins, 4u, s_outs, 1u, &s_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    printf("PASS: test_key_compress_and_block_sparse_validation\n");
+}
+
 int main(void) {
     test_kernel_metadata_table();
     test_unknown_kernel_and_family_rejection();
@@ -3387,6 +3611,7 @@ int main(void) {
     test_moe_decode_validation();
     test_moe_prefill_validation();
     test_qkv_post_ex_and_flash_gqa_validation();
+    test_key_compress_and_block_sparse_validation();
     test_fuzz_malformed_pod_20000();
     printf("ALL METAL 4 PURE-C VALIDATOR & 20K FUZZ TESTS PASSED\n");
     return 0;

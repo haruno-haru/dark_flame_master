@@ -508,6 +508,345 @@ defmodule DarkFlameMaster.Attention do
     )
   end
 
+  @doc """
+  Appends raw indexer keys into a rolling raw cache and updates the corresponding
+  block-compressed key cache (`mean` over `compress_ratio` rows, optional `RMSNorm`,
+  and optional partial RoPE at block-start positions `pos + t - (compress_ratio - 1)`).
+
+  Returns `{raw_cache_out, block_cache_out}` with strict in-place donation of both caches.
+  """
+  deftransform key_compress_append(raw_k, raw_cache, block_cache, pos, opts \\ []) do
+    do_key_compress_append(raw_k, raw_cache, block_cache, pos, opts)
+  end
+
+  @doc false
+  def do_key_compress_append(raw_k, raw_cache, block_cache, pos, opts)
+      when is_list(opts) do
+    unless match?(%Nx.Tensor{}, raw_k) and match?(%Nx.Tensor{}, raw_cache) and
+             match?(%Nx.Tensor{}, block_cache) do
+      raise ArgumentError,
+            "Attention.key_compress_append/5 requires tensor raw_k, raw_cache, and block_cache"
+    end
+
+    dtype = raw_k.type
+
+    unless dtype in @float_types and raw_cache.type == dtype and block_cache.type == dtype do
+      raise ArgumentError,
+            "Attention.key_compress_append/5 requires matching :bf16/:f16/:f32 inputs, got #{inspect({dtype, raw_cache.type, block_cache.type})}"
+    end
+
+    unless tuple_size(raw_cache.shape) == 3 and block_cache.shape == raw_cache.shape do
+      raise ArgumentError,
+            "Attention.key_compress_append/5 requires matching rank-3 {B, C, D} caches, got #{inspect({raw_cache.shape, block_cache.shape})}"
+    end
+
+    {b, cap, d} = raw_cache.shape
+
+    unless d >= 1 and d <= 512 and cap >= 1 do
+      raise ArgumentError,
+            "Attention.key_compress_append/5 requires 1 <= D <= 512 and C >= 1, got D=#{d}, C=#{cap}"
+    end
+
+    opts =
+      Keyword.validate!(opts,
+        raw_off: 0,
+        compress_ratio: 4,
+        rotary_dim: 0,
+        rope_theta: 10_000.0,
+        rope_scale: 1.0,
+        traditional: false,
+        k_gamma: nil,
+        k_norm: nil,
+        eps: 1.0e-6,
+        cast_before_gamma: true,
+        gamma_shift: 0.0,
+        round_shift: false
+      )
+
+    raw_off = Keyword.fetch!(opts, :raw_off)
+
+    unless is_integer(raw_off) and raw_off >= 0 do
+      raise ArgumentError,
+            "Attention.key_compress_append/5 :raw_off must be a non-negative integer"
+    end
+
+    {t, raw_tok_stride} = parse_key_compress_raw_shape!(raw_k.shape, b, d, raw_off)
+
+    compress_ratio = Keyword.fetch!(opts, :compress_ratio)
+
+    unless is_integer(compress_ratio) and compress_ratio >= 1 and compress_ratio <= 64 do
+      raise ArgumentError,
+            "Attention.key_compress_append/5 :compress_ratio must be in 1..64, got #{inspect(compress_ratio)}"
+    end
+
+    rotary_dim = Keyword.fetch!(opts, :rotary_dim)
+
+    unless is_integer(rotary_dim) and rotary_dim >= 0 and rotary_dim <= d and
+             rem(rotary_dim, 2) == 0 do
+      raise ArgumentError,
+            "Attention.key_compress_append/5 :rotary_dim must be even in 0..#{d}, got #{inspect(rotary_dim)}"
+    end
+
+    rope_theta = Keyword.fetch!(opts, :rope_theta)
+    rope_scale = Keyword.fetch!(opts, :rope_scale)
+    traditional? = Keyword.fetch!(opts, :traditional)
+
+    unless is_number(rope_theta) and rope_theta > 0 and is_number(rope_scale) and
+             is_boolean(traditional?) do
+      raise ArgumentError, "Attention.key_compress_append/5 invalid RoPE options"
+    end
+
+    k_gamma = Keyword.fetch!(opts, :k_gamma)
+
+    k_norm? =
+      if is_nil(Keyword.fetch!(opts, :k_norm)),
+        do: k_gamma != nil,
+        else: Keyword.fetch!(opts, :k_norm)
+
+    eps = Keyword.fetch!(opts, :eps)
+    cbg? = Keyword.fetch!(opts, :cast_before_gamma)
+    gamma_shift = Keyword.fetch!(opts, :gamma_shift)
+    round_shift? = Keyword.fetch!(opts, :round_shift)
+
+    if k_gamma != nil do
+      unless k_norm? and match?(%Nx.Tensor{shape: {^d}, type: ^dtype}, k_gamma) do
+        raise ArgumentError,
+              "Attention.key_compress_append/5 :k_gamma must be {#{d}} #{inspect(dtype)} with :k_norm true"
+      end
+    end
+
+    unless is_boolean(k_norm?) and is_number(eps) and eps >= 0 and is_boolean(cbg?) and
+             is_number(gamma_shift) and is_boolean(round_shift?) do
+      raise ArgumentError, "Attention.key_compress_append/5 invalid norm options"
+    end
+
+    probe_tracing? =
+      match?(%Nx.Defn.Expr{}, raw_k.data) and
+        Process.get(:dfm_dynamic_probe_tracing, false) == true
+
+    {pos_static, pos_tensor} = parse_pos_opt!(pos, cap, t, :key_compress_append, probe_tracing?)
+
+    args =
+      [raw_k, raw_cache, block_cache] ++
+        if(k_gamma != nil, do: [k_gamma], else: []) ++
+        if(pos_tensor != nil, do: [pos_tensor], else: [])
+
+    attrs = %{
+      d: d,
+      compress_ratio: compress_ratio,
+      rotary_dim: rotary_dim,
+      rope_theta: rope_theta * 1.0,
+      rope_scale: rope_scale * 1.0,
+      traditional?: traditional?,
+      pos_static: pos_static,
+      has_pos_buf?: pos_tensor != nil,
+      raw_tok_stride: raw_tok_stride,
+      raw_off: raw_off,
+      k_norm?: k_norm?,
+      has_k_gamma?: k_gamma != nil,
+      cbg?: cbg? and k_gamma != nil,
+      eps: eps * 1.0,
+      gamma_shift: gamma_shift * 1.0,
+      round_shift?: round_shift?
+    }
+
+    out_tmpl = {Nx.to_template(raw_cache), Nx.to_template(block_cache)}
+    fallback = build_key_compress_append_fallback(attrs)
+
+    Builtin.invoke(
+      :key_compress_append,
+      args,
+      out_tmpl,
+      attrs,
+      in_place: [{0, 1, :strict}, {1, 2, :strict}],
+      fallback: fallback
+    )
+  end
+
+  @doc """
+  Scores compressed key blocks using `sum_h relu(q_h . k_blk) / sqrt(D_idx)` (after optional
+  `RMSNorm` and partial RoPE on `q_idx_raw`), selects the top `block_topk` complete blocks
+  with deterministic smallest-index tie-breaking in ascending block order, and expands them
+  plus the query's own partial tail block into a `:u32` token index table of shape
+  `{B, T, (block_topk + 1) * compress_ratio}` (with `0xFFFFFFFF` sentinels for masked slots).
+  """
+  deftransform block_sparse_select(q_idx_raw, q_gamma, block_cache, pos, opts \\ []) do
+    do_block_sparse_select(q_idx_raw, q_gamma, block_cache, pos, opts)
+  end
+
+  @doc false
+  def do_block_sparse_select(q_idx_raw, q_gamma, block_cache, pos, opts)
+      when is_list(opts) do
+    unless match?(%Nx.Tensor{}, q_idx_raw) and match?(%Nx.Tensor{}, block_cache) do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 requires tensor q_idx_raw and block_cache"
+    end
+
+    dtype = q_idx_raw.type
+
+    unless dtype in @float_types and block_cache.type == dtype do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 requires matching :bf16/:f16/:f32 inputs, got #{inspect({dtype, block_cache.type})}"
+    end
+
+    unless tuple_size(block_cache.shape) == 3 do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 requires rank-3 {B, C, D_idx} block_cache, got #{inspect(block_cache.shape)}"
+    end
+
+    {b, cap, d_idx} = block_cache.shape
+
+    unless d_idx >= 1 and d_idx <= 256 do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 requires 1 <= D_idx <= 256, got #{d_idx}"
+    end
+
+    opts =
+      Keyword.validate!(opts,
+        num_heads: nil,
+        q_off: 0,
+        compress_ratio: 4,
+        block_topk: nil,
+        budget: nil,
+        rotary_dim: 0,
+        rope_theta: 10_000.0,
+        rope_scale: 1.0,
+        traditional: false,
+        q_norm: nil,
+        eps: 1.0e-6,
+        cast_before_gamma: true,
+        gamma_shift: 0.0,
+        round_shift: false
+      )
+
+    num_heads = Keyword.fetch!(opts, :num_heads)
+    q_off = Keyword.fetch!(opts, :q_off)
+
+    unless is_integer(q_off) and q_off >= 0 do
+      raise ArgumentError, "Attention.block_sparse_select/5 :q_off must be a non-negative integer"
+    end
+
+    {t, h_idx, q_tok_stride} =
+      parse_block_sparse_q_shape!(q_idx_raw.shape, b, d_idx, num_heads, q_off)
+
+    unless h_idx >= 1 and h_idx <= 16 do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 requires 1 <= H_idx <= 16, got #{h_idx}"
+    end
+
+    compress_ratio = Keyword.fetch!(opts, :compress_ratio)
+
+    unless is_integer(compress_ratio) and compress_ratio >= 1 and compress_ratio <= 64 and
+             cap >= compress_ratio do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 requires 1 <= :compress_ratio <= 64 and C >= compress_ratio"
+    end
+
+    block_topk =
+      case Keyword.fetch!(opts, :block_topk) do
+        nil -> raise KeyError, key: :block_topk, term: opts
+        val -> val
+      end
+
+    unless is_integer(block_topk) and block_topk >= 1 and
+             (block_topk + 1) * compress_ratio <= 0xFFFFFFFF do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 requires positive integer :block_topk, got #{inspect(block_topk)}"
+    end
+
+    budget =
+      case Keyword.fetch!(opts, :budget) do
+        nil -> block_topk * compress_ratio
+        val -> val
+      end
+
+    unless is_integer(budget) and budget >= 0 do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 :budget must be a non-negative integer, got #{inspect(budget)}"
+    end
+
+    rotary_dim = Keyword.fetch!(opts, :rotary_dim)
+
+    unless is_integer(rotary_dim) and rotary_dim >= 0 and rotary_dim <= d_idx and
+             rem(rotary_dim, 2) == 0 do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 :rotary_dim must be even in 0..#{d_idx}, got #{inspect(rotary_dim)}"
+    end
+
+    rope_theta = Keyword.fetch!(opts, :rope_theta)
+    rope_scale = Keyword.fetch!(opts, :rope_scale)
+    traditional? = Keyword.fetch!(opts, :traditional)
+
+    unless is_number(rope_theta) and rope_theta > 0 and is_number(rope_scale) and
+             is_boolean(traditional?) do
+      raise ArgumentError, "Attention.block_sparse_select/5 invalid RoPE options"
+    end
+
+    q_norm? =
+      if is_nil(Keyword.fetch!(opts, :q_norm)),
+        do: q_gamma != nil,
+        else: Keyword.fetch!(opts, :q_norm)
+
+    eps = Keyword.fetch!(opts, :eps)
+    cbg? = Keyword.fetch!(opts, :cast_before_gamma)
+    gamma_shift = Keyword.fetch!(opts, :gamma_shift)
+    round_shift? = Keyword.fetch!(opts, :round_shift)
+
+    if q_gamma != nil do
+      unless q_norm? and match?(%Nx.Tensor{shape: {^d_idx}, type: ^dtype}, q_gamma) do
+        raise ArgumentError,
+              "Attention.block_sparse_select/5 q_gamma must be {#{d_idx}} #{inspect(dtype)} with :q_norm true"
+      end
+    end
+
+    unless is_boolean(q_norm?) and is_number(eps) and eps >= 0 and is_boolean(cbg?) and
+             is_number(gamma_shift) and is_boolean(round_shift?) do
+      raise ArgumentError, "Attention.block_sparse_select/5 invalid norm options"
+    end
+
+    {pos_static, pos_tensor} = parse_select_pos!(pos)
+
+    args =
+      [q_idx_raw, block_cache] ++
+        if(q_gamma != nil, do: [q_gamma], else: []) ++
+        if(pos_tensor != nil, do: [pos_tensor], else: [])
+
+    sel_len = (block_topk + 1) * compress_ratio
+
+    attrs = %{
+      h_idx: h_idx,
+      d_idx: d_idx,
+      compress_ratio: compress_ratio,
+      block_topk: block_topk,
+      budget: budget,
+      rotary_dim: rotary_dim,
+      rope_theta: rope_theta * 1.0,
+      rope_scale: rope_scale * 1.0,
+      traditional?: traditional?,
+      pos_static: pos_static,
+      has_pos_buf?: pos_tensor != nil,
+      q_tok_stride: q_tok_stride,
+      q_off: q_off,
+      q_norm?: q_norm?,
+      has_q_gamma?: q_gamma != nil,
+      cbg?: cbg? and q_gamma != nil,
+      eps: eps * 1.0,
+      gamma_shift: gamma_shift * 1.0,
+      round_shift?: round_shift?
+    }
+
+    out_tmpl = Nx.template({b, t, sel_len}, :u32)
+    fallback = build_block_sparse_select_fallback(attrs)
+
+    Builtin.invoke(
+      :block_sparse_select,
+      args,
+      out_tmpl,
+      attrs,
+      fallback: fallback
+    )
+  end
+
   ## Argument Validation Helpers
 
   defp parse_q_input_shape!({b, t, p}, num_heads, q_head_stride) do
@@ -584,6 +923,57 @@ defmodule DarkFlameMaster.Attention do
   defp parse_flash_pos!(pos) do
     raise ArgumentError,
           "Attention.flash_gqa/6 pos must be nil, a non-negative integer, or a scalar :s64/:s32 tensor, got #{inspect(pos)}"
+  end
+
+  defp parse_key_compress_raw_shape!({b, t, p}, b, d, raw_off) when p >= raw_off + d do
+    {t, p}
+  end
+
+  defp parse_key_compress_raw_shape!({b, t, 1, d}, b, d, 0) do
+    {t, d}
+  end
+
+  defp parse_key_compress_raw_shape!(shape, b, d, raw_off) do
+    raise ArgumentError,
+          "Attention.key_compress_append/5 invalid raw_k shape #{inspect(shape)} for B=#{b}, D=#{d}, raw_off=#{raw_off}"
+  end
+
+  defp parse_block_sparse_q_shape!({b, t, p}, b, d_idx, num_heads, q_off) do
+    unless is_integer(num_heads) and num_heads > 0 do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 requires positive :num_heads when q_idx_raw is rank-3"
+    end
+
+    if q_off + num_heads * d_idx > p do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 q_idx_raw last dim #{p} < q_off + H_idx * D_idx (#{q_off + num_heads * d_idx})"
+    end
+
+    {t, num_heads, p}
+  end
+
+  defp parse_block_sparse_q_shape!({b, t, h_idx, d_idx}, b, d_idx, num_heads, 0) do
+    if num_heads != nil and num_heads != h_idx do
+      raise ArgumentError,
+            "Attention.block_sparse_select/5 :num_heads #{num_heads} disagrees with rank-4 q_idx_raw shape {#{b}, #{t}, #{h_idx}, #{d_idx}}"
+    end
+
+    {t, h_idx, h_idx * d_idx}
+  end
+
+  defp parse_block_sparse_q_shape!(shape, b, d_idx, _num_heads, q_off) do
+    raise ArgumentError,
+          "Attention.block_sparse_select/5 invalid q_idx_raw shape #{inspect(shape)} for B=#{b}, D_idx=#{d_idx}, q_off=#{q_off}"
+  end
+
+  defp parse_select_pos!(pos) when is_integer(pos) and pos >= 0, do: {pos, nil}
+
+  defp parse_select_pos!(%Nx.Tensor{shape: {}, type: type} = pos) when type in @pos_types,
+    do: {0, pos}
+
+  defp parse_select_pos!(pos) do
+    raise ArgumentError,
+          "Attention.block_sparse_select/5 pos must be a non-negative integer or a scalar :s64/:s32 tensor, got #{inspect(pos)}"
   end
 
   ## Pure-Nx Fallbacks
@@ -1071,6 +1461,265 @@ defmodule DarkFlameMaster.Attention do
     Nx.multiply(Nx.as_type(out, :f32), gs) |> Nx.as_type(dtype)
   end
 
+  defp scatter_3d_cache(cache, _slice, _base_pos, 0, _cap), do: cache
+
+  defp scatter_3d_cache(cache, slice, base_pos, t, cap) do
+    c_idx = Nx.iota({cap}, type: :s64)
+    rel = Nx.subtract(c_idx, base_pos)
+    in_range = Nx.logical_and(Nx.greater_equal(rel, 0), Nx.less(rel, t))
+    clamped = Nx.clip(rel, 0, max(t - 1, 0))
+    gathered = Nx.take(slice, clamped, axis: 1)
+    Nx.select(Nx.broadcast(Nx.reshape(in_range, {1, cap, 1}), cache.shape), gathered, cache)
+  end
+
+  defp build_key_compress_append_fallback(a) do
+    arity = 3 + if(a.has_k_gamma?, do: 1, else: 0) + if(a.has_pos_buf?, do: 1, else: 0)
+
+    make_variadic_fn(arity, fn all_args ->
+      [raw_k, raw_cache, block_cache | rest] = all_args
+      {k_gamma, rest} = if a.has_k_gamma?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      pos_t = if a.has_pos_buf?, do: hd(rest), else: nil
+      key_compress_append_fallback(raw_k, raw_cache, block_cache, k_gamma, pos_t, a)
+    end)
+  end
+
+  defp key_compress_append_fallback(raw_k, raw_cache, block_cache, k_gamma, pos_t, a) do
+    dtype = raw_k.type
+    {b, cap, _d} = raw_cache.shape
+    t = elem(raw_k.shape, 1)
+    d = a.d
+    r = a.compress_ratio
+
+    if t == 0 do
+      {raw_cache, block_cache}
+    else
+      raw_slice =
+        raw_k
+        |> Nx.reshape({b, t, a.raw_tok_stride})
+        |> Nx.slice([0, 0, a.raw_off], [b, t, d])
+
+      base_pos =
+        if pos_t != nil do
+          Nx.as_type(pos_t, :s64)
+        else
+          Nx.tensor(a.pos_static, type: :s64)
+        end
+
+      raw_cache_out = scatter_3d_cache(raw_cache, raw_slice, base_pos, t, cap)
+
+      abs_t = Nx.add(base_pos, Nx.iota({t}, type: :s64))
+      j_off = Nx.subtract(Nx.iota({r}, type: :s64), r - 1)
+      src_t = Nx.add(Nx.reshape(abs_t, {t, 1}), Nx.reshape(j_off, {1, r}))
+      valid_src = Nx.logical_and(Nx.greater_equal(src_t, 0), Nx.less(src_t, cap))
+      safe_src = Nx.clip(src_t, 0, max(cap - 1, 0))
+
+      win = Nx.take(raw_cache_out, safe_src, axis: 1) |> Nx.as_type(:f32)
+      win_m = Nx.select(Nx.broadcast(Nx.reshape(valid_src, {1, t, r, 1}), win.shape), win, 0.0)
+
+      pooled =
+        Nx.divide(Nx.sum(win_m, axes: [2]), Nx.tensor(r * 1.0, type: :f32)) |> Nx.as_type(dtype)
+
+      normed =
+        if a.k_norm? do
+          rms_norm_last(pooled, k_gamma, a.eps, a.cbg?, a.gamma_shift, a.round_shift?, dtype)
+        else
+          pooled
+        end
+
+      rope_pos = Nx.subtract(abs_t, r - 1)
+
+      rot =
+        normed
+        |> Nx.reshape({b, t, 1, d})
+        |> apply_partial_rope(
+          rope_pos,
+          a.rotary_dim,
+          a.rope_theta,
+          a.rope_scale,
+          a.traditional?,
+          dtype
+        )
+        |> Nx.reshape({b, t, d})
+
+      block_cache_out = scatter_3d_cache(block_cache, rot, base_pos, t, cap)
+      {raw_cache_out, block_cache_out}
+    end
+  end
+
+  defp build_block_sparse_select_fallback(a) do
+    arity = 2 + if(a.has_q_gamma?, do: 1, else: 0) + if(a.has_pos_buf?, do: 1, else: 0)
+
+    make_variadic_fn(arity, fn all_args ->
+      [q_idx_raw, block_cache | rest] = all_args
+      {q_gamma, rest} = if a.has_q_gamma?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      pos_t = if a.has_pos_buf?, do: hd(rest), else: nil
+      block_sparse_select_fallback(q_idx_raw, q_gamma, block_cache, pos_t, a)
+    end)
+  end
+
+  defp block_sparse_select_fallback(q_idx_raw, q_gamma, block_cache, pos_t, a) do
+    dtype = q_idx_raw.type
+    {b, cap, _d_idx} = block_cache.shape
+    t = elem(q_idx_raw.shape, 1)
+    h_idx = a.h_idx
+    d_idx = a.d_idx
+    r = a.compress_ratio
+    k = a.block_topk
+    sel_len = (k + 1) * r
+    sentinel = Nx.tensor(0xFFFFFFFF, type: :u32)
+
+    if t == 0 do
+      Nx.broadcast(sentinel, {b, 0, sel_len})
+    else
+      base_pos =
+        if pos_t != nil do
+          Nx.as_type(pos_t, :s64)
+        else
+          Nx.tensor(a.pos_static, type: :s64)
+        end
+
+      base_pos_clamped = Nx.clip(base_pos, -(t + 1), cap)
+      vis = Nx.clip(Nx.add(Nx.add(base_pos_clamped, Nx.iota({t}, type: :s64)), 1), 0, cap)
+      n_complete = Nx.quotient(vis, r)
+
+      # Zero-eviction fast path: blocks 0..n_complete-1 + padding + tail block n_complete
+      slots = Nx.iota({sel_len}, type: :s64)
+      blk_pos = Nx.quotient(slots, r)
+      off = Nx.remainder(slots, r)
+      nc_2d = Nx.reshape(n_complete, {t, 1})
+      vis_2d = Nx.reshape(vis, {t, 1})
+      bp_2d = Nx.reshape(blk_pos, {1, sel_len})
+      off_2d = Nx.reshape(off, {1, sel_len})
+
+      in_complete = Nx.less(bp_2d, nc_2d)
+      in_tail = Nx.logical_and(Nx.logical_not(in_complete), Nx.equal(bp_2d, k))
+      tok_c = Nx.add(Nx.multiply(bp_2d, r), off_2d)
+      tok_tail = Nx.add(Nx.multiply(nc_2d, r), off_2d)
+      tok_cand = Nx.select(in_complete, tok_c, tok_tail)
+
+      valid_fast =
+        Nx.logical_and(
+          Nx.logical_or(in_complete, in_tail),
+          Nx.logical_and(Nx.less(tok_cand, vis_2d), Nx.less(tok_cand, cap))
+        )
+
+      fast_idx =
+        Nx.select(valid_fast, Nx.as_type(tok_cand, :u32), sentinel)
+        |> Nx.reshape({1, t, sel_len})
+        |> Nx.broadcast({b, t, sel_len})
+
+      # Unified affine-shape scoring path (cap + k >= k for all cap >= 0, no div(cap, r) shape)
+      q_raw =
+        q_idx_raw
+        |> Nx.reshape({b, t, a.q_tok_stride})
+        |> Nx.slice([0, 0, a.q_off], [b, t, h_idx * d_idx])
+        |> Nx.reshape({b, t, h_idx, d_idx})
+
+      q_normed =
+        if a.q_norm? do
+          rms_norm_last(q_raw, q_gamma, a.eps, a.cbg?, a.gamma_shift, a.round_shift?, dtype)
+        else
+          q_raw
+        end
+
+      positions = Nx.add(base_pos, Nx.iota({t}, type: :s64))
+
+      q_f32 =
+        apply_partial_rope(
+          q_normed,
+          positions,
+          a.rotary_dim,
+          a.rope_theta,
+          a.rope_scale,
+          a.traditional?,
+          dtype
+        )
+        |> Nx.as_type(:f32)
+
+      bk_f32 = Nx.as_type(block_cache, :f32)
+      dots = Nx.dot(q_f32, [3], [0], bk_f32, [2], [0])
+
+      scores =
+        dots
+        |> Nx.max(0.0)
+        |> Nx.sum(axes: [2])
+        |> Nx.multiply(Nx.tensor(1.0 / :math.sqrt(d_idx), type: :f32))
+
+      pos_ids = Nx.reshape(Nx.iota({cap}, type: :s64), {1, 1, cap})
+      is_blk_end = Nx.equal(Nx.remainder(pos_ids, r), r - 1)
+      blk_ids = Nx.quotient(pos_ids, r)
+      valid_blk = Nx.logical_and(is_blk_end, Nx.less(blk_ids, Nx.reshape(n_complete, {1, t, 1})))
+      # Rank NaN strictly below all valid ReLU scores (>= 0.0) and above invalid slots (-Inf)
+      scores_clean = Nx.select(Nx.is_nan(scores), -1.0, scores)
+      neg_inf = Nx.Constants.neg_infinity(:f32)
+
+      masked_scores =
+        Nx.select(
+          Nx.broadcast(valid_blk, {b, t, cap}),
+          scores_clean,
+          neg_inf
+        )
+
+      padded_scores =
+        Nx.concatenate([masked_scores, Nx.broadcast(neg_inf, {b, t, k})], axis: 2)
+
+      order = Nx.argsort(padded_scores, axis: -1, direction: :desc)
+
+      top_blks =
+        order
+        |> Nx.slice([0, 0, 0], [b, t, k])
+        |> Nx.quotient(r)
+        |> Nx.sort(axis: -1)
+        |> Nx.as_type(:s64)
+
+      r_offs = Nx.reshape(Nx.iota({r}, type: :s64), {1, 1, 1, r})
+
+      top_toks =
+        Nx.add(Nx.multiply(Nx.reshape(top_blks, {b, t, k, 1}), r), r_offs)
+        |> Nx.reshape({b, t, k * r})
+
+      vis_3d = Nx.reshape(vis, {1, t, 1})
+
+      top_valid =
+        Nx.logical_and(
+          Nx.less(top_toks, vis_3d),
+          Nx.less(top_toks, cap)
+        )
+
+      top_u32 = Nx.select(top_valid, Nx.as_type(top_toks, :u32), sentinel)
+
+      tail_toks =
+        Nx.add(
+          Nx.multiply(Nx.reshape(n_complete, {1, t, 1}), r),
+          Nx.reshape(Nx.iota({r}, type: :s64), {1, 1, r})
+        )
+
+      tail_valid = Nx.logical_and(Nx.less(tail_toks, vis_3d), Nx.less(tail_toks, cap))
+
+      tail_u32 =
+        Nx.select(tail_valid, Nx.as_type(tail_toks, :u32), sentinel)
+        |> Nx.broadcast({b, t, r})
+
+      sparse_idx = Nx.concatenate([top_u32, tail_u32], axis: 2)
+
+      in_budget =
+        if a.budget > 0 do
+          Nx.logical_and(Nx.less_equal(vis, a.budget), Nx.less_equal(vis, sel_len))
+        else
+          Nx.broadcast(Nx.tensor(0, type: :u8), {t})
+        end
+
+      zero_evict = Nx.logical_or(Nx.less_equal(n_complete, k), in_budget)
+
+      Nx.select(
+        Nx.broadcast(Nx.reshape(zero_evict, {1, t, 1}), {b, t, sel_len}),
+        fast_idx,
+        sparse_idx
+      )
+    end
+  end
+
+  defp make_variadic_fn(2, f), do: fn a, b -> f.([a, b]) end
   defp make_variadic_fn(3, f), do: fn a, b, c -> f.([a, b, c]) end
   defp make_variadic_fn(4, f), do: fn a, b, c, d -> f.([a, b, c, d]) end
   defp make_variadic_fn(5, f), do: fn a, b, c, d, e -> f.([a, b, c, d, e]) end

@@ -211,6 +211,13 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_flash_decode_gqa_combine_f32 166
   @k_flash_prefill_d256_bf16 167
   @k_flash_prefill_d256_f16 168
+  @k_key_compress_append_bf16 169
+  @k_key_compress_append_f16 170
+  @k_key_compress_append_f32 171
+  @k_block_score_relu_bf16 172
+  @k_block_score_relu_f16 173
+  @k_block_score_relu_f32 174
+  @k_topk_select_large_f32 175
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -1447,6 +1454,8 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   defp op_defs({:flash_attention, s}), do: [s.out_id]
   defp op_defs({:flash_gqa, s}), do: [s.out_id]
+  defp op_defs({:key_compress_append, s}), do: [s.raw_cache_out_id, s.block_cache_out_id]
+  defp op_defs({:block_sparse_select, s}), do: [s.out_id]
   defp op_defs({:split_swiglu, s}), do: [s.out_id]
   defp op_defs({:gather_1d, s}), do: [s.out_id]
   defp op_defs({:slice_nd, s}), do: [s.out_id]
@@ -1545,6 +1554,16 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_uses({:flash_gqa, s}),
     do: Enum.reject([s.q_id, s.k_id, s.v_id, s.pos_id, s.sel_id, s.mask_id, s.gate_id], &is_nil/1)
 
+  defp op_uses({:key_compress_append, s}) do
+    [s.raw_k_id, s.k_gam_id, s.pos_id, s.raw_cache_in_id, s.block_cache_in_id]
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp op_uses({:block_sparse_select, s}) do
+    [s.q_id, s.q_gam_id, s.block_cache_id, s.pos_id]
+    |> Enum.reject(&is_nil/1)
+  end
+
   defp op_uses({:split_swiglu, s}), do: [s.src_id]
   defp op_uses({:gather_1d, s}), do: [s.table_id, s.indices_id]
   defp op_uses({:slice_nd, s}), do: [s.src_id]
@@ -1619,6 +1638,7 @@ defmodule DarkFlameMaster.Metal4Plan do
           case op do
             {:flash_attention, s} -> Map.put(d_acc, {:fd_tmp, s.id}, idx)
             {:flash_gqa, s} -> Map.put(d_acc, {:fd_gqa_tmp, s.out_id}, idx)
+            {:block_sparse_select, s} -> Map.put(d_acc, {:block_score_tmp, s.out_id}, idx)
             {:arg_reduce, s} -> Map.put(d_acc, {:arg_tmp, s.id}, idx)
             {:moe_route_plan, s} -> Map.put(d_acc, {:moe_route_tmp, s.id}, idx)
             _ -> d_acc
@@ -1642,6 +1662,7 @@ defmodule DarkFlameMaster.Metal4Plan do
         case key do
           {:fd_tmp, _} -> def_idx
           {:fd_gqa_tmp, _} -> def_idx
+          {:block_score_tmp, _} -> def_idx
           {:arg_tmp, _} -> def_idx
           {:moe_route_tmp, _} -> max(def_idx, Map.get(uses, key, def_idx))
           nid -> max(def_idx, Map.get(uses, nid, def_idx))
@@ -1666,10 +1687,10 @@ defmodule DarkFlameMaster.Metal4Plan do
     staged_w4_ok? = Map.get(plan, :staged_w4_ok?, Map.get(plan, :fast_nax_ok?, true))
     prefill_nax_ok? = Map.get(plan, :prefill_nax_ok?, Map.get(plan, :fast_nax_ok?, true))
 
-    # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE routing plans
-    {fa_splits, fd_gqa_splits, arg_splits, moe_routes} =
-      Enum.reduce(plan.ops, {%{}, %{}, %{}, %{}}, fn
-        {:flash_attention, s}, {fa_acc, gqa_acc, arg_acc, moe_acc} ->
+    # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE/Indexer plans
+    {fa_splits, fd_gqa_splits, arg_splits, moe_routes, block_scores} =
+      Enum.reduce(plan.ops, {%{}, %{}, %{}, %{}, %{}}, fn
+        {:flash_attention, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc} ->
           s_q = eval_dim(s.s_q, dims_tuple)
           s_kv = eval_dim(s.s_kv, dims_tuple)
           b = eval_dim(s.b, dims_tuple)
@@ -1697,9 +1718,10 @@ defmodule DarkFlameMaster.Metal4Plan do
               {0, 0, 0, 0}
             end
 
-          {Map.put(fa_acc, s.id, {use_decode?, splits, tmp_bytes}), gqa_acc, arg_acc, moe_acc}
+          {Map.put(fa_acc, s.id, {use_decode?, splits, tmp_bytes}), gqa_acc, arg_acc, moe_acc,
+           bs_acc}
 
-        {:flash_gqa, s}, {fa_acc, gqa_acc, arg_acc, moe_acc} ->
+        {:flash_gqa, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc} ->
           b = eval_dim(s.b, dims_tuple)
           s_q = eval_dim(s.s_q, dims_tuple)
           cap = eval_dim(s.capacity, dims_tuple)
@@ -1730,9 +1752,18 @@ defmodule DarkFlameMaster.Metal4Plan do
             end
 
           {fa_acc, Map.put(gqa_acc, s.out_id, {use_prefill_d256?, splits, tmp_bytes}), arg_acc,
-           moe_acc}
+           moe_acc, bs_acc}
 
-        {:arg_reduce, s}, {fa_acc, gqa_acc, arg_acc, moe_acc} ->
+        {:block_sparse_select, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc} ->
+          b = eval_dim(s.b, dims_tuple)
+          t = eval_dim(s.t, dims_tuple)
+          cap = eval_dim(s.capacity, dims_tuple)
+          max_blocks = if cap >= s.compress_ratio, do: div(cap, s.compress_ratio), else: 0
+          sc_len = if b > 0 and t > 0 and max_blocks > 0, do: b * t * max_blocks * 4, else: 0
+
+          {fa_acc, gqa_acc, arg_acc, moe_acc, Map.put(bs_acc, s.out_id, {max_blocks, sc_len})}
+
+        {:arg_reduce, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc} ->
           outer = eval_dim(s.outer_size, dims_tuple)
           red = eval_dim(s.red_size, dims_tuple)
 
@@ -1748,9 +1779,9 @@ defmodule DarkFlameMaster.Metal4Plan do
               {1, 0, 0, 0, 0}
             end
 
-          {fa_acc, gqa_acc, Map.put(arg_acc, s.id, entry), moe_acc}
+          {fa_acc, gqa_acc, Map.put(arg_acc, s.id, entry), moe_acc, bs_acc}
 
-        {:moe_route_plan, s}, {fa_acc, gqa_acc, arg_acc, moe_acc} ->
+        {:moe_route_plan, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc} ->
           pairs = eval_dim(s.pairs, dims_tuple)
           e = eval_dim(s.e, dims_tuple)
 
@@ -1781,7 +1812,7 @@ defmodule DarkFlameMaster.Metal4Plan do
               {false, 0, 0, 0, 0, 0, 0}
             end
 
-          {fa_acc, gqa_acc, arg_acc, Map.put(moe_acc, s.id, entry)}
+          {fa_acc, gqa_acc, arg_acc, Map.put(moe_acc, s.id, entry), bs_acc}
 
         _, acc ->
           acc
@@ -1800,6 +1831,10 @@ defmodule DarkFlameMaster.Metal4Plan do
             {:fd_gqa_tmp, oid} ->
               {_, _, {_, _, _, tot}} = Map.fetch!(fd_gqa_splits, oid)
               tot
+
+            {:block_score_tmp, oid} ->
+              {_mb, sc_len} = Map.fetch!(block_scores, oid)
+              sc_len
 
             {:arg_tmp, aid} ->
               {_, _, _, _, tot} = Map.fetch!(arg_splits, aid)
@@ -1836,6 +1871,7 @@ defmodule DarkFlameMaster.Metal4Plan do
       fd_gqa_splits: fd_gqa_splits,
       arg_splits: arg_splits,
       moe_routes: moe_routes,
+      block_scores: block_scores,
       staged_w4_ok?: staged_w4_ok?,
       prefill_nax_ok?: prefill_nax_ok?
     }
@@ -2632,6 +2668,193 @@ defmodule DarkFlameMaster.Metal4Plan do
         pack_cmd(kid, @no_inplace, @no_alias, @no_alias, 0, {gx, 1, 1}, {128, 1, 1}, args, params)
 
       copy_cmds ++ [cmd]
+    end
+  end
+
+  defp encode_op({:key_compress_append, s}, ctx) do
+    b = eval_dim(s.b, ctx.dims)
+    t = eval_dim(s.t, ctx.dims)
+    cap = eval_dim(s.capacity, ctx.dims)
+
+    copy_cmds =
+      encode_state_init_copies(
+        [
+          {s.raw_cache_in_id, s.raw_cache_out_id, s.cache_bytes},
+          {s.block_cache_in_id, s.block_cache_out_id, s.cache_bytes}
+        ],
+        ctx
+      )
+
+    if b <= 0 or t <= 0 or cap <= 0 do
+      copy_cmds
+    else
+      pos_static = eval_dim(s.pos_static, ctx.dims)
+
+      if t > cap or (s.pos_id == nil and (pos_static < 0 or pos_static + t > cap)) do
+        throw(:metal4_encode_unsupported)
+      end
+
+      kid =
+        case s.type do
+          {:bf, 16} -> @k_key_compress_append_bf16
+          {:f, 16} -> @k_key_compress_append_f16
+          {:f, 32} -> @k_key_compress_append_f32
+        end
+
+      has_gam? = s.k_gam_id != nil
+      has_pos_buf? = s.pos_id != nil
+
+      flags =
+        bit(s.k_norm?, 0) |||
+          bit(has_gam?, 1) |||
+          bit(s.cbg? and has_gam?, 2) |||
+          bit(has_pos_buf?, 3) |||
+          bit(has_pos_buf? and s.pos_is_s32?, 4) |||
+          bit(s.round_shift?, 5) |||
+          bit(s.traditional?, 6)
+
+      eps_bits = if s.k_norm?, do: f32_bits(s.eps), else: 0
+      gshift_bits = if s.k_norm?, do: f32_bits(s.gamma_shift), else: 0
+      log2_theta_bits = if s.rotary_dim > 0, do: f32_bits(:math.log2(s.rope_theta)), else: 0
+      rope_scale_bits = if s.rotary_dim > 0, do: f32_bits(s.rope_scale), else: 0
+
+      args = [
+        resolve_buf(s.raw_k_id, @arg_read, ctx),
+        if(has_gam?, do: resolve_buf(s.k_gam_id, @arg_read, ctx), else: null_arg()),
+        if(has_pos_buf?, do: resolve_buf(s.pos_id, @arg_read, ctx), else: null_arg()),
+        resolve_state_rw_arg(s.raw_cache_out_id, ctx),
+        resolve_state_rw_arg(s.block_cache_out_id, ctx)
+      ]
+
+      params =
+        <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32, u32!(s.d)::unsigned-little-32,
+          u32!(s.rotary_dim)::unsigned-little-32, u32!(s.compress_ratio)::unsigned-little-32,
+          u32!(cap)::unsigned-little-32, u32!(pos_static)::unsigned-little-32,
+          u32!(s.raw_tok_stride)::unsigned-little-32, u32!(s.raw_off)::unsigned-little-32,
+          u32!(flags)::unsigned-little-32, eps_bits::unsigned-little-32,
+          gshift_bits::unsigned-little-32, log2_theta_bits::unsigned-little-32,
+          rope_scale_bits::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+
+      bt = u32!(b * t)
+
+      cmd =
+        pack_cmd(kid, @no_inplace, @no_alias, @no_alias, 0, {bt, 1, 1}, {32, 1, 1}, args, params)
+
+      copy_cmds ++ [cmd]
+    end
+  end
+
+  defp encode_op({:block_sparse_select, s}, ctx) do
+    b = eval_dim(s.b, ctx.dims)
+    t = eval_dim(s.t, ctx.dims)
+    cap = eval_dim(s.capacity, ctx.dims)
+    pos_static = eval_dim(s.pos_static, ctx.dims)
+
+    cond do
+      b <= 0 or t <= 0 ->
+        []
+
+      cap < s.compress_ratio or (s.pos_id == nil and pos_static < 0) ->
+        throw(:metal4_encode_unsupported)
+
+      true ->
+        {max_blocks, sc_len} = Map.fetch!(ctx.block_scores, s.out_id)
+        if max_blocks <= 0, do: throw(:metal4_encode_unsupported)
+
+        {sc_base, _} = Map.fetch!(ctx.scratch, {:block_score_tmp, s.out_id})
+        sc_w = make_arg(@space_scratch, @arg_write, 0, sc_base, sc_len)
+        sc_r = make_arg(@space_scratch, @arg_read, 0, sc_base, sc_len)
+
+        score_kid =
+          case s.type do
+            {:bf, 16} -> @k_block_score_relu_bf16
+            {:f, 16} -> @k_block_score_relu_f16
+            {:f, 32} -> @k_block_score_relu_f32
+          end
+
+        has_gam? = s.q_gam_id != nil
+        has_pos_buf? = s.pos_id != nil
+        pos_arg = if(has_pos_buf?, do: resolve_buf(s.pos_id, @arg_read, ctx), else: null_arg())
+
+        score_flags =
+          bit(s.q_norm?, 0) |||
+            bit(has_gam?, 1) |||
+            bit(s.cbg? and has_gam?, 2) |||
+            bit(has_pos_buf?, 3) |||
+            bit(has_pos_buf? and s.pos_is_s32?, 4) |||
+            bit(s.round_shift?, 5) |||
+            bit(s.traditional?, 6)
+
+        eps_bits = if s.q_norm?, do: f32_bits(s.eps), else: 0
+        gshift_bits = if s.q_norm?, do: f32_bits(s.gamma_shift), else: 0
+        log2_theta_bits = if s.rotary_dim > 0, do: f32_bits(:math.log2(s.rope_theta)), else: 0
+        rope_scale_bits = if s.rotary_dim > 0, do: f32_bits(s.rope_scale), else: 0
+
+        score_args = [
+          resolve_buf(s.q_id, @arg_read, ctx),
+          if(has_gam?, do: resolve_buf(s.q_gam_id, @arg_read, ctx), else: null_arg()),
+          resolve_buf(s.block_cache_id, @arg_read, ctx),
+          pos_arg,
+          sc_w
+        ]
+
+        score_params =
+          <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32,
+            u32!(s.h_idx)::unsigned-little-32, u32!(s.d_idx)::unsigned-little-32,
+            u32!(s.rotary_dim)::unsigned-little-32, u32!(s.compress_ratio)::unsigned-little-32,
+            u32!(s.block_topk)::unsigned-little-32, u32!(s.budget)::unsigned-little-32,
+            u32!(cap)::unsigned-little-32, u32!(max_blocks)::unsigned-little-32,
+            u32!(pos_static)::unsigned-little-32, u32!(s.q_tok_stride)::unsigned-little-32,
+            u32!(s.q_off)::unsigned-little-32, u32!(score_flags)::unsigned-little-32,
+            eps_bits::unsigned-little-32, gshift_bits::unsigned-little-32,
+            log2_theta_bits::unsigned-little-32, rope_scale_bits::unsigned-little-32,
+            0::unsigned-little-32, 0::unsigned-little-32>>
+
+        bt = u32!(b * t)
+        gx_score = ceil_div(max_blocks, 32)
+
+        topk_flags =
+          bit(has_pos_buf?, 0) |||
+            bit(has_pos_buf? and s.pos_is_s32?, 1)
+
+        topk_args = [
+          sc_r,
+          pos_arg,
+          resolve_buf(s.out_id, @arg_write, ctx)
+        ]
+
+        topk_params =
+          <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32,
+            u32!(s.compress_ratio)::unsigned-little-32, u32!(s.block_topk)::unsigned-little-32,
+            u32!(s.budget)::unsigned-little-32, u32!(cap)::unsigned-little-32,
+            u32!(max_blocks)::unsigned-little-32, u32!(pos_static)::unsigned-little-32,
+            u32!(topk_flags)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+            0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            score_kid,
+            @no_inplace,
+            @no_alias,
+            @no_alias,
+            0,
+            {gx_score, bt, 1},
+            {128, 1, 1},
+            score_args,
+            score_params
+          ),
+          pack_cmd(
+            @k_topk_select_large_f32,
+            @no_inplace,
+            @no_alias,
+            @no_alias,
+            0,
+            {bt, 1, 1},
+            {256, 1, 1},
+            topk_args,
+            topk_params
+          )
+        ]
     end
   end
 

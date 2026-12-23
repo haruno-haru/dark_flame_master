@@ -14,6 +14,7 @@ defmodule DarkFlameMaster.Graph.Lower do
   @window_scatter_ops GraphOps.window_scatter_ops()
   @sort_ops GraphOps.sort_ops()
   @topk_gpu_types GraphOps.topk_gpu_types()
+  @native_top_k_max_k 32
 
   @doc false
   def lower_dag(composite_expr, opts \\ []) do
@@ -21,12 +22,19 @@ defmodule DarkFlameMaster.Graph.Lower do
     hooks = Keyword.get(opts, :hooks, %{})
     inline_builtins? = Keyword.get(opts, :inline_builtins, false) == true
 
+    top_k_max_k =
+      case Keyword.get(opts, :top_k_max_k, @native_top_k_max_k) do
+        k when is_integer(k) and k >= 0 -> min(k, @native_top_k_max_k)
+        _ -> @native_top_k_max_k
+      end
+
     {expr_leaves, output_template} = extract_outputs(composite_expr)
 
     state = %{
       target: target,
       hooks: if(is_map(hooks), do: hooks, else: %{}),
       inline_builtins?: inline_builtins?,
+      top_k_max_k: top_k_max_k,
       next_id: 0,
       expr_to_id: %{},
       nodes: %{},
@@ -1450,7 +1458,8 @@ defmodule DarkFlameMaster.Graph.Lower do
               {all_out_ids, state}
 
             %Nx.Block.TopK{k: k}
-            when state.target == :gpu and is_integer(k) and k >= 1 and k <= 32 ->
+            when state.target == :gpu and is_integer(k) and k >= 1 and k <= state.top_k_max_k and
+                   k <= @native_top_k_max_k ->
               [val_leaf, idx_leaf] = tuple_list
 
               if val_leaf.type in @topk_gpu_types and idx_leaf.type == {:s, 32} and
@@ -1885,24 +1894,49 @@ defmodule DarkFlameMaster.Graph.Lower do
   defp maybe_record_builtin_pos_check(
          state,
          %CustomKernel{
-           builtin: {:key_compress_append, %{has_pos_buf?: false, pos_static: pos_static}}
+           builtin: {:key_compress_append, %{has_pos_buf?: has_pos_buf?, pos_static: pos_static}}
          },
          [raw_k_id, raw_cache_id | _]
-       )
-       when is_integer(pos_static) do
-    entry = {:key_compress_append, pos_static, raw_k_id, raw_cache_id, true}
+       ) do
+    pos_val = if not has_pos_buf? and is_integer(pos_static), do: pos_static, else: nil
+    entry = {:key_compress_append, pos_val, raw_k_id, raw_cache_id, true}
     Map.update(state, :builtin_pos_checks, [entry], &[entry | &1])
   end
 
   defp maybe_record_builtin_pos_check(
          state,
          %CustomKernel{
-           builtin: {:flash_gqa, %{has_pos_buf?: false, pos_static: pos_static}}
+           builtin:
+             {:flash_gqa,
+              %{
+                has_pos_buf?: has_pos_buf?,
+                pos_static: pos_static,
+                q_bshd?: q_bshd?,
+                kv_bshd?: kv_bshd?,
+                sparse?: sparse?
+              }}
          },
-         _arg_ids
+         [q_id, k_id, _v_id | rest_ids]
+       ) do
+    pos_val = if not has_pos_buf? and is_integer(pos_static), do: pos_static, else: nil
+    rest_after_pos = if has_pos_buf?, do: tl(rest_ids), else: rest_ids
+    sel_id = if sparse?, do: hd(rest_after_pos), else: nil
+    entry = {:flash_gqa, pos_val, q_id, k_id, sel_id, q_bshd?, kv_bshd?}
+    Map.update(state, :builtin_pos_checks, [entry], &[entry | &1])
+  end
+
+  defp maybe_record_builtin_pos_check(
+         state,
+         %CustomKernel{
+           builtin:
+             {:block_sparse_select,
+              %{compress_ratio: r, has_pos_buf?: has_pos_buf?, pos_static: pos_static}}
+         },
+         [_q_id, bc_id | _]
        )
-       when is_integer(pos_static) do
-    entry = {:flash_gqa, pos_static}
+       when is_integer(r) and r > 0 do
+    pos_val = if not has_pos_buf? and is_integer(pos_static), do: pos_static, else: nil
+    entry = {:block_sparse_select, pos_val, bc_id, r}
     Map.update(state, :builtin_pos_checks, [entry], &[entry | &1])
   end
 
@@ -1916,6 +1950,7 @@ defmodule DarkFlameMaster.Graph.Lower do
     sub_state = %{
       target: target,
       inline_builtins?: true,
+      top_k_max_k: @native_top_k_max_k,
       next_id: 2,
       expr_to_id: %{p0.data.id => 0, p1.data.id => 1},
       nodes: %{
@@ -2099,7 +2134,9 @@ defmodule DarkFlameMaster.Graph.Lower do
     sub_init = %{
       parent_state
       | order: [],
-        block_tuple_outputs: %{}
+        block_tuple_outputs: %{},
+        builtin_arena_checks: [],
+        builtin_pos_checks: []
     }
 
     {out_ids, sub_done} =
@@ -2131,11 +2168,26 @@ defmodule DarkFlameMaster.Graph.Lower do
       |> Enum.uniq()
       |> Enum.sort()
 
-    sub = %{
-      order: sub_order,
-      output_ids: out_ids,
-      external_ids: external_ids
-    }
+    sub =
+      %{
+        order: sub_order,
+        output_ids: out_ids,
+        external_ids: external_ids
+      }
+      |> then(fn s ->
+        if sub_done.builtin_arena_checks == [] do
+          s
+        else
+          Map.put(s, :builtin_arena_checks, Enum.reverse(sub_done.builtin_arena_checks))
+        end
+      end)
+      |> then(fn s ->
+        if sub_done.builtin_pos_checks == [] do
+          s
+        else
+          Map.put(s, :builtin_pos_checks, Enum.reverse(sub_done.builtin_pos_checks))
+        end
+      end)
 
     updated_parent = %{
       parent_state
@@ -2144,9 +2196,7 @@ defmodule DarkFlameMaster.Graph.Lower do
         param_slot: sub_done.param_slot,
         embedded_slot: sub_done.embedded_slot,
         inputs: sub_done.inputs,
-        order: Enum.reverse(new_root_inputs) ++ parent_state.order,
-        builtin_arena_checks: sub_done.builtin_arena_checks,
-        builtin_pos_checks: sub_done.builtin_pos_checks
+        order: Enum.reverse(new_root_inputs) ++ parent_state.order
     }
 
     {sub, updated_parent}

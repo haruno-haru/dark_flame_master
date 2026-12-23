@@ -1505,6 +1505,218 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     end
   end
 
+  defp lower_builtin_stage(
+         :key_compress_append,
+         %{
+           d: d,
+           compress_ratio: r,
+           rotary_dim: rotary_dim,
+           rope_theta: rope_theta,
+           rope_scale: rope_scale,
+           traditional?: traditional?,
+           pos_static: pos_static,
+           has_pos_buf?: has_pos_buf?,
+           raw_tok_stride: raw_tok_stride,
+           raw_off: raw_off,
+           k_norm?: k_norm?,
+           has_k_gamma?: has_k_gamma?,
+           cbg?: cbg?,
+           eps: eps,
+           gamma_shift: gamma_shift,
+           round_shift?: round_shift?
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when is_integer(d) and d > 0 and d <= 512 and
+              is_integer(r) and r >= 1 and r <= 64 and
+              is_integer(rotary_dim) and rotary_dim >= 0 and rotary_dim <= d and
+              rem(rotary_dim, 2) == 0 and is_number(rope_theta) and rope_theta > 0 and
+              is_boolean(has_pos_buf?) and is_boolean(has_k_gamma?) do
+    expected_in = 3 + if(has_k_gamma?, do: 1, else: 0) + if(has_pos_buf?, do: 1, else: 0)
+
+    with true <- length(st.inputs) == expected_in,
+         [raw_out_id, blk_out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [{0, 1, :strict}, {1, 2, :strict}] <- Map.get(st.spec, :in_place, []),
+         [raw_k_id, raw_cache_id, blk_cache_id | rest] <- st.inputs do
+      {k_gam_id, rest} = if has_k_gamma?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      pos_id = if has_pos_buf?, do: hd(rest), else: nil
+
+      rk_node = Map.fetch!(all_nodes, raw_k_id)
+      rc_node = Map.fetch!(all_nodes, raw_cache_id)
+      bc_node = Map.fetch!(all_nodes, blk_cache_id)
+      ro_node = Map.fetch!(all_nodes, raw_out_id)
+      bo_node = Map.fetch!(all_nodes, blk_out_id)
+      dtype = rk_node.type
+
+      valid? =
+        dtype in @float_types and
+          rc_node.type == dtype and bc_node.type == dtype and
+          ro_node.type == dtype and bo_node.type == dtype and
+          tuple_size(rc_node.shape) == 3 and bc_node.shape == rc_node.shape and
+          ro_node.shape == rc_node.shape and bo_node.shape == rc_node.shape and
+          tuple_size(rk_node.shape) in [3, 4] and
+          (is_nil(k_gam_id) or Map.fetch!(all_nodes, k_gam_id).type == dtype) and
+          (is_nil(pos_id) or Map.fetch!(all_nodes, pos_id).type in [{:s, 32}, {:s, 64}]) and
+          (pos_id != nil or is_integer(pos_static) or match?(%SymDim{}, pos_static))
+
+      if valid? do
+        {b_dim, cap_dim, _d_dim} = rc_node.shape
+        t_dim = elem(rk_node.shape, 1)
+        eb = Metal4Plan.elem_bytes(dtype)
+        cache_bytes = SymDim.mul(Types.shape_size(rc_node.shape), eb)
+        pos_is_s32? = pos_id != nil and Map.fetch!(all_nodes, pos_id).type == {:s, 32}
+
+        {:ops,
+         [
+           {:key_compress_append,
+            %{
+              raw_k_id: raw_k_id,
+              k_gam_id: k_gam_id,
+              pos_id: pos_id,
+              raw_cache_in_id: raw_cache_id,
+              block_cache_in_id: blk_cache_id,
+              raw_cache_out_id: raw_out_id,
+              block_cache_out_id: blk_out_id,
+              type: dtype,
+              b: b_dim,
+              t: t_dim,
+              d: d,
+              capacity: cap_dim,
+              cache_bytes: cache_bytes,
+              compress_ratio: r,
+              rotary_dim: rotary_dim,
+              rope_theta: rope_theta * 1.0,
+              rope_scale: rope_scale * 1.0,
+              traditional?: traditional?,
+              pos_static: pos_static,
+              pos_is_s32?: pos_is_s32?,
+              raw_tok_stride: raw_tok_stride,
+              raw_off: raw_off,
+              k_norm?: k_norm?,
+              cbg?: cbg? and dtype in [{:bf, 16}, {:f, 16}],
+              eps: eps * 1.0,
+              gamma_shift: gamma_shift * 1.0,
+              round_shift?: round_shift?
+            }}
+         ]}
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
+         :block_sparse_select,
+         %{
+           h_idx: h_idx,
+           d_idx: d_idx,
+           compress_ratio: r,
+           block_topk: block_topk,
+           budget: budget,
+           rotary_dim: rotary_dim,
+           rope_theta: rope_theta,
+           rope_scale: rope_scale,
+           traditional?: traditional?,
+           pos_static: pos_static,
+           has_pos_buf?: has_pos_buf?,
+           q_tok_stride: q_tok_stride,
+           q_off: q_off,
+           q_norm?: q_norm?,
+           has_q_gamma?: has_q_gamma?,
+           cbg?: cbg?,
+           eps: eps,
+           gamma_shift: gamma_shift,
+           round_shift?: round_shift?
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when is_integer(h_idx) and h_idx >= 1 and h_idx <= 16 and
+              is_integer(d_idx) and d_idx >= 1 and d_idx <= 256 and
+              is_integer(r) and r >= 1 and r <= 64 and
+              is_integer(block_topk) and block_topk >= 1 and
+              is_integer(budget) and budget >= 0 and
+              is_integer(rotary_dim) and rotary_dim >= 0 and rotary_dim <= d_idx and
+              rem(rotary_dim, 2) == 0 and is_number(rope_theta) and rope_theta > 0 and
+              is_boolean(has_pos_buf?) and is_boolean(has_q_gamma?) do
+    expected_in = 2 + if(has_q_gamma?, do: 1, else: 0) + if(has_pos_buf?, do: 1, else: 0)
+
+    with true <- length(st.inputs) == expected_in,
+         [out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [] <- Map.get(st.spec, :in_place, []),
+         [q_id, bc_id | rest] <- st.inputs do
+      {q_gam_id, rest} = if has_q_gamma?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      pos_id = if has_pos_buf?, do: hd(rest), else: nil
+
+      q_node = Map.fetch!(all_nodes, q_id)
+      bc_node = Map.fetch!(all_nodes, bc_id)
+      out_node = Map.fetch!(all_nodes, out_id)
+      dtype = q_node.type
+
+      valid? =
+        dtype in @float_types and
+          bc_node.type == dtype and out_node.type == {:u, 32} and
+          tuple_size(bc_node.shape) == 3 and tuple_size(out_node.shape) == 3 and
+          tuple_size(q_node.shape) in [3, 4] and
+          (is_nil(q_gam_id) or Map.fetch!(all_nodes, q_gam_id).type == dtype) and
+          (is_nil(pos_id) or Map.fetch!(all_nodes, pos_id).type in [{:s, 32}, {:s, 64}]) and
+          (pos_id != nil or is_integer(pos_static) or match?(%SymDim{}, pos_static))
+
+      if valid? do
+        {b_dim, cap_dim, _d} = bc_node.shape
+        t_dim = elem(q_node.shape, 1)
+        pos_is_s32? = pos_id != nil and Map.fetch!(all_nodes, pos_id).type == {:s, 32}
+
+        {:ops,
+         [
+           {:block_sparse_select,
+            %{
+              q_id: q_id,
+              q_gam_id: q_gam_id,
+              block_cache_id: bc_id,
+              pos_id: pos_id,
+              out_id: out_id,
+              type: dtype,
+              b: b_dim,
+              t: t_dim,
+              h_idx: h_idx,
+              d_idx: d_idx,
+              capacity: cap_dim,
+              compress_ratio: r,
+              block_topk: block_topk,
+              budget: budget,
+              rotary_dim: rotary_dim,
+              rope_theta: rope_theta * 1.0,
+              rope_scale: rope_scale * 1.0,
+              traditional?: traditional?,
+              pos_static: pos_static,
+              pos_is_s32?: pos_is_s32?,
+              q_tok_stride: q_tok_stride,
+              q_off: q_off,
+              q_norm?: q_norm?,
+              cbg?: cbg? and dtype in [{:bf, 16}, {:f, 16}],
+              eps: eps * 1.0,
+              gamma_shift: gamma_shift * 1.0,
+              round_shift?: round_shift?
+            }}
+         ]}
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
   defp lower_builtin_stage(_kind, _attrs, _st, _all_nodes, _aliases, _input_slots),
     do: :unsupported
 

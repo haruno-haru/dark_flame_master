@@ -2179,6 +2179,39 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
         assert_all_close(got, ref, atol: 1.0e-5)
       end
 
+      # 4f) Attention.key_compress_append with tensor :pos and dynamic :t enforces t <= cap guard
+      kca_tensor_pos_fn = fn rk, rc, bc, pos_t ->
+        DarkFlameMaster.Attention.key_compress_append(rk, rc, bc, pos_t, compress_ratio: 4)
+      end
+
+      c_kca =
+        DarkFlameMaster.compile(
+          kca_tensor_pos_fn,
+          [
+            DarkFlameMaster.dyn({1, :t, 32}, :f32),
+            Nx.template({1, 16, 32}, :f32),
+            Nx.template({1, 16, 32}, :f32),
+            Nx.template({}, :s64)
+          ],
+          device: :cpu
+        )
+
+      rc16 = Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: Nx.BinaryBackend), {1, 16, 32})
+      bc16 = Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: Nx.BinaryBackend), {1, 16, 32})
+      pos0 = Nx.tensor(0, type: :s64, backend: Nx.BinaryBackend)
+
+      rk_ok = Nx.broadcast(Nx.tensor(1.0, type: :f32, backend: Nx.BinaryBackend), {1, 4, 32})
+      {rc_g, bc_g} = c_kca.(rk_ok, rc16, bc16, pos0)
+      {rc_r, bc_r} = kca_tensor_pos_fn.(rk_ok, rc16, bc16, pos0)
+      assert_all_close(rc_g, rc_r, atol: 1.0e-5)
+      assert_all_close(bc_g, bc_r, atol: 1.0e-5)
+
+      rk_oob = Nx.broadcast(Nx.tensor(1.0, type: :f32, backend: Nx.BinaryBackend), {1, 17, 32})
+
+      assert_raise ArgumentError, ~r/domain guard failed/, fn ->
+        c_kca.(rk_oob, rc16, bc16, pos0)
+      end
+
       # 5) Non-escalated bounded domains & valid strided/div ops MUST compile with zero regression:
       #    (a) bounded positional embedding offset slice pe:{1026, 8}
       pe_offset_fn = fn x ->
@@ -2359,6 +2392,112 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
 
       assert guards_ok?.(g_s40k.domain_guards, {40_000})
       refute guards_ok?.(g_s40k.domain_guards, {39_999})
+
+      # 8) Escalated 3-residue mod-3 coverage, non-escalated near=33 put_slice, 3-QR monotone
+      #    {40k,50k,120k}, wide-QR :shape_spec, lower-boundary host div(32,n), cond inactive branch,
+      #    and flash_gqa s_q >= 1 guard.
+      weighted_mod3_fn = fn x ->
+        n = Nx.axis_size(x, 0)
+        a = Nx.slice(x, [0], [n], strides: [3])
+        b = Nx.slice(Nx.pad(x, 0.0, [{0, 2, 0}]), [0], [n + 2], strides: [3])
+        {Nx.slice(x, [0], [25]), Nx.window_sum(Nx.concatenate([a, a, b]), {1})}
+      end
+
+      assert_raise ArgumentError, ~r/could not unify/, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          weighted_mod3_fn,
+          [DarkFlameMaster.dyn({:n}, :f32)],
+          device: :cpu
+        )
+      end
+
+      {g_ps34, _} =
+        DarkFlameMaster.Dynamic.build_graph(
+          fn x -> Nx.put_slice(Nx.broadcast(0.0, {34, 31}), [0, 0], x) end,
+          [DarkFlameMaster.dyn({:n, 31}, :f32)],
+          device: :cpu
+        )
+
+      assert guards_ok?.(g_ps34.domain_guards, {34})
+      refute guards_ok?.(g_ps34.domain_guards, {35})
+
+      {g_3qr_50k, _} =
+        DarkFlameMaster.Dynamic.build_graph(
+          three_qr_fn,
+          [
+            DarkFlameMaster.dyn({:n, 40_000}, :f32),
+            DarkFlameMaster.dyn({:n, 50_000}, :f32),
+            DarkFlameMaster.dyn({:n, 120_000}, :f32)
+          ],
+          device: :cpu
+        )
+
+      assert g_3qr_50k.dynamic_dims == [:n]
+
+      {g_wqr, _} =
+        DarkFlameMaster.Dynamic.build_graph(
+          fn x ->
+            {m, _} = x.shape
+            {q, _r} = Nx.LinAlg.qr(x)
+            Nx.add(q, Nx.eye(m))
+          end,
+          [DarkFlameMaster.dyn({:n, 64}, :f32)],
+          device: :cpu
+        )
+
+      assert guards_ok?.(g_wqr.domain_guards, {64})
+      refute guards_ok?.(g_wqr.domain_guards, {65})
+
+      assert_raise ArgumentError, fn ->
+        DarkFlameMaster.Dynamic.build_graph(
+          fn x ->
+            n = Nx.axis_size(x, 0)
+            Nx.add(Nx.slice(x, [0], [32]), div(32, n))
+          end,
+          [DarkFlameMaster.dyn({:n}, :f32)],
+          device: :cpu
+        )
+      end
+
+      {g_fgqa, _} =
+        DarkFlameMaster.Dynamic.build_graph(
+          fn q, kc, vc, pos_t ->
+            s_q = Nx.axis_size(q, 2) - 5
+            qs = Nx.slice_along_axis(q, 0, s_q, axis: 2)
+            DarkFlameMaster.Attention.flash_gqa(qs, kc, vc, pos_t, nil, causal: true)
+          end,
+          [
+            DarkFlameMaster.dyn({1, 1, :n, 4}, :f32),
+            Nx.template({1, 1, 16, 4}, :f32),
+            Nx.template({1, 1, 16, 4}, :f32),
+            Nx.template({}, :s64)
+          ],
+          device: :cpu
+        )
+
+      assert guards_ok?.(g_fgqa.domain_guards, {6})
+      refute guards_ok?.(g_fgqa.domain_guards, {5})
+
+      {g_tk_dyn_k, _} =
+        DarkFlameMaster.Dynamic.build_graph(
+          fn x -> Nx.top_k(x, k: elem(x.shape, 0)) end,
+          [DarkFlameMaster.dyn({:n}, :f32)],
+          device: :gpu
+        )
+
+      assert g_tk_dyn_k.dynamic_dims == [:n]
+
+      assert_raise ArgumentError, ~r/top_k_max_k/, fn ->
+        DarkFlameMaster.Dynamic.Opts.normalize_opts!([device: :gpu, top_k_max_k: 64],
+          allow_nx_opts?: true
+        )
+      end
+
+      expr_tk33 =
+        Nx.Defn.debug_expr_apply(fn x -> Nx.top_k(x, k: 33) end, [Nx.template({64}, :f32)])
+
+      dag_tk33 = DarkFlameMaster.Graph.lower_dag(expr_tk33, device: :gpu, top_k_max_k: 64)
+      refute Enum.any?(Map.values(dag_tk33.nodes), &(&1.op == :top_k))
     end
   end
 end

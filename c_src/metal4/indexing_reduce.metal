@@ -1050,3 +1050,593 @@ kernel void dfm_m4_weighted_combine_##SFX##_inplace(                            
 DEFINE_WEIGHTED_COMBINE_PAIR(bf16, bfloat)
 DEFINE_WEIGHTED_COMBINE_PAIR(f16,  half)
 DEFINE_WEIGHTED_COMBINE_PAIR(f32,  float)
+
+/* =========================================================================
+ * Compressed-Key Rolling Cache Append (Mean Pool + RMSNorm + Partial RoPE)
+ * ========================================================================= */
+
+template <typename T>
+static void dfm_key_compress_append_impl(
+    const device T *raw_k,
+    const device T *k_gam,
+    const device uchar *pos_buf,
+    device T *raw_cache,
+    device T *block_cache,
+    constant KeyCompressAppendParams &p,
+    threadgroup float *sm_rot,
+    uint tgid_x,
+    uint lid
+) {
+    ulong row = ulong(tgid_x);
+    ulong bt_tot = ulong(p.B) * ulong(p.T);
+    if (row >= bt_tot) return;
+
+    uint b = uint(row / ulong(p.T));
+    uint t = uint(row % ulong(p.T));
+    uint D = p.D;
+    uint r = p.compress_ratio;
+    uint C = p.capacity;
+    uint fl = p.flags;
+    bool has_norm = (fl & (1u << 0)) != 0u;
+    bool has_gam = (fl & (1u << 1)) != 0u;
+    bool cbg = (fl & (1u << 2)) != 0u;
+    bool has_pos_buf = (fl & (1u << 3)) != 0u;
+    bool pos_is_s32 = (fl & (1u << 4)) != 0u;
+    bool round_shift = (fl & (1u << 5)) != 0u;
+    bool traditional = (fl & (1u << 6)) != 0u;
+
+    long base_pos = has_pos_buf
+        ? (pos_is_s32 ? long(*reinterpret_cast<const device int *>(pos_buf))
+                      : *reinterpret_cast<const device long *>(pos_buf))
+        : long(p.pos_static);
+
+    uint abs_t_u = 0u;
+    if (!dfm_pos_in_cap(base_pos, ulong(t), C, abs_t_u)) return;
+    long abs_t = long(abs_t_u);
+
+    ulong tok_stride = (p.raw_tok_stride == 0u) ? ulong(D) : ulong(p.raw_tok_stride);
+    ulong raw_b_base = ulong(b) * ulong(p.T) * tok_stride + ulong(p.raw_off);
+    ulong raw_cur_base = raw_b_base + ulong(t) * tok_stride;
+    ulong cache_b_base = ulong(b) * ulong(C) * ulong(D);
+    ulong dst_base = cache_b_base + ulong(abs_t) * ulong(D);
+
+    float r_f = float(r);
+    float eps = as_type<float>(p.eps_bits);
+    float g_shift = as_type<float>(p.gamma_shift_bits);
+    float log2_theta = as_type<float>(p.log2_theta_bits);
+    float rope_scale = as_type<float>(p.rope_scale_bits);
+    float rope_pos = float(abs_t - long(r - 1u)) * rope_scale;
+    uint rotary_dim = p.rotary_dim;
+    uint half_rot = rotary_dim >> 1;
+
+    /* Fast zero-SMEM register path for D <= 256, split-half RoPE with half_rot % 32 == 0. */
+    if (D <= 256u && !traditional && (rotary_dim == 0u || (half_rot & 31u) == 0u)) {
+        float regs[8];
+        float sq = 0.0f;
+        uint n_it = (D + 31u) >> 5;
+        for (uint k = 0u; k < n_it; k++) {
+            uint c = lid + k * 32u;
+            if (c < D) {
+                T cur_v = raw_k[raw_cur_base + ulong(c)];
+                raw_cache[dst_base + ulong(c)] = cur_v;
+                float acc = 0.0f;
+                for (uint j = 0u; j < r; j++) {
+                    long src_t = abs_t - long(r - 1u) + long(j);
+                    if (src_t >= 0L && src_t >= base_pos && src_t < base_pos + long(p.T)) {
+                        acc += float(raw_k[raw_b_base + ulong(src_t - base_pos) * tok_stride + ulong(c)]);
+                    } else if (src_t >= 0L && ulong(src_t) < ulong(C)) {
+                        acc += float(raw_cache[cache_b_base + ulong(src_t) * ulong(D) + ulong(c)]);
+                    }
+                }
+                float pooled = float(T(acc / r_f));
+                regs[k] = pooled;
+                if (has_norm) sq = fma(pooled, pooled, sq);
+            } else {
+                regs[k] = 0.0f;
+            }
+        }
+        if (has_norm) {
+            float inv_rms = rsqrt(simd_sum(sq) * (1.0f / float(D)) + eps);
+            for (uint k = 0u; k < n_it; k++) {
+                uint c = lid + k * 32u;
+                if (c < D) {
+                    float nv = regs[k] * inv_rms;
+                    if (has_gam) {
+                        if (cbg) nv = float(T(nv));
+                        float g = float(k_gam[c]);
+                        if (g_shift != 0.0f) {
+                            g += g_shift;
+                            if (round_shift) g = float(T(g));
+                        }
+                        nv *= g;
+                    }
+                    regs[k] = float(T(nv));
+                }
+            }
+        }
+        uint rot_blocks = half_rot >> 5;
+        for (uint rb = 0u; rb < rot_blocks; rb++) {
+            uint pair_i = rb * 32u + lid;
+            float co = 1.0f;
+            float si = 0.0f;
+            dfm_rope_sincos(rope_pos, pair_i, rotary_dim, log2_theta, co, si);
+            float x1 = regs[rb];
+            float x2 = regs[rb + rot_blocks];
+            regs[rb] = float(T(x1 * co - x2 * si));
+            regs[rb + rot_blocks] = float(T(x2 * co + x1 * si));
+        }
+        for (uint k = 0u; k < n_it; k++) {
+            uint c = lid + k * 32u;
+            if (c < D) {
+                block_cache[dst_base + ulong(c)] = T(regs[k]);
+            }
+        }
+        return;
+    }
+
+    /* General path: arbitrary D <= 512, arbitrary even rotary_dim <= D, split-half or traditional. */
+    float sq = 0.0f;
+    for (uint c = lid; c < D; c += 32u) {
+        T cur_v = raw_k[raw_cur_base + ulong(c)];
+        raw_cache[dst_base + ulong(c)] = cur_v;
+        float acc = 0.0f;
+        for (uint j = 0u; j < r; j++) {
+            long src_t = abs_t - long(r - 1u) + long(j);
+            if (src_t >= 0L && src_t >= base_pos && src_t < base_pos + long(p.T)) {
+                acc += float(raw_k[raw_b_base + ulong(src_t - base_pos) * tok_stride + ulong(c)]);
+            } else if (src_t >= 0L && ulong(src_t) < ulong(C)) {
+                acc += float(raw_cache[cache_b_base + ulong(src_t) * ulong(D) + ulong(c)]);
+            }
+        }
+        float pooled = float(T(acc / r_f));
+        sm_rot[c] = pooled;
+        if (has_norm) sq = fma(pooled, pooled, sq);
+    }
+
+    float inv_rms = has_norm ? rsqrt(simd_sum(sq) * (1.0f / float(D)) + eps) : 1.0f;
+    for (uint c = lid; c < D; c += 32u) {
+        float v = sm_rot[c];
+        if (has_norm) {
+            float nv = v * inv_rms;
+            if (has_gam) {
+                if (cbg) nv = float(T(nv));
+                float g = float(k_gam[c]);
+                if (g_shift != 0.0f) {
+                    g += g_shift;
+                    if (round_shift) g = float(T(g));
+                }
+                nv *= g;
+            }
+            v = float(T(nv));
+        }
+        if (c < rotary_dim) {
+            sm_rot[c] = v;
+        } else {
+            block_cache[dst_base + ulong(c)] = T(v);
+        }
+    }
+
+    if (half_rot > 0u) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lid; i < half_rot; i += 32u) {
+            uint idx1 = traditional ? (i * 2u) : i;
+            uint idx2 = traditional ? (i * 2u + 1u) : (i + half_rot);
+            float x1 = sm_rot[idx1];
+            float x2 = sm_rot[idx2];
+            float co = 1.0f;
+            float si = 0.0f;
+            dfm_rope_sincos(rope_pos, i, rotary_dim, log2_theta, co, si);
+            block_cache[dst_base + ulong(idx1)] = T(x1 * co - x2 * si);
+            block_cache[dst_base + ulong(idx2)] = T(x2 * co + x1 * si);
+        }
+    }
+}
+
+#define DEFINE_KEY_COMPRESS_APPEND(SFX, T)                                                \
+kernel void dfm_m4_key_compress_append_##SFX(                                             \
+    const device T *raw_k [[buffer(0)]],                                                  \
+    const device T *k_gam [[buffer(1)]],                                                  \
+    const device uchar *pos_buf [[buffer(2)]],                                            \
+    device T *raw_cache [[buffer(3)]],                                                    \
+    device T *block_cache [[buffer(4)]],                                                  \
+    constant KeyCompressAppendParams &p [[buffer(5)]],                                    \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup float sm_rot[512];                                                        \
+    dfm_key_compress_append_impl<T>(                                                      \
+        raw_k, k_gam, pos_buf, raw_cache, block_cache, p, sm_rot, tgid_x, lid             \
+    );                                                                                    \
+}
+
+DEFINE_KEY_COMPRESS_APPEND(bf16, bfloat)
+DEFINE_KEY_COMPRESS_APPEND(f16,  half)
+DEFINE_KEY_COMPRESS_APPEND(f32,  float)
+
+/* =========================================================================
+ * Block-Sparse ReLU Indexer Scoring (Q Norm + Partial RoPE + Block ReLU Dot)
+ * ========================================================================= */
+
+template <typename T>
+static void dfm_block_score_relu_impl(
+    const device T *q_raw,
+    const device T *q_gam,
+    const device T *block_cache,
+    const device uchar *pos_buf,
+    device float *scores_out,
+    constant BlockScoreReluParams &p,
+    threadgroup float *sm_q,
+    uint2 tgid,
+    uint sid,
+    uint lid
+) {
+    ulong row = ulong(tgid.y);
+    ulong bt_tot = ulong(p.B) * ulong(p.T);
+    if (row >= bt_tot) return;
+
+    uint blk0 = tgid.x * 32u;
+    if (blk0 >= p.max_blocks) return;
+
+    uint b = uint(row / ulong(p.T));
+    uint t = uint(row % ulong(p.T));
+    uint H_idx = p.H_idx;
+    uint D = p.D_idx;
+    uint r = p.compress_ratio;
+    uint C = p.capacity;
+    uint fl = p.flags;
+    bool has_norm = (fl & (1u << 0)) != 0u;
+    bool has_gam = (fl & (1u << 1)) != 0u;
+    bool cbg = (fl & (1u << 2)) != 0u;
+    bool has_pos_buf = (fl & (1u << 3)) != 0u;
+    bool pos_is_s32 = (fl & (1u << 4)) != 0u;
+    bool round_shift = (fl & (1u << 5)) != 0u;
+    bool traditional = (fl & (1u << 6)) != 0u;
+
+    long base_pos = has_pos_buf
+        ? (pos_is_s32 ? long(*reinterpret_cast<const device int *>(pos_buf))
+                      : *reinterpret_cast<const device long *>(pos_buf))
+        : long(p.pos_static);
+
+    uint vis = dfm_clamp_pos_add(base_pos, ulong(t) + 1ul, C);
+    uint n_complete = vis / r;
+    ulong sel_len64 = ulong(p.block_topk + 1u) * ulong(r);
+
+    /* Zero-eviction fast path (when budget > 0): fill scores_out with -INFINITY so full_wmask
+     * stays exact while skipping Q norm/RoPE and block dot-products. */
+    if (p.budget > 0u &&
+        (n_complete <= p.block_topk || (vis <= p.budget && ulong(vis) <= sel_len64))) {
+        ulong out_row_base = row * ulong(p.max_blocks);
+        if (lid == 0u) {
+            for (uint jj = 0u; jj < 8u; jj++) {
+                uint blk = blk0 + sid * 8u + jj;
+                if (blk < p.max_blocks) {
+                    scores_out[out_row_base + ulong(blk)] = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
+
+    float eps = as_type<float>(p.eps_bits);
+    float g_shift = as_type<float>(p.gamma_shift_bits);
+    float log2_theta = as_type<float>(p.log2_theta_bits);
+    float rope_scale = as_type<float>(p.rope_scale_bits);
+    float rope_pos = ((base_pos >= 0L)
+        ? float(ulong(base_pos) + ulong(t))
+        : float(base_pos + long(t))) * rope_scale;
+    uint rotary_dim = p.rotary_dim;
+    uint half_rot = rotary_dim >> 1;
+
+    ulong q_ts = (p.q_tok_stride == 0u) ? (ulong(H_idx) * ulong(D)) : ulong(p.q_tok_stride);
+    ulong q_tok_base = row * q_ts + ulong(p.q_off);
+
+    /* Preprocess all H_idx query heads once into sm_q[H_idx, 256] (16 KB <= 32 KB). */
+    for (uint h = sid; h < H_idx; h += 4u) {
+        ulong h_base = q_tok_base + ulong(h) * ulong(D);
+        threadgroup float *qh = sm_q + h * 256u;
+
+        float sq = 0.0f;
+        for (uint c = lid; c < D; c += 32u) {
+            float v = float(q_raw[h_base + ulong(c)]);
+            qh[c] = v;
+            if (has_norm) sq = fma(v, v, sq);
+        }
+        if (has_norm) {
+            float inv_rms = rsqrt(simd_sum(sq) * (1.0f / float(D)) + eps);
+            for (uint c = lid; c < D; c += 32u) {
+                float nv = qh[c] * inv_rms;
+                if (has_gam) {
+                    if (cbg) nv = float(T(nv));
+                    float g = float(q_gam[c]);
+                    if (g_shift != 0.0f) {
+                        g += g_shift;
+                        if (round_shift) g = float(T(g));
+                    }
+                    nv *= g;
+                }
+                qh[c] = float(T(nv));
+            }
+        }
+        if (half_rot > 0u) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = lid; i < half_rot; i += 32u) {
+                uint idx1 = traditional ? (i * 2u) : i;
+                uint idx2 = traditional ? (i * 2u + 1u) : (i + half_rot);
+                float x1 = qh[idx1];
+                float x2 = qh[idx2];
+                float co = 1.0f;
+                float si = 0.0f;
+                dfm_rope_sincos(rope_pos, i, rotary_dim, log2_theta, co, si);
+                qh[idx1] = float(T(x1 * co - x2 * si));
+                qh[idx2] = float(T(x2 * co + x1 * si));
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong bc_b_base = ulong(b) * ulong(C) * ulong(D);
+    ulong out_row_base = row * ulong(p.max_blocks);
+    float inv_sqrt_d = rsqrt(float(D));
+    constexpr ulong k_vec4_mask = ulong(alignof(vec<T, 4>)) - 1ul;
+    bool fast_vec4 = ((D == 128u || D == 256u) && ((ulong(block_cache + bc_b_base) & k_vec4_mask) == 0ul));
+    uint d_iters = (D + 31u) >> 5;
+
+    for (uint jj = 0u; jj < 8u; jj++) {
+        uint blk = blk0 + sid * 8u + jj;
+        if (blk >= p.max_blocks) continue;
+
+        if (blk >= n_complete) {
+            if (lid == 0u) scores_out[out_row_base + ulong(blk)] = -INFINITY;
+            continue;
+        }
+        /* Strict block bounds guard before address formation. */
+        ulong k_row = ulong(blk) * ulong(r) + ulong(r - 1u);
+        if (k_row >= ulong(C)) {
+            if (lid == 0u) scores_out[out_row_base + ulong(blk)] = -INFINITY;
+            continue;
+        }
+
+        ulong k_off = bc_b_base + k_row * ulong(D);
+        float score_sum = 0.0f;
+
+        if (fast_vec4 && D == 128u) {
+            const device vec<T, 4> *k4 = reinterpret_cast<const device vec<T, 4> *>(block_cache + k_off);
+            float4 kv0 = float4(k4[lid]);
+            for (uint h = 0u; h < H_idx; h++) {
+                const threadgroup float4 *q4 = reinterpret_cast<const threadgroup float4 *>(sm_q + h * 256u);
+                float dp = simd_sum(dot(q4[lid], kv0));
+                score_sum += isnan(dp) ? NAN : max(dp, 0.0f);
+            }
+        } else if (fast_vec4 && D == 256u) {
+            const device vec<T, 4> *k4 = reinterpret_cast<const device vec<T, 4> *>(block_cache + k_off);
+            float4 kv0 = float4(k4[lid]);
+            float4 kv1 = float4(k4[lid + 32u]);
+            for (uint h = 0u; h < H_idx; h++) {
+                const threadgroup float4 *q4 = reinterpret_cast<const threadgroup float4 *>(sm_q + h * 256u);
+                float dp = simd_sum(dot(q4[lid], kv0) + dot(q4[lid + 32u], kv1));
+                score_sum += isnan(dp) ? NAN : max(dp, 0.0f);
+            }
+        } else {
+            float k_reg[8];
+            for (uint it = 0u; it < d_iters; it++) {
+                uint c = lid + it * 32u;
+                k_reg[it] = (c < D) ? float(block_cache[k_off + ulong(c)]) : 0.0f;
+            }
+            for (uint h = 0u; h < H_idx; h++) {
+                const threadgroup float *qh = sm_q + h * 256u;
+                float dp = 0.0f;
+                for (uint it = 0u; it < d_iters; it++) {
+                    uint c = lid + it * 32u;
+                    if (c < D) dp = fma(qh[c], k_reg[it], dp);
+                }
+                float sdp = simd_sum(dp);
+                score_sum += isnan(sdp) ? NAN : max(sdp, 0.0f);
+            }
+        }
+
+        if (lid == 0u) {
+            scores_out[out_row_base + ulong(blk)] = score_sum * inv_sqrt_d;
+        }
+    }
+}
+
+#define DEFINE_BLOCK_SCORE_RELU(SFX, T)                                                   \
+kernel void dfm_m4_block_score_relu_##SFX(                                                \
+    const device T *q_raw [[buffer(0)]],                                                  \
+    const device T *q_gam [[buffer(1)]],                                                  \
+    const device T *block_cache [[buffer(2)]],                                            \
+    const device uchar *pos_buf [[buffer(3)]],                                            \
+    device float *scores_out [[buffer(4)]],                                               \
+    constant BlockScoreReluParams &p [[buffer(5)]],                                       \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    alignas(16) threadgroup float sm_q[16 * 256];                                         \
+    dfm_block_score_relu_impl<T>(                                                         \
+        q_raw, q_gam, block_cache, pos_buf, scores_out, p, sm_q, tgid, sid, lid           \
+    );                                                                                    \
+}
+
+DEFINE_BLOCK_SCORE_RELU(bf16, bfloat)
+DEFINE_BLOCK_SCORE_RELU(f16,  half)
+DEFINE_BLOCK_SCORE_RELU(f32,  float)
+
+/* =========================================================================
+ * Large Block Top-K Selection & Token Expansion (4-Pass 8-Bit Radix Select)
+ * Deterministic smallest-index tie-breaking and ascending block order emit.
+ * ========================================================================= */
+
+static inline uint dfm_f32_to_ordered_u32(float f) {
+    if (isnan(f)) return 0u;
+    if (f == 0.0f) return 0x80000000u;
+    uint u = as_type<uint>(f);
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
+}
+
+kernel void dfm_m4_topk_select_large_f32(
+    const device float *scores [[buffer(0)]],
+    const device uchar *pos_buf [[buffer(1)]],
+    device uint *sel_idx_out [[buffer(2)]],
+    constant TopkSelectLargeParams &p [[buffer(3)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]],
+    uint lid [[thread_index_in_simdgroup]]
+) {
+    ulong row = ulong(tgid_x);
+    ulong bt_tot = ulong(p.B) * ulong(p.T);
+    if (row >= bt_tot) return;
+
+    uint t = uint(row % ulong(p.T));
+    uint r = p.compress_ratio;
+    uint K = p.block_topk;
+    uint C = p.capacity;
+    uint sel_len = (K + 1u) * r;
+    bool has_pos_buf = (p.flags & 1u) != 0u;
+    bool pos_is_s32 = (p.flags & 2u) != 0u;
+
+    long base_pos = has_pos_buf
+        ? (pos_is_s32 ? long(*reinterpret_cast<const device int *>(pos_buf))
+                      : *reinterpret_cast<const device long *>(pos_buf))
+        : long(p.pos_static);
+
+    uint vis = dfm_clamp_pos_add(base_pos, ulong(t) + 1ul, C);
+    uint n_complete = vis / r;
+    if (n_complete > p.max_blocks) n_complete = p.max_blocks;
+
+    ulong out_base = row * ulong(sel_len);
+
+    /* Fast path: per-query visible prefix fits in budget (within sel_len) or <= K complete blocks. */
+    if (n_complete <= K ||
+        (p.budget > 0u && vis <= p.budget && ulong(vis) <= ulong(sel_len))) {
+        for (ulong slot = ulong(tid); slot < ulong(sel_len); slot += 256ul) {
+            uint blk_pos = uint(slot / ulong(r));
+            uint off = uint(slot - ulong(blk_pos) * ulong(r));
+            uint val = 0xFFFFFFFFu;
+            if (blk_pos < n_complete) {
+                ulong tok = ulong(blk_pos) * ulong(r) + ulong(off);
+                if (tok < ulong(vis) && tok < ulong(C)) val = uint(tok);
+            } else if (blk_pos == K) {
+                ulong tok = ulong(n_complete) * ulong(r) + ulong(off);
+                if (tok < ulong(vis) && tok < ulong(C)) val = uint(tok);
+            }
+            sel_idx_out[out_base + slot] = val;
+        }
+        return;
+    }
+
+    threadgroup atomic_uint sm_hist[256];
+    threadgroup uint sm_sg_eq[8];
+    threadgroup uint sm_sg_tk[8];
+    threadgroup uint sm_win[4];
+
+    const device float *row_scores = scores + row * ulong(p.max_blocks);
+
+    uint prefix = 0u;
+    uint mask = 0u;
+    uint rem_k = K;
+    uint gt_count = 0u;
+
+    /* 4-pass 8-bit MSB radix select to locate exact K-th largest score key. */
+    for (uint pass = 0u; pass < 4u; pass++) {
+        uint shift = 24u - pass * 8u;
+        atomic_store_explicit(&sm_hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (ulong i = ulong(tid); i < ulong(n_complete); i += 256ul) {
+            uint key = dfm_f32_to_ordered_u32(row_scores[i]);
+            if ((key & mask) == prefix) {
+                uint bucket = (key >> shift) & 0xFFu;
+                atomic_fetch_add_explicit(&sm_hist[bucket], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint my_b = 255u - tid;
+        uint my_cnt = atomic_load_explicit(&sm_hist[my_b], memory_order_relaxed);
+        uint sg_incl = simd_prefix_inclusive_sum(my_cnt);
+        if (lid == 31u) sm_sg_eq[sid] = sg_incl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sg_base = 0u;
+        for (uint s = 0u; s < sid; s++) sg_base += sm_sg_eq[s];
+        uint incl = sg_base + sg_incl;
+        uint excl = incl - my_cnt;
+        if (excl < rem_k && incl >= rem_k) {
+            sm_win[0] = my_b;
+            sm_win[1] = excl;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint win_b = sm_win[0];
+        uint win_excl = sm_win[1];
+        gt_count += win_excl;
+        rem_k -= win_excl;
+        prefix |= (win_b << shift);
+        mask |= (0xFFu << shift);
+    }
+
+    uint thresh_key = prefix;
+    uint eq_remaining = K - gt_count;
+    uint out_emitted = 0u;
+
+    /* Deterministic atomic-free chunked emit in ascending block index order. */
+    for (ulong c0 = 0ul; c0 < ulong(n_complete); c0 += 256ul) {
+        ulong blk = c0 + ulong(tid);
+        bool valid = (blk < ulong(n_complete));
+        float sv = valid ? row_scores[blk] : -INFINITY;
+        uint key = valid ? dfm_f32_to_ordered_u32(sv) : 0u;
+        bool is_gt = valid && (key > thresh_key);
+        bool is_eq = valid && (key == thresh_key);
+
+        uint eq_flag = is_eq ? 1u : 0u;
+        uint eq_sg_incl = simd_prefix_inclusive_sum(eq_flag);
+        if (lid == 31u) sm_sg_eq[sid] = eq_sg_incl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint eq_sg_base = 0u;
+        for (uint s = 0u; s < sid; s++) eq_sg_base += sm_sg_eq[s];
+        uint eq_rank = eq_sg_base + eq_sg_incl - eq_flag;
+        uint chunk_eq = 0u;
+        for (uint s = 0u; s < 8u; s++) chunk_eq += sm_sg_eq[s];
+
+        bool take_eq = is_eq && (eq_rank < eq_remaining);
+        uint take = (is_gt || take_eq) ? 1u : 0u;
+        uint tk_sg_incl = simd_prefix_inclusive_sum(take);
+        if (lid == 31u) sm_sg_tk[sid] = tk_sg_incl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint tk_sg_base = 0u;
+        for (uint s = 0u; s < sid; s++) tk_sg_base += sm_sg_tk[s];
+        uint take_rank = tk_sg_base + tk_sg_incl - take;
+        uint chunk_take = 0u;
+        for (uint s = 0u; s < 8u; s++) chunk_take += sm_sg_tk[s];
+
+        if (take != 0u) {
+            uint dst_blk = out_emitted + take_rank;
+            if (dst_blk < K) {
+                bool score_ok = (sv > -INFINITY) || isnan(sv);
+                ulong dst_base = out_base + ulong(dst_blk) * ulong(r);
+                for (uint o = 0u; o < r; o++) {
+                    ulong tok = ulong(blk) * ulong(r) + ulong(o);
+                    uint val = (score_ok && tok < ulong(vis) && tok < ulong(C)) ? uint(tok) : 0xFFFFFFFFu;
+                    sel_idx_out[dst_base + ulong(o)] = val;
+                }
+            }
+        }
+
+        out_emitted += chunk_take;
+        eq_remaining -= min(eq_remaining, chunk_eq);
+        if (c0 + 256ul < ulong(n_complete)) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    /* Emit query's own partial tail block n_complete at block slot K. */
+    if (tid < r) {
+        ulong tok = ulong(n_complete) * ulong(r) + ulong(tid);
+        uint val = (tok < ulong(vis) && tok < ulong(C)) ? uint(tok) : 0xFFFFFFFFu;
+        sel_idx_out[out_base + ulong(K) * ulong(r) + ulong(tid)] = val;
+    }
+}

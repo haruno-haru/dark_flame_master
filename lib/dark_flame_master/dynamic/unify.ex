@@ -224,70 +224,214 @@ defmodule DarkFlameMaster.Dynamic.Unify do
                     "dynamic compilation failed: builtin :pos check target changed across probe shapes"
             end
 
-            pos_vals = Enum.map(entries, &elem(&1, 1))
-
-            pos_sym =
-              if Enum.all?(pos_vals, &(&1 == pos0)) do
-                pos0
-              else
-                solve_int_or_raise!(pos_vals, points, "Attention.#{kind} :pos")
-              end
-
             t_sym = elem(Map.fetch!(sym_nodes, q_id).shape, 1)
             cache_shape = Map.fetch!(sym_nodes, cache_id).shape
             cap_sym = if kv_bshd?, do: elem(cache_shape, 1), else: elem(cache_shape, 2)
 
-            nonneg_guards =
-              if is_integer(pos_sym) or SymDim.always_positive?(pos_sym) or
-                   SymDim.static_gte?(pos_sym, 0) do
-                []
-              else
-                [{:gte, pos_sym, 0, "Attention.#{kind} :pos must be >= 0"}]
+            if pos0 == nil do
+              unless Enum.all?(rest_entries, &(elem(&1, 1) == nil)) do
+                raise ArgumentError,
+                      "dynamic compilation failed: Attention.#{kind} :pos representation changed across probe shapes"
               end
 
-            bound_guards =
-              if is_integer(pos_sym) and is_integer(t_sym) and is_integer(cap_sym) do
-                if pos_sym < 0 or pos_sym + t_sym > cap_sym do
-                  raise ArgumentError,
-                        "Attention.#{kind} :pos must be an integer in 0..#{max(cap_sym - t_sym, 0)} or a scalar :s64/:s32 tensor, got #{pos_sym}"
+              cond do
+                is_integer(t_sym) and is_integer(cap_sym) ->
+                  if t_sym > cap_sym do
+                    raise ArgumentError,
+                          "Attention.#{kind} seq length #{t_sym} exceeds cache capacity #{cap_sym}"
+                  end
+
+                  []
+
+                t_sym == cap_sym ->
+                  []
+
+                polynomial?(cap_sym) and polynomial?(t_sym) and
+                    SymDim.static_gte?(SymDim.sub(cap_sym, t_sym), 0) ->
+                  []
+
+                true ->
+                  [
+                    {:lte, t_sym, cap_sym,
+                     "Attention.#{kind} seq length t must be <= cache capacity"}
+                  ]
+              end
+            else
+              unless Enum.all?(rest_entries, &is_integer(elem(&1, 1))) do
+                raise ArgumentError,
+                      "dynamic compilation failed: Attention.#{kind} :pos representation changed across probe shapes"
+              end
+
+              pos_vals = Enum.map(entries, &elem(&1, 1))
+
+              pos_sym =
+                if Enum.all?(pos_vals, &(&1 == pos0)) do
+                  pos0
+                else
+                  solve_int_or_raise!(pos_vals, points, "Attention.#{kind} :pos")
                 end
 
-                []
-              else
-                [
-                  {:lte_sum, pos_sym, t_sym, cap_sym,
-                   "Attention.#{kind} :pos + t must be <= cache capacity"}
-                ]
-              end
+              nonneg_guards =
+                if is_integer(pos_sym) or SymDim.always_positive?(pos_sym) or
+                     SymDim.static_gte?(pos_sym, 0) do
+                  []
+                else
+                  [{:gte, pos_sym, 0, "Attention.#{kind} :pos must be >= 0"}]
+                end
 
-            nonneg_guards ++ bound_guards
+              bound_guards =
+                if is_integer(pos_sym) and is_integer(t_sym) and is_integer(cap_sym) do
+                  if pos_sym < 0 or pos_sym + t_sym > cap_sym do
+                    raise ArgumentError,
+                          "Attention.#{kind} :pos must be an integer in 0..#{max(cap_sym - t_sym, 0)} or a scalar :s64/:s32 tensor, got #{pos_sym}"
+                  end
 
-          [{:flash_gqa, pos0} | rest_entries] ->
-            unless Enum.all?(rest_entries, &match?({:flash_gqa, _}, &1)) do
+                  []
+                else
+                  [
+                    {:lte_sum, pos_sym, t_sym, cap_sym,
+                     "Attention.#{kind} :pos + t must be <= cache capacity"}
+                  ]
+                end
+
+              nonneg_guards ++ bound_guards
+            end
+
+          [{:flash_gqa, pos0, q_id, k_id, sel_id, q_bshd?, kv_bshd?} | rest_entries] ->
+            has_pos? = is_integer(pos0)
+
+            unless Enum.all?(rest_entries, fn
+                     {:flash_gqa, ep, ^q_id, ^k_id, ^sel_id, ^q_bshd?, ^kv_bshd?} ->
+                       is_integer(ep) == has_pos?
+
+                     _ ->
+                       false
+                   end) do
               raise ArgumentError,
                     "dynamic compilation failed: builtin :pos check target changed across probe shapes"
             end
 
-            pos_vals = Enum.map(entries, &elem(&1, 1))
+            q_shape = Map.fetch!(sym_nodes, q_id).shape
+            k_shape = Map.fetch!(sym_nodes, k_id).shape
+            b_sym = elem(q_shape, 0)
+            s_q_sym = if q_bshd?, do: elem(q_shape, 1), else: elem(q_shape, 2)
+            cap_sym = if kv_bshd?, do: elem(k_shape, 1), else: elem(k_shape, 2)
 
-            pos_sym =
-              if Enum.all?(pos_vals, &(&1 == pos0)) do
-                pos0
+            sel_len_sym =
+              if sel_id != nil, do: elem(Map.fetch!(sym_nodes, sel_id).shape, 2), else: nil
+
+            dim_guards =
+              [
+                {b_sym, "Attention.flash_gqa batch size must be >= 1"},
+                {s_q_sym, "Attention.flash_gqa query sequence length s_q must be >= 1"},
+                {cap_sym, "Attention.flash_gqa cache capacity must be >= 1"}
+              ]
+              |> then(fn list ->
+                if sel_len_sym != nil do
+                  list ++ [{sel_len_sym, "Attention.flash_gqa sel_idx length must be >= 1"}]
+                else
+                  list
+                end
+              end)
+              |> Enum.flat_map(fn {dim_sym, msg} ->
+                cond do
+                  SymDim.static_int?(dim_sym) and dim_sym <= 0 ->
+                    raise ArgumentError, "#{msg}, got #{dim_sym}"
+
+                  SymDim.static_int?(dim_sym) or SymDim.always_positive?(dim_sym) or
+                      SymDim.static_gte?(dim_sym, 1) ->
+                    []
+
+                  true ->
+                    [{:gte, dim_sym, 1, msg}]
+                end
+              end)
+
+            pos_guards =
+              if has_pos? do
+                pos_vals = Enum.map(entries, &elem(&1, 1))
+
+                pos_sym =
+                  if Enum.all?(pos_vals, &(&1 == pos0)) do
+                    pos0
+                  else
+                    solve_int_or_raise!(pos_vals, points, "Attention.flash_gqa :pos")
+                  end
+
+                cond do
+                  is_integer(pos_sym) and pos_sym < 0 ->
+                    raise ArgumentError, "Attention.flash_gqa :pos must be >= 0, got #{pos_sym}"
+
+                  is_integer(pos_sym) or SymDim.always_positive?(pos_sym) or
+                      SymDim.static_gte?(pos_sym, 0) ->
+                    []
+
+                  true ->
+                    [{:gte, pos_sym, 0, "Attention.flash_gqa :pos must be >= 0"}]
+                end
               else
-                solve_int_or_raise!(pos_vals, points, "Attention.flash_gqa :pos")
+                []
               end
 
-            cond do
-              is_integer(pos_sym) and pos_sym < 0 ->
-                raise ArgumentError, "Attention.flash_gqa :pos must be >= 0, got #{pos_sym}"
+            dim_guards ++ pos_guards
 
-              is_integer(pos_sym) or SymDim.always_positive?(pos_sym) or
-                  SymDim.static_gte?(pos_sym, 0) ->
-                []
+          [{:block_sparse_select, pos0, bc_id, r} | rest_entries] ->
+            has_pos? = is_integer(pos0)
 
-              true ->
-                [{:gte, pos_sym, 0, "Attention.flash_gqa :pos must be >= 0"}]
+            unless Enum.all?(rest_entries, fn
+                     {:block_sparse_select, ep, ^bc_id, ^r} -> is_integer(ep) == has_pos?
+                     _ -> false
+                   end) do
+              raise ArgumentError,
+                    "dynamic compilation failed: builtin :pos check target changed across probe shapes"
             end
+
+            {_b, cap_sym, _d} = Map.fetch!(sym_nodes, bc_id).shape
+
+            cap_guards =
+              cond do
+                SymDim.static_int?(cap_sym) and cap_sym < r ->
+                  raise ArgumentError,
+                        "Attention.block_sparse_select/5 cache capacity must be >= compress_ratio (#{r}), got #{cap_sym}"
+
+                SymDim.static_int?(cap_sym) ->
+                  []
+
+                true ->
+                  [
+                    {:gte, cap_sym, r,
+                     "Attention.block_sparse_select/5 cache capacity must be >= compress_ratio (#{r})"}
+                  ]
+              end
+
+            pos_guards =
+              if has_pos? do
+                pos_vals = Enum.map(entries, &elem(&1, 1))
+
+                pos_sym =
+                  if Enum.all?(pos_vals, &(&1 == pos0)) do
+                    pos0
+                  else
+                    solve_int_or_raise!(pos_vals, points, "Attention.block_sparse_select :pos")
+                  end
+
+                cond do
+                  is_integer(pos_sym) and pos_sym < 0 ->
+                    raise ArgumentError,
+                          "Attention.block_sparse_select :pos must be >= 0, got #{pos_sym}"
+
+                  is_integer(pos_sym) or SymDim.always_positive?(pos_sym) or
+                      SymDim.static_gte?(pos_sym, 0) ->
+                    []
+
+                  true ->
+                    [{:gte, pos_sym, 0, "Attention.block_sparse_select :pos must be >= 0"}]
+                end
+              else
+                []
+              end
+
+            cap_guards ++ pos_guards
         end
       end)
     end
@@ -300,28 +444,44 @@ defmodule DarkFlameMaster.Dynamic.Unify do
 
       case base.op do
         :cond ->
-          {n_acc, g_acc} =
+          {clauses_u, else_u, n_acc, g_acc} =
             if base.output_index == 0 do
-              subs =
-                Enum.flat_map(base.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++
-                  [base.else_sub]
+              {clauses_rev, {na1, ga1}} =
+                base.clauses
+                |> Enum.with_index()
+                |> Enum.reduce({[], {n_acc, g_acc}}, fn {c, ci}, {c_acc, {na, ga}} ->
+                  pred_subs = Enum.map(probe_nodes, &Enum.at(&1.clauses, ci).pred_sub)
+                  branch_subs = Enum.map(probe_nodes, &Enum.at(&1.clauses, ci).branch_sub)
 
-              Enum.reduce(subs, {n_acc, g_acc}, fn sub, {na, ga} ->
-                unify_order_list(sub.order, dags, points, na, ga, schema)
-              end)
+                  {pred_u, na, ga} =
+                    unify_subgraph(c.pred_sub, pred_subs, dags, points, na, ga, schema)
+
+                  {branch_u, na, ga} =
+                    unify_subgraph(c.branch_sub, branch_subs, dags, points, na, ga, schema)
+
+                  {[%{c | pred_sub: pred_u, branch_sub: branch_u} | c_acc], {na, ga}}
+                end)
+
+              else_subs = Enum.map(probe_nodes, & &1.else_sub)
+
+              {else_u, na2, ga2} =
+                unify_subgraph(base.else_sub, else_subs, dags, points, na1, ga1, schema)
+
+              {Enum.reverse(clauses_rev), else_u, na2, ga2}
             else
-              {n_acc, g_acc}
+              first = Map.fetch!(n_acc, hd(base.output_ids))
+              {first.clauses, first.else_sub, n_acc, g_acc}
             end
 
           out_shape =
-            Map.fetch!(n_acc, Enum.at(base.else_sub.output_ids, base.output_index)).shape
+            Map.fetch!(n_acc, Enum.at(else_u.output_ids, base.output_index)).shape
 
-          sym_node = %{base | shape: out_shape}
+          sym_node = %{base | clauses: clauses_u, else_sub: else_u, shape: out_shape}
           verify_node_shape!(sym_node, probe_nodes, points)
           {Map.put(n_acc, nid, sym_node), g_acc}
 
         :while ->
-          {n_acc, g_acc} =
+          {cond_u, body_u, n_acc, g_acc} =
             if base.output_index == 0 do
               n_acc =
                 Enum.zip(base.state_ids, base.init_ids)
@@ -334,15 +494,23 @@ defmodule DarkFlameMaster.Dynamic.Unify do
                   Map.put(na, sid, sym_s)
                 end)
 
-              Enum.reduce([base.cond_sub, base.body_sub], {n_acc, g_acc}, fn sub, {na, ga} ->
-                unify_order_list(sub.order, dags, points, na, ga, schema)
-              end)
+              cond_subs = Enum.map(probe_nodes, & &1.cond_sub)
+              body_subs = Enum.map(probe_nodes, & &1.body_sub)
+
+              {cond_u, na1, ga1} =
+                unify_subgraph(base.cond_sub, cond_subs, dags, points, n_acc, g_acc, schema)
+
+              {body_u, na2, ga2} =
+                unify_subgraph(base.body_sub, body_subs, dags, points, na1, ga1, schema)
+
+              {cond_u, body_u, na2, ga2}
             else
-              {n_acc, g_acc}
+              first = Map.fetch!(n_acc, hd(base.output_ids))
+              {first.cond_sub, first.body_sub, n_acc, g_acc}
             end
 
           out_shape = Map.fetch!(n_acc, Enum.at(base.init_ids, base.output_index)).shape
-          sym_node = %{base | shape: out_shape}
+          sym_node = %{base | cond_sub: cond_u, body_sub: body_u, shape: out_shape}
           verify_node_shape!(sym_node, probe_nodes, points)
           {Map.put(n_acc, nid, sym_node), g_acc}
 
@@ -352,6 +520,22 @@ defmodule DarkFlameMaster.Dynamic.Unify do
           {Map.put(n_acc, nid, sym_node), Enum.reverse(new_guards, g_acc)}
       end
     end)
+  end
+
+  defp unify_subgraph(base_sub, probe_subs, dags, points, n_acc, g_acc, schema) do
+    {na, ga} = unify_order_list(base_sub.order, dags, points, n_acc, g_acc, schema)
+    sub_arena = build_builtin_arena_guards!(probe_subs, na)
+    sub_pos = build_builtin_pos_guards!(probe_subs, points, na)
+    sub_guards = Enum.uniq(sub_arena ++ sub_pos)
+
+    updated_sub =
+      if sub_guards == [] do
+        base_sub
+      else
+        Map.put(base_sub, :domain_guards, sub_guards)
+      end
+
+    {updated_sub, na, ga}
   end
 
   defp check_probe_linalg_aspect_straddle!(dags) do
@@ -1213,7 +1397,8 @@ defmodule DarkFlameMaster.Dynamic.Unify do
   end
 
   defp builtin_static_signature({kind, %{has_pos_buf?: false, pos_static: pos} = attrs})
-       when kind in [:qkv_post_ex, :flash_gqa] and is_integer(pos) do
+       when kind in [:qkv_post_ex, :flash_gqa, :key_compress_append, :block_sparse_select] and
+              is_integer(pos) do
     {kind, Map.delete(attrs, :pos_static)}
   end
 
@@ -1469,7 +1654,8 @@ defmodule DarkFlameMaster.Dynamic.Unify do
     sym_builtin =
       case spec.builtin do
         {kind, %{has_pos_buf?: false, pos_static: pos0} = attrs}
-        when kind in [:qkv_post_ex, :flash_gqa] and is_integer(pos0) ->
+        when kind in [:qkv_post_ex, :flash_gqa, :key_compress_append, :block_sparse_select] and
+               is_integer(pos0) ->
           pos_vals =
             Enum.map(specs, fn s ->
               {^kind, %{pos_static: pv}} = s.builtin

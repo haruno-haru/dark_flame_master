@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            11u
+#define DFM_M4_BRIDGE_ABI            12u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -274,7 +274,16 @@ typedef enum {
     DFM_M4_K_FLASH_PREFILL_D256_BF16 = 167,
     DFM_M4_K_FLASH_PREFILL_D256_F16 = 168,
 
-    DFM_M4_KERNEL_COUNT = 169
+    /* Compressed-key cache append and block-sparse ReLU scoring + large top-k selection */
+    DFM_M4_K_KEY_COMPRESS_APPEND_BF16 = 169,
+    DFM_M4_K_KEY_COMPRESS_APPEND_F16 = 170,
+    DFM_M4_K_KEY_COMPRESS_APPEND_F32 = 171,
+    DFM_M4_K_BLOCK_SCORE_RELU_BF16 = 172,
+    DFM_M4_K_BLOCK_SCORE_RELU_F16 = 173,
+    DFM_M4_K_BLOCK_SCORE_RELU_F32 = 174,
+    DFM_M4_K_TOPK_SELECT_LARGE_F32 = 175,
+
+    DFM_M4_KERNEL_COUNT = 176
 } DfmM4KernelId;
 
 typedef struct {

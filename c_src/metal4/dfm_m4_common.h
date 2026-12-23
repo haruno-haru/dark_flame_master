@@ -464,6 +464,65 @@ struct FlashPrefillD256Params {
     uint pad2;
 };
 
+struct KeyCompressAppendParams {
+    uint B;
+    uint T;
+    uint D;               /* 1 <= D <= 512 */
+    uint rotary_dim;      /* 0 <= rotary_dim <= D, even */
+    uint compress_ratio;  /* 1 <= r <= 64 */
+    uint capacity;        /* C >= 1 */
+    uint pos_static;      /* used when !HAS_POS_BUF */
+    uint raw_tok_stride;  /* 0 -> D, else >= raw_off + D */
+    uint raw_off;
+    uint flags;           /* bit0:HAS_NORM, bit1:HAS_GAMMA, bit2:CBG, bit3:HAS_POS_BUF,
+                             bit4:POS_IS_S32, bit5:ROUND_SHIFT, bit6:ROPE_TRADITIONAL */
+    uint eps_bits;
+    uint gamma_shift_bits;
+    uint log2_theta_bits;
+    uint rope_scale_bits;
+    uint pad0;
+    uint pad1;
+};
+
+struct BlockScoreReluParams {
+    uint B;
+    uint T;
+    uint H_idx;           /* 1 <= H_idx <= 16 */
+    uint D_idx;           /* 1 <= D_idx <= 256 */
+    uint rotary_dim;      /* 0 <= rotary_dim <= D_idx, even */
+    uint compress_ratio;  /* 1 <= r <= 64 */
+    uint block_topk;      /* K >= 1 */
+    uint budget;          /* token budget (0 -> always score) */
+    uint capacity;        /* C >= r */
+    uint max_blocks;      /* C / r >= 1 */
+    uint pos_static;
+    uint q_tok_stride;    /* 0 -> H_idx * D_idx, else >= q_off + H_idx * D_idx */
+    uint q_off;
+    uint flags;           /* bit0:HAS_NORM, bit1:HAS_GAMMA, bit2:CBG, bit3:HAS_POS_BUF,
+                             bit4:POS_IS_S32, bit5:ROUND_SHIFT, bit6:ROPE_TRADITIONAL */
+    uint eps_bits;
+    uint gamma_shift_bits;
+    uint log2_theta_bits;
+    uint rope_scale_bits;
+    uint pad0;
+    uint pad1;
+};
+
+struct TopkSelectLargeParams {
+    uint B;
+    uint T;
+    uint compress_ratio;  /* 1 <= r <= 64 */
+    uint block_topk;      /* K >= 1 */
+    uint budget;          /* token budget (0 -> always select) */
+    uint capacity;        /* C >= r */
+    uint max_blocks;      /* C / r >= 1 */
+    uint pos_static;
+    uint flags;           /* bit0:HAS_POS_BUF, bit1:POS_IS_S32 */
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)
