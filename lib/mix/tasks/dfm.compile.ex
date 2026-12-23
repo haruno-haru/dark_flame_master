@@ -1,14 +1,14 @@
 defmodule Mix.Tasks.Dfm.Compile do
-  @shortdoc "Precompiles DarkFlameMaster Mojo kernels into priv/dfm_kernels"
+  @shortdoc "Precompiles DarkFlameMaster AOT kernels into priv/dfm_kernels"
 
   @moduledoc """
-  Precompiles declared `DarkFlameMaster` `Nx.defn` graphs and standalone `~MOJO` kernels into
-  a self-contained, portable artifact directory (default: `priv/dfm_kernels`) containing
-  relative-rpath shared libraries, Mojo runtime libraries, and `manifest.etf`.
+  Precompiles declared `DarkFlameMaster` `Nx.defn` graphs and optional standalone `~MOJO` kernels
+  into a self-contained, portable artifact directory (default: `priv/dfm_kernels`) containing
+  relative-rpath shared libraries, required runtime libraries, and `manifest.etf`.
 
   At runtime, setting `config :dark_flame_master, precompiled_dir: {:my_app, "priv/dfm_kernels"}`
   (or `DFM_PRECOMPILED_DIR`) allows `DarkFlameMaster` to load and execute precompiled CPU and
-  GPU kernels without requiring the `mojo` compiler to be installed.
+  GPU kernels without requiring any build-time compiler toolchain to be installed.
 
   ## Declaring AOT Targets
 

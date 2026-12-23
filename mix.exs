@@ -10,7 +10,7 @@ defmodule DarkFlameMaster.MixProject do
       elixir: "~> 1.17",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
-      description: "An AOT Mojo compiler and Nx.Defn.Compiler for Elixir.",
+      description: "Native GPU/CPU tensor compiler and Nx.Defn.Compiler for Elixir.",
       source_url: "https://github.com/haruno-haru/dark_flame_master",
       homepage_url: "https://github.com/haruno-haru/dark_flame_master",
       docs: docs(),
@@ -104,12 +104,12 @@ defmodule DarkFlameMaster.MixProject do
           DarkFlameMaster.GPU,
           DarkFlameMaster.GPU.OutOfMemoryError
         ],
-        "Custom Mojo & Mix Tasks": [
-          DarkFlameMaster.Sigil,
-          DarkFlameMaster.Mojo,
+        "Mix Tasks & Optional Mojo Interop": [
           Mix.Tasks.Dfm.Compile,
           Mix.Tasks.Dfm.Cache.Prune,
-          Mix.Tasks.Dfm.Doctor
+          Mix.Tasks.Dfm.Doctor,
+          DarkFlameMaster.Sigil,
+          DarkFlameMaster.Mojo
         ]
       ]
     ]

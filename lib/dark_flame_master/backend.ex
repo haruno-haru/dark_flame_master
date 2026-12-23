@@ -1,12 +1,12 @@
 defmodule DarkFlameMaster.Backend do
   @moduledoc """
-  `Nx.Backend` backed by AOT-compiled Mojo kernels on either CPU (`device: :cpu`, default)
+  Native CPU/GPU `Nx.Backend` executing compiled kernels on either CPU (`device: :cpu`, default)
   or GPU (`device: :gpu`, with optional `device_id: 0`, using persistent refcounted
   `DeviceBuffer` NIF resources).
 
-  Compute operations execute through shape-polymorphic cached plain-data Mojo plans (compiling
+  Compute operations execute through shape-polymorphic cached plain-data plans (compiling
   once per canonical operation, dtype, and rank/broadcast pattern rather than per concrete
-  tensor shape, with zero closures stored in ETS), with static Mojo compilation fallback for
+  tensor shape, with zero closures stored in ETS), with static compilation fallback for
   specialized ops.
 
   ## Options

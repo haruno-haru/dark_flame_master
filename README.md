@@ -1,17 +1,17 @@
 # DarkFlameMaster
 
-A drop-in AOT Mojo `Nx.Defn.Compiler` and CPU/GPU `Nx.Backend` for Elixir's Nx.
+A native multi-backend GPU/CPU `Nx.Defn.Compiler` and `Nx.Backend` for Elixir's Nx.
 
-Switch an existing Nx or Bumblebee codebase in one line with zero model rewrites -- try it in 10 minutes and switch back anytime. DarkFlameMaster lowers `Nx.defn` graphs into fused Mojo kernels, compiles them ahead of time into self-contained native shared libraries, and executes them zero-copy through a small C NIF across multi-core CPUs, Apple Silicon Metal, NVIDIA CUDA, and AMD ROCm.
+Switch an existing Nx or Bumblebee codebase in one line with zero model rewrites -- try it in 10 minutes and switch back anytime. DarkFlameMaster compiles `Nx.defn` graphs through fusion, verified memory planning, and zero-allocation buffer donation into native execution through a small C NIF across Apple Silicon Metal 4, NVIDIA CUDA, AMD ROCm, and multi-core CPUs.
 
 ```text
-Nx.defn -> Fusion -> Mojo -> Native Shared Lib -> C NIF
+Nx.defn -> Graph Fusion & Verified BufferPlan -> Native Metal 4 / Multi-Backend Codegen -> C NIF
 ```
 
-- **Drop-in `Nx.Defn.Compiler` and eager CPU/GPU `Nx.Backend`**: Dedicated per-stream GPU worker threads (zero BEAM `DirtyIo` starvation; up to 8 concurrent CUDA streams) and `Nx.donatable/1` zero-allocation GPU buffer donation.
+- **Native multi-backend GPU/CPU compiler & eager `Nx.Backend`**: Embedded native Apple Silicon Metal 4 execution (`101` NAX/FlashAttention/W4A16 microkernels with persistent serial command encoding), dedicated per-stream GPU worker threads (zero BEAM `DirtyIo` starvation; up to 8 concurrent CUDA streams), and `Nx.donatable/1` zero-allocation GPU buffer donation.
 - **Automatic LLM & training fusion**: Elementwise chains, matmul epilogues, RMSNorm, LayerNorm, 1-pass Cross-Entropy, RoPE, Split-SwiGLU/GeGLU/ReGLU, masked softmax, FlashAttention with GQA and single-launch Split-K FlashDecode, W4A16/W8A16 quantized matmuls, 3D stacked MoE `Quantization.gather_matmul/4` with fused router/combine, and cross-layer kernel deduplication.
-- **Dynamic shapes & zero-runtime AOT**: Compile symbolic sequence dimensions once without recompiling, and ship offline AOT releases (`mix dfm.compile`) -- including zero-Modular-runtime standalone pure-CPU libraries (down to `36 KB` for FFT/LinAlg and `77 KB` for quantized LLM decode on Alpine ARM64 musl).
-- **Full-freedom `~MOJO` & interop**: Differentiable inline GPU/CPU Mojo kernels with runtime `:scalars`, `:in_place`/`:bitcast` donation, `:zero_outputs`, and `:custom_grad`; zero-copy `Nx.to_pointer/2`, `Nx.from_pointer/5`, `DarkFlameMaster.DLPack` (v0.8 & v1.0, verified with PyTorch `kDLCUDA` and NumPy), device-resident `print_value`/`:hooks`/`Nx.runtime_call/3`, cuDNN-free `conv2d` forward/backward, FP8, complex numbers, native FFT, `cumulative_scan`, native `Nx.LinAlg` (`cholesky`/`lu`/`solve`/`qr`/`determinant`/`eigh`/`svd`), and `114` Lean 4 formal proofs in CI.
+- **Dynamic shapes & zero-runtime AOT**: Compile symbolic sequence dimensions once without recompiling, and ship offline AOT releases (`mix dfm.compile`) -- including standalone pure-CPU libraries linking only system libc (down to `36 KB` for FFT/LinAlg and `77 KB` for quantized LLM decode on Alpine ARM64 musl).
+- **Zero-copy interop, formal verification & optional custom kernels**: Zero-copy `Nx.to_pointer/2`, `Nx.from_pointer/5`, `DarkFlameMaster.DLPack` (v0.8 & v1.0, verified with PyTorch `kDLCUDA` and NumPy), device-resident `print_value`/`:hooks`/`Nx.runtime_call/3`, cuDNN-free `conv2d` forward/backward, FP8, complex numbers, native FFT, `cumulative_scan`, native `Nx.LinAlg` (`cholesky`/`lu`/`solve`/`qr`/`determinant`/`eigh`/`svd`), `114` Lean 4 formal proofs in CI, and optional inline `~MOJO` custom kernels.
 
 ## Performance Highlights
 
@@ -177,7 +177,7 @@ def deps do
 end
 ```
 
-**Build-time vs. production:** Mojo 1.3+ and MAX 26.8+ are only needed on machines that compile kernels (see [Installing Mojo & MAX](#installing-mojo--max) below). Everything can be precompiled ahead of time (`mix dfm.compile`) so production releases (`mix release`) never need Mojo, MAX, or Python installed -- GPU releases ship only the compiled kernels and small runtime libraries, and standalone pure-CPU releases link only system libc (down to `77 KB` on Alpine ARM64 musl; see [Offline AOT Precompilation](#offline-aot-precompilation)).
+**Native execution vs. optional lowering toolchain:** On Apple Silicon Metal 4 (M5, macOS 26+), supported LLM and tensor graphs execute directly through the embedded native Metal 4 bridge with zero external compiler runtime. For CUDA, ROCm, CPU, offline AOT (`mix dfm.compile`), and general fallback ops, DarkFlameMaster currently uses Mojo 1.3+ / MAX 26.8+ as a build-time lowering toolchain (see [Optional Build Toolchain (Mojo & MAX)](#optional-build-toolchain-mojo--max) below); production releases (`mix release`) precompiled via `mix dfm.compile` never need Mojo, MAX, or Python installed, and standalone pure-CPU releases link only system libc (down to `77 KB` on Alpine ARM64 musl; see [Offline AOT Precompilation](#offline-aot-precompilation)).
 
 ## Usage
 
@@ -245,15 +245,51 @@ y = Nx.Defn.jit_apply(&Quantization.matmul/2, [x_f16, qw], compiler: DarkFlameMa
 y_moe = Quantization.gather_matmul(x_bf16, qw_experts, top_k_indices)
 ```
 
-### Inspecting Generated Mojo
+### Zero-Copy Pointers, DLPack & Host Callbacks
+
+Exchange CPU or GPU tensors zero-copy via `Nx.to_pointer/2`, `Nx.from_pointer/5`, or `DarkFlameMaster.DLPack` (v0.8 and v1.0 C ABI across all 16 Nx dtypes including FP8), and inspect or integrate host Elixir code inside `Nx.defn` via device-resident `print_value/2`, `:hooks`, and `Nx.runtime_call/3`:
+
+```elixir
+alias DarkFlameMaster.DLPack
+
+{:ok, capsule} = DLPack.to_dlpack(gpu_tensor, version: :v1)
+{:ok, imported} = DLPack.from_dlpack(capsule, device: :gpu)
+```
+
+### Offline AOT Precompilation
+
+Declare `@dfm_aot` targets in your modules and run `mix dfm.compile` to build portable shared libraries and a validated `manifest.etf` into `priv/dfm_kernels`. Production releases load and run those kernels with zero cold start and without any compiler toolchain installed. Pure-CPU kernels without external runtime symbols compile into standalone libraries linking only libc/libm/libSystem (including `77 KB` Alpine ARM64 musl `.so` binaries), while runtime-backed GPU kernels bundle their required runtime libraries automatically:
+
+```elixir
+defmodule MyModel do
+  use DarkFlameMaster
+  import Nx.Defn
+
+  @dfm_aot {:forward, [DarkFlameMaster.dyn({:seq, 2048}, :f32)], device: :gpu}
+
+  defn forward(x), do: Nx.sigmoid(x)
+end
+```
+
+```sh
+mix dfm.compile
+```
+
+```elixir
+# config/runtime.exs or config/prod.exs
+config :dark_flame_master, precompiled_dir: {:my_app, "priv/dfm_kernels"}
+```
+
+### Optional Custom Mojo Kernels & Lowering Inspection
+
+When using the optional Mojo lowering backend, you can inspect generated Mojo source via `DarkFlameMaster.to_mojo/3`, embed differentiable custom GPU/CPU kernels directly inside `Nx.defn` via `mojo_kernel/2` and `~MOJO` (`g` GPU / `c` CPU compile-time checking, `:scalars`, `:in_place`/`:bitcast` donation, `:zero_outputs`, `:shared_mem_bytes`, `:custom_grad`), or compile standalone kernels with `compile_mojo/2`:
 
 ```elixir
 IO.puts(DarkFlameMaster.to_mojo(&MyKernels.gelu/1, [Nx.template({1_000_000}, :f32)], device: :cpu))
 ```
 
-### Inline Custom Mojo Kernels
-
-You can write hand-tuned Mojo GPU or CPU kernels directly inside `Nx.defn` with `mojo_kernel/2` and the `~MOJO` sigil. Adding the `g` (GPU) or `c` (standalone CPU) sigil modifier runs a fast syntax and type check during `mix compile`, mapping compiler errors back to your Elixir file and line. `mojo_kernel/2` also supports zero-sync runtime `:scalars` (host or device), opt-in `:in_place` donation (strict shape/type or `{out_idx, in_idx, :bitcast}`), `:zero_outputs`, symbolic `:shared_mem_bytes`, and `:custom_grad` for differentiable custom kernels:
+<details>
+<summary>Inline `~MOJO` and standalone `compile_mojo/2` examples</summary>
 
 ```elixir
 defmodule MyCustomOps do
@@ -287,8 +323,6 @@ defmodule MyCustomOps do
 end
 ```
 
-You can also compile and invoke standalone Mojo functions directly outside `Nx.defn`:
-
 ```elixir
 import DarkFlameMaster.Sigil
 
@@ -312,40 +346,7 @@ x = Nx.iota({8}, type: :f32)
 {:ok, [out]} = DarkFlameMaster.run_mojo(kernel, [x], [{{8}, :f32}])
 ```
 
-### Zero-Copy Pointers, DLPack & Host Callbacks
-
-Exchange CPU or GPU tensors zero-copy via `Nx.to_pointer/2`, `Nx.from_pointer/5`, or `DarkFlameMaster.DLPack` (v0.8 and v1.0 C ABI across all 16 Nx dtypes including FP8), and inspect or integrate host Elixir code inside `Nx.defn` via device-resident `print_value/2`, `:hooks`, and `Nx.runtime_call/3`:
-
-```elixir
-alias DarkFlameMaster.DLPack
-
-{:ok, capsule} = DLPack.to_dlpack(gpu_tensor, version: :v1)
-{:ok, imported} = DLPack.from_dlpack(capsule, device: :gpu)
-```
-
-### Offline AOT Precompilation
-
-Declare `@dfm_aot` targets in your modules and run `mix dfm.compile` to build portable shared libraries and a validated `manifest.etf` into `priv/dfm_kernels`. Production releases load and run those kernels with zero cold start and without Mojo installed. Pure-CPU kernels without Modular runtime symbols compile via `mojo build --emit object` + `cc -shared` into standalone zero-Modular-runtime libraries (linking only libc/libm/libSystem, including `77 KB` Alpine ARM64 musl `.so` binaries), while GPU and runtime-backed kernels bundle their Modular runtime libraries automatically:
-
-```elixir
-defmodule MyModel do
-  use DarkFlameMaster
-  import Nx.Defn
-
-  @dfm_aot {:forward, [DarkFlameMaster.dyn({:seq, 2048}, :f32)], device: :gpu}
-
-  defn forward(x), do: Nx.sigmoid(x)
-end
-```
-
-```sh
-mix dfm.compile
-```
-
-```elixir
-# config/runtime.exs or config/prod.exs
-config :dark_flame_master, precompiled_dir: {:my_app, "priv/dfm_kernels"}
-```
+</details>
 
 ## Sparse MoE and ARM64 CPU Roofline
 
@@ -496,7 +497,9 @@ config :dark_flame_master,
 
 On discrete CUDA/ROCm GPUs, double-buffered pinned host staging defaults to a `32 KiB` threshold and `1 MiB` chunk size and can be tuned at runtime via `DarkFlameMaster.GPU.set_pinned_staging/1` (or `DFM_PINNED_STAGING_THRESHOLD` / `DFM_PINNED_STAGING_CHUNK_BYTES`).
 
-## Installing Mojo & MAX
+## Optional Build Toolchain (Mojo & MAX)
+
+Only required on build/dev machines when lowering CPU, CUDA, ROCm, offline AOT, or fallback kernels (not needed for supported native Metal 4 graphs or precompiled production releases):
 
 Requirements:
 - Elixir `~> 1.17` and Erlang/OTP 25+
@@ -565,16 +568,16 @@ A few deployment notes to keep in mind:
 
 ## Platform Support & Current Scope
 
-Tested on Mojo 1.3+ across:
-- macOS Apple Silicon (CPU and Metal GPU, including Metal 4 W4A16 MMA)
+Verified on physical hardware across:
+- macOS Apple Silicon (CPU, Metal GPU, and native embedded Metal 4 bridge on Apple M5 / macOS 26+)
 - Linux `x86_64` (AVX-512 VNNI, AVX-VNNI, and AVX2 Q16 W4/W8) and ARM64 (dotprod `sdot` / i8mm `smmla`, glibc and Alpine ARM64 musl standalone AOT, 4 KiB and 16 KiB page kernels) CPUs
-- NVIDIA Ampere (`sm_80`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120a`) GPUs (including up to 8 concurrent CUDA worker streams, FP8 Tensor Cores on Ada/Blackwell, automatic `f16` upcast on Ampere, strict IEEE `f32`, `f64`/`c128`, FlashAttention, Split-K FlashDecode, W4A16/W8A16, MoE `gather_matmul`, `kDLCUDA` DLPack with PyTorch, and cuDNN-free `conv2d` forward/backward)
+- NVIDIA Ampere (`sm_80`), Ada Lovelace (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_103a`, `sm_120a`, `sm_121a`) GPUs (including up to 8 concurrent CUDA worker streams, FP8 Tensor Cores on Ada/Hopper/Blackwell, automatic `f16` upcast on Ampere, strict IEEE `f32`, `f64`/`c128`, FlashAttention, Split-K FlashDecode, W4A16/W8A16, MoE `gather_matmul`, `kDLCUDA` DLPack with PyTorch, and cuDNN-free `conv2d` forward/backward)
 - AMD ROCm/HIP (tested on RDNA 2 APU with ROCm 7.1)
 
 Current scope and limitations:
 - **Single-GPU in v0.2**: Multi-GPU P2P execution (`device_id >= 1` coordination) is planned for v0.3.
-- **GPU stream concurrency**: NVIDIA CUDA supports up to 8 concurrent GPU worker streams (`DarkFlameMaster.GPU.create_stream/1`). Apple Metal and unprobed backends are pinned to 1 stream due to an upstream Mojo runtime thread-safety limitation in concurrent `DeviceContext` buffer tracking.
-- **Pending physical hardware testing**: NVIDIA Hopper and Blackwell datacenter GPUs, and AMD CDNA and RDNA 3+ GPUs (cross-compiled only).
+- **GPU stream concurrency**: NVIDIA CUDA supports up to 8 concurrent GPU worker streams (`DarkFlameMaster.GPU.create_stream/1`). Apple Metal and unprobed backends are pinned to 1 stream when using the Mojo fallback path due to an upstream runtime thread-safety limitation in concurrent `DeviceContext` buffer tracking.
+- **Pending physical hardware testing**: AMD CDNA (`gfx942`) and RDNA 3+ GPUs (cross-compiled only).
 - **Not supported**: Sub-byte integer types (`:u2`, `:u4`, `:s2`, `:s4`), `:ipc` pointer mode (use `DarkFlameMaster.DLPack` for in-process interop), and `f64`/`c128` on Metal GPUs (both work on CPU and CUDA).
 
 ## Running Tests & Benchmarks

@@ -1,22 +1,22 @@
 defmodule DarkFlameMaster do
   @moduledoc """
-  AOT Mojo compiler and `Nx.Defn.Compiler` for Elixir.
+  Native multi-backend GPU/CPU tensor compiler and `Nx.Defn.Compiler` for Elixir.
 
-  Lowers `Nx.defn` expression graphs into fused Mojo source code, compiles it AOT into
-  content-cached native shared libraries, and executes them zero-copy through a minimal C NIF
-  across multi-core CPU SIMD and GPU accelerators (Apple Silicon Metal, NVIDIA CUDA, AMD ROCm).
+  Lowers `Nx.defn` expression graphs through fusion, verified `BufferPlan` memory planning,
+  and zero-allocation buffer donation into native execution across Apple Silicon Metal 4,
+  NVIDIA CUDA, AMD ROCm, and multi-core CPU SIMD through a minimal C NIF.
 
   ## Usage with `Nx.defn`
 
       Nx.Defn.jit_apply(&MyModule.my_fn/1, [x], compiler: DarkFlameMaster)
       Nx.Defn.jit_apply(&MyModule.my_fn/1, [x], compiler: DarkFlameMaster, device: :gpu)
 
-  ## Inspecting Generated Mojo Code
+  ## Optional Mojo Lowering & Custom Kernels
+
+  DarkFlameMaster also supports inspecting generated Mojo lowering code and compiling
+  inline or standalone Mojo AOT kernels when using the Mojo lowering backend:
 
       IO.puts(DarkFlameMaster.to_mojo(&MyModule.my_fn/1, [Nx.template({1024}, :f32)]))
-
-  ## Direct Custom Mojo AOT Kernels
-
       {:ok, kernel} = DarkFlameMaster.compile_mojo(mojo_source, symbol: "my_kernel")
       {:ok, [out_tensor]} = DarkFlameMaster.run_mojo(kernel, [x_tensor], [{{1024}, :f32}])
   """
@@ -83,7 +83,7 @@ defmodule DarkFlameMaster do
   @impl true
   defdelegate __compile__(key, vars, fun, opts), to: Compiler
 
-  ## Public Compilation, Inspection & Direct Mojo AOT APIs
+  ## Public Compilation, Inspection & Optional Mojo AOT APIs
 
   @doc """
   Creates a dynamic tensor template for semi-dynamic compilation via `DarkFlameMaster.compile/3`.
@@ -119,7 +119,7 @@ defmodule DarkFlameMaster do
   @doc """
   Compiles `fun` once for the static and dynamic shapes described in `template_args` and returns
   a direct-NIF closure of matching arity that executes arbitrary runtime dynamic dimensions
-  (each dynamic axis `>= 1`) without `Nx.Defn` re-tracing or Mojo recompilation.
+  (each dynamic axis `>= 1`) without `Nx.Defn` re-tracing or kernel recompilation.
 
   Host Elixir control flow (`if`, `case`, `min`, etc.) inside `fun` must not depend on dynamic
   dimension values; structural divergence across probe shapes raises `ArgumentError`.
