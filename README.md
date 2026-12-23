@@ -2,22 +2,34 @@
 
 A native multi-backend GPU/CPU `Nx.Defn.Compiler` and `Nx.Backend` for Elixir's Nx.
 
-Switch an existing Nx or Bumblebee codebase in one line with zero model rewrites -- try it in 10 minutes and switch back anytime. DarkFlameMaster compiles `Nx.defn` graphs through fusion, verified memory planning, and zero-allocation buffer donation into native execution through a small C NIF across Apple Silicon Metal 4, NVIDIA CUDA, AMD ROCm, and multi-core CPUs.
+Switch an existing Nx or Bumblebee codebase in one line with zero model rewrites -- try it in 10 minutes and switch back anytime. DarkFlameMaster is an optimizing tensor compiler and runtime built from the ground up for the BEAM: it lowers `Nx.defn` graphs through algebraic canonicalization, multi-pattern fusion, liveness-colored `BufferPlan` memory planning, and hardware-specialized native execution across Apple Silicon Metal 4, NVIDIA CUDA, AMD ROCm, and multi-core CPUs (`x86_64`, `ARM64`, `RISC-V64`).
 
 ```text
-Nx.defn -> Graph Fusion & Verified BufferPlan -> Native Metal 4 / Multi-Backend Codegen -> C NIF
+Nx.defn -> Graph Canonicalize & Fusion -> Verified BufferPlan & Donation -> HardwarePolicy(DeviceGeometry)
+                                                                                  |
+                        +---------------------------------------------------------+-------------------------+
+                        v                                                         v                         v
+        Native Apple Metal 4 Bridge (101 NAX/FA/W4 kernels)      NVIDIA CUDA / AMD ROCm GPU Backends   Zero-Runtime CPU AOT
+                        \_________________________________________________________|_________________________/
+                                                                                  v
+                                                     Minimal C11 NIF (async worker streams, DLPack, zero-alloc)
 ```
 
-- **Native multi-backend GPU/CPU compiler & eager `Nx.Backend`**: Embedded native Apple Silicon Metal 4 execution (`101` NAX/FlashAttention/W4A16 microkernels with persistent serial command encoding), dedicated per-stream GPU worker threads (zero BEAM `DirtyIo` starvation; up to 8 concurrent CUDA streams), and `Nx.donatable/1` zero-allocation GPU buffer donation.
-- **Automatic LLM & training fusion**: Elementwise chains, matmul epilogues, RMSNorm, LayerNorm, 1-pass Cross-Entropy, RoPE, Split-SwiGLU/GeGLU/ReGLU, masked softmax, FlashAttention with GQA and single-launch Split-K FlashDecode, W4A16/W8A16 quantized matmuls, 3D stacked MoE `Quantization.gather_matmul/4` with fused router/combine, and cross-layer kernel deduplication.
-- **Dynamic shapes & zero-runtime AOT**: Compile symbolic sequence dimensions once without recompiling, and ship offline AOT releases (`mix dfm.compile`) -- including standalone pure-CPU libraries linking only system libc (down to `36 KB` for FFT/LinAlg and `77 KB` for quantized LLM decode on Alpine ARM64 musl).
-- **Zero-copy interop, formal verification & optional custom kernels**: Zero-copy `Nx.to_pointer/2`, `Nx.from_pointer/5`, `DarkFlameMaster.DLPack` (v0.8 & v1.0, verified with PyTorch `kDLCUDA` and NumPy), device-resident `print_value`/`:hooks`/`Nx.runtime_call/3`, cuDNN-free `conv2d` forward/backward, FP8, complex numbers, native FFT, `cumulative_scan`, native `Nx.LinAlg` (`cholesky`/`lu`/`solve`/`qr`/`determinant`/`eigh`/`svd`), `114` Lean 4 formal proofs in CI, and optional inline `~MOJO` custom kernels.
+## Compiler & Runtime Architecture
+
+- **Optimizing Graph IR & Fusion Pipeline**: Bit-safe DAG `Graph.Canonicalize`, O(V+E) dead-code elimination, single-source `Graph.StageSpec` with O(V+E) `Graph.Verify` invariant checks, and automatic fusion for elementwise chains, matmul epilogues, RMSNorm, LayerNorm, 1-pass Cross-Entropy, fused QKV/RoPE/KV-scatter, Split-SwiGLU/GeGLU/ReGLU, masked softmax, FlashAttention with GQA and smaller-mass 1-div `f32` Split-K FlashDecode, residual-fused W4A16/W8A16 quantized matmuls, 3D stacked MoE `Quantization.gather_matmul/4`, and cross-layer kernel deduplication.
+- **Verified Memory Planning & Zero-Alloc Execution**: Liveness-colored `BufferPlan` (single CPU workspace arena and unified GPU scratch planner), `Nx.donatable/1` zero-allocation GPU buffer donation, dedicated per-stream GPU worker threads (zero BEAM `DirtyIo` starvation; up to 8 concurrent CUDA streams), and `114` Lean 4 formal proofs in CI verifying Elixir planner, donation, protocol, and algebra invariants.
+- **Hardware-Native Backends (`DeviceGeometry` & `HardwarePolicy`)**:
+  - **Apple Silicon Metal 4**: Embedded native Metal 4 bridge (`101` compiled `.metal` kernels in `__DATA,__dfm_m4lib`, software-pipelined `staged64` W4A16 NAX, register-resident `reg32` FlashPrefill, exact dequant-first `g64` W4 GEMV, persistent serial command encoding, zero-copy unified slab wrapping, and a pure-C pre-encode POD validator fuzz-tested under ASan/UBSan).
+  - **NVIDIA CUDA (`sm_80`..`sm_121a`) & AMD ROCm**: Heap-indexed 128-slot CUDA Graph cache with same-context eviction, Marlin-style W4A16 MMA, native `tcgen05` / `cuBLASLt` FP8 routing, double-buffered pinned host staging, and cuDNN/MIOpen-free `conv2d` forward/backward.
+  - **Standalone Zero-Runtime CPU AOT**: Multi-core adaptive-spin `DfmCpuPool`, exact 2-pass Q16 ARM64 `sdot`/`smmla` and `x86_64` AVX-512/AVX-VNNI/AVX2 kernels, ARMv8.6 `bfmmla`, cache-blocked RISC-V64 GEMM/Conv2D, and standalone `libc`-only libraries (`36 KB` FFT/LinAlg, `77 KB` quantized LLM decode on Alpine ARM64 musl).
+- **Zero-Copy Interop & Full Nx Coverage**: Dynamic symbolic shapes (`DarkFlameMaster.dyn/3`), `Nx.to_pointer/2`, `Nx.from_pointer/5`, `DarkFlameMaster.DLPack` (v0.8 & v1.0 across all 16 Nx dtypes, verified with PyTorch `kDLCUDA` and NumPy), device-resident `print_value`/`:hooks`/`Nx.runtime_call/3`, FP8, complex numbers, native FFT, `cumulative_scan`, and native `Nx.LinAlg` (`cholesky`/`lu`/`solve`/`qr`/`determinant`/`eigh`/`svd`).
 
 ## Performance Highlights
 
 ![Apple Silicon Metal 4 4-bit Qwen3 benchmark vs EMLX, llama.cpp, and mlx-lm](benchmarks/results/metal4_qwen3_vs_emlx.png)
 
-*Apple Silicon Metal 4 (`Qwen3-8B / 14B / 32B` 4-bit, `max_seq=2048`): 1.19x-1.24x faster decode than EMLX 0.6 with up to 51% lower peak VRAM, beating `llama.cpp` across all 3 sizes and matching native `mlx-lm` on 14B/32B.*
+*Apple Silicon Metal 4 (`Qwen3-8B / 14B / 32B` 4-bit, `max_seq=2048`): 1.19x-1.24x faster decode than EMLX 0.6 with up to 51% lower peak VRAM, beating `llama.cpp` across all 3 sizes. On current `main`, the native embedded Metal 4 bridge accelerates `Qwen3-8B` further to `65 ms` compile, `pp128 3,508 tok/s` (`36.48 ms` vs `mlx-lm 36.70 ms`), `pp512 3,971 tok/s` (`128.94 ms` vs `mlx-lm 128.97 ms`), and `tg128 111.0 tok/s` (`9.01 ms/tok`, `0` runtime allocations, `4.97 GB` vs `5.27 GB` peak VRAM, `32/32` exact greedy parity).*
 
 ![NVIDIA A100-SXM4-80GB CUDA 4-bit Qwen3 benchmark vs EXLA and llama.cpp](benchmarks/results/a100_qwen3_vs_exla.png)
 
@@ -177,7 +189,7 @@ def deps do
 end
 ```
 
-**Native execution vs. optional lowering toolchain:** On Apple Silicon Metal 4 (M5, macOS 26+), supported LLM and tensor graphs execute directly through the embedded native Metal 4 bridge with zero external compiler runtime. For CUDA, ROCm, CPU, offline AOT (`mix dfm.compile`), and general fallback ops, DarkFlameMaster currently uses Mojo 1.3+ / MAX 26.8+ as a build-time lowering toolchain (see [Optional Build Toolchain (Mojo & MAX)](#optional-build-toolchain-mojo--max) below); production releases (`mix release`) precompiled via `mix dfm.compile` never need Mojo, MAX, or Python installed, and standalone pure-CPU releases link only system libc (down to `77 KB` on Alpine ARM64 musl; see [Offline AOT Precompilation](#offline-aot-precompilation)).
+**Native execution vs. optional lowering toolchain:** On Apple Silicon Metal 4 (macOS 26+, Apple10), supported LLM and tensor graphs execute directly through the embedded native Metal 4 bridge with zero external compiler runtime. For CUDA, ROCm, CPU, offline AOT (`mix dfm.compile`), and fallback graphs, DarkFlameMaster currently uses Mojo 1.3+ / MAX 26.8+ as a build-time lowering toolchain (see [Optional Build Toolchain](#optional-build-toolchain) below). Precompiled production releases (`mix release`) never require any external compiler toolchain or Python installed, and standalone pure-CPU releases link only system libc (down to `77 KB` on Alpine ARM64 musl).
 
 ## Usage
 
@@ -475,9 +487,6 @@ All runtime options work out of the box with `:auto` defaults, and can be tuned 
 
 ```elixir
 config :dark_flame_master,
-  # Override Mojo binary discovery (env: DFM_MOJO_PATH)
-  mojo_path: "/path/to/mojo",
-
   # GPU memory allocation mode: :auto | :discrete | :unified (env: DFM_GPU_MEMORY_MODE)
   # :auto uses zero-copy host-wrapped memory on Apple Metal, and native device
   # allocations (with pinned staging) on CUDA (including CUDA UMA) and ROCm GPUs.
@@ -487,64 +496,40 @@ config :dark_flame_master,
   # :auto aligns thread count with physical cores and cgroup quotas via silico_cpu.
   cpu_scheduling: :auto,
 
-  # Compile-time ~MOJO sigil checks (env: DFM_CHECK_MOJO=0|cpu|gpu|all)
-  mojo_sigils: [
-    check: [:cpu, :gpu],
-    on_error: :raise,
-    on_missing_mojo: :raise
-  ]
+  # Precompiled AOT kernel directory for zero-toolchain production releases (env: DFM_PRECOMPILED_DIR)
+  precompiled_dir: {:my_app, "priv/dfm_kernels"}
 ```
 
 On discrete CUDA/ROCm GPUs, double-buffered pinned host staging defaults to a `32 KiB` threshold and `1 MiB` chunk size and can be tuned at runtime via `DarkFlameMaster.GPU.set_pinned_staging/1` (or `DFM_PINNED_STAGING_THRESHOLD` / `DFM_PINNED_STAGING_CHUNK_BYTES`).
 
-## Optional Build Toolchain (Mojo & MAX)
+## Optional Build Toolchain
 
-Only required on build/dev machines when lowering CPU, CUDA, ROCm, offline AOT, or fallback kernels (not needed for supported native Metal 4 graphs or precompiled production releases):
+Basic requirements: Elixir `~> 1.17`, Erlang/OTP `25+`, and a C compiler (`cc`, `clang`, or `gcc`). On macOS with Apple Silicon Metal 4, supported native Metal 4 graphs run directly through the embedded bridge without any external compiler runtime; on Linux/macOS build hosts lowering CUDA, ROCm, CPU, offline AOT, or fallback graphs, DarkFlameMaster currently uses Mojo `>= 1.3.0` and MAX `>= 26.8.0` (never needed in precompiled `mix release` deployments). Run `mix dfm.doctor` (`--strict` in CI) to inspect your NIF, hardware topology, native Metal 4 bridge, and optional toolchain.
 
-Requirements:
-- Elixir `~> 1.17` and Erlang/OTP 25+
-- A C compiler and linker (`cc`, `clang`, or `gcc`)
-- Python 3.10 to 3.14 for installing the Mojo and MAX wheels (macOS's system `/usr/bin/python3` is 3.9 and will fall back to legacy Mojo 25.x)
-- Mojo 1.3+ and MAX 26.8+ on macOS Apple Silicon or Linux (x86_64 / ARM64, glibc 2.31+ for precompiled NIFs, glibc 2.34+ for Mojo)
+<details>
+<summary>Optional Mojo/MAX build-host setup and config options</summary>
 
-Install into `~/.local/share/mojo-venv`, which DarkFlameMaster discovers automatically without touching your `PATH`. Using `uv` is the easiest way since it fetches Python 3.12 automatically:
+Install into `~/.local/share/mojo-venv` (auto-discovered without modifying `PATH`; requires Python 3.10-3.14):
 
 ```sh
 uv venv --python 3.12 ~/.local/share/mojo-venv
 uv pip install --python ~/.local/share/mojo-venv/bin/python "mojo>=1.3.0" "max>=26.8.0"
-```
-
-Or with an existing Python 3.10-3.14 installation:
-
-```sh
-python3.12 -m venv ~/.local/share/mojo-venv
-~/.local/share/mojo-venv/bin/pip install "mojo>=1.3.0" "max>=26.8.0"
-```
-
-Verify that you got Mojo 1.3+ (not legacy 25.x), and run `mix dfm.doctor` (`--strict` in CI, `--no-gpu` on headless build hosts) to verify your runtime, C NIF, Mojo/MAX toolchain, CPU ISA features, GPU discovery, and cache/AOT setup:
-
-```sh
-~/.local/share/mojo-venv/bin/mojo --version
 mix dfm.doctor
 ```
 
-On Linux, install `build-essential` (or your distro equivalent) plus CUDA or ROCm drivers for GPU targets. On macOS, install Xcode and download the Metal shader compiler once:
+On macOS, install Xcode and download the Metal shader compiler once (`xcodebuild -downloadComponent MetalToolchain`). Optional config overrides:
 
-```sh
-xcodebuild -downloadComponent MetalToolchain
+```elixir
+config :dark_flame_master,
+  mojo_path: "/path/to/mojo", # env: DFM_MOJO_PATH
+  mojo_sigils: [check: [:cpu, :gpu], on_error: :raise, on_missing_mojo: :raise]
 ```
 
-If you are on a newer Apple Silicon GPU not yet in Mojo's stable release, you can install Modular's nightly wheels instead:
-
-```sh
-uv pip install --python ~/.local/share/mojo-venv/bin/python --prerelease=allow \
-  "mojo>=1.4.0.dev0" "max>=27.1.0.dev0" \
-  --extra-index-url https://whl.modular.com/nightly/simple/
-```
+</details>
 
 ## Caching & Multi-Node Deployment
 
-By default, compiled kernels live in a user-private cache (`~/Library/Caches/dark_flame_master` on macOS, or `~/.cache/dark_flame_master` on Linux), namespaced by OS, architecture, ABI, and Mojo runtime hash.
+By default, compiled kernels live in a user-private cache (`~/Library/Caches/dark_flame_master` on macOS, or `~/.cache/dark_flame_master` on Linux), namespaced by OS, architecture, ABI, and toolchain fingerprint.
 
 For multi-node deployments, baking precompiled kernels into your release with `mix dfm.compile` is strongly preferred over sharing a writable cache directory across nodes. By default, `mix dfm.compile` targets a portable CPU baseline (`x86-64-v2` on x86_64, `apple-m1` on macOS, `generic` on Linux ARM64, and `generic-rv64` on Linux RISC-V 64-bit) and records required ISA features in the manifest so nodes validate compatibility offline before loading.
 
@@ -562,15 +547,15 @@ A few deployment notes to keep in mind:
 
 ## Verification
 
-- **Lean 4 formal proofs (`mix formal`)**: 7 proof suites (`114` theorems, `0 sorry`, blocking in CI) verifying `Coordinator` protocols, `SymDim` algebra, `Hardware` ISA gating, `Donation` safety (including custom kernels, segmented hooks, and MoE weighted combine), `DfmGpuStream` lock-order DAG / wait-graph acyclicity / causal barriers / retired-list liveness, 3-state `DfmBackingOrigin` / DLPack capsule single-deleter invariants and 16-dtype bijection, and `BufferPlan` static alignment / `place_one` / `valid_plan?` preservation and integer bounds for colored regions and symbolic prefix slots (paired with runtime plan validation in production codegen).
-- **CUDA sanitizers**: Quad NVIDIA `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`) verified with `0` errors and `0` hazards on A100 across quantized LLM, MoE, `~MOJO`, `conv2d` backward, DLPack, pinned staging, and 4-stream CUDA execution.
-- **C NIF sanitizers**: Clang (macOS) and GCC (Linux `x86_64` and `aarch64` 4K/16K) `-Wall -Wextra -Werror` with ASan, UBSan, LSan, and TSan (`0` errors, `0` leaks, `0` data races).
+- **Lean 4 formal proofs on Elixir planner invariants (`mix formal`)**: 7 proof suites (`114` theorems, `0 sorry`, blocking in CI, Core Erlang pin-checked) verifying `Coordinator` protocols, `SymDim` algebra, `Hardware` ISA gating, `Donation` safety (including custom kernels, segmented hooks, and MoE weighted combine), `DfmGpuStream` lock-order DAG / wait-graph acyclicity / causal barriers / retired-list liveness models, 3-state `DfmBackingOrigin` / DLPack capsule single-deleter invariants and 16-dtype bijection, and `BufferPlan` static alignment / `place_one` / `valid_plan?` preservation and integer bounds.
+- **Pure-C Metal 4 validator fuzzing & C NIF sanitizers**: 20,000-iteration malformed-POD ASan+UBSan fuzzer with replay oracle on `c_src/dfm_metal4_plan_validate.inc`, plus Clang (macOS) and GCC (Linux `x86_64` and `aarch64` 4K/16K) `-Wall -Wextra -Werror` ASan, UBSan, LSan, TSan, and macOS `leaks` (`0` errors, `0` leaks, `0` data races; `nm -gU` exports only `T _nif_init`).
+- **CUDA sanitizers**: Quad NVIDIA `compute-sanitizer` (`memcheck`, `initcheck`, `synccheck`, `racecheck`) verified with `0` errors and `0` hazards on A100 across quantized LLM, MoE, custom kernels, `conv2d` backward, DLPack, pinned staging, and 4-stream CUDA execution.
 
 ## Platform Support & Current Scope
 
 Verified on physical hardware across:
-- macOS Apple Silicon (CPU, Metal GPU, and native embedded Metal 4 bridge on Apple M5 / macOS 26+)
-- Linux `x86_64` (AVX-512 VNNI, AVX-VNNI, and AVX2 Q16 W4/W8) and ARM64 (dotprod `sdot` / i8mm `smmla`, glibc and Alpine ARM64 musl standalone AOT, 4 KiB and 16 KiB page kernels) CPUs
+- macOS Apple Silicon (CPU, Metal GPU, and native embedded Metal 4 bridge on Apple10 / macOS 26+)
+- Linux `x86_64` (AVX-512 VNNI, AVX-VNNI, and AVX2 Q16 W4/W8), ARM64 (dotprod `sdot` / i8mm `smmla`, glibc and Alpine ARM64 musl standalone AOT, 4 KiB and 16 KiB page kernels), and RISC-V 64-bit (`rv64gc` cache-blocked standalone AOT) CPUs
 - NVIDIA Ampere (`sm_80`), Ada Lovelace (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_103a`, `sm_120a`, `sm_121a`) GPUs (including up to 8 concurrent CUDA worker streams, FP8 Tensor Cores on Ada/Hopper/Blackwell, automatic `f16` upcast on Ampere, strict IEEE `f32`, `f64`/`c128`, FlashAttention, Split-K FlashDecode, W4A16/W8A16, MoE `gather_matmul`, `kDLCUDA` DLPack with PyTorch, and cuDNN-free `conv2d` forward/backward)
 - AMD ROCm/HIP (tested on RDNA 2 APU with ROCm 7.1)
 
