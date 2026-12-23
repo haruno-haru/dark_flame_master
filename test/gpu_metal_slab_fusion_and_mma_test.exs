@@ -227,7 +227,7 @@ defmodule DarkFlameMaster.GpuMetalSlabFusionAndMmaTest do
 
       g = DarkFlameMaster.to_graph(&Ops.flash_decode_masked/4, [q, k, v, mask], device: :gpu)
       assert Enum.any?(g.stages, &match?({:flash_attention, _}, &1))
-      src = Codegen.generate(g, device: :gpu)
+      src = Codegen.generate(g, device: :gpu, target_accelerator: "apple-m5-metal4")
       assert src =~ "block_dim=512"
       refute src =~ "_fa_combine_"
 
