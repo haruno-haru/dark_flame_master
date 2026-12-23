@@ -61,7 +61,10 @@ defmodule DarkFlameMaster.Dynamic do
   @internal_opt_keys [
     :aot_build,
     :source_origins,
-    :__poison_cpu_workspace__
+    :__poison_cpu_workspace__,
+    :hardware_policy,
+    :device_geometry_facts,
+    :apple_fallback_gpu
   ]
 
   @max_cache_term_depth 64

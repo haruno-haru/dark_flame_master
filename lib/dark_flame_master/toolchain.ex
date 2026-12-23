@@ -207,7 +207,7 @@ defmodule DarkFlameMaster.Toolchain do
         t_cross_cc
       end
 
-    accel = resolve_opt_val(opts, app_env, :target_accelerator, env_defaults.target_accelerator)
+    accel = explicit_target_accelerator(opts)
 
     allow_native =
       case Keyword.fetch(opts, :allow_native_precompiled) do
@@ -220,11 +220,25 @@ defmodule DarkFlameMaster.Toolchain do
       end
 
     apple_metal4_mma = Keyword.get(opts, :apple_metal4_mma)
+    apple_fallback_gpu = Keyword.get(opts, :apple_fallback_gpu)
     cuda_w4_mma = cuda_sm80_mma_gpu?(opts) and not apple_metal4_mma_gpu?(opts)
     standalone_gemm = Keyword.get(opts, :standalone_gemm)
+    geometry_facts = Keyword.get(opts, :device_geometry_facts)
+
+    policy_key =
+      case Keyword.get(opts, :hardware_policy) do
+        %{__struct__: DarkFlameMaster.HardwarePolicy} ->
+          opts
+          |> DarkFlameMaster.HardwarePolicy.resolve()
+          |> DarkFlameMaster.HardwarePolicy.cache_key()
+
+        _ ->
+          nil
+      end
 
     {mojo_path, cache_dir, precompiled, t_triple, t_cpu, t_feats, t_abi, linker_key, accel,
-     allow_native, apple_metal4_mma, cuda_w4_mma, standalone_gemm}
+     allow_native, apple_metal4_mma, apple_fallback_gpu, cuda_w4_mma, standalone_gemm,
+     geometry_facts, policy_key}
   end
 
   defp raw_env_or_nil(env_var) when is_binary(env_var) do
@@ -8606,6 +8620,22 @@ defmodule DarkFlameMaster.Toolchain do
   defp host_is_cuda_sm90? do
     caps = host_cuda_compute_caps()
     caps != [] and Enum.all?(caps, fn {maj, min} -> maj == 9 and min == 0 end)
+  end
+
+  @doc false
+  @spec host_cuda_uniform_sm_arch() :: String.t() | nil
+  def host_cuda_uniform_sm_arch do
+    case host_cuda_compute_caps() do
+      [{maj, min} | rest] ->
+        if Enum.all?(rest, &(&1 == {maj, min})) do
+          "sm_#{maj * 10 + min}"
+        else
+          nil
+        end
+
+      [] ->
+        nil
+    end
   end
 
   defp nvidia_sm80_plus_accel?(accel) when is_binary(accel) do

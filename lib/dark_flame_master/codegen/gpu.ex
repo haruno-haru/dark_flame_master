@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.Codegen.GPU do
   @moduledoc false
 
-  alias DarkFlameMaster.{BufferPlan, CustomKernel, Graph, SymDim, Types}
+  alias DarkFlameMaster.{BufferPlan, CustomKernel, Graph, HardwarePolicy, SymDim, Types}
   alias DarkFlameMaster.Codegen.GPU.{LibCore, LibMoE, LibQuant}
   alias DarkFlameMaster.Codegen.Ops
   alias DarkFlameMaster.Graph.StageSpec
@@ -20,30 +20,24 @@ defmodule DarkFlameMaster.Codegen.GPU do
     complex_imports = Ops.required_complex_imports(graph)
     uses_bitcast? = Ops.uses_bitcast?(graph)
     helper_defs = Ops.helper_definitions(graph, device: :gpu)
-    apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
-    apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
-    cuda_sm80_mma? = DarkFlameMaster.Toolchain.cuda_sm80_mma_gpu?(opts) and not apple_m5_mma?
-    cuda_sm90? = DarkFlameMaster.Toolchain.cuda_sm90_gpu?(opts)
-    apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
-    allow_tf32? = Keyword.get(opts, :allow_tf32, true)
-    cuda_graph_opt? = Keyword.get(opts, :cuda_graph, true)
-
+    policy = HardwarePolicy.resolve(opts)
     scalar_only_ids = scalar_only_input_ids(graph)
 
     cg_ctx = %{
-      apple_fb?: apple_fb?,
-      apple_m5_mma?: apple_m5_mma?,
-      cuda_sm80_mma?: cuda_sm80_mma?,
-      cuda_sm90?: cuda_sm90?,
-      apple_gpu?: apple_gpu?,
-      allow_tf32?: allow_tf32?,
+      policy: policy,
+      apple_fb?: policy.apple_fb?,
+      apple_m5_mma?: policy.apple_m5_mma?,
+      cuda_sm80_mma?: policy.cuda_sm80_mma?,
+      cuda_sm90?: policy.cuda_sm90?,
+      apple_gpu?: policy.apple_gpu?,
+      allow_tf32?: policy.allow_tf32?,
       scalar_only_ids: scalar_only_ids
     }
 
     uses_smem? = uses_shared_memory?(graph)
     uses_atomic? = uses_atomic?(graph)
 
-    scratch = scratch_layout(graph, Keyword.put(opts, :cuda_w4_mma, cuda_sm80_mma?))
+    scratch = scratch_layout_for_policy(graph, policy)
 
     {kernel_defs, launch_stmts} =
       graph.stages
@@ -328,7 +322,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         String.contains?(launches_blob, "WARP_SIZE")
 
     cuda_graph? =
-      cuda_graph_opt? and not apple_gpu? and not apple_fb? and not apple_m5_mma? and
+      HardwarePolicy.cuda_graph_enabled?(policy) and
         cuda_graph_eligible?(graph, launch_stmts, compiler_launches_blob)
 
     uses_accel_arch? =
@@ -680,12 +674,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
           total_bytes: BufferPlan.size_expr()
         }
   def scratch_layout(%Graph{} = graph, opts \\ []) do
-    apple_fb? = DarkFlameMaster.Toolchain.apple_fallback_gpu?(opts)
-    apple_m5_mma? = DarkFlameMaster.Toolchain.apple_metal4_mma_gpu?(opts)
-    cuda_sm80_mma? = DarkFlameMaster.Toolchain.cuda_sm80_mma_gpu?(opts) and not apple_m5_mma?
-    cuda_sm90? = DarkFlameMaster.Toolchain.cuda_sm90_gpu?(opts)
-    apple_gpu? = apple_gpu_target?(opts, apple_fb?, apple_m5_mma?)
-    allow_tf32? = Keyword.get(opts, :allow_tf32, true)
+    policy = HardwarePolicy.resolve(opts)
+    scratch_layout_for_policy(graph, policy)
+  end
+
+  defp scratch_layout_for_policy(%Graph{} = graph, %HardwarePolicy{} = policy) do
+    apple_fb? = policy.apple_fb?
+    apple_m5_mma? = policy.apple_m5_mma?
+    cuda_sm80_mma? = policy.cuda_sm80_mma?
+    apple_gpu? = policy.apple_gpu?
+    allow_tf32? = policy.allow_tf32?
 
     full_alias_map = BufferPlan.collect_alias_map(graph.stages)
     moe_sort_plan = build_moe_sort_plan(graph, apple_m5_mma?, cuda_sm80_mma?)
@@ -696,14 +694,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         collect_stage_linalg_intervals(stage, idx) ++
         collect_stage_conv_intervals(stage, idx, apple_fb?, allow_tf32?) ++
         collect_stage_fp8_intervals(stage, idx) ++
-        collect_stage_quant_intervals(
-          stage,
-          idx,
-          apple_m5_mma?,
-          cuda_sm80_mma?,
-          cuda_sm90?,
-          moe_sort_plan
-        ) ++
+        collect_stage_quant_intervals(stage, idx, policy, moe_sort_plan) ++
         collect_stage_scatter_intervals(stage, idx) ++
         collect_stage_sort_intervals(stage, idx) ++
         collect_stage_dot_intervals(stage, idx)
@@ -16183,16 +16174,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
     {"", launch}
   end
 
-  defp apple_gpu_target?(opts, apple_fb?, apple_m5_mma?) do
-    case DarkFlameMaster.Toolchain.explicit_target_accelerator(opts) do
-      accel when is_binary(accel) ->
-        Regex.match?(~r/\b(?:apple|metal)/i, accel)
-
-      nil ->
-        apple_fb? or apple_m5_mma? or :os.type() == {:unix, :darwin}
-    end
-  end
-
   defp use_flash_decode_gqa?(st, apple_gpu?) do
     h_q = st.heads
     h_kv = Map.get(st, :kv_heads, h_q)
@@ -18112,57 +18093,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp arch_is_amd_expr do
-    ~s|_accelerator_arch().startswith("amdgpu:") or _accelerator_arch().startswith("gfx") or _accelerator_arch().startswith("mi")|
-  end
+  defp arch_is_amd_expr, do: HardwarePolicy.mojo_cond(:amd_gpu)
 
-  defp arch_is_gfx10_expr do
-    ~s|_accelerator_arch().startswith("amdgpu:gfx10") or _accelerator_arch().startswith("gfx10")|
-  end
+  defp arch_is_gfx10_expr, do: HardwarePolicy.mojo_cond(:amd_gfx10)
 
-  defp arch_eq_expr("nvidia", short) do
-    ~s|(_accelerator_arch() == "nvidia:#{short}" or _accelerator_arch() == "nvidia:#{short}a" or _accelerator_arch() == "#{short}" or _accelerator_arch() == "#{short}a")|
-  end
+  defp arch_eq_expr(vendor, short),
+    do: HardwarePolicy.mojo_cond(:arch_eq, vendor: vendor, arch: short)
 
-  defp arch_eq_expr(vendor, short) do
-    ~s|(_accelerator_arch() == "#{vendor}:#{short}" or _accelerator_arch() == "#{short}")|
-  end
-
-  defp fp8_vendor_cublaslt_arch_cond(include_sm90? \\ true) do
-    sm90 = if include_sm90?, do: [arch_eq_expr("nvidia", "sm_90")], else: []
-
-    ([arch_eq_expr("nvidia", "sm_89")] ++
-       sm90 ++
-       [
-         arch_eq_expr("nvidia", "sm_120"),
-         arch_eq_expr("nvidia", "sm_121")
-       ])
-    |> Enum.join(" or ")
+  defp fp8_vendor_cublaslt_arch_cond(include_native_nt_archs? \\ true) do
+    HardwarePolicy.mojo_cond(:fp8_e4m3_vendor_cublaslt,
+      include_native_nt_archs?: include_native_nt_archs?
+    )
   end
 
   defp fp8_native_arch_cond({:f8_e4m3fn, 8}, include_sm90?) do
-    if include_sm90? do
-      [
-        arch_eq_expr("nvidia", "sm_90"),
-        arch_eq_expr("nvidia", "sm_100"),
-        arch_eq_expr("amdgpu", "mi355x")
-      ]
-      |> Enum.join(" or ")
-    else
-      [
-        arch_eq_expr("nvidia", "sm_100"),
-        arch_eq_expr("amdgpu", "mi355x")
-      ]
-      |> Enum.join(" or ")
-    end
+    HardwarePolicy.mojo_cond(:fp8_e4m3_native_f16, include_sm90?: include_sm90?)
   end
 
   defp fp8_native_arch_cond({:f, 8}, _include_sm90?) do
-    [
-      arch_eq_expr("nvidia", "sm_90"),
-      arch_eq_expr("amdgpu", "mi355x")
-    ]
-    |> Enum.join(" or ")
+    HardwarePolicy.mojo_cond(:fp8_e5m2_native)
   end
 
   defp sm89_fp8_alignment(n, k) do
@@ -18543,7 +18492,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
                             ctx[].synchronize()
                         #{mm_call}
                         ctx[].enqueue_function[#{out_k_f16}](_fc_#{st.id}, d_#{st.out_node}, Int64(#{c_e}), grid_dim=#{c_grid}, block_dim=#{@block_1d})
-            #{sm89_branch}        elif #{arch_eq_expr("nvidia", "sm_90")}:
+            #{sm89_branch}        elif #{HardwarePolicy.mojo_cond(:fp8_e4m3_native_bf16_nt)}:
             #{sm90_body}
                     else:
             #{upcast_else_body}
@@ -20193,35 +20142,21 @@ defmodule DarkFlameMaster.Codegen.GPU do
       st.type in [{:bf, 16}, {:f, 16}]
   end
 
-  defp quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?, cuda_sm90?) do
-    cuda_sm80_mma? and
+  defp quant_matmul_uses_cuda_mma?(st, %HardwarePolicy{} = policy) do
+    policy.cuda_sm80_mma? and
       st.bits == 4 and
       st.group_size in [32, 64, 128] and
       st.x_type == st.type and
       st.type in [{:bf, 16}, {:f, 16}] and
-      quant_matmul_cuda_mma_m_ok?(st, cuda_sm90?)
+      quant_matmul_cuda_mma_m_ok?(st, policy)
   end
 
-  defp quant_matmul_cuda_mma_m_ok?(st, cuda_sm90?) do
+  defp quant_matmul_cuda_mma_m_ok?(st, %HardwarePolicy{} = policy) do
     if SymDim.static_int?(st.m) do
       nk_small? =
         SymDim.static_int?(st.n) and SymDim.static_int?(st.k) and st.n * st.k <= 20_971_520
 
-      max_m =
-        cond do
-          cuda_sm90? ->
-            case st.type do
-              {:f, 16} -> if nk_small?, do: 96, else: 128
-              _ -> 128
-            end
-
-          st.type == {:f, 16} ->
-            if nk_small?, do: 96, else: 192
-
-          true ->
-            if nk_small?, do: 384, else: 512
-        end
-
+      max_m = HardwarePolicy.w4_dense_mma_m_cap(policy, st.type, nk_small?)
       st.m <= max_m
     else
       true
@@ -20395,19 +20330,17 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp collect_stage_quant_intervals(
          {:quant_matmul, st},
          idx,
-         apple_m5_mma?,
-         cuda_sm80_mma?,
-         cuda_sm90?,
+         %HardwarePolicy{} = policy,
          _moe_sort_plan
        ) do
     cond do
       not quant_matmul_uses_dequant_mm?(st) ->
         []
 
-      quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) ->
+      quant_matmul_uses_apple_m5_mma?(st, policy.apple_m5_mma?) ->
         []
 
-      quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?, cuda_sm90?) ->
+      quant_matmul_uses_cuda_mma?(st, policy) ->
         case quant_matmul_cuda_mma_plan(st) do
           {:static, _bm, _bn, _bk, _stages, sk} when sk > 1 ->
             part_bytes =
@@ -20473,9 +20406,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp collect_stage_quant_intervals(
          {:gather_quant_matmul, st},
          idx,
-         apple_m5_mma?,
-         cuda_sm80_mma?,
-         _cuda_sm90?,
+         %HardwarePolicy{apple_m5_mma?: apple_m5_mma?, cuda_sm80_mma?: cuda_sm80_mma?},
          moe_sort_plan
        ) do
     if gather_quant_matmul_uses_grouped?(st) do
@@ -20545,15 +20476,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     end
   end
 
-  defp collect_stage_quant_intervals(
-         _stage,
-         _idx,
-         _apple_m5_mma?,
-         _cuda_sm80_mma?,
-         _cuda_sm90?,
-         _moe_sort_plan
-       ),
-       do: []
+  defp collect_stage_quant_intervals(_stage, _idx, _policy, _moe_sort_plan), do: []
 
   defp emit_gpu_quant_quantize(st) do
     dt = Types.mojo_dtype(st.type)
@@ -20603,16 +20526,15 @@ defmodule DarkFlameMaster.Codegen.GPU do
     n_e = BufferPlan.to_mojo_int(st.n)
     k_e = BufferPlan.to_mojo_int(st.k)
 
-    cuda_sm90? = Map.get(cg_ctx, :cuda_sm90?, false)
+    policy = Map.fetch!(cg_ctx, :policy)
 
     gemv_call = fn bm, m_expr, indent ->
       nr =
-        cond do
-          bm > 1 -> 1
-          st.bits == 4 and cuda_sm90? and is_nil(res_id) -> 2
-          st.bits == 4 -> 1
-          true -> 2
-        end
+        HardwarePolicy.w4_gemv_nr(policy,
+          bits: st.bits,
+          bm: bm,
+          has_residual?: not is_nil(res_id)
+        )
 
       rpb = 4 * nr
       gx_e = "((#{n_e}) + #{rpb - 1}) // #{rpb}"
@@ -20675,10 +20597,9 @@ defmodule DarkFlameMaster.Codegen.GPU do
          st,
          scratch,
          %{
+           policy: policy,
            apple_fb?: apple_fb?,
            apple_m5_mma?: apple_m5_mma?,
-           cuda_sm80_mma?: cuda_sm80_mma?,
-           cuda_sm90?: cuda_sm90?,
            allow_tf32?: allow_tf32?
          },
          indent
@@ -20702,7 +20623,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         "#{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemm_w4_apple_m5[#{ot}, #{sct}, #{st.group_size}, #{has_bias}, #{has_res}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, Int32(#{m_e}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
 
-      quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?, cuda_sm90?) ->
+      quant_matmul_uses_cuda_mma?(st, policy) ->
         case quant_matmul_cuda_mma_plan(st) do
           {:static, bm, bn, bk, stages, 1} ->
             gx_e = "((#{n_e}) + #{bn - 1}) // #{bn}"
