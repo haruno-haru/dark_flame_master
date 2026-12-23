@@ -247,6 +247,51 @@ static DfmM4Cmd make_qmm_cmd(uint16_t kid, uint16_t kid_inpl, uint32_t M, uint32
     return c;
 }
 
+static DfmM4Cmd make_qmm_fused_cmd(
+    uint16_t kid,
+    uint32_t N,
+    uint32_t K,
+    uint32_t w_rows,
+    uint32_t has_bias,
+    uint32_t gate_off,
+    uint32_t up_off,
+    uint32_t flags
+) {
+    DfmM4Cmd c;
+    memset(&c, 0, sizeof(c));
+    M4KernelMeta meta = dfm_m4_kernel_meta(kid);
+    c.kernel_id = kid;
+    c.kernel_inplace = 0xFFFFu;
+    c.nargs = 6u;
+    c.params_len = sizeof(M4QmmFusedParams);
+    c.alias_a = 0xFFu;
+    c.alias_b = 0xFFu;
+    c.cmd_flags = 0u;
+    uint64_t rpt = (meta.aux0 == 0u) ? 2u : 1u;
+    c.tg[0] = 128u; c.tg[1] = 1u; c.tg[2] = 1u;
+    c.grid[0] = (uint32_t)dfm_m4_ceil_div_u64(N, rpt); c.grid[1] = 1u; c.grid[2] = 1u;
+    uint64_t eb = meta.elem_bytes;
+    int has_rms = (meta.aux0 == 0u || meta.aux0 == 2u);
+    int has_gamma = has_rms && ((flags & 2u) != 0u);
+    c.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, (uint64_t)K * eb);
+    c.args[1] = has_gamma
+        ? make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, (uint64_t)K * eb)
+        : make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    c.args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, (uint64_t)w_rows * (K / 8u) * 4u);
+    c.args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, (uint64_t)w_rows * (K / 64u) * eb);
+    c.args[4] = has_bias
+        ? make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, (uint64_t)w_rows * (K / 64u) * eb)
+        : make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    c.args[5] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, (uint64_t)N * eb);
+    M4QmmFusedParams p;
+    memset(&p, 0, sizeof(p));
+    p.N = N; p.K = K; p.w_rows = w_rows; p.has_bias = has_bias;
+    p.gate_off = gate_off; p.up_off = up_off; p.flags = flags;
+    p.denom_bits = has_rms ? 0x43000000u : 0u; /* 128.0f when RMS active, 0 when unused */
+    memcpy(c.params, &p, sizeof(p));
+    return c;
+}
+
 /* ---------------- Unit Tests ---------------- */
 
 static void test_kernel_metadata_table(void) {
@@ -435,6 +480,180 @@ static void test_grid_alignment_and_bounds(void) {
     cx2_odd.grid[0] = 31u;
     plen = pack_plan(plan, sizeof(plan), &cx2_odd, 1u, 0u, 0u);
     CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_odd, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* 1c) Fused RMSNorm/SwiGLU W4 G64 GEMV validation (bounds, K<=4096, gate/up ranges, 8B align, flags) */
+    DfmM4BufBinding f_ins[5] = {
+        make_binding(0u, 0u, 256u, 8192u),   /* X: K=128 -> 256B */
+        make_binding(1u, 0u, 256u, 8192u),   /* gamma: 256B */
+        make_binding(2u, 0u, 8192u, 16384u), /* W: 128 rows * 16 * 4 = 8192B */
+        make_binding(3u, 0u, 512u, 8192u),   /* S: 128 * 2 * 2 = 512B */
+        make_binding(4u, 0u, 512u, 8192u)    /* B: 512B */
+    };
+    DfmM4BufBinding f_outs[1] = { make_binding(5u, 0u, 128u, 8192u) }; /* out: N=64 -> 128B */
+
+    /* Valid RMS+GEMV (N=64, w_rows=64, K=128, gamma+bias) */
+    DfmM4Cmd cf_rms = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_RMS_BF16, 64u, 128u, 64u, 1u, 0u, 0u, 2u);
+    plen = pack_plan(plan, sizeof(plan), &cf_rms, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Reject K > 4096 for RMS fused */
+    DfmM4Cmd cf_bigk = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_RMS_BF16, 64u, 4160u, 64u, 1u, 0u, 0u, 2u);
+    plen = pack_plan(plan, sizeof(plan), &cf_bigk, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Reject misaligned gamma (offset 4, needs 8B) */
+    plen = pack_plan(plan, sizeof(plan), &cf_rms, 1u, 0u, 0u);
+    f_ins[1].base_offset = 4u;
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    f_ins[1].base_offset = 0u;
+
+    /* Reject donated aliasing x == out -> UNSUPPORTED */
+    DfmM4BufBinding f_outs_alias[1] = { f_ins[0] };
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs_alias, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+
+    /* Reject reserved flag bits or silu_on_up on RMS-only */
+    DfmM4Cmd cf_badfl = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_RMS_BF16, 64u, 128u, 64u, 1u, 0u, 0u, 1u);
+    plen = pack_plan(plan, sizeof(plan), &cf_badfl, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Valid SwiGLU-only (N=64, w_rows=128, gate_off=0, up_off=64) for K=128 and K=4160 (> 4096) */
+    DfmM4Cmd cf_sw = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_SWIGLU_F16, 64u, 128u, 128u, 0u, 0u, 64u, 1u);
+    plen = pack_plan(plan, sizeof(plan), &cf_sw, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    DfmM4BufBinding f_ins_bigk[5] = {
+        make_binding(0u, 0u, 4160u * 2u, 16384u),
+        make_binding(1u, 0u, 256u, 8192u),
+        make_binding(2u, 0u, 128u * (4160u / 8u) * 4u, 524288u),
+        make_binding(3u, 0u, 128u * (4160u / 64u) * 2u, 65536u),
+        make_binding(4u, 0u, 128u * (4160u / 64u) * 2u, 65536u)
+    };
+    DfmM4Cmd cf_sw_bigk = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_SWIGLU_BF16, 64u, 4160u, 128u, 1u, 0u, 64u, 0u);
+    plen = pack_plan(plan, sizeof(plan), &cf_sw_bigk, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins_bigk, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Reject non-zero reserved pad0/pad1 or unused RMS scalars on SwiGLU-only (107/108) */
+    {
+        M4QmmFusedParams pbad;
+        DfmM4Cmd ctmp;
+
+        ctmp = cf_sw;
+        memcpy(&pbad, ctmp.params, sizeof(pbad));
+        pbad.pad0 = 1u;
+        memcpy(ctmp.params, &pbad, sizeof(pbad));
+        plen = pack_plan(plan, sizeof(plan), &ctmp, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        ctmp = cf_sw;
+        memcpy(&pbad, ctmp.params, sizeof(pbad));
+        pbad.pad1 = 1u;
+        memcpy(ctmp.params, &pbad, sizeof(pbad));
+        plen = pack_plan(plan, sizeof(plan), &ctmp, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        ctmp = cf_sw;
+        memcpy(&pbad, ctmp.params, sizeof(pbad));
+        pbad.denom_bits = 0x3F800000u; /* unused denom must be 0 */
+        memcpy(ctmp.params, &pbad, sizeof(pbad));
+        plen = pack_plan(plan, sizeof(plan), &ctmp, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        ctmp = cf_sw;
+        memcpy(&pbad, ctmp.params, sizeof(pbad));
+        pbad.eps_bits = 0x3727C5ACu; /* unused eps must be 0 */
+        memcpy(ctmp.params, &pbad, sizeof(pbad));
+        plen = pack_plan(plan, sizeof(plan), &ctmp, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        ctmp = cf_sw;
+        memcpy(&pbad, ctmp.params, sizeof(pbad));
+        pbad.gamma_shift_bits = 0x80000000u; /* unused gamma_shift must be 0 */
+        memcpy(ctmp.params, &pbad, sizeof(pbad));
+        plen = pack_plan(plan, sizeof(plan), &ctmp, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
+    /* Reject RMS flags set on SwiGLU-only */
+    DfmM4Cmd cf_sw_bad = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_SWIGLU_F16, 64u, 128u, 128u, 0u, 0u, 64u, 2u);
+    plen = pack_plan(plan, sizeof(plan), &cf_sw_bad, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Valid RMS+SwiGLU (N=63 odd, w_rows=128, gate_off=64, up_off=0, weighted standard RMSNorm + silu_on_up) */
+    DfmM4Cmd cf_rsw = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_RMS_SWIGLU_BF16, 63u, 128u, 128u, 1u, 64u, 0u, 3u);
+    DfmM4BufBinding f_outs_odd[1] = { make_binding(5u, 0u, 126u, 8192u) };
+    plen = pack_plan(plan, sizeof(plan), &cf_rsw, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs_odd, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Reject symmetric (has_bias=0), cbg/unweighted flags, or non-zero gamma_shift on RMS-fused */
+    DfmM4Cmd cf_rsw_sym = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_RMS_SWIGLU_BF16, 64u, 128u, 128u, 0u, 0u, 64u, 2u);
+    plen = pack_plan(plan, sizeof(plan), &cf_rsw_sym, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    DfmM4Cmd cf_rms_cbg = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_RMS_BF16, 64u, 128u, 64u, 1u, 0u, 0u, 6u);
+    plen = pack_plan(plan, sizeof(plan), &cf_rms_cbg, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    DfmM4Cmd cf_rms_shift = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_RMS_BF16, 64u, 128u, 64u, 1u, 0u, 0u, 2u);
+    M4QmmFusedParams pshift;
+    memcpy(&pshift, cf_rms_shift.params, sizeof(pshift));
+    pshift.gamma_shift_bits = 0x3F800000u; /* 1.0f */
+    memcpy(cf_rms_shift.params, &pshift, sizeof(pshift));
+    plen = pack_plan(plan, sizeof(plan), &cf_rms_shift, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Reject -0.0 gamma_shift, invalid/subnormal denom (0/-0/subnormal/-1/Inf/NaN), invalid eps (-1/Inf/NaN), and non-zero pad on RMS-fused */
+    {
+        const uint32_t bad_denoms[7] = {
+            0x00000000u, 0x80000000u, 0x00000001u, 0x007FFFFFu,
+            0xBF800000u, 0x7F800000u, 0x7FC00000u
+        };
+        const uint32_t bad_eps[3] = { 0xBF800000u, 0x7F800000u, 0x7FC00000u };
+        M4QmmFusedParams pb;
+        DfmM4Cmd ct;
+
+        ct = cf_rms;
+        memcpy(&pb, ct.params, sizeof(pb));
+        pb.gamma_shift_bits = 0x80000000u; /* -0.0f */
+        memcpy(ct.params, &pb, sizeof(pb));
+        plen = pack_plan(plan, sizeof(plan), &ct, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        for (size_t di = 0; di < 7u; di++) {
+            ct = cf_rms;
+            memcpy(&pb, ct.params, sizeof(pb));
+            pb.denom_bits = bad_denoms[di];
+            memcpy(ct.params, &pb, sizeof(pb));
+            plen = pack_plan(plan, sizeof(plan), &ct, 1u, 0u, 0u);
+            CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        }
+
+        /* Smallest positive normal f32 denom (2^-126) is accepted */
+        ct = cf_rms;
+        memcpy(&pb, ct.params, sizeof(pb));
+        pb.denom_bits = 0x00800000u;
+        memcpy(ct.params, &pb, sizeof(pb));
+        plen = pack_plan(plan, sizeof(plan), &ct, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        for (size_t ei = 0; ei < 3u; ei++) {
+            ct = cf_rms;
+            memcpy(&pb, ct.params, sizeof(pb));
+            pb.eps_bits = bad_eps[ei];
+            memcpy(ct.params, &pb, sizeof(pb));
+            plen = pack_plan(plan, sizeof(plan), &ct, 1u, 0u, 0u);
+            CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        }
+
+        ct = cf_rms;
+        memcpy(&pb, ct.params, sizeof(pb));
+        pb.pad0 = 1u;
+        memcpy(ct.params, &pb, sizeof(pb));
+        plen = pack_plan(plan, sizeof(plan), &ct, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
+    /* Reject gate_off + N overflow / OOB > w_rows */
+    DfmM4Cmd cf_rsw_oob = make_qmm_fused_cmd(DFM_M4_K_QMM_W4_GEMV_G64_RMS_SWIGLU_BF16, 64u, 128u, 128u, 1u, 65u, 0u, 2u);
+    plen = pack_plan(plan, sizeof(plan), &cf_rsw_oob, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 5u, f_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* 2) STAGED64 requires exact tg = {32, 4, 1} and 8B align on X/out */
     DfmM4BufBinding st_ins[5] = {
@@ -1368,6 +1587,23 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
             ? 64u : gs_opts[rng_u32(3u)];
         p.has_bias = rng_u32(2u);
         p.epilogue = rng_u32(3u);
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_QMM_W4_GEMV_G64_FUSED) {
+        M4QmmFusedParams p;
+        memset(&p, 0, sizeof(p));
+        int has_rms = (m->aux0 == 0u || m->aux0 == 2u);
+        int has_swiglu = (m->aux0 == 1u || m->aux0 == 2u);
+        uint64_t rpt = (m->aux0 == 0u) ? 2u : 1u;
+        p.N = 1u + rng_u32(128u);
+        p.K = (1u + rng_u32(has_rms ? 64u : 96u)) * 64u;
+        p.w_rows = has_swiglu ? (p.N * 2u + rng_u32(8u)) : p.N;
+        p.has_bias = has_rms ? 1u : rng_u32(2u);
+        p.gate_off = has_swiglu ? (rng_u32(2u) ? 0u : p.N) : 0u;
+        p.up_off = has_swiglu ? (p.gate_off == 0u ? p.N : 0u) : 0u;
+        p.flags = (uint32_t)((has_swiglu ? rng_u32(2u) : 0u) | (has_rms ? 2u : 0u));
+        p.denom_bits = has_rms ? 0x43000000u : 0u;
+        c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, rpt);
+        c->grid[1] = 1u;
         memcpy(c->params, &p, sizeof(p));
     } else if (m->family == M4_FAM_SLICE_ND) {
         M4SliceNdParams p;

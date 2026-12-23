@@ -48,25 +48,13 @@ static void dfm_rms_norm_impl(
             regs4[count++] = v;
             sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
         }
-        sq = simd_sum(sq);
-        if (lid == 0u) sm_sq[sid] = sq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tot = simd_sum((lid < 8u) ? sm_sq[lid] : 0.0f);
-        float inv_rms = rsqrt(tot * (1.0f / denom) + eps);
+        float inv_rms = dfm_rms_norm_inv_rms_sg<8u>(sq, sm_sq, sid, lid, denom, eps);
 
         uint idx = 0u;
         for (uint c4 = tid; c4 < cols4; c4 += 256u) {
-            float4 nv = regs4[idx++] * inv_rms;
-            if (has_gamma) {
-                if (cbg) nv = float4(Vec4(nv));
-                float4 gv = float4(g4[c4]);
-                if (g_shift != 0.0f) {
-                    gv += g_shift;
-                    if (round_shift) gv = float4(Vec4(gv));
-                }
-                nv *= gv;
-            }
-            y4[c4] = Vec4(nv);
+            y4[c4] = dfm_rms_norm_apply_vec4<T>(
+                regs4[idx++], inv_rms, g4, c4, has_gamma, cbg, g_shift, round_shift
+            );
         }
         return;
     }

@@ -248,6 +248,52 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
       g * Nx.sigmoid(g) * u
     end
 
+    defn rms_qmm(x, gamma, qw) do
+      x |> rms_norm(gamma, eps: 1.0e-6) |> Quantization.matmul(qw)
+    end
+
+    defn rms_unweighted_qmm(x, qw) do
+      x |> rms_norm_no_weight(eps: 1.0e-6) |> Quantization.matmul(qw)
+    end
+
+    defn rms_cbg_shift_qmm(x, gamma, qw) do
+      t = Nx.type(x)
+      xf = Nx.as_type(x, :f32)
+      sq_mean = Nx.sum(xf * xf, axes: [-1], keep_axes: true) / Nx.axis_size(x, -1)
+      normed = Nx.as_type(xf * Nx.rsqrt(sq_mean + 1.0e-6), t)
+      scaled = normed * (gamma + Nx.tensor(1.0, type: t))
+      Quantization.matmul(scaled, qw)
+    end
+
+    defn qmm_swiglu(x, qw) do
+      Quantization.matmul(x, qw) |> split_swiglu()
+    end
+
+    defn qmm_swiglu_silu_on_up(x, qw) do
+      gu = Quantization.matmul(x, qw)
+      half = div(Nx.axis_size(gu, -1), 2)
+      g = Nx.slice_along_axis(gu, 0, half, axis: -1)
+      u = Nx.slice_along_axis(gu, half, half, axis: -1)
+      g * (u * Nx.sigmoid(u))
+    end
+
+    defn rms_qmm_swiglu(x, gamma, qw) do
+      x |> rms_norm(gamma, eps: 1.0e-6) |> Quantization.matmul(qw) |> split_swiglu()
+    end
+
+    defn rms_qmm_swiglu_swapped(x, gamma, qw) do
+      gu = x |> rms_norm(gamma, eps: 1.0e-6) |> Quantization.matmul(qw)
+      half = div(Nx.axis_size(gu, -1), 2)
+      u = Nx.slice_along_axis(gu, 0, half, axis: -1)
+      g = Nx.slice_along_axis(gu, half, half, axis: -1)
+      g * (u * Nx.sigmoid(u))
+    end
+
+    defn rms_qmm_multi_use(x, gamma, qw) do
+      n = rms_norm(x, gamma, eps: 1.0e-6)
+      {n, Quantization.matmul(n, qw)}
+    end
+
     defn dequant_table(qw) do
       Quantization.dequantize(qw)
     end
@@ -437,7 +483,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
     assert info.staged_w4_ok == true
     assert info.prefill_nax_ok == true
     assert info.apple10_nax == true
-    assert info.kernel_count == 105
+    assert info.kernel_count == 111
     assert info.metallib_bytes > 0
     info
   end
@@ -515,7 +561,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           end)
 
         assert out =~ "Metal 4 native bridge: enabled"
-        assert out =~ "105 kernels"
+        assert out =~ "111 kernels"
       end
     end
 
@@ -590,7 +636,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          enabled: true,
                          context_ready: false,
                          apple10_nax: true,
-                         kernel_count: 105,
+                         kernel_count: 111,
                          metallib_bytes: 65_536
                        }
                      end
@@ -679,7 +725,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          apple10_nax: true,
                          staged_w4_ok: false,
                          prefill_nax_ok: true,
-                         kernel_count: 105,
+                         kernel_count: 111,
                          metallib_bytes: 65_536
                        }
                      end
@@ -1122,6 +1168,343 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         qw_k0 = Quantization.new(w_k0, s_k0, b_k0, bits: 4, group_size: 64, mode: :affine)
         y_k0 = run_m4_native!(&Ops.qmm_plain/2, [x_k0, qw_k0])
         assert max_abs_diff(y_k0, Nx.broadcast(0.0, {16, 64})) == 0.0
+      end
+    end
+
+    @tag :gpu
+    test "fused RMSNorm prologue and SwiGLU epilogue W4 g64 GEMV kernels match unfused Metal 4 and Mojo" do
+      if metal4_test_enabled?() do
+        require_metal4!()
+        run_mojo? = System.get_env("MTL_SHADER_VALIDATION") != "1"
+
+        for dtype <- [:bf16, :f16], mode <- [:affine, :symmetric] do
+          # 1) RMSNorm + W4 g64 GEMV (odd N = 67, K = 256)
+          # Affine standard weighted RMSNorm fuses into opcodes 105/106; symmetric/unweighted/cbg cleanly stay unfused
+          x_f = rand_tensor({1, 256}, dtype, 1201, 0.4) |> to_gpu()
+
+          g_f =
+            rand_tensor({256}, dtype, 1202, 0.5)
+            |> Nx.add(Nx.tensor(1.0, type: dtype))
+            |> to_gpu()
+
+          qw_f =
+            quantize_weight(67, 256, dtype, seed: 1203, bits: 4, group_size: 64, mode: mode)
+            |> to_gpu()
+
+          {g_rms, _} = Dynamic.build_graph(&Ops.rms_qmm/3, [x_f, g_f, qw_f], device: :gpu)
+          {:ok, p_rms} = Metal4Plan.compile(g_rms)
+          {:ok, bin_rms, scr_rms} = Metal4Plan.encode(p_rms, {})
+
+          if mode == :affine do
+            assert plan_kernel_ids(bin_rms) == [if(dtype == :bf16, do: 105, else: 106)]
+            assert scr_rms == 0
+          else
+            refute Enum.any?(plan_kernel_ids(bin_rms), &(&1 in 105..110))
+          end
+
+          y_rms_m4 = run_m4_native!(&Ops.rms_qmm/3, [x_f, g_f, qw_f])
+          n_rms_unfused = run_m4_native!(&Ops.rms_norm_fn/2, [x_f, g_f])
+          y_rms_unfused = run_m4_native!(&Ops.qmm_plain/2, [n_rms_unfused, qw_f])
+          assert max_abs_diff(y_rms_m4, y_rms_unfused) <= tol_for(Nx.type(y_rms_m4))
+
+          if run_mojo? do
+            y_rms_mojo = compile_mojo(&Ops.rms_qmm/3, [x_f, g_f, qw_f]).(x_f, g_f, qw_f)
+            assert max_abs_diff(y_rms_m4, y_rms_mojo) <= tol_for(Nx.type(y_rms_m4))
+          end
+
+          # Unweighted RMSNorm + GEMV (has_gamma = false) cleanly stays unfused and exact
+          {g_unw, _} = Dynamic.build_graph(&Ops.rms_unweighted_qmm/2, [x_f, qw_f], device: :gpu)
+          {:ok, p_unw} = Metal4Plan.compile(g_unw)
+          {:ok, bin_unw, _scr_unw} = Metal4Plan.encode(p_unw, {})
+          refute Enum.any?(plan_kernel_ids(bin_unw), &(&1 in 105..110))
+
+          y_unw_m4 = run_m4_native!(&Ops.rms_unweighted_qmm/2, [x_f, qw_f])
+          n_unw_unfused = run_m4_native!(&Ops.rms_norm_unweighted_fn/1, [x_f])
+          y_unw_unfused = run_m4_native!(&Ops.qmm_plain/2, [n_unw_unfused, qw_f])
+          assert max_abs_diff(y_unw_m4, y_unw_unfused) <= tol_for(Nx.type(y_unw_m4))
+
+          if run_mojo? do
+            y_unw_mojo = compile_mojo(&Ops.rms_unweighted_qmm/2, [x_f, qw_f]).(x_f, qw_f)
+            assert max_abs_diff(y_unw_m4, y_unw_mojo) <= tol_for(Nx.type(y_unw_m4))
+          end
+
+          # cast_before_gamma + gamma_shift RMSNorm + GEMV cleanly stays unfused and exact
+          {g_cbg, _} =
+            Dynamic.build_graph(&Ops.rms_cbg_shift_qmm/3, [x_f, g_f, qw_f], device: :gpu)
+
+          {:ok, p_cbg} = Metal4Plan.compile(g_cbg)
+          {:ok, bin_cbg, _scr_cbg} = Metal4Plan.encode(p_cbg, {})
+          refute Enum.any?(plan_kernel_ids(bin_cbg), &(&1 in 105..110))
+
+          y_cbg_m4 = run_m4_native!(&Ops.rms_cbg_shift_qmm/3, [x_f, g_f, qw_f])
+
+          if run_mojo? do
+            y_cbg_mojo = compile_mojo(&Ops.rms_cbg_shift_qmm/3, [x_f, g_f, qw_f]).(x_f, g_f, qw_f)
+            assert max_abs_diff(y_cbg_m4, y_cbg_mojo) <= tol_for(Nx.type(y_cbg_m4))
+          end
+
+          # Negative-zero (-0.0), subnormal gamma_shift (1.0e-50 -> round_shift?), and subnormal/underflowing denom
+          # must NOT fuse into RMS+GEMV (stay unfused and valid)
+          if mode == :affine and dtype == :bf16 do
+            <<neg_zero::float-little-32>> = <<0x80000000::unsigned-little-32>>
+            {g_rms_base, _} = Dynamic.build_graph(&Ops.rms_qmm/3, [x_f, g_f, qw_f], device: :gpu)
+
+            for patch <- [
+                  %{gamma_shift: neg_zero},
+                  %{gamma_shift: 1.0e-50},
+                  %{denom: 1.0e-50},
+                  %{denom: 1.0e-40}
+                ] do
+              stages_patched =
+                Enum.map(g_rms_base.stages, fn
+                  {:rms_norm, st} -> {:rms_norm, Map.merge(st, patch)}
+                  other -> other
+                end)
+
+              g_patched = %{g_rms_base | stages: stages_patched}
+              {:ok, p_patched} = Metal4Plan.compile(g_patched)
+              {:ok, bin_patched, _scr_patched} = Metal4Plan.encode(p_patched, {})
+              refute Enum.any?(plan_kernel_ids(bin_patched), &(&1 in 105..110))
+            end
+          end
+
+          # 2) GEMV + Split-SwiGLU (odd half_N = 65 -> N = 130, K = 4096) fuses for BOTH affine & symmetric
+          x_sw = rand_tensor({1, 4096}, dtype, 1211, 0.05) |> to_gpu()
+
+          gamma_sw =
+            rand_tensor({4096}, dtype, 1212, 0.03)
+            |> Nx.add(Nx.tensor(0.05, type: dtype))
+            |> to_gpu()
+
+          qw_sw =
+            quantize_weight(130, 4096, dtype, seed: 1213, bits: 4, group_size: 64, mode: mode)
+            |> to_gpu()
+
+          {graph_sw, _} = Dynamic.build_graph(&Ops.qmm_swiglu/2, [x_sw, qw_sw], device: :gpu)
+          {:ok, p_sw} = Metal4Plan.compile(graph_sw)
+          {:ok, bin_sw, scr_sw} = Metal4Plan.encode(p_sw, {})
+          assert plan_kernel_ids(bin_sw) == [if(dtype == :bf16, do: 107, else: 108)]
+          assert scr_sw == 0
+
+          y_sw_m4 = run_m4_native!(&Ops.qmm_swiglu/2, [x_sw, qw_sw])
+          h_sw_unfused = run_m4_native!(&Ops.qmm_plain/2, [x_sw, qw_sw])
+          y_sw_unfused = run_m4_native!(&Ops.split_swiglu/1, [h_sw_unfused])
+          assert max_abs_diff(y_sw_m4, y_sw_unfused) == 0.0
+
+          y_swu_m4 = run_m4_native!(&Ops.qmm_swiglu_silu_on_up/2, [x_sw, qw_sw])
+
+          if run_mojo? do
+            y_sw_mojo = compile_mojo(&Ops.qmm_swiglu/2, [x_sw, qw_sw]).(x_sw, qw_sw)
+            assert max_abs_diff(y_sw_m4, y_sw_mojo) <= tol_for(Nx.type(y_sw_m4))
+
+            y_swu_mojo = compile_mojo(&Ops.qmm_swiglu_silu_on_up/2, [x_sw, qw_sw]).(x_sw, qw_sw)
+            assert max_abs_diff(y_swu_m4, y_swu_mojo) <= tol_for(Nx.type(y_swu_m4))
+          end
+
+          # 3) 3-way RMSNorm + GEMV + Split-SwiGLU (odd half_N = 65, K = 4096)
+          # Affine fuses all 3 into 109/110 (0 scratch); symmetric fuses GEMV+SwiGLU into 107/108
+          {g_rsw, _} =
+            Dynamic.build_graph(&Ops.rms_qmm_swiglu/3, [x_sw, gamma_sw, qw_sw], device: :gpu)
+
+          {:ok, p_rsw} = Metal4Plan.compile(g_rsw)
+          {:ok, bin_rsw, scr_rsw} = Metal4Plan.encode(p_rsw, {})
+
+          if mode == :affine do
+            assert plan_kernel_ids(bin_rsw) == [if(dtype == :bf16, do: 109, else: 110)]
+            assert scr_rsw == 0
+          else
+            assert List.last(plan_kernel_ids(bin_rsw)) == if(dtype == :bf16, do: 107, else: 108)
+          end
+
+          y_rsw_m4 = run_m4_native!(&Ops.rms_qmm_swiglu/3, [x_sw, gamma_sw, qw_sw])
+          n_rsw_unfused = run_m4_native!(&Ops.rms_norm_fn/2, [x_sw, gamma_sw])
+          h_rsw_unfused = run_m4_native!(&Ops.qmm_plain/2, [n_rsw_unfused, qw_sw])
+          y_rsw_unfused = run_m4_native!(&Ops.split_swiglu/1, [h_rsw_unfused])
+          assert max_abs_diff(y_rsw_m4, y_rsw_unfused) <= tol_for(Nx.type(y_rsw_m4))
+
+          {g_rsw2, _} =
+            Dynamic.build_graph(&Ops.rms_qmm_swiglu_swapped/3, [x_sw, gamma_sw, qw_sw],
+              device: :gpu
+            )
+
+          {:ok, p_rsw2} = Metal4Plan.compile(g_rsw2)
+          {:ok, bin_rsw2, scr_rsw2} = Metal4Plan.encode(p_rsw2, {})
+
+          if mode == :affine do
+            assert plan_kernel_ids(bin_rsw2) == [if(dtype == :bf16, do: 109, else: 110)]
+            assert scr_rsw2 == 0
+          else
+            assert List.last(plan_kernel_ids(bin_rsw2)) == if(dtype == :bf16, do: 107, else: 108)
+          end
+
+          y_rsw2_m4 = run_m4_native!(&Ops.rms_qmm_swiglu_swapped/3, [x_sw, gamma_sw, qw_sw])
+
+          if run_mojo? do
+            y_rsw_mojo =
+              compile_mojo(&Ops.rms_qmm_swiglu/3, [x_sw, gamma_sw, qw_sw]).(
+                x_sw,
+                gamma_sw,
+                qw_sw
+              )
+
+            assert max_abs_diff(y_rsw_m4, y_rsw_mojo) <= tol_for(Nx.type(y_rsw_m4))
+
+            y_rsw2_mojo =
+              compile_mojo(&Ops.rms_qmm_swiglu_swapped/3, [x_sw, gamma_sw, qw_sw]).(
+                x_sw,
+                gamma_sw,
+                qw_sw
+              )
+
+            assert max_abs_diff(y_rsw2_m4, y_rsw2_mojo) <= tol_for(Nx.type(y_rsw2_m4))
+          end
+        end
+
+        # 4) Safety guards: multi-consumer RMSNorm and donated x == out must refuse fusion cleanly on Metal 4
+        x_guard = rand_tensor({1, 128}, :bf16, 1251, 0.3) |> to_gpu()
+
+        g_guard =
+          rand_tensor({128}, :bf16, 1252, 0.3) |> Nx.add(Nx.tensor(1.0, type: :bf16)) |> to_gpu()
+
+        qw_sq = quantize_weight(128, 128, :bf16, seed: 1253, bits: 4, group_size: 64) |> to_gpu()
+
+        {g_multi, _} =
+          Dynamic.build_graph(&Ops.rms_qmm_multi_use/3, [x_guard, g_guard, qw_sq], device: :gpu)
+
+        {:ok, p_multi} = Metal4Plan.compile(g_multi)
+        {:ok, bin_multi, _} = Metal4Plan.encode(p_multi, {})
+        refute Enum.any?(plan_kernel_ids(bin_multi), &(&1 in 105..110))
+        {n_m4, y_m4} = run_m4_native!(&Ops.rms_qmm_multi_use/3, [x_guard, g_guard, qw_sq])
+
+        if run_mojo? do
+          {n_mj, y_mj} =
+            compile_mojo(&Ops.rms_qmm_multi_use/3, [x_guard, g_guard, qw_sq]).(
+              x_guard,
+              g_guard,
+              qw_sq
+            )
+
+          assert max_abs_diff(n_m4, n_mj) <= tol_for({:bf, 16})
+          assert max_abs_diff(y_m4, y_mj) <= tol_for({:bf, 16})
+        end
+
+        # Donated x ({1, 128}) -> out ({1, 128}) must refuse RMS+QMM fusion so MSL 5.2 aliasing stays valid natively
+        {g_don, _} =
+          Dynamic.build_graph(&Ops.rms_qmm/3, [Nx.donatable(x_guard), g_guard, qw_sq],
+            device: :gpu
+          )
+
+        {:ok, p_don} = Metal4Plan.compile(g_don)
+        {:ok, bin_don, _} = Metal4Plan.encode(p_don, {})
+        refute Enum.any?(plan_kernel_ids(bin_don), &(&1 in 105..110))
+
+        f_don =
+          DarkFlameMaster.compile(&Ops.rms_qmm/3, [Nx.donatable(x_guard), g_guard, qw_sq],
+            device: :gpu,
+            metal4_native: true
+          )
+
+        x_don_copy = rand_tensor({1, 128}, :bf16, 1251, 0.3) |> to_gpu()
+        y_don_m4 = f_don.(Nx.donatable(x_don_copy), g_guard, qw_sq)
+        assert max_abs_diff(y_don_m4, y_m4) <= tol_for({:bf, 16})
+
+        # Dynamic M graph must NOT fuse RMS+QMM when M is symbolic, and must run cleanly for both M=1 and M=4
+        x_dyn_spec = DarkFlameMaster.dyn({:m, 128}, :bf16)
+
+        {g_dyn, _} =
+          Dynamic.build_graph(&Ops.rms_qmm/3, [x_dyn_spec, g_guard, qw_sq], device: :gpu)
+
+        {:ok, p_dyn} = Metal4Plan.compile(g_dyn)
+        {:ok, bin_dyn4, _} = Metal4Plan.encode(p_dyn, {4})
+        refute Enum.any?(plan_kernel_ids(bin_dyn4), &(&1 in 105..110))
+
+        f_dyn =
+          DarkFlameMaster.compile(&Ops.rms_qmm/3, [x_dyn_spec, g_guard, qw_sq],
+            device: :gpu,
+            metal4_native: true
+          )
+
+        x_m4_dyn = rand_tensor({4, 128}, :bf16, 1261, 0.3) |> to_gpu()
+        y_d1 = f_dyn.(x_guard, g_guard, qw_sq)
+        y_d4 = f_dyn.(x_m4_dyn, g_guard, qw_sq)
+        assert max_abs_diff(y_d1, y_m4) <= tol_for({:bf, 16})
+
+        if run_mojo? do
+          y_d4_mj =
+            compile_mojo(&Ops.rms_qmm/3, [x_m4_dyn, g_guard, qw_sq]).(x_m4_dyn, g_guard, qw_sq)
+
+          assert max_abs_diff(y_d4, y_d4_mj) <= tol_for({:bf, 16})
+        end
+
+        # Extreme-scale overflow safety through fused GEMV+SwiGLU and RMSNorm+GEMV+SwiGLU
+        w_f_z =
+          Nx.tensor(List.duplicate([0x00000001 | List.duplicate(0, 7)], 4), type: :u32)
+          |> to_gpu()
+
+        s_f_z = Nx.broadcast(Nx.tensor(:math.pow(2.0, 60), type: :bf16), {4, 1}) |> to_gpu()
+        b_f_z = Nx.broadcast(Nx.tensor(-:math.pow(2.0, 60), type: :bf16), {4, 1}) |> to_gpu()
+        qw_f_z = Quantization.new(w_f_z, s_f_z, b_f_z, bits: 4, group_size: 64, mode: :affine)
+
+        x_f_big =
+          Nx.tensor([[:math.pow(2.0, 100) | List.duplicate(0.0, 63)]], type: :bf16) |> to_gpu()
+
+        y_fsw_z =
+          run_m4_native!(&Ops.qmm_swiglu/2, [x_f_big, qw_f_z])
+          |> Nx.backend_transfer(Nx.BinaryBackend)
+          |> Nx.as_type(:f32)
+          |> Nx.to_flat_list()
+
+        assert y_fsw_z == [0.0, 0.0]
+
+        # Unit-scale x + extreme gamma so RMSNorm stays finite (sq = 4.0, inv_rms ~= 4.0)
+        # and feeds [2^100, -2^-60, 0, ...] directly into fused W4 GEMV + SwiGLU (kernel 109)
+        x_rms_unit =
+          Nx.tensor([[1.0, 1.0, 1.0, 1.0 | List.duplicate(0.0, 60)]], type: :bf16) |> to_gpu()
+
+        g_rms_big =
+          Nx.tensor([:math.pow(2.0, 98), -:math.pow(2.0, -62) | List.duplicate(0.0, 62)],
+            type: :bf16
+          )
+          |> to_gpu()
+
+        {g_frsw_big, _} =
+          Dynamic.build_graph(&Ops.rms_qmm_swiglu/3, [x_rms_unit, g_rms_big, qw_f_z],
+            device: :gpu
+          )
+
+        {:ok, p_frsw_big} = Metal4Plan.compile(g_frsw_big)
+        {:ok, bin_frsw_big, scr_frsw_big} = Metal4Plan.encode(p_frsw_big, {})
+        assert plan_kernel_ids(bin_frsw_big) == [109]
+        assert scr_frsw_big == 0
+
+        n_rms_big = run_m4_native!(&Ops.rms_norm_fn/2, [x_rms_unit, g_rms_big])
+
+        [n0_big, n1_big | _] =
+          n_rms_big
+          |> Nx.backend_copy(Nx.BinaryBackend)
+          |> Nx.as_type(:f32)
+          |> Nx.to_flat_list()
+
+        assert_in_delta n0_big, :math.pow(2.0, 100), :math.pow(2.0, 94)
+        assert_in_delta n1_big, -:math.pow(2.0, -60), :math.pow(2.0, -66)
+
+        y_frsw_big = run_m4_native!(&Ops.rms_qmm_swiglu/3, [x_rms_unit, g_rms_big, qw_f_z])
+        h_frsw_unfused = run_m4_native!(&Ops.qmm_plain/2, [n_rms_big, qw_f_z])
+        y_frsw_unfused = run_m4_native!(&Ops.split_swiglu/1, [h_frsw_unfused])
+        assert max_abs_diff(y_frsw_big, y_frsw_unfused) <= tol_for({:bf, 16})
+
+        y_frsw_vals =
+          y_frsw_big
+          |> Nx.backend_transfer(Nx.BinaryBackend)
+          |> Nx.as_type(:f32)
+          |> Nx.to_flat_list()
+
+        expected_swiglu = 1.0 / (1.0 + :math.exp(-1.0))
+        assert length(y_frsw_vals) == 2
+
+        Enum.each(y_frsw_vals, fn v ->
+          assert is_float(v) and v > 0.7 and abs(v - expected_swiglu) <= tol_for({:bf, 16})
+        end)
       end
     end
 

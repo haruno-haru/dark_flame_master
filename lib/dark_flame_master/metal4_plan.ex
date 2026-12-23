@@ -147,6 +147,12 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_qmm_w4_gemv_g64x2_bf16_inplace 102
   @k_qmm_w4_gemv_g64x2_f16 103
   @k_qmm_w4_gemv_g64x2_f16_inplace 104
+  @k_qmm_w4_gemv_g64_rms_bf16 105
+  @k_qmm_w4_gemv_g64_rms_f16 106
+  @k_qmm_w4_gemv_g64_swiglu_bf16 107
+  @k_qmm_w4_gemv_g64_swiglu_f16 108
+  @k_qmm_w4_gemv_g64_rms_swiglu_bf16 109
+  @k_qmm_w4_gemv_g64_rms_swiglu_f16 110
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -278,7 +284,10 @@ defmodule DarkFlameMaster.Metal4Plan do
       if not all_outs_covered? do
         :unsupported
       else
-        {indexed_ops, jit_kernels} = index_jit_ops(all_ops)
+        fused_ops =
+          fuse_gemv_ops(all_ops, input_slots, output_primary, aliases, donated_by_out)
+
+        {indexed_ops, jit_kernels} = index_jit_ops(fused_ops)
 
         with {:ok, jit_refs, jit_metas} <- compile_jit_kernels(jit_kernels, opts, gpu_jit) do
           scratch_intervals =
@@ -371,6 +380,240 @@ defmodule DarkFlameMaster.Metal4Plan do
         acc
       end
     end)
+  end
+
+  ## General Decode GEMV Peephole Fusion (RMSNorm Prologue & Split-SwiGLU Epilogue)
+
+  defp fuse_gemv_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    output_roots =
+      output_primary
+      |> Map.keys()
+      |> MapSet.new(fn nid -> elem(Lower.resolve_alias_chain(nid, aliases), 0) end)
+
+    root_uses =
+      Enum.reduce(ops, %{}, fn op, acc ->
+        Enum.reduce(op_uses(op), acc, fn raw_nid, uacc ->
+          {root, _} = Lower.resolve_alias_chain(raw_nid, aliases)
+          Map.update(uacc, root, 1, &(&1 + 1))
+        end)
+      end)
+
+    donated_by_out_root =
+      Map.new(donated_by_out, fn {out_nid, in_root} ->
+        {out_root, _} = Lower.resolve_alias_chain(out_nid, aliases)
+        {out_root, in_root}
+      end)
+
+    fctx = %{
+      input_slots: input_slots,
+      output_primary: output_primary,
+      output_roots: output_roots,
+      root_uses: root_uses,
+      aliases: aliases,
+      donated_by_out: donated_by_out_root
+    }
+
+    do_fuse_gemv_ops(ops, fctx, [])
+  end
+
+  defp do_fuse_gemv_ops([], _fctx, acc), do: Enum.reverse(acc)
+
+  defp do_fuse_gemv_ops([{:rms_norm, r}, {:qmm, q}, {:split_swiglu, sw} | rest], fctx, acc) do
+    if eligible_qmm_g64_decode?(q) and
+         eligible_rms_prologue?(r, q, fctx) and
+         eligible_swiglu_epilogue?(q, sw, fctx) and
+         not donation_conflicts?(sw.out_id, [r.in_id, r.gamma_id, q.w_id, q.s_id, q.b_id], fctx) do
+      fused =
+        {:qmm_fused,
+         %{
+           mode: :rms_swiglu,
+           type: q.type,
+           x_id: r.in_id,
+           gamma_id: r.gamma_id,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           out_id: sw.out_id,
+           n: sw.dst_last,
+           k: q.k,
+           w_rows: q.n,
+           has_bias?: q.has_bias?,
+           gate_off: sw.gate_off,
+           up_off: sw.up_off,
+           silu_on_up?: sw.silu_on_up?,
+           cast_before_gamma?: r.cast_before_gamma?,
+           round_shift?: r.round_shift?,
+           eps: r.eps,
+           denom: r.denom,
+           gamma_shift: r.gamma_shift
+         }}
+
+      do_fuse_gemv_ops(rest, fctx, [fused | acc])
+    else
+      do_fuse_gemv_ops_pair_or_step(
+        {:rms_norm, r},
+        [{:qmm, q}, {:split_swiglu, sw} | rest],
+        fctx,
+        acc
+      )
+    end
+  end
+
+  defp do_fuse_gemv_ops([{:rms_norm, r}, {:qmm, q} | rest], fctx, acc) do
+    do_fuse_gemv_ops_pair_or_step({:rms_norm, r}, [{:qmm, q} | rest], fctx, acc)
+  end
+
+  defp do_fuse_gemv_ops([{:qmm, q}, {:split_swiglu, sw} | rest], fctx, acc) do
+    if eligible_qmm_g64_decode?(q) and
+         eligible_swiglu_epilogue?(q, sw, fctx) and
+         aligned8_static?(q.x_id, fctx.aliases) and
+         not donation_conflicts?(sw.out_id, [q.x_id, q.w_id, q.s_id, q.b_id], fctx) do
+      fused =
+        {:qmm_fused,
+         %{
+           mode: :swiglu,
+           type: q.type,
+           x_id: q.x_id,
+           gamma_id: nil,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           out_id: sw.out_id,
+           n: sw.dst_last,
+           k: q.k,
+           w_rows: q.n,
+           has_bias?: q.has_bias?,
+           gate_off: sw.gate_off,
+           up_off: sw.up_off,
+           silu_on_up?: sw.silu_on_up?,
+           cast_before_gamma?: false,
+           round_shift?: false,
+           eps: 0.0,
+           denom: 0.0,
+           gamma_shift: 0.0
+         }}
+
+      do_fuse_gemv_ops(rest, fctx, [fused | acc])
+    else
+      do_fuse_gemv_ops([{:split_swiglu, sw} | rest], fctx, [{:qmm, q} | acc])
+    end
+  end
+
+  defp do_fuse_gemv_ops([op | rest], fctx, acc) do
+    do_fuse_gemv_ops(rest, fctx, [op | acc])
+  end
+
+  defp do_fuse_gemv_ops_pair_or_step({:rms_norm, r}, [{:qmm, q} | rest], fctx, acc) do
+    if eligible_qmm_g64_decode?(q) and
+         ceil_div(q.n, 2) * 128 <= @max_u32 and
+         eligible_rms_prologue?(r, q, fctx) and
+         not donation_conflicts?(q.out_id, [r.in_id, r.gamma_id, q.w_id, q.s_id, q.b_id], fctx) do
+      fused =
+        {:qmm_fused,
+         %{
+           mode: :rms,
+           type: q.type,
+           x_id: r.in_id,
+           gamma_id: r.gamma_id,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           out_id: q.out_id,
+           n: q.n,
+           k: q.k,
+           w_rows: q.n,
+           has_bias?: q.has_bias?,
+           gate_off: 0,
+           up_off: 0,
+           silu_on_up?: false,
+           cast_before_gamma?: r.cast_before_gamma?,
+           round_shift?: r.round_shift?,
+           eps: r.eps,
+           denom: r.denom,
+           gamma_shift: r.gamma_shift
+         }}
+
+      do_fuse_gemv_ops(rest, fctx, [fused | acc])
+    else
+      do_fuse_gemv_ops([{:qmm, q} | rest], fctx, [{:rms_norm, r} | acc])
+    end
+  end
+
+  defp eligible_qmm_g64_decode?(q) do
+    q.type in [{:bf, 16}, {:f, 16}] and
+      q.bits == 4 and
+      q.group_size == 64 and
+      is_nil(q.res_id) and
+      SymDim.static_eq?(q.m, 1) and
+      SymDim.static_int?(q.k) and q.k > 0 and rem(q.k, 64) == 0 and
+      SymDim.static_int?(q.n) and q.n > 0
+  end
+
+  defp eligible_rms_prologue?(r, q, fctx) do
+    q.has_bias? and
+      r.type == q.type and
+      not is_nil(r.gamma_id) and
+      not r.cast_before_gamma? and
+      not r.round_shift? and
+      is_number(r.gamma_shift) and
+      r.gamma_shift == 0 and
+      <<r.gamma_shift * 1.0::float-little-64>> == <<0::64>> and
+      SymDim.static_eq?(r.rows, 1) and
+      SymDim.static_int?(r.cols) and r.cols == q.k and r.cols <= 4096 and
+      f32_pos_normal?(r.denom) and
+      f32_nonneg_finite?(r.eps) and
+      scratch_single_use?(r.out_id, fctx) and
+      same_root_zero_off?(q.x_id, r.out_id, fctx.aliases) and
+      aligned8_static?(r.in_id, fctx.aliases) and
+      aligned8_static?(r.gamma_id, fctx.aliases)
+  end
+
+  defp eligible_swiglu_epilogue?(q, sw, fctx) do
+    sw.type == q.type and
+      SymDim.static_eq?(sw.rows, 1) and
+      SymDim.static_int?(sw.src_last) and sw.src_last == q.n and
+      SymDim.static_int?(sw.dst_last) and sw.dst_last > 0 and sw.dst_last * 128 <= @max_u32 and
+      SymDim.static_int?(sw.gate_off) and sw.gate_off >= 0 and sw.gate_off + sw.dst_last <= q.n and
+      SymDim.static_int?(sw.up_off) and sw.up_off >= 0 and sw.up_off + sw.dst_last <= q.n and
+      scratch_single_use?(q.out_id, fctx) and
+      same_root_zero_off?(sw.src_id, q.out_id, fctx.aliases)
+  end
+
+  defp scratch_single_use?(nid, fctx) do
+    not Map.has_key?(fctx.input_slots, nid) and
+      not Map.has_key?(fctx.output_primary, nid) and
+      not MapSet.member?(fctx.output_roots, nid) and
+      not Map.has_key?(fctx.aliases, nid) and
+      Map.get(fctx.root_uses, nid, 0) == 1
+  end
+
+  defp same_root_zero_off?(consumer_nid, producer_out_id, aliases) do
+    {root, off} = Lower.resolve_alias_chain(consumer_nid, aliases)
+    root == producer_out_id and SymDim.static_eq?(off, 0)
+  end
+
+  defp aligned8_static?(nid, aliases) do
+    {_root, off} = Lower.resolve_alias_chain(nid, aliases)
+    SymDim.static_int?(off) and rem(off, 8) == 0
+  end
+
+  defp donation_conflicts?(out_id, read_ids, fctx) do
+    {out_root, _} = Lower.resolve_alias_chain(out_id, fctx.aliases)
+
+    case Map.get(fctx.donated_by_out, out_root) do
+      nil ->
+        false
+
+      donated_in_root ->
+        Enum.any?(read_ids, fn rid ->
+          if is_nil(rid) do
+            false
+          else
+            {rroot, _} = Lower.resolve_alias_chain(rid, fctx.aliases)
+            rroot == donated_in_root
+          end
+        end)
+    end
   end
 
   defp index_jit_ops(ops) do
@@ -469,6 +712,7 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   defp op_defs({:rms_norm, s}), do: [s.out_id]
   defp op_defs({:qmm, s}), do: [s.out_id]
+  defp op_defs({:qmm_fused, s}), do: [s.out_id]
   defp op_defs({:quant_dequant, s}), do: [s.out_id]
   defp op_defs({:gemm, s}), do: [s.out_id]
 
@@ -494,6 +738,10 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   defp op_uses({:rms_norm, s}), do: Enum.reject([s.in_id, s.gamma_id], &is_nil/1)
   defp op_uses({:qmm, s}), do: Enum.reject([s.x_id, s.w_id, s.s_id, s.b_id, s.res_id], &is_nil/1)
+
+  defp op_uses({:qmm_fused, s}),
+    do: Enum.reject([s.x_id, s.gamma_id, s.w_id, s.s_id, s.b_id], &is_nil/1)
+
   defp op_uses({:quant_dequant, s}), do: Enum.reject([s.w_id, s.s_id, s.b_id], &is_nil/1)
   defp op_uses({:gemm, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
 
@@ -878,6 +1126,80 @@ defmodule DarkFlameMaster.Metal4Plan do
       else
         [pack_cmd(kid, @no_inplace, @no_alias, @no_alias, 0, grid, tg, args, params)]
       end
+    end
+  end
+
+  defp encode_op({:qmm_fused, s}, ctx) do
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    w_rows = eval_dim(s.w_rows, ctx.dims)
+
+    if n <= 0 or k <= 0 do
+      []
+    else
+      x_arg = resolve_buf(s.x_id, @arg_read, ctx)
+      has_gamma? = s.gamma_id != nil
+      gamma_arg = if(has_gamma?, do: resolve_buf(s.gamma_id, @arg_read, ctx), else: null_arg())
+
+      if rem(arg_offset(x_arg), 8) != 0 or (has_gamma? and rem(arg_offset(gamma_arg), 8) != 0) do
+        throw(:metal4_encode_unsupported)
+      end
+
+      {kid, rpt} =
+        case {s.mode, s.type} do
+          {:rms, {:bf, 16}} -> {@k_qmm_w4_gemv_g64_rms_bf16, 2}
+          {:rms, {:f, 16}} -> {@k_qmm_w4_gemv_g64_rms_f16, 2}
+          {:swiglu, {:bf, 16}} -> {@k_qmm_w4_gemv_g64_swiglu_bf16, 1}
+          {:swiglu, {:f, 16}} -> {@k_qmm_w4_gemv_g64_swiglu_f16, 1}
+          {:rms_swiglu, {:bf, 16}} -> {@k_qmm_w4_gemv_g64_rms_swiglu_bf16, 1}
+          {:rms_swiglu, {:f, 16}} -> {@k_qmm_w4_gemv_g64_rms_swiglu_f16, 1}
+        end
+
+      args = [
+        x_arg,
+        gamma_arg,
+        resolve_buf(s.w_id, @arg_read, ctx),
+        resolve_buf(s.s_id, @arg_read, ctx),
+        if(s.b_id, do: resolve_buf(s.b_id, @arg_read, ctx), else: null_arg()),
+        resolve_buf(s.out_id, @arg_write, ctx)
+      ]
+
+      flags =
+        bit(s.silu_on_up?, 0) |||
+          bit(has_gamma?, 1) |||
+          bit(s.cast_before_gamma?, 2) |||
+          bit(s.round_shift?, 3)
+
+      {eps_u32, denom_u32, gshift_u32} =
+        if s.mode == :swiglu do
+          {0, 0, 0}
+        else
+          {f32_bits(s.eps), f32_bits(s.denom), f32_bits(s.gamma_shift)}
+        end
+
+      params =
+        <<u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+          u32!(w_rows)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
+          u32!(s.gate_off)::unsigned-little-32, u32!(s.up_off)::unsigned-little-32,
+          u32!(flags)::unsigned-little-32, eps_u32::unsigned-little-32,
+          denom_u32::unsigned-little-32, gshift_u32::unsigned-little-32, 0::unsigned-little-32,
+          0::unsigned-little-32>>
+
+      gx = ceil_div(n, rpt)
+
+      [
+        pack_cmd(
+          kid,
+          @no_inplace,
+          @no_alias,
+          @no_alias,
+          0,
+          {gx, 1, 1},
+          {128, 1, 1},
+          args,
+          params
+        )
+      ]
     end
   end
 
@@ -2364,6 +2686,38 @@ defmodule DarkFlameMaster.Metal4Plan do
   end
 
   defp f32_bits(_), do: throw(:metal4_encode_unsupported)
+
+  defp f32_pos_normal?(val) when is_number(val) do
+    f = val * 1.0
+
+    if abs(f) <= @f32_max do
+      <<bits::unsigned-little-32>> = <<f::float-little-32>>
+      (bits &&& 0x80000000) == 0 and (bits &&& 0x7F800000) not in [0, 0x7F800000]
+    else
+      false
+    end
+  rescue
+    ArithmeticError -> false
+  end
+
+  defp f32_pos_normal?(_), do: false
+
+  defp f32_nonneg_finite?(val) when is_number(val) do
+    f = val * 1.0
+
+    if f >= 0.0 and abs(f) <= @f32_max do
+      <<bits::unsigned-little-32>> = <<f::float-little-32>>
+
+      (bits &&& 0x7F800000) != 0x7F800000 and
+        ((bits &&& 0x80000000) == 0 or (bits &&& 0x7FFFFFFF) == 0)
+    else
+      false
+    end
+  rescue
+    ArithmeticError -> false
+  end
+
+  defp f32_nonneg_finite?(_), do: false
 
   @doc false
   def quantize_const_f32_bits(val, {:bf, 16}) when is_integer(val), do: bf16_bits_from_int(val)

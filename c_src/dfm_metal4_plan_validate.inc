@@ -131,7 +131,15 @@ static const char *const kKernelNames[DFM_M4_KERNEL_COUNT] = {
     "dfm_m4_qmm_w4_gemv_g64x2_bf16",
     "dfm_m4_qmm_w4_gemv_g64x2_bf16_inplace",
     "dfm_m4_qmm_w4_gemv_g64x2_f16",
-    "dfm_m4_qmm_w4_gemv_g64x2_f16_inplace"
+    "dfm_m4_qmm_w4_gemv_g64x2_f16_inplace",
+
+    /* 105..110: Fused RMSNorm prologue and/or Split-SwiGLU epilogue W4 g64 decode GEMV */
+    "dfm_m4_qmm_w4_gemv_g64_rms_bf16",
+    "dfm_m4_qmm_w4_gemv_g64_rms_f16",
+    "dfm_m4_qmm_w4_gemv_g64_swiglu_bf16",
+    "dfm_m4_qmm_w4_gemv_g64_swiglu_f16",
+    "dfm_m4_qmm_w4_gemv_g64_rms_swiglu_bf16",
+    "dfm_m4_qmm_w4_gemv_g64_rms_swiglu_f16"
 };
 
 /* Mirror of shader POD parameter structs for exact pre-encode validation. */
@@ -225,6 +233,10 @@ typedef struct {
     uint32_t outer_size, red_size, in_dtype, out_dtype, is_min, tie_high, num_splits, pad1;
 } M4ArgReduceParams;
 
+typedef struct {
+    uint32_t N, K, w_rows, has_bias, gate_off, up_off, flags, eps_bits, denom_bits, gamma_shift_bits, pad0, pad1;
+} M4QmmFusedParams;
+
 _Static_assert(sizeof(M4QmmParams) == 32, "M4QmmParams size mismatch");
 _Static_assert(sizeof(M4GemmParams) == 32, "M4GemmParams size mismatch");
 _Static_assert(sizeof(M4RmsNormParams) == 32, "M4RmsNormParams size mismatch");
@@ -243,6 +255,7 @@ _Static_assert(sizeof(M4ElemBinaryParams) == 32, "M4ElemBinaryParams size mismat
 _Static_assert(sizeof(M4ElemUnaryParams) == 16, "M4ElemUnaryParams size mismatch");
 _Static_assert(sizeof(M4CastParams) == 16, "M4CastParams size mismatch");
 _Static_assert(sizeof(M4ArgReduceParams) == 32, "M4ArgReduceParams size mismatch");
+_Static_assert(sizeof(M4QmmFusedParams) == 48, "M4QmmFusedParams size mismatch");
 
 typedef enum {
     M4_FAM_QMM_W4_GEMV = 0,
@@ -252,6 +265,7 @@ typedef enum {
     M4_FAM_QMM_W4_STAGED64,
     M4_FAM_QMM_W4_GEMV_G64,
     M4_FAM_QMM_W4_GEMV_G64X2,
+    M4_FAM_QMM_W4_GEMV_G64_FUSED,
     M4_FAM_GEMM,
     M4_FAM_RMS_NORM,
     M4_FAM_QKV_POST,
@@ -639,6 +653,33 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.alias_b = 5u;
             m.write_mask = (uint16_t)(1u << 5);
             return m;
+        case DFM_M4_K_QMM_W4_GEMV_G64_RMS_BF16:
+        case DFM_M4_K_QMM_W4_GEMV_G64_RMS_F16:
+            m.family = M4_FAM_QMM_W4_GEMV_G64_FUSED;
+            m.nargs = 6u;
+            m.params_len = sizeof(M4QmmFusedParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 5);
+            m.aux0 = 0u; /* RMSNorm + GEMV */
+            return m;
+        case DFM_M4_K_QMM_W4_GEMV_G64_SWIGLU_BF16:
+        case DFM_M4_K_QMM_W4_GEMV_G64_SWIGLU_F16:
+            m.family = M4_FAM_QMM_W4_GEMV_G64_FUSED;
+            m.nargs = 6u;
+            m.params_len = sizeof(M4QmmFusedParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 5);
+            m.aux0 = 1u; /* GEMV + SwiGLU */
+            return m;
+        case DFM_M4_K_QMM_W4_GEMV_G64_RMS_SWIGLU_BF16:
+        case DFM_M4_K_QMM_W4_GEMV_G64_RMS_SWIGLU_F16:
+            m.family = M4_FAM_QMM_W4_GEMV_G64_FUSED;
+            m.nargs = 6u;
+            m.params_len = sizeof(M4QmmFusedParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 5);
+            m.aux0 = 2u; /* RMSNorm + GEMV + SwiGLU */
+            return m;
         default:
             return m;
     }
@@ -870,6 +911,16 @@ static int dfm_m4_rset_add(M4RangeSet *rs, uint64_t s, uint64_t e) {
     return 1;
 }
 
+static inline int dfm_m4_f32_is_pos_finite(uint32_t bits) {
+    uint32_t exp = bits & 0x7F800000u;
+    return ((bits & 0x80000000u) == 0u) && (exp != 0u) && (exp != 0x7F800000u);
+}
+
+static inline int dfm_m4_f32_is_nonneg_finite(uint32_t bits) {
+    return ((bits & 0x7F800000u) != 0x7F800000u) &&
+           (((bits & 0x80000000u) == 0u) || ((bits & 0x7FFFFFFFu) == 0u));
+}
+
 static inline int dfm_m4_need_buf(const DfmM4ResolvedArg *ra, uint64_t req_bytes, uint64_t align_bytes) {
     if (req_bytes == 0u) return 1;
     if (ra->is_null || ra->length < req_bytes) return 0;
@@ -1032,6 +1083,78 @@ static int32_t dfm_m4_validate_kernel_params(
             }
             full_wmask |= (uint16_t)(1u << 5);
             out_write_bytes[5] = req;
+            break;
+        }
+        case M4_FAM_QMM_W4_GEMV_G64_FUSED: {
+            M4QmmFusedParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            int has_rms = (meta->aux0 == 0u || meta->aux0 == 2u);
+            int has_swiglu = (meta->aux0 == 1u || meta->aux0 == 2u);
+            uint64_t rpt = (meta->aux0 == 0u) ? 2u : 1u;
+            if (tg_total != 128u || p.N == 0u || p.K == 0u || (p.K % 64u) != 0u ||
+                p.w_rows == 0u || p.has_bias > 1u || (p.flags & ~0xFu) != 0u ||
+                p.pad0 != 0u || p.pad1 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (has_rms) {
+                if (p.K > 4096u || p.has_bias != 1u || (p.flags & 0xEu) != 2u ||
+                    p.gamma_shift_bits != 0u ||
+                    !dfm_m4_f32_is_pos_finite(p.denom_bits) ||
+                    !dfm_m4_f32_is_nonneg_finite(p.eps_bits)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            } else {
+                if ((p.flags & 0xEu) != 0u || p.eps_bits != 0u ||
+                    p.denom_bits != 0u || p.gamma_shift_bits != 0u) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            }
+            if (has_swiglu) {
+                uint64_t g_end = 0u, u_end = 0u;
+                if (!dfm_m4_add_u64(p.gate_off, p.N, &g_end) || g_end > p.w_rows ||
+                    !dfm_m4_add_u64(p.up_off, p.N, &u_end) || u_end > p.w_rows) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            } else {
+                if ((p.flags & 1u) != 0u || p.gate_off != 0u || p.up_off != 0u || p.w_rows != p.N) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            }
+            uint64_t gx_need = dfm_m4_ceil_div_u64(p.N, rpt);
+            if (cmd->grid[0] != gx_need || cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t x_req = 0u, w_req = 0u, s_req = 0u, out_req = 0u;
+            if (!dfm_m4_mul_u64(p.K, eb, &x_req) || !dfm_m4_need_buf(&rargs[0], x_req, 8u)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (has_rms && (p.flags & 2u) != 0u) {
+                if (!dfm_m4_need_buf(&rargs[1], x_req, 8u)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 1);
+                out_read_bytes[1] = x_req;
+            }
+            if (!dfm_m4_mul3_u64(p.w_rows, p.K / 8u, 4u, &w_req) ||
+                !dfm_m4_need_buf(&rargs[2], w_req, 16u)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (!dfm_m4_mul3_u64(p.w_rows, p.K / 64u, eb, &s_req) ||
+                !dfm_m4_need_buf(&rargs[3], s_req, eb)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (p.has_bias) {
+                if (!dfm_m4_need_buf(&rargs[4], s_req, eb)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 4);
+                out_read_bytes[4] = s_req;
+            }
+            if (!dfm_m4_mul_u64(p.N, eb, &out_req) || !dfm_m4_need_buf(&rargs[5], out_req, eb)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 2) | (1u << 3));
+            out_read_bytes[0] = x_req;
+            out_read_bytes[2] = w_req;
+            out_read_bytes[3] = s_req;
+            full_wmask |= (uint16_t)(1u << 5);
+            out_write_bytes[5] = out_req;
             break;
         }
         case M4_FAM_GEMM: {

@@ -218,6 +218,21 @@ struct ArgReduceParams {
     uint pad1;
 };
 
+struct QmmFusedParams {
+    uint N;                /* output width: full N (rms) or dst_last (swiglu) */
+    uint K;                /* reduction dim (K > 0, K % 64 == 0; K <= 4096 when rms) */
+    uint w_rows;           /* total rows in packed weight matrix */
+    uint has_bias;         /* 0: symmetric, 1: affine */
+    uint gate_off;         /* gate row offset (0 when not swiglu) */
+    uint up_off;           /* up row offset (0 when not swiglu) */
+    uint flags;            /* bit0:silu_on_up, bit1:has_gamma, bit2:cast_before_gamma, bit3:round_shift */
+    uint eps_bits;         /* f32 bits of RMSNorm eps */
+    uint denom_bits;       /* f32 bits of RMSNorm denom */
+    uint gamma_shift_bits; /* f32 bits of RMSNorm gamma_shift */
+    uint pad0;
+    uint pad1;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)
@@ -281,6 +296,48 @@ static inline float dfm_scale_exp2_f32(float x, float d_log2) {
         return ((x * s) * s) * s;
     }
     return 0.0f;
+}
+
+/* Shared RMSNorm reduction and gamma-application helpers (used by norm_rope and qmm_gemv). */
+template <uint NSG>
+static inline float dfm_rms_norm_inv_rms_sg(
+    float local_sq,
+    threadgroup float *sm_sq,
+    uint sid,
+    uint lid,
+    float denom,
+    float eps
+) {
+    float sq = simd_sum(local_sq);
+    if (lid == 0u) sm_sq[sid] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = simd_sum((lid < NSG) ? sm_sq[lid] : 0.0f);
+    return rsqrt(tot * (1.0f / denom) + eps);
+}
+
+template <typename T>
+static inline vec<T, 4> dfm_rms_norm_apply_vec4(
+    float4 v,
+    float inv_rms,
+    const device vec<T, 4> *g4,
+    uint c4,
+    bool has_gamma,
+    bool cbg,
+    float g_shift,
+    bool round_shift
+) {
+    using Vec4 = vec<T, 4>;
+    float4 nv = v * inv_rms;
+    if (has_gamma) {
+        if (cbg) nv = float4(Vec4(nv));
+        float4 gv = float4(g4[c4]);
+        if (g_shift != 0.0f) {
+            gv += g_shift;
+            if (round_shift) gv = float4(Vec4(gv));
+        }
+        nv *= gv;
+    }
+    return Vec4(nv);
 }
 
 #endif /* DFM_M4_COMMON_H */

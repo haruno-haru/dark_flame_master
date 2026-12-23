@@ -846,3 +846,365 @@ kernel void dfm_m4_qmm_w4_gemv_g64x2_##SFX##_inplace(                           
 
 DEFINE_W4_GEMV_G64X2(bf16, bfloat)
 DEFINE_W4_GEMV_G64X2(f16,  half)
+
+/* =========================================================================
+ * Fused RMSNorm Prologue and/or Split-SwiGLU Epilogue W4 g64 Decode GEMV
+ * ========================================================================= */
+
+template <typename T>
+static void dfm_qmm_w4_gemv_g64_rms_impl(
+    const device T *x_raw,
+    const device T *gamma,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    device T *out,
+    constant QmmFusedParams &p,
+    threadgroup float *sm_sq,
+    threadgroup float *sm_acc,
+    uint tgid_x,
+    uint tid,
+    uint sid,
+    uint lid
+) {
+    uint r0 = tgid_x * 2u;
+    if (r0 >= p.N) return;
+
+    bool has_r1 = (r0 + 1u < p.N);
+    uint r1 = has_r1 ? (r0 + 1u) : r0;
+    uint K = p.K;
+    uint k_quads = K >> 5;
+    uint num_groups = K >> 6;
+    uint k_words = K >> 3;
+    float eps = as_type<float>(p.eps_bits);
+    float denom = as_type<float>(p.denom_bits);
+
+    bool active_k = (tid < k_quads);
+    uint g_idx = tid >> 1;
+
+    /* Issue cold-DRAM weight & metadata loads before the RMSNorm reduction barrier. */
+    uint4 wd0 = uint4(0u), wd1 = uint4(0u);
+    float sc0 = 0.0f, bi0 = 0.0f, sc1 = 0.0f, bi1 = 0.0f;
+    if (active_k) {
+        wd0 = reinterpret_cast<const device uint4 *>(w_packed + ulong(r0) * k_words)[tid];
+        sc0 = float(scales[ulong(r0) * num_groups + g_idx]);
+        bi0 = float(biases[ulong(r0) * num_groups + g_idx]);
+        wd1 = reinterpret_cast<const device uint4 *>(w_packed + ulong(r1) * k_words)[tid];
+        sc1 = float(scales[ulong(r1) * num_groups + g_idx]);
+        bi1 = float(biases[ulong(r1) * num_groups + g_idx]);
+    }
+
+    using Vec4 = vec<T, 4>;
+    const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x_raw);
+    const device Vec4 *g4 = reinterpret_cast<const device Vec4 *>(gamma);
+
+    float4 xv0 = float4(0.0f), xv1 = float4(0.0f), xv2 = float4(0.0f), xv3 = float4(0.0f);
+    float4 xv4 = float4(0.0f), xv5 = float4(0.0f), xv6 = float4(0.0f), xv7 = float4(0.0f);
+    float sq = 0.0f;
+    if (active_k) {
+        uint xb = tid << 3;
+        xv0 = float4(x4[xb + 0u]); sq = fma(xv0.x, xv0.x, fma(xv0.y, xv0.y, fma(xv0.z, xv0.z, fma(xv0.w, xv0.w, sq))));
+        xv1 = float4(x4[xb + 1u]); sq = fma(xv1.x, xv1.x, fma(xv1.y, xv1.y, fma(xv1.z, xv1.z, fma(xv1.w, xv1.w, sq))));
+        xv2 = float4(x4[xb + 2u]); sq = fma(xv2.x, xv2.x, fma(xv2.y, xv2.y, fma(xv2.z, xv2.z, fma(xv2.w, xv2.w, sq))));
+        xv3 = float4(x4[xb + 3u]); sq = fma(xv3.x, xv3.x, fma(xv3.y, xv3.y, fma(xv3.z, xv3.z, fma(xv3.w, xv3.w, sq))));
+        xv4 = float4(x4[xb + 4u]); sq = fma(xv4.x, xv4.x, fma(xv4.y, xv4.y, fma(xv4.z, xv4.z, fma(xv4.w, xv4.w, sq))));
+        xv5 = float4(x4[xb + 5u]); sq = fma(xv5.x, xv5.x, fma(xv5.y, xv5.y, fma(xv5.z, xv5.z, fma(xv5.w, xv5.w, sq))));
+        xv6 = float4(x4[xb + 6u]); sq = fma(xv6.x, xv6.x, fma(xv6.y, xv6.y, fma(xv6.z, xv6.z, fma(xv6.w, xv6.w, sq))));
+        xv7 = float4(x4[xb + 7u]); sq = fma(xv7.x, xv7.x, fma(xv7.y, xv7.y, fma(xv7.z, xv7.z, fma(xv7.w, xv7.w, sq))));
+    }
+    float inv_rms = dfm_rms_norm_inv_rms_sg<4u>(sq, sm_sq, sid, lid, denom, eps);
+
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    if (active_k) {
+        uint xb = tid << 3;
+        xv0 = float4(Vec4((xv0 * inv_rms) * float4(g4[xb + 0u])));
+        xv1 = float4(Vec4((xv1 * inv_rms) * float4(g4[xb + 1u])));
+        xv2 = float4(Vec4((xv2 * inv_rms) * float4(g4[xb + 2u])));
+        xv3 = float4(Vec4((xv3 * inv_rms) * float4(g4[xb + 3u])));
+        xv4 = float4(Vec4((xv4 * inv_rms) * float4(g4[xb + 4u])));
+        xv5 = float4(Vec4((xv5 * inv_rms) * float4(g4[xb + 5u])));
+        xv6 = float4(Vec4((xv6 * inv_rms) * float4(g4[xb + 6u])));
+        xv7 = float4(Vec4((xv7 * inv_rms) * float4(g4[xb + 7u])));
+        float4 a0 = dfm_w4_step_aff_exact(wd0, sc0, bi0, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, float4(0.0f));
+        s0 = (a0.x + a0.y) + (a0.z + a0.w);
+        float4 a1 = dfm_w4_step_aff_exact(wd1, sc1, bi1, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, float4(0.0f));
+        s1 = (a1.x + a1.y) + (a1.z + a1.w);
+    }
+
+    float v0 = simd_sum(s0);
+    float v1 = simd_sum(s1);
+    if (lid == 0u) {
+        sm_acc[sid * 2u] = v0;
+        sm_acc[sid * 2u + 1u] = v1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sid == 0u && lid < 2u) {
+        if (lid == 0u || has_r1) {
+            float acc = (sm_acc[lid] + sm_acc[2u + lid]) + (sm_acc[4u + lid] + sm_acc[6u + lid]);
+            out[r0 + lid] = T(acc);
+        }
+    }
+}
+
+template <typename T>
+static void dfm_qmm_w4_gemv_g64_swiglu_impl(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    device T *out,
+    constant QmmFusedParams &p,
+    threadgroup float *sm_acc,
+    uint tgid_x,
+    uint sid,
+    uint lid
+) {
+    uint ji = tgid_x;
+    if (ji >= p.N) return;
+
+    uint K = p.K;
+    uint k_quads = K >> 5;
+    uint num_groups = K >> 6;
+    uint k_words = K >> 3;
+    bool has_bias = (p.has_bias != 0u);
+    bool silu_on_up = (p.flags & 1u) != 0u;
+    uint rg = p.gate_off + ji;
+    uint ru = p.up_off + ji;
+
+    const device uint4 *wg = reinterpret_cast<const device uint4 *>(w_packed + ulong(rg) * k_words);
+    const device uint4 *wu = reinterpret_cast<const device uint4 *>(w_packed + ulong(ru) * k_words);
+    const device T *sg = scales + ulong(rg) * num_groups;
+    const device T *su = scales + ulong(ru) * num_groups;
+    const device T *bg = has_bias ? (biases + ulong(rg) * num_groups) : sg;
+    const device T *bu = has_bias ? (biases + ulong(ru) * num_groups) : su;
+    using Vec4 = vec<T, 4>;
+    const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x);
+
+    float4 ag = float4(0.0f);
+    float4 au = float4(0.0f);
+    if (has_bias) {
+        for (uint q = sid * 32u + lid; q < k_quads; q += 128u) {
+            uint g = q >> 1;
+            uint xb = q << 3;
+            uint4 wdg = wg[q];
+            float scg = float(sg[g]);
+            float big = float(bg[g]);
+            uint4 wdu = wu[q];
+            float scu = float(su[g]);
+            float biu = float(bu[g]);
+            float4 xv0 = float4(x4[xb + 0u]);
+            float4 xv1 = float4(x4[xb + 1u]);
+            float4 xv2 = float4(x4[xb + 2u]);
+            float4 xv3 = float4(x4[xb + 3u]);
+            float4 xv4 = float4(x4[xb + 4u]);
+            float4 xv5 = float4(x4[xb + 5u]);
+            float4 xv6 = float4(x4[xb + 6u]);
+            float4 xv7 = float4(x4[xb + 7u]);
+            ag = dfm_w4_step_aff_exact(wdg, scg, big, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, ag);
+            au = dfm_w4_step_aff_exact(wdu, scu, biu, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, au);
+        }
+    } else {
+        for (uint q = sid * 32u + lid; q < k_quads; q += 128u) {
+            uint g = q >> 1;
+            uint xb = q << 3;
+            uint4 wdg = wg[q];
+            float scg = float(sg[g]);
+            uint4 wdu = wu[q];
+            float scu = float(su[g]);
+            float4 xv0 = float4(x4[xb + 0u]);
+            float4 xv1 = float4(x4[xb + 1u]);
+            float4 xv2 = float4(x4[xb + 2u]);
+            float4 xv3 = float4(x4[xb + 3u]);
+            float4 xv4 = float4(x4[xb + 4u]);
+            float4 xv5 = float4(x4[xb + 5u]);
+            float4 xv6 = float4(x4[xb + 6u]);
+            float4 xv7 = float4(x4[xb + 7u]);
+            ag = dfm_w4_step_sym_exact(wdg, scg, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, ag);
+            au = dfm_w4_step_sym_exact(wdu, scu, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, au);
+        }
+    }
+
+    float vg = simd_sum((ag.x + ag.y) + (ag.z + ag.w));
+    float vu = simd_sum((au.x + au.y) + (au.z + au.w));
+    if (lid == 0u) {
+        sm_acc[sid * 2u] = vg;
+        sm_acc[sid * 2u + 1u] = vu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sid == 0u && lid == 0u) {
+        float gsum = (sm_acc[0u] + sm_acc[2u]) + (sm_acc[4u] + sm_acc[6u]);
+        float usum = (sm_acc[1u] + sm_acc[3u]) + (sm_acc[5u] + sm_acc[7u]);
+        float gf = float(T(gsum));
+        float uf = float(T(usum));
+        float act = silu_on_up
+            ? (gf * (uf / (1.0f + exp(-uf))))
+            : ((gf / (1.0f + exp(-gf))) * uf);
+        out[ji] = T(act);
+    }
+}
+
+template <typename T>
+static void dfm_qmm_w4_gemv_g64_rms_swiglu_impl(
+    const device T *x_raw,
+    const device T *gamma,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    device T *out,
+    constant QmmFusedParams &p,
+    threadgroup float *sm_sq,
+    threadgroup float *sm_acc,
+    uint tgid_x,
+    uint tid,
+    uint sid,
+    uint lid
+) {
+    uint ji = tgid_x;
+    if (ji >= p.N) return;
+
+    uint K = p.K;
+    uint k_quads = K >> 5;
+    uint num_groups = K >> 6;
+    uint k_words = K >> 3;
+    bool silu_on_up = (p.flags & 1u) != 0u;
+    float eps = as_type<float>(p.eps_bits);
+    float denom = as_type<float>(p.denom_bits);
+
+    uint rg = p.gate_off + ji;
+    uint ru = p.up_off + ji;
+    bool active_k = (tid < k_quads);
+    uint g_idx = tid >> 1;
+
+    /* Issue gate & up cold-DRAM weight loads before the RMSNorm barrier. */
+    uint4 wdg = uint4(0u), wdu = uint4(0u);
+    float scg = 0.0f, big = 0.0f, scu = 0.0f, biu = 0.0f;
+    if (active_k) {
+        wdg = reinterpret_cast<const device uint4 *>(w_packed + ulong(rg) * k_words)[tid];
+        scg = float(scales[ulong(rg) * num_groups + g_idx]);
+        big = float(biases[ulong(rg) * num_groups + g_idx]);
+        wdu = reinterpret_cast<const device uint4 *>(w_packed + ulong(ru) * k_words)[tid];
+        scu = float(scales[ulong(ru) * num_groups + g_idx]);
+        biu = float(biases[ulong(ru) * num_groups + g_idx]);
+    }
+
+    using Vec4 = vec<T, 4>;
+    const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x_raw);
+    const device Vec4 *g4 = reinterpret_cast<const device Vec4 *>(gamma);
+
+    float4 xv0 = float4(0.0f), xv1 = float4(0.0f), xv2 = float4(0.0f), xv3 = float4(0.0f);
+    float4 xv4 = float4(0.0f), xv5 = float4(0.0f), xv6 = float4(0.0f), xv7 = float4(0.0f);
+    float sq = 0.0f;
+    if (active_k) {
+        uint xb = tid << 3;
+        xv0 = float4(x4[xb + 0u]); sq = fma(xv0.x, xv0.x, fma(xv0.y, xv0.y, fma(xv0.z, xv0.z, fma(xv0.w, xv0.w, sq))));
+        xv1 = float4(x4[xb + 1u]); sq = fma(xv1.x, xv1.x, fma(xv1.y, xv1.y, fma(xv1.z, xv1.z, fma(xv1.w, xv1.w, sq))));
+        xv2 = float4(x4[xb + 2u]); sq = fma(xv2.x, xv2.x, fma(xv2.y, xv2.y, fma(xv2.z, xv2.z, fma(xv2.w, xv2.w, sq))));
+        xv3 = float4(x4[xb + 3u]); sq = fma(xv3.x, xv3.x, fma(xv3.y, xv3.y, fma(xv3.z, xv3.z, fma(xv3.w, xv3.w, sq))));
+        xv4 = float4(x4[xb + 4u]); sq = fma(xv4.x, xv4.x, fma(xv4.y, xv4.y, fma(xv4.z, xv4.z, fma(xv4.w, xv4.w, sq))));
+        xv5 = float4(x4[xb + 5u]); sq = fma(xv5.x, xv5.x, fma(xv5.y, xv5.y, fma(xv5.z, xv5.z, fma(xv5.w, xv5.w, sq))));
+        xv6 = float4(x4[xb + 6u]); sq = fma(xv6.x, xv6.x, fma(xv6.y, xv6.y, fma(xv6.z, xv6.z, fma(xv6.w, xv6.w, sq))));
+        xv7 = float4(x4[xb + 7u]); sq = fma(xv7.x, xv7.x, fma(xv7.y, xv7.y, fma(xv7.z, xv7.z, fma(xv7.w, xv7.w, sq))));
+    }
+    float inv_rms = dfm_rms_norm_inv_rms_sg<4u>(sq, sm_sq, sid, lid, denom, eps);
+
+    float sg = 0.0f;
+    float su = 0.0f;
+    if (active_k) {
+        uint xb = tid << 3;
+        xv0 = float4(Vec4((xv0 * inv_rms) * float4(g4[xb + 0u])));
+        xv1 = float4(Vec4((xv1 * inv_rms) * float4(g4[xb + 1u])));
+        xv2 = float4(Vec4((xv2 * inv_rms) * float4(g4[xb + 2u])));
+        xv3 = float4(Vec4((xv3 * inv_rms) * float4(g4[xb + 3u])));
+        xv4 = float4(Vec4((xv4 * inv_rms) * float4(g4[xb + 4u])));
+        xv5 = float4(Vec4((xv5 * inv_rms) * float4(g4[xb + 5u])));
+        xv6 = float4(Vec4((xv6 * inv_rms) * float4(g4[xb + 6u])));
+        xv7 = float4(Vec4((xv7 * inv_rms) * float4(g4[xb + 7u])));
+        float4 ag = dfm_w4_step_aff_exact(wdg, scg, big, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, float4(0.0f));
+        sg = (ag.x + ag.y) + (ag.z + ag.w);
+        float4 au = dfm_w4_step_aff_exact(wdu, scu, biu, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, float4(0.0f));
+        su = (au.x + au.y) + (au.z + au.w);
+    }
+
+    float vg = simd_sum(sg);
+    float vu = simd_sum(su);
+    if (lid == 0u) {
+        sm_acc[sid * 2u] = vg;
+        sm_acc[sid * 2u + 1u] = vu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sid == 0u && lid == 0u) {
+        float gsum = (sm_acc[0u] + sm_acc[2u]) + (sm_acc[4u] + sm_acc[6u]);
+        float usum = (sm_acc[1u] + sm_acc[3u]) + (sm_acc[5u] + sm_acc[7u]);
+        float gf = float(T(gsum));
+        float uf = float(T(usum));
+        float act = silu_on_up
+            ? (gf * (uf / (1.0f + exp(-uf))))
+            : ((gf / (1.0f + exp(-gf))) * uf);
+        out[ji] = T(act);
+    }
+}
+
+#define DEFINE_W4_GEMV_G64_FUSED(SFX, T)                                                  \
+kernel void dfm_m4_qmm_w4_gemv_g64_rms_##SFX(                                             \
+    const device T *x [[buffer(0)]],                                                      \
+    const device T *gamma [[buffer(1)]],                                                  \
+    const device uint *w [[buffer(2)]],                                                   \
+    const device T *s [[buffer(3)]],                                                      \
+    const device T *b [[buffer(4)]],                                                      \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmFusedParams &p [[buffer(6)]],                                             \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup float sm_sq[4];                                                           \
+    threadgroup float sm_acc[8];                                                          \
+    dfm_qmm_w4_gemv_g64_rms_impl<T>(                                                      \
+        x, gamma, w, s, b, out, p, sm_sq, sm_acc, tgid_x, tid, sid, lid                   \
+    );                                                                                    \
+}                                                                                         \
+kernel void dfm_m4_qmm_w4_gemv_g64_swiglu_##SFX(                                          \
+    const device T *x [[buffer(0)]],                                                      \
+    const device T *gamma [[buffer(1)]],                                                  \
+    const device uint *w [[buffer(2)]],                                                   \
+    const device T *s [[buffer(3)]],                                                      \
+    const device T *b [[buffer(4)]],                                                      \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmFusedParams &p [[buffer(6)]],                                             \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    (void)gamma;                                                                          \
+    threadgroup float sm_acc[8];                                                          \
+    dfm_qmm_w4_gemv_g64_swiglu_impl<T>(                                                   \
+        x, w, s, b, out, p, sm_acc, tgid_x, sid, lid                                      \
+    );                                                                                    \
+}                                                                                         \
+kernel void dfm_m4_qmm_w4_gemv_g64_rms_swiglu_##SFX(                                      \
+    const device T *x [[buffer(0)]],                                                      \
+    const device T *gamma [[buffer(1)]],                                                  \
+    const device uint *w [[buffer(2)]],                                                   \
+    const device T *s [[buffer(3)]],                                                      \
+    const device T *b [[buffer(4)]],                                                      \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmFusedParams &p [[buffer(6)]],                                             \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup float sm_sq[4];                                                           \
+    threadgroup float sm_acc[8];                                                          \
+    dfm_qmm_w4_gemv_g64_rms_swiglu_impl<T>(                                               \
+        x, gamma, w, s, b, out, p, sm_sq, sm_acc, tgid_x, tid, sid, lid                   \
+    );                                                                                    \
+}
+
+DEFINE_W4_GEMV_G64_FUSED(bf16, bfloat)
+DEFINE_W4_GEMV_G64_FUSED(f16,  half)
