@@ -162,6 +162,12 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_rms_norm_ex_f16_inplace 117
   @k_rms_norm_ex_f32 118
   @k_rms_norm_ex_f32_inplace 119
+  @k_gated_delta_step_bf16 120
+  @k_gated_delta_step_f16 121
+  @k_gated_delta_step_f32 122
+  @k_gated_delta_packed_bf16 123
+  @k_gated_delta_packed_f16 124
+  @k_gated_delta_packed_f32 125
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -744,6 +750,7 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_defs({:inplace_elem_binary_group, s}), do: Enum.map(s.entries, & &1.out_id)
   defp op_defs({:causal_depthwise_conv1d, s}), do: [s.y_id, s.state_out_id]
   defp op_defs({:rms_norm_ex, s}), do: [s.out_id]
+  defp op_defs({:gated_delta_step, s}), do: [s.y_id, s.state_out_id]
   defp op_defs({:jit, s}), do: s.out_ids
   defp op_defs({:copy_to_out, _src, _slot, _b}), do: []
   defp op_defs({:copy_out_to_out, _s1, _s2, _b}), do: []
@@ -801,6 +808,23 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   defp op_uses({:rms_norm_ex, s}),
     do: Enum.reject([s.in_id, s.gamma_id, s.gate_id, s.res_id], &is_nil/1)
+
+  defp op_uses({:gated_delta_step, s}),
+    do:
+      Enum.reject(
+        [
+          s.q_id,
+          s.k_id,
+          s.v_id,
+          s.g_or_a_id,
+          s.beta_or_b_id,
+          s.a_log_id,
+          s.dt_bias_id,
+          s.mask_id,
+          s.state_in_id
+        ],
+        &is_nil/1
+      )
 
   defp op_uses({:jit, s}), do: s.in_ids
   defp op_uses({:copy_to_out, src, _slot, _b}), do: [src]
@@ -2252,6 +2276,109 @@ defmodule DarkFlameMaster.Metal4Plan do
           params
         )
       ]
+    end
+  end
+
+  defp encode_op({:gated_delta_step, s}, ctx) do
+    b = eval_dim(s.b, ctx.dims)
+    t = eval_dim(s.t, ctx.dims)
+    hk = eval_dim(s.hk, ctx.dims)
+    hv = eval_dim(s.hv, ctx.dims)
+    dk = eval_dim(s.dk, ctx.dims)
+    dv = eval_dim(s.dv, ctx.dims)
+
+    copy_cmds = encode_state_init_copies([{s.state_in_id, s.state_out_id, s.state_bytes}], ctx)
+
+    if b <= 0 or t <= 0 or hk <= 0 or hv <= 0 or dk <= 0 or dv <= 0 do
+      copy_cmds
+    else
+      if rem(hv, hk) != 0 or dk < 32 or dk > 512 or rem(dk, 32) != 0 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      has_mask? = s.mask_id != nil
+      # Decode (T < 4) is DRAM-bandwidth bound on state_rw: 1 SG/row coalesced float4
+      # reads 4 cache lines/SG instead of 32 strided lines. Prefill (T >= 4) is register-
+      # compute bound and packs 8 rows/SG (32 f32 state regs/lane).
+      packed? = t >= 4 and dk == 128 and rem(dv, 8) == 0 and not has_mask?
+
+      kid =
+        case {packed?, s.type} do
+          {true, {:bf, 16}} -> @k_gated_delta_packed_bf16
+          {true, {:f, 16}} -> @k_gated_delta_packed_f16
+          {true, {:f, 32}} -> @k_gated_delta_packed_f32
+          {false, {:bf, 16}} -> @k_gated_delta_step_bf16
+          {false, {:f, 16}} -> @k_gated_delta_step_f16
+          {false, {:f, 32}} -> @k_gated_delta_step_f32
+        end
+
+      {qk_rms_eps_u32, q_scale_u32, k_scale_u32} =
+        if s.normalize_qk? do
+          inv_scale = :math.pow(dk * 1.0, -0.5)
+
+          {:ok, k_scale_bits} =
+            case quantize_const_f32_bits(inv_scale, s.type) do
+              {:ok, bits} -> {:ok, bits}
+              :unsupported -> throw(:metal4_encode_unsupported)
+            end
+
+          {f32_bits(s.eps / (dk * 1.0)), f32_bits(1.0 / (dk * 1.0)), k_scale_bits}
+        else
+          {0, 0, 0}
+        end
+
+      flags =
+        bit(s.normalize_qk?, 0) |||
+          bit(s.decay_from_a?, 1) |||
+          bit(s.beta_from_b?, 2) |||
+          bit(s.beta_is_f32?, 3) |||
+          bit(s.alog_is_f32?, 4) |||
+          bit(has_mask?, 5) |||
+          bit(packed?, 6)
+
+      args = [
+        resolve_buf(s.q_id, @arg_read, ctx),
+        resolve_buf(s.k_id, @arg_read, ctx),
+        resolve_buf(s.v_id, @arg_read, ctx),
+        resolve_buf(s.g_or_a_id, @arg_read, ctx),
+        resolve_buf(s.beta_or_b_id, @arg_read, ctx),
+        if(s.a_log_id, do: resolve_buf(s.a_log_id, @arg_read, ctx), else: null_arg()),
+        if(s.dt_bias_id, do: resolve_buf(s.dt_bias_id, @arg_read, ctx), else: null_arg()),
+        if(has_mask?, do: resolve_buf(s.mask_id, @arg_read, ctx), else: null_arg()),
+        resolve_state_rw_arg(s.state_out_id, ctx),
+        resolve_buf(s.y_id, @arg_write, ctx)
+      ]
+
+      params =
+        <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32, u32!(hk)::unsigned-little-32,
+          u32!(hv)::unsigned-little-32, u32!(dk)::unsigned-little-32,
+          u32!(dv)::unsigned-little-32, u32!(flags)::unsigned-little-32,
+          qk_rms_eps_u32::unsigned-little-32, q_scale_u32::unsigned-little-32,
+          k_scale_u32::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+
+      bhv = u32!(b * hv)
+
+      {gx, tg_x} =
+        if packed? do
+          {ceil_div(div(dv, 8), 2), 64}
+        else
+          {ceil_div(dv, 4), 128}
+        end
+
+      gd_cmd =
+        pack_cmd(
+          kid,
+          @no_inplace,
+          @no_alias,
+          @no_alias,
+          0,
+          {gx, bhv, 1},
+          {tg_x, 1, 1},
+          args,
+          params
+        )
+
+      copy_cmds ++ [gd_cmd]
     end
   end
 

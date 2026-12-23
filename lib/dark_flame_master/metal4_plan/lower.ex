@@ -805,6 +805,115 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     end
   end
 
+  defp lower_builtin_stage(
+         :gated_delta,
+         %{
+           mode: mode,
+           normalize_qk?: norm_qk?,
+           eps: eps,
+           beta_is_f32?: beta_is_f32?,
+           alog_is_f32?: alog_is_f32?,
+           has_mask?: has_mask?
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when mode in [:direct, :from_ab] and is_boolean(norm_qk?) and is_number(eps) and
+              is_boolean(beta_is_f32?) and is_boolean(alog_is_f32?) and is_boolean(has_mask?) do
+    {expected_in, state_in_idx} =
+      case mode do
+        :direct -> {6 + if(has_mask?, do: 1, else: 0), 5}
+        :from_ab -> {8 + if(has_mask?, do: 1, else: 0), 7}
+      end
+
+    expected_in_place = [{1, state_in_idx, :strict}]
+
+    with true <- length(st.inputs) == expected_in,
+         [y_id, st_out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         ^expected_in_place <- Map.get(st.spec, :in_place, []) do
+      {q_id, k_id, v_id, g_or_a_id, beta_or_b_id, a_log_id, dt_bias_id, st_in_id, mask_id} =
+        case {mode, st.inputs} do
+          {:direct, [q, k, v, g, beta, st_in]} ->
+            {q, k, v, g, beta, nil, nil, st_in, nil}
+
+          {:direct, [q, k, v, g, beta, st_in, mask]} ->
+            {q, k, v, g, beta, nil, nil, st_in, mask}
+
+          {:from_ab, [q, k, v, a, b_in, a_log, dt_bias, st_in]} ->
+            {q, k, v, a, b_in, a_log, dt_bias, st_in, nil}
+
+          {:from_ab, [q, k, v, a, b_in, a_log, dt_bias, st_in, mask]} ->
+            {q, k, v, a, b_in, a_log, dt_bias, st_in, mask}
+        end
+
+      q_node = Map.fetch!(all_nodes, q_id)
+      k_node = Map.fetch!(all_nodes, k_id)
+      v_node = Map.fetch!(all_nodes, v_id)
+      st_in_node = Map.fetch!(all_nodes, st_in_id)
+      y_node = Map.fetch!(all_nodes, y_id)
+      st_out_node = Map.fetch!(all_nodes, st_out_id)
+
+      valid? =
+        q_node.type in @float_types and
+          k_node.type == q_node.type and
+          v_node.type == q_node.type and
+          y_node.type == q_node.type and
+          st_in_node.type == {:f, 32} and
+          st_out_node.type == {:f, 32} and
+          tuple_size(q_node.shape) == 4 and
+          tuple_size(v_node.shape) == 4 and
+          k_node.shape == q_node.shape and
+          y_node.shape == v_node.shape and
+          st_out_node.shape == st_in_node.shape and
+          (is_nil(mask_id) or Map.fetch!(all_nodes, mask_id).type == {:u, 8})
+
+      if valid? do
+        {b_dim, t_dim, hk_dim, dk_dim} = q_node.shape
+        {_bv, _tv, hv_dim, dv_dim} = v_node.shape
+        state_bytes = SymDim.mul(Types.shape_size(st_in_node.shape), 4)
+
+        {:ops,
+         [
+           {:gated_delta_step,
+            %{
+              q_id: q_id,
+              k_id: k_id,
+              v_id: v_id,
+              g_or_a_id: g_or_a_id,
+              beta_or_b_id: beta_or_b_id,
+              a_log_id: a_log_id,
+              dt_bias_id: dt_bias_id,
+              mask_id: mask_id,
+              state_in_id: st_in_id,
+              state_out_id: st_out_id,
+              y_id: y_id,
+              type: q_node.type,
+              b: b_dim,
+              t: t_dim,
+              hk: hk_dim,
+              hv: hv_dim,
+              dk: dk_dim,
+              dv: dv_dim,
+              state_bytes: state_bytes,
+              normalize_qk?: norm_qk?,
+              eps: eps * 1.0,
+              decay_from_a?: mode == :from_ab,
+              beta_from_b?: mode == :from_ab,
+              beta_is_f32?: beta_is_f32?,
+              alog_is_f32?: alog_is_f32?
+            }}
+         ]}
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
   defp lower_builtin_stage(_kind, _attrs, _st, _all_nodes, _aliases, _input_slots),
     do: :unsupported
 

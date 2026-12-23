@@ -296,7 +296,7 @@ static DfmM4Cmd make_qmm_fused_cmd(
 
 static void test_kernel_metadata_table(void) {
     CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
-    uint8_t fam_seen[M4_FAM_RMS_NORM_EX + 1];
+    uint8_t fam_seen[M4_FAM_GATED_DELTA_STEP + 1];
     memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
@@ -306,7 +306,7 @@ static void test_kernel_metadata_table(void) {
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
         CHECK(m.family != M4_FAM_UNKNOWN);
-        CHECK((unsigned)m.family <= (unsigned)M4_FAM_RMS_NORM_EX);
+        CHECK((unsigned)m.family <= (unsigned)M4_FAM_GATED_DELTA_STEP);
         fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
@@ -321,7 +321,7 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
-    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_RMS_NORM_EX; f++) {
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_GATED_DELTA_STEP; f++) {
         CHECK(fam_seen[f] == 1u);
     }
     uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
@@ -353,7 +353,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
 
     M4KernelFamily bad_fams[] = {
         M4_FAM_UNKNOWN,
-        (M4KernelFamily)(M4_FAM_RMS_NORM_EX + 1),
+        (M4KernelFamily)(M4_FAM_GATED_DELTA_STEP + 1),
         (M4KernelFamily)999,
         (M4KernelFamily)-1
     };
@@ -1756,6 +1756,28 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         c->grid[0] = p.rows * ng;
         c->grid[1] = 1u;
         memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_GATED_DELTA_STEP) {
+        M4GatedDeltaParams p;
+        memset(&p, 0, sizeof(p));
+        uint32_t dks[3] = { 32u, 64u, 128u };
+        p.b = 1u + rng_u32(2u);
+        p.t = 1u + rng_u32(4u);
+        p.hk = 1u + rng_u32(2u);
+        p.hv = p.hk * (1u + rng_u32(2u));
+        p.dk = dks[rng_u32(3u)];
+        p.dv = (1u + rng_u32(2u)) * 8u;
+        p.flags = rng_u32(128u);
+        if (m->aux0 != 0u) p.flags |= 64u; else p.flags &= ~64u;
+        if ((p.flags & 1u) != 0u) {
+            p.qk_rms_eps_bits = 0x358637BDu;
+            p.q_scale_bits = 0x3C000000u;
+            p.k_scale_bits = 0x3DB50000u;
+        }
+        int packed = (p.flags & 64u) != 0u;
+        c->tg[0] = packed ? 64u : 128u;
+        c->grid[0] = packed ? (uint32_t)dfm_m4_ceil_div_u64(p.dv / 8u, 2u) : (uint32_t)dfm_m4_ceil_div_u64(p.dv, 4u);
+        c->grid[1] = p.b * p.hv;
+        memcpy(c->params, &p, sizeof(p));
     }
 }
 
@@ -2184,6 +2206,105 @@ static void test_conv1d_and_rms_norm_ex_validation(void) {
     printf("PASS: test_conv1d_and_rms_norm_ex_validation\n");
 }
 
+static void test_gated_delta_validation(void) {
+    DfmM4Ctx ctx;
+    init_fake_ctx(&ctx);
+    uint8_t plan[sizeof(DfmM4PlanHdr) + 2u * sizeof(DfmM4Cmd)];
+
+    /* B=1, T=2, Hk=2, Hv=4, Dk=128, Dv=16, bf16, packed + from_ab + normalize_qk */
+    uint64_t qk_b = 1u * 2u * 2u * 128u * 2u;   /* 1024 */
+    uint64_t vy_b = 1u * 2u * 4u * 16u * 2u;    /* 256 */
+    uint64_t ab_b = 1u * 2u * 4u * 2u;          /* 16 */
+    uint64_t hv_b = 4u * 2u;                    /* 8 */
+    uint64_t st_b = 1u * 4u * 16u * 128u * 4u;  /* 32768 */
+
+    DfmM4BufBinding ins[8] = {
+        make_binding(0u, 0u, qk_b, 4096u),
+        make_binding(1u, 0u, qk_b, 4096u),
+        make_binding(2u, 0u, vy_b, 4096u),
+        make_binding(3u, 0u, ab_b, 4096u),
+        make_binding(4u, 0u, ab_b, 4096u),
+        make_binding(5u, 0u, hv_b, 4096u),
+        make_binding(6u, 0u, hv_b, 4096u),
+        make_binding(7u, 0u, st_b, 65536u)
+    };
+    DfmM4BufBinding outs[2] = {
+        make_binding(8u, 0u, vy_b, 4096u),
+        make_binding(9u, 0u, st_b, 65536u)
+    };
+    DfmM4Cmd cmds[2];
+    cmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 7u, 0u, DFM_M4_SPACE_OUT, 1u, 0u, st_b, 1);
+    memset(&cmds[1], 0, sizeof(cmds[1]));
+    cmds[1].kernel_id = DFM_M4_K_GATED_DELTA_PACKED_BF16;
+    cmds[1].kernel_inplace = 0xFFFFu;
+    cmds[1].nargs = 10u;
+    cmds[1].params_len = sizeof(M4GatedDeltaParams);
+    cmds[1].alias_a = 0xFFu;
+    cmds[1].alias_b = 0xFFu;
+    cmds[1].grid[0] = 1u; cmds[1].grid[1] = 4u; cmds[1].grid[2] = 1u;
+    cmds[1].tg[0] = 64u; cmds[1].tg[1] = 1u; cmds[1].tg[2] = 1u;
+    cmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, qk_b);
+    cmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, qk_b);
+    cmds[1].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, vy_b);
+    cmds[1].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, ab_b);
+    cmds[1].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, ab_b);
+    cmds[1].args[5] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 5u, 0u, hv_b);
+    cmds[1].args[6] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 6u, 0u, hv_b);
+    cmds[1].args[7] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    cmds[1].args[8] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 1u, 0u, st_b);
+    cmds[1].args[9] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, vy_b);
+    M4GatedDeltaParams gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.b = 1u; gp.t = 2u; gp.hk = 2u; gp.hv = 4u; gp.dk = 128u; gp.dv = 16u;
+    gp.flags = 1u | 2u | 4u | 64u; /* norm_qk + decay_from_a + beta_from_b + packed */
+    gp.qk_rms_eps_bits = 0x320637BDu;
+    gp.q_scale_bits = 0x3C000000u;
+    gp.k_scale_bits = 0x3DB50000u;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+
+    uint32_t active = 0u;
+    size_t plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs, 2u, NULL, &active, NULL) == DFM_M4_OK);
+    CHECK(active == 2u);
+
+    /* Donated state_out == state_in skips COPY_BYTES (active == 1) */
+    DfmM4BufBinding outs_don[2] = { outs[0], ins[7] };
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs_don, 2u, NULL, &active, NULL) == DFM_M4_OK);
+    CHECK(active == 1u);
+
+    /* Reject Hv % Hk != 0, packed with Dk=64, packed with mask, beta_from_b + beta_is_f32, non-zero pad */
+    gp.hv = 3u;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    gp.hv = 4u;
+
+    gp.dk = 64u;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    gp.dk = 128u;
+
+    gp.flags |= 32u; /* packed with mask must be rejected */
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    gp.flags &= ~32u;
+
+    gp.flags |= 8u; /* beta_from_b + beta_is_f32 conflict */
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    gp.flags &= ~8u;
+
+    gp.pad1 = 1u;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    printf("PASS: test_gated_delta_validation\n");
+}
+
 int main(void) {
     test_kernel_metadata_table();
     test_unknown_kernel_and_family_rejection();
@@ -2196,6 +2317,7 @@ int main(void) {
     test_jit_desc_audit();
     test_jit_plan_validation();
     test_conv1d_and_rms_norm_ex_validation();
+    test_gated_delta_validation();
     test_fuzz_malformed_pod_20000();
     printf("ALL METAL 4 PURE-C VALIDATOR & 20K FUZZ TESTS PASSED\n");
     return 0;

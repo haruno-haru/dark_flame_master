@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
   use ExUnit.Case, async: false
 
-  alias DarkFlameMaster.{Backend, Donation, Dynamic, GPU, Graph, Metal4Plan, NN}
+  alias DarkFlameMaster.{Backend, Donation, Dynamic, GPU, Graph, Metal4Plan, NN, Recurrence}
 
   defp metal4_enabled? do
     if System.get_env("DFM_REQUIRE_METAL4") == "1" do
@@ -213,6 +213,101 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
 
       assert Donation.plan(gpu_graph) == [0]
       assert {:ok, %Metal4Plan{}} = Metal4Plan.compile(gpu_graph)
+    end
+  end
+
+  describe "Recurrence.gated_delta validation, CPU fallback, and Metal 4 lowering" do
+    test "validates inputs, matches BinaryBackend on CPU, and grants strict state donation" do
+      q = deterministic_tensor({1, 4, 2, 32}, {:f, 32}, 901, 0.2)
+      k = deterministic_tensor({1, 4, 2, 32}, {:f, 32}, 902, 0.2)
+      v = deterministic_tensor({1, 4, 4, 16}, {:f, 32}, 903, 0.2)
+      g = deterministic_tensor({1, 4, 4}, {:f, 32}, 904, 0.3) |> Nx.add(0.6)
+      beta = deterministic_tensor({1, 4, 4}, {:f, 32}, 905, 0.3) |> Nx.add(0.5)
+      st = deterministic_tensor({1, 4, 16, 32}, {:f, 32}, 906, 0.1)
+
+      assert_raise ArgumentError, ~r/divisible by Hk/, fn ->
+        Recurrence.gated_delta(
+          q,
+          k,
+          deterministic_tensor({1, 4, 3, 16}, {:f, 32}, 1),
+          deterministic_tensor({1, 4, 3}, {:f, 32}, 2),
+          deterministic_tensor({1, 4, 3}, {:f, 32}, 3),
+          deterministic_tensor({1, 3, 16, 32}, {:f, 32}, 4)
+        )
+      end
+
+      fun = fn a, b, c, d, e, f ->
+        Recurrence.gated_delta(a, b, c, d, e, f, normalize_qk: true)
+      end
+
+      {y_bin, st_bin} = fun.(q, k, v, g, beta, st)
+
+      cpu_fn =
+        DarkFlameMaster.compile(
+          fun,
+          [
+            Nx.to_template(q),
+            Nx.to_template(k),
+            Nx.to_template(v),
+            Nx.to_template(g),
+            Nx.to_template(beta),
+            Nx.to_template(st)
+          ],
+          device: :cpu
+        )
+
+      {y_cpu, st_cpu} = cpu_fn.(q, k, v, g, beta, st)
+      assert max_abs_diff(y_cpu, y_bin) <= 1.0e-5
+      assert max_abs_diff(st_cpu, st_bin) <= 1.0e-5
+
+      {gpu_graph, _} =
+        Dynamic.build_graph(
+          fun,
+          [
+            Nx.to_template(q),
+            Nx.to_template(k),
+            Nx.to_template(v),
+            Nx.to_template(g),
+            Nx.to_template(beta),
+            Nx.donatable(Nx.to_template(st))
+          ],
+          device: :gpu
+        )
+
+      assert Graph.has_builtin_custom_kernels?(gpu_graph)
+      assert Donation.plan(gpu_graph) == [-1, 5]
+      assert {:ok, %Metal4Plan{}} = Metal4Plan.compile(gpu_graph)
+
+      # Empty sequence (T == 0) fallback must return empty output and unchanged state
+      q0 = Nx.from_binary(<<>>, {:f, 32}, backend: Nx.BinaryBackend) |> Nx.reshape({1, 0, 1, 32})
+      v0 = Nx.from_binary(<<>>, {:f, 32}, backend: Nx.BinaryBackend) |> Nx.reshape({1, 0, 1, 8})
+      g0 = Nx.from_binary(<<>>, {:f, 32}, backend: Nx.BinaryBackend) |> Nx.reshape({1, 0, 1})
+      st0 = deterministic_tensor({1, 1, 8, 32}, {:f, 32}, 99, 0.2)
+      {y0, st0_out} = Recurrence.gated_delta(q0, q0, v0, g0, g0, st0)
+      assert y0.shape == {1, 0, 1, 8}
+      assert max_abs_diff(st0_out, st0) == 0.0
+
+      # Negative softplus stability (a=-20, dt_bias=0, a_log=20 -> g = exp(-1)) and NaN preservation
+      q_sp = Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: Nx.BinaryBackend), {1, 1, 1, 32})
+      k_sp = q_sp
+      v_sp = Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: Nx.BinaryBackend), {1, 1, 1, 4})
+      a_neg = Nx.tensor([[[-20.0]]], type: :f32, backend: Nx.BinaryBackend)
+      b_zero = Nx.tensor([[[0.0]]], type: :f32, backend: Nx.BinaryBackend)
+      alog_20 = Nx.tensor([20.0], type: :f32, backend: Nx.BinaryBackend)
+      dt_zero = Nx.tensor([0.0], type: :f32, backend: Nx.BinaryBackend)
+      st_ones = Nx.broadcast(Nx.tensor(1.0, type: :f32, backend: Nx.BinaryBackend), {1, 1, 4, 32})
+
+      {_y_sp, st_sp} =
+        Recurrence.gated_delta_from_ab(q_sp, k_sp, v_sp, a_neg, b_zero, alog_20, dt_zero, st_ones)
+
+      assert_in_delta hd(host_f32_list(st_sp)), :math.exp(-1.0), 1.0e-5
+
+      a_nan = Nx.broadcast(Nx.Constants.nan(:f32, backend: Nx.BinaryBackend), {1, 1, 1})
+
+      {_y_nan, st_nan} =
+        Recurrence.gated_delta_from_ab(q_sp, k_sp, v_sp, a_nan, b_zero, alog_20, dt_zero, st_ones)
+
+      assert Nx.any(Nx.is_nan(st_nan)) |> Nx.to_number() == 1
     end
   end
 
@@ -599,6 +694,387 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
 
           assert max_abs_diff(m4_out, mojo_out) <= 1.0e-5
         end
+      end
+    end
+
+    @tag :gpu
+    test "Recurrence.gated_delta and gated_delta_from_ab match reference across packed/general/masked/donation" do
+      if metal4_enabled?() do
+        # 1. Packed path (Dk=128, Dv=128, Hk=2, Hv=4, bf16/f16/f32) - direct g/beta + donated & refused state
+        for type <- [{:bf, 16}, {:f, 16}, {:f, 32}], t_len <- [1, 16] do
+          b = 1
+          hk = 2
+          hv = 4
+          dk = 128
+          dv = 128
+
+          q_h = deterministic_tensor({b, t_len, hk, dk}, type, 801 + t_len, 0.2)
+          k_h = deterministic_tensor({b, t_len, hk, dk}, type, 802 + t_len, 0.2)
+          v_h = deterministic_tensor({b, t_len, hv, dv}, type, 803 + t_len, 0.3)
+
+          g_h =
+            deterministic_tensor({b, t_len, hv}, {:f, 32}, 804 + t_len, 0.4)
+            |> Nx.add(0.5)
+
+          beta_h =
+            deterministic_tensor({b, t_len, hv}, type, 805 + t_len, 0.3)
+            |> Nx.add(Nx.tensor(0.5, type: type))
+
+          st_h = deterministic_tensor({b, hv, dv, dk}, {:f, 32}, 806 + t_len, 0.1)
+
+          fun = fn q, k, v, g, beta, st ->
+            Recurrence.gated_delta(q, k, v, g, beta, st)
+          end
+
+          {ref_y, ref_st} = fun.(q_h, k_h, v_h, g_h, beta_h, st_h)
+
+          compiled =
+            DarkFlameMaster.compile(
+              fun,
+              [
+                Nx.to_template(q_h),
+                Nx.to_template(k_h),
+                Nx.to_template(v_h),
+                Nx.to_template(g_h),
+                Nx.to_template(beta_h),
+                Nx.donatable(Nx.to_template(st_h))
+              ],
+              device: :gpu,
+              metal4_native: true
+            )
+
+          q_g = to_gpu(q_h)
+          k_g = to_gpu(k_h)
+          v_g = to_gpu(v_h)
+          g_g = to_gpu(g_h)
+          beta_g = to_gpu(beta_h)
+
+          # Donated state -> 1 dispatch (0 COPY_BYTES)
+          info0 = GPU.metal4_bridge_info()
+          {y_g, st_g} = compiled.(q_g, k_g, v_g, g_g, beta_g, Nx.donatable(to_gpu(st_h)))
+          info1 = GPU.metal4_bridge_info()
+          assert info1.dispatch_count - info0.dispatch_count == 1
+          assert_allclose(y_g, ref_y, type)
+          assert max_abs_diff(st_g, ref_st) <= 1.0e-4
+
+          # Refused donation via live alias -> 2 dispatches, original state untouched
+          st_shared = to_gpu(st_h)
+          st_alias = Nx.reshape(st_shared, {1, Nx.size(st_h)})
+          info2 = GPU.metal4_bridge_info()
+          {y_g2, st_g2} = compiled.(q_g, k_g, v_g, g_g, beta_g, Nx.donatable(st_shared))
+          info3 = GPU.metal4_bridge_info()
+          assert info3.dispatch_count - info2.dispatch_count == 2
+          assert_allclose(y_g2, ref_y, type)
+          assert max_abs_diff(st_g2, ref_st) <= 1.0e-4
+          assert max_abs_diff(st_alias, st_h) == 0.0
+        end
+
+        # 2. Fused from_ab + normalize_qk on packed path (Dk=128, Dv=128, Hk=2, Hv=4, bf16)
+        q_raw = deterministic_tensor({1, 8, 2, 128}, {:bf, 16}, 820, 0.5)
+        k_raw = deterministic_tensor({1, 8, 2, 128}, {:bf, 16}, 821, 0.5)
+        v_ab = deterministic_tensor({1, 8, 4, 128}, {:bf, 16}, 822, 0.5)
+        a_ab = deterministic_tensor({1, 8, 4}, {:bf, 16}, 823, 0.8)
+        b_ab = deterministic_tensor({1, 8, 4}, {:bf, 16}, 824, 0.8)
+        alog_ab = deterministic_tensor({4}, {:bf, 16}, 825, 0.4)
+        dt_ab = deterministic_tensor({4}, {:bf, 16}, 826, 0.4)
+        st_ab = deterministic_tensor({1, 4, 128, 128}, {:f, 32}, 827, 0.1)
+
+        ab_fun = fn q, k, v, a, b_in, alog, dt, st ->
+          Recurrence.gated_delta_from_ab(q, k, v, a, b_in, alog, dt, st,
+            normalize_qk: true,
+            eps: 1.0e-6
+          )
+        end
+
+        {ab_ref_y, ab_ref_st} = ab_fun.(q_raw, k_raw, v_ab, a_ab, b_ab, alog_ab, dt_ab, st_ab)
+
+        ab_compiled =
+          DarkFlameMaster.compile(
+            ab_fun,
+            [
+              Nx.to_template(q_raw),
+              Nx.to_template(k_raw),
+              Nx.to_template(v_ab),
+              Nx.to_template(a_ab),
+              Nx.to_template(b_ab),
+              Nx.to_template(alog_ab),
+              Nx.to_template(dt_ab),
+              Nx.donatable(Nx.to_template(st_ab))
+            ],
+            device: :gpu,
+            metal4_native: true
+          )
+
+        {ab_y_g, ab_st_g} =
+          ab_compiled.(
+            to_gpu(q_raw),
+            to_gpu(k_raw),
+            to_gpu(v_ab),
+            to_gpu(a_ab),
+            to_gpu(b_ab),
+            to_gpu(alog_ab),
+            to_gpu(dt_ab),
+            Nx.donatable(to_gpu(st_ab))
+          )
+
+        assert_allclose(ab_y_g, ab_ref_y, {:bf, 16})
+        assert max_abs_diff(ab_st_g, ab_ref_st) <= 2.0e-3
+
+        # 3. General path (Dk=64, Dv=37 odd + mask + f32 beta across F32, BF16, and F16 Q/K/V)
+        for qkv_type <- [{:f, 32}, {:bf, 16}, {:f, 16}] do
+          q_gen = deterministic_tensor({2, 6, 2, 64}, qkv_type, 840, 0.4)
+          k_gen = deterministic_tensor({2, 6, 2, 64}, qkv_type, 841, 0.4)
+          v_gen = deterministic_tensor({2, 6, 4, 37}, qkv_type, 842, 1.4)
+          g_gen = deterministic_tensor({2, 6, 4}, {:f, 32}, 843, 0.3) |> Nx.add(0.6)
+          b_gen = deterministic_tensor({2, 6, 4}, {:f, 32}, 844, 0.3) |> Nx.add(0.5)
+          st_gen = deterministic_tensor({2, 4, 37, 64}, {:f, 32}, 845, 1.0)
+
+          m_gen =
+            Nx.tensor([[1, 0, 1, 1, 0, 1], [0, 1, 1, 0, 1, 1]],
+              type: :u8,
+              backend: Nx.BinaryBackend
+            )
+
+          gen_fun = fn q, k, v, g, bt, st, m ->
+            Recurrence.gated_delta(q, k, v, g, bt, st, mask: m, normalize_qk: true)
+          end
+
+          gen_tmpls = [
+            Nx.to_template(q_gen),
+            Nx.to_template(k_gen),
+            Nx.to_template(v_gen),
+            Nx.to_template(g_gen),
+            Nx.to_template(b_gen),
+            Nx.donatable(Nx.to_template(st_gen)),
+            Nx.to_template(m_gen)
+          ]
+
+          {gen_graph, _} =
+            Dynamic.build_graph(gen_fun, gen_tmpls, Dynamic.normalize_opts!(device: :gpu))
+
+          {:ok, gen_plan} = Metal4Plan.compile(gen_graph)
+          {:ok, gen_bin, _} = Metal4Plan.encode(gen_plan, {})
+
+          <<_hdr::binary-size(24), gen_cmds::binary>> = gen_bin
+
+          expected_gd_kid =
+            case qkv_type do
+              {:bf, 16} -> 120
+              {:f, 16} -> 121
+              {:f, 32} -> 122
+            end
+
+          gd_cmd =
+            for <<kid::unsigned-little-16, _cmd_hdr::binary-size(38), _args::binary-size(336),
+                  params::binary-size(128) <- gen_cmds>>,
+                kid == expected_gd_kid do
+              params
+            end
+
+          assert [gd_params] = gd_cmd
+          <<gd_flags::unsigned-little-32>> = binary_part(gd_params, 24, 4)
+
+          expected_beta_f32_bit = if qkv_type == {:f, 32}, do: 0, else: 8
+          assert Bitwise.band(gd_flags, 8) == expected_beta_f32_bit
+          assert Bitwise.band(gd_flags, 1) == 1
+          assert Bitwise.band(gd_flags, 32) == 32
+
+          {gen_ref_y, gen_ref_st} = gen_fun.(q_gen, k_gen, v_gen, g_gen, b_gen, st_gen, m_gen)
+
+          # Sensitivity check: every active (b, t) step (including b0, t5) must have signal >> atol
+          {gen_atol, _} = tol_pair(qkv_type)
+          zero_step = Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: Nx.BinaryBackend), {1, 1, 4, 37})
+
+          for {row_mask, b_i} <- Enum.with_index([[1, 0, 1, 1, 0, 1], [0, 1, 1, 0, 1, 1]]),
+              {mv, t_i} <- Enum.with_index(row_mask),
+              mv == 1 do
+            step_y = Nx.slice(gen_ref_y, [b_i, t_i, 0, 0], [1, 1, 4, 37])
+            assert max_abs_diff(step_y, zero_step) > gen_atol * 5.0
+          end
+
+          gen_compiled =
+            DarkFlameMaster.compile(
+              gen_fun,
+              gen_tmpls,
+              device: :gpu,
+              metal4_native: true
+            )
+
+          {gen_y_g, gen_st_g} =
+            gen_compiled.(
+              to_gpu(q_gen),
+              to_gpu(k_gen),
+              to_gpu(v_gen),
+              to_gpu(g_gen),
+              to_gpu(b_gen),
+              Nx.donatable(to_gpu(st_gen)),
+              to_gpu(m_gen)
+            )
+
+          assert_allclose(gen_y_g, gen_ref_y, qkv_type)
+          st_tol = if qkv_type == {:f, 32}, do: 1.0e-5, else: 2.0e-3
+          assert max_abs_diff(gen_st_g, gen_ref_st) <= st_tol
+        end
+
+        # Dynamic T: single-call prefill vs sequential T=1 steps must match bitwise!
+        dyn_gd =
+          DarkFlameMaster.jit(
+            fn q, k, v, g, bt, st -> Recurrence.gated_delta(q, k, v, g, bt, st) end,
+            device: :gpu,
+            metal4_native: true,
+            dynamic: [{0, 1, :t}, {1, 1, :t}, {2, 1, :t}, {3, 1, :t}, {4, 1, :t}]
+          )
+
+        q_seq = deterministic_tensor({1, 8, 2, 128}, {:bf, 16}, 860, 0.2)
+        k_seq = deterministic_tensor({1, 8, 2, 128}, {:bf, 16}, 861, 0.2)
+        v_seq = deterministic_tensor({1, 8, 4, 128}, {:bf, 16}, 862, 0.2)
+        g_seq = deterministic_tensor({1, 8, 4}, {:f, 32}, 863, 0.3) |> Nx.add(0.6)
+
+        b_seq =
+          deterministic_tensor({1, 8, 4}, {:bf, 16}, 864, 0.2)
+          |> Nx.add(Nx.tensor(0.5, type: :bf16))
+
+        st_seq = deterministic_tensor({1, 4, 128, 128}, {:f, 32}, 865, 0.1)
+
+        {y_pf, st_pf} =
+          dyn_gd.(
+            to_gpu(q_seq),
+            to_gpu(k_seq),
+            to_gpu(v_seq),
+            to_gpu(g_seq),
+            to_gpu(b_seq),
+            Nx.donatable(to_gpu(st_seq))
+          )
+
+        {ys_st, st_end} =
+          Enum.reduce(0..7, {[], to_gpu(st_seq)}, fn tau, {acc, cur} ->
+            {yt, nst} =
+              dyn_gd.(
+                Nx.slice(q_seq, [0, tau, 0, 0], [1, 1, 2, 128]) |> to_gpu(),
+                Nx.slice(k_seq, [0, tau, 0, 0], [1, 1, 2, 128]) |> to_gpu(),
+                Nx.slice(v_seq, [0, tau, 0, 0], [1, 1, 4, 128]) |> to_gpu(),
+                Nx.slice(g_seq, [0, tau, 0], [1, 1, 4]) |> to_gpu(),
+                Nx.slice(b_seq, [0, tau, 0], [1, 1, 4]) |> to_gpu(),
+                Nx.donatable(cur)
+              )
+
+            {[Nx.backend_copy(yt, Nx.BinaryBackend) | acc], nst}
+          end)
+
+        y_step_cat = ys_st |> Enum.reverse() |> Nx.concatenate(axis: 1)
+        assert Nx.to_binary(y_step_cat) == Nx.to_binary(Nx.backend_copy(y_pf, Nx.BinaryBackend))
+
+        assert Nx.to_binary(Nx.backend_copy(st_end, Nx.BinaryBackend)) ==
+                 Nx.to_binary(Nx.backend_copy(st_pf, Nx.BinaryBackend))
+
+        # Metal 4 negative softplus precision (a=-20, dt_bias=0, a_log=20 -> decay exp(-1)) & NaN preservation
+        q_sp = Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: Nx.BinaryBackend), {1, 1, 1, 32})
+        v_sp = Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: Nx.BinaryBackend), {1, 1, 1, 4})
+        a_neg = Nx.tensor([[[-20.0]]], type: :f32, backend: Nx.BinaryBackend)
+        b_zero = Nx.tensor([[[0.0]]], type: :f32, backend: Nx.BinaryBackend)
+        alog_20 = Nx.tensor([20.0], type: :f32, backend: Nx.BinaryBackend)
+        dt_zero = Nx.tensor([0.0], type: :f32, backend: Nx.BinaryBackend)
+
+        st_ones =
+          Nx.broadcast(Nx.tensor(1.0, type: :f32, backend: Nx.BinaryBackend), {1, 1, 4, 32})
+
+        sp_fn =
+          DarkFlameMaster.compile(
+            fn q, k, v, a, b, al, dt, st ->
+              Recurrence.gated_delta_from_ab(q, k, v, a, b, al, dt, st)
+            end,
+            [
+              Nx.to_template(q_sp),
+              Nx.to_template(q_sp),
+              Nx.to_template(v_sp),
+              Nx.to_template(a_neg),
+              Nx.to_template(b_zero),
+              Nx.to_template(alog_20),
+              Nx.to_template(dt_zero),
+              Nx.to_template(st_ones)
+            ],
+            device: :gpu,
+            metal4_native: true
+          )
+
+        {_yg_sp, stg_sp} =
+          sp_fn.(
+            to_gpu(q_sp),
+            to_gpu(q_sp),
+            to_gpu(v_sp),
+            to_gpu(a_neg),
+            to_gpu(b_zero),
+            to_gpu(alog_20),
+            to_gpu(dt_zero),
+            to_gpu(st_ones)
+          )
+
+        assert_in_delta hd(host_f32_list(stg_sp)), :math.exp(-1.0), 1.0e-5
+
+        a_nan = Nx.broadcast(Nx.Constants.nan(:f32, backend: Nx.BinaryBackend), {1, 1, 1})
+
+        {_yg_nan, stg_nan} =
+          sp_fn.(
+            to_gpu(q_sp),
+            to_gpu(q_sp),
+            to_gpu(v_sp),
+            to_gpu(a_nan),
+            to_gpu(b_zero),
+            to_gpu(alog_20),
+            to_gpu(dt_zero),
+            to_gpu(st_ones)
+          )
+
+        assert Nx.any(Nx.is_nan(Nx.backend_copy(stg_nan, Nx.BinaryBackend))) |> Nx.to_number() ==
+                 1
+
+        # F16 negative b=-12.0 preserves subnormal beta (~6.14e-6) without exp(|b|) overflow
+        q_b12 = Nx.broadcast(Nx.tensor(1.0, type: :f16, backend: Nx.BinaryBackend), {1, 1, 1, 32})
+        k_b12 = Nx.broadcast(Nx.tensor(1.0, type: :f16, backend: Nx.BinaryBackend), {1, 1, 1, 32})
+
+        v_b12 =
+          Nx.broadcast(Nx.tensor(32768.0, type: :f16, backend: Nx.BinaryBackend), {1, 1, 1, 4})
+
+        a_b12 = Nx.tensor([[[-10.0]]], type: :f16, backend: Nx.BinaryBackend)
+        b_b12 = Nx.tensor([[[-12.0]]], type: :f16, backend: Nx.BinaryBackend)
+        alog_b12 = Nx.tensor([0.0], type: :f32, backend: Nx.BinaryBackend)
+        dt_b12 = Nx.tensor([0.0], type: :f16, backend: Nx.BinaryBackend)
+
+        st_b12 =
+          Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: Nx.BinaryBackend), {1, 1, 4, 32})
+
+        b12_fun = fn q, k, v, a, b, al, dt, st ->
+          Recurrence.gated_delta_from_ab(q, k, v, a, b, al, dt, st)
+        end
+
+        {_yr_b12, str_b12} = b12_fun.(q_b12, k_b12, v_b12, a_b12, b_b12, alog_b12, dt_b12, st_b12)
+        ref_b12_val = hd(host_f32_list(str_b12))
+        assert_in_delta ref_b12_val, 0.20117, 1.0e-3
+
+        b12_gpu_fn =
+          DarkFlameMaster.compile(
+            b12_fun,
+            Enum.map(
+              [q_b12, k_b12, v_b12, a_b12, b_b12, alog_b12, dt_b12, st_b12],
+              &Nx.to_template/1
+            ),
+            device: :gpu,
+            metal4_native: true
+          )
+
+        {_yg_b12, stg_b12} =
+          b12_gpu_fn.(
+            to_gpu(q_b12),
+            to_gpu(k_b12),
+            to_gpu(v_b12),
+            to_gpu(a_b12),
+            to_gpu(b_b12),
+            to_gpu(alog_b12),
+            to_gpu(dt_b12),
+            to_gpu(st_b12)
+          )
+
+        assert_in_delta hd(host_f32_list(stg_b12)), ref_b12_val, 1.0e-4
       end
     end
   end

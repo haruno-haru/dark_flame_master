@@ -264,6 +264,22 @@ struct RmsNormExParams {
     uint pad2;
 };
 
+struct GatedDeltaParams {
+    uint b;
+    uint t;
+    uint hk;
+    uint hv;
+    uint dk;
+    uint dv;
+    uint flags;           /* bit0:NORMALIZE_QK, bit1:DECAY_FROM_A, bit2:BETA_FROM_B,
+                             bit3:BETA_IS_F32, bit4:ALOG_IS_F32, bit5:HAS_MASK, bit6:PACKED */
+    uint qk_rms_eps_bits; /* f32 bits of (eps / dk), 0 when !NORMALIZE_QK */
+    uint q_scale_bits;    /* f32 bits of q post-norm scale, 0 when !NORMALIZE_QK */
+    uint k_scale_bits;    /* f32 bits of k post-norm scale, 0 when !NORMALIZE_QK */
+    uint pad0;
+    uint pad1;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)

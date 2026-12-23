@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            5u
+#define DFM_M4_BRIDGE_ABI            6u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -207,7 +207,15 @@ typedef enum {
     DFM_M4_K_RMS_NORM_EX_F32 = 118,
     DFM_M4_K_RMS_NORM_EX_F32_INPLACE = 119,
 
-    DFM_M4_KERNEL_COUNT = 120
+    /* Gated delta rule linear recurrence with f32 register-resident state */
+    DFM_M4_K_GATED_DELTA_STEP_BF16 = 120,
+    DFM_M4_K_GATED_DELTA_STEP_F16 = 121,
+    DFM_M4_K_GATED_DELTA_STEP_F32 = 122,
+    DFM_M4_K_GATED_DELTA_PACKED_BF16 = 123,
+    DFM_M4_K_GATED_DELTA_PACKED_F16 = 124,
+    DFM_M4_K_GATED_DELTA_PACKED_F32 = 125,
+
+    DFM_M4_KERNEL_COUNT = 126
 } DfmM4KernelId;
 
 typedef struct {
