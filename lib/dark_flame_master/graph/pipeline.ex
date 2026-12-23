@@ -1,7 +1,19 @@
 defmodule DarkFlameMaster.Graph.Pipeline do
   @moduledoc false
 
-  alias DarkFlameMaster.Graph
+  alias DarkFlameMaster.Graph.Fuse.{
+    CrossEntropy,
+    Elem,
+    FlashAttention,
+    MatMul,
+    MoE,
+    Norm,
+    Reduce,
+    Rope,
+    Softmax,
+    View
+  }
+
   alias DarkFlameMaster.Graph.{Stage, StageSpec, Verify}
   alias DarkFlameMaster.Types
 
@@ -27,55 +39,55 @@ defmodule DarkFlameMaster.Graph.Pipeline do
     output_ids = MapSet.new(outputs, & &1.node_id)
 
     {stages, elim1} =
-      Graph.fuse_layer_norm_stages(stages, nodes, output_ids, MapSet.new())
+      Norm.fuse_layer_norm_stages(stages, nodes, output_ids, MapSet.new())
       |> checked(vctx, :fuse_layer_norm)
 
     {stages, elim2} =
-      Graph.fuse_rms_norm_stages(stages, nodes, output_ids, elim1)
+      Norm.fuse_rms_norm_stages(stages, nodes, output_ids, elim1)
       |> checked(vctx, :fuse_rms_norm)
 
     {stages, elim3} =
-      Graph.fuse_cross_entropy_stages(stages, nodes, output_ids, elim2)
+      CrossEntropy.fuse_cross_entropy_stages(stages, nodes, output_ids, elim2)
       |> checked(vctx, :fuse_cross_entropy)
 
     {stages, elim4} =
-      Graph.fuse_softmax_stages(stages, nodes, output_ids, elim3)
+      Softmax.fuse_softmax_stages(stages, nodes, output_ids, elim3)
       |> checked(vctx, :fuse_softmax)
 
     {stages, elim5} =
-      Graph.fuse_rope_stages(stages, nodes, output_ids, elim4)
+      Rope.fuse_rope_stages(stages, nodes, output_ids, elim4)
       |> checked(vctx, :fuse_rope)
 
     {stages, elim5b} =
-      Graph.fuse_rms_norm_rope_stages(stages, output_ids, elim5, target)
+      Rope.fuse_rms_norm_rope_stages(stages, output_ids, elim5, target)
       |> checked(vctx, :fuse_rms_norm_rope)
 
     {stages, elim5c} =
-      Graph.fuse_rope_put_slice_stages(stages, output_ids, elim5b, target)
+      Rope.fuse_rope_put_slice_stages(stages, output_ids, elim5b, target)
       |> checked(vctx, :fuse_rope_put_slice)
 
     {stages, elim6} =
-      Graph.fuse_split_elem_stages(stages, nodes, output_ids, elim5c)
+      Elem.fuse_split_elem_stages(stages, nodes, output_ids, elim5c)
       |> checked(vctx, :fuse_split_elem)
 
     {stages, elim7} =
-      Graph.fuse_flash_attention_stages(stages, nodes, inputs, output_ids, elim6, target)
+      FlashAttention.fuse_flash_attention_stages(stages, nodes, inputs, output_ids, elim6, target)
       |> checked(vctx, :fuse_flash_attention)
 
     {stages, elim8} =
-      Graph.fuse_qkv_post_stages(stages, output_ids, elim7, target)
+      Rope.fuse_qkv_post_stages(stages, output_ids, elim7, target)
       |> checked(vctx, :fuse_qkv_post)
 
     {stages, elim9} =
-      Graph.fuse_small_n_dot_casts(stages, nodes, output_ids, elim8, target)
+      MatMul.fuse_small_n_dot_casts(stages, nodes, output_ids, elim8, target)
       |> checked(vctx, :fuse_small_n_dot_casts)
 
     {stages, elim10} =
-      Graph.fuse_topk_norm_stages(stages, nodes, output_ids, elim9, target)
+      MoE.fuse_topk_norm_stages(stages, nodes, output_ids, elim9, target)
       |> checked(vctx, :fuse_topk_norm)
 
     {stages, elim11} =
-      Graph.fuse_weighted_combine_stages(stages, nodes, output_ids, elim10, target)
+      MoE.fuse_weighted_combine_stages(stages, nodes, output_ids, elim10, target)
       |> checked(vctx, :fuse_weighted_combine)
 
     renumbered =
@@ -127,26 +139,26 @@ defmodule DarkFlameMaster.Graph.Pipeline do
     vctx = %{nodes: nodes, inputs: inputs, outputs: outputs, target: target, verify?: verify?}
 
     {stages, temp_buffers} =
-      Graph.elide_view_stages(stages, nodes, temp_buffers, outputs)
+      View.elide_view_stages(stages, nodes, temp_buffers, outputs)
       |> checked(vctx, :elide_view_stages)
 
     {stages, temp_buffers} =
-      Graph.absorb_dot_rhs_transposes(stages, temp_buffers, outputs)
+      MatMul.absorb_dot_rhs_transposes(stages, temp_buffers, outputs)
       |> checked(vctx, :absorb_dot_rhs_transposes)
 
     {stages, temp_buffers} =
-      Graph.fuse_quant_matmul_stages(stages, temp_buffers, outputs)
+      MatMul.fuse_quant_matmul_stages(stages, temp_buffers, outputs)
       |> checked(vctx, :fuse_quant_matmul_stages)
 
     {stages, temp_buffers} =
-      Graph.fuse_quant_matmul_residuals(stages, nodes, temp_buffers, outputs)
+      MatMul.fuse_quant_matmul_residuals(stages, nodes, temp_buffers, outputs)
       |> checked(vctx, :fuse_quant_matmul_residuals)
 
     fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
 
     {stages, temp_buffers} =
       if fuse_matmul? do
-        Graph.fuse_matmul_epilogues(stages, nodes, temp_buffers, outputs)
+        MatMul.fuse_matmul_epilogues(stages, nodes, temp_buffers, outputs)
         |> checked(vctx, :fuse_matmul_epilogues)
       else
         {stages, temp_buffers}
@@ -156,14 +168,14 @@ defmodule DarkFlameMaster.Graph.Pipeline do
       fuse_high_level_patterns(stages, nodes, inputs, temp_buffers, outputs, target, verify?)
 
     {stages, temp_buffers} =
-      Graph.fuse_reduce_unary_stages(stages, nodes, temp_buffers, outputs, target)
+      Reduce.fuse_reduce_unary_stages(stages, nodes, temp_buffers, outputs, target)
       |> checked(vctx, :fuse_reduce_unary_stages)
 
     {stages, temp_buffers} =
-      Graph.fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
+      Elem.fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
       |> checked(vctx, :fuse_multi_output_elem_stages)
 
-    Graph.elide_contiguous_slice_views(stages, nodes, temp_buffers, outputs, target)
+    View.elide_contiguous_slice_views(stages, nodes, temp_buffers, outputs, target)
     |> checked(vctx, :elide_contiguous_slice_views)
   end
 
@@ -181,26 +193,26 @@ defmodule DarkFlameMaster.Graph.Pipeline do
     vctx = %{nodes: nodes, inputs: inputs, outputs: outputs, target: target, verify?: verify?}
 
     {stages, temp_buffers} =
-      Graph.elide_view_stages(stages, nodes, temp_buffers, outputs)
+      View.elide_view_stages(stages, nodes, temp_buffers, outputs)
       |> checked(vctx, :subgraph_elide_view_stages)
 
     {stages, temp_buffers} =
-      Graph.absorb_dot_rhs_transposes(stages, temp_buffers, outputs)
+      MatMul.absorb_dot_rhs_transposes(stages, temp_buffers, outputs)
       |> checked(vctx, :subgraph_absorb_dot_rhs_transposes)
 
     {stages, temp_buffers} =
-      Graph.fuse_quant_matmul_stages(stages, temp_buffers, outputs)
+      MatMul.fuse_quant_matmul_stages(stages, temp_buffers, outputs)
       |> checked(vctx, :subgraph_fuse_quant_matmul_stages)
 
     {stages, temp_buffers} =
-      Graph.fuse_quant_matmul_residuals(stages, nodes, temp_buffers, outputs)
+      MatMul.fuse_quant_matmul_residuals(stages, nodes, temp_buffers, outputs)
       |> checked(vctx, :subgraph_fuse_quant_matmul_residuals)
 
     fuse_matmul? = Keyword.get(opts, :fuse_matmul_epilogue, target == :gpu)
 
     {stages, temp_buffers} =
       if fuse_matmul? do
-        Graph.fuse_matmul_epilogues(stages, nodes, temp_buffers, outputs)
+        MatMul.fuse_matmul_epilogues(stages, nodes, temp_buffers, outputs)
         |> checked(vctx, :subgraph_fuse_matmul_epilogues)
       else
         {stages, temp_buffers}
@@ -220,14 +232,14 @@ defmodule DarkFlameMaster.Graph.Pipeline do
       )
 
     {stages, temp_buffers} =
-      Graph.fuse_reduce_unary_stages(stages, nodes, temp_buffers, outputs, target)
+      Reduce.fuse_reduce_unary_stages(stages, nodes, temp_buffers, outputs, target)
       |> checked(vctx, :subgraph_fuse_reduce_unary_stages)
 
     {stages, temp_buffers} =
-      Graph.fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
+      Elem.fuse_multi_output_elem_stages(stages, nodes, temp_buffers, outputs)
       |> checked(vctx, :subgraph_fuse_multi_output_elem_stages)
 
-    Graph.elide_contiguous_slice_views(stages, nodes, temp_buffers, outputs, target)
+    View.elide_contiguous_slice_views(stages, nodes, temp_buffers, outputs, target)
     |> checked(vctx, :subgraph_elide_contiguous_slice_views)
   end
 
@@ -244,27 +256,27 @@ defmodule DarkFlameMaster.Graph.Pipeline do
     output_ids = MapSet.new(outputs, & &1.node_id)
 
     {stages, elim1} =
-      Graph.fuse_layer_norm_stages(stages, nodes, output_ids, MapSet.new())
+      Norm.fuse_layer_norm_stages(stages, nodes, output_ids, MapSet.new())
       |> checked(vctx, :subgraph_fuse_layer_norm)
 
     {stages, elim2} =
-      Graph.fuse_rms_norm_stages(stages, nodes, output_ids, elim1)
+      Norm.fuse_rms_norm_stages(stages, nodes, output_ids, elim1)
       |> checked(vctx, :subgraph_fuse_rms_norm)
 
     {stages, elim3} =
-      Graph.fuse_softmax_stages(stages, nodes, output_ids, elim2)
+      Softmax.fuse_softmax_stages(stages, nodes, output_ids, elim2)
       |> checked(vctx, :subgraph_fuse_softmax)
 
     {stages, elim4} =
-      Graph.fuse_rope_stages(stages, nodes, output_ids, elim3)
+      Rope.fuse_rope_stages(stages, nodes, output_ids, elim3)
       |> checked(vctx, :subgraph_fuse_rope)
 
     {stages, elim5} =
-      Graph.fuse_rms_norm_rope_stages(stages, output_ids, elim4, target)
+      Rope.fuse_rms_norm_rope_stages(stages, output_ids, elim4, target)
       |> checked(vctx, :subgraph_fuse_rms_norm_rope)
 
     {stages, elim6} =
-      Graph.fuse_split_elem_stages(stages, nodes, output_ids, elim5)
+      Elem.fuse_split_elem_stages(stages, nodes, output_ids, elim5)
       |> checked(vctx, :subgraph_fuse_split_elem)
 
     renumbered =
@@ -414,7 +426,7 @@ defmodule DarkFlameMaster.Graph.Pipeline do
                 shape: n.shape,
                 type: n.type,
                 size: Types.shape_size(n.shape),
-                bytes: Types.byte_size(n.shape, n.type)
+                bytes: safe_byte_size(n.shape, n.type)
               }
             end)
 
