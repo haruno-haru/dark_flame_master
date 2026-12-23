@@ -1,0 +1,106 @@
+#ifndef DFM_NIF_SINGLE_TU
+#error "Include only from c_src/dfm_nif.c"
+#endif
+
+/* ---------------- Pre-Interned Atoms ---------------- */
+
+typedef struct {
+    ERL_NIF_TERM ok;
+    ERL_NIF_TERM error;
+    ERL_NIF_TERM nil;
+    ERL_NIF_TERM true_atom;
+    ERL_NIF_TERM false_atom;
+    ERL_NIF_TERM pending;
+    ERL_NIF_TERM need_sync;
+    ERL_NIF_TERM use_dirty_cpu;
+    ERL_NIF_TERM scalar;
+    ERL_NIF_TERM raw;
+    ERL_NIF_TERM entry;
+    ERL_NIF_TERM range;
+    ERL_NIF_TERM device;
+    ERL_NIF_TERM device_async;
+    ERL_NIF_TERM host;
+    ERL_NIF_TERM auto_atom;
+    ERL_NIF_TERM auto_unified;
+    ERL_NIF_TERM discrete;
+    ERL_NIF_TERM unified;
+    ERL_NIF_TERM created;
+    ERL_NIF_TERM existing;
+    ERL_NIF_TERM all_atom;
+    ERL_NIF_TERM errno_atom;
+    ERL_NIF_TERM already_deallocated;
+    ERL_NIF_TERM buffer_deallocated;
+    ERL_NIF_TERM device_mismatch;
+    ERL_NIF_TERM single_stream_backend;
+    ERL_NIF_TERM invalid_stream;
+    ERL_NIF_TERM oom_hard;
+    ERL_NIF_TERM oom_retry;
+    ERL_NIF_TERM dlopen_failed;
+    ERL_NIF_TERM runtime_mismatch;
+    ERL_NIF_TERM foreign_runtime;
+    ERL_NIF_TERM runtime_not_locked;
+    ERL_NIF_TERM kernel_error;
+    ERL_NIF_TERM unaligned_pointer;
+    ERL_NIF_TERM metal_discrete_pointer_unsupported;
+    ERL_NIF_TERM metal_discrete_dlpack_unsupported;
+    ERL_NIF_TERM already_consumed;
+    ERL_NIF_TERM non_contiguous;
+    ERL_NIF_TERM unsupported_device;
+    ERL_NIF_TERM unsupported_dtype;
+    ERL_NIF_TERM invalid_dlpack;
+    ERL_NIF_TERM host_to_discrete_copy_required;
+    ERL_NIF_TERM metal4_unsupported;
+    ERL_NIF_TERM metal4_bounds_error;
+    /* Map key atoms for counters / memory_info / device_info / dlpack_inspect / metal4_info */
+    ERL_NIF_TERM k_device_id;
+    ERL_NIF_TERM k_device_name;
+    ERL_NIF_TERM k_device_api;
+    ERL_NIF_TERM k_live_bytes;
+    ERL_NIF_TERM k_retired_bytes;
+    ERL_NIF_TERM k_pending_retire_bytes;
+    ERL_NIF_TERM k_pooled_bytes;
+    ERL_NIF_TERM k_scratch_bytes;
+    ERL_NIF_TERM k_peak_bytes;
+    ERL_NIF_TERM k_memory_limit;
+    ERL_NIF_TERM k_cache_limit;
+    ERL_NIF_TERM k_device_free;
+    ERL_NIF_TERM k_device_total;
+    ERL_NIF_TERM k_unified_memory;
+    ERL_NIF_TERM k_host_wrap;
+    ERL_NIF_TERM k_alloc_seq;
+    ERL_NIF_TERM k_retired_kernels;
+    ERL_NIF_TERM k_pending_retire_kernels;
+    ERL_NIF_TERM k_destroyed_kernels;
+    ERL_NIF_TERM k_pinned_staging_threshold;
+    ERL_NIF_TERM k_pinned_staging_chunk_bytes;
+    ERL_NIF_TERM k_device_type;
+    ERL_NIF_TERM k_ndim;
+    ERL_NIF_TERM k_shape;
+    ERL_NIF_TERM k_dtype_code;
+    ERL_NIF_TERM k_dtype_bits;
+    ERL_NIF_TERM k_dtype_lanes;
+    ERL_NIF_TERM k_byte_offset;
+    ERL_NIF_TERM k_contiguous;
+    ERL_NIF_TERM k_version;
+    ERL_NIF_TERM k_compiled;
+    ERL_NIF_TERM k_available;
+    ERL_NIF_TERM k_enabled;
+    ERL_NIF_TERM k_apple10_nax;
+    ERL_NIF_TERM k_context_ready;
+    ERL_NIF_TERM k_fast_nax_ok;
+    ERL_NIF_TERM k_staged_w4_ok;
+    ERL_NIF_TERM k_prefill_nax_ok;
+    ERL_NIF_TERM k_metallib_bytes;
+    ERL_NIF_TERM k_kernel_count;
+    ERL_NIF_TERM k_bridge_abi;
+    ERL_NIF_TERM k_reason;
+    ERL_NIF_TERM k_exec_count;
+    ERL_NIF_TERM k_fallback_count;
+    ERL_NIF_TERM k_dispatch_count;
+    ERL_NIF_TERM k_cb_commit_count;
+    ERL_NIF_TERM k_queue_switch_count;
+    ERL_NIF_TERM k_gpu_time_ns;
+    ERL_NIF_TERM k_host_encode_ns;
+} DfmAtoms;
+
+static DfmAtoms g_atoms;

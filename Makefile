@@ -11,6 +11,8 @@ MIX_APP_PATH ?= .
 PRIV_DIR ?= $(MIX_APP_PATH)/priv
 NIF_SO = $(PRIV_DIR)/dfm_nif.so
 SRC = c_src/dfm_nif.c
+NIF_INC_DIR = c_src/nif
+NIF_INCS = $(addprefix $(NIF_INC_DIR)/,m4_shim.inc config.inc atoms.inc state.inc term.inc loader.inc gpu_sync.inc gpu_pool.inc gpu_backing.inc gpu_stream.inc lifecycle.inc runtime_lock.inc cpu_affinity.inc gpu_init.inc cpu_exec.inc dlpack_core.inc gpu_exec_invoke.inc gpu_exec_m4.inc gpu_exec_job.inc nif_gpu_buf.inc nif_gpu_invoke.inc nif_gpu_m4.inc nif_pointer.inc nif_dlpack.inc test_teardown.inc)
 HEADERS = c_src/dfm_dlpack_abi.h c_src/dfm_standalone_verify.h c_src/dfm_metal4_bridge.h
 DFM_METAL4 ?= auto
 M4_BUILD_DIR = $(MIX_APP_PATH)/dfm_m4_build
@@ -168,16 +170,16 @@ $(M4_OBJ): $(M4_OBJC_SRC) c_src/dfm_metal4_bridge.h $(M4_CONFIG_STAMP) $(M4_CONF
 	@ mkdir -p "$(M4_BUILD_DIR)"
 	$(CC) $(CPPFLAGS) $(M4_OBJC_CFLAGS) $(CFLAGS) -c "$(M4_OBJC_SRC)" -o "$(M4_OBJ)"
 
-$(NIF_SO): $(SRC) $(HEADERS) $(M4_OBJ) $(M4_METALLIB) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+$(NIF_SO): $(SRC) $(NIF_INCS) $(HEADERS) $(M4_OBJ) $(M4_METALLIB) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
 	@ mkdir -p "$(PRIV_DIR)"
 	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -Wl,-sectcreate,__DATA,__dfm_m4lib,"$(M4_METALLIB)" -o "$(NIF_SO)" "$(SRC)" "$(M4_OBJ)" $(NIF_LDLIBS) $(LDLIBS)
 else
-$(NIF_SO): $(SRC) $(HEADERS) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+$(NIF_SO): $(SRC) $(NIF_INCS) $(HEADERS) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
 	@ mkdir -p "$(PRIV_DIR)"
 	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -o "$(NIF_SO)" "$(SRC)" $(NIF_LDLIBS) $(LDLIBS)
 endif
 
-test-c-nif-sanitizers: $(SRC) $(HEADERS) test/c_src/dfm_nif_safety_test.c test/c_src/erl_nif.h
+test-c-nif-sanitizers: $(SRC) $(NIF_INCS) $(HEADERS) test/c_src/dfm_nif_safety_test.c test/c_src/erl_nif.h
 	@set -eu; \
 	tmp=$$(mktemp -d /tmp/dfm_nif_san.XXXXXX); \
 	trap 'rm -rf "$$tmp"' EXIT; \
