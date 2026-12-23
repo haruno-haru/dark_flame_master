@@ -498,5 +498,8 @@ defmodule DarkFlameMaster do
   Clears the in-memory ETS cache of compiled kernels and JIT execution plans.
   """
   @spec clear_cache() :: :ok
-  defdelegate clear_cache(), to: Coordinator
+  def clear_cache do
+    DarkFlameMaster.GPU.JIT.bump_epoch()
+    Coordinator.clear_cache()
+  end
 end
