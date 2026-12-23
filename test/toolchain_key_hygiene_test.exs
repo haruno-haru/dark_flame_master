@@ -5,12 +5,17 @@ defmodule DarkFlameMaster.ToolchainKeyHygieneTest do
 
   @root Path.expand("..", __DIR__)
   @toolchain_dir Path.join(@root, "lib/dark_flame_master/toolchain")
+  @dynamic_dir Path.join(@root, "lib/dark_flame_master/dynamic")
   @rv64_builtins_sha256 "23106821b7faf22c78d4428b83b4cc4be366ff0c85d847f934d6ab40475d17c5"
 
   describe "extracted toolchain submodule key and ETS hygiene" do
     test "submodules never reference __MODULE__ or create ETS tables and declare @moduledoc false" do
-      files = Path.wildcard(Path.join(@toolchain_dir, "**/*.ex")) |> Enum.sort()
-      assert length(files) >= 2
+      files =
+        (Path.wildcard(Path.join(@toolchain_dir, "**/*.ex")) ++
+           Path.wildcard(Path.join(@dynamic_dir, "**/*.ex")))
+        |> Enum.sort()
+
+      assert length(files) >= 10
 
       for path <- files do
         src = File.read!(path)
