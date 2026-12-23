@@ -737,6 +737,10 @@ defmodule DarkFlameMaster.Toolchain do
   end
 
   defp decode_manifest(bin) do
+    # Ensure CPU feature atoms defined in Hardware submodules are loaded into the
+    # BEAM atom table before decoding manifest.etf with [:safe] on a cold release boot.
+    _ = Hardware.ensure_feature_atoms_loaded()
+
     try do
       case :erlang.binary_to_term(bin, [:safe]) do
         %{version: v, entries: entries} = manifest
