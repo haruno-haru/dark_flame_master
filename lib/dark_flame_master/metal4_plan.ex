@@ -197,6 +197,9 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_gather_qmm_w4g64_combine_bf16_inplace 152
   @k_gather_qmm_w4g64_combine_f16 153
   @k_gather_qmm_w4g64_combine_f16_inplace 154
+  @k_moe_route_plan 155
+  @k_gather_qmm_w4g64_expert_bf16 156
+  @k_gather_qmm_w4g64_expert_f16 157
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -333,6 +336,7 @@ defmodule DarkFlameMaster.Metal4Plan do
           |> fuse_cast_gemm_ops(input_slots, output_primary, aliases, donated_by_out)
           |> fuse_gemv_ops(input_slots, output_primary, aliases, donated_by_out)
           |> fuse_moe_decode_ops(input_slots, output_primary, aliases, donated_by_out)
+          |> attach_moe_route_plans(input_slots, output_primary, aliases, donated_by_out)
 
         {indexed_ops, jit_kernels} = index_jit_ops(fused_ops)
 
@@ -1196,6 +1200,125 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  ## Shared GPU Routing Plan Attachment for MoE Prefill (1 Sort Reused Across Gate/Up/Down)
+
+  defp attach_moe_route_plans(ops, input_slots, output_primary, aliases, donated_by_out) do
+    has_gather? = Enum.any?(ops, &match?({:gather_qmm, _}, &1))
+
+    if not has_gather? do
+      ops
+    else
+      fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+
+      # Group gather_qmm ops sharing the same rhs_indices root/offset, dtype, E, and pairs
+      # whenever no intervening op overwrites the rhs_indices buffer.
+      {groups_rev, _active_by_key} =
+        ops
+        |> Enum.with_index()
+        |> Enum.reduce({[], %{}}, fn {op, idx}, {groups, active} ->
+          case op do
+            {:gather_qmm, q} ->
+              {rhs_root, rhs_off} = Lower.resolve_alias_chain(q.rhs_idx_id, aliases)
+              key = {rhs_root, rhs_off, q.rhs_idx_is_s32?, q.e, q.pairs}
+
+              case Map.get(active, key) do
+                {g_idx, last_op_idx} ->
+                  if no_intervening_writes?(ops, last_op_idx, idx, [q.rhs_idx_id], fctx) do
+                    updated =
+                      List.update_at(groups, length(groups) - 1 - g_idx, fn g ->
+                        %{
+                          g
+                          | indices: g.indices ++ [idx],
+                            t_dims:
+                              if(q.x_mode == :broadcast_t and q.t_dim not in g.t_dims,
+                                do: g.t_dims ++ [q.t_dim],
+                                else: g.t_dims
+                              )
+                        }
+                      end)
+
+                    {updated, Map.put(active, key, {g_idx, idx})}
+                  else
+                    g_new = %{
+                      route_id: q.id,
+                      first_idx: idx,
+                      indices: [idx],
+                      rhs_idx_id: q.rhs_idx_id,
+                      rhs_idx_is_s32?: q.rhs_idx_is_s32?,
+                      e: q.e,
+                      pairs: q.pairs,
+                      t_dims: if(q.x_mode == :broadcast_t, do: [q.t_dim], else: []),
+                      bm: 32
+                    }
+
+                    new_g_idx = length(groups)
+                    {[g_new | groups], Map.put(active, key, {new_g_idx, idx})}
+                  end
+
+                nil ->
+                  g_new = %{
+                    route_id: q.id,
+                    first_idx: idx,
+                    indices: [idx],
+                    rhs_idx_id: q.rhs_idx_id,
+                    rhs_idx_is_s32?: q.rhs_idx_is_s32?,
+                    e: q.e,
+                    pairs: q.pairs,
+                    t_dims: if(q.x_mode == :broadcast_t, do: [q.t_dim], else: []),
+                    bm: 32
+                  }
+
+                  new_g_idx = length(groups)
+                  {[g_new | groups], Map.put(active, key, {new_g_idx, idx})}
+              end
+
+            _ ->
+              {groups, active}
+          end
+        end)
+
+      groups = Enum.reverse(groups_rev)
+
+      plan_before =
+        Map.new(groups, fn g ->
+          {g.first_idx,
+           {:moe_route_plan,
+            %{
+              id: g.route_id,
+              rhs_idx_id: g.rhs_idx_id,
+              rhs_idx_is_s32?: g.rhs_idx_is_s32?,
+              e: g.e,
+              pairs: g.pairs,
+              t_dims: g.t_dims,
+              bm: g.bm
+            }}}
+        end)
+
+      route_id_by_idx =
+        Enum.reduce(groups, %{}, fn g, acc ->
+          Enum.reduce(g.indices, acc, fn idx, iacc -> Map.put(iacc, idx, g.route_id) end)
+        end)
+
+      ops
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {op, idx} ->
+        op2 =
+          case {op, Map.get(route_id_by_idx, idx)} do
+            {{:gather_qmm, q}, rid} when rid != nil ->
+              {:gather_qmm, Map.put(q, :route_id, rid)}
+
+            _ ->
+              op
+          end
+
+        case Map.get(plan_before, idx) do
+          nil -> [op2]
+          rp -> [rp, op2]
+        end
+      end)
+    end
+  end
+
   defp index_jit_ops(ops) do
     {ops_rev, kernels_rev, _key_to_idx} =
       Enum.reduce(ops, {[], [], %{}}, fn
@@ -1301,6 +1424,7 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_defs({:gather_qmm, s}), do: [s.out_id]
   defp op_defs({:gather_qmm_glu, s}), do: [s.out_id]
   defp op_defs({:gather_qmm_combine, s}), do: [s.out_id]
+  defp op_defs({:moe_route_plan, _s}), do: []
 
   defp op_defs({:qkv_post, s}) do
     [s.q_out, s.k_out, s.v_out, s.k_slice_out, s.v_slice_out] |> Enum.reject(&is_nil/1)
@@ -1364,6 +1488,8 @@ defmodule DarkFlameMaster.Metal4Plan do
       &is_nil/1
     )
   end
+
+  defp op_uses({:moe_route_plan, s}), do: [s.rhs_idx_id]
 
   defp op_uses({:qkv_post, s}) do
     dyn_id = if s.scatter.dyn, do: s.scatter.dyn.id, else: nil
@@ -1455,12 +1581,22 @@ defmodule DarkFlameMaster.Metal4Plan do
             Map.update(acc, root, idx, &max(&1, idx))
           end)
 
-        # Also reserve ephemeral split scratch for flash_attention and parallel arg_reduce at [idx, idx]
+        # Also reserve ephemeral split/routing scratch for flash_attention, parallel arg_reduce, and moe_route_plan
         d_acc =
           case op do
             {:flash_attention, s} -> Map.put(d_acc, {:fd_tmp, s.id}, idx)
             {:arg_reduce, s} -> Map.put(d_acc, {:arg_tmp, s.id}, idx)
+            {:moe_route_plan, s} -> Map.put(d_acc, {:moe_route_tmp, s.id}, idx)
             _ -> d_acc
+          end
+
+        u_acc =
+          case op do
+            {:gather_qmm, %{route_id: rid}} when rid != nil ->
+              Map.update(u_acc, {:moe_route_tmp, rid}, idx, &max(&1, idx))
+
+            _ ->
+              u_acc
           end
 
         {d_acc, u_acc}
@@ -1472,6 +1608,7 @@ defmodule DarkFlameMaster.Metal4Plan do
         case key do
           {:fd_tmp, _} -> def_idx
           {:arg_tmp, _} -> def_idx
+          {:moe_route_tmp, _} -> max(def_idx, Map.get(uses, key, def_idx))
           nid -> max(def_idx, Map.get(uses, nid, def_idx))
         end
 
@@ -1494,10 +1631,10 @@ defmodule DarkFlameMaster.Metal4Plan do
     staged_w4_ok? = Map.get(plan, :staged_w4_ok?, Map.get(plan, :fast_nax_ok?, true))
     prefill_nax_ok? = Map.get(plan, :prefill_nax_ok?, Map.get(plan, :fast_nax_ok?, true))
 
-    # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce split counts
-    {fa_splits, arg_splits} =
-      Enum.reduce(plan.ops, {%{}, %{}}, fn
-        {:flash_attention, s}, {fa_acc, arg_acc} ->
+    # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE routing plans
+    {fa_splits, arg_splits, moe_routes} =
+      Enum.reduce(plan.ops, {%{}, %{}, %{}}, fn
+        {:flash_attention, s}, {fa_acc, arg_acc, moe_acc} ->
           s_q = eval_dim(s.s_q, dims_tuple)
           s_kv = eval_dim(s.s_kv, dims_tuple)
           b = eval_dim(s.b, dims_tuple)
@@ -1520,9 +1657,9 @@ defmodule DarkFlameMaster.Metal4Plan do
               {0, 0, 0, 0}
             end
 
-          {Map.put(fa_acc, s.id, {use_decode?, splits, tmp_bytes}), arg_acc}
+          {Map.put(fa_acc, s.id, {use_decode?, splits, tmp_bytes}), arg_acc, moe_acc}
 
-        {:arg_reduce, s}, {fa_acc, arg_acc} ->
+        {:arg_reduce, s}, {fa_acc, arg_acc, moe_acc} ->
           outer = eval_dim(s.outer_size, dims_tuple)
           red = eval_dim(s.red_size, dims_tuple)
 
@@ -1538,7 +1675,40 @@ defmodule DarkFlameMaster.Metal4Plan do
               {1, 0, 0, 0, 0}
             end
 
-          {fa_acc, Map.put(arg_acc, s.id, entry)}
+          {fa_acc, Map.put(arg_acc, s.id, entry), moe_acc}
+
+        {:moe_route_plan, s}, {fa_acc, arg_acc, moe_acc} ->
+          pairs = eval_dim(s.pairs, dims_tuple)
+          e = eval_dim(s.e, dims_tuple)
+
+          eval_t_dims =
+            s.t_dims
+            |> Enum.map(&eval_dim(&1, dims_tuple))
+            |> Enum.filter(&(&1 > 0))
+
+          use_prefill? =
+            staged_w4_ok? and e > 0 and e <= 1024 and pairs > 0 and
+              if eval_t_dims != [] do
+                pairs > 256 or Enum.any?(eval_t_dims, &(ceil_div(pairs, &1) > 8))
+              else
+                pairs > 64
+              end
+
+          entry =
+            if use_prefill? do
+              bm = s.bm
+              max_tiles = div(pairs, bm) + e + 1
+              sp_len = pairs * 4
+              sp_stride = align256(sp_len)
+              td_len = max_tiles * 16
+              td_stride = align256(td_len)
+              tot = sp_stride + td_stride + 256
+              {true, max_tiles, sp_len, sp_stride, td_len, td_stride, tot}
+            else
+              {false, 0, 0, 0, 0, 0, 0}
+            end
+
+          {fa_acc, arg_acc, Map.put(moe_acc, s.id, entry)}
 
         _, acc ->
           acc
@@ -1556,6 +1726,10 @@ defmodule DarkFlameMaster.Metal4Plan do
 
             {:arg_tmp, aid} ->
               {_, _, _, _, tot} = Map.fetch!(arg_splits, aid)
+              tot
+
+            {:moe_route_tmp, rid} ->
+              {_, _, _, _, _, _, tot} = Map.fetch!(moe_routes, rid)
               tot
 
             nid ->
@@ -1583,6 +1757,7 @@ defmodule DarkFlameMaster.Metal4Plan do
       scratch: scratch_map,
       fa_splits: fa_splits,
       arg_splits: arg_splits,
+      moe_routes: moe_routes,
       staged_w4_ok?: staged_w4_ok?,
       prefill_nax_ok?: prefill_nax_ok?
     }
@@ -3181,6 +3356,48 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  defp encode_op({:moe_route_plan, s}, ctx) do
+    case Map.fetch!(ctx.moe_routes, s.id) do
+      {false, _, _, _, _, _, _} ->
+        []
+
+      {true, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} ->
+        pairs = eval_dim(s.pairs, ctx.dims)
+        e = eval_dim(s.e, ctx.dims)
+        {base, _} = Map.fetch!(ctx.scratch, {:moe_route_tmp, s.id})
+        sp_w = make_arg(@space_scratch, @arg_write, 0, base, sp_len)
+        td_w = make_arg(@space_scratch, @arg_write, 0, base + sp_stride, td_len)
+        nt_w = make_arg(@space_scratch, @arg_write, 0, base + sp_stride + td_stride, 4)
+
+        args = [
+          resolve_buf(s.rhs_idx_id, @arg_read, ctx),
+          sp_w,
+          td_w,
+          nt_w
+        ]
+
+        params =
+          <<u32!(pairs)::unsigned-little-32, u32!(e)::unsigned-little-32,
+            u32!(s.bm)::unsigned-little-32, u32!(max_tiles)::unsigned-little-32,
+            bool_u32(s.rhs_idx_is_s32?)::unsigned-little-32, 0::unsigned-little-32,
+            0::unsigned-little-32, 0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            @k_moe_route_plan,
+            @no_inplace,
+            @no_alias,
+            @no_alias,
+            0,
+            {1, 1, 1},
+            {256, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
   defp encode_op({:gather_qmm, s}, ctx) do
     pairs = eval_dim(s.pairs, ctx.dims)
     e = eval_dim(s.e, ctx.dims)
@@ -3188,15 +3405,86 @@ defmodule DarkFlameMaster.Metal4Plan do
     k = eval_dim(s.k, ctx.dims)
     m_lhs = eval_dim(s.m_lhs, ctx.dims)
     t_dim = eval_dim(s.t_dim, ctx.dims)
+    route_entry = Map.get(ctx.moe_routes, Map.get(s, :route_id))
 
     cond do
       pairs <= 0 or n <= 0 ->
         []
 
-      e <= 0 or k <= 0 or rem(k, 64) != 0 or m_lhs <= 0 or pairs > 256 ->
+      e <= 0 or k <= 0 or rem(k, 64) != 0 or m_lhs <= 0 ->
         throw(:metal4_encode_unsupported)
 
-      s.x_mode == :broadcast_t and (t_dim <= 0 or ceil_div(pairs, t_dim) > 8) ->
+      s.x_mode == :broadcast_t and t_dim <= 0 ->
+        throw(:metal4_encode_unsupported)
+
+      match?({true, _, _, _, _, _, _}, route_entry) ->
+        {true, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} = route_entry
+
+        kid =
+          case s.type do
+            {:bf, 16} -> @k_gather_qmm_w4g64_expert_bf16
+            {:f, 16} -> @k_gather_qmm_w4g64_expert_f16
+          end
+
+        w_arg = resolve_buf(s.w_id, @arg_read, ctx)
+
+        if rem(arg_offset(w_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        {base, _} = Map.fetch!(ctx.scratch, {:moe_route_tmp, s.route_id})
+        sp_r = make_arg(@space_scratch, @arg_read, 0, base, sp_len)
+        td_r = make_arg(@space_scratch, @arg_read, 0, base + sp_stride, td_len)
+        nt_r = make_arg(@space_scratch, @arg_read, 0, base + sp_stride + td_stride, 4)
+
+        x_mode_code =
+          case s.x_mode do
+            :broadcast_t -> 0
+            :per_pair -> 1
+            :lhs_indexed -> 2
+          end
+
+        args = [
+          resolve_buf(s.x_id, @arg_read, ctx),
+          w_arg,
+          resolve_buf(s.s_id, @arg_read, ctx),
+          if(s.has_bias?, do: resolve_buf(s.b_id, @arg_read, ctx), else: null_arg()),
+          sp_r,
+          td_r,
+          nt_r,
+          if(s.x_mode == :lhs_indexed,
+            do: resolve_buf(s.lhs_idx_id, @arg_read, ctx),
+            else: null_arg()
+          ),
+          resolve_buf(s.out_id, @arg_write, ctx)
+        ]
+
+        params =
+          <<u32!(pairs)::unsigned-little-32, u32!(e)::unsigned-little-32,
+            u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(m_lhs)::unsigned-little-32, u32!(max(t_dim, 1))::unsigned-little-32,
+            u32!(x_mode_code)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
+            bool_u32(s.lhs_idx_is_s32?)::unsigned-little-32, 32::unsigned-little-32,
+            u32!(max_tiles)::unsigned-little-32, 0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            @no_inplace,
+            @no_alias,
+            @no_alias,
+            0,
+            {ceil_div(n, 64), max_tiles, 1},
+            {128, 1, 1},
+            args,
+            params
+          )
+        ]
+
+      pairs > 256 ->
+        throw(:metal4_encode_unsupported)
+
+      s.x_mode == :broadcast_t and ceil_div(pairs, t_dim) > 8 ->
         throw(:metal4_encode_unsupported)
 
       true ->

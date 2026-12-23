@@ -199,7 +199,12 @@ static const char *const kKernelNames[] = {
     "dfm_m4_gather_qmm_w4g64_combine_bf16",
     "dfm_m4_gather_qmm_w4g64_combine_bf16_inplace",
     "dfm_m4_gather_qmm_w4g64_combine_f16",
-    "dfm_m4_gather_qmm_w4g64_combine_f16_inplace"
+    "dfm_m4_gather_qmm_w4g64_combine_f16_inplace",
+
+    /* 155..157: GPU-sorted adaptive W4 g64 MoE prefill kernels */
+    "dfm_m4_moe_route_plan",
+    "dfm_m4_gather_qmm_w4g64_expert_bf16",
+    "dfm_m4_gather_qmm_w4g64_expert_f16"
 };
 
 _Static_assert(
@@ -343,6 +348,14 @@ typedef struct {
     uint32_t M, K_top, E, N, K, has_bias, idx_is_s32, w_dtype, res_dtype, epilogue, lanes_per_row, pad0;
 } M4GatherQmmCombineParams;
 
+typedef struct {
+    uint32_t pairs, E, bm, max_tiles, idx_is_s32, pad0, pad1, pad2;
+} M4MoeRoutePlanParams;
+
+typedef struct {
+    uint32_t pairs, E, N, K, m_lhs, t_dim, x_mode, has_bias, lhs_idx_is_s32, bm, max_tiles, pad0;
+} M4GatherQmmExpertParams;
+
 _Static_assert(sizeof(M4QmmParams) == 32, "M4QmmParams size mismatch");
 _Static_assert(sizeof(M4GemmParams) == 32, "M4GemmParams size mismatch");
 _Static_assert(sizeof(M4RmsNormParams) == 32, "M4RmsNormParams size mismatch");
@@ -372,6 +385,8 @@ _Static_assert(sizeof(M4WeightedCombineParams) == 32, "M4WeightedCombineParams s
 _Static_assert(sizeof(M4GatherQmmDecParams) == 48, "M4GatherQmmDecParams size mismatch");
 _Static_assert(sizeof(M4GatherQmmGluParams) == 56, "M4GatherQmmGluParams size mismatch");
 _Static_assert(sizeof(M4GatherQmmCombineParams) == 48, "M4GatherQmmCombineParams size mismatch");
+_Static_assert(sizeof(M4MoeRoutePlanParams) == 32, "M4MoeRoutePlanParams size mismatch");
+_Static_assert(sizeof(M4GatherQmmExpertParams) == 48, "M4GatherQmmExpertParams size mismatch");
 
 typedef enum {
     M4_FAM_UNKNOWN = 0,
@@ -415,7 +430,9 @@ typedef enum {
     M4_FAM_WEIGHTED_COMBINE,
     M4_FAM_GATHER_QMM_DEC,
     M4_FAM_GATHER_QMM_GLU,
-    M4_FAM_GATHER_QMM_COMBINE
+    M4_FAM_GATHER_QMM_COMBINE,
+    M4_FAM_MOE_ROUTE_PLAN,
+    M4_FAM_GATHER_QMM_EXPERT
 } M4KernelFamily;
 
 typedef struct {
@@ -967,6 +984,21 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.alias_b = 7u;
             m.write_mask = (uint16_t)(1u << 7);
             m.aux0 = (uint16_t)((kid - DFM_M4_K_GATHER_QMM_W4G64_COMBINE_BF16) / 2u); /* 0:bf16, 1:f16 */
+            return m;
+        case DFM_M4_K_MOE_ROUTE_PLAN:
+            m.family = M4_FAM_MOE_ROUTE_PLAN;
+            m.nargs = 4u;
+            m.params_len = sizeof(M4MoeRoutePlanParams);
+            m.elem_bytes = 4u;
+            m.write_mask = (uint16_t)((1u << 1) | (1u << 2) | (1u << 3));
+            return m;
+        case DFM_M4_K_GATHER_QMM_W4G64_EXPERT_BF16:
+        case DFM_M4_K_GATHER_QMM_W4G64_EXPERT_F16:
+            m.family = M4_FAM_GATHER_QMM_EXPERT;
+            m.nargs = 9u;
+            m.params_len = sizeof(M4GatherQmmExpertParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 8);
             return m;
         default:
             return m;
@@ -3058,6 +3090,102 @@ static int32_t dfm_m4_validate_kernel_params(
             out_write_bytes[7] = out_req;
             break;
         }
+        case M4_FAM_MOE_ROUTE_PLAN: {
+            M4MoeRoutePlanParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (tg_total != 256u || cmd->grid[0] != 1u || cmd->grid[1] != 1u || cmd->grid[2] != 1u ||
+                p.pairs == 0u || p.pairs > (uint32_t)INT32_MAX ||
+                p.E == 0u || p.E > 1024u || p.bm != 32u ||
+                p.idx_is_s32 > 1u || p.pad0 != 0u || p.pad1 != 0u || p.pad2 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t expected_max_tiles = (uint64_t)(p.pairs / p.bm) + (uint64_t)p.E + 1u;
+            if (expected_max_tiles > UINT32_MAX || p.max_tiles != expected_max_tiles) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t idx_eb = p.idx_is_s32 ? 4u : 8u;
+            uint64_t idx_req = 0u, sp_req = 0u, td_req = 0u;
+            if (!dfm_m4_mul_u64(p.pairs, idx_eb, &idx_req) ||
+                !dfm_m4_mul_u64(p.pairs, 4u, &sp_req) ||
+                !dfm_m4_mul_u64(p.max_tiles, 16u, &td_req) ||
+                !dfm_m4_need_buf(&rargs[0], idx_req, idx_eb) ||
+                !dfm_m4_need_buf(&rargs[1], sp_req, 4u) ||
+                !dfm_m4_need_buf(&rargs[2], td_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[3], 4u, 4u)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)(1u << 0);
+            out_read_bytes[0] = idx_req;
+            full_wmask |= (uint16_t)((1u << 1) | (1u << 2) | (1u << 3));
+            out_write_bytes[1] = sp_req;
+            out_write_bytes[2] = td_req;
+            out_write_bytes[3] = 4u;
+            break;
+        }
+        case M4_FAM_GATHER_QMM_EXPERT: {
+            M4GatherQmmExpertParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (tg_total != 128u || p.pairs == 0u || p.pairs > (uint32_t)INT32_MAX ||
+                p.E == 0u || p.E > 1024u || p.N == 0u ||
+                p.K == 0u || p.K > (uint32_t)INT32_MAX || (p.K % 64u) != 0u ||
+                p.m_lhs == 0u || p.x_mode > 2u ||
+                p.has_bias > 1u || p.lhs_idx_is_s32 > 1u || p.bm != 32u ||
+                p.max_tiles == 0u || p.pad0 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t expected_max_tiles = (uint64_t)(p.pairs / p.bm) + (uint64_t)p.E + 1u;
+            if (expected_max_tiles > UINT32_MAX || p.max_tiles != expected_max_tiles) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (p.x_mode == 0u && p.t_dim == 0u) return DFM_M4_E_BOUNDS;
+            uint64_t gx_need = dfm_m4_ceil_div_u64(p.N, 64u);
+            uint64_t gx_tot = 0u;
+            if (!dfm_m4_mul_u64(gx_need, 128u, &gx_tot) || gx_tot > UINT32_MAX ||
+                cmd->grid[0] != gx_need || cmd->grid[1] != p.max_tiles || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t x_req = 0u, w_req = 0u, s_req = 0u, sp_req = 0u, td_req = 0u, out_req = 0u;
+            if (!dfm_m4_mul3_u64(p.m_lhs, p.K, eb, &x_req) ||
+                !dfm_m4_mul4_u64(p.E, p.N, p.K / 8u, 4u, &w_req) ||
+                !dfm_m4_mul4_u64(p.E, p.N, p.K / 64u, eb, &s_req) ||
+                !dfm_m4_mul_u64(p.pairs, 4u, &sp_req) ||
+                !dfm_m4_mul_u64(p.max_tiles, 16u, &td_req) ||
+                !dfm_m4_mul3_u64(p.pairs, p.N, eb, &out_req) ||
+                !dfm_m4_need_buf(&rargs[0], x_req, eb) ||
+                !dfm_m4_need_buf(&rargs[1], w_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[2], s_req, eb) ||
+                !dfm_m4_need_buf(&rargs[4], sp_req, 4u) ||
+                !dfm_m4_need_buf(&rargs[5], td_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[6], 4u, 4u) ||
+                !dfm_m4_need_buf(&rargs[8], out_req, eb)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6));
+            out_read_bytes[0] = x_req;
+            out_read_bytes[1] = w_req;
+            out_read_bytes[2] = s_req;
+            out_read_bytes[4] = sp_req;
+            out_read_bytes[5] = td_req;
+            out_read_bytes[6] = 4u;
+            if (p.has_bias) {
+                if (!dfm_m4_need_buf(&rargs[3], s_req, eb)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 3);
+                out_read_bytes[3] = s_req;
+            }
+            if (p.x_mode == 2u) {
+                uint64_t lhs_eb = p.lhs_idx_is_s32 ? 4u : 8u;
+                uint64_t lhs_req = 0u;
+                if (!dfm_m4_mul_u64(p.pairs, lhs_eb, &lhs_req) ||
+                    !dfm_m4_need_buf(&rargs[7], lhs_req, lhs_eb)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                rmask |= (uint16_t)(1u << 7);
+                out_read_bytes[7] = lhs_req;
+            }
+            full_wmask |= (uint16_t)(1u << 8);
+            out_write_bytes[8] = out_req;
+            break;
+        }
         case M4_FAM_UNKNOWN:
         default:
             return DFM_M4_E_UNSUPPORTED;
@@ -3584,6 +3712,18 @@ static int32_t dfm_m4_validate_plan_internal(
     M4RangeSet scr_init;
     dfm_m4_rset_init(&scr_init);
 
+    typedef struct {
+        uint32_t pairs;
+        uint32_t E;
+        uint32_t bm;
+        uint32_t max_tiles;
+        DfmM4ResolvedArg sp_arg;
+        DfmM4ResolvedArg td_arg;
+        DfmM4ResolvedArg nt_arg;
+    } M4MoeRouteTrack;
+    M4MoeRouteTrack route_plans[64];
+    uint32_t num_route_plans = 0u;
+
     const uint8_t *cmd_bytes = plan_data + sizeof(DfmM4PlanHdr);
     uint32_t active_cmds = 0;
     int has_jit = 0;
@@ -3748,6 +3888,34 @@ static int32_t dfm_m4_validate_plan_internal(
                 facts.read_bytes, facts.write_bytes
             );
             if (rc != DFM_M4_OK) break;
+
+            if (eff_meta.family == M4_FAM_GATHER_QMM_EXPERT) {
+                /* Prove args 4..6 were produced by a live matching MOE_ROUTE_PLAN so full_wmask bit 8 is sound. */
+                M4GatherQmmExpertParams ep;
+                memcpy(&ep, cmd.params, sizeof(ep));
+                int route_ok = 0;
+                for (uint32_t ri = 0u; ri < num_route_plans; ri++) {
+                    const M4MoeRouteTrack *tr = &route_plans[ri];
+                    if (tr->pairs == ep.pairs && tr->E == ep.E && tr->bm == ep.bm &&
+                        tr->max_tiles == ep.max_tiles &&
+                        tr->sp_arg.mtl_buf == rargs[4].mtl_buf &&
+                        tr->sp_arg.abs_offset == rargs[4].abs_offset &&
+                        tr->sp_arg.length == rargs[4].length &&
+                        tr->td_arg.mtl_buf == rargs[5].mtl_buf &&
+                        tr->td_arg.abs_offset == rargs[5].abs_offset &&
+                        tr->td_arg.length == rargs[5].length &&
+                        tr->nt_arg.mtl_buf == rargs[6].mtl_buf &&
+                        tr->nt_arg.abs_offset == rargs[6].abs_offset &&
+                        tr->nt_arg.length == rargs[6].length) {
+                        route_ok = 1;
+                        break;
+                    }
+                }
+                if (!route_ok) {
+                    rc = DFM_M4_E_BOUNDS;
+                    break;
+                }
+            }
         }
 
         /* Enforce authoritative read/write roles: never allow writing to SPACE_IN or SPACE_NULL. */
@@ -3815,9 +3983,18 @@ static int32_t dfm_m4_validate_plan_internal(
         }
         if (rc != DFM_M4_OK) break;
 
-        /* Record writes: taint any physically aliased inputs and advance output/scratch coverage. */
+        /* Record writes: taint any physically aliased inputs, invalidate overwritten route plans, and advance coverage. */
         for (uint8_t a = 0; a < facts.nargs; a++) {
             if ((facts.eff_wmask & (uint16_t)(1u << a)) == 0u) continue;
+            for (uint32_t ri = 0u; ri < num_route_plans; ) {
+                if (dfm_m4_ranges_overlap(&rargs[a], &route_plans[ri].sp_arg) ||
+                    dfm_m4_ranges_overlap(&rargs[a], &route_plans[ri].td_arg) ||
+                    dfm_m4_ranges_overlap(&rargs[a], &route_plans[ri].nt_arg)) {
+                    route_plans[ri] = route_plans[--num_route_plans];
+                } else {
+                    ri++;
+                }
+            }
             if (rargs[a].space == DFM_M4_SPACE_OUT && n_aliased_in > 0u) {
                 for (uint32_t ai = 0; ai < n_aliased_in; ai++) {
                     uint32_t k = aliased_in[ai];
@@ -3843,6 +4020,23 @@ static int32_t dfm_m4_validate_plan_internal(
             }
         }
         if (rc != DFM_M4_OK) break;
+
+        if (cmd.kernel_id == DFM_M4_K_MOE_ROUTE_PLAN) {
+            M4MoeRoutePlanParams rp;
+            memcpy(&rp, cmd.params, sizeof(rp));
+            if (num_route_plans == 64u) {
+                memmove(&route_plans[0], &route_plans[1], 63u * sizeof(M4MoeRouteTrack));
+                num_route_plans = 63u;
+            }
+            route_plans[num_route_plans].pairs = rp.pairs;
+            route_plans[num_route_plans].E = rp.E;
+            route_plans[num_route_plans].bm = rp.bm;
+            route_plans[num_route_plans].max_tiles = rp.max_tiles;
+            route_plans[num_route_plans].sp_arg = rargs[1];
+            route_plans[num_route_plans].td_arg = rargs[2];
+            route_plans[num_route_plans].nt_arg = rargs[3];
+            num_route_plans++;
+        }
 
         active_cmds++;
     }

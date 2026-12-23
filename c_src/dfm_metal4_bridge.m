@@ -719,6 +719,14 @@ disable_failed:
                 ctx->psos[k] = NULL;
             }
         }
+        for (uint32_t k = DFM_M4_K_GATHER_QMM_W4G64_EXPERT_BF16;
+             k <= DFM_M4_K_GATHER_QMM_W4G64_EXPERT_F16;
+             k++) {
+            if (ctx->psos[k] != NULL) {
+                CFRelease(ctx->psos[k]);
+                ctx->psos[k] = NULL;
+            }
+        }
     }
     if (!reg32_fa_ok) {
         for (uint32_t k = DFM_M4_K_FLASH_PREFILL_D64_BF16;

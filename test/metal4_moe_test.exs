@@ -1491,4 +1491,546 @@ defmodule DarkFlameMaster.Metal4MoeTest do
                to_host_f32(add_same_fun.(g_exact))
     end
   end
+
+  describe "Metal 4 plan lowering for GPU-sorted adaptive W4 g64 MoE prefill" do
+    test "shares ONE MOE_ROUTE_PLAN across gate, up, and down for M=16, 128, 512 and switches dynamically" do
+      moe_prefill = fn x, rw, g_qw, u_qw, d_qw, res ->
+        logits = Nx.dot(Nx.as_type(x, :f32), [1], Nx.as_type(rw, :f32), [1])
+        {vals, idx} = Nx.top_k(logits, k: 4)
+        vm = Nx.reduce_max(vals, axes: [-1], keep_axes: true)
+        ve = Nx.exp(Nx.subtract(vals, vm))
+        wts = Nx.divide(ve, Nx.sum(ve, axes: [-1], keep_axes: true))
+        g = Quantization.gather_matmul(x, g_qw, idx)
+        u = Quantization.gather_matmul(x, u_qw, idx)
+        mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+        d = Quantization.gather_matmul(mid, d_qw, idx)
+        comb = Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wts, -1)), axes: [1])
+        Nx.as_type(Nx.add(comb, Nx.as_type(res, :f32)), :bf16)
+      end
+
+      g_qw =
+        Quantization.quantize(deterministic_tensor({16, 64, 128}, :bf16, 11, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      u_qw =
+        Quantization.quantize(deterministic_tensor({16, 64, 128}, :bf16, 12, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      d_qw =
+        Quantization.quantize(deterministic_tensor({16, 128, 64}, :bf16, 13, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      for m <- [16, 128, 512] do
+        kids =
+          compile_plan_kids(moe_prefill, [
+            Nx.template({m, 128}, :bf16),
+            Nx.template({16, 128}, :bf16),
+            Nx.to_template(g_qw),
+            Nx.to_template(u_qw),
+            Nx.to_template(d_qw),
+            Nx.donatable(Nx.template({m, 128}, :bf16))
+          ])
+
+        # Exact pipeline: BF16_GEMM_F32(140), TOP_K_NORM_F32(136), ONE MOE_ROUTE_PLAN(155),
+        # EXPERT_BF16(156) x2, ELEM_BINARY(74), EXPERT_BF16(156), WEIGHTED_COMBINE_BF16(141)
+        assert kids == [140, 136, 155, 156, 156, 74, 156, 141]
+        assert Enum.count(kids, &(&1 == 155)) == 1
+        assert Enum.count(kids, &(&1 == 156)) == 3
+      end
+
+      # Dynamic M graph switches cleanly between decode (DEC 147, 0 sorts) and prefill (1 sort + 3 EXPERT 156)
+      dyn_templates = [
+        DarkFlameMaster.dyn({:m, 128}, :bf16),
+        Nx.template({16, 128}, :bf16),
+        Nx.to_template(g_qw),
+        Nx.to_template(u_qw),
+        Nx.to_template(d_qw),
+        DarkFlameMaster.dyn({:m, 128}, :bf16, donatable?: true)
+      ]
+
+      {dyn_graph, _schema} = Dynamic.build_graph(moe_prefill, dyn_templates, device: :gpu)
+      {:ok, dyn_plan} = Metal4Plan.compile(dyn_graph, staged_w4_ok: true, prefill_nax_ok: true)
+
+      {:ok, bin_m1, _} = Metal4Plan.encode(dyn_plan, {1})
+      kids_m1 = plan_kernel_ids(bin_m1)
+      refute 155 in kids_m1
+      assert Enum.count(kids_m1, &(&1 == 147)) == 3
+
+      {:ok, bin_m24, _} = Metal4Plan.encode(dyn_plan, {24})
+      kids_m24 = plan_kernel_ids(bin_m24)
+      assert Enum.count(kids_m24, &(&1 == 155)) == 1
+      assert Enum.count(kids_m24, &(&1 == 156)) == 3
+
+      # MoE prefill NAX must be gated on staged_w4_ok (independent of prefill_nax_ok)
+      {:ok, no_staged_plan} =
+        Metal4Plan.compile(dyn_graph, staged_w4_ok: false, prefill_nax_ok: true)
+
+      assert :unsupported = Metal4Plan.encode(no_staged_plan, {24})
+      {:ok, bin_no_staged_m1, _} = Metal4Plan.encode(no_staged_plan, {1})
+      kids_no_staged_m1 = plan_kernel_ids(bin_no_staged_m1)
+      refute 155 in kids_no_staged_m1
+      refute 156 in kids_no_staged_m1
+      assert Enum.count(kids_no_staged_m1, &(&1 == 147)) == 3
+
+      {:ok, staged_only_plan} =
+        Metal4Plan.compile(dyn_graph, staged_w4_ok: true, prefill_nax_ok: false)
+
+      {:ok, bin_staged_only, _} = Metal4Plan.encode(staged_only_plan, {24})
+      kids_staged_only = plan_kernel_ids(bin_staged_only)
+      assert Enum.count(kids_staged_only, &(&1 == 155)) == 1
+      assert Enum.count(kids_staged_only, &(&1 == 156)) == 3
+    end
+  end
+
+  describe "GPU execution: GPU-sorted adaptive W4 g64 MoE prefill differential parity and safety" do
+    @tag :gpu
+    test "uniform prefill MoE matches Nx.BinaryBackend at M=16, 128, 512 across bf16/f16 and affine/symmetric" do
+      compile_opts =
+        if metal4_enabled?(), do: [device: :gpu, metal4_native: true], else: [device: :gpu]
+
+      # Exercises single-row-SG tiles (count <= 16), dual-row-SG tiles (count in 17..32),
+      # and multi-tile experts (count > 32)
+      configs = [
+        # {m, k_top, e, h, h_out, inter, dtype, mode}
+        {16, 4, 16, 128, 131, 64, {:bf, 16}, :affine},
+        {32, 4, 10, 128, 128, 64, {:f, 16}, :symmetric},
+        {128, 4, 32, 128, 128, 64, {:bf, 16}, :affine},
+        {128, 2, 12, 128, 133, 64, {:f, 16}, :affine},
+        {512, 4, 16, 64, 64, 64, {:bf, 16}, :symmetric}
+      ]
+
+      for {m, k_top, e, h, h_out, inter, dtype, mode} <- configs do
+        x = deterministic_tensor({m, h}, dtype, m * 7 + h, 0.35)
+        rw = deterministic_tensor({e, h}, dtype, e * 19 + h, 0.25)
+
+        g_qw =
+          Quantization.quantize(deterministic_tensor({e, inter, h}, dtype, 701 + m, 0.25),
+            bits: 4,
+            group_size: 64,
+            mode: mode
+          )
+
+        u_qw =
+          Quantization.quantize(deterministic_tensor({e, inter, h}, dtype, 702 + m, 0.25),
+            bits: 4,
+            group_size: 64,
+            mode: mode
+          )
+
+        d_scale = if m == 512 and dtype == {:bf, 16}, do: 0.85, else: 0.25
+
+        d_qw =
+          Quantization.quantize(deterministic_tensor({e, h_out, inter}, dtype, 703 + m, d_scale),
+            bits: 4,
+            group_size: 64,
+            mode: mode
+          )
+
+        res = deterministic_tensor({m, h_out}, dtype, 704 + m, 0.25)
+
+        fun = fn xv, rwv, gq, uq, dq, rv ->
+          logits = Nx.dot(Nx.as_type(xv, :f32), [1], Nx.as_type(rwv, :f32), [1])
+          {vals, idx} = Nx.top_k(logits, k: k_top)
+          vm = Nx.reduce_max(vals, axes: [-1], keep_axes: true)
+          ve = Nx.exp(Nx.subtract(vals, vm))
+          wts = Nx.divide(ve, Nx.sum(ve, axes: [-1], keep_axes: true))
+          g = Quantization.gather_matmul(xv, gq, idx)
+          u = Quantization.gather_matmul(xv, uq, idx)
+          mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+          d = Quantization.gather_matmul(mid, dq, idx)
+          comb = Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wts, -1)), axes: [1])
+          Nx.as_type(Nx.add(comb, Nx.as_type(rv, :f32)), dtype)
+        end
+
+        ref = fun.(x, rw, g_qw, u_qw, d_qw, res)
+        tol = if dtype == {:bf, 16}, do: {5.0e-2, 5.0e-2}, else: {1.5e-2, 1.5e-2}
+
+        if m == 512 and dtype == {:bf, 16} do
+          # Sensitivity check: dropping expert 2 must exceed tol by >= 5x so multi-tile experts
+          # cannot silently drop work beneath the BF16 tolerance floor.
+          zero_e2 = Nx.broadcast(Nx.tensor(0.0, type: dtype, backend: Nx.BinaryBackend), {1, h_out, inter})
+          d_raw_e2_zero =
+            deterministic_tensor({e, h_out, inter}, dtype, 703 + m, d_scale)
+            |> Nx.put_slice([2, 0, 0], zero_e2)
+
+          d_qw_no_e2 = Quantization.quantize(d_raw_e2_zero, bits: 4, group_size: 64, mode: mode)
+          ref_no_e2 = fun.(x, rw, g_qw, u_qw, d_qw_no_e2, res)
+          assert max_abs_diff(ref, ref_no_e2) > elem(tol, 0) * 5.0
+        end
+
+        compiled =
+          DarkFlameMaster.compile(
+            fun,
+            [
+              Nx.to_template(x),
+              Nx.to_template(rw),
+              Nx.to_template(g_qw),
+              Nx.to_template(u_qw),
+              Nx.to_template(d_qw),
+              Nx.donatable(Nx.to_template(res))
+            ],
+            compile_opts
+          )
+
+        got =
+          compiled.(
+            to_gpu(x),
+            to_gpu(rw),
+            transfer_qw(g_qw),
+            transfer_qw(u_qw),
+            transfer_qw(d_qw),
+            Nx.donatable(to_gpu(res))
+          )
+
+        assert_allclose(got, ref, dtype, tol)
+      end
+    end
+
+    @tag :gpu
+    test "heavily skewed routing (all tokens -> 1 expert, multi-tile count > 64, empty experts, lhs_indexed)" do
+      compile_opts =
+        if metal4_enabled?(), do: [device: :gpu, metal4_native: true], else: [device: :gpu]
+
+      e = 16
+      h = 128
+      n_out = 131
+      m = 48
+      k_top = 4
+      x = deterministic_tensor({m, h}, {:bf, 16}, 801, 0.3)
+
+      qw =
+        Quantization.quantize(deterministic_tensor({e, n_out, h}, {:bf, 16}, 802, 0.25),
+          bits: 4,
+          group_size: 64,
+          mode: :affine
+        )
+
+      # Case 1: ALL 192 pairs -> expert 5 (6 full 32-row NAX tiles, 15 empty experts!)
+      all_to_one = Nx.broadcast(Nx.tensor(5, type: :s32, backend: Nx.BinaryBackend), {m, k_top})
+
+      # Case 2: Mixed counts covering every tile regime in one dispatch:
+      # expert 0: 3 pairs (single-SG <= 16), expert 2: 19 pairs (dual-SG 17..32),
+      # expert 7: 45 pairs (2 tiles: 32 + 13), expert 11: 125 pairs (4 tiles: 32*3 + 29), others: 0
+      mixed_list =
+        List.duplicate(0, 3) ++
+          List.duplicate(2, 19) ++
+          List.duplicate(7, 45) ++
+          List.duplicate(11, 125)
+
+      mixed_s64 =
+        Nx.tensor(mixed_list, type: :s64, backend: Nx.BinaryBackend)
+        |> Nx.reshape({m, k_top})
+
+      fun = fn xv, qwv, ri -> Quantization.gather_matmul(xv, qwv, ri) end
+
+      for idx <- [all_to_one, mixed_s64] do
+        ref = fun.(x, qw, idx)
+
+        compiled =
+          DarkFlameMaster.compile(
+            fun,
+            [Nx.to_template(x), Nx.to_template(qw), Nx.to_template(idx)],
+            compile_opts
+          )
+
+        got = compiled.(to_gpu(x), transfer_qw(qw), to_gpu(idx))
+        assert_allclose(got, ref, {:bf, 16})
+      end
+
+      # Case 3: Prefill :lhs_indexed (pairs=96 > 64) with s32 lhs_indices + s64 rhs_indices
+      lhs_vals = for i <- 0..95, do: rem(i * 7 + 3, m)
+      rhs_vals = for i <- 0..95, do: if(i < 50, do: 3, else: rem(i, 4))
+      lhs_idx = Nx.tensor(lhs_vals, type: :s32, backend: Nx.BinaryBackend)
+      rhs_idx = Nx.tensor(rhs_vals, type: :s64, backend: Nx.BinaryBackend)
+
+      fun_lhs = fn xv, qwv, li, ri ->
+        Quantization.gather_matmul(xv, qwv, ri, lhs_indices: li)
+      end
+
+      ref_lhs = fun_lhs.(x, qw, lhs_idx, rhs_idx)
+
+      compiled_lhs =
+        DarkFlameMaster.compile(
+          fun_lhs,
+          [
+            Nx.to_template(x),
+            Nx.to_template(qw),
+            Nx.to_template(lhs_idx),
+            Nx.to_template(rhs_idx)
+          ],
+          compile_opts
+        )
+
+      got_lhs = compiled_lhs.(to_gpu(x), transfer_qw(qw), to_gpu(lhs_idx), to_gpu(rhs_idx))
+      assert_allclose(got_lhs, ref_lhs, {:bf, 16})
+    end
+
+    @tag :gpu
+    test "adversarial OOB expert IDs and OOB lhs_indices on prefill produce exact zeros safely" do
+      compile_opts =
+        if metal4_enabled?(), do: [device: :gpu, metal4_native: true], else: [device: :gpu]
+
+      e = 6
+      h = 128
+      inter = 64
+      m = 20
+      k_top = 4
+      x = deterministic_tensor({m, h}, {:bf, 16}, 901, 0.3)
+
+      qw =
+        Quantization.quantize(deterministic_tensor({e, inter, h}, {:bf, 16}, 902, 0.25),
+          bits: 4,
+          group_size: 64
+        )
+
+      # Mix valid experts (0..5 across single-SG and dual-SG counts) AND adversarial OOB values
+      for {idx_type, bad_vals} <- [
+            {{:s, 32}, [-1, e, e + 100, 2_147_483_647, -2_147_483_648]},
+            {{:s, 64},
+             [-1, e, 0xFFFF_FFFF, 9_223_372_036_854_775_807, -9_223_372_036_854_775_808]}
+          ] do
+        # 16 rows x 4 valid (including 20 hits on expert 1 -> dual-SG, 4 hits on expert 2 -> single-SG)
+        # + 4 rows x 4 = 16 OOB slots (hitting sentinel bucket E!)
+        valid_flat =
+          List.duplicate(1, 20) ++
+            List.duplicate(2, 4) ++
+            List.duplicate(0, 12) ++
+            List.duplicate(3, 12) ++
+            List.duplicate(4, 8) ++
+            List.duplicate(5, 8)
+
+        oob_flat = for i <- 0..15, do: Enum.at(bad_vals, rem(i, length(bad_vals)))
+
+        rhs_idx =
+          Nx.tensor(valid_flat ++ oob_flat, type: idx_type, backend: Nx.BinaryBackend)
+          |> Nx.reshape({m, k_top})
+
+        fun = fn xv, qwv, ri -> Quantization.gather_matmul(xv, qwv, ri) end
+        ref = fun.(x, qw, rhs_idx)
+
+        compiled =
+          DarkFlameMaster.compile(
+            fun,
+            [Nx.to_template(x), Nx.to_template(qw), Nx.to_template(rhs_idx)],
+            compile_opts
+          )
+
+        got = compiled.(to_gpu(x), transfer_qw(qw), to_gpu(rhs_idx))
+        assert_allclose(got, ref, {:bf, 16})
+
+        # Tail 4 rows (rows 16..19) are 100% OOB -> strictly all 0.0
+        oob_slice =
+          got
+          |> Nx.backend_copy(Nx.BinaryBackend)
+          |> Nx.slice([16, 0, 0], [4, k_top, inter])
+          |> to_host_f32()
+
+        assert Enum.all?(oob_slice, &(&1 == 0.0))
+      end
+
+      # Also OOB lhs_indices hitting both single-SG (expert 0: 4 pairs) and multi-tile (expert 1: 72 pairs)
+      lhs_bad_vals =
+        [-1, m, 0, 2_147_483_647] ++
+          for i <- 0..71 do
+            if rem(i, 9) == 0, do: -5, else: if(rem(i, 9) == 1, do: m + 7, else: rem(i, m))
+          end
+
+      rhs_lhs_vals = List.duplicate(0, 4) ++ List.duplicate(1, 72)
+      lhs_bad = Nx.tensor(lhs_bad_vals, type: :s32, backend: Nx.BinaryBackend)
+      rhs_ok = Nx.tensor(rhs_lhs_vals, type: :s32, backend: Nx.BinaryBackend)
+
+      fun_lhs = fn xv, qwv, li, ri ->
+        Quantization.gather_matmul(xv, qwv, ri, lhs_indices: li)
+      end
+
+      ref_lhs = fun_lhs.(x, qw, lhs_bad, rhs_ok)
+
+      c_lhs =
+        DarkFlameMaster.compile(
+          fun_lhs,
+          [
+            Nx.to_template(x),
+            Nx.to_template(qw),
+            Nx.to_template(lhs_bad),
+            Nx.to_template(rhs_ok)
+          ],
+          compile_opts
+        )
+
+      got_lhs = c_lhs.(to_gpu(x), transfer_qw(qw), to_gpu(lhs_bad), to_gpu(rhs_ok))
+      assert_allclose(got_lhs, ref_lhs, {:bf, 16})
+    end
+
+    @tag :gpu
+    test "dynamic M MoE graph executes accurately at both M=1 (decode) and M=24 (prefill)" do
+      compile_opts =
+        if metal4_enabled?(), do: [device: :gpu, metal4_native: true], else: [device: :gpu]
+
+      e = 12
+      h = 128
+      inter = 64
+
+      rw = deterministic_tensor({e, h}, {:bf, 16}, 950, 0.25)
+
+      g_qw =
+        Quantization.quantize(deterministic_tensor({e, inter, h}, {:bf, 16}, 951, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      u_qw =
+        Quantization.quantize(deterministic_tensor({e, inter, h}, {:bf, 16}, 952, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      d_qw =
+        Quantization.quantize(deterministic_tensor({e, h, inter}, {:bf, 16}, 953, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      fun = fn xv, rwv, gq, uq, dq ->
+        logits = Nx.dot(Nx.as_type(xv, :f32), [1], Nx.as_type(rwv, :f32), [1])
+        {vals, idx} = Nx.top_k(logits, k: 4)
+        vm = Nx.reduce_max(vals, axes: [-1], keep_axes: true)
+        ve = Nx.exp(Nx.subtract(vals, vm))
+        wts = Nx.divide(ve, Nx.sum(ve, axes: [-1], keep_axes: true))
+        g = Quantization.gather_matmul(xv, gq, idx)
+        u = Quantization.gather_matmul(xv, uq, idx)
+        mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+        d = Quantization.gather_matmul(mid, dq, idx)
+
+        Nx.as_type(
+          Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wts, -1)), axes: [1]),
+          :bf16
+        )
+      end
+
+      compiled =
+        DarkFlameMaster.compile(
+          fun,
+          [
+            DarkFlameMaster.dyn({:m, h}, :bf16),
+            Nx.to_template(rw),
+            Nx.to_template(g_qw),
+            Nx.to_template(u_qw),
+            Nx.to_template(d_qw)
+          ],
+          compile_opts
+        )
+
+      rw_g = to_gpu(rw)
+      g_g = transfer_qw(g_qw)
+      u_g = transfer_qw(u_qw)
+      d_g = transfer_qw(d_qw)
+
+      for m <- [1, 24] do
+        x = deterministic_tensor({m, h}, {:bf, 16}, 960 + m, 0.3)
+        ref = fun.(x, rw, g_qw, u_qw, d_qw)
+        got = compiled.(to_gpu(x), rw_g, g_g, u_g, d_g)
+        assert_allclose(got, ref, {:bf, 16}, {5.0e-2, 5.0e-2})
+      end
+    end
+
+    @tag :gpu
+    test "shared MoE routing plan combines broadcast_t t_dim requirements across consumers in any order" do
+      compile_opts =
+        if metal4_enabled?(), do: [device: :gpu, metal4_native: true], else: [device: :gpu]
+
+      e = 8
+      h = 64
+      inter = 64
+
+      qw1 =
+        Quantization.quantize(deterministic_tensor({e, inter, h}, {:bf, 16}, 971, 0.25),
+          bits: 4,
+          group_size: 64
+        )
+
+      qw2 =
+        Quantization.quantize(deterministic_tensor({e, inter, h}, {:bf, 16}, 972, 0.25),
+          bits: 4,
+          group_size: 64
+        )
+
+      # pairs = 64: x1 uses t_dim = 8 (ceil_div(64, 8) == 8 <= 8) while x2 uses t_dim = 4
+      # (ceil_div(64, 4) == 16 > 8), sharing the same rhs_indices buffer via zero-copy reshape.
+      x1 = deterministic_tensor({8, 1, h}, {:bf, 16}, 973, 0.3)
+      x2 = deterministic_tensor({16, 1, h}, {:bf, 16}, 974, 0.3)
+
+      rhs_idx =
+        Nx.tensor(for(i <- 0..63, do: rem(i * 3 + 1, e)),
+          type: :s32,
+          backend: Nx.BinaryBackend
+        )
+        |> Nx.reshape({8, 8})
+
+      fun_8_then_4 = fn xv1, xv2, q1, q2, ri ->
+        y1 = Quantization.gather_matmul(xv1, q1, ri)
+        y2 = Quantization.gather_matmul(xv2, q2, Nx.reshape(ri, {16, 4}))
+        {y1, y2}
+      end
+
+      fun_4_then_8 = fn xv1, xv2, q1, q2, ri ->
+        y2 = Quantization.gather_matmul(xv2, q2, Nx.reshape(ri, {16, 4}))
+        y1 = Quantization.gather_matmul(xv1, q1, ri)
+        {y2, y1}
+      end
+
+      {ref1, ref2} = fun_8_then_4.(x1, x2, qw1, qw2, rhs_idx)
+
+      tmpls = [
+        Nx.to_template(x1),
+        Nx.to_template(x2),
+        Nx.to_template(qw1),
+        Nx.to_template(qw2),
+        Nx.to_template(rhs_idx)
+      ]
+
+      # Verify graph lowering genuinely visits t_dim=8 before t_dim=4 vs t_dim=4 before t_dim=8
+      gather_t_dims = fn fun ->
+        {g, _s} = DarkFlameMaster.Dynamic.build_graph(fun, tmpls, device: :gpu)
+
+        g.nodes
+        |> Map.values()
+        |> Enum.filter(&(&1.op == :gather_quant_matmul))
+        |> Enum.sort_by(& &1.id)
+        |> Enum.map(& &1.t_dim)
+      end
+
+      assert gather_t_dims.(fun_8_then_4) == [8, 4]
+      assert gather_t_dims.(fun_4_then_8) == [4, 8]
+
+      x1_g = to_gpu(x1)
+      x2_g = to_gpu(x2)
+      q1_g = transfer_qw(qw1)
+      q2_g = transfer_qw(qw2)
+      ri_g = to_gpu(rhs_idx)
+
+      for {fun, swapped?} <- [{fun_8_then_4, false}, {fun_4_then_8, true}] do
+        if metal4_enabled?() do
+          kids = compile_plan_kids(fun, tmpls)
+          assert kids == [155, 156, 156]
+          refute 147 in kids
+        end
+
+        m4_before = Metal4Plan.bridge_info()
+        compiled = DarkFlameMaster.compile(fun, tmpls, compile_opts)
+        raw_out = compiled.(x1_g, x2_g, q1_g, q2_g, ri_g)
+        {got1, got2} = if swapped?, do: {elem(raw_out, 1), elem(raw_out, 0)}, else: raw_out
+        m4_after = Metal4Plan.bridge_info()
+
+        assert Map.get(m4_after, :fallback_count, 0) == Map.get(m4_before, :fallback_count, 0)
+        assert_allclose(got1, ref1, {:bf, 16}, {5.0e-2, 5.0e-2})
+        assert_allclose(got2, ref2, {:bf, 16}, {5.0e-2, 5.0e-2})
+      end
+    end
+  end
 end

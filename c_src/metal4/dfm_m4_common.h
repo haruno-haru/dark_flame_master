@@ -372,6 +372,32 @@ struct GatherQmmCombineParams {
     uint pad0;
 };
 
+struct MoeRoutePlanParams {
+    uint pairs;
+    uint E;
+    uint bm;
+    uint max_tiles;
+    uint idx_is_s32;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct GatherQmmExpertParams {
+    uint pairs;
+    uint E;
+    uint N;
+    uint K;
+    uint m_lhs;
+    uint t_dim;
+    uint x_mode;          /* 0: broadcast_t, 1: per_pair, 2: lhs_indexed */
+    uint has_bias;
+    uint lhs_idx_is_s32;
+    uint bm;
+    uint max_tiles;
+    uint pad0;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)

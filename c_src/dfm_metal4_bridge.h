@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            9u
+#define DFM_M4_BRIDGE_ABI            10u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -256,7 +256,12 @@ typedef enum {
     DFM_M4_K_GATHER_QMM_W4G64_COMBINE_F16 = 153,
     DFM_M4_K_GATHER_QMM_W4G64_COMBINE_F16_INPLACE = 154,
 
-    DFM_M4_KERNEL_COUNT = 155
+    /* GPU-sorted adaptive W4 g64 MoE prefill (shared route planner + expert-stationary compute) */
+    DFM_M4_K_MOE_ROUTE_PLAN = 155,
+    DFM_M4_K_GATHER_QMM_W4G64_EXPERT_BF16 = 156,
+    DFM_M4_K_GATHER_QMM_W4G64_EXPERT_F16 = 157,
+
+    DFM_M4_KERNEL_COUNT = 158
 } DfmM4KernelId;
 
 typedef struct {

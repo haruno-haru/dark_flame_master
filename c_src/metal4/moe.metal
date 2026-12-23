@@ -721,3 +721,521 @@ kernel void dfm_m4_gather_qmm_w4g64_combine_##SFX##_inplace(                    
 
 DEFINE_GATHER_QMM_W4G64_COMBINE(bf16, bfloat)
 DEFINE_GATHER_QMM_W4G64_COMBINE(f16,  half)
+
+/* =========================================================================
+ * 4. GPU Counting Sort & Static-Upper-Bound Tile Planner (E <= 1024)
+ * ========================================================================= */
+
+kernel void dfm_m4_moe_route_plan(
+    const device uchar *rhs_idx [[buffer(0)]],
+    device uint *sorted_pairs [[buffer(1)]],
+    device uint4 *tile_desc [[buffer(2)]],
+    device uint *num_tiles [[buffer(3)]],
+    constant MoeRoutePlanParams &p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]],
+    uint lid [[thread_index_in_simdgroup]]
+) {
+    threadgroup atomic_uint hist[1025];
+    threadgroup uint offsets[1025];
+    threadgroup uint tile_prefix[1025];
+    threadgroup uint sm_wc[8];
+    threadgroup uint sm_wt[8];
+    threadgroup uint sm_tot_tiles;
+
+    uint E = p.E;
+    uint bm = p.bm;
+    uint pairs = p.pairs;
+
+    /* 1. Zero histogram buckets 0..E (bucket E collects OOB expert IDs). */
+    for (uint b = tid; b <= E; b += 256u) {
+        atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* 2. Histogram pass over all pairs. */
+    for (ulong i = ulong(tid); i < ulong(pairs); i += 256ul) {
+        long raw_e = dfm_moe_read_idx(rhs_idx, i, p.idx_is_s32);
+        uint b = (raw_e >= 0L && ulong(raw_e) < ulong(E)) ? uint(raw_e) : E;
+        atomic_fetch_add_explicit(&hist[b], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* 3. Two-level exclusive prefix sum across 0..E (up to 1025 buckets -> 5/thread). */
+    uint b0 = tid * 5u;
+    uint lc[5];
+    uint lt[5];
+    uint sum_c = 0u;
+    uint sum_t = 0u;
+    for (uint j = 0u; j < 5u; j++) {
+        uint b = b0 + j;
+        uint cnt = (b <= E) ? atomic_load_explicit(&hist[b], memory_order_relaxed) : 0u;
+        uint nt = (cnt == 0u) ? 0u : uint((ulong(cnt) + ulong(bm) - 1ul) / ulong(bm));
+        lc[j] = sum_c;
+        lt[j] = sum_t;
+        sum_c += cnt;
+        sum_t += nt;
+    }
+
+    uint wc_excl = simd_prefix_exclusive_sum(sum_c);
+    uint wt_excl = simd_prefix_exclusive_sum(sum_t);
+    if (lid == 31u) {
+        sm_wc[sid] = wc_excl + sum_c;
+        sm_wt[sid] = wt_excl + sum_t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sid == 0u) {
+        uint vc = (lid < 8u) ? sm_wc[lid] : 0u;
+        uint vt = (lid < 8u) ? sm_wt[lid] : 0u;
+        uint sc = simd_prefix_exclusive_sum(vc);
+        uint st = simd_prefix_exclusive_sum(vt);
+        uint tot_t = simd_sum(vt);
+        if (lid < 8u) {
+            sm_wc[lid] = sc;
+            sm_wt[lid] = st;
+        }
+        if (lid == 0u) {
+            uint clamped_t = min(tot_t, p.max_tiles);
+            sm_tot_tiles = clamped_t;
+            num_tiles[0] = clamped_t;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint base_c = sm_wc[sid] + wc_excl;
+    uint base_t = sm_wt[sid] + wt_excl;
+    for (uint j = 0u; j < 5u; j++) {
+        uint b = b0 + j;
+        if (b <= E) {
+            uint off = base_c + lc[j];
+            offsets[b] = off;
+            tile_prefix[b] = base_t + lt[j];
+            atomic_store_explicit(&hist[b], off, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* 4. Scatter pair indices into expert-contiguous sorted_pairs[0..pairs-1]. */
+    for (ulong i = ulong(tid); i < ulong(pairs); i += 256ul) {
+        long raw_e = dfm_moe_read_idx(rhs_idx, i, p.idx_is_s32);
+        uint b = (raw_e >= 0L && ulong(raw_e) < ulong(E)) ? uint(raw_e) : E;
+        uint pos = atomic_fetch_add_explicit(&hist[b], 1u, memory_order_relaxed);
+        sorted_pairs[pos] = uint(i);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* 5. Emit active tile descriptors + sentinel-fill unused tail [tot_tiles..max_tiles-1]. */
+    for (uint b = tid; b <= E; b += 256u) {
+        uint start = offsets[b];
+        uint end = atomic_load_explicit(&hist[b], memory_order_relaxed);
+        uint cnt = end - start;
+        if (cnt > 0u) {
+            uint t0 = tile_prefix[b];
+            uint nt = uint((ulong(cnt) + ulong(bm) - 1ul) / ulong(bm));
+            uint exp_val = (b < E) ? b : 0xFFFFFFFFu;
+            for (uint ti = 0u; ti < nt; ti++) {
+                if (t0 + ti < p.max_tiles) {
+                    uint s = start + ti * bm;
+                    uint c = min(bm, cnt - ti * bm);
+                    tile_desc[t0 + ti] = uint4(exp_val, s, c, 0u);
+                }
+            }
+        }
+    }
+    ulong tot_tiles = ulong(sm_tot_tiles);
+    for (ulong ti = tot_tiles + ulong(tid); ti < ulong(p.max_tiles); ti += 256ul) {
+        tile_desc[ti] = uint4(0xFFFFFFFFu, 0u, 0u, 0u);
+    }
+}
+
+/* =========================================================================
+ * 5. Software-Pipelined Expert-Stationary W4 g64 NAX Prefill Kernel (BM=32)
+ * ========================================================================= */
+
+__attribute__((always_inline)) static short2 dfm_moe_nax_16x32_coord(uint lid) {
+    short qid = short(lid >> 2);
+    short fm = short((qid & 4) | ((lid >> 1) & 3));
+    short fn = short(((qid & 2) | (lid & 1)) * 4);
+    return short2(fn, fm);
+}
+
+template <typename T>
+__attribute__((always_inline)) static void dfm_moe_nax_mma_16x32x16(
+    thread vec<float, 8> &c0,
+    thread vec<float, 8> &c1,
+    const thread vec<T, 8> &a,
+    const thread vec<T, 8> &b0,
+    const thread vec<T, 8> &b1
+) {
+    constexpr auto desc = matmul2d_descriptor(
+        16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroup> op;
+    auto ct_a = op.template get_left_input_cooperative_tensor<T, T, float>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
+    auto ct_c = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 8; i++) ct_a[i] = a[i];
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 8; i++) { ct_b[i] = b0[i]; ct_b[8 + i] = b1[i]; }
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 8; i++) { ct_c[i] = c0[i]; ct_c[8 + i] = c1[i]; }
+    op.run(ct_a, ct_b, ct_c);
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 8; i++) { c0[i] = ct_c[i]; c1[i] = ct_c[8 + i]; }
+}
+
+template <typename T>
+static inline vec<T, 4> dfm_moe_load_vec4(const device T *ptr, bool aligned8) {
+    using Vec4 = vec<T, 4>;
+    if (aligned8) {
+        return *reinterpret_cast<const device Vec4 *>(ptr);
+    }
+    return Vec4(ptr[0], ptr[1], ptr[2], ptr[3]);
+}
+
+template <typename T>
+__attribute__((noinline)) static void dfm_moe_w4_k64_f32_fallback(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    uint e,
+    uint n0,
+    int sn_col,
+    uint xr0,
+    uint xr1,
+    bool ok0,
+    bool ok1,
+    uint k,
+    uint N,
+    uint K,
+    uint k_words,
+    uint num_groups,
+    bool has_bias,
+    short2 sc,
+    thread vec<float, 8> D[2]
+) {
+    const device T *x0_row = ok0 ? (x + ulong(xr0) * ulong(K) + ulong(k)) : x;
+    const device T *x1_row = ok1 ? (x + ulong(xr1) * ulong(K) + ulong(k)) : x;
+    ulong g = ulong(k >> 6);
+    ulong kw_off = ulong(k >> 3);
+    float sub_bias = has_bias ? 128.0f : 136.0f;
+    for (short n = 0; n < 2; n++) {
+        uint oc_base = n0 + uint(sn_col) + uint(n) * 16u + uint(sc.x);
+        for (uint c = 0u; c < 4u; c++) {
+            uint col = oc_base + c;
+            if (col < N) {
+                ulong e_col = ulong(e) * ulong(N) + ulong(col);
+                float sc_c = float(scales[e_col * ulong(num_groups) + g]);
+                float bi_c = has_bias ? float(biases[e_col * ulong(num_groups) + g]) : 0.0f;
+                const device uint *wp_c = w_packed + e_col * ulong(k_words) + kw_off;
+                float acc0 = 0.0f;
+                float acc1 = 0.0f;
+                for (uint wi = 0u; wi < 8u; wi++) {
+                    uint raw_w = wp_c[wi];
+                    float4 qlo = dfm_unpack_w4_lo4(raw_w, sub_bias);
+                    float4 qhi = dfm_unpack_w4_hi4(raw_w, sub_bias);
+                    float4 wlo = has_bias ? fma(qlo, sc_c, bi_c) : (qlo * sc_c);
+                    float4 whi = has_bias ? fma(qhi, sc_c, bi_c) : (qhi * sc_c);
+                    uint bk = wi * 8u;
+                    if (ok0) {
+                        float4 x0_lo = float4(float(x0_row[bk + 0u]), float(x0_row[bk + 1u]), float(x0_row[bk + 2u]), float(x0_row[bk + 3u]));
+                        float4 x0_hi = float4(float(x0_row[bk + 4u]), float(x0_row[bk + 5u]), float(x0_row[bk + 6u]), float(x0_row[bk + 7u]));
+                        acc0 += dot(x0_lo, wlo) + dot(x0_hi, whi);
+                    }
+                    if (ok1) {
+                        float4 x1_lo = float4(float(x1_row[bk + 0u]), float(x1_row[bk + 1u]), float(x1_row[bk + 2u]), float(x1_row[bk + 3u]));
+                        float4 x1_hi = float4(float(x1_row[bk + 4u]), float(x1_row[bk + 5u]), float(x1_row[bk + 6u]), float(x1_row[bk + 7u]));
+                        acc1 += dot(x1_lo, wlo) + dot(x1_hi, whi);
+                    }
+                }
+                if (ok0) D[n][c] += acc0;
+                if (ok1) D[n][4u + c] += acc1;
+            }
+        }
+    }
+}
+
+template <typename T>
+static void dfm_gather_qmm_w4g64_expert_impl(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device uint *sorted_pairs,
+    const device uint4 *tile_desc,
+    const device uint *num_tiles,
+    const device uchar *lhs_idx,
+    device T *out,
+    constant GatherQmmExpertParams &p,
+    threadgroup uint *sm_pair,
+    threadgroup uint *sm_xrow,
+    threadgroup T *Ws,
+    threadgroup uint *Ws_ovf,
+    uint2 tgid,
+    uint tid,
+    uint sid,
+    uint lid
+) {
+    constexpr int BN = 64, BK = 64, BK_pad = 72, tile_size = BN * BK_pad;
+    using Vec4 = vec<T, 4>;
+    using Vec8 = vec<T, 8>;
+
+    uint n0 = tgid.x * 64u;
+    uint tile_id = tgid.y;
+    if (n0 >= p.N) return;
+
+    uint active_tiles = num_tiles[0];
+    if (tile_id >= active_tiles || tile_id >= p.max_tiles) return;
+
+    uint4 td = tile_desc[tile_id];
+    uint raw_e = td.x;
+    uint start = td.y;
+    uint count = td.z;
+    if (count == 0u || start >= p.pairs) return;
+    if (count > p.bm) count = p.bm;
+    if (start + count > p.pairs) count = p.pairs - start;
+
+    /* Sentinel OOB bucket: zero output rows for all OOB pairs in this tile. */
+    if (raw_e >= p.E) {
+        uint total = count * 64u;
+        for (uint i = tid; i < total; i += 128u) {
+            uint ci = i >> 6;
+            uint col = n0 + (i & 63u);
+            if (col < p.N) {
+                uint pair = sorted_pairs[start + ci];
+                if (pair < p.pairs) {
+                    out[ulong(pair) * ulong(p.N) + ulong(col)] = T(0.0f);
+                }
+            }
+        }
+        return;
+    }
+
+    uint e = raw_e;
+
+    if (tid < count) {
+        uint pair = sorted_pairs[start + tid];
+        bool p_ok = (pair < p.pairs);
+        sm_pair[tid] = p_ok ? pair : 0xFFFFFFFFu;
+        if (p_ok) {
+            long raw_x = 0L;
+            if (p.x_mode == 0u) {
+                raw_x = long(pair / p.t_dim);
+            } else if (p.x_mode == 1u) {
+                raw_x = long(pair);
+            } else {
+                raw_x = dfm_moe_read_idx(lhs_idx, ulong(pair), p.lhs_idx_is_s32);
+            }
+            bool x_ok = (raw_x >= 0L) && (ulong(raw_x) < ulong(p.m_lhs));
+            sm_xrow[tid] = x_ok ? uint(raw_x) : 0xFFFFFFFFu;
+        } else {
+            sm_xrow[tid] = 0xFFFFFFFFu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint K = p.K;
+    uint k_words = K >> 3;
+    uint num_groups = K >> 6;
+    bool has_bias = (p.has_bias != 0u);
+    float sub_bias = has_bias ? 128.0f : 136.0f;
+
+    /* 128 threads cooperatively prefetch & dequantize 64 x 64 B-tile into double-buffered Ws. */
+    short bi = short(tid >> 1);
+    short bj = short((tid & 1u) * 16u);
+    uint gn = n0 + uint(bi);
+    bool gn_ok = (gn < p.N);
+    ulong e_row = ulong(e) * ulong(p.N) + ulong(gn_ok ? gn : 0u);
+    const device uint *w_src = w_packed + e_row * ulong(k_words) + ulong(uint(bj) >> 2);
+    const device T *s_src = scales + e_row * ulong(num_groups);
+    const device T *b_src = has_bias ? (biases + e_row * ulong(num_groups)) : s_src;
+
+    auto do_store = [&](const thread uint raw[4], T sc_t, T bi_t, threadgroup T *dst_base, uint buf_idx) {
+        threadgroup Vec8 *d8 = reinterpret_cast<threadgroup Vec8 *>(dst_base + int(bi) * BK_pad + int(bj) * 2);
+        constexpr float k_max_fin = is_same_v<T, half> ? 65504.0f : 3.38953139e38f;
+        float sc = float(sc_t);
+        float bi_f = has_bias ? float(bi_t) : 0.0f;
+        bool row_ovf = gn_ok && !(fabs(sc) * 15.0f + fabs(bi_f) <= k_max_fin);
+        uint warp_ovf = simd_or(uint(row_ovf));
+        if (lid == 0u) Ws_ovf[buf_idx * 4u + sid] = warp_ovf;
+        if (!gn_ok) {
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < 4; i++) d8[i] = Vec8(T(0.0f));
+            return;
+        }
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 4; i++) {
+            float4 q0 = dfm_unpack_w4_lo4(raw[i], sub_bias);
+            float4 q1 = dfm_unpack_w4_hi4(raw[i], sub_bias);
+            Vec4 a0 = Vec4(has_bias ? fma(q0, sc, bi_f) : (q0 * sc));
+            Vec4 a1 = Vec4(has_bias ? fma(q1, sc, bi_f) : (q1 * sc));
+            d8[i] = Vec8(a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w);
+        }
+    };
+
+    /* 2x2 simdgroups: sg_m (0..1) owns 16 rows (BM=32), sg_n (0..1) owns 32 cols (BN=64). */
+    int sg_m = int(sid >> 1);
+    int sg_n = int(sid & 1u);
+    int sm = 16 * sg_m;
+    int sn_col = 32 * sg_n;
+    int rows = int(count) - sm;
+    short2 sc = dfm_moe_nax_16x32_coord(lid);
+    int r0 = sm + int(sc.y);
+    int r1 = r0 + 8;
+    uint xr0 = (r0 < int(count)) ? sm_xrow[r0] : 0xFFFFFFFFu;
+    uint xr1 = (r1 < int(count)) ? sm_xrow[r1] : 0xFFFFFFFFu;
+    bool ok0 = (xr0 != 0xFFFFFFFFu);
+    bool ok1 = (xr1 != 0xFFFFFFFFu);
+    bool x_aligned8 = ((ulong(x) & 7ul) == 0ul);
+    const device T *x0 = ok0 ? (x + ulong(xr0) * ulong(K) + uint(sc.x)) : x;
+    const device T *x1 = ok1 ? (x + ulong(xr1) * ulong(K) + uint(sc.x)) : x;
+
+    vec<float, 8> D[2];
+    D[0] = vec<float, 8>(0.0f);
+    D[1] = vec<float, 8>(0.0f);
+
+    Vec4 a_cur[4][2];
+    Vec4 a_next[4][2];
+
+    /* Prologue: load K=0 weight tile into Ws[0] and K=0 gathered x vectors into registers. */
+    uint raw[4] = { 0u, 0u, 0u, 0u };
+    T sc_t = T(0.0f), bi_t = T(0.0f);
+    if (gn_ok) {
+        uint4 wq = *reinterpret_cast<const device uint4 *>(w_src);
+        raw[0] = wq.x; raw[1] = wq.y; raw[2] = wq.z; raw[3] = wq.w;
+        sc_t = s_src[0];
+        bi_t = has_bias ? b_src[0] : T(0.0f);
+    }
+    do_store(raw, sc_t, bi_t, Ws, 0u);
+
+    if (rows > 0) {
+        #pragma clang loop unroll(full)
+        for (short s = 0; s < 4; s++) {
+            a_cur[s][0] = ok0 ? dfm_moe_load_vec4<T>(x0 + s * 16, x_aligned8) : Vec4(T(0.0f));
+            a_cur[s][1] = ok1 ? dfm_moe_load_vec4<T>(x1 + s * 16, x_aligned8) : Vec4(T(0.0f));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Software-pipelined main K loop: 1 barrier per 64-elem K-tile, zero smem_a.
+     * Validator caps K <= INT32_MAX so k + BK cannot overflow uint32_t. */
+    for (uint k = 0u, it = 0u; k < K; k += uint(BK), it++) {
+        bool more = (k + uint(BK) < K);
+        if (more && gn_ok) {
+            uint4 wq = *reinterpret_cast<const device uint4 *>(w_src + (ulong(k + uint(BK)) >> 3));
+            raw[0] = wq.x; raw[1] = wq.y; raw[2] = wq.z; raw[3] = wq.w;
+            ulong g = ulong(k + uint(BK)) >> 6;
+            sc_t = s_src[g];
+            bi_t = has_bias ? b_src[g] : T(0.0f);
+        }
+        if (rows > 0) {
+            if (more) {
+                ulong kn = ulong(k + uint(BK));
+                #pragma clang loop unroll(full)
+                for (short s = 0; s < 4; s++) {
+                    a_next[s][0] = ok0 ? dfm_moe_load_vec4<T>(x0 + kn + ulong(s * 16), x_aligned8) : Vec4(T(0.0f));
+                    a_next[s][1] = ok1 ? dfm_moe_load_vec4<T>(x1 + kn + ulong(s * 16), x_aligned8) : Vec4(T(0.0f));
+                }
+            }
+            uint cur_buf = it & 1u;
+            bool tile_ovf = ((Ws_ovf[cur_buf * 4u + 0u] | Ws_ovf[cur_buf * 4u + 1u] |
+                              Ws_ovf[cur_buf * 4u + 2u] | Ws_ovf[cur_buf * 4u + 3u]) != 0u);
+            if (__builtin_expect(tile_ovf, 0)) {
+                dfm_moe_w4_k64_f32_fallback<T>(
+                    x, w_packed, scales, biases, e, n0, sn_col, xr0, xr1, ok0, ok1,
+                    k, p.N, K, k_words, num_groups, has_bias, sc, D
+                );
+            } else {
+                const threadgroup T *ws = Ws + cur_buf * tile_size + (sn_col + int(sc.y)) * BK_pad + int(sc.x);
+                #pragma clang loop unroll(full)
+                for (short s = 0; s < 4; s++) {
+                    const threadgroup T *p0 = ws + s * 16;
+                    const threadgroup T *p1 = p0 + 16 * BK_pad;
+                    Vec8 b0, b1;
+                    #pragma clang loop unroll(full)
+                    for (short h = 0; h < 2; h++) {
+                        Vec4 u0 = *reinterpret_cast<const threadgroup Vec4 *>(p0 + h * 8 * BK_pad);
+                        Vec4 u1 = *reinterpret_cast<const threadgroup Vec4 *>(p1 + h * 8 * BK_pad);
+                        #pragma clang loop unroll(full)
+                        for (short c = 0; c < 4; c++) { b0[h * 4 + c] = u0[c]; b1[h * 4 + c] = u1[c]; }
+                    }
+                    Vec8 a;
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) { a[c] = a_cur[s][0][c]; a[4 + c] = a_cur[s][1][c]; }
+                    dfm_moe_nax_mma_16x32x16<T>(D[0], D[1], a, b0, b1);
+                }
+            }
+            if (more) {
+                #pragma clang loop unroll(full)
+                for (short s = 0; s < 4; s++) {
+                    a_cur[s][0] = a_next[s][0];
+                    a_cur[s][1] = a_next[s][1];
+                }
+            }
+        }
+        if (more) {
+            uint next_buf = ((it + 1u) & 1u);
+            do_store(raw, sc_t, bi_t, Ws + next_buf * tile_size, next_buf);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (rows <= 0) return;
+    uint pair0 = (r0 < int(count)) ? sm_pair[r0] : 0xFFFFFFFFu;
+    uint pair1 = (r1 < int(count)) ? sm_pair[r1] : 0xFFFFFFFFu;
+    #pragma clang loop unroll(full)
+    for (short n = 0; n < 2; n++) {
+        uint oc = n0 + uint(sn_col) + uint(n) * 16u + uint(sc.x);
+        if (pair0 < p.pairs && oc < p.N) {
+            ulong o0 = ulong(pair0) * ulong(p.N) + ulong(oc);
+            float4 v0 = ok0 ? float4(D[n][0], D[n][1], D[n][2], D[n][3]) : float4(0.0f);
+            if (oc + 4u <= p.N && ((ulong(out + o0) & 7ul) == 0ul)) {
+                *reinterpret_cast<device Vec4 *>(out + o0) = Vec4(v0);
+            } else {
+                for (uint c = 0u; c < 4u && oc + c < p.N; c++) out[o0 + c] = T(v0[c]);
+            }
+        }
+        if (pair1 < p.pairs && oc < p.N) {
+            ulong o1 = ulong(pair1) * ulong(p.N) + ulong(oc);
+            float4 v1 = ok1 ? float4(D[n][4], D[n][5], D[n][6], D[n][7]) : float4(0.0f);
+            if (oc + 4u <= p.N && ((ulong(out + o1) & 7ul) == 0ul)) {
+                *reinterpret_cast<device Vec4 *>(out + o1) = Vec4(v1);
+            } else {
+                for (uint c = 0u; c < 4u && oc + c < p.N; c++) out[o1 + c] = T(v1[c]);
+            }
+        }
+    }
+}
+
+#define DEFINE_GATHER_QMM_W4G64_EXPERT(SFX, T)                                            \
+kernel void dfm_m4_gather_qmm_w4g64_expert_##SFX(                                         \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device uint *sorted_pairs [[buffer(4)]],                                        \
+    const device uint4 *tile_desc [[buffer(5)]],                                          \
+    const device uint *num_tiles [[buffer(6)]],                                           \
+    const device uchar *lhs_idx [[buffer(7)]],                                            \
+    device T *out [[buffer(8)]],                                                          \
+    constant GatherQmmExpertParams &p [[buffer(9)]],                                      \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup uint sm_pair[32];                                                         \
+    threadgroup uint sm_xrow[32];                                                         \
+    threadgroup T Ws[2 * 64 * 72];                                                        \
+    threadgroup uint Ws_ovf[8];                                                           \
+    dfm_gather_qmm_w4g64_expert_impl<T>(                                                  \
+        x, w, s, b, sorted_pairs, tile_desc, num_tiles, lhs_idx, out, p,                  \
+        sm_pair, sm_xrow, Ws, Ws_ovf, tgid, tid, sid, lid                                 \
+    );                                                                                    \
+}
+
+DEFINE_GATHER_QMM_W4G64_EXPERT(bf16, bfloat)
+DEFINE_GATHER_QMM_W4G64_EXPERT(f16,  half)
