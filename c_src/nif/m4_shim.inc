@@ -97,6 +97,8 @@ static void dfm_m4_call_global_info(const DfmM4Counters *counters, DfmM4Info *ou
         out->jit_archive_store_fail = atomic_load_explicit(&counters->jit_archive_store_fail, memory_order_relaxed);
         out->jit_dispatch_count = atomic_load_explicit(&counters->jit_dispatch_count, memory_order_relaxed);
         out->jit_live_kernels = atomic_load_explicit(&counters->jit_live_kernels, memory_order_relaxed);
+        out->concurrent_exec_count = atomic_load_explicit(&counters->concurrent_exec_count, memory_order_relaxed);
+        out->concurrent_barrier_count = atomic_load_explicit(&counters->concurrent_barrier_count, memory_order_relaxed);
     }
     snprintf(out->reason, sizeof(out->reason), "test harness");
     if (g_dfm_m4_test_ops.global_info) g_dfm_m4_test_ops.global_info(counters, out);
@@ -305,6 +307,8 @@ static inline void dfm_m4_call_global_info(const DfmM4Counters *counters, DfmM4I
         out->jit_archive_store_fail = atomic_load_explicit(&counters->jit_archive_store_fail, memory_order_relaxed);
         out->jit_dispatch_count = atomic_load_explicit(&counters->jit_dispatch_count, memory_order_relaxed);
         out->jit_live_kernels = atomic_load_explicit(&counters->jit_live_kernels, memory_order_relaxed);
+        out->concurrent_exec_count = atomic_load_explicit(&counters->concurrent_exec_count, memory_order_relaxed);
+        out->concurrent_barrier_count = atomic_load_explicit(&counters->concurrent_barrier_count, memory_order_relaxed);
     }
     snprintf(out->reason, sizeof(out->reason), "not compiled");
 }

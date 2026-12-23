@@ -124,6 +124,8 @@ typedef struct {
     ERL_NIF_TERM k_jit_archive_store_fail;
     ERL_NIF_TERM k_jit_dispatch_count;
     ERL_NIF_TERM k_jit_live_kernels;
+    ERL_NIF_TERM k_concurrent_exec_count;
+    ERL_NIF_TERM k_concurrent_barrier_count;
     ERL_NIF_TERM k_gpu_arch;
     ERL_NIF_TERM k_os_build;
     ERL_NIF_TERM k_registry_id;

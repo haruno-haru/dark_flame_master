@@ -17,10 +17,11 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            13u
+#define DFM_M4_BRIDGE_ABI            14u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
+#define DFM_M4_PLAN_FLAG_CONCURRENT  2u
 #define DFM_M4_MAX_ARGS              14u
 #define DFM_M4_MAX_PARAMS            128u
 #define DFM_M4_MAX_CMDS              4096u
@@ -302,7 +303,15 @@ typedef enum {
     DFM_M4_K_SPLITK_REDUCE_F16 = 191,
     DFM_M4_K_SPLITK_REDUCE_F16_INPLACE = 192,
 
-    DFM_M4_KERNEL_COUNT = 193
+    /* Fused broadcast gated residual add + grouped RMSNorm (single pass over h) */
+    DFM_M4_K_BCAST_GATED_ADD_RMS_NORM_BF16 = 193,
+    DFM_M4_K_BCAST_GATED_ADD_RMS_NORM_BF16_INPLACE = 194,
+    DFM_M4_K_BCAST_GATED_ADD_RMS_NORM_F16 = 195,
+    DFM_M4_K_BCAST_GATED_ADD_RMS_NORM_F16_INPLACE = 196,
+    DFM_M4_K_BCAST_GATED_ADD_RMS_NORM_F32 = 197,
+    DFM_M4_K_BCAST_GATED_ADD_RMS_NORM_F32_INPLACE = 198,
+
+    DFM_M4_KERNEL_COUNT = 199
 } DfmM4KernelId;
 
 typedef struct {
@@ -402,6 +411,8 @@ typedef struct {
     _Atomic uint64_t jit_archive_store_fail;
     _Atomic uint64_t jit_dispatch_count;
     _Atomic uint64_t jit_live_kernels;
+    _Atomic uint64_t concurrent_exec_count;
+    _Atomic uint64_t concurrent_barrier_count;
 } DfmM4Counters;
 #else
 typedef struct DfmM4Counters DfmM4Counters;
@@ -439,6 +450,8 @@ typedef struct {
     uint64_t jit_archive_store_fail;
     uint64_t jit_dispatch_count;
     uint64_t jit_live_kernels;
+    uint64_t concurrent_exec_count;
+    uint64_t concurrent_barrier_count;
     char gpu_arch[64];
     char os_build[32];
     uint64_t registry_id;
@@ -464,7 +477,7 @@ _Static_assert(sizeof(DfmM4Arg) == 24, "DfmM4Arg layout mismatch");
 _Static_assert(sizeof(DfmM4Cmd) == 504, "DfmM4Cmd layout mismatch");
 _Static_assert(sizeof(DfmM4JitArgDesc) == 24, "DfmM4JitArgDesc layout mismatch");
 _Static_assert(sizeof(DfmM4JitKernelDesc) == 360, "DfmM4JitKernelDesc layout mismatch");
-_Static_assert(sizeof(DfmM4Counters) == 120, "DfmM4Counters layout mismatch");
+_Static_assert(sizeof(DfmM4Counters) == 136, "DfmM4Counters layout mismatch");
 #endif
 
 /* Query process-wide Metal 4 bridge capability and shared counters. */
@@ -536,7 +549,7 @@ void dfm_m4_unwrap_buf(void *mtl_buf);
 /* Bridge-owned shared buffer allocation for per-stream scratch. */
 void *dfm_m4_alloc_buf(DfmM4Ctx *ctx, size_t length);
 
-/* Per-stream persistent serial encoder lifecycle (strictly single-thread worker-owned). */
+/* Per-stream persistent compute encoder lifecycle (strictly single-thread worker-owned). */
 DfmM4Stream *dfm_m4_stream_create(DfmM4Ctx *ctx);
 void dfm_m4_stream_destroy(DfmM4Stream *stream);
 
@@ -558,7 +571,8 @@ int32_t dfm_m4_validate_plan(
 );
 
 /*
- * Validate and encode a binary POD plan into the stream's persistent serial encoder.
+ * Validate and encode a binary POD plan into the stream's persistent compute encoder
+ * (concurrent with hazard barriers, or serial when DFM_M4_CONCURRENT=0).
  * Never mutates encoder state if validation returns UNSUPPORTED or BOUNDS.
  * *out_did_encode is set to 1 strictly once this job enters the command stream.
  * *out_completed_seq receives the latest proven error-free GPU completion watermark.

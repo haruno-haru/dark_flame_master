@@ -11,6 +11,7 @@ defmodule DarkFlameMaster.Metal4Plan do
   @plan_magic 0x344D4644
   @plan_abi 2
   @plan_flag_flush 1
+  @plan_flag_concurrent 2
   @max_args 14
   @max_params 128
   @max_cmds 4096
@@ -235,6 +236,12 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_splitk_reduce_bf16_inplace 190
   @k_splitk_reduce_f16 191
   @k_splitk_reduce_f16_inplace 192
+  @k_bcast_gated_add_rms_norm_bf16 193
+  @k_bcast_gated_add_rms_norm_bf16_inplace 194
+  @k_bcast_gated_add_rms_norm_f16 195
+  @k_bcast_gated_add_rms_norm_f16_inplace 196
+  @k_bcast_gated_add_rms_norm_f32 197
+  @k_bcast_gated_add_rms_norm_f32_inplace 198
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -371,6 +378,12 @@ defmodule DarkFlameMaster.Metal4Plan do
           |> fuse_cast_gemm_ops(input_slots, output_primary, aliases, donated_by_out)
           |> fuse_gemv_ops(input_slots, output_primary, aliases, donated_by_out)
           |> fuse_moe_decode_ops(input_slots, output_primary, aliases, donated_by_out)
+          |> fuse_bcast_gated_add_rms_norm_ops(
+            input_slots,
+            output_primary,
+            aliases,
+            donated_by_out
+          )
           |> attach_moe_route_plans(input_slots, output_primary, aliases, donated_by_out)
 
         {indexed_ops, jit_kernels} = index_jit_ops(fused_ops)
@@ -1340,6 +1353,136 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  ## Fused Broadcast Gated Residual Add + Grouped RMSNorm (Single Pass Over h)
+
+  defp fuse_bcast_gated_add_rms_norm_ops(
+         ops,
+         input_slots,
+         output_primary,
+         aliases,
+         donated_by_out
+       ) do
+    has_bga? = Enum.any?(ops, &match?({:bcast_gated_add, _}, &1))
+    has_rne? = Enum.any?(ops, &match?({:rms_norm_ex, _}, &1))
+
+    if not (has_bga? and has_rne?) do
+      ops
+    else
+      fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+      indexed = Enum.with_index(ops)
+
+      rne_list =
+        for {{:rms_norm_ex, r}, j} <- indexed do
+          {j, r}
+        end
+
+      {rewritten_rev, dropped} =
+        Enum.reduce(indexed, {[], MapSet.new()}, fn
+          {{:bcast_gated_add, b} = op, i}, {acc, drop} ->
+            case match_bga_rms_norm_consumer(b, i, ops, rne_list, drop, fctx) do
+              {:ok, fused, r_idx} ->
+                {[fused | acc], MapSet.put(drop, r_idx)}
+
+              :nomatch ->
+                {[op | acc], drop}
+            end
+
+          {op, _i}, {acc, drop} ->
+            {[op | acc], drop}
+        end)
+
+      if MapSet.size(dropped) == 0 do
+        ops
+      else
+        rewritten_rev
+        |> Enum.reverse()
+        |> Enum.with_index()
+        |> Enum.reject(fn {_op, idx} -> MapSet.member?(dropped, idx) end)
+        |> Enum.map(&elem(&1, 0))
+      end
+    end
+  end
+
+  defp match_bga_rms_norm_consumer(b, i, ops, rne_list, drop, fctx) do
+    if b.type in [{:bf, 16}, {:f, 16}, {:f, 32}] and
+         SymDim.static_int?(b.g) and b.g >= 1 and b.g <= 64 and
+         SymDim.static_int?(b.d) and b.d > 0 and
+         not Map.has_key?(fctx.aliases, b.out_id) do
+      Enum.find_value(rne_list, :nomatch, fn {j, r} ->
+        if j > i and not MapSet.member?(drop, j) do
+          match_bga_rms_norm_pair(b, i, r, j, ops, fctx)
+        else
+          nil
+        end
+      end)
+    else
+      :nomatch
+    end
+  end
+
+  defp match_bga_rms_norm_pair(b, i, r, j, ops, fctx) do
+    {in_root, in_off} = Lower.resolve_alias_chain(r.in_id, fctx.aliases)
+
+    gamma_mode =
+      cond do
+        SymDim.sub(r.rows, b.m) == 0 and
+          SymDim.static_eq?(r.cols, b.g * b.d) and
+            SymDim.static_eq?(r.group_size, b.d) ->
+          r.gamma_mode
+
+        SymDim.sub(r.rows, SymDim.mul(b.m, b.g)) == 0 and
+          SymDim.static_eq?(r.cols, b.d) and
+            SymDim.static_eq?(r.group_size, b.d) ->
+          if(r.gamma_mode == :none, do: :none, else: :per_group)
+
+        true ->
+          nil
+      end
+
+    with true <- in_root == b.out_id and SymDim.static_eq?(in_off, 0),
+         true <- gamma_mode in [:none, :per_group, :full],
+         true <- r.type == b.type,
+         true <- r.gate_act == 0 and not r.has_preadd?,
+         true <- r.out_id != b.out_id and not Map.has_key?(fctx.aliases, r.out_id),
+         true <- not Map.has_key?(fctx.donated_by_out, r.out_id),
+         true <- not donation_conflicts?(b.out_id, [b.src_id, b.scale_id, r.gamma_id], fctx),
+         true <- no_intervening_writes?(ops, i, j, [b.out_id], fctx),
+         true <-
+           is_nil(r.gamma_id) or no_intervening_writes?(ops, i - 1, j, [r.gamma_id], fctx) do
+      fused =
+        {:bcast_gated_add_rms_norm,
+         %{
+           base_id: b.base_id,
+           src_id: b.src_id,
+           scale_id: b.scale_id,
+           gamma_id: r.gamma_id,
+           h_out_id: b.out_id,
+           norm_out_id: r.out_id,
+           type: b.type,
+           m: b.m,
+           g: b.g,
+           d: b.d,
+           s_stride: b.s_stride,
+           s_off: b.s_off,
+           act_mode: b.act_mode,
+           scale_div: b.scale_div,
+           scale_mul: b.scale_mul,
+           round_act?: b.round_act?,
+           gamma_mode: gamma_mode,
+           eps: r.eps,
+           gamma_shift: r.gamma_shift,
+           cast_before_gamma?: r.cast_before_gamma?,
+           round_shift?: r.round_shift?,
+           orig_bga: b,
+           orig_rne: r
+         }}
+
+      {:ok, fused, j}
+    else
+      _ -> nil
+    end
+  end
+
   ## Shared GPU Routing Plan Attachment for MoE Prefill (1 Sort Reused Across Gate/Up/Down)
 
   defp attach_moe_route_plans(ops, input_slots, output_primary, aliases, donated_by_out) do
@@ -1559,6 +1702,7 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_defs({:qmm_shortk8_gmix, s}), do: [s.out_id]
   defp op_defs({:gated_group_mean, s}), do: [s.out_id]
   defp op_defs({:bcast_gated_add, s}), do: [s.out_id]
+  defp op_defs({:bcast_gated_add_rms_norm, s}), do: [s.h_out_id, s.norm_out_id]
   defp op_defs({:quant_dequant, s}), do: [s.out_id]
   defp op_defs({:gemm, s}), do: [s.out_id]
   defp op_defs({:gemm_mixed, s}), do: [s.out_id]
@@ -1612,6 +1756,9 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   defp op_uses({:gated_group_mean, s}), do: [s.w_id, s.x_id]
   defp op_uses({:bcast_gated_add, s}), do: [s.base_id, s.src_id, s.scale_id]
+
+  defp op_uses({:bcast_gated_add_rms_norm, s}),
+    do: Enum.reject([s.base_id, s.src_id, s.scale_id, s.gamma_id], &is_nil/1)
 
   defp op_uses({:quant_dequant, s}), do: Enum.reject([s.w_id, s.s_id, s.b_id], &is_nil/1)
   defp op_uses({:gemm, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
@@ -2072,7 +2219,8 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
 
     hdr_flags =
-      if Enum.any?(plan.ops, &match?({:arg_reduce, _}, &1)), do: @plan_flag_flush, else: 0
+      if(Enum.any?(plan.ops, &match?({:arg_reduce, _}, &1)), do: @plan_flag_flush, else: 0) |||
+        if(plan_prefers_concurrent?(plan.ops, dims_tuple), do: @plan_flag_concurrent, else: 0)
 
     hdr =
       <<@plan_magic::unsigned-little-32, @plan_abi::unsigned-little-32,
@@ -2080,6 +2228,20 @@ defmodule DarkFlameMaster.Metal4Plan do
         u64!(total_scratch)::unsigned-little-64>>
 
     {:ok, IO.iodata_to_binary([hdr | cmds]), total_scratch}
+  end
+
+  defp plan_prefers_concurrent?(ops, dims_tuple) do
+    length(ops) >= 4 and
+      Enum.any?(ops, fn
+        {:qmm, s} -> eval_dim(s.m, dims_tuple) > 8
+        {:gemm, s} -> eval_dim(s.m, dims_tuple) > 8
+        {:gemm_mixed, s} -> eval_dim(s.m, dims_tuple) > 8
+        {:gather_qmm, s} -> eval_dim(s.pairs, dims_tuple) > 8
+        {:flash_attention, s} -> eval_dim(s.s_q, dims_tuple) > 8
+        {:flash_gqa, s} -> eval_dim(s.s_q, dims_tuple) > 8
+        {:gated_delta_step, s} -> eval_dim(s.t, dims_tuple) > 8
+        _ -> false
+      end)
   end
 
   defp find_free_gap(sorted_live, needed) do
@@ -2572,6 +2734,88 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  defp encode_op({:bcast_gated_add_rms_norm, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    g = eval_dim(s.g, ctx.dims)
+    d = eval_dim(s.d, ctx.dims)
+
+    cond do
+      m <= 0 or g <= 0 or d <= 0 ->
+        []
+
+      m * g * 256 > @max_u32 ->
+        encode_op({:bcast_gated_add, s.orig_bga}, ctx) ++
+          encode_op({:rms_norm_ex, s.orig_rne}, ctx)
+
+      true ->
+        {kid, kid_inpl} =
+          case s.type do
+            {:bf, 16} ->
+              {@k_bcast_gated_add_rms_norm_bf16, @k_bcast_gated_add_rms_norm_bf16_inplace}
+
+            {:f, 16} ->
+              {@k_bcast_gated_add_rms_norm_f16, @k_bcast_gated_add_rms_norm_f16_inplace}
+
+            {:f, 32} ->
+              {@k_bcast_gated_add_rms_norm_f32, @k_bcast_gated_add_rms_norm_f32_inplace}
+          end
+
+        {sdiv_u32, smul_u32} =
+          if s.act_mode == 1 do
+            {f32_bits(s.scale_div), f32_bits(s.scale_mul)}
+          else
+            {0, 0}
+          end
+
+        has_gamma? = s.gamma_mode != :none
+
+        gamma_groups =
+          case s.gamma_mode do
+            :none -> 0
+            :per_group -> 1
+            :full -> g
+          end
+
+        flags =
+          bit(s.round_act?, 0) |||
+            bit(has_gamma?, 1) |||
+            bit(s.cast_before_gamma?, 2) |||
+            bit(s.round_shift?, 3)
+
+        args = [
+          resolve_buf(s.base_id, @arg_read, ctx),
+          resolve_buf(s.src_id, @arg_read, ctx),
+          resolve_buf(s.scale_id, @arg_read, ctx),
+          if(has_gamma?, do: resolve_buf(s.gamma_id, @arg_read, ctx), else: null_arg()),
+          resolve_buf(s.h_out_id, @arg_rw, ctx),
+          resolve_buf(s.norm_out_id, @arg_write, ctx)
+        ]
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(g)::unsigned-little-32, u32!(d)::unsigned-little-32,
+            u32!(s.s_stride)::unsigned-little-32, u32!(s.s_off)::unsigned-little-32,
+            u32!(s.act_mode)::unsigned-little-32, sdiv_u32::unsigned-little-32,
+            smul_u32::unsigned-little-32, u32!(gamma_groups)::unsigned-little-32,
+            f32_bits(s.eps)::unsigned-little-32, f32_bits(d * 1.0)::unsigned-little-32,
+            f32_bits(s.gamma_shift)::unsigned-little-32, u32!(flags)::unsigned-little-32,
+            0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            kid_inpl,
+            0,
+            4,
+            @flag_null_alias_a_on_inpl,
+            {u32!(m * g), 1, 1},
+            {256, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
   defp encode_op({:quant_dequant, s}, ctx) do
     rows = eval_dim(s.rows, ctx.dims)
     k = eval_dim(s.k, ctx.dims)
@@ -2720,7 +2964,11 @@ defmodule DarkFlameMaster.Metal4Plan do
 
       {kid, grid, tg} =
         if use_gemv? do
-          {@k_bf16_gemv_f32, {ceil_div(n, 2), 1, batch}, {64, 1, 1}}
+          if m == 1 and n <= 512 and k >= 1024 do
+            {@k_bf16_gemv_f32, {n, 1, batch}, {128, 1, 1}}
+          else
+            {@k_bf16_gemv_f32, {ceil_div(n, 2), 1, batch}, {64, 1, 1}}
+          end
         else
           _ = i32_nonneg!(m)
           _ = i32_nonneg!(n)
@@ -5015,7 +5263,7 @@ defmodule DarkFlameMaster.Metal4Plan do
 
       cond do
         eff_k < 128 -> 1
-        b * s.h_kv * s_q <= 4 -> min(16, max(2, div(eff_k, 128)))
+        b * s.h_kv * s_q <= 4 -> min(32, max(2, div(eff_k, 128)))
         true -> min(16, max(2, div(eff_k, 128)))
       end
     end

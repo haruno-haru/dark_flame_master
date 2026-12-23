@@ -1918,8 +1918,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-17 atexit registration state + on_upgrade ABI gating (reject ABI 11..16, accept ABI 17). */
-    assert(DFM_NIF_STATE_ABI == 17u);
+    /* Subtest 5D: ABI-18 atexit registration state + on_upgrade ABI gating (reject ABI 11..17, accept ABI 18). */
+    assert(DFM_NIF_STATE_ABI == 18u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
@@ -1954,17 +1954,22 @@ static void test_teardown_and_atexit_drain_safety(void) {
         int upg16 = on_upgrade(uenv, &new_priv, &old_ptr16, 0);
         assert(upg16 != 0);
 
-        DfmNifPriv old_abi17 = {
+        DfmNifPriv old_abi17 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 17u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr17 = &old_abi17;
+        int upg17 = on_upgrade(uenv, &new_priv, &old_ptr17, 0);
+        assert(upg17 != 0);
+
+        DfmNifPriv old_abi18 = {
             .magic = DFM_NIF_PRIV_MAGIC,
             .abi = DFM_NIF_STATE_ABI,
             .pinned = 1,
             .build_flags = DFM_NIF_BUILD_FLAGS,
             .rt = rt
         };
-        void *old_ptr17 = &old_abi17;
+        void *old_ptr18 = &old_abi18;
         int saved_pinned = g_dfm_priv.pinned;
-        int upg17 = on_upgrade(uenv, &new_priv, &old_ptr17, 0);
-        assert(upg17 == 0 && new_priv == (void *)&g_dfm_priv);
+        int upg18 = on_upgrade(uenv, &new_priv, &old_ptr18, 0);
+        assert(upg18 == 0 && new_priv == (void *)&g_dfm_priv);
         assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
 
         DfmNifPriv old_bad_flags = {

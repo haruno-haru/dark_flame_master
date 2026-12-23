@@ -1163,67 +1163,99 @@ static void dfm_key_compress_append_impl(
     uint rotary_dim = p.rotary_dim;
     uint half_rot = rotary_dim >> 1;
 
-    /* Fast zero-SMEM register path for D <= 256, split-half RoPE with half_rot % 32 == 0. */
+    /* Fast zero-SMEM, zero-alloca register path for D <= 256, split-half RoPE with half_rot % 32 == 0. */
     if (D <= 256u && !traditional && (rotary_dim == 0u || (half_rot & 31u) == 0u)) {
-        float regs[8];
+        float4 r0 = float4(0.0f);
+        float4 r1 = float4(0.0f);
         float sq = 0.0f;
-        uint n_it = (D + 31u) >> 5;
-        for (uint k = 0u; k < n_it; k++) {
-            uint c = lid + k * 32u;
-            if (c < D) {
-                T cur_v = raw_k[raw_cur_base + ulong(c)];
-                raw_cache[dst_base + ulong(c)] = cur_v;
-                float acc = 0.0f;
-                for (uint j = 0u; j < r; j++) {
-                    long src_t = abs_t - long(r - 1u) + long(j);
-                    if (src_t >= 0L && src_t >= base_pos && src_t < base_pos + long(p.T)) {
-                        acc += float(raw_k[raw_b_base + ulong(src_t - base_pos) * tok_stride + ulong(c)]);
-                    } else if (src_t >= 0L && ulong(src_t) < ulong(C)) {
-                        acc += float(raw_cache[cache_b_base + ulong(src_t) * ulong(D) + ulong(c)]);
-                    }
-                }
-                float pooled = float(T(acc / r_f));
-                regs[k] = pooled;
-                if (has_norm) sq = fma(pooled, pooled, sq);
-            } else {
-                regs[k] = 0.0f;
-            }
+        #define DFM_KCA_POOL(OFF, FIELD) do {                                             \
+            uint c_ = lid + (OFF);                                                        \
+            if (c_ < D) {                                                                 \
+                T cur_v_ = raw_k[raw_cur_base + ulong(c_)];                               \
+                raw_cache[dst_base + ulong(c_)] = cur_v_;                                 \
+                float acc_ = 0.0f;                                                        \
+                for (uint j_ = 0u; j_ < r; j_++) {                                        \
+                    long src_t_ = abs_t - long(r - 1u) + long(j_);                        \
+                    if (src_t_ >= 0L && src_t_ >= base_pos && src_t_ < base_pos + long(p.T)) { \
+                        acc_ += float(raw_k[raw_b_base + ulong(src_t_ - base_pos) * tok_stride + ulong(c_)]); \
+                    } else if (src_t_ >= 0L && ulong(src_t_) < ulong(C)) {                \
+                        acc_ += float(raw_cache[cache_b_base + ulong(src_t_) * ulong(D) + ulong(c_)]); \
+                    }                                                                     \
+                }                                                                         \
+                float pooled_ = float(T(acc_ / r_f));                                     \
+                (FIELD) = pooled_;                                                        \
+                if (has_norm) sq = fma(pooled_, pooled_, sq);                             \
+            }                                                                             \
+        } while (0)
+        DFM_KCA_POOL(0u, r0.x);   DFM_KCA_POOL(32u, r0.y);
+        DFM_KCA_POOL(64u, r0.z);  DFM_KCA_POOL(96u, r0.w);
+        if (D > 128u) {
+            DFM_KCA_POOL(128u, r1.x); DFM_KCA_POOL(160u, r1.y);
+            DFM_KCA_POOL(192u, r1.z); DFM_KCA_POOL(224u, r1.w);
         }
+        #undef DFM_KCA_POOL
+
         if (has_norm) {
             float inv_rms = rsqrt(simd_sum(sq) * (1.0f / float(D)) + eps);
-            for (uint k = 0u; k < n_it; k++) {
-                uint c = lid + k * 32u;
-                if (c < D) {
-                    float nv = regs[k] * inv_rms;
-                    if (has_gam) {
-                        if (cbg) nv = float(T(nv));
-                        float g = float(k_gam[c]);
-                        if (g_shift != 0.0f) {
-                            g += g_shift;
-                            if (round_shift) g = float(T(g));
-                        }
-                        nv *= g;
-                    }
-                    regs[k] = float(T(nv));
-                }
+            #define DFM_KCA_NORM(OFF, FIELD) do {                                         \
+                uint c_ = lid + (OFF);                                                    \
+                if (c_ < D) {                                                             \
+                    float nv_ = (FIELD) * inv_rms;                                        \
+                    if (has_gam) {                                                        \
+                        if (cbg) nv_ = float(T(nv_));                                     \
+                        float g_ = float(k_gam[c_]);                                      \
+                        if (g_shift != 0.0f) {                                            \
+                            g_ += g_shift;                                                \
+                            if (round_shift) g_ = float(T(g_));                           \
+                        }                                                                 \
+                        nv_ *= g_;                                                        \
+                    }                                                                     \
+                    (FIELD) = float(T(nv_));                                              \
+                }                                                                         \
+            } while (0)
+            DFM_KCA_NORM(0u, r0.x);   DFM_KCA_NORM(32u, r0.y);
+            DFM_KCA_NORM(64u, r0.z);  DFM_KCA_NORM(96u, r0.w);
+            if (D > 128u) {
+                DFM_KCA_NORM(128u, r1.x); DFM_KCA_NORM(160u, r1.y);
+                DFM_KCA_NORM(192u, r1.z); DFM_KCA_NORM(224u, r1.w);
             }
+            #undef DFM_KCA_NORM
         }
+
         uint rot_blocks = half_rot >> 5;
-        for (uint rb = 0u; rb < rot_blocks; rb++) {
-            uint pair_i = rb * 32u + lid;
-            float co = 1.0f;
-            float si = 0.0f;
-            dfm_rope_sincos(rope_pos, pair_i, rotary_dim, log2_theta, co, si);
-            float x1 = regs[rb];
-            float x2 = regs[rb + rot_blocks];
-            regs[rb] = float(T(x1 * co - x2 * si));
-            regs[rb + rot_blocks] = float(T(x2 * co + x1 * si));
+        #define DFM_KCA_ROT(RB_IDX, A, B) do {                                            \
+            float co_ = 1.0f, si_ = 0.0f;                                                 \
+            dfm_rope_sincos(rope_pos, (RB_IDX) * 32u + lid, rotary_dim, log2_theta, co_, si_); \
+            float x1_ = (A), x2_ = (B);                                                   \
+            (A) = float(T(x1_ * co_ - x2_ * si_));                                        \
+            (B) = float(T(x2_ * co_ + x1_ * si_));                                        \
+        } while (0)
+        if (rot_blocks == 1u) {
+            DFM_KCA_ROT(0u, r0.x, r0.y);
+        } else if (rot_blocks == 2u) {
+            DFM_KCA_ROT(0u, r0.x, r0.z);
+            DFM_KCA_ROT(1u, r0.y, r0.w);
+        } else if (rot_blocks == 3u) {
+            DFM_KCA_ROT(0u, r0.x, r0.w);
+            DFM_KCA_ROT(1u, r0.y, r1.x);
+            DFM_KCA_ROT(2u, r0.z, r1.y);
+        } else if (rot_blocks == 4u) {
+            DFM_KCA_ROT(0u, r0.x, r1.x);
+            DFM_KCA_ROT(1u, r0.y, r1.y);
+            DFM_KCA_ROT(2u, r0.z, r1.z);
+            DFM_KCA_ROT(3u, r0.w, r1.w);
         }
-        for (uint k = 0u; k < n_it; k++) {
-            uint c = lid + k * 32u;
-            if (c < D) {
-                block_cache[dst_base + ulong(c)] = T(regs[k]);
-            }
+        #undef DFM_KCA_ROT
+
+        if (lid + 0u   < D) block_cache[dst_base + ulong(lid + 0u)]   = T(r0.x);
+        if (lid + 32u  < D) block_cache[dst_base + ulong(lid + 32u)]  = T(r0.y);
+        if (lid + 64u  < D) block_cache[dst_base + ulong(lid + 64u)]  = T(r0.z);
+        if (lid + 96u  < D) block_cache[dst_base + ulong(lid + 96u)]  = T(r0.w);
+        if (D > 128u) {
+            if (lid + 128u < D) block_cache[dst_base + ulong(lid + 128u)] = T(r1.x);
+            if (lid + 160u < D) block_cache[dst_base + ulong(lid + 160u)] = T(r1.y);
+            if (lid + 192u < D) block_cache[dst_base + ulong(lid + 192u)] = T(r1.z);
+            if (lid + 224u < D) block_cache[dst_base + ulong(lid + 224u)] = T(r1.w);
         }
         return;
     }

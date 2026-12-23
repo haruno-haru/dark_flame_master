@@ -848,8 +848,204 @@ static inline T dfm_apply_attn_gate(T val, T g_raw, bool gate_native) {
     return T(float(val) * gs);
 }
 
-template <typename T, uint MAX_G>
-static void dfm_flash_decode_gqa_core(
+static inline float4 dfm_fd_cblend_pair_v4(float4 x, float wx, float4 y, float wy) {
+    float s = wx + wy;
+    if (s == 0.0f) return x * 0.0f + y * 0.0f;
+    float wa, wb;
+    if (wy <= wx) {
+        wb = wy / s;
+        wa = 1.0f - wb;
+    } else {
+        wa = wx / s;
+        wb = 1.0f - wa;
+    }
+    return dfm_convex_blend_f32x4(x, wa, y, wb);
+}
+
+static inline void dfm_fd_gqa_online_step1_v4(
+    float s,
+    float4 va,
+    float4 vb,
+    thread float &m_val,
+    thread float &l_val,
+    thread float4 &oa,
+    thread float4 &ob,
+    bool has_b
+) {
+    if (isnan(s) || isnan(l_val) || isnan(m_val)) {
+        m_val = NAN;
+        l_val = NAN;
+        oa = float4(NAN);
+        if (has_b) ob = float4(NAN);
+    } else if (s != -INFINITY) {
+        float mn = (l_val == 0.0f) ? s : max(m_val, s);
+        float l_old = (l_val > 0.0f) ? (l_val * exp2((m_val - mn) * DFM_LOG2E)) : 0.0f;
+        float pw = exp2((s - mn) * DFM_LOG2E);
+        float l_new = l_old + pw;
+        if (l_new > 0.0f) {
+            oa = dfm_fd_cblend_pair_v4(oa, l_old, va, pw);
+            if (has_b) ob = dfm_fd_cblend_pair_v4(ob, l_old, vb, pw);
+        }
+        m_val = mn;
+        l_val = l_new;
+    } else {
+        /* Visible key with s == -INFINITY has weight 0; preserve 0 * NaN/Inf -> NaN. */
+        oa += va * 0.0f;
+        if (has_b) ob += vb * 0.0f;
+    }
+}
+
+static inline void dfm_fd_gqa_online_step4_v4(
+    float s0,
+    float s1,
+    float s2,
+    float s3,
+    float4 v0a, float4 v0b,
+    float4 v1a, float4 v1b,
+    float4 v2a, float4 v2b,
+    float4 v3a, float4 v3b,
+    thread float &m_val,
+    thread float &l_val,
+    thread float4 &oa,
+    thread float4 &ob,
+    bool has_b
+) {
+    bool any_nan = isnan(s0) || isnan(s1) || isnan(s2) || isnan(s3) || isnan(l_val) || isnan(m_val);
+    float mb = max(max(s0, s1), max(s2, s3));
+    if (any_nan) {
+        m_val = NAN;
+        l_val = NAN;
+        oa = float4(NAN);
+        if (has_b) ob = float4(NAN);
+    } else if (mb != -INFINITY) {
+        float mn = (l_val == 0.0f) ? mb : max(m_val, mb);
+        float l_old = (l_val > 0.0f) ? (l_val * exp2((m_val - mn) * DFM_LOG2E)) : 0.0f;
+        float p0 = (s0 == -INFINITY) ? 0.0f : exp2((s0 - mn) * DFM_LOG2E);
+        float p1 = (s1 == -INFINITY) ? 0.0f : exp2((s1 - mn) * DFM_LOG2E);
+        float p2 = (s2 == -INFINITY) ? 0.0f : exp2((s2 - mn) * DFM_LOG2E);
+        float p3 = (s3 == -INFINITY) ? 0.0f : exp2((s3 - mn) * DFM_LOG2E);
+        float l01 = p0 + p1;
+        float l23 = p2 + p3;
+        float l_cur = l01 + l23;
+        float l_new = l_old + l_cur;
+        if (l_new > 0.0f) {
+            /* Pairwise convex blend keeps wa + wb <= 1 + 2^-25 across all dtypes so extreme
+             * V (FP16_MAX, BF16_MAX, FLT_MAX) never drifts to +Inf, and blending at l_old == 0
+             * preserves prior NaN/Inf via fma(oa, 0, vblk * 1). */
+            float4 v01a = dfm_fd_cblend_pair_v4(v0a, p0, v1a, p1);
+            float4 v23a = dfm_fd_cblend_pair_v4(v2a, p2, v3a, p3);
+            float4 vblka = dfm_fd_cblend_pair_v4(v01a, l01, v23a, l23);
+            oa = dfm_fd_cblend_pair_v4(oa, l_old, vblka, l_cur);
+            if (has_b) {
+                float4 v01b = dfm_fd_cblend_pair_v4(v0b, p0, v1b, p1);
+                float4 v23b = dfm_fd_cblend_pair_v4(v2b, p2, v3b, p3);
+                float4 vblkb = dfm_fd_cblend_pair_v4(v01b, l01, v23b, l23);
+                ob = dfm_fd_cblend_pair_v4(ob, l_old, vblkb, l_cur);
+            }
+        }
+        m_val = mn;
+        l_val = l_new;
+    } else {
+        /* Visible keys with s == -INFINITY have weight 0; preserve 0 * NaN/Inf -> NaN.
+         * Masked/invalid slots pass v == 0.0f so 0 * 0 == 0 never leaks. */
+        oa += (v0a * 0.0f + v1a * 0.0f) + (v2a * 0.0f + v3a * 0.0f);
+        if (has_b) ob += (v0b * 0.0f + v1b * 0.0f) + (v2b * 0.0f + v3b * 0.0f);
+    }
+}
+
+template <typename T>
+static inline void dfm_fd_gqa_emit_head_v4(
+    const device T *gate,
+    device float *part_o,
+    device float *part_ml,
+    device T *out_direct,
+    uint b,
+    uint hq,
+    uint H_q,
+    uint sq,
+    uint S_q,
+    uint D,
+    uint num_splits,
+    uint split_id,
+    bool q_bshd,
+    bool has_gate,
+    bool gate_native,
+    bool zero_on_empty,
+    float mg,
+    float lg,
+    bool any_valid,
+    float4 oa,
+    float4 ob,
+    bool has_b,
+    uint lid
+) {
+    if (num_splits == 1u) {
+        ulong o_base = q_bshd ? (((ulong(b) * S_q + sq) * H_q + hq) * D)
+                              : (((ulong(b) * H_q + hq) * S_q + sq) * D);
+        bool is_nan = isnan(lg) || (lg > 0.0f && isnan(mg)) || (any_valid && !(lg > 0.0f && isfinite(lg)));
+        bool ok = (!is_nan && lg > 0.0f && isfinite(lg));
+        float empty_v = zero_on_empty ? 0.0f : NAN;
+        float4 fa = is_nan ? float4(NAN) : (ok ? oa : float4(empty_v));
+        uint d0 = lid * 4u;
+        for (uint j = 0u; j < 4u; j++) {
+            T ov = T(fa[j]);
+            if (has_gate) ov = dfm_apply_attn_gate<T>(ov, gate[o_base + d0 + j], gate_native);
+            out_direct[o_base + d0 + j] = ov;
+        }
+        if (has_b) {
+            float4 fb = is_nan ? float4(NAN) : (ok ? ob : float4(empty_v));
+            uint d1 = (lid + 32u) * 4u;
+            for (uint j = 0u; j < 4u; j++) {
+                T ov = T(fb[j]);
+                if (has_gate) ov = dfm_apply_attn_gate<T>(ov, gate[o_base + d1 + j], gate_native);
+                out_direct[o_base + d1 + j] = ov;
+            }
+        }
+    } else {
+        ulong row_id = (ulong(b) * H_q + hq) * S_q + sq;
+        ulong slot = row_id * num_splits + split_id;
+        bool has_val = (lg > 0.0f || isnan(lg));
+        /* Encode valid keys with all -INFINITY scores via l = -1.0f so combine distinguishes empty vs -Inf. */
+        float out_l = has_val ? lg : (any_valid ? -1.0f : 0.0f);
+        if (lid == 0u) {
+            part_ml[slot * 2ul] = has_val ? mg : -INFINITY;
+            part_ml[slot * 2ul + 1ul] = out_l;
+        }
+        device float4 *po4 = reinterpret_cast<device float4 *>(part_o + slot * D);
+        bool keep_o = has_val || any_valid;
+        po4[lid] = keep_o ? oa : float4(0.0f);
+        if (has_b) {
+            po4[lid + 32u] = keep_o ? ob : float4(0.0f);
+        }
+    }
+}
+
+static inline bool dfm_fd_gqa_resolve_item(
+    uint item,
+    uint vis,
+    uint C,
+    bool sparse,
+    bool has_mask,
+    const device uchar *sel_or_mask,
+    const device uint *sel_u32,
+    ulong sel_base,
+    ulong m_base,
+    thread uint &kp_out
+) {
+    if (sparse) {
+        uint raw = sel_u32[sel_base + ulong(item)];
+        bool ok = (raw != 0xFFFFFFFFu) && (raw < vis) && (raw < C);
+        kp_out = ok ? raw : 0u;
+        return ok;
+    }
+    bool ok = (item < vis) && (item < C);
+    if (ok && has_mask) ok = (sel_or_mask[m_base + ulong(item)] != 0u);
+    kp_out = ok ? item : 0u;
+    return ok;
+}
+
+template <typename T, bool IS_D256, bool TWO_HEADS>
+static inline void dfm_flash_decode_gqa_vec_pass(
     const device T *Q,
     const device T *K,
     const device T *V,
@@ -859,13 +1055,6 @@ static void dfm_flash_decode_gqa_core(
     device float *part_ml,
     device T *out_direct,
     constant FlashDecodeGqaParams &p,
-    threadgroup T *sm_q,
-    threadgroup float *sm_s,
-    threadgroup float *sm_m,
-    threadgroup float *sm_l,
-    threadgroup float *sm_alpha,
-    threadgroup uint *sm_kp,
-    threadgroup uint *sm_ok,
     uint b,
     uint hkv,
     uint sq,
@@ -873,7 +1062,277 @@ static void dfm_flash_decode_gqa_core(
     uint vis,
     uint k_start,
     uint k_end,
-    uint tid,
+    uint g0,
+    uint g1,
+    bool has_h1,
+    uint lid
+) {
+    constexpr uint D_C = IS_D256 ? 256u : 128u;
+    uint H_q = p.H_q;
+    uint H_kv = p.H_kv;
+    uint S_q = p.S_q;
+    uint C = p.capacity;
+    uint G = H_q / H_kv;
+    uint num_splits = p.num_splits;
+    float scale = as_type<float>(p.scale_bits);
+    uint fl = p.flags;
+    bool q_bshd = (fl & (1u << 0)) != 0u;
+    bool kv_bshd = (fl & (1u << 1)) != 0u;
+    bool sparse = (fl & (1u << 5)) != 0u;
+    bool has_gate = (fl & (1u << 6)) != 0u;
+    bool gate_native = (fl & (1u << 7)) != 0u;
+    bool has_mask = (fl & (1u << 8)) != 0u;
+    bool mask_batched = (fl & (1u << 9)) != 0u;
+    bool zero_on_empty = (fl & (1u << 10)) != 0u;
+
+    using Vec4 = vec<T, 4>;
+    uint hq0 = hkv * G + g0;
+    ulong q0_off = q_bshd ? (((ulong(b) * S_q + sq) * H_q + hq0) * D_C)
+                          : (((ulong(b) * H_q + hq0) * S_q + sq) * D_C);
+    const device Vec4 *q4_0 = reinterpret_cast<const device Vec4 *>(Q + q0_off);
+    float4 q0a = float4(q4_0[lid]);
+    float4 q0b = IS_D256 ? float4(q4_0[lid + 32u]) : float4(0.0f);
+
+    float4 q1a = float4(0.0f), q1b = float4(0.0f);
+    uint hq1 = hkv * G + g1;
+    if constexpr (TWO_HEADS) {
+        if (has_h1) {
+            ulong q1_off = q_bshd ? (((ulong(b) * S_q + sq) * H_q + hq1) * D_C)
+                                  : (((ulong(b) * H_q + hq1) * S_q + sq) * D_C);
+            const device Vec4 *q4_1 = reinterpret_cast<const device Vec4 *>(Q + q1_off);
+            q1a = float4(q4_1[lid]);
+            if constexpr (IS_D256) q1b = float4(q4_1[lid + 32u]);
+        }
+    }
+
+    ulong kv_stride4 = (kv_bshd ? (ulong(H_kv) * D_C) : ulong(D_C)) >> 2;
+    ulong kv_base = kv_bshd ? ((ulong(b) * C * H_kv + hkv) * D_C)
+                            : ((ulong(b) * H_kv + hkv) * C * D_C);
+    const device Vec4 *K4 = reinterpret_cast<const device Vec4 *>(K + kv_base);
+    const device Vec4 *V4 = reinterpret_cast<const device Vec4 *>(V + kv_base);
+
+    ulong sel_base = (ulong(b) * S_q + sq) * ulong(p.sel_len);
+    ulong m_base = mask_batched ? (ulong(b) * C) : 0ul;
+    const device uint *sel_u32 = reinterpret_cast<const device uint *>(sel_or_mask);
+
+    float m0 = -INFINITY, l0 = 0.0f;
+    float4 o0a = float4(0.0f), o0b = float4(0.0f);
+    float m1 = -INFINITY, l1 = 0.0f;
+    float4 o1a = float4(0.0f), o1b = float4(0.0f);
+    bool any_valid = false;
+
+    uint k = k_start;
+    if (!sparse && !has_mask) {
+        /* Dense causal/unmasked fast loop: 4x unrolled K & V loads with zero barriers. */
+        uint dense_end = min(k_end, min(vis, C));
+        if (k < dense_end) any_valid = true;
+        for (; k + 3u < dense_end; k += 4u) {
+            ulong off0 = ulong(k + 0u) * kv_stride4 + lid;
+            ulong off1 = ulong(k + 1u) * kv_stride4 + lid;
+            ulong off2 = ulong(k + 2u) * kv_stride4 + lid;
+            ulong off3 = ulong(k + 3u) * kv_stride4 + lid;
+
+            float4 k0a = float4(K4[off0]);
+            float4 k1a = float4(K4[off1]);
+            float4 k2a = float4(K4[off2]);
+            float4 k3a = float4(K4[off3]);
+            float4 k0b = float4(0.0f), k1b = float4(0.0f), k2b = float4(0.0f), k3b = float4(0.0f);
+            if constexpr (IS_D256) {
+                k0b = float4(K4[off0 + 32ul]);
+                k1b = float4(K4[off1 + 32ul]);
+                k2b = float4(K4[off2 + 32ul]);
+                k3b = float4(K4[off3 + 32ul]);
+            }
+
+            float d00 = IS_D256 ? (dot(q0a, k0a) + dot(q0b, k0b)) : dot(q0a, k0a);
+            float d01 = IS_D256 ? (dot(q0a, k1a) + dot(q0b, k1b)) : dot(q0a, k1a);
+            float d02 = IS_D256 ? (dot(q0a, k2a) + dot(q0b, k2b)) : dot(q0a, k2a);
+            float d03 = IS_D256 ? (dot(q0a, k3a) + dot(q0b, k3b)) : dot(q0a, k3a);
+            float s00 = simd_sum(d00) * scale;
+            float s01 = simd_sum(d01) * scale;
+            float s02 = simd_sum(d02) * scale;
+            float s03 = simd_sum(d03) * scale;
+
+            float s10 = -INFINITY, s11 = -INFINITY, s12 = -INFINITY, s13 = -INFINITY;
+            if constexpr (TWO_HEADS) {
+                if (has_h1) {
+                    float d10 = IS_D256 ? (dot(q1a, k0a) + dot(q1b, k0b)) : dot(q1a, k0a);
+                    float d11 = IS_D256 ? (dot(q1a, k1a) + dot(q1b, k1b)) : dot(q1a, k1a);
+                    float d12 = IS_D256 ? (dot(q1a, k2a) + dot(q1b, k2b)) : dot(q1a, k2a);
+                    float d13 = IS_D256 ? (dot(q1a, k3a) + dot(q1b, k3b)) : dot(q1a, k3a);
+                    s10 = simd_sum(d10) * scale;
+                    s11 = simd_sum(d11) * scale;
+                    s12 = simd_sum(d12) * scale;
+                    s13 = simd_sum(d13) * scale;
+                }
+            }
+
+            float4 v0a = float4(V4[off0]);
+            float4 v1a = float4(V4[off1]);
+            float4 v2a = float4(V4[off2]);
+            float4 v3a = float4(V4[off3]);
+            float4 v0b = float4(0.0f), v1b = float4(0.0f), v2b = float4(0.0f), v3b = float4(0.0f);
+            if constexpr (IS_D256) {
+                v0b = float4(V4[off0 + 32ul]);
+                v1b = float4(V4[off1 + 32ul]);
+                v2b = float4(V4[off2 + 32ul]);
+                v3b = float4(V4[off3 + 32ul]);
+            }
+
+            dfm_fd_gqa_online_step4_v4(
+                s00, s01, s02, s03, v0a, v0b, v1a, v1b, v2a, v2b, v3a, v3b,
+                m0, l0, o0a, o0b, IS_D256
+            );
+            if constexpr (TWO_HEADS) {
+                if (has_h1) {
+                    dfm_fd_gqa_online_step4_v4(
+                        s10, s11, s12, s13, v0a, v0b, v1a, v1b, v2a, v2b, v3a, v3b,
+                        m1, l1, o1a, o1b, IS_D256
+                    );
+                }
+            }
+        }
+        for (; k < dense_end; k++) {
+            ulong off = ulong(k) * kv_stride4 + lid;
+            float4 ka = float4(K4[off]);
+            float4 kb = IS_D256 ? float4(K4[off + 32ul]) : float4(0.0f);
+            float4 va = float4(V4[off]);
+            float4 vb = IS_D256 ? float4(V4[off + 32ul]) : float4(0.0f);
+            float s0 = simd_sum(IS_D256 ? (dot(q0a, ka) + dot(q0b, kb)) : dot(q0a, ka)) * scale;
+            dfm_fd_gqa_online_step1_v4(s0, va, vb, m0, l0, o0a, o0b, IS_D256);
+            if constexpr (TWO_HEADS) {
+                if (has_h1) {
+                    float s1 = simd_sum(IS_D256 ? (dot(q1a, ka) + dot(q1b, kb)) : dot(q1a, ka)) * scale;
+                    dfm_fd_gqa_online_step1_v4(s1, va, vb, m1, l1, o1a, o1b, IS_D256);
+                }
+            }
+        }
+    } else {
+        /* Sparse or masked 4x unrolled path: skips invalid/masked slots without reading V/K. */
+        for (; k + 3u < k_end; k += 4u) {
+            uint kp0 = 0u, kp1 = 0u, kp2 = 0u, kp3 = 0u;
+            bool ok0 = dfm_fd_gqa_resolve_item(k + 0u, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp0);
+            bool ok1 = dfm_fd_gqa_resolve_item(k + 1u, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp1);
+            bool ok2 = dfm_fd_gqa_resolve_item(k + 2u, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp2);
+            bool ok3 = dfm_fd_gqa_resolve_item(k + 3u, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp3);
+            if (!ok0 && !ok1 && !ok2 && !ok3) continue;
+            any_valid = true;
+
+            ulong off0 = ulong(kp0) * kv_stride4 + lid;
+            ulong off1 = ulong(kp1) * kv_stride4 + lid;
+            ulong off2 = ulong(kp2) * kv_stride4 + lid;
+            ulong off3 = ulong(kp3) * kv_stride4 + lid;
+
+            float4 k0a = ok0 ? float4(K4[off0]) : float4(0.0f);
+            float4 k1a = ok1 ? float4(K4[off1]) : float4(0.0f);
+            float4 k2a = ok2 ? float4(K4[off2]) : float4(0.0f);
+            float4 k3a = ok3 ? float4(K4[off3]) : float4(0.0f);
+            float4 k0b = float4(0.0f), k1b = float4(0.0f), k2b = float4(0.0f), k3b = float4(0.0f);
+            if constexpr (IS_D256) {
+                k0b = ok0 ? float4(K4[off0 + 32ul]) : float4(0.0f);
+                k1b = ok1 ? float4(K4[off1 + 32ul]) : float4(0.0f);
+                k2b = ok2 ? float4(K4[off2 + 32ul]) : float4(0.0f);
+                k3b = ok3 ? float4(K4[off3 + 32ul]) : float4(0.0f);
+            }
+
+            float s00 = ok0 ? (simd_sum(IS_D256 ? (dot(q0a, k0a) + dot(q0b, k0b)) : dot(q0a, k0a)) * scale) : -INFINITY;
+            float s01 = ok1 ? (simd_sum(IS_D256 ? (dot(q0a, k1a) + dot(q0b, k1b)) : dot(q0a, k1a)) * scale) : -INFINITY;
+            float s02 = ok2 ? (simd_sum(IS_D256 ? (dot(q0a, k2a) + dot(q0b, k2b)) : dot(q0a, k2a)) * scale) : -INFINITY;
+            float s03 = ok3 ? (simd_sum(IS_D256 ? (dot(q0a, k3a) + dot(q0b, k3b)) : dot(q0a, k3a)) * scale) : -INFINITY;
+
+            float s10 = -INFINITY, s11 = -INFINITY, s12 = -INFINITY, s13 = -INFINITY;
+            if constexpr (TWO_HEADS) {
+                if (has_h1) {
+                    s10 = ok0 ? (simd_sum(IS_D256 ? (dot(q1a, k0a) + dot(q1b, k0b)) : dot(q1a, k0a)) * scale) : -INFINITY;
+                    s11 = ok1 ? (simd_sum(IS_D256 ? (dot(q1a, k1a) + dot(q1b, k1b)) : dot(q1a, k1a)) * scale) : -INFINITY;
+                    s12 = ok2 ? (simd_sum(IS_D256 ? (dot(q1a, k2a) + dot(q1b, k2b)) : dot(q1a, k2a)) * scale) : -INFINITY;
+                    s13 = ok3 ? (simd_sum(IS_D256 ? (dot(q1a, k3a) + dot(q1b, k3b)) : dot(q1a, k3a)) * scale) : -INFINITY;
+                }
+            }
+
+            float4 v0a = ok0 ? float4(V4[off0]) : float4(0.0f);
+            float4 v1a = ok1 ? float4(V4[off1]) : float4(0.0f);
+            float4 v2a = ok2 ? float4(V4[off2]) : float4(0.0f);
+            float4 v3a = ok3 ? float4(V4[off3]) : float4(0.0f);
+            float4 v0b = float4(0.0f), v1b = float4(0.0f), v2b = float4(0.0f), v3b = float4(0.0f);
+            if constexpr (IS_D256) {
+                v0b = ok0 ? float4(V4[off0 + 32ul]) : float4(0.0f);
+                v1b = ok1 ? float4(V4[off1 + 32ul]) : float4(0.0f);
+                v2b = ok2 ? float4(V4[off2 + 32ul]) : float4(0.0f);
+                v3b = ok3 ? float4(V4[off3 + 32ul]) : float4(0.0f);
+            }
+
+            dfm_fd_gqa_online_step4_v4(
+                s00, s01, s02, s03, v0a, v0b, v1a, v1b, v2a, v2b, v3a, v3b,
+                m0, l0, o0a, o0b, IS_D256
+            );
+            if constexpr (TWO_HEADS) {
+                if (has_h1) {
+                    dfm_fd_gqa_online_step4_v4(
+                        s10, s11, s12, s13, v0a, v0b, v1a, v1b, v2a, v2b, v3a, v3b,
+                        m1, l1, o1a, o1b, IS_D256
+                    );
+                }
+            }
+        }
+        for (; k < k_end; k++) {
+            uint kp = 0u;
+            if (!dfm_fd_gqa_resolve_item(k, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp)) {
+                continue;
+            }
+            any_valid = true;
+            ulong off = ulong(kp) * kv_stride4 + lid;
+            float4 ka = float4(K4[off]);
+            float4 kb = IS_D256 ? float4(K4[off + 32ul]) : float4(0.0f);
+            float4 va = float4(V4[off]);
+            float4 vb = IS_D256 ? float4(V4[off + 32ul]) : float4(0.0f);
+            float s0 = simd_sum(IS_D256 ? (dot(q0a, ka) + dot(q0b, kb)) : dot(q0a, ka)) * scale;
+            dfm_fd_gqa_online_step1_v4(s0, va, vb, m0, l0, o0a, o0b, IS_D256);
+            if constexpr (TWO_HEADS) {
+                if (has_h1) {
+                    float s1 = simd_sum(IS_D256 ? (dot(q1a, ka) + dot(q1b, kb)) : dot(q1a, ka)) * scale;
+                    dfm_fd_gqa_online_step1_v4(s1, va, vb, m1, l1, o1a, o1b, IS_D256);
+                }
+            }
+        }
+    }
+
+    dfm_fd_gqa_emit_head_v4<T>(
+        gate, part_o, part_ml, out_direct,
+        b, hq0, H_q, sq, S_q, D_C, num_splits, split_id,
+        q_bshd, has_gate, gate_native, zero_on_empty,
+        m0, l0, any_valid, o0a, o0b, IS_D256, lid
+    );
+    if constexpr (TWO_HEADS) {
+        if (has_h1) {
+            dfm_fd_gqa_emit_head_v4<T>(
+                gate, part_o, part_ml, out_direct,
+                b, hq1, H_q, sq, S_q, D_C, num_splits, split_id,
+                q_bshd, has_gate, gate_native, zero_on_empty,
+                m1, l1, any_valid, o1a, o1b, IS_D256, lid
+            );
+        }
+    }
+}
+
+template <typename T>
+static inline void dfm_flash_decode_gqa_generic_pass(
+    const device T *Q,
+    const device T *K,
+    const device T *V,
+    const device uchar *sel_or_mask,
+    const device T *gate,
+    device float *part_o,
+    device float *part_ml,
+    device T *out_direct,
+    constant FlashDecodeGqaParams &p,
+    uint b,
+    uint hkv,
+    uint sq,
+    uint split_id,
+    uint vis,
+    uint k_start,
+    uint k_end,
     uint sid,
     uint lid
 ) {
@@ -895,22 +1354,6 @@ static void dfm_flash_decode_gqa_core(
     bool mask_batched = (fl & (1u << 9)) != 0u;
     bool zero_on_empty = (fl & (1u << 10)) != 0u;
 
-    /* Load all G query heads once into SMEM (8 KB bf16/f16, 16 KB f32). */
-    for (uint idx = tid; idx < G * D; idx += 128u) {
-        uint g = idx / D;
-        uint d = idx - g * D;
-        uint hq = hkv * G + g;
-        ulong q_off = q_bshd ? (((ulong(b) * S_q + sq) * H_q + hq) * D + d)
-                             : (((ulong(b) * H_q + hq) * S_q + sq) * D + d);
-        sm_q[g * 256u + d] = Q[q_off];
-    }
-    if (tid < G) {
-        sm_m[tid] = -INFINITY;
-        sm_l[tid] = 0.0f;
-        sm_alpha[tid] = 1.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     ulong kv_stride = kv_bshd ? (ulong(H_kv) * D) : ulong(D);
     ulong kv_base = kv_bshd ? ((ulong(b) * C * H_kv + hkv) * D)
                             : ((ulong(b) * H_kv + hkv) * C * D);
@@ -918,239 +1361,116 @@ static void dfm_flash_decode_gqa_core(
     ulong m_base = mask_batched ? (ulong(b) * C) : 0ul;
     const device uint *sel_u32 = reinterpret_cast<const device uint *>(sel_or_mask);
 
-    constexpr ulong k_vec4_align_mask = ulong(alignof(vec<T, 4>)) - 1ul;
-    constexpr ulong k_vec2_align_mask = ulong(alignof(vec<T, 2>)) - 1ul;
-    bool fast_vec4_k = ((D == 64u || D == 128u || D == 256u) &&
-                        ((ulong(K + kv_base) & k_vec4_align_mask) == 0ul) &&
-                        ((kv_stride & 3ul) == 0ul));
-    bool fast_vec2_v = (!is_same_v<T, float> && (D & 1u) == 0u &&
-                        ((ulong(V + kv_base) & k_vec2_align_mask) == 0ul) &&
-                        ((kv_stride & 1ul) == 0ul));
-    uint d_iters = (D + 31u) >> 5;
-    uint d0 = fast_vec2_v ? (tid * 2u) : tid;
-    uint d1 = fast_vec2_v ? (tid * 2u + 1u) : (tid + 128u);
+    for (uint g = sid; g < G; g += 4u) {
+        uint hq = hkv * G + g;
+        ulong q_off = q_bshd ? (((ulong(b) * S_q + sq) * H_q + hq) * D)
+                             : (((ulong(b) * H_q + hq) * S_q + sq) * D);
 
-    float acc0[MAX_G];
-    float acc1[MAX_G];
-    for (uint g = 0u; g < MAX_G; g++) {
-        acc0[g] = 0.0f;
-        acc1[g] = 0.0f;
-    }
+        /* Zero-SMEM, zero-alloca 8-scalar register bank covers arbitrary D <= 256. */
+        float4 qa = float4(
+            (lid + 0u   < D) ? float(Q[q_off + lid + 0u])   : 0.0f,
+            (lid + 32u  < D) ? float(Q[q_off + lid + 32u])  : 0.0f,
+            (lid + 64u  < D) ? float(Q[q_off + lid + 64u])  : 0.0f,
+            (lid + 96u  < D) ? float(Q[q_off + lid + 96u])  : 0.0f
+        );
+        float4 qb = float4(
+            (lid + 128u < D) ? float(Q[q_off + lid + 128u]) : 0.0f,
+            (lid + 160u < D) ? float(Q[q_off + lid + 160u]) : 0.0f,
+            (lid + 192u < D) ? float(Q[q_off + lid + 192u]) : 0.0f,
+            (lid + 224u < D) ? float(Q[q_off + lid + 224u]) : 0.0f
+        );
 
-    for (uint k0 = k_start; k0 < k_end; k0 += 32u) {
-        uint n_blk = min(32u, k_end - k0);
+        float mg = -INFINITY, lg = 0.0f;
+        float4 oa = float4(0.0f), ob = float4(0.0f);
+        bool has_b = (D > 128u);
+        bool any_valid = false;
 
-        /* Step 1: Interleaved 4-SG scoring so partial blocks (<32 keys) keep all 4 SGs busy. */
-        for (uint jj = 0u; jj < 8u; jj++) {
-            uint key_local = jj * 4u + sid;
-            if (key_local >= n_blk) {
-                if (lid == 0u) {
-                    sm_ok[key_local] = 0u;
-                    sm_kp[key_local] = 0u;
-                    for (uint g = 0u; g < G; g++) sm_s[g * 32u + key_local] = -INFINITY;
-                }
-                continue;
-            }
-
-            uint item = k0 + key_local;
-            bool ok = false;
+        for (uint item = k_start; item < k_end; item++) {
             uint kp = 0u;
-            if (sparse) {
-                uint raw = sel_u32[sel_base + ulong(item)];
-                ok = (raw != 0xFFFFFFFFu) && (raw < vis) && (raw < C);
-                kp = ok ? raw : 0u;
-            } else {
-                ok = (item < vis) && (item < C);
-                if (ok && has_mask) ok = (sel_or_mask[m_base + ulong(item)] != 0u);
-                kp = ok ? item : 0u;
-            }
-
-            if (lid == 0u) {
-                sm_ok[key_local] = ok ? 1u : 0u;
-                sm_kp[key_local] = kp;
-            }
-            if (!ok) {
-                if (lid == 0u) {
-                    for (uint g = 0u; g < G; g++) sm_s[g * 32u + key_local] = -INFINITY;
-                }
+            if (!dfm_fd_gqa_resolve_item(item, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp)) {
                 continue;
             }
-
+            any_valid = true;
             ulong k_off = kv_base + ulong(kp) * kv_stride;
-            if (fast_vec4_k && D == 256u) {
-                const device vec<T, 4> *k4 = reinterpret_cast<const device vec<T, 4> *>(K + k_off);
-                float4 kv0 = float4(k4[lid]);
-                float4 kv1 = float4(k4[lid + 32u]);
-                for (uint g = 0u; g < G; g++) {
-                    const threadgroup vec<T, 4> *q4 =
-                        reinterpret_cast<const threadgroup vec<T, 4> *>(sm_q + g * 256u);
-                    float d4 = dot(float4(q4[lid]), kv0) + dot(float4(q4[lid + 32u]), kv1);
-                    float sc = simd_sum(d4) * scale;
-                    if (lid == 0u) sm_s[g * 32u + key_local] = sc;
-                }
-            } else if (fast_vec4_k && D == 128u) {
-                const device vec<T, 4> *k4 = reinterpret_cast<const device vec<T, 4> *>(K + k_off);
-                float4 kv0 = float4(k4[lid]);
-                for (uint g = 0u; g < G; g++) {
-                    const threadgroup vec<T, 4> *q4 =
-                        reinterpret_cast<const threadgroup vec<T, 4> *>(sm_q + g * 256u);
-                    float sc = simd_sum(dot(float4(q4[lid]), kv0)) * scale;
-                    if (lid == 0u) sm_s[g * 32u + key_local] = sc;
-                }
-            } else if (fast_vec4_k && D == 64u) {
-                const device vec<T, 4> *k4 = reinterpret_cast<const device vec<T, 4> *>(K + k_off);
-                float4 kv0 = (lid < 16u) ? float4(k4[lid]) : float4(0.0f);
-                for (uint g = 0u; g < G; g++) {
-                    const threadgroup vec<T, 4> *q4 =
-                        reinterpret_cast<const threadgroup vec<T, 4> *>(sm_q + g * 256u);
-                    float d4 = (lid < 16u) ? dot(float4(q4[lid]), kv0) : 0.0f;
-                    float sc = simd_sum(d4) * scale;
-                    if (lid == 0u) sm_s[g * 32u + key_local] = sc;
-                }
-            } else {
-                float k_reg[8];
-                for (uint it = 0u; it < d_iters; it++) {
-                    uint d = lid + it * 32u;
-                    k_reg[it] = (d < D) ? float(K[k_off + d]) : 0.0f;
-                }
-                for (uint g = 0u; g < G; g++) {
-                    float dp = 0.0f;
-                    for (uint it = 0u; it < d_iters; it++) {
-                        uint d = lid + it * 32u;
-                        if (d < D) dp = fma(float(sm_q[g * 256u + d]), k_reg[it], dp);
-                    }
-                    float sc = simd_sum(dp) * scale;
-                    if (lid == 0u) sm_s[g * 32u + key_local] = sc;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            float4 ka = float4(
+                (lid + 0u   < D) ? float(K[k_off + lid + 0u])   : 0.0f,
+                (lid + 32u  < D) ? float(K[k_off + lid + 32u])  : 0.0f,
+                (lid + 64u  < D) ? float(K[k_off + lid + 64u])  : 0.0f,
+                (lid + 96u  < D) ? float(K[k_off + lid + 96u])  : 0.0f
+            );
+            float4 kb = has_b ? float4(
+                (lid + 128u < D) ? float(K[k_off + lid + 128u]) : 0.0f,
+                (lid + 160u < D) ? float(K[k_off + lid + 160u]) : 0.0f,
+                (lid + 192u < D) ? float(K[k_off + lid + 192u]) : 0.0f,
+                (lid + 224u < D) ? float(K[k_off + lid + 224u]) : 0.0f
+            ) : float4(0.0f);
+            float dp = has_b ? (dot(qa, ka) + dot(qb, kb)) : dot(qa, ka);
+            float sc = simd_sum(dp) * scale;
 
-        /* Step 2: Online softmax over the 32-key block (1 lane per key, convex-blend weights). */
-        for (uint g = sid; g < G; g += 4u) {
-            float sv = sm_s[g * 32u + lid];
-            bool any_nan = simd_any(isnan(sv));
-            float rm = simd_max(isnan(sv) ? -INFINITY : sv);
-            float m_prev = sm_m[g];
-            float l_prev = sm_l[g];
-            if (any_nan || isnan(l_prev) || isnan(m_prev)) {
-                sm_s[g * 32u + lid] = 0.0f;
-                if (lid == 0u) {
-                    sm_m[g] = NAN;
-                    sm_l[g] = NAN;
-                    sm_alpha[g] = NAN;
-                }
-            } else if (rm == -INFINITY) {
-                sm_s[g * 32u + lid] = 0.0f;
-                if (lid == 0u) {
-                    sm_alpha[g] = 1.0f;
-                }
-            } else {
-                float pv = (sv == -INFINITY) ? 0.0f : exp2((sv - rm) * DFM_LOG2E);
-                float rs = simd_sum(pv);
-                float mn = (l_prev == 0.0f) ? rm : max(m_prev, rm);
-                float l_old = (l_prev > 0.0f) ? (l_prev * exp2((m_prev - mn) * DFM_LOG2E)) : 0.0f;
-                float l_cur = rs * exp2((rm - mn) * DFM_LOG2E);
-                float l_new = l_old + l_cur;
-                float w_cur, alpha;
-                if (l_cur <= l_old) {
-                    w_cur = (l_new > 0.0f) ? (l_cur / l_new) : 0.0f;
-                    alpha = 1.0f - w_cur;
-                } else {
-                    alpha = (l_new > 0.0f) ? (l_old / l_new) : 0.0f;
-                    w_cur = 1.0f - alpha;
-                }
-                float p_scale = (rs > 0.0f) ? (w_cur / rs) : 0.0f;
-                sm_s[g * 32u + lid] = pv * p_scale;
-                if (lid == 0u) {
-                    sm_m[g] = mn;
-                    sm_l[g] = l_new;
-                    sm_alpha[g] = alpha;
-                }
-            }
+            float4 va = float4(
+                (lid + 0u   < D) ? float(V[k_off + lid + 0u])   : 0.0f,
+                (lid + 32u  < D) ? float(V[k_off + lid + 32u])  : 0.0f,
+                (lid + 64u  < D) ? float(V[k_off + lid + 64u])  : 0.0f,
+                (lid + 96u  < D) ? float(V[k_off + lid + 96u])  : 0.0f
+            );
+            float4 vb = has_b ? float4(
+                (lid + 128u < D) ? float(V[k_off + lid + 128u]) : 0.0f,
+                (lid + 160u < D) ? float(V[k_off + lid + 160u]) : 0.0f,
+                (lid + 192u < D) ? float(V[k_off + lid + 192u]) : 0.0f,
+                (lid + 224u < D) ? float(V[k_off + lid + 224u]) : 0.0f
+            ) : float4(0.0f);
+            dfm_fd_gqa_online_step1_v4(sc, va, vb, mg, lg, oa, ob, has_b);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        /* Step 3: P @ V accumulation, loading each V row ONCE across all 128 threads & G heads. */
-        for (uint g = 0u; g < G; g++) {
-            float a = sm_alpha[g];
-            acc0[g] *= a;
-            if (fast_vec2_v || D > 128u) acc1[g] *= a;
-        }
-        if (fast_vec2_v) {
-            using Vec2 = vec<T, 2>;
-            for (uint j = 0u; j < n_blk; j++) {
-                if (sm_ok[j] == 0u) continue;
-                ulong v_off = kv_base + ulong(sm_kp[j]) * kv_stride;
-                float2 vv = (d0 < D) ? float2(*reinterpret_cast<const device Vec2 *>(V + v_off + d0)) : float2(0.0f);
-                for (uint g = 0u; g < G; g++) {
-                    float pw = sm_s[g * 32u + j];
-                    acc0[g] = fma(pw, vv.x, acc0[g]);
-                    acc1[g] = fma(pw, vv.y, acc1[g]);
-                }
-            }
-        } else {
-            for (uint j = 0u; j < n_blk; j++) {
-                if (sm_ok[j] == 0u) continue;
-                ulong v_off = kv_base + ulong(sm_kp[j]) * kv_stride;
-                float v0 = (d0 < D) ? float(V[v_off + d0]) : 0.0f;
-                float v1 = (d1 < D) ? float(V[v_off + d1]) : 0.0f;
-                for (uint g = 0u; g < G; g++) {
-                    float pw = sm_s[g * 32u + j];
-                    acc0[g] = fma(pw, v0, acc0[g]);
-                    if (D > 128u) acc1[g] = fma(pw, v1, acc1[g]);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    /* Epilogue: direct output (with optional fused gate) or normalized split partial. */
-    if (num_splits == 1u) {
-        for (uint g = 0u; g < G; g++) {
-            uint hq = hkv * G + g;
-            ulong o_base = q_bshd ? (((ulong(b) * S_q + sq) * H_q + hq) * D)
-                                  : (((ulong(b) * H_q + hq) * S_q + sq) * D);
-            float lg = sm_l[g];
-            float mg = sm_m[g];
-            bool is_nan = isnan(lg) || (lg > 0.0f && isnan(mg));
+        if (num_splits == 1u) {
+            ulong o_base = q_off;
+            bool is_nan = isnan(lg) || (lg > 0.0f && isnan(mg)) || (any_valid && !(lg > 0.0f && isfinite(lg)));
             bool ok = (!is_nan && lg > 0.0f && isfinite(lg));
             float empty_v = zero_on_empty ? 0.0f : NAN;
-            if (d0 < D) {
-                T ov = T(is_nan ? NAN : (ok ? acc0[g] : empty_v));
-                if (has_gate) ov = dfm_apply_attn_gate<T>(ov, gate[o_base + d0], gate_native);
-                out_direct[o_base + d0] = ov;
+            #define DFM_FD_GEN_STORE(OFF, VAL) do {                                       \
+                uint d_ = lid + (OFF);                                                    \
+                if (d_ < D) {                                                             \
+                    T ov_ = T(is_nan ? NAN : (ok ? (VAL) : empty_v));                     \
+                    if (has_gate) ov_ = dfm_apply_attn_gate<T>(ov_, gate[o_base + d_], gate_native); \
+                    out_direct[o_base + d_] = ov_;                                        \
+                }                                                                         \
+            } while (0)
+            DFM_FD_GEN_STORE(0u,   oa.x);
+            DFM_FD_GEN_STORE(32u,  oa.y);
+            DFM_FD_GEN_STORE(64u,  oa.z);
+            DFM_FD_GEN_STORE(96u,  oa.w);
+            if (has_b) {
+                DFM_FD_GEN_STORE(128u, ob.x);
+                DFM_FD_GEN_STORE(160u, ob.y);
+                DFM_FD_GEN_STORE(192u, ob.z);
+                DFM_FD_GEN_STORE(224u, ob.w);
             }
-            if (d1 < D) {
-                T ov = T(is_nan ? NAN : (ok ? acc1[g] : empty_v));
-                if (has_gate) ov = dfm_apply_attn_gate<T>(ov, gate[o_base + d1], gate_native);
-                out_direct[o_base + d1] = ov;
-            }
-        }
-    } else {
-        if (tid < G) {
-            uint hq = hkv * G + tid;
+            #undef DFM_FD_GEN_STORE
+        } else {
             ulong row_id = (ulong(b) * H_q + hq) * S_q + sq;
             ulong slot = row_id * num_splits + split_id;
-            float lg = sm_l[tid];
-            float mg = sm_m[tid];
-            part_ml[slot * 2ul] = (lg > 0.0f || isnan(lg)) ? mg : -INFINITY;
-            part_ml[slot * 2ul + 1ul] = lg;
-        }
-        bool part_o_f2 = fast_vec2_v && ((ulong(part_o) & 7ul) == 0ul);
-        for (uint g = 0u; g < G; g++) {
-            uint hq = hkv * G + g;
-            ulong row_id = (ulong(b) * H_q + hq) * S_q + sq;
-            ulong slot = row_id * num_splits + split_id;
-            float lg = sm_l[g];
             bool has_val = (lg > 0.0f || isnan(lg));
-            if (part_o_f2 && d0 < D) {
-                *reinterpret_cast<device float2 *>(part_o + slot * D + d0) =
-                    has_val ? float2(acc0[g], acc1[g]) : float2(0.0f);
-            } else {
-                if (d0 < D) part_o[slot * D + d0] = has_val ? acc0[g] : 0.0f;
-                if (d1 < D) part_o[slot * D + d1] = has_val ? acc1[g] : 0.0f;
+            float out_l = has_val ? lg : (any_valid ? -1.0f : 0.0f);
+            if (lid == 0u) {
+                part_ml[slot * 2ul] = has_val ? mg : -INFINITY;
+                part_ml[slot * 2ul + 1ul] = out_l;
             }
+            bool keep_o = has_val || any_valid;
+            #define DFM_FD_GEN_PART(OFF, VAL) do {                                        \
+                uint d_ = lid + (OFF);                                                    \
+                if (d_ < D) part_o[slot * D + d_] = keep_o ? (VAL) : 0.0f;                \
+            } while (0)
+            DFM_FD_GEN_PART(0u,   oa.x);
+            DFM_FD_GEN_PART(32u,  oa.y);
+            DFM_FD_GEN_PART(64u,  oa.z);
+            DFM_FD_GEN_PART(96u,  oa.w);
+            if (has_b) {
+                DFM_FD_GEN_PART(128u, ob.x);
+                DFM_FD_GEN_PART(160u, ob.y);
+                DFM_FD_GEN_PART(192u, ob.z);
+                DFM_FD_GEN_PART(224u, ob.w);
+            }
+            #undef DFM_FD_GEN_PART
         }
     }
 }
@@ -1167,13 +1487,6 @@ static void dfm_flash_decode_gqa_impl(
     device float *part_ml,
     device T *out_direct,
     constant FlashDecodeGqaParams &p,
-    threadgroup T *sm_q,
-    threadgroup float *sm_s,
-    threadgroup float *sm_m,
-    threadgroup float *sm_l,
-    threadgroup float *sm_alpha,
-    threadgroup uint *sm_kp,
-    threadgroup uint *sm_ok,
     uint3 tgid,
     uint tid,
     uint sid,
@@ -1198,6 +1511,7 @@ static void dfm_flash_decode_gqa_impl(
 
     uint fl = p.flags;
     bool q_bshd = (fl & (1u << 0)) != 0u;
+    bool kv_bshd = (fl & (1u << 1)) != 0u;
     bool causal = (fl & (1u << 2)) != 0u;
     bool has_pos_buf = (fl & (1u << 3)) != 0u;
     bool pos_is_s32 = (fl & (1u << 4)) != 0u;
@@ -1220,15 +1534,20 @@ static void dfm_flash_decode_gqa_impl(
     }
 
     uint total_items = sparse ? p.sel_len : vis;
-    /* Dynamic active split count avoids tiny splits and lets idle TGs exit before SMEM loads. */
-    uint eff_splits = (num_splits <= 1u) ? 1u : min(num_splits, max(1u, (total_items + 31u) >> 5));
+    /* 8-key minimum split granularity keeps GPU cores saturated at short/medium context lengths. */
+    uint eff_splits = (num_splits <= 1u) ? 1u : min(num_splits, max(1u, (total_items + 7u) >> 3));
     if (split_id >= eff_splits) {
-        if (tid < G) {
-            uint hq = hkv * G + tid;
+        for (uint g = sid; g < G; g += 4u) {
+            uint hq = hkv * G + g;
             ulong row_id = (ulong(b) * H_q + hq) * S_q + sq;
             ulong slot = row_id * num_splits + split_id;
-            part_ml[slot * 2ul] = -INFINITY;
-            part_ml[slot * 2ul + 1ul] = 0.0f;
+            if (lid == 0u) {
+                part_ml[slot * 2ul] = -INFINITY;
+                part_ml[slot * 2ul + 1ul] = 0.0f;
+            }
+            for (uint d = lid; d < D; d += 32u) {
+                part_o[slot * D + d] = 0.0f;
+            }
         }
         return;
     }
@@ -1249,30 +1568,81 @@ static void dfm_flash_decode_gqa_impl(
                 }
             }
         } else {
-            if (tid < G) {
-                uint hq = hkv * G + tid;
+            for (uint g = sid; g < G; g += 4u) {
+                uint hq = hkv * G + g;
                 ulong row_id = (ulong(b) * H_q + hq) * S_q + sq;
                 ulong slot = row_id * num_splits + split_id;
-                part_ml[slot * 2ul] = -INFINITY;
-                part_ml[slot * 2ul + 1ul] = 0.0f;
+                if (lid == 0u) {
+                    part_ml[slot * 2ul] = -INFINITY;
+                    part_ml[slot * 2ul + 1ul] = 0.0f;
+                }
+                for (uint d = lid; d < D; d += 32u) {
+                    part_o[slot * D + d] = 0.0f;
+                }
             }
         }
         return;
     }
 
-    if (G <= 8u) {
-        dfm_flash_decode_gqa_core<T, 8u>(
-            Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
-            sm_q, sm_s, sm_m, sm_l, sm_alpha, sm_kp, sm_ok,
-            b, hkv, sq, split_id, vis, k_start, k_end, tid, sid, lid
-        );
-    } else {
-        dfm_flash_decode_gqa_core<T, 16u>(
-            Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
-            sm_q, sm_s, sm_m, sm_l, sm_alpha, sm_kp, sm_ok,
-            b, hkv, sq, split_id, vis, k_start, k_end, tid, sid, lid
-        );
+    constexpr ulong k_vec4_mask = ulong(alignof(vec<T, 4>)) - 1ul;
+    ulong kv_base = kv_bshd ? ((ulong(b) * C * H_kv + hkv) * D)
+                            : ((ulong(b) * H_kv + hkv) * C * D);
+    bool vec4_ok = ((D == 256u || D == 128u) &&
+                    ((ulong(Q) & k_vec4_mask) == 0ul) &&
+                    ((ulong(K + kv_base) & k_vec4_mask) == 0ul) &&
+                    ((ulong(V + kv_base) & k_vec4_mask) == 0ul) &&
+                    ((num_splits == 1u) || ((ulong(part_o) & 15ul) == 0ul)));
+
+    if (vec4_ok && D == 256u) {
+        if (G <= 4u) {
+            if (sid < G) {
+                dfm_flash_decode_gqa_vec_pass<T, true, false>(
+                    Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
+                    b, hkv, sq, split_id, vis, k_start, k_end, sid, 0u, false, lid
+                );
+            }
+            return;
+        }
+        for (uint g_base = 0u; g_base < G; g_base += 8u) {
+            uint g0 = g_base + sid;
+            uint g1 = g_base + sid + 4u;
+            if (g0 < G) {
+                dfm_flash_decode_gqa_vec_pass<T, true, true>(
+                    Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
+                    b, hkv, sq, split_id, vis, k_start, k_end, g0, g1, g1 < G, lid
+                );
+            }
+        }
+        return;
     }
+
+    if (vec4_ok && D == 128u) {
+        if (G <= 4u) {
+            if (sid < G) {
+                dfm_flash_decode_gqa_vec_pass<T, false, false>(
+                    Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
+                    b, hkv, sq, split_id, vis, k_start, k_end, sid, 0u, false, lid
+                );
+            }
+            return;
+        }
+        for (uint g_base = 0u; g_base < G; g_base += 8u) {
+            uint g0 = g_base + sid;
+            uint g1 = g_base + sid + 4u;
+            if (g0 < G) {
+                dfm_flash_decode_gqa_vec_pass<T, false, true>(
+                    Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
+                    b, hkv, sq, split_id, vis, k_start, k_end, g0, g1, g1 < G, lid
+                );
+            }
+        }
+        return;
+    }
+
+    dfm_flash_decode_gqa_generic_pass<T>(
+        Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
+        b, hkv, sq, split_id, vis, k_start, k_end, sid, lid
+    );
 }
 
 template <typename T>
@@ -1322,14 +1692,17 @@ static void dfm_flash_decode_gqa_combine_impl(
                 float sl = (tid < num_splits) ? part_ml[(base_slot + tid) * 2ul + 1ul] : 0.0f;
                 bool my_nan = (tid < num_splits) && (isnan(sl) || (sl > 0.0f && isnan(sm)));
                 bool any_nan = simd_any(my_nan);
+                bool my_all_neginf = (tid < num_splits) && !isnan(sl) && (sl < 0.0f);
+                bool any_all_neginf = simd_any(my_all_neginf);
                 bool my_valid = (tid < num_splits) && !isnan(sl) && (sl > 0.0f) && !isnan(sm);
                 bool has_gm = simd_any(my_valid);
                 float gm = simd_max(my_valid ? sm : -INFINITY);
                 float w_raw = my_valid ? (sl * exp2((sm - gm) * DFM_LOG2E)) : 0.0f;
                 float gl = simd_sum(w_raw);
                 bool ok = (!any_nan && has_gm && gl > 0.0f && isfinite(gl));
-                float wn = ok ? (w_raw / gl) : 0.0f;
-                bool active = ok && (wn > 0.0f);
+                float wn = (ok && my_valid) ? (w_raw / gl) : 0.0f;
+                /* Include all valid and all-(-Inf) splits (even wn == 0) so NaN in part_o propagates. */
+                bool active = ok && (my_valid || my_all_neginf);
                 uint pos = simd_prefix_exclusive_sum(active ? 1u : 0u);
                 uint n_act = simd_sum(active ? 1u : 0u);
                 if (active) {
@@ -1337,8 +1710,9 @@ static void dfm_flash_decode_gqa_combine_impl(
                     sm_w[pos] = wn;
                 }
                 if (tid == 0u) {
+                    bool row_nan = any_nan || (!ok && (has_gm || any_all_neginf));
                     sm_meta[0] = n_act;
-                    sm_meta[1] = any_nan ? 2u : (ok ? 1u : 0u);
+                    sm_meta[1] = row_nan ? 2u : (ok ? 1u : 0u);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1346,25 +1720,43 @@ static void dfm_flash_decode_gqa_combine_impl(
             uint n_act = sm_meta[0];
             uint status = sm_meta[1];
             bool fast_f2 = ((D & 1u) == 0u) && ((ulong(part_o) & 7ul) == 0ul);
-            if (fast_f2 && tid * 2u < D) {
-                uint d0 = tid * 2u;
-                float2 acc = float2(0.0f);
-                if (status == 1u) {
-                    for (uint ai = 0u; ai < n_act; ai++) {
-                        uint s = sm_act[ai];
-                        float w = sm_w[ai];
-                        float2 ov = *reinterpret_cast<const device float2 *>(part_o + (base_slot + s) * D + d0);
-                        acc = fma(ov, float2(w), acc);
+            if (fast_f2) {
+                if (tid * 2u < D) {
+                    uint d0 = tid * 2u;
+                    float2 acc = float2(0.0f);
+                    if (status == 1u) {
+                        uint ai = 0u;
+                        for (; ai + 3u < n_act; ai += 4u) {
+                            uint s0 = sm_act[ai + 0u];
+                            uint s1 = sm_act[ai + 1u];
+                            uint s2 = sm_act[ai + 2u];
+                            uint s3 = sm_act[ai + 3u];
+                            float w0 = sm_w[ai + 0u];
+                            float w1 = sm_w[ai + 1u];
+                            float w2 = sm_w[ai + 2u];
+                            float w3 = sm_w[ai + 3u];
+                            float2 ov0 = *reinterpret_cast<const device float2 *>(part_o + (base_slot + s0) * D + d0);
+                            float2 ov1 = *reinterpret_cast<const device float2 *>(part_o + (base_slot + s1) * D + d0);
+                            float2 ov2 = *reinterpret_cast<const device float2 *>(part_o + (base_slot + s2) * D + d0);
+                            float2 ov3 = *reinterpret_cast<const device float2 *>(part_o + (base_slot + s3) * D + d0);
+                            acc = fma(ov3, float2(w3), fma(ov2, float2(w2), fma(ov1, float2(w1), fma(ov0, float2(w0), acc))));
+                        }
+                        for (; ai < n_act; ai++) {
+                            uint s = sm_act[ai];
+                            float w = sm_w[ai];
+                            float2 ov = *reinterpret_cast<const device float2 *>(part_o + (base_slot + s) * D + d0);
+                            acc = fma(ov, float2(w), acc);
+                        }
                     }
+                    T v0 = (status == 2u) ? T(NAN) : ((status == 1u) ? T(acc.x) : T(zero_on_empty ? 0.0f : NAN));
+                    T v1 = (status == 2u) ? T(NAN) : ((status == 1u) ? T(acc.y) : T(zero_on_empty ? 0.0f : NAN));
+                    if (has_gate) {
+                        v0 = dfm_apply_attn_gate<T>(v0, gate[out_base + d0], gate_native);
+                        v1 = dfm_apply_attn_gate<T>(v1, gate[out_base + d0 + 1u], gate_native);
+                    }
+                    out[out_base + d0] = v0;
+                    out[out_base + d0 + 1u] = v1;
                 }
-                T v0 = (status == 2u) ? T(NAN) : ((status == 1u) ? T(acc.x) : T(zero_on_empty ? 0.0f : NAN));
-                T v1 = (status == 2u) ? T(NAN) : ((status == 1u) ? T(acc.y) : T(zero_on_empty ? 0.0f : NAN));
-                if (has_gate) {
-                    v0 = dfm_apply_attn_gate<T>(v0, gate[out_base + d0], gate_native);
-                    v1 = dfm_apply_attn_gate<T>(v1, gate[out_base + d0 + 1u], gate_native);
-                }
-                out[out_base + d0] = v0;
-                out[out_base + d0 + 1u] = v1;
                 return;
             }
             for (uint d = tid; d < D; d += 128u) {
@@ -1387,6 +1779,7 @@ static void dfm_flash_decode_gqa_combine_impl(
 
     for (uint d = tid; d < D; d += 128u) {
         bool any_nan = false;
+        bool any_valid = false;
         float acc_m = -INFINITY;
         float acc_l = 0.0f;
         float acc = 0.0f;
@@ -1398,13 +1791,19 @@ static void dfm_flash_decode_gqa_combine_impl(
                 any_nan = true;
                 break;
             }
+            if (sl < 0.0f) {
+                any_valid = true;
+                acc += part_o[(base_slot + s) * D + d] * 0.0f;
+                continue;
+            }
             /* Skip zero-mass splits completely so -INF - (-INF) = NaN never occurs. */
             if (sl > 0.0f) {
+                any_valid = true;
                 float ov = part_o[(base_slot + s) * D + d];
                 if (acc_l == 0.0f) {
                     acc_m = sm;
                     acc_l = sl;
-                    acc = ov;
+                    acc = fma(acc, 0.0f, ov);
                 } else {
                     float m_new = max(acc_m, sm);
                     float a_s = acc_l * exp2((acc_m - m_new) * DFM_LOG2E);
@@ -1432,6 +1831,8 @@ static void dfm_flash_decode_gqa_combine_impl(
             val = T(NAN);
         } else if (acc_l > 0.0f && isfinite(acc_l)) {
             val = T(acc);
+        } else if (any_valid) {
+            val = T(NAN);
         } else {
             val = T(zero_on_empty ? 0.0f : NAN);
         }
@@ -1459,16 +1860,9 @@ kernel void dfm_m4_flash_decode_gqa_##SFX(                                      
     uint sid [[simdgroup_index_in_threadgroup]],                                          \
     uint lid [[thread_index_in_simdgroup]]                                                \
 ) {                                                                                       \
-    threadgroup T sm_q[16 * 256];                                                         \
-    threadgroup float sm_s[16 * 32];                                                      \
-    threadgroup float sm_m[16];                                                           \
-    threadgroup float sm_l[16];                                                           \
-    threadgroup float sm_alpha[16];                                                       \
-    threadgroup uint sm_kp[32];                                                           \
-    threadgroup uint sm_ok[32];                                                           \
     dfm_flash_decode_gqa_impl<T>(                                                         \
         Q, K, V, pos_buf, sel_or_mask, gate, part_o, part_ml, out_d, p,                   \
-        sm_q, sm_s, sm_m, sm_l, sm_alpha, sm_kp, sm_ok, tgid, tid, sid, lid               \
+        tgid, tid, sid, lid                                                               \
     );                                                                                    \
 }                                                                                         \
 kernel void dfm_m4_flash_decode_gqa_combine_##SFX(                                        \

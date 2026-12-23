@@ -1,9 +1,11 @@
 /*
  * Native Apple Metal 4 compute bridge (Objective-C ARC, zero ObjC classes/blocks).
  *
- * Uses classic MTLCommandQueue + MTLCommandBuffer + MTLDispatchTypeSerial
- * MTLComputeCommandEncoder to execute embedded Metal 4.0 shaders (including
- * mpp::tensor_ops::matmul2d NAX) with zero macOS 26-only ObjC symbols.
+ * Uses classic MTLCommandQueue + MTLCommandBuffer + MTLComputeCommandEncoder
+ * (MTLDispatchTypeConcurrent with exact physical-interval buffer hazard
+ * barriers, or MTLDispatchTypeSerial when DFM_M4_CONCURRENT=0) to execute
+ * embedded Metal 4.0 shaders (including mpp::tensor_ops::matmul2d NAX) with
+ * zero macOS 26-only ObjC symbols.
  *
  * Safe under RTLD_NODELETE and NIF hot upgrades:
  *   - ZERO Objective-C class definitions
@@ -41,6 +43,7 @@
 #define DFM_M4_RING_CAP              4u
 #define DFM_M4_MAX_INFLIGHT_CBS      4u
 #define DFM_M4_MAX_DISPATCHES_PER_CB 512u
+#define DFM_M4_HAZARD_CAP            256u
 #define DFM_M4_APPLE10_FAMILY        ((MTLGPUFamily)1010)
 
 
@@ -48,14 +51,25 @@
 #include "dfm_metal4_plan_validate.inc"
 #undef DFM_M4_VALIDATE_INCLUDED
 
+typedef struct {
+    const void *buf;
+    uint64_t lo;
+    uint64_t hi;
+} DfmM4HazardRange;
+
 struct DfmM4Stream {
     DfmM4Ctx *ctx;
     void *queue;                                    /* CFBridgingRetain(id<MTLCommandQueue>) */
     void *open_cb;                                  /* CFBridgingRetain(id<MTLCommandBuffer>) */
     void *open_enc;                                 /* CFBridgingRetain(id<MTLComputeCommandEncoder>) */
+    int open_concurrent;                            /* 0=serial, 1=resource barriers, 2=buffer-scope barriers */
     uint32_t open_dispatches;
     uint64_t open_min_seq;
     uint64_t open_max_seq;
+    uint32_t hazard_read_count;
+    uint32_t hazard_write_count;
+    DfmM4HazardRange hazard_reads[DFM_M4_HAZARD_CAP];
+    DfmM4HazardRange hazard_writes[DFM_M4_HAZARD_CAP];
     CFMutableSetRef open_jit_hold;                  /* Retains JIT PSOs encoded into open_cb */
     void *inflight[DFM_M4_RING_CAP];                /* CFBridgingRetain(id<MTLCommandBuffer>) */
     CFMutableSetRef inflight_jit_hold[DFM_M4_RING_CAP];
@@ -159,6 +173,68 @@ static inline float dfm_f16_to_f32(uint16_t h) {
 static int dfm_m4_env_disabled(void) {
     const char *env = getenv("DFM_METAL4");
     return (env != NULL && strcmp(env, "0") == 0);
+}
+
+/* Returns -1 for automatic per-plan mode, 0 for forced serial, 1/2 for forced concurrent. */
+static int dfm_m4_concurrent_env_override(void) {
+    const char *env = getenv("DFM_M4_CONCURRENT");
+    if (env != NULL) {
+        if (strcmp(env, "0") == 0) return 0;
+        if (strcmp(env, "1") == 0) return 1;
+        if (strcmp(env, "2") == 0) return 2;
+    }
+    return -1;
+}
+
+static inline void dfm_m4_hazard_add_unique_buf(
+    const void **list,
+    uint32_t *count,
+    uint32_t cap,
+    const void *buf
+) {
+    for (uint32_t i = 0u; i < *count; i++) {
+        if (list[i] == buf) return;
+    }
+    if (*count < cap) {
+        list[(*count)++] = buf;
+    }
+}
+
+static inline uint32_t dfm_m4_hazard_prune_bufs(
+    DfmM4HazardRange *list,
+    uint32_t count,
+    const void *const *bufs,
+    uint32_t nbufs
+) {
+    uint32_t dst = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        int matched = 0;
+        for (uint32_t j = 0u; j < nbufs; j++) {
+            if (list[i].buf == bufs[j]) {
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) {
+            list[dst++] = list[i];
+        }
+    }
+    return dst;
+}
+
+static inline int dfm_m4_hazard_overlaps_list(
+    const DfmM4HazardRange *list,
+    uint32_t count,
+    const void *buf,
+    uint64_t lo,
+    uint64_t hi
+) {
+    for (uint32_t i = 0u; i < count; i++) {
+        if (list[i].buf == buf && list[i].lo < hi && lo < list[i].hi) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static const uint8_t *dfm_m4_find_embedded_metallib(unsigned long *out_size) {
@@ -417,6 +493,8 @@ void dfm_m4_global_info(const DfmM4Counters *counters, DfmM4Info *out_info) {
         out_info->jit_archive_store_fail = atomic_load_explicit(&counters->jit_archive_store_fail, memory_order_relaxed);
         out_info->jit_dispatch_count = atomic_load_explicit(&counters->jit_dispatch_count, memory_order_relaxed);
         out_info->jit_live_kernels = atomic_load_explicit(&counters->jit_live_kernels, memory_order_relaxed);
+        out_info->concurrent_exec_count = atomic_load_explicit(&counters->concurrent_exec_count, memory_order_relaxed);
+        out_info->concurrent_barrier_count = atomic_load_explicit(&counters->concurrent_barrier_count, memory_order_relaxed);
     }
     snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", g_m4_probe_dev_name);
     snprintf(out_info->gpu_arch, sizeof(out_info->gpu_arch), "%s", g_m4_probe_gpu_arch);
@@ -1479,6 +1557,9 @@ int32_t dfm_m4_stream_flush(DfmM4Stream *st, uint64_t *out_completed_seq) {
             CFRelease(st->open_enc);
             st->open_enc = NULL;
         }
+        st->open_concurrent = 0;
+        st->hazard_read_count = 0u;
+        st->hazard_write_count = 0u;
         if (st->open_cb != NULL) {
             while (st->inflight_count >= DFM_M4_MAX_INFLIGHT_CBS) {
                 dfm_m4_wait_oldest_inflight(st);
@@ -1720,7 +1801,7 @@ int32_t dfm_m4_stream_exec(
     const uint8_t *cmd_bytes = plan_data + sizeof(DfmM4PlanHdr);
 
     /*
-     * Pass 2: Encode validated commands into the stream's persistent serial encoder.
+     * Pass 2: Encode validated commands into the stream's persistent encoder.
      */
     @autoreleasepool {
         if (active_cmds == 0) {
@@ -1771,6 +1852,11 @@ int32_t dfm_m4_stream_exec(
             }
         }
 
+        int env_conc = dfm_m4_concurrent_env_override();
+        int want_conc = (env_conc >= 0)
+            ? env_conc
+            : (((hdr.flags & DFM_M4_PLAN_FLAG_CONCURRENT) != 0u) ? 1 : 0);
+
         if (st->open_cb == NULL) {
             if (st->inflight_count >= DFM_M4_MAX_INFLIGHT_CBS) {
                 uint64_t wt0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1792,16 +1878,44 @@ int32_t dfm_m4_stream_exec(
                 return DFM_M4_E_ENCODE;
             }
             id<MTLComputeCommandEncoder> enc =
-                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+                [cb computeCommandEncoderWithDispatchType:(want_conc != 0
+                    ? MTLDispatchTypeConcurrent
+                    : MTLDispatchTypeSerial)];
             if (enc == nil) {
                 if (new_jit_hold != NULL) CFRelease(new_jit_hold);
                 return DFM_M4_E_ENCODE;
             }
             st->open_cb = (void *)CFBridgingRetain(cb);
             st->open_enc = (void *)CFBridgingRetain(enc);
+            st->open_concurrent = want_conc;
             st->open_dispatches = 0;
             st->open_min_seq = 0;
             st->open_max_seq = 0;
+            st->hazard_read_count = 0u;
+            st->hazard_write_count = 0u;
+        } else if (st->open_enc == NULL || st->open_concurrent != want_conc) {
+            /* Switch encoder dispatch mode seamlessly on the same command buffer (implicit barrier). */
+            if (st->open_enc != NULL) {
+                __unsafe_unretained id<MTLComputeCommandEncoder> prev_enc =
+                    (__bridge id<MTLComputeCommandEncoder>)st->open_enc;
+                [prev_enc endEncoding];
+                CFRelease(st->open_enc);
+                st->open_enc = NULL;
+            }
+            __unsafe_unretained id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)st->open_cb;
+            id<MTLComputeCommandEncoder> enc =
+                [cb computeCommandEncoderWithDispatchType:(want_conc != 0
+                    ? MTLDispatchTypeConcurrent
+                    : MTLDispatchTypeSerial)];
+            if (enc == nil) {
+                if (new_jit_hold != NULL) CFRelease(new_jit_hold);
+                (void)dfm_m4_stream_flush(st, out_completed_seq);
+                return DFM_M4_E_ENCODE;
+            }
+            st->open_enc = (void *)CFBridgingRetain(enc);
+            st->open_concurrent = want_conc;
+            st->hazard_read_count = 0u;
+            st->hazard_write_count = 0u;
         }
 
         if (new_jit_hold != NULL) {
@@ -1815,6 +1929,7 @@ int32_t dfm_m4_stream_exec(
             (__bridge id<MTLComputeCommandEncoder>)st->open_enc;
         void *last_pso_ptr = NULL;
         uint64_t jit_dispatches = 0u;
+        uint64_t concurrent_barriers = 0u;
 
         for (uint32_t ci = 0; ci < hdr.ncmd; ci++) {
             DfmM4Cmd cmd;
@@ -1830,6 +1945,7 @@ int32_t dfm_m4_stream_exec(
             }
 
             void *pso_ptr = NULL;
+            uint16_t write_mask = 0u;
             if (cmd.kernel_id >= DFM_M4_JIT_BASE) {
                 uint32_t j = (uint32_t)cmd.kernel_id - DFM_M4_JIT_BASE;
                 assert(j < num_jit_kernels);
@@ -1840,6 +1956,7 @@ int32_t dfm_m4_stream_exec(
                 );
                 assert(prep_rc == DFM_M4_OK && pso_ptr != NULL);
                 (void)prep_rc;
+                write_mask = jit_kernels[j].desc->write_mask;
                 CFSetAddValue(st->open_jit_hold, pso_ptr);
                 jit_dispatches++;
             } else {
@@ -1852,7 +1969,88 @@ int32_t dfm_m4_stream_exec(
                 assert(prep_rc == DFM_M4_OK);
                 (void)prep_rc;
                 if (skip) continue;
+                M4KernelMeta eff_meta = dfm_m4_kernel_meta(eff_kernel);
+                write_mask = eff_meta.write_mask;
                 pso_ptr = ctx->psos[eff_kernel];
+            }
+
+            if (st->open_concurrent != 0) {
+                DfmM4HazardRange cmd_reads[DFM_M4_MAX_ARGS];
+                DfmM4HazardRange cmd_writes[DFM_M4_MAX_ARGS];
+                const void *barrier_bufs[DFM_M4_MAX_ARGS];
+                uint32_t n_reads = 0u;
+                uint32_t n_writes = 0u;
+                uint32_t n_barrier = 0u;
+
+                for (uint8_t a = 0; a < cmd.nargs; a++) {
+                    if (rargs[a].is_null || rargs[a].mtl_buf == NULL ||
+                        rargs[a].mtl_buf == ctx->null_buf || rargs[a].length == 0u) {
+                        continue;
+                    }
+                    const void *buf = rargs[a].mtl_buf;
+                    uint64_t lo = rargs[a].abs_offset;
+                    uint64_t hi = lo + rargs[a].length;
+                    int is_write = (((write_mask & (uint16_t)(1u << a)) != 0u) &&
+                                    ((cmd.args[a].flags & DFM_M4_ARG_WRITE) != 0u));
+                    if (is_write) {
+                        if (dfm_m4_hazard_overlaps_list(st->hazard_writes, st->hazard_write_count, buf, lo, hi) ||
+                            dfm_m4_hazard_overlaps_list(st->hazard_reads, st->hazard_read_count, buf, lo, hi)) {
+                            dfm_m4_hazard_add_unique_buf(barrier_bufs, &n_barrier, DFM_M4_MAX_ARGS, buf);
+                        }
+                        cmd_writes[n_writes].buf = buf;
+                        cmd_writes[n_writes].lo = lo;
+                        cmd_writes[n_writes].hi = hi;
+                        n_writes++;
+                    } else {
+                        if (dfm_m4_hazard_overlaps_list(st->hazard_writes, st->hazard_write_count, buf, lo, hi)) {
+                            dfm_m4_hazard_add_unique_buf(barrier_bufs, &n_barrier, DFM_M4_MAX_ARGS, buf);
+                        }
+                        cmd_reads[n_reads].buf = buf;
+                        cmd_reads[n_reads].lo = lo;
+                        cmd_reads[n_reads].hi = hi;
+                        n_reads++;
+                    }
+                }
+
+                int cap_overflow =
+                    (st->hazard_read_count + n_reads > DFM_M4_HAZARD_CAP ||
+                     st->hazard_write_count + n_writes > DFM_M4_HAZARD_CAP);
+
+                if (cap_overflow || (st->open_concurrent == 2 && n_barrier > 0u)) {
+                    if (st->hazard_read_count > 0u || st->hazard_write_count > 0u) {
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        concurrent_barriers++;
+                        st->hazard_read_count = 0u;
+                        st->hazard_write_count = 0u;
+                    }
+                } else if (n_barrier > 0u) {
+                    __unsafe_unretained id<MTLResource> res[DFM_M4_MAX_ARGS];
+                    for (uint32_t b = 0u; b < n_barrier; b++) {
+                        res[b] = (__bridge id<MTLResource>)barrier_bufs[b];
+                    }
+                    [enc memoryBarrierWithResources:res count:(NSUInteger)n_barrier];
+                    concurrent_barriers++;
+                    st->hazard_read_count = dfm_m4_hazard_prune_bufs(
+                        st->hazard_reads, st->hazard_read_count, barrier_bufs, n_barrier
+                    );
+                    st->hazard_write_count = dfm_m4_hazard_prune_bufs(
+                        st->hazard_writes, st->hazard_write_count, barrier_bufs, n_barrier
+                    );
+                    if (st->hazard_read_count + n_reads > DFM_M4_HAZARD_CAP ||
+                        st->hazard_write_count + n_writes > DFM_M4_HAZARD_CAP) {
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        concurrent_barriers++;
+                        st->hazard_read_count = 0u;
+                        st->hazard_write_count = 0u;
+                    }
+                }
+
+                for (uint32_t r = 0u; r < n_reads; r++) {
+                    st->hazard_reads[st->hazard_read_count++] = cmd_reads[r];
+                }
+                for (uint32_t w = 0u; w < n_writes; w++) {
+                    st->hazard_writes[st->hazard_write_count++] = cmd_writes[w];
+                }
             }
 
             if (pso_ptr != last_pso_ptr) {
@@ -1884,6 +2082,12 @@ int32_t dfm_m4_stream_exec(
             atomic_fetch_add_explicit(&ctx->counters->dispatch_count, (uint64_t)active_cmds, memory_order_relaxed);
             if (jit_dispatches > 0u) {
                 atomic_fetch_add_explicit(&ctx->counters->jit_dispatch_count, jit_dispatches, memory_order_relaxed);
+            }
+            if (st->open_concurrent != 0) {
+                atomic_fetch_add_explicit(&ctx->counters->concurrent_exec_count, 1, memory_order_relaxed);
+            }
+            if (concurrent_barriers > 0u) {
+                atomic_fetch_add_explicit(&ctx->counters->concurrent_barrier_count, concurrent_barriers, memory_order_relaxed);
             }
             uint64_t enc_t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (enc_t1 > enc_t0 + wait_ns) {

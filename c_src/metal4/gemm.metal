@@ -135,25 +135,41 @@ DEFINE_GEMM_PAIR(nn_f32,  float,  32, 32, false)
  * ========================================================================= */
 
 template <typename T_W>
+static inline void dfm_bf16_gemv_f32_emit(
+    const device uchar *res,
+    device uchar *out,
+    ulong o_idx,
+    float v,
+    bool has_res,
+    bool out_is_half
+) {
+    if (out_is_half) {
+        if (has_res) v += float(reinterpret_cast<const device T_W *>(res)[o_idx]);
+        reinterpret_cast<device T_W *>(out)[o_idx] = T_W(v);
+    } else {
+        if (has_res) v += reinterpret_cast<const device float *>(res)[o_idx];
+        reinterpret_cast<device float *>(out)[o_idx] = v;
+    }
+}
+
+template <typename T_W>
 static inline void dfm_bf16_gemv_f32_body(
     const device uchar *A,
     const device T_W *B,
     const device uchar *res,
     device uchar *out,
     constant GemmMixedParams &p,
+    threadgroup float *sm_acc,
     uint3 tgid,
     uint sid,
-    uint lid
+    uint lid,
+    uint tg_size
 ) {
     uint M = p.M;
     uint N = p.N;
     uint K = p.K;
     uint batch = tgid.z;
     if (batch >= p.batch_count || M == 0u || N == 0u) return;
-
-    /* 2 simdgroups/TG (tg=64), 1 output row per simdgroup for high occupancy on router shapes */
-    uint r = tgid.x * 2u + sid;
-    if (r >= N) return;
 
     bool x_is_f32 = (p.flags & 1u) != 0u;
     bool has_res = (p.flags & 4u) != 0u;
@@ -163,88 +179,215 @@ static inline void dfm_bf16_gemv_f32_body(
     ulong b_b_off = ulong(batch) * ulong(p.b_batch_stride);
     ulong o_b_off = ulong(batch) * ulong(p.out_batch_stride);
 
-    const device T_W *w_row = B + b_b_off + ulong(r) * ulong(K);
     const device float *a_f32 = reinterpret_cast<const device float *>(A) + a_b_off;
     const device T_W *a_half = reinterpret_cast<const device T_W *>(A) + a_b_off;
+    using WVec4 = vec<T_W, 4>;
 
-    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-
-    if (K > 0u) {
-        using WVec4 = vec<T_W, 4>;
-        bool w_vec8 = ((K & 7u) == 0u) && ((ulong(w_row) & 15ul) == 0ul);
-        bool x_vec = x_is_f32
-            ? (((K & 7u) == 0u) && ((ulong(a_f32) & 15ul) == 0ul))
-            : (((K & 7u) == 0u) && ((ulong(a_half) & 15ul) == 0ul));
-
-        if (w_vec8 && x_vec) {
-            uint k_octs = K >> 3;
-            const device uint4 *w16 = reinterpret_cast<const device uint4 *>(w_row);
-            if (M == 1u) {
-                float4 a4 = float4(0.0f);
+    /* Cooperative 4-simdgroup/row zero-alloca fast path (tg=128, M=1, grid.x=N). */
+    if (tg_size == 128u) {
+        uint r = tgid.x;
+        if (r >= N) return;
+        const device T_W *w_row = B + b_b_off + ulong(r) * ulong(K);
+        float4 a0 = float4(0.0f);
+        float4 a1 = float4(0.0f);
+        if (K > 0u) {
+            bool w_vec8 = ((K & 7u) == 0u) && ((ulong(w_row) & 15ul) == 0ul);
+            bool x_vec = x_is_f32
+                ? (((K & 7u) == 0u) && ((ulong(a_f32) & 15ul) == 0ul))
+                : (((K & 7u) == 0u) && ((ulong(a_half) & 15ul) == 0ul));
+            if (w_vec8 && x_vec) {
+                uint k_octs = K >> 3;
+                const device uint4 *w16 = reinterpret_cast<const device uint4 *>(w_row);
+                uint q = sid * 32u + lid;
                 if (x_is_f32) {
                     const device float4 *x4 = reinterpret_cast<const device float4 *>(a_f32);
-                    for (uint q = lid; q < k_octs; q += 32u) {
+                    for (; q + 128u < k_octs; q += 256u) {
+                        uint4 wd0 = w16[q], wd1 = w16[q + 128u];
+                        uint xb0 = q << 1, xb1 = (q + 128u) << 1;
+                        a0 = fma(x4[xb0], float4(as_type<WVec4>(wd0.xy)), a0);
+                        a0 = fma(x4[xb0 + 1u], float4(as_type<WVec4>(wd0.zw)), a0);
+                        a1 = fma(x4[xb1], float4(as_type<WVec4>(wd1.xy)), a1);
+                        a1 = fma(x4[xb1 + 1u], float4(as_type<WVec4>(wd1.zw)), a1);
+                    }
+                    for (; q < k_octs; q += 128u) {
                         uint4 wd = w16[q];
-                        WVec4 wv0 = as_type<WVec4>(wd.xy);
-                        WVec4 wv1 = as_type<WVec4>(wd.zw);
                         uint xb = q << 1;
-                        a4 = fma(x4[xb], float4(wv0), a4);
-                        a4 = fma(x4[xb + 1u], float4(wv1), a4);
+                        a0 = fma(x4[xb], float4(as_type<WVec4>(wd.xy)), a0);
+                        a0 = fma(x4[xb + 1u], float4(as_type<WVec4>(wd.zw)), a0);
                     }
                 } else {
                     const device uint4 *x16 = reinterpret_cast<const device uint4 *>(a_half);
-                    for (uint q = lid; q < k_octs; q += 32u) {
-                        uint4 wd = w16[q];
-                        uint4 xd = x16[q];
-                        a4 = fma(float4(as_type<WVec4>(xd.xy)), float4(as_type<WVec4>(wd.xy)), a4);
-                        a4 = fma(float4(as_type<WVec4>(xd.zw)), float4(as_type<WVec4>(wd.zw)), a4);
+                    for (; q + 128u < k_octs; q += 256u) {
+                        uint4 wd0 = w16[q], wd1 = w16[q + 128u];
+                        uint4 xd0 = x16[q], xd1 = x16[q + 128u];
+                        a0 = fma(float4(as_type<WVec4>(xd0.xy)), float4(as_type<WVec4>(wd0.xy)), a0);
+                        a0 = fma(float4(as_type<WVec4>(xd0.zw)), float4(as_type<WVec4>(wd0.zw)), a0);
+                        a1 = fma(float4(as_type<WVec4>(xd1.xy)), float4(as_type<WVec4>(wd1.xy)), a1);
+                        a1 = fma(float4(as_type<WVec4>(xd1.zw)), float4(as_type<WVec4>(wd1.zw)), a1);
+                    }
+                    for (; q < k_octs; q += 128u) {
+                        uint4 wd = w16[q], xd = x16[q];
+                        a0 = fma(float4(as_type<WVec4>(xd.xy)), float4(as_type<WVec4>(wd.xy)), a0);
+                        a0 = fma(float4(as_type<WVec4>(xd.zw)), float4(as_type<WVec4>(wd.zw)), a0);
                     }
                 }
-                acc[0] = (a4.x + a4.y) + (a4.z + a4.w);
             } else {
-                for (uint q = lid; q < k_octs; q += 32u) {
-                    uint4 wd = w16[q];
-                    float4 w0 = float4(as_type<WVec4>(wd.xy));
-                    float4 w1 = float4(as_type<WVec4>(wd.zw));
-                    uint k_off = q << 3;
-                    for (uint m = 0u; m < M; m++) {
-                        float4 d;
-                        if (x_is_f32) {
-                            const device float4 *x4 = reinterpret_cast<const device float4 *>(a_f32 + ulong(m) * ulong(K) + ulong(k_off));
-                            d = fma(x4[1], w1, x4[0] * w0);
-                        } else {
-                            uint4 xd = *reinterpret_cast<const device uint4 *>(a_half + ulong(m) * ulong(K) + ulong(k_off));
-                            d = fma(float4(as_type<WVec4>(xd.zw)), w1, float4(as_type<WVec4>(xd.xy)) * w0);
-                        }
-                        acc[m] += (d.x + d.y) + (d.z + d.w);
+                float s = 0.0f;
+                for (ulong k = ulong(sid * 32u + lid); k < ulong(K); k += 128ul) {
+                    float xv = x_is_f32 ? a_f32[k] : float(a_half[k]);
+                    s = fma(xv, float(w_row[k]), s);
+                }
+                a0.x = s;
+            }
+        }
+        float4 a = a0 + a1;
+        float v = simd_sum((a.x + a.y) + (a.z + a.w));
+        if (lid == 0u) sm_acc[sid] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sid == 0u && lid == 0u) {
+            float tot = (sm_acc[0] + sm_acc[1]) + (sm_acc[2] + sm_acc[3]);
+            dfm_bf16_gemv_f32_emit<T_W>(res, out, o_b_off + ulong(r), tot, has_res, out_is_half);
+        }
+        return;
+    }
+
+    /* 2 simdgroups/TG (tg=64), 1 output row per simdgroup */
+    uint r = tgid.x * 2u + sid;
+    if (r >= N) return;
+    const device T_W *w_row = B + b_b_off + ulong(r) * ulong(K);
+
+    bool w_vec8 = ((K & 7u) == 0u) && ((ulong(w_row) & 15ul) == 0ul);
+    bool x_vec = x_is_f32
+        ? (((K & 7u) == 0u) && ((ulong(a_f32) & 15ul) == 0ul))
+        : (((K & 7u) == 0u) && ((ulong(a_half) & 15ul) == 0ul));
+
+    /* Zero-alloca M==1 fast path with 2x K-unroll. */
+    if (M == 1u) {
+        float4 a0 = float4(0.0f);
+        float4 a1 = float4(0.0f);
+        if (K > 0u) {
+            if (w_vec8 && x_vec) {
+                uint k_octs = K >> 3;
+                const device uint4 *w16 = reinterpret_cast<const device uint4 *>(w_row);
+                uint q = lid;
+                if (x_is_f32) {
+                    const device float4 *x4 = reinterpret_cast<const device float4 *>(a_f32);
+                    for (; q + 32u < k_octs; q += 64u) {
+                        uint4 wd0 = w16[q], wd1 = w16[q + 32u];
+                        uint xb0 = q << 1, xb1 = (q + 32u) << 1;
+                        a0 = fma(x4[xb0], float4(as_type<WVec4>(wd0.xy)), a0);
+                        a0 = fma(x4[xb0 + 1u], float4(as_type<WVec4>(wd0.zw)), a0);
+                        a1 = fma(x4[xb1], float4(as_type<WVec4>(wd1.xy)), a1);
+                        a1 = fma(x4[xb1 + 1u], float4(as_type<WVec4>(wd1.zw)), a1);
+                    }
+                    for (; q < k_octs; q += 32u) {
+                        uint4 wd = w16[q];
+                        uint xb = q << 1;
+                        a0 = fma(x4[xb], float4(as_type<WVec4>(wd.xy)), a0);
+                        a0 = fma(x4[xb + 1u], float4(as_type<WVec4>(wd.zw)), a0);
+                    }
+                } else {
+                    const device uint4 *x16 = reinterpret_cast<const device uint4 *>(a_half);
+                    for (; q + 32u < k_octs; q += 64u) {
+                        uint4 wd0 = w16[q], wd1 = w16[q + 32u];
+                        uint4 xd0 = x16[q], xd1 = x16[q + 32u];
+                        a0 = fma(float4(as_type<WVec4>(xd0.xy)), float4(as_type<WVec4>(wd0.xy)), a0);
+                        a0 = fma(float4(as_type<WVec4>(xd0.zw)), float4(as_type<WVec4>(wd0.zw)), a0);
+                        a1 = fma(float4(as_type<WVec4>(xd1.xy)), float4(as_type<WVec4>(wd1.xy)), a1);
+                        a1 = fma(float4(as_type<WVec4>(xd1.zw)), float4(as_type<WVec4>(wd1.zw)), a1);
+                    }
+                    for (; q < k_octs; q += 32u) {
+                        uint4 wd = w16[q], xd = x16[q];
+                        a0 = fma(float4(as_type<WVec4>(xd.xy)), float4(as_type<WVec4>(wd.xy)), a0);
+                        a0 = fma(float4(as_type<WVec4>(xd.zw)), float4(as_type<WVec4>(wd.zw)), a0);
                     }
                 }
+            } else {
+                float s = 0.0f;
+                for (ulong k = ulong(lid); k < ulong(K); k += 32ul) {
+                    float xv = x_is_f32 ? a_f32[k] : float(a_half[k]);
+                    s = fma(xv, float(w_row[k]), s);
+                }
+                a0.x = s;
+            }
+        }
+        float4 a = a0 + a1;
+        float v = simd_sum((a.x + a.y) + (a.z + a.w));
+        if (lid == 0u) {
+            dfm_bf16_gemv_f32_emit<T_W>(res, out, o_b_off + ulong(r), v, has_res, out_is_half);
+        }
+        return;
+    }
+
+    /* Multi-row 2 <= M <= 8 path using register-only float4 pairs (zero stack allocas). */
+    float4 acc_lo = float4(0.0f);
+    float4 acc_hi = float4(0.0f);
+    if (K > 0u) {
+        if (w_vec8 && x_vec) {
+            uint k_octs = K >> 3;
+            const device uint4 *w16 = reinterpret_cast<const device uint4 *>(w_row);
+            for (uint q = lid; q < k_octs; q += 32u) {
+                uint4 wd = w16[q];
+                float4 w0 = float4(as_type<WVec4>(wd.xy));
+                float4 w1 = float4(as_type<WVec4>(wd.zw));
+                uint k_off = q << 3;
+                #define DFM_BM_ROW(MI, ACC_FIELD) do {                                    \
+                    if ((MI) < M) {                                                       \
+                        float4 d_;                                                        \
+                        if (x_is_f32) {                                                   \
+                            const device float4 *x4 = reinterpret_cast<const device float4 *>(a_f32 + ulong(MI) * ulong(K) + ulong(k_off)); \
+                            d_ = fma(x4[1], w1, x4[0] * w0);                              \
+                        } else {                                                          \
+                            uint4 xd = *reinterpret_cast<const device uint4 *>(a_half + ulong(MI) * ulong(K) + ulong(k_off)); \
+                            d_ = fma(float4(as_type<WVec4>(xd.zw)), w1, float4(as_type<WVec4>(xd.xy)) * w0); \
+                        }                                                                 \
+                        (ACC_FIELD) += (d_.x + d_.y) + (d_.z + d_.w);                     \
+                    }                                                                     \
+                } while (0)
+                DFM_BM_ROW(0u, acc_lo.x); DFM_BM_ROW(1u, acc_lo.y);
+                DFM_BM_ROW(2u, acc_lo.z); DFM_BM_ROW(3u, acc_lo.w);
+                if (M > 4u) {
+                    DFM_BM_ROW(4u, acc_hi.x); DFM_BM_ROW(5u, acc_hi.y);
+                    DFM_BM_ROW(6u, acc_hi.z); DFM_BM_ROW(7u, acc_hi.w);
+                }
+                #undef DFM_BM_ROW
             }
         } else {
-            for (uint k = lid; k < K; k += 32u) {
+            for (ulong k = ulong(lid); k < ulong(K); k += 32ul) {
                 float wv = float(w_row[k]);
-                for (uint m = 0u; m < M; m++) {
-                    ulong a_idx = ulong(m) * ulong(K) + ulong(k);
-                    float xv = x_is_f32 ? a_f32[a_idx] : float(a_half[a_idx]);
-                    acc[m] = fma(xv, wv, acc[m]);
+                #define DFM_BM_SC(MI, ACC_FIELD) do {                                     \
+                    if ((MI) < M) {                                                       \
+                        ulong a_idx = ulong(MI) * ulong(K) + k;                           \
+                        float xv = x_is_f32 ? a_f32[a_idx] : float(a_half[a_idx]);        \
+                        (ACC_FIELD) = fma(xv, wv, (ACC_FIELD));                           \
+                    }                                                                     \
+                } while (0)
+                DFM_BM_SC(0u, acc_lo.x); DFM_BM_SC(1u, acc_lo.y);
+                DFM_BM_SC(2u, acc_lo.z); DFM_BM_SC(3u, acc_lo.w);
+                if (M > 4u) {
+                    DFM_BM_SC(4u, acc_hi.x); DFM_BM_SC(5u, acc_hi.y);
+                    DFM_BM_SC(6u, acc_hi.z); DFM_BM_SC(7u, acc_hi.w);
                 }
+                #undef DFM_BM_SC
             }
         }
     }
 
-    for (uint m = 0u; m < M; m++) {
-        float v = simd_sum(acc[m]);
-        if (lid == 0u) {
-            ulong o_idx = o_b_off + ulong(m) * ulong(N) + ulong(r);
-            if (out_is_half) {
-                if (has_res) v += float(reinterpret_cast<const device T_W *>(res)[o_idx]);
-                reinterpret_cast<device T_W *>(out)[o_idx] = T_W(v);
-            } else {
-                if (has_res) v += reinterpret_cast<const device float *>(res)[o_idx];
-                reinterpret_cast<device float *>(out)[o_idx] = v;
-            }
-        }
+    #define DFM_BM_EMIT(MI, VAL) do {                                                     \
+        if ((MI) < M) {                                                                   \
+            float v_ = simd_sum((VAL));                                                   \
+            if (lid == 0u) {                                                              \
+                dfm_bf16_gemv_f32_emit<T_W>(res, out, o_b_off + ulong(MI) * ulong(N) + ulong(r), v_, has_res, out_is_half); \
+            }                                                                             \
+        }                                                                                 \
+    } while (0)
+    DFM_BM_EMIT(0u, acc_lo.x); DFM_BM_EMIT(1u, acc_lo.y);
+    DFM_BM_EMIT(2u, acc_lo.z); DFM_BM_EMIT(3u, acc_lo.w);
+    if (M > 4u) {
+        DFM_BM_EMIT(4u, acc_hi.x); DFM_BM_EMIT(5u, acc_hi.y);
+        DFM_BM_EMIT(6u, acc_hi.z); DFM_BM_EMIT(7u, acc_hi.w);
     }
+    #undef DFM_BM_EMIT
 }
 
 kernel void dfm_m4_bf16_gemv_f32(
@@ -255,12 +398,14 @@ kernel void dfm_m4_bf16_gemv_f32(
     constant GemmMixedParams &p [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint sid [[simdgroup_index_in_threadgroup]],
-    uint lid [[thread_index_in_simdgroup]]
+    uint lid [[thread_index_in_simdgroup]],
+    uint3 tg_size [[threads_per_threadgroup]]
 ) {
+    threadgroup float sm_acc[4];
     if ((p.flags & 16u) != 0u) {
-        dfm_bf16_gemv_f32_body<half>(A, reinterpret_cast<const device half *>(B), res, out, p, tgid, sid, lid);
+        dfm_bf16_gemv_f32_body<half>(A, reinterpret_cast<const device half *>(B), res, out, p, sm_acc, tgid, sid, lid, tg_size.x);
     } else {
-        dfm_bf16_gemv_f32_body<bfloat>(A, reinterpret_cast<const device bfloat *>(B), res, out, p, tgid, sid, lid);
+        dfm_bf16_gemv_f32_body<bfloat>(A, reinterpret_cast<const device bfloat *>(B), res, out, p, sm_acc, tgid, sid, lid, tg_size.x);
     }
 }
 

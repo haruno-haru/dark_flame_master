@@ -571,6 +571,25 @@ struct SplitkReduceParams {
     uint pad4;
 };
 
+struct BcastGatedAddRmsNormParams {
+    uint M;
+    uint G;               /* 1 <= G <= 64 */
+    uint D;               /* > 0 */
+    uint s_stride;        /* >= s_off + G */
+    uint s_off;
+    uint act_mode;        /* 0: identity, 1: scale_mul * sigmoid(x / scale_div) */
+    uint scale_div_bits;  /* f32 bits when act_mode == 1 */
+    uint scale_mul_bits;  /* f32 bits when act_mode == 1 */
+    uint gamma_groups;    /* 0 if !HAS_GAMMA, else >= 1 (1 or G) */
+    uint eps_bits;
+    uint denom_bits;
+    uint gamma_shift_bits;
+    uint flags;           /* bit0:ROUND_ACT, bit1:HAS_GAMMA, bit2:CBG, bit3:ROUND_SHIFT */
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)

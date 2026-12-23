@@ -468,6 +468,185 @@ DEFINE_BCAST_GATED_ADD(f16,  half)
 DEFINE_BCAST_GATED_ADD(f32,  float)
 
 /* =========================================================================
+ * Fused Broadcast Gated Residual Add + Grouped RMSNorm (Single Pass Over h)
+ *   h_out[m, g, d]    = T(base[m, g, d] + src[m, d] * act(scale_src[m, s_off + g]))
+ *   norm_out[m, g, d] = RMSNorm_d(h_out[m, g, :], gamma[row % gamma_groups, :])
+ * ========================================================================= */
+
+template <typename T, bool INPLACE>
+static void dfm_bcast_gated_add_rms_norm_impl(
+    const device T *base,
+    const device T *src,
+    const device T *scale_src,
+    const device T *gamma,
+    device T *h_out,
+    device T *norm_out,
+    constant BcastGatedAddRmsNormParams &p,
+    threadgroup float *sm_sq,
+    uint row_idx,
+    uint tid,
+    uint sid,
+    uint lid
+) {
+    uint G = p.G;
+    ulong total_rows = ulong(p.M) * ulong(G);
+    if (ulong(row_idx) >= total_rows) return;
+
+    uint m = row_idx / G;
+    uint g = row_idx - m * G;
+    uint D = p.D;
+
+    bool round_act = (p.flags & 1u) != 0u;
+    bool has_gamma = (p.flags & 2u) != 0u;
+    bool cbg = (p.flags & 4u) != 0u;
+    bool round_shift = (p.flags & 8u) != 0u;
+
+    float gv = float(scale_src[ulong(m) * ulong(p.s_stride) + ulong(p.s_off + g)]);
+    if (p.act_mode == 1u) {
+        float s_div = round_act ? float(T(as_type<float>(p.scale_div_bits))) : as_type<float>(p.scale_div_bits);
+        float s_mul = round_act ? float(T(as_type<float>(p.scale_mul_bits))) : as_type<float>(p.scale_mul_bits);
+        float sc = round_act ? float(T(gv / s_div)) : (gv / s_div);
+        float sg = 1.0f / (1.0f + exp(-sc));
+        if (round_act) sg = float(T(sg));
+        gv = s_mul * sg;
+        if (round_act) gv = float(T(gv));
+    }
+
+    float eps = as_type<float>(p.eps_bits);
+    float denom = as_type<float>(p.denom_bits);
+    float g_shift = as_type<float>(p.gamma_shift_bits);
+
+    ulong h_off = ulong(row_idx) * ulong(D);
+    ulong src_off = ulong(m) * ulong(D);
+    device T *h_row = h_out + h_off;
+    device T *n_row = norm_out + h_off;
+    const device T *b_row = INPLACE ? nullptr : (base + h_off);
+    const device T *s_row = src + src_off;
+    const device T *g_row = has_gamma ? (gamma + ulong(row_idx % p.gamma_groups) * ulong(D)) : nullptr;
+
+    constexpr ulong k_vec4_mask = ulong(alignof(vec<T, 4>)) - 1ul;
+    bool vec4_ok = ((D & 3u) == 0u) &&
+                   ((ulong(h_row) & k_vec4_mask) == 0ul) &&
+                   ((ulong(n_row) & k_vec4_mask) == 0ul) &&
+                   ((ulong(s_row) & k_vec4_mask) == 0ul) &&
+                   (INPLACE || ((ulong(b_row) & k_vec4_mask) == 0ul)) &&
+                   (!has_gamma || ((ulong(g_row) & k_vec4_mask) == 0ul));
+
+    /* Minimal-register zero-alloca fast path for D <= 2048 (<= 2 Vec4s/thread). */
+    if (vec4_ok && D <= 2048u) {
+        using Vec4 = vec<T, 4>;
+        uint cols4 = D >> 2;
+        device Vec4 *h4 = reinterpret_cast<device Vec4 *>(h_row);
+        device Vec4 *n4 = reinterpret_cast<device Vec4 *>(n_row);
+        const device Vec4 *b4 = INPLACE ? nullptr : reinterpret_cast<const device Vec4 *>(b_row);
+        const device Vec4 *s4 = reinterpret_cast<const device Vec4 *>(s_row);
+        const device Vec4 *g4 = has_gamma ? reinterpret_cast<const device Vec4 *>(g_row) : nullptr;
+
+        float4 r0 = float4(0.0f);
+        float4 r1 = float4(0.0f);
+        float sq = 0.0f;
+
+        if (tid < cols4) {
+            float4 bv = INPLACE ? float4(h4[tid]) : float4(b4[tid]);
+            float4 sv = float4(s4[tid]);
+            float4 prod = round_act ? float4(Vec4(sv * gv)) : (sv * gv);
+            Vec4 ht = Vec4(bv + prod);
+            h4[tid] = ht;
+            r0 = float4(ht);
+            sq = fma(r0.x, r0.x, fma(r0.y, r0.y, fma(r0.z, r0.z, r0.w * r0.w)));
+        }
+        uint c1 = tid + 256u;
+        if (c1 < cols4) {
+            float4 bv = INPLACE ? float4(h4[c1]) : float4(b4[c1]);
+            float4 sv = float4(s4[c1]);
+            float4 prod = round_act ? float4(Vec4(sv * gv)) : (sv * gv);
+            Vec4 ht = Vec4(bv + prod);
+            h4[c1] = ht;
+            r1 = float4(ht);
+            sq = fma(r1.x, r1.x, fma(r1.y, r1.y, fma(r1.z, r1.z, fma(r1.w, r1.w, sq))));
+        }
+
+        float inv_rms = dfm_rms_norm_inv_rms_sg<8u>(sq, sm_sq, sid, lid, denom, eps);
+
+        if (tid < cols4) {
+            n4[tid] = dfm_rms_norm_apply_vec4<T>(r0, inv_rms, g4, tid, has_gamma, cbg, g_shift, round_shift);
+        }
+        if (c1 < cols4) {
+            n4[c1] = dfm_rms_norm_apply_vec4<T>(r1, inv_rms, g4, c1, has_gamma, cbg, g_shift, round_shift);
+        }
+        return;
+    }
+
+    /* General arbitrary-D 2-pass fallback (handles D > 2048 or unaligned pointers). */
+    float sq = 0.0f;
+    for (ulong c = ulong(tid); c < ulong(D); c += 256ul) {
+        float bv = INPLACE ? float(h_row[c]) : float(b_row[c]);
+        float sv = float(s_row[c]);
+        float prod = round_act ? float(T(sv * gv)) : (sv * gv);
+        T ht = T(bv + prod);
+        h_row[c] = ht;
+        float hv = float(ht);
+        sq = fma(hv, hv, sq);
+    }
+    float inv_rms = dfm_rms_norm_inv_rms_sg<8u>(sq, sm_sq, sid, lid, denom, eps);
+    for (ulong c = ulong(tid); c < ulong(D); c += 256ul) {
+        float nv = float(h_row[c]) * inv_rms;
+        if (has_gamma) {
+            if (cbg) nv = float(T(nv));
+            float gam = float(g_row[c]);
+            if (g_shift != 0.0f) {
+                gam += g_shift;
+                if (round_shift) gam = float(T(gam));
+            }
+            nv *= gam;
+        }
+        n_row[c] = T(nv);
+    }
+}
+
+#define DEFINE_BCAST_GATED_ADD_RMS_NORM(SFX, T)                                           \
+kernel void dfm_m4_bcast_gated_add_rms_norm_##SFX(                                        \
+    const device T *base [[buffer(0)]],                                                   \
+    const device T *src [[buffer(1)]],                                                    \
+    const device T *scale_src [[buffer(2)]],                                              \
+    const device T *gamma [[buffer(3)]],                                                  \
+    device T *h_out [[buffer(4)]],                                                        \
+    device T *norm_out [[buffer(5)]],                                                     \
+    constant BcastGatedAddRmsNormParams &p [[buffer(6)]],                                 \
+    uint row_idx [[threadgroup_position_in_grid]],                                        \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup float sm_sq[8];                                                           \
+    dfm_bcast_gated_add_rms_norm_impl<T, false>(                                          \
+        base, src, scale_src, gamma, h_out, norm_out, p, sm_sq, row_idx, tid, sid, lid    \
+    );                                                                                    \
+}                                                                                         \
+kernel void dfm_m4_bcast_gated_add_rms_norm_##SFX##_inplace(                              \
+    const device T *base [[buffer(0)]],                                                   \
+    const device T *src [[buffer(1)]],                                                    \
+    const device T *scale_src [[buffer(2)]],                                              \
+    const device T *gamma [[buffer(3)]],                                                  \
+    device T *h_out [[buffer(4)]],                                                        \
+    device T *norm_out [[buffer(5)]],                                                     \
+    constant BcastGatedAddRmsNormParams &p [[buffer(6)]],                                 \
+    uint row_idx [[threadgroup_position_in_grid]],                                        \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup float sm_sq[8];                                                           \
+    dfm_bcast_gated_add_rms_norm_impl<T, true>(                                           \
+        base, src, scale_src, gamma, h_out, norm_out, p, sm_sq, row_idx, tid, sid, lid    \
+    );                                                                                    \
+}
+
+DEFINE_BCAST_GATED_ADD_RMS_NORM(bf16, bfloat)
+DEFINE_BCAST_GATED_ADD_RMS_NORM(f16,  half)
+DEFINE_BCAST_GATED_ADD_RMS_NORM(f32,  float)
+
+/* =========================================================================
  * Split-K Partial Reduction: out[i] = T(sum_{s=0..split_k-1} part[s, i] (+ res[i]))
  * ========================================================================= */
 

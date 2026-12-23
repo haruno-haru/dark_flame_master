@@ -12,6 +12,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
     GPU,
     Metal4Plan,
     NIF,
+    NN,
     Quantization
   }
 
@@ -483,7 +484,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
     assert info.staged_w4_ok == true
     assert info.prefill_nax_ok == true
     assert info.apple10_nax == true
-    assert info.kernel_count == 193
+    assert info.kernel_count == 199
     assert info.metallib_bytes > 0
     info
   end
@@ -561,7 +562,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           end)
 
         assert out =~ "Metal 4 native bridge: enabled"
-        assert out =~ "193 kernels"
+        assert out =~ "199 kernels"
       end
     end
 
@@ -636,7 +637,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          enabled: true,
                          context_ready: false,
                          apple10_nax: true,
-                         kernel_count: 193,
+                         kernel_count: 199,
                          metallib_bytes: 65_536
                        }
                      end
@@ -725,7 +726,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          apple10_nax: true,
                          staged_w4_ok: false,
                          prefill_nax_ok: true,
-                         kernel_count: 193,
+                         kernel_count: 199,
                          metallib_bytes: 65_536
                        }
                      end
@@ -3769,6 +3770,869 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
           assert max_abs_diff(out_fb, ref_fb) <= 1.0e-3
         end
+      end
+    end
+  end
+
+  describe "hazard-tracked concurrent Metal 4 compute dispatch" do
+    defp elem_bin_f32_cmd(op, n, a_arg, b_arg, out_arg, inplace? \\ false) do
+      gx = div(n + 255, 256)
+
+      params =
+        <<n::unsigned-little-32, op::unsigned-little-32, 0::unsigned-little-32,
+          0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+          0::unsigned-little-32, 0::unsigned-little-32>>
+
+      if inplace? do
+        raw_cmd(76, 87, 0, 2, 2, {gx, 1, 1}, {256, 1, 1}, [a_arg, b_arg, out_arg], params)
+      else
+        raw_cmd(
+          76,
+          0xFFFF,
+          0xFF,
+          0xFF,
+          0,
+          {gx, 1, 1},
+          {256, 1, 1},
+          [a_arg, b_arg, out_arg],
+          params
+        )
+      end
+    end
+
+    defp copy_bytes_cmd(nbytes, src_arg, dst_arg, skip_same?) do
+      gx = max(1, div(div(nbytes + 3, 4) + 255, 256))
+      params = <<nbytes::unsigned-little-64>>
+
+      if skip_same? do
+        raw_cmd(69, 0xFFFF, 0, 1, 1, {gx, 1, 1}, {256, 1, 1}, [src_arg, dst_arg], params)
+      else
+        raw_cmd(69, 0xFFFF, 0xFF, 0xFF, 0, {gx, 1, 1}, {256, 1, 1}, [src_arg, dst_arg], params)
+      end
+    end
+
+    @tag :gpu
+    test "concurrent dispatch enforces exact RAW, WAR, WAW, scratch reuse, skipped copy, and in-place donation hazards" do
+      if metal4_test_enabled?() do
+        require_metal4!()
+        {:ok, gpu_ctx} = GPU.context()
+
+        n = 4096
+        nb = n * 4
+        a_t = rand_tensor({n}, :f32, 2101, 1.0) |> to_gpu()
+        b_t = rand_tensor({n}, :f32, 2102, 1.0) |> to_gpu()
+        c_t = rand_tensor({n}, :f32, 2103, 1.0) |> to_gpu()
+
+        # 2 scratch slots: s0 = [0, nb), s1 = [nb, 2*nb)
+        # 1) Parallel independent writes to s0 = a + b and s1 = b * c
+        # 2) RAW on s0, s1 -> out0 = s0 + s1
+        # 3) Direct WAR reuse of s0 = a * c (no RAW on out0, must wait for cmd 2 to read s0)
+        # 4) Direct WAW overwrite of s0 = a - b (no RAW on out0/s0, must wait for cmd 3 write to s0)
+        # 5) Skipped COPY_BYTES (out1 <- in2 when donated slot 2) + donated in-place RW: out1 = out1 + s0
+        cmds = [
+          elem_bin_f32_cmd(
+            0,
+            n,
+            raw_arg(1, 1, 0, 0, nb),
+            raw_arg(1, 1, 1, 0, nb),
+            raw_arg(3, 2, 0, 0, nb)
+          ),
+          elem_bin_f32_cmd(
+            2,
+            n,
+            raw_arg(1, 1, 1, 0, nb),
+            raw_arg(1, 1, 2, 0, nb),
+            raw_arg(3, 2, 0, nb, nb)
+          ),
+          elem_bin_f32_cmd(
+            0,
+            n,
+            raw_arg(3, 1, 0, 0, nb),
+            raw_arg(3, 1, 0, nb, nb),
+            raw_arg(2, 2, 0, 0, nb)
+          ),
+          elem_bin_f32_cmd(
+            2,
+            n,
+            raw_arg(1, 1, 0, 0, nb),
+            raw_arg(1, 1, 2, 0, nb),
+            raw_arg(3, 2, 0, 0, nb)
+          ),
+          elem_bin_f32_cmd(
+            1,
+            n,
+            raw_arg(1, 1, 0, 0, nb),
+            raw_arg(1, 1, 1, 0, nb),
+            raw_arg(3, 2, 0, 0, nb)
+          ),
+          copy_bytes_cmd(nb, raw_arg(1, 1, 2, 0, nb), raw_arg(2, 2, 1, 0, nb), true),
+          elem_bin_f32_cmd(
+            0,
+            n,
+            raw_arg(2, 1, 1, 0, nb),
+            raw_arg(3, 1, 0, 0, nb),
+            raw_arg(2, 3, 1, 0, nb),
+            true
+          )
+        ]
+
+        plan_serial = raw_plan(cmds, 2 * nb, 0)
+        plan_conc = raw_plan(cmds, 2 * nb, 2)
+
+        c_ser = rand_tensor({n}, :f32, 2103, 1.0) |> to_gpu()
+        c_con = rand_tensor({n}, :f32, 2103, 1.0) |> to_gpu()
+
+        m4_before = GPU.metal4_bridge_info()
+
+        assert {:ok, [s_o0, s_o1]} =
+                 NIF.gpu_exec_metal4(
+                   gpu_ctx,
+                   plan_serial,
+                   [a_t.data.ref, b_t.data.ref, c_ser.data.ref],
+                   [nb, nb],
+                   2 * nb,
+                   :device,
+                   [-1, 2],
+                   0
+                 )
+
+        m4_after_serial = GPU.metal4_bridge_info()
+
+        assert {:ok, [c_o0, c_o1]} =
+                 NIF.gpu_exec_metal4(
+                   gpu_ctx,
+                   plan_conc,
+                   [a_t.data.ref, b_t.data.ref, c_con.data.ref],
+                   [nb, nb],
+                   2 * nb,
+                   :device,
+                   [-1, 2],
+                   0
+                 )
+
+        m4_after_conc = GPU.metal4_bridge_info()
+
+        if System.get_env("DFM_M4_CONCURRENT") == nil do
+          assert m4_after_serial.concurrent_exec_count == m4_before.concurrent_exec_count
+        end
+
+        if System.get_env("DFM_M4_CONCURRENT") != "0" do
+          assert m4_after_conc.concurrent_exec_count >= m4_after_serial.concurrent_exec_count + 1
+
+          assert m4_after_conc.concurrent_barrier_count >
+                   m4_after_serial.concurrent_barrier_count
+        end
+
+        {:ok, sb0} = NIF.gpu_to_binary(s_o0, nb)
+        {:ok, sb1} = NIF.gpu_to_binary(s_o1, nb)
+        {:ok, cb0} = NIF.gpu_to_binary(c_o0, nb)
+        {:ok, cb1} = NIF.gpu_to_binary(c_o1, nb)
+        assert cb0 == sb0
+        assert cb1 == sb1
+
+        # Verify against CPU reference
+        a_cpu = Nx.backend_copy(a_t, Nx.BinaryBackend)
+        b_cpu = Nx.backend_copy(b_t, Nx.BinaryBackend)
+        c_cpu = Nx.backend_copy(c_t, Nx.BinaryBackend)
+        ref0 = Nx.add(Nx.add(a_cpu, b_cpu), Nx.multiply(b_cpu, c_cpu))
+        ref1 = Nx.add(c_cpu, Nx.subtract(a_cpu, b_cpu))
+        assert max_abs_diff(Nx.from_binary(cb0, :f32), ref0) <= 1.0e-5
+        assert max_abs_diff(Nx.from_binary(cb1, :f32), ref1) <= 1.0e-4
+      end
+    end
+
+    @tag :gpu
+    test "cross-plan scratch reuse and seamless serial-to-concurrent encoder mode switching inside one CB" do
+      if metal4_test_enabled?() do
+        require_metal4!()
+        {:ok, gpu_ctx} = GPU.context()
+
+        n = 2048
+        nb = n * 4
+        x_t = rand_tensor({n}, :f32, 2201, 0.5) |> to_gpu()
+        y_odd_t = rand_tensor({n}, :f32, 2202, 0.5) |> to_gpu()
+        y_even_t = rand_tensor({n}, :f32, 2203, 0.5) |> to_gpu()
+
+        # Plan A (serial): o1 = x + y
+        plan_a =
+          raw_plan(
+            [
+              elem_bin_f32_cmd(
+                0,
+                n,
+                raw_arg(1, 1, 0, 0, nb),
+                raw_arg(1, 1, 1, 0, nb),
+                raw_arg(2, 2, 0, 0, nb)
+              )
+            ],
+            0,
+            0
+          )
+
+        # Plan B (concurrent, uses scratch): s0 = o1 * y; o2 = s0 + x
+        plan_b =
+          raw_plan(
+            [
+              elem_bin_f32_cmd(
+                2,
+                n,
+                raw_arg(1, 1, 0, 0, nb),
+                raw_arg(1, 1, 1, 0, nb),
+                raw_arg(3, 2, 0, 0, nb)
+              ),
+              elem_bin_f32_cmd(
+                0,
+                n,
+                raw_arg(3, 1, 0, 0, nb),
+                raw_arg(1, 1, 2, 0, nb),
+                raw_arg(2, 2, 0, 0, nb)
+              )
+            ],
+            nb,
+            2
+          )
+
+        # Plan C (concurrent, reuses same stream scratch buffer!): s0 = o2 + o2; o3 = s0 - y
+        plan_c =
+          raw_plan(
+            [
+              elem_bin_f32_cmd(
+                0,
+                n,
+                raw_arg(1, 1, 0, 0, nb),
+                raw_arg(1, 1, 0, 0, nb),
+                raw_arg(3, 2, 0, 0, nb)
+              ),
+              elem_bin_f32_cmd(
+                1,
+                n,
+                raw_arg(3, 1, 0, 0, nb),
+                raw_arg(1, 1, 1, 0, nb),
+                raw_arg(2, 2, 0, 0, nb)
+              )
+            ],
+            nb,
+            2
+          )
+
+        # Plan D (serial): o4 = o3 * x
+        plan_d =
+          raw_plan(
+            [
+              elem_bin_f32_cmd(
+                2,
+                n,
+                raw_arg(1, 1, 0, 0, nb),
+                raw_arg(1, 1, 1, 0, nb),
+                raw_arg(2, 2, 0, 0, nb)
+              )
+            ],
+            0,
+            0
+          )
+
+        # Warm scratch allocation once so the 4-plan chain batches strictly into ONE open CB
+        assert {:ok, [_warm]} =
+                 NIF.gpu_exec_metal4(
+                   gpu_ctx,
+                   plan_b,
+                   [x_t.data.ref, y_odd_t.data.ref, x_t.data.ref],
+                   [nb],
+                   nb,
+                   :device,
+                   [-1],
+                   0
+                 )
+
+        # Burst 16 chained A(serial) -> B(conc, scratch) -> C(conc, scratch reuse) -> D(serial)
+        # iterations (64 plans, 96 dispatches <= 512, 32 serial<->concurrent mode transitions):
+        # alternating y_odd/y_even across iterations ensures stale scratch reuse is caught, and
+        # pigeonhole principle guarantees cb_delta < iters only if mode switches & scratch reuse
+        # coalesce into shared open CBs without racing BEAM scheduling against the 75 us idle flush.
+        :ok = GPU.sync()
+        iters = 16
+        m4_0 = GPU.metal4_bridge_info()
+        cb0 = m4_0.cb_commit_count
+        conc0 = m4_0.concurrent_exec_count
+
+        o4_results =
+          Enum.map(1..iters, fn i ->
+            y_cur = if rem(i, 2) == 0, do: y_even_t, else: y_odd_t
+
+            assert {:ok, [o1]} =
+                     NIF.gpu_exec_metal4(
+                       gpu_ctx,
+                       plan_a,
+                       [x_t.data.ref, y_cur.data.ref],
+                       [nb],
+                       0,
+                       :device_async,
+                       [-1],
+                       0
+                     )
+
+            assert {:ok, [o2]} =
+                     NIF.gpu_exec_metal4(
+                       gpu_ctx,
+                       plan_b,
+                       [o1, y_cur.data.ref, x_t.data.ref],
+                       [nb],
+                       nb,
+                       :device_async,
+                       [-1],
+                       0
+                     )
+
+            assert {:ok, [o3]} =
+                     NIF.gpu_exec_metal4(
+                       gpu_ctx,
+                       plan_c,
+                       [o2, y_cur.data.ref],
+                       [nb],
+                       nb,
+                       :device_async,
+                       [-1],
+                       0
+                     )
+
+            d_mode = if i == iters, do: :device, else: :device_async
+
+            assert {:ok, [o4]} =
+                     NIF.gpu_exec_metal4(
+                       gpu_ctx,
+                       plan_d,
+                       [o3, x_t.data.ref],
+                       [nb],
+                       0,
+                       d_mode,
+                       [-1],
+                       0
+                     )
+
+            {i, o4}
+          end)
+
+        m4_1 = GPU.metal4_bridge_info()
+        cb_delta = m4_1.cb_commit_count - cb0
+        assert cb_delta >= 1 and cb_delta < iters
+
+        if System.get_env("DFM_M4_CONCURRENT") != "0" do
+          assert m4_1.concurrent_exec_count >= conc0 + 2 * iters
+        end
+
+        x_cpu = Nx.backend_copy(x_t, Nx.BinaryBackend)
+
+        ref_for_y = fn y_gpu ->
+          y_cpu = Nx.backend_copy(y_gpu, Nx.BinaryBackend)
+          r1 = Nx.add(x_cpu, y_cpu)
+          r2 = Nx.add(Nx.multiply(r1, y_cpu), x_cpu)
+          r3 = Nx.subtract(Nx.add(r2, r2), y_cpu)
+          Nx.multiply(r3, x_cpu)
+        end
+
+        r4_odd = ref_for_y.(y_odd_t)
+        r4_even = ref_for_y.(y_even_t)
+        assert max_abs_diff(r4_odd, r4_even) > 1.0e-2
+
+        for {i, o4} <- o4_results do
+          {:ok, o4_bin} = NIF.gpu_to_binary(o4, nb)
+          expected_r4 = if rem(i, 2) == 0, do: r4_even, else: r4_odd
+          assert max_abs_diff(Nx.from_binary(o4_bin, :f32), expected_r4) <= 1.0e-4
+        end
+      end
+    end
+
+    @tag :gpu
+    test "automatic concurrent plan flag enables on multi-token compute graphs, skips single-token decode, and matches serial bit-for-bit" do
+      if metal4_test_enabled?() do
+        require_metal4!()
+
+        multi_fn = fn x, w1, w2 ->
+          a = Nx.dot(x, [1], w1, [1])
+          b = Nx.dot(x, [1], w2, [1])
+          c = Nx.dot(a, [1], w2, [1])
+          d = Nx.dot(b, [1], w1, [1])
+          Nx.add(c, d)
+        end
+
+        {g_pf, _} =
+          Dynamic.build_graph(
+            multi_fn,
+            [
+              Nx.template({16, 64}, :bf16),
+              Nx.template({64, 64}, :bf16),
+              Nx.template({64, 64}, :bf16)
+            ],
+            device: :gpu
+          )
+
+        {:ok, plan_pf} = Metal4Plan.compile(g_pf)
+        {:ok, bin_pf, _} = Metal4Plan.encode(plan_pf, {})
+        <<_::binary-size(12), pf_flags::unsigned-little-32, _::binary>> = bin_pf
+        assert Bitwise.band(pf_flags, 2) == 2
+
+        {g_dec, _} =
+          Dynamic.build_graph(
+            multi_fn,
+            [
+              Nx.template({1, 64}, :bf16),
+              Nx.template({64, 64}, :bf16),
+              Nx.template({64, 64}, :bf16)
+            ],
+            device: :gpu
+          )
+
+        {:ok, plan_dec} = Metal4Plan.compile(g_dec)
+        {:ok, bin_dec, _} = Metal4Plan.encode(plan_dec, {})
+        <<_::binary-size(12), dec_flags::unsigned-little-32, _::binary>> = bin_dec
+        assert Bitwise.band(dec_flags, 2) == 0
+
+        # Spawn real child OS processes so libc getenv("DFM_M4_CONCURRENT") genuinely sees each mode
+        # (OTP System.put_env mutates BEAM env storage rather than POSIX environ).
+        elixir_bin = System.find_executable("elixir")
+        assert is_binary(elixir_bin)
+
+        ebin_args =
+          Enum.flat_map(
+            Path.wildcard(Path.join(File.cwd!(), "_build/test/lib/*/ebin")),
+            &["-pa", &1]
+          )
+
+        child_script = """
+        {:ok, _} = Application.ensure_all_started(:nx)
+        {:ok, _} = Application.ensure_all_started(:dark_flame_master)
+        alias DarkFlameMaster.{Backend, GPU}
+        gpu = {Backend, device: :gpu}
+        det = fn shape, dtype, seed, scale ->
+          n = Tuple.product(shape)
+          vals = for i <- 0..(n - 1), do: (rem((i * 1103 + seed * 7919) * 37, 2003) - 1001) / 1001.0 * scale
+          Nx.tensor(vals, type: :f32, backend: Nx.BinaryBackend) |> Nx.reshape(shape) |> Nx.as_type(dtype) |> Nx.backend_transfer(gpu)
+        end
+        multi_fn = fn x, w1, w2 ->
+          a = Nx.dot(x, [1], w1, [1])
+          b = Nx.dot(x, [1], w2, [1])
+          c = Nx.dot(a, [1], w2, [1])
+          d = Nx.dot(b, [1], w1, [1])
+          Nx.add(c, d)
+        end
+        jit_fn_def = fn x ->
+          Nx.sqrt(Nx.sum(Nx.multiply(x, x), axes: [-1], keep_axes: true))
+        end
+        x_pf = det.({16, 64}, :bf16, 2301, 0.25)
+        x_dec = det.({1, 64}, :bf16, 2305, 0.25)
+        w1 = det.({64, 64}, :bf16, 2302, 0.25)
+        w2 = det.({64, 64}, :bf16, 2303, 0.25)
+        jit_x = det.({8, 64}, :f32, 2304, 0.5)
+
+        c_pf = DarkFlameMaster.compile(multi_fn, [x_pf, w1, w2], device: :gpu, metal4_native: true)
+        c_dec = DarkFlameMaster.compile(multi_fn, [x_dec, w1, w2], device: :gpu, metal4_native: true)
+        c_jit = DarkFlameMaster.compile(jit_fn_def, [jit_x], device: :gpu, metal4_native: true, gpu_jit: :auto)
+
+        i0 = GPU.metal4_bridge_info()
+        out_pf = c_pf.(x_pf, w1, w2) |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+        i1 = GPU.metal4_bridge_info()
+        out_dec = c_dec.(x_dec, w1, w2) |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+        i2 = GPU.metal4_bridge_info()
+        out_jit = c_jit.(jit_x) |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+        i3 = GPU.metal4_bridge_info()
+
+        res = %{
+          out_pf: out_pf,
+          out_dec: out_dec,
+          out_jit: out_jit,
+          pf_ce: i1.concurrent_exec_count - i0.concurrent_exec_count,
+          pf_cb: i1.concurrent_barrier_count - i0.concurrent_barrier_count,
+          dec_ce: i2.concurrent_exec_count - i1.concurrent_exec_count,
+          dec_cb: i2.concurrent_barrier_count - i1.concurrent_barrier_count,
+          jit_ce: i3.concurrent_exec_count - i2.concurrent_exec_count,
+          jit_disp: i3.jit_dispatch_count - i2.jit_dispatch_count
+        }
+        IO.write("DFM_CONC_RES:" <> Base.encode64(:erlang.term_to_binary(res)))
+        """
+
+        run_mode = fn mode ->
+          env =
+            [{"DFM_REQUIRE_METAL4", "1"}, {"DFM_M4_CONCURRENT", mode}]
+
+          {out, status} =
+            System.cmd(elixir_bin, ebin_args ++ ["-e", child_script],
+              env: env,
+              stderr_to_stdout: true
+            )
+
+          assert status == 0, "child mode #{inspect(mode)} failed: #{out}"
+          [_, b64] = String.split(out, "DFM_CONC_RES:", parts: 2)
+          b64 |> String.trim() |> Base.decode64!() |> :erlang.binary_to_term()
+        end
+
+        r_ser = run_mode.("0")
+        r_auto = run_mode.(nil)
+        r_con1 = run_mode.("1")
+        r_con2 = run_mode.("2")
+
+        # Verify each OS env mode genuinely toggled the concurrent Metal 4 encoder
+        # AND that c_jit genuinely executed a runtime Metal 4 JIT kernel in every mode
+        for r <- [r_ser, r_auto, r_con1, r_con2] do
+          assert r.jit_disp >= 1
+        end
+
+        assert r_ser.pf_ce == 0 and r_ser.pf_cb == 0 and r_ser.dec_ce == 0 and r_ser.jit_ce == 0
+
+        assert r_auto.pf_ce >= 1 and r_auto.pf_cb >= 1 and r_auto.dec_ce == 0 and
+                 r_auto.dec_cb == 0
+
+        assert r_con1.pf_ce >= 1 and r_con1.pf_cb >= 1 and r_con1.dec_ce >= 1 and
+                 r_con1.jit_ce >= 1
+
+        assert r_con2.pf_ce >= 1 and r_con2.pf_cb >= 1 and r_con2.dec_ce >= 1 and
+                 r_con2.jit_ce >= 1
+
+        # Verify bitwise output parity across serial, auto, resource-barrier, and scope-barrier modes
+        for r <- [r_auto, r_con1, r_con2] do
+          assert r.out_pf == r_ser.out_pf
+          assert r.out_dec == r_ser.out_dec
+          assert r.out_jit == r_ser.out_jit
+        end
+      end
+    end
+  end
+
+  describe "fused broadcast gated add and grouped RMSNorm" do
+    @tag :gpu
+    test "fuses NN.broadcast_gated_add + NN.grouped_rms_norm across dtypes, gamma modes, donation, large D, and dynamic M with bit-exact parity" do
+      if metal4_test_enabled?() do
+        require_metal4!()
+
+        cases = [
+          {:bf16, 1, 4, 64, :full, true, true, 0.0, 193},
+          {:bf16, 2, 4, 2048, :per_group, true, true, 0.0, 193},
+          {:f16, 2, 4, 64, :full, true, false, 1.0, 195},
+          {:f32, 2, 4, 64, :none, false, false, 0.0, 197},
+          {:bf16, 1, 2, 3072, :per_group, true, true, 0.0, 193}
+        ]
+
+        for {dtype, m, g, d, gmode, round_act?, cbg?, gshift, expected_kid} <- cases do
+          base_cpu = rand_tensor({1, m, g * d}, dtype, 2400 + d, 0.5)
+          src_cpu = rand_tensor({1, m, d}, dtype, 2410 + d, 0.5)
+          sc_cpu = rand_tensor({1, m, g + 8}, dtype, 2420 + d, 0.5)
+
+          gamma_cpu =
+            case gmode do
+              :none -> nil
+              :per_group -> rand_tensor({d}, dtype, 2430 + d, 0.5)
+              :full -> rand_tensor({g * d}, dtype, 2440 + d, 0.5)
+            end
+
+          fused_fn = fn b, s, sc, gam ->
+            h_new =
+              NN.broadcast_gated_add(b, s, sc, g,
+                offset: 4,
+                activation: :sigmoid_scale,
+                scale_div: g * 1.0,
+                scale_mul: 2.0,
+                round_act: round_act?
+              )
+
+            normed =
+              NN.grouped_rms_norm(h_new, gam, d,
+                eps: 1.0e-6,
+                gamma_shift: gshift,
+                cast_before_gamma: cbg?
+              )
+
+            {h_new, normed}
+          end
+
+          fused_no_gam_fn = fn b, s, sc ->
+            h_new =
+              NN.broadcast_gated_add(b, s, sc, g,
+                offset: 4,
+                activation: :sigmoid_scale,
+                scale_div: g * 1.0,
+                scale_mul: 2.0,
+                round_act: round_act?
+              )
+
+            normed = NN.grouped_rms_norm(h_new, nil, d, eps: 1.0e-6)
+            {h_new, normed}
+          end
+
+          unfused_bga_fn = fn b, s, sc ->
+            NN.broadcast_gated_add(b, s, sc, g,
+              offset: 4,
+              activation: :sigmoid_scale,
+              scale_div: g * 1.0,
+              scale_mul: 2.0,
+              round_act: round_act?
+            )
+          end
+
+          unfused_rms_fn =
+            if gmode == :none do
+              fn h -> NN.grouped_rms_norm(h, nil, d, eps: 1.0e-6) end
+            else
+              fn h, gam ->
+                NN.grouped_rms_norm(h, gam, d,
+                  eps: 1.0e-6,
+                  gamma_shift: gshift,
+                  cast_before_gamma: cbg?
+                )
+              end
+            end
+
+          # Verify lowering emits single fused opcode (no separate 181/114)
+          {graph, _} =
+            if gmode == :none do
+              Dynamic.build_graph(
+                fused_no_gam_fn,
+                [Nx.to_template(base_cpu), Nx.to_template(src_cpu), Nx.to_template(sc_cpu)],
+                device: :gpu
+              )
+            else
+              Dynamic.build_graph(
+                fused_fn,
+                [
+                  Nx.to_template(base_cpu),
+                  Nx.to_template(src_cpu),
+                  Nx.to_template(sc_cpu),
+                  Nx.to_template(gamma_cpu)
+                ],
+                device: :gpu
+              )
+            end
+
+          {:ok, plan} = Metal4Plan.compile(graph)
+          {:ok, bin, _} = Metal4Plan.encode(plan, {})
+          assert plan_kernel_ids(bin) == [expected_kid]
+
+          # Execute fused (out-of-place and donated in-place) vs unfused 2-step execution
+          base_g = to_gpu(base_cpu)
+          base_don_g = to_gpu(base_cpu)
+          src_g = to_gpu(src_cpu)
+          sc_g = to_gpu(sc_cpu)
+          gam_g = if gamma_cpu, do: to_gpu(gamma_cpu), else: nil
+
+          {h_ref, n_ref} =
+            if gmode == :none do
+              hr = run_m4_native!(unfused_bga_fn, [to_gpu(base_cpu), src_g, sc_g])
+              nr = run_m4_native!(unfused_rms_fn, [hr])
+              {hr, nr}
+            else
+              hr = run_m4_native!(unfused_bga_fn, [to_gpu(base_cpu), src_g, sc_g])
+              nr = run_m4_native!(unfused_rms_fn, [hr, gam_g])
+              {hr, nr}
+            end
+
+          {h_oop, n_oop} =
+            if gmode == :none do
+              run_m4_native!(fused_no_gam_fn, [base_g, src_g, sc_g])
+            else
+              run_m4_native!(fused_fn, [base_g, src_g, sc_g, gam_g])
+            end
+
+          don_compiled =
+            if gmode == :none do
+              DarkFlameMaster.compile(
+                fused_no_gam_fn,
+                [Nx.donatable(base_don_g), src_g, sc_g],
+                device: :gpu,
+                metal4_native: true
+              )
+            else
+              DarkFlameMaster.compile(
+                fused_fn,
+                [Nx.donatable(base_don_g), src_g, sc_g, gam_g],
+                device: :gpu,
+                metal4_native: true
+              )
+            end
+
+          {h_inpl, n_inpl} =
+            if gmode == :none do
+              don_compiled.(Nx.donatable(base_don_g), src_g, sc_g)
+            else
+              don_compiled.(Nx.donatable(base_don_g), src_g, sc_g, gam_g)
+            end
+
+          assert Nx.to_binary(Nx.backend_copy(h_oop, Nx.BinaryBackend)) ==
+                   Nx.to_binary(Nx.backend_copy(h_ref, Nx.BinaryBackend))
+
+          assert Nx.to_binary(Nx.backend_copy(n_oop, Nx.BinaryBackend)) ==
+                   Nx.to_binary(Nx.backend_copy(n_ref, Nx.BinaryBackend))
+
+          assert Nx.to_binary(Nx.backend_copy(h_inpl, Nx.BinaryBackend)) ==
+                   Nx.to_binary(Nx.backend_copy(h_ref, Nx.BinaryBackend))
+
+          assert Nx.to_binary(Nx.backend_copy(n_inpl, Nx.BinaryBackend)) ==
+                   Nx.to_binary(Nx.backend_copy(n_ref, Nx.BinaryBackend))
+        end
+
+        # Dynamic M symbolic prefill shape fuses cleanly too and matches CPU reference numerically
+        dyn_fn = fn b, s, sc, gam ->
+          h_new =
+            NN.broadcast_gated_add(b, s, sc, 4,
+              offset: 2,
+              activation: :sigmoid_scale,
+              scale_div: 4.0,
+              scale_mul: 2.0,
+              round_act: true
+            )
+
+          {h_new, NN.grouped_rms_norm(h_new, gam, 64, eps: 1.0e-6, cast_before_gamma: true)}
+        end
+
+        dyn_tmpls = [
+          DarkFlameMaster.dyn({1, :seq, 256}, :bf16, donatable?: true),
+          DarkFlameMaster.dyn({1, :seq, 64}, :bf16),
+          DarkFlameMaster.dyn({1, :seq, 8}, :bf16),
+          Nx.template({64}, :bf16)
+        ]
+
+        {dyn_graph, _} = Dynamic.build_graph(dyn_fn, dyn_tmpls, device: :gpu)
+        {:ok, dyn_m4_plan} = Metal4Plan.compile(dyn_graph)
+        {:ok, dyn_m4_bin, _} = Metal4Plan.encode(dyn_m4_plan, {17})
+        assert plan_kernel_ids(dyn_m4_bin) == [193]
+
+        dyn_fused =
+          DarkFlameMaster.compile(
+            dyn_fn,
+            dyn_tmpls,
+            device: :gpu,
+            metal4_native: true
+          )
+
+        unfused_dyn_bga = fn b, s, sc ->
+          NN.broadcast_gated_add(b, s, sc, 4,
+            offset: 2,
+            activation: :sigmoid_scale,
+            scale_div: 4.0,
+            scale_mul: 2.0,
+            round_act: true
+          )
+        end
+
+        unfused_dyn_rms = fn h, gam ->
+          NN.grouped_rms_norm(h, gam, 64, eps: 1.0e-6, cast_before_gamma: true)
+        end
+
+        gam_d_cpu = rand_tensor({64}, :bf16, 2501, 0.5)
+        gam_d = to_gpu(gam_d_cpu)
+
+        for seq <- [1, 17] do
+          b_d_cpu = rand_tensor({1, seq, 256}, :bf16, 2510 + seq, 0.5)
+          s_d_cpu = rand_tensor({1, seq, 64}, :bf16, 2520 + seq, 0.5)
+          sc_d_cpu = rand_tensor({1, seq, 8}, :bf16, 2530 + seq, 0.5)
+
+          {h_cpu_ref, n_cpu_ref} = dyn_fn.(b_d_cpu, s_d_cpu, sc_d_cpu, gam_d_cpu)
+
+          b_d = to_gpu(b_d_cpu)
+          s_d = to_gpu(s_d_cpu)
+          sc_d = to_gpu(sc_d_cpu)
+          h_m4_ref = run_m4_native!(unfused_dyn_bga, [to_gpu(b_d_cpu), s_d, sc_d])
+          n_m4_ref = run_m4_native!(unfused_dyn_rms, [h_m4_ref, gam_d])
+
+          {hd_out, nd_out} = dyn_fused.(Nx.donatable(b_d), s_d, sc_d, gam_d)
+
+          assert Nx.shape(hd_out) == {1, seq, 256}
+          assert Nx.shape(nd_out) == {1, seq, 256}
+
+          assert Nx.to_binary(Nx.backend_copy(hd_out, Nx.BinaryBackend)) ==
+                   Nx.to_binary(Nx.backend_copy(h_m4_ref, Nx.BinaryBackend))
+
+          assert Nx.to_binary(Nx.backend_copy(nd_out, Nx.BinaryBackend)) ==
+                   Nx.to_binary(Nx.backend_copy(n_m4_ref, Nx.BinaryBackend))
+
+          # Independent CPU reference parity (within 1 BF16 ULP ~0.03125 at scale ~2..4)
+          assert max_abs_diff(hd_out, h_cpu_ref) <= 5.0e-2
+          assert max_abs_diff(nd_out, n_cpu_ref) <= 5.0e-2
+        end
+      end
+    end
+
+    @tag :gpu
+    test "skips BCAST_GATED_ADD_RMS_NORM fusion safely when rms_norm_ex uses gating or preadd" do
+      if metal4_test_enabled?() do
+        require_metal4!()
+
+        gated_fn = fn b, s, sc, gam, gate ->
+          h_new =
+            NN.broadcast_gated_add(b, s, sc, 4,
+              offset: 0,
+              activation: :sigmoid_scale,
+              scale_div: 4.0,
+              scale_mul: 2.0,
+              round_act: true
+            )
+
+          normed =
+            NN.grouped_rms_norm(h_new, gam, 64,
+              eps: 1.0e-6,
+              gate: gate,
+              gate_activation: :silu
+            )
+
+          {h_new, normed}
+        end
+
+        {g, _} =
+          Dynamic.build_graph(
+            gated_fn,
+            [
+              Nx.template({1, 2, 256}, :bf16),
+              Nx.template({1, 2, 64}, :bf16),
+              Nx.template({1, 2, 4}, :bf16),
+              Nx.template({64}, :bf16),
+              Nx.template({1, 2, 256}, :bf16)
+            ],
+            device: :gpu
+          )
+
+        {:ok, plan} = Metal4Plan.compile(g)
+        {:ok, bin, _} = Metal4Plan.encode(plan, {})
+        kids = plan_kernel_ids(bin)
+        refute 193 in kids
+        assert 181 in kids
+        assert 114 in kids
+
+        # Also exercise preadd (residual:) so r.has_preadd? fusion guard is directly verified
+        preadd_fn = fn b, s, sc, gam, res ->
+          h_new =
+            NN.broadcast_gated_add(b, s, sc, 4,
+              offset: 0,
+              activation: :sigmoid_scale,
+              scale_div: 4.0,
+              scale_mul: 2.0,
+              round_act: true
+            )
+
+          normed =
+            NN.grouped_rms_norm(h_new, gam, 64,
+              eps: 1.0e-6,
+              residual: res
+            )
+
+          {h_new, normed}
+        end
+
+        {g_preadd, _} =
+          Dynamic.build_graph(
+            preadd_fn,
+            [
+              Nx.template({1, 2, 256}, :bf16),
+              Nx.template({1, 2, 64}, :bf16),
+              Nx.template({1, 2, 4}, :bf16),
+              Nx.template({64}, :bf16),
+              Nx.template({1, 2, 256}, :bf16)
+            ],
+            device: :gpu
+          )
+
+        {:ok, plan_preadd} = Metal4Plan.compile(g_preadd)
+        {:ok, bin_preadd, _} = Metal4Plan.encode(plan_preadd, {})
+        preadd_kids = plan_kernel_ids(bin_preadd)
+        refute 193 in preadd_kids
+        assert 181 in preadd_kids
+        assert 114 in preadd_kids
       end
     end
   end

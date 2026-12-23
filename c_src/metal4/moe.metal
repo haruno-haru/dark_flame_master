@@ -90,8 +90,13 @@ static inline float4 dfm_moe_w4_quad_scalar(
     return dfm_w4_step_sym_exact(wd, sc, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, acc);
 }
 
+struct DfmMoePairAcc {
+    float4 g;
+    float4 u;
+};
+
 template <typename T>
-static inline void dfm_moe_w4_pair_quad_aff(
+static inline DfmMoePairAcc dfm_moe_w4_pair_quad_aff(
     uint4 wdg,
     float scg,
     float big,
@@ -100,8 +105,7 @@ static inline void dfm_moe_w4_pair_quad_aff(
     float biu,
     const device vec<T, 4> *x4,
     uint xb,
-    thread float4 &ag,
-    thread float4 &au
+    DfmMoePairAcc acc
 ) {
     #define DFM_MOE_PAIR_AFF(WG, WU, OFF) do {                                          \
         float4 x0_ = float4(x4[xb + (OFF)]);                                            \
@@ -110,32 +114,32 @@ static inline void dfm_moe_w4_pair_quad_aff(
         ushort hg_ = ushort((WG) >> 16);                                                \
         float4 qg0_ = float4(lg_ & 0xFu, (lg_ >> 4) & 0xFu, (lg_ >> 8) & 0xFu, lg_ >> 12); \
         float4 qg1_ = float4(hg_ & 0xFu, (hg_ >> 4) & 0xFu, (hg_ >> 8) & 0xFu, hg_ >> 12); \
-        ag = fma(x0_, fma(qg0_, scg, big), ag);                                         \
-        ag = fma(x1_, fma(qg1_, scg, big), ag);                                         \
+        acc.g = fma(x0_, fma(qg0_, scg, big), acc.g);                                   \
+        acc.g = fma(x1_, fma(qg1_, scg, big), acc.g);                                   \
         ushort lu_ = ushort(WU);                                                        \
         ushort hu_ = ushort((WU) >> 16);                                                \
         float4 qu0_ = float4(lu_ & 0xFu, (lu_ >> 4) & 0xFu, (lu_ >> 8) & 0xFu, lu_ >> 12); \
         float4 qu1_ = float4(hu_ & 0xFu, (hu_ >> 4) & 0xFu, (hu_ >> 8) & 0xFu, hu_ >> 12); \
-        au = fma(x0_, fma(qu0_, scu, biu), au);                                         \
-        au = fma(x1_, fma(qu1_, scu, biu), au);                                         \
+        acc.u = fma(x0_, fma(qu0_, scu, biu), acc.u);                                   \
+        acc.u = fma(x1_, fma(qu1_, scu, biu), acc.u);                                   \
     } while (0)
     DFM_MOE_PAIR_AFF(wdg.x, wdu.x, 0u);
     DFM_MOE_PAIR_AFF(wdg.y, wdu.y, 2u);
     DFM_MOE_PAIR_AFF(wdg.z, wdu.z, 4u);
     DFM_MOE_PAIR_AFF(wdg.w, wdu.w, 6u);
     #undef DFM_MOE_PAIR_AFF
+    return acc;
 }
 
 template <typename T>
-static inline void dfm_moe_w4_pair_quad_sym(
+static inline DfmMoePairAcc dfm_moe_w4_pair_quad_sym(
     uint4 wdg,
     float scg,
     uint4 wdu,
     float scu,
     const device vec<T, 4> *x4,
     uint xb,
-    thread float4 &ag,
-    thread float4 &au
+    DfmMoePairAcc acc
 ) {
     #define DFM_MOE_PAIR_SYM(WG, WU, OFF) do {                                          \
         float4 x0_ = float4(x4[xb + (OFF)]);                                            \
@@ -144,20 +148,21 @@ static inline void dfm_moe_w4_pair_quad_sym(
         ushort hg_ = ushort((WG) >> 16);                                                \
         float4 qg0_ = float4(int(lg_ & 0xFu) - 8, int((lg_ >> 4) & 0xFu) - 8, int((lg_ >> 8) & 0xFu) - 8, int(lg_ >> 12) - 8); \
         float4 qg1_ = float4(int(hg_ & 0xFu) - 8, int((hg_ >> 4) & 0xFu) - 8, int((hg_ >> 8) & 0xFu) - 8, int(hg_ >> 12) - 8); \
-        ag = fma(x0_, qg0_ * scg, ag);                                                  \
-        ag = fma(x1_, qg1_ * scg, ag);                                                  \
+        acc.g = fma(x0_, qg0_ * scg, acc.g);                                            \
+        acc.g = fma(x1_, qg1_ * scg, acc.g);                                            \
         ushort lu_ = ushort(WU);                                                        \
         ushort hu_ = ushort((WU) >> 16);                                                \
         float4 qu0_ = float4(int(lu_ & 0xFu) - 8, int((lu_ >> 4) & 0xFu) - 8, int((lu_ >> 8) & 0xFu) - 8, int(lu_ >> 12) - 8); \
         float4 qu1_ = float4(int(hu_ & 0xFu) - 8, int((hu_ >> 4) & 0xFu) - 8, int((hu_ >> 8) & 0xFu) - 8, int(hu_ >> 12) - 8); \
-        au = fma(x0_, qu0_ * scu, au);                                                  \
-        au = fma(x1_, qu1_ * scu, au);                                                  \
+        acc.u = fma(x0_, qu0_ * scu, acc.u);                                            \
+        acc.u = fma(x1_, qu1_ * scu, acc.u);                                            \
     } while (0)
     DFM_MOE_PAIR_SYM(wdg.x, wdu.x, 0u);
     DFM_MOE_PAIR_SYM(wdg.y, wdu.y, 2u);
     DFM_MOE_PAIR_SYM(wdg.z, wdu.z, 4u);
     DFM_MOE_PAIR_SYM(wdg.w, wdu.w, 6u);
     #undef DFM_MOE_PAIR_SYM
+    return acc;
 }
 
 template <typename T, uint LANES_PER_ROW>
@@ -170,52 +175,26 @@ static inline float dfm_moe_dot_w4g64_row(
     bool has_bias,
     uint lane_in_row
 ) {
-    uint num_groups = K >> 6;
     uint k_quads = K >> 5;
     float4 acc4 = float4(0.0f);
 
     if ((ulong(x_row) & 7ul) == 0ul) {
         using Vec4 = vec<T, 4>;
         const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x_row);
-        if constexpr (LANES_PER_ROW == 8u || LANES_PER_ROW == 32u) {
-            if (has_bias) {
-                for (uint g = lane_in_row; g < num_groups; g += LANES_PER_ROW) {
-                    float sc = float(s_r[g]);
-                    float bi = float(b_r[g]);
-                    uint q0 = g << 1;
-                    uint4 wd0 = w4[q0];
-                    uint4 wd1 = w4[q0 + 1u];
-                    uint xb = g << 4;
-                    acc4 = dfm_moe_w4_quad_aff(wd0, sc, bi, x4, xb, acc4);
-                    acc4 = dfm_moe_w4_quad_aff(wd1, sc, bi, x4, xb + 8u, acc4);
-                }
-            } else {
-                for (uint g = lane_in_row; g < num_groups; g += LANES_PER_ROW) {
-                    float sc = float(s_r[g]);
-                    uint q0 = g << 1;
-                    uint4 wd0 = w4[q0];
-                    uint4 wd1 = w4[q0 + 1u];
-                    uint xb = g << 4;
-                    acc4 = dfm_moe_w4_quad_sym(wd0, sc, x4, xb, acc4);
-                    acc4 = dfm_moe_w4_quad_sym(wd1, sc, x4, xb + 8u, acc4);
-                }
+        if (has_bias) {
+            for (uint q = lane_in_row; q < k_quads; q += LANES_PER_ROW) {
+                uint g = q >> 1;
+                float sc = float(s_r[g]);
+                float bi = float(b_r[g]);
+                uint4 wd = w4[q];
+                acc4 = dfm_moe_w4_quad_aff(wd, sc, bi, x4, q << 3, acc4);
             }
         } else {
-            if (has_bias) {
-                for (uint q = lane_in_row; q < k_quads; q += LANES_PER_ROW) {
-                    uint g = q >> 1;
-                    float sc = float(s_r[g]);
-                    float bi = float(b_r[g]);
-                    uint4 wd = w4[q];
-                    acc4 = dfm_moe_w4_quad_aff(wd, sc, bi, x4, q << 3, acc4);
-                }
-            } else {
-                for (uint q = lane_in_row; q < k_quads; q += LANES_PER_ROW) {
-                    uint g = q >> 1;
-                    float sc = float(s_r[g]);
-                    uint4 wd = w4[q];
-                    acc4 = dfm_moe_w4_quad_sym(wd, sc, x4, q << 3, acc4);
-                }
+            for (uint q = lane_in_row; q < k_quads; q += LANES_PER_ROW) {
+                uint g = q >> 1;
+                float sc = float(s_r[g]);
+                uint4 wd = w4[q];
+                acc4 = dfm_moe_w4_quad_sym(wd, sc, x4, q << 3, acc4);
             }
         }
     } else {
@@ -421,63 +400,31 @@ static inline void dfm_gather_qmm_glu_lanes(
 
     const device T *x_row = x + ulong(m) * ulong(K);
 
-    float4 ag = float4(0.0f);
-    float4 au = float4(0.0f);
+    DfmMoePairAcc acc = { float4(0.0f), float4(0.0f) };
 
     if ((ulong(x_row) & 7ul) == 0ul) {
         using Vec4 = vec<T, 4>;
         const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x_row);
-        if constexpr (LANES_PER_ROW == 8u || LANES_PER_ROW == 32u) {
-            if (has_bias) {
-                for (uint g = lane_in_row; g < num_groups; g += LANES_PER_ROW) {
-                    float scg = float(sg[g]);
-                    float big = float(bg[g]);
-                    float scu = float(su[g]);
-                    float biu = float(bu[g]);
-                    uint q0 = g << 1;
-                    uint4 wdg0 = wg[q0];
-                    uint4 wdg1 = wg[q0 + 1u];
-                    uint4 wdu0 = wu[q0];
-                    uint4 wdu1 = wu[q0 + 1u];
-                    uint xb = g << 4;
-                    dfm_moe_w4_pair_quad_aff(wdg0, scg, big, wdu0, scu, biu, x4, xb, ag, au);
-                    dfm_moe_w4_pair_quad_aff(wdg1, scg, big, wdu1, scu, biu, x4, xb + 8u, ag, au);
-                }
-            } else {
-                for (uint g = lane_in_row; g < num_groups; g += LANES_PER_ROW) {
-                    float scg = float(sg[g]);
-                    float scu = float(su[g]);
-                    uint q0 = g << 1;
-                    uint4 wdg0 = wg[q0];
-                    uint4 wdg1 = wg[q0 + 1u];
-                    uint4 wdu0 = wu[q0];
-                    uint4 wdu1 = wu[q0 + 1u];
-                    uint xb = g << 4;
-                    dfm_moe_w4_pair_quad_sym(wdg0, scg, wdu0, scu, x4, xb, ag, au);
-                    dfm_moe_w4_pair_quad_sym(wdg1, scg, wdu1, scu, x4, xb + 8u, ag, au);
-                }
+        /* Contiguous per-lane quad stride keeps uint4 weight reads 100% coalesced and minimizes register pressure. */
+        if (has_bias) {
+            for (uint q = lane_in_row; q < k_quads; q += LANES_PER_ROW) {
+                uint g = q >> 1;
+                float scg = float(sg[g]);
+                float big = float(bg[g]);
+                float scu = float(su[g]);
+                float biu = float(bu[g]);
+                uint4 wdg = wg[q];
+                uint4 wdu = wu[q];
+                acc = dfm_moe_w4_pair_quad_aff(wdg, scg, big, wdu, scu, biu, x4, q << 3, acc);
             }
         } else {
-            if (has_bias) {
-                for (uint q = lane_in_row; q < k_quads; q += LANES_PER_ROW) {
-                    uint g = q >> 1;
-                    float scg = float(sg[g]);
-                    float big = float(bg[g]);
-                    float scu = float(su[g]);
-                    float biu = float(bu[g]);
-                    uint4 wdg = wg[q];
-                    uint4 wdu = wu[q];
-                    dfm_moe_w4_pair_quad_aff(wdg, scg, big, wdu, scu, biu, x4, q << 3, ag, au);
-                }
-            } else {
-                for (uint q = lane_in_row; q < k_quads; q += LANES_PER_ROW) {
-                    uint g = q >> 1;
-                    float scg = float(sg[g]);
-                    float scu = float(su[g]);
-                    uint4 wdg = wg[q];
-                    uint4 wdu = wu[q];
-                    dfm_moe_w4_pair_quad_sym(wdg, scg, wdu, scu, x4, q << 3, ag, au);
-                }
+            for (uint q = lane_in_row; q < k_quads; q += LANES_PER_ROW) {
+                uint g = q >> 1;
+                float scg = float(sg[g]);
+                float scu = float(su[g]);
+                uint4 wdg = wg[q];
+                uint4 wdu = wu[q];
+                acc = dfm_moe_w4_pair_quad_sym(wdg, scg, wdu, scu, x4, q << 3, acc);
             }
         }
     } else {
@@ -488,13 +435,13 @@ static inline void dfm_gather_qmm_glu_lanes(
             float big = has_bias ? float(bg[g]) : 0.0f;
             float scu = float(su[g]);
             float biu = has_bias ? float(bu[g]) : 0.0f;
-            ag = dfm_moe_w4_quad_scalar(wg[q], scg, big, has_bias, x_row, k_off, ag);
-            au = dfm_moe_w4_quad_scalar(wu[q], scu, biu, has_bias, x_row, k_off, au);
+            acc.g = dfm_moe_w4_quad_scalar(wg[q], scg, big, has_bias, x_row, k_off, acc.g);
+            acc.u = dfm_moe_w4_quad_scalar(wu[q], scu, biu, has_bias, x_row, k_off, acc.u);
         }
     }
 
-    float gsum = (ag.x + ag.y) + (ag.z + ag.w);
-    float usum = (au.x + au.y) + (au.z + au.w);
+    float gsum = (acc.g.x + acc.g.y) + (acc.g.z + acc.g.w);
+    float usum = (acc.u.x + acc.u.y) + (acc.u.z + acc.u.w);
     gsum += simd_shuffle_xor(gsum, 1);
     usum += simd_shuffle_xor(usum, 1);
     gsum += simd_shuffle_xor(gsum, 2);
