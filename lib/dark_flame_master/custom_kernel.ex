@@ -42,6 +42,7 @@ defmodule DarkFlameMaster.CustomKernel do
   defstruct [
     :name,
     :output_template,
+    :builtin,
     :gpu,
     :gpu_origin,
     :gpu_symbol,
@@ -78,6 +79,7 @@ defmodule DarkFlameMaster.CustomKernel do
   @type t :: %__MODULE__{
           name: String.t() | nil,
           output_template: Nx.Container.t(),
+          builtin: {atom(), map()} | nil,
           gpu: String.t() | nil,
           gpu_origin: Mojo.t() | nil,
           gpu_symbol: String.t() | nil,
@@ -280,7 +282,6 @@ defmodule DarkFlameMaster.CustomKernel do
     }
 
     arity = length(all_args)
-    has_expr? = Enum.any?(all_args, &match?(%Nx.Tensor{data: %Nx.Defn.Expr{}}, &1))
 
     # Pack arbitrary-length inputs (and trailing scalar tensors) into a single tuple argument
     # for Nx.block/4 so there is no fixed upper bound on the number of input tensors.
@@ -333,9 +334,29 @@ defmodule DarkFlameMaster.CustomKernel do
       end
 
     block_res = Nx.block(spec, [List.to_tuple(all_args)], output, block_fun)
+    wrap_block_custom_grad(block_res, custom_grad, all_args, "mojo_kernel/2")
+  end
 
-    if custom_grad != nil and has_expr? do
-      {grad_inputs, grad_fun} = custom_grad
+  @doc false
+  def builtin?(%__MODULE__{builtin: {kind, attrs}}) when is_atom(kind) and is_map(attrs), do: true
+  def builtin?(_), do: false
+
+  @doc false
+  def supports_target?(%__MODULE__{gpu: g, gpu_launch: gl, builtin: builtin}, :gpu),
+    do:
+      is_binary(g) or is_binary(gl) or
+        match?({kind, attrs} when is_atom(kind) and is_map(attrs), builtin)
+
+  def supports_target?(%__MODULE__{cpu: c}, :cpu),
+    do: is_binary(c)
+
+  @doc false
+  def wrap_block_custom_grad(block_res, nil, _all_args, _label), do: block_res
+
+  def wrap_block_custom_grad(block_res, {grad_inputs, grad_fun}, all_args, label) do
+    has_expr? = Enum.any?(all_args, &match?(%Nx.Tensor{data: %Nx.Defn.Expr{}}, &1))
+
+    if has_expr? do
       expected_len = length(grad_inputs)
       expr_grad_inputs = Enum.map(grad_inputs, &to_grad_expr/1)
 
@@ -350,7 +371,7 @@ defmodule DarkFlameMaster.CustomKernel do
         unless is_list(grads) and length(grads) == expected_len and
                  Enum.all?(grads, &match?(%Nx.Tensor{}, &1)) do
           raise ArgumentError,
-                "mojo_kernel/2 :custom_grad must return a list of #{expected_len} %Nx.Tensor{}(s) matching grad_inputs, got: #{inspect(grads)}"
+                "#{label} :custom_grad must return a list of #{expected_len} %Nx.Tensor{}(s) matching grad_inputs, got: #{inspect(grads)}"
         end
 
         grads
@@ -361,13 +382,6 @@ defmodule DarkFlameMaster.CustomKernel do
       block_res
     end
   end
-
-  @doc false
-  def supports_target?(%__MODULE__{gpu: g, gpu_launch: gl}, :gpu),
-    do: is_binary(g) or is_binary(gl)
-
-  def supports_target?(%__MODULE__{cpu: c}, :cpu),
-    do: is_binary(c)
 
   @doc false
   @spec source_origins(Graph.t()) :: [Mojo.t()]
@@ -490,9 +504,11 @@ defmodule DarkFlameMaster.CustomKernel do
   defp skip_line_comment(<<?\n, rest::binary>>), do: rest
   defp skip_line_comment(<<_ch, rest::binary>>), do: skip_line_comment(rest)
 
-  defp validate_output_template!(%Nx.Tensor{}), do: :ok
+  @doc false
+  def validate_output_template!(output, label \\ "mojo_kernel/2")
+  def validate_output_template!(%Nx.Tensor{}, _label), do: :ok
 
-  defp validate_output_template!(tuple) when is_tuple(tuple) and tuple_size(tuple) > 0 do
+  def validate_output_template!(tuple, label) when is_tuple(tuple) and tuple_size(tuple) > 0 do
     tuple
     |> Tuple.to_list()
     |> Enum.each(fn
@@ -501,13 +517,13 @@ defmodule DarkFlameMaster.CustomKernel do
 
       other ->
         raise ArgumentError,
-              "mojo_kernel/2 :output must be an Nx.template or flat non-empty tuple of Nx.templates, got element: #{inspect(other)}"
+              "#{label} :output must be an Nx.template or flat non-empty tuple of Nx.templates, got element: #{inspect(other)}"
     end)
   end
 
-  defp validate_output_template!(other) do
+  def validate_output_template!(other, label) do
     raise ArgumentError,
-          "mojo_kernel/2 :output must be an Nx.template or flat non-empty tuple of Nx.templates, got: #{inspect(other)}"
+          "#{label} :output must be an Nx.template or flat non-empty tuple of Nx.templates, got: #{inspect(other)}"
   end
 
   defp validate_launch_dim!({:ceil_div, _, _} = elem, key) do
@@ -583,18 +599,22 @@ defmodule DarkFlameMaster.CustomKernel do
           "mojo_kernel/2 :scalars must be a list of 0-D tensors or numbers, got: #{inspect(other)}"
   end
 
-  defp validate_in_place!(raw, _inputs, _out_templates) when raw in [nil, false, []], do: []
+  @doc false
+  def validate_in_place!(raw, inputs, out_templates, label \\ "mojo_kernel/2")
 
-  defp validate_in_place!(true, inputs, out_templates) do
+  def validate_in_place!(raw, _inputs, _out_templates, _label) when raw in [nil, false, []],
+    do: []
+
+  def validate_in_place!(true, inputs, out_templates, label) do
     if length(out_templates) != 1 do
       raise ArgumentError,
-            "mojo_kernel/2 `in_place: true` is only valid for single-output kernels (got #{length(out_templates)} outputs); pass explicit `[{out_idx, in_idx}, ...]` pairs"
+            "#{label} `in_place: true` is only valid for single-output kernels (got #{length(out_templates)} outputs); pass explicit `[{out_idx, in_idx}, ...]` pairs"
     end
 
-    validate_in_place!([{0, 0, :strict}], inputs, out_templates)
+    validate_in_place!([{0, 0, :strict}], inputs, out_templates, label)
   end
 
-  defp validate_in_place!(entries, inputs, out_templates) when is_list(entries) do
+  def validate_in_place!(entries, inputs, out_templates, label) when is_list(entries) do
     n_in = length(inputs)
     n_out = length(out_templates)
 
@@ -608,7 +628,7 @@ defmodule DarkFlameMaster.CustomKernel do
 
         other ->
           raise ArgumentError,
-                "mojo_kernel/2 :in_place entries must be `{out_idx, in_idx}` or `{out_idx, in_idx, :bitcast}`, got: #{inspect(other)}"
+                "#{label} :in_place entries must be `{out_idx, in_idx}` or `{out_idx, in_idx, :bitcast}`, got: #{inspect(other)}"
       end)
 
     {_, _} =
@@ -616,22 +636,22 @@ defmodule DarkFlameMaster.CustomKernel do
                                                                {seen_out, seen_in} ->
         unless is_integer(out_idx) and out_idx >= 0 and out_idx < n_out do
           raise ArgumentError,
-                "mojo_kernel/2 :in_place out_idx #{inspect(out_idx)} is out of bounds for #{n_out} output(s)"
+                "#{label} :in_place out_idx #{inspect(out_idx)} is out of bounds for #{n_out} output(s)"
         end
 
         unless is_integer(in_idx) and in_idx >= 0 and in_idx < n_in do
           raise ArgumentError,
-                "mojo_kernel/2 :in_place in_idx #{inspect(in_idx)} is out of bounds for #{n_in} input(s)"
+                "#{label} :in_place in_idx #{inspect(in_idx)} is out of bounds for #{n_in} input(s)"
         end
 
         if MapSet.member?(seen_out, out_idx) do
           raise ArgumentError,
-                "mojo_kernel/2 :in_place output index #{out_idx} is declared more than once"
+                "#{label} :in_place output index #{out_idx} is declared more than once"
         end
 
         if MapSet.member?(seen_in, in_idx) do
           raise ArgumentError,
-                "mojo_kernel/2 :in_place input index #{in_idx} is donated to more than one output"
+                "#{label} :in_place input index #{in_idx} is donated to more than one output"
         end
 
         in_t = Enum.at(inputs, in_idx)
@@ -643,7 +663,7 @@ defmodule DarkFlameMaster.CustomKernel do
           :strict ->
             unless in_t.shape == out_t.shape and in_t.type == out_t.type do
               raise ArgumentError,
-                    "mojo_kernel/2 :in_place pair {#{out_idx}, #{in_idx}} requires matching shape and type " <>
+                    "#{label} :in_place pair {#{out_idx}, #{in_idx}} requires matching shape and type " <>
                       "(got input #{inspect(in_t.shape)} #{inspect(in_t.type)}, output #{inspect(out_t.shape)} #{inspect(out_t.type)}); " <>
                       "for byte-level reinterpretation with equal byte size, pass {#{out_idx}, #{in_idx}, :bitcast}"
             end
@@ -651,7 +671,7 @@ defmodule DarkFlameMaster.CustomKernel do
           :bitcast ->
             unless in_bytes == out_bytes do
               raise ArgumentError,
-                    "mojo_kernel/2 :in_place pair {#{out_idx}, #{in_idx}, :bitcast} requires equal byte sizes " <>
+                    "#{label} :in_place pair {#{out_idx}, #{in_idx}, :bitcast} requires equal byte sizes " <>
                       "(got input #{in_bytes} bytes, output #{out_bytes} bytes)"
             end
         end
@@ -662,24 +682,33 @@ defmodule DarkFlameMaster.CustomKernel do
     Enum.sort_by(normalized, &elem(&1, 0))
   end
 
-  defp validate_in_place!(other, _inputs, _out_templates) do
+  def validate_in_place!(other, _inputs, _out_templates, label) do
     raise ArgumentError,
-          "mojo_kernel/2 :in_place must be a boolean or list of `{out_idx, in_idx}` / `{out_idx, in_idx, :bitcast}` pairs, got: #{inspect(other)}"
+          "#{label} :in_place must be a boolean or list of `{out_idx, in_idx}` / `{out_idx, in_idx, :bitcast}` pairs, got: #{inspect(other)}"
   end
 
-  defp validate_zero_outputs!(raw, _out_templates, _in_place) when raw in [nil, false, []], do: []
+  @doc false
+  def validate_zero_outputs!(raw, out_templates, in_place, label \\ "mojo_kernel/2")
 
-  defp validate_zero_outputs!(true, out_templates, in_place) do
-    validate_zero_outputs!(Enum.to_list(0..(length(out_templates) - 1)), out_templates, in_place)
+  def validate_zero_outputs!(raw, _out_templates, _in_place, _label) when raw in [nil, false, []],
+    do: []
+
+  def validate_zero_outputs!(true, out_templates, in_place, label) do
+    validate_zero_outputs!(
+      Enum.to_list(0..(length(out_templates) - 1)),
+      out_templates,
+      in_place,
+      label
+    )
   end
 
-  defp validate_zero_outputs!(indices, out_templates, in_place) when is_list(indices) do
+  def validate_zero_outputs!(indices, out_templates, in_place, label) when is_list(indices) do
     n_out = length(out_templates)
 
     Enum.each(indices, fn idx ->
       unless is_integer(idx) and idx >= 0 and idx < n_out do
         raise ArgumentError,
-              "mojo_kernel/2 :zero_outputs index #{inspect(idx)} is out of bounds for #{n_out} output(s)"
+              "#{label} :zero_outputs index #{inspect(idx)} is out of bounds for #{n_out} output(s)"
       end
     end)
 
@@ -689,35 +718,38 @@ defmodule DarkFlameMaster.CustomKernel do
 
     if overlap != [] do
       raise ArgumentError,
-            "mojo_kernel/2 :zero_outputs and :in_place cannot share output index(es): #{inspect(overlap)}"
+            "#{label} :zero_outputs and :in_place cannot share output index(es): #{inspect(overlap)}"
     end
 
     canonical
   end
 
-  defp validate_zero_outputs!(other, _out_templates, _in_place) do
+  def validate_zero_outputs!(other, _out_templates, _in_place, label) do
     raise ArgumentError,
-          "mojo_kernel/2 :zero_outputs must be a boolean or list of output indices, got: #{inspect(other)}"
+          "#{label} :zero_outputs must be a boolean or list of output indices, got: #{inspect(other)}"
   end
 
-  defp validate_custom_grad!(nil, _inputs, _all_args), do: nil
+  @doc false
+  def validate_custom_grad!(raw, inputs, all_args, label \\ "mojo_kernel/2")
 
-  defp validate_custom_grad!(fun, inputs, _all_args)
-       when is_function(fun, 1) or is_function(fun, 2) do
+  def validate_custom_grad!(nil, _inputs, _all_args, _label), do: nil
+
+  def validate_custom_grad!(fun, inputs, _all_args, _label)
+      when is_function(fun, 1) or is_function(fun, 2) do
     {inputs, fun}
   end
 
-  defp validate_custom_grad!({grad_inputs, fun}, _inputs, all_args)
-       when is_list(grad_inputs) and (is_function(fun, 1) or is_function(fun, 2)) do
+  def validate_custom_grad!({grad_inputs, fun}, _inputs, all_args, label)
+      when is_list(grad_inputs) and (is_function(fun, 1) or is_function(fun, 2)) do
     Enum.reduce(grad_inputs, [], fn gi, seen ->
       unless match?(%Nx.Tensor{}, gi) and Enum.any?(all_args, &same_arg_tensor?(&1, gi)) do
         raise ArgumentError,
-              "mojo_kernel/2 :custom_grad grad_inputs element #{inspect(gi)} must belong to inputs ++ scalars"
+              "#{label} :custom_grad grad_inputs element #{inspect(gi)} must belong to inputs ++ scalars"
       end
 
       if Enum.any?(seen, &same_arg_tensor?(&1, gi)) do
         raise ArgumentError,
-              "mojo_kernel/2 :custom_grad grad_inputs contains duplicate tensor #{inspect(gi)}"
+              "#{label} :custom_grad grad_inputs contains duplicate tensor #{inspect(gi)}"
       end
 
       [gi | seen]
@@ -726,9 +758,9 @@ defmodule DarkFlameMaster.CustomKernel do
     {grad_inputs, fun}
   end
 
-  defp validate_custom_grad!(other, _inputs, _all_args) do
+  def validate_custom_grad!(other, _inputs, _all_args, label) do
     raise ArgumentError,
-          "mojo_kernel/2 :custom_grad must be a fun/1, fun/2, or `{grad_inputs, fun}` tuple, got: #{inspect(other)}"
+          "#{label} :custom_grad must be a fun/1, fun/2, or `{grad_inputs, fun}` tuple, got: #{inspect(other)}"
   end
 
   defp same_arg_tensor?(

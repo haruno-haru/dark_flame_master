@@ -17,7 +17,8 @@ defmodule DarkFlameMaster.Dynamic do
                 schema,
                 norm_opts,
                 precomputed_source \\ nil,
-                cache_fallback_spec? \\ false
+                cache_fallback_spec? \\ false,
+                relower_fn \\ nil
               ),
               to: Plan
 
@@ -36,7 +37,8 @@ defmodule DarkFlameMaster.Dynamic do
     build_graph_normalized(fun, template_args, norm_opts)
   end
 
-  defp build_graph_normalized(fun, template_args, norm_opts) do
+  @doc false
+  def build_graph_normalized(fun, template_args, norm_opts) do
     {:arity, arity} = Function.info(fun, :arity)
 
     if length(template_args) != arity do
@@ -112,7 +114,20 @@ defmodule DarkFlameMaster.Dynamic do
         build_graph_normalized(fun, template_args, plan_opts)
       end
 
-    Plan.build_plan_from_graph(graph, schema, plan_opts, nil, cache_fallback_spec?)
+    relower_fn = fn ->
+      inlined_opts = Keyword.put(plan_opts, :inline_builtins, true)
+
+      {inlined_graph, _schema} =
+        if allow_straddle_throw? and schema.sym_names != [] do
+          Probe.build_dynamic_graph_normalized(fun, template_args, schema, inlined_opts, true)
+        else
+          build_graph_normalized(fun, template_args, inlined_opts)
+        end
+
+      inlined_graph
+    end
+
+    Plan.build_plan_from_graph(graph, schema, plan_opts, nil, cache_fallback_spec?, relower_fn)
   end
 
   @spec execute_plan(map(), list(), map()) :: Nx.Container.t()
@@ -157,7 +172,11 @@ defmodule DarkFlameMaster.Dynamic do
   @spec to_mojo_internal(function(), list(), keyword()) :: String.t()
   def to_mojo_internal(fun, template_args, opts \\ [])
       when is_function(fun) and is_list(template_args) and is_list(opts) do
-    norm_opts = Opts.normalize_opts!(opts, allow_internal?: true)
+    norm_opts =
+      opts
+      |> Opts.normalize_opts!(allow_internal?: true)
+      |> Keyword.put_new(:inline_builtins, true)
+
     {graph, _schema} = build_graph_normalized(fun, template_args, norm_opts)
     Codegen.generate(graph, norm_opts)
   end

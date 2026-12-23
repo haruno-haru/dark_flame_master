@@ -345,7 +345,7 @@ defmodule DarkFlameMaster.Graph.Canonicalize do
       rw_chg or dce_chg or new_out_ids != sub.output_ids or new_ext_ids != sub.external_ids
 
     if changed? do
-      new_sub = %{order: dce_order, output_ids: new_out_ids, external_ids: new_ext_ids}
+      new_sub = %{sub | order: dce_order, output_ids: new_out_ids, external_ids: new_ext_ids}
       {new_sub, nmap, true}
     else
       {sub, nmap, false}

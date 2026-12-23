@@ -33,7 +33,7 @@ defmodule DarkFlameMaster.Backend do
   @behaviour Nx.Backend
 
   alias DarkFlameMaster.Codegen.Ops
-  alias DarkFlameMaster.{Codegen, Coordinator, CustomKernel, Dynamic, GPU, Types}
+  alias DarkFlameMaster.{Codegen, Coordinator, CustomKernel, Dynamic, GPU, Metal4Plan, Types}
   alias DarkFlameMaster.GPU.OutOfMemoryError
   alias Nx.Tensor, as: T
 
@@ -607,9 +607,14 @@ defmodule DarkFlameMaster.Backend do
   @impl true
   def block(%CustomKernel{} = spec, output, args, fun) do
     tensor_args = Enum.take_while(args, &(not is_list(&1)))
-    {device, _device_id} = target = infer_target(Nx.Defn.Composite.flatten_list(tensor_args))
+    {device, device_id} = target = infer_target(Nx.Defn.Composite.flatten_list(tensor_args))
 
-    if CustomKernel.supports_target?(spec, device) do
+    use_native_jit? =
+      CustomKernel.supports_target?(spec, device) and
+        (not CustomKernel.builtin?(spec) or
+           (device == :gpu and device_id == 0 and Metal4Plan.bridge_enabled?()))
+
+    if use_native_jit? do
       out_tmpl = out_template_deep(output)
       preserve? = device == :gpu and spec.in_place != []
       prepared_args = prepare_custom_kernel_block_args(args, spec, preserve?)

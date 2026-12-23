@@ -26,16 +26,25 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
     compile_now = fn call_opts ->
       composite_expr = runtime_fun.(vars)
       graph = Graph.from_expr(composite_expr, call_opts)
-      Plan.build_plan_from_graph(graph, nil, call_opts, nil, true)
+
+      relower_fn = fn ->
+        Graph.from_expr(composite_expr, Keyword.put(call_opts, :inline_builtins, true))
+      end
+
+      Plan.build_plan_from_graph(graph, nil, call_opts, nil, true, relower_fn)
     end
 
     compile_uncached = fn ->
       composite_expr = runtime_fun.(vars)
       graph = Graph.from_expr(composite_expr, plan_opts)
 
+      relower_fn = fn ->
+        Graph.from_expr(composite_expr, Keyword.put(plan_opts, :inline_builtins, true))
+      end
+
       cond do
         Graph.has_host_callbacks?(graph) ->
-          Plan.build_plan_from_graph(graph, nil, plan_opts)
+          Plan.build_plan_from_graph(graph, nil, plan_opts, nil, false, relower_fn)
 
         Keyword.fetch!(plan_opts, :device) == :gpu ->
           resolved_cuda_w4_mma =
@@ -44,12 +53,19 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
 
           gpu_opts = Keyword.put(plan_opts, :cuda_w4_mma, resolved_cuda_w4_mma)
 
-          case Metal4.maybe_build_metal4_plan(graph, nil, gpu_opts, nil, false) do
+          case Metal4.maybe_build_metal4_plan(graph, nil, gpu_opts, nil, false, relower_fn) do
             {:ok, plan} ->
               plan
 
             fallback when fallback in [:fallback, :fallback_uncached] ->
-              Plan.build_uncached_defn_mojo_plan(graph, gpu_opts, force?)
+              fb_graph =
+                if Graph.has_builtin_custom_kernels?(graph), do: relower_fn.(), else: graph
+
+              if Graph.has_host_callbacks?(fb_graph) do
+                Plan.build_plan_from_graph(fb_graph, nil, gpu_opts)
+              else
+                Plan.build_uncached_defn_mojo_plan(fb_graph, gpu_opts, force?)
+              end
           end
 
         true ->
@@ -74,6 +90,7 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
               {:skip, plan}
             end
           end)
+          |> maybe_gc_coordinator_if_uncacheable()
         else
           normal_opts = Keyword.put(plan_opts, :force, false)
 
@@ -86,6 +103,7 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
               {:skip, plan}
             end
           end)
+          |> maybe_gc_coordinator_if_uncacheable()
         end
       else
         _ -> compile_uncached.()
@@ -312,6 +330,9 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
         catch
           :throw, {:dfm_linalg_aspect_straddle, _op, _m, _n} ->
             {:skip, :dfm_linalg_aspect_straddle}
+
+          :throw, {:dfm_dynamic_fallback_static, _reason} ->
+            {:skip, :dfm_dynamic_fallback_static}
         end
       else
         plan =
@@ -336,6 +357,7 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
           Coordinator.cache_force_refresh(cache_key, fn ->
             compile_entry.(template_args, true)
           end)
+          |> maybe_gc_coordinator_if_uncacheable()
         else
           case Coordinator.cache_get(cache_key) do
             {:ok, plan} ->
@@ -347,6 +369,7 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
               Coordinator.cache_fetch_or_store(cache_key, fn ->
                 compile_entry.(template_args, true)
               end)
+              |> maybe_gc_coordinator_if_uncacheable()
           end
         end
       else
@@ -360,7 +383,9 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
       end
 
     case result do
-      :dfm_linalg_aspect_straddle when allow_fallback? ->
+      fallback
+      when fallback in [:dfm_linalg_aspect_straddle, :dfm_dynamic_fallback_static] and
+             allow_fallback? ->
         static_key = build_jit_shape_key(runtime_args, %{})
 
         fetch_or_compile_jit_plan(
@@ -378,6 +403,17 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
         plan
     end
   end
+
+  defp maybe_gc_coordinator_if_uncacheable(%{cache_plan?: false} = plan) do
+    case Process.whereis(Coordinator) do
+      pid when is_pid(pid) -> :erlang.garbage_collect(pid)
+      _ -> :ok
+    end
+
+    plan
+  end
+
+  defp maybe_gc_coordinator_if_uncacheable(other), do: other
 
   @doc false
   def jit_fun_key(term), do: jit_fun_key(term, 0)

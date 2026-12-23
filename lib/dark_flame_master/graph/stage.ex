@@ -114,7 +114,7 @@ defmodule DarkFlameMaster.Graph.Stage do
   def stage_has_host_callbacks?({tag, _} = stage) do
     tag in StageSpec.host_only_tags() or
       Enum.any?(StageSpec.subgraphs(stage), fn %{sub: sub} ->
-        has_host_callbacks?(sub.stages)
+        Map.get(sub, :domain_guards, []) != [] or has_host_callbacks?(sub.stages)
       end)
   end
 end

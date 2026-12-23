@@ -34,6 +34,16 @@ defmodule DarkFlameMaster.Codegen.GPU.Custom do
   @doc false
   def emit_gpu_custom_kernel(st, all_nodes, cg_ctx) do
     spec = st.spec
+
+    case Map.get(spec, :builtin) do
+      {kind, _attrs} when is_atom(kind) ->
+        raise ArgumentError,
+              "builtin custom kernel #{inspect(kind)} cannot be emitted by Mojo GPU codegen; re-lower with inline_builtins: true"
+
+      _ ->
+        :ok
+    end
+
     scalar_inputs = Map.get(st, :scalar_inputs, [])
     scalar_only_ids = Map.get(cg_ctx, :scalar_only_ids, MapSet.new())
 

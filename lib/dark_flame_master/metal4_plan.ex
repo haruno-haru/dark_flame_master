@@ -732,6 +732,7 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_defs({:cast, s}), do: [s.out_id]
   defp op_defs({:elem_binary, s}), do: [s.out_id]
   defp op_defs({:elem_unary, s}), do: [s.out_id]
+  defp op_defs({:inplace_elem_binary_group, s}), do: Enum.map(s.entries, & &1.out_id)
   defp op_defs({:jit, s}), do: s.out_ids
   defp op_defs({:copy_to_out, _src, _slot, _b}), do: []
   defp op_defs({:copy_out_to_out, _s1, _s2, _b}), do: []
@@ -780,6 +781,10 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_uses({:cast, s}), do: [s.in_id]
   defp op_uses({:elem_binary, s}), do: Enum.reject([s.a_id, s.b_id], &is_nil/1)
   defp op_uses({:elem_unary, s}), do: [s.in_id]
+
+  defp op_uses({:inplace_elem_binary_group, s}),
+    do: Enum.flat_map(s.entries, fn e -> [e.state_in_id, e.rhs_id] end)
+
   defp op_uses({:jit, s}), do: s.in_ids
   defp op_uses({:copy_to_out, src, _slot, _b}), do: [src]
   defp op_uses({:copy_out_to_out, _s1, _s2, _b}), do: []
@@ -2026,6 +2031,61 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  defp encode_op({:inplace_elem_binary_group, s}, ctx) do
+    state_pairs =
+      Enum.map(s.entries, fn e ->
+        {e.state_in_id, e.out_id, e.bytes}
+      end)
+
+    copy_cmds = encode_state_init_copies(state_pairs, ctx)
+
+    update_cmds =
+      Enum.flat_map(s.entries, fn e ->
+        tot = eval_dim(e.total_elems, ctx.dims)
+
+        if tot <= 0 do
+          []
+        else
+          kid_inpl =
+            case e.type do
+              {:bf, 16} -> @k_elem_binary_bf16_inplace
+              {:f, 16} -> @k_elem_binary_f16_inplace
+              {:f, 32} -> @k_elem_binary_f32_inplace
+            end
+
+          args = [
+            null_arg(),
+            resolve_buf(e.rhs_id, @arg_read, ctx),
+            resolve_state_rw_arg(e.out_id, ctx)
+          ]
+
+          params =
+            <<u32!(tot)::unsigned-little-32, u32!(e.op)::unsigned-little-32,
+              0::unsigned-little-32, bool_u32(e.rhs_is_scalar?)::unsigned-little-32,
+              0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+              0::unsigned-little-32>>
+
+          gx = ceil_div(tot, 256)
+
+          [
+            pack_cmd(
+              kid_inpl,
+              @no_inplace,
+              @no_alias,
+              @no_alias,
+              0,
+              {gx, 1, 1},
+              {256, 1, 1},
+              args,
+              params
+            )
+          ]
+        end
+      end)
+
+    copy_cmds ++ update_cmds
+  end
+
   defp encode_op({:jit, s}, ctx) do
     kernel = s.kernel
     sig = kernel.sig
@@ -2486,6 +2546,30 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp select_gemm_kernel({:f, 16}, false), do: {@k_gemm_nn_f16, @k_gemm_nn_f16_inplace, 64, 64}
   defp select_gemm_kernel({:f, 32}, true), do: {@k_gemm_nt_f32, @k_gemm_nt_f32_inplace, 32, 32}
   defp select_gemm_kernel({:f, 32}, false), do: {@k_gemm_nn_f32, @k_gemm_nn_f32_inplace, 32, 32}
+
+  # Multi-state MSL Section 5.2 in-place helper: emits one SKIP_IF_SAME_BUF COPY_BYTES
+  # per mutable state output before the stateful op binds each state output once as RW.
+  defp encode_state_init_copies(state_pairs, ctx) when is_list(state_pairs) do
+    Enum.flat_map(state_pairs, fn {in_id, out_id, bytes_expr} ->
+      nb = eval_dim(bytes_expr, ctx.dims)
+
+      if nb <= 0 do
+        []
+      else
+        [
+          encode_copy_cmd(
+            resolve_buf(in_id, @arg_read, ctx),
+            resolve_buf(out_id, @arg_write, ctx),
+            nb
+          )
+        ]
+      end
+    end)
+  end
+
+  defp resolve_state_rw_arg(out_id, ctx) do
+    resolve_buf(out_id, @arg_rw, ctx)
+  end
 
   defp encode_copy_cmd(src_arg, dst_arg, nbytes) do
     items =

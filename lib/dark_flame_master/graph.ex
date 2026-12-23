@@ -46,6 +46,24 @@ defmodule DarkFlameMaster.Graph do
   @spec stage_has_host_callbacks?(tuple()) :: boolean()
   def stage_has_host_callbacks?(stage), do: Stage.stage_has_host_callbacks?(stage)
 
+  @doc false
+  @spec has_builtin_custom_kernels?(t() | [tuple()]) :: boolean()
+  def has_builtin_custom_kernels?(%__MODULE__{stages: stages}),
+    do: has_builtin_custom_kernels?(stages)
+
+  def has_builtin_custom_kernels?(stages) when is_list(stages) do
+    stages
+    |> Stage.flatten_stages()
+    |> Enum.any?(fn
+      {:custom_kernel, %{spec: %{builtin: {kind, attrs}}}}
+      when is_atom(kind) and is_map(attrs) ->
+        true
+
+      _ ->
+        false
+    end)
+  end
+
   @doc """
   Verifies all structural, SSA, typing, aliasing, and buffer invariants of `graph` in O(V+E).
   Raises `ArgumentError` on any violation and returns `graph` unchanged when valid.

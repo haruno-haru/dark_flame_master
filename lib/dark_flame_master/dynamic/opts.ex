@@ -38,6 +38,8 @@ defmodule DarkFlameMaster.Dynamic.Opts do
   @internal_opt_keys [
     :aot_build,
     :compile_jit,
+    :inline_builtins,
+    :top_k_max_k,
     :source_origins,
     :__poison_cpu_workspace__,
     :hardware_policy,
@@ -196,6 +198,21 @@ defmodule DarkFlameMaster.Dynamic.Opts do
             "invalid :__poison_cpu_workspace__ option #{inspect(Keyword.get(opts, :__poison_cpu_workspace__))}; expected a boolean"
     end
 
+    if Keyword.has_key?(opts, :inline_builtins) and
+         not is_boolean(Keyword.get(opts, :inline_builtins)) do
+      raise ArgumentError,
+            "invalid :inline_builtins option #{inspect(Keyword.get(opts, :inline_builtins))}; expected a boolean"
+    end
+
+    if Keyword.has_key?(opts, :top_k_max_k) do
+      top_k_max_k = Keyword.get(opts, :top_k_max_k)
+
+      unless is_integer(top_k_max_k) and top_k_max_k >= 0 and top_k_max_k <= 32 do
+        raise ArgumentError,
+              "invalid :top_k_max_k option #{inspect(top_k_max_k)}; expected an integer in 0..32"
+      end
+    end
+
     if Keyword.has_key?(opts, :alloc_mode) and
          Keyword.get(opts, :alloc_mode) not in [:default, :persistent_weight] do
       raise ArgumentError,
@@ -298,6 +315,11 @@ defmodule DarkFlameMaster.Dynamic.Opts do
         else: :default
       ),
       Keyword.get(norm_opts, :cuda_graph, true),
+      Keyword.get(norm_opts, :inline_builtins, false),
+      if(Keyword.fetch!(norm_opts, :device) == :gpu,
+        do: Keyword.get(norm_opts, :top_k_max_k, 32),
+        else: 32
+      ),
       Keyword.get(norm_opts, :__poison_cpu_workspace__, false),
       active_hook_names(Keyword.get(norm_opts, :hooks, %{})),
       Toolchain.compile_opts_key(norm_opts)

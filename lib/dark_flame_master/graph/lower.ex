@@ -19,12 +19,14 @@ defmodule DarkFlameMaster.Graph.Lower do
   def lower_dag(composite_expr, opts \\ []) do
     target = Keyword.get(opts, :device, :cpu)
     hooks = Keyword.get(opts, :hooks, %{})
+    inline_builtins? = Keyword.get(opts, :inline_builtins, false) == true
 
     {expr_leaves, output_template} = extract_outputs(composite_expr)
 
     state = %{
       target: target,
       hooks: if(is_map(hooks), do: hooks, else: %{}),
+      inline_builtins?: inline_builtins?,
       next_id: 0,
       expr_to_id: %{},
       nodes: %{},
@@ -997,8 +999,12 @@ defmodule DarkFlameMaster.Graph.Lower do
 
     case struct do
       %CustomKernel{} = spec ->
+        use_custom? =
+          CustomKernel.supports_target?(spec, state.target) and
+            not (state.inline_builtins? and CustomKernel.builtin?(spec))
+
         cond do
-          CustomKernel.supports_target?(spec, state.target) ->
+          use_custom? ->
             nid = state.next_id
 
             add_node(
@@ -1188,8 +1194,12 @@ defmodule DarkFlameMaster.Graph.Lower do
 
           case struct do
             %CustomKernel{} = spec ->
+              use_custom? =
+                CustomKernel.supports_target?(spec, state.target) and
+                  not (state.inline_builtins? and CustomKernel.builtin?(spec))
+
               cond do
-                CustomKernel.supports_target?(spec, state.target) ->
+                use_custom? ->
                   Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
                   k = length(tuple_list)
                   base_id = state.next_id
@@ -1842,6 +1852,7 @@ defmodule DarkFlameMaster.Graph.Lower do
        ) do
     sub_state = %{
       target: target,
+      inline_builtins?: true,
       next_id: 2,
       expr_to_id: %{p0.data.id => 0, p1.data.id => 1},
       nodes: %{

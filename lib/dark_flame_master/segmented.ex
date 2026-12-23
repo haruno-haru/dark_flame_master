@@ -2,54 +2,183 @@ defmodule DarkFlameMaster.Segmented do
   @moduledoc false
 
   alias DarkFlameMaster.{Backend, Donation, Dynamic, GPU, Graph, SymDim}
+  alias DarkFlameMaster.Dynamic.{Metal4, PlanCache}
   alias DarkFlameMaster.GPU.OutOfMemoryError
   alias Nx.Defn.Composite
 
   @doc false
-  @spec compile_plan(Graph.t(), map() | nil, keyword()) :: map()
-  def compile_plan(%Graph{} = graph, schema, norm_opts) do
+  @spec compile_plan(Graph.t(), map() | nil, keyword(), map(), boolean()) :: map()
+  def compile_plan(
+        %Graph{} = graph,
+        schema,
+        norm_opts,
+        reused_handles \\ %{},
+        ephemeral_uploads? \\ false
+      ) do
     device = Keyword.fetch!(norm_opts, :device)
     device_id = Keyword.fetch!(norm_opts, :device_id)
-    output_backend = Keyword.fetch!(norm_opts, :output_backend)
 
-    embedded_tensors =
-      Enum.reduce(graph.inputs, %{}, fn
-        %{kind: :embedded, node_id: nid, binary: bin, shape: shape, type: type}, acc ->
-          tensor =
+    {embedded_tensors, uploaded_rev} =
+      Enum.reduce(graph.inputs, {%{}, []}, fn
+        %{kind: :embedded, node_id: nid, binary: bin, shape: shape, type: type}, {acc, up_acc} ->
+          try do
             case device do
               :gpu ->
-                case GPU.from_binary(bin, norm_opts) do
+                case Map.fetch(reused_handles, nid) do
                   {:ok, handle} ->
-                    %Nx.Tensor{
-                      shape: shape,
-                      type: type,
-                      names: List.duplicate(nil, tuple_size(shape)),
-                      data: %Backend{ref: handle, device: :gpu, device_id: device_id},
-                      donatable?: false
-                    }
+                    {Map.put(acc, nid, wrap_gpu_embedded_tensor(handle, shape, type, device_id)),
+                     up_acc}
 
-                  {:error, %OutOfMemoryError{} = err} ->
-                    raise err
-
-                  {:error, reason} ->
-                    raise RuntimeError, "GPU upload failed: #{inspect(reason)}"
+                  :error ->
+                    tensor = upload_gpu_embedded_tensor!(bin, shape, type, device_id, norm_opts)
+                    {Map.put(acc, nid, tensor), [tensor.data.ref | up_acc]}
                 end
 
               :cpu ->
-                %Nx.Tensor{
+                tensor = %Nx.Tensor{
                   shape: shape,
                   type: type,
                   names: List.duplicate(nil, tuple_size(shape)),
                   data: %Backend{ref: bin, device: :cpu, device_id: nil},
                   donatable?: false
                 }
-            end
 
-          Map.put(acc, nid, tensor)
+                {Map.put(acc, nid, tensor), up_acc}
+            end
+          rescue
+            e ->
+              Enum.each(up_acc, &GPU.deallocate/1)
+              reraise e, __STACKTRACE__
+          catch
+            kind, reason ->
+              Enum.each(up_acc, &GPU.deallocate/1)
+              :erlang.raise(kind, reason, __STACKTRACE__)
+          end
+
+        _, pair ->
+          pair
+      end)
+
+    plan =
+      try do
+        build_segmented_plan(graph, schema, norm_opts, embedded_tensors, nil)
+      rescue
+        e ->
+          Enum.each(uploaded_rev, &GPU.deallocate/1)
+          reraise e, __STACKTRACE__
+      catch
+        kind, reason ->
+          Enum.each(uploaded_rev, &GPU.deallocate/1)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    if ephemeral_uploads? and uploaded_rev != [] do
+      Map.put(plan, :ephemeral_embedded_handles, uploaded_rev)
+    else
+      plan
+    end
+  end
+
+  @doc false
+  @spec compile_plan_template(Graph.t(), map() | nil, keyword(), MapSet.t()) :: map()
+  def compile_plan_template(%Graph{} = graph, schema, norm_opts, reused_ids) do
+    embedded_specs =
+      Enum.reduce(graph.inputs, %{}, fn
+        %{kind: :embedded, node_id: nid, shape: shape, type: type}, acc ->
+          kind = if MapSet.member?(reused_ids, nid), do: :reused, else: :from_blob
+          Map.put(acc, nid, {kind, shape, type})
 
         _, acc ->
           acc
       end)
+
+    build_segmented_plan(graph, schema, norm_opts, %{}, embedded_specs)
+  end
+
+  @doc false
+  @spec materialize_gpu_fallback_plan(map(), map() | nil, Graph.t() | binary(), map(), keyword()) ::
+          map()
+  def materialize_gpu_fallback_plan(template, schema, fb_graph_or_blob, reused_handles, opts) do
+    embedded_specs = Map.get(template, :embedded_specs, %{})
+    device_id = template.device_id
+
+    blob_bins =
+      if Enum.any?(embedded_specs, fn {_nid, {kind, _, _}} -> kind == :from_blob end) do
+        fb_graph =
+          case fb_graph_or_blob do
+            %Graph{} = g -> g
+            bin when is_binary(bin) -> :erlang.binary_to_term(bin)
+          end
+
+        Map.new(fb_graph.inputs, fn
+          %{kind: :embedded, node_id: nid, binary: bin} -> {nid, bin}
+          %{node_id: nid} -> {nid, nil}
+        end)
+      else
+        %{}
+      end
+
+    {embedded_tensors, uploaded_rev} =
+      Enum.reduce(embedded_specs, {%{}, []}, fn {nid, spec}, {acc, up_acc} ->
+        try do
+          case spec do
+            {:reused, shape, type} ->
+              handle = Map.fetch!(reused_handles, nid)
+
+              {Map.put(acc, nid, wrap_gpu_embedded_tensor(handle, shape, type, device_id)),
+               up_acc}
+
+            {:from_blob, shape, type} ->
+              bin = Map.fetch!(blob_bins, nid)
+              tensor = upload_gpu_embedded_tensor!(bin, shape, type, device_id, opts)
+              {Map.put(acc, nid, tensor), [tensor.data.ref | up_acc]}
+          end
+        rescue
+          e ->
+            Enum.each(up_acc, &GPU.deallocate/1)
+            reraise e, __STACKTRACE__
+        catch
+          kind, reason ->
+            Enum.each(up_acc, &GPU.deallocate/1)
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+      end)
+
+    template
+    |> Map.delete(:embedded_specs)
+    |> Map.put(:embedded_tensors, embedded_tensors)
+    |> Map.put(:ephemeral_embedded_handles, uploaded_rev)
+    |> Map.put(:schema, schema)
+    |> PlanCache.maybe_apply_call_gpu_upload_opts(opts)
+  end
+
+  defp wrap_gpu_embedded_tensor(handle, shape, type, device_id) do
+    %Nx.Tensor{
+      shape: shape,
+      type: type,
+      names: List.duplicate(nil, tuple_size(shape)),
+      data: %Backend{ref: handle, device: :gpu, device_id: device_id},
+      donatable?: false
+    }
+  end
+
+  defp upload_gpu_embedded_tensor!(bin, shape, type, device_id, norm_opts) do
+    case GPU.from_binary(bin, norm_opts) do
+      {:ok, handle} ->
+        wrap_gpu_embedded_tensor(handle, shape, type, device_id)
+
+      {:error, %OutOfMemoryError{} = err} ->
+        raise err
+
+      {:error, reason} ->
+        raise RuntimeError, "GPU upload failed: #{inspect(reason)}"
+    end
+  end
+
+  defp build_segmented_plan(graph, schema, norm_opts, embedded_tensors, embedded_specs) do
+    device = Keyword.fetch!(norm_opts, :device)
+    device_id = Keyword.fetch!(norm_opts, :device_id)
+    output_backend = Keyword.fetch!(norm_opts, :output_backend)
 
     param_inputs =
       for %{kind: :param} = inp <- graph.inputs do
@@ -87,6 +216,8 @@ defmodule DarkFlameMaster.Segmented do
         []
       end
 
+    output_template = Metal4.detach_binaries(graph.output_template)
+
     plan = %{
       segmented?: true,
       device: device,
@@ -97,26 +228,52 @@ defmodule DarkFlameMaster.Segmented do
       param_inputs: param_inputs,
       root_scope: root_scope,
       outputs: Enum.map(graph.outputs, &%{node_id: &1.node_id, shape: &1.shape, type: &1.type}),
-      output_template: graph.output_template,
+      output_template: output_template,
       domain_guards: graph.domain_guards,
       schema: schema
     }
 
-    if scope_cacheable?(root_scope), do: plan, else: Map.put(plan, :cache_plan?, false)
+    plan =
+      if embedded_specs != nil do
+        Map.put(plan, :embedded_specs, embedded_specs)
+      else
+        plan
+      end
+
+    check_binary_pins? = device == :gpu
+
+    if scope_cacheable?(root_scope, check_binary_pins?) and
+         not Metal4.term_has_embedded_gpu_handle?(output_template, check_binary_pins?) do
+      plan
+    else
+      Map.put(plan, :cache_plan?, false)
+    end
   end
 
-  defp scope_cacheable?(%{steps: steps}) do
+  defp scope_cacheable?(%{steps: steps}, check_binary_pins?) do
     Enum.all?(steps, fn
       {:mojo_segment, %{plan: seg_plan}} ->
         Map.get(seg_plan, :cache_plan?, true)
 
+      {:io_call, st} ->
+        not Metal4.term_has_embedded_gpu_handle?(st.callback_spec, check_binary_pins?) and
+          not Metal4.term_has_embedded_gpu_handle?(st.in_template, check_binary_pins?)
+
+      {:runtime_call, st} ->
+        not Metal4.term_has_embedded_gpu_handle?(st.callback, check_binary_pins?) and
+          not Metal4.term_has_embedded_gpu_handle?(st.rc_opts, check_binary_pins?) and
+          not Metal4.term_has_embedded_gpu_handle?(st.in_template, check_binary_pins?) and
+          not Metal4.term_has_embedded_gpu_handle?(st.out_template, check_binary_pins?)
+
       {:cond_host, %{clauses: clauses, else_plan: else_plan}} ->
         Enum.all?(clauses, fn c ->
-          scope_cacheable?(c.pred_plan) and scope_cacheable?(c.branch_plan)
-        end) and scope_cacheable?(else_plan)
+          scope_cacheable?(c.pred_plan, check_binary_pins?) and
+            scope_cacheable?(c.branch_plan, check_binary_pins?)
+        end) and scope_cacheable?(else_plan, check_binary_pins?)
 
       {:while_host, %{cond_plan: cond_plan, body_plan: body_plan}} ->
-        scope_cacheable?(cond_plan) and scope_cacheable?(body_plan)
+        scope_cacheable?(cond_plan, check_binary_pins?) and
+          scope_cacheable?(body_plan, check_binary_pins?)
 
       _ ->
         true
@@ -126,17 +283,23 @@ defmodule DarkFlameMaster.Segmented do
   @doc false
   @spec execute(map(), tuple(), tuple(), map()) :: Nx.Container.t()
   def execute(%{segmented?: true} = plan, param_tensors, dims_tuple, runtime_hooks \\ %{}) do
-    if plan.domain_guards != [] do
-      Dynamic.check_domain_guards!(plan.domain_guards, dims_tuple)
-    end
-
     exec_plan = Map.put(plan, :runtime_hooks, runtime_hooks || %{})
     owner_key = {:dfm_seg_owned, make_ref()}
     kept_key = {:dfm_seg_kept, make_ref()}
-    Process.put(owner_key, %{})
+
+    init_owned =
+      plan
+      |> Map.get(:ephemeral_embedded_handles, [])
+      |> Map.new(&{&1, true})
+
+    Process.put(owner_key, init_owned)
     Process.put(kept_key, %{})
 
     try do
+      if plan.domain_guards != [] do
+        Dynamic.check_domain_guards!(plan.domain_guards, dims_tuple)
+      end
+
       upload_opts = Map.get(exec_plan, :gpu_upload_opts, device_id: exec_plan.device_id)
 
       env =
@@ -195,7 +358,8 @@ defmodule DarkFlameMaster.Segmented do
          loop_outer_map,
          target,
          dynamic_dims,
-         norm_opts
+         norm_opts,
+         domain_guards \\ []
        ) do
     runs = split_runs(stages)
     exposed_map = collect_exposed_ids(stages, %{})
@@ -305,10 +469,10 @@ defmodule DarkFlameMaster.Segmented do
             end
 
           {:host, {:io_call, st}} ->
-            {[{:io_call, st} | steps_acc], donatable_acc}
+            {[{:io_call, Metal4.detach_binaries(st)} | steps_acc], donatable_acc}
 
           {:host, {:runtime_call, st}} ->
-            {[{:runtime_call, st} | steps_acc], donatable_acc}
+            {[{:runtime_call, Metal4.detach_binaries(st)} | steps_acc], donatable_acc}
 
           {:host, {:cond, st}} ->
             cond_outer =
@@ -325,7 +489,8 @@ defmodule DarkFlameMaster.Segmented do
                     cond_outer,
                     target,
                     dynamic_dims,
-                    norm_opts
+                    norm_opts,
+                    Map.get(c.pred_sub, :domain_guards, [])
                   )
 
                 branch_plan =
@@ -337,7 +502,8 @@ defmodule DarkFlameMaster.Segmented do
                     cond_outer,
                     target,
                     dynamic_dims,
-                    norm_opts
+                    norm_opts,
+                    Map.get(c.branch_sub, :domain_guards, [])
                   )
 
                 %{pred_plan: pred_plan, branch_plan: branch_plan}
@@ -352,7 +518,8 @@ defmodule DarkFlameMaster.Segmented do
                 cond_outer,
                 target,
                 dynamic_dims,
-                norm_opts
+                norm_opts,
+                Map.get(st.else_sub, :domain_guards, [])
               )
 
             step =
@@ -380,7 +547,8 @@ defmodule DarkFlameMaster.Segmented do
                 inner_outer,
                 target,
                 dynamic_dims,
-                norm_opts
+                norm_opts,
+                Map.get(st.cond_sub, :domain_guards, [])
               )
 
             body_plan =
@@ -392,7 +560,8 @@ defmodule DarkFlameMaster.Segmented do
                 inner_outer,
                 target,
                 dynamic_dims,
-                norm_opts
+                norm_opts,
+                Map.get(st.body_sub, :domain_guards, [])
               )
 
             step =
@@ -409,7 +578,8 @@ defmodule DarkFlameMaster.Segmented do
         end
       end)
 
-    %{steps: Enum.reverse(steps_rev), output_ids: scope_out_ids}
+    scope = %{steps: Enum.reverse(steps_rev), output_ids: scope_out_ids}
+    if domain_guards == [], do: scope, else: Map.put(scope, :domain_guards, domain_guards)
   end
 
   defp split_runs(stages) do
@@ -473,7 +643,12 @@ defmodule DarkFlameMaster.Segmented do
 
   ## Scope Execution
 
-  defp execute_scope(%{steps: steps}, env, dims_tuple, plan, owner_key) do
+  defp execute_scope(%{steps: steps} = scope, env, dims_tuple, plan, owner_key) do
+    case Map.get(scope, :domain_guards, []) do
+      [] -> :ok
+      guards -> Dynamic.check_domain_guards!(guards, dims_tuple)
+    end
+
     Enum.reduce(steps, env, fn step, cur_env ->
       execute_step(step, cur_env, dims_tuple, plan, owner_key)
     end)

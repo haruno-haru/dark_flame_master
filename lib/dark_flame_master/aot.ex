@@ -352,12 +352,14 @@ defmodule DarkFlameMaster.AOT do
 
     compile_opts =
       if device == :gpu do
-        Dynamic.normalize_opts!(compile_opts, default_target_triple: aot_ctx.raw_target_triple)
-      else
         compile_opts
+        |> Dynamic.normalize_opts!(default_target_triple: aot_ctx.raw_target_triple)
+        |> Keyword.put(:inline_builtins, true)
+      else
+        Dynamic.normalize_opts!(compile_opts, default_target_triple: aot_ctx.raw_target_triple)
       end
 
-    {graph, _schema} = Dynamic.build_graph(fun, template_args, compile_opts)
+    {graph, _schema} = Dynamic.build_graph_normalized(fun, template_args, compile_opts)
     source = Codegen.generate(graph, compile_opts)
     origins = CustomKernel.source_origins(graph)
 

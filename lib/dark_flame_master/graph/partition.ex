@@ -143,12 +143,17 @@ defmodule DarkFlameMaster.Graph.Partition do
       (temp_buffers ++ owned_out_buffers)
       |> Enum.uniq_by(& &1.node_id)
 
-    %{
+    sub_ir = %{
       stages: stages,
       local_buffers: local_buffers,
       output_ids: sub.output_ids,
       external_ids: sub.external_ids
     }
+
+    case Map.get(sub, :domain_guards, []) do
+      [] -> sub_ir
+      guards -> Map.put(sub_ir, :domain_guards, guards)
+    end
   end
 
   defp materialize_shared_fusable(nodes, order, input_ids, materialized) do

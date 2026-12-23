@@ -519,7 +519,98 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     end
   end
 
+  defp lower_stage(
+         {:custom_kernel, %{spec: %{builtin: {kind, attrs}}} = st},
+         all_nodes,
+         aliases,
+         input_slots
+       )
+       when is_atom(kind) and is_map(attrs) do
+    lower_builtin_stage(kind, attrs, st, all_nodes, aliases, input_slots)
+  end
+
   defp lower_stage(_other, _all_nodes, _aliases, _input_slots), do: :unsupported
+
+  ## Builtin Native Kernel Lowering
+
+  defp lower_builtin_stage(
+         :inplace_elem_binary_group,
+         %{ops: ops},
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when is_list(ops) and ops != [] do
+    k = length(ops)
+    expected_in_place = Enum.map(0..(k - 1), fn i -> {i, i, :strict} end)
+
+    if length(st.outputs) == k and length(st.inputs) == 2 * k and
+         Map.get(st, :scalar_inputs, []) == [] and
+         Map.get(st.spec, :in_place, []) == expected_in_place do
+      {state_in_ids, rhs_ids} = Enum.split(st.inputs, k)
+
+      entries =
+        Enum.zip([state_in_ids, rhs_ids, st.outputs, ops])
+        |> Enum.reduce_while([], fn {s_id, r_id, o_id, op_name}, acc ->
+          s_node = Map.fetch!(all_nodes, s_id)
+          r_node = Map.fetch!(all_nodes, r_id)
+          o_node = Map.fetch!(all_nodes, o_id)
+
+          op_code =
+            if op_name in [:add, :subtract, :multiply, :divide, :max, :min] do
+              Metal4Plan.binary_op_code(op_name)
+            else
+              nil
+            end
+
+          rhs_is_scalar? =
+            r_node.shape != o_node.shape and
+              SymDim.static_eq?(Types.shape_size(r_node.shape), 1)
+
+          valid? =
+            op_code != nil and
+              o_node.type in @float_types and
+              s_node.type == o_node.type and
+              r_node.type == o_node.type and
+              s_node.shape == o_node.shape and
+              (r_node.shape == o_node.shape or rhs_is_scalar?)
+
+          if valid? do
+            total_elems = Types.shape_size(o_node.shape)
+            eb = Metal4Plan.elem_bytes(o_node.type)
+
+            entry = %{
+              state_in_id: s_id,
+              rhs_id: r_id,
+              out_id: o_id,
+              type: o_node.type,
+              op: op_code,
+              total_elems: total_elems,
+              bytes: SymDim.mul(total_elems, eb),
+              rhs_is_scalar?: rhs_is_scalar?
+            }
+
+            {:cont, [entry | acc]}
+          else
+            {:halt, :unsupported}
+          end
+        end)
+
+      case entries do
+        :unsupported ->
+          :unsupported
+
+        rev_entries ->
+          {:ops, [{:inplace_elem_binary_group, %{entries: Enum.reverse(rev_entries)}}]}
+      end
+    else
+      :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(_kind, _attrs, _st, _all_nodes, _aliases, _input_slots),
+    do: :unsupported
 
   ## Subgraph Pattern Matchers
 

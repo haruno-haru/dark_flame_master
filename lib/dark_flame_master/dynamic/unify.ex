@@ -302,6 +302,12 @@ defmodule DarkFlameMaster.Dynamic.Unify do
   end
 
   defp verify_static_node_attrs!(%{op: :custom_kernel, spec: sb}, %{op: :custom_kernel, spec: so}) do
+    if sb.builtin != so.builtin do
+      raise ArgumentError,
+            "dynamic compilation failed: builtin custom kernel kind or static attributes varied across dynamic probe shapes " <>
+              "(#{inspect(sb.builtin)} vs #{inspect(so.builtin)})"
+    end
+
     if sb.gpu != so.gpu or sb.gpu_launch != so.gpu_launch or sb.cpu != so.cpu or
          sb.gpu_symbol != so.gpu_symbol or sb.cpu_symbol != so.cpu_symbol or
          sb.imports != so.imports do

@@ -26,7 +26,6 @@ defmodule DarkFlameMaster do
   import Nx.Defn, only: [deftransform: 2]
 
   alias DarkFlameMaster.{
-    Codegen,
     Compiler,
     Coordinator,
     CustomKernel,
@@ -207,8 +206,7 @@ defmodule DarkFlameMaster do
   @spec to_mojo(function(), list(), keyword()) :: String.t()
   def to_mojo(fun, args, opts \\ []) when is_function(fun) and is_list(args) do
     norm_opts = Dynamic.normalize_opts!(opts)
-    {graph, _schema} = Dynamic.build_graph(fun, args, norm_opts)
-    Codegen.generate(graph, norm_opts)
+    Dynamic.to_mojo_internal(fun, args, Keyword.put(norm_opts, :inline_builtins, true))
   end
 
   @doc false
