@@ -5,7 +5,7 @@ defmodule DarkFlameMaster.GPU.JIT.Metal do
 
   import Bitwise
 
-  alias DarkFlameMaster.Codegen.MSL.{Elementwise, Norm, Reduce}
+  alias DarkFlameMaster.Codegen.MSL.{Elementwise, Movement, Norm, Reduce}
   alias DarkFlameMaster.GPU.JIT.{IR, Kernel, KernelSig}
   alias DarkFlameMaster.GPU.JIT.KernelSig.Arg
   alias DarkFlameMaster.NIF
@@ -78,6 +78,9 @@ defmodule DarkFlameMaster.GPU.JIT.Metal do
   def partition_ir(%IR{kind: kind} = ir) when kind in [:softmax, :layer_norm],
     do: Norm.partition_ir(ir)
 
+  def partition_ir(%IR{kind: kind} = ir) when kind in [:transpose, :concatenate],
+    do: Movement.partition_ir(ir)
+
   def partition_ir(%IR{} = ir), do: {:ok, [ir]}
 
   @impl true
@@ -100,6 +103,12 @@ defmodule DarkFlameMaster.GPU.JIT.Metal do
 
   def emit(%IR{kind: kind} = ir) when kind in [:softmax, :layer_norm] do
     with {:ok, spec} <- Norm.emit(ir) do
+      build_kernel(spec)
+    end
+  end
+
+  def emit(%IR{kind: kind} = ir) when kind in [:transpose, :concatenate] do
+    with {:ok, spec} <- Movement.emit(ir) do
       build_kernel(spec)
     end
   end

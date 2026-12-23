@@ -354,6 +354,53 @@ defmodule DarkFlameMaster.Metal4JitParityTest do
       norm = Nx.multiply(diff, Nx.rsqrt(Nx.add(var, 1.0e-5)))
       Nx.add(Nx.multiply(norm, gamma), beta)
     end
+
+    defn transpose_2d(x) do
+      Nx.transpose(x, axes: [1, 0])
+    end
+
+    defn transpose_3d_batched(x) do
+      Nx.transpose(x, axes: [0, 2, 1])
+    end
+
+    defn transpose_attn_bshd_to_bhsd(x) do
+      Nx.transpose(x, axes: [0, 2, 1, 3])
+    end
+
+    defn transpose_attn_kv(x) do
+      Nx.transpose(x, axes: [0, 1, 3, 2])
+    end
+
+    defn transpose_attn_0231(x) do
+      Nx.transpose(x, axes: [0, 2, 3, 1])
+    end
+
+    defn transpose_5d(x) do
+      Nx.transpose(x, axes: [4, 2, 0, 3, 1])
+    end
+
+    defn transpose_6d(x) do
+      Nx.transpose(x, axes: [5, 3, 1, 4, 2, 0])
+    end
+
+    defn transpose_8d(x) do
+      Nx.transpose(x, axes: [7, 5, 3, 1, 6, 4, 2, 0])
+    end
+
+    defn concat_3_mid(a, b, c) do
+      Nx.concatenate([a, b, c], axis: 1)
+    end
+
+    defn concat_13_last(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12) do
+      Nx.concatenate([x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12], axis: -1)
+    end
+
+    defn concat_15_mid(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14) do
+      Nx.concatenate(
+        [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14],
+        axis: 1
+      )
+    end
   end
 
   defp metal4_test_enabled? do
@@ -2622,6 +2669,437 @@ defmodule DarkFlameMaster.Metal4JitParityTest do
             )
         end
       end
+    end
+  end
+
+  describe "MSL transpose: 2D/3D tiled, 4D..8D permutations, all dtypes, empty, misaligned, and dynamic" do
+    @tag :gpu
+    test "matches BinaryBackend and Mojo across 2D tiled (square/non-square/unaligned), 3D/4D attention, 5D/6D/8D, and all 11 dtypes" do
+      if metal4_test_enabled?() do
+        # 1. Verify 2D and 4D [0,1,3,2] collapse to bank-conflict-free tiled 2D entry
+        {g2, _} =
+          Dynamic.build_graph(&Ops.transpose_2d/1, [Nx.template({17, 53}, :f32)], device: :gpu)
+
+        assert [{:transpose, _} = tr_stage] = g2.stages
+        {:ok, k_tiled} = DarkFlameMaster.GPU.JIT.lower(tr_stage, g2.nodes)
+        assert k_tiled.entry == "dfm_jit_transpose_tiled_2d"
+        assert k_tiled.source =~ "tile[16][17]"
+
+        {g_kv, _} =
+          Dynamic.build_graph(&Ops.transpose_attn_kv/1, [Nx.template({2, 4, 19, 37}, :f16)],
+            device: :gpu
+          )
+
+        assert [{:transpose, _} = kv_stage] = g_kv.stages
+        {:ok, k_kv} = DarkFlameMaster.GPU.JIT.lower(kv_stage, g_kv.nodes)
+        assert k_kv.entry == "dfm_jit_transpose_tiled_2d"
+
+        # 2. 2D tiled across square, non-square, tiny, odd, and > tile sizes
+        for shape <- [{1, 1}, {1, 17}, {17, 1}, {3, 5}, {16, 16}, {17, 53}, {129, 31}, {64, 64}] do
+          x = rand_tensor(shape, :f32, 1200 + elem(shape, 0) + elem(shape, 1), 1.0)
+          xg = to_gpu(x)
+          {out, jit_d} = run_m4_jit!(&Ops.transpose_2d/1, [xg])
+          assert jit_d == 1
+          assert Nx.to_binary(to_cpu(out)) == Nx.to_binary(Ops.transpose_2d(x))
+
+          if mojo_gpu_enabled?() do
+            ref_m = compile_mojo(&Ops.transpose_2d/1, [xg]).(xg)
+            assert Nx.to_binary(to_cpu(out)) == Nx.to_binary(to_cpu(ref_m))
+          end
+        end
+
+        # 3. 3D batched tiled, 4D attention layouts ([0,2,1,3], [0,1,3,2], [0,2,3,1]), 5D, 6D, 8D
+        nd_cases = [
+          {&Ops.transpose_3d_batched/1, {5, 19, 37}},
+          {&Ops.transpose_attn_bshd_to_bhsd/1, {2, 17, 4, 13}},
+          {&Ops.transpose_attn_kv/1, {2, 4, 17, 13}},
+          {&Ops.transpose_attn_0231/1, {2, 5, 7, 11}},
+          {&Ops.transpose_5d/1, {2, 3, 4, 3, 5}},
+          {&Ops.transpose_6d/1, {2, 3, 2, 3, 2, 5}},
+          {&Ops.transpose_8d/1, {2, 2, 2, 3, 2, 2, 2, 3}}
+        ]
+
+        for {fun, shape} <- nd_cases do
+          x = Nx.iota(shape, type: :s32)
+          xg = to_gpu(x)
+          {out, jit_d} = run_m4_jit!(fun, [xg])
+          assert jit_d == 1
+          assert Nx.to_binary(to_cpu(out)) == Nx.to_binary(fun.(x))
+
+          if mojo_gpu_enabled?() do
+            ref_m = compile_mojo(fun, [xg]).(xg)
+            assert Nx.to_binary(to_cpu(out)) == Nx.to_binary(to_cpu(ref_m))
+          end
+        end
+
+        # 4. All 11 Metal dtypes (both tiled 2D and 4D attention [0, 2, 1, 3])
+        all_dtypes = [
+          {:bf, 16},
+          {:f, 16},
+          {:f, 32},
+          {:s, 8},
+          {:s, 16},
+          {:s, 32},
+          {:s, 64},
+          {:u, 8},
+          {:u, 16},
+          {:u, 32},
+          {:u, 64}
+        ]
+
+        for type <- all_dtypes do
+          x2 = Nx.iota({19, 23}, type: type)
+          x4 = Nx.iota({2, 5, 3, 7}, type: type)
+          {o2, j2} = run_m4_jit!(&Ops.transpose_2d/1, [to_gpu(x2)])
+          {o4, j4} = run_m4_jit!(&Ops.transpose_attn_bshd_to_bhsd/1, [to_gpu(x4)])
+          assert j2 == 1
+          assert j4 == 1
+          assert Nx.to_binary(to_cpu(o2)) == Nx.to_binary(Ops.transpose_2d(x2))
+          assert Nx.to_binary(to_cpu(o4)) == Nx.to_binary(Ops.transpose_attn_bshd_to_bhsd(x4))
+        end
+
+        # 5. Unit-dim collapse identity transpose, empty tensors, and misaligned slice input
+        x_unit = Nx.iota({1, 7, 1, 11}, type: :f32)
+        unit_fn = fn t -> Nx.transpose(t, axes: [2, 1, 0, 3]) end
+        {o_u, j_u} = run_m4_jit!(unit_fn, [to_gpu(x_unit)])
+        assert j_u == 1
+        assert Nx.to_binary(to_cpu(o_u)) == Nx.to_binary(unit_fn.(x_unit))
+
+        x_empty = Nx.broadcast(Nx.tensor(0.0, type: :f32), {4, 0, 8}) |> to_gpu()
+        c_empty = compile_m4_jit(&Ops.transpose_3d_batched/1, [x_empty])
+        assert Nx.shape(c_empty.(x_empty)) == {4, 8, 0}
+
+        x_big = Nx.iota({23, 29}, type: :bf16)
+        mis_fn = fn t -> Nx.slice(t, [1, 1], [19, 23]) |> Nx.transpose(axes: [1, 0]) end
+        {o_mis, j_mis} = run_m4_jit!(mis_fn, [to_gpu(x_big)])
+        assert j_mis >= 1
+        assert Nx.to_binary(to_cpu(o_mis)) == Nx.to_binary(mis_fn.(x_big))
+
+        # 6. Dynamic polymorphism for both tiled 2D ([0,1,3,2]) and general 4D ([0,2,1,3]) with 0 recompile
+        dyn_tiled =
+          compile_m4_jit(&Ops.transpose_attn_kv/1, [DarkFlameMaster.dyn({:b, :h, :s, :d}, :f32)])
+
+        dyn_nd =
+          compile_m4_jit(
+            &Ops.transpose_attn_bshd_to_bhsd/1,
+            [DarkFlameMaster.dyn({:b, :s, :h, :d}, :f32)]
+          )
+
+        b0 = GPU.metal4_bridge_info()
+
+        for {b, h, s, d} <- [{1, 2, 5, 7}, {3, 4, 19, 33}, {2, 8, 32, 64}] do
+          xt = Nx.iota({b, h, s, d}, type: :f32)
+          ot = dyn_tiled.(to_gpu(xt))
+          assert Nx.shape(ot) == {b, h, d, s}
+          assert Nx.to_binary(to_cpu(ot)) == Nx.to_binary(Ops.transpose_attn_kv(xt))
+
+          xn = Nx.iota({b, s, h, d}, type: :f32)
+          on = dyn_nd.(to_gpu(xn))
+          assert Nx.shape(on) == {b, h, s, d}
+          assert Nx.to_binary(to_cpu(on)) == Nx.to_binary(Ops.transpose_attn_bshd_to_bhsd(xn))
+        end
+
+        a0 = GPU.metal4_bridge_info()
+        assert a0.jit_compile_count == b0.jit_compile_count
+        assert a0.queue_switch_count == b0.queue_switch_count
+        assert a0.fallback_count == b0.fallback_count
+      end
+    end
+  end
+
+  describe "MSL concatenate: all axes, 2..13 and >13 inputs, all dtypes, empty inputs, and dynamic" do
+    @tag :gpu
+    test "matches BinaryBackend and Mojo across axis 0/middle/last, 2..13 and 15 inputs, repeated buffers, all dtypes, empty inputs, and dynamic shapes" do
+      if metal4_test_enabled?() do
+        # 1. Axis 0, middle, and last across 2 and 3 inputs
+        a = Nx.iota({2, 3, 4}, type: :f32)
+        b = Nx.add(Nx.iota({2, 5, 4}, type: :f32), 100.0)
+        c = Nx.add(Nx.iota({2, 1, 4}, type: :f32), 200.0)
+        {ag, bg, cg} = {to_gpu(a), to_gpu(b), to_gpu(c)}
+        {o_mid, j_mid} = run_m4_jit!(&Ops.concat_3_mid/3, [ag, bg, cg])
+        assert j_mid == 1
+        assert Nx.to_binary(to_cpu(o_mid)) == Nx.to_binary(Ops.concat_3_mid(a, b, c))
+
+        if mojo_gpu_enabled?() do
+          ref_mid = compile_mojo(&Ops.concat_3_mid/3, [ag, bg, cg]).(ag, bg, cg)
+          assert Nx.to_binary(to_cpu(o_mid)) == Nx.to_binary(to_cpu(ref_mid))
+        end
+
+        for ax <- [0, 1, 2] do
+          x0 = Nx.iota({3, 4, 5}, type: :s32)
+          x1 = Nx.add(Nx.iota({3, 4, 5}, type: :s32), 1000)
+          fn_ax = fn u, v -> Nx.concatenate([u, v], axis: ax) end
+          {o_ax, j_ax} = run_m4_jit!(fn_ax, [to_gpu(x0), to_gpu(x1)])
+          assert j_ax == 1
+          assert Nx.to_binary(to_cpu(o_ax)) == Nx.to_binary(fn_ax.(x0, x1))
+        end
+
+        # 2. Repeated identical input buffer (read-read aliasing allowed!)
+        rep_fn = fn u -> Nx.concatenate([u, u, u], axis: 1) end
+        x_rep = Nx.iota({4, 7}, type: :f32)
+        {o_rep, j_rep} = run_m4_jit!(rep_fn, [to_gpu(x_rep)])
+        assert j_rep == 1
+        assert Nx.to_binary(to_cpu(o_rep)) == Nx.to_binary(rep_fn.(x_rep))
+
+        # 3. 13 inputs (max single-dispatch) and 15 inputs (>13 multi-dispatch scratch tree!)
+        in13 = for i <- 0..12, do: Nx.add(Nx.iota({3, 2, rem(i, 4) + 1}, type: :f32), i * 100.0)
+        in13_g = Enum.map(in13, &to_gpu/1)
+        {o13, j13} = run_m4_jit!(&Ops.concat_13_last/13, in13_g)
+        assert j13 == 1
+        assert Nx.to_binary(to_cpu(o13)) == Nx.to_binary(apply(&Ops.concat_13_last/13, in13))
+
+        in15 = for i <- 0..14, do: Nx.add(Nx.iota({2, rem(i, 3) + 1, 5}, type: :f32), i * 100.0)
+        in15_g = Enum.map(in15, &to_gpu/1)
+        {o15, j15} = run_m4_jit!(&Ops.concat_15_mid/15, in15_g)
+        assert j15 == 2
+        assert Nx.to_binary(to_cpu(o15)) == Nx.to_binary(apply(&Ops.concat_15_mid/15, in15))
+
+        if mojo_gpu_enabled?() do
+          ref15 = apply(compile_mojo(&Ops.concat_15_mid/15, in15_g), in15_g)
+          assert Nx.to_binary(to_cpu(o15)) == Nx.to_binary(to_cpu(ref15))
+        end
+
+        # 4. All 11 Metal dtypes
+        all_dtypes = [
+          {:bf, 16},
+          {:f, 16},
+          {:f, 32},
+          {:s, 8},
+          {:s, 16},
+          {:s, 32},
+          {:s, 64},
+          {:u, 8},
+          {:u, 16},
+          {:u, 32},
+          {:u, 64}
+        ]
+
+        for type <- all_dtypes do
+          u = Nx.iota({2, 3, 4}, type: type)
+          v = Nx.iota({2, 5, 4}, type: type)
+          fn_t = fn p, q -> Nx.concatenate([p, q], axis: 1) end
+          {ot, jt} = run_m4_jit!(fn_t, [to_gpu(u), to_gpu(v)])
+          assert jt == 1
+          assert Nx.to_binary(to_cpu(ot)) == Nx.to_binary(fn_t.(u, v))
+        end
+
+        # 5. Empty inputs (mixed empty + nonempty, and all-empty -> 0 cmds)
+        e0 = Nx.broadcast(Nx.tensor(0.0, type: :f32), {2, 0, 4})
+        ne1 = Nx.iota({2, 3, 4}, type: :f32)
+        ne2 = Nx.add(Nx.iota({2, 2, 4}, type: :f32), 50.0)
+        {o_me, j_me} = run_m4_jit!(&Ops.concat_3_mid/3, [to_gpu(e0), to_gpu(ne1), to_gpu(ne2)])
+        assert j_me == 1
+        assert Nx.to_binary(to_cpu(o_me)) == Nx.to_binary(Ops.concat_3_mid(e0, ne1, ne2))
+
+        all_e_fn = fn u, v -> Nx.concatenate([u, v], axis: 1) end
+        c_all_e = compile_m4_jit(all_e_fn, [to_gpu(e0), to_gpu(e0)])
+        assert Nx.shape(c_all_e.(to_gpu(e0), to_gpu(e0))) == {2, 0, 4}
+
+        # 6. Dynamic shapes (3-input and 15-input >13 tree) with 0 recompile and 0 queue switch
+        dyn_cat3 =
+          compile_m4_jit(
+            &Ops.concat_3_mid/3,
+            [
+              DarkFlameMaster.dyn({:b, :s1, :d}, :f32),
+              DarkFlameMaster.dyn({:b, :s2, :d}, :f32),
+              DarkFlameMaster.dyn({:b, :s3, :d}, :f32)
+            ]
+          )
+
+        dyn_cat15 =
+          compile_m4_jit(
+            &Ops.concat_15_mid/15,
+            List.duplicate(DarkFlameMaster.dyn({:b, :s, :d}, :f32), 15)
+          )
+
+        b0 = GPU.metal4_bridge_info()
+
+        for {b, s1, s2, s3, d} <- [{1, 2, 3, 4, 5}, {3, 7, 1, 9, 11}, {2, 5, 5, 5, 16}] do
+          u1 = Nx.iota({b, s1, d}, type: :f32)
+          u2 = Nx.add(Nx.iota({b, s2, d}, type: :f32), 100.0)
+          u3 = Nx.add(Nx.iota({b, s3, d}, type: :f32), 200.0)
+          o3 = dyn_cat3.(to_gpu(u1), to_gpu(u2), to_gpu(u3))
+          assert Nx.shape(o3) == {b, s1 + s2 + s3, d}
+          assert Nx.to_binary(to_cpu(o3)) == Nx.to_binary(Ops.concat_3_mid(u1, u2, u3))
+
+          xs15 = for i <- 0..14, do: Nx.add(Nx.iota({b, s1, d}, type: :f32), i * 10.0)
+          o15_d = apply(dyn_cat15, Enum.map(xs15, &to_gpu/1))
+          assert Nx.shape(o15_d) == {b, 15 * s1, d}
+          assert Nx.to_binary(to_cpu(o15_d)) == Nx.to_binary(apply(&Ops.concat_15_mid/15, xs15))
+        end
+
+        a0 = GPU.metal4_bridge_info()
+        assert a0.jit_compile_count == b0.jit_compile_count
+        assert a0.queue_switch_count == b0.queue_switch_count
+        assert a0.fallback_count == b0.fallback_count
+      end
+    end
+
+    @tag :gpu
+    test "concatenate, rank-5 transpose_nd, and tiled_transpose_2d safely guard crafted plans" do
+      if metal4_test_enabled?() do
+        {:ok, ctx} = GPU.context()
+
+        # 1. Concatenate: total_axis=3 with c0=1, c1=1 passes validator yet exits safely (zero OOB)
+        cat_fn = fn a, b -> Nx.concatenate([a, b], axis: 0) end
+        ca = Nx.tensor([1.0, 2.0], type: :f32)
+        cb = Nx.tensor([3.0], type: :f32)
+        {g_cat, _} = Dynamic.build_graph(cat_fn, [to_gpu(ca), to_gpu(cb)], device: :gpu)
+        {:ok, plan_cat} = Metal4Plan.compile(g_cat, gpu_ctx: ctx, gpu_jit: true)
+        {:ok, bin_cat, scr_cat} = Metal4Plan.encode(plan_cat, {})
+
+        <<hdr_c::binary-size(24), pre_c::binary-size(376), w_outer::unsigned-little-32,
+          w_inner::unsigned-little-32, _w_tot::unsigned-little-32, _w_c0::unsigned-little-32,
+          _w_c1::unsigned-little-32, tail_c::binary-size(108)>> = bin_cat
+
+        tampered_cat =
+          <<hdr_c::binary, pre_c::binary, w_outer::unsigned-little-32,
+            w_inner::unsigned-little-32, 3::unsigned-little-32, 1::unsigned-little-32,
+            1::unsigned-little-32, tail_c::binary>>
+
+        cat_params = {Nx.to_binary(ca), Nx.to_binary(cb)}
+        cat_inputs = Enum.map(g_cat.inputs, fn %{param_idx: i} -> elem(cat_params, i) end)
+
+        {:ok, [_out_cat]} =
+          GPU.exec_metal4(
+            ctx,
+            tampered_cat,
+            cat_inputs,
+            [3 * 4],
+            scr_cat,
+            :host,
+            [],
+            0,
+            plan_cat.jit_refs
+          )
+
+        # 2. Rank-5 transpose_nd (k > 4): forged zero dim, product > w_tot, and u64 overflow all exit safely
+        t5_fn = fn x -> Nx.transpose(x, axes: [4, 2, 0, 3, 1]) end
+        t5_in = Nx.iota({2, 2, 2, 2, 2}, type: :f32)
+        {g_t5, _} = Dynamic.build_graph(t5_fn, [to_gpu(t5_in)], device: :gpu)
+        {:ok, plan_t5} = Metal4Plan.compile(g_t5, gpu_ctx: ctx, gpu_jit: true)
+        {:ok, bin_t5, scr_t5} = Metal4Plan.encode(plan_t5, {})
+
+        <<hdr_t5::binary-size(24), pre_t5::binary-size(376), _d0_4::binary-size(20),
+          w_tot_t5::unsigned-little-32, tail_t5::binary-size(104)>> = bin_t5
+
+        assert w_tot_t5 == 32
+
+        for forged_dims <- [
+              [0, 2, 2, 2, 2],
+              [1000, 2, 2, 2, 2],
+              [0x100000, 0x100000, 0x100000, 0x100000, 0x100000]
+            ] do
+          d_bin = for d <- forged_dims, into: <<>>, do: <<d::unsigned-little-32>>
+
+          tampered_t5 =
+            <<hdr_t5::binary, pre_t5::binary, d_bin::binary, w_tot_t5::unsigned-little-32,
+              tail_t5::binary>>
+
+          {:ok, [_out_t5]} =
+            GPU.exec_metal4(
+              ctx,
+              tampered_t5,
+              [Nx.to_binary(t5_in)],
+              [32 * 4],
+              scr_t5,
+              :host,
+              [],
+              0,
+              plan_t5.jit_refs
+            )
+        end
+
+        # 3. tiled_transpose_2d with smaller crafted tg ({128,1,1} and {32,1,1}):
+        # loops over all 256 tile positions so output is exact with zero uninit reads
+        t2_fn = fn x -> Nx.transpose(x, axes: [0, 2, 1]) end
+        t2_in = Nx.iota({2, 17, 19}, type: :f32)
+        {g_t2, _} = Dynamic.build_graph(t2_fn, [to_gpu(t2_in)], device: :gpu)
+        {:ok, plan_t2} = Metal4Plan.compile(g_t2, gpu_ctx: ctx, gpu_jit: true)
+        {:ok, bin_t2, scr_t2} = Metal4Plan.encode(plan_t2, {})
+
+        # tx sits at cmd offset 28 (plan offset 24 + 28 = 52)
+        <<hdr_t2::binary-size(24), cmd_hdr_pre::binary-size(28), _old_tx::unsigned-little-32,
+          cmd_rest::binary>> = bin_t2
+
+        expected_t2 = Nx.to_binary(t2_fn.(t2_in))
+
+        for small_tx <- [128, 32] do
+          tampered_t2 =
+            <<hdr_t2::binary, cmd_hdr_pre::binary, small_tx::unsigned-little-32,
+              cmd_rest::binary>>
+
+          {:ok, [out_t2_bin]} =
+            GPU.exec_metal4(
+              ctx,
+              tampered_t2,
+              [Nx.to_binary(t2_in)],
+              [2 * 17 * 19 * 4],
+              scr_t2,
+              :host,
+              [],
+              0,
+              plan_t2.jit_refs
+            )
+
+          assert out_t2_bin == expected_t2
+        end
+
+        # Metal4Plan.encode also accepts hardware-capped max_tg < 256 (e.g. 128) cleanly
+        {g_t2_dyn, _} =
+          Dynamic.build_graph(t2_fn, [DarkFlameMaster.dyn({2, :r, 19}, :f32)], device: :gpu)
+
+        {:ok, plan_t2_dyn} = Metal4Plan.compile(g_t2_dyn, gpu_ctx: ctx, gpu_jit: true)
+        capped_plan = %{plan_t2_dyn | jit_metas: [%{max_tg: 128}]}
+        {:ok, bin_capped, scr_capped} = Metal4Plan.encode(capped_plan, {17})
+        <<_hdr_cap::binary-size(52), cap_tx::unsigned-little-32, _cap_rest::binary>> = bin_capped
+        assert cap_tx == 128
+
+        {:ok, [out_cap_bin]} =
+          GPU.exec_metal4(
+            ctx,
+            bin_capped,
+            [Nx.to_binary(t2_in)],
+            [2 * 17 * 19 * 4],
+            scr_capped,
+            :host,
+            [],
+            0,
+            plan_t2_dyn.jit_refs
+          )
+
+        assert out_cap_bin == expected_t2
+      end
+    end
+
+    test "direct GPU.JIT.lower rejects invalid concatenate axis and mismatched input ranks cleanly" do
+      base_st = %{
+        id: 1,
+        inputs: [
+          %{id: 10, shape: {2, 3}, type: {:f, 32}},
+          %{id: 11, shape: {2, 4}, type: {:f, 32}}
+        ],
+        out_node: 20,
+        out_shape: {2, 7},
+        size: 14,
+        type: {:f, 32},
+        axis: 2
+      }
+
+      assert {:unsupported, {:invalid_concat_axis, 2, 2}} ==
+               GPU.JIT.lower({:concatenate, base_st}, %{}, %{})
+
+      assert {:unsupported, {:invalid_concat_axis, -1, 2}} ==
+               GPU.JIT.lower({:concatenate, %{base_st | axis: -1}}, %{}, %{})
+
+      bad_rank_st = %{
+        base_st
+        | axis: 1,
+          inputs: [%{id: 10, shape: {7}, type: {:f, 32}}]
+      }
+
+      assert {:unsupported, {:invalid_concat_input_rank, 2}} ==
+               GPU.JIT.lower({:concatenate, bad_rank_st}, %{}, %{})
     end
   end
 end

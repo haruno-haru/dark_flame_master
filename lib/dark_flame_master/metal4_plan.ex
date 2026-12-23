@@ -1794,6 +1794,33 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  defp resolve_jit_grid(
+         {:tiled_transpose_2d, b_expr, r_expr, c_expr},
+         kernel,
+         jit_idx,
+         jit_metas,
+         _sig,
+         dims
+       ) do
+    b = eval_dim(b_expr, dims)
+    r = eval_dim(r_expr, dims)
+    c = eval_dim(c_expr, dims)
+
+    if b <= 0 or r <= 0 or c <= 0 do
+      :empty
+    else
+      tx = resolve_jit_tg_x(kernel, jit_idx, jit_metas)
+
+      if tx < 1 or tx > 256 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      tiles = b * ceil_div(r, 16) * ceil_div(c, 16)
+      gx = min(tiles, 65_535)
+      {:ok, {gx, 1, 1}, {tx, 1, 1}}
+    end
+  end
+
   defp resolve_jit_grid(_other, _kernel, _jit_idx, _jit_metas, _sig, _dims) do
     throw(:metal4_encode_unsupported)
   end
