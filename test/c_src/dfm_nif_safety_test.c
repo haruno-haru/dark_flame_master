@@ -117,6 +117,11 @@ static _Atomic uint64_t g_mock_buf_upload_calls = 0;
 static _Atomic uint64_t g_mock_buf_upload_bytes = 0;
 static _Atomic uint64_t g_mock_buf_upload_offset_calls = 0;
 static _Atomic uint64_t g_mock_buf_upload_offset_bytes = 0;
+static pthread_mutex_t g_mock_upload_capture_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_mock_upload_capture_buf = NULL;
+static int64_t g_mock_upload_capture_cap = 0;
+static int64_t g_mock_upload_capture_max_chunk = 0;
+static uint64_t g_mock_upload_capture_calls = 0;
 static _Atomic int32_t g_mock_last_buf_upload_sync = -1;
 static _Atomic int g_mock_fail_buf_to_host = 0;
 static _Atomic int g_mock_fail_sync_after_async_dl = 0;
@@ -287,11 +292,26 @@ static uint64_t mock_host_buf_alloc(uint64_t ctx, int64_t nbytes, uint64_t *out_
 static int32_t mock_buf_upload_offset(
     uint64_t ctx, uint64_t buf_addr, int64_t dev_off, uint64_t host_addr, int64_t nbytes, int32_t do_sync
 ) {
-    (void)ctx; (void)buf_addr; (void)dev_off; (void)host_addr;
+    (void)ctx; (void)buf_addr;
     atomic_fetch_add_explicit(&g_mock_buf_upload_offset_calls, 1, memory_order_relaxed);
     if (nbytes > 0) {
         atomic_fetch_add_explicit(&g_mock_buf_upload_offset_bytes, (uint64_t)nbytes, memory_order_relaxed);
     }
+    pthread_mutex_lock(&g_mock_upload_capture_lock);
+    if (g_mock_upload_capture_buf != NULL && nbytes > 0) {
+        assert(dev_off >= 0 && dev_off <= g_mock_upload_capture_cap - nbytes);
+        assert(host_addr != 0u);
+        memcpy(
+            g_mock_upload_capture_buf + dev_off,
+            (const void *)(uintptr_t)host_addr,
+            (size_t)nbytes
+        );
+        if (nbytes > g_mock_upload_capture_max_chunk) {
+            g_mock_upload_capture_max_chunk = nbytes;
+        }
+        g_mock_upload_capture_calls++;
+    }
+    pthread_mutex_unlock(&g_mock_upload_capture_lock);
     if (atomic_load_explicit(&g_mock_fail_buf_upload, memory_order_acquire) != 0) {
         return -11;
     }
@@ -1898,8 +1918,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-16 atexit registration state + on_upgrade ABI gating (reject ABI 11..15, accept ABI 16). */
-    assert(DFM_NIF_STATE_ABI == 16u);
+    /* Subtest 5D: ABI-17 atexit registration state + on_upgrade ABI gating (reject ABI 11..16, accept ABI 17). */
+    assert(DFM_NIF_STATE_ABI == 17u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
@@ -1929,17 +1949,22 @@ static void test_teardown_and_atexit_drain_safety(void) {
         int upg15 = on_upgrade(uenv, &new_priv, &old_ptr15, 0);
         assert(upg15 != 0);
 
-        DfmNifPriv old_abi16 = {
+        DfmNifPriv old_abi16 = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 16u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr16 = &old_abi16;
+        int upg16 = on_upgrade(uenv, &new_priv, &old_ptr16, 0);
+        assert(upg16 != 0);
+
+        DfmNifPriv old_abi17 = {
             .magic = DFM_NIF_PRIV_MAGIC,
             .abi = DFM_NIF_STATE_ABI,
             .pinned = 1,
             .build_flags = DFM_NIF_BUILD_FLAGS,
             .rt = rt
         };
-        void *old_ptr16 = &old_abi16;
+        void *old_ptr17 = &old_abi17;
         int saved_pinned = g_dfm_priv.pinned;
-        int upg16 = on_upgrade(uenv, &new_priv, &old_ptr16, 0);
-        assert(upg16 == 0 && new_priv == (void *)&g_dfm_priv);
+        int upg17 = on_upgrade(uenv, &new_priv, &old_ptr17, 0);
+        assert(upg17 == 0 && new_priv == (void *)&g_dfm_priv);
         assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
 
         DfmNifPriv old_bad_flags = {
@@ -5391,6 +5416,513 @@ static void test_metal4_jit_compile_and_lifecycle_safety(void) {
     printf("PASS: test_metal4_jit_compile_and_lifecycle_safety\n");
 }
 
+/* ---------------- Test 12: Persistent Weight Page Alignment & Direct File-Range Loader ---------------- */
+
+static void test_persistent_weight_and_file_loader_safety(void) {
+    char tmp_dir[] = "/tmp/dfm_fl_test.XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+
+    char file_a[PATH_MAX];
+    char file_b[PATH_MAX];
+    char sym_a[PATH_MAX];
+    char fifo_a[PATH_MAX];
+    snprintf(file_a, sizeof(file_a), "%s/shard_a.bin", tmp_dir);
+    snprintf(file_b, sizeof(file_b), "%s/shard_b.bin", tmp_dir);
+    snprintf(sym_a, sizeof(sym_a), "%s/symlink_a.bin", tmp_dir);
+    snprintf(fifo_a, sizeof(fifo_a), "%s/pipe_a.fifo", tmp_dir);
+
+    /* Create two deterministic binary files with odd unaligned prefix (2903 bytes). */
+    const size_t odd_base = 2903u;
+    const size_t len_a = odd_base + 128u * 1024u;
+    const size_t len_b = 64u * 1024u;
+    uint8_t *data_a = (uint8_t *)malloc(len_a);
+    uint8_t *data_b = (uint8_t *)malloc(len_b);
+    assert(data_a != NULL && data_b != NULL);
+    for (size_t i = 0; i < len_a; i++) {
+        data_a[i] = (uint8_t)(((i % 251u) * 31u + (i >> 8) * 13u + 7u) & 0xFFu);
+    }
+    for (size_t i = 0; i < len_b; i++) {
+        data_b[i] = (uint8_t)(((i % 241u) * 17u + (i >> 8) * 29u + 131u) & 0xFFu);
+    }
+    /* Verify expert rows (row_bytes=2048) have distinct byte contents so row swaps are caught. */
+    assert(memcmp(data_a + odd_base, data_a + odd_base + 2048u, 2048u) != 0);
+    assert(memcmp(data_b + 517u, data_b + 517u + 2048u, 2048u) != 0);
+
+    int fa = open(file_a, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fa >= 0);
+    assert(write(fa, data_a, len_a) == (ssize_t)len_a);
+    close(fa);
+
+    int fb = open(file_b, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fb >= 0);
+    assert(write(fb, data_b, len_b) == (ssize_t)len_b);
+    close(fb);
+
+    assert(symlink(file_a, sym_a) == 0);
+    assert(mkfifo(fifo_a, 0600) == 0);
+
+    /* 12A: Unified host-wrap device with persistent weight page rounding + non-pooling + non-donation. */
+    DfmGpuDevice *du = make_mock_device(/*pinned=*/0, /*max_streams=*/1);
+    du->supports_host_wrap = 1;
+    du->unified_mem = 1;
+    du->use_metal_slabs = 1;
+    du->buf_subview = mock_buf_subview;
+    du->slab_max_bytes = 256LL * 1024 * 1024;
+    atomic_store_explicit(&du->cache_limit, 64LL * 1024 * 1024, memory_order_release);
+
+    /* Prove persistent_weight_alloc_bytes rounds strictly to OS page size, never 1/8-pow2 classes. */
+    int64_t sample_sz = 640001216LL;
+    int64_t expected_pw = align_up_i64(sample_sz, du->page_size);
+    int64_t quantized_sz = quantize_alloc_bytes(du, sample_sz);
+    assert(persistent_weight_alloc_bytes(du, sample_sz) == expected_pw);
+    assert(expected_pw < quantized_sz);
+    assert(expected_pw - sample_sz < du->page_size);
+
+    ErlNifEnv *env = enif_alloc_env();
+    ERL_NIF_TERM du_term = enif_make_resource(env, du);
+    ERL_NIF_TERM ref_term = mock_term(&g_mock_ref_node);
+
+    /* 12A-1: 3D strided [E=4, 2*I, K] interleave from odd unaligned file offset 2903 across two files. */
+    const uint64_t experts = 4u;
+    const uint64_t row_bytes = 2048u;
+    const uint64_t dst_stride = 4096u;
+    const uint64_t total_3d = experts * dst_stride; /* 16384 B; add 123 B padding test via 16507 B */
+    const uint64_t total_unaligned = total_3d + 123u;
+    ERL_NIF_TERM r0_elems[6] = {
+        make_test_bin(env, file_a),
+        enif_make_uint64(env, odd_base),
+        enif_make_uint64(env, 0u),
+        enif_make_uint64(env, row_bytes),
+        enif_make_uint64(env, dst_stride),
+        enif_make_uint64(env, experts)
+    };
+    ERL_NIF_TERM r0 = enif_make_tuple_from_array(env, r0_elems, 6);
+    ERL_NIF_TERM r1_elems[6] = {
+        make_test_bin(env, file_b),
+        enif_make_uint64(env, 517u),
+        enif_make_uint64(env, row_bytes),
+        enif_make_uint64(env, row_bytes),
+        enif_make_uint64(env, dst_stride),
+        enif_make_uint64(env, experts)
+    };
+    ERL_NIF_TERM r1 = enif_make_tuple_from_array(env, r1_elems, 6);
+    ERL_NIF_TERM range_arr[2] = { r0, r1 };
+    ERL_NIF_TERM argv5[5] = {
+        du_term,
+        enif_make_int64(env, (ErlNifSInt64)total_unaligned),
+        enif_make_list_from_array(env, range_arr, 2),
+        g_atoms.persistent_weight,
+        ref_term
+    };
+    uint64_t bd_before = atomic_load_explicit(&g_mock_buf_destroys, memory_order_acquire);
+    ERL_NIF_TERM res = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, argv5);
+    int arity = 0;
+    const ERL_NIF_TERM *elems = NULL;
+    assert(enif_get_tuple(env, res, &arity, &elems) && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+    DfmGpuBuf *buf = NULL;
+    assert(enif_get_resource(env, elems[1], DFM_GPU_BUF_TYPE, (void **)&buf) && buf != NULL && buf->backing != NULL);
+    assert(buf->nbytes == (int64_t)total_unaligned);
+    assert(buf->backing->origin == DFM_BACKING_OWNED);
+    assert(buf->backing->slab == NULL);
+    assert(buf->backing->writable == 0);
+    assert((buf->backing->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u);
+    int64_t exp_ab = persistent_weight_alloc_bytes(du, (int64_t)total_unaligned);
+    assert(buf->backing->alloc_bytes == exp_ab);
+    assert(buf->backing->host_cap == exp_ab);
+    assert(backing_can_donate(buf->backing, buf->nbytes, buf->nbytes, exp_ab) == 0);
+    assert(atomic_load_explicit(&du->live_bytes, memory_order_acquire) == exp_ab);
+    assert(atomic_load_explicit(&du->alloc_seq, memory_order_acquire) == 1u);
+
+    /* Verify exact byte contents + zero-filled tail [total_3d, exp_ab). */
+    const uint8_t *hm = (const uint8_t *)buf->backing->host_mem;
+    assert(hm != NULL);
+    for (uint64_t e = 0; e < experts; e++) {
+        assert(memcmp(hm + e * dst_stride, data_a + odd_base + e * row_bytes, row_bytes) == 0);
+        assert(memcmp(hm + e * dst_stride + row_bytes, data_b + 517u + e * row_bytes, row_bytes) == 0);
+    }
+    for (uint64_t i = total_3d; i < (uint64_t)exp_ab; i++) {
+        assert(hm[i] == 0u);
+    }
+
+    /* Deallocate and drain: persistent weight MUST bypass reuse pool and destroy directly! */
+    ERL_NIF_TERM da_argv[1] = { elems[1] };
+    assert(enif_is_identical(nif_gpu_deallocate(env, 1, da_argv), g_atoms.ok));
+    (void)drain_retired_stream_ex(du->streams[0], 0, NULL);
+    pthread_mutex_lock(&du->pool_lock);
+    assert(du->pool_count == 0 && du->pool_bytes == 0);
+    pthread_mutex_unlock(&du->pool_lock);
+    assert(atomic_load_explicit(&g_mock_buf_destroys, memory_order_acquire) == bd_before + 1u);
+    assert(atomic_load_explicit(&du->live_bytes, memory_order_acquire) == 0);
+    assert_accounting_balanced(du);
+
+    /* 12A-2: Security and validation rejections (symlink, directory, OOB, overflow, bad stride, OOM). */
+    {
+        ERL_NIF_TERM sym_e[4] = {
+            make_test_bin(env, sym_a), enif_make_uint64(env, 0u),
+            enif_make_uint64(env, 0u), enif_make_uint64(env, 64u)
+        };
+        ERL_NIF_TERM sym_r = enif_make_tuple_from_array(env, sym_e, 4);
+        ERL_NIF_TERM a_sym[5] = { du_term, enif_make_int64(env, 64), enif_make_list_from_array(env, &sym_r, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_sym = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_sym);
+        assert(enif_get_tuple(env, r_sym, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) && enif_is_identical(elems[1], g_atoms.symlink_not_allowed));
+
+        ERL_NIF_TERM dir_e[4] = {
+            make_test_bin(env, tmp_dir), enif_make_uint64(env, 0u),
+            enif_make_uint64(env, 0u), enif_make_uint64(env, 0u)
+        };
+        ERL_NIF_TERM dir_r = enif_make_tuple_from_array(env, dir_e, 4);
+        ERL_NIF_TERM a_dir[5] = { du_term, enif_make_int64(env, 64), enif_make_list_from_array(env, &dir_r, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_dir = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_dir);
+        assert(enif_get_tuple(env, r_dir, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) && enif_is_identical(elems[1], g_atoms.not_regular_file));
+
+        /* FIFO must fail immediately via O_NONBLOCK instead of blocking DirtyIO. */
+        ERL_NIF_TERM fifo_e[4] = {
+            make_test_bin(env, fifo_a), enif_make_uint64(env, 0u),
+            enif_make_uint64(env, 0u), enif_make_uint64(env, 16u)
+        };
+        ERL_NIF_TERM fifo_r = enif_make_tuple_from_array(env, fifo_e, 4);
+        ERL_NIF_TERM a_fifo[5] = { du_term, enif_make_int64(env, 16), enif_make_list_from_array(env, &fifo_r, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_fifo = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_fifo);
+        assert(enif_get_tuple(env, r_fifo, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) && enif_is_identical(elems[1], g_atoms.not_regular_file));
+
+        /* Small :default load on slab-enabled unified device MUST use slabs (never 16 KiB host-wrap). */
+        ERL_NIF_TERM sm_e[4] = {
+            make_test_bin(env, file_a), enif_make_uint64(env, 0u),
+            enif_make_uint64(env, 0u), enif_make_uint64(env, 1u)
+        };
+        ERL_NIF_TERM sm_r = enif_make_tuple_from_array(env, sm_e, 4);
+        ERL_NIF_TERM a_sm[5] = { du_term, enif_make_int64(env, 1), enif_make_list_from_array(env, &sm_r, 1), g_atoms.default_atom, ref_term };
+        ERL_NIF_TERM r_sm = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_sm);
+        assert(enif_get_tuple(env, r_sm, &arity, &elems) && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+        DfmGpuBuf *sm_buf = NULL;
+        assert(enif_get_resource(env, elems[1], DFM_GPU_BUF_TYPE, (void **)&sm_buf) && sm_buf != NULL && sm_buf->backing != NULL);
+        assert(sm_buf->backing->slab != NULL);
+        assert(sm_buf->backing->alloc_bytes == quantize_alloc_bytes(du, 1));
+        assert(((const uint8_t *)sm_buf->backing->host_mem)[0] == data_a[0]);
+        ERL_NIF_TERM sm_da[1] = { elems[1] };
+        assert(enif_is_identical(nif_gpu_deallocate(env, 1, sm_da), g_atoms.ok));
+        (void)drain_retired_stream_ex(du->streams[0], 0, NULL);
+        assert_accounting_balanced(du);
+
+        /* Source dfm_fl_add_u64 overflow with valid file_off <= fsize (16 + (UINT64_MAX - 8)) */
+        ERL_NIF_TERM ovf_add_e[4] = {
+            make_test_bin(env, file_a), enif_make_uint64(env, 16u),
+            enif_make_uint64(env, 0u), enif_make_uint64(env, UINT64_MAX - 8u)
+        };
+        ERL_NIF_TERM ovf_add_r = enif_make_tuple_from_array(env, ovf_add_e, 4);
+        ERL_NIF_TERM a_ovf_add[5] = { du_term, enif_make_int64(env, 64), enif_make_list_from_array(env, &ovf_add_r, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_ovf_add = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_ovf_add);
+        assert(enif_get_tuple(env, r_ovf_add, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) && enif_is_identical(elems[1], g_atoms.invalid_range));
+
+        /* Source dfm_fl_mul_u64 overflow with valid file_off == 0 <= fsize ((1<<33) * (1<<32)) */
+        ERL_NIF_TERM ovf_mul_e[6] = {
+            make_test_bin(env, file_a), enif_make_uint64(env, 0u), enif_make_uint64(env, 0u),
+            enif_make_uint64(env, 1ULL << 33), enif_make_uint64(env, 1ULL << 33), enif_make_uint64(env, 1ULL << 32)
+        };
+        ERL_NIF_TERM ovf_mul_r = enif_make_tuple_from_array(env, ovf_mul_e, 6);
+        ERL_NIF_TERM a_ovf_mul[5] = { du_term, enif_make_int64(env, 64), enif_make_list_from_array(env, &ovf_mul_r, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_ovf_mul = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_ovf_mul);
+        assert(enif_get_tuple(env, r_ovf_mul, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) && enif_is_identical(elems[1], g_atoms.invalid_range));
+
+        /* Destination dfm_fl_mul_u64 overflow with valid source extent (3 * (UINT64_MAX/2 + 16)) */
+        ERL_NIF_TERM ovf_dmul_e[6] = {
+            make_test_bin(env, file_a), enif_make_uint64(env, 0u), enif_make_uint64(env, 0u),
+            enif_make_uint64(env, 16u), enif_make_uint64(env, (UINT64_MAX / 2u) + 16u), enif_make_uint64(env, 4u)
+        };
+        ERL_NIF_TERM ovf_dmul_r = enif_make_tuple_from_array(env, ovf_dmul_e, 6);
+        ERL_NIF_TERM a_ovf_dmul[5] = { du_term, enif_make_int64(env, 64), enif_make_list_from_array(env, &ovf_dmul_r, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_ovf_dmul = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_ovf_dmul);
+        assert(enif_get_tuple(env, r_ovf_dmul, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) && enif_is_identical(elems[1], g_atoms.invalid_range));
+
+        /* Destination dfm_fl_add_u64(stride_span, row_bytes) overflow (UINT64_MAX - 8 + 16) */
+        ERL_NIF_TERM ovf_dadd1_e[6] = {
+            make_test_bin(env, file_a), enif_make_uint64(env, 0u), enif_make_uint64(env, 0u),
+            enif_make_uint64(env, 16u), enif_make_uint64(env, UINT64_MAX - 8u), enif_make_uint64(env, 2u)
+        };
+        ERL_NIF_TERM ovf_dadd1_r = enif_make_tuple_from_array(env, ovf_dadd1_e, 6);
+        ERL_NIF_TERM a_ovf_dadd1[5] = { du_term, enif_make_int64(env, 64), enif_make_list_from_array(env, &ovf_dadd1_r, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_ovf_dadd1 = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_ovf_dadd1);
+        assert(enif_get_tuple(env, r_ovf_dadd1, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) && enif_is_identical(elems[1], g_atoms.invalid_range));
+
+        /* Destination dfm_fl_add_u64(dst_off, last_span) overflow (16 + (UINT64_MAX - 8)) */
+        ERL_NIF_TERM ovf_dadd2_e[6] = {
+            make_test_bin(env, file_a), enif_make_uint64(env, 0u), enif_make_uint64(env, 16u),
+            enif_make_uint64(env, 16u), enif_make_uint64(env, UINT64_MAX - 24u), enif_make_uint64(env, 2u)
+        };
+        ERL_NIF_TERM ovf_dadd2_r = enif_make_tuple_from_array(env, ovf_dadd2_e, 6);
+        ERL_NIF_TERM a_ovf_dadd2[5] = { du_term, enif_make_int64(env, 64), enif_make_list_from_array(env, &ovf_dadd2_r, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_ovf_dadd2 = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_ovf_dadd2);
+        assert(enif_get_tuple(env, r_ovf_dadd2, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) && enif_is_identical(elems[1], g_atoms.invalid_range));
+
+        /* Strided dst_stride < row_bytes */
+        ERL_NIF_TERM bad_st_e[6] = {
+            make_test_bin(env, file_a), enif_make_uint64(env, 0u), enif_make_uint64(env, 0u),
+            enif_make_uint64(env, 128u), enif_make_uint64(env, 64u), enif_make_uint64(env, 2u)
+        };
+        ERL_NIF_TERM bad_st = enif_make_tuple_from_array(env, bad_st_e, 6);
+        ERL_NIF_TERM a_st[5] = { du_term, enif_make_int64(env, 512), enif_make_list_from_array(env, &bad_st, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_st = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_st);
+        assert(enif_get_tuple(env, r_st, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) && enif_is_identical(elems[1], g_atoms.invalid_range));
+
+        /* Destination out of bounds */
+        ERL_NIF_TERM oob_e[4] = {
+            make_test_bin(env, file_a), enif_make_uint64(env, 0u),
+            enif_make_uint64(env, 60u), enif_make_uint64(env, 16u)
+        };
+        ERL_NIF_TERM oob_dst = enif_make_tuple_from_array(env, oob_e, 4);
+        ERL_NIF_TERM a_oob[5] = { du_term, enif_make_int64(env, 64), enif_make_list_from_array(env, &oob_dst, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_oob = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_oob);
+        assert(enif_get_tuple(env, r_oob, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error) && enif_is_identical(elems[1], g_atoms.invalid_range));
+
+        /* Hard OOM check against memory_limit */
+        atomic_store_explicit(&du->memory_limit, 4096, memory_order_release);
+        ERL_NIF_TERM big_e[4] = {
+            make_test_bin(env, file_a), enif_make_uint64(env, 0u),
+            enif_make_uint64(env, 0u), enif_make_uint64(env, 32768u)
+        };
+        ERL_NIF_TERM big_r = enif_make_tuple_from_array(env, big_e, 4);
+        ERL_NIF_TERM a_oom[5] = { du_term, enif_make_int64(env, 32768), enif_make_list_from_array(env, &big_r, 1), g_atoms.persistent_weight, ref_term };
+        ERL_NIF_TERM r_oom = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_oom);
+        assert(enif_get_tuple(env, r_oom, &arity, &elems) && arity == 2 && enif_is_identical(elems[0], g_atoms.error));
+        atomic_store_explicit(&du->memory_limit, 0, memory_order_release);
+        assert_accounting_balanced(du);
+    }
+
+    enif_free_env(env);
+    destroy_mock_device(du);
+
+    /* 12B: Discrete device path (pinned=1, >4 MiB bounded chunk streaming via buf_upload_offset,
+     *      exact dev_off/host_addr byte verification, and dead-caller cleanup). */
+    char file_big[PATH_MAX];
+    snprintf(file_big, sizeof(file_big), "%s/shard_big.bin", tmp_dir);
+    const size_t odd_big_off = 137u;
+    const size_t r0_big_len = (size_t)DFM_FILE_LOAD_CHUNK_BYTES + 512u * 1024u; /* 4.5 MiB */
+    const size_t gap_len = 4096u;
+    const size_t r1_big_len = 4096u;
+    const size_t total_big = r0_big_len + gap_len + r1_big_len;
+    const size_t len_big_file = odd_big_off + r0_big_len + 256u;
+    uint8_t *data_big = (uint8_t *)malloc(len_big_file);
+    uint8_t *capture_big = (uint8_t *)malloc(total_big);
+    assert(data_big != NULL && capture_big != NULL);
+    for (size_t i = 0; i < len_big_file; i++) {
+        data_big[i] = (uint8_t)(((i % 239u) * 37u + (i >> 12) * 19u + 53u) & 0xFFu);
+    }
+    memset(capture_big, 0xA5, total_big);
+
+    int fbig = open(file_big, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fbig >= 0);
+    {
+        size_t written = 0;
+        while (written < len_big_file) {
+            ssize_t w = write(fbig, data_big + written, len_big_file - written);
+            assert(w > 0);
+            written += (size_t)w;
+        }
+    }
+    close(fbig);
+
+    DfmGpuDevice *dd = make_mock_device(/*pinned=*/1, /*max_streams=*/1);
+    dd->supports_host_wrap = 0;
+    dd->unified_mem = 0;
+    dd->use_metal_slabs = 0;
+
+    pthread_mutex_lock(&g_mock_upload_capture_lock);
+    g_mock_upload_capture_buf = capture_big;
+    g_mock_upload_capture_cap = (int64_t)total_big;
+    g_mock_upload_capture_max_chunk = 0;
+    g_mock_upload_capture_calls = 0;
+    pthread_mutex_unlock(&g_mock_upload_capture_lock);
+
+    DfmGpuBuf *prev_cap = take_captured_m4_out_buf();
+    if (prev_cap != NULL) enif_release_resource(prev_cap);
+    atomic_store_explicit(&g_m4_reply_kind, 0, memory_order_release);
+    g_mock_send_hook = mock_m4_send_hook;
+
+    ErlNifEnv *denv = enif_alloc_env();
+    ERL_NIF_TERM dd_term = enif_make_resource(denv, dd);
+    ERL_NIF_TERM d_ref = mock_term(&g_mock_ref_node);
+    uint64_t sends_before = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+    uint64_t up_off_before = atomic_load_explicit(&g_mock_buf_upload_offset_bytes, memory_order_acquire);
+
+    ERL_NIF_TERM d_r0_e[4] = {
+        make_test_bin(denv, file_big), enif_make_uint64(denv, odd_big_off),
+        enif_make_uint64(denv, 0u), enif_make_uint64(denv, r0_big_len)
+    };
+    ERL_NIF_TERM d_r0 = enif_make_tuple_from_array(denv, d_r0_e, 4);
+    ERL_NIF_TERM d_r1_e[4] = {
+        make_test_bin(denv, file_b), enif_make_uint64(denv, 13u),
+        enif_make_uint64(denv, r0_big_len + gap_len), enif_make_uint64(denv, r1_big_len)
+    };
+    ERL_NIF_TERM d_r1 = enif_make_tuple_from_array(denv, d_r1_e, 4);
+    ERL_NIF_TERM d_arr[2] = { d_r0, d_r1 };
+    ERL_NIF_TERM d_argv[5] = {
+        dd_term, enif_make_int64(denv, (ErlNifSInt64)total_big), enif_make_list_from_array(denv, d_arr, 2),
+        g_atoms.persistent_weight, d_ref
+    };
+    ERL_NIF_TERM d_res = nif_gpu_buf_from_file_ranges_dirty_io(denv, 5, d_argv);
+    assert(enif_is_identical(d_res, g_atoms.pending));
+
+    {
+        int64_t deadline = dfm_monotonic_ns() + 5000LL * 1000000LL;
+        while (atomic_load_explicit(&g_mock_send_count, memory_order_acquire) == sends_before &&
+               dfm_monotonic_ns() < deadline) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    assert(atomic_load_explicit(&g_mock_send_count, memory_order_acquire) == sends_before + 1u);
+    assert(atomic_load_explicit(&g_m4_reply_kind, memory_order_acquire) == 1);
+
+    pthread_mutex_lock(&g_mock_upload_capture_lock);
+    uint64_t cap_calls = g_mock_upload_capture_calls;
+    int64_t cap_max_chunk = g_mock_upload_capture_max_chunk;
+    g_mock_upload_capture_buf = NULL;
+    g_mock_upload_capture_cap = 0;
+    pthread_mutex_unlock(&g_mock_upload_capture_lock);
+
+    /* Non-covered 4.5 MiB + 4 KiB gap + 4 KiB range:
+     * 2 zero-fill chunks (4 MiB + 520 KiB) + 2 r0 chunks (4 MiB + 512 KiB) + 1 r1 chunk (4 KiB) = 5 calls. */
+    assert(cap_calls == 5u);
+    assert(cap_max_chunk == (int64_t)DFM_FILE_LOAD_CHUNK_BYTES);
+    assert(atomic_load_explicit(&g_mock_buf_upload_offset_bytes, memory_order_acquire) ==
+           up_off_before + (uint64_t)total_big + (uint64_t)r0_big_len + (uint64_t)r1_big_len);
+    assert(memcmp(capture_big, data_big + odd_big_off, r0_big_len) == 0);
+    for (size_t i = 0; i < gap_len; i++) {
+        assert(capture_big[r0_big_len + i] == 0u);
+    }
+    assert(memcmp(capture_big + r0_big_len + gap_len, data_b + 13u, r1_big_len) == 0);
+
+    DfmGpuBuf *dbuf = take_captured_m4_out_buf();
+    assert(dbuf != NULL && dbuf->backing != NULL);
+    assert((dbuf->backing->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u);
+    assert(dbuf->backing->writable == 0);
+    ERL_NIF_TERM dbuf_term = enif_make_resource(denv, dbuf);
+    enif_release_resource(dbuf);
+    ERL_NIF_TERM d_da[1] = { dbuf_term };
+    assert(enif_is_identical(nif_gpu_deallocate(denv, 1, d_da), g_atoms.ok));
+    {
+        /* Sync pinned stream so retired persistent buffer is drained before checking accounting. */
+        uint64_t sync_sends = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        DfmGpuJob *sj = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        assert(sj != NULL);
+        enif_keep_resource(dd);
+        sj->kind = DFM_JOB_SYNC;
+        sj->dev = dd;
+        sj->env = enif_alloc_env();
+        sj->ref = mock_term(&g_mock_ref_node);
+        sj->u.sync.target_seq = 0;
+        assert(enif_is_identical(dfm_gpu_submit_job(denv, dd->streams[0], sj), g_atoms.pending));
+        int64_t deadline = dfm_monotonic_ns() + 2000LL * 1000000LL;
+        while (atomic_load_explicit(&g_mock_send_count, memory_order_acquire) == sync_sends &&
+               dfm_monotonic_ns() < deadline) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        assert(atomic_load_explicit(&g_mock_send_count, memory_order_acquire) == sync_sends + 1u);
+    }
+    assert(atomic_load_explicit(&dd->live_bytes, memory_order_acquire) == 0);
+    assert_accounting_balanced(dd);
+
+    /* Dead-caller cleanup on pinned stream: queued DFM_JOB_FROM_FILE_RANGES must drop cleanly
+     * without invoking buf_upload_offset or leaking fds, ranges, or GPU memory. */
+    {
+        pthread_mutex_lock(&g_stall_lock);
+        g_stall_target_ctx = 0;
+        g_stall_active = 1;
+        g_stall_entered = 0;
+        pthread_mutex_unlock(&g_stall_lock);
+
+        uint64_t stall_sends = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        DfmGpuJob *stall_j = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        assert(stall_j != NULL);
+        enif_keep_resource(dd);
+        stall_j->kind = DFM_JOB_SYNC;
+        stall_j->dev = dd;
+        stall_j->env = enif_alloc_env();
+        stall_j->ref = mock_term(&g_mock_ref_node);
+        stall_j->u.sync.target_seq = 0;
+        assert(enif_is_identical(dfm_gpu_submit_job(denv, dd->streams[0], stall_j), g_atoms.pending));
+        assert(wait_for_stall_entered(5000) == 1);
+
+        uint64_t calls_before_dead =
+            atomic_load_explicit(&g_mock_buf_upload_offset_calls, memory_order_acquire);
+        ERL_NIF_TERM dead_res = nif_gpu_buf_from_file_ranges_dirty_io(denv, 5, d_argv);
+        assert(enif_is_identical(dead_res, g_atoms.pending));
+
+        atomic_store_explicit(&g_mock_process_alive, 0, memory_order_release);
+
+        pthread_mutex_lock(&g_stall_lock);
+        g_stall_active = 0;
+        pthread_cond_broadcast(&g_stall_cond);
+        pthread_mutex_unlock(&g_stall_lock);
+
+        int64_t deadline = dfm_monotonic_ns() + 2000LL * 1000000LL;
+        int idle = 0;
+        while (dfm_monotonic_ns() < deadline) {
+            pthread_mutex_lock(&dd->streams[0]->queue_lock);
+            idle = (dd->streams[0]->head == NULL && dd->streams[0]->worker_sleeping != 0);
+            pthread_mutex_unlock(&dd->streams[0]->queue_lock);
+            if (idle && atomic_load_explicit(&g_mock_send_count, memory_order_acquire) > stall_sends) {
+                break;
+            }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        assert(idle == 1);
+        atomic_store_explicit(&g_mock_process_alive, 1, memory_order_release);
+
+        /* Follow-up live sync guarantees the worker finished dropping the dead-caller job. */
+        uint64_t fence_sends = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        DfmGpuJob *fence_j = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        assert(fence_j != NULL);
+        enif_keep_resource(dd);
+        fence_j->kind = DFM_JOB_SYNC;
+        fence_j->dev = dd;
+        fence_j->env = enif_alloc_env();
+        fence_j->ref = mock_term(&g_mock_ref_node);
+        fence_j->u.sync.target_seq = 0;
+        assert(enif_is_identical(dfm_gpu_submit_job(denv, dd->streams[0], fence_j), g_atoms.pending));
+        deadline = dfm_monotonic_ns() + 2000LL * 1000000LL;
+        while (atomic_load_explicit(&g_mock_send_count, memory_order_acquire) == fence_sends &&
+               dfm_monotonic_ns() < deadline) {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        assert(atomic_load_explicit(&g_mock_send_count, memory_order_acquire) == fence_sends + 1u);
+        assert(atomic_load_explicit(&g_mock_buf_upload_offset_calls, memory_order_acquire) ==
+               calls_before_dead);
+        assert(atomic_load_explicit(&dd->live_bytes, memory_order_acquire) == 0);
+        assert_accounting_balanced(dd);
+    }
+
+    DfmGpuBuf *leftover_12 = take_captured_m4_out_buf();
+    if (leftover_12 != NULL) enif_release_resource(leftover_12);
+    g_mock_send_hook = NULL;
+    enif_free_env(denv);
+    destroy_mock_device(dd);
+    free(capture_big);
+    free(data_big);
+    free(data_a);
+    free(data_b);
+    unlink(file_big);
+    unlink(fifo_a);
+    unlink(sym_a);
+    unlink(file_a);
+    unlink(file_b);
+    rmdir(tmp_dir);
+    printf("PASS: test_persistent_weight_and_file_loader_safety\n");
+}
+
 int main(void) {
     (void)dfm_test_nif_init_placeholder();
     ErlNifEnv *init_env = enif_alloc_env();
@@ -5411,7 +5943,8 @@ int main(void) {
     test_cuda_uma_without_host_wrap();
     test_metal_host_wrap_probe();
     test_metal4_jit_compile_and_lifecycle_safety();
+    test_persistent_weight_and_file_loader_safety();
 
-    printf("ALL 11 DFM NIF SAFETY TESTS PASSED\n");
+    printf("ALL 12 DFM NIF SAFETY TESTS PASSED\n");
     return 0;
 }

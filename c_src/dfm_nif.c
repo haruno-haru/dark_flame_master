@@ -1,6 +1,9 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <dlfcn.h>
 #include <errno.h>
 #include <erl_nif.h>
@@ -56,6 +59,7 @@
 #include "nif/gpu_exec_m4.inc"
 #include "nif/gpu_exec_job.inc"
 #include "nif/nif_gpu_buf.inc"
+#include "nif/nif_gpu_file_loader.inc"
 #include "nif/nif_gpu_invoke.inc"
 #include "nif/nif_gpu_m4.inc"
 #include "nif/nif_gpu_jit.inc"
@@ -83,6 +87,9 @@ static ErlNifFunc nif_funcs[] = {
     {"gpu_load_kernel_async", 3, nif_gpu_load_kernel_async, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_from_binary_async", 3, nif_gpu_from_binary_async, 0},
     {"gpu_from_binary_dirty_cpu", 3, nif_gpu_from_binary_dirty_cpu, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"gpu_from_binary_persistent_async", 3, nif_gpu_from_binary_persistent_async, 0},
+    {"gpu_from_binary_persistent_dirty_cpu", 3, nif_gpu_from_binary_persistent_dirty_cpu, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"gpu_buf_from_file_ranges_dirty_io", 5, nif_gpu_buf_from_file_ranges_dirty_io, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_to_binary_async", 3, nif_gpu_to_binary_async, 0},
     {"gpu_alias", 1, nif_gpu_alias, 0},
     {"gpu_deallocate", 1, nif_gpu_deallocate, 0},

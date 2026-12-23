@@ -87,6 +87,15 @@ static void dfm_job_drop_dead_caller(DfmGpuJob *job) {
                 atomic_fetch_sub_explicit(&d->total_tracked_bytes, job->u.from_bin.ab, memory_order_release);
             }
             break;
+        case DFM_JOB_FROM_FILE_RANGES:
+            dfm_free_file_ranges_payload(
+                job->u.from_file_ranges.fds,
+                job->u.from_file_ranges.num_files,
+                job->u.from_file_ranges.ranges
+            );
+            job->u.from_file_ranges.fds = NULL;
+            job->u.from_file_ranges.ranges = NULL;
+            break;
         case DFM_JOB_TO_BINARY:
             if (job->u.to_bin.backing != NULL) {
                 pthread_mutex_lock(&d->retire_lock);

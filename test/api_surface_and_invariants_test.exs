@@ -1167,8 +1167,22 @@ defmodule DarkFlameMaster.ApiSurfaceAndInvariantsTest do
         new_pid = wait_for_new_coordinator(old_pid, 400)
         assert new_pid != old_pid
 
-        # Re-attaching the existing native GPU context must preserve user limits and restore device_api
-        {:ok, after_restart} = GPU.memory_info()
+        # Re-attaching the existing native GPU context must preserve user limits, restore
+        # device_api, and ignore invalid init-only env vars on Coordinator restart
+        prev_chunk = System.get_env("DFM_PINNED_STAGING_CHUNK_BYTES")
+
+        {:ok, after_restart} =
+          try do
+            System.put_env("DFM_PINNED_STAGING_CHUNK_BYTES", "1")
+            GPU.memory_info()
+          after
+            if is_nil(prev_chunk) do
+              System.delete_env("DFM_PINNED_STAGING_CHUNK_BYTES")
+            else
+              System.put_env("DFM_PINNED_STAGING_CHUNK_BYTES", prev_chunk)
+            end
+          end
+
         assert after_restart.memory_limit == custom_mem
         assert after_restart.cache_limit == custom_cache
         assert Coordinator.runtime_get({GPU, :device_api, 0}) == {:ok, info.api}

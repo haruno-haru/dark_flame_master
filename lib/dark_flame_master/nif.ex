@@ -175,6 +175,84 @@ defmodule DarkFlameMaster.NIF do
   @doc false
   def gpu_from_binary_dirty_cpu(_gpu_ctx, _binary, _ref), do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec gpu_from_binary_persistent(reference(), binary()) ::
+          {:ok, reference()}
+          | {:error,
+             {:oom_hard | :oom_retry, non_neg_integer()}
+             | {:kernel_error, integer()}
+             | binary()}
+  def gpu_from_binary_persistent(gpu_ctx, binary) do
+    ref = make_ref()
+
+    case gpu_from_binary_persistent_async(gpu_ctx, binary, ref) do
+      :use_dirty_cpu ->
+        case gpu_from_binary_persistent_dirty_cpu(gpu_ctx, binary, ref) do
+          :pending ->
+            receive do
+              {^ref, reply} -> reply
+            end
+
+          other ->
+            other
+        end
+
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_from_binary_persistent_async(_gpu_ctx, _binary, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc false
+  def gpu_from_binary_persistent_dirty_cpu(_gpu_ctx, _binary, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @type file_range ::
+          {binary(), non_neg_integer(), non_neg_integer(), non_neg_integer()}
+          | {binary(), non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer(),
+             non_neg_integer()}
+
+  @spec gpu_buf_from_file_ranges(
+          reference(),
+          non_neg_integer(),
+          [file_range()],
+          :persistent_weight | :default
+        ) ::
+          {:ok, reference()}
+          | {:error,
+             {:oom_hard | :oom_retry, non_neg_integer()}
+             | :invalid_range
+             | :not_regular_file
+             | :symlink_not_allowed
+             | :unexpected_eof
+             | {:errno, integer()}
+             | {:kernel_error, integer()}
+             | binary()}
+  def gpu_buf_from_file_ranges(gpu_ctx, total_bytes, ranges, alloc_mode \\ :persistent_weight) do
+    ref = make_ref()
+
+    case gpu_buf_from_file_ranges_dirty_io(gpu_ctx, total_bytes, ranges, alloc_mode, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_buf_from_file_ranges_dirty_io(_gpu_ctx, _total_bytes, _ranges, _alloc_mode, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @spec gpu_to_binary(reference(), :all | non_neg_integer()) ::
           {:ok, binary()}
           | {:error, :buffer_deallocated | {:kernel_error, integer()} | binary()}

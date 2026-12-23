@@ -236,6 +236,12 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.hit = enif_make_atom(env, "hit");
     g_atoms.miss_stored = enif_make_atom(env, "miss_stored");
     g_atoms.miss_unstored = enif_make_atom(env, "miss_unstored");
+    g_atoms.default_atom = enif_make_atom(env, "default");
+    g_atoms.persistent_weight = enif_make_atom(env, "persistent_weight");
+    g_atoms.invalid_range = enif_make_atom(env, "invalid_range");
+    g_atoms.not_regular_file = enif_make_atom(env, "not_regular_file");
+    g_atoms.symlink_not_allowed = enif_make_atom(env, "symlink_not_allowed");
+    g_atoms.unexpected_eof = enif_make_atom(env, "unexpected_eof");
 
     g_atoms.k_device_id = enif_make_atom(env, "device_id");
     g_atoms.k_device_name = enif_make_atom(env, "device_name");

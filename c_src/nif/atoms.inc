@@ -58,6 +58,12 @@ typedef struct {
     ERL_NIF_TERM hit;
     ERL_NIF_TERM miss_stored;
     ERL_NIF_TERM miss_unstored;
+    ERL_NIF_TERM default_atom;
+    ERL_NIF_TERM persistent_weight;
+    ERL_NIF_TERM invalid_range;
+    ERL_NIF_TERM not_regular_file;
+    ERL_NIF_TERM symlink_not_allowed;
+    ERL_NIF_TERM unexpected_eof;
     /* Map key atoms for counters / memory_info / device_info / dlpack_inspect / metal4_info */
     ERL_NIF_TERM k_device_id;
     ERL_NIF_TERM k_device_name;

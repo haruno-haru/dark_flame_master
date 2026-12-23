@@ -14,6 +14,9 @@ static inline int backing_can_donate(
 ) {
     if (!bk || buf_nbytes != out_size) return 0;
     if (bk->origin == DFM_BACKING_OWNED) {
+        if ((bk->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u || !bk->writable) {
+            return 0;
+        }
         return bk->alloc_bytes >= out_alloc;
     }
     if (bk->origin == DFM_BACKING_BORROWED) {
@@ -297,7 +300,12 @@ static int32_t drain_retired_stream_ex(DfmGpuStream *s, int force_sync, DfmDlpac
                     int64_t ab = b->alloc_bytes;
                     void *m4b = b->m4_buf;
                     b->m4_buf = NULL;
-                    pool_push_idle_m4(d, b->buf_addr, b->host_mem, b->slab, ab, m4b);
+                    if ((b->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u) {
+                        destroy_raw_buf_unlocked_m4(d, b->buf_addr, b->host_mem, b->slab, ab, m4b);
+                        atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+                    } else {
+                        pool_push_idle_m4(d, b->buf_addr, b->host_mem, b->slab, ab, m4b);
+                    }
                     atomic_fetch_sub_explicit(&d->pending_retire_bytes, ab, memory_order_relaxed);
                     free(b);
                 } else if (b->origin == DFM_BACKING_BORROWED) {
@@ -795,6 +803,80 @@ static uint64_t pool_acquire_buf(
     );
 }
 
+/*
+ * Allocates a standalone exact page-aligned buffer for immutable persistent weights.
+ * Never pops from d->pool and never allocates from Metal reuse slabs, preserving
+ * the exact same monotonic total_tracked_bytes / inflight_upload_bytes postcondition
+ * as pool_acquire_buf_m4().
+ */
+static uint64_t acquire_persistent_buf(
+    DfmGpuStream *s,
+    int64_t ab,
+    void **out_host_mem,
+    int *out_oom_hard,
+    DfmDlpackDeferList *defer_dlpack
+) {
+    DfmGpuDevice *d = s->dev;
+    *out_host_mem = NULL;
+    if (out_oom_hard) *out_oom_hard = 0;
+
+    int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
+    if (ab <= 0 || ab == INT64_MAX || (mem_limit > 0 && ab > mem_limit)) {
+        if (out_oom_hard) *out_oom_hard = 1;
+        return 0;
+    }
+
+    int reserved = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        pthread_mutex_lock(&d->pool_lock);
+        int over_limit = (mem_limit > 0 && add_sat_i64(tracked_total_bytes(d), ab) > mem_limit);
+        if (!over_limit) {
+            if (try_reserve_tracked_bytes(d, ab)) {
+                atomic_fetch_add_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+                reserved = 1;
+            } else if (out_oom_hard) {
+                *out_oom_hard = 1;
+            }
+        }
+        pthread_mutex_unlock(&d->pool_lock);
+        if (reserved || (out_oom_hard && *out_oom_hard) || pass == 1) {
+            break;
+        }
+        (void)reclaim_stream(s, 1, defer_dlpack);
+    }
+    if (!reserved) {
+        return 0;
+    }
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (d->supports_host_wrap) {
+            int64_t wrap_sz = align_up_i64(ab, d->page_size);
+            void *mem = NULL;
+            if (wrap_sz > 0 && wrap_sz != INT64_MAX &&
+                posix_memalign(&mem, (size_t)d->page_size, (size_t)wrap_sz) == 0 && mem != NULL) {
+                uint64_t addr = d->buf_wrap_host(s->ctx_addr, (uint64_t)(uintptr_t)mem, wrap_sz);
+                if (addr != 0) {
+                    *out_host_mem = mem;
+                    return addr;
+                }
+                free(mem);
+            }
+        } else {
+            uint64_t addr = d->buf_alloc(s->ctx_addr, ab);
+            if (addr != 0) {
+                return addr;
+            }
+        }
+        if (attempt == 0) {
+            (void)reclaim_stream(s, 1, defer_dlpack);
+        }
+    }
+
+    atomic_fetch_sub_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+    return 0;
+}
+
 static int ensure_scratch_stream_ex(
     DfmGpuStream *s,
     int64_t needed_bytes,
@@ -1077,6 +1159,7 @@ static void init_backing_ex(
     bk->dlpack_versioned = dlpack_versioned;
     atomic_init(&bk->refcount, 1);
     atomic_init(&bk->writer_stream, writer_stream);
+    bk->alloc_flags = DFM_ALLOC_DEFAULT;
     atomic_init(&bk->writer_seq, seq);
     for (int i = 0; i < DFM_MAX_STREAMS; i++) {
         atomic_init(&bk->used_seq[i], (i == writer_stream) ? seq : 0);

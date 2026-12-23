@@ -19,7 +19,7 @@ defmodule DarkFlameMaster.GPU do
     * `:unified` - explicitly requires zero-copy host-wrapped memory (errors if unsupported)
   """
 
-  alias DarkFlameMaster.{Coordinator, Hardware, NIF, Toolchain}
+  alias DarkFlameMaster.{Coordinator, Hardware, NIF, Toolchain, Types}
   alias DarkFlameMaster.GPU.OutOfMemoryError
 
   @default_fallback_cache_bytes 256 * 1024 * 1024
@@ -523,7 +523,7 @@ defmodule DarkFlameMaster.GPU do
   @spec set_memory_limit(non_neg_integer(), keyword()) :: :ok | {:error, term()}
   def set_memory_limit(limit_bytes, opts \\ [])
       when is_integer(limit_bytes) and limit_bytes >= 0 do
-    with {:ok, ctx} <- context(opts) do
+    with {:ok, ctx} <- context_for_setter(Keyword.put(opts, :gpu_memory_limit, limit_bytes)) do
       NIF.gpu_set_limits(ctx, limit_bytes, -1)
     end
   end
@@ -535,7 +535,7 @@ defmodule DarkFlameMaster.GPU do
   @spec set_cache_limit(non_neg_integer(), keyword()) :: :ok | {:error, term()}
   def set_cache_limit(limit_bytes, opts \\ [])
       when is_integer(limit_bytes) and limit_bytes >= 0 do
-    with {:ok, ctx} <- context(opts) do
+    with {:ok, ctx} <- context_for_setter(Keyword.put(opts, :gpu_cache_limit, limit_bytes)) do
       NIF.gpu_set_limits(ctx, -1, limit_bytes)
     end
   end
@@ -589,10 +589,18 @@ defmodule DarkFlameMaster.GPU do
                 "invalid :pinned_staging_chunk_bytes: #{inspect(other)}, expected an integer in 4096..67108864"
       end
 
-    with {:ok, ctx} <- context(device_id: Keyword.fetch!(opts, :device_id)) do
+    ctx_opts =
+      [device_id: Keyword.fetch!(opts, :device_id)]
+      |> maybe_put_setter_opt(:pinned_staging_threshold, threshold)
+      |> maybe_put_setter_opt(:pinned_staging_chunk_bytes, chunk)
+
+    with {:ok, ctx} <- context_for_setter(ctx_opts) do
       NIF.gpu_set_pinned_staging(ctx, threshold, chunk)
     end
   end
+
+  defp maybe_put_setter_opt(opts, _key, -1), do: opts
+  defp maybe_put_setter_opt(opts, key, val), do: Keyword.put(opts, key, val)
 
   @doc """
   Runs `fun` inside a linked ephemeral BEAM process and returns its result.
@@ -751,11 +759,71 @@ defmodule DarkFlameMaster.GPU do
     end
   end
 
+  defp context_for_setter(opts) do
+    context(opts)
+  end
+
+  defp validate_explicit_memory_policy_opts!(opts) do
+    for key <- [:gpu_memory_limit, :gpu_cache_limit, :pinned_staging_threshold] do
+      if Keyword.has_key?(opts, key) do
+        case Keyword.get(opts, key) do
+          v when v in [nil, ""] -> :ok
+          other -> validate_optional_non_neg_int_value!(other, key)
+        end
+      end
+    end
+
+    if Keyword.has_key?(opts, :pinned_staging_chunk_bytes) do
+      case Keyword.get(opts, :pinned_staging_chunk_bytes) do
+        v when v in [nil, ""] ->
+          :ok
+
+        other ->
+          chunk = validate_optional_non_neg_int_value!(other, :pinned_staging_chunk_bytes)
+
+          if chunk != -1 and (chunk < 4_096 or chunk > 67_108_864) do
+            raise ArgumentError,
+                  "invalid :pinned_staging_chunk_bytes: #{inspect(chunk)}, expected an integer in 4096..67108864"
+          end
+      end
+    end
+
+    :ok
+  end
+
+  defp check_memory_mode_compat(device_id, memory_mode, ctx_ref, host_wrap?, api) do
+    cond do
+      memory_mode == :discrete and host_wrap? ->
+        {:error,
+         "GPU context for device_id=#{device_id} is already initialized in unified memory mode"}
+
+      memory_mode == :unified and not host_wrap? ->
+        {:error,
+         "GPU context for device_id=#{device_id} is already initialized in discrete memory mode"}
+
+      true ->
+        {:ok, ctx_ref, api}
+    end
+  end
+
   defp context_with_api(opts) do
     device_id = device_id_from_opts!(opts)
     memory_mode = resolve_memory_mode(opts)
+    validate_explicit_memory_policy_opts!(opts)
 
     case Coordinator.fetch_or_store({__MODULE__, :ctx, device_id}, fn ->
+           policy_key = {__MODULE__, :policy_initialized, device_id}
+           policy_initialized? = :persistent_term.get(policy_key, false)
+
+           # Validate init-only env policy before creating a fresh C context, but skip it
+           # once initialized so Coordinator-restart `:existing` recovery is never blocked.
+           memory_policy =
+             if policy_initialized? do
+               nil
+             else
+               parse_default_memory_policy!(opts)
+             end
+
            with {:ok, rt} <- runtime_handle(opts),
                 nif_mode =
                   if(memory_mode == :auto,
@@ -763,7 +831,18 @@ defmodule DarkFlameMaster.GPU do
                     else: memory_mode
                   ),
                 {:ok, ctx_ref, status} <- NIF.gpu_init_runtime(rt, device_id, nif_mode) do
+             unless policy_initialized? do
+               :persistent_term.put(policy_key, true)
+             end
+
              info = NIF.gpu_memory_info(ctx_ref)
+
+             # Apply default memory limits ONLY when the C context is newly created.
+             # On Coordinator restart (`:existing`), preserve any user-configured limits.
+             if status == :created do
+               policy = memory_policy || parse_default_memory_policy!(opts)
+               apply_default_memory_policy(ctx_ref, info, policy)
+             end
 
              api =
                case info do
@@ -773,12 +852,6 @@ defmodule DarkFlameMaster.GPU do
 
              if is_binary(api) and api != "" do
                Coordinator.runtime_put({__MODULE__, :device_api, device_id}, api)
-             end
-
-             # Apply default memory limits ONLY when the C context is newly created.
-             # On Coordinator restart (`:existing`), preserve any user-configured limits.
-             if status == :created do
-               apply_default_memory_policy(ctx_ref, info, opts)
              end
 
              host_wrap? =
@@ -794,18 +867,7 @@ defmodule DarkFlameMaster.GPU do
            end
          end) do
       {:ok, ctx_ref, host_wrap?, api} ->
-        cond do
-          memory_mode == :discrete and host_wrap? ->
-            {:error,
-             "GPU context for device_id=#{device_id} is already initialized in unified memory mode"}
-
-          memory_mode == :unified and not host_wrap? ->
-            {:error,
-             "GPU context for device_id=#{device_id} is already initialized in discrete memory mode"}
-
-          true ->
-            {:ok, ctx_ref, api}
-        end
+        check_memory_mode_compat(device_id, memory_mode, ctx_ref, host_wrap?, api)
 
       error ->
         error
@@ -827,8 +889,116 @@ defmodule DarkFlameMaster.GPU do
   @doc false
   @spec from_binary(binary(), keyword()) :: {:ok, reference()} | {:error, term()}
   def from_binary(bin, opts \\ []) when is_binary(bin) do
+    alloc_mode = Keyword.get(opts, :alloc_mode, :default)
+
+    unless alloc_mode in [:default, :persistent_weight] do
+      raise ArgumentError,
+            "invalid :alloc_mode #{inspect(alloc_mode)}, expected :default or :persistent_weight"
+    end
+
     with {:ok, ctx} <- context(opts) do
-      with_oom_recovery(ctx, fn -> NIF.gpu_from_binary(ctx, bin) end)
+      case alloc_mode do
+        :default ->
+          with_oom_recovery(ctx, fn -> NIF.gpu_from_binary(ctx, bin) end)
+
+        :persistent_weight ->
+          with_oom_recovery(ctx, fn -> NIF.gpu_from_binary_persistent(ctx, bin) end)
+      end
+    end
+  end
+
+  @doc false
+  @spec buf_from_file_ranges(non_neg_integer(), [NIF.file_range()], keyword()) ::
+          {:ok, reference()} | {:error, term()}
+  def buf_from_file_ranges(total_bytes, ranges, opts \\ [])
+      when is_integer(total_bytes) and total_bytes >= 0 and is_list(ranges) and is_list(opts) do
+    alloc_mode = Keyword.get(opts, :alloc_mode, :persistent_weight)
+
+    unless alloc_mode in [:persistent_weight, :default] do
+      raise ArgumentError,
+            "invalid :alloc_mode #{inspect(alloc_mode)}, expected :persistent_weight or :default"
+    end
+
+    with {:ok, ctx} <- context(opts) do
+      with_oom_recovery(ctx, fn ->
+        NIF.gpu_buf_from_file_ranges(ctx, total_bytes, ranges, alloc_mode)
+      end)
+    end
+  end
+
+  @doc """
+  Streams one or more contiguous or strided file ranges directly into page-aligned
+  GPU storage and returns an `Nx.Tensor` backed by `DarkFlameMaster.Backend`.
+
+  Each range entry is either:
+
+    * `{path, file_offset, dst_offset, byte_len}` for a contiguous slice, or
+    * `{path, file_offset, dst_offset, row_bytes, dst_stride, row_count}` for a
+      strided multi-row scatter (e.g. rank-3 axis-1 weight concatenation).
+
+  Symlinks and non-regular files are rejected by the NIF; callers reading through
+  symlinked checkpoint directories must resolve canonical regular file paths first.
+  """
+  @spec from_file_ranges(Nx.Type.t(), tuple(), [NIF.file_range()], keyword()) ::
+          {:ok, Nx.Tensor.t()} | {:error, term()}
+  def from_file_ranges(type, shape, ranges, opts \\ [])
+      when is_tuple(shape) and is_list(ranges) and is_list(opts) do
+    norm_type = Nx.Type.normalize!(type)
+    Types.validate_target_type!(norm_type, :gpu)
+
+    dims = Tuple.to_list(shape)
+
+    unless Enum.all?(dims, &(is_integer(&1) and &1 >= 0)) do
+      raise ArgumentError,
+            "invalid shape #{inspect(shape)}, expected a tuple of non-negative integers"
+    end
+
+    names =
+      case Keyword.get(opts, :names) do
+        nil ->
+          List.duplicate(nil, tuple_size(shape))
+
+        list when is_list(list) and length(list) == tuple_size(shape) ->
+          list
+
+        other ->
+          raise ArgumentError,
+                "invalid :names #{inspect(other)}, expected a list of length #{tuple_size(shape)}"
+      end
+
+    device_id = device_id_from_opts!(opts)
+    elem_count = Enum.reduce(dims, 1, &*/2)
+    total_bytes = elem_count * Types.byte_width(norm_type)
+
+    with {:ok, ref} <- buf_from_file_ranges(total_bytes, ranges, opts) do
+      backend_data =
+        struct!(DarkFlameMaster.Backend, ref: ref, device: :gpu, device_id: device_id)
+
+      {:ok,
+       %Nx.Tensor{
+         type: norm_type,
+         shape: shape,
+         names: names,
+         data: backend_data,
+         donatable?: false
+       }}
+    end
+  end
+
+  @doc """
+  Same as `from_file_ranges/4`, raising on failure.
+  """
+  @spec from_file_ranges!(Nx.Type.t(), tuple(), [NIF.file_range()], keyword()) :: Nx.Tensor.t()
+  def from_file_ranges!(type, shape, ranges, opts \\ []) do
+    case from_file_ranges(type, shape, ranges, opts) do
+      {:ok, tensor} ->
+        tensor
+
+      {:error, %OutOfMemoryError{} = err} ->
+        raise err
+
+      {:error, reason} ->
+        raise RuntimeError, "GPU file-range load failed: #{inspect(reason)}"
     end
   end
 
@@ -1041,7 +1211,9 @@ defmodule DarkFlameMaster.GPU do
 
     case {force? or is_map(aot_ctx), Coordinator.cache_get(fast_key)} do
       {false, {:ok, %{ref: ref} = entry}} when is_reference(ref) ->
-        {:ok, %{entry | cached: true}}
+        with {:ok, _ctx, _api} <- context_with_api(opts) do
+          {:ok, %{entry | cached: true}}
+        end
 
       _ ->
         compile_opts = Keyword.put(opts, :device, :gpu)
@@ -1154,29 +1326,101 @@ defmodule DarkFlameMaster.GPU do
     Toolchain.compile_shared_lib(runtime_source(opts), cpu_runtime_compile_opts(opts))
   end
 
-  ## Private Helpers
+  @doc false
+  @spec validate_memory_opts!(keyword(), boolean()) :: :auto | :discrete | :unified
+  def validate_memory_opts!(opts, include_env? \\ true) when is_list(opts) do
+    mode =
+      cond do
+        include_env? ->
+          resolve_memory_mode(opts)
 
-  defp resolve_memory_mode(opts) do
-    case Toolchain.config_value(opts, :gpu_memory_mode, "DFM_GPU_MEMORY_MODE", :auto) do
-      mode when mode in [:discrete, "discrete"] ->
-        :discrete
+        Keyword.has_key?(opts, :gpu_memory_mode) ->
+          case Keyword.get(opts, :gpu_memory_mode) do
+            v when v in [nil, ""] -> :auto
+            other -> validate_memory_mode_value!(other)
+          end
 
-      mode when mode in [:unified, "unified"] ->
-        :unified
+        true ->
+          :auto
+      end
 
-      mode when mode in [:auto, "auto"] ->
-        :auto
+    check_init_env? = include_env? and not policy_initialized_for_opts?(opts)
 
-      other ->
-        raise ArgumentError,
-              "invalid :gpu_memory_mode: #{inspect(other)}, expected :auto, :discrete, or :unified"
+    if check_init_env? do
+      _ = parse_optional_non_neg_int(opts, :gpu_memory_limit, "DFM_GPU_MEMORY_LIMIT")
+      _ = parse_optional_non_neg_int(opts, :gpu_cache_limit, "DFM_GPU_CACHE_LIMIT")
+    else
+      if Keyword.has_key?(opts, :gpu_memory_limit) do
+        case Keyword.get(opts, :gpu_memory_limit) do
+          v when v in [nil, ""] -> :ok
+          other -> validate_optional_non_neg_int_value!(other, :gpu_memory_limit)
+        end
+      end
+
+      if Keyword.has_key?(opts, :gpu_cache_limit) do
+        case Keyword.get(opts, :gpu_cache_limit) do
+          v when v in [nil, ""] -> :ok
+          other -> validate_optional_non_neg_int_value!(other, :gpu_cache_limit)
+        end
+      end
+    end
+
+    mode
+  end
+
+  defp policy_initialized_for_opts?(opts) do
+    case Keyword.get(opts, :device_id, 0) do
+      device_id when is_integer(device_id) and device_id >= 0 ->
+        :persistent_term.get({__MODULE__, :policy_initialized, device_id}, false)
+
+      _ ->
+        false
     end
   end
 
-  defp apply_default_memory_policy(ctx_ref, info, opts) do
+  ## Private Helpers
+
+  defp resolve_memory_mode(opts) do
+    opts
+    |> Toolchain.config_value(:gpu_memory_mode, "DFM_GPU_MEMORY_MODE", :auto)
+    |> validate_memory_mode_value!()
+  end
+
+  defp validate_memory_mode_value!(mode) when mode in [:discrete, "discrete"], do: :discrete
+  defp validate_memory_mode_value!(mode) when mode in [:unified, "unified"], do: :unified
+  defp validate_memory_mode_value!(mode) when mode in [:auto, "auto"], do: :auto
+
+  defp validate_memory_mode_value!(other) do
+    raise ArgumentError,
+          "invalid :gpu_memory_mode: #{inspect(other)}, expected :auto, :discrete, or :unified"
+  end
+
+  defp parse_default_memory_policy!(opts) do
+    mem_limit = parse_optional_non_neg_int(opts, :gpu_memory_limit, "DFM_GPU_MEMORY_LIMIT")
+    cache_limit = parse_optional_non_neg_int(opts, :gpu_cache_limit, "DFM_GPU_CACHE_LIMIT")
+
+    thresh =
+      parse_optional_non_neg_int(opts, :pinned_staging_threshold, "DFM_PINNED_STAGING_THRESHOLD")
+
+    chunk =
+      parse_optional_non_neg_int(
+        opts,
+        :pinned_staging_chunk_bytes,
+        "DFM_PINNED_STAGING_CHUNK_BYTES"
+      )
+
+    if chunk != -1 and (chunk < 4_096 or chunk > 67_108_864) do
+      raise ArgumentError,
+            "invalid :pinned_staging_chunk_bytes: #{inspect(chunk)}, expected an integer in 4096..67108864"
+    end
+
+    {mem_limit, cache_limit, thresh, chunk}
+  end
+
+  defp apply_default_memory_policy(ctx_ref, info, {raw_mem_limit, raw_cache_limit, thresh, chunk}) do
     mem_limit =
-      case Toolchain.config_value(opts, :gpu_memory_limit, nil, nil) do
-        v when is_integer(v) and v >= 0 ->
+      case raw_mem_limit do
+        v when v >= 0 ->
           v
 
         _ ->
@@ -1189,8 +1433,8 @@ defmodule DarkFlameMaster.GPU do
       end
 
     cache_limit =
-      case Toolchain.config_value(opts, :gpu_cache_limit, nil, nil) do
-        v when is_integer(v) and v >= 0 ->
+      case raw_cache_limit do
+        v when v >= 0 ->
           v
 
         _ ->
@@ -1203,46 +1447,36 @@ defmodule DarkFlameMaster.GPU do
 
     NIF.gpu_set_limits(ctx_ref, mem_limit, cache_limit)
 
-    thresh =
-      parse_optional_non_neg_int(opts, :pinned_staging_threshold, "DFM_PINNED_STAGING_THRESHOLD")
-
-    chunk =
-      parse_optional_non_neg_int(
-        opts,
-        :pinned_staging_chunk_bytes,
-        "DFM_PINNED_STAGING_CHUNK_BYTES"
-      )
-
     if thresh != -1 or chunk != -1 do
-      if chunk != -1 and (chunk < 4_096 or chunk > 67_108_864) do
-        raise ArgumentError,
-              "invalid :pinned_staging_chunk_bytes: #{inspect(chunk)}, expected an integer in 4096..67108864"
-      end
-
       NIF.gpu_set_pinned_staging(ctx_ref, thresh, chunk)
     end
   end
 
   defp parse_optional_non_neg_int(opts, key, env_var) do
-    case Toolchain.config_value(opts, key, env_var, nil) do
-      nil ->
-        -1
+    opts
+    |> Toolchain.config_value(key, env_var, nil)
+    |> validate_optional_non_neg_int_value!(key)
+  end
 
-      v when is_integer(v) and v >= 0 ->
+  defp validate_optional_non_neg_int_value!(nil, _key), do: -1
+
+  defp validate_optional_non_neg_int_value!(v, _key)
+       when is_integer(v) and v >= 0 and v <= 0x7FFF_FFFF_FFFF_FFFF do
+    v
+  end
+
+  defp validate_optional_non_neg_int_value!(s, key) when is_binary(s) do
+    case Integer.parse(String.trim(s)) do
+      {v, ""} when v >= 0 and v <= 0x7FFF_FFFF_FFFF_FFFF ->
         v
 
-      s when is_binary(s) ->
-        case Integer.parse(String.trim(s)) do
-          {v, ""} when v >= 0 ->
-            v
-
-          _ ->
-            raise ArgumentError, "invalid #{key}: #{inspect(s)}, expected a non-negative integer"
-        end
-
-      other ->
-        raise ArgumentError, "invalid #{key}: #{inspect(other)}, expected a non-negative integer"
+      _ ->
+        raise ArgumentError, "invalid #{key}: #{inspect(s)}, expected a non-negative integer"
     end
+  end
+
+  defp validate_optional_non_neg_int_value!(other, key) do
+    raise ArgumentError, "invalid #{key}: #{inspect(other)}, expected a non-negative integer"
   end
 
   defp device_id_from_opts!(opts) do

@@ -73,10 +73,25 @@ defmodule DarkFlameMaster.Segmented do
         norm_opts
       )
 
+    gpu_upload_opts =
+      if device == :gpu do
+        Keyword.take(norm_opts, [
+          :device_id,
+          :gpu_memory_mode,
+          :gpu_memory_limit,
+          :gpu_cache_limit,
+          :pinned_staging_threshold,
+          :pinned_staging_chunk_bytes
+        ])
+      else
+        []
+      end
+
     plan = %{
       segmented?: true,
       device: device,
       device_id: device_id,
+      gpu_upload_opts: gpu_upload_opts,
       output_backend: output_backend,
       embedded_tensors: embedded_tensors,
       param_inputs: param_inputs,
@@ -122,6 +137,8 @@ defmodule DarkFlameMaster.Segmented do
     Process.put(kept_key, %{})
 
     try do
+      upload_opts = Map.get(exec_plan, :gpu_upload_opts, device_id: exec_plan.device_id)
+
       env =
         Enum.reduce(exec_plan.param_inputs, exec_plan.embedded_tensors, fn %{
                                                                              node_id: nid,
@@ -129,7 +146,16 @@ defmodule DarkFlameMaster.Segmented do
                                                                            },
                                                                            acc ->
           raw = elem(param_tensors, pidx)
-          dev_t = ensure_param_on_device!(raw, exec_plan.device, exec_plan.device_id, owner_key)
+
+          dev_t =
+            ensure_param_on_device!(
+              raw,
+              exec_plan.device,
+              exec_plan.device_id,
+              upload_opts,
+              owner_key
+            )
+
           Map.put(acc, nid, dev_t)
         end)
 
@@ -563,19 +589,36 @@ defmodule DarkFlameMaster.Segmented do
         {%{tmpl | shape: sh}, rest}
       end)
 
-    unless Nx.compatible?(expected_template, result) do
+    compatible? =
+      Nx.with_default_backend(Nx.BinaryBackend, fn ->
+        Nx.compatible?(expected_template, result)
+      end)
+
+    unless compatible? do
       raise ArgumentError,
             "expected the runtime_call function to match the given output template #{inspect(expected_template)}, got: #{inspect(result)}"
     end
 
     res_leaves = Composite.flatten_list([result])
+    upload_opts = Map.get(plan, :gpu_upload_opts, device_id: plan.device_id)
 
     Enum.zip(st.outputs, res_leaves)
     |> Enum.reduce(env, fn {oid, leaf}, acc ->
-      tensor_leaf = if is_struct(leaf, Nx.Tensor), do: leaf, else: Nx.to_tensor(leaf)
+      tensor_leaf =
+        if is_struct(leaf, Nx.Tensor) do
+          leaf
+        else
+          Nx.with_default_backend(Nx.BinaryBackend, fn -> Nx.to_tensor(leaf) end)
+        end
 
       dev_leaf =
-        ensure_runtime_call_output_on_device!(tensor_leaf, plan.device, plan.device_id, owner_key)
+        ensure_runtime_call_output_on_device!(
+          tensor_leaf,
+          plan.device,
+          plan.device_id,
+          upload_opts,
+          owner_key
+        )
 
       Map.put(acc, oid, %{dev_leaf | donatable?: false})
     end)
@@ -763,6 +806,7 @@ defmodule DarkFlameMaster.Segmented do
          %Nx.Tensor{vectorized_axes: [], data: %Backend{device: :gpu, device_id: did}} = t,
          :gpu,
          did,
+         _upload_opts,
          _owner_key
        ) do
     t
@@ -772,16 +816,17 @@ defmodule DarkFlameMaster.Segmented do
          %Nx.Tensor{data: %Backend{device: :gpu, device_id: other_id}},
          :gpu,
          did,
+         _upload_opts,
          _owner_key
        ) do
     raise ArgumentError,
           "GPU tensor on device #{other_id} cannot be passed to a kernel compiled for device #{did}"
   end
 
-  defp ensure_param_on_device!(%Nx.Tensor{} = t, :gpu, did, owner_key) do
+  defp ensure_param_on_device!(%Nx.Tensor{} = t, :gpu, did, upload_opts, owner_key) do
     bin = Dynamic.tensor_to_binary(t)
 
-    case GPU.from_binary(bin, device_id: did) do
+    case GPU.from_binary(bin, upload_opts) do
       {:ok, ref} ->
         track_owned(owner_key, ref)
         %{t | data: %Backend{ref: ref, device: :gpu, device_id: did}, donatable?: false}
@@ -798,12 +843,13 @@ defmodule DarkFlameMaster.Segmented do
          %Nx.Tensor{vectorized_axes: [], data: %Backend{device: :cpu}} = t,
          :cpu,
          _did,
+         _upload_opts,
          _owner_key
        ) do
     t
   end
 
-  defp ensure_param_on_device!(%Nx.Tensor{} = t, :cpu, _did, _owner_key) do
+  defp ensure_param_on_device!(%Nx.Tensor{} = t, :cpu, _did, _upload_opts, _owner_key) do
     bin = Dynamic.tensor_to_binary(t)
     %{t | data: %Backend{ref: bin, device: :cpu, device_id: nil}, donatable?: false}
   end
@@ -813,6 +859,7 @@ defmodule DarkFlameMaster.Segmented do
            t,
          :gpu,
          did,
+         _upload_opts,
          owner_key
        ) do
     # Alias the callback-returned GPU buffer so we hold an independent refcounted handle
@@ -822,10 +869,10 @@ defmodule DarkFlameMaster.Segmented do
     %{t | data: %Backend{ref: aliased_ref, device: :gpu, device_id: did}, donatable?: false}
   end
 
-  defp ensure_runtime_call_output_on_device!(%Nx.Tensor{} = t, :gpu, did, owner_key) do
+  defp ensure_runtime_call_output_on_device!(%Nx.Tensor{} = t, :gpu, did, upload_opts, owner_key) do
     bin = Dynamic.tensor_to_binary(t)
 
-    case GPU.from_binary(bin, device_id: did) do
+    case GPU.from_binary(bin, upload_opts) do
       {:ok, ref} ->
         track_owned(owner_key, ref)
         %{t | data: %Backend{ref: ref, device: :gpu, device_id: did}, donatable?: false}
@@ -842,12 +889,19 @@ defmodule DarkFlameMaster.Segmented do
          %Nx.Tensor{vectorized_axes: [], data: %Backend{device: :cpu}} = t,
          :cpu,
          _did,
+         _upload_opts,
          _owner_key
        ) do
     %{t | donatable?: false}
   end
 
-  defp ensure_runtime_call_output_on_device!(%Nx.Tensor{} = t, :cpu, _did, _owner_key) do
+  defp ensure_runtime_call_output_on_device!(
+         %Nx.Tensor{} = t,
+         :cpu,
+         _did,
+         _upload_opts,
+         _owner_key
+       ) do
     bin = Dynamic.tensor_to_binary(t)
     %{t | data: %Backend{ref: bin, device: :cpu, device_id: nil}, donatable?: false}
   end

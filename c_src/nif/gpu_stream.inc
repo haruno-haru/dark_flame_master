@@ -7,6 +7,16 @@ static void dfm_gpu_exec_job(DfmGpuStream *s, DfmGpuJob *job, ErlNifEnv *inline_
 static void dfm_gpu_stream_request_stop_ex(DfmGpuStream *s, int atexit_mode);
 static void dfm_gpu_stream_request_stop(DfmGpuStream *s);
 static int dfm_gpu_stream_wait_stop_ms(DfmGpuStream *s, int timeout_ms);
+static void dfm_free_file_ranges_payload(int *fds, uint32_t num_files, DfmFileRange *ranges);
+static int dfm_pread_exact(int fd, uint8_t *dst, uint64_t len, uint64_t off, int *out_errno, int *out_eof);
+static int dfm_pread_ranges_to_mem(
+    const int *fds,
+    const DfmFileRange *ranges,
+    uint32_t num_ranges,
+    uint8_t *dst,
+    int *out_errno,
+    int *out_eof
+);
 
 static void *dfm_gpu_stream_worker(void *arg) {
     DfmGpuStream *s = (DfmGpuStream *)arg;
@@ -330,6 +340,14 @@ static ERL_NIF_TERM dfm_gpu_submit_job(ErlNifEnv *caller_env, DfmGpuStream *s, D
                     atomic_fetch_sub_explicit(&job->dev->total_tracked_bytes,
                                               job->u.from_bin.ab, memory_order_release);
                 }
+            } else if (job->kind == DFM_JOB_FROM_FILE_RANGES) {
+                dfm_free_file_ranges_payload(
+                    job->u.from_file_ranges.fds,
+                    job->u.from_file_ranges.num_files,
+                    job->u.from_file_ranges.ranges
+                );
+                job->u.from_file_ranges.fds = NULL;
+                job->u.from_file_ranges.ranges = NULL;
             } else if (job->kind == DFM_JOB_TO_BINARY && job->u.to_bin.backing != NULL) {
                 pthread_mutex_lock(&job->dev->retire_lock);
                 backing_unref_locked(job->dev, job->u.to_bin.backing);
@@ -400,12 +418,14 @@ static ERL_NIF_TERM dfm_gpu_submit_job(ErlNifEnv *caller_env, DfmGpuStream *s, D
      */
     int64_t mem_limit = atomic_load_explicit(&s->dev->memory_limit, memory_order_relaxed);
     if (mem_limit > 0 &&
-        (job->kind == DFM_JOB_FROM_BINARY || job->kind == DFM_JOB_INVOKE ||
-         job->kind == DFM_JOB_METAL4 ||
+        (job->kind == DFM_JOB_FROM_BINARY || job->kind == DFM_JOB_FROM_FILE_RANGES ||
+         job->kind == DFM_JOB_INVOKE || job->kind == DFM_JOB_METAL4 ||
          job->kind == DFM_JOB_FROM_POINTER || job->kind == DFM_JOB_FROM_DLPACK)) {
         int64_t est_alloc = 0;
         if (job->kind == DFM_JOB_FROM_BINARY) {
             est_alloc = job->u.from_bin.inflight_accounted ? 0 : job->u.from_bin.ab;
+        } else if (job->kind == DFM_JOB_FROM_FILE_RANGES) {
+            est_alloc = job->u.from_file_ranges.ab;
         } else if (job->kind == DFM_JOB_INVOKE || job->kind == DFM_JOB_METAL4) {
             est_alloc = job->u.invoke.retry_needed;
         } else if (job->kind == DFM_JOB_FROM_POINTER) {

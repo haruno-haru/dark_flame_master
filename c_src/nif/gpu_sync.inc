@@ -72,6 +72,18 @@ static int64_t align_up_i64(int64_t val, int64_t align) {
     return add_sat_i64(val, align - rem);
 }
 
+/* Exact OS page-aligned allocation size for immutable persistent weight buffers. */
+static int64_t persistent_weight_alloc_bytes(DfmGpuDevice *d, int64_t nbytes) {
+    if (nbytes <= 0) return 0;
+    int64_t page = (d->page_size > 0) ? d->page_size : 4096;
+    if (!d->supports_host_wrap && page < 4096) {
+        page = 4096;
+    }
+    int64_t ab = align_up_i64(nbytes, page);
+    if (ab <= 0 || ab == INT64_MAX) return INT64_MAX;
+    return ab;
+}
+
 static inline DfmGpuBuf *dfm_alloc_gpu_buf_res(void) {
     DfmGpuBuf *b = (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf));
     if (b != NULL) {

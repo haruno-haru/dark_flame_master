@@ -4,7 +4,12 @@
 
 /* ---------------- Persistent GPU Buffer & Governance NIFs ---------------- */
 
-static ERL_NIF_TERM nif_gpu_from_binary_async(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+static ERL_NIF_TERM dfm_gpu_from_binary_async_impl(
+    ErlNifEnv *env,
+    int argc,
+    const ERL_NIF_TERM argv[],
+    uint32_t alloc_flags
+) {
     if (argc != 3) return enif_make_badarg(env);
     DfmGpuDevice *d = NULL;
     ErlNifBinary bin;
@@ -27,7 +32,10 @@ static ERL_NIF_TERM nif_gpu_from_binary_async(ErlNifEnv *env, int argc, const ER
         return enif_make_tuple2(env, g_atoms.ok, term);
     }
 
-    int64_t ab = quantize_alloc_bytes(d, (int64_t)bin.size);
+    int is_persistent = ((alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u);
+    int64_t ab = is_persistent
+        ? persistent_weight_alloc_bytes(d, (int64_t)bin.size)
+        : quantize_alloc_bytes(d, (int64_t)bin.size);
     int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
     if (ab <= 0 || ab == INT64_MAX || (mem_limit > 0 && ab > mem_limit)) {
         return make_oom_error(env, 1, ab);
@@ -57,15 +65,29 @@ static ERL_NIF_TERM nif_gpu_from_binary_async(ErlNifEnv *env, int argc, const ER
     job->u.from_bin.bin_term = enif_make_copy(jenv, argv[1]);
     job->u.from_bin.nbytes = (int64_t)bin.size;
     job->u.from_bin.ab = ab;
+    job->u.from_bin.alloc_flags = alloc_flags;
 
     return dfm_gpu_submit_job(env, d->streams[0], job);
+}
+
+static ERL_NIF_TERM nif_gpu_from_binary_async(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    return dfm_gpu_from_binary_async_impl(env, argc, argv, DFM_ALLOC_DEFAULT);
+}
+
+static ERL_NIF_TERM nif_gpu_from_binary_persistent_async(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    return dfm_gpu_from_binary_async_impl(env, argc, argv, DFM_ALLOC_PERSISTENT_WEIGHT);
 }
 
 /*
  * DirtyCpu helper for unified memory uploads > 1 MB: performs posix_memalign + memcpy on DirtyCpu
  * so neither DirtyIo nor Stream 0 is stalled by multi-megabyte host copies.
  */
-static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+static ERL_NIF_TERM dfm_gpu_from_binary_dirty_cpu_impl(
+    ErlNifEnv *env,
+    int argc,
+    const ERL_NIF_TERM argv[],
+    uint32_t alloc_flags
+) {
     if (argc != 3) return enif_make_badarg(env);
     DfmGpuDevice *d = NULL;
     ErlNifBinary bin;
@@ -87,7 +109,10 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
         return enif_make_tuple2(env, g_atoms.ok, term);
     }
 
-    int64_t ab = quantize_alloc_bytes(d, (int64_t)bin.size);
+    int is_persistent = ((alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u);
+    int64_t ab = is_persistent
+        ? persistent_weight_alloc_bytes(d, (int64_t)bin.size)
+        : quantize_alloc_bytes(d, (int64_t)bin.size);
     int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
     if (ab <= 0 || ab == INT64_MAX || (mem_limit > 0 && ab > mem_limit)) {
         return make_oom_error(env, 1, ab);
@@ -100,18 +125,20 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
          * from d->pool so the pool-hit fast path is 100% infallible under host OOM and
          * never needs to return or destroy a GPU buffer from a DirtyCpu thread.
          */
-        DfmGpuBacking *pre_bk = (DfmGpuBacking *)malloc(sizeof(DfmGpuBacking));
-        DfmGpuBuf *pre_b = pre_bk
+        DfmGpuBacking *pre_bk = is_persistent ? NULL : (DfmGpuBacking *)malloc(sizeof(DfmGpuBacking));
+        DfmGpuBuf *pre_b = (!is_persistent && pre_bk)
             ? dfm_alloc_gpu_buf_res()
             : NULL;
-        if (!pre_bk || !pre_b) {
+        if (!is_persistent && (!pre_bk || !pre_b)) {
             free(pre_bk);
             return make_error_binary(env, "out of memory");
         }
-        pre_b->dev = NULL;
-        pre_b->backing = NULL;
-        pre_b->nbytes = 0;
-        pre_b->deallocated = 1;
+        if (pre_b) {
+            pre_b->dev = NULL;
+            pre_b->backing = NULL;
+            pre_b->nbytes = 0;
+            pre_b->deallocated = 1;
+        }
 
         uint64_t popped_addr = 0;
         void *popped_host = NULL;
@@ -126,7 +153,7 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
         int inflight_reserved = 0;
 
         pthread_mutex_lock(&d->pool_lock);
-        if (mem_limit == 0 || tracked_total_bytes(d) <= mem_limit) {
+        if (!is_persistent && (mem_limit == 0 || tracked_total_bytes(d) <= mem_limit)) {
             for (int i = d->pool_count - 1; i >= 0; i--) {
                 if (d->pool[i].alloc_bytes == ab && d->pool[i].host_mem != NULL) {
                     popped_addr = d->pool[i].buf_addr;
@@ -146,7 +173,7 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
         if (popped_addr == 0) {
             if (mem_limit > 0 && add_sat_i64(tracked_total_bytes(d), ab) > mem_limit) {
                 over_budget = 1;
-            } else if (d->use_metal_slabs && ab <= d->slab_max_bytes) {
+            } else if (!is_persistent && d->use_metal_slabs && ab <= d->slab_max_bytes) {
                 if (try_reserve_tracked_bytes(d, ab)) {
                     reserved_span = slab_reserve_span_locked(d, ab, &res_slab, &res_off, &res_host);
                     if (!reserved_span) {
@@ -193,7 +220,7 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
 
         /* Pool miss: release pre-allocated host wrappers outside pool_lock. */
         free(pre_bk);
-        enif_release_resource(pre_b);
+        if (pre_b) enif_release_resource(pre_b);
 
         if (reserved_span) {
             memcpy(res_host, bin.data, bin.size);
@@ -220,6 +247,7 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
             job->u.from_bin.slab_offset = res_off;
             job->u.from_bin.host_mem = res_host;
             job->u.from_bin.inflight_accounted = 1;
+            job->u.from_bin.alloc_flags = alloc_flags;
             return dfm_gpu_submit_job(env, d->streams[0], job);
         }
 
@@ -249,16 +277,20 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
                 job->u.from_bin.host_mem = base;
                 job->u.from_bin.host_cap = new_slab_cap;
                 job->u.from_bin.inflight_accounted = 1;
+                job->u.from_bin.alloc_flags = alloc_flags;
                 return dfm_gpu_submit_job(env, d->streams[0], job);
             }
         }
 
-        if (!over_budget && (!d->use_metal_slabs || ab > d->slab_max_bytes)) {
+        if (!over_budget && (is_persistent || !d->use_metal_slabs || ab > d->slab_max_bytes)) {
             int64_t wrap_sz = align_up_i64(ab, d->page_size);
             void *mem = NULL;
             if (wrap_sz > 0 && wrap_sz != INT64_MAX &&
                 posix_memalign(&mem, (size_t)d->page_size, (size_t)wrap_sz) == 0 && mem != NULL) {
                 memcpy(mem, bin.data, bin.size);
+                if (wrap_sz > (int64_t)bin.size) {
+                    memset((uint8_t *)mem + bin.size, 0, (size_t)(wrap_sz - (int64_t)bin.size));
+                }
                 DfmGpuJob *job = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
                 ErlNifEnv *jenv = job ? enif_alloc_env() : NULL;
                 if (!job || !jenv) {
@@ -281,6 +313,7 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
                 job->u.from_bin.host_mem = mem;
                 job->u.from_bin.host_cap = wrap_sz;
                 job->u.from_bin.inflight_accounted = 1;
+                job->u.from_bin.alloc_flags = alloc_flags;
                 return dfm_gpu_submit_job(env, d->streams[0], job);
             }
         }
@@ -310,7 +343,20 @@ static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, cons
     job->u.from_bin.bin_term = enif_make_copy(jenv, argv[1]);
     job->u.from_bin.nbytes = (int64_t)bin.size;
     job->u.from_bin.ab = ab;
+    job->u.from_bin.alloc_flags = alloc_flags;
     return dfm_gpu_submit_job(env, d->streams[0], job);
+}
+
+static ERL_NIF_TERM nif_gpu_from_binary_dirty_cpu(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    return dfm_gpu_from_binary_dirty_cpu_impl(env, argc, argv, DFM_ALLOC_DEFAULT);
+}
+
+static ERL_NIF_TERM nif_gpu_from_binary_persistent_dirty_cpu(
+    ErlNifEnv *env,
+    int argc,
+    const ERL_NIF_TERM argv[]
+) {
+    return dfm_gpu_from_binary_dirty_cpu_impl(env, argc, argv, DFM_ALLOC_PERSISTENT_WEIGHT);
 }
 
 /*

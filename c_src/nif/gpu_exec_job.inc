@@ -89,6 +89,8 @@ static void dfm_gpu_exec_job(
         case DFM_JOB_FROM_BINARY: {
             int64_t nbytes = job->u.from_bin.nbytes;
             int64_t ab = job->u.from_bin.ab;
+            uint32_t alloc_flags = job->u.from_bin.alloc_flags;
+            int is_persistent = ((alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u);
             int accounted = job->u.from_bin.inflight_accounted;
             int64_t extra_budget = accounted ? 0 : ab;
             void *host_mem = NULL;
@@ -105,6 +107,9 @@ static void dfm_gpu_exec_job(
                 ErlNifBinary bin = {0};
                 if (!enif_inspect_binary(job->env, job->u.from_bin.bin_term, &bin)) {
                     rc = -1;
+                } else if (is_persistent) {
+                    buf_addr = acquire_persistent_buf(s, ab, &host_mem, &oom_hard, defer_dlpack);
+                    if (buf_addr != 0) accounted = 1;
                 } else {
                     buf_addr = pool_acquire_buf(s, ab, 0, 1, &host_mem, &slab, &oom_hard, defer_dlpack);
                     if (buf_addr != 0) accounted = 1;
@@ -112,6 +117,9 @@ static void dfm_gpu_exec_job(
                 if (buf_addr != 0) {
                     if (host_mem != NULL) {
                         memcpy(host_mem, bin.data, bin.size);
+                        if (is_persistent && ab > (int64_t)bin.size) {
+                            memset((uint8_t *)host_mem + bin.size, 0, (size_t)(ab - (int64_t)bin.size));
+                        }
                     } else {
                         int used_direct = 0;
                         int must_bounce = (!separate_env && inline_env == NULL) ? 1 : 0;
@@ -120,7 +128,12 @@ static void dfm_gpu_exec_job(
                             must_bounce, NULL, &used_direct, &host_oom
                         );
                         if (host_oom) {
-                            pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                            if (is_persistent) {
+                                destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, ab);
+                                atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+                            } else {
+                                pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                            }
                             buf_addr = 0;
                             rc = 0;
                         } else if (rc != 0) {
@@ -129,10 +142,20 @@ static void dfm_gpu_exec_job(
                                           ? 1
                                           : (gpu_sync_stream(s) == 0);
                             if (sync_ok) {
-                                pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                                if (is_persistent) {
+                                    destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, ab);
+                                    atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+                                } else {
+                                    pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                                }
                             } else {
                                 uint64_t qseq = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
+                                DfmGpuBacking *prev_head = s->pending_retire;
                                 retire_or_quarantine_inflight_buf(s, buf_addr, host_mem, slab, ab, qseq);
+                                if (is_persistent && s->pending_retire != prev_head && s->pending_retire != NULL) {
+                                    s->pending_retire->alloc_flags = alloc_flags;
+                                    s->pending_retire->writable = 0;
+                                }
                                 accounted = 0;
                                 if (used_direct && job->env != NULL) {
                                     stream_defer_or_quarantine_host_owner(s, DFM_HOST_OWNER_ENV, job->env, qseq);
@@ -282,11 +305,23 @@ static void dfm_gpu_exec_job(
                     if (accounted) {
                         atomic_fetch_sub_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
                     }
-                    DfmGpuBacking *bk = make_backing(d, buf_addr, host_mem, slab, ab, s->stream_id, seq);
+                    DfmGpuBacking *bk = make_backing_ex(
+                        d, buf_addr, host_mem, slab, ab,
+                        DFM_BACKING_OWNED, is_persistent ? 0 : 1,
+                        NULL, 0, s->stream_id, seq
+                    );
+                    if (bk != NULL) {
+                        bk->alloc_flags = alloc_flags;
+                    }
                     DfmGpuBuf *b = bk ? dfm_alloc_gpu_buf_res() : NULL;
                     if (!bk || !b) {
                         free(bk);
-                        pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                        if (is_persistent) {
+                            destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, ab);
+                            atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+                        } else {
+                            pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                        }
                         atomic_fetch_sub_explicit(&d->live_bytes, ab, memory_order_relaxed);
                         reply_val = make_error_binary(reply_env, "out of memory");
                     } else {
@@ -299,6 +334,255 @@ static void dfm_gpu_exec_job(
                         enif_release_resource(b);
                         reply_val = enif_make_tuple2(reply_env, g_atoms.ok, term);
                     }
+                }
+            }
+            break;
+        }
+
+        case DFM_JOB_FROM_FILE_RANGES: {
+            int64_t total_bytes = job->u.from_file_ranges.total_bytes;
+            int64_t ab = job->u.from_file_ranges.ab;
+            uint32_t alloc_flags = job->u.from_file_ranges.alloc_flags;
+            int is_persistent = ((alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u);
+            int fully_covered = job->u.from_file_ranges.fully_covered;
+            int *fds = job->u.from_file_ranges.fds;
+            uint32_t num_files = job->u.from_file_ranges.num_files;
+            DfmFileRange *ranges = job->u.from_file_ranges.ranges;
+            uint32_t num_ranges = job->u.from_file_ranges.num_ranges;
+
+            void *host_mem = NULL;
+            DfmMetalSlab *slab = NULL;
+            uint64_t buf_addr = 0;
+            int oom_hard = 0;
+            int host_oom = 0;
+            int io_errno = 0;
+            int io_eof = 0;
+            int32_t rc = 0;
+
+            (void)drain_retired_stream_ex(s, 0, defer_dlpack);
+
+            if (is_persistent) {
+                buf_addr = acquire_persistent_buf(s, ab, &host_mem, &oom_hard, defer_dlpack);
+            } else {
+                buf_addr = pool_acquire_buf(s, ab, 0, 1, &host_mem, &slab, &oom_hard, defer_dlpack);
+            }
+
+            if (buf_addr != 0) {
+                if (host_mem != NULL) {
+                    if (!fully_covered && total_bytes > 0) {
+                        memset(host_mem, 0, (size_t)total_bytes);
+                    }
+                    if (!dfm_pread_ranges_to_mem(fds, ranges, num_ranges, (uint8_t *)host_mem, &io_errno, &io_eof)) {
+                        if (is_persistent) {
+                            destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, ab);
+                            atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+                        } else {
+                            pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                        }
+                        atomic_fetch_sub_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+                        buf_addr = 0;
+                    } else if (ab > total_bytes) {
+                        memset((uint8_t *)host_mem + total_bytes, 0, (size_t)(ab - total_bytes));
+                    }
+                } else if (d->buf_upload_offset != NULL) {
+                    int64_t chunk_cap = (total_bytes < DFM_FILE_LOAD_CHUNK_BYTES)
+                        ? total_bytes
+                        : (int64_t)DFM_FILE_LOAD_CHUNK_BYTES;
+                    if (chunk_cap <= 0) chunk_cap = 1;
+                    uint8_t *chunk = (uint8_t *)malloc((size_t)chunk_cap);
+                    int chunk_deferred = 0;
+                    if (!chunk) {
+                        host_oom = 1;
+                    } else {
+                        if (!fully_covered && total_bytes > 0) {
+                            memset(chunk, 0, (size_t)chunk_cap);
+                            int64_t off = 0;
+                            while (off < total_bytes && rc == 0) {
+                                int64_t rem = total_bytes - off;
+                                int64_t n = (rem < chunk_cap) ? rem : chunk_cap;
+                                uint64_t seq = atomic_fetch_add_explicit(&s->submitted_seq, 1, memory_order_relaxed) + 1;
+                                rc = d->buf_upload_offset(
+                                    s->ctx_addr, buf_addr, off, (uint64_t)(uintptr_t)chunk, n, 1
+                                );
+                                if (rc == 0) {
+                                    dfm_stream_set_completed_and_retired(s, seq);
+                                }
+                                off += n;
+                            }
+                        }
+                        for (uint32_t i = 0; i < num_ranges && rc == 0 && io_errno == 0 && !io_eof; i++) {
+                            const DfmFileRange *r = &ranges[i];
+                            if (r->row_bytes == 0 || r->row_count == 0) continue;
+                            int fd = fds[r->file_idx];
+                            if (r->row_count == 1 || r->row_bytes == r->dst_stride) {
+                                uint64_t rem_total = r->row_bytes * r->row_count;
+                                uint64_t cur_src = r->file_offset;
+                                uint64_t cur_dst = r->dst_offset;
+                                while (rem_total > 0 && rc == 0) {
+                                    uint64_t n = (rem_total < (uint64_t)chunk_cap) ? rem_total : (uint64_t)chunk_cap;
+                                    if (!dfm_pread_exact(fd, chunk, n, cur_src, &io_errno, &io_eof)) {
+                                        break;
+                                    }
+                                    uint64_t seq = atomic_fetch_add_explicit(&s->submitted_seq, 1, memory_order_relaxed) + 1;
+                                    rc = d->buf_upload_offset(
+                                        s->ctx_addr, buf_addr, (int64_t)cur_dst,
+                                        (uint64_t)(uintptr_t)chunk, (int64_t)n, 1
+                                    );
+                                    if (rc == 0) {
+                                        dfm_stream_set_completed_and_retired(s, seq);
+                                    }
+                                    cur_src += n;
+                                    cur_dst += n;
+                                    rem_total -= n;
+                                }
+                            } else {
+                                for (uint64_t row = 0; row < r->row_count && rc == 0 && io_errno == 0 && !io_eof; row++) {
+                                    uint64_t rem_row = r->row_bytes;
+                                    uint64_t cur_src = r->file_offset + row * r->row_bytes;
+                                    uint64_t cur_dst = r->dst_offset + row * r->dst_stride;
+                                    while (rem_row > 0 && rc == 0) {
+                                        uint64_t n = (rem_row < (uint64_t)chunk_cap) ? rem_row : (uint64_t)chunk_cap;
+                                        if (!dfm_pread_exact(fd, chunk, n, cur_src, &io_errno, &io_eof)) {
+                                            break;
+                                        }
+                                        uint64_t seq = atomic_fetch_add_explicit(&s->submitted_seq, 1, memory_order_relaxed) + 1;
+                                        rc = d->buf_upload_offset(
+                                            s->ctx_addr, buf_addr, (int64_t)cur_dst,
+                                            (uint64_t)(uintptr_t)chunk, (int64_t)n, 1
+                                        );
+                                        if (rc == 0) {
+                                            dfm_stream_set_completed_and_retired(s, seq);
+                                        }
+                                        cur_src += n;
+                                        cur_dst += n;
+                                        rem_row -= n;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (host_oom || io_errno != 0 || io_eof || rc != 0) {
+                        int sync_ok = (atomic_load_explicit(&s->submitted_seq, memory_order_relaxed) ==
+                                       atomic_load_explicit(&s->completed_seq, memory_order_relaxed))
+                                      ? 1
+                                      : (gpu_sync_stream(s) == 0);
+                        if (sync_ok) {
+                            if (is_persistent) {
+                                destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, ab);
+                                atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+                            } else {
+                                pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                            }
+                            atomic_fetch_sub_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+                        } else {
+                            uint64_t qseq = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
+                            DfmGpuBacking *prev_head = s->pending_retire;
+                            retire_or_quarantine_inflight_buf(s, buf_addr, host_mem, slab, ab, qseq);
+                            if (is_persistent && s->pending_retire != prev_head && s->pending_retire != NULL) {
+                                s->pending_retire->alloc_flags = alloc_flags;
+                                s->pending_retire->writable = 0;
+                            }
+                            if (chunk != NULL) {
+                                stream_defer_or_quarantine_host_owner(s, DFM_HOST_OWNER_MALLOC, chunk, qseq);
+                                chunk_deferred = 1;
+                            }
+                        }
+                        buf_addr = 0;
+                    }
+                    if (!chunk_deferred) {
+                        free(chunk);
+                    }
+                } else {
+                    uint8_t *stage = (uint8_t *)malloc((size_t)(total_bytes > 0 ? total_bytes : 1));
+                    if (!stage) {
+                        host_oom = 1;
+                    } else {
+                        if (!fully_covered && total_bytes > 0) {
+                            memset(stage, 0, (size_t)total_bytes);
+                        }
+                        if (dfm_pread_ranges_to_mem(fds, ranges, num_ranges, stage, &io_errno, &io_eof)) {
+                            int ul_oom = 0;
+                            rc = gpu_upload_staged(s, buf_addr, stage, total_bytes, 1, 1, NULL, NULL, &ul_oom);
+                            if (ul_oom) {
+                                host_oom = 1;
+                                rc = 0;
+                            }
+                        }
+                        free(stage);
+                    }
+                    if (host_oom || io_errno != 0 || io_eof || rc != 0) {
+                        int sync_ok = (atomic_load_explicit(&s->submitted_seq, memory_order_relaxed) ==
+                                       atomic_load_explicit(&s->completed_seq, memory_order_relaxed))
+                                      ? 1
+                                      : (gpu_sync_stream(s) == 0);
+                        if (sync_ok) {
+                            if (is_persistent) {
+                                destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, ab);
+                                atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+                            } else {
+                                pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                            }
+                            atomic_fetch_sub_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+                        } else {
+                            uint64_t qseq = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
+                            DfmGpuBacking *prev_head = s->pending_retire;
+                            retire_or_quarantine_inflight_buf(s, buf_addr, host_mem, slab, ab, qseq);
+                            if (is_persistent && s->pending_retire != prev_head && s->pending_retire != NULL) {
+                                s->pending_retire->alloc_flags = alloc_flags;
+                                s->pending_retire->writable = 0;
+                            }
+                        }
+                        buf_addr = 0;
+                    }
+                }
+            }
+
+            dfm_free_file_ranges_payload(fds, num_files, ranges);
+            job->u.from_file_ranges.fds = NULL;
+            job->u.from_file_ranges.ranges = NULL;
+
+            if (host_oom) {
+                reply_val = make_error_binary(reply_env, "out of memory");
+            } else if (io_eof) {
+                reply_val = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.unexpected_eof);
+            } else if (io_errno != 0) {
+                reply_val = make_error_tagged(reply_env, g_atoms.errno_atom, enif_make_int(reply_env, io_errno));
+            } else if (rc != 0) {
+                reply_val = make_error_tagged(reply_env, g_atoms.kernel_error, enif_make_int(reply_env, rc));
+            } else if (buf_addr == 0) {
+                reply_val = make_oom_error(reply_env, oom_hard, ab);
+            } else {
+                uint64_t seq = atomic_load_explicit(&s->completed_seq, memory_order_relaxed);
+                commit_backing_telemetry(d, ab);
+                atomic_fetch_sub_explicit(&d->inflight_upload_bytes, ab, memory_order_relaxed);
+                DfmGpuBacking *bk = make_backing_ex(
+                    d, buf_addr, host_mem, slab, ab,
+                    DFM_BACKING_OWNED, is_persistent ? 0 : 1,
+                    NULL, 0, s->stream_id, seq
+                );
+                if (bk != NULL) {
+                    bk->alloc_flags = alloc_flags;
+                }
+                DfmGpuBuf *b = bk ? dfm_alloc_gpu_buf_res() : NULL;
+                if (!bk || !b) {
+                    free(bk);
+                    if (is_persistent) {
+                        destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, ab);
+                        atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
+                    } else {
+                        pool_push_idle(d, buf_addr, host_mem, slab, ab);
+                    }
+                    atomic_fetch_sub_explicit(&d->live_bytes, ab, memory_order_relaxed);
+                    reply_val = make_error_binary(reply_env, "out of memory");
+                } else {
+                    enif_keep_resource(d);
+                    b->dev = d;
+                    b->backing = bk;
+                    b->nbytes = total_bytes;
+                    b->deallocated = 0;
+                    ERL_NIF_TERM term = enif_make_resource(reply_env, b);
+                    enif_release_resource(b);
+                    reply_val = enif_make_tuple2(reply_env, g_atoms.ok, term);
                 }
             }
             break;

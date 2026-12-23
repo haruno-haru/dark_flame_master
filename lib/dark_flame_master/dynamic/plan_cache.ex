@@ -57,33 +57,41 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
       end
     end
 
-    with {:ok, fun_key} <- jit_fun_key(key_fun),
-         {:ok, vars_key} <- build_vars_cache_key(vars) do
-      cache_key = {:dfm_defn_plan, fun_key, vars_key, Opts.cache_opts_key(plan_opts)}
-      forced_marker = {:dfm_defn_forced, cache_key}
+    plan =
+      with {:ok, fun_key} <- jit_fun_key(key_fun),
+           {:ok, vars_key} <- build_vars_cache_key(vars) do
+        cache_key = {:dfm_defn_plan, fun_key, vars_key, Opts.cache_opts_key(plan_opts)}
+        forced_marker = {:dfm_defn_forced, cache_key}
 
-      if force? and Coordinator.cache_get(forced_marker) == :miss do
-        Coordinator.cache_force_refresh(cache_key, fn ->
-          plan = compile_now.(plan_opts)
+        if force? and Coordinator.cache_get(forced_marker) == :miss do
+          Coordinator.cache_force_refresh(cache_key, fn ->
+            plan = compile_now.(plan_opts)
 
-          if Map.get(plan, :cache_plan?, true) do
-            Coordinator.cache_put(forced_marker, true)
-            {:store, plan}
-          else
-            {:skip, plan}
-          end
-        end)
+            if Map.get(plan, :cache_plan?, true) do
+              Coordinator.cache_put(forced_marker, true)
+              {:store, strip_unkeyed_gpu_upload_opts(plan)}
+            else
+              {:skip, plan}
+            end
+          end)
+        else
+          normal_opts = Keyword.put(plan_opts, :force, false)
+
+          Coordinator.cache_fetch_or_store(cache_key, fn ->
+            plan = compile_now.(normal_opts)
+
+            if Map.get(plan, :cache_plan?, true) do
+              {:store, strip_unkeyed_gpu_upload_opts(plan)}
+            else
+              {:skip, plan}
+            end
+          end)
+        end
       else
-        normal_opts = Keyword.put(plan_opts, :force, false)
-
-        Coordinator.cache_fetch_or_store(cache_key, fn ->
-          plan = compile_now.(normal_opts)
-          if Map.get(plan, :cache_plan?, true), do: {:store, plan}, else: {:skip, plan}
-        end)
+        _ -> compile_uncached.()
       end
-    else
-      _ -> compile_uncached.()
-    end
+
+    maybe_apply_call_gpu_upload_opts(plan, norm_opts)
   end
 
   @doc false
@@ -98,6 +106,8 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
         do_force?,
         runtime_hooks
       ) do
+    plan = maybe_apply_call_gpu_upload_opts(plan, call_opts)
+
     if dyn_map != %{} and Map.get(plan, :domain_guards, []) != [] do
       {param_tensors, dims_tuple} =
         Schema.extract_and_validate_runtime_args!(plan.schema, runtime_args)
@@ -123,6 +133,7 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
               cache_opts,
               do_force?
             )
+            |> maybe_apply_call_gpu_upload_opts(call_opts)
 
           Dynamic.execute_plan(static_plan, runtime_args, runtime_hooks)
 
@@ -133,6 +144,107 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
       Dynamic.execute_plan(plan, runtime_args, runtime_hooks)
     end
   end
+
+  @unkeyed_gpu_memory_opt_keys [
+    :gpu_memory_limit,
+    :gpu_cache_limit,
+    :pinned_staging_threshold,
+    :pinned_staging_chunk_bytes
+  ]
+
+  @doc false
+  def maybe_apply_call_gpu_upload_opts(%{segmented?: true, device: :gpu} = plan, call_opts)
+      when is_list(call_opts) do
+    upload_opts = build_call_gpu_upload_opts(plan.device_id, call_opts)
+
+    plan
+    |> Map.put(:gpu_upload_opts, upload_opts)
+    |> Map.update(
+      :root_scope,
+      nil,
+      &map_scope_plans(&1, fn sub -> maybe_apply_call_gpu_upload_opts(sub, call_opts) end)
+    )
+  end
+
+  def maybe_apply_call_gpu_upload_opts(%{device: :gpu, metal4_plan: _} = plan, call_opts)
+      when is_list(call_opts) do
+    upload_opts = build_call_gpu_upload_opts(plan.device_id, call_opts)
+    Map.put(plan, :gpu_upload_opts, upload_opts)
+  end
+
+  def maybe_apply_call_gpu_upload_opts(plan, _call_opts), do: plan
+
+  @doc false
+  def strip_unkeyed_gpu_upload_opts(%{segmented?: true, device: :gpu} = plan) do
+    base = Map.get(plan, :gpu_upload_opts, device_id: plan.device_id)
+    cleaned = Keyword.take(base, [:device_id, :gpu_memory_mode])
+
+    plan
+    |> Map.put(:gpu_upload_opts, cleaned)
+    |> Map.update(:root_scope, nil, fn scope ->
+      map_scope_plans(scope, &strip_unkeyed_gpu_upload_opts/1)
+    end)
+  end
+
+  def strip_unkeyed_gpu_upload_opts(%{device: :gpu, metal4_plan: _} = plan) do
+    base = Map.get(plan, :gpu_upload_opts, device_id: plan.device_id)
+    cleaned = Keyword.take(base, [:device_id, :gpu_memory_mode])
+
+    plan
+    |> Map.put(:gpu_upload_opts, cleaned)
+    |> Map.update(:fallback_ref, nil, &strip_fallback_ref_unkeyed_opts/1)
+  end
+
+  def strip_unkeyed_gpu_upload_opts(plan), do: plan
+
+  defp build_call_gpu_upload_opts(device_id, call_opts) do
+    [device_id: device_id] ++
+      Keyword.take(call_opts, [:gpu_memory_mode | @unkeyed_gpu_memory_opt_keys])
+  end
+
+  defp strip_fallback_ref_unkeyed_opts({tag, a, fb_opts}) when is_list(fb_opts) do
+    {tag, a, Keyword.drop(fb_opts, @unkeyed_gpu_memory_opt_keys)}
+  end
+
+  defp strip_fallback_ref_unkeyed_opts({tag, a, fb_opts, b}) when is_list(fb_opts) do
+    {tag, a, Keyword.drop(fb_opts, @unkeyed_gpu_memory_opt_keys), b}
+  end
+
+  defp strip_fallback_ref_unkeyed_opts(other), do: other
+
+  defp map_scope_plans(%{steps: steps} = scope, fun) when is_list(steps) do
+    %{scope | steps: Enum.map(steps, &map_step_plans(&1, fun))}
+  end
+
+  defp map_scope_plans(other, _fun), do: other
+
+  defp map_step_plans({:mojo_segment, %{plan: sub_plan} = seg}, fun) do
+    {:mojo_segment, %{seg | plan: fun.(sub_plan)}}
+  end
+
+  defp map_step_plans({:cond_host, %{clauses: clauses, else_plan: else_plan} = st}, fun) do
+    mapped_clauses =
+      Enum.map(clauses, fn c ->
+        %{
+          c
+          | pred_plan: map_scope_plans(c.pred_plan, fun),
+            branch_plan: map_scope_plans(c.branch_plan, fun)
+        }
+      end)
+
+    {:cond_host, %{st | clauses: mapped_clauses, else_plan: map_scope_plans(else_plan, fun)}}
+  end
+
+  defp map_step_plans({:while_host, %{cond_plan: cond_plan, body_plan: body_plan} = st}, fun) do
+    {:while_host,
+     %{
+       st
+       | cond_plan: map_scope_plans(cond_plan, fun),
+         body_plan: map_scope_plans(body_plan, fun)
+     }}
+  end
+
+  defp map_step_plans(other, _fun), do: other
 
   ## JIT Caching Helpers
 
@@ -192,7 +304,11 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
           plan =
             Dynamic.compile_plan_normalized(fun, template_args, plan_opts, true, cache_spec?)
 
-          if Map.get(plan, :cache_plan?, true), do: {:store, plan}, else: {:skip, plan}
+          if Map.get(plan, :cache_plan?, true) do
+            {:store, strip_unkeyed_gpu_upload_opts(plan)}
+          else
+            {:skip, plan}
+          end
         catch
           :throw, {:dfm_linalg_aspect_straddle, _op, _m, _n} ->
             {:skip, :dfm_linalg_aspect_straddle}
@@ -201,7 +317,11 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
         plan =
           Dynamic.compile_plan_normalized(fun, template_args, plan_opts, false, cache_spec?)
 
-        if Map.get(plan, :cache_plan?, true), do: {:store, plan}, else: {:skip, plan}
+        if Map.get(plan, :cache_plan?, true) do
+          {:store, strip_unkeyed_gpu_upload_opts(plan)}
+        else
+          {:skip, plan}
+        end
       end
     end
 

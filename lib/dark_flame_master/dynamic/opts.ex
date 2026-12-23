@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.Dynamic.Opts do
   @moduledoc false
 
-  alias DarkFlameMaster.{Backend, Toolchain}
+  alias DarkFlameMaster.{Backend, GPU, Toolchain}
 
   @compile_opt_keys [
     :device,
@@ -196,6 +196,14 @@ defmodule DarkFlameMaster.Dynamic.Opts do
             "invalid :__poison_cpu_workspace__ option #{inspect(Keyword.get(opts, :__poison_cpu_workspace__))}; expected a boolean"
     end
 
+    if Keyword.has_key?(opts, :alloc_mode) and
+         Keyword.get(opts, :alloc_mode) not in [:default, :persistent_weight] do
+      raise ArgumentError,
+            "invalid :alloc_mode option #{inspect(Keyword.get(opts, :alloc_mode))}; expected :default or :persistent_weight"
+    end
+
+    gpu_memory_mode = GPU.validate_memory_opts!(opts, device == :gpu)
+
     norm_triple = Toolchain.validate_target_triple!(Keyword.get(opts, :target_triple))
     spec_cpu_class = Toolchain.classify_target_cpu_strict!(Keyword.get(opts, :target_cpu))
     _ = Toolchain.validate_target_features!(Keyword.get(opts, :target_features))
@@ -244,6 +252,7 @@ defmodule DarkFlameMaster.Dynamic.Opts do
       |> Keyword.put(:allow_tf32, allow_tf32?)
       |> Keyword.put(:metal4_native, metal4_native)
       |> Keyword.put(:gpu_jit, gpu_jit)
+      |> Keyword.put(:gpu_memory_mode, gpu_memory_mode)
       |> Keyword.put(:force, force?)
       |> Keyword.put(:hooks, hooks)
 
@@ -280,6 +289,14 @@ defmodule DarkFlameMaster.Dynamic.Opts do
       Keyword.fetch!(norm_opts, :allow_tf32),
       Keyword.get(norm_opts, :metal4_native, :auto),
       Keyword.get(norm_opts, :gpu_jit, :auto),
+      if(Keyword.fetch!(norm_opts, :device) == :gpu,
+        do: Keyword.get(norm_opts, :gpu_memory_mode, :auto),
+        else: :auto
+      ),
+      if(Keyword.fetch!(norm_opts, :device) == :gpu,
+        do: Keyword.get(norm_opts, :alloc_mode, :default),
+        else: :default
+      ),
       Keyword.get(norm_opts, :cuda_graph, true),
       Keyword.get(norm_opts, :__poison_cpu_workspace__, false),
       active_hook_names(Keyword.get(norm_opts, :hooks, %{})),

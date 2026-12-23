@@ -89,6 +89,7 @@ typedef struct DfmGpuBacking {
     int dlpack_versioned;
     _Atomic int32_t refcount;
     _Atomic int32_t writer_stream;
+    uint32_t alloc_flags;   /* DFM_ALLOC_DEFAULT or DFM_ALLOC_PERSISTENT_WEIGHT */
     _Atomic uint64_t writer_seq;
     _Atomic uint64_t used_seq[DFM_MAX_STREAMS];
     struct DfmGpuBacking *next;
@@ -416,6 +417,16 @@ typedef enum {
     DFM_FROM_BIN_NEW_SLAB = 3
 } DfmFromBinSubmode;
 
+typedef struct {
+    uint32_t file_idx;
+    uint32_t reserved;
+    uint64_t file_offset;
+    uint64_t dst_offset;
+    uint64_t row_bytes;
+    uint64_t dst_stride;
+    uint64_t row_count;
+} DfmFileRange;
+
 typedef enum {
     DFM_JOB_LOAD_KERNEL_INIT = 0,
     DFM_JOB_FROM_BINARY = 1,
@@ -431,7 +442,8 @@ typedef enum {
     DFM_JOB_TO_DLPACK = 11,
     DFM_JOB_FROM_DLPACK = 12,
     DFM_JOB_METAL4 = 13,
-    DFM_JOB_RESET_M4 = 14
+    DFM_JOB_RESET_M4 = 14,
+    DFM_JOB_FROM_FILE_RANGES = 15
 } DfmGpuJobKind;
 
 struct DfmGpuJob {
@@ -462,7 +474,19 @@ struct DfmGpuJob {
             DfmMetalSlab *slab;
             int64_t slab_offset;
             int inflight_accounted;
+            uint32_t alloc_flags;
         } from_bin;
+
+        struct {
+            int64_t total_bytes;
+            int64_t ab;
+            uint32_t alloc_flags;
+            int fully_covered;
+            int *fds;
+            uint32_t num_files;
+            DfmFileRange *ranges;
+            uint32_t num_ranges;
+        } from_file_ranges;
 
         struct {
             DfmGpuBacking *backing;
@@ -565,7 +589,7 @@ static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
  * DfmMetalSlab, DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  16u
+#define DFM_NIF_STATE_ABI  17u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -722,8 +746,8 @@ typedef struct {
     DfmRtState *rt;
 } DfmNifPriv;
 
-/* Compile-time ABI v16 layout & constant pins (portable across LP64 targets). */
-_Static_assert(DFM_NIF_STATE_ABI == 16u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
+/* Compile-time ABI v17 layout & constant pins (portable across LP64 targets). */
+_Static_assert(DFM_NIF_STATE_ABI == 17u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
 _Static_assert(DFM_MAX_STREAMS == 8, "DFM_MAX_STREAMS changes DfmGpuDevice/Backing/Kernel ABI");
 _Static_assert(DFM_DEFERRED_INLINE_CAP == 16, "DFM_DEFERRED_INLINE_CAP changes DfmGpuDevice ABI");
 _Static_assert(DFM_POOL_WAKE_SLOTS == 64, "DFM_POOL_WAKE_SLOTS changes DfmCpuPool ABI");
@@ -770,6 +794,7 @@ _Static_assert(sizeof(DfmMetalSlab) == 56, "DfmMetalSlab 64-bit ABI size mismatc
 _Static_assert(sizeof(DfmGpuKernel) == 104, "DfmGpuKernel 64-bit ABI size mismatch");
 _Static_assert(sizeof(DfmGpuJitKernel) == 400, "DfmGpuJitKernel 64-bit ABI size mismatch");
 _Static_assert(sizeof(DfmGpuBacking) == 168, "DfmGpuBacking 64-bit ABI size mismatch");
+_Static_assert(offsetof(DfmGpuBacking, alloc_flags) == 68, "DfmGpuBacking.alloc_flags 64-bit offset mismatch");
 _Static_assert(sizeof(DfmPendingHostOwner) == 32, "DfmPendingHostOwner 64-bit ABI size mismatch");
 #endif
 
