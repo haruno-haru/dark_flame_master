@@ -328,7 +328,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
         String.contains?(launches_blob, "WARP_SIZE")
 
     cuda_graph? =
-      cuda_graph_opt? and not apple_fb? and not apple_m5_mma? and
+      cuda_graph_opt? and not apple_gpu? and not apple_fb? and not apple_m5_mma? and
         cuda_graph_eligible?(graph, launch_stmts, compiler_launches_blob)
 
     uses_accel_arch? =
@@ -16184,15 +16184,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp apple_gpu_target?(opts, apple_fb?, apple_m5_mma?) do
-    case DarkFlameMaster.Toolchain.config_value(
-           opts,
-           :target_accelerator,
-           "DFM_TARGET_ACCELERATOR"
-         ) do
+    case DarkFlameMaster.Toolchain.explicit_target_accelerator(opts) do
       accel when is_binary(accel) ->
         Regex.match?(~r/\b(?:apple|metal)/i, accel)
 
-      _ ->
+      nil ->
         apple_fb? or apple_m5_mma? or :os.type() == {:unix, :darwin}
     end
   end
@@ -18793,7 +18789,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   defp emit_linalg_gemm_2d_fused(
          st,
          all_nodes,
-         %{apple_fb?: apple_fb?, allow_tf32?: allow_tf32?} = cg_ctx
+         %{apple_fb?: apple_fb?, apple_gpu?: apple_gpu?, allow_tf32?: allow_tf32?} = cg_ctx
        ) do
     dot = st.dot
     {m, k} = dot.lhs_shape
@@ -18815,7 +18811,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
     else
       {base_kernel, base_launch} =
         if apple_fb? or (not allow_tf32? and dot.type == {:f, 32}) or
-             (:os.type() == {:unix, :darwin} and captured_ids != []) do
+             (apple_gpu? and captured_ids != []) do
           dot_plan = %{
             m: m,
             n: n,

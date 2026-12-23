@@ -8380,15 +8380,36 @@ defmodule DarkFlameMaster.Toolchain do
   defp handle_missing_mojo(reason, :warn), do: {:warn, reason}
   defp handle_missing_mojo(reason, :raise), do: {:error, reason}
 
+  @doc false
+  @spec explicit_target_accelerator(keyword()) :: String.t() | nil
+  def explicit_target_accelerator(opts \\ []) do
+    with :miss <- trimmed_nonblank(Keyword.get(opts, :target_accelerator)),
+         :miss <- trimmed_nonblank(Application.get_env(:dark_flame_master, :target_accelerator)),
+         :miss <- trimmed_nonblank(System.get_env("DFM_TARGET_ACCELERATOR")) do
+      nil
+    else
+      {:ok, val} -> val
+    end
+  end
+
+  defp trimmed_nonblank(val) when is_binary(val) do
+    case String.trim(val) do
+      "" -> :miss
+      trimmed -> {:ok, trimmed}
+    end
+  end
+
+  defp trimmed_nonblank(_), do: :miss
+
   @spec target_accelerator(:cpu | :gpu, String.t(), keyword()) :: String.t() | nil
   def target_accelerator(:cpu, _mojo, _opts), do: nil
 
   def target_accelerator(:gpu, mojo, opts) do
-    case config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR") do
+    case explicit_target_accelerator(opts) do
       val when is_binary(val) ->
         val
 
-      _ ->
+      nil ->
         case :os.type() do
           {:unix, :darwin} -> resolve_darwin_fallback_accelerator(mojo)
           _ -> nil
@@ -8398,8 +8419,15 @@ defmodule DarkFlameMaster.Toolchain do
 
   @spec apple_fallback_gpu?(keyword()) :: boolean()
   def apple_fallback_gpu?(opts \\ []) do
-    case :os.type() do
-      {:unix, :darwin} ->
+    cond do
+      Keyword.has_key?(opts, :apple_fallback_gpu) and
+          not is_nil(Keyword.get(opts, :apple_fallback_gpu)) ->
+        Keyword.get(opts, :apple_fallback_gpu) == true
+
+      is_binary(explicit_target_accelerator(opts)) ->
+        false
+
+      :os.type() == {:unix, :darwin} ->
         case find_mojo(opts) do
           {:ok, mojo} ->
             resolve_darwin_fallback_accelerator(mojo) != nil
@@ -8411,7 +8439,7 @@ defmodule DarkFlameMaster.Toolchain do
             end
         end
 
-      _ ->
+      true ->
         false
     end
   end
@@ -8419,13 +8447,15 @@ defmodule DarkFlameMaster.Toolchain do
   @doc false
   @spec apple_metal4_mma_gpu?(keyword()) :: boolean()
   def apple_metal4_mma_gpu?(opts \\ []) do
+    accel = explicit_target_accelerator(opts)
+
     cond do
-      Keyword.has_key?(opts, :apple_metal4_mma) ->
+      Keyword.has_key?(opts, :apple_metal4_mma) and
+          not is_nil(Keyword.get(opts, :apple_metal4_mma)) ->
         Keyword.get(opts, :apple_metal4_mma) == true
 
-      is_binary(config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")) ->
-        accel = config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")
-        Regex.match?(~r/\bapple-m([5-9]|\d{2,})-metal4\b/, accel)
+      is_binary(accel) ->
+        apple_metal4_mma_accel?(accel)
 
       :os.type() == {:unix, :darwin} ->
         if apple_fallback_gpu?(opts) do
@@ -8448,6 +8478,10 @@ defmodule DarkFlameMaster.Toolchain do
     end
   end
 
+  defp apple_metal4_mma_accel?(accel) when is_binary(accel) do
+    Regex.match?(~r/\bapple[-:]m([5-9]|\d{2,})-metal4\b|\bapplegpu_g17s\b/i, accel)
+  end
+
   defp env_disables_cuda_w4_mma? do
     case System.get_env("DFM_CUDA_W4_MMA") do
       val when is_binary(val) ->
@@ -8461,19 +8495,23 @@ defmodule DarkFlameMaster.Toolchain do
   @doc false
   @spec cuda_sm80_mma_gpu?(keyword()) :: boolean()
   def cuda_sm80_mma_gpu?(opts \\ []) do
+    accel = explicit_target_accelerator(opts)
+
     cond do
       Keyword.has_key?(opts, :cuda_w4_mma) and not is_nil(Keyword.get(opts, :cuda_w4_mma)) ->
         Keyword.get(opts, :cuda_w4_mma) == true
+
+      Keyword.get(opts, :apple_metal4_mma) == true ->
+        false
+
+      is_binary(accel) ->
+        not env_disables_cuda_w4_mma?() and nvidia_sm80_plus_accel?(accel)
 
       apple_metal4_mma_gpu?(opts) or apple_fallback_gpu?(opts) ->
         false
 
       env_disables_cuda_w4_mma?() ->
         false
-
-      is_binary(config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")) ->
-        accel = config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")
-        nvidia_sm80_plus_accel?(accel)
 
       :os.type() == {:unix, :linux} ->
         host_supports_cuda_sm80_mma?()
@@ -8486,122 +8524,100 @@ defmodule DarkFlameMaster.Toolchain do
   @doc false
   @spec cuda_sm90_gpu?(keyword()) :: boolean()
   def cuda_sm90_gpu?(opts \\ []) do
-    cond do
-      apple_metal4_mma_gpu?(opts) or apple_fallback_gpu?(opts) ->
-        false
-
-      is_binary(config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")) ->
-        accel = config_value(opts, :target_accelerator, "DFM_TARGET_ACCELERATOR")
+    case explicit_target_accelerator(opts) do
+      accel when is_binary(accel) ->
         nvidia_sm90_accel?(accel)
 
-      :os.type() == {:unix, :linux} ->
-        host_is_cuda_sm90?()
+      nil ->
+        cond do
+          apple_metal4_mma_gpu?(opts) or apple_fallback_gpu?(opts) ->
+            false
 
-      true ->
-        false
+          :os.type() == {:unix, :linux} ->
+            host_is_cuda_sm90?()
+
+          true ->
+            false
+        end
     end
   end
+
+  @doc false
+  @spec parse_nvidia_sm_version(String.t() | nil) :: integer() | nil
+  def parse_nvidia_sm_version(accel) when is_binary(accel) do
+    case Regex.run(
+           ~r/^(?:nvidia:(?:sm_)?)?sm_([1-9]\d{1,2})[af]?$|^nvidia:([1-9]\d{1,2})[af]?$/i,
+           String.trim(accel)
+         ) do
+      [_, sm_str] when sm_str != "" -> String.to_integer(sm_str)
+      [_, "", num_str] when num_str != "" -> String.to_integer(num_str)
+      _ -> nil
+    end
+  end
+
+  def parse_nvidia_sm_version(_), do: nil
 
   defp nvidia_sm90_accel?(accel) when is_binary(accel) do
-    case Regex.run(~r/^(?:nvidia:(?:sm_)?)?sm_(\d+)a?$|^nvidia:(\d+)a?$/i, String.trim(accel)) do
-      [_, sm_str] when sm_str != "" -> String.to_integer(sm_str) == 90
-      [_, "", num_str] when num_str != "" -> String.to_integer(num_str) == 90
-      _ -> false
-    end
+    parse_nvidia_sm_version(accel) == 90
   end
 
-  defp host_is_cuda_sm90? do
-    Coordinator.fetch_or_store({__MODULE__, :host_cuda_sm90}, fn ->
-      is_sm90 =
+  @doc false
+  @spec host_cuda_compute_caps() :: [{non_neg_integer(), non_neg_integer()}]
+  def host_cuda_compute_caps do
+    Coordinator.fetch_or_store({__MODULE__, :host_cuda_compute_caps}, fn ->
+      caps =
         try do
           cvd = System.get_env("CUDA_VISIBLE_DEVICES")
 
           if cvd in ["", "-1"] do
-            false
+            []
           else
             case System.find_executable("nvidia-smi") do
               nil ->
-                false
+                []
 
               smi ->
                 case System.cmd(smi, ["--query-gpu=compute_cap", "--format=csv,noheader"],
                        stderr_to_stdout: true
                      ) do
                   {out, 0} ->
-                    caps =
-                      out
-                      |> String.split("\n", trim: true)
-                      |> Enum.flat_map(fn line ->
-                        case Regex.run(~r/^\s*(\d+)\.(\d+)\s*$/, line) do
-                          [_, maj, min] -> [{String.to_integer(maj), String.to_integer(min)}]
-                          _ -> []
-                        end
-                      end)
-
-                    caps != [] and Enum.all?(caps, fn {maj, min} -> maj == 9 and min == 0 end)
+                    out
+                    |> String.split("\n", trim: true)
+                    |> Enum.flat_map(fn line ->
+                      case Regex.run(~r/^\s*(\d+)\.(\d+)\s*$/, line) do
+                        [_, maj, min] -> [{String.to_integer(maj), String.to_integer(min)}]
+                        _ -> []
+                      end
+                    end)
 
                   _ ->
-                    false
+                    []
                 end
             end
           end
         rescue
-          ErlangError -> false
+          ErlangError -> []
         end
 
-      {:store, is_sm90}
+      {:store, caps}
     end)
   end
 
+  defp host_is_cuda_sm90? do
+    caps = host_cuda_compute_caps()
+    caps != [] and Enum.all?(caps, fn {maj, min} -> maj == 9 and min == 0 end)
+  end
+
   defp nvidia_sm80_plus_accel?(accel) when is_binary(accel) do
-    case Regex.run(~r/^(?:nvidia:(?:sm_)?)?sm_(\d+)a?$|^nvidia:(\d+)a?$/i, String.trim(accel)) do
-      [_, sm_str] when sm_str != "" -> String.to_integer(sm_str) >= 80
-      [_, "", num_str] when num_str != "" -> String.to_integer(num_str) >= 80
-      _ -> false
+    case parse_nvidia_sm_version(accel) do
+      sm when is_integer(sm) -> sm >= 80
+      nil -> false
     end
   end
 
   defp host_supports_cuda_sm80_mma? do
-    Coordinator.fetch_or_store({__MODULE__, :host_cuda_sm80_mma}, fn ->
-      supported =
-        try do
-          cvd = System.get_env("CUDA_VISIBLE_DEVICES")
-
-          if cvd in ["", "-1"] do
-            false
-          else
-            case System.find_executable("nvidia-smi") do
-              nil ->
-                false
-
-              smi ->
-                case System.cmd(smi, ["--query-gpu=compute_cap", "--format=csv,noheader"],
-                       stderr_to_stdout: true
-                     ) do
-                  {out, 0} ->
-                    caps =
-                      out
-                      |> String.split("\n", trim: true)
-                      |> Enum.flat_map(fn line ->
-                        case Regex.run(~r/^\s*(\d+)\.(\d+)\s*$/, line) do
-                          [_, maj, min] -> [{String.to_integer(maj), String.to_integer(min)}]
-                          _ -> []
-                        end
-                      end)
-
-                    caps != [] and Enum.all?(caps, fn {maj, _min} -> maj >= 8 end)
-
-                  _ ->
-                    false
-                end
-            end
-          end
-        rescue
-          ErlangError -> false
-        end
-
-      {:store, supported}
-    end)
+    caps = host_cuda_compute_caps()
+    caps != [] and Enum.all?(caps, fn {maj, _min} -> maj >= 8 end)
   end
 
   defp host_supports_apple_metal4_mma? do
