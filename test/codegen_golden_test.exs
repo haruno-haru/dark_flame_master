@@ -1089,50 +1089,55 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
     end
   end
 
-  describe "AST stage-table census across graph.ex, codegen/gpu.ex, codegen/cpu.ex, and donation.ex" do
+  describe "AST stage-table census across StageSpec, codegen/gpu.ex, and codegen/cpu.ex" do
     test "stage tag sets match the declared universe with explicit exclusions" do
       universe = MapSet.new(CodegenGolden.all_stage_tags())
       assert MapSet.size(universe) == 50
 
-      graph_path = Path.join(@root, "lib/dark_flame_master/graph.ex")
+      spec_path = Path.join(@root, "lib/dark_flame_master/graph/stage_spec.ex")
       gpu_path = Path.join(@root, "lib/dark_flame_master/codegen/gpu.ex")
       cpu_path = Path.join(@root, "lib/dark_flame_master/codegen/cpu.ex")
+      graph_path = Path.join(@root, "lib/dark_flame_master/graph.ex")
       donation_path = Path.join(@root, "lib/dark_flame_master/donation.ex")
+      bp_path = Path.join(@root, "lib/dark_flame_master/buffer_plan.ex")
 
-      graph_in = CodegenGolden.extract_stage_clauses(graph_path, :stage_input_ids, 1)
-      donation_w = CodegenGolden.extract_stage_clauses(donation_path, :stage_writes, 1)
-      donation_r = CodegenGolden.extract_stage_clauses(donation_path, :stage_reads, 1)
-      donation_all_r = CodegenGolden.extract_stage_clauses(donation_path, :stage_all_reads, 1)
-      gpu_w = CodegenGolden.extract_stage_clauses(gpu_path, :stage_writes, 1)
-      gpu_r = CodegenGolden.extract_stage_clauses(gpu_path, :stage_reads, 1)
+      spec_r = CodegenGolden.extract_stage_clauses(spec_path, :reads, 1)
+      spec_w = CodegenGolden.extract_stage_clauses(spec_path, :writes, 1)
+      spec_d = CodegenGolden.extract_stage_clauses(spec_path, :defs, 1)
+      spec_deep = CodegenGolden.extract_stage_clauses(spec_path, :deep_reads, 1)
       gpu_emit = CodegenGolden.extract_stage_clauses(gpu_path, :emit_stage_kernel, 4)
       cpu_tree = CodegenGolden.extract_stage_clauses(cpu_path, :emit_stage_tree, 4)
       cpu_emit_opts = CodegenGolden.extract_stage_clauses(cpu_path, :emit_stage_with_opts, 4)
       cpu_emit = CodegenGolden.extract_stage_clauses(cpu_path, :emit_stage, 3)
 
-      assert_no_duplicate_tags!(graph_in, "graph.ex stage_input_ids/1")
-      assert_no_duplicate_tags!(donation_w, "donation.ex stage_writes/1")
-      assert_no_duplicate_tags!(donation_r, "donation.ex stage_reads/1")
-      assert_no_duplicate_tags!(donation_all_r, "donation.ex stage_all_reads/1")
-      assert_no_duplicate_tags!(gpu_w, "gpu.ex stage_writes/1")
-      assert_no_duplicate_tags!(gpu_r, "gpu.ex stage_reads/1")
+      assert_no_duplicate_tags!(spec_r, "stage_spec.ex reads/1")
+      assert_no_duplicate_tags!(spec_w, "stage_spec.ex writes/1")
+      assert_no_duplicate_tags!(spec_d, "stage_spec.ex defs/1")
+      assert_no_duplicate_tags!(spec_deep, "stage_spec.ex deep_reads/1")
       assert_no_duplicate_tags!(gpu_emit, "gpu.ex emit_stage_kernel/4")
       assert_no_duplicate_tags!(cpu_tree, "cpu.ex emit_stage_tree/4")
       assert_no_duplicate_tags!(cpu_emit_opts, "cpu.ex emit_stage_with_opts/4")
       assert_no_duplicate_tags!(cpu_emit, "cpu.ex emit_stage/3")
 
-      host_only = MapSet.new([:io_call, :runtime_call])
+      host_only = MapSet.new(DarkFlameMaster.Graph.StageSpec.host_only_tags())
       gpu_only = MapSet.new([:qkv_post, :top_k, :weighted_combine])
-      control_flow = MapSet.new([:cond, :while])
+      control_flow = MapSet.new(DarkFlameMaster.Graph.StageSpec.control_flow_tags())
 
-      assert tag_set(graph_in) == universe
-      assert tag_set(donation_w) == universe
-      assert tag_set(donation_all_r) == control_flow
-      assert tag_set(donation_r) == MapSet.difference(universe, control_flow)
+      assert tag_set(spec_r) == universe
+      assert tag_set(spec_w) == universe
+      assert tag_set(spec_d) == universe
+      assert tag_set(spec_deep) == control_flow
+
+      # Stage IO tables must live solely in Graph.StageSpec (no per-tag duplicates elsewhere).
+      assert CodegenGolden.extract_stage_clauses(graph_path, :stage_input_ids, 1) == []
+      assert CodegenGolden.extract_stage_clauses(graph_path, :stage_output_ids, 1) == []
+      assert CodegenGolden.extract_stage_clauses(donation_path, :stage_writes, 1) == []
+      assert CodegenGolden.extract_stage_clauses(donation_path, :stage_reads, 1) == []
+      assert CodegenGolden.extract_stage_clauses(gpu_path, :stage_writes, 1) == []
+      assert CodegenGolden.extract_stage_clauses(gpu_path, :stage_reads, 1) == []
+      assert CodegenGolden.extract_stage_clauses(bp_path, :stage_writes, 1) == []
 
       expected_gpu = MapSet.difference(universe, host_only)
-      assert tag_set(gpu_w) == expected_gpu
-      assert tag_set(gpu_r) == expected_gpu
       assert tag_set(gpu_emit) == expected_gpu
 
       expected_cpu = MapSet.difference(universe, MapSet.union(host_only, gpu_only))
@@ -1147,38 +1152,23 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
              |> MapSet.union(tag_set(cpu_emit)) == expected_cpu
     end
 
-    test "gpu.ex and donation.ex shared stage_writes/1 and stage_reads/1 clauses (heads, guards, bodies) are AST-equal" do
-      gpu_path = Path.join(@root, "lib/dark_flame_master/codegen/gpu.ex")
-      donation_path = Path.join(@root, "lib/dark_flame_master/donation.ex")
+    test "StageSpec writes/1 and defs/1 agree on all non-alias tags and diverge only on :view_alias" do
+      spec_path = Path.join(@root, "lib/dark_flame_master/graph/stage_spec.ex")
 
-      gpu_w = Map.new(CodegenGolden.extract_stage_clauses(gpu_path, :stage_writes, 1))
-      don_w = Map.new(CodegenGolden.extract_stage_clauses(donation_path, :stage_writes, 1))
+      spec_w = Map.new(CodegenGolden.extract_stage_clauses(spec_path, :writes, 1))
+      spec_d = Map.new(CodegenGolden.extract_stage_clauses(spec_path, :defs, 1))
 
-      for {tag, gpu_clause} <- gpu_w do
-        don_clause = Map.fetch!(don_w, tag)
+      for {tag, w_clause} <- spec_w do
+        d_clause = Map.fetch!(spec_d, tag)
 
-        assert gpu_clause === don_clause,
-               "stage_writes/1 AST drift between gpu.ex and donation.ex for #{inspect(tag)}:\n" <>
-                 "gpu.ex:      #{format_clause(gpu_clause)}\n" <>
-                 "donation.ex: #{format_clause(don_clause)}"
-      end
-
-      gpu_r = Map.new(CodegenGolden.extract_stage_clauses(gpu_path, :stage_reads, 1))
-      don_r = Map.new(CodegenGolden.extract_stage_clauses(donation_path, :stage_reads, 1))
-
-      shared_read_tags =
-        MapSet.intersection(MapSet.new(Map.keys(gpu_r)), MapSet.new(Map.keys(don_r)))
-
-      assert MapSet.size(shared_read_tags) == 46
-
-      for tag <- shared_read_tags do
-        gpu_clause = Map.fetch!(gpu_r, tag)
-        don_clause = Map.fetch!(don_r, tag)
-
-        assert gpu_clause === don_clause,
-               "stage_reads/1 AST drift between gpu.ex and donation.ex for #{inspect(tag)}:\n" <>
-                 "gpu.ex:      #{format_clause(gpu_clause)}\n" <>
-                 "donation.ex: #{format_clause(don_clause)}"
+        if tag == :view_alias do
+          refute w_clause === d_clause
+        else
+          assert w_clause === d_clause,
+                 "writes/1 vs defs/1 AST drift in StageSpec for #{inspect(tag)}:\n" <>
+                   "writes/1: #{format_clause(w_clause)}\n" <>
+                   "defs/1:   #{format_clause(d_clause)}"
+        end
       end
     end
   end

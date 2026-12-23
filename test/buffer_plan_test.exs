@@ -389,38 +389,17 @@ defmodule DarkFlameMaster.BufferPlanTest do
       assert BufferPlan.resolve_alias_root(10, %{10 => 20, 20 => 30}) == 30
     end
 
-    test "BufferPlan.stage_writes/1 and stage_reads/1 stay AST-identical to Donation across all stage tags" do
+    test "BufferPlan.stage_writes/1 and stage_reads/1 delegate to StageSpec across all stage tags" do
+      spec_path = Path.join(@root, "lib/dark_flame_master/graph/stage_spec.ex")
       bp_path = Path.join(@root, "lib/dark_flame_master/buffer_plan.ex")
-      donation_path = Path.join(@root, "lib/dark_flame_master/donation.ex")
 
-      bp_w = Map.new(CodegenGolden.extract_stage_clauses(bp_path, :stage_writes, 1))
-      don_w = Map.new(CodegenGolden.extract_stage_clauses(donation_path, :stage_writes, 1))
+      spec_w = CodegenGolden.extract_stage_clauses(spec_path, :writes, 1)
+      spec_r = CodegenGolden.extract_stage_clauses(spec_path, :reads, 1)
 
-      assert map_size(bp_w) == 48
-
-      for {tag, bp_clause} <- bp_w do
-        don_clause = Map.fetch!(don_w, tag)
-
-        assert bp_clause === don_clause,
-               "stage_writes/1 AST drift between buffer_plan.ex and donation.ex for #{inspect(tag)}"
-      end
-
-      bp_r = Map.new(CodegenGolden.extract_stage_clauses(bp_path, :stage_reads, 1))
-      don_r = Map.new(CodegenGolden.extract_stage_clauses(donation_path, :stage_reads, 1))
-
-      shared_read_tags =
-        MapSet.intersection(MapSet.new(Map.keys(bp_r)), MapSet.new(Map.keys(don_r)))
-
-      assert map_size(bp_r) == 48
-      assert MapSet.size(shared_read_tags) == 46
-
-      for tag <- shared_read_tags do
-        bp_clause = Map.fetch!(bp_r, tag)
-        don_clause = Map.fetch!(don_r, tag)
-
-        assert bp_clause === don_clause,
-               "stage_reads/1 AST drift between buffer_plan.ex and donation.ex for #{inspect(tag)}"
-      end
+      assert length(spec_w) == 50
+      assert length(spec_r) == 50
+      assert CodegenGolden.extract_stage_clauses(bp_path, :stage_writes, 1) == []
+      assert CodegenGolden.extract_stage_clauses(bp_path, :stage_reads, 1) == []
 
       # Verify recursive control-flow reads include inputs, init_ids, subgraph outputs, and nested stage reads
       cond_stage =

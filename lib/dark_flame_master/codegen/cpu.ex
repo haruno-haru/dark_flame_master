@@ -4,6 +4,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
   alias DarkFlameMaster.{BufferPlan, Graph, SymDim, Toolchain, Types}
   alias DarkFlameMaster.Codegen.CPU.{LibLinalg, LibQuant}
   alias DarkFlameMaster.Codegen.Ops
+  alias DarkFlameMaster.Graph.StageSpec
 
   @doc false
   @spec standalone_gemm?(keyword()) :: boolean()
@@ -574,7 +575,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
               end)
 
             if lazy? do
-              orig_reads = BufferPlan.stage_reads(stage)
+              orig_reads = stage |> StageSpec.deep_reads() |> Enum.uniq()
               empty_sub = %{stages: [], local_buffers: [], output_ids: []}
 
               stub =
@@ -9969,7 +9970,7 @@ defmodule DarkFlameMaster.Codegen.CPU do
         Enum.map_reduce(stages, MapSet.new(), fn stage, seen ->
           writes =
             stage
-            |> BufferPlan.stage_writes()
+            |> StageSpec.writes()
             |> Enum.filter(
               &(Map.has_key?(ws_plan.temp_offsets, &1) and not MapSet.member?(seen, &1))
             )

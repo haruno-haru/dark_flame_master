@@ -4,6 +4,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
   alias DarkFlameMaster.{BufferPlan, CustomKernel, Graph, SymDim, Types}
   alias DarkFlameMaster.Codegen.GPU.{LibCore, LibMoE, LibQuant}
   alias DarkFlameMaster.Codegen.Ops
+  alias DarkFlameMaster.Graph.StageSpec
 
   import DarkFlameMaster.Codegen.GPU.LibCore,
     only: [arch_is_apple_expr: 0, arch_is_nvidia_expr: 0]
@@ -638,7 +639,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
               {sc_acc, ns_acc}
 
             other ->
-              ns_acc = Enum.reduce(stage_reads(other), ns_acc, &MapSet.put(&2, &1))
+              ns_acc = Enum.reduce(StageSpec.reads(other), ns_acc, &MapSet.put(&2, &1))
               {sc_acc, ns_acc}
           end
         end)
@@ -734,8 +735,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         output_ids,
         256,
         alias_map: full_alias_map,
-        stage_reads_fn: &gpu_stage_reads_deep/1,
-        stage_writes_fn: &stage_writes/1,
+        stage_reads_fn: &StageSpec.reads/1,
+        stage_writes_fn: &StageSpec.writes/1,
         extra_stage_intervals_fn: extra_stage_fn,
         extra_while_state_fn: extra_while_fn
       )
@@ -1020,28 +1021,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp collect_stage_fa_intervals(_stage, _idx, _apple_fb?, _apple_m5_mma?, _apple_gpu?), do: []
-
-  defp gpu_stage_reads_deep({:cond, st}) do
-    subs = Enum.flat_map(st.clauses, fn c -> [c.pred_sub, c.branch_sub] end) ++ [st.else_sub]
-
-    sub_reads =
-      Enum.flat_map(subs, fn sub ->
-        sub.output_ids ++ Enum.flat_map(sub.stages, &gpu_stage_reads_deep/1)
-      end)
-
-    Enum.uniq(stage_reads({:cond, st}) ++ sub_reads)
-  end
-
-  defp gpu_stage_reads_deep({:while, st}) do
-    sub_reads =
-      st.cond_sub.output_ids ++
-        st.body_sub.output_ids ++
-        Enum.flat_map(st.cond_sub.stages ++ st.body_sub.stages, &gpu_stage_reads_deep/1)
-
-    Enum.uniq(stage_reads({:while, st}) ++ st.init_ids ++ sub_reads)
-  end
-
-  defp gpu_stage_reads_deep(stage), do: stage_reads(stage)
 
   defp collect_stage_conv_intervals({:conv, st}, idx, apple_fb?, allow_tf32?) do
     case conv_strategy(st, apple_fb?, allow_tf32?) do
@@ -1521,150 +1500,6 @@ defmodule DarkFlameMaster.Codegen.GPU do
   end
 
   defp collect_stage_fft_intervals(_stage, _idx), do: []
-
-  defp stage_writes({:fused_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
-  defp stage_writes({:view_alias, _st}), do: []
-  defp stage_writes({:rms_norm, st}), do: [st.out_node]
-  defp stage_writes({:layer_norm, st}), do: [st.out_node]
-  defp stage_writes({:cross_entropy_soft, st}), do: [st.out_node]
-  defp stage_writes({:cross_entropy_idx, st}), do: [st.out_node]
-  defp stage_writes({:rope, st}), do: [st.out_node]
-  defp stage_writes({:qkv_post, st}), do: st.outputs
-  defp stage_writes({:split_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
-  defp stage_writes({:softmax, st}), do: [st.out_node]
-  defp stage_writes({:flash_attention, st}), do: [st.out_node]
-  defp stage_writes({:reduce, st}), do: [st.out_node]
-  defp stage_writes({:arg_reduce, st}), do: [st.out_node]
-  defp stage_writes({:custom_reduce, st}), do: [st.out_node]
-  defp stage_writes({:window_reduce, st}), do: [st.out_node]
-  defp stage_writes({:custom_window_reduce, st}), do: [st.out_node]
-  defp stage_writes({:window_scatter, st}), do: [st.out_node]
-  defp stage_writes({:sort, st}), do: [st.out_node]
-  defp stage_writes({:cumulative_scan, st}), do: [st.out_node]
-  defp stage_writes({:conv, st}), do: [st.out_node]
-  defp stage_writes({:triangular_solve, st}), do: [st.out_node]
-  defp stage_writes({:fft, st}), do: [st.out_node]
-  defp stage_writes({:eigh, st}), do: st.outputs
-  defp stage_writes({:svd, st}), do: st.outputs
-  defp stage_writes({:cholesky, st}), do: [st.out_node]
-  defp stage_writes({:lu, st}), do: st.outputs
-  defp stage_writes({:solve, st}), do: [st.out_node]
-  defp stage_writes({:determinant, st}), do: [st.out_node]
-  defp stage_writes({:qr, st}), do: st.outputs
-  defp stage_writes({:top_k, st}), do: st.outputs
-  defp stage_writes({:weighted_combine, st}), do: [st.out_node]
-  defp stage_writes({:quant_quantize, st}), do: st.outputs
-  defp stage_writes({:quant_dequantize, st}), do: [st.out_node]
-  defp stage_writes({:quant_matmul, st}), do: [st.out_node]
-  defp stage_writes({:gather_quant_matmul, st}), do: [st.out_node]
-  defp stage_writes({:dot, st}), do: [st.out_node]
-  defp stage_writes({:dot_fused, st}), do: [st.out_node]
-  defp stage_writes({:transpose, st}), do: [st.out_node]
-  defp stage_writes({:slice, st}), do: [st.out_node]
-  defp stage_writes({:put_slice, st}), do: [st.out_node]
-  defp stage_writes({:reverse, st}), do: [st.out_node]
-  defp stage_writes({:pad, st}), do: [st.out_node]
-  defp stage_writes({:gather, st}), do: [st.out_node]
-  defp stage_writes({:indexed_scatter, st}), do: [st.out_node]
-  defp stage_writes({:concatenate, st}), do: [st.out_node]
-  defp stage_writes({:cond, st}), do: st.outputs
-  defp stage_writes({:while, st}), do: st.outputs
-  defp stage_writes({:custom_kernel, st}), do: st.outputs
-
-  defp stage_reads({:fused_elem, st}), do: st.inputs
-  defp stage_reads({:view_alias, st}), do: [st.src]
-  defp stage_reads({:rms_norm, st}), do: [st.input | if(st.gamma, do: [st.gamma], else: [])]
-
-  defp stage_reads({:layer_norm, st}) do
-    [st.input] ++
-      if(st.gamma, do: [st.gamma], else: []) ++
-      if(st.beta, do: [st.beta], else: [])
-  end
-
-  defp stage_reads({:cross_entropy_soft, st}), do: [st.logits, st.targets]
-  defp stage_reads({:cross_entropy_idx, st}), do: [st.logits, st.indices]
-
-  defp stage_reads({:rope, st}) do
-    [st.input, st.cos, st.sin] ++
-      if(Map.get(st, :norm_gamma), do: [st.norm_gamma], else: []) ++
-      if(Map.get(st, :scatter_target), do: [st.scatter_target], else: []) ++
-      Map.get(st, :scatter_dyn_start_ids, [])
-  end
-
-  defp stage_reads({:qkv_post, st}) do
-    [st.q_input, st.k_input, st.v_input, st.cos, st.sin, st.k_target, st.v_target] ++
-      if(st.q_norm_gamma, do: [st.q_norm_gamma], else: []) ++
-      if(st.k_norm_gamma, do: [st.k_norm_gamma], else: []) ++
-      st.scatter_dyn_start_ids
-  end
-
-  defp stage_reads({:split_elem, st}), do: [st.src | st.extra_inputs]
-  defp stage_reads({:softmax, st}), do: [st.input | if(st.mask, do: [st.mask], else: [])]
-
-  defp stage_reads({:flash_attention, st}),
-    do: if(Map.get(st, :mask), do: [st.q, st.k, st.v, st.mask], else: [st.q, st.k, st.v])
-
-  defp stage_reads({:reduce, st}), do: [st.input]
-  defp stage_reads({:arg_reduce, st}), do: [st.input]
-  defp stage_reads({:custom_reduce, st}), do: [st.input, st.acc]
-  defp stage_reads({:window_reduce, st}), do: [st.input]
-  defp stage_reads({:custom_window_reduce, st}), do: [st.input, st.acc]
-  defp stage_reads({:window_scatter, st}), do: [st.input, st.source, st.init_value]
-  defp stage_reads({:sort, st}), do: [st.input]
-  defp stage_reads({:cumulative_scan, st}), do: [st.input]
-  defp stage_reads({:conv, st}), do: [st.input, st.kernel]
-  defp stage_reads({:triangular_solve, st}), do: [st.a, st.b]
-  defp stage_reads({:fft, st}), do: [st.input]
-  defp stage_reads({:eigh, st}), do: [st.input]
-  defp stage_reads({:svd, st}), do: [st.input]
-  defp stage_reads({:cholesky, st}), do: [st.input]
-  defp stage_reads({:lu, st}), do: [st.input]
-  defp stage_reads({:solve, st}), do: [st.a, st.b]
-  defp stage_reads({:determinant, st}), do: [st.input]
-  defp stage_reads({:qr, st}), do: [st.input]
-  defp stage_reads({:top_k, st}), do: [st.input]
-
-  defp stage_reads({:weighted_combine, st}) do
-    [st.x, st.weights] ++ if(st.residual, do: [st.residual], else: [])
-  end
-
-  defp stage_reads({:quant_quantize, st}), do: [st.input]
-
-  defp stage_reads({:quant_dequantize, st}),
-    do: if(st.biases, do: [st.packed, st.scales, st.biases], else: [st.packed, st.scales])
-
-  defp stage_reads({:quant_matmul, st}) do
-    [st.x, st.packed, st.scales] ++
-      if(st.biases, do: [st.biases], else: []) ++
-      if(Map.get(st, :residual), do: [st.residual], else: [])
-  end
-
-  defp stage_reads({:gather_quant_matmul, st}) do
-    [st.x, st.packed, st.scales, st.rhs_indices] ++
-      if(st.biases, do: [st.biases], else: []) ++
-      if(st.lhs_indices, do: [st.lhs_indices], else: [])
-  end
-
-  defp stage_reads({:dot, st}), do: [st.lhs, st.rhs]
-
-  defp stage_reads({:dot_fused, st}) do
-    extra = Enum.reject(st.epilogue.inputs, &(&1 == st.dot.out_node))
-    [st.dot.lhs, st.dot.rhs | extra]
-  end
-
-  defp stage_reads({:transpose, st}), do: [st.input]
-  defp stage_reads({:slice, st}), do: [st.input | st.dyn_start_ids]
-  defp stage_reads({:put_slice, st}), do: [st.target, st.slice | st.dyn_start_ids]
-  defp stage_reads({:reverse, st}), do: [st.input]
-  defp stage_reads({:pad, st}), do: [st.input, st.pad_value]
-  defp stage_reads({:gather, st}), do: [st.input, st.indices]
-  defp stage_reads({:indexed_scatter, st}), do: [st.target, st.indices, st.updates]
-  defp stage_reads({:concatenate, st}), do: Enum.map(st.inputs, & &1.id)
-  defp stage_reads({:cond, st}), do: st.inputs
-  defp stage_reads({:while, st}), do: st.inputs
-
-  defp stage_reads({:custom_kernel, st}),
-    do: st.inputs ++ Map.get(st, :scalar_inputs, [])
 
   defp collect_stage_nested_buffers({:cond, st}) do
     subs =

@@ -2,6 +2,7 @@ defmodule DarkFlameMaster.Graph do
   @moduledoc false
 
   alias DarkFlameMaster.Codegen.Ops
+  alias DarkFlameMaster.Graph.StageSpec
   alias DarkFlameMaster.{CustomKernel, Quantization, SymDim, Types}
   alias Nx.Defn.{Composite, Expr}
 
@@ -160,20 +161,13 @@ defmodule DarkFlameMaster.Graph do
   end
 
   defp flatten_stages(stages) do
-    Enum.flat_map(stages, fn
-      {:cond, st} = stage ->
-        nested =
-          Enum.flat_map(st.clauses, fn c ->
-            flatten_stages(c.pred_sub.stages) ++ flatten_stages(c.branch_sub.stages)
-          end) ++ flatten_stages(st.else_sub.stages)
+    Enum.flat_map(stages, fn stage ->
+      nested =
+        Enum.flat_map(StageSpec.subgraphs(stage), fn %{sub: sub} ->
+          flatten_stages(sub.stages)
+        end)
 
-        [stage | nested]
-
-      {:while, st} = stage ->
-        [stage | flatten_stages(st.cond_sub.stages) ++ flatten_stages(st.body_sub.stages)]
-
-      stage ->
-        [stage]
+      [stage | nested]
     end)
   end
 
@@ -190,20 +184,12 @@ defmodule DarkFlameMaster.Graph do
 
   @doc false
   @spec stage_has_host_callbacks?(tuple()) :: boolean()
-  def stage_has_host_callbacks?({:io_call, _}), do: true
-  def stage_has_host_callbacks?({:runtime_call, _}), do: true
-
-  def stage_has_host_callbacks?({:cond, st}) do
-    Enum.any?(st.clauses, fn c ->
-      has_host_callbacks?(c.pred_sub.stages) or has_host_callbacks?(c.branch_sub.stages)
-    end) or has_host_callbacks?(st.else_sub.stages)
+  def stage_has_host_callbacks?({tag, _} = stage) do
+    tag in StageSpec.host_only_tags() or
+      Enum.any?(StageSpec.subgraphs(stage), fn %{sub: sub} ->
+        has_host_callbacks?(sub.stages)
+      end)
   end
-
-  def stage_has_host_callbacks?({:while, st}) do
-    has_host_callbacks?(st.cond_sub.stages) or has_host_callbacks?(st.body_sub.stages)
-  end
-
-  def stage_has_host_callbacks?(_stage), do: false
 
   @doc """
   Lowers an `Nx.Defn.Expr` composite output into a fused `%DarkFlameMaster.Graph{}`.
@@ -4184,103 +4170,7 @@ defmodule DarkFlameMaster.Graph do
     end)
   end
 
-  defp stage_input_ids({:fused_elem, st}), do: st.inputs
-  defp stage_input_ids({:view_alias, st}), do: [st.src]
-  defp stage_input_ids({:reduce, st}), do: [st.input]
-  defp stage_input_ids({:arg_reduce, st}), do: [st.input]
-  defp stage_input_ids({:custom_reduce, st}), do: [st.input, st.acc]
-  defp stage_input_ids({:window_reduce, st}), do: [st.input]
-  defp stage_input_ids({:custom_window_reduce, st}), do: [st.input, st.acc]
-  defp stage_input_ids({:window_scatter, st}), do: [st.input, st.source, st.init_value]
-  defp stage_input_ids({:sort, st}), do: [st.input]
-  defp stage_input_ids({:cumulative_scan, st}), do: [st.input]
-  defp stage_input_ids({:conv, st}), do: [st.input, st.kernel]
-  defp stage_input_ids({:triangular_solve, st}), do: [st.a, st.b]
-  defp stage_input_ids({:fft, st}), do: [st.input]
-  defp stage_input_ids({:eigh, st}), do: [st.input]
-  defp stage_input_ids({:svd, st}), do: [st.input]
-  defp stage_input_ids({:cholesky, st}), do: [st.input]
-  defp stage_input_ids({:lu, st}), do: [st.input]
-  defp stage_input_ids({:solve, st}), do: [st.a, st.b]
-  defp stage_input_ids({:determinant, st}), do: [st.input]
-  defp stage_input_ids({:qr, st}), do: [st.input]
-  defp stage_input_ids({:top_k, st}), do: [st.input]
-
-  defp stage_input_ids({:weighted_combine, st}) do
-    [st.x, st.weights] ++ if(st.residual, do: [st.residual], else: [])
-  end
-
-  defp stage_input_ids({:quant_quantize, st}), do: [st.input]
-
-  defp stage_input_ids({:quant_dequantize, st}),
-    do: if(st.biases, do: [st.packed, st.scales, st.biases], else: [st.packed, st.scales])
-
-  defp stage_input_ids({:quant_matmul, st}) do
-    [st.x, st.packed, st.scales] ++
-      if(st.biases, do: [st.biases], else: []) ++
-      if(Map.get(st, :residual), do: [st.residual], else: [])
-  end
-
-  defp stage_input_ids({:gather_quant_matmul, st}) do
-    [st.x, st.packed, st.scales, st.rhs_indices] ++
-      if(st.biases, do: [st.biases], else: []) ++
-      if(st.lhs_indices, do: [st.lhs_indices], else: [])
-  end
-
-  defp stage_input_ids({:dot, st}), do: [st.lhs, st.rhs]
-
-  defp stage_input_ids({:dot_fused, st}),
-    do: [st.dot.lhs, st.dot.rhs | Enum.reject(st.epilogue.inputs, &(&1 == st.dot.out_node))]
-
-  defp stage_input_ids({:rms_norm, st}),
-    do: if(st.gamma, do: [st.input, st.gamma], else: [st.input])
-
-  defp stage_input_ids({:layer_norm, st}) do
-    [st.input] ++
-      if(st.gamma, do: [st.gamma], else: []) ++
-      if(st.beta, do: [st.beta], else: [])
-  end
-
-  defp stage_input_ids({:cross_entropy_soft, st}), do: [st.logits, st.targets]
-  defp stage_input_ids({:cross_entropy_idx, st}), do: [st.logits, st.indices]
-
-  defp stage_input_ids({:rope, st}) do
-    [st.input, st.cos, st.sin] ++
-      if(Map.get(st, :norm_gamma), do: [st.norm_gamma], else: []) ++
-      if(Map.get(st, :scatter_target), do: [st.scatter_target], else: []) ++
-      Map.get(st, :scatter_dyn_start_ids, [])
-  end
-
-  defp stage_input_ids({:qkv_post, st}) do
-    [st.q_input, st.k_input, st.v_input, st.cos, st.sin, st.k_target, st.v_target] ++
-      if(st.q_norm_gamma, do: [st.q_norm_gamma], else: []) ++
-      if(st.k_norm_gamma, do: [st.k_norm_gamma], else: []) ++
-      st.scatter_dyn_start_ids
-  end
-
-  defp stage_input_ids({:split_elem, st}), do: [st.src | st.extra_inputs]
-
-  defp stage_input_ids({:softmax, st}), do: if(st.mask, do: [st.input, st.mask], else: [st.input])
-
-  defp stage_input_ids({:flash_attention, st}),
-    do: if(st.mask, do: [st.q, st.k, st.v, st.mask], else: [st.q, st.k, st.v])
-
-  defp stage_input_ids({:transpose, st}), do: [st.input]
-  defp stage_input_ids({:slice, st}), do: [st.input | st.dyn_start_ids]
-  defp stage_input_ids({:put_slice, st}), do: [st.target, st.slice | st.dyn_start_ids]
-  defp stage_input_ids({:reverse, st}), do: [st.input]
-  defp stage_input_ids({:pad, st}), do: [st.input, st.pad_value]
-  defp stage_input_ids({:gather, st}), do: [st.input, st.indices]
-  defp stage_input_ids({:indexed_scatter, st}), do: [st.target, st.indices, st.updates]
-  defp stage_input_ids({:concatenate, st}), do: Enum.map(st.inputs, & &1.id)
-  defp stage_input_ids({:cond, st}), do: st.inputs
-  defp stage_input_ids({:while, st}), do: st.inputs
-
-  defp stage_input_ids({:custom_kernel, st}),
-    do: st.inputs ++ Map.get(st, :scalar_inputs, [])
-
-  defp stage_input_ids({:io_call, st}), do: st.inputs
-  defp stage_input_ids({:runtime_call, st}), do: st.inputs
+  defp stage_input_ids(stage), do: StageSpec.reads(stage)
 
   defp simple_float_gemm?(st) do
     tuple_size(st.lhs_shape) == 2 and tuple_size(st.rhs_shape) == 2 and
@@ -4569,10 +4459,7 @@ defmodule DarkFlameMaster.Graph do
 
     promoted_temps =
       renumbered
-      |> Enum.flat_map(fn
-        {:view_alias, _} -> []
-        stage -> stage_output_ids(stage)
-      end)
+      |> Enum.flat_map(&StageSpec.writes/1)
       |> Enum.uniq()
       |> Enum.reject(fn oid ->
         MapSet.member?(output_ids, oid) or
@@ -12321,20 +12208,7 @@ defmodule DarkFlameMaster.Graph do
     end
   end
 
-  defp stage_output_ids({:fused_elem, st}), do: Map.get(st, :out_nodes, [st.out_node])
-  defp stage_output_ids({:qkv_post, st}), do: st.outputs
-  defp stage_output_ids({:eigh, st}), do: st.outputs
-  defp stage_output_ids({:svd, st}), do: st.outputs
-  defp stage_output_ids({:lu, st}), do: st.outputs
-  defp stage_output_ids({:qr, st}), do: st.outputs
-  defp stage_output_ids({:top_k, st}), do: st.outputs
-  defp stage_output_ids({:quant_quantize, st}), do: st.outputs
-  defp stage_output_ids({:cond, st}), do: st.outputs
-  defp stage_output_ids({:while, st}), do: st.outputs
-  defp stage_output_ids({:custom_kernel, st}), do: st.outputs
-  defp stage_output_ids({:io_call, st}), do: st.outputs
-  defp stage_output_ids({:runtime_call, st}), do: st.outputs
-  defp stage_output_ids({_kind, %{out_node: oid}}), do: [oid]
+  defp stage_output_ids(stage), do: StageSpec.defs(stage)
 
   ## Pure & Segmented Optimization Pipelines + Monotonic io_call Ordering
 
@@ -12652,10 +12526,7 @@ defmodule DarkFlameMaster.Graph do
 
     promoted_temps =
       renumbered
-      |> Enum.flat_map(fn
-        {:view_alias, _} -> []
-        stage -> stage_output_ids(stage)
-      end)
+      |> Enum.flat_map(&StageSpec.writes/1)
       |> Enum.uniq()
       |> Enum.reject(fn oid ->
         MapSet.member?(output_ids, oid) or
@@ -13024,10 +12895,7 @@ defmodule DarkFlameMaster.Graph do
 
     temp_buffers =
       stages
-      |> Enum.flat_map(fn
-        {:view_alias, _} -> []
-        stage -> stage_output_ids(stage)
-      end)
+      |> Enum.flat_map(&StageSpec.writes/1)
       |> Enum.uniq()
       |> Enum.reject(&(MapSet.member?(out_set, &1) or MapSet.member?(in_set, &1)))
       |> Enum.map(fn nid ->
@@ -13067,8 +12935,8 @@ defmodule DarkFlameMaster.Graph do
   end
 
   @doc false
-  def stage_reads_list(stage), do: stage_input_ids(stage)
+  def stage_reads_list(stage), do: StageSpec.reads(stage)
 
   @doc false
-  def stage_writes_list(stage), do: stage_output_ids(stage)
+  def stage_writes_list(stage), do: StageSpec.defs(stage)
 end
