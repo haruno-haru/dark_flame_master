@@ -206,24 +206,72 @@ defmodule DarkFlameMaster.CudaGraphTest do
       assert src_cuda =~ "struct _DfmCgCache(Movable):"
       assert src_cuda =~ "var enabled: Atomic[Int32]"
       assert src_cuda =~ ~s[getenv("DFM_CUDA_GRAPH", "1").strip().lower()]
+      assert src_cuda =~ ~s[getenv("DFM_CUDA_GRAPH_CACHE_SIZE", "").strip()]
+      assert src_cuda =~ ~s[getenv("DFM_CUDA_GRAPH_STATS", "0").strip().lower()]
       assert src_cuda =~ "DeviceGraph.create(ctx[], _dfm_cg_build)"
       assert src_cuda =~ "def _dfm_gpu_exec_body("
       assert src_cuda =~ "def record_failure(mut self):"
       assert src_cuda =~ "self.enabled.store(Int32(0))"
-      assert src_cuda =~ "self.slot_0.valid = False"
-      assert src_cuda =~ "self.slot_0.graph = None"
+      refute src_cuda =~ "var slot_0:"
+      refute src_cuda =~ "var seen_0:"
 
-      # Verify atomic enabled is re-checked under lock and ctx[].synchronize() precedes capture try:
+      # Verify runtime cache size default (128), clamping [4, 256], 1x admission ring, and disabled-path zero-alloc
+      assert src_cuda =~ "var _cap = 128"
+      assert src_cuda =~ "var _seen_cap = _cap\n"
+      assert src_cuda =~ "self.seen_capacity = _seen_cap"
+      refute src_cuda =~ "_cap * 2"
+      assert src_cuda =~ "if _en == Int32(0):"
+
+      assert src_cuda =~
+               "if _cap < 4:\n            _cap = 4\n        elif _cap > 256:\n            _cap = 256"
+
+      assert src_cuda =~ "var _seen_p = alloc(Layout[UInt64](length=_seen_cap)).unsafe_leak()"
+      assert src_cuda =~ "var _hashes_p = alloc(Layout[UInt64](length=_cap)).unsafe_leak()"
+      assert src_cuda =~ "var _slots_p = alloc(Layout[_DfmCgSlot](length=_cap)).unsafe_leak()"
+      assert src_cuda =~ "def admit_hash(mut self, key_hash: UInt64, count_reject: Bool) -> Bool:"
+
+      assert src_cuda =~
+               "for _i in range(self.seen_capacity):\n            if seen_p[unsafe_offset=_i] == key_hash:"
+
+      # Verify same-context-only LRU eviction guard and safe bypass when no victim matches ctx_addr
+      assert src_cuda =~ "def pick_victim(self, ctx_addr: UInt64) -> Int:"
+      assert src_cuda =~ "if sp[unsafe_offset=_i].ctx_addr == ctx_addr:"
+      assert src_cuda =~ "var vic = -1"
+
+      # Verify telemetry counters and stats reporting helper
+      for field <- [
+            "var hits: Int64",
+            "var misses: Int64",
+            "var admit_rejects: Int64",
+            "var captures: Int64",
+            "var evictions: Int64",
+            "var no_victim: Int64",
+            "var failures: Int64",
+            "var lock_contended: Atomic[Int64]",
+            "def print_stats(self):",
+            "\" no_victim=\","
+          ] do
+        assert src_cuda =~ field
+      end
+
+      assert src_cuda =~ "_cg[].no_victim += Int64(1)"
+
+      # Verify atomic enabled is re-checked under lock and pick_victim(ctx_addr) guards capture
       assert length(String.split(src_cuda, "if _cg[].enabled.load() != Int32(0):")) == 3
 
       assert Regex.match?(
-               ~r/ctx\[\]\.synchronize\(\)\n\s+var _cap_ok = False\n\s+try:\n\s+var _vic = _cg\[\]\.pick_victim\(\)\n\s+var _g = DeviceGraph\.create\(ctx\[\], _dfm_cg_build\)/,
+               ~r/var _vic = _cg\[\]\.pick_victim\(ctx_addr\)\n\s+if _vic >= 0:/,
                src_cuda
              )
 
-      # Verify store_and_replay publishes valid = True only after replay() succeeds
       assert Regex.match?(
-               ~r/self\.slot_0\.graph\.value\(\)\.replay\(\)\n\s+except e:\n\s+self\.slot_0\.graph = None\n\s+raise e\^\n\s+self\.slot_0\.valid = True/,
+               ~r/ctx\[\]\.synchronize\(\)\n\s+var _cap_ok = False\n\s+try:\n\s+var _g = DeviceGraph\.create\(ctx\[\], _dfm_cg_build\)\n\s+_cg\[\]\.store_and_replay\(_vic, _g\^, _cg_hash, ctx_addr/,
+               src_cuda
+             )
+
+      # Verify store_and_replay publishes valid = True and hash only after replay() succeeds
+      assert Regex.match?(
+               ~r/sp\[unsafe_offset=vic\]\.graph\.value\(\)\.replay\(\)\n\s+except e:\n\s+sp\[unsafe_offset=vic\]\.graph = None\n\s+raise e\^\n\s+hp\[unsafe_offset=vic\] = key_hash\n\s+sp\[unsafe_offset=vic\]\.valid = True\n\s+self\.captures \+= Int64\(1\)/,
                src_cuda
              )
 
@@ -293,6 +341,120 @@ defmodule DarkFlameMaster.CudaGraphTest do
       assert_raise ArgumentError, ~r/invalid :cuda_graph option/, fn ->
         Dynamic.normalize_opts!(device: :gpu, cuda_graph: :yes)
       end
+    end
+
+    test "1x admission ring eliminates round-robin thrashing when working set exceeds capacity" do
+      # Mirrors _DfmCgCache (try_replay, admit_hash, pick_victim, store_and_replay)
+      # with default cap = 128 and seen_capacity = 128 across 20 round-robin passes.
+      sim_round_robin = fn cap, seen_cap, n_keys, passes ->
+        init = %{
+          slots: %{},
+          seen: :array.new(seen_cap, default: nil),
+          seen_next: 0,
+          tick: 0,
+          hits: 0,
+          misses: 0,
+          admit_rejects: 0,
+          captures: 0,
+          evictions: 0
+        }
+
+        keys = for _pass <- 1..passes, k <- 1..n_keys, do: k
+
+        Enum.reduce(keys, init, fn key, st ->
+          case Map.fetch(st.slots, key) do
+            {:ok, _lu} ->
+              tick = st.tick + 1
+              %{st | tick: tick, hits: st.hits + 1, slots: Map.put(st.slots, key, tick)}
+
+            :error ->
+              st = %{st | misses: st.misses + 1}
+
+              admitted? =
+                Enum.any?(0..(seen_cap - 1), fn i -> :array.get(i, st.seen) == key end)
+
+              if admitted? do
+                tick = st.tick + 1
+
+                {slots, evictions} =
+                  if map_size(st.slots) < cap do
+                    {Map.put(st.slots, key, tick), st.evictions}
+                  else
+                    {victim_key, _} = Enum.min_by(st.slots, fn {_k, lu} -> lu end)
+                    {st.slots |> Map.delete(victim_key) |> Map.put(key, tick), st.evictions + 1}
+                  end
+
+                %{
+                  st
+                  | tick: tick,
+                    slots: slots,
+                    captures: st.captures + 1,
+                    evictions: evictions
+                }
+              else
+                seen = :array.set(st.seen_next, key, st.seen)
+                seen_next = rem(st.seen_next + 1, seen_cap)
+                %{st | seen: seen, seen_next: seen_next, admit_rejects: st.admit_rejects + 1}
+              end
+          end
+        end)
+      end
+
+      # N == cap (128): pass 1 populates seen ring, pass 2 captures all 128, passes 3..20 hit 100%
+      fit = sim_round_robin.(128, 128, 128, 20)
+      assert fit.captures == 128
+      assert fit.evictions == 0
+      assert fit.hits == 18 * 128
+
+      # N > cap (129 and 160): with seen_capacity == cap, keys rotate out of seen before repeating,
+      # proving 0 captures, 0 evictions, and 0 sync/capture thrashing.
+      for n_keys <- [129, 160, 256] do
+        over = sim_round_robin.(128, 128, n_keys, 20)
+        assert over.captures == 0, "expected 0 thrash captures for N=#{n_keys}"
+        assert over.evictions == 0, "expected 0 thrash evictions for N=#{n_keys}"
+        assert over.hits == 0
+        assert over.admit_rejects == 20 * n_keys
+      end
+    end
+
+    test "emits scaled indexed CUDA Graph cache for NVIDIA targets and skips AMD/Apple targets" do
+      x = Nx.template({16, 64}, :f32)
+      w = Nx.template({64, 64}, :f32)
+      s = Nx.template({64}, :f32)
+      g_chain = DarkFlameMaster.to_graph(&multi_op_chain/4, [x, w, w, s], device: :gpu)
+
+      for accel <- [
+            "sm_80",
+            "nvidia:sm_90a",
+            "nvidia:sm_103a",
+            "nvidia:sm_120a",
+            "nvidia:sm_121a"
+          ] do
+        src = Codegen.GPU.generate(g_chain, target_accelerator: accel, mojo_path: :disabled)
+        assert src =~ "struct _DfmCgCache(Movable):"
+        assert src =~ "self.capacity = _cap"
+        assert src =~ "def pick_victim(self, ctx_addr: UInt64) -> Int:"
+        assert src =~ "def print_stats(self):"
+        assert src =~ "self.slots_addr != 0:"
+        assert src =~ "sp.unsafe_offset(_i).unsafe_deinit_pointee()"
+      end
+
+      for accel <- ["amd:gfx942", "amd:gfx1100", "apple:m1", "apple:m5-metal4"] do
+        src = Codegen.GPU.generate(g_chain, target_accelerator: accel, mojo_path: :disabled)
+        refute src =~ "_DfmCgCache"
+        refute src =~ "DeviceGraph"
+      end
+
+      # Dynamic dimensions and scalar-only inputs are hashed and compared under the indexed cache
+      dyn_x = DarkFlameMaster.dyn({:m, 64}, :f32)
+      g_dyn = DarkFlameMaster.to_graph(&dynamic_mlp/3, [dyn_x, w, w], device: :gpu)
+
+      src_dyn =
+        Codegen.GPU.generate(g_dyn, target_accelerator: "nvidia:sm_103a", mojo_path: :disabled)
+
+      assert src_dyn =~ "dims_ptr[unsafe_offset=_d]"
+      assert src_dyn =~ "def compute_hash("
+      assert src_dyn =~ "def admit_hash(mut self, key_hash: UInt64, count_reject: Bool) -> Bool:"
     end
   end
 
@@ -428,72 +590,86 @@ defmodule DarkFlameMaster.CudaGraphTest do
     end
 
     @tag :gpu
-    test "ping-pong double-buffered donation and 4-slot LRU eviction match eager bit-for-bit" do
+    test "ping-pong double-buffered donation and LRU eviction match eager bit-for-bit" do
       w = rand_tensor(401, {64, 64}, :f32, 0.08) |> to_gpu()
       b = rand_tensor(402, {64}, :f32, 0.05) |> to_gpu()
 
-      f_cg =
-        DarkFlameMaster.jit(&ping_pong_step/3,
-          device: :gpu,
-          cuda_graph: true,
-          allow_tf32: false
-        )
+      prev_cap = System.get_env("DFM_CUDA_GRAPH_CACHE_SIZE")
+      System.put_env("DFM_CUDA_GRAPH_CACHE_SIZE", "4")
 
-      f_eager =
-        DarkFlameMaster.jit(&ping_pong_step/3,
-          device: :gpu,
-          cuda_graph: false,
-          allow_tf32: false
-        )
+      try do
+        f_cg =
+          DarkFlameMaster.jit(&ping_pong_step/3,
+            device: :gpu,
+            cuda_graph: true,
+            allow_tf32: false,
+            force: true
+          )
 
-      a_init = rand_tensor(403, {8, 64}, :f32, 0.2)
-      b_init = rand_tensor(404, {8, 64}, :f32, 0.2)
+        f_eager =
+          DarkFlameMaster.jit(&ping_pong_step/3,
+            device: :gpu,
+            cuda_graph: false,
+            allow_tf32: false
+          )
 
-      a_cg = to_gpu(a_init)
-      b_cg = to_gpu(b_init)
-      a_ea = to_gpu(a_init)
-      b_ea = to_gpu(b_init)
+        a_init = rand_tensor(403, {8, 64}, :f32, 0.2)
+        b_init = rand_tensor(404, {8, 64}, :f32, 0.2)
 
-      {a_cg, b_cg, a_ea, b_ea} =
-        Enum.reduce(1..10, {a_cg, b_cg, a_ea, b_ea}, fn step, {ac, bc, ae, be} ->
-          if rem(step, 2) == 1 do
-            {f_cg.(Nx.donatable(ac), w, b), bc, f_eager.(Nx.donatable(ae), w, b), be}
-          else
-            {ac, f_cg.(Nx.donatable(bc), w, b), ae, f_eager.(Nx.donatable(be), w, b)}
-          end
-        end)
+        a_cg = to_gpu(a_init)
+        b_cg = to_gpu(b_init)
+        a_ea = to_gpu(a_init)
+        b_ea = to_gpu(b_init)
 
-      assert_bit_exact(a_cg, a_ea)
-      assert_bit_exact(b_cg, b_ea)
-
-      # Exercise 4-slot LRU capture, replay, and eviction across 6 donated buffer addresses
-      for i <- 1..6 do
-        buf_init = rand_tensor(500 + i, {8, 64}, :f32, 0.2)
-        buf_cg = to_gpu(buf_init)
-        buf_ea = to_gpu(buf_init)
-
-        {final_cg, final_ea} =
-          Enum.reduce(1..4, {buf_cg, buf_ea}, fn _, {bc, be} ->
-            {:ok, b_info} = GPU.memory_info()
-            next_cg = f_cg.(Nx.donatable(bc), w, b)
-            {:ok, a_info} = GPU.memory_info()
-            assert a_info.alloc_seq == b_info.alloc_seq
-            {next_cg, f_eager.(Nx.donatable(be), w, b)}
+        {a_cg, b_cg, a_ea, b_ea} =
+          Enum.reduce(1..10, {a_cg, b_cg, a_ea, b_ea}, fn step, {ac, bc, ae, be} ->
+            if rem(step, 2) == 1 do
+              {f_cg.(Nx.donatable(ac), w, b), bc, f_eager.(Nx.donatable(ae), w, b), be}
+            else
+              {ac, f_cg.(Nx.donatable(bc), w, b), ae, f_eager.(Nx.donatable(be), w, b)}
+            end
           end)
 
-        assert_bit_exact(final_cg, final_ea)
-      end
+        assert_bit_exact(a_cg, a_ea)
+        assert_bit_exact(b_cg, b_ea)
 
-      # Exercise non-repeating unique-address streaming without cache thrashing
-      distinct_inputs =
-        for i <- 1..8 do
-          rand_tensor(520 + i, {8, 64}, :f32, 0.2) |> to_gpu()
+        # Exercise 4-slot LRU capture, replay, and eviction across 6 simultaneously live buffers
+        live_pairs =
+          for i <- 1..6 do
+            buf_init = rand_tensor(500 + i, {8, 64}, :f32, 0.2)
+            {to_gpu(buf_init), to_gpu(buf_init)}
+          end
+
+        updated_pairs =
+          Enum.map(live_pairs, fn {buf_cg, buf_ea} ->
+            Enum.reduce(1..4, {buf_cg, buf_ea}, fn _, {bc, be} ->
+              {:ok, b_info} = GPU.memory_info()
+              next_cg = f_cg.(Nx.donatable(bc), w, b)
+              {:ok, a_info} = GPU.memory_info()
+              assert a_info.alloc_seq == b_info.alloc_seq
+              {next_cg, f_eager.(Nx.donatable(be), w, b)}
+            end)
+          end)
+
+        for {final_cg, final_ea} <- updated_pairs do
+          assert_bit_exact(final_cg, final_ea)
         end
 
-      for x <- distinct_inputs do
-        out_cg = f_cg.(x, w, b)
-        out_ea = f_eager.(x, w, b)
-        assert_bit_exact(out_cg, out_ea)
+        # Exercise non-repeating unique-address streaming without cache thrashing
+        distinct_inputs =
+          for i <- 1..8 do
+            rand_tensor(520 + i, {8, 64}, :f32, 0.2) |> to_gpu()
+          end
+
+        for x <- distinct_inputs do
+          out_cg = f_cg.(x, w, b)
+          out_ea = f_eager.(x, w, b)
+          assert_bit_exact(out_cg, out_ea)
+        end
+      after
+        if prev_cap == nil,
+          do: System.delete_env("DFM_CUDA_GRAPH_CACHE_SIZE"),
+          else: System.put_env("DFM_CUDA_GRAPH_CACHE_SIZE", prev_cap)
       end
     end
 

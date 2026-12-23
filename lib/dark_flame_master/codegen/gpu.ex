@@ -2403,12 +2403,16 @@ defmodule DarkFlameMaster.Codegen.GPU do
     """
     struct _DfmCgSlot(Movable):
         var valid: Bool
+        var key_hash: UInt64
+        var ctx_addr: UInt64
         var last_used: Int64
         var key_addr: UInt64
         var graph: Optional[DeviceGraph]
 
         def __init__(out self):
             self.valid = False
+            self.key_hash = UInt64(0)
+            self.ctx_addr = UInt64(0)
             self.last_used = Int64(0)
             self.key_addr = UInt64(0)
             self.graph = None
@@ -2419,6 +2423,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         def matches(
             self,
+            key_hash: UInt64,
             ctx_addr: UInt64,
             sptr_addr: UInt64,
             dev_ins: Pointer[UInt64, MutAnyOrigin],
@@ -2426,7 +2431,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
             scalars_ptr: Pointer[UInt64, MutAnyOrigin],
             dims_ptr: Pointer[Int64, MutAnyOrigin],
         ) -> Bool:
-            if not self.valid or self.key_addr == 0:
+            if not self.valid or self.key_hash != key_hash or self.ctx_addr != ctx_addr or self.key_addr == 0:
                 return False
             var kp = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(self.key_addr))
             if kp[unsafe_offset=0] != ctx_addr:
@@ -2437,6 +2442,7 @@ defmodule DarkFlameMaster.Codegen.GPU do
 
         def store_key(
             mut self,
+            key_hash: UInt64,
             ctx_addr: UInt64,
             sptr_addr: UInt64,
             dev_ins: Pointer[UInt64, MutAnyOrigin],
@@ -2444,6 +2450,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
             scalars_ptr: Pointer[UInt64, MutAnyOrigin],
             dims_ptr: Pointer[Int64, MutAnyOrigin],
         ):
+            self.key_hash = key_hash
+            self.ctx_addr = ctx_addr
             var kp: Pointer[UInt64, MutAnyOrigin]
             if self.key_addr == 0:
                 kp = alloc(Layout[UInt64](length=#{key_len})).unsafe_leak()
@@ -2458,6 +2466,8 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var fail_count: Int32
         var lock: Atomic[Int32]
         var tick: Int64
+        var capacity: Int
+        var stats_enabled: Bool
         var warmed_0: UInt64
         var warmed_1: UInt64
         var warmed_2: UInt64
@@ -2466,15 +2476,19 @@ defmodule DarkFlameMaster.Codegen.GPU do
         var warmed_5: UInt64
         var warmed_6: UInt64
         var warmed_7: UInt64
-        var seen_0: UInt64
-        var seen_1: UInt64
-        var seen_2: UInt64
-        var seen_3: UInt64
-        var seen_next: Int32
-        var slot_0: _DfmCgSlot
-        var slot_1: _DfmCgSlot
-        var slot_2: _DfmCgSlot
-        var slot_3: _DfmCgSlot
+        var seen_addr: UInt64
+        var seen_capacity: Int
+        var seen_next: Int
+        var slot_hashes_addr: UInt64
+        var slots_addr: UInt64
+        var hits: Int64
+        var misses: Int64
+        var admit_rejects: Int64
+        var captures: Int64
+        var evictions: Int64
+        var no_victim: Int64
+        var failures: Int64
+        var lock_contended: Atomic[Int64]
 
         def __init__(out self):
             var _env = getenv("DFM_CUDA_GRAPH", "1").strip().lower()
@@ -2483,10 +2497,29 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 if (_env == "0" or _env == "false" or _env == "off" or _env == "no")
                 else Int32(1)
             )
+            var _cap = 128
+            var _cap_env = getenv("DFM_CUDA_GRAPH_CACHE_SIZE", "").strip()
+            if _cap_env != "":
+                try:
+                    _cap = Int(_cap_env)
+                except:
+                    _cap = 128
+            if _cap < 4:
+                _cap = 4
+            elif _cap > 256:
+                _cap = 256
+            var _stats_env = getenv("DFM_CUDA_GRAPH_STATS", "0").strip().lower()
             self.enabled = Atomic[Int32](_en)
             self.fail_count = Int32(0)
             self.lock = Atomic[Int32](Int32(0))
             self.tick = Int64(0)
+            self.capacity = _cap
+            self.stats_enabled = (
+                _stats_env == "1"
+                or _stats_env == "true"
+                or _stats_env == "on"
+                or _stats_env == "yes"
+            )
             self.warmed_0 = UInt64(0)
             self.warmed_1 = UInt64(0)
             self.warmed_2 = UInt64(0)
@@ -2495,40 +2528,97 @@ defmodule DarkFlameMaster.Codegen.GPU do
             self.warmed_5 = UInt64(0)
             self.warmed_6 = UInt64(0)
             self.warmed_7 = UInt64(0)
-            self.seen_0 = UInt64(0)
-            self.seen_1 = UInt64(0)
-            self.seen_2 = UInt64(0)
-            self.seen_3 = UInt64(0)
-            self.seen_next = Int32(0)
-            self.slot_0 = _DfmCgSlot()
-            self.slot_1 = _DfmCgSlot()
-            self.slot_2 = _DfmCgSlot()
-            self.slot_3 = _DfmCgSlot()
+            self.seen_next = 0
+            if _en == Int32(0):
+                self.seen_capacity = 0
+                self.seen_addr = UInt64(0)
+                self.slot_hashes_addr = UInt64(0)
+                self.slots_addr = UInt64(0)
+            else:
+                var _seen_cap = _cap
+                self.seen_capacity = _seen_cap
+                var _seen_p = alloc(Layout[UInt64](length=_seen_cap)).unsafe_leak()
+                var _hashes_p = alloc(Layout[UInt64](length=_cap)).unsafe_leak()
+                var _slots_p = alloc(Layout[_DfmCgSlot](length=_cap)).unsafe_leak()
+                for _i in range(_seen_cap):
+                    _seen_p[unsafe_offset=_i] = UInt64(0)
+                for _i in range(_cap):
+                    _hashes_p[unsafe_offset=_i] = UInt64(0)
+                    _slots_p.unsafe_offset(_i).unsafe_write(_DfmCgSlot())
+                self.seen_addr = UInt64(Int(_seen_p))
+                self.slot_hashes_addr = UInt64(Int(_hashes_p))
+                self.slots_addr = UInt64(Int(_slots_p))
+            self.hits = Int64(0)
+            self.misses = Int64(0)
+            self.admit_rejects = Int64(0)
+            self.captures = Int64(0)
+            self.evictions = Int64(0)
+            self.no_victim = Int64(0)
+            self.failures = Int64(0)
+            self.lock_contended = Atomic[Int64](Int64(0))
 
-        def admit_key(
-            mut self,
+        def print_stats(self):
+            print(
+                "[dfm.cuda_graph] cap=",
+                self.capacity,
+                " hits=",
+                self.hits,
+                " misses=",
+                self.misses,
+                " admit_rejects=",
+                self.admit_rejects,
+                " captures=",
+                self.captures,
+                " evictions=",
+                self.evictions,
+                " no_victim=",
+                self.no_victim,
+                " failures=",
+                self.failures,
+                " lock_contended=",
+                self.lock_contended.load(),
+                sep="",
+            )
+
+        def __deinit__(deinit self):
+            if self.stats_enabled:
+                self.print_stats()
+            if self.slots_addr != 0:
+                var sp = Pointer[_DfmCgSlot, MutAnyOrigin](unsafe_from_address=Int(self.slots_addr))
+                for _i in range(self.capacity):
+                    sp.unsafe_offset(_i).unsafe_deinit_pointee()
+                sp.unsafe_free()
+            if self.slot_hashes_addr != 0:
+                Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(self.slot_hashes_addr)).unsafe_free()
+            if self.seen_addr != 0:
+                Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(self.seen_addr)).unsafe_free()
+
+        def compute_hash(
+            self,
             ctx_addr: UInt64,
             sptr_addr: UInt64,
             dev_ins: Pointer[UInt64, MutAnyOrigin],
             dev_outs: Pointer[UInt64, MutAnyOrigin],
             scalars_ptr: Pointer[UInt64, MutAnyOrigin],
             dims_ptr: Pointer[Int64, MutAnyOrigin],
-        ) -> Bool:
+        ) -> UInt64:
             var _h = UInt64(14695981039346656037)
             _h = (_h ^ ctx_addr) * UInt64(1099511628211)
             _h = (_h ^ sptr_addr) * UInt64(1099511628211)#{hash_tail}
             _h |= UInt64(1)
-            if _h == self.seen_0 or _h == self.seen_1 or _h == self.seen_2 or _h == self.seen_3:
-                return True
-            if self.seen_next == Int32(0):
-                self.seen_0 = _h
-            elif self.seen_next == Int32(1):
-                self.seen_1 = _h
-            elif self.seen_next == Int32(2):
-                self.seen_2 = _h
-            else:
-                self.seen_3 = _h
-            self.seen_next = (self.seen_next + Int32(1)) & Int32(3)
+            return _h
+
+        def admit_hash(mut self, key_hash: UInt64, count_reject: Bool) -> Bool:
+            var seen_p = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(self.seen_addr))
+            for _i in range(self.seen_capacity):
+                if seen_p[unsafe_offset=_i] == key_hash:
+                    return True
+            seen_p[unsafe_offset=self.seen_next] = key_hash
+            self.seen_next += 1
+            if self.seen_next >= self.seen_capacity:
+                self.seen_next = 0
+            if count_reject:
+                self.admit_rejects += Int64(1)
             return False
 
         def is_warmed(self, ctx_addr: UInt64) -> Bool:
@@ -2564,12 +2654,14 @@ defmodule DarkFlameMaster.Codegen.GPU do
                 self.warmed_0 = ctx_addr
 
         def record_failure(mut self):
+            self.failures += Int64(1)
             self.fail_count += Int32(1)
             if self.fail_count >= Int32(4):
                 self.enabled.store(Int32(0))
 
         def try_replay(
             mut self,
+            key_hash: UInt64,
             ctx_addr: UInt64,
             sptr_addr: UInt64,
             dev_ins: Pointer[UInt64, MutAnyOrigin],
@@ -2577,77 +2669,47 @@ defmodule DarkFlameMaster.Codegen.GPU do
             scalars_ptr: Pointer[UInt64, MutAnyOrigin],
             dims_ptr: Pointer[Int64, MutAnyOrigin],
         ) -> Int32:
-            if self.slot_0.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
-                self.tick += Int64(1)
-                self.slot_0.last_used = self.tick
-                try:
-                    self.slot_0.graph.value().replay()
-                    return Int32(1)
-                except:
-                    self.slot_0.valid = False
-                    self.slot_0.graph = None
-                    self.record_failure()
-                    return Int32(-1)
-            if self.slot_1.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
-                self.tick += Int64(1)
-                self.slot_1.last_used = self.tick
-                try:
-                    self.slot_1.graph.value().replay()
-                    return Int32(1)
-                except:
-                    self.slot_1.valid = False
-                    self.slot_1.graph = None
-                    self.record_failure()
-                    return Int32(-1)
-            if self.slot_2.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
-                self.tick += Int64(1)
-                self.slot_2.last_used = self.tick
-                try:
-                    self.slot_2.graph.value().replay()
-                    return Int32(1)
-                except:
-                    self.slot_2.valid = False
-                    self.slot_2.graph = None
-                    self.record_failure()
-                    return Int32(-1)
-            if self.slot_3.matches(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
-                self.tick += Int64(1)
-                self.slot_3.last_used = self.tick
-                try:
-                    self.slot_3.graph.value().replay()
-                    return Int32(1)
-                except:
-                    self.slot_3.valid = False
-                    self.slot_3.graph = None
-                    self.record_failure()
-                    return Int32(-1)
+            var hp = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(self.slot_hashes_addr))
+            var sp = Pointer[_DfmCgSlot, MutAnyOrigin](unsafe_from_address=Int(self.slots_addr))
+            for _i in range(self.capacity):
+                if hp[unsafe_offset=_i] != key_hash:
+                    continue
+                if sp[unsafe_offset=_i].matches(key_hash, ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
+                    self.tick += Int64(1)
+                    sp[unsafe_offset=_i].last_used = self.tick
+                    try:
+                        sp[unsafe_offset=_i].graph.value().replay()
+                        self.hits += Int64(1)
+                        return Int32(1)
+                    except:
+                        hp[unsafe_offset=_i] = UInt64(0)
+                        sp[unsafe_offset=_i].valid = False
+                        sp[unsafe_offset=_i].graph = None
+                        self.record_failure()
+                        return Int32(-1)
+            self.misses += Int64(1)
             return Int32(0)
 
-        def pick_victim(self) -> Int:
-            if not self.slot_0.valid:
-                return 0
-            if not self.slot_1.valid:
-                return 1
-            if not self.slot_2.valid:
-                return 2
-            if not self.slot_3.valid:
-                return 3
-            var vic = 0
-            var best = self.slot_0.last_used
-            if self.slot_1.last_used < best:
-                best = self.slot_1.last_used
-                vic = 1
-            if self.slot_2.last_used < best:
-                best = self.slot_2.last_used
-                vic = 2
-            if self.slot_3.last_used < best:
-                vic = 3
+        def pick_victim(self, ctx_addr: UInt64) -> Int:
+            var sp = Pointer[_DfmCgSlot, MutAnyOrigin](unsafe_from_address=Int(self.slots_addr))
+            for _i in range(self.capacity):
+                if not sp[unsafe_offset=_i].valid:
+                    return _i
+            var vic = -1
+            var best = Int64(0)
+            for _i in range(self.capacity):
+                if sp[unsafe_offset=_i].ctx_addr == ctx_addr:
+                    var lu = sp[unsafe_offset=_i].last_used
+                    if vic < 0 or lu < best:
+                        best = lu
+                        vic = _i
             return vic
 
         def store_and_replay(
             mut self,
             vic: Int,
             var g: DeviceGraph,
+            key_hash: UInt64,
             ctx_addr: UInt64,
             sptr_addr: UInt64,
             dev_ins: Pointer[UInt64, MutAnyOrigin],
@@ -2655,51 +2717,25 @@ defmodule DarkFlameMaster.Codegen.GPU do
             scalars_ptr: Pointer[UInt64, MutAnyOrigin],
             dims_ptr: Pointer[Int64, MutAnyOrigin],
         ) raises:
+            var hp = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(self.slot_hashes_addr))
+            var sp = Pointer[_DfmCgSlot, MutAnyOrigin](unsafe_from_address=Int(self.slots_addr))
+            var was_valid = sp[unsafe_offset=vic].valid
             self.tick += Int64(1)
-            if vic == 0:
-                self.slot_0.valid = False
-                self.slot_0.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
-                self.slot_0.last_used = self.tick
-                self.slot_0.graph = Optional[DeviceGraph](g^)
-                try:
-                    self.slot_0.graph.value().replay()
-                except e:
-                    self.slot_0.graph = None
-                    raise e^
-                self.slot_0.valid = True
-            elif vic == 1:
-                self.slot_1.valid = False
-                self.slot_1.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
-                self.slot_1.last_used = self.tick
-                self.slot_1.graph = Optional[DeviceGraph](g^)
-                try:
-                    self.slot_1.graph.value().replay()
-                except e:
-                    self.slot_1.graph = None
-                    raise e^
-                self.slot_1.valid = True
-            elif vic == 2:
-                self.slot_2.valid = False
-                self.slot_2.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
-                self.slot_2.last_used = self.tick
-                self.slot_2.graph = Optional[DeviceGraph](g^)
-                try:
-                    self.slot_2.graph.value().replay()
-                except e:
-                    self.slot_2.graph = None
-                    raise e^
-                self.slot_2.valid = True
-            else:
-                self.slot_3.valid = False
-                self.slot_3.store_key(ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
-                self.slot_3.last_used = self.tick
-                self.slot_3.graph = Optional[DeviceGraph](g^)
-                try:
-                    self.slot_3.graph.value().replay()
-                except e:
-                    self.slot_3.graph = None
-                    raise e^
-                self.slot_3.valid = True
+            hp[unsafe_offset=vic] = UInt64(0)
+            sp[unsafe_offset=vic].valid = False
+            sp[unsafe_offset=vic].store_key(key_hash, ctx_addr, sptr_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+            sp[unsafe_offset=vic].last_used = self.tick
+            sp[unsafe_offset=vic].graph = Optional[DeviceGraph](g^)
+            if was_valid:
+                self.evictions += Int64(1)
+            try:
+                sp[unsafe_offset=vic].graph.value().replay()
+            except e:
+                sp[unsafe_offset=vic].graph = None
+                raise e^
+            hp[unsafe_offset=vic] = key_hash
+            sp[unsafe_offset=vic].valid = True
+            self.captures += Int64(1)
     """
     |> String.trim_trailing()
   end
@@ -3142,47 +3178,54 @@ defmodule DarkFlameMaster.Codegen.GPU do
                               try:
                                   if _cg[].enabled.load() != Int32(0):
       #{sptr_expr_lines}
+                                      var _cg_hash = _cg[].compute_hash(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
                                       if not _cg[].is_warmed(ctx_addr):
                                           _dfm_gpu_exec_body(ctx, st, scratch_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr, num_dims)
                                           _cg[].mark_warmed(ctx_addr)
-                                          _ = _cg[].admit_key(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                                          _ = _cg[].admit_hash(_cg_hash, False)
                                           _cg_handled = True
                                       else:
-                                          var _rep_rc = _cg[].try_replay(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                                          var _rep_rc = _cg[].try_replay(_cg_hash, ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
                                           if _rep_rc == Int32(1):
                                               _cg_handled = True
-                                          elif _rep_rc == Int32(0) and _cg[].admit_key(ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr):
-                                              var _dev_ins_addr = UInt64(Int(dev_ins))
-                                              var _dev_outs_addr = UInt64(Int(dev_outs))
-                                              var _scalars_addr = UInt64(Int(scalars_ptr))
-                                              var _dims_addr = UInt64(Int(dims_ptr))
-                                              def _dfm_cg_build(mut builder: DeviceGraphBuilder) raises {imm}:
-                                                  var rctx = builder.recording_context()
-                                                  var _st_cap = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
-                                                  _dfm_gpu_exec_body(
-                                                      Pointer(to=rctx),
-                                                      _st_cap,
-                                                      scratch_addr,
-                                                      Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_dev_ins_addr)),
-                                                      Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_dev_outs_addr)),
-                                                      Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_scalars_addr)),
-                                                      Pointer[Int64, MutAnyOrigin](unsafe_from_address=Int(_dims_addr)),
-                                                      num_dims,
-                                                  )
-                                                  _ = rctx
-                                              ctx[].synchronize()
-                                              var _cap_ok = False
-                                              try:
-                                                  var _vic = _cg[].pick_victim()
-                                                  var _g = DeviceGraph.create(ctx[], _dfm_cg_build)
-                                                  _cg[].store_and_replay(_vic, _g^, ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
-                                                  _cap_ok = True
-                                              except:
-                                                  _cg[].record_failure()
-                                              if _cap_ok:
-                                                  _cg_handled = True
+                                          elif _rep_rc == Int32(0) and _cg[].admit_hash(_cg_hash, True):
+                                              var _vic = _cg[].pick_victim(ctx_addr)
+                                              if _vic >= 0:
+                                                  var _dev_ins_addr = UInt64(Int(dev_ins))
+                                                  var _dev_outs_addr = UInt64(Int(dev_outs))
+                                                  var _scalars_addr = UInt64(Int(scalars_ptr))
+                                                  var _dims_addr = UInt64(Int(dims_ptr))
+                                                  def _dfm_cg_build(mut builder: DeviceGraphBuilder) raises {imm}:
+                                                      var rctx = builder.recording_context()
+                                                      var _st_cap = Pointer[_DfmGpuState, MutAnyOrigin](unsafe_from_address=Int(state_addr))
+                                                      _dfm_gpu_exec_body(
+                                                          Pointer(to=rctx),
+                                                          _st_cap,
+                                                          scratch_addr,
+                                                          Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_dev_ins_addr)),
+                                                          Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_dev_outs_addr)),
+                                                          Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(_scalars_addr)),
+                                                          Pointer[Int64, MutAnyOrigin](unsafe_from_address=Int(_dims_addr)),
+                                                          num_dims,
+                                                      )
+                                                      _ = rctx
+                                                  ctx[].synchronize()
+                                                  var _cap_ok = False
+                                                  try:
+                                                      var _g = DeviceGraph.create(ctx[], _dfm_cg_build)
+                                                      _cg[].store_and_replay(_vic, _g^, _cg_hash, ctx_addr, _cg_sptr, dev_ins, dev_outs, scalars_ptr, dims_ptr)
+                                                      _cap_ok = True
+                                                  except:
+                                                      _cg[].record_failure()
+                                                  if _cap_ok:
+                                                      _cg_handled = True
+                                              else:
+                                                  _cg[].no_victim += Int64(1)
                               finally:
                                   _cg[].lock.store(Int32(0))
+                          else:
+                              if _cg[].stats_enabled:
+                                  _ = _cg[].lock_contended.fetch_add(Int64(1))
                   if not _cg_handled:
                       _dfm_gpu_exec_body(ctx, st, scratch_addr, dev_ins, dev_outs, scalars_ptr, dims_ptr, num_dims)
               else:
