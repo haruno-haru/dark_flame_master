@@ -437,7 +437,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
     assert info.staged_w4_ok == true
     assert info.prefill_nax_ok == true
     assert info.apple10_nax == true
-    assert info.kernel_count == 101
+    assert info.kernel_count == 105
     assert info.metallib_bytes > 0
     info
   end
@@ -515,7 +515,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           end)
 
         assert out =~ "Metal 4 native bridge: enabled"
-        assert out =~ "101 kernels"
+        assert out =~ "105 kernels"
       end
     end
 
@@ -590,7 +590,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          enabled: true,
                          context_ready: false,
                          apple10_nax: true,
-                         kernel_count: 101,
+                         kernel_count: 105,
                          metallib_bytes: 65_536
                        }
                      end
@@ -679,7 +679,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          apple10_nax: true,
                          staged_w4_ok: false,
                          prefill_nax_ok: true,
-                         kernel_count: 101,
+                         kernel_count: 105,
                          metallib_bytes: 65_536
                        }
                      end
@@ -994,6 +994,125 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           |> Nx.to_flat_list()
 
         assert y_c == [:math.pow(2.0, -10)]
+
+        # Cooperative 4-simdgroup 2-row W4 g64x2 GEMV (K >= 4096, opcodes 101..104):
+        # verify exact selection, odd N tails, residual/in-place donation, bf16/f16, affine/symmetric
+        for dtype <- [:bf16, :f16], mode <- [:affine, :symmetric], n <- [1, 3, 17, 129] do
+          x_big = rand_tensor({1, 4096}, dtype, 901 + n, 0.15) |> to_gpu()
+
+          qw_big =
+            quantize_weight(n, 4096, dtype, seed: 951 + n, bits: 4, group_size: 64, mode: mode)
+            |> to_gpu()
+
+          res_big = rand_tensor({1, n}, dtype, 991 + n, 0.25) |> to_gpu()
+
+          {g_big, _} = Dynamic.build_graph(&Ops.qmm_plain/2, [x_big, qw_big], device: :gpu)
+          {:ok, p_big} = Metal4Plan.compile(g_big)
+          {:ok, bin_big, _} = Metal4Plan.encode(p_big, {})
+          assert Enum.any?(plan_kernel_ids(bin_big), &(&1 in 101..104))
+
+          y_m4 = run_m4_native!(&Ops.qmm_plain/2, [x_big, qw_big])
+          y_mojo = compile_mojo(&Ops.qmm_plain/2, [x_big, qw_big]).(x_big, qw_big)
+          assert max_abs_diff(y_m4, y_mojo) <= tol_for(Nx.type(y_m4))
+
+          # Out-of-place residual
+          yr_m4 = run_m4_native!(&Ops.qmm_residual/3, [x_big, qw_big, res_big])
+
+          yr_mojo =
+            compile_mojo(&Ops.qmm_residual/3, [x_big, qw_big, res_big]).(x_big, qw_big, res_big)
+
+          assert max_abs_diff(yr_m4, yr_mojo) <= tol_for(Nx.type(yr_m4))
+
+          # In-place donated residual (_inplace partner)
+          f_ip =
+            DarkFlameMaster.compile(&Ops.qmm_residual/3, [x_big, qw_big, Nx.donatable(res_big)],
+              device: :gpu,
+              metal4_native: true
+            )
+
+          res_copy = rand_tensor({1, n}, dtype, 991 + n, 0.25) |> to_gpu()
+          yip_m4 = f_ip.(x_big, qw_big, Nx.donatable(res_copy))
+          assert max_abs_diff(yip_m4, yr_mojo) <= tol_for(Nx.type(yip_m4))
+        end
+
+        # Extreme-scale per-nibble dequantize-first checks on g64x2 (K = 4096, odd N = 3)
+        x_g2_cancel = Nx.broadcast(Nx.tensor(bf16_huge, type: :bf16), {1, 4096}) |> to_gpu()
+        w_g2_eights = Nx.broadcast(Nx.tensor(0x88888888, type: :u32), {3, 512}) |> to_gpu()
+        s_g2_bf = Nx.broadcast(Nx.tensor(0.125, type: :bf16), {3, 64}) |> to_gpu()
+        b_g2_bf = Nx.broadcast(Nx.tensor(-1.0, type: :bf16), {3, 64}) |> to_gpu()
+
+        qw_g2_cancel =
+          Quantization.new(w_g2_eights, s_g2_bf, b_g2_bf, bits: 4, group_size: 64, mode: :affine)
+
+        y_g2_cancel =
+          run_m4_native!(&Ops.qmm_plain/2, [x_g2_cancel, qw_g2_cancel])
+          |> Nx.backend_transfer(Nx.BinaryBackend)
+          |> Nx.as_type(:f32)
+          |> Nx.to_flat_list()
+
+        assert y_g2_cancel == [0.0, 0.0, 0.0]
+
+        x_g2_z =
+          Nx.tensor([[:math.pow(2.0, 100) | List.duplicate(0.0, 4095)]], type: :bf16) |> to_gpu()
+
+        w_g2_z =
+          Nx.tensor(List.duplicate([0x00000001 | List.duplicate(0, 511)], 3), type: :u32)
+          |> to_gpu()
+
+        s_g2_z = Nx.broadcast(Nx.tensor(:math.pow(2.0, 60), type: :bf16), {3, 64}) |> to_gpu()
+        b_g2_z = Nx.broadcast(Nx.tensor(-:math.pow(2.0, 60), type: :bf16), {3, 64}) |> to_gpu()
+        qw_g2_z = Quantization.new(w_g2_z, s_g2_z, b_g2_z, bits: 4, group_size: 64, mode: :affine)
+
+        y_g2_z =
+          run_m4_native!(&Ops.qmm_plain/2, [x_g2_z, qw_g2_z])
+          |> Nx.backend_transfer(Nx.BinaryBackend)
+          |> Nx.as_type(:f32)
+          |> Nx.to_flat_list()
+
+        assert y_g2_z == [0.0, 0.0, 0.0]
+
+        x_g2_u =
+          Nx.tensor([[0.0, 0.0, 0.0, :math.pow(2.0, -126) | List.duplicate(0.0, 4092)]],
+            type: :bf16
+          )
+          |> to_gpu()
+
+        w_g2_u =
+          Nx.tensor(List.duplicate([0x00001000 | List.duplicate(0, 511)], 3), type: :u32)
+          |> to_gpu()
+
+        s_g2_u = Nx.broadcast(Nx.tensor(:math.pow(2.0, 126), type: :bf16), {3, 64}) |> to_gpu()
+        b_g2_u = Nx.broadcast(Nx.tensor(0.0, type: :bf16), {3, 64}) |> to_gpu()
+        qw_g2_u = Quantization.new(w_g2_u, s_g2_u, b_g2_u, bits: 4, group_size: 64, mode: :affine)
+
+        y_g2_u =
+          run_m4_native!(&Ops.qmm_plain/2, [x_g2_u, qw_g2_u])
+          |> Nx.backend_transfer(Nx.BinaryBackend)
+          |> Nx.as_type(:f32)
+          |> Nx.to_flat_list()
+
+        assert y_g2_u == [1.0, 1.0, 1.0]
+
+        x_g2_f16 =
+          Nx.tensor([[32_768.0, :math.pow(2.0, -10) | List.duplicate(0.0, 4094)]], type: :f16)
+          |> to_gpu()
+
+        w_g2_f16 =
+          Nx.tensor(List.duplicate([0x88888898 | List.duplicate(0x88888888, 511)], 3), type: :u32)
+          |> to_gpu()
+
+        s_g2_f16 = Nx.broadcast(Nx.tensor(1.0, type: :f16), {3, 64}) |> to_gpu()
+
+        qw_g2_f16 =
+          Quantization.new(w_g2_f16, s_g2_f16, nil, bits: 4, group_size: 64, mode: :symmetric)
+
+        y_g2_f16 =
+          run_m4_native!(&Ops.qmm_plain/2, [x_g2_f16, qw_g2_f16])
+          |> Nx.backend_transfer(Nx.BinaryBackend)
+          |> Nx.as_type(:f32)
+          |> Nx.to_flat_list()
+
+        assert y_g2_f16 == List.duplicate(:math.pow(2.0, -10), 3)
 
         # K == 0 quantized matmul with M > 8 routes to NAX zero-fill natively without fallback
         x_k0 = Nx.broadcast(Nx.tensor(0.0, type: :bf16), {16, 0}) |> to_gpu()

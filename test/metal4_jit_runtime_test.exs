@@ -119,7 +119,7 @@ defmodule DarkFlameMaster.Metal4JitRuntimeTest do
     assert info.available == true
     assert info.enabled == true
     assert info.context_ready == true
-    assert info.bridge_abi == 2
+    assert info.bridge_abi == 3
     assert info.jit_ok == true
     assert info.jit_lang in [400, 410]
     {ctx, info}
@@ -292,10 +292,10 @@ defmodule DarkFlameMaster.Metal4JitRuntimeTest do
 
   describe "native Metal 4 runtime MSL compilation and binary archive caching" do
     @tag :gpu
-    test "exposes bridge ABI v2 metadata, device identity, and JIT counters" do
+    test "exposes bridge ABI metadata, device identity, and JIT counters" do
       if metal4_test_enabled?() do
         {_ctx, info} = require_metal4_jit!()
-        assert info.bridge_abi == 2
+        assert info.bridge_abi == 3
         assert info.jit_ok == true
         assert info.jit_lang in [400, 410]
         assert is_binary(info.gpu_arch) and byte_size(info.gpu_arch) > 0

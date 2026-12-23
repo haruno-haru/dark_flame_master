@@ -143,6 +143,10 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_qmm_w4_gemv_g64_bf16_inplace 98
   @k_qmm_w4_gemv_g64_f16 99
   @k_qmm_w4_gemv_g64_f16_inplace 100
+  @k_qmm_w4_gemv_g64x2_bf16 101
+  @k_qmm_w4_gemv_g64x2_bf16_inplace 102
+  @k_qmm_w4_gemv_g64x2_f16 103
+  @k_qmm_w4_gemv_g64x2_f16_inplace 104
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -2062,8 +2066,18 @@ defmodule DarkFlameMaster.Metal4Plan do
          staged_w4_ok?
        ) do
     cond do
+      m == 1 and bits == 4 and type in [{:bf, 16}, {:f, 16}] and group_size == 64 and k >= 4096 and
+        rem(k, 64) == 0 and x_aligned8? and ceil_div(n, 2) * 128 <= @max_u32 ->
+        {kid, inpl} =
+          case type do
+            {:bf, 16} -> {@k_qmm_w4_gemv_g64x2_bf16, @k_qmm_w4_gemv_g64x2_bf16_inplace}
+            {:f, 16} -> {@k_qmm_w4_gemv_g64x2_f16, @k_qmm_w4_gemv_g64x2_f16_inplace}
+          end
+
+        {kid, inpl, {ceil_div(n, 2), 1, 1}, {128, 1, 1}}
+
       m == 1 and bits == 4 and type in [{:bf, 16}, {:f, 16}] and group_size == 64 and k > 0 and
-        rem(k, 64) == 0 and x_aligned8? ->
+        rem(k, 64) == 0 and x_aligned8? and ceil_div(n, 2) * 64 <= @max_u32 ->
         {kid, inpl} =
           case type do
             {:bf, 16} -> {@k_qmm_w4_gemv_g64_bf16, @k_qmm_w4_gemv_g64_bf16_inplace}

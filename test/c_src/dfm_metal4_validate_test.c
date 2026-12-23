@@ -211,8 +211,8 @@ static DfmM4Cmd make_qmm_cmd(uint16_t kid, uint16_t kid_inpl, uint32_t M, uint32
     c.alias_a = (kid_inpl != 0xFFFFu) ? 4u : 0xFFu;
     c.alias_b = (kid_inpl != 0xFFFFu) ? 5u : 0xFFu;
     c.cmd_flags = (kid_inpl != 0xFFFFu) ? DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL : 0u;
-    if (meta.family == M4_FAM_QMM_W4_GEMV_G64) {
-        c.tg[0] = 64u; c.tg[1] = 1u; c.tg[2] = 1u;
+    if (meta.family == M4_FAM_QMM_W4_GEMV_G64 || meta.family == M4_FAM_QMM_W4_GEMV_G64X2) {
+        c.tg[0] = (meta.family == M4_FAM_QMM_W4_GEMV_G64X2) ? 128u : 64u; c.tg[1] = 1u; c.tg[2] = 1u;
         c.grid[0] = (uint32_t)dfm_m4_ceil_div_u64(N, 2u); c.grid[1] = 1u; c.grid[2] = 1u;
     } else if (meta.family == M4_FAM_QMM_W4_GEMV || meta.family == M4_FAM_QMM_W8_GEMV) {
         uint64_t rpt = (M == 1u && meta.family == M4_FAM_QMM_W8_GEMV) ? 8u : 4u;
@@ -391,6 +391,50 @@ static void test_grid_alignment_and_bounds(void) {
     ins[0].supported = 0u;
     CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
     ins[0].supported = 1u;
+
+    /* 1b) QMM W4 GEMV G64X2: requires tg=128, M=1, gs=64, K%64==0, 8B align on X, 16B align on W */
+    DfmM4Cmd cx2 = make_qmm_cmd(DFM_M4_K_QMM_W4_GEMV_G64X2_BF16, DFM_M4_K_QMM_W4_GEMV_G64X2_BF16_INPLACE,
+                                1u, 64u, 128u, 64u, 1u, 1u);
+    plen = pack_plan(plan, sizeof(plan), &cx2, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* In-place donated residual matches inplace partner cleanly */
+    DfmM4BufBinding outs_inpl[1] = { ins[4] };
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_inpl, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Non-residual epilogue=2 with aliased arg4/arg5 must reject inplace promotion on G64X2 (BF16 & F16) */
+    DfmM4Cmd cx2_ep2_bf16 = make_qmm_cmd(DFM_M4_K_QMM_W4_GEMV_G64X2_BF16,
+                                         DFM_M4_K_QMM_W4_GEMV_G64X2_BF16_INPLACE,
+                                         1u, 64u, 128u, 64u, 1u, 2u);
+    plen = pack_plan(plan, sizeof(plan), &cx2_ep2_bf16, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_inpl, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    DfmM4Cmd cx2_ep2_f16 = make_qmm_cmd(DFM_M4_K_QMM_W4_GEMV_G64X2_F16,
+                                        DFM_M4_K_QMM_W4_GEMV_G64X2_F16_INPLACE,
+                                        1u, 64u, 128u, 64u, 1u, 2u);
+    plen = pack_plan(plan, sizeof(plan), &cx2_ep2_f16, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_inpl, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Wrong tg=64 rejected for G64X2 */
+    cx2.tg[0] = 64u;
+    plen = pack_plan(plan, sizeof(plan), &cx2, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    cx2.tg[0] = 128u;
+
+    /* Misaligned X rejected for G64X2 */
+    plen = pack_plan(plan, sizeof(plan), &cx2, 1u, 0u, 0u);
+    ins[0].base_offset = 4u;
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    ins[0].base_offset = 0u;
+
+    /* Odd N tail grid=ceil_div(63, 2)=32 accepted, grid=31 rejected */
+    DfmM4Cmd cx2_odd = make_qmm_cmd(DFM_M4_K_QMM_W4_GEMV_G64X2_F16, 0xFFFFu, 1u, 63u, 128u, 64u, 0u, 0u);
+    DfmM4BufBinding outs_odd[1] = { make_binding(5u, 0u, 126u, 4096u) };
+    plen = pack_plan(plan, sizeof(plan), &cx2_odd, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_odd, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+    cx2_odd.grid[0] = 31u;
+    plen = pack_plan(plan, sizeof(plan), &cx2_odd, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_odd, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* 2) STAGED64 requires exact tg = {32, 4, 1} and 8B align on X/out */
     DfmM4BufBinding st_ins[5] = {
@@ -1311,14 +1355,16 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
     }
     if (m->family == M4_FAM_QMM_W4_GEMV || m->family == M4_FAM_QMM_W8_GEMV ||
         m->family == M4_FAM_QMM_W4_NAX || m->family == M4_FAM_QMM_W8_NAX ||
-        m->family == M4_FAM_QMM_W4_STAGED64 || m->family == M4_FAM_QMM_W4_GEMV_G64) {
+        m->family == M4_FAM_QMM_W4_STAGED64 || m->family == M4_FAM_QMM_W4_GEMV_G64 ||
+        m->family == M4_FAM_QMM_W4_GEMV_G64X2) {
         M4QmmParams p;
         memset(&p, 0, sizeof(p));
         uint32_t gs_opts[3] = { 32u, 64u, 128u };
-        p.M = (m->family == M4_FAM_QMM_W4_GEMV_G64) ? 1u : (1u + rng_u32(16u));
+        int is_g64_gemv = (m->family == M4_FAM_QMM_W4_GEMV_G64 || m->family == M4_FAM_QMM_W4_GEMV_G64X2);
+        p.M = is_g64_gemv ? 1u : (1u + rng_u32(16u));
         p.N = (1u + rng_u32(4u)) * 64u;
         p.K = (1u + rng_u32(4u)) * 64u;
-        p.group_size = (m->family == M4_FAM_QMM_W4_STAGED64 || m->family == M4_FAM_QMM_W4_GEMV_G64)
+        p.group_size = (m->family == M4_FAM_QMM_W4_STAGED64 || is_g64_gemv)
             ? 64u : gs_opts[rng_u32(3u)];
         p.has_bias = rng_u32(2u);
         p.epilogue = rng_u32(3u);
@@ -1472,7 +1518,7 @@ static void test_fuzz_malformed_pod_20000(void) {
             uint64_t sb = (rng_u32(2u) == 0u) ? 0u : (uint64_t)rng_u32(32768u);
             plen = pack_plan(plan_buf, sizeof(plan_buf), cmds, ncmd, sb, rng_u32(4u));
         } else if (mode == 2u) {
-            /* Family-structured commands spanning all 101 opcodes + random mutations */
+            /* Family-structured commands spanning all built-in opcodes + random mutations */
             uint32_t ncmd = 1u + rng_u32(5u);
             DfmM4Cmd cmds[5];
             memset(cmds, 0, sizeof(cmds));

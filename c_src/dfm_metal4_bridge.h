@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            2u
+#define DFM_M4_BRIDGE_ABI            3u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -182,7 +182,13 @@ typedef enum {
     DFM_M4_K_QMM_W4_GEMV_G64_F16 = 99,
     DFM_M4_K_QMM_W4_GEMV_G64_F16_INPLACE = 100,
 
-    DFM_M4_KERNEL_COUNT = 101
+    /* Cooperative 4-simdgroup 2-row exact M=1 group_size=64 W4 decode GEMV */
+    DFM_M4_K_QMM_W4_GEMV_G64X2_BF16 = 101,
+    DFM_M4_K_QMM_W4_GEMV_G64X2_BF16_INPLACE = 102,
+    DFM_M4_K_QMM_W4_GEMV_G64X2_F16 = 103,
+    DFM_M4_K_QMM_W4_GEMV_G64X2_F16_INPLACE = 104,
+
+    DFM_M4_KERNEL_COUNT = 105
 } DfmM4KernelId;
 
 typedef struct {

@@ -125,7 +125,13 @@ static const char *const kKernelNames[DFM_M4_KERNEL_COUNT] = {
     "dfm_m4_qmm_w4_gemv_g64_bf16",
     "dfm_m4_qmm_w4_gemv_g64_bf16_inplace",
     "dfm_m4_qmm_w4_gemv_g64_f16",
-    "dfm_m4_qmm_w4_gemv_g64_f16_inplace"
+    "dfm_m4_qmm_w4_gemv_g64_f16_inplace",
+
+    /* 101..104: Cooperative 4-simdgroup 2-row exact M=1 group_size=64 W4 decode GEMV */
+    "dfm_m4_qmm_w4_gemv_g64x2_bf16",
+    "dfm_m4_qmm_w4_gemv_g64x2_bf16_inplace",
+    "dfm_m4_qmm_w4_gemv_g64x2_f16",
+    "dfm_m4_qmm_w4_gemv_g64x2_f16_inplace"
 };
 
 /* Mirror of shader POD parameter structs for exact pre-encode validation. */
@@ -245,6 +251,7 @@ typedef enum {
     M4_FAM_QMM_W8_NAX,
     M4_FAM_QMM_W4_STAGED64,
     M4_FAM_QMM_W4_GEMV_G64,
+    M4_FAM_QMM_W4_GEMV_G64X2,
     M4_FAM_GEMM,
     M4_FAM_RMS_NORM,
     M4_FAM_QKV_POST,
@@ -618,6 +625,20 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.alias_b = 5u;
             m.write_mask = (uint16_t)(1u << 5);
             return m;
+        case DFM_M4_K_QMM_W4_GEMV_G64X2_BF16:
+        case DFM_M4_K_QMM_W4_GEMV_G64X2_BF16_INPLACE:
+        case DFM_M4_K_QMM_W4_GEMV_G64X2_F16:
+        case DFM_M4_K_QMM_W4_GEMV_G64X2_F16_INPLACE:
+            m.family = M4_FAM_QMM_W4_GEMV_G64X2;
+            m.nargs = 6u;
+            m.params_len = sizeof(M4QmmParams);
+            m.elem_bytes = 2u;
+            m.is_inplace = (uint8_t)((kid - DFM_M4_K_QMM_W4_GEMV_G64X2_BF16) & 1u);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : (uint16_t)(kid + 1u);
+            m.alias_a = 4u;
+            m.alias_b = 5u;
+            m.write_mask = (uint16_t)(1u << 5);
+            return m;
         default:
             return m;
     }
@@ -912,7 +933,8 @@ static int32_t dfm_m4_validate_kernel_params(
         case M4_FAM_QMM_W4_NAX:
         case M4_FAM_QMM_W8_NAX:
         case M4_FAM_QMM_W4_STAGED64:
-        case M4_FAM_QMM_W4_GEMV_G64: {
+        case M4_FAM_QMM_W4_GEMV_G64:
+        case M4_FAM_QMM_W4_GEMV_G64X2: {
             M4QmmParams p;
             memcpy(&p, cmd->params, sizeof(p));
             if (p.group_size != 32u && p.group_size != 64u && p.group_size != 128u) return DFM_M4_E_BOUNDS;
@@ -926,9 +948,10 @@ static int32_t dfm_m4_validate_kernel_params(
             if (p.K > 0u && ((p.K % p.group_size) != 0u || (p.K % k_align) != 0u)) {
                 return DFM_M4_E_BOUNDS;
             }
-            if (meta->family == M4_FAM_QMM_W4_GEMV_G64) {
+            if (meta->family == M4_FAM_QMM_W4_GEMV_G64 || meta->family == M4_FAM_QMM_W4_GEMV_G64X2) {
+                uint64_t tg_need = (meta->family == M4_FAM_QMM_W4_GEMV_G64X2) ? 128u : 64u;
                 uint64_t gx_need = dfm_m4_ceil_div_u64(p.N, 2u);
-                if (tg_total != 64u || p.M != 1u || p.K == 0u || p.group_size != 64u ||
+                if (tg_total != tg_need || p.M != 1u || p.K == 0u || p.group_size != 64u ||
                     (p.K % 64u) != 0u || cmd->grid[0] != gx_need ||
                     cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
                     return DFM_M4_E_BOUNDS;
@@ -1910,7 +1933,8 @@ static int32_t dfm_m4_prepare_cmd_bindings(
                             base_meta->family == M4_FAM_QMM_W4_NAX ||
                             base_meta->family == M4_FAM_QMM_W8_NAX ||
                             base_meta->family == M4_FAM_QMM_W4_STAGED64 ||
-                            base_meta->family == M4_FAM_QMM_W4_GEMV_G64) &&
+                            base_meta->family == M4_FAM_QMM_W4_GEMV_G64 ||
+                            base_meta->family == M4_FAM_QMM_W4_GEMV_G64X2) &&
                            cmd->params_len == sizeof(M4QmmParams)) {
                     M4QmmParams qp;
                     memcpy(&qp, cmd->params, sizeof(qp));
