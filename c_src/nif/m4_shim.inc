@@ -28,13 +28,16 @@ typedef struct {
         const DfmM4Ctx *ctx, const uint8_t *plan_data, size_t plan_len,
         const DfmM4BufBinding *inputs, uint32_t num_inputs,
         const DfmM4BufBinding *outputs, uint32_t num_outputs,
-        const DfmM4BufBinding *scratch
+        const DfmM4BufBinding *scratch,
+        const DfmM4JitView *jit_kernels, uint32_t num_jit_kernels
     );
     int32_t (*stream_exec)(
         DfmM4Stream *stream, const uint8_t *plan_data, size_t plan_len,
         const DfmM4BufBinding *inputs, uint32_t num_inputs,
         const DfmM4BufBinding *outputs, uint32_t num_outputs,
-        const DfmM4BufBinding *scratch, uint64_t exec_seq, int do_sync,
+        const DfmM4BufBinding *scratch,
+        const DfmM4JitView *jit_kernels, uint32_t num_jit_kernels,
+        uint64_t exec_seq, int do_sync,
         int *out_did_encode, uint64_t *out_completed_seq
     );
     int32_t (*stream_flush)(DfmM4Stream *stream, uint64_t *out_completed_seq);
@@ -110,24 +113,27 @@ static int32_t dfm_m4_call_validate_plan(
     const DfmM4Ctx *ctx, const uint8_t *plan, size_t plan_len,
     const DfmM4BufBinding *in, uint32_t nin,
     const DfmM4BufBinding *out, uint32_t nout,
-    const DfmM4BufBinding *scr
+    const DfmM4BufBinding *scr,
+    const DfmM4JitView *jit, uint32_t njit
 ) {
     return g_dfm_m4_test_ops.validate_plan
-        ? g_dfm_m4_test_ops.validate_plan(ctx, plan, plan_len, in, nin, out, nout, scr)
+        ? g_dfm_m4_test_ops.validate_plan(ctx, plan, plan_len, in, nin, out, nout, scr, jit, njit)
         : DFM_M4_OK;
 }
 static int32_t dfm_m4_call_stream_exec(
     DfmM4Stream *st, const uint8_t *plan, size_t plan_len,
     const DfmM4BufBinding *in, uint32_t nin,
     const DfmM4BufBinding *out, uint32_t nout,
-    const DfmM4BufBinding *scr, uint64_t exec_seq, int do_sync,
+    const DfmM4BufBinding *scr,
+    const DfmM4JitView *jit, uint32_t njit,
+    uint64_t exec_seq, int do_sync,
     int *out_did_encode, uint64_t *out_completed_seq
 ) {
     if (out_did_encode) *out_did_encode = 0;
     if (out_completed_seq) *out_completed_seq = 0;
     return g_dfm_m4_test_ops.stream_exec
         ? g_dfm_m4_test_ops.stream_exec(
-              st, plan, plan_len, in, nin, out, nout, scr, exec_seq, do_sync,
+              st, plan, plan_len, in, nin, out, nout, scr, jit, njit, exec_seq, do_sync,
               out_did_encode, out_completed_seq
           )
         : DFM_M4_E_UNSUPPORTED;
@@ -173,8 +179,8 @@ static int32_t dfm_m4_call_stream_reset(DfmM4Stream *st, uint64_t resume_seq) {
 #define dfm_m4_call_alloc_buf(ctx, len)                 dfm_m4_alloc_buf(ctx, len)
 #define dfm_m4_call_stream_create(ctx)                  dfm_m4_stream_create(ctx)
 #define dfm_m4_call_stream_destroy(st)                  dfm_m4_stream_destroy(st)
-#define dfm_m4_call_validate_plan(c,p,pl,i,ni,o,no,sc)  dfm_m4_validate_plan(c,p,pl,i,ni,o,no,sc)
-#define dfm_m4_call_stream_exec(st,p,pl,i,ni,o,no,s,sq,ds,de,oc) dfm_m4_stream_exec(st,p,pl,i,ni,o,no,s,sq,ds,de,oc)
+#define dfm_m4_call_validate_plan(c,p,pl,i,ni,o,no,sc,jk,nj) dfm_m4_validate_plan(c,p,pl,i,ni,o,no,sc,jk,nj)
+#define dfm_m4_call_stream_exec(st,p,pl,i,ni,o,no,s,jk,nj,sq,ds,de,oc) dfm_m4_stream_exec(st,p,pl,i,ni,o,no,s,jk,nj,sq,ds,de,oc)
 #define dfm_m4_call_stream_flush(st, oc)                dfm_m4_stream_flush(st, oc)
 #define dfm_m4_call_stream_wait_seq(st,sq,oc,oi)        dfm_m4_stream_wait_seq(st,sq,oc,oi)
 #define dfm_m4_call_stream_sync(st, oc)                 dfm_m4_stream_sync(st, oc)
@@ -216,19 +222,23 @@ static inline int32_t dfm_m4_call_validate_plan(
     const DfmM4Ctx *c, const uint8_t *p, size_t pl,
     const DfmM4BufBinding *i, uint32_t ni,
     const DfmM4BufBinding *o, uint32_t no,
-    const DfmM4BufBinding *sc
+    const DfmM4BufBinding *sc,
+    const DfmM4JitView *jk, uint32_t nj
 ) {
-    (void)c; (void)p; (void)pl; (void)i; (void)ni; (void)o; (void)no; (void)sc;
+    (void)c; (void)p; (void)pl; (void)i; (void)ni; (void)o; (void)no; (void)sc; (void)jk; (void)nj;
     return DFM_M4_E_UNSUPPORTED;
 }
 static inline int32_t dfm_m4_call_stream_exec(
     DfmM4Stream *s, const uint8_t *p, size_t pl,
     const DfmM4BufBinding *i, uint32_t ni,
     const DfmM4BufBinding *o, uint32_t no,
-    const DfmM4BufBinding *sc, uint64_t sq, int ds,
+    const DfmM4BufBinding *sc,
+    const DfmM4JitView *jk, uint32_t nj,
+    uint64_t sq, int ds,
     int *de, uint64_t *oc
 ) {
-    (void)s; (void)p; (void)pl; (void)i; (void)ni; (void)o; (void)no; (void)sc; (void)sq; (void)ds;
+    (void)s; (void)p; (void)pl; (void)i; (void)ni; (void)o; (void)no; (void)sc;
+    (void)jk; (void)nj; (void)sq; (void)ds;
     if (de) *de = 0;
     if (oc) *oc = 0;
     return DFM_M4_E_UNSUPPORTED;

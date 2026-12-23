@@ -7,7 +7,7 @@ defmodule DarkFlameMaster.Metal4Plan do
   alias DarkFlameMaster.Metal4Plan.Lower
 
   @plan_magic 0x344D4644
-  @plan_abi 1
+  @plan_abi 2
   @plan_flag_flush 1
   @max_args 14
   @max_params 128

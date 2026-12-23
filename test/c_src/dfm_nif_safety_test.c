@@ -3110,9 +3110,11 @@ static int32_t mock_m4_validate_plan(
     const DfmM4Ctx *ctx, const uint8_t *plan, size_t plan_len,
     const DfmM4BufBinding *in, uint32_t nin,
     const DfmM4BufBinding *out, uint32_t nout,
-    const DfmM4BufBinding *scr
+    const DfmM4BufBinding *scr,
+    const DfmM4JitView *jit, uint32_t njit
 ) {
     (void)ctx; (void)plan; (void)plan_len; (void)in; (void)nin; (void)out; (void)nout;
+    (void)jit; (void)njit;
     if (scr != NULL && scr->mtl_buf != NULL) {
         volatile uint8_t probe = *(const volatile uint8_t *)scr->mtl_buf;
         (void)probe;
@@ -3124,10 +3126,12 @@ static int32_t mock_m4_stream_exec(
     DfmM4Stream *st, const uint8_t *plan, size_t plan_len,
     const DfmM4BufBinding *in, uint32_t nin,
     const DfmM4BufBinding *out, uint32_t nout,
-    const DfmM4BufBinding *scr, uint64_t exec_seq, int do_sync,
+    const DfmM4BufBinding *scr,
+    const DfmM4JitView *jit, uint32_t njit,
+    uint64_t exec_seq, int do_sync,
     int *out_did_encode, uint64_t *out_completed_seq
 ) {
-    (void)st; (void)plan; (void)plan_len; (void)do_sync;
+    (void)st; (void)plan; (void)plan_len; (void)do_sync; (void)jit; (void)njit;
     pthread_mutex_lock(&g_m4_pause_lock);
     if (g_m4_pause_armed) {
         g_m4_pause_armed = 0;
@@ -3544,6 +3548,21 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         assert(atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_relaxed) == mojo_syncs_before);
         assert(atomic_load_explicit(&g_m4_reply_kind, memory_order_acquire) == 2);
         assert((ERL_NIF_TERM)atomic_load_explicit(&g_m4_reply_atom, memory_order_relaxed) == g_atoms.metal4_bounds_error);
+
+        /* Pre-switch validate_plan returning DFM_M4_E_ENCODE (e.g. M4RangeSet growth OOM)
+         * MUST also abort BEFORE syncing or switching away from DFM_Q_MOJO! */
+        atomic_store_explicit(&g_m4_force_validate_rc, DFM_M4_E_ENCODE, memory_order_release);
+        uint64_t sw_before_oom = atomic_load_explicit(&g_m4_switches, memory_order_acquire);
+        val_before = atomic_load_explicit(&g_m4_validates, memory_order_relaxed);
+        m4_send_before = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        rep = nif_gpu_exec_metal4_async(env, 9, argv);
+        assert(enif_is_identical(rep, g_atoms.pending));
+        assert(wait_for_send_count_gt(m4_send_before, 2000));
+        assert(atomic_load_explicit(&g_m4_validates, memory_order_relaxed) == val_before + 1);
+        assert(atomic_load_explicit(&g_mock_ctx_sync_calls, memory_order_relaxed) == mojo_syncs_before);
+        assert(atomic_load_explicit(&g_m4_switches, memory_order_acquire) == sw_before_oom);
+        assert(atomic_load_explicit(&g_m4_reply_kind, memory_order_acquire) == 3);
+        assert(atomic_load_explicit(&g_m4_reply_code, memory_order_relaxed) == -DFM_M4_E_ENCODE);
         atomic_store_explicit(&g_m4_force_validate_rc, DFM_M4_OK, memory_order_release);
 
         /* Valid switch back to Metal 4 (sync, growing m4_scratch to 16384) -> drains Mojo & preserves Mojo scratch! */

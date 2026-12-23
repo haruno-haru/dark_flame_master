@@ -466,22 +466,28 @@ static void dfm_gpu_exec_metal4_job(
         if (s->inflight_q == DFM_Q_MOJO) {
             int32_t vrc = dfm_m4_call_validate_plan(
                 d->m4_ctx, plan_bin.data, plan_bin.size,
-                in_binds, in_len, out_binds, out_len, &scr_bind
+                in_binds, in_len, out_binds, out_len, &scr_bind,
+                NULL, 0
             );
-            if (vrc == DFM_M4_E_UNSUPPORTED || vrc == DFM_M4_E_BOUNDS) {
-                pre_encode_err = vrc;
+            if (vrc != DFM_M4_OK) {
+                if (vrc == DFM_M4_E_UNSUPPORTED || vrc == DFM_M4_E_BOUNDS) {
+                    pre_encode_err = vrc;
+                } else {
+                    m4_rc = vrc;
+                }
             }
         }
-        if (pre_encode_err == DFM_M4_OK) {
+        if (pre_encode_err == DFM_M4_OK && m4_rc == DFM_M4_OK) {
             enter_rc = dfm_stream_enter_queue(s, DFM_Q_M4);
         }
-        if (pre_encode_err == DFM_M4_OK && enter_rc == 0) {
+        if (pre_encode_err == DFM_M4_OK && m4_rc == DFM_M4_OK && enter_rc == 0) {
             uint64_t next_seq = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed) + 1;
             int did_encode = 0;
             uint64_t m4_comp_seq = 0;
             m4_rc = dfm_m4_call_stream_exec(
                 s->m4_stream, plan_bin.data, plan_bin.size,
                 in_binds, in_len, out_binds, out_len, &scr_bind,
+                NULL, 0,
                 next_seq, do_sync, &did_encode, &m4_comp_seq
             );
             if (m4_rc == DFM_M4_E_UNSUPPORTED || m4_rc == DFM_M4_E_BOUNDS) {

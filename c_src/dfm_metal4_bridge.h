@@ -19,12 +19,19 @@ extern "C" {
 
 #define DFM_M4_BRIDGE_ABI            1u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
-#define DFM_M4_PLAN_ABI              1u
+#define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
 #define DFM_M4_MAX_ARGS              14u
 #define DFM_M4_MAX_PARAMS            128u
 #define DFM_M4_MAX_CMDS              4096u
 #define DFM_M4_NULL_BUF_BYTES        16384u
+
+/* Runtime-compiled kernel ID base and descriptor contract constants. */
+#define DFM_M4_JIT_BASE              0x8000u
+#define DFM_M4_JIT_DESC_ABI          1u
+#define DFM_M4_JIT_MAX_DYN           4u
+#define DFM_M4_JIT_F_GRID_STRIDE     1u
+#define DFM_M4_JIT_F_IDX32           2u
 
 /*
  * Non-dereferenceable sentinel stored in backing/slab m4_buf slots when no-copy
@@ -202,12 +209,50 @@ typedef struct {
     uint8_t alias_a;         /* 0xFF if unused */
     uint8_t alias_b;         /* 0xFF if unused */
     uint32_t cmd_flags;
-    uint32_t reserved;       /* Must be 0 */
+    uint32_t reserved;       /* 0 for built-ins; key_tag for JIT commands */
     uint32_t grid[3];
     uint32_t tg[3];
     DfmM4Arg args[DFM_M4_MAX_ARGS];
     uint8_t params[DFM_M4_MAX_PARAMS];
 } DfmM4Cmd;
+
+/* Immutable per-argument footprint and access contract for runtime-compiled kernels. */
+typedef struct {
+    uint64_t const_elems;
+    uint8_t access;
+    uint8_t full_write;
+    uint8_t elem_bytes;
+    uint8_t align;
+    uint8_t ndyn;
+    uint8_t dyn_word[DFM_M4_JIT_MAX_DYN];
+    uint8_t reserved[7];
+} DfmM4JitArgDesc;
+
+/* Immutable kernel descriptor audited before compilation and before plan execution. */
+typedef struct {
+    uint32_t desc_abi;
+    uint8_t nargs;
+    uint8_t params_len;
+    uint8_t alias_a;
+    uint8_t alias_b;
+    uint16_t read_mask;
+    uint16_t write_mask;
+    uint16_t full_write_mask;
+    uint16_t tg_multiple;
+    uint16_t tg_max;
+    uint16_t flags;
+    uint32_t key_tag;
+    DfmM4JitArgDesc args[DFM_M4_MAX_ARGS];
+} DfmM4JitKernelDesc;
+
+/* Per-invocation read-only view of a compiled runtime kernel passed to plan execution. */
+typedef struct {
+    const DfmM4JitKernelDesc *desc;
+    void *pso;
+    void *pso_inplace;
+    uint32_t max_tg;
+    uint32_t max_tg_inplace;
+} DfmM4JitView;
 
 /* Resolved buffer binding passed from dfm_nif.c to the bridge for one slot. */
 typedef struct {
@@ -264,6 +309,8 @@ typedef struct DfmM4Stream DfmM4Stream;
 _Static_assert(sizeof(DfmM4PlanHdr) == 24, "DfmM4PlanHdr layout mismatch");
 _Static_assert(sizeof(DfmM4Arg) == 24, "DfmM4Arg layout mismatch");
 _Static_assert(sizeof(DfmM4Cmd) == 504, "DfmM4Cmd layout mismatch");
+_Static_assert(sizeof(DfmM4JitArgDesc) == 24, "DfmM4JitArgDesc layout mismatch");
+_Static_assert(sizeof(DfmM4JitKernelDesc) == 360, "DfmM4JitKernelDesc layout mismatch");
 _Static_assert(sizeof(DfmM4Counters) == 56, "DfmM4Counters layout mismatch");
 #endif
 
@@ -303,6 +350,9 @@ void *dfm_m4_alloc_buf(DfmM4Ctx *ctx, size_t length);
 DfmM4Stream *dfm_m4_stream_create(DfmM4Ctx *ctx);
 void dfm_m4_stream_destroy(DfmM4Stream *stream);
 
+/* Pure-C11 structural audit of an immutable runtime kernel descriptor. */
+int32_t dfm_m4_jit_desc_audit(const DfmM4JitKernelDesc *desc);
+
 /* Pure read-only pre-encode validation of a binary POD plan against bound buffers. */
 int32_t dfm_m4_validate_plan(
     const DfmM4Ctx *ctx,
@@ -312,7 +362,9 @@ int32_t dfm_m4_validate_plan(
     uint32_t num_inputs,
     const DfmM4BufBinding *outputs,
     uint32_t num_outputs,
-    const DfmM4BufBinding *scratch
+    const DfmM4BufBinding *scratch,
+    const DfmM4JitView *jit_kernels,
+    uint32_t num_jit_kernels
 );
 
 /*
@@ -330,6 +382,8 @@ int32_t dfm_m4_stream_exec(
     const DfmM4BufBinding *outputs,
     uint32_t num_outputs,
     const DfmM4BufBinding *scratch,
+    const DfmM4JitView *jit_kernels,
+    uint32_t num_jit_kernels,
     uint64_t exec_seq,
     int do_sync,
     int *out_did_encode,

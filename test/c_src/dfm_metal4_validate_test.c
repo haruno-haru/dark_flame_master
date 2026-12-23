@@ -31,10 +31,30 @@
 #include "c_src/dfm_metal4_plan_validate.inc"
 #undef DFM_M4_VALIDATE_INCLUDED
 
-/* Distinct non-NULL sentinel handles representing synthetic MTLBuffer objects. */
+/* Distinct non-NULL sentinel handles representing synthetic MTLBuffer and JIT PSO objects. */
 static uint8_t g_fake_null_buf_obj;
 static uint8_t g_fake_pso_objs[DFM_M4_KERNEL_COUNT];
+static uint8_t g_fake_jit_pso_objs[16];
+static uint8_t g_fake_jit_pso_inpl_objs[16];
 static uint8_t g_fake_buf_objs[128];
+
+static int32_t validate_plan_no_jit(
+    const DfmM4Ctx *ctx,
+    const uint8_t *plan_data,
+    size_t plan_len,
+    const DfmM4BufBinding *inputs,
+    uint32_t num_inputs,
+    const DfmM4BufBinding *outputs,
+    uint32_t num_outputs,
+    const DfmM4BufBinding *scratch,
+    uint32_t *out_active_cmds,
+    DfmM4PlanHdr *out_hdr
+) {
+    return dfm_m4_validate_plan_internal(
+        ctx, plan_data, plan_len, inputs, num_inputs, outputs, num_outputs, scratch,
+        NULL, 0u, out_active_cmds, out_hdr, NULL
+    );
+}
 
 static void init_fake_ctx(DfmM4Ctx *ctx) {
     memset(ctx, 0, sizeof(*ctx));
@@ -262,29 +282,35 @@ static void test_null_and_header_guards(void) {
     DfmM4BufBinding ins[1] = { make_binding(0u, 0u, 512u, 4096u) };
     DfmM4BufBinding outs[1] = { make_binding(1u, 0u, 512u, 4096u) };
 
-    CHECK(dfm_m4_validate_plan_internal(NULL, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, NULL, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, sizeof(DfmM4PlanHdr) - 1u, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, NULL, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, NULL, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen - 1u, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(NULL, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, NULL, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, sizeof(DfmM4PlanHdr) - 1u, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, NULL, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, NULL, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen - 1u, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(dfm_m4_ceil_div_u64(128u, 0u) == 0u);
 
-    /* Corrupt magic, abi, flags */
+    /* Corrupt magic, abi (including legacy ABI 1), flags */
     DfmM4PlanHdr hdr;
     memcpy(&hdr, plan, sizeof(hdr));
     hdr.magic ^= 1u;
     memcpy(plan, &hdr, sizeof(hdr));
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     hdr.magic = DFM_M4_PLAN_MAGIC;
+    hdr.plan_abi = 1u;
+    memcpy(plan, &hdr, sizeof(hdr));
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
     hdr.plan_abi = DFM_M4_PLAN_ABI + 1u;
     memcpy(plan, &hdr, sizeof(hdr));
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     hdr.plan_abi = DFM_M4_PLAN_ABI;
     hdr.flags = 2u;
     memcpy(plan, &hdr, sizeof(hdr));
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* Exact-sized DFM_M4_MAX_CMDS + 1 valid-command plan isolates the max-cmds guard */
     size_t over_ncmd = (size_t)DFM_M4_MAX_CMDS + 1u;
@@ -297,14 +323,14 @@ static void test_null_and_header_guards(void) {
     for (size_t ci = 0u; ci < over_ncmd; ci++) {
         memcpy(over_plan + sizeof(DfmM4PlanHdr) + ci * sizeof(DfmM4Cmd), &c, sizeof(c));
     }
-    CHECK(dfm_m4_validate_plan_internal(&ctx, over_plan, over_len, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, over_plan, over_len, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     free(over_plan);
 
     /* Valid baseline */
     hdr.ncmd = 1u;
     memcpy(plan, &hdr, sizeof(hdr));
     uint32_t active = 0u;
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, &active, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, &active, NULL) == DFM_M4_OK);
     CHECK(active == 1u);
     printf("PASS: test_null_and_header_guards\n");
 }
@@ -331,39 +357,39 @@ static void test_grid_alignment_and_bounds(void) {
     DfmM4BufBinding outs[1] = { make_binding(5u, 0u, 128u, 4096u) };
     DfmM4Cmd c = make_qmm_cmd(DFM_M4_K_QMM_W4_GEMV_G64_BF16, 0xFFFFu, 1u, 64u, 128u, 64u, 1u, 0u);
     size_t plen = pack_plan(plan, sizeof(plan), &c, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
 
     /* Misaligned X (offset 4, needs 8B) */
     ins[0].base_offset = 4u;
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     ins[0].base_offset = 0u;
 
     /* Misaligned W (offset 8, needs 16B) */
     ins[1].base_offset = 8u;
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     ins[1].base_offset = 0u;
 
     /* Wrong grid[0] */
     c.grid[0] = 31u;
     plen = pack_plan(plan, sizeof(plan), &c, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     c.grid[0] = 32u;
 
     /* Non-1 tg[1] on non-staged64 kernel */
     c.tg[0] = 32u; c.tg[1] = 2u;
     plen = pack_plan(plan, sizeof(plan), &c, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     c.tg[0] = 64u; c.tg[1] = 1u;
 
     /* Physical mtl_cap overflow on slab sub-binding */
     ins[0].base_offset = 4000u; /* 4000 + 256 > 4096 */
     plen = pack_plan(plan, sizeof(plan), &c, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     ins[0].base_offset = 0u;
 
     /* Unsupported binding -> UNSUPPORTED */
     ins[0].supported = 0u;
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
     ins[0].supported = 1u;
 
     /* 2) STAGED64 requires exact tg = {32, 4, 1} and 8B align on X/out */
@@ -377,45 +403,45 @@ static void test_grid_alignment_and_bounds(void) {
     DfmM4BufBinding st_outs[1] = { make_binding(5u, 0u, 64u * 64u * 2u, 65536u) };
     DfmM4Cmd st = make_qmm_cmd(DFM_M4_K_QMM_W4_NAX_STAGED64_BF16, 0xFFFFu, 64u, 64u, 64u, 64u, 1u, 0u);
     plen = pack_plan(plan, sizeof(plan), &st, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, st_ins, 5u, st_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, st_ins, 5u, st_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
 
     /* Product 32*4*1 = 128 exceeds max_tg_threads = 64 even though each axis <= 64 */
     ctx.max_tg_threads[DFM_M4_K_QMM_W4_NAX_STAGED64_BF16] = 64u;
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, st_ins, 5u, st_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, st_ins, 5u, st_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     ctx.max_tg_threads[DFM_M4_K_QMM_W4_NAX_STAGED64_BF16] = 1024u;
 
     st.tg[0] = 128u; st.tg[1] = 1u;
     plen = pack_plan(plan, sizeof(plan), &st, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, st_ins, 5u, st_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, st_ins, 5u, st_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     st.tg[0] = 32u; st.tg[1] = 4u;
 
     /* Disabled PSO (e.g. lane self-test failed) -> UNSUPPORTED */
     ctx.psos[DFM_M4_K_QMM_W4_NAX_STAGED64_BF16] = NULL;
     plen = pack_plan(plan, sizeof(plan), &st, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, st_ins, 5u, st_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, st_ins, 5u, st_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
     ctx.psos[DFM_M4_K_QMM_W4_NAX_STAGED64_BF16] = &g_fake_pso_objs[DFM_M4_K_QMM_W4_NAX_STAGED64_BF16];
 
     /* 3) Epilogue == 2 and in-place contracts (use donated output to isolate epilogue checks) */
     DfmM4BufBinding don_out[1] = { ins[4] };
     DfmM4Cmd ok_ip_ep2 = make_qmm_cmd(DFM_M4_K_QMM_W4_GEMV_BF16_INPLACE, 0xFFFFu, 1u, 64u, 128u, 64u, 1u, 2u);
     plen = pack_plan(plan, sizeof(plan), &ok_ip_ep2, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, don_out, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, don_out, 1u, NULL, NULL, NULL) == DFM_M4_OK);
 
     /* Same epilogue==2 inplace on NON-donated output fails because out[0] is unreadable */
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     DfmM4Cmd bad_ep2 = make_qmm_cmd(DFM_M4_K_QMM_W4_GEMV_BF16, 0xFFFFu, 1u, 64u, 128u, 64u, 1u, 2u);
     plen = pack_plan(plan, sizeof(plan), &bad_ep2, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* In-place kernel with epilogue==0 on donated output isolates the epilogue-zero guard */
     DfmM4Cmd bad_ip_ep0 = make_qmm_cmd(DFM_M4_K_QMM_W4_GEMV_BF16_INPLACE, 0xFFFFu, 1u, 64u, 128u, 64u, 1u, 0u);
     plen = pack_plan(plan, sizeof(plan), &bad_ip_ep0, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, don_out, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, don_out, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     DfmM4Cmd bad_ep0_partner = make_qmm_cmd(DFM_M4_K_QMM_W4_GEMV_BF16, DFM_M4_K_QMM_W4_GEMV_BF16_INPLACE, 1u, 64u, 128u, 64u, 1u, 0u);
     plen = pack_plan(plan, sizeof(plan), &bad_ep0_partner, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 5u, don_out, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, don_out, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     printf("PASS: test_grid_alignment_and_bounds\n");
 }
@@ -431,7 +457,7 @@ static void test_scratch_and_range_set_growth(void) {
     /* 1) Reading uninitialized scratch -> BOUNDS */
     DfmM4Cmd bad_read = make_copy_cmd(DFM_M4_SPACE_SCRATCH, 0u, 0u, DFM_M4_SPACE_OUT, 0u, 0u, 128u, 0);
     size_t plen = pack_plan(plan, sizeof(plan), &bad_read, 1u, 256u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, outs, 1u, &scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, &scr, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* 2) Valid 3-command adjacent scratch write + merge round trip ([0,64) + [64,128) -> [0,128)) */
     DfmM4Cmd cmds[3];
@@ -439,28 +465,28 @@ static void test_scratch_and_range_set_growth(void) {
     cmds[1] = make_copy_cmd(DFM_M4_SPACE_IN, 0u, 64u, DFM_M4_SPACE_SCRATCH, 0u, 64u, 64u, 0);
     cmds[2] = make_copy_cmd(DFM_M4_SPACE_SCRATCH, 0u, 0u, DFM_M4_SPACE_OUT, 0u, 0u, 128u, 0);
     plen = pack_plan(plan, sizeof(plan), cmds, 3u, 128u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, outs, 1u, &scr, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, &scr, NULL, NULL) == DFM_M4_OK);
 
     /* 3) Missing or undersized scratch binding on an otherwise valid plan -> BOUNDS.
      * Use commands touching only [0, 64) with hdr.scratch_bytes = 128 so small_scr (64 B)
      * satisfies every per-arg offset check and isolates the header scratch-size guard. */
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     DfmM4BufBinding out64[1] = { make_binding(1u, 0u, 64u, 4096u) };
     DfmM4Cmd scr64_cmds[2];
     scr64_cmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 0u, 0u, DFM_M4_SPACE_SCRATCH, 0u, 0u, 64u, 0);
     scr64_cmds[1] = make_copy_cmd(DFM_M4_SPACE_SCRATCH, 0u, 0u, DFM_M4_SPACE_OUT, 0u, 0u, 64u, 0);
     size_t scr64_len = pack_plan(plan, sizeof(plan), scr64_cmds, 2u, 128u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, scr64_len, ins, 1u, out64, 1u, &scr, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, scr64_len, ins, 1u, out64, 1u, &scr, NULL, NULL) == DFM_M4_OK);
     DfmM4BufBinding small_scr = make_binding(2u, 0u, 64u, 64u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, scr64_len, ins, 1u, out64, 1u, &small_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, scr64_len, ins, 1u, out64, 1u, &small_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* Restore 3-command plan for overlap checks */
     plen = pack_plan(plan, sizeof(plan), cmds, 3u, 128u, 0u);
 
     /* 4) Scratch overlapping input or output -> UNSUPPORTED */
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, outs, 1u, &ins[0], NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, &ins[0], NULL, NULL) == DFM_M4_E_UNSUPPORTED);
     DfmM4BufBinding ov_out = make_binding(1u, 0u, 512u, 4096u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, outs, 1u, &ov_out, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, outs, 1u, &ov_out, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
 
     /* 5) Writing and reading initialized [128, 192) beyond hdr.scratch_bytes (128) even when
      * scr.logical_len (8192) is larger -> BOUNDS; passes with hdr.scratch_bytes = 192 to isolate clamp. */
@@ -468,9 +494,9 @@ static void test_scratch_and_range_set_growth(void) {
     clamp_cmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 0u, 0u, DFM_M4_SPACE_SCRATCH, 0u, 128u, 64u, 0);
     clamp_cmds[1] = make_copy_cmd(DFM_M4_SPACE_SCRATCH, 0u, 128u, DFM_M4_SPACE_OUT, 0u, 0u, 64u, 0);
     size_t clamp_ok_len = pack_plan(plan, sizeof(plan), clamp_cmds, 2u, 192u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, clamp_ok_len, ins, 1u, out64, 1u, &scr, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, clamp_ok_len, ins, 1u, out64, 1u, &scr, NULL, NULL) == DFM_M4_OK);
     size_t clamp_bad_len = pack_plan(plan, sizeof(plan), clamp_cmds, 2u, 128u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, clamp_bad_len, ins, 1u, out64, 1u, &scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, clamp_bad_len, ins, 1u, out64, 1u, &scr, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* 6) Force M4RangeSet heap expansion (> 64 disjoint ranges) + clean free */
     DfmM4Cmd many[72];
@@ -481,7 +507,7 @@ static void test_scratch_and_range_set_growth(void) {
     many[70] = make_copy_cmd(DFM_M4_SPACE_SCRATCH, 0u, 69u * 32u, DFM_M4_SPACE_OUT, 0u, 0u, 16u, 0);
     DfmM4BufBinding out16[1] = { make_binding(1u, 0u, 16u, 4096u) };
     plen = pack_plan(plan, sizeof(plan), many, 71u, 4096u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 1u, out16, 1u, &scr, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 1u, out16, 1u, &scr, NULL, NULL) == DFM_M4_OK);
 
     printf("PASS: test_scratch_and_range_set_growth\n");
 }
@@ -559,12 +585,12 @@ static void test_qkv_post_validation(void) {
 
     uint8_t plan3[sizeof(DfmM4PlanHdr) + 3u * sizeof(DfmM4Cmd)];
     size_t plen = pack_plan(plan3, sizeof(plan3), cmds, 3u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan3, plen, ins_full, 8u, outs, 3u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan3, plen, ins_full, 8u, outs, 3u, NULL, NULL, NULL) == DFM_M4_OK);
 
     /* Short k_cache arg length on QKV_POST only (COPY_BYTES passes cleanly) -> BOUNDS */
     cmds[2].args[6].length = outs[1].logical_len - 2u;
     plen = pack_plan(plan3, sizeof(plan3), cmds, 3u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan3, plen, ins_full, 8u, outs, 3u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan3, plen, ins_full, 8u, outs, 3u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     cmds[2].args[6].length = outs[1].logical_len;
 
     /* Invalid slice stride < slice_heads * dim -> BOUNDS */
@@ -572,13 +598,13 @@ static void test_qkv_post_validation(void) {
     p.q_slice_heads = 2u;
     memcpy(cmds[2].params, &p, sizeof(p));
     plen = pack_plan(plan3, sizeof(plan3), cmds, 3u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan3, plen, ins_full, 8u, outs, 3u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan3, plen, ins_full, 8u, outs, 3u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* Without preceding copy on outputs 1&2 -> out_defined[1]==0 -> BOUNDS */
     p.q_slice_stride = 0u; p.q_slice_heads = 0u;
     memcpy(qkv.params, &p, sizeof(p));
     plen = pack_plan(plan, sizeof(plan), &qkv, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 6u, outs, 3u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 6u, outs, 3u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     printf("PASS: test_qkv_post_validation\n");
 }
@@ -592,15 +618,15 @@ static void test_out_defined_donation_liveness_and_aliasing(void) {
     DfmM4BufBinding out_nonempty[1] = { make_binding(1u, 0u, 64u, 4096u) };
     DfmM4BufBinding out_empty[1] = { make_binding(1u, 0u, 0u, 4096u) };
     size_t plen = pack_plan(plan, sizeof(plan), NULL, 0u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, NULL, 0u, out_nonempty, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, NULL, 0u, out_empty, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, NULL, 0u, out_nonempty, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, NULL, 0u, out_empty, 1u, NULL, NULL, NULL) == DFM_M4_OK);
 
     /* 2) Valid donated in-place RMSNorm */
     DfmM4BufBinding don_in[1] = { make_binding(0u, 0u, 512u, 4096u) };
     DfmM4BufBinding don_out[1] = { don_in[0] };
     DfmM4Cmd c_rms = make_rms_norm_cmd(4u, 64u, DFM_M4_K_RMS_NORM_BF16, DFM_M4_K_RMS_NORM_BF16_INPLACE);
     plen = pack_plan(plan, sizeof(plan), &c_rms, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, don_in, 1u, don_out, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, don_in, 1u, don_out, 1u, NULL, NULL, NULL) == DFM_M4_OK);
 
     /* 3) Donation liveness violation: cmd 0 overwrites donated in[0] via out[0], cmd 1 reads in[0] */
     DfmM4BufBinding two_outs[2] = { don_in[0], make_binding(2u, 0u, 512u, 4096u) };
@@ -609,12 +635,12 @@ static void test_out_defined_donation_liveness_and_aliasing(void) {
     cmds[1] = make_rms_norm_cmd(4u, 64u, DFM_M4_K_RMS_NORM_BF16, 0xFFFFu);
     cmds[1].args[2].slot = 1u; /* writes out[1], reads overwritten in[0] */
     plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, don_in, 1u, two_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, don_in, 1u, two_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
 
     /* 4) Donation liveness via inpl_src_arg: cmd 0 overwrites in[0], cmd 1 aliases in[0] -> out[0] again */
     cmds[1] = c_rms;
     plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, don_in, 1u, don_out, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, don_in, 1u, don_out, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
 
     /* 5) Commutative ELEM_BINARY donated-b swap (add ok, sub rejected) */
     DfmM4BufBinding bin_ins[2] = {
@@ -624,11 +650,11 @@ static void test_out_defined_donation_liveness_and_aliasing(void) {
     DfmM4BufBinding bin_out_b[1] = { bin_ins[1] }; /* out == b, a != out */
     DfmM4Cmd add_cmd = make_elem_binary_cmd(128u, 0u, DFM_M4_K_ELEM_BINARY_BF16, DFM_M4_K_ELEM_BINARY_BF16_INPLACE);
     plen = pack_plan(plan, sizeof(plan), &add_cmd, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, bin_ins, 2u, bin_out_b, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, bin_ins, 2u, bin_out_b, 1u, NULL, NULL, NULL) == DFM_M4_OK);
 
     DfmM4Cmd sub_cmd = make_elem_binary_cmd(128u, 1u, DFM_M4_K_ELEM_BINARY_BF16, DFM_M4_K_ELEM_BINARY_BF16_INPLACE);
     plen = pack_plan(plan, sizeof(plan), &sub_cmd, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, bin_ins, 2u, bin_out_b, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, bin_ins, 2u, bin_out_b, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
 
     /* 6) Overlapping distinct output buffers -> UNSUPPORTED */
     DfmM4BufBinding ov_outs[2] = {
@@ -636,22 +662,22 @@ static void test_out_defined_donation_liveness_and_aliasing(void) {
         make_binding(3u, 128u, 256u, 4096u)
     };
     plen = pack_plan(plan, sizeof(plan), &add_cmd, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, bin_ins, 2u, ov_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, bin_ins, 2u, ov_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
 
     /* 7) Writing to SPACE_IN or missing ARG_WRITE flag (512B baseline passes first) -> BOUNDS */
     DfmM4BufBinding out_512[1] = { make_binding(4u, 0u, 512u, 4096u) };
     DfmM4Cmd bad_wr = make_rms_norm_cmd(4u, 64u, DFM_M4_K_RMS_NORM_BF16, 0xFFFFu);
     plen = pack_plan(plan, sizeof(plan), &bad_wr, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, don_in, 1u, out_512, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, don_in, 1u, out_512, 1u, NULL, NULL, NULL) == DFM_M4_OK);
 
     bad_wr.args[2].flags = DFM_M4_ARG_READ;
     plen = pack_plan(plan, sizeof(plan), &bad_wr, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, don_in, 1u, out_512, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, don_in, 1u, out_512, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     bad_wr.args[2].flags = DFM_M4_ARG_WRITE;
     bad_wr.args[2].space = DFM_M4_SPACE_IN;
     plen = pack_plan(plan, sizeof(plan), &bad_wr, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, don_in, 1u, out_512, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, don_in, 1u, out_512, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     printf("PASS: test_out_defined_donation_liveness_and_aliasing\n");
 }
@@ -689,12 +715,12 @@ static void test_intra_arg_write_races(void) {
     memcpy(gemm.params, &gp, sizeof(gp));
     g_cmds[1] = gemm;
     size_t plen = pack_plan(plan, sizeof(plan), g_cmds, 2u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, g_ins, 2u, g_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, g_ins, 2u, g_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
 
     gp.out_batch_stride = 128u; /* < M*N = 256 -> race! */
     memcpy(g_cmds[1].params, &gp, sizeof(gp));
     plen = pack_plan(plan, sizeof(plan), g_cmds, 2u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, g_ins, 2u, g_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, g_ins, 2u, g_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* 2) PUT_SLICE_ND with overlapping dst_strides (src_shape={4,4}, dst_strides={2,1}) -> BOUNDS */
     DfmM4BufBinding ps_ins[2] = {
@@ -724,25 +750,355 @@ static void test_intra_arg_write_races(void) {
     memcpy(ps.params, &psp, sizeof(psp));
     cmds[1] = ps;
     plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ps_ins, 2u, ps_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ps_ins, 2u, ps_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
 
     /* Without preceding COPY_BYTES, PUT_SLICE_ND alone does not define output -> BOUNDS */
     plen = pack_plan(plan, sizeof(plan), &ps, 1u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ps_ins, 2u, ps_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ps_ins, 2u, ps_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* Overlapping strides {2, 1} on {4, 4} -> intra-arg write race -> BOUNDS */
     psp.dst_strides[0] = 2u;
     memcpy(cmds[1].params, &psp, sizeof(psp));
     plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ps_ins, 2u, ps_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ps_ins, 2u, ps_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* Zero stride on active axis -> BOUNDS */
     psp.dst_strides[0] = 0u;
     memcpy(cmds[1].params, &psp, sizeof(psp));
     plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
-    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ps_ins, 2u, ps_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ps_ins, 2u, ps_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     printf("PASS: test_intra_arg_write_races\n");
+}
+
+/* ---------------- Runtime Kernel Descriptor & Mixed-Plan Unit Tests ---------------- */
+
+static DfmM4JitArgDesc make_jit_arg_desc(
+    uint64_t const_elems,
+    uint8_t access,
+    uint8_t full_write,
+    uint8_t elem_bytes,
+    uint8_t align,
+    uint8_t ndyn,
+    const uint8_t *dyn_words
+) {
+    DfmM4JitArgDesc a;
+    memset(&a, 0, sizeof(a));
+    a.const_elems = const_elems;
+    a.access = access;
+    a.full_write = full_write;
+    a.elem_bytes = elem_bytes;
+    a.align = align;
+    a.ndyn = ndyn;
+    for (uint8_t i = 0; i < DFM_M4_JIT_MAX_DYN; i++) {
+        a.dyn_word[i] = (i < ndyn && dyn_words) ? dyn_words[i] : 0xFFu;
+    }
+    return a;
+}
+
+static DfmM4JitKernelDesc make_jit_binary_desc(
+    uint64_t const_elems,
+    uint8_t elem_bytes,
+    uint8_t ndyn,
+    const uint8_t *dyn_words,
+    uint8_t params_len,
+    uint16_t flags,
+    uint32_t key_tag,
+    int allow_inplace
+) {
+    DfmM4JitKernelDesc d;
+    memset(&d, 0, sizeof(d));
+    d.desc_abi = DFM_M4_JIT_DESC_ABI;
+    d.nargs = 3u;
+    d.params_len = params_len;
+    d.alias_a = allow_inplace ? 0u : 0xFFu;
+    d.alias_b = allow_inplace ? 2u : 0xFFu;
+    d.read_mask = (uint16_t)((1u << 0) | (1u << 1));
+    d.write_mask = (uint16_t)(1u << 2);
+    d.full_write_mask = (uint16_t)(1u << 2);
+    d.tg_multiple = 1u;
+    d.tg_max = 256u;
+    d.flags = flags;
+    d.key_tag = key_tag;
+    d.args[0] = make_jit_arg_desc(const_elems, DFM_M4_ARG_READ, 0u, elem_bytes, elem_bytes, ndyn, dyn_words);
+    d.args[1] = make_jit_arg_desc(const_elems, DFM_M4_ARG_READ, 0u, elem_bytes, elem_bytes, ndyn, dyn_words);
+    d.args[2] = make_jit_arg_desc(const_elems, DFM_M4_ARG_WRITE, 1u, elem_bytes, elem_bytes, ndyn, dyn_words);
+    return d;
+}
+
+static DfmM4Cmd make_jit_binary_cmd(
+    uint16_t jit_idx,
+    const DfmM4JitKernelDesc *desc,
+    uint32_t n_elems,
+    uint64_t nbytes,
+    int enable_inplace
+) {
+    DfmM4Cmd c;
+    memset(&c, 0, sizeof(c));
+    c.kernel_id = (uint16_t)(DFM_M4_JIT_BASE + jit_idx);
+    c.kernel_inplace = enable_inplace ? c.kernel_id : 0xFFFFu;
+    c.nargs = desc->nargs;
+    c.params_len = desc->params_len;
+    c.alias_a = enable_inplace ? desc->alias_a : 0xFFu;
+    c.alias_b = enable_inplace ? desc->alias_b : 0xFFu;
+    c.cmd_flags = enable_inplace ? DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL : 0u;
+    c.reserved = desc->key_tag;
+    c.tg[0] = 64u; c.tg[1] = 1u; c.tg[2] = 1u;
+    uint64_t gx = dfm_m4_ceil_div_u64(n_elems > 0u ? n_elems : 1u, c.tg[0]);
+    c.grid[0] = (gx > 65535u) ? 65535u : (uint32_t)gx;
+    c.grid[1] = 1u; c.grid[2] = 1u;
+    c.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, nbytes);
+    c.args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, nbytes);
+    c.args[2] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, nbytes);
+    memcpy(c.params, &n_elems, sizeof(n_elems));
+    return c;
+}
+
+static void test_jit_desc_audit(void) {
+    const uint8_t dw0[1] = { 0u };
+    DfmM4JitKernelDesc base = make_jit_binary_desc(
+        1u, 4u, 1u, dw0, 8u, DFM_M4_JIT_F_GRID_STRIDE | DFM_M4_JIT_F_IDX32, 0xA1B2C3D4u, 1
+    );
+    CHECK(dfm_m4_jit_desc_audit(NULL) == DFM_M4_E_BOUNDS);
+    CHECK(dfm_m4_jit_desc_audit(&base) == DFM_M4_OK);
+
+    /* tg_multiple == 32 with tg_max divisible by 32 */
+    DfmM4JitKernelDesc d = base;
+    d.tg_multiple = 32u; d.tg_max = 512u;
+    CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_OK);
+    d.tg_max = 500u; /* not divisible by 32 */
+    CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d.tg_multiple = 16u; d.tg_max = 256u;
+    CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d.tg_multiple = 1u; d.tg_max = 1025u;
+    CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+
+    /* desc_abi, nargs, params_len, flags, key_tag */
+    d = base; d.desc_abi = 0u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.nargs = 0u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.nargs = DFM_M4_MAX_ARGS + 1u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.params_len = 0u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.params_len = 6u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.params_len = 132u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.flags = DFM_M4_JIT_F_IDX32; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.flags = DFM_M4_JIT_F_GRID_STRIDE | 4u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.key_tag = 0u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+
+    /* Per-arg field validation */
+    d = base; d.args[0].const_elems = 0u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].access = 0u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].access = 4u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].full_write = 1u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[2].full_write = 2u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].elem_bytes = 3u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].align = 2u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].align = 6u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].align = 32u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].ndyn = 5u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].dyn_word[0] = 2u; /* params_len=8 -> nwords=2 */ CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].dyn_word[1] = 0u; /* unused must be 0xFF */ CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].reserved[3] = 1u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[3].const_elems = 1u; /* unused slot must be all-zero */ CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+
+    /* Mask consistency & non-zero write_mask */
+    d = base; d.read_mask ^= 1u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.write_mask ^= (1u << 2); CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.full_write_mask = 0u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base;
+    d.alias_a = 0xFFu; d.alias_b = 0xFFu;
+    d.args[2].access = DFM_M4_ARG_READ; d.args[2].full_write = 0u;
+    d.read_mask = 7u; d.write_mask = 0u; d.full_write_mask = 0u;
+    CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+
+    /* Alias pair contracts */
+    d = base; d.alias_a = 0u; d.alias_b = 0xFFu; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.alias_a = 2u; d.alias_b = 2u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.alias_a = 0u; d.alias_b = 1u; /* arg 1 is not full_write */ CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base;
+    d.args[0].access = (uint8_t)(DFM_M4_ARG_READ | DFM_M4_ARG_WRITE);
+    d.write_mask |= 1u;
+    CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].const_elems = 2u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].elem_bytes = 2u; d.args[0].align = 2u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+    d = base; d.args[0].dyn_word[0] = 1u; CHECK(dfm_m4_jit_desc_audit(&d) == DFM_M4_E_BOUNDS);
+
+    printf("PASS: test_jit_desc_audit\n");
+}
+
+static void test_jit_plan_validation(void) {
+    DfmM4Ctx ctx;
+    init_fake_ctx(&ctx);
+    uint8_t plan[sizeof(DfmM4PlanHdr) + 4u * sizeof(DfmM4Cmd)];
+
+    const uint8_t dw0[1] = { 0u };
+    DfmM4JitKernelDesc desc0 = make_jit_binary_desc(
+        1u, 4u, 1u, dw0, 8u, DFM_M4_JIT_F_GRID_STRIDE | DFM_M4_JIT_F_IDX32, 0x11223344u, 1
+    );
+    DfmM4JitKernelDesc desc1 = make_jit_binary_desc(
+        1u, 4u, 1u, dw0, 8u, DFM_M4_JIT_F_GRID_STRIDE | DFM_M4_JIT_F_IDX32, 0x55667788u, 1
+    );
+    DfmM4JitView jits[2] = {
+        { &desc0, &g_fake_jit_pso_objs[0], &g_fake_jit_pso_inpl_objs[0], 256u, 128u },
+        { &desc1, &g_fake_jit_pso_objs[1], NULL, 256u, 0u }
+    };
+
+    DfmM4BufBinding ins[2] = {
+        make_binding(0u, 0u, 1024u, 4096u),
+        make_binding(1u, 0u, 1024u, 4096u)
+    };
+    DfmM4BufBinding outs[1] = { make_binding(2u, 0u, 1024u, 4096u) };
+
+    /* 1) Valid out-of-place JIT command */
+    DfmM4Cmd c0 = make_jit_binary_cmd(0u, &desc0, 256u, 1024u, 0);
+    size_t plen = pack_plan(plan, sizeof(plan), &c0, 1u, 0u, 0u);
+    uint32_t active = 0u;
+    int has_jit = 0;
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, jits, 2u, &active, NULL, &has_jit) == DFM_M4_OK);
+    CHECK(active == 1u && has_jit == 1);
+
+    /* 2) Index bounds: j >= num_jit_kernels and kernel_id in gap [101, 0x8000) -> BOUNDS */
+    DfmM4Cmd c_oob = c0;
+    c_oob.kernel_id = (uint16_t)(DFM_M4_JIT_BASE + 2u);
+    plen = pack_plan(plan, sizeof(plan), &c_oob, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    c_oob.kernel_id = DFM_M4_KERNEL_COUNT;
+    plen = pack_plan(plan, sizeof(plan), &c_oob, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* 3) Anti-swap key_tag rejection: passing swapped jits = {desc1, desc0} rejects cmd targeting desc0 */
+    DfmM4JitView swapped[2] = { jits[1], jits[0] };
+    plen = pack_plan(plan, sizeof(plan), &c0, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, swapped, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* 4) NULL desc / NULL pso / corrupt desc -> UNSUPPORTED */
+    DfmM4JitView bad_j = jits[0];
+    bad_j.pso = NULL;
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, &bad_j, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+    bad_j = jits[0];
+    bad_j.desc = NULL;
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, &bad_j, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+    DfmM4JitKernelDesc corrupt = desc0;
+    corrupt.flags = 0u;
+    bad_j = jits[0];
+    bad_j.desc = &corrupt;
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, &bad_j, 1u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+
+    /* 5) Reject SKIP_IF_SAME_BUF, bad tg, and grid*tg > UINT32_MAX */
+    DfmM4Cmd c_bad = c0;
+    c_bad.cmd_flags = DFM_M4_CMD_FLAG_SKIP_IF_SAME_BUF;
+    plen = pack_plan(plan, sizeof(plan), &c_bad, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    c_bad = c0; c_bad.tg[1] = 2u;
+    plen = pack_plan(plan, sizeof(plan), &c_bad, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    c_bad = c0; c_bad.tg[0] = 512u; /* > max_tg = 256 */
+    plen = pack_plan(plan, sizeof(plan), &c_bad, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    c_bad = c0; c_bad.grid[1] = 2u; /* 1D JIT grid requires grid[1] == 1 */
+    plen = pack_plan(plan, sizeof(plan), &c_bad, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    c_bad = c0; c_bad.grid[2] = 2u; /* 1D JIT grid requires grid[2] == 1 */
+    plen = pack_plan(plan, sizeof(plan), &c_bad, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    c_bad = c0; c_bad.grid[0] = 0x4000000u; c_bad.grid[1] = 1u; c_bad.tg[0] = 64u; /* 2^32 > UINT32_MAX */
+    plen = pack_plan(plan, sizeof(plan), &c_bad, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* 6) Footprint uint64 overflow and IDX32 boundary */
+    const uint8_t dw01[2] = { 0u, 1u };
+    DfmM4JitKernelDesc ov_desc = make_jit_binary_desc(
+        1ULL << 40, 4u, 1u, dw0, 8u, DFM_M4_JIT_F_GRID_STRIDE, 0xCAFEBABEu, 0
+    );
+    DfmM4JitView ov_view = { &ov_desc, &g_fake_jit_pso_objs[2], NULL, 256u, 0u };
+    DfmM4Cmd c_ov = make_jit_binary_cmd(0u, &ov_desc, 1u << 26, 1024u, 0); /* 2^40 * 2^26 overflows u64 */
+    plen = pack_plan(plan, sizeof(plan), &c_ov, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, &ov_view, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    DfmM4JitKernelDesc idx32_desc = make_jit_binary_desc(
+        1u, 1u, 2u, dw01, 8u, DFM_M4_JIT_F_GRID_STRIDE | DFM_M4_JIT_F_IDX32, 0x33445566u, 0
+    );
+    DfmM4JitView idx32_view = { &idx32_desc, &g_fake_jit_pso_objs[3], NULL, 256u, 0u };
+    uint64_t huge_cap = (1ULL << 33);
+    DfmM4BufBinding huge_ins[2] = {
+        make_binding(0u, 0u, huge_cap, huge_cap),
+        make_binding(1u, 0u, huge_cap, huge_cap)
+    };
+    DfmM4BufBinding huge_out[1] = { make_binding(2u, 0u, 0xFFFFFFFFULL, huge_cap) };
+    DfmM4Cmd c_idx = make_jit_binary_cmd(0u, &idx32_desc, 1u, 0xFFFFFFFFULL, 0);
+    uint32_t w0 = 0xFFFFFFFFu, w1 = 1u; /* elems = 2^32 - 1 -> OK under IDX32 */
+    memcpy(c_idx.params + 0u, &w0, 4u);
+    memcpy(c_idx.params + 4u, &w1, 4u);
+    plen = pack_plan(plan, sizeof(plan), &c_idx, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, huge_ins, 2u, huge_out, 1u, NULL, &idx32_view, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* elems = 2^32 -> rejected under IDX32, accepted without IDX32 */
+    w0 = 0x80000000u; w1 = 2u;
+    huge_out[0] = make_binding(2u, 0u, 0x100000000ULL, huge_cap);
+    c_idx = make_jit_binary_cmd(0u, &idx32_desc, 1u, 0x100000000ULL, 0);
+    memcpy(c_idx.params + 0u, &w0, 4u);
+    memcpy(c_idx.params + 4u, &w1, 4u);
+    plen = pack_plan(plan, sizeof(plan), &c_idx, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, huge_ins, 2u, huge_out, 1u, NULL, &idx32_view, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    idx32_desc.flags = DFM_M4_JIT_F_GRID_STRIDE; /* 64-bit indexing */
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, huge_ins, 2u, huge_out, 1u, NULL, &idx32_view, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* 7) Strict MSL 5.2 in-place aliasing: with pso_inplace -> OK; without pso_inplace -> UNSUPPORTED; partial overlap -> UNSUPPORTED */
+    DfmM4BufBinding don_out[1] = { ins[0] };
+    DfmM4Cmd c_inpl = make_jit_binary_cmd(0u, &desc0, 256u, 1024u, 1);
+    plen = pack_plan(plan, sizeof(plan), &c_inpl, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, don_out, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* max_tg_inplace = 128 rejects tg[0] = 256 on in-place execution while allowing it out-of-place */
+    c_inpl.tg[0] = 256u;
+    plen = pack_plan(plan, sizeof(plan), &c_inpl, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_OK);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, don_out, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    c_inpl.tg[0] = 64u;
+
+    /* Exact aliasing when pso_inplace == NULL (jits[1]) -> UNSUPPORTED */
+    DfmM4Cmd c_no_ip = make_jit_binary_cmd(1u, &desc1, 256u, 1024u, 1);
+    plen = pack_plan(plan, sizeof(plan), &c_no_ip, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, don_out, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+
+    /* Partial overlap between alias_a and alias_b -> UNSUPPORTED */
+    DfmM4BufBinding part_out[1] = { make_binding(0u, 128u, 1024u, 4096u) };
+    plen = pack_plan(plan, sizeof(plan), &c_inpl, 1u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, part_out, 1u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+
+    /* 8) Mixed built-in + JIT scratch handoff & donation liveness */
+    DfmM4BufBinding scr = make_binding(20u, 0u, 2048u, 4096u);
+    DfmM4Cmd mixed[2];
+    mixed[0] = make_copy_cmd(DFM_M4_SPACE_IN, 0u, 0u, DFM_M4_SPACE_SCRATCH, 0u, 0u, 1024u, 0);
+    mixed[1] = make_jit_binary_cmd(0u, &desc0, 256u, 1024u, 0);
+    mixed[1].args[0] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_READ, 0u, 0u, 1024u);
+    plen = pack_plan(plan, sizeof(plan), mixed, 2u, 1024u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, &scr, jits, 2u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Uninitialized scratch read by JIT -> BOUNDS */
+    plen = pack_plan(plan, sizeof(plan), &mixed[1], 1u, 1024u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, outs, 1u, &scr, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Donation liveness: JIT cmd 0 overwrites donated in[0] via out[0], built-in cmd 1 reads in[0] -> UNSUPPORTED */
+    DfmM4BufBinding two_outs[2] = { ins[0], make_binding(5u, 0u, 1024u, 4096u) };
+    mixed[0] = make_jit_binary_cmd(0u, &desc0, 256u, 1024u, 1);
+    mixed[1] = make_copy_cmd(DFM_M4_SPACE_IN, 0u, 0u, DFM_M4_SPACE_OUT, 1u, 0u, 1024u, 0);
+    plen = pack_plan(plan, sizeof(plan), mixed, 2u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, two_outs, 2u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+
+    /* Reverse direction: built-in cmd 0 overwrites donated in[0], JIT cmd 1 tries in-place on in[0] -> UNSUPPORTED */
+    mixed[0] = make_rms_norm_cmd(4u, 64u, DFM_M4_K_RMS_NORM_F32, DFM_M4_K_RMS_NORM_F32_INPLACE);
+    mixed[1] = make_jit_binary_cmd(0u, &desc0, 256u, 1024u, 1);
+    mixed[1].args[2].slot = 1u;
+    plen = pack_plan(plan, sizeof(plan), mixed, 2u, 0u, 0u);
+    CHECK(dfm_m4_validate_plan_internal(&ctx, plan, plen, ins, 2u, two_outs, 2u, NULL, jits, 2u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+
+    printf("PASS: test_jit_plan_validation\n");
 }
 
 /* ---------------- Deterministic 20,000-Iteration Malformed-POD Fuzzer ---------------- */
@@ -783,6 +1139,8 @@ static void verify_accepted_plan_oracle(
     const DfmM4BufBinding *outputs,
     uint32_t num_outputs,
     const DfmM4BufBinding *scratch,
+    const DfmM4JitView *jit_kernels,
+    uint32_t num_jit_kernels,
     uint32_t active,
     const DfmM4PlanHdr *hdr
 ) {
@@ -791,6 +1149,12 @@ static void verify_accepted_plan_oracle(
     CHECK(hdr->ncmd <= DFM_M4_MAX_CMDS);
     CHECK(plen == sizeof(DfmM4PlanHdr) + (size_t)hdr->ncmd * sizeof(DfmM4Cmd));
     CHECK(active <= hdr->ncmd);
+
+    for (uint32_t j = 0; j < num_jit_kernels; j++) {
+        CHECK(jit_kernels != NULL);
+        CHECK(jit_kernels[j].desc != NULL && jit_kernels[j].pso != NULL);
+        CHECK(dfm_m4_jit_desc_audit(jit_kernels[j].desc) == DFM_M4_OK);
+    }
 
     DfmM4BufBinding eff_scratch_buf;
     const DfmM4BufBinding *eff_scratch = NULL;
@@ -808,7 +1172,6 @@ static void verify_accepted_plan_oracle(
     for (uint32_t ci = 0; ci < hdr->ncmd; ci++) {
         DfmM4Cmd cmd;
         memcpy(&cmd, cmd_bytes + (size_t)ci * sizeof(DfmM4Cmd), sizeof(cmd));
-        CHECK(cmd.kernel_id < DFM_M4_KERNEL_COUNT);
         CHECK(cmd.nargs <= DFM_M4_MAX_ARGS);
 
         DfmM4ResolvedArg rargs[DFM_M4_MAX_ARGS];
@@ -845,21 +1208,63 @@ static void verify_accepted_plan_oracle(
             }
         }
 
-        M4KernelMeta base_meta = dfm_m4_kernel_meta(cmd.kernel_id);
-        uint16_t eff_kernel = cmd.kernel_id;
-        int skip = 0;
-        int32_t prc = dfm_m4_prepare_cmd_bindings(
-            ctx, &cmd, &base_meta, rargs, &eff_kernel, &skip, NULL
-        );
-        CHECK(prc == DFM_M4_OK);
-        if (skip) continue;
+        if (cmd.kernel_id >= DFM_M4_JIT_BASE) {
+            uint32_t j = (uint32_t)cmd.kernel_id - DFM_M4_JIT_BASE;
+            CHECK(j < num_jit_kernels);
+            const DfmM4JitView *jv = &jit_kernels[j];
+            const DfmM4JitKernelDesc *desc = jv->desc;
+            CHECK(cmd.reserved == desc->key_tag);
+            CHECK(cmd.nargs == desc->nargs && cmd.params_len == desc->params_len);
+            int use_inplace = 0;
+            void *eff_pso = NULL;
+            uint32_t eff_max_tg = 0u;
+            int32_t prc = dfm_m4_prepare_jit_bindings(
+                ctx, &cmd, jv, rargs, &use_inplace, &eff_pso, &eff_max_tg, NULL
+            );
+            CHECK(prc == DFM_M4_OK);
+            CHECK(eff_pso != NULL);
+            CHECK(cmd.grid[0] >= 1u && cmd.grid[1] == 1u && cmd.grid[2] == 1u);
+            CHECK(cmd.tg[1] == 1u && cmd.tg[2] == 1u);
+            CHECK(cmd.tg[0] >= 1u && cmd.tg[0] <= eff_max_tg && (cmd.tg[0] % desc->tg_multiple) == 0u);
+            uint64_t gprod = 0u, tot = 0u;
+            CHECK(dfm_m4_mul3_u64(cmd.grid[0], cmd.grid[1], cmd.grid[2], &gprod) == 1);
+            CHECK(dfm_m4_mul_u64(gprod, cmd.tg[0], &tot) == 1 && tot <= UINT32_MAX);
+            for (uint8_t a = 0; a < desc->nargs; a++) {
+                const DfmM4JitArgDesc *ad = &desc->args[a];
+                uint64_t elems = ad->const_elems;
+                for (uint8_t i = 0; i < ad->ndyn; i++) {
+                    uint32_t w = 0u;
+                    memcpy(&w, cmd.params + (size_t)ad->dyn_word[i] * 4u, 4u);
+                    CHECK(dfm_m4_mul_u64(elems, (uint64_t)w, &elems) == 1);
+                }
+                if ((desc->flags & DFM_M4_JIT_F_IDX32) != 0u) {
+                    CHECK(elems <= UINT32_MAX);
+                }
+                uint64_t fp_bytes = 0u;
+                CHECK(dfm_m4_mul_u64(elems, (uint64_t)ad->elem_bytes, &fp_bytes) == 1);
+                const DfmM4ResolvedArg *check_ra = (use_inplace && a == cmd.alias_a)
+                    ? &rargs[cmd.alias_b] : &rargs[a];
+                CHECK(dfm_m4_need_buf(check_ra, fp_bytes, (uint64_t)ad->align) == 1);
+            }
+            oracle_active++;
+        } else {
+            CHECK(cmd.kernel_id < DFM_M4_KERNEL_COUNT);
+            M4KernelMeta base_meta = dfm_m4_kernel_meta(cmd.kernel_id);
+            uint16_t eff_kernel = cmd.kernel_id;
+            int skip = 0;
+            int32_t prc = dfm_m4_prepare_cmd_bindings(
+                ctx, &cmd, &base_meta, rargs, &eff_kernel, &skip, NULL
+            );
+            CHECK(prc == DFM_M4_OK);
+            if (skip) continue;
 
-        CHECK(eff_kernel < DFM_M4_KERNEL_COUNT);
-        CHECK(ctx->psos[eff_kernel] != NULL);
-        uint64_t tg_total = 0u;
-        CHECK(dfm_m4_mul3_u64(cmd.tg[0], cmd.tg[1], cmd.tg[2], &tg_total) == 1);
-        CHECK(tg_total >= 1u && tg_total <= (uint64_t)ctx->max_tg_threads[eff_kernel]);
-        oracle_active++;
+            CHECK(eff_kernel < DFM_M4_KERNEL_COUNT);
+            CHECK(ctx->psos[eff_kernel] != NULL);
+            uint64_t tg_total = 0u;
+            CHECK(dfm_m4_mul3_u64(cmd.tg[0], cmd.tg[1], cmd.tg[2], &tg_total) == 1);
+            CHECK(tg_total >= 1u && tg_total <= (uint64_t)ctx->max_tg_threads[eff_kernel]);
+            oracle_active++;
+        }
     }
 
     CHECK(oracle_active == active);
@@ -977,14 +1382,33 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
     }
 }
 
+static DfmM4JitKernelDesc gen_random_valid_jit_desc(uint32_t seed_tag) {
+    static const uint8_t ebs[4] = { 1u, 2u, 4u, 8u };
+    uint8_t eb = ebs[rng_u32(4u)];
+    uint8_t ndyn = (uint8_t)rng_u32(3u);
+    uint8_t dw[2] = { 0u, 1u };
+    uint8_t plen = (uint8_t)((2u + rng_u32(4u)) * 4u);
+    uint64_t ce = 1u + (uint64_t)rng_u32(8u);
+    uint16_t flags = (uint16_t)(DFM_M4_JIT_F_GRID_STRIDE | (rng_u32(2u) ? DFM_M4_JIT_F_IDX32 : 0u));
+    DfmM4JitKernelDesc d = make_jit_binary_desc(ce, eb, ndyn, dw, plen, flags, seed_tag | 1u, (int)rng_u32(2u));
+    if (rng_u32(2u) == 0u) {
+        d.tg_multiple = 32u;
+        d.tg_max = (uint16_t)(32u * (1u + rng_u32(16u)));
+    }
+    return d;
+}
+
 static void test_fuzz_malformed_pod_20000(void) {
     enum { FUZZ_ITERS = 20000 };
     uint8_t plan_buf[sizeof(DfmM4PlanHdr) + 8u * sizeof(DfmM4Cmd)];
     DfmM4BufBinding ins[8];
     DfmM4BufBinding outs[8];
     DfmM4BufBinding scr;
+    DfmM4JitKernelDesc jit_descs[4];
+    DfmM4JitView jit_views[4];
     DfmM4Ctx ctx;
     uint32_t ok_cnt = 0u, bounds_cnt = 0u, unsup_cnt = 0u, enc_cnt = 0u;
+    uint32_t jit_ok_cnt = 0u, desc_reject_cnt = 0u;
 
     for (uint32_t it = 0; it < FUZZ_ITERS; it++) {
         init_fake_ctx(&ctx);
@@ -1027,7 +1451,9 @@ static void test_fuzz_malformed_pod_20000(void) {
         if (rng_u32(10u) == 0u) scr.supported = 0u;
         const DfmM4BufBinding *scr_ptr = (rng_u32(6u) == 0u) ? NULL : &scr;
 
-        uint32_t mode = it % 4u;
+        uint32_t num_jit = 0u;
+        const DfmM4JitView *jit_ptr = NULL;
+        uint32_t mode = it % 6u;
         size_t plen = 0u;
 
         if (mode == 0u) {
@@ -1064,8 +1490,8 @@ static void test_fuzz_malformed_pod_20000(void) {
                 size_t pos = sizeof(DfmM4PlanHdr) + (size_t)rng_u32((uint32_t)(plen - sizeof(DfmM4PlanHdr)));
                 plan_buf[pos] ^= (uint8_t)(1u << rng_u32(8u));
             }
-        } else {
-            /* Mutated valid 1-2 command plans (high acceptance + deep boundary mutations) */
+        } else if (mode == 3u) {
+            /* Mutated valid 1-2 command built-in plans (high acceptance + deep boundary mutations) */
             uint32_t pick = rng_u32(4u);
             DfmM4Cmd cmds[2];
             uint32_t ncmd = 1u;
@@ -1109,21 +1535,109 @@ static void test_fuzz_malformed_pod_20000(void) {
                     plan_buf[pos] ^= (uint8_t)(1u << rng_u32(8u));
                 }
             }
+        } else if (mode == 4u) {
+            /* Mixed built-in + JIT plans with dynamic footprints, scratch handoffs, donations & mutations */
+            uint8_t dw0[1] = { 0u };
+            uint32_t elems = 32u * (1u + rng_u32(8u));
+            uint64_t nbytes = (uint64_t)elems * 4u;
+            jit_descs[0] = make_jit_binary_desc(
+                1u, 4u, 1u, dw0, 8u, DFM_M4_JIT_F_GRID_STRIDE | DFM_M4_JIT_F_IDX32,
+                (uint32_t)(0x90000001u + it), 1
+            );
+            jit_descs[1] = make_jit_binary_desc(
+                1u, 4u, 1u, dw0, 8u, DFM_M4_JIT_F_GRID_STRIDE,
+                (uint32_t)(0x70000001u + it), 0
+            );
+            jit_views[0].desc = &jit_descs[0];
+            jit_views[0].pso = &g_fake_jit_pso_objs[0];
+            jit_views[0].pso_inplace = (rng_u32(4u) == 0u) ? NULL : &g_fake_jit_pso_inpl_objs[0];
+            jit_views[0].max_tg = 256u;
+            jit_views[0].max_tg_inplace = 256u;
+            jit_views[1].desc = &jit_descs[1];
+            jit_views[1].pso = &g_fake_jit_pso_objs[1];
+            jit_views[1].pso_inplace = NULL;
+            jit_views[1].max_tg = 256u;
+            jit_views[1].max_tg_inplace = 0u;
+            num_jit = 2u;
+            jit_ptr = jit_views;
+
+            ins[0] = make_binding(0u, 0u, nbytes, 8192u);
+            ins[1] = make_binding(1u, 0u, nbytes, 8192u);
+            outs[0] = (rng_u32(3u) == 0u) ? ins[0] : make_binding(10u, 0u, nbytes, 8192u);
+            num_in = 2u; num_out = 1u;
+            scr = make_binding(30u, 0u, 4096u, 8192u);
+            scr_ptr = &scr;
+
+            DfmM4Cmd cmds[2];
+            uint32_t ncmd = 2u;
+            if (rng_u32(2u) == 0u) {
+                cmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 0u, 0u, DFM_M4_SPACE_SCRATCH, 0u, 0u, nbytes, 0);
+                cmds[1] = make_jit_binary_cmd(0u, &jit_descs[0], elems, nbytes, 0);
+                cmds[1].args[0] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_READ, 0u, 0u, nbytes);
+                plen = pack_plan(plan_buf, sizeof(plan_buf), cmds, ncmd, nbytes, 0u);
+            } else {
+                ncmd = 1u;
+                cmds[0] = make_jit_binary_cmd(0u, &jit_descs[0], elems, nbytes, 1);
+                plen = pack_plan(plan_buf, sizeof(plan_buf), cmds, ncmd, 0u, 0u);
+            }
+            if (rng_u32(3u) == 0u) {
+                uint32_t flips = 1u + rng_u32(2u);
+                for (uint32_t f = 0; f < flips; f++) {
+                    size_t pos = (size_t)rng_u32((uint32_t)plen);
+                    plan_buf[pos] ^= (uint8_t)(1u << rng_u32(8u));
+                }
+            }
+        } else {
+            /* Mode 5: Descriptor bit-flips tested both directly in audit and inside plan validation */
+            jit_descs[0] = gen_random_valid_jit_desc((uint32_t)(0x40000001u + it));
+            CHECK(dfm_m4_jit_desc_audit(&jit_descs[0]) == DFM_M4_OK);
+
+            uint32_t n_flips = rng_u32(4u);
+            uint8_t *raw_d = (uint8_t *)&jit_descs[0];
+            for (uint32_t f = 0; f < n_flips; f++) {
+                size_t pos = (size_t)rng_u32((uint32_t)sizeof(DfmM4JitKernelDesc));
+                raw_d[pos] ^= (uint8_t)(1u << rng_u32(8u));
+            }
+            int32_t arc = dfm_m4_jit_desc_audit(&jit_descs[0]);
+            CHECK(arc == DFM_M4_OK || arc == DFM_M4_E_BOUNDS);
+            if (arc != DFM_M4_OK) desc_reject_cnt++;
+
+            jit_views[0].desc = &jit_descs[0];
+            jit_views[0].pso = &g_fake_jit_pso_objs[0];
+            jit_views[0].pso_inplace = &g_fake_jit_pso_inpl_objs[0];
+            jit_views[0].max_tg = 256u;
+            jit_views[0].max_tg_inplace = 256u;
+            num_jit = 1u;
+            jit_ptr = jit_views;
+
+            uint64_t nbytes = 4096u;
+            ins[0] = make_binding(0u, 0u, nbytes, 8192u);
+            ins[1] = make_binding(1u, 0u, nbytes, 8192u);
+            outs[0] = make_binding(10u, 0u, nbytes, 8192u);
+            num_in = 2u; num_out = 1u;
+            DfmM4Cmd c = make_jit_binary_cmd(0u, &jit_descs[0], 4u, nbytes, 0);
+            uint32_t d1 = 4u;
+            memcpy(c.params + 4u, &d1, 4u);
+            plen = pack_plan(plan_buf, sizeof(plan_buf), &c, 1u, 0u, 0u);
         }
 
         const DfmM4BufBinding *in_ptr = (num_in == 0u && rng_u32(2u) == 0u) ? NULL : ins;
         const DfmM4BufBinding *out_ptr = (num_out == 0u && rng_u32(2u) == 0u) ? NULL : outs;
         uint32_t active = 0u;
         DfmM4PlanHdr out_hdr;
+        int has_jit = 0;
         int32_t rc = dfm_m4_validate_plan_internal(
-            &ctx, plan_buf, plen, in_ptr, num_in, out_ptr, num_out, scr_ptr, &active, &out_hdr
+            &ctx, plan_buf, plen, in_ptr, num_in, out_ptr, num_out, scr_ptr,
+            jit_ptr, num_jit, &active, &out_hdr, &has_jit
         );
         assert_valid_rc(rc);
         if (rc == DFM_M4_OK) {
             verify_accepted_plan_oracle(
-                &ctx, plan_buf, plen, in_ptr, num_in, out_ptr, num_out, scr_ptr, active, &out_hdr
+                &ctx, plan_buf, plen, in_ptr, num_in, out_ptr, num_out, scr_ptr,
+                jit_ptr, num_jit, active, &out_hdr
             );
             ok_cnt++;
+            if (has_jit) jit_ok_cnt++;
         } else if (rc == DFM_M4_E_BOUNDS) {
             bounds_cnt++;
         } else if (rc == DFM_M4_E_UNSUPPORTED) {
@@ -1133,11 +1647,13 @@ static void test_fuzz_malformed_pod_20000(void) {
         }
     }
 
-    CHECK(ok_cnt > 500u);
+    CHECK(ok_cnt > 1000u);
+    CHECK(jit_ok_cnt > 500u);
+    CHECK(desc_reject_cnt > 1000u);
     CHECK(bounds_cnt > 5000u);
-    CHECK(unsup_cnt > 100u);
-    printf("PASS: test_fuzz_malformed_pod_20000 (ok=%u bounds=%u unsupported=%u encode=%u)\n",
-           ok_cnt, bounds_cnt, unsup_cnt, enc_cnt);
+    CHECK(unsup_cnt > 1000u);
+    printf("PASS: test_fuzz_malformed_pod_20000 (ok=%u jit_ok=%u desc_rej=%u bounds=%u unsupported=%u encode=%u)\n",
+           ok_cnt, jit_ok_cnt, desc_reject_cnt, bounds_cnt, unsup_cnt, enc_cnt);
 }
 
 int main(void) {
@@ -1148,6 +1664,8 @@ int main(void) {
     test_qkv_post_validation();
     test_out_defined_donation_liveness_and_aliasing();
     test_intra_arg_write_races();
+    test_jit_desc_audit();
+    test_jit_plan_validation();
     test_fuzz_malformed_pod_20000();
     printf("ALL METAL 4 PURE-C VALIDATOR & 20K FUZZ TESTS PASSED\n");
     return 0;

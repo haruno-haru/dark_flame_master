@@ -1021,10 +1021,13 @@ int32_t dfm_m4_validate_plan(
     uint32_t num_inputs,
     const DfmM4BufBinding *outputs,
     uint32_t num_outputs,
-    const DfmM4BufBinding *scratch
+    const DfmM4BufBinding *scratch,
+    const DfmM4JitView *jit_kernels,
+    uint32_t num_jit_kernels
 ) {
     return dfm_m4_validate_plan_internal(
-        ctx, plan_data, plan_len, inputs, num_inputs, outputs, num_outputs, scratch, NULL, NULL
+        ctx, plan_data, plan_len, inputs, num_inputs, outputs, num_outputs, scratch,
+        jit_kernels, num_jit_kernels, NULL, NULL, NULL
     );
 }
 
@@ -1037,6 +1040,8 @@ int32_t dfm_m4_stream_exec(
     const DfmM4BufBinding *outputs,
     uint32_t num_outputs,
     const DfmM4BufBinding *scratch,
+    const DfmM4JitView *jit_kernels,
+    uint32_t num_jit_kernels,
     uint64_t exec_seq,
     int do_sync,
     int *out_did_encode,
@@ -1054,6 +1059,7 @@ int32_t dfm_m4_stream_exec(
     DfmM4Ctx *ctx = st->ctx;
     DfmM4PlanHdr hdr;
     uint32_t active_cmds = 0;
+    int has_jit = 0;
 
     /*
      * Pass 1: Pre-encode validation of ALL commands, shader access footprints, and output coverage.
@@ -1061,15 +1067,28 @@ int32_t dfm_m4_stream_exec(
      */
     int32_t vrc = dfm_m4_validate_plan_internal(
         ctx, plan_data, plan_len, inputs, num_inputs, outputs, num_outputs, scratch,
-        &active_cmds, &hdr
+        jit_kernels, num_jit_kernels, &active_cmds, &hdr, &has_jit
     );
     if (vrc != DFM_M4_OK) {
         return vrc;
     }
 
+    if (has_jit) {
+        return DFM_M4_E_UNSUPPORTED;
+    }
+
     /* Refuse new work on a stream that already suffered a fatal GPU fault (before encoding). */
     if (st->first_failed_seq != 0u) {
         return DFM_M4_E_GPU;
+    }
+
+    DfmM4BufBinding eff_scratch;
+    memset(&eff_scratch, 0, sizeof(eff_scratch));
+    if (scratch != NULL) {
+        eff_scratch = *scratch;
+        if (eff_scratch.logical_len > hdr.scratch_bytes) {
+            eff_scratch.logical_len = hdr.scratch_bytes;
+        }
     }
 
     const uint8_t *cmd_bytes = plan_data + sizeof(DfmM4PlanHdr);
@@ -1161,7 +1180,7 @@ int32_t dfm_m4_stream_exec(
             DfmM4ResolvedArg rargs[DFM_M4_MAX_ARGS];
             for (uint8_t a = 0; a < cmd.nargs; a++) {
                 int32_t arg_rc = dfm_m4_resolve_arg(
-                    ctx, &cmd.args[a], inputs, num_inputs, outputs, num_outputs, scratch, &rargs[a]
+                    ctx, &cmd.args[a], inputs, num_inputs, outputs, num_outputs, &eff_scratch, &rargs[a]
                 );
                 assert(arg_rc == DFM_M4_OK);
                 (void)arg_rc;

@@ -95,6 +95,13 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
                  Map.fetch!(c_defs, "DFM_M4_ARG_READ"),
                  Map.fetch!(c_defs, "DFM_M4_ARG_WRITE")
                )
+
+      assert Map.fetch!(c_defs, "DFM_M4_PLAN_ABI") == 2
+      assert Map.fetch!(c_defs, "DFM_M4_JIT_BASE") == 0x8000
+      assert Map.fetch!(c_defs, "DFM_M4_JIT_DESC_ABI") == 1
+      assert Map.fetch!(c_defs, "DFM_M4_JIT_MAX_DYN") == 4
+      assert Map.fetch!(c_defs, "DFM_M4_JIT_F_GRID_STRIDE") == 1
+      assert Map.fetch!(c_defs, "DFM_M4_JIT_F_IDX32") == 2
     end
 
     test "C header wire structs and 18 bridge/shader POD parameter structs match _Static_assert layouts" do
@@ -109,6 +116,8 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
                "DfmM4PlanHdr" => 24,
                "DfmM4Arg" => 24,
                "DfmM4Cmd" => 504,
+               "DfmM4JitArgDesc" => 24,
+               "DfmM4JitKernelDesc" => 360,
                "DfmM4Counters" => 56
              }
 
@@ -165,6 +174,20 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
         compute_c_struct_layout(Map.fetch!(h_structs, "DfmM4Cmd"), c_defs, known_sizes)
 
       assert cmd_size == 504
+
+      {jit_arg_size, jit_arg_align} =
+        compute_c_struct_layout(Map.fetch!(h_structs, "DfmM4JitArgDesc"), c_defs, known_sizes)
+
+      assert jit_arg_size == 24
+      assert jit_arg_align == 8
+
+      known_sizes = Map.put(known_sizes, "DfmM4JitArgDesc", {jit_arg_size, jit_arg_align})
+
+      {jit_desc_size, jit_desc_align} =
+        compute_c_struct_layout(Map.fetch!(h_structs, "DfmM4JitKernelDesc"), c_defs, known_sizes)
+
+      assert jit_desc_size == 360
+      assert jit_desc_align == 8
 
       {cnt_size, _} =
         compute_c_struct_layout(Map.fetch!(h_structs, "DfmM4Counters"), c_defs, known_sizes)
@@ -347,7 +370,10 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
     |> Enum.map(&String.trim/1)
     |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
     |> Enum.flat_map(fn decl ->
-      decl = String.replace(decl, ~r/\b_Atomic\s+/, "")
+      decl =
+        decl
+        |> String.replace(~r/\b_Atomic\s+/, "")
+        |> String.replace(~r/\bconst\s+/, "")
 
       case Regex.run(~r/^([A-Za-z0-9_]+)\s+(.+)$/s, decl) do
         [_, type_name, names_part] ->

@@ -153,7 +153,7 @@ else
   M4_CONFIG_FORCE_DEP :=
 endif
 
-.PHONY: all clean test-c-nif-sanitizers .m4_config_force
+.PHONY: all clean test-c-validate test-c-nif-sanitizers .m4_config_force
 
 .m4_config_force:
 	@:
@@ -189,11 +189,31 @@ $(NIF_SO): $(SRC) $(NIF_INCS) $(HEADERS) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DE
 	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -o "$(NIF_SO)" "$(SRC)" $(NIF_LDLIBS) $(LDLIBS)
 endif
 
+HOST_CC ?= $(if $(CROSS_PREFIX),cc,$(CC))
+
+test-c-validate: c_src/dfm_metal4_bridge.h $(M4_VALIDATE_INC) test/c_src/dfm_metal4_validate_test.c
+	@set -eu; \
+	tmp=$$(mktemp -d /tmp/dfm_m4_val.XXXXXX); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	san_cc="$(HOST_CC)"; \
+	if [ "$$san_cc" = "cc" ] && command -v clang >/dev/null 2>&1; then san_cc="clang"; fi; \
+	run_cc() { \
+	  case "$$san_cc" in \
+	    */*) if [ -x "$$san_cc" ]; then "$$san_cc" "$$@"; else $$san_cc "$$@"; fi ;; \
+	    *) $$san_cc "$$@" ;; \
+	  esac; \
+	}; \
+	echo "==> Pure-C11 Metal 4 plan validator & 20K mixed built-in+JIT fuzzer (ASan+UBSan)"; \
+	run_cc -std=c11 -Wall -Wextra -Werror -I. \
+	  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+	  test/c_src/dfm_metal4_validate_test.c -o "$$tmp/dfm_m4_validate_asan"; \
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/dfm_m4_validate_asan"
+
 test-c-nif-sanitizers: $(SRC) $(NIF_INCS) $(HEADERS) $(M4_VALIDATE_INC) test/c_src/dfm_nif_safety_test.c test/c_src/dfm_metal4_validate_test.c test/c_src/erl_nif.h
 	@set -eu; \
 	tmp=$$(mktemp -d /tmp/dfm_nif_san.XXXXXX); \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	san_cc="$(CC)"; \
+	san_cc="$(HOST_CC)"; \
 	if [ "$$san_cc" = "cc" ] && command -v clang >/dev/null 2>&1; then san_cc="clang"; fi; \
 	run_cc() { \
 	  case "$$san_cc" in \
@@ -244,7 +264,7 @@ test-c-nif-sanitizers: $(SRC) $(NIF_INCS) $(HEADERS) $(M4_VALIDATE_INC) test/c_s
 	  > "$$tmp/standalone_verify_check.c"; \
 	printf '%s\n' \
 	  '#include "c_src/dfm_metal4_bridge.h"' \
-	  'int main(void) { return (sizeof(DfmM4PlanHdr) == 24 && sizeof(DfmM4Arg) == 24 && sizeof(DfmM4Cmd) == 504) ? 0 : 1; }' \
+	  'int main(void) { return (sizeof(DfmM4PlanHdr) == 24 && sizeof(DfmM4Arg) == 24 && sizeof(DfmM4Cmd) == 504 && sizeof(DfmM4JitArgDesc) == 24 && sizeof(DfmM4JitKernelDesc) == 360) ? 0 : 1; }' \
 	  > "$$tmp/metal4_bridge_hdr_check.c"; \
 	run_cc -std=c11 -Wall -Wextra -Werror -I. \
 	  "$$tmp/dlpack_abi_check.c" -o "$$tmp/dlpack_abi_check_bare"; \

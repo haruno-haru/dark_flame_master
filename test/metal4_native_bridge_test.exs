@@ -495,7 +495,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
   defp raw_plan(cmds, scratch_bytes \\ 0, flags \\ 0) do
     hdr =
-      <<0x344D4644::unsigned-little-32, 1::unsigned-little-32, length(cmds)::unsigned-little-32,
+      <<0x344D4644::unsigned-little-32, 2::unsigned-little-32, length(cmds)::unsigned-little-32,
         flags::unsigned-little-32, scratch_bytes::unsigned-little-64>>
 
     IO.iodata_to_binary([hdr | cmds])
