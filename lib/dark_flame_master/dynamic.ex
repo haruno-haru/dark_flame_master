@@ -23,9 +23,9 @@ defmodule DarkFlameMaster.Dynamic do
   alias DarkFlameMaster.GPU.OutOfMemoryError
   alias Nx.Defn.Composite
 
-  @unary_ops Graph.unary_ops()
-  @binary_ops Graph.binary_ops()
-  @reduce_ops Graph.reduce_ops()
+  @unary_ops Graph.Ops.unary_ops()
+  @binary_ops Graph.Ops.binary_ops()
+  @reduce_ops Graph.Ops.reduce_ops()
 
   @compile_opt_keys [
     :device,
