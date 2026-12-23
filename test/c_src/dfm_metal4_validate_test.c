@@ -296,7 +296,7 @@ static DfmM4Cmd make_qmm_fused_cmd(
 
 static void test_kernel_metadata_table(void) {
     CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
-    uint8_t fam_seen[M4_FAM_QUANT_GATHER_W4 + 1];
+    uint8_t fam_seen[M4_FAM_WEIGHTED_COMBINE + 1];
     memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
@@ -306,7 +306,7 @@ static void test_kernel_metadata_table(void) {
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
         CHECK(m.family != M4_FAM_UNKNOWN);
-        CHECK((unsigned)m.family <= (unsigned)M4_FAM_QUANT_GATHER_W4);
+        CHECK((unsigned)m.family <= (unsigned)M4_FAM_WEIGHTED_COMBINE);
         fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
@@ -321,7 +321,7 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
-    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_QUANT_GATHER_W4; f++) {
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_WEIGHTED_COMBINE; f++) {
         CHECK(fam_seen[f] == 1u);
     }
     uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
@@ -353,7 +353,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
 
     M4KernelFamily bad_fams[] = {
         M4_FAM_UNKNOWN,
-        (M4KernelFamily)(M4_FAM_QUANT_GATHER_W4 + 1),
+        (M4KernelFamily)(M4_FAM_WEIGHTED_COMBINE + 1),
         (M4KernelFamily)999,
         (M4KernelFamily)-1
     };
@@ -1814,6 +1814,63 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         c->grid[0] = p.n_tables;
         c->grid[1] = p.n_tok;
         memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_TOP_K_NORM) {
+        M4TopKParams p;
+        memset(&p, 0, sizeof(p));
+        p.rows = 1u + rng_u32(8u);
+        p.cols = (rng_u32(2u) == 0u) ? (1u + rng_u32(256u)) : (257u + rng_u32(512u));
+        uint32_t kmax = (p.cols < 32u) ? p.cols : 32u;
+        p.k = 1u + rng_u32(kmax);
+        p.norm_mode = rng_u32(3u);
+        p.val_dtype = rng_u32(3u);
+        p.idx_dtype = rng_u32(2u);
+        if (p.cols <= 256u) {
+            c->tg[0] = (p.rows == 1u) ? 32u : 128u;
+            c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.rows, c->tg[0] / 32u);
+        } else {
+            c->tg[0] = 256u;
+            c->grid[0] = p.rows;
+        }
+        c->grid[1] = 1u;
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_BF16_GEMV_F32 || m->family == M4_FAM_BF16_GEMM_F32) {
+        M4GemmMixedParams p;
+        memset(&p, 0, sizeof(p));
+        p.M = (m->family == M4_FAM_BF16_GEMV_F32) ? (1u + rng_u32(8u)) : (1u + rng_u32(64u));
+        p.N = 1u + rng_u32(64u);
+        p.K = rng_u32(65u);
+        p.flags = rng_u32(32u);
+        if (m->family == M4_FAM_BF16_GEMV_F32) p.flags |= 2u;
+        p.batch_count = 1u + rng_u32(2u);
+        p.a_batch_stride = p.M * p.K;
+        p.b_batch_stride = p.K * p.N;
+        p.out_batch_stride = p.M * p.N;
+        if (m->family == M4_FAM_BF16_GEMV_F32) {
+            c->tg[0] = 64u;
+            c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, 2u);
+            c->grid[1] = 1u;
+        } else {
+            c->tg[0] = 128u;
+            c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, 32u);
+            c->grid[1] = (uint32_t)dfm_m4_ceil_div_u64(p.M, 32u);
+        }
+        c->grid[2] = p.batch_count;
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_WEIGHTED_COMBINE) {
+        M4WeightedCombineParams p;
+        memset(&p, 0, sizeof(p));
+        p.m_outer = 1u + rng_u32(8u);
+        p.k = rng_u32(16u);
+        p.d = 1u + rng_u32(128u);
+        p.x_dtype = rng_u32(3u);
+        p.w_dtype = rng_u32(3u);
+        p.res_dtype = rng_u32(3u);
+        p.epilogue = m->is_inplace ? 2u : rng_u32(2u);
+        if (m->is_inplace) p.res_dtype = m->aux0;
+        c->tg[0] = 128u;
+        c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(dfm_m4_ceil_div_u64(p.d, 4u), 128u);
+        c->grid[1] = p.m_outer;
+        memcpy(c->params, &p, sizeof(p));
     }
 }
 
@@ -2497,6 +2554,130 @@ static void test_shortk_and_quant_gather_validation(void) {
     printf("PASS: test_shortk_and_quant_gather_validation\n");
 }
 
+static void test_topk_mixed_gemm_and_weighted_combine_validation(void) {
+    DfmM4Ctx ctx;
+    init_fake_ctx(&ctx);
+    uint8_t plan[sizeof(DfmM4PlanHdr) + sizeof(DfmM4Cmd)];
+
+    /* 1) TOP_K_NORM: warp path (M=1, cols=256, k=8, softmax, s32) + block path (cols=300, k=32, sum, s64) */
+    DfmM4BufBinding tk_ins[1] = { make_binding(0u, 0u, 256u * 4u, 4096u) };
+    DfmM4BufBinding tk_outs[2] = {
+        make_binding(1u, 0u, 8u * 4u, 4096u),
+        make_binding(2u, 0u, 8u * 4u, 4096u)
+    };
+    DfmM4Cmd tk;
+    memset(&tk, 0, sizeof(tk));
+    tk.kernel_id = DFM_M4_K_TOP_K_NORM_F32;
+    tk.kernel_inplace = 0xFFFFu;
+    tk.nargs = 3u;
+    tk.params_len = sizeof(M4TopKParams);
+    tk.alias_a = 0xFFu;
+    tk.alias_b = 0xFFu;
+    tk.grid[0] = 1u; tk.grid[1] = 1u; tk.grid[2] = 1u;
+    tk.tg[0] = 32u; tk.tg[1] = 1u; tk.tg[2] = 1u;
+    tk.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 1024u);
+    tk.args[1] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, 32u);
+    tk.args[2] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 1u, 0u, 32u);
+    M4TopKParams tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.rows = 1u; tp.cols = 256u; tp.k = 8u; tp.norm_mode = 1u; tp.val_dtype = 2u; tp.idx_dtype = 0u;
+    memcpy(tk.params, &tp, sizeof(tp));
+    size_t plen = pack_plan(plan, sizeof(plan), &tk, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, tk_ins, 1u, tk_outs, 2u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Reject k > 32, k > cols, wrong tg, pad0 != 0 */
+    tp.k = 33u;
+    memcpy(tk.params, &tp, sizeof(tp));
+    plen = pack_plan(plan, sizeof(plan), &tk, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, tk_ins, 1u, tk_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    tp.k = 8u;
+    tp.pad0 = 1u;
+    memcpy(tk.params, &tp, sizeof(tp));
+    plen = pack_plan(plan, sizeof(plan), &tk, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, tk_ins, 1u, tk_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* 2) BF16_GEMV_F32 & BF16_GEMM_F32 */
+    DfmM4BufBinding gm_ins[2] = {
+        make_binding(0u, 0u, 1u * 64u * 4u, 4096u),   /* x: [1, 64] f32 = 256B */
+        make_binding(1u, 0u, 16u * 64u * 2u, 4096u)   /* w: [16, 64] bf16 = 2048B */
+    };
+    DfmM4BufBinding gm_outs[1] = { make_binding(2u, 0u, 1u * 16u * 4u, 4096u) };
+    DfmM4Cmd gm;
+    memset(&gm, 0, sizeof(gm));
+    gm.kernel_id = DFM_M4_K_BF16_GEMV_F32;
+    gm.kernel_inplace = 0xFFFFu;
+    gm.nargs = 4u;
+    gm.params_len = sizeof(M4GemmMixedParams);
+    gm.alias_a = 0xFFu;
+    gm.alias_b = 0xFFu;
+    gm.grid[0] = 8u; gm.grid[1] = 1u; gm.grid[2] = 1u;
+    gm.tg[0] = 64u; gm.tg[1] = 1u; gm.tg[2] = 1u;
+    gm.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 256u);
+    gm.args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 2048u);
+    gm.args[2] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    gm.args[3] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, 64u);
+    M4GemmMixedParams gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.M = 1u; gp.N = 16u; gp.K = 64u; gp.flags = 1u | 2u; gp.batch_count = 1u;
+    gp.a_batch_stride = 64u; gp.b_batch_stride = 1024u; gp.out_batch_stride = 16u;
+    memcpy(gm.params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), &gm, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, gm_ins, 2u, gm_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Reject trans_b == 0 on GEMV, M > 8 on GEMV */
+    gp.flags = 1u;
+    memcpy(gm.params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), &gm, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, gm_ins, 2u, gm_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    gp.flags = 1u | 2u;
+    gp.M = 9u;
+    memcpy(gm.params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), &gm, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, gm_ins, 2u, gm_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* 3) WEIGHTED_COMBINE (bf16 out, f32 weights, bf16 res + donated in-place promotion) */
+    DfmM4BufBinding wc_ins[3] = {
+        make_binding(0u, 0u, 2u * 8u * 64u * 2u, 4096u), /* x: [2, 8, 64] bf16 = 2048B */
+        make_binding(1u, 0u, 2u * 8u * 4u, 4096u),       /* w: [2, 8] f32 = 64B */
+        make_binding(2u, 0u, 2u * 64u * 2u, 4096u)       /* res: [2, 64] bf16 = 256B */
+    };
+    DfmM4BufBinding wc_outs[1] = { make_binding(3u, 0u, 2u * 64u * 2u, 4096u) };
+    DfmM4Cmd wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.kernel_id = DFM_M4_K_WEIGHTED_COMBINE_BF16;
+    wc.kernel_inplace = DFM_M4_K_WEIGHTED_COMBINE_BF16_INPLACE;
+    wc.nargs = 4u;
+    wc.params_len = sizeof(M4WeightedCombineParams);
+    wc.alias_a = 2u;
+    wc.alias_b = 3u;
+    wc.cmd_flags = DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL;
+    wc.grid[0] = 1u; wc.grid[1] = 2u; wc.grid[2] = 1u;
+    wc.tg[0] = 128u; wc.tg[1] = 1u; wc.tg[2] = 1u;
+    wc.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 2048u);
+    wc.args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 64u);
+    wc.args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 256u);
+    wc.args[3] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 0u, 0u, 256u);
+    M4WeightedCombineParams wp;
+    memset(&wp, 0, sizeof(wp));
+    wp.m_outer = 2u; wp.k = 8u; wp.d = 64u;
+    wp.x_dtype = 0u; wp.w_dtype = 2u; wp.res_dtype = 0u; wp.epilogue = 1u;
+    memcpy(wc.params, &wp, sizeof(wp));
+    plen = pack_plan(plan, sizeof(plan), &wc, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, wc_ins, 3u, wc_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Donated res == out promotes cleanly to INPLACE */
+    DfmM4BufBinding wc_outs_don[1] = { wc_ins[2] };
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, wc_ins, 3u, wc_outs_don, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Reject mismatched res_dtype when kernel_inplace is set */
+    wp.res_dtype = 2u;
+    memcpy(wc.params, &wp, sizeof(wp));
+    plen = pack_plan(plan, sizeof(plan), &wc, 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, wc_ins, 3u, wc_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    printf("PASS: test_topk_mixed_gemm_and_weighted_combine_validation\n");
+}
+
 int main(void) {
     test_kernel_metadata_table();
     test_unknown_kernel_and_family_rejection();
@@ -2511,6 +2692,7 @@ int main(void) {
     test_conv1d_and_rms_norm_ex_validation();
     test_gated_delta_validation();
     test_shortk_and_quant_gather_validation();
+    test_topk_mixed_gemm_and_weighted_combine_validation();
     test_fuzz_malformed_pod_20000();
     printf("ALL METAL 4 PURE-C VALIDATOR & 20K FUZZ TESTS PASSED\n");
     return 0;

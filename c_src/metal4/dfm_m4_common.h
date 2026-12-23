@@ -292,6 +292,39 @@ struct QuantGatherW4Params {
     uint table_rows[16];
 };
 
+struct TopKParams {
+    uint rows;
+    uint cols;
+    uint k;               /* 1 <= k <= 32, k <= cols */
+    uint norm_mode;       /* 0: none, 1: softmax, 2: sum */
+    uint val_dtype;       /* 0: bf16, 1: f16, 2: f32 */
+    uint idx_dtype;       /* 0: s32, 1: s64 */
+    uint pad0;
+    uint pad1;
+};
+
+struct GemmMixedParams {
+    uint M;
+    uint N;
+    uint K;
+    uint flags;           /* bit0: x_is_f32, bit1: trans_b, bit2: has_res, bit3: out_is_half, bit4: w_is_f16 */
+    uint batch_count;
+    uint a_batch_stride;
+    uint b_batch_stride;
+    uint out_batch_stride;
+};
+
+struct WeightedCombineParams {
+    uint m_outer;
+    uint k;
+    uint d;
+    uint x_dtype;         /* 0: bf16, 1: f16, 2: f32 */
+    uint w_dtype;         /* 0: bf16, 1: f16, 2: f32 */
+    uint res_dtype;       /* 0: bf16, 1: f16, 2: f32 */
+    uint epilogue;        /* 0: no res, 1: separate res, 2: in-place res */
+    uint pad0;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)

@@ -180,19 +180,38 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
 
   defp lower_stage({:dot, st}, _all_nodes, _aliases, _input_slots) do
     case classify_dense_gemm(st) do
-      {:ok, spec} -> {:ops, [{:gemm, Map.put(spec, :res_id, nil)}]}
-      :unsupported -> :unsupported
+      {:ok, spec} ->
+        {:ops, [{:gemm, Map.put(spec, :res_id, nil)}]}
+
+      :unsupported ->
+        case classify_mixed_gemm(st) do
+          {:ok, spec} -> {:ops, [{:gemm_mixed, Map.put(spec, :res_id, nil)}]}
+          :unsupported -> :unsupported
+        end
     end
   end
 
   defp lower_stage({:dot_fused, st}, all_nodes, _aliases, _input_slots) do
     dot = st.dot
 
-    with {:ok, spec} <- classify_dense_gemm(%{dot | out_node: st.out_node}),
-         {:ok, res_id} <- extract_simple_residual_add(st, all_nodes) do
-      {:ops, [{:gemm, spec |> Map.put(:res_id, res_id) |> Map.put(:out_id, st.out_node)}]}
-    else
-      _ -> :unsupported
+    case classify_dense_gemm(%{dot | out_node: st.out_node}) do
+      {:ok, spec} ->
+        case extract_simple_residual_add(st, all_nodes) do
+          {:ok, res_id} ->
+            {:ops, [{:gemm, spec |> Map.put(:res_id, res_id) |> Map.put(:out_id, st.out_node)}]}
+
+          :unsupported ->
+            :unsupported
+        end
+
+      :unsupported ->
+        with {:ok, spec} <- classify_mixed_gemm(%{dot | out_node: st.out_node}),
+             {:ok, res_id} <- extract_simple_residual_add(st, all_nodes) do
+          {:ops,
+           [{:gemm_mixed, spec |> Map.put(:res_id, res_id) |> Map.put(:out_id, st.out_node)}]}
+        else
+          _ -> :unsupported
+        end
     end
   end
 
@@ -493,6 +512,77 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
             out_dtype: out_code,
             is_min?: st.op == :argmin,
             tie_high?: st.tie_break == :high
+          }}
+       ]}
+    else
+      :unsupported
+    end
+  end
+
+  defp lower_stage({:top_k, st}, _all_nodes, _aliases, _input_slots) do
+    norm_mode =
+      case st.norm do
+        :none -> 0
+        :softmax -> 1
+        :sum -> 2
+        _ -> nil
+      end
+
+    val_code = float_dtype_code(st.val_type)
+
+    idx_code =
+      case st.idx_type do
+        {:s, 32} -> 0
+        {:s, 64} -> 1
+        _ -> nil
+      end
+
+    if st.input_type in @float_types and norm_mode != nil and val_code != nil and idx_code != nil and
+         is_integer(st.k) and st.k >= 1 and st.k <= 32 do
+      {:ops,
+       [
+         {:top_k_norm,
+          %{
+            in_id: st.input,
+            val_id: st.val_node,
+            idx_id: st.idx_node,
+            in_type: st.input_type,
+            val_dtype: val_code,
+            idx_dtype: idx_code,
+            norm_mode: norm_mode,
+            rows: st.rows,
+            cols: st.cols,
+            k: st.k
+          }}
+       ]}
+    else
+      :unsupported
+    end
+  end
+
+  defp lower_stage({:weighted_combine, st}, _all_nodes, _aliases, _input_slots) do
+    x_code = float_dtype_code(st.x_type)
+    w_code = float_dtype_code(st.weights_type)
+    res_code = if st.residual != nil, do: float_dtype_code(st.res_type), else: 0
+
+    if st.type in @float_types and x_code != nil and w_code != nil and
+         (is_nil(st.residual) or res_code != nil) do
+      {:ops,
+       [
+         {:weighted_combine,
+          %{
+            x_id: st.x,
+            w_id: st.weights,
+            res_id: st.residual,
+            out_id: st.out_node,
+            type: st.type,
+            res_type: st.res_type,
+            x_dtype: x_code,
+            w_dtype: w_code,
+            res_dtype: res_code,
+            m_outer: st.m_outer,
+            k: st.k,
+            d: st.d
           }}
        ]}
     else
@@ -1423,6 +1513,78 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
 
       _ ->
         :error
+    end
+  end
+
+  defp float_dtype_code({:bf, 16}), do: 0
+  defp float_dtype_code({:f, 16}), do: 1
+  defp float_dtype_code({:f, 32}), do: 2
+  defp float_dtype_code(_), do: nil
+
+  defp classify_mixed_gemm(st) do
+    with true <-
+           st.type == {:f, 32} and st.rhs_type in [{:bf, 16}, {:f, 16}] and
+             st.lhs_type in [{:f, 32}, st.rhs_type],
+         true <- length(st.c1) == 1 and length(st.c2) == 1,
+         true <- length(st.b1) == length(st.b2) do
+      dims1 = Tuple.to_list(st.lhs_shape)
+      dims2 = Tuple.to_list(st.rhs_shape)
+      r1 = length(dims1)
+      r2 = length(dims2)
+      nb = length(st.b1)
+      c1 = hd(st.c1)
+      c2 = hd(st.c2)
+
+      cond do
+        nb == 0 and r1 == 2 and r2 == 2 and c1 == 1 and c2 in [0, 1] ->
+          m = Enum.at(dims1, 0)
+          k = Enum.at(dims1, 1)
+          trans_b? = c2 == 1
+          n = if trans_b?, do: Enum.at(dims2, 0), else: Enum.at(dims2, 1)
+
+          {:ok,
+           %{
+             a_id: st.lhs,
+             b_id: st.rhs,
+             out_id: st.out_node,
+             lhs_type: st.lhs_type,
+             rhs_type: st.rhs_type,
+             type: st.type,
+             m: m,
+             n: n,
+             k: k,
+             trans_b?: trans_b?,
+             batch: 1
+           }}
+
+        nb >= 1 and st.b1 == Enum.to_list(0..(nb - 1)//1) and st.b2 == st.b1 and
+          r1 == nb + 2 and r2 == nb + 2 and c1 == nb + 1 and c2 in [nb, nb + 1] ->
+          batch = dims1 |> Enum.take(nb) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+          m = Enum.at(dims1, nb)
+          k = Enum.at(dims1, nb + 1)
+          trans_b? = c2 == nb + 1
+          n = if trans_b?, do: Enum.at(dims2, nb), else: Enum.at(dims2, nb + 1)
+
+          {:ok,
+           %{
+             a_id: st.lhs,
+             b_id: st.rhs,
+             out_id: st.out_node,
+             lhs_type: st.lhs_type,
+             rhs_type: st.rhs_type,
+             type: st.type,
+             m: m,
+             n: n,
+             k: k,
+             trans_b?: trans_b?,
+             batch: batch
+           }}
+
+        true ->
+          :unsupported
+      end
+    else
+      _ -> :unsupported
     end
   end
 

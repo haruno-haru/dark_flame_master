@@ -1467,6 +1467,148 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
 
         out_mix = f_mix.(to_gpu(arena_mix_h), to_gpu(ids_mix))
         assert_allclose(out_mix, ref_mix, {:bf, 16})
+
+        # Dynamic arena size {:bytes} with need=50 unifies cleanly past smaller probe widths
+        # and enforces bytes >= 50 at runtime
+        dyn_w = deterministic_tensor({1, 64}, {:bf, 16}, 899, 0.4)
+        dyn_qw = Quantization.quantize(dyn_w, bits: 4, group_size: 64, mode: :affine)
+        dyn_arena_50 = Quantization.pack_table_arena([dyn_qw])
+        assert dyn_arena_50.shape == {50}
+
+        dyn_arena_fun = fn a0, ids ->
+          Quantization.gather_paired_tables([a0], [1], ids,
+            dim: 64,
+            type: :bf16,
+            group_size: 64,
+            mode: :affine
+          )
+        end
+
+        dyn_ids = Nx.tensor([[0], [0]], type: :s64, backend: Nx.BinaryBackend)
+        ref_dyn50 = dyn_arena_fun.(dyn_arena_50, dyn_ids)
+
+        for m4_mode <- [:auto, true] do
+          dyn_compiled =
+            DarkFlameMaster.compile(
+              dyn_arena_fun,
+              [DarkFlameMaster.dyn({:bytes}, :u8), Nx.to_template(dyn_ids)],
+              device: :gpu,
+              metal4_native: m4_mode
+            )
+
+          got_50 = dyn_compiled.(to_gpu(dyn_arena_50), to_gpu(dyn_ids))
+          assert_allclose(got_50, ref_dyn50, {:bf, 16})
+
+          dyn_arena_64 =
+            Nx.concatenate([
+              dyn_arena_50,
+              Nx.broadcast(Nx.tensor(0, type: :u8, backend: Nx.BinaryBackend), {14})
+            ])
+
+          got_64 = dyn_compiled.(to_gpu(dyn_arena_64), to_gpu(dyn_ids))
+          assert_allclose(got_64, ref_dyn50, {:bf, 16})
+
+          too_small = Nx.broadcast(Nx.tensor(0, type: :u8, backend: Nx.BinaryBackend), {48})
+
+          assert_raise ArgumentError, ~r/domain guard failed/, fn ->
+            dyn_compiled.(to_gpu(too_small), to_gpu(dyn_ids))
+          end
+        end
+
+        # Dynamic arena size {:bytes} with need=288 (> 258) unifies past small probe retries
+        # and enforces bytes >= 288 at runtime (8 rows, dim=64, group_size=64, bf16, affine)
+        dyn8_w = deterministic_tensor({8, 64}, {:bf, 16}, 907, 0.4)
+        dyn8_qw = Quantization.quantize(dyn8_w, bits: 4, group_size: 64, mode: :affine)
+        dyn_arena_288 = Quantization.pack_table_arena([dyn8_qw])
+        assert dyn_arena_288.shape == {288}
+
+        dyn_arena288_fun = fn a0, ids ->
+          Quantization.gather_paired_tables([a0], [8], ids,
+            dim: 64,
+            type: :bf16,
+            group_size: 64,
+            mode: :affine
+          )
+        end
+
+        dyn8_ids = Nx.tensor([[0], [3], [7]], type: :s64, backend: Nx.BinaryBackend)
+        ref_dyn288 = dyn_arena288_fun.(dyn_arena_288, dyn8_ids)
+
+        for m4_mode <- [:auto, true] do
+          dyn288_compiled =
+            DarkFlameMaster.compile(
+              dyn_arena288_fun,
+              [DarkFlameMaster.dyn({:bytes}, :u8), Nx.to_template(dyn8_ids)],
+              device: :gpu,
+              metal4_native: m4_mode
+            )
+
+          got_288 = dyn288_compiled.(to_gpu(dyn_arena_288), to_gpu(dyn8_ids))
+          assert_allclose(got_288, ref_dyn288, {:bf, 16})
+
+          dyn_arena_320 =
+            Nx.concatenate([
+              dyn_arena_288,
+              Nx.broadcast(Nx.tensor(0, type: :u8, backend: Nx.BinaryBackend), {32})
+            ])
+
+          got_320 = dyn288_compiled.(to_gpu(dyn_arena_320), to_gpu(dyn8_ids))
+          assert_allclose(got_320, ref_dyn288, {:bf, 16})
+
+          too_small_258 = Nx.broadcast(Nx.tensor(0, type: :u8, backend: Nx.BinaryBackend), {258})
+
+          assert_raise ArgumentError, ~r/domain guard failed/, fn ->
+            dyn288_compiled.(to_gpu(too_small_258), to_gpu(dyn8_ids))
+          end
+        end
+
+        # Dynamic arena size {:bytes} with need=18_432 (> 16_386) escalates past 16_386
+        # and enforces bytes >= 18_432 at runtime (512 rows, dim=64, group_size=64, bf16, affine)
+        dyn512_w = deterministic_tensor({512, 64}, {:bf, 16}, 911, 0.4)
+        dyn512_qw = Quantization.quantize(dyn512_w, bits: 4, group_size: 64, mode: :affine)
+        dyn_arena_18432 = Quantization.pack_table_arena([dyn512_qw])
+        assert dyn_arena_18432.shape == {18_432}
+
+        dyn_arena18432_fun = fn a0, ids ->
+          Quantization.gather_paired_tables([a0], [512], ids,
+            dim: 64,
+            type: :bf16,
+            group_size: 64,
+            mode: :affine
+          )
+        end
+
+        dyn512_ids = Nx.tensor([[0], [255], [511]], type: :s64, backend: Nx.BinaryBackend)
+        ref_dyn18432 = dyn_arena18432_fun.(dyn_arena_18432, dyn512_ids)
+
+        for m4_mode <- [:auto, true] do
+          dyn18432_compiled =
+            DarkFlameMaster.compile(
+              dyn_arena18432_fun,
+              [DarkFlameMaster.dyn({:bytes}, :u8), Nx.to_template(dyn512_ids)],
+              device: :gpu,
+              metal4_native: m4_mode
+            )
+
+          got_18432 = dyn18432_compiled.(to_gpu(dyn_arena_18432), to_gpu(dyn512_ids))
+          assert_allclose(got_18432, ref_dyn18432, {:bf, 16})
+
+          dyn_arena_18560 =
+            Nx.concatenate([
+              dyn_arena_18432,
+              Nx.broadcast(Nx.tensor(0, type: :u8, backend: Nx.BinaryBackend), {128})
+            ])
+
+          got_18560 = dyn18432_compiled.(to_gpu(dyn_arena_18560), to_gpu(dyn512_ids))
+          assert_allclose(got_18560, ref_dyn18432, {:bf, 16})
+
+          too_small_16386 =
+            Nx.broadcast(Nx.tensor(0, type: :u8, backend: Nx.BinaryBackend), {16_386})
+
+          assert_raise ArgumentError, ~r/domain guard failed/, fn ->
+            dyn18432_compiled.(to_gpu(too_small_16386), to_gpu(dyn512_ids))
+          end
+        end
       end
     end
   end

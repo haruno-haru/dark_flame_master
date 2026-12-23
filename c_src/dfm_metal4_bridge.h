@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            7u
+#define DFM_M4_BRIDGE_ABI            8u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -229,7 +229,24 @@ typedef enum {
     DFM_M4_K_QUANT_GATHER_W4_BF16 = 134,
     DFM_M4_K_QUANT_GATHER_W4_F16 = 135,
 
-    DFM_M4_KERNEL_COUNT = 136
+    /* Row-wise Top-K with optional softmax/sum normalization */
+    DFM_M4_K_TOP_K_NORM_F32 = 136,
+    DFM_M4_K_TOP_K_NORM_BF16 = 137,
+    DFM_M4_K_TOP_K_NORM_F16 = 138,
+
+    /* Dense mixed-precision BF16/F16-weight GEMV/GEMM with F32 accumulation */
+    DFM_M4_K_BF16_GEMV_F32 = 139,
+    DFM_M4_K_BF16_GEMM_F32 = 140,
+
+    /* Fused zero-temp weighted combine with optional residual add */
+    DFM_M4_K_WEIGHTED_COMBINE_BF16 = 141,
+    DFM_M4_K_WEIGHTED_COMBINE_BF16_INPLACE = 142,
+    DFM_M4_K_WEIGHTED_COMBINE_F16 = 143,
+    DFM_M4_K_WEIGHTED_COMBINE_F16_INPLACE = 144,
+    DFM_M4_K_WEIGHTED_COMBINE_F32 = 145,
+    DFM_M4_K_WEIGHTED_COMBINE_F32_INPLACE = 146,
+
+    DFM_M4_KERNEL_COUNT = 147
 } DfmM4KernelId;
 
 typedef struct {

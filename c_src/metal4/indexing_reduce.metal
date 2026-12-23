@@ -648,3 +648,405 @@ kernel void dfm_m4_quant_gather_w4_##SFX(                                       
 
 DEFINE_QUANT_GATHER_W4(bf16, bfloat)
 DEFINE_QUANT_GATHER_W4(f16,  half)
+
+/* =========================================================================
+ * Row-Wise Top-K with Optional Softmax / Sum Normalization (1 <= k <= 32)
+ * ========================================================================= */
+
+static inline bool dfm_topk_better_f32(float va, int ia, float vb, int ib) {
+    if (ib < 0) return ia >= 0;
+    if (ia < 0) return false;
+    bool an = isnan(va);
+    bool bn = isnan(vb);
+    if (an != bn) return an;
+    if (an) return ia < ib;
+    if (va != vb) return va > vb;
+    return ia < ib;
+}
+
+static inline void dfm_topk_store_val(device uchar *val_out, ulong pos, float v, uint val_dtype) {
+    if (val_dtype == 0u) {
+        reinterpret_cast<device bfloat *>(val_out)[pos] = bfloat(v);
+    } else if (val_dtype == 1u) {
+        reinterpret_cast<device half *>(val_out)[pos] = half(v);
+    } else {
+        reinterpret_cast<device float *>(val_out)[pos] = v;
+    }
+}
+
+static inline void dfm_topk_store_idx(device uchar *idx_out, ulong pos, int idx, uint idx_dtype) {
+    if (idx_dtype == 0u) {
+        reinterpret_cast<device int *>(idx_out)[pos] = idx;
+    } else {
+        reinterpret_cast<device long *>(idx_out)[pos] = long(idx);
+    }
+}
+
+template <typename T_IN>
+static void dfm_top_k_norm_impl(
+    const device T_IN *in,
+    device uchar *val_out,
+    device uchar *idx_out,
+    constant TopKParams &p,
+    threadgroup float *sm_sg_val,
+    threadgroup int *sm_sg_idx,
+    threadgroup float *sm_ov,
+    threadgroup int *sm_oi,
+    uint tgid_x,
+    uint grid_x,
+    uint tid,
+    uint sid,
+    uint lid,
+    uint tpg
+) {
+    uint rows = p.rows;
+    uint cols = p.cols;
+    uint k_val = p.k;
+    uint norm_mode = p.norm_mode;
+    uint val_dtype = p.val_dtype;
+    uint idx_dtype = p.idx_dtype;
+
+    if (cols <= 256u) {
+        /* Warp-parallel path: 1 simdgroup per row, up to 8 elements per lane in registers. */
+        ulong nwarps = ulong(tpg >> 5);
+        ulong row = ulong(tgid_x) * nwarps + ulong(sid);
+        ulong row_stride = ulong(grid_x) * nwarps;
+
+        for (; row < ulong(rows); row += row_stride) {
+            const device T_IN *row_in = in + row * ulong(cols);
+            float reg[8];
+            uint mask = 0u;
+            #pragma clang loop unroll(full)
+            for (uint s = 0u; s < 8u; s++) {
+                uint c = lid + s * 32u;
+                if (c < cols) {
+                    reg[s] = float(row_in[c]);
+                    mask |= (1u << s);
+                } else {
+                    reg[s] = 0.0f;
+                }
+            }
+
+            float my_val = 0.0f;
+            int my_idx = 0;
+
+            for (uint r = 0u; r < k_val; r++) {
+                float bv = 0.0f;
+                int bi = -1;
+                #pragma clang loop unroll(full)
+                for (uint s = 0u; s < 8u; s++) {
+                    if ((mask & (1u << s)) != 0u) {
+                        int ci = int(lid + s * 32u);
+                        if (dfm_topk_better_f32(reg[s], ci, bv, bi)) {
+                            bv = reg[s];
+                            bi = ci;
+                        }
+                    }
+                }
+
+                float ov = simd_shuffle_down(bv, 16u);
+                int oi = simd_shuffle_down(bi, 16u);
+                if (dfm_topk_better_f32(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+
+                ov = simd_shuffle_down(bv, 8u);
+                oi = simd_shuffle_down(bi, 8u);
+                if (dfm_topk_better_f32(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+
+                ov = simd_shuffle_down(bv, 4u);
+                oi = simd_shuffle_down(bi, 4u);
+                if (dfm_topk_better_f32(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+
+                ov = simd_shuffle_down(bv, 2u);
+                oi = simd_shuffle_down(bi, 2u);
+                if (dfm_topk_better_f32(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+
+                ov = simd_shuffle_down(bv, 1u);
+                oi = simd_shuffle_down(bi, 1u);
+                if (dfm_topk_better_f32(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+
+                float win_v = simd_broadcast_first(bv);
+                int win_i = simd_broadcast_first(bi);
+                if (lid == r) {
+                    my_val = win_v;
+                    my_idx = win_i;
+                }
+                int diff = win_i - int(lid);
+                if (diff >= 0 && (diff & 31) == 0) {
+                    uint slot = uint(diff >> 5);
+                    mask &= ~(1u << slot);
+                }
+            }
+
+            ulong out_base = row * ulong(k_val);
+            if (norm_mode == 0u) {
+                if (lid < k_val) {
+                    dfm_topk_store_val(val_out, out_base + ulong(lid), my_val, val_dtype);
+                    dfm_topk_store_idx(idx_out, out_base + ulong(lid), my_idx, idx_dtype);
+                }
+            } else if (norm_mode == 1u) {
+                float row_max = simd_broadcast_first(my_val);
+                float ev = (lid < k_val) ? exp(my_val - row_max) : 0.0f;
+                float sum_e = simd_sum(ev);
+                if (lid < k_val) {
+                    dfm_topk_store_val(val_out, out_base + ulong(lid), ev / sum_e, val_dtype);
+                    dfm_topk_store_idx(idx_out, out_base + ulong(lid), my_idx, idx_dtype);
+                }
+            } else {
+                float fv = (lid < k_val) ? my_val : 0.0f;
+                float sum_v = simd_sum(fv);
+                if (lid < k_val) {
+                    dfm_topk_store_val(val_out, out_base + ulong(lid), fv / sum_v, val_dtype);
+                    dfm_topk_store_idx(idx_out, out_base + ulong(lid), my_idx, idx_dtype);
+                }
+            }
+        }
+        return;
+    }
+
+    /* Block-parallel path (cols > 256, tg = 256 = 8 simdgroups): 1 barrier per round. */
+    for (ulong row = ulong(tgid_x); row < ulong(rows); row += ulong(grid_x)) {
+        const device T_IN *row_in = in + row * ulong(cols);
+        float prev_v = 0.0f;
+        int prev_i = -1;
+
+        for (uint r = 0u; r < k_val; r++) {
+            float bv = 0.0f;
+            int bi = -1;
+            for (ulong c = ulong(tid); c < ulong(cols); c += 256ul) {
+                float v = float(row_in[c]);
+                int ci = int(c);
+                if (r == 0u || dfm_topk_better_f32(prev_v, prev_i, v, ci)) {
+                    if (dfm_topk_better_f32(v, ci, bv, bi)) {
+                        bv = v;
+                        bi = ci;
+                    }
+                }
+            }
+
+            float ov = simd_shuffle_down(bv, 16u);
+            int oi = simd_shuffle_down(bi, 16u);
+            if (dfm_topk_better_f32(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+
+            ov = simd_shuffle_down(bv, 8u);
+            oi = simd_shuffle_down(bi, 8u);
+            if (dfm_topk_better_f32(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+
+            ov = simd_shuffle_down(bv, 4u);
+            oi = simd_shuffle_down(bi, 4u);
+            if (dfm_topk_better_f32(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+
+            ov = simd_shuffle_down(bv, 2u);
+            oi = simd_shuffle_down(bi, 2u);
+            if (dfm_topk_better_f32(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+
+            ov = simd_shuffle_down(bv, 1u);
+            oi = simd_shuffle_down(bi, 1u);
+            if (dfm_topk_better_f32(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+
+            if (lid == 0u) {
+                sm_sg_val[sid] = bv;
+                sm_sg_idx[sid] = bi;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sid == 0u) {
+                float gv = (lid < 8u) ? sm_sg_val[lid] : 0.0f;
+                int gi = (lid < 8u) ? sm_sg_idx[lid] : -1;
+
+                float gov = simd_shuffle_down(gv, 4u);
+                int goi = simd_shuffle_down(gi, 4u);
+                if (dfm_topk_better_f32(gov, goi, gv, gi)) { gv = gov; gi = goi; }
+
+                gov = simd_shuffle_down(gv, 2u);
+                goi = simd_shuffle_down(gi, 2u);
+                if (dfm_topk_better_f32(gov, goi, gv, gi)) { gv = gov; gi = goi; }
+
+                gov = simd_shuffle_down(gv, 1u);
+                goi = simd_shuffle_down(gi, 1u);
+                if (dfm_topk_better_f32(gov, goi, gv, gi)) { gv = gov; gi = goi; }
+
+                if (lid == 0u) {
+                    sm_ov[r] = gv;
+                    sm_oi[r] = gi;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            prev_v = sm_ov[r];
+            prev_i = sm_oi[r];
+        }
+
+        if (sid == 0u) {
+            float my_val = (lid < k_val) ? sm_ov[lid] : 0.0f;
+            int my_idx = (lid < k_val) ? sm_oi[lid] : 0;
+            ulong out_base = row * ulong(k_val);
+            if (norm_mode == 0u) {
+                if (lid < k_val) {
+                    dfm_topk_store_val(val_out, out_base + ulong(lid), my_val, val_dtype);
+                    dfm_topk_store_idx(idx_out, out_base + ulong(lid), my_idx, idx_dtype);
+                }
+            } else if (norm_mode == 1u) {
+                float row_max = simd_broadcast_first(my_val);
+                float ev = (lid < k_val) ? exp(my_val - row_max) : 0.0f;
+                float sum_e = simd_sum(ev);
+                if (lid < k_val) {
+                    dfm_topk_store_val(val_out, out_base + ulong(lid), ev / sum_e, val_dtype);
+                    dfm_topk_store_idx(idx_out, out_base + ulong(lid), my_idx, idx_dtype);
+                }
+            } else {
+                float fv = (lid < k_val) ? my_val : 0.0f;
+                float sum_v = simd_sum(fv);
+                if (lid < k_val) {
+                    dfm_topk_store_val(val_out, out_base + ulong(lid), fv / sum_v, val_dtype);
+                    dfm_topk_store_idx(idx_out, out_base + ulong(lid), my_idx, idx_dtype);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#define DEFINE_TOP_K_NORM(SFX, T_IN)                                                      \
+kernel void dfm_m4_top_k_norm_##SFX(                                                      \
+    const device T_IN *in [[buffer(0)]],                                                  \
+    device uchar *val_out [[buffer(1)]],                                                  \
+    device uchar *idx_out [[buffer(2)]],                                                  \
+    constant TopKParams &p [[buffer(3)]],                                                 \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint grid_x [[threadgroups_per_grid]],                                                \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]],                                               \
+    uint tpg [[threads_per_threadgroup]]                                                  \
+) {                                                                                       \
+    threadgroup float sm_sg_val[8];                                                       \
+    threadgroup int sm_sg_idx[8];                                                         \
+    threadgroup float sm_ov[32];                                                          \
+    threadgroup int sm_oi[32];                                                            \
+    dfm_top_k_norm_impl<T_IN>(                                                            \
+        in, val_out, idx_out, p, sm_sg_val, sm_sg_idx, sm_ov, sm_oi,                      \
+        tgid_x, grid_x, tid, sid, lid, tpg                                                \
+    );                                                                                    \
+}
+
+DEFINE_TOP_K_NORM(f32,  float)
+DEFINE_TOP_K_NORM(bf16, bfloat)
+DEFINE_TOP_K_NORM(f16,  half)
+
+/* =========================================================================
+ * Fused Zero-Temp Weighted Combine (+ Optional Residual Add)
+ * ========================================================================= */
+
+static inline float dfm_wc_load_scalar(const device uchar *ptr, ulong idx, uint dtype) {
+    if (dtype == 0u) return float(reinterpret_cast<const device bfloat *>(ptr)[idx]);
+    if (dtype == 1u) return float(reinterpret_cast<const device half *>(ptr)[idx]);
+    return reinterpret_cast<const device float *>(ptr)[idx];
+}
+
+static inline float4 dfm_wc_load_vec4(const device uchar *ptr, ulong idx, uint dtype) {
+    if (dtype == 0u) return float4(*reinterpret_cast<const device bfloat4 *>(ptr + idx * 2ul));
+    if (dtype == 1u) return float4(*reinterpret_cast<const device half4 *>(ptr + idx * 2ul));
+    return *reinterpret_cast<const device float4 *>(ptr + idx * 4ul);
+}
+
+template <typename T_OUT, bool INPLACE>
+static void dfm_weighted_combine_impl(
+    const device uchar *x,
+    const device uchar *w,
+    const device uchar *res,
+    device T_OUT *out,
+    constant WeightedCombineParams &p,
+    uint2 tgid,
+    uint2 grid_sz,
+    uint tid
+) {
+    uint col = (tgid.x * 128u + tid) * 4u;
+    uint d_dim = p.d;
+    if (col >= d_dim) return;
+
+    uint m_outer = p.m_outer;
+    uint k_dim = p.k;
+    uint x_dt = p.x_dtype;
+    uint w_dt = p.w_dtype;
+    uint r_dt = p.res_dtype;
+    bool has_res = INPLACE || (p.epilogue == 1u);
+
+    ulong x_align_mask = (x_dt == 2u) ? 15ul : 7ul;
+    ulong r_align_mask = (r_dt == 2u) ? 15ul : 7ul;
+    ulong o_align_mask = ulong(sizeof(T_OUT) * 4u) - 1ul;
+    bool vec_ok = ((d_dim & 3u) == 0u) && (col + 4u <= d_dim) &&
+                  ((ulong(x) & x_align_mask) == 0ul) &&
+                  ((ulong(out) & o_align_mask) == 0ul) &&
+                  (!has_res || INPLACE || ((ulong(res) & r_align_mask) == 0ul));
+
+    using OutVec4 = vec<T_OUT, 4>;
+
+    for (ulong m = ulong(tgid.y); m < ulong(m_outer); m += ulong(grid_sz.y)) {
+        ulong w_base = m * ulong(k_dim);
+        ulong x_base = w_base * ulong(d_dim) + ulong(col);
+        ulong o_off = m * ulong(d_dim) + ulong(col);
+
+        if (vec_ok) {
+            float4 acc = float4(0.0f);
+            for (uint ki = 0u; ki < k_dim; ki++) {
+                float wv = dfm_wc_load_scalar(w, w_base + ulong(ki), w_dt);
+                float4 xv = dfm_wc_load_vec4(x, x_base + ulong(ki) * ulong(d_dim), x_dt);
+                acc = fma(xv, wv, acc);
+            }
+            if constexpr (INPLACE) {
+                acc += float4(*reinterpret_cast<const device OutVec4 *>(out + o_off));
+            } else if (has_res) {
+                acc += dfm_wc_load_vec4(res, o_off, r_dt);
+            }
+            *reinterpret_cast<device OutVec4 *>(out + o_off) = OutVec4(acc);
+        } else {
+            for (uint j = 0u; j < 4u; j++) {
+                uint c = col + j;
+                if (c < d_dim) {
+                    float acc = 0.0f;
+                    for (uint ki = 0u; ki < k_dim; ki++) {
+                        float wv = dfm_wc_load_scalar(w, w_base + ulong(ki), w_dt);
+                        float xv = dfm_wc_load_scalar(x, x_base + ulong(ki) * ulong(d_dim) + ulong(j), x_dt);
+                        acc = fma(xv, wv, acc);
+                    }
+                    if constexpr (INPLACE) {
+                        acc += float(out[o_off + ulong(j)]);
+                    } else if (has_res) {
+                        acc += dfm_wc_load_scalar(res, o_off + ulong(j), r_dt);
+                    }
+                    out[o_off + ulong(j)] = T_OUT(acc);
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_WEIGHTED_COMBINE_PAIR(SFX, T_OUT)                                          \
+kernel void dfm_m4_weighted_combine_##SFX(                                                \
+    const device uchar *x [[buffer(0)]],                                                  \
+    const device uchar *w [[buffer(1)]],                                                  \
+    const device uchar *res [[buffer(2)]],                                                \
+    device T_OUT *out [[buffer(3)]],                                                      \
+    constant WeightedCombineParams &p [[buffer(4)]],                                      \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint2 grid_sz [[threadgroups_per_grid]],                                              \
+    uint tid [[thread_index_in_threadgroup]]                                              \
+) {                                                                                       \
+    dfm_weighted_combine_impl<T_OUT, false>(x, w, res, out, p, tgid, grid_sz, tid);       \
+}                                                                                         \
+kernel void dfm_m4_weighted_combine_##SFX##_inplace(                                      \
+    const device uchar *x [[buffer(0)]],                                                  \
+    const device uchar *w [[buffer(1)]],                                                  \
+    const device uchar *res [[buffer(2)]],                                                \
+    device T_OUT *out [[buffer(3)]],                                                      \
+    constant WeightedCombineParams &p [[buffer(4)]],                                      \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint2 grid_sz [[threadgroups_per_grid]],                                              \
+    uint tid [[thread_index_in_threadgroup]]                                              \
+) {                                                                                       \
+    dfm_weighted_combine_impl<T_OUT, true>(x, w, res, out, p, tgid, grid_sz, tid);        \
+}
+
+DEFINE_WEIGHTED_COMBINE_PAIR(bf16, bfloat)
+DEFINE_WEIGHTED_COMBINE_PAIR(f16,  half)
+DEFINE_WEIGHTED_COMBINE_PAIR(f32,  float)

@@ -125,7 +125,8 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
           src_node = Map.fetch!(nodes, src_id)
           last_ax = tuple_size(src_node.shape) - 1
 
-          with {{:reduce, rsum}, rsum_idx} <-
+          with true <- src_t == {:f, 32},
+               {{:reduce, rsum}, rsum_idx} <-
                  find_reduce_consumer(indexed, src_id, :sum, last_ax, src_t, src_idx),
                true <- not MapSet.member?(output_ids, rsum.out_node),
                true <- Map.get(consumers, rsum.out_node, 0) == 1,
@@ -460,7 +461,8 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
       :error
     else
       case Map.get(smap, out_id) do
-        %{op: :as_type, args: [^red_out_id]} when inputs == [red_out_id] ->
+        %{op: :as_type, args: [^red_out_id]}
+        when inputs == [red_out_id] and acc_t == {:f, 32} ->
           {:ok, nil, nil, out_id, out_t, out_shape}
 
         node ->
@@ -473,7 +475,8 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
 
           case add_node do
             %{op: :add, args: [u, v], type: add_t}
-            when add_t == {:f, 32} or (add_t == acc_t and add_t == out_t) ->
+            when (add_t == {:f, 32} and acc_t == {:f, 32}) or
+                   (add_t == acc_t and add_t == out_t) ->
               match_combine_add_pair(u, v, red_out_id, red_out_shape, smap, inputs, all_nodes) ||
                 match_combine_add_pair(v, u, red_out_id, red_out_shape, smap, inputs, all_nodes) ||
                 :error

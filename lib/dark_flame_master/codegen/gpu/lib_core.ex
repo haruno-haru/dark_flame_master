@@ -1727,8 +1727,8 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
     ):
         var s_val = stack_allocation[256, CT, address_space=AddressSpace.shared]()
         var s_idx = stack_allocation[256, Int32, address_space=AddressSpace.shared]()
-        var s_ov = stack_allocation[16, CT, address_space=AddressSpace.shared]()
-        var s_oi = stack_allocation[16, Int32, address_space=AddressSpace.shared]()
+        var s_ov = stack_allocation[32, CT, address_space=AddressSpace.shared]()
+        var s_oi = stack_allocation[32, Int32, address_space=AddressSpace.shared]()
 
         var rows_i = Int(rows)
         var tid = Int(thread_idx.x)

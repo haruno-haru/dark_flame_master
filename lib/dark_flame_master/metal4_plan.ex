@@ -178,6 +178,17 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_qmm_w4_gemv_shortk16_f16_inplace 133
   @k_quant_gather_w4_bf16 134
   @k_quant_gather_w4_f16 135
+  @k_top_k_norm_f32 136
+  @k_top_k_norm_bf16 137
+  @k_top_k_norm_f16 138
+  @k_bf16_gemv_f32 139
+  @k_bf16_gemm_f32 140
+  @k_weighted_combine_bf16 141
+  @k_weighted_combine_bf16_inplace 142
+  @k_weighted_combine_f16 143
+  @k_weighted_combine_f16_inplace 144
+  @k_weighted_combine_f32 145
+  @k_weighted_combine_f32_inplace 146
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -310,7 +321,9 @@ defmodule DarkFlameMaster.Metal4Plan do
         :unsupported
       else
         fused_ops =
-          fuse_gemv_ops(all_ops, input_slots, output_primary, aliases, donated_by_out)
+          all_ops
+          |> fuse_cast_gemm_ops(input_slots, output_primary, aliases, donated_by_out)
+          |> fuse_gemv_ops(input_slots, output_primary, aliases, donated_by_out)
 
         {indexed_ops, jit_kernels} = index_jit_ops(fused_ops)
 
@@ -407,9 +420,105 @@ defmodule DarkFlameMaster.Metal4Plan do
     end)
   end
 
-  ## General Decode GEMV Peephole Fusion (RMSNorm Prologue & Split-SwiGLU Epilogue)
+  ## General Cast-Into-GEMM Peephole (Eliminates Half-to-F32 Weight/Input Casts)
 
-  defp fuse_gemv_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+  defp fuse_cast_gemm_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+
+    half_casts =
+      ops
+      |> Enum.with_index()
+      |> Enum.reduce(%{}, fn
+        {{:cast, %{src_code: sc, dst_code: 2} = c}, idx}, acc when sc in [0, 1] ->
+          if scratch_single_use?(c.out_id, fctx) do
+            Map.put(acc, c.out_id, {idx, c.in_id, if(sc == 0, do: {:bf, 16}, else: {:f, 16})})
+          else
+            acc
+          end
+
+        _, acc ->
+          acc
+      end)
+
+    if map_size(half_casts) == 0 do
+      ops
+    else
+      {rewritten_rev, dropped} =
+        ops
+        |> Enum.with_index()
+        |> Enum.reduce({[], MapSet.new()}, fn
+          {{:gemm, %{type: {:f, 32}} = g} = op, g_idx}, {acc, drop} ->
+            {b_root, b_off} = Lower.resolve_alias_chain(g.b_id, aliases)
+
+            case SymDim.static_eq?(b_off, 0) and Map.get(half_casts, b_root) do
+              {b_idx, orig_b, rhs_type} when b_idx < g_idx ->
+                {a_root, a_off} = Lower.resolve_alias_chain(g.a_id, aliases)
+
+                {new_a, lhs_type, drop_a} =
+                  case SymDim.static_eq?(a_off, 0) and Map.get(half_casts, a_root) do
+                    {a_idx, orig_a, ^rhs_type} when a_idx < g_idx and a_root != b_root ->
+                      if no_intervening_writes?(ops, a_idx, g_idx, [orig_a], fctx) do
+                        {orig_a, rhs_type, [a_root]}
+                      else
+                        {g.a_id, {:f, 32}, []}
+                      end
+
+                    {a_idx, orig_a, ^rhs_type} when a_idx < g_idx and a_root == b_root ->
+                      {orig_a, rhs_type, []}
+
+                    _ ->
+                      {g.a_id, {:f, 32}, []}
+                  end
+
+                b_ok? = no_intervening_writes?(ops, b_idx, g_idx, [orig_b], fctx)
+
+                if not b_ok? or
+                     donation_conflicts?(g.out_id, [new_a, orig_b, g.res_id], fctx) do
+                  {[op | acc], drop}
+                else
+                  mixed =
+                    {:gemm_mixed,
+                     %{
+                       a_id: new_a,
+                       b_id: orig_b,
+                       res_id: g.res_id,
+                       out_id: g.out_id,
+                       lhs_type: lhs_type,
+                       rhs_type: rhs_type,
+                       type: {:f, 32},
+                       m: g.m,
+                       n: g.n,
+                       k: g.k,
+                       trans_b?: g.trans_b?,
+                       batch: g.batch
+                     }}
+
+                  new_drop = Enum.reduce([b_root | drop_a], drop, &MapSet.put(&2, &1))
+                  {[mixed | acc], new_drop}
+                end
+
+              _ ->
+                {[op | acc], drop}
+            end
+
+          {op, _idx}, {acc, drop} ->
+            {[op | acc], drop}
+        end)
+
+      if MapSet.size(dropped) == 0 do
+        ops
+      else
+        rewritten_rev
+        |> Enum.reverse()
+        |> Enum.reject(fn
+          {:cast, %{out_id: oid}} -> MapSet.member?(dropped, oid)
+          _ -> false
+        end)
+      end
+    end
+  end
+
+  defp build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out) do
     output_roots =
       output_primary
       |> Map.keys()
@@ -429,7 +538,7 @@ defmodule DarkFlameMaster.Metal4Plan do
         {out_root, in_root}
       end)
 
-    fctx = %{
+    %{
       input_slots: input_slots,
       output_primary: output_primary,
       output_roots: output_roots,
@@ -437,7 +546,12 @@ defmodule DarkFlameMaster.Metal4Plan do
       aliases: aliases,
       donated_by_out: donated_by_out_root
     }
+  end
 
+  ## General Decode GEMV Peephole Fusion (RMSNorm Prologue & Split-SwiGLU Epilogue)
+
+  defp fuse_gemv_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
     do_fuse_gemv_ops(ops, fctx, [])
   end
 
@@ -641,6 +755,34 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  defp no_intervening_writes?(ops, from_idx, to_idx, read_ids, fctx) do
+    if from_idx + 1 >= to_idx do
+      true
+    else
+      read_roots =
+        read_ids
+        |> Enum.reject(&is_nil/1)
+        |> MapSet.new(fn nid -> elem(Lower.resolve_alias_chain(nid, fctx.aliases), 0) end)
+
+      ops
+      |> Enum.slice((from_idx + 1)..(to_idx - 1)//1)
+      |> Enum.all?(fn mid_op ->
+        mid_defs =
+          op_defs(mid_op)
+          |> Enum.flat_map(fn oid ->
+            {oroot, _} = Lower.resolve_alias_chain(oid, fctx.aliases)
+
+            case Map.get(fctx.donated_by_out, oroot) do
+              nil -> [oroot]
+              don_in -> [oroot, don_in]
+            end
+          end)
+
+        not Enum.any?(mid_defs, &MapSet.member?(read_roots, &1))
+      end)
+    end
+  end
+
   defp index_jit_ops(ops) do
     {ops_rev, kernels_rev, _key_to_idx} =
       Enum.reduce(ops, {[], [], %{}}, fn
@@ -740,6 +882,9 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_defs({:qmm_fused, s}), do: [s.out_id]
   defp op_defs({:quant_dequant, s}), do: [s.out_id]
   defp op_defs({:gemm, s}), do: [s.out_id]
+  defp op_defs({:gemm_mixed, s}), do: [s.out_id]
+  defp op_defs({:top_k_norm, s}), do: [s.val_id, s.idx_id]
+  defp op_defs({:weighted_combine, s}), do: [s.out_id]
 
   defp op_defs({:qkv_post, s}) do
     [s.q_out, s.k_out, s.v_out, s.k_slice_out, s.v_slice_out] |> Enum.reject(&is_nil/1)
@@ -774,6 +919,9 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   defp op_uses({:quant_dequant, s}), do: Enum.reject([s.w_id, s.s_id, s.b_id], &is_nil/1)
   defp op_uses({:gemm, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
+  defp op_uses({:gemm_mixed, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
+  defp op_uses({:top_k_norm, s}), do: [s.in_id]
+  defp op_uses({:weighted_combine, s}), do: Enum.reject([s.x_id, s.w_id, s.res_id], &is_nil/1)
 
   defp op_uses({:qkv_post, s}) do
     dyn_id = if s.scatter.dyn, do: s.scatter.dyn.id, else: nil
@@ -1311,28 +1459,224 @@ defmodule DarkFlameMaster.Metal4Plan do
     if m <= 0 or n <= 0 or batch <= 0 do
       []
     else
-      _ = i32_nonneg!(m)
-      _ = i32_nonneg!(n)
-      _ = i32_nonneg!(k)
-      {kid, kid_inpl, bm, bn} = select_gemm_kernel(s.type, s.trans_b?)
       has_res? = s.res_id != nil
-      gx = ceil_div(n, bn)
-      gy = ceil_div(m, bm)
+
+      if s.type in [{:bf, 16}, {:f, 16}] and s.trans_b? and m <= 8 and not has_res? do
+        encode_op(
+          {:gemm_mixed,
+           %{
+             a_id: s.a_id,
+             b_id: s.b_id,
+             res_id: nil,
+             out_id: s.out_id,
+             lhs_type: s.type,
+             rhs_type: s.type,
+             type: s.type,
+             m: m,
+             n: n,
+             k: k,
+             trans_b?: true,
+             batch: batch
+           }},
+          ctx
+        )
+      else
+        _ = i32_nonneg!(m)
+        _ = i32_nonneg!(n)
+        _ = i32_nonneg!(k)
+        {kid, kid_inpl, bm, bn} = select_gemm_kernel(s.type, s.trans_b?)
+        gx = ceil_div(n, bn)
+        gy = ceil_div(m, bm)
+
+        args = [
+          resolve_buf(s.a_id, @arg_read, ctx),
+          resolve_buf(s.b_id, @arg_read, ctx),
+          if(has_res?, do: resolve_buf(s.res_id, @arg_read, ctx), else: null_arg()),
+          resolve_buf(s.out_id, if(has_res?, do: @arg_rw, else: @arg_write), ctx)
+        ]
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            bool_u32(has_res?)::unsigned-little-32, u32!(batch)::unsigned-little-32,
+            u32!(m * k)::unsigned-little-32, u32!(k * n)::unsigned-little-32,
+            u32!(m * n)::unsigned-little-32>>
+
+        if has_res? do
+          [
+            pack_cmd(
+              kid,
+              kid_inpl,
+              2,
+              3,
+              @flag_null_alias_a_on_inpl,
+              {gx, gy, batch},
+              {128, 1, 1},
+              args,
+              params
+            )
+          ]
+        else
+          [
+            pack_cmd(
+              kid,
+              @no_inplace,
+              @no_alias,
+              @no_alias,
+              0,
+              {gx, gy, batch},
+              {128, 1, 1},
+              args,
+              params
+            )
+          ]
+        end
+      end
+    end
+  end
+
+  defp encode_op({:gemm_mixed, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    batch = eval_dim(s.batch, ctx.dims)
+
+    if m <= 0 or n <= 0 or batch <= 0 do
+      []
+    else
+      x_is_f32? = s.lhs_type == {:f, 32}
+      w_is_f16? = s.rhs_type == {:f, 16}
+      out_is_half? = s.type in [{:bf, 16}, {:f, 16}]
+      has_res? = s.res_id != nil
+      use_gemv? = m <= 8 and s.trans_b?
+
+      flags =
+        bit(x_is_f32?, 0) |||
+          bit(s.trans_b?, 1) |||
+          bit(has_res?, 2) |||
+          bit(out_is_half?, 3) |||
+          bit(w_is_f16?, 4)
+
+      {kid, grid, tg} =
+        if use_gemv? do
+          {@k_bf16_gemv_f32, {ceil_div(n, 2), 1, batch}, {64, 1, 1}}
+        else
+          _ = i32_nonneg!(m)
+          _ = i32_nonneg!(n)
+          _ = i32_nonneg!(k)
+          {@k_bf16_gemm_f32, {ceil_div(n, 32), ceil_div(m, 32), batch}, {128, 1, 1}}
+        end
 
       args = [
-        resolve_buf(s.a_id, @arg_read, ctx),
-        resolve_buf(s.b_id, @arg_read, ctx),
+        if(k > 0, do: resolve_buf(s.a_id, @arg_read, ctx), else: null_arg()),
+        if(k > 0, do: resolve_buf(s.b_id, @arg_read, ctx), else: null_arg()),
         if(has_res?, do: resolve_buf(s.res_id, @arg_read, ctx), else: null_arg()),
-        resolve_buf(s.out_id, if(has_res?, do: @arg_rw, else: @arg_write), ctx)
+        resolve_buf(s.out_id, @arg_write, ctx)
       ]
 
       params =
         <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
-          bool_u32(has_res?)::unsigned-little-32, u32!(batch)::unsigned-little-32,
+          u32!(flags)::unsigned-little-32, u32!(batch)::unsigned-little-32,
           u32!(m * k)::unsigned-little-32, u32!(k * n)::unsigned-little-32,
           u32!(m * n)::unsigned-little-32>>
 
-      if has_res? do
+      [pack_cmd(kid, @no_inplace, @no_alias, @no_alias, 0, grid, tg, args, params)]
+    end
+  end
+
+  defp encode_op({:top_k_norm, s}, ctx) do
+    rows = eval_dim(s.rows, ctx.dims)
+    cols = eval_dim(s.cols, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+
+    if rows <= 0 or k <= 0 do
+      []
+    else
+      if cols < k or k > 32 or rows > @max_i32 or cols > @max_i32 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      kid =
+        case s.in_type do
+          {:f, 32} -> @k_top_k_norm_f32
+          {:bf, 16} -> @k_top_k_norm_bf16
+          {:f, 16} -> @k_top_k_norm_f16
+        end
+
+      {gx, tg_x} =
+        if cols <= 256 do
+          tx = if rows == 1, do: 32, else: 128
+          nwarps = div(tx, 32)
+          {min(ceil_div(rows, nwarps), 65_535), tx}
+        else
+          {min(rows, 65_535), 256}
+        end
+
+      args = [
+        resolve_buf(s.in_id, @arg_read, ctx),
+        resolve_buf(s.val_id, @arg_write, ctx),
+        resolve_buf(s.idx_id, @arg_write, ctx)
+      ]
+
+      params =
+        <<u32!(rows)::unsigned-little-32, u32!(cols)::unsigned-little-32,
+          u32!(k)::unsigned-little-32, u32!(s.norm_mode)::unsigned-little-32,
+          u32!(s.val_dtype)::unsigned-little-32, u32!(s.idx_dtype)::unsigned-little-32,
+          0::unsigned-little-32, 0::unsigned-little-32>>
+
+      [
+        pack_cmd(
+          kid,
+          @no_inplace,
+          @no_alias,
+          @no_alias,
+          0,
+          {gx, 1, 1},
+          {tg_x, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
+  end
+
+  defp encode_op({:weighted_combine, s}, ctx) do
+    m_outer = eval_dim(s.m_outer, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    d = eval_dim(s.d, ctx.dims)
+
+    if m_outer <= 0 or d <= 0 do
+      []
+    else
+      if k < 0 or m_outer > @max_i32 or k > @max_i32 or d > @max_i32 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      {kid, kid_inpl} =
+        case s.type do
+          {:bf, 16} -> {@k_weighted_combine_bf16, @k_weighted_combine_bf16_inplace}
+          {:f, 16} -> {@k_weighted_combine_f16, @k_weighted_combine_f16_inplace}
+          {:f, 32} -> {@k_weighted_combine_f32, @k_weighted_combine_f32_inplace}
+        end
+
+      has_res? = s.res_id != nil
+      can_inplace? = has_res? and s.res_type == s.type
+      gx = ceil_div(ceil_div(d, 4), 128)
+      gy = min(m_outer, 65_535)
+
+      args = [
+        if(k > 0, do: resolve_buf(s.x_id, @arg_read, ctx), else: null_arg()),
+        if(k > 0, do: resolve_buf(s.w_id, @arg_read, ctx), else: null_arg()),
+        if(has_res?, do: resolve_buf(s.res_id, @arg_read, ctx), else: null_arg()),
+        resolve_buf(s.out_id, if(can_inplace?, do: @arg_rw, else: @arg_write), ctx)
+      ]
+
+      params =
+        <<u32!(m_outer)::unsigned-little-32, u32!(k)::unsigned-little-32,
+          u32!(d)::unsigned-little-32, u32!(s.x_dtype)::unsigned-little-32,
+          u32!(s.w_dtype)::unsigned-little-32, u32!(s.res_dtype)::unsigned-little-32,
+          bool_u32(has_res?)::unsigned-little-32, 0::unsigned-little-32>>
+
+      if can_inplace? do
         [
           pack_cmd(
             kid,
@@ -1340,7 +1684,7 @@ defmodule DarkFlameMaster.Metal4Plan do
             2,
             3,
             @flag_null_alias_a_on_inpl,
-            {gx, gy, batch},
+            {gx, gy, 1},
             {128, 1, 1},
             args,
             params
@@ -1354,7 +1698,7 @@ defmodule DarkFlameMaster.Metal4Plan do
             @no_alias,
             @no_alias,
             0,
-            {gx, gy, batch},
+            {gx, gy, 1},
             {128, 1, 1},
             args,
             params

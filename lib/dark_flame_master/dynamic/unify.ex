@@ -18,6 +18,8 @@ defmodule DarkFlameMaster.Dynamic.Unify do
     {sym_nodes, guards_rev} =
       unify_order_list(dag_base.order, dags, points, %{}, [], schema)
 
+    arena_guards = build_builtin_arena_guards!(dags, sym_nodes)
+
     inputs =
       Enum.map(dag_base.inputs, fn inp ->
         node = Map.fetch!(sym_nodes, inp.node_id)
@@ -48,8 +50,36 @@ defmodule DarkFlameMaster.Dynamic.Unify do
         inputs: inputs,
         outputs: outputs,
         dynamic_dims: schema.sym_names,
-        domain_guards: guards_rev |> Enum.reverse() |> Enum.uniq()
+        domain_guards: (Enum.reverse(guards_rev) ++ arena_guards) |> Enum.uniq()
     }
+  end
+
+  defp build_builtin_arena_guards!([dag_base | rest_dags], sym_nodes) do
+    base_checks = Map.get(dag_base, :builtin_arena_checks, [])
+
+    Enum.each(rest_dags, fn dag ->
+      if Map.get(dag, :builtin_arena_checks, []) != base_checks do
+        raise ArgumentError,
+              "dynamic compilation failed: builtin arena checks changed across probe shapes"
+      end
+    end)
+
+    Enum.flat_map(base_checks, fn {:quant_gather_w4_arenas, arena_ids, min_bytes} ->
+      Enum.zip(arena_ids, min_bytes)
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {{aid, need}, a_idx} ->
+        {bytes_sym} = Map.fetch!(sym_nodes, aid).shape
+
+        if is_integer(need) and need > 0 and not SymDim.static_int?(bytes_sym) do
+          [
+            {:gte, bytes_sym, need,
+             "Quantization.gather_paired_tables/4 arena[#{a_idx}] size must be >= #{need} bytes"}
+          ]
+        else
+          []
+        end
+      end)
+    end)
   end
 
   defp unify_order_list(order, dags, points, nodes_acc, guards_acc, schema) do
@@ -352,6 +382,14 @@ defmodule DarkFlameMaster.Dynamic.Unify do
     end
   end
 
+  defp verify_static_node_attrs!(%{op: :top_k, k: kb}, %{op: :top_k, k: ko}) do
+    if kb !== ko do
+      raise ArgumentError,
+            "dynamic compilation failed: attribute :k changed across probe shapes " <>
+              "(#{inspect(kb)} vs #{inspect(ko)})"
+    end
+  end
+
   defp verify_static_node_attrs!(nb, no) do
     for key <- [
           :axes,
@@ -515,8 +553,11 @@ defmodule DarkFlameMaster.Dynamic.Unify do
              :window_min,
              :custom_window_reduce
            ] ->
+        [cid | _] = base.args
+        in_shape = Map.fetch!(sym_nodes, cid).shape
         out_shape = solve_shape_axes!(probe_nodes, points, op)
-        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
+        stride_guards = window_stride_nonneg_guards(op, in_shape, out_shape, base)
+        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape) ++ stride_guards}
 
       op
       when op in [:window_scatter_max, :window_scatter_min, :sort, :argsort, :cumulative_scan] ->
@@ -525,8 +566,12 @@ defmodule DarkFlameMaster.Dynamic.Unify do
         {%{base | shape: sym_shape}, []}
 
       :conv ->
+        [iid, kid] = base.args
+        in_shape = Map.fetch!(sym_nodes, iid).shape
+        ker_shape = Map.fetch!(sym_nodes, kid).shape
         out_shape = solve_shape_axes!(probe_nodes, points, :conv)
-        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
+        stride_guards = conv_stride_nonneg_guards(in_shape, ker_shape, out_shape, base)
+        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape) ++ stride_guards}
 
       :triangular_solve ->
         [_aid, bid] = base.args
@@ -576,12 +621,30 @@ defmodule DarkFlameMaster.Dynamic.Unify do
              :lu,
              :solve,
              :determinant,
-             :top_k,
              :quant_quantize,
              :quant_dequantize
            ] ->
         out_shape = solve_shape_axes!(probe_nodes, points, op)
         {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
+
+      :top_k ->
+        out_shape = solve_shape_axes!(probe_nodes, points, :top_k)
+
+        topk_guards =
+          if base.output_index == 0 do
+            in_shape = Map.fetch!(sym_nodes, hd(base.args)).shape
+            last_dim = elem(in_shape, tuple_size(in_shape) - 1)
+
+            if SymDim.static_int?(last_dim) do
+              []
+            else
+              [{:gte, last_dim, base.k, "top_k last axis size must be >= k (#{base.k})"}]
+            end
+          else
+            []
+          end
+
+        {%{base | shape: out_shape}, axis_nonneg_guards(out_shape) ++ topk_guards}
 
       :quant_matmul ->
         out_shape = solve_shape_axes!(probe_nodes, points, :quant_matmul)
@@ -925,7 +988,10 @@ defmodule DarkFlameMaster.Dynamic.Unify do
             []
           end
 
-        {%{base | shape: out_shape, spec: sym_spec}, axis_nonneg_guards(out_shape) ++ smem_guards}
+        builtin_guards = builtin_custom_domain_guards(base, sym_spec, sym_nodes)
+
+        {%{base | shape: out_shape, spec: sym_spec},
+         axis_nonneg_guards(out_shape) ++ smem_guards ++ builtin_guards}
 
       :io_call ->
         in_id = Enum.at(base.args, base.output_index)
@@ -937,6 +1003,8 @@ defmodule DarkFlameMaster.Dynamic.Unify do
         {%{base | shape: out_shape}, axis_nonneg_guards(out_shape)}
     end
   end
+
+  defp builtin_custom_domain_guards(_base, _sym_spec, _sym_nodes), do: []
 
   defp propagate_elementwise_shape(arg_ids, probe_nodes, points, sym_nodes) do
     non_const =
@@ -966,7 +1034,15 @@ defmodule DarkFlameMaster.Dynamic.Unify do
 
     case varying do
       [] ->
-        hd(probe_nodes).shape
+        out_shape = hd(probe_nodes).shape
+
+        if SymDim.shape_size(out_shape) != in_size do
+          raise ArgumentError,
+                "dynamic compilation failed: reshape output element count #{inspect(SymDim.shape_size(out_shape))} " <>
+                  "does not match input element count #{inspect(in_size)}"
+        end
+
+        out_shape
 
       [{_vals, dyn_ax}] ->
         static_prod =
@@ -1222,6 +1298,97 @@ defmodule DarkFlameMaster.Dynamic.Unify do
       solve_int_or_raise!(vals, points, "#{inspect(op)} axis #{ax}")
     end
     |> List.to_tuple()
+  end
+
+  # Strided Nx window pooling uses truncated `div(eff_in - eff_win, stride) + 1`, which returns
+  # 1 (not 0) when `-(stride - 1) <= eff_in - eff_win < 0`. Require `eff_in >= eff_win` whenever
+  # a strided symbolic input produces a symbolic output axis so runtime never hits the mismatch.
+  defp window_stride_nonneg_guards(op, in_shape, out_shape, node) do
+    rank = tuple_size(out_shape)
+    strides = Map.get(node, :strides, List.duplicate(1, rank))
+    win_dims = Map.get(node, :window_dims, List.duplicate(1, rank))
+    win_dils = Map.get(node, :window_dilations, List.duplicate(1, rank))
+    padding = Map.get(node, :padding, List.duplicate({0, 0}, rank))
+
+    Enum.flat_map(0..(rank - 1)//1, fn ax ->
+      in_dim = elem(in_shape, ax)
+      out_dim = elem(out_shape, ax)
+      stride = Enum.at(strides, ax, 1)
+      win_dim = Enum.at(win_dims, ax, 1)
+      win_dil = Enum.at(win_dils, ax, 1)
+      pad = Enum.at(padding, ax, {0, 0})
+
+      case pad do
+        {pad_lo, pad_hi}
+        when not is_integer(in_dim) and not is_integer(out_dim) and is_integer(stride) and
+               stride > 1 and is_integer(pad_lo) and is_integer(pad_hi) and
+               is_integer(win_dim) and is_integer(win_dil) ->
+          eff_win = (win_dim - 1) * win_dil + 1
+          min_in = eff_win - pad_lo - pad_hi
+
+          if min_in <= 0 do
+            []
+          else
+            [
+              {:shape_spec,
+               {:gte, in_dim, min_in,
+                "#{inspect(op)} axis #{ax} requires padded input >= effective window (#{eff_win})"}}
+            ]
+          end
+
+        _ ->
+          []
+      end
+    end)
+  end
+
+  defp conv_stride_nonneg_guards(in_shape, ker_shape, out_shape, node) do
+    rank = tuple_size(out_shape)
+    spatial = rank - 2
+    default_perm = Enum.to_list(0..(rank - 1)//1)
+    [_in_n, _in_c | in_sp_axes] = Map.get(node, :input_permutation, default_perm)
+    [_ker_o, _ker_i | ker_sp_axes] = Map.get(node, :kernel_permutation, default_perm)
+    [_out_n, _out_c | out_sp_axes] = Map.get(node, :output_permutation, default_perm)
+    strides = Map.get(node, :strides, List.duplicate(1, spatial))
+    padding = Map.get(node, :padding, List.duplicate({0, 0}, spatial))
+    in_dils = Map.get(node, :input_dilation, List.duplicate(1, spatial))
+    ker_dils = Map.get(node, :kernel_dilation, List.duplicate(1, spatial))
+
+    Enum.flat_map(0..(spatial - 1)//1, fn i ->
+      in_dim = elem(in_shape, Enum.at(in_sp_axes, i))
+      ker_dim = elem(ker_shape, Enum.at(ker_sp_axes, i))
+      out_ax = Enum.at(out_sp_axes, i)
+      out_dim = elem(out_shape, out_ax)
+      stride = Enum.at(strides, i, 1)
+      pad = Enum.at(padding, i, {0, 0})
+      in_dil = Enum.at(in_dils, i, 1)
+      ker_dil = Enum.at(ker_dils, i, 1)
+
+      case pad do
+        {pad_lo, pad_hi}
+        when (not is_integer(in_dim) or not is_integer(ker_dim)) and not is_integer(out_dim) and
+               is_integer(stride) and stride > 1 and is_integer(pad_lo) and is_integer(pad_hi) and
+               is_integer(in_dil) and is_integer(ker_dil) ->
+          eff_in_padded =
+            SymDim.add(SymDim.mul(SymDim.add(in_dim, -1), in_dil), 1 + pad_lo + pad_hi)
+
+          eff_ker = SymDim.add(SymDim.mul(SymDim.add(ker_dim, -1), ker_dil), 1)
+
+          if polynomial?(eff_in_padded) and polynomial?(eff_ker) and
+               SymDim.static_gte?(SymDim.sub(eff_in_padded, eff_ker), 0) do
+            []
+          else
+            [
+              {:shape_spec,
+               {:lte, eff_ker, eff_in_padded,
+                ":conv axis #{out_ax} requires padded input >= effective kernel"}}
+            ]
+          end
+
+        _ ->
+          []
+      end
+    end)
   end
 
   defp solve_int_or_raise!(vals, points, desc) do
