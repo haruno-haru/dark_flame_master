@@ -5,14 +5,14 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
 
   @root Path.expand("..", __DIR__)
   @bridge_h Path.join(@root, "c_src/dfm_metal4_bridge.h")
-  @bridge_m Path.join(@root, "c_src/dfm_metal4_bridge.m")
+  @bridge_validate Path.join(@root, "c_src/dfm_metal4_plan_validate.inc")
   @metal_src Path.join(@root, "c_src/metal4/dfm_metal4_kernels.metal")
   @plan_ex Path.join(@root, "lib/dark_flame_master/metal4_plan.ex")
 
   describe "host-independent Metal 4 C header, ObjC bridge, shader, and Elixir ABI parity" do
     test "DfmM4KernelId enum, Metal4Plan @k_* attributes, and kKernelNames match verbatim across all 101 opcodes" do
       h_src = File.read!(@bridge_h)
-      m_src = File.read!(@bridge_m)
+      m_src = File.read!(@bridge_validate)
       ex_attrs = extract_elixir_int_attributes(@plan_ex)
 
       {c_kernels, c_count} = parse_c_kernel_enum(h_src)
@@ -97,7 +97,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
 
     test "C header wire structs and 18 bridge/shader POD parameter structs match _Static_assert layouts" do
       h_src = File.read!(@bridge_h)
-      m_src = File.read!(@bridge_m)
+      m_src = File.read!(@bridge_validate)
       metal_src = File.read!(@metal_src)
       c_defs = parse_c_uint_defines(h_src)
 

@@ -18,6 +18,7 @@ DFM_METAL4 ?= auto
 M4_BUILD_DIR = $(MIX_APP_PATH)/dfm_m4_build
 M4_METAL_SRC = c_src/metal4/dfm_metal4_kernels.metal
 M4_OBJC_SRC = c_src/dfm_metal4_bridge.m
+M4_VALIDATE_INC = c_src/dfm_metal4_plan_validate.inc
 M4_AIR = $(M4_BUILD_DIR)/dfm_metal4_kernels.air
 M4_METALLIB = $(M4_BUILD_DIR)/dfm_metal4.metallib
 M4_OBJ = $(M4_BUILD_DIR)/dfm_metal4_bridge.o
@@ -166,7 +167,7 @@ $(M4_METALLIB): $(M4_METAL_SRC) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefi
 	$(M4_XCRUN) metal -std=metal4.0 -O2 -fno-fast-math -c "$(M4_METAL_SRC)" -o "$(M4_AIR)"
 	$(M4_XCRUN) metallib "$(M4_AIR)" -o "$(M4_METALLIB)"
 
-$(M4_OBJ): $(M4_OBJC_SRC) c_src/dfm_metal4_bridge.h $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+$(M4_OBJ): $(M4_OBJC_SRC) $(M4_VALIDATE_INC) c_src/dfm_metal4_bridge.h $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
 	@ mkdir -p "$(M4_BUILD_DIR)"
 	$(CC) $(CPPFLAGS) $(M4_OBJC_CFLAGS) $(CFLAGS) -c "$(M4_OBJC_SRC)" -o "$(M4_OBJ)"
 
@@ -179,7 +180,7 @@ $(NIF_SO): $(SRC) $(NIF_INCS) $(HEADERS) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DE
 	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -o "$(NIF_SO)" "$(SRC)" $(NIF_LDLIBS) $(LDLIBS)
 endif
 
-test-c-nif-sanitizers: $(SRC) $(NIF_INCS) $(HEADERS) test/c_src/dfm_nif_safety_test.c test/c_src/erl_nif.h
+test-c-nif-sanitizers: $(SRC) $(NIF_INCS) $(HEADERS) $(M4_VALIDATE_INC) test/c_src/dfm_nif_safety_test.c test/c_src/dfm_metal4_validate_test.c test/c_src/erl_nif.h
 	@set -eu; \
 	tmp=$$(mktemp -d /tmp/dfm_nif_san.XXXXXX); \
 	trap 'rm -rf "$$tmp"' EXIT; \
@@ -191,19 +192,19 @@ test-c-nif-sanitizers: $(SRC) $(NIF_INCS) $(HEADERS) test/c_src/dfm_nif_safety_t
 	    *) $$san_cc "$$@" ;; \
 	  esac; \
 	}; \
-	echo "==> [1/4] C11 ASan+UBSan NIF safety harness"; \
+	echo "==> [1/5] C11 ASan+UBSan NIF safety harness"; \
 	run_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
 	  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	  -DDFM_NIF_TEST_HARNESS -Itest/c_src test/c_src/dfm_nif_safety_test.c \
 	  -o "$$tmp/dfm_safety_asan" -lpthread -ldl; \
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/dfm_safety_asan"; \
-	echo "==> [2/4] C11 TSan NIF safety harness"; \
+	echo "==> [2/5] C11 TSan NIF safety harness"; \
 	run_cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
 	  -O1 -g -fno-omit-frame-pointer -fsanitize=thread \
 	  -DDFM_NIF_TEST_HARNESS -Itest/c_src test/c_src/dfm_nif_safety_test.c \
 	  -o "$$tmp/dfm_safety_tsan" -lpthread -ldl; \
 	"$$tmp/dfm_safety_tsan"; \
-	echo "==> [3/4] Leak check"; \
+	echo "==> [3/5] Leak check"; \
 	case "$(TARGET_OS)" in \
 	  Darwin|darwin) \
 	    if command -v leaks >/dev/null 2>&1; then \
@@ -218,7 +219,12 @@ test-c-nif-sanitizers: $(SRC) $(NIF_INCS) $(HEADERS) test/c_src/dfm_nif_safety_t
 	  *) \
 	    echo "  (macOS leaks not applicable; covered by LSan in ASan on Linux)" ;; \
 	esac; \
-	echo "==> [4/4] Standalone pure-C11 leaf headers (-std=c11 -Wall -Wextra -Werror)"; \
+	echo "==> [4/5] Pure-C11 Metal 4 plan validator & 20K malformed-POD fuzzer (ASan+UBSan)"; \
+	run_cc -std=c11 -Wall -Wextra -Werror -I. \
+	  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+	  test/c_src/dfm_metal4_validate_test.c -o "$$tmp/dfm_m4_validate_asan"; \
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/dfm_m4_validate_asan"; \
+	echo "==> [5/5] Standalone pure-C11 leaf headers (-std=c11 -Wall -Wextra -Werror)"; \
 	printf '%s\n' \
 	  '#include "c_src/dfm_dlpack_abi.h"' \
 	  'int main(void) { return (sizeof(DLManagedTensor) > 0 && sizeof(DLManagedTensorVersioned) > 0) ? 0 : 1; }' \
