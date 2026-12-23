@@ -7,7 +7,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
 
   @root Path.expand("..", __DIR__)
 
-  # Pinned SHA-256 digests of raw emitted Mojo source (L3) for all 58 host-independent
+  # Pinned SHA-256 digests of raw emitted Mojo source (L3) for all 59 host-independent
   # CPU golden cases. Pure UTF-8 Mojo output has zero Elixir/OTP/OS/CPU host probes
   # (target specialization is emitted via Mojo `comptime if CompilationTarget.*`).
   @cpu_l3_baseline_sha256 %{
@@ -83,7 +83,8 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       "6418b09b7b3dec7be38855b70cd1cee81dc0411f106c52655d7c86ac12dbdfb7",
     control_flow_cond_and_while_cpu:
       "cdab1e8c4e593301cb5c4a91e799b83f7aa87bbdeb169c5b3cac644e23663fcb",
-    custom_mojo_affine_cpu: "4950b8f65827d84a9e1c433075c1c1fac1060f5c7eba08abc605f326f8c30f45"
+    custom_mojo_affine_cpu: "4950b8f65827d84a9e1c433075c1c1fac1060f5c7eba08abc605f326f8c30f45",
+    standalone_gemm_cpu: "889bcada823c8f217f10d6148a5cbb208fd1b4436eb1e7defb47b73183f75a55"
   }
 
   describe "L1 / L2 / L3 golden corpus determinism and structural invariants" do
@@ -91,11 +92,11 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
       results = CodegenGolden.snapshot_all()
       ids = Enum.map(results, & &1.id)
 
-      assert length(results) == 131
-      assert length(Enum.uniq(ids)) == 131
-      assert Enum.count(results, &(&1.target == :cpu)) == 58
+      assert length(results) == 132
+      assert length(Enum.uniq(ids)) == 132
+      assert Enum.count(results, &(&1.target == :cpu)) == 59
       assert Enum.count(results, &(&1.target == :gpu)) == 73
-      assert Enum.count(results, &(&1.l1_sha256 != nil)) == 59
+      assert Enum.count(results, &(&1.l1_sha256 != nil)) == 60
       assert Enum.count(results, &(&1.l2_sha256 != nil)) == 37
 
       cpu_entries = Enum.filter(results, &(&1.target == :cpu))
@@ -448,7 +449,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
         end
 
         for {path, expected_count} <- [
-              {snap_path, 131},
+              {snap_path, 132},
               {legacy_path, 1},
               {nested_path, 1},
               {collision_path, 1},
@@ -543,7 +544,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
         # Full snapshot decodes cleanly with [:safe, :used] as the very first CodegenGolden call.
         # Avoid literal atom syntax here so parsing this script does not pre-intern case IDs.
         restored = DarkFlameMaster.TestSupport.CodegenGolden.read_snapshot!(snap_path)
-        if length(restored) != 131, do: raise("unexpected restored count")
+        if length(restored) != 132, do: raise("unexpected restored count")
 
         for expected_id <- ["eager_fill_1d_cpu", "qwen3_prefill_gpu_m0"] do
           found =

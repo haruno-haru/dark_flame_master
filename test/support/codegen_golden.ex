@@ -533,6 +533,14 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden.Fixtures do
       fallback: fn x_in, a_in, b_in -> Nx.add(Nx.multiply(x_in, a_in), b_in) end
     )
   end
+
+  defn standalone_gemm(a, b_nn, b_nt, bias, ba, bb) do
+    y_nn = Nx.dot(a, b_nn)
+    y_nt = Nx.dot(a, [1], b_nt, [1])
+    y_fused = Nx.add(Nx.dot(a, b_nn), bias)
+    y_bmm = Nx.dot(ba, [2], [0], bb, [1], [0])
+    {y_nn, y_nt, y_fused, y_bmm}
+  end
 end
 
 defmodule DarkFlameMaster.TestSupport.CodegenGolden do
@@ -1038,6 +1046,20 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
           Nx.template({}, :f32)
         ],
         targets: [:cpu, :gpu]
+      },
+      %{
+        id: :standalone_gemm,
+        fun: &Fixtures.standalone_gemm/6,
+        args: [
+          Nx.template({16, 32}, :f32),
+          Nx.template({32, 24}, :f32),
+          Nx.template({24, 32}, :f32),
+          Nx.template({24}, :f32),
+          Nx.template({2, 8, 16}, :f32),
+          Nx.template({2, 16, 12}, :f32)
+        ],
+        targets: [:cpu],
+        extra_opts: [standalone_gemm: true, fuse_matmul_epilogue: true]
       }
     ]
   end
@@ -1081,7 +1103,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
                   fun: c.fun,
                   args: c.args,
                   target: target,
-                  opts: [device: target]
+                  opts: Keyword.merge([device: target], Map.get(c, :extra_opts, []))
                 }
               ]
           end

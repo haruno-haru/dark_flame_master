@@ -1,0 +1,392 @@
+defmodule DarkFlameMaster.Metal4AbiParityTest do
+  use ExUnit.Case, async: true
+
+  alias DarkFlameMaster.{Dynamic, Metal4Plan}
+
+  @root Path.expand("..", __DIR__)
+  @bridge_h Path.join(@root, "c_src/dfm_metal4_bridge.h")
+  @bridge_m Path.join(@root, "c_src/dfm_metal4_bridge.m")
+  @metal_src Path.join(@root, "c_src/metal4/dfm_metal4_kernels.metal")
+  @plan_ex Path.join(@root, "lib/dark_flame_master/metal4_plan.ex")
+
+  describe "host-independent Metal 4 C header, ObjC bridge, shader, and Elixir ABI parity" do
+    test "DfmM4KernelId enum, Metal4Plan @k_* attributes, and kKernelNames match verbatim across all 101 opcodes" do
+      h_src = File.read!(@bridge_h)
+      m_src = File.read!(@bridge_m)
+      ex_attrs = extract_elixir_int_attributes(@plan_ex)
+
+      {c_kernels, c_count} = parse_c_kernel_enum(h_src)
+      assert c_count == 101
+      assert length(c_kernels) == 101
+
+      c_ids = Enum.map(c_kernels, &elem(&1, 1))
+      assert c_ids == Enum.to_list(0..100)
+
+      ex_kernels =
+        ex_attrs
+        |> Enum.filter(fn {name, _val} -> String.starts_with?(Atom.to_string(name), "k_") end)
+        |> Enum.sort_by(&elem(&1, 1))
+
+      assert length(ex_kernels) == 101
+      assert Enum.map(ex_kernels, &elem(&1, 1)) == Enum.to_list(0..100)
+
+      for {{c_name, c_id}, {ex_attr, ex_id}} <- Enum.zip(c_kernels, ex_kernels) do
+        expected_attr =
+          c_name
+          |> String.replace_prefix("DFM_M4_K_", "k_")
+          |> String.downcase()
+          |> String.to_atom()
+
+        assert ex_attr == expected_attr,
+               "Kernel name mismatch at ID #{c_id}: C enum #{c_name} expected Elixir @#{expected_attr}, got @#{ex_attr}"
+
+        assert ex_id == c_id,
+               "Kernel ID mismatch for #{c_name}: C=#{c_id}, Elixir=#{ex_id}"
+      end
+
+      m_names = parse_objc_kernel_names(m_src)
+      assert length(m_names) == 101
+      assert length(Enum.uniq(m_names)) == 101
+
+      for {{c_name, c_id}, m_name} <- Enum.zip(c_kernels, m_names) do
+        expected_msl =
+          c_name
+          |> String.replace_prefix("DFM_M4_K_", "dfm_m4_")
+          |> String.downcase()
+
+        assert m_name == expected_msl,
+               "kKernelNames[#{c_id}] mismatch: C enum #{c_name} expected #{expected_msl}, got #{m_name}"
+      end
+    end
+
+    test "wire format #define constants in dfm_metal4_bridge.h match Metal4Plan module attributes" do
+      c_defs = parse_c_uint_defines(File.read!(@bridge_h))
+      ex_attrs = extract_elixir_int_attributes(@plan_ex)
+
+      mapping = [
+        {"DFM_M4_PLAN_MAGIC", :plan_magic},
+        {"DFM_M4_PLAN_ABI", :plan_abi},
+        {"DFM_M4_PLAN_FLAG_FLUSH", :plan_flag_flush},
+        {"DFM_M4_MAX_ARGS", :max_args},
+        {"DFM_M4_MAX_PARAMS", :max_params},
+        {"DFM_M4_MAX_CMDS", :max_cmds},
+        {"DFM_M4_SPACE_NULL", :space_null},
+        {"DFM_M4_SPACE_IN", :space_in},
+        {"DFM_M4_SPACE_OUT", :space_out},
+        {"DFM_M4_SPACE_SCRATCH", :space_scratch},
+        {"DFM_M4_ARG_READ", :arg_read},
+        {"DFM_M4_ARG_WRITE", :arg_write},
+        {"DFM_M4_CMD_FLAG_SKIP_IF_SAME_BUF", :flag_skip_if_same_buf},
+        {"DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL", :flag_null_alias_a_on_inpl}
+      ]
+
+      for {c_macro, ex_attr} <- mapping do
+        c_val = Map.fetch!(c_defs, c_macro)
+        ex_val = Map.fetch!(ex_attrs, ex_attr)
+
+        assert ex_val == c_val,
+               "Wire constant drift: #{c_macro}=#{c_val}, Metal4Plan @#{ex_attr}=#{ex_val}"
+      end
+
+      assert Map.fetch!(ex_attrs, :arg_rw) ==
+               Bitwise.bor(
+                 Map.fetch!(c_defs, "DFM_M4_ARG_READ"),
+                 Map.fetch!(c_defs, "DFM_M4_ARG_WRITE")
+               )
+    end
+
+    test "C header wire structs and 18 bridge/shader POD parameter structs match _Static_assert layouts" do
+      h_src = File.read!(@bridge_h)
+      m_src = File.read!(@bridge_m)
+      metal_src = File.read!(@metal_src)
+      c_defs = parse_c_uint_defines(h_src)
+
+      h_asserts = parse_static_assert_sizes(h_src)
+
+      assert h_asserts == %{
+               "DfmM4PlanHdr" => 24,
+               "DfmM4Arg" => 24,
+               "DfmM4Cmd" => 504,
+               "DfmM4Counters" => 56
+             }
+
+      h_structs = parse_typedef_structs(h_src)
+
+      assert Map.fetch!(h_structs, "DfmM4PlanHdr") == [
+               {"uint32_t", "magic", 1},
+               {"uint32_t", "plan_abi", 1},
+               {"uint32_t", "ncmd", 1},
+               {"uint32_t", "flags", 1},
+               {"uint64_t", "scratch_bytes", 1}
+             ]
+
+      assert Map.fetch!(h_structs, "DfmM4Arg") == [
+               {"uint8_t", "space", 1},
+               {"uint8_t", "flags", 1},
+               {"uint16_t", "slot", 1},
+               {"uint32_t", "reserved", 1},
+               {"uint64_t", "offset", 1},
+               {"uint64_t", "length", 1}
+             ]
+
+      assert Map.fetch!(h_structs, "DfmM4Cmd") == [
+               {"uint16_t", "kernel_id", 1},
+               {"uint16_t", "kernel_inplace", 1},
+               {"uint8_t", "nargs", 1},
+               {"uint8_t", "params_len", 1},
+               {"uint8_t", "alias_a", 1},
+               {"uint8_t", "alias_b", 1},
+               {"uint32_t", "cmd_flags", 1},
+               {"uint32_t", "reserved", 1},
+               {"uint32_t", "grid", "3"},
+               {"uint32_t", "tg", "3"},
+               {"DfmM4Arg", "args", "DFM_M4_MAX_ARGS"},
+               {"uint8_t", "params", "DFM_M4_MAX_PARAMS"}
+             ]
+
+      known_sizes = %{}
+
+      {hdr_size, _} =
+        compute_c_struct_layout(Map.fetch!(h_structs, "DfmM4PlanHdr"), c_defs, known_sizes)
+
+      assert hdr_size == 24
+
+      {arg_size, arg_align} =
+        compute_c_struct_layout(Map.fetch!(h_structs, "DfmM4Arg"), c_defs, known_sizes)
+
+      assert arg_size == 24
+      assert arg_align == 8
+
+      known_sizes = Map.put(known_sizes, "DfmM4Arg", {arg_size, arg_align})
+
+      {cmd_size, _} =
+        compute_c_struct_layout(Map.fetch!(h_structs, "DfmM4Cmd"), c_defs, known_sizes)
+
+      assert cmd_size == 504
+
+      {cnt_size, _} =
+        compute_c_struct_layout(Map.fetch!(h_structs, "DfmM4Counters"), c_defs, known_sizes)
+
+      assert cnt_size == 56
+
+      m_asserts = parse_static_assert_sizes(m_src)
+      assert map_size(m_asserts) == 18
+
+      m_structs = parse_typedef_structs(m_src)
+
+      m_param_struct_names =
+        m_structs
+        |> Map.keys()
+        |> Enum.filter(&String.ends_with?(&1, "Params"))
+        |> Enum.sort()
+
+      assert m_param_struct_names == Enum.sort(Map.keys(m_asserts))
+
+      metal_structs = parse_metal_structs(metal_src)
+      assert map_size(metal_structs) == 18
+      max_params = Map.fetch!(c_defs, "DFM_M4_MAX_PARAMS")
+
+      for {m_name, expected_size} <- Enum.sort(m_asserts) do
+        assert expected_size <= max_params,
+               "#{m_name} size #{expected_size} exceeds DFM_M4_MAX_PARAMS (#{max_params})"
+
+        m_fields = Map.fetch!(m_structs, m_name)
+        {m_size, _} = compute_c_struct_layout(m_fields, c_defs, %{})
+
+        assert m_size == expected_size,
+               "Computed size #{m_size} for #{m_name} disagrees with _Static_assert #{expected_size}"
+
+        msl_name = String.replace_prefix(m_name, "M4", "")
+        msl_fields = Map.fetch!(metal_structs, msl_name)
+        {msl_size, _} = compute_c_struct_layout(msl_fields, c_defs, %{})
+
+        assert msl_size == expected_size,
+               "MSL struct #{msl_name} size #{msl_size} disagrees with bridge #{m_name} (#{expected_size})"
+
+        assert normalize_field_signature(m_fields) == normalize_field_signature(msl_fields),
+               "Field layout drift between bridge #{m_name} and shader #{msl_name}"
+      end
+    end
+
+    test "encoded Metal4Plan binary matches DfmM4PlanHdr (24B) + ncmd * DfmM4Cmd (504B) without a GPU" do
+      c_defs = parse_c_uint_defines(File.read!(@bridge_h))
+      magic = Map.fetch!(c_defs, "DFM_M4_PLAN_MAGIC")
+      plan_abi = Map.fetch!(c_defs, "DFM_M4_PLAN_ABI")
+
+      {graph, _schema} =
+        Dynamic.build_graph(
+          fn a, b -> Nx.add(a, b) end,
+          [Nx.template({16}, :f32), Nx.template({16}, :f32)],
+          Dynamic.normalize_opts!(device: :gpu)
+        )
+
+      {:ok, plan} = Metal4Plan.compile(graph, staged_w4_ok: true, prefill_nax_ok: true)
+      {:ok, bin, _scratch} = Metal4Plan.encode(plan, {})
+
+      assert <<^magic::unsigned-little-32, ^plan_abi::unsigned-little-32,
+               ncmd::unsigned-little-32, _flags::unsigned-little-32,
+               _scratch_bytes::unsigned-little-64, rest::binary>> = bin
+
+      assert ncmd >= 1
+      assert byte_size(rest) == ncmd * 504
+      assert byte_size(bin) == 24 + ncmd * 504
+    end
+  end
+
+  defp parse_c_kernel_enum(src) do
+    [_, body] = Regex.run(~r/typedef\s+enum\s*\{(.*?)\}\s*DfmM4KernelId\s*;/s, src)
+    clean = strip_c_comments(body)
+
+    entries =
+      Regex.scan(~r/\b(DFM_M4_[A-Z0-9_]+)\s*=\s*(\d+)/, clean)
+      |> Enum.map(fn [_, name, val] -> {name, String.to_integer(val)} end)
+
+    {[{"DFM_M4_KERNEL_COUNT", count}], kernels} =
+      Enum.split_with(entries, fn {name, _} -> name == "DFM_M4_KERNEL_COUNT" end)
+
+    {kernels, count}
+  end
+
+  defp parse_objc_kernel_names(src) do
+    [_, body] = Regex.run(~r/kKernelNames\[DFM_M4_KERNEL_COUNT\]\s*=\s*\{(.*?)\};/s, src)
+    clean = strip_c_comments(body)
+    Regex.scan(~r/"([^"]+)"/, clean) |> Enum.map(fn [_, name] -> name end)
+  end
+
+  defp parse_c_uint_defines(src) do
+    clean = strip_c_comments(src)
+
+    Regex.scan(~r/^\s*#define\s+(DFM_M4_[A-Z0-9_]+)\s+(0x[0-9A-Fa-f]+|\d+)[uUlL]*\b/m, clean)
+    |> Map.new(fn [_, name, raw] ->
+      val =
+        if String.starts_with?(raw, "0x") or String.starts_with?(raw, "0X") do
+          raw |> String.slice(2..-1//1) |> String.to_integer(16)
+        else
+          String.to_integer(raw)
+        end
+
+      {name, val}
+    end)
+  end
+
+  defp parse_static_assert_sizes(src) do
+    Regex.scan(~r/_Static_assert\(\s*sizeof\(\s*([A-Za-z0-9_]+)\s*\)\s*==\s*(\d+)/, src)
+    |> Map.new(fn [_, name, sz] -> {name, String.to_integer(sz)} end)
+  end
+
+  defp parse_typedef_structs(src) do
+    clean = strip_c_comments(src)
+
+    Regex.scan(~r/typedef\s+struct\s*\{(.*?)\}\s*([A-Za-z0-9_]+)\s*;/s, clean)
+    |> Map.new(fn [_, body, name] -> {name, parse_struct_fields(body)} end)
+  end
+
+  defp parse_metal_structs(src) do
+    clean = strip_c_comments(src)
+
+    Regex.scan(~r/struct\s+([A-Za-z0-9_]+Params)\s*\{(.*?)\}\s*;/s, clean)
+    |> Map.new(fn [_, name, body] -> {name, parse_struct_fields(body)} end)
+  end
+
+  defp parse_struct_fields(body) do
+    body
+    |> String.split(";")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == "" or String.starts_with?(&1, "#")))
+    |> Enum.flat_map(fn decl ->
+      decl = String.replace(decl, ~r/\b_Atomic\s+/, "")
+
+      case Regex.run(~r/^([A-Za-z0-9_]+)\s+(.+)$/s, decl) do
+        [_, type_name, names_part] ->
+          names_part
+          |> String.split(",")
+          |> Enum.map(&String.trim/1)
+          |> Enum.map(fn field_decl ->
+            case Regex.run(
+                   ~r/^\*?\s*([A-Za-z0-9_]+)(?:\s*\[\s*([A-Za-z0-9_]+)\s*\])?$/,
+                   field_decl
+                 ) do
+              [_, fname] ->
+                {type_name, fname, 1}
+
+              [_, fname, count_tok] ->
+                {type_name, fname, count_tok}
+            end
+          end)
+
+        _ ->
+          []
+      end
+    end)
+  end
+
+  defp compute_c_struct_layout(fields, c_defs, known_structs) do
+    {offset, max_align} =
+      Enum.reduce(fields, {0, 1}, fn {type_name, _fname, count_tok}, {off, max_a} ->
+        {sz, align} = c_type_size_align(type_name, known_structs)
+
+        count =
+          cond do
+            is_integer(count_tok) -> count_tok
+            Regex.match?(~r/^\d+$/, count_tok) -> String.to_integer(count_tok)
+            true -> Map.fetch!(c_defs, count_tok)
+          end
+
+        aligned_off = align_up(off, align)
+        {aligned_off + sz * count, max(max_a, align)}
+      end)
+
+    {align_up(offset, max_align), max_align}
+  end
+
+  defp c_type_size_align("uint8_t", _), do: {1, 1}
+  defp c_type_size_align("int8_t", _), do: {1, 1}
+  defp c_type_size_align("uint16_t", _), do: {2, 2}
+  defp c_type_size_align("int16_t", _), do: {2, 2}
+  defp c_type_size_align("uint32_t", _), do: {4, 4}
+  defp c_type_size_align("int32_t", _), do: {4, 4}
+  defp c_type_size_align("uint", _), do: {4, 4}
+  defp c_type_size_align("uint64_t", _), do: {8, 8}
+  defp c_type_size_align("int64_t", _), do: {8, 8}
+  defp c_type_size_align("ulong", _), do: {8, 8}
+  defp c_type_size_align(name, known), do: Map.fetch!(known, name)
+
+  defp normalize_field_signature(fields) do
+    Enum.map(fields, fn {type_name, fname, count} ->
+      norm_type =
+        case type_name do
+          "uint" -> "uint32_t"
+          "ulong" -> "uint64_t"
+          other -> other
+        end
+
+      {norm_type, fname, count}
+    end)
+  end
+
+  defp align_up(n, align) do
+    rem_val = rem(n, align)
+    if rem_val == 0, do: n, else: n + (align - rem_val)
+  end
+
+  defp strip_c_comments(src) do
+    src
+    |> String.replace(~r/\/\*.*?\*\//s, " ")
+    |> String.replace(~r/\/\/[^\n]*/, "")
+  end
+
+  defp extract_elixir_int_attributes(path) do
+    ast = path |> File.read!() |> Code.string_to_quoted!(file: path)
+
+    {_ast, attrs} =
+      Macro.prewalk(ast, %{}, fn
+        {:@, _, [{name, _, [val]}]} = node, acc when is_atom(name) and is_integer(val) ->
+          {node, Map.put(acc, name, val)}
+
+        node, acc ->
+          {node, acc}
+      end)
+
+    attrs
+  end
+end
