@@ -325,6 +325,53 @@ struct WeightedCombineParams {
     uint pad0;
 };
 
+struct GatherQmmDecParams {
+    uint pairs;
+    uint E;
+    uint N;
+    uint K;
+    uint m_lhs;
+    uint t_dim;
+    uint x_mode;          /* 0: broadcast_t, 1: per_pair, 2: lhs_indexed */
+    uint has_bias;
+    uint rhs_idx_is_s32;
+    uint lhs_idx_is_s32;
+    uint lanes_per_row;   /* 8, 16, or 32 */
+    uint pad0;
+};
+
+struct GatherQmmGluParams {
+    uint M;
+    uint K_top;
+    uint E;
+    uint N;
+    uint K;
+    uint w_rows;
+    uint gate_off;
+    uint up_off;
+    uint has_bias;
+    uint is_paired;       /* 0: stacked single weight, 1: separate gate/up weights */
+    uint idx_is_s32;
+    uint flags;           /* bit0: silu_on_up */
+    uint lanes_per_row;   /* 8, 16, or 32 */
+    uint pad0;
+};
+
+struct GatherQmmCombineParams {
+    uint M;
+    uint K_top;
+    uint E;
+    uint N;
+    uint K;
+    uint has_bias;
+    uint idx_is_s32;
+    uint w_dtype;         /* 0: bf16, 1: f16, 2: f32 */
+    uint res_dtype;       /* 0: bf16, 1: f16, 2: f32 */
+    uint epilogue;        /* 0: no res, 1: separate res, 2: in-place res */
+    uint lanes_per_row;   /* 8, 16, or 32 */
+    uint pad0;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)
@@ -356,6 +403,71 @@ static inline float4 dfm_unpack_w4_lo4(uint w, float sub_bias) {
 
 static inline float4 dfm_unpack_w4_hi4(uint w, float sub_bias) {
     return dfm_unpack_w4_raw_hi4(w) - sub_bias;
+}
+
+static inline float4 dfm_w4_step_aff_exact(
+    uint4 wd,
+    float sc,
+    float bi,
+    float4 xv0,
+    float4 xv1,
+    float4 xv2,
+    float4 xv3,
+    float4 xv4,
+    float4 xv5,
+    float4 xv6,
+    float4 xv7,
+    float4 acc
+) {
+    ushort lo = ushort(wd.x);
+    ushort hi = ushort(wd.x >> 16);
+    acc = fma(xv0, fma(float4(lo & 0xFu, (lo >> 4) & 0xFu, (lo >> 8) & 0xFu, lo >> 12), sc, bi), acc);
+    acc = fma(xv1, fma(float4(hi & 0xFu, (hi >> 4) & 0xFu, (hi >> 8) & 0xFu, hi >> 12), sc, bi), acc);
+    lo = ushort(wd.y);
+    hi = ushort(wd.y >> 16);
+    acc = fma(xv2, fma(float4(lo & 0xFu, (lo >> 4) & 0xFu, (lo >> 8) & 0xFu, lo >> 12), sc, bi), acc);
+    acc = fma(xv3, fma(float4(hi & 0xFu, (hi >> 4) & 0xFu, (hi >> 8) & 0xFu, hi >> 12), sc, bi), acc);
+    lo = ushort(wd.z);
+    hi = ushort(wd.z >> 16);
+    acc = fma(xv4, fma(float4(lo & 0xFu, (lo >> 4) & 0xFu, (lo >> 8) & 0xFu, lo >> 12), sc, bi), acc);
+    acc = fma(xv5, fma(float4(hi & 0xFu, (hi >> 4) & 0xFu, (hi >> 8) & 0xFu, hi >> 12), sc, bi), acc);
+    lo = ushort(wd.w);
+    hi = ushort(wd.w >> 16);
+    acc = fma(xv6, fma(float4(lo & 0xFu, (lo >> 4) & 0xFu, (lo >> 8) & 0xFu, lo >> 12), sc, bi), acc);
+    acc = fma(xv7, fma(float4(hi & 0xFu, (hi >> 4) & 0xFu, (hi >> 8) & 0xFu, hi >> 12), sc, bi), acc);
+    return acc;
+}
+
+static inline float4 dfm_w4_step_sym_exact(
+    uint4 wd,
+    float sc,
+    float4 xv0,
+    float4 xv1,
+    float4 xv2,
+    float4 xv3,
+    float4 xv4,
+    float4 xv5,
+    float4 xv6,
+    float4 xv7,
+    float4 acc
+) {
+    ushort lo = ushort(wd.x);
+    ushort hi = ushort(wd.x >> 16);
+    acc = fma(xv0, float4(int(lo & 0xFu) - 8, int((lo >> 4) & 0xFu) - 8, int((lo >> 8) & 0xFu) - 8, int(lo >> 12) - 8) * sc, acc);
+    acc = fma(xv1, float4(int(hi & 0xFu) - 8, int((hi >> 4) & 0xFu) - 8, int((hi >> 8) & 0xFu) - 8, int(hi >> 12) - 8) * sc, acc);
+    lo = ushort(wd.y);
+    hi = ushort(wd.y >> 16);
+    acc = fma(xv2, float4(int(lo & 0xFu) - 8, int((lo >> 4) & 0xFu) - 8, int((lo >> 8) & 0xFu) - 8, int(lo >> 12) - 8) * sc, acc);
+    acc = fma(xv3, float4(int(hi & 0xFu) - 8, int((hi >> 4) & 0xFu) - 8, int((hi >> 8) & 0xFu) - 8, int(hi >> 12) - 8) * sc, acc);
+    lo = ushort(wd.z);
+    hi = ushort(wd.z >> 16);
+    acc = fma(xv4, float4(int(lo & 0xFu) - 8, int((lo >> 4) & 0xFu) - 8, int((lo >> 8) & 0xFu) - 8, int(lo >> 12) - 8) * sc, acc);
+    acc = fma(xv5, float4(int(hi & 0xFu) - 8, int((hi >> 4) & 0xFu) - 8, int((hi >> 8) & 0xFu) - 8, int(hi >> 12) - 8) * sc, acc);
+    lo = ushort(wd.w);
+    hi = ushort(wd.w >> 16);
+    acc = fma(xv6, float4(int(lo & 0xFu) - 8, int((lo >> 4) & 0xFu) - 8, int((lo >> 8) & 0xFu) - 8, int(lo >> 12) - 8) * sc, acc);
+    acc = fma(xv7, float4(int(hi & 0xFu) - 8, int((hi >> 4) & 0xFu) - 8, int((hi >> 8) & 0xFu) - 8, int(hi >> 12) - 8) * sc, acc);
+    return acc;
 }
 
 static inline float4 dfm_unpack_w8_4(uint w, float sub_bias) {

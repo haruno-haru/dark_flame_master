@@ -14,7 +14,16 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     donated_by_out = Keyword.get(opts, :donated_by_out, %{})
 
     Enum.reduce_while(stages, {:ok, %{}, []}, fn stage, {:ok, aliases, ops_rev} ->
-      case lower_stage(stage, all_nodes, aliases, input_slots) do
+      lowered =
+        case stage do
+          {:fused_elem, st} ->
+            lower_fused_elem_stage(st, all_nodes, aliases, donated_by_out)
+
+          other ->
+            lower_stage(other, all_nodes, aliases, input_slots)
+        end
+
+      case lowered do
         {:alias, out_id, src_id, byte_off_expr} ->
           {root_id, prev_off} = resolve_alias_chain(src_id, aliases)
           tot_off = SymDim.add(prev_off, byte_off_expr)
@@ -171,6 +180,44 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
             has_bias?: st.mode == :affine,
             rows: st.rows,
             k: st.k
+          }}
+       ]}
+    else
+      :unsupported
+    end
+  end
+
+  defp lower_stage({:gather_quant_matmul, st}, _all_nodes, _aliases, _input_slots) do
+    if st.bits == 4 and st.group_size == 64 and
+         st.mode in [:affine, :symmetric] and
+         st.type in [{:bf, 16}, {:f, 16}] and
+         st.x_type == st.type and st.scale_type == st.type and
+         st.rhs_idx_type in [{:s, 32}, {:s, 64}] and
+         st.lhs_idx_type in [nil, {:s, 32}, {:s, 64}] and
+         st.x_mode in [:broadcast_t, :per_pair, :lhs_indexed] do
+      {:ops,
+       [
+         {:gather_qmm,
+          %{
+            id: st.id,
+            x_id: st.x,
+            w_id: st.packed,
+            s_id: st.scales,
+            b_id: st.biases,
+            rhs_idx_id: st.rhs_indices,
+            lhs_idx_id: st.lhs_indices,
+            out_id: st.out_node,
+            type: st.type,
+            has_bias?: st.mode == :affine,
+            rhs_idx_is_s32?: st.rhs_idx_type == {:s, 32},
+            lhs_idx_is_s32?: st.lhs_idx_type == {:s, 32},
+            e: st.e,
+            n: st.n,
+            k: st.k,
+            pairs: st.pairs,
+            m_lhs: st.m_lhs,
+            t_dim: st.t_dim,
+            x_mode: st.x_mode
           }}
        ]}
     else
@@ -590,25 +637,6 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     end
   end
 
-  defp lower_stage({:fused_elem, st}, all_nodes, _aliases, _input_slots) do
-    out_nodes = Map.get(st, :out_nodes) || [st.out_node]
-
-    # Multi-output fused stages share inputs across outputs; sequential lowering would
-    # risk clobbering a donated input in-place before sibling outputs read it.
-    case out_nodes do
-      [oid] ->
-        local_map = Map.new(st.nodes, fn n -> {n.id, n} end)
-
-        case lower_fused_output(oid, local_map, all_nodes) do
-          {:ok, op} -> {:ops, [op]}
-          :unsupported -> :unsupported
-        end
-
-      _ ->
-        :unsupported
-    end
-  end
-
   defp lower_stage(
          {:custom_kernel, %{spec: %{builtin: {kind, attrs}}} = st},
          all_nodes,
@@ -620,6 +648,25 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   end
 
   defp lower_stage(_other, _all_nodes, _aliases, _input_slots), do: :unsupported
+
+  defp lower_fused_elem_stage(st, all_nodes, aliases, donated_by_out) do
+    out_nodes = Map.get(st, :out_nodes) || [st.out_node]
+
+    # Multi-output fused stages share inputs across outputs; sequential lowering would
+    # risk clobbering a donated input in-place before sibling outputs read it.
+    case out_nodes do
+      [oid] ->
+        local_map = Map.new(st.nodes, fn n -> {n.id, n} end)
+
+        case lower_fused_output(oid, local_map, all_nodes, aliases, donated_by_out) do
+          {:ok, op} -> {:ops, [op]}
+          :unsupported -> :unsupported
+        end
+
+      _ ->
+        :unsupported
+    end
+  end
 
   ## Builtin Native Kernel Lowering
 
@@ -1239,7 +1286,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     end
   end
 
-  defp lower_fused_output(oid, local_map, all_nodes) do
+  defp lower_fused_output(oid, local_map, all_nodes, aliases, donated_by_out) do
     root_node = Map.fetch!(local_map, oid)
     node = unwrap_local_views(root_node, local_map)
     total_elems = Types.shape_size(root_node.shape)
@@ -1291,7 +1338,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
           :unsupported
         end
 
-      # 5. SiLU fused inside fused_elem (x * sigmoid(x))
+      # 5. SiLU or SiLU*Up fused inside fused_elem (x * sigmoid(x), silu(g) * u)
       node.op == :multiply and node.type in @float_types ->
         case match_external_silu(node, local_map, all_nodes) do
           {:ok, src_id} ->
@@ -1300,12 +1347,40 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               %{in_id: src_id, out_id: oid, type: node.type, op: 2, total_elems: total_elems}}}
 
           :error ->
-            match_binary_elem(node, local_map, all_nodes, oid, total_elems)
+            case match_external_silu_mul(node, local_map, all_nodes, total_elems) do
+              {:ok, gate_id, up_id, g_sc?, u_sc?} ->
+                finalize_elem_binary(
+                  %{
+                    a_id: gate_id,
+                    b_id: up_id,
+                    out_id: oid,
+                    type: node.type,
+                    op: 6,
+                    total_elems: total_elems,
+                    a_is_scalar?: g_sc?,
+                    b_is_scalar?: u_sc?,
+                    const_b_bits: nil
+                  },
+                  aliases,
+                  donated_by_out
+                )
+
+              :error ->
+                match_binary_elem(
+                  node,
+                  local_map,
+                  all_nodes,
+                  oid,
+                  total_elems,
+                  aliases,
+                  donated_by_out
+                )
+            end
         end
 
       # 6. Binary elementwise op on bf16/f16/f32
       node.op in [:add, :subtract, :multiply, :divide, :max, :min] and node.type in @float_types ->
-        match_binary_elem(node, local_map, all_nodes, oid, total_elems)
+        match_binary_elem(node, local_map, all_nodes, oid, total_elems, aliases, donated_by_out)
 
       # 7. Unary elementwise op on bf16/f16/f32
       node.op in [:negate, :sigmoid, :exp, :rsqrt, :abs, :sqrt] and node.type in @float_types and
@@ -1401,15 +1476,87 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     end
   end
 
+  defp match_external_silu_mul(%{args: [x, y], type: dtype}, local_map, all_nodes, total_elems) do
+    with {:ok, gate_id, up_id} <-
+           (case {Map.get(local_map, x), Map.get(local_map, y)} do
+              {%{op: :multiply, type: ^dtype} = sx, nil} ->
+                case match_external_silu(sx, local_map, all_nodes) do
+                  {:ok, g_id} -> {:ok, g_id, y}
+                  :error -> :error
+                end
+
+              {nil, %{op: :multiply, type: ^dtype} = sy} ->
+                case match_external_silu(sy, local_map, all_nodes) do
+                  {:ok, g_id} -> {:ok, g_id, x}
+                  :error -> :error
+                end
+
+              _ ->
+                :error
+            end),
+         g_ext <- Map.fetch!(all_nodes, gate_id),
+         u_ext <- Map.fetch!(all_nodes, up_id),
+         true <- g_ext.type == dtype and u_ext.type == dtype do
+      out_is_scalar? = SymDim.static_eq?(total_elems, 1)
+
+      {:ok, gate_id, up_id,
+       not out_is_scalar? and SymDim.static_eq?(Types.shape_size(g_ext.shape), 1),
+       not out_is_scalar? and SymDim.static_eq?(Types.shape_size(u_ext.shape), 1)}
+    else
+      _ -> :error
+    end
+  end
+
+  defp finalize_elem_binary(spec, aliases, donated_by_out) do
+    {out_root, _} = resolve_alias_chain(spec.out_id, aliases)
+    donated = Map.get(donated_by_out, out_root)
+
+    if donated == nil do
+      {:ok, {:elem_binary, spec}}
+    else
+      {a_root, _} = resolve_alias_chain(spec.a_id, aliases)
+
+      b_root =
+        if spec.b_id != nil,
+          do: elem(resolve_alias_chain(spec.b_id, aliases), 0),
+          else: nil
+
+      cond do
+        b_root != nil and donated == b_root ->
+          if spec.op in [0, 2, 4, 5] and a_root != b_root and not spec.b_is_scalar? do
+            {:ok,
+             {:elem_binary,
+              %{
+                spec
+                | a_id: spec.b_id,
+                  b_id: spec.a_id,
+                  a_is_scalar?: spec.b_is_scalar?,
+                  b_is_scalar?: spec.a_is_scalar?
+              }}}
+          else
+            :unsupported
+          end
+
+        donated == a_root and spec.a_is_scalar? ->
+          :unsupported
+
+        true ->
+          {:ok, {:elem_binary, spec}}
+      end
+    end
+  end
+
   defp match_binary_elem(
          %{op: op, args: [a_id, b_id], type: dtype},
          local_map,
          all_nodes,
          oid,
-         total_elems
+         total_elems,
+         aliases,
+         donated_by_out
        ) do
-    with {:ok, a_src} <- resolve_elem_operand(a_id, dtype, local_map, all_nodes),
-         {:ok, b_src} <- resolve_elem_operand(b_id, dtype, local_map, all_nodes) do
+    with {:ok, a_src} <- resolve_elem_operand(a_id, dtype, local_map, all_nodes, total_elems),
+         {:ok, b_src} <- resolve_elem_operand(b_id, dtype, local_map, all_nodes, total_elems) do
       case {a_src, b_src} do
         {{:const, _}, {:const, _}} ->
           :unsupported
@@ -1417,8 +1564,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
         {{:const, val}, {:buf, b_nid, b_sc?}} when op in [:add, :multiply, :max, :min] ->
           case Metal4Plan.quantize_const_f32_bits(val, dtype) do
             {:ok, cbits} ->
-              {:ok,
-               {:elem_binary,
+              finalize_elem_binary(
                 %{
                   a_id: b_nid,
                   b_id: nil,
@@ -1429,7 +1575,10 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
                   a_is_scalar?: b_sc?,
                   b_is_scalar?: true,
                   const_b_bits: cbits
-                }}}
+                },
+                aliases,
+                donated_by_out
+              )
 
             :unsupported ->
               :unsupported
@@ -1438,8 +1587,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
         {{:buf, a_nid, a_sc?}, {:const, val}} ->
           case Metal4Plan.quantize_const_f32_bits(val, dtype) do
             {:ok, cbits} ->
-              {:ok,
-               {:elem_binary,
+              finalize_elem_binary(
                 %{
                   a_id: a_nid,
                   b_id: nil,
@@ -1450,15 +1598,17 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
                   a_is_scalar?: a_sc?,
                   b_is_scalar?: true,
                   const_b_bits: cbits
-                }}}
+                },
+                aliases,
+                donated_by_out
+              )
 
             :unsupported ->
               :unsupported
           end
 
         {{:buf, a_nid, a_sc?}, {:buf, b_nid, b_sc?}} ->
-          {:ok,
-           {:elem_binary,
+          finalize_elem_binary(
             %{
               a_id: a_nid,
               b_id: b_nid,
@@ -1469,7 +1619,10 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               a_is_scalar?: a_sc?,
               b_is_scalar?: b_sc?,
               const_b_bits: nil
-            }}}
+            },
+            aliases,
+            donated_by_out
+          )
 
         _ ->
           :unsupported
@@ -1479,13 +1632,16 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     end
   end
 
-  defp resolve_elem_operand(nid, dtype, local_map, all_nodes) do
+  defp resolve_elem_operand(nid, dtype, local_map, all_nodes, total_elems \\ nil) do
+    out_is_scalar? = total_elems != nil and SymDim.static_eq?(total_elems, 1)
+
     case Map.get(local_map, nid) do
       nil ->
         ext = Map.fetch!(all_nodes, nid)
 
         if ext.type == dtype do
-          {:ok, {:buf, nid, SymDim.static_eq?(Types.shape_size(ext.shape), 1)}}
+          {:ok,
+           {:buf, nid, not out_is_scalar? and SymDim.static_eq?(Types.shape_size(ext.shape), 1)}}
         else
           :error
         end
@@ -1502,7 +1658,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
             ext = Map.fetch!(all_nodes, inner)
 
             if ext.type == dtype and SymDim.static_eq?(Types.shape_size(ext.shape), 1) do
-              {:ok, {:buf, inner, true}}
+              {:ok, {:buf, inner, not out_is_scalar?}}
             else
               :error
             end

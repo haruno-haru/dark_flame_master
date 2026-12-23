@@ -646,71 +646,6 @@ DEFINE_W4_GEMV_G64(f16,  half)
  * Cooperative 4-Simdgroup 2-Row Exact W4 Decode GEMV (M=1, group_size=64)
  * ========================================================================= */
 
-static inline float4 dfm_w4_step_aff_exact(
-    uint4 wd,
-    float sc,
-    float bi,
-    float4 xv0,
-    float4 xv1,
-    float4 xv2,
-    float4 xv3,
-    float4 xv4,
-    float4 xv5,
-    float4 xv6,
-    float4 xv7,
-    float4 acc
-) {
-    ushort lo = ushort(wd.x);
-    ushort hi = ushort(wd.x >> 16);
-    acc = fma(xv0, fma(float4(lo & 0xFu, (lo >> 4) & 0xFu, (lo >> 8) & 0xFu, lo >> 12), sc, bi), acc);
-    acc = fma(xv1, fma(float4(hi & 0xFu, (hi >> 4) & 0xFu, (hi >> 8) & 0xFu, hi >> 12), sc, bi), acc);
-    lo = ushort(wd.y);
-    hi = ushort(wd.y >> 16);
-    acc = fma(xv2, fma(float4(lo & 0xFu, (lo >> 4) & 0xFu, (lo >> 8) & 0xFu, lo >> 12), sc, bi), acc);
-    acc = fma(xv3, fma(float4(hi & 0xFu, (hi >> 4) & 0xFu, (hi >> 8) & 0xFu, hi >> 12), sc, bi), acc);
-    lo = ushort(wd.z);
-    hi = ushort(wd.z >> 16);
-    acc = fma(xv4, fma(float4(lo & 0xFu, (lo >> 4) & 0xFu, (lo >> 8) & 0xFu, lo >> 12), sc, bi), acc);
-    acc = fma(xv5, fma(float4(hi & 0xFu, (hi >> 4) & 0xFu, (hi >> 8) & 0xFu, hi >> 12), sc, bi), acc);
-    lo = ushort(wd.w);
-    hi = ushort(wd.w >> 16);
-    acc = fma(xv6, fma(float4(lo & 0xFu, (lo >> 4) & 0xFu, (lo >> 8) & 0xFu, lo >> 12), sc, bi), acc);
-    acc = fma(xv7, fma(float4(hi & 0xFu, (hi >> 4) & 0xFu, (hi >> 8) & 0xFu, hi >> 12), sc, bi), acc);
-    return acc;
-}
-
-static inline float4 dfm_w4_step_sym_exact(
-    uint4 wd,
-    float sc,
-    float4 xv0,
-    float4 xv1,
-    float4 xv2,
-    float4 xv3,
-    float4 xv4,
-    float4 xv5,
-    float4 xv6,
-    float4 xv7,
-    float4 acc
-) {
-    ushort lo = ushort(wd.x);
-    ushort hi = ushort(wd.x >> 16);
-    acc = fma(xv0, float4(int(lo & 0xFu) - 8, int((lo >> 4) & 0xFu) - 8, int((lo >> 8) & 0xFu) - 8, int(lo >> 12) - 8) * sc, acc);
-    acc = fma(xv1, float4(int(hi & 0xFu) - 8, int((hi >> 4) & 0xFu) - 8, int((hi >> 8) & 0xFu) - 8, int(hi >> 12) - 8) * sc, acc);
-    lo = ushort(wd.y);
-    hi = ushort(wd.y >> 16);
-    acc = fma(xv2, float4(int(lo & 0xFu) - 8, int((lo >> 4) & 0xFu) - 8, int((lo >> 8) & 0xFu) - 8, int(lo >> 12) - 8) * sc, acc);
-    acc = fma(xv3, float4(int(hi & 0xFu) - 8, int((hi >> 4) & 0xFu) - 8, int((hi >> 8) & 0xFu) - 8, int(hi >> 12) - 8) * sc, acc);
-    lo = ushort(wd.z);
-    hi = ushort(wd.z >> 16);
-    acc = fma(xv4, float4(int(lo & 0xFu) - 8, int((lo >> 4) & 0xFu) - 8, int((lo >> 8) & 0xFu) - 8, int(lo >> 12) - 8) * sc, acc);
-    acc = fma(xv5, float4(int(hi & 0xFu) - 8, int((hi >> 4) & 0xFu) - 8, int((hi >> 8) & 0xFu) - 8, int(hi >> 12) - 8) * sc, acc);
-    lo = ushort(wd.w);
-    hi = ushort(wd.w >> 16);
-    acc = fma(xv6, float4(int(lo & 0xFu) - 8, int((lo >> 4) & 0xFu) - 8, int((lo >> 8) & 0xFu) - 8, int(lo >> 12) - 8) * sc, acc);
-    acc = fma(xv7, float4(int(hi & 0xFu) - 8, int((hi >> 4) & 0xFu) - 8, int((hi >> 8) & 0xFu) - 8, int(hi >> 12) - 8) * sc, acc);
-    return acc;
-}
-
 template <typename T, bool INPLACE>
 static void dfm_qmm_w4_gemv_g64x2_impl(
     const device T *x,
@@ -1039,10 +974,11 @@ static void dfm_qmm_w4_gemv_g64_swiglu_impl(
         float usum = (sm_acc[1u] + sm_acc[3u]) + (sm_acc[5u] + sm_acc[7u]);
         float gf = float(T(gsum));
         float uf = float(T(usum));
-        float act = silu_on_up
-            ? (gf * (uf / (1.0f + exp(-uf))))
-            : ((gf / (1.0f + exp(-gf))) * uf);
-        out[ji] = T(act);
+        float a = silu_on_up ? uf : gf;
+        float b = silu_on_up ? gf : uf;
+        float sg = float(T(1.0f / (1.0f + exp(-a))));
+        float si = float(T(a * sg));
+        out[ji] = T(si * b);
     }
 }
 
@@ -1141,10 +1077,11 @@ static void dfm_qmm_w4_gemv_g64_rms_swiglu_impl(
         float usum = (sm_acc[1u] + sm_acc[3u]) + (sm_acc[5u] + sm_acc[7u]);
         float gf = float(T(gsum));
         float uf = float(T(usum));
-        float act = silu_on_up
-            ? (gf * (uf / (1.0f + exp(-uf))))
-            : ((gf / (1.0f + exp(-gf))) * uf);
-        out[ji] = T(act);
+        float a = silu_on_up ? uf : gf;
+        float b = silu_on_up ? gf : uf;
+        float sg = float(T(1.0f / (1.0f + exp(-a))));
+        float si = float(T(a * sg));
+        out[ji] = T(si * b);
     }
 }
 

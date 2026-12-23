@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            8u
+#define DFM_M4_BRIDGE_ABI            9u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -246,7 +246,17 @@ typedef enum {
     DFM_M4_K_WEIGHTED_COMBINE_F32 = 145,
     DFM_M4_K_WEIGHTED_COMBINE_F32_INPLACE = 146,
 
-    DFM_M4_KERNEL_COUNT = 147
+    /* Native W4 g64 MoE decode kernels (single gather, fused GLU, fused down+combine) */
+    DFM_M4_K_GATHER_QMM_W4G64_DEC_BF16 = 147,
+    DFM_M4_K_GATHER_QMM_W4G64_DEC_F16 = 148,
+    DFM_M4_K_GATHER_QMM_W4G64_GLU_BF16 = 149,
+    DFM_M4_K_GATHER_QMM_W4G64_GLU_F16 = 150,
+    DFM_M4_K_GATHER_QMM_W4G64_COMBINE_BF16 = 151,
+    DFM_M4_K_GATHER_QMM_W4G64_COMBINE_BF16_INPLACE = 152,
+    DFM_M4_K_GATHER_QMM_W4G64_COMBINE_F16 = 153,
+    DFM_M4_K_GATHER_QMM_W4G64_COMBINE_F16_INPLACE = 154,
+
+    DFM_M4_KERNEL_COUNT = 155
 } DfmM4KernelId;
 
 typedef struct {

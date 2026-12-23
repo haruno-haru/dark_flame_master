@@ -189,6 +189,14 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_weighted_combine_f16_inplace 144
   @k_weighted_combine_f32 145
   @k_weighted_combine_f32_inplace 146
+  @k_gather_qmm_w4g64_dec_bf16 147
+  @k_gather_qmm_w4g64_dec_f16 148
+  @k_gather_qmm_w4g64_glu_bf16 149
+  @k_gather_qmm_w4g64_glu_f16 150
+  @k_gather_qmm_w4g64_combine_bf16 151
+  @k_gather_qmm_w4g64_combine_bf16_inplace 152
+  @k_gather_qmm_w4g64_combine_f16 153
+  @k_gather_qmm_w4g64_combine_f16_inplace 154
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -324,6 +332,7 @@ defmodule DarkFlameMaster.Metal4Plan do
           all_ops
           |> fuse_cast_gemm_ops(input_slots, output_primary, aliases, donated_by_out)
           |> fuse_gemv_ops(input_slots, output_primary, aliases, donated_by_out)
+          |> fuse_moe_decode_ops(input_slots, output_primary, aliases, donated_by_out)
 
         {indexed_ops, jit_kernels} = index_jit_ops(fused_ops)
 
@@ -755,6 +764,410 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  ## General MoE Decode Peephole Fusion (2-Dispatch Zero-SMEM Gate/Up GLU + Down/Combine)
+
+  defp fuse_moe_decode_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    ops
+    |> fuse_moe_glu_ops(input_slots, output_primary, aliases, donated_by_out)
+    |> fuse_moe_combine_ops(input_slots, output_primary, aliases, donated_by_out)
+  end
+
+  defp fuse_moe_glu_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+
+    # Index eligible decode broadcast_t gather_qmm producers by out_id -> {idx, spec}
+    gqmms =
+      ops
+      |> Enum.with_index()
+      |> Enum.reduce(%{}, fn
+        {{:gather_qmm, q}, idx}, acc ->
+          if eligible_moe_glu_gather?(q, fctx) do
+            Map.put(acc, q.out_id, {idx, q})
+          else
+            acc
+          end
+
+        _, acc ->
+          acc
+      end)
+
+    if map_size(gqmms) == 0 do
+      ops
+    else
+      # Also index single-use SiLU unary ops for separated silu(g) * u graphs
+      silus =
+        ops
+        |> Enum.with_index()
+        |> Enum.reduce(%{}, fn
+          {{:elem_unary, %{op: 2} = u}, idx}, acc ->
+            if scratch_single_use?(u.out_id, fctx) do
+              Map.put(acc, u.out_id, {idx, u})
+            else
+              acc
+            end
+
+          _, acc ->
+            acc
+        end)
+
+      {rewritten_rev, dropped} =
+        ops
+        |> Enum.with_index()
+        |> Enum.reduce({[], MapSet.new()}, fn {op, c_idx}, {acc, drop} ->
+          case match_moe_glu_consumer(op, c_idx, ops, gqmms, silus, drop, fctx) do
+            {:ok, fused, drop_indices} ->
+              new_drop = Enum.reduce(drop_indices, drop, &MapSet.put(&2, &1))
+              {[fused | acc], new_drop}
+
+            :nomatch ->
+              {[op | acc], drop}
+          end
+        end)
+
+      if MapSet.size(dropped) == 0 do
+        ops
+      else
+        rewritten_rev
+        |> Enum.reverse()
+        |> Enum.with_index()
+        |> Enum.reject(fn {_op, idx} -> MapSet.member?(dropped, idx) end)
+        |> Enum.map(&elem(&1, 0))
+      end
+    end
+  end
+
+  defp eligible_moe_glu_gather?(q, fctx) do
+    q.x_mode == :broadcast_t and
+      q.type in [{:bf, 16}, {:f, 16}] and
+      SymDim.static_int?(q.m_lhs) and q.m_lhs >= 1 and q.m_lhs <= 8 and
+      SymDim.static_int?(q.t_dim) and q.t_dim >= 1 and
+      SymDim.static_eq?(q.pairs, q.m_lhs * q.t_dim) and
+      SymDim.static_int?(q.e) and q.e > 0 and
+      SymDim.static_int?(q.n) and q.n > 0 and
+      SymDim.static_int?(q.k) and q.k > 0 and rem(q.k, 64) == 0 and
+      scratch_single_use?(q.out_id, fctx)
+  end
+
+  defp match_moe_glu_consumer({:split_swiglu, sw}, c_idx, ops, gqmms, _silus, drop, fctx) do
+    {src_root, src_off} = Lower.resolve_alias_chain(sw.src_id, fctx.aliases)
+
+    with true <- SymDim.static_eq?(src_off, 0),
+         {p_idx, q} <- Map.get(gqmms, src_root),
+         true <- p_idx < c_idx and not MapSet.member?(drop, p_idx),
+         true <- sw.type == q.type,
+         true <- SymDim.static_eq?(sw.rows, q.pairs),
+         true <- SymDim.static_int?(sw.src_last) and sw.src_last == q.n,
+         true <- SymDim.static_int?(sw.dst_last) and sw.dst_last > 0,
+         true <-
+           SymDim.static_int?(sw.gate_off) and sw.gate_off >= 0 and
+             sw.gate_off + sw.dst_last <= q.n,
+         true <-
+           SymDim.static_int?(sw.up_off) and sw.up_off >= 0 and sw.up_off + sw.dst_last <= q.n,
+         read_ids <- [q.x_id, q.w_id, q.s_id, q.b_id, q.rhs_idx_id],
+         true <- not donation_conflicts?(sw.out_id, read_ids, fctx),
+         true <- no_intervening_writes?(ops, p_idx, c_idx, read_ids, fctx) do
+      fused =
+        {:gather_qmm_glu,
+         %{
+           type: q.type,
+           x_id: q.x_id,
+           gate_w_id: q.w_id,
+           gate_s_id: q.s_id,
+           gate_b_id: q.b_id,
+           up_w_id: nil,
+           up_s_id: nil,
+           up_b_id: nil,
+           rhs_idx_id: q.rhs_idx_id,
+           out_id: sw.out_id,
+           m: q.m_lhs,
+           k_top: q.t_dim,
+           e: q.e,
+           n: sw.dst_last,
+           k: q.k,
+           w_rows: q.n,
+           gate_off: sw.gate_off,
+           up_off: sw.up_off,
+           has_bias?: q.has_bias?,
+           paired?: false,
+           idx_is_s32?: q.rhs_idx_is_s32?,
+           silu_on_up?: sw.silu_on_up?,
+           round_step?: true
+         }}
+
+      {:ok, fused, [p_idx]}
+    else
+      _ -> :nomatch
+    end
+  end
+
+  defp match_moe_glu_consumer(
+         {:elem_binary,
+          %{op: 6, a_is_scalar?: false, b_is_scalar?: false, const_b_bits: nil} = eb},
+         c_idx,
+         ops,
+         gqmms,
+         _silus,
+         drop,
+         fctx
+       ) do
+    match_paired_glu_operands(
+      eb.a_id,
+      eb.b_id,
+      eb.out_id,
+      eb.type,
+      eb.total_elems,
+      false,
+      true,
+      [],
+      c_idx,
+      ops,
+      gqmms,
+      drop,
+      fctx
+    )
+  end
+
+  defp match_moe_glu_consumer(
+         {:elem_binary,
+          %{op: 2, a_is_scalar?: false, b_is_scalar?: false, const_b_bits: nil} = eb},
+         c_idx,
+         ops,
+         gqmms,
+         silus,
+         drop,
+         fctx
+       ) do
+    {a_root, a_off} = Lower.resolve_alias_chain(eb.a_id, fctx.aliases)
+    {b_root, b_off} = Lower.resolve_alias_chain(eb.b_id, fctx.aliases)
+
+    cond do
+      SymDim.static_eq?(a_off, 0) and Map.has_key?(silus, a_root) ->
+        {s_idx, su} = Map.fetch!(silus, a_root)
+
+        if s_idx < c_idx and not MapSet.member?(drop, s_idx) and su.type == eb.type do
+          match_paired_glu_operands(
+            su.in_id,
+            eb.b_id,
+            eb.out_id,
+            eb.type,
+            eb.total_elems,
+            false,
+            true,
+            [s_idx],
+            c_idx,
+            ops,
+            gqmms,
+            drop,
+            fctx
+          )
+        else
+          :nomatch
+        end
+
+      SymDim.static_eq?(b_off, 0) and Map.has_key?(silus, b_root) ->
+        {s_idx, su} = Map.fetch!(silus, b_root)
+
+        if s_idx < c_idx and not MapSet.member?(drop, s_idx) and su.type == eb.type do
+          match_paired_glu_operands(
+            eb.a_id,
+            su.in_id,
+            eb.out_id,
+            eb.type,
+            eb.total_elems,
+            true,
+            true,
+            [s_idx],
+            c_idx,
+            ops,
+            gqmms,
+            drop,
+            fctx
+          )
+        else
+          :nomatch
+        end
+
+      true ->
+        :nomatch
+    end
+  end
+
+  defp match_moe_glu_consumer(_op, _c_idx, _ops, _gqmms, _silus, _drop, _fctx), do: :nomatch
+
+  defp match_paired_glu_operands(
+         gate_src,
+         up_src,
+         out_id,
+         dtype,
+         total_elems,
+         silu_on_up?,
+         round_step?,
+         extra_drops,
+         c_idx,
+         ops,
+         gqmms,
+         drop,
+         fctx
+       ) do
+    {g_root, g_off} = Lower.resolve_alias_chain(gate_src, fctx.aliases)
+    {u_root, u_off} = Lower.resolve_alias_chain(up_src, fctx.aliases)
+
+    with true <- SymDim.static_eq?(g_off, 0) and SymDim.static_eq?(u_off, 0) and g_root != u_root,
+         {g_idx, gq} <- Map.get(gqmms, g_root),
+         {u_idx, uq} <- Map.get(gqmms, u_root),
+         true <- g_idx < c_idx and u_idx < c_idx,
+         true <- not MapSet.member?(drop, g_idx) and not MapSet.member?(drop, u_idx),
+         true <- gq.type == dtype and uq.type == dtype,
+         true <- gq.has_bias? == uq.has_bias? and gq.rhs_idx_is_s32? == uq.rhs_idx_is_s32?,
+         true <- gq.e == uq.e and gq.n == uq.n and gq.k == uq.k,
+         true <- gq.m_lhs == uq.m_lhs and gq.t_dim == uq.t_dim and gq.pairs == uq.pairs,
+         true <-
+           Lower.resolve_alias_chain(gq.x_id, fctx.aliases) ==
+             Lower.resolve_alias_chain(uq.x_id, fctx.aliases),
+         true <-
+           Lower.resolve_alias_chain(gq.rhs_idx_id, fctx.aliases) ==
+             Lower.resolve_alias_chain(uq.rhs_idx_id, fctx.aliases),
+         true <- SymDim.static_eq?(total_elems, gq.pairs * gq.n),
+         read_ids <- [
+           gq.x_id,
+           gq.w_id,
+           gq.s_id,
+           gq.b_id,
+           uq.w_id,
+           uq.s_id,
+           uq.b_id,
+           gq.rhs_idx_id
+         ],
+         true <- not donation_conflicts?(out_id, read_ids, fctx),
+         true <- no_intervening_writes?(ops, min(g_idx, u_idx), c_idx, read_ids, fctx) do
+      fused =
+        {:gather_qmm_glu,
+         %{
+           type: gq.type,
+           x_id: gq.x_id,
+           gate_w_id: gq.w_id,
+           gate_s_id: gq.s_id,
+           gate_b_id: gq.b_id,
+           up_w_id: uq.w_id,
+           up_s_id: uq.s_id,
+           up_b_id: uq.b_id,
+           rhs_idx_id: gq.rhs_idx_id,
+           out_id: out_id,
+           m: gq.m_lhs,
+           k_top: gq.t_dim,
+           e: gq.e,
+           n: gq.n,
+           k: gq.k,
+           w_rows: gq.n,
+           gate_off: 0,
+           up_off: 0,
+           has_bias?: gq.has_bias?,
+           paired?: true,
+           idx_is_s32?: gq.rhs_idx_is_s32?,
+           silu_on_up?: silu_on_up?,
+           round_step?: round_step?
+         }}
+
+      {:ok, fused, [g_idx, u_idx | extra_drops]}
+    else
+      _ -> :nomatch
+    end
+  end
+
+  defp fuse_moe_combine_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+
+    downs =
+      ops
+      |> Enum.with_index()
+      |> Enum.reduce(%{}, fn
+        {{:gather_qmm, q}, idx}, acc ->
+          if q.x_mode == :per_pair and q.type in [{:bf, 16}, {:f, 16}] and
+               SymDim.static_int?(q.e) and q.e > 0 and
+               SymDim.static_int?(q.n) and q.n > 0 and
+               SymDim.static_int?(q.k) and q.k > 0 and rem(q.k, 64) == 0 and
+               SymDim.static_int?(q.pairs) and q.pairs > 0 and
+               SymDim.static_eq?(q.m_lhs, q.pairs) and
+               scratch_single_use?(q.out_id, fctx) do
+            Map.put(acc, q.out_id, {idx, q})
+          else
+            acc
+          end
+
+        _, acc ->
+          acc
+      end)
+
+    if map_size(downs) == 0 do
+      ops
+    else
+      {rewritten_rev, dropped} =
+        ops
+        |> Enum.with_index()
+        |> Enum.reduce({[], MapSet.new()}, fn
+          {{:weighted_combine, wc} = op, c_idx}, {acc, drop} ->
+            {x_root, x_off} = Lower.resolve_alias_chain(wc.x_id, fctx.aliases)
+
+            with true <- SymDim.static_eq?(x_off, 0),
+                 {p_idx, dq} <- Map.get(downs, x_root),
+                 true <- p_idx < c_idx and not MapSet.member?(drop, p_idx),
+                 true <- wc.type == dq.type and wc.x_dtype == cast_type_code(dq.type),
+                 true <- SymDim.static_int?(wc.m_outer) and wc.m_outer >= 1 and wc.m_outer <= 8,
+                 true <- SymDim.static_int?(wc.k) and wc.k >= 1,
+                 true <- SymDim.static_eq?(dq.pairs, wc.m_outer * wc.k),
+                 true <- SymDim.static_eq?(wc.d, dq.n),
+                 read_ids <- [dq.x_id, dq.w_id, dq.s_id, dq.b_id, dq.rhs_idx_id, wc.w_id],
+                 conflict_ids <-
+                   if(wc.res_id != nil and wc.res_type != wc.type,
+                     do: [wc.res_id | read_ids],
+                     else: read_ids
+                   ),
+                 true <- not donation_conflicts?(wc.out_id, conflict_ids, fctx),
+                 true <- no_intervening_writes?(ops, p_idx, c_idx, read_ids, fctx) do
+              fused =
+                {:gather_qmm_combine,
+                 %{
+                   type: dq.type,
+                   mid_id: dq.x_id,
+                   w_id: dq.w_id,
+                   s_id: dq.s_id,
+                   b_id: dq.b_id,
+                   rhs_idx_id: dq.rhs_idx_id,
+                   w_route_id: wc.w_id,
+                   w_dtype: wc.w_dtype,
+                   res_id: wc.res_id,
+                   res_type: wc.res_type,
+                   out_id: wc.out_id,
+                   m: wc.m_outer,
+                   k_top: wc.k,
+                   e: dq.e,
+                   n: dq.n,
+                   k: dq.k,
+                   has_bias?: dq.has_bias?,
+                   idx_is_s32?: dq.rhs_idx_is_s32?
+                 }}
+
+              {[fused | acc], MapSet.put(drop, p_idx)}
+            else
+              _ -> {[op | acc], drop}
+            end
+
+          {op, _c_idx}, {acc, drop} ->
+            {[op | acc], drop}
+        end)
+
+      if MapSet.size(dropped) == 0 do
+        ops
+      else
+        rewritten_rev
+        |> Enum.reverse()
+        |> Enum.with_index()
+        |> Enum.reject(fn {_op, idx} -> MapSet.member?(dropped, idx) end)
+        |> Enum.map(&elem(&1, 0))
+      end
+    end
+  end
+
   defp no_intervening_writes?(ops, from_idx, to_idx, read_ids, fctx) do
     if from_idx + 1 >= to_idx do
       true
@@ -885,6 +1298,9 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_defs({:gemm_mixed, s}), do: [s.out_id]
   defp op_defs({:top_k_norm, s}), do: [s.val_id, s.idx_id]
   defp op_defs({:weighted_combine, s}), do: [s.out_id]
+  defp op_defs({:gather_qmm, s}), do: [s.out_id]
+  defp op_defs({:gather_qmm_glu, s}), do: [s.out_id]
+  defp op_defs({:gather_qmm_combine, s}), do: [s.out_id]
 
   defp op_defs({:qkv_post, s}) do
     [s.q_out, s.k_out, s.v_out, s.k_slice_out, s.v_slice_out] |> Enum.reject(&is_nil/1)
@@ -922,6 +1338,32 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_uses({:gemm_mixed, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
   defp op_uses({:top_k_norm, s}), do: [s.in_id]
   defp op_uses({:weighted_combine, s}), do: Enum.reject([s.x_id, s.w_id, s.res_id], &is_nil/1)
+
+  defp op_uses({:gather_qmm, s}),
+    do: Enum.reject([s.x_id, s.w_id, s.s_id, s.b_id, s.rhs_idx_id, s.lhs_idx_id], &is_nil/1)
+
+  defp op_uses({:gather_qmm_glu, s}) do
+    Enum.reject(
+      [
+        s.x_id,
+        s.gate_w_id,
+        s.gate_s_id,
+        s.gate_b_id,
+        s.up_w_id,
+        s.up_s_id,
+        s.up_b_id,
+        s.rhs_idx_id
+      ],
+      &is_nil/1
+    )
+  end
+
+  defp op_uses({:gather_qmm_combine, s}) do
+    Enum.reject(
+      [s.mid_id, s.w_id, s.s_id, s.b_id, s.rhs_idx_id, s.w_route_id, s.res_id],
+      &is_nil/1
+    )
+  end
 
   defp op_uses({:qkv_post, s}) do
     dyn_id = if s.scatter.dyn, do: s.scatter.dyn.id, else: nil
@@ -2739,6 +3181,253 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  defp encode_op({:gather_qmm, s}, ctx) do
+    pairs = eval_dim(s.pairs, ctx.dims)
+    e = eval_dim(s.e, ctx.dims)
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    m_lhs = eval_dim(s.m_lhs, ctx.dims)
+    t_dim = eval_dim(s.t_dim, ctx.dims)
+
+    cond do
+      pairs <= 0 or n <= 0 ->
+        []
+
+      e <= 0 or k <= 0 or rem(k, 64) != 0 or m_lhs <= 0 or pairs > 256 ->
+        throw(:metal4_encode_unsupported)
+
+      s.x_mode == :broadcast_t and (t_dim <= 0 or ceil_div(pairs, t_dim) > 8) ->
+        throw(:metal4_encode_unsupported)
+
+      true ->
+        kid =
+          case s.type do
+            {:bf, 16} -> @k_gather_qmm_w4g64_dec_bf16
+            {:f, 16} -> @k_gather_qmm_w4g64_dec_f16
+          end
+
+        w_arg = resolve_buf(s.w_id, @arg_read, ctx)
+
+        if rem(arg_offset(w_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        x_mode_code =
+          case s.x_mode do
+            :broadcast_t -> 0
+            :per_pair -> 1
+            :lhs_indexed -> 2
+          end
+
+        {lanes_per_row, tg_x} = select_moe_decode_lanes(k, n)
+        rows_per_tg = div(tg_x, lanes_per_row)
+        gx = ceil_div(n, rows_per_tg)
+
+        args = [
+          resolve_buf(s.x_id, @arg_read, ctx),
+          w_arg,
+          resolve_buf(s.s_id, @arg_read, ctx),
+          if(s.has_bias?, do: resolve_buf(s.b_id, @arg_read, ctx), else: null_arg()),
+          resolve_buf(s.rhs_idx_id, @arg_read, ctx),
+          if(s.x_mode == :lhs_indexed,
+            do: resolve_buf(s.lhs_idx_id, @arg_read, ctx),
+            else: null_arg()
+          ),
+          resolve_buf(s.out_id, @arg_write, ctx)
+        ]
+
+        params =
+          <<u32!(pairs)::unsigned-little-32, u32!(e)::unsigned-little-32,
+            u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(m_lhs)::unsigned-little-32, u32!(max(t_dim, 1))::unsigned-little-32,
+            u32!(x_mode_code)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
+            bool_u32(s.rhs_idx_is_s32?)::unsigned-little-32,
+            bool_u32(s.lhs_idx_is_s32?)::unsigned-little-32,
+            u32!(lanes_per_row)::unsigned-little-32, 0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            @no_inplace,
+            @no_alias,
+            @no_alias,
+            0,
+            {gx, pairs, 1},
+            {tg_x, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
+  defp encode_op({:gather_qmm_glu, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    k_top = eval_dim(s.k_top, ctx.dims)
+    e = eval_dim(s.e, ctx.dims)
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    w_rows = eval_dim(s.w_rows, ctx.dims)
+
+    cond do
+      m <= 0 or k_top <= 0 or n <= 0 ->
+        []
+
+      m > 8 or e <= 0 or k <= 0 or rem(k, 64) != 0 ->
+        throw(:metal4_encode_unsupported)
+
+      true ->
+        kid =
+          case s.type do
+            {:bf, 16} -> @k_gather_qmm_w4g64_glu_bf16
+            {:f, 16} -> @k_gather_qmm_w4g64_glu_f16
+          end
+
+        gw_arg = resolve_buf(s.gate_w_id, @arg_read, ctx)
+
+        if rem(arg_offset(gw_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        uw_arg =
+          if s.paired? do
+            arg = resolve_buf(s.up_w_id, @arg_read, ctx)
+
+            if rem(arg_offset(arg), 16) != 0 do
+              throw(:metal4_encode_unsupported)
+            end
+
+            arg
+          else
+            null_arg()
+          end
+
+        {lanes_per_row, tg_x} = select_moe_decode_lanes(k, n)
+        rows_per_tg = div(tg_x, lanes_per_row)
+        gx = ceil_div(n, rows_per_tg)
+        pairs = u32!(m * k_top)
+
+        args = [
+          resolve_buf(s.x_id, @arg_read, ctx),
+          gw_arg,
+          resolve_buf(s.gate_s_id, @arg_read, ctx),
+          if(s.has_bias?, do: resolve_buf(s.gate_b_id, @arg_read, ctx), else: null_arg()),
+          uw_arg,
+          if(s.paired?, do: resolve_buf(s.up_s_id, @arg_read, ctx), else: null_arg()),
+          if(s.paired? and s.has_bias?,
+            do: resolve_buf(s.up_b_id, @arg_read, ctx),
+            else: null_arg()
+          ),
+          resolve_buf(s.rhs_idx_id, @arg_read, ctx),
+          resolve_buf(s.out_id, @arg_write, ctx)
+        ]
+
+        flags = bit(s.silu_on_up?, 0) ||| bit(Map.get(s, :round_step?, false), 1)
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(k_top)::unsigned-little-32,
+            u32!(e)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(w_rows)::unsigned-little-32, u32!(s.gate_off)::unsigned-little-32,
+            u32!(s.up_off)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
+            bool_u32(s.paired?)::unsigned-little-32, bool_u32(s.idx_is_s32?)::unsigned-little-32,
+            u32!(flags)::unsigned-little-32, u32!(lanes_per_row)::unsigned-little-32,
+            0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            @no_inplace,
+            @no_alias,
+            @no_alias,
+            0,
+            {gx, pairs, 1},
+            {tg_x, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
+  defp encode_op({:gather_qmm_combine, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    k_top = eval_dim(s.k_top, ctx.dims)
+    e = eval_dim(s.e, ctx.dims)
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+
+    cond do
+      m <= 0 or n <= 0 ->
+        []
+
+      m > 8 or k_top <= 0 or e <= 0 or k <= 0 or rem(k, 64) != 0 ->
+        throw(:metal4_encode_unsupported)
+
+      true ->
+        {kid, kid_inpl_base} =
+          case s.type do
+            {:bf, 16} ->
+              {@k_gather_qmm_w4g64_combine_bf16, @k_gather_qmm_w4g64_combine_bf16_inplace}
+
+            {:f, 16} ->
+              {@k_gather_qmm_w4g64_combine_f16, @k_gather_qmm_w4g64_combine_f16_inplace}
+          end
+
+        w_arg = resolve_buf(s.w_id, @arg_read, ctx)
+
+        if rem(arg_offset(w_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        has_res? = s.res_id != nil
+        epilogue = if has_res?, do: 1, else: 0
+        can_inpl? = has_res? and s.res_type == s.type
+        w_dtype = s.w_dtype
+        res_dtype = if has_res?, do: cast_type_code(s.res_type), else: cast_type_code(s.type)
+
+        if w_dtype not in [0, 1, 2] or res_dtype not in [0, 1, 2] do
+          throw(:metal4_encode_unsupported)
+        end
+
+        {lanes_per_row, tg_x} = select_moe_decode_lanes(k, n)
+        rows_per_tg = div(tg_x, lanes_per_row)
+        gx = ceil_div(n, rows_per_tg)
+
+        args = [
+          resolve_buf(s.mid_id, @arg_read, ctx),
+          w_arg,
+          resolve_buf(s.s_id, @arg_read, ctx),
+          if(s.has_bias?, do: resolve_buf(s.b_id, @arg_read, ctx), else: null_arg()),
+          resolve_buf(s.rhs_idx_id, @arg_read, ctx),
+          resolve_buf(s.w_route_id, @arg_read, ctx),
+          if(has_res?, do: resolve_buf(s.res_id, @arg_read, ctx), else: null_arg()),
+          resolve_buf(s.out_id, if(can_inpl?, do: @arg_rw, else: @arg_write), ctx)
+        ]
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(k_top)::unsigned-little-32,
+            u32!(e)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            bool_u32(s.has_bias?)::unsigned-little-32,
+            bool_u32(s.idx_is_s32?)::unsigned-little-32, u32!(w_dtype)::unsigned-little-32,
+            u32!(res_dtype)::unsigned-little-32, u32!(epilogue)::unsigned-little-32,
+            u32!(lanes_per_row)::unsigned-little-32, 0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            if(can_inpl?, do: kid_inpl_base, else: @no_inplace),
+            if(can_inpl?, do: 6, else: @no_alias),
+            if(can_inpl?, do: 7, else: @no_alias),
+            if(can_inpl?, do: @flag_null_alias_a_on_inpl, else: 0),
+            {gx, m, 1},
+            {tg_x, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
   defp encode_op({:quant_gather_w4, s}, ctx) do
     n_tok = eval_dim(s.n_tok, ctx.dims)
     dim = eval_dim(s.dim, ctx.dims)
@@ -3172,6 +3861,14 @@ defmodule DarkFlameMaster.Metal4Plan do
   end
 
   ## Kernel Selectors
+
+  defp select_moe_decode_lanes(k, _n) do
+    cond do
+      k <= 256 -> {8, 64}
+      k <= 512 -> {16, 64}
+      true -> {32, 64}
+    end
+  end
 
   defp select_qmm_kernel(
          type,

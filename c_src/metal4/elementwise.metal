@@ -28,10 +28,11 @@ static void dfm_split_swiglu_impl(
                 ulong sbase = r * src4;
                 float4 g = float4(s4[sbase + go4 + col4]);
                 float4 u = float4(s4[sbase + uo4 + col4]);
-                float4 act = silu_on_up
-                    ? (g * (u / (1.0f + exp(-u))))
-                    : ((g / (1.0f + exp(-g))) * u);
-                o4[r * dst4 + col4] = Vec4(act);
+                float4 a = silu_on_up ? u : g;
+                float4 b = silu_on_up ? g : u;
+                float4 sg = float4(Vec4(1.0f / (1.0f + exp(-a))));
+                float4 si = float4(Vec4(a * sg));
+                o4[r * dst4 + col4] = Vec4(si * b);
             }
             return;
         }
@@ -42,10 +43,11 @@ static void dfm_split_swiglu_impl(
         ulong sbase = r * p.src_last;
         float g = float(src[sbase + p.gate_off + col]);
         float u = float(src[sbase + p.up_off + col]);
-        float act = silu_on_up
-            ? (g * (u / (1.0f + exp(-u))))
-            : ((g / (1.0f + exp(-g))) * u);
-        out[r * p.dst_last + col] = T(act);
+        float a = silu_on_up ? u : g;
+        float b = silu_on_up ? g : u;
+        float sg = float(T(1.0f / (1.0f + exp(-a))));
+        float si = float(T(a * sg));
+        out[r * p.dst_last + col] = T(si * b);
     }
 }
 
@@ -152,6 +154,12 @@ static void dfm_elem_binary_impl(
         case 3u: r = va / vb; break;
         case 4u: r = (isnan(va) || isnan(vb)) ? NAN : max(va, vb); break;
         case 5u: r = (isnan(va) || isnan(vb)) ? NAN : min(va, vb); break;
+        case 6u: {
+            float sg = float(T(1.0f / (1.0f + exp(-va))));
+            float si = float(T(va * sg));
+            r = si * vb;
+            break;
+        }
         default: r = va; break;
     }
     out[gid] = T(r);
@@ -194,7 +202,11 @@ static void dfm_elem_unary_impl(
     switch (p.op) {
         case 0u: r = v; break;
         case 1u: r = -v; break;
-        case 2u: r = v / (1.0f + exp(-v)); break;
+        case 2u: {
+            float sg = float(T(1.0f / (1.0f + exp(-v))));
+            r = v * sg;
+            break;
+        }
         case 3u: r = 1.0f / (1.0f + exp(-v)); break;
         case 4u: r = exp(v); break;
         case 5u: r = rsqrt(v); break;

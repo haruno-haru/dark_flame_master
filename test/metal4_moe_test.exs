@@ -1,7 +1,7 @@
 defmodule DarkFlameMaster.Metal4MoeTest do
   use ExUnit.Case, async: false
 
-  alias DarkFlameMaster.{Backend, Donation, Dynamic, GPU, Metal4Plan}
+  alias DarkFlameMaster.{Backend, Donation, Dynamic, GPU, Metal4Plan, Quantization}
 
   defp metal4_enabled? do
     if System.get_env("DFM_REQUIRE_METAL4") == "1" do
@@ -24,6 +24,15 @@ defmodule DarkFlameMaster.Metal4MoeTest do
     |> Nx.backend_copy(Nx.BinaryBackend)
     |> Nx.as_type(:f32)
     |> Nx.to_flat_list()
+  end
+
+  defp max_abs_diff(a, b) do
+    al = to_host_f32(a)
+    bl = to_host_f32(b)
+    assert length(al) == length(bl)
+
+    Enum.zip(al, bl)
+    |> Enum.reduce(0.0, fn {x, y}, acc -> max(acc, abs(x - y)) end)
   end
 
   defp to_host_list(t) do
@@ -50,11 +59,11 @@ defmodule DarkFlameMaster.Metal4MoeTest do
   defp tol_pair({:f, 16}), do: {8.0e-3, 8.0e-3}
   defp tol_pair({:bf, 16}), do: {2.5e-2, 2.5e-2}
 
-  defp assert_allclose(a, b, type) do
+  defp assert_allclose(a, b, type, tol_override \\ nil) do
     al = to_host_f32(a)
     bl = to_host_f32(b)
     assert length(al) == length(bl)
-    {atol, rtol} = tol_pair(type)
+    {atol, rtol} = tol_override || tol_pair(type)
 
     Enum.zip(al, bl)
     |> Enum.each(fn {x, y} ->
@@ -662,6 +671,824 @@ defmodule DarkFlameMaster.Metal4MoeTest do
 
       got_f16_sum = f16_sum_compiled.(to_gpu(x_f16), to_gpu(w_f16), to_gpu(res_f32))
       assert to_host_list(got_f16_sum) == [0.0, 0.0, 0.0, 0.0]
+    end
+  end
+
+  describe "Metal 4 plan lowering for 2-dispatch W4 g64 MoE decode" do
+    test "fuses paired, stacked, and shared-residual MoE decode graphs into 2 W4 MoE dispatches" do
+      # Paired gate/up + down/combine with donated residual (M=1 and M=4)
+      for m <- [1, 4] do
+        paired_moe = fn x, rw, g_qw, u_qw, d_qw, res ->
+          logits = Nx.dot(Nx.as_type(x, :f32), [1], Nx.as_type(rw, :f32), [1])
+          {vals, idx} = Nx.top_k(logits, k: 4)
+          vm = Nx.reduce_max(vals, axes: [-1], keep_axes: true)
+          ve = Nx.exp(Nx.subtract(vals, vm))
+          wts = Nx.divide(ve, Nx.sum(ve, axes: [-1], keep_axes: true))
+          g = Quantization.gather_matmul(x, g_qw, idx)
+          u = Quantization.gather_matmul(x, u_qw, idx)
+          mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+          d = Quantization.gather_matmul(mid, d_qw, idx)
+          combined = Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wts, -1)), axes: [1])
+          Nx.as_type(Nx.add(combined, Nx.as_type(res, :f32)), :bf16)
+        end
+
+        g_qw =
+          Quantization.quantize(deterministic_tensor({8, 64, 128}, :bf16, 1, 0.2),
+            bits: 4,
+            group_size: 64
+          )
+
+        u_qw =
+          Quantization.quantize(deterministic_tensor({8, 64, 128}, :bf16, 2, 0.2),
+            bits: 4,
+            group_size: 64
+          )
+
+        d_qw =
+          Quantization.quantize(deterministic_tensor({8, 128, 64}, :bf16, 3, 0.2),
+            bits: 4,
+            group_size: 64
+          )
+
+        templates = [
+          Nx.template({m, 128}, :bf16),
+          Nx.template({8, 128}, :bf16),
+          Nx.to_template(g_qw),
+          Nx.to_template(u_qw),
+          Nx.to_template(d_qw),
+          Nx.donatable(Nx.template({m, 128}, :bf16))
+        ]
+
+        # [BF16_GEMV_F32(139), TOP_K_NORM_F32(136), GATHER_QMM_W4G64_GLU_BF16(149), GATHER_QMM_W4G64_COMBINE_BF16(151)]
+        assert compile_plan_kids(paired_moe, templates) == [139, 136, 149, 151]
+      end
+
+      # Stacked gate_up + split_swiglu + down/combine
+      stacked_moe = fn x, rw, gu_qw, d_qw ->
+        logits = Nx.dot(Nx.as_type(x, :f32), [1], Nx.as_type(rw, :f32), [1])
+        {vals, idx} = Nx.top_k(logits, k: 4)
+        vm = Nx.reduce_max(vals, axes: [-1], keep_axes: true)
+        ve = Nx.exp(Nx.subtract(vals, vm))
+        wts = Nx.divide(ve, Nx.sum(ve, axes: [-1], keep_axes: true))
+        gu = Quantization.gather_matmul(x, gu_qw, idx)
+        g = Nx.slice_along_axis(gu, 0, 64, axis: -1)
+        u = Nx.slice_along_axis(gu, 64, 64, axis: -1)
+        mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+        d = Quantization.gather_matmul(mid, d_qw, idx)
+
+        Nx.as_type(
+          Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wts, -1)), axes: [1]),
+          :f16
+        )
+      end
+
+      gu_qw =
+        Quantization.quantize(deterministic_tensor({8, 128, 128}, :f16, 4, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      d_f16 =
+        Quantization.quantize(deterministic_tensor({8, 128, 64}, :f16, 5, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      assert compile_plan_kids(stacked_moe, [
+               Nx.template({1, 128}, :f16),
+               Nx.template({8, 128}, :f16),
+               Nx.to_template(gu_qw),
+               Nx.to_template(d_f16)
+             ]) == [139, 136, 150, 153]
+
+      # Non-adjacent down + quantized shared expert residual still fuses down + weighted_combine -> 151
+      shared_moe = fn x, rw, g_qw, u_qw, d_qw, s_qw ->
+        logits = Nx.dot(Nx.as_type(x, :f32), [1], Nx.as_type(rw, :f32), [1])
+        {vals, idx} = Nx.top_k(logits, k: 4)
+        vm = Nx.reduce_max(vals, axes: [-1], keep_axes: true)
+        ve = Nx.exp(Nx.subtract(vals, vm))
+        wts = Nx.divide(ve, Nx.sum(ve, axes: [-1], keep_axes: true))
+        g = Quantization.gather_matmul(x, g_qw, idx)
+        u = Quantization.gather_matmul(x, u_qw, idx)
+        mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+        d = Quantization.gather_matmul(mid, d_qw, idx)
+        shared = Quantization.matmul(x, s_qw)
+        combined = Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wts, -1)), axes: [1])
+        Nx.as_type(Nx.add(combined, Nx.as_type(shared, :f32)), :bf16)
+      end
+
+      g_qw =
+        Quantization.quantize(deterministic_tensor({8, 64, 128}, :bf16, 6, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      u_qw =
+        Quantization.quantize(deterministic_tensor({8, 64, 128}, :bf16, 7, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      d_qw =
+        Quantization.quantize(deterministic_tensor({8, 128, 64}, :bf16, 8, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      s_qw =
+        Quantization.quantize(deterministic_tensor({128, 128}, :bf16, 9, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      kids_shared =
+        compile_plan_kids(shared_moe, [
+          Nx.template({1, 128}, :bf16),
+          Nx.template({8, 128}, :bf16),
+          Nx.to_template(g_qw),
+          Nx.to_template(u_qw),
+          Nx.to_template(d_qw),
+          Nx.to_template(s_qw)
+        ])
+
+      assert kids_shared == [139, 136, 149, 126, 151]
+      refute 147 in kids_shared
+      refute 141 in kids_shared
+    end
+  end
+
+  describe "GPU execution: W4 g64 MoE decode differential parity and OOB safety" do
+    defp transfer_qw(qw) do
+      %{
+        qw
+        | packed: to_gpu(qw.packed),
+          scales: to_gpu(qw.scales),
+          biases: if(qw.biases, do: to_gpu(qw.biases), else: nil)
+      }
+    end
+
+    @tag :gpu
+    test "single gather_matmul decode matches Nx.BinaryBackend across dtypes, modes, x_modes, odd N, and index widths" do
+      compile_opts =
+        if metal4_enabled?(), do: [device: :gpu, metal4_native: true], else: [device: :gpu]
+
+      configs = [
+        # {m, k_top, e, n, k, dtype, mode, idx_type, scale}
+        {1, 4, 8, 67, 128, {:bf, 16}, :affine, {:s, 32}, 0.3},
+        {2, 4, 8, 13, 512, {:bf, 16}, :symmetric, {:s, 64}, 0.3},
+        {1, 8, 16, 128, 1024, {:f, 16}, :affine, {:s, 32}, 0.15},
+        {4, 2, 6, 37, 256, {:f, 16}, :symmetric, {:s, 64}, 0.2},
+        # Extreme scale range (tiny & large) verifying dequantize-first exactness
+        {1, 4, 8, 32, 64, {:bf, 16}, :affine, {:s, 32}, 15.0}
+      ]
+
+      for {m, k_top, e, n, k, dtype, mode, idx_type, scale} <- configs do
+        x = deterministic_tensor({m, k}, dtype, m * 19 + n, 0.35)
+        w = deterministic_tensor({e, n, k}, dtype, e * 31 + k, scale)
+        qw = Quantization.quantize(w, bits: 4, group_size: 64, mode: mode)
+
+        idx_vals =
+          for i <- 0..(m * k_top - 1), do: rem(i * 5 + 3, e)
+
+        rhs_idx =
+          Nx.tensor(idx_vals, type: idx_type, backend: Nx.BinaryBackend)
+          |> Nx.reshape({m, k_top})
+
+        fun = fn xv, qwv, ri -> Quantization.gather_matmul(xv, qwv, ri) end
+        ref = fun.(x, qw, rhs_idx)
+
+        compiled =
+          DarkFlameMaster.compile(
+            fun,
+            [Nx.to_template(x), Nx.to_template(qw), Nx.to_template(rhs_idx)],
+            compile_opts
+          )
+
+        got = compiled.(to_gpu(x), transfer_qw(qw), to_gpu(rhs_idx))
+        assert_allclose(got, ref, dtype)
+      end
+
+      # Also test :lhs_indexed x_mode explicitly
+      x = deterministic_tensor({5, 128}, {:bf, 16}, 401, 0.3)
+      w = deterministic_tensor({6, 35, 128}, {:bf, 16}, 402, 0.3)
+      qw = Quantization.quantize(w, bits: 4, group_size: 64, mode: :affine)
+      lhs_idx = Nx.tensor([4, 0, 2, 1, 3, 2], type: :s32, backend: Nx.BinaryBackend)
+      rhs_idx = Nx.tensor([5, 1, 0, 4, 2, 3], type: :s64, backend: Nx.BinaryBackend)
+
+      fun_lhs = fn xv, qwv, li, ri ->
+        Quantization.gather_matmul(xv, qwv, ri, lhs_indices: li)
+      end
+
+      ref_lhs = fun_lhs.(x, qw, lhs_idx, rhs_idx)
+
+      compiled_lhs =
+        DarkFlameMaster.compile(
+          fun_lhs,
+          [
+            Nx.to_template(x),
+            Nx.to_template(qw),
+            Nx.to_template(lhs_idx),
+            Nx.to_template(rhs_idx)
+          ],
+          compile_opts
+        )
+
+      got_lhs = compiled_lhs.(to_gpu(x), transfer_qw(qw), to_gpu(lhs_idx), to_gpu(rhs_idx))
+      assert_allclose(got_lhs, ref_lhs, {:bf, 16})
+    end
+
+    @tag :gpu
+    test "fused 2-dispatch MoE decode (paired & stacked, residual & donation) matches Nx.BinaryBackend" do
+      compile_opts =
+        if metal4_enabled?(), do: [device: :gpu, metal4_native: true], else: [device: :gpu]
+
+      # 1) Paired gate/up + down/combine with donated residual across bf16/f16, affine/symmetric, M=1 & M=4, odd N_out
+      for {m, k_top, e, h, h_out, inter, dtype, mode} <- [
+            {1, 8, 16, 256, 256, 128, {:bf, 16}, :affine},
+            {1, 4, 10, 128, 131, 64, {:bf, 16}, :symmetric},
+            {4, 4, 12, 192, 192, 64, {:f, 16}, :affine},
+            {2, 6, 8, 128, 133, 128, {:f, 16}, :symmetric}
+          ] do
+        x = deterministic_tensor({m, h}, dtype, m * 41 + h, 0.35)
+        rw = deterministic_tensor({e, h}, dtype, e * 13 + h, 0.25)
+
+        g_qw =
+          Quantization.quantize(deterministic_tensor({e, inter, h}, dtype, 100 + h, 0.2),
+            bits: 4,
+            group_size: 64,
+            mode: mode
+          )
+
+        u_qw =
+          Quantization.quantize(deterministic_tensor({e, inter, h}, dtype, 200 + h, 0.2),
+            bits: 4,
+            group_size: 64,
+            mode: mode
+          )
+
+        d_qw =
+          Quantization.quantize(deterministic_tensor({e, h_out, inter}, dtype, 300 + h_out, 0.2),
+            bits: 4,
+            group_size: 64,
+            mode: mode
+          )
+
+        res = deterministic_tensor({m, h_out}, dtype, 400 + m, 0.3)
+
+        fun = fn xv, rwv, gq, uq, dq, rv ->
+          logits = Nx.dot(Nx.as_type(xv, :f32), [1], Nx.as_type(rwv, :f32), [1])
+          {vals, idx} = Nx.top_k(logits, k: k_top)
+          vm = Nx.reduce_max(vals, axes: [-1], keep_axes: true)
+          ve = Nx.exp(Nx.subtract(vals, vm))
+          wts = Nx.divide(ve, Nx.sum(ve, axes: [-1], keep_axes: true))
+          g = Quantization.gather_matmul(xv, gq, idx)
+          u = Quantization.gather_matmul(xv, uq, idx)
+          mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+          d = Quantization.gather_matmul(mid, dq, idx)
+          comb = Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wts, -1)), axes: [1])
+          Nx.as_type(Nx.add(comb, Nx.as_type(rv, :f32)), dtype)
+        end
+
+        ref = fun.(x, rw, g_qw, u_qw, d_qw, res)
+
+        compiled =
+          DarkFlameMaster.compile(
+            fun,
+            [
+              Nx.to_template(x),
+              Nx.to_template(rw),
+              Nx.to_template(g_qw),
+              Nx.to_template(u_qw),
+              Nx.to_template(d_qw),
+              Nx.donatable(Nx.to_template(res))
+            ],
+            compile_opts
+          )
+
+        # Donated residual -> COMBINE_*_INPLACE
+        got_don =
+          compiled.(
+            to_gpu(x),
+            to_gpu(rw),
+            transfer_qw(g_qw),
+            transfer_qw(u_qw),
+            transfer_qw(d_qw),
+            Nx.donatable(to_gpu(res))
+          )
+
+        assert_allclose(got_don, ref, dtype)
+
+        # Refused donation (live alias) -> out-of-place, alias untouched
+        res_g = to_gpu(res)
+        res_alias = Nx.reshape(res_g, {m * h_out})
+
+        got_oop =
+          compiled.(
+            to_gpu(x),
+            to_gpu(rw),
+            transfer_qw(g_qw),
+            transfer_qw(u_qw),
+            transfer_qw(d_qw),
+            Nx.donatable(res_g)
+          )
+
+        assert_allclose(got_oop, ref, dtype)
+        assert_allclose(res_alias, res, dtype)
+      end
+
+      # 2) Stacked gate_up + split_swiglu + down/combine (no residual)
+      x = deterministic_tensor({1, 256}, {:bf, 16}, 501, 0.3)
+      rw = deterministic_tensor({12, 256}, {:bf, 16}, 502, 0.25)
+
+      gu_qw =
+        Quantization.quantize(deterministic_tensor({12, 256, 256}, {:bf, 16}, 503, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      d_qw =
+        Quantization.quantize(deterministic_tensor({12, 256, 128}, {:bf, 16}, 504, 0.2),
+          bits: 4,
+          group_size: 64
+        )
+
+      stacked_fun = fn xv, rwv, guq, dq ->
+        logits = Nx.dot(Nx.as_type(xv, :f32), [1], Nx.as_type(rwv, :f32), [1])
+        {vals, idx} = Nx.top_k(logits, k: 4)
+        vm = Nx.reduce_max(vals, axes: [-1], keep_axes: true)
+        ve = Nx.exp(Nx.subtract(vals, vm))
+        wts = Nx.divide(ve, Nx.sum(ve, axes: [-1], keep_axes: true))
+        gu = Quantization.gather_matmul(xv, guq, idx)
+        g = Nx.slice_along_axis(gu, 0, 128, axis: -1)
+        u = Nx.slice_along_axis(gu, 128, 128, axis: -1)
+        mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+        d = Quantization.gather_matmul(mid, dq, idx)
+
+        Nx.as_type(
+          Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wts, -1)), axes: [1]),
+          :bf16
+        )
+      end
+
+      ref_st = stacked_fun.(x, rw, gu_qw, d_qw)
+
+      compiled_st =
+        DarkFlameMaster.compile(
+          stacked_fun,
+          [Nx.to_template(x), Nx.to_template(rw), Nx.to_template(gu_qw), Nx.to_template(d_qw)],
+          compile_opts
+        )
+
+      got_st = compiled_st.(to_gpu(x), to_gpu(rw), transfer_qw(gu_qw), transfer_qw(d_qw))
+      assert_allclose(got_st, ref_st, {:bf, 16}, {5.0e-2, 5.0e-2})
+
+      # 3) Non-adjacent down + quantized shared expert residual executes shared kernel and matches reference
+      x_sh = deterministic_tensor({1, 128}, {:bf, 16}, 511, 0.4)
+      rw_sh = deterministic_tensor({8, 128}, {:bf, 16}, 512, 0.3)
+
+      g_sh =
+        Quantization.quantize(deterministic_tensor({8, 64, 128}, {:bf, 16}, 513, 0.25),
+          bits: 4,
+          group_size: 64
+        )
+
+      u_sh =
+        Quantization.quantize(deterministic_tensor({8, 64, 128}, {:bf, 16}, 514, 0.25),
+          bits: 4,
+          group_size: 64
+        )
+
+      d_sh =
+        Quantization.quantize(deterministic_tensor({8, 128, 64}, {:bf, 16}, 515, 0.25),
+          bits: 4,
+          group_size: 64
+        )
+
+      s_sh =
+        Quantization.quantize(deterministic_tensor({128, 128}, {:bf, 16}, 516, 0.35),
+          bits: 4,
+          group_size: 64
+        )
+
+      shared_moe_exec = fn xv, rwv, gq, uq, dq, sq ->
+        logits = Nx.dot(Nx.as_type(xv, :f32), [1], Nx.as_type(rwv, :f32), [1])
+        {vals, idx} = Nx.top_k(logits, k: 4)
+        vm = Nx.reduce_max(vals, axes: [-1], keep_axes: true)
+        ve = Nx.exp(Nx.subtract(vals, vm))
+        wts = Nx.divide(ve, Nx.sum(ve, axes: [-1], keep_axes: true))
+        g = Quantization.gather_matmul(xv, gq, idx)
+        u = Quantization.gather_matmul(xv, uq, idx)
+        mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+        d = Quantization.gather_matmul(mid, dq, idx)
+        shared = Quantization.matmul(xv, sq)
+        combined = Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wts, -1)), axes: [1])
+        Nx.as_type(Nx.add(combined, Nx.as_type(shared, :f32)), :bf16)
+      end
+
+      ref_sh = shared_moe_exec.(x_sh, rw_sh, g_sh, u_sh, d_sh, s_sh)
+
+      c_sh =
+        DarkFlameMaster.compile(
+          shared_moe_exec,
+          [
+            Nx.to_template(x_sh),
+            Nx.to_template(rw_sh),
+            Nx.to_template(g_sh),
+            Nx.to_template(u_sh),
+            Nx.to_template(d_sh),
+            Nx.to_template(s_sh)
+          ],
+          compile_opts
+        )
+
+      got_sh =
+        c_sh.(
+          to_gpu(x_sh),
+          to_gpu(rw_sh),
+          transfer_qw(g_sh),
+          transfer_qw(u_sh),
+          transfer_qw(d_sh),
+          transfer_qw(s_sh)
+        )
+
+      assert_allclose(got_sh, ref_sh, {:bf, 16}, {5.0e-2, 5.0e-2})
+
+      # Verify shared expert actually contributed (not silently dropped).
+      shared_only = Quantization.matmul(x_sh, s_sh)
+
+      shared_delta =
+        Enum.zip(to_host_f32(got_sh), to_host_f32(Nx.subtract(ref_sh, shared_only)))
+        |> Enum.reduce(0.0, fn {a, b}, acc -> max(acc, abs(a - b)) end)
+
+      assert shared_delta > 0.1
+    end
+
+    @tag :gpu
+    test "adversarial OOB expert IDs (-1, E, INT_MAX, INT_MIN) safely produce zeros across DEC, GLU, and COMBINE" do
+      compile_opts =
+        if metal4_enabled?(), do: [device: :gpu, metal4_native: true], else: [device: :gpu]
+
+      e = 6
+      h = 128
+      inter = 64
+      x = deterministic_tensor({2, h}, {:bf, 16}, 601, 0.35)
+
+      g_qw =
+        Quantization.quantize(deterministic_tensor({e, inter, h}, {:bf, 16}, 602, 0.25),
+          bits: 4,
+          group_size: 64
+        )
+
+      u_qw =
+        Quantization.quantize(deterministic_tensor({e, inter, h}, {:bf, 16}, 603, 0.25),
+          bits: 4,
+          group_size: 64
+        )
+
+      d_qw =
+        Quantization.quantize(deterministic_tensor({e, h, inter}, {:bf, 16}, 604, 0.25),
+          bits: 4,
+          group_size: 64
+        )
+
+      res = deterministic_tensor({2, h}, {:bf, 16}, 605, 0.4)
+
+      wts =
+        Nx.tensor([[0.4, 0.3, 0.2, 0.1], [0.25, 0.25, 0.25, 0.25]],
+          type: :f32,
+          backend: Nx.BinaryBackend
+        )
+
+      for {idx_type, bad_rows} <- [
+            {{:s, 32}, [[-1, 2, e, 2_147_483_647], [-2_147_483_648, e + 50, -99, e]]},
+            {{:s, 64},
+             [
+               [-1, 3, e, 9_223_372_036_854_775_807],
+               [-9_223_372_036_854_775_808, e, 0xFFFF_FFFF, -7]
+             ]}
+          ] do
+        idx = Nx.tensor(bad_rows, type: idx_type, backend: Nx.BinaryBackend)
+
+        # 1) Single DEC kernel OOB safety (row 0 slot 1 valid, all other slots OOB -> exact 0.0)
+        dec_fun = fn xv, qwv, ri -> Quantization.gather_matmul(xv, qwv, ri) end
+        ref_dec = dec_fun.(x, g_qw, idx)
+
+        c_dec =
+          DarkFlameMaster.compile(
+            dec_fun,
+            [Nx.to_template(x), Nx.to_template(g_qw), Nx.to_template(idx)],
+            compile_opts
+          )
+
+        got_dec = c_dec.(to_gpu(x), transfer_qw(g_qw), to_gpu(idx))
+        assert_allclose(got_dec, ref_dec, {:bf, 16})
+
+        # Verify all-OOB row 1 is strictly all 0.0
+        row1 =
+          got_dec
+          |> Nx.backend_copy(Nx.BinaryBackend)
+          |> Nx.slice([1, 0, 0], [1, 4, inter])
+          |> to_host_f32()
+
+        assert Enum.all?(row1, &(&1 == 0.0))
+
+        # 1b) Standalone GLU kernel OOB safety (directly checks GLU output without COMBINE masking)
+        glu_oob_fun = fn xv, gq, uq, ri ->
+          g = Quantization.gather_matmul(xv, gq, ri)
+          u = Quantization.gather_matmul(xv, uq, ri)
+          Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+        end
+
+        if metal4_enabled?() do
+          assert compile_plan_kids(glu_oob_fun, [
+                   Nx.to_template(x),
+                   Nx.to_template(g_qw),
+                   Nx.to_template(u_qw),
+                   Nx.to_template(idx)
+                 ]) == [149]
+        end
+
+        ref_glu_oob = glu_oob_fun.(x, g_qw, u_qw, idx)
+
+        c_glu_oob =
+          DarkFlameMaster.compile(
+            glu_oob_fun,
+            [
+              Nx.to_template(x),
+              Nx.to_template(g_qw),
+              Nx.to_template(u_qw),
+              Nx.to_template(idx)
+            ],
+            compile_opts
+          )
+
+        got_glu_oob =
+          c_glu_oob.(to_gpu(x), transfer_qw(g_qw), transfer_qw(u_qw), to_gpu(idx))
+
+        assert_allclose(got_glu_oob, ref_glu_oob, {:bf, 16})
+
+        got_glu_host = Nx.backend_copy(got_glu_oob, Nx.BinaryBackend)
+
+        # Row 0 OOB slots (0, 2, 3) and all of row 1 MUST be strictly 0.0 directly from GLU
+        for bad_slot <- [0, 2, 3] do
+          slot_vals = got_glu_host |> Nx.slice([0, bad_slot, 0], [1, 1, inter]) |> to_host_f32()
+          assert Enum.all?(slot_vals, &(&1 == 0.0))
+        end
+
+        glu_row1 = got_glu_host |> Nx.slice([1, 0, 0], [1, 4, inter]) |> to_host_f32()
+        assert Enum.all?(glu_row1, &(&1 == 0.0))
+
+        # Row 0 valid slot 1 MUST be non-zero (proving GLU executed live work)
+        glu_valid_slot = got_glu_host |> Nx.slice([0, 1, 0], [1, 1, inter]) |> to_host_f32()
+        assert Enum.any?(glu_valid_slot, &(&1 != 0.0))
+
+        # 1c) Standalone COMBINE (151) OOB safety with NON-ZERO GLU inputs (so OOB behavior of
+        #     COMBINE is exercised directly and cannot be masked by GLU outputting zeros)
+        mid_nonzero = deterministic_tensor({2, 4, inter}, {:bf, 16}, 645, 0.9)
+
+        comb_oob_fun = fn mv, dq, ri, wv, rv ->
+          d = Quantization.gather_matmul(mv, dq, ri)
+          comb = Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wv, -1)), axes: [1])
+          Nx.as_type(Nx.add(comb, Nx.as_type(rv, :f32)), :bf16)
+        end
+
+        if metal4_enabled?() do
+          assert compile_plan_kids(comb_oob_fun, [
+                   Nx.to_template(mid_nonzero),
+                   Nx.to_template(d_qw),
+                   Nx.to_template(idx),
+                   Nx.to_template(wts),
+                   Nx.to_template(res)
+                 ]) == [151]
+        end
+
+        ref_comb_oob = comb_oob_fun.(mid_nonzero, d_qw, idx, wts, res)
+
+        c_comb_oob =
+          DarkFlameMaster.compile(
+            comb_oob_fun,
+            [
+              Nx.to_template(mid_nonzero),
+              Nx.to_template(d_qw),
+              Nx.to_template(idx),
+              Nx.to_template(wts),
+              Nx.to_template(res)
+            ],
+            compile_opts
+          )
+
+        got_comb_oob =
+          c_comb_oob.(
+            to_gpu(mid_nonzero),
+            transfer_qw(d_qw),
+            to_gpu(idx),
+            to_gpu(wts),
+            to_gpu(res)
+          )
+
+        assert_allclose(got_comb_oob, ref_comb_oob, {:bf, 16})
+
+        # Row 1 has 100% OOB experts despite non-zero mid_nonzero -> must match res[1] EXACTLY!
+        got_comb_r1 = got_comb_oob |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.slice([1, 0], [1, h])
+        res_r1_exact = Nx.slice(res, [1, 0], [1, h])
+        assert max_abs_diff(got_comb_r1, res_r1_exact) == 0.0
+
+        # Row 0 valid slot 1 MUST contribute non-zero delta over res[0]
+        got_comb_r0 = got_comb_oob |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.slice([0, 0], [1, h])
+        res_r0_exact = Nx.slice(res, [0, 0], [1, h])
+        assert max_abs_diff(got_comb_r0, res_r0_exact) > 0.05
+
+        # 2) Full 2-dispatch GLU + COMBINE (+ residual) OOB safety
+        moe_fun = fn xv, gq, uq, dq, ri, wv, rv ->
+          g = Quantization.gather_matmul(xv, gq, ri)
+          u = Quantization.gather_matmul(xv, uq, ri)
+          mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+          d = Quantization.gather_matmul(mid, dq, ri)
+          comb = Nx.sum(Nx.multiply(Nx.as_type(d, :f32), Nx.new_axis(wv, -1)), axes: [1])
+          Nx.as_type(Nx.add(comb, Nx.as_type(rv, :f32)), :bf16)
+        end
+
+        ref_moe = moe_fun.(x, g_qw, u_qw, d_qw, idx, wts, res)
+
+        c_moe =
+          DarkFlameMaster.compile(
+            moe_fun,
+            [
+              Nx.to_template(x),
+              Nx.to_template(g_qw),
+              Nx.to_template(u_qw),
+              Nx.to_template(d_qw),
+              Nx.to_template(idx),
+              Nx.to_template(wts),
+              Nx.to_template(res)
+            ],
+            compile_opts
+          )
+
+        got_moe =
+          c_moe.(
+            to_gpu(x),
+            transfer_qw(g_qw),
+            transfer_qw(u_qw),
+            transfer_qw(d_qw),
+            to_gpu(idx),
+            to_gpu(wts),
+            to_gpu(res)
+          )
+
+        assert_allclose(got_moe, ref_moe, {:bf, 16})
+
+        # Row 1 has 100% OOB experts -> output must equal res[1] bit-for-bit!
+        got_r1 = got_moe |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.slice([1, 0], [1, h])
+        res_r1 = Nx.slice(res, [1, 0], [1, h])
+        assert max_abs_diff(got_r1, res_r1) == 0.0
+      end
+    end
+
+    @tag :gpu
+    test "ELEM_BINARY op 6 matches per-step bf16 rounding natively on gate donation and falls back to JIT safely on donated up" do
+      compile_opts =
+        if metal4_enabled?(), do: [device: :gpu, metal4_native: true], else: [device: :gpu]
+
+      silu_mul_fun = fn g, u ->
+        Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+      end
+
+      # Exact bf16 rounding vector: silu(1.8203125) * 2.3125 == 3.609375 (3-step bf16 rounding)
+      g_exact = Nx.tensor([1.8203125, -1.25, 0.5, 2.0], type: :bf16, backend: Nx.BinaryBackend)
+      u_exact = Nx.tensor([2.3125, 1.5, -0.75, 0.25], type: :bf16, backend: Nx.BinaryBackend)
+      ref_exact = silu_mul_fun.(g_exact, u_exact)
+      assert hd(to_host_f32(ref_exact)) == 3.609375
+
+      if metal4_enabled?() do
+        # Non-donated and donated-gate paths MUST lower directly to native ELEM_BINARY_BF16 (74)
+        # with op == 6 and 0 JIT kernels; non-commutative donated-up safely falls back to Metal 4 JIT.
+        {:ok, gpu_ctx} = GPU.context(device_id: 0)
+        dev_info = GPU.metal4_bridge_info()
+
+        inspect_plan = fn fun, tmpls ->
+          {g, _} = Dynamic.build_graph(fun, tmpls, Dynamic.normalize_opts!(device: :gpu))
+          {:ok, plan} = Metal4Plan.compile(g, compile_jit: true, gpu_ctx: gpu_ctx, device_info: dev_info)
+          {:ok, bin, _} = Metal4Plan.encode(plan, {})
+          <<_hdr::binary-size(24), cmds::binary>> = bin
+
+          recs =
+            for <<kid::unsigned-little-16, _h::binary-size(38), _a::binary-size(336),
+                  params::binary-size(128) <- cmds>> do
+              {kid, params}
+            end
+
+          {recs, length(plan.jit_kernels)}
+        end
+
+        for tmpls <- [
+              [Nx.to_template(g_exact), Nx.to_template(u_exact)],
+              [Nx.donatable(Nx.to_template(g_exact)), Nx.to_template(u_exact)],
+              [Nx.donatable(Nx.template({1}, :bf16)), Nx.template({1}, :bf16)]
+            ] do
+          {[{74, params}], 0} = inspect_plan.(silu_mul_fun, tmpls)
+          <<_tot::unsigned-little-32, op_code::unsigned-little-32, _rest::binary>> = params
+          assert op_code == 6
+        end
+
+        # Non-commutative op 6 with donated up (second operand) must NOT mis-alias; falls back to JIT
+        {[{jit_kid, _}], 1} =
+          inspect_plan.(silu_mul_fun, [Nx.to_template(g_exact), Nx.donatable(Nx.to_template(u_exact))])
+
+        assert jit_kid >= 32_768
+
+        # Commutative op 0 (add) with donated second operand lowers natively to ELEM_BINARY_BF16 (74)
+        {[{74, add_params}], 0} =
+          inspect_plan.(fn a, b -> Nx.add(a, b) end, [
+            Nx.template({4}, :bf16),
+            Nx.donatable(Nx.template({4}, :bf16))
+          ])
+
+        <<_tot::unsigned-little-32, add_op::unsigned-little-32, _rest::binary>> = add_params
+        assert add_op == 0
+      end
+
+      c_exact =
+        DarkFlameMaster.compile(
+          silu_mul_fun,
+          [Nx.to_template(g_exact), Nx.to_template(u_exact)],
+          compile_opts
+        )
+
+      got_exact = c_exact.(to_gpu(g_exact), to_gpu(u_exact))
+      assert to_host_f32(got_exact) == to_host_f32(ref_exact)
+
+      # Donated gate_id (first operand) executes natively via ELEM_BINARY_BF16_INPLACE (op 6)
+      c_don_gate =
+        DarkFlameMaster.compile(
+          silu_mul_fun,
+          [Nx.donatable(Nx.to_template(g_exact)), Nx.to_template(u_exact)],
+          compile_opts
+        )
+
+      got_don_gate = c_don_gate.(Nx.donatable(to_gpu(g_exact)), to_gpu(u_exact))
+      assert to_host_f32(got_don_gate) == to_host_f32(ref_exact)
+
+      # Donated up_id (second operand) compiles and executes cleanly via Metal 4 JIT fallback
+      c_don_up =
+        DarkFlameMaster.compile(
+          silu_mul_fun,
+          [Nx.to_template(g_exact), Nx.donatable(Nx.to_template(u_exact))],
+          compile_opts
+        )
+
+      got_don_up = c_don_up.(to_gpu(g_exact), Nx.donatable(to_gpu(u_exact)))
+      assert to_host_f32(got_don_up) == to_host_f32(ref_exact)
+
+      # Shape {1} donated gate/up and sibling elem_binary donation sites must pass Metal 4 validation
+      g1 = Nx.tensor([1.8203125], type: :bf16, backend: Nx.BinaryBackend)
+      u1 = Nx.tensor([2.3125], type: :bf16, backend: Nx.BinaryBackend)
+      ref1 = silu_mul_fun.(g1, u1)
+
+      c_s1_gate =
+        DarkFlameMaster.compile(
+          silu_mul_fun,
+          [Nx.donatable(Nx.to_template(g1)), Nx.to_template(u1)],
+          compile_opts
+        )
+
+      got_s1_gate = c_s1_gate.(Nx.donatable(to_gpu(g1)), to_gpu(u1))
+      assert to_host_f32(got_s1_gate) == to_host_f32(ref1)
+
+      c_s1_up =
+        DarkFlameMaster.compile(
+          silu_mul_fun,
+          [Nx.to_template(g1), Nx.donatable(Nx.to_template(u1))],
+          compile_opts
+        )
+
+      got_s1_up = c_s1_up.(to_gpu(g1), Nx.donatable(to_gpu(u1)))
+      assert to_host_f32(got_s1_up) == to_host_f32(ref1)
+
+      add_const_fun = fn a -> Nx.add(a, 1.5) end
+      c_s1_const =
+        DarkFlameMaster.compile(add_const_fun, [Nx.donatable(Nx.to_template(g1))], compile_opts)
+
+      assert to_host_f32(c_s1_const.(Nx.donatable(to_gpu(g1)))) ==
+               to_host_f32(add_const_fun.(g1))
+
+      sub_fun = fn a, b -> Nx.subtract(a, b) end
+      c_s1_sub_b =
+        DarkFlameMaster.compile(
+          sub_fun,
+          [Nx.to_template(g1), Nx.donatable(Nx.to_template(u1))],
+          compile_opts
+        )
+
+      assert to_host_f32(c_s1_sub_b.(to_gpu(g1), Nx.donatable(to_gpu(u1)))) ==
+               to_host_f32(sub_fun.(g1, u1))
+
+      add_same_fun = fn x -> Nx.add(x, x) end
+      c_add_same =
+        DarkFlameMaster.compile(add_same_fun, [Nx.donatable(Nx.to_template(g_exact))], compile_opts)
+
+      assert to_host_f32(c_add_same.(Nx.donatable(to_gpu(g_exact)))) ==
+               to_host_f32(add_same_fun.(g_exact))
     end
   end
 end
