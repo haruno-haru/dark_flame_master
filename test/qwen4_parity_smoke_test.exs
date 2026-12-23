@@ -14,8 +14,21 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
   use ExUnit.Case, async: false
 
   alias Benchmarks.LLM.Safetensors
-  alias DarkFlameMaster.{GPU, Metal4Plan, Quantization}
+  alias DarkFlameMaster.{Backend, GPU, Metal4Plan, Quantization}
   alias DarkFlameMaster.Benchmarks.LLM.{Qwen4, Qwen4Bench}
+
+  defp metal4_enabled? do
+    _ = GPU.context()
+    info = GPU.metal4_bridge_info()
+
+    if System.get_env("DFM_REQUIRE_METAL4") == "1" do
+      assert info.compiled == true and info.available == true and info.enabled == true
+      assert info.context_ready == true
+      true
+    else
+      Metal4Plan.bridge_enabled?() and Map.get(info, :context_ready, false) == true
+    end
+  end
 
   @anchor_base_ids [
     814,
@@ -131,17 +144,23 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
       max_prod = (cfg.vocab_size - 1) * Enum.max(mults)
       assert max_prod < 0x7FFFFFFFFFFFFFFF
 
-      # Golden first-token indices for token 814 with empty history [814, eos, eos]
-      [m0, m1, m2] = mults
+      # Golden first-token indices for token 814 with empty history [eos, eos] computed via production Qwen4.ple_ngram_rows/3
       eos = cfg.eos_token_id
-      h2 = Bitwise.bxor(814 * m0, eos * m1)
-      h3 = Bitwise.bxor(h2, eos * m2)
+      ids_814 = Nx.tensor([[814]], type: :s64, backend: Nx.BinaryBackend)
+      hist_empty = Nx.tensor([[eos, eos]], type: :s64, backend: Nx.BinaryBackend)
 
-      rows =
-        Enum.map(Enum.slice(sizes, 0, 8), &rem(h2, &1)) ++
-          Enum.map(Enum.slice(sizes, 8, 8), &rem(h3, &1))
+      {rows_t, hist_next} =
+        Qwen4.ple_ngram_rows(ids_814, hist_empty,
+          ngram_size: 3,
+          eos_token_id: eos,
+          heads_per_ngram: cfg.heads_per_ngram,
+          ple_table_rows: sizes,
+          ple_multipliers: mults
+        )
 
-      assert rows == [
+      assert Nx.to_flat_list(hist_next) == [eos, 814]
+
+      assert Nx.to_flat_list(rows_t) == [
                4_633_667,
                2_203_793,
                6_169_757,
@@ -159,6 +178,37 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
                1_025_128,
                8_771_260
              ]
+
+      # EOS clamping: when t1 == eos, t2_raw (999) MUST be clamped to eos, yielding identical rows!
+      hist_clamped = Nx.tensor([[999, eos]], type: :s64, backend: Nx.BinaryBackend)
+
+      {rows_clamped, _} =
+        Qwen4.ple_ngram_rows(ids_814, hist_clamped,
+          ngram_size: 3,
+          eos_token_id: eos,
+          heads_per_ngram: cfg.heads_per_ngram,
+          ple_table_rows: sizes,
+          ple_multipliers: mults
+        )
+
+      assert Nx.to_flat_list(rows_clamped) == Nx.to_flat_list(rows_t)
+
+      # Non-EOS t1 != eos does NOT clamp t2_raw, changing the 3-gram half (indices 8..15).
+      hist_live = Nx.tensor([[999, 42]], type: :s64, backend: Nx.BinaryBackend)
+
+      {rows_live, hist_live_next} =
+        Qwen4.ple_ngram_rows(ids_814, hist_live,
+          ngram_size: 3,
+          eos_token_id: eos,
+          heads_per_ngram: cfg.heads_per_ngram,
+          ple_table_rows: sizes,
+          ple_multipliers: mults
+        )
+
+      assert Nx.to_flat_list(hist_live_next) == [42, 814]
+
+      refute Enum.slice(Nx.to_flat_list(rows_live), 8, 8) ==
+               Enum.slice(Nx.to_flat_list(rows_t), 8, 8)
     end
 
     test "validates PLE table dtype, shape, and byte_len before arena packing" do
@@ -329,30 +379,79 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
       mk_caches = fn cfg ->
         base = Qwen4.init_caches(cfg, 4, backend: Nx.BinaryBackend)
 
+        layers =
+          base.layers
+          |> Enum.with_index()
+          |> Enum.map(fn
+            {{:linear, cs, rs}, idx} ->
+              base_v = (idx + 1) * 10.0
+
+              {:linear,
+               Nx.broadcast(
+                 Nx.tensor(base_v + 1.0, type: :bf16, backend: Nx.BinaryBackend),
+                 cs.shape
+               ),
+               Nx.broadcast(
+                 Nx.tensor(base_v + 2.0, type: :f32, backend: Nx.BinaryBackend),
+                 rs.shape
+               )}
+
+            {{:attn, kc, vc, rk, bk}, idx} ->
+              base_v = (idx + 1) * 10.0
+
+              {:attn,
+               Nx.broadcast(
+                 Nx.tensor(base_v + 1.0, type: :bf16, backend: Nx.BinaryBackend),
+                 kc.shape
+               ),
+               Nx.broadcast(
+                 Nx.tensor(base_v + 2.0, type: :bf16, backend: Nx.BinaryBackend),
+                 vc.shape
+               ),
+               Nx.broadcast(
+                 Nx.tensor(base_v + 3.0, type: :bf16, backend: Nx.BinaryBackend),
+                 rk.shape
+               ),
+               Nx.broadcast(
+                 Nx.tensor(base_v + 4.0, type: :bf16, backend: Nx.BinaryBackend),
+                 bk.shape
+               )}
+          end)
+
         ple =
-          Map.new(base.ple, fn {idx, {pc, ph}} ->
+          Map.new(base.ple, fn {idx, {pc, _ph}} ->
             id = idx + 1
 
             pc_v =
               Nx.broadcast(Nx.tensor(id * 10.0, type: :bf16, backend: Nx.BinaryBackend), pc.shape)
 
-            {idx, {pc_v, ph}}
+            ph_v = Nx.tensor([[id * 10, id * 10 + 1]], type: :s64, backend: Nx.BinaryBackend)
+            {idx, {pc_v, ph_v}}
           end)
 
-        %{base | ple: ple}
+        %{base | layers: layers, ple: ple}
       end
 
-      r4_fn = fn h, st, _pos, _w -> {Nx.add(h, 1.0), st} end
+      r4_fn = fn h, {c0, r0, c1, r1, c2, r2, k3, v3, rk3, bk3}, _pos, _w ->
+        {Nx.add(h, 1.0),
+         {Nx.add(c0, 1.0), Nx.add(r0, 1.0), Nx.add(c1, 1.0), Nx.add(r1, 1.0), Nx.add(c2, 1.0),
+          Nx.add(r2, 1.0), Nx.add(k3, 1.0), Nx.add(v3, 1.0), Nx.add(rk3, 1.0), Nx.add(bk3, 1.0)}}
+      end
 
       f4_fn = fn ple_idx ->
         fn h, _ids, {c0, r0, pc, ph, c1, r1, c2, r2, k3, v3, rk3, bk3}, _pos, _w ->
           {Nx.add(h, 10.0 + ple_idx),
-           {c0, r0, Nx.add(pc, 1.0), Nx.add(ph, 1), c1, r1, c2, r2, k3, v3, rk3, bk3}}
+           {Nx.add(c0, 2.0), Nx.add(r0, 2.0), Nx.add(pc, 1.0), Nx.add(ph, 1), Nx.add(c1, 2.0),
+            Nx.add(r1, 2.0), Nx.add(c2, 2.0), Nx.add(r2, 2.0), Nx.add(k3, 2.0), Nx.add(v3, 2.0),
+            Nx.add(rk3, 2.0), Nx.add(bk3, 2.0)}}
         end
       end
 
-      dn_fn = fn h, cs, rs, _w -> {Nx.add(h, 0.25), cs, rs} end
-      qsa_fn = fn h, kc, vc, rk, bk, _pos, _w -> {Nx.add(h, 0.25), kc, vc, rk, bk} end
+      dn_fn = fn h, cs, rs, _w -> {Nx.add(h, 0.25), Nx.add(cs, 3.0), Nx.add(rs, 3.0)} end
+
+      qsa_fn = fn h, kc, vc, rk, bk, _pos, _w ->
+        {Nx.add(h, 0.25), Nx.add(kc, 4.0), Nx.add(vc, 4.0), Nx.add(rk, 4.0), Nx.add(bk, 4.0)}
+      end
 
       ple_fn = fn ple_idx ->
         fn h, _ids, pc, ph, _w ->
@@ -360,7 +459,19 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
         end
       end
 
-      # 1) Non-1 PLE at layer 5 (ple_layer_ids: [6]): chunk 0 regular4, chunk 1 ple1_4(5)
+      layer_first_vals = fn layers ->
+        Enum.map(layers, fn
+          {:linear, cs, rs} ->
+            {:linear, hd(Nx.to_flat_list(Nx.as_type(cs, :f32))), hd(Nx.to_flat_list(rs))}
+
+          {:attn, kc, vc, rk, bk} ->
+            {:attn, hd(Nx.to_flat_list(Nx.as_type(kc, :f32))),
+             hd(Nx.to_flat_list(Nx.as_type(vc, :f32))), hd(Nx.to_flat_list(Nx.as_type(rk, :f32))),
+             hd(Nx.to_flat_list(Nx.as_type(bk, :f32)))}
+        end)
+      end
+
+      # 1) Non-1 PLE at layer 5 (ple_layer_ids: [6]): chunk 0 regular4 (+1), chunk 1 ple1_4(5) (+2)
       m5 = mk_model.([6])
       sched5 = Qwen4.build_block4_schedule(m5)
       assert [{:regular4, _}, {:ple1_4, 5, _}] = sched5
@@ -385,8 +496,20 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
       assert Map.keys(c5.ple) == [5]
       assert Nx.to_flat_list(elem(c5.ple[5], 0)) == [61.0, 61.0]
       assert Nx.type(elem(c5.ple[5], 1)) == {:s, 64}
+      assert Nx.to_flat_list(elem(c5.ple[5], 1)) == [61, 62]
 
-      # 2) Multi-PLE at layers 0 and 5 (ple_layer_ids: [1, 6]): chunk 0 per_layer, chunk 1 ple1_4(5)
+      assert layer_first_vals.(c5.layers) == [
+               {:linear, 12.0, 13.0},
+               {:linear, 22.0, 23.0},
+               {:linear, 32.0, 33.0},
+               {:attn, 42.0, 43.0, 44.0, 45.0},
+               {:linear, 53.0, 54.0},
+               {:linear, 63.0, 64.0},
+               {:linear, 73.0, 74.0},
+               {:attn, 83.0, 84.0, 85.0, 86.0}
+             ]
+
+      # 2) Multi-PLE at layers 0 and 5 (ple_layer_ids: [1, 6]): chunk 0 per_layer (+3/+4), chunk 1 ple1_4(5) (+2)
       m05 = mk_model.([1, 6])
       sched05 = Qwen4.build_block4_schedule(m05)
       assert [{:per_layer, _}, {:ple1_4, 5, _}] = sched05
@@ -410,9 +533,22 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
       assert Nx.to_flat_list(h05) == [116.0]
       assert Enum.sort(Map.keys(c05.ple)) == [0, 5]
       assert Nx.to_flat_list(elem(c05.ple[0], 0)) == [12.0, 12.0]
+      assert Nx.to_flat_list(elem(c05.ple[0], 1)) == [12, 13]
       assert Nx.to_flat_list(elem(c05.ple[5], 0)) == [61.0, 61.0]
+      assert Nx.to_flat_list(elem(c05.ple[5], 1)) == [61, 62]
 
-      # 3) Zero PLE layers (ple_layer_ids: []): both chunks regular4
+      assert layer_first_vals.(c05.layers) == [
+               {:linear, 14.0, 15.0},
+               {:linear, 24.0, 25.0},
+               {:linear, 34.0, 35.0},
+               {:attn, 45.0, 46.0, 47.0, 48.0},
+               {:linear, 53.0, 54.0},
+               {:linear, 63.0, 64.0},
+               {:linear, 73.0, 74.0},
+               {:attn, 83.0, 84.0, 85.0, 86.0}
+             ]
+
+      # 3) Zero PLE layers (ple_layer_ids: []): both chunks regular4 (+1)
       m0 = mk_model.([])
       sched0 = Qwen4.build_block4_schedule(m0)
       assert [{:regular4, _}, {:regular4, _}] = sched0
@@ -435,6 +571,17 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
 
       assert Nx.to_flat_list(h0) == [2.0]
       assert c0.ple == %{}
+
+      assert layer_first_vals.(c0.layers) == [
+               {:linear, 12.0, 13.0},
+               {:linear, 22.0, 23.0},
+               {:linear, 32.0, 33.0},
+               {:attn, 42.0, 43.0, 44.0, 45.0},
+               {:linear, 52.0, 53.0},
+               {:linear, 62.0, 63.0},
+               {:linear, 72.0, 73.0},
+               {:attn, 82.0, 83.0, 84.0, 85.0}
+             ]
 
       # 4) Missing sparse template with leading :per_layer chunk must fail UP FRONT
       # before invoking or donating ANY earlier PLE / DeltaNet chunk function.
@@ -521,6 +668,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
         "hc_lowrank" => 64,
         "head_dim" => 64,
         "vocab_size" => 128,
+        "eos_token_id" => 0,
         "linear_num_key_heads" => 1,
         "linear_num_value_heads" => 2,
         "linear_key_head_dim" => 64,
@@ -643,15 +791,48 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
         }
       }
 
+      # resolve_sync_modes!/1 normalizes CLI strings and atom forms and rejects unknown modes.
+      assert Qwen4Bench.resolve_sync_modes!("streaming") == [:streaming]
+      assert Qwen4Bench.resolve_sync_modes!("pipelined") == [:pipelined]
+      assert Qwen4Bench.resolve_sync_modes!("both") == [:streaming, :pipelined]
+      assert Qwen4Bench.resolve_sync_modes!(:streaming) == [:streaming]
+      assert Qwen4Bench.resolve_sync_modes!([:pipelined, :streaming]) == [:pipelined, :streaming]
+
+      assert_raise ArgumentError, ~r/--sync-mode must be/, fn ->
+        Qwen4Bench.resolve_sync_modes!("invalid_mode")
+      end
+
       # Never silently skip sparse_2048 when max_seq is too small (2048 < 2059)
       assert_raise ArgumentError, ~r/sparse_2048.*max_seq >= 2059/, fn ->
         Qwen4Bench.build_parity_cases!(full_ref, 2048, 32)
       end
 
-      cases = Qwen4Bench.build_parity_cases!(full_ref, 2059, 32)
+      # Reject sparse_2048 prompt shorter than indexer_budget
+      short_sparse_ref = put_in(full_ref["sparse_2048"]["prompt_ids"], List.duplicate(13, 2047))
+
+      assert_raise ArgumentError, ~r/requires prompt_ids length >= indexer_budget/, fn ->
+        Qwen4Bench.build_parity_cases!(short_sparse_ref, 2059, 32, 2048)
+      end
+
+      cases = Qwen4Bench.build_parity_cases!(full_ref, 2059, 32, 2048)
       assert length(cases) == 9
 
-      assert Enum.any?(cases, fn {label, _, _, len, _} -> label =~ "sparse_2048" and len == 12 end)
+      assert Enum.map(cases, fn {label, _pids, _exp, len, pmode} -> {label, len, pmode} end) == [
+               {"eng (oneshot)", 32, :oneshot},
+               {"eng (split_last)", 32, :split_last},
+               {"code (oneshot)", 32, :oneshot},
+               {"pp128_anchor (oneshot)", 32, :oneshot},
+               {"pp128_anchor (127+1)", 32, :split_last},
+               {"pp128_nonper (oneshot)", 32, :oneshot},
+               {"pp128_nonper (127+1)", 32, :split_last},
+               {"pp512_nonper (oneshot)", 32, :oneshot},
+               {"sparse_2048 (2048->2059)", 12, :oneshot}
+             ]
+
+      # Reject truncated prompt/tok32 when gen_tokens differs from 32 or sparse_2048 lacks tokens
+      assert Enum.all?(cases, fn {_label, pids, exp, len, _pmode} ->
+               is_list(pids) and length(pids) > 0 and length(exp) == len
+             end)
 
       # Truncated greedy token arrays must be rejected loudly
       trunc_greedy = put_in(full_ref["eng"]["greedy_32_oneshot"], [1])
@@ -987,11 +1168,11 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
       end
 
       # Wrong-device GPU pos_gpu MUST raise specifically with the device-id mismatch message
-      # (using a real live GPU handle when GPU is available, never conflated with invalid-ref).
-      wrong_dev_ref =
+      # (using a real live GPU handle when GPU is available; never deallocate synthetic make_ref() on CPU hosts).
+      {wrong_dev_ref, wrong_dev_gpu_alloc?} =
         case GPU.from_binary(<<0::little-signed-64>>) do
-          {:ok, ref} -> ref
-          _ -> make_ref()
+          {:ok, ref} -> {ref, true}
+          _ -> {make_ref(), false}
         end
 
       try do
@@ -1010,7 +1191,38 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
           )
         end
       after
-        _ = GPU.deallocate(wrong_dev_ref)
+        if wrong_dev_gpu_alloc?, do: _ = GPU.deallocate(wrong_dev_ref)
+      end
+
+      # pos_gpu value != pos_int MUST raise ArgumentError up front on run_decode_step/5
+      assert_raise ArgumentError, ~r/pos_gpu value mismatch: expected 0, got 3/, fn ->
+        Qwen4.run_decode_step(
+          fake_engine,
+          Nx.tensor(1, type: :s64, backend: Nx.BinaryBackend),
+          Nx.tensor(3, type: :s64, backend: Nx.BinaryBackend),
+          0,
+          valid_caches
+        )
+      end
+
+      # Out-of-bounds PLE history token ID in caches.ple MUST raise ArgumentError up front
+      {pc_ok, _ph_ok} = valid_caches.ple[1]
+
+      for bad_hist <- [[-1, 0], [0, 128]] do
+        bad_ple_caches = %{
+          valid_caches
+          | ple: %{1 => {pc_ok, Nx.tensor([bad_hist], type: :s64, backend: Nx.BinaryBackend)}}
+        }
+
+        assert_raise ArgumentError, ~r/caches\.ple layer 1 hist token id/, fn ->
+          Qwen4.run_decode_step(
+            fake_engine,
+            Nx.tensor(1, type: :s64, backend: Nx.BinaryBackend),
+            Nx.tensor(0, type: :s64, backend: Nx.BinaryBackend),
+            0,
+            bad_ple_caches
+          )
+        end
       end
 
       # Out-of-bounds or malformed token_gpu in run_decode_step MUST raise ArgumentError
@@ -1126,7 +1338,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
           "moe_intermediate_size" => 32,
           "shared_expert_intermediate_size" => 32,
           "ple_layer_ids" => [2],
-          "ple_embed_dim" => 32,
+          "ple_embed_dim" => 256,
           "ple_conv_kernel_size" => 4,
           "ngram_size" => 3,
           "heads_per_ngram" => 2,
@@ -1134,13 +1346,43 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
         }
       }
 
-      for {field, bad_val, pat} <- [
-            {"vocab_size", 0, ~r/invalid vocab_size/},
-            {"num_experts", 0, ~r/invalid num_experts/},
-            {"num_experts_per_tok", 5, ~r/invalid num_experts_per_tok/},
-            {"ngram_size", 4, ~r/unsupported ngram_size/}
+      # Valid baseline config parses cleanly
+      File.write!(
+        Path.join(cfg_dir, "config.json"),
+        base_cfg |> :json.encode() |> IO.iodata_to_binary()
+      )
+
+      parsed_base = Qwen4.read_config!(cfg_dir)
+      assert parsed_base.ple_head_dim == 64
+
+      for {path, bad_val, pat} <- [
+            {["text_config", "vocab_size"], 0, ~r/invalid vocab_size/},
+            {["text_config", "num_experts"], 0, ~r/invalid num_experts/},
+            {["text_config", "num_experts_per_tok"], 5, ~r/invalid num_experts_per_tok/},
+            {["text_config", "ngram_size"], 4, ~r/unsupported ngram_size/},
+            {["text_config", "heads_per_ngram"], -1, ~r/invalid heads_per_ngram/},
+            {["text_config", "heads_per_ngram"], 0, ~r/invalid heads_per_ngram/},
+            {["text_config", "heads_per_ngram"], 17, ~r/invalid heads_per_ngram/},
+            {["text_config", "heads_per_ngram"], 9, ~r/invalid ngram_heads/},
+            {["text_config", "layer_types"], ["linear_attention"], ~r/invalid layer_types/},
+            {["text_config", "indexer_compress_ratio"], 0, ~r/invalid indexer_compress_ratio/},
+            {["text_config", "indexer_budget"], 30, ~r/invalid indexer_budget/},
+            {["text_config", "ple_embed_dim"], 250, ~r/invalid ple_embed_dim/},
+            {["text_config", "ple_layer_ids"], [0], ~r/invalid ple_layer_ids/},
+            {["text_config", "ple_layer_ids"], [2, 2], ~r/invalid ple_layer_ids/},
+            {["text_config", "ple_layer_ids"], [5], ~r/invalid ple_layer_ids/},
+            {["text_config", "eos_token_id"], -1, ~r/invalid eos_token_id/},
+            {["text_config", "eos_token_id"], 128, ~r/invalid eos_token_id/},
+            {["text_config", "head_dim"], 0, ~r/invalid head_dim/},
+            {["text_config", "hc_count"], 0, ~r/invalid hc_count/},
+            {["text_config", "linear_conv_kernel_dim"], 1, ~r/invalid linear_conv_kernel_dim/},
+            {["text_config", "ple_conv_kernel_size"], 1, ~r/invalid ple_conv_kernel_size/},
+            {["quantization", "group_size"], 0, ~r/unsupported quantization group_size/},
+            {["quantization", "group_size"], 32, ~r/unsupported quantization group_size/},
+            {["quantization", "bits"], 3, ~r/unsupported quantization bits/},
+            {["quantization", "bits"], 8, ~r/unsupported quantization bits/}
           ] do
-        bad_cfg = put_in(base_cfg, ["text_config", field], bad_val)
+        bad_cfg = put_in(base_cfg, path, bad_val)
 
         File.write!(
           Path.join(cfg_dir, "config.json"),
@@ -1148,6 +1390,47 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
         )
 
         assert_raise ArgumentError, pat, fn -> Qwen4.read_config!(cfg_dir) end
+      end
+
+      # full_attention_interval <= 0 when layer_types is omitted MUST raise ArgumentError
+      bad_interval_cfg =
+        base_cfg
+        |> update_in(["text_config"], &Map.delete(&1, "layer_types"))
+        |> put_in(["text_config", "full_attention_interval"], 0)
+
+      File.write!(
+        Path.join(cfg_dir, "config.json"),
+        bad_interval_cfg |> :json.encode() |> IO.iodata_to_binary()
+      )
+
+      assert_raise ArgumentError, ~r/invalid full_attention_interval/, fn ->
+        Qwen4.read_config!(cfg_dir)
+      end
+
+      # init_caches rejects out-of-range eos_token_id when PLE layers are present
+      assert_raise ArgumentError, ~r/eos_token_id/, fn ->
+        Qwen4.init_caches(%{parsed_base | eos_token_id: 999}, 16, backend: Nx.BinaryBackend)
+      end
+
+      # validate_fused_qw_metas! rejects wrong input width K and non-rank-2 weights
+      bad_k_entries = %{
+        "a.weight" => %{shape: {10, 16}, nx_type: {:u, 32}},
+        "a.scales" => %{shape: {10, 2}, nx_type: {:bf, 16}},
+        "a.biases" => %{shape: {10, 2}, nx_type: {:bf, 16}}
+      }
+
+      assert_raise ArgumentError, ~r/input width K mismatch/, fn ->
+        Qwen4.validate_fused_qw_metas!(bad_k_entries, ["a"], q_cfg, [10], 64)
+      end
+
+      rank3_entries = %{
+        "a.weight" => %{shape: {1, 10, 8}, nx_type: {:u, 32}},
+        "a.scales" => %{shape: {1, 10, 1}, nx_type: {:bf, 16}},
+        "a.biases" => %{shape: {1, 10, 1}, nx_type: {:bf, 16}}
+      }
+
+      assert_raise ArgumentError, ~r/must be rank-2/, fn ->
+        Qwen4.validate_fused_qw_metas!(rank3_entries, ["a"], q_cfg, [10], 64)
       end
 
       swapped_rows_entries = %{
@@ -1274,7 +1557,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
 
     @tag :gpu
     test "load_ple_gpu! rejects mutated PLE shards and tiny synthetic engine passes verify_zero_alloc_layers!" do
-      if Metal4Plan.bridge_enabled?() do
+      if metal4_enabled?() do
         backend = {DarkFlameMaster.Backend, device: :gpu}
 
         bf16_zeros = fn shape ->
@@ -1550,7 +1833,12 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
           assert audit.ple == nil == (ple_ids == [])
 
           eng = Qwen4.compile_engine(tiny, 32, block_layers: bl, compile_sparse: false)
+          m4_b = Metal4Plan.bridge_info()
+          fb_b = Qwen4Bench.fetch_fallback_count!(m4_b)
           assert :ok == Qwen4Bench.verify_zero_alloc_layers!(eng)
+          m4_a = Metal4Plan.bridge_info()
+          assert m4_a.dispatch_count > m4_b.dispatch_count
+          assert Qwen4Bench.fetch_fallback_count!(m4_a) == fb_b
 
           if n_layers == 4 and ple_ids == [2] and bl == 4 do
             c0 = Qwen4.init_caches(tiny.config, 32, backend: backend)
@@ -1822,6 +2110,441 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
   end
 
   describe "Live 40-layer Qwen4 Metal 4 native parity smoke" do
+    @tag :gpu
+    test "Qwen4.load_model!/2, run_decode_step/5 guards, and Qwen4Bench.run_parity/5 end-to-end on synthetic checkpoint" do
+      if metal4_enabled?() do
+        {:ok, orig_mem} = GPU.memory_info()
+        orig_limits = {orig_mem.memory_limit, orig_mem.cache_limit}
+
+        tmp_root =
+          Path.join(
+            System.tmp_dir!(),
+            "dfm_qwen4_synth_ckpt_#{System.unique_integer([:positive, :monotonic])}"
+          )
+
+        File.mkdir_p!(tmp_root)
+
+        write_st = fn path, tensors ->
+          {hdr_map, bins_rev, _off} =
+            Enum.reduce(tensors, {%{}, [], 0}, fn {name, dtype_str, shape, bin},
+                                                  {hm, b_acc, off} ->
+              sz = byte_size(bin)
+
+              entry = %{
+                "dtype" => dtype_str,
+                "shape" => Tuple.to_list(shape),
+                "data_offsets" => [off, off + sz]
+              }
+
+              {Map.put(hm, name, entry), [bin | b_acc], off + sz}
+            end)
+
+          hdr_json = hdr_map |> :json.encode() |> IO.iodata_to_binary()
+          payload = bins_rev |> Enum.reverse() |> IO.iodata_to_binary()
+
+          File.write!(
+            path,
+            <<byte_size(hdr_json)::little-unsigned-64, hdr_json::binary, payload::binary>>
+          )
+        end
+
+        bf16_bin = fn shape, val ->
+          Nx.broadcast(Nx.tensor(val, type: :bf16, backend: Nx.BinaryBackend), shape)
+          |> Nx.to_binary()
+        end
+
+        f32_bin = fn shape, val ->
+          Nx.broadcast(Nx.tensor(val, type: :f32, backend: Nx.BinaryBackend), shape)
+          |> Nx.to_binary()
+        end
+
+        u32_bin = fn shape, val ->
+          Nx.broadcast(Nx.tensor(val, type: :u32, backend: Nx.BinaryBackend), shape)
+          |> Nx.to_binary()
+        end
+
+        qw_entries = fn prefix, shape, w_val ->
+          case shape do
+            {n, k} ->
+              [
+                {prefix <> ".weight", "U32", {n, div(k, 8)}, u32_bin.({n, div(k, 8)}, w_val)},
+                {prefix <> ".scales", "BF16", {n, div(k, 64)}, bf16_bin.({n, div(k, 64)}, 0.125)},
+                {prefix <> ".biases", "BF16", {n, div(k, 64)}, bf16_bin.({n, div(k, 64)}, 0.0)}
+              ]
+
+            {e, n, k} ->
+              [
+                {prefix <> ".weight", "U32", {e, n, div(k, 8)},
+                 u32_bin.({e, n, div(k, 8)}, w_val)},
+                {prefix <> ".scales", "BF16", {e, n, div(k, 64)},
+                 bf16_bin.({e, n, div(k, 64)}, 0.125)},
+                {prefix <> ".biases", "BF16", {e, n, div(k, 64)},
+                 bf16_bin.({e, n, div(k, 64)}, 0.0)}
+              ]
+          end
+        end
+
+        hc_entries = fn prefix ->
+          [
+            {prefix <> ".hc_norm.weight", "BF16", {128}, bf16_bin.({128}, 1.0)}
+          ] ++
+            qw_entries.(prefix <> ".input_mix_weight_down", {66, 128}, 0) ++
+            qw_entries.(prefix <> ".input_mix_weight_up", {128, 64}, 0)
+        end
+
+        moe_entries = fn prefix ->
+          [
+            {prefix <> ".gate.weight", "BF16", {4, 64}, bf16_bin.({4, 64}, 0.1)}
+          ] ++
+            qw_entries.(prefix <> ".switch_mlp.gate_proj", {4, 64, 64}, 0) ++
+            qw_entries.(prefix <> ".switch_mlp.up_proj", {4, 64, 64}, 0) ++
+            qw_entries.(prefix <> ".switch_mlp.down_proj", {4, 64, 64}, 0) ++
+            qw_entries.(prefix <> ".shared_expert.gate_proj", {64, 64}, 0) ++
+            qw_entries.(prefix <> ".shared_expert.up_proj", {64, 64}, 0) ++
+            qw_entries.(prefix <> ".shared_expert.down_proj", {64, 64}, 0) ++
+            qw_entries.(prefix <> ".shared_expert_gate", {1, 64}, 0)
+        end
+
+        cfg_json = %{
+          "model_type" => "qwen4_moe",
+          "quantization" => %{"bits" => 4, "group_size" => 64, "mode" => "affine"},
+          "text_config" => %{
+            "hidden_size" => 64,
+            "num_hidden_layers" => 4,
+            "layer_types" => [
+              "linear_attention",
+              "linear_attention",
+              "linear_attention",
+              "full_attention"
+            ],
+            "hc_count" => 2,
+            "hc_lowrank" => 64,
+            "vocab_size" => 128,
+            "eos_token_id" => 2,
+            "output_gate_type" => "sigmoid",
+            "linear_num_key_heads" => 1,
+            "linear_num_value_heads" => 2,
+            "linear_key_head_dim" => 64,
+            "linear_value_head_dim" => 64,
+            "linear_conv_kernel_dim" => 4,
+            "num_attention_heads" => 2,
+            "num_key_value_heads" => 1,
+            "head_dim" => 64,
+            "partial_rotary_factor" => 0.25,
+            "rope_parameters" => %{"rope_theta" => 10_000.0},
+            "indexer_n_heads" => 1,
+            "indexer_kv_heads" => 1,
+            "indexer_head_dim" => 64,
+            "indexer_budget" => 16,
+            "indexer_compress_ratio" => 4,
+            "num_experts" => 4,
+            "num_experts_per_tok" => 2,
+            "moe_intermediate_size" => 64,
+            "shared_expert_intermediate_size" => 64,
+            "ple_layer_ids" => [2],
+            "ple_embed_dim" => 256,
+            "ple_conv_kernel_size" => 4,
+            "ngram_size" => 3,
+            "heads_per_ngram" => 2,
+            "ngram_vocab_size_base" => 17
+          }
+        }
+
+        build_ckpt_dir = fn name, overrides ->
+          dir = Path.join(tmp_root, name)
+          File.mkdir_p!(dir)
+
+          File.write!(
+            Path.join(dir, "config.json"),
+            cfg_json |> :json.encode() |> IO.iodata_to_binary()
+          )
+
+          parsed_cfg = Qwen4.read_config!(dir)
+          ple_rows = Qwen4.ngram_head_vocab_sizes(parsed_cfg, 0)
+
+          base_tensors =
+            qw_entries.("model.embed_tokens", {128, 64}, 0x11111111) ++
+              qw_entries.("lm_head", {128, 64}, 0x11111111) ++
+              hc_entries.("model.hyper_connection_mixer") ++
+              Enum.flat_map(0..2, fn idx ->
+                p = "model.layers.#{idx}"
+                lp = "#{p}.linear_attn"
+
+                hc_entries.("#{p}.attn_hyper_connection") ++
+                  hc_entries.("#{p}.mlp_hyper_connection") ++
+                  moe_entries.("#{p}.mlp") ++
+                  qw_entries.("#{lp}.in_proj_qkv", {256, 64}, 0) ++
+                  qw_entries.("#{lp}.in_proj_z", {128, 64}, 0) ++
+                  qw_entries.("#{lp}.in_proj_a", {2, 64}, 0) ++
+                  qw_entries.("#{lp}.in_proj_b", {2, 64}, 0) ++
+                  [
+                    {"#{lp}.conv1d.weight", "BF16", {256, 4, 1}, bf16_bin.({256, 4, 1}, 0.1)},
+                    {"#{lp}.A_log", "F32", {2}, f32_bin.({2}, -1.0)},
+                    {"#{lp}.dt_bias", "BF16", {2}, bf16_bin.({2}, 0.0)},
+                    {"#{lp}.norm.weight", "BF16", {64}, bf16_bin.({64}, 1.0)}
+                  ] ++
+                  qw_entries.("#{lp}.out_proj", {64, 128}, 0)
+              end) ++
+              (fn ->
+                 p = "model.layers.3"
+                 ap = "#{p}.self_attn"
+
+                 hc_entries.("#{p}.attn_hyper_connection") ++
+                   hc_entries.("#{p}.mlp_hyper_connection") ++
+                   moe_entries.("#{p}.mlp") ++
+                   qw_entries.("#{ap}.q_proj", {256, 64}, 0) ++
+                   qw_entries.("#{ap}.k_proj", {64, 64}, 0) ++
+                   qw_entries.("#{ap}.v_proj", {64, 64}, 0) ++
+                   qw_entries.("#{ap}.indexer.index_qk_proj", {128, 64}, 0) ++
+                   [
+                     {"#{ap}.q_norm.weight", "BF16", {64}, bf16_bin.({64}, 1.0)},
+                     {"#{ap}.k_norm.weight", "BF16", {64}, bf16_bin.({64}, 1.0)},
+                     {"#{ap}.indexer.q_layernorm.weight", "BF16", {64}, bf16_bin.({64}, 1.0)},
+                     {"#{ap}.indexer.k_layernorm.weight", "BF16", {64}, bf16_bin.({64}, 1.0)}
+                   ] ++
+                   qw_entries.("#{ap}.o_proj", {64, 128}, 0)
+               end).() ++
+              (fn ->
+                 pp = "model.layers.1.ple"
+
+                 Enum.flat_map(Enum.with_index(ple_rows), fn {nrows, h} ->
+                   qw_entries.("#{pp}.ple_embedding.ngram_embedding.#{h}", {nrows, 64}, 0)
+                 end) ++
+                   qw_entries.("#{pp}.key_proj", {128, 256}, 0) ++
+                   qw_entries.("#{pp}.value_proj", {64, 256}, 0) ++
+                   [
+                     {"#{pp}.norm_key.weight", "BF16", {128}, bf16_bin.({128}, 1.0)},
+                     {"#{pp}.norm_query.weight", "BF16", {128}, bf16_bin.({128}, 1.0)},
+                     {"#{pp}.norm_conv.weight", "BF16", {128}, bf16_bin.({128}, 1.0)},
+                     {"#{pp}.conv1d.weight", "BF16", {128, 4, 1}, bf16_bin.({128, 4, 1}, 0.1)}
+                   ]
+               end).()
+
+          override_map = Map.new(overrides, fn {k, _, _, _} = entry -> {k, entry} end)
+
+          final_tensors =
+            Enum.map(base_tensors, fn {k, _, _, _} = entry ->
+              Map.get(override_map, k, entry)
+            end)
+
+          write_st.(Path.join(dir, "model.safetensors"), final_tensors)
+          dir
+        end
+
+        try do
+          good_dir = build_ckpt_dir.("good", [])
+          model = Qwen4.load_model!(good_dir, io_concurrency: 2)
+          assert model.config.num_hidden_layers == 4
+          assert model.embed.shape == {128, 64}
+          audit = Qwen4.audit_plans!(model, 64)
+          assert audit.deltanet.cmds > 0 and audit.qsa.cmds > 0 and audit.ple.cmds > 0
+
+          eng = Qwen4.compile_engine(model, 64, block_layers: 4, compile_sparse: true)
+          assert :ok == Qwen4Bench.verify_zero_alloc_layers!(eng)
+
+          # Verify run_decode_step rejects pos_gpu != pos_int AND from_pointer borrowed cache BEFORE L0 donates
+          backend = {Backend, device: :gpu}
+          c_init = Qwen4.init_caches(model.config, 64, backend: backend)
+          {_tok0, c_pre, eng} = Qwen4.run_prefill(eng, [1, 3, 5], c_init)
+          tok_g = Nx.tensor(7, type: :s64) |> Nx.backend_transfer(backend)
+          pos_bad_g = Nx.tensor(9, type: :s64) |> Nx.backend_transfer(backend)
+
+          assert_raise ArgumentError, ~r/pos_gpu value mismatch: expected 3, got 9/, fn ->
+            Qwen4.run_decode_step(eng, tok_g, pos_bad_g, 3, c_pre)
+          end
+
+          {:linear, l0_cs, l0_rs} = Enum.at(c_pre.layers, 0)
+          {:attn, l3_kc, l3_vc, l3_rk, l3_bk} = Enum.at(c_pre.layers, 3)
+          l0_cs_snap = :binary.copy(Nx.to_binary(l0_cs))
+          l0_rs_snap = :binary.copy(Nx.to_binary(l0_rs))
+          :erlang.garbage_collect()
+
+          borrowed_l3_kc =
+            Nx.from_pointer(
+              backend,
+              Nx.to_pointer(l3_kc),
+              l3_kc.type,
+              l3_kc.shape
+            )
+
+          bad_borrowed_caches = %{
+            c_pre
+            | layers:
+                List.replace_at(c_pre.layers, 3, {:attn, borrowed_l3_kc, l3_vc, l3_rk, l3_bk})
+          }
+
+          pos_ok_g = Nx.tensor(3, type: :s64) |> Nx.backend_transfer(backend)
+
+          assert_raise ArgumentError, ~r/non-owned external storage/, fn ->
+            Qwen4.run_decode_step(eng, tok_g, pos_ok_g, 3, bad_borrowed_caches)
+          end
+
+          # Layer 0 cache buffers MUST remain live and byte-identical (zero partial donation!)
+          assert :binary.copy(Nx.to_binary(l0_cs)) == l0_cs_snap
+          assert :binary.copy(Nx.to_binary(l0_rs)) == l0_rs_snap
+
+          # End-to-end Qwen4Bench.run_parity/5 with CLI string sync_mode ("streaming" and "both")!
+          {probes, eng} = Qwen4.run_teacher_forced_probes(eng, [1, 3, 5])
+
+          {res_os, eng} =
+            Qwen4.generate(eng, [1, 3, 5], 32, sync_mode: :streaming, prefill_mode: :oneshot)
+
+          {res_sl, eng} =
+            Qwen4.generate(eng, [1, 3, 5], 32, sync_mode: :streaming, prefill_mode: :split_last)
+
+          staged_w4_ok? = Map.get(Metal4Plan.bridge_info(), :staged_w4_ok, true)
+
+          {sparse_ref_map, eng} =
+            if staged_w4_ok? do
+              {res_sp, eng_sp} =
+                Qwen4.generate(eng, List.duplicate(5, 16), 12,
+                  sync_mode: :streaming,
+                  prefill_mode: :oneshot
+                )
+
+              {%{
+                 "sparse_2048" => %{
+                   "prompt_ids" => List.duplicate(5, 16),
+                   "greedy_12_oneshot" => res_sp.token_ids
+                 }
+               }, eng_sp}
+            else
+              {%{}, eng}
+            end
+
+          probes_json =
+            Map.new(probes, fn
+              {"final_logits_top5", m} ->
+                {"final_logits_top5", %{"ids" => m.ids, "vals" => m.vals, "margin" => m.margin}}
+
+              {k, m} ->
+                {k, %{"last_first16" => m.last_first16, "last_l2" => m.last_l2}}
+            end)
+
+          ref_json =
+            Map.merge(
+              %{
+                "eng" => %{
+                  "prompt_ids" => [1, 3, 5],
+                  "probes" => probes_json,
+                  "greedy_32_oneshot" => res_os.token_ids,
+                  "greedy_32_genstep" => res_sl.token_ids
+                },
+                "code" => %{"prompt_ids" => [1, 3, 5], "greedy_32_oneshot" => res_os.token_ids},
+                "pp128_anchor" => %{
+                  "prompt_ids" => [1, 3, 5],
+                  "greedy_32_oneshot" => res_os.token_ids,
+                  "greedy_32_genstep" => res_sl.token_ids
+                },
+                "pp128_nonper" => %{
+                  "prompt_ids" => [1, 3, 5],
+                  "greedy_32_oneshot" => res_os.token_ids,
+                  "greedy_32_genstep" => res_sl.token_ids
+                },
+                "pp512_nonper" => %{
+                  "prompt_ids" => [1, 3, 5],
+                  "greedy_32_oneshot" => res_os.token_ids
+                }
+              },
+              sparse_ref_map
+            )
+
+          ref_path = Path.join(tmp_root, "synth_parity_ref.json")
+          File.write!(ref_path, ref_json |> :json.encode() |> IO.iodata_to_binary())
+          tiny_decoder = Map.new(0..127, fn i -> {i, "t#{i}"} end)
+
+          eng = Qwen4Bench.run_parity(eng, tiny_decoder, ref_path, 32, "streaming")
+          assert is_map(eng)
+          eng = Qwen4Bench.run_parity(eng, tiny_decoder, ref_path, 32, "both")
+          assert is_map(eng)
+
+          # Malformed MoE expert shape {E, 1, K}, malformed shared_down_qw, wrong embed K,
+          # AND mid-load GPU rollback check on layer 3 failure!
+          bad_moe_dir =
+            build_ckpt_dir.(
+              "bad_moe",
+              qw_entries.("model.layers.3.mlp.switch_mlp.gate_proj", {4, 1, 64}, 0)
+            )
+
+          :ok = GPU.sync()
+          :ok = GPU.free_pooled_memory()
+          {:ok, mem_before_fail} = GPU.memory_info()
+
+          assert_raise ArgumentError,
+                       ~r/switch_mlp\.gate_proj shape mismatch.*expected \{4, 64, 64\}/,
+                       fn ->
+                         Qwen4.load_model!(bad_moe_dir, io_concurrency: 2)
+                       end
+
+          :erlang.garbage_collect()
+          :ok = GPU.sync()
+          :ok = GPU.free_pooled_memory()
+          {:ok, mem_after_fail} = GPU.memory_info()
+          assert mem_after_fail.live_bytes - mem_before_fail.live_bytes < 512 * 1024
+
+          bad_shared_dir =
+            build_ckpt_dir.(
+              "bad_shared",
+              qw_entries.("model.layers.0.mlp.shared_expert.down_proj", {1, 64}, 0)
+            )
+
+          assert_raise ArgumentError,
+                       ~r/shared_expert\.down_proj shape mismatch.*expected \{64, 64\}/,
+                       fn ->
+                         Qwen4.load_model!(bad_shared_dir, io_concurrency: 2)
+                       end
+
+          bad_embed_k_dir =
+            build_ckpt_dir.("bad_embed_k", qw_entries.("model.embed_tokens", {128, 128}, 0))
+
+          {:ok, lim_before_err} = GPU.memory_info()
+
+          assert_raise ArgumentError, ~r/input width K mismatch/, fn ->
+            Qwen4.load_model!(bad_embed_k_dir,
+              io_concurrency: 2,
+              gpu_memory_limit: lim_before_err.memory_limit + 4096
+            )
+          end
+
+          # Failed load_model! MUST NOT leave global GPU memory/cache limits mutated.
+          {:ok, lim_after_err} = GPU.memory_info()
+          assert lim_after_err.memory_limit == lim_before_err.memory_limit
+          assert lim_after_err.cache_limit == lim_before_err.cache_limit
+
+          # Layer-2 conv1d mismatch MUST be caught upfront by validate_converted_checkpoint!.
+          bad_l2_conv_dir =
+            build_ckpt_dir.("bad_l2_conv", [
+              {"model.layers.2.linear_attn.conv1d.weight", "BF16", {128, 4, 1},
+               bf16_bin.({128, 4, 1}, 0.1)}
+            ])
+
+          assert_raise ArgumentError, ~r/layers\.2\.linear_attn\.conv1d\.weight/, fn ->
+            Qwen4.load_model!(bad_l2_conv_dir, io_concurrency: 2)
+          end
+
+          # :symmetric mode MUST reject checkpoints containing .biases tensors.
+          bad_sym_dir = build_ckpt_dir.("bad_sym", [])
+
+          File.write!(
+            Path.join(bad_sym_dir, "config.json"),
+            cfg_json
+            |> put_in(["quantization", "mode"], "symmetric")
+            |> :json.encode()
+            |> IO.iodata_to_binary()
+          )
+
+          assert_raise ArgumentError, ~r/unexpected .*\.biases.*:symmetric/, fn ->
+            Qwen4.load_model!(bad_sym_dir, io_concurrency: 2)
+          end
+        after
+          File.rm_rf!(tmp_root)
+          {orig_mem_lim, orig_cache_lim} = orig_limits
+          _ = GPU.set_memory_limit(orig_mem_lim)
+          _ = GPU.set_cache_limit(orig_cache_lim)
+        end
+      end
+    end
+
     test "qwen4_bench.exs CLI executes main/1 under mix run and rejects unknown flags" do
       mix_bin = System.find_executable("mix")
       assert is_binary(mix_bin)
@@ -1842,8 +2565,8 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
     @tag :llm_parity
     test "matches reference 32-token greedy anchor with zero fallbacks and bounded VRAM" do
       if System.get_env("DFM_RUN_LLM_PARITY") == "1" do
-        assert Metal4Plan.bridge_enabled?(),
-               "DFM_RUN_LLM_PARITY=1 requires an enabled Metal 4 bridge"
+        assert metal4_enabled?(),
+               "DFM_RUN_LLM_PARITY=1 requires an active Metal 4 bridge context"
 
         model_dir =
           Safetensors.resolve_hf_model_dir!(
@@ -1851,11 +2574,8 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
             model_dir: System.get_env("DFM_QWEN4_MODEL_DIR")
           )
 
-        orig_limits =
-          case GPU.memory_info() do
-            {:ok, info} -> {info.memory_limit, info.cache_limit}
-            _ -> nil
-          end
+        {:ok, orig_info} = GPU.memory_info()
+        orig_limits = {orig_info.memory_limit, orig_info.cache_limit}
 
         try do
           :ok = GPU.reset_peak_memory()
@@ -1864,6 +2584,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
           engine = Qwen4.compile_engine(model, 2048, block_layers: 4)
 
           m4_before = Metal4Plan.bridge_info()
+          fb_before = Qwen4Bench.fetch_fallback_count!(m4_before)
 
           pp128_anchor =
             @anchor_base_ids
@@ -1897,19 +2618,15 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
           assert res2.token_ids == res.token_ids
 
           m4_after = Metal4Plan.bridge_info()
-
-          assert is_integer(m4_before[:fallback_count])
-          assert is_integer(m4_after[:fallback_count])
-          assert m4_after.fallback_count == m4_before.fallback_count
+          assert m4_after.dispatch_count > m4_before.dispatch_count
+          assert Qwen4Bench.fetch_fallback_count!(m4_after) == fb_before
 
           {:ok, mem} = GPU.memory_info()
           assert mem.peak_bytes <= 33_500_000_000
         after
-          if orig_limits != nil do
-            {orig_mem_lim, orig_cache_lim} = orig_limits
-            _ = GPU.set_memory_limit(orig_mem_lim)
-            _ = GPU.set_cache_limit(orig_cache_lim)
-          end
+          {orig_mem_lim, orig_cache_lim} = orig_limits
+          _ = GPU.set_memory_limit(orig_mem_lim)
+          _ = GPU.set_cache_limit(orig_cache_lim)
         end
       end
     end

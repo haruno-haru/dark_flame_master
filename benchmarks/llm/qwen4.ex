@@ -27,6 +27,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   @default_repo_id "mlx-community/Qwen4-35B-A3B-4bit-text"
   @default_gpu_memory_limit 36_000_000_000
 
+  @doc false
+  def default_gpu_memory_limit, do: @default_gpu_memory_limit
+
   # splitmix64 constants matching reference NGramEmbedding
   @mask64 0xFFFFFFFFFFFFFFFF
   @gamma64 0x9E3779B97F4A7C15
@@ -294,13 +297,14 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       raise ArgumentError, "invalid seed #{inspect(cfg.seed)} (expected integer)"
     end
 
-    unless cfg.bits in [4, 8] do
-      raise ArgumentError, "unsupported quantization bits #{inspect(cfg.bits)} (expected 4 or 8)"
+    unless cfg.bits == 4 do
+      raise ArgumentError,
+            "unsupported quantization bits #{inspect(cfg.bits)} (Qwen4 Metal 4 MoE requires bits == 4)"
     end
 
-    unless cfg.group_size in [32, 64, 128] do
+    unless cfg.group_size == 64 do
       raise ArgumentError,
-            "unsupported quantization group_size #{inspect(cfg.group_size)} (expected 32, 64, or 128)"
+            "unsupported quantization group_size #{inspect(cfg.group_size)} (Qwen4 Metal 4 MoE requires group_size == 64)"
     end
 
     unless rem(cfg.linear_num_value_heads, cfg.linear_num_key_heads) == 0 do
@@ -483,96 +487,120 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     gpu_cache_limit = Keyword.get(opts, :gpu_cache_limit, 0)
     io_concurrency = Keyword.get(opts, :io_concurrency, 4)
 
-    :ok =
-      Safetensors.configure_gpu_memory_limits!(
-        device_id: device_id,
-        gpu_memory_limit: gpu_memory_limit,
-        gpu_cache_limit: gpu_cache_limit,
-        free_pooled_memory: true
-      )
-
     cfg = read_config!(model_dir)
     store = Safetensors.open!(model_dir)
     validate_converted_checkpoint!(store, cfg)
 
-    gpu_opts = [device_id: device_id, alloc_mode: :persistent_weight]
-    embed_qw = load_qw_gpu!(store, "model.embed_tokens", cfg, gpu_opts)
+    gpu_limit_opts = [
+      device_id: device_id,
+      gpu_memory_limit: gpu_memory_limit,
+      gpu_cache_limit: gpu_cache_limit
+    ]
 
-    {final_hc, lm_head_qw, ple_by_layer, layers} =
+    orig_limits =
+      case GPU.memory_info(gpu_limit_opts) do
+        {:ok, info} ->
+          {info.memory_limit, info.cache_limit}
+
+        {:error, reason} ->
+          raise RuntimeError,
+                "failed to query GPU memory info before loading model: #{inspect(reason)}"
+      end
+
+    :ok =
+      Safetensors.configure_gpu_memory_limits!(
+        Keyword.put(gpu_limit_opts, :free_pooled_memory, true)
+      )
+
+    gpu_opts = [device_id: device_id, alloc_mode: :persistent_weight]
+
+    {embed_qw, final_hc, lm_head_qw, ple_by_layer, layers} =
       try do
-        final_hc = load_hc_gpu!(store, "model.hyper_connection_mixer", cfg, gpu_opts)
+        embed_qw = load_qw_gpu!(store, "model.embed_tokens", cfg, gpu_opts)
 
         try do
-          lm_head_qw =
-            if cfg.tie_word_embeddings do
-              embed_qw
-            else
-              load_qw_gpu!(store, "lm_head", cfg, gpu_opts)
-            end
+          final_hc = load_hc_gpu!(store, "model.hyper_connection_mixer", cfg, gpu_opts)
 
           try do
-            # Load PLE paired arenas in parallel DirtyIO tasks
-            ple_by_layer =
-              cfg.ple_layers
-              |> Enum.sort_by(&elem(&1, 0))
-              |> Enum.reduce(%{}, fn {layer_idx, ple_idx}, acc ->
-                try do
-                  entry = load_ple_gpu!(store, layer_idx, ple_idx, cfg, gpu_opts, io_concurrency)
-                  Map.put(acc, layer_idx, entry)
-                rescue
-                  e ->
-                    deallocate_loaded_tensors(acc)
-                    reraise e, __STACKTRACE__
-                catch
-                  kind, reason ->
-                    deallocate_loaded_tensors(acc)
-                    :erlang.raise(kind, reason, __STACKTRACE__)
-                end
-              end)
+            lm_head_qw =
+              if cfg.tie_word_embeddings do
+                embed_qw
+              else
+                load_qw_gpu!(store, "lm_head", cfg, gpu_opts)
+              end
 
             try do
-              # Stream all layers directly via DirtyIO pread (parallelized across shards)
-              layers =
-                run_parallel_load!(0..(cfg.num_hidden_layers - 1), io_concurrency, fn idx ->
-                  layer_type = Enum.at(cfg.layer_types, idx)
-                  load_layer_gpu!(store, idx, layer_type, cfg, gpu_opts)
+              # Load PLE paired arenas in parallel DirtyIO tasks
+              ple_by_layer =
+                cfg.ple_layers
+                |> Enum.sort_by(&elem(&1, 0))
+                |> Enum.reduce(%{}, fn {layer_idx, ple_idx}, acc ->
+                  try do
+                    entry = load_ple_gpu!(store, layer_idx, ple_idx, cfg, gpu_opts, io_concurrency)
+                    Map.put(acc, layer_idx, entry)
+                  rescue
+                    e ->
+                      deallocate_loaded_tensors(acc)
+                      reraise e, __STACKTRACE__
+                  catch
+                    kind, reason ->
+                      deallocate_loaded_tensors(acc)
+                      :erlang.raise(kind, reason, __STACKTRACE__)
+                  end
                 end)
 
-              {final_hc, lm_head_qw, ple_by_layer, layers}
+              try do
+                # Stream all layers directly via DirtyIO pread (parallelized across shards)
+                layers =
+                  run_parallel_load!(0..(cfg.num_hidden_layers - 1), io_concurrency, fn idx ->
+                    layer_type = Enum.at(cfg.layer_types, idx)
+                    load_layer_gpu!(store, idx, layer_type, cfg, gpu_opts)
+                  end)
+
+                {embed_qw, final_hc, lm_head_qw, ple_by_layer, layers}
+              rescue
+                e ->
+                  deallocate_loaded_tensors(ple_by_layer)
+                  reraise e, __STACKTRACE__
+              catch
+                kind, reason ->
+                  deallocate_loaded_tensors(ple_by_layer)
+                  :erlang.raise(kind, reason, __STACKTRACE__)
+              end
             rescue
               e ->
-                deallocate_loaded_tensors(ple_by_layer)
+                if not cfg.tie_word_embeddings, do: deallocate_loaded_tensors(lm_head_qw)
                 reraise e, __STACKTRACE__
             catch
               kind, reason ->
-                deallocate_loaded_tensors(ple_by_layer)
+                if not cfg.tie_word_embeddings, do: deallocate_loaded_tensors(lm_head_qw)
                 :erlang.raise(kind, reason, __STACKTRACE__)
             end
           rescue
             e ->
-              if not cfg.tie_word_embeddings, do: deallocate_loaded_tensors(lm_head_qw)
+              deallocate_loaded_tensors(final_hc)
               reraise e, __STACKTRACE__
           catch
             kind, reason ->
-              if not cfg.tie_word_embeddings, do: deallocate_loaded_tensors(lm_head_qw)
+              deallocate_loaded_tensors(final_hc)
               :erlang.raise(kind, reason, __STACKTRACE__)
           end
         rescue
           e ->
-            deallocate_loaded_tensors(final_hc)
+            deallocate_loaded_tensors(embed_qw)
             reraise e, __STACKTRACE__
         catch
           kind, reason ->
-            deallocate_loaded_tensors(final_hc)
+            deallocate_loaded_tensors(embed_qw)
             :erlang.raise(kind, reason, __STACKTRACE__)
         end
       rescue
         e ->
-          deallocate_loaded_tensors(embed_qw)
+          restore_gpu_limits(orig_limits, device_id)
           reraise e, __STACKTRACE__
       catch
         kind, reason ->
-          deallocate_loaded_tensors(embed_qw)
+          restore_gpu_limits(orig_limits, device_id)
           :erlang.raise(kind, reason, __STACKTRACE__)
       end
 
@@ -582,6 +610,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     %{
       config: cfg,
       device_id: device_id,
+      gpu_limit_opts: gpu_limit_opts,
       embed: embed_qw,
       ple: ple_by_layer,
       layers: layers,
@@ -594,6 +623,30 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     }
   end
 
+  defp restore_gpu_limits({orig_mem, orig_cache}, device_id) do
+    if is_integer(orig_mem) do
+      try do
+        _ = GPU.set_memory_limit(orig_mem, device_id: device_id)
+      rescue
+        _ -> :ok
+      catch
+        _, _ -> :ok
+      end
+    end
+
+    if is_integer(orig_cache) do
+      try do
+        _ = GPU.set_cache_limit(orig_cache, device_id: device_id)
+      rescue
+        _ -> :ok
+      catch
+        _, _ -> :ok
+      end
+    end
+
+    :ok
+  end
+
   defp validate_converted_checkpoint!(store, cfg) do
     entries = store.entries
 
@@ -603,6 +656,17 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
        end) do
       raise ArgumentError,
             "checkpoint uses unconverted language_model.* layout; expected converted MLX checkpoint (fold=false)"
+    end
+
+    if cfg.quant_mode == :symmetric do
+      case Enum.find(Map.keys(entries), &String.ends_with?(&1, ".biases")) do
+        nil ->
+          :ok
+
+        bias_key ->
+          raise ArgumentError,
+                "unexpected #{bias_key} tensor in :symmetric quantized checkpoint"
+      end
     end
 
     unless Map.has_key?(entries, "model.embed_tokens.weight") do
@@ -621,36 +685,157 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       validate_fused_qw_metas!(entries, ["lm_head"], cfg, [cfg.vocab_size], cfg.hidden_size)
     end
 
-    # Verify conv1d layout is already [C, K, 1] and hc_down is already [lowrank + hc, ...]
-    first_lin = Enum.find_index(cfg.layer_types, &(&1 == :linear_attention))
+    validate_hc_metas!(entries, "model.hyper_connection_mixer", cfg, true)
 
-    if first_lin != nil do
-      conv_meta = Map.fetch!(entries, "model.layers.#{first_lin}.linear_attn.conv1d.weight")
+    key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim
+    val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim
+    expected_c = key_dim * 2 + val_dim
+    q_rows = cfg.num_attention_heads * 2 * cfg.head_dim
+    kv_rows = cfg.num_key_value_heads * cfg.head_dim
+    idx_qk_rows = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim
+    exp = cfg.num_experts
+    h = cfg.hidden_size
+    moe_inter = cfg.moe_intermediate_size
+    sh_inter = cfg.shared_expert_intermediate_size
 
-      expected_c =
-        cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 +
-          cfg.linear_num_value_heads * cfg.linear_value_head_dim
+    Enum.reduce(Enum.with_index(cfg.layer_types), {nil, nil}, fn {layer_type, idx},
+                                                                 {router_dtype, alog_dtype} ->
+      p = "model.layers.#{idx}"
+      validate_hc_metas!(entries, "#{p}.attn_hyper_connection", cfg, false)
+      validate_hc_metas!(entries, "#{p}.mlp_hyper_connection", cfg, false)
 
-      if conv_meta.shape != {expected_c, cfg.linear_conv_kernel_dim, 1} do
-        raise ArgumentError,
-              "unexpected conv1d.weight shape #{inspect(conv_meta.shape)}, expected {#{expected_c}, #{cfg.linear_conv_kernel_dim}, 1}"
-      end
-    end
+      mp = "#{p}.mlp"
 
-    hc0 = Map.fetch!(entries, "model.layers.0.attn_hyper_connection.input_mix_weight_down.weight")
-    expected_down_rows = cfg.hc_lowrank + cfg.hc_count
+      router_type =
+        validate_dense_meta!(
+          entries,
+          "#{mp}.gate.weight",
+          {exp, h},
+          if(router_dtype, do: [router_dtype], else: [{:bf, 16}, {:f, 32}])
+        )
 
-    if elem(hc0.shape, 0) != expected_down_rows do
-      raise ArgumentError,
-            "unexpected input_mix_weight_down rows #{elem(hc0.shape, 0)}, expected #{expected_down_rows} (merged block_inject_weight)"
-    end
+      validate_qw_meta!(entries, "#{mp}.switch_mlp.gate_proj", cfg, {exp, moe_inter, h})
+      validate_qw_meta!(entries, "#{mp}.switch_mlp.up_proj", cfg, {exp, moe_inter, h})
+      validate_qw_meta!(entries, "#{mp}.switch_mlp.down_proj", cfg, {exp, h, moe_inter})
+
+      validate_fused_qw_metas!(
+        entries,
+        ["#{mp}.shared_expert.gate_proj", "#{mp}.shared_expert.up_proj"],
+        cfg,
+        [sh_inter, sh_inter],
+        h
+      )
+
+      validate_qw_meta!(entries, "#{mp}.shared_expert.down_proj", cfg, {h, sh_inter})
+      validate_qw_meta!(entries, "#{mp}.shared_expert_gate", cfg, {1, h})
+
+      next_alog_dtype =
+        case layer_type do
+          :linear_attention ->
+            lp = "#{p}.linear_attn"
+
+            validate_fused_qw_metas!(
+              entries,
+              ["#{lp}.in_proj_qkv", "#{lp}.in_proj_z", "#{lp}.in_proj_a", "#{lp}.in_proj_b"],
+              cfg,
+              [expected_c, val_dim, cfg.linear_num_value_heads, cfg.linear_num_value_heads],
+              h
+            )
+
+            validate_dense_meta!(
+              entries,
+              "#{lp}.conv1d.weight",
+              {expected_c, cfg.linear_conv_kernel_dim, 1},
+              [{:bf, 16}]
+            )
+
+            t_alog =
+              validate_dense_meta!(
+                entries,
+                "#{lp}.A_log",
+                {cfg.linear_num_value_heads},
+                if(alog_dtype, do: [alog_dtype], else: [{:bf, 16}, {:f, 32}])
+              )
+
+            validate_dense_meta!(entries, "#{lp}.dt_bias", {cfg.linear_num_value_heads}, [
+              {:bf, 16}
+            ])
+
+            validate_dense_meta!(entries, "#{lp}.norm.weight", {cfg.linear_value_head_dim}, [
+              {:bf, 16}
+            ])
+
+            validate_qw_meta!(entries, "#{lp}.out_proj", cfg, {h, val_dim})
+            alog_dtype || t_alog
+
+          :full_attention ->
+            ap = "#{p}.self_attn"
+
+            validate_fused_qw_metas!(
+              entries,
+              ["#{ap}.q_proj", "#{ap}.k_proj", "#{ap}.v_proj", "#{ap}.indexer.index_qk_proj"],
+              cfg,
+              [q_rows, kv_rows, kv_rows, idx_qk_rows],
+              h
+            )
+
+            validate_dense_meta!(entries, "#{ap}.q_norm.weight", {cfg.head_dim}, [{:bf, 16}])
+            validate_dense_meta!(entries, "#{ap}.k_norm.weight", {cfg.head_dim}, [{:bf, 16}])
+
+            validate_dense_meta!(
+              entries,
+              "#{ap}.indexer.q_layernorm.weight",
+              {cfg.indexer_head_dim},
+              [{:bf, 16}]
+            )
+
+            validate_dense_meta!(
+              entries,
+              "#{ap}.indexer.k_layernorm.weight",
+              {cfg.indexer_head_dim},
+              [{:bf, 16}]
+            )
+
+            validate_qw_meta!(
+              entries,
+              "#{ap}.o_proj",
+              cfg,
+              {h, cfg.num_attention_heads * cfg.head_dim}
+            )
+
+            alog_dtype
+        end
+
+      {router_dtype || router_type, next_alog_dtype}
+    end)
 
     for {layer_idx, ple_idx} <- cfg.ple_layers do
+      pp = "model.layers.#{layer_idx}.ple"
+
+      validate_fused_qw_metas!(
+        entries,
+        ["#{pp}.key_proj", "#{pp}.value_proj"],
+        cfg,
+        [cfg.hc_dim, h],
+        cfg.ple_embed_dim
+      )
+
+      validate_dense_meta!(entries, "#{pp}.norm_key.weight", {cfg.hc_dim}, [{:bf, 16}])
+      validate_dense_meta!(entries, "#{pp}.norm_query.weight", {cfg.hc_dim}, [{:bf, 16}])
+      validate_dense_meta!(entries, "#{pp}.norm_conv.weight", {cfg.hc_dim}, [{:bf, 16}])
+
+      validate_dense_meta!(
+        entries,
+        "#{pp}.conv1d.weight",
+        {cfg.hc_dim, cfg.ple_conv_kernel_size, 1},
+        [{:bf, 16}]
+      )
+
       expected_sizes = ngram_head_vocab_sizes(cfg, ple_idx)
       head_dim = cfg.ple_head_dim
 
-      for {expected_rows, h} <- Enum.with_index(expected_sizes) do
-        base = "model.layers.#{layer_idx}.ple.ple_embedding.ngram_embedding.#{h}"
+      for {expected_rows, head_i} <- Enum.with_index(expected_sizes) do
+        base = "#{pp}.ple_embedding.ngram_embedding.#{head_i}"
 
         validate_ple_table_meta!(
           entries,
@@ -664,6 +849,141 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     end
 
     :ok
+  end
+
+  defp validate_dense_meta!(entries, key, expected_shape, allowed_types) do
+    meta =
+      case Map.fetch(entries, key) do
+        {:ok, m} -> m
+        :error -> raise ArgumentError, "missing #{key} in checkpoint"
+      end
+
+    if meta.shape != expected_shape or meta.nx_type not in allowed_types do
+      expected_type_str =
+        case allowed_types do
+          [single] -> inspect(single)
+          many -> inspect(many)
+        end
+
+      raise ArgumentError,
+            "unexpected #{key} (#{inspect(meta.shape)} #{inspect(meta.nx_type)}), " <>
+              "expected #{inspect(expected_shape)} #{expected_type_str}"
+    end
+
+    meta.nx_type
+  end
+
+  defp validate_qw_meta!(entries, prefix, cfg, expected_shape) do
+    w_key = prefix <> ".weight"
+    s_key = prefix <> ".scales"
+
+    w_meta =
+      case Map.fetch(entries, w_key) do
+        {:ok, m} -> m
+        :error -> raise ArgumentError, "missing #{w_key} in checkpoint"
+      end
+
+    s_meta =
+      case Map.fetch(entries, s_key) do
+        {:ok, m} -> m
+        :error -> raise ArgumentError, "missing #{s_key} in checkpoint"
+      end
+
+    if w_meta.nx_type != {:u, 32} do
+      raise ArgumentError,
+            "quantized weight #{w_key} must have dtype {:u, 32}, got #{inspect(w_meta.nx_type)}"
+    end
+
+    if s_meta.nx_type != {:bf, 16} do
+      raise ArgumentError,
+            "quantized weight #{s_key} must have dtype {:bf, 16}, got #{inspect(s_meta.nx_type)}"
+    end
+
+    pack_ratio = div(32, cfg.bits)
+    exp_rank = tuple_size(expected_shape)
+
+    unless tuple_size(w_meta.shape) == exp_rank and tuple_size(s_meta.shape) == exp_rank do
+      raise ArgumentError,
+            "#{prefix} shape mismatch: got .weight #{inspect(w_meta.shape)} and .scales #{inspect(s_meta.shape)}, " <>
+              "expected #{inspect(expected_shape)}"
+    end
+
+    w_dims = Tuple.to_list(w_meta.shape)
+    s_dims = Tuple.to_list(s_meta.shape)
+    w_cols = List.last(w_dims)
+    s_cols = List.last(s_dims)
+    logical_k = w_cols * pack_ratio
+    logical_shape = (Enum.drop(w_dims, -1) ++ [logical_k]) |> List.to_tuple()
+
+    if logical_shape != expected_shape or Enum.drop(s_dims, -1) != Enum.drop(w_dims, -1) or
+         s_cols <= 0 or logical_k != s_cols * cfg.group_size do
+      raise ArgumentError,
+            "#{prefix} shape mismatch: got #{inspect(logical_shape)}, expected #{inspect(expected_shape)}"
+    end
+
+    b_key = prefix <> ".biases"
+
+    if cfg.quant_mode == :affine do
+      b_meta =
+        case Map.fetch(entries, b_key) do
+          {:ok, m} -> m
+          :error -> raise ArgumentError, "missing #{b_key} in checkpoint"
+        end
+
+      if b_meta.shape != s_meta.shape or b_meta.nx_type != s_meta.nx_type do
+        raise ArgumentError,
+              "quantized weight #{prefix} mismatch between .biases " <>
+                "(#{inspect(b_meta.shape)} #{inspect(b_meta.nx_type)}) and .scales " <>
+                "(#{inspect(s_meta.shape)} #{inspect(s_meta.nx_type)})"
+      end
+    else
+      if Map.has_key?(entries, b_key) do
+        raise ArgumentError,
+              "unexpected #{b_key} tensor in #{inspect(cfg.quant_mode)} quantized checkpoint"
+      end
+    end
+
+    :ok
+  end
+
+  defp validate_hc_metas!(entries, prefix, cfg, final?) do
+    norm_key = prefix <> ".hc_norm.weight"
+    norm_meta = Map.fetch!(entries, norm_key)
+
+    if norm_meta.shape != {cfg.hc_dim} or norm_meta.nx_type != {:bf, 16} do
+      raise ArgumentError,
+            "unexpected #{norm_key} (#{inspect(norm_meta.shape)} #{inspect(norm_meta.nx_type)}), " <>
+              "expected {#{cfg.hc_dim}} {:bf, 16}"
+    end
+
+    down_prefix = prefix <> ".input_mix_weight_down"
+    down_meta = Map.fetch!(entries, down_prefix <> ".weight")
+    expected_down_rows = cfg.hc_lowrank + cfg.hc_count
+
+    allowed_down_rows =
+      if final?, do: [cfg.hc_lowrank, expected_down_rows], else: [expected_down_rows]
+
+    unless tuple_size(down_meta.shape) == 2 and elem(down_meta.shape, 0) in allowed_down_rows do
+      raise ArgumentError,
+            "unexpected #{down_prefix}.weight rows #{inspect(down_meta.shape)}, " <>
+              "expected #{inspect(allowed_down_rows)}"
+    end
+
+    validate_fused_qw_metas!(
+      entries,
+      [down_prefix],
+      cfg,
+      [elem(down_meta.shape, 0)],
+      cfg.hc_dim
+    )
+
+    validate_fused_qw_metas!(
+      entries,
+      [prefix <> ".input_mix_weight_up"],
+      cfg,
+      [cfg.hc_dim],
+      cfg.hc_lowrank
+    )
   end
 
   @doc false
@@ -711,6 +1031,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
         b_meta
       else
+        if Map.has_key?(entries, base <> ".biases") do
+          raise ArgumentError,
+                "unexpected PLE biases #{base}.biases in #{inspect(quant_mode)} quantized checkpoint"
+        end
+
         nil
       end
 
@@ -718,6 +1043,18 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   defp load_qw_gpu!(store, prefix, cfg, gpu_opts) do
+    if cfg.quant_mode != :affine and Map.has_key?(store.entries, prefix <> ".biases") do
+      raise ArgumentError,
+            "unexpected #{prefix}.biases tensor in #{inspect(cfg.quant_mode)} quantized checkpoint"
+    end
+
+    s_meta = Map.fetch!(store.entries, prefix <> ".scales")
+
+    if s_meta.nx_type != {:bf, 16} do
+      raise ArgumentError,
+            "quantized weight #{prefix}.scales must have dtype {:bf, 16}, got #{inspect(s_meta.nx_type)}"
+    end
+
     packed = Safetensors.load_tensor_to_gpu!(store, prefix <> ".weight", gpu_opts)
 
     try do
@@ -797,6 +1134,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
               "fused quantized weight #{w_key} must have dtype {:u, 32}, got #{inspect(w_meta.nx_type)}"
       end
 
+      if s_meta.nx_type != {:bf, 16} do
+        raise ArgumentError,
+              "fused quantized weight #{s_key} must have dtype {:bf, 16}, got #{inspect(s_meta.nx_type)}"
+      end
+
       w_rank = tuple_size(w_meta.shape)
       s_rank = tuple_size(s_meta.shape)
 
@@ -846,6 +1188,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
                 "fused quantized projection #{prefix} mismatch between .biases " <>
                   "(#{inspect(b_meta.shape)} #{inspect(b_meta.nx_type)}) and .scales " <>
                   "(#{inspect(s_meta.shape)} #{inspect(s_meta.nx_type)})"
+        end
+      else
+        b_key = prefix <> ".biases"
+
+        if Map.has_key?(entries, b_key) do
+          raise ArgumentError,
+                "unexpected #{b_key} tensor in #{inspect(cfg.quant_mode)} quantized checkpoint"
         end
       end
 
@@ -1483,7 +1832,6 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     d = opts[:hidden_size]
     lowrank = opts[:hc_lowrank]
     eps = opts[:rms_norm_eps]
-    {b, t, _hc_dim} = Nx.shape(hyper)
 
     normed = NN.grouped_rms_norm(hyper, hc_norm_w, d, eps: eps, cast_before_gamma: true)
     down = Quantization.matmul(normed, w_down)
@@ -1493,15 +1841,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     scaled = Nx.divide(down_low, hc_bf16)
     act = Nx.multiply(scaled, Nx.sigmoid(scaled))
 
-    w = Nx.sigmoid(Quantization.matmul(act, w_up))
-    w_4d = Nx.reshape(w, {b, t, hc, d})
-    normed_4d = Nx.reshape(normed, {b, t, hc, d})
-    mixed = Nx.mean(Nx.multiply(w_4d, normed_4d), axes: [-2])
-
-    inj_raw = Nx.slice_along_axis(down, lowrank, hc, axis: -1)
-    inj_scaled = Nx.divide(inj_raw, hc_bf16)
-    inject = Nx.multiply(Nx.tensor(2.0, type: :bf16), Nx.sigmoid(inj_scaled))
-    {mixed, inject}
+    up = Quantization.matmul(act, w_up)
+    mixed = NN.gated_group_mix(up, normed, hc, reduce: :mean, round_intermediate: true)
+    {mixed, down}
   end
 
   defnp gated_residual_mix(hyper, {hc_norm_w, w_down, w_up}, opts) do
@@ -1509,7 +1851,6 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     d = opts[:hidden_size]
     lowrank = opts[:hc_lowrank]
     eps = opts[:rms_norm_eps]
-    {b, t, _hc_dim} = Nx.shape(hyper)
 
     normed = NN.grouped_rms_norm(hyper, hc_norm_w, d, eps: eps, cast_before_gamma: true)
     down = Quantization.matmul(normed, w_down)
@@ -1518,18 +1859,21 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     scaled = Nx.divide(down_low, const_tensor(hc * 1.0, :bf16))
     act = Nx.multiply(scaled, Nx.sigmoid(scaled))
 
-    w = Nx.sigmoid(Quantization.matmul(act, w_up))
-    w_4d = Nx.reshape(w, {b, t, hc, d})
-    normed_4d = Nx.reshape(normed, {b, t, hc, d})
-    Nx.mean(Nx.multiply(w_4d, normed_4d), axes: [-2])
+    up = Quantization.matmul(act, w_up)
+    NN.gated_group_mix(up, normed, hc, reduce: :mean, round_intermediate: true)
   end
 
-  defnp hc_inject(hyper, sub_out, inject, opts) do
+  defnp hc_inject(hyper, sub_out, down, opts) do
     hc = opts[:hc_count]
-    d = opts[:hidden_size]
-    {b, t, _} = Nx.shape(sub_out)
-    scaled = Nx.multiply(Nx.reshape(sub_out, {b, t, 1, d}), Nx.reshape(inject, {b, t, hc, 1}))
-    Nx.add(hyper, Nx.reshape(scaled, {b, t, hc * d}))
+    lowrank = opts[:hc_lowrank]
+
+    NN.broadcast_gated_add(hyper, sub_out, down, hc,
+      offset: lowrank,
+      activation: :sigmoid_scale,
+      scale_div: hc * 1.0,
+      scale_mul: 2.0,
+      round_act: true
+    )
   end
 
   defnp sparse_moe_block(
@@ -2711,13 +3055,15 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     t0 = System.monotonic_time(:microsecond)
 
-    compile_opts = [
-      device: :gpu,
-      device_id: device_id,
-      sync: false,
-      metal4_native: true,
-      gpu_jit: :auto
-    ]
+    compile_opts =
+      Keyword.merge(
+        Map.get(model, :gpu_limit_opts, []),
+        device: :gpu,
+        device_id: device_id,
+        sync: false,
+        metal4_native: true,
+        gpu_jit: :auto
+      )
     st = layer_state_templates(cfg, max_seq)
     b_opts = base_opts(cfg)
     dense_opts = Keyword.put(b_opts, :sparse?, false)
@@ -2923,13 +3269,15 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         b_opts = base_opts(cfg)
         qsa_opts = Keyword.put(b_opts, :sparse?, sparse?)
 
-        compile_opts = [
-          device: :gpu,
-          device_id: Map.get(engine, :device_id, 0),
-          sync: false,
-          metal4_native: true,
-          gpu_jit: :auto
-        ]
+        compile_opts =
+          Keyword.merge(
+            Map.get(engine.model, :gpu_limit_opts, []),
+            device: :gpu,
+            device_id: Map.get(engine, :device_id, 0),
+            sync: false,
+            metal4_native: true,
+            gpu_jit: :auto
+          )
         h_tmpl = Nx.template({1, seq, cfg.hc_dim}, :bf16) |> Nx.donatable()
         ids_tmpl = Nx.template({1, seq}, :s64)
         pos_tmpl = Nx.template({}, :s64)
@@ -3258,6 +3606,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     do_run_decode_step(engine, token_gpu, pos_gpu, pos_int, caches, true)
   end
 
+  @doc false
+  def run_decode_step_unchecked(engine, token_gpu, pos_gpu, pos_int, caches) do
+    do_run_decode_step(engine, token_gpu, pos_gpu, pos_int, caches, false)
+  end
+
   defp do_run_decode_step(engine, token_gpu, pos_gpu, pos_int, caches, check_caller_inputs?) do
     if not is_integer(pos_int) or pos_int < 0 or pos_int >= engine.max_seq do
       raise ArgumentError,
@@ -3391,10 +3744,20 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   defp run_decode_1layer(engine, h0, ids_gpu, pos_gpu, sparse?, caches) do
     cfg = engine.model.config
     qsa_fn = if sparse?, do: engine.qsa_dec_sparse_fn, else: engine.qsa_dec_dense_fn
+    has_attn? = Enum.any?(caches.layers, &match?({:attn, _, _, _, _}, &1))
+    has_linear? = Enum.any?(caches.layers, &match?({:linear, _, _}, &1))
 
-    if qsa_fn == nil do
+    if has_attn? and qsa_fn == nil do
       raise ArgumentError,
-            "sparse decode requested at kv_len > #{cfg.indexer_budget} but engine was compiled with compile_sparse: false"
+            if(sparse?,
+              do:
+                "sparse decode requested at kv_len > #{cfg.indexer_budget} but engine was compiled with compile_sparse: false",
+              else: "missing compiled QSA decode template"
+            )
+    end
+
+    if has_linear? and engine.dn_dec_fn == nil do
+      raise ArgumentError, "missing compiled linear attention decode template"
     end
 
     {h_final, layers_rev, new_ple} =
@@ -3643,7 +4006,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     else
       qsa_fn = if sparse?, do: engine.qsa_dec_sparse_fn, else: engine.qsa_dec_dense_fn
 
-      if qsa_fn == nil do
+      if qsa_fn == nil and Enum.any?(caches.layers, &match?({:attn, _, _, _, _}, &1)) do
         raise ArgumentError,
               if(sparse?,
                 do:
@@ -3944,16 +4307,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     dn_idx = Enum.find_index(cfg.layer_types, &(&1 == :linear_attention))
     qsa_idx = Enum.find_index(cfg.layer_types, &(&1 == :full_attention))
-    w_dn_tmpl = Nx.to_template(Enum.at(model.layers, dn_idx))
-    w_qsa_tmpl = Nx.to_template(Enum.at(model.layers, qsa_idx))
+    w_dn_tmpl = if dn_idx != nil, do: Nx.to_template(Enum.at(model.layers, dn_idx)), else: nil
+    w_qsa_tmpl = if qsa_idx != nil, do: Nx.to_template(Enum.at(model.layers, qsa_idx)), else: nil
     final_hc_tmpl = Nx.to_template(model.final_hc)
     lm_head_tmpl = Nx.to_template(model.lm_head)
 
-    {:ok, ctx} = GPU.context()
+    device_id = Keyword.get(opts, :device_id, Map.get(model, :device_id, 0))
+    limit_opts = Map.get(model, :gpu_limit_opts, [])
+    {:ok, ctx} = GPU.context(Keyword.put(limit_opts, :device_id, device_id))
     info = Metal4Plan.bridge_info()
 
     compile_plan = fn name, fun, tmpls ->
-      {graph, _schema} = Dynamic.build_graph(fun, tmpls, device: :gpu)
+      build_opts = Keyword.merge(limit_opts, device: :gpu, device_id: device_id)
+      {graph, _schema} = Dynamic.build_graph(fun, tmpls, build_opts)
 
       m4_opts = [
         compile_jit: true,
@@ -3985,18 +4351,41 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     end
 
     dn_audit =
-      compile_plan.(
-        :deltanet_decode,
-        fn h, cs, rs, w -> deltanet_layer(h, cs, rs, w, b_opts) end,
-        [h1_tmpl, st.gdn_conv, st.gdn_rec, w_dn_tmpl]
-      )
+      if w_dn_tmpl != nil do
+        audit =
+          compile_plan.(
+            :deltanet_decode,
+            fn h, cs, rs, w -> deltanet_layer(h, cs, rs, w, b_opts) end,
+            [h1_tmpl, st.gdn_conv, st.gdn_rec, w_dn_tmpl]
+          )
+
+        # DeltaNet outputs: {h_out, conv_new, rec_new} -> conv donates slot 1, rec donates slot 2
+        unless donated_slot?(Enum.at(audit.donation, 1)) and
+                 donated_slot?(Enum.at(audit.donation, 2)) do
+          raise "DeltaNet state donation audit failed: #{inspect(audit.donation)}"
+        end
+
+        audit
+      end
 
     qsa_audit =
-      compile_plan.(
-        :qsa_decode_dense,
-        fn h, kc, vc, rk, bk, pos, w -> qsa_layer(h, kc, vc, rk, bk, pos, w, dense_opts) end,
-        [h1_tmpl, st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k, pos_tmpl, w_qsa_tmpl]
-      )
+      if w_qsa_tmpl != nil do
+        audit =
+          compile_plan.(
+            :qsa_decode_dense,
+            fn h, kc, vc, rk, bk, pos, w -> qsa_layer(h, kc, vc, rk, bk, pos, w, dense_opts) end,
+            [h1_tmpl, st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k, pos_tmpl, w_qsa_tmpl]
+          )
+
+        # QSA outputs: {h_out, k_new, v_new, rk_new, bk_new} -> slots 1..4 all donated
+        qsa_slots = Enum.slice(audit.donation, 1, 4)
+
+        unless length(qsa_slots) == 4 and Enum.all?(qsa_slots, &donated_slot?/1) do
+          raise "QSA state donation audit failed: #{inspect(audit.donation)}"
+        end
+
+        audit
+      end
 
     ple_audit =
       case ple_first do
@@ -4027,20 +4416,6 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         fn h, fhc, lmh -> final_mixer_decode_argmax(h, fhc, lmh, b_opts) end,
         [h1_tmpl, final_hc_tmpl, lm_head_tmpl]
       )
-
-    # Assert strict state donation on every stateful layer template
-    # DeltaNet outputs: {h_out, conv_new, rec_new} -> conv donates slot 1, rec donates slot 2
-    unless donated_slot?(Enum.at(dn_audit.donation, 1)) and
-             donated_slot?(Enum.at(dn_audit.donation, 2)) do
-      raise "DeltaNet state donation audit failed: #{inspect(dn_audit.donation)}"
-    end
-
-    # QSA outputs: {h_out, k_new, v_new, rk_new, bk_new} -> slots 1..4 all donated
-    qsa_slots = Enum.slice(qsa_audit.donation, 1, 4)
-
-    unless length(qsa_slots) == 4 and Enum.all?(qsa_slots, &donated_slot?/1) do
-      raise "QSA state donation audit failed: #{inspect(qsa_audit.donation)}"
-    end
 
     _ = opts
     %{deltanet: dn_audit, qsa: qsa_audit, ple: ple_audit, lm_head: lm_audit}

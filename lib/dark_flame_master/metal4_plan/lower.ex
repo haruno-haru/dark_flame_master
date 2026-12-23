@@ -611,9 +611,14 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
     x_code = float_dtype_code(st.x_type)
     w_code = float_dtype_code(st.weights_type)
     res_code = if st.residual != nil, do: float_dtype_code(st.res_type), else: 0
+    rg_id = Map.get(st, :res_gate)
+    rg_type = Map.get(st, :res_gate_type)
+    rg_mode = Map.get(st, :res_gate_mode, :none)
+    rg_code = if rg_id != nil, do: float_dtype_code(rg_type), else: 0
 
     if st.type in @float_types and x_code != nil and w_code != nil and
-         (is_nil(st.residual) or res_code != nil) do
+         (is_nil(st.residual) or res_code != nil) and
+         (is_nil(rg_id) or rg_code != nil) do
       {:ops,
        [
          {:weighted_combine,
@@ -621,9 +626,15 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
             x_id: st.x,
             w_id: st.weights,
             res_id: st.residual,
+            res_gate_id: rg_id,
             out_id: st.out_node,
             type: st.type,
             res_type: st.res_type,
+            res_gate_type: rg_type,
+            res_gate_mode: rg_mode,
+            res_gate_bcast?: Map.get(st, :res_gate_bcast?, false),
+            res_gate_round?: Map.get(st, :res_gate_round?, false),
+            res_round_acc?: Map.get(st, :res_round_acc?, false),
             x_dtype: x_code,
             w_dtype: w_code,
             res_dtype: res_code,
@@ -934,6 +945,145 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               round_preadd?: round_preadd? and x_node.type in [{:f, 16}, {:bf, 16}]
             }}
          ]}
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
+         :gated_group_mean,
+         %{groups: groups, out_mean?: out_mean?, round_inter?: round_inter?},
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when is_integer(groups) and groups >= 1 and groups <= 64 and
+              is_boolean(out_mean?) and is_boolean(round_inter?) do
+    with [w_id, x_id] <- st.inputs,
+         [out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [] <- Map.get(st.spec, :in_place, []) do
+      w_node = Map.fetch!(all_nodes, w_id)
+      x_node = Map.fetch!(all_nodes, x_id)
+      out_node = Map.fetch!(all_nodes, out_id)
+      rank = tuple_size(x_node.shape)
+
+      if rank >= 1 and x_node.type in @float_types and w_node.type == x_node.type and
+           out_node.type == x_node.type and w_node.shape == x_node.shape and
+           tuple_size(out_node.shape) == rank do
+        dims = Tuple.to_list(x_node.shape)
+        cols = List.last(dims)
+        d = elem(out_node.shape, rank - 1)
+        m = dims |> Enum.drop(-1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        if is_integer(cols) and is_integer(d) and d > 0 and cols == groups * d do
+          {:ops,
+           [
+             {:gated_group_mean,
+              %{
+                w_id: w_id,
+                x_id: x_id,
+                out_id: out_id,
+                type: x_node.type,
+                m: m,
+                g: groups,
+                d: d,
+                out_mean?: out_mean?,
+                round_inter?: round_inter? and x_node.type in [{:bf, 16}, {:f, 16}]
+              }}
+           ]}
+        else
+          :unsupported
+        end
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
+         :bcast_gated_add,
+         %{
+           groups: groups,
+           offset: offset,
+           activation: act,
+           scale_div: scale_div,
+           scale_mul: scale_mul,
+           round_act?: round_act?
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when is_integer(groups) and groups >= 1 and groups <= 64 and
+              is_integer(offset) and offset >= 0 and
+              act in [:none, :sigmoid_scale] and
+              is_number(scale_div) and scale_div > 0 and is_number(scale_mul) and
+              is_boolean(round_act?) do
+    with [base_id, src_id, sc_id] <- st.inputs,
+         [out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [{0, 0, :strict}] <- Map.get(st.spec, :in_place, []) do
+      base_node = Map.fetch!(all_nodes, base_id)
+      src_node = Map.fetch!(all_nodes, src_id)
+      sc_node = Map.fetch!(all_nodes, sc_id)
+      out_node = Map.fetch!(all_nodes, out_id)
+      rank = tuple_size(base_node.shape)
+
+      scale_ok? =
+        if act == :sigmoid_scale do
+          if base_node.type == {:f, 16} and round_act? do
+            scale_div >= 6.103515625e-5 and scale_div <= 65_504.0 and abs(scale_mul) <= 65_504.0
+          else
+            scale_div >= 1.1754943508222875e-38 and scale_div <= 3.4028234663852886e38 and
+              abs(scale_mul) <= 3.4028234663852886e38
+          end
+        else
+          true
+        end
+
+      if rank >= 1 and base_node.type in @float_types and scale_ok? and
+           src_node.type == base_node.type and sc_node.type == base_node.type and
+           out_node.type == base_node.type and out_node.shape == base_node.shape and
+           tuple_size(src_node.shape) == rank and tuple_size(sc_node.shape) == rank do
+        dims = Tuple.to_list(base_node.shape)
+        cols = List.last(dims)
+        d = elem(src_node.shape, rank - 1)
+        s_stride = elem(sc_node.shape, rank - 1)
+        m = dims |> Enum.drop(-1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+        if is_integer(cols) and is_integer(d) and d > 0 and cols == groups * d and
+             is_integer(s_stride) and offset + groups <= s_stride do
+          {:ops,
+           [
+             {:bcast_gated_add,
+              %{
+                base_id: base_id,
+                src_id: src_id,
+                scale_id: sc_id,
+                out_id: out_id,
+                type: base_node.type,
+                m: m,
+                g: groups,
+                d: d,
+                s_stride: s_stride,
+                s_off: offset,
+                act_mode: if(act == :sigmoid_scale, do: 1, else: 0),
+                scale_div: scale_div * 1.0,
+                scale_mul: scale_mul * 1.0,
+                round_act?: round_act? and base_node.type in [{:bf, 16}, {:f, 16}]
+              }}
+           ]}
+        else
+          :unsupported
+        end
       else
         :unsupported
       end
@@ -1838,7 +1988,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
           :unsupported
         end
 
-      # 5. SiLU or SiLU*Up fused inside fused_elem (x * sigmoid(x), silu(g) * u)
+      # 5. SiLU, scaled SiLU, or SiLU*Up fused inside fused_elem (x * sigmoid(x), silu(x/c), silu(g) * u)
       node.op == :multiply and node.type in @float_types ->
         case match_external_silu(node, local_map, all_nodes) do
           {:ok, src_id} ->
@@ -1847,34 +1997,49 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               %{in_id: src_id, out_id: oid, type: node.type, op: 2, total_elems: total_elems}}}
 
           :error ->
-            case match_external_silu_mul(node, local_map, all_nodes, total_elems) do
-              {:ok, gate_id, up_id, g_sc?, u_sc?} ->
-                finalize_elem_binary(
+            case match_external_scaled_silu(node, local_map, all_nodes) do
+              {:ok, src_id, div_bits} ->
+                {:ok,
+                 {:elem_unary,
                   %{
-                    a_id: gate_id,
-                    b_id: up_id,
+                    in_id: src_id,
                     out_id: oid,
                     type: node.type,
-                    op: 6,
-                    total_elems: total_elems,
-                    a_is_scalar?: g_sc?,
-                    b_is_scalar?: u_sc?,
-                    const_b_bits: nil
-                  },
-                  aliases,
-                  donated_by_out
-                )
+                    op: 10,
+                    div_bits: div_bits,
+                    total_elems: total_elems
+                  }}}
 
               :error ->
-                match_binary_elem(
-                  node,
-                  local_map,
-                  all_nodes,
-                  oid,
-                  total_elems,
-                  aliases,
-                  donated_by_out
-                )
+                case match_external_silu_mul(node, local_map, all_nodes, total_elems) do
+                  {:ok, gate_id, up_id, g_sc?, u_sc?} ->
+                    finalize_elem_binary(
+                      %{
+                        a_id: gate_id,
+                        b_id: up_id,
+                        out_id: oid,
+                        type: node.type,
+                        op: 6,
+                        total_elems: total_elems,
+                        a_is_scalar?: g_sc?,
+                        b_is_scalar?: u_sc?,
+                        const_b_bits: nil
+                      },
+                      aliases,
+                      donated_by_out
+                    )
+
+                  :error ->
+                    match_binary_elem(
+                      node,
+                      local_map,
+                      all_nodes,
+                      oid,
+                      total_elems,
+                      aliases,
+                      donated_by_out
+                    )
+                end
             end
         end
 
@@ -1972,6 +2137,39 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
         {:ok, y}
 
       true ->
+        :error
+    end
+  end
+
+  defp match_external_scaled_silu(%{args: [x, y], type: dtype}, local_map, all_nodes) do
+    div_id =
+      cond do
+        match?(%{op: :sigmoid, args: [^x], type: ^dtype}, Map.get(local_map, y)) -> x
+        match?(%{op: :sigmoid, args: [^y], type: ^dtype}, Map.get(local_map, x)) -> y
+        true -> nil
+      end
+
+    case div_id && Map.get(local_map, div_id) do
+      %{op: :divide, args: [num_id, den_id], type: ^dtype} ->
+        with false <- Map.has_key?(local_map, num_id),
+             %{type: ^dtype} <- Map.fetch!(all_nodes, num_id),
+             {:ok, {:const, val}} <- resolve_elem_operand(den_id, dtype, local_map, all_nodes),
+             true <- val > 0,
+             {:ok, cbits} <- Metal4Plan.quantize_const_f32_bits(val, dtype),
+             true <-
+               (if dtype == {:f, 16} do
+                  Bitwise.band(cbits, 0x80000000) == 0 and cbits >= 0x38800000 and
+                    cbits <= 0x477FE000
+                else
+                  exp = Bitwise.band(cbits, 0x7F800000)
+                  Bitwise.band(cbits, 0x80000000) == 0 and exp != 0 and exp != 0x7F800000
+                end) do
+          {:ok, num_id, cbits}
+        else
+          _ -> :error
+        end
+
+      _ ->
         :error
     end
   end

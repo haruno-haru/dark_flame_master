@@ -218,6 +218,23 @@ defmodule DarkFlameMaster.Metal4Plan do
   @k_block_score_relu_f16 173
   @k_block_score_relu_f32 174
   @k_topk_select_large_f32 175
+  @k_qmm_w4_gemv_shortk8_gmix_bf16 176
+  @k_qmm_w4_gemv_shortk8_gmix_f16 177
+  @k_gated_group_mean_bf16 178
+  @k_gated_group_mean_f16 179
+  @k_gated_group_mean_f32 180
+  @k_bcast_gated_add_bf16 181
+  @k_bcast_gated_add_bf16_inplace 182
+  @k_bcast_gated_add_f16 183
+  @k_bcast_gated_add_f16_inplace 184
+  @k_bcast_gated_add_f32 185
+  @k_bcast_gated_add_f32_inplace 186
+  @k_qmm_w4_nax_staged64_part_bf16 187
+  @k_qmm_w4_nax_staged64_part_f16 188
+  @k_splitk_reduce_bf16 189
+  @k_splitk_reduce_bf16_inplace 190
+  @k_splitk_reduce_f16 191
+  @k_splitk_reduce_f16_inplace 192
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
@@ -669,6 +686,74 @@ defmodule DarkFlameMaster.Metal4Plan do
     end
   end
 
+  defp do_fuse_gemv_ops(
+         [{:elem_unary, %{op: 10} = u}, {:qmm, q}, {:gated_group_mean, gm} | rest],
+         fctx,
+         acc
+       ) do
+    if eligible_shortk8_gmix?(q, gm, fctx) and
+         u.type == q.type and
+         SymDim.static_eq?(u.total_elems, q.k) and
+         scratch_single_use?(u.out_id, fctx) and
+         same_root_zero_off?(q.x_id, u.out_id, fctx.aliases) and
+         not donation_conflicts?(gm.out_id, [u.in_id, q.w_id, q.s_id, q.b_id, gm.x_id], fctx) do
+      fused =
+        {:qmm_shortk8_gmix,
+         %{
+           type: q.type,
+           x_id: u.in_id,
+           x_off: 0,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           aux_id: gm.x_id,
+           out_id: gm.out_id,
+           n_out: gm.d,
+           k: q.k,
+           g: gm.g,
+           has_bias?: q.has_bias?,
+           pro_silu?: true,
+           pro_div_bits: u.div_bits,
+           out_mean?: gm.out_mean?,
+           round_inter?: gm.round_inter?
+         }}
+
+      do_fuse_gemv_ops(rest, fctx, [fused | acc])
+    else
+      do_fuse_gemv_ops([{:qmm, q}, {:gated_group_mean, gm} | rest], fctx, [{:elem_unary, u} | acc])
+    end
+  end
+
+  defp do_fuse_gemv_ops([{:qmm, q}, {:gated_group_mean, gm} | rest], fctx, acc) do
+    if eligible_shortk8_gmix?(q, gm, fctx) and
+         not donation_conflicts?(gm.out_id, [q.x_id, q.w_id, q.s_id, q.b_id, gm.x_id], fctx) do
+      fused =
+        {:qmm_shortk8_gmix,
+         %{
+           type: q.type,
+           x_id: q.x_id,
+           x_off: 0,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           aux_id: gm.x_id,
+           out_id: gm.out_id,
+           n_out: gm.d,
+           k: q.k,
+           g: gm.g,
+           has_bias?: q.has_bias?,
+           pro_silu?: false,
+           pro_div_bits: 0,
+           out_mean?: gm.out_mean?,
+           round_inter?: gm.round_inter?
+         }}
+
+      do_fuse_gemv_ops(rest, fctx, [fused | acc])
+    else
+      do_fuse_gemv_ops([{:gated_group_mean, gm} | rest], fctx, [{:qmm, q} | acc])
+    end
+  end
+
   defp do_fuse_gemv_ops([op | rest], fctx, acc) do
     do_fuse_gemv_ops(rest, fctx, [op | acc])
   end
@@ -765,6 +850,28 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp aligned8_static?(nid, aliases) do
     {_root, off} = Lower.resolve_alias_chain(nid, aliases)
     SymDim.static_int?(off) and rem(off, 8) == 0
+  end
+
+  defp aligned16_static?(nid, aliases) do
+    {_root, off} = Lower.resolve_alias_chain(nid, aliases)
+    SymDim.static_int?(off) and rem(off, 16) == 0
+  end
+
+  defp eligible_shortk8_gmix?(q, gm, fctx) do
+    q.type in [{:bf, 16}, {:f, 16}] and
+      q.bits == 4 and
+      q.group_size == 64 and
+      is_nil(q.res_id) and
+      SymDim.static_eq?(q.m, 1) and
+      SymDim.static_int?(q.k) and q.k >= 64 and q.k <= 256 and rem(q.k, 64) == 0 and
+      SymDim.static_int?(q.n) and q.n > 0 and
+      gm.type == q.type and
+      SymDim.static_eq?(gm.m, 1) and
+      SymDim.static_int?(gm.g) and gm.g >= 1 and gm.g <= 8 and
+      SymDim.static_int?(gm.d) and gm.d > 0 and gm.g * gm.d == q.n and
+      aligned16_static?(q.w_id, fctx.aliases) and
+      scratch_single_use?(q.out_id, fctx) and
+      same_root_zero_off?(gm.w_id, q.out_id, fctx.aliases)
   end
 
   defp donation_conflicts?(out_id, read_ids, fctx) do
@@ -1138,14 +1245,23 @@ defmodule DarkFlameMaster.Metal4Plan do
                  true <- SymDim.static_int?(wc.k) and wc.k >= 1,
                  true <- SymDim.static_eq?(dq.pairs, wc.m_outer * wc.k),
                  true <- SymDim.static_eq?(wc.d, dq.n),
-                 read_ids <- [dq.x_id, dq.w_id, dq.s_id, dq.b_id, dq.rhs_idx_id, wc.w_id],
+                 dq_read_ids <-
+                   Enum.reject(
+                     [dq.x_id, dq.w_id, dq.s_id, dq.b_id, dq.rhs_idx_id],
+                     &is_nil/1
+                   ),
+                 read_ids <-
+                   Enum.reject(
+                     dq_read_ids ++ [wc.w_id, Map.get(wc, :res_gate_id)],
+                     &is_nil/1
+                   ),
                  conflict_ids <-
                    if(wc.res_id != nil and wc.res_type != wc.type,
                      do: [wc.res_id | read_ids],
                      else: read_ids
                    ),
                  true <- not donation_conflicts?(wc.out_id, conflict_ids, fctx),
-                 true <- no_intervening_writes?(ops, p_idx, c_idx, read_ids, fctx) do
+                 true <- no_intervening_writes?(ops, p_idx, c_idx, dq_read_ids, fctx) do
               fused =
                 {:gather_qmm_combine,
                  %{
@@ -1159,6 +1275,12 @@ defmodule DarkFlameMaster.Metal4Plan do
                    w_dtype: wc.w_dtype,
                    res_id: wc.res_id,
                    res_type: wc.res_type,
+                   res_gate_id: Map.get(wc, :res_gate_id),
+                   res_gate_type: Map.get(wc, :res_gate_type),
+                   res_gate_mode: Map.get(wc, :res_gate_mode, :none),
+                   res_gate_bcast?: Map.get(wc, :res_gate_bcast?, false),
+                   res_gate_round?: Map.get(wc, :res_gate_round?, false),
+                   res_round_acc?: Map.get(wc, :res_round_acc?, false),
                    out_id: wc.out_id,
                    m: wc.m_outer,
                    k_top: wc.k,
@@ -1434,6 +1556,9 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_defs({:rms_norm, s}), do: [s.out_id]
   defp op_defs({:qmm, s}), do: [s.out_id]
   defp op_defs({:qmm_fused, s}), do: [s.out_id]
+  defp op_defs({:qmm_shortk8_gmix, s}), do: [s.out_id]
+  defp op_defs({:gated_group_mean, s}), do: [s.out_id]
+  defp op_defs({:bcast_gated_add, s}), do: [s.out_id]
   defp op_defs({:quant_dequant, s}), do: [s.out_id]
   defp op_defs({:gemm, s}), do: [s.out_id]
   defp op_defs({:gemm_mixed, s}), do: [s.out_id]
@@ -1482,11 +1607,19 @@ defmodule DarkFlameMaster.Metal4Plan do
   defp op_uses({:qmm_fused, s}),
     do: Enum.reject([s.x_id, s.gamma_id, s.w_id, s.s_id, s.b_id], &is_nil/1)
 
+  defp op_uses({:qmm_shortk8_gmix, s}),
+    do: Enum.reject([s.x_id, s.w_id, s.s_id, s.b_id, s.aux_id], &is_nil/1)
+
+  defp op_uses({:gated_group_mean, s}), do: [s.w_id, s.x_id]
+  defp op_uses({:bcast_gated_add, s}), do: [s.base_id, s.src_id, s.scale_id]
+
   defp op_uses({:quant_dequant, s}), do: Enum.reject([s.w_id, s.s_id, s.b_id], &is_nil/1)
   defp op_uses({:gemm, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
   defp op_uses({:gemm_mixed, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
   defp op_uses({:top_k_norm, s}), do: [s.in_id]
-  defp op_uses({:weighted_combine, s}), do: Enum.reject([s.x_id, s.w_id, s.res_id], &is_nil/1)
+
+  defp op_uses({:weighted_combine, s}),
+    do: Enum.reject([s.x_id, s.w_id, s.res_id, Map.get(s, :res_gate_id)], &is_nil/1)
 
   defp op_uses({:gather_qmm, s}),
     do: Enum.reject([s.x_id, s.w_id, s.s_id, s.b_id, s.rhs_idx_id, s.lhs_idx_id], &is_nil/1)
@@ -1509,7 +1642,16 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   defp op_uses({:gather_qmm_combine, s}) do
     Enum.reject(
-      [s.mid_id, s.w_id, s.s_id, s.b_id, s.rhs_idx_id, s.w_route_id, s.res_id],
+      [
+        s.mid_id,
+        s.w_id,
+        s.s_id,
+        s.b_id,
+        s.rhs_idx_id,
+        s.w_route_id,
+        s.res_id,
+        Map.get(s, :res_gate_id)
+      ],
       &is_nil/1
     )
   end
@@ -1633,7 +1775,7 @@ defmodule DarkFlameMaster.Metal4Plan do
             Map.update(acc, root, idx, &max(&1, idx))
           end)
 
-        # Also reserve ephemeral split/routing scratch for flash_attention, flash_gqa, parallel arg_reduce, and moe_route_plan
+        # Also reserve ephemeral split/routing scratch for flash_attention, flash_gqa, parallel arg_reduce, moe_route_plan, and split-K qmm
         d_acc =
           case op do
             {:flash_attention, s} -> Map.put(d_acc, {:fd_tmp, s.id}, idx)
@@ -1641,6 +1783,7 @@ defmodule DarkFlameMaster.Metal4Plan do
             {:block_sparse_select, s} -> Map.put(d_acc, {:block_score_tmp, s.out_id}, idx)
             {:arg_reduce, s} -> Map.put(d_acc, {:arg_tmp, s.id}, idx)
             {:moe_route_plan, s} -> Map.put(d_acc, {:moe_route_tmp, s.id}, idx)
+            {:qmm, s} -> Map.put(d_acc, {:qmm_splitk_tmp, s.out_id}, idx)
             _ -> d_acc
           end
 
@@ -1664,6 +1807,7 @@ defmodule DarkFlameMaster.Metal4Plan do
           {:fd_gqa_tmp, _} -> def_idx
           {:block_score_tmp, _} -> def_idx
           {:arg_tmp, _} -> def_idx
+          {:qmm_splitk_tmp, _} -> def_idx
           {:moe_route_tmp, _} -> max(def_idx, Map.get(uses, key, def_idx))
           nid -> max(def_idx, Map.get(uses, nid, def_idx))
         end
@@ -1687,10 +1831,42 @@ defmodule DarkFlameMaster.Metal4Plan do
     staged_w4_ok? = Map.get(plan, :staged_w4_ok?, Map.get(plan, :fast_nax_ok?, true))
     prefill_nax_ok? = Map.get(plan, :prefill_nax_ok?, Map.get(plan, :fast_nax_ok?, true))
 
-    # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE/Indexer plans
-    {fa_splits, fd_gqa_splits, arg_splits, moe_routes, block_scores} =
-      Enum.reduce(plan.ops, {%{}, %{}, %{}, %{}, %{}}, fn
-        {:flash_attention, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc} ->
+    # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE/Indexer/SplitK plans
+    {fa_splits, fd_gqa_splits, arg_splits, moe_routes, block_scores, qmm_splitk} =
+      Enum.reduce(plan.ops, {%{}, %{}, %{}, %{}, %{}, %{}}, fn
+        {:qmm, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
+          m = eval_dim(s.m, dims_tuple)
+          n = eval_dim(s.n, dims_tuple)
+          k = eval_dim(s.k, dims_tuple)
+          {_xr, x_off_expr} = Lower.resolve_alias_chain(s.x_id, plan.aliases)
+          {_wr, w_off_expr} = Lower.resolve_alias_chain(s.w_id, plan.aliases)
+          x_off = eval_dim(x_off_expr, dims_tuple)
+          w_off = eval_dim(w_off_expr, dims_tuple)
+
+          sk_entry =
+            if staged_w4_ok? and s.bits == 4 and s.type in [{:bf, 16}, {:f, 16}] and
+                 s.group_size == 64 and s.has_bias? and m > 8 and n >= 1 and k >= 2048 and
+                 rem(k, 64) == 0 and rem(x_off, 8) == 0 and rem(w_off, 16) == 0 and
+                 m <= @max_i32 and n <= @max_i32 and k <= @max_i32 and m * n <= 262_144 do
+              base_tgs = ceil_div(n, 64) * ceil_div(m, 64)
+
+              if base_tgs < 32 do
+                k_tiles = div(k, 64)
+                target_sk = ceil_div(40, max(base_tgs, 1))
+                max_sk_k = div(k_tiles, 8)
+                max_sk_mem = div(8_388_608, max(m * n * 4, 1))
+                sk = min(min(target_sk, 16), min(max_sk_k, max_sk_mem))
+                if sk >= 2, do: {sk, sk * m * n * 4}, else: {1, 0}
+              else
+                {1, 0}
+              end
+            else
+              {1, 0}
+            end
+
+          {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, Map.put(sk_acc, s.out_id, sk_entry)}
+
+        {:flash_attention, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
           s_q = eval_dim(s.s_q, dims_tuple)
           s_kv = eval_dim(s.s_kv, dims_tuple)
           b = eval_dim(s.b, dims_tuple)
@@ -1719,9 +1895,9 @@ defmodule DarkFlameMaster.Metal4Plan do
             end
 
           {Map.put(fa_acc, s.id, {use_decode?, splits, tmp_bytes}), gqa_acc, arg_acc, moe_acc,
-           bs_acc}
+           bs_acc, sk_acc}
 
-        {:flash_gqa, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc} ->
+        {:flash_gqa, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
           b = eval_dim(s.b, dims_tuple)
           s_q = eval_dim(s.s_q, dims_tuple)
           cap = eval_dim(s.capacity, dims_tuple)
@@ -1752,18 +1928,19 @@ defmodule DarkFlameMaster.Metal4Plan do
             end
 
           {fa_acc, Map.put(gqa_acc, s.out_id, {use_prefill_d256?, splits, tmp_bytes}), arg_acc,
-           moe_acc, bs_acc}
+           moe_acc, bs_acc, sk_acc}
 
-        {:block_sparse_select, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc} ->
+        {:block_sparse_select, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
           b = eval_dim(s.b, dims_tuple)
           t = eval_dim(s.t, dims_tuple)
           cap = eval_dim(s.capacity, dims_tuple)
           max_blocks = if cap >= s.compress_ratio, do: div(cap, s.compress_ratio), else: 0
           sc_len = if b > 0 and t > 0 and max_blocks > 0, do: b * t * max_blocks * 4, else: 0
 
-          {fa_acc, gqa_acc, arg_acc, moe_acc, Map.put(bs_acc, s.out_id, {max_blocks, sc_len})}
+          {fa_acc, gqa_acc, arg_acc, moe_acc, Map.put(bs_acc, s.out_id, {max_blocks, sc_len}),
+           sk_acc}
 
-        {:arg_reduce, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc} ->
+        {:arg_reduce, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
           outer = eval_dim(s.outer_size, dims_tuple)
           red = eval_dim(s.red_size, dims_tuple)
 
@@ -1779,9 +1956,9 @@ defmodule DarkFlameMaster.Metal4Plan do
               {1, 0, 0, 0, 0}
             end
 
-          {fa_acc, gqa_acc, Map.put(arg_acc, s.id, entry), moe_acc, bs_acc}
+          {fa_acc, gqa_acc, Map.put(arg_acc, s.id, entry), moe_acc, bs_acc, sk_acc}
 
-        {:moe_route_plan, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc} ->
+        {:moe_route_plan, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
           pairs = eval_dim(s.pairs, dims_tuple)
           e = eval_dim(s.e, dims_tuple)
 
@@ -1812,7 +1989,7 @@ defmodule DarkFlameMaster.Metal4Plan do
               {false, 0, 0, 0, 0, 0, 0}
             end
 
-          {fa_acc, gqa_acc, arg_acc, Map.put(moe_acc, s.id, entry), bs_acc}
+          {fa_acc, gqa_acc, arg_acc, Map.put(moe_acc, s.id, entry), bs_acc, sk_acc}
 
         _, acc ->
           acc
@@ -1844,6 +2021,10 @@ defmodule DarkFlameMaster.Metal4Plan do
               {_, _, _, _, _, _, tot} = Map.fetch!(moe_routes, rid)
               tot
 
+            {:qmm_splitk_tmp, oid} ->
+              {_sk, tot} = Map.fetch!(qmm_splitk, oid)
+              tot
+
             nid ->
               eval_dim(Map.fetch!(plan.node_bytes, nid), dims_tuple)
           end
@@ -1872,6 +2053,7 @@ defmodule DarkFlameMaster.Metal4Plan do
       arg_splits: arg_splits,
       moe_routes: moe_routes,
       block_scores: block_scores,
+      qmm_splitk: qmm_splitk,
       staged_w4_ok?: staged_w4_ok?,
       prefill_nax_ok?: prefill_nax_ok?
     }
@@ -2009,60 +2191,145 @@ defmodule DarkFlameMaster.Metal4Plan do
 
       x_aligned8? = rem(arg_offset(x_arg), 8) == 0
 
-      staged_aligned8? =
-        x_aligned8? and rem(arg_offset(out_arg), 8) == 0 and
-          (not has_res? or rem(arg_offset(res_arg), 8) == 0)
+      case Map.get(ctx.qmm_splitk, s.out_id, {1, 0}) do
+        {sk, part_len} when sk >= 2 and part_len > 0 ->
+          {part_off, _cap} = Map.fetch!(ctx.scratch, {:qmm_splitk_tmp, s.out_id})
+          part_w = make_arg(@space_scratch, @arg_write, 0, part_off, part_len)
+          part_r = make_arg(@space_scratch, @arg_read, 0, part_off, part_len)
 
-      {kid, kid_inpl, grid, tg} =
-        select_qmm_kernel(
-          s.type,
-          s.bits,
-          m,
-          n,
-          k,
-          s.group_size,
-          s.has_bias?,
-          x_aligned8?,
-          staged_aligned8?,
-          ctx.staged_w4_ok?
-        )
+          {part_kid, red_kid, red_inpl} =
+            case s.type do
+              {:bf, 16} ->
+                {@k_qmm_w4_nax_staged64_part_bf16, @k_splitk_reduce_bf16,
+                 @k_splitk_reduce_bf16_inplace}
 
-      if m > 8 do
-        _ = i32_nonneg!(m)
-        _ = i32_nonneg!(n)
-        _ = i32_nonneg!(k)
-      end
+              {:f, 16} ->
+                {@k_qmm_w4_nax_staged64_part_f16, @k_splitk_reduce_f16,
+                 @k_splitk_reduce_f16_inplace}
+            end
 
-      args = [
-        x_arg,
-        resolve_buf(s.w_id, @arg_read, ctx),
-        resolve_buf(s.s_id, @arg_read, ctx),
-        if(s.b_id, do: resolve_buf(s.b_id, @arg_read, ctx), else: null_arg()),
-        res_arg,
-        out_arg
-      ]
+          part_args = [
+            x_arg,
+            resolve_buf(s.w_id, @arg_read, ctx),
+            resolve_buf(s.s_id, @arg_read, ctx),
+            resolve_buf(s.b_id, @arg_read, ctx),
+            part_w
+          ]
 
-      params =
-        <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
-          u32!(s.group_size)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
-          bool_u32(has_res?)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+          part_params =
+            <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32,
+              u32!(k)::unsigned-little-32, 64::unsigned-little-32, 1::unsigned-little-32,
+              0::unsigned-little-32, u32!(sk)::unsigned-little-32, 0::unsigned-little-32>>
 
-      if has_res? do
-        [
-          pack_cmd(
-            kid,
-            kid_inpl,
-            4,
-            5,
-            @flag_null_alias_a_on_inpl,
-            grid,
-            tg,
-            args,
-            params
-          )
-        ]
-      else
-        [pack_cmd(kid, @no_inplace, @no_alias, @no_alias, 0, grid, tg, args, params)]
+          part_cmd =
+            pack_cmd(
+              part_kid,
+              @no_inplace,
+              @no_alias,
+              @no_alias,
+              0,
+              {ceil_div(n, 64), ceil_div(m, 64), sk},
+              {32, 4, 1},
+              part_args,
+              part_params
+            )
+
+          total_elems = u32!(m * n)
+          red_gx = ceil_div(ceil_div(total_elems, 4), 256)
+          red_args = [part_r, res_arg, out_arg]
+
+          red_params =
+            <<total_elems::unsigned-little-32, u32!(sk)::unsigned-little-32,
+              bool_u32(has_res?)::unsigned-little-32, 0::unsigned-little-32,
+              0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+              0::unsigned-little-32>>
+
+          red_cmd =
+            if has_res? do
+              pack_cmd(
+                red_kid,
+                red_inpl,
+                1,
+                2,
+                @flag_null_alias_a_on_inpl,
+                {red_gx, 1, 1},
+                {256, 1, 1},
+                red_args,
+                red_params
+              )
+            else
+              pack_cmd(
+                red_kid,
+                @no_inplace,
+                @no_alias,
+                @no_alias,
+                0,
+                {red_gx, 1, 1},
+                {256, 1, 1},
+                red_args,
+                red_params
+              )
+            end
+
+          [part_cmd, red_cmd]
+
+        _ ->
+          staged_aligned8? =
+            x_aligned8? and rem(arg_offset(out_arg), 8) == 0 and
+              (not has_res? or rem(arg_offset(res_arg), 8) == 0)
+
+          {kid, kid_inpl, grid, tg} =
+            select_qmm_kernel(
+              s.type,
+              s.bits,
+              m,
+              n,
+              k,
+              s.group_size,
+              s.has_bias?,
+              x_aligned8?,
+              staged_aligned8?,
+              ctx.staged_w4_ok?
+            )
+
+          if m > 8 do
+            _ = i32_nonneg!(m)
+            _ = i32_nonneg!(n)
+            _ = i32_nonneg!(k)
+          end
+
+          args = [
+            x_arg,
+            resolve_buf(s.w_id, @arg_read, ctx),
+            resolve_buf(s.s_id, @arg_read, ctx),
+            if(s.b_id, do: resolve_buf(s.b_id, @arg_read, ctx), else: null_arg()),
+            res_arg,
+            out_arg
+          ]
+
+          params =
+            <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32,
+              u32!(k)::unsigned-little-32, u32!(s.group_size)::unsigned-little-32,
+              bool_u32(s.has_bias?)::unsigned-little-32, bool_u32(has_res?)::unsigned-little-32,
+              0::unsigned-little-32, 0::unsigned-little-32>>
+
+          if has_res? do
+            [
+              pack_cmd(
+                kid,
+                kid_inpl,
+                4,
+                5,
+                @flag_null_alias_a_on_inpl,
+                grid,
+                tg,
+                args,
+                params
+              )
+            ]
+          else
+            [pack_cmd(kid, @no_inplace, @no_alias, @no_alias, 0, grid, tg, args, params)]
+          end
       end
     end
   end
@@ -2133,6 +2400,170 @@ defmodule DarkFlameMaster.Metal4Plan do
           @no_alias,
           0,
           {gx, 1, 1},
+          {128, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
+  end
+
+  defp encode_op({:qmm_shortk8_gmix, s}, ctx) do
+    n_out = eval_dim(s.n_out, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    g = eval_dim(s.g, ctx.dims)
+
+    if n_out <= 0 or k <= 0 or g <= 0 do
+      []
+    else
+      kid =
+        case s.type do
+          {:bf, 16} -> @k_qmm_w4_gemv_shortk8_gmix_bf16
+          {:f, 16} -> @k_qmm_w4_gemv_shortk8_gmix_f16
+        end
+
+      w_arg = resolve_buf(s.w_id, @arg_read, ctx)
+
+      if rem(arg_offset(w_arg), 16) != 0 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      flags =
+        bit(s.pro_silu?, 0) |||
+          bit(s.out_mean?, 1) |||
+          bit(s.round_inter?, 2)
+
+      pro_div_u32 = if s.pro_silu?, do: u32!(s.pro_div_bits), else: 0
+      out_div_u32 = if s.out_mean?, do: f32_bits(g * 1.0), else: 0
+      ch_per_tg = if g == 4, do: 4, else: 16
+      gx = ceil_div(n_out, ch_per_tg)
+
+      args = [
+        resolve_buf(s.x_id, @arg_read, ctx),
+        w_arg,
+        resolve_buf(s.s_id, @arg_read, ctx),
+        if(s.has_bias?, do: resolve_buf(s.b_id, @arg_read, ctx), else: null_arg()),
+        resolve_buf(s.aux_id, @arg_read, ctx),
+        resolve_buf(s.out_id, @arg_write, ctx)
+      ]
+
+      params =
+        <<u32!(n_out)::unsigned-little-32, u32!(k)::unsigned-little-32,
+          u32!(g)::unsigned-little-32, u32!(s.x_off)::unsigned-little-32,
+          bool_u32(s.has_bias?)::unsigned-little-32, u32!(flags)::unsigned-little-32,
+          pro_div_u32::unsigned-little-32, out_div_u32::unsigned-little-32>>
+
+      [
+        pack_cmd(
+          kid,
+          @no_inplace,
+          @no_alias,
+          @no_alias,
+          0,
+          {gx, 1, 1},
+          {128, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
+  end
+
+  defp encode_op({:gated_group_mean, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    g = eval_dim(s.g, ctx.dims)
+    d = eval_dim(s.d, ctx.dims)
+
+    if m <= 0 or g <= 0 or d <= 0 do
+      []
+    else
+      kid =
+        case s.type do
+          {:bf, 16} -> @k_gated_group_mean_bf16
+          {:f, 16} -> @k_gated_group_mean_f16
+          {:f, 32} -> @k_gated_group_mean_f32
+        end
+
+      flags = bit(s.round_inter?, 0) ||| bit(s.out_mean?, 1)
+      out_div_u32 = if s.out_mean?, do: f32_bits(g * 1.0), else: 0
+      gx = ceil_div(ceil_div(d, 4), 128)
+      gy = min(m, 65_535)
+
+      args = [
+        resolve_buf(s.w_id, @arg_read, ctx),
+        resolve_buf(s.x_id, @arg_read, ctx),
+        resolve_buf(s.out_id, @arg_write, ctx)
+      ]
+
+      params =
+        <<u32!(m)::unsigned-little-32, u32!(g)::unsigned-little-32, u32!(d)::unsigned-little-32,
+          u32!(flags)::unsigned-little-32, out_div_u32::unsigned-little-32, 0::unsigned-little-32,
+          0::unsigned-little-32, 0::unsigned-little-32>>
+
+      [
+        pack_cmd(
+          kid,
+          @no_inplace,
+          @no_alias,
+          @no_alias,
+          0,
+          {gx, gy, 1},
+          {128, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
+  end
+
+  defp encode_op({:bcast_gated_add, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    g = eval_dim(s.g, ctx.dims)
+    d = eval_dim(s.d, ctx.dims)
+
+    if m <= 0 or g <= 0 or d <= 0 do
+      []
+    else
+      {kid, kid_inpl} =
+        case s.type do
+          {:bf, 16} -> {@k_bcast_gated_add_bf16, @k_bcast_gated_add_bf16_inplace}
+          {:f, 16} -> {@k_bcast_gated_add_f16, @k_bcast_gated_add_f16_inplace}
+          {:f, 32} -> {@k_bcast_gated_add_f32, @k_bcast_gated_add_f32_inplace}
+        end
+
+      {sdiv_u32, smul_u32} =
+        if s.act_mode == 1 do
+          {f32_bits(s.scale_div), f32_bits(s.scale_mul)}
+        else
+          {0, 0}
+        end
+
+      flags = bit(s.round_act?, 0)
+      gx = ceil_div(ceil_div(d, 4), 128)
+      gy = min(m, 65_535)
+
+      args = [
+        resolve_buf(s.base_id, @arg_read, ctx),
+        resolve_buf(s.src_id, @arg_read, ctx),
+        resolve_buf(s.scale_id, @arg_read, ctx),
+        resolve_buf(s.out_id, @arg_rw, ctx)
+      ]
+
+      params =
+        <<u32!(m)::unsigned-little-32, u32!(g)::unsigned-little-32, u32!(d)::unsigned-little-32,
+          u32!(s.s_stride)::unsigned-little-32, u32!(s.s_off)::unsigned-little-32,
+          u32!(s.act_mode)::unsigned-little-32, sdiv_u32::unsigned-little-32,
+          smul_u32::unsigned-little-32, u32!(flags)::unsigned-little-32, 0::unsigned-little-32,
+          0::unsigned-little-32, 0::unsigned-little-32>>
+
+      [
+        pack_cmd(
+          kid,
+          kid_inpl,
+          0,
+          3,
+          @flag_null_alias_a_on_inpl,
+          {gx, gy, 1},
           {128, 1, 1},
           args,
           params
@@ -2391,6 +2822,8 @@ defmodule DarkFlameMaster.Metal4Plan do
 
       has_res? = s.res_id != nil
       can_inplace? = has_res? and s.res_type == s.type
+      rg_flags = pack_res_gate_flags(s)
+      has_rg? = Map.get(s, :res_gate_mode, :none) != :none
       gx = ceil_div(ceil_div(d, 4), 128)
       gy = min(m_outer, 65_535)
 
@@ -2398,14 +2831,15 @@ defmodule DarkFlameMaster.Metal4Plan do
         if(k > 0, do: resolve_buf(s.x_id, @arg_read, ctx), else: null_arg()),
         if(k > 0, do: resolve_buf(s.w_id, @arg_read, ctx), else: null_arg()),
         if(has_res?, do: resolve_buf(s.res_id, @arg_read, ctx), else: null_arg()),
-        resolve_buf(s.out_id, if(can_inplace?, do: @arg_rw, else: @arg_write), ctx)
+        resolve_buf(s.out_id, if(can_inplace?, do: @arg_rw, else: @arg_write), ctx),
+        if(has_rg?, do: resolve_buf(s.res_gate_id, @arg_read, ctx), else: null_arg())
       ]
 
       params =
         <<u32!(m_outer)::unsigned-little-32, u32!(k)::unsigned-little-32,
           u32!(d)::unsigned-little-32, u32!(s.x_dtype)::unsigned-little-32,
           u32!(s.w_dtype)::unsigned-little-32, u32!(s.res_dtype)::unsigned-little-32,
-          bool_u32(has_res?)::unsigned-little-32, 0::unsigned-little-32>>
+          bool_u32(has_res?)::unsigned-little-32, u32!(rg_flags)::unsigned-little-32>>
 
       if can_inplace? do
         [
@@ -3592,9 +4026,11 @@ defmodule DarkFlameMaster.Metal4Plan do
         resolve_buf(s.out_id, @arg_rw, ctx)
       ]
 
+      div_bits = if s.op == 10, do: u32!(s.div_bits), else: 0
+
       params =
-        <<u32!(tot)::unsigned-little-32, u32!(s.op)::unsigned-little-32, 0::unsigned-little-32,
-          0::unsigned-little-32>>
+        <<u32!(tot)::unsigned-little-32, u32!(s.op)::unsigned-little-32,
+          div_bits::unsigned-little-32, 0::unsigned-little-32>>
 
       gx = ceil_div(tot, 256)
 
@@ -4238,6 +4674,8 @@ defmodule DarkFlameMaster.Metal4Plan do
         has_res? = s.res_id != nil
         epilogue = if has_res?, do: 1, else: 0
         can_inpl? = has_res? and s.res_type == s.type
+        rg_flags = pack_res_gate_flags(s)
+        has_rg? = Map.get(s, :res_gate_mode, :none) != :none
         w_dtype = s.w_dtype
         res_dtype = if has_res?, do: cast_type_code(s.res_type), else: cast_type_code(s.type)
 
@@ -4257,7 +4695,8 @@ defmodule DarkFlameMaster.Metal4Plan do
           resolve_buf(s.rhs_idx_id, @arg_read, ctx),
           resolve_buf(s.w_route_id, @arg_read, ctx),
           if(has_res?, do: resolve_buf(s.res_id, @arg_read, ctx), else: null_arg()),
-          resolve_buf(s.out_id, if(can_inpl?, do: @arg_rw, else: @arg_write), ctx)
+          resolve_buf(s.out_id, if(can_inpl?, do: @arg_rw, else: @arg_write), ctx),
+          if(has_rg?, do: resolve_buf(s.res_gate_id, @arg_read, ctx), else: null_arg())
         ]
 
         params =
@@ -4266,7 +4705,7 @@ defmodule DarkFlameMaster.Metal4Plan do
             bool_u32(s.has_bias?)::unsigned-little-32,
             bool_u32(s.idx_is_s32?)::unsigned-little-32, u32!(w_dtype)::unsigned-little-32,
             u32!(res_dtype)::unsigned-little-32, u32!(epilogue)::unsigned-little-32,
-            u32!(lanes_per_row)::unsigned-little-32, 0::unsigned-little-32>>
+            u32!(lanes_per_row)::unsigned-little-32, u32!(rg_flags)::unsigned-little-32>>
 
         [
           pack_cmd(
@@ -4576,7 +5015,7 @@ defmodule DarkFlameMaster.Metal4Plan do
 
       cond do
         eff_k < 128 -> 1
-        b * s.h_kv * s_q <= 4 -> min(32, max(2, div(eff_k, 64)))
+        b * s.h_kv * s_q <= 4 -> min(16, max(2, div(eff_k, 128)))
         true -> min(16, max(2, div(eff_k, 128)))
       end
     end
@@ -4860,15 +5299,14 @@ defmodule DarkFlameMaster.Metal4Plan do
         {kid, inpl, {ceil_div(n, rows_per_tg), 1, 1}, {128, 1, 1}}
 
       staged_w4_ok? and bits == 4 and type in [{:bf, 16}, {:f, 16}] and group_size == 64 and
-        has_bias? and k > 0 and staged_aligned8? and n >= 64 and rem(n, 64) == 0 and
-          rem(k, 64) == 0 ->
+        has_bias? and k > 0 and staged_aligned8? and n >= 1 and rem(k, 64) == 0 ->
         {kid, inpl} =
           case type do
             {:bf, 16} -> {@k_qmm_w4_nax_staged64_bf16, @k_qmm_w4_nax_staged64_bf16_inplace}
             {:f, 16} -> {@k_qmm_w4_nax_staged64_f16, @k_qmm_w4_nax_staged64_f16_inplace}
           end
 
-        {kid, inpl, {div(n, 64), ceil_div(m, 64), 1}, {32, 4, 1}}
+        {kid, inpl, {ceil_div(n, 64), ceil_div(m, 64), 1}, {32, 4, 1}}
 
       true ->
         {kid, inpl, bm, bn} =
@@ -5120,6 +5558,43 @@ defmodule DarkFlameMaster.Metal4Plan do
 
   defp bit(true, shift), do: 1 <<< shift
   defp bit(false, _shift), do: 0
+
+  defp pack_res_gate_flags(s) do
+    rg_mode =
+      case Map.get(s, :res_gate_mode, :none) do
+        :none -> 0
+        :mul -> 1
+        :sigmoid_mul -> 2
+      end
+
+    round_acc? = Map.get(s, :res_round_acc?, false)
+
+    if round_acc? and is_nil(s.res_id) do
+      throw(:metal4_encode_unsupported)
+    end
+
+    base_flags =
+      if rg_mode == 0 do
+        0
+      else
+        if is_nil(s.res_id) or is_nil(Map.get(s, :res_gate_id)) do
+          throw(:metal4_encode_unsupported)
+        end
+
+        rg_dt = cast_type_code(Map.get(s, :res_gate_type))
+
+        if rg_dt not in [0, 1, 2] do
+          throw(:metal4_encode_unsupported)
+        end
+
+        rg_mode |||
+          bit(Map.get(s, :res_gate_bcast?, false), 2) |||
+          rg_dt <<< 3 |||
+          bit(Map.get(s, :res_gate_round?, false), 5)
+      end
+
+    base_flags ||| bit(round_acc?, 6)
+  end
 
   @f32_max 3.4028234663852886e38
   @f16_max 65504.0

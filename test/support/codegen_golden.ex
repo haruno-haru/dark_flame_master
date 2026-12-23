@@ -302,6 +302,27 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden.Fixtures do
     Nx.add(combined, residual)
   end
 
+  defn moe_router_and_gather_qmm_f32_combine(x, router_w, gate_w4, up_w4, down_w8, residual) do
+    logits = Nx.dot(x, router_w)
+    {top_vals, top_idx} = Nx.top_k(logits, k: 2)
+    weights = softmax_last(top_vals)
+    g = Quantization.gather_matmul(x, gate_w4, top_idx)
+    u = Quantization.gather_matmul(x, up_w4, top_idx)
+    mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+    out_experts = Quantization.gather_matmul(mid, down_w8, top_idx)
+
+    combined =
+      Nx.sum(
+        Nx.multiply(
+          Nx.as_type(out_experts, :f32),
+          Nx.reshape(Nx.as_type(weights, :f32), {Nx.axis_size(x, 0), 2, 1})
+        ),
+        axes: [1]
+      )
+
+    Nx.as_type(Nx.add(combined, Nx.as_type(residual, :f32)), :f16)
+  end
+
   ## Qwen3 prefill, decode, and lm_head graphs
 
   defnp qwen3_prefill_body(
@@ -900,7 +921,7 @@ defmodule DarkFlameMaster.TestSupport.CodegenGolden do
       },
       %{
         id: :moe_router_and_gather_qmm_prefill,
-        fun: &Fixtures.moe_router_and_gather_qmm/6,
+        fun: &Fixtures.moe_router_and_gather_qmm_f32_combine/6,
         args: [
           Nx.template({64, 256}, :f16),
           Nx.template({256, 8}, :f16),

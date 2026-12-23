@@ -218,6 +218,13 @@ static void dfm_elem_unary_impl(
         }
         case 8u: r = fabs(v); break;
         case 9u: r = sqrt(v); break;
+        case 10u: {
+            float dv = float(T(as_type<float>(p.pad0)));
+            float sc = float(T(v / dv));
+            float sg = float(T(1.0f / (1.0f + exp(-sc))));
+            r = sc * sg;
+            break;
+        }
         default: r = v; break;
     }
     out[gid] = T(r);
@@ -244,6 +251,301 @@ kernel void dfm_m4_elem_unary_##SFX##_inplace(                                  
 DEFINE_ELEM_UNARY(bf16, bfloat)
 DEFINE_ELEM_UNARY(f16,  half)
 DEFINE_ELEM_UNARY(f32,  float)
+
+/* =========================================================================
+ * Gated Group Mean: out[m, d] = mean_g(sigmoid(w[m, g, d]) * x[m, g, d])
+ * ========================================================================= */
+
+template <typename T>
+static void dfm_gated_group_mean_impl(
+    const device T *w_in,
+    const device T *x_in,
+    device T *out,
+    constant GatedGroupMeanParams &p,
+    uint2 tgid,
+    uint2 grid_sz,
+    uint tid
+) {
+    uint col = (tgid.x * 128u + tid) * 4u;
+    uint D = p.D;
+    if (col >= D) return;
+
+    uint M = p.M;
+    uint G = p.G;
+    bool round_inter = (p.flags & 1u) != 0u;
+    bool out_mean = (p.flags & 2u) != 0u;
+    float out_div = out_mean ? float(T(as_type<float>(p.out_div_bits))) : 1.0f;
+
+    ulong align_mask = ulong(sizeof(T) * 4u) - 1ul;
+    bool vec_ok = ((D & 3u) == 0u) && (col + 4u <= D) &&
+                  ((ulong(w_in) & align_mask) == 0ul) &&
+                  ((ulong(x_in) & align_mask) == 0ul) &&
+                  ((ulong(out) & align_mask) == 0ul);
+    using Vec4 = vec<T, 4>;
+
+    for (ulong m = ulong(tgid.y); m < ulong(M); m += ulong(grid_sz.y)) {
+        ulong base_g = m * ulong(G) * ulong(D) + ulong(col);
+        ulong o_off = m * ulong(D) + ulong(col);
+        if (vec_ok) {
+            float4 acc = float4(0.0f);
+            for (uint g = 0u; g < G; g++) {
+                ulong off = base_g + ulong(g) * ulong(D);
+                float4 wv = float4(*reinterpret_cast<const device Vec4 *>(w_in + off));
+                float4 xv = float4(*reinterpret_cast<const device Vec4 *>(x_in + off));
+                float4 sv = float4(1.0f) / (float4(1.0f) + exp(-wv));
+                if (round_inter) {
+                    sv = float4(Vec4(sv));
+                    float4 pv = float4(Vec4(sv * xv));
+                    acc += pv;
+                } else {
+                    acc = fma(sv, xv, acc);
+                }
+            }
+            if (out_mean) {
+                if (round_inter) acc = float4(Vec4(acc));
+                acc = acc / out_div;
+            }
+            *reinterpret_cast<device Vec4 *>(out + o_off) = Vec4(acc);
+        } else {
+            for (uint j = 0u; j < 4u; j++) {
+                uint c = col + j;
+                if (c < D) {
+                    float acc = 0.0f;
+                    for (uint g = 0u; g < G; g++) {
+                        ulong off = base_g + ulong(g) * ulong(D) + ulong(j);
+                        float wv = float(w_in[off]);
+                        float xv = float(x_in[off]);
+                        float sv = 1.0f / (1.0f + exp(-wv));
+                        if (round_inter) {
+                            sv = float(T(sv));
+                            acc += float(T(sv * xv));
+                        } else {
+                            acc = fma(sv, xv, acc);
+                        }
+                    }
+                    if (out_mean) {
+                        if (round_inter) acc = float(T(acc));
+                        acc = acc / out_div;
+                    }
+                    out[o_off + ulong(j)] = T(acc);
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_GATED_GROUP_MEAN(SFX, T)                                                   \
+kernel void dfm_m4_gated_group_mean_##SFX(                                                \
+    const device T *w_in [[buffer(0)]],                                                   \
+    const device T *x_in [[buffer(1)]],                                                   \
+    device T *out [[buffer(2)]],                                                          \
+    constant GatedGroupMeanParams &p [[buffer(3)]],                                       \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint2 grid_sz [[threadgroups_per_grid]],                                              \
+    uint tid [[thread_index_in_threadgroup]]                                              \
+) {                                                                                       \
+    dfm_gated_group_mean_impl<T>(w_in, x_in, out, p, tgid, grid_sz, tid);                 \
+}
+
+DEFINE_GATED_GROUP_MEAN(bf16, bfloat)
+DEFINE_GATED_GROUP_MEAN(f16,  half)
+DEFINE_GATED_GROUP_MEAN(f32,  float)
+
+/* =========================================================================
+ * Broadcast Gated Residual Add: out[m, g, d] = base[m, g, d] + src[m, d] * act(s[m, off+g])
+ * ========================================================================= */
+
+template <typename T, bool INPLACE>
+static void dfm_bcast_gated_add_impl(
+    const device T *base,
+    const device T *src,
+    const device T *scale_src,
+    device T *out,
+    constant BcastGatedAddParams &p,
+    uint2 tgid,
+    uint2 grid_sz,
+    uint tid
+) {
+    uint col = (tgid.x * 128u + tid) * 4u;
+    uint D = p.D;
+    if (col >= D) return;
+
+    uint M = p.M;
+    uint G = p.G;
+    uint s_stride = p.s_stride;
+    uint s_off = p.s_off;
+    uint act_mode = p.act_mode;
+    bool round_act = (p.flags & 1u) != 0u;
+    float s_div = (act_mode == 1u)
+        ? (round_act ? float(T(as_type<float>(p.scale_div_bits))) : as_type<float>(p.scale_div_bits))
+        : 1.0f;
+    float s_mul = (act_mode == 1u)
+        ? (round_act ? float(T(as_type<float>(p.scale_mul_bits))) : as_type<float>(p.scale_mul_bits))
+        : 1.0f;
+
+    ulong align_mask = ulong(sizeof(T) * 4u) - 1ul;
+    bool vec_ok = ((D & 3u) == 0u) && (col + 4u <= D) &&
+                  ((ulong(src) & align_mask) == 0ul) &&
+                  ((ulong(out) & align_mask) == 0ul) &&
+                  (INPLACE || ((ulong(base) & align_mask) == 0ul));
+    using Vec4 = vec<T, 4>;
+
+    for (ulong m = ulong(tgid.y); m < ulong(M); m += ulong(grid_sz.y)) {
+        ulong s_base = m * ulong(s_stride) + ulong(s_off);
+        ulong src_off = m * ulong(D) + ulong(col);
+        ulong bg_base = m * ulong(G) * ulong(D) + ulong(col);
+
+        if (vec_ok) {
+            float4 sv = float4(*reinterpret_cast<const device Vec4 *>(src + src_off));
+            for (uint g = 0u; g < G; g++) {
+                float gv = float(scale_src[s_base + ulong(g)]);
+                if (act_mode == 1u) {
+                    float sc = round_act ? float(T(gv / s_div)) : (gv / s_div);
+                    float sg = 1.0f / (1.0f + exp(-sc));
+                    if (round_act) sg = float(T(sg));
+                    gv = s_mul * sg;
+                    if (round_act) gv = float(T(gv));
+                }
+                ulong off = bg_base + ulong(g) * ulong(D);
+                float4 bv = INPLACE
+                    ? float4(*reinterpret_cast<const device Vec4 *>(out + off))
+                    : float4(*reinterpret_cast<const device Vec4 *>(base + off));
+                float4 prod = round_act ? float4(Vec4(sv * gv)) : (sv * gv);
+                *reinterpret_cast<device Vec4 *>(out + off) = Vec4(bv + prod);
+            }
+        } else {
+            for (uint g = 0u; g < G; g++) {
+                float gv = float(scale_src[s_base + ulong(g)]);
+                if (act_mode == 1u) {
+                    float sc = round_act ? float(T(gv / s_div)) : (gv / s_div);
+                    float sg = 1.0f / (1.0f + exp(-sc));
+                    if (round_act) sg = float(T(sg));
+                    gv = s_mul * sg;
+                    if (round_act) gv = float(T(gv));
+                }
+                ulong off = bg_base + ulong(g) * ulong(D);
+                for (uint j = 0u; j < 4u; j++) {
+                    if (col + j < D) {
+                        float sv = float(src[src_off + ulong(j)]);
+                        float bv = INPLACE ? float(out[off + ulong(j)]) : float(base[off + ulong(j)]);
+                        float prod = round_act ? float(T(sv * gv)) : (sv * gv);
+                        out[off + ulong(j)] = T(bv + prod);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_BCAST_GATED_ADD(SFX, T)                                                    \
+kernel void dfm_m4_bcast_gated_add_##SFX(                                                 \
+    const device T *base [[buffer(0)]],                                                   \
+    const device T *src [[buffer(1)]],                                                    \
+    const device T *scale_src [[buffer(2)]],                                              \
+    device T *out [[buffer(3)]],                                                          \
+    constant BcastGatedAddParams &p [[buffer(4)]],                                        \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint2 grid_sz [[threadgroups_per_grid]],                                              \
+    uint tid [[thread_index_in_threadgroup]]                                              \
+) {                                                                                       \
+    dfm_bcast_gated_add_impl<T, false>(base, src, scale_src, out, p, tgid, grid_sz, tid); \
+}                                                                                         \
+kernel void dfm_m4_bcast_gated_add_##SFX##_inplace(                                       \
+    const device T *base [[buffer(0)]],                                                   \
+    const device T *src [[buffer(1)]],                                                    \
+    const device T *scale_src [[buffer(2)]],                                              \
+    device T *out [[buffer(3)]],                                                          \
+    constant BcastGatedAddParams &p [[buffer(4)]],                                        \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint2 grid_sz [[threadgroups_per_grid]],                                              \
+    uint tid [[thread_index_in_threadgroup]]                                              \
+) {                                                                                       \
+    dfm_bcast_gated_add_impl<T, true>(base, src, scale_src, out, p, tgid, grid_sz, tid);  \
+}
+
+DEFINE_BCAST_GATED_ADD(bf16, bfloat)
+DEFINE_BCAST_GATED_ADD(f16,  half)
+DEFINE_BCAST_GATED_ADD(f32,  float)
+
+/* =========================================================================
+ * Split-K Partial Reduction: out[i] = T(sum_{s=0..split_k-1} part[s, i] (+ res[i]))
+ * ========================================================================= */
+
+template <typename T, bool INPLACE>
+static void dfm_splitk_reduce_impl(
+    const device float *part,
+    const device T *res,
+    device T *out,
+    constant SplitkReduceParams &p,
+    uint gid
+) {
+    uint total = p.total_elems;
+    uint sk = p.split_k;
+    ulong idx = ulong(gid) * 4ul;
+    if (idx >= ulong(total)) return;
+
+    bool has_res = INPLACE || (p.epilogue == 1u);
+    bool vec_ok = ((total & 3u) == 0u) && (idx + 4ul <= ulong(total)) &&
+                  ((ulong(part) & 15ul) == 0ul) &&
+                  ((ulong(out) & 7ul) == 0ul) &&
+                  (!has_res || INPLACE || ((ulong(res) & 7ul) == 0ul));
+    using Vec4 = vec<T, 4>;
+
+    if (vec_ok) {
+        float4 acc = float4(0.0f);
+        ulong tot4 = ulong(total) >> 2;
+        ulong i4 = idx >> 2;
+        const device float4 *p4 = reinterpret_cast<const device float4 *>(part);
+        for (uint s = 0u; s < sk; s++) {
+            acc += p4[ulong(s) * tot4 + i4];
+        }
+        if constexpr (INPLACE) {
+            acc += float4(*reinterpret_cast<const device Vec4 *>(out + idx));
+        } else if (has_res) {
+            acc += float4(*reinterpret_cast<const device Vec4 *>(res + idx));
+        }
+        *reinterpret_cast<device Vec4 *>(out + idx) = Vec4(acc);
+    } else {
+        for (uint j = 0u; j < 4u; j++) {
+            ulong c = idx + ulong(j);
+            if (c < ulong(total)) {
+                float acc = 0.0f;
+                for (uint s = 0u; s < sk; s++) {
+                    acc += part[ulong(s) * ulong(total) + c];
+                }
+                if constexpr (INPLACE) {
+                    acc += float(out[c]);
+                } else if (has_res) {
+                    acc += float(res[c]);
+                }
+                out[c] = T(acc);
+            }
+        }
+    }
+}
+
+#define DEFINE_SPLITK_REDUCE(SFX, T)                                                      \
+kernel void dfm_m4_splitk_reduce_##SFX(                                                   \
+    const device float *part [[buffer(0)]],                                               \
+    const device T *res [[buffer(1)]],                                                    \
+    device T *out [[buffer(2)]],                                                          \
+    constant SplitkReduceParams &p [[buffer(3)]],                                         \
+    uint gid [[thread_position_in_grid]]                                                  \
+) {                                                                                       \
+    dfm_splitk_reduce_impl<T, false>(part, res, out, p, gid);                             \
+}                                                                                         \
+kernel void dfm_m4_splitk_reduce_##SFX##_inplace(                                         \
+    const device float *part [[buffer(0)]],                                               \
+    const device T *res [[buffer(1)]],                                                    \
+    device T *out [[buffer(2)]],                                                          \
+    constant SplitkReduceParams &p [[buffer(3)]],                                         \
+    uint gid [[thread_position_in_grid]]                                                  \
+) {                                                                                       \
+    dfm_splitk_reduce_impl<T, true>(part, res, out, p, gid);                              \
+}
+
+DEFINE_SPLITK_REDUCE(bf16, bfloat)
+DEFINE_SPLITK_REDUCE(f16,  half)
 
 static inline bfloat dfm_i64_to_bf16(long v) {
     if (v == 0L) return bfloat(0.0f);

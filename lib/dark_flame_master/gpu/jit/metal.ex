@@ -26,7 +26,7 @@ defmodule DarkFlameMaster.GPU.JIT.Metal do
   @impl true
   @spec toolchain_id(map()) :: binary()
   def toolchain_id(device_info) when is_map(device_info) do
-    bridge_abi = device_info |> Map.get(:bridge_abi, 12) |> to_string()
+    bridge_abi = device_info |> Map.get(:bridge_abi, 13) |> to_string()
     jit_lang = device_info |> Map.get(:jit_lang, 400) |> to_string()
     device_name = device_info |> Map.get(:device_name, "") |> to_string()
     gpu_arch = device_info |> Map.get(:gpu_arch, "") |> to_string()

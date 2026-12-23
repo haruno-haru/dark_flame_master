@@ -531,31 +531,44 @@ static void dfm_gated_delta_step_impl(
     float dt_b = decay_from_a ? float(dt_bias[hv_idx]) : 0.0f;
 
     /* Coalesced float4 fast path for Dk == 128 unmasked decode (128-bit/lane, 4 cache lines/SG). */
-    if (Dk == 128u && !has_mask && !norm_qk && ((ulong(st_ptr) & 15ul) == 0ul)) {
+    if (Dk == 128u && !has_mask && ((ulong(st_ptr) & 15ul) == 0ul)) {
         device float4 *st4 = reinterpret_cast<device float4 *>(st_ptr);
         float4 sv = st4[lid];
         uint s_off = lid * 4u;
+        float qk_rms_eps = norm_qk ? as_type<float>(p.qk_rms_eps_bits) : 0.0f;
+        float q_scale = norm_qk ? as_type<float>(p.q_scale_bits) : 1.0f;
+        float k_scale = norm_qk ? as_type<float>(p.k_scale_bits) : 1.0f;
+        constexpr float inv_dk_128 = 1.0f / 128.0f;
 
         for (uint t = 0u; t < T_len; t++) {
             float gt = 0.0f;
             float bt = 0.0f;
             if (lid == 0u) {
-                gt = dfm_gd_compute_g_pre<T>(g_or_a, gb_idx, neg_exp_alog, dt_b, decay_from_a);
+                gt = dfm_gd_compute_g_pre<T>(g_or_a, gb_idx, alog_f, dt_b, decay_from_a);
                 bt = dfm_gd_compute_beta<T>(beta_or_b, gb_idx, beta_from_b, beta_is_f32);
             }
             gt = simd_broadcast(gt, 0);
             bt = simd_broadcast(bt, 0);
 
-            float k0 = float(k_p[s_off + 0u]);
-            float k1 = float(k_p[s_off + 1u]);
-            float k2 = float(k_p[s_off + 2u]);
-            float k3 = float(k_p[s_off + 3u]);
+            float4 kv = float4(
+                float(k_p[s_off + 0u]),
+                float(k_p[s_off + 1u]),
+                float(k_p[s_off + 2u]),
+                float(k_p[s_off + 3u])
+            );
+            if (norm_qk) {
+                float k_sq = dot(kv, kv);
+                k_sq += simd_shuffle_xor(k_sq, 1);
+                k_sq += simd_shuffle_xor(k_sq, 2);
+                k_sq += simd_shuffle_xor(k_sq, 4);
+                k_sq += simd_shuffle_xor(k_sq, 8);
+                k_sq += simd_shuffle_xor(k_sq, 16);
+                float k_inv_rms = rsqrt(k_sq * inv_dk_128 + qk_rms_eps);
+                kv = float4(vec<T, 4>(float4(vec<T, 4>(kv * k_inv_rms)) * k_scale));
+            }
 
             sv *= gt;
-            float kv_mem = fma(sv.x, k0, 0.0f);
-            kv_mem = fma(sv.y, k1, kv_mem);
-            kv_mem = fma(sv.z, k2, kv_mem);
-            kv_mem = fma(sv.w, k3, kv_mem);
+            float kv_mem = dot(sv, kv);
             kv_mem += simd_shuffle_xor(kv_mem, 1);
             kv_mem += simd_shuffle_xor(kv_mem, 2);
             kv_mem += simd_shuffle_xor(kv_mem, 4);
@@ -564,19 +577,25 @@ static void dfm_gated_delta_step_impl(
 
             float delta = (float(v_p[dv_idx]) - kv_mem) * bt;
 
-            float q0 = float(q_p[s_off + 0u]);
-            float q1 = float(q_p[s_off + 1u]);
-            float q2 = float(q_p[s_off + 2u]);
-            float q3 = float(q_p[s_off + 3u]);
+            float4 qv = float4(
+                float(q_p[s_off + 0u]),
+                float(q_p[s_off + 1u]),
+                float(q_p[s_off + 2u]),
+                float(q_p[s_off + 3u])
+            );
+            if (norm_qk) {
+                float q_sq = dot(qv, qv);
+                q_sq += simd_shuffle_xor(q_sq, 1);
+                q_sq += simd_shuffle_xor(q_sq, 2);
+                q_sq += simd_shuffle_xor(q_sq, 4);
+                q_sq += simd_shuffle_xor(q_sq, 8);
+                q_sq += simd_shuffle_xor(q_sq, 16);
+                float q_inv_rms = rsqrt(q_sq * inv_dk_128 + qk_rms_eps);
+                qv = float4(vec<T, 4>(float4(vec<T, 4>(qv * q_inv_rms)) * q_scale));
+            }
 
-            sv.x = fma(k0, delta, sv.x);
-            float out = fma(sv.x, q0, 0.0f);
-            sv.y = fma(k1, delta, sv.y);
-            out = fma(sv.y, q1, out);
-            sv.z = fma(k2, delta, sv.z);
-            out = fma(sv.z, q2, out);
-            sv.w = fma(k3, delta, sv.w);
-            out = fma(sv.w, q3, out);
+            sv = fma(kv, float4(delta), sv);
+            float out = dot(sv, qv);
             out += simd_shuffle_xor(out, 1);
             out += simd_shuffle_xor(out, 2);
             out += simd_shuffle_xor(out, 4);

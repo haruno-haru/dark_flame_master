@@ -719,6 +719,14 @@ disable_failed:
                 ctx->psos[k] = NULL;
             }
         }
+        for (uint32_t k = DFM_M4_K_QMM_W4_NAX_STAGED64_PART_BF16;
+             k <= DFM_M4_K_QMM_W4_NAX_STAGED64_PART_F16;
+             k++) {
+            if (ctx->psos[k] != NULL) {
+                CFRelease(ctx->psos[k]);
+                ctx->psos[k] = NULL;
+            }
+        }
         for (uint32_t k = DFM_M4_K_GATHER_QMM_W4G64_EXPERT_BF16;
              k <= DFM_M4_K_GATHER_QMM_W4G64_EXPERT_F16;
              k++) {

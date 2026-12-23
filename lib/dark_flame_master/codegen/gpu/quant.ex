@@ -1386,6 +1386,19 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
     rt = if st.residual, do: Types.mojo_dtype(st.res_type), else: xt
     ot = Types.mojo_dtype(st.type)
     res_buf = if st.residual, do: "d_#{st.residual}", else: "d_#{st.x}"
+
+    rg_mode =
+      case Map.get(st, :res_gate_mode, :none) do
+        :none -> 0
+        :mul -> 1
+        :sigmoid_mul -> 2
+      end
+
+    gt = if rg_mode != 0, do: Types.mojo_dtype(st.res_gate_type), else: xt
+    rg_buf = if rg_mode != 0, do: "d_#{st.res_gate}", else: "d_#{st.x}"
+    rg_bcast = if Map.get(st, :res_gate_bcast?, false), do: "True", else: "False"
+    rg_round = if Map.get(st, :res_gate_round?, false), do: "True", else: "False"
+    round_acc = if Map.get(st, :res_round_acc?, false), do: "True", else: "False"
     m_e = BufferPlan.to_mojo_int(st.m_outer)
     k_e = BufferPlan.to_mojo_int(st.k)
     d_e = BufferPlan.to_mojo_int(st.d)
@@ -1393,7 +1406,7 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
     gy = "min(#{m_e}, 65535)"
 
     launch =
-      "        ctx[].enqueue_function[_dfm_gpu_weighted_combine[#{xt}, #{wt}, #{rt}, #{ot}, #{has_res}]](d_#{st.x}, d_#{st.weights}, #{res_buf}, d_#{st.out_node}, Int32(#{m_e}), Int32(#{k_e}), Int32(#{d_e}), grid_dim=(#{gx}, #{gy}), block_dim=128)"
+      "        ctx[].enqueue_function[_dfm_gpu_weighted_combine[#{xt}, #{wt}, #{rt}, #{ot}, #{gt}, #{has_res}, #{rg_mode}, #{rg_bcast}, #{rg_round}, #{round_acc}]](d_#{st.x}, d_#{st.weights}, #{res_buf}, #{rg_buf}, d_#{st.out_node}, Int32(#{m_e}), Int32(#{k_e}), Int32(#{d_e}), grid_dim=(#{gx}, #{gy}), block_dim=128)"
       |> guard_launch([st.m_outer, st.d])
 
     {"", launch}

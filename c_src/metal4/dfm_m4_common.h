@@ -322,7 +322,7 @@ struct WeightedCombineParams {
     uint w_dtype;         /* 0: bf16, 1: f16, 2: f32 */
     uint res_dtype;       /* 0: bf16, 1: f16, 2: f32 */
     uint epilogue;        /* 0: no res, 1: separate res, 2: in-place res */
-    uint pad0;
+    uint res_gate_flags;  /* bits0..1:mode(0:none,1:mul,2:sigmoid_mul), bit2:bcast, bits3..4:g_dtype, bit5:round */
 };
 
 struct GatherQmmDecParams {
@@ -369,7 +369,7 @@ struct GatherQmmCombineParams {
     uint res_dtype;       /* 0: bf16, 1: f16, 2: f32 */
     uint epilogue;        /* 0: no res, 1: separate res, 2: in-place res */
     uint lanes_per_row;   /* 8, 16, or 32 */
-    uint pad0;
+    uint res_gate_flags;  /* bits0..1:mode(0:none,1:mul,2:sigmoid_mul), bit2:bcast, bits3..4:g_dtype, bit5:round */
 };
 
 struct MoeRoutePlanParams {
@@ -521,6 +521,54 @@ struct TopkSelectLargeParams {
     uint pad0;
     uint pad1;
     uint pad2;
+};
+
+struct QmmShortkGmixParams {
+    uint N_out;           /* output width D (> 0) */
+    uint K;               /* reduction dim (64 <= K <= 256, K % 64 == 0) */
+    uint G;               /* group count (1 <= G <= 8), W_rows = G * N_out */
+    uint x_off;           /* element offset into x_raw */
+    uint has_bias;        /* 0: symmetric, 1: affine */
+    uint flags;           /* bit0:PRO_SILU_DIV, bit1:OUT_MEAN, bit2:ROUND_INTERMEDIATE */
+    uint pro_div_bits;    /* f32 bits of prologue divisor when PRO_SILU_DIV */
+    uint out_div_bits;    /* f32 bits of output divisor when OUT_MEAN */
+};
+
+struct GatedGroupMeanParams {
+    uint M;
+    uint G;               /* 1 <= G <= 64 */
+    uint D;               /* > 0 */
+    uint flags;           /* bit0:ROUND_INTERMEDIATE, bit1:OUT_MEAN */
+    uint out_div_bits;    /* f32 bits of output divisor when OUT_MEAN */
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct BcastGatedAddParams {
+    uint M;
+    uint G;               /* 1 <= G <= 64 */
+    uint D;               /* > 0 */
+    uint s_stride;        /* >= s_off + G */
+    uint s_off;
+    uint act_mode;        /* 0: identity, 1: scale_mul * sigmoid(x / scale_div) */
+    uint scale_div_bits;  /* f32 bits when act_mode == 1 */
+    uint scale_mul_bits;  /* f32 bits when act_mode == 1 */
+    uint flags;           /* bit0:ROUND_ACT */
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct SplitkReduceParams {
+    uint total_elems;
+    uint split_k;         /* 2 <= split_k <= 32 */
+    uint epilogue;        /* 0: none, 1: separate res, 2: in-place */
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+    uint pad4;
 };
 
 

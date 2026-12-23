@@ -1268,3 +1268,216 @@ DEFINE_W4_GEMV_SHORTK(8,  bf16, bfloat)
 DEFINE_W4_GEMV_SHORTK(8,  f16,  half)
 DEFINE_W4_GEMV_SHORTK(16, bf16, bfloat)
 DEFINE_W4_GEMV_SHORTK(16, f16,  half)
+
+/* =========================================================================
+ * Fused Short-K W4 g64 Decode GEMV + Optional Scaled-SiLU Prologue +
+ * Sigmoid-Gated Group-Mean Epilogue (K <= 256, 1 <= G <= 8)
+ * ========================================================================= */
+
+template <typename T>
+static void dfm_qmm_w4_gemv_shortk8_gmix_impl(
+    const device T *x_raw,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device T *aux,
+    device T *out,
+    constant QmmShortkGmixParams &p,
+    threadgroup float *sm_x,
+    uint tgid_x,
+    uint tid,
+    uint sid,
+    uint lid
+) {
+    uint N_out = p.N_out;
+    uint K = p.K;
+    uint G = p.G;
+    bool has_bias = (p.has_bias != 0u);
+    bool pro_silu = (p.flags & 1u) != 0u;
+    bool out_mean = (p.flags & 2u) != 0u;
+    bool round_inter = (p.flags & 4u) != 0u;
+    float pro_div = pro_silu ? float(T(as_type<float>(p.pro_div_bits))) : 1.0f;
+    float out_div = out_mean ? float(T(as_type<float>(p.out_div_bits))) : 1.0f;
+
+    /* Load (and optionally scaled-SiLU activate) x_raw[x_off..x_off+K-1] into SMEM once. */
+    for (uint k = tid; k < K; k += 128u) {
+        float v = float(x_raw[ulong(p.x_off) + ulong(k)]);
+        if (pro_silu) {
+            float sc = float(T(v / pro_div));
+            float sg = float(T(1.0f / (1.0f + exp(-sc))));
+            v = float(T(sc * sg));
+        }
+        sm_x[k] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint num_groups = K >> 6;
+    uint k_quads = K >> 5;
+    uint k_words = K >> 3;
+
+    /* Fast 4-group-per-SG layout: 8 lanes/row x 4 groups = 32 lanes -> 1 SG produces 1 channel d! */
+    if (G == 4u) {
+        uint d = tgid_x * 4u + sid;
+        if (d >= N_out) return;
+        uint g_idx = lid >> 3;
+        uint lane = lid & 7u;
+        ulong row = ulong(g_idx) * ulong(N_out) + ulong(d);
+
+        const device uint4 *w4 = reinterpret_cast<const device uint4 *>(w_packed + row * ulong(k_words));
+        const device T *s_r = scales + row * ulong(num_groups);
+        const device T *b_r = has_bias ? (biases + row * ulong(num_groups)) : s_r;
+        const threadgroup float4 *x4 = reinterpret_cast<const threadgroup float4 *>(sm_x);
+
+        float4 acc4 = float4(0.0f);
+        if (has_bias) {
+            for (uint q = lane; q < k_quads; q += 8u) {
+                uint gq = q >> 1;
+                float sc = float(s_r[gq]);
+                float bi = float(b_r[gq]);
+                uint4 wd = w4[q];
+                uint xb = q << 3;
+                acc4 = dfm_w4_step_aff_exact(
+                    wd, sc, bi,
+                    x4[xb + 0u], x4[xb + 1u], x4[xb + 2u], x4[xb + 3u],
+                    x4[xb + 4u], x4[xb + 5u], x4[xb + 6u], x4[xb + 7u],
+                    acc4
+                );
+            }
+        } else {
+            for (uint q = lane; q < k_quads; q += 8u) {
+                uint gq = q >> 1;
+                float sc = float(s_r[gq]);
+                uint4 wd = w4[q];
+                uint xb = q << 3;
+                acc4 = dfm_w4_step_sym_exact(
+                    wd, sc,
+                    x4[xb + 0u], x4[xb + 1u], x4[xb + 2u], x4[xb + 3u],
+                    x4[xb + 4u], x4[xb + 5u], x4[xb + 6u], x4[xb + 7u],
+                    acc4
+                );
+            }
+        }
+
+        float dot_v = (acc4.x + acc4.y) + (acc4.z + acc4.w);
+        dot_v += simd_shuffle_xor(dot_v, 1);
+        dot_v += simd_shuffle_xor(dot_v, 2);
+        dot_v += simd_shuffle_xor(dot_v, 4);
+
+        float prod = 0.0f;
+        if (lane == 0u) {
+            float up_t = float(T(dot_v));
+            float sv = 1.0f / (1.0f + exp(-up_t));
+            float av = float(aux[row]);
+            if (round_inter) {
+                sv = float(T(sv));
+                prod = float(T(sv * av));
+            } else {
+                prod = sv * av;
+            }
+        }
+        /* Reduce across the 4 groups (lanes 0, 8, 16, 24) in registers with zero barriers. */
+        prod += simd_shuffle_xor(prod, 8);
+        prod += simd_shuffle_xor(prod, 16);
+
+        if (lid == 0u) {
+            float res_v = prod;
+            if (out_mean) {
+                if (round_inter) res_v = float(T(res_v));
+                res_v = res_v / out_div;
+            }
+            out[d] = T(res_v);
+        }
+        return;
+    }
+
+    /* General path for arbitrary 1 <= G <= 8: 4 channels/SG (16 channels/TG), 8 lanes/channel. */
+    uint ch_in_sg = lid >> 3;
+    uint lane = lid & 7u;
+    uint d = tgid_x * 16u + sid * 4u + ch_in_sg;
+    if (d >= N_out) return;
+
+    const threadgroup float4 *x4 = reinterpret_cast<const threadgroup float4 *>(sm_x);
+    float sum_g = 0.0f;
+    for (uint g_idx = 0u; g_idx < G; g_idx++) {
+        ulong row = ulong(g_idx) * ulong(N_out) + ulong(d);
+        const device uint4 *w4 = reinterpret_cast<const device uint4 *>(w_packed + row * ulong(k_words));
+        const device T *s_r = scales + row * ulong(num_groups);
+        const device T *b_r = has_bias ? (biases + row * ulong(num_groups)) : s_r;
+
+        float4 acc4 = float4(0.0f);
+        if (has_bias) {
+            for (uint q = lane; q < k_quads; q += 8u) {
+                uint gq = q >> 1;
+                float sc = float(s_r[gq]);
+                float bi = float(b_r[gq]);
+                uint4 wd = w4[q];
+                uint xb = q << 3;
+                acc4 = dfm_w4_step_aff_exact(
+                    wd, sc, bi,
+                    x4[xb + 0u], x4[xb + 1u], x4[xb + 2u], x4[xb + 3u],
+                    x4[xb + 4u], x4[xb + 5u], x4[xb + 6u], x4[xb + 7u],
+                    acc4
+                );
+            }
+        } else {
+            for (uint q = lane; q < k_quads; q += 8u) {
+                uint gq = q >> 1;
+                float sc = float(s_r[gq]);
+                uint4 wd = w4[q];
+                uint xb = q << 3;
+                acc4 = dfm_w4_step_sym_exact(
+                    wd, sc,
+                    x4[xb + 0u], x4[xb + 1u], x4[xb + 2u], x4[xb + 3u],
+                    x4[xb + 4u], x4[xb + 5u], x4[xb + 6u], x4[xb + 7u],
+                    acc4
+                );
+            }
+        }
+        float dot_v = (acc4.x + acc4.y) + (acc4.z + acc4.w);
+        dot_v += simd_shuffle_xor(dot_v, 1);
+        dot_v += simd_shuffle_xor(dot_v, 2);
+        dot_v += simd_shuffle_xor(dot_v, 4);
+        if (lane == 0u) {
+            float up_t = float(T(dot_v));
+            float sv = 1.0f / (1.0f + exp(-up_t));
+            float av = float(aux[row]);
+            if (round_inter) {
+                sv = float(T(sv));
+                sum_g += float(T(sv * av));
+            } else {
+                sum_g = fma(sv, av, sum_g);
+            }
+        }
+    }
+    if (lane == 0u) {
+        float res_v = sum_g;
+        if (out_mean) {
+            if (round_inter) res_v = float(T(res_v));
+            res_v = res_v / out_div;
+        }
+        out[d] = T(res_v);
+    }
+}
+
+#define DEFINE_W4_GEMV_SHORTK8_GMIX(SFX, T)                                               \
+kernel void dfm_m4_qmm_w4_gemv_shortk8_gmix_##SFX(                                        \
+    const device T *x_raw [[buffer(0)]],                                                  \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *aux [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmShortkGmixParams &p [[buffer(6)]],                                        \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    alignas(16) threadgroup float sm_x[256];                                              \
+    dfm_qmm_w4_gemv_shortk8_gmix_impl<T>(                                                 \
+        x_raw, w, s, b, aux, out, p, sm_x, tgid_x, tid, sid, lid                          \
+    );                                                                                    \
+}
+
+DEFINE_W4_GEMV_SHORTK8_GMIX(bf16, bfloat)
+DEFINE_W4_GEMV_SHORTK8_GMIX(f16,  half)

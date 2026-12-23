@@ -53,15 +53,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     if max_seq < 2, do: raise(ArgumentError, "--max-seq must be >= 2, got #{max_seq}")
     if block_layers not in [1, 4], do: raise(ArgumentError, "--block-layers must be 1 or 4")
 
-    if sync_mode not in ["streaming", "pipelined", "both"] do
-      raise ArgumentError,
-            "--sync-mode must be streaming, pipelined, or both, got #{inspect(sync_mode)}"
-    end
-
-    if parity? do
-      ref_early = load_parity_ref!(parity_ref)
-      _ = build_parity_cases!(ref_early, max_seq, gen_tokens)
-    end
+    sync_modes = resolve_sync_modes!(sync_mode)
 
     prompt_lens =
       cond do
@@ -78,7 +70,31 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     repo_id = Qwen4.default_repo_id()
     model_dir = Safetensors.resolve_hf_model_dir!(repo_id, model_dir: opts[:model_dir])
     cfg = Qwen4.read_config!(model_dir)
-    decoder = Safetensors.load_decoder!(model_dir)
+
+    if parity? do
+      ref_early = load_parity_ref!(parity_ref)
+
+      _ =
+        build_parity_cases!(
+          ref_early,
+          max_seq,
+          gen_tokens,
+          cfg.indexer_budget,
+          parity_probe_keys(cfg)
+        )
+    end
+
+    decoder =
+      cond do
+        parity? ->
+          fn -> load_optional_decoder(model_dir) end
+
+        not profile? and gen_tokens > 1 ->
+          Safetensors.load_decoder!(model_dir)
+
+        true ->
+          nil
+      end
 
     IO.puts("======================================================================")
     IO.puts("DarkFlameMaster Qwen4-35B-A3B (4-bit affine, g=#{cfg.group_size}, Metal 4 native)")
@@ -104,10 +120,18 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         gb -> [gpu_memory_limit: trunc(gb * 1_000_000_000)]
       end
 
+    info_opts =
+      load_opts
+      |> Keyword.put_new(:gpu_memory_limit, Qwen4.default_gpu_memory_limit())
+      |> Keyword.put_new(:gpu_cache_limit, 0)
+
     orig_limits =
-      case GPU.memory_info() do
-        {:ok, info} -> {info.memory_limit, info.cache_limit}
-        _ -> nil
+      case GPU.memory_info(info_opts) do
+        {:ok, info} ->
+          {info.memory_limit, info.cache_limit}
+
+        {:error, reason} ->
+          raise RuntimeError, "failed to read initial GPU memory_info: #{inspect(reason)}"
       end
 
     try do
@@ -123,6 +147,16 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       # 1. Audit Metal 4 native plan lowering and strict buffer donation
       audit = Qwen4.audit_plans!(model, max_seq)
 
+      gdn_summary =
+        if audit.deltanet != nil,
+          do: "GDN=#{audit.deltanet.cmds} cmds/#{audit.deltanet.jit_count} jit",
+          else: "GDN=none"
+
+      qsa_summary =
+        if audit.qsa != nil,
+          do: "QSA=#{audit.qsa.cmds} cmds/#{audit.qsa.jit_count} jit",
+          else: "QSA=none"
+
       ple_summary =
         if audit.ple != nil do
           "PLE=#{audit.ple.cmds} cmds/#{audit.ple.jit_count} jit"
@@ -131,9 +165,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         end
 
       IO.puts(
-        "Plan audit    : PASS (GDN=#{audit.deltanet.cmds} cmds/#{audit.deltanet.jit_count} jit, " <>
-          "QSA=#{audit.qsa.cmds} cmds/#{audit.qsa.jit_count} jit, " <>
-          "#{ple_summary}, " <>
+        "Plan audit    : PASS (#{gdn_summary}, #{qsa_summary}, #{ple_summary}, " <>
           "LM=#{audit.lm_head.cmds} cmds/#{audit.lm_head.jit_count} jit)"
       )
 
@@ -154,13 +186,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
 
       cond do
         parity? ->
-          run_parity(engine, decoder, parity_ref, gen_tokens, sync_mode)
+          run_parity(engine, decoder, parity_ref, gen_tokens, sync_modes)
 
         profile? ->
           run_profile(engine, max_seq)
 
         true ->
-          run_benchmarks(engine, decoder, prompt_lens, gen_tokens, runs, sync_mode, show_all?)
+          run_benchmarks(engine, decoder, prompt_lens, gen_tokens, runs, sync_modes, show_all?)
       end
 
       m4_info_after = Metal4Plan.bridge_info()
@@ -182,11 +214,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
           "device=#{mem.device_name} (#{mem.device_api})"
       )
     after
-      if orig_limits != nil do
-        {orig_mem_lim, orig_cache_lim} = orig_limits
-        _ = GPU.set_memory_limit(orig_mem_lim)
-        _ = GPU.set_cache_limit(orig_cache_lim)
-      end
+      {orig_mem_lim, orig_cache_lim} = orig_limits
+      _ = GPU.set_memory_limit(orig_mem_lim)
+      _ = GPU.set_cache_limit(orig_cache_lim)
     end
   end
 
@@ -223,7 +253,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     {:ok, m0} = GPU.memory_info()
 
     sparse? = pos_val >= cfg.indexer_budget
-    {_h_final, _caches2} = Qwen4.run_decode_layers(engine, h0, ids_gpu, pos, sparse?, measure_caches)
+
+    {_h_final, _caches2} =
+      Qwen4.run_decode_layers(engine, h0, ids_gpu, pos, sparse?, measure_caches)
 
     :ok = GPU.sync()
     {:ok, m1} = GPU.memory_info()
@@ -269,7 +301,53 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
   end
 
   @doc false
-  def build_parity_cases!(ref, max_seq, gen_tokens) when is_map(ref) do
+  def resolve_sync_modes!(sync_mode) do
+    case sync_mode do
+      mode when mode in ["streaming", :streaming] ->
+        [:streaming]
+
+      mode when mode in ["pipelined", :pipelined] ->
+        [:pipelined]
+
+      mode when mode in ["both", :both] ->
+        [:streaming, :pipelined]
+
+      modes when is_list(modes) and modes != [] ->
+        Enum.each(modes, fn m ->
+          unless m in [:streaming, :pipelined] do
+            raise ArgumentError,
+                  "--sync-mode must be streaming, pipelined, or both, got #{inspect(sync_mode)}"
+          end
+        end)
+
+        Enum.uniq(modes)
+
+      other ->
+        raise ArgumentError,
+              "--sync-mode must be streaming, pipelined, or both, got #{inspect(other)}"
+    end
+  end
+
+  defp parity_probe_keys(cfg) do
+    last = cfg.num_hidden_layers - 1
+    ple_keys = if map_size(Map.get(cfg, :ple_layers, %{})) > 0, do: ["after_ple"], else: []
+
+    (["embed", "layer_0"] ++
+       ple_keys ++
+       for(idx <- [1, 2, 3, last], idx >= 0 and idx < cfg.num_hidden_layers, do: "layer_#{idx}") ++
+       ["final_mixed"])
+    |> Enum.uniq()
+  end
+
+  @doc false
+  def build_parity_cases!(
+        ref,
+        max_seq,
+        gen_tokens,
+        indexer_budget \\ 2048,
+        probe_keys \\ @parity_probe_keys
+      )
+      when is_map(ref) do
     eng = fetch_parity_section!(ref, "eng")
     eng_probes = Map.get(eng, "probes")
 
@@ -277,7 +355,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       raise ArgumentError, "parity ref section \"eng\" is missing \"probes\" object"
     end
 
-    Enum.each(@parity_probe_keys, fn key ->
+    Enum.each(probe_keys, fn key ->
       case Map.fetch(eng_probes, key) do
         {:ok, %{"last_first16" => first16, "last_l2" => l2}}
         when is_list(first16) and length(first16) == 16 and is_number(l2) ->
@@ -306,7 +384,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
 
     all_specs =
       if Map.has_key?(ref, "sparse_2048") do
-        base_specs ++ [{"sparse_2048 (2048->2059)", "sparse_2048", "greedy_12_oneshot", 12, :oneshot}]
+        base_specs ++
+          [{"sparse_2048 (2048->2059)", "sparse_2048", "greedy_12_oneshot", 12, :oneshot}]
       else
         base_specs
       end
@@ -318,6 +397,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       unless is_list(pids) and length(pids) > 0 and Enum.all?(pids, &is_integer/1) do
         raise ArgumentError,
               "parity ref case #{inspect(label)} has invalid or empty prompt_ids"
+      end
+
+      if section_key == "sparse_2048" and length(pids) < indexer_budget do
+        raise ArgumentError,
+              "parity ref case #{inspect(label)} requires prompt_ids length >= indexer_budget (#{indexer_budget}), got #{length(pids)}"
       end
 
       expected = Map.get(section, exp_key)
@@ -361,15 +445,28 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     end
   end
 
-  defp run_parity(engine, decoder, ref_path, gen_tokens, sync_mode) do
+  @doc false
+  def run_parity(engine, decoder, ref_path, gen_tokens, sync_mode) do
+    sync_modes = resolve_sync_modes!(sync_mode)
+    probe_keys = parity_probe_keys(engine.model.config)
     ref = load_parity_ref!(ref_path)
-    cases = build_parity_cases!(ref, engine.max_seq, gen_tokens)
+
+    cases =
+      build_parity_cases!(
+        ref,
+        engine.max_seq,
+        gen_tokens,
+        engine.model.config.indexer_budget,
+        probe_keys
+      )
+
     eng = Map.fetch!(ref, "eng")
 
     IO.puts("\n--- Teacher-Forced Per-Layer Probes (non-periodic English prompt) ---")
     {probes, engine} = Qwen4.run_teacher_forced_probes(engine, eng["prompt_ids"])
 
-    probe_failures = evaluate_teacher_forced_probes(probes, eng["probes"], @parity_probe_keys, true)
+    probe_failures =
+      evaluate_teacher_forced_probes(probes, eng["probes"], probe_keys, true)
 
     t5_got = Map.fetch!(probes, "final_logits_top5")
     t5_ref = Map.fetch!(eng["probes"], "final_logits_top5")
@@ -386,47 +483,61 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     IO.puts("\n--- Live Greedy Token Parity vs mlx-lm main (qwen4_exp) ---")
 
     {engine_final, diffs_rev} =
-      Enum.reduce(cases, {engine, []}, fn {label, pids, expected, expected_len, pmode},
-                                          {eng_acc, diffs} ->
-        n_gen = min(gen_tokens, expected_len)
-        exp_slice = Enum.take(expected, n_gen)
+      Enum.reduce(sync_modes, {engine, []}, fn mode, {eng_mode_acc, diffs_mode_acc} ->
+        Enum.reduce(cases, {eng_mode_acc, diffs_mode_acc}, fn {label, pids, expected,
+                                                               expected_len, pmode},
+                                                              {eng_acc, diffs} ->
+          n_gen = min(gen_tokens, expected_len)
+          exp_slice = Enum.take(expected, n_gen)
 
-        {res, eng_next} =
-          Qwen4.generate(eng_acc, pids, n_gen, sync_mode: sync_mode, prefill_mode: pmode)
+          {res, eng_next} =
+            Qwen4.generate(eng_acc, pids, n_gen, sync_mode: mode, prefill_mode: pmode)
 
-        if length(res.token_ids) != n_gen do
-          raise "parity case #{label} returned #{length(res.token_ids)} tokens, expected #{n_gen}"
-        end
+          if length(res.token_ids) != n_gen do
+            raise "parity case #{label} (#{mode}) returned #{length(res.token_ids)} tokens, expected #{n_gen}"
+          end
 
-        matches =
-          Enum.zip(res.token_ids, exp_slice)
-          |> Enum.count(fn {a, b} -> a == b end)
+          matches =
+            Enum.zip(res.token_ids, exp_slice)
+            |> Enum.count(fn {a, b} -> a == b end)
 
-        first_mismatch =
-          Enum.zip(res.token_ids, exp_slice)
-          |> Enum.with_index()
-          |> Enum.find(fn {{a, b}, _idx} -> a != b end)
+          first_mismatch =
+            Enum.zip(res.token_ids, exp_slice)
+            |> Enum.with_index()
+            |> Enum.find(fn {{a, b}, _idx} -> a != b end)
 
-        status = if matches == n_gen, do: "EXACT", else: "DIFF"
-
-        IO.puts(
-          "  #{String.pad_trailing(label, 25)} #{status} #{matches}/#{n_gen} | " <>
-            "prefill=#{fmt2(res.prefill_ms)} ms | decode=#{fmt2(res.decode_tok_s)} t/s"
-        )
-
-        if first_mismatch != nil do
-          {{g, e}, idx} = first_mismatch
+          status = if matches == n_gen, do: "EXACT", else: "DIFF"
+          mode_label = if length(sync_modes) > 1, do: "#{label} [#{mode}]", else: label
 
           IO.puts(
-            "    first diff @#{idx}: got=#{g} (#{inspect(Safetensors.decode_tokens(decoder, [g]))}) vs ref=#{e} (#{inspect(Safetensors.decode_tokens(decoder, [e]))})"
+            "  #{String.pad_trailing(mode_label, 35)} #{status} #{matches}/#{n_gen} | " <>
+              "prefill=#{fmt2(res.prefill_ms)} ms | decode=#{fmt2(res.decode_tok_s)} t/s"
           )
 
-          IO.puts("    got: #{inspect(res.token_ids, limit: :infinity)}")
-          IO.puts("    ref: #{inspect(exp_slice, limit: :infinity)}")
-        end
+          if first_mismatch != nil do
+            {{g, e}, idx} = first_mismatch
 
-        diffs_next = if matches == n_gen, do: diffs, else: [label | diffs]
-        {eng_next, diffs_next}
+            resolved_decoder =
+              case decoder do
+                fun when is_function(fun, 0) -> fun.()
+                other -> other
+              end
+
+            if resolved_decoder != nil do
+              IO.puts(
+                "    first diff @#{idx}: got=#{g} (#{inspect(Safetensors.decode_tokens(resolved_decoder, [g]))}) vs ref=#{e} (#{inspect(Safetensors.decode_tokens(resolved_decoder, [e]))})"
+              )
+            else
+              IO.puts("    first diff @#{idx}: got=#{g} vs ref=#{e}")
+            end
+
+            IO.puts("    got: #{inspect(res.token_ids, limit: :infinity)}")
+            IO.puts("    ref: #{inspect(exp_slice, limit: :infinity)}")
+          end
+
+          diffs_next = if matches == n_gen, do: diffs, else: [mode_label | diffs]
+          {eng_next, diffs_next}
+        end)
       end)
 
     if diffs_rev != [] do
@@ -440,7 +551,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     cfg = engine.model.config
     backend = {DarkFlameMaster.Backend, device: :gpu}
     caches = Qwen4.init_caches(cfg, max_seq, backend: backend)
-    tok = Nx.tensor(814, type: :s64) |> Nx.backend_transfer(backend)
+    tok_id = min(814, cfg.vocab_size - 1)
+    tok = Nx.tensor(tok_id, type: :s64) |> Nx.backend_transfer(backend)
     ids1 = Nx.reshape(tok, {1, 1})
     pos_val = min(192, max_seq - 1)
     pos = Nx.tensor(pos_val, type: :s64) |> Nx.backend_transfer(backend)
@@ -449,13 +561,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     {_t, caches} = Qwen4.run_decode_step(engine, tok, pos, pos_val, %{caches | pos: pos_val})
     :ok = GPU.sync()
 
-    # Measure full 40L decode step (cold DRAM across all 40 layers)
+    # Measure full decode step asynchronously (cold DRAM across all layers; inputs validated in warmup)
     iters_full = 16
     t0 = System.monotonic_time(:microsecond)
 
     caches_after =
       Enum.reduce(1..iters_full, caches, fn _, c ->
-        elem(Qwen4.run_decode_step(engine, tok, pos, pos_val, %{c | pos: pos_val}), 1)
+        elem(Qwen4.run_decode_step_unchecked(engine, tok, pos, pos_val, %{c | pos: pos_val}), 1)
       end)
 
     t_enq = System.monotonic_time(:microsecond)
@@ -473,11 +585,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       "  Full 40L step (async) : #{fmt2(full_ms)} ms/tok (#{fmt2(1000.0 / full_ms)} tok/s) | host_enq=#{fmt2(full_enq_ms)} ms"
     )
 
-    # Component breakdown across ALL real layer weights (cold DRAM, NOT warm single-layer!)
+    # Component breakdown across ALL real layer weights (cold DRAM, threading donated states)
     h0 = engine.embed_dec_fn.(ids1, engine.model.embed)
     :ok = GPU.sync()
 
-    # 1. All 30 GDN layers (cold weights across 30 distinct layers)
     dn_pairs =
       Enum.zip([cfg.layer_types, engine.model.layers, caches_after.layers])
       |> Enum.filter(fn {lt, _, _} -> lt == :linear_attention end)
@@ -486,63 +597,145 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       Enum.zip([cfg.layer_types, engine.model.layers, caches_after.layers])
       |> Enum.filter(fn {lt, _, _} -> lt == :full_attention end)
 
-    bench_cold = fn label, n_reps, fun ->
-      _ = fun.()
+    bench_state = fn label, n_reps, init_state, fun ->
+      s_warm = fun.(init_state)
       :ok = GPU.sync()
       s0 = System.monotonic_time(:microsecond)
-      for _ <- 1..n_reps, do: fun.()
+      s_end = Enum.reduce(1..n_reps, s_warm, fn _, st -> fun.(st) end)
       s_enq = System.monotonic_time(:microsecond)
       :ok = GPU.sync()
       s1 = System.monotonic_time(:microsecond)
       ms = (s1 - s0) / (n_reps * 1000.0)
       enq = (s_enq - s0) / (n_reps * 1000.0)
-      IO.puts("  #{String.pad_trailing(label, 24)} #{fmt3(ms)} ms/tok (enq=#{fmt3(enq)} ms)")
-      ms
+      IO.puts("  #{String.pad_trailing(label, 26)} #{fmt3(ms)} ms/tok (enq=#{fmt3(enq)} ms)")
+      {ms, s_end}
     end
 
-    bench_cold.("Embed (1x)", 40, fn ->
-      engine.embed_dec_fn.(ids1, engine.model.embed)
-    end)
+    audit = Qwen4.audit_plans!(engine.model, max_seq)
+    IO.puts("\n--- Metal 4 Kernel IDs per Template (Decode M=1) ---")
 
-    {pc0, ph0} = Map.fetch!(caches_after.ple, 1)
-    ple_w = Map.fetch!(engine.model.ple, 1).weights
+    if audit.deltanet != nil do
+      IO.puts(
+        "  GDN (#{audit.deltanet.cmds} cmds, #{audit.deltanet.jit_count} jit): #{inspect(audit.deltanet.kids, limit: :infinity)}"
+      )
+    else
+      IO.puts("  GDN (none)")
+    end
 
-    bench_cold.("PLE (1x)", 40, fn ->
-      engine.ple_dec_fn.(Nx.donatable(h0), ids1, Nx.donatable(pc0), Nx.donatable(ph0), ple_w)
-    end)
+    if audit.qsa != nil do
+      IO.puts(
+        "  QSA (#{audit.qsa.cmds} cmds, #{audit.qsa.jit_count} jit): #{inspect(audit.qsa.kids, limit: :infinity)}"
+      )
+    else
+      IO.puts("  QSA (none)")
+    end
 
-    bench_cold.("30x DeltaNet (L=1 cold)", 10, fn ->
-      Enum.reduce(dn_pairs, h0, fn {_, lw, {:linear, cs, rs}}, h_acc ->
-        {hn, _, _} =
-          engine.dn_dec_fn.(Nx.donatable(h_acc), Nx.donatable(cs), Nx.donatable(rs), lw)
+    if audit.ple != nil do
+      IO.puts(
+        "  PLE (#{audit.ple.cmds} cmds, #{audit.ple.jit_count} jit): #{inspect(audit.ple.kids, limit: :infinity)}"
+      )
+    else
+      IO.puts("  PLE (none)")
+    end
 
-        hn
+    IO.puts(
+      "  LM  (#{audit.lm_head.cmds} cmds, #{audit.lm_head.jit_count} jit): #{inspect(audit.lm_head.kids, limit: :infinity)}"
+    )
+
+    IO.puts("")
+
+    {_emb_ms, _} =
+      bench_state.("Embed (1x)", 40, nil, fn _ ->
+        engine.embed_dec_fn.(ids1, engine.model.embed)
+        nil
       end)
-    end)
 
-    bench_cold.("10x QSA dense (L=1 cold)", 10, fn ->
-      Enum.reduce(qsa_pairs, h0, fn {_, lw, {:attn, kc, vc, rk, bk}}, h_acc ->
-        {hn, _, _, _, _} =
-          engine.qsa_dec_dense_fn.(
-            Nx.donatable(h_acc),
-            Nx.donatable(kc),
-            Nx.donatable(vc),
-            Nx.donatable(rk),
-            Nx.donatable(bk),
-            pos,
-            lw
+    ple_indices = engine.model.ple |> Map.keys() |> Enum.sort()
+
+    h_cur =
+      Enum.reduce(ple_indices, h0, fn ple_idx, h_in ->
+        {pc0, ph0} = Map.fetch!(caches_after.ple, ple_idx)
+        ple_w = Map.fetch!(engine.model.ple, ple_idx).weights
+        ple_fn = Map.fetch!(engine.ple_dec_fns, ple_idx)
+
+        {_ple_ms, {h_next, _pc_end, _ph_end}} =
+          bench_state.("PLE@L#{ple_idx + 1} (1x)", 40, {h_in, pc0, ph0}, fn {h_a, pc_a, ph_a} ->
+            ple_fn.(Nx.donatable(h_a), ids1, Nx.donatable(pc_a), Nx.donatable(ph_a), ple_w)
+          end)
+
+        h_next
+      end)
+
+    {h_cur, dn_pairs} =
+      if dn_pairs != [] do
+        {_dn_ms, res} =
+          bench_state.("#{length(dn_pairs)}x DeltaNet (L=1 cold)", 10, {h_cur, dn_pairs}, fn {h_a,
+                                                                                              pairs} ->
+            {h_out, pairs_rev} =
+              Enum.reduce(pairs, {h_a, []}, fn {lt, lw, {:linear, cs, rs}}, {ha, acc} ->
+                {hn, csn, rsn} =
+                  engine.dn_dec_fn.(Nx.donatable(ha), Nx.donatable(cs), Nx.donatable(rs), lw)
+
+                {hn, [{lt, lw, {:linear, csn, rsn}} | acc]}
+              end)
+
+            {h_out, Enum.reverse(pairs_rev)}
+          end)
+
+        res
+      else
+        {h_cur, dn_pairs}
+      end
+
+    {h_cur, qsa_pairs} =
+      if qsa_pairs != [] do
+        {_qsa_ms, res} =
+          bench_state.(
+            "#{length(qsa_pairs)}x QSA dense (L=1 cold)",
+            10,
+            {h_cur, qsa_pairs},
+            fn {h_a, pairs} ->
+              {h_out, pairs_rev} =
+                Enum.reduce(pairs, {h_a, []}, fn {lt, lw, {:attn, kc, vc, rk, bk}}, {ha, acc} ->
+                  {hn, kcn, vcn, rkn, bkn} =
+                    engine.qsa_dec_dense_fn.(
+                      Nx.donatable(ha),
+                      Nx.donatable(kc),
+                      Nx.donatable(vc),
+                      Nx.donatable(rk),
+                      Nx.donatable(bk),
+                      pos,
+                      lw
+                    )
+
+                  {hn, [{lt, lw, {:attn, kcn, vcn, rkn, bkn}} | acc]}
+                end)
+
+              {h_out, Enum.reverse(pairs_rev)}
+            end
           )
 
-        hn
+        res
+      else
+        {h_cur, qsa_pairs}
+      end
+
+    {_lm_ms, _} =
+      bench_state.("FinalMixer+LMHead (1x)", 20, nil, fn _ ->
+        engine.lm_dec_fn.(h_cur, engine.model.final_hc, engine.model.lm_head)
+        nil
       end)
-    end)
 
-    bench_cold.("FinalMixer+LMHead (1x)", 20, fn ->
-      engine.lm_dec_fn.(h0, engine.model.final_hc, engine.model.lm_head)
-    end)
-
-    # Sub-component cold breakdown (GatedResidual 81x, DeltaNet sublayer 30x, QSA sublayer 10x, MoE 40x)
-    compile_opts = [device: :gpu, sync: false, metal4_native: true, gpu_jit: :auto]
+    # Sub-component cold breakdown (GatedResidual 80x, DeltaNet sublayer 30x, QSA sublayer 10x, MoE 40x)
+    compile_opts =
+      Keyword.merge(
+        Map.get(engine.model, :gpu_limit_opts, []),
+        device: :gpu,
+        device_id: Map.get(engine, :device_id, 0),
+        sync: false,
+        metal4_native: true,
+        gpu_jit: :auto
+      )
 
     b_opts = [
       hidden_size: cfg.hidden_size,
@@ -568,19 +761,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       sparse?: false
     ]
 
-    {hc0, gdn0, _mhc0, moe0} = Enum.at(engine.model.layers, 0)
-    {_hc3, qsa3, _mhc3, _moe3} = Enum.at(engine.model.layers, 3)
+    {hc0, _sub0, _mhc0, moe0} = hd(engine.model.layers)
 
     x1 =
       Nx.broadcast(Nx.tensor(0.1, type: :bf16), {1, 1, cfg.hidden_size})
       |> Nx.backend_transfer(backend)
-
-    inj1 =
-      Nx.broadcast(Nx.tensor(0.5, type: :bf16), {1, 1, cfg.hc_count})
-      |> Nx.backend_transfer(backend)
-
-    {:linear, cs0, rs0} = Enum.at(caches_after.layers, 0)
-    {:attn, kc3, vc3, rk3, bk3} = Enum.at(caches_after.layers, 3)
 
     f_hc_full =
       DarkFlameMaster.compile(
@@ -588,38 +773,46 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
           {mx, inj} = Qwen4.profile_hc_call(h, hcw, b_opts)
           {mx, Qwen4.profile_hc_inject(h, x, inj, b_opts)}
         end,
-        [Nx.to_template(h0), Nx.to_template(x1), Nx.to_template(hc0)],
+        [Nx.donatable(Nx.to_template(h_cur)), Nx.to_template(x1), Nx.to_template(hc0)],
         compile_opts
       )
 
     f_gdn_only =
-      DarkFlameMaster.compile(
-        fn x, cs, rs, gw -> Qwen4.profile_gdn_call(x, cs, rs, gw, b_opts) end,
-        [
-          Nx.to_template(x1),
-          Nx.donatable(Nx.to_template(cs0)),
-          Nx.donatable(Nx.to_template(rs0)),
-          Nx.to_template(gdn0)
-        ],
-        compile_opts
-      )
+      if dn_pairs != [] do
+        {_, {_, gdn0, _, _}, {:linear, cs0, rs0}} = hd(dn_pairs)
+
+        DarkFlameMaster.compile(
+          fn x, cs, rs, gw -> Qwen4.profile_gdn_call(x, cs, rs, gw, b_opts) end,
+          [
+            Nx.to_template(x1),
+            Nx.donatable(Nx.to_template(cs0)),
+            Nx.donatable(Nx.to_template(rs0)),
+            Nx.to_template(gdn0)
+          ],
+          compile_opts
+        )
+      end
 
     f_qsa_only =
-      DarkFlameMaster.compile(
-        fn x, kc, vc, rk, bk, p, qw ->
-          Qwen4.profile_qsa_call(x, kc, vc, rk, bk, p, qw, b_opts)
-        end,
-        [
-          Nx.to_template(x1),
-          Nx.donatable(Nx.to_template(kc3)),
-          Nx.donatable(Nx.to_template(vc3)),
-          Nx.donatable(Nx.to_template(rk3)),
-          Nx.donatable(Nx.to_template(bk3)),
-          Nx.to_template(pos),
-          Nx.to_template(qsa3)
-        ],
-        compile_opts
-      )
+      if qsa_pairs != [] do
+        {_, {_, qsa3, _, _}, {:attn, kc3, vc3, rk3, bk3}} = hd(qsa_pairs)
+
+        DarkFlameMaster.compile(
+          fn x, kc, vc, rk, bk, p, qw ->
+            Qwen4.profile_qsa_call(x, kc, vc, rk, bk, p, qw, b_opts)
+          end,
+          [
+            Nx.to_template(x1),
+            Nx.donatable(Nx.to_template(kc3)),
+            Nx.donatable(Nx.to_template(vc3)),
+            Nx.donatable(Nx.to_template(rk3)),
+            Nx.donatable(Nx.to_template(bk3)),
+            Nx.to_template(pos),
+            Nx.to_template(qsa3)
+          ],
+          compile_opts
+        )
+      end
 
     f_moe_only =
       DarkFlameMaster.compile(
@@ -628,56 +821,68 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         compile_opts
       )
 
-    _ = inj1
     all_hcs = Enum.flat_map(engine.model.layers, fn {ahc, _, mhc, _} -> [ahc, mhc] end)
     all_moes = Enum.map(engine.model.layers, fn {_, _, _, mw} -> mw end)
 
     IO.puts("\n--- Sub-Component Cold-DRAM Decode Breakdown ---")
 
-    bench_cold.("80x GatedResidual+inj", 10, fn ->
-      Enum.reduce(all_hcs, h0, fn hcw, h_acc ->
-        {_mx, hn} = f_hc_full.(h_acc, x1, hcw)
-        hn
+    {_hc_ms, _h_cur} =
+      bench_state.("#{length(all_hcs)}x GatedResidual+inj", 10, h_cur, fn h_a ->
+        Enum.reduce(all_hcs, h_a, fn hcw, acc ->
+          {_mx, hn} = f_hc_full.(Nx.donatable(acc), x1, hcw)
+          hn
+        end)
       end)
-    end)
 
-    bench_cold.("30x GDN sublayer only", 10, fn ->
-      Enum.each(dn_pairs, fn {_, {_, gw, _, _}, {:linear, cs, rs}} ->
-        f_gdn_only.(x1, Nx.donatable(cs), Nx.donatable(rs), gw)
-      end)
-    end)
+    if dn_pairs != [] do
+      {_gdn_ms, _dn_pairs} =
+        bench_state.("#{length(dn_pairs)}x GDN sublayer only", 10, dn_pairs, fn pairs ->
+          Enum.map(pairs, fn {lt, {ahc, gw, mhc, mw}, {:linear, cs, rs}} ->
+            {_out, csn, rsn} = f_gdn_only.(x1, Nx.donatable(cs), Nx.donatable(rs), gw)
+            {lt, {ahc, gw, mhc, mw}, {:linear, csn, rsn}}
+          end)
+        end)
+    end
 
-    bench_cold.("10x QSA sublayer only", 10, fn ->
-      Enum.each(qsa_pairs, fn {_, {_, qw, _, _}, {:attn, kc, vc, rk, bk}} ->
-        f_qsa_only.(
-          x1,
-          Nx.donatable(kc),
-          Nx.donatable(vc),
-          Nx.donatable(rk),
-          Nx.donatable(bk),
-          pos,
-          qw
-        )
-      end)
-    end)
+    if qsa_pairs != [] do
+      {_qsa_ms, _qsa_pairs} =
+        bench_state.("#{length(qsa_pairs)}x QSA sublayer only", 10, qsa_pairs, fn pairs ->
+          Enum.map(pairs, fn {lt, {ahc, qw, mhc, mw}, {:attn, kc, vc, rk, bk}} ->
+            {_out, kcn, vcn, rkn, bkn} =
+              f_qsa_only.(
+                x1,
+                Nx.donatable(kc),
+                Nx.donatable(vc),
+                Nx.donatable(rk),
+                Nx.donatable(bk),
+                pos,
+                qw
+              )
 
-    bench_cold.("40x SparseMoeBlock", 10, fn ->
-      Enum.each(all_moes, fn mw ->
-        f_moe_only.(x1, mw)
+            {lt, {ahc, qw, mhc, mw}, {:attn, kcn, vcn, rkn, bkn}}
+          end)
+        end)
+    end
+
+    {_moe_ms, _} =
+      bench_state.("#{length(all_moes)}x SparseMoeBlock", 10, nil, fn _ ->
+        Enum.each(all_moes, fn mw -> f_moe_only.(x1, mw) end)
+        nil
       end)
-    end)
   end
 
-  defp run_benchmarks(engine, decoder, prompt_lens, gen_tokens, runs, sync_mode, show_all?) do
+  defp run_benchmarks(engine, decoder, prompt_lens, gen_tokens, runs, sync_modes, show_all?) do
+    vocab_size = engine.model.config.vocab_size
+
     # Warmup every prompt length + short decode
     engine =
       Enum.reduce(prompt_lens, engine, fn plen, eng ->
-        p = default_prompt_ids(plen)
+        p = default_prompt_ids(plen, vocab_size)
         {_res, eng2} = Qwen4.generate(eng, p, 1, sync_mode: :streaming)
         eng2
       end)
 
-    warm_p = default_prompt_ids(hd(prompt_lens))
+    warm_p = default_prompt_ids(hd(prompt_lens), vocab_size)
     warm_gen = min(4, max(1, engine.max_seq - length(warm_p) + 1))
     {_res, engine} = Qwen4.generate(engine, warm_p, warm_gen, sync_mode: :streaming)
     :ok = GPU.sync()
@@ -688,7 +893,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     # Prefill measurements
     engine =
       Enum.reduce(prompt_lens, engine, fn plen, eng_acc ->
-        prompt_ids = default_prompt_ids(plen)
+        prompt_ids = default_prompt_ids(plen, vocab_size)
 
         {pre_runs, eng_next} =
           Enum.map_reduce(1..runs, eng_acc, fn _, e ->
@@ -718,14 +923,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     # Decode measurements
     if gen_tokens > 1 do
       dec_plen = hd(prompt_lens)
-      dec_prompt = default_prompt_ids(dec_plen)
+      dec_prompt = default_prompt_ids(dec_plen, vocab_size)
 
-      modes =
-        case sync_mode do
-          "streaming" -> [:streaming]
-          "pipelined" -> [:pipelined]
-          "both" -> [:streaming, :pipelined]
-        end
+      modes = resolve_sync_modes!(sync_modes)
 
       {mode_tokens, _eng_final} =
         Enum.map_reduce(modes, engine, fn mode, eng_acc ->
@@ -758,7 +958,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
             raise "non-deterministic decode tokens across #{label} runs"
           end
 
-          if mode == :streaming or sync_mode == "pipelined" do
+          if mode == :streaming or modes == [:pipelined] do
             preview = if show_all?, do: toks, else: Enum.take(toks, 32)
             IO.puts("Tokens[0..#{length(preview) - 1}] : #{inspect(preview, limit: :infinity)}")
             IO.puts("Decoded text  :\n#{Safetensors.decode_tokens(decoder, Enum.take(toks, 64))}")
@@ -804,15 +1004,21 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     220
   ]
 
-  defp default_prompt_ids(len) do
+  defp default_prompt_ids(len, vocab_size) when is_integer(vocab_size) and vocab_size > 0 do
     reps = div(len, length(@anchor_base_ids)) + 2
-    @anchor_base_ids |> List.duplicate(reps) |> List.flatten() |> Enum.take(len)
+
+    @anchor_base_ids
+    |> Enum.map(&rem(&1, vocab_size))
+    |> List.duplicate(reps)
+    |> List.flatten()
+    |> Enum.take(len)
   end
 
   @doc false
   def format_top5_line(label, entry) do
     {ids, vals, margin} = validate_top5_entry!(entry, label)
     rounded = Enum.map(vals, &Float.round(&1, 4))
+
     "  #{String.pad_trailing(label, 12)} : ids=#{inspect(ids)} vals=#{inspect(rounded)} margin=#{fmt3(margin)}"
   end
 
@@ -989,6 +1195,20 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
 
   defp fmt_probe(x) when is_number(x), do: fmt_sci(x)
   defp fmt_probe(other), do: inspect(other)
+
+  defp load_optional_decoder(model_dir) do
+    tok_path = Path.join(model_dir, "tokenizer.json")
+
+    if File.regular?(tok_path) do
+      try do
+        Safetensors.load_decoder!(model_dir)
+      rescue
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
 
   defp median(list) do
     sorted = Enum.sort(list)

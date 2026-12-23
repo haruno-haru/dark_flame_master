@@ -949,12 +949,25 @@ static inline float4 dfm_wc_load_vec4(const device uchar *ptr, ulong idx, uint d
     return *reinterpret_cast<const device float4 *>(ptr + idx * 4ul);
 }
 
+static inline float dfm_wc_round_dtype(float v, uint dtype) {
+    if (dtype == 0u) return float(bfloat(v));
+    if (dtype == 1u) return float(half(v));
+    return v;
+}
+
+static inline float4 dfm_wc_round_dtype4(float4 v, uint dtype) {
+    if (dtype == 0u) return float4(bfloat4(v));
+    if (dtype == 1u) return float4(half4(v));
+    return v;
+}
+
 template <typename T_OUT, bool INPLACE>
 static void dfm_weighted_combine_impl(
     const device uchar *x,
     const device uchar *w,
     const device uchar *res,
     device T_OUT *out,
+    const device uchar *res_gate,
     constant WeightedCombineParams &p,
     uint2 tgid,
     uint2 grid_sz,
@@ -970,14 +983,22 @@ static void dfm_weighted_combine_impl(
     uint w_dt = p.w_dtype;
     uint r_dt = p.res_dtype;
     bool has_res = INPLACE || (p.epilogue == 1u);
+    uint rg_fl = p.res_gate_flags;
+    uint rg_mode = rg_fl & 3u;
+    bool rg_bcast = ((rg_fl >> 2) & 1u) != 0u;
+    uint rg_dt = (rg_fl >> 3) & 3u;
+    bool rg_round = ((rg_fl >> 5) & 1u) != 0u;
+    bool round_acc = ((rg_fl >> 6) & 1u) != 0u;
 
     ulong x_align_mask = (x_dt == 2u) ? 15ul : 7ul;
     ulong r_align_mask = (r_dt == 2u) ? 15ul : 7ul;
+    ulong g_align_mask = (rg_dt == 2u) ? 15ul : 7ul;
     ulong o_align_mask = ulong(sizeof(T_OUT) * 4u) - 1ul;
     bool vec_ok = ((d_dim & 3u) == 0u) && (col + 4u <= d_dim) &&
                   ((ulong(x) & x_align_mask) == 0ul) &&
                   ((ulong(out) & o_align_mask) == 0ul) &&
-                  (!has_res || INPLACE || ((ulong(res) & r_align_mask) == 0ul));
+                  (!has_res || INPLACE || ((ulong(res) & r_align_mask) == 0ul)) &&
+                  (rg_mode == 0u || rg_bcast || ((ulong(res_gate) & g_align_mask) == 0ul));
 
     using OutVec4 = vec<T_OUT, 4>;
 
@@ -986,6 +1007,15 @@ static void dfm_weighted_combine_impl(
         ulong x_base = w_base * ulong(d_dim) + ulong(col);
         ulong o_off = m * ulong(d_dim) + ulong(col);
 
+        float gb_scalar = 1.0f;
+        if (rg_mode != 0u && rg_bcast) {
+            gb_scalar = dfm_wc_load_scalar(res_gate, m, rg_dt);
+            if (rg_mode == 2u) {
+                gb_scalar = 1.0f / (1.0f + exp(-gb_scalar));
+                if (rg_round) gb_scalar = dfm_wc_round_dtype(gb_scalar, rg_dt);
+            }
+        }
+
         if (vec_ok) {
             float4 acc = float4(0.0f);
             for (uint ki = 0u; ki < k_dim; ki++) {
@@ -993,10 +1023,21 @@ static void dfm_weighted_combine_impl(
                 float4 xv = dfm_wc_load_vec4(x, x_base + ulong(ki) * ulong(d_dim), x_dt);
                 acc = fma(xv, wv, acc);
             }
-            if constexpr (INPLACE) {
-                acc += float4(*reinterpret_cast<const device OutVec4 *>(out + o_off));
-            } else if (has_res) {
-                acc += dfm_wc_load_vec4(res, o_off, r_dt);
+            if (has_res) {
+                float4 rv = INPLACE
+                    ? float4(*reinterpret_cast<const device OutVec4 *>(out + o_off))
+                    : dfm_wc_load_vec4(res, o_off, r_dt);
+                if (rg_mode != 0u) {
+                    float4 gv = rg_bcast ? float4(gb_scalar) : dfm_wc_load_vec4(res_gate, o_off, rg_dt);
+                    if (!rg_bcast && rg_mode == 2u) {
+                        gv = float4(1.0f) / (float4(1.0f) + exp(-gv));
+                        if (rg_round) gv = dfm_wc_round_dtype4(gv, rg_dt);
+                    }
+                    rv = rv * gv;
+                    if (rg_round) rv = dfm_wc_round_dtype4(rv, r_dt);
+                }
+                if (round_acc) acc = float4(OutVec4(acc));
+                acc += rv;
             }
             *reinterpret_cast<device OutVec4 *>(out + o_off) = OutVec4(acc);
         } else {
@@ -1009,10 +1050,21 @@ static void dfm_weighted_combine_impl(
                         float xv = dfm_wc_load_scalar(x, x_base + ulong(ki) * ulong(d_dim) + ulong(j), x_dt);
                         acc = fma(xv, wv, acc);
                     }
-                    if constexpr (INPLACE) {
-                        acc += float(out[o_off + ulong(j)]);
-                    } else if (has_res) {
-                        acc += dfm_wc_load_scalar(res, o_off + ulong(j), r_dt);
+                    if (has_res) {
+                        float rv = INPLACE
+                            ? float(out[o_off + ulong(j)])
+                            : dfm_wc_load_scalar(res, o_off + ulong(j), r_dt);
+                        if (rg_mode != 0u) {
+                            float gv = rg_bcast ? gb_scalar : dfm_wc_load_scalar(res_gate, o_off + ulong(j), rg_dt);
+                            if (!rg_bcast && rg_mode == 2u) {
+                                gv = 1.0f / (1.0f + exp(-gv));
+                                if (rg_round) gv = dfm_wc_round_dtype(gv, rg_dt);
+                            }
+                            rv = rv * gv;
+                            if (rg_round) rv = dfm_wc_round_dtype(rv, r_dt);
+                        }
+                        if (round_acc) acc = float(T_OUT(acc));
+                        acc += rv;
                     }
                     out[o_off + ulong(j)] = T_OUT(acc);
                 }
@@ -1027,24 +1079,26 @@ kernel void dfm_m4_weighted_combine_##SFX(                                      
     const device uchar *w [[buffer(1)]],                                                  \
     const device uchar *res [[buffer(2)]],                                                \
     device T_OUT *out [[buffer(3)]],                                                      \
-    constant WeightedCombineParams &p [[buffer(4)]],                                      \
+    const device uchar *res_gate [[buffer(4)]],                                           \
+    constant WeightedCombineParams &p [[buffer(5)]],                                      \
     uint2 tgid [[threadgroup_position_in_grid]],                                          \
     uint2 grid_sz [[threadgroups_per_grid]],                                              \
     uint tid [[thread_index_in_threadgroup]]                                              \
 ) {                                                                                       \
-    dfm_weighted_combine_impl<T_OUT, false>(x, w, res, out, p, tgid, grid_sz, tid);       \
+    dfm_weighted_combine_impl<T_OUT, false>(x, w, res, out, res_gate, p, tgid, grid_sz, tid); \
 }                                                                                         \
 kernel void dfm_m4_weighted_combine_##SFX##_inplace(                                      \
     const device uchar *x [[buffer(0)]],                                                  \
     const device uchar *w [[buffer(1)]],                                                  \
     const device uchar *res [[buffer(2)]],                                                \
     device T_OUT *out [[buffer(3)]],                                                      \
-    constant WeightedCombineParams &p [[buffer(4)]],                                      \
+    const device uchar *res_gate [[buffer(4)]],                                           \
+    constant WeightedCombineParams &p [[buffer(5)]],                                      \
     uint2 tgid [[threadgroup_position_in_grid]],                                          \
     uint2 grid_sz [[threadgroups_per_grid]],                                              \
     uint tid [[thread_index_in_threadgroup]]                                              \
 ) {                                                                                       \
-    dfm_weighted_combine_impl<T_OUT, true>(x, w, res, out, p, tgid, grid_sz, tid);        \
+    dfm_weighted_combine_impl<T_OUT, true>(x, w, res, out, res_gate, p, tgid, grid_sz, tid); \
 }
 
 DEFINE_WEIGHTED_COMBINE_PAIR(bf16, bfloat)

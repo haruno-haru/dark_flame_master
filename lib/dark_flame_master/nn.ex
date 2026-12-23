@@ -808,6 +808,307 @@ defmodule DarkFlameMaster.NN do
     Nx.as_type(nv, type)
   end
 
+  @doc """
+  Fused gated group reduction over `groups` channel groups along the last axis.
+
+  Given `weights` and `x` of shape `{..., groups * D}`, computes
+  `sigmoid(weights) * x` reshaped to `{..., groups, D}` and reduces across the
+  `groups` axis by `:mean` (default) or `:sum`, returning `{..., D}`.
+
+  ## Options
+
+    * `:reduce` - `:mean` (default) or `:sum`
+    * `:round_intermediate` - round intermediate `sigmoid(weights)`, elementwise product,
+      and pre-division sum to `x.type` for parity with unfused reduced-precision graphs
+      (default `true`)
+  """
+  deftransform gated_group_mix(weights, x, groups, opts \\ []) do
+    do_gated_group_mix(weights, x, groups, opts)
+  end
+
+  @doc false
+  def do_gated_group_mix(%Nx.Tensor{} = weights, %Nx.Tensor{} = x, groups, opts)
+      when is_list(opts) do
+    opts = Keyword.validate!(opts, reduce: :mean, round_intermediate: true)
+    reduce = Keyword.fetch!(opts, :reduce)
+    round_inter? = Keyword.fetch!(opts, :round_intermediate)
+
+    unless is_integer(groups) and groups >= 1 and groups <= 64 do
+      raise ArgumentError,
+            "NN.gated_group_mix/4 groups must be an integer in 1..64, got: #{inspect(groups)}"
+    end
+
+    unless reduce in [:mean, :sum] do
+      raise ArgumentError,
+            "NN.gated_group_mix/4 :reduce must be :mean or :sum, got: #{inspect(reduce)}"
+    end
+
+    unless is_boolean(round_inter?) do
+      raise ArgumentError,
+            "NN.gated_group_mix/4 :round_intermediate must be a boolean, got: #{inspect(round_inter?)}"
+    end
+
+    unless x.type in @float_types and weights.type == x.type do
+      raise ArgumentError,
+            "NN.gated_group_mix/4 requires matching :bf16, :f16, or :f32 tensors, got: #{inspect(weights.type)} and #{inspect(x.type)}"
+    end
+
+    unless weights.shape == x.shape and tuple_size(x.shape) >= 1 do
+      raise ArgumentError,
+            "NN.gated_group_mix/4 requires matching non-scalar shapes, got: #{inspect(weights.shape)} and #{inspect(x.shape)}"
+    end
+
+    rank = tuple_size(x.shape)
+    cols = elem(x.shape, rank - 1)
+
+    unless is_integer(cols) and cols > 0 and rem(cols, groups) == 0 do
+      raise ArgumentError,
+            "NN.gated_group_mix/4 requires static last axis divisible by groups=#{groups}, got shape #{inspect(x.shape)}"
+    end
+
+    d = div(cols, groups)
+    out_shape = put_elem(x.shape, rank - 1, d)
+    out_tmpl = Nx.template(out_shape, x.type)
+
+    attrs = %{
+      groups: groups,
+      out_mean?: reduce == :mean,
+      round_inter?: round_inter?
+    }
+
+    fallback = build_gated_group_mix_fallback(groups, d, reduce == :mean, round_inter?)
+
+    Builtin.invoke(
+      :gated_group_mean,
+      [weights, x],
+      out_tmpl,
+      attrs,
+      fallback: fallback,
+      in_place: []
+    )
+  end
+
+  defp build_gated_group_mix_fallback(groups, d, out_mean?, round_inter?) do
+    fn w, x ->
+      type = x.type
+      rank = tuple_size(x.shape)
+      outer = Tuple.delete_at(x.shape, rank - 1)
+      shape_gd = outer |> Tuple.insert_at(rank - 1, groups) |> Tuple.insert_at(rank, d)
+
+      w_gd = Nx.reshape(w, shape_gd)
+      x_gd = Nx.reshape(x, shape_gd)
+
+      prod =
+        if round_inter? and type in [{:bf, 16}, {:f, 16}] do
+          sv = Nx.sigmoid(w_gd) |> Nx.as_type(type)
+          Nx.multiply(sv, x_gd) |> Nx.as_type(type)
+        else
+          wf = Nx.as_type(w_gd, :f32)
+          xf = Nx.as_type(x_gd, :f32)
+          Nx.multiply(Nx.sigmoid(wf), xf)
+        end
+
+      acc = Nx.sum(Nx.as_type(prod, :f32), axes: [-2])
+
+      res =
+        if out_mean? do
+          acc2 =
+            if round_inter? and type in [{:bf, 16}, {:f, 16}] do
+              acc |> Nx.as_type(type) |> Nx.as_type(:f32)
+            else
+              acc
+            end
+
+          div_t = Nx.tensor(groups * 1.0, type: type) |> Nx.as_type(:f32)
+          Nx.divide(acc2, div_t)
+        else
+          acc
+        end
+
+      Nx.as_type(res, type)
+    end
+  end
+
+  @doc """
+  Fused broadcast-gated residual addition across `groups` channel groups along the last axis.
+
+  Given `base` (`{..., groups * D}`), `src` (`{..., D}`), and `scales` (`{..., S}` with
+  `offset + groups <= S`), computes `base + reshape(src, {..., 1, D}) * act(scales[..., offset:offset+groups])`
+  with strict in-place donation of `base`.
+
+  ## Options
+
+    * `:offset` - starting index along the last axis of `scales` (default `0`)
+    * `:activation` - `:none` (default) or `:sigmoid_scale` (`scale_mul * sigmoid(x / scale_div)`)
+    * `:scale_div` - positive finite divisor for `:sigmoid_scale` (default `1.0`)
+    * `:scale_mul` - finite multiplier for `:sigmoid_scale` (default `1.0`)
+    * `:round_act` - round intermediate activation and gated product to `base.type` (default `true`)
+  """
+  deftransform broadcast_gated_add(base, src, scales, groups, opts \\ []) do
+    do_broadcast_gated_add(base, src, scales, groups, opts)
+  end
+
+  @doc false
+  def do_broadcast_gated_add(
+        %Nx.Tensor{} = base,
+        %Nx.Tensor{} = src,
+        %Nx.Tensor{} = scales,
+        groups,
+        opts
+      )
+      when is_list(opts) do
+    opts =
+      Keyword.validate!(opts,
+        offset: 0,
+        activation: :none,
+        scale_div: 1.0,
+        scale_mul: 1.0,
+        round_act: true
+      )
+
+    offset = Keyword.fetch!(opts, :offset)
+    activation = Keyword.fetch!(opts, :activation)
+    scale_div = Keyword.fetch!(opts, :scale_div)
+    scale_mul = Keyword.fetch!(opts, :scale_mul)
+    round_act? = Keyword.fetch!(opts, :round_act)
+
+    unless is_integer(groups) and groups >= 1 and groups <= 64 do
+      raise ArgumentError,
+            "NN.broadcast_gated_add/5 groups must be an integer in 1..64, got: #{inspect(groups)}"
+    end
+
+    unless is_integer(offset) and offset >= 0 do
+      raise ArgumentError,
+            "NN.broadcast_gated_add/5 :offset must be a non-negative integer, got: #{inspect(offset)}"
+    end
+
+    unless activation in [:none, :sigmoid_scale] do
+      raise ArgumentError,
+            "NN.broadcast_gated_add/5 :activation must be :none or :sigmoid_scale, got: #{inspect(activation)}"
+    end
+
+    unless is_number(scale_div) and scale_div > 0 and is_number(scale_mul) do
+      raise ArgumentError,
+            "NN.broadcast_gated_add/5 requires positive :scale_div and numeric :scale_mul"
+    end
+
+    unless is_boolean(round_act?) do
+      raise ArgumentError,
+            "NN.broadcast_gated_add/5 :round_act must be a boolean, got: #{inspect(round_act?)}"
+    end
+
+    unless base.type in @float_types and src.type == base.type and scales.type == base.type do
+      raise ArgumentError,
+            "NN.broadcast_gated_add/5 requires matching :bf16, :f16, or :f32 tensors"
+    end
+
+    rank = tuple_size(base.shape)
+
+    unless rank >= 1 and tuple_size(src.shape) == rank and tuple_size(scales.shape) == rank do
+      raise ArgumentError,
+            "NN.broadcast_gated_add/5 requires equal rank >= 1 for base, src, and scales"
+    end
+
+    outer = Tuple.delete_at(base.shape, rank - 1)
+    cols = elem(base.shape, rank - 1)
+    d = elem(src.shape, rank - 1)
+    s_stride = elem(scales.shape, rank - 1)
+
+    unless Tuple.delete_at(src.shape, rank - 1) == outer and
+             Tuple.delete_at(scales.shape, rank - 1) == outer and
+             is_integer(cols) and is_integer(d) and d > 0 and cols == groups * d and
+             is_integer(s_stride) and offset + groups <= s_stride do
+      raise ArgumentError,
+            "NN.broadcast_gated_add/5 shape mismatch: base=#{inspect(base.shape)}, src=#{inspect(src.shape)}, scales=#{inspect(scales.shape)}, groups=#{groups}, offset=#{offset}"
+    end
+
+    attrs = %{
+      groups: groups,
+      offset: offset,
+      activation: activation,
+      scale_div: scale_div * 1.0,
+      scale_mul: scale_mul * 1.0,
+      round_act?: round_act?
+    }
+
+    fallback =
+      build_bcast_gated_add_fallback(
+        groups,
+        d,
+        offset,
+        activation,
+        scale_div,
+        scale_mul,
+        round_act?
+      )
+
+    Builtin.invoke(
+      :bcast_gated_add,
+      [base, src, scales],
+      Nx.to_template(base),
+      attrs,
+      fallback: fallback,
+      in_place: [{0, 0, :strict}]
+    )
+  end
+
+  defp build_bcast_gated_add_fallback(
+         groups,
+         d,
+         offset,
+         activation,
+         scale_div,
+         scale_mul,
+         round_act?
+       ) do
+    fn base, src, scales ->
+      type = base.type
+      rank = tuple_size(base.shape)
+      outer = Tuple.delete_at(base.shape, rank - 1)
+      src_shape = outer |> Tuple.insert_at(rank - 1, 1) |> Tuple.insert_at(rank, d)
+      sc_shape = outer |> Tuple.insert_at(rank - 1, groups) |> Tuple.insert_at(rank, 1)
+
+      g_raw = Nx.slice_along_axis(scales, offset, groups, axis: -1)
+      round_low? = round_act? and type in [{:bf, 16}, {:f, 16}]
+
+      g_act =
+        case activation do
+          :none ->
+            g_raw
+
+          :sigmoid_scale ->
+            if round_low? do
+              div_t = Nx.tensor(scale_div * 1.0, type: type)
+              mul_t = Nx.tensor(scale_mul * 1.0, type: type)
+              sc = Nx.divide(g_raw, div_t) |> Nx.as_type(type)
+              sg = Nx.sigmoid(sc) |> Nx.as_type(type)
+              Nx.multiply(mul_t, sg) |> Nx.as_type(type)
+            else
+              div_t = Nx.tensor(scale_div * 1.0, type: :f32)
+              mul_t = Nx.tensor(scale_mul * 1.0, type: :f32)
+              sc = Nx.divide(Nx.as_type(g_raw, :f32), div_t)
+              Nx.multiply(mul_t, Nx.sigmoid(sc))
+            end
+        end
+
+      prod =
+        if round_low? do
+          Nx.multiply(Nx.reshape(src, src_shape), Nx.reshape(g_act, sc_shape))
+          |> Nx.reshape(base.shape)
+          |> Nx.as_type(type)
+        else
+          Nx.multiply(
+            Nx.reshape(Nx.as_type(src, :f32), src_shape),
+            Nx.reshape(Nx.as_type(g_act, :f32), sc_shape)
+          )
+          |> Nx.reshape(base.shape)
+        end
+
+      Nx.add(Nx.as_type(base, :f32), Nx.as_type(prod, :f32))
+      |> Nx.as_type(type)
+    end
+  end
+
   defp bool_int(true), do: 1
   defp bool_int(false), do: 0
 end

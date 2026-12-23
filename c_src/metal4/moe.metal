@@ -584,6 +584,12 @@ DEFINE_GATHER_QMM_W4G64_GLU(f16,  half)
  * 3. Fused Zero-SMEM Decode Dispatch 2: Down-Proj + Weighted Combine (+ Res)
  * ========================================================================= */
 
+static inline float dfm_moe_round_dtype(float v, uint dtype) {
+    if (dtype == 0u) return float(bfloat(v));
+    if (dtype == 1u) return float(half(v));
+    return v;
+}
+
 template <typename T, bool INPLACE, uint LANES_PER_ROW>
 static inline void dfm_gather_qmm_combine_lanes(
     const device T *mid,
@@ -594,6 +600,7 @@ static inline void dfm_gather_qmm_combine_lanes(
     const device uchar *w_route,
     const device uchar *res,
     device T *out,
+    const device uchar *res_gate,
     constant GatherQmmCombineParams &p,
     uint2 tgid,
     uint sid,
@@ -644,10 +651,26 @@ static inline void dfm_gather_qmm_combine_lanes(
 
     if (lane_in_row == 0u) {
         ulong o_idx = ulong(m) * ulong(p.N) + ulong(r);
-        if constexpr (INPLACE) {
-            total += float(out[o_idx]);
-        } else if (p.epilogue == 1u) {
-            total += dfm_moe_read_f32(res, o_idx, p.res_dtype);
+        bool has_res = INPLACE || (p.epilogue == 1u);
+        if (has_res) {
+            float rv = INPLACE ? float(out[o_idx]) : dfm_moe_read_f32(res, o_idx, p.res_dtype);
+            uint rg_fl = p.res_gate_flags;
+            uint rg_mode = rg_fl & 3u;
+            if (rg_mode != 0u) {
+                bool rg_bcast = ((rg_fl >> 2) & 1u) != 0u;
+                uint rg_dt = (rg_fl >> 3) & 3u;
+                bool rg_round = ((rg_fl >> 5) & 1u) != 0u;
+                ulong g_idx = rg_bcast ? ulong(m) : o_idx;
+                float gv = dfm_moe_read_f32(res_gate, g_idx, rg_dt);
+                if (rg_mode == 2u) {
+                    gv = 1.0f / (1.0f + exp(-gv));
+                    if (rg_round) gv = dfm_moe_round_dtype(gv, rg_dt);
+                }
+                rv = rv * gv;
+                if (rg_round) rv = dfm_moe_round_dtype(rv, p.res_dtype);
+            }
+            if (((rg_fl >> 6) & 1u) != 0u) total = float(T(total));
+            total += rv;
         }
         out[o_idx] = T(total);
     }
@@ -663,6 +686,7 @@ static void dfm_gather_qmm_w4g64_combine_impl(
     const device uchar *w_route,
     const device uchar *res,
     device T *out,
+    const device uchar *res_gate,
     constant GatherQmmCombineParams &p,
     uint2 tgid,
     uint sid,
@@ -671,11 +695,11 @@ static void dfm_gather_qmm_w4g64_combine_impl(
 ) {
     uint num_sgs = tg_size >> 5;
     if (p.lanes_per_row == 8u) {
-        dfm_gather_qmm_combine_lanes<T, INPLACE, 8u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, p, tgid, sid, lid, num_sgs);
+        dfm_gather_qmm_combine_lanes<T, INPLACE, 8u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
     } else if (p.lanes_per_row == 16u) {
-        dfm_gather_qmm_combine_lanes<T, INPLACE, 16u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, p, tgid, sid, lid, num_sgs);
+        dfm_gather_qmm_combine_lanes<T, INPLACE, 16u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
     } else {
-        dfm_gather_qmm_combine_lanes<T, INPLACE, 32u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, p, tgid, sid, lid, num_sgs);
+        dfm_gather_qmm_combine_lanes<T, INPLACE, 32u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
     }
 }
 
@@ -689,14 +713,15 @@ kernel void dfm_m4_gather_qmm_w4g64_combine_##SFX(                              
     const device uchar *w_route [[buffer(5)]],                                            \
     const device uchar *res [[buffer(6)]],                                                \
     device T *out [[buffer(7)]],                                                          \
-    constant GatherQmmCombineParams &p [[buffer(8)]],                                     \
+    const device uchar *res_gate [[buffer(8)]],                                           \
+    constant GatherQmmCombineParams &p [[buffer(9)]],                                     \
     uint2 tgid [[threadgroup_position_in_grid]],                                          \
     uint sid [[simdgroup_index_in_threadgroup]],                                          \
     uint lid [[thread_index_in_simdgroup]],                                               \
     uint2 tg_size [[threads_per_threadgroup]]                                             \
 ) {                                                                                       \
     dfm_gather_qmm_w4g64_combine_impl<T, false>(                                          \
-        mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, p, tgid, sid, lid, tg_size.x \
+        mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, tg_size.x \
     );                                                                                    \
 }                                                                                         \
 kernel void dfm_m4_gather_qmm_w4g64_combine_##SFX##_inplace(                              \
@@ -708,14 +733,15 @@ kernel void dfm_m4_gather_qmm_w4g64_combine_##SFX##_inplace(                    
     const device uchar *w_route [[buffer(5)]],                                            \
     const device uchar *res [[buffer(6)]],                                                \
     device T *out [[buffer(7)]],                                                          \
-    constant GatherQmmCombineParams &p [[buffer(8)]],                                     \
+    const device uchar *res_gate [[buffer(8)]],                                           \
+    constant GatherQmmCombineParams &p [[buffer(9)]],                                     \
     uint2 tgid [[threadgroup_position_in_grid]],                                          \
     uint sid [[simdgroup_index_in_threadgroup]],                                          \
     uint lid [[thread_index_in_simdgroup]],                                               \
     uint2 tg_size [[threads_per_threadgroup]]                                             \
 ) {                                                                                       \
     dfm_gather_qmm_w4g64_combine_impl<T, true>(                                           \
-        mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, p, tgid, sid, lid, tg_size.x \
+        mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, tg_size.x \
     );                                                                                    \
 }
 

@@ -206,7 +206,9 @@ defmodule DarkFlameMaster.Graph.StageSpec do
   def reads({:top_k, st}), do: [st.input]
 
   def reads({:weighted_combine, st}) do
-    [st.x, st.weights] ++ if(st.residual, do: [st.residual], else: [])
+    [st.x, st.weights] ++
+      if(st.residual, do: [st.residual], else: []) ++
+      if(Map.get(st, :res_gate), do: [st.res_gate], else: [])
   end
 
   def reads({:quant_quantize, st}), do: [st.input]

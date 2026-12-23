@@ -176,8 +176,8 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
 
     match =
       Enum.find_value(indexed, fn
-        {{:reduce, %{op: :sum, input_type: acc_t, type: acc_t} = red}, red_idx}
-        when acc_t in @fast_float_types ->
+        {{:reduce, %{op: :sum, input_type: {:f, 32}, type: {:f, 32}} = red}, red_idx} ->
+          acc_t = {:f, 32}
           rank = tuple_size(red.input_shape)
 
           if rank >= 2 and red.axes == [rank - 2] and
@@ -203,11 +203,20 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
                                  post_st,
                                  red.out_node,
                                  red.out_shape,
+                                 m_outer,
                                  acc_t,
                                  nodes
                                ) do
-                            {:ok, res_id, res_t, out_id, out_t, out_shape} ->
-                              {post_idx, res_id, res_t, out_id, out_t, out_shape, post_st.id}
+                            {:ok, post_info} ->
+                              maybe_absorb_res_gate_sigmoid(
+                                post_info,
+                                post_idx,
+                                post_st.id,
+                                indexed,
+                                output_ids,
+                                consumers,
+                                nodes
+                              )
 
                             :error ->
                               nil
@@ -220,7 +229,23 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
                   end
 
                 case post_match do
-                  {post_idx, res_id, res_t, out_id, out_t, out_shape, stage_id} ->
+                  %{
+                    post_idx: post_idx,
+                    stage_id: stage_id,
+                    extra_drops: extra_drops,
+                    extra_temps: extra_temps,
+                    res_id: res_id,
+                    res_t: res_t,
+                    res_gate: res_gate,
+                    res_gate_type: res_gate_type,
+                    res_gate_mode: res_gate_mode,
+                    res_gate_bcast?: res_gate_bcast?,
+                    res_gate_round?: res_gate_round?,
+                    res_round_acc?: res_round_acc?,
+                    out_id: out_id,
+                    out_t: out_t,
+                    out_shape: out_shape
+                  } ->
                     fused =
                       {:weighted_combine,
                        %{
@@ -232,6 +257,12 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
                          weights_type: w_type,
                          residual: res_id,
                          res_type: res_t,
+                         res_gate: res_gate,
+                         res_gate_type: res_gate_type,
+                         res_gate_mode: res_gate_mode,
+                         res_gate_bcast?: res_gate_bcast?,
+                         res_gate_round?: res_gate_round?,
+                         res_round_acc?: res_round_acc?,
                          m_outer: m_outer,
                          k: k_dim,
                          d: d_dim,
@@ -241,10 +272,10 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
                        }}
 
                     %{
-                      indices: [mul_idx, red_idx],
+                      indices: extra_drops ++ [mul_idx, red_idx],
                       replace_idx: post_idx,
                       stage: fused,
-                      drop_temps: [red.input, red.out_node]
+                      drop_temps: extra_temps ++ [red.input, red.out_node]
                     }
 
                   nil ->
@@ -259,6 +290,12 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
                          weights_type: w_type,
                          residual: nil,
                          res_type: nil,
+                         res_gate: nil,
+                         res_gate_type: nil,
+                         res_gate_mode: :none,
+                         res_gate_bcast?: false,
+                         res_gate_round?: false,
+                         res_round_acc?: false,
                          m_outer: m_outer,
                          k: k_dim,
                          d: d_dim,
@@ -452,62 +489,147 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
          %{nodes: st_nodes, out_node: out_id, inputs: inputs, type: out_t, shape: out_shape},
          red_out_id,
          red_out_shape,
+         m_outer,
          acc_t,
          all_nodes
        ) do
     smap = Map.new(st_nodes, &{&1.id, &1})
 
-    if out_t not in @fast_float_types or out_shape != red_out_shape do
+    if acc_t != {:f, 32} or out_t not in @fast_float_types or
+         Types.shape_size(out_shape) != Types.shape_size(red_out_shape) do
       :error
     else
-      case Map.get(smap, out_id) do
-        %{op: :as_type, args: [^red_out_id]}
-        when inputs == [red_out_id] and acc_t == {:f, 32} ->
-          {:ok, nil, nil, out_id, out_t, out_shape}
+      case unwrap_trailing_post_views(Map.get(smap, out_id), red_out_shape, smap) do
+        {:ok, %{op: :as_type, args: [^red_out_id]}}
+        when inputs == [red_out_id] ->
+          {:ok,
+           %{
+             res_id: nil,
+             res_t: nil,
+             res_gate: nil,
+             res_gate_type: nil,
+             res_gate_mode: :none,
+             res_gate_bcast?: false,
+             res_gate_round?: false,
+             res_round_acc?: false,
+             out_id: out_id,
+             out_t: out_t,
+             out_shape: out_shape
+           }}
 
-        node ->
-          add_node =
+        {:ok, node} ->
+          {add_node, has_trailing_cast?} =
             case node do
-              %{op: :as_type, args: [inner]} -> Map.get(smap, inner)
-              %{op: :add} = a -> a
-              _ -> nil
+              %{op: :as_type, args: [inner]} -> {Map.get(smap, inner), true}
+              %{op: :add} = a -> {a, false}
+              _ -> {nil, false}
             end
 
           case add_node do
             %{op: :add, args: [u, v], type: add_t}
-            when (add_t == {:f, 32} and acc_t == {:f, 32}) or
-                   (add_t == acc_t and add_t == out_t) ->
-              match_combine_add_pair(u, v, red_out_id, red_out_shape, smap, inputs, all_nodes) ||
-                match_combine_add_pair(v, u, red_out_id, red_out_shape, smap, inputs, all_nodes) ||
+            when add_t == {:f, 32} or
+                   (not has_trailing_cast? and add_t == out_t and add_t in [{:bf, 16}, {:f, 16}]) ->
+              match_combine_add_pair(
+                u,
+                v,
+                red_out_id,
+                red_out_shape,
+                m_outer,
+                add_t,
+                smap,
+                inputs,
+                all_nodes
+              ) ||
+                match_combine_add_pair(
+                  v,
+                  u,
+                  red_out_id,
+                  red_out_shape,
+                  m_outer,
+                  add_t,
+                  smap,
+                  inputs,
+                  all_nodes
+                ) ||
                 :error
 
             _ ->
               :error
           end
           |> case do
-            {:ok, res_id, res_t} -> {:ok, res_id, res_t, out_id, out_t, out_shape}
-            _ -> :error
+            {:ok, info} ->
+              {:ok, Map.merge(info, %{out_id: out_id, out_t: out_t, out_shape: out_shape})}
+
+            _ ->
+              :error
           end
+
+        :error ->
+          :error
       end
     end
   end
+
+  defp unwrap_trailing_post_views(nil, _target_shape, _smap), do: :error
+
+  defp unwrap_trailing_post_views(%{shape: shape} = node, target_shape, _smap)
+       when shape == target_shape do
+    {:ok, node}
+  end
+
+  defp unwrap_trailing_post_views(%{op: op, args: [inner]}, target_shape, smap)
+       when op in [:reshape, :squeeze, :new_axis] do
+    unwrap_trailing_post_views(Map.get(smap, inner), target_shape, smap)
+  end
+
+  defp unwrap_trailing_post_views(_, _target_shape, _smap), do: :error
 
   defp match_combine_add_pair(
          red_expr,
          res_expr,
          red_out_id,
          red_out_shape,
+         m_outer,
+         add_t,
          smap,
          inputs,
          all_nodes
        ) do
-    red_ok? =
-      case Map.get(smap, red_expr) do
-        nil -> red_expr == red_out_id
-        %{op: :as_type, args: [^red_out_id]} -> true
-        _ -> false
+    red_round_mode =
+      case {add_t, Map.get(smap, red_expr)} do
+        {{:f, 32}, nil} when red_expr == red_out_id ->
+          {:ok, false}
+
+        {half_t, %{op: :as_type, args: [^red_out_id], type: half_t}}
+        when half_t in [{:bf, 16}, {:f, 16}] ->
+          {:ok, true}
+
+        _ ->
+          :error
       end
 
+    case red_round_mode do
+      {:ok, round_acc?} ->
+        case match_plain_residual(res_expr, red_out_id, red_out_shape, smap, inputs, all_nodes) ||
+               match_gated_residual(
+                 res_expr,
+                 red_out_id,
+                 red_out_shape,
+                 m_outer,
+                 smap,
+                 inputs,
+                 all_nodes
+               ) do
+          {:ok, info} -> {:ok, Map.put(info, :res_round_acc?, round_acc?)}
+          _ -> nil
+        end
+
+      :error ->
+        nil
+    end
+  end
+
+  defp match_plain_residual(res_expr, red_out_id, red_out_shape, smap, inputs, all_nodes) do
     res_id =
       case Map.get(smap, res_expr) do
         nil ->
@@ -525,13 +647,284 @@ defmodule DarkFlameMaster.Graph.Fuse.MoE do
           nil
       end
 
-    if red_ok? and res_id != nil and res_id != red_out_id and
+    if res_id != nil and res_id != red_out_id and
          Enum.sort(inputs) == Enum.sort([red_out_id, res_id]) do
       res_node = Map.fetch!(all_nodes, res_id)
 
       if res_node.shape == red_out_shape and res_node.type in @fast_float_types do
-        {:ok, res_id, res_node.type}
+        {:ok,
+         %{
+           res_id: res_id,
+           res_t: res_node.type,
+           res_gate: nil,
+           res_gate_type: nil,
+           res_gate_mode: :none,
+           res_gate_bcast?: false,
+           res_gate_round?: false
+         }}
       end
+    end
+  end
+
+  defp match_gated_residual(
+         res_expr,
+         red_out_id,
+         red_out_shape,
+         m_outer,
+         smap,
+         inputs,
+         all_nodes
+       ) do
+    mul_node =
+      case Map.get(smap, res_expr) do
+        %{op: :multiply} = m ->
+          m
+
+        %{op: :as_type, args: [inner], type: dst_t} ->
+          case Map.get(smap, inner) do
+            %{op: :multiply, type: src_t} = m ->
+              if lossless_float_widening_cast?(src_t, dst_t), do: m, else: nil
+
+            _ ->
+              nil
+          end
+
+        _ ->
+          nil
+      end
+
+    case mul_node do
+      %{op: :multiply, args: [m_a, m_b], type: mul_t} when mul_t in @fast_float_types ->
+        match_gated_mul_pair(
+          m_a,
+          m_b,
+          mul_t,
+          red_out_id,
+          red_out_shape,
+          m_outer,
+          smap,
+          inputs,
+          all_nodes
+        ) ||
+          match_gated_mul_pair(
+            m_b,
+            m_a,
+            mul_t,
+            red_out_id,
+            red_out_shape,
+            m_outer,
+            smap,
+            inputs,
+            all_nodes
+          )
+
+      _ ->
+        nil
+    end
+  end
+
+  defp match_gated_mul_pair(
+         res_side,
+         gate_side,
+         mul_t,
+         red_out_id,
+         red_out_shape,
+         m_outer,
+         smap,
+         inputs,
+         all_nodes
+       ) do
+    with {:ok, res_id, res_t} <- extract_combine_x(res_side, smap, red_out_shape, all_nodes),
+         {:ok, g_id, g_t, g_mode, g_bcast?, sig_t} <-
+           extract_res_gate(gate_side, smap, red_out_shape, m_outer, all_nodes),
+         true <- res_id != red_out_id and g_id != red_out_id,
+         true <- view_root_in_nodes(res_id, all_nodes) != view_root_in_nodes(g_id, all_nodes),
+         true <- Enum.sort(inputs) == Enum.sort(Enum.uniq([red_out_id, res_id, g_id])),
+         {:ok, round?} <- resolve_res_gate_rounding(mul_t, res_t, g_mode, sig_t, g_t) do
+      {:ok,
+       %{
+         res_id: res_id,
+         res_t: res_t,
+         res_gate: g_id,
+         res_gate_type: g_t,
+         res_gate_mode: g_mode,
+         res_gate_bcast?: g_bcast?,
+         res_gate_round?: round?
+       }}
+    else
+      _ -> nil
+    end
+  end
+
+  defp resolve_res_gate_rounding(mul_t, res_t, g_mode, sig_t, g_t) do
+    cond do
+      mul_t == res_t and res_t in [{:bf, 16}, {:f, 16}] and
+          (g_mode == :mul or sig_t == g_t) ->
+        {:ok, true}
+
+      mul_t == {:f, 32} and (g_mode == :mul or sig_t == {:f, 32}) ->
+        {:ok, false}
+
+      mul_t == {:f, 32} and g_mode == :sigmoid_mul and sig_t == g_t and res_t == {:f, 32} ->
+        {:ok, true}
+
+      true ->
+        :error
+    end
+  end
+
+  defp extract_res_gate(expr_id, smap, red_out_shape, m_outer, all_nodes) do
+    rank = tuple_size(red_out_shape)
+
+    unwrapped =
+      case Map.get(smap, expr_id) do
+        %{op: :as_type, args: [inner], type: dst_t} ->
+          src_node = Map.get(smap, inner) || Map.fetch!(all_nodes, inner)
+          if lossless_float_widening_cast?(src_node.type, dst_t), do: inner, else: nil
+
+        _ ->
+          expr_id
+      end
+
+    if unwrapped == nil do
+      :error
+    else
+      case Map.get(smap, unwrapped) do
+        %{op: :broadcast, args: [b_src], axes: b_axes} ->
+          b_src_node = Map.get(smap, b_src) || Map.fetch!(all_nodes, b_src)
+
+          axes_ok? =
+            (b_src_node.shape == put_elem(red_out_shape, rank - 1, 1) and
+               b_axes == Enum.to_list(0..(rank - 1)//1)) or
+              (b_src_node.shape == Tuple.delete_at(red_out_shape, rank - 1) and
+                 b_axes == Enum.to_list(0..(rank - 2)//1))
+
+          if axes_ok? do
+            case unwrap_res_gate_leaf(b_src, smap, all_nodes) do
+              {:ok, g_id, g_mode, sig_t} ->
+                g_node = Map.fetch!(all_nodes, g_id)
+
+                if g_node.type in @fast_float_types and
+                     Types.shape_size(g_node.shape) == m_outer do
+                  {:ok, g_id, g_node.type, g_mode, true, sig_t}
+                else
+                  :error
+                end
+
+              :error ->
+                :error
+            end
+          else
+            :error
+          end
+
+        _ ->
+          case unwrap_res_gate_leaf(unwrapped, smap, all_nodes) do
+            {:ok, g_id, g_mode, sig_t} ->
+              g_node = Map.fetch!(all_nodes, g_id)
+
+              if g_node.type in @fast_float_types and g_node.shape == red_out_shape do
+                {:ok, g_id, g_node.type, g_mode, false, sig_t}
+              else
+                :error
+              end
+
+            :error ->
+              :error
+          end
+      end
+    end
+  end
+
+  defp unwrap_res_gate_leaf(id, smap, all_nodes) do
+    case Map.get(smap, id) do
+      nil ->
+        {:ok, id, :mul, nil}
+
+      %{op: op, args: [inner]} when op in [:reshape, :squeeze, :new_axis] ->
+        unwrap_res_gate_leaf(inner, smap, all_nodes)
+
+      %{op: :as_type, args: [inner], type: dst_t} ->
+        src_node = Map.get(smap, inner) || Map.fetch!(all_nodes, inner)
+
+        if lossless_float_widening_cast?(src_node.type, dst_t),
+          do: unwrap_res_gate_leaf(inner, smap, all_nodes),
+          else: :error
+
+      %{op: :sigmoid, args: [inner], type: sig_t} ->
+        case unwrap_combine_w_leaf(inner, smap, all_nodes) do
+          nil -> :error
+          g_id -> {:ok, g_id, :sigmoid_mul, sig_t}
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp maybe_absorb_res_gate_sigmoid(
+         %{res_gate_mode: :mul, res_gate: g_id, res_gate_type: g_t, res_id: res_id} = info,
+         post_idx,
+         stage_id,
+         indexed,
+         output_ids,
+         consumers,
+         all_nodes
+       ) do
+    absorbed =
+      if not MapSet.member?(output_ids, g_id) and Map.get(consumers, g_id, 0) == 1 do
+        case find_stage_producing(indexed, g_id) do
+          {{:fused_elem,
+            %{nodes: [%{op: :sigmoid, args: [raw_g], type: sig_t}], inputs: [raw_g]} = sig_st},
+           sig_idx}
+          when sig_idx < post_idx and sig_t == g_t ->
+            raw_node = Map.fetch!(all_nodes, raw_g)
+
+            if length(Map.get(sig_st, :out_nodes, [sig_st.out_node])) == 1 and
+                 raw_node.type == g_t and
+                 view_root_in_nodes(raw_g, all_nodes) != view_root_in_nodes(res_id, all_nodes) and
+                 (info.res_gate_round? or sig_t == {:f, 32}) do
+              %{
+                info
+                | res_gate: raw_g,
+                  res_gate_mode: :sigmoid_mul
+              }
+              |> Map.merge(%{
+                post_idx: post_idx,
+                stage_id: stage_id,
+                extra_drops: [sig_idx],
+                extra_temps: [g_id]
+              })
+            end
+
+          _ ->
+            nil
+        end
+      end
+
+    absorbed ||
+      Map.merge(info, %{post_idx: post_idx, stage_id: stage_id, extra_drops: [], extra_temps: []})
+  end
+
+  defp maybe_absorb_res_gate_sigmoid(
+         info,
+         post_idx,
+         stage_id,
+         _indexed,
+         _output_ids,
+         _consumers,
+         _all_nodes
+       ) do
+    Map.merge(info, %{post_idx: post_idx, stage_id: stage_id, extra_drops: [], extra_temps: []})
+  end
+
+  defp view_root_in_nodes(id, all_nodes) do
+    case Map.get(all_nodes, id) do
+      %{op: op, args: [src | _]} when op in [:reshape, :squeeze, :new_axis, :slice, :bitcast] ->
+        view_root_in_nodes(src, all_nodes)
+
+      _ ->
+        id
     end
   end
 end

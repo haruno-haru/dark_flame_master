@@ -1812,11 +1812,17 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
         WT: DType,
         RT: DType,
         OT: DType,
+        GT: DType,
         HAS_RES: Bool,
+        RG_MODE: Int,
+        RG_BCAST: Bool,
+        RG_ROUND: Bool,
+        ROUND_ACC: Bool,
     ](
         x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
         w_ptr: Pointer[Scalar[WT], MutAnyOrigin],
         res_ptr: Pointer[Scalar[RT], MutAnyOrigin],
+        rg_ptr: Pointer[Scalar[GT], MutAnyOrigin],
         out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
         m_outer: Int32,
         k_dim: Int32,
@@ -1834,13 +1840,34 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
             var w_base = m * k_i
             var x_base = w_base * d_i + col
             var o_off = m * d_i + col
+            var gb_s = Float32(1.0)
+            comptime if HAS_RES and RG_MODE != 0 and RG_BCAST:
+                gb_s = Float32(rg_ptr[unsafe_offset=m])
+                comptime if RG_MODE == 2:
+                    gb_s = Float32(1.0) / (Float32(1.0) + exp(-gb_s))
+                    comptime if RG_ROUND:
+                        gb_s = Float32(Scalar[GT](gb_s))
             if vec_ok:
                 var acc = SIMD[DType.float32, 4](0.0)
                 for k in range(k_i):
                     var wv = Float32(w_ptr[unsafe_offset=w_base + k])
                     acc += x_ptr.unsafe_load[width=4](x_base + k * d_i).cast[DType.float32]() * wv
                 comptime if HAS_RES:
-                    acc += res_ptr.unsafe_load[width=4](o_off).cast[DType.float32]()
+                    var rv = res_ptr.unsafe_load[width=4](o_off).cast[DType.float32]()
+                    comptime if RG_MODE != 0:
+                        var gv = SIMD[DType.float32, 4](gb_s)
+                        comptime if not RG_BCAST:
+                            gv = rg_ptr.unsafe_load[width=4](o_off).cast[DType.float32]()
+                            comptime if RG_MODE == 2:
+                                gv = SIMD[DType.float32, 4](1.0) / (SIMD[DType.float32, 4](1.0) + exp(-gv))
+                                comptime if RG_ROUND:
+                                    gv = gv.cast[GT]().cast[DType.float32]()
+                        rv = rv * gv
+                        comptime if RG_ROUND:
+                            rv = rv.cast[RT]().cast[DType.float32]()
+                    comptime if ROUND_ACC:
+                        acc = acc.cast[OT]().cast[DType.float32]()
+                    acc += rv
                 out_ptr.unsafe_store[width=4](o_off, acc.cast[OT]())
             else:
                 for j in range(4):
@@ -1851,7 +1878,21 @@ defmodule DarkFlameMaster.Codegen.GPU.LibCore do
                             var wv = Float32(w_ptr[unsafe_offset=w_base + k])
                             acc += Float32(x_ptr[unsafe_offset=x_base + k * d_i + j]) * wv
                         comptime if HAS_RES:
-                            acc += Float32(res_ptr[unsafe_offset=o_off + j])
+                            var rv = Float32(res_ptr[unsafe_offset=o_off + j])
+                            comptime if RG_MODE != 0:
+                                var gv = gb_s
+                                comptime if not RG_BCAST:
+                                    gv = Float32(rg_ptr[unsafe_offset=o_off + j])
+                                    comptime if RG_MODE == 2:
+                                        gv = Float32(1.0) / (Float32(1.0) + exp(-gv))
+                                        comptime if RG_ROUND:
+                                            gv = Float32(Scalar[GT](gv))
+                                rv = rv * gv
+                                comptime if RG_ROUND:
+                                    rv = Float32(Scalar[RT](rv))
+                            comptime if ROUND_ACC:
+                                acc = Float32(Scalar[OT](acc))
+                            acc += rv
                         out_ptr[unsafe_offset=o_off + j] = Scalar[OT](acc)
             m += Int(grid_dim.y)
     """
