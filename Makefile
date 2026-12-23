@@ -16,10 +16,14 @@ NIF_INCS = $(addprefix $(NIF_INC_DIR)/,m4_shim.inc config.inc atoms.inc state.in
 HEADERS = c_src/dfm_dlpack_abi.h c_src/dfm_standalone_verify.h c_src/dfm_metal4_bridge.h
 DFM_METAL4 ?= auto
 M4_BUILD_DIR = $(MIX_APP_PATH)/dfm_m4_build
-M4_METAL_SRC = c_src/metal4/dfm_metal4_kernels.metal
+M4_METAL_DIR = c_src/metal4
+M4_METAL_HDR = $(M4_METAL_DIR)/dfm_m4_common.h
+M4_METAL_SRCS = $(addprefix $(M4_METAL_DIR)/,qmm_gemv.metal qmm_nax.metal gemm.metal norm_rope.metal flash_decode.metal flash_prefill.metal elementwise.metal indexing_reduce.metal)
 M4_OBJC_SRC = c_src/dfm_metal4_bridge.m
 M4_VALIDATE_INC = c_src/dfm_metal4_plan_validate.inc
-M4_AIR = $(M4_BUILD_DIR)/dfm_metal4_kernels.air
+M4_AIRS = $(patsubst $(M4_METAL_DIR)/%.metal,$(M4_BUILD_DIR)/%.air,$(M4_METAL_SRCS))
+M4_DEPS = $(M4_AIRS:.air=.d)
+M4_METAL_FLAGS = -std=metal4.0 -O2 -fno-fast-math -I $(M4_METAL_DIR)
 M4_METALLIB = $(M4_BUILD_DIR)/dfm_metal4.metallib
 M4_OBJ = $(M4_BUILD_DIR)/dfm_metal4_bridge.o
 M4_CONFIG_STAMP = $(M4_BUILD_DIR)/.build_config
@@ -140,7 +144,7 @@ ifneq ($(strip $(MAKECMDGOALS)),clean)
 else
   M4_BRIDGE_ABI := 0
 endif
-M4_CONFIG_VAL := enabled=$(DFM_METAL4_ENABLED)|abi=$(M4_BRIDGE_ABI)|os=$(TARGET_OS)|arch=$(TARGET_ARCH)|debug=$(if $(DEBUG),1,0)|dev=$(M4_DEV_DIR)|metal=$(M4_METAL_VER)|cc=$(CC)|cpp=$(CPPFLAGS)|ncf=$(NIF_CFLAGS)|cf=$(CFLAGS)|m4cf=$(M4_OBJC_CFLAGS)|nld=$(NIF_LDFLAGS)|ld=$(LDFLAGS)|nlib=$(NIF_LDLIBS)|lib=$(LDLIBS)
+M4_CONFIG_VAL := enabled=$(DFM_METAL4_ENABLED)|abi=$(M4_BRIDGE_ABI)|os=$(TARGET_OS)|arch=$(TARGET_ARCH)|debug=$(if $(DEBUG),1,0)|dev=$(M4_DEV_DIR)|metal=$(M4_METAL_VER)|m4srcs=$(M4_METAL_SRCS)|m4flags=$(M4_METAL_FLAGS)|cc=$(CC)|cpp=$(CPPFLAGS)|ncf=$(NIF_CFLAGS)|cf=$(CFLAGS)|m4cf=$(M4_OBJC_CFLAGS)|nld=$(NIF_LDFLAGS)|ld=$(LDFLAGS)|nlib=$(NIF_LDLIBS)|lib=$(LDLIBS)
 M4_CONFIG_SAFE := $(strip $(subst ',_,$(subst ",_,$(M4_CONFIG_VAL))))
 M4_CONFIG_CUR := $(if $(filter clean,$(MAKECMDGOALS)),,$(shell cat "$(M4_CONFIG_STAMP)" 2>/dev/null || true))
 ifneq ($(M4_CONFIG_CUR),$(M4_CONFIG_SAFE))
@@ -162,10 +166,15 @@ all: $(NIF_SO)
 	@:
 
 ifeq ($(DFM_METAL4_ENABLED),1)
-$(M4_METALLIB): $(M4_METAL_SRC) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+$(M4_AIRS): $(M4_BUILD_DIR)/%.air: $(M4_METAL_DIR)/%.metal $(M4_METAL_HDR) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
 	@ mkdir -p "$(M4_BUILD_DIR)"
-	$(M4_XCRUN) metal -std=metal4.0 -O2 -fno-fast-math -c "$(M4_METAL_SRC)" -o "$(M4_AIR)"
-	$(M4_XCRUN) metallib "$(M4_AIR)" -o "$(M4_METALLIB)"
+	$(M4_XCRUN) metal $(M4_METAL_FLAGS) -MMD -MP -MF "$(@:.air=.d)" -c "$<" -o "$@"
+
+$(M4_METALLIB): $(M4_AIRS) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+	@ mkdir -p "$(M4_BUILD_DIR)"
+	$(M4_XCRUN) metallib $(foreach f,$(M4_AIRS),"$(f)") -o "$@"
+
+-include $(M4_DEPS)
 
 $(M4_OBJ): $(M4_OBJC_SRC) $(M4_VALIDATE_INC) c_src/dfm_metal4_bridge.h $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
 	@ mkdir -p "$(M4_BUILD_DIR)"

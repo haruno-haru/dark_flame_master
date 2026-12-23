@@ -6,7 +6,9 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
   @root Path.expand("..", __DIR__)
   @bridge_h Path.join(@root, "c_src/dfm_metal4_bridge.h")
   @bridge_validate Path.join(@root, "c_src/dfm_metal4_plan_validate.inc")
-  @metal_src Path.join(@root, "c_src/metal4/dfm_metal4_kernels.metal")
+  @metal_dir Path.join(@root, "c_src/metal4")
+  @metal_common Path.join(@root, "c_src/metal4/dfm_m4_common.h")
+  @makefile Path.join(@root, "Makefile")
   @plan_ex Path.join(@root, "lib/dark_flame_master/metal4_plan.ex")
 
   describe "host-independent Metal 4 C header, ObjC bridge, shader, and Elixir ABI parity" do
@@ -98,7 +100,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
     test "C header wire structs and 18 bridge/shader POD parameter structs match _Static_assert layouts" do
       h_src = File.read!(@bridge_h)
       m_src = File.read!(@bridge_validate)
-      metal_src = File.read!(@metal_src)
+      metal_src = File.read!(@metal_common)
       c_defs = parse_c_uint_defines(h_src)
 
       h_asserts = parse_static_assert_sizes(h_src)
@@ -230,6 +232,57 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
       assert ncmd >= 1
       assert byte_size(rest) == ncmd * 504
       assert byte_size(bin) == 24 + ncmd * 504
+    end
+
+    test "modular c_src/metal4/*.metal shaders declare exact 101 unique kernel entry points matching kKernelNames" do
+      m_names = @bridge_validate |> File.read!() |> parse_objc_kernel_names()
+      metal_files = Path.wildcard(Path.join(@metal_dir, "*.metal")) |> Enum.sort()
+      basenames = Enum.map(metal_files, &Path.basename/1)
+
+      assert basenames == [
+               "elementwise.metal",
+               "flash_decode.metal",
+               "flash_prefill.metal",
+               "gemm.metal",
+               "indexing_reduce.metal",
+               "norm_rope.metal",
+               "qmm_gemv.metal",
+               "qmm_nax.metal"
+             ]
+
+      # Ensure Makefile M4_METAL_SRCS matches exact disk TU inventory
+      mk_src = File.read!(@makefile)
+
+      [_, mk_list] =
+        Regex.run(
+          ~r/^M4_METAL_SRCS\s*=\s*\$\(addprefix\s+\$\(M4_METAL_DIR\)\/,([^)]+)\)/m,
+          mk_src
+        )
+
+      mk_basenames = mk_list |> String.split(~r/\s+/, trim: true) |> Enum.sort()
+      assert mk_basenames == basenames
+
+      # Disallow [[visible]]/[[stitchable]]/host_name exports and TU-local *Params structs
+      for path <- [@metal_common | metal_files] do
+        clean = path |> File.read!() |> strip_c_comments()
+
+        refute Regex.match?(~r/\[\[\s*(?:visible|stitchable)\s*\]\]|\bhost_name\b/, clean),
+               "Unexpected [[visible]]/[[stitchable]]/host_name shader export in #{Path.basename(path)}"
+
+        if path != @metal_common do
+          assert map_size(parse_metal_structs(clean)) == 0,
+                 "POD *Params struct must live in dfm_m4_common.h, found one in #{Path.basename(path)}"
+        end
+      end
+
+      expanded_names =
+        Enum.flat_map(metal_files, fn path ->
+          path |> File.read!() |> expand_metal_kernel_names()
+        end)
+
+      assert length(expanded_names) == 101
+      assert length(Enum.uniq(expanded_names)) == 101
+      assert Enum.sort(expanded_names) == Enum.sort(m_names)
     end
   end
 
@@ -373,6 +426,47 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
     src
     |> String.replace(~r/\/\*.*?\*\//s, " ")
     |> String.replace(~r/\/\/[^\n]*/, "")
+  end
+
+  defp expand_metal_kernel_names(src) do
+    clean = strip_c_comments(src)
+
+    # Strip #define macro definitions before scanning direct shader entry points so
+    # macro template bodies are not double-counted alongside their instantiations.
+    without_macros =
+      Regex.replace(~r/^\s*#define\s+[^\n]*(?:\\\n[^\n]*)*/m, clean, "")
+
+    direct =
+      Regex.scan(~r/\b(?:kernel|vertex|fragment)\s+\S+\s+([A-Za-z_]\w*)\s*\(/, without_macros)
+      |> Enum.map(fn [_, name] -> name end)
+
+    macro_defs =
+      Regex.scan(~r/#define\s+(DEFINE_[A-Z0-9_]+)\(([^)]*)\)((?:[^\n]*\\\n)*[^\n]*)/, clean)
+      |> Map.new(fn [_, mname, params_str, body] ->
+        params = params_str |> String.split(",") |> Enum.map(&String.trim/1)
+
+        templates =
+          Regex.scan(~r/\b(?:kernel|vertex|fragment)\s+\S+\s+([A-Za-z0-9_#]+)\s*\(/, body)
+          |> Enum.map(fn [_, tmpl] -> tmpl end)
+
+        {mname, {params, templates}}
+      end)
+
+    expanded =
+      Regex.scan(~r/^\s*(DEFINE_[A-Z0-9_]+)\(([^)]*)\)/m, clean)
+      |> Enum.flat_map(fn [_, mname, args_str] ->
+        {params, templates} = Map.fetch!(macro_defs, mname)
+        args = args_str |> String.split(",") |> Enum.map(&String.trim/1)
+        env = Enum.zip(params, args) |> Map.new()
+
+        Enum.map(templates, fn tmpl ->
+          tmpl
+          |> String.split("##")
+          |> Enum.map_join("", fn tok -> Map.get(env, tok, tok) end)
+        end)
+      end)
+
+    direct ++ expanded
   end
 
   defp extract_elixir_int_attributes(path) do

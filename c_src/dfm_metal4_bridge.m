@@ -684,6 +684,18 @@ DfmM4Ctx *dfm_m4_ctx_create(
         ctx->counters = counters;
         snprintf(ctx->device_name, sizeof(ctx->device_name), "%s", dev_name_c);
 
+        NSArray<NSString *> *libFnNames = [lib functionNames];
+        if (libFnNames == nil || [libFnNames count] != DFM_M4_KERNEL_COUNT) {
+            if (err_reason && err_reason_cap > 0) {
+                snprintf(err_reason, err_reason_cap,
+                         "shader library kernel count mismatch: got %lu expected %u",
+                         (unsigned long)(libFnNames != nil ? [libFnNames count] : 0u),
+                         (unsigned)DFM_M4_KERNEL_COUNT);
+            }
+            dfm_m4_ctx_destroy(ctx);
+            return NULL;
+        }
+
         for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
             NSString *fnName = [NSString stringWithUTF8String:kKernelNames[i]];
             id<MTLFunction> fn = (fnName != nil) ? [lib newFunctionWithName:fnName] : nil;

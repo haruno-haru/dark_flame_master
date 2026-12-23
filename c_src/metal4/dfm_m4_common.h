@@ -1,0 +1,286 @@
+#ifndef DFM_M4_COMMON_H
+#define DFM_M4_COMMON_H
+
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+
+static constant float DFM_LOG2E = 1.44269504088896340736f;
+
+/* =========================================================================
+ * POD Parameter Structs (<= 128 bytes each, bound at buffer(nargs))
+ * ========================================================================= */
+
+struct QmmParams {
+    uint M;
+    uint N;
+    uint K;
+    uint group_size;
+    uint has_bias;
+    uint epilogue;   /* 0: none, 1: separate residual, 2: in-place residual */
+    uint pad0;
+    uint pad1;
+};
+
+struct GemmParams {
+    uint M;
+    uint N;
+    uint K;
+    uint epilogue;
+    uint batch_count;
+    uint a_batch_stride;
+    uint b_batch_stride;
+    uint out_batch_stride;
+};
+
+struct RmsNormParams {
+    uint rows;
+    uint cols;
+    uint has_gamma;
+    uint cast_before_gamma;
+    uint eps_bits;
+    uint denom_bits;
+    uint gamma_shift_bits;
+    uint round_shift;
+};
+
+struct QkvPostParams {
+    uint half_d;
+    uint q_rows;
+    uint kv_rows;
+    uint flags; /* bit0:q_norm, bit1:k_norm, bit2:q_gam, bit3:k_gam, bit4:q_cbg, bit5:k_cbg,
+                   bit6:cs_full, bit7:cos_last_unit, bit8:sin_last_unit, bit9:has_k_slice,
+                   bit10:has_v_slice, bit11:has_dyn_start, bit12:dyn_is_s32 */
+    uint q_slice_stride;
+    uint q_slice_off;
+    uint q_slice_heads;
+    uint k_slice_stride;
+    uint k_slice_off;
+    uint k_slice_heads;
+    uint v_slice_stride;
+    uint v_slice_off;
+    uint v_slice_heads;
+    uint q_norm_eps_bits;
+    uint q_norm_inv_denom_bits;
+    uint k_norm_eps_bits;
+    uint k_norm_inv_denom_bits;
+    uint S;
+    uint H_q;
+    uint H_kv;
+    uint cos_sb;
+    uint cos_ss;
+    uint cos_sh;
+    uint sin_sb;
+    uint sin_ss;
+    uint sin_sh;
+    ulong static_tbase;
+    ulong dyn_stride;
+    uint dyn_max_start;
+    uint k_seq_dim;
+};
+
+struct FlashDecodeParams {
+    uint B;
+    uint H_q;
+    uint H_kv;
+    uint S_q;
+    uint S_kv;
+    uint D;
+    uint num_splits;
+    uint scale_bits;
+    uint flags; /* bit0:bshd, bit1:has_mask, bit2:mask_batched, bit3:causal */
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct FlashPrefillParams {
+    uint B;
+    uint H_q;
+    uint H_kv;
+    uint S_q;
+    uint S_kv;
+    uint scale_bits;
+    uint flags; /* bit0:bshd, bit1:causal, bit2:has_mask, bit3:mask_batched */
+    uint pad0;
+};
+
+struct SplitSwigluParams {
+    uint rows;
+    uint src_last;
+    uint dst_last;
+    uint gate_off;
+    uint up_off;
+    uint flags; /* bit0: silu_on_up */
+    uint pad0;
+    uint pad1;
+};
+
+struct QuantDequantParams {
+    uint rows;
+    uint k_in;
+    uint bits;       /* 4 or 8 */
+    uint group_size; /* 32, 64, 128 */
+    uint has_bias;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct Gather1DParams {
+    uint num_indices;
+    uint row_bytes;
+    uint table_rows;
+    uint idx_is_s32;
+};
+
+struct CopyBytesParams {
+    ulong nbytes;
+};
+
+struct SliceNdParams {
+    uint ndim;
+    uint elem_bytes;
+    uint total_elems;
+    uint pad0;
+    uint out_shape[6];
+    uint in_strides[6];
+    uint starts[6];
+};
+
+struct PutSliceNdParams {
+    uint ndim;
+    uint elem_bytes;
+    uint total_elems;
+    uint dyn_axis; /* 0xFF if none */
+    uint dyn_max;
+    uint dyn_is_s32;
+    uint src_shape[6];
+    uint dst_strides[6];
+    uint starts[6];
+};
+
+struct IotaParams {
+    uint total_elems;
+    uint axis_len;
+    uint inner_stride;
+    uint pad0;
+};
+
+struct IotaMaskParams {
+    uint total_elems;
+    uint axis_len;
+    uint inner_stride;
+    uint cmp_op; /* 0: <=, 1: < */
+    uint pos_is_s32;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct ElemBinaryParams {
+    uint total_elems;
+    uint op; /* 0:add, 1:sub, 2:mul, 3:div, 4:max, 5:min */
+    uint a_is_scalar;
+    uint b_is_scalar;
+    uint scalar_b_bits;
+    uint flags; /* bit0: b_is_const_scalar */
+    uint pad0;
+    uint pad1;
+};
+
+struct ElemUnaryParams {
+    uint total_elems;
+    uint op; /* 0:copy, 1:neg, 2:silu, 3:sigmoid, 4:exp, 5:rsqrt, 6:relu, 7:gelu_tanh, 8:abs, 9:sqrt */
+    uint pad0;
+    uint pad1;
+};
+
+struct CastParams {
+    uint total_elems;
+    uint src_code; /* 0:bf16, 1:f16, 2:f32, 3:s32, 4:s64, 5:u8, 6:u32 */
+    uint dst_code;
+    uint pad0;
+};
+
+struct ArgReduceParams {
+    uint outer_size;
+    uint red_size;
+    uint in_dtype;   /* 0:bf16, 1:f16, 2:f32, 3:s32, 4:s64 */
+    uint out_dtype;  /* 0:s64, 1:s32 */
+    uint is_min;     /* 0:argmax, 1:argmin */
+    uint tie_high;   /* 0:low, 1:high */
+    uint num_splits; /* 2-stage split count (<= 64); 0 for single-stage */
+    uint pad1;
+};
+
+
+/* =========================================================================
+ * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)
+ * ========================================================================= */
+
+static inline float4 dfm_unpack_w4_raw_lo4(uint w) {
+    ushort4 nib = ushort4(
+        ushort(w & 0xFu),
+        ushort((w >> 4) & 0xFu),
+        ushort((w >> 8) & 0xFu),
+        ushort((w >> 12) & 0xFu)
+    );
+    return float4(as_type<bfloat4>(ushort4(0x4300u) | nib));
+}
+
+static inline float4 dfm_unpack_w4_raw_hi4(uint w) {
+    ushort4 nib = ushort4(
+        ushort((w >> 16) & 0xFu),
+        ushort((w >> 20) & 0xFu),
+        ushort((w >> 24) & 0xFu),
+        ushort((w >> 28) & 0xFu)
+    );
+    return float4(as_type<bfloat4>(ushort4(0x4300u) | nib));
+}
+
+static inline float4 dfm_unpack_w4_lo4(uint w, float sub_bias) {
+    return dfm_unpack_w4_raw_lo4(w) - sub_bias;
+}
+
+static inline float4 dfm_unpack_w4_hi4(uint w, float sub_bias) {
+    return dfm_unpack_w4_raw_hi4(w) - sub_bias;
+}
+
+static inline float4 dfm_unpack_w8_4(uint w, float sub_bias) {
+    return float4(
+        float(w & 0xFFu),
+        float((w >> 8) & 0xFFu),
+        float((w >> 16) & 0xFFu),
+        float((w >> 24) & 0xFFu)
+    ) - sub_bias;
+}
+
+static inline uint dfm_qg_shift_w4(uint group_size) {
+    return (group_size == 32u) ? 0u : ((group_size == 64u) ? 1u : 2u);
+}
+
+static inline uint dfm_qg_shift_w8(uint group_size) {
+    return (group_size == 32u) ? 1u : ((group_size == 64u) ? 2u : 3u);
+}
+
+/* Overflow/underflow-safe F32 scaling by exp2(d_log2) across extreme score gaps with large V. */
+static inline float dfm_scale_exp2_f32(float x, float d_log2) {
+    if (!isfinite(x)) return x * exp2(d_log2);
+    if (d_log2 > -120.0f) return x * exp2(d_log2);
+    if (d_log2 >= -240.0f) {
+        float s = exp2(d_log2 * 0.5f);
+        return (x * s) * s;
+    }
+    if (d_log2 >= -360.0f) {
+        float s = exp2(d_log2 * (1.0f / 3.0f));
+        return ((x * s) * s) * s;
+    }
+    return 0.0f;
+}
+
+#endif /* DFM_M4_COMMON_H */
