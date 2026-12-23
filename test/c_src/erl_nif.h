@@ -111,6 +111,7 @@ static _Atomic int g_mock_process_alive = 1;
 static _Atomic uint64_t g_mock_send_count = 0;
 static _Atomic uint64_t g_mock_env_free_count = 0;
 static void (*g_mock_env_free_hook)(ErlNifEnv *env) = NULL;
+static void (*g_mock_send_hook)(ErlNifEnv *msg_env, ERL_NIF_TERM msg) = NULL;
 
 static inline MockTermNode *mock_node(ERL_NIF_TERM t) {
     return (MockTermNode *)(uintptr_t)t;
@@ -485,7 +486,10 @@ static inline int enif_is_process_alive(ErlNifEnv *env, ErlNifPid *pid) {
 }
 
 static inline int enif_send(ErlNifEnv *env, const ErlNifPid *to_pid, ErlNifEnv *msg_env, ERL_NIF_TERM msg) {
-    (void)env; (void)to_pid; (void)msg_env; (void)msg;
+    (void)env; (void)to_pid;
+    if (g_mock_send_hook != NULL) {
+        g_mock_send_hook(msg_env, msg);
+    }
     atomic_fetch_add_explicit(&g_mock_send_count, 1, memory_order_release);
     return 1;
 }
