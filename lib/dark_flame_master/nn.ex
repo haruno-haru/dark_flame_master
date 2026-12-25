@@ -1369,6 +1369,59 @@ defmodule DarkFlameMaster.NN do
     end
   end
 
+  @doc """
+  Extracts the final sequence position along `axis` (default `1` for `{B, T, ...}`
+  tensors) while preserving tensor rank (`axis_size` becomes `1`).
+
+  When the sequence axis already has length `1`, returns `x` unchanged as a
+  zero-cost no-op. Works both eagerly and inside `Nx.defn`.
+
+  ## Options
+
+    * `:axis` - sequence axis index (supports negative indexing, default `1`)
+  """
+  deftransform slice_last_token(x, opts \\ []) do
+    do_slice_last_token(x, opts)
+  end
+
+  @doc false
+  def do_slice_last_token(%Nx.Tensor{} = x, opts) when is_list(opts) do
+    opts = Keyword.validate!(opts, axis: 1)
+    rank = tuple_size(x.shape)
+
+    if rank < 1 do
+      raise ArgumentError,
+            "NN.slice_last_token/2 requires a tensor of rank >= 1, got shape #{inspect(x.shape)}"
+    end
+
+    raw_axis = Keyword.fetch!(opts, :axis)
+
+    unless is_integer(raw_axis) do
+      raise ArgumentError,
+            "NN.slice_last_token/2 :axis must be an integer, got #{inspect(raw_axis)}"
+    end
+
+    axis = if raw_axis < 0, do: rank + raw_axis, else: raw_axis
+
+    if axis < 0 or axis >= rank do
+      raise ArgumentError,
+            "NN.slice_last_token/2 :axis #{raw_axis} out of range for rank #{rank}"
+    end
+
+    seq_len = elem(x.shape, axis)
+
+    if seq_len < 1 do
+      raise ArgumentError,
+            "NN.slice_last_token/2 requires non-empty axis #{axis}, got shape #{inspect(x.shape)}"
+    end
+
+    if seq_len == 1 do
+      x
+    else
+      Nx.slice_along_axis(x, seq_len - 1, 1, axis: axis)
+    end
+  end
+
   defp bool_int(true), do: 1
   defp bool_int(false), do: 0
 end

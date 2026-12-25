@@ -1159,6 +1159,119 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
     end
 
     @tag :gpu
+    test "last-layer prefill non-final token pruning matches unpruned prefill bit-for-bit across tokens and caches" do
+      if metal4_enabled?() do
+        {:ok, orig_mem} = GPU.memory_info()
+
+        tmp_root =
+          Path.join(
+            System.tmp_dir!(),
+            "dfm_qwen4_last_prune_#{System.unique_integer([:positive, :monotonic])}"
+          )
+
+        try do
+          # Unit check reusable NN.slice_last_token/2 helper
+          x3 = Nx.iota({1, 5, 4}, type: :f32)
+          last3 = DarkFlameMaster.NN.slice_last_token(x3)
+          assert last3.shape == {1, 1, 4}
+          assert Nx.to_flat_list(last3) == [16.0, 17.0, 18.0, 19.0]
+          assert DarkFlameMaster.NN.slice_last_token(last3) == last3
+
+          ckpt_dir =
+            build_synthetic_qwen4_checkpoint!(Path.join(tmp_root, "qsa_last"),
+              ple_layer_ids: [2],
+              varied_all: true,
+              indexer_budget: 256
+            )
+
+          model = Qwen4.load_model!(ckpt_dir, io_concurrency: 2, ple_offload: false)
+
+          try do
+            eng = Qwen4.compile_engine(model, 256, block_layers: 4, compile_sparse: true)
+            prompt = for i <- 0..127, do: rem(i * 13 + 7, 128)
+            backend = {Backend, device: :gpu}
+
+            fb_before = Qwen4Bench.fetch_fallback_count!(Metal4Plan.bridge_info())
+
+            # 1. Compare full caches after run_prefill (pruned vs unpruned)
+            {tok_unpruned, c_unpruned, eng} =
+              Qwen4.run_prefill(
+                eng,
+                prompt,
+                Qwen4.init_caches(model.config, 256, backend: backend),
+                prune_last_layer?: false
+              )
+
+            {tok_pruned, c_pruned, eng} =
+              Qwen4.run_prefill(
+                eng,
+                prompt,
+                Qwen4.init_caches(model.config, 256, backend: backend),
+                prune_last_layer?: true
+              )
+
+            assert Nx.to_number(tok_pruned) == Nx.to_number(tok_unpruned)
+            assert c_pruned.pos == c_unpruned.pos
+
+            # Every layer's KV / GDN recurrent / conv cache must be 100% bit-for-bit identical
+            for {st_p, st_u} <- Enum.zip(c_pruned.layers, c_unpruned.layers) do
+              case {st_p, st_u} do
+                {{:linear, cp, rp}, {:linear, cu, ru}} ->
+                  assert Nx.to_binary(Nx.backend_copy(cp, Nx.BinaryBackend)) ==
+                           Nx.to_binary(Nx.backend_copy(cu, Nx.BinaryBackend))
+
+                  assert Nx.to_binary(Nx.backend_copy(rp, Nx.BinaryBackend)) ==
+                           Nx.to_binary(Nx.backend_copy(ru, Nx.BinaryBackend))
+
+                {{:attn, kp, vp, rkp, bkp}, {:attn, ku, vu, rku, bku}} ->
+                  assert Nx.to_binary(Nx.backend_copy(kp, Nx.BinaryBackend)) ==
+                           Nx.to_binary(Nx.backend_copy(ku, Nx.BinaryBackend))
+
+                  assert Nx.to_binary(Nx.backend_copy(vp, Nx.BinaryBackend)) ==
+                           Nx.to_binary(Nx.backend_copy(vu, Nx.BinaryBackend))
+
+                  assert Nx.to_binary(Nx.backend_copy(rkp, Nx.BinaryBackend)) ==
+                           Nx.to_binary(Nx.backend_copy(rku, Nx.BinaryBackend))
+
+                  assert Nx.to_binary(Nx.backend_copy(bkp, Nx.BinaryBackend)) ==
+                           Nx.to_binary(Nx.backend_copy(bku, Nx.BinaryBackend))
+              end
+            end
+
+            # 2. Exact 32-token generation parity across :oneshot and :split_last
+            for pmode <- [:oneshot, :split_last] do
+              {res_u, eng_u} =
+                Qwen4.generate(eng, prompt, 32,
+                  sync_mode: :streaming,
+                  prefill_mode: pmode,
+                  prune_last_layer?: false
+                )
+
+              {res_p, _eng_p} =
+                Qwen4.generate(eng_u, prompt, 32,
+                  sync_mode: :streaming,
+                  prefill_mode: pmode,
+                  prune_last_layer?: true
+                )
+
+              assert res_p.token_ids == res_u.token_ids,
+                     "#{pmode} tokens diverged with last-layer prefill pruning: got=#{inspect(res_p.token_ids)} vs ref=#{inspect(res_u.token_ids)}"
+            end
+
+            fb_after = Qwen4Bench.fetch_fallback_count!(Metal4Plan.bridge_info())
+            assert fb_after == fb_before
+          after
+            Qwen4.close_model(model)
+          end
+        after
+          File.rm_rf!(tmp_root)
+          _ = GPU.set_memory_limit(orig_mem.memory_limit)
+          _ = GPU.set_cache_limit(orig_mem.cache_limit)
+        end
+      end
+    end
+
+    @tag :gpu
     @tag :llm_parity
     test "matches reference 32-token greedy anchor with zero fallbacks and bounded VRAM" do
       if System.get_env("DFM_RUN_LLM_PARITY") == "1" do

@@ -1237,7 +1237,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         String.ends_with?(prefix, ".k_proj") or
         String.ends_with?(prefix, ".v_proj") or
         String.ends_with?(prefix, ".indexer.index_qk_proj") or
-        prefix in ["model.embed_tokens", "lm_head"] ->
+          prefix in ["model.embed_tokens", "lm_head"] ->
         Map.get(cfg, :hidden_size)
 
       true ->
@@ -1309,7 +1309,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   defp load_fused_qw_gpu!(store, prefixes, cfg, gpu_opts, expected_rows, expected_k) do
-    validate_fused_qw_metas!(Map.fetch!(store, :entries), prefixes, cfg, expected_rows, expected_k)
+    validate_fused_qw_metas!(
+      Map.fetch!(store, :entries),
+      prefixes,
+      cfg,
+      expected_rows,
+      expected_k
+    )
 
     packed =
       Safetensors.load_axis0_concat_to_gpu!(
@@ -1550,7 +1556,17 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       end,
       fn -> load_qw_gpu!(store, "#{ap}.o_proj", cfg, gpu_opts) end
     ])
-    |> then(fn [attn_hc, mlp_hc, moe, qkv_idx_qw, q_norm, k_norm, idx_q_norm, idx_k_norm, o_proj_qw] ->
+    |> then(fn [
+                 attn_hc,
+                 mlp_hc,
+                 moe,
+                 qkv_idx_qw,
+                 q_norm,
+                 k_norm,
+                 idx_q_norm,
+                 idx_k_norm,
+                 o_proj_qw
+               ] ->
       {attn_hc, {qkv_idx_qw, q_norm, k_norm, idx_q_norm, idx_k_norm, o_proj_qw}, mlp_hc, moe}
     end)
   end
@@ -2103,16 +2119,32 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         eps: eps
       )
 
-    normed =
-      NN.gated_rms_norm(gdn_out, norm_w, z,
-        eps: eps,
-        cast_before_gamma: true,
-        gate_activation: gate_act,
-        round_before_gate: true
-      )
+    if opts[:last_token_only?] do
+      gdn_last = NN.slice_last_token(gdn_out, axis: 1)
+      z_last = NN.slice_last_token(z, axis: 1)
 
-    out = Quantization.matmul(Nx.reshape(normed, {b, t, val_dim}), out_proj_qw)
-    {out, conv_state_new, rec_state_new}
+      normed =
+        NN.gated_rms_norm(gdn_last, norm_w, z_last,
+          eps: eps,
+          cast_before_gamma: true,
+          gate_activation: gate_act,
+          round_before_gate: true
+        )
+
+      out = Quantization.matmul(Nx.reshape(normed, {b, 1, val_dim}), out_proj_qw)
+      {out, conv_state_new, rec_state_new}
+    else
+      normed =
+        NN.gated_rms_norm(gdn_out, norm_w, z,
+          eps: eps,
+          cast_before_gamma: true,
+          gate_activation: gate_act,
+          round_before_gate: true
+        )
+
+      out = Quantization.matmul(Nx.reshape(normed, {b, t, val_dim}), out_proj_qw)
+      {out, conv_state_new, rec_state_new}
+    end
   end
 
   defnp qsa_sublayer(
@@ -2211,7 +2243,14 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         )
       end
 
-    out = Quantization.matmul(Nx.reshape(attn_out, {b, t, h_q * d}), o_proj_qw)
+    out =
+      if opts[:last_token_only?] do
+        attn_last = NN.slice_last_token(attn_out, axis: 1)
+        Quantization.matmul(Nx.reshape(attn_last, {b, 1, h_q * d}), o_proj_qw)
+      else
+        Quantization.matmul(Nx.reshape(attn_out, {b, t, h_q * d}), o_proj_qw)
+      end
+
     {out, k_cache_new, v_cache_new, raw_k_new, blk_k_new}
   end
 
@@ -2799,6 +2838,20 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     {h2, conv_new, rec_new}
   end
 
+  defnp deltanet_layer_last_body(h, conv_st, rec_st, {attn_hc, gdn_w, mlp_hc, moe_w}, opts) do
+    {x_attn, inj_attn} = gated_residual_combine(h, attn_hc, opts)
+    {attn_out, conv_new, rec_new} = deltanet_sublayer(x_attn, conv_st, rec_st, gdn_w, opts)
+    h_last = NN.slice_last_token(h, axis: 1)
+    inj_attn_last = NN.slice_last_token(inj_attn, axis: 1)
+    h1 = hc_inject(h_last, attn_out, inj_attn_last, opts)
+
+    {x_mlp, inj_mlp} = gated_residual_combine(h1, mlp_hc, opts)
+    mlp_out = sparse_moe_block(x_mlp, moe_w, opts)
+    h2 = hc_inject(h1, mlp_out, inj_mlp, opts)
+
+    {h2, conv_new, rec_new}
+  end
+
   defnp qsa_layer_body(
           h,
           k_c,
@@ -2815,6 +2868,32 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       qsa_sublayer(x_attn, k_c, v_c, raw_k_c, blk_k_c, pos, qsa_w, opts)
 
     h1 = hc_inject(h, attn_out, inj_attn, opts)
+
+    {x_mlp, inj_mlp} = gated_residual_combine(h1, mlp_hc, opts)
+    mlp_out = sparse_moe_block(x_mlp, moe_w, opts)
+    h2 = hc_inject(h1, mlp_out, inj_mlp, opts)
+
+    {h2, k_new, v_new, raw_new, blk_new}
+  end
+
+  defnp qsa_layer_last_body(
+          h,
+          k_c,
+          v_c,
+          raw_k_c,
+          blk_k_c,
+          pos,
+          {attn_hc, qsa_w, mlp_hc, moe_w},
+          opts
+        ) do
+    {x_attn, inj_attn} = gated_residual_combine(h, attn_hc, opts)
+
+    {attn_out, k_new, v_new, raw_new, blk_new} =
+      qsa_sublayer(x_attn, k_c, v_c, raw_k_c, blk_k_c, pos, qsa_w, opts)
+
+    h_last = NN.slice_last_token(h, axis: 1)
+    inj_attn_last = NN.slice_last_token(inj_attn, axis: 1)
+    h1 = hc_inject(h_last, attn_out, inj_attn_last, opts)
 
     {x_mlp, inj_mlp} = gated_residual_combine(h1, mlp_hc, opts)
     mlp_out = sparse_moe_block(x_mlp, moe_w, opts)
@@ -2845,8 +2924,25 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     deltanet_layer_body(h, conv_state, rec_state, layer_weights, opts)
   end
 
+  defn deltanet_layer_last(h, conv_state, rec_state, layer_weights, opts \\ []) do
+    deltanet_layer_last_body(h, conv_state, rec_state, layer_weights, opts)
+  end
+
   defn qsa_layer(h, k_cache, v_cache, raw_k_cache, blk_k_cache, pos, layer_weights, opts \\ []) do
     qsa_layer_body(h, k_cache, v_cache, raw_k_cache, blk_k_cache, pos, layer_weights, opts)
+  end
+
+  defn qsa_layer_last(
+         h,
+         k_cache,
+         v_cache,
+         raw_k_cache,
+         blk_k_cache,
+         pos,
+         layer_weights,
+         opts \\ []
+       ) do
+    qsa_layer_last_body(h, k_cache, v_cache, raw_k_cache, blk_k_cache, pos, layer_weights, opts)
   end
 
   defn first4_block(
@@ -2896,8 +2992,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   defn final_mixer_argmax(h, final_hc, lm_head, opts \\ []) do
-    {b, t, hc_dim} = Nx.shape(h)
-    last_h = Nx.slice(h, [0, t - 1, 0], [b, 1, hc_dim])
+    last_h = NN.slice_last_token(h, axis: 1)
     mixed = gated_residual_mix(last_h, final_hc, opts)
 
     logits =
@@ -2918,8 +3013,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   defn final_mixer_logits(h, final_hc, lm_head, opts \\ []) do
-    {b, t, hc_dim} = Nx.shape(h)
-    last_h = Nx.slice(h, [0, t - 1, 0], [b, 1, hc_dim])
+    last_h = NN.slice_last_token(h, axis: 1)
     mixed = gated_residual_mix(last_h, final_hc, opts)
 
     logits =
@@ -3008,9 +3102,20 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   @doc false
-  defn deltanet_commit_layer(conv_in, conv_state, k_tape, delta_tape, g_tape, path_with_len, rec_state) do
+  defn deltanet_commit_layer(
+         conv_in,
+         conv_state,
+         k_tape,
+         delta_tape,
+         g_tape,
+         path_with_len,
+         rec_state
+       ) do
     cs_new = NN.commit_conv1d_path(conv_in, conv_state, path_with_len)
-    rs_new = Recurrence.gated_delta_commit_path(k_tape, delta_tape, g_tape, path_with_len, rec_state)
+
+    rs_new =
+      Recurrence.gated_delta_commit_path(k_tape, delta_tape, g_tape, path_with_len, rec_state)
+
     {cs_new, rs_new}
   end
 
@@ -3782,7 +3887,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       ple_embed_dim: cfg.ple_embed_dim,
       ple_head_dim: cfg.ple_head_dim,
       group_size: cfg.group_size,
-      quant_mode: cfg.quant_mode
+      quant_mode: cfg.quant_mode,
+      last_token_only?: false
     ]
   end
 
@@ -3852,6 +3958,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         metal4_native: true,
         gpu_jit: :auto
       )
+
     st = layer_state_templates(cfg, max_seq)
     b_opts = base_opts(cfg)
     dense_opts = Keyword.put(b_opts, :sparse?, false)
@@ -4085,10 +4192,15 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
   @doc """
   Compiles (or retrieves from `engine.prefill_cache`) static-`seq` prefill functions for `seq`.
+
+  When `seq > 1` and `:prune_last_layer?` is `true` (default), also compiles a pruned
+  final-layer prefill entrypoint that updates all `seq` KV/recurrent cache slots before
+  slicing post-attention residual, FFN/MoE, and `lm_head` inputs to the final token `{1, 1, H}`.
   """
-  def ensure_prefill_compiled(engine, seq, sparse? \\ false)
-      when is_integer(seq) and seq >= 1 do
-    key = {seq, sparse?}
+  def ensure_prefill_compiled(engine, seq, sparse? \\ false, opts \\ [])
+      when is_integer(seq) and seq >= 1 and is_list(opts) do
+    prune_last? = Keyword.get(opts, :prune_last_layer?, true) and seq > 1
+    key = {seq, sparse?, prune_last?}
 
     case Map.fetch(engine.prefill_cache, key) do
       {:ok, fns} ->
@@ -4099,6 +4211,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         st = layer_state_templates(cfg, engine.max_seq)
         b_opts = base_opts(cfg)
         qsa_opts = Keyword.put(b_opts, :sparse?, sparse?)
+        last_dn_opts = Keyword.put(b_opts, :last_token_only?, true)
+        last_qsa_opts = Keyword.put(qsa_opts, :last_token_only?, true)
+        last_layer_type = List.last(cfg.layer_types)
 
         compile_opts =
           Keyword.merge(
@@ -4109,7 +4224,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             metal4_native: true,
             gpu_jit: :auto
           )
+
         h_tmpl = Nx.template({1, seq, cfg.hc_dim}, :bf16) |> Nx.donatable()
+        h_ro_tmpl = Nx.template({1, seq, cfg.hc_dim}, :bf16)
+        h_last_tmpl = Nx.template({1, 1, cfg.hc_dim}, :bf16)
         ids_tmpl = Nx.template({1, seq}, :s64)
         emb_tmpl = Nx.template({1, seq, cfg.ple_embed_dim}, :bf16)
         pos_tmpl = Nx.template({}, :s64)
@@ -4177,19 +4295,39 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             )
           end
 
-        h_ro_tmpl = Nx.template({1, seq, cfg.hc_dim}, :bf16)
+        last_dn_fn =
+          if prune_last? and last_layer_type == :linear_attention and w_dn_tmpl != nil do
+            DarkFlameMaster.compile(
+              fn h, cs, rs, w -> deltanet_layer_last(h, cs, rs, w, last_dn_opts) end,
+              [h_ro_tmpl, st.gdn_conv, st.gdn_rec, w_dn_tmpl],
+              compile_opts
+            )
+          end
+
+        last_qsa_fn =
+          if prune_last? and last_layer_type == :full_attention and w_qsa_tmpl != nil do
+            DarkFlameMaster.compile(
+              fn h, kc, vc, rk, bk, pos, w ->
+                qsa_layer_last(h, kc, vc, rk, bk, pos, w, last_qsa_opts)
+              end,
+              [h_ro_tmpl, st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k, pos_tmpl, w_qsa_tmpl],
+              compile_opts
+            )
+          end
+
+        lm_h_tmpl = if prune_last?, do: h_last_tmpl, else: h_ro_tmpl
 
         lm_fn =
           DarkFlameMaster.compile(
             fn h, fhc, lmh -> final_mixer_argmax(h, fhc, lmh, b_opts) end,
-            [h_ro_tmpl, final_hc_tmpl, lm_head_tmpl],
+            [lm_h_tmpl, final_hc_tmpl, lm_head_tmpl],
             compile_opts
           )
 
         logits_fn =
           DarkFlameMaster.compile(
             fn h, fhc, lmh -> final_mixer_logits(h, fhc, lmh, b_opts) end,
-            [h_ro_tmpl, final_hc_tmpl, lm_head_tmpl],
+            [lm_h_tmpl, final_hc_tmpl, lm_head_tmpl],
             compile_opts
           )
 
@@ -4199,6 +4337,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           ple_fns: ple_fns,
           dn_fn: dn_fn,
           qsa_fn: qsa_fn,
+          last_dn_fn: last_dn_fn,
+          last_qsa_fn: last_qsa_fn,
+          prune_last?: prune_last?,
           lm_fn: lm_fn,
           logits_fn: logits_fn
         }
@@ -4339,9 +4480,17 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
         conv_in_don = Nx.template({1, m, conv_dim}, :bf16) |> Nx.donatable()
         conv_in_ro = Nx.template({1, m, conv_dim}, :bf16)
-        dt_don = Nx.template({1, m, cfg.linear_num_value_heads, cfg.linear_value_head_dim}, :f32) |> Nx.donatable()
+
+        dt_don =
+          Nx.template({1, m, cfg.linear_num_value_heads, cfg.linear_value_head_dim}, :f32)
+          |> Nx.donatable()
+
         dt_ro = Nx.template({1, m, cfg.linear_num_value_heads, cfg.linear_value_head_dim}, :f32)
-        kt_don = Nx.template({1, m, cfg.linear_num_key_heads, cfg.linear_key_head_dim}, :bf16) |> Nx.donatable()
+
+        kt_don =
+          Nx.template({1, m, cfg.linear_num_key_heads, cfg.linear_key_head_dim}, :bf16)
+          |> Nx.donatable()
+
         kt_ro = Nx.template({1, m, cfg.linear_num_key_heads, cfg.linear_key_head_dim}, :bf16)
         gt_don = Nx.template({1, m, cfg.linear_num_value_heads}, :f32) |> Nx.donatable()
         gt_ro = Nx.template({1, m, cfg.linear_num_value_heads}, :f32)
@@ -4508,7 +4657,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
         lm_ver_fn =
           DarkFlameMaster.compile(
-            fn h, out_buf, fhc, lmh -> final_mixer_verify_argmax(h, out_buf, fhc, lmh, b_opts) end,
+            fn h, out_buf, fhc, lmh ->
+              final_mixer_verify_argmax(h, out_buf, fhc, lmh, b_opts)
+            end,
             [h_ro_tmpl, target_out_tmpl, final_hc_tmpl, lm_head_tmpl],
             compile_opts
           )
@@ -4801,7 +4952,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     ids_gpu = Nx.tensor([tokens_m], type: :s64) |> Nx.backend_transfer(backend)
     parents_gpu = Nx.tensor(parents_m, type: :s32) |> Nx.backend_transfer(backend)
-    pos_and_depths_gpu = Nx.tensor([pos_int | depths_m], type: :s32) |> Nx.backend_transfer(backend)
+
+    pos_and_depths_gpu =
+      Nx.tensor([pos_int | depths_m], type: :s32) |> Nx.backend_transfer(backend)
+
     tree_mask_gpu = Nx.tensor(masks_m, type: :u32) |> Nx.backend_transfer(backend)
 
     caches =
@@ -4845,7 +4999,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     accept_len = length(accept_path)
     accepted_tokens_host = VerifyTree.path_tokens(tree, accept_path)
     padded_path = accept_path ++ List.duplicate(0, m - accept_len)
-    path_with_len_gpu = Nx.tensor([accept_len | padded_path], type: :s32) |> Nx.backend_transfer(backend)
+
+    path_with_len_gpu =
+      Nx.tensor([accept_len | padded_path], type: :s32) |> Nx.backend_transfer(backend)
 
     {:ok, mc0} = GPU.memory_info()
 
@@ -4865,7 +5021,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     commit_alloc_delta = mc1.alloc_seq - mc0.alloc_seq
 
     tapes_next = %{tapes_ver | target_toks_buf: target_toks_gpu}
-    caches_next = Map.merge(caches_committed, %{pos: pos_int + accept_len, max_seq: engine.max_seq})
+
+    caches_next =
+      Map.merge(caches_committed, %{pos: pos_int + accept_len, max_seq: engine.max_seq})
+
     {greedy, caches_next, tapes_next, engine, verify_alloc_delta + commit_alloc_delta}
   end
 
@@ -4879,6 +5038,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     seq = length(prompt_ids)
     pos_offset = Keyword.get(opts, :pos_offset, 0)
     sync? = Keyword.get(opts, :sync, true)
+    prune_last? = Keyword.get(opts, :prune_last_layer?, true)
+    skip_lm_head? = Keyword.get(opts, :skip_lm_head?, false)
     cfg = engine.model.config
 
     if not is_integer(pos_offset) or pos_offset < 0 or seq < 1 or
@@ -4887,6 +5048,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             "invalid prefill range pos_offset=#{inspect(pos_offset)}, seq=#{seq} for max_seq=#{engine.max_seq}"
     end
 
+    last_idx = cfg.num_hidden_layers - 1
     validate_prompt_ids!(prompt_ids, cfg.vocab_size)
 
     unless Keyword.get(opts, :skip_cache_validation?, false) do
@@ -4901,7 +5063,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     end
 
     sparse? = pos_offset + seq > cfg.indexer_budget
-    {pf, engine} = ensure_prefill_compiled(engine, seq, sparse?)
+
+    {pf, engine} =
+      ensure_prefill_compiled(engine, seq, sparse?, prune_last_layer?: prune_last?)
+
     backend = {DarkFlameMaster.Backend, device: :gpu, device_id: Map.get(engine, :device_id, 0)}
 
     ids_gpu = Nx.tensor([prompt_ids], type: :s64) |> Nx.backend_transfer(backend)
@@ -4910,7 +5075,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     h0 = pf.embed_fn.(ids_gpu, engine.model.embed)
 
     {h_final, new_layers_rev, new_ple, new_ple_hist_cpu} =
-      Enum.zip([0..(cfg.num_hidden_layers - 1), engine.model.layers, caches.layers])
+      Enum.zip([0..last_idx, engine.model.layers, caches.layers])
       |> Enum.reduce(
         {h0, [], caches.ple, Map.get(caches, :ple_hist_cpu, %{})},
         fn {idx, lw, lstate}, {h, acc, ple_acc, ple_hist_acc} ->
@@ -4958,31 +5123,53 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
                 {h, ple_acc, ple_hist_acc}
             end
 
+          prune_this_layer? = pf.prune_last? and idx == last_idx
+
           case lstate do
             {:linear, cs, rs} ->
               {h_n, cs_n, rs_n} =
-                pf.dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
+                if prune_this_layer? do
+                  pf.last_dn_fn.(h, Nx.donatable(cs), Nx.donatable(rs), lw)
+                else
+                  pf.dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
+                end
 
               {h_n, [{:linear, cs_n, rs_n} | acc], ple_acc, ple_hist_acc}
 
             {:attn, kc, vc, rk, bk} ->
               {h_n, kc_n, vc_n, rk_n, bk_n} =
-                pf.qsa_fn.(
-                  Nx.donatable(h),
-                  Nx.donatable(kc),
-                  Nx.donatable(vc),
-                  Nx.donatable(rk),
-                  Nx.donatable(bk),
-                  pos_gpu,
-                  lw
-                )
+                if prune_this_layer? do
+                  pf.last_qsa_fn.(
+                    h,
+                    Nx.donatable(kc),
+                    Nx.donatable(vc),
+                    Nx.donatable(rk),
+                    Nx.donatable(bk),
+                    pos_gpu,
+                    lw
+                  )
+                else
+                  pf.qsa_fn.(
+                    Nx.donatable(h),
+                    Nx.donatable(kc),
+                    Nx.donatable(vc),
+                    Nx.donatable(rk),
+                    Nx.donatable(bk),
+                    pos_gpu,
+                    lw
+                  )
+                end
 
               {h_n, [{:attn, kc_n, vc_n, rk_n, bk_n} | acc], ple_acc, ple_hist_acc}
           end
         end
       )
 
-    tok = pf.lm_fn.(h_final, engine.model.final_hc, engine.model.lm_head)
+    tok =
+      if skip_lm_head?,
+        do: nil,
+        else: pf.lm_fn.(h_final, engine.model.final_hc, engine.model.lm_head)
+
     if sync?, do: :ok = GPU.sync()
 
     {tok,
@@ -5000,8 +5187,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   `layer_1`, `layer_2`, `layer_3`, `layer_39`, `final_mixed`, `logits`) for numerical parity
   auditing against `mlx-lm`.
   """
-  def run_teacher_forced_probes(engine, prompt_ids) when is_list(prompt_ids) do
+  def run_teacher_forced_probes(engine, prompt_ids, opts \\ [])
+      when is_list(prompt_ids) and is_list(opts) do
     seq = length(prompt_ids)
+    prune_last? = Keyword.get(opts, :prune_last_layer?, true)
 
     if seq < 1 or seq > engine.max_seq do
       raise ArgumentError,
@@ -5009,10 +5198,14 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     end
 
     cfg = engine.model.config
+    last_idx = cfg.num_hidden_layers - 1
     validate_prompt_ids!(prompt_ids, cfg.vocab_size)
     caches = init_caches(cfg, engine.max_seq)
     sparse? = seq > cfg.indexer_budget
-    {pf, engine} = ensure_prefill_compiled(engine, seq, sparse?)
+
+    {pf, engine} =
+      ensure_prefill_compiled(engine, seq, sparse?, prune_last_layer?: prune_last?)
+
     backend = {DarkFlameMaster.Backend, device: :gpu}
 
     ids_gpu = Nx.tensor([prompt_ids], type: :s64) |> Nx.backend_transfer(backend)
@@ -5023,7 +5216,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     embed_probe = probe_last_slice(h0, cfg.hidden_size)
 
     {h_final, _layers_rev, _ple, _ple_hist_cpu, probes} =
-      Enum.zip([0..(cfg.num_hidden_layers - 1), engine.model.layers, caches.layers])
+      Enum.zip([0..last_idx, engine.model.layers, caches.layers])
       |> Enum.reduce(
         {h0, [], caches.ple, Map.get(caches, :ple_hist_cpu, %{}), %{"embed" => embed_probe}},
         fn {idx, lw, lstate}, {h, acc, ple_acc, ple_hist_acc, p_acc} ->
@@ -5077,31 +5270,49 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
                 {h, ple_acc, ple_hist_acc, p_acc}
             end
 
+          prune_this_layer? = pf.prune_last? and idx == last_idx
+
           {h_n, st_n} =
             case lstate do
               {:linear, cs, rs} ->
                 {hn, csn, rsn} =
-                  pf.dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
+                  if prune_this_layer? do
+                    pf.last_dn_fn.(h, Nx.donatable(cs), Nx.donatable(rs), lw)
+                  else
+                    pf.dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
+                  end
 
                 {hn, {:linear, csn, rsn}}
 
               {:attn, kc, vc, rk, bk} ->
                 {hn, kcn, vcn, rkn, bkn} =
-                  pf.qsa_fn.(
-                    Nx.donatable(h),
-                    Nx.donatable(kc),
-                    Nx.donatable(vc),
-                    Nx.donatable(rk),
-                    Nx.donatable(bk),
-                    pos_gpu,
-                    lw
-                  )
+                  if prune_this_layer? do
+                    pf.last_qsa_fn.(
+                      h,
+                      Nx.donatable(kc),
+                      Nx.donatable(vc),
+                      Nx.donatable(rk),
+                      Nx.donatable(bk),
+                      pos_gpu,
+                      lw
+                    )
+                  else
+                    pf.qsa_fn.(
+                      Nx.donatable(h),
+                      Nx.donatable(kc),
+                      Nx.donatable(vc),
+                      Nx.donatable(rk),
+                      Nx.donatable(bk),
+                      pos_gpu,
+                      lw
+                    )
+                  end
 
                 {hn, {:attn, kcn, vcn, rkn, bkn}}
             end
 
           p_acc =
-            if idx in [0, 1, 2, 3, cfg.num_hidden_layers - 1] do
+            if idx in [0, 1, 2, 3, last_idx] do
               :ok = GPU.sync()
               Map.put(p_acc, "layer_#{idx}", probe_last_slice(h_n, cfg.hc_dim))
             else
@@ -5812,6 +6023,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     sync_mode = Keyword.get(opts, :sync_mode, :streaming)
     prefill_mode = Keyword.get(opts, :prefill_mode, :oneshot)
+    prune_last? = Keyword.get(opts, :prune_last_layer?, true)
     speculative_mode = Keyword.get(opts, :speculative_mode, :none)
     draft_len = Keyword.get(opts, :draft_len, 7)
     tree_nodes = Keyword.get(opts, :tree_nodes, 12)
@@ -5885,7 +6097,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       case {prefill_mode, prompt_len} do
         {:split_last, n} when n > 1 ->
           {_pf, eng} =
-            ensure_prefill_compiled(engine, n - 1, n - 1 > engine.model.config.indexer_budget)
+            ensure_prefill_compiled(
+              engine,
+              n - 1,
+              n - 1 > engine.model.config.indexer_budget,
+              prune_last_layer?: prune_last?
+            )
 
           eng
 
@@ -5894,7 +6111,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             ensure_prefill_compiled(
               engine,
               prompt_len,
-              prompt_len > engine.model.config.indexer_budget
+              prompt_len > engine.model.config.indexer_budget,
+              prune_last_layer?: prune_last?
             )
 
           eng
@@ -5943,7 +6161,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           prefix = Enum.slice(prompt_ids, 0, n - 1)
 
           {_ignored, caches1, eng1} =
-            run_prefill(engine, prefix, caches, sync: false, skip_cache_validation?: true)
+            run_prefill(engine, prefix, caches,
+              sync: false,
+              skip_cache_validation?: true,
+              prune_last_layer?: prune_last?,
+              skip_lm_head?: true
+            )
 
           {tok, caches2} =
             do_run_decode_step(
@@ -5960,7 +6183,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           {tok, caches2, eng1}
 
         _ ->
-          run_prefill(engine, prompt_ids, caches, sync: true, skip_cache_validation?: true)
+          run_prefill(engine, prompt_ids, caches,
+            sync: true,
+            skip_cache_validation?: true,
+            prune_last_layer?: prune_last?
+          )
       end
 
     first_id = Nx.to_number(first_tok)
@@ -6176,7 +6403,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
          stats
        ) do
     cfg = engine.model.config
-    can_verify? = remaining >= 2 and pos_int + m <= caches.max_seq and pos_int + m <= cfg.indexer_budget
+
+    can_verify? =
+      remaining >= 2 and pos_int + m <= caches.max_seq and pos_int + m <= cfg.indexer_budget
 
     tree =
       if can_verify? do
@@ -6185,7 +6414,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             custom_drafter.(ctx_tokens, tok_id)
 
           mode == :prompt_lookup ->
-            drafts = PromptLookup.draft_chain(ctx_tokens, draft_len: min(draft_len, remaining - 1))
+            drafts =
+              PromptLookup.draft_chain(ctx_tokens, draft_len: min(draft_len, remaining - 1))
+
             VerifyTree.from_chain(tok_id, drafts)
 
           mode == :tree_lookup ->
@@ -6211,7 +6442,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         stats
         | spec_steps: stats.spec_steps + 1,
           spec_emitted: stats.spec_emitted + n_emitted,
-          spec_accepted_drafts: stats.spec_accepted_drafts + min(greedy.accepted_drafts, max(n_emitted - 1, 0)),
+          spec_accepted_drafts:
+            stats.spec_accepted_drafts + min(greedy.accepted_drafts, max(n_emitted - 1, 0)),
           spec_proposed_depth: stats.spec_proposed_depth + tree.max_depth,
           spec_layer_alloc_delta: stats.spec_layer_alloc_delta + layer_alloc_delta
       }
@@ -6236,7 +6468,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       )
     else
       t_gpu = tok_gpu || Nx.tensor(tok_id, type: :s64) |> Nx.backend_transfer(backend)
-      p_gpu = Map.get(pos_gpu_by_pos, pos_int) || Nx.tensor(pos_int, type: :s64) |> Nx.backend_transfer(backend)
+
+      p_gpu =
+        Map.get(pos_gpu_by_pos, pos_int) ||
+          Nx.tensor(pos_int, type: :s64) |> Nx.backend_transfer(backend)
 
       {next_tok_gpu, caches_next} =
         do_run_decode_step(engine, t_gpu, p_gpu, pos_int, caches, false, [tok_id])
