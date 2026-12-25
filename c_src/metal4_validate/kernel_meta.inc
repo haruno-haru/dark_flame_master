@@ -60,7 +60,8 @@ typedef enum {
     M4_FAM_BCAST_GATED_ADD,
     M4_FAM_QMM_W4_STAGED64_PART,
     M4_FAM_SPLITK_REDUCE,
-    M4_FAM_BCAST_GATED_ADD_RMS_NORM
+    M4_FAM_BCAST_GATED_ADD_RMS_NORM,
+    M4_FAM_GATED_DELTA_STEP_NORM
 } M4KernelFamily;
 
 typedef struct {
@@ -721,6 +722,15 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.alias_a = 0u;
             m.alias_b = 4u;
             m.write_mask = (uint16_t)((1u << 4) | (1u << 5));
+            return m;
+        case DFM_M4_K_GATED_DELTA_STEP_NORM_BF16:
+        case DFM_M4_K_GATED_DELTA_STEP_NORM_F16:
+        case DFM_M4_K_GATED_DELTA_STEP_NORM_F32:
+            m.family = M4_FAM_GATED_DELTA_STEP_NORM;
+            m.nargs = 11u;
+            m.params_len = sizeof(M4GatedDeltaNormParams);
+            m.elem_bytes = (kid == DFM_M4_K_GATED_DELTA_STEP_NORM_F32) ? 4u : 2u;
+            m.write_mask = (uint16_t)((1u << 9) | (1u << 10));
             return m;
         default:
             return m;

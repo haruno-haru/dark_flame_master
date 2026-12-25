@@ -588,4 +588,211 @@ defmodule DarkFlameMaster.Metal4Plan.Peephole do
       _ -> nil
     end
   end
+
+  ## Fused T=1 Gated Delta Step + Grouped/Gated RMSNorm
+
+  def fuse_gated_delta_norm_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    has_gd? = Enum.any?(ops, &match?({:gated_delta_step, _}, &1))
+    has_rne? = Enum.any?(ops, &match?({:rms_norm_ex, _}, &1))
+
+    if not (has_gd? and has_rne?) do
+      ops
+    else
+      fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+
+      gds =
+        ops
+        |> Enum.with_index()
+        |> Enum.reduce(%{}, fn
+          {{:gated_delta_step, gd}, idx}, acc ->
+            if eligible_gated_delta_norm_producer?(gd, fctx) do
+              Map.put(acc, gd.y_id, {idx, gd})
+            else
+              acc
+            end
+
+          _, acc ->
+            acc
+        end)
+
+      if map_size(gds) == 0 do
+        ops
+      else
+        indexed = Enum.with_index(ops)
+
+        rnes_by_root =
+          Enum.reduce(indexed, %{}, fn
+            {{:rms_norm_ex, r}, c_idx}, acc ->
+              {in_root, in_off} = Lower.resolve_alias_chain(r.in_id, fctx.aliases)
+
+              if SymDim.static_eq?(in_off, 0) and Map.has_key?(gds, in_root) do
+                Map.put_new(acc, in_root, {c_idx, r})
+              else
+                acc
+              end
+
+            _, acc ->
+              acc
+          end)
+
+        if map_size(rnes_by_root) == 0 do
+          ops
+        else
+          {rewritten_rev, dropped} =
+            Enum.reduce(indexed, {[], MapSet.new()}, fn
+              {{:gated_delta_step, gd} = op, p_idx}, {acc, drop} ->
+                case match_gated_delta_norm_at_producer(gd, p_idx, ops, rnes_by_root, drop, fctx) do
+                  {:ok, fused, c_idx} -> {[fused | acc], MapSet.put(drop, c_idx)}
+                  :nomatch -> {[op | acc], drop}
+                end
+
+              {op, _idx}, {acc, drop} ->
+                {[op | acc], drop}
+            end)
+
+          if MapSet.size(dropped) == 0 do
+            ops
+          else
+            rewritten_rev
+            |> Enum.reverse()
+            |> Enum.with_index()
+            |> Enum.reject(fn {_op, idx} -> MapSet.member?(dropped, idx) end)
+            |> Enum.map(&elem(&1, 0))
+          end
+        end
+      end
+    end
+  end
+
+  defp eligible_gated_delta_norm_producer?(gd, fctx) do
+    gd.type in [{:bf, 16}, {:f, 16}, {:f, 32}] and
+      SymDim.static_eq?(gd.t, 1) and
+      is_nil(gd.mask_id) and
+      SymDim.static_int?(gd.hk) and gd.hk > 0 and
+      SymDim.static_int?(gd.hv) and gd.hv > 0 and rem(gd.hv, gd.hk) == 0 and
+      SymDim.static_int?(gd.dk) and gd.dk >= 32 and gd.dk <= 256 and rem(gd.dk, 32) == 0 and
+      SymDim.static_int?(gd.dv) and gd.dv >= 1 and gd.dv <= 256 and
+      (not gd.normalize_qk? or f32_nonneg_finite?(gd.eps)) and
+      scratch_single_use?(gd.y_id, fctx)
+  end
+
+  defp match_gated_delta_norm_at_producer(gd, p_idx, ops, rnes_by_root, drop, fctx) do
+    with {c_idx, r} <- Map.get(rnes_by_root, gd.y_id),
+         true <- p_idx < c_idx and not MapSet.member?(drop, c_idx),
+         true <- r.type == gd.type and not r.has_preadd? and r.gate_act in 0..3,
+         true <- f32_nonneg_finite?(r.eps) and is_number(r.gamma_shift),
+         gamma_mode when gamma_mode in [:none, :per_group, :full] <-
+           match_gd_norm_gamma_mode(gd, r),
+         true <- not Map.has_key?(fctx.aliases, r.out_id),
+         {out_root, _} <- Lower.resolve_alias_chain(r.out_id, fctx.aliases),
+         {st_out_root, _} <- Lower.resolve_alias_chain(gd.state_out_id, fctx.aliases),
+         true <- out_root != st_out_root,
+         don_out <- Map.get(fctx.donated_by_out, out_root),
+         don_st <- Map.get(fctx.donated_by_out, st_out_root),
+         true <- is_nil(don_out) or don_out != don_st,
+         gd_reads <-
+           Enum.reject(
+             [
+               gd.q_id,
+               gd.k_id,
+               gd.v_id,
+               gd.g_or_a_id,
+               gd.beta_or_b_id,
+               gd.a_log_id,
+               gd.dt_bias_id
+             ],
+             &is_nil/1
+           ),
+         r_reads <- Enum.reject([r.gamma_id, r.gate_id], &is_nil/1),
+         true <- not donation_conflicts?(r.out_id, [gd.state_in_id | gd_reads ++ r_reads], fctx),
+         true <- not donation_conflicts?(gd.state_out_id, gd_reads ++ r_reads, fctx),
+         true <- no_intervening_writes?(ops, p_idx - 1, c_idx, r_reads, fctx),
+         true <- no_intervening_touches?(ops, p_idx, c_idx, [r.out_id, don_out], fctx) do
+      fused =
+        {:gated_delta_step_norm,
+         %{
+           q_id: gd.q_id,
+           k_id: gd.k_id,
+           v_id: gd.v_id,
+           g_or_a_id: gd.g_or_a_id,
+           beta_or_b_id: gd.beta_or_b_id,
+           a_log_id: gd.a_log_id,
+           dt_bias_id: gd.dt_bias_id,
+           gamma_id: r.gamma_id,
+           gate_id: r.gate_id,
+           state_in_id: gd.state_in_id,
+           state_out_id: gd.state_out_id,
+           out_id: r.out_id,
+           type: gd.type,
+           b: gd.b,
+           hk: gd.hk,
+           hv: gd.hv,
+           dk: gd.dk,
+           dv: gd.dv,
+           state_bytes: gd.state_bytes,
+           normalize_qk?: gd.normalize_qk?,
+           gd_eps: gd.eps,
+           decay_from_a?: gd.decay_from_a?,
+           beta_from_b?: gd.beta_from_b?,
+           beta_is_f32?: gd.beta_is_f32?,
+           alog_is_f32?: gd.alog_is_f32?,
+           gamma_mode: gamma_mode,
+           norm_eps: r.eps,
+           gamma_shift: r.gamma_shift,
+           cast_before_gamma?: r.cast_before_gamma?,
+           round_shift?: r.round_shift?,
+           gate_act: r.gate_act,
+           round_before_gate?: r.round_before_gate?
+         }}
+
+      {:ok, fused, c_idx}
+    else
+      _ -> :nomatch
+    end
+  end
+
+  defp match_gd_norm_gamma_mode(gd, r) do
+    cond do
+      SymDim.sub(r.rows, SymDim.mul(gd.b, gd.hv)) == 0 and
+        SymDim.static_eq?(r.cols, gd.dv) and
+          SymDim.static_eq?(r.group_size, gd.dv) ->
+        if(r.gamma_mode == :none, do: :none, else: :per_group)
+
+      SymDim.sub(r.rows, gd.b) == 0 and
+        SymDim.static_eq?(r.cols, gd.hv * gd.dv) and
+          SymDim.static_eq?(r.group_size, gd.dv) ->
+        r.gamma_mode
+
+      true ->
+        nil
+    end
+  end
+
+  def no_intervening_touches?(ops, from_idx, to_idx, node_ids, fctx) do
+    if from_idx + 1 >= to_idx do
+      true
+    else
+      roots =
+        node_ids
+        |> Enum.reject(&is_nil/1)
+        |> MapSet.new(fn nid -> elem(Lower.resolve_alias_chain(nid, fctx.aliases), 0) end)
+
+      ops
+      |> Enum.slice((from_idx + 1)..(to_idx - 1)//1)
+      |> Enum.all?(fn mid_op ->
+        mid_roots =
+          (Liveness.op_defs(mid_op) ++ Liveness.op_uses(mid_op))
+          |> Enum.flat_map(fn nid ->
+            {root, _} = Lower.resolve_alias_chain(nid, fctx.aliases)
+
+            case Map.get(fctx.donated_by_out, root) do
+              nil -> [root]
+              don_in -> [root, don_in]
+            end
+          end)
+
+        not Enum.any?(mid_roots, &MapSet.member?(roots, &1))
+      end)
+    end
+  end
 end

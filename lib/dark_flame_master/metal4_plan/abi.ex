@@ -461,6 +461,12 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_bcast_gated_add_rms_norm_f32, do: @k_bcast_gated_add_rms_norm_f32
   @k_bcast_gated_add_rms_norm_f32_inplace 198
   defmacro k_bcast_gated_add_rms_norm_f32_inplace, do: @k_bcast_gated_add_rms_norm_f32_inplace
+  @k_gated_delta_step_norm_bf16 199
+  defmacro k_gated_delta_step_norm_bf16, do: @k_gated_delta_step_norm_bf16
+  @k_gated_delta_step_norm_f16 200
+  defmacro k_gated_delta_step_norm_f16, do: @k_gated_delta_step_norm_f16
+  @k_gated_delta_step_norm_f32 201
+  defmacro k_gated_delta_step_norm_f32, do: @k_gated_delta_step_norm_f32
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>

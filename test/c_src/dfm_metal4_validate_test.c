@@ -296,7 +296,7 @@ static DfmM4Cmd make_qmm_fused_cmd(
 
 static void test_kernel_metadata_table(void) {
     CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
-    uint8_t fam_seen[M4_FAM_BCAST_GATED_ADD_RMS_NORM + 1];
+    uint8_t fam_seen[M4_FAM_GATED_DELTA_STEP_NORM + 1];
     memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
@@ -306,7 +306,7 @@ static void test_kernel_metadata_table(void) {
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
         CHECK(m.family != M4_FAM_UNKNOWN);
-        CHECK((unsigned)m.family <= (unsigned)M4_FAM_BCAST_GATED_ADD_RMS_NORM);
+        CHECK((unsigned)m.family <= (unsigned)M4_FAM_GATED_DELTA_STEP_NORM);
         fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
@@ -321,7 +321,7 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
-    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_BCAST_GATED_ADD_RMS_NORM; f++) {
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_GATED_DELTA_STEP_NORM; f++) {
         CHECK(fam_seen[f] == 1u);
     }
     uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
@@ -353,7 +353,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
 
     M4KernelFamily bad_fams[] = {
         M4_FAM_UNKNOWN,
-        (M4KernelFamily)(M4_FAM_BCAST_GATED_ADD_RMS_NORM + 1),
+        (M4KernelFamily)(M4_FAM_GATED_DELTA_STEP_NORM + 1),
         (M4KernelFamily)999,
         (M4KernelFamily)-1
     };
@@ -2322,6 +2322,53 @@ static void build_valid_plan_for_kid(
             memcpy(cmds[0].params, &p, sizeof(p));
             break;
         }
+        case M4_FAM_GATED_DELTA_STEP_NORM: {
+            uint64_t qk_b = 1u * 2u * 128u * eb;
+            uint64_t vy_b = 1u * 4u * 64u * eb;
+            uint64_t ab_b = 1u * 4u * eb;
+            uint64_t hv_b = 4u * eb;
+            uint64_t gam_b = 64u * eb;
+            uint64_t st_b = 1u * 4u * 64u * 128u * 4u;
+            ins[0] = make_binding(0u, 0u, qk_b, 8192u);
+            ins[1] = make_binding(1u, 0u, qk_b, 8192u);
+            ins[2] = make_binding(2u, 0u, vy_b, 8192u);
+            ins[3] = make_binding(3u, 0u, ab_b, 4096u);
+            ins[4] = make_binding(4u, 0u, ab_b, 4096u);
+            ins[5] = make_binding(5u, 0u, hv_b, 4096u);
+            ins[6] = make_binding(6u, 0u, hv_b, 4096u);
+            ins[7] = make_binding(7u, 0u, gam_b, 4096u);
+            ins[8] = make_binding(8u, 0u, vy_b, 8192u);
+            ins[9] = make_binding(9u, 0u, st_b, 262144u);
+            outs[0] = make_binding(10u, 0u, vy_b, 8192u);
+            outs[1] = make_binding(11u, 0u, st_b, 262144u);
+            *out_num_in = 10u; *out_num_out = 2u; *out_ncmd = 2u;
+            cmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 9u, 0u, DFM_M4_SPACE_OUT, 1u, 0u, st_b, 1);
+            cmds[1].kernel_id = base_kid; cmds[1].kernel_inplace = 0xFFFFu;
+            cmds[1].nargs = 11u; cmds[1].params_len = sizeof(M4GatedDeltaNormParams);
+            cmds[1].alias_a = 0xFFu; cmds[1].alias_b = 0xFFu;
+            cmds[1].grid[0] = 1u; cmds[1].grid[1] = 4u; cmds[1].grid[2] = 1u;
+            cmds[1].tg[0] = 256u; cmds[1].tg[1] = 1u; cmds[1].tg[2] = 1u;
+            cmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, qk_b);
+            cmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, qk_b);
+            cmds[1].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, vy_b);
+            cmds[1].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, ab_b);
+            cmds[1].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, ab_b);
+            cmds[1].args[5] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 5u, 0u, hv_b);
+            cmds[1].args[6] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 6u, 0u, hv_b);
+            cmds[1].args[7] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 7u, 0u, gam_b);
+            cmds[1].args[8] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 8u, 0u, vy_b);
+            cmds[1].args[9] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 1u, 0u, st_b);
+            cmds[1].args[10] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, vy_b);
+            M4GatedDeltaNormParams p;
+            memset(&p, 0, sizeof(p));
+            p.b = 1u; p.hk = 2u; p.hv = 4u; p.dk = 128u; p.dv = 64u;
+            p.gd_flags = 1u | 2u | 4u;
+            p.qk_rms_eps_bits = 0x320637BDu; p.q_scale_bits = 0x3C000000u; p.k_scale_bits = 0x3DB50000u;
+            p.gamma_groups = 1u; p.norm_flags = 1u | 2u | 8u; p.gate_act = 2u;
+            p.norm_eps_bits = 0x358637BDu; p.norm_denom_bits = 0x42800000u;
+            memcpy(cmds[1].params, &p, sizeof(p));
+            break;
+        }
         default:
             CHECK(0);
             break;
@@ -2928,6 +2975,30 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         c->grid[0] = p.M * p.G;
         c->grid[1] = 1u;
         memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_GATED_DELTA_STEP_NORM) {
+        M4GatedDeltaNormParams p;
+        memset(&p, 0, sizeof(p));
+        p.b = 1u + rng_u32(2u);
+        p.hk = 1u + rng_u32(2u);
+        p.hv = p.hk * (1u + rng_u32(2u));
+        p.dk = 32u * (1u + rng_u32(4u));
+        p.dv = 1u + rng_u32(128u);
+        p.gd_flags = rng_u32(32u);
+        if ((p.gd_flags & 4u) && (p.gd_flags & 8u)) p.gd_flags &= ~8u;
+        if (!(p.gd_flags & 2u)) p.gd_flags &= ~16u;
+        if (p.gd_flags & 1u) {
+            p.qk_rms_eps_bits = 0x320637BDu; p.q_scale_bits = 0x3C000000u; p.k_scale_bits = 0x3DB50000u;
+        }
+        uint32_t has_g = rng_u32(2u);
+        p.gate_act = rng_u32(4u);
+        p.gamma_groups = has_g ? (rng_u32(2u) ? 1u : p.hv) : 0u;
+        p.norm_flags = (has_g ? (1u | (rng_u32(4u) << 1)) : 0u) | ((p.gate_act != 0u) ? (rng_u32(2u) << 3) : 0u);
+        p.norm_eps_bits = 0x358637BDu;
+        p.norm_denom_bits = 0x42800000u;
+        c->tg[0] = (p.dv >= 64u) ? 256u : 128u;
+        c->grid[0] = 1u;
+        c->grid[1] = p.b * p.hv;
+        memcpy(c->params, &p, sizeof(p));
     }
 }
 
@@ -3468,6 +3539,46 @@ static void test_gated_delta_validation(void) {
     memcpy(cmds[1].params, &gp, sizeof(gp));
     plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
     CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Fused T=1 gated_delta_step_norm bounds & state donation */
+    {
+        DfmM4Cmd gdn_cmds[3];
+        DfmM4BufBinding gdn_ins[12], gdn_outs[8], gdn_scr;
+        const DfmM4BufBinding *gdn_scr_ptr = NULL;
+        uint32_t gdn_ncmd = 0u, gdn_nin = 0u, gdn_nout = 0u;
+        uint64_t gdn_scr_bytes = 0u;
+        build_valid_plan_for_kid(
+            DFM_M4_K_GATED_DELTA_STEP_NORM_BF16, gdn_cmds, &gdn_ncmd,
+            gdn_ins, &gdn_nin, gdn_outs, &gdn_nout, &gdn_scr, &gdn_scr_ptr, &gdn_scr_bytes
+        );
+        plen = pack_plan(plan, sizeof(plan), gdn_cmds, gdn_ncmd, gdn_scr_bytes, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gdn_ins, gdn_nin, gdn_outs, gdn_nout, NULL, NULL, NULL) == DFM_M4_OK);
+        /* Donated rec_state skips COPY_BYTES cleanly */
+        gdn_outs[1] = gdn_ins[9];
+        uint32_t act = 0u;
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gdn_ins, gdn_nin, gdn_outs, gdn_nout, NULL, &act, NULL) == DFM_M4_OK);
+        CHECK(act == 1u);
+        /* Reject dv > 256, wrong tg size, invalid gamma_groups, and non-zero pad0 */
+        M4GatedDeltaNormParams np;
+        memcpy(&np, gdn_cmds[1].params, sizeof(np));
+        np.dv = 257u;
+        memcpy(gdn_cmds[1].params, &np, sizeof(np));
+        plen = pack_plan(plan, sizeof(plan), gdn_cmds, gdn_ncmd, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gdn_ins, gdn_nin, gdn_outs, gdn_nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        np.dv = 64u; np.gamma_groups = 2u; /* != 1 and != hv(4) */
+        memcpy(gdn_cmds[1].params, &np, sizeof(np));
+        plen = pack_plan(plan, sizeof(plan), gdn_cmds, gdn_ncmd, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gdn_ins, gdn_nin, gdn_outs, gdn_nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        np.gamma_groups = 1u; np.pad0 = 1u;
+        memcpy(gdn_cmds[1].params, &np, sizeof(np));
+        plen = pack_plan(plan, sizeof(plan), gdn_cmds, gdn_ncmd, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gdn_ins, gdn_nin, gdn_outs, gdn_nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        np.pad0 = 0u;
+        memcpy(gdn_cmds[1].params, &np, sizeof(np));
+        gdn_cmds[1].tg[0] = 128u; /* dv=64 requires tg=256 */
+        plen = pack_plan(plan, sizeof(plan), gdn_cmds, gdn_ncmd, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gdn_ins, gdn_nin, gdn_outs, gdn_nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
 
     printf("PASS: test_gated_delta_validation\n");
 }
@@ -4871,7 +4982,8 @@ static void test_all_extended_opcodes_accept_and_unsupported(void) {
         ctx.psos[kid] = saved_pso;
     }
 
-    printf("PASS: test_all_extended_opcodes_accept_and_unsupported (88/88 opcodes)\n");
+    printf("PASS: test_all_extended_opcodes_accept_and_unsupported (%u/%u opcodes)\n",
+           (uint32_t)(DFM_M4_KERNEL_COUNT - 111u), (uint32_t)(DFM_M4_KERNEL_COUNT - 111u));
 }
 
 static void test_overflow_and_flag_guards(void) {

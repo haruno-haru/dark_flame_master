@@ -54,6 +54,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   def op_defs({:causal_depthwise_conv1d, s}), do: [s.y_id, s.state_out_id]
   def op_defs({:rms_norm_ex, s}), do: [s.out_id]
   def op_defs({:gated_delta_step, s}), do: [s.y_id, s.state_out_id]
+  def op_defs({:gated_delta_step_norm, s}), do: [s.out_id, s.state_out_id]
   def op_defs({:quant_gather_w4, s}), do: [s.out_id]
   def op_defs({:jit, s}), do: s.out_ids
   def op_defs({:copy_to_out, _src, _slot, _b}), do: []
@@ -203,6 +204,24 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           s.a_log_id,
           s.dt_bias_id,
           s.mask_id,
+          s.state_in_id
+        ],
+        &is_nil/1
+      )
+
+  def op_uses({:gated_delta_step_norm, s}),
+    do:
+      Enum.reject(
+        [
+          s.q_id,
+          s.k_id,
+          s.v_id,
+          s.g_or_a_id,
+          s.beta_or_b_id,
+          s.a_log_id,
+          s.dt_bias_id,
+          s.gamma_id,
+          s.gate_id,
           s.state_in_id
         ],
         &is_nil/1

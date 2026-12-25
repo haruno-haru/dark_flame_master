@@ -144,6 +144,12 @@ defmodule DarkFlameMaster.Metal4Plan do
             aliases,
             donated_by_out
           )
+          |> Peephole.fuse_gated_delta_norm_ops(
+            input_slots,
+            output_primary,
+            aliases,
+            donated_by_out
+          )
           |> MoePeephole.attach_moe_route_plans(
             input_slots,
             output_primary,

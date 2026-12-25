@@ -489,4 +489,110 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
       copy_cmds ++ [gd_cmd]
     end
   end
+
+  def encode_op({:gated_delta_step_norm, s}, ctx) do
+    b = eval_dim(s.b, ctx.dims)
+    hk = eval_dim(s.hk, ctx.dims)
+    hv = eval_dim(s.hv, ctx.dims)
+    dk = eval_dim(s.dk, ctx.dims)
+    dv = eval_dim(s.dv, ctx.dims)
+
+    copy_cmds = encode_state_init_copies([{s.state_in_id, s.state_out_id, s.state_bytes}], ctx)
+
+    if b <= 0 or hk <= 0 or hv <= 0 or dk <= 0 or dv <= 0 do
+      copy_cmds
+    else
+      if rem(hv, hk) != 0 or dk < 32 or dk > 256 or rem(dk, 32) != 0 or dv > 256 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      kid =
+        case s.type do
+          {:bf, 16} -> k_gated_delta_step_norm_bf16()
+          {:f, 16} -> k_gated_delta_step_norm_f16()
+          {:f, 32} -> k_gated_delta_step_norm_f32()
+        end
+
+      {qk_rms_eps_u32, q_scale_u32, k_scale_u32} =
+        if s.normalize_qk? do
+          inv_scale = :math.pow(dk * 1.0, -0.5)
+
+          {:ok, k_scale_bits} =
+            case quantize_const_f32_bits(inv_scale, s.type) do
+              {:ok, bits} -> {:ok, bits}
+              :unsupported -> throw(:metal4_encode_unsupported)
+            end
+
+          {f32_bits(s.gd_eps / (dk * 1.0)), f32_bits(1.0 / (dk * 1.0)), k_scale_bits}
+        else
+          {0, 0, 0}
+        end
+
+      gd_flags =
+        bit(s.normalize_qk?, 0) |||
+          bit(s.decay_from_a?, 1) |||
+          bit(s.beta_from_b?, 2) |||
+          bit(s.beta_is_f32?, 3) |||
+          bit(s.alog_is_f32?, 4)
+
+      has_gamma? = s.gamma_mode != :none
+      has_gate? = s.gate_act != 0
+
+      gamma_groups =
+        case s.gamma_mode do
+          :none -> 0
+          :per_group -> 1
+          :full -> hv
+        end
+
+      norm_flags =
+        bit(has_gamma?, 0) |||
+          bit(has_gamma? and s.cast_before_gamma?, 1) |||
+          bit(has_gamma? and s.round_shift?, 2) |||
+          bit(has_gate? and s.round_before_gate?, 3)
+
+      args = [
+        resolve_buf(s.q_id, arg_read(), ctx),
+        resolve_buf(s.k_id, arg_read(), ctx),
+        resolve_buf(s.v_id, arg_read(), ctx),
+        resolve_buf(s.g_or_a_id, arg_read(), ctx),
+        resolve_buf(s.beta_or_b_id, arg_read(), ctx),
+        if(s.a_log_id, do: resolve_buf(s.a_log_id, arg_read(), ctx), else: null_arg()),
+        if(s.dt_bias_id, do: resolve_buf(s.dt_bias_id, arg_read(), ctx), else: null_arg()),
+        if(has_gamma?, do: resolve_buf(s.gamma_id, arg_read(), ctx), else: null_arg()),
+        if(has_gate?, do: resolve_buf(s.gate_id, arg_read(), ctx), else: null_arg()),
+        resolve_state_rw_arg(s.state_out_id, ctx),
+        resolve_buf(s.out_id, arg_write(), ctx)
+      ]
+
+      params =
+        <<u32!(b)::unsigned-little-32, u32!(hk)::unsigned-little-32, u32!(hv)::unsigned-little-32,
+          u32!(dk)::unsigned-little-32, u32!(dv)::unsigned-little-32,
+          u32!(gd_flags)::unsigned-little-32, qk_rms_eps_u32::unsigned-little-32,
+          q_scale_u32::unsigned-little-32, k_scale_u32::unsigned-little-32,
+          u32!(gamma_groups)::unsigned-little-32, u32!(norm_flags)::unsigned-little-32,
+          u32!(s.gate_act)::unsigned-little-32, f32_bits(s.norm_eps)::unsigned-little-32,
+          f32_bits(dv * 1.0)::unsigned-little-32,
+          if(has_gamma?, do: f32_bits(s.gamma_shift), else: 0)::unsigned-little-32,
+          0::unsigned-little-32>>
+
+      bhv = u32!(b * hv)
+      tg_x = if dv >= 64, do: 256, else: 128
+
+      cmd =
+        pack_cmd(
+          kid,
+          no_inplace(),
+          no_alias(),
+          no_alias(),
+          0,
+          {1, bhv, 1},
+          {tg_x, 1, 1},
+          args,
+          params
+        )
+
+      copy_cmds ++ [cmd]
+    end
+  end
 end

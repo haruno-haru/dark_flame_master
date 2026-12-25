@@ -1143,6 +1143,96 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
         end
       end
     end
+
+    @tag :gpu
+    test "fuses T=1 gated_delta_step + gated rms_norm_ex across bf16/f16/f32 with donation and parity" do
+      for {type, expected_kid, dk, dv, gate_act} <- [
+            {{:bf, 16}, 199, 128, 128, :silu},
+            {{:f, 16}, 200, 64, 48, :sigmoid},
+            {{:f, 32}, 201, 128, 192, :sigmoid_native}
+          ] do
+        {b, hk, hv} = {2, 2, 4}
+        q = aperiodic_tensor({b, 1, hk, dk}, type, 1501 + dv, 0.3)
+        k = aperiodic_tensor({b, 1, hk, dk}, type, 1502 + dv, 0.3)
+        v = aperiodic_tensor({b, 1, hv, dv}, type, 1503 + dv, 0.3)
+        a = aperiodic_tensor({b, 1, hv}, type, 1504 + dv, 0.25)
+        b_in = aperiodic_tensor({b, 1, hv}, type, 1505 + dv, 0.25)
+        alog = aperiodic_tensor({hv}, {:f, 32}, 1506 + dv, 0.5)
+        dtb = aperiodic_tensor({hv}, type, 1507 + dv, 0.1)
+        st = aperiodic_tensor({b, hv, dv, dk}, {:f, 32}, 1508 + dv, 0.2)
+        gam = aperiodic_tensor({dv}, type, 1509 + dv, 0.8)
+        z = aperiodic_tensor({b, 1, hv, dv}, type, 1510 + dv, 0.4)
+
+        fun = fn qv, kv, vv, av, bv, al, dt, sv, gw, zv ->
+          {y, st_next} =
+            Recurrence.gated_delta_from_ab(qv, kv, vv, av, bv, al, dt, sv,
+              normalize_qk: true,
+              eps: 1.0e-6
+            )
+
+          normed =
+            NN.gated_rms_norm(y, gw, zv,
+              eps: 1.0e-6,
+              cast_before_gamma: true,
+              gate_activation: gate_act,
+              round_before_gate: true
+            )
+
+          {normed, st_next}
+        end
+
+        args = [q, k, v, a, b_in, alog, dtb, st, gam, z]
+        ts = List.replace_at(tmpls(args), 7, don_t(st))
+        {graph, _} = Dynamic.build_graph(fun, ts, device: :gpu)
+        assert Donation.plan(graph) == [-1, 7]
+        {:ok, plan} = Metal4Plan.compile(graph)
+        {:ok, bin, _} = Metal4Plan.encode(plan, {})
+        <<_::binary-size(24), cmds::binary>> = bin
+        kids = for <<kid::unsigned-little-16, _::binary-size(502) <- cmds>>, do: kid
+        assert kids == [69, expected_kid]
+
+        if metal4_enabled?() do
+          {ref_y, ref_st} = apply(fun, args)
+
+          unfused_fun = fn qv, kv, vv, av, bv, al, dt, sv, gw, zv ->
+            {y, st_next} =
+              Recurrence.gated_delta_from_ab(qv, kv, vv, av, bv, al, dt, sv,
+                normalize_qk: true,
+                eps: 1.0e-6
+              )
+
+            normed =
+              NN.gated_rms_norm(y, gw, zv,
+                eps: 1.0e-6,
+                cast_before_gamma: true,
+                gate_activation: gate_act,
+                round_before_gate: true
+              )
+
+            {normed, st_next, y}
+          end
+
+          c_unfused = compile_m4(unfused_fun, tmpls(args))
+          {uy, ust, _} = apply(c_unfused, gpu_list(args))
+
+          c_don = compile_m4(fun, ts)
+          c_nodon = compile_m4(fun, tmpls(args))
+          st_g = to_gpu(st)
+          st_ptr = ptr_of(st_g)
+          gpu_args = List.replace_at(gpu_list(args), 7, Nx.donatable(st_g))
+          {y_don, st_don} = apply(c_don, gpu_args)
+          assert ptr_of(st_don) == st_ptr
+          assert_allclose(y_don, ref_y, type)
+          assert_allclose(st_don, ref_st, type)
+          assert max_abs_diff(st_don, ust) == 0.0
+          assert max_abs_diff(y_don, uy) <= if(dv <= 128, do: 0.0, else: 1.0e-5)
+
+          {y_nd, st_nd} = apply(c_nodon, gpu_list(args))
+          assert max_abs_diff(y_nd, y_don) == 0.0
+          assert max_abs_diff(st_nd, st_don) == 0.0
+        end
+      end
+    end
   end
 
   describe "CPU and fallback parity for quantized embedding gather and gated group ops" do

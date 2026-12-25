@@ -590,6 +590,26 @@ struct BcastGatedAddRmsNormParams {
     uint pad2;
 };
 
+struct GatedDeltaNormParams {
+    uint b;
+    uint hk;
+    uint hv;
+    uint dk;              /* 32 <= dk <= 256, dk % 32 == 0 */
+    uint dv;              /* 1 <= dv <= 256 */
+    uint gd_flags;        /* bit0:NORMALIZE_QK, bit1:DECAY_FROM_A, bit2:BETA_FROM_B,
+                             bit3:BETA_IS_F32, bit4:ALOG_IS_F32 */
+    uint qk_rms_eps_bits; /* f32 bits of (eps / dk), 0 when !NORMALIZE_QK */
+    uint q_scale_bits;    /* f32 bits of q post-norm scale, 0 when !NORMALIZE_QK */
+    uint k_scale_bits;    /* f32 bits of k post-norm scale, 0 when !NORMALIZE_QK */
+    uint gamma_groups;    /* 0 if !HAS_GAMMA, else 1 or hv */
+    uint norm_flags;      /* bit0:HAS_GAMMA, bit1:CBG, bit2:ROUND_SHIFT, bit3:ROUND_BEFORE_GATE */
+    uint gate_act;        /* 0:none, 1:sigmoid_f32, 2:silu_f32, 3:sigmoid_t */
+    uint norm_eps_bits;
+    uint norm_denom_bits;
+    uint gamma_shift_bits;
+    uint pad0;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)
@@ -769,6 +789,23 @@ static inline T dfm_sigmoid_native(T x) {
     float en = exp(-fabs(xf));
     float sig = (xf >= 0.0f) ? (1.0f / (1.0f + en)) : (en / (1.0f + en));
     return T(sig);
+}
+
+/* Shared RMSNormEx gate activation helpers (used by norm_rope and recurrent). */
+template <typename T>
+static inline float dfm_rms_ex_gate_factor(float z, uint gate_act) {
+    float s = 1.0f / (1.0f + exp(-z));
+    if (gate_act == 1u) return s;
+    if (gate_act == 2u) return z * s;
+    return float(T(s));
+}
+
+template <typename T>
+static inline float4 dfm_rms_ex_gate_factor4(float4 z, uint gate_act) {
+    float4 s = 1.0f / (1.0f + exp(-z));
+    if (gate_act == 1u) return s;
+    if (gate_act == 2u) return z * s;
+    return float4(vec<T, 4>(s));
 }
 
 /* Partial-RoPE angle cosine/sine for pair index i in [0, rotary_dim/2). */

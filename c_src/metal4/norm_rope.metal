@@ -153,22 +153,6 @@ DEFINE_RMS_NORM(f32,  float)
  * Extended Grouped / Gated / Pre-Add RMSNorm
  * ========================================================================= */
 
-template <typename T>
-static inline float dfm_rms_ex_gate_factor(float z, uint gate_act) {
-    float s = 1.0f / (1.0f + exp(-z));
-    if (gate_act == 1u) return s;
-    if (gate_act == 2u) return z * s;
-    return float(T(s));
-}
-
-template <typename T>
-static inline float4 dfm_rms_ex_gate_factor4(float4 z, uint gate_act) {
-    float4 s = 1.0f / (1.0f + exp(-z));
-    if (gate_act == 1u) return s;
-    if (gate_act == 2u) return z * s;
-    return float4(vec<T, 4>(s));
-}
-
 template <typename T, bool INPLACE>
 static void dfm_rms_norm_ex_impl(
     const device T *in,

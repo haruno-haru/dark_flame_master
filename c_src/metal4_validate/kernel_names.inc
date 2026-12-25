@@ -247,7 +247,12 @@ static const char *const kKernelNames[] = {
     "dfm_m4_bcast_gated_add_rms_norm_f16",
     "dfm_m4_bcast_gated_add_rms_norm_f16_inplace",
     "dfm_m4_bcast_gated_add_rms_norm_f32",
-    "dfm_m4_bcast_gated_add_rms_norm_f32_inplace"
+    "dfm_m4_bcast_gated_add_rms_norm_f32_inplace",
+
+    /* 199..201: Fused T=1 gated delta step + grouped/gated RMSNorm */
+    "dfm_m4_gated_delta_step_norm_bf16",
+    "dfm_m4_gated_delta_step_norm_f16",
+    "dfm_m4_gated_delta_step_norm_f32"
 };
 
 _Static_assert(
@@ -455,6 +460,11 @@ typedef struct {
     uint32_t gamma_groups, eps_bits, denom_bits, gamma_shift_bits, flags, pad0, pad1, pad2;
 } M4BcastGatedAddRmsNormParams;
 
+typedef struct {
+    uint32_t b, hk, hv, dk, dv, gd_flags, qk_rms_eps_bits, q_scale_bits, k_scale_bits;
+    uint32_t gamma_groups, norm_flags, gate_act, norm_eps_bits, norm_denom_bits, gamma_shift_bits, pad0;
+} M4GatedDeltaNormParams;
+
 _Static_assert(sizeof(M4QmmParams) == 32, "M4QmmParams size mismatch");
 _Static_assert(sizeof(M4GemmParams) == 32, "M4GemmParams size mismatch");
 _Static_assert(sizeof(M4RmsNormParams) == 32, "M4RmsNormParams size mismatch");
@@ -497,3 +507,4 @@ _Static_assert(sizeof(M4GatedGroupMeanParams) == 32, "M4GatedGroupMeanParams siz
 _Static_assert(sizeof(M4BcastGatedAddParams) == 48, "M4BcastGatedAddParams size mismatch");
 _Static_assert(sizeof(M4SplitkReduceParams) == 32, "M4SplitkReduceParams size mismatch");
 _Static_assert(sizeof(M4BcastGatedAddRmsNormParams) == 64, "M4BcastGatedAddRmsNormParams size mismatch");
+_Static_assert(sizeof(M4GatedDeltaNormParams) == 64, "M4GatedDeltaNormParams size mismatch");

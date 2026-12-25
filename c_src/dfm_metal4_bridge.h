@@ -311,7 +311,12 @@ typedef enum {
     DFM_M4_K_BCAST_GATED_ADD_RMS_NORM_F32 = 197,
     DFM_M4_K_BCAST_GATED_ADD_RMS_NORM_F32_INPLACE = 198,
 
-    DFM_M4_KERNEL_COUNT = 199
+    /* Fused T=1 gated delta linear recurrence + grouped/gated RMSNorm */
+    DFM_M4_K_GATED_DELTA_STEP_NORM_BF16 = 199,
+    DFM_M4_K_GATED_DELTA_STEP_NORM_F16 = 200,
+    DFM_M4_K_GATED_DELTA_STEP_NORM_F32 = 201,
+
+    DFM_M4_KERNEL_COUNT = 202
 } DfmM4KernelId;
 
 typedef struct {
