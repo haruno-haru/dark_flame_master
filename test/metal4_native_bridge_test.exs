@@ -4987,5 +4987,82 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         end
       end
     end
+
+    @tag :gpu
+    test "prefill 0-SMEM register-decode W4 NAX staged64 and Split-K match f32 reference across M, odd N, epilogues, and overflow" do
+      if metal4_test_enabled?() do
+        require_metal4!()
+
+        for {dtype, st_kid, part_kid, red_kid} <- [
+              {{:bf, 16}, 91, 187, 189},
+              {{:f, 16}, 93, 188, 191}
+            ],
+            {m, n, k, expect_kids} <- [
+              {64, 131, 128, [st_kid]},
+              {77, 259, 192, [st_kid]},
+              {128, 131, 256, [st_kid]},
+              {512, 67, 128, [st_kid]},
+              {16, 131, 2048, [part_kid, red_kid]},
+              {64, 131, 2048, [part_kid, red_kid]}
+            ] do
+          x_h = rand_tensor({m, k}, dtype, 900 + m + n, 0.2)
+          res_h = rand_tensor({m, n}, dtype, 950 + m + n, 0.2)
+
+          qw_h =
+            quantize_weight(n, k, dtype,
+              seed: 1000 + m + n,
+              bits: 4,
+              group_size: 64,
+              mode: :affine
+            )
+
+          x_g = to_gpu(x_h)
+          res_g = to_gpu(res_h)
+          qw_g = to_gpu(qw_h)
+
+          {g, _} = Dynamic.build_graph(&Ops.qmm_plain/2, [x_g, qw_g], device: :gpu)
+          {:ok, plan} = Metal4Plan.compile(g, staged_w4_ok: true)
+          {:ok, bin, _} = Metal4Plan.encode(plan, {})
+          assert plan_kernel_ids(bin) == expect_kids
+
+          ref_plain = Quantization.matmul(x_h, qw_h) |> Nx.as_type(:f32)
+          y_plain = run_m4_native!(&Ops.qmm_plain/2, [x_g, qw_g])
+          assert_allclose_dtype(y_plain, ref_plain, dtype)
+
+          y_res = run_m4_native!(&Ops.qmm_residual/3, [x_g, qw_g, res_g])
+          ref_res = Nx.add(ref_plain, Nx.as_type(res_h, :f32))
+          assert_allclose_dtype(y_res, ref_res, dtype)
+
+          res_don = to_gpu(res_h)
+
+          y_inpl =
+            DarkFlameMaster.compile(&Ops.qmm_residual/3, [x_g, qw_g, Nx.donatable(res_don)],
+              device: :gpu,
+              metal4_native: true
+            ).(x_g, qw_g, Nx.donatable(res_don))
+
+          assert_allclose_dtype(y_inpl, ref_res, dtype)
+        end
+
+        # Overflow guard on staged64 (M=77) and Split-K staged64_part (M=16, K=2048)
+        for {m, k, dtype, sc_val, bi_val} <- [
+              {77, 64, {:bf, 16}, 65_536.0, 0.015625},
+              {77, 64, {:f, 16}, 8192.0, -32_768.0},
+              {16, 2048, {:f, 16}, 8192.0, -32_768.0}
+            ] do
+          x_h = Nx.broadcast(Nx.tensor(0.000244140625, type: dtype), {m, k})
+          packed_h = Nx.broadcast(Nx.tensor(0, type: :u32), {33, div(k, 8)})
+          scales_h = Nx.broadcast(Nx.tensor(sc_val, type: dtype), {33, div(k, 64)})
+          biases_h = Nx.broadcast(Nx.tensor(bi_val, type: dtype), {33, div(k, 64)})
+
+          qw_h =
+            Quantization.new(packed_h, scales_h, biases_h, bits: 4, group_size: 64, mode: :affine)
+
+          y_got = run_m4_native!(&Ops.qmm_plain/2, [to_gpu(x_h), to_gpu(qw_h)])
+          y_ref = Quantization.matmul(x_h, qw_h) |> Nx.as_type(:f32)
+          assert max_abs_diff(y_got, y_ref) <= max(1.0e-1, tol_for(dtype) * 4.0)
+        end
+      end
+    end
   end
 end
