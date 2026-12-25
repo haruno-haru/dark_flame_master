@@ -1,20 +1,23 @@
 /*
- * Native Apple Metal 4 compute bridge (Objective-C ARC, zero ObjC classes/blocks).
+ * Native Apple Metal 4 compute bridge (Objective-C ARC, zero ObjC classes).
  *
- * Uses classic MTLCommandQueue + MTLCommandBuffer + MTLComputeCommandEncoder
- * (MTLDispatchTypeConcurrent with exact physical-interval buffer hazard
- * barriers, or MTLDispatchTypeSerial when DFM_M4_CONCURRENT=0) to execute
- * embedded Metal 4.0 shaders (including mpp::tensor_ops::matmul2d NAX) with
- * zero macOS 26-only ObjC symbols.
+ * Supports two execution API paths selected via DFM_M4_API:
+ *   - Default (3): classic MTLCommandQueue + MTLCommandBuffer +
+ *     MTLComputeCommandEncoder (MTLDispatchTypeConcurrent with physical-interval
+ *     buffer hazard barriers, or MTLDispatchTypeSerial when DFM_M4_CONCURRENT=0).
+ *   - Opt-in (4, DFM_M4_API=4 on macOS 26+): native MTL4CommandQueue +
+ *     MTL4CommandAllocator + MTL4CommandBuffer + MTL4ComputeCommandEncoder +
+ *     MTL4ArgumentTable + explicit stage barriers + MTLResidencySet +
+ *     MTLSharedEvent completion tracking (c_src/metal4_bridge/mtl4_queue.inc).
  *
  * Safe under RTLD_NODELETE and NIF hot upgrades:
  *   - ZERO Objective-C class definitions
- *   - ZERO Objective-C blocks / completion handlers / GCD queues
  *   - Every C export wrapped in @autoreleasepool {}
  *   - All retained Foundation/Metal handles bridged via CFBridgingRetain / CFRelease
  *   - Telemetry counters live in caller-owned DfmM4Counters (shared across upgrades)
  *
- * Note: DFM_METAL4=0 is checked via process-level getenv() at probe/context creation.
+ * Note: DFM_METAL4=0 and DFM_M4_API=4 are checked via process-level getenv() at
+ * probe/context creation.
  */
 
 #import <CoreFoundation/CoreFoundation.h>
@@ -66,11 +69,14 @@ typedef struct {
     uint64_t hi;
 } DfmM4HazardRange;
 
+struct DfmM4QueueState;
+
 struct DfmM4Stream {
     DfmM4Ctx *ctx;
     void *queue;                                    /* CFBridgingRetain(id<MTLCommandQueue>) */
     void *open_cb;                                  /* CFBridgingRetain(id<MTLCommandBuffer>) */
-    void *open_enc;                                 /* CFBridgingRetain(id<MTLComputeCommandEncoder>) */
+    void *open_enc;                                 /* CFBridgingRetain(id<MTLComputeCommandEncoder> or MTL4) */
+    struct DfmM4QueueState *m4_q;                   /* Non-NULL when using native MTL4CommandQueue (API=4) */
     int open_concurrent;                            /* 0=serial, 1=resource barriers, 2=buffer-scope barriers */
     uint32_t open_dispatches;
     uint64_t open_min_seq;
@@ -96,6 +102,7 @@ static int g_m4_probe_available = 0;
 static int g_m4_probe_apple10 = 0;
 static int g_m4_probe_jit_ok = 0;
 static uint32_t g_m4_probe_jit_lang = 0;
+static uint32_t g_m4_probe_api_version = 0;
 static int g_m4_probe_shader_validation = 0;
 static uint64_t g_m4_probe_metallib_bytes = 0;
 static uint64_t g_m4_probe_registry_id = 0;
@@ -244,6 +251,15 @@ static inline int dfm_m4_hazard_overlaps_list(
         }
     }
     return 0;
+}
+
+#define DFM_M4_BRIDGE_TU 1
+#include "metal4_bridge/mtl4_queue.inc"
+#undef DFM_M4_BRIDGE_TU
+
+static inline int dfm_m4_stream_has_open_cb(const DfmM4Stream *st) {
+    if (!st) return 0;
+    return (st->m4_q != NULL) ? (st->m4_q->open_slot_idx >= 0) : (st->open_cb != NULL);
 }
 
 static const uint8_t *dfm_m4_find_embedded_metallib(unsigned long *out_size) {
@@ -449,11 +465,16 @@ static void dfm_m4_run_global_probe(void) {
                     g_m4_probe_available = 1;
                     g_m4_probe_jit_ok = 1;
                     g_m4_probe_jit_lang = dfm_m4_detect_jit_lang();
+                    g_m4_probe_api_version =
+                        (dfm_m4_env_api_version() == DFM_M4_API_METAL4 && dfm_m4_probe_mtl4_api(dev))
+                            ? DFM_M4_API_METAL4
+                            : DFM_M4_API_METAL3;
                     snprintf(g_m4_probe_reason, sizeof(g_m4_probe_reason), "ready");
                 } else {
                     g_m4_probe_available = 0;
                     g_m4_probe_jit_ok = 0;
                     g_m4_probe_jit_lang = 0u;
+                    g_m4_probe_api_version = 0u;
                     snprintf(
                         g_m4_probe_reason, sizeof(g_m4_probe_reason),
                         "newLibraryWithData failed: %s",
@@ -486,6 +507,7 @@ void dfm_m4_global_info(const DfmM4Counters *counters, DfmM4Info *out_info) {
     out_info->metallib_bytes = g_m4_probe_metallib_bytes;
     out_info->registry_id = g_m4_probe_registry_id;
     out_info->shader_validation = (uint8_t)(g_m4_probe_shader_validation ? 1u : 0u);
+    out_info->api_version = (g_m4_probe_available && !disabled) ? g_m4_probe_api_version : 0u;
     if (counters != NULL) {
         out_info->exec_count = atomic_load_explicit(&counters->exec_count, memory_order_relaxed);
         out_info->fallback_count = atomic_load_explicit(&counters->fallback_count, memory_order_relaxed);
@@ -920,10 +942,15 @@ DfmM4Ctx *dfm_m4_ctx_create(
         ctx->device = (void *)CFBridgingRetain(dev);
         ctx->library = (void *)CFBridgingRetain(lib);
         ctx->null_buf = (void *)CFBridgingRetain(null_buf);
+        ctx->null_gpu_addr = (uint64_t)[null_buf gpuAddress];
         ctx->metallib_bytes = (uint64_t)lib_sz;
         ctx->counters = counters;
         ctx->jit_ok = 1;
         ctx->jit_lang = dfm_m4_detect_jit_lang();
+        ctx->api_version =
+            (dfm_m4_env_api_version() == DFM_M4_API_METAL4 && dfm_m4_probe_mtl4_api(dev))
+                ? DFM_M4_API_METAL4
+                : DFM_M4_API_METAL3;
         ctx->shader_validation = dfm_m4_detect_shader_validation(dev);
         ctx->registry_id = dev.registryID;
         snprintf(ctx->device_name, sizeof(ctx->device_name), "%s", dev_name_c);
@@ -1042,6 +1069,10 @@ uint32_t dfm_m4_ctx_jit_lang(const DfmM4Ctx *ctx) {
 
 int dfm_m4_ctx_shader_validation(const DfmM4Ctx *ctx) {
     return (ctx != NULL) ? ctx->shader_validation : 0;
+}
+
+uint32_t dfm_m4_ctx_api_version(const DfmM4Ctx *ctx) {
+    return (ctx != NULL) ? ctx->api_version : 0u;
 }
 
 void dfm_m4_ctx_identity(
@@ -1502,9 +1533,12 @@ void *dfm_m4_wrap_host(DfmM4Ctx *ctx, void *ptr, size_t length) {
     }
     @autoreleasepool {
         __unsafe_unretained id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->device;
+        MTLResourceOptions opts = (ctx->api_version == DFM_M4_API_METAL4)
+            ? (MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)
+            : MTLResourceStorageModeShared;
         id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:ptr
                                                    length:length
-                                                  options:MTLResourceStorageModeShared
+                                                  options:opts
                                               deallocator:nil];
         if (buf == nil) {
             return NULL;
@@ -1629,8 +1663,11 @@ void *dfm_m4_alloc_buf(DfmM4Ctx *ctx, size_t length) {
     }
     @autoreleasepool {
         __unsafe_unretained id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->device;
+        MTLResourceOptions opts = (ctx->api_version == DFM_M4_API_METAL4)
+            ? (MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)
+            : MTLResourceStorageModeShared;
         id<MTLBuffer> buf = [dev newBufferWithLength:length
-                                             options:MTLResourceStorageModeShared];
+                                             options:opts];
         if (buf == nil) {
             return NULL;
         }
@@ -1643,13 +1680,24 @@ DfmM4Stream *dfm_m4_stream_create(DfmM4Ctx *ctx) {
         return NULL;
     }
     @autoreleasepool {
+        DfmM4Stream *st = (DfmM4Stream *)calloc(1, sizeof(DfmM4Stream));
+        if (!st) {
+            return NULL;
+        }
+        st->ctx = ctx;
+        if (ctx->api_version == DFM_M4_API_METAL4) {
+            struct DfmM4QueueState *q4 = dfm_m4_q4_create(ctx);
+            if (!q4) {
+                free(st);
+                return NULL;
+            }
+            st->m4_q = q4;
+            return st;
+        }
         __unsafe_unretained id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->device;
         id<MTLCommandQueue> q = [dev newCommandQueue];
         if (q == nil) {
-            return NULL;
-        }
-        DfmM4Stream *st = (DfmM4Stream *)calloc(1, sizeof(DfmM4Stream));
-        if (!st) {
+            free(st);
             return NULL;
         }
         if (ctx->residency != NULL) {
@@ -1664,7 +1712,6 @@ DfmM4Stream *dfm_m4_stream_create(DfmM4Ctx *ctx) {
                 pthread_mutex_unlock(&r->lock);
             }
         }
-        st->ctx = ctx;
         st->queue = (void *)CFBridgingRetain(q);
         return st;
     }
@@ -1672,6 +1719,10 @@ DfmM4Stream *dfm_m4_stream_create(DfmM4Ctx *ctx) {
 
 static void dfm_m4_wait_oldest_inflight(DfmM4Stream *st) {
     if (st->inflight_count == 0) return;
+    if (st->m4_q != NULL) {
+        dfm_m4_q4_wait_oldest_inflight(st);
+        return;
+    }
     uint32_t idx = st->inflight_head;
     void *cb_ptr = st->inflight[idx];
     CFMutableSetRef jit_hold = st->inflight_jit_hold[idx];
@@ -1716,6 +1767,9 @@ int32_t dfm_m4_stream_flush(DfmM4Stream *st, uint64_t *out_completed_seq) {
     if (out_completed_seq) *out_completed_seq = 0;
     if (!st) return DFM_M4_OK;
     @autoreleasepool {
+        if (st->m4_q != NULL) {
+            return dfm_m4_q4_flush(st, out_completed_seq);
+        }
         if (st->open_enc != NULL) {
             __unsafe_unretained id<MTLComputeCommandEncoder> enc =
                 (__bridge id<MTLComputeCommandEncoder>)st->open_enc;
@@ -1769,7 +1823,7 @@ int32_t dfm_m4_stream_wait_seq(
         if (target_seq == 0) {
             int32_t rc = dfm_m4_stream_sync(st, out_completed_seq);
             if (out_all_idle) {
-                *out_all_idle = (st->open_cb == NULL && st->inflight_count == 0 && st->first_failed_seq == 0) ? 1 : 0;
+                *out_all_idle = (!dfm_m4_stream_has_open_cb(st) && st->inflight_count == 0 && st->first_failed_seq == 0) ? 1 : 0;
             }
             return rc;
         }
@@ -1782,7 +1836,7 @@ int32_t dfm_m4_stream_wait_seq(
                     max_inflight_seq = st->inflight_max_seq[slot];
                 }
             }
-            if (max_inflight_seq < target_seq && st->open_cb != NULL) {
+            if (max_inflight_seq < target_seq && dfm_m4_stream_has_open_cb(st)) {
                 (void)dfm_m4_stream_flush(st, NULL);
             }
             while (st->inflight_count > 0 && st->last_retired_seq < target_seq) {
@@ -1798,7 +1852,7 @@ int32_t dfm_m4_stream_wait_seq(
         int poisoned = (st->first_failed_seq != 0 && target_seq >= st->first_failed_seq);
         if (out_all_idle) {
             *out_all_idle = (!poisoned && st->first_failed_seq == 0 &&
-                             st->open_cb == NULL && st->inflight_count == 0) ? 1 : 0;
+                             !dfm_m4_stream_has_open_cb(st) && st->inflight_count == 0) ? 1 : 0;
         }
         return poisoned ? DFM_M4_E_GPU : DFM_M4_OK;
     }
@@ -1852,6 +1906,9 @@ int32_t dfm_m4_stream_reset(DfmM4Stream *st, uint64_t reset_seq) {
             }
         }
         st->inflight_head = 0;
+        if (st->m4_q != NULL) {
+            return dfm_m4_q4_reset(st, reset_seq);
+        }
         __unsafe_unretained id<MTLDevice> dev = (__bridge id<MTLDevice>)st->ctx->device;
         id<MTLCommandQueue> new_q = [dev newCommandQueue];
         if (new_q == nil) {
@@ -1865,7 +1922,20 @@ int32_t dfm_m4_stream_reset(DfmM4Stream *st, uint64_t reset_seq) {
                     __unsafe_unretained id<MTLResidencySet> rset =
                         (__bridge id<MTLResidencySet>)r->set;
                     [new_q addResidencySet:rset];
-                    if (st->queue != NULL) {
+                    if (st->m4_q != NULL) {
+            if (st->open_enc != NULL) {
+                if (@available(macOS 26.0, *)) {
+                    __unsafe_unretained id<MTL4ComputeCommandEncoder> enc =
+                        (__bridge id<MTL4ComputeCommandEncoder>)st->open_enc;
+                    [enc endEncoding];
+                }
+                CFRelease(st->open_enc);
+                st->open_enc = NULL;
+            }
+            dfm_m4_q4_destroy_state(st->ctx, st->m4_q);
+            st->m4_q = NULL;
+        }
+        if (st->queue != NULL) {
                         __unsafe_unretained id<MTLCommandQueue> old_q =
                             (__bridge id<MTLCommandQueue>)st->queue;
                         [old_q removeResidencySet:rset];
@@ -1873,6 +1943,19 @@ int32_t dfm_m4_stream_reset(DfmM4Stream *st, uint64_t reset_seq) {
                 }
                 pthread_mutex_unlock(&r->lock);
             }
+        }
+        if (st->m4_q != NULL) {
+            if (st->open_enc != NULL) {
+                if (@available(macOS 26.0, *)) {
+                    __unsafe_unretained id<MTL4ComputeCommandEncoder> enc =
+                        (__bridge id<MTL4ComputeCommandEncoder>)st->open_enc;
+                    [enc endEncoding];
+                }
+                CFRelease(st->open_enc);
+                st->open_enc = NULL;
+            }
+            dfm_m4_q4_destroy_state(st->ctx, st->m4_q);
+            st->m4_q = NULL;
         }
         if (st->queue != NULL) {
             CFRelease(st->queue);
@@ -1898,6 +1981,19 @@ void dfm_m4_stream_destroy(DfmM4Stream *st) {
                 CFRelease(st->inflight_jit_hold[i]);
                 st->inflight_jit_hold[i] = NULL;
             }
+        }
+        if (st->m4_q != NULL) {
+            if (st->open_enc != NULL) {
+                if (@available(macOS 26.0, *)) {
+                    __unsafe_unretained id<MTL4ComputeCommandEncoder> enc =
+                        (__bridge id<MTL4ComputeCommandEncoder>)st->open_enc;
+                    [enc endEncoding];
+                }
+                CFRelease(st->open_enc);
+                st->open_enc = NULL;
+            }
+            dfm_m4_q4_destroy_state(st->ctx, st->m4_q);
+            st->m4_q = NULL;
         }
         if (st->queue != NULL) {
             if (st->ctx != NULL && st->ctx->residency != NULL) {
@@ -2006,7 +2102,7 @@ int32_t dfm_m4_stream_exec(
             if (ctx->counters) {
                 atomic_fetch_add_explicit(&ctx->counters->exec_count, 1, memory_order_relaxed);
             }
-            if (st->open_cb != NULL) {
+            if (dfm_m4_stream_has_open_cb(st)) {
                 if (st->open_min_seq == 0 || exec_seq < st->open_min_seq) st->open_min_seq = exec_seq;
                 if (exec_seq > st->open_max_seq) st->open_max_seq = exec_seq;
             } else if (st->inflight_count > 0) {
@@ -2030,7 +2126,7 @@ int32_t dfm_m4_stream_exec(
 
         dfm_m4_residency_heartbeat(ctx, enc_t0);
 
-        if (st->open_cb != NULL &&
+        if (dfm_m4_stream_has_open_cb(st) &&
             st->open_dispatches > 0 &&
             st->open_dispatches + active_cmds > DFM_M4_MAX_DISPATCHES_PER_CB) {
             uint64_t wt0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -2042,6 +2138,20 @@ int32_t dfm_m4_stream_exec(
             }
         }
 
+        int env_conc = dfm_m4_concurrent_env_override();
+        int want_conc = (env_conc >= 0)
+            ? env_conc
+            : (((hdr.flags & DFM_M4_PLAN_FLAG_CONCURRENT) != 0u) ? 1 : 0);
+
+        if (st->m4_q != NULL) {
+            return dfm_m4_q4_exec_encode(
+                st, &hdr, cmd_bytes, active_cmds, has_jit, want_conc,
+                inputs, num_inputs, outputs, num_outputs, &eff_scratch,
+                jit_kernels, num_jit_kernels, exec_seq, do_sync, enc_t0, &wait_ns,
+                out_did_encode, out_completed_seq
+            );
+        }
+
         /* Allocate worker-private PSO hold set strictly BEFORE opening CB or setting out_did_encode. */
         CFMutableSetRef new_jit_hold = NULL;
         if (has_jit && st->open_jit_hold == NULL) {
@@ -2050,11 +2160,6 @@ int32_t dfm_m4_stream_exec(
                 return DFM_M4_E_ENCODE;
             }
         }
-
-        int env_conc = dfm_m4_concurrent_env_override();
-        int want_conc = (env_conc >= 0)
-            ? env_conc
-            : (((hdr.flags & DFM_M4_PLAN_FLAG_CONCURRENT) != 0u) ? 1 : 0);
 
         if (st->open_cb == NULL) {
             if (st->inflight_count >= DFM_M4_MAX_INFLIGHT_CBS) {

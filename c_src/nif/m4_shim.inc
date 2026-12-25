@@ -22,6 +22,7 @@ typedef struct {
     int (*ctx_jit_ok)(const DfmM4Ctx *ctx);
     uint32_t (*ctx_jit_lang)(const DfmM4Ctx *ctx);
     int (*ctx_shader_validation)(const DfmM4Ctx *ctx);
+    uint32_t (*ctx_api_version)(const DfmM4Ctx *ctx);
     void (*ctx_identity)(
         const DfmM4Ctx *ctx,
         uint64_t *out_registry_id,
@@ -142,6 +143,10 @@ static uint32_t dfm_m4_call_ctx_jit_lang(const DfmM4Ctx *ctx) {
 static int dfm_m4_call_ctx_shader_validation(const DfmM4Ctx *ctx) {
     if (!ctx) return 0;
     return g_dfm_m4_test_ops.ctx_shader_validation ? g_dfm_m4_test_ops.ctx_shader_validation(ctx) : 0;
+}
+static uint32_t dfm_m4_call_ctx_api_version(const DfmM4Ctx *ctx) {
+    if (!ctx) return 0u;
+    return g_dfm_m4_test_ops.ctx_api_version ? g_dfm_m4_test_ops.ctx_api_version(ctx) : 3u;
 }
 static void dfm_m4_call_ctx_identity(
     const DfmM4Ctx *ctx,
@@ -284,6 +289,7 @@ static int32_t dfm_m4_call_stream_reset(DfmM4Stream *st, uint64_t resume_seq) {
 #define dfm_m4_call_ctx_jit_ok(ctx)                     dfm_m4_ctx_jit_ok(ctx)
 #define dfm_m4_call_ctx_jit_lang(ctx)                   dfm_m4_ctx_jit_lang(ctx)
 #define dfm_m4_call_ctx_shader_validation(ctx)          dfm_m4_ctx_shader_validation(ctx)
+#define dfm_m4_call_ctx_api_version(ctx)                dfm_m4_ctx_api_version(ctx)
 #define dfm_m4_call_ctx_identity(c,r,dn,dnc,ga,gac,ob,obc) dfm_m4_ctx_identity(c,r,dn,dnc,ga,gac,ob,obc)
 #define dfm_m4_call_ctx_device_ptr(ctx)                 dfm_m4_ctx_device_ptr(ctx)
 #define dfm_m4_call_jit_compile(c,s,sl,e,ei,d,ar,aw,at,op,opi,oi,er,ec) dfm_m4_jit_compile(c,s,sl,e,ei,d,ar,aw,at,op,opi,oi,er,ec)
@@ -344,6 +350,7 @@ static inline int dfm_m4_call_ctx_prefill_nax_ok(const DfmM4Ctx *c) { (void)c; r
 static inline int dfm_m4_call_ctx_jit_ok(const DfmM4Ctx *c) { (void)c; return 0; }
 static inline uint32_t dfm_m4_call_ctx_jit_lang(const DfmM4Ctx *c) { (void)c; return 0u; }
 static inline int dfm_m4_call_ctx_shader_validation(const DfmM4Ctx *c) { (void)c; return 0; }
+static inline uint32_t dfm_m4_call_ctx_api_version(const DfmM4Ctx *c) { (void)c; return 0u; }
 static inline void dfm_m4_call_ctx_identity(
     const DfmM4Ctx *c,
     uint64_t *r,

@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            15u
+#define DFM_M4_BRIDGE_ABI            16u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -402,6 +402,7 @@ typedef struct {
     uint64_t logical_len;    /* Logical tensor byte size */
     uint64_t mtl_cap;        /* Total byte capacity of mtl_buf */
     uint8_t supported;       /* 1 if owned & wrapped (or zero-byte); 0 -> UNSUPPORTED */
+    uint8_t persistent;      /* 1 if registered in device persistent-weight residency set */
 } DfmM4BufBinding;
 
 /* Shared atomic counters owned by DfmRtState so NIF hot upgrades preserve telemetry. */
@@ -471,6 +472,7 @@ typedef struct {
     char os_build[32];
     uint64_t registry_id;
     uint8_t shader_validation;
+    uint32_t api_version;
 } DfmM4Info;
 
 /* Compilation timing and archive telemetry returned by dfm_m4_jit_compile(). */
@@ -516,6 +518,7 @@ int dfm_m4_ctx_prefill_nax_ok(const DfmM4Ctx *ctx);
 int dfm_m4_ctx_jit_ok(const DfmM4Ctx *ctx);
 uint32_t dfm_m4_ctx_jit_lang(const DfmM4Ctx *ctx);
 int dfm_m4_ctx_shader_validation(const DfmM4Ctx *ctx);
+uint32_t dfm_m4_ctx_api_version(const DfmM4Ctx *ctx);
 void dfm_m4_ctx_identity(
     const DfmM4Ctx *ctx,
     uint64_t *out_registry_id,

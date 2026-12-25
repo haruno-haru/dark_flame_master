@@ -94,6 +94,8 @@ struct DfmM4Ctx {
     int prefill_nax_ok;
     int jit_ok;
     uint32_t jit_lang;
+    uint32_t api_version;
+    uint64_t null_gpu_addr;
     int shader_validation;
     uint64_t registry_id;
     char device_name[128];

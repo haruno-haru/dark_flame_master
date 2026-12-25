@@ -159,6 +159,7 @@ static int32_t dfm_m4_prepare_jit_bindings(
             rargs[cmd->alias_a].rel_offset = 0;
             rargs[cmd->alias_a].length = 0;
             rargs[cmd->alias_a].is_null = 1;
+            rargs[cmd->alias_a].is_persistent = 0;
         }
     } else {
         return DFM_M4_E_BOUNDS;

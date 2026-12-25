@@ -116,6 +116,7 @@ typedef struct {
     ERL_NIF_TERM k_host_encode_ns;
     ERL_NIF_TERM k_jit_ok;
     ERL_NIF_TERM k_jit_lang;
+    ERL_NIF_TERM k_api_version;
     ERL_NIF_TERM k_jit_compile_count;
     ERL_NIF_TERM k_jit_compile_error;
     ERL_NIF_TERM k_jit_compile_ns;

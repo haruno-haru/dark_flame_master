@@ -296,6 +296,7 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_host_encode_ns = enif_make_atom(env, "host_encode_ns");
     g_atoms.k_jit_ok = enif_make_atom(env, "jit_ok");
     g_atoms.k_jit_lang = enif_make_atom(env, "jit_lang");
+    g_atoms.k_api_version = enif_make_atom(env, "api_version");
     g_atoms.k_jit_compile_count = enif_make_atom(env, "jit_compile_count");
     g_atoms.k_jit_compile_error = enif_make_atom(env, "jit_compile_error");
     g_atoms.k_jit_compile_ns = enif_make_atom(env, "jit_compile_ns");

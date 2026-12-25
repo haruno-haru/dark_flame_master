@@ -17,6 +17,7 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
     int prefill_nax = rt_state->m4_prefill_nax_ok;
     int jit_ok = rt_state->m4_jit_ok;
     uint32_t jit_lang = rt_state->m4_jit_lang;
+    uint32_t api_ver = rt_state->m4_api_version;
     int shader_val = rt_state->m4_shader_validation;
     uint64_t ctx_reg_id = rt_state->m4_registry_id;
     char ctx_dev_name[128];
@@ -36,6 +37,7 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         info.prefill_nax_ok = prefill_nax;
         info.jit_ok = jit_ok;
         info.jit_lang = jit_lang;
+        info.api_version = api_ver;
         info.shader_validation = (uint8_t)(shader_val ? 1u : 0u);
         if (ctx_reg_id != 0u) info.registry_id = ctx_reg_id;
         if (ctx_dev_name[0] != '\0') {
@@ -55,6 +57,7 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         info.prefill_nax_ok = 0;
         info.jit_ok = 0;
         info.jit_lang = 0u;
+        info.api_version = 0u;
         if (ctx_reason[0] != '\0') {
             snprintf(info.reason, sizeof(info.reason), "%s", ctx_reason);
         }
@@ -71,6 +74,7 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         g_atoms.k_prefill_nax_ok,
         g_atoms.k_jit_ok,
         g_atoms.k_jit_lang,
+        g_atoms.k_api_version,
         g_atoms.k_bridge_abi,
         g_atoms.k_kernel_count,
         g_atoms.k_metallib_bytes,
@@ -111,6 +115,7 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         info.prefill_nax_ok ? g_atoms.true_atom : g_atoms.false_atom,
         info.jit_ok ? g_atoms.true_atom : g_atoms.false_atom,
         enif_make_uint(env, info.jit_lang),
+        enif_make_uint(env, info.api_version),
         enif_make_uint(env, info.bridge_abi),
         enif_make_uint(env, info.kernel_count),
         enif_make_uint64(env, info.metallib_bytes),

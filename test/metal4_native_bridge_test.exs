@@ -4706,4 +4706,163 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
       end
     end
   end
+
+  describe "native MTL4CommandQueue opt-in bridge execution (DFM_M4_API=4)" do
+    @tag :gpu
+    test "matches Metal 3 bitwise across serial, concurrent, JIT, donation, residency, and stream reset" do
+      if metal4_test_enabled?() do
+        require_metal4!()
+
+        elixir_bin = System.find_executable("elixir")
+        assert is_binary(elixir_bin)
+
+        ebin_args =
+          Enum.flat_map(
+            Path.wildcard(Path.join(File.cwd!(), "_build/test/lib/*/ebin")),
+            &["-pa", &1]
+          )
+
+        child_script = """
+        {:ok, _} = Application.ensure_all_started(:nx)
+        {:ok, _} = Application.ensure_all_started(:dark_flame_master)
+        alias DarkFlameMaster.{Backend, GPU, Quantization}
+        gpu = {Backend, device: :gpu}
+        {:ok, _} = GPU.context()
+        info0 = GPU.metal4_bridge_info()
+
+        det = fn shape, dtype, seed, scale ->
+          n = Tuple.product(shape)
+          vals = for i <- 0..(n - 1), do: (rem((i * 1103 + seed * 7919) * 37, 2003) - 1001) / 1001.0 * scale
+          Nx.tensor(vals, type: :f32, backend: Nx.BinaryBackend) |> Nx.reshape(shape) |> Nx.as_type(dtype)
+        end
+
+        w_raw = det.({128, 256}, :bf16, 4101, 0.25)
+        qw_cpu = Quantization.quantize(w_raw, bits: 4, group_size: 64, mode: :affine)
+        qw = Nx.backend_transfer(qw_cpu, gpu)
+
+        w_dense = det.({128, 128}, :bf16, 4102, 0.2) |> Nx.backend_transfer(gpu)
+        x_dec = det.({1, 256}, :bf16, 4103, 0.3) |> Nx.backend_transfer(gpu)
+        res_dec = det.({1, 128}, :bf16, 4104, 0.2) |> Nx.backend_transfer(gpu)
+        x_pf = det.({16, 256}, :bf16, 4105, 0.3) |> Nx.backend_transfer(gpu)
+        x_jit = det.({8, 64}, :f32, 4106, 0.5) |> Nx.backend_transfer(gpu)
+
+        # Persistent weight exercised alongside transient/pooled/scratch buffers
+        dir = Path.join(System.tmp_dir!(), "dfm_mtl4_api_pw_\#{System.unique_integer([:positive, :monotonic])}")
+        File.mkdir_p!(dir)
+        pw_path = Path.join(dir, "pw.bin")
+        pw_bin = det.({1, 128}, :bf16, 4107, 0.25) |> Nx.to_binary()
+        File.write!(pw_path, pw_bin)
+        pw_t = GPU.from_file_ranges!(:bf16, {1, 128}, [{pw_path, 0, 0, byte_size(pw_bin)}], alloc_mode: :persistent_weight)
+
+        dec_fn = fn x, qwt, wd, res, pw ->
+          y0 = Nx.add(Quantization.matmul(x, qwt), res)
+          y1 = Nx.dot(y0, [1], wd, [1])
+          Nx.add(y1, pw)
+        end
+
+        pf_fn = fn x, qwt, wd ->
+          y0 = Quantization.matmul(x, qwt)
+          a = Nx.dot(y0, [1], wd, [1])
+          b = Nx.dot(y0, [1], wd, [1])
+          Nx.add(a, b)
+        end
+
+        jit_fn = fn x ->
+          Nx.sqrt(Nx.sum(Nx.multiply(x, x), axes: [-1], keep_axes: true))
+        end
+
+        c_dec = DarkFlameMaster.compile(dec_fn, [x_dec, qw, w_dense, Nx.donatable(res_dec), pw_t], device: :gpu, metal4_native: true)
+        c_pf = DarkFlameMaster.compile(pf_fn, [x_pf, qw, w_dense], device: :gpu, metal4_native: true)
+        c_jit = DarkFlameMaster.compile(jit_fn, [x_jit], device: :gpu, metal4_native: true, gpu_jit: :auto)
+
+        # Wrap the 4-slot command buffer ring via repeated pipelined iterations
+        acc_res =
+          Enum.reduce(1..12, res_dec, fn _step, cur ->
+            c_dec.(x_dec, qw, w_dense, Nx.donatable(cur), pw_t)
+          end)
+
+        out_dec = acc_res |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+        out_pf = c_pf.(x_pf, qw, w_dense) |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+        out_jit = c_jit.(x_jit) |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+
+        # Reset command queue and confirm clean post-reset execution parity
+        :ok = GPU.reset_metal4_stream()
+        out_post_reset = c_pf.(x_pf, qw, w_dense) |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+
+        info1 = GPU.metal4_bridge_info()
+
+        Enum.each([acc_res, pw_t, w_dense, x_dec, x_pf, x_jit], &Nx.backend_deallocate/1)
+        :ok = GPU.sync()
+        info2 = GPU.metal4_bridge_info()
+        File.rm_rf!(dir)
+
+        res = %{
+          api_version: info1.api_version,
+          bridge_abi: info1.bridge_abi,
+          exec_delta: info1.exec_count - info0.exec_count,
+          fallback_delta: info1.fallback_count - info0.fallback_count,
+          commit_delta: info1.cb_commit_count - info0.cb_commit_count,
+          gpu_time_delta: info1.gpu_time_ns - info0.gpu_time_ns,
+          host_encode_delta: info1.host_encode_ns - info0.host_encode_ns,
+          jit_disp_delta: info1.jit_dispatch_count - info0.jit_dispatch_count,
+          res_before: info0.residency_count,
+          res_mid: info1.residency_count,
+          res_after: info2.residency_count,
+          out_dec: out_dec,
+          out_pf: out_pf,
+          out_jit: out_jit,
+          out_post_reset: out_post_reset
+        }
+        IO.write("DFM_API_RES:" <> Base.encode64(:erlang.term_to_binary(res)))
+        """
+
+        run_cfg = fn api, conc ->
+          env = [
+            {"DFM_REQUIRE_METAL4", "1"},
+            {"DFM_M4_API", api},
+            {"DFM_M4_CONCURRENT", conc}
+          ]
+
+          {out, status} =
+            System.cmd(elixir_bin, ebin_args ++ ["-e", child_script],
+              env: env,
+              stderr_to_stdout: true
+            )
+
+          assert status == 0, "child api=#{inspect(api)} conc=#{inspect(conc)} failed: #{out}"
+          [_, b64] = String.split(out, "DFM_API_RES:", parts: 2)
+          b64 |> String.trim() |> Base.decode64!() |> :erlang.binary_to_term()
+        end
+
+        r3_ser = run_cfg.(nil, "0")
+        r4_ser = run_cfg.("4", "0")
+        r4_con = run_cfg.("4", "1")
+
+        assert r3_ser.api_version == 3
+        assert r4_ser.api_version == 4
+        assert r4_con.api_version == 4
+
+        for r <- [r3_ser, r4_ser, r4_con] do
+          assert r.bridge_abi == 16
+          assert r.exec_delta >= 15
+          assert r.fallback_delta == 0
+          assert r.commit_delta >= 1
+          assert r.gpu_time_delta > 0
+          assert r.host_encode_delta > 0
+          assert r.jit_disp_delta >= 1
+          assert r.res_mid == r.res_before + 1
+          assert r.res_after == r.res_before
+          assert r.out_post_reset == r.out_pf
+        end
+
+        assert r4_ser.out_dec == r3_ser.out_dec
+        assert r4_ser.out_pf == r3_ser.out_pf
+        assert r4_ser.out_jit == r3_ser.out_jit
+
+        assert r4_con.out_dec == r3_ser.out_dec
+        assert r4_con.out_pf == r3_ser.out_pf
+        assert r4_con.out_jit == r3_ser.out_jit
+      end
+    end
+  end
 end

@@ -87,6 +87,7 @@ static int dfm_m4_bind_owned_region_ex(
     out_bind->logical_len = (uint64_t)logical_len;
     out_bind->mtl_cap = (uint64_t)cap_i;
     out_bind->supported = 1u;
+    out_bind->persistent = is_persistent ? 1u : 0u;
     return 1;
 }
 

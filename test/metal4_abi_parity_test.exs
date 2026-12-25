@@ -97,7 +97,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
                  Map.fetch!(c_defs, "DFM_M4_ARG_WRITE")
                )
 
-      assert Map.fetch!(c_defs, "DFM_M4_BRIDGE_ABI") == 15
+      assert Map.fetch!(c_defs, "DFM_M4_BRIDGE_ABI") == 16
       assert Map.fetch!(c_defs, "DFM_M4_PLAN_ABI") == 2
       assert Map.fetch!(c_defs, "DFM_M4_JIT_BASE") == 0x8000
       assert Map.fetch!(c_defs, "DFM_M4_JIT_DESC_ABI") == 1

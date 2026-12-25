@@ -317,6 +317,7 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     int m4_prefill_nax = 0;
     int m4_jit_ok = 0;
     uint32_t m4_jit_lang = 0;
+    uint32_t m4_api_version = 0;
     int m4_shader_val = 0;
     uint64_t m4_reg_id = 0;
     char m4_dev_name[128] = {0};
@@ -333,6 +334,7 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
             m4_fast_nax = dfm_m4_call_ctx_fast_nax_ok(d->m4_ctx);
             m4_jit_ok = dfm_m4_call_ctx_jit_ok(d->m4_ctx);
             m4_jit_lang = dfm_m4_call_ctx_jit_lang(d->m4_ctx);
+            m4_api_version = dfm_m4_call_ctx_api_version(d->m4_ctx);
             m4_shader_val = dfm_m4_call_ctx_shader_validation(d->m4_ctx);
             dfm_m4_call_ctx_identity(
                 d->m4_ctx, &m4_reg_id,
@@ -439,6 +441,7 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
         rt_state->m4_prefill_nax_ok = m4_prefill_nax;
         rt_state->m4_jit_ok = m4_jit_ok;
         rt_state->m4_jit_lang = m4_jit_lang;
+        rt_state->m4_api_version = m4_api_version;
         rt_state->m4_shader_validation = m4_shader_val;
         rt_state->m4_registry_id = m4_reg_id;
         snprintf(rt_state->m4_device_name, sizeof(rt_state->m4_device_name), "%s", m4_dev_name);

@@ -52,6 +52,7 @@ typedef struct {
     uint8_t space;
     uint8_t flags;
     uint8_t is_null;
+    uint8_t is_persistent;
     uint16_t slot;
 } DfmM4ResolvedArg;
 
@@ -80,6 +81,7 @@ static int32_t dfm_m4_resolve_arg(
         out->space = arg->space;
         out->flags = arg->flags;
         out->is_null = 1;
+        out->is_persistent = 0;
         out->slot = 0;
         return DFM_M4_OK;
     } else if (arg->space == DFM_M4_SPACE_IN) {
@@ -114,6 +116,7 @@ static int32_t dfm_m4_resolve_arg(
         out->space = arg->space;
         out->flags = arg->flags;
         out->is_null = 1;
+        out->is_persistent = 0;
         out->slot = arg->slot;
         return DFM_M4_OK;
     }
@@ -134,6 +137,7 @@ static int32_t dfm_m4_resolve_arg(
         out->space = arg->space;
         out->flags = arg->flags;
         out->is_null = 1;
+        out->is_persistent = 0;
         out->slot = arg->slot;
         return DFM_M4_OK;
     }
@@ -144,6 +148,7 @@ static int32_t dfm_m4_resolve_arg(
     out->space = arg->space;
     out->flags = arg->flags;
     out->is_null = 0;
+    out->is_persistent = b->persistent;
     out->slot = arg->slot;
     return DFM_M4_OK;
 }

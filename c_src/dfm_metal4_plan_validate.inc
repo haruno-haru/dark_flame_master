@@ -174,6 +174,7 @@ static int32_t dfm_m4_prepare_cmd_bindings(
                         rargs[cmd->alias_a].rel_offset = 0;
                         rargs[cmd->alias_a].length = 0;
                         rargs[cmd->alias_a].is_null = 1;
+                        rargs[cmd->alias_a].is_persistent = 0;
                     }
                 }
             }
@@ -203,6 +204,7 @@ static int32_t dfm_m4_prepare_cmd_bindings(
                 rargs[0].rel_offset = 0;
                 rargs[0].length = 0;
                 rargs[0].is_null = 1;
+                rargs[0].is_persistent = 0;
             }
         }
     } else {
