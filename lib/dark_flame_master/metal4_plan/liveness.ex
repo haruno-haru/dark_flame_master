@@ -56,10 +56,18 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   def op_defs({:elem_binary, s}), do: [s.out_id]
   def op_defs({:elem_unary, s}), do: [s.out_id]
   def op_defs({:inplace_elem_binary_group, s}), do: Enum.map(s.entries, & &1.out_id)
-  def op_defs({:causal_depthwise_conv1d, s}), do: [s.y_id, s.state_out_id]
+
+  def op_defs({:causal_depthwise_conv1d, s}),
+    do: Enum.reject([s.y_id, s.state_out_id], &is_nil/1)
+
   def op_defs({:rms_norm_ex, s}), do: [s.out_id]
   def op_defs({:gated_delta_step, s}), do: [s.y_id, s.state_out_id]
   def op_defs({:gated_delta_step_norm, s}), do: [s.out_id, s.state_out_id]
+
+  def op_defs({:gated_delta_verify_tree, s}),
+    do: [s.y_id, s.delta_tape_id, s.k_tape_id, s.g_tape_id]
+
+  def op_defs({:gated_delta_commit_path, s}), do: [s.state_out_id]
   def op_defs({:quant_gather_w4, s}), do: [s.out_id]
   def op_defs({:jit, s}), do: s.out_ids
   def op_defs({:copy_to_out, _src, _slot, _b}), do: []
@@ -247,6 +255,26 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
         ],
         &is_nil/1
       )
+
+  def op_uses({:gated_delta_verify_tree, s}),
+    do:
+      Enum.reject(
+        [
+          s.q_id,
+          s.k_id,
+          s.v_id,
+          s.g_or_a_id,
+          s.beta_or_b_id,
+          s.a_log_id,
+          s.dt_bias_id,
+          s.parents_id,
+          s.state_in_id
+        ],
+        &is_nil/1
+      )
+
+  def op_uses({:gated_delta_commit_path, s}),
+    do: [s.k_tape_id, s.delta_tape_id, s.g_tape_id, s.path_id, s.state_in_id]
 
   def op_uses({:quant_gather_w4, s}), do: [s.ids_id | s.data_ids]
 
@@ -595,6 +623,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
         {:flash_attention, s} -> eval_dim(s.s_q, dims_tuple) > 8
         {:flash_gqa, s} -> eval_dim(s.s_q, dims_tuple) > 8
         {:gated_delta_step, s} -> eval_dim(s.t, dims_tuple) > 8
+        {:gated_delta_verify_tree, s} -> eval_dim(s.m, dims_tuple) > 8
         _ -> false
       end)
   end

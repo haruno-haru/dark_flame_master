@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            17u
+#define DFM_M4_BRIDGE_ABI            18u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -327,7 +327,15 @@ typedef enum {
     DFM_M4_K_KV_COMPACT_PATH_F16 = 207,
     DFM_M4_K_KV_COMPACT_PATH_F32 = 208,
 
-    DFM_M4_KERNEL_COUNT = 209
+    /* Read-only tree-verify and rank-a path-commit gated delta recurrence */
+    DFM_M4_K_GATED_DELTA_VERIFY_TREE_BF16 = 209,
+    DFM_M4_K_GATED_DELTA_VERIFY_TREE_F16 = 210,
+    DFM_M4_K_GATED_DELTA_VERIFY_TREE_F32 = 211,
+    DFM_M4_K_GATED_DELTA_COMMIT_PATH_BF16 = 212,
+    DFM_M4_K_GATED_DELTA_COMMIT_PATH_F16 = 213,
+    DFM_M4_K_GATED_DELTA_COMMIT_PATH_F32 = 214,
+
+    DFM_M4_KERNEL_COUNT = 215
 } DfmM4KernelId;
 
 typedef struct {

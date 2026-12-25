@@ -239,15 +239,17 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
     b = eval_dim(s.b, ctx.dims)
     t = eval_dim(s.t, ctx.dims)
     c = eval_dim(s.c, ctx.dims)
+    tree_verify? = Map.get(s, :tree_verify_readonly?, false)
+    commit_path? = Map.get(s, :commit_path_only?, false)
 
     copy_cmds =
-      if s.state_rows > 0 do
+      if not tree_verify? and s.state_rows > 0 do
         encode_state_init_copies([{s.state_in_id, s.state_out_id, s.state_bytes}], ctx)
       else
         []
       end
 
-    if b <= 0 or t <= 0 or c <= 0 do
+    if b <= 0 or t <= 0 or c <= 0 or (commit_path? and s.state_rows == 0) do
       copy_cmds
     else
       kid =
@@ -257,58 +259,105 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
           {:f, 32} -> k_causal_depthwise_conv1d_f32()
         end
 
-      has_bias? = s.bias_id != nil
-      has_mask? = s.mask_id != nil
-
-      if has_mask? and (s.dil > 1024 or t * s.state_rows > 4_194_304) do
-        throw(:metal4_encode_unsupported)
-      end
-
-      flags =
-        bit(s.apply_silu?, 0) |||
-          bit(has_bias?, 1) |||
-          bit(has_mask?, 2) |||
-          bit(s.round_conv?, 3)
-
-      state_arg =
-        if s.state_rows > 0 do
-          resolve_state_rw_arg(s.state_out_id, ctx)
-        else
-          null_arg()
-        end
-
-      args = [
-        resolve_buf(s.x_id, arg_read(), ctx),
-        resolve_buf(s.w_id, arg_read(), ctx),
-        if(has_bias?, do: resolve_buf(s.bias_id, arg_read(), ctx), else: null_arg()),
-        if(has_mask?, do: resolve_buf(s.mask_id, arg_read(), ctx), else: null_arg()),
-        state_arg,
-        resolve_buf(s.y_id, arg_write(), ctx)
-      ]
-
-      params =
-        <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32, u32!(c)::unsigned-little-32,
-          u32!(s.ksz)::unsigned-little-32, u32!(s.dil)::unsigned-little-32,
-          u32!(flags)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
-          0::unsigned-little-32, u32!(s.state_rows)::unsigned-little-32, 0::unsigned-little-32,
-          0::unsigned-little-32>>
-
       gx = ceil_div(u32!(b * c), 256)
 
-      conv_cmd =
-        pack_cmd(
-          kid,
-          no_inplace(),
-          no_alias(),
-          no_alias(),
-          0,
-          {gx, 1, 1},
-          {256, 1, 1},
-          args,
-          params
-        )
+      if commit_path? do
+        max_accept = eval_dim(s.max_accept, ctx.dims)
 
-      copy_cmds ++ [conv_cmd]
+        if s.state_rows > 1024 or max_accept <= 0 or max_accept > 32 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        args = [
+          resolve_buf(s.x_id, arg_read(), ctx),
+          null_arg(),
+          null_arg(),
+          resolve_buf(s.mask_id, arg_read(), ctx),
+          resolve_state_rw_arg(s.state_out_id, ctx),
+          null_arg()
+        ]
+
+        params =
+          <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32, u32!(c)::unsigned-little-32,
+            0::unsigned-little-32, 0::unsigned-little-32, 32::unsigned-little-32,
+            0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+            u32!(s.state_rows)::unsigned-little-32, u32!(max_accept)::unsigned-little-32,
+            0::unsigned-little-32>>
+
+        conv_cmd =
+          pack_cmd(
+            kid,
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {gx, 1, 1},
+            {256, 1, 1},
+            args,
+            params
+          )
+
+        copy_cmds ++ [conv_cmd]
+      else
+        has_bias? = s.bias_id != nil
+        has_mask? = not tree_verify? and s.mask_id != nil
+
+        if has_mask? and (s.dil > 1024 or t * s.state_rows > 4_194_304) do
+          throw(:metal4_encode_unsupported)
+        end
+
+        if tree_verify? and (t > 32 or s.dil > 1024) do
+          throw(:metal4_encode_unsupported)
+        end
+
+        flags =
+          bit(s.apply_silu?, 0) |||
+            bit(has_bias?, 1) |||
+            bit(has_mask?, 2) |||
+            bit(s.round_conv?, 3) |||
+            bit(tree_verify?, 4)
+
+        state_arg =
+          cond do
+            s.state_rows == 0 -> null_arg()
+            tree_verify? -> resolve_buf(s.state_in_id, arg_read(), ctx)
+            true -> resolve_state_rw_arg(s.state_out_id, ctx)
+          end
+
+        args = [
+          resolve_buf(s.x_id, arg_read(), ctx),
+          resolve_buf(s.w_id, arg_read(), ctx),
+          if(has_bias?, do: resolve_buf(s.bias_id, arg_read(), ctx), else: null_arg()),
+          if(has_mask? or tree_verify?,
+            do: resolve_buf(s.mask_id, arg_read(), ctx),
+            else: null_arg()
+          ),
+          state_arg,
+          resolve_buf(s.y_id, arg_write(), ctx)
+        ]
+
+        params =
+          <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32, u32!(c)::unsigned-little-32,
+            u32!(s.ksz)::unsigned-little-32, u32!(s.dil)::unsigned-little-32,
+            u32!(flags)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+            0::unsigned-little-32, u32!(s.state_rows)::unsigned-little-32, 0::unsigned-little-32,
+            0::unsigned-little-32>>
+
+        conv_cmd =
+          pack_cmd(
+            kid,
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {gx, 1, 1},
+            {256, 1, 1},
+            args,
+            params
+          )
+
+        copy_cmds ++ [conv_cmd]
+      end
     end
   end
 
@@ -588,6 +637,153 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
           0,
           {1, bhv, 1},
           {tg_x, 1, 1},
+          args,
+          params
+        )
+
+      copy_cmds ++ [cmd]
+    end
+  end
+
+  def encode_op({:gated_delta_verify_tree, s}, ctx) do
+    b = eval_dim(s.b, ctx.dims)
+    m = eval_dim(s.m, ctx.dims)
+    hk = eval_dim(s.hk, ctx.dims)
+    hv = eval_dim(s.hv, ctx.dims)
+    dk = eval_dim(s.dk, ctx.dims)
+    dv = eval_dim(s.dv, ctx.dims)
+
+    if b <= 0 or m <= 0 or hk <= 0 or hv <= 0 or dk <= 0 or dv <= 0 do
+      []
+    else
+      if m > 32 or rem(hv, hk) != 0 or dk < 32 or dk > 512 or rem(dk, 32) != 0 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      kid =
+        case s.type do
+          {:bf, 16} -> k_gated_delta_verify_tree_bf16()
+          {:f, 16} -> k_gated_delta_verify_tree_f16()
+          {:f, 32} -> k_gated_delta_verify_tree_f32()
+        end
+
+      {qk_rms_eps_u32, q_scale_u32, k_scale_u32} =
+        if s.normalize_qk? do
+          inv_scale = :math.pow(dk * 1.0, -0.5)
+
+          {:ok, k_scale_bits} =
+            case quantize_const_f32_bits(inv_scale, s.type) do
+              {:ok, bits} -> {:ok, bits}
+              :unsupported -> throw(:metal4_encode_unsupported)
+            end
+
+          {f32_bits(s.eps / (dk * 1.0)), f32_bits(1.0 / (dk * 1.0)), k_scale_bits}
+        else
+          {0, 0, 0}
+        end
+
+      flags =
+        bit(s.normalize_qk?, 0) |||
+          bit(s.decay_from_a?, 1) |||
+          bit(s.beta_from_b?, 2) |||
+          bit(s.beta_is_f32?, 3) |||
+          bit(s.alog_is_f32?, 4)
+
+      args = [
+        resolve_buf(s.q_id, arg_read(), ctx),
+        resolve_buf(s.k_id, arg_read(), ctx),
+        resolve_buf(s.v_id, arg_read(), ctx),
+        resolve_buf(s.g_or_a_id, arg_read(), ctx),
+        resolve_buf(s.beta_or_b_id, arg_read(), ctx),
+        if(s.a_log_id, do: resolve_buf(s.a_log_id, arg_read(), ctx), else: null_arg()),
+        if(s.dt_bias_id, do: resolve_buf(s.dt_bias_id, arg_read(), ctx), else: null_arg()),
+        resolve_buf(s.parents_id, arg_read(), ctx),
+        resolve_buf(s.state_in_id, arg_read(), ctx),
+        resolve_buf(s.y_id, arg_write(), ctx),
+        resolve_buf(s.delta_tape_id, arg_write(), ctx),
+        resolve_buf(s.k_tape_id, arg_write(), ctx),
+        resolve_buf(s.g_tape_id, arg_write(), ctx)
+      ]
+
+      params =
+        <<u32!(b)::unsigned-little-32, u32!(m)::unsigned-little-32, u32!(hk)::unsigned-little-32,
+          u32!(hv)::unsigned-little-32, u32!(dk)::unsigned-little-32,
+          u32!(dv)::unsigned-little-32, u32!(flags)::unsigned-little-32,
+          qk_rms_eps_u32::unsigned-little-32, q_scale_u32::unsigned-little-32,
+          k_scale_u32::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+
+      bhv = u32!(b * hv)
+      dv_tile = if dk == 128 and m <= 16, do: 32, else: 4
+      gx = ceil_div(dv, dv_tile)
+
+      [
+        pack_cmd(
+          kid,
+          no_inplace(),
+          no_alias(),
+          no_alias(),
+          0,
+          {gx, bhv, 1},
+          {128, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
+  end
+
+  def encode_op({:gated_delta_commit_path, s}, ctx) do
+    b = eval_dim(s.b, ctx.dims)
+    m = eval_dim(s.m, ctx.dims)
+    hk = eval_dim(s.hk, ctx.dims)
+    hv = eval_dim(s.hv, ctx.dims)
+    dk = eval_dim(s.dk, ctx.dims)
+    dv = eval_dim(s.dv, ctx.dims)
+    max_accept = eval_dim(s.max_accept, ctx.dims)
+
+    copy_cmds = encode_state_init_copies([{s.state_in_id, s.state_out_id, s.state_bytes}], ctx)
+
+    if b <= 0 or m <= 0 or hk <= 0 or hv <= 0 or dk <= 0 or dv <= 0 do
+      copy_cmds
+    else
+      if m > 32 or max_accept <= 0 or max_accept > 32 or rem(hv, hk) != 0 or dk < 32 or dk > 512 or
+           rem(dk, 32) != 0 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      kid =
+        case s.type do
+          {:bf, 16} -> k_gated_delta_commit_path_bf16()
+          {:f, 16} -> k_gated_delta_commit_path_f16()
+          {:f, 32} -> k_gated_delta_commit_path_f32()
+        end
+
+      args = [
+        resolve_buf(s.k_tape_id, arg_read(), ctx),
+        resolve_buf(s.delta_tape_id, arg_read(), ctx),
+        resolve_buf(s.g_tape_id, arg_read(), ctx),
+        resolve_buf(s.path_id, arg_read(), ctx),
+        resolve_state_rw_arg(s.state_out_id, ctx)
+      ]
+
+      params =
+        <<u32!(b)::unsigned-little-32, u32!(m)::unsigned-little-32, u32!(hk)::unsigned-little-32,
+          u32!(hv)::unsigned-little-32, u32!(dk)::unsigned-little-32,
+          u32!(dv)::unsigned-little-32, u32!(max_accept)::unsigned-little-32,
+          0::unsigned-little-32>>
+
+      bhv = u32!(b * hv)
+      gx = ceil_div(dv, 4)
+
+      cmd =
+        pack_cmd(
+          kid,
+          no_inplace(),
+          no_alias(),
+          no_alias(),
+          0,
+          {gx, bhv, 1},
+          {128, 1, 1},
           args,
           params
         )

@@ -28,13 +28,37 @@ defmodule DarkFlameMaster.NN do
     * `:activation` - `nil` (default) or `:silu`
     * `:bias` - optional `{C}` tensor matching `x.type`
     * `:mask` - optional `{B, T}` `:u8` mask (`0` freezes rolling state and writes zero output)
+    * `:tree_parents` - optional `{T}` `:s32` ancestor-index tensor (`1 <= T <= 32`,
+      `parents[0] = -1`, `parents[i] in -1..(i-1)`). Mutually exclusive with `:mask`.
+      When provided, `state` is strictly read-only (never mutated or donated) and the
+      function returns only `y` (`{B, T, C}`).
     * `:round_conv` - when `activation: :silu`, rounds pre-activation conv output to `x.type`
       before SiLU (default `true`)
 
-  Returns `{y, new_state}` with shapes `{B, T, C}` and `{B, (K - 1) * dilation, C}`.
+  Returns `{y, new_state}` with shapes `{B, T, C}` and `{B, (K - 1) * dilation, C}`, or
+  only `y` (`{B, T, C}`) when `:tree_parents` is provided.
   """
   deftransform causal_depthwise_conv1d(x, weight, state, opts \\ []) do
     do_causal_depthwise_conv1d(x, weight, state, opts)
+  end
+
+  @doc """
+  Commits an accepted speculative tree path into a rolling depthwise conv1d state buffer
+  strictly in-place without recomputing convolution outputs.
+
+  ## Shapes
+
+    * `x` - `{B, T, C}` (`:bf16`, `:f16`, or `:f32`, `T >= 1`)
+    * `state` - `{B, S, C}` matching `x.type` (`0 <= S <= 1024`, donated in-place when unique)
+    * `path_with_len` - `{1 + max_accept}` `:s32` tensor (`1 <= max_accept <= 32`) holding
+      `[accept_len, path_0, ..., path_{max_accept - 1}]` with `0 <= accept_len <= max_accept`
+      and node indices `path_j` clamped to `0..(T - 1)`. When `accept_len == 0`, `state` is
+      left unchanged.
+
+  Returns `new_state` with shape `{B, S, C}` matching `x.type`.
+  """
+  deftransform commit_conv1d_path(x, state, path_with_len, opts \\ []) do
+    do_commit_conv1d_path(x, state, path_with_len, opts)
   end
 
   @doc false
@@ -51,6 +75,7 @@ defmodule DarkFlameMaster.NN do
         activation: nil,
         bias: nil,
         mask: nil,
+        tree_parents: nil,
         round_conv: true
       )
 
@@ -58,7 +83,13 @@ defmodule DarkFlameMaster.NN do
     activation = Keyword.fetch!(opts, :activation)
     bias = Keyword.fetch!(opts, :bias)
     mask = Keyword.fetch!(opts, :mask)
+    tree_parents = Keyword.fetch!(opts, :tree_parents)
     round_conv? = Keyword.fetch!(opts, :round_conv)
+
+    if mask != nil and tree_parents != nil do
+      raise ArgumentError,
+            "NN.causal_depthwise_conv1d/4 :mask and :tree_parents are mutually exclusive"
+    end
 
     unless is_integer(dil) and dil >= 1 do
       raise ArgumentError,
@@ -131,42 +162,151 @@ defmodule DarkFlameMaster.NN do
       end
     end
 
+    if tree_parents != nil do
+      if t < 1 or t > 32 do
+        raise ArgumentError,
+              "NN.causal_depthwise_conv1d/4 with :tree_parents requires 1 <= T <= 32, got T=#{t}"
+      end
+
+      unless match?(%Nx.Tensor{}, tree_parents) and tree_parents.shape == {t} and
+               tree_parents.type == {:s, 32} do
+        raise ArgumentError,
+              "NN.causal_depthwise_conv1d/4 :tree_parents must be an :s32 tensor of shape {#{t}}"
+      end
+    end
+
     has_bias? = bias != nil
     has_mask? = mask != nil
+    tree_verify? = tree_parents != nil
     eff_round_conv? = activation == :silu and round_conv?
 
-    args =
-      [x, weight, state] ++
-        if(has_bias?, do: [bias], else: []) ++
-        if(has_mask?, do: [mask], else: [])
+    if tree_verify? do
+      args =
+        [x, weight, state] ++
+          if(has_bias?, do: [bias], else: []) ++
+          [tree_parents]
 
-    attrs = %{
-      dilation: dil,
-      activation: activation,
-      has_bias?: has_bias?,
-      has_mask?: has_mask?,
-      round_conv?: eff_round_conv?
-    }
+      attrs = %{
+        dilation: dil,
+        activation: activation,
+        has_bias?: has_bias?,
+        has_mask?: false,
+        tree_verify_readonly?: true,
+        round_conv?: eff_round_conv?
+      }
 
-    output_template = {Nx.to_template(x), Nx.to_template(state)}
+      fallback =
+        build_conv1d_tree_fallback(dil, activation, eff_round_conv?, has_bias?)
 
-    fallback =
-      build_conv1d_fallback(
-        dil,
-        activation,
-        eff_round_conv?,
-        has_bias?,
-        has_mask?
+      Builtin.invoke(
+        :causal_depthwise_conv1d,
+        args,
+        Nx.to_template(x),
+        attrs,
+        fallback: fallback,
+        in_place: []
       )
+    else
+      args =
+        [x, weight, state] ++
+          if(has_bias?, do: [bias], else: []) ++
+          if(has_mask?, do: [mask], else: [])
 
-    Builtin.invoke(
-      :causal_depthwise_conv1d,
-      args,
-      output_template,
-      attrs,
-      fallback: fallback,
-      in_place: [{1, 2, :strict}]
-    )
+      attrs = %{
+        dilation: dil,
+        activation: activation,
+        has_bias?: has_bias?,
+        has_mask?: has_mask?,
+        tree_verify_readonly?: false,
+        round_conv?: eff_round_conv?
+      }
+
+      output_template = {Nx.to_template(x), Nx.to_template(state)}
+
+      fallback =
+        build_conv1d_fallback(
+          dil,
+          activation,
+          eff_round_conv?,
+          has_bias?,
+          has_mask?
+        )
+
+      Builtin.invoke(
+        :causal_depthwise_conv1d,
+        args,
+        output_template,
+        attrs,
+        fallback: fallback,
+        in_place: [{1, 2, :strict}]
+      )
+    end
+  end
+
+  @doc false
+  def do_commit_conv1d_path(
+        %Nx.Tensor{} = x,
+        %Nx.Tensor{} = state,
+        %Nx.Tensor{} = path_with_len,
+        opts
+      )
+      when is_list(opts) do
+    Keyword.validate!(opts, [])
+
+    unless x.type in @float_types do
+      raise ArgumentError,
+            "NN.commit_conv1d_path/4 requires :bf16, :f16, or :f32 x, got: #{inspect(x.type)}"
+    end
+
+    unless tuple_size(x.shape) == 3 do
+      raise ArgumentError,
+            "NN.commit_conv1d_path/4 requires rank-3 x {B, T, C}, got: #{inspect(x.shape)}"
+    end
+
+    {b, t, c} = x.shape
+
+    if t < 1 do
+      raise ArgumentError,
+            "NN.commit_conv1d_path/4 requires T >= 1, got shape #{inspect(x.shape)}"
+    end
+
+    unless tuple_size(state.shape) == 3 and state.type == x.type do
+      raise ArgumentError,
+            "NN.commit_conv1d_path/4 requires rank-3 state matching x.type #{inspect(x.type)}, got #{inspect(state.shape)} #{inspect(state.type)}"
+    end
+
+    {sb, s, sc} = state.shape
+
+    if sb != b or sc != c or s < 0 or s > 1024 do
+      raise ArgumentError,
+            "NN.commit_conv1d_path/4 requires state shape {#{b}, S, #{c}} with 0 <= S <= 1024, got #{inspect(state.shape)}"
+    end
+
+    unless tuple_size(path_with_len.shape) == 1 and path_with_len.type == {:s, 32} do
+      raise ArgumentError,
+            "NN.commit_conv1d_path/4 requires rank-1 :s32 path_with_len, got #{inspect(path_with_len.shape)} #{inspect(path_with_len.type)}"
+    end
+
+    {plen} = path_with_len.shape
+    max_accept = plen - 1
+
+    if max_accept < 1 or max_accept > 32 do
+      raise ArgumentError,
+            "NN.commit_conv1d_path/4 requires path_with_len length in 2..33 (1 <= max_accept <= 32), got #{plen}"
+    end
+
+    if s == 0 do
+      state
+    else
+      Builtin.invoke(
+        :commit_conv1d_path,
+        [x, state, path_with_len],
+        Nx.to_template(state),
+        %{},
+        fallback: &commit_conv1d_path_fallback/3,
+        in_place: [{0, 1, :strict}]
+      )
+    end
   end
 
   @doc """
@@ -386,6 +526,126 @@ defmodule DarkFlameMaster.NN do
   end
 
   ## Pure-Nx Fallbacks
+
+  defp build_conv1d_tree_fallback(dil, activation, round_conv?, false) do
+    fn x, weight, state, parents ->
+      conv1d_tree_fallback(x, weight, state, nil, parents, dil, activation, round_conv?)
+    end
+  end
+
+  defp build_conv1d_tree_fallback(dil, activation, round_conv?, true) do
+    fn x, weight, state, bias, parents ->
+      conv1d_tree_fallback(x, weight, state, bias, parents, dil, activation, round_conv?)
+    end
+  end
+
+  defp conv1d_tree_fallback(x, weight, state, bias, parents, dil, activation, round_conv?) do
+    {b, t, c} = x.shape
+    type = x.type
+    k = elem(weight.shape, 1)
+    s = (k - 1) * dil
+    w_f32 = weight |> Nx.reshape({c, k}) |> Nx.as_type(:f32)
+
+    idx = Nx.iota({t}, type: :s32)
+    valid_p = Nx.logical_and(Nx.greater_equal(parents, 0), Nx.less(parents, idx))
+    p_safe = Nx.select(valid_p, parents, -1)
+    full = if s > 0, do: Nx.concatenate([state, x], axis: 1), else: x
+
+    acc =
+      Enum.reduce(0..(k - 1), nil, fn j, prev ->
+        d = (k - 1 - j) * dil
+        steps = min(d, t)
+
+        {cur, rem_steps} =
+          if steps == 0 do
+            {idx, Nx.broadcast(Nx.tensor(0, type: :s32), {t})}
+          else
+            Enum.reduce(
+              0..(steps - 1),
+              {idx, Nx.broadcast(Nx.tensor(d, type: :s32), {t})},
+              fn _step, {cur_v, rem_v} ->
+                active = Nx.logical_and(Nx.greater(rem_v, 0), Nx.greater_equal(cur_v, 0))
+                p_next = Nx.take(p_safe, Nx.max(cur_v, 0))
+                has_p = Nx.logical_and(active, Nx.greater_equal(p_next, 0))
+                hit_root = Nx.logical_and(active, Nx.less(p_next, 0))
+                next_cur = Nx.select(has_p, p_next, Nx.select(hit_root, -1, cur_v))
+                next_rem = Nx.select(has_p, Nx.subtract(rem_v, 1), rem_v)
+                {next_cur, next_rem}
+              end
+            )
+          end
+
+        from_x = Nx.greater_equal(cur, 0)
+
+        from_state =
+          Nx.logical_and(
+            Nx.logical_not(from_x),
+            Nx.logical_and(Nx.greater_equal(rem_steps, 1), Nx.less_equal(rem_steps, s))
+          )
+
+        gather_idx =
+          Nx.select(
+            from_x,
+            Nx.add(s, cur),
+            Nx.select(from_state, Nx.subtract(s, rem_steps), 0)
+          )
+
+        valid_tap =
+          Nx.logical_or(from_x, from_state)
+          |> Nx.reshape({1, t, 1})
+          |> Nx.broadcast({b, t, c})
+
+        tap =
+          full
+          |> Nx.take(gather_idx, axis: 1)
+          |> Nx.as_type(:f32)
+          |> then(&Nx.select(valid_tap, &1, 0.0))
+
+        wj = w_f32 |> Nx.slice([0, j], [c, 1]) |> Nx.reshape({1, 1, c})
+        term = Nx.multiply(tap, wj)
+        if prev == nil, do: term, else: Nx.add(prev, term)
+      end)
+
+    acc =
+      if bias != nil do
+        Nx.add(acc, Nx.reshape(Nx.as_type(bias, :f32), {1, 1, c}))
+      else
+        acc
+      end
+
+    apply_conv1d_activation(acc, type, activation, round_conv?)
+  end
+
+  defp commit_conv1d_path_fallback(x, state, path_with_len) do
+    {_b, t, _c} = x.shape
+    {_sb, s, _sc} = state.shape
+    {plen} = path_with_len.shape
+    max_accept = plen - 1
+
+    if s == 0 or t == 0 do
+      state
+    else
+      a =
+        path_with_len
+        |> Nx.slice([0], [1])
+        |> Nx.reshape({})
+        |> Nx.as_type(:s32)
+        |> Nx.max(0)
+        |> Nx.min(max_accept)
+
+      path =
+        path_with_len
+        |> Nx.slice([1], [max_accept])
+        |> Nx.as_type(:s32)
+        |> Nx.max(0)
+        |> Nx.min(t - 1)
+
+      x_path = Nx.take(x, path, axis: 1)
+      full = Nx.concatenate([state, x_path], axis: 1)
+      idx = Nx.add(Nx.iota({s}, type: :s32), a)
+      Nx.take(full, idx, axis: 1)
+    end
+  end
 
   defp build_conv1d_fallback(dil, activation, round_conv?, has_bias?, has_mask?) do
     run = fn all_args ->

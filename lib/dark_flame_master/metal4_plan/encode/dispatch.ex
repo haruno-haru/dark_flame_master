@@ -62,7 +62,9 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Dispatch do
              :causal_depthwise_conv1d,
              :rms_norm_ex,
              :gated_delta_step,
-             :gated_delta_step_norm
+             :gated_delta_step_norm,
+             :gated_delta_verify_tree,
+             :gated_delta_commit_path
            ],
       do: NormRecurrence.encode_op(op, ctx)
 

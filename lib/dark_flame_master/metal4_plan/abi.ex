@@ -481,6 +481,18 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_kv_compact_path_f16, do: @k_kv_compact_path_f16
   @k_kv_compact_path_f32 208
   defmacro k_kv_compact_path_f32, do: @k_kv_compact_path_f32
+  @k_gated_delta_verify_tree_bf16 209
+  defmacro k_gated_delta_verify_tree_bf16, do: @k_gated_delta_verify_tree_bf16
+  @k_gated_delta_verify_tree_f16 210
+  defmacro k_gated_delta_verify_tree_f16, do: @k_gated_delta_verify_tree_f16
+  @k_gated_delta_verify_tree_f32 211
+  defmacro k_gated_delta_verify_tree_f32, do: @k_gated_delta_verify_tree_f32
+  @k_gated_delta_commit_path_bf16 212
+  defmacro k_gated_delta_commit_path_bf16, do: @k_gated_delta_commit_path_bf16
+  @k_gated_delta_commit_path_f16 213
+  defmacro k_gated_delta_commit_path_f16, do: @k_gated_delta_commit_path_f16
+  @k_gated_delta_commit_path_f32 214
+  defmacro k_gated_delta_commit_path_f32, do: @k_gated_delta_commit_path_f32
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>

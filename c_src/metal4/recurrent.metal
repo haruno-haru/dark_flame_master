@@ -34,6 +34,33 @@ static void dfm_causal_depthwise_conv1d_impl(
     bool has_bias = (p.flags & 2u) != 0u;
     bool has_mask = (p.flags & 4u) != 0u;
     bool round_conv = (p.flags & 8u) != 0u;
+    bool tree_verify_readonly = (p.flags & 16u) != 0u;
+    bool commit_path_only = (p.flags & 32u) != 0u;
+
+    ulong x_b_base = ulong(b_idx) * ulong(T_len) * ulong(x_stride) + ulong(x_off) + ulong(c_idx);
+    ulong st_b_base = ulong(b_idx) * ulong(S) * ulong(C) + ulong(c_idx);
+
+    if (commit_path_only) {
+        const device int *path_buf = reinterpret_cast<const device int *>(mask);
+        int raw_a = path_buf[0];
+        uint a = (raw_a <= 0) ? 0u : uint(min(raw_a, int(p.max_accept)));
+        if (a == 0u || S == 0u) return;
+        /* Strictly ascending s: src_pos = a + s > s for a >= 1, so in-place shift is alias-safe. */
+        for (uint s = 0u; s < S; s++) {
+            ulong src_pos = ulong(a) + ulong(s);
+            T val;
+            if (src_pos < ulong(S)) {
+                val = state_rw[st_b_base + src_pos * ulong(C)];
+            } else {
+                uint pj = uint(src_pos - ulong(S));
+                int raw_idx = path_buf[1u + pj];
+                uint idx = uint(clamp(raw_idx, 0, int(T_len) - 1));
+                val = x[x_b_base + ulong(idx) * ulong(x_stride)];
+            }
+            state_rw[st_b_base + ulong(s) * ulong(C)] = val;
+        }
+        return;
+    }
 
     float w_reg[8];
     ulong w_base = ulong(c_idx) * ulong(K);
@@ -42,9 +69,43 @@ static void dfm_causal_depthwise_conv1d_impl(
     }
     float b_val = has_bias ? float(bias[c_idx]) : 0.0f;
 
-    ulong x_b_base = ulong(b_idx) * ulong(T_len) * ulong(x_stride) + ulong(x_off) + ulong(c_idx);
     ulong y_b_base = ulong(b_idx) * ulong(T_len) * ulong(out_stride) + ulong(c_idx);
-    ulong st_b_base = ulong(b_idx) * ulong(S) * ulong(C) + ulong(c_idx);
+
+    if (tree_verify_readonly) {
+        const device int *parents = reinterpret_cast<const device int *>(mask);
+        for (uint tau = 0u; tau < T_len; tau++) {
+            float acc = 0.0f;
+            for (uint j = 0u; j < K; j++) {
+                int cur = int(tau);
+                uint rem = (K - 1u - j) * dil;
+                uint walked = 0u;
+                while (rem > 0u && cur >= 0 && walked < T_len) {
+                    int p_idx = parents[cur];
+                    if (p_idx < 0 || p_idx >= cur) {
+                        cur = -1;
+                        break;
+                    }
+                    cur = p_idx;
+                    rem--;
+                    walked++;
+                }
+                float xv = 0.0f;
+                if (cur >= 0) {
+                    xv = float(x[x_b_base + ulong(cur) * ulong(x_stride)]);
+                } else if (rem >= 1u && rem <= S) {
+                    xv = float(state_rw[st_b_base + ulong(S - rem) * ulong(C)]);
+                }
+                acc = fma(xv, w_reg[j], acc);
+            }
+            if (has_bias) acc += b_val;
+            if (apply_silu) {
+                float v = round_conv ? float(T(acc)) : acc;
+                acc = v / (1.0f + exp(-v));
+            }
+            y[y_b_base + ulong(tau) * ulong(out_stride)] = T(acc);
+        }
+        return;
+    }
 
     if (!has_mask) {
         /* Unmasked fast path: read immutable initial state_rw + x during tau loop, then roll state_rw. */
@@ -2034,3 +2095,613 @@ kernel void dfm_m4_gated_delta_step_norm_##SFX(                                 
 DEFINE_GATED_DELTA_STEP_NORM(bf16, bfloat)
 DEFINE_GATED_DELTA_STEP_NORM(f16,  half)
 DEFINE_GATED_DELTA_STEP_NORM(f32,  float)
+
+/* =========================================================================
+ * Zero-Copy Deferred Gated Delta Tree-Verify (Read-Only State) & Rank-a Path Commit
+ * ========================================================================= */
+
+template <typename T>
+static inline vec<T, 4> dfm_gd_load_norm_vec4_128(
+    const device T *src,
+    bool norm_qk,
+    float qk_rms_eps,
+    float scale,
+    uint lid
+) {
+    uint s_off = lid * 4u;
+    float4 v = float4(
+        float(src[s_off + 0u]),
+        float(src[s_off + 1u]),
+        float(src[s_off + 2u]),
+        float(src[s_off + 3u])
+    );
+    if (norm_qk) {
+        float sq = dot(v, v);
+        sq += simd_shuffle_xor(sq, 1);
+        sq += simd_shuffle_xor(sq, 2);
+        sq += simd_shuffle_xor(sq, 4);
+        sq += simd_shuffle_xor(sq, 8);
+        sq += simd_shuffle_xor(sq, 16);
+        float inv_rms = rsqrt(sq * (1.0f / 128.0f) + qk_rms_eps);
+        return vec<T, 4>(float4(vec<T, 4>(v * inv_rms)) * scale);
+    }
+    return vec<T, 4>(v);
+}
+
+template <typename T>
+static void dfm_gated_delta_verify_tree_impl(
+    const device T *q,
+    const device T *k,
+    const device T *v,
+    const device uchar *g_or_a,
+    const device uchar *beta_or_b,
+    const device uchar *a_log,
+    const device T *dt_bias,
+    const device int *parents,
+    const device float *state_ro,
+    device T *y,
+    device float *delta_tape,
+    device T *k_tape,
+    device float *g_tape,
+    constant GatedDeltaVerifyTreeParams &p,
+    threadgroup T *sm_k,
+    threadgroup T *sm_q,
+    threadgroup int *sm_parents,
+    threadgroup float *sm_g,
+    threadgroup float *sm_beta,
+    threadgroup float *sm_kinv,
+    threadgroup float *sm_gkk,
+    threadgroup float *sm_gkq,
+    threadgroup float *sm_delta,
+    uint2 tgid,
+    uint sid,
+    uint lid
+) {
+    uint n = tgid.y;
+    ulong total_bhv = ulong(p.b) * ulong(p.hv);
+    if (ulong(n) >= total_bhv) return;
+
+    uint M = p.m;
+    uint Hk = p.hk;
+    uint Hv = p.hv;
+    uint Dk = p.dk;
+    uint Dv = p.dv;
+    uint b_idx = n / Hv;
+    uint hv_idx = n - b_idx * Hv;
+    uint group = Hv / Hk;
+    uint hk_idx = hv_idx / group;
+    bool write_k_tape = (tgid.x == 0u) && ((hv_idx % group) == 0u);
+    bool write_g_tape = (tgid.x == 0u);
+
+    bool norm_qk = (p.flags & 1u) != 0u;
+    bool decay_from_a = (p.flags & 2u) != 0u;
+    bool beta_from_b = (p.flags & 4u) != 0u;
+    bool beta_is_f32 = (p.flags & 8u) != 0u;
+    bool alog_is_f32 = (p.flags & 16u) != 0u;
+
+    ulong qk_base = (ulong(b_idx) * ulong(M) * ulong(Hk) + ulong(hk_idx)) * ulong(Dk);
+    ulong qk_step = ulong(Hk) * ulong(Dk);
+    ulong vy_head_base = (ulong(b_idx) * ulong(M) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv);
+    ulong vy_step = ulong(Hv) * ulong(Dv);
+    ulong gb_base = ulong(b_idx) * ulong(M) * ulong(Hv) + ulong(hv_idx);
+    ulong gb_step = ulong(Hv);
+
+    float qk_rms_eps = norm_qk ? as_type<float>(p.qk_rms_eps_bits) : 0.0f;
+    float q_scale = norm_qk ? as_type<float>(p.q_scale_bits) : 1.0f;
+    float k_scale = norm_qk ? as_type<float>(p.k_scale_bits) : 1.0f;
+
+    /* Sanitize parents and compute g[i], beta[i] once per TG on SG 0. */
+    if (sid == 0u && lid < M) {
+        int p_raw = parents[lid];
+        sm_parents[lid] = (lid == 0u || p_raw < 0 || p_raw >= int(lid)) ? -1 : p_raw;
+        float alog_f = dfm_gd_load_alog<T>(a_log, hv_idx, decay_from_a, alog_is_f32);
+        float dt_b = decay_from_a ? float(dt_bias[hv_idx]) : 0.0f;
+        ulong gbi = gb_base + ulong(lid) * gb_step;
+        float gv = dfm_gd_compute_g_pre<T>(g_or_a, gbi, alog_f, dt_b, decay_from_a);
+        float bv = dfm_gd_compute_beta<T>(beta_or_b, gbi, beta_from_b, beta_is_f32);
+        sm_g[lid] = gv;
+        sm_beta[lid] = bv;
+        if (write_g_tape) {
+            g_tape[gbi] = gv;
+        }
+    }
+
+    if (Dk == 128u && M <= 16u) {
+        /* Coalesced 32-row/TG (8-row/SG) fast path: precompute K and ancestor Gram matrices
+         * once cooperatively per TG, stream read-only sv0[0..7] into registers once, and run
+         * 8 parallel lanes per SG on the scalar tree recurrence with zero inner-loop shuffles. */
+        for (uint i = sid; i < M; i += 4u) {
+            const device T *kp = k + qk_base + ulong(i) * qk_step;
+            vec<T, 4> kt = dfm_gd_load_norm_vec4_128<T>(kp, norm_qk, qk_rms_eps, k_scale, lid);
+            reinterpret_cast<threadgroup vec<T, 4> *>(sm_k + i * 128u)[lid] = kt;
+            if (write_k_tape) {
+                device T *kdst = k_tape + qk_base + ulong(i) * qk_step + lid * 4u;
+                kdst[0] = kt.x;
+                kdst[1] = kt.y;
+                kdst[2] = kt.z;
+                kdst[3] = kt.w;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Precompute ancestor K-K Gram entries sm_gkk[i * 16 + cur] once across all 4 SGs. */
+        for (uint i = sid; i < M; i += 4u) {
+            float4 ki = float4(reinterpret_cast<const threadgroup vec<T, 4> *>(sm_k + i * 128u)[lid]);
+            int cur = sm_parents[i];
+            while (cur >= 0) {
+                float4 kc = float4(reinterpret_cast<const threadgroup vec<T, 4> *>(sm_k + uint(cur) * 128u)[lid]);
+                float gkk = dot(kc, ki);
+                gkk += simd_shuffle_xor(gkk, 1);
+                gkk += simd_shuffle_xor(gkk, 2);
+                gkk += simd_shuffle_xor(gkk, 4);
+                gkk += simd_shuffle_xor(gkk, 8);
+                gkk += simd_shuffle_xor(gkk, 16);
+                if (lid == 0u) {
+                    sm_gkk[i * 16u + uint(cur)] = gkk;
+                }
+                cur = sm_parents[uint(cur)];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint dv_base = tgid.x * 32u + sid * 8u;
+        bool active_sg = (dv_base < Dv);
+        float4 sv0[8];
+        if (active_sg) {
+            const device float *st_base = state_ro + (ulong(n) * ulong(Dv) + ulong(dv_base)) * 128ul;
+            bool aligned_st = (ulong(st_base) & 15ul) == 0ul;
+            uint s_off = lid * 4u;
+            #pragma clang loop unroll(full)
+            for (uint u = 0u; u < 8u; u++) {
+                if (dv_base + u < Dv) {
+                    const device float *row_p = st_base + ulong(u) * 128ul;
+                    if (aligned_st) {
+                        sv0[u] = reinterpret_cast<const device float4 *>(row_p)[lid];
+                    } else {
+                        sv0[u] = float4(
+                            row_p[s_off + 0u],
+                            row_p[s_off + 1u],
+                            row_p[s_off + 2u],
+                            row_p[s_off + 3u]
+                        );
+                    }
+                } else {
+                    sv0[u] = float4(0.0f);
+                }
+            }
+        }
+
+        ulong vy_lane = vy_head_base + ulong(dv_base + lid);
+        bool active_lane = (lid < 8u) && ((dv_base + lid) < Dv);
+
+        /* Process nodes in chunks of 4: preload Q[i0..i0+3] and K-Q ancestor dots once per TG. */
+        for (uint i0 = 0u; i0 < M; i0 += 4u) {
+            uint chunk_n = min(4u, M - i0);
+            if (sid < chunk_n) {
+                uint i = i0 + sid;
+                const device T *qp = q + qk_base + ulong(i) * qk_step;
+                vec<T, 4> qt = dfm_gd_load_norm_vec4_128<T>(qp, norm_qk, qk_rms_eps, q_scale, lid);
+                reinterpret_cast<threadgroup vec<T, 4> *>(sm_q + sid * 128u)[lid] = qt;
+                float4 qi = float4(qt);
+                int cur = int(i);
+                while (cur >= 0) {
+                    float4 kc = float4(reinterpret_cast<const threadgroup vec<T, 4> *>(sm_k + uint(cur) * 128u)[lid]);
+                    float gkq = dot(kc, qi);
+                    gkq += simd_shuffle_xor(gkq, 1);
+                    gkq += simd_shuffle_xor(gkq, 2);
+                    gkq += simd_shuffle_xor(gkq, 4);
+                    gkq += simd_shuffle_xor(gkq, 8);
+                    gkq += simd_shuffle_xor(gkq, 16);
+                    if (lid == 0u) {
+                        sm_gkq[sid * 16u + uint(cur)] = gkq;
+                    }
+                    cur = sm_parents[uint(cur)];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (active_sg) {
+                for (uint r = 0u; r < chunk_n; r++) {
+                    uint i = i0 + r;
+                    float4 ki = float4(reinterpret_cast<const threadgroup vec<T, 4> *>(sm_k + i * 128u)[lid]);
+                    float4 qi = float4(reinterpret_cast<const threadgroup vec<T, 4> *>(sm_q + r * 128u)[lid]);
+
+                    float my_s0k = 0.0f;
+                    float my_s0q = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint u = 0u; u < 8u; u++) {
+                        float sk = dot(sv0[u], ki);
+                        sk += simd_shuffle_xor(sk, 1);
+                        sk += simd_shuffle_xor(sk, 2);
+                        sk += simd_shuffle_xor(sk, 4);
+                        sk += simd_shuffle_xor(sk, 8);
+                        sk += simd_shuffle_xor(sk, 16);
+                        float sq = dot(sv0[u], qi);
+                        sq += simd_shuffle_xor(sq, 1);
+                        sq += simd_shuffle_xor(sq, 2);
+                        sq += simd_shuffle_xor(sq, 4);
+                        sq += simd_shuffle_xor(sq, 8);
+                        sq += simd_shuffle_xor(sq, 16);
+                        if (lid == u) {
+                            my_s0k = sk;
+                            my_s0q = sq;
+                        }
+                    }
+
+                    if (active_lane) {
+                        float kv_mem = 0.0f;
+                        float decay = sm_g[i];
+                        int cur = sm_parents[i];
+                        while (cur >= 0) {
+                            kv_mem = fma(decay * sm_gkk[i * 16u + uint(cur)],
+                                         sm_delta[(sid * 16u + uint(cur)) * 8u + lid], kv_mem);
+                            decay *= sm_g[uint(cur)];
+                            cur = sm_parents[uint(cur)];
+                        }
+                        kv_mem = fma(decay, my_s0k, kv_mem);
+                        ulong vy_idx = vy_lane + ulong(i) * vy_step;
+                        float delta_i = (float(v[vy_idx]) - kv_mem) * sm_beta[i];
+                        sm_delta[(sid * 16u + i) * 8u + lid] = delta_i;
+                        delta_tape[vy_idx] = delta_i;
+
+                        float out = 0.0f;
+                        decay = 1.0f;
+                        cur = int(i);
+                        while (cur >= 0) {
+                            out = fma(decay * sm_gkq[r * 16u + uint(cur)],
+                                      sm_delta[(sid * 16u + uint(cur)) * 8u + lid], out);
+                            decay *= sm_g[uint(cur)];
+                            cur = sm_parents[uint(cur)];
+                        }
+                        out = fma(decay, my_s0q, out);
+                        y[vy_idx] = T(out);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
+    /* General path: Dk <= 512 (Dk % 32 == 0) or M > 16 (4 rows/TG, 1 row/SG). */
+    uint dv_idx = tgid.x * 4u + sid;
+    bool active_sg = (dv_idx < Dv);
+    ulong vy_base = vy_head_base + ulong(dv_idx);
+
+    uint n_per_t = Dk >> 5;
+    float inv_dk = 1.0f / float(Dk);
+    for (uint i = sid; i < M; i += 4u) {
+        const device T *kp = k + qk_base + ulong(i) * qk_step;
+        float k_inv_rms = 1.0f;
+        if (norm_qk) {
+            float k_sq = 0.0f;
+            for (uint d = 0u; d < n_per_t; d++) {
+                float kv = float(kp[n_per_t * lid + d]);
+                k_sq = fma(kv, kv, k_sq);
+            }
+            k_sq += simd_shuffle_xor(k_sq, 1);
+            k_sq += simd_shuffle_xor(k_sq, 2);
+            k_sq += simd_shuffle_xor(k_sq, 4);
+            k_sq += simd_shuffle_xor(k_sq, 8);
+            k_sq += simd_shuffle_xor(k_sq, 16);
+            k_inv_rms = rsqrt(k_sq * inv_dk + qk_rms_eps);
+        }
+        if (lid == 0u) {
+            sm_kinv[i] = k_inv_rms;
+        }
+        if (write_k_tape) {
+            device T *kdst = k_tape + qk_base + ulong(i) * qk_step;
+            for (uint d = 0u; d < n_per_t; d++) {
+                uint s_idx = n_per_t * lid + d;
+                float ke = float(kp[s_idx]);
+                if (norm_qk) {
+                    ke = float(T(float(T(ke * k_inv_rms)) * k_scale));
+                }
+                kdst[s_idx] = T(ke);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!active_sg) return;
+
+    const device float *st_ptr = state_ro + (ulong(n) * ulong(Dv) + ulong(dv_idx)) * ulong(Dk);
+    float sv0[16];
+    for (uint d = 0u; d < n_per_t; d++) {
+        sv0[d] = st_ptr[n_per_t * lid + d];
+    }
+
+    for (uint i = 0u; i < M; i++) {
+        const device T *kp_i = k + qk_base + ulong(i) * qk_step;
+        const device T *qp_i = q + qk_base + ulong(i) * qk_step;
+        float k_inv_i = sm_kinv[i];
+
+        float ki_reg[16];
+        float s0k = 0.0f;
+        for (uint d = 0u; d < n_per_t; d++) {
+            uint s_idx = n_per_t * lid + d;
+            float ke = float(kp_i[s_idx]);
+            if (norm_qk) {
+                ke = float(T(float(T(ke * k_inv_i)) * k_scale));
+            }
+            ki_reg[d] = ke;
+            s0k = fma(sv0[d], ke, s0k);
+        }
+        s0k += simd_shuffle_xor(s0k, 1);
+        s0k += simd_shuffle_xor(s0k, 2);
+        s0k += simd_shuffle_xor(s0k, 4);
+        s0k += simd_shuffle_xor(s0k, 8);
+        s0k += simd_shuffle_xor(s0k, 16);
+
+        float kv_mem = 0.0f;
+        float decay = sm_g[i];
+        int cur = sm_parents[i];
+        while (cur >= 0) {
+            const device T *kp_c = k + qk_base + ulong(cur) * qk_step;
+            float k_inv_c = sm_kinv[uint(cur)];
+            float gkk = 0.0f;
+            for (uint d = 0u; d < n_per_t; d++) {
+                uint s_idx = n_per_t * lid + d;
+                float kc = float(kp_c[s_idx]);
+                if (norm_qk) {
+                    kc = float(T(float(T(kc * k_inv_c)) * k_scale));
+                }
+                gkk = fma(kc, ki_reg[d], gkk);
+            }
+            gkk += simd_shuffle_xor(gkk, 1);
+            gkk += simd_shuffle_xor(gkk, 2);
+            gkk += simd_shuffle_xor(gkk, 4);
+            gkk += simd_shuffle_xor(gkk, 8);
+            gkk += simd_shuffle_xor(gkk, 16);
+            if (lid == 0u) {
+                kv_mem = fma(decay * gkk, sm_delta[sid * 32u + uint(cur)], kv_mem);
+            }
+            decay *= sm_g[uint(cur)];
+            cur = sm_parents[uint(cur)];
+        }
+        if (lid == 0u) {
+            kv_mem = fma(decay, s0k, kv_mem);
+            float delta_i = (float(v[vy_base + ulong(i) * vy_step]) - kv_mem) * sm_beta[i];
+            sm_delta[sid * 32u + i] = delta_i;
+            delta_tape[vy_base + ulong(i) * vy_step] = delta_i;
+        }
+
+        float q_inv_i = 1.0f;
+        if (norm_qk) {
+            float q_sq = 0.0f;
+            for (uint d = 0u; d < n_per_t; d++) {
+                float qv = float(qp_i[n_per_t * lid + d]);
+                q_sq = fma(qv, qv, q_sq);
+            }
+            q_sq += simd_shuffle_xor(q_sq, 1);
+            q_sq += simd_shuffle_xor(q_sq, 2);
+            q_sq += simd_shuffle_xor(q_sq, 4);
+            q_sq += simd_shuffle_xor(q_sq, 8);
+            q_sq += simd_shuffle_xor(q_sq, 16);
+            q_inv_i = rsqrt(q_sq * inv_dk + qk_rms_eps);
+        }
+
+        float qi_reg[16];
+        float s0q = 0.0f;
+        for (uint d = 0u; d < n_per_t; d++) {
+            uint s_idx = n_per_t * lid + d;
+            float qe = float(qp_i[s_idx]);
+            if (norm_qk) {
+                qe = float(T(float(T(qe * q_inv_i)) * q_scale));
+            }
+            qi_reg[d] = qe;
+            s0q = fma(sv0[d], qe, s0q);
+        }
+        s0q += simd_shuffle_xor(s0q, 1);
+        s0q += simd_shuffle_xor(s0q, 2);
+        s0q += simd_shuffle_xor(s0q, 4);
+        s0q += simd_shuffle_xor(s0q, 8);
+        s0q += simd_shuffle_xor(s0q, 16);
+
+        float out = 0.0f;
+        decay = 1.0f;
+        cur = int(i);
+        while (cur >= 0) {
+            float gkq = 0.0f;
+            if (uint(cur) == i) {
+                for (uint d = 0u; d < n_per_t; d++) {
+                    gkq = fma(ki_reg[d], qi_reg[d], gkq);
+                }
+            } else {
+                const device T *kp_c = k + qk_base + ulong(cur) * qk_step;
+                float k_inv_c = sm_kinv[uint(cur)];
+                for (uint d = 0u; d < n_per_t; d++) {
+                    uint s_idx = n_per_t * lid + d;
+                    float kc = float(kp_c[s_idx]);
+                    if (norm_qk) {
+                        kc = float(T(float(T(kc * k_inv_c)) * k_scale));
+                    }
+                    gkq = fma(kc, qi_reg[d], gkq);
+                }
+            }
+            gkq += simd_shuffle_xor(gkq, 1);
+            gkq += simd_shuffle_xor(gkq, 2);
+            gkq += simd_shuffle_xor(gkq, 4);
+            gkq += simd_shuffle_xor(gkq, 8);
+            gkq += simd_shuffle_xor(gkq, 16);
+            if (lid == 0u) {
+                out = fma(decay * gkq, sm_delta[sid * 32u + uint(cur)], out);
+            }
+            decay *= sm_g[uint(cur)];
+            cur = sm_parents[uint(cur)];
+        }
+        if (lid == 0u) {
+            out = fma(decay, s0q, out);
+            y[vy_base + ulong(i) * vy_step] = T(out);
+        }
+    }
+}
+
+#define DEFINE_GATED_DELTA_VERIFY_TREE(SFX, T)                                            \
+kernel void dfm_m4_gated_delta_verify_tree_##SFX(                                         \
+    const device T *q [[buffer(0)]],                                                      \
+    const device T *k [[buffer(1)]],                                                      \
+    const device T *v [[buffer(2)]],                                                      \
+    const device uchar *g_or_a [[buffer(3)]],                                             \
+    const device uchar *beta_or_b [[buffer(4)]],                                          \
+    const device uchar *a_log [[buffer(5)]],                                              \
+    const device T *dt_bias [[buffer(6)]],                                                \
+    const device int *parents [[buffer(7)]],                                              \
+    const device float *state_ro [[buffer(8)]],                                           \
+    device T *y [[buffer(9)]],                                                            \
+    device float *delta_tape [[buffer(10)]],                                              \
+    device T *k_tape [[buffer(11)]],                                                      \
+    device float *g_tape [[buffer(12)]],                                                  \
+    constant GatedDeltaVerifyTreeParams &p [[buffer(13)]],                                \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    alignas(16) threadgroup T sm_k[16 * 128];                                             \
+    alignas(16) threadgroup T sm_q[4 * 128];                                              \
+    threadgroup int sm_parents[32];                                                       \
+    threadgroup float sm_g[32];                                                           \
+    threadgroup float sm_beta[32];                                                        \
+    threadgroup float sm_kinv[32];                                                        \
+    threadgroup float sm_gkk[16 * 16];                                                    \
+    threadgroup float sm_gkq[4 * 16];                                                     \
+    threadgroup float sm_delta[4 * 16 * 8];                                               \
+    dfm_gated_delta_verify_tree_impl<T>(                                                  \
+        q, k, v, g_or_a, beta_or_b, a_log, dt_bias, parents, state_ro,                    \
+        y, delta_tape, k_tape, g_tape, p,                                                 \
+        sm_k, sm_q, sm_parents, sm_g, sm_beta, sm_kinv, sm_gkk, sm_gkq, sm_delta,         \
+        tgid, sid, lid                                                                    \
+    );                                                                                    \
+}
+
+DEFINE_GATED_DELTA_VERIFY_TREE(bf16, bfloat)
+DEFINE_GATED_DELTA_VERIFY_TREE(f16,  half)
+DEFINE_GATED_DELTA_VERIFY_TREE(f32,  float)
+
+template <typename T>
+static void dfm_gated_delta_commit_path_impl(
+    const device T *k_tape,
+    const device float *delta_tape,
+    const device float *g_tape,
+    const device int *path_buf,
+    device float *state_rw,
+    constant GatedDeltaCommitPathParams &p,
+    threadgroup uint *sm_path,
+    threadgroup float *sm_R,
+    threadgroup float *sm_G_tot,
+    uint2 tgid,
+    uint sid,
+    uint lid
+) {
+    uint n = tgid.y;
+    ulong total_bhv = ulong(p.b) * ulong(p.hv);
+    if (ulong(n) >= total_bhv) return;
+
+    int raw_a = path_buf[0];
+    uint max_a = min(p.max_accept, p.m);
+    uint a = (raw_a <= 0) ? 0u : uint(min(raw_a, int(max_a)));
+    if (a == 0u) return;
+
+    uint M = p.m;
+    uint Hk = p.hk;
+    uint Hv = p.hv;
+    uint Dk = p.dk;
+    uint Dv = p.dv;
+    uint b_idx = n / Hv;
+    uint hv_idx = n - b_idx * Hv;
+    uint hk_idx = hv_idx / (Hv / Hk);
+
+    ulong g_base = ulong(b_idx) * ulong(M) * ulong(Hv) + ulong(hv_idx);
+    ulong g_step = ulong(Hv);
+
+    if (sid == 0u && lid == 0u) {
+        for (uint j = 0u; j < a; j++) {
+            int raw_node = path_buf[1u + j];
+            sm_path[j] = uint(clamp(raw_node, 0, int(M) - 1));
+        }
+        float r = 1.0f;
+        for (int j = int(a) - 1; j >= 0; --j) {
+            sm_R[j] = r;
+            r *= g_tape[g_base + ulong(sm_path[j]) * g_step];
+        }
+        sm_G_tot[0] = r;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint dv_idx = tgid.x * 4u + sid;
+    if (dv_idx >= Dv) return;
+
+    float G_tot = sm_G_tot[0];
+    ulong k_base = (ulong(b_idx) * ulong(M) * ulong(Hk) + ulong(hk_idx)) * ulong(Dk);
+    ulong k_step = ulong(Hk) * ulong(Dk);
+    ulong d_base = (ulong(b_idx) * ulong(M) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv_idx);
+    ulong d_step = ulong(Hv) * ulong(Dv);
+    device float *st_ptr = state_rw + (ulong(n) * ulong(Dv) + ulong(dv_idx)) * ulong(Dk);
+
+    if (Dk == 128u) {
+        uint s_off = lid * 4u;
+        bool aligned = (ulong(st_ptr) & 15ul) == 0ul;
+        float4 sv = aligned
+            ? reinterpret_cast<const device float4 *>(st_ptr)[lid]
+            : float4(st_ptr[s_off + 0u], st_ptr[s_off + 1u], st_ptr[s_off + 2u], st_ptr[s_off + 3u]);
+        sv *= G_tot;
+        for (uint j = 0u; j < a; j++) {
+            uint nj = sm_path[j];
+            float coeff = sm_R[j] * delta_tape[d_base + ulong(nj) * d_step];
+            const device T *kp = k_tape + k_base + ulong(nj) * k_step + s_off;
+            float4 kv = float4(float(kp[0]), float(kp[1]), float(kp[2]), float(kp[3]));
+            sv = fma(kv, float4(coeff), sv);
+        }
+        if (aligned) {
+            reinterpret_cast<device float4 *>(st_ptr)[lid] = sv;
+        } else {
+            st_ptr[s_off + 0u] = sv.x;
+            st_ptr[s_off + 1u] = sv.y;
+            st_ptr[s_off + 2u] = sv.z;
+            st_ptr[s_off + 3u] = sv.w;
+        }
+        return;
+    }
+
+    uint n_per_t = Dk >> 5;
+    float state[16];
+    for (uint i = 0u; i < n_per_t; i++) {
+        state[i] = st_ptr[n_per_t * lid + i] * G_tot;
+    }
+    for (uint j = 0u; j < a; j++) {
+        uint nj = sm_path[j];
+        float coeff = sm_R[j] * delta_tape[d_base + ulong(nj) * d_step];
+        const device T *kp = k_tape + k_base + ulong(nj) * k_step;
+        for (uint i = 0u; i < n_per_t; i++) {
+            state[i] = fma(float(kp[n_per_t * lid + i]), coeff, state[i]);
+        }
+    }
+    for (uint i = 0u; i < n_per_t; i++) {
+        st_ptr[n_per_t * lid + i] = state[i];
+    }
+}
+
+#define DEFINE_GATED_DELTA_COMMIT_PATH(SFX, T)                                            \
+kernel void dfm_m4_gated_delta_commit_path_##SFX(                                         \
+    const device T *k_tape [[buffer(0)]],                                                 \
+    const device float *delta_tape [[buffer(1)]],                                         \
+    const device float *g_tape [[buffer(2)]],                                             \
+    const device int *path_buf [[buffer(3)]],                                             \
+    device float *state_rw [[buffer(4)]],                                                 \
+    constant GatedDeltaCommitPathParams &p [[buffer(5)]],                                 \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup uint sm_path[32];                                                         \
+    threadgroup float sm_R[32];                                                           \
+    threadgroup float sm_G_tot[1];                                                        \
+    dfm_gated_delta_commit_path_impl<T>(                                                  \
+        k_tape, delta_tape, g_tape, path_buf, state_rw, p,                                \
+        sm_path, sm_R, sm_G_tot, tgid, sid, lid                                           \
+    );                                                                                    \
+}
+
+DEFINE_GATED_DELTA_COMMIT_PATH(bf16, bfloat)
+DEFINE_GATED_DELTA_COMMIT_PATH(f16,  half)
+DEFINE_GATED_DELTA_COMMIT_PATH(f32,  float)

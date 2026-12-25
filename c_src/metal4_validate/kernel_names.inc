@@ -263,7 +263,15 @@ static const char *const kKernelNames[] = {
     /* 206..208: In-place alias-safe KV cache path compaction */
     "dfm_m4_kv_compact_path_bf16",
     "dfm_m4_kv_compact_path_f16",
-    "dfm_m4_kv_compact_path_f32"
+    "dfm_m4_kv_compact_path_f32",
+
+    /* 209..214: Read-only tree-verify and rank-a path-commit gated delta recurrence */
+    "dfm_m4_gated_delta_verify_tree_bf16",
+    "dfm_m4_gated_delta_verify_tree_f16",
+    "dfm_m4_gated_delta_verify_tree_f32",
+    "dfm_m4_gated_delta_commit_path_bf16",
+    "dfm_m4_gated_delta_commit_path_f16",
+    "dfm_m4_gated_delta_commit_path_f32"
 };
 
 _Static_assert(
@@ -367,7 +375,7 @@ typedef struct {
 } M4QmmFusedParams;
 
 typedef struct {
-    uint32_t b, t, c, ksz, dil, flags, x_tok_stride, x_off, out_tok_stride, state_rows, pad0, pad1;
+    uint32_t b, t, c, ksz, dil, flags, x_tok_stride, x_off, out_tok_stride, state_rows, max_accept, pad1;
 } M4Conv1dDwParams;
 
 typedef struct {
@@ -484,6 +492,14 @@ typedef struct {
     uint32_t B, H_kv, capacity, D, max_tree, pos_static, accept_static, flags;
 } M4KvCompactPathParams;
 
+typedef struct {
+    uint32_t b, m, hk, hv, dk, dv, flags, qk_rms_eps_bits, q_scale_bits, k_scale_bits, pad0, pad1;
+} M4GatedDeltaVerifyTreeParams;
+
+typedef struct {
+    uint32_t b, m, hk, hv, dk, dv, max_accept, pad0;
+} M4GatedDeltaCommitPathParams;
+
 _Static_assert(sizeof(M4QmmParams) == 32, "M4QmmParams size mismatch");
 _Static_assert(sizeof(M4GemmParams) == 32, "M4GemmParams size mismatch");
 _Static_assert(sizeof(M4RmsNormParams) == 32, "M4RmsNormParams size mismatch");
@@ -529,3 +545,5 @@ _Static_assert(sizeof(M4BcastGatedAddRmsNormParams) == 64, "M4BcastGatedAddRmsNo
 _Static_assert(sizeof(M4GatedDeltaNormParams) == 64, "M4GatedDeltaNormParams size mismatch");
 _Static_assert(sizeof(M4QmmSwigluAuxParams) == 32, "M4QmmSwigluAuxParams size mismatch");
 _Static_assert(sizeof(M4KvCompactPathParams) == 32, "M4KvCompactPathParams size mismatch");
+_Static_assert(sizeof(M4GatedDeltaVerifyTreeParams) == 48, "M4GatedDeltaVerifyTreeParams size mismatch");
+_Static_assert(sizeof(M4GatedDeltaCommitPathParams) == 32, "M4GatedDeltaCommitPathParams size mismatch");

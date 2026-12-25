@@ -765,7 +765,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
            has_bias?: has_bias?,
            has_mask?: has_mask?,
            round_conv?: round_conv?
-         },
+         } = attrs,
          st,
          all_nodes,
          _aliases,
@@ -773,53 +773,230 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
        )
        when is_integer(dil) and dil >= 1 and activation in [nil, :silu] and
               is_boolean(has_bias?) and is_boolean(has_mask?) and is_boolean(round_conv?) do
-    expected_in = 3 + if(has_bias?, do: 1, else: 0) + if(has_mask?, do: 1, else: 0)
+    tree_verify? = Map.get(attrs, :tree_verify_readonly?, false)
 
-    with true <- length(st.inputs) == expected_in,
-         [y_id, st_out_id] <- st.outputs,
-         [] <- Map.get(st, :scalar_inputs, []),
-         [{1, 2, :strict}] <- Map.get(st.spec, :in_place, []),
-         [x_id, w_id, st_in_id | rest] <- st.inputs do
-      {bias_id, rest} = if has_bias?, do: {hd(rest), tl(rest)}, else: {nil, rest}
-      mask_id = if has_mask?, do: hd(rest), else: nil
+    cond do
+      not is_boolean(tree_verify?) ->
+        :unsupported
 
-      x_node = Map.fetch!(all_nodes, x_id)
-      w_node = Map.fetch!(all_nodes, w_id)
-      st_in_node = Map.fetch!(all_nodes, st_in_id)
-      y_node = Map.fetch!(all_nodes, y_id)
-      st_out_node = Map.fetch!(all_nodes, st_out_id)
+      tree_verify? and has_mask? ->
+        :unsupported
 
-      k_dim =
-        case w_node.shape do
-          {_wc, k} -> k
-          {_wc, k, 1} -> k
-          _ -> nil
+      tree_verify? ->
+        expected_in = 4 + if(has_bias?, do: 1, else: 0)
+
+        with true <- length(st.inputs) == expected_in,
+             [y_id] <- st.outputs,
+             [] <- Map.get(st, :scalar_inputs, []),
+             [] <- Map.get(st.spec, :in_place, []),
+             [x_id, w_id, st_in_id | rest] <- st.inputs do
+          {bias_id, rest} = if has_bias?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+          [parents_id] = rest
+
+          x_node = Map.fetch!(all_nodes, x_id)
+          w_node = Map.fetch!(all_nodes, w_id)
+          st_in_node = Map.fetch!(all_nodes, st_in_id)
+          parents_node = Map.fetch!(all_nodes, parents_id)
+          y_node = Map.fetch!(all_nodes, y_id)
+
+          k_dim =
+            case w_node.shape do
+              {_wc, k} -> k
+              {_wc, k, 1} -> k
+              _ -> nil
+            end
+
+          valid_shapes? =
+            x_node.type in @float_types and
+              w_node.type == x_node.type and
+              st_in_node.type == x_node.type and
+              y_node.type == x_node.type and
+              parents_node.type == {:s, 32} and
+              tuple_size(x_node.shape) == 3 and
+              tuple_size(st_in_node.shape) == 3 and
+              tuple_size(parents_node.shape) == 1 and
+              is_integer(k_dim) and k_dim >= 1 and k_dim <= 8 and
+              y_node.shape == x_node.shape and
+              (is_nil(bias_id) or Map.fetch!(all_nodes, bias_id).type == x_node.type)
+
+          if valid_shapes? do
+            {b_dim, t_dim, c_dim} = x_node.shape
+            {p_dim} = parents_node.shape
+            state_rows = (k_dim - 1) * dil
+
+            tree_ok? =
+              p_dim == t_dim and dil <= 1024 and
+                (not SymDim.static_int?(t_dim) or (t_dim >= 1 and t_dim <= 32))
+
+            if tree_ok? do
+              eb = Metal4Plan.elem_bytes(x_node.type)
+              state_bytes = SymDim.mul(Types.shape_size(st_in_node.shape), eb)
+
+              {:ops,
+               [
+                 {:causal_depthwise_conv1d,
+                  %{
+                    x_id: x_id,
+                    w_id: w_id,
+                    bias_id: bias_id,
+                    mask_id: parents_id,
+                    state_in_id: st_in_id,
+                    state_out_id: nil,
+                    y_id: y_id,
+                    type: x_node.type,
+                    b: b_dim,
+                    t: t_dim,
+                    c: c_dim,
+                    ksz: k_dim,
+                    dil: dil,
+                    state_rows: state_rows,
+                    state_bytes: state_bytes,
+                    apply_silu?: activation == :silu,
+                    round_conv?: activation == :silu and round_conv?,
+                    tree_verify_readonly?: true,
+                    commit_path_only?: false,
+                    max_accept: 0
+                  }}
+               ]}
+            else
+              :unsupported
+            end
+          else
+            :unsupported
+          end
+        else
+          _ -> :unsupported
         end
 
-      valid_shapes? =
+      true ->
+        expected_in = 3 + if(has_bias?, do: 1, else: 0) + if(has_mask?, do: 1, else: 0)
+
+        with true <- length(st.inputs) == expected_in,
+             [y_id, st_out_id] <- st.outputs,
+             [] <- Map.get(st, :scalar_inputs, []),
+             [{1, 2, :strict}] <- Map.get(st.spec, :in_place, []),
+             [x_id, w_id, st_in_id | rest] <- st.inputs do
+          {bias_id, rest} = if has_bias?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+          mask_id = if has_mask?, do: hd(rest), else: nil
+
+          x_node = Map.fetch!(all_nodes, x_id)
+          w_node = Map.fetch!(all_nodes, w_id)
+          st_in_node = Map.fetch!(all_nodes, st_in_id)
+          y_node = Map.fetch!(all_nodes, y_id)
+          st_out_node = Map.fetch!(all_nodes, st_out_id)
+
+          k_dim =
+            case w_node.shape do
+              {_wc, k} -> k
+              {_wc, k, 1} -> k
+              _ -> nil
+            end
+
+          valid_shapes? =
+            x_node.type in @float_types and
+              w_node.type == x_node.type and
+              st_in_node.type == x_node.type and
+              y_node.type == x_node.type and
+              st_out_node.type == x_node.type and
+              tuple_size(x_node.shape) == 3 and
+              tuple_size(st_in_node.shape) == 3 and
+              is_integer(k_dim) and k_dim >= 1 and k_dim <= 8 and
+              y_node.shape == x_node.shape and
+              st_out_node.shape == st_in_node.shape and
+              (is_nil(bias_id) or Map.fetch!(all_nodes, bias_id).type == x_node.type) and
+              (is_nil(mask_id) or Map.fetch!(all_nodes, mask_id).type == {:u, 8})
+
+          if valid_shapes? do
+            {b_dim, t_dim, c_dim} = x_node.shape
+            state_rows = (k_dim - 1) * dil
+
+            mask_work_ok? =
+              not has_mask? or
+                (dil <= 1024 and
+                   (not SymDim.static_int?(t_dim) or t_dim * state_rows <= 4_194_304))
+
+            if mask_work_ok? do
+              eb = Metal4Plan.elem_bytes(x_node.type)
+              state_bytes = SymDim.mul(Types.shape_size(st_in_node.shape), eb)
+
+              {:ops,
+               [
+                 {:causal_depthwise_conv1d,
+                  %{
+                    x_id: x_id,
+                    w_id: w_id,
+                    bias_id: bias_id,
+                    mask_id: mask_id,
+                    state_in_id: st_in_id,
+                    state_out_id: st_out_id,
+                    y_id: y_id,
+                    type: x_node.type,
+                    b: b_dim,
+                    t: t_dim,
+                    c: c_dim,
+                    ksz: k_dim,
+                    dil: dil,
+                    state_rows: state_rows,
+                    state_bytes: state_bytes,
+                    apply_silu?: activation == :silu,
+                    round_conv?: activation == :silu and round_conv?,
+                    tree_verify_readonly?: false,
+                    commit_path_only?: false,
+                    max_accept: 0
+                  }}
+               ]}
+            else
+              :unsupported
+            end
+          else
+            :unsupported
+          end
+        else
+          _ -> :unsupported
+        end
+    end
+  end
+
+  defp lower_builtin_stage(
+         :commit_conv1d_path,
+         %{},
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       ) do
+    with [x_id, st_in_id, path_id] <- st.inputs,
+         [st_out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [{0, 1, :strict}] <- Map.get(st.spec, :in_place, []) do
+      x_node = Map.fetch!(all_nodes, x_id)
+      st_in_node = Map.fetch!(all_nodes, st_in_id)
+      path_node = Map.fetch!(all_nodes, path_id)
+      st_out_node = Map.fetch!(all_nodes, st_out_id)
+
+      valid? =
         x_node.type in @float_types and
-          w_node.type == x_node.type and
           st_in_node.type == x_node.type and
-          y_node.type == x_node.type and
           st_out_node.type == x_node.type and
+          path_node.type == {:s, 32} and
           tuple_size(x_node.shape) == 3 and
           tuple_size(st_in_node.shape) == 3 and
-          is_integer(k_dim) and k_dim >= 1 and k_dim <= 8 and
-          y_node.shape == x_node.shape and
           st_out_node.shape == st_in_node.shape and
-          (is_nil(bias_id) or Map.fetch!(all_nodes, bias_id).type == x_node.type) and
-          (is_nil(mask_id) or Map.fetch!(all_nodes, mask_id).type == {:u, 8})
+          tuple_size(path_node.shape) == 1
 
-      if valid_shapes? do
+      if valid? do
         {b_dim, t_dim, c_dim} = x_node.shape
-        state_rows = (k_dim - 1) * dil
+        {sb_dim, s_dim, sc_dim} = st_in_node.shape
+        {plen_dim} = path_node.shape
+        max_accept_dim = SymDim.sub(plen_dim, 1)
 
-        mask_work_ok? =
-          not has_mask? or
-            (dil <= 1024 and
-               (not SymDim.static_int?(t_dim) or t_dim * state_rows <= 4_194_304))
+        dims_ok? =
+          sb_dim == b_dim and sc_dim == c_dim and
+            is_integer(s_dim) and s_dim >= 0 and s_dim <= 1024 and
+            (not SymDim.static_int?(max_accept_dim) or
+               (max_accept_dim >= 1 and max_accept_dim <= 32))
 
-        if mask_work_ok? do
+        if dims_ok? do
           eb = Metal4Plan.elem_bytes(x_node.type)
           state_bytes = SymDim.mul(Types.shape_size(st_in_node.shape), eb)
 
@@ -828,22 +1005,25 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
              {:causal_depthwise_conv1d,
               %{
                 x_id: x_id,
-                w_id: w_id,
-                bias_id: bias_id,
-                mask_id: mask_id,
+                w_id: nil,
+                bias_id: nil,
+                mask_id: path_id,
                 state_in_id: st_in_id,
                 state_out_id: st_out_id,
-                y_id: y_id,
+                y_id: nil,
                 type: x_node.type,
                 b: b_dim,
                 t: t_dim,
                 c: c_dim,
-                ksz: k_dim,
-                dil: dil,
-                state_rows: state_rows,
+                ksz: 0,
+                dil: 0,
+                state_rows: s_dim,
                 state_bytes: state_bytes,
-                apply_silu?: activation == :silu,
-                round_conv?: activation == :silu and round_conv?
+                apply_silu?: false,
+                round_conv?: false,
+                tree_verify_readonly?: false,
+                commit_path_only?: true,
+                max_accept: max_accept_dim
               }}
            ]}
         else
@@ -1193,6 +1373,201 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               alog_is_f32?: alog_is_f32?
             }}
          ]}
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
+         :gated_delta_verify_tree,
+         %{
+           mode: mode,
+           normalize_qk?: norm_qk?,
+           eps: eps,
+           beta_is_f32?: beta_is_f32?,
+           alog_is_f32?: alog_is_f32?
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when mode in [:direct, :from_ab] and is_boolean(norm_qk?) and is_number(eps) and
+              is_boolean(beta_is_f32?) and is_boolean(alog_is_f32?) do
+    expected_in = if(mode == :direct, do: 7, else: 9)
+
+    with true <- length(st.inputs) == expected_in,
+         [y_id, delta_tape_id, k_tape_id, g_tape_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [] <- Map.get(st.spec, :in_place, []) do
+      {q_id, k_id, v_id, g_or_a_id, beta_or_b_id, a_log_id, dt_bias_id, parents_id, st_in_id} =
+        case {mode, st.inputs} do
+          {:direct, [q, k, v, g, beta, parents, st_in]} ->
+            {q, k, v, g, beta, nil, nil, parents, st_in}
+
+          {:from_ab, [q, k, v, a, b_in, a_log, dt_bias, parents, st_in]} ->
+            {q, k, v, a, b_in, a_log, dt_bias, parents, st_in}
+        end
+
+      q_node = Map.fetch!(all_nodes, q_id)
+      k_node = Map.fetch!(all_nodes, k_id)
+      v_node = Map.fetch!(all_nodes, v_id)
+      parents_node = Map.fetch!(all_nodes, parents_id)
+      st_in_node = Map.fetch!(all_nodes, st_in_id)
+      y_node = Map.fetch!(all_nodes, y_id)
+      dt_node = Map.fetch!(all_nodes, delta_tape_id)
+      kt_node = Map.fetch!(all_nodes, k_tape_id)
+      gt_node = Map.fetch!(all_nodes, g_tape_id)
+
+      valid? =
+        q_node.type in @float_types and
+          k_node.type == q_node.type and
+          v_node.type == q_node.type and
+          y_node.type == q_node.type and
+          dt_node.type == {:f, 32} and
+          kt_node.type == q_node.type and
+          gt_node.type == {:f, 32} and
+          st_in_node.type == {:f, 32} and
+          parents_node.type == {:s, 32} and
+          tuple_size(q_node.shape) == 4 and
+          tuple_size(v_node.shape) == 4 and
+          tuple_size(parents_node.shape) == 1 and
+          k_node.shape == q_node.shape and
+          y_node.shape == v_node.shape and
+          dt_node.shape == v_node.shape and
+          kt_node.shape == q_node.shape
+
+      if valid? do
+        {b_dim, m_dim, hk_dim, dk_dim} = q_node.shape
+        {_bv, _mv, hv_dim, dv_dim} = v_node.shape
+        {p_dim} = parents_node.shape
+
+        dims_ok? =
+          p_dim == m_dim and
+            gt_node.shape == {b_dim, m_dim, hv_dim} and
+            (not SymDim.static_int?(m_dim) or (m_dim >= 1 and m_dim <= 32))
+
+        if dims_ok? do
+          {:ops,
+           [
+             {:gated_delta_verify_tree,
+              %{
+                q_id: q_id,
+                k_id: k_id,
+                v_id: v_id,
+                g_or_a_id: g_or_a_id,
+                beta_or_b_id: beta_or_b_id,
+                a_log_id: a_log_id,
+                dt_bias_id: dt_bias_id,
+                parents_id: parents_id,
+                state_in_id: st_in_id,
+                y_id: y_id,
+                delta_tape_id: delta_tape_id,
+                k_tape_id: k_tape_id,
+                g_tape_id: g_tape_id,
+                type: q_node.type,
+                b: b_dim,
+                m: m_dim,
+                hk: hk_dim,
+                hv: hv_dim,
+                dk: dk_dim,
+                dv: dv_dim,
+                normalize_qk?: norm_qk?,
+                eps: eps * 1.0,
+                decay_from_a?: mode == :from_ab,
+                beta_from_b?: mode == :from_ab,
+                beta_is_f32?: beta_is_f32?,
+                alog_is_f32?: alog_is_f32?
+              }}
+           ]}
+        else
+          :unsupported
+        end
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
+         :gated_delta_commit_path,
+         %{},
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       ) do
+    with [k_tape_id, delta_tape_id, g_tape_id, path_id, st_in_id] <- st.inputs,
+         [st_out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [{0, 4, :strict}] <- Map.get(st.spec, :in_place, []) do
+      kt_node = Map.fetch!(all_nodes, k_tape_id)
+      dt_node = Map.fetch!(all_nodes, delta_tape_id)
+      gt_node = Map.fetch!(all_nodes, g_tape_id)
+      path_node = Map.fetch!(all_nodes, path_id)
+      st_in_node = Map.fetch!(all_nodes, st_in_id)
+      st_out_node = Map.fetch!(all_nodes, st_out_id)
+
+      valid? =
+        kt_node.type in @float_types and
+          dt_node.type == {:f, 32} and
+          gt_node.type == {:f, 32} and
+          path_node.type == {:s, 32} and
+          st_in_node.type == {:f, 32} and
+          st_out_node.type == {:f, 32} and
+          tuple_size(kt_node.shape) == 4 and
+          tuple_size(dt_node.shape) == 4 and
+          tuple_size(gt_node.shape) == 3 and
+          tuple_size(path_node.shape) == 1 and
+          st_out_node.shape == st_in_node.shape
+
+      if valid? do
+        {b_dim, m_dim, hk_dim, dk_dim} = kt_node.shape
+        {bd_dim, md_dim, hv_dim, dv_dim} = dt_node.shape
+        {bg_dim, mg_dim, hvg_dim} = gt_node.shape
+        {plen_dim} = path_node.shape
+        max_accept_dim = SymDim.sub(plen_dim, 1)
+
+        dims_ok? =
+          bd_dim == b_dim and md_dim == m_dim and
+            bg_dim == b_dim and mg_dim == m_dim and hvg_dim == hv_dim and
+            st_in_node.shape == {b_dim, hv_dim, dv_dim, dk_dim} and
+            (not SymDim.static_int?(m_dim) or (m_dim >= 1 and m_dim <= 32)) and
+            (not SymDim.static_int?(max_accept_dim) or
+               (max_accept_dim >= 1 and max_accept_dim <= 32))
+
+        if dims_ok? do
+          state_bytes = SymDim.mul(Types.shape_size(st_in_node.shape), 4)
+
+          {:ops,
+           [
+             {:gated_delta_commit_path,
+              %{
+                k_tape_id: k_tape_id,
+                delta_tape_id: delta_tape_id,
+                g_tape_id: g_tape_id,
+                path_id: path_id,
+                state_in_id: st_in_id,
+                state_out_id: st_out_id,
+                type: kt_node.type,
+                b: b_dim,
+                m: m_dim,
+                hk: hk_dim,
+                hv: hv_dim,
+                dk: dk_dim,
+                dv: dv_dim,
+                max_accept: max_accept_dim,
+                state_bytes: state_bytes
+              }}
+           ]}
+        else
+          :unsupported
+        end
       else
         :unsupported
       end

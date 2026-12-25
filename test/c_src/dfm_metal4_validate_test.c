@@ -296,7 +296,7 @@ static DfmM4Cmd make_qmm_fused_cmd(
 
 static void test_kernel_metadata_table(void) {
     CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
-    uint8_t fam_seen[M4_FAM_KV_COMPACT_PATH + 1];
+    uint8_t fam_seen[M4_FAM_GATED_DELTA_COMMIT_PATH + 1];
     memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
@@ -306,7 +306,7 @@ static void test_kernel_metadata_table(void) {
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
         CHECK(m.family != M4_FAM_UNKNOWN);
-        CHECK((unsigned)m.family <= (unsigned)M4_FAM_KV_COMPACT_PATH);
+        CHECK((unsigned)m.family <= (unsigned)M4_FAM_GATED_DELTA_COMMIT_PATH);
         fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
@@ -321,7 +321,7 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
-    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_KV_COMPACT_PATH; f++) {
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_GATED_DELTA_COMMIT_PATH; f++) {
         CHECK(fam_seen[f] == 1u);
     }
     uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
@@ -353,7 +353,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
 
     M4KernelFamily bad_fams[] = {
         M4_FAM_UNKNOWN,
-        (M4KernelFamily)(M4_FAM_KV_COMPACT_PATH + 1),
+        (M4KernelFamily)(M4_FAM_GATED_DELTA_COMMIT_PATH + 1),
         (M4KernelFamily)999,
         (M4KernelFamily)-1
     };
@@ -2471,6 +2471,91 @@ static void build_valid_plan_for_kid(
             memcpy(cmds[2].params, &p, sizeof(p));
             break;
         }
+        case M4_FAM_GATED_DELTA_VERIFY_TREE: {
+            uint32_t B = 1u, M = 4u, Hk = 2u, Hv = 4u, Dk = 128u, Dv = 16u;
+            uint64_t qk_b = (uint64_t)B * M * Hk * Dk * eb;
+            uint64_t vy_b = (uint64_t)B * M * Hv * Dv * eb;
+            uint64_t ab_b = (uint64_t)B * M * Hv * eb;
+            uint64_t hv_b = (uint64_t)Hv * eb;
+            uint64_t par_b = (uint64_t)M * 4u;
+            uint64_t st_b = (uint64_t)B * Hv * Dv * Dk * 4u;
+            uint64_t dt_b = (uint64_t)B * M * Hv * Dv * 4u;
+            uint64_t gt_b = (uint64_t)B * M * Hv * 4u;
+            ins[0] = make_binding(0u, 0u, qk_b, 16384u);
+            ins[1] = make_binding(1u, 0u, qk_b, 16384u);
+            ins[2] = make_binding(2u, 0u, vy_b, 8192u);
+            ins[3] = make_binding(3u, 0u, ab_b, 4096u);
+            ins[4] = make_binding(4u, 0u, ab_b, 4096u);
+            ins[5] = make_binding(5u, 0u, hv_b, 4096u);
+            ins[6] = make_binding(6u, 0u, hv_b, 4096u);
+            ins[7] = make_binding(7u, 0u, par_b, 4096u);
+            ins[8] = make_binding(8u, 0u, st_b, 65536u);
+            outs[0] = make_binding(10u, 0u, vy_b, 8192u);
+            outs[1] = make_binding(11u, 0u, dt_b, 8192u);
+            outs[2] = make_binding(12u, 0u, qk_b, 16384u);
+            outs[3] = make_binding(13u, 0u, gt_b, 4096u);
+            *out_num_in = 9u; *out_num_out = 4u; *out_ncmd = 1u;
+            cmds[0].kernel_id = base_kid; cmds[0].kernel_inplace = 0xFFFFu;
+            cmds[0].nargs = 13u; cmds[0].params_len = sizeof(M4GatedDeltaVerifyTreeParams);
+            cmds[0].alias_a = 0xFFu; cmds[0].alias_b = 0xFFu;
+            cmds[0].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(Dv, (Dk == 128u && M <= 16u) ? 32u : 4u);
+            cmds[0].grid[1] = B * Hv; cmds[0].grid[2] = 1u;
+            cmds[0].tg[0] = 128u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
+            cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, qk_b);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, qk_b);
+            cmds[0].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, vy_b);
+            cmds[0].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, ab_b);
+            cmds[0].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, ab_b);
+            cmds[0].args[5] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 5u, 0u, hv_b);
+            cmds[0].args[6] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 6u, 0u, hv_b);
+            cmds[0].args[7] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 7u, 0u, par_b);
+            cmds[0].args[8] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 8u, 0u, st_b);
+            cmds[0].args[9] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, vy_b);
+            cmds[0].args[10] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 1u, 0u, dt_b);
+            cmds[0].args[11] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 2u, 0u, qk_b);
+            cmds[0].args[12] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 3u, 0u, gt_b);
+            M4GatedDeltaVerifyTreeParams p;
+            memset(&p, 0, sizeof(p));
+            p.b = B; p.m = M; p.hk = Hk; p.hv = Hv; p.dk = Dk; p.dv = Dv;
+            p.flags = 1u | 2u | 4u;
+            p.qk_rms_eps_bits = 0x320637BDu;
+            p.q_scale_bits = 0x3C000000u;
+            p.k_scale_bits = 0x3DB50000u;
+            memcpy(cmds[0].params, &p, sizeof(p));
+            break;
+        }
+        case M4_FAM_GATED_DELTA_COMMIT_PATH: {
+            uint32_t B = 1u, M = 4u, Hk = 2u, Hv = 4u, Dk = 128u, Dv = 16u, max_acc = 4u;
+            uint64_t kt_b = (uint64_t)B * M * Hk * Dk * eb;
+            uint64_t dt_b = (uint64_t)B * M * Hv * Dv * 4u;
+            uint64_t gt_b = (uint64_t)B * M * Hv * 4u;
+            uint64_t pb_b = ((uint64_t)max_acc + 1u) * 4u;
+            uint64_t st_b = (uint64_t)B * Hv * Dv * Dk * 4u;
+            ins[0] = make_binding(0u, 0u, kt_b, 16384u);
+            ins[1] = make_binding(1u, 0u, dt_b, 8192u);
+            ins[2] = make_binding(2u, 0u, gt_b, 4096u);
+            ins[3] = make_binding(3u, 0u, pb_b, 4096u);
+            ins[4] = make_binding(4u, 0u, st_b, 65536u);
+            outs[0] = make_binding(10u, 0u, st_b, 65536u);
+            *out_num_in = 5u; *out_num_out = 1u; *out_ncmd = 2u;
+            cmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 4u, 0u, DFM_M4_SPACE_OUT, 0u, 0u, st_b, 1);
+            cmds[1].kernel_id = base_kid; cmds[1].kernel_inplace = 0xFFFFu;
+            cmds[1].nargs = 5u; cmds[1].params_len = sizeof(M4GatedDeltaCommitPathParams);
+            cmds[1].alias_a = 0xFFu; cmds[1].alias_b = 0xFFu;
+            cmds[1].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(Dv, 4u);
+            cmds[1].grid[1] = B * Hv; cmds[1].grid[2] = 1u;
+            cmds[1].tg[0] = 128u; cmds[1].tg[1] = 1u; cmds[1].tg[2] = 1u;
+            cmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, kt_b);
+            cmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, dt_b);
+            cmds[1].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, gt_b);
+            cmds[1].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, pb_b);
+            cmds[1].args[4] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 0u, 0u, st_b);
+            M4GatedDeltaCommitPathParams p;
+            memset(&p, 0, sizeof(p));
+            p.b = B; p.m = M; p.hk = Hk; p.hv = Hv; p.dk = Dk; p.dv = Dv; p.max_accept = max_acc;
+            memcpy(cmds[1].params, &p, sizeof(p));
+            break;
+        }
         default:
             CHECK(0);
             break;
@@ -2625,10 +2710,17 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.b = 1u + rng_u32(3u);
         p.t = 1u + rng_u32(8u);
         p.c = 1u + rng_u32(64u);
-        p.ksz = 1u + rng_u32(8u);
-        p.dil = 1u + rng_u32(4u);
-        p.state_rows = (p.ksz - 1u) * p.dil;
-        p.flags = rng_u32(16u);
+        uint32_t mode = rng_u32(4u);
+        if (mode == 3u) {
+            p.flags = 32u;
+            p.state_rows = 1u + rng_u32(12u);
+            p.max_accept = 1u + rng_u32(16u);
+        } else {
+            p.ksz = 1u + rng_u32(8u);
+            p.dil = 1u + rng_u32(4u);
+            p.state_rows = (p.ksz - 1u) * p.dil;
+            p.flags = (mode == 2u) ? (16u | rng_u32(4u)) : rng_u32(16u);
+        }
         c->tg[0] = 256u;
         c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64((uint64_t)p.b * p.c, 256u);
         c->grid[1] = 1u;
@@ -3138,6 +3230,43 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.D, 128u);
         c->grid[1] = p.B * p.H_kv * (has_v ? 2u : 1u);
         memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_GATED_DELTA_VERIFY_TREE) {
+        M4GatedDeltaVerifyTreeParams p;
+        memset(&p, 0, sizeof(p));
+        uint32_t dks[3] = { 32u, 64u, 128u };
+        p.b = 1u + rng_u32(2u);
+        p.m = 1u + rng_u32(16u);
+        p.hk = 1u + rng_u32(2u);
+        p.hv = p.hk * (1u + rng_u32(2u));
+        p.dk = dks[rng_u32(3u)];
+        p.dv = 1u + rng_u32(32u);
+        p.flags = rng_u32(32u);
+        if ((p.flags & 4u) && (p.flags & 8u)) p.flags &= ~8u;
+        if (!(p.flags & 2u)) p.flags &= ~16u;
+        if (p.flags & 1u) {
+            p.qk_rms_eps_bits = 0x358637BDu;
+            p.q_scale_bits = 0x3C000000u;
+            p.k_scale_bits = 0x3DB50000u;
+        }
+        c->tg[0] = 128u;
+        c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.dv, (p.dk == 128u && p.m <= 16u) ? 32u : 4u);
+        c->grid[1] = p.b * p.hv;
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_GATED_DELTA_COMMIT_PATH) {
+        M4GatedDeltaCommitPathParams p;
+        memset(&p, 0, sizeof(p));
+        uint32_t dks[3] = { 32u, 64u, 128u };
+        p.b = 1u + rng_u32(2u);
+        p.m = 1u + rng_u32(16u);
+        p.hk = 1u + rng_u32(2u);
+        p.hv = p.hk * (1u + rng_u32(2u));
+        p.dk = dks[rng_u32(3u)];
+        p.dv = 1u + rng_u32(32u);
+        p.max_accept = 1u + rng_u32(16u);
+        c->tg[0] = 128u;
+        c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.dv, 4u);
+        c->grid[1] = p.b * p.hv;
+        memcpy(c->params, &p, sizeof(p));
     }
 }
 
@@ -3512,10 +3641,97 @@ static void test_conv1d_and_rms_norm_ex_validation(void) {
     CHECK(validate_plan_no_jit(&ctx, plan, plen, c_ins, 5u, c_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     cp.flags = 1u | 2u | 4u | 8u;
 
-    cp.pad0 = 1u;
+    cp.max_accept = 1u;
     memcpy(cmds[1].params, &cp, sizeof(cp));
     plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
     CHECK(validate_plan_no_jit(&ctx, plan, plen, c_ins, 5u, c_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    cp.max_accept = 0u;
+
+    /* 1b) Conv1d bit 4 (tree_verify_readonly): state_rw strictly read-only in SPACE_IN */
+    {
+        DfmM4BufBinding t_ins[4] = {
+            make_binding(0u, 0u, 1u * 8u * 16u * 2u, 4096u), /* x: [1, 8, 16] bf16 = 256B */
+            make_binding(1u, 0u, 16u * 4u * 2u, 4096u),      /* w: [16, 4] bf16 = 128B */
+            make_binding(2u, 0u, 1u * 9u * 16u * 2u, 4096u), /* state_ro: [1, 9, 16] bf16 = 288B */
+            make_binding(3u, 0u, 8u * 4u, 4096u)             /* parents: [8] s32 = 32B */
+        };
+        DfmM4BufBinding t_outs[1] = { make_binding(10u, 0u, 256u, 4096u) };
+        DfmM4Cmd tcmd;
+        memset(&tcmd, 0, sizeof(tcmd));
+        tcmd.kernel_id = DFM_M4_K_CAUSAL_DEPTHWISE_CONV1D_BF16;
+        tcmd.kernel_inplace = 0xFFFFu;
+        tcmd.nargs = 6u; tcmd.params_len = sizeof(M4Conv1dDwParams);
+        tcmd.alias_a = 0xFFu; tcmd.alias_b = 0xFFu;
+        tcmd.grid[0] = 1u; tcmd.grid[1] = 1u; tcmd.grid[2] = 1u;
+        tcmd.tg[0] = 256u; tcmd.tg[1] = 1u; tcmd.tg[2] = 1u;
+        tcmd.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 256u);
+        tcmd.args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 128u);
+        tcmd.args[2] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+        tcmd.args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 32u);
+        tcmd.args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 288u);
+        tcmd.args[5] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, 256u);
+        M4Conv1dDwParams tp;
+        memset(&tp, 0, sizeof(tp));
+        tp.b = 1u; tp.t = 8u; tp.c = 16u; tp.ksz = 4u; tp.dil = 3u;
+        tp.flags = 1u | 8u | 16u; /* silu + round_conv + tree_verify_readonly */
+        tp.state_rows = 9u;
+        memcpy(tcmd.params, &tp, sizeof(tp));
+        plen = pack_plan(plan, sizeof(plan), &tcmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, t_ins, 4u, t_outs, 1u, NULL, &active, NULL) == DFM_M4_OK);
+        CHECK(active == 1u);
+        /* Reject T > 32, conflict with HAS_MASK, or non-zero max_accept */
+        tp.t = 33u; memcpy(tcmd.params, &tp, sizeof(tp));
+        plen = pack_plan(plan, sizeof(plan), &tcmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, t_ins, 4u, t_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        tp.t = 8u; tp.flags |= 4u; memcpy(tcmd.params, &tp, sizeof(tp));
+        plen = pack_plan(plan, sizeof(plan), &tcmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, t_ins, 4u, t_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
+    /* 1c) Conv1d bit 5 (commit_path_only): partial RW donated state_rw */
+    {
+        DfmM4BufBinding p_ins[3] = {
+            make_binding(0u, 0u, 1u * 8u * 16u * 2u, 4096u), /* x: 256B */
+            make_binding(1u, 0u, 1u * 9u * 16u * 2u, 4096u), /* state: 288B */
+            make_binding(2u, 0u, 9u * 4u, 4096u)             /* path_with_len: [1+8] s32 = 36B */
+        };
+        DfmM4BufBinding p_outs_don[1] = { p_ins[1] };
+        DfmM4BufBinding p_outs_sep[1] = { make_binding(10u, 0u, 288u, 4096u) };
+        DfmM4Cmd pcmds[2];
+        pcmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 1u, 0u, DFM_M4_SPACE_OUT, 0u, 0u, 288u, 1);
+        memset(&pcmds[1], 0, sizeof(pcmds[1]));
+        pcmds[1].kernel_id = DFM_M4_K_CAUSAL_DEPTHWISE_CONV1D_BF16;
+        pcmds[1].kernel_inplace = 0xFFFFu;
+        pcmds[1].nargs = 6u; pcmds[1].params_len = sizeof(M4Conv1dDwParams);
+        pcmds[1].alias_a = 0xFFu; pcmds[1].alias_b = 0xFFu;
+        pcmds[1].grid[0] = 1u; pcmds[1].grid[1] = 1u; pcmds[1].grid[2] = 1u;
+        pcmds[1].tg[0] = 256u; pcmds[1].tg[1] = 1u; pcmds[1].tg[2] = 1u;
+        pcmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 256u);
+        pcmds[1].args[1] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+        pcmds[1].args[2] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+        pcmds[1].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 36u);
+        pcmds[1].args[4] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 0u, 0u, 288u);
+        pcmds[1].args[5] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+        M4Conv1dDwParams pp;
+        memset(&pp, 0, sizeof(pp));
+        pp.b = 1u; pp.t = 8u; pp.c = 16u; pp.flags = 32u; pp.state_rows = 9u; pp.max_accept = 8u;
+        memcpy(pcmds[1].params, &pp, sizeof(pp));
+        plen = pack_plan(plan, sizeof(plan), pcmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, p_ins, 3u, p_outs_don, 1u, NULL, &active, NULL) == DFM_M4_OK);
+        CHECK(active == 1u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, p_ins, 3u, p_outs_sep, 1u, NULL, &active, NULL) == DFM_M4_OK);
+        CHECK(active == 2u);
+        /* Reject missing preceding COPY_BYTES on non-donated output */
+        plen = pack_plan(plan, sizeof(plan), &pcmds[1], 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, p_ins, 3u, p_outs_sep, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        /* Reject max_accept == 0 or > 32 or extra flag bits */
+        pp.max_accept = 33u; memcpy(pcmds[1].params, &pp, sizeof(pp));
+        plen = pack_plan(plan, sizeof(plan), pcmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, p_ins, 3u, p_outs_don, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        pp.max_accept = 8u; pp.flags = 33u; memcpy(pcmds[1].params, &pp, sizeof(pp));
+        plen = pack_plan(plan, sizeof(plan), pcmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, p_ins, 3u, p_outs_don, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
 
     /* 2) Extended RMSNorm (grouped + gated + preadd + inplace) */
     DfmM4BufBinding r_ins[4] = {
@@ -5712,6 +5928,83 @@ static void test_kv_compact_path_validation(void) {
     printf("PASS: test_kv_compact_path_validation\n");
 }
 
+static void test_gated_delta_tree_verify_and_commit_validation(void) {
+    DfmM4Ctx ctx;
+    init_fake_ctx(&ctx);
+    uint8_t plan[sizeof(DfmM4PlanHdr) + 4u * sizeof(DfmM4Cmd)];
+
+    /* 1) GatedDeltaVerifyTree: strictly read-only state_ro in SPACE_IN, 4 full outputs */
+    {
+        DfmM4Cmd vcmds[3];
+        DfmM4BufBinding vins[12], vouts[8], vscr;
+        const DfmM4BufBinding *vscr_ptr = NULL;
+        uint32_t ncmd = 0u, nin = 0u, nout = 0u;
+        uint64_t scr_b = 0u;
+        build_valid_plan_for_kid(
+            DFM_M4_K_GATED_DELTA_VERIFY_TREE_BF16, vcmds, &ncmd,
+            vins, &nin, vouts, &nout, &vscr, &vscr_ptr, &scr_b
+        );
+        uint32_t active = 0u;
+        size_t plen = pack_plan(plan, sizeof(plan), vcmds, ncmd, scr_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, vins, nin, vouts, nout, NULL, &active, NULL) == DFM_M4_OK);
+        CHECK(active == 1u);
+
+        M4GatedDeltaVerifyTreeParams vp;
+        memcpy(&vp, vcmds[0].params, sizeof(vp));
+        /* Reject M == 0, M > 32, Hv % Hk != 0, Dk not multiple of 32, reserved flag bit 5 */
+        vp.m = 0u; memcpy(vcmds[0].params, &vp, sizeof(vp));
+        plen = pack_plan(plan, sizeof(plan), vcmds, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, vins, nin, vouts, nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        vp.m = 33u; memcpy(vcmds[0].params, &vp, sizeof(vp));
+        plen = pack_plan(plan, sizeof(plan), vcmds, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, vins, nin, vouts, nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        vp.m = 4u; vp.hv = 3u; memcpy(vcmds[0].params, &vp, sizeof(vp));
+        plen = pack_plan(plan, sizeof(plan), vcmds, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, vins, nin, vouts, nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        vp.hv = 4u; vp.flags |= 32u; memcpy(vcmds[0].params, &vp, sizeof(vp));
+        plen = pack_plan(plan, sizeof(plan), vcmds, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, vins, nin, vouts, nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
+    /* 2) GatedDeltaCommitPath: partial RW donated state_rw, requires COPY_BYTES when non-donated */
+    {
+        DfmM4Cmd ccmds[3];
+        DfmM4BufBinding cins[12], couts[8], cscr;
+        const DfmM4BufBinding *cscr_ptr = NULL;
+        uint32_t ncmd = 0u, nin = 0u, nout = 0u;
+        uint64_t scr_b = 0u;
+        build_valid_plan_for_kid(
+            DFM_M4_K_GATED_DELTA_COMMIT_PATH_BF16, ccmds, &ncmd,
+            cins, &nin, couts, &nout, &cscr, &cscr_ptr, &scr_b
+        );
+        uint32_t active = 0u;
+        size_t plen = pack_plan(plan, sizeof(plan), ccmds, ncmd, scr_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, cins, nin, couts, nout, NULL, &active, NULL) == DFM_M4_OK);
+        CHECK(active == 2u);
+        /* Donated state_rw skips COPY_BYTES (active == 1) */
+        DfmM4BufBinding couts_don[1] = { cins[4] };
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, cins, nin, couts_don, 1u, NULL, &active, NULL) == DFM_M4_OK);
+        CHECK(active == 1u);
+        /* Missing preceding COPY_BYTES on non-donated output rejected */
+        plen = pack_plan(plan, sizeof(plan), &ccmds[1], 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, cins, nin, couts, nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        /* Reject max_accept == 0, max_accept > 32, M > 32, non-zero pad0 */
+        M4GatedDeltaCommitPathParams cp;
+        memcpy(&cp, ccmds[1].params, sizeof(cp));
+        cp.max_accept = 0u; memcpy(ccmds[1].params, &cp, sizeof(cp));
+        plen = pack_plan(plan, sizeof(plan), ccmds, ncmd, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, cins, nin, couts_don, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        cp.max_accept = 33u; memcpy(ccmds[1].params, &cp, sizeof(cp));
+        plen = pack_plan(plan, sizeof(plan), ccmds, ncmd, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, cins, nin, couts_don, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        cp.max_accept = 4u; cp.pad0 = 1u; memcpy(ccmds[1].params, &cp, sizeof(cp));
+        plen = pack_plan(plan, sizeof(plan), ccmds, ncmd, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, cins, nin, couts_don, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
+    printf("PASS: test_gated_delta_tree_verify_and_commit_validation\n");
+}
+
 int main(void) {
     test_kernel_metadata_table();
     test_unknown_kernel_and_family_rejection();
@@ -5734,6 +6027,7 @@ int main(void) {
     test_group_mix_bcast_add_and_splitk_validation();
     test_overflow_and_flag_guards();
     test_kv_compact_path_validation();
+    test_gated_delta_tree_verify_and_commit_validation();
     test_all_extended_opcodes_accept_and_unsupported();
     test_fuzz_malformed_pod_20000();
     printf("ALL METAL 4 PURE-C VALIDATOR & 20K FUZZ TESTS PASSED\n");

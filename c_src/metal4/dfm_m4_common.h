@@ -237,14 +237,15 @@ struct Conv1dDwParams {
     uint b;
     uint t;
     uint c;
-    uint ksz;            /* 1 <= ksz <= 8 */
-    uint dil;            /* dil >= 1 */
-    uint flags;          /* bit0:ACT_SILU, bit1:HAS_BIAS, bit2:HAS_MASK, bit3:ROUND_CONV */
+    uint ksz;            /* 1 <= ksz <= 8 (0 when COMMIT_PATH_ONLY) */
+    uint dil;            /* dil >= 1 (0 when COMMIT_PATH_ONLY) */
+    uint flags;          /* bit0:ACT_SILU, bit1:HAS_BIAS, bit2:HAS_MASK, bit3:ROUND_CONV,
+                            bit4:TREE_VERIFY_READONLY, bit5:COMMIT_PATH_ONLY */
     uint x_tok_stride;   /* 0 -> c, else >= x_off + c */
     uint x_off;          /* 0 when x_tok_stride == 0 */
-    uint out_tok_stride; /* 0 -> c, else >= c */
-    uint state_rows;     /* (ksz - 1) * dil */
-    uint pad0;
+    uint out_tok_stride; /* 0 -> c, else >= c (0 when COMMIT_PATH_ONLY) */
+    uint state_rows;     /* (ksz - 1) * dil (or S >= 1 when COMMIT_PATH_ONLY) */
+    uint max_accept;     /* 1 <= max_accept <= 32 when COMMIT_PATH_ONLY, else 0 */
     uint pad1;
 };
 
@@ -634,6 +635,33 @@ struct KvCompactPathParams {
     uint flags;          /* bit0:KV_BSHD, bit1:HAS_V_CACHE, bit2:HAS_POS_BUF,
                             bit3:POS_IS_S32, bit4:HAS_LEN_BUF, bit5:LEN_IS_S32,
                             bit6:PATH_IS_U32, bit7:PATH_IS_S64 */
+};
+
+struct GatedDeltaVerifyTreeParams {
+    uint b;
+    uint m;               /* 1 <= m <= 32 */
+    uint hk;
+    uint hv;
+    uint dk;              /* 32 <= dk <= 512, dk % 32 == 0 */
+    uint dv;
+    uint flags;           /* bit0:NORMALIZE_QK, bit1:DECAY_FROM_A, bit2:BETA_FROM_B,
+                             bit3:BETA_IS_F32, bit4:ALOG_IS_F32 */
+    uint qk_rms_eps_bits; /* f32 bits of (eps / dk), 0 when !NORMALIZE_QK */
+    uint q_scale_bits;    /* f32 bits of q post-norm scale, 0 when !NORMALIZE_QK */
+    uint k_scale_bits;    /* f32 bits of k post-norm scale, 0 when !NORMALIZE_QK */
+    uint pad0;
+    uint pad1;
+};
+
+struct GatedDeltaCommitPathParams {
+    uint b;
+    uint m;               /* 1 <= m <= 32 */
+    uint hk;
+    uint hv;
+    uint dk;              /* 32 <= dk <= 512, dk % 32 == 0 */
+    uint dv;
+    uint max_accept;      /* 1 <= max_accept <= 32 */
+    uint pad0;
 };
 
 

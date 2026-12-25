@@ -1525,4 +1525,514 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
       )
     end
   end
+
+  describe "read-only tree verification and zero-copy path commit for conv1d and gated delta" do
+    defp tree_path_to(parents_list, node) do
+      do_tree_path(parents_list, node, [])
+    end
+
+    defp do_tree_path(_parents_list, -1, acc), do: acc
+
+    defp do_tree_path(parents_list, node, acc) do
+      do_tree_path(parents_list, Enum.at(parents_list, node), [node | acc])
+    end
+
+    defp pad_path_with_len(path, max_accept) do
+      a = length(path)
+      padded = path ++ List.duplicate(0, max_accept - a)
+      Nx.tensor([a | padded], type: :s32)
+    end
+
+    test "conv1d tree_parents and commit_conv1d_path match sequential paths on CPU fallback" do
+      parents_list = [-1, 0, 1, 2, 0, 4, 5, 1, 7, 8, 9, 4, 11, 2, 13, 0]
+      parents = Nx.tensor(parents_list, type: :s32)
+      x = aperiodic_tensor({1, 16, 12}, {:f, 32}, 1501, 0.3)
+      w = aperiodic_tensor({12, 4}, {:f, 32}, 1502, 0.3)
+      b_bias = aperiodic_tensor({12}, {:f, 32}, 1503, 0.2)
+      st = aperiodic_tensor({1, 9, 12}, {:f, 32}, 1504, 0.3)
+
+      ver_fn = fn xv, wv, sv, bv, pv ->
+        NN.causal_depthwise_conv1d(xv, wv, sv,
+          dilation: 3,
+          bias: bv,
+          activation: :silu,
+          tree_parents: pv
+        )
+      end
+
+      y_eager = ver_fn.(x, w, st, b_bias, parents)
+      y_cpu = DarkFlameMaster.jit(ver_fn, device: :cpu).(x, w, st, b_bias, parents)
+      assert max_abs_diff(y_cpu, y_eager) <= 1.0e-6
+
+      for node <- 0..15 do
+        path = tree_path_to(parents_list, node)
+        x_seq = Nx.take(x, Nx.tensor(path, type: :s32), axis: 1)
+
+        {y_seq, st_seq} =
+          NN.causal_depthwise_conv1d(x_seq, w, st, dilation: 3, bias: b_bias, activation: :silu)
+
+        y_last = Nx.slice(y_seq, [0, length(path) - 1, 0], [1, 1, 12])
+        y_node = Nx.slice(y_cpu, [0, node, 0], [1, 1, 12])
+        assert max_abs_diff(y_node, y_last) <= 1.0e-6
+
+        pl = pad_path_with_len(path, 16)
+        cm_fn = fn xv, sv, pv -> NN.commit_conv1d_path(xv, sv, pv) end
+        st_cm = DarkFlameMaster.jit(cm_fn, device: :cpu).(x, st, pl)
+        assert max_abs_diff(st_cm, st_seq) == 0.0
+      end
+
+      pl0 = pad_path_with_len([], 16)
+      assert max_abs_diff(NN.commit_conv1d_path(x, st, pl0), st) == 0.0
+    end
+
+    @tag :gpu
+    test "Metal 4 conv1d tree_parents read-only verify and strict in-place commit_conv1d_path" do
+      if metal4_enabled?() do
+        parents_list = [-1, 0, 1, 2, 0, 4, 5, 1, 7, 8, 9, 4, 11, 2, 13, 0]
+        parents = Nx.tensor(parents_list, type: :s32)
+
+        for type <- [{:bf, 16}, {:f, 16}, {:f, 32}],
+            {k, dil, act, use_bias?} <- [
+              {4, 1, :silu, true},
+              {4, 3, nil, false},
+              {1, 1, nil, true}
+            ] do
+          s_rows = (k - 1) * dil
+          x = aperiodic_tensor({2, 16, 48}, type, 1520 + k * 7 + dil, 0.25)
+          w = aperiodic_tensor({48, k}, type, 1530 + k * 7 + dil, 0.25)
+          bias = if use_bias?, do: aperiodic_tensor({48}, type, 1540 + k, 0.1), else: nil
+
+          st =
+            if s_rows == 0 do
+              Nx.from_binary(<<>>, type) |> Nx.reshape({2, 0, 48})
+            else
+              aperiodic_tensor({2, s_rows, 48}, type, 1550 + dil, 0.25)
+            end
+
+          ver_fun =
+            if use_bias? do
+              fn xv, wv, sv, bv, pv ->
+                NN.causal_depthwise_conv1d(xv, wv, sv,
+                  dilation: dil,
+                  activation: act,
+                  bias: bv,
+                  tree_parents: pv
+                )
+              end
+            else
+              fn xv, wv, sv, pv ->
+                NN.causal_depthwise_conv1d(xv, wv, sv,
+                  dilation: dil,
+                  activation: act,
+                  tree_parents: pv
+                )
+              end
+            end
+
+          ver_args = if use_bias?, do: [x, w, st, bias, parents], else: [x, w, st, parents]
+          c_ver = compile_m4(ver_fun, tmpls(ver_args))
+          st_g = to_gpu(st)
+          st_snap = Nx.backend_copy(st_g, Nx.BinaryBackend)
+
+          ver_gpu_args =
+            if use_bias?,
+              do: [to_gpu(x), to_gpu(w), st_g, to_gpu(bias), to_gpu(parents)],
+              else: [to_gpu(x), to_gpu(w), st_g, to_gpu(parents)]
+
+          y_gpu = apply(c_ver, ver_gpu_args)
+          y_ref = apply(ver_fun, ver_args)
+
+          # Read-only state must remain bit-for-bit untouched
+          assert max_abs_diff(st_g, st_snap) == 0.0
+          assert_allclose(y_gpu, y_ref, type)
+
+          # Verify every single tree node against sequential conv1d along its root-to-node path
+          for node <- [0, 3, 6, 10, 12, 14, 15] do
+            path = tree_path_to(parents_list, node)
+            x_seq = Nx.take(x, Nx.tensor(path, type: :s32), axis: 1)
+
+            seq_opts =
+              [dilation: dil, activation: act] ++ if(use_bias?, do: [bias: bias], else: [])
+
+            {y_seq, st_seq} = NN.causal_depthwise_conv1d(x_seq, w, st, seq_opts)
+            y_last = Nx.slice(y_seq, [0, length(path) - 1, 0], [2, 1, 48])
+            y_node = Nx.slice(Nx.backend_copy(y_gpu, Nx.BinaryBackend), [0, node, 0], [2, 1, 48])
+            assert_allclose(y_node, y_last, type)
+
+            if s_rows > 0 do
+              pl = pad_path_with_len(path, 16)
+              cm_fun = fn xv, sv, pv -> NN.commit_conv1d_path(xv, sv, pv) end
+              c_cm = compile_m4(cm_fun, [Nx.to_template(x), don_t(st), Nx.to_template(pl)])
+              st_cm_in = Nx.donatable(to_gpu(st))
+              addr = ptr_of(st_cm_in)
+              x_g = to_gpu(x)
+              pl_g = to_gpu(pl)
+              # Warmup already compiled; measure alloc_seq delta across commit execution
+              {:ok, m0} = GPU.memory_info()
+              st_cm_out = c_cm.(x_g, st_cm_in, pl_g)
+              {:ok, m1} = GPU.memory_info()
+              assert ptr_of(st_cm_out) == addr
+              assert m1.alloc_seq == m0.alloc_seq
+              assert max_abs_diff(st_cm_out, st_seq) == 0.0
+            end
+          end
+
+          # Zero-accept commit must be a bit-for-bit no-op
+          if s_rows > 0 do
+            pl0 = pad_path_with_len([], 16)
+            cm_fun = fn xv, sv, pv -> NN.commit_conv1d_path(xv, sv, pv) end
+            c_cm = compile_m4(cm_fun, [Nx.to_template(x), don_t(st), Nx.to_template(pl0)])
+            st_cm_in = Nx.donatable(to_gpu(st))
+            addr = ptr_of(st_cm_in)
+            st_cm_out = c_cm.(to_gpu(x), st_cm_in, to_gpu(pl0))
+            assert ptr_of(st_cm_out) == addr
+            assert max_abs_diff(st_cm_out, st) == 0.0
+          end
+        end
+      end
+    end
+
+    test "gated_delta verify_tree and commit_path match sequential recurrence on CPU fallback" do
+      parents_list = [-1, 0, 1, 2, 0, 4, 5, 1, 7, 8]
+      parents = Nx.tensor(parents_list, type: :s32)
+      m = length(parents_list)
+
+      q = aperiodic_tensor({1, m, 2, 32}, {:f, 32}, 1601, 0.2)
+      k = aperiodic_tensor({1, m, 2, 32}, {:f, 32}, 1602, 0.2)
+      v = aperiodic_tensor({1, m, 4, 16}, {:f, 32}, 1603, 0.2)
+
+      g =
+        Nx.tensor([for(i <- 0..(m - 1), do: [0.9, 0.0, 0.75, 0.5 - rem(i, 3) * 0.1])], type: :f32)
+
+      beta = aperiodic_tensor({1, m, 4}, {:f, 32}, 1604, 0.3) |> Nx.abs()
+      st = aperiodic_tensor({1, 4, 16, 32}, {:f, 32}, 1605, 0.2)
+
+      ver_fn = fn qv, kv, vv, gv, bv, sv, pv ->
+        Recurrence.gated_delta_verify_tree(qv, kv, vv, gv, bv, sv, pv, normalize_qk: true)
+      end
+
+      {y_cpu, dt_cpu, kt_cpu, gt_cpu} =
+        DarkFlameMaster.jit(ver_fn, device: :cpu).(q, k, v, g, beta, st, parents)
+
+      for node <- 0..(m - 1) do
+        path = tree_path_to(parents_list, node)
+        idx = Nx.tensor(path, type: :s32)
+
+        {y_seq, st_seq} =
+          Recurrence.gated_delta(
+            Nx.take(q, idx, axis: 1),
+            Nx.take(k, idx, axis: 1),
+            Nx.take(v, idx, axis: 1),
+            Nx.take(g, idx, axis: 1),
+            Nx.take(beta, idx, axis: 1),
+            st,
+            normalize_qk: true
+          )
+
+        y_last = Nx.slice(y_seq, [0, length(path) - 1, 0, 0], [1, 1, 4, 16])
+        y_node = Nx.slice(y_cpu, [0, node, 0, 0], [1, 1, 4, 16])
+        assert max_abs_diff(y_node, y_last) <= 1.0e-6
+
+        pl = pad_path_with_len(path, 16)
+        cm_fn = fn kt, dt, gt, p, s -> Recurrence.gated_delta_commit_path(kt, dt, gt, p, s) end
+        st_cm = DarkFlameMaster.jit(cm_fn, device: :cpu).(kt_cpu, dt_cpu, gt_cpu, pl, st)
+        assert max_abs_diff(st_cm, st_seq) <= 1.0e-6
+      end
+    end
+
+    @tag :gpu
+    test "Metal 4 gated_delta verify_tree (read-only) and commit_path (strict in-place) match sequential parity" do
+      if metal4_enabled?() do
+        parents16 = [-1, 0, 1, 2, 0, 4, 5, 1, 7, 8, 9, 4, 11, 2, 13, 0]
+
+        configs = [
+          {{:bf, 16}, 1, 16, 2, 4, 128, 19, true, :from_ab, parents16},
+          {{:f, 16}, 1, 16, 2, 4, 128, 32, true, :from_ab, parents16},
+          {{:f, 32}, 1, 16, 2, 4, 128, 19, true, :from_ab, parents16},
+          {{:bf, 16}, 1, 16, 2, 4, 64, 12, false, :direct, parents16},
+          {{:f, 32}, 1, 16, 1, 2, 256, 8, true, :direct, parents16}
+        ]
+
+        for {type, b, m, hk, hv, dk, dv, norm_qk?, mode, p_list} <- configs do
+          parents = Nx.tensor(p_list, type: :s32)
+          q = aperiodic_tensor({b, m, hk, dk}, type, 1610 + dk, 0.15)
+          k = aperiodic_tensor({b, m, hk, dk}, type, 1620 + dk, 0.15)
+          v = aperiodic_tensor({b, m, hv, dv}, type, 1630 + dv, 0.15)
+          st = aperiodic_tensor({b, hv, dv, dk}, {:f, 32}, 1640 + dk, 0.1)
+
+          {ver_fun, ver_args, seq_step_fn, seq_step_gpu_fn} =
+            case mode do
+              :direct ->
+                # Include explicit g == 0.0 on head 1 to prove zero-division safety
+                g_vals =
+                  for _bi <- 0..(b - 1) do
+                    for mi <- 0..(m - 1) do
+                      for hi <- 0..(hv - 1) do
+                        if hi == 1 and rem(mi, 2) == 1,
+                          do: 0.0,
+                          else: 0.85 - rem(mi + hi, 4) * 0.12
+                      end
+                    end
+                  end
+
+                g = Nx.tensor(g_vals, type: :f32)
+                beta = aperiodic_tensor({b, m, hv}, type, 1650 + dk, 0.25) |> Nx.abs()
+
+                vf = fn qv, kv, vv, gv, bv, sv, pv ->
+                  Recurrence.gated_delta_verify_tree(qv, kv, vv, gv, bv, sv, pv,
+                    normalize_qk: norm_qk?
+                  )
+                end
+
+                sf = fn path_idx, st_in ->
+                  Recurrence.gated_delta(
+                    Nx.take(q, path_idx, axis: 1),
+                    Nx.take(k, path_idx, axis: 1),
+                    Nx.take(v, path_idx, axis: 1),
+                    Nx.take(g, path_idx, axis: 1),
+                    Nx.take(beta, path_idx, axis: 1),
+                    st_in,
+                    normalize_qk: norm_qk?
+                  )
+                end
+
+                sf_gpu = fn path_idx, st_in ->
+                  qs = Nx.take(q, path_idx, axis: 1)
+                  ks = Nx.take(k, path_idx, axis: 1)
+                  vs = Nx.take(v, path_idx, axis: 1)
+                  gs = Nx.take(g, path_idx, axis: 1)
+                  bs = Nx.take(beta, path_idx, axis: 1)
+
+                  f = fn qv, kv, vv, gv, bv, sv ->
+                    Recurrence.gated_delta(qv, kv, vv, gv, bv, sv, normalize_qk: norm_qk?)
+                  end
+
+                  compile_m4(f, tmpls([qs, ks, vs, gs, bs, st_in])).(
+                    to_gpu(qs),
+                    to_gpu(ks),
+                    to_gpu(vs),
+                    to_gpu(gs),
+                    to_gpu(bs),
+                    to_gpu(st_in)
+                  )
+                end
+
+                {vf, [q, k, v, g, beta, st, parents], sf, sf_gpu}
+
+              :from_ab ->
+                a = aperiodic_tensor({b, m, hv}, type, 1660 + dk, 0.3)
+                b_in = aperiodic_tensor({b, m, hv}, type, 1670 + dk, 0.3)
+                a_log = aperiodic_tensor({hv}, {:f, 32}, 1680 + hv, 0.2)
+                dt_bias = aperiodic_tensor({hv}, type, 1690 + hv, 0.2)
+
+                vf = fn qv, kv, vv, av, bv, al, dt, sv, pv ->
+                  Recurrence.gated_delta_from_ab_verify_tree(
+                    qv,
+                    kv,
+                    vv,
+                    av,
+                    bv,
+                    al,
+                    dt,
+                    sv,
+                    pv,
+                    normalize_qk: norm_qk?
+                  )
+                end
+
+                sf = fn path_idx, st_in ->
+                  Recurrence.gated_delta_from_ab(
+                    Nx.take(q, path_idx, axis: 1),
+                    Nx.take(k, path_idx, axis: 1),
+                    Nx.take(v, path_idx, axis: 1),
+                    Nx.take(a, path_idx, axis: 1),
+                    Nx.take(b_in, path_idx, axis: 1),
+                    a_log,
+                    dt_bias,
+                    st_in,
+                    normalize_qk: norm_qk?
+                  )
+                end
+
+                sf_gpu = fn path_idx, st_in ->
+                  qs = Nx.take(q, path_idx, axis: 1)
+                  ks = Nx.take(k, path_idx, axis: 1)
+                  vs = Nx.take(v, path_idx, axis: 1)
+                  as = Nx.take(a, path_idx, axis: 1)
+                  bs = Nx.take(b_in, path_idx, axis: 1)
+
+                  f = fn qv, kv, vv, av, bv, al, dt, sv ->
+                    Recurrence.gated_delta_from_ab(qv, kv, vv, av, bv, al, dt, sv,
+                      normalize_qk: norm_qk?
+                    )
+                  end
+
+                  compile_m4(f, tmpls([qs, ks, vs, as, bs, a_log, dt_bias, st_in])).(
+                    to_gpu(qs),
+                    to_gpu(ks),
+                    to_gpu(vs),
+                    to_gpu(as),
+                    to_gpu(bs),
+                    to_gpu(a_log),
+                    to_gpu(dt_bias),
+                    to_gpu(st_in)
+                  )
+                end
+
+                {vf, [q, k, v, a, b_in, a_log, dt_bias, st, parents], sf, sf_gpu}
+            end
+
+          c_ver = compile_m4(ver_fun, tmpls(ver_args))
+          st_idx_in_args = length(ver_args) - 2
+          gpu_args = gpu_list(ver_args)
+          st_g = Enum.at(gpu_args, st_idx_in_args)
+          st_snap = Nx.backend_copy(st_g, Nx.BinaryBackend)
+
+          {y_gpu, dt_gpu, kt_gpu, gt_gpu} = apply(c_ver, gpu_args)
+          # Read-only state MUST be bit-for-bit untouched
+          assert max_abs_diff(st_g, st_snap) == 0.0
+
+          y_host = Nx.backend_copy(y_gpu, Nx.BinaryBackend)
+          y_tol = if(type == {:f, 32}, do: 1.0e-6, else: 1.0e-4)
+
+          cm_fun = fn kt, dt, gt, pl, s ->
+            Recurrence.gated_delta_commit_path(kt, dt, gt, pl, s)
+          end
+
+          pl_tmpl = Nx.template({1 + 16}, :s32)
+
+          c_cm =
+            compile_m4(cm_fun, [
+              Nx.to_template(kt_gpu),
+              Nx.to_template(dt_gpu),
+              Nx.to_template(gt_gpu),
+              pl_tmpl,
+              don_t(st)
+            ])
+
+          for node <- 0..(m - 1) do
+            path = tree_path_to(p_list, node)
+            path_idx = Nx.tensor(path, type: :s32)
+            {y_seq_cpu, st_seq_cpu} = seq_step_fn.(path_idx, st)
+            y_last_cpu = Nx.slice(y_seq_cpu, [0, length(path) - 1, 0, 0], [b, 1, hv, dv])
+            y_node = Nx.slice(y_host, [0, node, 0, 0], [b, 1, hv, dv])
+            assert_allclose(y_node, y_last_cpu, type)
+
+            if node in [0, 3, 6, 10, 12, 15] do
+              {y_seq_gpu, st_seq_gpu} = seq_step_gpu_fn.(path_idx, st)
+
+              y_last_gpu =
+                Nx.slice(
+                  Nx.backend_copy(y_seq_gpu, Nx.BinaryBackend),
+                  [0, length(path) - 1, 0, 0],
+                  [b, 1, hv, dv]
+                )
+
+              assert max_abs_diff(y_node, y_last_gpu) <= y_tol
+
+              pl = pad_path_with_len(path, 16)
+              pl_g = to_gpu(pl)
+              st_in_g = Nx.donatable(to_gpu(st))
+              addr = ptr_of(st_in_g)
+              {:ok, m0} = GPU.memory_info()
+              st_cm = c_cm.(kt_gpu, dt_gpu, gt_gpu, pl_g, st_in_g)
+              {:ok, m1} = GPU.memory_info()
+              assert ptr_of(st_cm) == addr
+              assert m1.alloc_seq == m0.alloc_seq
+              assert max_abs_diff(st_cm, st_seq_gpu) <= 1.0e-5
+              assert_allclose(st_cm, st_seq_cpu, type)
+            end
+          end
+
+          # Zero-accept commit is an exact no-op
+          pl0_g = to_gpu(pad_path_with_len([], 16))
+          st0_in = Nx.donatable(to_gpu(st))
+          addr0 = ptr_of(st0_in)
+          st0_out = c_cm.(kt_gpu, dt_gpu, gt_gpu, pl0_g, st0_in)
+          assert ptr_of(st0_out) == addr0
+          assert max_abs_diff(st0_out, st) == 0.0
+        end
+
+        # M = 32 edge case (exercises bf16 SM_K_CAP=32 fast path AND f32 M > 16 general path)
+        parents32 = [
+          -1 | Enum.map(1..31, fn i -> if rem(i, 5) == 0, do: div(i, 5) - 1, else: i - 1 end)
+        ]
+
+        p32 = Nx.tensor(parents32, type: :s32)
+
+        for type <- [{:bf, 16}, {:f, 32}] do
+          q = aperiodic_tensor({1, 32, 2, 128}, type, 1701, 0.1)
+          k = aperiodic_tensor({1, 32, 2, 128}, type, 1702, 0.1)
+          v = aperiodic_tensor({1, 32, 4, 16}, type, 1703, 0.1)
+          g = Nx.broadcast(Nx.tensor(0.85, type: :f32), {1, 32, 4})
+          beta = Nx.broadcast(Nx.tensor(0.25, type: type), {1, 32, 4})
+          st = aperiodic_tensor({1, 4, 16, 128}, {:f, 32}, 1704, 0.1)
+
+          vf = fn qv, kv, vv, gv, bv, sv, pv ->
+            Recurrence.gated_delta_verify_tree(qv, kv, vv, gv, bv, sv, pv, normalize_qk: true)
+          end
+
+          {y_g, dt_g, kt_g, gt_g} =
+            compile_m4(vf, tmpls([q, k, v, g, beta, st, p32])).(
+              to_gpu(q),
+              to_gpu(k),
+              to_gpu(v),
+              to_gpu(g),
+              to_gpu(beta),
+              to_gpu(st),
+              to_gpu(p32)
+            )
+
+          path = tree_path_to(parents32, 31)
+          idx = Nx.tensor(path, type: :s32)
+
+          {y_seq_gpu, st_seq_gpu} =
+            compile_m4(
+              fn qv, kv, vv, gv, bv, sv ->
+                Recurrence.gated_delta(qv, kv, vv, gv, bv, sv, normalize_qk: true)
+              end,
+              tmpls([
+                Nx.take(q, idx, axis: 1),
+                Nx.take(k, idx, axis: 1),
+                Nx.take(v, idx, axis: 1),
+                Nx.take(g, idx, axis: 1),
+                Nx.take(beta, idx, axis: 1),
+                st
+              ])
+            ).(
+              to_gpu(Nx.take(q, idx, axis: 1)),
+              to_gpu(Nx.take(k, idx, axis: 1)),
+              to_gpu(Nx.take(v, idx, axis: 1)),
+              to_gpu(Nx.take(g, idx, axis: 1)),
+              to_gpu(Nx.take(beta, idx, axis: 1)),
+              to_gpu(st)
+            )
+
+          y_last =
+            Nx.slice(
+              Nx.backend_copy(y_seq_gpu, Nx.BinaryBackend),
+              [0, length(path) - 1, 0, 0],
+              [1, 1, 4, 16]
+            )
+
+          y_node = Nx.slice(Nx.backend_copy(y_g, Nx.BinaryBackend), [0, 31, 0, 0], [1, 1, 4, 16])
+          assert max_abs_diff(y_node, y_last) <= if(type == {:f, 32}, do: 1.0e-6, else: 1.0e-4)
+
+          pl = pad_path_with_len(path, 32)
+          cm = fn kt, dt, gt, p, s -> Recurrence.gated_delta_commit_path(kt, dt, gt, p, s) end
+
+          st_cm =
+            compile_m4(cm, [
+              Nx.to_template(kt_g),
+              Nx.to_template(dt_g),
+              Nx.to_template(gt_g),
+              Nx.to_template(pl),
+              don_t(st)
+            ]).(kt_g, dt_g, gt_g, to_gpu(pl), Nx.donatable(to_gpu(st)))
+
+          assert max_abs_diff(st_cm, st_seq_gpu) <= 1.0e-5
+        end
+      end
+    end
+  end
 end
