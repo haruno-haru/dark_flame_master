@@ -966,11 +966,12 @@ defmodule DarkFlameMaster.Codegen.CPU.Reduce do
        ] ++
        win_lines ++
        [
-         "            var _v = #{in_elem} if _in_b else _init_in_#{st.id}",
-         "            if _w == 0 or _v #{cmp_op} _best_val:",
-         "                _best_val = _v",
-         "                _best_flat = _flat",
-         "                _best_in_b = _in_b",
+         "            if _in_b:",
+         "                var _v = #{in_elem}",
+         "                if not _best_in_b or _v #{cmp_op} _best_val:",
+         "                    _best_val = _v",
+         "                    _best_flat = _flat",
+         "                    _best_in_b = True",
          "        if _best_in_b:",
          wscat_add
        ])

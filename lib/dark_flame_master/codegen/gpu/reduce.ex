@@ -1271,11 +1271,12 @@ defmodule DarkFlameMaster.Codegen.GPU.Reduce do
              ] ++
              win_lines ++
              [
-               "            var _v = #{in_elem} if _in_b else _init_in",
-               "            if _w == 0 or _v #{cmp_op} _best_val:",
-               "                _best_val = _v",
-               "                _best_flat = _flat",
-               "                _best_in_b = _in_b",
+               "            if _in_b:",
+               "                var _v = #{in_elem}",
+               "                if not _best_in_b or _v #{cmp_op} _best_val:",
+               "                    _best_val = _v",
+               "                    _best_flat = _flat",
+               "                    _best_in_b = True",
                "        if _best_in_b:",
                "            _ = Atomic.fetch_add(b_out.unsafe_offset(_best_flat), #{atomic_src_val})"
              ])
@@ -1324,11 +1325,12 @@ defmodule DarkFlameMaster.Codegen.GPU.Reduce do
              ] ++
              win_lines ++
              [
-               "                var _v = #{in_elem} if _in_b else _init_in",
-               "                if _w == 0 or _v #{cmp_op} _best_val:",
-               "                    _best_val = _v",
-               "                    _best_flat = _flat",
-               "                    _best_in_b = _in_b",
+               "                if _in_b:",
+               "                    var _v = #{in_elem}",
+               "                    if not _best_in_b or _v #{cmp_op} _best_val:",
+               "                        _best_val = _v",
+               "                        _best_flat = _flat",
+               "                        _best_in_b = True",
                "            if _best_in_b:",
                wscat_add
              ])

@@ -279,7 +279,7 @@ defmodule DarkFlameMaster.Codegen.Ops do
   end
 
   defp node_math_imports(%{op: op, type: type}, _all_nodes, _target)
-       when op in [:max, :min, :sign] do
+       when op in [:max, :min, :clip, :sign] do
     if Types.float_type?(type), do: ["isnan"], else: []
   end
 
@@ -631,6 +631,9 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
   defp node_helpers(%{op: :min, type: t}, _all_nodes),
     do: if(Types.float_type?(t), do: [:fmin], else: [])
+
+  defp node_helpers(%{op: :clip, type: t}, _all_nodes),
+    do: if(Types.float_type?(t), do: [:fmax, :fmin], else: [])
 
   defp node_helpers(%{op: :sign, type: t}, _all_nodes),
     do: if(Types.float_type?(t), do: [:fsign], else: [])
@@ -2361,7 +2364,12 @@ defmodule DarkFlameMaster.Codegen.Ops do
 
       :clip ->
         [x, lo, hi] = node.args
-        wrap_out.("min(max(#{c_ref.(x)}, #{c_ref.(lo)}), #{c_ref.(hi)})")
+
+        if Types.float_type?(node.type) do
+          wrap_out.("_dfm_fmin(_dfm_fmax(#{c_ref.(x)}, #{c_ref.(lo)}), #{c_ref.(hi)})")
+        else
+          wrap_out.("min(max(#{c_ref.(x)}, #{c_ref.(lo)}), #{c_ref.(hi)})")
+        end
 
       other ->
         raise ArgumentError, "unsupported fused op in Mojo codegen: #{inspect(other)} (#{scalar})"
