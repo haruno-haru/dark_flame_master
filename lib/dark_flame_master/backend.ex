@@ -715,6 +715,28 @@ defmodule DarkFlameMaster.Backend do
     run_eager_cumulative_scan(:max, axis, rev, spec, output, tensor, fun)
   end
 
+  def block(%Nx.Block.AllClose{} = spec, _output, [a, b], fun) do
+    {device, device_id} = infer_target([a, b])
+
+    if device == :gpu and Types.int_type?(a.type) and Types.int_type?(b.type) and
+         metal_gpu?(device_id) do
+      a_cpu = Nx.backend_copy(%{a | donatable?: false}, {__MODULE__, device: :cpu})
+      b_cpu = Nx.backend_copy(%{b | donatable?: false}, {__MODULE__, device: :cpu})
+
+      result =
+        Nx.with_default_backend({__MODULE__, device: :cpu}, fn ->
+          fun.(spec, a_cpu, b_cpu)
+        end)
+
+      result
+      |> Nx.backend_copy({__MODULE__, device: :gpu, device_id: device_id})
+      |> clear_donatable_deep()
+    else
+      safe_args = clear_donatable_deep([a, b])
+      apply(fun, [spec | safe_args]) |> clear_donatable_deep()
+    end
+  end
+
   def block(struct, _output, args, fun) do
     safe_args = clear_donatable_deep(args)
     apply(fun, [struct | safe_args]) |> clear_donatable_deep()
@@ -729,6 +751,13 @@ defmodule DarkFlameMaster.Backend do
   end
 
   defp resolve_linalg_eps(eps, _type), do: eps * 1.0
+
+  defp metal_gpu?(device_id) do
+    case Coordinator.runtime_get({GPU, :device_api, device_id || 0}) do
+      {:ok, api} -> api == "metal"
+      :miss -> match?({:unix, :darwin}, :os.type())
+    end
+  end
 
   defp run_eager_cumulative_scan(scan_op, axis, rev, spec, %T{} = out, %T{} = tensor, fun) do
     {device, _device_id} = target = infer_target([tensor])

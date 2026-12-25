@@ -3,7 +3,7 @@ defmodule DarkFlameMaster.Graph.Lower do
 
   alias DarkFlameMaster.Graph.Ops, as: GraphOps
   alias DarkFlameMaster.Graph.Verify
-  alias DarkFlameMaster.{CustomKernel, Quantization, Types}
+  alias DarkFlameMaster.{Coordinator, CustomKernel, GPU, Quantization, Types}
   alias Nx.Defn.{Composite, Expr}
 
   @unary_ops GraphOps.unary_ops()
@@ -1171,6 +1171,22 @@ defmodule DarkFlameMaster.Graph.Lower do
           )
         else
           lower_inlined_block_body(traced_res, arg_ids, eid, state)
+        end
+
+      %Nx.Block.AllClose{} = spec ->
+        case in_args do
+          [a_in, b_in] ->
+            if state.target == :gpu and Types.int_type?(a_in.type) and
+                 Types.int_type?(b_in.type) and is_number(spec.atol) and is_number(spec.rtol) and
+                 metal_gpu?() do
+              alt_res = build_metal_int_all_close_expr(a_in, b_in, t.shape, spec)
+              lower_inlined_block_body(alt_res, arg_ids, eid, state)
+            else
+              lower_inlined_block_body(traced_res, arg_ids, eid, state)
+            end
+
+          _ ->
+            lower_inlined_block_body(traced_res, arg_ids, eid, state)
         end
 
       _other_nx_block ->
@@ -2412,4 +2428,72 @@ defmodule DarkFlameMaster.Graph.Lower do
   end
 
   defp resolve_linalg_eps(eps, _type), do: eps * 1.0
+
+  defp metal_gpu? do
+    case Coordinator.runtime_get({GPU, :device_api, 0}) do
+      {:ok, api} -> api == "metal"
+      :miss -> match?({:unix, :darwin}, :os.type())
+    end
+  end
+
+  defp build_metal_int_all_close_expr(a_in, b_in, out_shape, spec) do
+    pa = Expr.parameter(nil, a_in.type, a_in.shape, 0)
+    pb = Expr.parameter(nil, b_in.type, b_in.shape, 1)
+
+    {dist_u64, abs_b_u64} =
+      case {a_in.type, b_in.type} do
+        {{:u, _}, {:u, _}} ->
+          au = Nx.as_type(pa, :u64)
+          bu = Nx.as_type(pb, :u64)
+          {Nx.subtract(Nx.max(au, bu), Nx.min(au, bu)), bu}
+
+        _ ->
+          as = Nx.as_type(pa, :s64)
+          bs = Nx.as_type(pb, :s64)
+          hi = Nx.max(as, bs)
+          lo = Nx.min(as, bs)
+          dist = Nx.subtract(Nx.bitcast(hi, :u64), Nx.bitcast(lo, :u64))
+          zero_s64 = Nx.tensor(0, type: :s64, backend: Expr)
+          zero_u64 = Nx.tensor(0, type: :u64, backend: Expr)
+          bs_u64 = Nx.bitcast(bs, :u64)
+          abs_b = Nx.select(Nx.less(bs, zero_s64), Nx.subtract(zero_u64, bs_u64), bs_u64)
+          {dist, abs_b}
+      end
+
+    atol = spec.atol * 1.0
+    rtol = spec.rtol * 1.0
+
+    finite_entries =
+      if rtol == 0.0 do
+        cond do
+          atol < 0.0 ->
+            Nx.broadcast(Nx.tensor(0, type: :u8, backend: Expr), dist_u64.shape)
+
+          atol >= 18_446_744_073_709_551_615.0 ->
+            Nx.broadcast(Nx.tensor(1, type: :u8, backend: Expr), dist_u64.shape)
+
+          true ->
+            max_d = Nx.tensor(trunc(Float.floor(atol)), type: :u64, backend: Expr)
+            Nx.less_equal(dist_u64, max_d)
+        end
+      else
+        tol =
+          Nx.add(
+            Nx.tensor(atol, type: :f32, backend: Expr),
+            Nx.multiply(Nx.tensor(rtol, type: :f32, backend: Expr), Nx.as_type(abs_b_u64, :f32))
+          )
+
+        Nx.less_equal(Nx.as_type(dist_u64, :f32), tol)
+      end
+
+    kept_rank = tuple_size(out_shape)
+    entry_rank = tuple_size(finite_entries.shape)
+
+    if kept_rank < entry_rank do
+      axes = Enum.to_list(kept_rank..(entry_rank - 1)//1)
+      Nx.all(finite_entries, axes: axes)
+    else
+      finite_entries
+    end
+  end
 end
