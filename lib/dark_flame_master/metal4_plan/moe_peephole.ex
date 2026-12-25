@@ -79,11 +79,18 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
   end
 
   defp eligible_moe_glu_gather?(q, fctx) do
+    m_ok? =
+      if SymDim.static_int?(q.m_lhs) do
+        q.m_lhs >= 1 and (q.m_lhs <= 8 or (SymDim.static_int?(q.e) and q.e <= 1024))
+      else
+        SymDim.static_int?(q.e) and q.e <= 1024
+      end
+
     q.x_mode == :broadcast_t and
       q.type in [{:bf, 16}, {:f, 16}] and
-      SymDim.static_int?(q.m_lhs) and q.m_lhs >= 1 and q.m_lhs <= 8 and
+      m_ok? and
       SymDim.static_int?(q.t_dim) and q.t_dim >= 1 and
-      SymDim.static_eq?(q.pairs, q.m_lhs * q.t_dim) and
+      q.pairs == SymDim.mul(q.m_lhs, q.t_dim) and
       SymDim.static_int?(q.e) and q.e > 0 and
       SymDim.static_int?(q.n) and q.n > 0 and
       SymDim.static_int?(q.k) and q.k > 0 and rem(q.k, 64) == 0 and
@@ -97,7 +104,7 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
          {p_idx, q} <- Map.get(gqmms, src_root),
          true <- p_idx < c_idx and not MapSet.member?(drop, p_idx),
          true <- sw.type == q.type,
-         true <- SymDim.static_eq?(sw.rows, q.pairs),
+         true <- sw.rows == q.pairs,
          true <- SymDim.static_int?(sw.src_last) and sw.src_last == q.n,
          true <- SymDim.static_int?(sw.dst_last) and sw.dst_last > 0,
          true <-
@@ -111,6 +118,7 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
       fused =
         {:gather_qmm_glu,
          %{
+           id: q.id,
            type: q.type,
            x_id: q.x_id,
            gate_w_id: q.w_id,
@@ -123,6 +131,7 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
            out_id: sw.out_id,
            m: q.m_lhs,
            k_top: q.t_dim,
+           pairs: q.pairs,
            e: q.e,
            n: sw.dst_last,
            k: q.k,
@@ -269,7 +278,7 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
          true <-
            Lower.resolve_alias_chain(gq.rhs_idx_id, fctx.aliases) ==
              Lower.resolve_alias_chain(uq.rhs_idx_id, fctx.aliases),
-         true <- SymDim.static_eq?(total_elems, gq.pairs * gq.n),
+         true <- total_elems == SymDim.mul(gq.pairs, gq.n),
          read_ids <- [
            gq.x_id,
            gq.w_id,
@@ -285,6 +294,7 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
       fused =
         {:gather_qmm_glu,
          %{
+           id: gq.id,
            type: gq.type,
            x_id: gq.x_id,
            gate_w_id: gq.w_id,
@@ -297,6 +307,7 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
            out_id: out_id,
            m: gq.m_lhs,
            k_top: gq.t_dim,
+           pairs: gq.pairs,
            e: gq.e,
            n: gq.n,
            k: gq.k,
@@ -428,35 +439,51 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
   ## Shared GPU Routing Plan Attachment for MoE Prefill (1 Sort Reused Across Gate/Up/Down)
 
   def attach_moe_route_plans(ops, input_slots, output_primary, aliases, donated_by_out) do
-    has_gather? = Enum.any?(ops, &match?({:gather_qmm, _}, &1))
+    has_gather? =
+      Enum.any?(ops, fn op ->
+        match?({:gather_qmm, _}, op) or match?({:gather_qmm_glu, _}, op)
+      end)
 
     if not has_gather? do
       ops
     else
       fctx = Peephole.build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
 
-      # Group gather_qmm ops sharing the same rhs_indices root/offset, dtype, E, and pairs
-      # whenever no intervening op overwrites the rhs_indices buffer.
+      # Group gather_qmm and gather_qmm_glu ops sharing the same rhs_indices root/offset,
+      # dtype, E, and pairs whenever no intervening op overwrites the rhs_indices buffer.
       {groups_rev, _active_by_key} =
         ops
         |> Enum.with_index()
         |> Enum.reduce({[], %{}}, fn {op, idx}, {groups, active} ->
-          case op do
-            {:gather_qmm, q} ->
-              {rhs_root, rhs_off} = Lower.resolve_alias_chain(q.rhs_idx_id, aliases)
-              key = {rhs_root, rhs_off, q.rhs_idx_is_s32?, q.e, q.pairs}
+          route_info =
+            case op do
+              {:gather_qmm, q} ->
+                {:ok, q.id, q.rhs_idx_id, q.rhs_idx_is_s32?, q.e, q.pairs,
+                 if(q.x_mode == :broadcast_t, do: q.t_dim, else: nil)}
+
+              {:gather_qmm_glu, g} ->
+                {:ok, g.id, g.rhs_idx_id, g.idx_is_s32?, g.e, g.pairs, g.k_top}
+
+              _ ->
+                :none
+            end
+
+          case route_info do
+            {:ok, op_id, rhs_idx_id, idx_is_s32?, e, pairs, t_dim} ->
+              {rhs_root, rhs_off} = Lower.resolve_alias_chain(rhs_idx_id, aliases)
+              key = {rhs_root, rhs_off, idx_is_s32?, e, pairs}
 
               case Map.get(active, key) do
                 {g_idx, last_op_idx} ->
-                  if Peephole.no_intervening_writes?(ops, last_op_idx, idx, [q.rhs_idx_id], fctx) do
+                  if Peephole.no_intervening_writes?(ops, last_op_idx, idx, [rhs_idx_id], fctx) do
                     updated =
                       List.update_at(groups, length(groups) - 1 - g_idx, fn g ->
                         %{
                           g
                           | indices: g.indices ++ [idx],
                             t_dims:
-                              if(q.x_mode == :broadcast_t and q.t_dim not in g.t_dims,
-                                do: g.t_dims ++ [q.t_dim],
+                              if(t_dim != nil and t_dim not in g.t_dims,
+                                do: g.t_dims ++ [t_dim],
                                 else: g.t_dims
                               )
                         }
@@ -465,14 +492,14 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
                     {updated, Map.put(active, key, {g_idx, idx})}
                   else
                     g_new = %{
-                      route_id: q.id,
+                      route_id: op_id,
                       first_idx: idx,
                       indices: [idx],
-                      rhs_idx_id: q.rhs_idx_id,
-                      rhs_idx_is_s32?: q.rhs_idx_is_s32?,
-                      e: q.e,
-                      pairs: q.pairs,
-                      t_dims: if(q.x_mode == :broadcast_t, do: [q.t_dim], else: []),
+                      rhs_idx_id: rhs_idx_id,
+                      rhs_idx_is_s32?: idx_is_s32?,
+                      e: e,
+                      pairs: pairs,
+                      t_dims: if(t_dim != nil, do: [t_dim], else: []),
                       bm: 32
                     }
 
@@ -482,14 +509,14 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
 
                 nil ->
                   g_new = %{
-                    route_id: q.id,
+                    route_id: op_id,
                     first_idx: idx,
                     indices: [idx],
-                    rhs_idx_id: q.rhs_idx_id,
-                    rhs_idx_is_s32?: q.rhs_idx_is_s32?,
-                    e: q.e,
-                    pairs: q.pairs,
-                    t_dims: if(q.x_mode == :broadcast_t, do: [q.t_dim], else: []),
+                    rhs_idx_id: rhs_idx_id,
+                    rhs_idx_is_s32?: idx_is_s32?,
+                    e: e,
+                    pairs: pairs,
+                    t_dims: if(t_dim != nil, do: [t_dim], else: []),
                     bm: 32
                   }
 
@@ -497,7 +524,7 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
                   {[g_new | groups], Map.put(active, key, {new_g_idx, idx})}
               end
 
-            _ ->
+            :none ->
               {groups, active}
           end
         end)
@@ -531,6 +558,9 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
           case {op, Map.get(route_id_by_idx, idx)} do
             {{:gather_qmm, q}, rid} when rid != nil ->
               {:gather_qmm, Map.put(q, :route_id, rid)}
+
+            {{:gather_qmm_glu, g}, rid} when rid != nil ->
+              {:gather_qmm_glu, Map.put(g, :route_id, rid)}
 
             _ ->
               op

@@ -48,6 +48,7 @@ typedef enum {
     M4_FAM_GATHER_QMM_COMBINE,
     M4_FAM_MOE_ROUTE_PLAN,
     M4_FAM_GATHER_QMM_EXPERT,
+    M4_FAM_GATHER_QMM_EXPERT_GLU,
     M4_FAM_QKV_POST_EX,
     M4_FAM_FLASH_DECODE_GQA,
     M4_FAM_FLASH_DECODE_GQA_COMBINE,
@@ -595,6 +596,14 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.params_len = sizeof(M4GatherQmmExpertParams);
             m.elem_bytes = 2u;
             m.write_mask = (uint16_t)(1u << 8);
+            return m;
+        case DFM_M4_K_GATHER_QMM_W4G64_EXPERT_GLU_BF16:
+        case DFM_M4_K_GATHER_QMM_W4G64_EXPERT_GLU_F16:
+            m.family = M4_FAM_GATHER_QMM_EXPERT_GLU;
+            m.nargs = 11u;
+            m.params_len = sizeof(M4GatherQmmExpertGluParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 10);
             return m;
         case DFM_M4_K_QKV_POST_EX_BF16:
         case DFM_M4_K_QKV_POST_EX_F16:

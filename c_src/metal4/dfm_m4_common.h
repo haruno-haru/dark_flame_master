@@ -399,6 +399,23 @@ struct GatherQmmExpertParams {
     uint pad0;
 };
 
+struct GatherQmmExpertGluParams {
+    uint M;
+    uint K_top;
+    uint E;
+    uint N;
+    uint K;
+    uint w_rows;
+    uint gate_off;
+    uint up_off;
+    uint has_bias;
+    uint is_paired;       /* 0: stacked single weight, 1: separate gate/up weights */
+    uint flags;           /* bit0: silu_on_up, bit1: round_step */
+    uint bm;              /* 16 or 32 */
+    uint max_tiles;
+    uint pad0;
+};
+
 struct QkvPostExParams {
     uint B;
     uint T;

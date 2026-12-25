@@ -535,24 +535,43 @@ static int32_t dfm_m4_validate_plan_internal(
             );
             if (rc != DFM_M4_OK) break;
 
-            if (eff_meta.family == M4_FAM_GATHER_QMM_EXPERT) {
-                /* Prove args 4..6 were produced by a live matching MOE_ROUTE_PLAN so full_wmask bit 8 is sound. */
-                M4GatherQmmExpertParams ep;
-                memcpy(&ep, cmd.params, sizeof(ep));
+            if (eff_meta.family == M4_FAM_GATHER_QMM_EXPERT ||
+                eff_meta.family == M4_FAM_GATHER_QMM_EXPERT_GLU) {
+                /* Prove sorted_pairs/tile_desc/num_tiles came from a live matching MOE_ROUTE_PLAN so full_wmask is sound. */
+                uint32_t rt_pairs = 0u, rt_E = 0u, rt_bm = 0u, rt_max_tiles = 0u;
+                uint8_t sp_i = 4u, td_i = 5u, nt_i = 6u;
+                if (eff_meta.family == M4_FAM_GATHER_QMM_EXPERT) {
+                    M4GatherQmmExpertParams ep;
+                    memcpy(&ep, cmd.params, sizeof(ep));
+                    rt_pairs = ep.pairs;
+                    rt_E = ep.E;
+                    rt_bm = ep.bm;
+                    rt_max_tiles = ep.max_tiles;
+                } else {
+                    M4GatherQmmExpertGluParams gp;
+                    memcpy(&gp, cmd.params, sizeof(gp));
+                    rt_pairs = gp.M * gp.K_top;
+                    rt_E = gp.E;
+                    rt_bm = gp.bm;
+                    rt_max_tiles = gp.max_tiles;
+                    sp_i = 7u;
+                    td_i = 8u;
+                    nt_i = 9u;
+                }
                 int route_ok = 0;
                 for (uint32_t ri = 0u; ri < num_route_plans; ri++) {
                     const M4MoeRouteTrack *tr = &route_plans[ri];
-                    if (tr->pairs == ep.pairs && tr->E == ep.E && tr->bm == ep.bm &&
-                        tr->max_tiles == ep.max_tiles &&
-                        tr->sp_arg.mtl_buf == rargs[4].mtl_buf &&
-                        tr->sp_arg.abs_offset == rargs[4].abs_offset &&
-                        tr->sp_arg.length == rargs[4].length &&
-                        tr->td_arg.mtl_buf == rargs[5].mtl_buf &&
-                        tr->td_arg.abs_offset == rargs[5].abs_offset &&
-                        tr->td_arg.length == rargs[5].length &&
-                        tr->nt_arg.mtl_buf == rargs[6].mtl_buf &&
-                        tr->nt_arg.abs_offset == rargs[6].abs_offset &&
-                        tr->nt_arg.length == rargs[6].length) {
+                    if (tr->pairs == rt_pairs && tr->E == rt_E && tr->bm == rt_bm &&
+                        tr->max_tiles == rt_max_tiles &&
+                        tr->sp_arg.mtl_buf == rargs[sp_i].mtl_buf &&
+                        tr->sp_arg.abs_offset == rargs[sp_i].abs_offset &&
+                        tr->sp_arg.length == rargs[sp_i].length &&
+                        tr->td_arg.mtl_buf == rargs[td_i].mtl_buf &&
+                        tr->td_arg.abs_offset == rargs[td_i].abs_offset &&
+                        tr->td_arg.length == rargs[td_i].length &&
+                        tr->nt_arg.mtl_buf == rargs[nt_i].mtl_buf &&
+                        tr->nt_arg.abs_offset == rargs[nt_i].abs_offset &&
+                        tr->nt_arg.length == rargs[nt_i].length) {
                         route_ok = 1;
                         break;
                     }

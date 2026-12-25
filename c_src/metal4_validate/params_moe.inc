@@ -462,6 +462,85 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
             out_write_bytes[8] = out_req;
             break;
         }
+        case M4_FAM_GATHER_QMM_EXPERT_GLU: {
+            M4GatherQmmExpertGluParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            uint64_t pairs = 0u;
+            if (tg_total != 128u ||
+                p.M == 0u || p.K_top == 0u ||
+                !dfm_m4_mul_u64(p.M, p.K_top, &pairs) || pairs == 0u || pairs > (uint32_t)INT32_MAX ||
+                p.E == 0u || p.E > 1024u || p.N == 0u ||
+                p.K == 0u || p.K > (uint32_t)INT32_MAX || (p.K % 64u) != 0u ||
+                p.w_rows == 0u || p.has_bias > 1u || p.is_paired > 1u ||
+                (p.flags & ~3u) != 0u || (p.bm != 16u && p.bm != 32u) ||
+                p.max_tiles == 0u || p.pad0 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (p.is_paired) {
+                if (p.w_rows != p.N || p.gate_off != 0u || p.up_off != 0u) return DFM_M4_E_BOUNDS;
+            } else {
+                uint64_t g_end = 0u, u_end = 0u;
+                if (!dfm_m4_add_u64(p.gate_off, p.N, &g_end) || g_end > p.w_rows ||
+                    !dfm_m4_add_u64(p.up_off, p.N, &u_end) || u_end > p.w_rows) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            }
+            uint64_t expected_max_tiles = (pairs / (uint64_t)p.bm) + (uint64_t)p.E + 1u;
+            if (expected_max_tiles > UINT32_MAX || p.max_tiles != expected_max_tiles) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t gy_need = dfm_m4_ceil_div_u64(p.N, 32u);
+            uint64_t gx_tot = 0u;
+            if (!dfm_m4_mul_u64(p.max_tiles, 128u, &gx_tot) || gx_tot > UINT32_MAX ||
+                cmd->grid[0] != p.max_tiles || cmd->grid[1] != gy_need || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t x_req = 0u, gw_req = 0u, gs_req = 0u, sp_req = 0u, td_req = 0u, out_req = 0u;
+            if (!dfm_m4_mul3_u64(p.M, p.K, eb, &x_req) ||
+                !dfm_m4_mul4_u64(p.E, p.w_rows, p.K / 8u, 4u, &gw_req) ||
+                !dfm_m4_mul4_u64(p.E, p.w_rows, p.K / 64u, eb, &gs_req) ||
+                !dfm_m4_mul_u64(pairs, 4u, &sp_req) ||
+                !dfm_m4_mul_u64(p.max_tiles, 16u, &td_req) ||
+                !dfm_m4_mul3_u64(pairs, p.N, eb, &out_req) ||
+                !dfm_m4_need_buf(&rargs[0], x_req, eb) ||
+                !dfm_m4_need_buf(&rargs[1], gw_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[2], gs_req, eb) ||
+                !dfm_m4_need_buf(&rargs[7], sp_req, 4u) ||
+                !dfm_m4_need_buf(&rargs[8], td_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[9], 4u, 4u) ||
+                !dfm_m4_need_buf(&rargs[10], out_req, eb)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 7) | (1u << 8) | (1u << 9));
+            out_read_bytes[0] = x_req;
+            out_read_bytes[1] = gw_req;
+            out_read_bytes[2] = gs_req;
+            out_read_bytes[7] = sp_req;
+            out_read_bytes[8] = td_req;
+            out_read_bytes[9] = 4u;
+            if (p.has_bias) {
+                if (!dfm_m4_need_buf(&rargs[3], gs_req, eb)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 3);
+                out_read_bytes[3] = gs_req;
+            }
+            if (p.is_paired) {
+                if (!dfm_m4_need_buf(&rargs[4], gw_req, 16u) ||
+                    !dfm_m4_need_buf(&rargs[5], gs_req, eb)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                rmask |= (uint16_t)((1u << 4) | (1u << 5));
+                out_read_bytes[4] = gw_req;
+                out_read_bytes[5] = gs_req;
+                if (p.has_bias) {
+                    if (!dfm_m4_need_buf(&rargs[6], gs_req, eb)) return DFM_M4_E_BOUNDS;
+                    rmask |= (uint16_t)(1u << 6);
+                    out_read_bytes[6] = gs_req;
+                }
+            }
+            full_wmask |= (uint16_t)(1u << 10);
+            out_write_bytes[10] = out_req;
+            break;
+        }
         default:
             return -1;
     }

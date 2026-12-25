@@ -321,6 +321,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
             {:gather_qmm, %{route_id: rid}} when rid != nil ->
               Map.update(u_acc, {:moe_route_tmp, rid}, idx, &max(&1, idx))
 
+            {:gather_qmm_glu, %{route_id: rid}} when rid != nil ->
+              Map.update(u_acc, {:moe_route_tmp, rid}, idx, &max(&1, idx))
+
             _ ->
               u_acc
           end
@@ -620,6 +623,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
         {:gemm, s} -> eval_dim(s.m, dims_tuple) > 8
         {:gemm_mixed, s} -> eval_dim(s.m, dims_tuple) > 8
         {:gather_qmm, s} -> eval_dim(s.pairs, dims_tuple) > 8
+        {:gather_qmm_glu, s} -> eval_dim(s.m, dims_tuple) > 8
         {:flash_attention, s} -> eval_dim(s.s_q, dims_tuple) > 8
         {:flash_gqa, s} -> eval_dim(s.s_q, dims_tuple) > 8
         {:gated_delta_step, s} -> eval_dim(s.t, dims_tuple) > 8

@@ -271,7 +271,11 @@ static const char *const kKernelNames[] = {
     "dfm_m4_gated_delta_verify_tree_f32",
     "dfm_m4_gated_delta_commit_path_bf16",
     "dfm_m4_gated_delta_commit_path_f16",
-    "dfm_m4_gated_delta_commit_path_f32"
+    "dfm_m4_gated_delta_commit_path_f32",
+
+    /* 215..216: Fused GPU-sorted expert-stationary W4 g64 Gate+Up+SwiGLU */
+    "dfm_m4_gather_qmm_w4g64_expert_glu_bf16",
+    "dfm_m4_gather_qmm_w4g64_expert_glu_f16"
 };
 
 _Static_assert(
@@ -424,6 +428,10 @@ typedef struct {
 } M4GatherQmmExpertParams;
 
 typedef struct {
+    uint32_t M, K_top, E, N, K, w_rows, gate_off, up_off, has_bias, is_paired, flags, bm, max_tiles, pad0;
+} M4GatherQmmExpertGluParams;
+
+typedef struct {
     uint32_t B, T, H_q, H_kv, D, rotary_dim, capacity, pos_static;
     uint32_t q_tok_stride, q_off, q_head_stride;
     uint32_t k_tok_stride, k_off;
@@ -531,6 +539,7 @@ _Static_assert(sizeof(M4GatherQmmGluParams) == 56, "M4GatherQmmGluParams size mi
 _Static_assert(sizeof(M4GatherQmmCombineParams) == 48, "M4GatherQmmCombineParams size mismatch");
 _Static_assert(sizeof(M4MoeRoutePlanParams) == 32, "M4MoeRoutePlanParams size mismatch");
 _Static_assert(sizeof(M4GatherQmmExpertParams) == 48, "M4GatherQmmExpertParams size mismatch");
+_Static_assert(sizeof(M4GatherQmmExpertGluParams) == 56, "M4GatherQmmExpertGluParams size mismatch");
 _Static_assert(sizeof(M4QkvPostExParams) == 96, "M4QkvPostExParams size mismatch");
 _Static_assert(sizeof(M4FlashDecodeGqaParams) == 48, "M4FlashDecodeGqaParams size mismatch");
 _Static_assert(sizeof(M4FlashPrefillD256Params) == 48, "M4FlashPrefillD256Params size mismatch");

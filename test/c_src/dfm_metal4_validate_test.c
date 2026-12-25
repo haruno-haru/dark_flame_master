@@ -1986,6 +1986,61 @@ static void build_valid_plan_for_kid(
             memcpy(cmds[1].params, &ep, sizeof(ep));
             break;
         }
+        case M4_FAM_GATHER_QMM_EXPERT_GLU: {
+            uint32_t M = 16u, K_top = 8u, pairs = M * K_top, E = 8u, N = 64u, K = 64u, bm_t = 32u;
+            uint32_t max_tiles = (pairs / bm_t) + E + 1u;
+            uint64_t sp_b = (uint64_t)pairs * 4u, td_b = (uint64_t)max_tiles * 16u;
+            uint64_t w_b = (uint64_t)E * N * (K / 8u) * 4u, s_b = (uint64_t)E * N * (K / 64u) * 2u;
+            ins[0] = make_binding(0u, 0u, M * K * 2u, 4096u);
+            ins[1] = make_binding(1u, 0u, w_b, 65536u);
+            ins[2] = make_binding(2u, 0u, s_b, 4096u);
+            ins[3] = make_binding(3u, 0u, s_b, 4096u);
+            ins[4] = make_binding(4u, 0u, w_b, 65536u);
+            ins[5] = make_binding(5u, 0u, s_b, 4096u);
+            ins[6] = make_binding(6u, 0u, s_b, 4096u);
+            ins[7] = make_binding(7u, 0u, pairs * 4u, 4096u);
+            outs[0] = make_binding(10u, 0u, pairs * N * 2u, 65536u);
+            *scr = make_binding(30u, 0u, 1024u, 4096u);
+            *out_scr_ptr = scr; *out_scr_bytes = 1024u;
+            *out_num_in = 8u; *out_num_out = 1u; *out_ncmd = 2u;
+
+            cmds[0].kernel_id = DFM_M4_K_MOE_ROUTE_PLAN; cmds[0].kernel_inplace = 0xFFFFu;
+            cmds[0].nargs = 4u; cmds[0].params_len = sizeof(M4MoeRoutePlanParams);
+            cmds[0].alias_a = 0xFFu; cmds[0].alias_b = 0xFFu;
+            cmds[0].grid[0] = 1u; cmds[0].grid[1] = 1u; cmds[0].grid[2] = 1u;
+            cmds[0].tg[0] = 256u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
+            cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 7u, 0u, pairs * 4u);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_WRITE, 0u, 0u, sp_b);
+            cmds[0].args[2] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_WRITE, 0u, 512u, td_b);
+            cmds[0].args[3] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_WRITE, 0u, 768u, 4u);
+            M4MoeRoutePlanParams rp;
+            memset(&rp, 0, sizeof(rp));
+            rp.pairs = pairs; rp.E = E; rp.bm = bm_t; rp.max_tiles = max_tiles; rp.idx_is_s32 = 1u;
+            memcpy(cmds[0].params, &rp, sizeof(rp));
+
+            cmds[1].kernel_id = base_kid; cmds[1].kernel_inplace = 0xFFFFu;
+            cmds[1].nargs = 11u; cmds[1].params_len = sizeof(M4GatherQmmExpertGluParams);
+            cmds[1].alias_a = 0xFFu; cmds[1].alias_b = 0xFFu;
+            cmds[1].grid[0] = max_tiles; cmds[1].grid[1] = 2u; cmds[1].grid[2] = 1u;
+            cmds[1].tg[0] = 128u; cmds[1].tg[1] = 1u; cmds[1].tg[2] = 1u;
+            cmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, M * K * 2u);
+            cmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, w_b);
+            cmds[1].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, s_b);
+            cmds[1].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, s_b);
+            cmds[1].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, w_b);
+            cmds[1].args[5] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 5u, 0u, s_b);
+            cmds[1].args[6] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 6u, 0u, s_b);
+            cmds[1].args[7] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_READ, 0u, 0u, sp_b);
+            cmds[1].args[8] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_READ, 0u, 512u, td_b);
+            cmds[1].args[9] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_READ, 0u, 768u, 4u);
+            cmds[1].args[10] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, pairs * N * 2u);
+            M4GatherQmmExpertGluParams gp;
+            memset(&gp, 0, sizeof(gp));
+            gp.M = M; gp.K_top = K_top; gp.E = E; gp.N = N; gp.K = K; gp.w_rows = N;
+            gp.has_bias = 1u; gp.is_paired = 1u; gp.flags = 2u; gp.bm = bm_t; gp.max_tiles = max_tiles;
+            memcpy(cmds[1].params, &gp, sizeof(gp));
+            break;
+        }
         case M4_FAM_QKV_POST_EX: {
             uint64_t q_b = 2u * 4u * 64u * eb, kv_in_b = 2u * 2u * 64u * eb, kv_c = 2u * 16u * 64u * eb;
             ins[0] = make_binding(0u, 0u, q_b, 8192u);
@@ -2942,6 +2997,26 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         c->tg[0] = 128u;
         c->grid[0] = p.max_tiles;
         c->grid[1] = (uint32_t)dfm_m4_ceil_div_u64(p.N, 64u);
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_GATHER_QMM_EXPERT_GLU) {
+        M4GatherQmmExpertGluParams p;
+        memset(&p, 0, sizeof(p));
+        p.M = 1u + rng_u32(32u);
+        p.K_top = 1u + rng_u32(8u);
+        p.E = 1u + rng_u32(16u);
+        p.N = 1u + rng_u32(96u);
+        p.K = (1u + rng_u32(4u)) * 64u;
+        p.is_paired = rng_u32(2u);
+        p.w_rows = p.is_paired ? p.N : (p.N * 2u);
+        p.gate_off = 0u;
+        p.up_off = p.is_paired ? 0u : p.N;
+        p.has_bias = rng_u32(2u);
+        p.flags = rng_u32(4u);
+        p.bm = (rng_u32(2u) == 0u) ? 16u : 32u;
+        p.max_tiles = ((p.M * p.K_top) / p.bm) + p.E + 1u;
+        c->tg[0] = 128u;
+        c->grid[0] = p.max_tiles;
+        c->grid[1] = (uint32_t)dfm_m4_ceil_div_u64(p.N, 32u);
         memcpy(c->params, &p, sizeof(p));
     } else if (m->family == M4_FAM_QKV_POST_EX) {
         M4QkvPostExParams p;
@@ -6005,6 +6080,85 @@ static void test_gated_delta_tree_verify_and_commit_validation(void) {
     printf("PASS: test_gated_delta_tree_verify_and_commit_validation\n");
 }
 
+static void test_moe_expert_glu_validation(void) {
+    DfmM4Ctx ctx;
+    init_fake_ctx(&ctx);
+    uint8_t plan[4096];
+
+    DfmM4Cmd cmds[3];
+    DfmM4BufBinding ins[12], outs[8], scr;
+    const DfmM4BufBinding *scr_ptr = NULL;
+    uint32_t ncmd = 0u, nin = 0u, nout = 0u;
+    uint64_t scr_b = 0u;
+
+    build_valid_plan_for_kid(
+        DFM_M4_K_GATHER_QMM_W4G64_EXPERT_GLU_BF16, cmds, &ncmd,
+        ins, &nin, outs, &nout, &scr, &scr_ptr, &scr_b
+    );
+    uint32_t active = 0u;
+    size_t plen = pack_plan(plan, sizeof(plan), cmds, ncmd, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, &active, NULL) == DFM_M4_OK);
+    CHECK(active == 2u);
+
+    /* Reject missing preceding MOE_ROUTE_PLAN (unproven tile descriptors -> unsound full_wmask) */
+    plen = pack_plan(plan, sizeof(plan), &cmds[1], 1u, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Reject mismatched bm / max_tiles against route plan */
+    M4GatherQmmExpertGluParams gp;
+    memcpy(&gp, cmds[1].params, sizeof(gp));
+    gp.bm = 16u;
+    gp.max_tiles = (gp.M * gp.K_top) / 16u + gp.E + 1u;
+    cmds[1].grid[0] = gp.max_tiles;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, ncmd, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Restore valid plan, then reject bad grid.y, reserved flag bit 2, and paired non-zero gate_off */
+    build_valid_plan_for_kid(
+        DFM_M4_K_GATHER_QMM_W4G64_EXPERT_GLU_F16, cmds, &ncmd,
+        ins, &nin, outs, &nout, &scr, &scr_ptr, &scr_b
+    );
+    cmds[1].grid[1] = 1u; /* N=64 requires ceil_div(64,32)=2 */
+    plen = pack_plan(plan, sizeof(plan), cmds, ncmd, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, NULL, NULL) == DFM_M4_E_BOUNDS);
+    cmds[1].grid[1] = 2u;
+
+    memcpy(&gp, cmds[1].params, sizeof(gp));
+    gp.flags = 4u;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, ncmd, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    gp.flags = 2u; gp.gate_off = 1u;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, ncmd, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Stacked (is_paired=0) symmetric (has_bias=0) valid plan with up_off=N */
+    gp.is_paired = 0u; gp.has_bias = 0u; gp.w_rows = gp.N * 2u; gp.gate_off = 0u; gp.up_off = gp.N;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    ins[1] = make_binding(1u, 0u, (uint64_t)gp.E * gp.w_rows * (gp.K / 8u) * 4u, 131072u);
+    ins[2] = make_binding(2u, 0u, (uint64_t)gp.E * gp.w_rows * (gp.K / 64u) * 2u, 8192u);
+    cmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, ins[1].logical_len);
+    cmds[1].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, ins[2].logical_len);
+    cmds[1].args[3] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    cmds[1].args[4] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    cmds[1].args[5] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    cmds[1].args[6] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    plen = pack_plan(plan, sizeof(plan), cmds, ncmd, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, &active, NULL) == DFM_M4_OK);
+    CHECK(active == 2u);
+
+    /* Reject OOB stacked up_off + N > w_rows */
+    gp.up_off = gp.N + 1u;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, ncmd, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    printf("PASS: test_moe_expert_glu_validation\n");
+}
+
 int main(void) {
     test_kernel_metadata_table();
     test_unknown_kernel_and_family_rejection();
@@ -6028,6 +6182,7 @@ int main(void) {
     test_overflow_and_flag_guards();
     test_kv_compact_path_validation();
     test_gated_delta_tree_verify_and_commit_validation();
+    test_moe_expert_glu_validation();
     test_all_extended_opcodes_accept_and_unsupported();
     test_fuzz_malformed_pod_20000();
     printf("ALL METAL 4 PURE-C VALIDATOR & 20K FUZZ TESTS PASSED\n");

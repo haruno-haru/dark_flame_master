@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            18u
+#define DFM_M4_BRIDGE_ABI            19u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -335,7 +335,11 @@ typedef enum {
     DFM_M4_K_GATED_DELTA_COMMIT_PATH_F16 = 213,
     DFM_M4_K_GATED_DELTA_COMMIT_PATH_F32 = 214,
 
-    DFM_M4_KERNEL_COUNT = 215
+    /* Fused GPU-sorted expert-stationary W4 g64 Gate+Up+SwiGLU */
+    DFM_M4_K_GATHER_QMM_W4G64_EXPERT_GLU_BF16 = 215,
+    DFM_M4_K_GATHER_QMM_W4G64_EXPERT_GLU_F16 = 216,
+
+    DFM_M4_KERNEL_COUNT = 217
 } DfmM4KernelId;
 
 typedef struct {

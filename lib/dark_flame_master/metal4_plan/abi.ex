@@ -493,6 +493,10 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_gated_delta_commit_path_f16, do: @k_gated_delta_commit_path_f16
   @k_gated_delta_commit_path_f32 214
   defmacro k_gated_delta_commit_path_f32, do: @k_gated_delta_commit_path_f32
+  @k_gather_qmm_w4g64_expert_glu_bf16 215
+  defmacro k_gather_qmm_w4g64_expert_glu_bf16, do: @k_gather_qmm_w4g64_expert_glu_bf16
+  @k_gather_qmm_w4g64_expert_glu_f16 216
+  defmacro k_gather_qmm_w4g64_expert_glu_f16, do: @k_gather_qmm_w4g64_expert_glu_f16
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>

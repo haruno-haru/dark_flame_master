@@ -986,6 +986,8 @@ __attribute__((noinline)) static void dfm_moe_w4_full_f32_fallback_16(
     bool ok0,
     bool ok1,
     uint N,
+    uint w_rows,
+    uint row_off,
     uint k_words,
     uint num_groups,
     bool has_bias,
@@ -1000,7 +1002,7 @@ __attribute__((noinline)) static void dfm_moe_w4_full_f32_fallback_16(
     for (uint c = 0u; c < 4u; c++) {
         uint col = oc_base + c;
         if (col < N) {
-            ulong e_col = ulong(e) * ulong(N) + ulong(col);
+            ulong e_col = ulong(e) * ulong(w_rows) + ulong(row_off + col);
             const device uint *wp_col = w_packed + e_col * ulong(k_words);
             const device T *sc_col = scales + e_col * ulong(num_groups);
             const device T *bi_col = has_bias ? (biases + e_col * ulong(num_groups)) : sc_col;
@@ -1136,7 +1138,7 @@ static inline void dfm_moe_expert_sg_16x16(
     if (__builtin_expect(simd_or(ovf_any) != 0u, 0)) {
         dfm_moe_w4_full_f32_fallback_16<T>(
             x0, x1, w_packed, scales, biases, e, n0, sn_col, ok0, ok1,
-            p.N, k_words, num_groups, has_bias, sc, D
+            p.N, p.N, 0u, k_words, num_groups, has_bias, sc, D
         );
     }
 
@@ -1277,11 +1279,11 @@ static inline void dfm_moe_expert_sg_32x16(
     if (__builtin_expect(simd_or(ovf_any) != 0u, 0)) {
         dfm_moe_w4_full_f32_fallback_16<T>(
             xa0, xa1, w_packed, scales, biases, e, n0, sn_col, oka0, oka1,
-            p.N, k_words, num_groups, has_bias, sc, Da
+            p.N, p.N, 0u, k_words, num_groups, has_bias, sc, Da
         );
         dfm_moe_w4_full_f32_fallback_16<T>(
             xb0, xb1, w_packed, scales, biases, e, n0, sn_col, okb0, okb1,
-            p.N, k_words, num_groups, has_bias, sc, Db
+            p.N, p.N, 0u, k_words, num_groups, has_bias, sc, Db
         );
     }
 
@@ -1444,3 +1446,544 @@ kernel void dfm_m4_gather_qmm_w4g64_expert_##SFX(                               
 
 DEFINE_GATHER_QMM_W4G64_EXPERT(bf16, bfloat)
 DEFINE_GATHER_QMM_W4G64_EXPERT(f16,  half)
+
+/* =========================================================================
+ * 6. Fused Zero-SMEM Expert-Stationary W4 g64 Gate+Up+SwiGLU Kernel
+ *    - count <= 3: 4-SG K-coalesced multi-token W4 GEMV (512B sweeps, 1x W read)
+ *    - count >= 4: 2x2-SG 0-SMEM reg-decode NAX matmul2d(16,16,32) (16 F32 accs)
+ * ========================================================================= */
+
+template <typename T>
+__attribute__((always_inline)) static float dfm_moe_swiglu_scalar(
+    float gv,
+    float uv,
+    bool silu_on_up,
+    bool round_step
+) {
+    float gf = float(T(gv));
+    float uf = float(T(uv));
+    float a = silu_on_up ? uf : gf;
+    float b = silu_on_up ? gf : uf;
+    if (round_step) {
+        float sg = float(T(1.0f / (1.0f + exp(-a))));
+        float si = float(T(a * sg));
+        return si * b;
+    }
+    return (a / (1.0f + exp(-a))) * b;
+}
+
+template <typename T>
+__attribute__((always_inline)) static float4 dfm_moe_swiglu_vec4(
+    float4 gv,
+    float4 uv,
+    bool silu_on_up,
+    bool round_step
+) {
+    using Vec4 = vec<T, 4>;
+    float4 gf = float4(Vec4(gv));
+    float4 uf = float4(Vec4(uv));
+    float4 a = silu_on_up ? uf : gf;
+    float4 b = silu_on_up ? gf : uf;
+    if (round_step) {
+        float4 sg = float4(Vec4(1.0f / (1.0f + exp(-a))));
+        float4 si = float4(Vec4(a * sg));
+        return si * b;
+    }
+    return (a / (1.0f + exp(-a))) * b;
+}
+
+__attribute__((always_inline)) static void dfm_moe_resolve_glu_pair(
+    const device uint *sorted_pairs,
+    uint pairs,
+    uint K_top,
+    uint M,
+    uint start,
+    uint count,
+    uint row_in_tile,
+    thread uint &out_pair,
+    thread uint &out_xrow,
+    thread bool &out_ok
+) {
+    if (row_in_tile >= count) {
+        out_pair = 0u;
+        out_xrow = 0u;
+        out_ok = false;
+        return;
+    }
+    uint pair = sorted_pairs[start + row_in_tile];
+    if (pair >= pairs) {
+        out_pair = 0u;
+        out_xrow = 0u;
+        out_ok = false;
+        return;
+    }
+    uint m = pair / K_top;
+    out_pair = pair;
+    out_xrow = (m < M) ? m : 0u;
+    out_ok = (m < M);
+}
+
+template <typename T, uint C, bool ALIGNED8>
+static inline void dfm_moe_expert_glu_gemv(
+    const device T *x,
+    const device uint *gate_w,
+    const device T *gate_s,
+    const device T *gate_b,
+    const device uint *up_w,
+    const device T *up_s,
+    const device T *up_b,
+    const device uint *sorted_pairs,
+    device T *out,
+    constant GatherQmmExpertGluParams &p,
+    uint e,
+    uint start,
+    uint count,
+    uint n0,
+    uint sid,
+    uint lid
+) {
+    using Vec4 = vec<T, 4>;
+    uint pairs = p.M * p.K_top;
+    uint K = p.K;
+    uint k_words = K >> 3;
+    uint k_quads = K >> 5;
+    uint num_groups = K >> 6;
+    bool has_bias = (p.has_bias != 0u);
+    bool is_paired = (p.is_paired != 0u);
+    bool silu_on_up = (p.flags & 1u) != 0u;
+    bool round_step = (p.flags & 2u) != 0u;
+
+    uint pair_c[C];
+    const device T *x_c[C];
+    bool ok_c[C];
+    #pragma clang loop unroll(full)
+    for (uint ci = 0u; ci < C; ci++) {
+        uint xr;
+        dfm_moe_resolve_glu_pair(
+            sorted_pairs, pairs, p.K_top, p.M, start, count, ci, pair_c[ci], xr, ok_c[ci]
+        );
+        x_c[ci] = x + ulong(xr) * ulong(K);
+    }
+
+    const device uint *uw_base = is_paired ? up_w : gate_w;
+    const device T *us_base = is_paired ? up_s : gate_s;
+    const device T *ub_base = is_paired ? up_b : gate_b;
+
+    /* 4 SGs each own 8 contiguous rows across BN=32. */
+    uint r_start = n0 + sid * 8u;
+    for (uint ri = 0u; ri < 8u; ri++) {
+        uint r = r_start + ri;
+        if (r >= p.N) break;
+
+        ulong g_row = ulong(e) * ulong(p.w_rows) + ulong(p.gate_off + r);
+        ulong u_row = is_paired
+            ? (ulong(e) * ulong(p.N) + ulong(r))
+            : (ulong(e) * ulong(p.w_rows) + ulong(p.up_off + r));
+
+        const device uint4 *wg = reinterpret_cast<const device uint4 *>(gate_w + g_row * ulong(k_words));
+        const device T *sg = gate_s + g_row * ulong(num_groups);
+        const device T *bg = has_bias ? (gate_b + g_row * ulong(num_groups)) : sg;
+        const device uint4 *wu = reinterpret_cast<const device uint4 *>(uw_base + u_row * ulong(k_words));
+        const device T *su = us_base + u_row * ulong(num_groups);
+        const device T *bu = has_bias ? (ub_base + u_row * ulong(num_groups)) : su;
+
+        float4 ag[C];
+        float4 au[C];
+        #pragma clang loop unroll(full)
+        for (uint ci = 0u; ci < C; ci++) {
+            ag[ci] = float4(0.0f);
+            au[ci] = float4(0.0f);
+        }
+
+        if constexpr (ALIGNED8) {
+            for (uint q = lid; q < k_quads; q += 32u) {
+                uint g = q >> 1;
+                float scg = float(sg[g]);
+                float big = has_bias ? float(bg[g]) : 0.0f;
+                float scu = float(su[g]);
+                float biu = has_bias ? float(bu[g]) : 0.0f;
+                uint4 wdg = wg[q];
+                uint4 wdu = wu[q];
+                uint xb = q << 3;
+
+                #define DFM_EXPERT_GLU_WORD(WG, WU, OFF) do { \
+                    ushort lg_ = ushort(WG); ushort hg_ = ushort((WG) >> 16); \
+                    float4 qg0_ = float4(lg_ & 0xFu, (lg_ >> 4) & 0xFu, (lg_ >> 8) & 0xFu, lg_ >> 12); \
+                    float4 qg1_ = float4(hg_ & 0xFu, (hg_ >> 4) & 0xFu, (hg_ >> 8) & 0xFu, hg_ >> 12); \
+                    float4 wg0_ = has_bias ? fma(qg0_, scg, big) : ((qg0_ - 8.0f) * scg); \
+                    float4 wg1_ = has_bias ? fma(qg1_, scg, big) : ((qg1_ - 8.0f) * scg); \
+                    ushort lu_ = ushort(WU); ushort hu_ = ushort((WU) >> 16); \
+                    float4 qu0_ = float4(lu_ & 0xFu, (lu_ >> 4) & 0xFu, (lu_ >> 8) & 0xFu, lu_ >> 12); \
+                    float4 qu1_ = float4(hu_ & 0xFu, (hu_ >> 4) & 0xFu, (hu_ >> 8) & 0xFu, hu_ >> 12); \
+                    float4 wu0_ = has_bias ? fma(qu0_, scu, biu) : ((qu0_ - 8.0f) * scu); \
+                    float4 wu1_ = has_bias ? fma(qu1_, scu, biu) : ((qu1_ - 8.0f) * scu); \
+                    for (uint ci = 0u; ci < C; ci++) { \
+                        if (ok_c[ci]) { \
+                            const device Vec4 *x4_ = reinterpret_cast<const device Vec4 *>(x_c[ci]); \
+                            float4 x0_ = float4(x4_[xb + (OFF)]); \
+                            float4 x1_ = float4(x4_[xb + (OFF) + 1u]); \
+                            ag[ci] = fma(x0_, wg0_, ag[ci]); \
+                            ag[ci] = fma(x1_, wg1_, ag[ci]); \
+                            au[ci] = fma(x0_, wu0_, au[ci]); \
+                            au[ci] = fma(x1_, wu1_, au[ci]); \
+                        } \
+                    } \
+                } while (0)
+                DFM_EXPERT_GLU_WORD(wdg.x, wdu.x, 0u);
+                DFM_EXPERT_GLU_WORD(wdg.y, wdu.y, 2u);
+                DFM_EXPERT_GLU_WORD(wdg.z, wdu.z, 4u);
+                DFM_EXPERT_GLU_WORD(wdg.w, wdu.w, 6u);
+                #undef DFM_EXPERT_GLU_WORD
+            }
+        } else {
+            for (uint q = lid; q < k_quads; q += 32u) {
+                uint g = q >> 1;
+                uint k_off = q << 5;
+                float scg = float(sg[g]);
+                float big = has_bias ? float(bg[g]) : 0.0f;
+                float scu = float(su[g]);
+                float biu = has_bias ? float(bu[g]) : 0.0f;
+                uint4 wdg = wg[q];
+                uint4 wdu = wu[q];
+                #pragma clang loop unroll(full)
+                for (uint ci = 0u; ci < C; ci++) {
+                    if (ok_c[ci]) {
+                        ag[ci] = dfm_moe_w4_quad_scalar(wdg, scg, big, has_bias, x_c[ci], k_off, ag[ci]);
+                        au[ci] = dfm_moe_w4_quad_scalar(wdu, scu, biu, has_bias, x_c[ci], k_off, au[ci]);
+                    }
+                }
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint ci = 0u; ci < C; ci++) {
+            float gs = simd_sum((ag[ci].x + ag[ci].y) + (ag[ci].z + ag[ci].w));
+            float us = simd_sum((au[ci].x + au[ci].y) + (au[ci].z + au[ci].w));
+            if (lid == 0u && pair_c[ci] < pairs) {
+                float act = ok_c[ci] ? dfm_moe_swiglu_scalar<T>(gs, us, silu_on_up, round_step) : 0.0f;
+                out[ulong(pair_c[ci]) * ulong(p.N) + ulong(r)] = T(act);
+            }
+        }
+    }
+}
+
+template <typename T, bool ALIGNED8>
+static inline void dfm_moe_expert_glu_nax_16x16(
+    const device T *x,
+    const device uint *gate_w,
+    const device T *gate_s,
+    const device T *gate_b,
+    const device uint *up_w,
+    const device T *up_s,
+    const device T *up_b,
+    const device uint *sorted_pairs,
+    device T *out,
+    constant GatherQmmExpertGluParams &p,
+    uint e,
+    uint start,
+    uint count,
+    uint row_base,
+    uint n0,
+    uint sn_col,
+    uint lid
+) {
+    using Vec4 = vec<T, 4>;
+    using Vec8 = vec<T, 8>;
+    constexpr ushort k_exp_mask = is_same_v<T, half> ? 0x7C00u : 0x7F80u;
+    constexpr ushort k_sc_lim   = is_same_v<T, half> ? 0x6800u : 0x7000u;
+    constexpr ushort k_bi_lim   = is_same_v<T, half> ? 0x7800u : 0x7000u;
+
+    short2 sc = dfm_moe_nax_16x32_coord(lid);
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+
+    uint pairs = p.M * p.K_top;
+    uint r0 = row_base + uint(sc.y);
+    uint r1 = r0 + 8u;
+    uint pair0, pair1, xr0, xr1;
+    bool ok0, ok1;
+    dfm_moe_resolve_glu_pair(sorted_pairs, pairs, p.K_top, p.M, start, count, r0, pair0, xr0, ok0);
+    dfm_moe_resolve_glu_pair(sorted_pairs, pairs, p.K_top, p.M, start, count, r1, pair1, xr1, ok1);
+
+    uint K = p.K;
+    uint k_words = K >> 3;
+    uint num_groups = K >> 6;
+    bool has_bias = (p.has_bias != 0u);
+    bool is_paired = (p.is_paired != 0u);
+
+    const device T *x0 = ok0 ? (x + ulong(xr0) * ulong(K) + uint(sc.x)) : x;
+    const device T *x1 = ok1 ? (x + ulong(xr1) * ulong(K) + uint(sc.x)) : x;
+
+    uint my_col = n0 + sn_col + b0 * 8u + uint(sc.y);
+    bool my_ok = (my_col < p.N);
+    uint col_clamped = my_ok ? my_col : 0u;
+    ulong g_row = ulong(e) * ulong(p.w_rows) + ulong(p.gate_off + col_clamped);
+    uint u_w_rows = is_paired ? p.N : p.w_rows;
+    uint u_row_off = is_paired ? 0u : p.up_off;
+    ulong u_row = ulong(e) * ulong(u_w_rows) + ulong(u_row_off + col_clamped);
+
+    const device uint4 *wg4 = reinterpret_cast<const device uint4 *>(gate_w + g_row * ulong(k_words)) + b3;
+    const device T *sg_r = gate_s + g_row * ulong(num_groups);
+    const device T *bg_r = has_bias ? (gate_b + g_row * ulong(num_groups)) : sg_r;
+
+    const device uint *uw_base = is_paired ? up_w : gate_w;
+    const device T *us_base = is_paired ? up_s : gate_s;
+    const device T *ub_base = is_paired ? up_b : gate_b;
+    const device uint4 *wu4 = reinterpret_cast<const device uint4 *>(uw_base + u_row * ulong(k_words)) + b3;
+    const device T *su_r = us_base + u_row * ulong(num_groups);
+    const device T *bu_r = has_bias ? (ub_base + u_row * ulong(num_groups)) : su_r;
+
+    vec<float, 8> Dg = vec<float, 8>(0.0f);
+    vec<float, 8> Du = vec<float, 8>(0.0f);
+    uint ovf_any = 0u;
+
+    for (uint g = 0u; g < num_groups; g++) {
+        uint4 wvg = my_ok ? wg4[g * 2u] : uint4(0u);
+        ushort scg_u = as_type<ushort>(my_ok ? sg_r[g] : T(0.0f));
+        ushort big_u = as_type<ushort>((my_ok && has_bias) ? bg_r[g] : T(0.0f));
+        uint4 wvu = my_ok ? wu4[g * 2u] : uint4(0u);
+        ushort scu_u = as_type<ushort>(my_ok ? su_r[g] : T(0.0f));
+        ushort biu_u = as_type<ushort>((my_ok && has_bias) ? bu_r[g] : T(0.0f));
+
+        ovf_any |= uint((scg_u & k_exp_mask) >= k_sc_lim) | uint((big_u & k_exp_mask) >= k_bi_lim) |
+                   uint((scu_u & k_exp_mask) >= k_sc_lim) | uint((biu_u & k_exp_mask) >= k_bi_lim);
+
+        uint sbg = uint(scg_u) | (uint(big_u) << 16);
+        uint sbg_x1 = simd_shuffle_xor(sbg, 1);
+        float sg0, bg0, sg1, bg1;
+        dfm_moe_unpack_sb_w4<T>((b0 == 0u) ? sbg : sbg_x1, has_bias, sg0, bg0);
+        dfm_moe_unpack_sb_w4<T>((b0 == 0u) ? sbg_x1 : sbg, has_bias, sg1, bg1);
+
+        uint sbu = uint(scu_u) | (uint(biu_u) << 16);
+        uint sbu_x1 = simd_shuffle_xor(sbu, 1);
+        float su0, bu0, su1, bu1;
+        dfm_moe_unpack_sb_w4<T>((b0 == 0u) ? sbu : sbu_x1, has_bias, su0, bu0);
+        dfm_moe_unpack_sb_w4<T>((b0 == 0u) ? sbu_x1 : sbu, has_bias, su1, bu1);
+
+        uint4 pkg = dfm_moe_transpose_packs_16(wvg, b0, b3);
+        uint4 pku = dfm_moe_transpose_packs_16(wvu, b0, b3);
+
+        ulong k_off = ulong(g) << 6;
+        #pragma clang loop unroll(full)
+        for (uint h = 0u; h < 2u; h++) {
+            ulong hk = k_off + ulong(h * 32u);
+            Vec4 x0_a = ok0 ? dfm_moe_load_vec4<T, ALIGNED8>(x0 + hk) : Vec4(T(0.0f));
+            Vec4 x1_a = ok1 ? dfm_moe_load_vec4<T, ALIGNED8>(x1 + hk) : Vec4(T(0.0f));
+            Vec4 x0_b = ok0 ? dfm_moe_load_vec4<T, ALIGNED8>(x0 + hk + 16ul) : Vec4(T(0.0f));
+            Vec4 x1_b = ok1 ? dfm_moe_load_vec4<T, ALIGNED8>(x1 + hk + 16ul) : Vec4(T(0.0f));
+            Vec8 xa(x0_a.x, x0_a.y, x0_a.z, x0_a.w, x1_a.x, x1_a.y, x1_a.z, x1_a.w);
+            Vec8 xb(x0_b.x, x0_b.y, x0_b.z, x0_b.w, x1_b.x, x1_b.y, x1_b.z, x1_b.w);
+
+            Vec4 w0a, w0b, w1a, w1b;
+            dfm_moe_dequant_pair_w4<T>((h == 0u) ? pkg.x : pkg.z, sg0, bg0, w0a, w0b);
+            dfm_moe_dequant_pair_w4<T>((h == 0u) ? pkg.y : pkg.w, sg1, bg1, w1a, w1b);
+            dfm_moe_nax_mma_16x16x32<T>(
+                Dg, xa, xb,
+                Vec8(w0a.x, w0a.y, w0a.z, w0a.w, w1a.x, w1a.y, w1a.z, w1a.w),
+                Vec8(w0b.x, w0b.y, w0b.z, w0b.w, w1b.x, w1b.y, w1b.z, w1b.w)
+            );
+
+            dfm_moe_dequant_pair_w4<T>((h == 0u) ? pku.x : pku.z, su0, bu0, w0a, w0b);
+            dfm_moe_dequant_pair_w4<T>((h == 0u) ? pku.y : pku.w, su1, bu1, w1a, w1b);
+            dfm_moe_nax_mma_16x16x32<T>(
+                Du, xa, xb,
+                Vec8(w0a.x, w0a.y, w0a.z, w0a.w, w1a.x, w1a.y, w1a.z, w1a.w),
+                Vec8(w0b.x, w0b.y, w0b.z, w0b.w, w1b.x, w1b.y, w1b.z, w1b.w)
+            );
+        }
+    }
+
+    if (__builtin_expect(simd_or(ovf_any) != 0u, 0)) {
+        dfm_moe_w4_full_f32_fallback_16<T>(
+            x0, x1, gate_w, gate_s, gate_b, e, n0, sn_col, ok0, ok1,
+            p.N, p.w_rows, p.gate_off, k_words, num_groups, has_bias, sc, Dg
+        );
+        dfm_moe_w4_full_f32_fallback_16<T>(
+            x0, x1, uw_base, us_base, ub_base, e, n0, sn_col, ok0, ok1,
+            p.N, u_w_rows, u_row_off, k_words, num_groups, has_bias, sc, Du
+        );
+    }
+
+    uint oc = n0 + sn_col + uint(sc.x);
+    bool silu_on_up = (p.flags & 1u) != 0u;
+    bool round_step = (p.flags & 2u) != 0u;
+    if (oc < p.N) {
+        if (r0 < count && pair0 < pairs) {
+            float4 v0 = ok0
+                ? dfm_moe_swiglu_vec4<T>(
+                      float4(Dg[0], Dg[1], Dg[2], Dg[3]),
+                      float4(Du[0], Du[1], Du[2], Du[3]),
+                      silu_on_up, round_step)
+                : float4(0.0f);
+            dfm_moe_store_vec4<T>(out, pair0, oc, p.N, v0);
+        }
+        if (r1 < count && pair1 < pairs) {
+            float4 v1 = ok1
+                ? dfm_moe_swiglu_vec4<T>(
+                      float4(Dg[4], Dg[5], Dg[6], Dg[7]),
+                      float4(Du[4], Du[5], Du[6], Du[7]),
+                      silu_on_up, round_step)
+                : float4(0.0f);
+            dfm_moe_store_vec4<T>(out, pair1, oc, p.N, v1);
+        }
+    }
+}
+
+template <typename T>
+__attribute__((noinline)) static void dfm_moe_expert_glu_unaligned_x(
+    const device T *x,
+    const device uint *gate_w,
+    const device T *gate_s,
+    const device T *gate_b,
+    const device uint *up_w,
+    const device T *up_s,
+    const device T *up_b,
+    const device uint *sorted_pairs,
+    device T *out,
+    constant GatherQmmExpertGluParams &p,
+    uint e,
+    uint start,
+    uint count,
+    uint n0,
+    uint sid,
+    uint lid
+) {
+    if (count == 1u) {
+        dfm_moe_expert_glu_gemv<T, 1u, false>(
+            x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
+            e, start, count, n0, sid, lid
+        );
+    } else if (count == 2u) {
+        dfm_moe_expert_glu_gemv<T, 2u, false>(
+            x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
+            e, start, count, n0, sid, lid
+        );
+    } else if (count == 3u) {
+        dfm_moe_expert_glu_gemv<T, 3u, false>(
+            x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
+            e, start, count, n0, sid, lid
+        );
+    } else {
+        uint row_base = (sid >> 1) * 16u;
+        uint sn_col = (sid & 1u) * 16u;
+        if (row_base >= count) return;
+        dfm_moe_expert_glu_nax_16x16<T, false>(
+            x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
+            e, start, count, row_base, n0, sn_col, lid
+        );
+    }
+}
+
+template <typename T>
+static void dfm_gather_qmm_w4g64_expert_glu_impl(
+    const device T *x,
+    const device uint *gate_w,
+    const device T *gate_s,
+    const device T *gate_b,
+    const device uint *up_w,
+    const device T *up_s,
+    const device T *up_b,
+    const device uint *sorted_pairs,
+    const device uint4 *tile_desc,
+    const device uint *num_tiles,
+    device T *out,
+    constant GatherQmmExpertGluParams &p,
+    uint2 tgid,
+    uint tid,
+    uint sid,
+    uint lid
+) {
+    /* Grid is (max_tiles, ceil_div(N, 32), 1): 2x2 SGs keep accumulator count at 16 F32 regs across bm=16|32. */
+    uint tile_id = tgid.x;
+    uint n0 = tgid.y * 32u;
+    if (n0 >= p.N) return;
+
+    uint active_tiles = num_tiles[0];
+    if (tile_id >= active_tiles || tile_id >= p.max_tiles) return;
+
+    uint4 td = tile_desc[tile_id];
+    uint raw_e = td.x;
+    uint start = td.y;
+    uint count = td.z;
+    uint pairs = p.M * p.K_top;
+    if (count == 0u || start >= pairs) return;
+    if (count > p.bm) count = p.bm;
+    if (start + count > pairs) count = pairs - start;
+
+    /* Sentinel OOB expert index: zero output rows for all OOB pairs in this tile. */
+    if (raw_e >= p.E) {
+        uint total = count * 32u;
+        for (uint i = tid; i < total; i += 128u) {
+            uint ci = i >> 5;
+            uint col = n0 + (i & 31u);
+            if (col < p.N) {
+                uint pair = sorted_pairs[start + ci];
+                if (pair < pairs) {
+                    out[ulong(pair) * ulong(p.N) + ulong(col)] = T(0.0f);
+                }
+            }
+        }
+        return;
+    }
+
+    if (__builtin_expect((ulong(x) & 7ul) != 0ul, 0)) {
+        dfm_moe_expert_glu_unaligned_x<T>(
+            x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
+            raw_e, start, count, n0, sid, lid
+        );
+        return;
+    }
+
+    if (count == 1u) {
+        dfm_moe_expert_glu_gemv<T, 1u, true>(
+            x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
+            raw_e, start, count, n0, sid, lid
+        );
+    } else if (count == 2u) {
+        dfm_moe_expert_glu_gemv<T, 2u, true>(
+            x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
+            raw_e, start, count, n0, sid, lid
+        );
+    } else if (count == 3u) {
+        dfm_moe_expert_glu_gemv<T, 3u, true>(
+            x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
+            raw_e, start, count, n0, sid, lid
+        );
+    } else {
+        uint row_base = (sid >> 1) * 16u;
+        uint sn_col = (sid & 1u) * 16u;
+        if (row_base >= count) return;
+        dfm_moe_expert_glu_nax_16x16<T, true>(
+            x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
+            raw_e, start, count, row_base, n0, sn_col, lid
+        );
+    }
+}
+
+#define DEFINE_GATHER_QMM_W4G64_EXPERT_GLU(SFX, T)                                        \
+kernel void dfm_m4_gather_qmm_w4g64_expert_glu_##SFX(                                     \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *gate_w [[buffer(1)]],                                              \
+    const device T *gate_s [[buffer(2)]],                                                 \
+    const device T *gate_b [[buffer(3)]],                                                 \
+    const device uint *up_w [[buffer(4)]],                                                \
+    const device T *up_s [[buffer(5)]],                                                   \
+    const device T *up_b [[buffer(6)]],                                                   \
+    const device uint *sorted_pairs [[buffer(7)]],                                        \
+    const device uint4 *tile_desc [[buffer(8)]],                                          \
+    const device uint *num_tiles [[buffer(9)]],                                           \
+    device T *out [[buffer(10)]],                                                         \
+    constant GatherQmmExpertGluParams &p [[buffer(11)]],                                  \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    dfm_gather_qmm_w4g64_expert_glu_impl<T>(                                              \
+        x, gate_w, gate_s, gate_b, up_w, up_s, up_b,                                      \
+        sorted_pairs, tile_desc, num_tiles, out, p, tgid, tid, sid, lid                   \
+    );                                                                                    \
+}
+
+DEFINE_GATHER_QMM_W4G64_EXPERT_GLU(bf16, bfloat)
+DEFINE_GATHER_QMM_W4G64_EXPERT_GLU(f16,  half)

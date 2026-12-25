@@ -342,12 +342,95 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
     n = eval_dim(s.n, ctx.dims)
     k = eval_dim(s.k, ctx.dims)
     w_rows = eval_dim(s.w_rows, ctx.dims)
+    route_entry = Map.get(ctx.moe_routes, Map.get(s, :route_id))
 
     cond do
       m <= 0 or k_top <= 0 or n <= 0 ->
         []
 
-      m > 8 or e <= 0 or k <= 0 or rem(k, 64) != 0 ->
+      e <= 0 or k <= 0 or rem(k, 64) != 0 ->
+        throw(:metal4_encode_unsupported)
+
+      match?({true, _, _, _, _, _, _, _}, route_entry) ->
+        {true, bm, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} = route_entry
+
+        if max_tiles * 128 > 0xFFFF_FFFF or m * k_top > max_i32() or k > max_i32() do
+          throw(:metal4_encode_unsupported)
+        end
+
+        kid =
+          case s.type do
+            {:bf, 16} -> k_gather_qmm_w4g64_expert_glu_bf16()
+            {:f, 16} -> k_gather_qmm_w4g64_expert_glu_f16()
+          end
+
+        gw_arg = resolve_buf(s.gate_w_id, arg_read(), ctx)
+
+        if rem(arg_offset(gw_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        uw_arg =
+          if s.paired? do
+            arg = resolve_buf(s.up_w_id, arg_read(), ctx)
+
+            if rem(arg_offset(arg), 16) != 0 do
+              throw(:metal4_encode_unsupported)
+            end
+
+            arg
+          else
+            null_arg()
+          end
+
+        {base, _} = Map.fetch!(ctx.scratch, {:moe_route_tmp, s.route_id})
+        sp_r = make_arg(space_scratch(), arg_read(), 0, base, sp_len)
+        td_r = make_arg(space_scratch(), arg_read(), 0, base + sp_stride, td_len)
+        nt_r = make_arg(space_scratch(), arg_read(), 0, base + sp_stride + td_stride, 4)
+
+        args = [
+          resolve_buf(s.x_id, arg_read(), ctx),
+          gw_arg,
+          resolve_buf(s.gate_s_id, arg_read(), ctx),
+          if(s.has_bias?, do: resolve_buf(s.gate_b_id, arg_read(), ctx), else: null_arg()),
+          uw_arg,
+          if(s.paired?, do: resolve_buf(s.up_s_id, arg_read(), ctx), else: null_arg()),
+          if(s.paired? and s.has_bias?,
+            do: resolve_buf(s.up_b_id, arg_read(), ctx),
+            else: null_arg()
+          ),
+          sp_r,
+          td_r,
+          nt_r,
+          resolve_buf(s.out_id, arg_write(), ctx)
+        ]
+
+        flags = bit(s.silu_on_up?, 0) ||| bit(Map.get(s, :round_step?, false), 1)
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(k_top)::unsigned-little-32,
+            u32!(e)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(w_rows)::unsigned-little-32, u32!(s.gate_off)::unsigned-little-32,
+            u32!(s.up_off)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
+            bool_u32(s.paired?)::unsigned-little-32, u32!(flags)::unsigned-little-32,
+            u32!(bm)::unsigned-little-32, u32!(max_tiles)::unsigned-little-32,
+            0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {max_tiles, ceil_div(n, 32), 1},
+            {128, 1, 1},
+            args,
+            params
+          )
+        ]
+
+      m > 8 ->
         throw(:metal4_encode_unsupported)
 
       true ->
