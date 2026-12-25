@@ -171,8 +171,209 @@ DEFINE_CAUSAL_DEPTHWISE_CONV1D(f16,  half)
 DEFINE_CAUSAL_DEPTHWISE_CONV1D(f32,  float)
 
 /* =========================================================================
- * Gated Delta Rule Linear Recurrence (Packed 8-Row/SG & General Paths)
+ * Gated Delta Rule Linear Recurrence (Chunked NAX Prefill, Multi-Row Small-T & General Paths)
  * ========================================================================= */
+
+static inline void dfm_gd_pow2_scale_2half(float max_abs, thread float &inv_s, thread float &s_hi) {
+    if (!(max_abs > 0.0f) || !isfinite(max_abs)) {
+        inv_s = 1.0f;
+        s_hi = 1.0f;
+        return;
+    }
+    int exp_m = int((as_type<uint>(max_abs) >> 23) & 0xFFu) - 127;
+    int e = clamp(exp_m, -120, 120);
+    inv_s = as_type<float>(uint(127 - e) << 23);
+    s_hi = as_type<float>(uint(127 + e) << 23);
+}
+
+static inline float dfm_gd_pow2_scale_1half(float max_abs, thread float &inv_s) {
+    if (!(max_abs > 0.0f) || !isfinite(max_abs)) {
+        inv_s = 1.0f;
+        return 1.0f;
+    }
+    int exp_m = int((as_type<uint>(max_abs) >> 23) & 0xFFu) - 127;
+    int e = clamp(exp_m, -120, 120);
+    inv_s = as_type<float>(uint(127 - e) << 23);
+    return as_type<float>(uint(127 + e) << 23);
+}
+
+static inline half dfm_gd_half_lo_residual(float sv, half hh) {
+    return isfinite(sv) ? half((sv - float(hh)) * 2048.0f) : half(0.0h);
+}
+
+/* Exact forward substitution for unit lower-triangular 16x16 (I + A)^{-1}.
+ * Scalar SSA registers t0..t15 avoid local-array stack spilling. */
+static inline void dfm_gd_invert_unit_lower_16(threadgroup float *sm_T, uint lid) {
+    float t0  = (lid ==  0u) ? 1.0f : 0.0f;
+    float t1  = (lid ==  1u) ? 1.0f : 0.0f;
+    float t2  = (lid ==  2u) ? 1.0f : 0.0f;
+    float t3  = (lid ==  3u) ? 1.0f : 0.0f;
+    float t4  = (lid ==  4u) ? 1.0f : 0.0f;
+    float t5  = (lid ==  5u) ? 1.0f : 0.0f;
+    float t6  = (lid ==  6u) ? 1.0f : 0.0f;
+    float t7  = (lid ==  7u) ? 1.0f : 0.0f;
+    float t8  = (lid ==  8u) ? 1.0f : 0.0f;
+    float t9  = (lid ==  9u) ? 1.0f : 0.0f;
+    float t10 = (lid == 10u) ? 1.0f : 0.0f;
+    float t11 = (lid == 11u) ? 1.0f : 0.0f;
+    float t12 = (lid == 12u) ? 1.0f : 0.0f;
+    float t13 = (lid == 13u) ? 1.0f : 0.0f;
+    float t14 = (lid == 14u) ? 1.0f : 0.0f;
+    float t15 = (lid == 15u) ? 1.0f : 0.0f;
+    if (lid < 16u) {
+        if (1u > lid)  t1  = -(sm_T[1u * 16u + 0u] * t0);
+        if (2u > lid)  t2  = -fma(sm_T[2u * 16u + 1u], t1, sm_T[2u * 16u + 0u] * t0);
+        if (3u > lid)  t3  = -fma(sm_T[3u * 16u + 2u], t2, fma(sm_T[3u * 16u + 1u], t1, sm_T[3u * 16u + 0u] * t0));
+        if (4u > lid)  t4  = -fma(sm_T[4u * 16u + 3u], t3, fma(sm_T[4u * 16u + 2u], t2, fma(sm_T[4u * 16u + 1u], t1, sm_T[4u * 16u + 0u] * t0)));
+        if (5u > lid)  t5  = -fma(sm_T[5u * 16u + 4u], t4, fma(sm_T[5u * 16u + 3u], t3, fma(sm_T[5u * 16u + 2u], t2, fma(sm_T[5u * 16u + 1u], t1, sm_T[5u * 16u + 0u] * t0))));
+        if (6u > lid)  t6  = -fma(sm_T[6u * 16u + 5u], t5, fma(sm_T[6u * 16u + 4u], t4, fma(sm_T[6u * 16u + 3u], t3, fma(sm_T[6u * 16u + 2u], t2, fma(sm_T[6u * 16u + 1u], t1, sm_T[6u * 16u + 0u] * t0)))));
+        if (7u > lid)  t7  = -fma(sm_T[7u * 16u + 6u], t6, fma(sm_T[7u * 16u + 5u], t5, fma(sm_T[7u * 16u + 4u], t4, fma(sm_T[7u * 16u + 3u], t3, fma(sm_T[7u * 16u + 2u], t2, fma(sm_T[7u * 16u + 1u], t1, sm_T[7u * 16u + 0u] * t0))))));
+        if (8u > lid)  t8  = -(fma(sm_T[8u * 16u + 3u], t3, fma(sm_T[8u * 16u + 2u], t2, fma(sm_T[8u * 16u + 1u], t1, sm_T[8u * 16u + 0u] * t0))) + fma(sm_T[8u * 16u + 7u], t7, fma(sm_T[8u * 16u + 6u], t6, fma(sm_T[8u * 16u + 5u], t5, sm_T[8u * 16u + 4u] * t4))));
+        if (9u > lid)  t9  = -fma(sm_T[9u * 16u + 8u], t8, fma(sm_T[9u * 16u + 3u], t3, fma(sm_T[9u * 16u + 2u], t2, fma(sm_T[9u * 16u + 1u], t1, sm_T[9u * 16u + 0u] * t0))) + fma(sm_T[9u * 16u + 7u], t7, fma(sm_T[9u * 16u + 6u], t6, fma(sm_T[9u * 16u + 5u], t5, sm_T[9u * 16u + 4u] * t4))));
+        if (10u > lid) t10 = -(fma(sm_T[10u * 16u + 3u], t3, fma(sm_T[10u * 16u + 2u], t2, fma(sm_T[10u * 16u + 1u], t1, sm_T[10u * 16u + 0u] * t0))) + fma(sm_T[10u * 16u + 7u], t7, fma(sm_T[10u * 16u + 6u], t6, fma(sm_T[10u * 16u + 5u], t5, sm_T[10u * 16u + 4u] * t4))) + fma(sm_T[10u * 16u + 9u], t9, sm_T[10u * 16u + 8u] * t8));
+        if (11u > lid) t11 = -(fma(sm_T[11u * 16u + 3u], t3, fma(sm_T[11u * 16u + 2u], t2, fma(sm_T[11u * 16u + 1u], t1, sm_T[11u * 16u + 0u] * t0))) + fma(sm_T[11u * 16u + 7u], t7, fma(sm_T[11u * 16u + 6u], t6, fma(sm_T[11u * 16u + 5u], t5, sm_T[11u * 16u + 4u] * t4))) + fma(sm_T[11u * 16u + 10u], t10, fma(sm_T[11u * 16u + 9u], t9, sm_T[11u * 16u + 8u] * t8)));
+        if (12u > lid) t12 = -(fma(sm_T[12u * 16u + 3u], t3, fma(sm_T[12u * 16u + 2u], t2, fma(sm_T[12u * 16u + 1u], t1, sm_T[12u * 16u + 0u] * t0))) + fma(sm_T[12u * 16u + 7u], t7, fma(sm_T[12u * 16u + 6u], t6, fma(sm_T[12u * 16u + 5u], t5, sm_T[12u * 16u + 4u] * t4))) + fma(sm_T[12u * 16u + 11u], t11, fma(sm_T[12u * 16u + 10u], t10, fma(sm_T[12u * 16u + 9u], t9, sm_T[12u * 16u + 8u] * t8))));
+        if (13u > lid) t13 = -fma(sm_T[13u * 16u + 12u], t12, fma(sm_T[13u * 16u + 3u], t3, fma(sm_T[13u * 16u + 2u], t2, fma(sm_T[13u * 16u + 1u], t1, sm_T[13u * 16u + 0u] * t0))) + fma(sm_T[13u * 16u + 7u], t7, fma(sm_T[13u * 16u + 6u], t6, fma(sm_T[13u * 16u + 5u], t5, sm_T[13u * 16u + 4u] * t4))) + fma(sm_T[13u * 16u + 11u], t11, fma(sm_T[13u * 16u + 10u], t10, fma(sm_T[13u * 16u + 9u], t9, sm_T[13u * 16u + 8u] * t8))));
+        if (14u > lid) t14 = -((fma(sm_T[14u * 16u + 3u], t3, fma(sm_T[14u * 16u + 2u], t2, fma(sm_T[14u * 16u + 1u], t1, sm_T[14u * 16u + 0u] * t0))) + fma(sm_T[14u * 16u + 7u], t7, fma(sm_T[14u * 16u + 6u], t6, fma(sm_T[14u * 16u + 5u], t5, sm_T[14u * 16u + 4u] * t4)))) + (fma(sm_T[14u * 16u + 11u], t11, fma(sm_T[14u * 16u + 10u], t10, fma(sm_T[14u * 16u + 9u], t9, sm_T[14u * 16u + 8u] * t8))) + fma(sm_T[14u * 16u + 13u], t13, sm_T[14u * 16u + 12u] * t12)));
+        if (15u > lid) t15 = -((fma(sm_T[15u * 16u + 3u], t3, fma(sm_T[15u * 16u + 2u], t2, fma(sm_T[15u * 16u + 1u], t1, sm_T[15u * 16u + 0u] * t0))) + fma(sm_T[15u * 16u + 7u], t7, fma(sm_T[15u * 16u + 6u], t6, fma(sm_T[15u * 16u + 5u], t5, sm_T[15u * 16u + 4u] * t4)))) + (fma(sm_T[15u * 16u + 11u], t11, fma(sm_T[15u * 16u + 10u], t10, fma(sm_T[15u * 16u + 9u], t9, sm_T[15u * 16u + 8u] * t8))) + fma(sm_T[15u * 16u + 14u], t14, fma(sm_T[15u * 16u + 13u], t13, sm_T[15u * 16u + 12u] * t12))));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < 16u) {
+        sm_T[ 0u * 16u + lid] = t0;  sm_T[ 1u * 16u + lid] = t1;
+        sm_T[ 2u * 16u + lid] = t2;  sm_T[ 3u * 16u + lid] = t3;
+        sm_T[ 4u * 16u + lid] = t4;  sm_T[ 5u * 16u + lid] = t5;
+        sm_T[ 6u * 16u + lid] = t6;  sm_T[ 7u * 16u + lid] = t7;
+        sm_T[ 8u * 16u + lid] = t8;  sm_T[ 9u * 16u + lid] = t9;
+        sm_T[10u * 16u + lid] = t10; sm_T[11u * 16u + lid] = t11;
+        sm_T[12u * 16u + lid] = t12; sm_T[13u * 16u + lid] = t13;
+        sm_T[14u * 16u + lid] = t14; sm_T[15u * 16u + lid] = t15;
+    }
+}
+
+static inline void dfm_gd_load_state_tile_16x32(
+    const device float *st_sg,
+    threadgroup float *st_smem,
+    uint koff,
+    uint lid
+) {
+    uint sr = lid >> 3;
+    uint sc4 = (lid & 7u) * 4u;
+    if ((ulong(st_sg) & 15ul) == 0ul) {
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 4u; pass++) {
+            uint r = pass * 4u + sr;
+            *reinterpret_cast<threadgroup float4 *>(st_smem + r * 32u + sc4) =
+                *reinterpret_cast<const device float4 *>(st_sg + ulong(r) * 128ul + koff + sc4);
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 4u; pass++) {
+            uint r = pass * 4u + sr;
+            const device float *src = st_sg + ulong(r) * 128ul + koff + sc4;
+            *reinterpret_cast<threadgroup float4 *>(st_smem + r * 32u + sc4) =
+                float4(src[0], src[1], src[2], src[3]);
+        }
+    }
+}
+
+static inline void dfm_gd_store_state_tile_16x32(
+    device float *st_sg,
+    const threadgroup float *st_smem,
+    uint koff,
+    uint lid
+) {
+    uint sr = lid >> 3;
+    uint sc4 = (lid & 7u) * 4u;
+    if ((ulong(st_sg) & 15ul) == 0ul) {
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 4u; pass++) {
+            uint r = pass * 4u + sr;
+            *reinterpret_cast<device float4 *>(st_sg + ulong(r) * 128ul + koff + sc4) =
+                *reinterpret_cast<const threadgroup float4 *>(st_smem + r * 32u + sc4);
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint pass = 0u; pass < 4u; pass++) {
+            uint r = pass * 4u + sr;
+            float4 v = *reinterpret_cast<const threadgroup float4 *>(st_smem + r * 32u + sc4);
+            device float *dst = st_sg + ulong(r) * 128ul + koff + sc4;
+            dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+        }
+    }
+}
+
+template <typename T, bool NEEDS_ROW_SCALE>
+static inline void dfm_gd_load_kq_row_128_half(
+    const device T *src,
+    threadgroup half *dst,
+    threadgroup float *row_scale_dst,
+    bool in_bounds,
+    bool norm_qk,
+    float eps,
+    float scale,
+    uint lid
+) {
+    if (!in_bounds) {
+        reinterpret_cast<threadgroup half4 *>(dst)[lid] = half4(0.0h);
+        if (NEEDS_ROW_SCALE && lid == 0u) *row_scale_dst = 1.0f;
+        return;
+    }
+    uint s_off = lid * 4u;
+    float4 v = float4(
+        float(src[s_off + 0u]),
+        float(src[s_off + 1u]),
+        float(src[s_off + 2u]),
+        float(src[s_off + 3u])
+    );
+    if (norm_qk) {
+        float sq = dot(v, v);
+        sq += simd_shuffle_xor(sq, 1);
+        sq += simd_shuffle_xor(sq, 2);
+        sq += simd_shuffle_xor(sq, 4);
+        sq += simd_shuffle_xor(sq, 8);
+        sq += simd_shuffle_xor(sq, 16);
+        float inv_rms = rsqrt(sq * (1.0f / 128.0f) + eps);
+        v = float4(vec<T, 4>(float4(vec<T, 4>(v * inv_rms)) * scale));
+    }
+    if (NEEDS_ROW_SCALE) {
+        float4 av = fabs(v);
+        float gm = simd_max(max(max(av.x, av.y), max(av.z, av.w)));
+        float inv_s = 1.0f;
+        float s = dfm_gd_pow2_scale_1half(gm, inv_s);
+        reinterpret_cast<threadgroup half4 *>(dst)[lid] = half4(v * inv_s);
+        if (lid == 0u) *row_scale_dst = s;
+    } else {
+        reinterpret_cast<threadgroup half4 *>(dst)[lid] = half4(v);
+    }
+}
+
+static inline void dfm_gd_load_kq_row_128_f32(
+    const device float *src,
+    threadgroup float *dst,
+    bool in_bounds,
+    bool norm_qk,
+    float eps,
+    float scale,
+    uint lid
+) {
+    if (!in_bounds) {
+        reinterpret_cast<threadgroup float4 *>(dst)[lid] = float4(0.0f);
+        return;
+    }
+    uint s_off = lid * 4u;
+    float4 v = float4(src[s_off + 0u], src[s_off + 1u], src[s_off + 2u], src[s_off + 3u]);
+    if (norm_qk) {
+        float sq = dot(v, v);
+        sq += simd_shuffle_xor(sq, 1);
+        sq += simd_shuffle_xor(sq, 2);
+        sq += simd_shuffle_xor(sq, 4);
+        sq += simd_shuffle_xor(sq, 8);
+        sq += simd_shuffle_xor(sq, 16);
+        float inv_rms = rsqrt(sq * (1.0f / 128.0f) + eps);
+        v = (v * inv_rms) * scale;
+    }
+    reinterpret_cast<threadgroup float4 *>(dst)[lid] = v;
+}
 
 template <typename T>
 static inline float dfm_gd_load_alog(
@@ -241,8 +442,12 @@ static inline float dfm_gd_compute_beta(
     return float(T(sig));
 }
 
+/* Coalesced float4 multi-row sequential path for T < 16 (or Dv not a multiple of 32).
+ * All 4 SGs preload and normalize up to 8 tokens of K, Q, g, and beta in parallel into
+ * threadgroup memory, then each active SG updates 8 value rows (32 rows/TG) with zero
+ * inner-loop Q/K reloads and bitwise parity with the T=1 recurrence. */
 template <typename T>
-static void dfm_gated_delta_packed_impl(
+static void dfm_gated_delta_small_t_impl(
     const device T *q,
     const device T *k,
     const device T *v,
@@ -250,22 +455,22 @@ static void dfm_gated_delta_packed_impl(
     const device uchar *beta_or_b,
     const device uchar *a_log,
     const device T *dt_bias,
-    const device uchar *mask,
     device float *state_rw,
     device T *y,
     constant GatedDeltaParams &p,
+    threadgroup float *sm_kq_f32,
+    threadgroup float *sm_gb,
     uint2 tgid,
     uint sid,
     uint lid
 ) {
-    (void)mask;
     uint n = tgid.y;
     ulong total_bhv = ulong(p.b) * ulong(p.hv);
     if (ulong(n) >= total_bhv) return;
 
-    uint row_group = tgid.x * 2u + sid;
     uint Dv = p.dv;
-    if (row_group >= (Dv >> 3)) return;
+    uint dv_base = tgid.x * 32u + sid * 8u;
+    bool active_sg = (dv_base < Dv);
 
     uint b_idx = n / p.hv;
     uint hv_idx = n - b_idx * p.hv;
@@ -281,192 +486,852 @@ static void dfm_gated_delta_packed_impl(
     bool beta_is_f32 = (p.flags & 8u) != 0u;
     bool alog_is_f32 = (p.flags & 16u) != 0u;
 
-    uint row_in_sg = lid >> 2;
-    uint lane_in_row = lid & 3u;
-    uint dv_idx = row_group * 8u + row_in_sg;
-
-    ulong qk_base = (ulong(b_idx) * ulong(T_len) * ulong(Hk) + ulong(hk_idx)) * 128ul
-                    + ulong(lane_in_row * 32u);
+    ulong qk_base = (ulong(b_idx) * ulong(T_len) * ulong(Hk) + ulong(hk_idx)) * 128ul;
     ulong qk_step = ulong(Hk) * 128ul;
-    ulong vy_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv);
+    ulong vy_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv_base);
     ulong vy_step = ulong(Hv) * ulong(Dv);
     ulong gb_base = ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx);
     ulong gb_step = ulong(Hv);
 
-    device float *st_ptr = state_rw + (ulong(n) * ulong(Dv) + ulong(dv_idx)) * 128ul
-                           + ulong(lane_in_row * 32u);
+    device float *st_base = state_rw + (ulong(n) * ulong(Dv) + ulong(dv_base)) * 128ul;
+    bool aligned_st = (ulong(st_base) & 15ul) == 0ul;
+    uint s_off = lid * 4u;
 
-    float state[32];
-    #pragma unroll
-    for (uint i = 0u; i < 32u; i++) {
-        state[i] = st_ptr[i];
+    float4 sv[8];
+    if (active_sg) {
+        if (aligned_st) {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 8u; r++) {
+                sv[r] = reinterpret_cast<const device float4 *>(st_base + ulong(r) * 128ul)[lid];
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 8u; r++) {
+                const device float *row_p = st_base + ulong(r) * 128ul + s_off;
+                sv[r] = float4(row_p[0], row_p[1], row_p[2], row_p[3]);
+            }
+        }
     }
 
-    const device T *q_p = q + qk_base;
-    const device T *k_p = k + qk_base;
-    const device T *v_p = v + vy_base;
-    device T *y_p = y + vy_base;
-    ulong gb_idx = gb_base;
+    float alog_f = dfm_gd_load_alog<T>(a_log, hv_idx, decay_from_a, alog_is_f32);
+    float dt_b = decay_from_a ? float(dt_bias[hv_idx]) : 0.0f;
+    float qk_rms_eps = norm_qk ? as_type<float>(p.qk_rms_eps_bits) : 0.0f;
+    float q_scale = norm_qk ? as_type<float>(p.q_scale_bits) : 1.0f;
+    float k_scale = norm_qk ? as_type<float>(p.k_scale_bits) : 1.0f;
+    constexpr float inv_dk = 1.0f / 128.0f;
+
+    /* Preload 8 tokens of K (rows 0..7) and Q (rows 8..15) into sm_kq_f32 (8192 B). */
+    for (uint t0 = 0u; t0 < T_len; t0 += 8u) {
+        uint rem = min(8u, T_len - t0);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; j++) {
+            uint row = sid * 4u + j;
+            uint r = row & 7u;
+            bool is_q = (row >= 8u);
+            if (r < rem) {
+                const device T *src = (is_q ? q : k) + qk_base + ulong(t0 + r) * qk_step;
+                float4 vec_val = float4(
+                    float(src[s_off + 0u]),
+                    float(src[s_off + 1u]),
+                    float(src[s_off + 2u]),
+                    float(src[s_off + 3u])
+                );
+                if (norm_qk) {
+                    float sq = dot(vec_val, vec_val);
+                    sq += simd_shuffle_xor(sq, 1);
+                    sq += simd_shuffle_xor(sq, 2);
+                    sq += simd_shuffle_xor(sq, 4);
+                    sq += simd_shuffle_xor(sq, 8);
+                    sq += simd_shuffle_xor(sq, 16);
+                    float inv_rms = rsqrt(sq * inv_dk + qk_rms_eps);
+                    float sc = is_q ? q_scale : k_scale;
+                    vec_val = float4(vec<T, 4>(float4(vec<T, 4>(vec_val * inv_rms)) * sc));
+                }
+                reinterpret_cast<threadgroup float4 *>(sm_kq_f32 + row * 128u)[lid] = vec_val;
+            }
+        }
+        if (sid == 0u && lid < rem) {
+            ulong gbi = gb_base + ulong(t0 + lid) * gb_step;
+            sm_gb[lid] = dfm_gd_compute_g_pre<T>(g_or_a, gbi, alog_f, dt_b, decay_from_a);
+            sm_gb[8u + lid] = dfm_gd_compute_beta<T>(beta_or_b, gbi, beta_from_b, beta_is_f32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active_sg) {
+            const device T *v_p = v + vy_base + ulong(t0) * vy_step;
+            device T *y_p = y + vy_base + ulong(t0) * vy_step;
+            for (uint r_t = 0u; r_t < rem; r_t++) {
+                float gt = sm_gb[r_t];
+                float bt = sm_gb[8u + r_t];
+                float4 kv = reinterpret_cast<const threadgroup float4 *>(sm_kq_f32 + r_t * 128u)[lid];
+                float4 qv = reinterpret_cast<const threadgroup float4 *>(sm_kq_f32 + (8u + r_t) * 128u)[lid];
+
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < 8u; r++) {
+                    sv[r] *= gt;
+                    float kv_mem = dot(sv[r], kv);
+                    kv_mem += simd_shuffle_xor(kv_mem, 1);
+                    kv_mem += simd_shuffle_xor(kv_mem, 2);
+                    kv_mem += simd_shuffle_xor(kv_mem, 4);
+                    kv_mem += simd_shuffle_xor(kv_mem, 8);
+                    kv_mem += simd_shuffle_xor(kv_mem, 16);
+
+                    float delta = (float(v_p[r]) - kv_mem) * bt;
+                    sv[r] = fma(kv, float4(delta), sv[r]);
+
+                    float out = dot(sv[r], qv);
+                    out += simd_shuffle_xor(out, 1);
+                    out += simd_shuffle_xor(out, 2);
+                    out += simd_shuffle_xor(out, 4);
+                    out += simd_shuffle_xor(out, 8);
+                    out += simd_shuffle_xor(out, 16);
+                    if (lid == 0u) {
+                        y_p[r] = T(out);
+                    }
+                }
+                v_p += vy_step;
+                y_p += vy_step;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (active_sg) {
+        if (aligned_st) {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 8u; r++) {
+                reinterpret_cast<device float4 *>(st_base + ulong(r) * 128ul)[lid] = sv[r];
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 8u; r++) {
+                device float *row_p = st_base + ulong(r) * 128ul + s_off;
+                row_p[0] = sv[r].x;
+                row_p[1] = sv[r].y;
+                row_p[2] = sv[r].z;
+                row_p[3] = sv[r].w;
+            }
+        }
+    }
+}
+
+/* Chunked NAX block-solved Gated DeltaNet prefill for bf16/f16 (T >= 32, Dk == 128, Dv % 32 == 0).
+ * Processes C = 16 tokens/chunk across BV = 32 value rows with 4 SGs (2x2 over Dv x Dk,
+ * 32 FP32 state regs/lane) using 2-half FP32-accurate NAX matmul2d and direct cumulative
+ * decay products (zero log/exp, safe when g_t == 0). */
+template <typename T, bool NEEDS_ROW_SCALE>
+static void dfm_gated_delta_chunked_16b_impl(
+    const device T *q,
+    const device T *k,
+    const device T *v,
+    const device uchar *g_or_a,
+    const device uchar *beta_or_b,
+    const device uchar *a_log,
+    const device T *dt_bias,
+    device float *state_rw,
+    device T *y,
+    constant GatedDeltaParams &p,
+    threadgroup half *sm_kq,
+    threadgroup float *sm_red,
+    threadgroup float *sm_T,
+    threadgroup float *sm_M,
+    threadgroup float *sm_P,
+    threadgroup float *sm_sc,
+    uint2 tgid,
+    uint sid,
+    uint lid
+) {
+    uint n = tgid.y;
+    ulong total_bhv = ulong(p.b) * ulong(p.hv);
+    uint Dv = p.dv;
+    uint dv0 = tgid.x * 32u;
+    if (ulong(n) >= total_bhv || dv0 >= Dv) return;
+
+    uint b_idx = n / p.hv;
+    uint hv_idx = n - b_idx * p.hv;
+    uint hk_idx = hv_idx / (p.hv / p.hk);
+
+    uint T_len = p.t;
+    uint Hk = p.hk;
+    uint Hv = p.hv;
+
+    bool norm_qk = (p.flags & 1u) != 0u;
+    bool decay_from_a = (p.flags & 2u) != 0u;
+    bool beta_from_b = (p.flags & 4u) != 0u;
+    bool beta_is_f32 = (p.flags & 8u) != 0u;
+    bool alog_is_f32 = (p.flags & 16u) != 0u;
+
+    float qk_rms_eps = norm_qk ? as_type<float>(p.qk_rms_eps_bits) : 0.0f;
+    float q_scale = norm_qk ? as_type<float>(p.q_scale_bits) : 1.0f;
+    float k_scale = norm_qk ? as_type<float>(p.k_scale_bits) : 1.0f;
     float alog_f = dfm_gd_load_alog<T>(a_log, hv_idx, decay_from_a, alog_is_f32);
     float dt_b = decay_from_a ? float(dt_bias[hv_idx]) : 0.0f;
 
-    if (!norm_qk) {
-        bool direct_gb = !decay_from_a && !beta_from_b;
-        for (uint t = 0u; t < T_len; t++) {
-            float gt;
-            float bt;
-            if (direct_gb) {
-                gt = reinterpret_cast<const device float *>(g_or_a)[gb_idx];
-                bt = beta_is_f32
-                    ? reinterpret_cast<const device float *>(beta_or_b)[gb_idx]
-                    : float(reinterpret_cast<const device T *>(beta_or_b)[gb_idx]);
-            } else {
-                gt = 0.0f;
-                bt = 0.0f;
-                if (lid == 0u) {
-                    gt = dfm_gd_compute_g_pre<T>(g_or_a, gb_idx, alog_f, dt_b, decay_from_a);
-                    bt = dfm_gd_compute_beta<T>(beta_or_b, gb_idx, beta_from_b, beta_is_f32);
-                }
-                gt = simd_broadcast(gt, 0);
-                bt = simd_broadcast(bt, 0);
-            }
+    uint sg_v = sid >> 1;
+    uint sg_k = sid & 1u;
+    uint dv_sg = dv0 + sg_v * 16u;
+    uint kbase = sg_k * 64u;
 
-            float part[8];
-            #pragma unroll
-            for (uint pb = 0u; pb < 8u; pb++) {
-                float acc = 0.0f;
-                #pragma unroll
-                for (uint i = 0u; i < 4u; i++) {
-                    uint e = pb * 4u + i;
-                    state[e] *= gt;
-                    acc = fma(state[e], float(k_p[e]), acc);
-                }
-                part[pb] = acc;
-            }
-            float kv_mem =
-                ((part[0] + part[1]) + (part[2] + part[3])) +
-                ((part[4] + part[5]) + (part[6] + part[7]));
-            kv_mem += simd_shuffle_xor(kv_mem, 1);
-            kv_mem += simd_shuffle_xor(kv_mem, 2);
+    ulong qk_base = (ulong(b_idx) * ulong(T_len) * ulong(Hk) + ulong(hk_idx)) * 128ul;
+    ulong qk_step = ulong(Hk) * 128ul;
+    ulong vy_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv_sg);
+    ulong vy_step = ulong(Hv) * ulong(Dv);
+    ulong gb_base = ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx);
+    ulong gb_step = ulong(Hv);
+    device float *st_sg = state_rw + (ulong(n) * ulong(Dv) + ulong(dv_sg)) * 128ul + ulong(kbase);
 
-            float delta = (float(v_p[dv_idx]) - kv_mem) * bt;
+    constexpr auto d_rd   = matmul2d_descriptor(32, 16, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto d_upd  = matmul2d_descriptor(32, 16, 16, true,  false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto d_gram = matmul2d_descriptor(16, 16, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto d_m16  = matmul2d_descriptor(16, 16, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d_rd,   execution_simdgroup> op_rd;
+    matmul2d<d_upd,  execution_simdgroup> op_upd;
+    matmul2d<d_gram, execution_simdgroup> op_gram;
+    matmul2d<d_m16,  execution_simdgroup> op_m16;
 
-            #pragma unroll
-            for (uint pb = 0u; pb < 8u; pb++) {
-                float acc = 0.0f;
-                #pragma unroll
-                for (uint i = 0u; i < 4u; i++) {
-                    uint e = pb * 4u + i;
-                    state[e] = fma(float(k_p[e]), delta, state[e]);
-                    acc = fma(state[e], float(q_p[e]), acc);
-                }
-                part[pb] = acc;
-            }
-            float out =
-                ((part[0] + part[1]) + (part[2] + part[3])) +
-                ((part[4] + part[5]) + (part[6] + part[7]));
-            out += simd_shuffle_xor(out, 1);
-            out += simd_shuffle_xor(out, 2);
-            if (lane_in_row == 0u) {
-                y_p[dv_idx] = T(out);
-            }
+    auto KQ_t   = tensor<threadgroup half, extents<int32_t, 128, 32>, tensor_inline>(sm_kq, extents<int32_t, 128, 32>());
+    auto K0_s   = KQ_t.slice<32, 16>(int32_t(kbase + 0u),  0);
+    auto K1_s   = KQ_t.slice<32, 16>(int32_t(kbase + 32u), 0);
+    auto KQ0_s  = KQ_t.slice<32, 32>(int32_t(kbase + 0u),  0);
+    auto KQ1_s  = KQ_t.slice<32, 32>(int32_t(kbase + 32u), 0);
+    auto K_full = KQ_t.slice<128, 16>(0, 0);
+    auto Q_full = KQ_t.slice<128, 16>(0, 16);
 
-            q_p += qk_step;
-            k_p += qk_step;
-            v_p += vy_step;
-            y_p += vy_step;
-            gb_idx += gb_step;
+    threadgroup float *my_red = sm_red + sg_v * 512u;
+    auto HKQ_my = tensor<threadgroup float, extents<int32_t, 16, 32>, tensor_inline>(my_red, extents<int32_t, 16, 32>());
+    threadgroup half *my_dhi = reinterpret_cast<threadgroup half *>(my_red);
+    threadgroup half *my_dlo = my_dhi + 256u;
+    auto D_hi_t = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>(my_dhi, extents<int32_t, 16, 16>());
+    auto D_lo_t = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>(my_dlo, extents<int32_t, 16, 16>());
+
+    auto T_hi_t = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>(reinterpret_cast<threadgroup half *>(sm_T), extents<int32_t, 16, 16>());
+    auto T_lo_t = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>(reinterpret_cast<threadgroup half *>(sm_T) + 256u, extents<int32_t, 16, 16>());
+    auto M_hi_t = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>(reinterpret_cast<threadgroup half *>(sm_M), extents<int32_t, 16, 16>());
+    auto M_lo_t = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>(reinterpret_cast<threadgroup half *>(sm_M) + 256u, extents<int32_t, 16, 16>());
+
+    auto S0 = op_upd.get_destination_cooperative_tensor<decltype(K0_s), decltype(D_hi_t), float>();
+    auto S1 = op_upd.get_destination_cooperative_tensor<decltype(K1_s), decltype(D_hi_t), float>();
+
+    /* Load initial recurrent state [16 Dv x 64 Dk] per SG via sm_kq staging. */
+    threadgroup float *st_smem = reinterpret_cast<threadgroup float *>(sm_kq) + sid * 512u;
+    for (uint kb = 0u; kb < 2u; kb++) {
+        dfm_gd_load_state_tile_16x32(st_sg, st_smem, kb * 32u, lid);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (kb == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < S0.get_capacity(); ++i) {
+                auto idx = S0.get_multidimensional_index(i);
+                S0[i] = st_smem[uint(idx[0]) * 32u + uint(idx[1])];
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < S1.get_capacity(); ++i) {
+                auto idx = S1.get_multidimensional_index(i);
+                S1[i] = st_smem[uint(idx[0]) * 32u + uint(idx[1])];
+            }
         }
-    } else {
-        float qk_rms_eps = as_type<float>(p.qk_rms_eps_bits);
-        float q_scale = as_type<float>(p.q_scale_bits);
-        float k_scale = as_type<float>(p.k_scale_bits);
-        constexpr float inv_dk = 1.0f / 128.0f;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint t = 0u; t < T_len; t++) {
-            float gt = 0.0f;
-            float bt = 0.0f;
-            if (lid == 0u) {
-                gt = dfm_gd_compute_g_pre<T>(g_or_a, gb_idx, alog_f, dt_b, decay_from_a);
-                bt = dfm_gd_compute_beta<T>(beta_or_b, gb_idx, beta_from_b, beta_is_f32);
-            }
-            gt = simd_broadcast(gt, 0);
-            bt = simd_broadcast(bt, 0);
-
-            float k_sq = 0.0f;
-            #pragma unroll
-            for (uint e = 0u; e < 32u; e++) {
-                float ke = float(k_p[e]);
-                k_sq = fma(ke, ke, k_sq);
-            }
-            k_sq += simd_shuffle_xor(k_sq, 1);
-            k_sq += simd_shuffle_xor(k_sq, 2);
-            float k_inv_rms = rsqrt(k_sq * inv_dk + qk_rms_eps);
-
-            float part[8];
-            #pragma unroll
-            for (uint pb = 0u; pb < 8u; pb++) {
-                float acc = 0.0f;
-                #pragma unroll
-                for (uint i = 0u; i < 4u; i++) {
-                    uint e = pb * 4u + i;
-                    state[e] *= gt;
-                    float ke = float(T(float(T(float(k_p[e]) * k_inv_rms)) * k_scale));
-                    acc = fma(state[e], ke, acc);
-                }
-                part[pb] = acc;
-            }
-            float kv_mem =
-                ((part[0] + part[1]) + (part[2] + part[3])) +
-                ((part[4] + part[5]) + (part[6] + part[7]));
-            kv_mem += simd_shuffle_xor(kv_mem, 1);
-            kv_mem += simd_shuffle_xor(kv_mem, 2);
-
-            float delta = (float(v_p[dv_idx]) - kv_mem) * bt;
-
-            float q_sq = 0.0f;
-            #pragma unroll
-            for (uint e = 0u; e < 32u; e++) {
-                float qe = float(q_p[e]);
-                q_sq = fma(qe, qe, q_sq);
-            }
-            q_sq += simd_shuffle_xor(q_sq, 1);
-            q_sq += simd_shuffle_xor(q_sq, 2);
-            float q_inv_rms = rsqrt(q_sq * inv_dk + qk_rms_eps);
-
-            #pragma unroll
-            for (uint pb = 0u; pb < 8u; pb++) {
-                float acc = 0.0f;
-                #pragma unroll
-                for (uint i = 0u; i < 4u; i++) {
-                    uint e = pb * 4u + i;
-                    float ke = float(T(float(T(float(k_p[e]) * k_inv_rms)) * k_scale));
-                    float qe = float(T(float(T(float(q_p[e]) * q_inv_rms)) * q_scale));
-                    state[e] = fma(ke, delta, state[e]);
-                    acc = fma(state[e], qe, acc);
-                }
-                part[pb] = acc;
-            }
-            float out =
-                ((part[0] + part[1]) + (part[2] + part[3])) +
-                ((part[4] + part[5]) + (part[6] + part[7]));
-            out += simd_shuffle_xor(out, 1);
-            out += simd_shuffle_xor(out, 2);
-            if (lane_in_row == 0u) {
-                y_p[dv_idx] = T(out);
-            }
-
-            q_p += qk_step;
-            k_p += qk_step;
-            v_p += vy_step;
-            y_p += vy_step;
-            gb_idx += gb_step;
+    for (uint c0 = 0u; c0 < T_len; c0 += 16u) {
+        /* Load and normalize K (rows 0..15) and Q (rows 16..31) into sm_kq. */
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; j++) {
+            uint row = sid * 8u + j;
+            uint r = row & 15u;
+            bool is_q = (row >= 16u);
+            uint gt_idx = c0 + r;
+            dfm_gd_load_kq_row_128_half<T, NEEDS_ROW_SCALE>(
+                (is_q ? q : k) + qk_base + ulong(gt_idx) * qk_step,
+                sm_kq + row * 128u,
+                sm_sc + 64u + row,
+                gt_idx < T_len,
+                norm_qk,
+                qk_rms_eps,
+                is_q ? q_scale : k_scale,
+                lid
+            );
         }
+        /* Build g, beta, cumulative decay matrix P[i, j], gamma[i], and eta[j]. */
+        if (sid == 0u) {
+            uint r = lid;
+            uint gt_idx = c0 + r;
+            bool in_chunk = (r < 16u) && (gt_idx < T_len);
+            float gv = in_chunk
+                ? dfm_gd_compute_g_pre<T>(g_or_a, gb_base + ulong(gt_idx) * gb_step, alog_f, dt_b, decay_from_a)
+                : 1.0f;
+            float bv = in_chunk
+                ? dfm_gd_compute_beta<T>(beta_or_b, gb_base + ulong(gt_idx) * gb_step, beta_from_b, beta_is_f32)
+                : 0.0f;
+            if (r < 16u) {
+                sm_sc[r] = gv;
+                sm_sc[16u + r] = bv;
+            }
+            float g0 = simd_broadcast(gv, 0);
+            float pa = 1.0f;
+            for (uint i = 0u; i < 16u; i++) {
+                float gi = simd_broadcast(gv, i);
+                float pv = 0.0f;
+                if (i == r) {
+                    pa = 1.0f;
+                    pv = 1.0f;
+                } else if (i > r) {
+                    pa *= gi;
+                    pv = pa;
+                }
+                if (r < 16u) {
+                    sm_P[i * 16u + r] = pv;
+                    if (r == 0u) sm_sc[32u + i] = g0 * pa;
+                }
+            }
+            if (r < 16u) sm_sc[48u + r] = pa;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Build T = (I + A)^{-1} on SG 0 and causal decayed QK^T matrix M on SG 2. */
+        if (sid == 0u) {
+            auto gkk = op_gram.get_destination_cooperative_tensor<decltype(K_full), decltype(K_full), float>();
+            op_gram.run(K_full, K_full, gkk);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < gkk.get_capacity(); ++i) {
+                auto idx = gkk.get_multidimensional_index(i);
+                uint col = uint(idx[0]);
+                uint row = uint(idx[1]);
+                float sc = NEEDS_ROW_SCALE ? (sm_sc[64u + row] * sm_sc[64u + col]) : 1.0f;
+                sm_T[row * 16u + col] = (col < row) ? (sm_sc[16u + row] * sm_P[row * 16u + col] * (gkk[i] * sc)) : 0.0f;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            dfm_gd_invert_unit_lower_16(sm_T, lid);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float vals[8];
+            float lm = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; i++) {
+                vals[i] = sm_T[i * 32u + lid];
+                lm = max(lm, fabs(vals[i]));
+            }
+            float inv_s, s_hi;
+            dfm_gd_pow2_scale_2half(simd_max(lm), inv_s, s_hi);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup half *th = reinterpret_cast<threadgroup half *>(sm_T);
+            threadgroup half *tl = th + 256u;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; i++) {
+                float sv = vals[i] * inv_s;
+                half hh = half(sv);
+                th[i * 32u + lid] = hh;
+                tl[i * 32u + lid] = dfm_gd_half_lo_residual(sv, hh);
+            }
+            if (lid == 0u) sm_sc[100u] = s_hi;
+        } else if (sid == 2u) {
+            auto gqk = op_gram.get_destination_cooperative_tensor<decltype(Q_full), decltype(K_full), float>();
+            op_gram.run(Q_full, K_full, gqk);
+            float lm = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < gqk.get_capacity(); ++i) {
+                auto idx = gqk.get_multidimensional_index(i);
+                uint col = uint(idx[0]);
+                uint row = uint(idx[1]);
+                float sc = NEEDS_ROW_SCALE ? (sm_sc[80u + row] * sm_sc[64u + col]) : 1.0f;
+                float mv = (col <= row) ? (sm_P[row * 16u + col] * (gqk[i] * sc)) : 0.0f;
+                sm_M[row * 16u + col] = mv;
+                lm = max(lm, fabs(mv));
+            }
+            float inv_s, s_hi;
+            dfm_gd_pow2_scale_2half(simd_max(lm), inv_s, s_hi);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float vals[8];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; i++) vals[i] = sm_M[i * 32u + lid];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup half *mh = reinterpret_cast<threadgroup half *>(sm_M);
+            threadgroup half *ml = mh + 256u;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; i++) {
+                float sv = vals[i] * inv_s;
+                half hh = half(sv);
+                mh[i * 32u + lid] = hh;
+                ml[i * 32u + lid] = dfm_gd_half_lo_residual(sv, hh);
+            }
+            if (lid == 0u) sm_sc[102u] = s_hi;
+        }
+
+        /* Compute inter-chunk state projections [H_K; H_Q] = [K; Q] @ S^T via 2-half NAX. */
+        float lm_s = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S0.get_capacity(); ++i) {
+            lm_s = max(lm_s, max(fabs(S0[i]), fabs(S1[i])));
+        }
+        float inv_ss, s_hi_s;
+        dfm_gd_pow2_scale_2half(simd_max(lm_s), inv_ss, s_hi_s);
+
+        auto r_hi = op_rd.get_right_input_cooperative_tensor<half, half, float>();
+        auto r_lo = op_rd.get_right_input_cooperative_tensor<half, half, float>();
+        auto hkq_hi = op_rd.get_destination_cooperative_tensor<decltype(KQ0_s), decltype(r_hi), float>();
+        auto hkq_lo = op_rd.get_destination_cooperative_tensor<decltype(KQ0_s), decltype(r_hi), float>();
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < hkq_hi.get_capacity(); ++i) {
+            hkq_hi[i] = 0.0f;
+            hkq_lo[i] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S0.get_capacity(); ++i) {
+            float sv = S0[i] * inv_ss;
+            half hh = half(sv);
+            r_hi[i] = hh;
+            r_lo[i] = dfm_gd_half_lo_residual(sv, hh);
+        }
+        op_rd.run(KQ0_s, r_hi, hkq_hi);
+        op_rd.run(KQ0_s, r_lo, hkq_lo);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S1.get_capacity(); ++i) {
+            float sv = S1[i] * inv_ss;
+            half hh = half(sv);
+            r_hi[i] = hh;
+            r_lo[i] = dfm_gd_half_lo_residual(sv, hh);
+        }
+        op_rd.run(KQ1_s, r_hi, hkq_hi);
+        op_rd.run(KQ1_s, r_lo, hkq_lo);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < hkq_hi.get_capacity(); ++i) {
+            hkq_hi[i] = fma(hkq_lo[i], 1.0f / 2048.0f, hkq_hi[i]) * s_hi_s;
+        }
+
+        if (sg_k == 1u) {
+            hkq_hi.store(HKQ_my);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Reduce split-K projections, solve Delta = T @ RHS, emit Y, and stage Delta_dec. */
+        if (sg_k == 0u) {
+            float lm_r = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < hkq_hi.get_capacity(); ++i) {
+                auto idx = hkq_hi.get_multidimensional_index(i);
+                uint row = uint(idx[1]);
+                uint col = uint(idx[0]);
+                if (row < 16u) {
+                    float ks_r = NEEDS_ROW_SCALE ? sm_sc[64u + row] : 1.0f;
+                    float hk_tot = (hkq_hi[i] + my_red[row * 16u + col]) * ks_r;
+                    uint gt_idx = c0 + row;
+                    float vv = (gt_idx < T_len) ? float(v[vy_base + ulong(gt_idx) * vy_step + col]) : 0.0f;
+                    float rv = sm_sc[16u + row] * (vv - sm_sc[32u + row] * hk_tot);
+                    my_red[row * 16u + col] = rv;
+                    lm_r = max(lm_r, fabs(rv));
+                } else {
+                    uint r = row - 16u;
+                    float qs_r = NEEDS_ROW_SCALE ? sm_sc[80u + r] : 1.0f;
+                    my_red[256u + r * 16u + col] =
+                        sm_sc[32u + r] * qs_r * (hkq_hi[i] + my_red[256u + r * 16u + col]);
+                }
+            }
+            float inv_sr, s_hi_r;
+            dfm_gd_pow2_scale_2half(simd_max(lm_r), inv_sr, s_hi_r);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float rv8[8];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; i++) rv8[i] = my_red[i * 32u + lid];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; i++) {
+                float sv = rv8[i] * inv_sr;
+                half hh = half(sv);
+                my_dhi[i * 32u + lid] = hh;
+                my_dlo[i * 32u + lid] = dfm_gd_half_lo_residual(sv, hh);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto delta_c = op_m16.get_destination_cooperative_tensor<decltype(T_hi_t), decltype(D_hi_t), float>();
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) delta_c[i] = 0.0f;
+            op_m16.run(T_hi_t, D_lo_t, delta_c);
+            op_m16.run(T_lo_t, D_hi_t, delta_c);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) delta_c[i] *= (1.0f / 2048.0f);
+            op_m16.run(T_hi_t, D_hi_t, delta_c);
+            float t_r_scale = sm_sc[100u] * s_hi_r;
+            float lm_d = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) {
+                float dv = delta_c[i] * t_r_scale;
+                delta_c[i] = dv;
+                lm_d = max(lm_d, fabs(dv));
+            }
+            float inv_sd, s_hi_d;
+            dfm_gd_pow2_scale_2half(simd_max(lm_d), inv_sd, s_hi_d);
+
+            auto r16_hi = op_m16.get_right_input_cooperative_tensor<half, half, float>();
+            auto r16_lo = op_m16.get_right_input_cooperative_tensor<half, half, float>();
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) {
+                float sv = delta_c[i] * inv_sd;
+                half hh = half(sv);
+                r16_hi[i] = hh;
+                r16_lo[i] = dfm_gd_half_lo_residual(sv, hh);
+            }
+            auto y_intra = op_m16.get_destination_cooperative_tensor<decltype(M_hi_t), decltype(r16_hi), float>();
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < y_intra.get_capacity(); ++i) y_intra[i] = 0.0f;
+            op_m16.run(M_hi_t, r16_lo, y_intra);
+            op_m16.run(M_lo_t, r16_hi, y_intra);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < y_intra.get_capacity(); ++i) y_intra[i] *= (1.0f / 2048.0f);
+            op_m16.run(M_hi_t, r16_hi, y_intra);
+            float m_d_scale = sm_sc[102u] * s_hi_d;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < y_intra.get_capacity(); ++i) {
+                auto idx = y_intra.get_multidimensional_index(i);
+                uint r = uint(idx[1]);
+                uint c = uint(idx[0]);
+                if (c0 + r < T_len) {
+                    y[vy_base + ulong(c0 + r) * vy_step + c] =
+                        T(fma(y_intra[i], m_d_scale, my_red[256u + r * 16u + c]));
+                }
+            }
+
+            float lm_dk = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) {
+                auto idx = delta_c.get_multidimensional_index(i);
+                uint r = uint(idx[1]);
+                float ks_r = NEEDS_ROW_SCALE ? sm_sc[64u + r] : 1.0f;
+                float dkv = delta_c[i] * (sm_sc[48u + r] * ks_r);
+                delta_c[i] = dkv;
+                lm_dk = max(lm_dk, fabs(dkv));
+            }
+            float inv_sdk, s_hi_dk;
+            dfm_gd_pow2_scale_2half(simd_max(lm_dk), inv_sdk, s_hi_dk);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) {
+                auto idx = delta_c.get_multidimensional_index(i);
+                uint r = uint(idx[1]);
+                uint c = uint(idx[0]);
+                float sv = delta_c[i] * inv_sdk;
+                half hh = half(sv);
+                my_dhi[r * 16u + c] = hh;
+                my_dlo[r * 16u + c] = dfm_gd_half_lo_residual(sv, hh);
+            }
+            if (lid == 0u) sm_sc[104u + sg_v] = s_hi_dk;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Update recurrent state S = gamma_end * S + K^T @ Delta_dec via 2-half NAX. */
+        float gamma_end = sm_sc[32u + 15u];
+        float s_hi_dk = sm_sc[104u + sg_v];
+        auto u = op_upd.get_destination_cooperative_tensor<decltype(K0_s), decltype(D_hi_t), float>();
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < u.get_capacity(); ++i) u[i] = 0.0f;
+        op_upd.run(K0_s, D_lo_t, u);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < u.get_capacity(); ++i) u[i] *= (1.0f / 2048.0f);
+        op_upd.run(K0_s, D_hi_t, u);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S0.get_capacity(); ++i) S0[i] = fma(S0[i], gamma_end, u[i] * s_hi_dk);
+
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < u.get_capacity(); ++i) u[i] = 0.0f;
+        op_upd.run(K1_s, D_lo_t, u);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < u.get_capacity(); ++i) u[i] *= (1.0f / 2048.0f);
+        op_upd.run(K1_s, D_hi_t, u);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S1.get_capacity(); ++i) S1[i] = fma(S1[i], gamma_end, u[i] * s_hi_dk);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma unroll
-    for (uint i = 0u; i < 32u; i++) {
-        st_ptr[i] = state[i];
+    /* Store updated recurrent state back to global memory via sm_kq staging. */
+    for (uint kb = 0u; kb < 2u; kb++) {
+        if (kb == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < S0.get_capacity(); ++i) {
+                auto idx = S0.get_multidimensional_index(i);
+                st_smem[uint(idx[0]) * 32u + uint(idx[1])] = S0[i];
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < S1.get_capacity(); ++i) {
+                auto idx = S1.get_multidimensional_index(i);
+                st_smem[uint(idx[0]) * 32u + uint(idx[1])] = S1[i];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        dfm_gd_store_state_tile_16x32(st_sg, st_smem, kb * 32u, lid);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/* Chunked NAX block-solved Gated DeltaNet prefill for native FP32 (T >= 32, Dk == 128, Dv % 32 == 0). */
+static void dfm_gated_delta_chunked_f32_impl(
+    const device float *q,
+    const device float *k,
+    const device float *v,
+    const device uchar *g_or_a,
+    const device uchar *beta_or_b,
+    const device uchar *a_log,
+    const device float *dt_bias,
+    device float *state_rw,
+    device float *y,
+    constant GatedDeltaParams &p,
+    threadgroup float *sm_kq,
+    threadgroup float *sm_red,
+    threadgroup float *sm_T,
+    threadgroup float *sm_M,
+    threadgroup float *sm_P,
+    threadgroup float *sm_sc,
+    uint2 tgid,
+    uint sid,
+    uint lid
+) {
+    uint n = tgid.y;
+    ulong total_bhv = ulong(p.b) * ulong(p.hv);
+    uint Dv = p.dv;
+    uint dv0 = tgid.x * 32u;
+    if (ulong(n) >= total_bhv || dv0 >= Dv) return;
+
+    uint b_idx = n / p.hv;
+    uint hv_idx = n - b_idx * p.hv;
+    uint hk_idx = hv_idx / (p.hv / p.hk);
+
+    uint T_len = p.t;
+    uint Hk = p.hk;
+    uint Hv = p.hv;
+
+    bool norm_qk = (p.flags & 1u) != 0u;
+    bool decay_from_a = (p.flags & 2u) != 0u;
+    bool beta_from_b = (p.flags & 4u) != 0u;
+    bool beta_is_f32 = (p.flags & 8u) != 0u;
+    bool alog_is_f32 = (p.flags & 16u) != 0u;
+
+    float qk_rms_eps = norm_qk ? as_type<float>(p.qk_rms_eps_bits) : 0.0f;
+    float q_scale = norm_qk ? as_type<float>(p.q_scale_bits) : 1.0f;
+    float k_scale = norm_qk ? as_type<float>(p.k_scale_bits) : 1.0f;
+    float alog_f = dfm_gd_load_alog<float>(a_log, hv_idx, decay_from_a, alog_is_f32);
+    float dt_b = decay_from_a ? dt_bias[hv_idx] : 0.0f;
+
+    uint sg_v = sid >> 1;
+    uint sg_k = sid & 1u;
+    uint dv_sg = dv0 + sg_v * 16u;
+    uint kbase = sg_k * 64u;
+
+    ulong qk_base = (ulong(b_idx) * ulong(T_len) * ulong(Hk) + ulong(hk_idx)) * 128ul;
+    ulong qk_step = ulong(Hk) * 128ul;
+    ulong vy_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv_sg);
+    ulong vy_step = ulong(Hv) * ulong(Dv);
+    ulong gb_base = ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx);
+    ulong gb_step = ulong(Hv);
+    device float *st_sg = state_rw + (ulong(n) * ulong(Dv) + ulong(dv_sg)) * 128ul + ulong(kbase);
+
+    constexpr auto d_rd   = matmul2d_descriptor(32, 16, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto d_upd  = matmul2d_descriptor(32, 16, 16, true,  false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto d_gram = matmul2d_descriptor(16, 16, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto d_m16  = matmul2d_descriptor(16, 16, 16, false, false, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<d_rd,   execution_simdgroup> op_rd;
+    matmul2d<d_upd,  execution_simdgroup> op_upd;
+    matmul2d<d_gram, execution_simdgroup> op_gram;
+    matmul2d<d_m16,  execution_simdgroup> op_m16;
+
+    auto KQ_t   = tensor<threadgroup float, extents<int32_t, 128, 32>, tensor_inline>(sm_kq, extents<int32_t, 128, 32>());
+    auto K0_s   = KQ_t.slice<32, 16>(int32_t(kbase + 0u),  0);
+    auto K1_s   = KQ_t.slice<32, 16>(int32_t(kbase + 32u), 0);
+    auto KQ0_s  = KQ_t.slice<32, 32>(int32_t(kbase + 0u),  0);
+    auto KQ1_s  = KQ_t.slice<32, 32>(int32_t(kbase + 32u), 0);
+    auto K_full = KQ_t.slice<128, 16>(0, 0);
+    auto Q_full = KQ_t.slice<128, 16>(0, 16);
+
+    threadgroup float *my_red = sm_red + sg_v * 512u;
+    auto HKQ_my = tensor<threadgroup float, extents<int32_t, 16, 32>, tensor_inline>(my_red, extents<int32_t, 16, 32>());
+    auto D_f_t  = tensor<threadgroup float, extents<int32_t, 16, 16>, tensor_inline>(my_red, extents<int32_t, 16, 16>());
+    auto T_f_t  = tensor<threadgroup float, extents<int32_t, 16, 16>, tensor_inline>(sm_T, extents<int32_t, 16, 16>());
+    auto M_f_t  = tensor<threadgroup float, extents<int32_t, 16, 16>, tensor_inline>(sm_M, extents<int32_t, 16, 16>());
+
+    auto S0 = op_upd.get_destination_cooperative_tensor<decltype(K0_s), decltype(D_f_t), float>();
+    auto S1 = op_upd.get_destination_cooperative_tensor<decltype(K1_s), decltype(D_f_t), float>();
+
+    threadgroup float *st_smem = sm_kq + sid * 512u;
+    for (uint kb = 0u; kb < 2u; kb++) {
+        dfm_gd_load_state_tile_16x32(st_sg, st_smem, kb * 32u, lid);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (kb == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < S0.get_capacity(); ++i) {
+                auto idx = S0.get_multidimensional_index(i);
+                S0[i] = st_smem[uint(idx[0]) * 32u + uint(idx[1])];
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < S1.get_capacity(); ++i) {
+                auto idx = S1.get_multidimensional_index(i);
+                S1[i] = st_smem[uint(idx[0]) * 32u + uint(idx[1])];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint c0 = 0u; c0 < T_len; c0 += 16u) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; j++) {
+            uint row = sid * 8u + j;
+            uint r = row & 15u;
+            bool is_q = (row >= 16u);
+            uint gt_idx = c0 + r;
+            dfm_gd_load_kq_row_128_f32(
+                (is_q ? q : k) + qk_base + ulong(gt_idx) * qk_step,
+                sm_kq + row * 128u,
+                gt_idx < T_len,
+                norm_qk,
+                qk_rms_eps,
+                is_q ? q_scale : k_scale,
+                lid
+            );
+        }
+        if (sid == 0u) {
+            uint r = lid;
+            uint gt_idx = c0 + r;
+            bool in_chunk = (r < 16u) && (gt_idx < T_len);
+            float gv = in_chunk
+                ? dfm_gd_compute_g_pre<float>(g_or_a, gb_base + ulong(gt_idx) * gb_step, alog_f, dt_b, decay_from_a)
+                : 1.0f;
+            float bv = in_chunk
+                ? dfm_gd_compute_beta<float>(beta_or_b, gb_base + ulong(gt_idx) * gb_step, beta_from_b, beta_is_f32)
+                : 0.0f;
+            if (r < 16u) {
+                sm_sc[r] = gv;
+                sm_sc[16u + r] = bv;
+            }
+            float g0 = simd_broadcast(gv, 0);
+            float pa = 1.0f;
+            for (uint i = 0u; i < 16u; i++) {
+                float gi = simd_broadcast(gv, i);
+                float pv = 0.0f;
+                if (i == r) {
+                    pa = 1.0f;
+                    pv = 1.0f;
+                } else if (i > r) {
+                    pa *= gi;
+                    pv = pa;
+                }
+                if (r < 16u) {
+                    sm_P[i * 16u + r] = pv;
+                    if (r == 0u) sm_sc[32u + i] = g0 * pa;
+                }
+            }
+            if (r < 16u) sm_sc[48u + r] = pa;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sid == 0u) {
+            auto gkk = op_gram.get_destination_cooperative_tensor<decltype(K_full), decltype(K_full), float>();
+            op_gram.run(K_full, K_full, gkk);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < gkk.get_capacity(); ++i) {
+                auto idx = gkk.get_multidimensional_index(i);
+                uint col = uint(idx[0]);
+                uint row = uint(idx[1]);
+                sm_T[row * 16u + col] = (col < row) ? (sm_sc[16u + row] * sm_P[row * 16u + col] * gkk[i]) : 0.0f;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            dfm_gd_invert_unit_lower_16(sm_T, lid);
+        } else if (sid == 2u) {
+            auto gqk = op_gram.get_destination_cooperative_tensor<decltype(Q_full), decltype(K_full), float>();
+            op_gram.run(Q_full, K_full, gqk);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < gqk.get_capacity(); ++i) {
+                auto idx = gqk.get_multidimensional_index(i);
+                uint col = uint(idx[0]);
+                uint row = uint(idx[1]);
+                sm_M[row * 16u + col] = (col <= row) ? (sm_P[row * 16u + col] * gqk[i]) : 0.0f;
+            }
+        }
+
+        auto r_f = op_rd.get_right_input_cooperative_tensor<float, float, float>();
+        auto hkq = op_rd.get_destination_cooperative_tensor<decltype(KQ0_s), decltype(r_f), float>();
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < hkq.get_capacity(); ++i) hkq[i] = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S0.get_capacity(); ++i) r_f[i] = S0[i];
+        op_rd.run(KQ0_s, r_f, hkq);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S1.get_capacity(); ++i) r_f[i] = S1[i];
+        op_rd.run(KQ1_s, r_f, hkq);
+
+        if (sg_k == 1u) {
+            hkq.store(HKQ_my);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_k == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < hkq.get_capacity(); ++i) {
+                auto idx = hkq.get_multidimensional_index(i);
+                uint row = uint(idx[1]);
+                uint col = uint(idx[0]);
+                if (row < 16u) {
+                    float hk_tot = hkq[i] + my_red[row * 16u + col];
+                    uint gt_idx = c0 + row;
+                    float vv = (gt_idx < T_len) ? v[vy_base + ulong(gt_idx) * vy_step + col] : 0.0f;
+                    my_red[row * 16u + col] = sm_sc[16u + row] * (vv - sm_sc[32u + row] * hk_tot);
+                } else {
+                    uint r = row - 16u;
+                    my_red[256u + r * 16u + col] = sm_sc[32u + r] * (hkq[i] + my_red[256u + r * 16u + col]);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            auto delta_c = op_m16.get_destination_cooperative_tensor<decltype(T_f_t), decltype(D_f_t), float>();
+            op_m16.run(T_f_t, D_f_t, delta_c);
+            delta_c.store(D_f_t);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            auto y_intra = op_m16.get_destination_cooperative_tensor<decltype(M_f_t), decltype(D_f_t), float>();
+            op_m16.run(M_f_t, D_f_t, y_intra);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < y_intra.get_capacity(); ++i) {
+                auto idx = y_intra.get_multidimensional_index(i);
+                uint r = uint(idx[1]);
+                uint c = uint(idx[0]);
+                if (c0 + r < T_len) {
+                    y[vy_base + ulong(c0 + r) * vy_step + c] = y_intra[i] + my_red[256u + r * 16u + c];
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) {
+                auto idx = delta_c.get_multidimensional_index(i);
+                uint r = uint(idx[1]);
+                uint c = uint(idx[0]);
+                my_red[r * 16u + c] = delta_c[i] * sm_sc[48u + r];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float gamma_end = sm_sc[32u + 15u];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S0.get_capacity(); ++i) {
+            S0[i] *= gamma_end;
+            S1[i] *= gamma_end;
+        }
+        op_upd.run(K0_s, D_f_t, S0);
+        op_upd.run(K1_s, D_f_t, S1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint kb = 0u; kb < 2u; kb++) {
+        if (kb == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < S0.get_capacity(); ++i) {
+                auto idx = S0.get_multidimensional_index(i);
+                st_smem[uint(idx[0]) * 32u + uint(idx[1])] = S0[i];
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < S1.get_capacity(); ++i) {
+                auto idx = S1.get_multidimensional_index(i);
+                st_smem[uint(idx[0]) * 32u + uint(idx[1])] = S1[i];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        dfm_gd_store_state_tile_16x32(st_sg, st_smem, kb * 32u, lid);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -743,7 +1608,13 @@ kernel void dfm_m4_gated_delta_step_##SFX(                                      
     dfm_gated_delta_step_impl<T>(                                                         \
         q, k, v, g_or_a, beta_or_b, a_log, dt_bias, mask, state_rw, y, p, tgid, sid, lid  \
     );                                                                                    \
-}                                                                                         \
+}
+
+DEFINE_GATED_DELTA_STEP(bf16, bfloat)
+DEFINE_GATED_DELTA_STEP(f16,  half)
+DEFINE_GATED_DELTA_STEP(f32,  float)
+
+#define DEFINE_GATED_DELTA_PACKED_16B(SFX, T, NEEDS_ROW_SCALE)                            \
 kernel void dfm_m4_gated_delta_packed_##SFX(                                              \
     const device T *q [[buffer(0)]],                                                      \
     const device T *k [[buffer(1)]],                                                      \
@@ -760,14 +1631,64 @@ kernel void dfm_m4_gated_delta_packed_##SFX(                                    
     uint sid [[simdgroup_index_in_threadgroup]],                                          \
     uint lid [[thread_index_in_simdgroup]]                                                \
 ) {                                                                                       \
-    dfm_gated_delta_packed_impl<T>(                                                       \
-        q, k, v, g_or_a, beta_or_b, a_log, dt_bias, mask, state_rw, y, p, tgid, sid, lid  \
-    );                                                                                    \
+    (void)mask;                                                                           \
+    alignas(16) threadgroup half  sm_kq[32 * 128];                                        \
+    alignas(16) threadgroup float sm_red[2 * 512];                                        \
+    alignas(16) threadgroup float sm_T[256];                                              \
+    alignas(16) threadgroup float sm_M[256];                                              \
+    alignas(16) threadgroup float sm_P[256];                                              \
+    threadgroup float sm_sc[128];                                                         \
+    if (p.t >= 16u && (p.dv & 31u) == 0u) {                                               \
+        dfm_gated_delta_chunked_16b_impl<T, NEEDS_ROW_SCALE>(                             \
+            q, k, v, g_or_a, beta_or_b, a_log, dt_bias, state_rw, y, p,                   \
+            sm_kq, sm_red, sm_T, sm_M, sm_P, sm_sc, tgid, sid, lid                        \
+        );                                                                                \
+    } else {                                                                              \
+        dfm_gated_delta_small_t_impl<T>(                                                  \
+            q, k, v, g_or_a, beta_or_b, a_log, dt_bias, state_rw, y, p,                   \
+            reinterpret_cast<threadgroup float *>(sm_kq), sm_sc, tgid, sid, lid           \
+        );                                                                                \
+    }                                                                                     \
 }
 
-DEFINE_GATED_DELTA_STEP(bf16, bfloat)
-DEFINE_GATED_DELTA_STEP(f16,  half)
-DEFINE_GATED_DELTA_STEP(f32,  float)
+DEFINE_GATED_DELTA_PACKED_16B(bf16, bfloat, true)
+DEFINE_GATED_DELTA_PACKED_16B(f16,  half,   false)
+
+kernel void dfm_m4_gated_delta_packed_f32(
+    const device float *q [[buffer(0)]],
+    const device float *k [[buffer(1)]],
+    const device float *v [[buffer(2)]],
+    const device uchar *g_or_a [[buffer(3)]],
+    const device uchar *beta_or_b [[buffer(4)]],
+    const device uchar *a_log [[buffer(5)]],
+    const device float *dt_bias [[buffer(6)]],
+    const device uchar *mask [[buffer(7)]],
+    device float *state_rw [[buffer(8)]],
+    device float *y [[buffer(9)]],
+    constant GatedDeltaParams &p [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sid [[simdgroup_index_in_threadgroup]],
+    uint lid [[thread_index_in_simdgroup]]
+) {
+    (void)mask;
+    alignas(16) threadgroup float sm_kq[32 * 128];
+    alignas(16) threadgroup float sm_red[2 * 512];
+    alignas(16) threadgroup float sm_T[256];
+    alignas(16) threadgroup float sm_M[256];
+    alignas(16) threadgroup float sm_P[256];
+    threadgroup float sm_sc[96];
+    if (p.t >= 16u && (p.dv & 31u) == 0u) {
+        dfm_gated_delta_chunked_f32_impl(
+            q, k, v, g_or_a, beta_or_b, a_log, dt_bias, state_rw, y, p,
+            sm_kq, sm_red, sm_T, sm_M, sm_P, sm_sc, tgid, sid, lid
+        );
+    } else {
+        dfm_gated_delta_small_t_impl<float>(
+            q, k, v, g_or_a, beta_or_b, a_log, dt_bias, state_rw, y, p,
+            sm_kq, sm_sc, tgid, sid, lid
+        );
+    }
+}
 
 /* =========================================================================
  * Fused T=1 Gated Delta Rule Linear Recurrence + Grouped/Gated RMSNorm

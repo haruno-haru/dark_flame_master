@@ -405,10 +405,10 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
       end
 
       has_mask? = s.mask_id != nil
-      # Decode (T < 4) is DRAM-bandwidth bound on state_rw: 1 SG/row coalesced float4
-      # reads 4 cache lines/SG instead of 32 strided lines. Prefill (T >= 4) is register-
-      # compute bound and packs 8 rows/SG (32 f32 state regs/lane).
-      packed? = t >= 4 and dk == 128 and rem(dv, 8) == 0 and not has_mask?
+      # Single-token decode (T == 1) uses the 1-SG/row step kernel; multi-token
+      # sequences (T >= 2, Dk == 128, Dv % 8 == 0, unmasked) use the packed kernel
+      # (coalesced float4 8-row/SG for T < 16, chunked NAX block-solved for T >= 16).
+      packed? = t >= 2 and dk == 128 and rem(dv, 8) == 0 and not has_mask?
 
       kid =
         case {packed?, s.type} do
@@ -468,7 +468,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
 
       {gx, tg_x} =
         if packed? do
-          {ceil_div(div(dv, 8), 2), 64}
+          {ceil_div(dv, 32), 128}
         else
           {ceil_div(dv, 4), 128}
         end

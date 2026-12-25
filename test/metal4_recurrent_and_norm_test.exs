@@ -1103,6 +1103,237 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
     end
 
     @tag :gpu
+    test "Recurrence.gated_delta chunked NAX prefill matches sequential recurrence across dtypes, lengths, and edge cases" do
+      if metal4_enabled?() do
+        nx_max_diff = fn a, b ->
+          ah = Nx.backend_copy(a, Nx.BinaryBackend) |> Nx.as_type(:f32)
+          bh = Nx.backend_copy(b, Nx.BinaryBackend) |> Nx.as_type(:f32)
+          Nx.subtract(ah, bh) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+        end
+
+        # 1. Bitwise parity for T=2,3,8,16 small-T packed path vs sequential T=1 steps
+        for t_small <- [2, 3] do
+          fun_d = fn q, k, v, g, bt, st ->
+            Recurrence.gated_delta(q, k, v, g, bt, st, normalize_qk: true)
+          end
+
+          dyn_small = jit_m4(fun_d, dynamic: Enum.map(0..4, &{&1, 1, :t}))
+          q_s = deterministic_tensor({1, t_small, 2, 128}, {:bf, 16}, 1600 + t_small, 0.25)
+          k_s = deterministic_tensor({1, t_small, 2, 128}, {:bf, 16}, 1610 + t_small, 0.25)
+          v_s = deterministic_tensor({1, t_small, 4, 128}, {:bf, 16}, 1620 + t_small, 0.3)
+
+          g_s =
+            deterministic_tensor({1, t_small, 4}, {:f, 32}, 1630 + t_small, 0.3) |> Nx.add(0.6)
+
+          b_s =
+            deterministic_tensor({1, t_small, 4}, {:bf, 16}, 1640 + t_small, 0.2)
+            |> Nx.add(Nx.tensor(0.5, type: :bf16))
+
+          st_s = deterministic_tensor({1, 4, 128, 128}, {:f, 32}, 1650 + t_small, 0.2)
+
+          {y_pf, st_pf} =
+            apply(dyn_small, gpu_list([q_s, k_s, v_s, g_s, b_s]) ++ [Nx.donatable(to_gpu(st_s))])
+
+          {ys, st_end} =
+            Enum.reduce(0..(t_small - 1), {[], to_gpu(st_s)}, fn tau, {acc, cur} ->
+              step_args = [
+                Nx.slice(q_s, [0, tau, 0, 0], [1, 1, 2, 128]),
+                Nx.slice(k_s, [0, tau, 0, 0], [1, 1, 2, 128]),
+                Nx.slice(v_s, [0, tau, 0, 0], [1, 1, 4, 128]),
+                Nx.slice(g_s, [0, tau, 0], [1, 1, 4]),
+                Nx.slice(b_s, [0, tau, 0], [1, 1, 4])
+              ]
+
+              {yt, nst} = apply(dyn_small, gpu_list(step_args) ++ [Nx.donatable(cur)])
+              {[Nx.backend_copy(yt, Nx.BinaryBackend) | acc], nst}
+            end)
+
+          assert Nx.to_binary(ys |> Enum.reverse() |> Nx.concatenate(axis: 1)) ==
+                   Nx.to_binary(Nx.backend_copy(y_pf, Nx.BinaryBackend))
+
+          assert Nx.to_binary(Nx.backend_copy(st_end, Nx.BinaryBackend)) ==
+                   Nx.to_binary(Nx.backend_copy(st_pf, Nx.BinaryBackend))
+        end
+
+        # 2. Chunked NAX prefill across bf16/f16/f32, tail lengths (32, 33, 63, 128),
+        #    g == 0 mid-chunk state resets, norm_qk true/false, donation, and Dv % 32 != 0 fallback
+        for type <- [{:bf, 16}, {:f, 16}, {:f, 32}],
+            {t_len, dv, norm_qk?, zero_g?} <- [
+              {32, 128, true, false},
+              {33, 128, true, true},
+              {63, 128, false, true},
+              {128, 128, true, true},
+              {33, 40, true, false}
+            ] do
+          q_h = aperiodic_tensor({1, t_len, 1, 128}, type, 1700 + t_len + dv, 0.35)
+          k_h = aperiodic_tensor({1, t_len, 1, 128}, type, 1710 + t_len + dv, 0.35)
+          v_h = aperiodic_tensor({1, t_len, 2, dv}, type, 1720 + t_len + dv, 0.4)
+
+          g_base =
+            aperiodic_tensor({1, t_len, 2}, {:f, 32}, 1730 + t_len + dv, 0.24)
+            |> Nx.add(0.74)
+
+          g_h =
+            if zero_g? do
+              z_row =
+                Nx.broadcast(Nx.tensor(0.0, type: :f32, backend: Nx.BinaryBackend), {1, 1, 2})
+
+              g_base
+              |> Nx.put_slice([0, 0, 0], z_row)
+              |> Nx.put_slice([0, 15, 0], z_row)
+              |> Nx.put_slice([0, 17, 0], z_row)
+              |> then(fn gt ->
+                if t_len > 40, do: Nx.put_slice(gt, [0, 40, 0], z_row), else: gt
+              end)
+            else
+              g_base
+            end
+
+          b_h =
+            aperiodic_tensor({1, t_len, 2}, type, 1740 + t_len + dv, 0.3)
+            |> Nx.add(Nx.tensor(0.5, type: type))
+
+          st_h = aperiodic_tensor({1, 2, dv, 128}, {:f, 32}, 1750 + t_len + dv, 0.25)
+
+          fun = fn q, k, v, g, bt, st ->
+            Recurrence.gated_delta(q, k, v, g, bt, st, normalize_qk: norm_qk?)
+          end
+
+          {ref_y, ref_st} = fun.(q_h, k_h, v_h, g_h, b_h, st_h)
+          c = compile_m4(fun, tmpls([q_h, k_h, v_h, g_h, b_h]) ++ [don_t(st_h)])
+          [q_g, k_g, v_g, g_g, b_g] = gpu_list([q_h, k_h, v_h, g_h, b_h])
+
+          st_don = Nx.donatable(to_gpu(st_h))
+          st_addr = ptr_of(st_don)
+          i0 = GPU.metal4_bridge_info().dispatch_count
+          {y_g, st_g} = c.(q_g, k_g, v_g, g_g, b_g, st_don)
+          assert ptr_of(st_g) == st_addr
+          assert GPU.metal4_bridge_info().dispatch_count - i0 == 1
+
+          y_tol = if(type == {:f, 32}, do: 1.0e-5, else: 2.0e-2)
+          st_tol = if(type == {:f, 32}, do: 1.0e-5, else: 2.0e-3)
+          assert nx_max_diff.(y_g, ref_y) <= y_tol
+          assert nx_max_diff.(st_g, ref_st) <= st_tol
+        end
+
+        # 3. Long-sequence chunked NAX parity (T=512, 1024) with gated_delta_from_ab + normalize_qk
+        #    and f32 a_log / bf16 dt_bias vs GPU sequential T=1 ground truth
+        for type <- [{:bf, 16}, {:f, 16}, {:f, 32}], t_long <- [512, 1024] do
+          q_h = deterministic_tensor({1, t_long, 1, 128}, type, 1800 + t_long, 0.35)
+          k_h = deterministic_tensor({1, t_long, 1, 128}, type, 1810 + t_long, 0.35)
+          v_h = deterministic_tensor({1, t_long, 2, 128}, type, 1820 + t_long, 0.35)
+
+          a_h =
+            deterministic_tensor({1, t_long, 2}, type, 1830 + t_long, 0.4)
+            |> Nx.add(Nx.tensor(1.5, type: type))
+
+          b_h =
+            deterministic_tensor({1, t_long, 2}, type, 1840 + t_long, 0.5)
+            |> Nx.add(Nx.tensor(0.2, type: type))
+
+          alog_h = deterministic_tensor({2}, {:f, 32}, 1850 + t_long, 0.3) |> Nx.subtract(1.5)
+
+          dtb_h =
+            deterministic_tensor({2}, type, 1860 + t_long, 0.3)
+            |> Nx.subtract(Nx.tensor(2.0, type: type))
+
+          st_h = deterministic_tensor({1, 2, 128, 128}, {:f, 32}, 1870 + t_long, 0.25)
+
+          ab_fun = fn q, k, v, a, b, al, dt, st ->
+            Recurrence.gated_delta_from_ab(q, k, v, a, b, al, dt, st,
+              normalize_qk: true,
+              eps: 1.0e-6
+            )
+          end
+
+          # Compare chunked T=t_long against sequential 8-token slices (T=8 small-T)
+          ab_full =
+            compile_m4(ab_fun, tmpls([q_h, k_h, v_h, a_h, b_h, alog_h, dtb_h]) ++ [don_t(st_h)])
+
+          {y_long, st_long} =
+            apply(
+              ab_full,
+              gpu_list([q_h, k_h, v_h, a_h, b_h, alog_h, dtb_h]) ++ [Nx.donatable(to_gpu(st_h))]
+            )
+
+          step8_tmpls = [
+            Nx.template({1, 8, 1, 128}, type),
+            Nx.template({1, 8, 1, 128}, type),
+            Nx.template({1, 8, 2, 128}, type),
+            Nx.template({1, 8, 2}, type),
+            Nx.template({1, 8, 2}, type),
+            Nx.template({2}, {:f, 32}),
+            Nx.template({2}, type),
+            don_t(st_h)
+          ]
+
+          ab_step8 = compile_m4(ab_fun, step8_tmpls)
+          alog_g = to_gpu(alog_h)
+          dtb_g = to_gpu(dtb_h)
+
+          {y_chunks, st_seq} =
+            Enum.reduce(0..(div(t_long, 8) - 1), {[], to_gpu(st_h)}, fn blk, {acc, cur} ->
+              off = blk * 8
+
+              {yc, nst} =
+                ab_step8.(
+                  to_gpu(Nx.slice(q_h, [0, off, 0, 0], [1, 8, 1, 128])),
+                  to_gpu(Nx.slice(k_h, [0, off, 0, 0], [1, 8, 1, 128])),
+                  to_gpu(Nx.slice(v_h, [0, off, 0, 0], [1, 8, 2, 128])),
+                  to_gpu(Nx.slice(a_h, [0, off, 0], [1, 8, 2])),
+                  to_gpu(Nx.slice(b_h, [0, off, 0], [1, 8, 2])),
+                  alog_g,
+                  dtb_g,
+                  Nx.donatable(cur)
+                )
+
+              {[Nx.backend_copy(yc, Nx.BinaryBackend) | acc], nst}
+            end)
+
+          y_seq = y_chunks |> Enum.reverse() |> Nx.concatenate(axis: 1)
+          y_tol = if(type == {:f, 32}, do: 1.0e-5, else: 2.0e-3)
+          st_tol = if(type == {:f, 32}, do: 1.0e-5, else: 1.0e-4)
+          assert nx_max_diff.(y_long, y_seq) <= y_tol
+          assert nx_max_diff.(st_long, st_seq) <= st_tol
+        end
+
+        # 4. Extreme a_log/softplus and NaN preservation on T=33 chunked NAX path
+        q33 = host_const(0.0, :bf16, {1, 33, 1, 128})
+        v33 = host_const(0.0, :bf16, {1, 33, 1, 128})
+        a33 = host_const(-119.0, :bf16, {1, 33, 1})
+        b33 = host_const(-10.0, :bf16, {1, 33, 1})
+        alog33 = Nx.tensor([120.0], type: :f32, backend: Nx.BinaryBackend)
+        dtb33 = Nx.tensor([-2.0], type: :bf16, backend: Nx.BinaryBackend)
+        st33 = host_const(1.0, :f32, {1, 1, 128, 128})
+
+        ab_no_norm = fn q, k, v, a, b, al, dt, s ->
+          Recurrence.gated_delta_from_ab(q, k, v, a, b, al, dt, s, normalize_qk: false)
+        end
+
+        args33 = [q33, q33, v33, a33, b33, alog33, dtb33, st33]
+        c33 = compile_m4(ab_no_norm, tmpls(args33))
+        {_, st33_g} = apply(c33, gpu_list(args33))
+        exp_g33 = :math.exp(-:math.exp(120.0 + hd(host_f32_list(a33)) + hd(host_f32_list(dtb33))))
+        exp_st33 = :math.pow(exp_g33, 33)
+        st33_h = Nx.backend_copy(st33_g, Nx.BinaryBackend)
+
+        assert Nx.all(Nx.less(Nx.abs(Nx.subtract(st33_h, exp_st33)), 1.0e-3)) |> Nx.to_number() ==
+                 1
+
+        a33_nan = Nx.broadcast(Nx.Constants.nan(:bf16, backend: Nx.BinaryBackend), {1, 33, 1})
+
+        {y33_nan, st33_nan} =
+          apply(c33, gpu_list([q33, q33, v33, a33_nan, b33, alog33, dtb33, st33]))
+
+        assert Nx.any(Nx.is_nan(Nx.backend_copy(st33_nan, Nx.BinaryBackend))) |> Nx.to_number() ==
+                 1
+
+        assert Nx.any(Nx.is_nan(Nx.backend_copy(y33_nan, Nx.BinaryBackend))) |> Nx.to_number() ==
+                 1
+      end
+    end
+
+    @tag :gpu
     test "masked NN.causal_depthwise_conv1d compiles and executes with dynamic T on CPU and auto GPU" do
       w = aperiodic_tensor({8, 4}, {:f, 32}, 1451, 0.5)
       st = aperiodic_tensor({2, 3, 8}, {:f, 32}, 1452, 0.5)

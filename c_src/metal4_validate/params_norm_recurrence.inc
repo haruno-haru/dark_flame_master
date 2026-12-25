@@ -241,8 +241,8 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
                 if (p.dk != 128u || (p.dv % 8u) != 0u || has_mask) return DFM_M4_E_BOUNDS;
             }
             uint64_t bhv = 0u, gx_need = 0u, gx_tot = 0u;
-            uint64_t tg_need = packed ? 64u : 128u;
-            gx_need = packed ? dfm_m4_ceil_div_u64(p.dv / 8u, 2u) : dfm_m4_ceil_div_u64(p.dv, 4u);
+            uint64_t tg_need = 128u;
+            gx_need = packed ? dfm_m4_ceil_div_u64(p.dv, 32u) : dfm_m4_ceil_div_u64(p.dv, 4u);
             if (!dfm_m4_mul_u64(p.b, p.hv, &bhv) || bhv > UINT32_MAX ||
                 !dfm_m4_mul_u64(gx_need, tg_need, &gx_tot) || gx_tot > UINT32_MAX ||
                 tg_total != tg_need ||

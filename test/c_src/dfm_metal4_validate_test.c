@@ -1707,7 +1707,7 @@ static void build_valid_plan_for_kid(
             cmds[1].nargs = 10u; cmds[1].params_len = sizeof(M4GatedDeltaParams);
             cmds[1].alias_a = 0xFFu; cmds[1].alias_b = 0xFFu;
             cmds[1].grid[0] = packed ? 1u : 4u; cmds[1].grid[1] = 4u; cmds[1].grid[2] = 1u;
-            cmds[1].tg[0] = packed ? 64u : 128u; cmds[1].tg[1] = 1u; cmds[1].tg[2] = 1u;
+            cmds[1].tg[0] = 128u; cmds[1].tg[1] = 1u; cmds[1].tg[2] = 1u;
             cmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, qk_b);
             cmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, qk_b);
             cmds[1].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, vy_b);
@@ -2635,8 +2635,8 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
             p.k_scale_bits = 0x3DB50000u;
         }
         int packed = (p.flags & 64u) != 0u;
-        c->tg[0] = packed ? 64u : 128u;
-        c->grid[0] = packed ? (uint32_t)dfm_m4_ceil_div_u64(p.dv / 8u, 2u) : (uint32_t)dfm_m4_ceil_div_u64(p.dv, 4u);
+        c->tg[0] = 128u;
+        c->grid[0] = packed ? (uint32_t)dfm_m4_ceil_div_u64(p.dv, 32u) : (uint32_t)dfm_m4_ceil_div_u64(p.dv, 4u);
         c->grid[1] = p.b * p.hv;
         memcpy(c->params, &p, sizeof(p));
     } else if (m->family == M4_FAM_QUANT_GATHER_W4) {
@@ -3567,7 +3567,7 @@ static void test_gated_delta_validation(void) {
     cmds[1].alias_a = 0xFFu;
     cmds[1].alias_b = 0xFFu;
     cmds[1].grid[0] = 1u; cmds[1].grid[1] = 4u; cmds[1].grid[2] = 1u;
-    cmds[1].tg[0] = 64u; cmds[1].tg[1] = 1u; cmds[1].tg[2] = 1u;
+    cmds[1].tg[0] = 128u; cmds[1].tg[1] = 1u; cmds[1].tg[2] = 1u;
     cmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, qk_b);
     cmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, qk_b);
     cmds[1].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, vy_b);
@@ -3596,6 +3596,53 @@ static void test_gated_delta_validation(void) {
     DfmM4BufBinding outs_don[2] = { outs[0], ins[7] };
     CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs_don, 2u, NULL, &active, NULL) == DFM_M4_OK);
     CHECK(active == 1u);
+
+    /* Packed launch geometry bounds: reject stale tg=64 and mismatched grid[0] for Dv=128, T=64 */
+    {
+        uint64_t qk64 = 1u * 64u * 2u * 128u * 2u;
+        uint64_t vy64 = 1u * 64u * 4u * 128u * 2u;
+        uint64_t ab64 = 1u * 64u * 4u * 2u;
+        uint64_t st64 = 1u * 4u * 128u * 128u * 4u;
+        DfmM4BufBinding ins64[8] = {
+            make_binding(0u, 0u, qk64, 65536u),
+            make_binding(1u, 0u, qk64, 65536u),
+            make_binding(2u, 0u, vy64, 131072u),
+            make_binding(3u, 0u, ab64, 4096u),
+            make_binding(4u, 0u, ab64, 4096u),
+            make_binding(5u, 0u, hv_b, 4096u),
+            make_binding(6u, 0u, hv_b, 4096u),
+            make_binding(7u, 0u, st64, 524288u)
+        };
+        DfmM4BufBinding outs64[2] = {
+            make_binding(8u, 0u, vy64, 131072u),
+            make_binding(9u, 0u, st64, 524288u)
+        };
+        DfmM4Cmd cmds64[2];
+        cmds64[0] = make_copy_cmd(DFM_M4_SPACE_IN, 7u, 0u, DFM_M4_SPACE_OUT, 1u, 0u, st64, 1);
+        cmds64[1] = cmds[1];
+        cmds64[1].grid[0] = 4u;
+        cmds64[1].tg[0] = 128u;
+        cmds64[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, qk64);
+        cmds64[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, qk64);
+        cmds64[1].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, vy64);
+        cmds64[1].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, ab64);
+        cmds64[1].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, ab64);
+        cmds64[1].args[8] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 1u, 0u, st64);
+        cmds64[1].args[9] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, vy64);
+        M4GatedDeltaParams gp64 = gp;
+        gp64.t = 64u;
+        gp64.dv = 128u;
+        memcpy(cmds64[1].params, &gp64, sizeof(gp64));
+        plen = pack_plan(plan, sizeof(plan), cmds64, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins64, 8u, outs64, 2u, NULL, &active, NULL) == DFM_M4_OK);
+        cmds64[1].tg[0] = 64u;
+        plen = pack_plan(plan, sizeof(plan), cmds64, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins64, 8u, outs64, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        cmds64[1].tg[0] = 128u;
+        cmds64[1].grid[0] = 8u;
+        plen = pack_plan(plan, sizeof(plan), cmds64, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins64, 8u, outs64, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
 
     /* Reject Hv % Hk != 0, packed with Dk=64, packed with mask, beta_from_b + beta_is_f32, non-zero pad */
     gp.hv = 3u;
