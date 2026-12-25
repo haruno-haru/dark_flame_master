@@ -179,6 +179,10 @@ defmodule DarkFlameMaster.TieredTableTest do
         TieredTable.open([spec], io_threads: :auto)
       end
 
+      assert_raise ArgumentError, ~r/:eviction_policy/, fn ->
+        TieredTable.open([spec], eviction_policy: :fifo)
+      end
+
       assert_raise ArgumentError, ~r/:bits/, fn ->
         TieredTable.open([%{spec | bits: 3}])
       end
@@ -613,6 +617,244 @@ defmodule DarkFlameMaster.TieredTableTest do
       assert st_after.misses == m_before
       assert st_after.disk_read_bytes == d_before
       assert st_after.hits > h_before
+    end
+
+    test "2-segment SLRU protects hot working set from one-shot cold scans across serial and parallel I/O" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      # 32,768 rows * 64 B/row = 2 MiB weights (> 1 MiB cache cap of 64 pages: 48 Protected + 16 Probationary)
+      rows = 32_768
+      dim = 128
+      file_path = Path.join(dir, "slru_scan.bin")
+
+      w_bin =
+        for r <- 0..(rows - 1), into: <<>> do
+          pat = rem(r, 16) * 0x11111111
+          :binary.copy(<<pat::little-unsigned-32>>, 16)
+        end
+
+      s_bin = :binary.copy(Nx.to_binary(Nx.tensor([0.5, 0.25], type: :bf16)), rows)
+      b_bin = :binary.copy(Nx.to_binary(Nx.tensor([-1.0, 0.5], type: :bf16)), rows)
+
+      w_off = 0
+      s_off = byte_size(w_bin)
+      b_off = s_off + byte_size(s_bin)
+      File.write!(file_path, w_bin <> s_bin <> b_bin)
+
+      spec = %{
+        path: file_path,
+        w_offset: w_off,
+        s_offset: s_off,
+        b_offset: b_off,
+        rows: rows,
+        dim: dim,
+        bits: 4,
+        group_size: 64,
+        mode: :affine,
+        type: :bf16
+      }
+
+      # 16 hot pages (256 rows/page) -> 16 weight pages + 2 s/b pages = 18 pages (< 48 Protected cap)
+      hot_rows = for p <- 0..15, do: [p * 256]
+      # 96 one-shot cold scan pages (> 64 total cache capacity -> completely evicts plain LRU)
+      scan_rows = for p <- 32..127, do: [p * 256]
+
+      idx_hot = Nx.tensor([hot_rows], type: :s64, backend: Nx.BinaryBackend)
+      idx_scan = Nx.tensor([scan_rows], type: :s64, backend: Nx.BinaryBackend)
+
+      for io_threads <- [1, 8] do
+        t_lru =
+          TieredTable.open!([spec],
+            cache_mib: 1,
+            nocache: true,
+            io_threads: io_threads,
+            eviction_policy: :lru
+          )
+
+        t_slru =
+          TieredTable.open!([spec],
+            cache_mib: 1,
+            nocache: true,
+            io_threads: io_threads,
+            eviction_policy: :slru
+          )
+
+        on_exit(fn ->
+          TieredTable.close(t_lru)
+          TieredTable.close(t_slru)
+        end)
+
+        assert t_lru.eviction_policy == :lru
+        assert t_slru.eviction_policy == :slru
+
+        # Access 1: loads the 16 distinct weight pages into Probationary (shared s/b pages hit 16x and promote)
+        ref_hot = TieredTable.gather_rows!(t_lru, idx_hot, format: :binary)
+        assert TieredTable.gather_rows!(t_slru, idx_hot, format: :binary) == ref_hot
+        st_slru_1 = TieredTable.stats(t_slru)
+        assert st_slru_1.probationary_bytes == 16 * 16_384
+
+        # Access 2: promotes hot set into Protected segment in SLRU
+        assert TieredTable.gather_rows!(t_lru, idx_hot, format: :binary) == ref_hot
+        assert TieredTable.gather_rows!(t_slru, idx_hot, format: :binary) == ref_hot
+        st_slru_2 = TieredTable.stats(t_slru)
+        assert st_slru_2.protected_bytes == st_slru_2.cache_bytes
+        assert st_slru_2.probationary_bytes == 0
+
+        # One-shot cold scan (> 1.5x total cache capacity)
+        scan_lru = TieredTable.gather_rows!(t_lru, idx_scan, format: :binary)
+        scan_slru = TieredTable.gather_rows!(t_slru, idx_scan, format: :binary)
+        assert scan_slru == scan_lru
+
+        st_lru_pre = TieredTable.stats(t_lru)
+        st_slru_pre = TieredTable.stats(t_slru)
+        assert st_slru_pre.cache_bytes == 1024 * 1024
+        assert st_slru_pre.protected_bytes <= 48 * 16_384
+        assert st_slru_pre.protected_bytes >= st_slru_2.protected_bytes
+
+        # Re-read hot set: SLRU hits 100% with ZERO misses; plain LRU misses all 16 hot weight pages
+        assert TieredTable.gather_rows!(t_lru, idx_hot, format: :binary) == ref_hot
+        assert TieredTable.gather_rows!(t_slru, idx_hot, format: :binary) == ref_hot
+
+        st_lru_post = TieredTable.stats(t_lru)
+        st_slru_post = TieredTable.stats(t_slru)
+
+        assert st_slru_post.misses == st_slru_pre.misses
+        assert st_slru_post.disk_read_bytes == st_slru_pre.disk_read_bytes
+        assert st_lru_post.misses >= st_lru_pre.misses + 16
+      end
+    end
+
+    test "non-blocking prefetch_rows and prefetch_pages warm cache asynchronously without SLRU pollution" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      rows = 16_384
+      dim = 128
+      file_path = Path.join(dir, "prefetch_table.bin")
+
+      w_bin =
+        for r <- 0..(rows - 1), into: <<>> do
+          pat = rem(r * 3 + 1, 16) * 0x11111111
+          :binary.copy(<<pat::little-unsigned-32>>, 16)
+        end
+
+      s_bin = :binary.copy(Nx.to_binary(Nx.tensor([0.5, 0.25], type: :bf16)), rows)
+      b_bin = :binary.copy(Nx.to_binary(Nx.tensor([-0.5, 0.25], type: :bf16)), rows)
+
+      File.write!(file_path, w_bin <> s_bin <> b_bin)
+
+      spec = %{
+        path: file_path,
+        w_offset: 0,
+        s_offset: byte_size(w_bin),
+        b_offset: byte_size(w_bin) + byte_size(s_bin),
+        rows: rows,
+        dim: dim,
+        bits: 4,
+        group_size: 64,
+        mode: :affine,
+        type: :bf16
+      }
+
+      t_ref = TieredTable.open!([spec], cache_mib: 0, nocache: true, io_threads: 1)
+
+      t_slru =
+        TieredTable.open!([spec],
+          cache_mib: 2,
+          nocache: true,
+          io_threads: 4,
+          eviction_policy: :slru
+        )
+
+      t_nc = TieredTable.open!([spec], cache_mib: 0, nocache: true, io_threads: 4)
+
+      on_exit(fn ->
+        TieredTable.close(t_ref)
+        TieredTable.close(t_slru)
+        TieredTable.close(t_nc)
+      end)
+
+      # Uncached handle returns {:ok, 0} without error
+      pf_rows = for p <- 0..15, do: [p * 256]
+      idx_pf = Nx.tensor([pf_rows], type: :s64, backend: Nx.BinaryBackend)
+      assert {:ok, 0} == TieredTable.prefetch_rows(t_nc, idx_pf)
+      assert {:ok, 0} == TieredTable.prefetch_pages(t_nc, [0, {0, 1}, {0, 2, 2}])
+
+      # Invalid page spec raises ArgumentError
+      assert_raise ArgumentError, ~r/invalid page spec/, fn ->
+        TieredTable.prefetch_pages(t_slru, [{1, 0}])
+      end
+
+      # Prefetch 16 distinct row pages asynchronously
+      {:ok, enq} = TieredTable.prefetch_rows(t_slru, idx_pf)
+      assert enq >= 16
+
+      # Wait briefly for background I/O pool to complete all enqueued pages
+      wait_until_prefetched = fn tbl, target ->
+        Enum.reduce_while(1..200, nil, fn _, _ ->
+          if TieredTable.stats(tbl).prefetches >= target do
+            {:halt, :ok}
+          else
+            Process.sleep(1)
+            {:cont, :timeout}
+          end
+        end)
+      end
+
+      assert :ok == wait_until_prefetched.(t_slru, enq)
+
+      st_after_pf = TieredTable.stats(t_slru)
+      assert st_after_pf.misses == 0
+      assert st_after_pf.protected_bytes == 0
+      assert st_after_pf.probationary_bytes == enq * 16_384
+
+      # 1st demand gather_rows hits 100% with 0 misses; the 16 unique weight pages stay in Probationary
+      # (shared scale/bias pages are read 16x across the batch and legitimately promote to Protected)
+      ref_bin = TieredTable.gather_rows!(t_ref, idx_pf, format: :binary)
+      got_1 = TieredTable.gather_rows!(t_slru, idx_pf, format: :binary)
+      assert got_1 == ref_bin
+
+      st_after_read1 = TieredTable.stats(t_slru)
+      assert st_after_read1.misses == 0
+      assert st_after_read1.disk_read_bytes == st_after_pf.disk_read_bytes
+      assert st_after_read1.hits >= 16
+      assert st_after_read1.probationary_bytes == 16 * 16_384
+
+      # 2nd demand gather_rows promotes to Protected
+      got_2 = TieredTable.gather_rows!(t_slru, idx_pf, format: :binary)
+      assert got_2 == ref_bin
+      st_after_read2 = TieredTable.stats(t_slru)
+      assert st_after_read2.protected_bytes == enq * 16_384
+      assert st_after_read2.probationary_bytes == 0
+
+      # prefetch_pages warms additional pages (including range tuple & OOB skip)
+      {:ok, enq_pages} = TieredTable.prefetch_pages(t_slru, [{0, 20, 4}, {0, 999_999}])
+      assert enq_pages == 4
+      assert :ok == wait_until_prefetched.(t_slru, enq + 4)
+
+      idx_p20 = Nx.tensor([[20 * 256], [21 * 256], [22 * 256], [23 * 256]], type: :u32)
+      idx_p20_bin = Nx.to_binary(idx_p20)
+      misses_pre = TieredTable.stats(t_slru).misses
+
+      assert TieredTable.gather_rows!(t_slru, idx_p20_bin, index_type: :u32) ==
+               TieredTable.gather_rows!(t_ref, idx_p20_bin, index_type: :u32)
+
+      # Only the 1 scale/bias page if uncached; all 4 weight pages were prefetched
+      assert TieredTable.stats(t_slru).misses <= misses_pre + 2
+
+      # Concurrent prefetch + gather + close stress test
+      idx_burst = Nx.tensor([for(p <- 24..63, do: [p * 256])], type: :s32)
+      {:ok, _} = TieredTable.prefetch_rows(t_slru, idx_burst)
+      assert :ok == TieredTable.close(t_slru)
+      assert {:error, :closed} == TieredTable.prefetch_rows(t_slru, idx_pf)
+      assert {:error, :closed} == TieredTable.prefetch_pages(t_slru, [0])
+
+      st_closed = TieredTable.stats(t_slru)
+      assert st_closed.open_fds == 0
+      assert st_closed.cache_bytes == 0
+      assert st_closed.protected_bytes == 0
+      assert st_closed.probationary_bytes == 0
     end
   end
 

@@ -954,7 +954,9 @@ defmodule DarkFlameMaster.NIF do
   @spec tiered_table_open(
           [tuple()],
           non_neg_integer(),
-          boolean() | {boolean(), non_neg_integer()}
+          boolean()
+          | {boolean(), non_neg_integer()}
+          | {boolean(), non_neg_integer(), non_neg_integer()}
         ) ::
           {:ok, reference()}
           | {:error,
@@ -970,6 +972,16 @@ defmodule DarkFlameMaster.NIF do
           {:ok, binary()}
           | {:error, :closed | :unexpected_eof | {:errno, integer()} | binary()}
   def tiered_table_gather_rows(_handle, _indices_bin, _idx_dtype, _zero_oob?),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tiered_table_prefetch_rows(reference(), binary(), :s32 | :u32 | :s64, boolean()) ::
+          {:ok, non_neg_integer()} | {:error, :closed | binary()}
+  def tiered_table_prefetch_rows(_handle, _indices_bin, _idx_dtype, _zero_oob?),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tiered_table_prefetch_pages(reference(), binary()) ::
+          {:ok, non_neg_integer()} | {:error, :closed | binary()}
+  def tiered_table_prefetch_pages(_handle, _page_pairs_bin),
     do: :erlang.nif_error(:nif_not_loaded)
 
   @spec tiered_table_stats(reference()) :: map()

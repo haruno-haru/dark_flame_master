@@ -1,7 +1,8 @@
 defmodule DarkFlameMaster.TieredTable do
   @moduledoc """
   Storage-backed multi-table quantized embedding row store with an optional
-  bounded host-RAM page-aligned LRU cache.
+  bounded host-RAM page-aligned cache (`:slru` scan-resistant 2-segment SLRU
+  by default, or `:lru`) and non-blocking background prefetch.
 
   Reads quantized rows (`4`-bit or `8`-bit, `:affine` or `:symmetric`,
   group size `32`, `64`, or `128`, output `:bf16` or `:f16`) directly from
@@ -16,11 +17,26 @@ defmodule DarkFlameMaster.TieredTable do
   alias DarkFlameMaster.NIF
 
   @enforce_keys [:ref, :num_tables, :dims, :total_dim, :type, :cache_mib, :nocache]
-  defstruct [:ref, :num_tables, :dims, :total_dim, :type, :cache_mib, :nocache, io_threads: 0]
+  defstruct [
+    :ref,
+    :num_tables,
+    :dims,
+    :total_dim,
+    :type,
+    :cache_mib,
+    :nocache,
+    io_threads: 0,
+    eviction_policy: :slru
+  ]
 
   @type quant_mode :: :affine | :symmetric
+  @type eviction_policy :: :lru | :slru
   @type output_type :: :bf16 | :f16 | {:bf, 16} | {:f, 16}
   @type index_type :: :s32 | :u32 | :s64 | {:s, 32} | {:u, 32} | {:s, 64}
+  @type page_spec ::
+          non_neg_integer()
+          | {non_neg_integer(), non_neg_integer()}
+          | {non_neg_integer(), non_neg_integer(), non_neg_integer()}
 
   @type table_spec :: %{
           required(:w_offset) => non_neg_integer(),
@@ -44,7 +60,10 @@ defmodule DarkFlameMaster.TieredTable do
           hits: non_neg_integer(),
           misses: non_neg_integer(),
           disk_read_bytes: non_neg_integer(),
-          open_fds: non_neg_integer()
+          open_fds: non_neg_integer(),
+          prefetches: non_neg_integer(),
+          protected_bytes: non_neg_integer(),
+          probationary_bytes: non_neg_integer()
         }
 
   @type t :: %__MODULE__{
@@ -55,12 +74,14 @@ defmodule DarkFlameMaster.TieredTable do
           type: {:bf, 16} | {:f, 16},
           cache_mib: non_neg_integer(),
           nocache: boolean(),
-          io_threads: non_neg_integer()
+          io_threads: non_neg_integer(),
+          eviction_policy: eviction_policy()
         }
 
   @valid_bits [4, 8]
   @valid_group_sizes [32, 64, 128]
   @valid_modes [:affine, :symmetric]
+  @valid_policies [:lru, :slru]
   @max_io_threads 16
 
   @doc """
@@ -88,13 +109,24 @@ defmodule DarkFlameMaster.TieredTable do
     * `:io_threads` - maximum concurrent threads used for cold-miss `pread` batches
       (default `0` = auto `min(8, max(1, nproc))`, `1` = single-threaded serial, capped
       at `16`)
+    * `:eviction_policy` - page-cache replacement policy: `:slru` (scan-resistant
+      2-segment SLRU with 75% Protected and 25% Probationary segments, default) or
+      `:lru` (single-segment LRU)
   """
   @spec open([table_spec()], keyword()) :: {:ok, t()} | {:error, term()}
   def open(tables, opts \\ []) when is_list(tables) and is_list(opts) do
-    opts = Keyword.validate!(opts, cache_mib: 256, nocache: true, io_threads: 0)
+    opts =
+      Keyword.validate!(opts,
+        cache_mib: 256,
+        nocache: true,
+        io_threads: 0,
+        eviction_policy: :slru
+      )
+
     cache_mib = Keyword.fetch!(opts, :cache_mib)
     nocache? = Keyword.fetch!(opts, :nocache)
     io_threads_raw = Keyword.fetch!(opts, :io_threads)
+    eviction_policy = Keyword.fetch!(opts, :eviction_policy)
 
     if tables == [] do
       raise ArgumentError, "TieredTable.open/2 requires a non-empty list of table specs"
@@ -115,7 +147,13 @@ defmodule DarkFlameMaster.TieredTable do
             "TieredTable.open/2 :io_threads must be a non-negative integer, got #{inspect(io_threads_raw)}"
     end
 
+    unless eviction_policy in @valid_policies do
+      raise ArgumentError,
+            "TieredTable.open/2 :eviction_policy must be :lru or :slru, got #{inspect(eviction_policy)}"
+    end
+
     io_threads = min(io_threads_raw, @max_io_threads)
+    policy_code = if eviction_policy == :slru, do: 1, else: 0
 
     {tuples_rev, dims_rev, common_type} =
       tables
@@ -134,7 +172,7 @@ defmodule DarkFlameMaster.TieredTable do
     tuples = Enum.reverse(tuples_rev)
     dims = Enum.reverse(dims_rev)
 
-    case NIF.tiered_table_open(tuples, cache_mib, {nocache?, io_threads}) do
+    case NIF.tiered_table_open(tuples, cache_mib, {nocache?, io_threads, policy_code}) do
       {:ok, ref} ->
         {:ok,
          %__MODULE__{
@@ -145,7 +183,8 @@ defmodule DarkFlameMaster.TieredTable do
            type: common_type,
            cache_mib: cache_mib,
            nocache: nocache?,
-           io_threads: io_threads
+           io_threads: io_threads,
+           eviction_policy: eviction_policy
          }}
 
       {:error, _reason} = err ->
@@ -300,8 +339,87 @@ defmodule DarkFlameMaster.TieredTable do
   end
 
   @doc """
+  Enqueues missing storage pages for `row_indices` onto the handle's bounded
+  background I/O pool without blocking on disk reads.
+
+  Accepts the same `%Nx.Tensor{}` or packed index `binary()` formats as
+  `gather_rows/3`. Returns `{:ok, enqueued_pages}` immediately (`0` when
+  `cache_mib: 0`, empty indices, or all pages are already resident/queued).
+
+  ## Options
+
+    * `:zero_oob` - when `true` (default), out-of-bounds indices are skipped; when
+      `false`, they clamp to `[0, rows - 1]`
+    * `:index_type` - index integer type for binary inputs (`:s64`, `:s32`, or `:u32`,
+      default `:s64`)
+  """
+  @spec prefetch_rows(t(), Nx.Tensor.t() | binary(), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def prefetch_rows(handle, row_indices, opts \\ [])
+
+  def prefetch_rows(%__MODULE__{} = handle, %Nx.Tensor{} = row_indices, opts)
+      when is_list(opts) do
+    opts = Keyword.validate!(opts, zero_oob: true, index_type: nil)
+    zero_oob? = validate_bool!(Keyword.fetch!(opts, :zero_oob), :zero_oob)
+    idx_atom = normalize_index_type!(row_indices.type)
+
+    if opts[:index_type] != nil and normalize_index_type!(opts[:index_type]) != idx_atom do
+      raise ArgumentError,
+            "TieredTable.prefetch_rows/3 :index_type #{inspect(opts[:index_type])} does not match tensor type #{inspect(row_indices.type)}"
+    end
+
+    rank = tuple_size(row_indices.shape)
+
+    if rank < 1 or elem(row_indices.shape, rank - 1) != handle.num_tables do
+      raise ArgumentError,
+            "TieredTable.prefetch_rows/3 requires row_indices shape {..., #{handle.num_tables}}, got #{inspect(row_indices.shape)}"
+    end
+
+    NIF.tiered_table_prefetch_rows(handle.ref, Nx.to_binary(row_indices), idx_atom, zero_oob?)
+  end
+
+  def prefetch_rows(%__MODULE__{} = handle, row_indices, opts)
+      when is_binary(row_indices) and is_list(opts) do
+    opts = Keyword.validate!(opts, zero_oob: true, index_type: :s64)
+    zero_oob? = validate_bool!(Keyword.fetch!(opts, :zero_oob), :zero_oob)
+    idx_atom = normalize_index_type!(Keyword.fetch!(opts, :index_type))
+
+    elem_bytes = if idx_atom == :s64, do: 8, else: 4
+    row_stride = handle.num_tables * elem_bytes
+
+    if rem(byte_size(row_indices), row_stride) != 0 do
+      raise ArgumentError,
+            "TieredTable.prefetch_rows/3 binary byte_size (#{byte_size(row_indices)}) is not divisible by num_tables * #{elem_bytes} (#{row_stride})"
+    end
+
+    NIF.tiered_table_prefetch_rows(handle.ref, row_indices, idx_atom, zero_oob?)
+  end
+
+  @doc """
+  Enqueues raw `16 KiB` backing-file pages onto the handle's bounded background
+  I/O pool without blocking on disk reads.
+
+  Each element in `pages` may be:
+
+    * `page_idx` - shorthand for `{0, page_idx}`
+    * `{table_idx, page_idx}` - `16 KiB` page index in table `table_idx`'s weight file
+    * `{table_idx, start_page, count}` - `count` consecutive pages starting at `start_page`
+
+  Returns `{:ok, enqueued_pages}` immediately.
+  """
+  @spec prefetch_pages(t(), [page_spec()], keyword()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def prefetch_pages(%__MODULE__{} = handle, pages, opts \\ [])
+      when is_list(pages) and is_list(opts) do
+    _ = Keyword.validate!(opts, [])
+    pairs_bin = encode_page_specs!(pages, handle.num_tables)
+    NIF.tiered_table_prefetch_pages(handle.ref, pairs_bin)
+  end
+
+  @doc """
   Returns live host-cache and I/O statistics for `handle`:
-  `%{cache_bytes, capacity_bytes, hits, misses, disk_read_bytes, open_fds}`.
+  `%{cache_bytes, capacity_bytes, hits, misses, disk_read_bytes, open_fds,
+  prefetches, protected_bytes, probationary_bytes}`.
   """
   @spec stats(t()) :: stats()
   def stats(%__MODULE__{ref: ref}) do
@@ -482,6 +600,42 @@ defmodule DarkFlameMaster.TieredTable do
   defp resolve_binary_output_shape!(other, _n_tok, _num_tables, _total_dim) do
     raise ArgumentError,
           "TieredTable.gather_rows/3 :shape must be nil or a tuple, got #{inspect(other)}"
+  end
+
+  defp encode_page_specs!(pages, num_tables) do
+    pages
+    |> Enum.reduce([], fn
+      page_idx, acc when is_integer(page_idx) and page_idx >= 0 ->
+        [<<0::little-unsigned-32, page_idx::little-unsigned-64>> | acc]
+
+      {table_idx, page_idx}, acc
+      when is_integer(table_idx) and table_idx >= 0 and table_idx < num_tables and
+             is_integer(page_idx) and page_idx >= 0 ->
+        [<<table_idx::little-unsigned-32, page_idx::little-unsigned-64>> | acc]
+
+      {table_idx, start_page, count}, acc
+      when is_integer(table_idx) and table_idx >= 0 and table_idx < num_tables and
+             is_integer(start_page) and start_page >= 0 and is_integer(count) and count >= 0 ->
+        if count == 0 do
+          acc
+        else
+          # Cap expansion to the NIF batch limit to avoid unbounded allocations on huge ranges.
+          capped = min(count, 256)
+
+          chunk =
+            for off <- 0..(capped - 1), into: <<>> do
+              <<table_idx::little-unsigned-32, start_page + off::little-unsigned-64>>
+            end
+
+          [chunk | acc]
+        end
+
+      other, _acc ->
+        raise ArgumentError,
+              "TieredTable.prefetch_pages/3 invalid page spec #{inspect(other)} for num_tables=#{num_tables}"
+    end)
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
   end
 
   defp build_output_tensor(out_bin, type, out_shape, Nx.BinaryBackend) do

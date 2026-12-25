@@ -21,6 +21,16 @@
 #define DFM_TT_SEEN_HT_CAP            512u
 #define DFM_TT_UNCACHED_BATCH_PAGES   64u
 #define DFM_TT_UNCACHED_SEEN_CAP      128u
+#define DFM_TT_POLICY_LRU             0u
+#define DFM_TT_POLICY_SLRU            1u
+#define DFM_TT_NODE_PROTECTED_BIT     0x80000000u
+#define DFM_TT_NODE_BG_PREF_BIT       0x40000000u
+#define DFM_TT_PREFETCH_SEQ_MASK      0x3FFFFFFFu
+#define DFM_TT_PF_QUEUE_CAP           512u
+#define DFM_TT_PF_QUEUE_MASK          (DFM_TT_PF_QUEUE_CAP - 1u)
+#define DFM_TT_PF_SEEN_CAP            1024u
+
+struct DfmTieredTable;
 
 typedef struct {
     char *path;
@@ -53,8 +63,29 @@ typedef struct {
     int32_t lru_prev;
     int32_t lru_next;
     int32_t hash_slot;
-    uint32_t prefetch_seq;
+    uint32_t prefetch_seq; /* bit 31: protected, bit 30: bg_prefetched, bits 0..29: gather seq */
 } DfmTtLruNode;
+
+typedef struct {
+    uint32_t fd_idx;
+    uint64_t page_idx;
+    int fd;
+    uint64_t file_size;
+} DfmTtPfReq;
+
+typedef struct {
+    uint32_t fd_idx;
+    uint64_t page_idx;
+    uint32_t valid_bytes;
+    uint64_t read_bytes;
+    uint8_t *buf;
+    int valid;
+} DfmTtPfReady;
+
+typedef struct {
+    struct DfmTieredTable *owner;
+    uint32_t worker_idx;
+} DfmTtWorkerCtx;
 
 typedef struct {
     int fd;
@@ -76,6 +107,7 @@ typedef struct {
     int init_attempted;
     int shutdown;
     pthread_t *threads;
+    DfmTtWorkerCtx *worker_ctxs;
     uint32_t num_workers;
 
     DfmTtIoTask *tasks;
@@ -83,15 +115,28 @@ typedef struct {
     uint64_t generation;
     _Atomic uint32_t next_idx;
     uint32_t done_workers;
+    _Atomic int sync_waiting;
+
+    DfmTtPfReq *pf_ring;
+    uint32_t pf_head;
+    uint32_t pf_tail;
+    uint32_t pf_count;
+
+    DfmTtPfReady *pf_ready;
+    _Atomic uint32_t pf_ready_count;
 } DfmTtIoPool;
 
-typedef struct {
+typedef struct DfmTieredTable {
     pthread_mutex_t lock;
+    pthread_cond_t close_cv;
     int lock_initialized;
     int closed;
+    int teardown_state; /* 0 = open, 1 = shutting_down, 2 = closed_done */
+    _Atomic int closing;
     int nocache;
-    uint32_t dtype;         /* 0 = bf16, 1 = f16 */
+    uint32_t dtype;           /* 0 = bf16, 1 = f16 */
     uint32_t io_threads;
+    uint32_t eviction_policy; /* 0 = lru, 1 = slru */
     uint32_t gather_seq;
     size_t alloc_align;
 
@@ -105,13 +150,18 @@ typedef struct {
     uint32_t max_slots;
     uint32_t used_slots;
     uint32_t live_slots;
+    uint32_t prot_max_slots;
+    uint32_t prot_slots;
+    uint32_t prob_slots;
     uint32_t num_slabs;
     uint8_t **slabs;
     DfmTtLruNode *nodes;
     int32_t *ht;
     uint32_t ht_mask;
-    int32_t lru_head;
-    int32_t lru_tail;
+    int32_t lru_head;  /* Protected (SLRU) / main (LRU) MRU head */
+    int32_t lru_tail;  /* Protected (SLRU) / main (LRU) LRU tail */
+    int32_t prob_head; /* Probationary (SLRU) MRU head */
+    int32_t prob_tail; /* Probationary (SLRU) LRU tail */
     int32_t free_head;
     uint8_t *bounce_buf;
     uint8_t *bounce_pool;
@@ -120,8 +170,11 @@ typedef struct {
     DfmTtIoPool pool;
 
     _Atomic uint64_t stat_cache_bytes;
+    _Atomic uint64_t stat_protected_bytes;
+    _Atomic uint64_t stat_probationary_bytes;
     _Atomic uint64_t stat_hits;
     _Atomic uint64_t stat_misses;
+    _Atomic uint64_t stat_prefetches;
     _Atomic uint64_t stat_disk_read_bytes;
     _Atomic uint64_t stat_open_fds;
 } DfmTieredTable;
@@ -152,9 +205,11 @@ typedef struct {
 
 #if defined(__GNUC__) || defined(__clang__)
 #define DFM_TT_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define DFM_TT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define DFM_TT_NOINLINE    __attribute__((noinline))
 #else
 #define DFM_TT_LIKELY(x)   (x)
+#define DFM_TT_UNLIKELY(x) (x)
 #define DFM_TT_NOINLINE
 #endif
 
@@ -214,21 +269,39 @@ static inline uint8_t *dfm_tt_slot_ptr(const DfmTieredTable *t, int32_t slot) {
     return t->slabs[slab_idx] + (size_t)off_pages * (size_t)DFM_TT_PAGE_SIZE;
 }
 
-static void dfm_tt_io_pool_shutdown_locked(DfmTieredTable *t) {
+static void dfm_tt_io_pool_shutdown(DfmTieredTable *t) {
     DfmTtIoPool *p = &t->pool;
+    uint32_t n_workers = 0u;
     if (p->sync_initialized) {
         pthread_mutex_lock(&p->lock);
         p->shutdown = 1;
+        n_workers = p->num_workers;
         pthread_cond_broadcast(&p->work_cv);
         pthread_mutex_unlock(&p->lock);
 
         if (p->threads != NULL) {
-            for (uint32_t i = 0; i < p->num_workers; i++) {
+            for (uint32_t i = 0; i < n_workers; i++) {
                 (void)pthread_join(p->threads[i], NULL);
             }
             free(p->threads);
             p->threads = NULL;
         }
+        if (p->pf_ready != NULL) {
+            for (uint32_t i = 0; i < n_workers; i++) {
+                free(p->pf_ready[i].buf);
+                p->pf_ready[i].buf = NULL;
+            }
+            free(p->pf_ready);
+            p->pf_ready = NULL;
+        }
+        atomic_store_explicit(&p->pf_ready_count, 0u, memory_order_release);
+        free(p->pf_ring);
+        p->pf_ring = NULL;
+        p->pf_head = 0u;
+        p->pf_tail = 0u;
+        p->pf_count = 0u;
+        free(p->worker_ctxs);
+        p->worker_ctxs = NULL;
         p->num_workers = 0u;
         pthread_cond_destroy(&p->done_cv);
         pthread_cond_destroy(&p->work_cv);
@@ -237,6 +310,12 @@ static void dfm_tt_io_pool_shutdown_locked(DfmTieredTable *t) {
     } else {
         free(p->threads);
         p->threads = NULL;
+        free(p->worker_ctxs);
+        p->worker_ctxs = NULL;
+        free(p->pf_ring);
+        p->pf_ring = NULL;
+        free(p->pf_ready);
+        p->pf_ready = NULL;
         p->num_workers = 0u;
     }
 }
@@ -262,11 +341,17 @@ static void dfm_tt_free_cache_locked(DfmTieredTable *t) {
     t->num_slabs = 0u;
     t->used_slots = 0u;
     t->live_slots = 0u;
+    t->prot_slots = 0u;
+    t->prob_slots = 0u;
     t->ht_mask = 0u;
     t->lru_head = -1;
     t->lru_tail = -1;
+    t->prob_head = -1;
+    t->prob_tail = -1;
     t->free_head = -1;
     atomic_store_explicit(&t->stat_cache_bytes, 0u, memory_order_release);
+    atomic_store_explicit(&t->stat_protected_bytes, 0u, memory_order_release);
+    atomic_store_explicit(&t->stat_probationary_bytes, 0u, memory_order_release);
 }
 
 static void dfm_tt_close_files_locked(DfmTieredTable *t) {
@@ -297,17 +382,26 @@ static void dfm_tt_destroy_files(DfmTtFile *files, uint32_t num_files) {
 static void dfm_tiered_table_dtor(ErlNifEnv *env, void *obj) {
     (void)env;
     DfmTieredTable *t = (DfmTieredTable *)obj;
+    atomic_store_explicit(&t->closing, 1, memory_order_release);
     if (t->lock_initialized) {
         pthread_mutex_lock(&t->lock);
         t->closed = 1;
-        dfm_tt_io_pool_shutdown_locked(t);
+        t->teardown_state = 1;
+        pthread_mutex_unlock(&t->lock);
+
+        dfm_tt_io_pool_shutdown(t);
+
+        pthread_mutex_lock(&t->lock);
         dfm_tt_close_files_locked(t);
         dfm_tt_free_cache_locked(t);
+        t->teardown_state = 2;
         pthread_mutex_unlock(&t->lock);
+
+        pthread_cond_destroy(&t->close_cv);
         pthread_mutex_destroy(&t->lock);
         t->lock_initialized = 0;
     } else {
-        dfm_tt_io_pool_shutdown_locked(t);
+        dfm_tt_io_pool_shutdown(t);
         dfm_tt_close_files_locked(t);
         dfm_tt_free_cache_locked(t);
     }
@@ -555,10 +649,219 @@ static inline void dfm_tt_lru_push_front(DfmTieredTable *t, int32_t idx) {
     t->lru_head = idx;
 }
 
-static inline void dfm_tt_lru_touch(DfmTieredTable *t, int32_t idx) {
-    if (t->lru_head == idx) return;
-    dfm_tt_lru_unlink(t, idx);
+static inline void dfm_tt_prob_unlink(DfmTieredTable *t, int32_t idx) {
+    int32_t prev = t->nodes[idx].lru_prev;
+    int32_t next = t->nodes[idx].lru_next;
+    if (prev >= 0) {
+        t->nodes[prev].lru_next = next;
+    } else {
+        t->prob_head = next;
+    }
+    if (next >= 0) {
+        t->nodes[next].lru_prev = prev;
+    } else {
+        t->prob_tail = prev;
+    }
+    t->nodes[idx].lru_prev = -1;
+    t->nodes[idx].lru_next = -1;
+}
+
+static inline void dfm_tt_prob_push_front(DfmTieredTable *t, int32_t idx) {
+    t->nodes[idx].lru_prev = -1;
+    t->nodes[idx].lru_next = t->prob_head;
+    if (t->prob_head >= 0) {
+        t->nodes[t->prob_head].lru_prev = idx;
+    } else {
+        t->prob_tail = idx;
+    }
+    t->prob_head = idx;
+}
+
+static inline void dfm_tt_update_cache_stats_locked(DfmTieredTable *t) {
+    atomic_store_explicit(
+        &t->stat_cache_bytes,
+        (uint64_t)t->live_slots * (uint64_t)DFM_TT_PAGE_SIZE,
+        memory_order_release
+    );
+    atomic_store_explicit(
+        &t->stat_protected_bytes,
+        (uint64_t)t->prot_slots * (uint64_t)DFM_TT_PAGE_SIZE,
+        memory_order_release
+    );
+    atomic_store_explicit(
+        &t->stat_probationary_bytes,
+        (uint64_t)t->prob_slots * (uint64_t)DFM_TT_PAGE_SIZE,
+        memory_order_release
+    );
+}
+
+static DFM_TT_NOINLINE void dfm_tt_slru_touch_prob_locked(DfmTieredTable *t, int32_t idx) {
+    uint32_t pseq = t->nodes[idx].prefetch_seq;
+    if ((pseq & DFM_TT_NODE_BG_PREF_BIT) != 0u) {
+        /* First demand read of a background-prefetched page stays in Probationary MRU. */
+        t->nodes[idx].prefetch_seq = pseq & ~DFM_TT_NODE_BG_PREF_BIT;
+        if (t->prob_head != idx) {
+            dfm_tt_prob_unlink(t, idx);
+            dfm_tt_prob_push_front(t, idx);
+        }
+        return;
+    }
+
+    /* Second+ demand access promotes from Probationary to Protected MRU. */
+    dfm_tt_prob_unlink(t, idx);
+    t->prob_slots--;
+
+    if (t->prot_slots >= t->prot_max_slots && t->lru_tail >= 0) {
+        int32_t dem = t->lru_tail;
+        dfm_tt_lru_unlink(t, dem);
+        t->prot_slots--;
+        t->nodes[dem].prefetch_seq &= ~(DFM_TT_NODE_PROTECTED_BIT | DFM_TT_NODE_BG_PREF_BIT);
+        dfm_tt_prob_push_front(t, dem);
+        t->prob_slots++;
+    }
+
+    t->nodes[idx].prefetch_seq |= DFM_TT_NODE_PROTECTED_BIT;
     dfm_tt_lru_push_front(t, idx);
+    t->prot_slots++;
+    dfm_tt_update_cache_stats_locked(t);
+}
+
+static inline void dfm_tt_touch_first_consume_locked(DfmTieredTable *t, int32_t idx, uint32_t pseq) {
+    t->nodes[idx].prefetch_seq = pseq & ~DFM_TT_PREFETCH_SEQ_MASK;
+    if ((pseq & DFM_TT_NODE_PROTECTED_BIT) != 0u) {
+        if (t->lru_head != idx) {
+            dfm_tt_lru_unlink(t, idx);
+            dfm_tt_lru_push_front(t, idx);
+        }
+    } else if (t->prob_head != idx) {
+        dfm_tt_prob_unlink(t, idx);
+        dfm_tt_prob_push_front(t, idx);
+    }
+}
+
+static inline void dfm_tt_cache_touch_hit_locked(DfmTieredTable *t, int32_t idx) {
+    if (DFM_TT_LIKELY((t->nodes[idx].prefetch_seq & DFM_TT_NODE_PROTECTED_BIT) != 0u)) {
+        if (t->lru_head != idx) {
+            dfm_tt_lru_unlink(t, idx);
+            dfm_tt_lru_push_front(t, idx);
+        }
+        return;
+    }
+    dfm_tt_slru_touch_prob_locked(t, idx);
+}
+
+static inline void dfm_tt_insert_new_slot_locked(
+    DfmTieredTable *t,
+    int32_t slot,
+    uint32_t fd_idx,
+    uint64_t page_idx,
+    uint32_t valid_bytes,
+    uint32_t tag_seq,
+    int is_bg_prefetch
+) {
+    t->nodes[slot].fd_idx = fd_idx;
+    t->nodes[slot].valid_bytes = valid_bytes;
+    t->nodes[slot].page_idx = page_idx;
+    t->nodes[slot].lru_prev = -1;
+    t->nodes[slot].lru_next = -1;
+    t->nodes[slot].hash_slot = -1;
+    if (t->eviction_policy == DFM_TT_POLICY_SLRU) {
+        t->nodes[slot].prefetch_seq = (tag_seq & DFM_TT_PREFETCH_SEQ_MASK) |
+            (is_bg_prefetch ? DFM_TT_NODE_BG_PREF_BIT : 0u);
+        dfm_tt_ht_insert(t, slot);
+        dfm_tt_prob_push_front(t, slot);
+        t->prob_slots++;
+    } else {
+        t->nodes[slot].prefetch_seq = (tag_seq & DFM_TT_PREFETCH_SEQ_MASK) |
+            DFM_TT_NODE_PROTECTED_BIT;
+        dfm_tt_ht_insert(t, slot);
+        dfm_tt_lru_push_front(t, slot);
+        t->prot_slots++;
+    }
+    t->live_slots++;
+}
+
+static int32_t dfm_tt_acquire_lru_slot_locked(DfmTieredTable *t, int *evicted_out) {
+    if (t->free_head >= 0) {
+        int32_t slot = t->free_head;
+        t->free_head = t->nodes[slot].lru_next;
+        t->nodes[slot].lru_next = -1;
+        return slot;
+    }
+    if (t->used_slots < t->max_slots) {
+        uint32_t cand = t->used_slots;
+        uint32_t slab_idx = cand >> DFM_TT_SLAB_PAGES_SHIFT;
+        if (t->slabs[slab_idx] == NULL) {
+            void *slab_mem = NULL;
+            int rc = posix_memalign(&slab_mem, t->alloc_align, DFM_TT_SLAB_BYTES);
+            if (rc == 0 && slab_mem != NULL) {
+                t->slabs[slab_idx] = (uint8_t *)slab_mem;
+            }
+        }
+        if (t->slabs[slab_idx] != NULL) {
+            t->used_slots++;
+            return (int32_t)cand;
+        }
+    }
+    if (t->prob_tail >= 0) {
+        int32_t slot = t->prob_tail;
+        dfm_tt_ht_remove(t, slot);
+        dfm_tt_prob_unlink(t, slot);
+        t->prob_slots--;
+        t->live_slots--;
+        if (evicted_out != NULL) *evicted_out = 1;
+        return slot;
+    }
+    if (t->lru_tail >= 0) {
+        int32_t slot = t->lru_tail;
+        dfm_tt_ht_remove(t, slot);
+        dfm_tt_lru_unlink(t, slot);
+        t->prot_slots--;
+        t->live_slots--;
+        if (evicted_out != NULL) *evicted_out = 1;
+        return slot;
+    }
+    return -1;
+}
+
+static void dfm_tt_commit_bg_page_locked(
+    DfmTieredTable *t,
+    uint32_t fd_idx,
+    uint64_t page_idx,
+    const uint8_t *buf,
+    uint32_t valid_bytes
+) {
+    if (t->closed || t->max_slots == 0u) return;
+    if (dfm_tt_ht_find(t, fd_idx, page_idx) >= 0) return;
+
+    int evicted = 0;
+    int32_t slot = dfm_tt_acquire_lru_slot_locked(t, &evicted);
+    if (slot < 0) return;
+
+    uint8_t *slot_mem = dfm_tt_slot_ptr(t, slot);
+    memcpy(slot_mem, buf, (size_t)DFM_TT_PAGE_SIZE);
+    dfm_tt_insert_new_slot_locked(t, slot, fd_idx, page_idx, valid_bytes, 0u, 1);
+    dfm_tt_update_cache_stats_locked(t);
+    atomic_fetch_add_explicit(&t->stat_prefetches, 1u, memory_order_relaxed);
+}
+
+static DFM_TT_NOINLINE void dfm_tt_drain_pf_ready_locked(DfmTieredTable *t) {
+    DfmTtIoPool *p = &t->pool;
+    if (!p->sync_initialized || p->pf_ready == NULL) return;
+
+    pthread_mutex_lock(&p->lock);
+    uint32_t n = p->num_workers;
+    for (uint32_t i = 0; i < n; i++) {
+        if (p->pf_ready[i].valid) {
+            DfmTtPfReady item = p->pf_ready[i];
+            p->pf_ready[i].valid = 0;
+            dfm_tt_commit_bg_page_locked(
+                t, item.fd_idx, item.page_idx, item.buf, item.valid_bytes
+            );
+        }
+    }
+    atomic_store_explicit(&p->pf_ready_count, 0u, memory_order_release);
+    pthread_mutex_unlock(&p->lock);
 }
 
 static int dfm_tt_pread_page(
@@ -731,38 +1034,179 @@ static void dfm_tt_run_io_tasks(
 }
 
 static void *dfm_tt_io_worker_main(void *arg) {
-    DfmTtIoPool *p = (DfmTtIoPool *)arg;
+    DfmTtWorkerCtx *wctx = (DfmTtWorkerCtx *)arg;
+    DfmTieredTable *t = wctx->owner;
+    uint32_t worker_idx = wctx->worker_idx;
+    DfmTtIoPool *p = &t->pool;
+
+    uint8_t *bg_buf = NULL;
     uint64_t seen_gen = 0u;
+
     pthread_mutex_lock(&p->lock);
     for (;;) {
-        while (!p->shutdown && p->generation == seen_gen) {
+        /* If idle and holding an uncommitted ready page, flush it to cache without blocking. */
+        if (!p->shutdown &&
+            p->generation == seen_gen &&
+            p->pf_count == 0u &&
+            p->pf_ready != NULL &&
+            p->pf_ready[worker_idx].valid &&
+            atomic_load_explicit(&p->sync_waiting, memory_order_acquire) == 0 &&
+            atomic_load_explicit(&t->closing, memory_order_acquire) == 0) {
+            DfmTtPfReady item = p->pf_ready[worker_idx];
+            p->pf_ready[worker_idx].valid = 0;
+            uint32_t prev_rc = atomic_load_explicit(&p->pf_ready_count, memory_order_relaxed);
+            if (prev_rc > 0u) {
+                atomic_fetch_sub_explicit(&p->pf_ready_count, 1u, memory_order_release);
+            }
+            uint8_t *swap_tmp = bg_buf;
+            bg_buf = item.buf;
+            p->pf_ready[worker_idx].buf = swap_tmp;
+            pthread_mutex_unlock(&p->lock);
+
+            int flushed = 0;
+            for (int attempt = 0; attempt < 16; attempt++) {
+                if (atomic_load_explicit(&p->sync_waiting, memory_order_acquire) != 0 ||
+                    atomic_load_explicit(&t->closing, memory_order_acquire) != 0) {
+                    break;
+                }
+                if (pthread_mutex_trylock(&t->lock) == 0) {
+                    dfm_tt_commit_bg_page_locked(t, item.fd_idx, item.page_idx, bg_buf, item.valid_bytes);
+                    pthread_mutex_unlock(&t->lock);
+                    flushed = 1;
+                    break;
+                }
+                sched_yield();
+            }
+
+            pthread_mutex_lock(&p->lock);
+            if (!flushed && !p->shutdown && p->pf_ready != NULL &&
+                atomic_load_explicit(&t->closing, memory_order_acquire) == 0) {
+                uint8_t *back = p->pf_ready[worker_idx].buf;
+                p->pf_ready[worker_idx].buf = bg_buf;
+                bg_buf = back;
+                p->pf_ready[worker_idx].fd_idx = item.fd_idx;
+                p->pf_ready[worker_idx].page_idx = item.page_idx;
+                p->pf_ready[worker_idx].valid_bytes = item.valid_bytes;
+                p->pf_ready[worker_idx].read_bytes = item.read_bytes;
+                p->pf_ready[worker_idx].valid = 1;
+                atomic_fetch_add_explicit(&p->pf_ready_count, 1u, memory_order_release);
+            }
+            if (flushed) continue;
+        }
+
+        while (!p->shutdown &&
+               p->generation == seen_gen &&
+               (p->pf_count == 0u ||
+                atomic_load_explicit(&p->sync_waiting, memory_order_acquire) != 0)) {
             pthread_cond_wait(&p->work_cv, &p->lock);
         }
         if (p->shutdown) {
             pthread_mutex_unlock(&p->lock);
+            free(bg_buf);
             return NULL;
         }
-        seen_gen = p->generation;
-        DfmTtIoTask *tasks = p->tasks;
-        uint32_t count = p->task_count;
+
+        if (p->generation != seen_gen) {
+            seen_gen = p->generation;
+            DfmTtIoTask *tasks = p->tasks;
+            uint32_t count = p->task_count;
+            pthread_mutex_unlock(&p->lock);
+
+            dfm_tt_run_io_tasks(tasks, count, &p->next_idx);
+
+            pthread_mutex_lock(&p->lock);
+            p->done_workers++;
+            if (p->done_workers == p->num_workers) {
+                pthread_cond_signal(&p->done_cv);
+            }
+            continue;
+        }
+
+        DfmTtPfReq req = p->pf_ring[p->pf_head];
+        p->pf_head = (p->pf_head + 1u) & DFM_TT_PF_QUEUE_MASK;
+        p->pf_count--;
         pthread_mutex_unlock(&p->lock);
 
-        dfm_tt_run_io_tasks(tasks, count, &p->next_idx);
+        if (atomic_load_explicit(&t->closing, memory_order_acquire) != 0) {
+            pthread_mutex_lock(&p->lock);
+            continue;
+        }
+
+        if (bg_buf == NULL) {
+            void *mem = NULL;
+            if (posix_memalign(&mem, t->alloc_align, (size_t)DFM_TT_PAGE_SIZE) == 0 && mem != NULL) {
+                bg_buf = (uint8_t *)mem;
+            }
+        }
+        if (bg_buf != NULL) {
+            DfmTtFile f;
+            f.path = NULL;
+            f.fd = req.fd;
+            f.size = req.file_size;
+            uint32_t valid = 0u;
+            uint64_t read_b = 0u;
+            int io_err = 0;
+            int io_eof = 0;
+            if (dfm_tt_pread_page(&f, req.page_idx, bg_buf, &valid, &read_b, &io_err, &io_eof)) {
+                if (read_b > 0u) {
+                    atomic_fetch_add_explicit(&t->stat_disk_read_bytes, read_b, memory_order_relaxed);
+                }
+                if (atomic_load_explicit(&t->closing, memory_order_acquire) == 0) {
+                    int committed = 0;
+                    for (int attempt = 0; attempt < 16; attempt++) {
+                        if (atomic_load_explicit(&p->sync_waiting, memory_order_acquire) != 0 ||
+                            atomic_load_explicit(&t->closing, memory_order_acquire) != 0) {
+                            break;
+                        }
+                        if (pthread_mutex_trylock(&t->lock) == 0) {
+                            dfm_tt_commit_bg_page_locked(t, req.fd_idx, req.page_idx, bg_buf, valid);
+                            pthread_mutex_unlock(&t->lock);
+                            committed = 1;
+                            break;
+                        }
+                        sched_yield();
+                    }
+                    if (!committed && atomic_load_explicit(&t->closing, memory_order_acquire) == 0) {
+                        pthread_mutex_lock(&p->lock);
+                        if (!p->shutdown && p->pf_ready != NULL) {
+                            if (p->pf_ready[worker_idx].buf == NULL) {
+                                void *rmem = NULL;
+                                if (posix_memalign(&rmem, t->alloc_align, (size_t)DFM_TT_PAGE_SIZE) == 0 &&
+                                    rmem != NULL) {
+                                    p->pf_ready[worker_idx].buf = (uint8_t *)rmem;
+                                }
+                            }
+                            if (p->pf_ready[worker_idx].buf != NULL) {
+                                uint8_t *tmp = p->pf_ready[worker_idx].buf;
+                                p->pf_ready[worker_idx].buf = bg_buf;
+                                bg_buf = tmp;
+                                p->pf_ready[worker_idx].fd_idx = req.fd_idx;
+                                p->pf_ready[worker_idx].page_idx = req.page_idx;
+                                p->pf_ready[worker_idx].valid_bytes = valid;
+                                p->pf_ready[worker_idx].read_bytes = read_b;
+                                if (!p->pf_ready[worker_idx].valid) {
+                                    p->pf_ready[worker_idx].valid = 1;
+                                    atomic_fetch_add_explicit(&p->pf_ready_count, 1u, memory_order_release);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
 
         pthread_mutex_lock(&p->lock);
-        p->done_workers++;
-        if (p->done_workers == p->num_workers) {
-            pthread_cond_signal(&p->done_cv);
-        }
     }
 }
 
-static void dfm_tt_io_pool_ensure_locked(DfmTieredTable *t) {
+static void dfm_tt_io_pool_ensure_locked(DfmTieredTable *t, int for_prefetch) {
     DfmTtIoPool *p = &t->pool;
-    if (p->init_attempted || t->io_threads <= 1u) return;
+    if (p->init_attempted) return;
+    if (!for_prefetch && t->io_threads <= 1u) return;
     p->init_attempted = 1;
 
-    uint32_t want_workers = t->io_threads - 1u;
+    uint32_t want_workers = (t->io_threads > 1u) ? (t->io_threads - 1u) : 1u;
     if (want_workers == 0u) return;
 
     if (pthread_mutex_init(&p->lock, NULL) != 0) return;
@@ -778,8 +1222,10 @@ static void dfm_tt_io_pool_ensure_locked(DfmTieredTable *t) {
     p->sync_initialized = 1;
 
     p->threads = (pthread_t *)calloc((size_t)want_workers, sizeof(pthread_t));
-    if (!p->threads) {
-        dfm_tt_io_pool_shutdown_locked(t);
+    p->worker_ctxs = (DfmTtWorkerCtx *)calloc((size_t)want_workers, sizeof(DfmTtWorkerCtx));
+    p->pf_ready = (DfmTtPfReady *)calloc((size_t)want_workers, sizeof(DfmTtPfReady));
+    if (!p->threads || !p->worker_ctxs || !p->pf_ready) {
+        dfm_tt_io_pool_shutdown(t);
         return;
     }
 
@@ -789,11 +1235,15 @@ static void dfm_tt_io_pool_ensure_locked(DfmTieredTable *t) {
     p->generation = 0u;
     atomic_init(&p->next_idx, 0u);
     p->done_workers = 0u;
+    atomic_init(&p->sync_waiting, 0);
+    atomic_init(&p->pf_ready_count, 0u);
 
     uint32_t spawned = 0u;
     pthread_mutex_lock(&p->lock);
     for (uint32_t i = 0; i < want_workers; i++) {
-        if (pthread_create(&p->threads[i], NULL, dfm_tt_io_worker_main, p) != 0) {
+        p->worker_ctxs[i].owner = t;
+        p->worker_ctxs[i].worker_idx = i;
+        if (pthread_create(&p->threads[i], NULL, dfm_tt_io_worker_main, &p->worker_ctxs[i]) != 0) {
             break;
         }
         spawned++;
@@ -802,7 +1252,7 @@ static void dfm_tt_io_pool_ensure_locked(DfmTieredTable *t) {
     pthread_mutex_unlock(&p->lock);
 
     if (spawned == 0u) {
-        dfm_tt_io_pool_shutdown_locked(t);
+        dfm_tt_io_pool_shutdown(t);
     }
 }
 
@@ -812,7 +1262,7 @@ static void dfm_tt_io_pool_execute_locked(
     uint32_t count
 ) {
     if (count == 0u) return;
-    dfm_tt_io_pool_ensure_locked(t);
+    dfm_tt_io_pool_ensure_locked(t, 0);
 
     DfmTtIoPool *p = &t->pool;
     if (p->num_workers == 0u) {
@@ -822,6 +1272,7 @@ static void dfm_tt_io_pool_execute_locked(
         return;
     }
 
+    atomic_store_explicit(&p->sync_waiting, 1, memory_order_release);
     pthread_mutex_lock(&p->lock);
     p->tasks = tasks;
     p->task_count = count;
@@ -840,6 +1291,10 @@ static void dfm_tt_io_pool_execute_locked(
     }
     p->tasks = NULL;
     p->task_count = 0u;
+    atomic_store_explicit(&p->sync_waiting, 0, memory_order_release);
+    if (p->pf_count > 0u) {
+        pthread_cond_broadcast(&p->work_cv);
+    }
     pthread_mutex_unlock(&p->lock);
 }
 
@@ -907,39 +1362,6 @@ static int dfm_tt_read_bytes_uncached_locked(
     return 1;
 }
 
-static int32_t dfm_tt_acquire_lru_slot_locked(DfmTieredTable *t, int *evicted_out) {
-    if (t->free_head >= 0) {
-        int32_t slot = t->free_head;
-        t->free_head = t->nodes[slot].lru_next;
-        t->nodes[slot].lru_next = -1;
-        return slot;
-    }
-    if (t->used_slots < t->max_slots) {
-        uint32_t cand = t->used_slots;
-        uint32_t slab_idx = cand >> DFM_TT_SLAB_PAGES_SHIFT;
-        if (t->slabs[slab_idx] == NULL) {
-            void *slab_mem = NULL;
-            int rc = posix_memalign(&slab_mem, t->alloc_align, DFM_TT_SLAB_BYTES);
-            if (rc == 0 && slab_mem != NULL) {
-                t->slabs[slab_idx] = (uint8_t *)slab_mem;
-            }
-        }
-        if (t->slabs[slab_idx] != NULL) {
-            t->used_slots++;
-            return (int32_t)cand;
-        }
-    }
-    if (t->lru_tail >= 0) {
-        int32_t slot = t->lru_tail;
-        dfm_tt_ht_remove(t, slot);
-        dfm_tt_lru_unlink(t, slot);
-        t->live_slots--;
-        if (evicted_out != NULL) *evicted_out = 1;
-        return slot;
-    }
-    return -1;
-}
-
 static const uint8_t *dfm_tt_fetch_page_miss_locked(
     DfmTieredTable *t,
     uint32_t fd_idx,
@@ -987,30 +1409,13 @@ static const uint8_t *dfm_tt_fetch_page_miss_locked(
         t->nodes[slot].prefetch_seq = 0u;
         t->free_head = slot;
         if (evicted) {
-            atomic_store_explicit(
-                &t->stat_cache_bytes,
-                (uint64_t)t->live_slots * (uint64_t)DFM_TT_PAGE_SIZE,
-                memory_order_release
-            );
+            dfm_tt_update_cache_stats_locked(t);
         }
         return NULL;
     }
 
-    t->nodes[slot].fd_idx = fd_idx;
-    t->nodes[slot].valid_bytes = valid;
-    t->nodes[slot].page_idx = page_idx;
-    t->nodes[slot].lru_prev = -1;
-    t->nodes[slot].lru_next = -1;
-    t->nodes[slot].hash_slot = -1;
-    t->nodes[slot].prefetch_seq = 0u;
-    dfm_tt_ht_insert(t, slot);
-    dfm_tt_lru_push_front(t, slot);
-    t->live_slots++;
-    atomic_store_explicit(
-        &t->stat_cache_bytes,
-        (uint64_t)t->live_slots * (uint64_t)DFM_TT_PAGE_SIZE,
-        memory_order_release
-    );
+    dfm_tt_insert_new_slot_locked(t, slot, fd_idx, page_idx, valid, 0u, 0);
+    dfm_tt_update_cache_stats_locked(t);
     atomic_fetch_add_explicit(&t->stat_disk_read_bytes, read_b, memory_order_relaxed);
     *out_valid_bytes = valid;
     return slot_mem;
@@ -1061,6 +1466,10 @@ static DFM_TT_NOINLINE int dfm_tt_prefetch_batch_locked(
     uint64_t miss_page[DFM_TT_MAX_BATCH_PAGES];
     uint32_t seen_count = 0u;
     uint32_t miss_count = 0u;
+    uint32_t prob_hits = 0u;
+    uint32_t slru_non_prot = (t->eviction_policy == DFM_TT_POLICY_SLRU)
+        ? (t->max_slots - t->prot_slots)
+        : window_cap;
     uint64_t end_step = total_steps;
     int full = 0;
 
@@ -1111,10 +1520,33 @@ static DFM_TT_NOINLINE int dfm_tt_prefetch_batch_locked(
                     }
                     int32_t hit = dfm_tt_ht_find(t, fd_idx, p);
                     if (hit >= 0) {
+                        if ((t->nodes[hit].prefetch_seq & DFM_TT_NODE_PROTECTED_BIT) != 0u) {
+                            if (t->lru_head != hit) {
+                                dfm_tt_lru_unlink(t, hit);
+                                dfm_tt_lru_push_front(t, hit);
+                            }
+                        } else {
+                            if (t->eviction_policy == DFM_TT_POLICY_SLRU &&
+                                miss_count + prob_hits >= slru_non_prot) {
+                                end_step = tok * (uint64_t)t->num_tables + (uint64_t)h;
+                                full = 1;
+                                break;
+                            }
+                            if (t->prob_head != hit) {
+                                dfm_tt_prob_unlink(t, hit);
+                                dfm_tt_prob_push_front(t, hit);
+                            }
+                            prob_hits++;
+                        }
                         dfm_tt_seen_insert(seen, DFM_TT_SEEN_HT_CAP - 1u, fd_idx, p, 0);
-                        dfm_tt_lru_touch(t, hit);
                         seen_count++;
                     } else {
+                        if (t->eviction_policy == DFM_TT_POLICY_SLRU &&
+                            miss_count + prob_hits >= slru_non_prot) {
+                            end_step = tok * (uint64_t)t->num_tables + (uint64_t)h;
+                            full = 1;
+                            break;
+                        }
                         dfm_tt_seen_insert(seen, DFM_TT_SEEN_HT_CAP - 1u, fd_idx, p, 1);
                         miss_fd[miss_count] = fd_idx;
                         miss_page[miss_count] = p;
@@ -1164,11 +1596,7 @@ static DFM_TT_NOINLINE int dfm_tt_prefetch_batch_locked(
             t->free_head = slot;
         }
         if (evicted_any) {
-            atomic_store_explicit(
-                &t->stat_cache_bytes,
-                (uint64_t)t->live_slots * (uint64_t)DFM_TT_PAGE_SIZE,
-                memory_order_release
-            );
+            dfm_tt_update_cache_stats_locked(t);
         }
         *skip_until_step_io = total_steps;
         return 0;
@@ -1192,27 +1620,20 @@ static DFM_TT_NOINLINE int dfm_tt_prefetch_batch_locked(
 
     int batch_ok = (!first_eof && first_err == 0);
     if (batch_ok && *prefetch_seq_io == 0u) {
-        t->gather_seq++;
+        t->gather_seq = (t->gather_seq + 1u) & DFM_TT_PREFETCH_SEQ_MASK;
         if (t->gather_seq == 0u) t->gather_seq = 1u;
         *prefetch_seq_io = t->gather_seq;
     }
     uint32_t tag_seq = batch_ok ? *prefetch_seq_io : 0u;
 
-    /* Insert in reverse order so miss_page[0] sits at lru_head (most recent). */
+    /* Insert in reverse order so miss_page[0] sits at MRU head. */
     for (uint32_t k = reserved; k > 0u; k--) {
         uint32_t idx = k - 1u;
         int32_t slot = reserved_slots[idx];
         if (tasks[idx].ok) {
-            t->nodes[slot].fd_idx = miss_fd[idx];
-            t->nodes[slot].valid_bytes = tasks[idx].valid_bytes;
-            t->nodes[slot].page_idx = miss_page[idx];
-            t->nodes[slot].lru_prev = -1;
-            t->nodes[slot].lru_next = -1;
-            t->nodes[slot].hash_slot = -1;
-            t->nodes[slot].prefetch_seq = tag_seq;
-            dfm_tt_ht_insert(t, slot);
-            dfm_tt_lru_push_front(t, slot);
-            t->live_slots++;
+            dfm_tt_insert_new_slot_locked(
+                t, slot, miss_fd[idx], miss_page[idx], tasks[idx].valid_bytes, tag_seq, 0
+            );
         } else {
             t->nodes[slot].lru_prev = -1;
             t->nodes[slot].lru_next = t->free_head;
@@ -1222,11 +1643,7 @@ static DFM_TT_NOINLINE int dfm_tt_prefetch_batch_locked(
         }
     }
 
-    atomic_store_explicit(
-        &t->stat_cache_bytes,
-        (uint64_t)t->live_slots * (uint64_t)DFM_TT_PAGE_SIZE,
-        memory_order_release
-    );
+    dfm_tt_update_cache_stats_locked(t);
     atomic_fetch_add_explicit(&t->stat_misses, (uint64_t)reserved, memory_order_relaxed);
     if (total_read_bytes > 0u) {
         atomic_fetch_add_explicit(&t->stat_disk_read_bytes, total_read_bytes, memory_order_relaxed);
@@ -1251,6 +1668,10 @@ static DFM_TT_NOINLINE int dfm_tt_read_bytes_cached_slow_locked(
     uint32_t h,
     uint32_t comp
 ) {
+    if (DFM_TT_UNLIKELY(atomic_load_explicit(&t->pool.pf_ready_count, memory_order_acquire) > 0u)) {
+        dfm_tt_drain_pf_ready_locked(t);
+    }
+
     uint32_t done = 0u;
     while (done < len) {
         uint64_t cur_off = offset + (uint64_t)done;
@@ -1259,11 +1680,12 @@ static DFM_TT_NOINLINE int dfm_tt_read_bytes_cached_slow_locked(
 
         int32_t hit = dfm_tt_ht_find(t, fd_idx, page_idx);
         if (hit >= 0) {
-            dfm_tt_lru_touch(t, hit);
-            if (st->prefetch_seq != 0u && t->nodes[hit].prefetch_seq == st->prefetch_seq) {
-                t->nodes[hit].prefetch_seq = 0u;
-            } else {
+            uint32_t pseq = t->nodes[hit].prefetch_seq;
+            if (st->prefetch_seq == 0u || (pseq & DFM_TT_PREFETCH_SEQ_MASK) != st->prefetch_seq) {
+                dfm_tt_cache_touch_hit_locked(t, hit);
                 st->local_hits++;
+            } else {
+                dfm_tt_touch_first_consume_locked(t, hit, pseq);
             }
             uint32_t valid = t->nodes[hit].valid_bytes;
             if (page_off >= valid) {
@@ -1324,11 +1746,13 @@ static inline int dfm_tt_read_bytes_cached_locked(
     if (DFM_TT_LIKELY(hit >= 0)) {
         uint32_t valid = t->nodes[hit].valid_bytes;
         if (DFM_TT_LIKELY(page_off <= valid && len <= valid - page_off)) {
-            dfm_tt_lru_touch(t, hit);
-            if (DFM_TT_LIKELY(st->prefetch_seq == 0u || t->nodes[hit].prefetch_seq != st->prefetch_seq)) {
+            uint32_t pseq = t->nodes[hit].prefetch_seq;
+            if (DFM_TT_LIKELY(st->prefetch_seq == 0u ||
+                              (pseq & DFM_TT_PREFETCH_SEQ_MASK) != st->prefetch_seq)) {
+                dfm_tt_cache_touch_hit_locked(t, hit);
                 st->local_hits++;
             } else {
-                t->nodes[hit].prefetch_seq = 0u;
+                dfm_tt_touch_first_consume_locked(t, hit, pseq);
             }
             memcpy(dst, dfm_tt_slot_ptr(t, hit) + page_off, (size_t)len);
             return 1;
@@ -1878,6 +2302,7 @@ static ERL_NIF_TERM nif_tiered_table_open(
 
     int nocache = 0;
     ErlNifUInt64 io_threads_req = 0u;
+    ErlNifUInt64 policy_req = DFM_TT_POLICY_LRU;
     if (enif_is_identical(argv[2], g_atoms.true_atom)) {
         nocache = 1;
     } else if (enif_is_identical(argv[2], g_atoms.false_atom)) {
@@ -1885,7 +2310,8 @@ static ERL_NIF_TERM nif_tiered_table_open(
     } else {
         int opt_arity = 0;
         const ERL_NIF_TERM *opt_e = NULL;
-        if (!enif_get_tuple(env, argv[2], &opt_arity, &opt_e) || opt_arity != 2) {
+        if (!enif_get_tuple(env, argv[2], &opt_arity, &opt_e) ||
+            (opt_arity != 2 && opt_arity != 3)) {
             return enif_make_badarg(env);
         }
         if (enif_is_identical(opt_e[0], g_atoms.true_atom)) {
@@ -1898,8 +2324,15 @@ static ERL_NIF_TERM nif_tiered_table_open(
         if (!enif_get_uint64(env, opt_e[1], &io_threads_req)) {
             return enif_make_badarg(env);
         }
+        if (opt_arity == 3) {
+            if (!enif_get_uint64(env, opt_e[2], &policy_req) ||
+                (policy_req != DFM_TT_POLICY_LRU && policy_req != DFM_TT_POLICY_SLRU)) {
+                return enif_make_badarg(env);
+            }
+        }
     }
     uint32_t io_threads = dfm_tt_resolve_io_threads((uint64_t)io_threads_req);
+    uint32_t eviction_policy = (uint32_t)policy_req;
 
     DfmTtTableSpec *tables = (DfmTtTableSpec *)calloc((size_t)table_len, sizeof(DfmTtTableSpec));
     if (!tables) return make_error_binary(env, "out of memory");
@@ -2073,25 +2506,39 @@ static ERL_NIF_TERM nif_tiered_table_open(
     memset(t, 0, sizeof(*t));
     t->lru_head = -1;
     t->lru_tail = -1;
+    t->prob_head = -1;
+    t->prob_tail = -1;
     t->free_head = -1;
     t->nocache = nocache;
     t->dtype = common_dtype;
     t->io_threads = io_threads;
+    t->eviction_policy = eviction_policy;
     t->alloc_align = dfm_tt_alloc_align();
     t->files = files;
     t->num_files = num_files;
     t->tables = tables;
     t->num_tables = (uint32_t)table_len;
     t->total_dim = total_dim;
+    atomic_init(&t->closing, 0);
+    atomic_init(&t->pool.sync_waiting, 0);
+    atomic_init(&t->pool.pf_ready_count, 0u);
     atomic_init(&t->stat_cache_bytes, 0u);
+    atomic_init(&t->stat_protected_bytes, 0u);
+    atomic_init(&t->stat_probationary_bytes, 0u);
     atomic_init(&t->stat_hits, 0u);
     atomic_init(&t->stat_misses, 0u);
+    atomic_init(&t->stat_prefetches, 0u);
     atomic_init(&t->stat_disk_read_bytes, 0u);
     atomic_init(&t->stat_open_fds, (uint64_t)num_files);
 
     if (pthread_mutex_init(&t->lock, NULL) != 0) {
         enif_release_resource(t);
         return make_error_binary(env, "mutex init failed");
+    }
+    if (pthread_cond_init(&t->close_cv, NULL) != 0) {
+        pthread_mutex_destroy(&t->lock);
+        enif_release_resource(t);
+        return make_error_binary(env, "cond init failed");
     }
     t->lock_initialized = 1;
 
@@ -2122,6 +2569,13 @@ static ERL_NIF_TERM nif_tiered_table_open(
             t->ht[i] = -1;
         }
         t->max_slots = max_slots;
+        if (eviction_policy == DFM_TT_POLICY_SLRU) {
+            uint32_t pcap = (max_slots * 3u) / 4u;
+            if (max_slots >= 2u && pcap >= max_slots) pcap = max_slots - 1u;
+            t->prot_max_slots = pcap;
+        } else {
+            t->prot_max_slots = max_slots;
+        }
         t->num_slabs = num_slabs;
         t->ht_mask = ht_cap - 1u;
     }
@@ -2254,6 +2708,10 @@ static ERL_NIF_TERM nif_tiered_table_gather_rows(
             );
         }
     } else {
+        if (DFM_TT_UNLIKELY(atomic_load_explicit(&t->pool.pf_ready_count, memory_order_acquire) > 0u)) {
+            dfm_tt_drain_pf_ready_locked(t);
+        }
+
         DfmTtGatherState st;
         st.ctx = &ctx;
         st.prefetch_seq = 0u;
@@ -2319,6 +2777,261 @@ static ERL_NIF_TERM nif_tiered_table_gather_rows(
     return enif_make_tuple2(env, g_atoms.ok, out_term);
 }
 
+static ERL_NIF_TERM dfm_tt_enqueue_prefetch_pages(
+    ErlNifEnv *env,
+    DfmTieredTable *t,
+    const uint32_t *cand_fd,
+    const uint64_t *cand_page,
+    uint32_t cand_count
+) {
+    pthread_mutex_lock(&t->lock);
+    if (t->closed) {
+        pthread_mutex_unlock(&t->lock);
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.closed);
+    }
+    if (t->max_slots == 0u || cand_count == 0u) {
+        pthread_mutex_unlock(&t->lock);
+        return enif_make_tuple2(env, g_atoms.ok, enif_make_uint64(env, 0u));
+    }
+
+    if (DFM_TT_UNLIKELY(atomic_load_explicit(&t->pool.pf_ready_count, memory_order_acquire) > 0u)) {
+        dfm_tt_drain_pf_ready_locked(t);
+    }
+
+    uint32_t miss_fd[DFM_TT_MAX_BATCH_PAGES];
+    uint64_t miss_page[DFM_TT_MAX_BATCH_PAGES];
+    uint32_t miss_count = 0u;
+    for (uint32_t i = 0; i < cand_count; i++) {
+        if (dfm_tt_ht_find(t, cand_fd[i], cand_page[i]) < 0) {
+            miss_fd[miss_count] = cand_fd[i];
+            miss_page[miss_count] = cand_page[i];
+            miss_count++;
+        }
+    }
+
+    uint64_t enqueued = 0u;
+    if (miss_count > 0u) {
+        dfm_tt_io_pool_ensure_locked(t, 1);
+        DfmTtIoPool *p = &t->pool;
+        if (p->sync_initialized && p->num_workers > 0u) {
+            pthread_mutex_lock(&p->lock);
+            if (!p->shutdown) {
+                if (p->pf_ring == NULL) {
+                    p->pf_ring = (DfmTtPfReq *)calloc((size_t)DFM_TT_PF_QUEUE_CAP, sizeof(DfmTtPfReq));
+                }
+                if (p->pf_ring != NULL && p->pf_count < DFM_TT_PF_QUEUE_CAP) {
+                    DfmTtSeenEntry qseen[DFM_TT_PF_SEEN_CAP];
+                    int use_qseen = (p->pf_count > 0u);
+                    if (use_qseen) {
+                        for (uint32_t i = 0; i < DFM_TT_PF_SEEN_CAP; i++) {
+                            qseen[i].val = -1;
+                        }
+                        for (uint32_t i = 0; i < p->pf_count; i++) {
+                            uint32_t pos = (p->pf_head + i) & DFM_TT_PF_QUEUE_MASK;
+                            dfm_tt_seen_insert(
+                                qseen,
+                                DFM_TT_PF_SEEN_CAP - 1u,
+                                p->pf_ring[pos].fd_idx,
+                                p->pf_ring[pos].page_idx,
+                                1
+                            );
+                        }
+                    }
+
+                    for (uint32_t i = 0; i < miss_count && p->pf_count < DFM_TT_PF_QUEUE_CAP; i++) {
+                        uint32_t fd_idx = miss_fd[i];
+                        uint64_t pg = miss_page[i];
+                        if (use_qseen &&
+                            dfm_tt_seen_find(qseen, DFM_TT_PF_SEEN_CAP - 1u, fd_idx, pg) >= 0) {
+                            continue;
+                        }
+                        const DfmTtFile *f = &t->files[fd_idx];
+                        p->pf_ring[p->pf_tail].fd_idx = fd_idx;
+                        p->pf_ring[p->pf_tail].page_idx = pg;
+                        p->pf_ring[p->pf_tail].fd = f->fd;
+                        p->pf_ring[p->pf_tail].file_size = f->size;
+                        p->pf_tail = (p->pf_tail + 1u) & DFM_TT_PF_QUEUE_MASK;
+                        p->pf_count++;
+                        enqueued++;
+                    }
+                    if (enqueued > 0u) {
+                        pthread_cond_broadcast(&p->work_cv);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&p->lock);
+        }
+    }
+
+    pthread_mutex_unlock(&t->lock);
+    return enif_make_tuple2(env, g_atoms.ok, enif_make_uint64(env, enqueued));
+}
+
+/*
+ * tiered_table_prefetch_rows(handle, indices_bin, idx_dtype_atom, zero_oob_bool)
+ *
+ * Non-blocking: decodes up to DFM_TT_MAX_BATCH_PAGES unique missing pages and
+ * enqueues them onto the handle's bounded DfmTtIoPool.
+ */
+static ERL_NIF_TERM nif_tiered_table_prefetch_rows(
+    ErlNifEnv *env,
+    int argc,
+    const ERL_NIF_TERM argv[]
+) {
+    if (argc != 4) return enif_make_badarg(env);
+
+    DfmTieredTable *t = NULL;
+    ErlNifBinary idx_bin;
+    if (!enif_get_resource(env, argv[0], DFM_TIERED_TABLE_TYPE, (void **)&t) || !t ||
+        !enif_inspect_binary(env, argv[1], &idx_bin)) {
+        return enif_make_badarg(env);
+    }
+
+    uint32_t idx_dtype = 0u;
+    size_t idx_elem_bytes = 4u;
+    if (enif_is_identical(argv[2], g_atoms.s32)) {
+        idx_dtype = 0u;
+        idx_elem_bytes = 4u;
+    } else if (enif_is_identical(argv[2], g_atoms.u32)) {
+        idx_dtype = 1u;
+        idx_elem_bytes = 4u;
+    } else if (enif_is_identical(argv[2], g_atoms.s64)) {
+        idx_dtype = 2u;
+        idx_elem_bytes = 8u;
+    } else {
+        return enif_make_badarg(env);
+    }
+
+    int zero_oob = 1;
+    if (enif_is_identical(argv[3], g_atoms.true_atom)) {
+        zero_oob = 1;
+    } else if (enif_is_identical(argv[3], g_atoms.false_atom)) {
+        zero_oob = 0;
+    } else {
+        return enif_make_badarg(env);
+    }
+
+    uint64_t row_idx_bytes = (uint64_t)t->num_tables * (uint64_t)idx_elem_bytes;
+    if (row_idx_bytes == 0u || ((uint64_t)idx_bin.size % row_idx_bytes) != 0u) {
+        return enif_make_badarg(env);
+    }
+    uint64_t n_tok = (uint64_t)idx_bin.size / row_idx_bytes;
+
+    DfmTtSeenEntry seen[DFM_TT_SEEN_HT_CAP];
+    for (uint32_t i = 0; i < DFM_TT_SEEN_HT_CAP; i++) {
+        seen[i].val = -1;
+    }
+    uint32_t cand_fd[DFM_TT_MAX_BATCH_PAGES];
+    uint64_t cand_page[DFM_TT_MAX_BATCH_PAGES];
+    uint32_t cand_count = 0u;
+    int full = 0;
+
+    for (uint64_t tok = 0; tok < n_tok && !full; tok++) {
+        const uint8_t *tok_idx_ptr = idx_bin.data + (size_t)(tok * row_idx_bytes);
+        for (uint32_t h = 0; h < t->num_tables && !full; h++) {
+            const DfmTtTableSpec *ts = &t->tables[h];
+            uint64_t row_idx = 0u;
+            if (!dfm_tt_decode_row_idx(ts, tok_idx_ptr, h, idx_dtype,
+                                       idx_elem_bytes, zero_oob, &row_idx)) {
+                continue;
+            }
+            uint32_t num_comps = (ts->mode == 0u) ? 3u : 2u;
+            for (uint32_t c = 0; c < num_comps && !full; c++) {
+                uint32_t fd_idx = 0u;
+                uint64_t off = 0u;
+                uint32_t len = 0u;
+                if (c == 0u) {
+                    fd_idx = ts->w_fd_idx;
+                    off = ts->w_offset + row_idx * (uint64_t)ts->w_row_bytes;
+                    len = ts->w_row_bytes;
+                } else if (c == 1u) {
+                    fd_idx = ts->s_fd_idx;
+                    off = ts->s_offset + row_idx * (uint64_t)ts->sb_row_bytes;
+                    len = ts->sb_row_bytes;
+                } else {
+                    fd_idx = ts->b_fd_idx;
+                    off = ts->b_offset + row_idx * (uint64_t)ts->sb_row_bytes;
+                    len = ts->sb_row_bytes;
+                }
+                if (len == 0u) continue;
+                uint64_t p_first = off >> DFM_TT_PAGE_SHIFT;
+                uint64_t p_last = (off + (uint64_t)(len - 1u)) >> DFM_TT_PAGE_SHIFT;
+                for (uint64_t p = p_first; p <= p_last; p++) {
+                    if (dfm_tt_seen_find(seen, DFM_TT_SEEN_HT_CAP - 1u, fd_idx, p) >= 0) {
+                        continue;
+                    }
+                    if (cand_count >= DFM_TT_MAX_BATCH_PAGES) {
+                        full = 1;
+                        break;
+                    }
+                    dfm_tt_seen_insert(seen, DFM_TT_SEEN_HT_CAP - 1u, fd_idx, p, 1);
+                    cand_fd[cand_count] = fd_idx;
+                    cand_page[cand_count] = p;
+                    cand_count++;
+                }
+            }
+        }
+    }
+
+    return dfm_tt_enqueue_prefetch_pages(env, t, cand_fd, cand_page, cand_count);
+}
+
+/*
+ * tiered_table_prefetch_pages(handle, pairs_bin)
+ *
+ * pairs_bin packs little-endian {uint32 table_idx, uint64 page_idx} (12 B/entry).
+ * Non-blocking: enqueues up to DFM_TT_MAX_BATCH_PAGES unique valid missing pages.
+ */
+static ERL_NIF_TERM nif_tiered_table_prefetch_pages(
+    ErlNifEnv *env,
+    int argc,
+    const ERL_NIF_TERM argv[]
+) {
+    if (argc != 2) return enif_make_badarg(env);
+
+    DfmTieredTable *t = NULL;
+    ErlNifBinary pairs_bin;
+    if (!enif_get_resource(env, argv[0], DFM_TIERED_TABLE_TYPE, (void **)&t) || !t ||
+        !enif_inspect_binary(env, argv[1], &pairs_bin) ||
+        (pairs_bin.size % 12u) != 0u) {
+        return enif_make_badarg(env);
+    }
+
+    size_t n_pairs = pairs_bin.size / 12u;
+    DfmTtSeenEntry seen[DFM_TT_SEEN_HT_CAP];
+    for (uint32_t i = 0; i < DFM_TT_SEEN_HT_CAP; i++) {
+        seen[i].val = -1;
+    }
+    uint32_t cand_fd[DFM_TT_MAX_BATCH_PAGES];
+    uint64_t cand_page[DFM_TT_MAX_BATCH_PAGES];
+    uint32_t cand_count = 0u;
+
+    for (size_t i = 0; i < n_pairs && cand_count < DFM_TT_MAX_BATCH_PAGES; i++) {
+        const uint8_t *p = pairs_bin.data + i * 12u;
+        uint32_t table_idx = 0u;
+        uint64_t page_idx = 0u;
+        memcpy(&table_idx, p, 4u);
+        memcpy(&page_idx, p + 4u, 8u);
+        if (table_idx >= t->num_tables) {
+            return enif_make_badarg(env);
+        }
+        uint32_t fd_idx = t->tables[table_idx].w_fd_idx;
+        if (page_idx > ((uint64_t)INT64_MAX >> DFM_TT_PAGE_SHIFT)) continue;
+        uint64_t aligned_off = page_idx << DFM_TT_PAGE_SHIFT;
+        if (aligned_off >= t->files[fd_idx].size) continue;
+
+        if (dfm_tt_seen_find(seen, DFM_TT_SEEN_HT_CAP - 1u, fd_idx, page_idx) >= 0) {
+            continue;
+        }
+        dfm_tt_seen_insert(seen, DFM_TT_SEEN_HT_CAP - 1u, fd_idx, page_idx, 1);
+        cand_fd[cand_count] = fd_idx;
+        cand_page[cand_count] = page_idx;
+        cand_count++;
+    }
+
+    return dfm_tt_enqueue_prefetch_pages(env, t, cand_fd, cand_page, cand_count);
+}
+
 /* Lock-free atomic snapshot of host cache & I/O counters (safe on normal scheduler). */
 static ERL_NIF_TERM nif_tiered_table_stats(
     ErlNifEnv *env,
@@ -2331,25 +3044,31 @@ static ERL_NIF_TERM nif_tiered_table_stats(
         return enif_make_badarg(env);
     }
 
-    ERL_NIF_TERM keys[6] = {
+    ERL_NIF_TERM keys[9] = {
         g_atoms.k_cache_bytes,
         g_atoms.k_capacity_bytes,
         g_atoms.k_hits,
         g_atoms.k_misses,
         g_atoms.k_disk_read_bytes,
-        g_atoms.k_open_fds
+        g_atoms.k_open_fds,
+        enif_make_atom(env, "prefetches"),
+        enif_make_atom(env, "protected_bytes"),
+        enif_make_atom(env, "probationary_bytes")
     };
-    ERL_NIF_TERM vals[6] = {
+    ERL_NIF_TERM vals[9] = {
         enif_make_uint64(env, atomic_load_explicit(&t->stat_cache_bytes, memory_order_acquire)),
         enif_make_uint64(env, t->capacity_bytes),
         enif_make_uint64(env, atomic_load_explicit(&t->stat_hits, memory_order_acquire)),
         enif_make_uint64(env, atomic_load_explicit(&t->stat_misses, memory_order_acquire)),
         enif_make_uint64(env, atomic_load_explicit(&t->stat_disk_read_bytes, memory_order_acquire)),
-        enif_make_uint64(env, atomic_load_explicit(&t->stat_open_fds, memory_order_acquire))
+        enif_make_uint64(env, atomic_load_explicit(&t->stat_open_fds, memory_order_acquire)),
+        enif_make_uint64(env, atomic_load_explicit(&t->stat_prefetches, memory_order_acquire)),
+        enif_make_uint64(env, atomic_load_explicit(&t->stat_protected_bytes, memory_order_acquire)),
+        enif_make_uint64(env, atomic_load_explicit(&t->stat_probationary_bytes, memory_order_acquire))
     };
 
     ERL_NIF_TERM map_out = 0;
-    if (!enif_make_map_from_arrays(env, keys, vals, 6u, &map_out)) {
+    if (!enif_make_map_from_arrays(env, keys, vals, 9u, &map_out)) {
         return make_error_binary(env, "failed to build stats map");
     }
     return map_out;
@@ -2367,12 +3086,25 @@ static ERL_NIF_TERM nif_tiered_table_close(
     }
 
     pthread_mutex_lock(&t->lock);
-    if (!t->closed) {
-        t->closed = 1;
-        dfm_tt_io_pool_shutdown_locked(t);
-        dfm_tt_close_files_locked(t);
-        dfm_tt_free_cache_locked(t);
+    while (t->teardown_state == 1) {
+        pthread_cond_wait(&t->close_cv, &t->lock);
     }
+    if (t->teardown_state == 2) {
+        pthread_mutex_unlock(&t->lock);
+        return g_atoms.ok;
+    }
+    t->teardown_state = 1;
+    t->closed = 1;
+    atomic_store_explicit(&t->closing, 1, memory_order_release);
+    pthread_mutex_unlock(&t->lock);
+
+    dfm_tt_io_pool_shutdown(t);
+
+    pthread_mutex_lock(&t->lock);
+    dfm_tt_close_files_locked(t);
+    dfm_tt_free_cache_locked(t);
+    t->teardown_state = 2;
+    pthread_cond_broadcast(&t->close_cv);
     pthread_mutex_unlock(&t->lock);
     return g_atoms.ok;
 }
