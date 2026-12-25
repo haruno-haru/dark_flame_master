@@ -9,10 +9,13 @@ defmodule DarkFlameMaster.Speculative do
       exact token-for-token equivalence with single-token greedy decoding
     * `verify_stochastic/5` - lossless speculative rejection sampling along a
       tree with residual distribution adjustment across rejected siblings
-    * `DarkFlameMaster.Speculative.VerifyBudget` - adaptive cost controller
-      balancing EMA acceptance rate against measured decode/verify/draft latencies
-    * `DarkFlameMaster.Speculative.VerifyTree` - topological tree builder and
-      tensor ABI adapters
+    * `DarkFlameMaster.Speculative.VerifyBudget` - closed-loop adaptive governor
+      balancing live EMA acceptance, measured decode/verify/draft latencies,
+      batch-size roofline cutoffs, and periodic re-enable probing
+    * `DarkFlameMaster.Speculative.VerifyTree` - topological tree builder
+      (chains, general trees, and mass-calibrated best-first trees) and tensor ABI adapters
+    * `DarkFlameMaster.Speculative.Shortlist` - FR-Spec frequency + prompt-unioned
+      draft `lm_head` token shortlisting with lossless target verification
     * `DarkFlameMaster.Speculative.PromptLookup` - opt-in suffix-matching drafter
   """
 
@@ -180,10 +183,10 @@ defmodule DarkFlameMaster.Speculative do
   end
 
   @doc """
-  Delegates to `DarkFlameMaster.Speculative.VerifyBudget.recommend_draft_len/1`.
+  Delegates to `DarkFlameMaster.Speculative.VerifyBudget.recommend_draft_len/2`.
   """
-  @spec recommend_draft_len(VerifyBudget.t()) :: non_neg_integer()
-  defdelegate recommend_draft_len(budget), to: VerifyBudget
+  @spec recommend_draft_len(VerifyBudget.t(), keyword()) :: non_neg_integer()
+  defdelegate recommend_draft_len(budget, opts \\ []), to: VerifyBudget
 
   ## Greedy walk
 
@@ -596,21 +599,28 @@ end
 
 defmodule DarkFlameMaster.Speculative.VerifyBudget do
   @moduledoc """
-  Adaptive speculative draft-length controller driven by runtime acceptance and
-  latency measurements.
+  Closed-loop adaptive speculative draft-length governor driven by live acceptance,
+  measured verify/decode latencies, batch-size roofline cutoffs, and periodic probing.
 
-  Tracks an exponentially weighted geometric estimate of the per-token acceptance
-  rate `alpha` alongside measured baseline single-token decode latency
+  Tracks an exponentially weighted unbiased geometric estimate of the per-token
+  acceptance rate `alpha` alongside measured baseline single-token decode latency
   `t_decode_ms`, per-draft overhead `t_draft_ms`, and measured batch verification
   latencies `verify_costs_ms` (`m => latency_ms`).
 
-  `recommend_draft_len/1` selects `k in 0..max_draft_len` maximizing:
+  `recommend_draft_len/2` selects `k in 0..max_draft_len` maximizing:
 
       expected_tokens(alpha, k) / (verify_cost_ms(budget, k + 1) + k * t_draft_ms)
 
-  and returns `0` (disabling speculation) whenever the best expected throughput
-  gain over baseline `1.0 / t_decode_ms` is `<= min_gain` (default `1.0`),
-  bounding worst-case slowdown when draft acceptance is low or verify cost rises.
+  and drops cleanly to `0` (plain `T = 1` decode, zero slowdown) whenever:
+
+    * `batch_size > disable_above_batch_size` (compute-roofline batch cutoff), or
+    * no `k >= 1` clears the empirical break-even threshold
+      `min_gain * (verify_cost_ms(budget, k + 1) + k * t_draft_ms) / t_decode_ms`.
+
+  `next_draft_len/2` adds closed-loop recovery: while disabled due to low acceptance
+  (and below the batch-size cutoff), it emits a low-cost probe of width
+  `:probe_draft_len` every `:probe_interval` disabled steps so speculation resumes
+  automatically if acceptance improves.
   """
 
   alias DarkFlameMaster.Speculative.VerifyTree
@@ -621,6 +631,9 @@ defmodule DarkFlameMaster.Speculative.VerifyBudget do
   @default_t_draft_ms 0.0
   @default_max_draft_len 15
   @default_min_gain 1.0
+  @default_batch_size 1
+  @default_probe_interval 32
+  @default_probe_draft_len 1
   @gain_eps 1.0e-12
 
   @enforce_keys [
@@ -631,6 +644,13 @@ defmodule DarkFlameMaster.Speculative.VerifyBudget do
     :verify_costs_ms,
     :max_draft_len,
     :min_gain,
+    :disable_above_batch_size,
+    :batch_size,
+    :probe_interval,
+    :probe_draft_len,
+    :disabled_steps,
+    :probe_count,
+    :state,
     :ema_successes,
     :ema_trials,
     :observations
@@ -643,10 +663,19 @@ defmodule DarkFlameMaster.Speculative.VerifyBudget do
     :verify_costs_ms,
     :max_draft_len,
     :min_gain,
+    :disable_above_batch_size,
+    :batch_size,
+    :probe_interval,
+    :probe_draft_len,
+    :disabled_steps,
+    :probe_count,
+    :state,
     :ema_successes,
     :ema_trials,
     :observations
   ]
+
+  @type governor_state :: :active | :disabled | :probing
 
   @type t :: %__MODULE__{
           alpha: float(),
@@ -656,13 +685,20 @@ defmodule DarkFlameMaster.Speculative.VerifyBudget do
           verify_costs_ms: %{optional(pos_integer()) => float()},
           max_draft_len: non_neg_integer(),
           min_gain: float(),
+          disable_above_batch_size: pos_integer() | nil,
+          batch_size: pos_integer(),
+          probe_interval: non_neg_integer(),
+          probe_draft_len: pos_integer(),
+          disabled_steps: non_neg_integer(),
+          probe_count: non_neg_integer(),
+          state: governor_state(),
           ema_successes: float(),
           ema_trials: float(),
           observations: non_neg_integer()
         }
 
   @doc """
-  Creates a new `%VerifyBudget{}` cost controller.
+  Creates a new `%VerifyBudget{}` closed-loop governor.
 
   ## Options
 
@@ -677,6 +713,12 @@ defmodule DarkFlameMaster.Speculative.VerifyBudget do
     * `:max_draft_len` - maximum draft length `k` considered (`0..31`, default `15`)
     * `:min_gain` - minimum throughput multiplier required to enable speculation
       (`>= 1.0`, default `1.0`)
+    * `:disable_above_batch_size` - roofline batch-size cutoff (`pos_integer() | nil`,
+      default `nil`); speculation returns `0` whenever active `batch_size` exceeds it
+    * `:batch_size` - initial active batch size (`>= 1`, default `1`)
+    * `:probe_interval` - consecutive disabled steps between periodic recovery probes
+      (`>= 0`, `0` disables probing, default `32`)
+    * `:probe_draft_len` - draft length used during recovery probes (`1..31`, default `1`)
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) when is_list(opts) do
@@ -688,7 +730,11 @@ defmodule DarkFlameMaster.Speculative.VerifyBudget do
         t_draft_ms: @default_t_draft_ms,
         verify_costs_ms: %{},
         max_draft_len: @default_max_draft_len,
-        min_gain: @default_min_gain
+        min_gain: @default_min_gain,
+        disable_above_batch_size: nil,
+        batch_size: @default_batch_size,
+        probe_interval: @default_probe_interval,
+        probe_draft_len: @default_probe_draft_len
       )
 
     alpha = validate_unit_float!(opts[:alpha], "VerifyBudget.new/1 :alpha")
@@ -707,10 +753,29 @@ defmodule DarkFlameMaster.Speculative.VerifyBudget do
     min_gain = validate_min_gain!(opts[:min_gain])
     raw_costs = validate_verify_costs!(opts[:verify_costs_ms])
 
+    disable_above_batch_size =
+      case opts[:disable_above_batch_size] do
+        nil -> nil
+        bs -> validate_pos_int!(bs, "VerifyBudget.new/1 :disable_above_batch_size")
+      end
+
+    batch_size = validate_pos_int!(opts[:batch_size], "VerifyBudget.new/1 :batch_size")
+
+    probe_interval =
+      validate_non_neg_int!(opts[:probe_interval], "VerifyBudget.new/1 :probe_interval")
+
+    probe_draft_len =
+      validate_int_range!(
+        opts[:probe_draft_len],
+        1,
+        VerifyTree.max_nodes() - 1,
+        "VerifyBudget.new/1 :probe_draft_len"
+      )
+
     t_decode_synced = Map.get(raw_costs, 1, t_decode_ms)
     costs = Map.put(raw_costs, 1, t_decode_synced)
 
-    %__MODULE__{
+    budget = %__MODULE__{
       alpha: alpha,
       ema_weight: ema_weight,
       t_decode_ms: t_decode_synced,
@@ -718,10 +783,20 @@ defmodule DarkFlameMaster.Speculative.VerifyBudget do
       verify_costs_ms: costs,
       max_draft_len: max_draft_len,
       min_gain: min_gain,
+      disable_above_batch_size: disable_above_batch_size,
+      batch_size: batch_size,
+      probe_interval: probe_interval,
+      probe_draft_len: probe_draft_len,
+      disabled_steps: 0,
+      probe_count: 0,
+      state: :active,
       ema_successes: alpha,
       ema_trials: 1.0,
       observations: 0
     }
+
+    init_state = if recommend_draft_len(budget) > 0, do: :active, else: :disabled
+    %{budget | state: init_state}
   end
 
   @doc """
@@ -885,28 +960,195 @@ defmodule DarkFlameMaster.Speculative.VerifyBudget do
   end
 
   @doc """
+  Computes the empirical cycle cost ratio for draft length `k` (`M = k + 1` nodes):
+
+      (verify_cost_ms(budget, k + 1) + k * t_draft_ms) / t_decode_ms
+  """
+  @spec break_even_ratio(t(), pos_integer()) :: float()
+  def break_even_ratio(%__MODULE__{} = budget, k) when is_integer(k) and k >= 1 do
+    (verify_cost_ms(budget, k + 1) + k * budget.t_draft_ms) / budget.t_decode_ms
+  end
+
+  def break_even_ratio(%__MODULE__{}, k) do
+    raise ArgumentError,
+          "VerifyBudget.break_even_ratio/2 requires positive integer k, got #{inspect(k)}"
+  end
+
+  @doc """
+  Computes the minimum per-token acceptance rate `alpha in [0.0, 1.0]` required for
+  draft length `k` to break even at `budget.min_gain`. Returns `nil` when even
+  `alpha = 1.0` cannot clear `min_gain * break_even_ratio(budget, k)`.
+  """
+  @spec break_even_alpha(t(), pos_integer()) :: float() | nil
+  def break_even_alpha(%__MODULE__{} = budget, k) when is_integer(k) and k >= 1 do
+    target = budget.min_gain * break_even_ratio(budget, k)
+
+    cond do
+      target <= 1.0 ->
+        0.0
+
+      target > k + 1.0 ->
+        nil
+
+      k == 1 ->
+        clamp_unit(target - 1.0)
+
+      true ->
+        bisect_break_even_alpha(k, target, 0.0, 1.0, 48)
+    end
+  end
+
+  def break_even_alpha(%__MODULE__{}, k) do
+    raise ArgumentError,
+          "VerifyBudget.break_even_alpha/2 requires positive integer k, got #{inspect(k)}"
+  end
+
+  @doc """
+  Returns whether speculation is currently gated off by the batch-size roofline cutoff.
+  """
+  @spec batch_cutoff_exceeded?(t(), pos_integer() | nil) :: boolean()
+  def batch_cutoff_exceeded?(%__MODULE__{disable_above_batch_size: nil}, _batch_size), do: false
+
+  def batch_cutoff_exceeded?(%__MODULE__{disable_above_batch_size: limit} = budget, batch_size) do
+    bs =
+      if batch_size == nil,
+        do: budget.batch_size,
+        else: validate_pos_int!(batch_size, "VerifyBudget batch_size")
+
+    bs > limit
+  end
+
+  @doc """
   Recommends the draft length `k in 0..budget.max_draft_len` maximizing expected
   tokens per millisecond `expected_tokens(alpha, k) / (t_verify(k + 1) + k * t_draft)`.
 
-  Returns `0` to disable speculation whenever no `k >= 1` achieves a throughput
-  gain strictly above `budget.min_gain` (default `1.0`).
+  Returns `0` (plain `T = 1` decode) whenever:
+
+    * `:batch_size` (or `budget.batch_size`) exceeds `budget.disable_above_batch_size`, or
+    * no `k >= 1` achieves throughput gain strictly above `budget.min_gain`.
+
+  ## Options
+
+    * `:batch_size` - optional per-step active batch size override (`>= 1`)
   """
-  @spec recommend_draft_len(t()) :: non_neg_integer()
-  def recommend_draft_len(%__MODULE__{max_draft_len: 0}), do: 0
+  @spec recommend_draft_len(t(), keyword()) :: non_neg_integer()
+  def recommend_draft_len(%__MODULE__{} = budget, opts \\ []) when is_list(opts) do
+    opts = Keyword.validate!(opts, batch_size: budget.batch_size)
+    bs = validate_pos_int!(opts[:batch_size], "VerifyBudget.recommend_draft_len/2 :batch_size")
 
-  def recommend_draft_len(%__MODULE__{} = budget) do
-    {best_k, best_gain} =
-      Enum.reduce(1..budget.max_draft_len, {0, budget.min_gain}, fn k, {acc_k, acc_gain} ->
-        gain = expected_speedup(budget, k)
+    cond do
+      budget.max_draft_len == 0 ->
+        0
 
-        if gain > acc_gain + @gain_eps do
-          {k, gain}
-        else
-          {acc_k, acc_gain}
+      batch_cutoff_exceeded?(budget, bs) ->
+        0
+
+      true ->
+        {best_k, best_gain} =
+          Enum.reduce(1..budget.max_draft_len, {0, budget.min_gain}, fn k, {acc_k, acc_gain} ->
+            gain = expected_speedup(budget, k)
+
+            if gain > acc_gain + @gain_eps do
+              {k, gain}
+            else
+              {acc_k, acc_gain}
+            end
+          end)
+
+        if best_gain > budget.min_gain + @gain_eps, do: best_k, else: 0
+    end
+  end
+
+  @doc """
+  Closed-loop step planner returning `{k, updated_budget}`.
+
+  When speculation is profitable (`recommend_draft_len/2 > 0`), returns `{k, budget}`
+  in `:active` state. When gated off by `disable_above_batch_size`, returns `{0, budget}`
+  in `:disabled` state without probing. When disabled solely due to low live acceptance,
+  stays at `k = 0` (zero slowdown) and emits a single low-cost recovery probe of width
+  `min(probe_draft_len, max_draft_len)` every `probe_interval` disabled steps.
+
+  ## Options
+
+    * `:batch_size` - optional active batch size for this step (`>= 1`)
+  """
+  @spec next_draft_len(t(), keyword()) :: {non_neg_integer(), t()}
+  def next_draft_len(%__MODULE__{} = budget, opts \\ []) when is_list(opts) do
+    opts = Keyword.validate!(opts, batch_size: budget.batch_size)
+    bs = validate_pos_int!(opts[:batch_size], "VerifyBudget.next_draft_len/2 :batch_size")
+
+    cond do
+      budget.max_draft_len == 0 or batch_cutoff_exceeded?(budget, bs) ->
+        {0, %{budget | batch_size: bs, state: :disabled}}
+
+      true ->
+        case recommend_draft_len(budget, batch_size: bs) do
+          k when k > 0 ->
+            {k, %{budget | batch_size: bs, disabled_steps: 0, state: :active}}
+
+          0 ->
+            next_disabled = budget.disabled_steps + 1
+
+            if budget.probe_interval > 0 and next_disabled >= budget.probe_interval do
+              probe_k = min(budget.probe_draft_len, budget.max_draft_len)
+
+              {probe_k,
+               %{
+                 budget
+                 | batch_size: bs,
+                   disabled_steps: 0,
+                   probe_count: budget.probe_count + 1,
+                   state: :probing
+               }}
+            else
+              {0, %{budget | batch_size: bs, disabled_steps: next_disabled, state: :disabled}}
+            end
         end
-      end)
+    end
+  end
 
-    if best_gain > budget.min_gain + @gain_eps, do: best_k, else: 0
+  @doc """
+  Records a completed closed-loop step (acceptance and optional verify/draft timings),
+  updating live EMA acceptance, timing curves, and governor state.
+
+  ## Options
+
+    * `:verify_ms` - optional measured verify latency in ms for `m = draft_len + 1`
+    * `:draft_ms` - optional measured per-draft latency in ms
+    * `:batch_size` - optional active batch size (`>= 1`)
+  """
+  @spec observe(t(), non_neg_integer(), non_neg_integer(), keyword()) :: t()
+  def observe(%__MODULE__{} = budget, accepted_drafts, draft_len, opts \\ [])
+      when is_list(opts) do
+    opts = Keyword.validate!(opts, verify_ms: nil, draft_ms: nil, batch_size: budget.batch_size)
+    bs = validate_pos_int!(opts[:batch_size], "VerifyBudget.observe/4 :batch_size")
+
+    b1 =
+      budget
+      |> Map.put(:batch_size, bs)
+      |> record_acceptance(accepted_drafts, draft_len)
+
+    b2 =
+      case opts[:verify_ms] do
+        nil -> b1
+        v_ms -> record_timing(b1, draft_len + 1, v_ms, draft_ms: opts[:draft_ms])
+      end
+
+    next_state = if recommend_draft_len(b2, batch_size: bs) > 0, do: :active, else: :disabled
+    next_disabled = if next_state == :active, do: 0, else: b2.disabled_steps
+    %{b2 | state: next_state, disabled_steps: next_disabled}
+  end
+
+  defp bisect_break_even_alpha(_k, _target, lo, hi, 0), do: (lo + hi) * 0.5
+
+  defp bisect_break_even_alpha(k, target, lo, hi, iters) do
+    mid = (lo + hi) * 0.5
+
+    if expected_tokens(mid, k) < target do
+      bisect_break_even_alpha(k, target, mid, hi, iters - 1)
+    else
+      bisect_break_even_alpha(k, target, lo, mid, iters - 1)
+    end
   end
 
   defp interpolate_cost([{_m0, t0}], _m), do: t0
@@ -977,6 +1219,22 @@ defmodule DarkFlameMaster.Speculative.VerifyBudget do
   defp validate_int_range!(val, lo, hi, label) do
     unless is_integer(val) and val >= lo and val <= hi do
       raise ArgumentError, "#{label} must be an integer in #{lo}..#{hi}, got #{inspect(val)}"
+    end
+
+    val
+  end
+
+  defp validate_pos_int!(val, label) do
+    unless is_integer(val) and val >= 1 do
+      raise ArgumentError, "#{label} must be a positive integer, got #{inspect(val)}"
+    end
+
+    val
+  end
+
+  defp validate_non_neg_int!(val, label) do
+    unless is_integer(val) and val >= 0 do
+      raise ArgumentError, "#{label} must be a non-negative integer, got #{inspect(val)}"
     end
 
     val

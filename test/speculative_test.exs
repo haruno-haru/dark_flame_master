@@ -4,7 +4,7 @@ defmodule DarkFlameMaster.SpeculativeTest do
   import Bitwise, only: [band: 2, bor: 2, bsl: 2, bsr: 2]
 
   alias DarkFlameMaster.Speculative
-  alias DarkFlameMaster.Speculative.{PromptLookup, VerifyBudget, VerifyTree}
+  alias DarkFlameMaster.Speculative.{PromptLookup, Shortlist, VerifyBudget, VerifyTree}
 
   ## Helpers
 
@@ -962,6 +962,362 @@ defmodule DarkFlameMaster.SpeculativeTest do
 
       assert Enum.take(emitted, 24) == ref
       assert total_accepted >= 16
+    end
+  end
+
+  ## 7. Mass-calibrated best-first VerifyTree builder (from_mass)
+
+  describe "VerifyTree.from_mass/2,3" do
+    defp tree_node_masses(
+           %VerifyTree{size: size, tokens: tokens, parents: parents, depths: depths},
+           depth_dists
+         ) do
+      toks = List.to_tuple(tokens)
+      pars = List.to_tuple(parents)
+      deps = List.to_tuple(depths)
+
+      Enum.reduce(1..(size - 1)//1, %{0 => 1.0}, fn idx, acc ->
+        p_idx = elem(pars, idx)
+        p_mass = Map.fetch!(acc, p_idx)
+        depth = elem(deps, idx)
+        dist = Enum.at(depth_dists, depth - 1)
+        tok = elem(toks, idx)
+        Map.put(acc, idx, p_mass * Map.fetch!(dist, tok))
+      end)
+    end
+
+    test "satisfies monotonic cumulative mass ordering and maximizes total prefix mass" do
+      # Factorized per-depth candidate distributions (3 depths, 3 tokens each)
+      d1 = %{10 => 0.55, 20 => 0.30, 30 => 0.15}
+      d2 = %{11 => 0.70, 21 => 0.20, 31 => 0.10}
+      d3 = %{12 => 0.60, 22 => 0.25, 32 => 0.15}
+      dists = [d1, d2, d3]
+
+      # Enumerate every valid node mass in the full 3-level tree (1 + 3 + 9 + 27 = 40 nodes)
+      all_nodes =
+        for({t1, p1} <- d1, do: {[t1], p1}) ++
+          for({t1, p1} <- d1, {t2, p2} <- d2, do: {[t1, t2], p1 * p2}) ++
+          for({t1, p1} <- d1, {t2, p2} <- d2, {t3, p3} <- d3, do: {[t1, t2, t3], p1 * p2 * p3})
+
+      sorted_all_masses =
+        all_nodes |> Enum.map(&elem(&1, 1)) |> Enum.sort(:desc)
+
+      for m <- [1, 4, 8, 16, 32] do
+        tree = VerifyTree.from_mass(7, dists, max_nodes: m)
+        assert tree.size == m
+        assert hd(tree.tokens) == 7
+
+        masses = tree_node_masses(tree, dists)
+        ordered_masses = for i <- 0..(m - 1), do: Map.fetch!(masses, i)
+
+        # Monotonic non-increasing expansion order across all selected nodes
+        for {a, b} <- Enum.zip(ordered_masses, tl(ordered_masses)) do
+          assert a + 1.0e-12 >= b
+        end
+
+        # Monotonic non-increasing along every parent -> child edge
+        for i <- 1..(m - 1)//1 do
+          p = Enum.at(tree.parents, i)
+          assert Map.fetch!(masses, p) + 1.0e-12 >= Map.fetch!(masses, i)
+        end
+
+        # Prefix mass optimality: sum of draft node masses equals exact top-(m-1) global sum
+        selected_draft_sum = ordered_masses |> tl() |> Enum.sum()
+        optimal_draft_sum = sorted_all_masses |> Enum.take(m - 1) |> Enum.sum()
+        assert_in_delta selected_draft_sum, optimal_draft_sum, 1.0e-12
+
+        # Valid u32 ancestor bitmask invariants
+        if m == 32 do
+          assert Enum.all?(tree.tree_mask, &(&1 >= 1 and &1 <= 0xFFFFFFFF))
+        end
+      end
+    end
+
+    test "supports logits, 2D Nx tensors, truncated sparse probs, path callbacks, and pruning bounds" do
+      # Logits with temperature scaling match explicit softmax probabilities
+      logits = [[2.0, 1.0, 0.0], [1.5, 0.5, -0.5]]
+      t_logits = VerifyTree.from_mass(0, logits, max_nodes: 6, input: :logits, temperature: 0.5)
+      assert t_logits.size == 6
+      assert hd(t_logits.tokens) == 0
+      # Highest-mass child of root must be token 0
+      assert Enum.at(t_logits.tokens, 1) == 0
+
+      # 2D Nx.Tensor input matches nested list input identically
+      tensor_dists = Nx.tensor([[0.6, 0.3, 0.1], [0.7, 0.2, 0.1], [0.5, 0.3, 0.2]], type: :f32)
+      t_nx = VerifyTree.from_mass(5, tensor_dists, max_nodes: 10)
+      t_list = VerifyTree.from_mass(5, Nx.to_list(tensor_dists), max_nodes: 10)
+      assert t_nx == t_list
+
+      # Truncated sparse top-k probabilities preserve true mass (do NOT renormalize sum < 1)
+      # Depth 1: tok 10 has p=0.40, tok 20 has p=0.35 (sum=0.75 < 1)
+      # Depth 2: tok 11 has p=0.50 -> child (10,11) has mass 0.20 < 0.35 (tok 20 at depth 1!)
+      # If wrongly renormalized, tok 10 would become 0.533 and depth-2 mass would be inflated.
+      sparse_dists = [[{10, 0.40}, {20, 0.35}], [{11, 0.50}]]
+      t_sparse = VerifyTree.from_mass(1, sparse_dists, max_nodes: 4, min_mass: 0.25)
+      # Only tok 10 (0.40) and tok 20 (0.35) exceed min_mass 0.25; (10,11) is 0.20 <= 0.25
+      assert t_sparse.tokens == [1, 10, 20]
+      assert t_sparse.parents == [-1, 0, 0]
+
+      # Path-conditioned callback expands distinct continuations per branch
+      expand_fn = fn path, depth ->
+        case {List.last(path), depth} do
+          {9, 1} -> [{100, 0.6}, {200, 0.4}]
+          {100, 2} -> [{101, 0.9}, {102, 0.1}]
+          {200, 2} -> [{201, 0.5}]
+          _ -> []
+        end
+      end
+
+      t_cb = VerifyTree.from_mass(9, expand_fn, max_nodes: 5, top_k: 2)
+      # Expansion order by mass:
+      #   idx 1: tok 100 (mass 0.60, parent 0)
+      #   idx 2: tok 101 (mass 0.54, parent 1)
+      #   idx 3: tok 200 (mass 0.40, parent 0)
+      #   idx 4: tok 201 (mass 0.20, parent 3)
+      assert t_cb.tokens == [9, 100, 101, 200, 201]
+      assert t_cb.parents == [-1, 0, 1, 0, 3]
+      assert t_cb.depths == [0, 1, 2, 1, 2]
+
+      # max_depth: 1 restricts to depth-1 siblings only
+      t_shallow = VerifyTree.from_mass(9, expand_fn, max_nodes: 8, max_depth: 1)
+      assert t_shallow.max_depth == 1
+      assert t_shallow.tokens == [9, 100, 200]
+    end
+  end
+
+  ## 8. Closed-loop adaptive VerifyBudget governor (batch cutoff + auto-disable + probing)
+
+  describe "VerifyBudget closed-loop governor" do
+    test "break_even_ratio and break_even_alpha match exact expected_speedup crossover" do
+      budget =
+        VerifyBudget.new(
+          alpha: 0.5,
+          t_decode_ms: 10.0,
+          t_draft_ms: 0.25,
+          verify_costs_ms: %{1 => 10.0, 2 => 11.5, 4 => 14.0, 8 => 19.0},
+          min_gain: 1.05
+        )
+
+      for k <- [1, 3, 7] do
+        ratio = VerifyBudget.break_even_ratio(budget, k)
+        expected_ratio = (VerifyBudget.t_verify_ms(budget, k + 1) + k * 0.25) / 10.0
+        assert_in_delta ratio, expected_ratio, 1.0e-12
+
+        a_star = VerifyBudget.break_even_alpha(budget, k)
+        assert is_float(a_star) and a_star > 0.0 and a_star < 1.0
+
+        b_at_star = %{budget | alpha: a_star}
+        assert_in_delta VerifyBudget.expected_speedup(b_at_star, k), budget.min_gain, 1.0e-7
+      end
+
+      # Unreachable when cost ratio * min_gain > k + 1
+      impossible =
+        VerifyBudget.new(
+          t_decode_ms: 5.0,
+          verify_costs_ms: %{1 => 5.0, 2 => 15.0},
+          min_gain: 1.0
+        )
+
+      assert VerifyBudget.break_even_alpha(impossible, 1) == nil
+    end
+
+    test "auto-disables to K=0 on low live acceptance and recovers via periodic probing" do
+      costs = %{1 => 10.0, 2 => 11.8, 4 => 14.0, 8 => 19.0}
+
+      b0 =
+        VerifyBudget.new(
+          alpha: 0.80,
+          ema_weight: 0.35,
+          t_decode_ms: 10.0,
+          t_draft_ms: 0.2,
+          verify_costs_ms: costs,
+          max_draft_len: 7,
+          probe_interval: 5,
+          probe_draft_len: 2
+        )
+
+      {k0, b1} = VerifyBudget.next_draft_len(b0)
+      assert k0 > 0
+      assert b1.state == :active
+
+      # Drive acceptance down with 15 zero-accept steps -> governor must drop cleanly to K=0
+      b_low =
+        Enum.reduce(1..15, b1, fn _, b ->
+          {k, b_step} = VerifyBudget.next_draft_len(b)
+          if k > 0, do: VerifyBudget.observe(b_step, 0, k), else: b_step
+        end)
+
+      assert VerifyBudget.recommend_draft_len(b_low) == 0
+
+      # While below break-even, next_draft_len stays at K=0 for (probe_interval - 1) steps,
+      # then emits exactly 1 probe of width probe_draft_len on step probe_interval.
+      b_reset = %{b_low | disabled_steps: 0, probe_count: 0}
+
+      {emitted_ks, b_after_probe} =
+        Enum.map_reduce(1..5, b_reset, fn _, b -> VerifyBudget.next_draft_len(b) end)
+
+      assert emitted_ks == [0, 0, 0, 0, 2]
+      assert b_after_probe.state == :probing
+      assert b_after_probe.probe_count == 1
+      assert b_after_probe.disabled_steps == 0
+
+      # When the underlying regime becomes predictable again (full acceptance on probes),
+      # the closed-loop governor automatically re-enables speculation (K > 0, state == :active).
+      b_recovered =
+        Enum.reduce(1..15, b_after_probe, fn _, b ->
+          {k, b_step} = VerifyBudget.next_draft_len(b)
+          if k > 0, do: VerifyBudget.observe(b_step, k, k), else: b_step
+        end)
+
+      assert b_recovered.state == :active
+      assert VerifyBudget.recommend_draft_len(b_recovered) > 0
+      assert b_recovered.alpha > VerifyBudget.break_even_alpha(b_recovered, 1)
+    end
+
+    test "enforces roofline batch-size cutoff and suppresses probing above cutoff" do
+      costs = %{1 => 10.0, 2 => 11.5, 4 => 13.5, 8 => 18.0}
+
+      b =
+        VerifyBudget.new(
+          alpha: 0.85,
+          t_decode_ms: 10.0,
+          t_draft_ms: 0.1,
+          verify_costs_ms: costs,
+          disable_above_batch_size: 16,
+          probe_interval: 3,
+          probe_draft_len: 2
+        )
+
+      # At or below cutoff -> active
+      refute VerifyBudget.batch_cutoff_exceeded?(b, 16)
+      assert VerifyBudget.recommend_draft_len(b, batch_size: 16) > 0
+
+      # Above cutoff -> strictly K=0 even with high alpha and NEVER probes
+      assert VerifyBudget.batch_cutoff_exceeded?(b, 17)
+      assert VerifyBudget.recommend_draft_len(b, batch_size: 17) == 0
+      assert Speculative.recommend_draft_len(b, batch_size: 32) == 0
+
+      {ks_high_bs, b_high} =
+        Enum.map_reduce(1..10, b, fn _, acc ->
+          VerifyBudget.next_draft_len(acc, batch_size: 24)
+        end)
+
+      assert ks_high_bs == List.duplicate(0, 10)
+      assert b_high.probe_count == 0
+      assert b_high.state == :disabled
+
+      # Dropping batch size back <= 16 immediately restores active speculation
+      {k_resumed, b_resumed} = VerifyBudget.next_draft_len(b_high, batch_size: 8)
+      assert k_resumed > 0
+      assert b_resumed.state == :active
+    end
+  end
+
+  ## 9. FR-Spec draft lm_head shortlisting
+
+  describe "Shortlist" do
+    test "builds sorted unique union with exact bijections, prompt preservation, alignment, and BW cut" do
+      hot = [50, 10, 30, 10, 20, 40]
+      prompt = [999, 30, 500, 999, 777]
+
+      sl = Shortlist.build(hot, prompt, vocab_size: 2048)
+
+      assert sl.active_ids == [10, 20, 30, 40, 50, 500, 777, 999]
+      assert sl.size == 8
+      assert sl.hot_count == 5
+      assert sl.prompt_added_count == 3
+
+      # Exact round-trip bijection on every active index and token
+      for {full_id, short_idx} <- Enum.with_index(sl.active_ids) do
+        assert Shortlist.member?(sl, full_id)
+        assert Shortlist.to_short_id(sl, full_id) == {:ok, short_idx}
+        assert Shortlist.to_full_id(sl, short_idx) == full_id
+      end
+
+      refute Shortlist.member?(sl, 123)
+      assert Shortlist.to_short_id(sl, 123) == :error
+
+      # List and Nx.Tensor mapping round-trips
+      assert Shortlist.to_full_ids(sl, [0, 5, 7]) == [10, 500, 999]
+
+      mapped_t = Shortlist.to_full_ids(sl, Nx.tensor([[0, 2], [6, 7]], type: :s32))
+      assert mapped_t.shape == {2, 2}
+      assert Nx.to_list(mapped_t) == [[10, 30], [777, 999]]
+
+      # Prompt priority under max_size cap: rare prompt tokens are never evicted by hot tokens
+      capped = Shortlist.build(hot, prompt, vocab_size: 2048, max_size: 5)
+      assert capped.size == 5
+      for tok <- Enum.uniq(prompt), do: assert(Shortlist.member?(capped, tok))
+      assert capped.active_ids == Enum.sort(capped.active_ids)
+
+      # Tile alignment padding preserves uniqueness, sorting, and vocab bounds
+      aligned = Shortlist.build(hot, prompt, vocab_size: 2048, align_to: 16)
+      assert aligned.size == 16
+      assert rem(aligned.size, 16) == 0
+      assert aligned.active_ids == Enum.uniq(Enum.sort(aligned.active_ids))
+
+      # Incremental prompt update adds new tokens cleanly
+      updated = Shortlist.update_prompt(sl, [1500, 500, 12])
+      assert updated.size == 10
+      assert Shortlist.member?(updated, 1500)
+      assert Shortlist.member?(updated, 12)
+      assert updated.active_ids == Enum.sort(updated.active_ids)
+
+      # Bandwidth reduction check for V >= 100K (Qwen4 248,320 vocab with 32K shortlist)
+      hot_32k = Enum.to_list(0..32_767)
+      sl_qwen4 = Shortlist.build(hot_32k, [240_000, 248_000], vocab_size: 248_320)
+      bw = Shortlist.bandwidth_reduction(sl_qwen4)
+      assert bw.shortlist_size == 32_770
+      assert bw.reduction_fraction > 0.86
+    end
+
+    test "gather_rows and scatter_probs integrate losslessly with Speculative.verify_stochastic/5" do
+      # Full vocab V=8, draft restricted to 3-token shortlist [1, 4, 6]
+      sl = Shortlist.build([4, 1], [6], vocab_size: 8)
+      assert sl.active_ids == [1, 4, 6]
+
+      # Verify gather_rows selects the exact active rows from a {V, K} matrix
+      lm_head = Nx.iota({8, 3}, type: :f32)
+      short_head = Shortlist.gather_rows(lm_head, sl)
+      assert short_head.shape == {3, 3}
+      assert Nx.to_list(short_head) == [[3.0, 4.0, 5.0], [12.0, 13.0, 14.0], [18.0, 19.0, 20.0]]
+
+      # Full target distribution has support OUTSIDE the shortlist (tokens 0, 2, 3, 5, 7)
+      target_full = [0.20, 0.25, 0.10, 0.05, 0.20, 0.05, 0.10, 0.05]
+      draft_short = [0.50, 0.30, 0.20]
+      leaf_target = List.duplicate(0.125, 8)
+      zero_short = [0.0, 0.0, 0.0]
+
+      draft_full_t = Shortlist.scatter_probs([draft_short, zero_short], sl)
+      assert draft_full_t.shape == {2, 8}
+      assert_in_delta Nx.to_number(Nx.sum(draft_full_t[0])), 1.0, 1.0e-6
+
+      # Monte Carlo proof: even with draft restricted to 3/8 tokens, full-vocab verification
+      # recovers the EXACT 8-token target distribution (including out-of-shortlist tokens!).
+      trials = 25_000
+      init_counts = Map.new(0..7, &{&1, 0})
+
+      {counts, _s} =
+        Enum.reduce(1..trials, {init_counts, :rand.seed_s(:exsss, {71, 72, 73})}, fn _,
+                                                                                     {acc, s} ->
+          {short_tok, s1} = sample_from_dist(draft_short, s)
+          full_draft_tok = Shortlist.to_full_id(sl, short_tok)
+          tree = VerifyTree.from_chain(0, [full_draft_tok])
+
+          res =
+            Speculative.verify_stochastic(
+              tree,
+              [target_full, leaf_target],
+              draft_full_t,
+              s1
+            )
+
+          {Map.update!(acc, hd(res.committed_tokens), &(&1 + 1)), res.rng_state}
+        end)
+
+      for {expected, tok} <- Enum.with_index(target_full) do
+        assert_in_delta counts[tok] / trials, expected, 0.012
+      end
     end
   end
 end
