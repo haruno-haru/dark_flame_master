@@ -1266,6 +1266,7 @@ defmodule DarkFlameMaster.Graph.Lower do
             %Nx.Block.LinAlg.Eigh{} = spec ->
               Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
               [w_leaf, v_leaf] = tuple_list
+              eigh_eps = resolve_linalg_eps(spec.eps, w_leaf.type)
               base_id = state.next_id
               all_out_ids = [base_id, base_id + 1]
 
@@ -1279,7 +1280,7 @@ defmodule DarkFlameMaster.Graph.Lower do
                     id: nid,
                     op: :eigh,
                     max_iter: spec.max_iter,
-                    eps: spec.eps * 1.0,
+                    eps: eigh_eps,
                     group_id: block_eid,
                     output_index: idx,
                     output_ids: all_out_ids,
@@ -1302,6 +1303,7 @@ defmodule DarkFlameMaster.Graph.Lower do
             %Nx.Block.LinAlg.SVD{} = spec ->
               Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
               [u_leaf, s_leaf, vt_leaf] = tuple_list
+              svd_eps = resolve_linalg_eps(optional_struct_field(spec, :eps), s_leaf.type)
               base_id = state.next_id
               all_out_ids = [base_id, base_id + 1, base_id + 2]
 
@@ -1316,6 +1318,7 @@ defmodule DarkFlameMaster.Graph.Lower do
                     op: :svd,
                     max_iter: spec.max_iter,
                     full_matrices?: !!spec.full_matrices?,
+                    eps: svd_eps,
                     group_id: block_eid,
                     output_index: idx,
                     output_ids: all_out_ids,
@@ -1382,6 +1385,7 @@ defmodule DarkFlameMaster.Graph.Lower do
 
               if not Types.complex_type?(q_leaf.type) and length(arg_ids) == 1 do
                 Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
+                qr_eps = if is_nil(spec.eps), do: 1.0e-10, else: spec.eps * 1.0
                 base_id = state.next_id
                 all_out_ids = [base_id, base_id + 1]
 
@@ -1395,7 +1399,7 @@ defmodule DarkFlameMaster.Graph.Lower do
                       id: nid,
                       op: :qr,
                       mode: spec.mode,
-                      eps: spec.eps * 1.0,
+                      eps: qr_eps,
                       group_id: block_eid,
                       output_index: idx,
                       output_ids: all_out_ids,
@@ -2394,4 +2398,18 @@ defmodule DarkFlameMaster.Graph.Lower do
   end
 
   defp try_fold_const_scalar_slice(_, _, _, _, _, _), do: :no
+
+  defp optional_struct_field(struct, key) do
+    struct |> Map.from_struct() |> Map.to_list() |> Keyword.get(key)
+  end
+
+  defp resolve_linalg_eps(nil, type) do
+    type
+    |> Nx.Type.to_floating()
+    |> Nx.Type.to_real()
+    |> Nx.Constants.epsilon(backend: Nx.BinaryBackend)
+    |> Nx.to_number()
+  end
+
+  defp resolve_linalg_eps(eps, _type), do: eps * 1.0
 end

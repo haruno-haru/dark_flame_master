@@ -62,7 +62,7 @@ defmodule DarkFlameMaster.CodegenGoldenTest do
     sort_and_scans_cpu: "c1a797d4ea4329453a0d0a7456cf010ad91c1ba7b7211afaebee594c4302bbe4",
     indexing_ops_cpu: "e300dc2a0b374d8e1fdad3f0d012f3acddea5d73f8c052c96cd69182ca3ad4c3",
     conv_forward_and_bwd_cpu: "fc8d7c0a9b38593ebb11938d039f5e307ef3f17b17411f14c0436f54b2646ec7",
-    linalg_and_fft_ops_cpu: "51955c438ec42971e9055349a0ba5d5aedd9fc845509712a1c6729b25657dd6f",
+    linalg_and_fft_ops_cpu: "07810b4b87165e079c13b3c2875ac7240a1cdacd67d2f48a7480f39f2f2cb228",
     norms_and_dot_fused_cpu_m0:
       "01ae391703edff80fa6461c601fd0a72ab783e10a006de1215a758a37ab2d93f",
     norms_and_dot_fused_cpu_m1:

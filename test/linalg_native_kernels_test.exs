@@ -305,4 +305,71 @@ defmodule DarkFlameMaster.LinAlgNativeKernelsTest do
       end
     end
   end
+
+  describe "linalg nil eps, QR small-tail, and rank-deficient SVD/pinv" do
+    test "eigh accepts nil eps in eager backend and defn, QR preserves 1e-5 tail, and pinv zeroes rank-deficient f32 singular values" do
+      sym = Nx.tensor([[2.0, 5.0], [5.0, 6.0]], type: :f32)
+      qr_tail = Nx.tensor([[1.0], [1.0e-5]], type: :f32)
+
+      eigh_nil_eps = fn x ->
+        out = {Nx.template({2}, :f32), Nx.template({2, 2}, :f32)}
+
+        Nx.block(%Nx.Block.LinAlg.Eigh{max_iter: 1000, eps: nil}, [x], out, fn _, t ->
+          Nx.LinAlg.eigh(t)
+        end)
+      end
+
+      # Rank-2 3x4, 3x3, and 4x3 matrices with true singular values [4, 1, 0]
+      :rand.seed(:exsss, 10)
+
+      pinv_cases =
+        for {m, n} <- [{3, 4}, {3, 3}, {4, 3}] do
+          {u, _} =
+            Nx.LinAlg.qr(
+              Nx.tensor(for(_ <- 1..m, do: for(_ <- 1..m, do: :rand.uniform())), type: :f32)
+            )
+
+          {vt, _} =
+            Nx.LinAlg.qr(
+              Nx.tensor(for(_ <- 1..n, do: for(_ <- 1..n, do: :rand.uniform())), type: :f32)
+            )
+
+          zeros = Nx.broadcast(Nx.tensor(0.0, type: :f32), {m, n})
+          s = Nx.put_diagonal(zeros, Nx.tensor([1.0, 4.0, 0.0], type: :f32))
+          s_inv = Nx.put_diagonal(Nx.transpose(zeros), Nx.tensor([1.0, 0.25, 0.0], type: :f32))
+          a = u |> Nx.dot(s) |> Nx.dot(vt)
+          expected = Nx.transpose(vt) |> Nx.dot(s_inv) |> Nx.dot(Nx.transpose(u))
+          {a, expected}
+        end
+
+      for target <- default_targets() do
+        {w_jit, v_jit} =
+          Nx.Defn.jit_apply(eigh_nil_eps, [sym], compiler: DarkFlameMaster, device: target)
+
+        assert_all_close(Nx.dot(Nx.multiply(v_jit, w_jit), Nx.transpose(v_jit)), sym,
+          atol: 1.0e-4
+        )
+
+        sym_dev = Nx.backend_copy(sym, {Backend, device: target})
+        {w_eager, v_eager} = eigh_nil_eps.(sym_dev)
+        assert_all_close(w_eager, w_jit, atol: 1.0e-4)
+
+        assert_all_close(Nx.dot(Nx.multiply(v_eager, w_eager), Nx.transpose(v_eager)), sym,
+          atol: 1.0e-4
+        )
+
+        {q, r} =
+          Nx.Defn.jit_apply(&Nx.LinAlg.qr/1, [qr_tail], compiler: DarkFlameMaster, device: target)
+
+        assert_all_close(Nx.dot(q, r), qr_tail, atol: 1.0e-10)
+
+        for {a, expected} <- pinv_cases do
+          got_pinv =
+            Nx.Defn.jit_apply(&Nx.LinAlg.pinv/1, [a], compiler: DarkFlameMaster, device: target)
+
+          assert_all_close(got_pinv, expected, atol: 1.0e-2)
+        end
+      end
+    end
+  end
 end

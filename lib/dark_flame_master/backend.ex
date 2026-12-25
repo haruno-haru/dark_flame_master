@@ -650,7 +650,8 @@ defmodule DarkFlameMaster.Backend do
 
       {w_res, v_res} =
         run_eager_plan(
-          {:eigh, tensor.type, w_out.type, v_out.type, spec.max_iter, spec.eps * 1.0},
+          {:eigh, tensor.type, w_out.type, v_out.type, spec.max_iter,
+           resolve_linalg_eps(spec.eps, w_out.type)},
           [view_tensor(tensor, {batch, n, n})],
           target
         )
@@ -718,6 +719,16 @@ defmodule DarkFlameMaster.Backend do
     safe_args = clear_donatable_deep(args)
     apply(fun, [struct | safe_args]) |> clear_donatable_deep()
   end
+
+  defp resolve_linalg_eps(nil, type) do
+    type
+    |> Nx.Type.to_floating()
+    |> Nx.Type.to_real()
+    |> Nx.Constants.epsilon(backend: Nx.BinaryBackend)
+    |> Nx.to_number()
+  end
+
+  defp resolve_linalg_eps(eps, _type), do: eps * 1.0
 
   defp run_eager_cumulative_scan(scan_op, axis, rev, spec, %T{} = out, %T{} = tensor, fun) do
     {device, _device_id} = target = infer_target([tensor])

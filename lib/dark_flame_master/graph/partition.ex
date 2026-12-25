@@ -550,6 +550,7 @@ defmodule DarkFlameMaster.Graph.Partition do
            type: u_node.type,
            max_iter: node.max_iter,
            full_matrices?: node.full_matrices?,
+           eps: Map.get(node, :eps),
            size:
              SymDim.add(
                SymDim.add(Types.shape_size(u_node.shape), Types.shape_size(s_node.shape)),

@@ -500,6 +500,34 @@ defmodule DarkFlameMaster.Codegen.GPU.Linalg do
         do: "s_a[unsafe_offset=_m_base + _i * _n + _i].re",
         else: "s_a[unsafe_offset=_m_base + _i * _n + _i]"
 
+    col_renorm =
+      if complex? do
+        """
+                var _vnorm2 = #{fsc}(0.0)
+                for _k in range(_n):
+                    var _vk = s_v[unsafe_offset=_m_base + _k * _n + _i]
+                    _vnorm2 += _vk.re * _vk.re + _vk.im * _vk.im
+                if _vnorm2 > #{fsc}(0.0):
+                    var _inv_vn = #{fsc}(1.0) / sqrt(_vnorm2)
+                    var _sc_vn = #{work_sc}(_inv_vn, #{fsc}(0.0))
+                    for _k in range(_n):
+                        s_v[unsafe_offset=_m_base + _k * _n + _i] = s_v[unsafe_offset=_m_base + _k * _n + _i] * _sc_vn
+        """
+        |> String.trim_trailing()
+      else
+        """
+                var _vnorm2 = #{fsc}(0.0)
+                for _k in range(_n):
+                    var _vk = s_v[unsafe_offset=_m_base + _k * _n + _i]
+                    _vnorm2 += _vk * _vk
+                if _vnorm2 > #{fsc}(0.0):
+                    var _inv_vn = #{fsc}(1.0) / sqrt(_vnorm2)
+                    for _k in range(_n):
+                        s_v[unsafe_offset=_m_base + _k * _n + _i] = s_v[unsafe_offset=_m_base + _k * _n + _i] * _inv_vn
+        """
+        |> String.trim_trailing()
+      end
+
     body =
       """
           var _b = Int(block_idx.x)
@@ -527,6 +555,7 @@ defmodule DarkFlameMaster.Codegen.GPU.Linalg do
           var _i = _tid
           while _i < _n:
               s_w[unsafe_offset=_w_base + _i] = #{diag_read}
+      #{col_renorm}
               _i += #{tpb}
           _dfm_gpu_device_barrier()
           for _ii in range(_n):
@@ -659,6 +688,18 @@ defmodule DarkFlameMaster.Codegen.GPU.Linalg do
     tol_lit = if work_type == {:f, 64}, do: "Float64(1.0e-14)", else: "Float32(1.0e-6)"
     zero_s_lit = if work_type == {:f, 64}, do: "Float64(1.0e-30)", else: "Float32(1.0e-12)"
     htol_lit = if work_type == {:f, 64}, do: "Float64(1.0e-30)", else: "Float32(1.0e-14)"
+
+    rel_eps =
+      if st.full_matrices? do
+        0.0
+      else
+        case Map.get(st, :eps) do
+          nil -> 0.0
+          eps -> eps * 1.0
+        end
+      end
+
+    rel_eps_lit = Types.format_literal(rel_eps, work_type)
 
     in_nt =
       Types.cast_expr("b_in[unsafe_offset=_a_base + _r * _n + _c]", st.input_type, work_type)
@@ -840,11 +881,16 @@ defmodule DarkFlameMaster.Codegen.GPU.Linalg do
                       s_v[unsafe_offset=_vw_base + _r * _cols + _best] = _tv
                       _r += #{tpb}
                   _dfm_gpu_device_barrier()
+          var _s_thresh = #{zero_s_lit}
+          if _cols > 0 and #{rel_eps_lit} > #{fsc}(0.0):
+              var _rel_cut = #{fsc}(_rows) * #{rel_eps_lit} * s_s[unsafe_offset=_sw_base]
+              if _rel_cut > _s_thresh:
+                  _s_thresh = _rel_cut
           var _r_rank = 0
           for _c in range(_cols):
               var _sc = s_s[unsafe_offset=_sw_base + _c]
               _dfm_gpu_device_barrier()
-              if _sc > #{zero_s_lit}:
+              if _sc > _s_thresh:
                   var _inv_s = #{fsc}(1.0) / _sc
                   var _r = _tid
                   while _r < _rows:
@@ -1804,12 +1850,15 @@ defmodule DarkFlameMaster.Codegen.GPU.Linalg do
         _ -> 1.1754943508222875e-38
       end
 
-    raw_eps = Map.get(st, :eps, 1.0e-10) * 1.0
+    raw_eps =
+      case Map.get(st, :eps) do
+        nil -> 1.0e-10
+        eps -> eps * 1.0
+      end
+
     explicit_eps_str = if raw_eps != 1.0e-10, do: "True", else: "False"
     eff_eps = max(raw_eps, min_normal)
-    sqrt_eps = :math.sqrt(eff_eps)
     eps_lit = Types.format_literal(eff_eps, work_type)
-    sqrt_eps_lit = Types.format_literal(sqrt_eps, work_type)
 
     work_min_normal_lit =
       if work_type == {:f, 64},
@@ -1909,8 +1958,8 @@ defmodule DarkFlameMaster.Codegen.GPU.Linalg do
                       var _x0 = s_r[unsafe_offset=_a_base + _k * _n + _k]
                       var _ax0 = abs(_x0)
                       var _smax = _ax0 if _ax0 > _sub_max else _sub_max
-                      var _ref_gate = #{sqrt_eps_lit} if #{explicit_eps_str} else (#{sqrt_eps_lit} * (_smax if _smax < #{fsc}(1.0) else #{fsc}(1.0)))
-                      if _sub_max < _ref_gate and _sub_max * _sqrt_sub_sig < _ref_gate:
+                      var _ref_gate = #{eps_lit} if #{explicit_eps_str} else (#{eps_lit} * (_smax if _smax < #{fsc}(1.0) else #{fsc}(1.0)))
+                      if _sub_max <= _ref_gate and _sub_max * _sqrt_sub_sig <= _ref_gate:
                           _sb[unsafe_offset=0] = #{fsc}(0.0)
                           _sb[unsafe_offset=1] = #{fsc}(0.0)
                           s_tau[unsafe_offset=_t_base + _k] = #{fsc}(0.0)

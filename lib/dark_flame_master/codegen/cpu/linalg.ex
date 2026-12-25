@@ -378,6 +378,18 @@ defmodule DarkFlameMaster.Codegen.CPU.Linalg do
       max_sweeps = min(max(st.max_iter, 1), 64)
       full_str = if st.full_matrices?, do: "True", else: "False"
 
+      rel_eps =
+        if st.full_matrices? do
+          0.0
+        else
+          case Map.get(st, :eps) do
+            nil -> 0.0
+            eps -> eps * 1.0
+          end
+        end
+
+      rel_eps_lit = Types.format_literal(rel_eps, {:f, 64})
+
       in_elem =
         Types.cast_expr(
           "b_#{st.input}[unsafe_offset=_a_base + _r * _sn_#{st.id} + _c]",
@@ -420,7 +432,7 @@ defmodule DarkFlameMaster.Codegen.CPU.Linalg do
                 for _r in range(_rows_#{st.id}):
                     for _c in range(_cols_#{st.id}):
                         _sup[unsafe_offset=_r * _uc_#{st.id} + _c] = #{in_elem_t}
-            _dfm_cpu_svd_real(_sup, _ssp, _svp, _shwp, _shtp, _shdp, _rows_#{st.id}, _cols_#{st.id}, _uc_#{st.id}, #{max_sweeps})
+            _dfm_cpu_svd_real(_sup, _ssp, _svp, _shwp, _shtp, _shdp, _rows_#{st.id}, _cols_#{st.id}, _uc_#{st.id}, #{max_sweeps}, #{rel_eps_lit})
             for _i in range(_cols_#{st.id}):
                 b_#{st.s_node}[unsafe_offset=_s_base + _i] = #{s_store}
             if not _trans_#{st.id}:
@@ -1009,12 +1021,15 @@ defmodule DarkFlameMaster.Codegen.CPU.Linalg do
           _ -> 1.1754943508222875e-38
         end
 
-      raw_eps = Map.get(st, :eps, 1.0e-10) * 1.0
+      raw_eps =
+        case Map.get(st, :eps) do
+          nil -> 1.0e-10
+          eps -> eps * 1.0
+        end
+
       explicit_eps_str = if raw_eps != 1.0e-10, do: "True", else: "False"
       eff_eps = max(raw_eps, min_normal)
-      sqrt_eps = :math.sqrt(eff_eps)
       eps_lit = Types.format_literal(eff_eps, {:f, 64})
-      sqrt_eps_lit = Types.format_literal(sqrt_eps, {:f, 64})
 
       in_elem =
         Types.cast_expr("b_#{st.input}[unsafe_offset=_a_base + _idx]", st.input_type, {:f, 64})
@@ -1029,7 +1044,7 @@ defmodule DarkFlameMaster.Codegen.CPU.Linalg do
             var _r_base = _b * _rrows_#{st.id} * _qn_#{st.id}
             for _idx in range(_qm_#{st.id} * _qn_#{st.id}):
                 _rp[unsafe_offset=_idx] = #{in_elem}
-            _dfm_cpu_qr_matrix(_rp, _qp, _tp, _dp, _qm_#{st.id}, _qn_#{st.id}, _qcols_#{st.id}, #{eps_lit}, #{sqrt_eps_lit}, #{explicit_eps_str})
+            _dfm_cpu_qr_matrix(_rp, _qp, _tp, _dp, _qm_#{st.id}, _qn_#{st.id}, _qcols_#{st.id}, #{eps_lit}, #{explicit_eps_str})
             for _idx in range(_qm_#{st.id} * _qcols_#{st.id}):
                 b_#{st.q_node}[unsafe_offset=_q_base + _idx] = #{q_store}
             for _r in range(_rrows_#{st.id}):

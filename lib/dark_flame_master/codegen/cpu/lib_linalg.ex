@@ -225,6 +225,7 @@ defmodule DarkFlameMaster.Codegen.CPU.LibLinalg do
         cols: Int,
         u_cols: Int,
         max_sweeps: Int,
+        rel_eps: Float64,
     ):
         for i in range(cols):
             for j in range(cols):
@@ -293,9 +294,14 @@ defmodule DarkFlameMaster.Codegen.CPU.LibLinalg do
                     var tv = v_work[unsafe_offset=r * cols + i]
                     v_work[unsafe_offset=r * cols + i] = v_work[unsafe_offset=r * cols + best]
                     v_work[unsafe_offset=r * cols + best] = tv
+        var s_thresh = Float64(1.0e-30)
+        if cols > 0 and rel_eps > Float64(0.0):
+            var rel_cut = Float64(rows) * rel_eps * s_out[unsafe_offset=0]
+            if rel_cut > s_thresh:
+                s_thresh = rel_cut
         var r_rank = 0
         for c in range(cols):
-            if s_out[unsafe_offset=c] > Float64(1.0e-30):
+            if s_out[unsafe_offset=c] > s_thresh:
                 var inv_s = Float64(1.0) / s_out[unsafe_offset=c]
                 for r in range(rows):
                     u_work[unsafe_offset=r * u_cols + c] = u_work[unsafe_offset=r * u_cols + c] * inv_s
@@ -567,7 +573,6 @@ defmodule DarkFlameMaster.Codegen.CPU.LibLinalg do
         n: Int,
         q_cols: Int,
         eps: Float64,
-        sqrt_eps: Float64,
         explicit_eps: Bool,
     ):
         var a_max = Float64(0.0)
@@ -596,8 +601,8 @@ defmodule DarkFlameMaster.Codegen.CPU.LibLinalg do
             var x0 = r_ptr[unsafe_offset=k * n + k]
             var ax0 = abs(x0)
             var s_max = ax0 if ax0 > sub_max else sub_max
-            var ref_gate = sqrt_eps if explicit_eps else (sqrt_eps * (s_max if s_max < Float64(1.0) else Float64(1.0)))
-            if sub_max < ref_gate and sub_max * sqrt_sub_sig < ref_gate:
+            var ref_gate = eps if explicit_eps else (eps * (s_max if s_max < Float64(1.0) else Float64(1.0)))
+            if sub_max <= ref_gate and sub_max * sqrt_sub_sig <= ref_gate:
                 tau_ptr[unsafe_offset=k] = Float64(0.0)
                 has_skipped = True
                 continue

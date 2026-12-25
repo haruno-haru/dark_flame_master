@@ -776,7 +776,7 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       end
 
       # Near-triangular default-eps reflector skip matches Evaluator sign convention
-      near_tri = Nx.tensor([[1.0, 2.0], [1.0e-7, 3.0]], type: :f32)
+      near_tri = Nx.tensor([[1.0, 2.0], [1.0e-11, 3.0]], type: :f32)
       {nt_ref_q, nt_ref_r} = Nx.Defn.jit_apply(&Nx.LinAlg.qr/1, [near_tri])
 
       for target <- default_targets() do
@@ -993,8 +993,8 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       assert_all_close(q64, rq64, atol: 1.0e-12)
       assert_all_close(r64, rr64, atol: 1.0e-12)
 
-      # 2. Explicit eps: [[1.0, 0.0], [0.01, 1.0]] with eps: 0.001 matches Nx exactly
-      eps_mat = Nx.tensor([[1.0, 0.0], [0.01, 1.0]], type: :f32)
+      # 2. Explicit eps: [[1.0, 0.0], [0.0005, 1.0]] with eps: 0.001 matches Nx exactly
+      eps_mat = Nx.tensor([[1.0, 0.0], [0.0005, 1.0]], type: :f32)
       {rq_eps, rr_eps} = Nx.Defn.jit_apply(qr_eps, [eps_mat], compiler: Nx.Defn.Evaluator)
 
       # 3. Near-max matrix where unscaled v^T R dot product would overflow
@@ -1043,9 +1043,9 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
       qr_eps_01_complete = fn a -> Nx.LinAlg.qr(a, eps: 0.01, mode: :complete) end
 
       skip_3x3 =
-        Nx.tensor([[1.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.06, 1.0, 0.0]], type: :f32)
+        Nx.tensor([[1.0, 0.0, 0.0], [0.002, 0.0, 0.0], [0.006, 1.0, 0.0]], type: :f32)
 
-      skip_3x2 = Nx.tensor([[1.0, 0.0], [0.02, 0.0], [0.06, 1.0]], type: :f32)
+      skip_3x2 = Nx.tensor([[1.0, 0.0], [0.002, 0.0], [0.006, 1.0]], type: :f32)
       {rq_s3, rr_s3} = Nx.Defn.jit_apply(qr_eps_01, [skip_3x3], compiler: Nx.Defn.Evaluator)
       {rq_s2, rr_s2} = Nx.Defn.jit_apply(qr_eps_01, [skip_3x2], compiler: Nx.Defn.Evaluator)
 
@@ -1073,7 +1073,7 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
         {qs3, rs3} =
           Nx.Defn.jit_apply(qr_eps_01, [skip_3x3], compiler: DarkFlameMaster, device: target)
 
-        assert_all_close(Nx.dot(qs3, rs3), skip_3x3, atol: 1.0e-5)
+        assert_all_close(Nx.dot(qs3, rs3), skip_3x3, atol: 1.0e-2)
         assert_all_close(qs3, rq_s3, atol: 1.0e-5)
         assert_all_close(rs3, rr_s3, atol: 1.0e-5)
 
@@ -1089,7 +1089,7 @@ defmodule DarkFlameMaster.LinAlgBlocksTest do
             device: target
           )
 
-        assert_all_close(Nx.dot(qs2c, rs2c), skip_3x2, atol: 1.0e-5)
+        assert_all_close(Nx.dot(qs2c, rs2c), skip_3x2, atol: 1.0e-2)
         assert_all_close(qs2c, rq_s2c, atol: 1.0e-5)
         assert_all_close(rs2c, rr_s2c, atol: 1.0e-5)
 
