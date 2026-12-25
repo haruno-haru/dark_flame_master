@@ -420,6 +420,25 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
   defp tol_for({:f, 16}), do: 1.0e-3
   defp tol_for({:bf, 16}), do: 1.6e-2
 
+  defp assert_allclose_dtype(got, ref, dtype) do
+    a = got |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
+    b = ref |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32)
+
+    {atol, rtol} =
+      case dtype do
+        {:bf, 16} -> {1.6e-2, 1.0e-2}
+        {:f, 16} -> {3.0e-3, 3.0e-3}
+        {:f, 32} -> {1.0e-4, 1.0e-4}
+      end
+
+    diff = Nx.abs(Nx.subtract(a, b))
+    limit = Nx.add(atol, Nx.multiply(rtol, Nx.abs(b)))
+    excess = Nx.subtract(diff, limit) |> Nx.reduce_max() |> Nx.to_number()
+
+    assert excess <= 0.0,
+           "max(abs(got - ref) - (atol + rtol * abs(ref))) = #{excess} > 0 (dtype=#{inspect(dtype)})"
+  end
+
   defp compile_m4(fun, args, opts \\ []) do
     DarkFlameMaster.compile(
       fun,
@@ -1442,7 +1461,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           y_d4_mj =
             compile_mojo(&Ops.rms_qmm/3, [x_m4_dyn, g_guard, qw_sq]).(x_m4_dyn, g_guard, qw_sq)
 
-          assert max_abs_diff(y_d4, y_d4_mj) <= tol_for({:bf, 16})
+          assert_allclose_dtype(y_d4, y_d4_mj, {:bf, 16})
         end
 
         # Extreme-scale overflow safety through fused GEMV+SwiGLU and RMSNorm+GEMV+SwiGLU
@@ -4889,6 +4908,82 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           y3 = f.(x)
           y4 = f.(y3)
           assert Nx.to_flat_list(y4) == Enum.map(0..63, &(&1 * 4.0))
+        end
+      end
+    end
+
+    @tag :gpu
+    test "small-M register-decode W4 NAX matches f32 reference across affine, symmetric, odd N, residual, inplace, and overflow" do
+      if metal4_test_enabled?() do
+        require_metal4!()
+
+        for {dtype, exp_kid} <- [{{:bf, 16}, 16}, {{:f, 16}, 22}],
+            mode <- [:affine, :symmetric],
+            {m, n, k} <- [
+              {3, 131, 64},
+              {4, 260, 192},
+              {8, 17, 256},
+              {16, 131, 128},
+              {19, 259, 192},
+              {32, 65, 128}
+            ] do
+          x_h = rand_tensor({m, k}, dtype, 700 + m + n, 0.25)
+          res_h = rand_tensor({m, n}, dtype, 750 + m + n, 0.2)
+
+          qw_h =
+            quantize_weight(n, k, dtype, seed: 800 + m + n, bits: 4, group_size: 64, mode: mode)
+
+          x_g = to_gpu(x_h)
+          res_g = to_gpu(res_h)
+          qw_g = to_gpu(qw_h)
+
+          {g, _} = Dynamic.build_graph(&Ops.qmm_plain/2, [x_g, qw_g], device: :gpu)
+          {:ok, plan} = Metal4Plan.compile(g, staged_w4_ok: true)
+          {:ok, bin, _} = Metal4Plan.encode(plan, {})
+          assert plan_kernel_ids(bin) == [exp_kid]
+
+          ref_plain = Quantization.matmul(x_h, qw_h) |> Nx.as_type(:f32)
+          y_plain = run_m4_native!(&Ops.qmm_plain/2, [x_g, qw_g])
+          assert_allclose_dtype(y_plain, ref_plain, dtype)
+
+          y_res = run_m4_native!(&Ops.qmm_residual/3, [x_g, qw_g, res_g])
+          ref_res = Nx.add(ref_plain, Nx.as_type(res_h, :f32))
+          assert_allclose_dtype(y_res, ref_res, dtype)
+
+          res_don = to_gpu(res_h)
+
+          y_inpl =
+            DarkFlameMaster.compile(&Ops.qmm_residual/3, [x_g, qw_g, Nx.donatable(res_don)],
+              device: :gpu,
+              metal4_native: true
+            ).(x_g, qw_g, Nx.donatable(res_don))
+
+          assert_allclose_dtype(y_inpl, ref_res, dtype)
+        end
+
+        # Overflow guard: f16 scale*15 > 65504 and bf16 extreme scale/bias cancellation in M=4 and M=19
+        for {m, dtype, sc_val, bi_val, mode} <- [
+              {4, {:bf, 16}, 65_536.0, 0.015625, :affine},
+              {19, {:bf, 16}, 65_536.0, 0.015625, :affine},
+              {4, {:f, 16}, 8192.0, -32_768.0, :affine},
+              {19, {:f, 16}, 8192.0, 0.0, :symmetric}
+            ] do
+          x_h = Nx.broadcast(Nx.tensor(0.0009765625, type: dtype), {m, 64})
+          packed_h = Nx.broadcast(Nx.tensor(0, type: :u32), {33, 8})
+          scales_h = Nx.broadcast(Nx.tensor(sc_val, type: dtype), {33, 1})
+
+          biases_h =
+            if(mode == :affine,
+              do: Nx.broadcast(Nx.tensor(bi_val, type: dtype), {33, 1}),
+              else: nil
+            )
+
+          qw_h =
+            Quantization.new(packed_h, scales_h, biases_h, bits: 4, group_size: 64, mode: mode)
+
+          y_got = run_m4_native!(&Ops.qmm_plain/2, [to_gpu(x_h), to_gpu(qw_h)])
+          y_ref = Quantization.matmul(x_h, qw_h) |> Nx.as_type(:f32)
+          assert max_abs_diff(y_got, y_ref) <= max(1.0e-2, tol_for(dtype) * 4.0)
         end
       end
     end

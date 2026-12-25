@@ -99,6 +99,15 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
                     return DFM_M4_E_BOUNDS;
                 }
                 uint64_t tiles_n = dfm_m4_ceil_div_u64(p.N, meta->aux1);
+                int is_w4_32x64_half = (meta->family == M4_FAM_QMM_W4_NAX &&
+                                        meta->elem_bytes == 2u && meta->aux0 == 32u);
+                int reg_bn_ok = (is_w4_32x64_half && p.K > 0u && p.group_size == 64u &&
+                                 (p.K % 64u) == 0u && (rargs[0].abs_offset & 7u) == 0u);
+                if (reg_bn_ok && p.M <= 16u && cmd->grid[0] == dfm_m4_ceil_div_u64(p.N, 16u)) {
+                    tiles_n = cmd->grid[0];
+                } else if (reg_bn_ok && p.M <= 32u && cmd->grid[0] == dfm_m4_ceil_div_u64(p.N, 32u)) {
+                    tiles_n = cmd->grid[0];
+                }
                 uint64_t tiles_m = dfm_m4_ceil_div_u64(p.M, meta->aux0);
                 uint64_t prod_tiles = 0;
                 if (!dfm_m4_mul_u64(tiles_m, tiles_n, &prod_tiles) ||

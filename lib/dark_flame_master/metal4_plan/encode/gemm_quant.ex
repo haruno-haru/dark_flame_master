@@ -128,7 +128,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
               ctx.staged_w4_ok?
             )
 
-          if m > 8 do
+          if m > 8 or kid in [k_qmm_w4_nax_32x64_bf16(), k_qmm_w4_nax_32x64_f16()] do
             _ = i32_nonneg!(m)
             _ = i32_nonneg!(n)
             _ = i32_nonneg!(k)
@@ -708,6 +708,18 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
 
         {kid, inpl, {ceil_div(n, 2), 1, 1}, {64, 1, 1}}
 
+      staged_w4_ok? and bits == 4 and type in [{:bf, 16}, {:f, 16}] and group_size == 64 and
+        m >= 3 and m <= 32 and k > 0 and rem(k, 64) == 0 and x_aligned8? and n >= 1 and
+        n <= max_i32() and k <= max_i32() ->
+        {kid, inpl} =
+          case type do
+            {:bf, 16} -> {k_qmm_w4_nax_32x64_bf16(), k_qmm_w4_nax_32x64_bf16_inplace()}
+            {:f, 16} -> {k_qmm_w4_nax_32x64_f16(), k_qmm_w4_nax_32x64_f16_inplace()}
+          end
+
+        bn = if m <= 16, do: 16, else: 32
+        {kid, inpl, {ceil_div(n, bn), 1, 1}, {128, 1, 1}}
+
       m <= 8 ->
         {kid, inpl} =
           case {bits, type} do
@@ -741,8 +753,11 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
       true ->
         {kid, inpl, bm, bn} =
           case {bits, type} do
-            {4, {:bf, 16}} when m <= 64 ->
+            {4, {:bf, 16}} when m <= 64 and (staged_w4_ok? or m > 32 or n > 32) ->
               {k_qmm_w4_nax_32x64_bf16(), k_qmm_w4_nax_32x64_bf16_inplace(), 32, 64}
+
+            {4, {:bf, 16}} when m <= 64 ->
+              {k_qmm_w4_nax_128x64_bf16(), k_qmm_w4_nax_128x64_bf16_inplace(), 128, 64}
 
             {4, {:bf, 16}} when m >= 256 ->
               {k_qmm_w4_nax_128x64_bf16(), k_qmm_w4_nax_128x64_bf16_inplace(), 128, 64}
@@ -750,8 +765,11 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
             {4, {:bf, 16}} ->
               {k_qmm_w4_nax_64x64_bf16(), k_qmm_w4_nax_64x64_bf16_inplace(), 64, 64}
 
-            {4, {:f, 16}} when m <= 64 ->
+            {4, {:f, 16}} when m <= 64 and (staged_w4_ok? or m > 32 or n > 32) ->
               {k_qmm_w4_nax_32x64_f16(), k_qmm_w4_nax_32x64_f16_inplace(), 32, 64}
+
+            {4, {:f, 16}} when m <= 64 ->
+              {k_qmm_w4_nax_128x64_f16(), k_qmm_w4_nax_128x64_f16_inplace(), 128, 64}
 
             {4, {:f, 16}} when m >= 256 ->
               {k_qmm_w4_nax_128x64_f16(), k_qmm_w4_nax_128x64_f16_inplace(), 128, 64}

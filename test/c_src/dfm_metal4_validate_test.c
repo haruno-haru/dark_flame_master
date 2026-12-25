@@ -5307,6 +5307,74 @@ static void test_overflow_and_flag_guards(void) {
         CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, num_in, outs, num_out, scr_ptr, NULL, NULL) == DFM_M4_E_BOUNDS);
     }
 
+    /* 11) Small-M 32x64 W4 NAX BN=16 / BN=32 grid bounds & alignment guards */
+    for (int t = 0; t < 2; t++) {
+        uint16_t kid = (t == 0) ? DFM_M4_K_QMM_W4_NAX_32X64_BF16 : DFM_M4_K_QMM_W4_NAX_32X64_F16;
+        uint16_t kid_inpl = (uint16_t)(kid + 1u);
+        DfmM4BufBinding qins[5] = {
+            make_binding(1u, 0u, 32u * 128u * 2u, 65536u),
+            make_binding(2u, 0u, 131u * 16u * 4u, 65536u),
+            make_binding(3u, 0u, 131u * 4u * 2u, 65536u),
+            make_binding(4u, 0u, 131u * 4u * 2u, 65536u),
+            make_binding(5u, 0u, 32u * 131u * 2u, 65536u)
+        };
+        DfmM4BufBinding qouts[1] = { make_binding(6u, 0u, 32u * 131u * 2u, 65536u) };
+
+        /* M=8, N=131, K=128 with BN=16 (grid.x = ceil(131/16) = 9) accepted */
+        qouts[0].logical_len = 8u * 131u * 2u;
+        DfmM4Cmd c16 = make_qmm_cmd(kid, kid_inpl, 8u, 131u, 128u, 64u, 1u, 1u);
+        c16.grid[0] = 9u;
+        size_t plen = pack_plan(plan, sizeof(plan), &c16, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, qins, 5u, qouts, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        /* Symmetric (has_bias=0) M=16, N=131, K=128 with BN=16 accepted */
+        qouts[0].logical_len = 16u * 131u * 2u;
+        DfmM4Cmd c16_sym = make_qmm_cmd(kid, 0xFFFFu, 16u, 131u, 128u, 64u, 0u, 0u);
+        c16_sym.grid[0] = 9u;
+        plen = pack_plan(plan, sizeof(plan), &c16_sym, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, qins, 5u, qouts, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        /* Misaligned X (4B offset) rejected on BN=16 */
+        qins[0].base_offset = 4u;
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, qins, 5u, qouts, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        qins[0].base_offset = 0u;
+
+        /* M=17 with BN=16 rejected */
+        qouts[0].logical_len = 17u * 131u * 2u;
+        DfmM4Cmd c16_m17 = make_qmm_cmd(kid, 0xFFFFu, 17u, 131u, 128u, 64u, 1u, 0u);
+        c16_m17.grid[0] = 9u;
+        plen = pack_plan(plan, sizeof(plan), &c16_m17, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, qins, 5u, qouts, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        /* M=17..32 with BN=32 (grid.x = ceil(131/32) = 5) accepted */
+        qouts[0].logical_len = 29u * 131u * 2u;
+        DfmM4Cmd c32 = make_qmm_cmd(kid, 0xFFFFu, 29u, 131u, 128u, 64u, 1u, 0u);
+        c32.grid[0] = 5u;
+        plen = pack_plan(plan, sizeof(plan), &c32, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, qins, 5u, qouts, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        /* M=33 with BN=32 rejected */
+        qins[0].logical_len = 33u * 128u * 2u;
+        qouts[0].logical_len = 33u * 131u * 2u;
+        DfmM4Cmd c32_m33 = make_qmm_cmd(kid, 0xFFFFu, 33u, 131u, 128u, 64u, 1u, 0u);
+        c32_m33.grid[0] = 5u;
+        plen = pack_plan(plan, sizeof(plan), &c32_m33, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, qins, 5u, qouts, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        /* group_size=32 with BN=16 rejected */
+        qouts[0].logical_len = 8u * 131u * 2u;
+        DfmM4Cmd c16_g32 = make_qmm_cmd(kid, 0xFFFFu, 8u, 131u, 128u, 32u, 1u, 0u);
+        c16_g32.grid[0] = 9u;
+        plen = pack_plan(plan, sizeof(plan), &c16_g32, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, qins, 5u, qouts, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        /* Non-32x64 (64x64) with BN=16 rejected */
+        DfmM4Cmd c64_bad = make_qmm_cmd(DFM_M4_K_QMM_W4_NAX_64X64_BF16, 0xFFFFu, 8u, 131u, 128u, 64u, 1u, 0u);
+        c64_bad.grid[0] = 9u;
+        plen = pack_plan(plan, sizeof(plan), &c64_bad, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, qins, 5u, qouts, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
     printf("PASS: test_overflow_and_flag_guards\n");
 }
 

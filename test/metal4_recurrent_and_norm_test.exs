@@ -1001,16 +1001,18 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
         {:ok, _} = GPU.context()
         staged_w4_ok? = Map.get(GPU.metal4_bridge_info(), :staged_w4_ok, false)
 
-        for {type, sp_kid, part_kid, red_kid} <- [
-              {{:bf, 16}, 91, 187, 189},
-              {{:f, 16}, 93, 188, 191}
+        for {type, sm_kid, sp_kid, part_kid, red_kid} <- [
+              {{:bf, 16}, 16, 91, 187, 189},
+              {{:f, 16}, 22, 93, 188, 191}
             ],
-            {m, n, k, splitk?} <- [
-              {19, 258, 128, false},
-              {19, 259, 128, false},
-              {19, 258, 2048, true},
-              {19, 259, 2048, true},
-              {19, 1, 2048, true}
+            {m, n, k, expected_kids} <- [
+              {19, 258, 128, [sm_kid]},
+              {19, 259, 128, [sm_kid]},
+              {35, 258, 128, [sp_kid]},
+              {35, 259, 128, [sp_kid]},
+              {19, 258, 2048, [part_kid, red_kid]},
+              {19, 259, 2048, [part_kid, red_kid]},
+              {19, 1, 2048, [part_kid, red_kid]}
             ] do
           x_h = aperiodic_tensor({1, m, k}, type, 1300 + n + k, 0.25)
           res_h = aperiodic_tensor({1, m, n}, type, 1302 + n + k, 0.2)
@@ -1022,7 +1024,7 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
           {:ok, bf, _} = Metal4Plan.encode(pf, {})
           <<_::binary-size(24), cmds::binary>> = bf
           kids = for <<kid::unsigned-little-16, _::binary-size(502) <- cmds>>, do: kid
-          assert kids == if(splitk?, do: [part_kid, red_kid], else: [sp_kid])
+          assert kids == expected_kids
 
           if staged_w4_ok? do
             {:ok, ph} = Metal4Plan.compile(graph)

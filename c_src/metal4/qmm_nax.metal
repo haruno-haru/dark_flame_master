@@ -289,22 +289,704 @@ kernel void dfm_m4_qmm_##NAME##_inplace(                                        
 
 DEFINE_QMM_NAX_PAIR(w4_nax_64x64_bf16,  bfloat,  64, 64, 64, 2, 2, 4)
 DEFINE_QMM_NAX_PAIR(w4_nax_128x64_bf16, bfloat, 128, 64, 64, 2, 2, 4)
-DEFINE_QMM_NAX_PAIR(w4_nax_32x64_bf16,  bfloat,  32, 64, 64, 1, 4, 4)
 DEFINE_QMM_NAX_PAIR(w4_nax_64x64_f16,   half,    64, 64, 64, 2, 2, 4)
 DEFINE_QMM_NAX_PAIR(w4_nax_128x64_f16,  half,   128, 64, 64, 2, 2, 4)
-DEFINE_QMM_NAX_PAIR(w4_nax_32x64_f16,   half,    32, 64, 64, 1, 4, 4)
 DEFINE_QMM_NAX_PAIR(w8_nax_64x64_bf16,  bfloat,  64, 64, 64, 2, 2, 8)
 DEFINE_QMM_NAX_PAIR(w8_nax_64x64_f16,   half,    64, 64, 64, 2, 2, 8)
 DEFINE_QMM_NAX_PAIR(w4_nax_32x64_f32,   float,   32, 64, 32, 1, 4, 4)
 DEFINE_QMM_NAX_PAIR(w8_nax_32x64_f32,   float,   32, 64, 32, 1, 4, 8)
 
-/* Software-pipelined double-buffered staged W4 NAX 64x64 (4x1 SGs, group_size=64, aligned N/K) */
+/* =========================================================================
+ * Register-Decode W4 g64 NAX Helpers (Zero K-Loop SMEM / Barriers)
+ * ========================================================================= */
 __attribute__((always_inline)) static short2 dfm_nax_16x32_coord(uint lid) {
     short qid = short(lid >> 2);
     short fm = short((qid & 4) | ((lid >> 1) & 3));
     short fn = short(((qid & 2) | (lid & 1)) * 4);
     return short2(fn, fm);
 }
+
+template <typename T>
+__attribute__((always_inline)) static vec<T, 4> dfm_unpack_w4_subnorm(
+    ushort u,
+    float sc24,
+    float bi_eff
+) {
+    ushort4 nib = ushort4(u & 0xFu, (u >> 4) & 0xFu, (u >> 8) & 0xFu, u >> 12);
+    float4 q = float4(as_type<half4>(nib));
+    return vec<T, 4>(fma(q, sc24, bi_eff));
+}
+
+template <typename T>
+__attribute__((always_inline)) static bool dfm_w4_g64_lane_ovf(bool active, T sc_t, T bi_t, bool has_bias) {
+    constexpr float k_max_fin = is_same_v<T, half> ? 65504.0f : 3.38953139e38f;
+    float sc_f = float(sc_t);
+    float bi_f = has_bias ? float(bi_t) : 0.0f;
+    return active && !(fabs(sc_f) * 15.0f + fabs(bi_f) <= k_max_fin && fabs(sc_f) <= 1e30f);
+}
+
+/*
+ * Transpose a 16x64 W4 block in registers across 32 lanes (1 uint4 per lane).
+ * Lane lid with fm = (b4,b2,b1), b3 = (lid>>3)&1, b0 = lid&1 provides:
+ *   w: row (fm + 8*b3), K half (b0==0: 0..31, b0==1: 32..63)
+ *   sc_t, bi_t (valid on b0==0): group scale and bias for row (fm + 8*b3)
+ * Produces row_p[0..1] (4 x ushort nibble quads for s=0..3 at fn=4*(2*b3+b0))
+ * and per-row (sc24, bi_eff) for rows fm+{0,8}.
+ */
+template <typename T>
+__attribute__((always_inline)) static void dfm_transpose_w4_16x64_regs(
+    uint4 w,
+    T sc_t,
+    T bi_t,
+    bool has_bias,
+    uint lid,
+    thread uint2 row_p[2],
+    thread float sc24[2],
+    thread float bi_eff[2]
+) {
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+
+    uint sb_mine = uint(as_type<ushort>(sc_t)) | (uint(as_type<ushort>(bi_t)) << 16);
+    uint sb_row = simd_shuffle(sb_mine, lid & ~1u);
+    uint sb_other = simd_shuffle_xor(sb_row, 8);
+    uint sbs[2] = { b3 ? sb_other : sb_row, b3 ? sb_row : sb_other };
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 2; r++) {
+        float s_r = float(as_type<T>(ushort(sbs[r] & 0xFFFFu)));
+        float b_r = has_bias ? float(as_type<T>(ushort(sbs[r] >> 16))) : (-8.0f * s_r);
+        sc24[r] = s_r * 0x1p24f;
+        bi_eff[r] = b_r;
+    }
+
+    uint2 ev = uint2(w.x, w.z);
+    uint2 od = uint2(w.y, w.w);
+    uint2 send8 = b3 ? ev : od;
+    uint2 keep8 = b3 ? od : ev;
+    uint2 recv8 = uint2(simd_shuffle_xor(send8.x, 8), simd_shuffle_xor(send8.y, 8));
+    uint2 r0 = b3 ? recv8 : keep8;
+    uint2 r1 = b3 ? keep8 : recv8;
+
+    uint lo0 = (r0.x & 0xFFFFu) | (r0.y << 16);
+    uint hi0 = (r0.x >> 16) | (r0.y & 0xFFFF0000u);
+    uint lo1 = (r1.x & 0xFFFFu) | (r1.y << 16);
+    uint hi1 = (r1.x >> 16) | (r1.y & 0xFFFF0000u);
+
+    uint send1_0 = b0 ? lo0 : hi0;
+    uint send1_1 = b0 ? lo1 : hi1;
+    uint recv1_0 = simd_shuffle_xor(send1_0, 1);
+    uint recv1_1 = simd_shuffle_xor(send1_1, 1);
+    row_p[0] = b0 ? uint2(recv1_0, hi0) : uint2(lo0, recv1_0);
+    row_p[1] = b0 ? uint2(recv1_1, hi1) : uint2(lo1, recv1_1);
+}
+
+/*
+ * Transpose a 32x64 W4 block in registers across 32 lanes (2 uint4 per lane).
+ * Lane lid with fm = (b4,b2,b1), q = (b3<<1)|b0 provides row (fm + 8*q), K=0..63.
+ * Produces row_p[0..3] and per-row (sc24, bi_eff) for rows fm+{0,8,16,24}.
+ */
+template <typename T>
+__attribute__((always_inline)) static void dfm_transpose_w4_32x64_regs(
+    uint4 w0,
+    uint4 w1,
+    T sc_t,
+    T bi_t,
+    bool has_bias,
+    uint lid,
+    thread uint2 row_p[4],
+    thread float sc24[4],
+    thread float bi_eff[4]
+) {
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+
+    uint sb = uint(as_type<ushort>(sc_t)) | (uint(as_type<ushort>(bi_t)) << 16);
+    uint sb_p1 = simd_shuffle_xor(sb, 1);
+    uint sb_e = b0 ? sb_p1 : sb;
+    uint sb_o = b0 ? sb : sb_p1;
+    uint sb_e2 = simd_shuffle_xor(sb_e, 8);
+    uint sb_o2 = simd_shuffle_xor(sb_o, 8);
+    uint sbs[4] = {
+        b3 ? sb_e2 : sb_e,
+        b3 ? sb_o2 : sb_o,
+        b3 ? sb_e : sb_e2,
+        b3 ? sb_o : sb_o2
+    };
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 4; r++) {
+        float s_r = float(as_type<T>(ushort(sbs[r] & 0xFFFFu)));
+        float b_r = has_bias ? float(as_type<T>(ushort(sbs[r] >> 16))) : (-8.0f * s_r);
+        sc24[r] = s_r * 0x1p24f;
+        bi_eff[r] = b_r;
+    }
+
+    uint4 ev = uint4(w0.x, w0.z, w1.x, w1.z);
+    uint4 od = uint4(w0.y, w0.w, w1.y, w1.w);
+    uint4 send8 = b3 ? ev : od;
+    uint4 keep8 = b3 ? od : ev;
+    uint4 recv8 = uint4(
+        simd_shuffle_xor(send8.x, 8),
+        simd_shuffle_xor(send8.y, 8),
+        simd_shuffle_xor(send8.z, 8),
+        simd_shuffle_xor(send8.w, 8)
+    );
+    uint4 rA = b3 ? recv8 : keep8;
+    uint4 rB = b3 ? keep8 : recv8;
+
+    uint2 loA = uint2((rA.x & 0xFFFFu) | (rA.y << 16), (rA.z & 0xFFFFu) | (rA.w << 16));
+    uint2 hiA = uint2((rA.x >> 16) | (rA.y & 0xFFFF0000u), (rA.z >> 16) | (rA.w & 0xFFFF0000u));
+    uint2 loB = uint2((rB.x & 0xFFFFu) | (rB.y << 16), (rB.z & 0xFFFFu) | (rB.w << 16));
+    uint2 hiB = uint2((rB.x >> 16) | (rB.y & 0xFFFF0000u), (rB.z >> 16) | (rB.w & 0xFFFF0000u));
+
+    uint2 send1A = b0 ? loA : hiA;
+    uint2 send1B = b0 ? loB : hiB;
+    uint2 keep1A = b0 ? hiA : loA;
+    uint2 keep1B = b0 ? hiB : loB;
+    uint2 recv1A = uint2(simd_shuffle_xor(send1A.x, 1), simd_shuffle_xor(send1A.y, 1));
+    uint2 recv1B = uint2(simd_shuffle_xor(send1B.x, 1), simd_shuffle_xor(send1B.y, 1));
+    row_p[0] = b0 ? recv1A : keep1A;
+    row_p[1] = b0 ? keep1A : recv1A;
+    row_p[2] = b0 ? recv1B : keep1B;
+    row_p[3] = b0 ? keep1B : recv1B;
+}
+
+template <typename T, int NT>
+__attribute__((noinline)) static void dfm_qmm_w4_k64_f32_fallback_sg(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    int r0,
+    int r1,
+    bool has_r1,
+    int sn,
+    uint k0,
+    int N,
+    int K,
+    uint k_words,
+    uint num_groups,
+    bool has_bias,
+    short2 sc,
+    thread float acc_lo[NT * 4],
+    thread float acc_hi[NT * 4]
+) {
+    const device T *xr0 = x + ulong(r0) * ulong(K) + ulong(k0);
+    const device T *xr1 = has_r1 ? (x + ulong(r1) * ulong(K) + ulong(k0)) : xr0;
+    ulong g = ulong(k0 >> 6);
+    ulong kw_off = ulong(k0 >> 3);
+    float sub_bias = has_bias ? 128.0f : 136.0f;
+    for (short n = 0; n < NT; n++) {
+        int oc_base = sn + int(n) * 16 + int(sc.x);
+        for (short c = 0; c < 4; c++) {
+            int col = oc_base + int(c);
+            if (col < N) {
+                ulong col_u = ulong(col);
+                float sc_c = float(scales[col_u * ulong(num_groups) + g]);
+                float bi_c = has_bias ? float(biases[col_u * ulong(num_groups) + g]) : 0.0f;
+                const device uint *wp_c = w_packed + col_u * ulong(k_words) + kw_off;
+                float a0 = 0.0f;
+                float a1 = 0.0f;
+                for (uint wi = 0u; wi < 8u; wi++) {
+                    uint raw_w = wp_c[wi];
+                    float4 qlo = dfm_unpack_w4_lo4(raw_w, sub_bias);
+                    float4 qhi = dfm_unpack_w4_hi4(raw_w, sub_bias);
+                    float4 wlo = has_bias ? fma(qlo, sc_c, bi_c) : (qlo * sc_c);
+                    float4 whi = has_bias ? fma(qhi, sc_c, bi_c) : (qhi * sc_c);
+                    uint bk = wi * 8u;
+                    float4 x0_lo = float4(float(xr0[bk + 0u]), float(xr0[bk + 1u]), float(xr0[bk + 2u]), float(xr0[bk + 3u]));
+                    float4 x0_hi = float4(float(xr0[bk + 4u]), float(xr0[bk + 5u]), float(xr0[bk + 6u]), float(xr0[bk + 7u]));
+                    a0 += dot(x0_lo, wlo) + dot(x0_hi, whi);
+                    if (has_r1) {
+                        float4 x1_lo = float4(float(xr1[bk + 0u]), float(xr1[bk + 1u]), float(xr1[bk + 2u]), float(xr1[bk + 3u]));
+                        float4 x1_hi = float4(float(xr1[bk + 4u]), float(xr1[bk + 5u]), float(xr1[bk + 6u]), float(xr1[bk + 7u]));
+                        a1 += dot(x1_lo, wlo) + dot(x1_hi, whi);
+                    }
+                }
+                acc_lo[n * 4 + c] += a0;
+                if (has_r1) acc_hi[n * 4 + c] += a1;
+            }
+        }
+    }
+}
+
+template <typename T, int NT, bool INPLACE>
+__attribute__((always_inline)) static void dfm_qmm_w4_reg_store_epilogue(
+    const device T *res,
+    device T *out,
+    int M,
+    int N,
+    int base_m,
+    int sn,
+    uint epilogue,
+    short2 sc,
+    const thread float v_lo[NT * 4],
+    const thread float v_hi[NT * 4]
+) {
+    using Vec4 = vec<T, 4>;
+    int or0 = base_m + int(sc.y);
+    int or1 = or0 + 8;
+    #pragma clang loop unroll(full)
+    for (short n = 0; n < NT; n++) {
+        int oc = sn + int(n) * 16 + int(sc.x);
+        if (oc < N) {
+            if (or0 < M) {
+                ulong o0 = ulong(or0) * ulong(N) + ulong(oc);
+                float4 v0 = float4(v_lo[n * 4 + 0], v_lo[n * 4 + 1], v_lo[n * 4 + 2], v_lo[n * 4 + 3]);
+                bool v4_ok = (oc + 4 <= N) && ((ulong(out + o0) & 7ul) == 0ul) &&
+                             (INPLACE || epilogue != 1u || ((ulong(res + o0) & 7ul) == 0ul));
+                if (v4_ok) {
+                    if constexpr (INPLACE) v0 += float4(*reinterpret_cast<const device Vec4 *>(out + o0));
+                    else if (epilogue == 1u) v0 += float4(*reinterpret_cast<const device Vec4 *>(res + o0));
+                    *reinterpret_cast<device Vec4 *>(out + o0) = Vec4(v0);
+                } else {
+                    for (int c = 0; c < 4 && oc + c < N; c++) {
+                        float v = v0[c];
+                        if constexpr (INPLACE) v += float(out[o0 + uint(c)]);
+                        else if (epilogue == 1u) v += float(res[o0 + uint(c)]);
+                        out[o0 + uint(c)] = T(v);
+                    }
+                }
+            }
+            if (or1 < M) {
+                ulong o1 = ulong(or1) * ulong(N) + ulong(oc);
+                float4 v1 = float4(v_hi[n * 4 + 0], v_hi[n * 4 + 1], v_hi[n * 4 + 2], v_hi[n * 4 + 3]);
+                bool v4_ok = (oc + 4 <= N) && ((ulong(out + o1) & 7ul) == 0ul) &&
+                             (INPLACE || epilogue != 1u || ((ulong(res + o1) & 7ul) == 0ul));
+                if (v4_ok) {
+                    if constexpr (INPLACE) v1 += float4(*reinterpret_cast<const device Vec4 *>(out + o1));
+                    else if (epilogue == 1u) v1 += float4(*reinterpret_cast<const device Vec4 *>(res + o1));
+                    *reinterpret_cast<device Vec4 *>(out + o1) = Vec4(v1);
+                } else {
+                    for (int c = 0; c < 4 && oc + c < N; c++) {
+                        float v = v1[c];
+                        if constexpr (INPLACE) v += float(out[o1 + uint(c)]);
+                        else if (epilogue == 1u) v += float(res[o1 + uint(c)]);
+                        out[o1 + uint(c)] = T(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Small-M (M <= 16) register-decode W4 g64 NAX: BN=16, 4-way K split on 16x16x32. */
+template <typename T, bool INPLACE>
+static void dfm_qmm_w4_reg_bn16_k4(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device T *res,
+    device T *out,
+    constant QmmParams &p,
+    threadgroup float *sm_red,
+    uint2 tgid,
+    uint sid,
+    uint lid
+) {
+    using Vec4 = vec<T, 4>;
+    int M = int(p.M);
+    int N = int(p.N);
+    int K = int(p.K);
+    int m0 = int(tgid.y) * 16;
+    int sn = int(tgid.x) * 16;
+    if (m0 >= M || sn >= N) return;
+
+    uint num_groups = uint(K >> 6);
+    uint k_words = uint(K >> 3);
+    bool has_bias = (p.has_bias != 0u);
+    uint epilogue = INPLACE ? 2u : p.epilogue;
+
+    short2 sc = dfm_nax_16x32_coord(lid);
+    bool has_r1 = (m0 + 8 < M);
+    int r0 = min(m0 + int(sc.y), M - 1);
+    int r1 = min(m0 + int(sc.y) + 8, M - 1);
+    const device T *x0 = x + ulong(r0) * ulong(K) + uint(sc.x);
+    const device T *x1 = x + ulong(r1) * ulong(K) + uint(sc.x);
+
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+    int gn_i = sn + int(sc.y) + int(b3 * 8u);
+    bool gn_ok = (gn_i < N);
+    ulong gn = ulong(gn_ok ? gn_i : 0);
+    const device uint4 *w_row = reinterpret_cast<const device uint4 *>(w_packed + gn * ulong(k_words));
+    const device T *s_row = scales + gn * ulong(num_groups);
+    const device T *b_row = has_bias ? (biases + gn * ulong(num_groups)) : s_row;
+
+    constexpr auto desc = matmul2d_descriptor(
+        16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroup> op;
+    auto ct_c = op.template get_destination_cooperative_tensor<
+        decltype(op.template get_left_input_cooperative_tensor<T, T, float>()),
+        decltype(op.template get_right_input_cooperative_tensor<T, T, float>()),
+        float
+    >();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 8; i++) ct_c[i] = 0.0f;
+
+    if (sid < num_groups) {
+        uint4 w_cur = uint4(0u);
+        T sc_cur = T(0.0f), bi_cur = T(0.0f);
+        if (gn_ok) {
+            w_cur = w_row[sid * 2u + b0];
+            if (b0 == 0u) {
+                sc_cur = s_row[sid];
+                bi_cur = has_bias ? b_row[sid] : T(0.0f);
+            }
+        }
+        for (uint g = sid; g < num_groups; g += 4u) {
+            uint k0 = g << 6;
+            bool row_ovf = dfm_w4_g64_lane_ovf<T>((b0 == 0u) && gn_ok, sc_cur, bi_cur, has_bias);
+            bool any_ovf = (simd_or(uint(row_ovf)) != 0u);
+            if (__builtin_expect(any_ovf, 0)) {
+                float d0[4], d1[4];
+                #pragma clang loop unroll(full)
+                for (short c = 0; c < 4; c++) { d0[c] = ct_c[c]; d1[c] = ct_c[4 + c]; }
+                dfm_qmm_w4_k64_f32_fallback_sg<T, 1>(
+                    x, w_packed, scales, biases, r0, r1, has_r1, sn, k0,
+                    N, K, k_words, num_groups, has_bias, sc, d0, d1
+                );
+                #pragma clang loop unroll(full)
+                for (short c = 0; c < 4; c++) { ct_c[c] = d0[c]; ct_c[4 + c] = d1[c]; }
+                uint ng = g + 4u;
+                if (ng < num_groups && gn_ok) {
+                    w_cur = w_row[ng * 2u + b0];
+                    if (b0 == 0u) {
+                        sc_cur = s_row[ng];
+                        bi_cur = has_bias ? b_row[ng] : T(0.0f);
+                    }
+                }
+            } else {
+                uint2 rp[2];
+                float sc24[2], bi_eff[2];
+                dfm_transpose_w4_16x64_regs<T>(w_cur, sc_cur, bi_cur, has_bias, lid, rp, sc24, bi_eff);
+
+                uint ng = g + 4u;
+                if (ng < num_groups && gn_ok) {
+                    w_cur = w_row[ng * 2u + b0];
+                    if (b0 == 0u) {
+                        sc_cur = s_row[ng];
+                        bi_cur = has_bias ? b_row[ng] : T(0.0f);
+                    }
+                }
+
+                #pragma clang loop unroll(full)
+                for (short h = 0; h < 2; h++) {
+                    uint kh = k0 + uint(h * 32);
+                    Vec4 a00 = *reinterpret_cast<const device Vec4 *>(x0 + kh);
+                    Vec4 a01 = has_r1 ? *reinterpret_cast<const device Vec4 *>(x1 + kh) : Vec4(T(0.0f));
+                    Vec4 a10 = *reinterpret_cast<const device Vec4 *>(x0 + kh + 16u);
+                    Vec4 a11 = has_r1 ? *reinterpret_cast<const device Vec4 *>(x1 + kh + 16u) : Vec4(T(0.0f));
+                    auto ct_a = op.template get_left_input_cooperative_tensor<T, T, float>();
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) {
+                        ct_a[c] = a00[c]; ct_a[4 + c] = a01[c];
+                        ct_a[8 + c] = a10[c]; ct_a[12 + c] = a11[c];
+                    }
+
+                    uint w0h = (h == 0) ? rp[0].x : rp[0].y;
+                    uint w1h = (h == 0) ? rp[1].x : rp[1].y;
+                    Vec4 b00 = dfm_unpack_w4_subnorm<T>(ushort(w0h),       sc24[0], bi_eff[0]);
+                    Vec4 b01 = dfm_unpack_w4_subnorm<T>(ushort(w1h),       sc24[1], bi_eff[1]);
+                    Vec4 b10 = dfm_unpack_w4_subnorm<T>(ushort(w0h >> 16), sc24[0], bi_eff[0]);
+                    Vec4 b11 = dfm_unpack_w4_subnorm<T>(ushort(w1h >> 16), sc24[1], bi_eff[1]);
+                    auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) {
+                        ct_b[c] = b00[c]; ct_b[4 + c] = b01[c];
+                        ct_b[8 + c] = b10[c]; ct_b[12 + c] = b11[c];
+                    }
+                    op.run(ct_a, ct_b, ct_c);
+                }
+            }
+        }
+    }
+
+    threadgroup float *my_slot = sm_red + (sid * 32u + lid) * 8u;
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 8; i++) my_slot[i] = ct_c[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sid != 0u) return;
+    threadgroup float *s1 = sm_red + (1u * 32u + lid) * 8u;
+    threadgroup float *s2 = sm_red + (2u * 32u + lid) * 8u;
+    threadgroup float *s3 = sm_red + (3u * 32u + lid) * 8u;
+    float v_lo[4], v_hi[4];
+    #pragma clang loop unroll(full)
+    for (short c = 0; c < 4; c++) {
+        v_lo[c] = ct_c[c] + s1[c] + s2[c] + s3[c];
+        v_hi[c] = ct_c[4 + c] + s1[4 + c] + s2[4 + c] + s3[4 + c];
+    }
+    dfm_qmm_w4_reg_store_epilogue<T, 1, INPLACE>(res, out, M, N, m0, sn, epilogue, sc, v_lo, v_hi);
+}
+
+/* Small-M (M <= 32) register-decode W4 g64 NAX: BN=32, 4-way K (M<=16) or 2x2 (17<=M<=32) on 16x32x16. */
+template <typename T, bool INPLACE>
+static void dfm_qmm_w4_reg_bn32_k4(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device T *res,
+    device T *out,
+    constant QmmParams &p,
+    threadgroup float *sm_red,
+    uint2 tgid,
+    uint sid,
+    uint lid
+) {
+    using Vec4 = vec<T, 4>;
+    int M = int(p.M);
+    int N = int(p.N);
+    int K = int(p.K);
+    int m0 = int(tgid.y) * 32;
+    int sn = int(tgid.x) * 32;
+    if (m0 >= M || sn >= N) return;
+
+    int tile_rows = min(32, M - m0);
+    uint num_groups = uint(K >> 6);
+    uint k_words = uint(K >> 3);
+    bool has_bias = (p.has_bias != 0u);
+    uint epilogue = INPLACE ? 2u : p.epilogue;
+
+    bool k4_mode = (tile_rows <= 16);
+    uint sg_m = k4_mode ? 0u : (sid >> 1);
+    uint sg_k = k4_mode ? sid : (sid & 1u);
+    uint k_ways = k4_mode ? 4u : 2u;
+
+    int sm = m0 + int(sg_m) * 16;
+    short2 sc = dfm_nax_16x32_coord(lid);
+    bool has_r1 = (sm + 8 < M);
+    int r0 = min(sm + int(sc.y), M - 1);
+    int r1 = min(sm + int(sc.y) + 8, M - 1);
+    const device T *x0 = x + ulong(r0) * ulong(K) + uint(sc.x);
+    const device T *x1 = x + ulong(r1) * ulong(K) + uint(sc.x);
+
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+    int gn_i = sn + int(sc.y) + int(((b3 << 1) | b0) * 8u);
+    bool gn_ok = (gn_i < N);
+    ulong gn = ulong(gn_ok ? gn_i : 0);
+    const device uint4 *w_row = reinterpret_cast<const device uint4 *>(w_packed + gn * ulong(k_words));
+    const device T *s_row = scales + gn * ulong(num_groups);
+    const device T *b_row = has_bias ? (biases + gn * ulong(num_groups)) : s_row;
+
+    constexpr auto desc = matmul2d_descriptor(
+        16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroup> op;
+    auto ct_c = op.template get_destination_cooperative_tensor<
+        decltype(op.template get_left_input_cooperative_tensor<T, T, float>()),
+        decltype(op.template get_right_input_cooperative_tensor<T, T, float>()),
+        float
+    >();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 16; i++) ct_c[i] = 0.0f;
+
+    if (sm < M && sg_k < num_groups) {
+        uint4 w0_cur = uint4(0u), w1_cur = uint4(0u);
+        T sc_cur = T(0.0f), bi_cur = T(0.0f);
+        if (gn_ok) {
+            w0_cur = w_row[sg_k * 2u + 0u];
+            w1_cur = w_row[sg_k * 2u + 1u];
+            sc_cur = s_row[sg_k];
+            bi_cur = has_bias ? b_row[sg_k] : T(0.0f);
+        }
+        for (uint g = sg_k; g < num_groups; g += k_ways) {
+            uint k0 = g << 6;
+            bool row_ovf = dfm_w4_g64_lane_ovf<T>(gn_ok, sc_cur, bi_cur, has_bias);
+            bool any_ovf = (simd_or(uint(row_ovf)) != 0u);
+            if (__builtin_expect(any_ovf, 0)) {
+                float d0[8], d1[8];
+                #pragma clang loop unroll(full)
+                for (short n = 0; n < 2; n++) {
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) {
+                        d0[n * 4 + c] = ct_c[n * 8 + c];
+                        d1[n * 4 + c] = ct_c[n * 8 + 4 + c];
+                    }
+                }
+                dfm_qmm_w4_k64_f32_fallback_sg<T, 2>(
+                    x, w_packed, scales, biases, r0, r1, has_r1, sn, k0,
+                    N, K, k_words, num_groups, has_bias, sc, d0, d1
+                );
+                #pragma clang loop unroll(full)
+                for (short n = 0; n < 2; n++) {
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) {
+                        ct_c[n * 8 + c] = d0[n * 4 + c];
+                        ct_c[n * 8 + 4 + c] = d1[n * 4 + c];
+                    }
+                }
+                uint ng = g + k_ways;
+                if (ng < num_groups && gn_ok) {
+                    w0_cur = w_row[ng * 2u + 0u];
+                    w1_cur = w_row[ng * 2u + 1u];
+                    sc_cur = s_row[ng];
+                    bi_cur = has_bias ? b_row[ng] : T(0.0f);
+                }
+            } else {
+                uint2 rp[4];
+                float sc24[4], bi_eff[4];
+                dfm_transpose_w4_32x64_regs<T>(w0_cur, w1_cur, sc_cur, bi_cur, has_bias, lid, rp, sc24, bi_eff);
+
+                uint ng = g + k_ways;
+                if (ng < num_groups && gn_ok) {
+                    w0_cur = w_row[ng * 2u + 0u];
+                    w1_cur = w_row[ng * 2u + 1u];
+                    sc_cur = s_row[ng];
+                    bi_cur = has_bias ? b_row[ng] : T(0.0f);
+                }
+
+                #pragma clang loop unroll(full)
+                for (short s = 0; s < 4; s++) {
+                    uint ks = k0 + uint(s * 16);
+                    Vec4 a0 = *reinterpret_cast<const device Vec4 *>(x0 + ks);
+                    Vec4 a1 = has_r1 ? *reinterpret_cast<const device Vec4 *>(x1 + ks) : Vec4(T(0.0f));
+                    auto ct_a = op.template get_left_input_cooperative_tensor<T, T, float>();
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) { ct_a[c] = a0[c]; ct_a[4 + c] = a1[c]; }
+
+                    ushort u0 = (s == 0) ? ushort(rp[0].x) : ((s == 1) ? ushort(rp[0].x >> 16) : ((s == 2) ? ushort(rp[0].y) : ushort(rp[0].y >> 16)));
+                    ushort u1 = (s == 0) ? ushort(rp[1].x) : ((s == 1) ? ushort(rp[1].x >> 16) : ((s == 2) ? ushort(rp[1].y) : ushort(rp[1].y >> 16)));
+                    ushort u2 = (s == 0) ? ushort(rp[2].x) : ((s == 1) ? ushort(rp[2].x >> 16) : ((s == 2) ? ushort(rp[2].y) : ushort(rp[2].y >> 16)));
+                    ushort u3 = (s == 0) ? ushort(rp[3].x) : ((s == 1) ? ushort(rp[3].x >> 16) : ((s == 2) ? ushort(rp[3].y) : ushort(rp[3].y >> 16)));
+
+                    Vec4 b00 = dfm_unpack_w4_subnorm<T>(u0, sc24[0], bi_eff[0]);
+                    Vec4 b01 = dfm_unpack_w4_subnorm<T>(u1, sc24[1], bi_eff[1]);
+                    Vec4 b10 = dfm_unpack_w4_subnorm<T>(u2, sc24[2], bi_eff[2]);
+                    Vec4 b11 = dfm_unpack_w4_subnorm<T>(u3, sc24[3], bi_eff[3]);
+                    auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) {
+                        ct_b[c] = b00[c]; ct_b[4 + c] = b01[c];
+                        ct_b[8 + c] = b10[c]; ct_b[12 + c] = b11[c];
+                    }
+                    op.run(ct_a, ct_b, ct_c);
+                }
+            }
+        }
+    }
+
+    threadgroup float *my_slot = sm_red + (sid * 32u + lid) * 16u;
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 16; i++) my_slot[i] = ct_c[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_k != 0u || sm >= M) return;
+    float v_lo[8], v_hi[8];
+    if (k4_mode) {
+        threadgroup float *s1 = sm_red + (1u * 32u + lid) * 16u;
+        threadgroup float *s2 = sm_red + (2u * 32u + lid) * 16u;
+        threadgroup float *s3 = sm_red + (3u * 32u + lid) * 16u;
+        #pragma clang loop unroll(full)
+        for (short n = 0; n < 2; n++) {
+            #pragma clang loop unroll(full)
+            for (short c = 0; c < 4; c++) {
+                short lo_i = n * 8 + c;
+                short hi_i = n * 8 + 4 + c;
+                v_lo[n * 4 + c] = ct_c[lo_i] + s1[lo_i] + s2[lo_i] + s3[lo_i];
+                v_hi[n * 4 + c] = ct_c[hi_i] + s1[hi_i] + s2[hi_i] + s3[hi_i];
+            }
+        }
+    } else {
+        threadgroup float *s1 = sm_red + ((sid + 1u) * 32u + lid) * 16u;
+        #pragma clang loop unroll(full)
+        for (short n = 0; n < 2; n++) {
+            #pragma clang loop unroll(full)
+            for (short c = 0; c < 4; c++) {
+                short lo_i = n * 8 + c;
+                short hi_i = n * 8 + 4 + c;
+                v_lo[n * 4 + c] = ct_c[lo_i] + s1[lo_i];
+                v_hi[n * 4 + c] = ct_c[hi_i] + s1[hi_i];
+            }
+        }
+    }
+    dfm_qmm_w4_reg_store_epilogue<T, 2, INPLACE>(res, out, M, N, sm, sn, epilogue, sc, v_lo, v_hi);
+}
+
+template <typename T, bool INPLACE>
+static void dfm_qmm_w4_nax_32x64_dispatch(
+    const device T *x,
+    const device uint *w,
+    const device T *s,
+    const device T *b,
+    const device T *res,
+    device T *out,
+    constant QmmParams &p,
+    threadgroup uint *smem_raw,
+    uint2 tgid,
+    uint2 num_tgs,
+    uint tid,
+    uint sid,
+    uint lid
+) {
+    bool reg_ok = (p.M > 0u && p.M <= 32u && p.N > 0u && p.K > 0u &&
+                   p.group_size == 64u && (p.K & 63u) == 0u && ((ulong(x) & 7ul) == 0ul));
+    if (reg_ok) {
+        uint c16 = (p.N + 15u) >> 4;
+        uint c32 = (p.N + 31u) >> 5;
+        if (p.M <= 16u && num_tgs.x == c16) {
+            dfm_qmm_w4_reg_bn16_k4<T, INPLACE>(
+                x, w, s, b, res, out, p, reinterpret_cast<threadgroup float *>(smem_raw), tgid, sid, lid
+            );
+            return;
+        }
+        if (num_tgs.x == c32) {
+            dfm_qmm_w4_reg_bn32_k4<T, INPLACE>(
+                x, w, s, b, res, out, p, reinterpret_cast<threadgroup float *>(smem_raw), tgid, sid, lid
+            );
+            return;
+        }
+    }
+    dfm_qmm_nax_impl<T, 32, 64, 64, 1, 4, 4, INPLACE>(
+        x, w, s, b, res, out, p, reinterpret_cast<threadgroup T *>(smem_raw), tgid, tid, sid
+    );
+}
+
+#define DEFINE_QMM_W4_REG_32X64_PAIR(SFX, T)                                              \
+kernel void dfm_m4_qmm_w4_nax_32x64_##SFX(                                                \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *res [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmParams &p [[buffer(6)]],                                                  \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint2 num_tgs [[threadgroups_per_grid]],                                              \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup uint smem_raw[64 * 36];                                                   \
+    dfm_qmm_w4_nax_32x64_dispatch<T, false>(                                              \
+        x, w, s, b, res, out, p, smem_raw, tgid, num_tgs, tid, sid, lid                   \
+    );                                                                                    \
+}                                                                                         \
+kernel void dfm_m4_qmm_w4_nax_32x64_##SFX##_inplace(                                      \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *res [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmParams &p [[buffer(6)]],                                                  \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint2 num_tgs [[threadgroups_per_grid]],                                              \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup uint smem_raw[64 * 36];                                                   \
+    dfm_qmm_w4_nax_32x64_dispatch<T, true>(                                               \
+        x, w, s, b, res, out, p, smem_raw, tgid, num_tgs, tid, sid, lid                   \
+    );                                                                                    \
+}
+
+DEFINE_QMM_W4_REG_32X64_PAIR(bf16, bfloat)
+DEFINE_QMM_W4_REG_32X64_PAIR(f16,  half)
 
 template <typename T>
 __attribute__((always_inline)) static void dfm_nax_mma_16x32x16(
