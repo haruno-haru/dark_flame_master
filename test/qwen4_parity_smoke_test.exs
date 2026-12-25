@@ -16,6 +16,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
   alias Benchmarks.LLM.Safetensors
   alias DarkFlameMaster.{Backend, GPU, Metal4Plan, TieredTable}
   alias DarkFlameMaster.Benchmarks.LLM.{Qwen4, Qwen4Bench}
+  alias DarkFlameMaster.Speculative.VerifyTree
 
   defp metal4_enabled? do
     _ = GPU.context()
@@ -583,30 +584,50 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
     File.mkdir_p!(dir)
     ple_layer_ids = Keyword.get(opts, :ple_layer_ids, [2])
     varied_ple? = Keyword.get(opts, :varied_ple, false)
+    varied_all? = Keyword.get(opts, :varied_all, false)
+    indexer_budget = Keyword.get(opts, :indexer_budget, 16)
+
+    qw = fn prefix, shape, w_val, seed ->
+      if varied_all?,
+        do: varied_qw_entries(prefix, shape, seed),
+        else: qw_entries(prefix, shape, w_val)
+    end
 
     hc = fn p ->
+      seed_base = :erlang.phash2(p, 10_000)
+
       [{p <> ".hc_norm.weight", "BF16", {128}, fill_bin({128}, :bf16, 1.0)}] ++
-        qw_entries(p <> ".input_mix_weight_down", {66, 128}, 0) ++
-        qw_entries(p <> ".input_mix_weight_up", {128, 64}, 0)
+        qw.(p <> ".input_mix_weight_down", {66, 128}, 0, seed_base + 1) ++
+        qw.(p <> ".input_mix_weight_up", {128, 64}, 0, seed_base + 2)
     end
 
     moe = fn p ->
+      seed_base = :erlang.phash2(p, 10_000) + 100
+
       [{p <> ".gate.weight", "BF16", {4, 64}, fill_bin({4, 64}, :bf16, 0.1)}] ++
         Enum.flat_map(
-          ~w(gate_proj up_proj down_proj),
-          &qw_entries("#{p}.switch_mlp.#{&1}", {4, 64, 64}, 0)
+          Enum.with_index(~w(gate_proj up_proj down_proj)),
+          fn {nm, wi} ->
+            qw.("#{p}.switch_mlp.#{nm}", {4, 64, 64}, 0, seed_base + wi + 1)
+          end
         ) ++
         Enum.flat_map(
-          ~w(gate_proj up_proj down_proj),
-          &qw_entries("#{p}.shared_expert.#{&1}", {64, 64}, 0)
+          Enum.with_index(~w(gate_proj up_proj down_proj)),
+          fn {nm, wi} ->
+            qw.("#{p}.shared_expert.#{nm}", {64, 64}, 0, seed_base + wi + 10)
+          end
         ) ++
-        qw_entries(p <> ".shared_expert_gate", {1, 64}, 0)
+        qw.("#{p}.shared_expert_gate", {1, 64}, 0, seed_base + 20)
     end
 
     cfg_json = %{
       "model_type" => "qwen4_moe",
       "quantization" => %{"bits" => 4, "group_size" => 64, "mode" => "affine"},
-      "text_config" => synthetic_text_cfg(%{"ple_layer_ids" => ple_layer_ids})
+      "text_config" =>
+        synthetic_text_cfg(%{
+          "ple_layer_ids" => ple_layer_ids,
+          "indexer_budget" => indexer_budget
+        })
     }
 
     File.write!(
@@ -624,7 +645,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
         pp = "model.layers.#{layer_idx}.ple"
 
         Enum.flat_map(Enum.with_index(ple_rows), fn {nr, h} ->
-          if varied_ple? do
+          if varied_ple? or varied_all? do
             varied_qw_entries(
               "#{pp}.ple_embedding.ngram_embedding.#{h}",
               {nr, 64},
@@ -634,7 +655,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
             qw_entries("#{pp}.ple_embedding.ngram_embedding.#{h}", {nr, 64}, 0)
           end
         end) ++
-          if varied_ple? do
+          if varied_ple? or varied_all? do
             varied_qw_entries("#{pp}.key_proj", {128, 256}, 800 + ple_idx) ++
               varied_qw_entries("#{pp}.value_proj", {64, 256}, 900 + ple_idx)
           else
@@ -651,7 +672,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
       end)
 
     embed_tensors =
-      if varied_ple? do
+      if varied_ple? or varied_all? do
         varied_qw_entries("model.embed_tokens", {128, 64}, 101) ++
           varied_qw_entries("lm_head", {128, 64}, 202)
       else
@@ -665,33 +686,34 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
         Enum.flat_map(0..2, fn i ->
           p = "model.layers.#{i}"
           lp = "#{p}.linear_attn"
+          sb = 1000 + i * 50
 
           hc.("#{p}.attn_hyper_connection") ++
             hc.("#{p}.mlp_hyper_connection") ++
             moe.("#{p}.mlp") ++
-            qw_entries("#{lp}.in_proj_qkv", {256, 64}, 0) ++
-            qw_entries("#{lp}.in_proj_z", {128, 64}, 0) ++
-            qw_entries("#{lp}.in_proj_a", {2, 64}, 0) ++
-            qw_entries("#{lp}.in_proj_b", {2, 64}, 0) ++
+            qw.("#{lp}.in_proj_qkv", {256, 64}, 0, sb + 1) ++
+            qw.("#{lp}.in_proj_z", {128, 64}, 0, sb + 2) ++
+            qw.("#{lp}.in_proj_a", {2, 64}, 0, sb + 3) ++
+            qw.("#{lp}.in_proj_b", {2, 64}, 0, sb + 4) ++
             [
               {"#{lp}.conv1d.weight", "BF16", {256, 4, 1}, fill_bin({256, 4, 1}, :bf16, 0.1)},
               {"#{lp}.A_log", "F32", {2}, fill_bin({2}, :f32, -1.0)},
               {"#{lp}.dt_bias", "BF16", {2}, fill_bin({2}, :bf16, 0.0)},
               {"#{lp}.norm.weight", "BF16", {64}, fill_bin({64}, :bf16, 1.0)}
-            ] ++ qw_entries("#{lp}.out_proj", {64, 128}, 0)
+            ] ++ qw.("#{lp}.out_proj", {64, 128}, 0, sb + 5)
         end) ++
         hc.("model.layers.3.attn_hyper_connection") ++
         hc.("model.layers.3.mlp_hyper_connection") ++
         moe.("model.layers.3.mlp") ++
-        qw_entries("model.layers.3.self_attn.q_proj", {256, 64}, 0) ++
-        qw_entries("model.layers.3.self_attn.k_proj", {64, 64}, 0) ++
-        qw_entries("model.layers.3.self_attn.v_proj", {64, 64}, 0) ++
-        qw_entries("model.layers.3.self_attn.indexer.index_qk_proj", {128, 64}, 0) ++
+        qw.("model.layers.3.self_attn.q_proj", {256, 64}, 0, 2001) ++
+        qw.("model.layers.3.self_attn.k_proj", {64, 64}, 0, 2002) ++
+        qw.("model.layers.3.self_attn.v_proj", {64, 64}, 0, 2003) ++
+        qw.("model.layers.3.self_attn.indexer.index_qk_proj", {128, 64}, 0, 2004) ++
         Enum.map(
           ~w(q_norm k_norm indexer.q_layernorm indexer.k_layernorm),
           &{"model.layers.3.self_attn.#{&1}.weight", "BF16", {64}, fill_bin({64}, :bf16, 1.0)}
         ) ++
-        qw_entries("model.layers.3.self_attn.o_proj", {64, 128}, 0) ++
+        qw.("model.layers.3.self_attn.o_proj", {64, 128}, 0, 2005) ++
         ple_tensors
 
     {hdr_map, bins_rev, _} =
@@ -973,6 +995,167 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
 
       assert status != 0, "expected non-zero CLI exit for --bogus-flag, got 0:\n#{out}"
       assert out =~ "bogus-flag" or out =~ "unknown" or out =~ "invalid" or out =~ "OptionParser"
+    end
+
+    @tag :gpu
+    test "speculative prompt_lookup and tree_lookup match T=1 autoregressive decode bit-for-bit across 24 tokens with 0 runtime GPU allocs" do
+      if metal4_enabled?() do
+        {:ok, orig_mem} = GPU.memory_info()
+
+        tmp_root =
+          Path.join(
+            System.tmp_dir!(),
+            "dfm_qwen4_spec_#{System.unique_integer([:positive, :monotonic])}"
+          )
+
+        try do
+          for {label, ple_offload?, budget} <- [
+                {"gpu_ple_dense", false, 64},
+                {"offload_ple_dense", true, 64},
+                {"gpu_ple_sparse_cross", false, 16}
+              ] do
+            ckpt_dir =
+              build_synthetic_qwen4_checkpoint!(Path.join(tmp_root, label),
+                ple_layer_ids: [2],
+                varied_all: true,
+                indexer_budget: budget
+              )
+
+            load_opts =
+              if ple_offload?,
+                do: [io_concurrency: 2, ple_offload: true, ple_cache_mib: 2],
+                else: [io_concurrency: 2, ple_offload: false]
+
+            model = Qwen4.load_model!(ckpt_dir, load_opts)
+
+            try do
+              eng =
+                Qwen4.compile_engine(model, 96,
+                  block_layers: 4,
+                  compile_sparse: true
+                )
+
+              # Prove 0 runtime GPU allocations across embed + verify + lm_head + commit
+              assert :ok == Qwen4Bench.verify_zero_alloc_speculative_layers!(eng, 8)
+              assert :ok == Qwen4Bench.verify_zero_alloc_speculative_layers!(eng, 12)
+
+              # Repetitive prompt ensures prompt_lookup & tree_lookup draft non-empty trees
+              prompt = [1, 7, 3, 19, 5, 1, 7, 3, 19, 5, 1, 7]
+              gen_n = 24
+
+              fb_before = Qwen4Bench.fetch_fallback_count!(Metal4Plan.bridge_info())
+
+              {ref_res, eng} =
+                Qwen4.generate(eng, prompt, gen_n,
+                  sync_mode: :streaming,
+                  prefill_mode: :oneshot
+                )
+
+              ref_tokens = ref_res.token_ids
+              assert length(ref_tokens) == gen_n
+
+              # 1. Chain speculative decoding (prompt_lookup, K=7, M=8)
+              {chain_res, eng} =
+                Qwen4.generate(eng, prompt, gen_n,
+                  speculative_mode: :prompt_lookup,
+                  draft_len: 7
+                )
+
+              assert chain_res.token_ids == ref_tokens,
+                     "#{label} prompt_lookup diverged: got=#{inspect(chain_res.token_ids)} vs ref=#{inspect(ref_tokens)}"
+
+              assert chain_res.spec_layer_alloc_delta == 0
+
+              # 2. Branching tree speculative decoding (tree_lookup, M=12)
+              {tree_res, eng} =
+                Qwen4.generate(eng, prompt, gen_n,
+                  speculative_mode: :tree_lookup,
+                  draft_len: 6,
+                  tree_nodes: 12
+                )
+
+              assert tree_res.token_ids == ref_tokens,
+                     "#{label} tree_lookup diverged: got=#{inspect(tree_res.token_ids)} vs ref=#{inspect(ref_tokens)}"
+
+              assert tree_res.spec_layer_alloc_delta == 0
+
+              # 3. Adversarial branching tree drafter exercising multi-token partial accepts,
+              # sibling rejections, and zero-copy rollback along non-contiguous node indices
+              ref_tuple = List.to_tuple(ref_tokens)
+              prompt_len = length(prompt)
+
+              branching_drafter = fn ctx_tokens, root_tok ->
+                gen_idx = length(ctx_tokens) - prompt_len
+
+                if gen_idx + 3 < gen_n do
+                  t1 = elem(ref_tuple, gen_idx)
+                  t2 = elem(ref_tuple, gen_idx + 1)
+                  t3 = elem(ref_tuple, gen_idx + 2)
+                  wrong_a = rem(t1 + 17, 128)
+                  wrong_b = rem(t2 + 23, 128)
+                  wrong_c = rem(t3 + 31, 128)
+
+                  # 12-node branching tree:
+                  #   0 (root) -> 1 (wrong_a) -> 4 (wrong_b) -> 8 (wrong_c)
+                  #            -> 2 (t1, ACCEPT) -> 5 (wrong_b) -> 9 (wrong_c)
+                  #                              -> 6 (t2, ACCEPT) -> 10 (wrong_c, REJECT -> bonus=t3)
+                  #                                                -> 11 (rem(t3+7,128), REJECT)
+                  #            -> 3 (rem(t1+5,128)) -> 7 (wrong_b)
+                  # Expected accepted path: [0, 2, 6] (non-contiguous indices! 2 accepted drafts + bonus t3)
+                  tokens = [
+                    root_tok,
+                    wrong_a,
+                    t1,
+                    rem(t1 + 5, 128),
+                    wrong_b,
+                    wrong_b,
+                    t2,
+                    wrong_b,
+                    wrong_c,
+                    wrong_c,
+                    wrong_c,
+                    rem(t3 + 7, 128)
+                  ]
+
+                  parents = [-1, 0, 0, 0, 1, 2, 2, 3, 4, 5, 6, 6]
+                  VerifyTree.new(tokens, parents)
+                else
+                  VerifyTree.from_chain(root_tok, [rem(root_tok + 1, 128)])
+                end
+              end
+
+              {branch_res, _eng} =
+                Qwen4.generate(eng, prompt, gen_n,
+                  speculative_mode: :tree_lookup,
+                  tree_nodes: 12,
+                  speculative_drafter: branching_drafter
+                )
+
+              assert branch_res.token_ids == ref_tokens,
+                     "#{label} branching tree diverged: got=#{inspect(branch_res.token_ids)} vs ref=#{inspect(ref_tokens)}"
+
+              assert branch_res.spec_layer_alloc_delta == 0
+
+              if budget >= 64 do
+                assert branch_res.spec_steps >= 6
+                assert branch_res.spec_avg_accepted >= 2.0
+              else
+                # Sparse crossing: initial dense positions verify speculatively, then sparse T=1 completes
+                assert branch_res.fallback_decode_steps > 0
+              end
+
+              fb_after = Qwen4Bench.fetch_fallback_count!(Metal4Plan.bridge_info())
+              assert fb_after == fb_before
+            after
+              Qwen4.close_model(model)
+            end
+          end
+        after
+          File.rm_rf!(tmp_root)
+          _ = GPU.set_memory_limit(orig_mem.memory_limit)
+          _ = GPU.set_cache_limit(orig_mem.cache_limit)
+        end
+      end
     end
 
     @tag :gpu

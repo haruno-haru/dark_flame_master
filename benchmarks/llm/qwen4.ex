@@ -22,8 +22,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     NN,
     Quantization,
     Recurrence,
+    Speculative,
     TieredTable
   }
+
+  alias DarkFlameMaster.Speculative.{PromptLookup, VerifyTree}
 
   @default_repo_id "mlx-community/Qwen4-35B-A3B-4bit-text"
   @default_gpu_memory_limit 36_000_000_000
@@ -2252,6 +2255,135 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   @doc false
+  defn ple_ngram_rows_tree(ids, ple_hist, parents, opts \\ []) do
+    eos = opts[:eos_token_id]
+    h_per = opts[:heads_per_ngram]
+    table_rows = opts[:ple_table_rows]
+    [m0, m1, m2] = validate_ple_ngram_opts!(opts)
+    {b, m} = Nx.shape(ids)
+
+    pool = Nx.concatenate([ple_hist, ids], axis: 1) |> Nx.reshape({2 + m})
+    idx_node = Nx.iota({m}, type: :s32)
+    valid_p = Nx.logical_and(Nx.greater_equal(parents, 0), Nx.less(parents, idx_node))
+    p1 = Nx.select(valid_p, parents, -1)
+    p1_clamped = Nx.max(p1, 0)
+    p2_raw = Nx.take(p1, p1_clamped, axis: 0)
+
+    idx1 = Nx.add(p1, 2)
+    idx2 = Nx.select(Nx.less(p1, 0), 0, Nx.add(p2_raw, 2))
+
+    t0 = ids
+    t1 = pool |> Nx.take(idx1, axis: 0) |> Nx.reshape({b, m})
+    t2_raw = pool |> Nx.take(idx2, axis: 0) |> Nx.reshape({b, m})
+    eos_t = const_tensor(eos, :s64)
+    t2 = Nx.select(Nx.equal(t1, eos_t), eos_t, t2_raw)
+
+    h2 =
+      Nx.bitwise_xor(
+        Nx.multiply(t0, const_tensor(m0, :s64)),
+        Nx.multiply(t1, const_tensor(m1, :s64))
+      )
+      |> Nx.reshape({b, m, 1})
+
+    h3 =
+      Nx.bitwise_xor(h2, Nx.multiply(t2, const_tensor(m2, :s64)) |> Nx.reshape({b, m, 1}))
+
+    sizes_2 = const_slice_tensor(table_rows, 0, h_per, :s64, {1, 1, h_per})
+    sizes_3 = const_slice_tensor(table_rows, h_per, h_per, :s64, {1, 1, h_per})
+
+    Nx.concatenate([Nx.remainder(h2, sizes_2), Nx.remainder(h3, sizes_3)], axis: -1)
+    |> Nx.as_type(:s32)
+  end
+
+  @doc false
+  def ple_ngram_rows_tree_cpu(token_ids, parents, {prev2, prev1}, opts)
+      when is_list(token_ids) and is_list(parents) and is_integer(prev2) and is_integer(prev1) do
+    eos = Keyword.fetch!(opts, :eos_token_id)
+    h_per = Keyword.fetch!(opts, :heads_per_ngram)
+    table_rows = Keyword.fetch!(opts, :ple_table_rows)
+    [m0, m1, m2] = check_ple_ngram_opts!(opts)
+    sizes_2 = Enum.slice(table_rows, 0, h_per)
+    sizes_3 = Enum.slice(table_rows, h_per, h_per)
+    toks = List.to_tuple(token_ids)
+    pars = List.to_tuple(parents)
+    m = tuple_size(toks)
+
+    for i <- 0..(m - 1), into: <<>> do
+      t0 = elem(toks, i)
+      raw_p1 = elem(pars, i)
+      p1 = if raw_p1 >= 0 and raw_p1 < i, do: raw_p1, else: -1
+
+      {t1, t2_raw} =
+        if p1 < 0 do
+          {prev1, prev2}
+        else
+          raw_p2 = elem(pars, p1)
+          p2 = if raw_p2 >= 0 and raw_p2 < p1, do: raw_p2, else: -1
+          {elem(toks, p1), if(p2 < 0, do: prev1, else: elem(toks, p2))}
+        end
+
+      t2 = if t1 == eos, do: eos, else: t2_raw
+      h2 = bxor(t0 * m0, t1 * m1)
+      h3 = bxor(h2, t2 * m2)
+
+      for(s <- sizes_2, into: <<>>, do: <<rem(h2, s)::little-signed-32>>) <>
+        for(s <- sizes_3, into: <<>>, do: <<rem(h3, s)::little-signed-32>>)
+    end
+  end
+
+  defp gather_ple_emb_tree_cpu(cfg, ple_entry, tokens_list, parents_list, ph, ple_hist_cpu, idx) do
+    ph_key = ple_hist_key(ph)
+
+    hist_pair =
+      case Map.get(ple_hist_cpu, idx) do
+        {^ph_key, pair} ->
+          pair
+
+        _ ->
+          [p2, p1] = read_tensor_flat_list_unpinned!(ph)
+          {p2, p1}
+      end
+
+    rows_bin =
+      ple_ngram_rows_tree_cpu(tokens_list, parents_list, hist_pair, ple_opts_for(cfg, ple_entry))
+
+    emb_bin =
+      TieredTable.gather_rows!(ple_entry.tiered_table, rows_bin,
+        index_type: :s32,
+        zero_oob: true
+      )
+
+    emb_bin
+    |> Nx.from_binary({:bf, 16}, backend: Nx.BinaryBackend)
+    |> Nx.reshape({1, length(tokens_list), cfg.ple_embed_dim})
+  end
+
+  defnp ple_hist_commit(ids, ple_hist, path_with_len) do
+    {m_plus_1} = Nx.shape(path_with_len)
+    m = m_plus_1 - 1
+
+    a =
+      path_with_len
+      |> Nx.slice([0], [1])
+      |> Nx.reshape({})
+      |> Nx.max(0)
+      |> Nx.min(m)
+
+    path_idx =
+      path_with_len
+      |> Nx.slice([1], [m])
+      |> Nx.max(0)
+      |> Nx.min(m - 1)
+
+    ids_1d = Nx.reshape(ids, {m})
+    accepted_ids = Nx.take(ids_1d, path_idx, axis: 0)
+    hist_1d = Nx.reshape(ple_hist, {2})
+    pool = Nx.concatenate([hist_1d, accepted_ids], axis: 0)
+    out_idx = Nx.add(Nx.iota({2}, type: :s32), a)
+    pool |> Nx.take(out_idx, axis: 0) |> Nx.reshape({1, 2})
+  end
+
+  @doc false
   def ple_ngram_rows_cpu(token_ids, {prev2, prev1}, opts)
       when is_list(token_ids) and is_integer(prev2) and is_integer(prev1) do
     eos = Keyword.fetch!(opts, :eos_token_id)
@@ -2415,6 +2547,226 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     {h_out, ple_conv_new, hist_new}
   end
 
+  defnp ple_sublayer_verify_from_emb(
+          h,
+          emb,
+          ple_conv_state,
+          parents,
+          {kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w},
+          opts
+        ) do
+    hc = opts[:hc_count]
+    d = opts[:hidden_size]
+    hc_dim = hc * d
+    eps = opts[:rms_norm_eps]
+    {b, m, _} = Nx.shape(emb)
+
+    kv = Quantization.matmul(emb, kv_proj_qw)
+    key_raw = Nx.slice_along_axis(kv, 0, hc_dim, axis: -1)
+    value = Nx.slice_along_axis(kv, hc_dim, d, axis: -1)
+
+    key =
+      NN.grouped_rms_norm(key_raw, norm_key, d, eps: eps, cast_before_gamma: true)
+      |> Nx.reshape({b, m, hc, d})
+
+    query =
+      NN.grouped_rms_norm(h, norm_query, d, eps: eps, cast_before_gamma: true)
+      |> Nx.reshape({b, m, hc, d})
+
+    sqrt_d = sqrt_const_tensor(d, :bf16)
+    dot = Nx.sum(Nx.multiply(key, query), axes: [-1], keep_axes: true)
+    raw_gate = Nx.divide(dot, sqrt_d)
+    abs_clamped = Nx.max(Nx.abs(raw_gate), Nx.tensor(1.0e-6, type: :bf16))
+    signed_gate = Nx.multiply(Nx.sqrt(abs_clamped), Nx.sign(raw_gate))
+
+    gated =
+      Nx.multiply(Nx.sigmoid(signed_gate), Nx.reshape(value, {b, m, 1, d}))
+      |> Nx.reshape({b, m, hc_dim})
+
+    conv_in = NN.grouped_rms_norm(gated, norm_conv, d, eps: eps, cast_before_gamma: true)
+
+    conv_out =
+      NN.causal_depthwise_conv1d(conv_in, conv1d_w, ple_conv_state,
+        dilation: opts[:ngram_size],
+        activation: :silu,
+        round_conv: true,
+        tree_parents: parents
+      )
+
+    ple_delta = Nx.add(gated, conv_out)
+    h_out = Nx.add(h, ple_delta)
+    {h_out, conv_in}
+  end
+
+  defnp ple_sublayer_verify(
+          h,
+          ids,
+          ple_conv_state,
+          ple_hist,
+          parents,
+          {arenas_tuple, kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w},
+          opts
+        ) do
+    ple_head_dim = opts[:ple_head_dim]
+    ple_embed_dim = opts[:ple_embed_dim]
+    group_size = opts[:group_size]
+    quant_mode = opts[:quant_mode]
+    table_rows = opts[:ple_table_rows]
+    {b, m} = Nx.shape(ids)
+
+    rows = ple_ngram_rows_tree(ids, ple_hist, parents, opts)
+
+    emb =
+      ple_gather_arenas(
+        arenas_tuple,
+        table_rows,
+        rows,
+        dim: ple_head_dim,
+        group_size: group_size,
+        mode: quant_mode
+      )
+      |> Nx.reshape({b, m, ple_embed_dim})
+
+    ple_sublayer_verify_from_emb(
+      h,
+      emb,
+      ple_conv_state,
+      parents,
+      {kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w},
+      opts
+    )
+  end
+
+  defnp deltanet_verify_sublayer(
+          x,
+          conv_state,
+          rec_state,
+          parents,
+          {in_proj_qw, conv1d_w, a_log, dt_bias, norm_w, out_proj_qw},
+          opts
+        ) do
+    n_k = opts[:linear_num_key_heads]
+    n_v = opts[:linear_num_value_heads]
+    dk = opts[:linear_key_head_dim]
+    dv = opts[:linear_value_head_dim]
+    key_dim = n_k * dk
+    val_dim = n_v * dv
+    conv_dim = 2 * key_dim + val_dim
+    eps = opts[:rms_norm_eps]
+    gate_act = opts[:output_gate_type]
+    {b, m, _} = Nx.shape(x)
+
+    proj = Quantization.matmul(x, in_proj_qw)
+    mixed_qkv = Nx.slice_along_axis(proj, 0, conv_dim, axis: -1)
+    z = Nx.slice_along_axis(proj, conv_dim, val_dim, axis: -1) |> Nx.reshape({b, m, n_v, dv})
+    a = Nx.slice_along_axis(proj, conv_dim + val_dim, n_v, axis: -1)
+    b_in = Nx.slice_along_axis(proj, conv_dim + val_dim + n_v, n_v, axis: -1)
+
+    conv_out =
+      NN.causal_depthwise_conv1d(mixed_qkv, conv1d_w, conv_state,
+        dilation: 1,
+        activation: :silu,
+        round_conv: true,
+        tree_parents: parents
+      )
+
+    q = Nx.slice_along_axis(conv_out, 0, key_dim, axis: -1) |> Nx.reshape({b, m, n_k, dk})
+    k = Nx.slice_along_axis(conv_out, key_dim, key_dim, axis: -1) |> Nx.reshape({b, m, n_k, dk})
+
+    v =
+      Nx.slice_along_axis(conv_out, 2 * key_dim, val_dim, axis: -1) |> Nx.reshape({b, m, n_v, dv})
+
+    {gdn_out, delta_tape, k_tape, g_tape} =
+      Recurrence.gated_delta_from_ab_verify_tree(
+        q,
+        k,
+        v,
+        a,
+        b_in,
+        a_log,
+        dt_bias,
+        rec_state,
+        parents,
+        normalize_qk: true,
+        eps: eps
+      )
+
+    normed =
+      NN.gated_rms_norm(gdn_out, norm_w, z,
+        eps: eps,
+        cast_before_gamma: true,
+        gate_activation: gate_act,
+        round_before_gate: true
+      )
+
+    out = Quantization.matmul(Nx.reshape(normed, {b, m, val_dim}), out_proj_qw)
+    {out, mixed_qkv, delta_tape, k_tape, g_tape}
+  end
+
+  defnp qsa_verify_sublayer(
+          x,
+          k_cache,
+          v_cache,
+          pos_and_depths,
+          tree_mask,
+          {qkv_idx_qw, q_norm, k_norm, _idx_q_norm, _idx_k_norm, o_proj_qw},
+          opts
+        ) do
+    h_q = opts[:num_attention_heads]
+    h_kv = opts[:num_key_value_heads]
+    d = opts[:head_dim]
+    rot_dim = opts[:rotary_dim]
+    rope_theta = opts[:rope_theta]
+    eps = opts[:rms_norm_eps]
+    idx_heads = opts[:indexer_n_heads]
+    idx_dim = opts[:indexer_head_dim]
+    {b, m, _} = Nx.shape(x)
+
+    q_bytes_elems = h_q * 2 * d
+    kv_elems = h_kv * d
+    k_off = q_bytes_elems
+    v_off = k_off + kv_elems
+    idx_q_off = v_off + kv_elems
+    idx_k_off = idx_q_off + idx_heads * idx_dim
+
+    proj = Quantization.matmul(x, qkv_idx_qw)
+
+    {q, gate, k_cache_new, v_cache_new} =
+      Attention.qkv_post_ex(proj, proj, proj, k_cache, v_cache,
+        num_heads: h_q,
+        rotary_dim: rot_dim,
+        rope_theta: rope_theta,
+        traditional: false,
+        pos: pos_and_depths,
+        q_gamma: q_norm,
+        k_gamma: k_norm,
+        eps: eps,
+        cast_before_gamma: true,
+        interleaved_gate: true,
+        q_head_stride: 2 * d,
+        q_off: 0,
+        k_off: k_off,
+        v_off: v_off,
+        q_layout: :bshd,
+        kv_layout: :bhsd
+      )
+
+    raw_k_nodes = Nx.slice_along_axis(proj, idx_k_off, idx_dim, axis: -1)
+    pos_scalar = pos_and_depths |> Nx.slice([0], [1]) |> Nx.reshape({})
+
+    attn_out =
+      Attention.flash_gqa(q, k_cache_new, v_cache_new, pos_scalar, nil,
+        q_layout: :bshd,
+        kv_layout: :bhsd,
+        tree_mask: tree_mask,
+        gate: gate,
+        gate_activation: :sigmoid_native
+      )
+
+    out = Quantization.matmul(Nx.reshape(attn_out, {b, m, h_q * d}), o_proj_qw)
+    {out, k_cache_new, v_cache_new, raw_k_nodes}
+  end
+
   deftransformp qsa_key_compress_append(raw_k, raw_cache, block_cache, pos, opts) do
     Attention.key_compress_append(raw_k, raw_cache, block_cache, pos, opts)
   end
@@ -2575,6 +2927,174 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       |> Nx.reshape({:auto})
 
     {mixed, logits}
+  end
+
+  @doc false
+  defn embed_tile_donated(ids, h_buf, embed_qw, opts \\ []) do
+    Nx.put_slice(h_buf, [0, 0, 0], embed_tile(ids, embed_qw, opts))
+  end
+
+  @doc false
+  defn ple_verify_block(
+         h,
+         ids,
+         ple_conv_state,
+         ple_hist,
+         parents,
+         conv_in_buf,
+         ple_weights,
+         opts \\ []
+       ) do
+    {h_out, conv_in} =
+      ple_sublayer_verify(h, ids, ple_conv_state, ple_hist, parents, ple_weights, opts)
+
+    {h_out, Nx.put_slice(conv_in_buf, [0, 0, 0], conv_in)}
+  end
+
+  @doc false
+  defn ple_verify_block_from_emb(
+         h,
+         emb,
+         ple_conv_state,
+         parents,
+         conv_in_buf,
+         ple_weights,
+         opts \\ []
+       ) do
+    {h_out, conv_in} =
+      ple_sublayer_verify_from_emb(h, emb, ple_conv_state, parents, ple_weights, opts)
+
+    {h_out, Nx.put_slice(conv_in_buf, [0, 0, 0], conv_in)}
+  end
+
+  @doc false
+  defn ple_commit_block(conv_in, ple_conv_state, ids, ple_hist, path_with_len) do
+    pc_new = NN.commit_conv1d_path(conv_in, ple_conv_state, path_with_len)
+    ph_new = ple_hist_commit(ids, ple_hist, path_with_len)
+    {pc_new, ph_new}
+  end
+
+  @doc false
+  defn ple_commit_conv_only(conv_in, ple_conv_state, path_with_len) do
+    NN.commit_conv1d_path(conv_in, ple_conv_state, path_with_len)
+  end
+
+  @doc false
+  defn deltanet_verify_layer(
+         h,
+         conv_state,
+         rec_state,
+         parents,
+         conv_in_buf,
+         dt_buf,
+         kt_buf,
+         gt_buf,
+         {attn_hc, gdn_w, mlp_hc, moe_w},
+         opts \\ []
+       ) do
+    {x_attn, inj_attn} = gated_residual_combine(h, attn_hc, opts)
+
+    {attn_out, conv_in, delta_tape, k_tape, g_tape} =
+      deltanet_verify_sublayer(x_attn, conv_state, rec_state, parents, gdn_w, opts)
+
+    h1 = hc_inject(h, attn_out, inj_attn, opts)
+    {x_mlp, inj_mlp} = gated_residual_combine(h1, mlp_hc, opts)
+    mlp_out = sparse_moe_block(x_mlp, moe_w, opts)
+    h2 = hc_inject(h1, mlp_out, inj_mlp, opts)
+
+    {h2, Nx.put_slice(conv_in_buf, [0, 0, 0], conv_in),
+     Nx.put_slice(dt_buf, [0, 0, 0, 0], delta_tape), Nx.put_slice(kt_buf, [0, 0, 0, 0], k_tape),
+     Nx.put_slice(gt_buf, [0, 0, 0], g_tape)}
+  end
+
+  @doc false
+  defn deltanet_commit_layer(conv_in, conv_state, k_tape, delta_tape, g_tape, path_with_len, rec_state) do
+    cs_new = NN.commit_conv1d_path(conv_in, conv_state, path_with_len)
+    rs_new = Recurrence.gated_delta_commit_path(k_tape, delta_tape, g_tape, path_with_len, rec_state)
+    {cs_new, rs_new}
+  end
+
+  @doc false
+  defn qsa_verify_layer(
+         h,
+         k_cache,
+         v_cache,
+         pos_and_depths,
+         tree_mask,
+         raw_k_buf,
+         {attn_hc, qsa_w, mlp_hc, moe_w},
+         opts \\ []
+       ) do
+    {x_attn, inj_attn} = gated_residual_combine(h, attn_hc, opts)
+
+    {attn_out, k_new, v_new, raw_k_nodes} =
+      qsa_verify_sublayer(x_attn, k_cache, v_cache, pos_and_depths, tree_mask, qsa_w, opts)
+
+    h1 = hc_inject(h, attn_out, inj_attn, opts)
+    {x_mlp, inj_mlp} = gated_residual_combine(h1, mlp_hc, opts)
+    mlp_out = sparse_moe_block(x_mlp, moe_w, opts)
+    h2 = hc_inject(h1, mlp_out, inj_mlp, opts)
+    {h2, k_new, v_new, Nx.put_slice(raw_k_buf, [0, 0, 0], raw_k_nodes)}
+  end
+
+  @doc false
+  defn qsa_commit_layer(
+         k_cache,
+         v_cache,
+         raw_k_cache,
+         blk_k_cache,
+         raw_k_nodes,
+         pos_and_depths,
+         path_with_len,
+         idx_k_norm,
+         opts \\ []
+       ) do
+    rot_dim = opts[:rotary_dim]
+    rope_theta = opts[:rope_theta]
+    eps = opts[:rms_norm_eps]
+    comp_r = opts[:indexer_compress_ratio]
+    idx_dim = opts[:indexer_head_dim]
+
+    {m_plus_1} = Nx.shape(path_with_len)
+    m = m_plus_1 - 1
+    pos_scalar = pos_and_depths |> Nx.slice([0], [1]) |> Nx.reshape({})
+    accept_len = path_with_len |> Nx.slice([0], [1]) |> Nx.reshape({})
+    path_only = Nx.slice(path_with_len, [1], [m])
+
+    {kc_new, vc_new} =
+      Attention.compact_kv_path(k_cache, v_cache, pos_scalar, path_only, accept_len,
+        kv_layout: :bhsd
+      )
+
+    path_clamped = path_only |> Nx.max(0) |> Nx.min(m - 1)
+
+    accepted_raw_k =
+      raw_k_nodes
+      |> Nx.reshape({m, idx_dim})
+      |> Nx.take(path_clamped, axis: 0)
+      |> Nx.reshape({1, m, idx_dim})
+
+    {rk_new, bk_new} =
+      qsa_key_compress_append(accepted_raw_k, raw_k_cache, blk_k_cache, pos_scalar,
+        raw_off: 0,
+        compress_ratio: comp_r,
+        rotary_dim: rot_dim,
+        rope_theta: rope_theta,
+        traditional: false,
+        k_gamma: idx_k_norm,
+        eps: eps,
+        cast_before_gamma: true
+      )
+
+    {kc_new, vc_new, rk_new, bk_new}
+  end
+
+  @doc false
+  defn final_mixer_verify_argmax(h, out_buf, final_hc, lm_head, opts \\ []) do
+    {_b, m, _hc_dim} = Nx.shape(h)
+    mixed = gated_residual_mix(h, final_hc, opts)
+    logits = Quantization.matmul(Nx.reshape(mixed, {m, opts[:hidden_size]}), lm_head)
+    Nx.put_slice(out_buf, [0], Nx.argmax(logits, axis: -1, type: :s64))
   end
 
   @doc false
@@ -3550,7 +4070,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       first4_sparse_fn: Map.get(ple1_block4_sparse_fns, 1),
       regular4_sparse_fn: regular4_sparse_fn,
       lm_dec_fn: lm_dec_fn,
-      prefill_cache: %{}
+      prefill_cache: %{},
+      spec_cache: %{}
     }
 
     engine =
@@ -3684,6 +4205,668 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
         {fns, %{engine | prefill_cache: Map.put(engine.prefill_cache, key, fns)}}
     end
+  end
+
+  ## Speculative Tree Verification & Zero-Copy Commit
+
+  @doc """
+  Pre-allocates reusable fixed-`M` tape buffers on GPU so speculative verify and commit
+  passes run with 0 runtime GPU buffer allocations across all layers.
+  """
+  def init_spec_tapes(cfg, m, opts \\ []) when is_integer(m) and m >= 2 and m <= 32 do
+    backend = Keyword.get(opts, :backend, {DarkFlameMaster.Backend, device: :gpu})
+
+    conv_dim =
+      cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 +
+        cfg.linear_num_value_heads * cfg.linear_value_head_dim
+
+    h_shape = {1, m, cfg.hc_dim}
+    conv_in_shape = {1, m, conv_dim}
+    dt_shape = {1, m, cfg.linear_num_value_heads, cfg.linear_value_head_dim}
+    kt_shape = {1, m, cfg.linear_num_key_heads, cfg.linear_key_head_dim}
+    gt_shape = {1, m, cfg.linear_num_value_heads}
+    raw_k_shape = {1, m, cfg.indexer_head_dim}
+
+    h_bin = :binary.copy(<<0, 0>>, Tuple.product(h_shape))
+    conv_in_bin = :binary.copy(<<0, 0>>, Tuple.product(conv_in_shape))
+    dt_bin = :binary.copy(<<0, 0, 0, 0>>, Tuple.product(dt_shape))
+    kt_bin = :binary.copy(<<0, 0>>, Tuple.product(kt_shape))
+    gt_bin = :binary.copy(<<0, 0, 0, 0>>, Tuple.product(gt_shape))
+    raw_k_bin = :binary.copy(<<0, 0>>, Tuple.product(raw_k_shape))
+
+    h_buf =
+      h_bin |> Nx.from_binary(:bf16) |> Nx.reshape(h_shape) |> Nx.backend_transfer(backend)
+
+    target_toks_buf =
+      Nx.broadcast(Nx.tensor(0, type: :s64), {m}) |> Nx.backend_transfer(backend)
+
+    layers =
+      Enum.map(cfg.layer_types, fn
+        :linear_attention ->
+          ci =
+            conv_in_bin
+            |> Nx.from_binary(:bf16)
+            |> Nx.reshape(conv_in_shape)
+            |> Nx.backend_transfer(backend)
+
+          dt =
+            dt_bin
+            |> Nx.from_binary(:f32)
+            |> Nx.reshape(dt_shape)
+            |> Nx.backend_transfer(backend)
+
+          kt =
+            kt_bin
+            |> Nx.from_binary(:bf16)
+            |> Nx.reshape(kt_shape)
+            |> Nx.backend_transfer(backend)
+
+          gt =
+            gt_bin
+            |> Nx.from_binary(:f32)
+            |> Nx.reshape(gt_shape)
+            |> Nx.backend_transfer(backend)
+
+          {:linear, ci, dt, kt, gt}
+
+        :full_attention ->
+          rk =
+            raw_k_bin
+            |> Nx.from_binary(:bf16)
+            |> Nx.reshape(raw_k_shape)
+            |> Nx.backend_transfer(backend)
+
+          {:attn, rk}
+      end)
+
+    ple =
+      Map.new(cfg.ple_layers, fn {layer_idx, _ple_idx} ->
+        pci =
+          h_bin |> Nx.from_binary(:bf16) |> Nx.reshape(h_shape) |> Nx.backend_transfer(backend)
+
+        {layer_idx, pci}
+      end)
+
+    %{
+      m: m,
+      h_buf: h_buf,
+      target_toks_buf: target_toks_buf,
+      layers: layers,
+      ple: ple
+    }
+  end
+
+  @doc """
+  Compiles (or retrieves from `engine.spec_cache`) static-`m` speculative verify and
+  zero-copy commit plans for `2 <= m <= 32`.
+  """
+  def ensure_speculative_compiled(engine, m) when is_integer(m) and m >= 2 and m <= 32 do
+    spec_cache = Map.get(engine, :spec_cache, %{})
+
+    case Map.fetch(spec_cache, m) do
+      {:ok, fns} ->
+        {fns, engine}
+
+      :error ->
+        cfg = engine.model.config
+        st = layer_state_templates(cfg, engine.max_seq)
+        b_opts = base_opts(cfg)
+        dense_opts = Keyword.put(b_opts, :sparse?, false)
+
+        compile_opts =
+          Keyword.merge(
+            Map.get(engine.model, :gpu_limit_opts, []),
+            device: :gpu,
+            device_id: Map.get(engine, :device_id, 0),
+            sync: false,
+            metal4_native: true,
+            gpu_jit: :auto
+          )
+
+        conv_dim =
+          cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 +
+            cfg.linear_num_value_heads * cfg.linear_value_head_dim
+
+        h_don_tmpl = Nx.template({1, m, cfg.hc_dim}, :bf16) |> Nx.donatable()
+        h_ro_tmpl = Nx.template({1, m, cfg.hc_dim}, :bf16)
+        ids_tmpl = Nx.template({1, m}, :s64)
+        emb_tmpl = Nx.template({1, m, cfg.ple_embed_dim}, :bf16)
+        parents_tmpl = Nx.template({m}, :s32)
+        pos_depths_tmpl = Nx.template({1 + m}, :s32)
+        tree_mask_tmpl = Nx.template({m}, :u32)
+        path_len_tmpl = Nx.template({1 + m}, :s32)
+        target_out_tmpl = Nx.template({m}, :s64) |> Nx.donatable()
+
+        conv_in_don = Nx.template({1, m, conv_dim}, :bf16) |> Nx.donatable()
+        conv_in_ro = Nx.template({1, m, conv_dim}, :bf16)
+        dt_don = Nx.template({1, m, cfg.linear_num_value_heads, cfg.linear_value_head_dim}, :f32) |> Nx.donatable()
+        dt_ro = Nx.template({1, m, cfg.linear_num_value_heads, cfg.linear_value_head_dim}, :f32)
+        kt_don = Nx.template({1, m, cfg.linear_num_key_heads, cfg.linear_key_head_dim}, :bf16) |> Nx.donatable()
+        kt_ro = Nx.template({1, m, cfg.linear_num_key_heads, cfg.linear_key_head_dim}, :bf16)
+        gt_don = Nx.template({1, m, cfg.linear_num_value_heads}, :f32) |> Nx.donatable()
+        gt_ro = Nx.template({1, m, cfg.linear_num_value_heads}, :f32)
+        raw_k_don = Nx.template({1, m, cfg.indexer_head_dim}, :bf16) |> Nx.donatable()
+        raw_k_ro = Nx.template({1, m, cfg.indexer_head_dim}, :bf16)
+
+        gdn_conv_ro = Nx.template({1, cfg.linear_conv_kernel_dim - 1, conv_dim}, :bf16)
+
+        gdn_rec_ro =
+          Nx.template(
+            {1, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim},
+            :f32
+          )
+
+        ple_conv_ro = Nx.template({1, cfg.ple_short_conv_state_len, cfg.hc_dim}, :bf16)
+        ple_hist_ro = Nx.template({1, 2}, :s64)
+
+        dn_idx = Enum.find_index(cfg.layer_types, &(&1 == :linear_attention))
+        qsa_idx = Enum.find_index(cfg.layer_types, &(&1 == :full_attention))
+
+        w_dn_tmpl =
+          if dn_idx != nil, do: Nx.to_template(Enum.at(engine.model.layers, dn_idx)), else: nil
+
+        w_qsa_tmpl =
+          if qsa_idx != nil, do: Nx.to_template(Enum.at(engine.model.layers, qsa_idx)), else: nil
+
+        idx_k_norm_tmpl = Nx.template({cfg.indexer_head_dim}, :bf16)
+        embed_tmpl = Nx.to_template(engine.model.embed)
+        final_hc_tmpl = Nx.to_template(engine.model.final_hc)
+        lm_head_tmpl = Nx.to_template(engine.model.lm_head)
+
+        embed_ver_fn =
+          DarkFlameMaster.compile(
+            fn ids, h_buf, eqw -> embed_tile_donated(ids, h_buf, eqw, b_opts) end,
+            [ids_tmpl, h_don_tmpl, embed_tmpl],
+            compile_opts
+          )
+
+        ple_ver_fns =
+          Map.new(engine.model.ple, fn {layer_idx, ple_entry} ->
+            p_opts = ple_opts_for(cfg, ple_entry)
+            w_ple_tmpl = Nx.to_template(ple_entry.weights)
+
+            compiled =
+              if ple_entry_offloaded?(ple_entry) do
+                DarkFlameMaster.compile(
+                  fn h, emb, pc, par, cib, pw ->
+                    ple_verify_block_from_emb(h, emb, pc, par, cib, pw, p_opts)
+                  end,
+                  [h_don_tmpl, emb_tmpl, ple_conv_ro, parents_tmpl, h_don_tmpl, w_ple_tmpl],
+                  compile_opts
+                )
+              else
+                DarkFlameMaster.compile(
+                  fn h, ids, pc, ph, par, cib, pw ->
+                    ple_verify_block(h, ids, pc, ph, par, cib, pw, p_opts)
+                  end,
+                  [
+                    h_don_tmpl,
+                    ids_tmpl,
+                    ple_conv_ro,
+                    ple_hist_ro,
+                    parents_tmpl,
+                    h_don_tmpl,
+                    w_ple_tmpl
+                  ],
+                  compile_opts
+                )
+              end
+
+            {layer_idx, compiled}
+          end)
+
+        has_ple? = map_size(engine.model.ple) > 0
+
+        ple_commit_fn =
+          if has_ple? do
+            DarkFlameMaster.compile(
+              fn ci, pc, ids, ph, pl -> ple_commit_block(ci, pc, ids, ph, pl) end,
+              [h_ro_tmpl, st.ple_conv, ids_tmpl, st.ple_hist, path_len_tmpl],
+              compile_opts
+            )
+          end
+
+        ple_commit_offload_fn =
+          if has_ple? do
+            DarkFlameMaster.compile(
+              fn ci, pc, pl -> ple_commit_conv_only(ci, pc, pl) end,
+              [h_ro_tmpl, st.ple_conv, path_len_tmpl],
+              compile_opts
+            )
+          end
+
+        dn_ver_fn =
+          if w_dn_tmpl != nil do
+            DarkFlameMaster.compile(
+              fn h, cs, rs, par, ci, dt, kt, gt, w ->
+                deltanet_verify_layer(h, cs, rs, par, ci, dt, kt, gt, w, b_opts)
+              end,
+              [
+                h_don_tmpl,
+                gdn_conv_ro,
+                gdn_rec_ro,
+                parents_tmpl,
+                conv_in_don,
+                dt_don,
+                kt_don,
+                gt_don,
+                w_dn_tmpl
+              ],
+              compile_opts
+            )
+          end
+
+        dn_commit_fn =
+          if w_dn_tmpl != nil do
+            DarkFlameMaster.compile(
+              fn ci, cs, kt, dt, gt, pl, rs ->
+                deltanet_commit_layer(ci, cs, kt, dt, gt, pl, rs)
+              end,
+              [conv_in_ro, st.gdn_conv, kt_ro, dt_ro, gt_ro, path_len_tmpl, st.gdn_rec],
+              compile_opts
+            )
+          end
+
+        qsa_ver_fn =
+          if w_qsa_tmpl != nil do
+            DarkFlameMaster.compile(
+              fn h, kc, vc, pd, tm, rkb, w ->
+                qsa_verify_layer(h, kc, vc, pd, tm, rkb, w, dense_opts)
+              end,
+              [
+                h_don_tmpl,
+                st.qsa_kv,
+                st.qsa_kv,
+                pos_depths_tmpl,
+                tree_mask_tmpl,
+                raw_k_don,
+                w_qsa_tmpl
+              ],
+              compile_opts
+            )
+          end
+
+        qsa_commit_fn =
+          if w_qsa_tmpl != nil do
+            DarkFlameMaster.compile(
+              fn kc, vc, rk, bk, rkn, pd, pl, ikn ->
+                qsa_commit_layer(kc, vc, rk, bk, rkn, pd, pl, ikn, dense_opts)
+              end,
+              [
+                st.qsa_kv,
+                st.qsa_kv,
+                st.idx_k,
+                st.idx_k,
+                raw_k_ro,
+                pos_depths_tmpl,
+                path_len_tmpl,
+                idx_k_norm_tmpl
+              ],
+              compile_opts
+            )
+          end
+
+        lm_ver_fn =
+          DarkFlameMaster.compile(
+            fn h, out_buf, fhc, lmh -> final_mixer_verify_argmax(h, out_buf, fhc, lmh, b_opts) end,
+            [h_ro_tmpl, target_out_tmpl, final_hc_tmpl, lm_head_tmpl],
+            compile_opts
+          )
+
+        fns = %{
+          m: m,
+          embed_ver_fn: embed_ver_fn,
+          ple_ver_fns: ple_ver_fns,
+          ple_commit_fn: ple_commit_fn,
+          ple_commit_offload_fn: ple_commit_offload_fn,
+          dn_ver_fn: dn_ver_fn,
+          dn_commit_fn: dn_commit_fn,
+          qsa_ver_fn: qsa_ver_fn,
+          qsa_commit_fn: qsa_commit_fn,
+          lm_ver_fn: lm_ver_fn
+        }
+
+        {fns, Map.put(engine, :spec_cache, Map.put(spec_cache, m, fns))}
+    end
+  end
+
+  defp pad_tree_for_m(%VerifyTree{size: k} = tree, m) when k >= 1 and k <= m do
+    if k == m do
+      {tree.tokens, tree.parents, tree.depths, tree.tree_mask}
+    else
+      pad = m - k
+      pad_masks = for j <- k..(m - 1), do: bor(1, bsl(1, j))
+
+      {
+        tree.tokens ++ List.duplicate(0, pad),
+        tree.parents ++ List.duplicate(0, pad),
+        tree.depths ++ List.duplicate(1, pad),
+        tree.tree_mask ++ pad_masks
+      }
+    end
+  end
+
+  @doc false
+  def run_verify_layers(
+        engine,
+        sp,
+        h0,
+        ids_gpu,
+        parents_gpu,
+        pos_and_depths_gpu,
+        tree_mask_gpu,
+        caches,
+        spec_tapes,
+        tokens_host,
+        parents_host
+      ) do
+    cfg = engine.model.config
+    ple_hist_cpu = Map.get(caches, :ple_hist_cpu, %{})
+
+    {h_final, new_layers_rev, new_tapes_rev, new_ple_tapes} =
+      Enum.zip([
+        0..(cfg.num_hidden_layers - 1),
+        engine.model.layers,
+        caches.layers,
+        spec_tapes.layers
+      ])
+      |> Enum.reduce(
+        {h0, [], [], spec_tapes.ple},
+        fn {idx, lw, lstate, ltape}, {h, l_acc, t_acc, ple_t_acc} ->
+          {h, ple_t_acc} =
+            case Map.fetch(engine.model.ple, idx) do
+              {:ok, ple_entry} ->
+                {pc, ph} = Map.fetch!(caches.ple, idx)
+                ple_fn = Map.fetch!(sp.ple_ver_fns, idx)
+                pci_buf = Map.fetch!(ple_t_acc, idx)
+
+                {h_p, pci_n} =
+                  if ple_entry_offloaded?(ple_entry) do
+                    emb =
+                      gather_ple_emb_tree_cpu(
+                        cfg,
+                        ple_entry,
+                        tokens_host,
+                        parents_host,
+                        ph,
+                        ple_hist_cpu,
+                        idx
+                      )
+
+                    ple_fn.(
+                      Nx.donatable(h),
+                      emb,
+                      pc,
+                      parents_gpu,
+                      Nx.donatable(pci_buf),
+                      ple_entry.weights
+                    )
+                  else
+                    ple_fn.(
+                      Nx.donatable(h),
+                      ids_gpu,
+                      pc,
+                      ph,
+                      parents_gpu,
+                      Nx.donatable(pci_buf),
+                      ple_entry.weights
+                    )
+                  end
+
+                {h_p, Map.put(ple_t_acc, idx, pci_n)}
+
+              :error ->
+                {h, ple_t_acc}
+            end
+
+          case {lstate, ltape} do
+            {{:linear, cs, rs}, {:linear, ci_b, dt_b, kt_b, gt_b}} ->
+              {h_n, ci_n, dt_n, kt_n, gt_n} =
+                sp.dn_ver_fn.(
+                  Nx.donatable(h),
+                  cs,
+                  rs,
+                  parents_gpu,
+                  Nx.donatable(ci_b),
+                  Nx.donatable(dt_b),
+                  Nx.donatable(kt_b),
+                  Nx.donatable(gt_b),
+                  lw
+                )
+
+              {h_n, [{:linear, cs, rs} | l_acc], [{:linear, ci_n, dt_n, kt_n, gt_n} | t_acc],
+               ple_t_acc}
+
+            {{:attn, kc, vc, rk, bk}, {:attn, rk_b}} ->
+              {h_n, kc_n, vc_n, rkn} =
+                sp.qsa_ver_fn.(
+                  Nx.donatable(h),
+                  Nx.donatable(kc),
+                  Nx.donatable(vc),
+                  pos_and_depths_gpu,
+                  tree_mask_gpu,
+                  Nx.donatable(rk_b),
+                  lw
+                )
+
+              {h_n, [{:attn, kc_n, vc_n, rk, bk} | l_acc], [{:attn, rkn} | t_acc], ple_t_acc}
+          end
+        end
+      )
+
+    new_caches = %{caches | layers: Enum.reverse(new_layers_rev)}
+
+    new_tapes = %{
+      spec_tapes
+      | h_buf: h_final,
+        layers: Enum.reverse(new_tapes_rev),
+        ple: new_ple_tapes
+    }
+
+    {h_final, new_caches, new_tapes}
+  end
+
+  @doc false
+  def run_commit_layers(
+        engine,
+        sp,
+        ids_gpu,
+        pos_and_depths_gpu,
+        path_with_len_gpu,
+        caches,
+        spec_tapes,
+        accepted_tokens_host
+      ) do
+    cfg = engine.model.config
+
+    {new_layers_rev, new_ple, new_ple_hist_cpu} =
+      Enum.zip([
+        0..(cfg.num_hidden_layers - 1),
+        engine.model.layers,
+        caches.layers,
+        spec_tapes.layers
+      ])
+      |> Enum.reduce(
+        {[], caches.ple, Map.get(caches, :ple_hist_cpu, %{})},
+        fn {idx, lw, lstate, ltape}, {l_acc, ple_acc, ple_hist_acc} ->
+          {ple_acc, ple_hist_acc} =
+            case Map.fetch(engine.model.ple, idx) do
+              {:ok, ple_entry} ->
+                {pc, ph} = Map.fetch!(ple_acc, idx)
+                pci = Map.fetch!(spec_tapes.ple, idx)
+
+                if ple_entry_offloaded?(ple_entry) do
+                  pc_n = sp.ple_commit_offload_fn.(pci, Nx.donatable(pc), path_with_len_gpu)
+                  ph_key = ple_hist_key(ph)
+
+                  {p2, p1} =
+                    case Map.get(ple_hist_acc, idx) do
+                      {^ph_key, pair} ->
+                        pair
+
+                      _ ->
+                        [hp2, hp1] = read_tensor_flat_list_unpinned!(ph)
+                        {hp2, hp1}
+                    end
+
+                  next_pair =
+                    Enum.reduce(accepted_tokens_host, {p2, p1}, fn tok, {_old2, old1} ->
+                      {old1, tok}
+                    end)
+
+                  {Map.put(ple_acc, idx, {pc_n, ph}),
+                   Map.put(ple_hist_acc, idx, {ph_key, next_pair})}
+                else
+                  {pc_n, ph_n} =
+                    sp.ple_commit_fn.(
+                      pci,
+                      Nx.donatable(pc),
+                      ids_gpu,
+                      Nx.donatable(ph),
+                      path_with_len_gpu
+                    )
+
+                  {Map.put(ple_acc, idx, {pc_n, ph_n}), ple_hist_acc}
+                end
+
+              :error ->
+                {ple_acc, ple_hist_acc}
+            end
+
+          case {lstate, ltape} do
+            {{:linear, cs, rs}, {:linear, ci, dt, kt, gt}} ->
+              {cs_n, rs_n} =
+                sp.dn_commit_fn.(
+                  ci,
+                  Nx.donatable(cs),
+                  kt,
+                  dt,
+                  gt,
+                  path_with_len_gpu,
+                  Nx.donatable(rs)
+                )
+
+              {[{:linear, cs_n, rs_n} | l_acc], ple_acc, ple_hist_acc}
+
+            {{:attn, kc, vc, rk, bk}, {:attn, rkn}} ->
+              {_attn_hc, {_qkv, _qn, _kn, _iqn, idx_k_norm, _op}, _mhc, _mw} = lw
+
+              {kc_n, vc_n, rk_n, bk_n} =
+                sp.qsa_commit_fn.(
+                  Nx.donatable(kc),
+                  Nx.donatable(vc),
+                  Nx.donatable(rk),
+                  Nx.donatable(bk),
+                  rkn,
+                  pos_and_depths_gpu,
+                  path_with_len_gpu,
+                  idx_k_norm
+                )
+
+              {[{:attn, kc_n, vc_n, rk_n, bk_n} | l_acc], ple_acc, ple_hist_acc}
+          end
+        end
+      )
+
+    %{
+      caches
+      | layers: Enum.reverse(new_layers_rev),
+        ple: new_ple,
+        ple_hist_cpu: new_ple_hist_cpu
+    }
+  end
+
+  @doc """
+  Executes one end-to-end speculative tree verify + lossless greedy accept + zero-copy
+  commit step on `tree` starting at `pos_int`.
+  """
+  def run_speculative_step(engine, %VerifyTree{} = tree, pos_int, caches, spec_tapes) do
+    m = spec_tapes.m
+    cfg = engine.model.config
+
+    if tree.size > m do
+      raise ArgumentError,
+            "VerifyTree size #{tree.size} exceeds compiled speculative node count #{m}"
+    end
+
+    if pos_int < 0 or pos_int + m > caches.max_seq or pos_int + m > cfg.indexer_budget do
+      raise ArgumentError,
+            "speculative verify range [#{pos_int}, #{pos_int + m}) exceeds max_seq=#{caches.max_seq} or indexer_budget=#{cfg.indexer_budget}"
+    end
+
+    {sp, engine} = ensure_speculative_compiled(engine, m)
+    backend = {DarkFlameMaster.Backend, device: :gpu, device_id: Map.get(engine, :device_id, 0)}
+
+    {tokens_m, parents_m, depths_m, masks_m} = pad_tree_for_m(tree, m)
+
+    ids_gpu = Nx.tensor([tokens_m], type: :s64) |> Nx.backend_transfer(backend)
+    parents_gpu = Nx.tensor(parents_m, type: :s32) |> Nx.backend_transfer(backend)
+    pos_and_depths_gpu = Nx.tensor([pos_int | depths_m], type: :s32) |> Nx.backend_transfer(backend)
+    tree_mask_gpu = Nx.tensor(masks_m, type: :u32) |> Nx.backend_transfer(backend)
+
+    caches =
+      if Map.get(engine.model, :ple_offload, false),
+        do: ensure_ple_hist_cpu_seeded(caches, engine.model.ple),
+        else: caches
+
+    {:ok, mv0} = GPU.memory_info()
+    h0 = sp.embed_ver_fn.(ids_gpu, Nx.donatable(spec_tapes.h_buf), engine.model.embed)
+
+    {h_final, caches_ver, tapes_ver} =
+      run_verify_layers(
+        engine,
+        sp,
+        h0,
+        ids_gpu,
+        parents_gpu,
+        pos_and_depths_gpu,
+        tree_mask_gpu,
+        caches,
+        spec_tapes,
+        tokens_m,
+        parents_m
+      )
+
+    target_toks_gpu =
+      sp.lm_ver_fn.(
+        h_final,
+        Nx.donatable(tapes_ver.target_toks_buf),
+        engine.model.final_hc,
+        engine.model.lm_head
+      )
+
+    {:ok, mv1} = GPU.memory_info()
+    verify_alloc_delta = mv1.alloc_seq - mv0.alloc_seq
+
+    target_next_tokens = read_tensor_flat_list_unpinned!(target_toks_gpu)
+    greedy = Speculative.verify_greedy(tree, Enum.take(target_next_tokens, tree.size))
+
+    accept_path = greedy.accept_path
+    accept_len = length(accept_path)
+    accepted_tokens_host = VerifyTree.path_tokens(tree, accept_path)
+    padded_path = accept_path ++ List.duplicate(0, m - accept_len)
+    path_with_len_gpu = Nx.tensor([accept_len | padded_path], type: :s32) |> Nx.backend_transfer(backend)
+
+    {:ok, mc0} = GPU.memory_info()
+
+    caches_committed =
+      run_commit_layers(
+        engine,
+        sp,
+        ids_gpu,
+        pos_and_depths_gpu,
+        path_with_len_gpu,
+        caches_ver,
+        tapes_ver,
+        accepted_tokens_host
+      )
+
+    {:ok, mc1} = GPU.memory_info()
+    commit_alloc_delta = mc1.alloc_seq - mc0.alloc_seq
+
+    tapes_next = %{tapes_ver | target_toks_buf: target_toks_gpu}
+    caches_next = Map.merge(caches_committed, %{pos: pos_int + accept_len, max_seq: engine.max_seq})
+    {greedy, caches_next, tapes_next, engine, verify_alloc_delta + commit_alloc_delta}
   end
 
   ## Prefill, Decode, Teacher-Forced Probes & Generation
@@ -4629,6 +5812,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     sync_mode = Keyword.get(opts, :sync_mode, :streaming)
     prefill_mode = Keyword.get(opts, :prefill_mode, :oneshot)
+    speculative_mode = Keyword.get(opts, :speculative_mode, :none)
+    draft_len = Keyword.get(opts, :draft_len, 7)
+    tree_nodes = Keyword.get(opts, :tree_nodes, 12)
+    custom_drafter = Keyword.get(opts, :speculative_drafter)
 
     unless sync_mode in [:streaming, :pipelined, :batch] do
       raise ArgumentError,
@@ -4638,6 +5825,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     unless prefill_mode in [:oneshot, :split_last] do
       raise ArgumentError,
             "invalid :prefill_mode #{inspect(prefill_mode)}; expected :oneshot or :split_last"
+    end
+
+    unless speculative_mode in [:none, :prompt_lookup, :tree_lookup] do
+      raise ArgumentError,
+            "invalid :speculative_mode #{inspect(speculative_mode)}; expected :none, :prompt_lookup, or :tree_lookup"
+    end
+
+    unless is_integer(draft_len) and draft_len >= 1 and draft_len <= 15 do
+      raise ArgumentError, "invalid :draft_len #{inspect(draft_len)}; expected integer in 1..15"
+    end
+
+    unless is_integer(tree_nodes) and tree_nodes >= 2 and tree_nodes <= 16 do
+      raise ArgumentError, "invalid :tree_nodes #{inspect(tree_nodes)}; expected integer in 2..16"
     end
 
     backend = {DarkFlameMaster.Backend, device: :gpu, device_id: Map.get(engine, :device_id, 0)}
@@ -4698,6 +5898,16 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             )
 
           eng
+      end
+
+    {spec_m, spec_tapes, engine} =
+      if speculative_mode != :none and decode_steps > 0 do
+        m = if speculative_mode == :prompt_lookup, do: draft_len + 1, else: tree_nodes
+        {_sp, eng} = ensure_speculative_compiled(engine, m)
+        tapes = init_spec_tapes(cfg, m, backend: backend)
+        {m, tapes, eng}
+      else
+        {nil, nil, engine}
       end
 
     pos_pairs =
@@ -4762,97 +5972,297 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     ple_offload? = Map.get(engine.model, :ple_offload, false) == true
 
-    {rev_ids, _caches_final} =
-      cond do
-        decode_steps == 0 ->
-          {[first_id], caches}
+    if speculative_mode != :none and decode_steps > 0 do
+      pos_gpu_by_pos = Map.new(pos_pairs)
 
-        sync_mode == :streaming ->
-          Enum.reduce(pos_pairs, {[first_id], first_tok, first_id, caches}, fn {p_int, p_gpu},
-                                                                               {ids, tok_gpu,
-                                                                                tok_id, c} ->
-            {next_tok, c_next} =
-              do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false, [tok_id])
+      {rev_ids, spec_stats, engine} =
+        run_speculative_generate_loop(
+          engine,
+          speculative_mode,
+          spec_m,
+          draft_len,
+          custom_drafter,
+          prompt_ids ++ [first_id],
+          [first_id],
+          first_tok,
+          first_id,
+          prompt_len,
+          decode_steps,
+          caches,
+          spec_tapes,
+          pos_gpu_by_pos,
+          backend,
+          %{
+            spec_steps: 0,
+            fallback_decode_steps: 0,
+            spec_emitted: 0,
+            spec_accepted_drafts: 0,
+            spec_proposed_depth: 0,
+            spec_layer_alloc_delta: 0
+          }
+        )
 
-            next_id = Nx.to_number(next_tok)
-            {[next_id | ids], next_tok, next_id, c_next}
-          end)
-          |> then(fn {ids, _tok, _id, c} -> {ids, c} end)
+      :ok = GPU.sync()
+      t_dec_1 = System.monotonic_time(:microsecond)
+      {:ok, mem_after_dec} = GPU.memory_info()
+      decode_ms = (t_dec_1 - t_dec_0) / 1000.0
+      total_steps = spec_stats.spec_steps + spec_stats.fallback_decode_steps
 
-        sync_mode == :pipelined and ple_offload? ->
-          [{p0_int, p0_gpu} | rest_pairs] = pos_pairs
+      {%{
+         prompt_len: prompt_len,
+         gen_tokens: gen_tokens,
+         decode_steps: decode_steps,
+         prefill_ms: prefill_ms,
+         prefill_tok_s: prompt_len / (prefill_ms / 1000.0),
+         decode_ms: decode_ms,
+         decode_tok_s:
+           if(decode_steps > 0 and decode_ms > 0.0,
+             do: decode_steps / (decode_ms / 1000.0),
+             else: 0.0
+           ),
+         decode_alloc_delta: mem_after_dec.alloc_seq - mem_before_dec.alloc_seq,
+         speculative_mode: speculative_mode,
+         spec_steps: spec_stats.spec_steps,
+         fallback_decode_steps: spec_stats.fallback_decode_steps,
+         total_steps: total_steps,
+         avg_accepted: decode_steps / max(total_steps, 1),
+         spec_avg_accepted:
+           if(spec_stats.spec_steps > 0,
+             do: spec_stats.spec_emitted / spec_stats.spec_steps,
+             else: 0.0
+           ),
+         accept_rate:
+           if(spec_stats.spec_proposed_depth > 0,
+             do: spec_stats.spec_accepted_drafts / spec_stats.spec_proposed_depth,
+             else: 0.0
+           ),
+         ms_per_step: decode_ms / max(total_steps, 1),
+         spec_layer_alloc_delta: spec_stats.spec_layer_alloc_delta,
+         token_ids: Enum.reverse(rev_ids)
+       }, engine}
+    else
+      {rev_ids, _caches_final} =
+        cond do
+          decode_steps == 0 ->
+            {[first_id], caches}
 
-          {next_tok, c_cur} =
-            do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false, [first_id])
-
-          {ids_acc, last_tok, c_final} =
-            Enum.reduce(rest_pairs, {[first_id], next_tok, c_cur}, fn {p_int, p_gpu},
-                                                                      {ids, prev_tok, c} ->
-              prev_id = Nx.to_number(prev_tok)
-
-              {cur_tok, c_next} =
-                do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false, [prev_id])
-
-              {[prev_id | ids], cur_tok, c_next}
-            end)
-
-          {[Nx.to_number(last_tok) | ids_acc], c_final}
-
-        sync_mode == :pipelined ->
-          [{p0_int, p0_gpu} | rest_pairs] = pos_pairs
-
-          {next_tok, c_cur} =
-            do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false, nil)
-
-          {ids_acc, last_tok, c_final} =
-            Enum.reduce(rest_pairs, {[first_id], next_tok, c_cur}, fn {p_int, p_gpu},
-                                                                      {ids, prev_tok, c} ->
-              {cur_tok, c_next} =
-                do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false, nil)
-
-              prev_id = Nx.to_number(prev_tok)
-              {[prev_id | ids], cur_tok, c_next}
-            end)
-
-          {[Nx.to_number(last_tok) | ids_acc], c_final}
-
-        sync_mode == :batch ->
-          {tok_tensors_rev, _last_tok, _last_id, c_final} =
-            Enum.reduce(pos_pairs, {[], first_tok, first_id, caches}, fn {p_int, p_gpu},
-                                                                         {toks, tok_gpu, tok_id,
-                                                                          c} ->
-              step_ids_host = if is_integer(tok_id), do: [tok_id], else: nil
-
+          sync_mode == :streaming ->
+            Enum.reduce(pos_pairs, {[first_id], first_tok, first_id, caches}, fn {p_int, p_gpu},
+                                                                                 {ids, tok_gpu,
+                                                                                  tok_id, c} ->
               {next_tok, c_next} =
-                do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false, step_ids_host)
+                do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false, [tok_id])
 
-              {[next_tok | toks], next_tok, nil, c_next}
+              next_id = Nx.to_number(next_tok)
+              {[next_id | ids], next_tok, next_id, c_next}
             end)
+            |> then(fn {ids, _tok, _id, c} -> {ids, c} end)
 
-          :ok = GPU.sync()
-          rest_rev = Enum.map(tok_tensors_rev, &Nx.to_number/1)
-          {rest_rev ++ [first_id], c_final}
+          sync_mode == :pipelined and ple_offload? ->
+            [{p0_int, p0_gpu} | rest_pairs] = pos_pairs
+
+            {next_tok, c_cur} =
+              do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false, [first_id])
+
+            {ids_acc, last_tok, c_final} =
+              Enum.reduce(rest_pairs, {[first_id], next_tok, c_cur}, fn {p_int, p_gpu},
+                                                                        {ids, prev_tok, c} ->
+                prev_id = Nx.to_number(prev_tok)
+
+                {cur_tok, c_next} =
+                  do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false, [prev_id])
+
+                {[prev_id | ids], cur_tok, c_next}
+              end)
+
+            {[Nx.to_number(last_tok) | ids_acc], c_final}
+
+          sync_mode == :pipelined ->
+            [{p0_int, p0_gpu} | rest_pairs] = pos_pairs
+
+            {next_tok, c_cur} =
+              do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false, nil)
+
+            {ids_acc, last_tok, c_final} =
+              Enum.reduce(rest_pairs, {[first_id], next_tok, c_cur}, fn {p_int, p_gpu},
+                                                                        {ids, prev_tok, c} ->
+                {cur_tok, c_next} =
+                  do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false, nil)
+
+                prev_id = Nx.to_number(prev_tok)
+                {[prev_id | ids], cur_tok, c_next}
+              end)
+
+            {[Nx.to_number(last_tok) | ids_acc], c_final}
+
+          sync_mode == :batch ->
+            {tok_tensors_rev, _last_tok, _last_id, c_final} =
+              Enum.reduce(pos_pairs, {[], first_tok, first_id, caches}, fn {p_int, p_gpu},
+                                                                           {toks, tok_gpu, tok_id,
+                                                                            c} ->
+                step_ids_host = if is_integer(tok_id), do: [tok_id], else: nil
+
+                {next_tok, c_next} =
+                  do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false, step_ids_host)
+
+                {[next_tok | toks], next_tok, nil, c_next}
+              end)
+
+            :ok = GPU.sync()
+            rest_rev = Enum.map(tok_tensors_rev, &Nx.to_number/1)
+            {rest_rev ++ [first_id], c_final}
+        end
+
+      t_dec_1 = System.monotonic_time(:microsecond)
+      {:ok, mem_after_dec} = GPU.memory_info()
+      decode_ms = (t_dec_1 - t_dec_0) / 1000.0
+
+      {%{
+         prompt_len: prompt_len,
+         gen_tokens: gen_tokens,
+         decode_steps: decode_steps,
+         prefill_ms: prefill_ms,
+         prefill_tok_s: prompt_len / (prefill_ms / 1000.0),
+         decode_ms: decode_ms,
+         decode_tok_s:
+           if(decode_steps > 0 and decode_ms > 0.0,
+             do: decode_steps / (decode_ms / 1000.0),
+             else: 0.0
+           ),
+         decode_alloc_delta: mem_after_dec.alloc_seq - mem_before_dec.alloc_seq,
+         token_ids: Enum.reverse(rev_ids)
+       }, engine}
+    end
+  end
+
+  defp run_speculative_generate_loop(
+         engine,
+         _mode,
+         _m,
+         _draft_len,
+         _drafter,
+         _ctx_tokens,
+         rev_ids,
+         _tok_gpu,
+         _tok_id,
+         _pos_int,
+         remaining,
+         _caches,
+         _tapes,
+         _pos_gpu_by_pos,
+         _backend,
+         stats
+       )
+       when remaining <= 0 do
+    {rev_ids, stats, engine}
+  end
+
+  defp run_speculative_generate_loop(
+         engine,
+         mode,
+         m,
+         draft_len,
+         custom_drafter,
+         ctx_tokens,
+         rev_ids,
+         tok_gpu,
+         tok_id,
+         pos_int,
+         remaining,
+         caches,
+         tapes,
+         pos_gpu_by_pos,
+         backend,
+         stats
+       ) do
+    cfg = engine.model.config
+    can_verify? = remaining >= 2 and pos_int + m <= caches.max_seq and pos_int + m <= cfg.indexer_budget
+
+    tree =
+      if can_verify? do
+        cond do
+          is_function(custom_drafter, 2) ->
+            custom_drafter.(ctx_tokens, tok_id)
+
+          mode == :prompt_lookup ->
+            drafts = PromptLookup.draft_chain(ctx_tokens, draft_len: min(draft_len, remaining - 1))
+            VerifyTree.from_chain(tok_id, drafts)
+
+          mode == :tree_lookup ->
+            PromptLookup.draft_tree(ctx_tokens,
+              draft_len: min(draft_len, remaining - 1),
+              max_nodes: m
+            )
+        end
+      else
+        nil
       end
 
-    t_dec_1 = System.monotonic_time(:microsecond)
-    {:ok, mem_after_dec} = GPU.memory_info()
-    decode_ms = (t_dec_1 - t_dec_0) / 1000.0
+    if tree != nil and tree.size >= 2 do
+      {greedy, caches_next, tapes_next, engine_next, layer_alloc_delta} =
+        run_speculative_step(engine, tree, pos_int, caches, tapes)
 
-    {%{
-       prompt_len: prompt_len,
-       gen_tokens: gen_tokens,
-       decode_steps: decode_steps,
-       prefill_ms: prefill_ms,
-       prefill_tok_s: prompt_len / (prefill_ms / 1000.0),
-       decode_ms: decode_ms,
-       decode_tok_s:
-         if(decode_steps > 0 and decode_ms > 0.0,
-           do: decode_steps / (decode_ms / 1000.0),
-           else: 0.0
-         ),
-       decode_alloc_delta: mem_after_dec.alloc_seq - mem_before_dec.alloc_seq,
-       token_ids: Enum.reverse(rev_ids)
-     }, engine}
+      emitted = Enum.take(greedy.committed_tokens, remaining)
+      n_emitted = length(emitted)
+      next_tok_id = greedy.bonus_token
+      next_rem = remaining - n_emitted
+
+      next_stats = %{
+        stats
+        | spec_steps: stats.spec_steps + 1,
+          spec_emitted: stats.spec_emitted + n_emitted,
+          spec_accepted_drafts: stats.spec_accepted_drafts + min(greedy.accepted_drafts, max(n_emitted - 1, 0)),
+          spec_proposed_depth: stats.spec_proposed_depth + tree.max_depth,
+          spec_layer_alloc_delta: stats.spec_layer_alloc_delta + layer_alloc_delta
+      }
+
+      run_speculative_generate_loop(
+        engine_next,
+        mode,
+        m,
+        draft_len,
+        custom_drafter,
+        ctx_tokens ++ emitted,
+        Enum.reverse(emitted) ++ rev_ids,
+        nil,
+        next_tok_id,
+        caches_next.pos,
+        next_rem,
+        caches_next,
+        tapes_next,
+        pos_gpu_by_pos,
+        backend,
+        next_stats
+      )
+    else
+      t_gpu = tok_gpu || Nx.tensor(tok_id, type: :s64) |> Nx.backend_transfer(backend)
+      p_gpu = Map.get(pos_gpu_by_pos, pos_int) || Nx.tensor(pos_int, type: :s64) |> Nx.backend_transfer(backend)
+
+      {next_tok_gpu, caches_next} =
+        do_run_decode_step(engine, t_gpu, p_gpu, pos_int, caches, false, [tok_id])
+
+      next_tok_id = Nx.to_number(next_tok_gpu)
+      next_stats = %{stats | fallback_decode_steps: stats.fallback_decode_steps + 1}
+
+      run_speculative_generate_loop(
+        engine,
+        mode,
+        m,
+        draft_len,
+        custom_drafter,
+        ctx_tokens ++ [next_tok_id],
+        [next_tok_id | rev_ids],
+        next_tok_gpu,
+        next_tok_id,
+        pos_int + 1,
+        remaining - 1,
+        caches_next,
+        tapes,
+        pos_gpu_by_pos,
+        backend,
+        next_stats
+      )
+    end
   end
 
   @doc """

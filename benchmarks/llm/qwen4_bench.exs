@@ -32,7 +32,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
           gpu_memory_limit_gb: :float,
           show_all_tokens: :boolean,
           ple_offload: :boolean,
-          ple_cache_mib: :integer
+          ple_cache_mib: :integer,
+          speculative_mode: :string,
+          draft_len: :integer,
+          tree_nodes: :integer
         ]
       )
 
@@ -49,6 +52,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     profile? = Keyword.get(opts, :profile, false)
     sync_mode = Keyword.get(opts, :sync_mode, "both")
     show_all? = Keyword.get(opts, :show_all_tokens, false)
+    spec_mode = resolve_speculative_mode!(Keyword.get(opts, :speculative_mode, "none"))
+    draft_len = Keyword.get(opts, :draft_len, 7)
+    tree_nodes = Keyword.get(opts, :tree_nodes, 12)
 
     {ple_offload?, ple_cache_mib} =
       Qwen4.resolve_ple_offload_opts!(
@@ -60,6 +66,21 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     if runs < 1, do: raise(ArgumentError, "--runs must be >= 1, got #{runs}")
     if max_seq < 2, do: raise(ArgumentError, "--max-seq must be >= 2, got #{max_seq}")
     if block_layers not in [1, 4], do: raise(ArgumentError, "--block-layers must be 1 or 4")
+
+    if draft_len < 1 or draft_len > 15 do
+      raise ArgumentError, "--draft-len must be in 1..15, got #{draft_len}"
+    end
+
+    if tree_nodes < 2 or tree_nodes > 16 do
+      raise ArgumentError, "--tree-nodes must be in 2..16, got #{tree_nodes}"
+    end
+
+    spec_opts =
+      if spec_mode != :none do
+        [speculative_mode: spec_mode, draft_len: draft_len, tree_nodes: tree_nodes]
+      else
+        []
+      end
 
     sync_modes = resolve_sync_modes!(sync_mode)
 
@@ -123,8 +144,15 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         do: "offloaded (TieredTable, cache=#{ple_cache_mib} MiB)",
         else: "GPU-resident"
 
+    spec_str =
+      case spec_mode do
+        :none -> ""
+        :prompt_lookup -> " | spec=prompt_lookup(K=#{draft_len}, M=#{draft_len + 1})"
+        :tree_lookup -> " | spec=tree_lookup(K=#{draft_len}, M=#{tree_nodes})"
+      end
+
     IO.puts(
-      "Block layers  : #{block_layers} | max_seq=#{max_seq} | gen_tokens=#{gen_tokens} | runs=#{runs} | PLE=#{ple_mode_str}"
+      "Block layers  : #{block_layers} | max_seq=#{max_seq} | gen_tokens=#{gen_tokens} | runs=#{runs} | PLE=#{ple_mode_str}#{spec_str}"
     )
 
     load_opts =
@@ -190,17 +218,33 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
             "LM=#{audit.lm_head.cmds} cmds/#{audit.lm_head.jit_count} jit)"
         )
 
-        # 2. Compile engine
+        # 2. Compile engine (add +32 KV headroom when speculative mode is active)
+        effective_max_seq = if spec_mode != :none, do: max_seq + 32, else: max_seq
+
         engine =
-          Qwen4.compile_engine(model, max_seq,
+          Qwen4.compile_engine(model, effective_max_seq,
             block_layers: block_layers,
             prefill_lens: if(parity? or profile?, do: [], else: prompt_lens)
           )
+
+        engine =
+          if spec_mode != :none do
+            spec_m = if spec_mode == :prompt_lookup, do: draft_len + 1, else: tree_nodes
+            {_sp, eng} = Qwen4.ensure_speculative_compiled(engine, spec_m)
+            eng
+          else
+            engine
+          end
 
         IO.puts("Compile time  : #{fmt1(engine.compile_ms)} ms")
 
         # 3. Runtime zero-alloc donation verification across all 40 layers
         verify_zero_alloc_layers!(engine)
+
+        if spec_mode != :none do
+          spec_m = if spec_mode == :prompt_lookup, do: draft_len + 1, else: tree_nodes
+          verify_zero_alloc_speculative_layers!(engine, spec_m)
+        end
 
         m4_info_before = Metal4Plan.bridge_info()
         fb_before = fetch_fallback_count!(m4_info_before)
@@ -213,7 +257,16 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
             run_profile(engine, max_seq)
 
           true ->
-            run_benchmarks(engine, decoder, prompt_lens, gen_tokens, runs, sync_modes, show_all?)
+            run_benchmarks(
+              engine,
+              decoder,
+              prompt_lens,
+              gen_tokens,
+              runs,
+              sync_modes,
+              show_all?,
+              spec_opts
+            )
         end
 
         m4_info_after = Metal4Plan.bridge_info()
@@ -304,6 +357,128 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     IO.puts(
       "Runtime alloc : PASS (0 GPU buffer allocations across all #{cfg.num_hidden_layers} layers, block_layers=#{engine.block_layers})"
     )
+  end
+
+  @doc false
+  def verify_zero_alloc_speculative_layers!(engine, m) when is_integer(m) and m >= 2 do
+    backend = {DarkFlameMaster.Backend, device: :gpu}
+    cfg = engine.model.config
+    {sp, engine} = Qwen4.ensure_speculative_compiled(engine, m)
+    caches = Qwen4.init_caches(cfg, engine.max_seq, backend: backend)
+    tapes = Qwen4.init_spec_tapes(cfg, m, backend: backend)
+
+    tokens_m = for i <- 0..(m - 1), do: rem(i + 1, cfg.vocab_size)
+    parents_m = [-1 | Enum.map(1..(m - 1), &(&1 - 1))]
+    depths_m = Enum.to_list(0..(m - 1))
+    masks_m = for i <- 0..(m - 1), do: Bitwise.bsl(1, i + 1) - 1
+    warm_pos = 0
+
+    ids_gpu = Nx.tensor([tokens_m], type: :s64) |> Nx.backend_transfer(backend)
+    parents_gpu = Nx.tensor(parents_m, type: :s32) |> Nx.backend_transfer(backend)
+    pd_gpu = Nx.tensor([warm_pos | depths_m], type: :s32) |> Nx.backend_transfer(backend)
+    tm_gpu = Nx.tensor(masks_m, type: :u32) |> Nx.backend_transfer(backend)
+    pl_gpu = Nx.tensor([2, 0, 1 | List.duplicate(0, m - 2)], type: :s32) |> Nx.backend_transfer(backend)
+
+    # Warm one verify + commit pass to stabilize scratch arena
+    h0 = sp.embed_ver_fn.(ids_gpu, Nx.donatable(tapes.h_buf), engine.model.embed)
+
+    {hf, c_ver, t_ver} =
+      Qwen4.run_verify_layers(
+        engine,
+        sp,
+        h0,
+        ids_gpu,
+        parents_gpu,
+        pd_gpu,
+        tm_gpu,
+        caches,
+        tapes,
+        tokens_m,
+        parents_m
+      )
+
+    toks_g =
+      sp.lm_ver_fn.(
+        hf,
+        Nx.donatable(t_ver.target_toks_buf),
+        engine.model.final_hc,
+        engine.model.lm_head
+      )
+
+    c_cm =
+      Qwen4.run_commit_layers(
+        engine,
+        sp,
+        ids_gpu,
+        pd_gpu,
+        pl_gpu,
+        c_ver,
+        t_ver,
+        Enum.take(tokens_m, 2)
+      )
+
+    t_cm = %{t_ver | target_toks_buf: toks_g}
+    :ok = GPU.sync()
+
+    # Measure alloc_seq delta across full embed + verify + lm_head + commit
+    {:ok, m0} = GPU.memory_info()
+    h1 = sp.embed_ver_fn.(ids_gpu, Nx.donatable(t_cm.h_buf), engine.model.embed)
+
+    {hf1, c_ver1, t_ver1} =
+      Qwen4.run_verify_layers(
+        engine,
+        sp,
+        h1,
+        ids_gpu,
+        parents_gpu,
+        pd_gpu,
+        tm_gpu,
+        c_cm,
+        t_cm,
+        tokens_m,
+        parents_m
+      )
+
+    _toks_g1 =
+      sp.lm_ver_fn.(
+        hf1,
+        Nx.donatable(t_ver1.target_toks_buf),
+        engine.model.final_hc,
+        engine.model.lm_head
+      )
+
+    _c_cm1 =
+      Qwen4.run_commit_layers(
+        engine,
+        sp,
+        ids_gpu,
+        pd_gpu,
+        pl_gpu,
+        c_ver1,
+        t_ver1,
+        Enum.take(tokens_m, 2)
+      )
+
+    :ok = GPU.sync()
+    {:ok, m1} = GPU.memory_info()
+    alloc_delta = m1.alloc_seq - m0.alloc_seq
+
+    if alloc_delta != 0 do
+      raise "speculative zero-alloc check failed: expected 0 GPU allocs across #{cfg.num_hidden_layers}L verify+commit (M=#{m}), got #{alloc_delta}"
+    end
+
+    IO.puts(
+      "Spec alloc    : PASS (0 GPU buffer allocations across #{cfg.num_hidden_layers}L verify+commit, M=#{m})"
+    )
+  end
+
+  defp resolve_speculative_mode!("none"), do: :none
+  defp resolve_speculative_mode!("prompt_lookup"), do: :prompt_lookup
+  defp resolve_speculative_mode!("tree_lookup"), do: :tree_lookup
+
+  defp resolve_speculative_mode!(other) do
+    raise ArgumentError,
+          "--speculative-mode must be none, prompt_lookup, or tree_lookup, got #{inspect(other)}"
   end
 
   @parity_probe_keys [
@@ -925,8 +1100,18 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       end)
   end
 
-  defp run_benchmarks(engine, decoder, prompt_lens, gen_tokens, runs, sync_modes, show_all?) do
+  defp run_benchmarks(
+         engine,
+         decoder,
+         prompt_lens,
+         gen_tokens,
+         runs,
+         sync_modes,
+         show_all?,
+         spec_opts
+       ) do
     vocab_size = engine.model.config.vocab_size
+    spec_mode = Keyword.get(spec_opts, :speculative_mode, :none)
 
     # Warmup every prompt length + short decode
     engine =
@@ -938,7 +1123,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
 
     warm_p = default_prompt_ids(hd(prompt_lens), vocab_size)
     warm_gen = min(4, max(1, engine.max_seq - length(warm_p) + 1))
-    {_res, engine} = Qwen4.generate(engine, warm_p, warm_gen, sync_mode: :streaming)
+
+    {_res, engine} =
+      Qwen4.generate(engine, warm_p, warm_gen, Keyword.merge([sync_mode: :streaming], spec_opts))
     :ok = GPU.sync()
     :erlang.garbage_collect(self())
     :ok = GPU.free_pooled_memory()
@@ -979,17 +1166,27 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       dec_plen = hd(prompt_lens)
       dec_prompt = default_prompt_ids(dec_plen, vocab_size)
 
-      modes = resolve_sync_modes!(sync_modes)
+      modes =
+        if spec_mode != :none do
+          [:streaming]
+        else
+          resolve_sync_modes!(sync_modes)
+        end
 
       {mode_tokens, _eng_final} =
         Enum.map_reduce(modes, engine, fn mode, eng_acc ->
-          label = if mode == :streaming, do: "streaming/0-step", else: "pipelined/1-step"
+          label =
+            cond do
+              spec_mode != :none -> "speculative/#{spec_mode}"
+              mode == :streaming -> "streaming/0-step"
+              true -> "pipelined/1-step"
+            end
 
           {results, eng_next} =
             Enum.map_reduce(1..runs, eng_acc, fn _, e ->
               :erlang.garbage_collect(self())
               :ok = GPU.free_pooled_memory()
-              Qwen4.generate(e, dec_prompt, gen_tokens, sync_mode: mode)
+              Qwen4.generate(e, dec_prompt, gen_tokens, Keyword.merge([sync_mode: mode], spec_opts))
             end)
 
           dec_ms_list = Enum.map(results, & &1.decode_ms)
@@ -1005,6 +1202,18 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
             "Decode tg#{gen_tokens} (#{label}) : median=#{fmt2(med_tps)} tok/s (mean=#{fmt2(mean_tps)} tok/s, " <>
               "#{fmt2(ms_per_tok)} ms/tok) | eff_bw=#{fmt1(bw_active)} GB/s"
           )
+
+          if spec_mode != :none do
+            r0 = hd(results)
+            ms_per_step = med_ms / max(r0.total_steps, 1)
+
+            IO.puts(
+              "Spec stats    : spec_steps=#{r0.spec_steps} fallback_steps=#{r0.fallback_decode_steps} | " <>
+                "avg_accepted=#{fmt2(r0.avg_accepted)} tok/step (spec=#{fmt2(r0.spec_avg_accepted)}) | " <>
+                "accept_rate=#{fmt1(r0.accept_rate * 100.0)}% | #{fmt2(ms_per_step)} ms/step | " <>
+                "layer_allocs=#{r0.spec_layer_alloc_delta}"
+            )
+          end
 
           toks = hd(results).token_ids
 
