@@ -1945,3 +1945,146 @@ kernel void dfm_m4_flash_decode_gqa_combine_##SFX(                              
 DEFINE_FLASH_DECODE_GQA(bf16, bfloat)
 DEFINE_FLASH_DECODE_GQA(f16,  half)
 DEFINE_FLASH_DECODE_GQA(f32,  float)
+
+/* =========================================================================
+ * In-Place Alias-Safe KV Cache Path Compaction (accept_len <= max_tree <= 32)
+ * ========================================================================= */
+
+template <typename T>
+static inline void dfm_kv_compact_path_impl(
+    const device uchar *pos_buf,
+    const device uchar *path_buf,
+    const device uchar *len_buf,
+    device T *k_cache,
+    device T *v_cache,
+    constant KvCompactPathParams &p,
+    threadgroup uint *sm_src_t,
+    threadgroup uint *sm_dst_t,
+    threadgroup uint *sm_n_moves,
+    threadgroup T *sm_vals,
+    uint3 tgid,
+    uint tid
+) {
+    uint B = p.B;
+    uint H_kv = p.H_kv;
+    uint C = p.capacity;
+    uint D = p.D;
+    uint max_tree = p.max_tree;
+    uint fl = p.flags;
+    bool kv_bshd = (fl & (1u << 0)) != 0u;
+    bool has_v = (fl & (1u << 1)) != 0u;
+    bool has_pos_buf = (fl & (1u << 2)) != 0u;
+    bool pos_is_s32 = (fl & (1u << 3)) != 0u;
+    bool has_len_buf = (fl & (1u << 4)) != 0u;
+    bool len_is_s32 = (fl & (1u << 5)) != 0u;
+    bool path_is_u32 = (fl & (1u << 6)) != 0u;
+    bool path_is_s64 = (fl & (1u << 7)) != 0u;
+
+    uint bh = B * H_kv;
+    uint gy = tgid.y;
+    bool is_v = (gy >= bh);
+    if (is_v && !has_v) return;
+    uint row = is_v ? (gy - bh) : gy;
+    if (row >= bh) return;
+    uint b = row / H_kv;
+    uint h = row % H_kv;
+    uint d = tgid.x * 128u + tid;
+
+    if (tid < 32u) {
+        long base_pos = has_pos_buf
+            ? (pos_is_s32 ? long(*reinterpret_cast<const device int *>(pos_buf))
+                          : *reinterpret_cast<const device long *>(pos_buf))
+            : long(p.pos_static);
+        long acc_raw = has_len_buf
+            ? (len_is_s32 ? long(*reinterpret_cast<const device int *>(len_buf))
+                          : *reinterpret_cast<const device long *>(len_buf))
+            : long(p.accept_static);
+        uint accept_len = (acc_raw <= 0) ? 0u : uint(min(acc_raw, long(max_tree)));
+        long c_lim = long(C);
+        bool mv = false;
+        uint st = 0u;
+        uint dt = 0u;
+        if (tid < accept_len && base_pos >= 0 && base_pos < c_lim) {
+            long dst_l = base_pos + long(tid);
+            long idx_l = 0;
+            bool idx_ok = true;
+            if (path_is_u32) {
+                idx_l = long(reinterpret_cast<const device uint *>(path_buf)[tid]);
+            } else if (path_is_s64) {
+                idx_l = reinterpret_cast<const device long *>(path_buf)[tid];
+                if (idx_l < 0) idx_ok = false;
+            } else {
+                int raw_s = reinterpret_cast<const device int *>(path_buf)[tid];
+                if (raw_s < 0) idx_ok = false;
+                idx_l = long(raw_s);
+            }
+            if (idx_ok && dst_l < c_lim && idx_l < long(max_tree)) {
+                long src_l = base_pos + idx_l;
+                if (src_l < c_lim) {
+                    st = uint(src_l);
+                    dt = uint(dst_l);
+                    mv = (st != dt);
+                }
+            }
+        }
+        uint mv_u = mv ? 1u : 0u;
+        uint dst_k = simd_prefix_exclusive_sum(mv_u);
+        uint total_m = simd_sum(mv_u);
+        if (mv) {
+            sm_src_t[dst_k] = st;
+            sm_dst_t[dst_k] = dt;
+        }
+        if (tid == 0u) {
+            sm_n_moves[0] = total_m;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_moves = sm_n_moves[0];
+    if (n_moves == 0u || d >= D) return;
+
+    device T *cache = is_v ? v_cache : k_cache;
+    ulong base_off;
+    ulong t_stride;
+    if (kv_bshd) {
+        base_off = (ulong(b) * C * H_kv + ulong(h)) * D + ulong(d);
+        t_stride = ulong(H_kv) * D;
+    } else {
+        base_off = (ulong(b) * H_kv + h) * C * D + ulong(d);
+        t_stride = ulong(D);
+    }
+
+    /* Buffer every moved source before writing any destination so arbitrary permutations are safe. */
+    for (uint k = 0u; k < n_moves; k++) {
+        sm_vals[k * 128u + tid] = cache[base_off + ulong(sm_src_t[k]) * t_stride];
+    }
+    /* Each thread exclusively owns column (is_v, b, h, d), so no extra barrier is needed. */
+    for (uint k = 0u; k < n_moves; k++) {
+        cache[base_off + ulong(sm_dst_t[k]) * t_stride] = sm_vals[k * 128u + tid];
+    }
+}
+
+#define DEFINE_KV_COMPACT_PATH(SFX, T)                                                    \
+kernel void dfm_m4_kv_compact_path_##SFX(                                                 \
+    const device uchar *pos_buf [[buffer(0)]],                                            \
+    const device uchar *path_buf [[buffer(1)]],                                           \
+    const device uchar *len_buf [[buffer(2)]],                                            \
+    device T *k_cache [[buffer(3)]],                                                      \
+    device T *v_cache [[buffer(4)]],                                                      \
+    constant KvCompactPathParams &p [[buffer(5)]],                                        \
+    uint3 tgid [[threadgroup_position_in_grid]],                                          \
+    uint tid [[thread_index_in_threadgroup]]                                              \
+) {                                                                                       \
+    threadgroup uint sm_src_t[32];                                                        \
+    threadgroup uint sm_dst_t[32];                                                        \
+    threadgroup uint sm_n_moves[1];                                                       \
+    threadgroup T sm_vals[32 * 128];                                                      \
+    dfm_kv_compact_path_impl<T>(                                                          \
+        pos_buf, path_buf, len_buf, k_cache, v_cache, p,                                  \
+        sm_src_t, sm_dst_t, sm_n_moves, sm_vals, tgid, tid                                \
+    );                                                                                    \
+}
+
+DEFINE_KV_COMPACT_PATH(bf16, bfloat)
+DEFINE_KV_COMPACT_PATH(f16,  half)
+DEFINE_KV_COMPACT_PATH(f32,  float)

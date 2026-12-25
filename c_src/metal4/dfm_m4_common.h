@@ -623,6 +623,19 @@ struct QmmSwigluAuxParams {
     uint pad0;
 };
 
+struct KvCompactPathParams {
+    uint B;
+    uint H_kv;
+    uint capacity;       /* C >= 1 */
+    uint D;              /* D >= 1 */
+    uint max_tree;       /* 1 <= max_tree <= 32 */
+    uint pos_static;     /* used when !HAS_POS_BUF */
+    uint accept_static;  /* used when !HAS_LEN_BUF */
+    uint flags;          /* bit0:KV_BSHD, bit1:HAS_V_CACHE, bit2:HAS_POS_BUF,
+                            bit3:POS_IS_S32, bit4:HAS_LEN_BUF, bit5:LEN_IS_S32,
+                            bit6:PATH_IS_U32, bit7:PATH_IS_S64 */
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)

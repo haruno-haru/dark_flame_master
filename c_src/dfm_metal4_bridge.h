@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            16u
+#define DFM_M4_BRIDGE_ABI            17u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -322,7 +322,12 @@ typedef enum {
     DFM_M4_K_QMM_W4_GEMV_G64_SWIGLU_AUX_BF16 = 204,
     DFM_M4_K_QMM_W4_GEMV_G64_SWIGLU_AUX_F16 = 205,
 
-    DFM_M4_KERNEL_COUNT = 206
+    /* In-place alias-safe KV cache path compaction */
+    DFM_M4_K_KV_COMPACT_PATH_BF16 = 206,
+    DFM_M4_K_KV_COMPACT_PATH_F16 = 207,
+    DFM_M4_K_KV_COMPACT_PATH_F32 = 208,
+
+    DFM_M4_KERNEL_COUNT = 209
 } DfmM4KernelId;
 
 typedef struct {

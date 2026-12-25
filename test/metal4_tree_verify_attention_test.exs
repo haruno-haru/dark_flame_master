@@ -747,5 +747,341 @@ defmodule DarkFlameMaster.Metal4TreeVerifyAttentionTest do
         assert_allclose(gpu_blk, ref_blk, {:bf, 16})
       end
     end
+
+    test "compact_kv_path lowers to :kv_compact_path and encodes dual and single caches" do
+      {graph_dual, _} =
+        Dynamic.build_graph(
+          fn kc, vc, path, pos, len ->
+            Attention.compact_kv_path(kc, vc, pos, path, len, kv_layout: :bhsd)
+          end,
+          [
+            Nx.donatable(Nx.template({1, 2, 64, 128}, :bf16)),
+            Nx.donatable(Nx.template({1, 2, 64, 128}, :bf16)),
+            Nx.template({16}, :s32),
+            Nx.template({}, :s64),
+            Nx.template({}, :s32)
+          ],
+          Dynamic.normalize_opts!(device: :gpu)
+        )
+
+      {:ok, plan_dual} = Metal4Plan.compile(graph_dual)
+      assert {:ok, bin_dual, 0} = Metal4Plan.encode(plan_dual, {})
+      assert plan_kernel_ids(bin_dual) == [69, 69, 206]
+
+      {graph_raw, _} =
+        Dynamic.build_graph(
+          fn rc, path ->
+            Attention.compact_kv_path(rc, nil, 16, path, 5)
+          end,
+          [
+            Nx.donatable(Nx.template({1, 64, 256}, :f16)),
+            Nx.template({8}, :u32)
+          ],
+          Dynamic.normalize_opts!(device: :gpu)
+        )
+
+      {:ok, plan_raw} = Metal4Plan.compile(graph_raw)
+      assert {:ok, bin_raw, 0} = Metal4Plan.encode(plan_raw, {})
+      assert plan_kernel_ids(bin_raw) == [69, 207]
+
+      # Static accept_len == 0 emits only the state init copy (0 compaction kernel dispatch)
+      {graph_zero, _} =
+        Dynamic.build_graph(
+          fn rc, path ->
+            Attention.compact_kv_path(rc, nil, 8, path, 0)
+          end,
+          [
+            Nx.donatable(Nx.template({1, 64, 128}, :f32)),
+            Nx.template({8}, :s64)
+          ],
+          Dynamic.normalize_opts!(device: :gpu)
+        )
+
+      {:ok, plan_zero} = Metal4Plan.compile(graph_zero)
+      assert {:ok, bin_zero, 0} = Metal4Plan.encode(plan_zero, {})
+      assert plan_kernel_ids(bin_zero) == [69]
+    end
+
+    @tag :gpu
+    test "compact_kv_path is alias-safe across permutations, layouts, dtypes, and OOB indices with zero runtime GPU allocs" do
+      if metal4_enabled?() do
+        cases = [
+          {:bf16, :bhsd, {1, 2, 48, 256}, :s32, 12, [7, 6, 5, 4, 3, 2, 1, 0], 8, true},
+          {:f16, :bshd, {2, 40, 2, 192}, :u32, 10, [5, 1, 7, 0, 6, 2, 4, 3], 6, true},
+          {:f32, :bhsd, {1, 2, 32, 64}, :s64, 8, [6, 6, 2, 2, 0, 1, 3, 4], 4, true},
+          # Identity path exercises early-exit zero-move fast path
+          {:bf16, :bhsd, {1, 2, 32, 128}, :s32, 4, [0, 1, 2, 3, 4, 5, 6, 7], 5, true},
+          # accept_len == 0 dynamic no-op
+          {:bf16, :bhsd, {1, 2, 32, 128}, :s32, 4, [7, 6, 5, 4, 3, 2, 1, 0], 0, true},
+          # OOB path entries (-1, 99) and base_pos + path[j] >= C safely no-op without clobbering
+          {:f16, :bhsd, {1, 2, 20, 128}, :s32, 16, [-1, 2, 99, 5, 0, 1, 2, 3], 6, true},
+          # Non-donated dual cache preserves input tensors untouched
+          {:bf16, :bhsd, {1, 2, 32, 128}, :s32, 6, [3, 0, 5, 1, 4, 2, 7, 6], 6, false}
+        ]
+
+        for {dtype, kv_layout, shape, path_type, base_pos, path_list, accept_len, donate?} <-
+              cases do
+          kc = det_tensor(shape, dtype, 801 + base_pos)
+          vc = det_tensor(shape, dtype, 851 + base_pos)
+          path_t = Nx.tensor(path_list, type: path_type, backend: Nx.BinaryBackend)
+          pos_t = Nx.tensor(base_pos, type: :s64, backend: Nx.BinaryBackend)
+          len_t = Nx.tensor(accept_len, type: :s32, backend: Nx.BinaryBackend)
+
+          {ref_k, ref_v} =
+            Attention.compact_kv_path(kc, vc, pos_t, path_t, len_t, kv_layout: kv_layout)
+
+          k_tmpl = if donate?, do: Nx.donatable(Nx.to_template(kc)), else: Nx.to_template(kc)
+          v_tmpl = if donate?, do: Nx.donatable(Nx.to_template(vc)), else: Nx.to_template(vc)
+
+          fn_m4 =
+            compile_m4(
+              fn k_in, v_in, p_in, pos_in, len_in ->
+                Attention.compact_kv_path(k_in, v_in, pos_in, p_in, len_in, kv_layout: kv_layout)
+              end,
+              [
+                k_tmpl,
+                v_tmpl,
+                Nx.to_template(path_t),
+                Nx.to_template(pos_t),
+                Nx.to_template(len_t)
+              ]
+            )
+
+          k_gpu = to_gpu(kc)
+          v_gpu = to_gpu(vc)
+          p_gpu = to_gpu(path_t)
+          pos_gpu = to_gpu(pos_t)
+          len_gpu = to_gpu(len_t)
+
+          {k_arg, v_arg} =
+            if donate?,
+              do: {Nx.donatable(k_gpu), Nx.donatable(v_gpu)},
+              else: {k_gpu, v_gpu}
+
+          :erlang.garbage_collect(self())
+          info0 = GPU.metal4_bridge_info()
+          {:ok, mem0} = GPU.memory_info()
+          {out_k, out_v} = fn_m4.(k_arg, v_arg, p_gpu, pos_gpu, len_gpu)
+          {:ok, mem1} = GPU.memory_info()
+          info1 = GPU.metal4_bridge_info()
+          _ = {p_gpu, pos_gpu, len_gpu}
+
+          assert info1.fallback_count == info0.fallback_count
+          assert info1.exec_count > info0.exec_count
+
+          if donate? do
+            assert info1.dispatch_count - info0.dispatch_count == 1
+            assert mem1.live_bytes == mem0.live_bytes
+            assert mem1.alloc_seq == mem0.alloc_seq
+          end
+
+          assert to_host_f32(out_k) == to_host_f32(ref_k)
+          assert to_host_f32(out_v) == to_host_f32(ref_v)
+        end
+
+        # Single-tensor rank-3 raw_k cache compaction (v_cache = nil, static base_pos & accept_len)
+        raw_c = det_tensor({1, 32, 256}, :bf16, 899)
+        path_u32 = Nx.tensor([5, 3, 1, 0, 7, 6, 4, 2], type: :u32, backend: Nx.BinaryBackend)
+        ref_raw = Attention.compact_kv_path(raw_c, nil, 8, path_u32, 5)
+
+        fn_raw =
+          compile_m4(
+            fn rc, p -> Attention.compact_kv_path(rc, nil, 8, p, 5) end,
+            [Nx.donatable(Nx.to_template(raw_c)), Nx.to_template(path_u32)]
+          )
+
+        rc_gpu = to_gpu(raw_c)
+        p_gpu = to_gpu(path_u32)
+        :erlang.garbage_collect(self())
+        info0 = GPU.metal4_bridge_info()
+        {:ok, mem0} = GPU.memory_info()
+        out_raw = fn_raw.(Nx.donatable(rc_gpu), p_gpu)
+        {:ok, mem1} = GPU.memory_info()
+        info1 = GPU.metal4_bridge_info()
+        _ = p_gpu
+
+        assert info1.fallback_count == info0.fallback_count
+        assert info1.dispatch_count - info0.dispatch_count == 1
+        assert mem1.live_bytes == mem0.live_bytes
+        assert mem1.alloc_seq == mem0.alloc_seq
+        assert to_host_f32(out_raw) == to_host_f32(ref_raw)
+      end
+    end
+
+    @tag :gpu
+    test "end-to-end 16-node tree verify + compact_kv_path matches sequential causal KV cache on every root-to-leaf branch" do
+      if metal4_enabled?() do
+        tree = sample_tree_16()
+        {b, h_q, h_kv, d, cap, prefix_len, rot} = {1, 8, 2, 256, 64, 16, 128}
+        dtype = :bf16
+
+        q_pref = det_tensor({b, prefix_len, h_q, d}, dtype, 901)
+        k_pref = det_tensor({b, prefix_len, h_kv, d}, dtype, 902)
+        v_pref = det_tensor({b, prefix_len, h_kv, d}, dtype, 903)
+        q_tree = det_tensor({b, 16, h_q, d}, dtype, 904)
+        k_tree = det_tensor({b, 16, h_kv, d}, dtype, 905)
+        v_tree = det_tensor({b, 16, h_kv, d}, dtype, 906)
+        q_gam = det_tensor({d}, dtype, 907, 0.2) |> Nx.add(Nx.tensor(1.0, type: dtype))
+        k_gam = det_tensor({d}, dtype, 908, 0.2) |> Nx.add(Nx.tensor(1.0, type: dtype))
+        kc0 = Nx.broadcast(Nx.tensor(0.0, type: dtype), {b, h_kv, cap, d})
+        vc0 = Nx.broadcast(Nx.tensor(0.0, type: dtype), {b, h_kv, cap, d})
+
+        {_qp, kc_pref, vc_pref} =
+          Attention.qkv_post_ex(q_pref, k_pref, v_pref, kc0, vc0,
+            q_gamma: q_gam,
+            k_gamma: k_gam,
+            pos: 0,
+            rotary_dim: rot,
+            q_layout: :bshd,
+            kv_layout: :bhsd
+          )
+
+        pos_depths = Nx.tensor([prefix_len | tree.depths], type: :s64, backend: Nx.BinaryBackend)
+        pos_s = Nx.tensor(prefix_len, type: :s64, backend: Nx.BinaryBackend)
+        tmask_t = Nx.tensor(tree.masks, type: :u32, backend: Nx.BinaryBackend)
+
+        fn_verify =
+          compile_m4(
+            fn qt, kt, vt, kc, vc, qg, kg, pd, ps, tm ->
+              {qo, kc1, vc1} =
+                Attention.qkv_post_ex(qt, kt, vt, kc, vc,
+                  q_gamma: qg,
+                  k_gamma: kg,
+                  pos: pd,
+                  rotary_dim: rot,
+                  q_layout: :bshd,
+                  kv_layout: :bhsd
+                )
+
+              out =
+                Attention.flash_gqa(qo, kc1, vc1, ps, nil,
+                  tree_mask: tm,
+                  q_layout: :bshd,
+                  kv_layout: :bhsd
+                )
+
+              {out, kc1, vc1}
+            end,
+            [
+              Nx.to_template(q_tree),
+              Nx.to_template(k_tree),
+              Nx.to_template(v_tree),
+              Nx.donatable(Nx.to_template(kc_pref)),
+              Nx.donatable(Nx.to_template(vc_pref)),
+              Nx.to_template(q_gam),
+              Nx.to_template(k_gam),
+              Nx.to_template(pos_depths),
+              Nx.to_template(pos_s),
+              Nx.to_template(tmask_t)
+            ]
+          )
+
+        fn_compact =
+          compile_m4(
+            fn kc, vc, ps, path, len ->
+              Attention.compact_kv_path(kc, vc, ps, path, len, kv_layout: :bhsd)
+            end,
+            [
+              Nx.donatable(Nx.to_template(kc_pref)),
+              Nx.donatable(Nx.to_template(vc_pref)),
+              Nx.to_template(pos_s),
+              Nx.template({16}, :s32),
+              Nx.template({}, :s32)
+            ]
+          )
+
+        {out_tree, kc_tree, vc_tree} =
+          fn_verify.(
+            to_gpu(q_tree),
+            to_gpu(k_tree),
+            to_gpu(v_tree),
+            Nx.donatable(to_gpu(kc_pref)),
+            Nx.donatable(to_gpu(vc_pref)),
+            to_gpu(q_gam),
+            to_gpu(k_gam),
+            to_gpu(pos_depths),
+            to_gpu(pos_s),
+            to_gpu(tmask_t)
+          )
+
+        kc_tree_host = Nx.backend_copy(kc_tree, Nx.BinaryBackend)
+        vc_tree_host = Nx.backend_copy(vc_tree, Nx.BinaryBackend)
+        out_tree_host = Nx.backend_copy(out_tree, Nx.BinaryBackend)
+
+        # Verify every root-to-leaf branch produces identical attention output AND compacted KV cache
+        leaf_paths =
+          for i <- 0..15, not Enum.member?(tree.parents, i) do
+            Enum.at(tree.paths, i)
+          end
+
+        for path <- leaf_paths do
+          acc_len = length(path)
+          padded = path ++ List.duplicate(0, 16 - acc_len)
+          path_t = Nx.tensor(padded, type: :s32, backend: Nx.BinaryBackend)
+          len_t = Nx.tensor(acc_len, type: :s32, backend: Nx.BinaryBackend)
+
+          {kc_comp, vc_comp} =
+            fn_compact.(
+              Nx.donatable(to_gpu(kc_tree_host)),
+              Nx.donatable(to_gpu(vc_tree_host)),
+              to_gpu(pos_s),
+              to_gpu(path_t),
+              to_gpu(len_t)
+            )
+
+          {kc_seq, vc_seq} =
+            Enum.reduce(Enum.with_index(path), {kc_pref, vc_pref}, fn {node_idx, depth},
+                                                                      {kc_acc, vc_acc} ->
+              q_tok = Nx.slice(q_tree, [0, node_idx, 0, 0], [b, 1, h_q, d])
+              k_tok = Nx.slice(k_tree, [0, node_idx, 0, 0], [b, 1, h_kv, d])
+              v_tok = Nx.slice(v_tree, [0, node_idx, 0, 0], [b, 1, h_kv, d])
+
+              {q_step, kc_next, vc_next} =
+                Attention.qkv_post_ex(q_tok, k_tok, v_tok, kc_acc, vc_acc,
+                  q_gamma: q_gam,
+                  k_gamma: k_gam,
+                  pos: prefix_len + depth,
+                  rotary_dim: rot,
+                  q_layout: :bshd,
+                  kv_layout: :bhsd
+                )
+
+              out_step =
+                Attention.flash_gqa(q_step, kc_next, vc_next, prefix_len + depth, nil,
+                  q_layout: :bshd,
+                  kv_layout: :bhsd
+                )
+
+              out_node = Nx.slice(out_tree_host, [0, node_idx, 0, 0], [b, 1, h_q, d])
+              assert_allclose(out_node, out_step, {:bf, 16})
+              {kc_next, vc_next}
+            end)
+
+          vis_len = prefix_len + acc_len
+
+          assert_allclose(
+            Nx.slice(Nx.backend_copy(kc_comp, Nx.BinaryBackend), [0, 0, 0, 0], [
+              b,
+              h_kv,
+              vis_len,
+              d
+            ]),
+            Nx.slice(kc_seq, [0, 0, 0, 0], [b, h_kv, vis_len, d]),
+            {:bf, 16}
+          )
+
+          assert_allclose(
+            Nx.slice(Nx.backend_copy(vc_comp, Nx.BinaryBackend), [0, 0, 0, 0], [
+              b,
+              h_kv,
+              vis_len,
+              d
+            ]),
+            Nx.slice(vc_seq, [0, 0, 0, 0], [b, h_kv, vis_len, d]),
+            {:bf, 16}
+          )
+        end
+      end
+    end
   end
 end

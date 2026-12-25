@@ -883,6 +883,126 @@ defmodule DarkFlameMaster.Attention do
     )
   end
 
+  @doc """
+  Compacts an accepted speculative tree branch `path_indices[0..accept_len-1]` in place inside
+  `k_cache` (and optional `v_cache`) starting at `base_pos`:
+  `cache[b, base_pos + j, h, d] = cache[b, base_pos + path[j], h, d]` for `0 <= j < accept_len`.
+
+  All moved source entries are buffered before writing any destination slot so arbitrary index
+  permutations (non-monotonic, reversing, or overlapping) are alias-safe without temporary
+  global buffer allocations. Out-of-bounds `base_pos`, `path_indices[j]`, or `base_pos + j`
+  entries safely no-op.
+
+  Supports rank-4 `{B, H_kv, C, D}` (`:bhsd`, default) or `{B, C, H_kv, D}` (`:bshd`) caches,
+  and rank-3 `{B, C, D}` caches (for single-tensor raw key caches with `v_cache = nil`).
+  Returns `{k_cache_out, v_cache_out}` when `v_cache` is a tensor, or `k_cache_out` when `v_cache` is `nil`.
+
+  ## Options
+
+    * `:kv_layout` - `:bhsd` (default) or `:bshd` for rank-4 caches
+  """
+  deftransform compact_kv_path(k_cache, v_cache, base_pos, path_indices, accept_len, opts \\ []) do
+    do_compact_kv_path(k_cache, v_cache, base_pos, path_indices, accept_len, opts)
+  end
+
+  @doc false
+  def do_compact_kv_path(k_cache, v_cache, base_pos, path_indices, accept_len, opts)
+      when is_list(opts) do
+    unless match?(%Nx.Tensor{}, k_cache) and match?(%Nx.Tensor{}, path_indices) do
+      raise ArgumentError,
+            "Attention.compact_kv_path/6 requires tensor k_cache and path_indices"
+    end
+
+    dtype = k_cache.type
+
+    unless dtype in @float_types do
+      raise ArgumentError,
+            "Attention.compact_kv_path/6 requires :bf16, :f16, or :f32 k_cache, got #{inspect(dtype)}"
+    end
+
+    has_v? = v_cache != nil
+
+    if has_v? do
+      unless match?(%Nx.Tensor{}, v_cache) and v_cache.type == dtype and
+               v_cache.shape == k_cache.shape do
+        raise ArgumentError,
+              "Attention.compact_kv_path/6 v_cache must be nil or match k_cache shape #{inspect(k_cache.shape)} and type #{inspect(dtype)}"
+      end
+    end
+
+    opts = Keyword.validate!(opts, kv_layout: :bhsd)
+    kv_layout = Keyword.fetch!(opts, :kv_layout)
+
+    unless kv_layout in [:bhsd, :bshd] do
+      raise ArgumentError,
+            "Attention.compact_kv_path/6 :kv_layout must be :bhsd or :bshd, got #{inspect(kv_layout)}"
+    end
+
+    {kv_bshd?, seq_axis} =
+      case k_cache.shape do
+        {_b, _s1, _s2, _d} ->
+          if kv_layout == :bshd, do: {true, 1}, else: {false, 2}
+
+        {_b, _cap, _d} ->
+          {true, 1}
+
+        other ->
+          raise ArgumentError,
+                "Attention.compact_kv_path/6 requires rank-3 or rank-4 k_cache, got #{inspect(other)}"
+      end
+
+    unless path_indices.type in [{:s, 32}, {:u, 32}, {:s, 64}] and
+             tuple_size(path_indices.shape) == 1 do
+      raise ArgumentError,
+            "Attention.compact_kv_path/6 path_indices must be 1D :s32/:u32/:s64 tensor, got #{inspect({path_indices.shape, path_indices.type})}"
+    end
+
+    {max_tree} = path_indices.shape
+
+    unless is_integer(max_tree) and max_tree >= 1 and max_tree <= 32 do
+      raise ArgumentError,
+            "Attention.compact_kv_path/6 requires 1 <= max_tree <= 32, got #{inspect(max_tree)}"
+    end
+
+    {pos_static, pos_tensor} = parse_compact_scalar!(base_pos, :base_pos)
+    {accept_static, len_tensor} = parse_compact_accept_len!(accept_len, max_tree)
+
+    args =
+      [k_cache] ++
+        if(has_v?, do: [v_cache], else: []) ++
+        [path_indices] ++
+        if(pos_tensor != nil, do: [pos_tensor], else: []) ++
+        if(len_tensor != nil, do: [len_tensor], else: [])
+
+    attrs = %{
+      kv_bshd?: kv_bshd?,
+      seq_axis: seq_axis,
+      has_v?: has_v?,
+      pos_static: pos_static,
+      has_pos_buf?: pos_tensor != nil,
+      accept_static: accept_static,
+      has_len_buf?: len_tensor != nil
+    }
+
+    {out_tmpl, in_place} =
+      if has_v? do
+        {{Nx.to_template(k_cache), Nx.to_template(v_cache)}, [{0, 0, :strict}, {1, 1, :strict}]}
+      else
+        {Nx.to_template(k_cache), [{0, 0, :strict}]}
+      end
+
+    fallback = build_compact_kv_path_fallback(attrs)
+
+    Builtin.invoke(
+      :kv_compact_path,
+      args,
+      out_tmpl,
+      attrs,
+      in_place: in_place,
+      fallback: fallback
+    )
+  end
+
   ## Argument Validation Helpers
 
   defp parse_q_input_shape!({b, t, p}, num_heads, q_head_stride) do
@@ -1068,6 +1188,30 @@ defmodule DarkFlameMaster.Attention do
   defp parse_select_pos!(pos) do
     raise ArgumentError,
           "Attention.block_sparse_select/5 pos must be a non-negative integer or a scalar :s64/:s32 tensor, got #{inspect(pos)}"
+  end
+
+  defp parse_compact_scalar!(val, _name) when is_integer(val) and val >= 0, do: {val, nil}
+
+  defp parse_compact_scalar!(%Nx.Tensor{shape: {}, type: type} = val, _name)
+       when type in @pos_types,
+       do: {0, val}
+
+  defp parse_compact_scalar!(val, name) do
+    raise ArgumentError,
+          "Attention.compact_kv_path/6 #{name} must be a non-negative integer or a scalar :s64/:s32 tensor, got #{inspect(val)}"
+  end
+
+  defp parse_compact_accept_len!(val, max_tree)
+       when is_integer(val) and val >= 0 and val <= max_tree,
+       do: {val, nil}
+
+  defp parse_compact_accept_len!(%Nx.Tensor{shape: {}, type: type} = val, _max_tree)
+       when type in @pos_types,
+       do: {0, val}
+
+  defp parse_compact_accept_len!(val, max_tree) do
+    raise ArgumentError,
+          "Attention.compact_kv_path/6 accept_len must be an integer in 0..#{max_tree} or a scalar :s64/:s32 tensor, got #{inspect(val)}"
   end
 
   ## Pure-Nx Fallbacks
@@ -1853,6 +1997,67 @@ defmodule DarkFlameMaster.Attention do
         fast_idx,
         sparse_idx
       )
+    end
+  end
+
+  defp build_compact_kv_path_fallback(a) do
+    arity =
+      1 + if(a.has_v?, do: 1, else: 0) + 1 + if(a.has_pos_buf?, do: 1, else: 0) +
+        if(a.has_len_buf?, do: 1, else: 0)
+
+    make_variadic_fn(arity, fn all_args ->
+      [k_cache | rest] = all_args
+      {v_cache, rest} = if a.has_v?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      [path_indices | rest] = rest
+      {pos_t, rest} = if a.has_pos_buf?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      len_t = if a.has_len_buf?, do: hd(rest), else: nil
+
+      compact_kv_path_fallback(k_cache, v_cache, path_indices, pos_t, len_t, a)
+    end)
+  end
+
+  defp compact_kv_path_fallback(k_cache, v_cache, path_indices, pos_t, len_t, a) do
+    cap = elem(k_cache.shape, a.seq_axis)
+    {max_tree} = path_indices.shape
+
+    bp =
+      if pos_t != nil,
+        do: Nx.as_type(pos_t, :s64),
+        else: Nx.tensor(a.pos_static, type: :s64)
+
+    acc =
+      if len_t != nil,
+        do: Nx.clip(Nx.as_type(len_t, :s64), 0, max_tree),
+        else: Nx.clip(Nx.tensor(a.accept_static, type: :s64), 0, max_tree)
+
+    t_grid = Nx.iota({cap}, type: :s64)
+    bp_ok = Nx.logical_and(Nx.greater_equal(bp, 0), Nx.less(bp, cap))
+    bp_safe = Nx.clip(bp, 0, max(cap - 1, 0))
+    j = Nx.subtract(t_grid, bp_safe)
+
+    in_dst_window =
+      Nx.logical_and(
+        bp_ok,
+        Nx.logical_and(Nx.greater_equal(j, 0), Nx.less(j, acc))
+      )
+
+    j_safe = Nx.clip(j, 0, max_tree - 1)
+    p_s64 = Nx.as_type(path_indices, :s64)
+    idx_for_t = Nx.take(p_s64, j_safe)
+    idx_valid = Nx.logical_and(Nx.greater_equal(idx_for_t, 0), Nx.less(idx_for_t, max_tree))
+    idx_safe = Nx.clip(idx_for_t, 0, max_tree - 1)
+    src_raw = Nx.add(bp_safe, idx_safe)
+    src_valid = Nx.logical_and(Nx.greater_equal(src_raw, 0), Nx.less(src_raw, cap))
+    take_move = Nx.logical_and(in_dst_window, Nx.logical_and(idx_valid, src_valid))
+    final_src = Nx.select(take_move, src_raw, t_grid)
+
+    k_out = Nx.take(k_cache, final_src, axis: a.seq_axis)
+
+    if a.has_v? do
+      v_out = Nx.take(v_cache, final_src, axis: a.seq_axis)
+      {k_out, v_out}
+    else
+      k_out
     end
   end
 

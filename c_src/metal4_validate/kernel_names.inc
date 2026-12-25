@@ -258,7 +258,12 @@ static const char *const kKernelNames[] = {
     "dfm_m4_qmm_w4_gemv_g64_narrow_bf16",
     "dfm_m4_qmm_w4_gemv_g64_narrow_f16",
     "dfm_m4_qmm_w4_gemv_g64_swiglu_aux_bf16",
-    "dfm_m4_qmm_w4_gemv_g64_swiglu_aux_f16"
+    "dfm_m4_qmm_w4_gemv_g64_swiglu_aux_f16",
+
+    /* 206..208: In-place alias-safe KV cache path compaction */
+    "dfm_m4_kv_compact_path_bf16",
+    "dfm_m4_kv_compact_path_f16",
+    "dfm_m4_kv_compact_path_f32"
 };
 
 _Static_assert(
@@ -475,6 +480,10 @@ typedef struct {
     uint32_t N_main, N_aux, K, w_rows, gate_off, up_off, flags, pad0;
 } M4QmmSwigluAuxParams;
 
+typedef struct {
+    uint32_t B, H_kv, capacity, D, max_tree, pos_static, accept_static, flags;
+} M4KvCompactPathParams;
+
 _Static_assert(sizeof(M4QmmParams) == 32, "M4QmmParams size mismatch");
 _Static_assert(sizeof(M4GemmParams) == 32, "M4GemmParams size mismatch");
 _Static_assert(sizeof(M4RmsNormParams) == 32, "M4RmsNormParams size mismatch");
@@ -519,3 +528,4 @@ _Static_assert(sizeof(M4SplitkReduceParams) == 32, "M4SplitkReduceParams size mi
 _Static_assert(sizeof(M4BcastGatedAddRmsNormParams) == 64, "M4BcastGatedAddRmsNormParams size mismatch");
 _Static_assert(sizeof(M4GatedDeltaNormParams) == 64, "M4GatedDeltaNormParams size mismatch");
 _Static_assert(sizeof(M4QmmSwigluAuxParams) == 32, "M4QmmSwigluAuxParams size mismatch");
+_Static_assert(sizeof(M4KvCompactPathParams) == 32, "M4KvCompactPathParams size mismatch");

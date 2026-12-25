@@ -296,7 +296,7 @@ static DfmM4Cmd make_qmm_fused_cmd(
 
 static void test_kernel_metadata_table(void) {
     CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
-    uint8_t fam_seen[M4_FAM_QMM_W4_GEMV_G64_SWIGLU_AUX + 1];
+    uint8_t fam_seen[M4_FAM_KV_COMPACT_PATH + 1];
     memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
@@ -306,7 +306,7 @@ static void test_kernel_metadata_table(void) {
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
         CHECK(m.family != M4_FAM_UNKNOWN);
-        CHECK((unsigned)m.family <= (unsigned)M4_FAM_QMM_W4_GEMV_G64_SWIGLU_AUX);
+        CHECK((unsigned)m.family <= (unsigned)M4_FAM_KV_COMPACT_PATH);
         fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
@@ -321,7 +321,7 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
-    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_QMM_W4_GEMV_G64_SWIGLU_AUX; f++) {
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_KV_COMPACT_PATH; f++) {
         CHECK(fam_seen[f] == 1u);
     }
     uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
@@ -353,7 +353,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
 
     M4KernelFamily bad_fams[] = {
         M4_FAM_UNKNOWN,
-        (M4KernelFamily)(M4_FAM_QMM_W4_GEMV_G64_SWIGLU_AUX + 1),
+        (M4KernelFamily)(M4_FAM_KV_COMPACT_PATH + 1),
         (M4KernelFamily)999,
         (M4KernelFamily)-1
     };
@@ -2438,6 +2438,39 @@ static void build_valid_plan_for_kid(
             memcpy(cmds[0].params, &p, sizeof(p));
             break;
         }
+        case M4_FAM_KV_COMPACT_PATH: {
+            uint32_t B = 1u, H_kv = 2u, C = 32u, D = 128u, max_tree = 8u;
+            uint64_t kv_b = (uint64_t)B * H_kv * C * D * eb;
+            uint64_t path_b = (uint64_t)max_tree * 4u;
+            ins[0] = make_binding(0u, 0u, kv_b, 65536u);
+            ins[1] = make_binding(1u, 0u, kv_b, 65536u);
+            ins[2] = make_binding(2u, 0u, path_b, 4096u);
+            ins[3] = make_binding(3u, 0u, 8u, 4096u);
+            ins[4] = make_binding(4u, 0u, 4u, 4096u);
+            outs[0] = make_binding(10u, 0u, kv_b, 65536u);
+            outs[1] = make_binding(11u, 0u, kv_b, 65536u);
+            *out_num_in = 5u; *out_num_out = 2u; *out_ncmd = 3u;
+            cmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 0u, 0u, DFM_M4_SPACE_OUT, 0u, 0u, kv_b, 1);
+            cmds[1] = make_copy_cmd(DFM_M4_SPACE_IN, 1u, 0u, DFM_M4_SPACE_OUT, 1u, 0u, kv_b, 1);
+            cmds[2].kernel_id = base_kid; cmds[2].kernel_inplace = 0xFFFFu;
+            cmds[2].nargs = 5u; cmds[2].params_len = sizeof(M4KvCompactPathParams);
+            cmds[2].alias_a = 0xFFu; cmds[2].alias_b = 0xFFu;
+            cmds[2].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(D, 128u);
+            cmds[2].grid[1] = B * H_kv * 2u;
+            cmds[2].grid[2] = 1u;
+            cmds[2].tg[0] = 128u; cmds[2].tg[1] = 1u; cmds[2].tg[2] = 1u;
+            cmds[2].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 8u);
+            cmds[2].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, path_b);
+            cmds[2].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, 4u);
+            cmds[2].args[3] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 0u, 0u, kv_b);
+            cmds[2].args[4] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 1u, 0u, kv_b);
+            M4KvCompactPathParams p;
+            memset(&p, 0, sizeof(p));
+            p.B = B; p.H_kv = H_kv; p.capacity = C; p.D = D; p.max_tree = max_tree;
+            p.flags = (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5);
+            memcpy(cmds[2].params, &p, sizeof(p));
+            break;
+        }
         default:
             CHECK(0);
             break;
@@ -3085,6 +3118,25 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.gate_off = 0u; p.up_off = p.N_main;
         p.flags = rng_u32(8u);
         c->tg[0] = 128u; c->grid[0] = p.N_main + p.N_aux; c->grid[1] = 1u;
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_KV_COMPACT_PATH) {
+        M4KvCompactPathParams p;
+        memset(&p, 0, sizeof(p));
+        p.B = 1u + rng_u32(2u);
+        p.H_kv = 1u + rng_u32(4u);
+        p.capacity = 16u + rng_u32(32u);
+        p.D = 1u + rng_u32(256u);
+        p.max_tree = 1u + rng_u32(32u);
+        p.pos_static = rng_u32(p.capacity);
+        p.accept_static = rng_u32(p.max_tree + 1u);
+        p.flags = rng_u32(256u);
+        if (!(p.flags & (1u << 2))) p.flags &= ~(1u << 3);
+        if (!(p.flags & (1u << 4))) p.flags &= ~(1u << 5);
+        if ((p.flags & (1u << 6)) && (p.flags & (1u << 7))) p.flags &= ~(1u << 7);
+        int has_v = (p.flags & (1u << 1)) != 0u;
+        c->tg[0] = 128u;
+        c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.D, 128u);
+        c->grid[1] = p.B * p.H_kv * (has_v ? 2u : 1u);
         memcpy(c->params, &p, sizeof(p));
     }
 }
@@ -5537,6 +5589,129 @@ static void test_overflow_and_flag_guards(void) {
     printf("PASS: test_overflow_and_flag_guards\n");
 }
 
+static void test_kv_compact_path_validation(void) {
+    DfmM4Ctx ctx;
+    init_fake_ctx(&ctx);
+    uint8_t plan[sizeof(DfmM4PlanHdr) + 4u * sizeof(DfmM4Cmd)];
+    uint32_t B = 1u, H_kv = 2u, C = 64u, D = 256u, max_tree = 16u;
+    uint64_t kv_b = (uint64_t)B * H_kv * C * D * 2u;
+
+    /* Dual-cache donated in-place with dynamic s64 pos + s32 accept_len + u32 path */
+    DfmM4BufBinding ins[5] = {
+        make_binding(0u, 0u, kv_b, 262144u),
+        make_binding(1u, 0u, kv_b, 262144u),
+        make_binding(2u, 0u, (uint64_t)max_tree * 8u, 4096u),
+        make_binding(3u, 0u, 8u, 4096u),
+        make_binding(4u, 0u, 4u, 4096u)
+    };
+    DfmM4BufBinding outs_don[2] = { ins[0], ins[1] };
+    DfmM4BufBinding outs_sep[2] = {
+        make_binding(10u, 0u, kv_b, 262144u),
+        make_binding(11u, 0u, kv_b, 262144u)
+    };
+
+    DfmM4Cmd cmds[3];
+    memset(cmds, 0, sizeof(cmds));
+    cmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 0u, 0u, DFM_M4_SPACE_OUT, 0u, 0u, kv_b, 1);
+    cmds[1] = make_copy_cmd(DFM_M4_SPACE_IN, 1u, 0u, DFM_M4_SPACE_OUT, 1u, 0u, kv_b, 1);
+    cmds[2].kernel_id = DFM_M4_K_KV_COMPACT_PATH_BF16;
+    cmds[2].kernel_inplace = 0xFFFFu;
+    cmds[2].nargs = 5u;
+    cmds[2].params_len = sizeof(M4KvCompactPathParams);
+    cmds[2].alias_a = 0xFFu; cmds[2].alias_b = 0xFFu;
+    cmds[2].grid[0] = 2u; cmds[2].grid[1] = 4u; cmds[2].grid[2] = 1u;
+    cmds[2].tg[0] = 128u; cmds[2].tg[1] = 1u; cmds[2].tg[2] = 1u;
+    cmds[2].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 8u);
+    cmds[2].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, (uint64_t)max_tree * 4u);
+    cmds[2].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, 4u);
+    cmds[2].args[3] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 0u, 0u, kv_b);
+    cmds[2].args[4] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 1u, 0u, kv_b);
+
+    M4KvCompactPathParams p;
+    memset(&p, 0, sizeof(p));
+    p.B = B; p.H_kv = H_kv; p.capacity = C; p.D = D; p.max_tree = max_tree;
+    p.flags = (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6);
+    memcpy(cmds[2].params, &p, sizeof(p));
+
+    size_t plen = pack_plan(plan, sizeof(plan), cmds, 3u, 0u, 0u);
+    uint32_t active = 0u;
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_don, 2u, NULL, &active, NULL) == DFM_M4_OK);
+    CHECK(active == 1u); /* Both donated COPY_BYTES skipped! */
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_sep, 2u, NULL, &active, NULL) == DFM_M4_OK);
+    CHECK(active == 3u);
+
+    /* Reject missing preceding COPY_BYTES on non-donated output (out_readable == 0) */
+    plen = pack_plan(plan, sizeof(plan), &cmds[2], 1u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_sep, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Reject k_cache == v_cache aliasing */
+    DfmM4BufBinding outs_alias[2] = { ins[0], ins[0] };
+    plen = pack_plan(plan, sizeof(plan), cmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_alias, 2u, NULL, NULL, NULL) == DFM_M4_E_UNSUPPORTED);
+
+    /* Reject max_tree == 0 or max_tree > 32 */
+    p.max_tree = 0u;
+    memcpy(cmds[2].params, &p, sizeof(p));
+    plen = pack_plan(plan, sizeof(plan), cmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_don, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    p.max_tree = 33u;
+    memcpy(cmds[2].params, &p, sizeof(p));
+    plen = pack_plan(plan, sizeof(plan), cmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_don, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    p.max_tree = max_tree;
+
+    /* Reject mutually exclusive PATH_IS_U32 | PATH_IS_S64 */
+    p.flags = (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
+    memcpy(cmds[2].params, &p, sizeof(p));
+    plen = pack_plan(plan, sizeof(plan), cmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_don, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Reject s64 path with undersized 4*max_tree buffer; accept with 8*max_tree */
+    p.flags = (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 7);
+    memcpy(cmds[2].params, &p, sizeof(p));
+    plen = pack_plan(plan, sizeof(plan), cmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_don, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    cmds[2].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, (uint64_t)max_tree * 8u);
+    plen = pack_plan(plan, sizeof(plan), cmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_don, 2u, NULL, NULL, NULL) == DFM_M4_OK);
+
+    /* Reject POS_IS_S32 without HAS_POS_BUF, LEN_IS_S32 without HAS_LEN_BUF, reserved bit 8 */
+    p.flags = (1u << 1) | (1u << 3);
+    memcpy(cmds[2].params, &p, sizeof(p));
+    plen = pack_plan(plan, sizeof(plan), cmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_don, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    p.flags = (1u << 1) | (1u << 5);
+    memcpy(cmds[2].params, &p, sizeof(p));
+    plen = pack_plan(plan, sizeof(plan), cmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_don, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    p.flags = (1u << 1) | (1u << 8);
+    memcpy(cmds[2].params, &p, sizeof(p));
+    plen = pack_plan(plan, sizeof(plan), cmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 5u, outs_don, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Single-tensor mode (HAS_V_CACHE == 0, v_cache == NULL, static pos & len, gy = B * H_kv) */
+    DfmM4Cmd scmds[2];
+    scmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 0u, 0u, DFM_M4_SPACE_OUT, 0u, 0u, kv_b, 1);
+    scmds[1] = cmds[2];
+    scmds[1].grid[1] = B * H_kv;
+    scmds[1].args[0] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    scmds[1].args[2] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    scmds[1].args[4] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    p.flags = (1u << 0) | (1u << 7); /* BSHD, no V, static pos & len, s64 path */
+    p.pos_static = 16u; p.accept_static = 5u;
+    memcpy(scmds[1].params, &p, sizeof(p));
+    plen = pack_plan(plan, sizeof(plan), scmds, 2u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 3u, outs_don, 1u, NULL, &active, NULL) == DFM_M4_OK);
+    CHECK(active == 1u);
+
+    /* Wrong grid.y for single-tensor mode rejected */
+    scmds[1].grid[1] = B * H_kv * 2u;
+    plen = pack_plan(plan, sizeof(plan), scmds, 2u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 3u, outs_don, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    printf("PASS: test_kv_compact_path_validation\n");
+}
+
 int main(void) {
     test_kernel_metadata_table();
     test_unknown_kernel_and_family_rejection();
@@ -5558,6 +5733,7 @@ int main(void) {
     test_key_compress_and_block_sparse_validation();
     test_group_mix_bcast_add_and_splitk_validation();
     test_overflow_and_flag_guards();
+    test_kv_compact_path_validation();
     test_all_extended_opcodes_accept_and_unsupported();
     test_fuzz_malformed_pod_20000();
     printf("ALL METAL 4 PURE-C VALIDATOR & 20K FUZZ TESTS PASSED\n");

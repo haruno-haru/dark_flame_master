@@ -1809,6 +1809,134 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   end
 
   defp lower_builtin_stage(
+         :kv_compact_path,
+         %{
+           kv_bshd?: kv_bshd?,
+           has_v?: has_v?,
+           pos_static: pos_static,
+           has_pos_buf?: has_pos_buf?,
+           accept_static: accept_static,
+           has_len_buf?: has_len_buf?
+         },
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when is_boolean(kv_bshd?) and is_boolean(has_v?) and is_boolean(has_pos_buf?) and
+              is_boolean(has_len_buf?) do
+    expected_in =
+      1 + if(has_v?, do: 1, else: 0) + 1 + if(has_pos_buf?, do: 1, else: 0) +
+        if(has_len_buf?, do: 1, else: 0)
+
+    expected_out = if(has_v?, do: 2, else: 1)
+
+    expected_in_place =
+      if(has_v?, do: [{0, 0, :strict}, {1, 1, :strict}], else: [{0, 0, :strict}])
+
+    with true <- length(st.inputs) == expected_in,
+         true <- length(st.outputs) == expected_out,
+         [] <- Map.get(st, :scalar_inputs, []),
+         ^expected_in_place <- Map.get(st.spec, :in_place, []),
+         [k_in_id | rest] <- st.inputs do
+      {v_in_id, rest} = if has_v?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      [path_id | rest] = rest
+      {pos_id, rest} = if has_pos_buf?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      len_id = if has_len_buf?, do: hd(rest), else: nil
+
+      {k_out_id, v_out_id} =
+        if has_v?,
+          do: {Enum.at(st.outputs, 0), Enum.at(st.outputs, 1)},
+          else: {hd(st.outputs), nil}
+
+      kc_node = Map.fetch!(all_nodes, k_in_id)
+      ko_node = Map.fetch!(all_nodes, k_out_id)
+      path_node = Map.fetch!(all_nodes, path_id)
+      pos_node = if pos_id != nil, do: Map.fetch!(all_nodes, pos_id), else: nil
+      len_node = if len_id != nil, do: Map.fetch!(all_nodes, len_id), else: nil
+      dtype = kc_node.type
+
+      shape_parts =
+        case kc_node.shape do
+          {b_dim, cap_dim, h_kv_dim, d_dim} when kv_bshd? ->
+            {:ok, b_dim, h_kv_dim, cap_dim, d_dim}
+
+          {b_dim, h_kv_dim, cap_dim, d_dim} when not kv_bshd? ->
+            {:ok, b_dim, h_kv_dim, cap_dim, d_dim}
+
+          {b_dim, cap_dim, d_dim} when kv_bshd? ->
+            {:ok, b_dim, 1, cap_dim, d_dim}
+
+          _ ->
+            :error
+        end
+
+      v_ok? =
+        if has_v? do
+          vc_node = Map.fetch!(all_nodes, v_in_id)
+          vo_node = Map.fetch!(all_nodes, v_out_id)
+
+          vc_node.type == dtype and vc_node.shape == kc_node.shape and
+            vo_node.type == dtype and vo_node.shape == kc_node.shape
+        else
+          true
+        end
+
+      valid? =
+        shape_parts != :error and dtype in @float_types and
+          ko_node.type == dtype and ko_node.shape == kc_node.shape and
+          v_ok? and
+          path_node.type in [{:s, 32}, {:u, 32}, {:s, 64}] and
+          tuple_size(path_node.shape) == 1 and
+          (pos_node == nil or (pos_node.type in [{:s, 32}, {:s, 64}] and pos_node.shape == {})) and
+          (len_node == nil or (len_node.type in [{:s, 32}, {:s, 64}] and len_node.shape == {})) and
+          (pos_id != nil or is_integer(pos_static) or match?(%SymDim{}, pos_static)) and
+          (len_id != nil or is_integer(accept_static) or match?(%SymDim{}, accept_static))
+
+      if valid? do
+        {:ok, b_dim, h_kv_dim, cap_dim, d_dim} = shape_parts
+        max_tree_dim = elem(path_node.shape, 0)
+        eb = Metal4Plan.elem_bytes(dtype)
+        cache_bytes = SymDim.mul(Types.shape_size(kc_node.shape), eb)
+        pos_is_s32? = pos_node != nil and pos_node.type == {:s, 32}
+        len_is_s32? = len_node != nil and len_node.type == {:s, 32}
+
+        {:ops,
+         [
+           {:kv_compact_path,
+            %{
+              k_cache_in_id: k_in_id,
+              v_cache_in_id: v_in_id,
+              k_cache_out_id: k_out_id,
+              v_cache_out_id: v_out_id,
+              path_id: path_id,
+              pos_id: pos_id,
+              len_id: len_id,
+              type: dtype,
+              b: b_dim,
+              h_kv: h_kv_dim,
+              capacity: cap_dim,
+              d: d_dim,
+              max_tree: max_tree_dim,
+              cache_bytes: cache_bytes,
+              kv_bshd?: kv_bshd?,
+              has_v?: has_v?,
+              pos_static: pos_static,
+              pos_is_s32?: pos_is_s32?,
+              accept_static: accept_static,
+              len_is_s32?: len_is_s32?,
+              path_type: path_node.type
+            }}
+         ]}
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
          :block_sparse_select,
          %{
            h_idx: h_idx,

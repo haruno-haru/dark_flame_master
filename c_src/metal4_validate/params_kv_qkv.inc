@@ -548,6 +548,69 @@ static int32_t dfm_m4_validate_params_kv_qkv(M4ParamValCtx *vc) {
             out_write_bytes[2] = out_req;
             break;
         }
+        case M4_FAM_KV_COMPACT_PATH: {
+            M4KvCompactPathParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (cmd->tg[0] != 128u || cmd->tg[1] != 1u || cmd->tg[2] != 1u ||
+                p.B == 0u || p.H_kv == 0u || p.capacity == 0u || p.D == 0u ||
+                p.max_tree == 0u || p.max_tree > 32u || (p.flags & ~0xFFu) != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint32_t fl = p.flags;
+            int has_v = (fl & (1u << 1)) != 0u;
+            int has_pos_buf = (fl & (1u << 2)) != 0u;
+            int pos_is_s32 = (fl & (1u << 3)) != 0u;
+            int has_len_buf = (fl & (1u << 4)) != 0u;
+            int len_is_s32 = (fl & (1u << 5)) != 0u;
+            int path_is_u32 = (fl & (1u << 6)) != 0u;
+            int path_is_s64 = (fl & (1u << 7)) != 0u;
+            if ((!has_pos_buf && pos_is_s32) || (!has_len_buf && len_is_s32) ||
+                (path_is_u32 && path_is_s64)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t gx_need = dfm_m4_ceil_div_u64(p.D, 128u);
+            uint64_t gx_tot = 0u, gy_need = 0u;
+            if (!dfm_m4_mul_u64(gx_need, 128u, &gx_tot) || gx_tot > UINT32_MAX ||
+                !dfm_m4_mul3_u64(p.B, p.H_kv, has_v ? 2u : 1u, &gy_need) ||
+                gy_need == 0u || gy_need > UINT32_MAX ||
+                cmd->grid[0] != gx_need || cmd->grid[1] != gy_need || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t cache_elems = 0u, cache_req = 0u;
+            uint64_t path_eb = path_is_s64 ? 8u : 4u;
+            uint64_t path_req = 0u;
+            if (!dfm_m4_mul4_u64(p.B, p.H_kv, p.capacity, p.D, &cache_elems) ||
+                !dfm_m4_mul_u64(cache_elems, eb, &cache_req) ||
+                !dfm_m4_mul_u64(p.max_tree, path_eb, &path_req) ||
+                !dfm_m4_need_buf(&rargs[1], path_req, path_eb) ||
+                !dfm_m4_need_buf(&rargs[3], cache_req, eb)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 1) | (1u << 3));
+            out_read_bytes[1] = path_req;
+            out_read_bytes[3] = cache_req;
+            wmask = (uint16_t)(1u << 3);
+            if (has_v) {
+                if (!dfm_m4_need_buf(&rargs[4], cache_req, eb)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 4);
+                out_read_bytes[4] = cache_req;
+                wmask |= (uint16_t)(1u << 4);
+            }
+            if (has_pos_buf) {
+                uint64_t psz = pos_is_s32 ? 4u : 8u;
+                if (!dfm_m4_need_buf(&rargs[0], psz, psz)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 0);
+                out_read_bytes[0] = psz;
+            }
+            if (has_len_buf) {
+                uint64_t lsz = len_is_s32 ? 4u : 8u;
+                if (!dfm_m4_need_buf(&rargs[2], lsz, lsz)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 2);
+                out_read_bytes[2] = lsz;
+            }
+            /* k_cache (3) and optional v_cache (4) are partial RW; defined by preceding COPY_BYTES. */
+            break;
+        }
         default:
             return -1;
     }

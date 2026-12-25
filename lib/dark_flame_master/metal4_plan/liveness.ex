@@ -40,6 +40,10 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   def op_defs({:flash_gqa, s}), do: [s.out_id]
   def op_defs({:key_compress_append, s}), do: [s.raw_cache_out_id, s.block_cache_out_id]
   def op_defs({:block_sparse_select, s}), do: [s.out_id]
+
+  def op_defs({:kv_compact_path, s}),
+    do: Enum.reject([s.k_cache_out_id, s.v_cache_out_id], &is_nil/1)
+
   def op_defs({:split_swiglu, s}), do: [s.out_id]
   def op_defs({:gather_1d, s}), do: [s.out_id]
   def op_defs({:slice_nd, s}), do: [s.out_id]
@@ -177,6 +181,11 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
   def op_uses({:block_sparse_select, s}) do
     [s.q_id, s.q_gam_id, s.block_cache_id, s.pos_id]
+    |> Enum.reject(&is_nil/1)
+  end
+
+  def op_uses({:kv_compact_path, s}) do
+    [s.k_cache_in_id, s.v_cache_in_id, s.path_id, s.pos_id, s.len_id]
     |> Enum.reject(&is_nil/1)
   end
 

@@ -475,6 +475,12 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_qmm_w4_gemv_g64_swiglu_aux_bf16, do: @k_qmm_w4_gemv_g64_swiglu_aux_bf16
   @k_qmm_w4_gemv_g64_swiglu_aux_f16 205
   defmacro k_qmm_w4_gemv_g64_swiglu_aux_f16, do: @k_qmm_w4_gemv_g64_swiglu_aux_f16
+  @k_kv_compact_path_bf16 206
+  defmacro k_kv_compact_path_bf16, do: @k_kv_compact_path_bf16
+  @k_kv_compact_path_f16 207
+  defmacro k_kv_compact_path_f16, do: @k_kv_compact_path_f16
+  @k_kv_compact_path_f32 208
+  defmacro k_kv_compact_path_f32, do: @k_kv_compact_path_f32
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>

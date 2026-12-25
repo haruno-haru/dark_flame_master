@@ -33,7 +33,13 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Dispatch do
       do: Attention.encode_op(op, ctx)
 
   def encode_op({tag, _} = op, ctx)
-      when tag in [:qkv_post, :qkv_post_ex, :key_compress_append, :block_sparse_select],
+      when tag in [
+             :qkv_post,
+             :qkv_post_ex,
+             :key_compress_append,
+             :block_sparse_select,
+             :kv_compact_path
+           ],
       do: KvQkv.encode_op(op, ctx)
 
   def encode_op({tag, _} = op, ctx)

@@ -466,4 +466,87 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.KvQkv do
         ]
     end
   end
+
+  def encode_op({:kv_compact_path, s}, ctx) do
+    b = eval_dim(s.b, ctx.dims)
+    h_kv = eval_dim(s.h_kv, ctx.dims)
+    cap = eval_dim(s.capacity, ctx.dims)
+    d = eval_dim(s.d, ctx.dims)
+    max_tree = eval_dim(s.max_tree, ctx.dims)
+
+    copy_pairs =
+      [{s.k_cache_in_id, s.k_cache_out_id, s.cache_bytes}] ++
+        if(s.has_v?, do: [{s.v_cache_in_id, s.v_cache_out_id, s.cache_bytes}], else: [])
+
+    copy_cmds = encode_state_init_copies(copy_pairs, ctx)
+
+    if b <= 0 or h_kv <= 0 or cap <= 0 or d <= 0 do
+      copy_cmds
+    else
+      pos_static = eval_dim(s.pos_static, ctx.dims)
+      accept_static = eval_dim(s.accept_static, ctx.dims)
+
+      if max_tree < 1 or max_tree > 32 or
+           (s.pos_id == nil and pos_static < 0) or
+           (s.len_id == nil and (accept_static < 0 or accept_static > max_tree)) do
+        throw(:metal4_encode_unsupported)
+      end
+
+      if s.len_id == nil and accept_static == 0 do
+        copy_cmds
+      else
+        kid =
+          case s.type do
+            {:bf, 16} -> k_kv_compact_path_bf16()
+            {:f, 16} -> k_kv_compact_path_f16()
+            {:f, 32} -> k_kv_compact_path_f32()
+          end
+
+        has_pos_buf? = s.pos_id != nil
+        has_len_buf? = s.len_id != nil
+
+        flags =
+          bit(s.kv_bshd?, 0) |||
+            bit(s.has_v?, 1) |||
+            bit(has_pos_buf?, 2) |||
+            bit(has_pos_buf? and s.pos_is_s32?, 3) |||
+            bit(has_len_buf?, 4) |||
+            bit(has_len_buf? and s.len_is_s32?, 5) |||
+            bit(s.path_type == {:u, 32}, 6) |||
+            bit(s.path_type == {:s, 64}, 7)
+
+        args = [
+          if(has_pos_buf?, do: resolve_buf(s.pos_id, arg_read(), ctx), else: null_arg()),
+          resolve_buf(s.path_id, arg_read(), ctx),
+          if(has_len_buf?, do: resolve_buf(s.len_id, arg_read(), ctx), else: null_arg()),
+          resolve_state_rw_arg(s.k_cache_out_id, ctx),
+          if(s.has_v?, do: resolve_state_rw_arg(s.v_cache_out_id, ctx), else: null_arg())
+        ]
+
+        params =
+          <<u32!(b)::unsigned-little-32, u32!(h_kv)::unsigned-little-32,
+            u32!(cap)::unsigned-little-32, u32!(d)::unsigned-little-32,
+            u32!(max_tree)::unsigned-little-32, u32!(pos_static)::unsigned-little-32,
+            u32!(accept_static)::unsigned-little-32, u32!(flags)::unsigned-little-32>>
+
+        gx = ceil_div(u32!(d), 128)
+        gy = u32!(b * h_kv * if(s.has_v?, do: 2, else: 1))
+
+        cmd =
+          pack_cmd(
+            kid,
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {gx, gy, 1},
+            {128, 1, 1},
+            args,
+            params
+          )
+
+        copy_cmds ++ [cmd]
+      end
+    end
+  end
 end

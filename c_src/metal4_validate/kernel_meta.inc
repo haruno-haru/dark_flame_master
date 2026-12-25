@@ -63,7 +63,8 @@ typedef enum {
     M4_FAM_BCAST_GATED_ADD_RMS_NORM,
     M4_FAM_GATED_DELTA_STEP_NORM,
     M4_FAM_QMM_W4_GEMV_G64_NARROW,
-    M4_FAM_QMM_W4_GEMV_G64_SWIGLU_AUX
+    M4_FAM_QMM_W4_GEMV_G64_SWIGLU_AUX,
+    M4_FAM_KV_COMPACT_PATH
 } M4KernelFamily;
 
 typedef struct {
@@ -751,6 +752,15 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.params_len = sizeof(M4QmmSwigluAuxParams);
             m.elem_bytes = 2u;
             m.write_mask = (uint16_t)((1u << 7) | (1u << 8));
+            return m;
+        case DFM_M4_K_KV_COMPACT_PATH_BF16:
+        case DFM_M4_K_KV_COMPACT_PATH_F16:
+        case DFM_M4_K_KV_COMPACT_PATH_F32:
+            m.family = M4_FAM_KV_COMPACT_PATH;
+            m.nargs = 5u;
+            m.params_len = sizeof(M4KvCompactPathParams);
+            m.elem_bytes = (kid == DFM_M4_K_KV_COMPACT_PATH_F32) ? 4u : 2u;
+            m.write_mask = (uint16_t)((1u << 3) | (1u << 4));
             return m;
         default:
             return m;
