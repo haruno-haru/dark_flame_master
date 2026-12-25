@@ -1844,7 +1844,7 @@ int32_t dfm_m4_stream_wait_seq(
             }
         }
 
-        if (st->inflight_count == 0) {
+        if (st->inflight_count == 0 && !dfm_m4_stream_has_open_cb(st)) {
             st->inflight_head = 0;
         }
         if (out_completed_seq) *out_completed_seq = st->last_valid_seq;

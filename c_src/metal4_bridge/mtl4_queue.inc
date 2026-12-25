@@ -840,14 +840,22 @@ static int32_t dfm_m4_q4_exec_encode(
                 if (heap_out_gpu) free(out_gpu);
                 return DFM_M4_E_GPU;
             }
-            target_sidx = (int)((st->inflight_head + st->inflight_count) % DFM_M4_RING_CAP);
-            DfmM4Slot *slot = &q4->slots[target_sidx];
-            if (slot->in_use || slot->tainted) {
+            int start_sidx = (int)((st->inflight_head + st->inflight_count) % DFM_M4_RING_CAP);
+            target_sidx = -1;
+            for (int probe = 0; probe < (int)DFM_M4_RING_CAP; probe++) {
+                int cand = (start_sidx + probe) % (int)DFM_M4_RING_CAP;
+                if (!q4->slots[cand].in_use && !q4->slots[cand].tainted) {
+                    target_sidx = cand;
+                    break;
+                }
+            }
+            if (target_sidx < 0) {
                 if (new_jit_hold != NULL) CFRelease(new_jit_hold);
                 if (heap_in_gpu) free(in_gpu);
                 if (heap_out_gpu) free(out_gpu);
                 return DFM_M4_E_GPU;
             }
+            DfmM4Slot *slot = &q4->slots[target_sidx];
             __unsafe_unretained id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->device;
             if (!dfm_m4_slot_ensure_params_cap(dev, q4, slot, max_params_need) ||
                 !dfm_m4_slot_ensure_buf_cap(slot, max_new_bufs)) {

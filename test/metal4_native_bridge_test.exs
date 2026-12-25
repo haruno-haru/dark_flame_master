@@ -4864,5 +4864,33 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         assert r4_con.out_jit == r3_ser.out_jit
       end
     end
+
+    @tag :gpu
+    test "MTL4 command slot allocation survives wait_seq drain while a newer CB stays open" do
+      if metal4_test_enabled?() do
+        _ = require_metal4!()
+        backend = {DarkFlameMaster.Backend, device: :gpu}
+
+        f =
+          DarkFlameMaster.compile(fn x -> Nx.add(x, x) end, [Nx.template({64}, :f32)],
+            device: :gpu,
+            metal4_native: true
+          )
+
+        x = Nx.iota({64}, type: :f32) |> Nx.backend_transfer(backend)
+        # Exercise repeated flush -> open -> partial wait (read earlier output) -> open sequence
+        # so inflight_count drains to 0 while a subsequent CB is open (regression guard for slot reuse).
+        for _ <- 1..6 do
+          y0 = f.(x)
+          GPU.sync()
+          y1 = f.(y0)
+          _y2 = f.(x)
+          assert Nx.to_flat_list(y1) == Enum.map(0..63, &(&1 * 4.0))
+          y3 = f.(x)
+          y4 = f.(y3)
+          assert Nx.to_flat_list(y4) == Enum.map(0..63, &(&1 * 4.0))
+        end
+      end
+    end
   end
 end
