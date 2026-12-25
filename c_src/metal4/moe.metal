@@ -823,7 +823,7 @@ kernel void dfm_m4_moe_route_plan(
 }
 
 /* =========================================================================
- * 5. Software-Pipelined Expert-Stationary W4 g64 NAX Prefill Kernel (BM=32)
+ * 5. Zero-SMEM Register-Decode Expert-Stationary W4 g64 NAX Prefill Kernel
  * ========================================================================= */
 
 __attribute__((always_inline)) static short2 dfm_moe_nax_16x32_coord(uint lid) {
@@ -834,80 +834,186 @@ __attribute__((always_inline)) static short2 dfm_moe_nax_16x32_coord(uint lid) {
 }
 
 template <typename T>
-__attribute__((always_inline)) static void dfm_moe_nax_mma_16x32x16(
+__attribute__((always_inline)) static void dfm_moe_nax_mma_16x16x32(
     thread vec<float, 8> &c0,
-    thread vec<float, 8> &c1,
-    const thread vec<T, 8> &a,
+    const thread vec<T, 8> &a0,
+    const thread vec<T, 8> &a1,
     const thread vec<T, 8> &b0,
     const thread vec<T, 8> &b1
 ) {
     constexpr auto desc = matmul2d_descriptor(
-        16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+        16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
     );
     matmul2d<desc, execution_simdgroup> op;
     auto ct_a = op.template get_left_input_cooperative_tensor<T, T, float>();
     auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
     auto ct_c = op.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
     #pragma clang loop unroll(full)
-    for (short i = 0; i < 8; i++) ct_a[i] = a[i];
+    for (short i = 0; i < 8; i++) { ct_a[i] = a0[i]; ct_a[8 + i] = a1[i]; }
     #pragma clang loop unroll(full)
     for (short i = 0; i < 8; i++) { ct_b[i] = b0[i]; ct_b[8 + i] = b1[i]; }
     #pragma clang loop unroll(full)
-    for (short i = 0; i < 8; i++) { ct_c[i] = c0[i]; ct_c[8 + i] = c1[i]; }
+    for (short i = 0; i < 8; i++) ct_c[i] = c0[i];
     op.run(ct_a, ct_b, ct_c);
     #pragma clang loop unroll(full)
-    for (short i = 0; i < 8; i++) { c0[i] = ct_c[i]; c1[i] = ct_c[8 + i]; }
+    for (short i = 0; i < 8; i++) c0[i] = ct_c[i];
+}
+
+/*
+ * Transposes 4-bit weight nibbles across each 4-lane quad (b3, b0) for a 16-col x 64-K tile.
+ * Each lane loads 1 uint4 (32 K elems of row b0, half b3) and receives both rows (r0, r1)
+ * for all four 16-elem K slices at its own fn coordinate in 4 simd_shuffle_xor ops.
+ */
+__attribute__((always_inline)) static uint4 dfm_moe_transpose_packs_16(uint4 w, uint b0, uint b3) {
+    ushort2 p0 = as_type<ushort2>(w.x);
+    ushort2 p1 = as_type<ushort2>(w.y);
+    ushort2 p2 = as_type<ushort2>(w.z);
+    ushort2 p3 = as_type<ushort2>(w.w);
+    uint v0 = as_type<uint>(ushort2(p0.x, p2.x));
+    uint v1 = as_type<uint>(ushort2(p0.y, p2.y));
+    uint v2 = as_type<uint>(ushort2(p1.x, p3.x));
+    uint v3 = as_type<uint>(ushort2(p1.y, p3.y));
+
+    uint x0 = simd_shuffle_xor((b3 == 0u) ? v2 : v0, 8);
+    uint x1 = simd_shuffle_xor((b3 == 0u) ? v3 : v1, 8);
+    uint h0_e = (b3 == 0u) ? v0 : x0;
+    uint h0_o = (b3 == 0u) ? v1 : x1;
+    uint h1_e = (b3 == 0u) ? x0 : v2;
+    uint h1_o = (b3 == 0u) ? x1 : v3;
+
+    uint y0 = simd_shuffle_xor((b0 == 0u) ? h0_o : h0_e, 1);
+    uint y1 = simd_shuffle_xor((b0 == 0u) ? h1_o : h1_e, 1);
+    return uint4(
+        (b0 == 0u) ? h0_e : y0,
+        (b0 == 0u) ? y0   : h0_o,
+        (b0 == 0u) ? h1_e : y1,
+        (b0 == 0u) ? y1   : h1_o
+    );
 }
 
 template <typename T>
-static inline vec<T, 4> dfm_moe_load_vec4(const device T *ptr, bool aligned8) {
+__attribute__((always_inline)) static void dfm_moe_dequant_pair_w4(
+    uint pk,
+    float sc24,
+    float bi_eff,
+    thread vec<T, 4> &out_a,
+    thread vec<T, 4> &out_b
+) {
+    /* IEEE-754 half subnormal nibbles (nib * 2^-24) scaled by (sc * 2^24) keep nib*sc+bi bit-exact. */
+    half2 h0 = as_type<half2>(pk & 0x000F000Fu);
+    half2 h1 = as_type<half2>((pk >> 4) & 0x000F000Fu);
+    half2 h2 = as_type<half2>((pk >> 8) & 0x000F000Fu);
+    half2 h3 = as_type<half2>((pk >> 12) & 0x000F000Fu);
+    out_a = vec<T, 4>(fma(float4(h0.x, h1.x, h2.x, h3.x), sc24, bi_eff));
+    out_b = vec<T, 4>(fma(float4(h0.y, h1.y, h2.y, h3.y), sc24, bi_eff));
+}
+
+template <typename T>
+static inline void dfm_moe_unpack_sb_w4(uint sb, bool has_bias, thread float &sc24, thread float &bi_eff) {
+    float sc = float(as_type<T>(ushort(sb)));
+    float bi = has_bias ? float(as_type<T>(ushort(sb >> 16))) : (-8.0f * sc);
+    sc24 = sc * 0x1p24f;
+    bi_eff = bi;
+}
+
+template <typename T, bool ALIGNED8>
+__attribute__((always_inline)) static vec<T, 4> dfm_moe_load_vec4(const device T *ptr) {
     using Vec4 = vec<T, 4>;
-    if (aligned8) {
+    if constexpr (ALIGNED8) {
         return *reinterpret_cast<const device Vec4 *>(ptr);
+    } else {
+        return Vec4(ptr[0], ptr[1], ptr[2], ptr[3]);
     }
-    return Vec4(ptr[0], ptr[1], ptr[2], ptr[3]);
 }
 
 template <typename T>
-__attribute__((noinline)) static void dfm_moe_w4_k64_f32_fallback(
-    const device T *x,
+static inline void dfm_moe_store_vec4(device T *out, uint pair, uint oc, uint N, float4 v) {
+    using Vec4 = vec<T, 4>;
+    ulong o_off = ulong(pair) * ulong(N) + ulong(oc);
+    if (oc + 4u <= N && ((ulong(out + o_off) & 7ul) == 0ul)) {
+        *reinterpret_cast<device Vec4 *>(out + o_off) = Vec4(v);
+    } else {
+        for (uint c = 0u; c < 4u && oc + c < N; c++) {
+            out[o_off + c] = T(v[c]);
+        }
+    }
+}
+
+static inline void dfm_moe_resolve_xrow(
+    const device uint *sorted_pairs,
+    const device uchar *lhs_idx,
+    constant GatherQmmExpertParams &p,
+    uint start,
+    uint count,
+    uint row_in_tile,
+    thread uint &out_xrow,
+    thread bool &out_xok
+) {
+    if (row_in_tile >= count) {
+        out_xrow = 0u;
+        out_xok = false;
+        return;
+    }
+    uint pair = sorted_pairs[start + row_in_tile];
+    if (pair >= p.pairs) {
+        out_xrow = 0u;
+        out_xok = false;
+        return;
+    }
+    long raw_x = 0L;
+    if (p.x_mode == 0u) {
+        raw_x = long(pair / p.t_dim);
+    } else if (p.x_mode == 1u) {
+        raw_x = long(pair);
+    } else {
+        raw_x = dfm_moe_read_idx(lhs_idx, ulong(pair), p.lhs_idx_is_s32);
+    }
+    bool x_ok = (raw_x >= 0L) && (ulong(raw_x) < ulong(p.m_lhs));
+    out_xok = x_ok;
+    out_xrow = x_ok ? uint(raw_x) : 0u;
+}
+
+template <typename T>
+__attribute__((noinline)) static void dfm_moe_w4_full_f32_fallback_16(
+    const device T *x0_base,
+    const device T *x1_base,
     const device uint *w_packed,
     const device T *scales,
     const device T *biases,
     uint e,
     uint n0,
-    int sn_col,
-    uint xr0,
-    uint xr1,
+    uint sn_col,
     bool ok0,
     bool ok1,
-    uint k,
     uint N,
-    uint K,
     uint k_words,
     uint num_groups,
     bool has_bias,
     short2 sc,
-    thread vec<float, 8> D[2]
+    thread vec<float, 8> &D
 ) {
-    const device T *x0_row = ok0 ? (x + ulong(xr0) * ulong(K) + ulong(k)) : x;
-    const device T *x1_row = ok1 ? (x + ulong(xr1) * ulong(K) + ulong(k)) : x;
-    ulong g = ulong(k >> 6);
-    ulong kw_off = ulong(k >> 3);
+    D = vec<float, 8>(0.0f);
+    const device T *x0_start = ok0 ? (x0_base - ulong(uint(sc.x))) : x0_base;
+    const device T *x1_start = ok1 ? (x1_base - ulong(uint(sc.x))) : x1_base;
     float sub_bias = has_bias ? 128.0f : 136.0f;
-    for (short n = 0; n < 2; n++) {
-        uint oc_base = n0 + uint(sn_col) + uint(n) * 16u + uint(sc.x);
-        for (uint c = 0u; c < 4u; c++) {
-            uint col = oc_base + c;
-            if (col < N) {
-                ulong e_col = ulong(e) * ulong(N) + ulong(col);
-                float sc_c = float(scales[e_col * ulong(num_groups) + g]);
-                float bi_c = has_bias ? float(biases[e_col * ulong(num_groups) + g]) : 0.0f;
-                const device uint *wp_c = w_packed + e_col * ulong(k_words) + kw_off;
-                float acc0 = 0.0f;
-                float acc1 = 0.0f;
+    uint oc_base = n0 + sn_col + uint(sc.x);
+    for (uint c = 0u; c < 4u; c++) {
+        uint col = oc_base + c;
+        if (col < N) {
+            ulong e_col = ulong(e) * ulong(N) + ulong(col);
+            const device uint *wp_col = w_packed + e_col * ulong(k_words);
+            const device T *sc_col = scales + e_col * ulong(num_groups);
+            const device T *bi_col = has_bias ? (biases + e_col * ulong(num_groups)) : sc_col;
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            for (uint g = 0u; g < num_groups; g++) {
+                float sc_c = float(sc_col[g]);
+                float bi_c = has_bias ? float(bi_col[g]) : 0.0f;
+                const device uint *wp_g = wp_col + ulong(g) * 8ul;
+                const device T *x0_row = x0_start + (ulong(g) << 6);
+                const device T *x1_row = x1_start + (ulong(g) << 6);
                 for (uint wi = 0u; wi < 8u; wi++) {
-                    uint raw_w = wp_c[wi];
+                    uint raw_w = wp_g[wi];
                     float4 qlo = dfm_unpack_w4_lo4(raw_w, sub_bias);
                     float4 qhi = dfm_unpack_w4_hi4(raw_w, sub_bias);
                     float4 wlo = has_bias ? fma(qlo, sc_c, bi_c) : (qlo * sc_c);
@@ -924,10 +1030,321 @@ __attribute__((noinline)) static void dfm_moe_w4_k64_f32_fallback(
                         acc1 += dot(x1_lo, wlo) + dot(x1_hi, whi);
                     }
                 }
-                if (ok0) D[n][c] += acc0;
-                if (ok1) D[n][4u + c] += acc1;
+            }
+            if (ok0) D[c] = acc0;
+            if (ok1) D[4u + c] = acc1;
+        }
+    }
+}
+
+template <typename T, bool ALIGNED8>
+static inline void dfm_moe_expert_sg_16x16(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device uint *sorted_pairs,
+    const device uchar *lhs_idx,
+    device T *out,
+    constant GatherQmmExpertParams &p,
+    uint e,
+    uint start,
+    uint count,
+    uint n0,
+    uint sn_col,
+    uint lid
+) {
+    using Vec4 = vec<T, 4>;
+    using Vec8 = vec<T, 8>;
+    /* Exponent bounds guarantee |sc|*15+|bi| fits in T and |sc|*2^24 stays finite in f32 (also traps NaN/Inf). */
+    constexpr ushort k_exp_mask = is_same_v<T, half> ? 0x7C00u : 0x7F80u;
+    constexpr ushort k_sc_lim   = is_same_v<T, half> ? 0x6800u : 0x7000u;
+    constexpr ushort k_bi_lim   = is_same_v<T, half> ? 0x7800u : 0x7000u;
+
+    short2 sc = dfm_moe_nax_16x32_coord(lid);
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+
+    uint r0 = uint(sc.y);
+    uint r1 = r0 + 8u;
+    uint xr0, xr1;
+    bool ok0, ok1;
+    dfm_moe_resolve_xrow(sorted_pairs, lhs_idx, p, start, count, r0, xr0, ok0);
+    dfm_moe_resolve_xrow(sorted_pairs, lhs_idx, p, start, count, r1, xr1, ok1);
+
+    uint K = p.K;
+    uint k_words = K >> 3;
+    uint num_groups = K >> 6;
+    bool has_bias = (p.has_bias != 0u);
+
+    const device T *x0 = ok0 ? (x + ulong(xr0) * ulong(K) + uint(sc.x)) : x;
+    const device T *x1 = ok1 ? (x + ulong(xr1) * ulong(K) + uint(sc.x)) : x;
+
+    uint my_col = n0 + sn_col + b0 * 8u + uint(sc.y);
+    bool my_ok = (my_col < p.N);
+    ulong e_row = ulong(e) * ulong(p.N) + ulong(my_ok ? my_col : 0u);
+    const device uint4 *w4 = reinterpret_cast<const device uint4 *>(w_packed + e_row * ulong(k_words)) + b3;
+    const device T *s_row = scales + e_row * ulong(num_groups);
+    const device T *b_row = has_bias ? (biases + e_row * ulong(num_groups)) : s_row;
+
+    vec<float, 8> D = vec<float, 8>(0.0f);
+
+    uint4 cur_w = my_ok ? w4[0] : uint4(0u);
+    T cur_s = my_ok ? s_row[0] : T(0.0f);
+    T cur_b = (my_ok && has_bias) ? b_row[0] : T(0.0f);
+    uint ovf_any = 0u;
+
+    for (uint g = 0u; g < num_groups; g++) {
+        uint4 wv = cur_w;
+        ushort sc_u = as_type<ushort>(cur_s);
+        ushort bi_u = as_type<ushort>(cur_b);
+        if (g + 1u < num_groups && my_ok) {
+            cur_w = w4[(g + 1u) * 2u];
+            cur_s = s_row[g + 1u];
+            cur_b = has_bias ? b_row[g + 1u] : T(0.0f);
+        }
+        ovf_any |= uint((sc_u & k_exp_mask) >= k_sc_lim) | uint((bi_u & k_exp_mask) >= k_bi_lim);
+
+        uint sb = uint(sc_u) | (uint(bi_u) << 16);
+        uint sb_x1 = simd_shuffle_xor(sb, 1);
+        float s0, b0f, s1, b1f;
+        dfm_moe_unpack_sb_w4<T>((b0 == 0u) ? sb : sb_x1, has_bias, s0, b0f);
+        dfm_moe_unpack_sb_w4<T>((b0 == 0u) ? sb_x1 : sb, has_bias, s1, b1f);
+
+        uint4 pk = dfm_moe_transpose_packs_16(wv, b0, b3);
+        ulong k_off = ulong(g) << 6;
+        #pragma clang loop unroll(full)
+        for (uint h = 0u; h < 2u; h++) {
+            ulong hk = k_off + ulong(h * 32u);
+            Vec4 x0_a = ok0 ? dfm_moe_load_vec4<T, ALIGNED8>(x0 + hk) : Vec4(T(0.0f));
+            Vec4 x1_a = ok1 ? dfm_moe_load_vec4<T, ALIGNED8>(x1 + hk) : Vec4(T(0.0f));
+            Vec4 x0_b = ok0 ? dfm_moe_load_vec4<T, ALIGNED8>(x0 + hk + 16ul) : Vec4(T(0.0f));
+            Vec4 x1_b = ok1 ? dfm_moe_load_vec4<T, ALIGNED8>(x1 + hk + 16ul) : Vec4(T(0.0f));
+            Vec4 w0a, w0b, w1a, w1b;
+            dfm_moe_dequant_pair_w4<T>((h == 0u) ? pk.x : pk.z, s0, b0f, w0a, w0b);
+            dfm_moe_dequant_pair_w4<T>((h == 0u) ? pk.y : pk.w, s1, b1f, w1a, w1b);
+            dfm_moe_nax_mma_16x16x32<T>(
+                D,
+                Vec8(x0_a.x, x0_a.y, x0_a.z, x0_a.w, x1_a.x, x1_a.y, x1_a.z, x1_a.w),
+                Vec8(x0_b.x, x0_b.y, x0_b.z, x0_b.w, x1_b.x, x1_b.y, x1_b.z, x1_b.w),
+                Vec8(w0a.x, w0a.y, w0a.z, w0a.w, w1a.x, w1a.y, w1a.z, w1a.w),
+                Vec8(w0b.x, w0b.y, w0b.z, w0b.w, w1b.x, w1b.y, w1b.z, w1b.w)
+            );
+        }
+    }
+
+    if (__builtin_expect(simd_or(ovf_any) != 0u, 0)) {
+        dfm_moe_w4_full_f32_fallback_16<T>(
+            x0, x1, w_packed, scales, biases, e, n0, sn_col, ok0, ok1,
+            p.N, k_words, num_groups, has_bias, sc, D
+        );
+    }
+
+    uint oc = n0 + sn_col + uint(sc.x);
+    if (oc < p.N) {
+        if (r0 < count) {
+            uint pair0 = sorted_pairs[start + r0];
+            if (pair0 < p.pairs) {
+                float4 v0 = ok0 ? float4(D[0], D[1], D[2], D[3]) : float4(0.0f);
+                dfm_moe_store_vec4<T>(out, pair0, oc, p.N, v0);
             }
         }
+        if (r1 < count) {
+            uint pair1 = sorted_pairs[start + r1];
+            if (pair1 < p.pairs) {
+                float4 v1 = ok1 ? float4(D[4], D[5], D[6], D[7]) : float4(0.0f);
+                dfm_moe_store_vec4<T>(out, pair1, oc, p.N, v1);
+            }
+        }
+    }
+}
+
+template <typename T, bool ALIGNED8>
+static inline void dfm_moe_expert_sg_32x16(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device uint *sorted_pairs,
+    const device uchar *lhs_idx,
+    device T *out,
+    constant GatherQmmExpertParams &p,
+    uint e,
+    uint start,
+    uint count,
+    uint n0,
+    uint sn_col,
+    uint lid
+) {
+    using Vec4 = vec<T, 4>;
+    using Vec8 = vec<T, 8>;
+    constexpr ushort k_exp_mask = is_same_v<T, half> ? 0x7C00u : 0x7F80u;
+    constexpr ushort k_sc_lim   = is_same_v<T, half> ? 0x6800u : 0x7000u;
+    constexpr ushort k_bi_lim   = is_same_v<T, half> ? 0x7800u : 0x7000u;
+
+    short2 sc = dfm_moe_nax_16x32_coord(lid);
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+
+    uint ra0 = uint(sc.y);
+    uint ra1 = ra0 + 8u;
+    uint rb0 = ra0 + 16u;
+    uint rb1 = ra0 + 24u;
+    uint xra0, xra1, xrb0, xrb1;
+    bool oka0, oka1, okb0, okb1;
+    dfm_moe_resolve_xrow(sorted_pairs, lhs_idx, p, start, count, ra0, xra0, oka0);
+    dfm_moe_resolve_xrow(sorted_pairs, lhs_idx, p, start, count, ra1, xra1, oka1);
+    dfm_moe_resolve_xrow(sorted_pairs, lhs_idx, p, start, count, rb0, xrb0, okb0);
+    dfm_moe_resolve_xrow(sorted_pairs, lhs_idx, p, start, count, rb1, xrb1, okb1);
+
+    uint K = p.K;
+    uint k_words = K >> 3;
+    uint num_groups = K >> 6;
+    bool has_bias = (p.has_bias != 0u);
+
+    const device T *xa0 = oka0 ? (x + ulong(xra0) * ulong(K) + uint(sc.x)) : x;
+    const device T *xa1 = oka1 ? (x + ulong(xra1) * ulong(K) + uint(sc.x)) : x;
+    const device T *xb0 = okb0 ? (x + ulong(xrb0) * ulong(K) + uint(sc.x)) : x;
+    const device T *xb1 = okb1 ? (x + ulong(xrb1) * ulong(K) + uint(sc.x)) : x;
+
+    uint my_col = n0 + sn_col + b0 * 8u + uint(sc.y);
+    bool my_ok = (my_col < p.N);
+    ulong e_row = ulong(e) * ulong(p.N) + ulong(my_ok ? my_col : 0u);
+    const device uint4 *w4 = reinterpret_cast<const device uint4 *>(w_packed + e_row * ulong(k_words)) + b3;
+    const device T *s_row = scales + e_row * ulong(num_groups);
+    const device T *b_row = has_bias ? (biases + e_row * ulong(num_groups)) : s_row;
+
+    vec<float, 8> Da = vec<float, 8>(0.0f);
+    vec<float, 8> Db = vec<float, 8>(0.0f);
+
+    uint4 cur_w = my_ok ? w4[0] : uint4(0u);
+    T cur_s = my_ok ? s_row[0] : T(0.0f);
+    T cur_b = (my_ok && has_bias) ? b_row[0] : T(0.0f);
+    uint ovf_any = 0u;
+
+    for (uint g = 0u; g < num_groups; g++) {
+        uint4 wv = cur_w;
+        ushort sc_u = as_type<ushort>(cur_s);
+        ushort bi_u = as_type<ushort>(cur_b);
+        if (g + 1u < num_groups && my_ok) {
+            cur_w = w4[(g + 1u) * 2u];
+            cur_s = s_row[g + 1u];
+            cur_b = has_bias ? b_row[g + 1u] : T(0.0f);
+        }
+        ovf_any |= uint((sc_u & k_exp_mask) >= k_sc_lim) | uint((bi_u & k_exp_mask) >= k_bi_lim);
+
+        uint sb = uint(sc_u) | (uint(bi_u) << 16);
+        uint sb_x1 = simd_shuffle_xor(sb, 1);
+        float s0, b0f, s1, b1f;
+        dfm_moe_unpack_sb_w4<T>((b0 == 0u) ? sb : sb_x1, has_bias, s0, b0f);
+        dfm_moe_unpack_sb_w4<T>((b0 == 0u) ? sb_x1 : sb, has_bias, s1, b1f);
+
+        uint4 pk = dfm_moe_transpose_packs_16(wv, b0, b3);
+        ulong k_off = ulong(g) << 6;
+        #pragma clang loop unroll(full)
+        for (uint h = 0u; h < 2u; h++) {
+            ulong hk = k_off + ulong(h * 32u);
+            Vec4 w0a, w0b, w1a, w1b;
+            dfm_moe_dequant_pair_w4<T>((h == 0u) ? pk.x : pk.z, s0, b0f, w0a, w0b);
+            dfm_moe_dequant_pair_w4<T>((h == 0u) ? pk.y : pk.w, s1, b1f, w1a, w1b);
+            Vec8 b_0(w0a.x, w0a.y, w0a.z, w0a.w, w1a.x, w1a.y, w1a.z, w1a.w);
+            Vec8 b_1(w0b.x, w0b.y, w0b.z, w0b.w, w1b.x, w1b.y, w1b.z, w1b.w);
+
+            Vec4 ta0 = oka0 ? dfm_moe_load_vec4<T, ALIGNED8>(xa0 + hk) : Vec4(T(0.0f));
+            Vec4 ta1 = oka1 ? dfm_moe_load_vec4<T, ALIGNED8>(xa1 + hk) : Vec4(T(0.0f));
+            Vec4 ta2 = oka0 ? dfm_moe_load_vec4<T, ALIGNED8>(xa0 + hk + 16ul) : Vec4(T(0.0f));
+            Vec4 ta3 = oka1 ? dfm_moe_load_vec4<T, ALIGNED8>(xa1 + hk + 16ul) : Vec4(T(0.0f));
+            dfm_moe_nax_mma_16x16x32<T>(
+                Da,
+                Vec8(ta0.x, ta0.y, ta0.z, ta0.w, ta1.x, ta1.y, ta1.z, ta1.w),
+                Vec8(ta2.x, ta2.y, ta2.z, ta2.w, ta3.x, ta3.y, ta3.z, ta3.w),
+                b_0, b_1
+            );
+
+            Vec4 tb0 = okb0 ? dfm_moe_load_vec4<T, ALIGNED8>(xb0 + hk) : Vec4(T(0.0f));
+            Vec4 tb1 = okb1 ? dfm_moe_load_vec4<T, ALIGNED8>(xb1 + hk) : Vec4(T(0.0f));
+            Vec4 tb2 = okb0 ? dfm_moe_load_vec4<T, ALIGNED8>(xb0 + hk + 16ul) : Vec4(T(0.0f));
+            Vec4 tb3 = okb1 ? dfm_moe_load_vec4<T, ALIGNED8>(xb1 + hk + 16ul) : Vec4(T(0.0f));
+            dfm_moe_nax_mma_16x16x32<T>(
+                Db,
+                Vec8(tb0.x, tb0.y, tb0.z, tb0.w, tb1.x, tb1.y, tb1.z, tb1.w),
+                Vec8(tb2.x, tb2.y, tb2.z, tb2.w, tb3.x, tb3.y, tb3.z, tb3.w),
+                b_0, b_1
+            );
+        }
+    }
+
+    if (__builtin_expect(simd_or(ovf_any) != 0u, 0)) {
+        dfm_moe_w4_full_f32_fallback_16<T>(
+            xa0, xa1, w_packed, scales, biases, e, n0, sn_col, oka0, oka1,
+            p.N, k_words, num_groups, has_bias, sc, Da
+        );
+        dfm_moe_w4_full_f32_fallback_16<T>(
+            xb0, xb1, w_packed, scales, biases, e, n0, sn_col, okb0, okb1,
+            p.N, k_words, num_groups, has_bias, sc, Db
+        );
+    }
+
+    uint oc = n0 + sn_col + uint(sc.x);
+    if (oc < p.N) {
+        if (ra0 < count) {
+            uint pa0 = sorted_pairs[start + ra0];
+            if (pa0 < p.pairs) {
+                float4 va0 = oka0 ? float4(Da[0], Da[1], Da[2], Da[3]) : float4(0.0f);
+                dfm_moe_store_vec4<T>(out, pa0, oc, p.N, va0);
+            }
+        }
+        if (ra1 < count) {
+            uint pa1 = sorted_pairs[start + ra1];
+            if (pa1 < p.pairs) {
+                float4 va1 = oka1 ? float4(Da[4], Da[5], Da[6], Da[7]) : float4(0.0f);
+                dfm_moe_store_vec4<T>(out, pa1, oc, p.N, va1);
+            }
+        }
+        if (rb0 < count) {
+            uint pb0 = sorted_pairs[start + rb0];
+            if (pb0 < p.pairs) {
+                float4 vb0 = okb0 ? float4(Db[0], Db[1], Db[2], Db[3]) : float4(0.0f);
+                dfm_moe_store_vec4<T>(out, pb0, oc, p.N, vb0);
+            }
+        }
+        if (rb1 < count) {
+            uint pb1 = sorted_pairs[start + rb1];
+            if (pb1 < p.pairs) {
+                float4 vb1 = okb1 ? float4(Db[4], Db[5], Db[6], Db[7]) : float4(0.0f);
+                dfm_moe_store_vec4<T>(out, pb1, oc, p.N, vb1);
+            }
+        }
+    }
+}
+
+template <typename T>
+__attribute__((noinline)) static void dfm_moe_expert_unaligned_x(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device uint *sorted_pairs,
+    const device uchar *lhs_idx,
+    device T *out,
+    constant GatherQmmExpertParams &p,
+    uint e,
+    uint start,
+    uint count,
+    uint n0,
+    uint sn_col,
+    uint lid
+) {
+    if (count <= 16u) {
+        dfm_moe_expert_sg_16x16<T, false>(
+            x, w_packed, scales, biases, sorted_pairs, lhs_idx, out, p,
+            e, start, count, n0, sn_col, lid
+        );
+    } else {
+        dfm_moe_expert_sg_32x16<T, false>(
+            x, w_packed, scales, biases, sorted_pairs, lhs_idx, out, p,
+            e, start, count, n0, sn_col, lid
+        );
     }
 }
 
@@ -943,21 +1360,14 @@ static void dfm_gather_qmm_w4g64_expert_impl(
     const device uchar *lhs_idx,
     device T *out,
     constant GatherQmmExpertParams &p,
-    threadgroup uint *sm_pair,
-    threadgroup uint *sm_xrow,
-    threadgroup T *Ws,
-    threadgroup uint *Ws_ovf,
     uint2 tgid,
     uint tid,
     uint sid,
     uint lid
 ) {
-    constexpr int BN = 64, BK = 64, BK_pad = 72, tile_size = BN * BK_pad;
-    using Vec4 = vec<T, 4>;
-    using Vec8 = vec<T, 8>;
-
-    uint n0 = tgid.x * 64u;
-    uint tile_id = tgid.y;
+    /* Grid is (max_tiles, ceil_div(N, 64), 1): 2D hardware rasterization keeps expert weights & activations hot in L2. */
+    uint tile_id = tgid.x;
+    uint n0 = tgid.y * 64u;
     if (n0 >= p.N) return;
 
     uint active_tiles = num_tiles[0];
@@ -971,7 +1381,7 @@ static void dfm_gather_qmm_w4g64_expert_impl(
     if (count > p.bm) count = p.bm;
     if (start + count > p.pairs) count = p.pairs - start;
 
-    /* Sentinel OOB bucket: zero output rows for all OOB pairs in this tile. */
+    /* Sentinel OOB expert index: zero output rows for all OOB pairs in this tile. */
     if (raw_e >= p.E) {
         uint total = count * 64u;
         for (uint i = tid; i < total; i += 128u) {
@@ -987,199 +1397,25 @@ static void dfm_gather_qmm_w4g64_expert_impl(
         return;
     }
 
-    uint e = raw_e;
-
-    if (tid < count) {
-        uint pair = sorted_pairs[start + tid];
-        bool p_ok = (pair < p.pairs);
-        sm_pair[tid] = p_ok ? pair : 0xFFFFFFFFu;
-        if (p_ok) {
-            long raw_x = 0L;
-            if (p.x_mode == 0u) {
-                raw_x = long(pair / p.t_dim);
-            } else if (p.x_mode == 1u) {
-                raw_x = long(pair);
-            } else {
-                raw_x = dfm_moe_read_idx(lhs_idx, ulong(pair), p.lhs_idx_is_s32);
-            }
-            bool x_ok = (raw_x >= 0L) && (ulong(raw_x) < ulong(p.m_lhs));
-            sm_xrow[tid] = x_ok ? uint(raw_x) : 0xFFFFFFFFu;
-        } else {
-            sm_xrow[tid] = 0xFFFFFFFFu;
-        }
+    /* 1x4 simdgroups (each owns 16 cols of BN=64): 100% SG utilization at count <= 16 and shared-W at 17..32. */
+    uint sn_col = sid * 16u;
+    if (__builtin_expect((ulong(x) & 7ul) != 0ul, 0)) {
+        dfm_moe_expert_unaligned_x<T>(
+            x, w_packed, scales, biases, sorted_pairs, lhs_idx, out, p,
+            raw_e, start, count, n0, sn_col, lid
+        );
+        return;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint K = p.K;
-    uint k_words = K >> 3;
-    uint num_groups = K >> 6;
-    bool has_bias = (p.has_bias != 0u);
-    float sub_bias = has_bias ? 128.0f : 136.0f;
-
-    /* 128 threads cooperatively prefetch & dequantize 64 x 64 B-tile into double-buffered Ws. */
-    short bi = short(tid >> 1);
-    short bj = short((tid & 1u) * 16u);
-    uint gn = n0 + uint(bi);
-    bool gn_ok = (gn < p.N);
-    ulong e_row = ulong(e) * ulong(p.N) + ulong(gn_ok ? gn : 0u);
-    const device uint *w_src = w_packed + e_row * ulong(k_words) + ulong(uint(bj) >> 2);
-    const device T *s_src = scales + e_row * ulong(num_groups);
-    const device T *b_src = has_bias ? (biases + e_row * ulong(num_groups)) : s_src;
-
-    auto do_store = [&](const thread uint raw[4], T sc_t, T bi_t, threadgroup T *dst_base, uint buf_idx) {
-        threadgroup Vec8 *d8 = reinterpret_cast<threadgroup Vec8 *>(dst_base + int(bi) * BK_pad + int(bj) * 2);
-        constexpr float k_max_fin = is_same_v<T, half> ? 65504.0f : 3.38953139e38f;
-        float sc = float(sc_t);
-        float bi_f = has_bias ? float(bi_t) : 0.0f;
-        bool row_ovf = gn_ok && !(fabs(sc) * 15.0f + fabs(bi_f) <= k_max_fin);
-        uint warp_ovf = simd_or(uint(row_ovf));
-        if (lid == 0u) Ws_ovf[buf_idx * 4u + sid] = warp_ovf;
-        if (!gn_ok) {
-            #pragma clang loop unroll(full)
-            for (short i = 0; i < 4; i++) d8[i] = Vec8(T(0.0f));
-            return;
-        }
-        #pragma clang loop unroll(full)
-        for (short i = 0; i < 4; i++) {
-            float4 q0 = dfm_unpack_w4_lo4(raw[i], sub_bias);
-            float4 q1 = dfm_unpack_w4_hi4(raw[i], sub_bias);
-            Vec4 a0 = Vec4(has_bias ? fma(q0, sc, bi_f) : (q0 * sc));
-            Vec4 a1 = Vec4(has_bias ? fma(q1, sc, bi_f) : (q1 * sc));
-            d8[i] = Vec8(a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w);
-        }
-    };
-
-    /* 2x2 simdgroups: sg_m (0..1) owns 16 rows (BM=32), sg_n (0..1) owns 32 cols (BN=64). */
-    int sg_m = int(sid >> 1);
-    int sg_n = int(sid & 1u);
-    int sm = 16 * sg_m;
-    int sn_col = 32 * sg_n;
-    int rows = int(count) - sm;
-    short2 sc = dfm_moe_nax_16x32_coord(lid);
-    int r0 = sm + int(sc.y);
-    int r1 = r0 + 8;
-    uint xr0 = (r0 < int(count)) ? sm_xrow[r0] : 0xFFFFFFFFu;
-    uint xr1 = (r1 < int(count)) ? sm_xrow[r1] : 0xFFFFFFFFu;
-    bool ok0 = (xr0 != 0xFFFFFFFFu);
-    bool ok1 = (xr1 != 0xFFFFFFFFu);
-    bool x_aligned8 = ((ulong(x) & 7ul) == 0ul);
-    const device T *x0 = ok0 ? (x + ulong(xr0) * ulong(K) + uint(sc.x)) : x;
-    const device T *x1 = ok1 ? (x + ulong(xr1) * ulong(K) + uint(sc.x)) : x;
-
-    vec<float, 8> D[2];
-    D[0] = vec<float, 8>(0.0f);
-    D[1] = vec<float, 8>(0.0f);
-
-    Vec4 a_cur[4][2];
-    Vec4 a_next[4][2];
-
-    /* Prologue: load K=0 weight tile into Ws[0] and K=0 gathered x vectors into registers. */
-    uint raw[4] = { 0u, 0u, 0u, 0u };
-    T sc_t = T(0.0f), bi_t = T(0.0f);
-    if (gn_ok) {
-        uint4 wq = *reinterpret_cast<const device uint4 *>(w_src);
-        raw[0] = wq.x; raw[1] = wq.y; raw[2] = wq.z; raw[3] = wq.w;
-        sc_t = s_src[0];
-        bi_t = has_bias ? b_src[0] : T(0.0f);
-    }
-    do_store(raw, sc_t, bi_t, Ws, 0u);
-
-    if (rows > 0) {
-        #pragma clang loop unroll(full)
-        for (short s = 0; s < 4; s++) {
-            a_cur[s][0] = ok0 ? dfm_moe_load_vec4<T>(x0 + s * 16, x_aligned8) : Vec4(T(0.0f));
-            a_cur[s][1] = ok1 ? dfm_moe_load_vec4<T>(x1 + s * 16, x_aligned8) : Vec4(T(0.0f));
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    /* Software-pipelined main K loop: 1 barrier per 64-elem K-tile, zero smem_a.
-     * Validator caps K <= INT32_MAX so k + BK cannot overflow uint32_t. */
-    for (uint k = 0u, it = 0u; k < K; k += uint(BK), it++) {
-        bool more = (k + uint(BK) < K);
-        if (more && gn_ok) {
-            uint4 wq = *reinterpret_cast<const device uint4 *>(w_src + (ulong(k + uint(BK)) >> 3));
-            raw[0] = wq.x; raw[1] = wq.y; raw[2] = wq.z; raw[3] = wq.w;
-            ulong g = ulong(k + uint(BK)) >> 6;
-            sc_t = s_src[g];
-            bi_t = has_bias ? b_src[g] : T(0.0f);
-        }
-        if (rows > 0) {
-            if (more) {
-                ulong kn = ulong(k + uint(BK));
-                #pragma clang loop unroll(full)
-                for (short s = 0; s < 4; s++) {
-                    a_next[s][0] = ok0 ? dfm_moe_load_vec4<T>(x0 + kn + ulong(s * 16), x_aligned8) : Vec4(T(0.0f));
-                    a_next[s][1] = ok1 ? dfm_moe_load_vec4<T>(x1 + kn + ulong(s * 16), x_aligned8) : Vec4(T(0.0f));
-                }
-            }
-            uint cur_buf = it & 1u;
-            bool tile_ovf = ((Ws_ovf[cur_buf * 4u + 0u] | Ws_ovf[cur_buf * 4u + 1u] |
-                              Ws_ovf[cur_buf * 4u + 2u] | Ws_ovf[cur_buf * 4u + 3u]) != 0u);
-            if (__builtin_expect(tile_ovf, 0)) {
-                dfm_moe_w4_k64_f32_fallback<T>(
-                    x, w_packed, scales, biases, e, n0, sn_col, xr0, xr1, ok0, ok1,
-                    k, p.N, K, k_words, num_groups, has_bias, sc, D
-                );
-            } else {
-                const threadgroup T *ws = Ws + cur_buf * tile_size + (sn_col + int(sc.y)) * BK_pad + int(sc.x);
-                #pragma clang loop unroll(full)
-                for (short s = 0; s < 4; s++) {
-                    const threadgroup T *p0 = ws + s * 16;
-                    const threadgroup T *p1 = p0 + 16 * BK_pad;
-                    Vec8 b0, b1;
-                    #pragma clang loop unroll(full)
-                    for (short h = 0; h < 2; h++) {
-                        Vec4 u0 = *reinterpret_cast<const threadgroup Vec4 *>(p0 + h * 8 * BK_pad);
-                        Vec4 u1 = *reinterpret_cast<const threadgroup Vec4 *>(p1 + h * 8 * BK_pad);
-                        #pragma clang loop unroll(full)
-                        for (short c = 0; c < 4; c++) { b0[h * 4 + c] = u0[c]; b1[h * 4 + c] = u1[c]; }
-                    }
-                    Vec8 a;
-                    #pragma clang loop unroll(full)
-                    for (short c = 0; c < 4; c++) { a[c] = a_cur[s][0][c]; a[4 + c] = a_cur[s][1][c]; }
-                    dfm_moe_nax_mma_16x32x16<T>(D[0], D[1], a, b0, b1);
-                }
-            }
-            if (more) {
-                #pragma clang loop unroll(full)
-                for (short s = 0; s < 4; s++) {
-                    a_cur[s][0] = a_next[s][0];
-                    a_cur[s][1] = a_next[s][1];
-                }
-            }
-        }
-        if (more) {
-            uint next_buf = ((it + 1u) & 1u);
-            do_store(raw, sc_t, bi_t, Ws + next_buf * tile_size, next_buf);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (rows <= 0) return;
-    uint pair0 = (r0 < int(count)) ? sm_pair[r0] : 0xFFFFFFFFu;
-    uint pair1 = (r1 < int(count)) ? sm_pair[r1] : 0xFFFFFFFFu;
-    #pragma clang loop unroll(full)
-    for (short n = 0; n < 2; n++) {
-        uint oc = n0 + uint(sn_col) + uint(n) * 16u + uint(sc.x);
-        if (pair0 < p.pairs && oc < p.N) {
-            ulong o0 = ulong(pair0) * ulong(p.N) + ulong(oc);
-            float4 v0 = ok0 ? float4(D[n][0], D[n][1], D[n][2], D[n][3]) : float4(0.0f);
-            if (oc + 4u <= p.N && ((ulong(out + o0) & 7ul) == 0ul)) {
-                *reinterpret_cast<device Vec4 *>(out + o0) = Vec4(v0);
-            } else {
-                for (uint c = 0u; c < 4u && oc + c < p.N; c++) out[o0 + c] = T(v0[c]);
-            }
-        }
-        if (pair1 < p.pairs && oc < p.N) {
-            ulong o1 = ulong(pair1) * ulong(p.N) + ulong(oc);
-            float4 v1 = ok1 ? float4(D[n][4], D[n][5], D[n][6], D[n][7]) : float4(0.0f);
-            if (oc + 4u <= p.N && ((ulong(out + o1) & 7ul) == 0ul)) {
-                *reinterpret_cast<device Vec4 *>(out + o1) = Vec4(v1);
-            } else {
-                for (uint c = 0u; c < 4u && oc + c < p.N; c++) out[o1 + c] = T(v1[c]);
-            }
-        }
+    if (count <= 16u) {
+        dfm_moe_expert_sg_16x16<T, true>(
+            x, w_packed, scales, biases, sorted_pairs, lhs_idx, out, p,
+            raw_e, start, count, n0, sn_col, lid
+        );
+    } else {
+        dfm_moe_expert_sg_32x16<T, true>(
+            x, w_packed, scales, biases, sorted_pairs, lhs_idx, out, p,
+            raw_e, start, count, n0, sn_col, lid
+        );
     }
 }
 
@@ -1200,13 +1436,9 @@ kernel void dfm_m4_gather_qmm_w4g64_expert_##SFX(                               
     uint sid [[simdgroup_index_in_threadgroup]],                                          \
     uint lid [[thread_index_in_simdgroup]]                                                \
 ) {                                                                                       \
-    threadgroup uint sm_pair[32];                                                         \
-    threadgroup uint sm_xrow[32];                                                         \
-    threadgroup T Ws[2 * 64 * 72];                                                        \
-    threadgroup uint Ws_ovf[8];                                                           \
     dfm_gather_qmm_w4g64_expert_impl<T>(                                                  \
         x, w, s, b, sorted_pairs, tile_desc, num_tiles, lhs_idx, out, p,                  \
-        sm_pair, sm_xrow, Ws, Ws_ovf, tgid, tid, sid, lid                                 \
+        tgid, tid, sid, lid                                                               \
     );                                                                                    \
 }
 

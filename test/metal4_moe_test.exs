@@ -914,6 +914,60 @@ defmodule DarkFlameMaster.Metal4MoeTest do
 
       {:ok, bin_so, _} = Metal4Plan.encode(staged_only, {24})
       assert 155 in plan_kernel_ids(bin_so) and 156 in plan_kernel_ids(bin_so)
+
+      # Adaptive bm selection: sparse (pairs < 12 * E) -> bm=16, dense (pairs >= 12 * E) -> bm=32
+      extract_route_and_expert = fn bin ->
+        <<_::binary-size(8), ncmd::unsigned-little-32, _::binary-size(12), rest::binary>> = bin
+
+        for idx <- 0..(ncmd - 1) do
+          cmd = binary_part(rest, idx * 504, 504)
+
+          <<kid::unsigned-little-16, _::binary-size(14), gx::unsigned-little-32,
+            gy::unsigned-little-32, gz::unsigned-little-32, tg_x::unsigned-little-32,
+            _::binary-size(8), _args::binary-size(336), params::binary-size(128)>> = cmd
+
+          {kid, {gx, gy, gz}, tg_x, params}
+        end
+      end
+
+      # M=16, K_top=4, E=16 -> pairs=64 < 192 -> bm=16, max_tiles=4+16+1=21
+      {:ok, bin_sparse, _} = Metal4Plan.encode(dyn_plan, {16})
+      cmds_sp = extract_route_and_expert.(bin_sparse)
+      {155, {1, 1, 1}, 256, rp_sp} = Enum.find(cmds_sp, &(elem(&1, 0) == 155))
+
+      <<64::unsigned-little-32, 16::unsigned-little-32, bm_sp::unsigned-little-32,
+        mt_sp::unsigned-little-32, _::binary>> = rp_sp
+
+      assert {bm_sp, mt_sp} == {16, 21}
+
+      experts_sp = Enum.filter(cmds_sp, &(elem(&1, 0) == 156))
+      assert length(experts_sp) == 3
+
+      for {156, {gx, gy, 1}, 128, ep} <- experts_sp do
+        <<_::binary-size(8), n_ep::unsigned-little-32, _::binary-size(24),
+          ebm::unsigned-little-32, emt::unsigned-little-32, _::binary>> = ep
+
+        assert {ebm, emt} == {16, 21}
+        assert gx == 21 and gy == div(n_ep + 63, 64)
+      end
+
+      # M=128, K_top=4, E=16 -> pairs=512 >= 192 -> bm=32, max_tiles=16+16+1=33
+      {:ok, bin_dense, _} = Metal4Plan.encode(dyn_plan, {128})
+      cmds_dn = extract_route_and_expert.(bin_dense)
+      {155, {1, 1, 1}, 256, rp_dn} = Enum.find(cmds_dn, &(elem(&1, 0) == 155))
+
+      <<512::unsigned-little-32, 16::unsigned-little-32, bm_dn::unsigned-little-32,
+        mt_dn::unsigned-little-32, _::binary>> = rp_dn
+
+      assert {bm_dn, mt_dn} == {32, 33}
+
+      for {156, {gx, gy, 1}, 128, ep} <- Enum.filter(cmds_dn, &(elem(&1, 0) == 156)) do
+        <<_::binary-size(8), n_ep::unsigned-little-32, _::binary-size(24),
+          ebm::unsigned-little-32, emt::unsigned-little-32, _::binary>> = ep
+
+        assert {ebm, emt} == {32, 33}
+        assert gx == 33 and gy == div(n_ep + 63, 64)
+      end
     end
   end
 
@@ -1281,6 +1335,87 @@ defmodule DarkFlameMaster.Metal4MoeTest do
       assert_allclose(gm, rm, {:bf, 16})
       assert_allclose(gi, ri, {:bf, 16})
       assert_allclose(ga, ra, {:bf, 16})
+    end
+
+    @tag :gpu
+    test "zero-SMEM W4 g64 expert prefill handles extreme scale/bias precision, f16 overflow fallback, and unaligned x/N on both <=16 and >16 tiles" do
+      opts = prefill_compile_opts()
+
+      # 1) BF16 exact-F32 dequant precision (scale=65536, bias=0.015625, nibbles=0 -> exact bias)
+      # Exercises both sparse (count=12 <= 16) and dense (count=28 > 16) expert tiles.
+      {e, n, k, m, k_top} = {4, 67, 64, 10, 4}
+      x_bf = Nx.broadcast(Nx.tensor(1.0, type: :bf16, backend: Nx.BinaryBackend), {m, k})
+
+      packed =
+        Nx.broadcast(Nx.tensor(0, type: :u32, backend: Nx.BinaryBackend), {e, n, div(k, 8)})
+
+      scales =
+        Nx.broadcast(Nx.tensor(65_536.0, type: :bf16, backend: Nx.BinaryBackend), {e, n, 1})
+
+      biases =
+        Nx.broadcast(Nx.tensor(0.015625, type: :bf16, backend: Nx.BinaryBackend), {e, n, 1})
+
+      qw_bf = Quantization.new(packed, scales, biases, bits: 4, group_size: 64, mode: :affine)
+
+      # Route 28 pairs to expert 0 (>16 path), 12 pairs to expert 1 (<=16 path)
+      idx_list = List.duplicate(0, 28) ++ List.duplicate(1, 12)
+      ri = Nx.tensor(idx_list, type: :s32, backend: Nx.BinaryBackend) |> Nx.reshape({m, k_top})
+
+      fun_g = fn xv, qwv, r -> Quantization.gather_matmul(xv, qwv, r) end
+      c_bf = DarkFlameMaster.compile(fun_g, Enum.map([x_bf, qw_bf, ri], &Nx.to_template/1), opts)
+      got_bf = c_bf.(to_gpu(x_bf), transfer_qw(qw_bf), to_gpu(ri))
+      # Each row dot product = 64 * (1.0 * 0.015625) = 1.0
+      expected_bf =
+        Nx.broadcast(Nx.tensor(1.0, type: :f32, backend: Nx.BinaryBackend), {m, k_top, n})
+
+      assert max_abs_diff(got_bf, expected_bf) <= 1.0e-3
+
+      # 2) F16 weight-overflow fallback (scale=8192 -> 15*8192 > 65504) on both <=16 and >16 tiles
+      # Nibble 1 -> weight = 8192.0, x = 0.0009765625 (2^-10) -> dot = 64 * 8.0 = 512.0 (finite in f16)
+      x_f16 = Nx.broadcast(Nx.tensor(0.0009765625, type: :f16, backend: Nx.BinaryBackend), {m, k})
+
+      packed_1 =
+        Nx.broadcast(
+          Nx.tensor(0x1111_1111, type: :u32, backend: Nx.BinaryBackend),
+          {e, n, div(k, 8)}
+        )
+
+      scales_ovf =
+        Nx.broadcast(Nx.tensor(8192.0, type: :f16, backend: Nx.BinaryBackend), {e, n, 1})
+
+      biases_ovf = Nx.broadcast(Nx.tensor(0.0, type: :f16, backend: Nx.BinaryBackend), {e, n, 1})
+
+      qw_f16 =
+        Quantization.new(packed_1, scales_ovf, biases_ovf, bits: 4, group_size: 64, mode: :affine)
+
+      c_f16 =
+        DarkFlameMaster.compile(fun_g, Enum.map([x_f16, qw_f16, ri], &Nx.to_template/1), opts)
+
+      got_f16 = c_f16.(to_gpu(x_f16), transfer_qw(qw_f16), to_gpu(ri))
+
+      expected_f16 =
+        Nx.broadcast(Nx.tensor(512.0, type: :f32, backend: Nx.BinaryBackend), {m, k_top, n})
+
+      assert max_abs_diff(got_f16, expected_f16) <= 1.0e-2
+
+      # 3) Unaligned x pointer (sliced at odd bf16 element offset) + odd N=13 + symmetric mode
+      x_pad = aperiodic_tensor({m * k + 1}, {:bf, 16}, 1701, 0.35)
+      qw_sym = make_qw({e, 13, k}, {:bf, 16}, 1702, 0.25, :symmetric)
+
+      fun_unaligned = fn xp, qwv, r ->
+        xv = Nx.slice(xp, [1], [m * k]) |> Nx.reshape({m, k})
+        Quantization.gather_matmul(xv, qwv, r)
+      end
+
+      c_un =
+        DarkFlameMaster.compile(
+          fun_unaligned,
+          Enum.map([x_pad, qw_sym, ri], &Nx.to_template/1),
+          opts
+        )
+
+      got_un = c_un.(to_gpu(x_pad), transfer_qw(qw_sym), to_gpu(ri))
+      assert_allclose(got_un, fun_unaligned.(x_pad, qw_sym, ri), {:bf, 16})
     end
   end
 end

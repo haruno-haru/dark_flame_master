@@ -135,12 +135,17 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
 
   def encode_op({:moe_route_plan, s}, ctx) do
     case Map.fetch!(ctx.moe_routes, s.id) do
-      {false, _, _, _, _, _, _} ->
+      {false, _, _, _, _, _, _, _} ->
         []
 
-      {true, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} ->
+      {true, bm, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} ->
         pairs = eval_dim(s.pairs, ctx.dims)
         e = eval_dim(s.e, ctx.dims)
+
+        if max_tiles * 128 > 0xFFFF_FFFF do
+          throw(:metal4_encode_unsupported)
+        end
+
         {base, _} = Map.fetch!(ctx.scratch, {:moe_route_tmp, s.id})
         sp_w = make_arg(space_scratch(), arg_write(), 0, base, sp_len)
         td_w = make_arg(space_scratch(), arg_write(), 0, base + sp_stride, td_len)
@@ -155,7 +160,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
 
         params =
           <<u32!(pairs)::unsigned-little-32, u32!(e)::unsigned-little-32,
-            u32!(s.bm)::unsigned-little-32, u32!(max_tiles)::unsigned-little-32,
+            u32!(bm)::unsigned-little-32, u32!(max_tiles)::unsigned-little-32,
             bool_u32(s.rhs_idx_is_s32?)::unsigned-little-32, 0::unsigned-little-32,
             0::unsigned-little-32, 0::unsigned-little-32>>
 
@@ -194,8 +199,12 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
       s.x_mode == :broadcast_t and t_dim <= 0 ->
         throw(:metal4_encode_unsupported)
 
-      match?({true, _, _, _, _, _, _}, route_entry) ->
-        {true, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} = route_entry
+      match?({true, _, _, _, _, _, _, _}, route_entry) ->
+        {true, bm, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} = route_entry
+
+        if max_tiles * 128 > 0xFFFF_FFFF do
+          throw(:metal4_encode_unsupported)
+        end
 
         kid =
           case s.type do
@@ -241,7 +250,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
             u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
             u32!(m_lhs)::unsigned-little-32, u32!(max(t_dim, 1))::unsigned-little-32,
             u32!(x_mode_code)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
-            bool_u32(s.lhs_idx_is_s32?)::unsigned-little-32, 32::unsigned-little-32,
+            bool_u32(s.lhs_idx_is_s32?)::unsigned-little-32, u32!(bm)::unsigned-little-32,
             u32!(max_tiles)::unsigned-little-32, 0::unsigned-little-32>>
 
         [
@@ -251,7 +260,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
             no_alias(),
             no_alias(),
             0,
-            {ceil_div(n, 64), max_tiles, 1},
+            {max_tiles, ceil_div(n, 64), 1},
             {128, 1, 1},
             args,
             params

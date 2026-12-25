@@ -465,16 +465,16 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
           entry =
             if use_prefill? do
-              bm = s.bm
+              bm = if pairs < 12 * e, do: 16, else: 32
               max_tiles = div(pairs, bm) + e + 1
               sp_len = pairs * 4
               sp_stride = align256(sp_len)
               td_len = max_tiles * 16
               td_stride = align256(td_len)
               tot = sp_stride + td_stride + 256
-              {true, max_tiles, sp_len, sp_stride, td_len, td_stride, tot}
+              {true, bm, max_tiles, sp_len, sp_stride, td_len, td_stride, tot}
             else
-              {false, 0, 0, 0, 0, 0, 0}
+              {false, 0, 0, 0, 0, 0, 0, 0}
             end
 
           {fa_acc, gqa_acc, arg_acc, Map.put(moe_acc, s.id, entry), bs_acc, sk_acc}
@@ -506,7 +506,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               tot
 
             {:moe_route_tmp, rid} ->
-              {_, _, _, _, _, _, tot} = Map.fetch!(moe_routes, rid)
+              {_, _, _, _, _, _, _, tot} = Map.fetch!(moe_routes, rid)
               tot
 
             {:qmm_splitk_tmp, oid} ->

@@ -371,7 +371,7 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
             memcpy(&p, cmd->params, sizeof(p));
             if (tg_total != 256u || cmd->grid[0] != 1u || cmd->grid[1] != 1u || cmd->grid[2] != 1u ||
                 p.pairs == 0u || p.pairs > (uint32_t)INT32_MAX ||
-                p.E == 0u || p.E > 1024u || p.bm != 32u ||
+                p.E == 0u || p.E > 1024u || (p.bm != 16u && p.bm != 32u) ||
                 p.idx_is_s32 > 1u || p.pad0 != 0u || p.pad1 != 0u || p.pad2 != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
@@ -405,7 +405,7 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
                 p.E == 0u || p.E > 1024u || p.N == 0u ||
                 p.K == 0u || p.K > (uint32_t)INT32_MAX || (p.K % 64u) != 0u ||
                 p.m_lhs == 0u || p.x_mode > 2u ||
-                p.has_bias > 1u || p.lhs_idx_is_s32 > 1u || p.bm != 32u ||
+                p.has_bias > 1u || p.lhs_idx_is_s32 > 1u || (p.bm != 16u && p.bm != 32u) ||
                 p.max_tiles == 0u || p.pad0 != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
@@ -414,10 +414,10 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
                 return DFM_M4_E_BOUNDS;
             }
             if (p.x_mode == 0u && p.t_dim == 0u) return DFM_M4_E_BOUNDS;
-            uint64_t gx_need = dfm_m4_ceil_div_u64(p.N, 64u);
+            uint64_t gy_need = dfm_m4_ceil_div_u64(p.N, 64u);
             uint64_t gx_tot = 0u;
-            if (!dfm_m4_mul_u64(gx_need, 128u, &gx_tot) || gx_tot > UINT32_MAX ||
-                cmd->grid[0] != gx_need || cmd->grid[1] != p.max_tiles || cmd->grid[2] != 1u) {
+            if (!dfm_m4_mul_u64(p.max_tiles, 128u, &gx_tot) || gx_tot > UINT32_MAX ||
+                cmd->grid[0] != p.max_tiles || cmd->grid[1] != gy_need || cmd->grid[2] != 1u) {
                 return DFM_M4_E_BOUNDS;
             }
             uint64_t x_req = 0u, w_req = 0u, s_req = 0u, sp_req = 0u, td_req = 0u, out_req = 0u;
