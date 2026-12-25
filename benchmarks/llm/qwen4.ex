@@ -21,7 +21,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     Metal4Plan,
     NN,
     Quantization,
-    Recurrence
+    Recurrence,
+    TieredTable
   }
 
   @default_repo_id "mlx-community/Qwen4-35B-A3B-4bit-text"
@@ -487,6 +488,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     gpu_cache_limit = Keyword.get(opts, :gpu_cache_limit, 0)
     io_concurrency = Keyword.get(opts, :io_concurrency, 4)
 
+    {ple_offload?, ple_cache_mib} =
+      resolve_ple_offload_opts!(
+        Keyword.get(opts, :ple_offload),
+        Keyword.get(opts, :ple_cache_mib)
+      )
+
     cfg = read_config!(model_dir)
     store = Safetensors.open!(model_dir)
     validate_converted_checkpoint!(store, cfg)
@@ -530,13 +537,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
               end
 
             try do
-              # Load PLE paired arenas in parallel DirtyIO tasks
+              # Load PLE paired arenas on GPU or open storage-backed TieredTable handles
               ple_by_layer =
                 cfg.ple_layers
                 |> Enum.sort_by(&elem(&1, 0))
                 |> Enum.reduce(%{}, fn {layer_idx, ple_idx}, acc ->
                   try do
-                    entry = load_ple_gpu!(store, layer_idx, ple_idx, cfg, gpu_opts, io_concurrency)
+                    entry =
+                      if ple_offload? do
+                        load_ple_tiered!(store, layer_idx, ple_idx, cfg, gpu_opts, ple_cache_mib)
+                      else
+                        load_ple_gpu!(store, layer_idx, ple_idx, cfg, gpu_opts, io_concurrency)
+                      end
+
                     Map.put(acc, layer_idx, entry)
                   rescue
                     e ->
@@ -613,6 +626,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       gpu_limit_opts: gpu_limit_opts,
       embed: embed_qw,
       ple: ple_by_layer,
+      ple_offload: ple_offload?,
+      ple_cache_mib: ple_cache_mib,
       layers: layers,
       final_hc: final_hc,
       lm_head: lm_head_qw,
@@ -1626,10 +1641,130 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     %{
       ple_idx: ple_idx,
+      offloaded?: false,
       table_rows: table_rows,
       multipliers: mults,
       weights: {List.to_tuple(arenas), kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w}
     }
+  end
+
+  @doc false
+  def load_ple_tiered!(store, layer_idx, ple_idx, cfg, gpu_opts, cache_mib) do
+    pp = "model.layers.#{layer_idx}.ple"
+    table_rows = ngram_head_vocab_sizes(cfg, ple_idx)
+    mults = ngram_multipliers(cfg, ple_idx)
+    head_dim = cfg.ple_head_dim
+
+    table_specs =
+      table_rows
+      |> Enum.with_index()
+      |> Enum.map(fn {expected_rows, head_i} ->
+        base = "#{pp}.ple_embedding.ngram_embedding.#{head_i}"
+
+        {mw, ms, mb} =
+          validate_ple_table_meta!(
+            store.entries,
+            base,
+            expected_rows,
+            head_dim,
+            cfg.group_size,
+            cfg.quant_mode
+          )
+
+        w_path = Map.get(mw, :real_path, mw.shard)
+        s_path = Map.get(ms, :real_path, ms.shard)
+        b_path = if mb != nil, do: Map.get(mb, :real_path, mb.shard), else: nil
+
+        %{
+          path: w_path,
+          w_path: w_path,
+          w_offset: mw.offset,
+          s_path: s_path,
+          s_offset: ms.offset,
+          b_path: b_path,
+          b_offset: if(mb != nil, do: mb.offset, else: nil),
+          rows: expected_rows,
+          dim: head_dim,
+          bits: cfg.bits,
+          group_size: cfg.group_size,
+          mode: cfg.quant_mode,
+          type: :bf16
+        }
+      end)
+
+    tiered_table = TieredTable.open!(table_specs, cache_mib: cache_mib, nocache: true)
+
+    [kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w] =
+      try do
+        load_seq_with_rollback!([
+          fn ->
+            load_fused_qw_gpu!(
+              store,
+              ["#{pp}.key_proj", "#{pp}.value_proj"],
+              cfg,
+              gpu_opts,
+              [cfg.hc_dim, cfg.hidden_size],
+              cfg.ple_embed_dim
+            )
+          end,
+          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.norm_key.weight", gpu_opts) end,
+          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.norm_query.weight", gpu_opts) end,
+          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.norm_conv.weight", gpu_opts) end,
+          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.conv1d.weight", gpu_opts) end
+        ])
+      rescue
+        e ->
+          TieredTable.close(tiered_table)
+          reraise e, __STACKTRACE__
+      catch
+        kind, reason ->
+          TieredTable.close(tiered_table)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    %{
+      ple_idx: ple_idx,
+      offloaded?: true,
+      tiered_table: tiered_table,
+      table_rows: table_rows,
+      multipliers: mults,
+      weights: {kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w}
+    }
+  end
+
+  @doc false
+  def resolve_ple_offload_opts!(nil, nil), do: {false, 0}
+  def resolve_ple_offload_opts!(false, nil), do: {false, 0}
+  def resolve_ple_offload_opts!(false, 0), do: {false, 0}
+
+  def resolve_ple_offload_opts!(false, m) when is_integer(m) and m > 0 do
+    raise ArgumentError, "cannot set :ple_cache_mib (#{m}) when :ple_offload is false"
+  end
+
+  def resolve_ple_offload_opts!(nil, 0), do: {false, 0}
+  def resolve_ple_offload_opts!(nil, m) when is_integer(m) and m > 0, do: {true, m}
+  def resolve_ple_offload_opts!(true, nil), do: {true, 256}
+  def resolve_ple_offload_opts!(true, m) when is_integer(m) and m >= 0, do: {true, m}
+
+  def resolve_ple_offload_opts!(offload, cache_mib) do
+    raise ArgumentError,
+          "invalid PLE offload options ple_offload=#{inspect(offload)}, ple_cache_mib=#{inspect(cache_mib)}"
+  end
+
+  @doc """
+  Closes any storage-backed PLE `TieredTable` handles held by `model`.
+  """
+  def close_model(model) when is_map(model) do
+    model
+    |> Map.get(:ple, %{})
+    |> Enum.each(fn {_idx, entry} ->
+      case Map.get(entry, :tiered_table) do
+        %TieredTable{} = tt -> TieredTable.close(tt)
+        _ -> :ok
+      end
+    end)
+
+    :ok
   end
 
   defp load_seq_with_rollback!(loaders) do
@@ -1648,6 +1783,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       end
     end)
     |> Enum.reverse()
+  end
+
+  defp deallocate_loaded_tensors(%TieredTable{} = tt) do
+    TieredTable.close(tt)
   end
 
   defp deallocate_loaded_tensors(%Nx.Tensor{data: %Backend{device: :gpu}} = t) do
@@ -1809,6 +1948,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   deftransformp validate_ple_ngram_opts!(opts) do
+    check_ple_ngram_opts!(opts)
+  end
+
+  defp check_ple_ngram_opts!(opts) do
     ngram_size = Keyword.get(opts, :ngram_size, 3)
     mults = Keyword.fetch!(opts, :ple_multipliers)
 
@@ -2108,37 +2251,91 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     {rows, hist_new}
   end
 
-  defnp ple_sublayer(
+  @doc false
+  def ple_ngram_rows_cpu(token_ids, {prev2, prev1}, opts)
+      when is_list(token_ids) and is_integer(prev2) and is_integer(prev1) do
+    eos = Keyword.fetch!(opts, :eos_token_id)
+    h_per = Keyword.fetch!(opts, :heads_per_ngram)
+    table_rows = Keyword.fetch!(opts, :ple_table_rows)
+    [m0, m1, m2] = check_ple_ngram_opts!(opts)
+    sizes_2 = Enum.slice(table_rows, 0, h_per)
+    sizes_3 = Enum.slice(table_rows, h_per, h_per)
+
+    {chunks_rev, next_hist} =
+      Enum.reduce(token_ids, {[], {prev2, prev1}}, fn t0, {acc, {p2, p1}} ->
+        t1 = p1
+        t2 = if t1 == eos, do: eos, else: p2
+        h2 = bxor(t0 * m0, t1 * m1)
+        h3 = bxor(h2, t2 * m2)
+
+        row_bin =
+          for(s <- sizes_2, into: <<>>, do: <<rem(h2, s)::little-signed-32>>) <>
+            for(s <- sizes_3, into: <<>>, do: <<rem(h3, s)::little-signed-32>>)
+
+        {[row_bin | acc], {p1, t0}}
+      end)
+
+    {chunks_rev |> Enum.reverse() |> IO.iodata_to_binary(), next_hist}
+  end
+
+  defp ple_entry_offloaded?(ple_entry) when is_map(ple_entry) do
+    Map.get(ple_entry, :offloaded?, false) == true
+  end
+
+  defp ple_hist_key(%Nx.Tensor{data: %Backend{ref: ref}}), do: ref
+  defp ple_hist_key(%Nx.Tensor{data: %Nx.BinaryBackend{state: bin}}), do: bin
+  defp ple_hist_key(other), do: other
+
+  @doc false
+  def gather_ple_emb_cpu(cfg, ple_entry, ids_host, ids_gpu, ph, ple_hist_cpu, layer_idx) do
+    token_ids =
+      if is_list(ids_host) do
+        ids_host
+      else
+        read_tensor_flat_list_unpinned!(ids_gpu)
+      end
+
+    ph_key = ple_hist_key(ph)
+
+    hist_pair =
+      case Map.get(ple_hist_cpu, layer_idx) do
+        {^ph_key, pair} ->
+          pair
+
+        _ ->
+          [p2, p1] = read_tensor_flat_list_unpinned!(ph)
+          {p2, p1}
+      end
+
+    {rows_bin, next_hist} =
+      ple_ngram_rows_cpu(token_ids, hist_pair, ple_opts_for(cfg, ple_entry))
+
+    emb_bin =
+      TieredTable.gather_rows!(ple_entry.tiered_table, rows_bin,
+        index_type: :s32,
+        zero_oob: true
+      )
+
+    emb =
+      emb_bin
+      |> Nx.from_binary({:bf, 16}, backend: Nx.BinaryBackend)
+      |> Nx.reshape({1, length(token_ids), cfg.ple_embed_dim})
+
+    {emb, Map.put(ple_hist_cpu, layer_idx, {ph_key, next_hist})}
+  end
+
+  defnp ple_sublayer_from_emb(
           h,
-          ids,
+          emb,
           ple_conv_state,
-          ple_hist,
-          {arenas_tuple, kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w},
+          {kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w},
           opts
         ) do
     hc = opts[:hc_count]
     d = opts[:hidden_size]
     hc_dim = hc * d
     eps = opts[:rms_norm_eps]
-    ple_head_dim = opts[:ple_head_dim]
-    ple_embed_dim = opts[:ple_embed_dim]
-    group_size = opts[:group_size]
-    quant_mode = opts[:quant_mode]
-    table_rows = opts[:ple_table_rows]
-    {b, t} = Nx.shape(ids)
-
-    {rows, hist_new} = ple_ngram_rows(ids, ple_hist, opts)
-
-    emb =
-      ple_gather_arenas(
-        arenas_tuple,
-        table_rows,
-        rows,
-        dim: ple_head_dim,
-        group_size: group_size,
-        mode: quant_mode
-      )
-      |> Nx.reshape({b, t, ple_embed_dim})
+    {b, t, _} = Nx.shape(emb)
 
     kv = Quantization.matmul(emb, kv_proj_qw)
     key_raw = Nx.slice_along_axis(kv, 0, hc_dim, axis: -1)
@@ -2175,6 +2372,46 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     # h + (gated + conv_out)
     ple_delta = Nx.add(gated, conv_out)
     h_out = Nx.add(h, ple_delta)
+    {h_out, ple_conv_new}
+  end
+
+  defnp ple_sublayer(
+          h,
+          ids,
+          ple_conv_state,
+          ple_hist,
+          {arenas_tuple, kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w},
+          opts
+        ) do
+    ple_head_dim = opts[:ple_head_dim]
+    ple_embed_dim = opts[:ple_embed_dim]
+    group_size = opts[:group_size]
+    quant_mode = opts[:quant_mode]
+    table_rows = opts[:ple_table_rows]
+    {b, t} = Nx.shape(ids)
+
+    {rows, hist_new} = ple_ngram_rows(ids, ple_hist, opts)
+
+    emb =
+      ple_gather_arenas(
+        arenas_tuple,
+        table_rows,
+        rows,
+        dim: ple_head_dim,
+        group_size: group_size,
+        mode: quant_mode
+      )
+      |> Nx.reshape({b, t, ple_embed_dim})
+
+    {h_out, ple_conv_new} =
+      ple_sublayer_from_emb(
+        h,
+        emb,
+        ple_conv_state,
+        {kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w},
+        opts
+      )
+
     {h_out, ple_conv_new, hist_new}
   end
 
@@ -2248,6 +2485,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     ple_sublayer(h, ids, ple_conv_state, ple_hist, ple_weights, opts)
   end
 
+  defn ple_block_from_emb(h, emb, ple_conv_state, ple_weights, opts \\ []) do
+    ple_sublayer_from_emb(h, emb, ple_conv_state, ple_weights, opts)
+  end
+
   defn deltanet_layer(h, conv_state, rec_state, layer_weights, opts \\ []) do
     deltanet_layer_body(h, conv_state, rec_state, layer_weights, opts)
   end
@@ -2270,6 +2511,22 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     {h2, c2n, r2n} = deltanet_layer_body(h1, c2, r2, w2, opts)
     {h3, k3n, v3n, rk3n, bk3n} = qsa_layer_body(h2, k3, v3, rk3, bk3, pos, w3, opts)
     {h3, {c0n, r0n, ple_conv_n, ple_hist_n, c1n, r1n, c2n, r2n, k3n, v3n, rk3n, bk3n}}
+  end
+
+  defn first4_block_from_emb(
+         h,
+         emb,
+         {c0, r0, ple_conv, c1, r1, c2, r2, k3, v3, rk3, bk3},
+         pos,
+         {w0, ple_w, w1, w2, w3},
+         opts \\ []
+       ) do
+    {h0, c0n, r0n} = deltanet_layer_body(h, c0, r0, w0, opts)
+    {hp, ple_conv_n} = ple_sublayer_from_emb(h0, emb, ple_conv, ple_w, opts)
+    {h1, c1n, r1n} = deltanet_layer_body(hp, c1, r1, w1, opts)
+    {h2, c2n, r2n} = deltanet_layer_body(h1, c2, r2, w2, opts)
+    {h3, k3n, v3n, rk3n, bk3n} = qsa_layer_body(h2, k3, v3, rk3, bk3, pos, w3, opts)
+    {h3, {c0n, r0n, ple_conv_n, c1n, r1n, c2n, r2n, k3n, v3n, rk3n, bk3n}}
   end
 
   defn regular4_block(
@@ -2449,7 +2706,18 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         {layer_idx, {pc, ph}}
       end)
 
-    %{layers: layer_states, ple: ple_states, pos: 0, max_seq: max_seq}
+    ple_hist_cpu =
+      Map.new(ple_states, fn {layer_idx, {_pc, ph}} ->
+        {layer_idx, {ple_hist_key(ph), {cfg.eos_token_id, cfg.eos_token_id}}}
+      end)
+
+    %{
+      layers: layer_states,
+      ple: ple_states,
+      ple_hist_cpu: ple_hist_cpu,
+      pos: 0,
+      max_seq: max_seq
+    }
   end
 
   defp validate_prompt_ids!(prompt_ids, vocab_size) when is_list(prompt_ids) do
@@ -3071,6 +3339,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     h1_tmpl = Nx.template({1, 1, cfg.hc_dim}, :bf16) |> Nx.donatable()
     ids1_tmpl = Nx.template({1, 1}, :s64)
+    emb1_tmpl = Nx.template({1, 1, cfg.ple_embed_dim}, :bf16)
     pos_tmpl = Nx.template({}, :s64)
 
     dn_idx = Enum.find_index(cfg.layer_types, &(&1 == :linear_attention))
@@ -3095,11 +3364,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         w_ple_tmpl = Nx.to_template(ple_entry.weights)
 
         compiled =
-          DarkFlameMaster.compile(
-            fn h, ids, pc, ph, pw -> ple_block(h, ids, pc, ph, pw, p_opts) end,
-            [h1_tmpl, ids1_tmpl, st.ple_conv, st.ple_hist, w_ple_tmpl],
-            compile_opts
-          )
+          if ple_entry_offloaded?(ple_entry) do
+            DarkFlameMaster.compile(
+              fn h, emb, pc, pw -> ple_block_from_emb(h, emb, pc, pw, p_opts) end,
+              [h1_tmpl, emb1_tmpl, st.ple_conv, w_ple_tmpl],
+              compile_opts
+            )
+          else
+            DarkFlameMaster.compile(
+              fn h, ids, pc, ph, pw -> ple_block(h, ids, pc, ph, pw, p_opts) end,
+              [h1_tmpl, ids1_tmpl, st.ple_conv, st.ple_hist, w_ple_tmpl],
+              compile_opts
+            )
+          end
 
         {layer_idx, compiled}
       end)
@@ -3172,6 +3449,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           {st.gdn_conv, st.gdn_rec, st.ple_conv, st.ple_hist, st.gdn_conv, st.gdn_rec,
            st.gdn_conv, st.gdn_rec, st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k}
 
+        f4_offload_st_tmpl =
+          {st.gdn_conv, st.gdn_rec, st.ple_conv, st.gdn_conv, st.gdn_rec, st.gdn_conv, st.gdn_rec,
+           st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k}
+
         ple1_indices =
           for {:ple1_4, ple_idx, _w_grp} <- block4_schedule, uniq: true, do: ple_idx
 
@@ -3184,22 +3465,51 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             w_ple_tmpl = Nx.to_template(ple_entry.weights)
             f4_w_tmpl = {w_dn_tmpl, w_ple_tmpl, w_dn_tmpl, w_dn_tmpl, w_qsa_tmpl}
 
-            f4_d =
-              DarkFlameMaster.compile(
-                fn h, ids, s, pos, w -> first4_block(h, ids, s, pos, w, p_dense_opts) end,
-                [h1_tmpl, ids1_tmpl, f4_st_tmpl, pos_tmpl, f4_w_tmpl],
-                compile_opts
-              )
+            {f4_d, f4_s} =
+              if ple_entry_offloaded?(ple_entry) do
+                fd =
+                  DarkFlameMaster.compile(
+                    fn h, emb, s, pos, w ->
+                      first4_block_from_emb(h, emb, s, pos, w, p_dense_opts)
+                    end,
+                    [h1_tmpl, emb1_tmpl, f4_offload_st_tmpl, pos_tmpl, f4_w_tmpl],
+                    compile_opts
+                  )
 
-            f4_s =
-              if compile_sparse? do
-                DarkFlameMaster.compile(
-                  fn h, ids, s, pos, w -> first4_block(h, ids, s, pos, w, p_sparse_opts) end,
-                  [h1_tmpl, ids1_tmpl, f4_st_tmpl, pos_tmpl, f4_w_tmpl],
-                  compile_opts
-                )
+                fs =
+                  if compile_sparse? do
+                    DarkFlameMaster.compile(
+                      fn h, emb, s, pos, w ->
+                        first4_block_from_emb(h, emb, s, pos, w, p_sparse_opts)
+                      end,
+                      [h1_tmpl, emb1_tmpl, f4_offload_st_tmpl, pos_tmpl, f4_w_tmpl],
+                      compile_opts
+                    )
+                  else
+                    nil
+                  end
+
+                {fd, fs}
               else
-                nil
+                fd =
+                  DarkFlameMaster.compile(
+                    fn h, ids, s, pos, w -> first4_block(h, ids, s, pos, w, p_dense_opts) end,
+                    [h1_tmpl, ids1_tmpl, f4_st_tmpl, pos_tmpl, f4_w_tmpl],
+                    compile_opts
+                  )
+
+                fs =
+                  if compile_sparse? do
+                    DarkFlameMaster.compile(
+                      fn h, ids, s, pos, w -> first4_block(h, ids, s, pos, w, p_sparse_opts) end,
+                      [h1_tmpl, ids1_tmpl, f4_st_tmpl, pos_tmpl, f4_w_tmpl],
+                      compile_opts
+                    )
+                  else
+                    nil
+                  end
+
+                {fd, fs}
               end
 
             {Map.put(d_acc, ple_idx, f4_d), Map.put(s_acc, ple_idx, f4_s)}
@@ -3280,6 +3590,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           )
         h_tmpl = Nx.template({1, seq, cfg.hc_dim}, :bf16) |> Nx.donatable()
         ids_tmpl = Nx.template({1, seq}, :s64)
+        emb_tmpl = Nx.template({1, seq, cfg.ple_embed_dim}, :bf16)
         pos_tmpl = Nx.template({}, :s64)
 
         dn_idx = Enum.find_index(cfg.layer_types, &(&1 == :linear_attention))
@@ -3308,11 +3619,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             w_ple_tmpl = Nx.to_template(ple_entry.weights)
 
             compiled =
-              DarkFlameMaster.compile(
-                fn h, ids, pc, ph, pw -> ple_block(h, ids, pc, ph, pw, p_opts) end,
-                [h_tmpl, ids_tmpl, st.ple_conv, st.ple_hist, w_ple_tmpl],
-                compile_opts
-              )
+              if ple_entry_offloaded?(ple_entry) do
+                DarkFlameMaster.compile(
+                  fn h, emb, pc, pw -> ple_block_from_emb(h, emb, pc, pw, p_opts) end,
+                  [h_tmpl, emb_tmpl, st.ple_conv, w_ple_tmpl],
+                  compile_opts
+                )
+              else
+                DarkFlameMaster.compile(
+                  fn h, ids, pc, ph, pw -> ple_block(h, ids, pc, ph, pw, p_opts) end,
+                  [h_tmpl, ids_tmpl, st.ple_conv, st.ple_hist, w_ple_tmpl],
+                  compile_opts
+                )
+              end
 
             {layer_idx, compiled}
           end)
@@ -3407,50 +3726,78 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     h0 = pf.embed_fn.(ids_gpu, engine.model.embed)
 
-    {h_final, new_layers_rev, new_ple} =
+    {h_final, new_layers_rev, new_ple, new_ple_hist_cpu} =
       Enum.zip([0..(cfg.num_hidden_layers - 1), engine.model.layers, caches.layers])
-      |> Enum.reduce({h0, [], caches.ple}, fn {idx, lw, lstate}, {h, acc, ple_acc} ->
-        {h, ple_acc} =
-          case Map.fetch(engine.model.ple, idx) do
-            {:ok, ple_entry} ->
-              {pc, ph} = Map.fetch!(ple_acc, idx)
-              ple_fn = Map.fetch!(pf.ple_fns, idx)
+      |> Enum.reduce(
+        {h0, [], caches.ple, Map.get(caches, :ple_hist_cpu, %{})},
+        fn {idx, lw, lstate}, {h, acc, ple_acc, ple_hist_acc} ->
+          {h, ple_acc, ple_hist_acc} =
+            case Map.fetch(engine.model.ple, idx) do
+              {:ok, ple_entry} ->
+                {pc, ph} = Map.fetch!(ple_acc, idx)
+                ple_fn = Map.fetch!(pf.ple_fns, idx)
 
-              {h_p, pc_n, ph_n} =
-                ple_fn.(
+                if ple_entry_offloaded?(ple_entry) do
+                  {emb, ple_hist_next} =
+                    gather_ple_emb_cpu(
+                      cfg,
+                      ple_entry,
+                      prompt_ids,
+                      ids_gpu,
+                      ph,
+                      ple_hist_acc,
+                      idx
+                    )
+
+                  {h_p, pc_n} =
+                    ple_fn.(
+                      Nx.donatable(h),
+                      emb,
+                      Nx.donatable(pc),
+                      ple_entry.weights
+                    )
+
+                  {h_p, Map.put(ple_acc, idx, {pc_n, ph}), ple_hist_next}
+                else
+                  {h_p, pc_n, ph_n} =
+                    ple_fn.(
+                      Nx.donatable(h),
+                      ids_gpu,
+                      Nx.donatable(pc),
+                      Nx.donatable(ph),
+                      ple_entry.weights
+                    )
+
+                  {h_p, Map.put(ple_acc, idx, {pc_n, ph_n}), ple_hist_acc}
+                end
+
+              :error ->
+                {h, ple_acc, ple_hist_acc}
+            end
+
+          case lstate do
+            {:linear, cs, rs} ->
+              {h_n, cs_n, rs_n} =
+                pf.dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
+
+              {h_n, [{:linear, cs_n, rs_n} | acc], ple_acc, ple_hist_acc}
+
+            {:attn, kc, vc, rk, bk} ->
+              {h_n, kc_n, vc_n, rk_n, bk_n} =
+                pf.qsa_fn.(
                   Nx.donatable(h),
-                  ids_gpu,
-                  Nx.donatable(pc),
-                  Nx.donatable(ph),
-                  ple_entry.weights
+                  Nx.donatable(kc),
+                  Nx.donatable(vc),
+                  Nx.donatable(rk),
+                  Nx.donatable(bk),
+                  pos_gpu,
+                  lw
                 )
 
-              {h_p, Map.put(ple_acc, idx, {pc_n, ph_n})}
-
-            :error ->
-              {h, ple_acc}
+              {h_n, [{:attn, kc_n, vc_n, rk_n, bk_n} | acc], ple_acc, ple_hist_acc}
           end
-
-        case lstate do
-          {:linear, cs, rs} ->
-            {h_n, cs_n, rs_n} = pf.dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
-            {h_n, [{:linear, cs_n, rs_n} | acc], ple_acc}
-
-          {:attn, kc, vc, rk, bk} ->
-            {h_n, kc_n, vc_n, rk_n, bk_n} =
-              pf.qsa_fn.(
-                Nx.donatable(h),
-                Nx.donatable(kc),
-                Nx.donatable(vc),
-                Nx.donatable(rk),
-                Nx.donatable(bk),
-                pos_gpu,
-                lw
-              )
-
-            {h_n, [{:attn, kc_n, vc_n, rk_n, bk_n} | acc], ple_acc}
         end
-      end)
+      )
 
     tok = pf.lm_fn.(h_final, engine.model.final_hc, engine.model.lm_head)
     if sync?, do: :ok = GPU.sync()
@@ -3459,6 +3806,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
      %{
        layers: Enum.reverse(new_layers_rev),
        ple: new_ple,
+       ple_hist_cpu: new_ple_hist_cpu,
        pos: pos_offset + seq,
        max_seq: engine.max_seq
      }, engine}
@@ -3491,65 +3839,95 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     :ok = GPU.sync()
     embed_probe = probe_last_slice(h0, cfg.hidden_size)
 
-    {h_final, _layers_rev, _ple, probes} =
+    {h_final, _layers_rev, _ple, _ple_hist_cpu, probes} =
       Enum.zip([0..(cfg.num_hidden_layers - 1), engine.model.layers, caches.layers])
-      |> Enum.reduce({h0, [], caches.ple, %{"embed" => embed_probe}}, fn {idx, lw, lstate},
-                                                                         {h, acc, ple_acc, p_acc} ->
-        {h, ple_acc, p_acc} =
-          case Map.fetch(engine.model.ple, idx) do
-            {:ok, ple_entry} ->
-              {pc, ph} = Map.fetch!(ple_acc, idx)
-              ple_fn = Map.fetch!(pf.ple_fns, idx)
+      |> Enum.reduce(
+        {h0, [], caches.ple, Map.get(caches, :ple_hist_cpu, %{}), %{"embed" => embed_probe}},
+        fn {idx, lw, lstate}, {h, acc, ple_acc, ple_hist_acc, p_acc} ->
+          {h, ple_acc, ple_hist_acc, p_acc} =
+            case Map.fetch(engine.model.ple, idx) do
+              {:ok, ple_entry} ->
+                {pc, ph} = Map.fetch!(ple_acc, idx)
+                ple_fn = Map.fetch!(pf.ple_fns, idx)
 
-              {h_p, pc_n, ph_n} =
-                ple_fn.(
-                  Nx.donatable(h),
-                  ids_gpu,
-                  Nx.donatable(pc),
-                  Nx.donatable(ph),
-                  ple_entry.weights
-                )
+                {h_p, ple_acc_next, ple_hist_next} =
+                  if ple_entry_offloaded?(ple_entry) do
+                    {emb, ph_cpu_n} =
+                      gather_ple_emb_cpu(
+                        cfg,
+                        ple_entry,
+                        prompt_ids,
+                        ids_gpu,
+                        ph,
+                        ple_hist_acc,
+                        idx
+                      )
 
+                    {hp, pc_n} =
+                      ple_fn.(
+                        Nx.donatable(h),
+                        emb,
+                        Nx.donatable(pc),
+                        ple_entry.weights
+                      )
+
+                    {hp, Map.put(ple_acc, idx, {pc_n, ph}), ph_cpu_n}
+                  else
+                    {hp, pc_n, ph_n} =
+                      ple_fn.(
+                        Nx.donatable(h),
+                        ids_gpu,
+                        Nx.donatable(pc),
+                        Nx.donatable(ph),
+                        ple_entry.weights
+                      )
+
+                    {hp, Map.put(ple_acc, idx, {pc_n, ph_n}), ple_hist_acc}
+                  end
+
+                :ok = GPU.sync()
+
+                {h_p, ple_acc_next, ple_hist_next,
+                 Map.put(p_acc, "after_ple", probe_last_slice(h_p, cfg.hc_dim))}
+
+              :error ->
+                {h, ple_acc, ple_hist_acc, p_acc}
+            end
+
+          {h_n, st_n} =
+            case lstate do
+              {:linear, cs, rs} ->
+                {hn, csn, rsn} =
+                  pf.dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
+
+                {hn, {:linear, csn, rsn}}
+
+              {:attn, kc, vc, rk, bk} ->
+                {hn, kcn, vcn, rkn, bkn} =
+                  pf.qsa_fn.(
+                    Nx.donatable(h),
+                    Nx.donatable(kc),
+                    Nx.donatable(vc),
+                    Nx.donatable(rk),
+                    Nx.donatable(bk),
+                    pos_gpu,
+                    lw
+                  )
+
+                {hn, {:attn, kcn, vcn, rkn, bkn}}
+            end
+
+          p_acc =
+            if idx in [0, 1, 2, 3, cfg.num_hidden_layers - 1] do
               :ok = GPU.sync()
+              Map.put(p_acc, "layer_#{idx}", probe_last_slice(h_n, cfg.hc_dim))
+            else
+              p_acc
+            end
 
-              {h_p, Map.put(ple_acc, idx, {pc_n, ph_n}),
-               Map.put(p_acc, "after_ple", probe_last_slice(h_p, cfg.hc_dim))}
-
-            :error ->
-              {h, ple_acc, p_acc}
-          end
-
-        {h_n, st_n} =
-          case lstate do
-            {:linear, cs, rs} ->
-              {hn, csn, rsn} = pf.dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
-              {hn, {:linear, csn, rsn}}
-
-            {:attn, kc, vc, rk, bk} ->
-              {hn, kcn, vcn, rkn, bkn} =
-                pf.qsa_fn.(
-                  Nx.donatable(h),
-                  Nx.donatable(kc),
-                  Nx.donatable(vc),
-                  Nx.donatable(rk),
-                  Nx.donatable(bk),
-                  pos_gpu,
-                  lw
-                )
-
-              {hn, {:attn, kcn, vcn, rkn, bkn}}
-          end
-
-        p_acc =
-          if idx in [0, 1, 2, 3, cfg.num_hidden_layers - 1] do
-            :ok = GPU.sync()
-            Map.put(p_acc, "layer_#{idx}", probe_last_slice(h_n, cfg.hc_dim))
-          else
-            p_acc
-          end
-
-        {h_n, [st_n | acc], ple_acc, p_acc}
-      end)
+          {h_n, [st_n | acc], ple_acc, ple_hist_acc, p_acc}
+        end
+      )
 
     {mixed_final, logits} = pf.logits_fn.(h_final, engine.model.final_hc, engine.model.lm_head)
     :ok = GPU.sync()
@@ -3603,15 +3981,48 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   and sparse block-indexed QSA for `pos_int >= indexer_budget` (`kv_len > 2048`).
   """
   def run_decode_step(engine, token_gpu, pos_gpu, pos_int, caches) do
-    do_run_decode_step(engine, token_gpu, pos_gpu, pos_int, caches, true)
+    do_run_decode_step(engine, token_gpu, pos_gpu, pos_int, caches, true, nil)
   end
 
   @doc false
   def run_decode_step_unchecked(engine, token_gpu, pos_gpu, pos_int, caches) do
-    do_run_decode_step(engine, token_gpu, pos_gpu, pos_int, caches, false)
+    do_run_decode_step(engine, token_gpu, pos_gpu, pos_int, caches, false, nil)
   end
 
-  defp do_run_decode_step(engine, token_gpu, pos_gpu, pos_int, caches, check_caller_inputs?) do
+  defp ensure_ple_hist_cpu_seeded(caches, ple_map) do
+    ple_hist_cpu = Map.get(caches, :ple_hist_cpu, %{})
+
+    seeded =
+      Enum.reduce(ple_map, ple_hist_cpu, fn {layer_idx, ple_entry}, acc ->
+        if ple_entry_offloaded?(ple_entry) do
+          {_pc, ph} = Map.fetch!(caches.ple, layer_idx)
+          ph_key = ple_hist_key(ph)
+
+          case Map.get(acc, layer_idx) do
+            {^ph_key, _pair} ->
+              acc
+
+            _ ->
+              [p2, p1] = read_tensor_flat_list_unpinned!(ph)
+              Map.put(acc, layer_idx, {ph_key, {p2, p1}})
+          end
+        else
+          acc
+        end
+      end)
+
+    Map.put(caches, :ple_hist_cpu, seeded)
+  end
+
+  defp do_run_decode_step(
+         engine,
+         token_gpu,
+         pos_gpu,
+         pos_int,
+         caches,
+         check_caller_inputs?,
+         ids_host
+       ) do
     if not is_integer(pos_int) or pos_int < 0 or pos_int >= engine.max_seq do
       raise ArgumentError,
             "decode position #{inspect(pos_int)} out of bounds for max_seq=#{engine.max_seq}"
@@ -3635,10 +4046,21 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     validate_token_gpu!(token_gpu, cfg.vocab_size, val_opts, check_caller_inputs?)
     sparse? = pos_int >= cfg.indexer_budget
     ids_gpu = Nx.reshape(token_gpu, {1, 1})
+
+    {ids_host, caches} =
+      if Map.get(engine.model, :ple_offload, false) do
+        resolved_ids =
+          if is_list(ids_host), do: ids_host, else: read_tensor_flat_list_unpinned!(token_gpu)
+
+        {resolved_ids, ensure_ple_hist_cpu_seeded(caches, engine.model.ple)}
+      else
+        {ids_host, caches}
+      end
+
     h0 = engine.embed_dec_fn.(ids_gpu, engine.model.embed)
 
     {h_final, new_caches} =
-      do_run_decode_layers(engine, h0, ids_gpu, pos_gpu, sparse?, caches, false)
+      do_run_decode_layers(engine, h0, ids_gpu, pos_gpu, sparse?, caches, false, ids_host)
 
     next_tok = engine.lm_dec_fn.(h_final, engine.model.final_hc, engine.model.lm_head)
     {next_tok, Map.merge(new_caches, %{pos: pos_int + 1, max_seq: engine.max_seq})}
@@ -3713,11 +4135,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   @doc false
-  def run_decode_layers(engine, h0, ids_gpu, pos_gpu, sparse?, caches) do
-    do_run_decode_layers(engine, h0, ids_gpu, pos_gpu, sparse?, caches, true)
+  def run_decode_layers(engine, h0, ids_gpu, pos_gpu, sparse?, caches, ids_host \\ nil) do
+    do_run_decode_layers(engine, h0, ids_gpu, pos_gpu, sparse?, caches, true, ids_host)
   end
 
-  defp do_run_decode_layers(engine, h0, ids_gpu, pos_gpu, sparse?, caches, validate?) do
+  defp do_run_decode_layers(engine, h0, ids_gpu, pos_gpu, sparse?, caches, validate?, ids_host) do
     if validate? do
       val_opts = engine_cache_val_opts(engine)
 
@@ -3734,14 +4156,21 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       end
     end
 
+    ids_host =
+      if ids_host == nil and Map.get(engine.model, :ple_offload, false) do
+        read_tensor_flat_list_unpinned!(ids_gpu)
+      else
+        ids_host
+      end
+
     if engine.block_layers == 4 do
-      do_run_decode_block4(engine, h0, ids_gpu, pos_gpu, sparse?, caches, false)
+      do_run_decode_block4(engine, h0, ids_gpu, pos_gpu, sparse?, caches, false, ids_host)
     else
-      run_decode_1layer(engine, h0, ids_gpu, pos_gpu, sparse?, caches)
+      run_decode_1layer(engine, h0, ids_gpu, pos_gpu, sparse?, caches, ids_host)
     end
   end
 
-  defp run_decode_1layer(engine, h0, ids_gpu, pos_gpu, sparse?, caches) do
+  defp run_decode_1layer(engine, h0, ids_gpu, pos_gpu, sparse?, caches, ids_host) do
     cfg = engine.model.config
     qsa_fn = if sparse?, do: engine.qsa_dec_sparse_fn, else: engine.qsa_dec_dense_fn
     has_attn? = Enum.any?(caches.layers, &match?({:attn, _, _, _, _}, &1))
@@ -3760,57 +4189,84 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       raise ArgumentError, "missing compiled linear attention decode template"
     end
 
-    {h_final, layers_rev, new_ple} =
+    {h_final, layers_rev, new_ple, new_ple_hist_cpu} =
       Enum.zip([0..(cfg.num_hidden_layers - 1), engine.model.layers, caches.layers])
-      |> Enum.reduce({h0, [], caches.ple}, fn {idx, lw, lstate}, {h, acc, ple_acc} ->
-        {h, ple_acc} =
-          case Map.fetch(engine.model.ple, idx) do
-            {:ok, ple_entry} ->
-              {pc, ph} = Map.fetch!(ple_acc, idx)
-              ple_fn = Map.fetch!(engine.ple_dec_fns, idx)
+      |> Enum.reduce(
+        {h0, [], caches.ple, Map.get(caches, :ple_hist_cpu, %{})},
+        fn {idx, lw, lstate}, {h, acc, ple_acc, ple_hist_acc} ->
+          {h, ple_acc, ple_hist_acc} =
+            case Map.fetch(engine.model.ple, idx) do
+              {:ok, ple_entry} ->
+                {pc, ph} = Map.fetch!(ple_acc, idx)
+                ple_fn = Map.fetch!(engine.ple_dec_fns, idx)
 
-              {h_p, pc_n, ph_n} =
-                ple_fn.(
+                if ple_entry_offloaded?(ple_entry) do
+                  {emb, ple_hist_next} =
+                    gather_ple_emb_cpu(
+                      cfg,
+                      ple_entry,
+                      ids_host,
+                      ids_gpu,
+                      ph,
+                      ple_hist_acc,
+                      idx
+                    )
+
+                  {h_p, pc_n} =
+                    ple_fn.(
+                      Nx.donatable(h),
+                      emb,
+                      Nx.donatable(pc),
+                      ple_entry.weights
+                    )
+
+                  {h_p, Map.put(ple_acc, idx, {pc_n, ph}), ple_hist_next}
+                else
+                  {h_p, pc_n, ph_n} =
+                    ple_fn.(
+                      Nx.donatable(h),
+                      ids_gpu,
+                      Nx.donatable(pc),
+                      Nx.donatable(ph),
+                      ple_entry.weights
+                    )
+
+                  {h_p, Map.put(ple_acc, idx, {pc_n, ph_n}), ple_hist_acc}
+                end
+
+              :error ->
+                {h, ple_acc, ple_hist_acc}
+            end
+
+          case lstate do
+            {:linear, cs, rs} ->
+              {h_n, cs_n, rs_n} =
+                engine.dn_dec_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
+
+              {h_n, [{:linear, cs_n, rs_n} | acc], ple_acc, ple_hist_acc}
+
+            {:attn, kc, vc, rk, bk} ->
+              {h_n, kc_n, vc_n, rk_n, bk_n} =
+                qsa_fn.(
                   Nx.donatable(h),
-                  ids_gpu,
-                  Nx.donatable(pc),
-                  Nx.donatable(ph),
-                  ple_entry.weights
+                  Nx.donatable(kc),
+                  Nx.donatable(vc),
+                  Nx.donatable(rk),
+                  Nx.donatable(bk),
+                  pos_gpu,
+                  lw
                 )
 
-              {h_p, Map.put(ple_acc, idx, {pc_n, ph_n})}
-
-            :error ->
-              {h, ple_acc}
+              {h_n, [{:attn, kc_n, vc_n, rk_n, bk_n} | acc], ple_acc, ple_hist_acc}
           end
-
-        case lstate do
-          {:linear, cs, rs} ->
-            {h_n, cs_n, rs_n} =
-              engine.dn_dec_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
-
-            {h_n, [{:linear, cs_n, rs_n} | acc], ple_acc}
-
-          {:attn, kc, vc, rk, bk} ->
-            {h_n, kc_n, vc_n, rk_n, bk_n} =
-              qsa_fn.(
-                Nx.donatable(h),
-                Nx.donatable(kc),
-                Nx.donatable(vc),
-                Nx.donatable(rk),
-                Nx.donatable(bk),
-                pos_gpu,
-                lw
-              )
-
-            {h_n, [{:attn, kc_n, vc_n, rk_n, bk_n} | acc], ple_acc}
         end
-      end)
+      )
 
     {h_final,
      Map.merge(Map.take(caches, [:pos, :max_seq]), %{
        layers: Enum.reverse(layers_rev),
-       ple: new_ple
+       ple: new_ple,
+       ple_hist_cpu: new_ple_hist_cpu
      })}
   end
 
@@ -3841,17 +4297,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   @doc false
-  def run_decode_block4(engine, h0, ids_gpu, pos_gpu, sparse?, caches) do
-    do_run_decode_block4(engine, h0, ids_gpu, pos_gpu, sparse?, caches, true)
+  def run_decode_block4(engine, h0, ids_gpu, pos_gpu, sparse?, caches, ids_host \\ nil) do
+    do_run_decode_block4(engine, h0, ids_gpu, pos_gpu, sparse?, caches, true, ids_host)
   end
 
-  defp do_run_decode_block4(engine, h0, ids_gpu, pos_gpu, sparse?, caches, validate?) do
+  defp do_run_decode_block4(engine, h0, ids_gpu, pos_gpu, sparse?, caches, validate?, ids_host) do
+    cfg = engine.model.config
+
     if validate? do
       val_opts = engine_cache_val_opts(engine)
 
       validate_caches_structure!(
         caches,
-        engine.model.config,
+        cfg,
         Map.get(engine, :max_seq),
         engine.model.ple,
         val_opts
@@ -3862,6 +4320,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       end
     end
 
+    ids_host =
+      if ids_host == nil and Map.get(engine.model, :ple_offload, false) do
+        read_tensor_flat_list_unpinned!(ids_gpu)
+      else
+        ids_host
+      end
+
     r4_fn = if sparse?, do: engine.regular4_sparse_fn, else: engine.regular4_dense_fn
     f4_map = if sparse?, do: engine.ple1_block4_sparse_fns, else: engine.ple1_block4_dense_fns
     qsa_fn = if sparse?, do: engine.qsa_dec_sparse_fn, else: engine.qsa_dec_dense_fn
@@ -3869,130 +4334,196 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     validate_block4_templates!(engine, state_chunks, sparse?, r4_fn, f4_map, qsa_fn)
 
-    {h_final, layers_rev, new_ple} =
+    {h_final, layers_rev, new_ple, new_ple_hist_cpu} =
       Enum.zip(engine.block4_schedule, state_chunks)
-      |> Enum.reduce({h0, [], caches.ple}, fn
-        {{:ple1_4, ple_idx, w_grp},
-         [
-           {:linear, c0, r0},
-           {:linear, c1, r1},
-           {:linear, c2, r2},
-           {:attn, k3, v3, rk3, bk3}
-         ]},
-        {h, acc, ple_acc} ->
-          f4_fn = Map.get(f4_map, ple_idx)
-
-          if f4_fn == nil do
-            raise ArgumentError,
-                  "sparse decode requested at kv_len > #{engine.model.config.indexer_budget} but engine was compiled with compile_sparse: false"
-          end
-
-          {pc, ph} = Map.fetch!(ple_acc, ple_idx)
-
-          f4_states_in =
-            {Nx.donatable(c0), Nx.donatable(r0), Nx.donatable(pc), Nx.donatable(ph),
-             Nx.donatable(c1), Nx.donatable(r1), Nx.donatable(c2), Nx.donatable(r2),
-             Nx.donatable(k3), Nx.donatable(v3), Nx.donatable(rk3), Nx.donatable(bk3)}
-
-          {h_n, {c0n, r0n, pcn, phn, c1n, r1n, c2n, r2n, k3n, v3n, rk3n, bk3n}} =
-            f4_fn.(Nx.donatable(h), ids_gpu, f4_states_in, pos_gpu, w_grp)
-
-          {h_n,
+      |> Enum.reduce(
+        {h0, [], caches.ple, Map.get(caches, :ple_hist_cpu, %{})},
+        fn
+          {{:ple1_4, ple_idx, w_grp},
            [
-             {:attn, k3n, v3n, rk3n, bk3n},
-             {:linear, c2n, r2n},
-             {:linear, c1n, r1n},
-             {:linear, c0n, r0n}
-             | acc
-           ], Map.put(ple_acc, ple_idx, {pcn, phn})}
+             {:linear, c0, r0},
+             {:linear, c1, r1},
+             {:linear, c2, r2},
+             {:attn, k3, v3, rk3, bk3}
+           ]},
+          {h, acc, ple_acc, ple_hist_acc} ->
+            f4_fn = Map.get(f4_map, ple_idx)
 
-        {{:regular4, w_grp},
-         [
-           {:linear, ca, ra},
-           {:linear, cb, rb},
-           {:linear, cc, rc},
-           {:attn, ka, va, rka, bka}
-         ]},
-        {h, acc, ple_acc} ->
-          if r4_fn == nil do
-            raise ArgumentError,
-                  "sparse decode requested at kv_len > #{engine.model.config.indexer_budget} but engine was compiled with compile_sparse: false"
-          end
-
-          st_in =
-            {Nx.donatable(ca), Nx.donatable(ra), Nx.donatable(cb), Nx.donatable(rb),
-             Nx.donatable(cc), Nx.donatable(rc), Nx.donatable(ka), Nx.donatable(va),
-             Nx.donatable(rka), Nx.donatable(bka)}
-
-          {h_n, {can, ran, cbn, rbn, ccn, rcn, kan, van, rkan, bkan}} =
-            r4_fn.(Nx.donatable(h), st_in, pos_gpu, w_grp)
-
-          {h_n,
-           [
-             {:attn, kan, van, rkan, bkan},
-             {:linear, ccn, rcn},
-             {:linear, cbn, rbn},
-             {:linear, can, ran}
-             | acc
-           ], ple_acc}
-
-        {{:per_layer, layer_pairs}, chunk_states}, {h, acc, ple_acc} ->
-          Enum.zip(layer_pairs, chunk_states)
-          |> Enum.reduce({h, acc, ple_acc}, fn {{idx, lw}, lstate}, {h_i, acc_i, ple_i} ->
-            {h_i, ple_i} =
-              case Map.fetch(engine.model.ple, idx) do
-                {:ok, ple_entry} ->
-                  {pc, ph} = Map.fetch!(ple_i, idx)
-                  ple_fn = Map.fetch!(engine.ple_dec_fns, idx)
-
-                  {h_p, pc_n, ph_n} =
-                    ple_fn.(
-                      Nx.donatable(h_i),
-                      ids_gpu,
-                      Nx.donatable(pc),
-                      Nx.donatable(ph),
-                      ple_entry.weights
-                    )
-
-                  {h_p, Map.put(ple_i, idx, {pc_n, ph_n})}
-
-                :error ->
-                  {h_i, ple_i}
-              end
-
-            case lstate do
-              {:linear, cs, rs} ->
-                {h_n, cs_n, rs_n} =
-                  engine.dn_dec_fn.(Nx.donatable(h_i), Nx.donatable(cs), Nx.donatable(rs), lw)
-
-                {h_n, [{:linear, cs_n, rs_n} | acc_i], ple_i}
-
-              {:attn, kc, vc, rk, bk} ->
-                if qsa_fn == nil do
-                  raise ArgumentError,
-                        "sparse decode requested at kv_len > #{engine.model.config.indexer_budget} but engine was compiled with compile_sparse: false"
-                end
-
-                {h_n, kc_n, vc_n, rk_n, bk_n} =
-                  qsa_fn.(
-                    Nx.donatable(h_i),
-                    Nx.donatable(kc),
-                    Nx.donatable(vc),
-                    Nx.donatable(rk),
-                    Nx.donatable(bk),
-                    pos_gpu,
-                    lw
-                  )
-
-                {h_n, [{:attn, kc_n, vc_n, rk_n, bk_n} | acc_i], ple_i}
+            if f4_fn == nil do
+              raise ArgumentError,
+                    "sparse decode requested at kv_len > #{cfg.indexer_budget} but engine was compiled with compile_sparse: false"
             end
-          end)
-      end)
+
+            {pc, ph} = Map.fetch!(ple_acc, ple_idx)
+            ple_entry = Map.fetch!(engine.model.ple, ple_idx)
+
+            if ple_entry_offloaded?(ple_entry) do
+              {emb, ple_hist_next} =
+                gather_ple_emb_cpu(
+                  cfg,
+                  ple_entry,
+                  ids_host,
+                  ids_gpu,
+                  ph,
+                  ple_hist_acc,
+                  ple_idx
+                )
+
+              f4_states_in =
+                {Nx.donatable(c0), Nx.donatable(r0), Nx.donatable(pc), Nx.donatable(c1),
+                 Nx.donatable(r1), Nx.donatable(c2), Nx.donatable(r2), Nx.donatable(k3),
+                 Nx.donatable(v3), Nx.donatable(rk3), Nx.donatable(bk3)}
+
+              {h_n, {c0n, r0n, pcn, c1n, r1n, c2n, r2n, k3n, v3n, rk3n, bk3n}} =
+                f4_fn.(Nx.donatable(h), emb, f4_states_in, pos_gpu, w_grp)
+
+              {h_n,
+               [
+                 {:attn, k3n, v3n, rk3n, bk3n},
+                 {:linear, c2n, r2n},
+                 {:linear, c1n, r1n},
+                 {:linear, c0n, r0n}
+                 | acc
+               ], Map.put(ple_acc, ple_idx, {pcn, ph}), ple_hist_next}
+            else
+              f4_states_in =
+                {Nx.donatable(c0), Nx.donatable(r0), Nx.donatable(pc), Nx.donatable(ph),
+                 Nx.donatable(c1), Nx.donatable(r1), Nx.donatable(c2), Nx.donatable(r2),
+                 Nx.donatable(k3), Nx.donatable(v3), Nx.donatable(rk3), Nx.donatable(bk3)}
+
+              {h_n, {c0n, r0n, pcn, phn, c1n, r1n, c2n, r2n, k3n, v3n, rk3n, bk3n}} =
+                f4_fn.(Nx.donatable(h), ids_gpu, f4_states_in, pos_gpu, w_grp)
+
+              {h_n,
+               [
+                 {:attn, k3n, v3n, rk3n, bk3n},
+                 {:linear, c2n, r2n},
+                 {:linear, c1n, r1n},
+                 {:linear, c0n, r0n}
+                 | acc
+               ], Map.put(ple_acc, ple_idx, {pcn, phn}), ple_hist_acc}
+            end
+
+          {{:regular4, w_grp},
+           [
+             {:linear, ca, ra},
+             {:linear, cb, rb},
+             {:linear, cc, rc},
+             {:attn, ka, va, rka, bka}
+           ]},
+          {h, acc, ple_acc, ple_hist_acc} ->
+            if r4_fn == nil do
+              raise ArgumentError,
+                    "sparse decode requested at kv_len > #{cfg.indexer_budget} but engine was compiled with compile_sparse: false"
+            end
+
+            st_in =
+              {Nx.donatable(ca), Nx.donatable(ra), Nx.donatable(cb), Nx.donatable(rb),
+               Nx.donatable(cc), Nx.donatable(rc), Nx.donatable(ka), Nx.donatable(va),
+               Nx.donatable(rka), Nx.donatable(bka)}
+
+            {h_n, {can, ran, cbn, rbn, ccn, rcn, kan, van, rkan, bkan}} =
+              r4_fn.(Nx.donatable(h), st_in, pos_gpu, w_grp)
+
+            {h_n,
+             [
+               {:attn, kan, van, rkan, bkan},
+               {:linear, ccn, rcn},
+               {:linear, cbn, rbn},
+               {:linear, can, ran}
+               | acc
+             ], ple_acc, ple_hist_acc}
+
+          {{:per_layer, layer_pairs}, chunk_states}, {h, acc, ple_acc, ple_hist_acc} ->
+            Enum.zip(layer_pairs, chunk_states)
+            |> Enum.reduce(
+              {h, acc, ple_acc, ple_hist_acc},
+              fn {{idx, lw}, lstate}, {h_i, acc_i, ple_i, ple_hist_i} ->
+                {h_i, ple_i, ple_hist_i} =
+                  case Map.fetch(engine.model.ple, idx) do
+                    {:ok, ple_entry} ->
+                      {pc, ph} = Map.fetch!(ple_i, idx)
+                      ple_fn = Map.fetch!(engine.ple_dec_fns, idx)
+
+                      if ple_entry_offloaded?(ple_entry) do
+                        {emb, ple_hist_next} =
+                          gather_ple_emb_cpu(
+                            cfg,
+                            ple_entry,
+                            ids_host,
+                            ids_gpu,
+                            ph,
+                            ple_hist_i,
+                            idx
+                          )
+
+                        {h_p, pc_n} =
+                          ple_fn.(
+                            Nx.donatable(h_i),
+                            emb,
+                            Nx.donatable(pc),
+                            ple_entry.weights
+                          )
+
+                        {h_p, Map.put(ple_i, idx, {pc_n, ph}), ple_hist_next}
+                      else
+                        {h_p, pc_n, ph_n} =
+                          ple_fn.(
+                            Nx.donatable(h_i),
+                            ids_gpu,
+                            Nx.donatable(pc),
+                            Nx.donatable(ph),
+                            ple_entry.weights
+                          )
+
+                        {h_p, Map.put(ple_i, idx, {pc_n, ph_n}), ple_hist_i}
+                      end
+
+                    :error ->
+                      {h_i, ple_i, ple_hist_i}
+                  end
+
+                case lstate do
+                  {:linear, cs, rs} ->
+                    {h_n, cs_n, rs_n} =
+                      engine.dn_dec_fn.(
+                        Nx.donatable(h_i),
+                        Nx.donatable(cs),
+                        Nx.donatable(rs),
+                        lw
+                      )
+
+                    {h_n, [{:linear, cs_n, rs_n} | acc_i], ple_i, ple_hist_i}
+
+                  {:attn, kc, vc, rk, bk} ->
+                    if qsa_fn == nil do
+                      raise ArgumentError,
+                            "sparse decode requested at kv_len > #{cfg.indexer_budget} but engine was compiled with compile_sparse: false"
+                    end
+
+                    {h_n, kc_n, vc_n, rk_n, bk_n} =
+                      qsa_fn.(
+                        Nx.donatable(h_i),
+                        Nx.donatable(kc),
+                        Nx.donatable(vc),
+                        Nx.donatable(rk),
+                        Nx.donatable(bk),
+                        pos_gpu,
+                        lw
+                      )
+
+                    {h_n, [{:attn, kc_n, vc_n, rk_n, bk_n} | acc_i], ple_i, ple_hist_i}
+                end
+              end
+            )
+        end
+      )
 
     {h_final,
      Map.merge(Map.take(caches, [:pos, :max_seq]), %{
        layers: Enum.reverse(layers_rev),
-       ple: new_ple
+       ple: new_ple,
+       ple_hist_cpu: new_ple_hist_cpu
      })}
   end
 
@@ -4211,7 +4742,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
               last_prompt_pos_gpu,
               n - 1,
               caches1,
-              false
+              false,
+              [List.last(prompt_ids)]
             )
 
           :ok = GPU.sync()
@@ -4228,28 +4760,56 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     {:ok, mem_before_dec} = GPU.memory_info()
     t_dec_0 = System.monotonic_time(:microsecond)
 
+    ple_offload? = Map.get(engine.model, :ple_offload, false) == true
+
     {rev_ids, _caches_final} =
       cond do
         decode_steps == 0 ->
           {[first_id], caches}
 
         sync_mode == :streaming ->
-          Enum.reduce(pos_pairs, {[first_id], first_tok, caches}, fn {p_int, p_gpu},
-                                                                     {ids, tok_gpu, c} ->
-            {next_tok, c_next} = do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false)
-            next_id = Nx.to_number(next_tok)
-            {[next_id | ids], next_tok, c_next}
-          end)
-          |> then(fn {ids, _tok, c} -> {ids, c} end)
+          Enum.reduce(pos_pairs, {[first_id], first_tok, first_id, caches}, fn {p_int, p_gpu},
+                                                                               {ids, tok_gpu,
+                                                                                tok_id, c} ->
+            {next_tok, c_next} =
+              do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false, [tok_id])
 
-        sync_mode == :pipelined ->
+            next_id = Nx.to_number(next_tok)
+            {[next_id | ids], next_tok, next_id, c_next}
+          end)
+          |> then(fn {ids, _tok, _id, c} -> {ids, c} end)
+
+        sync_mode == :pipelined and ple_offload? ->
           [{p0_int, p0_gpu} | rest_pairs] = pos_pairs
-          {next_tok, c_cur} = do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false)
+
+          {next_tok, c_cur} =
+            do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false, [first_id])
 
           {ids_acc, last_tok, c_final} =
             Enum.reduce(rest_pairs, {[first_id], next_tok, c_cur}, fn {p_int, p_gpu},
                                                                       {ids, prev_tok, c} ->
-              {cur_tok, c_next} = do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false)
+              prev_id = Nx.to_number(prev_tok)
+
+              {cur_tok, c_next} =
+                do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false, [prev_id])
+
+              {[prev_id | ids], cur_tok, c_next}
+            end)
+
+          {[Nx.to_number(last_tok) | ids_acc], c_final}
+
+        sync_mode == :pipelined ->
+          [{p0_int, p0_gpu} | rest_pairs] = pos_pairs
+
+          {next_tok, c_cur} =
+            do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false, nil)
+
+          {ids_acc, last_tok, c_final} =
+            Enum.reduce(rest_pairs, {[first_id], next_tok, c_cur}, fn {p_int, p_gpu},
+                                                                      {ids, prev_tok, c} ->
+              {cur_tok, c_next} =
+                do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false, nil)
+
               prev_id = Nx.to_number(prev_tok)
               {[prev_id | ids], cur_tok, c_next}
             end)
@@ -4257,11 +4817,16 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           {[Nx.to_number(last_tok) | ids_acc], c_final}
 
         sync_mode == :batch ->
-          {tok_tensors_rev, _last_tok, c_final} =
-            Enum.reduce(pos_pairs, {[], first_tok, caches}, fn {p_int, p_gpu},
-                                                               {toks, tok_gpu, c} ->
-              {next_tok, c_next} = do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false)
-              {[next_tok | toks], next_tok, c_next}
+          {tok_tensors_rev, _last_tok, _last_id, c_final} =
+            Enum.reduce(pos_pairs, {[], first_tok, first_id, caches}, fn {p_int, p_gpu},
+                                                                         {toks, tok_gpu, tok_id,
+                                                                          c} ->
+              step_ids_host = if is_integer(tok_id), do: [tok_id], else: nil
+
+              {next_tok, c_next} =
+                do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false, step_ids_host)
+
+              {[next_tok | toks], next_tok, nil, c_next}
             end)
 
           :ok = GPU.sync()
@@ -4303,6 +4868,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     h1_tmpl = Nx.template({1, 1, cfg.hc_dim}, :bf16) |> Nx.donatable()
     ids1_tmpl = Nx.template({1, 1}, :s64)
+    emb1_tmpl = Nx.template({1, 1, cfg.ple_embed_dim}, :bf16)
     pos_tmpl = Nx.template({}, :s64)
 
     dn_idx = Enum.find_index(cfg.layer_types, &(&1 == :linear_attention))
@@ -4394,11 +4960,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           w_ple_tmpl = Nx.to_template(ple_entry.weights)
 
           audit =
-            compile_plan.(
-              :ple_decode,
-              fn h, ids, pc, ph, pw -> ple_block(h, ids, pc, ph, pw, p_opts) end,
-              [h1_tmpl, ids1_tmpl, st.ple_conv, st.ple_hist, w_ple_tmpl]
-            )
+            if ple_entry_offloaded?(ple_entry) do
+              compile_plan.(
+                :ple_decode_offload,
+                fn h, emb, pc, pw -> ple_block_from_emb(h, emb, pc, pw, p_opts) end,
+                [h1_tmpl, emb1_tmpl, st.ple_conv, w_ple_tmpl]
+              )
+            else
+              compile_plan.(
+                :ple_decode,
+                fn h, ids, pc, ph, pw -> ple_block(h, ids, pc, ph, pw, p_opts) end,
+                [h1_tmpl, ids1_tmpl, st.ple_conv, st.ple_hist, w_ple_tmpl]
+              )
+            end
 
           unless donated_slot?(Enum.at(audit.donation, 1)) do
             raise "PLE conv state donation audit failed: #{inspect(audit.donation)}"

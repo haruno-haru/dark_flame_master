@@ -14,7 +14,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
   use ExUnit.Case, async: false
 
   alias Benchmarks.LLM.Safetensors
-  alias DarkFlameMaster.{Backend, GPU, Metal4Plan}
+  alias DarkFlameMaster.{Backend, GPU, Metal4Plan, TieredTable}
   alias DarkFlameMaster.Benchmarks.LLM.{Qwen4, Qwen4Bench}
 
   defp metal4_enabled? do
@@ -192,6 +192,45 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
 
       refute Enum.slice(Nx.to_flat_list(rows_live), 8, 8) ==
                Enum.slice(Nx.to_flat_list(rows_t), 8, 8)
+
+      # Verify CPU ple_ngram_rows_cpu matches GPU/Nx ple_ngram_rows bit-for-bit across multi-token & EOS clamping
+      seq_tokens = [814, eos, 42, 999, 12345, eos, eos, 7]
+      ids_seq = Nx.tensor([seq_tokens], type: :s64, backend: Nx.BinaryBackend)
+      init_hist = Nx.tensor([[eos, eos]], type: :s64, backend: Nx.BinaryBackend)
+      {gpu_rows, gpu_hist} = Qwen4.ple_ngram_rows(ids_seq, init_hist, ple_opts)
+      {cpu_rows_bin, {cp2, cp1}} = Qwen4.ple_ngram_rows_cpu(seq_tokens, {eos, eos}, ple_opts)
+
+      assert cpu_rows_bin == Nx.to_binary(gpu_rows)
+      assert [cp2, cp1] == Nx.to_flat_list(gpu_hist)
+
+      # Step-by-step T=1 rolling history matches batched multi-token rows identically
+      {step_bins_rev, step_hist} =
+        Enum.reduce(seq_tokens, {[], {eos, eos}}, fn tok, {acc, hist} ->
+          {rb, h_next} = Qwen4.ple_ngram_rows_cpu([tok], hist, ple_opts)
+          {[rb | acc], h_next}
+        end)
+
+      assert step_bins_rev |> Enum.reverse() |> IO.iodata_to_binary() == cpu_rows_bin
+      assert step_hist == {cp2, cp1}
+    end
+
+    test "resolve_ple_offload_opts! validates offload and cache MiB combinations" do
+      assert {false, 0} == Qwen4.resolve_ple_offload_opts!(nil, nil)
+      assert {false, 0} == Qwen4.resolve_ple_offload_opts!(false, nil)
+      assert {false, 0} == Qwen4.resolve_ple_offload_opts!(false, 0)
+      assert {false, 0} == Qwen4.resolve_ple_offload_opts!(nil, 0)
+      assert {true, 256} == Qwen4.resolve_ple_offload_opts!(true, nil)
+      assert {true, 0} == Qwen4.resolve_ple_offload_opts!(true, 0)
+      assert {true, 512} == Qwen4.resolve_ple_offload_opts!(true, 512)
+      assert {true, 128} == Qwen4.resolve_ple_offload_opts!(nil, 128)
+
+      assert_raise ArgumentError, ~r/ple_cache_mib/, fn ->
+        Qwen4.resolve_ple_offload_opts!(false, 64)
+      end
+
+      assert_raise ArgumentError, ~r/invalid PLE offload/, fn ->
+        Qwen4.resolve_ple_offload_opts!(true, -1)
+      end
     end
 
     test "validates PLE table dtype, shape, and byte_len before arena packing" do
@@ -475,7 +514,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
     ]
   end
 
-  defp synthetic_text_cfg(overrides \\ %{}) do
+  defp synthetic_text_cfg(overrides) do
     Map.merge(
       %{
         "hidden_size" => 64,
@@ -521,8 +560,29 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
     )
   end
 
-  defp build_synthetic_qwen4_checkpoint!(dir) do
+  defp varied_qw_entries(prefix, shape, seed) do
+    {w_sh, sb_sh} =
+      case shape do
+        {n, k} -> {{n, div(k, 8)}, {n, div(k, 64)}}
+        {e, n, k} -> {{e, n, div(k, 8)}, {e, n, div(k, 64)}}
+      end
+
+    key = Nx.Random.key(seed)
+    {w_u32, key} = Nx.Random.randint(key, 0, 0x7FFFFFFF, shape: w_sh, type: :u32)
+    {sc_f32, key} = Nx.Random.uniform(key, 0.02, 0.12, shape: sb_sh, type: :f32)
+    {bi_f32, _key} = Nx.Random.uniform(key, -0.05, 0.05, shape: sb_sh, type: :f32)
+
+    [
+      {prefix <> ".weight", "U32", w_sh, Nx.to_binary(w_u32)},
+      {prefix <> ".scales", "BF16", sb_sh, sc_f32 |> Nx.as_type(:bf16) |> Nx.to_binary()},
+      {prefix <> ".biases", "BF16", sb_sh, bi_f32 |> Nx.as_type(:bf16) |> Nx.to_binary()}
+    ]
+  end
+
+  defp build_synthetic_qwen4_checkpoint!(dir, opts \\ []) do
     File.mkdir_p!(dir)
+    ple_layer_ids = Keyword.get(opts, :ple_layer_ids, [2])
+    varied_ple? = Keyword.get(opts, :varied_ple, false)
 
     hc = fn p ->
       [{p <> ".hc_norm.weight", "BF16", {128}, fill_bin({128}, :bf16, 1.0)}] ++
@@ -546,7 +606,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
     cfg_json = %{
       "model_type" => "qwen4_moe",
       "quantization" => %{"bits" => 4, "group_size" => 64, "mode" => "affine"},
-      "text_config" => synthetic_text_cfg()
+      "text_config" => synthetic_text_cfg(%{"ple_layer_ids" => ple_layer_ids})
     }
 
     File.write!(
@@ -554,11 +614,53 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
       cfg_json |> :json.encode() |> IO.iodata_to_binary()
     )
 
-    ple_rows = dir |> Qwen4.read_config!() |> Qwen4.ngram_head_vocab_sizes(0)
+    cfg = Qwen4.read_config!(dir)
+
+    ple_tensors =
+      cfg.ple_layers
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.flat_map(fn {layer_idx, ple_idx} ->
+        ple_rows = Qwen4.ngram_head_vocab_sizes(cfg, ple_idx)
+        pp = "model.layers.#{layer_idx}.ple"
+
+        Enum.flat_map(Enum.with_index(ple_rows), fn {nr, h} ->
+          if varied_ple? do
+            varied_qw_entries(
+              "#{pp}.ple_embedding.ngram_embedding.#{h}",
+              {nr, 64},
+              700 + ple_idx * 100 + h
+            )
+          else
+            qw_entries("#{pp}.ple_embedding.ngram_embedding.#{h}", {nr, 64}, 0)
+          end
+        end) ++
+          if varied_ple? do
+            varied_qw_entries("#{pp}.key_proj", {128, 256}, 800 + ple_idx) ++
+              varied_qw_entries("#{pp}.value_proj", {64, 256}, 900 + ple_idx)
+          else
+            qw_entries("#{pp}.key_proj", {128, 256}, 0) ++
+              qw_entries("#{pp}.value_proj", {64, 256}, 0)
+          end ++
+          Enum.map(
+            ~w(norm_key norm_query norm_conv),
+            &{"#{pp}.#{&1}.weight", "BF16", {128}, fill_bin({128}, :bf16, 1.0)}
+          ) ++
+          [
+            {"#{pp}.conv1d.weight", "BF16", {128, 4, 1}, fill_bin({128, 4, 1}, :bf16, 0.1)}
+          ]
+      end)
+
+    embed_tensors =
+      if varied_ple? do
+        varied_qw_entries("model.embed_tokens", {128, 64}, 101) ++
+          varied_qw_entries("lm_head", {128, 64}, 202)
+      else
+        qw_entries("model.embed_tokens", {128, 64}, 0x11111111) ++
+          qw_entries("lm_head", {128, 64}, 0x11111111)
+      end
 
     tensors =
-      qw_entries("model.embed_tokens", {128, 64}, 0x11111111) ++
-        qw_entries("lm_head", {128, 64}, 0x11111111) ++
+      embed_tensors ++
         hc.("model.hyper_connection_mixer") ++
         Enum.flat_map(0..2, fn i ->
           p = "model.layers.#{i}"
@@ -590,19 +692,7 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
           &{"model.layers.3.self_attn.#{&1}.weight", "BF16", {64}, fill_bin({64}, :bf16, 1.0)}
         ) ++
         qw_entries("model.layers.3.self_attn.o_proj", {64, 128}, 0) ++
-        Enum.flat_map(Enum.with_index(ple_rows), fn {nr, h} ->
-          qw_entries("model.layers.1.ple.ple_embedding.ngram_embedding.#{h}", {nr, 64}, 0)
-        end) ++
-        qw_entries("model.layers.1.ple.key_proj", {128, 256}, 0) ++
-        qw_entries("model.layers.1.ple.value_proj", {64, 256}, 0) ++
-        Enum.map(
-          ~w(norm_key norm_query norm_conv),
-          &{"model.layers.1.ple.#{&1}.weight", "BF16", {128}, fill_bin({128}, :bf16, 1.0)}
-        ) ++
-        [
-          {"model.layers.1.ple.conv1d.weight", "BF16", {128, 4, 1},
-           fill_bin({128, 4, 1}, :bf16, 0.1)}
-        ]
+        ple_tensors
 
     {hdr_map, bins_rev, _} =
       Enum.reduce(tensors, {%{}, [], 0}, fn {name, dt, shape, bin}, {hm, acc, off} ->
@@ -726,6 +816,141 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
 
           eng = Qwen4Bench.run_parity(eng, tiny_decoder, ref_path, 32, "streaming")
           assert is_map(Qwen4Bench.run_parity(eng, tiny_decoder, ref_path, 32, "both"))
+        after
+          File.rm_rf!(tmp_root)
+          _ = GPU.set_memory_limit(orig_mem.memory_limit)
+          _ = GPU.set_cache_limit(orig_mem.cache_limit)
+        end
+      end
+    end
+
+    @tag :gpu
+    test "ple_offload matches GPU-resident PLE with 0.0 exact bitwise diff across single/multi-layer PLE and all sync/prefill modes" do
+      if metal4_enabled?() do
+        {:ok, orig_mem} = GPU.memory_info()
+
+        tmp_root =
+          Path.join(
+            System.tmp_dir!(),
+            "dfm_qwen4_ple_offload_#{System.unique_integer([:positive, :monotonic])}"
+          )
+
+        try do
+          for {label, ple_ids, block_layers, cache_mib} <- [
+                {"single_ple_b4_lru", [2], 4, 2},
+                {"single_ple_b1_nocache", [2], 1, 0},
+                {"multi_ple_b4_lru", [1, 2, 4], 4, 2}
+              ] do
+            ckpt_dir =
+              build_synthetic_qwen4_checkpoint!(Path.join(tmp_root, label),
+                ple_layer_ids: ple_ids,
+                varied_ple: true
+              )
+
+            :ok = GPU.sync()
+            {:ok, mem_before_gpu} = GPU.memory_info()
+            m_gpu = Qwen4.load_model!(ckpt_dir, io_concurrency: 2, ple_offload: false)
+            {:ok, mem_after_gpu} = GPU.memory_info()
+            gpu_model_delta = mem_after_gpu.live_bytes - mem_before_gpu.live_bytes
+
+            m_off =
+              Qwen4.load_model!(ckpt_dir,
+                io_concurrency: 2,
+                ple_offload: true,
+                ple_cache_mib: cache_mib
+              )
+
+            {:ok, mem_after_off} = GPU.memory_info()
+            off_model_delta = mem_after_off.live_bytes - mem_after_gpu.live_bytes
+
+            try do
+              assert m_gpu.ple_offload == false
+              assert m_off.ple_offload == true
+              assert m_off.ple_cache_mib == cache_mib
+              assert map_size(m_off.ple) == length(ple_ids)
+              assert m_gpu.ple_bytes > 0
+              assert off_model_delta < gpu_model_delta
+
+              for {_idx, ple_entry} <- m_off.ple do
+                assert ple_entry.offloaded? == true
+                assert %TieredTable{} = ple_entry.tiered_table
+                assert tuple_size(ple_entry.weights) == 5
+              end
+
+              audit_off = Qwen4.audit_plans!(m_off, 64)
+              assert audit_off.ple.cmds > 0
+
+              eng_gpu =
+                Qwen4.compile_engine(m_gpu, 64,
+                  block_layers: block_layers,
+                  compile_sparse: true
+                )
+
+              eng_off =
+                Qwen4.compile_engine(m_off, 64,
+                  block_layers: block_layers,
+                  compile_sparse: true
+                )
+
+              assert :ok == Qwen4Bench.verify_zero_alloc_layers!(eng_off)
+
+              prompt = [1, 7, 2, 19, 3, 5]
+
+              {probes_gpu, eng_gpu} = Qwen4.run_teacher_forced_probes(eng_gpu, prompt)
+              {probes_off, eng_off} = Qwen4.run_teacher_forced_probes(eng_off, prompt)
+
+              # Exact 0.0 bitwise parity across every activation probe and top-5 logits
+              assert Map.keys(probes_off) == Map.keys(probes_gpu)
+
+              for {k, ref_val} <- probes_gpu do
+                got_val = Map.fetch!(probes_off, k)
+
+                assert got_val == ref_val,
+                       "#{label} probe #{k} diverged: got=#{inspect(got_val)} vs ref=#{inspect(ref_val)}"
+              end
+
+              for {pmode, smode} <- [
+                    {:oneshot, :streaming},
+                    {:oneshot, :pipelined},
+                    {:oneshot, :batch},
+                    {:split_last, :streaming},
+                    {:split_last, :pipelined},
+                    {:split_last, :batch}
+                  ] do
+                {r_gpu, _} =
+                  Qwen4.generate(eng_gpu, prompt, 12, prefill_mode: pmode, sync_mode: smode)
+
+                {r_off, _} =
+                  Qwen4.generate(eng_off, prompt, 12, prefill_mode: pmode, sync_mode: smode)
+
+                assert r_off.token_ids == r_gpu.token_ids,
+                       "#{label} #{pmode}/#{smode} tokens diverged: got=#{inspect(r_off.token_ids)} vs ref=#{inspect(r_gpu.token_ids)}"
+              end
+
+              # Verify TieredTable stats and explicit close_model/1 fd cleanup
+              for {_idx, ple_entry} <- m_off.ple do
+                st = TieredTable.stats(ple_entry.tiered_table)
+                assert st.open_fds == 1
+                assert st.misses > 0
+                assert st.disk_read_bytes > 0
+
+                if cache_mib > 0 do
+                  assert st.hits > 0
+                  assert st.cache_bytes > 0 and st.cache_bytes <= st.capacity_bytes
+                else
+                  assert st.hits == 0 and st.cache_bytes == 0
+                end
+              end
+
+              assert :ok == Qwen4.close_model(m_off)
+
+              for {_idx, ple_entry} <- m_off.ple do
+                assert TieredTable.stats(ple_entry.tiered_table).open_fds == 0
+              end
+            after
+              Qwen4.close_model(m_off)
+            end
+          end
         after
           File.rm_rf!(tmp_root)
           _ = GPU.set_memory_limit(orig_mem.memory_limit)

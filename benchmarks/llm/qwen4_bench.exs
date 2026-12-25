@@ -5,7 +5,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
   @moduledoc false
 
   alias Benchmarks.LLM.Safetensors
-  alias DarkFlameMaster.{GPU, Metal4Plan}
+  alias DarkFlameMaster.{GPU, Metal4Plan, TieredTable}
   alias DarkFlameMaster.Benchmarks.LLM.Qwen4
 
   def main(argv) do
@@ -30,7 +30,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
           profile: :boolean,
           sync_mode: :string,
           gpu_memory_limit_gb: :float,
-          show_all_tokens: :boolean
+          show_all_tokens: :boolean,
+          ple_offload: :boolean,
+          ple_cache_mib: :integer
         ]
       )
 
@@ -47,6 +49,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     profile? = Keyword.get(opts, :profile, false)
     sync_mode = Keyword.get(opts, :sync_mode, "both")
     show_all? = Keyword.get(opts, :show_all_tokens, false)
+
+    {ple_offload?, ple_cache_mib} =
+      Qwen4.resolve_ple_offload_opts!(
+        Keyword.get(opts, :ple_offload),
+        Keyword.get(opts, :ple_cache_mib)
+      )
 
     if gen_tokens < 1, do: raise(ArgumentError, "--gen-tokens must be >= 1, got #{gen_tokens}")
     if runs < 1, do: raise(ArgumentError, "--runs must be >= 1, got #{runs}")
@@ -110,8 +118,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         "E=#{cfg.num_experts}/top#{cfg.num_experts_per_tok}, D_qsa=#{cfg.head_dim} (rot=#{cfg.rotary_dim})"
     )
 
+    ple_mode_str =
+      if ple_offload?,
+        do: "offloaded (TieredTable, cache=#{ple_cache_mib} MiB)",
+        else: "GPU-resident"
+
     IO.puts(
-      "Block layers  : #{block_layers} | max_seq=#{max_seq} | gen_tokens=#{gen_tokens} | runs=#{runs}"
+      "Block layers  : #{block_layers} | max_seq=#{max_seq} | gen_tokens=#{gen_tokens} | runs=#{runs} | PLE=#{ple_mode_str}"
     )
 
     load_opts =
@@ -119,6 +132,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         nil -> []
         gb -> [gpu_memory_limit: trunc(gb * 1_000_000_000)]
       end
+      |> then(fn lo ->
+        if ple_offload? do
+          Keyword.merge(lo, ple_offload: true, ple_cache_mib: ple_cache_mib)
+        else
+          lo
+        end
+      end)
 
     info_opts =
       load_opts
@@ -138,81 +158,97 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       :ok = GPU.reset_peak_memory()
       model = Qwen4.load_model!(model_dir, load_opts)
 
-      IO.puts(
-        "Load time     : #{fmt1(model.load_ms)} ms (#{fmt2(model.load_ms / 1000.0)} s) | " <>
-          "weights=#{fmt3(model.weight_bytes / 1.0e9)} GB (PLE=#{fmt3(model.ple_bytes / 1.0e9)} GB, " <>
-          "decode_read=#{fmt3(model.decode_weight_bytes / 1.0e9)} GB)"
-      )
-
-      # 1. Audit Metal 4 native plan lowering and strict buffer donation
-      audit = Qwen4.audit_plans!(model, max_seq)
-
-      gdn_summary =
-        if audit.deltanet != nil,
-          do: "GDN=#{audit.deltanet.cmds} cmds/#{audit.deltanet.jit_count} jit",
-          else: "GDN=none"
-
-      qsa_summary =
-        if audit.qsa != nil,
-          do: "QSA=#{audit.qsa.cmds} cmds/#{audit.qsa.jit_count} jit",
-          else: "QSA=none"
-
-      ple_summary =
-        if audit.ple != nil do
-          "PLE=#{audit.ple.cmds} cmds/#{audit.ple.jit_count} jit"
-        else
-          "PLE=none"
-        end
-
-      IO.puts(
-        "Plan audit    : PASS (#{gdn_summary}, #{qsa_summary}, #{ple_summary}, " <>
-          "LM=#{audit.lm_head.cmds} cmds/#{audit.lm_head.jit_count} jit)"
-      )
-
-      # 2. Compile engine
-      engine =
-        Qwen4.compile_engine(model, max_seq,
-          block_layers: block_layers,
-          prefill_lens: if(parity? or profile?, do: [], else: prompt_lens)
+      try do
+        IO.puts(
+          "Load time     : #{fmt1(model.load_ms)} ms (#{fmt2(model.load_ms / 1000.0)} s) | " <>
+            "weights=#{fmt3(model.weight_bytes / 1.0e9)} GB (PLE=#{fmt3(model.ple_bytes / 1.0e9)} GB, " <>
+            "decode_read=#{fmt3(model.decode_weight_bytes / 1.0e9)} GB)"
         )
 
-      IO.puts("Compile time  : #{fmt1(engine.compile_ms)} ms")
+        # 1. Audit Metal 4 native plan lowering and strict buffer donation
+        audit = Qwen4.audit_plans!(model, max_seq)
 
-      # 3. Runtime zero-alloc donation verification across all 40 layers
-      verify_zero_alloc_layers!(engine)
+        gdn_summary =
+          if audit.deltanet != nil,
+            do: "GDN=#{audit.deltanet.cmds} cmds/#{audit.deltanet.jit_count} jit",
+            else: "GDN=none"
 
-      m4_info_before = Metal4Plan.bridge_info()
-      fb_before = fetch_fallback_count!(m4_info_before)
+        qsa_summary =
+          if audit.qsa != nil,
+            do: "QSA=#{audit.qsa.cmds} cmds/#{audit.qsa.jit_count} jit",
+            else: "QSA=none"
 
-      cond do
-        parity? ->
-          run_parity(engine, decoder, parity_ref, gen_tokens, sync_modes)
+        ple_summary =
+          if audit.ple != nil do
+            "PLE=#{audit.ple.cmds} cmds/#{audit.ple.jit_count} jit"
+          else
+            "PLE=none"
+          end
 
-        profile? ->
-          run_profile(engine, max_seq)
+        IO.puts(
+          "Plan audit    : PASS (#{gdn_summary}, #{qsa_summary}, #{ple_summary}, " <>
+            "LM=#{audit.lm_head.cmds} cmds/#{audit.lm_head.jit_count} jit)"
+        )
 
-        true ->
-          run_benchmarks(engine, decoder, prompt_lens, gen_tokens, runs, sync_modes, show_all?)
+        # 2. Compile engine
+        engine =
+          Qwen4.compile_engine(model, max_seq,
+            block_layers: block_layers,
+            prefill_lens: if(parity? or profile?, do: [], else: prompt_lens)
+          )
+
+        IO.puts("Compile time  : #{fmt1(engine.compile_ms)} ms")
+
+        # 3. Runtime zero-alloc donation verification across all 40 layers
+        verify_zero_alloc_layers!(engine)
+
+        m4_info_before = Metal4Plan.bridge_info()
+        fb_before = fetch_fallback_count!(m4_info_before)
+
+        cond do
+          parity? ->
+            run_parity(engine, decoder, parity_ref, gen_tokens, sync_modes)
+
+          profile? ->
+            run_profile(engine, max_seq)
+
+          true ->
+            run_benchmarks(engine, decoder, prompt_lens, gen_tokens, runs, sync_modes, show_all?)
+        end
+
+        m4_info_after = Metal4Plan.bridge_info()
+        fb_after = fetch_fallback_count!(m4_info_after)
+        fb_delta = fb_after - fb_before
+
+        if fb_delta != 0 do
+          raise "Metal 4 fallback occurred during execution (fallback_count delta=#{fb_delta})"
+        end
+
+        {:ok, mem} = GPU.memory_info()
+
+        IO.puts("Metal 4 check : PASS (metal4_native=true, fallback_count=#{fb_after})")
+
+        IO.puts(
+          "GPU memory    : live=#{fmt2(mem.live_bytes / 1.0e9)} GB, " <>
+            "peak=#{fmt2(mem.peak_bytes / 1.0e9)} GB, " <>
+            "pooled=#{fmt2(mem.pooled_bytes / 1.0e9)} GB, " <>
+            "device=#{mem.device_name} (#{mem.device_api})"
+        )
+
+        if ple_offload? do
+          for {layer_idx, ple_entry} <- Enum.sort_by(model.ple, &elem(&1, 0)) do
+            st = TieredTable.stats(ple_entry.tiered_table)
+
+            IO.puts(
+              "PLE@L#{layer_idx + 1} cache : cache=#{fmt2(st.cache_bytes / (1024 * 1024))} / " <>
+                "#{fmt2(st.capacity_bytes / (1024 * 1024))} MiB | hits=#{st.hits} misses=#{st.misses} | " <>
+                "disk_read=#{fmt2(st.disk_read_bytes / (1024 * 1024))} MiB | fds=#{st.open_fds}"
+            )
+          end
+        end
+      after
+        Qwen4.close_model(model)
       end
-
-      m4_info_after = Metal4Plan.bridge_info()
-      fb_after = fetch_fallback_count!(m4_info_after)
-      fb_delta = fb_after - fb_before
-
-      if fb_delta != 0 do
-        raise "Metal 4 fallback occurred during execution (fallback_count delta=#{fb_delta})"
-      end
-
-      {:ok, mem} = GPU.memory_info()
-
-      IO.puts("Metal 4 check : PASS (metal4_native=true, fallback_count=#{fb_after})")
-
-      IO.puts(
-        "GPU memory    : live=#{fmt2(mem.live_bytes / 1.0e9)} GB, " <>
-          "peak=#{fmt2(mem.peak_bytes / 1.0e9)} GB, " <>
-          "pooled=#{fmt2(mem.pooled_bytes / 1.0e9)} GB, " <>
-          "device=#{mem.device_name} (#{mem.device_api})"
-      )
     after
       {orig_mem_lim, orig_cache_lim} = orig_limits
       _ = GPU.set_memory_limit(orig_mem_lim)
@@ -655,15 +691,33 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     h_cur =
       Enum.reduce(ple_indices, h0, fn ple_idx, h_in ->
         {pc0, ph0} = Map.fetch!(caches_after.ple, ple_idx)
-        ple_w = Map.fetch!(engine.model.ple, ple_idx).weights
+        ple_entry = Map.fetch!(engine.model.ple, ple_idx)
+        ple_w = ple_entry.weights
         ple_fn = Map.fetch!(engine.ple_dec_fns, ple_idx)
 
-        {_ple_ms, {h_next, _pc_end, _ph_end}} =
-          bench_state.("PLE@L#{ple_idx + 1} (1x)", 40, {h_in, pc0, ph0}, fn {h_a, pc_a, ph_a} ->
-            ple_fn.(Nx.donatable(h_a), ids1, Nx.donatable(pc_a), Nx.donatable(ph_a), ple_w)
-          end)
+        if Map.get(ple_entry, :offloaded?, false) do
+          ph_cpu0 = Map.get(caches_after, :ple_hist_cpu, %{})
 
-        h_next
+          {_ple_ms, {h_next, _pc_end, _ph_cpu_end}} =
+            bench_state.("PLE@L#{ple_idx + 1} offload (1x)", 40, {h_in, pc0, ph_cpu0}, fn {h_a,
+                                                                                           pc_a,
+                                                                                           ph_cpu_a} ->
+              {emb, ph_cpu_n} =
+                Qwen4.gather_ple_emb_cpu(cfg, ple_entry, [tok_id], ids1, ph0, ph_cpu_a, ple_idx)
+
+              {hn, pcn} = ple_fn.(Nx.donatable(h_a), emb, Nx.donatable(pc_a), ple_w)
+              {hn, pcn, ph_cpu_n}
+            end)
+
+          h_next
+        else
+          {_ple_ms, {h_next, _pc_end, _ph_end}} =
+            bench_state.("PLE@L#{ple_idx + 1} (1x)", 40, {h_in, pc0, ph0}, fn {h_a, pc_a, ph_a} ->
+              ple_fn.(Nx.donatable(h_a), ids1, Nx.donatable(pc_a), Nx.donatable(ph_a), ple_w)
+            end)
+
+          h_next
+        end
       end)
 
     {h_cur, dn_pairs} =
