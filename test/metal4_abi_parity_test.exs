@@ -5,7 +5,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
 
   @root Path.expand("..", __DIR__)
   @bridge_h Path.join(@root, "c_src/dfm_metal4_bridge.h")
-  @bridge_validate Path.join(@root, "c_src/dfm_metal4_plan_validate.inc")
+  @bridge_validate Path.join(@root, "c_src/metal4_validate/kernel_names.inc")
   @metal_dir Path.join(@root, "c_src/metal4")
   @metal_common Path.join(@root, "c_src/metal4/dfm_m4_common.h")
   @makefile Path.join(@root, "Makefile")

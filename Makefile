@@ -20,7 +20,8 @@ M4_METAL_DIR = c_src/metal4
 M4_METAL_HDR = $(M4_METAL_DIR)/dfm_m4_common.h
 M4_METAL_SRCS = $(addprefix $(M4_METAL_DIR)/,qmm_gemv.metal qmm_nax.metal gemm.metal norm_rope.metal flash_decode.metal flash_prefill.metal elementwise.metal indexing_reduce.metal recurrent.metal moe.metal)
 M4_OBJC_SRC = c_src/dfm_metal4_bridge.m
-M4_VALIDATE_INC = c_src/dfm_metal4_plan_validate.inc
+M4_VALIDATE_DIR = c_src/metal4_validate
+M4_VALIDATE_INC = c_src/dfm_metal4_plan_validate.inc $(addprefix $(M4_VALIDATE_DIR)/,kernel_names.inc kernel_meta.inc ranges.inc params_gemm_quant.inc params_attention.inc params_kv_qkv.inc params_moe.inc params_norm_recurrence.inc params_elementwise.inc jit_validate.inc)
 M4_AIRS = $(patsubst $(M4_METAL_DIR)/%.metal,$(M4_BUILD_DIR)/%.air,$(M4_METAL_SRCS))
 M4_DEPS = $(M4_AIRS:.air=.d)
 M4_METAL_FLAGS = -std=metal4.0 -O2 -fno-fast-math -I $(M4_METAL_DIR)
