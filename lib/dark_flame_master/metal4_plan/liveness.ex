@@ -164,7 +164,11 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     do: Enum.reject([s.q_id, s.k_id, s.v_id, s.mask_id], &is_nil/1)
 
   def op_uses({:flash_gqa, s}),
-    do: Enum.reject([s.q_id, s.k_id, s.v_id, s.pos_id, s.sel_id, s.mask_id, s.gate_id], &is_nil/1)
+    do:
+      Enum.reject(
+        [s.q_id, s.k_id, s.v_id, s.pos_id, s.sel_id, s.mask_id, s.tree_mask_id, s.gate_id],
+        &is_nil/1
+      )
 
   def op_uses({:key_compress_append, s}) do
     [s.raw_k_id, s.k_gam_id, s.pos_id, s.raw_cache_in_id, s.block_cache_in_id]
@@ -393,6 +397,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
           use_prefill_d256? =
             s.d == 256 and s.type in [{:bf, 16}, {:f, 16}] and prefill_nax_ok? and
+              not Map.get(s, :tree_mask?, false) and
               not (s.has_mask? and not s.sparse?) and
               s_q > 8 and s_q <= max_i32() and cap <= max_i32()
 

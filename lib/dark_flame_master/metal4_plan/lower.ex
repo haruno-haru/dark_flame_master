@@ -1400,7 +1400,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
            has_gate?: has_gate?,
            q_bshd?: q_bshd?,
            kv_bshd?: kv_bshd?
-         },
+         } = attrs,
          st,
          all_nodes,
          _aliases,
@@ -1411,6 +1411,8 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               is_integer(rotary_dim) and rotary_dim >= 0 and rotary_dim <= d and
               rem(rotary_dim, 2) == 0 and is_number(rope_theta) and rope_theta > 0 and
               is_boolean(has_gate?) and is_boolean(has_pos_buf?) do
+    pos_tree_depths? = Map.get(attrs, :pos_tree_depths?, false)
+
     expected_in =
       5 + if(has_q_gamma?, do: 1, else: 0) + if(has_k_gamma?, do: 1, else: 0) +
         if(has_pos_buf?, do: 1, else: 0)
@@ -1444,8 +1446,20 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
       vo_node = Map.fetch!(all_nodes, v_out_id)
       dtype = q_in_node.type
 
+      pos_node = if pos_id != nil, do: Map.fetch!(all_nodes, pos_id), else: nil
+
       pos_type_ok? =
-        is_nil(pos_id) or Map.fetch!(all_nodes, pos_id).type in [{:s, 32}, {:s, 64}]
+        cond do
+          pos_tree_depths? ->
+            pos_node != nil and pos_node.type in [{:s, 32}, {:s, 64}] and
+              tuple_size(pos_node.shape) == 1
+
+          pos_node != nil ->
+            pos_node.type in [{:s, 32}, {:s, 64}] and pos_node.shape == {}
+
+          true ->
+            true
+        end
 
       valid? =
         dtype in @float_types and
@@ -1476,7 +1490,8 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
         if cap_ok? do
           eb = Metal4Plan.elem_bytes(dtype)
           kv_bytes = SymDim.mul(Types.shape_size(kc_node.shape), eb)
-          pos_is_s32? = pos_id != nil and Map.fetch!(all_nodes, pos_id).type == {:s, 32}
+          pos_is_s32? = pos_id != nil and pos_node.type == {:s, 32}
+          pos_len = if pos_tree_depths?, do: elem(pos_node.shape, 0), else: 1
 
           {:ops,
            [
@@ -1508,6 +1523,8 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
                 kv_bytes: kv_bytes,
                 pos_static: pos_static,
                 pos_is_s32?: pos_is_s32?,
+                pos_tree_depths?: pos_tree_depths?,
+                pos_len: pos_len,
                 q_tok_stride: q_tok_stride,
                 q_off: q_off,
                 q_head_stride: q_head_stride,
@@ -1559,7 +1576,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
            has_gate?: has_gate?,
            gate_native?: gate_native?,
            zero_on_empty?: zero_on_empty?
-         },
+         } = attrs,
          st,
          all_nodes,
          _aliases,
@@ -1569,11 +1586,16 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               rem(h_q, h_kv) == 0 and div(h_q, h_kv) <= 16 and
               is_integer(d) and d > 0 and d <= 256 and
               not (sparse? and has_mask?) do
+    tree_mask? = Map.get(attrs, :tree_mask?, false)
+
     expected_in =
       3 + if(has_pos_buf?, do: 1, else: 0) + if(sparse?, do: 1, else: 0) +
-        if(has_mask?, do: 1, else: 0) + if(has_gate?, do: 1, else: 0)
+        if(has_mask?, do: 1, else: 0) + if(tree_mask?, do: 1, else: 0) +
+        if(has_gate?, do: 1, else: 0)
 
-    with true <- length(st.inputs) == expected_in,
+    with true <- is_boolean(tree_mask?),
+         false <- tree_mask? and (sparse? or has_mask? or (not has_pos_buf? and not has_vis_pos?)),
+         true <- length(st.inputs) == expected_in,
          [out_id] <- st.outputs,
          [] <- Map.get(st, :scalar_inputs, []),
          [] <- Map.get(st.spec, :in_place, []),
@@ -1581,6 +1603,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
       {pos_id, rest} = if has_pos_buf?, do: {hd(rest), tl(rest)}, else: {nil, rest}
       {sel_id, rest} = if sparse?, do: {hd(rest), tl(rest)}, else: {nil, rest}
       {mask_id, rest} = if has_mask?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      {tree_mask_id, rest} = if tree_mask?, do: {hd(rest), tl(rest)}, else: {nil, rest}
       gate_id = if has_gate?, do: hd(rest), else: nil
 
       q_node = Map.fetch!(all_nodes, q_id)
@@ -1599,6 +1622,9 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
              (Map.fetch!(all_nodes, sel_id).type in [{:u, 32}, {:s, 32}] and
                 tuple_size(Map.fetch!(all_nodes, sel_id).shape) == 3)) and
           (is_nil(mask_id) or Map.fetch!(all_nodes, mask_id).type == {:u, 8}) and
+          (is_nil(tree_mask_id) or
+             (Map.fetch!(all_nodes, tree_mask_id).type == {:u, 32} and
+                tuple_size(Map.fetch!(all_nodes, tree_mask_id).shape) == 1)) and
           (is_nil(gate_id) or
              (Map.fetch!(all_nodes, gate_id).type == dtype and
                 Map.fetch!(all_nodes, gate_id).shape == q_node.shape)) and
@@ -1621,6 +1647,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               pos_id: pos_id,
               sel_id: sel_id,
               mask_id: mask_id,
+              tree_mask_id: tree_mask_id,
               gate_id: gate_id,
               out_id: out_id,
               type: dtype,
@@ -1642,6 +1669,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               sel_len: sel_len_dim,
               has_mask?: has_mask?,
               mask_batched?: mask_batched?,
+              tree_mask?: tree_mask?,
               has_gate?: has_gate?,
               gate_native?: gate_native?,
               zero_on_empty?: zero_on_empty?
@@ -1674,7 +1702,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
            eps: eps,
            gamma_shift: gamma_shift,
            round_shift?: round_shift?
-         },
+         } = attrs,
          st,
          all_nodes,
          _aliases,
@@ -1685,9 +1713,11 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               is_integer(rotary_dim) and rotary_dim >= 0 and rotary_dim <= d and
               rem(rotary_dim, 2) == 0 and is_number(rope_theta) and rope_theta > 0 and
               is_boolean(has_pos_buf?) and is_boolean(has_k_gamma?) do
+    pos_tree_depths? = Map.get(attrs, :pos_tree_depths?, false)
     expected_in = 3 + if(has_k_gamma?, do: 1, else: 0) + if(has_pos_buf?, do: 1, else: 0)
 
-    with true <- length(st.inputs) == expected_in,
+    with true <- is_boolean(pos_tree_depths?),
+         true <- length(st.inputs) == expected_in,
          [raw_out_id, blk_out_id] <- st.outputs,
          [] <- Map.get(st, :scalar_inputs, []),
          [{0, 1, :strict}, {1, 2, :strict}] <- Map.get(st.spec, :in_place, []),
@@ -1701,6 +1731,20 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
       ro_node = Map.fetch!(all_nodes, raw_out_id)
       bo_node = Map.fetch!(all_nodes, blk_out_id)
       dtype = rk_node.type
+      pos_node = if pos_id != nil, do: Map.fetch!(all_nodes, pos_id), else: nil
+
+      pos_ok? =
+        cond do
+          pos_tree_depths? ->
+            pos_node != nil and pos_node.type in [{:s, 32}, {:s, 64}] and
+              tuple_size(pos_node.shape) == 1
+
+          pos_node != nil ->
+            pos_node.type in [{:s, 32}, {:s, 64}] and pos_node.shape == {}
+
+          true ->
+            true
+        end
 
       valid? =
         dtype in @float_types and
@@ -1710,7 +1754,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
           ro_node.shape == rc_node.shape and bo_node.shape == rc_node.shape and
           tuple_size(rk_node.shape) in [3, 4] and
           (is_nil(k_gam_id) or Map.fetch!(all_nodes, k_gam_id).type == dtype) and
-          (is_nil(pos_id) or Map.fetch!(all_nodes, pos_id).type in [{:s, 32}, {:s, 64}]) and
+          pos_ok? and
           (pos_id != nil or is_integer(pos_static) or match?(%SymDim{}, pos_static))
 
       if valid? do
@@ -1718,7 +1762,8 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
         t_dim = elem(rk_node.shape, 1)
         eb = Metal4Plan.elem_bytes(dtype)
         cache_bytes = SymDim.mul(Types.shape_size(rc_node.shape), eb)
-        pos_is_s32? = pos_id != nil and Map.fetch!(all_nodes, pos_id).type == {:s, 32}
+        pos_is_s32? = pos_id != nil and pos_node.type == {:s, 32}
+        pos_len = if pos_tree_depths?, do: elem(pos_node.shape, 0), else: 1
 
         {:ops,
          [
@@ -1744,6 +1789,8 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
               traditional?: traditional?,
               pos_static: pos_static,
               pos_is_s32?: pos_is_s32?,
+              pos_tree_depths?: pos_tree_depths?,
+              pos_len: pos_len,
               raw_tok_stride: raw_tok_stride,
               raw_off: raw_off,
               k_norm?: k_norm?,

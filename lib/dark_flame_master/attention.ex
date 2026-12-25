@@ -31,7 +31,10 @@ defmodule DarkFlameMaster.Attention do
     * `:rope_theta` - rotary base `> 0.0` (default `10_000.0`)
     * `:rope_scale` - rotary position scale (default `1.0`)
     * `:traditional` - adjacent-pair RoPE when `true`, split-half when `false` (default `false`)
-    * `:pos` - token start offset: non-negative integer or scalar `:s64`/`:s32` tensor (default `0`)
+    * `:pos` - token start offset: non-negative integer, scalar `:s64`/`:s32` tensor, or
+      1D `{1 + T}` `:s64`/`:s32` tensor `[base_pos, depth_0, ..., depth_{T-1}]` (default `0`)
+    * `:token_depths` - optional 1D `{T}` `:s64`/`:s32` per-token RoPE depth offsets relative
+      to `:pos` (mutually exclusive with a 1D `{1 + T}` `:pos` tensor)
     * `:q_norm`, `:k_norm` - enable per-head RMSNorm (default `true` when corresponding gamma is given, else `false`)
     * `:q_gamma`, `:k_gamma` - optional `{D}` RMSNorm weights matching `q_in.type`
     * `:eps`, `:q_eps`, `:k_eps` - non-negative RMSNorm epsilons (default `1.0e-6`)
@@ -73,7 +76,8 @@ defmodule DarkFlameMaster.Attention do
     * `:causal` - causal upper bound `pos + sq` per query (default `true`)
     * `:q_layout` - `:bhsd` (default) or `:bshd`
     * `:kv_layout` - `:bhsd` (default) or `:bshd`
-    * `:mask` - optional `{C}` or `{B, C}` `:u8` key validity mask (mutually exclusive with `sel_idx`)
+    * `:mask` - optional `{C}` or `{B, C}` `:u8` key validity mask (mutually exclusive with `sel_idx` and `:tree_mask`)
+    * `:tree_mask` - optional `{S_q}` `:u32` tree ancestor bitmask (`S_q <= 32`, requires `pos != nil`, mutually exclusive with `sel_idx` and `:mask`); committed prefix keys `0..pos-1` are always visible and draft key `pos + j` is visible to query `sq` iff bit `j` of `tree_mask[sq]` is set
     * `:gate` - optional output gate matching `q.shape` (or `{B, S_q, H_q * D}` when `q_layout: :bshd`)
     * `:gate_activation` - `:sigmoid_native` (default) or `:sigmoid`
     * `:zero_on_empty` - emit `0.0` instead of `NaN` when a query has no valid keys (default `true`)
@@ -100,6 +104,7 @@ defmodule DarkFlameMaster.Attention do
         rope_scale: 1.0,
         traditional: false,
         pos: 0,
+        token_depths: nil,
         q_norm: nil,
         k_norm: nil,
         q_gamma: nil,
@@ -285,8 +290,15 @@ defmodule DarkFlameMaster.Attention do
       match?(%Nx.Defn.Expr{}, q_in.data) and
         Process.get(:dfm_dynamic_probe_tracing, false) == true
 
-    {pos_static, pos_tensor} =
-      parse_pos_opt!(Keyword.fetch!(opts, :pos), cap, t, :qkv_post_ex, probe_tracing?)
+    {pos_static, pos_tensor, pos_tree_depths?} =
+      parse_pos_and_depths_opt!(
+        Keyword.fetch!(opts, :pos),
+        Keyword.fetch!(opts, :token_depths),
+        cap,
+        t,
+        :qkv_post_ex,
+        probe_tracing?
+      )
 
     args =
       [q_in, k_in, v_in, k_cache, v_cache] ++
@@ -316,6 +328,7 @@ defmodule DarkFlameMaster.Attention do
       traditional?: traditional?,
       pos_static: pos_static,
       has_pos_buf?: pos_tensor != nil,
+      pos_tree_depths?: pos_tree_depths?,
       q_tok_stride: q_tok_stride,
       q_off: q_off,
       q_head_stride: q_head_stride,
@@ -368,6 +381,7 @@ defmodule DarkFlameMaster.Attention do
         q_layout: :bhsd,
         kv_layout: :bhsd,
         mask: nil,
+        tree_mask: nil,
         gate: nil,
         gate_activation: :sigmoid_native,
         zero_on_empty: true
@@ -378,6 +392,7 @@ defmodule DarkFlameMaster.Attention do
     kv_layout = Keyword.fetch!(opts, :kv_layout)
     causal? = Keyword.fetch!(opts, :causal)
     mask = Keyword.fetch!(opts, :mask)
+    tree_mask = Keyword.fetch!(opts, :tree_mask)
     gate = Keyword.fetch!(opts, :gate)
     gate_act = Keyword.fetch!(opts, :gate_activation)
     zero_on_empty? = Keyword.fetch!(opts, :zero_on_empty)
@@ -423,8 +438,9 @@ defmodule DarkFlameMaster.Attention do
 
     scale = (Keyword.get(opts, :scale) || :math.pow(d * 1.0, -0.5)) * 1.0
 
-    if sel_idx != nil and mask != nil do
-      raise ArgumentError, "Attention.flash_gqa/6 cannot specify both sel_idx and :mask"
+    if (sel_idx != nil and mask != nil) or (tree_mask != nil and (sel_idx != nil or mask != nil)) do
+      raise ArgumentError,
+            "Attention.flash_gqa/6 cannot specify both sel_idx, :mask, or :tree_mask together"
     end
 
     if sel_idx != nil do
@@ -470,11 +486,20 @@ defmodule DarkFlameMaster.Attention do
 
     {pos_static, pos_tensor, has_vis_pos?} = parse_flash_pos!(pos)
 
+    if tree_mask != nil do
+      unless (pos_tensor != nil or has_vis_pos?) and s_q <= 32 and
+               match?(%Nx.Tensor{shape: {^s_q}, type: {:u, 32}}, tree_mask) do
+        raise ArgumentError,
+              "Attention.flash_gqa/6 :tree_mask requires non-nil pos, S_q <= 32, and {#{s_q}} :u32 tensor, got S_q=#{s_q}, pos=#{inspect(pos)}, tree_mask=#{inspect(tree_mask)}"
+      end
+    end
+
     args =
       [q, k_cache, v_cache] ++
         if(pos_tensor != nil, do: [pos_tensor], else: []) ++
         if(sel_idx != nil, do: [sel_idx], else: []) ++
         if(mask != nil, do: [mask], else: []) ++
+        if(tree_mask != nil, do: [tree_mask], else: []) ++
         if(gate_tensor != nil, do: [gate_tensor], else: [])
 
     attrs = %{
@@ -491,6 +516,7 @@ defmodule DarkFlameMaster.Attention do
       sparse?: sel_idx != nil,
       has_mask?: mask != nil,
       mask_batched?: mask_batched?,
+      tree_mask?: tree_mask != nil,
       has_gate?: gate_tensor != nil,
       gate_native?: gate_tensor != nil and gate_act == :sigmoid_native,
       zero_on_empty?: zero_on_empty?
@@ -560,7 +586,8 @@ defmodule DarkFlameMaster.Attention do
         eps: 1.0e-6,
         cast_before_gamma: true,
         gamma_shift: 0.0,
-        round_shift: false
+        round_shift: false,
+        token_depths: nil
       )
 
     raw_off = Keyword.fetch!(opts, :raw_off)
@@ -624,7 +651,15 @@ defmodule DarkFlameMaster.Attention do
       match?(%Nx.Defn.Expr{}, raw_k.data) and
         Process.get(:dfm_dynamic_probe_tracing, false) == true
 
-    {pos_static, pos_tensor} = parse_pos_opt!(pos, cap, t, :key_compress_append, probe_tracing?)
+    {pos_static, pos_tensor, pos_tree_depths?} =
+      parse_pos_and_depths_opt!(
+        pos,
+        Keyword.fetch!(opts, :token_depths),
+        cap,
+        t,
+        :key_compress_append,
+        probe_tracing?
+      )
 
     args =
       [raw_k, raw_cache, block_cache] ++
@@ -640,6 +675,7 @@ defmodule DarkFlameMaster.Attention do
       traditional?: traditional?,
       pos_static: pos_static,
       has_pos_buf?: pos_tensor != nil,
+      pos_tree_depths?: pos_tree_depths?,
       raw_tok_stride: raw_tok_stride,
       raw_off: raw_off,
       k_norm?: k_norm?,
@@ -891,6 +927,64 @@ defmodule DarkFlameMaster.Attention do
           "Attention.qkv_post_ex/6 invalid #{label} shape #{inspect(shape)} for B=#{b}, T=#{t}, H_kv=#{h_kv}, D=#{d}"
   end
 
+  defp parse_pos_and_depths_opt!(
+         %Nx.Tensor{shape: {len}, type: type} = pos,
+         nil,
+         _cap,
+         t,
+         _op,
+         _tracing?
+       )
+       when type in @pos_types and len == t + 1 do
+    {0, pos, true}
+  end
+
+  defp parse_pos_and_depths_opt!(pos, nil, cap, t, op, tracing?) do
+    {pos_static, pos_tensor} = parse_pos_opt!(pos, cap, t, op, tracing?)
+    {pos_static, pos_tensor, false}
+  end
+
+  defp parse_pos_and_depths_opt!(pos, token_depths, cap, t, op, tracing?) do
+    unless match?(%Nx.Tensor{shape: {^t}, type: d_type} when d_type in @pos_types, token_depths) do
+      raise ArgumentError,
+            "Attention.#{op} :token_depths must be a {#{t}} :s64/:s32 tensor, got #{inspect(token_depths)}"
+    end
+
+    {pos_static, pos_tensor} = parse_pos_opt!(pos, cap, t, op, tracing?)
+
+    pos_buf =
+      if pos_tensor != nil do
+        buf_type =
+          if pos_tensor.type == {:s, 32} and token_depths.type == {:s, 32}, do: :s32, else: :s64
+
+        Nx.concatenate([
+          Nx.reshape(Nx.as_type(pos_tensor, buf_type), {1}),
+          Nx.as_type(token_depths, buf_type)
+        ])
+      else
+        buf_type =
+          if token_depths.type == {:s, 32} and pos_static <= 0x7FFFFFFF, do: :s32, else: :s64
+
+        depths_cast = Nx.as_type(token_depths, buf_type)
+
+        pos_1d =
+          case depths_cast.data do
+            %Nx.Defn.Expr{} ->
+              Nx.tensor([pos_static], type: buf_type)
+
+            %DarkFlameMaster.Backend{} ->
+              Nx.add(Nx.multiply(Nx.slice(depths_cast, [0], [1]), 0), pos_static)
+
+            _ ->
+              Nx.tensor([pos_static], type: buf_type)
+          end
+
+        Nx.concatenate([pos_1d, depths_cast])
+      end
+
+    {0, pos_buf, true}
+  end
+
   defp parse_pos_opt!(pos, _cap, _t, _op, true) when is_integer(pos) and pos >= 0 do
     {pos, nil}
   end
@@ -1044,14 +1138,22 @@ defmodule DarkFlameMaster.Attention do
         k_raw
       end
 
-    base_pos =
-      if pos_t != nil do
-        Nx.as_type(pos_t, :s64)
-      else
-        Nx.tensor(a.pos_static, type: :s64)
-      end
+    {base_pos, positions} =
+      cond do
+        pos_t != nil and Map.get(a, :pos_tree_depths?, false) ->
+          pos_s64 = Nx.as_type(pos_t, :s64)
+          bp = Nx.squeeze(Nx.slice(pos_s64, [0], [1]), axes: [0])
+          depths = Nx.max(Nx.slice(pos_s64, [1], [t]), 0)
+          {bp, Nx.add(bp, depths)}
 
-    positions = Nx.add(base_pos, Nx.iota({t}, type: :s64))
+        pos_t != nil ->
+          bp = Nx.as_type(pos_t, :s64)
+          {bp, Nx.add(bp, Nx.iota({t}, type: :s64))}
+
+        true ->
+          bp = Nx.tensor(a.pos_static, type: :s64)
+          {bp, Nx.add(bp, Nx.iota({t}, type: :s64))}
+      end
 
     q_rot =
       apply_partial_rope(
@@ -1192,22 +1294,26 @@ defmodule DarkFlameMaster.Attention do
   end
 
   defp build_flash_gqa_fallback(a) do
+    tree_mask? = Map.get(a, :tree_mask?, false)
+
     arity =
       3 + if(a.has_pos_buf?, do: 1, else: 0) + if(a.sparse?, do: 1, else: 0) +
-        if(a.has_mask?, do: 1, else: 0) + if(a.has_gate?, do: 1, else: 0)
+        if(a.has_mask?, do: 1, else: 0) + if(tree_mask?, do: 1, else: 0) +
+        if(a.has_gate?, do: 1, else: 0)
 
     make_variadic_fn(arity, fn all_args ->
       [q, k_cache, v_cache | rest] = all_args
       {pos_t, rest} = if a.has_pos_buf?, do: {hd(rest), tl(rest)}, else: {nil, rest}
       {sel_idx, rest} = if a.sparse?, do: {hd(rest), tl(rest)}, else: {nil, rest}
       {mask, rest} = if a.has_mask?, do: {hd(rest), tl(rest)}, else: {nil, rest}
+      {tree_mask, rest} = if tree_mask?, do: {hd(rest), tl(rest)}, else: {nil, rest}
       gate = if a.has_gate?, do: hd(rest), else: nil
 
-      flash_gqa_fallback(q, k_cache, v_cache, pos_t, sel_idx, mask, gate, a)
+      flash_gqa_fallback(q, k_cache, v_cache, pos_t, sel_idx, mask, tree_mask, gate, a)
     end)
   end
 
-  defp flash_gqa_fallback(q, k_cache, v_cache, pos_t, sel_idx, mask, gate, a) do
+  defp flash_gqa_fallback(q, k_cache, v_cache, pos_t, sel_idx, mask, tree_mask, gate, a) do
     dtype = q.type
     b = elem(q.shape, 0)
     h_q = a.h_q
@@ -1239,6 +1345,10 @@ defmodule DarkFlameMaster.Attention do
 
     vis_per_q =
       cond do
+        Map.get(a, :tree_mask?, false) ->
+          lim = Nx.clip(Nx.add(base_pos_clamped, s_q), 0, cap)
+          Nx.broadcast(lim, {s_q})
+
         a.causal? ->
           lim = Nx.add(Nx.add(base_pos_clamped, Nx.iota({s_q}, type: :s64)), 1)
           Nx.clip(lim, 0, cap)
@@ -1311,11 +1421,28 @@ defmodule DarkFlameMaster.Attention do
         valid = Nx.less(k_idx, vis_4d)
 
         valid =
-          if a.has_mask? do
-            m_shape = if a.mask_batched?, do: {b, 1, 1, cap}, else: {1, 1, 1, cap}
-            Nx.logical_and(valid, Nx.not_equal(Nx.reshape(mask, m_shape), 0))
-          else
-            valid
+          cond do
+            a.has_mask? ->
+              m_shape = if a.mask_batched?, do: {b, 1, 1, cap}, else: {1, 1, 1, cap}
+              Nx.logical_and(valid, Nx.not_equal(Nx.reshape(mask, m_shape), 0))
+
+            Map.get(a, :tree_mask?, false) ->
+              is_prefix = Nx.less(k_idx, base_pos_clamped)
+              rel = Nx.subtract(k_idx, base_pos_clamped)
+              rel_clamped = rel |> Nx.clip(0, 31) |> Nx.as_type(:u32)
+              tm_4d = Nx.reshape(tree_mask, {1, 1, s_q, 1})
+
+              bit_set =
+                tm_4d
+                |> Nx.right_shift(rel_clamped)
+                |> Nx.bitwise_and(Nx.tensor(1, type: :u32))
+                |> Nx.not_equal(0)
+
+              in_draft_ok = Nx.logical_and(Nx.less(rel, 32), bit_set)
+              Nx.logical_and(valid, Nx.logical_or(is_prefix, in_draft_ok))
+
+            true ->
+              valid
           end
 
         b_m = elem(valid.shape, 0)
@@ -1498,11 +1625,21 @@ defmodule DarkFlameMaster.Attention do
         |> Nx.reshape({b, t, a.raw_tok_stride})
         |> Nx.slice([0, 0, a.raw_off], [b, t, d])
 
-      base_pos =
-        if pos_t != nil do
-          Nx.as_type(pos_t, :s64)
-        else
-          Nx.tensor(a.pos_static, type: :s64)
+      {base_pos, rope_base_t} =
+        cond do
+          pos_t != nil and Map.get(a, :pos_tree_depths?, false) ->
+            pos_s64 = Nx.as_type(pos_t, :s64)
+            bp = Nx.squeeze(Nx.slice(pos_s64, [0], [1]), axes: [0])
+            depths = Nx.max(Nx.slice(pos_s64, [1], [t]), 0)
+            {bp, Nx.add(bp, depths)}
+
+          pos_t != nil ->
+            bp = Nx.as_type(pos_t, :s64)
+            {bp, Nx.add(bp, Nx.iota({t}, type: :s64))}
+
+          true ->
+            bp = Nx.tensor(a.pos_static, type: :s64)
+            {bp, Nx.add(bp, Nx.iota({t}, type: :s64))}
         end
 
       raw_cache_out = scatter_3d_cache(raw_cache, raw_slice, base_pos, t, cap)
@@ -1526,7 +1663,7 @@ defmodule DarkFlameMaster.Attention do
           pooled
         end
 
-      rope_pos = Nx.subtract(abs_t, r - 1)
+      rope_pos = Nx.subtract(rope_base_t, r - 1)
 
       rot =
         normed

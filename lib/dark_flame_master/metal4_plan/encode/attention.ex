@@ -17,6 +17,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Attention do
         []
 
       cap <= 0 or cap > max_i32() or (s.sparse? and (sel_len <= 0 or sel_len > max_i32())) or
+        (s.tree_mask? and (s_q > 32 or (not s.has_pos_buf? and not s.has_vis_pos?))) or
           (not s.has_pos_buf? and pos_static < 0) ->
         throw(:metal4_encode_unsupported)
 
@@ -27,7 +28,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Attention do
         flags =
           bit(s.q_bshd?, 0) |||
             bit(s.kv_bshd?, 1) |||
-            bit(s.causal?, 2) |||
+            bit(s.causal? and not s.tree_mask?, 2) |||
             bit(s.has_pos_buf?, 3) |||
             bit(s.has_pos_buf? and s.pos_is_s32?, 4) |||
             bit(s.sparse?, 5) |||
@@ -36,7 +37,8 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Attention do
             bit(s.has_mask?, 8) |||
             bit(s.has_mask? and s.mask_batched?, 9) |||
             bit(s.zero_on_empty?, 10) |||
-            bit(s.has_vis_pos?, 11)
+            bit(s.has_vis_pos?, 11) |||
+            bit(s.tree_mask?, 12)
 
         pos_arg = if(s.has_pos_buf?, do: resolve_buf(s.pos_id, arg_read(), ctx), else: null_arg())
 
@@ -44,6 +46,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Attention do
           cond do
             s.sparse? -> resolve_buf(s.sel_id, arg_read(), ctx)
             s.has_mask? -> resolve_buf(s.mask_id, arg_read(), ctx)
+            s.tree_mask? -> resolve_buf(s.tree_mask_id, arg_read(), ctx)
             true -> null_arg()
           end
 
@@ -222,7 +225,9 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Attention do
   ## FlashAttention Encoders
 
   def choose_fd_gqa_splits(s, b, s_q, cap, sel_len, pos_static) do
-    if s_q > 8 do
+    tree_split? = Map.get(s, :tree_mask?, false) and b * s.h_kv * s_q <= 64
+
+    if s_q > 8 and not tree_split? do
       1
     else
       eff_k =
@@ -235,6 +240,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Attention do
 
       cond do
         eff_k < 128 -> 1
+        s_q > 8 -> min(8, max(2, div(eff_k, 128)))
         b * s.h_kv * s_q <= 4 -> min(32, max(2, div(eff_k, 128)))
         true -> min(16, max(2, div(eff_k, 128)))
       end

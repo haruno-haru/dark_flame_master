@@ -417,7 +417,8 @@ struct QkvPostExParams {
     uint flags;           /* bit0:Q_NORM, bit1:K_NORM, bit2:Q_GAMMA, bit3:K_GAMMA,
                              bit4:Q_CBG, bit5:K_CBG, bit6:HAS_GATE_OUT,
                              bit7:Q_BSHD, bit8:KV_BSHD, bit9:HAS_POS_BUF,
-                             bit10:POS_IS_S32, bit11:ROUND_SHIFT, bit12:ROPE_TRADITIONAL */
+                             bit10:POS_IS_S32, bit11:ROUND_SHIFT, bit12:ROPE_TRADITIONAL,
+                             bit13:POS_TREE_DEPTHS */
     uint q_eps_bits;
     uint k_eps_bits;
     uint q_gamma_shift_bits;
@@ -442,7 +443,7 @@ struct FlashDecodeGqaParams {
     uint flags;           /* bit0:Q_BSHD, bit1:KV_BSHD, bit2:CAUSAL, bit3:HAS_POS_BUF,
                              bit4:POS_IS_S32, bit5:SPARSE, bit6:HAS_GATE,
                              bit7:GATE_NATIVE_SIGMOID, bit8:HAS_MASK, bit9:MASK_BATCHED,
-                             bit10:ZERO_ON_EMPTY, bit11:HAS_VIS_POS */
+                             bit10:ZERO_ON_EMPTY, bit11:HAS_VIS_POS, bit12:TREE_MASK_U32 */
     uint pad0;
 };
 
@@ -475,7 +476,8 @@ struct KeyCompressAppendParams {
     uint raw_tok_stride;  /* 0 -> D, else >= raw_off + D */
     uint raw_off;
     uint flags;           /* bit0:HAS_NORM, bit1:HAS_GAMMA, bit2:CBG, bit3:HAS_POS_BUF,
-                             bit4:POS_IS_S32, bit5:ROUND_SHIFT, bit6:ROPE_TRADITIONAL */
+                             bit4:POS_IS_S32, bit5:ROUND_SHIFT, bit6:ROPE_TRADITIONAL,
+                             bit7:POS_TREE_DEPTHS */
     uint eps_bits;
     uint gamma_shift_bits;
     uint log2_theta_bits;
@@ -861,6 +863,26 @@ static inline bool dfm_pos_in_cap(long base_pos, ulong delta, uint cap, thread u
     if (pos >= ulong(cap)) return false;
     out_pos = uint(pos);
     return true;
+}
+
+/* Read non-negative per-token RoPE depth at pos_buf[1 + t] (negative entries clamped to 0). */
+static inline ulong dfm_read_tree_depth(
+    const device uchar *pos_buf,
+    ulong t,
+    bool pos_is_s32
+) {
+    long raw_d = pos_is_s32
+        ? long(reinterpret_cast<const device int *>(pos_buf)[1ul + t])
+        : reinterpret_cast<const device long *>(pos_buf)[1ul + t];
+    return (raw_d > 0L) ? ulong(raw_d) : 0ul;
+}
+
+/* Overflow-safe float32 RoPE position for signed base_pos + non-negative delta <= INT64_MAX. */
+static inline float dfm_rope_pos_f32(long base_pos, ulong delta_nonneg, float rope_scale) {
+    float pos_f = (base_pos >= 0L)
+        ? float(ulong(base_pos) + delta_nonneg)
+        : float(base_pos + long(delta_nonneg));
+    return pos_f * rope_scale;
 }
 
 #endif /* DFM_M4_COMMON_H */

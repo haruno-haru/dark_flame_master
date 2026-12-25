@@ -844,6 +844,7 @@ static void dfm_qkv_post_ex_impl(
     bool pos_is_s32 = (fl & (1u << 10)) != 0u;
     bool round_shift = (fl & (1u << 11)) != 0u;
     bool traditional = (fl & (1u << 12)) != 0u;
+    bool pos_tree_depths = (fl & (1u << 13)) != 0u;
 
     long base_pos = has_pos_buf
         ? (pos_is_s32 ? long(*reinterpret_cast<const device int *>(pos_buf))
@@ -867,9 +868,8 @@ static void dfm_qkv_post_ex_impl(
             ? (row_u64 * ulong(D))
             : (((b * ulong(p.H_q) + hq) * ulong(p.T) + t) * ulong(D));
 
-        float rope_pos = ((base_pos >= 0L)
-            ? float(ulong(base_pos) + ulong(t))
-            : float(base_pos + long(t))) * rope_scale;
+        ulong rope_delta = pos_tree_depths ? dfm_read_tree_depth(pos_buf, t, pos_is_s32) : t;
+        float rope_pos = dfm_rope_pos_f32(base_pos, rope_delta, rope_scale);
         dfm_qkv_ex_norm_rope_row<T>(
             q_in, in_base, q_out, out_base, q_gam, sg_rot, D, p.rotary_dim,
             q_norm, q_has_gam, q_cbg, round_shift, traditional,
@@ -897,7 +897,9 @@ static void dfm_qkv_post_ex_impl(
             ulong out_base = kv_bshd
                 ? (((b * ulong(p.capacity) + ulong(cache_t)) * ulong(p.H_kv) + hkv) * ulong(D))
                 : (((b * ulong(p.H_kv) + hkv) * ulong(p.capacity) + ulong(cache_t)) * ulong(D));
-            float rope_pos = float(cache_t) * rope_scale;
+            float rope_pos = pos_tree_depths
+                ? dfm_rope_pos_f32(base_pos, dfm_read_tree_depth(pos_buf, t, pos_is_s32), rope_scale)
+                : (float(cache_t) * rope_scale);
             dfm_qkv_ex_norm_rope_row<T>(
                 k_in, in_base, k_cache, out_base, k_gam, sg_rot, D, p.rotary_dim,
                 k_norm, k_has_gam, k_cbg, round_shift, traditional,

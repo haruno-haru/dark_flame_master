@@ -161,7 +161,7 @@ static int32_t dfm_m4_validate_params_attention(M4ParamValCtx *vc) {
                 (p.H_q / p.H_kv) > 16u || p.S_q == 0u || p.capacity == 0u ||
                 p.capacity > (uint32_t)INT32_MAX || p.sel_len > (uint32_t)INT32_MAX ||
                 p.D == 0u || p.D > 256u || p.num_splits == 0u || p.num_splits > 64u ||
-                (p.flags & ~0xFFFu) != 0u || p.pad0 != 0u ||
+                (p.flags & ~0x1FFFu) != 0u || p.pad0 != 0u ||
                 (p.scale_bits & 0x7F800000u) == 0x7F800000u) {
                 return DFM_M4_E_BOUNDS;
             }
@@ -173,7 +173,10 @@ static int32_t dfm_m4_validate_params_attention(M4ParamValCtx *vc) {
             int gate_native = (fl & (1u << 7)) != 0u;
             int has_mask = (fl & (1u << 8)) != 0u;
             int mask_batched = (fl & (1u << 9)) != 0u;
+            int has_vis_pos = (fl & (1u << 11)) != 0u;
+            int tree_mask = (fl & (1u << 12)) != 0u;
             if ((sparse && has_mask) || (sparse && p.sel_len == 0u) || (!sparse && p.sel_len != 0u) ||
+                (tree_mask && (sparse || has_mask || p.S_q > 32u || (!has_pos_buf && !has_vis_pos))) ||
                 (!has_pos_buf && pos_is_s32) || (!has_gate && gate_native) ||
                 (!has_mask && mask_batched)) {
                 return DFM_M4_E_BOUNDS;
@@ -221,6 +224,14 @@ static int32_t dfm_m4_validate_params_attention(M4ParamValCtx *vc) {
                 }
                 rmask |= (uint16_t)(1u << 4);
                 out_read_bytes[4] = m_bytes;
+            } else if (tree_mask) {
+                uint64_t tm_bytes = 0u;
+                if (!dfm_m4_mul_u64(p.S_q, 4u, &tm_bytes) ||
+                    !dfm_m4_need_buf(&rargs[4], tm_bytes, 4u)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                rmask |= (uint16_t)(1u << 4);
+                out_read_bytes[4] = tm_bytes;
             }
             if (p.num_splits == 1u) {
                 if (has_gate) {
@@ -254,7 +265,7 @@ static int32_t dfm_m4_validate_params_attention(M4ParamValCtx *vc) {
                 p.B == 0u || p.H_q == 0u || p.H_kv == 0u || (p.H_q % p.H_kv) != 0u ||
                 p.S_q == 0u || p.D == 0u || p.D > 256u ||
                 p.num_splits == 0u || p.num_splits > 64u ||
-                (p.flags & ~0xFFFu) != 0u || p.pad0 != 0u) {
+                (p.flags & ~0x1FFFu) != 0u || p.pad0 != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
             int has_gate = (p.flags & (1u << 6)) != 0u;

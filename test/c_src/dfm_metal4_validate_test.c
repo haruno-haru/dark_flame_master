@@ -2830,7 +2830,7 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.rotary_dim = (rng_u32(3u) == 0u) ? 0u : (p.D / 2u);
         p.capacity = p.T + rng_u32(16u);
         p.pos_static = rng_u32(p.capacity - p.T + 1u);
-        p.flags = rng_u32(0x2000u);
+        p.flags = rng_u32(0x4000u);
         int has_gate = (p.flags & (1u << 6)) != 0u;
         p.q_head_stride = has_gate ? (p.D * 2u) : p.D;
         p.q_tok_stride = p.H_q * p.q_head_stride;
@@ -2856,9 +2856,9 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         uint32_t ds[3] = { 64u, 128u, 256u };
         p.D = ds[rng_u32(3u)];
         p.num_splits = (m->family == M4_FAM_FLASH_DECODE_GQA_COMBINE) ? (2u + rng_u32(8u)) : (1u + rng_u32(8u));
-        p.flags = rng_u32(0x1000u);
+        p.flags = rng_u32(0x2000u);
         if ((p.flags & (1u << 5)) != 0u) {
-            p.flags &= ~((1u << 8) | (1u << 9));
+            p.flags &= ~((1u << 8) | (1u << 9) | (1u << 12));
             p.sel_len = 1u + rng_u32(32u);
         }
         p.scale_bits = 0x3D800000u;
@@ -2902,10 +2902,10 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         if (p.rotary_dim > p.D) p.rotary_dim = p.D;
         p.compress_ratio = 1u + rng_u32(8u);
         p.capacity = p.T + rng_u32(32u);
-        p.flags = rng_u32(0x80u);
+        p.flags = rng_u32(0x100u);
         if ((p.flags & 1u) == 0u) p.flags &= ~6u;
         if ((p.flags & 2u) == 0u) p.flags &= ~4u;
-        if ((p.flags & 8u) == 0u) p.flags &= ~16u;
+        if ((p.flags & 8u) == 0u) p.flags &= ~(16u | 128u);
         p.eps_bits = 0x358637BDu;
         p.log2_theta_bits = 0x41B9D3A6u;
         p.rope_scale_bits = 0x3F800000u;
@@ -4483,6 +4483,26 @@ static void test_qkv_post_ex_and_flash_gqa_validation(void) {
     qp.capacity = cap;
     memcpy(qcmds[2].params, &qp, sizeof(qp));
 
+    /* Accept pos_tree_depths (bit 13) with {1 + T} pos_buf (s64 and s32), reject undersized or without pos_buf */
+    qp.flags |= (1u << 13);
+    memcpy(qcmds[2].params, &qp, sizeof(qp));
+    plen = pack_plan(plan, sizeof(plan), qcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 6u, q_outs, 4u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    q_ins[3].logical_len = (uint64_t)(1u + T) * 8u;
+    qcmds[2].args[5] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, (uint64_t)(1u + T) * 8u);
+    plen = pack_plan(plan, sizeof(plan), qcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 6u, q_outs, 4u, NULL, NULL, NULL) == DFM_M4_OK);
+    qp.flags |= (1u << 10); /* s32 */
+    q_ins[3].logical_len = (uint64_t)(1u + T) * 4u;
+    qcmds[2].args[5] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, (uint64_t)(1u + T) * 4u);
+    memcpy(qcmds[2].params, &qp, sizeof(qp));
+    plen = pack_plan(plan, sizeof(plan), qcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 6u, q_outs, 4u, NULL, NULL, NULL) == DFM_M4_OK);
+    qp.flags &= ~((1u << 9) | (1u << 10)); /* pos_tree_depths without has_pos_buf -> BOUNDS */
+    memcpy(qcmds[2].params, &qp, sizeof(qp));
+    plen = pack_plan(plan, sizeof(plan), qcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, q_ins, 6u, q_outs, 4u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
     /* 2) FLASH_DECODE_GQA + FLASH_DECODE_GQA_COMBINE (2 splits, sparse + gate) */
     uint32_t fd_D = 256u, fd_Hq = 16u, fd_Hkv = 2u, fd_Sq = 1u, fd_C = 64u, fd_sel = 16u, splits = 2u;
     uint64_t fd_q_b = (uint64_t)fd_Hq * fd_Sq * fd_D * 2u;
@@ -4553,6 +4573,39 @@ static void test_qkv_post_ex_and_flash_gqa_validation(void) {
     CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 6u, f_outs, 1u, &f_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
     fp.H_q = fd_Hq;
     fp.flags |= (1u << 8);
+    memcpy(fcmds[0].params, &fp, sizeof(fp));
+    plen = pack_plan(plan, sizeof(plan), fcmds, 2u, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 6u, f_outs, 1u, &f_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Accept tree_mask_u32 (bit 12) across split+combine, reject S_q > 32, missing pos, or sparse/mask conflict */
+    fp.sel_len = 0u;
+    fp.flags = (1u << 3) | (1u << 6) | (1u << 7) | (1u << 10) | (1u << 11) | (1u << 12);
+    fcmds[0].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, (uint64_t)fd_Sq * 4u);
+    memcpy(fcmds[0].params, &fp, sizeof(fp));
+    memcpy(fcmds[1].params, &fp, sizeof(fp));
+    plen = pack_plan(plan, sizeof(plan), fcmds, 2u, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 6u, f_outs, 1u, &f_scr, NULL, NULL) == DFM_M4_OK);
+    /* Static pos (has_vis_pos without has_pos_buf) accepted */
+    fp.flags = (1u << 6) | (1u << 7) | (1u << 10) | (1u << 11) | (1u << 12);
+    fcmds[0].args[3] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+    memcpy(fcmds[0].params, &fp, sizeof(fp));
+    memcpy(fcmds[1].params, &fp, sizeof(fp));
+    plen = pack_plan(plan, sizeof(plan), fcmds, 2u, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 6u, f_outs, 1u, &f_scr, NULL, NULL) == DFM_M4_OK);
+    /* Reject tree_mask_u32 without has_pos_buf or has_vis_pos */
+    fp.flags &= ~(1u << 11);
+    memcpy(fcmds[0].params, &fp, sizeof(fp));
+    plen = pack_plan(plan, sizeof(plan), fcmds, 2u, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 6u, f_outs, 1u, &f_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+    /* Reject tree_mask_u32 with undersized mask buffer or S_q > 32 */
+    fp.flags |= (1u << 11);
+    fcmds[0].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, 2u);
+    memcpy(fcmds[0].params, &fp, sizeof(fp));
+    plen = pack_plan(plan, sizeof(plan), fcmds, 2u, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 6u, f_outs, 1u, &f_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+    fcmds[0].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, 33u * 4u);
+    fp.S_q = 33u;
+    fcmds[0].grid[0] = fd_Hkv * 33u;
     memcpy(fcmds[0].params, &fp, sizeof(fp));
     plen = pack_plan(plan, sizeof(plan), fcmds, 2u, scr_b, 0u);
     CHECK(validate_plan_no_jit(&ctx, plan, plen, f_ins, 6u, f_outs, 1u, &f_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
@@ -4695,6 +4748,20 @@ static void test_key_compress_and_block_sparse_validation(void) {
     CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     kp.pad1 = 0u;
     memcpy(kcmds[2].params, &kp, sizeof(kp));
+
+    /* Accept pos_tree_depths (bit 7) on KEY_COMPRESS_APPEND with {1 + T} pos_buf, reject undersized or without pos_buf */
+    kp.flags |= (1u << 7);
+    memcpy(kcmds[2].params, &kp, sizeof(kp));
+    plen = pack_plan(plan, sizeof(plan), kcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    k_ins[2].logical_len = (uint64_t)(1u + T) * 8u;
+    kcmds[2].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, (uint64_t)(1u + T) * 8u);
+    plen = pack_plan(plan, sizeof(plan), kcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs, 2u, NULL, NULL, NULL) == DFM_M4_OK);
+    kp.flags &= ~(1u << 3);
+    memcpy(kcmds[2].params, &kp, sizeof(kp));
+    plen = pack_plan(plan, sizeof(plan), kcmds, 3u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, k_ins, 5u, k_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
     /* 2) BLOCK_SCORE_RELU + TOPK_SELECT_LARGE_F32 via shared scratch */
     uint32_t H_idx = 4u, K_top = 8u, max_blocks = cap / r;

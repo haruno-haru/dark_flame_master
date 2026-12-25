@@ -183,8 +183,10 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.KvQkv do
       copy_cmds
     else
       pos_static = eval_dim(s.pos_static, ctx.dims)
+      pos_tree_depths? = Map.get(s, :pos_tree_depths?, false)
 
-      if t > cap or (s.pos_id == nil and (pos_static < 0 or pos_static + t > cap)) do
+      if t > cap or (s.pos_id == nil and (pos_static < 0 or pos_static + t > cap)) or
+           (pos_tree_depths? and eval_dim(s.pos_len, ctx.dims) != 1 + t) do
         throw(:metal4_encode_unsupported)
       end
 
@@ -212,7 +214,8 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.KvQkv do
           bit(has_pos_buf?, 9) |||
           bit(has_pos_buf? and s.pos_is_s32?, 10) |||
           bit(s.round_shift?, 11) |||
-          bit(s.traditional?, 12)
+          bit(s.traditional?, 12) |||
+          bit(has_pos_buf? and pos_tree_depths?, 13)
 
       log2_theta_bits = if s.rotary_dim > 0, do: f32_bits(:math.log2(s.rope_theta)), else: 0
       rope_scale_bits = if s.rotary_dim > 0, do: f32_bits(s.rope_scale), else: 0
@@ -282,8 +285,10 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.KvQkv do
       copy_cmds
     else
       pos_static = eval_dim(s.pos_static, ctx.dims)
+      pos_tree_depths? = Map.get(s, :pos_tree_depths?, false)
 
-      if t > cap or (s.pos_id == nil and (pos_static < 0 or pos_static + t > cap)) do
+      if t > cap or (s.pos_id == nil and (pos_static < 0 or pos_static + t > cap)) or
+           (pos_tree_depths? and eval_dim(s.pos_len, ctx.dims) != 1 + t) do
         throw(:metal4_encode_unsupported)
       end
 
@@ -304,7 +309,8 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.KvQkv do
           bit(has_pos_buf?, 3) |||
           bit(has_pos_buf? and s.pos_is_s32?, 4) |||
           bit(s.round_shift?, 5) |||
-          bit(s.traditional?, 6)
+          bit(s.traditional?, 6) |||
+          bit(has_pos_buf? and pos_tree_depths?, 7)
 
       eps_bits = if s.k_norm?, do: f32_bits(s.eps), else: 0
       gshift_bits = if s.k_norm?, do: f32_bits(s.gamma_shift), else: 0

@@ -1026,6 +1026,10 @@ static inline bool dfm_fd_gqa_resolve_item(
     uint C,
     bool sparse,
     bool has_mask,
+    bool tree_mask_u32,
+    uint prefix_end,
+    uint tree_neg_off,
+    uint tree_row_mask,
     const device uchar *sel_or_mask,
     const device uint *sel_u32,
     ulong sel_base,
@@ -1040,6 +1044,10 @@ static inline bool dfm_fd_gqa_resolve_item(
     }
     bool ok = (item < vis) && (item < C);
     if (ok && has_mask) ok = (sel_or_mask[m_base + ulong(item)] != 0u);
+    if (ok && tree_mask_u32 && item >= prefix_end) {
+        uint tj = (item - prefix_end) + tree_neg_off;
+        ok = (tj < 32u) && (((tree_row_mask >> tj) & 1u) != 0u);
+    }
     kp_out = ok ? item : 0u;
     return ok;
 }
@@ -1060,6 +1068,9 @@ static inline void dfm_flash_decode_gqa_vec_pass(
     uint sq,
     uint split_id,
     uint vis,
+    uint prefix_end,
+    uint tree_neg_off,
+    uint tree_row_mask,
     uint k_start,
     uint k_end,
     uint g0,
@@ -1084,6 +1095,7 @@ static inline void dfm_flash_decode_gqa_vec_pass(
     bool has_mask = (fl & (1u << 8)) != 0u;
     bool mask_batched = (fl & (1u << 9)) != 0u;
     bool zero_on_empty = (fl & (1u << 10)) != 0u;
+    bool tree_mask_u32 = (fl & (1u << 12)) != 0u;
 
     using Vec4 = vec<T, 4>;
     uint hq0 = hkv * G + g0;
@@ -1123,8 +1135,10 @@ static inline void dfm_flash_decode_gqa_vec_pass(
 
     uint k = k_start;
     if (!sparse && !has_mask) {
-        /* Dense causal/unmasked fast loop: 4x unrolled K & V loads with zero barriers. */
-        uint dense_end = min(k_end, min(vis, C));
+        /* Dense causal/unmasked fast loop: 4x unrolled K & V loads with zero barriers.
+         * Under tree_mask_u32, the entire committed prefix [0, prefix_end) runs unmasked here. */
+        uint vis_end = min(k_end, min(vis, C));
+        uint dense_end = tree_mask_u32 ? min(vis_end, prefix_end) : vis_end;
         if (k < dense_end) any_valid = true;
         for (; k + 3u < dense_end; k += 4u) {
             ulong off0 = ulong(k + 0u) * kv_stride4 + lid;
@@ -1207,14 +1221,41 @@ static inline void dfm_flash_decode_gqa_vec_pass(
                 }
             }
         }
+        if (tree_mask_u32 && k < vis_end) {
+            uint j_lo = (k - prefix_end) + tree_neg_off;
+            if (j_lo < 32u) {
+                uint count = min(vis_end - k, 32u - j_lo);
+                uint cnt_mask = (count >= 32u) ? 0xFFFFFFFFu : ((1u << count) - 1u);
+                uint active_mask = (tree_row_mask >> j_lo) & cnt_mask;
+                while (active_mask != 0u) {
+                    uint bit_off = ctz(active_mask);
+                    active_mask &= (active_mask - 1u);
+                    uint kk = k + bit_off;
+                    any_valid = true;
+                    ulong off = ulong(kk) * kv_stride4 + lid;
+                    float4 ka = float4(K4[off]);
+                    float4 kb = IS_D256 ? float4(K4[off + 32ul]) : float4(0.0f);
+                    float4 va = float4(V4[off]);
+                    float4 vb = IS_D256 ? float4(V4[off + 32ul]) : float4(0.0f);
+                    float s0 = simd_sum(IS_D256 ? (dot(q0a, ka) + dot(q0b, kb)) : dot(q0a, ka)) * scale;
+                    dfm_fd_gqa_online_step1_v4(s0, va, vb, m0, l0, o0a, o0b, IS_D256);
+                    if constexpr (TWO_HEADS) {
+                        if (has_h1) {
+                            float s1 = simd_sum(IS_D256 ? (dot(q1a, ka) + dot(q1b, kb)) : dot(q1a, ka)) * scale;
+                            dfm_fd_gqa_online_step1_v4(s1, va, vb, m1, l1, o1a, o1b, IS_D256);
+                        }
+                    }
+                }
+            }
+        }
     } else {
         /* Sparse or masked 4x unrolled path: skips invalid/masked slots without reading V/K. */
         for (; k + 3u < k_end; k += 4u) {
             uint kp0 = 0u, kp1 = 0u, kp2 = 0u, kp3 = 0u;
-            bool ok0 = dfm_fd_gqa_resolve_item(k + 0u, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp0);
-            bool ok1 = dfm_fd_gqa_resolve_item(k + 1u, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp1);
-            bool ok2 = dfm_fd_gqa_resolve_item(k + 2u, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp2);
-            bool ok3 = dfm_fd_gqa_resolve_item(k + 3u, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp3);
+            bool ok0 = dfm_fd_gqa_resolve_item(k + 0u, vis, C, sparse, has_mask, false, 0u, 0u, 0u, sel_or_mask, sel_u32, sel_base, m_base, kp0);
+            bool ok1 = dfm_fd_gqa_resolve_item(k + 1u, vis, C, sparse, has_mask, false, 0u, 0u, 0u, sel_or_mask, sel_u32, sel_base, m_base, kp1);
+            bool ok2 = dfm_fd_gqa_resolve_item(k + 2u, vis, C, sparse, has_mask, false, 0u, 0u, 0u, sel_or_mask, sel_u32, sel_base, m_base, kp2);
+            bool ok3 = dfm_fd_gqa_resolve_item(k + 3u, vis, C, sparse, has_mask, false, 0u, 0u, 0u, sel_or_mask, sel_u32, sel_base, m_base, kp3);
             if (!ok0 && !ok1 && !ok2 && !ok3) continue;
             any_valid = true;
 
@@ -1277,7 +1318,7 @@ static inline void dfm_flash_decode_gqa_vec_pass(
         }
         for (; k < k_end; k++) {
             uint kp = 0u;
-            if (!dfm_fd_gqa_resolve_item(k, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp)) {
+            if (!dfm_fd_gqa_resolve_item(k, vis, C, sparse, has_mask, false, 0u, 0u, 0u, sel_or_mask, sel_u32, sel_base, m_base, kp)) {
                 continue;
             }
             any_valid = true;
@@ -1331,6 +1372,9 @@ static inline void dfm_flash_decode_gqa_generic_pass(
     uint sq,
     uint split_id,
     uint vis,
+    uint prefix_end,
+    uint tree_neg_off,
+    uint tree_row_mask,
     uint k_start,
     uint k_end,
     uint sid,
@@ -1353,6 +1397,7 @@ static inline void dfm_flash_decode_gqa_generic_pass(
     bool has_mask = (fl & (1u << 8)) != 0u;
     bool mask_batched = (fl & (1u << 9)) != 0u;
     bool zero_on_empty = (fl & (1u << 10)) != 0u;
+    bool tree_mask_u32 = (fl & (1u << 12)) != 0u;
 
     ulong kv_stride = kv_bshd ? (ulong(H_kv) * D) : ulong(D);
     ulong kv_base = kv_bshd ? ((ulong(b) * C * H_kv + hkv) * D)
@@ -1387,7 +1432,7 @@ static inline void dfm_flash_decode_gqa_generic_pass(
 
         for (uint item = k_start; item < k_end; item++) {
             uint kp = 0u;
-            if (!dfm_fd_gqa_resolve_item(item, vis, C, sparse, has_mask, sel_or_mask, sel_u32, sel_base, m_base, kp)) {
+            if (!dfm_fd_gqa_resolve_item(item, vis, C, sparse, has_mask, tree_mask_u32, prefix_end, tree_neg_off, tree_row_mask, sel_or_mask, sel_u32, sel_base, m_base, kp)) {
                 continue;
             }
             any_valid = true;
@@ -1520,6 +1565,7 @@ static void dfm_flash_decode_gqa_impl(
     bool gate_native = (fl & (1u << 7)) != 0u;
     bool zero_on_empty = (fl & (1u << 10)) != 0u;
     bool has_vis_pos = (fl & (1u << 11)) != 0u;
+    bool tree_mask_u32 = (fl & (1u << 12)) != 0u;
 
     long base_pos = has_pos_buf
         ? (pos_is_s32 ? long(*reinterpret_cast<const device int *>(pos_buf))
@@ -1527,11 +1573,20 @@ static void dfm_flash_decode_gqa_impl(
         : long(p.pos_static);
 
     uint vis = C;
-    if (causal) {
+    if (tree_mask_u32) {
+        vis = dfm_clamp_pos_add(base_pos, ulong(S_q), C);
+    } else if (causal) {
         vis = dfm_clamp_pos_add(base_pos, ulong(sq) + 1ul, C);
     } else if (has_pos_buf || has_vis_pos) {
         vis = dfm_clamp_pos_add(base_pos, ulong(S_q), C);
     }
+    uint prefix_end = tree_mask_u32 ? dfm_clamp_pos_add(base_pos, 0ul, vis) : vis;
+    uint tree_neg_off = (tree_mask_u32 && base_pos < 0L)
+        ? uint(min(ulong(-(base_pos + 1L)) + 1ul, 32ul))
+        : 0u;
+    uint tree_row_mask = tree_mask_u32
+        ? reinterpret_cast<const device uint *>(sel_or_mask)[sq]
+        : 0u;
 
     uint total_items = sparse ? p.sel_len : vis;
     /* 8-key minimum split granularity keeps GPU cores saturated at short/medium context lengths. */
@@ -1598,7 +1653,8 @@ static void dfm_flash_decode_gqa_impl(
             if (sid < G) {
                 dfm_flash_decode_gqa_vec_pass<T, true, false>(
                     Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
-                    b, hkv, sq, split_id, vis, k_start, k_end, sid, 0u, false, lid
+                    b, hkv, sq, split_id, vis, prefix_end, tree_neg_off, tree_row_mask,
+                    k_start, k_end, sid, 0u, false, lid
                 );
             }
             return;
@@ -1609,7 +1665,8 @@ static void dfm_flash_decode_gqa_impl(
             if (g0 < G) {
                 dfm_flash_decode_gqa_vec_pass<T, true, true>(
                     Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
-                    b, hkv, sq, split_id, vis, k_start, k_end, g0, g1, g1 < G, lid
+                    b, hkv, sq, split_id, vis, prefix_end, tree_neg_off, tree_row_mask,
+                    k_start, k_end, g0, g1, g1 < G, lid
                 );
             }
         }
@@ -1621,7 +1678,8 @@ static void dfm_flash_decode_gqa_impl(
             if (sid < G) {
                 dfm_flash_decode_gqa_vec_pass<T, false, false>(
                     Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
-                    b, hkv, sq, split_id, vis, k_start, k_end, sid, 0u, false, lid
+                    b, hkv, sq, split_id, vis, prefix_end, tree_neg_off, tree_row_mask,
+                    k_start, k_end, sid, 0u, false, lid
                 );
             }
             return;
@@ -1632,7 +1690,8 @@ static void dfm_flash_decode_gqa_impl(
             if (g0 < G) {
                 dfm_flash_decode_gqa_vec_pass<T, false, true>(
                     Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
-                    b, hkv, sq, split_id, vis, k_start, k_end, g0, g1, g1 < G, lid
+                    b, hkv, sq, split_id, vis, prefix_end, tree_neg_off, tree_row_mask,
+                    k_start, k_end, g0, g1, g1 < G, lid
                 );
             }
         }
@@ -1641,7 +1700,8 @@ static void dfm_flash_decode_gqa_impl(
 
     dfm_flash_decode_gqa_generic_pass<T>(
         Q, K, V, sel_or_mask, gate, part_o, part_ml, out_direct, p,
-        b, hkv, sq, split_id, vis, k_start, k_end, sid, lid
+        b, hkv, sq, split_id, vis, prefix_end, tree_neg_off, tree_row_mask,
+        k_start, k_end, sid, lid
     );
 }
 

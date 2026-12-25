@@ -1138,6 +1138,7 @@ static void dfm_key_compress_append_impl(
     bool pos_is_s32 = (fl & (1u << 4)) != 0u;
     bool round_shift = (fl & (1u << 5)) != 0u;
     bool traditional = (fl & (1u << 6)) != 0u;
+    bool pos_tree_depths = (fl & (1u << 7)) != 0u;
 
     long base_pos = has_pos_buf
         ? (pos_is_s32 ? long(*reinterpret_cast<const device int *>(pos_buf))
@@ -1159,7 +1160,22 @@ static void dfm_key_compress_append_impl(
     float g_shift = as_type<float>(p.gamma_shift_bits);
     float log2_theta = as_type<float>(p.log2_theta_bits);
     float rope_scale = as_type<float>(p.rope_scale_bits);
-    float rope_pos = float(abs_t - long(r - 1u)) * rope_scale;
+    float rope_pos;
+    if (pos_tree_depths) {
+        ulong depth_u = dfm_read_tree_depth(pos_buf, ulong(t), pos_is_s32);
+        long r_sub = long(r - 1u);
+        float pos_f;
+        if (base_pos >= 0L) {
+            pos_f = (depth_u >= ulong(r - 1u))
+                ? float(ulong(base_pos) + (depth_u - ulong(r - 1u)))
+                : float(base_pos + long(depth_u) - r_sub);
+        } else {
+            pos_f = float((base_pos - r_sub) + long(depth_u));
+        }
+        rope_pos = pos_f * rope_scale;
+    } else {
+        rope_pos = float(abs_t - long(r - 1u)) * rope_scale;
+    }
     uint rotary_dim = p.rotary_dim;
     uint half_rot = rotary_dim >> 1;
 

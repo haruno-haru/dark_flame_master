@@ -193,7 +193,7 @@ static int32_t dfm_m4_validate_params_kv_qkv(M4ParamValCtx *vc) {
             if (cmd->tg[0] != 128u || cmd->tg[1] != 1u || cmd->tg[2] != 1u ||
                 p.B == 0u || p.T == 0u || p.H_q == 0u || p.H_kv == 0u ||
                 p.D == 0u || p.D > 512u || p.rotary_dim > p.D || (p.rotary_dim & 1u) != 0u ||
-                p.capacity < p.T || (p.flags & ~0x1FFFu) != 0u || p.pad0 != 0u || p.pad1 != 0u) {
+                p.capacity < p.T || (p.flags & ~0x3FFFu) != 0u || p.pad0 != 0u || p.pad1 != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
             uint32_t fl = p.flags;
@@ -206,10 +206,11 @@ static int32_t dfm_m4_validate_params_kv_qkv(M4ParamValCtx *vc) {
             int has_gate = (fl & (1u << 6)) != 0u;
             int has_pos_buf = (fl & (1u << 9)) != 0u;
             int pos_is_s32 = (fl & (1u << 10)) != 0u;
+            int pos_tree_depths = (fl & (1u << 13)) != 0u;
 
             if ((q_has_gam && !q_norm) || (k_has_gam && !k_norm) ||
                 (q_cbg && !q_has_gam) || (k_cbg && !k_has_gam) ||
-                (!has_pos_buf && pos_is_s32)) {
+                (!has_pos_buf && (pos_is_s32 || pos_tree_depths))) {
                 return DFM_M4_E_BOUNDS;
             }
             if (q_norm) {
@@ -311,8 +312,16 @@ static int32_t dfm_m4_validate_params_kv_qkv(M4ParamValCtx *vc) {
                 out_read_bytes[4] = req;
             }
             if (has_pos_buf) {
-                uint64_t psz = pos_is_s32 ? 4u : 8u;
-                if (!dfm_m4_need_buf(&rargs[5], psz, psz)) return DFM_M4_E_BOUNDS;
+                uint64_t elem_sz = pos_is_s32 ? 4u : 8u;
+                uint64_t pelems = 1u;
+                uint64_t psz = elem_sz;
+                if (pos_tree_depths) {
+                    if (!dfm_m4_add_u64(1u, p.T, &pelems) ||
+                        !dfm_m4_mul_u64(pelems, elem_sz, &psz)) {
+                        return DFM_M4_E_BOUNDS;
+                    }
+                }
+                if (!dfm_m4_need_buf(&rargs[5], psz, elem_sz)) return DFM_M4_E_BOUNDS;
                 rmask |= (uint16_t)(1u << 5);
                 out_read_bytes[5] = psz;
             }
@@ -336,7 +345,7 @@ static int32_t dfm_m4_validate_params_kv_qkv(M4ParamValCtx *vc) {
                 p.B == 0u || p.T == 0u || p.D == 0u || p.D > 512u ||
                 p.rotary_dim > p.D || (p.rotary_dim & 1u) != 0u ||
                 p.compress_ratio == 0u || p.compress_ratio > 64u ||
-                p.capacity == 0u || (p.flags & ~0x7Fu) != 0u || p.pad0 != 0u || p.pad1 != 0u) {
+                p.capacity == 0u || (p.flags & ~0xFFu) != 0u || p.pad0 != 0u || p.pad1 != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
             uint32_t fl = p.flags;
@@ -345,7 +354,9 @@ static int32_t dfm_m4_validate_params_kv_qkv(M4ParamValCtx *vc) {
             int cbg = (fl & (1u << 2)) != 0u;
             int has_pos_buf = (fl & (1u << 3)) != 0u;
             int pos_is_s32 = (fl & (1u << 4)) != 0u;
-            if ((has_gam && !has_norm) || (cbg && !has_gam) || (!has_pos_buf && pos_is_s32)) {
+            int pos_tree_depths = (fl & (1u << 7)) != 0u;
+            if ((has_gam && !has_norm) || (cbg && !has_gam) ||
+                (!has_pos_buf && (pos_is_s32 || pos_tree_depths))) {
                 return DFM_M4_E_BOUNDS;
             }
             if (has_norm) {
@@ -397,8 +408,16 @@ static int32_t dfm_m4_validate_params_kv_qkv(M4ParamValCtx *vc) {
                 out_read_bytes[1] = req;
             }
             if (has_pos_buf) {
-                uint64_t psz = pos_is_s32 ? 4u : 8u;
-                if (!dfm_m4_need_buf(&rargs[2], psz, psz)) return DFM_M4_E_BOUNDS;
+                uint64_t elem_sz = pos_is_s32 ? 4u : 8u;
+                uint64_t pelems = 1u;
+                uint64_t psz = elem_sz;
+                if (pos_tree_depths) {
+                    if (!dfm_m4_add_u64(1u, p.T, &pelems) ||
+                        !dfm_m4_mul_u64(pelems, elem_sz, &psz)) {
+                        return DFM_M4_E_BOUNDS;
+                    }
+                }
+                if (!dfm_m4_need_buf(&rargs[2], psz, elem_sz)) return DFM_M4_E_BOUNDS;
                 rmask |= (uint16_t)(1u << 2);
                 out_read_bytes[2] = psz;
             }
