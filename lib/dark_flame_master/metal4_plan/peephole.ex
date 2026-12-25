@@ -1,0 +1,591 @@
+defmodule DarkFlameMaster.Metal4Plan.Peephole do
+  @moduledoc false
+
+  import DarkFlameMaster.Metal4Plan.ABI
+
+  alias DarkFlameMaster.Metal4Plan.{Liveness, Lower}
+  alias DarkFlameMaster.SymDim
+
+  ## General Cast-Into-GEMM Peephole (Eliminates Half-to-F32 Weight/Input Casts)
+
+  def fuse_cast_gemm_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+
+    half_casts =
+      ops
+      |> Enum.with_index()
+      |> Enum.reduce(%{}, fn
+        {{:cast, %{src_code: sc, dst_code: 2} = c}, idx}, acc when sc in [0, 1] ->
+          if scratch_single_use?(c.out_id, fctx) do
+            Map.put(acc, c.out_id, {idx, c.in_id, if(sc == 0, do: {:bf, 16}, else: {:f, 16})})
+          else
+            acc
+          end
+
+        _, acc ->
+          acc
+      end)
+
+    if map_size(half_casts) == 0 do
+      ops
+    else
+      {rewritten_rev, dropped} =
+        ops
+        |> Enum.with_index()
+        |> Enum.reduce({[], MapSet.new()}, fn
+          {{:gemm, %{type: {:f, 32}} = g} = op, g_idx}, {acc, drop} ->
+            {b_root, b_off} = Lower.resolve_alias_chain(g.b_id, aliases)
+
+            case SymDim.static_eq?(b_off, 0) and Map.get(half_casts, b_root) do
+              {b_idx, orig_b, rhs_type} when b_idx < g_idx ->
+                {a_root, a_off} = Lower.resolve_alias_chain(g.a_id, aliases)
+
+                {new_a, lhs_type, drop_a} =
+                  case SymDim.static_eq?(a_off, 0) and Map.get(half_casts, a_root) do
+                    {a_idx, orig_a, ^rhs_type} when a_idx < g_idx and a_root != b_root ->
+                      if no_intervening_writes?(ops, a_idx, g_idx, [orig_a], fctx) do
+                        {orig_a, rhs_type, [a_root]}
+                      else
+                        {g.a_id, {:f, 32}, []}
+                      end
+
+                    {a_idx, orig_a, ^rhs_type} when a_idx < g_idx and a_root == b_root ->
+                      {orig_a, rhs_type, []}
+
+                    _ ->
+                      {g.a_id, {:f, 32}, []}
+                  end
+
+                b_ok? = no_intervening_writes?(ops, b_idx, g_idx, [orig_b], fctx)
+
+                if not b_ok? or
+                     donation_conflicts?(g.out_id, [new_a, orig_b, g.res_id], fctx) do
+                  {[op | acc], drop}
+                else
+                  mixed =
+                    {:gemm_mixed,
+                     %{
+                       a_id: new_a,
+                       b_id: orig_b,
+                       res_id: g.res_id,
+                       out_id: g.out_id,
+                       lhs_type: lhs_type,
+                       rhs_type: rhs_type,
+                       type: {:f, 32},
+                       m: g.m,
+                       n: g.n,
+                       k: g.k,
+                       trans_b?: g.trans_b?,
+                       batch: g.batch
+                     }}
+
+                  new_drop = Enum.reduce([b_root | drop_a], drop, &MapSet.put(&2, &1))
+                  {[mixed | acc], new_drop}
+                end
+
+              _ ->
+                {[op | acc], drop}
+            end
+
+          {op, _idx}, {acc, drop} ->
+            {[op | acc], drop}
+        end)
+
+      if MapSet.size(dropped) == 0 do
+        ops
+      else
+        rewritten_rev
+        |> Enum.reverse()
+        |> Enum.reject(fn
+          {:cast, %{out_id: oid}} -> MapSet.member?(dropped, oid)
+          _ -> false
+        end)
+      end
+    end
+  end
+
+  def build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out) do
+    output_roots =
+      output_primary
+      |> Map.keys()
+      |> MapSet.new(fn nid -> elem(Lower.resolve_alias_chain(nid, aliases), 0) end)
+
+    root_uses =
+      Enum.reduce(ops, %{}, fn op, acc ->
+        Enum.reduce(Liveness.op_uses(op), acc, fn raw_nid, uacc ->
+          {root, _} = Lower.resolve_alias_chain(raw_nid, aliases)
+          Map.update(uacc, root, 1, &(&1 + 1))
+        end)
+      end)
+
+    donated_by_out_root =
+      Map.new(donated_by_out, fn {out_nid, in_root} ->
+        {out_root, _} = Lower.resolve_alias_chain(out_nid, aliases)
+        {out_root, in_root}
+      end)
+
+    %{
+      input_slots: input_slots,
+      output_primary: output_primary,
+      output_roots: output_roots,
+      root_uses: root_uses,
+      aliases: aliases,
+      donated_by_out: donated_by_out_root
+    }
+  end
+
+  ## General Decode GEMV Peephole Fusion (RMSNorm Prologue & Split-SwiGLU Epilogue)
+
+  def fuse_gemv_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+    do_fuse_gemv_ops(ops, fctx, [])
+  end
+
+  defp do_fuse_gemv_ops([], _fctx, acc), do: Enum.reverse(acc)
+
+  defp do_fuse_gemv_ops([{:rms_norm, r}, {:qmm, q}, {:split_swiglu, sw} | rest], fctx, acc) do
+    if eligible_qmm_g64_decode?(q) and
+         eligible_rms_prologue?(r, q, fctx) and
+         eligible_swiglu_epilogue?(q, sw, fctx) and
+         not donation_conflicts?(sw.out_id, [r.in_id, r.gamma_id, q.w_id, q.s_id, q.b_id], fctx) do
+      fused =
+        {:qmm_fused,
+         %{
+           mode: :rms_swiglu,
+           type: q.type,
+           x_id: r.in_id,
+           gamma_id: r.gamma_id,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           out_id: sw.out_id,
+           n: sw.dst_last,
+           k: q.k,
+           w_rows: q.n,
+           has_bias?: q.has_bias?,
+           gate_off: sw.gate_off,
+           up_off: sw.up_off,
+           silu_on_up?: sw.silu_on_up?,
+           cast_before_gamma?: r.cast_before_gamma?,
+           round_shift?: r.round_shift?,
+           eps: r.eps,
+           denom: r.denom,
+           gamma_shift: r.gamma_shift
+         }}
+
+      do_fuse_gemv_ops(rest, fctx, [fused | acc])
+    else
+      do_fuse_gemv_ops_pair_or_step(
+        {:rms_norm, r},
+        [{:qmm, q}, {:split_swiglu, sw} | rest],
+        fctx,
+        acc
+      )
+    end
+  end
+
+  defp do_fuse_gemv_ops([{:rms_norm, r}, {:qmm, q} | rest], fctx, acc) do
+    do_fuse_gemv_ops_pair_or_step({:rms_norm, r}, [{:qmm, q} | rest], fctx, acc)
+  end
+
+  defp do_fuse_gemv_ops([{:qmm, q}, {:split_swiglu, sw} | rest], fctx, acc) do
+    if eligible_qmm_g64_decode?(q) and
+         eligible_swiglu_epilogue?(q, sw, fctx) and
+         aligned8_static?(q.x_id, fctx.aliases) and
+         not donation_conflicts?(sw.out_id, [q.x_id, q.w_id, q.s_id, q.b_id], fctx) do
+      fused =
+        {:qmm_fused,
+         %{
+           mode: :swiglu,
+           type: q.type,
+           x_id: q.x_id,
+           gamma_id: nil,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           out_id: sw.out_id,
+           n: sw.dst_last,
+           k: q.k,
+           w_rows: q.n,
+           has_bias?: q.has_bias?,
+           gate_off: sw.gate_off,
+           up_off: sw.up_off,
+           silu_on_up?: sw.silu_on_up?,
+           cast_before_gamma?: false,
+           round_shift?: false,
+           eps: 0.0,
+           denom: 0.0,
+           gamma_shift: 0.0
+         }}
+
+      do_fuse_gemv_ops(rest, fctx, [fused | acc])
+    else
+      do_fuse_gemv_ops([{:split_swiglu, sw} | rest], fctx, [{:qmm, q} | acc])
+    end
+  end
+
+  defp do_fuse_gemv_ops(
+         [{:elem_unary, %{op: 10} = u}, {:qmm, q}, {:gated_group_mean, gm} | rest],
+         fctx,
+         acc
+       ) do
+    if eligible_shortk8_gmix?(q, gm, fctx) and
+         u.type == q.type and
+         SymDim.static_eq?(u.total_elems, q.k) and
+         scratch_single_use?(u.out_id, fctx) and
+         same_root_zero_off?(q.x_id, u.out_id, fctx.aliases) and
+         not donation_conflicts?(gm.out_id, [u.in_id, q.w_id, q.s_id, q.b_id, gm.x_id], fctx) do
+      fused =
+        {:qmm_shortk8_gmix,
+         %{
+           type: q.type,
+           x_id: u.in_id,
+           x_off: 0,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           aux_id: gm.x_id,
+           out_id: gm.out_id,
+           n_out: gm.d,
+           k: q.k,
+           g: gm.g,
+           has_bias?: q.has_bias?,
+           pro_silu?: true,
+           pro_div_bits: u.div_bits,
+           out_mean?: gm.out_mean?,
+           round_inter?: gm.round_inter?
+         }}
+
+      do_fuse_gemv_ops(rest, fctx, [fused | acc])
+    else
+      do_fuse_gemv_ops([{:qmm, q}, {:gated_group_mean, gm} | rest], fctx, [{:elem_unary, u} | acc])
+    end
+  end
+
+  defp do_fuse_gemv_ops([{:qmm, q}, {:gated_group_mean, gm} | rest], fctx, acc) do
+    if eligible_shortk8_gmix?(q, gm, fctx) and
+         not donation_conflicts?(gm.out_id, [q.x_id, q.w_id, q.s_id, q.b_id, gm.x_id], fctx) do
+      fused =
+        {:qmm_shortk8_gmix,
+         %{
+           type: q.type,
+           x_id: q.x_id,
+           x_off: 0,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           aux_id: gm.x_id,
+           out_id: gm.out_id,
+           n_out: gm.d,
+           k: q.k,
+           g: gm.g,
+           has_bias?: q.has_bias?,
+           pro_silu?: false,
+           pro_div_bits: 0,
+           out_mean?: gm.out_mean?,
+           round_inter?: gm.round_inter?
+         }}
+
+      do_fuse_gemv_ops(rest, fctx, [fused | acc])
+    else
+      do_fuse_gemv_ops([{:gated_group_mean, gm} | rest], fctx, [{:qmm, q} | acc])
+    end
+  end
+
+  defp do_fuse_gemv_ops([op | rest], fctx, acc) do
+    do_fuse_gemv_ops(rest, fctx, [op | acc])
+  end
+
+  defp do_fuse_gemv_ops_pair_or_step({:rms_norm, r}, [{:qmm, q} | rest], fctx, acc) do
+    if eligible_qmm_g64_decode?(q) and
+         ceil_div(q.n, 2) * 128 <= max_u32() and
+         eligible_rms_prologue?(r, q, fctx) and
+         not donation_conflicts?(q.out_id, [r.in_id, r.gamma_id, q.w_id, q.s_id, q.b_id], fctx) do
+      fused =
+        {:qmm_fused,
+         %{
+           mode: :rms,
+           type: q.type,
+           x_id: r.in_id,
+           gamma_id: r.gamma_id,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           out_id: q.out_id,
+           n: q.n,
+           k: q.k,
+           w_rows: q.n,
+           has_bias?: q.has_bias?,
+           gate_off: 0,
+           up_off: 0,
+           silu_on_up?: false,
+           cast_before_gamma?: r.cast_before_gamma?,
+           round_shift?: r.round_shift?,
+           eps: r.eps,
+           denom: r.denom,
+           gamma_shift: r.gamma_shift
+         }}
+
+      do_fuse_gemv_ops(rest, fctx, [fused | acc])
+    else
+      do_fuse_gemv_ops([{:qmm, q} | rest], fctx, [{:rms_norm, r} | acc])
+    end
+  end
+
+  defp eligible_qmm_g64_decode?(q) do
+    q.type in [{:bf, 16}, {:f, 16}] and
+      q.bits == 4 and
+      q.group_size == 64 and
+      is_nil(q.res_id) and
+      SymDim.static_eq?(q.m, 1) and
+      SymDim.static_int?(q.k) and q.k > 0 and rem(q.k, 64) == 0 and
+      SymDim.static_int?(q.n) and q.n > 0
+  end
+
+  defp eligible_rms_prologue?(r, q, fctx) do
+    q.has_bias? and
+      r.type == q.type and
+      not is_nil(r.gamma_id) and
+      not r.cast_before_gamma? and
+      not r.round_shift? and
+      is_number(r.gamma_shift) and
+      r.gamma_shift == 0 and
+      <<r.gamma_shift * 1.0::float-little-64>> == <<0::64>> and
+      SymDim.static_eq?(r.rows, 1) and
+      SymDim.static_int?(r.cols) and r.cols == q.k and r.cols <= 4096 and
+      f32_pos_normal?(r.denom) and
+      f32_nonneg_finite?(r.eps) and
+      scratch_single_use?(r.out_id, fctx) and
+      same_root_zero_off?(q.x_id, r.out_id, fctx.aliases) and
+      aligned8_static?(r.in_id, fctx.aliases) and
+      aligned8_static?(r.gamma_id, fctx.aliases)
+  end
+
+  defp eligible_swiglu_epilogue?(q, sw, fctx) do
+    sw.type == q.type and
+      SymDim.static_eq?(sw.rows, 1) and
+      SymDim.static_int?(sw.src_last) and sw.src_last == q.n and
+      SymDim.static_int?(sw.dst_last) and sw.dst_last > 0 and sw.dst_last * 128 <= max_u32() and
+      SymDim.static_int?(sw.gate_off) and sw.gate_off >= 0 and sw.gate_off + sw.dst_last <= q.n and
+      SymDim.static_int?(sw.up_off) and sw.up_off >= 0 and sw.up_off + sw.dst_last <= q.n and
+      scratch_single_use?(q.out_id, fctx) and
+      same_root_zero_off?(sw.src_id, q.out_id, fctx.aliases)
+  end
+
+  def scratch_single_use?(nid, fctx) do
+    not Map.has_key?(fctx.input_slots, nid) and
+      not Map.has_key?(fctx.output_primary, nid) and
+      not MapSet.member?(fctx.output_roots, nid) and
+      not Map.has_key?(fctx.aliases, nid) and
+      Map.get(fctx.root_uses, nid, 0) == 1
+  end
+
+  def same_root_zero_off?(consumer_nid, producer_out_id, aliases) do
+    {root, off} = Lower.resolve_alias_chain(consumer_nid, aliases)
+    root == producer_out_id and SymDim.static_eq?(off, 0)
+  end
+
+  def aligned8_static?(nid, aliases) do
+    {_root, off} = Lower.resolve_alias_chain(nid, aliases)
+    SymDim.static_int?(off) and rem(off, 8) == 0
+  end
+
+  def aligned16_static?(nid, aliases) do
+    {_root, off} = Lower.resolve_alias_chain(nid, aliases)
+    SymDim.static_int?(off) and rem(off, 16) == 0
+  end
+
+  defp eligible_shortk8_gmix?(q, gm, fctx) do
+    q.type in [{:bf, 16}, {:f, 16}] and
+      q.bits == 4 and
+      q.group_size == 64 and
+      is_nil(q.res_id) and
+      SymDim.static_eq?(q.m, 1) and
+      SymDim.static_int?(q.k) and q.k >= 64 and q.k <= 256 and rem(q.k, 64) == 0 and
+      SymDim.static_int?(q.n) and q.n > 0 and
+      gm.type == q.type and
+      SymDim.static_eq?(gm.m, 1) and
+      SymDim.static_int?(gm.g) and gm.g >= 1 and gm.g <= 8 and
+      SymDim.static_int?(gm.d) and gm.d > 0 and gm.g * gm.d == q.n and
+      aligned16_static?(q.w_id, fctx.aliases) and
+      scratch_single_use?(q.out_id, fctx) and
+      same_root_zero_off?(gm.w_id, q.out_id, fctx.aliases)
+  end
+
+  def donation_conflicts?(out_id, read_ids, fctx) do
+    {out_root, _} = Lower.resolve_alias_chain(out_id, fctx.aliases)
+
+    case Map.get(fctx.donated_by_out, out_root) do
+      nil ->
+        false
+
+      donated_in_root ->
+        Enum.any?(read_ids, fn rid ->
+          if is_nil(rid) do
+            false
+          else
+            {rroot, _} = Lower.resolve_alias_chain(rid, fctx.aliases)
+            rroot == donated_in_root
+          end
+        end)
+    end
+  end
+
+  def no_intervening_writes?(ops, from_idx, to_idx, read_ids, fctx) do
+    if from_idx + 1 >= to_idx do
+      true
+    else
+      read_roots =
+        read_ids
+        |> Enum.reject(&is_nil/1)
+        |> MapSet.new(fn nid -> elem(Lower.resolve_alias_chain(nid, fctx.aliases), 0) end)
+
+      ops
+      |> Enum.slice((from_idx + 1)..(to_idx - 1)//1)
+      |> Enum.all?(fn mid_op ->
+        mid_defs =
+          Liveness.op_defs(mid_op)
+          |> Enum.flat_map(fn oid ->
+            {oroot, _} = Lower.resolve_alias_chain(oid, fctx.aliases)
+
+            case Map.get(fctx.donated_by_out, oroot) do
+              nil -> [oroot]
+              don_in -> [oroot, don_in]
+            end
+          end)
+
+        not Enum.any?(mid_defs, &MapSet.member?(read_roots, &1))
+      end)
+    end
+  end
+
+  ## Fused Broadcast Gated Residual Add + Grouped RMSNorm (Single Pass Over h)
+
+  def fuse_bcast_gated_add_rms_norm_ops(
+        ops,
+        input_slots,
+        output_primary,
+        aliases,
+        donated_by_out
+      ) do
+    has_bga? = Enum.any?(ops, &match?({:bcast_gated_add, _}, &1))
+    has_rne? = Enum.any?(ops, &match?({:rms_norm_ex, _}, &1))
+
+    if not (has_bga? and has_rne?) do
+      ops
+    else
+      fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+      indexed = Enum.with_index(ops)
+
+      rne_list =
+        for {{:rms_norm_ex, r}, j} <- indexed do
+          {j, r}
+        end
+
+      {rewritten_rev, dropped} =
+        Enum.reduce(indexed, {[], MapSet.new()}, fn
+          {{:bcast_gated_add, b} = op, i}, {acc, drop} ->
+            case match_bga_rms_norm_consumer(b, i, ops, rne_list, drop, fctx) do
+              {:ok, fused, r_idx} ->
+                {[fused | acc], MapSet.put(drop, r_idx)}
+
+              :nomatch ->
+                {[op | acc], drop}
+            end
+
+          {op, _i}, {acc, drop} ->
+            {[op | acc], drop}
+        end)
+
+      if MapSet.size(dropped) == 0 do
+        ops
+      else
+        rewritten_rev
+        |> Enum.reverse()
+        |> Enum.with_index()
+        |> Enum.reject(fn {_op, idx} -> MapSet.member?(dropped, idx) end)
+        |> Enum.map(&elem(&1, 0))
+      end
+    end
+  end
+
+  defp match_bga_rms_norm_consumer(b, i, ops, rne_list, drop, fctx) do
+    if b.type in [{:bf, 16}, {:f, 16}, {:f, 32}] and
+         SymDim.static_int?(b.g) and b.g >= 1 and b.g <= 64 and
+         SymDim.static_int?(b.d) and b.d > 0 and
+         not Map.has_key?(fctx.aliases, b.out_id) do
+      Enum.find_value(rne_list, :nomatch, fn {j, r} ->
+        if j > i and not MapSet.member?(drop, j) do
+          match_bga_rms_norm_pair(b, i, r, j, ops, fctx)
+        else
+          nil
+        end
+      end)
+    else
+      :nomatch
+    end
+  end
+
+  defp match_bga_rms_norm_pair(b, i, r, j, ops, fctx) do
+    {in_root, in_off} = Lower.resolve_alias_chain(r.in_id, fctx.aliases)
+
+    gamma_mode =
+      cond do
+        SymDim.sub(r.rows, b.m) == 0 and
+          SymDim.static_eq?(r.cols, b.g * b.d) and
+            SymDim.static_eq?(r.group_size, b.d) ->
+          r.gamma_mode
+
+        SymDim.sub(r.rows, SymDim.mul(b.m, b.g)) == 0 and
+          SymDim.static_eq?(r.cols, b.d) and
+            SymDim.static_eq?(r.group_size, b.d) ->
+          if(r.gamma_mode == :none, do: :none, else: :per_group)
+
+        true ->
+          nil
+      end
+
+    with true <- in_root == b.out_id and SymDim.static_eq?(in_off, 0),
+         true <- gamma_mode in [:none, :per_group, :full],
+         true <- r.type == b.type,
+         true <- r.gate_act == 0 and not r.has_preadd?,
+         true <- r.out_id != b.out_id and not Map.has_key?(fctx.aliases, r.out_id),
+         true <- not Map.has_key?(fctx.donated_by_out, r.out_id),
+         true <- not donation_conflicts?(b.out_id, [b.src_id, b.scale_id, r.gamma_id], fctx),
+         true <- no_intervening_writes?(ops, i, j, [b.out_id], fctx),
+         true <-
+           is_nil(r.gamma_id) or no_intervening_writes?(ops, i - 1, j, [r.gamma_id], fctx) do
+      fused =
+        {:bcast_gated_add_rms_norm,
+         %{
+           base_id: b.base_id,
+           src_id: b.src_id,
+           scale_id: b.scale_id,
+           gamma_id: r.gamma_id,
+           h_out_id: b.out_id,
+           norm_out_id: r.out_id,
+           type: b.type,
+           m: b.m,
+           g: b.g,
+           d: b.d,
+           s_stride: b.s_stride,
+           s_off: b.s_off,
+           act_mode: b.act_mode,
+           scale_div: b.scale_div,
+           scale_mul: b.scale_mul,
+           round_act?: b.round_act?,
+           gamma_mode: gamma_mode,
+           eps: r.eps,
+           gamma_shift: r.gamma_shift,
+           cast_before_gamma?: r.cast_before_gamma?,
+           round_shift?: r.round_shift?,
+           orig_bga: b,
+           orig_rne: r
+         }}
+
+      {:ok, fused, j}
+    else
+      _ -> nil
+    end
+  end
+end

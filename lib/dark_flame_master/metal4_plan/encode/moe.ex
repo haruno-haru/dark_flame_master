@@ -1,0 +1,543 @@
+defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
+  @moduledoc false
+
+  import Bitwise
+  import DarkFlameMaster.Metal4Plan.ABI
+  import DarkFlameMaster.Metal4Plan.Liveness, only: [resolve_buf: 3]
+
+  def encode_op({:top_k_norm, s}, ctx) do
+    rows = eval_dim(s.rows, ctx.dims)
+    cols = eval_dim(s.cols, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+
+    if rows <= 0 or k <= 0 do
+      []
+    else
+      if cols < k or k > 32 or rows > max_i32() or cols > max_i32() do
+        throw(:metal4_encode_unsupported)
+      end
+
+      kid =
+        case s.in_type do
+          {:f, 32} -> k_top_k_norm_f32()
+          {:bf, 16} -> k_top_k_norm_bf16()
+          {:f, 16} -> k_top_k_norm_f16()
+        end
+
+      {gx, tg_x} =
+        if cols <= 256 do
+          tx = if rows == 1, do: 32, else: 128
+          nwarps = div(tx, 32)
+          {min(ceil_div(rows, nwarps), 65_535), tx}
+        else
+          {min(rows, 65_535), 256}
+        end
+
+      args = [
+        resolve_buf(s.in_id, arg_read(), ctx),
+        resolve_buf(s.val_id, arg_write(), ctx),
+        resolve_buf(s.idx_id, arg_write(), ctx)
+      ]
+
+      params =
+        <<u32!(rows)::unsigned-little-32, u32!(cols)::unsigned-little-32,
+          u32!(k)::unsigned-little-32, u32!(s.norm_mode)::unsigned-little-32,
+          u32!(s.val_dtype)::unsigned-little-32, u32!(s.idx_dtype)::unsigned-little-32,
+          0::unsigned-little-32, 0::unsigned-little-32>>
+
+      [
+        pack_cmd(
+          kid,
+          no_inplace(),
+          no_alias(),
+          no_alias(),
+          0,
+          {gx, 1, 1},
+          {tg_x, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
+  end
+
+  def encode_op({:weighted_combine, s}, ctx) do
+    m_outer = eval_dim(s.m_outer, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    d = eval_dim(s.d, ctx.dims)
+
+    if m_outer <= 0 or d <= 0 do
+      []
+    else
+      if k < 0 or m_outer > max_i32() or k > max_i32() or d > max_i32() do
+        throw(:metal4_encode_unsupported)
+      end
+
+      {kid, kid_inpl} =
+        case s.type do
+          {:bf, 16} -> {k_weighted_combine_bf16(), k_weighted_combine_bf16_inplace()}
+          {:f, 16} -> {k_weighted_combine_f16(), k_weighted_combine_f16_inplace()}
+          {:f, 32} -> {k_weighted_combine_f32(), k_weighted_combine_f32_inplace()}
+        end
+
+      has_res? = s.res_id != nil
+      can_inplace? = has_res? and s.res_type == s.type
+      rg_flags = pack_res_gate_flags(s)
+      has_rg? = Map.get(s, :res_gate_mode, :none) != :none
+      gx = ceil_div(ceil_div(d, 4), 128)
+      gy = min(m_outer, 65_535)
+
+      args = [
+        if(k > 0, do: resolve_buf(s.x_id, arg_read(), ctx), else: null_arg()),
+        if(k > 0, do: resolve_buf(s.w_id, arg_read(), ctx), else: null_arg()),
+        if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg()),
+        resolve_buf(s.out_id, if(can_inplace?, do: arg_rw(), else: arg_write()), ctx),
+        if(has_rg?, do: resolve_buf(s.res_gate_id, arg_read(), ctx), else: null_arg())
+      ]
+
+      params =
+        <<u32!(m_outer)::unsigned-little-32, u32!(k)::unsigned-little-32,
+          u32!(d)::unsigned-little-32, u32!(s.x_dtype)::unsigned-little-32,
+          u32!(s.w_dtype)::unsigned-little-32, u32!(s.res_dtype)::unsigned-little-32,
+          bool_u32(has_res?)::unsigned-little-32, u32!(rg_flags)::unsigned-little-32>>
+
+      if can_inplace? do
+        [
+          pack_cmd(
+            kid,
+            kid_inpl,
+            2,
+            3,
+            flag_null_alias_a_on_inpl(),
+            {gx, gy, 1},
+            {128, 1, 1},
+            args,
+            params
+          )
+        ]
+      else
+        [
+          pack_cmd(
+            kid,
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {gx, gy, 1},
+            {128, 1, 1},
+            args,
+            params
+          )
+        ]
+      end
+    end
+  end
+
+  def encode_op({:moe_route_plan, s}, ctx) do
+    case Map.fetch!(ctx.moe_routes, s.id) do
+      {false, _, _, _, _, _, _} ->
+        []
+
+      {true, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} ->
+        pairs = eval_dim(s.pairs, ctx.dims)
+        e = eval_dim(s.e, ctx.dims)
+        {base, _} = Map.fetch!(ctx.scratch, {:moe_route_tmp, s.id})
+        sp_w = make_arg(space_scratch(), arg_write(), 0, base, sp_len)
+        td_w = make_arg(space_scratch(), arg_write(), 0, base + sp_stride, td_len)
+        nt_w = make_arg(space_scratch(), arg_write(), 0, base + sp_stride + td_stride, 4)
+
+        args = [
+          resolve_buf(s.rhs_idx_id, arg_read(), ctx),
+          sp_w,
+          td_w,
+          nt_w
+        ]
+
+        params =
+          <<u32!(pairs)::unsigned-little-32, u32!(e)::unsigned-little-32,
+            u32!(s.bm)::unsigned-little-32, u32!(max_tiles)::unsigned-little-32,
+            bool_u32(s.rhs_idx_is_s32?)::unsigned-little-32, 0::unsigned-little-32,
+            0::unsigned-little-32, 0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            k_moe_route_plan(),
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {1, 1, 1},
+            {256, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
+  def encode_op({:gather_qmm, s}, ctx) do
+    pairs = eval_dim(s.pairs, ctx.dims)
+    e = eval_dim(s.e, ctx.dims)
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    m_lhs = eval_dim(s.m_lhs, ctx.dims)
+    t_dim = eval_dim(s.t_dim, ctx.dims)
+    route_entry = Map.get(ctx.moe_routes, Map.get(s, :route_id))
+
+    cond do
+      pairs <= 0 or n <= 0 ->
+        []
+
+      e <= 0 or k <= 0 or rem(k, 64) != 0 or m_lhs <= 0 ->
+        throw(:metal4_encode_unsupported)
+
+      s.x_mode == :broadcast_t and t_dim <= 0 ->
+        throw(:metal4_encode_unsupported)
+
+      match?({true, _, _, _, _, _, _}, route_entry) ->
+        {true, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} = route_entry
+
+        kid =
+          case s.type do
+            {:bf, 16} -> k_gather_qmm_w4g64_expert_bf16()
+            {:f, 16} -> k_gather_qmm_w4g64_expert_f16()
+          end
+
+        w_arg = resolve_buf(s.w_id, arg_read(), ctx)
+
+        if rem(arg_offset(w_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        {base, _} = Map.fetch!(ctx.scratch, {:moe_route_tmp, s.route_id})
+        sp_r = make_arg(space_scratch(), arg_read(), 0, base, sp_len)
+        td_r = make_arg(space_scratch(), arg_read(), 0, base + sp_stride, td_len)
+        nt_r = make_arg(space_scratch(), arg_read(), 0, base + sp_stride + td_stride, 4)
+
+        x_mode_code =
+          case s.x_mode do
+            :broadcast_t -> 0
+            :per_pair -> 1
+            :lhs_indexed -> 2
+          end
+
+        args = [
+          resolve_buf(s.x_id, arg_read(), ctx),
+          w_arg,
+          resolve_buf(s.s_id, arg_read(), ctx),
+          if(s.has_bias?, do: resolve_buf(s.b_id, arg_read(), ctx), else: null_arg()),
+          sp_r,
+          td_r,
+          nt_r,
+          if(s.x_mode == :lhs_indexed,
+            do: resolve_buf(s.lhs_idx_id, arg_read(), ctx),
+            else: null_arg()
+          ),
+          resolve_buf(s.out_id, arg_write(), ctx)
+        ]
+
+        params =
+          <<u32!(pairs)::unsigned-little-32, u32!(e)::unsigned-little-32,
+            u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(m_lhs)::unsigned-little-32, u32!(max(t_dim, 1))::unsigned-little-32,
+            u32!(x_mode_code)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
+            bool_u32(s.lhs_idx_is_s32?)::unsigned-little-32, 32::unsigned-little-32,
+            u32!(max_tiles)::unsigned-little-32, 0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {ceil_div(n, 64), max_tiles, 1},
+            {128, 1, 1},
+            args,
+            params
+          )
+        ]
+
+      pairs > 256 ->
+        throw(:metal4_encode_unsupported)
+
+      s.x_mode == :broadcast_t and ceil_div(pairs, t_dim) > 8 ->
+        throw(:metal4_encode_unsupported)
+
+      true ->
+        kid =
+          case s.type do
+            {:bf, 16} -> k_gather_qmm_w4g64_dec_bf16()
+            {:f, 16} -> k_gather_qmm_w4g64_dec_f16()
+          end
+
+        w_arg = resolve_buf(s.w_id, arg_read(), ctx)
+
+        if rem(arg_offset(w_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        x_mode_code =
+          case s.x_mode do
+            :broadcast_t -> 0
+            :per_pair -> 1
+            :lhs_indexed -> 2
+          end
+
+        {lanes_per_row, tg_x} = select_moe_decode_lanes(k, n)
+        rows_per_tg = div(tg_x, lanes_per_row)
+        gx = ceil_div(n, rows_per_tg)
+
+        args = [
+          resolve_buf(s.x_id, arg_read(), ctx),
+          w_arg,
+          resolve_buf(s.s_id, arg_read(), ctx),
+          if(s.has_bias?, do: resolve_buf(s.b_id, arg_read(), ctx), else: null_arg()),
+          resolve_buf(s.rhs_idx_id, arg_read(), ctx),
+          if(s.x_mode == :lhs_indexed,
+            do: resolve_buf(s.lhs_idx_id, arg_read(), ctx),
+            else: null_arg()
+          ),
+          resolve_buf(s.out_id, arg_write(), ctx)
+        ]
+
+        params =
+          <<u32!(pairs)::unsigned-little-32, u32!(e)::unsigned-little-32,
+            u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(m_lhs)::unsigned-little-32, u32!(max(t_dim, 1))::unsigned-little-32,
+            u32!(x_mode_code)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
+            bool_u32(s.rhs_idx_is_s32?)::unsigned-little-32,
+            bool_u32(s.lhs_idx_is_s32?)::unsigned-little-32,
+            u32!(lanes_per_row)::unsigned-little-32, 0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {gx, pairs, 1},
+            {tg_x, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
+  def encode_op({:gather_qmm_glu, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    k_top = eval_dim(s.k_top, ctx.dims)
+    e = eval_dim(s.e, ctx.dims)
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    w_rows = eval_dim(s.w_rows, ctx.dims)
+
+    cond do
+      m <= 0 or k_top <= 0 or n <= 0 ->
+        []
+
+      m > 8 or e <= 0 or k <= 0 or rem(k, 64) != 0 ->
+        throw(:metal4_encode_unsupported)
+
+      true ->
+        kid =
+          case s.type do
+            {:bf, 16} -> k_gather_qmm_w4g64_glu_bf16()
+            {:f, 16} -> k_gather_qmm_w4g64_glu_f16()
+          end
+
+        gw_arg = resolve_buf(s.gate_w_id, arg_read(), ctx)
+
+        if rem(arg_offset(gw_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        uw_arg =
+          if s.paired? do
+            arg = resolve_buf(s.up_w_id, arg_read(), ctx)
+
+            if rem(arg_offset(arg), 16) != 0 do
+              throw(:metal4_encode_unsupported)
+            end
+
+            arg
+          else
+            null_arg()
+          end
+
+        {lanes_per_row, tg_x} = select_moe_decode_lanes(k, n)
+        rows_per_tg = div(tg_x, lanes_per_row)
+        gx = ceil_div(n, rows_per_tg)
+        pairs = u32!(m * k_top)
+
+        args = [
+          resolve_buf(s.x_id, arg_read(), ctx),
+          gw_arg,
+          resolve_buf(s.gate_s_id, arg_read(), ctx),
+          if(s.has_bias?, do: resolve_buf(s.gate_b_id, arg_read(), ctx), else: null_arg()),
+          uw_arg,
+          if(s.paired?, do: resolve_buf(s.up_s_id, arg_read(), ctx), else: null_arg()),
+          if(s.paired? and s.has_bias?,
+            do: resolve_buf(s.up_b_id, arg_read(), ctx),
+            else: null_arg()
+          ),
+          resolve_buf(s.rhs_idx_id, arg_read(), ctx),
+          resolve_buf(s.out_id, arg_write(), ctx)
+        ]
+
+        flags = bit(s.silu_on_up?, 0) ||| bit(Map.get(s, :round_step?, false), 1)
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(k_top)::unsigned-little-32,
+            u32!(e)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(w_rows)::unsigned-little-32, u32!(s.gate_off)::unsigned-little-32,
+            u32!(s.up_off)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
+            bool_u32(s.paired?)::unsigned-little-32, bool_u32(s.idx_is_s32?)::unsigned-little-32,
+            u32!(flags)::unsigned-little-32, u32!(lanes_per_row)::unsigned-little-32,
+            0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {gx, pairs, 1},
+            {tg_x, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
+  def encode_op({:gather_qmm_combine, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    k_top = eval_dim(s.k_top, ctx.dims)
+    e = eval_dim(s.e, ctx.dims)
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+
+    cond do
+      m <= 0 or n <= 0 ->
+        []
+
+      m > 8 or k_top <= 0 or e <= 0 or k <= 0 or rem(k, 64) != 0 ->
+        throw(:metal4_encode_unsupported)
+
+      true ->
+        {kid, kid_inpl_base} =
+          case s.type do
+            {:bf, 16} ->
+              {k_gather_qmm_w4g64_combine_bf16(), k_gather_qmm_w4g64_combine_bf16_inplace()}
+
+            {:f, 16} ->
+              {k_gather_qmm_w4g64_combine_f16(), k_gather_qmm_w4g64_combine_f16_inplace()}
+          end
+
+        w_arg = resolve_buf(s.w_id, arg_read(), ctx)
+
+        if rem(arg_offset(w_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        has_res? = s.res_id != nil
+        epilogue = if has_res?, do: 1, else: 0
+        can_inpl? = has_res? and s.res_type == s.type
+        rg_flags = pack_res_gate_flags(s)
+        has_rg? = Map.get(s, :res_gate_mode, :none) != :none
+        w_dtype = s.w_dtype
+        res_dtype = if has_res?, do: cast_type_code(s.res_type), else: cast_type_code(s.type)
+
+        if w_dtype not in [0, 1, 2] or res_dtype not in [0, 1, 2] do
+          throw(:metal4_encode_unsupported)
+        end
+
+        {lanes_per_row, tg_x} = select_moe_decode_lanes(k, n)
+        rows_per_tg = div(tg_x, lanes_per_row)
+        gx = ceil_div(n, rows_per_tg)
+
+        args = [
+          resolve_buf(s.mid_id, arg_read(), ctx),
+          w_arg,
+          resolve_buf(s.s_id, arg_read(), ctx),
+          if(s.has_bias?, do: resolve_buf(s.b_id, arg_read(), ctx), else: null_arg()),
+          resolve_buf(s.rhs_idx_id, arg_read(), ctx),
+          resolve_buf(s.w_route_id, arg_read(), ctx),
+          if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg()),
+          resolve_buf(s.out_id, if(can_inpl?, do: arg_rw(), else: arg_write()), ctx),
+          if(has_rg?, do: resolve_buf(s.res_gate_id, arg_read(), ctx), else: null_arg())
+        ]
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(k_top)::unsigned-little-32,
+            u32!(e)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            bool_u32(s.has_bias?)::unsigned-little-32,
+            bool_u32(s.idx_is_s32?)::unsigned-little-32, u32!(w_dtype)::unsigned-little-32,
+            u32!(res_dtype)::unsigned-little-32, u32!(epilogue)::unsigned-little-32,
+            u32!(lanes_per_row)::unsigned-little-32, u32!(rg_flags)::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            if(can_inpl?, do: kid_inpl_base, else: no_inplace()),
+            if(can_inpl?, do: 6, else: no_alias()),
+            if(can_inpl?, do: 7, else: no_alias()),
+            if(can_inpl?, do: flag_null_alias_a_on_inpl(), else: 0),
+            {gx, m, 1},
+            {tg_x, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
+  defp select_moe_decode_lanes(k, _n) do
+    cond do
+      k <= 256 -> {8, 64}
+      k <= 512 -> {16, 64}
+      true -> {32, 64}
+    end
+  end
+
+  defp pack_res_gate_flags(s) do
+    rg_mode =
+      case Map.get(s, :res_gate_mode, :none) do
+        :none -> 0
+        :mul -> 1
+        :sigmoid_mul -> 2
+      end
+
+    round_acc? = Map.get(s, :res_round_acc?, false)
+
+    if round_acc? and is_nil(s.res_id) do
+      throw(:metal4_encode_unsupported)
+    end
+
+    base_flags =
+      if rg_mode == 0 do
+        0
+      else
+        if is_nil(s.res_id) or is_nil(Map.get(s, :res_gate_id)) do
+          throw(:metal4_encode_unsupported)
+        end
+
+        rg_dt = cast_type_code(Map.get(s, :res_gate_type))
+
+        if rg_dt not in [0, 1, 2] do
+          throw(:metal4_encode_unsupported)
+        end
+
+        rg_mode |||
+          bit(Map.get(s, :res_gate_bcast?, false), 2) |||
+          rg_dt <<< 3 |||
+          bit(Map.get(s, :res_gate_round?, false), 5)
+      end
+
+    base_flags ||| bit(round_acc?, 6)
+  end
+end

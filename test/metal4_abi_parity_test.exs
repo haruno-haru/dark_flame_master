@@ -9,13 +9,13 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
   @metal_dir Path.join(@root, "c_src/metal4")
   @metal_common Path.join(@root, "c_src/metal4/dfm_m4_common.h")
   @makefile Path.join(@root, "Makefile")
-  @plan_ex Path.join(@root, "lib/dark_flame_master/metal4_plan.ex")
+  @plan_abi_ex Path.join(@root, "lib/dark_flame_master/metal4_plan/abi.ex")
 
   describe "host-independent Metal 4 C header, ObjC bridge, shader, and Elixir ABI parity" do
     test "DfmM4KernelId enum, Metal4Plan @k_* attributes, and kKernelNames match verbatim across all 199 opcodes" do
       h_src = File.read!(@bridge_h)
       m_src = File.read!(@bridge_validate)
-      ex_attrs = extract_elixir_int_attributes(@plan_ex)
+      ex_attrs = extract_elixir_int_attributes(@plan_abi_ex)
 
       {c_kernels, c_count} = parse_c_kernel_enum(h_src)
       assert c_count == 199
@@ -63,7 +63,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
 
     test "wire format #define constants in dfm_metal4_bridge.h match Metal4Plan module attributes" do
       c_defs = parse_c_uint_defines(File.read!(@bridge_h))
-      ex_attrs = extract_elixir_int_attributes(@plan_ex)
+      ex_attrs = extract_elixir_int_attributes(@plan_abi_ex)
 
       mapping = [
         {"DFM_M4_PLAN_MAGIC", :plan_magic},
