@@ -1,0 +1,688 @@
+defmodule DarkFlameMaster.TieredTableTest do
+  use ExUnit.Case, async: false
+
+  alias DarkFlameMaster.{Backend, GPU, Quantization, TieredTable}
+
+  @gpu_backend {Backend, device: :gpu}
+
+  defp metal4_enabled? do
+    _ = GPU.context()
+    info = GPU.metal4_bridge_info()
+
+    if System.get_env("DFM_REQUIRE_METAL4") == "1" do
+      assert info.compiled == true and info.available == true and info.enabled == true
+      assert info.context_ready == true
+      true
+    else
+      info.compiled == true and info.available == true and info.enabled == true and
+        info.context_ready == true
+    end
+  end
+
+  defp make_tmp_dir! do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "dfm_tiered_table_test_#{System.unique_integer([:positive, :monotonic])}"
+      )
+
+    File.mkdir_p!(dir)
+    dir
+  end
+
+  defp build_quant_table_data(rows, dim, bits, group_size, mode, type, seed) do
+    key = Nx.Random.key(seed)
+    {raw_f32, _} = Nx.Random.normal(key, 0.0, 1.5, shape: {rows, dim}, type: :f32)
+    raw = Nx.as_type(raw_f32, type)
+    Quantization.quantize(raw, bits: bits, group_size: group_size, mode: mode)
+  end
+
+  defp write_tables_to_file!(path, qws, leading_pad) do
+    pad = :binary.copy(<<0>>, leading_pad)
+
+    {specs_rev, chunks_rev, _off} =
+      Enum.reduce(qws, {[], [pad], leading_pad}, fn qw, {s_acc, c_acc, off} ->
+        w_bin = Nx.to_binary(qw.packed)
+        s_bin = Nx.to_binary(qw.scales)
+        b_bin = if qw.biases != nil, do: Nx.to_binary(qw.biases), else: nil
+
+        w_off = off
+        s_off = w_off + byte_size(w_bin)
+        b_off = if b_bin != nil, do: s_off + byte_size(s_bin), else: nil
+
+        next_off =
+          if b_bin != nil, do: b_off + byte_size(b_bin), else: s_off + byte_size(s_bin)
+
+        {rows, dim} = qw.shape
+
+        spec = %{
+          path: path,
+          w_offset: w_off,
+          s_offset: s_off,
+          b_offset: b_off,
+          rows: rows,
+          dim: dim,
+          bits: qw.bits,
+          group_size: qw.group_size,
+          mode: qw.mode,
+          type: qw.type
+        }
+
+        c_next =
+          if b_bin != nil do
+            [b_bin, s_bin, w_bin | c_acc]
+          else
+            [s_bin, w_bin | c_acc]
+          end
+
+        {[spec | s_acc], c_next, next_off}
+      end)
+
+    File.write!(path, chunks_rev |> Enum.reverse() |> IO.iodata_to_binary())
+    Enum.reverse(specs_rev)
+  end
+
+  defp bf16_to_f32(<<bits::little-unsigned-16>>) do
+    <<f::little-float-32>> = <<0::16, bits::little-unsigned-16>>
+    f
+  end
+
+  defp f32_to_bf16_rne(f) do
+    <<u::little-unsigned-32>> = <<f::little-float-32>>
+
+    cond do
+      Bitwise.band(u, 0x7F800000) == 0x7F800000 ->
+        enc =
+          if Bitwise.band(u, 0x007FFFFF) != 0,
+            do: Bitwise.bor(Bitwise.bsr(u, 16), 0x0040),
+            else: Bitwise.bsr(u, 16)
+
+        <<enc::little-unsigned-16>>
+
+      true ->
+        bias = 0x7FFF + Bitwise.band(Bitwise.bsr(u, 16), 1)
+        enc = Bitwise.band(Bitwise.bsr(u + bias, 16), 0xFFFF)
+        <<enc::little-unsigned-16>>
+    end
+  end
+
+  # Exact IEEE-754 float32 -> bf16 RNE reference (Nx.BinaryBackend truncates bf16 instead of RNE).
+  defp ref_dequant_row_bf16_rne(%DarkFlameMaster.QuantizedWeight{} = qw, row) do
+    {_rows, dim} = qw.shape
+    gs = qw.group_size
+    num_groups = div(dim, gs)
+    w_row_bytes = if qw.bits == 4, do: div(dim, 2), else: dim
+    sb_row_bytes = num_groups * 2
+
+    w_bin = binary_part(Nx.to_binary(qw.packed), row * w_row_bytes, w_row_bytes)
+    s_bin = binary_part(Nx.to_binary(qw.scales), row * sb_row_bytes, sb_row_bytes)
+
+    b_bin =
+      if qw.mode == :affine,
+        do: binary_part(Nx.to_binary(qw.biases), row * sb_row_bytes, sb_row_bytes),
+        else: nil
+
+    for g <- 0..(num_groups - 1), into: <<>> do
+      sc = bf16_to_f32(binary_part(s_bin, g * 2, 2))
+      bi = if b_bin != nil, do: bf16_to_f32(binary_part(b_bin, g * 2, 2)), else: 0.0
+
+      if qw.bits == 4 do
+        wpg = div(gs, 8)
+
+        for wi <- 0..(wpg - 1), into: <<>> do
+          <<word::little-unsigned-32>> = binary_part(w_bin, (g * wpg + wi) * 4, 4)
+
+          for ni <- 0..7, into: <<>> do
+            q = Bitwise.band(Bitwise.bsr(word, ni * 4), 0xF)
+            val = if qw.mode == :affine, do: q * sc + bi, else: (q - 8) * sc
+            f32_to_bf16_rne(val)
+          end
+        end
+      else
+        wpg = div(gs, 4)
+
+        for wi <- 0..(wpg - 1), into: <<>> do
+          <<word::little-unsigned-32>> = binary_part(w_bin, (g * wpg + wi) * 4, 4)
+
+          for qi <- 0..3, into: <<>> do
+            q = Bitwise.band(Bitwise.bsr(word, qi * 8), 0xFF)
+            val = if qw.mode == :affine, do: q * sc + bi, else: (q - 128) * sc
+            f32_to_bf16_rne(val)
+          end
+        end
+      end
+    end
+  end
+
+  describe "TieredTable lifecycle, validation, and host LRU bounds" do
+    test "validates inputs, rejects symlinks and OOB extents, and closes idempotently" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      file_path = Path.join(dir, "weights.bin")
+      qw = build_quant_table_data(16, 64, 4, 64, :affine, :bf16, 11)
+      [spec] = write_tables_to_file!(file_path, [qw], 512)
+
+      assert_raise ArgumentError, ~r/non-empty list/, fn ->
+        apply(TieredTable, :open, [[]])
+      end
+
+      assert_raise ArgumentError, ~r/:cache_mib/, fn ->
+        TieredTable.open([spec], cache_mib: -1)
+      end
+
+      assert_raise ArgumentError, ~r/:bits/, fn ->
+        TieredTable.open([%{spec | bits: 3}])
+      end
+
+      assert_raise ArgumentError, ~r/:group_size/, fn ->
+        TieredTable.open([%{spec | group_size: 48}])
+      end
+
+      assert_raise ArgumentError, ~r/:dim/, fn ->
+        TieredTable.open([%{spec | dim: 96}])
+      end
+
+      assert_raise ArgumentError, ~r/:mode/, fn ->
+        TieredTable.open([%{spec | mode: :invalid}])
+      end
+
+      assert_raise ArgumentError, ~r/:b_offset must be nil/, fn ->
+        TieredTable.open([%{spec | mode: :symmetric, b_offset: 0}])
+      end
+
+      # Mismatched output dtypes across tables
+      spec_f16 = %{spec | type: :f16}
+
+      assert_raise ArgumentError, ~r/does not match prior table type/, fn ->
+        TieredTable.open([spec, spec_f16])
+      end
+
+      # Symlink rejection
+      sym_path = Path.join(dir, "weights_link.bin")
+      :ok = File.ln_s(file_path, sym_path)
+      assert {:error, :symlink_not_allowed} == TieredTable.open([%{spec | path: sym_path}])
+
+      # OOB file range rejection
+      assert {:error, :invalid_range} ==
+               TieredTable.open([%{spec | w_offset: File.stat!(file_path).size}])
+
+      # Missing file returns errno tuple
+      assert {:error, {:errno, _}} =
+               TieredTable.open([%{spec | path: Path.join(dir, "missing.bin")}])
+
+      # Normal open, stats, gather, idempotent close, post-close error
+      {:ok, tbl} = TieredTable.open([spec], cache_mib: 1, nocache: true)
+      st0 = TieredTable.stats(tbl)
+      assert st0.open_fds == 1
+      assert st0.cache_bytes == 0
+      assert st0.capacity_bytes == 1024 * 1024
+      assert st0.hits == 0 and st0.misses == 0
+
+      idx = Nx.tensor([[[0], [3]]], type: :s64, backend: Nx.BinaryBackend)
+      {:ok, out} = TieredTable.gather_rows(tbl, idx)
+      assert out.shape == {1, 2, 64}
+      assert out.type == {:bf, 16}
+
+      assert :ok == TieredTable.close(tbl)
+      assert :ok == TieredTable.close(tbl)
+      assert {:error, :closed} == TieredTable.gather_rows(tbl, idx)
+
+      st_closed = TieredTable.stats(tbl)
+      assert st_closed.open_fds == 0
+      assert st_closed.cache_bytes == 0
+    end
+
+    test "deduplicates fds across tables and supports per-component multi-shard paths" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      qw0 = build_quant_table_data(32, 64, 4, 64, :affine, :bf16, 21)
+      qw1 = build_quant_table_data(24, 128, 4, 64, :affine, :bf16, 22)
+
+      w_shard = Path.join(dir, "shard_w.bin")
+      s_shard = Path.join(dir, "shard_s.bin")
+      b_shard = Path.join(dir, "shard_b.bin")
+
+      w0 = Nx.to_binary(qw0.packed)
+      w1 = Nx.to_binary(qw1.packed)
+      s0 = Nx.to_binary(qw0.scales)
+      s1 = Nx.to_binary(qw1.scales)
+      b0 = Nx.to_binary(qw0.biases)
+      b1 = Nx.to_binary(qw1.biases)
+
+      File.write!(w_shard, w0 <> w1)
+      File.write!(s_shard, s0 <> s1)
+      File.write!(b_shard, b0 <> b1)
+
+      specs = [
+        %{
+          w_path: w_shard,
+          w_offset: 0,
+          s_path: s_shard,
+          s_offset: 0,
+          b_path: b_shard,
+          b_offset: 0,
+          rows: 32,
+          dim: 64,
+          bits: 4,
+          group_size: 64,
+          mode: :affine,
+          type: :bf16
+        },
+        %{
+          w_path: w_shard,
+          w_offset: byte_size(w0),
+          s_path: s_shard,
+          s_offset: byte_size(s0),
+          b_path: b_shard,
+          b_offset: byte_size(b0),
+          rows: 24,
+          dim: 128,
+          bits: 4,
+          group_size: 64,
+          mode: :affine,
+          type: :bf16
+        }
+      ]
+
+      tbl = TieredTable.open!(specs, cache_mib: 2)
+      on_exit(fn -> TieredTable.close(tbl) end)
+
+      assert TieredTable.stats(tbl).open_fds == 3
+
+      idx = Nx.tensor([[[5, 11], [31, 0]]], type: :s32, backend: Nx.BinaryBackend)
+      out = TieredTable.gather_rows!(tbl, idx)
+      assert out.shape == {1, 2, 192}
+
+      exp_t0 = ref_dequant_row_bf16_rne(qw0, 5) <> ref_dequant_row_bf16_rne(qw1, 11)
+      exp_t1 = ref_dequant_row_bf16_rne(qw0, 31) <> ref_dequant_row_bf16_rne(qw1, 0)
+
+      assert Nx.to_binary(out) == exp_t0 <> exp_t1
+    end
+
+    test "enforces bounded host LRU capacity under heavy eviction and supports cache_mib: 0" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      # 32,768 rows * 64 B/row = 2 MiB weights (> 1 MiB LRU cap of 64 pages)
+      rows = 32_768
+      dim = 128
+      file_path = Path.join(dir, "big_table.bin")
+
+      w_bin =
+        for r <- 0..(rows - 1), into: <<>> do
+          pat = rem(r, 16) * 0x11111111
+          :binary.copy(<<pat::little-unsigned-32>>, 16)
+        end
+
+      s_bin = :binary.copy(Nx.to_binary(Nx.tensor([0.5, 0.25], type: :bf16)), rows)
+      b_bin = :binary.copy(Nx.to_binary(Nx.tensor([-1.0, 0.5], type: :bf16)), rows)
+
+      pad = 777
+      w_off = pad
+      s_off = w_off + byte_size(w_bin)
+      b_off = s_off + byte_size(s_bin)
+      File.write!(file_path, :binary.copy(<<0>>, pad) <> w_bin <> s_bin <> b_bin)
+
+      spec = %{
+        path: file_path,
+        w_offset: w_off,
+        s_offset: s_off,
+        b_offset: b_off,
+        rows: rows,
+        dim: dim,
+        bits: 4,
+        group_size: 64,
+        mode: :affine,
+        type: :bf16
+      }
+
+      tbl_lru = TieredTable.open!([spec], cache_mib: 1, nocache: true)
+      tbl_nocache = TieredTable.open!([spec], cache_mib: 0, nocache: true)
+
+      on_exit(fn ->
+        TieredTable.close(tbl_lru)
+        TieredTable.close(tbl_nocache)
+      end)
+
+      # Touch 128 distinct 16 KiB pages (every 256th row spans a distinct 16 KiB weight page)
+      sweep_rows = for p <- 0..127, do: [p * 256 + rem(p * 7, 255)]
+      idx_sweep = Nx.tensor([sweep_rows], type: :s64, backend: Nx.BinaryBackend)
+
+      out_lru_1 = TieredTable.gather_rows!(tbl_lru, idx_sweep)
+      out_uncached = TieredTable.gather_rows!(tbl_nocache, idx_sweep)
+      assert Nx.to_binary(out_lru_1) == Nx.to_binary(out_uncached)
+
+      st_lru = TieredTable.stats(tbl_lru)
+      assert st_lru.capacity_bytes == 1024 * 1024
+      assert st_lru.cache_bytes == 1024 * 1024
+      assert st_lru.misses > 64
+
+      st_nc = TieredTable.stats(tbl_nocache)
+      assert st_nc.capacity_bytes == 0
+      assert st_nc.cache_bytes == 0
+      assert st_nc.hits == 0
+      assert st_nc.misses > 0
+
+      # Re-read the hottest 16 rows (all resident in LRU): zero new misses or disk reads
+      hot_rows = Enum.take(sweep_rows, -16)
+      idx_hot = Nx.tensor([hot_rows], type: :s64, backend: Nx.BinaryBackend)
+      disk_before = st_lru.disk_read_bytes
+      misses_before = st_lru.misses
+      hits_before = st_lru.hits
+
+      out_hot = TieredTable.gather_rows!(tbl_lru, idx_hot)
+      st_after_hot = TieredTable.stats(tbl_lru)
+
+      assert st_after_hot.misses == misses_before
+      assert st_after_hot.disk_read_bytes == disk_before
+      assert st_after_hot.hits > hits_before
+
+      # Re-read evicted cold rows (first 8 pages): still exact bitwise match
+      cold_rows = Enum.take(sweep_rows, 8)
+      idx_cold = Nx.tensor([cold_rows], type: :s64, backend: Nx.BinaryBackend)
+      out_cold_lru = TieredTable.gather_rows!(tbl_lru, idx_cold)
+      out_cold_nc = TieredTable.gather_rows!(tbl_nocache, idx_cold)
+      assert Nx.to_binary(out_cold_lru) == Nx.to_binary(out_cold_nc)
+      assert out_hot.shape == {1, 16, dim}
+    end
+
+    test "handles OOB indices (zero_oob true vs false), empty tables, binary inputs, and large dim > stack scratch" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      # dim=2048 forces the heap scratch path (> 1024 B stack_w)
+      qw = build_quant_table_data(8, 2048, 8, 64, :affine, :bf16, 99)
+      file_path = Path.join(dir, "large_dim.bin")
+      [spec] = write_tables_to_file!(file_path, [qw], 123)
+
+      # Also include a 0-row empty table spec
+      empty_spec = %{spec | rows: 0}
+      tbl = TieredTable.open!([spec, empty_spec], cache_mib: 1)
+      on_exit(fn -> TieredTable.close(tbl) end)
+
+      ref_row0 = ref_dequant_row_bf16_rne(qw, 0)
+      ref_row3 = ref_dequant_row_bf16_rne(qw, 3)
+      ref_row7 = ref_dequant_row_bf16_rne(qw, 7)
+
+      # OOB zeroing (default zero_oob: true)
+      idx = Nx.tensor([[[-5, 0], [3, 0], [8, 0]]], type: :s64, backend: Nx.BinaryBackend)
+      out_zero = TieredTable.gather_rows!(tbl, idx, zero_oob: true)
+      assert out_zero.shape == {1, 3, 4096}
+      zeros_2048 = :binary.copy(<<0, 0>>, 2048)
+
+      assert Nx.to_binary(out_zero[0][0][0..2047]) == zeros_2048
+      assert Nx.to_binary(out_zero[0][0][2048..4095]) == zeros_2048
+      assert Nx.to_binary(out_zero[0][1][0..2047]) == ref_row3
+      assert Nx.to_binary(out_zero[0][1][2048..4095]) == zeros_2048
+      assert Nx.to_binary(out_zero[0][2][0..2047]) == zeros_2048
+      assert Nx.to_binary(out_zero[0][2][2048..4095]) == zeros_2048
+
+      # OOB clamping (zero_oob: false)
+      out_clamp = TieredTable.gather_rows!(tbl, idx, zero_oob: false)
+      assert Nx.to_binary(out_clamp[0][0][0..2047]) == ref_row0
+      assert Nx.to_binary(out_clamp[0][1][0..2047]) == ref_row3
+      assert Nx.to_binary(out_clamp[0][2][0..2047]) == ref_row7
+
+      # Raw binary input (u32) -> binary and tensor outputs, plus empty T=0
+      raw_u32 = <<3::little-unsigned-32, 0::little-unsigned-32>>
+      out_bin = TieredTable.gather_rows!(tbl, raw_u32, index_type: :u32)
+      assert byte_size(out_bin) == 4096 * 2
+      assert binary_part(out_bin, 0, 4096) == ref_row3
+
+      out_t =
+        TieredTable.gather_rows!(tbl, raw_u32,
+          index_type: :u32,
+          format: :tensor,
+          shape: {1, 1, 2}
+        )
+
+      assert out_t.shape == {1, 1, 4096}
+      assert Nx.to_binary(out_t) == out_bin
+
+      assert <<>> == TieredTable.gather_rows!(tbl, <<>>, index_type: :s64)
+    end
+  end
+
+  describe "Bit-identical GPU Metal 4 quantization parity" do
+    @tag :gpu
+    test "matches Metal 4 dfm_m4_quant_gather_w4_{bf16,f16} bit-for-bit across modes, group sizes, and OOB" do
+      if metal4_enabled?() do
+        dir = make_tmp_dir!()
+        on_exit(fn -> File.rm_rf!(dir) end)
+
+        for dtype <- [:bf16, :f16],
+            mode <- [:affine, :symmetric],
+            gs <- [32, 64, 128] do
+          dim = max(128, gs * 2)
+          rows_list = [41, 53, 37, 61]
+
+          qws =
+            rows_list
+            |> Enum.with_index()
+            |> Enum.map(fn {r, h} ->
+              build_quant_table_data(
+                r,
+                dim,
+                4,
+                gs,
+                mode,
+                dtype,
+                1000 + h * 17 + gs + if(dtype == :f16, do: 500, else: 0)
+              )
+            end)
+
+          # Write to disk at an unaligned offset spanning page boundaries
+          path = Path.join(dir, "w4_#{dtype}_#{mode}_g#{gs}.bin")
+          specs = write_tables_to_file!(path, qws, 16_300)
+          tbl = TieredTable.open!(specs, cache_mib: 2, nocache: true)
+
+          # Pack paired arenas on GPU and run Metal 4 quant_gather_w4
+          arenas =
+            qws
+            |> Enum.chunk_every(2)
+            |> Enum.map(fn pair ->
+              Quantization.pack_table_arena(pair) |> Nx.backend_transfer(@gpu_backend)
+            end)
+
+          idx_host =
+            Nx.tensor(
+              [
+                [[0, 52, 36, 0], [40, 17, 12, 60], [-1, 53, 5, 100]],
+                [[19, 0, 0, 31], [7, 29, 18, 44], [41, -4, 37, 15]]
+              ],
+              type: :s32,
+              backend: Nx.BinaryBackend
+            )
+
+          idx_gpu = Nx.backend_transfer(idx_host, @gpu_backend)
+
+          for zero_oob? <- [true, false] do
+            gpu_fn =
+              DarkFlameMaster.compile(
+                fn a0, a1, ids ->
+                  Quantization.gather_paired_tables([a0, a1], rows_list, ids,
+                    dim: dim,
+                    type: dtype,
+                    group_size: gs,
+                    mode: mode,
+                    zero_oob: zero_oob?
+                  )
+                  |> Nx.reshape({2, 3, 4 * dim})
+                end,
+                [
+                  Nx.to_template(Enum.at(arenas, 0)),
+                  Nx.to_template(Enum.at(arenas, 1)),
+                  Nx.to_template(idx_gpu)
+                ],
+                device: :gpu,
+                metal4_native: true
+              )
+
+            gpu_out = gpu_fn.(Enum.at(arenas, 0), Enum.at(arenas, 1), idx_gpu)
+            :ok = GPU.sync()
+            gpu_bin = gpu_out |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+
+            tt_out =
+              TieredTable.gather_rows!(tbl, idx_host,
+                zero_oob: zero_oob?,
+                backend: @gpu_backend
+              )
+
+            :ok = GPU.sync()
+            tt_bin = tt_out |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+
+            assert tt_bin == gpu_bin,
+                   "bitwise mismatch for W4 #{dtype} #{mode} g=#{gs} zero_oob=#{zero_oob?}"
+          end
+
+          TieredTable.close(tbl)
+        end
+      end
+    end
+
+    @tag :gpu
+    test "matches Metal 4 W8 dequantize bit-for-bit across affine/symmetric, bf16/f16, and IEEE-754 RNE edge values" do
+      if metal4_enabled?() do
+        dir = make_tmp_dir!()
+        on_exit(fn -> File.rm_rf!(dir) end)
+
+        for dtype <- [:bf16, :f16],
+            mode <- [:affine, :symmetric],
+            gs <- [32, 64, 128] do
+          dim = max(128, gs * 2)
+
+          %DarkFlameMaster.QuantizedWeight{} =
+            qw = build_quant_table_data(19, dim, 8, gs, mode, dtype, 4200 + gs)
+
+          path = Path.join(dir, "w8_#{dtype}_#{mode}_g#{gs}.bin")
+          [spec] = write_tables_to_file!(path, [qw], 509)
+
+          tbl = TieredTable.open!([spec], cache_mib: 1, nocache: true)
+
+          qw_gpu = %DarkFlameMaster.QuantizedWeight{
+            qw
+            | packed: Nx.backend_transfer(qw.packed, @gpu_backend),
+              scales: Nx.backend_transfer(qw.scales, @gpu_backend),
+              biases: if(qw.biases, do: Nx.backend_transfer(qw.biases, @gpu_backend), else: nil)
+          }
+
+          deq_fn =
+            DarkFlameMaster.compile(
+              fn q -> Quantization.dequantize(q) end,
+              [Nx.to_template(qw_gpu)],
+              device: :gpu,
+              metal4_native: true
+            )
+
+          gpu_deq = deq_fn.(qw_gpu)
+          :ok = GPU.sync()
+          gpu_deq_host = Nx.backend_copy(gpu_deq, Nx.BinaryBackend)
+
+          idx =
+            Nx.tensor([Enum.map(0..18, &[&1])], type: :s64, backend: Nx.BinaryBackend)
+
+          tt_out = TieredTable.gather_rows!(tbl, idx)
+          assert tt_out.shape == {1, 19, dim}
+
+          assert Nx.to_binary(tt_out) == Nx.to_binary(gpu_deq_host),
+                 "bitwise mismatch for W8 #{dtype} #{mode} g=#{gs}"
+
+          TieredTable.close(tbl)
+        end
+
+        # Explicit IEEE-754 RNE edge-case matrix (ties to even/odd, subnormals, -0.0, extremes) vs Metal 4 GPU
+        for dtype <- [:bf16, :f16] do
+          # Pack all 16 nibble values 0..15 repeated across 64 elements (8 u32 words)
+          w_row =
+            :binary.copy(<<0x76543210::little-unsigned-32, 0xFEDCBA98::little-unsigned-32>>, 4)
+
+          edge_pairs =
+            case dtype do
+              :bf16 ->
+                [
+                  # Exact RNE ties with odd/even upper mantissas, subnormals, -0.0, large values
+                  {0x3F80, 0x3F81},
+                  {0x3F81, 0x3B80},
+                  {0x0001, 0x0001},
+                  {0x8000, 0x8000},
+                  {0x3780, 0x3F80},
+                  {0x7E00, 0xFE00}
+                ]
+
+              :f16 ->
+                [
+                  {0x3C00, 0x3C01},
+                  {0x3C01, 0x1000},
+                  {0x0001, 0x0001},
+                  {0x8000, 0x8000},
+                  {0x0400, 0x0001},
+                  {0x7800, 0xF800}
+                ]
+            end
+
+          n_rows = length(edge_pairs)
+          w_bin = :binary.copy(w_row, n_rows)
+
+          s_bin =
+            for {s, _b} <- edge_pairs, into: <<>>, do: <<s::little-unsigned-16>>
+
+          b_bin =
+            for {_s, b} <- edge_pairs, into: <<>>, do: <<b::little-unsigned-16>>
+
+          edge_path = Path.join(dir, "edge_#{dtype}.bin")
+          File.write!(edge_path, w_bin <> s_bin <> b_bin)
+
+          spec = %{
+            path: edge_path,
+            w_offset: 0,
+            s_offset: byte_size(w_bin),
+            b_offset: byte_size(w_bin) + byte_size(s_bin),
+            rows: n_rows,
+            dim: 64,
+            bits: 4,
+            group_size: 64,
+            mode: :affine,
+            type: dtype
+          }
+
+          tbl = TieredTable.open!([spec], cache_mib: 1, nocache: true)
+
+          qw_gpu =
+            Quantization.new(
+              Nx.from_binary(w_bin, {:u, 32}, backend: @gpu_backend) |> Nx.reshape({n_rows, 8}),
+              Nx.from_binary(s_bin, dtype, backend: @gpu_backend) |> Nx.reshape({n_rows, 1}),
+              Nx.from_binary(b_bin, dtype, backend: @gpu_backend) |> Nx.reshape({n_rows, 1}),
+              bits: 4,
+              group_size: 64,
+              mode: :affine
+            )
+
+          idx_host =
+            Nx.tensor([Enum.map(0..(n_rows - 1), &[&1])], type: :s64, backend: Nx.BinaryBackend)
+
+          idx_gpu = Nx.backend_transfer(idx_host, @gpu_backend)
+
+          gpu_fn =
+            DarkFlameMaster.compile(
+              fn q, ids -> Quantization.gather_rows(q, ids) |> Nx.reshape({1, n_rows, 64}) end,
+              [Nx.to_template(qw_gpu), Nx.to_template(idx_gpu)],
+              device: :gpu,
+              metal4_native: true
+            )
+
+          gpu_out = gpu_fn.(qw_gpu, idx_gpu)
+          :ok = GPU.sync()
+          gpu_bin = gpu_out |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+          tt_bin = TieredTable.gather_rows!(tbl, idx_host, format: :binary)
+
+          assert tt_bin == gpu_bin,
+                 "IEEE-754 RNE edge-case bitwise mismatch for #{dtype}"
+
+          TieredTable.close(tbl)
+        end
+      end
+    end
+  end
+end

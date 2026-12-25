@@ -584,6 +584,9 @@ static ErlNifResourceType *DFM_GPU_KERNEL_TYPE = NULL;
 static ErlNifResourceType *DFM_GPU_JIT_KERNEL_TYPE = NULL;
 static ErlNifResourceType *DFM_DLPACK_CAPSULE_TYPE = NULL;
 static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
+static ErlNifResourceType *DFM_TIERED_TABLE_TYPE = NULL;
+
+static void dfm_tiered_table_dtor(ErlNifEnv *env, void *obj);
 
 /*
  * Process-lifetime Mojo runtime lock & hot-upgrade ABI contract.
@@ -593,7 +596,7 @@ static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
  * DfmMetalSlab, DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  21u
+#define DFM_NIF_STATE_ABI  22u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -751,8 +754,8 @@ typedef struct {
     DfmRtState *rt;
 } DfmNifPriv;
 
-/* Compile-time ABI v21 layout & constant pins (portable across LP64 targets). */
-_Static_assert(DFM_NIF_STATE_ABI == 21u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
+/* Compile-time ABI v22 layout & constant pins (portable across LP64 targets). */
+_Static_assert(DFM_NIF_STATE_ABI == 22u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
 _Static_assert(DFM_MAX_STREAMS == 8, "DFM_MAX_STREAMS changes DfmGpuDevice/Backing/Kernel ABI");
 _Static_assert(DFM_DEFERRED_INLINE_CAP == 16, "DFM_DEFERRED_INLINE_CAP changes DfmGpuDevice ABI");
 _Static_assert(DFM_POOL_WAKE_SLOTS == 64, "DFM_POOL_WAKE_SLOTS changes DfmCpuPool ABI");

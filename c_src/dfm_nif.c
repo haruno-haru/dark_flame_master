@@ -62,6 +62,7 @@
 #include "nif/gpu_exec_job.inc"
 #include "nif/nif_gpu_buf.inc"
 #include "nif/nif_gpu_file_loader.inc"
+#include "nif/tiered_table.inc"
 #include "nif/nif_gpu_invoke.inc"
 #include "nif/nif_gpu_m4.inc"
 #include "nif/nif_gpu_jit.inc"
@@ -127,7 +128,11 @@ static ErlNifFunc nif_funcs[] = {
     {"dlpack_import_cpu_strided", 3, nif_dlpack_import_cpu_strided, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"dlpack_claim_copy_strided_cpu", 2, nif_dlpack_claim_copy_strided_cpu, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"dlpack_finish_claimed", 3, nif_dlpack_finish_claimed, 0},
-    {"dlpack_import_gpu_async", 6, nif_dlpack_import_gpu_async, 0}
+    {"dlpack_import_gpu_async", 6, nif_dlpack_import_gpu_async, 0},
+    {"tiered_table_open", 3, nif_tiered_table_open, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"tiered_table_gather_rows", 4, nif_tiered_table_gather_rows, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"tiered_table_stats", 1, nif_tiered_table_stats, 0},
+    {"tiered_table_close", 1, nif_tiered_table_close, ERL_NIF_DIRTY_JOB_IO_BOUND}
 };
 
 #if !defined(DFM_NIF_TEST_HARNESS) && !defined(STATIC_ERLANG_NIF) && (defined(__GNUC__) || defined(__clang__))

@@ -180,10 +180,17 @@ static inline ErlNifResourceType *enif_open_resource_type(
     ErlNifResourceFlags *tried
 ) {
     (void)env; (void)module_str; (void)flags;
-    if (tried) *tried = (ErlNifResourceFlags)ERL_NIF_RT_CREATE;
-    static ErlNifResourceType g_rtypes[32];
+    static ErlNifResourceType g_rtypes[64];
     static int g_rtype_count = 0;
-    if (g_rtype_count >= 32) return NULL;
+    for (int i = 0; i < g_rtype_count; i++) {
+        if (strcmp(g_rtypes[i].name, name) == 0) {
+            if (g_rtypes[i].dtor != dtor) g_rtypes[i].dtor = dtor;
+            if (tried) *tried = (ErlNifResourceFlags)ERL_NIF_RT_TAKEOVER;
+            return &g_rtypes[i];
+        }
+    }
+    if (tried) *tried = (ErlNifResourceFlags)ERL_NIF_RT_CREATE;
+    if (g_rtype_count >= 64) return NULL;
     ErlNifResourceType *rt = &g_rtypes[g_rtype_count++];
     rt->name = name;
     rt->dtor = dtor;

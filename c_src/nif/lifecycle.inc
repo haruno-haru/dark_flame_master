@@ -244,6 +244,14 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.not_regular_file = enif_make_atom(env, "not_regular_file");
     g_atoms.symlink_not_allowed = enif_make_atom(env, "symlink_not_allowed");
     g_atoms.unexpected_eof = enif_make_atom(env, "unexpected_eof");
+    g_atoms.closed = enif_make_atom(env, "closed");
+    g_atoms.affine = enif_make_atom(env, "affine");
+    g_atoms.symmetric = enif_make_atom(env, "symmetric");
+    g_atoms.bf16 = enif_make_atom(env, "bf16");
+    g_atoms.f16 = enif_make_atom(env, "f16");
+    g_atoms.s32 = enif_make_atom(env, "s32");
+    g_atoms.u32 = enif_make_atom(env, "u32");
+    g_atoms.s64 = enif_make_atom(env, "s64");
 
     g_atoms.k_device_id = enif_make_atom(env, "device_id");
     g_atoms.k_device_name = enif_make_atom(env, "device_name");
@@ -319,6 +327,12 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_pso_ns = enif_make_atom(env, "pso_ns");
     g_atoms.k_max_tg = enif_make_atom(env, "max_tg");
     g_atoms.k_max_tg_inplace = enif_make_atom(env, "max_tg_inplace");
+    g_atoms.k_cache_bytes = enif_make_atom(env, "cache_bytes");
+    g_atoms.k_capacity_bytes = enif_make_atom(env, "capacity_bytes");
+    g_atoms.k_hits = enif_make_atom(env, "hits");
+    g_atoms.k_misses = enif_make_atom(env, "misses");
+    g_atoms.k_disk_read_bytes = enif_make_atom(env, "disk_read_bytes");
+    g_atoms.k_open_fds = enif_make_atom(env, "open_fds");
 }
 
 static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
@@ -334,9 +348,10 @@ static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
     ErlNifResourceType *t_gpu_jit = enif_open_resource_type(env, NULL, "dfm_gpu_jit_kernel", dfm_gpu_jit_kernel_dtor, flags, NULL);
     ErlNifResourceType *t_dlpack_cap = enif_open_resource_type(env, NULL, "dfm_dlpack_capsule", dfm_dlpack_capsule_dtor, flags, NULL);
     ErlNifResourceType *t_dlpack_cpu = enif_open_resource_type(env, NULL, "dfm_dlpack_cpu_buf", dfm_dlpack_cpu_buf_dtor, flags, NULL);
+    ErlNifResourceType *t_tiered = enif_open_resource_type(env, NULL, "dfm_tiered_table", dfm_tiered_table_dtor, flags, NULL);
 
     if (!t_kernel || !t_rt || !t_cpu_ctx || !t_gpu_ctx || !t_gpu_stream ||
-        !t_gpu_buf || !t_gpu_kernel || !t_gpu_jit || !t_dlpack_cap || !t_dlpack_cpu) {
+        !t_gpu_buf || !t_gpu_kernel || !t_gpu_jit || !t_dlpack_cap || !t_dlpack_cpu || !t_tiered) {
         return -1;
     }
 
@@ -350,6 +365,7 @@ static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
     if (DFM_GPU_JIT_KERNEL_TYPE != t_gpu_jit) DFM_GPU_JIT_KERNEL_TYPE = t_gpu_jit;
     if (DFM_DLPACK_CAPSULE_TYPE != t_dlpack_cap) DFM_DLPACK_CAPSULE_TYPE = t_dlpack_cap;
     if (DFM_DLPACK_CPU_BUF_TYPE != t_dlpack_cpu) DFM_DLPACK_CPU_BUF_TYPE = t_dlpack_cpu;
+    if (DFM_TIERED_TABLE_TYPE != t_tiered) DFM_TIERED_TABLE_TYPE = t_tiered;
 
     int pinned = 0;
     Dl_info self_info;

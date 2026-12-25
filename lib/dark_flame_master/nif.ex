@@ -949,6 +949,31 @@ defmodule DarkFlameMaster.NIF do
       ),
       do: :erlang.nif_error(:nif_not_loaded)
 
+  ## Storage-Backed Quantized Row Store (TieredTable)
+
+  @spec tiered_table_open([tuple()], non_neg_integer(), boolean()) ::
+          {:ok, reference()}
+          | {:error,
+             :invalid_range
+             | :not_regular_file
+             | :symlink_not_allowed
+             | {:errno, integer()}
+             | binary()}
+  def tiered_table_open(_tables, _cache_mib, _nocache?),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tiered_table_gather_rows(reference(), binary(), :s32 | :u32 | :s64, boolean()) ::
+          {:ok, binary()}
+          | {:error, :closed | :unexpected_eof | {:errno, integer()} | binary()}
+  def tiered_table_gather_rows(_handle, _indices_bin, _idx_dtype, _zero_oob?),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tiered_table_stats(reference()) :: map()
+  def tiered_table_stats(_handle), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tiered_table_close(reference()) :: :ok
+  def tiered_table_close(_handle), do: :erlang.nif_error(:nif_not_loaded)
+
   defp sync_causal_pairs(_target, []), do: :ok
 
   defp sync_causal_pairs(target, [{stream_idx, seq}]) do

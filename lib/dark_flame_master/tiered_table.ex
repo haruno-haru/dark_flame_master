@@ -1,0 +1,484 @@
+defmodule DarkFlameMaster.TieredTable do
+  @moduledoc """
+  Storage-backed multi-table quantized embedding row store with an optional
+  bounded host-RAM page-aligned LRU cache.
+
+  Reads quantized rows (`4`-bit or `8`-bit, `:affine` or `:symmetric`,
+  group size `32`, `64`, or `128`, output `:bf16` or `:f16`) directly from
+  on-disk files using `16 KiB` page-aligned `pread` calls on dirty I/O
+  schedulers. On macOS, `nocache: true` (default) enables `F_NOCACHE` with
+  page-aligned buffers so reads do not pollute the Unified Buffer Cache.
+
+  Dequantization matches `DarkFlameMaster.Quantization` bit-for-bit using
+  IEEE-754 float32 FMA and round-to-nearest-even conversion to `:bf16` / `:f16`.
+  """
+
+  alias DarkFlameMaster.NIF
+
+  @enforce_keys [:ref, :num_tables, :dims, :total_dim, :type, :cache_mib, :nocache]
+  defstruct [:ref, :num_tables, :dims, :total_dim, :type, :cache_mib, :nocache]
+
+  @type quant_mode :: :affine | :symmetric
+  @type output_type :: :bf16 | :f16 | {:bf, 16} | {:f, 16}
+  @type index_type :: :s32 | :u32 | :s64 | {:s, 32} | {:u, 32} | {:s, 64}
+
+  @type table_spec :: %{
+          required(:w_offset) => non_neg_integer(),
+          required(:s_offset) => non_neg_integer(),
+          required(:rows) => non_neg_integer(),
+          required(:dim) => pos_integer(),
+          required(:bits) => 4 | 8,
+          required(:group_size) => 32 | 64 | 128,
+          required(:mode) => quant_mode(),
+          required(:type) => output_type(),
+          optional(:path) => binary(),
+          optional(:w_path) => binary(),
+          optional(:s_path) => binary(),
+          optional(:b_path) => binary() | nil,
+          optional(:b_offset) => non_neg_integer() | nil
+        }
+
+  @type stats :: %{
+          cache_bytes: non_neg_integer(),
+          capacity_bytes: non_neg_integer(),
+          hits: non_neg_integer(),
+          misses: non_neg_integer(),
+          disk_read_bytes: non_neg_integer(),
+          open_fds: non_neg_integer()
+        }
+
+  @type t :: %__MODULE__{
+          ref: reference(),
+          num_tables: pos_integer(),
+          dims: [pos_integer()],
+          total_dim: pos_integer(),
+          type: {:bf, 16} | {:f, 16},
+          cache_mib: non_neg_integer(),
+          nocache: boolean()
+        }
+
+  @valid_bits [4, 8]
+  @valid_group_sizes [32, 64, 128]
+  @valid_modes [:affine, :symmetric]
+
+  @doc """
+  Opens one or more quantized tables backed by files on disk.
+
+  Each entry in `tables` is a map containing:
+
+    * `:path` - backing file path (or per-tensor `:w_path`, `:s_path`, `:b_path`
+      for multi-shard checkpoints)
+    * `:w_offset` - byte offset of packed `:u32` weights
+    * `:s_offset` - byte offset of group scales
+    * `:b_offset` - byte offset of group biases (required for `:affine`, `nil` for `:symmetric`)
+    * `:rows` - number of rows in the table (`>= 0`)
+    * `:dim` - logical embedding dimension per row (`> 0`, divisible by `:group_size`)
+    * `:bits` - `4` or `8`
+    * `:group_size` - `32`, `64`, or `128`
+    * `:mode` - `:affine` or `:symmetric`
+    * `:type` - `:bf16` / `{:bf, 16}` or `:f16` / `{:f, 16}` (must be identical across all tables)
+
+  ## Options
+
+    * `:cache_mib` - host-RAM page-aligned LRU cache capacity in MiB (default `256`;
+      `0` disables host caching)
+    * `:nocache` - enable `F_NOCACHE` on macOS for direct storage reads (default `true`)
+  """
+  @spec open([table_spec()], keyword()) :: {:ok, t()} | {:error, term()}
+  def open(tables, opts \\ []) when is_list(tables) and is_list(opts) do
+    opts = Keyword.validate!(opts, cache_mib: 256, nocache: true)
+    cache_mib = Keyword.fetch!(opts, :cache_mib)
+    nocache? = Keyword.fetch!(opts, :nocache)
+
+    if tables == [] do
+      raise ArgumentError, "TieredTable.open/2 requires a non-empty list of table specs"
+    end
+
+    unless is_integer(cache_mib) and cache_mib >= 0 do
+      raise ArgumentError,
+            "TieredTable.open/2 :cache_mib must be a non-negative integer, got #{inspect(cache_mib)}"
+    end
+
+    unless is_boolean(nocache?) do
+      raise ArgumentError,
+            "TieredTable.open/2 :nocache must be a boolean, got #{inspect(nocache?)}"
+    end
+
+    {tuples_rev, dims_rev, common_type} =
+      tables
+      |> Enum.with_index()
+      |> Enum.reduce({[], [], nil}, fn {spec, idx}, {t_acc, d_acc, type_acc} ->
+        {tuple, dim, norm_type} = validate_table_spec!(spec, idx)
+
+        if type_acc != nil and type_acc != norm_type do
+          raise ArgumentError,
+                "TieredTable.open/2 table #{idx} type #{inspect(norm_type)} does not match prior table type #{inspect(type_acc)}"
+        end
+
+        {[tuple | t_acc], [dim | d_acc], norm_type}
+      end)
+
+    tuples = Enum.reverse(tuples_rev)
+    dims = Enum.reverse(dims_rev)
+
+    case NIF.tiered_table_open(tuples, cache_mib, nocache?) do
+      {:ok, ref} ->
+        {:ok,
+         %__MODULE__{
+           ref: ref,
+           num_tables: length(dims),
+           dims: dims,
+           total_dim: Enum.sum(dims),
+           type: common_type,
+           cache_mib: cache_mib,
+           nocache: nocache?
+         }}
+
+      {:error, _reason} = err ->
+        err
+    end
+  end
+
+  @doc """
+  Same as `open/2`, raising on failure.
+  """
+  @spec open!([table_spec()], keyword()) :: t()
+  def open!(tables, opts \\ []) do
+    case open(tables, opts) do
+      {:ok, handle} -> handle
+      {:error, reason} -> raise RuntimeError, "TieredTable.open!/2 failed: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Gathers and dequantizes rows for `row_indices` across all tables in `handle`.
+
+  `row_indices` may be either:
+
+    * an `%Nx.Tensor{}` of type `:s64`, `:s32`, or `:u32` and shape `{..., H}` where
+      `H == handle.num_tables` (for example `{B, T, H}`), returning `{:ok, tensor}` of
+      shape `{..., total_dim}` (or `{:ok, binary}` when `format: :binary`)
+    * a little-endian `binary()` packing `N * H` integer indices of `:index_type`
+      (default `:s64`), returning `{:ok, binary}` of `N * total_dim * 2` bytes
+      (or `{:ok, tensor}` when `format: :tensor`)
+
+  ## Options
+
+    * `:zero_oob` - when `true` (default), out-of-bounds indices produce zero rows without
+      reading storage; when `false`, out-of-bounds indices clamp to `[0, rows - 1]`
+    * `:index_type` - index integer type for binary inputs (`:s64`, `:s32`, or `:u32`,
+      default `:s64`)
+    * `:format` - `:tensor` or `:binary` (defaults to `:tensor` for tensor inputs and
+      `:binary` for binary inputs)
+    * `:shape` - index shape `{..., H}` used when converting a binary input result with
+      `format: :tensor` (defaults to `{N, H}`)
+    * `:backend` - target `Nx` backend when returning a tensor (default `Nx.BinaryBackend`)
+  """
+  @spec gather_rows(t(), Nx.Tensor.t() | binary(), keyword()) ::
+          {:ok, Nx.Tensor.t() | binary()} | {:error, term()}
+  def gather_rows(handle, row_indices, opts \\ [])
+
+  def gather_rows(%__MODULE__{} = handle, %Nx.Tensor{} = row_indices, opts)
+      when is_list(opts) do
+    opts =
+      Keyword.validate!(opts,
+        zero_oob: true,
+        index_type: nil,
+        format: :tensor,
+        shape: nil,
+        backend: Nx.BinaryBackend
+      )
+
+    zero_oob? = validate_bool!(Keyword.fetch!(opts, :zero_oob), :zero_oob)
+    format = validate_format!(Keyword.fetch!(opts, :format))
+    backend = Keyword.fetch!(opts, :backend)
+    idx_atom = normalize_index_type!(row_indices.type)
+
+    if opts[:index_type] != nil and normalize_index_type!(opts[:index_type]) != idx_atom do
+      raise ArgumentError,
+            "TieredTable.gather_rows/3 :index_type #{inspect(opts[:index_type])} does not match tensor type #{inspect(row_indices.type)}"
+    end
+
+    rank = tuple_size(row_indices.shape)
+
+    if rank < 1 or elem(row_indices.shape, rank - 1) != handle.num_tables do
+      raise ArgumentError,
+            "TieredTable.gather_rows/3 requires row_indices shape {..., #{handle.num_tables}}, got #{inspect(row_indices.shape)}"
+    end
+
+    idx_bin = Nx.to_binary(row_indices)
+
+    case NIF.tiered_table_gather_rows(handle.ref, idx_bin, idx_atom, zero_oob?) do
+      {:ok, out_bin} ->
+        case format do
+          :binary ->
+            {:ok, out_bin}
+
+          :tensor ->
+            lead_dims = row_indices.shape |> Tuple.to_list() |> Enum.drop(-1)
+            out_shape = List.to_tuple(lead_dims ++ [handle.total_dim])
+            {:ok, build_output_tensor(out_bin, handle.type, out_shape, backend)}
+        end
+
+      {:error, _reason} = err ->
+        err
+    end
+  end
+
+  def gather_rows(%__MODULE__{} = handle, row_indices, opts)
+      when is_binary(row_indices) and is_list(opts) do
+    opts =
+      Keyword.validate!(opts,
+        zero_oob: true,
+        index_type: :s64,
+        format: :binary,
+        shape: nil,
+        backend: Nx.BinaryBackend
+      )
+
+    zero_oob? = validate_bool!(Keyword.fetch!(opts, :zero_oob), :zero_oob)
+    idx_atom = normalize_index_type!(Keyword.fetch!(opts, :index_type))
+    format = validate_format!(Keyword.fetch!(opts, :format))
+    shape_opt = Keyword.fetch!(opts, :shape)
+    backend = Keyword.fetch!(opts, :backend)
+
+    elem_bytes = if idx_atom == :s64, do: 8, else: 4
+    row_stride = handle.num_tables * elem_bytes
+
+    if rem(byte_size(row_indices), row_stride) != 0 do
+      raise ArgumentError,
+            "TieredTable.gather_rows/3 binary byte_size (#{byte_size(row_indices)}) is not divisible by num_tables * #{elem_bytes} (#{row_stride})"
+    end
+
+    n_tok = div(byte_size(row_indices), row_stride)
+
+    out_shape =
+      if format == :tensor do
+        resolve_binary_output_shape!(shape_opt, n_tok, handle.num_tables, handle.total_dim)
+      else
+        nil
+      end
+
+    case NIF.tiered_table_gather_rows(handle.ref, row_indices, idx_atom, zero_oob?) do
+      {:ok, out_bin} ->
+        case format do
+          :binary -> {:ok, out_bin}
+          :tensor -> {:ok, build_output_tensor(out_bin, handle.type, out_shape, backend)}
+        end
+
+      {:error, _reason} = err ->
+        err
+    end
+  end
+
+  @doc """
+  Same as `gather_rows/3`, raising on failure.
+  """
+  @spec gather_rows!(t(), Nx.Tensor.t() | binary(), keyword()) :: Nx.Tensor.t() | binary()
+  def gather_rows!(handle, row_indices, opts \\ []) do
+    case gather_rows(handle, row_indices, opts) do
+      {:ok, result} ->
+        result
+
+      {:error, reason} ->
+        raise RuntimeError, "TieredTable.gather_rows!/3 failed: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Returns live host-cache and I/O statistics for `handle`:
+  `%{cache_bytes, capacity_bytes, hits, misses, disk_read_bytes, open_fds}`.
+  """
+  @spec stats(t()) :: stats()
+  def stats(%__MODULE__{ref: ref}) do
+    NIF.tiered_table_stats(ref)
+  end
+
+  @doc """
+  Closes all backing file descriptors and releases the host LRU cache pool.
+  Idempotent; safe to call multiple times.
+  """
+  @spec close(t()) :: :ok
+  def close(%__MODULE__{ref: ref}) do
+    NIF.tiered_table_close(ref)
+  end
+
+  ## Validation & Helpers
+
+  defp validate_table_spec!(spec, idx) when is_map(spec) do
+    default_path = Map.get(spec, :path)
+    w_path = Map.get(spec, :w_path, default_path)
+    s_path = Map.get(spec, :s_path, default_path)
+    mode = Map.get(spec, :mode)
+
+    unless mode in @valid_modes do
+      raise ArgumentError,
+            "TieredTable.open/2 table #{idx} :mode must be :affine or :symmetric, got #{inspect(mode)}"
+    end
+
+    validate_path!(w_path, idx, :w_path)
+    validate_path!(s_path, idx, :s_path)
+
+    w_offset = validate_non_neg_int!(Map.get(spec, :w_offset), idx, :w_offset)
+    s_offset = validate_non_neg_int!(Map.get(spec, :s_offset), idx, :s_offset)
+
+    {b_path, b_offset} =
+      case mode do
+        :affine ->
+          bp = Map.get(spec, :b_path, default_path)
+          validate_path!(bp, idx, :b_path)
+          bo = validate_non_neg_int!(Map.get(spec, :b_offset), idx, :b_offset)
+          {bp, bo}
+
+        :symmetric ->
+          raw_bo = Map.get(spec, :b_offset)
+          raw_bp = Map.get(spec, :b_path)
+
+          if raw_bo != nil do
+            raise ArgumentError,
+                  "TieredTable.open/2 table #{idx} :b_offset must be nil for :symmetric mode, got #{inspect(raw_bo)}"
+          end
+
+          if raw_bp != nil do
+            raise ArgumentError,
+                  "TieredTable.open/2 table #{idx} :b_path must be nil for :symmetric mode, got #{inspect(raw_bp)}"
+          end
+
+          {nil, nil}
+      end
+
+    rows = validate_non_neg_int!(Map.get(spec, :rows), idx, :rows)
+    dim = Map.get(spec, :dim)
+    bits = Map.get(spec, :bits)
+    group_size = Map.get(spec, :group_size)
+
+    unless bits in @valid_bits do
+      raise ArgumentError,
+            "TieredTable.open/2 table #{idx} :bits must be 4 or 8, got #{inspect(bits)}"
+    end
+
+    unless group_size in @valid_group_sizes do
+      raise ArgumentError,
+            "TieredTable.open/2 table #{idx} :group_size must be 32, 64, or 128, got #{inspect(group_size)}"
+    end
+
+    unless is_integer(dim) and dim > 0 and rem(dim, group_size) == 0 do
+      raise ArgumentError,
+            "TieredTable.open/2 table #{idx} :dim must be a positive multiple of group_size (#{group_size}), got #{inspect(dim)}"
+    end
+
+    {norm_type, type_atom} = normalize_output_type!(Map.get(spec, :type), idx)
+
+    tuple =
+      {w_path, w_offset, s_path, s_offset, b_path, b_offset, rows, dim, bits, group_size, mode,
+       type_atom}
+
+    {tuple, dim, norm_type}
+  end
+
+  defp validate_table_spec!(other, idx) do
+    raise ArgumentError,
+          "TieredTable.open/2 table #{idx} must be a map, got #{inspect(other)}"
+  end
+
+  defp validate_path!(path, idx, field) do
+    unless is_binary(path) and byte_size(path) > 0 and not String.contains?(path, <<0>>) do
+      raise ArgumentError,
+            "TieredTable.open/2 table #{idx} #{field} must be a non-empty path binary without NUL bytes, got #{inspect(path)}"
+    end
+  end
+
+  defp validate_non_neg_int!(val, idx, field) do
+    unless is_integer(val) and val >= 0 do
+      raise ArgumentError,
+            "TieredTable.open/2 table #{idx} #{field} must be a non-negative integer, got #{inspect(val)}"
+    end
+
+    val
+  end
+
+  defp normalize_output_type!(type, idx) do
+    case type do
+      t when t in [:bf16, {:bf, 16}] ->
+        {{:bf, 16}, :bf16}
+
+      t when t in [:f16, {:f, 16}] ->
+        {{:f, 16}, :f16}
+
+      other ->
+        raise ArgumentError,
+              "TieredTable.open/2 table #{idx} :type must be :bf16 or :f16, got #{inspect(other)}"
+    end
+  end
+
+  defp normalize_index_type!(type) do
+    case type do
+      t when t in [:s32, {:s, 32}] ->
+        :s32
+
+      t when t in [:u32, {:u, 32}] ->
+        :u32
+
+      t when t in [:s64, {:s, 64}] ->
+        :s64
+
+      other ->
+        raise ArgumentError,
+              "TieredTable.gather_rows/3 requires :s32, :u32, or :s64 indices, got #{inspect(other)}"
+    end
+  end
+
+  defp validate_bool!(val, _opt) when is_boolean(val), do: val
+
+  defp validate_bool!(val, opt) do
+    raise ArgumentError,
+          "TieredTable.gather_rows/3 :#{opt} must be a boolean, got #{inspect(val)}"
+  end
+
+  defp validate_format!(fmt) when fmt in [:tensor, :binary], do: fmt
+
+  defp validate_format!(other) do
+    raise ArgumentError,
+          "TieredTable.gather_rows/3 :format must be :tensor or :binary, got #{inspect(other)}"
+  end
+
+  defp resolve_binary_output_shape!(nil, n_tok, _num_tables, total_dim) do
+    {n_tok, total_dim}
+  end
+
+  defp resolve_binary_output_shape!(shape, n_tok, num_tables, total_dim) when is_tuple(shape) do
+    rank = tuple_size(shape)
+
+    if rank < 1 or elem(shape, rank - 1) != num_tables do
+      raise ArgumentError,
+            "TieredTable.gather_rows/3 :shape must end with num_tables (#{num_tables}), got #{inspect(shape)}"
+    end
+
+    lead_dims = shape |> Tuple.to_list() |> Enum.drop(-1)
+
+    if not Enum.all?(lead_dims, &(is_integer(&1) and &1 >= 0)) or
+         Enum.reduce(lead_dims, 1, &(&1 * &2)) != n_tok do
+      raise ArgumentError,
+            "TieredTable.gather_rows/3 :shape #{inspect(shape)} does not match #{n_tok} token row(s)"
+    end
+
+    List.to_tuple(lead_dims ++ [total_dim])
+  end
+
+  defp resolve_binary_output_shape!(other, _n_tok, _num_tables, _total_dim) do
+    raise ArgumentError,
+          "TieredTable.gather_rows/3 :shape must be nil or a tuple, got #{inspect(other)}"
+  end
+
+  defp build_output_tensor(out_bin, type, out_shape, Nx.BinaryBackend) do
+    out_bin
+    |> Nx.from_binary(type, backend: Nx.BinaryBackend)
+    |> Nx.reshape(out_shape)
+  end
+
+  defp build_output_tensor(out_bin, type, out_shape, backend) do
+    out_bin
+    |> Nx.from_binary(type, backend: backend)
+    |> Nx.reshape(out_shape)
+  end
+end

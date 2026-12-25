@@ -1922,8 +1922,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-21 atexit registration state + on_upgrade ABI gating (reject ABI 11..20, accept ABI 21). */
-    assert(DFM_NIF_STATE_ABI == 21u);
+    /* Subtest 5D: ABI-22 atexit registration state + on_upgrade ABI gating (reject ABI 11..21, accept ABI 22). */
+    assert(DFM_NIF_STATE_ABI == 22u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
@@ -1977,6 +1977,11 @@ static void test_teardown_and_atexit_drain_safety(void) {
         void *old_ptr20_old = &old_abi20_old;
         int upg20_old = on_upgrade(uenv, &new_priv, &old_ptr20_old, 0);
         assert(upg20_old != 0);
+
+        DfmNifPriv old_abi21_old = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 21u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr21_old = &old_abi21_old;
+        int upg21_old = on_upgrade(uenv, &new_priv, &old_ptr21_old, 0);
+        assert(upg21_old != 0);
 
         DfmNifPriv old_abi_cur = {
             .magic = DFM_NIF_PRIV_MAGIC,
@@ -6082,6 +6087,303 @@ static void test_persistent_weight_and_file_loader_safety(void) {
     printf("PASS: test_persistent_weight_and_file_loader_safety\n");
 }
 
+typedef struct {
+    DfmTieredTable *tbl;
+    uint32_t rows;
+    int worker_id;
+    _Atomic int *stop_flag;
+} DfmTtWorkerArg;
+
+static void *dfm_tt_concurrent_gather_worker(void *arg) {
+    DfmTtWorkerArg *wa = (DfmTtWorkerArg *)arg;
+    ErlNifEnv *env = enif_alloc_env();
+    assert(env != NULL);
+    ERL_NIF_TERM handle_term = enif_make_resource(env, wa->tbl);
+    assert(handle_term != 0);
+
+    for (uint32_t iter = 0; iter < 64u; iter++) {
+        if (atomic_load_explicit(wa->stop_flag, memory_order_acquire)) break;
+        ERL_NIF_TERM idx_term = 0;
+        unsigned char *idx_raw = enif_make_new_binary(env, 8u * 2u, &idx_term);
+        assert(idx_raw != NULL);
+        int64_t r0 = (int64_t)((iter * 37u + (uint32_t)wa->worker_id * 11u) % wa->rows);
+        int64_t r1 = (iter % 7u == 0u) ? -1LL : (int64_t)((iter * 19u) % wa->rows);
+        memcpy(idx_raw, &r0, 8u);
+        memcpy(idx_raw + 8u, &r1, 8u);
+
+        ERL_NIF_TERM argv[4] = { handle_term, idx_term, g_atoms.s64, g_atoms.true_atom };
+        ERL_NIF_TERM res = nif_tiered_table_gather_rows(env, 4, argv);
+        int arity = 0;
+        const ERL_NIF_TERM *elems = NULL;
+        assert(enif_get_tuple(env, res, &arity, &elems) && arity == 2);
+        if (enif_is_identical(elems[0], g_atoms.error)) {
+            assert(enif_is_identical(elems[1], g_atoms.closed));
+            break;
+        }
+        assert(enif_is_identical(elems[0], g_atoms.ok));
+        ErlNifBinary out_bin;
+        assert(enif_inspect_binary(env, elems[1], &out_bin));
+        assert(out_bin.size == 128u * 2u);
+
+        /* Concurrent lock-free stats read on normal-scheduler path. */
+        ERL_NIF_TERM st_argv[1] = { handle_term };
+        ERL_NIF_TERM st_map = nif_tiered_table_stats(env, 1, st_argv);
+        ERL_NIF_TERM v_cap = 0;
+        assert(enif_get_map_value(env, st_map, g_atoms.k_capacity_bytes, &v_cap));
+    }
+
+    enif_free_env(env);
+    return NULL;
+}
+
+static ERL_NIF_TERM dfm_tt_make_spec_tuple(
+    ErlNifEnv *env,
+    const char *w_path,
+    uint64_t w_off,
+    const char *s_path,
+    uint64_t s_off,
+    const char *b_path,
+    uint64_t b_off,
+    uint64_t rows,
+    uint32_t dim,
+    uint32_t bits,
+    uint32_t gs,
+    ERL_NIF_TERM mode_atom,
+    ERL_NIF_TERM type_atom
+) {
+    ERL_NIF_TERM arr[12];
+    arr[0] = make_cstr_binary(env, w_path);
+    arr[1] = enif_make_uint64(env, w_off);
+    arr[2] = make_cstr_binary(env, s_path);
+    arr[3] = enif_make_uint64(env, s_off);
+    if (b_path != NULL) {
+        arr[4] = make_cstr_binary(env, b_path);
+        arr[5] = enif_make_uint64(env, b_off);
+    } else {
+        arr[4] = g_atoms.nil;
+        arr[5] = g_atoms.nil;
+    }
+    arr[6] = enif_make_uint64(env, rows);
+    arr[7] = enif_make_uint(env, dim);
+    arr[8] = enif_make_uint(env, bits);
+    arr[9] = enif_make_uint(env, gs);
+    arr[10] = mode_atom;
+    arr[11] = type_atom;
+    return enif_make_tuple_from_array(env, arr, 12u);
+}
+
+static void test_tiered_table_safety(void) {
+    char tmp_dir[] = "/tmp/dfm_tt_san_XXXXXX";
+    assert(mkdtemp(tmp_dir) != NULL);
+
+    char data_path[512];
+    char sym_path[512];
+    snprintf(data_path, sizeof(data_path), "%s/table.bin", tmp_dir);
+    snprintf(sym_path, sizeof(sym_path), "%s/table.sym", tmp_dir);
+
+    /* Create a > 2 MiB backing file to force bounded 1 MiB LRU evictions across > 128 pages.
+     * Table 0: 4-bit affine, dim=64, group_size=64, rows=40000 (w=1,280,000 B, s=80,000 B, b=80,000 B)
+     * Table 1: 8-bit symmetric, dim=64, group_size=32, rows=16000 (w=1,024,000 B, s=64,000 B)
+     * Start Table 0 at odd offset +512 to exercise page-boundary straddling & F_NOCACHE alignment.
+     */
+    const uint64_t t0_rows = 40000u;
+    const uint64_t t0_w_off = 512u;
+    const uint64_t t0_w_len = t0_rows * 32u;
+    const uint64_t t0_s_off = t0_w_off + t0_w_len;
+    const uint64_t t0_s_len = t0_rows * 2u;
+    const uint64_t t0_b_off = t0_s_off + t0_s_len;
+    const uint64_t t0_b_len = t0_rows * 2u;
+
+    const uint64_t t1_rows = 16000u;
+    const uint64_t t1_w_off = t0_b_off + t0_b_len + 17u;
+    const uint64_t t1_w_len = t1_rows * 64u;
+    const uint64_t t1_s_off = t1_w_off + t1_w_len;
+    const uint64_t t1_s_len = t1_rows * 4u;
+    const uint64_t total_file_size = t1_s_off + t1_s_len + 333u;
+
+    uint8_t *file_buf = (uint8_t *)calloc(1, (size_t)total_file_size);
+    assert(file_buf != NULL);
+
+    /* Populate deterministic weights/scales/biases (bf16 1.0 = 0x3F80, 0.5 = 0x3F00, -1.0 = 0xBF80). */
+    for (uint64_t r = 0; r < t0_rows; r++) {
+        uint32_t w_pat = (uint32_t)((r & 0xFu) * 0x11111111u);
+        for (uint32_t wi = 0; wi < 8u; wi++) {
+            memcpy(file_buf + t0_w_off + r * 32u + wi * 4u, &w_pat, 4u);
+        }
+        uint16_t sc = 0x3F00u; /* 0.5 */
+        uint16_t bi = 0xBF80u; /* -1.0 */
+        memcpy(file_buf + t0_s_off + r * 2u, &sc, 2u);
+        memcpy(file_buf + t0_b_off + r * 2u, &bi, 2u);
+    }
+    for (uint64_t r = 0; r < t1_rows; r++) {
+        uint8_t qv = (uint8_t)(128u + (r % 17u) - 8u);
+        memset(file_buf + t1_w_off + r * 64u, qv, 64u);
+        uint16_t sc = 0x3E80u; /* 0.25 */
+        memcpy(file_buf + t1_s_off + r * 4u, &sc, 2u);
+        memcpy(file_buf + t1_s_off + r * 4u + 2u, &sc, 2u);
+    }
+
+    int fd = open(data_path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    assert(fd >= 0);
+    size_t written = 0u;
+    while (written < (size_t)total_file_size) {
+        ssize_t nw = write(fd, file_buf + written, (size_t)total_file_size - written);
+        assert(nw > 0);
+        written += (size_t)nw;
+    }
+    assert(close(fd) == 0);
+    assert(symlink(data_path, sym_path) == 0);
+
+    ErlNifEnv *env = enif_alloc_env();
+    assert(env != NULL);
+
+    /* Symlink rejection & OOB range rejection */
+    {
+        ERL_NIF_TERM sym_spec = dfm_tt_make_spec_tuple(
+            env, sym_path, t0_w_off, sym_path, t0_s_off, sym_path, t0_b_off,
+            t0_rows, 64u, 4u, 64u, g_atoms.affine, g_atoms.bf16
+        );
+        ERL_NIF_TERM lst = enif_make_list_from_array(env, &sym_spec, 1u);
+        ERL_NIF_TERM o_argv[3] = { lst, enif_make_uint64(env, 1u), g_atoms.true_atom };
+        ERL_NIF_TERM r_sym = nif_tiered_table_open(env, 3, o_argv);
+        int ar = 0;
+        const ERL_NIF_TERM *el = NULL;
+        assert(enif_get_tuple(env, r_sym, &ar, &el) && ar == 2);
+        assert(enif_is_identical(el[0], g_atoms.error));
+        assert(enif_is_identical(el[1], g_atoms.symlink_not_allowed));
+
+        ERL_NIF_TERM oob_spec = dfm_tt_make_spec_tuple(
+            env, data_path, total_file_size, data_path, t0_s_off, data_path, t0_b_off,
+            10u, 64u, 4u, 64u, g_atoms.affine, g_atoms.bf16
+        );
+        ERL_NIF_TERM lst2 = enif_make_list_from_array(env, &oob_spec, 1u);
+        ERL_NIF_TERM o2_argv[3] = { lst2, enif_make_uint64(env, 1u), g_atoms.true_atom };
+        ERL_NIF_TERM r_oob = nif_tiered_table_open(env, 3, o2_argv);
+        assert(enif_get_tuple(env, r_oob, &ar, &el) && ar == 2);
+        assert(enif_is_identical(el[0], g_atoms.error));
+        assert(enif_is_identical(el[1], g_atoms.invalid_range));
+    }
+
+    /* Open 2 tables sharing 1 deduplicated fd with 1 MiB LRU (64 pages) and verify eviction + parity vs cache_mib=0. */
+    ERL_NIF_TERM specs[2];
+    specs[0] = dfm_tt_make_spec_tuple(
+        env, data_path, t0_w_off, data_path, t0_s_off, data_path, t0_b_off,
+        t0_rows, 64u, 4u, 64u, g_atoms.affine, g_atoms.bf16
+    );
+    specs[1] = dfm_tt_make_spec_tuple(
+        env, data_path, t1_w_off, data_path, t1_s_off, NULL, 0u,
+        t1_rows, 64u, 8u, 32u, g_atoms.symmetric, g_atoms.bf16
+    );
+    ERL_NIF_TERM spec_list = enif_make_list_from_array(env, specs, 2u);
+
+    ERL_NIF_TERM open_cached_argv[3] = { spec_list, enif_make_uint64(env, 1u), g_atoms.true_atom };
+    ERL_NIF_TERM res_cached = nif_tiered_table_open(env, 3, open_cached_argv);
+    int ar = 0;
+    const ERL_NIF_TERM *el = NULL;
+    assert(enif_get_tuple(env, res_cached, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ERL_NIF_TERM h_cached = el[1];
+
+    ERL_NIF_TERM open_uncached_argv[3] = { spec_list, enif_make_uint64(env, 0u), g_atoms.true_atom };
+    ERL_NIF_TERM res_uncached = nif_tiered_table_open(env, 3, open_uncached_argv);
+    assert(enif_get_tuple(env, res_uncached, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ERL_NIF_TERM h_uncached = el[1];
+
+    /* Verify fd deduplication (open_fds == 1). */
+    {
+        ERL_NIF_TERM st = nif_tiered_table_stats(env, 1, &h_cached);
+        ERL_NIF_TERM v_fds = 0;
+        ErlNifUInt64 fds_u = 0;
+        assert(enif_get_map_value(env, st, g_atoms.k_open_fds, &v_fds));
+        assert(enif_get_uint64(env, v_fds, &fds_u) && fds_u == 1u);
+    }
+
+    /* Sweep > 120 distinct pages to trigger heavy open-addressed hash table backward-shift eviction. */
+    const uint32_t sweep_n = 160u;
+    ERL_NIF_TERM idx_term = 0;
+    unsigned char *idx_raw = enif_make_new_binary(env, (size_t)sweep_n * 2u * 8u, &idx_term);
+    assert(idx_raw != NULL);
+    for (uint32_t i = 0; i < sweep_n; i++) {
+        int64_t r0 = (int64_t)((i * 241u) % t0_rows);
+        int64_t r1 = (i == 5u) ? -3LL : ((i == 6u) ? (int64_t)t1_rows : (int64_t)((i * 97u) % t1_rows));
+        memcpy(idx_raw + (size_t)(i * 2u) * 8u, &r0, 8u);
+        memcpy(idx_raw + (size_t)(i * 2u + 1u) * 8u, &r1, 8u);
+    }
+
+    ERL_NIF_TERM g_cached_argv[4] = { h_cached, idx_term, g_atoms.s64, g_atoms.true_atom };
+    ERL_NIF_TERM g_cached_res = nif_tiered_table_gather_rows(env, 4, g_cached_argv);
+    assert(enif_get_tuple(env, g_cached_res, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ErlNifBinary out_cached;
+    assert(enif_inspect_binary(env, el[1], &out_cached));
+
+    ERL_NIF_TERM g_uncached_argv[4] = { h_uncached, idx_term, g_atoms.s64, g_atoms.true_atom };
+    ERL_NIF_TERM g_uncached_res = nif_tiered_table_gather_rows(env, 4, g_uncached_argv);
+    assert(enif_get_tuple(env, g_uncached_res, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ErlNifBinary out_uncached;
+    assert(enif_inspect_binary(env, el[1], &out_uncached));
+
+    assert(out_cached.size == (size_t)sweep_n * 128u * 2u);
+    assert(out_uncached.size == out_cached.size);
+    assert(memcmp(out_cached.data, out_uncached.data, out_cached.size) == 0);
+
+    /* Verify cache_bytes strictly capped at 1 MiB capacity after heavy eviction. */
+    {
+        ERL_NIF_TERM st = nif_tiered_table_stats(env, 1, &h_cached);
+        ERL_NIF_TERM v_cb = 0, v_cap = 0, v_miss = 0;
+        ErlNifUInt64 cb = 0, cap = 0, miss = 0;
+        assert(enif_get_map_value(env, st, g_atoms.k_cache_bytes, &v_cb) && enif_get_uint64(env, v_cb, &cb));
+        assert(enif_get_map_value(env, st, g_atoms.k_capacity_bytes, &v_cap) && enif_get_uint64(env, v_cap, &cap));
+        assert(enif_get_map_value(env, st, g_atoms.k_misses, &v_miss) && enif_get_uint64(env, v_miss, &miss));
+        assert(cap == 1024ULL * 1024ULL);
+        assert(cb == cap);
+        assert(miss > 64u);
+    }
+
+    /* Concurrent multithreaded gather + lock-free stats + close race under TSan. */
+    {
+        DfmTieredTable *tbl_ptr = NULL;
+        assert(enif_get_resource(env, h_cached, DFM_TIERED_TABLE_TYPE, (void **)&tbl_ptr) && tbl_ptr != NULL);
+        _Atomic int stop_flag = 0;
+        pthread_t ths[4];
+        DfmTtWorkerArg wargs[4];
+        for (int i = 0; i < 4; i++) {
+            wargs[i].tbl = tbl_ptr;
+            wargs[i].rows = (uint32_t)t1_rows;
+            wargs[i].worker_id = i;
+            wargs[i].stop_flag = &stop_flag;
+            assert(pthread_create(&ths[i], NULL, dfm_tt_concurrent_gather_worker, &wargs[i]) == 0);
+        }
+        /* Let workers race briefly, then close while active. */
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000000L };
+        nanosleep(&ts, NULL);
+        assert(enif_is_identical(nif_tiered_table_close(env, 1, &h_cached), g_atoms.ok));
+        /* Idempotent second close. */
+        assert(enif_is_identical(nif_tiered_table_close(env, 1, &h_cached), g_atoms.ok));
+        for (int i = 0; i < 4; i++) {
+            assert(pthread_join(ths[i], NULL) == 0);
+        }
+
+        /* Post-close gather returns {:error, :closed} and stats report 0 fds & 0 cache_bytes. */
+        ERL_NIF_TERM post_res = nif_tiered_table_gather_rows(env, 4, g_cached_argv);
+        assert(enif_get_tuple(env, post_res, &ar, &el) && ar == 2);
+        assert(enif_is_identical(el[0], g_atoms.error) && enif_is_identical(el[1], g_atoms.closed));
+
+        ERL_NIF_TERM st_closed = nif_tiered_table_stats(env, 1, &h_cached);
+        ERL_NIF_TERM v_fds = 0, v_cb = 0;
+        ErlNifUInt64 fds_u = 99u, cb_u = 99u;
+        assert(enif_get_map_value(env, st_closed, g_atoms.k_open_fds, &v_fds) && enif_get_uint64(env, v_fds, &fds_u));
+        assert(enif_get_map_value(env, st_closed, g_atoms.k_cache_bytes, &v_cb) && enif_get_uint64(env, v_cb, &cb_u));
+        assert(fds_u == 0u && cb_u == 0u);
+    }
+
+    /* Release unclosed handle purely through env GC dtor to confirm 0 leaks. */
+    enif_free_env(env);
+    free(file_buf);
+    unlink(sym_path);
+    unlink(data_path);
+    rmdir(tmp_dir);
+    printf("PASS: test_tiered_table_safety\n");
+}
+
 int main(void) {
     (void)dfm_test_nif_init_placeholder();
     ErlNifEnv *init_env = enif_alloc_env();
@@ -6103,7 +6405,8 @@ int main(void) {
     test_metal_host_wrap_probe();
     test_metal4_jit_compile_and_lifecycle_safety();
     test_persistent_weight_and_file_loader_safety();
+    test_tiered_table_safety();
 
-    printf("ALL 12 DFM NIF SAFETY TESTS PASSED\n");
+    printf("ALL 13 DFM NIF SAFETY TESTS PASSED\n");
     return 0;
 }

@@ -64,6 +64,14 @@ typedef struct {
     ERL_NIF_TERM not_regular_file;
     ERL_NIF_TERM symlink_not_allowed;
     ERL_NIF_TERM unexpected_eof;
+    ERL_NIF_TERM closed;
+    ERL_NIF_TERM affine;
+    ERL_NIF_TERM symmetric;
+    ERL_NIF_TERM bf16;
+    ERL_NIF_TERM f16;
+    ERL_NIF_TERM s32;
+    ERL_NIF_TERM u32;
+    ERL_NIF_TERM s64;
     /* Map key atoms for counters / memory_info / device_info / dlpack_inspect / metal4_info */
     ERL_NIF_TERM k_device_id;
     ERL_NIF_TERM k_device_name;
@@ -139,6 +147,12 @@ typedef struct {
     ERL_NIF_TERM k_pso_ns;
     ERL_NIF_TERM k_max_tg;
     ERL_NIF_TERM k_max_tg_inplace;
+    ERL_NIF_TERM k_cache_bytes;
+    ERL_NIF_TERM k_capacity_bytes;
+    ERL_NIF_TERM k_hits;
+    ERL_NIF_TERM k_misses;
+    ERL_NIF_TERM k_disk_read_bytes;
+    ERL_NIF_TERM k_open_fds;
 } DfmAtoms;
 
 static DfmAtoms g_atoms;
