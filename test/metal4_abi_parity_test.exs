@@ -97,7 +97,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
                  Map.fetch!(c_defs, "DFM_M4_ARG_WRITE")
                )
 
-      assert Map.fetch!(c_defs, "DFM_M4_BRIDGE_ABI") == 14
+      assert Map.fetch!(c_defs, "DFM_M4_BRIDGE_ABI") == 15
       assert Map.fetch!(c_defs, "DFM_M4_PLAN_ABI") == 2
       assert Map.fetch!(c_defs, "DFM_M4_JIT_BASE") == 0x8000
       assert Map.fetch!(c_defs, "DFM_M4_JIT_DESC_ABI") == 1
@@ -120,7 +120,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
                "DfmM4Cmd" => 504,
                "DfmM4JitArgDesc" => 24,
                "DfmM4JitKernelDesc" => 360,
-               "DfmM4Counters" => 136
+               "DfmM4Counters" => 152
              }
 
       h_structs = parse_typedef_structs(h_src)
@@ -194,7 +194,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
       {cnt_size, _} =
         compute_c_struct_layout(Map.fetch!(h_structs, "DfmM4Counters"), c_defs, known_sizes)
 
-      assert cnt_size == 136
+      assert cnt_size == 152
 
       m_asserts = parse_static_assert_sizes(m_src)
       assert map_size(m_asserts) == 42

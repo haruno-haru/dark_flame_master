@@ -325,6 +325,9 @@ static void dfm_gpu_exec_job(
                         atomic_fetch_sub_explicit(&d->live_bytes, ab, memory_order_relaxed);
                         reply_val = make_error_binary(reply_env, "out of memory");
                     } else {
+                        if (is_persistent) {
+                            dfm_persistent_backing_attach_m4(d, bk);
+                        }
                         enif_keep_resource(d);
                         b->dev = d;
                         b->backing = bk;
@@ -590,6 +593,9 @@ static void dfm_gpu_exec_job(
                     atomic_fetch_sub_explicit(&d->live_bytes, ab, memory_order_relaxed);
                     reply_val = make_error_binary(reply_env, "out of memory");
                 } else {
+                    if (is_persistent) {
+                        dfm_persistent_backing_attach_m4(d, bk);
+                    }
                     enif_keep_resource(d);
                     b->dev = d;
                     b->backing = bk;

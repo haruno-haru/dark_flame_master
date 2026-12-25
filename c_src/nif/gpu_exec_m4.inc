@@ -20,13 +20,14 @@ static void retire_or_quarantine_inflight_buf_m4(
     }
 }
 
-static int dfm_m4_bind_owned_region(
+static int dfm_m4_bind_owned_region_ex(
     DfmGpuDevice *d,
     void *host_mem,
     DfmMetalSlab *slab,
     int64_t alloc_bytes,
     int64_t host_cap_override,
     int64_t logical_len,
+    int is_persistent,
     void **io_m4_buf,
     DfmM4BufBinding *out_bind
 ) {
@@ -69,7 +70,14 @@ static int dfm_m4_bind_owned_region(
     }
     if (*io_m4_buf == NULL) {
         void *wrapped = dfm_m4_call_wrap_host(d->m4_ctx, host_mem, (size_t)cap_i);
-        *io_m4_buf = wrapped ? wrapped : DFM_M4_NOWRAP;
+        if (wrapped != NULL) {
+            *io_m4_buf = wrapped;
+            if (is_persistent) {
+                dfm_m4_call_residency_add(d->m4_ctx, wrapped);
+            }
+        } else {
+            *io_m4_buf = DFM_M4_NOWRAP;
+        }
     }
     if (*io_m4_buf == DFM_M4_NOWRAP) {
         return 0;
@@ -80,6 +88,21 @@ static int dfm_m4_bind_owned_region(
     out_bind->mtl_cap = (uint64_t)cap_i;
     out_bind->supported = 1u;
     return 1;
+}
+
+static int dfm_m4_bind_owned_region(
+    DfmGpuDevice *d,
+    void *host_mem,
+    DfmMetalSlab *slab,
+    int64_t alloc_bytes,
+    int64_t host_cap_override,
+    int64_t logical_len,
+    void **io_m4_buf,
+    DfmM4BufBinding *out_bind
+) {
+    return dfm_m4_bind_owned_region_ex(
+        d, host_mem, slab, alloc_bytes, host_cap_override, logical_len, 0, io_m4_buf, out_bind
+    );
 }
 
 static uint64_t acquire_buf_or_shrink_m4_scratch(
@@ -323,10 +346,12 @@ static void dfm_gpu_exec_metal4_job(
                 in_binds[i].supported = 1u;
                 continue;
             }
-            if (!dfm_m4_bind_owned_region(
+            if (!dfm_m4_bind_owned_region_ex(
                     d, pinned_ins[i]->host_mem, pinned_ins[i]->slab,
                     pinned_ins[i]->alloc_bytes, pinned_ins[i]->host_cap,
-                    in_bufs[i]->nbytes, &pinned_ins[i]->m4_buf, &in_binds[i])) {
+                    in_bufs[i]->nbytes,
+                    (pinned_ins[i]->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u,
+                    &pinned_ins[i]->m4_buf, &in_binds[i])) {
                 pre_encode_err = DFM_M4_E_UNSUPPORTED;
                 alloc_ok = 0;
                 break;

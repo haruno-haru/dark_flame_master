@@ -45,6 +45,15 @@
 #define DFM_M4_MAX_DISPATCHES_PER_CB 512u
 #define DFM_M4_HAZARD_CAP            256u
 #define DFM_M4_APPLE10_FAMILY        ((MTLGPUFamily)1010)
+#define DFM_M4_RESIDENCY_HEARTBEAT_NS 100000000ULL /* 100 ms */
+
+typedef struct DfmM4Residency {
+    void *set;                                      /* CFBridgingRetain(id<MTLResidencySet>) */
+    pthread_mutex_t lock;
+    _Atomic int dirty;
+    _Atomic uint64_t count;
+    _Atomic uint64_t last_renew_ns;
+} DfmM4Residency;
 
 
 #define DFM_M4_VALIDATE_INCLUDED 1
@@ -495,6 +504,8 @@ void dfm_m4_global_info(const DfmM4Counters *counters, DfmM4Info *out_info) {
         out_info->jit_live_kernels = atomic_load_explicit(&counters->jit_live_kernels, memory_order_relaxed);
         out_info->concurrent_exec_count = atomic_load_explicit(&counters->concurrent_exec_count, memory_order_relaxed);
         out_info->concurrent_barrier_count = atomic_load_explicit(&counters->concurrent_barrier_count, memory_order_relaxed);
+        out_info->residency_count = atomic_load_explicit(&counters->residency_count, memory_order_relaxed);
+        out_info->residency_renewals = atomic_load_explicit(&counters->residency_renewals, memory_order_relaxed);
     }
     snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", g_m4_probe_dev_name);
     snprintf(out_info->gpu_arch, sizeof(out_info->gpu_arch), "%s", g_m4_probe_gpu_arch);
@@ -970,6 +981,30 @@ DfmM4Ctx *dfm_m4_ctx_create(
         }
 
         dfm_m4_run_lane_self_test(ctx, dev);
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor *rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.initialCapacity = 256u;
+            NSError *rerr = nil;
+            id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
+            if (rset != nil) {
+                DfmM4Residency *res = (DfmM4Residency *)calloc(1, sizeof(DfmM4Residency));
+                if (res != NULL) {
+                    if (pthread_mutex_init(&res->lock, NULL) == 0) {
+                        [rset requestResidency];
+                        res->set = (void *)CFBridgingRetain(rset);
+                        atomic_init(&res->dirty, 0);
+                        atomic_init(&res->count, 0u);
+                        atomic_init(&res->last_renew_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+                        ctx->residency = res;
+                        if (ctx->counters) {
+                            atomic_store_explicit(&ctx->counters->residency_count, 0u, memory_order_relaxed);
+                        }
+                    } else {
+                        free(res);
+                    }
+                }
+            }
+        }
         if (err_reason && err_reason_cap > 0) {
             const char *st_msg = "ready";
             if (!ctx->staged_w4_ok && !ctx->prefill_nax_ok) {
@@ -1421,6 +1456,24 @@ int32_t dfm_m4_jit_compile(
 void dfm_m4_ctx_destroy(DfmM4Ctx *ctx) {
     if (!ctx) return;
     @autoreleasepool {
+        if (ctx->residency != NULL) {
+            DfmM4Residency *r = (DfmM4Residency *)ctx->residency;
+            ctx->residency = NULL;
+            if (@available(macOS 15.0, *)) {
+                if (r->set != NULL) {
+                    __unsafe_unretained id<MTLResidencySet> rset =
+                        (__bridge id<MTLResidencySet>)r->set;
+                    [rset endResidency];
+                    CFRelease(r->set);
+                    r->set = NULL;
+                }
+            }
+            if (ctx->counters) {
+                atomic_store_explicit(&ctx->counters->residency_count, 0u, memory_order_relaxed);
+            }
+            pthread_mutex_destroy(&r->lock);
+            free(r);
+        }
         for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
             if (ctx->psos[i] != NULL) {
                 CFRelease(ctx->psos[i]);
@@ -1469,6 +1522,107 @@ void dfm_m4_unwrap_buf(void *mtl_buf) {
     }
 }
 
+void dfm_m4_residency_add(DfmM4Ctx *ctx, void *mtl_buf) {
+    if (!ctx || !ctx->residency || mtl_buf == NULL || mtl_buf == DFM_M4_NOWRAP) {
+        return;
+    }
+    DfmM4Residency *r = (DfmM4Residency *)ctx->residency;
+    if (@available(macOS 15.0, *)) {
+        pthread_mutex_lock(&r->lock);
+        if (r->set != NULL) {
+            @autoreleasepool {
+                __unsafe_unretained id<MTLResidencySet> rset =
+                    (__bridge id<MTLResidencySet>)r->set;
+                __unsafe_unretained id<MTLBuffer> buf =
+                    (__bridge id<MTLBuffer>)mtl_buf;
+                [rset addAllocation:buf];
+                uint64_t new_cnt =
+                    atomic_fetch_add_explicit(&r->count, 1u, memory_order_relaxed) + 1u;
+                atomic_store_explicit(&r->dirty, 1, memory_order_release);
+                if (ctx->counters) {
+                    atomic_store_explicit(
+                        &ctx->counters->residency_count, new_cnt, memory_order_relaxed
+                    );
+                }
+            }
+        }
+        pthread_mutex_unlock(&r->lock);
+    }
+}
+
+void dfm_m4_residency_remove(DfmM4Ctx *ctx, void *mtl_buf) {
+    if (!ctx || !ctx->residency || mtl_buf == NULL || mtl_buf == DFM_M4_NOWRAP) {
+        return;
+    }
+    DfmM4Residency *r = (DfmM4Residency *)ctx->residency;
+    if (@available(macOS 15.0, *)) {
+        pthread_mutex_lock(&r->lock);
+        if (r->set != NULL) {
+            @autoreleasepool {
+                __unsafe_unretained id<MTLResidencySet> rset =
+                    (__bridge id<MTLResidencySet>)r->set;
+                __unsafe_unretained id<MTLBuffer> buf =
+                    (__bridge id<MTLBuffer>)mtl_buf;
+                [rset removeAllocation:buf];
+                [rset commit];
+                atomic_store_explicit(&r->dirty, 0, memory_order_release);
+                uint64_t prev = atomic_load_explicit(&r->count, memory_order_relaxed);
+                uint64_t new_cnt = (prev > 0u) ? (prev - 1u) : 0u;
+                atomic_store_explicit(&r->count, new_cnt, memory_order_relaxed);
+                if (ctx->counters) {
+                    atomic_store_explicit(
+                        &ctx->counters->residency_count, new_cnt, memory_order_relaxed
+                    );
+                }
+            }
+        }
+        pthread_mutex_unlock(&r->lock);
+    }
+}
+
+static void dfm_m4_residency_heartbeat(DfmM4Ctx *ctx, uint64_t now_ns) {
+    if (!ctx || !ctx->residency) return;
+    DfmM4Residency *r = (DfmM4Residency *)ctx->residency;
+    int dirty = atomic_load_explicit(&r->dirty, memory_order_acquire);
+    if (!dirty) {
+        uint64_t cnt = atomic_load_explicit(&r->count, memory_order_relaxed);
+        if (cnt == 0u) return;
+        uint64_t last = atomic_load_explicit(&r->last_renew_ns, memory_order_relaxed);
+        if (now_ns >= last && (now_ns - last) < DFM_M4_RESIDENCY_HEARTBEAT_NS) {
+            return;
+        }
+    }
+    if (@available(macOS 15.0, *)) {
+        pthread_mutex_lock(&r->lock);
+        if (r->set != NULL) {
+            int cur_dirty = atomic_load_explicit(&r->dirty, memory_order_relaxed);
+            uint64_t cur_cnt = atomic_load_explicit(&r->count, memory_order_relaxed);
+            uint64_t cur_last = atomic_load_explicit(&r->last_renew_ns, memory_order_relaxed);
+            int expired = (cur_cnt > 0u &&
+                           (now_ns < cur_last ||
+                            (now_ns - cur_last) >= DFM_M4_RESIDENCY_HEARTBEAT_NS));
+            if (cur_dirty || expired) {
+                @autoreleasepool {
+                    __unsafe_unretained id<MTLResidencySet> rset =
+                        (__bridge id<MTLResidencySet>)r->set;
+                    if (cur_dirty) {
+                        [rset commit];
+                        atomic_store_explicit(&r->dirty, 0, memory_order_release);
+                    }
+                    [rset requestResidency];
+                    atomic_store_explicit(&r->last_renew_ns, now_ns, memory_order_relaxed);
+                    if (ctx->counters) {
+                        atomic_fetch_add_explicit(
+                            &ctx->counters->residency_renewals, 1u, memory_order_relaxed
+                        );
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&r->lock);
+    }
+}
+
 void *dfm_m4_alloc_buf(DfmM4Ctx *ctx, size_t length) {
     if (!ctx || !ctx->device || length == 0) {
         return NULL;
@@ -1497,6 +1651,18 @@ DfmM4Stream *dfm_m4_stream_create(DfmM4Ctx *ctx) {
         DfmM4Stream *st = (DfmM4Stream *)calloc(1, sizeof(DfmM4Stream));
         if (!st) {
             return NULL;
+        }
+        if (ctx->residency != NULL) {
+            if (@available(macOS 15.0, *)) {
+                DfmM4Residency *r = (DfmM4Residency *)ctx->residency;
+                pthread_mutex_lock(&r->lock);
+                if (r->set != NULL) {
+                    __unsafe_unretained id<MTLResidencySet> rset =
+                        (__bridge id<MTLResidencySet>)r->set;
+                    [q addResidencySet:rset];
+                }
+                pthread_mutex_unlock(&r->lock);
+            }
         }
         st->ctx = ctx;
         st->queue = (void *)CFBridgingRetain(q);
@@ -1691,6 +1857,23 @@ int32_t dfm_m4_stream_reset(DfmM4Stream *st, uint64_t reset_seq) {
         if (new_q == nil) {
             return DFM_M4_E_ENCODE;
         }
+        if (st->ctx->residency != NULL) {
+            if (@available(macOS 15.0, *)) {
+                DfmM4Residency *r = (DfmM4Residency *)st->ctx->residency;
+                pthread_mutex_lock(&r->lock);
+                if (r->set != NULL) {
+                    __unsafe_unretained id<MTLResidencySet> rset =
+                        (__bridge id<MTLResidencySet>)r->set;
+                    [new_q addResidencySet:rset];
+                    if (st->queue != NULL) {
+                        __unsafe_unretained id<MTLCommandQueue> old_q =
+                            (__bridge id<MTLCommandQueue>)st->queue;
+                        [old_q removeResidencySet:rset];
+                    }
+                }
+                pthread_mutex_unlock(&r->lock);
+            }
+        }
         if (st->queue != NULL) {
             CFRelease(st->queue);
         }
@@ -1717,6 +1900,20 @@ void dfm_m4_stream_destroy(DfmM4Stream *st) {
             }
         }
         if (st->queue != NULL) {
+            if (st->ctx != NULL && st->ctx->residency != NULL) {
+                if (@available(macOS 15.0, *)) {
+                    DfmM4Residency *r = (DfmM4Residency *)st->ctx->residency;
+                    pthread_mutex_lock(&r->lock);
+                    if (r->set != NULL) {
+                        __unsafe_unretained id<MTLCommandQueue> q =
+                            (__bridge id<MTLCommandQueue>)st->queue;
+                        __unsafe_unretained id<MTLResidencySet> rset =
+                            (__bridge id<MTLResidencySet>)r->set;
+                        [q removeResidencySet:rset];
+                    }
+                    pthread_mutex_unlock(&r->lock);
+                }
+            }
             CFRelease(st->queue);
             st->queue = NULL;
         }
@@ -1830,6 +2027,8 @@ int32_t dfm_m4_stream_exec(
             if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
             return DFM_M4_OK;
         }
+
+        dfm_m4_residency_heartbeat(ctx, enc_t0);
 
         if (st->open_cb != NULL &&
             st->open_dispatches > 0 &&

@@ -85,6 +85,7 @@ struct DfmM4Ctx {
     uint32_t max_tg_threads[DFM_M4_KERNEL_COUNT];
     uint64_t metallib_bytes;
     DfmM4Counters *counters;                        /* Borrowed from DfmRtState (NULL if standalone) */
+    void *residency;                                /* Bridge-private residency set state (NULL if unavailable) */
     int fast_nax_ok;
     int staged_w4_ok;
     int prefill_nax_ok;

@@ -4636,4 +4636,66 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
       end
     end
   end
+
+  describe "MTLResidencySet persistent-weight lifecycle and heartbeat telemetry" do
+    @tag :gpu
+    test "attaches persistent weights, ticks heartbeat after 100ms, and removes on deallocate" do
+      if metal4_test_enabled?() do
+        require_metal4!()
+        :ok = GPU.sync()
+        info0 = GPU.metal4_bridge_info()
+        assert is_integer(info0.residency_count) and is_integer(info0.residency_renewals)
+
+        dir =
+          Path.join(
+            System.tmp_dir!(),
+            "dfm_residency_test_#{System.unique_integer([:positive, :monotonic])}"
+          )
+
+        File.mkdir_p!(dir)
+        on_exit(fn -> File.rm_rf!(dir) end)
+
+        n = 4096
+        w_path = Path.join(dir, "pw.bin")
+        w_bin = for i <- 0..(n - 1), into: <<>>, do: <<rem(i, 19) * 0.25::float-32-native>>
+        File.write!(w_path, w_bin)
+
+        t_w =
+          GPU.from_file_ranges!(:f32, {n}, [{w_path, 0, 0, byte_size(w_bin)}],
+            alloc_mode: :persistent_weight
+          )
+
+        # Persistent weight attaches immediately; :default buffer must not enter residency set.
+        info_pw = GPU.metal4_bridge_info()
+        assert info_pw.residency_count == info0.residency_count + 1
+
+        {:ok, def_ref} = GPU.from_binary(w_bin, alloc_mode: :default)
+        assert GPU.metal4_bridge_info().residency_count == info_pw.residency_count
+        :ok = GPU.deallocate(def_ref)
+
+        x_gpu = Nx.broadcast(Nx.tensor(1.0, type: :f32), {n}) |> to_gpu()
+        f = compile_m4(fn a, b -> Nx.add(a, b) end, [t_w, x_gpu])
+
+        # First Metal 4 dispatch commits dirty residency set and renews residency.
+        out1 = f.(t_w, x_gpu)
+        info_d1 = GPU.metal4_bridge_info()
+        assert info_d1.residency_renewals > info_pw.residency_renewals
+
+        # Immediate second dispatch (< 100 ms) takes lock-free fast path without renewal.
+        out2 = f.(t_w, x_gpu)
+        info_d2 = GPU.metal4_bridge_info()
+        assert info_d2.residency_renewals == info_d1.residency_renewals
+
+        # Dispatch after > 100 ms idle window triggers periodic residency heartbeat renewal.
+        Process.sleep(115)
+        out3 = f.(t_w, x_gpu)
+        info_d3 = GPU.metal4_bridge_info()
+        assert info_d3.residency_renewals > info_d2.residency_renewals
+
+        Enum.each([out1, out2, out3, x_gpu, t_w], &Nx.backend_deallocate/1)
+        :ok = GPU.sync()
+        assert GPU.metal4_bridge_info().residency_count == info0.residency_count
+      end
+    end
+  end
 end

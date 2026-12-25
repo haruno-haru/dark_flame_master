@@ -593,7 +593,7 @@ static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
  * DfmMetalSlab, DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  19u
+#define DFM_NIF_STATE_ABI  20u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -750,8 +750,8 @@ typedef struct {
     DfmRtState *rt;
 } DfmNifPriv;
 
-/* Compile-time ABI v19 layout & constant pins (portable across LP64 targets). */
-_Static_assert(DFM_NIF_STATE_ABI == 19u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
+/* Compile-time ABI v20 layout & constant pins (portable across LP64 targets). */
+_Static_assert(DFM_NIF_STATE_ABI == 20u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
 _Static_assert(DFM_MAX_STREAMS == 8, "DFM_MAX_STREAMS changes DfmGpuDevice/Backing/Kernel ABI");
 _Static_assert(DFM_DEFERRED_INLINE_CAP == 16, "DFM_DEFERRED_INLINE_CAP changes DfmGpuDevice ABI");
 _Static_assert(DFM_POOL_WAKE_SLOTS == 64, "DFM_POOL_WAKE_SLOTS changes DfmCpuPool ABI");
@@ -785,9 +785,11 @@ _Static_assert(offsetof(DfmRtState, locked) < offsetof(DfmRtState, tainted), "Df
 _Static_assert(offsetof(DfmRtState, gpu_ctx_cap) < offsetof(DfmRtState, gpu_atexit_registered), "DfmRtState atexit ordering changed");
 _Static_assert(offsetof(DfmRtState, cpu_pool) < offsetof(DfmRtState, trampoline_pool), "DfmRtState pool ordering changed");
 _Static_assert(offsetof(DfmRtState, trampoline_pool) < offsetof(DfmRtState, m4_counters), "DfmRtState m4 ordering changed");
-_Static_assert(sizeof(DfmM4Counters) == 136, "DfmM4Counters ABI size mismatch");
+_Static_assert(sizeof(DfmM4Counters) == 152, "DfmM4Counters ABI size mismatch");
 _Static_assert(offsetof(DfmM4Counters, concurrent_exec_count) == 120, "DfmM4Counters.concurrent_exec_count offset mismatch");
 _Static_assert(offsetof(DfmM4Counters, concurrent_barrier_count) == 128, "DfmM4Counters.concurrent_barrier_count offset mismatch");
+_Static_assert(offsetof(DfmM4Counters, residency_count) == 136, "DfmM4Counters.residency_count offset mismatch");
+_Static_assert(offsetof(DfmM4Counters, residency_renewals) == 144, "DfmM4Counters.residency_renewals offset mismatch");
 _Static_assert(
     offsetof(DfmRtState, m4_ctx_state) ==
         offsetof(DfmRtState, m4_counters) + sizeof(DfmM4Counters),

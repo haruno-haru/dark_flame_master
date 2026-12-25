@@ -306,6 +306,8 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_jit_live_kernels = enif_make_atom(env, "jit_live_kernels");
     g_atoms.k_concurrent_exec_count = enif_make_atom(env, "concurrent_exec_count");
     g_atoms.k_concurrent_barrier_count = enif_make_atom(env, "concurrent_barrier_count");
+    g_atoms.k_residency_count = enif_make_atom(env, "residency_count");
+    g_atoms.k_residency_renewals = enif_make_atom(env, "residency_renewals");
     g_atoms.k_gpu_arch = enif_make_atom(env, "gpu_arch");
     g_atoms.k_os_build = enif_make_atom(env, "os_build");
     g_atoms.k_registry_id = enif_make_atom(env, "registry_id");

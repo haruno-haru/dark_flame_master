@@ -301,6 +301,9 @@ static int32_t drain_retired_stream_ex(DfmGpuStream *s, int force_sync, DfmDlpac
                     void *m4b = b->m4_buf;
                     b->m4_buf = NULL;
                     if ((b->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u) {
+                        if (m4b != NULL && m4b != DFM_M4_NOWRAP && d->m4_ctx != NULL) {
+                            dfm_m4_call_residency_remove(d->m4_ctx, m4b);
+                        }
                         destroy_raw_buf_unlocked_m4(d, b->buf_addr, b->host_mem, b->slab, ab, m4b);
                         atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
                     } else {
@@ -1246,4 +1249,24 @@ static void commit_backing_telemetry(DfmGpuDevice *d, int64_t alloc_bytes) {
     int64_t now_live = atomic_fetch_add_explicit(&d->live_bytes, alloc_bytes, memory_order_relaxed) + alloc_bytes;
     update_peak_bytes(d, now_live);
     atomic_fetch_add_explicit(&d->alloc_seq, 1, memory_order_relaxed);
+}
+
+/*
+ * Eagerly wraps a persistent weight backing in Metal 4 and registers it in the
+ * device MTLResidencySet (must run on the GPU stream worker outside all locks).
+ */
+static void dfm_persistent_backing_attach_m4(DfmGpuDevice *d, DfmGpuBacking *bk) {
+    if (!d || !bk || d->m4_ctx == NULL) return;
+    if (bk->origin != DFM_BACKING_OWNED || bk->slab != NULL || bk->host_mem == NULL) return;
+    if ((bk->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) == 0u) return;
+    if (bk->m4_buf != NULL) return;
+    int64_t cap_i = (bk->host_cap > 0) ? bk->host_cap : align_up_i64(bk->alloc_bytes, d->page_size);
+    if (cap_i <= 0 || cap_i == INT64_MAX) return;
+    void *wrapped = dfm_m4_call_wrap_host(d->m4_ctx, bk->host_mem, (size_t)cap_i);
+    if (wrapped != NULL) {
+        bk->m4_buf = wrapped;
+        dfm_m4_call_residency_add(d->m4_ctx, wrapped);
+    } else {
+        bk->m4_buf = DFM_M4_NOWRAP;
+    }
 }

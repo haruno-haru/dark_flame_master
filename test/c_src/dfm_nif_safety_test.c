@@ -1922,8 +1922,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-19 atexit registration state + on_upgrade ABI gating (reject ABI 11..18, accept ABI 19). */
-    assert(DFM_NIF_STATE_ABI == 19u);
+    /* Subtest 5D: ABI-20 atexit registration state + on_upgrade ABI gating (reject ABI 11..19, accept ABI 20). */
+    assert(DFM_NIF_STATE_ABI == 20u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
@@ -1967,6 +1967,11 @@ static void test_teardown_and_atexit_drain_safety(void) {
         void *old_ptr18_old = &old_abi18_old;
         int upg18_old = on_upgrade(uenv, &new_priv, &old_ptr18_old, 0);
         assert(upg18_old != 0);
+
+        DfmNifPriv old_abi19_old = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 19u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr19_old = &old_abi19_old;
+        int upg19_old = on_upgrade(uenv, &new_priv, &old_ptr19_old, 0);
+        assert(upg19_old != 0);
 
         DfmNifPriv old_abi_cur = {
             .magic = DFM_NIF_PRIV_MAGIC,
@@ -2964,6 +2969,9 @@ static void test_dlpack_claiming_strided_cpu_isolation(void) {
 
 static _Atomic uint64_t g_m4_wraps = 0;
 static _Atomic uint64_t g_m4_unwraps = 0;
+static _Atomic uint64_t g_m4_residency_adds = 0;
+static _Atomic uint64_t g_m4_residency_removes = 0;
+static _Atomic uint64_t g_m4_residency_remove_unwraps_seen = 0;
 static _Atomic uint64_t g_m4_execs = 0;
 static _Atomic uint64_t g_m4_flushes = 0;
 static _Atomic uint64_t g_m4_waits = 0;
@@ -3138,6 +3146,28 @@ static void mock_m4_unwrap_buf(void *buf) {
         free(buf);
     }
 }
+static void mock_m4_residency_add(DfmM4Ctx *ctx, void *buf) {
+    (void)ctx;
+    assert(buf != NULL && buf != DFM_M4_NOWRAP);
+    volatile uint8_t probe = *(const volatile uint8_t *)buf;
+    (void)probe;
+    atomic_fetch_add_explicit(&g_m4_residency_adds, 1, memory_order_release);
+    atomic_fetch_add_explicit(&get_rt()->m4_counters.residency_count, 1, memory_order_relaxed);
+}
+static void mock_m4_residency_remove(DfmM4Ctx *ctx, void *buf) {
+    (void)ctx;
+    assert(buf != NULL && buf != DFM_M4_NOWRAP);
+    /* Dereference under ASan to prove residency_remove ALWAYS runs BEFORE unwrap_buf/free. */
+    volatile uint8_t probe = *(const volatile uint8_t *)buf;
+    (void)probe;
+    atomic_store_explicit(
+        &g_m4_residency_remove_unwraps_seen,
+        atomic_load_explicit(&g_m4_unwraps, memory_order_acquire),
+        memory_order_release
+    );
+    atomic_fetch_add_explicit(&g_m4_residency_removes, 1, memory_order_release);
+    atomic_fetch_sub_explicit(&get_rt()->m4_counters.residency_count, 1, memory_order_relaxed);
+}
 static void *mock_m4_alloc_buf(DfmM4Ctx *ctx, size_t len) {
     (void)ctx; (void)len;
     atomic_fetch_add_explicit(&g_m4_wraps, 1, memory_order_relaxed);
@@ -3310,6 +3340,9 @@ static void mock_m4_record_queue_switch(void) {
 static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
     atomic_store_explicit(&g_m4_wraps, 0, memory_order_relaxed);
     atomic_store_explicit(&g_m4_unwraps, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_residency_adds, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_residency_removes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_residency_remove_unwraps_seen, 0, memory_order_relaxed);
     atomic_store_explicit(&g_m4_execs, 0, memory_order_relaxed);
     atomic_store_explicit(&g_m4_flushes, 0, memory_order_relaxed);
     atomic_store_explicit(&g_m4_waits, 0, memory_order_relaxed);
@@ -3344,6 +3377,8 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
     g_dfm_m4_test_ops.ctx_prefill_nax_ok = mock_m4_ctx_fast_nax_ok;
     g_dfm_m4_test_ops.wrap_host = mock_m4_wrap_host;
     g_dfm_m4_test_ops.unwrap_buf = mock_m4_unwrap_buf;
+    g_dfm_m4_test_ops.residency_add = mock_m4_residency_add;
+    g_dfm_m4_test_ops.residency_remove = mock_m4_residency_remove;
     g_dfm_m4_test_ops.alloc_buf = mock_m4_alloc_buf;
     g_dfm_m4_test_ops.stream_create = mock_m4_stream_create;
     g_dfm_m4_test_ops.stream_destroy = mock_m4_stream_destroy;
@@ -3781,6 +3816,47 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         /* Balance the earlier accounting pre-add on d. */
         atomic_fetch_sub_explicit(&d->inflight_upload_bytes, 4096, memory_order_relaxed);
         atomic_fetch_sub_explicit(&d->total_tracked_bytes, 4096, memory_order_release);
+    }
+
+    /* 8I: Persistent weight eagerly attaches to residency set and detaches strictly BEFORE unwrap_buf. */
+    {
+        DfmGpuDevice *d_res = make_mock_device(/*pinned=*/0, /*max_streams=*/1);
+        d_res->m4_ctx = dfm_m4_call_ctx_create(d_res->device_name, &get_rt()->m4_counters, m4_reason, sizeof(m4_reason));
+        assert(d_res->m4_ctx != NULL);
+        uint64_t adds0 = atomic_load_explicit(&g_m4_residency_adds, memory_order_acquire);
+        uint64_t rems0 = atomic_load_explicit(&g_m4_residency_removes, memory_order_acquire);
+        uint64_t unwraps0 = atomic_load_explicit(&g_m4_unwraps, memory_order_acquire);
+
+        unsigned char pw_data[4096];
+        memset(pw_data, 0x7A, sizeof(pw_data));
+        ERL_NIF_TERM pw_bin = make_test_bin_bytes(env, pw_data, sizeof(pw_data));
+        ERL_NIF_TERM res_dev_t = enif_make_resource(env, d_res);
+
+        /* :default allocation MUST NOT register in persistent-weight residency set. */
+        ERL_NIF_TERM def_argv[3] = { res_dev_t, pw_bin, mock_term(&g_mock_ref_node) };
+        ERL_NIF_TERM def_rep = nif_gpu_from_binary_async(env, 3, def_argv);
+        int a0 = 0;
+        const ERL_NIF_TERM *e0 = NULL;
+        assert(enif_get_tuple(env, def_rep, &a0, &e0) && a0 == 2 && enif_is_identical(e0[0], g_atoms.ok));
+        assert(atomic_load_explicit(&g_m4_residency_adds, memory_order_acquire) == adds0);
+        ERL_NIF_TERM da_def[1] = { e0[1] };
+        assert(enif_is_identical(nif_gpu_deallocate(env, 1, da_def), g_atoms.ok));
+        (void)drain_retired_stream_ex(d_res->streams[0], 0, NULL);
+
+        /* :persistent_weight allocation attaches eagerly and detaches BEFORE unwrap on deallocate+drain. */
+        ERL_NIF_TERM pw_rep = nif_gpu_from_binary_persistent_async(env, 3, def_argv);
+        assert(enif_get_tuple(env, pw_rep, &a0, &e0) && a0 == 2 && enif_is_identical(e0[0], g_atoms.ok));
+        assert(atomic_load_explicit(&g_m4_residency_adds, memory_order_acquire) == adds0 + 1u);
+        assert(atomic_load_explicit(&g_m4_residency_removes, memory_order_acquire) == rems0);
+        uint64_t unwraps_pre_drain = atomic_load_explicit(&g_m4_unwraps, memory_order_acquire);
+        ERL_NIF_TERM da_pw[1] = { e0[1] };
+        assert(enif_is_identical(nif_gpu_deallocate(env, 1, da_pw), g_atoms.ok));
+        (void)drain_retired_stream_ex(d_res->streams[0], 0, NULL);
+        assert(atomic_load_explicit(&g_m4_residency_removes, memory_order_acquire) == rems0 + 1u);
+        assert(atomic_load_explicit(&g_m4_residency_remove_unwraps_seen, memory_order_acquire) == unwraps_pre_drain);
+        assert(atomic_load_explicit(&g_m4_unwraps, memory_order_acquire) == unwraps_pre_drain + 1u);
+        (void)unwraps0;
+        destroy_mock_device(d_res);
     }
 
     enif_free_env(env);
@@ -4855,6 +4931,8 @@ static void test_metal4_jit_compile_and_lifecycle_safety(void) {
     g_dfm_m4_test_ops.jit_release = mock_m4_jit_release;
     g_dfm_m4_test_ops.wrap_host = mock_m4_wrap_host;
     g_dfm_m4_test_ops.unwrap_buf = mock_m4_unwrap_buf;
+    g_dfm_m4_test_ops.residency_add = mock_m4_residency_add;
+    g_dfm_m4_test_ops.residency_remove = mock_m4_residency_remove;
     g_dfm_m4_test_ops.alloc_buf = mock_m4_alloc_buf;
     g_dfm_m4_test_ops.stream_create = mock_m4_stream_create;
     g_dfm_m4_test_ops.stream_destroy = mock_m4_stream_destroy;

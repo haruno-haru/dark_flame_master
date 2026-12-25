@@ -44,6 +44,8 @@ typedef struct {
     void (*jit_release)(void *pso);
     void *(*wrap_host)(DfmM4Ctx *ctx, void *ptr, size_t length);
     void (*unwrap_buf)(void *mtl_buf);
+    void (*residency_add)(DfmM4Ctx *ctx, void *mtl_buf);
+    void (*residency_remove)(DfmM4Ctx *ctx, void *mtl_buf);
     void *(*alloc_buf)(DfmM4Ctx *ctx, size_t length);
     DfmM4Stream *(*stream_create)(DfmM4Ctx *ctx);
     void (*stream_destroy)(DfmM4Stream *stream);
@@ -99,6 +101,8 @@ static void dfm_m4_call_global_info(const DfmM4Counters *counters, DfmM4Info *ou
         out->jit_live_kernels = atomic_load_explicit(&counters->jit_live_kernels, memory_order_relaxed);
         out->concurrent_exec_count = atomic_load_explicit(&counters->concurrent_exec_count, memory_order_relaxed);
         out->concurrent_barrier_count = atomic_load_explicit(&counters->concurrent_barrier_count, memory_order_relaxed);
+        out->residency_count = atomic_load_explicit(&counters->residency_count, memory_order_relaxed);
+        out->residency_renewals = atomic_load_explicit(&counters->residency_renewals, memory_order_relaxed);
     }
     snprintf(out->reason, sizeof(out->reason), "test harness");
     if (g_dfm_m4_test_ops.global_info) g_dfm_m4_test_ops.global_info(counters, out);
@@ -193,6 +197,16 @@ static void *dfm_m4_call_wrap_host(DfmM4Ctx *ctx, void *ptr, size_t len) {
 static void dfm_m4_call_unwrap_buf(void *buf) {
     if (buf && buf != DFM_M4_NOWRAP && g_dfm_m4_test_ops.unwrap_buf) g_dfm_m4_test_ops.unwrap_buf(buf);
 }
+static void dfm_m4_call_residency_add(DfmM4Ctx *ctx, void *buf) {
+    if (ctx && buf && buf != DFM_M4_NOWRAP && g_dfm_m4_test_ops.residency_add) {
+        g_dfm_m4_test_ops.residency_add(ctx, buf);
+    }
+}
+static void dfm_m4_call_residency_remove(DfmM4Ctx *ctx, void *buf) {
+    if (ctx && buf && buf != DFM_M4_NOWRAP && g_dfm_m4_test_ops.residency_remove) {
+        g_dfm_m4_test_ops.residency_remove(ctx, buf);
+    }
+}
 static void *dfm_m4_call_alloc_buf(DfmM4Ctx *ctx, size_t len) {
     return g_dfm_m4_test_ops.alloc_buf ? g_dfm_m4_test_ops.alloc_buf(ctx, len) : NULL;
 }
@@ -276,6 +290,8 @@ static int32_t dfm_m4_call_stream_reset(DfmM4Stream *st, uint64_t resume_seq) {
 #define dfm_m4_call_jit_release(pso)                    dfm_m4_jit_release(pso)
 #define dfm_m4_call_wrap_host(ctx, ptr, len)            dfm_m4_wrap_host(ctx, ptr, len)
 #define dfm_m4_call_unwrap_buf(buf)                     dfm_m4_unwrap_buf(buf)
+#define dfm_m4_call_residency_add(ctx, buf)             dfm_m4_residency_add(ctx, buf)
+#define dfm_m4_call_residency_remove(ctx, buf)          dfm_m4_residency_remove(ctx, buf)
 #define dfm_m4_call_alloc_buf(ctx, len)                 dfm_m4_alloc_buf(ctx, len)
 #define dfm_m4_call_stream_create(ctx)                  dfm_m4_stream_create(ctx)
 #define dfm_m4_call_stream_destroy(st)                  dfm_m4_stream_destroy(st)
@@ -309,6 +325,8 @@ static inline void dfm_m4_call_global_info(const DfmM4Counters *counters, DfmM4I
         out->jit_live_kernels = atomic_load_explicit(&counters->jit_live_kernels, memory_order_relaxed);
         out->concurrent_exec_count = atomic_load_explicit(&counters->concurrent_exec_count, memory_order_relaxed);
         out->concurrent_barrier_count = atomic_load_explicit(&counters->concurrent_barrier_count, memory_order_relaxed);
+        out->residency_count = atomic_load_explicit(&counters->residency_count, memory_order_relaxed);
+        out->residency_renewals = atomic_load_explicit(&counters->residency_renewals, memory_order_relaxed);
     }
     snprintf(out->reason, sizeof(out->reason), "not compiled");
 }
@@ -360,6 +378,8 @@ static inline int32_t dfm_m4_call_jit_compile(
 static inline void dfm_m4_call_jit_release(void *pso) { (void)pso; }
 static inline void *dfm_m4_call_wrap_host(DfmM4Ctx *c, void *p, size_t l) { (void)c; (void)p; (void)l; return NULL; }
 static inline void dfm_m4_call_unwrap_buf(void *b) { (void)b; }
+static inline void dfm_m4_call_residency_add(DfmM4Ctx *c, void *b) { (void)c; (void)b; }
+static inline void dfm_m4_call_residency_remove(DfmM4Ctx *c, void *b) { (void)c; (void)b; }
 static inline void *dfm_m4_call_alloc_buf(DfmM4Ctx *c, size_t l) { (void)c; (void)l; return NULL; }
 static inline DfmM4Stream *dfm_m4_call_stream_create(DfmM4Ctx *c) { (void)c; return NULL; }
 static inline void dfm_m4_call_stream_destroy(DfmM4Stream *s) { (void)s; }

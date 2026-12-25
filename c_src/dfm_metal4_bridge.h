@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            14u
+#define DFM_M4_BRIDGE_ABI            15u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -413,6 +413,8 @@ typedef struct {
     _Atomic uint64_t jit_live_kernels;
     _Atomic uint64_t concurrent_exec_count;
     _Atomic uint64_t concurrent_barrier_count;
+    _Atomic uint64_t residency_count;
+    _Atomic uint64_t residency_renewals;
 } DfmM4Counters;
 #else
 typedef struct DfmM4Counters DfmM4Counters;
@@ -452,6 +454,8 @@ typedef struct {
     uint64_t jit_live_kernels;
     uint64_t concurrent_exec_count;
     uint64_t concurrent_barrier_count;
+    uint64_t residency_count;
+    uint64_t residency_renewals;
     char gpu_arch[64];
     char os_build[32];
     uint64_t registry_id;
@@ -477,7 +481,7 @@ _Static_assert(sizeof(DfmM4Arg) == 24, "DfmM4Arg layout mismatch");
 _Static_assert(sizeof(DfmM4Cmd) == 504, "DfmM4Cmd layout mismatch");
 _Static_assert(sizeof(DfmM4JitArgDesc) == 24, "DfmM4JitArgDesc layout mismatch");
 _Static_assert(sizeof(DfmM4JitKernelDesc) == 360, "DfmM4JitKernelDesc layout mismatch");
-_Static_assert(sizeof(DfmM4Counters) == 136, "DfmM4Counters layout mismatch");
+_Static_assert(sizeof(DfmM4Counters) == 152, "DfmM4Counters layout mismatch");
 #endif
 
 /* Query process-wide Metal 4 bridge capability and shared counters. */
@@ -545,6 +549,10 @@ void dfm_m4_jit_release(void *pso);
  */
 void *dfm_m4_wrap_host(DfmM4Ctx *ctx, void *ptr, size_t length);
 void dfm_m4_unwrap_buf(void *mtl_buf);
+
+/* Persistent-weight residency set membership (macOS 15+ MTLResidencySet; no-op if unavailable). */
+void dfm_m4_residency_add(DfmM4Ctx *ctx, void *mtl_buf);
+void dfm_m4_residency_remove(DfmM4Ctx *ctx, void *mtl_buf);
 
 /* Bridge-owned shared buffer allocation for per-stream scratch. */
 void *dfm_m4_alloc_buf(DfmM4Ctx *ctx, size_t length);
