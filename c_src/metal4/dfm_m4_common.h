@@ -610,6 +610,17 @@ struct GatedDeltaNormParams {
     uint pad0;
 };
 
+struct QmmSwigluAuxParams {
+    uint N_main;       /* SwiGLU output width (> 0) */
+    uint N_aux;        /* auxiliary output width (1 <= N_aux <= 16) */
+    uint K;            /* reduction dim (K >= 64, K % 64 == 0) */
+    uint w_rows;       /* total rows in main packed weight matrix */
+    uint gate_off;     /* gate row offset in main weights */
+    uint up_off;       /* up row offset in main weights */
+    uint flags;        /* bit0:silu_on_up, bit1:main_has_bias, bit2:aux_has_bias */
+    uint pad0;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)

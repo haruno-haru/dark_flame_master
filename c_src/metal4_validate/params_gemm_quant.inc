@@ -24,6 +24,7 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
         case M4_FAM_QMM_W4_STAGED64:
         case M4_FAM_QMM_W4_GEMV_G64:
         case M4_FAM_QMM_W4_GEMV_G64X2:
+        case M4_FAM_QMM_W4_GEMV_G64_NARROW:
         case M4_FAM_QMM_W4_GEMV_SHORTK8:
         case M4_FAM_QMM_W4_GEMV_SHORTK16: {
             M4QmmParams p;
@@ -40,10 +41,20 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             if (p.K > 0u && ((p.K % p.group_size) != 0u || (p.K % k_align) != 0u)) {
                 return DFM_M4_E_BOUNDS;
             }
-            if (meta->family == M4_FAM_QMM_W4_GEMV_G64 ||
-                meta->family == M4_FAM_QMM_W4_GEMV_G64X2 ||
-                meta->family == M4_FAM_QMM_W4_GEMV_SHORTK8 ||
-                meta->family == M4_FAM_QMM_W4_GEMV_SHORTK16) {
+            if (meta->family == M4_FAM_QMM_W4_GEMV_G64_NARROW) {
+                uint64_t gx_tot = 0u;
+                if (tg_total != 256u || p.M != 1u || p.N == 0u || p.N > 32u ||
+                    p.K < 256u || p.group_size != 64u || (p.K % 256u) != 0u ||
+                    p.epilogue != 0u || !dfm_m4_mul_u64(p.N, 256u, &gx_tot) ||
+                    gx_tot > UINT32_MAX || cmd->grid[0] != p.N ||
+                    cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                if ((rargs[0].abs_offset & 7u) != 0u) return DFM_M4_E_BOUNDS;
+            } else if (meta->family == M4_FAM_QMM_W4_GEMV_G64 ||
+                       meta->family == M4_FAM_QMM_W4_GEMV_G64X2 ||
+                       meta->family == M4_FAM_QMM_W4_GEMV_SHORTK8 ||
+                       meta->family == M4_FAM_QMM_W4_GEMV_SHORTK16) {
                 uint64_t tg_need = (meta->family == M4_FAM_QMM_W4_GEMV_G64) ? 64u : 128u;
                 uint64_t rpt = 2u;
                 if (meta->family == M4_FAM_QMM_W4_GEMV_SHORTK8) rpt = 16u;
@@ -202,6 +213,56 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             out_read_bytes[3] = s_req;
             full_wmask |= (uint16_t)(1u << 5);
             out_write_bytes[5] = out_req;
+            break;
+        }
+        case M4_FAM_QMM_W4_GEMV_G64_SWIGLU_AUX: {
+            M4QmmSwigluAuxParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (tg_total != 128u || p.N_main == 0u || p.N_aux == 0u || p.N_aux > 16u ||
+                p.K < 64u || (p.K % 64u) != 0u || p.w_rows == 0u ||
+                (p.flags & ~7u) != 0u || p.pad0 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t g_end = 0u, u_end = 0u, gx_need = 0u, gx_tot = 0u;
+            if (!dfm_m4_add_u64(p.gate_off, p.N_main, &g_end) || g_end > p.w_rows ||
+                !dfm_m4_add_u64(p.up_off, p.N_main, &u_end) || u_end > p.w_rows ||
+                !dfm_m4_add_u64(p.N_main, p.N_aux, &gx_need) || gx_need > UINT32_MAX ||
+                !dfm_m4_mul_u64(gx_need, 128u, &gx_tot) || gx_tot > UINT32_MAX ||
+                cmd->grid[0] != gx_need || cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            int main_bias = (p.flags & 2u) != 0u;
+            int aux_bias = (p.flags & 4u) != 0u;
+            uint64_t x_req = 0u, wm_req = 0u, sm_req = 0u, wa_req = 0u, sa_req = 0u;
+            uint64_t om_req = 0u, oa_req = 0u;
+            if (!dfm_m4_mul_u64(p.K, eb, &x_req) || !dfm_m4_need_buf(&rargs[0], x_req, 8u) ||
+                !dfm_m4_mul3_u64(p.w_rows, p.K / 8u, 4u, &wm_req) || !dfm_m4_need_buf(&rargs[1], wm_req, 16u) ||
+                !dfm_m4_mul3_u64(p.w_rows, p.K / 64u, eb, &sm_req) || !dfm_m4_need_buf(&rargs[2], sm_req, eb) ||
+                !dfm_m4_mul3_u64(p.N_aux, p.K / 8u, 4u, &wa_req) || !dfm_m4_need_buf(&rargs[4], wa_req, 16u) ||
+                !dfm_m4_mul3_u64(p.N_aux, p.K / 64u, eb, &sa_req) || !dfm_m4_need_buf(&rargs[5], sa_req, eb) ||
+                !dfm_m4_mul_u64(p.N_main, eb, &om_req) || !dfm_m4_need_buf(&rargs[7], om_req, eb) ||
+                !dfm_m4_mul_u64(p.N_aux, eb, &oa_req) || !dfm_m4_need_buf(&rargs[8], oa_req, eb)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5));
+            out_read_bytes[0] = x_req;
+            out_read_bytes[1] = wm_req;
+            out_read_bytes[2] = sm_req;
+            out_read_bytes[4] = wa_req;
+            out_read_bytes[5] = sa_req;
+            if (main_bias) {
+                if (!dfm_m4_need_buf(&rargs[3], sm_req, eb)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 3);
+                out_read_bytes[3] = sm_req;
+            }
+            if (aux_bias) {
+                if (!dfm_m4_need_buf(&rargs[6], sa_req, eb)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 6);
+                out_read_bytes[6] = sa_req;
+            }
+            full_wmask |= (uint16_t)((1u << 7) | (1u << 8));
+            out_write_bytes[7] = om_req;
+            out_write_bytes[8] = oa_req;
             break;
         }
         case M4_FAM_GEMM: {

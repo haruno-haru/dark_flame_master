@@ -1481,3 +1481,280 @@ kernel void dfm_m4_qmm_w4_gemv_shortk8_gmix_##SFX(                              
 
 DEFINE_W4_GEMV_SHORTK8_GMIX(bf16, bfloat)
 DEFINE_W4_GEMV_SHORTK8_GMIX(f16,  half)
+
+/* =========================================================================
+ * Narrow-N Multi-Simdgroup W4 g64 Decode GEMV (1 TG / row, 8 SGs = 256 lanes)
+ * ========================================================================= */
+
+template <typename T>
+static void dfm_qmm_w4_gemv_g64_narrow_impl(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    device T *out,
+    constant QmmParams &p,
+    threadgroup float *sm_acc,
+    uint tgid_x,
+    uint tid,
+    uint sid,
+    uint lid
+) {
+    uint r0 = tgid_x;
+    if (r0 >= p.N) return;
+
+    uint K = p.K;
+    uint num_groups = K >> 6;
+    uint k_quads = K >> 5;
+    uint k_words = K >> 3;
+    bool has_bias = (p.has_bias != 0u);
+
+    const device uint4 *w4 = reinterpret_cast<const device uint4 *>(w_packed + ulong(r0) * k_words);
+    const device T *s_r = scales + ulong(r0) * num_groups;
+    const device T *b_r = has_bias ? (biases + ulong(r0) * num_groups) : s_r;
+    using Vec4 = vec<T, 4>;
+    const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x);
+
+    float4 acc4 = float4(0.0f);
+    if (has_bias) {
+        for (uint q = tid; q < k_quads; q += 256u) {
+            uint g = q >> 1;
+            uint xb = q << 3;
+            acc4 = dfm_w4_step_aff_exact(
+                w4[q], float(s_r[g]), float(b_r[g]),
+                float4(x4[xb + 0u]), float4(x4[xb + 1u]),
+                float4(x4[xb + 2u]), float4(x4[xb + 3u]),
+                float4(x4[xb + 4u]), float4(x4[xb + 5u]),
+                float4(x4[xb + 6u]), float4(x4[xb + 7u]),
+                acc4
+            );
+        }
+    } else {
+        for (uint q = tid; q < k_quads; q += 256u) {
+            uint g = q >> 1;
+            uint xb = q << 3;
+            acc4 = dfm_w4_step_sym_exact(
+                w4[q], float(s_r[g]),
+                float4(x4[xb + 0u]), float4(x4[xb + 1u]),
+                float4(x4[xb + 2u]), float4(x4[xb + 3u]),
+                float4(x4[xb + 4u]), float4(x4[xb + 5u]),
+                float4(x4[xb + 6u]), float4(x4[xb + 7u]),
+                acc4
+            );
+        }
+    }
+
+    float v = simd_sum((acc4.x + acc4.y) + (acc4.z + acc4.w));
+    if (lid == 0u) sm_acc[sid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sid == 0u && lid == 0u) {
+        float acc = ((sm_acc[0] + sm_acc[1]) + (sm_acc[2] + sm_acc[3])) +
+                    ((sm_acc[4] + sm_acc[5]) + (sm_acc[6] + sm_acc[7]));
+        out[r0] = T(acc);
+    }
+}
+
+#define DEFINE_W4_GEMV_G64_NARROW(SFX, T)                                                 \
+kernel void dfm_m4_qmm_w4_gemv_g64_narrow_##SFX(                                          \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *res [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmParams &p [[buffer(6)]],                                                  \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint tid [[thread_index_in_threadgroup]],                                             \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    (void)res;                                                                            \
+    threadgroup float sm_acc[8];                                                          \
+    dfm_qmm_w4_gemv_g64_narrow_impl<T>(x, w, s, b, out, p, sm_acc, tgid_x, tid, sid, lid); \
+}
+
+DEFINE_W4_GEMV_G64_NARROW(bf16, bfloat)
+DEFINE_W4_GEMV_G64_NARROW(f16,  half)
+
+/* =========================================================================
+ * Fused W4 g64 SwiGLU Decode GEMV + Independent Auxiliary Sibling GEMV
+ * (Shared input x; TGs 0..N_main-1 compute SwiGLU, N_main..N_main+N_aux-1
+ *  compute 1 auxiliary row per TG across all 4 simdgroups)
+ * ========================================================================= */
+
+template <typename T>
+static void dfm_qmm_w4_gemv_g64_swiglu_aux_impl(
+    const device T *x,
+    const device uint *w_main,
+    const device T *s_main,
+    const device T *b_main,
+    const device uint *w_aux,
+    const device T *s_aux,
+    const device T *b_aux,
+    device T *out_main,
+    device T *out_aux,
+    constant QmmSwigluAuxParams &p,
+    threadgroup float *sm_acc,
+    uint tgid_x,
+    uint sid,
+    uint lid
+) {
+    uint K = p.K;
+    uint k_quads = K >> 5;
+    uint num_groups = K >> 6;
+    uint k_words = K >> 3;
+    using Vec4 = vec<T, 4>;
+    const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x);
+
+    if (tgid_x < p.N_main) {
+        uint ji = tgid_x;
+        bool silu_on_up = (p.flags & 1u) != 0u;
+        bool main_bias = (p.flags & 2u) != 0u;
+        uint rg = p.gate_off + ji;
+        uint ru = p.up_off + ji;
+
+        const device uint4 *wg = reinterpret_cast<const device uint4 *>(w_main + ulong(rg) * k_words);
+        const device uint4 *wu = reinterpret_cast<const device uint4 *>(w_main + ulong(ru) * k_words);
+        const device T *sg = s_main + ulong(rg) * num_groups;
+        const device T *su = s_main + ulong(ru) * num_groups;
+        const device T *bg = main_bias ? (b_main + ulong(rg) * num_groups) : sg;
+        const device T *bu = main_bias ? (b_main + ulong(ru) * num_groups) : su;
+
+        float4 ag = float4(0.0f);
+        float4 au = float4(0.0f);
+        if (main_bias) {
+            for (uint q = sid * 32u + lid; q < k_quads; q += 128u) {
+                uint g = q >> 1;
+                uint xb = q << 3;
+                uint4 wdg = wg[q];
+                float scg = float(sg[g]);
+                float big = float(bg[g]);
+                uint4 wdu = wu[q];
+                float scu = float(su[g]);
+                float biu = float(bu[g]);
+                float4 xv0 = float4(x4[xb + 0u]);
+                float4 xv1 = float4(x4[xb + 1u]);
+                float4 xv2 = float4(x4[xb + 2u]);
+                float4 xv3 = float4(x4[xb + 3u]);
+                float4 xv4 = float4(x4[xb + 4u]);
+                float4 xv5 = float4(x4[xb + 5u]);
+                float4 xv6 = float4(x4[xb + 6u]);
+                float4 xv7 = float4(x4[xb + 7u]);
+                ag = dfm_w4_step_aff_exact(wdg, scg, big, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, ag);
+                au = dfm_w4_step_aff_exact(wdu, scu, biu, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, au);
+            }
+        } else {
+            for (uint q = sid * 32u + lid; q < k_quads; q += 128u) {
+                uint g = q >> 1;
+                uint xb = q << 3;
+                uint4 wdg = wg[q];
+                float scg = float(sg[g]);
+                uint4 wdu = wu[q];
+                float scu = float(su[g]);
+                float4 xv0 = float4(x4[xb + 0u]);
+                float4 xv1 = float4(x4[xb + 1u]);
+                float4 xv2 = float4(x4[xb + 2u]);
+                float4 xv3 = float4(x4[xb + 3u]);
+                float4 xv4 = float4(x4[xb + 4u]);
+                float4 xv5 = float4(x4[xb + 5u]);
+                float4 xv6 = float4(x4[xb + 6u]);
+                float4 xv7 = float4(x4[xb + 7u]);
+                ag = dfm_w4_step_sym_exact(wdg, scg, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, ag);
+                au = dfm_w4_step_sym_exact(wdu, scu, xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7, au);
+            }
+        }
+
+        float vg = simd_sum((ag.x + ag.y) + (ag.z + ag.w));
+        float vu = simd_sum((au.x + au.y) + (au.z + au.w));
+        if (lid == 0u) {
+            sm_acc[sid * 2u] = vg;
+            sm_acc[sid * 2u + 1u] = vu;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sid == 0u && lid == 0u) {
+            float gsum = (sm_acc[0u] + sm_acc[2u]) + (sm_acc[4u] + sm_acc[6u]);
+            float usum = (sm_acc[1u] + sm_acc[3u]) + (sm_acc[5u] + sm_acc[7u]);
+            float gf = float(T(gsum));
+            float uf = float(T(usum));
+            float a = silu_on_up ? uf : gf;
+            float b = silu_on_up ? gf : uf;
+            float sig = float(T(1.0f / (1.0f + exp(-a))));
+            float si = float(T(a * sig));
+            out_main[ji] = T(si * b);
+        }
+        return;
+    }
+
+    uint ai = tgid_x - p.N_main;
+    if (ai >= p.N_aux) return;
+
+    bool aux_bias = (p.flags & 4u) != 0u;
+    const device uint4 *wa = reinterpret_cast<const device uint4 *>(w_aux + ulong(ai) * k_words);
+    const device T *sa = s_aux + ulong(ai) * num_groups;
+    const device T *ba = aux_bias ? (b_aux + ulong(ai) * num_groups) : sa;
+
+    float4 acc4 = float4(0.0f);
+    if (aux_bias) {
+        for (uint q = sid * 32u + lid; q < k_quads; q += 128u) {
+            uint g = q >> 1;
+            uint xb = q << 3;
+            acc4 = dfm_w4_step_aff_exact(
+                wa[q], float(sa[g]), float(ba[g]),
+                float4(x4[xb + 0u]), float4(x4[xb + 1u]),
+                float4(x4[xb + 2u]), float4(x4[xb + 3u]),
+                float4(x4[xb + 4u]), float4(x4[xb + 5u]),
+                float4(x4[xb + 6u]), float4(x4[xb + 7u]),
+                acc4
+            );
+        }
+    } else {
+        for (uint q = sid * 32u + lid; q < k_quads; q += 128u) {
+            uint g = q >> 1;
+            uint xb = q << 3;
+            acc4 = dfm_w4_step_sym_exact(
+                wa[q], float(sa[g]),
+                float4(x4[xb + 0u]), float4(x4[xb + 1u]),
+                float4(x4[xb + 2u]), float4(x4[xb + 3u]),
+                float4(x4[xb + 4u]), float4(x4[xb + 5u]),
+                float4(x4[xb + 6u]), float4(x4[xb + 7u]),
+                acc4
+            );
+        }
+    }
+
+    float va = simd_sum((acc4.x + acc4.y) + (acc4.z + acc4.w));
+    if (lid == 0u) sm_acc[sid] = va;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sid == 0u && lid == 0u) {
+        out_aux[ai] = T((sm_acc[0u] + sm_acc[1u]) + (sm_acc[2u] + sm_acc[3u]));
+    }
+}
+
+#define DEFINE_W4_GEMV_G64_SWIGLU_AUX(SFX, T)                                             \
+kernel void dfm_m4_qmm_w4_gemv_g64_swiglu_aux_##SFX(                                      \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w_main [[buffer(1)]],                                              \
+    const device T *s_main [[buffer(2)]],                                                 \
+    const device T *b_main [[buffer(3)]],                                                 \
+    const device uint *w_aux [[buffer(4)]],                                               \
+    const device T *s_aux [[buffer(5)]],                                                  \
+    const device T *b_aux [[buffer(6)]],                                                  \
+    device T *out_main [[buffer(7)]],                                                     \
+    device T *out_aux [[buffer(8)]],                                                      \
+    constant QmmSwigluAuxParams &p [[buffer(9)]],                                         \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    threadgroup float sm_acc[8];                                                          \
+    dfm_qmm_w4_gemv_g64_swiglu_aux_impl<T>(                                               \
+        x, w_main, s_main, b_main, w_aux, s_aux, b_aux, out_main, out_aux, p,             \
+        sm_acc, tgid_x, sid, lid                                                          \
+    );                                                                                    \
+}
+
+DEFINE_W4_GEMV_G64_SWIGLU_AUX(bf16, bfloat)
+DEFINE_W4_GEMV_G64_SWIGLU_AUX(f16,  half)

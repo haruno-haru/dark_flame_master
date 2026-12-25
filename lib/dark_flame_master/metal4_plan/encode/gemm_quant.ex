@@ -122,6 +122,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
               k,
               s.group_size,
               s.has_bias?,
+              has_res?,
               x_aligned8?,
               staged_aligned8?,
               ctx.staged_w4_ok?
@@ -235,6 +236,69 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
           no_alias(),
           0,
           {gx, 1, 1},
+          {128, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
+  end
+
+  def encode_op({:qmm_swiglu_aux, s}, ctx) do
+    n_main = eval_dim(s.n_main, ctx.dims)
+    n_aux = eval_dim(s.n_aux, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    w_rows = eval_dim(s.w_rows, ctx.dims)
+
+    if n_main <= 0 or n_aux <= 0 or k <= 0 do
+      []
+    else
+      x_arg = resolve_buf(s.x_id, arg_read(), ctx)
+      wm_arg = resolve_buf(s.w_main_id, arg_read(), ctx)
+      wa_arg = resolve_buf(s.w_aux_id, arg_read(), ctx)
+
+      if rem(arg_offset(x_arg), 8) != 0 or rem(arg_offset(wm_arg), 16) != 0 or
+           rem(arg_offset(wa_arg), 16) != 0 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      kid =
+        case s.type do
+          {:bf, 16} -> k_qmm_w4_gemv_g64_swiglu_aux_bf16()
+          {:f, 16} -> k_qmm_w4_gemv_g64_swiglu_aux_f16()
+        end
+
+      args = [
+        x_arg,
+        wm_arg,
+        resolve_buf(s.s_main_id, arg_read(), ctx),
+        if(s.b_main_id, do: resolve_buf(s.b_main_id, arg_read(), ctx), else: null_arg()),
+        wa_arg,
+        resolve_buf(s.s_aux_id, arg_read(), ctx),
+        if(s.b_aux_id, do: resolve_buf(s.b_aux_id, arg_read(), ctx), else: null_arg()),
+        resolve_buf(s.out_id, arg_write(), ctx),
+        resolve_buf(s.aux_out_id, arg_write(), ctx)
+      ]
+
+      flags =
+        bit(s.silu_on_up?, 0) |||
+          bit(s.main_has_bias?, 1) |||
+          bit(s.aux_has_bias?, 2)
+
+      params =
+        <<u32!(n_main)::unsigned-little-32, u32!(n_aux)::unsigned-little-32,
+          u32!(k)::unsigned-little-32, u32!(w_rows)::unsigned-little-32,
+          u32!(s.gate_off)::unsigned-little-32, u32!(s.up_off)::unsigned-little-32,
+          u32!(flags)::unsigned-little-32, 0::unsigned-little-32>>
+
+      [
+        pack_cmd(
+          kid,
+          no_inplace(),
+          no_alias(),
+          no_alias(),
+          0,
+          {u32!(n_main + n_aux), 1, 1},
           {128, 1, 1},
           args,
           params
@@ -586,11 +650,23 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
          k,
          group_size,
          has_bias?,
+         has_res?,
          x_aligned8?,
          staged_aligned8?,
          staged_w4_ok?
        ) do
     cond do
+      not has_res? and m == 1 and bits == 4 and type in [{:bf, 16}, {:f, 16}] and
+        group_size == 64 and n >= 1 and n <= 32 and k >= 1024 and rem(k, 256) == 0 and
+          x_aligned8? ->
+        kid =
+          case type do
+            {:bf, 16} -> k_qmm_w4_gemv_g64_narrow_bf16()
+            {:f, 16} -> k_qmm_w4_gemv_g64_narrow_f16()
+          end
+
+        {kid, no_inplace(), {n, 1, 1}, {256, 1, 1}}
+
       m == 1 and bits == 4 and type in [{:bf, 16}, {:f, 16}] and group_size == 64 and k >= 4096 and
         rem(k, 64) == 0 and x_aligned8? and ceil_div(n, 2) * 128 <= max_u32() ->
         {kid, inpl} =

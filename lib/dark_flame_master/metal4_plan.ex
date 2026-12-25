@@ -4,7 +4,7 @@ defmodule DarkFlameMaster.Metal4Plan do
   alias DarkFlameMaster.{Donation, GPU, Graph, NIF, SymDim}
   alias DarkFlameMaster.GPU.JIT
   alias DarkFlameMaster.GPU.JIT.Kernel, as: JitKernel
-  alias DarkFlameMaster.Metal4Plan.{ABI, Liveness, Lower, MoePeephole, Peephole}
+  alias DarkFlameMaster.Metal4Plan.{ABI, DecodePeephole, Liveness, Lower, MoePeephole, Peephole}
 
   defstruct [
     :ops,
@@ -137,6 +137,12 @@ defmodule DarkFlameMaster.Metal4Plan do
           all_ops
           |> Peephole.fuse_cast_gemm_ops(input_slots, output_primary, aliases, donated_by_out)
           |> Peephole.fuse_gemv_ops(input_slots, output_primary, aliases, donated_by_out)
+          |> DecodePeephole.fuse_swiglu_aux_ops(
+            input_slots,
+            output_primary,
+            aliases,
+            donated_by_out
+          )
           |> MoePeephole.fuse_moe_decode_ops(input_slots, output_primary, aliases, donated_by_out)
           |> Peephole.fuse_bcast_gated_add_rms_norm_ops(
             input_slots,

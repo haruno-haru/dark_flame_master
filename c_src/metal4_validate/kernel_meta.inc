@@ -61,7 +61,9 @@ typedef enum {
     M4_FAM_QMM_W4_STAGED64_PART,
     M4_FAM_SPLITK_REDUCE,
     M4_FAM_BCAST_GATED_ADD_RMS_NORM,
-    M4_FAM_GATED_DELTA_STEP_NORM
+    M4_FAM_GATED_DELTA_STEP_NORM,
+    M4_FAM_QMM_W4_GEMV_G64_NARROW,
+    M4_FAM_QMM_W4_GEMV_G64_SWIGLU_AUX
 } M4KernelFamily;
 
 typedef struct {
@@ -731,6 +733,22 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.params_len = sizeof(M4GatedDeltaNormParams);
             m.elem_bytes = (kid == DFM_M4_K_GATED_DELTA_STEP_NORM_F32) ? 4u : 2u;
             m.write_mask = (uint16_t)((1u << 9) | (1u << 10));
+            return m;
+        case DFM_M4_K_QMM_W4_GEMV_G64_NARROW_BF16:
+        case DFM_M4_K_QMM_W4_GEMV_G64_NARROW_F16:
+            m.family = M4_FAM_QMM_W4_GEMV_G64_NARROW;
+            m.nargs = 6u;
+            m.params_len = sizeof(M4QmmParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 5);
+            return m;
+        case DFM_M4_K_QMM_W4_GEMV_G64_SWIGLU_AUX_BF16:
+        case DFM_M4_K_QMM_W4_GEMV_G64_SWIGLU_AUX_F16:
+            m.family = M4_FAM_QMM_W4_GEMV_G64_SWIGLU_AUX;
+            m.nargs = 9u;
+            m.params_len = sizeof(M4QmmSwigluAuxParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)((1u << 7) | (1u << 8));
             return m;
         default:
             return m;

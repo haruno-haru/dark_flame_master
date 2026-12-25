@@ -1204,5 +1204,83 @@ defmodule DarkFlameMaster.Metal4MoeTest do
         {:bf, 16}
       )
     end
+
+    @tag :gpu
+    test "narrow-N multi-SG W4 GEMV and fused SwiGLU sibling-gate GEMV lower and match reference" do
+      opts = decode_compile_opts()
+
+      for {dtype, narrow_kid, aux_kid} <- [{{:bf, 16}, 202, 204}, {{:f, 16}, 203, 205}],
+          mode <- [:affine, :symmetric] do
+        for {n, k} <- [{12, 2048}, {1, 1024}] do
+          x = aperiodic_tensor({1, k}, dtype, 1600 + n, 0.25)
+          qw = make_qw({n, k}, dtype, 1620 + n, 0.25, mode)
+          fun = fn xv, w -> Quantization.matmul(xv, w) end
+          tmpls = [Nx.to_template(x), Nx.to_template(qw)]
+          assert compile_plan_kids(fun, tmpls) == [narrow_kid]
+          c = DarkFlameMaster.compile(fun, tmpls, opts)
+          assert_allclose(c.(to_gpu(x), transfer_qw(qw)), fun.(x, qw), dtype)
+        end
+
+        {inter, k, n_aux} = {64, 1024, 3}
+        x = aperiodic_tensor({1, k}, dtype, 1650, 0.25)
+        w_gu = make_qw({2 * inter, k}, dtype, 1651, 0.25, mode)
+        w_dn = make_qw({k, inter}, dtype, 1652, 0.25, mode)
+        w_aux = make_qw({n_aux, k}, dtype, 1653, 0.25, mode)
+
+        # Intervening down-projection sits between SwiGLU and aux sibling GEMV
+        sib_fun = fn xv, gu, dn, ax ->
+          p = Quantization.matmul(xv, gu)
+          g = Nx.slice_along_axis(p, 0, inter, axis: -1)
+          u = Nx.slice_along_axis(p, inter, inter, axis: -1)
+          mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+          down = Quantization.matmul(mid, dn)
+          aux = Quantization.matmul(xv, ax)
+          {down, aux}
+        end
+
+        tmpls = Enum.map([x, w_gu, w_dn, w_aux], &Nx.to_template/1)
+        kids = compile_plan_kids(sib_fun, tmpls)
+        assert aux_kid in kids and length(kids) == 2
+
+        c = DarkFlameMaster.compile(sib_fun, tmpls, opts)
+        {gd, ga} = c.(to_gpu(x), transfer_qw(w_gu), transfer_qw(w_dn), transfer_qw(w_aux))
+        {rd, ra} = sib_fun.(x, w_gu, w_dn, w_aux)
+        assert_allclose(gd, rd, dtype)
+        assert_allclose(ga, ra, dtype)
+      end
+
+      # Donation safety: aux donating an input read by an intervening op must not be hoisted above it
+      x_d = aperiodic_tensor({1, 64}, {:bf, 16}, 1680, 0.3)
+      d16 = aperiodic_tensor({1, 16}, {:bf, 16}, 1683, 0.4)
+      w_gu_d = make_qw({128, 64}, {:bf, 16}, 1681, 0.3, :affine)
+      w_aux_d = make_qw({16, 64}, {:bf, 16}, 1682, 0.3, :affine)
+
+      don_fun = fn xv, d_in, gu, ax ->
+        p = Quantization.matmul(xv, gu)
+        g = Nx.slice_along_axis(p, 0, 64, axis: -1)
+        u = Nx.slice_along_axis(p, 64, 64, axis: -1)
+        mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+        inter_d = Nx.add(d_in, Nx.tensor(1.0, type: :bf16))
+        aux = Quantization.matmul(xv, ax)
+        {mid, inter_d, aux}
+      end
+
+      don_tmpls = [
+        Nx.to_template(x_d),
+        Nx.donatable(Nx.to_template(d16)),
+        Nx.to_template(w_gu_d),
+        Nx.to_template(w_aux_d)
+      ]
+
+      c_don = DarkFlameMaster.compile(don_fun, don_tmpls, opts)
+
+      {gm, gi, ga} =
+        c_don.(to_gpu(x_d), Nx.donatable(to_gpu(d16)), transfer_qw(w_gu_d), transfer_qw(w_aux_d))
+
+      {rm, ri, ra} = don_fun.(x_d, d16, w_gu_d, w_aux_d)
+      assert_allclose(gm, rm, {:bf, 16})
+      assert_allclose(gi, ri, {:bf, 16})
+      assert_allclose(ga, ra, {:bf, 16})
+    end
   end
 end

@@ -484,7 +484,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
     assert info.staged_w4_ok == true
     assert info.prefill_nax_ok == true
     assert info.apple10_nax == true
-    assert info.kernel_count == 202
+    assert info.kernel_count == 206
     assert info.metallib_bytes > 0
     info
   end
@@ -562,7 +562,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           end)
 
         assert out =~ "Metal 4 native bridge: enabled"
-        assert out =~ "202 kernels"
+        assert out =~ "206 kernels"
       end
     end
 
@@ -637,7 +637,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          enabled: true,
                          context_ready: false,
                          apple10_nax: true,
-                         kernel_count: 202,
+                         kernel_count: 206,
                          metallib_bytes: 65_536
                        }
                      end
@@ -726,7 +726,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          apple10_nax: true,
                          staged_w4_ok: false,
                          prefill_nax_ok: true,
-                         kernel_count: 202,
+                         kernel_count: 206,
                          metallib_bytes: 65_536
                        }
                      end
@@ -1056,7 +1056,15 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           {g_big, _} = Dynamic.build_graph(&Ops.qmm_plain/2, [x_big, qw_big], device: :gpu)
           {:ok, p_big} = Metal4Plan.compile(g_big)
           {:ok, bin_big, _} = Metal4Plan.encode(p_big, {})
-          assert Enum.any?(plan_kernel_ids(bin_big), &(&1 in 101..104))
+          expected_plain = if n <= 32, do: 202..203, else: 101..104
+          assert Enum.any?(plan_kernel_ids(bin_big), &(&1 in expected_plain))
+
+          {g_res, _} =
+            Dynamic.build_graph(&Ops.qmm_residual/3, [x_big, qw_big, res_big], device: :gpu)
+
+          {:ok, p_res} = Metal4Plan.compile(g_res)
+          {:ok, bin_res, _} = Metal4Plan.encode(p_res, {})
+          assert Enum.any?(plan_kernel_ids(bin_res), &(&1 in 101..104))
 
           y_m4 = run_m4_native!(&Ops.qmm_plain/2, [x_big, qw_big])
           y_mojo = compile_mojo(&Ops.qmm_plain/2, [x_big, qw_big]).(x_big, qw_big)

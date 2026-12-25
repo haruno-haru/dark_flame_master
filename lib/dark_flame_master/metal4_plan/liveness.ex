@@ -13,6 +13,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   def op_defs({:rms_norm, s}), do: [s.out_id]
   def op_defs({:qmm, s}), do: [s.out_id]
   def op_defs({:qmm_fused, s}), do: [s.out_id]
+  def op_defs({:qmm_swiglu_aux, s}), do: [s.out_id, s.aux_out_id]
   def op_defs({:qmm_shortk8_gmix, s}), do: [s.out_id]
   def op_defs({:gated_group_mean, s}), do: [s.out_id]
   def op_defs({:bcast_gated_add, s}), do: [s.out_id]
@@ -65,6 +66,13 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
   def op_uses({:qmm_fused, s}),
     do: Enum.reject([s.x_id, s.gamma_id, s.w_id, s.s_id, s.b_id], &is_nil/1)
+
+  def op_uses({:qmm_swiglu_aux, s}) do
+    Enum.reject(
+      [s.x_id, s.w_main_id, s.s_main_id, s.b_main_id, s.w_aux_id, s.s_aux_id, s.b_aux_id],
+      &is_nil/1
+    )
+  end
 
   def op_uses({:qmm_shortk8_gmix, s}),
     do: Enum.reject([s.x_id, s.w_id, s.s_id, s.b_id, s.aux_id], &is_nil/1)

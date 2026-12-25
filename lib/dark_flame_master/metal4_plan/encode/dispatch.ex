@@ -19,6 +19,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Dispatch do
       when tag in [
              :qmm,
              :qmm_fused,
+             :qmm_swiglu_aux,
              :qmm_shortk8_gmix,
              :quant_dequant,
              :gemm,

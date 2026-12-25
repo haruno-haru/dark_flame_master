@@ -680,11 +680,12 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
     @tag :gpu
     test "short-K subgroup-local W4 g64 GEMV lowers expected kernels and matches reference" do
       if metal4_enabled?() do
-        for {n, k, plain_kid, inplace_kid} <- [
-              {32, 128, 126, 127},
-              {32, 512, 130, 131},
-              {32, 8192, 101, 102},
-              {1, 64, 97, 98}
+        for {n, k, plain_kid, res_kid, inplace_kid} <- [
+              {32, 128, 126, 126, 127},
+              {32, 512, 130, 130, 131},
+              {32, 8192, 202, 101, 102},
+              {64, 8192, 101, 101, 102},
+              {1, 64, 97, 97, 98}
             ] do
           x_t = Nx.template({1, k}, :bf16)
           res_t = Nx.donatable(Nx.template({1, n}, :bf16))
@@ -719,7 +720,7 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
           {:ok, plan2} = Metal4Plan.compile(g2)
           {:ok, bin2, _} = Metal4Plan.encode(plan2, {})
           <<_::binary-size(24), ko::unsigned-little-16, ki::unsigned-little-16, _::binary>> = bin2
-          assert ko == plain_kid and ki == inplace_kid
+          assert ko == res_kid and ki == inplace_kid
         end
 
         for {n, k} <- [{33, 64}, {37, 256}, {35, 512}],
