@@ -16,7 +16,7 @@ defmodule DarkFlameMaster.TieredTable do
   alias DarkFlameMaster.NIF
 
   @enforce_keys [:ref, :num_tables, :dims, :total_dim, :type, :cache_mib, :nocache]
-  defstruct [:ref, :num_tables, :dims, :total_dim, :type, :cache_mib, :nocache]
+  defstruct [:ref, :num_tables, :dims, :total_dim, :type, :cache_mib, :nocache, io_threads: 0]
 
   @type quant_mode :: :affine | :symmetric
   @type output_type :: :bf16 | :f16 | {:bf, 16} | {:f, 16}
@@ -54,12 +54,14 @@ defmodule DarkFlameMaster.TieredTable do
           total_dim: pos_integer(),
           type: {:bf, 16} | {:f, 16},
           cache_mib: non_neg_integer(),
-          nocache: boolean()
+          nocache: boolean(),
+          io_threads: non_neg_integer()
         }
 
   @valid_bits [4, 8]
   @valid_group_sizes [32, 64, 128]
   @valid_modes [:affine, :symmetric]
+  @max_io_threads 16
 
   @doc """
   Opens one or more quantized tables backed by files on disk.
@@ -83,12 +85,16 @@ defmodule DarkFlameMaster.TieredTable do
     * `:cache_mib` - host-RAM page-aligned LRU cache capacity in MiB (default `256`;
       `0` disables host caching)
     * `:nocache` - enable `F_NOCACHE` on macOS for direct storage reads (default `true`)
+    * `:io_threads` - maximum concurrent threads used for cold-miss `pread` batches
+      (default `0` = auto `min(8, max(1, nproc))`, `1` = single-threaded serial, capped
+      at `16`)
   """
   @spec open([table_spec()], keyword()) :: {:ok, t()} | {:error, term()}
   def open(tables, opts \\ []) when is_list(tables) and is_list(opts) do
-    opts = Keyword.validate!(opts, cache_mib: 256, nocache: true)
+    opts = Keyword.validate!(opts, cache_mib: 256, nocache: true, io_threads: 0)
     cache_mib = Keyword.fetch!(opts, :cache_mib)
     nocache? = Keyword.fetch!(opts, :nocache)
+    io_threads_raw = Keyword.fetch!(opts, :io_threads)
 
     if tables == [] do
       raise ArgumentError, "TieredTable.open/2 requires a non-empty list of table specs"
@@ -103,6 +109,13 @@ defmodule DarkFlameMaster.TieredTable do
       raise ArgumentError,
             "TieredTable.open/2 :nocache must be a boolean, got #{inspect(nocache?)}"
     end
+
+    unless is_integer(io_threads_raw) and io_threads_raw >= 0 do
+      raise ArgumentError,
+            "TieredTable.open/2 :io_threads must be a non-negative integer, got #{inspect(io_threads_raw)}"
+    end
+
+    io_threads = min(io_threads_raw, @max_io_threads)
 
     {tuples_rev, dims_rev, common_type} =
       tables
@@ -121,7 +134,7 @@ defmodule DarkFlameMaster.TieredTable do
     tuples = Enum.reverse(tuples_rev)
     dims = Enum.reverse(dims_rev)
 
-    case NIF.tiered_table_open(tuples, cache_mib, nocache?) do
+    case NIF.tiered_table_open(tuples, cache_mib, {nocache?, io_threads}) do
       {:ok, ref} ->
         {:ok,
          %__MODULE__{
@@ -131,7 +144,8 @@ defmodule DarkFlameMaster.TieredTable do
            total_dim: Enum.sum(dims),
            type: common_type,
            cache_mib: cache_mib,
-           nocache: nocache?
+           nocache: nocache?,
+           io_threads: io_threads
          }}
 
       {:error, _reason} = err ->

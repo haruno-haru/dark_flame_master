@@ -6101,15 +6101,18 @@ static void *dfm_tt_concurrent_gather_worker(void *arg) {
     ERL_NIF_TERM handle_term = enif_make_resource(env, wa->tbl);
     assert(handle_term != 0);
 
-    for (uint32_t iter = 0; iter < 64u; iter++) {
+    for (uint32_t iter = 0; iter < 32u; iter++) {
         if (atomic_load_explicit(wa->stop_flag, memory_order_acquire)) break;
+        const uint32_t n_tok = 8u;
         ERL_NIF_TERM idx_term = 0;
-        unsigned char *idx_raw = enif_make_new_binary(env, 8u * 2u, &idx_term);
+        unsigned char *idx_raw = enif_make_new_binary(env, (size_t)n_tok * 2u * 8u, &idx_term);
         assert(idx_raw != NULL);
-        int64_t r0 = (int64_t)((iter * 37u + (uint32_t)wa->worker_id * 11u) % wa->rows);
-        int64_t r1 = (iter % 7u == 0u) ? -1LL : (int64_t)((iter * 19u) % wa->rows);
-        memcpy(idx_raw, &r0, 8u);
-        memcpy(idx_raw + 8u, &r1, 8u);
+        for (uint32_t tk = 0; tk < n_tok; tk++) {
+            int64_t r0 = (int64_t)(((iter * 8u + tk) * 241u + (uint32_t)wa->worker_id * 11u) % wa->rows);
+            int64_t r1 = ((iter + tk) % 7u == 0u) ? -1LL : (int64_t)(((iter * 8u + tk) * 97u) % wa->rows);
+            memcpy(idx_raw + (size_t)(tk * 2u) * 8u, &r0, 8u);
+            memcpy(idx_raw + (size_t)(tk * 2u + 1u) * 8u, &r1, 8u);
+        }
 
         ERL_NIF_TERM argv[4] = { handle_term, idx_term, g_atoms.s64, g_atoms.true_atom };
         ERL_NIF_TERM res = nif_tiered_table_gather_rows(env, 4, argv);
@@ -6123,7 +6126,7 @@ static void *dfm_tt_concurrent_gather_worker(void *arg) {
         assert(enif_is_identical(elems[0], g_atoms.ok));
         ErlNifBinary out_bin;
         assert(enif_inspect_binary(env, elems[1], &out_bin));
-        assert(out_bin.size == 128u * 2u);
+        assert(out_bin.size == (size_t)n_tok * 128u * 2u);
 
         /* Concurrent lock-free stats read on normal-scheduler path. */
         ERL_NIF_TERM st_argv[1] = { handle_term };
@@ -6283,10 +6286,57 @@ static void test_tiered_table_safety(void) {
     assert(enif_get_tuple(env, res_cached, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
     ERL_NIF_TERM h_cached = el[1];
 
-    ERL_NIF_TERM open_uncached_argv[3] = { spec_list, enif_make_uint64(env, 0u), g_atoms.true_atom };
+    /* Explicit {nocache, io_threads} tuple option: serial (1), parallel (8), and clamped (32 -> 16). */
+    ERL_NIF_TERM opt_s1 = enif_make_tuple2(env, g_atoms.true_atom, enif_make_uint64(env, 1u));
+    ERL_NIF_TERM opt_p8 = enif_make_tuple2(env, g_atoms.true_atom, enif_make_uint64(env, 8u));
+    ERL_NIF_TERM opt_c32 = enif_make_tuple2(env, g_atoms.true_atom, enif_make_uint64(env, 32u));
+
+    ERL_NIF_TERM open_s1_argv[3] = { spec_list, enif_make_uint64(env, 1u), opt_s1 };
+    ERL_NIF_TERM res_s1 = nif_tiered_table_open(env, 3, open_s1_argv);
+    assert(enif_get_tuple(env, res_s1, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ERL_NIF_TERM h_cached_s1 = el[1];
+
+    ERL_NIF_TERM open_p8_argv[3] = { spec_list, enif_make_uint64(env, 1u), opt_p8 };
+    ERL_NIF_TERM res_p8 = nif_tiered_table_open(env, 3, open_p8_argv);
+    assert(enif_get_tuple(env, res_p8, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ERL_NIF_TERM h_cached_p8 = el[1];
+
+    ERL_NIF_TERM open_c32_argv[3] = { spec_list, enif_make_uint64(env, 1u), opt_c32 };
+    ERL_NIF_TERM res_c32 = nif_tiered_table_open(env, 3, open_c32_argv);
+    assert(enif_get_tuple(env, res_c32, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ERL_NIF_TERM h_clamped = el[1];
+    {
+        DfmTieredTable *cl_ptr = NULL;
+        assert(enif_get_resource(env, h_clamped, DFM_TIERED_TABLE_TYPE, (void **)&cl_ptr) && cl_ptr != NULL);
+        assert(cl_ptr->io_threads == DFM_TT_MAX_IO_THREADS);
+        assert(enif_is_identical(nif_tiered_table_close(env, 1, &h_clamped), g_atoms.ok));
+    }
+
+    ERL_NIF_TERM open_uncached_argv[3] = { spec_list, enif_make_uint64(env, 0u), opt_p8 };
     ERL_NIF_TERM res_uncached = nif_tiered_table_open(env, 3, open_uncached_argv);
     assert(enif_get_tuple(env, res_uncached, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
     ERL_NIF_TERM h_uncached = el[1];
+
+    ERL_NIF_TERM open_uncached_s1_argv[3] = { spec_list, enif_make_uint64(env, 0u), opt_s1 };
+    ERL_NIF_TERM res_uncached_s1 = nif_tiered_table_open(env, 3, open_uncached_s1_argv);
+    assert(enif_get_tuple(env, res_uncached_s1, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ERL_NIF_TERM h_uncached_s1 = el[1];
+
+    /* Verify lazy zero-thread-spawn invariant on a small call (< 4 unique misses). */
+    {
+        ERL_NIF_TERM small_idx = 0;
+        unsigned char *small_raw = enif_make_new_binary(env, 2u * 8u, &small_idx);
+        assert(small_raw != NULL);
+        int64_t r0 = 0, r1 = -1; /* only table 0 read -> 3 unique pages (< 4) */
+        memcpy(small_raw, &r0, 8u);
+        memcpy(small_raw + 8u, &r1, 8u);
+        ERL_NIF_TERM sm_argv[4] = { h_cached_p8, small_idx, g_atoms.s64, g_atoms.true_atom };
+        ERL_NIF_TERM sm_res = nif_tiered_table_gather_rows(env, 4, sm_argv);
+        assert(enif_get_tuple(env, sm_res, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+        DfmTieredTable *p8_ptr = NULL;
+        assert(enif_get_resource(env, h_cached_p8, DFM_TIERED_TABLE_TYPE, (void **)&p8_ptr) && p8_ptr != NULL);
+        assert(p8_ptr->pool.num_workers == 0u && p8_ptr->pool.init_attempted == 0);
+    }
 
     /* Verify fd deduplication (open_fds == 1). */
     {
@@ -6321,9 +6371,49 @@ static void test_tiered_table_safety(void) {
     ErlNifBinary out_uncached;
     assert(enif_inspect_binary(env, el[1], &out_uncached));
 
+    ERL_NIF_TERM g_cached_s1_argv[4] = { h_cached_s1, idx_term, g_atoms.s64, g_atoms.true_atom };
+    ERL_NIF_TERM g_cached_s1_res = nif_tiered_table_gather_rows(env, 4, g_cached_s1_argv);
+    assert(enif_get_tuple(env, g_cached_s1_res, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ErlNifBinary out_cached_s1;
+    assert(enif_inspect_binary(env, el[1], &out_cached_s1));
+
+    ERL_NIF_TERM g_cached_p8_argv[4] = { h_cached_p8, idx_term, g_atoms.s64, g_atoms.true_atom };
+    ERL_NIF_TERM g_cached_p8_res = nif_tiered_table_gather_rows(env, 4, g_cached_p8_argv);
+    assert(enif_get_tuple(env, g_cached_p8_res, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ErlNifBinary out_cached_p8;
+    assert(enif_inspect_binary(env, el[1], &out_cached_p8));
+
+    ERL_NIF_TERM g_uncached_s1_argv[4] = { h_uncached_s1, idx_term, g_atoms.s64, g_atoms.true_atom };
+    ERL_NIF_TERM g_uncached_s1_res = nif_tiered_table_gather_rows(env, 4, g_uncached_s1_argv);
+    assert(enif_get_tuple(env, g_uncached_s1_res, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+    ErlNifBinary out_uncached_s1;
+    assert(enif_inspect_binary(env, el[1], &out_uncached_s1));
+
     assert(out_cached.size == (size_t)sweep_n * 128u * 2u);
     assert(out_uncached.size == out_cached.size);
+    assert(out_cached_s1.size == out_cached.size);
+    assert(out_cached_p8.size == out_cached.size);
+    assert(out_uncached_s1.size == out_cached.size);
     assert(memcmp(out_cached.data, out_uncached.data, out_cached.size) == 0);
+    assert(memcmp(out_cached.data, out_cached_s1.data, out_cached.size) == 0);
+    assert(memcmp(out_cached.data, out_cached_p8.data, out_cached.size) == 0);
+    assert(memcmp(out_cached.data, out_uncached_s1.data, out_cached.size) == 0);
+
+    /* Confirm parallel worker pool spawned lazily on p8 handles and stayed absent on s1 handles. */
+    {
+        DfmTieredTable *s1_ptr = NULL, *p8_ptr = NULL, *nc_p8_ptr = NULL;
+        assert(enif_get_resource(env, h_cached_s1, DFM_TIERED_TABLE_TYPE, (void **)&s1_ptr) && s1_ptr != NULL);
+        assert(enif_get_resource(env, h_cached_p8, DFM_TIERED_TABLE_TYPE, (void **)&p8_ptr) && p8_ptr != NULL);
+        assert(enif_get_resource(env, h_uncached, DFM_TIERED_TABLE_TYPE, (void **)&nc_p8_ptr) && nc_p8_ptr != NULL);
+        assert(s1_ptr->pool.num_workers == 0u);
+        assert(p8_ptr->pool.num_workers == 7u);
+        assert(nc_p8_ptr->pool.num_workers == 7u);
+        assert(nc_p8_ptr->bounce_pool != NULL);
+    }
+
+    assert(enif_is_identical(nif_tiered_table_close(env, 1, &h_cached_s1), g_atoms.ok));
+    assert(enif_is_identical(nif_tiered_table_close(env, 1, &h_uncached_s1), g_atoms.ok));
+    /* Leave h_cached_p8 and h_uncached unclosed with live worker pools so GC dtor teardown is verified. */
 
     /* Verify cache_bytes strictly capped at 1 MiB capacity after heavy eviction. */
     {

@@ -171,6 +171,14 @@ defmodule DarkFlameMaster.TieredTableTest do
         TieredTable.open([spec], cache_mib: -1)
       end
 
+      assert_raise ArgumentError, ~r/:io_threads/, fn ->
+        TieredTable.open([spec], io_threads: -1)
+      end
+
+      assert_raise ArgumentError, ~r/:io_threads/, fn ->
+        TieredTable.open([spec], io_threads: :auto)
+      end
+
       assert_raise ArgumentError, ~r/:bits/, fn ->
         TieredTable.open([%{spec | bits: 3}])
       end
@@ -211,8 +219,13 @@ defmodule DarkFlameMaster.TieredTableTest do
       assert {:error, {:errno, _}} =
                TieredTable.open([%{spec | path: Path.join(dir, "missing.bin")}])
 
-      # Normal open, stats, gather, idempotent close, post-close error
+      # Normal open, io_threads capping, stats, gather, idempotent close, post-close error
+      {:ok, tbl_capped} = TieredTable.open([spec], cache_mib: 1, nocache: true, io_threads: 64)
+      assert tbl_capped.io_threads == 16
+      assert :ok == TieredTable.close(tbl_capped)
+
       {:ok, tbl} = TieredTable.open([spec], cache_mib: 1, nocache: true)
+      assert tbl.io_threads == 0
       st0 = TieredTable.stats(tbl)
       assert st0.open_fds == 1
       assert st0.cache_bytes == 0
@@ -442,6 +455,164 @@ defmodule DarkFlameMaster.TieredTableTest do
       assert Nx.to_binary(out_t) == out_bin
 
       assert <<>> == TieredTable.gather_rows!(tbl, <<>>, index_type: :s64)
+    end
+
+    test "parallel cold-miss pread pool matches serial output bit-for-bit across cached eviction and uncached modes" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      # 8 tables spanning > 4 MiB total at odd offset +777 B to force page straddling and > 64-page evictions
+      rows = 8_192
+      dim = 128
+      file_path = Path.join(dir, "parallel_tables.bin")
+
+      {specs_rev, chunks_rev, _off} =
+        Enum.reduce(0..7, {[], [:binary.copy(<<0>>, 777)], 777}, fn h, {s_acc, c_acc, off} ->
+          mode = if rem(h, 2) == 0, do: :affine, else: :symmetric
+          bits = if rem(h, 3) == 0, do: 8, else: 4
+
+          w_bin =
+            if bits == 4 do
+              for r <- 0..(rows - 1), into: <<>> do
+                pat = rem(r + h * 3, 16) * 0x11111111
+                :binary.copy(<<pat::little-unsigned-32>>, 16)
+              end
+            else
+              for r <- 0..(rows - 1), into: <<>> do
+                qv = 120 + rem(r + h * 5, 17)
+                :binary.copy(<<qv::8>>, 128)
+              end
+            end
+
+          s_bin =
+            :binary.copy(
+              Nx.to_binary(Nx.tensor([0.5 + h * 0.0625, 0.25], type: :bf16)),
+              rows
+            )
+
+          b_bin =
+            if mode == :affine do
+              :binary.copy(
+                Nx.to_binary(Nx.tensor([-1.0 + h * 0.125, 0.5], type: :bf16)),
+                rows
+              )
+            else
+              nil
+            end
+
+          w_off = off
+          s_off = w_off + byte_size(w_bin)
+          b_off = if b_bin != nil, do: s_off + byte_size(s_bin), else: nil
+
+          next_off =
+            if b_bin != nil,
+              do: b_off + byte_size(b_bin) + 19,
+              else: s_off + byte_size(s_bin) + 19
+
+          spec = %{
+            path: file_path,
+            w_offset: w_off,
+            s_offset: s_off,
+            b_offset: b_off,
+            rows: rows,
+            dim: dim,
+            bits: bits,
+            group_size: 64,
+            mode: mode,
+            type: :bf16
+          }
+
+          c_next =
+            if b_bin != nil do
+              [:binary.copy(<<0>>, 19), b_bin, s_bin, w_bin | c_acc]
+            else
+              [:binary.copy(<<0>>, 19), s_bin, w_bin | c_acc]
+            end
+
+          {[spec | s_acc], c_next, next_off}
+        end)
+
+      File.write!(file_path, chunks_rev |> Enum.reverse() |> IO.iodata_to_binary())
+      specs = Enum.reverse(specs_rev)
+
+      t_lru_s1 = TieredTable.open!(specs, cache_mib: 1, nocache: true, io_threads: 1)
+      t_lru_p8 = TieredTable.open!(specs, cache_mib: 1, nocache: true, io_threads: 8)
+      t_nc_s1 = TieredTable.open!(specs, cache_mib: 0, nocache: true, io_threads: 1)
+      t_nc_p8 = TieredTable.open!(specs, cache_mib: 0, nocache: true, io_threads: 8)
+
+      on_exit(fn ->
+        TieredTable.close(t_lru_s1)
+        TieredTable.close(t_lru_p8)
+        TieredTable.close(t_nc_s1)
+        TieredTable.close(t_nc_p8)
+      end)
+
+      assert t_lru_s1.io_threads == 1
+      assert t_lru_p8.io_threads == 8
+
+      # Small call (< 4 unique misses when only table 0 is in-bounds and others are OOB zeroed)
+      small_idx = Nx.tensor([[[17, -1, -1, -1, -1, -1, -1, -1]]], type: :s32)
+
+      assert TieredTable.gather_rows!(t_lru_p8, small_idx, format: :binary) ==
+               TieredTable.gather_rows!(t_lru_s1, small_idx, format: :binary)
+
+      assert TieredTable.gather_rows!(t_nc_p8, small_idx, format: :binary) ==
+               TieredTable.gather_rows!(t_nc_s1, small_idx, format: :binary)
+
+      # Large multi-token sweep spanning > 200 distinct pages with OOB entries
+      sweep_rows =
+        for t <- 0..95 do
+          for h <- 0..7 do
+            cond do
+              t == 11 and h == 2 -> -7
+              t == 37 and h == 5 -> rows + 9
+              true -> rem(t * 257 + h * 131, rows)
+            end
+          end
+        end
+
+      idx_s64 = Nx.tensor([sweep_rows], type: :s64, backend: Nx.BinaryBackend)
+
+      for zero_oob? <- [true, false] do
+        ref_bin =
+          TieredTable.gather_rows!(t_lru_s1, idx_s64, zero_oob: zero_oob?, format: :binary)
+
+        par_lru =
+          TieredTable.gather_rows!(t_lru_p8, idx_s64, zero_oob: zero_oob?, format: :binary)
+
+        ser_nc = TieredTable.gather_rows!(t_nc_s1, idx_s64, zero_oob: zero_oob?, format: :binary)
+        par_nc = TieredTable.gather_rows!(t_nc_p8, idx_s64, zero_oob: zero_oob?, format: :binary)
+
+        assert par_lru == ref_bin
+        assert ser_nc == ref_bin
+        assert par_nc == ref_bin
+      end
+
+      st_par_lru = TieredTable.stats(t_lru_p8)
+      assert st_par_lru.capacity_bytes == 1024 * 1024
+      assert st_par_lru.cache_bytes <= 1024 * 1024
+      assert st_par_lru.misses > 64
+
+      st_par_nc = TieredTable.stats(t_nc_p8)
+      assert st_par_nc.capacity_bytes == 0
+      assert st_par_nc.cache_bytes == 0
+      assert st_par_nc.hits == 0
+      assert st_par_nc.misses > 0
+
+      # Warm re-read of the tail token must hit 100% in LRU with zero new disk reads
+      hot_idx = Nx.tensor([[List.last(sweep_rows)]], type: :s32, backend: Nx.BinaryBackend)
+      m_before = st_par_lru.misses
+      d_before = st_par_lru.disk_read_bytes
+      h_before = st_par_lru.hits
+
+      hot_par = TieredTable.gather_rows!(t_lru_p8, hot_idx, format: :binary)
+      hot_ref = TieredTable.gather_rows!(t_nc_s1, hot_idx, format: :binary)
+      assert hot_par == hot_ref
+
+      st_after = TieredTable.stats(t_lru_p8)
+      assert st_after.misses == m_before
+      assert st_after.disk_read_bytes == d_before
+      assert st_after.hits > h_before
     end
   end
 

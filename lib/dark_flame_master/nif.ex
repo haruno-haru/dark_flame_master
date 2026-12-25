@@ -951,7 +951,11 @@ defmodule DarkFlameMaster.NIF do
 
   ## Storage-Backed Quantized Row Store (TieredTable)
 
-  @spec tiered_table_open([tuple()], non_neg_integer(), boolean()) ::
+  @spec tiered_table_open(
+          [tuple()],
+          non_neg_integer(),
+          boolean() | {boolean(), non_neg_integer()}
+        ) ::
           {:ok, reference()}
           | {:error,
              :invalid_range
@@ -959,7 +963,7 @@ defmodule DarkFlameMaster.NIF do
              | :symlink_not_allowed
              | {:errno, integer()}
              | binary()}
-  def tiered_table_open(_tables, _cache_mib, _nocache?),
+  def tiered_table_open(_tables, _cache_mib, _nocache_or_opts),
     do: :erlang.nif_error(:nif_not_loaded)
 
   @spec tiered_table_gather_rows(reference(), binary(), :s32 | :u32 | :s64, boolean()) ::
