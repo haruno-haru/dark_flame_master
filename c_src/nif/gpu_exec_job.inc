@@ -372,7 +372,7 @@ static void dfm_gpu_exec_job(
                     if (!fully_covered && total_bytes > 0) {
                         memset(host_mem, 0, (size_t)total_bytes);
                     }
-                    if (!dfm_pread_ranges_to_mem(fds, ranges, num_ranges, (uint8_t *)host_mem, &io_errno, &io_eof)) {
+                    if (!dfm_pread_ranges_to_mem(d, fds, ranges, num_ranges, (uint8_t *)host_mem, &io_errno, &io_eof)) {
                         if (is_persistent) {
                             destroy_raw_buf_unlocked(d, buf_addr, host_mem, slab, ab);
                             atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
@@ -389,7 +389,15 @@ static void dfm_gpu_exec_job(
                         ? total_bytes
                         : (int64_t)DFM_FILE_LOAD_CHUNK_BYTES;
                     if (chunk_cap <= 0) chunk_cap = 1;
-                    uint8_t *chunk = (uint8_t *)malloc((size_t)chunk_cap);
+                    size_t io_page = dfm_device_page_size(d);
+                    int64_t alloc_chunk = align_up_i64(chunk_cap, (int64_t)io_page);
+                    void *chunk_mem = NULL;
+                    uint8_t *chunk = NULL;
+                    if (alloc_chunk > 0 && alloc_chunk != INT64_MAX &&
+                        posix_memalign(&chunk_mem, io_page, (size_t)alloc_chunk) == 0 &&
+                        chunk_mem != NULL) {
+                        chunk = (uint8_t *)chunk_mem;
+                    }
                     int chunk_deferred = 0;
                     if (!chunk) {
                         host_oom = 1;
@@ -410,6 +418,8 @@ static void dfm_gpu_exec_job(
                                 off += n;
                             }
                         }
+                        uint8_t *io_bounce = NULL;
+                        size_t io_bounce_cap = 0u;
                         for (uint32_t i = 0; i < num_ranges && rc == 0 && io_errno == 0 && !io_eof; i++) {
                             const DfmFileRange *r = &ranges[i];
                             if (r->row_bytes == 0 || r->row_count == 0) continue;
@@ -420,7 +430,9 @@ static void dfm_gpu_exec_job(
                                 uint64_t cur_dst = r->dst_offset;
                                 while (rem_total > 0 && rc == 0) {
                                     uint64_t n = (rem_total < (uint64_t)chunk_cap) ? rem_total : (uint64_t)chunk_cap;
-                                    if (!dfm_pread_exact(fd, chunk, n, cur_src, &io_errno, &io_eof)) {
+                                    if (!dfm_pread_exact_ex(
+                                            d, fd, chunk, n, cur_src,
+                                            &io_bounce, &io_bounce_cap, &io_errno, &io_eof)) {
                                         break;
                                     }
                                     uint64_t seq = atomic_fetch_add_explicit(&s->submitted_seq, 1, memory_order_relaxed) + 1;
@@ -442,7 +454,9 @@ static void dfm_gpu_exec_job(
                                     uint64_t cur_dst = r->dst_offset + row * r->dst_stride;
                                     while (rem_row > 0 && rc == 0) {
                                         uint64_t n = (rem_row < (uint64_t)chunk_cap) ? rem_row : (uint64_t)chunk_cap;
-                                        if (!dfm_pread_exact(fd, chunk, n, cur_src, &io_errno, &io_eof)) {
+                                        if (!dfm_pread_exact_ex(
+                                                d, fd, chunk, n, cur_src,
+                                                &io_bounce, &io_bounce_cap, &io_errno, &io_eof)) {
                                             break;
                                         }
                                         uint64_t seq = atomic_fetch_add_explicit(&s->submitted_seq, 1, memory_order_relaxed) + 1;
@@ -460,6 +474,7 @@ static void dfm_gpu_exec_job(
                                 }
                             }
                         }
+                        dfm_io_bounce_release(d, io_bounce);
                     }
                     if (host_oom || io_errno != 0 || io_eof || rc != 0) {
                         int sync_ok = (atomic_load_explicit(&s->submitted_seq, memory_order_relaxed) ==
@@ -500,7 +515,7 @@ static void dfm_gpu_exec_job(
                         if (!fully_covered && total_bytes > 0) {
                             memset(stage, 0, (size_t)total_bytes);
                         }
-                        if (dfm_pread_ranges_to_mem(fds, ranges, num_ranges, stage, &io_errno, &io_eof)) {
+                        if (dfm_pread_ranges_to_mem(d, fds, ranges, num_ranges, stage, &io_errno, &io_eof)) {
                             int ul_oom = 0;
                             rc = gpu_upload_staged(s, buf_addr, stage, total_bytes, 1, 1, NULL, NULL, &ul_oom);
                             if (ul_oom) {

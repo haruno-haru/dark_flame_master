@@ -367,6 +367,10 @@ struct DfmGpuDevice {
     _Atomic uint64_t retired_kernels_count;
     _Atomic uint64_t pending_retire_kernels_count;
     _Atomic uint64_t destroyed_kernels_count;
+
+    /* Lock-free 1-slot reusable page-aligned bounce buffer for unaligned F_NOCACHE reads. */
+    _Atomic(void *) io_bounce_buf;
+    size_t io_bounce_cap;
 };
 
 typedef struct {
@@ -589,7 +593,7 @@ static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
  * DfmMetalSlab, DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  18u
+#define DFM_NIF_STATE_ABI  19u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -746,8 +750,8 @@ typedef struct {
     DfmRtState *rt;
 } DfmNifPriv;
 
-/* Compile-time ABI v18 layout & constant pins (portable across LP64 targets). */
-_Static_assert(DFM_NIF_STATE_ABI == 18u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
+/* Compile-time ABI v19 layout & constant pins (portable across LP64 targets). */
+_Static_assert(DFM_NIF_STATE_ABI == 19u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
 _Static_assert(DFM_MAX_STREAMS == 8, "DFM_MAX_STREAMS changes DfmGpuDevice/Backing/Kernel ABI");
 _Static_assert(DFM_DEFERRED_INLINE_CAP == 16, "DFM_DEFERRED_INLINE_CAP changes DfmGpuDevice ABI");
 _Static_assert(DFM_POOL_WAKE_SLOTS == 64, "DFM_POOL_WAKE_SLOTS changes DfmCpuPool ABI");

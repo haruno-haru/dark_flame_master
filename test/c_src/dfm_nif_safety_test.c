@@ -16,6 +16,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_host.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <pthread/qos.h>
@@ -469,6 +471,8 @@ static DfmGpuDevice *make_mock_device_ex(
     atomic_init(&d->retired_kernels_count, 0);
     atomic_init(&d->pending_retire_kernels_count, 0);
     atomic_init(&d->destroyed_kernels_count, 0);
+    atomic_init(&d->io_bounce_buf, NULL);
+    d->io_bounce_cap = (size_t)DFM_FILE_LOAD_CHUNK_BYTES;
 
     uint64_t ctx0 = mock_ctx_create(0);
     DfmGpuStream *s0 = dfm_gpu_stream_alloc(d, 0, ctx0);
@@ -1918,8 +1922,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-18 atexit registration state + on_upgrade ABI gating (reject ABI 11..17, accept ABI 18). */
-    assert(DFM_NIF_STATE_ABI == 18u);
+    /* Subtest 5D: ABI-19 atexit registration state + on_upgrade ABI gating (reject ABI 11..18, accept ABI 19). */
+    assert(DFM_NIF_STATE_ABI == 19u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
@@ -1959,17 +1963,22 @@ static void test_teardown_and_atexit_drain_safety(void) {
         int upg17 = on_upgrade(uenv, &new_priv, &old_ptr17, 0);
         assert(upg17 != 0);
 
-        DfmNifPriv old_abi18 = {
+        DfmNifPriv old_abi18_old = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 18u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr18_old = &old_abi18_old;
+        int upg18_old = on_upgrade(uenv, &new_priv, &old_ptr18_old, 0);
+        assert(upg18_old != 0);
+
+        DfmNifPriv old_abi_cur = {
             .magic = DFM_NIF_PRIV_MAGIC,
             .abi = DFM_NIF_STATE_ABI,
             .pinned = 1,
             .build_flags = DFM_NIF_BUILD_FLAGS,
             .rt = rt
         };
-        void *old_ptr18 = &old_abi18;
+        void *old_ptr_cur = &old_abi_cur;
         int saved_pinned = g_dfm_priv.pinned;
-        int upg18 = on_upgrade(uenv, &new_priv, &old_ptr18, 0);
-        assert(upg18 == 0 && new_priv == (void *)&g_dfm_priv);
+        int upg_cur = on_upgrade(uenv, &new_priv, &old_ptr_cur, 0);
+        assert(upg_cur == 0 && new_priv == (void *)&g_dfm_priv);
         assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
 
         DfmNifPriv old_bad_flags = {
@@ -5701,6 +5710,67 @@ static void test_persistent_weight_and_file_loader_safety(void) {
         assert(enif_get_tuple(env, r_oom, &arity, &elems) && arity == 2 && enif_is_identical(elems[0], g_atoms.error));
         atomic_store_explicit(&du->memory_limit, 0, memory_order_release);
         assert_accounting_balanced(du);
+
+        /* 12A-3: Reusable aligned bounce buffer caching, boundary offsets, and EOF detection. */
+        void *cached_bounce = atomic_load_explicit(&du->io_bounce_buf, memory_order_acquire);
+        assert(cached_bounce != NULL);
+        assert((((uintptr_t)cached_bounce) & ((uintptr_t)du->page_size - 1u)) == 0u);
+        int fd_chk = open(file_a, O_RDONLY);
+        assert(fd_chk >= 0);
+        uint8_t scratch_io[4096 + 37];
+        int p_err = 0, p_eof = 0;
+        const uint64_t odd_offs[4] = { 0u, 1u, (uint64_t)du->page_size - 1u, (uint64_t)du->page_size + 1u };
+        for (int oi = 0; oi < 4; oi++) {
+            uint64_t off_k = odd_offs[oi];
+            uint64_t len_k = (oi == 0) ? 1u : (uint64_t)(du->page_size + 13);
+            assert(dfm_pread_exact(du, fd_chk, scratch_io + 3, len_k, off_k, &p_err, &p_eof) == 1);
+            assert(p_err == 0 && p_eof == 0);
+            assert(memcmp(scratch_io + 3, data_a + off_k, (size_t)len_k) == 0);
+        }
+        /* Exact EOF tail read succeeds; reading 1 byte past EOF triggers unexpected_eof cleanly. */
+        assert(dfm_pread_exact(du, fd_chk, scratch_io + 1, 7u, len_a - 7u, &p_err, &p_eof) == 1);
+        assert(p_err == 0 && p_eof == 0 && memcmp(scratch_io + 1, data_a + len_a - 7u, 7u) == 0);
+        assert(dfm_pread_exact(du, fd_chk, scratch_io + 1, 8u, len_a - 7u, &p_err, &p_eof) == 0);
+        assert(p_err == 0 && p_eof == 1);
+        assert(dfm_pread_exact(du, fd_chk, scratch_io, 0u, len_a, &p_err, &p_eof) == 1);
+        assert(atomic_load_explicit(&du->io_bounce_buf, memory_order_acquire) == cached_bounce);
+        close(fd_chk);
+
+#if defined(__APPLE__)
+        /* 12A-4: macOS HOST_VM_INFO64 persistent-weight pressure gate (reject vs bypass). */
+        const char *prev_vm_env = getenv("DFM_VM_PRESSURE_RESERVE_MB");
+        char *saved_vm_env = prev_vm_env ? strdup(prev_vm_env) : NULL;
+        assert(setenv("DFM_VM_PRESSURE_RESERVE_MB", "99999999", 1) == 0);
+        int64_t vm_avail = 0;
+        assert(dfm_host_vm_pressure_rejects(4096, &vm_avail) == 1 && vm_avail > 0);
+        ERL_NIF_TERM r_vm_oom = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_oom);
+        assert(enif_get_tuple(env, r_vm_oom, &arity, &elems) && arity == 2 &&
+               enif_is_identical(elems[0], g_atoms.error));
+        ERL_NIF_TERM a_def_ok[5] = {
+            du_term, enif_make_int64(env, 64), enif_make_list_from_array(env, &sm_r, 1),
+            g_atoms.default_atom, ref_term
+        };
+        ERL_NIF_TERM r_def_ok = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_def_ok);
+        assert(enif_get_tuple(env, r_def_ok, &arity, &elems) && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+        ERL_NIF_TERM def_da[1] = { elems[1] };
+        assert(enif_is_identical(nif_gpu_deallocate(env, 1, def_da), g_atoms.ok));
+        (void)drain_retired_stream_ex(du->streams[0], 0, NULL);
+
+        assert(setenv("DFM_VM_PRESSURE_RESERVE_MB", "0", 1) == 0);
+        assert(dfm_host_vm_pressure_rejects(4096, NULL) == 0);
+        ERL_NIF_TERM r_vm_pass = nif_gpu_buf_from_file_ranges_dirty_io(env, 5, a_oom);
+        assert(enif_get_tuple(env, r_vm_pass, &arity, &elems) && arity == 2 && enif_is_identical(elems[0], g_atoms.ok));
+        ERL_NIF_TERM pass_da[1] = { elems[1] };
+        assert(enif_is_identical(nif_gpu_deallocate(env, 1, pass_da), g_atoms.ok));
+        (void)drain_retired_stream_ex(du->streams[0], 0, NULL);
+        if (saved_vm_env != NULL) {
+            assert(setenv("DFM_VM_PRESSURE_RESERVE_MB", saved_vm_env, 1) == 0);
+            free(saved_vm_env);
+        } else {
+            assert(unsetenv("DFM_VM_PRESSURE_RESERVE_MB") == 0);
+        }
+        assert_accounting_balanced(du);
+#endif
     }
 
     enif_free_env(env);

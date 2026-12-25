@@ -69,6 +69,8 @@ static void dfm_gpu_ctx_dtor(ErlNifEnv *env, void *obj) {
         }
         free(d->pool);
         d->pool = NULL;
+        void *io_bounce = atomic_exchange_explicit(&d->io_bounce_buf, NULL, memory_order_acq_rel);
+        free(io_bounce);
     }
 }
 

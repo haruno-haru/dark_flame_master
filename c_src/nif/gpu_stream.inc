@@ -8,8 +8,32 @@ static void dfm_gpu_stream_request_stop_ex(DfmGpuStream *s, int atexit_mode);
 static void dfm_gpu_stream_request_stop(DfmGpuStream *s);
 static int dfm_gpu_stream_wait_stop_ms(DfmGpuStream *s, int timeout_ms);
 static void dfm_free_file_ranges_payload(int *fds, uint32_t num_files, DfmFileRange *ranges);
-static int dfm_pread_exact(int fd, uint8_t *dst, uint64_t len, uint64_t off, int *out_errno, int *out_eof);
+static size_t dfm_device_page_size(const DfmGpuDevice *d);
+static void dfm_io_bounce_release(DfmGpuDevice *d, uint8_t *buf);
+static int dfm_pread_exact_ex(
+    DfmGpuDevice *d,
+    int fd,
+    uint8_t *dst,
+    uint64_t len,
+    uint64_t off,
+    uint8_t **io_bounce,
+    size_t *io_bounce_cap,
+    int *out_errno,
+    int *out_eof
+);
+#ifdef DFM_NIF_TEST_HARNESS
+static int dfm_pread_exact(
+    DfmGpuDevice *d,
+    int fd,
+    uint8_t *dst,
+    uint64_t len,
+    uint64_t off,
+    int *out_errno,
+    int *out_eof
+);
+#endif
 static int dfm_pread_ranges_to_mem(
+    DfmGpuDevice *d,
     const int *fds,
     const DfmFileRange *ranges,
     uint32_t num_ranges,

@@ -33,7 +33,178 @@ static void dfm_free_file_ranges_payload(int *fds, uint32_t num_files, DfmFileRa
     free(ranges);
 }
 
+static size_t dfm_device_page_size(const DfmGpuDevice *d) {
+    int64_t ps = (d != NULL) ? d->page_size : 0;
+    if (ps > 0 && (ps & (ps - 1)) == 0) {
+        return (size_t)ps;
+    }
+    long sys_ps = sysconf(_SC_PAGESIZE);
+    if (sys_ps > 0 && (sys_ps & (sys_ps - 1)) == 0) {
+        return (size_t)sys_ps;
+    }
+    return 4096u;
+}
+
+static size_t dfm_device_bounce_cap(const DfmGpuDevice *d) {
+    size_t ps = dfm_device_page_size(d);
+    size_t cap = (d != NULL && d->io_bounce_cap >= ps && (d->io_bounce_cap % ps) == 0u)
+        ? d->io_bounce_cap
+        : (size_t)DFM_FILE_LOAD_CHUNK_BYTES;
+    if (cap < ps) cap = ps;
+    return (cap / ps) * ps;
+}
+
+static uint8_t *dfm_io_bounce_acquire(DfmGpuDevice *d, size_t *out_cap, int *out_errno) {
+    if (out_errno) *out_errno = 0;
+    size_t ps = dfm_device_page_size(d);
+    size_t cap = dfm_device_bounce_cap(d);
+    if (out_cap) *out_cap = cap;
+    void *buf = NULL;
+    if (d != NULL) {
+        buf = atomic_exchange_explicit(&d->io_bounce_buf, NULL, memory_order_acq_rel);
+    }
+    if (buf == NULL) {
+        int rc = posix_memalign(&buf, ps, cap);
+        if (rc != 0 || buf == NULL) {
+            if (out_errno) *out_errno = (rc != 0) ? rc : ENOMEM;
+            return NULL;
+        }
+    }
+    return (uint8_t *)buf;
+}
+
+static void dfm_io_bounce_release(DfmGpuDevice *d, uint8_t *buf) {
+    if (buf == NULL) return;
+    if (d != NULL) {
+        void *expected = NULL;
+        if (atomic_compare_exchange_strong_explicit(
+                &d->io_bounce_buf, &expected, (void *)buf,
+                memory_order_release, memory_order_relaxed)) {
+            return;
+        }
+    }
+    free(buf);
+}
+
+/*
+ * Exact F_NOCACHE-hygienic pread:
+ * - Zero-copy direct pread when file offset, destination pointer, and whole-page
+ *   chunk length are page-aligned.
+ * - Page-aligned reusable bounce buffer for odd file offsets, unaligned
+ *   destination pointers (strided/concat writes), or sub-page tails so Darwin
+ *   F_NOCACHE reads never fall back into UBC page cache duplication.
+ */
+static int dfm_pread_exact_ex(
+    DfmGpuDevice *d,
+    int fd,
+    uint8_t *dst,
+    uint64_t len,
+    uint64_t off,
+    uint8_t **io_bounce,
+    size_t *io_bounce_cap,
+    int *out_errno,
+    int *out_eof
+) {
+    if (out_errno) *out_errno = 0;
+    if (out_eof) *out_eof = 0;
+    if (len == 0u) return 1;
+
+    size_t page_size = dfm_device_page_size(d);
+    uint64_t page_u64 = (uint64_t)page_size;
+    uint64_t page_mask = page_u64 - 1u;
+
+    uint64_t done = 0u;
+    while (done < len) {
+        uint64_t rem = len - done;
+        uint64_t cur_off = 0u;
+        if (!dfm_fl_add_u64(off, done, &cur_off) || cur_off > (uint64_t)INT64_MAX) {
+            if (out_errno) *out_errno = EOVERFLOW;
+            return 0;
+        }
+        uint8_t *cur_dst = dst + done;
+
+        /* Zero-copy fast path: page-aligned offset, pointer, and >= 1 whole page. */
+        if ((cur_off & page_mask) == 0u &&
+            (((uintptr_t)cur_dst) & (uintptr_t)page_mask) == 0u &&
+            rem >= page_u64) {
+            uint64_t chunk = (rem > (uint64_t)DFM_FILE_LOAD_CHUNK_BYTES)
+                ? (uint64_t)DFM_FILE_LOAD_CHUNK_BYTES
+                : rem;
+            chunk &= ~page_mask;
+            uint64_t max_off_span = (uint64_t)INT64_MAX - cur_off;
+            if (chunk > max_off_span) {
+                chunk = max_off_span & ~page_mask;
+            }
+            if (chunk >= page_u64) {
+                ssize_t n = pread(fd, cur_dst, (size_t)chunk, (off_t)cur_off);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    if (out_errno) *out_errno = errno;
+                    return 0;
+                }
+                if (n == 0) {
+                    if (out_eof) *out_eof = 1;
+                    return 0;
+                }
+                done += (uint64_t)n;
+                continue;
+            }
+        }
+
+        /* Unaligned offset, unaligned dst, or sub-page tail: page-aligned bounce read. */
+        uint8_t *bounce = *io_bounce;
+        size_t bcap = *io_bounce_cap;
+        if (bounce == NULL) {
+            int b_err = 0;
+            bounce = dfm_io_bounce_acquire(d, &bcap, &b_err);
+            if (bounce == NULL) {
+                if (out_errno) *out_errno = (b_err != 0) ? b_err : ENOMEM;
+                return 0;
+            }
+            *io_bounce = bounce;
+            *io_bounce_cap = bcap;
+        }
+
+        uint64_t aligned_off = cur_off & ~page_mask;
+        uint64_t head_skip = cur_off - aligned_off;
+        uint64_t max_take = (uint64_t)bcap - head_skip;
+        uint64_t take = (rem < max_take) ? rem : max_take;
+        uint64_t need_end = head_skip + take;
+        uint64_t want = (need_end + page_mask) & ~page_mask;
+        uint64_t max_aligned_span = (uint64_t)INT64_MAX - aligned_off;
+        if (want > max_aligned_span) {
+            want = max_aligned_span;
+        }
+        if (need_end > want) {
+            if (out_errno) *out_errno = EOVERFLOW;
+            return 0;
+        }
+
+        uint64_t got = 0u;
+        while (got < need_end) {
+            uint64_t step_off = aligned_off + got;
+            uint64_t step_want = want - got;
+            ssize_t n = pread(fd, bounce + got, (size_t)step_want, (off_t)step_off);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (out_errno) *out_errno = errno;
+                return 0;
+            }
+            if (n == 0) {
+                if (out_eof) *out_eof = 1;
+                return 0;
+            }
+            got += (uint64_t)n;
+        }
+        memcpy(cur_dst, bounce + head_skip, (size_t)take);
+        done += take;
+    }
+    return 1;
+}
+
+#ifdef DFM_NIF_TEST_HARNESS
 static int dfm_pread_exact(
+    DfmGpuDevice *d,
     int fd,
     uint8_t *dst,
     uint64_t len,
@@ -41,35 +212,16 @@ static int dfm_pread_exact(
     int *out_errno,
     int *out_eof
 ) {
-    if (out_errno) *out_errno = 0;
-    if (out_eof) *out_eof = 0;
-    uint64_t done = 0;
-    while (done < len) {
-        uint64_t rem = len - done;
-        uint64_t chunk = (rem > (uint64_t)DFM_FILE_LOAD_CHUNK_BYTES)
-            ? (uint64_t)DFM_FILE_LOAD_CHUNK_BYTES
-            : rem;
-        uint64_t cur_off = 0;
-        if (!dfm_fl_add_u64(off, done, &cur_off) || cur_off > (uint64_t)INT64_MAX) {
-            if (out_errno) *out_errno = EOVERFLOW;
-            return 0;
-        }
-        ssize_t n = pread(fd, dst + done, (size_t)chunk, (off_t)cur_off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            if (out_errno) *out_errno = errno;
-            return 0;
-        }
-        if (n == 0) {
-            if (out_eof) *out_eof = 1;
-            return 0;
-        }
-        done += (uint64_t)n;
-    }
-    return 1;
+    uint8_t *bounce = NULL;
+    size_t bounce_cap = 0u;
+    int ok = dfm_pread_exact_ex(d, fd, dst, len, off, &bounce, &bounce_cap, out_errno, out_eof);
+    dfm_io_bounce_release(d, bounce);
+    return ok;
 }
+#endif
 
 static int dfm_pread_ranges_to_mem(
+    DfmGpuDevice *d,
     const int *fds,
     const DfmFileRange *ranges,
     uint32_t num_ranges,
@@ -79,27 +231,124 @@ static int dfm_pread_ranges_to_mem(
 ) {
     if (out_errno) *out_errno = 0;
     if (out_eof) *out_eof = 0;
-    for (uint32_t i = 0; i < num_ranges; i++) {
+    uint8_t *bounce = NULL;
+    size_t bounce_cap = 0u;
+    int ok = 1;
+    for (uint32_t i = 0; i < num_ranges && ok; i++) {
         const DfmFileRange *r = &ranges[i];
         if (r->row_bytes == 0u || r->row_count == 0u) continue;
         int fd = fds[r->file_idx];
         if (r->row_count == 1u || r->row_bytes == r->dst_stride) {
             uint64_t total_len = r->row_bytes * r->row_count;
-            if (!dfm_pread_exact(fd, dst + r->dst_offset, total_len, r->file_offset, out_errno, out_eof)) {
-                return 0;
+            if (!dfm_pread_exact_ex(
+                    d, fd, dst + r->dst_offset, total_len, r->file_offset,
+                    &bounce, &bounce_cap, out_errno, out_eof)) {
+                ok = 0;
             }
         } else {
-            for (uint64_t row = 0; row < r->row_count; row++) {
+            for (uint64_t row = 0; row < r->row_count && ok; row++) {
                 uint64_t src_off = r->file_offset + row * r->row_bytes;
                 uint64_t dst_off = r->dst_offset + row * r->dst_stride;
-                if (!dfm_pread_exact(fd, dst + dst_off, r->row_bytes, src_off, out_errno, out_eof)) {
-                    return 0;
+                if (!dfm_pread_exact_ex(
+                        d, fd, dst + dst_off, r->row_bytes, src_off,
+                        &bounce, &bounce_cap, out_errno, out_eof)) {
+                    ok = 0;
                 }
             }
         }
     }
+    dfm_io_bounce_release(d, bounce);
+    return ok;
+}
+
+#define DFM_VM_PRESSURE_DEFAULT_RESERVE_MB 512ULL
+#define DFM_VM_PRESSURE_MIN_DEFAULT_BYTES  (16LL * 1024LL * 1024LL)
+
+#if defined(__APPLE__)
+static int dfm_parse_vm_reserve_mb(uint64_t *out_mb, int *out_explicit) {
+    *out_mb = DFM_VM_PRESSURE_DEFAULT_RESERVE_MB;
+    *out_explicit = 0;
+    char env_buf[64];
+    size_t env_sz = sizeof(env_buf);
+    int grc = enif_getenv("DFM_VM_PRESSURE_RESERVE_MB", env_buf, &env_sz);
+    if (grc != 0) return 1;
+    const char *env = env_buf;
+    while (*env == ' ' || *env == '\t') env++;
+    if (*env == '\0') return 1;
+    if (*env < '0' || *env > '9') return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long val = strtoull(env, &end, 10);
+    if (end == env) return 0;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0') return 0;
+    *out_mb = (errno == ERANGE) ? UINT64_MAX : (uint64_t)val;
+    *out_explicit = 1;
     return 1;
 }
+
+static int dfm_host_vm_pressure_rejects(int64_t need_bytes, int64_t *out_avail) {
+    if (out_avail) *out_avail = 0;
+    if (need_bytes <= 0) return 0;
+
+    uint64_t reserve_mb = DFM_VM_PRESSURE_DEFAULT_RESERVE_MB;
+    int explicit_env = 0;
+    (void)dfm_parse_vm_reserve_mb(&reserve_mb, &explicit_env);
+    if (explicit_env && reserve_mb == 0u) {
+        return 0;
+    }
+    if (!explicit_env && need_bytes < DFM_VM_PRESSURE_MIN_DEFAULT_BYTES) {
+        return 0;
+    }
+
+    mach_port_t host_port = mach_host_self();
+    vm_statistics64_data_t vm_stat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    kern_return_t kr = host_statistics64(
+        host_port, HOST_VM_INFO64, (host_info64_t)&vm_stat, &count
+    );
+    vm_size_t page_sz = 0;
+    if (kr == KERN_SUCCESS) {
+        if (host_page_size(host_port, &page_sz) != KERN_SUCCESS || page_sz == 0) {
+            page_sz = vm_page_size;
+        }
+    }
+    (void)mach_port_deallocate(mach_task_self(), host_port);
+    if (kr != KERN_SUCCESS || page_sz == 0) {
+        return 0;
+    }
+
+    uint64_t pages = 0u;
+    if (!dfm_fl_add_u64((uint64_t)vm_stat.free_count, (uint64_t)vm_stat.inactive_count, &pages)) {
+        pages = UINT64_MAX;
+    }
+    if (!dfm_fl_add_u64(pages, (uint64_t)vm_stat.purgeable_count, &pages)) {
+        pages = UINT64_MAX;
+    }
+    uint64_t avail_u64 = 0u;
+    if (!dfm_fl_mul_u64(pages, (uint64_t)page_sz, &avail_u64)) {
+        avail_u64 = UINT64_MAX;
+    }
+    if (out_avail) {
+        *out_avail = (avail_u64 > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)avail_u64;
+    }
+
+    uint64_t reserve_bytes = 0u;
+    if (!dfm_fl_mul_u64(reserve_mb, 1024ULL * 1024ULL, &reserve_bytes)) {
+        reserve_bytes = UINT64_MAX;
+    }
+    if (avail_u64 < reserve_bytes || (uint64_t)need_bytes > avail_u64 - reserve_bytes) {
+        return 1;
+    }
+    return 0;
+}
+#else
+static int dfm_host_vm_pressure_rejects(int64_t need_bytes, int64_t *out_avail) {
+    (void)need_bytes;
+    if (out_avail) *out_avail = 0;
+    return 0;
+}
+#endif
 
 static int dfm_ranges_fully_cover(
     const DfmFileRange *ranges,
@@ -495,7 +744,8 @@ static ERL_NIF_TERM nif_gpu_buf_from_file_ranges_dirty_io(
         ? persistent_weight_alloc_bytes(d, (int64_t)total_bytes)
         : quantize_alloc_bytes(d, (int64_t)total_bytes);
     int64_t mem_limit = atomic_load_explicit(&d->memory_limit, memory_order_relaxed);
-    if (ab <= 0 || ab == INT64_MAX || (mem_limit > 0 && ab > mem_limit)) {
+    if (ab <= 0 || ab == INT64_MAX || (mem_limit > 0 && ab > mem_limit) ||
+        (is_persistent && dfm_host_vm_pressure_rejects(ab, NULL))) {
         dfm_file_table_cleanup(ftab, ftab_count);
         free(ranges);
         return make_oom_error(env, 1, ab);
@@ -549,7 +799,7 @@ static ERL_NIF_TERM nif_gpu_buf_from_file_ranges_dirty_io(
 
             int io_errno = 0, io_eof = 0;
             int read_ok = dfm_pread_ranges_to_mem(
-                fds_tmp, ranges, (uint32_t)range_list_len, (uint8_t *)mem, &io_errno, &io_eof
+                d, fds_tmp, ranges, (uint32_t)range_list_len, (uint8_t *)mem, &io_errno, &io_eof
             );
             free(fds_tmp);
             dfm_file_table_cleanup(ftab, ftab_count);

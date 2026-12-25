@@ -122,6 +122,8 @@ static int dfm_gpu_test_teardown_device_timeout(DfmGpuDevice *d, int timeout_ms)
         dfm_m4_call_ctx_destroy(d->m4_ctx);
         d->m4_ctx = NULL;
     }
+    void *io_bounce = atomic_exchange_explicit(&d->io_bounce_buf, NULL, memory_order_acq_rel);
+    free(io_bounce);
     atomic_store_explicit(&d->num_streams, 0, memory_order_release);
     return 0;
 }

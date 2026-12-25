@@ -522,4 +522,18 @@ static inline int enif_send(ErlNifEnv *env, const ErlNifPid *to_pid, ErlNifEnv *
     return 1;
 }
 
+static inline int enif_getenv(const char *key, char *value, size_t *value_size) {
+    if (!key || !value_size) return -1;
+    const char *v = getenv(key);
+    if (!v) return -1;
+    size_t need = strlen(v) + 1u;
+    if (!value || *value_size < need) {
+        *value_size = need;
+        return 1;
+    }
+    memcpy(value, v, need);
+    *value_size = need;
+    return 0;
+}
+
 #endif /* DFM_TEST_MOCK_ERL_NIF_H */

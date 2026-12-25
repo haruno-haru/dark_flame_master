@@ -372,6 +372,15 @@ static ERL_NIF_TERM nif_gpu_init_runtime(ErlNifEnv *env, int argc, const ERL_NIF
     atomic_init(&d->retired_kernels_count, 0);
     atomic_init(&d->pending_retire_kernels_count, 0);
     atomic_init(&d->destroyed_kernels_count, 0);
+    atomic_init(&d->io_bounce_buf, NULL);
+    {
+        size_t ps = (d->page_size > 0 && (d->page_size & (d->page_size - 1)) == 0)
+            ? (size_t)d->page_size
+            : 4096u;
+        size_t bcap = (size_t)DFM_FILE_LOAD_CHUNK_BYTES;
+        if (bcap < ps) bcap = ps;
+        d->io_bounce_cap = (bcap / ps) * ps;
+    }
 
     pthread_mutex_lock(&rt_state->lock);
     DfmGpuDevice *winner = find_pinned_gpu_dev_locked(rt_state, (int32_t)device_id);

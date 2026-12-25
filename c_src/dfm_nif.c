@@ -13,6 +13,8 @@
 #define PATH_MAX 4096
 #endif
 #if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_host.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <pthread/qos.h>

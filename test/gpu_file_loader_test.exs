@@ -457,6 +457,76 @@ defmodule DarkFlameMaster.GPUFileLoaderTest do
       assert {:error, :invalid_range} = GPU.from_file_ranges(:u8, {16}, [{reg, 0, 12, 8}])
       assert {:error, :invalid_range} = GPU.from_file_ranges(:u8, {32}, [{reg, 0, 0, 16, 8, 2}])
     end
+
+    @tag :gpu
+    test "aligned bounce-buffer reads preserve exact bytes across odd offsets, >4 MiB spans, and VM pressure gate" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      # 5 MiB + 17 bytes deterministic pattern covering multi-chunk >4 MiB and sub-page tails.
+      n_bytes = 5 * 1024 * 1024 + 17
+      pattern = :binary.copy(for(i <- 0..250, into: <<>>, do: <<rem(i * 41 + 7, 256)>>), 21_000)
+      raw = binary_part(pattern, 0, n_bytes)
+      path = Path.join(dir, "bounce_exact.bin")
+      File.write!(path, raw)
+
+      for {off, len} <- [
+            {1, 4 * 1024 * 1024 + 513},
+            {512, 65_537},
+            {16_383, 19},
+            {16_385, 32_769}
+          ] do
+        t =
+          GPU.from_file_ranges!(:u8, {len}, [{path, off, 0, len}], alloc_mode: :persistent_weight)
+
+        assert Nx.to_binary(t) == binary_part(raw, off, len)
+        Nx.backend_deallocate(t)
+      end
+
+      # Unaligned dst offset concat (first slice 333 bytes, second starts at dst offset 333).
+      t_cat =
+        GPU.from_file_ranges!(
+          :u8,
+          {20_000},
+          [{path, 16_383, 0, 333}, {path, 512, 333, 19_667}],
+          alloc_mode: :persistent_weight
+        )
+
+      assert Nx.to_binary(t_cat) ==
+               binary_part(raw, 16_383, 333) <> binary_part(raw, 512, 19_667)
+
+      Nx.backend_deallocate(t_cat)
+
+      # macOS HOST_VM_INFO64 persistent-weight pressure gate: reject huge reserve, allow 0/unset.
+      if match?({:unix, :darwin}, :os.type()) do
+        prev = System.get_env("DFM_VM_PRESSURE_RESERVE_MB")
+
+        on_exit(fn ->
+          if prev == nil,
+            do: System.delete_env("DFM_VM_PRESSURE_RESERVE_MB"),
+            else: System.put_env("DFM_VM_PRESSURE_RESERVE_MB", prev)
+        end)
+
+        System.put_env("DFM_VM_PRESSURE_RESERVE_MB", "99999999")
+
+        assert {:error, %GPU.OutOfMemoryError{}} =
+                 GPU.from_file_ranges(:u8, {4096}, [{path, 512, 0, 4096}],
+                   alloc_mode: :persistent_weight
+                 )
+
+        System.put_env("DFM_VM_PRESSURE_RESERVE_MB", "0")
+
+        t_ok =
+          GPU.from_file_ranges!(:u8, {4096}, [{path, 512, 0, 4096}],
+            alloc_mode: :persistent_weight
+          )
+
+        assert Nx.to_binary(t_ok) == binary_part(raw, 512, 4096)
+        Nx.backend_deallocate(t_ok)
+      end
+
+      :ok = GPU.sync()
+    end
   end
 
   describe "Safetensors index and interval security validation" do
