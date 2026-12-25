@@ -4,6 +4,7 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
   import DarkFlameMaster.Metal4Plan.ABI, only: [cast_type_code: 1]
 
   alias DarkFlameMaster.Metal4Plan.{Lower, Peephole}
+  alias DarkFlameMaster.Metal4Plan
   alias DarkFlameMaster.SymDim
 
   ## General MoE Decode Peephole Fusion (2-Dispatch Zero-SMEM Gate/Up GLU + Down/Combine)
@@ -78,12 +79,35 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
     end
   end
 
+  @doc false
+  def moe_expert_glu_enabled? do
+    case System.get_env("DFM_M4_MOE_EXPERT_GLU") do
+      v when v in ["1", "true", "TRUE", "yes", "on"] ->
+        true
+
+      v when v in ["0", "false", "FALSE", "no", "off"] ->
+        false
+
+      _ ->
+        info = Metal4Plan.bridge_info()
+        dev_name = info |> Map.get(:device_name, "") |> to_string()
+        gpu_arch = info |> Map.get(:gpu_arch, "") |> to_string()
+
+        not (String.ends_with?(gpu_arch, "s") or String.ends_with?(gpu_arch, "d") or
+               String.contains?(dev_name, "Max") or String.contains?(dev_name, "Ultra"))
+    end
+  end
+
   defp eligible_moe_glu_gather?(q, fctx) do
+    allow_mid_batch_glu? = moe_expert_glu_enabled?()
+
     m_ok? =
       if SymDim.static_int?(q.m_lhs) do
-        q.m_lhs >= 1 and (q.m_lhs <= 8 or (SymDim.static_int?(q.e) and q.e <= 1024))
+        q.m_lhs >= 1 and
+          (q.m_lhs <= 8 or
+             (allow_mid_batch_glu? and SymDim.static_int?(q.e) and q.e <= 1024))
       else
-        SymDim.static_int?(q.e) and q.e <= 1024
+        allow_mid_batch_glu? and SymDim.static_int?(q.e) and q.e <= 1024
       end
 
     q.x_mode == :broadcast_t and

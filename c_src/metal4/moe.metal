@@ -811,7 +811,7 @@ kernel void dfm_m4_moe_route_plan(
                 if (t0 + ti < p.max_tiles) {
                     uint s = start + ti * bm;
                     uint c = min(bm, cnt - ti * bm);
-                    tile_desc[t0 + ti] = uint4(exp_val, s, c, 0u);
+                    tile_desc[t0 + ti] = uint4(exp_val, s, c, cnt);
                 }
             }
         }
@@ -1844,21 +1844,22 @@ __attribute__((noinline)) static void dfm_moe_expert_glu_unaligned_x(
     uint e,
     uint start,
     uint count,
+    uint expert_total,
     uint n0,
     uint sid,
     uint lid
 ) {
-    if (count == 1u) {
+    if (expert_total <= 3u && count == 1u) {
         dfm_moe_expert_glu_gemv<T, 1u, false>(
             x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
             e, start, count, n0, sid, lid
         );
-    } else if (count == 2u) {
+    } else if (expert_total <= 3u && count == 2u) {
         dfm_moe_expert_glu_gemv<T, 2u, false>(
             x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
             e, start, count, n0, sid, lid
         );
-    } else if (count == 3u) {
+    } else if (expert_total <= 3u && count == 3u) {
         dfm_moe_expert_glu_gemv<T, 3u, false>(
             x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
             e, start, count, n0, sid, lid
@@ -1905,10 +1906,12 @@ static void dfm_gather_qmm_w4g64_expert_glu_impl(
     uint raw_e = td.x;
     uint start = td.y;
     uint count = td.z;
+    uint expert_total = (td.w != 0u) ? td.w : count;
     uint pairs = p.M * p.K_top;
     if (count == 0u || start >= pairs) return;
     if (count > p.bm) count = p.bm;
     if (start + count > pairs) count = pairs - start;
+    if (expert_total < count) expert_total = count;
 
     /* Sentinel OOB expert index: zero output rows for all OOB pairs in this tile. */
     if (raw_e >= p.E) {
@@ -1929,22 +1932,22 @@ static void dfm_gather_qmm_w4g64_expert_glu_impl(
     if (__builtin_expect((ulong(x) & 7ul) != 0ul, 0)) {
         dfm_moe_expert_glu_unaligned_x<T>(
             x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
-            raw_e, start, count, n0, sid, lid
+            raw_e, start, count, expert_total, n0, sid, lid
         );
         return;
     }
 
-    if (count == 1u) {
+    if (expert_total <= 3u && count == 1u) {
         dfm_moe_expert_glu_gemv<T, 1u, true>(
             x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
             raw_e, start, count, n0, sid, lid
         );
-    } else if (count == 2u) {
+    } else if (expert_total <= 3u && count == 2u) {
         dfm_moe_expert_glu_gemv<T, 2u, true>(
             x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
             raw_e, start, count, n0, sid, lid
         );
-    } else if (count == 3u) {
+    } else if (expert_total <= 3u && count == 3u) {
         dfm_moe_expert_glu_gemv<T, 3u, true>(
             x, gate_w, gate_s, gate_b, up_w, up_s, up_b, sorted_pairs, out, p,
             raw_e, start, count, n0, sid, lid

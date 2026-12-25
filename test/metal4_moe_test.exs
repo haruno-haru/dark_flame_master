@@ -858,135 +858,164 @@ defmodule DarkFlameMaster.Metal4MoeTest do
 
   describe "Metal 4 plan lowering for GPU-sorted adaptive W4 g64 MoE prefill" do
     test "shares ONE MOE_ROUTE_PLAN across gate, up, and down for M=16, 128, 512 and switches dynamically" do
-      moe = fn x, rw, gq, uq, dq, r -> paired_moe_ffn(x, rw, gq, uq, dq, 4, :bf16, r) end
-      gq = make_qw({16, 64, 128}, :bf16, 11, 0.2)
-      uq = make_qw({16, 64, 128}, :bf16, 12, 0.2)
-      dq = make_qw({16, 128, 64}, :bf16, 13, 0.2)
+      prev_glu_env = System.get_env("DFM_M4_MOE_EXPERT_GLU")
+      System.put_env("DFM_M4_MOE_EXPERT_GLU", "1")
 
-      for m <- [16, 128, 512] do
-        tmpls = [
-          Nx.template({m, 128}, :bf16),
+      try do
+        moe = fn x, rw, gq, uq, dq, r -> paired_moe_ffn(x, rw, gq, uq, dq, 4, :bf16, r) end
+        gq = make_qw({16, 64, 128}, :bf16, 11, 0.2)
+        uq = make_qw({16, 64, 128}, :bf16, 12, 0.2)
+        dq = make_qw({16, 128, 64}, :bf16, 13, 0.2)
+
+        for m <- [16, 128, 512] do
+          tmpls = [
+            Nx.template({m, 128}, :bf16),
+            Nx.template({16, 128}, :bf16),
+            Nx.to_template(gq),
+            Nx.to_template(uq),
+            Nx.to_template(dq),
+            Nx.donatable(Nx.template({m, 128}, :bf16))
+          ]
+
+          assert compile_plan_kids(moe, tmpls, staged_w4_ok: true, prefill_nax_ok: true) == [
+                   140,
+                   136,
+                   155,
+                   215,
+                   156,
+                   141
+                 ]
+        end
+
+        dyn_tmpls = [
+          DarkFlameMaster.dyn({:m, 128}, :bf16),
           Nx.template({16, 128}, :bf16),
           Nx.to_template(gq),
           Nx.to_template(uq),
           Nx.to_template(dq),
-          Nx.donatable(Nx.template({m, 128}, :bf16))
+          DarkFlameMaster.dyn({:m, 128}, :bf16, donatable?: true)
         ]
 
-        assert compile_plan_kids(moe, tmpls, staged_w4_ok: true, prefill_nax_ok: true) == [
-                 140,
-                 136,
-                 155,
-                 215,
-                 156,
-                 141
-               ]
-      end
+        {dyn_graph, _} = Dynamic.build_graph(moe, dyn_tmpls, device: :gpu)
+        {:ok, dyn_plan} = Metal4Plan.compile(dyn_graph, staged_w4_ok: true, prefill_nax_ok: true)
+        {:ok, bin1, _} = Metal4Plan.encode(dyn_plan, {1})
+        {:ok, bin24, _} = Metal4Plan.encode(dyn_plan, {24})
 
-      dyn_tmpls = [
-        DarkFlameMaster.dyn({:m, 128}, :bf16),
-        Nx.template({16, 128}, :bf16),
-        Nx.to_template(gq),
-        Nx.to_template(uq),
-        Nx.to_template(dq),
-        DarkFlameMaster.dyn({:m, 128}, :bf16, donatable?: true)
-      ]
+        assert Enum.count(plan_kernel_ids(bin1), &(&1 == 149)) == 1 and
+                 Enum.count(plan_kernel_ids(bin1), &(&1 == 147)) == 1 and
+                 155 not in plan_kernel_ids(bin1)
 
-      {dyn_graph, _} = Dynamic.build_graph(moe, dyn_tmpls, device: :gpu)
-      {:ok, dyn_plan} = Metal4Plan.compile(dyn_graph, staged_w4_ok: true, prefill_nax_ok: true)
-      {:ok, bin1, _} = Metal4Plan.encode(dyn_plan, {1})
-      {:ok, bin24, _} = Metal4Plan.encode(dyn_plan, {24})
+        assert Enum.count(plan_kernel_ids(bin24), &(&1 == 155)) == 1 and
+                 Enum.count(plan_kernel_ids(bin24), &(&1 == 215)) == 1 and
+                 Enum.count(plan_kernel_ids(bin24), &(&1 == 156)) == 1
 
-      assert Enum.count(plan_kernel_ids(bin1), &(&1 == 149)) == 1 and
-               Enum.count(plan_kernel_ids(bin1), &(&1 == 147)) == 1 and
-               155 not in plan_kernel_ids(bin1)
+        # Gated strictly on staged_w4_ok (independent of prefill_nax_ok)
+        {:ok, no_staged} =
+          Metal4Plan.compile(dyn_graph, staged_w4_ok: false, prefill_nax_ok: true)
 
-      assert Enum.count(plan_kernel_ids(bin24), &(&1 == 155)) == 1 and
-               Enum.count(plan_kernel_ids(bin24), &(&1 == 215)) == 1 and
-               Enum.count(plan_kernel_ids(bin24), &(&1 == 156)) == 1
+        assert :unsupported = Metal4Plan.encode(no_staged, {24})
 
-      # Gated strictly on staged_w4_ok (independent of prefill_nax_ok)
-      {:ok, no_staged} = Metal4Plan.compile(dyn_graph, staged_w4_ok: false, prefill_nax_ok: true)
-      assert :unsupported = Metal4Plan.encode(no_staged, {24})
+        {:ok, staged_only} =
+          Metal4Plan.compile(dyn_graph, staged_w4_ok: true, prefill_nax_ok: false)
 
-      {:ok, staged_only} =
-        Metal4Plan.compile(dyn_graph, staged_w4_ok: true, prefill_nax_ok: false)
+        {:ok, bin_so, _} = Metal4Plan.encode(staged_only, {24})
 
-      {:ok, bin_so, _} = Metal4Plan.encode(staged_only, {24})
+        assert 155 in plan_kernel_ids(bin_so) and 215 in plan_kernel_ids(bin_so) and
+                 156 in plan_kernel_ids(bin_so)
 
-      assert 155 in plan_kernel_ids(bin_so) and 215 in plan_kernel_ids(bin_so) and
-               156 in plan_kernel_ids(bin_so)
+        # Adaptive bm selection: sparse (pairs < 12 * E) -> bm=16, dense (pairs >= 12 * E) -> bm=32
+        extract_route_and_expert = fn bin ->
+          <<_::binary-size(8), ncmd::unsigned-little-32, _::binary-size(12), rest::binary>> = bin
 
-      # Adaptive bm selection: sparse (pairs < 12 * E) -> bm=16, dense (pairs >= 12 * E) -> bm=32
-      extract_route_and_expert = fn bin ->
-        <<_::binary-size(8), ncmd::unsigned-little-32, _::binary-size(12), rest::binary>> = bin
+          for idx <- 0..(ncmd - 1) do
+            cmd = binary_part(rest, idx * 504, 504)
 
-        for idx <- 0..(ncmd - 1) do
-          cmd = binary_part(rest, idx * 504, 504)
+            <<kid::unsigned-little-16, _::binary-size(14), gx::unsigned-little-32,
+              gy::unsigned-little-32, gz::unsigned-little-32, tg_x::unsigned-little-32,
+              _::binary-size(8), _args::binary-size(336), params::binary-size(128)>> = cmd
 
-          <<kid::unsigned-little-16, _::binary-size(14), gx::unsigned-little-32,
-            gy::unsigned-little-32, gz::unsigned-little-32, tg_x::unsigned-little-32,
-            _::binary-size(8), _args::binary-size(336), params::binary-size(128)>> = cmd
-
-          {kid, {gx, gy, gz}, tg_x, params}
+            {kid, {gx, gy, gz}, tg_x, params}
+          end
         end
-      end
 
-      # M=16, K_top=4, E=16 -> pairs=64 < 192 -> bm=16, max_tiles=4+16+1=21
-      {:ok, bin_sparse, _} = Metal4Plan.encode(dyn_plan, {16})
-      cmds_sp = extract_route_and_expert.(bin_sparse)
-      {155, {1, 1, 1}, 256, rp_sp} = Enum.find(cmds_sp, &(elem(&1, 0) == 155))
+        # M=16, K_top=4, E=16 -> pairs=64 < 192 -> bm=16, max_tiles=4+16+1=21
+        {:ok, bin_sparse, _} = Metal4Plan.encode(dyn_plan, {16})
+        cmds_sp = extract_route_and_expert.(bin_sparse)
+        {155, {1, 1, 1}, 256, rp_sp} = Enum.find(cmds_sp, &(elem(&1, 0) == 155))
 
-      <<64::unsigned-little-32, 16::unsigned-little-32, bm_sp::unsigned-little-32,
-        mt_sp::unsigned-little-32, _::binary>> = rp_sp
+        <<64::unsigned-little-32, 16::unsigned-little-32, bm_sp::unsigned-little-32,
+          mt_sp::unsigned-little-32, _::binary>> = rp_sp
 
-      assert {bm_sp, mt_sp} == {16, 21}
+        assert {bm_sp, mt_sp} == {16, 21}
 
-      [{215, {egx_sp, egy_sp, 1}, 128, egp_sp}] = Enum.filter(cmds_sp, &(elem(&1, 0) == 215))
+        [{215, {egx_sp, egy_sp, 1}, 128, egp_sp}] = Enum.filter(cmds_sp, &(elem(&1, 0) == 215))
 
-      <<16::unsigned-little-32, 4::unsigned-little-32, 16::unsigned-little-32,
-        n_eg_sp::unsigned-little-32, _::binary-size(28), egbm_sp::unsigned-little-32,
-        egmt_sp::unsigned-little-32, _::binary>> = egp_sp
+        <<16::unsigned-little-32, 4::unsigned-little-32, 16::unsigned-little-32,
+          n_eg_sp::unsigned-little-32, _::binary-size(28), egbm_sp::unsigned-little-32,
+          egmt_sp::unsigned-little-32, _::binary>> = egp_sp
 
-      assert {egbm_sp, egmt_sp} == {16, 21}
-      assert egx_sp == 21 and egy_sp == div(n_eg_sp + 31, 32)
+        assert {egbm_sp, egmt_sp} == {16, 21}
+        assert egx_sp == 21 and egy_sp == div(n_eg_sp + 31, 32)
 
-      experts_sp = Enum.filter(cmds_sp, &(elem(&1, 0) == 156))
-      assert length(experts_sp) == 1
+        experts_sp = Enum.filter(cmds_sp, &(elem(&1, 0) == 156))
+        assert length(experts_sp) == 1
 
-      for {156, {gx, gy, 1}, 128, ep} <- experts_sp do
-        <<_::binary-size(8), n_ep::unsigned-little-32, _::binary-size(24),
-          ebm::unsigned-little-32, emt::unsigned-little-32, _::binary>> = ep
+        for {156, {gx, gy, 1}, 128, ep} <- experts_sp do
+          <<_::binary-size(8), n_ep::unsigned-little-32, _::binary-size(24),
+            ebm::unsigned-little-32, emt::unsigned-little-32, _::binary>> = ep
 
-        assert {ebm, emt} == {16, 21}
-        assert gx == 21 and gy == div(n_ep + 63, 64)
-      end
+          assert {ebm, emt} == {16, 21}
+          assert gx == 21 and gy == div(n_ep + 63, 64)
+        end
 
-      # M=128, K_top=4, E=16 -> pairs=512 >= 192 -> bm=32, max_tiles=16+16+1=33
-      {:ok, bin_dense, _} = Metal4Plan.encode(dyn_plan, {128})
-      cmds_dn = extract_route_and_expert.(bin_dense)
-      {155, {1, 1, 1}, 256, rp_dn} = Enum.find(cmds_dn, &(elem(&1, 0) == 155))
+        # M=128, K_top=4, E=16 -> pairs=512 >= 192 -> bm=32, max_tiles=16+16+1=33
+        {:ok, bin_dense, _} = Metal4Plan.encode(dyn_plan, {128})
+        cmds_dn = extract_route_and_expert.(bin_dense)
+        {155, {1, 1, 1}, 256, rp_dn} = Enum.find(cmds_dn, &(elem(&1, 0) == 155))
 
-      <<512::unsigned-little-32, 16::unsigned-little-32, bm_dn::unsigned-little-32,
-        mt_dn::unsigned-little-32, _::binary>> = rp_dn
+        <<512::unsigned-little-32, 16::unsigned-little-32, bm_dn::unsigned-little-32,
+          mt_dn::unsigned-little-32, _::binary>> = rp_dn
 
-      assert {bm_dn, mt_dn} == {32, 33}
+        assert {bm_dn, mt_dn} == {32, 33}
 
-      [{215, {egx_dn, egy_dn, 1}, 128, egp_dn}] = Enum.filter(cmds_dn, &(elem(&1, 0) == 215))
+        [{215, {egx_dn, egy_dn, 1}, 128, egp_dn}] = Enum.filter(cmds_dn, &(elem(&1, 0) == 215))
 
-      <<128::unsigned-little-32, 4::unsigned-little-32, 16::unsigned-little-32,
-        n_eg_dn::unsigned-little-32, _::binary-size(28), egbm_dn::unsigned-little-32,
-        egmt_dn::unsigned-little-32, _::binary>> = egp_dn
+        <<128::unsigned-little-32, 4::unsigned-little-32, 16::unsigned-little-32,
+          n_eg_dn::unsigned-little-32, _::binary-size(28), egbm_dn::unsigned-little-32,
+          egmt_dn::unsigned-little-32, _::binary>> = egp_dn
 
-      assert {egbm_dn, egmt_dn} == {32, 33}
-      assert egx_dn == 33 and egy_dn == div(n_eg_dn + 31, 32)
+        assert {egbm_dn, egmt_dn} == {32, 33}
+        assert egx_dn == 33 and egy_dn == div(n_eg_dn + 31, 32)
 
-      for {156, {gx, gy, 1}, 128, ep} <- Enum.filter(cmds_dn, &(elem(&1, 0) == 156)) do
-        <<_::binary-size(8), n_ep::unsigned-little-32, _::binary-size(24),
-          ebm::unsigned-little-32, emt::unsigned-little-32, _::binary>> = ep
+        for {156, {gx, gy, 1}, 128, ep} <- Enum.filter(cmds_dn, &(elem(&1, 0) == 156)) do
+          <<_::binary-size(8), n_ep::unsigned-little-32, _::binary-size(24),
+            ebm::unsigned-little-32, emt::unsigned-little-32, _::binary>> = ep
 
-        assert {ebm, emt} == {32, 33}
-        assert gx == 33 and gy == div(n_ep + 63, 64)
+          assert {ebm, emt} == {32, 33}
+          assert gx == 33 and gy == div(n_ep + 63, 64)
+        end
+
+        # Explicit opt-out restores split NAX (156, 156) without expert_glu (215) at M=16
+        System.put_env("DFM_M4_MOE_EXPERT_GLU", "0")
+
+        tmpls16 = [
+          Nx.template({16, 128}, :bf16),
+          Nx.template({16, 128}, :bf16),
+          Nx.to_template(gq),
+          Nx.to_template(uq),
+          Nx.to_template(dq),
+          Nx.donatable(Nx.template({16, 128}, :bf16))
+        ]
+
+        split_kids = compile_plan_kids(moe, tmpls16, staged_w4_ok: true, prefill_nax_ok: true)
+
+        assert 155 in split_kids and 215 not in split_kids and
+                 Enum.count(split_kids, &(&1 == 156)) == 3
+      after
+        case prev_glu_env do
+          nil -> System.delete_env("DFM_M4_MOE_EXPERT_GLU")
+          val -> System.put_env("DFM_M4_MOE_EXPERT_GLU", val)
+        end
       end
     end
   end
@@ -1440,170 +1469,213 @@ defmodule DarkFlameMaster.Metal4MoeTest do
 
     @tag :gpu
     test "fused expert_glu covers bf16/f16, paired/stacked, routing tile regimes, OOB zeros, overflow fallback, and unaligned x/N" do
-      opts = prefill_compile_opts()
+      prev_glu_env = System.get_env("DFM_M4_MOE_EXPERT_GLU")
+      System.put_env("DFM_M4_MOE_EXPERT_GLU", "1")
 
-      # 1) Paired (affine/symmetric) and stacked (silu_on_up false/true) across M=2,4,8 (decode 149/150)
-      #    and M=12,16,32 (fused expert_glu 215/216), hitting count=1,2,3 (GEMV), 4..16 (NAX), 17..32 (2x2 NAX),
-      #    empty experts, and duplicate tokens routed to the same expert.
-      for {dtype, dec_kid, exp_kid} <- [{{:bf, 16}, 149, 215}, {{:f, 16}, 150, 216}],
-          mode <- [:affine, :symmetric] do
-        {e, h, inter, k_top} = {12, 128, 67, 4}
-        gq = make_qw({e, inter, h}, dtype, 1801, 0.25, mode)
-        uq = make_qw({e, inter, h}, dtype, 1802, 0.25, mode)
-        guq = make_qw({e, 2 * inter, h}, dtype, 1803, 0.25, mode)
+      try do
+        opts = prefill_compile_opts()
 
-        paired_glu = fn xv, g, u, ri ->
-          gv = Quantization.gather_matmul(xv, g, ri)
-          uv = Quantization.gather_matmul(xv, u, ri)
+        # 1) Paired (affine/symmetric) and stacked (silu_on_up false/true) across M=2,4,8 (decode 149/150)
+        #    and M=12,16,32 (fused expert_glu 215/216), hitting count=1,2,3 (GEMV), 4..16 (NAX), 17..32 (2x2 NAX),
+        #    empty experts, and duplicate tokens routed to the same expert.
+        for {dtype, dec_kid, exp_kid} <- [{{:bf, 16}, 149, 215}, {{:f, 16}, 150, 216}],
+            mode <- [:affine, :symmetric] do
+          {e, h, inter, k_top} = {12, 128, 67, 4}
+          gq = make_qw({e, inter, h}, dtype, 1801, 0.25, mode)
+          uq = make_qw({e, inter, h}, dtype, 1802, 0.25, mode)
+          guq = make_qw({e, 2 * inter, h}, dtype, 1803, 0.25, mode)
+
+          paired_glu = fn xv, g, u, ri ->
+            gv = Quantization.gather_matmul(xv, g, ri)
+            uv = Quantization.gather_matmul(xv, u, ri)
+            Nx.multiply(Nx.multiply(gv, Nx.sigmoid(gv)), uv)
+          end
+
+          stacked_glu_rev = fn xv, gu, ri ->
+            p = Quantization.gather_matmul(xv, gu, ri)
+            gv = Nx.slice_along_axis(p, 0, inter, axis: -1)
+            uv = Nx.slice_along_axis(p, inter, inter, axis: -1)
+            Nx.multiply(gv, Nx.multiply(uv, Nx.sigmoid(uv)))
+          end
+
+          for m <- [2, 8, 12, 32] do
+            x = aperiodic_tensor({m, h}, dtype, 1810 + m, 0.45)
+
+            # Craft routing with count=1 (exp 0), count=2 (exp 1), count=3 (exp 2), count=5 (exp 3),
+            # remaining pairs (up to 28+ at M=32) concentrated on exp 4, and experts 5..11 left empty.
+            # Also include duplicate expert assignment within a single token row.
+            base_pairs = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3]
+            total_p = m * k_top
+
+            idx_flat =
+              if total_p <= length(base_pairs) do
+                Enum.take(base_pairs, total_p)
+              else
+                base_pairs ++ List.duplicate(4, total_p - length(base_pairs))
+              end
+
+            ri =
+              Nx.tensor(idx_flat, type: :s32, backend: Nx.BinaryBackend)
+              |> Nx.reshape({m, k_top})
+
+            p_tmpls = Enum.map([x, gq, uq, ri], &Nx.to_template/1)
+            s_tmpls = Enum.map([x, guq, ri], &Nx.to_template/1)
+
+            if metal4_enabled?() and (m <= 8 or staged_w4_enabled?()) do
+              expected_kids = if m <= 8, do: [dec_kid], else: [155, exp_kid]
+              assert compile_plan_kids(paired_glu, p_tmpls) == expected_kids
+              assert compile_plan_kids(stacked_glu_rev, s_tmpls) == expected_kids
+            end
+
+            run_opts = if m <= 8, do: decode_compile_opts(), else: opts
+            cp = DarkFlameMaster.compile(paired_glu, p_tmpls, run_opts)
+            cs = DarkFlameMaster.compile(stacked_glu_rev, s_tmpls, run_opts)
+
+            assert_allclose(
+              cp.(to_gpu(x), transfer_qw(gq), transfer_qw(uq), to_gpu(ri)),
+              paired_glu.(x, gq, uq, ri),
+              dtype
+            )
+
+            assert_allclose(
+              cs.(to_gpu(x), transfer_qw(guq), to_gpu(ri)),
+              stacked_glu_rev.(x, guq, ri),
+              dtype
+            )
+          end
+        end
+
+        # 2) OOB expert IDs (s32 & s64) on dirty pool produce exact zeros; unaligned x + odd N works
+        {e, n, k, m, k_top} = {6, 37, 64, 12, 4}
+        x_pad = aperiodic_tensor({m * k + 1}, {:bf, 16}, 1850, 0.35)
+        gq_o = make_qw({e, n, k}, {:bf, 16}, 1851, 0.3, :affine)
+        uq_o = make_qw({e, n, k}, {:bf, 16}, 1852, 0.3, :affine)
+
+        idx_oob =
+          for pos <- 0..(m * k_top - 1),
+              do: if(rem(pos, 6) == 0, do: -1, else: if(rem(pos, 6) == 3, do: e + 2, else: 0))
+
+        ri_oob =
+          Nx.tensor(idx_oob, type: :s32, backend: Nx.BinaryBackend) |> Nx.reshape({m, k_top})
+
+        fun_un_oob = fn xp, g, u, r ->
+          xv = Nx.slice(xp, [1], [m * k]) |> Nx.reshape({m, k})
+          gv = Quantization.gather_matmul(xv, g, r)
+          uv = Quantization.gather_matmul(xv, u, r)
           Nx.multiply(Nx.multiply(gv, Nx.sigmoid(gv)), uv)
         end
 
-        stacked_glu_rev = fn xv, gu, ri ->
-          p = Quantization.gather_matmul(xv, gu, ri)
-          gv = Nx.slice_along_axis(p, 0, inter, axis: -1)
-          uv = Nx.slice_along_axis(p, inter, inter, axis: -1)
-          Nx.multiply(gv, Nx.multiply(uv, Nx.sigmoid(uv)))
+        c_oob =
+          DarkFlameMaster.compile(
+            fun_un_oob,
+            Enum.map([x_pad, gq_o, uq_o, ri_oob], &Nx.to_template/1),
+            opts
+          )
+
+        prefill_dirty_pool!(m * k_top * n * 2)
+        got_oob = c_oob.(to_gpu(x_pad), transfer_qw(gq_o), transfer_qw(uq_o), to_gpu(ri_oob))
+        assert_allclose(got_oob, fun_un_oob.(x_pad, gq_o, uq_o, ri_oob), {:bf, 16})
+        got_oob_h = Nx.backend_copy(got_oob, Nx.BinaryBackend)
+
+        for {exp_id, pos} <- Enum.with_index(idx_oob), exp_id < 0 or exp_id >= e do
+          assert Enum.all?(
+                   Nx.slice(got_oob_h, [div(pos, k_top), rem(pos, k_top), 0], [1, 1, n])
+                   |> to_host_f32(),
+                   &(&1 == 0.0)
+                 )
         end
 
-        for m <- [2, 8, 12, 32] do
-          x = aperiodic_tensor({m, h}, dtype, 1810 + m, 0.45)
+        # 3) F16 weight-overflow fallback on expert_glu (count=28 > 16 and count=12 <= 16):
+        #    nibble 1, scale=8192 -> 15*8192 > 65504 triggers fallback; x=2^-15 -> dot=16 -> silu(16)*16 ~ 256
+        {ef, nf, kf, mf, ktf} = {4, 35, 64, 10, 4}
 
-          # Craft routing with count=1 (exp 0), count=2 (exp 1), count=3 (exp 2), count=5 (exp 3),
-          # remaining pairs (up to 28+ at M=32) concentrated on exp 4, and experts 5..11 left empty.
-          # Also include duplicate expert assignment within a single token row.
-          base_pairs = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3]
-          total_p = m * k_top
+        xf =
+          Nx.broadcast(
+            Nx.tensor(0.000030517578125, type: :f16, backend: Nx.BinaryBackend),
+            {mf, kf}
+          )
 
-          idx_flat =
-            if total_p <= length(base_pairs) do
-              Enum.take(base_pairs, total_p)
-            else
-              base_pairs ++ List.duplicate(4, total_p - length(base_pairs))
+        pk1 =
+          Nx.broadcast(
+            Nx.tensor(0x1111_1111, type: :u32, backend: Nx.BinaryBackend),
+            {ef, nf, div(kf, 8)}
+          )
+
+        scf = Nx.broadcast(Nx.tensor(8192.0, type: :f16, backend: Nx.BinaryBackend), {ef, nf, 1})
+        bif = Nx.broadcast(Nx.tensor(0.0, type: :f16, backend: Nx.BinaryBackend), {ef, nf, 1})
+        qwf = Quantization.new(pk1, scf, bif, bits: 4, group_size: 64, mode: :affine)
+
+        rif =
+          Nx.tensor(List.duplicate(0, 28) ++ List.duplicate(1, 12),
+            type: :s32,
+            backend: Nx.BinaryBackend
+          )
+          |> Nx.reshape({mf, ktf})
+
+        fun_ovf = fn xv, g, u, r ->
+          gv = Quantization.gather_matmul(xv, g, r)
+          uv = Quantization.gather_matmul(xv, u, r)
+          Nx.multiply(Nx.multiply(gv, Nx.sigmoid(gv)), uv)
+        end
+
+        c_ovf =
+          DarkFlameMaster.compile(
+            fun_ovf,
+            Enum.map([xf, qwf, qwf, rif], &Nx.to_template/1),
+            opts
+          )
+
+        xf_g = to_gpu(xf)
+        qwf_g = transfer_qw(qwf)
+        rif_g = to_gpu(rif)
+        got_ovf = c_ovf.(xf_g, qwf_g, qwf_g, rif_g)
+        assert_allclose(got_ovf, fun_ovf.(xf, qwf, qwf, rif), {:f, 16})
+
+        if staged_w4_enabled?() do
+          b0 = GPU.metal4_bridge_info()
+          _ = c_ovf.(xf_g, qwf_g, qwf_g, rif_g)
+          :ok = GPU.sync()
+          b1 = GPU.metal4_bridge_info()
+          assert b1.exec_count > b0.exec_count
+          assert b1.fallback_count == b0.fallback_count
+
+          # 4) Multi-tile split determinism (expert_total=18 = tile0(16) + tile1(2)):
+          #    every run must produce bit-exact bf16 output regardless of atomic scatter order.
+          {ed, nd, kd, md, ktd} = {8, 64, 128, 12, 4}
+          xd = aperiodic_tensor({md, kd}, {:bf, 16}, 1890, 0.45)
+          gqd = make_qw({ed, nd, kd}, {:bf, 16}, 1891, 0.25, :affine)
+          uqd = make_qw({ed, nd, kd}, {:bf, 16}, 1892, 0.25, :affine)
+          rid_flat = List.duplicate(0, 18) ++ List.duplicate(1, 18) ++ List.duplicate(2, 12)
+
+          rid =
+            Nx.tensor(rid_flat, type: :s32, backend: Nx.BinaryBackend) |> Nx.reshape({md, ktd})
+
+          cd =
+            DarkFlameMaster.compile(
+              fun_ovf,
+              Enum.map([xd, gqd, uqd, rid], &Nx.to_template/1),
+              opts
+            )
+
+          xd_g = to_gpu(xd)
+          gqd_g = transfer_qw(gqd)
+          uqd_g = transfer_qw(uqd)
+          rid_g = to_gpu(rid)
+
+          bins =
+            for _ <- 1..5 do
+              cd.(xd_g, gqd_g, uqd_g, rid_g)
+              |> Nx.backend_copy(Nx.BinaryBackend)
+              |> Nx.to_binary()
             end
 
-          ri =
-            Nx.tensor(idx_flat, type: :s32, backend: Nx.BinaryBackend)
-            |> Nx.reshape({m, k_top})
-
-          p_tmpls = Enum.map([x, gq, uq, ri], &Nx.to_template/1)
-          s_tmpls = Enum.map([x, guq, ri], &Nx.to_template/1)
-
-          if metal4_enabled?() and (m <= 8 or staged_w4_enabled?()) do
-            expected_kids = if m <= 8, do: [dec_kid], else: [155, exp_kid]
-            assert compile_plan_kids(paired_glu, p_tmpls) == expected_kids
-            assert compile_plan_kids(stacked_glu_rev, s_tmpls) == expected_kids
-          end
-
-          run_opts = if m <= 8, do: decode_compile_opts(), else: opts
-          cp = DarkFlameMaster.compile(paired_glu, p_tmpls, run_opts)
-          cs = DarkFlameMaster.compile(stacked_glu_rev, s_tmpls, run_opts)
-
-          assert_allclose(
-            cp.(to_gpu(x), transfer_qw(gq), transfer_qw(uq), to_gpu(ri)),
-            paired_glu.(x, gq, uq, ri),
-            dtype
-          )
-
-          assert_allclose(
-            cs.(to_gpu(x), transfer_qw(guq), to_gpu(ri)),
-            stacked_glu_rev.(x, guq, ri),
-            dtype
-          )
+          assert length(Enum.uniq(bins)) == 1
         end
-      end
-
-      # 2) OOB expert IDs (s32 & s64) on dirty pool produce exact zeros; unaligned x + odd N works
-      {e, n, k, m, k_top} = {6, 37, 64, 12, 4}
-      x_pad = aperiodic_tensor({m * k + 1}, {:bf, 16}, 1850, 0.35)
-      gq_o = make_qw({e, n, k}, {:bf, 16}, 1851, 0.3, :affine)
-      uq_o = make_qw({e, n, k}, {:bf, 16}, 1852, 0.3, :affine)
-
-      idx_oob =
-        for pos <- 0..(m * k_top - 1),
-            do: if(rem(pos, 6) == 0, do: -1, else: if(rem(pos, 6) == 3, do: e + 2, else: 0))
-
-      ri_oob = Nx.tensor(idx_oob, type: :s32, backend: Nx.BinaryBackend) |> Nx.reshape({m, k_top})
-
-      fun_un_oob = fn xp, g, u, r ->
-        xv = Nx.slice(xp, [1], [m * k]) |> Nx.reshape({m, k})
-        gv = Quantization.gather_matmul(xv, g, r)
-        uv = Quantization.gather_matmul(xv, u, r)
-        Nx.multiply(Nx.multiply(gv, Nx.sigmoid(gv)), uv)
-      end
-
-      c_oob =
-        DarkFlameMaster.compile(
-          fun_un_oob,
-          Enum.map([x_pad, gq_o, uq_o, ri_oob], &Nx.to_template/1),
-          opts
-        )
-
-      prefill_dirty_pool!(m * k_top * n * 2)
-      got_oob = c_oob.(to_gpu(x_pad), transfer_qw(gq_o), transfer_qw(uq_o), to_gpu(ri_oob))
-      assert_allclose(got_oob, fun_un_oob.(x_pad, gq_o, uq_o, ri_oob), {:bf, 16})
-      got_oob_h = Nx.backend_copy(got_oob, Nx.BinaryBackend)
-
-      for {exp_id, pos} <- Enum.with_index(idx_oob), exp_id < 0 or exp_id >= e do
-        assert Enum.all?(
-                 Nx.slice(got_oob_h, [div(pos, k_top), rem(pos, k_top), 0], [1, 1, n])
-                 |> to_host_f32(),
-                 &(&1 == 0.0)
-               )
-      end
-
-      # 3) F16 weight-overflow fallback on expert_glu (count=28 > 16 and count=12 <= 16):
-      #    nibble 1, scale=8192 -> 15*8192 > 65504 triggers fallback; x=2^-15 -> dot=16 -> silu(16)*16 ~ 256
-      {ef, nf, kf, mf, ktf} = {4, 35, 64, 10, 4}
-
-      xf =
-        Nx.broadcast(
-          Nx.tensor(0.000030517578125, type: :f16, backend: Nx.BinaryBackend),
-          {mf, kf}
-        )
-
-      pk1 =
-        Nx.broadcast(
-          Nx.tensor(0x1111_1111, type: :u32, backend: Nx.BinaryBackend),
-          {ef, nf, div(kf, 8)}
-        )
-
-      scf = Nx.broadcast(Nx.tensor(8192.0, type: :f16, backend: Nx.BinaryBackend), {ef, nf, 1})
-      bif = Nx.broadcast(Nx.tensor(0.0, type: :f16, backend: Nx.BinaryBackend), {ef, nf, 1})
-      qwf = Quantization.new(pk1, scf, bif, bits: 4, group_size: 64, mode: :affine)
-
-      rif =
-        Nx.tensor(List.duplicate(0, 28) ++ List.duplicate(1, 12),
-          type: :s32,
-          backend: Nx.BinaryBackend
-        )
-        |> Nx.reshape({mf, ktf})
-
-      fun_ovf = fn xv, g, u, r ->
-        gv = Quantization.gather_matmul(xv, g, r)
-        uv = Quantization.gather_matmul(xv, u, r)
-        Nx.multiply(Nx.multiply(gv, Nx.sigmoid(gv)), uv)
-      end
-
-      c_ovf =
-        DarkFlameMaster.compile(
-          fun_ovf,
-          Enum.map([xf, qwf, qwf, rif], &Nx.to_template/1),
-          opts
-        )
-
-      xf_g = to_gpu(xf)
-      qwf_g = transfer_qw(qwf)
-      rif_g = to_gpu(rif)
-      got_ovf = c_ovf.(xf_g, qwf_g, qwf_g, rif_g)
-      assert_allclose(got_ovf, fun_ovf.(xf, qwf, qwf, rif), {:f, 16})
-
-      if staged_w4_enabled?() do
-        b0 = GPU.metal4_bridge_info()
-        _ = c_ovf.(xf_g, qwf_g, qwf_g, rif_g)
-        :ok = GPU.sync()
-        b1 = GPU.metal4_bridge_info()
-        assert b1.exec_count > b0.exec_count
-        assert b1.fallback_count == b0.fallback_count
+      after
+        case prev_glu_env do
+          nil -> System.delete_env("DFM_M4_MOE_EXPERT_GLU")
+          val -> System.put_env("DFM_M4_MOE_EXPERT_GLU", val)
+        end
       end
     end
   end
