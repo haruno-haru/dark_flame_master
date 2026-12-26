@@ -368,6 +368,10 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   defp do_encode_checked(%Metal4Plan{} = plan, dims_tuple) do
     staged_w4_ok? = Map.get(plan, :staged_w4_ok?, Map.get(plan, :fast_nax_ok?, true))
     prefill_nax_ok? = Map.get(plan, :prefill_nax_ok?, Map.get(plan, :fast_nax_ok?, true))
+    apple11? = Map.get(plan, :apple11?, false) == true
+    metal41_ok? = Map.get(plan, :metal41_ok?, false) == true
+    persistent_tg_128 = Map.get(plan, :persistent_tg_128, 0) || 0
+    gpu_core_count = Map.get(plan, :gpu_core_count, 0) || 0
 
     # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE/Indexer/SplitK/TopK plans
     {fa_splits, fd_gqa_splits, arg_splits, moe_routes, block_scores, qmm_splitk, topk_radix} =
@@ -634,7 +638,11 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
       qmm_splitk: qmm_splitk,
       topk_radix: topk_radix,
       staged_w4_ok?: staged_w4_ok?,
-      prefill_nax_ok?: prefill_nax_ok?
+      prefill_nax_ok?: prefill_nax_ok?,
+      apple11?: apple11?,
+      metal41_ok?: metal41_ok?,
+      persistent_tg_128: persistent_tg_128,
+      gpu_core_count: gpu_core_count
     }
 
     cmds =

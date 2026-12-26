@@ -94,6 +94,7 @@ typedef struct {
 struct DfmM4Ctx {
     void *device;                                   /* CFBridgingRetain(id<MTLDevice>) */
     void *library;                                  /* CFBridgingRetain(id<MTLLibrary>) */
+    void *library41;                                /* CFBridgingRetain(id<MTLLibrary>) or NULL */
     void *null_buf;                                 /* CFBridgingRetain(id<MTLBuffer>) */
     void *psos[DFM_M4_KERNEL_COUNT];                /* CFBridgingRetain(id<MTLComputePipelineState>) */
     uint32_t max_tg_threads[DFM_M4_KERNEL_COUNT];
@@ -106,6 +107,10 @@ struct DfmM4Ctx {
     int jit_ok;
     uint32_t jit_lang;
     uint32_t api_version;
+    int apple11;
+    int metal41_ok;
+    uint32_t persistent_tg_128;
+    uint32_t gpu_core_count;
     uint64_t null_gpu_addr;
     int shader_validation;
     uint64_t registry_id;

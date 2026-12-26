@@ -302,6 +302,19 @@ defmodule DarkFlameMaster.Metal4JitRuntimeTest do
         assert is_binary(info.os_build) and byte_size(info.os_build) > 0
         assert is_integer(info.registry_id) and info.registry_id > 0
         assert is_boolean(info.shader_validation)
+        assert is_boolean(info.apple11)
+        assert is_boolean(info.metal41_ok)
+        assert is_integer(info.persistent_tg_128) and info.persistent_tg_128 >= 0
+        assert is_integer(info.gpu_core_count) and info.gpu_core_count > 0
+
+        if info.jit_lang == 410 do
+          assert info.metal41_ok == true
+        end
+
+        if info.apple11 do
+          assert info.metal41_ok == true
+          assert info.persistent_tg_128 > 0
+        end
 
         for key <- [
               :jit_compile_count,

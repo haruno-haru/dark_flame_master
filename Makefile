@@ -27,6 +27,11 @@ M4_AIRS = $(patsubst $(M4_METAL_DIR)/%.metal,$(M4_BUILD_DIR)/%.air,$(M4_METAL_SR
 M4_DEPS = $(M4_AIRS:.air=.d)
 M4_METAL_FLAGS = -std=metal4.0 -O2 -fno-fast-math -I $(M4_METAL_DIR)
 M4_METALLIB = $(M4_BUILD_DIR)/dfm_metal4.metallib
+M41_METAL_SRCS =
+M41_AIRS = $(patsubst $(M4_METAL_DIR)/%.metal,$(M4_BUILD_DIR)/%.air,$(M41_METAL_SRCS))
+M41_DEPS = $(M41_AIRS:.air=.d)
+M41_METAL_FLAGS = -std=metal4.1 -mmacosx-version-min=27.0 -O2 -fno-fast-math -I $(M4_METAL_DIR)
+M41_METALLIB = $(M4_BUILD_DIR)/dfm_metal41.metallib
 M4_OBJ = $(M4_BUILD_DIR)/dfm_metal4_bridge.o
 M4_CONFIG_STAMP = $(M4_BUILD_DIR)/.build_config
 
@@ -94,6 +99,8 @@ endif
 
 DFM_METAL4_ENABLED := 0
 M4_DEV_DIR :=
+DFM_METAL41_ENABLED := 0
+M41_DEV_DIR :=
 
 ifneq ($(filter Darwin darwin,$(TARGET_OS)),)
   NIF_LDFLAGS = -dynamiclib -undefined dynamic_lookup
@@ -104,6 +111,10 @@ ifneq ($(filter Darwin darwin,$(TARGET_OS)),)
         M4_DEV_DIR := $(shell sh c_src/metal4/probe_toolchain.sh)
         ifneq ($(strip $(M4_DEV_DIR)),)
           DFM_METAL4_ENABLED := 1
+          M41_DEV_DIR := $(shell sh c_src/metal4/probe_toolchain.sh --metal41)
+          ifneq ($(strip $(M41_DEV_DIR)),)
+            DFM_METAL41_ENABLED := 1
+          endif
         else ifeq ($(strip $(DFM_METAL4)),1)
           $(error DFM_METAL4=1 requested, but Xcode Metal 4.0 toolchain (-std=metal4.0 + MetalPerformancePrimitives) was not found)
         endif
@@ -122,7 +133,7 @@ endif
 
 ifeq ($(DFM_METAL4_ENABLED),1)
   NIF_CFLAGS += -DDFM_METAL4_BRIDGE=1
-  NIF_LDLIBS += -framework Metal -framework Foundation -framework CoreFoundation
+  NIF_LDLIBS += -framework Metal -framework Foundation -framework CoreFoundation -framework IOKit
   M4_OBJC_CFLAGS = -fPIC -fvisibility=hidden -fobjc-arc -Wall -Wextra -Werror -Werror=unguarded-availability-new -Wno-unused-parameter
   ifdef DEBUG
     M4_OBJC_CFLAGS += -g
@@ -133,6 +144,15 @@ ifeq ($(DFM_METAL4_ENABLED),1)
     M4_XCRUN = env -u MACOSX_DEPLOYMENT_TARGET xcrun -sdk macosx
   else
     M4_XCRUN = env -u MACOSX_DEPLOYMENT_TARGET DEVELOPER_DIR="$(M4_DEV_DIR)" xcrun -sdk macosx
+  endif
+  ifeq ($(DFM_METAL41_ENABLED),1)
+    NIF_CFLAGS += -DDFM_METAL41_ENABLED=1
+    M4_OBJC_CFLAGS += -DDFM_METAL41_ENABLED=1
+    ifeq ($(M41_DEV_DIR),DEFAULT)
+      M41_XCRUN = env -u MACOSX_DEPLOYMENT_TARGET xcrun -sdk macosx
+    else
+      M41_XCRUN = env -u MACOSX_DEPLOYMENT_TARGET DEVELOPER_DIR="$(M41_DEV_DIR)" xcrun -sdk macosx
+    endif
   endif
 endif
 
@@ -146,7 +166,7 @@ ifneq ($(strip $(MAKECMDGOALS)),clean)
 else
   M4_BRIDGE_ABI := 0
 endif
-M4_CONFIG_VAL := enabled=$(DFM_METAL4_ENABLED)|abi=$(M4_BRIDGE_ABI)|os=$(TARGET_OS)|arch=$(TARGET_ARCH)|debug=$(if $(DEBUG),1,0)|dev=$(M4_DEV_DIR)|metal=$(M4_METAL_VER)|m4srcs=$(M4_METAL_SRCS)|m4flags=$(M4_METAL_FLAGS)|cc=$(CC)|cpp=$(CPPFLAGS)|ncf=$(NIF_CFLAGS)|cf=$(CFLAGS)|m4cf=$(M4_OBJC_CFLAGS)|nld=$(NIF_LDFLAGS)|ld=$(LDFLAGS)|nlib=$(NIF_LDLIBS)|lib=$(LDLIBS)
+M4_CONFIG_VAL := enabled=$(DFM_METAL4_ENABLED)|m41=$(DFM_METAL41_ENABLED)|abi=$(M4_BRIDGE_ABI)|os=$(TARGET_OS)|arch=$(TARGET_ARCH)|debug=$(if $(DEBUG),1,0)|dev=$(M4_DEV_DIR)|m41dev=$(M41_DEV_DIR)|metal=$(M4_METAL_VER)|m4srcs=$(M4_METAL_SRCS)|m4flags=$(M4_METAL_FLAGS)|m41srcs=$(M41_METAL_SRCS)|m41flags=$(M41_METAL_FLAGS)|cc=$(CC)|cpp=$(CPPFLAGS)|ncf=$(NIF_CFLAGS)|cf=$(CFLAGS)|m4cf=$(M4_OBJC_CFLAGS)|nld=$(NIF_LDFLAGS)|ld=$(LDFLAGS)|nlib=$(NIF_LDLIBS)|lib=$(LDLIBS)
 M4_CONFIG_SAFE := $(strip $(subst ',_,$(subst ",_,$(M4_CONFIG_VAL))))
 M4_CONFIG_CUR := $(if $(filter clean,$(MAKECMDGOALS)),,$(shell cat "$(M4_CONFIG_STAMP)" 2>/dev/null || true))
 ifneq ($(M4_CONFIG_CUR),$(M4_CONFIG_SAFE))
@@ -178,13 +198,32 @@ $(M4_METALLIB): $(M4_AIRS) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
 
 -include $(M4_DEPS)
 
+M41_EMBED_DEP :=
+M41_EMBED_LDFLAG :=
+ifeq ($(DFM_METAL41_ENABLED),1)
+ifneq ($(strip $(M41_METAL_SRCS)),)
+M41_EMBED_DEP := $(M41_METALLIB)
+M41_EMBED_LDFLAG := -Wl,-sectcreate,__DATA,__dfm_m41lib,"$(M41_METALLIB)"
+
+$(M41_AIRS): $(M4_BUILD_DIR)/%.air: $(M4_METAL_DIR)/%.metal $(M4_METAL_HDR) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+	@ mkdir -p "$(M4_BUILD_DIR)"
+	$(M41_XCRUN) metal $(M41_METAL_FLAGS) -MMD -MP -MF "$(@:.air=.d)" -c "$<" -o "$@"
+
+$(M41_METALLIB): $(M41_AIRS) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+	@ mkdir -p "$(M4_BUILD_DIR)"
+	$(M41_XCRUN) metallib $(foreach f,$(M41_AIRS),"$(f)") -o "$@"
+
+-include $(M41_DEPS)
+endif
+endif
+
 $(M4_OBJ): $(M4_OBJC_SRC) $(M4_BRIDGE_INC) $(M4_VALIDATE_INC) c_src/dfm_metal4_bridge.h $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
 	@ mkdir -p "$(M4_BUILD_DIR)"
 	$(CC) $(CPPFLAGS) $(M4_OBJC_CFLAGS) $(CFLAGS) -c "$(M4_OBJC_SRC)" -o "$(M4_OBJ)"
 
-$(NIF_SO): $(SRC) $(NIF_INCS) $(HEADERS) $(M4_OBJ) $(M4_METALLIB) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
+$(NIF_SO): $(SRC) $(NIF_INCS) $(HEADERS) $(M4_OBJ) $(M4_METALLIB) $(M41_EMBED_DEP) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
 	@ mkdir -p "$(PRIV_DIR)"
-	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -Wl,-sectcreate,__DATA,__dfm_m4lib,"$(M4_METALLIB)" -o "$(NIF_SO)" "$(SRC)" "$(M4_OBJ)" $(NIF_LDLIBS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(NIF_CFLAGS) $(CFLAGS) $(NIF_LDFLAGS) $(LDFLAGS) -Wl,-sectcreate,__DATA,__dfm_m4lib,"$(M4_METALLIB)" $(M41_EMBED_LDFLAG) -o "$(NIF_SO)" "$(SRC)" "$(M4_OBJ)" $(NIF_LDLIBS) $(LDLIBS)
 else
 $(NIF_SO): $(SRC) $(NIF_INCS) $(HEADERS) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DEP) Makefile
 	@ mkdir -p "$(PRIV_DIR)"

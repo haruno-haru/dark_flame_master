@@ -503,6 +503,23 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
     assert info.staged_w4_ok == true
     assert info.prefill_nax_ok == true
     assert info.apple10_nax == true
+    assert is_boolean(info.apple11)
+    assert is_boolean(info.metal41_ok)
+    assert is_integer(info.persistent_tg_128) and info.persistent_tg_128 >= 0
+    assert is_integer(info.gpu_core_count) and info.gpu_core_count > 0
+
+    if info.apple11 do
+      assert info.metal41_ok == true
+      assert info.persistent_tg_128 > 0
+    end
+
+    if info.device_name == "Apple M6" do
+      assert info.apple11 == true
+      assert info.gpu_core_count == 12
+      assert info.persistent_tg_128 == 96
+      assert info.metal41_ok == true
+    end
+
     assert info.kernel_count == 236
     assert info.metallib_bytes > 0
     info

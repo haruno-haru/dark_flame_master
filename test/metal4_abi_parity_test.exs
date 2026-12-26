@@ -257,6 +257,33 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
       assert ncmd >= 1
       assert byte_size(rest) == ncmd * 504
       assert byte_size(bin) == 24 + ncmd * 504
+
+      # Verify Metal 4.1 hardware capability opts thread cleanly into dynamic Metal4Plan structs
+      dyn_tpl = DarkFlameMaster.dyn({:m, 32}, :f32)
+
+      {dyn_graph, _dyn_schema} =
+        Dynamic.build_graph(
+          fn a, b -> Nx.add(a, b) end,
+          [dyn_tpl, dyn_tpl],
+          Dynamic.normalize_opts!(device: :gpu)
+        )
+
+      {:ok, dyn_plan} =
+        Metal4Plan.compile(dyn_graph,
+          staged_w4_ok: true,
+          prefill_nax_ok: true,
+          apple11: true,
+          metal41_ok: true,
+          persistent_tg_128: 96,
+          gpu_core_count: 12
+        )
+
+      assert dyn_plan.apple11? == true
+      assert dyn_plan.metal41_ok? == true
+      assert dyn_plan.persistent_tg_128 == 96
+      assert dyn_plan.gpu_core_count == 12
+      assert {:ok, dyn_bin, _scr} = Metal4Plan.encode(dyn_plan, {16})
+      assert byte_size(dyn_bin) >= 24 + 504
     end
 
     test "modular c_src/metal4/*.metal shaders declare exact 236 unique kernel entry points matching kKernelNames" do
@@ -289,6 +316,20 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
 
       mk_basenames = mk_list |> String.split(~r/\s+/, trim: true) |> Enum.sort()
       assert mk_basenames == basenames
+
+      # Ensure Makefile defines Metal 4.1 toolchain probe, flags, conditional embed, and IOKit link
+      assert mk_src =~ "probe_toolchain.sh --metal41"
+      assert mk_src =~ "M41_METAL_FLAGS = -std=metal4.1 -mmacosx-version-min=27.0"
+      assert mk_src =~ "__dfm_m41lib"
+      assert mk_src =~ "-framework IOKit"
+
+      # Ensure DfmM4Info declares Apple11, Metal 4.1, persistent TG, and GPU core count fields
+      h_structs = @bridge_h |> File.read!() |> parse_typedef_structs()
+      info_fields = Map.fetch!(h_structs, "DfmM4Info")
+      assert {"int", "apple11", 1} in info_fields
+      assert {"int", "metal41_ok", 1} in info_fields
+      assert {"uint32_t", "persistent_tg_128", 1} in info_fields
+      assert {"uint32_t", "gpu_core_count", 1} in info_fields
 
       # Disallow [[visible]]/[[stitchable]]/host_name exports and TU-local *Params structs
       for path <- [@metal_common | metal_files] do

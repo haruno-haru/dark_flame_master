@@ -287,6 +287,10 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_available = enif_make_atom(env, "available");
     g_atoms.k_enabled = enif_make_atom(env, "enabled");
     g_atoms.k_apple10_nax = enif_make_atom(env, "apple10_nax");
+    g_atoms.k_apple11 = enif_make_atom(env, "apple11");
+    g_atoms.k_metal41_ok = enif_make_atom(env, "metal41_ok");
+    g_atoms.k_persistent_tg_128 = enif_make_atom(env, "persistent_tg_128");
+    g_atoms.k_gpu_core_count = enif_make_atom(env, "gpu_core_count");
     g_atoms.k_context_ready = enif_make_atom(env, "context_ready");
     g_atoms.k_fast_nax_ok = enif_make_atom(env, "fast_nax_ok");
     g_atoms.k_staged_w4_ok = enif_make_atom(env, "staged_w4_ok");

@@ -107,6 +107,10 @@ typedef struct {
     ERL_NIF_TERM k_available;
     ERL_NIF_TERM k_enabled;
     ERL_NIF_TERM k_apple10_nax;
+    ERL_NIF_TERM k_apple11;
+    ERL_NIF_TERM k_metal41_ok;
+    ERL_NIF_TERM k_persistent_tg_128;
+    ERL_NIF_TERM k_gpu_core_count;
     ERL_NIF_TERM k_context_ready;
     ERL_NIF_TERM k_fast_nax_ok;
     ERL_NIF_TERM k_staged_w4_ok;

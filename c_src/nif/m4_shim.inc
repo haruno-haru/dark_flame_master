@@ -23,6 +23,10 @@ typedef struct {
     uint32_t (*ctx_jit_lang)(const DfmM4Ctx *ctx);
     int (*ctx_shader_validation)(const DfmM4Ctx *ctx);
     uint32_t (*ctx_api_version)(const DfmM4Ctx *ctx);
+    int (*ctx_apple11)(const DfmM4Ctx *ctx);
+    int (*ctx_metal41_ok)(const DfmM4Ctx *ctx);
+    uint32_t (*ctx_persistent_tg_128)(const DfmM4Ctx *ctx);
+    uint32_t (*ctx_gpu_core_count)(const DfmM4Ctx *ctx);
     void (*ctx_identity)(
         const DfmM4Ctx *ctx,
         uint64_t *out_registry_id,
@@ -147,6 +151,22 @@ static int dfm_m4_call_ctx_shader_validation(const DfmM4Ctx *ctx) {
 static uint32_t dfm_m4_call_ctx_api_version(const DfmM4Ctx *ctx) {
     if (!ctx) return 0u;
     return g_dfm_m4_test_ops.ctx_api_version ? g_dfm_m4_test_ops.ctx_api_version(ctx) : 3u;
+}
+static int dfm_m4_call_ctx_apple11(const DfmM4Ctx *ctx) {
+    if (!ctx) return 0;
+    return g_dfm_m4_test_ops.ctx_apple11 ? g_dfm_m4_test_ops.ctx_apple11(ctx) : 0;
+}
+static int dfm_m4_call_ctx_metal41_ok(const DfmM4Ctx *ctx) {
+    if (!ctx) return 0;
+    return g_dfm_m4_test_ops.ctx_metal41_ok ? g_dfm_m4_test_ops.ctx_metal41_ok(ctx) : 0;
+}
+static uint32_t dfm_m4_call_ctx_persistent_tg_128(const DfmM4Ctx *ctx) {
+    if (!ctx) return 0u;
+    return g_dfm_m4_test_ops.ctx_persistent_tg_128 ? g_dfm_m4_test_ops.ctx_persistent_tg_128(ctx) : 0u;
+}
+static uint32_t dfm_m4_call_ctx_gpu_core_count(const DfmM4Ctx *ctx) {
+    if (!ctx) return 0u;
+    return g_dfm_m4_test_ops.ctx_gpu_core_count ? g_dfm_m4_test_ops.ctx_gpu_core_count(ctx) : 0u;
 }
 static void dfm_m4_call_ctx_identity(
     const DfmM4Ctx *ctx,
@@ -290,6 +310,10 @@ static int32_t dfm_m4_call_stream_reset(DfmM4Stream *st, uint64_t resume_seq) {
 #define dfm_m4_call_ctx_jit_lang(ctx)                   dfm_m4_ctx_jit_lang(ctx)
 #define dfm_m4_call_ctx_shader_validation(ctx)          dfm_m4_ctx_shader_validation(ctx)
 #define dfm_m4_call_ctx_api_version(ctx)                dfm_m4_ctx_api_version(ctx)
+#define dfm_m4_call_ctx_apple11(ctx)                    dfm_m4_ctx_apple11(ctx)
+#define dfm_m4_call_ctx_metal41_ok(ctx)                 dfm_m4_ctx_metal41_ok(ctx)
+#define dfm_m4_call_ctx_persistent_tg_128(ctx)          dfm_m4_ctx_persistent_tg_128(ctx)
+#define dfm_m4_call_ctx_gpu_core_count(ctx)             dfm_m4_ctx_gpu_core_count(ctx)
 #define dfm_m4_call_ctx_identity(c,r,dn,dnc,ga,gac,ob,obc) dfm_m4_ctx_identity(c,r,dn,dnc,ga,gac,ob,obc)
 #define dfm_m4_call_ctx_device_ptr(ctx)                 dfm_m4_ctx_device_ptr(ctx)
 #define dfm_m4_call_jit_compile(c,s,sl,e,ei,d,ar,aw,at,op,opi,oi,er,ec) dfm_m4_jit_compile(c,s,sl,e,ei,d,ar,aw,at,op,opi,oi,er,ec)
@@ -351,6 +375,10 @@ static inline int dfm_m4_call_ctx_jit_ok(const DfmM4Ctx *c) { (void)c; return 0;
 static inline uint32_t dfm_m4_call_ctx_jit_lang(const DfmM4Ctx *c) { (void)c; return 0u; }
 static inline int dfm_m4_call_ctx_shader_validation(const DfmM4Ctx *c) { (void)c; return 0; }
 static inline uint32_t dfm_m4_call_ctx_api_version(const DfmM4Ctx *c) { (void)c; return 0u; }
+static inline int dfm_m4_call_ctx_apple11(const DfmM4Ctx *c) { (void)c; return 0; }
+static inline int dfm_m4_call_ctx_metal41_ok(const DfmM4Ctx *c) { (void)c; return 0; }
+static inline uint32_t dfm_m4_call_ctx_persistent_tg_128(const DfmM4Ctx *c) { (void)c; return 0u; }
+static inline uint32_t dfm_m4_call_ctx_gpu_core_count(const DfmM4Ctx *c) { (void)c; return 0u; }
 static inline void dfm_m4_call_ctx_identity(
     const DfmM4Ctx *c,
     uint64_t *r,

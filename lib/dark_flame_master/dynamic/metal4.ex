@@ -89,6 +89,10 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
                   :prefill_nax_ok,
                   Map.get(info, :prefill_nax_ok, Map.get(info, :fast_nax_ok, false)) == true
                 )
+                |> Keyword.put(:apple11, Map.get(info, :apple11, false) == true)
+                |> Keyword.put(:metal41_ok, Map.get(info, :metal41_ok, false) == true)
+                |> Keyword.put(:persistent_tg_128, Map.get(info, :persistent_tg_128, 0))
+                |> Keyword.put(:gpu_core_count, Map.get(info, :gpu_core_count, 0))
 
               case Metal4Plan.compile(graph, compile_opts) do
                 {:ok, m4_plan} ->

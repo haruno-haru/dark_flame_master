@@ -1922,8 +1922,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-22 atexit registration state + on_upgrade ABI gating (reject ABI 11..21, accept ABI 22). */
-    assert(DFM_NIF_STATE_ABI == 22u);
+    /* Subtest 5D: ABI-23 atexit registration state + on_upgrade ABI gating (reject ABI 11..22, accept ABI 23). */
+    assert(DFM_NIF_STATE_ABI == 23u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
@@ -1982,6 +1982,11 @@ static void test_teardown_and_atexit_drain_safety(void) {
         void *old_ptr21_old = &old_abi21_old;
         int upg21_old = on_upgrade(uenv, &new_priv, &old_ptr21_old, 0);
         assert(upg21_old != 0);
+
+        DfmNifPriv old_abi22_old = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 22u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr22_old = &old_abi22_old;
+        int upg22_old = on_upgrade(uenv, &new_priv, &old_ptr22_old, 0);
+        assert(upg22_old != 0);
 
         DfmNifPriv old_abi_cur = {
             .magic = DFM_NIF_PRIV_MAGIC,
@@ -3411,6 +3416,10 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         ERL_NIF_TERM info_map = nif_gpu_metal4_bridge_info(env, 0, NULL);
         assert(info_map != 0);
         assert(dfm_m4_call_ctx_api_version(NULL) == 0u);
+        assert(dfm_m4_call_ctx_apple11(NULL) == 0);
+        assert(dfm_m4_call_ctx_metal41_ok(NULL) == 0);
+        assert(dfm_m4_call_ctx_persistent_tg_128(NULL) == 0u);
+        assert(dfm_m4_call_ctx_gpu_core_count(NULL) == 0u);
 
         /* Simulate a compatible cross-image NIF upgrade sharing DfmRtState.m4_counters. */
         DfmRtState shared_rt = { .lock = PTHREAD_MUTEX_INITIALIZER };

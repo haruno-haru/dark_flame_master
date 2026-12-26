@@ -24,6 +24,7 @@
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #include <assert.h>
 #include <dispatch/dispatch.h>
@@ -50,6 +51,7 @@
 #define DFM_M4_MAX_DISPATCHES_PER_CB 512u
 #define DFM_M4_HAZARD_CAP            256u
 #define DFM_M4_APPLE10_FAMILY        ((MTLGPUFamily)1010)
+#define DFM_M4_APPLE11_FAMILY        ((MTLGPUFamily)1011)
 #define DFM_M4_RESIDENCY_HEARTBEAT_NS 100000000ULL /* 100 ms */
 
 typedef struct DfmM4Residency {
@@ -102,6 +104,10 @@ struct DfmM4Stream {
 static pthread_once_t g_m4_probe_once = PTHREAD_ONCE_INIT;
 static int g_m4_probe_available = 0;
 static int g_m4_probe_apple10 = 0;
+static int g_m4_probe_apple11 = 0;
+static int g_m4_probe_metal41_ok = 0;
+static uint32_t g_m4_probe_persistent_tg_128 = 0;
+static uint32_t g_m4_probe_gpu_core_count = 0;
 static int g_m4_probe_jit_ok = 0;
 static uint32_t g_m4_probe_jit_lang = 0;
 static uint32_t g_m4_probe_api_version = 0;
@@ -284,6 +290,99 @@ static const uint8_t *dfm_m4_find_embedded_metallib(unsigned long *out_size) {
     return sec_data;
 }
 
+static const uint8_t *dfm_m4_find_embedded_metallib41(unsigned long *out_size) {
+    if (out_size) *out_size = 0;
+    Dl_info info;
+    if (!dladdr((const void *)dfm_m4_find_embedded_metallib41, &info) || info.dli_fbase == NULL) {
+        return NULL;
+    }
+    unsigned long sec_size = 0;
+    const uint8_t *sec_data = getsectiondata(
+        (const struct mach_header_64 *)info.dli_fbase,
+        "__DATA",
+        "__dfm_m41lib",
+        &sec_size
+    );
+    if (sec_data == NULL || sec_size == 0) {
+        return NULL;
+    }
+    if (out_size) *out_size = sec_size;
+    return sec_data;
+}
+
+static uint32_t dfm_m4_read_gpu_core_count(id<MTLDevice> dev) {
+    if (dev == nil) return 0u;
+    uint64_t reg_id = dev.registryID;
+    if (reg_id == 0u) return 0u;
+    CFMutableDictionaryRef matching = IORegistryEntryIDMatching(reg_id);
+    if (matching == NULL) return 0u;
+    mach_port_t main_port = 0;
+    if (@available(macOS 12.0, *)) {
+        main_port = kIOMainPortDefault;
+    }
+    io_service_t svc = IOServiceGetMatchingService(main_port, matching);
+    if (svc == IO_OBJECT_NULL) return 0u;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(
+        svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0
+    );
+    IOObjectRelease(svc);
+    uint32_t core_count = 0u;
+    if (prop != NULL) {
+        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+            int64_t val = 0;
+            if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &val) &&
+                val > 0 && val <= (int64_t)UINT32_MAX) {
+                core_count = (uint32_t)val;
+            }
+        }
+        CFRelease(prop);
+    }
+    return core_count;
+}
+
+static uint32_t dfm_m4_probe_persistent_tg_128(id<MTLDevice> dev, id<MTLLibrary> lib) {
+    if (dev == nil || lib == nil) return 0u;
+#if defined(__MAC_27_0)
+    if (@available(macOS 27.0, *)) {
+        id<MTLFunction> fn = [lib newFunctionWithName:@"dfm_m4_gemm_nt_bf16"];
+        if (fn == nil) return 0u;
+        MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
+        cpd.computeFunction = fn;
+        cpd.optimizeForPersistentKernel = YES;
+        cpd.forwardProgressUsage = MTLForwardProgressUsageSIMDGroupParallel;
+        cpd.contentionRelief = MTLContentionReliefNone;
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:cpd
+                                                                             options:0
+                                                                          reflection:nil
+                                                                               error:&err];
+        if (pso == nil) return 0u;
+        NSUInteger rec = [pso recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return (rec > (NSUInteger)UINT32_MAX) ? UINT32_MAX : (uint32_t)rec;
+    }
+#endif
+    return 0u;
+}
+
+static int dfm_m4_load_metallib41(id<MTLDevice> dev, uint32_t jit_lang, id<MTLLibrary> *out_lib41) {
+    if (out_lib41) *out_lib41 = nil;
+    if (dev == nil || jit_lang < 410u) return 0;
+    unsigned long lib41_sz = 0;
+    const uint8_t *lib41_ptr = dfm_m4_find_embedded_metallib41(&lib41_sz);
+    if (lib41_ptr == NULL || lib41_sz == 0) {
+        return 1;
+    }
+    dispatch_data_t data41 = dispatch_data_create(
+        lib41_ptr, (size_t)lib41_sz, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT
+    );
+    if (data41 == nil) return 0;
+    NSError *err = nil;
+    id<MTLLibrary> lib41 = [dev newLibraryWithData:data41 error:&err];
+    if (lib41 == nil) return 0;
+    if (out_lib41) *out_lib41 = lib41;
+    return 1;
+}
+
 static void dfm_m4_read_os_build(char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
@@ -443,6 +542,8 @@ static void dfm_m4_run_global_probe(void) {
         g_m4_probe_shader_validation = dfm_m4_detect_shader_validation(dev);
         if (dev != nil) {
             g_m4_probe_registry_id = dev.registryID;
+            g_m4_probe_apple11 = [dev supportsFamily:DFM_M4_APPLE11_FAMILY] ? 1 : 0;
+            g_m4_probe_gpu_core_count = dfm_m4_read_gpu_core_count(dev);
             dfm_m4_read_gpu_arch(dev, g_m4_probe_gpu_arch, sizeof(g_m4_probe_gpu_arch));
             if (dev.name != nil) {
                 snprintf(g_m4_probe_dev_name, sizeof(g_m4_probe_dev_name), "%s", dev.name.UTF8String);
@@ -453,6 +554,8 @@ static void dfm_m4_run_global_probe(void) {
             g_m4_probe_dev_name[0] = '\0';
             g_m4_probe_gpu_arch[0] = '\0';
             g_m4_probe_registry_id = 0u;
+            g_m4_probe_apple11 = 0;
+            g_m4_probe_gpu_core_count = 0u;
         }
         if (ok && dev != nil) {
             unsigned long lib_sz = 0;
@@ -467,6 +570,8 @@ static void dfm_m4_run_global_probe(void) {
                     g_m4_probe_available = 1;
                     g_m4_probe_jit_ok = 1;
                     g_m4_probe_jit_lang = dfm_m4_detect_jit_lang();
+                    g_m4_probe_metal41_ok = dfm_m4_load_metallib41(dev, g_m4_probe_jit_lang, NULL);
+                    g_m4_probe_persistent_tg_128 = dfm_m4_probe_persistent_tg_128(dev, lib);
                     g_m4_probe_api_version =
                         (dfm_m4_env_api_version() == DFM_M4_API_METAL4 && dfm_m4_probe_mtl4_api(dev))
                             ? DFM_M4_API_METAL4
@@ -476,6 +581,8 @@ static void dfm_m4_run_global_probe(void) {
                     g_m4_probe_available = 0;
                     g_m4_probe_jit_ok = 0;
                     g_m4_probe_jit_lang = 0u;
+                    g_m4_probe_metal41_ok = 0;
+                    g_m4_probe_persistent_tg_128 = 0u;
                     g_m4_probe_api_version = 0u;
                     snprintf(
                         g_m4_probe_reason, sizeof(g_m4_probe_reason),
@@ -510,6 +617,10 @@ void dfm_m4_global_info(const DfmM4Counters *counters, DfmM4Info *out_info) {
     out_info->registry_id = g_m4_probe_registry_id;
     out_info->shader_validation = (uint8_t)(g_m4_probe_shader_validation ? 1u : 0u);
     out_info->api_version = (g_m4_probe_available && !disabled) ? g_m4_probe_api_version : 0u;
+    out_info->apple11 = g_m4_probe_apple11;
+    out_info->metal41_ok = (g_m4_probe_metal41_ok && !disabled) ? 1 : 0;
+    out_info->persistent_tg_128 = (g_m4_probe_available && !disabled) ? g_m4_probe_persistent_tg_128 : 0u;
+    out_info->gpu_core_count = g_m4_probe_gpu_core_count;
     if (counters != NULL) {
         out_info->exec_count = atomic_load_explicit(&counters->exec_count, memory_order_relaxed);
         out_info->fallback_count = atomic_load_explicit(&counters->fallback_count, memory_order_relaxed);
@@ -949,6 +1060,14 @@ DfmM4Ctx *dfm_m4_ctx_create(
         ctx->counters = counters;
         ctx->jit_ok = 1;
         ctx->jit_lang = dfm_m4_detect_jit_lang();
+        ctx->apple11 = [dev supportsFamily:DFM_M4_APPLE11_FAMILY] ? 1 : 0;
+        ctx->gpu_core_count = dfm_m4_read_gpu_core_count(dev);
+        id<MTLLibrary> lib41 = nil;
+        ctx->metal41_ok = dfm_m4_load_metallib41(dev, ctx->jit_lang, &lib41);
+        if (lib41 != nil) {
+            ctx->library41 = (void *)CFBridgingRetain(lib41);
+        }
+        ctx->persistent_tg_128 = dfm_m4_probe_persistent_tg_128(dev, lib);
         ctx->api_version =
             (dfm_m4_env_api_version() == DFM_M4_API_METAL4 && dfm_m4_probe_mtl4_api(dev))
                 ? DFM_M4_API_METAL4
@@ -1075,6 +1194,22 @@ int dfm_m4_ctx_shader_validation(const DfmM4Ctx *ctx) {
 
 uint32_t dfm_m4_ctx_api_version(const DfmM4Ctx *ctx) {
     return (ctx != NULL) ? ctx->api_version : 0u;
+}
+
+int dfm_m4_ctx_apple11(const DfmM4Ctx *ctx) {
+    return (ctx != NULL) ? ctx->apple11 : 0;
+}
+
+int dfm_m4_ctx_metal41_ok(const DfmM4Ctx *ctx) {
+    return (ctx != NULL) ? ctx->metal41_ok : 0;
+}
+
+uint32_t dfm_m4_ctx_persistent_tg_128(const DfmM4Ctx *ctx) {
+    return (ctx != NULL) ? ctx->persistent_tg_128 : 0u;
+}
+
+uint32_t dfm_m4_ctx_gpu_core_count(const DfmM4Ctx *ctx) {
+    return (ctx != NULL) ? ctx->gpu_core_count : 0u;
 }
 
 void dfm_m4_ctx_identity(
@@ -1516,6 +1651,10 @@ void dfm_m4_ctx_destroy(DfmM4Ctx *ctx) {
         if (ctx->null_buf != NULL) {
             CFRelease(ctx->null_buf);
             ctx->null_buf = NULL;
+        }
+        if (ctx->library41 != NULL) {
+            CFRelease(ctx->library41);
+            ctx->library41 = NULL;
         }
         if (ctx->library != NULL) {
             CFRelease(ctx->library);

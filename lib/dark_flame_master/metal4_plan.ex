@@ -18,6 +18,10 @@ defmodule DarkFlameMaster.Metal4Plan do
     :fast_nax_ok?,
     :staged_w4_ok?,
     :prefill_nax_ok?,
+    :apple11?,
+    :metal41_ok?,
+    :persistent_tg_128,
+    :gpu_core_count,
     :static_encoded,
     jit_kernels: [],
     jit_metas: [],
@@ -170,7 +174,10 @@ defmodule DarkFlameMaster.Metal4Plan do
             Liveness.compute_scratch_intervals(indexed_ops, input_slots, output_primary, aliases)
 
           info =
-            if Keyword.has_key?(opts, :staged_w4_ok) and Keyword.has_key?(opts, :prefill_nax_ok) do
+            if Keyword.has_key?(opts, :staged_w4_ok) and Keyword.has_key?(opts, :prefill_nax_ok) and
+                 Keyword.has_key?(opts, :apple11) and Keyword.has_key?(opts, :metal41_ok) and
+                 Keyword.has_key?(opts, :persistent_tg_128) and
+                 Keyword.has_key?(opts, :gpu_core_count) do
               nil
             else
               bridge_info()
@@ -203,6 +210,40 @@ defmodule DarkFlameMaster.Metal4Plan do
                 default_cap.(:prefill_nax_ok)
             end
 
+          apple11? =
+            if Keyword.has_key?(opts, :apple11) do
+              Keyword.get(opts, :apple11) == true
+            else
+              is_map(info) and Map.get(info, :apple11, false) == true
+            end
+
+          metal41_ok? =
+            if Keyword.has_key?(opts, :metal41_ok) do
+              Keyword.get(opts, :metal41_ok) == true
+            else
+              is_map(info) and Map.get(info, :metal41_ok, false) == true
+            end
+
+          persistent_tg_128 =
+            if Keyword.has_key?(opts, :persistent_tg_128) do
+              case Keyword.get(opts, :persistent_tg_128) do
+                v when is_integer(v) and v >= 0 -> v
+                _ -> 0
+              end
+            else
+              if is_map(info), do: Map.get(info, :persistent_tg_128, 0), else: 0
+            end
+
+          gpu_core_count =
+            if Keyword.has_key?(opts, :gpu_core_count) do
+              case Keyword.get(opts, :gpu_core_count) do
+                v when is_integer(v) and v >= 0 -> v
+                _ -> 0
+              end
+            else
+              if is_map(info), do: Map.get(info, :gpu_core_count, 0), else: 0
+            end
+
           plan = %__MODULE__{
             ops: indexed_ops,
             node_bytes: node_bytes,
@@ -215,6 +256,10 @@ defmodule DarkFlameMaster.Metal4Plan do
             fast_nax_ok?: staged_w4_ok? and prefill_nax_ok?,
             staged_w4_ok?: staged_w4_ok?,
             prefill_nax_ok?: prefill_nax_ok?,
+            apple11?: apple11?,
+            metal41_ok?: metal41_ok?,
+            persistent_tg_128: persistent_tg_128,
+            gpu_core_count: gpu_core_count,
             static_encoded: nil,
             jit_kernels: jit_kernels,
             jit_metas: jit_metas,

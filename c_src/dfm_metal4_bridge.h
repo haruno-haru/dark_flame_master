@@ -513,6 +513,10 @@ typedef struct {
     uint64_t registry_id;
     uint8_t shader_validation;
     uint32_t api_version;
+    int apple11;
+    int metal41_ok;
+    uint32_t persistent_tg_128;
+    uint32_t gpu_core_count;
 } DfmM4Info;
 
 /* Compilation timing and archive telemetry returned by dfm_m4_jit_compile(). */
@@ -559,6 +563,10 @@ int dfm_m4_ctx_jit_ok(const DfmM4Ctx *ctx);
 uint32_t dfm_m4_ctx_jit_lang(const DfmM4Ctx *ctx);
 int dfm_m4_ctx_shader_validation(const DfmM4Ctx *ctx);
 uint32_t dfm_m4_ctx_api_version(const DfmM4Ctx *ctx);
+int dfm_m4_ctx_apple11(const DfmM4Ctx *ctx);
+int dfm_m4_ctx_metal41_ok(const DfmM4Ctx *ctx);
+uint32_t dfm_m4_ctx_persistent_tg_128(const DfmM4Ctx *ctx);
+uint32_t dfm_m4_ctx_gpu_core_count(const DfmM4Ctx *ctx);
 void dfm_m4_ctx_identity(
     const DfmM4Ctx *ctx,
     uint64_t *out_registry_id,

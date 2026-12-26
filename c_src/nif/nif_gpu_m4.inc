@@ -18,6 +18,10 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
     int jit_ok = rt_state->m4_jit_ok;
     uint32_t jit_lang = rt_state->m4_jit_lang;
     uint32_t api_ver = rt_state->m4_api_version;
+    int apple11 = rt_state->m4_apple11;
+    int metal41_ok = rt_state->m4_metal41_ok;
+    uint32_t persistent_tg_128 = rt_state->m4_persistent_tg_128;
+    uint32_t gpu_core_count = rt_state->m4_gpu_core_count;
     int shader_val = rt_state->m4_shader_validation;
     uint64_t ctx_reg_id = rt_state->m4_registry_id;
     char ctx_dev_name[128];
@@ -38,6 +42,10 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         info.jit_ok = jit_ok;
         info.jit_lang = jit_lang;
         info.api_version = api_ver;
+        info.apple11 = apple11;
+        info.metal41_ok = metal41_ok;
+        info.persistent_tg_128 = persistent_tg_128;
+        info.gpu_core_count = gpu_core_count;
         info.shader_validation = (uint8_t)(shader_val ? 1u : 0u);
         if (ctx_reg_id != 0u) info.registry_id = ctx_reg_id;
         if (ctx_dev_name[0] != '\0') {
@@ -58,6 +66,8 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         info.jit_ok = 0;
         info.jit_lang = 0u;
         info.api_version = 0u;
+        info.metal41_ok = 0;
+        info.persistent_tg_128 = 0u;
         if (ctx_reason[0] != '\0') {
             snprintf(info.reason, sizeof(info.reason), "%s", ctx_reason);
         }
@@ -68,6 +78,10 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         g_atoms.k_available,
         g_atoms.k_enabled,
         g_atoms.k_apple10_nax,
+        g_atoms.k_apple11,
+        g_atoms.k_metal41_ok,
+        g_atoms.k_persistent_tg_128,
+        g_atoms.k_gpu_core_count,
         g_atoms.k_context_ready,
         g_atoms.k_fast_nax_ok,
         g_atoms.k_staged_w4_ok,
@@ -109,6 +123,10 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         info.available ? g_atoms.true_atom : g_atoms.false_atom,
         info.enabled ? g_atoms.true_atom : g_atoms.false_atom,
         info.apple10_nax ? g_atoms.true_atom : g_atoms.false_atom,
+        info.apple11 ? g_atoms.true_atom : g_atoms.false_atom,
+        info.metal41_ok ? g_atoms.true_atom : g_atoms.false_atom,
+        enif_make_uint(env, info.persistent_tg_128),
+        enif_make_uint(env, info.gpu_core_count),
         info.context_ready ? g_atoms.true_atom : g_atoms.false_atom,
         info.fast_nax_ok ? g_atoms.true_atom : g_atoms.false_atom,
         info.staged_w4_ok ? g_atoms.true_atom : g_atoms.false_atom,
