@@ -2,13 +2,15 @@
  * Native Apple Metal 4 compute bridge (Objective-C ARC, zero ObjC classes).
  *
  * Supports two execution API paths selected via DFM_M4_API:
- *   - Default (3): classic MTLCommandQueue + MTLCommandBuffer +
- *     MTLComputeCommandEncoder (MTLDispatchTypeConcurrent with physical-interval
- *     buffer hazard barriers, or MTLDispatchTypeSerial when DFM_M4_CONCURRENT=0).
- *   - Opt-in (4, DFM_M4_API=4 on macOS 26+): native MTL4CommandQueue +
- *     MTL4CommandAllocator + MTL4CommandBuffer + MTL4ComputeCommandEncoder +
- *     MTL4ArgumentTable + explicit stage barriers + MTLResidencySet +
- *     MTLSharedEvent completion tracking (c_src/metal4_bridge/mtl4_queue.inc).
+ *   - Metal 4 (4, default on macOS 27+, opt-in via DFM_M4_API=4 on macOS 26):
+ *     native MTL4CommandQueue + MTL4CommandAllocator + MTL4CommandBuffer +
+ *     MTL4ComputeCommandEncoder + MTL4ArgumentTable + explicit stage barriers +
+ *     MTLResidencySet + MTLSharedEvent completion tracking
+ *     (c_src/metal4_bridge/mtl4_queue.inc).
+ *   - Metal 3 (3, default on macOS 26, opt-out via DFM_M4_API=3 on macOS 27+):
+ *     classic MTLCommandQueue + MTLCommandBuffer + MTLComputeCommandEncoder
+ *     (MTLDispatchTypeConcurrent with physical-interval buffer hazard barriers,
+ *     or MTLDispatchTypeSerial when DFM_M4_CONCURRENT=0).
  *
  * Safe under RTLD_NODELETE and NIF hot upgrades:
  *   - ZERO Objective-C class definitions
@@ -16,8 +18,8 @@
  *   - All retained Foundation/Metal handles bridged via CFBridgingRetain / CFRelease
  *   - Telemetry counters live in caller-owned DfmM4Counters (shared across upgrades)
  *
- * Note: DFM_METAL4=0 and DFM_M4_API=4 are checked via process-level getenv() at
- * probe/context creation.
+ * Note: DFM_METAL4=0 and DFM_M4_API={3,4} are checked via process-level getenv()
+ * at probe/context creation.
  */
 
 #import <CoreFoundation/CoreFoundation.h>

@@ -4735,7 +4735,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
     end
   end
 
-  describe "native MTL4CommandQueue opt-in bridge execution (DFM_M4_API=4)" do
+  describe "native MTL4CommandQueue bridge execution (DFM_M4_API=4 default on macOS 27+)" do
     @tag :gpu
     test "matches Metal 3 bitwise across serial, concurrent, JIT, donation, residency, and stream reset" do
       if metal4_test_enabled?() do
@@ -4862,15 +4862,29 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           b64 |> String.trim() |> Base.decode64!() |> :erlang.binary_to_term()
         end
 
-        r3_ser = run_cfg.(nil, "0")
+        r_def = run_cfg.(nil, "0")
+        r3_ser = run_cfg.("3", "0")
         r4_ser = run_cfg.("4", "0")
         r4_con = run_cfg.("4", "1")
 
+        expected_default_api =
+          case System.cmd("sw_vers", ["-productVersion"]) do
+            {ver, 0} ->
+              case Integer.parse(String.trim(ver)) do
+                {major, _} when major >= 27 -> 4
+                _ -> 3
+              end
+
+            _ ->
+              3
+          end
+
+        assert r_def.api_version == expected_default_api
         assert r3_ser.api_version == 3
         assert r4_ser.api_version == 4
         assert r4_con.api_version == 4
 
-        for r <- [r3_ser, r4_ser, r4_con] do
+        for r <- [r_def, r3_ser, r4_ser, r4_con] do
           assert r.bridge_abi == 20
           assert r.exec_delta >= 15
           assert r.fallback_delta == 0
@@ -4882,6 +4896,10 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           assert r.res_after == r.res_before
           assert r.out_post_reset == r.out_pf
         end
+
+        assert r_def.out_dec == r3_ser.out_dec
+        assert r_def.out_pf == r3_ser.out_pf
+        assert r_def.out_jit == r3_ser.out_jit
 
         assert r4_ser.out_dec == r3_ser.out_dec
         assert r4_ser.out_pf == r3_ser.out_pf

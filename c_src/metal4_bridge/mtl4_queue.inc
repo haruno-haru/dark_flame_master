@@ -3,7 +3,8 @@
  *
  * Uses MTL4CommandQueue + MTL4CommandAllocator + MTL4CommandBuffer +
  * MTL4ComputeCommandEncoder + MTL4ArgumentTable + explicit stage barriers +
- * MTLResidencySet + MTLSharedEvent completion tracking when DFM_M4_API=4.
+ * MTLResidencySet + MTLSharedEvent completion tracking (default on macOS 27+,
+ * opt-in via DFM_M4_API=4 on macOS 26, opt-out via DFM_M4_API=3).
  *
  * Included strictly from c_src/dfm_metal4_bridge.m so all helpers remain
  * translation-unit private under -fvisibility=hidden.
@@ -73,7 +74,16 @@ struct DfmM4QueueState {
 
 static uint32_t dfm_m4_env_api_version(void) {
     const char *env = getenv("DFM_M4_API");
-    if (env != NULL && strcmp(env, "4") == 0) {
+    if (env != NULL && env[0] != '\0') {
+        if (strcmp(env, "4") == 0) {
+            return DFM_M4_API_METAL4;
+        }
+        if (strcmp(env, "3") == 0) {
+            return DFM_M4_API_METAL3;
+        }
+    }
+    NSOperatingSystemVersion os_ver = [[NSProcessInfo processInfo] operatingSystemVersion];
+    if (os_ver.majorVersion >= 27) {
         return DFM_M4_API_METAL4;
     }
     return DFM_M4_API_METAL3;
