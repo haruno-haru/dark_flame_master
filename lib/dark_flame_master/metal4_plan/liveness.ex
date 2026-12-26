@@ -659,19 +659,36 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   end
 
   defp plan_prefers_concurrent?(ops, dims_tuple) do
-    length(ops) >= 4 and
+    if length(ops) < 4 do
+      false
+    else
+      # MTL4ComputeCommandEncoder (API=4) is natively concurrent and injects an explicit
+      # barrierAfterEncoderStages before every dispatch when serial, so decode plans (M <= 8)
+      # with independent projections/MoE branches benefit from hazard-tracked concurrency.
+      # Metal 3 (API=3) keeps the M > 8 cutoff to avoid memoryBarrierWithResources overhead.
+      api_v4? =
+        case Map.get(Metal4Plan.bridge_info(), :api_version, 0) do
+          v when is_integer(v) and v >= 4 -> true
+          v when is_integer(v) and v > 0 -> false
+          _ -> System.get_env("DFM_M4_API") == "4"
+        end
+
       Enum.any?(ops, fn
-        {:qmm, s} -> eval_dim(s.m, dims_tuple) > 8
-        {:gemm, s} -> eval_dim(s.m, dims_tuple) > 8
-        {:gemm_mixed, s} -> eval_dim(s.m, dims_tuple) > 8
-        {:gather_qmm, s} -> eval_dim(s.pairs, dims_tuple) > 8
-        {:gather_qmm_glu, s} -> eval_dim(s.m, dims_tuple) > 8
-        {:flash_attention, s} -> eval_dim(s.s_q, dims_tuple) > 8
-        {:flash_gqa, s} -> eval_dim(s.s_q, dims_tuple) > 8
-        {:gated_delta_step, s} -> eval_dim(s.t, dims_tuple) > 8
-        {:gated_delta_verify_tree, s} -> eval_dim(s.m, dims_tuple) > 8
+        {:qmm, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
+        {:qmm_fused, _s} -> api_v4?
+        {:qmm_swiglu_aux, _s} -> api_v4?
+        {:gemm, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
+        {:gemm_mixed, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
+        {:gather_qmm, s} -> api_v4? or eval_dim(s.pairs, dims_tuple) > 8
+        {:gather_qmm_glu, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
+        {:gather_qmm_combine, _s} -> api_v4?
+        {:flash_attention, s} -> api_v4? or eval_dim(s.s_q, dims_tuple) > 8
+        {:flash_gqa, s} -> api_v4? or eval_dim(s.s_q, dims_tuple) > 8
+        {:gated_delta_step, s} -> api_v4? or eval_dim(s.t, dims_tuple) > 8
+        {:gated_delta_verify_tree, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
         _ -> false
       end)
+    end
   end
 
   defp find_free_gap(sorted_live, needed) do

@@ -4212,7 +4212,11 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         {:ok, plan_dec} = Metal4Plan.compile(g_dec)
         {:ok, bin_dec, _} = Metal4Plan.encode(plan_dec, {})
         <<_::binary-size(12), dec_flags::unsigned-little-32, _::binary>> = bin_dec
-        assert Bitwise.band(dec_flags, 2) == 0
+
+        expected_dec_flag =
+          if Map.get(Metal4Plan.bridge_info(), :api_version, 3) >= 4, do: 2, else: 0
+
+        assert Bitwise.band(dec_flags, 2) == expected_dec_flag
 
         # Spawn real child OS processes so libc getenv("DFM_M4_CONCURRENT") genuinely sees each mode
         # (OTP System.put_env mutates BEAM env storage rather than POSIX environ).
@@ -4305,8 +4309,13 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
         assert r_ser.pf_ce == 0 and r_ser.pf_cb == 0 and r_ser.dec_ce == 0 and r_ser.jit_ce == 0
 
-        assert r_auto.pf_ce >= 1 and r_auto.pf_cb >= 1 and r_auto.dec_ce == 0 and
-                 r_auto.dec_cb == 0
+        if Map.get(Metal4Plan.bridge_info(), :api_version, 3) >= 4 do
+          assert r_auto.pf_ce >= 1 and r_auto.pf_cb >= 1 and r_auto.dec_ce >= 1 and
+                   r_auto.dec_cb >= 1
+        else
+          assert r_auto.pf_ce >= 1 and r_auto.pf_cb >= 1 and r_auto.dec_ce == 0 and
+                   r_auto.dec_cb == 0
+        end
 
         assert r_con1.pf_ce >= 1 and r_con1.pf_cb >= 1 and r_con1.dec_ce >= 1 and
                  r_con1.jit_ce >= 1
