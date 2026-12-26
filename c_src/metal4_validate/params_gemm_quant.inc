@@ -388,7 +388,8 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             break;
         }
         case M4_FAM_QMM_MXFP4_GEMV:
-        case M4_FAM_QMM_MXFP4_NAX: {
+        case M4_FAM_QMM_MXFP4_NAX:
+        case M4_FAM_QMM_MXFP4_HW_F16: {
             M4QmmParams p;
             memcpy(&p, cmd->params, sizeof(p));
             if (p.group_size != 32u || p.has_bias != 0u || p.epilogue > 2u ||
@@ -400,6 +401,7 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             if (!meta->is_inplace && p.epilogue == 0u && cmd->kernel_inplace != 0xFFFFu) {
                 return DFM_M4_E_BOUNDS;
             }
+            if (meta->family == M4_FAM_QMM_MXFP4_HW_F16 && p.K < 32u) return DFM_M4_E_BOUNDS;
             if (p.K > 0u && (p.K % 32u) != 0u) return DFM_M4_E_BOUNDS;
 
             if (meta->family == M4_FAM_QMM_MXFP4_GEMV) {

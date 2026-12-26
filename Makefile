@@ -27,7 +27,7 @@ M4_AIRS = $(patsubst $(M4_METAL_DIR)/%.metal,$(M4_BUILD_DIR)/%.air,$(M4_METAL_SR
 M4_DEPS = $(M4_AIRS:.air=.d)
 M4_METAL_FLAGS = -std=metal4.0 -O2 -fno-fast-math -I $(M4_METAL_DIR)
 M4_METALLIB = $(M4_BUILD_DIR)/dfm_metal4.metallib
-M41_METAL_SRCS =
+M41_METAL_SRCS = $(addprefix $(M4_METAL_DIR)/,matmul2d_v2.metal)
 M41_AIRS = $(patsubst $(M4_METAL_DIR)/%.metal,$(M4_BUILD_DIR)/%.air,$(M41_METAL_SRCS))
 M41_DEPS = $(M41_AIRS:.air=.d)
 M41_METAL_FLAGS = -std=metal4.1 -mmacosx-version-min=27.0 -O2 -fno-fast-math -I $(M4_METAL_DIR)

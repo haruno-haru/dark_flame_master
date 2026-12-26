@@ -302,41 +302,9 @@ static void dfm_qmm_mxfp4_nax_impl(
     uint tiles_n = (N + uint(BN) - 1u) / uint(BN);
     if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
 
-    uint tm = tgid.y;
-    uint tn = tgid.x;
-    if (tiles_m > 1u && tiles_n > 1u) {
-        constexpr uint SWIZ_N = 8u;
-        if (tiles_m >= 32u) {
-            /* 2D super-tile swizzle keeps both A and B tiles hot in small SLCs at large M. */
-            constexpr uint SWIZ_M = 8u;
-            uint lin = tgid.y * tiles_n + tgid.x;
-            uint m_groups = (tiles_m + SWIZ_M - 1u) / SWIZ_M;
-            uint m_blk_tiles = SWIZ_M * tiles_n;
-            uint mg = lin / m_blk_tiles;
-            if (mg >= m_groups) mg = m_groups - 1u;
-            uint rem_mg = lin - mg * m_blk_tiles;
-            uint m_base = mg * SWIZ_M;
-            uint cur_sm = min(SWIZ_M, tiles_m - m_base);
-            uint chunk_sz = cur_sm * SWIZ_N;
-            uint ng = rem_mg / chunk_sz;
-            uint rem = rem_mg - ng * chunk_sz;
-            uint n_base = ng * SWIZ_N;
-            uint cur_sn = min(SWIZ_N, tiles_n - n_base);
-            tm = m_base + (rem / cur_sn);
-            tn = n_base + (rem % cur_sn);
-        } else {
-            uint lin = tgid.y * tiles_n + tgid.x;
-            uint chunk_size = tiles_m * SWIZ_N;
-            uint chunk_id = lin / chunk_size;
-            uint rem = lin % chunk_size;
-            uint n_base = chunk_id * SWIZ_N;
-            uint cur_swiz = min(SWIZ_N, tiles_n - n_base);
-            tm = rem / cur_swiz;
-            tn = n_base + (rem % cur_swiz);
-        }
-    }
-    uint m0 = tm * uint(BM);
-    uint n0 = tn * uint(BN);
+    uint2 swiz = dfm_swizzle_tile_2d(tgid, tiles_m, tiles_n, uint(BM));
+    uint m0 = swiz.y * uint(BM);
+    uint n0 = swiz.x * uint(BN);
     if (m0 >= M || n0 >= N) return;
 
     uint epilogue = INPLACE ? 2u : p.epilogue;

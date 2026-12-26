@@ -12,25 +12,25 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
   @plan_abi_ex Path.join(@root, "lib/dark_flame_master/metal4_plan/abi.ex")
 
   describe "host-independent Metal 4 C header, ObjC bridge, shader, and Elixir ABI parity" do
-    test "DfmM4KernelId enum, Metal4Plan @k_* attributes, and kKernelNames match verbatim across all 236 opcodes" do
+    test "DfmM4KernelId enum, Metal4Plan @k_* attributes, and kKernelNames match verbatim across all 238 opcodes" do
       h_src = File.read!(@bridge_h)
       m_src = File.read!(@bridge_validate)
       ex_attrs = extract_elixir_int_attributes(@plan_abi_ex)
 
       {c_kernels, c_count} = parse_c_kernel_enum(h_src)
-      assert c_count == 236
-      assert length(c_kernels) == 236
+      assert c_count == 238
+      assert length(c_kernels) == 238
 
       c_ids = Enum.map(c_kernels, &elem(&1, 1))
-      assert c_ids == Enum.to_list(0..235)
+      assert c_ids == Enum.to_list(0..237)
 
       ex_kernels =
         ex_attrs
         |> Enum.filter(fn {name, _val} -> String.starts_with?(Atom.to_string(name), "k_") end)
         |> Enum.sort_by(&elem(&1, 1))
 
-      assert length(ex_kernels) == 236
-      assert Enum.map(ex_kernels, &elem(&1, 1)) == Enum.to_list(0..235)
+      assert length(ex_kernels) == 238
+      assert Enum.map(ex_kernels, &elem(&1, 1)) == Enum.to_list(0..237)
 
       for {{c_name, c_id}, {ex_attr, ex_id}} <- Enum.zip(c_kernels, ex_kernels) do
         expected_attr =
@@ -47,8 +47,8 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
       end
 
       m_names = parse_objc_kernel_names(m_src)
-      assert length(m_names) == 236
-      assert length(Enum.uniq(m_names)) == 236
+      assert length(m_names) == 238
+      assert length(Enum.uniq(m_names)) == 238
 
       for {{c_name, c_id}, m_name} <- Enum.zip(c_kernels, m_names) do
         expected_msl =
@@ -97,7 +97,9 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
                  Map.fetch!(c_defs, "DFM_M4_ARG_WRITE")
                )
 
-      assert Map.fetch!(c_defs, "DFM_M4_BRIDGE_ABI") == 21
+      assert Map.fetch!(c_defs, "DFM_M4_BRIDGE_ABI") == 22
+      assert Map.fetch!(c_defs, "DFM_M4_BASE_KERNEL_COUNT") == 236
+      assert Map.fetch!(c_defs, "DFM_M4_M41_KERNEL_BASE") == 236
       assert Map.fetch!(c_defs, "DFM_M4_PLAN_ABI") == 2
       assert Map.fetch!(c_defs, "DFM_M4_JIT_BASE") == 0x8000
       assert Map.fetch!(c_defs, "DFM_M4_JIT_DESC_ABI") == 1
@@ -286,7 +288,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
       assert byte_size(dyn_bin) >= 24 + 504
     end
 
-    test "modular c_src/metal4/*.metal shaders declare exact 236 unique kernel entry points matching kKernelNames" do
+    test "modular c_src/metal4/*.metal shaders declare exact 238 unique kernel entry points matching kKernelNames" do
       m_names = @bridge_validate |> File.read!() |> parse_objc_kernel_names()
       metal_files = Path.wildcard(Path.join(@metal_dir, "*.metal")) |> Enum.sort()
       basenames = Enum.map(metal_files, &Path.basename/1)
@@ -297,6 +299,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
                "flash_prefill.metal",
                "gemm.metal",
                "indexing_reduce.metal",
+               "matmul2d_v2.metal",
                "moe.metal",
                "mxfp4.metal",
                "norm_rope.metal",
@@ -305,7 +308,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
                "recurrent.metal"
              ]
 
-      # Ensure Makefile M4_METAL_SRCS matches exact disk TU inventory
+      # Ensure Makefile M4_METAL_SRCS + M41_METAL_SRCS union matches exact disk TU inventory
       mk_src = File.read!(@makefile)
 
       [_, mk_list] =
@@ -314,7 +317,17 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
           mk_src
         )
 
-      mk_basenames = mk_list |> String.split(~r/\s+/, trim: true) |> Enum.sort()
+      [_, mk41_list] =
+        Regex.run(
+          ~r/^M41_METAL_SRCS\s*=\s*\$\(addprefix\s+\$\(M4_METAL_DIR\)\/,([^)]+)\)/m,
+          mk_src
+        )
+
+      mk_basenames =
+        (String.split(mk_list, ~r/\s+/, trim: true) ++
+           String.split(mk41_list, ~r/\s+/, trim: true))
+        |> Enum.sort()
+
       assert mk_basenames == basenames
 
       # Ensure Makefile defines Metal 4.1 toolchain probe, flags, conditional embed, and IOKit link
@@ -349,8 +362,8 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
           path |> File.read!() |> expand_metal_kernel_names()
         end)
 
-      assert length(expanded_names) == 236
-      assert length(Enum.uniq(expanded_names)) == 236
+      assert length(expanded_names) == 238
+      assert length(Enum.uniq(expanded_names)) == 238
       assert Enum.sort(expanded_names) == Enum.sort(m_names)
     end
   end

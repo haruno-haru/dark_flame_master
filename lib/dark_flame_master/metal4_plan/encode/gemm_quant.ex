@@ -382,37 +382,54 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
 
       has_res? = s.res_id != nil
       x_arg = resolve_buf(s.x_id, arg_read(), ctx)
+      w_arg = resolve_buf(s.w_id, arg_read(), ctx)
       res_arg = if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg())
       out_arg = resolve_buf(s.out_id, if(has_res?, do: arg_rw(), else: arg_write()), ctx)
 
+      hw_m_cut = if ctx.apple11?, do: 8, else: 128
+
+      use_hw_tb? =
+        s.type == {:f, 16} and ctx.metal41_ok? and k >= 32 and rem(k, 32) == 0 and
+          rem(arg_offset(w_arg), 16) == 0 and m >= hw_m_cut
+
       {kid, kid_inpl, grid, tg} =
-        if m <= 4 do
-          {k_id, k_inpl} =
-            case s.type do
-              {:bf, 16} -> {k_qmm_mxfp4_gemv_bf16(), k_qmm_mxfp4_gemv_bf16_inplace()}
-              {:f, 16} -> {k_qmm_mxfp4_gemv_f16(), k_qmm_mxfp4_gemv_f16_inplace()}
-              {:f, 32} -> {k_qmm_mxfp4_gemv_f32(), k_qmm_mxfp4_gemv_f32_inplace()}
-            end
+        cond do
+          m <= 4 ->
+            {k_id, k_inpl} =
+              case s.type do
+                {:bf, 16} -> {k_qmm_mxfp4_gemv_bf16(), k_qmm_mxfp4_gemv_bf16_inplace()}
+                {:f, 16} -> {k_qmm_mxfp4_gemv_f16(), k_qmm_mxfp4_gemv_f16_inplace()}
+                {:f, 32} -> {k_qmm_mxfp4_gemv_f32(), k_qmm_mxfp4_gemv_f32_inplace()}
+              end
 
-          {k_id, k_inpl, {ceil_div(n, 4), 1, 1}, {128, 1, 1}}
-        else
-          _ = i32_nonneg!(m)
-          _ = i32_nonneg!(n)
-          _ = i32_nonneg!(k)
+            {k_id, k_inpl, {ceil_div(n, 4), 1, 1}, {128, 1, 1}}
 
-          {k_id, k_inpl, tile} =
-            case s.type do
-              {:bf, 16} -> {k_qmm_mxfp4_nax_bf16(), k_qmm_mxfp4_nax_bf16_inplace(), 64}
-              {:f, 16} -> {k_qmm_mxfp4_nax_f16(), k_qmm_mxfp4_nax_f16_inplace(), 64}
-              {:f, 32} -> {k_qmm_mxfp4_nax_f32(), k_qmm_mxfp4_nax_f32_inplace(), 32}
-            end
+          use_hw_tb? ->
+            _ = i32_nonneg!(m)
+            _ = i32_nonneg!(n)
+            _ = i32_nonneg!(k)
 
-          {k_id, k_inpl, {ceil_div(n, tile), ceil_div(m, tile), 1}, {128, 1, 1}}
+            {k_qmm_mxfp4_hw_f16(), k_qmm_mxfp4_hw_f16_inplace(),
+             {ceil_div(n, 64), ceil_div(m, 64), 1}, {128, 1, 1}}
+
+          true ->
+            _ = i32_nonneg!(m)
+            _ = i32_nonneg!(n)
+            _ = i32_nonneg!(k)
+
+            {k_id, k_inpl, tile} =
+              case s.type do
+                {:bf, 16} -> {k_qmm_mxfp4_nax_bf16(), k_qmm_mxfp4_nax_bf16_inplace(), 64}
+                {:f, 16} -> {k_qmm_mxfp4_nax_f16(), k_qmm_mxfp4_nax_f16_inplace(), 64}
+                {:f, 32} -> {k_qmm_mxfp4_nax_f32(), k_qmm_mxfp4_nax_f32_inplace(), 32}
+              end
+
+            {k_id, k_inpl, {ceil_div(n, tile), ceil_div(m, tile), 1}, {128, 1, 1}}
         end
 
       args = [
         x_arg,
-        resolve_buf(s.w_id, arg_read(), ctx),
+        w_arg,
         resolve_buf(s.s_id, arg_read(), ctx),
         res_arg,
         out_arg

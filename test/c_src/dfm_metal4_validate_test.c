@@ -2716,7 +2716,8 @@ static void build_valid_plan_for_kid(
             break;
         }
         case M4_FAM_QMM_MXFP4_GEMV:
-        case M4_FAM_QMM_MXFP4_NAX: {
+        case M4_FAM_QMM_MXFP4_NAX:
+        case M4_FAM_QMM_MXFP4_HW_F16: {
             uint32_t M = (bm.family == M4_FAM_QMM_MXFP4_GEMV) ? 4u : 64u;
             uint32_t N = 64u, K = 64u;
             uint64_t x_b = (uint64_t)M * K * eb;
@@ -3518,7 +3519,9 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.dv, 4u);
         c->grid[1] = p.b * p.hv;
         memcpy(c->params, &p, sizeof(p));
-    } else if (m->family == M4_FAM_QMM_MXFP4_GEMV || m->family == M4_FAM_QMM_MXFP4_NAX) {
+    } else if (m->family == M4_FAM_QMM_MXFP4_GEMV ||
+               m->family == M4_FAM_QMM_MXFP4_NAX ||
+               m->family == M4_FAM_QMM_MXFP4_HW_F16) {
         M4QmmParams p;
         memset(&p, 0, sizeof(p));
         p.M = (m->family == M4_FAM_QMM_MXFP4_GEMV) ? (1u + rng_u32(8u)) : (1u + rng_u32(96u));
@@ -6631,6 +6634,69 @@ static void test_mxfp4_validation(void) {
         cmd.grid[0] += 1u;
         plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
         CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 4u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
+    /* 2b) Metal 4.1 QMM_MXFP4_HW_F16 (64x64 tensor_blockwise): out-of-place, residual, donated, K==0 rejection */
+    {
+        uint32_t M = 70u, N = 80u, K = 64u;
+        uint64_t x_b = (uint64_t)M * K * 2u;
+        uint64_t w_b = (uint64_t)N * (K / 8u) * 4u;
+        uint64_t s_b = (uint64_t)N * (K / 32u);
+        uint64_t o_b = (uint64_t)M * N * 2u;
+
+        DfmM4BufBinding ins[4] = {
+            make_binding(0u, 0u, x_b, 65536u),
+            make_binding(1u, 0u, w_b, 65536u),
+            make_binding(2u, 0u, s_b, 4096u),
+            make_binding(3u, 0u, o_b, 65536u)
+        };
+        DfmM4BufBinding outs[1] = { make_binding(4u, 0u, o_b, 65536u) };
+
+        DfmM4Cmd cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.kernel_id = DFM_M4_K_QMM_MXFP4_HW_F16;
+        cmd.kernel_inplace = DFM_M4_K_QMM_MXFP4_HW_F16_INPLACE;
+        cmd.nargs = 5u;
+        cmd.params_len = sizeof(M4QmmParams);
+        cmd.alias_a = 3u; cmd.alias_b = 4u;
+        cmd.cmd_flags = DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL;
+        cmd.grid[0] = (N + 63u) / 64u;
+        cmd.grid[1] = (M + 63u) / 64u;
+        cmd.grid[2] = 1u;
+        cmd.tg[0] = 128u; cmd.tg[1] = 1u; cmd.tg[2] = 1u;
+        cmd.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, x_b);
+        cmd.args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, w_b);
+        cmd.args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, s_b);
+        cmd.args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, o_b);
+        cmd.args[4] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 0u, 0u, o_b);
+
+        M4QmmParams p;
+        memset(&p, 0, sizeof(p));
+        p.M = M; p.N = N; p.K = K; p.group_size = 32u; p.has_bias = 0u; p.epilogue = 1u;
+        memcpy(cmd.params, &p, sizeof(p));
+        size_t plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 4u, outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        DfmM4BufBinding outs_don[1] = { ins[3] };
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 4u, outs_don, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        /* Reject K == 0 and K % 32 != 0 for hardware tensor_blockwise */
+        p.K = 0u;
+        memcpy(cmd.params, &p, sizeof(p));
+        plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 4u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        p.K = 48u;
+        memcpy(cmd.params, &p, sizeof(p));
+        plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 4u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        /* Reject unaligned weight offset */
+        p.K = K;
+        memcpy(cmd.params, &p, sizeof(p));
+        plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        DfmM4BufBinding bad_w[4] = { ins[0], make_binding(1u, 8u, w_b, 65536u), ins[2], ins[3] };
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, bad_w, 4u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     }
 
     /* 3) QUANT_DEQUANT_MXFP4 (BF16, F16, F32) */

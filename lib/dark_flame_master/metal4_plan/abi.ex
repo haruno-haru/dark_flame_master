@@ -535,6 +535,10 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_quant_dequant_mxfp4_f16, do: @k_quant_dequant_mxfp4_f16
   @k_quant_dequant_mxfp4_f32 235
   defmacro k_quant_dequant_mxfp4_f32, do: @k_quant_dequant_mxfp4_f32
+  @k_qmm_mxfp4_hw_f16 236
+  defmacro k_qmm_mxfp4_hw_f16, do: @k_qmm_mxfp4_hw_f16
+  @k_qmm_mxfp4_hw_f16_inplace 237
+  defmacro k_qmm_mxfp4_hw_f16_inplace, do: @k_qmm_mxfp4_hw_f16_inplace
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>

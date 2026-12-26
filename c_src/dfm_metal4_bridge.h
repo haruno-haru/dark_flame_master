@@ -17,7 +17,9 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            21u
+#define DFM_M4_BRIDGE_ABI            22u
+#define DFM_M4_BASE_KERNEL_COUNT     236u
+#define DFM_M4_M41_KERNEL_BASE       236u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -362,7 +364,11 @@ typedef enum {
     DFM_M4_K_QUANT_DEQUANT_MXFP4_F16 = 234,
     DFM_M4_K_QUANT_DEQUANT_MXFP4_F32 = 235,
 
-    DFM_M4_KERNEL_COUNT = 236
+    /* Metal 4.1 hardware tensor_blockwise OCP MXFP4 (half x fp4_e2m1 + UE8M0 g32) */
+    DFM_M4_K_QMM_MXFP4_HW_F16 = 236,
+    DFM_M4_K_QMM_MXFP4_HW_F16_INPLACE = 237,
+
+    DFM_M4_KERNEL_COUNT = 238
 } DfmM4KernelId;
 
 typedef struct {

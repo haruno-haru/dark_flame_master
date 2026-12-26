@@ -367,10 +367,11 @@ static uint32_t dfm_m4_probe_persistent_tg_128(id<MTLDevice> dev, id<MTLLibrary>
 static int dfm_m4_load_metallib41(id<MTLDevice> dev, uint32_t jit_lang, id<MTLLibrary> *out_lib41) {
     if (out_lib41) *out_lib41 = nil;
     if (dev == nil || jit_lang < 410u) return 0;
+    uint32_t expected_m41 = DFM_M4_KERNEL_COUNT - DFM_M4_M41_KERNEL_BASE;
     unsigned long lib41_sz = 0;
     const uint8_t *lib41_ptr = dfm_m4_find_embedded_metallib41(&lib41_sz);
     if (lib41_ptr == NULL || lib41_sz == 0) {
-        return 1;
+        return (expected_m41 == 0u) ? 1 : 0;
     }
     dispatch_data_t data41 = dispatch_data_create(
         lib41_ptr, (size_t)lib41_sz, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT
@@ -379,6 +380,10 @@ static int dfm_m4_load_metallib41(id<MTLDevice> dev, uint32_t jit_lang, id<MTLLi
     NSError *err = nil;
     id<MTLLibrary> lib41 = [dev newLibraryWithData:data41 error:&err];
     if (lib41 == nil) return 0;
+    NSArray<NSString *> *fnNames = [lib41 functionNames];
+    if (fnNames == nil || [fnNames count] != expected_m41) {
+        return 0;
+    }
     if (out_lib41) *out_lib41 = lib41;
     return 1;
 }
@@ -1079,18 +1084,18 @@ DfmM4Ctx *dfm_m4_ctx_create(
         dfm_m4_read_os_build(ctx->os_build, sizeof(ctx->os_build));
 
         NSArray<NSString *> *libFnNames = [lib functionNames];
-        if (libFnNames == nil || [libFnNames count] != DFM_M4_KERNEL_COUNT) {
+        if (libFnNames == nil || [libFnNames count] != DFM_M4_BASE_KERNEL_COUNT) {
             if (err_reason && err_reason_cap > 0) {
                 snprintf(err_reason, err_reason_cap,
                          "shader library kernel count mismatch: got %lu expected %u",
                          (unsigned long)(libFnNames != nil ? [libFnNames count] : 0u),
-                         (unsigned)DFM_M4_KERNEL_COUNT);
+                         (unsigned)DFM_M4_BASE_KERNEL_COUNT);
             }
             dfm_m4_ctx_destroy(ctx);
             return NULL;
         }
 
-        for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
+        for (uint32_t i = 0; i < DFM_M4_BASE_KERNEL_COUNT; i++) {
             NSString *fnName = [NSString stringWithUTF8String:kKernelNames[i]];
             id<MTLFunction> fn = (fnName != nil) ? [lib newFunctionWithName:fnName] : nil;
             if (fn == nil) {
@@ -1126,6 +1131,54 @@ DfmM4Ctx *dfm_m4_ctx_create(
             ctx->psos[i] = (void *)CFBridgingRetain(pso);
             NSUInteger max_t = [pso maxTotalThreadsPerThreadgroup];
             ctx->max_tg_threads[i] = (max_t > 1024u) ? 1024u : (uint32_t)max_t;
+        }
+
+        /* Optional Metal 4.1 shader library (__DATA,__dfm_m41lib, kernels 236..). */
+        if (ctx->metal41_ok && lib41 != nil && DFM_M4_KERNEL_COUNT > DFM_M4_M41_KERNEL_BASE) {
+#if defined(__MAC_27_0)
+            if (@available(macOS 27.0, *)) {
+                int all_m41_ok = 1;
+                for (uint32_t i = DFM_M4_M41_KERNEL_BASE; i < DFM_M4_KERNEL_COUNT; i++) {
+                    NSString *fnName = [NSString stringWithUTF8String:kKernelNames[i]];
+                    id<MTLFunction> fn = (fnName != nil) ? [lib41 newFunctionWithName:fnName] : nil;
+                    if (fn == nil) {
+                        all_m41_ok = 0;
+                        break;
+                    }
+                    NSError *psoErr = nil;
+                    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&psoErr];
+                    if (pso == nil) {
+                        all_m41_ok = 0;
+                        break;
+                    }
+                    NSUInteger static_tg_mem = [pso staticThreadgroupMemoryLength];
+                    if (!ctx->shader_validation &&
+                        (static_tg_mem > 32768u || static_tg_mem > [dev maxThreadgroupMemoryLength])) {
+                        all_m41_ok = 0;
+                        break;
+                    }
+                    ctx->psos[i] = (void *)CFBridgingRetain(pso);
+                    NSUInteger max_t = [pso maxTotalThreadsPerThreadgroup];
+                    ctx->max_tg_threads[i] = (max_t > 1024u) ? 1024u : (uint32_t)max_t;
+                }
+                if (!all_m41_ok) {
+                    for (uint32_t i = DFM_M4_M41_KERNEL_BASE; i < DFM_M4_KERNEL_COUNT; i++) {
+                        if (ctx->psos[i] != NULL) {
+                            CFRelease(ctx->psos[i]);
+                            ctx->psos[i] = NULL;
+                        }
+                        ctx->max_tg_threads[i] = 0u;
+                    }
+                    ctx->metal41_ok = 0;
+                }
+            } else {
+                ctx->metal41_ok = 0;
+            }
+#else
+            ctx->metal41_ok = 0;
+#endif
+        } else if (DFM_M4_KERNEL_COUNT > DFM_M4_M41_KERNEL_BASE) {
+            ctx->metal41_ok = 0;
         }
 
         dfm_m4_run_lane_self_test(ctx, dev);

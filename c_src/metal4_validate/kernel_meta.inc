@@ -74,6 +74,7 @@ typedef enum {
     M4_FAM_GATED_DELTA_COMMIT_PATH,
     M4_FAM_QMM_MXFP4_GEMV,
     M4_FAM_QMM_MXFP4_NAX,
+    M4_FAM_QMM_MXFP4_HW_F16,
     M4_FAM_QUANT_DEQUANT_MXFP4
 } M4KernelFamily;
 
@@ -877,6 +878,20 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.params_len = sizeof(M4QuantDequantParams);
             m.elem_bytes = (kid == DFM_M4_K_QUANT_DEQUANT_MXFP4_F32) ? 4u : 2u;
             m.write_mask = (uint16_t)(1u << 2);
+            return m;
+        case DFM_M4_K_QMM_MXFP4_HW_F16:
+        case DFM_M4_K_QMM_MXFP4_HW_F16_INPLACE:
+            m.family = M4_FAM_QMM_MXFP4_HW_F16;
+            m.nargs = 5u;
+            m.params_len = sizeof(M4QmmParams);
+            m.elem_bytes = 2u;
+            m.is_inplace = (uint8_t)(kid == DFM_M4_K_QMM_MXFP4_HW_F16_INPLACE);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : DFM_M4_K_QMM_MXFP4_HW_F16_INPLACE;
+            m.alias_a = 3u;
+            m.alias_b = 4u;
+            m.write_mask = (uint16_t)(1u << 4);
+            m.aux0 = 64u;
+            m.aux1 = 64u;
             return m;
         default:
             return m;

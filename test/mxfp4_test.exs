@@ -395,6 +395,129 @@ defmodule DarkFlameMaster.Mxfp4Test do
       end
     end
 
+    test "Metal4Plan enforces Apple11 (M>=8) vs Apple10 (M>=128) cutoffs for hardware tensor_blockwise f16 MXFP4" do
+      w = rand_tensor(110, {64, 128}, :f16)
+      qw = Quantization.quantize(w, mode: :mxfp4)
+      x_dyn = DarkFlameMaster.dyn({:m, 128}, :f16)
+
+      {graph, _} = Dynamic.build_graph(&Mxfp4Ops.qmm/2, [x_dyn, qw], device: :gpu)
+
+      {:ok, plan_a11} =
+        Metal4Plan.compile(graph,
+          staged_w4_ok: true,
+          prefill_nax_ok: true,
+          apple11: true,
+          metal41_ok: true,
+          persistent_tg_128: 96,
+          gpu_core_count: 12
+        )
+
+      {:ok, plan_a10} =
+        Metal4Plan.compile(graph,
+          staged_w4_ok: true,
+          prefill_nax_ok: true,
+          apple11: false,
+          metal41_ok: true,
+          persistent_tg_128: 0,
+          gpu_core_count: 40
+        )
+
+      {:ok, plan_m40} =
+        Metal4Plan.compile(graph,
+          staged_w4_ok: true,
+          prefill_nax_ok: true,
+          apple11: true,
+          metal41_ok: false,
+          persistent_tg_128: 0,
+          gpu_core_count: 12
+        )
+
+      # Apple11: M<=4 -> GEMV (223), M=5..7 -> Safe Split-Scale NAX (229), M>=8 -> HW tensor_blockwise (236)
+      for {m, expected_kid} <- [{1, 223}, {4, 223}, {5, 229}, {7, 229}, {8, 236}, {64, 236}, {128, 236}] do
+        {:ok, bin, _} = Metal4Plan.encode(plan_a11, {m})
+        assert plan_kernel_ids(bin) == [expected_kid], "apple11 M=#{m}"
+      end
+
+      # Apple10: M<=4 -> GEMV (223), M=5..127 -> Safe Split-Scale NAX (229), M>=128 -> HW tensor_blockwise (236)
+      for {m, expected_kid} <- [{1, 223}, {4, 223}, {8, 229}, {64, 229}, {127, 229}, {128, 236}, {256, 236}] do
+        {:ok, bin, _} = Metal4Plan.encode(plan_a10, {m})
+        assert plan_kernel_ids(bin) == [expected_kid], "apple10 M=#{m}"
+      end
+
+      # Metal 4.0 fallback (metal41_ok: false): never emits 236
+      for {m, expected_kid} <- [{4, 223}, {8, 229}, {128, 229}] do
+        {:ok, bin, _} = Metal4Plan.encode(plan_m40, {m})
+        assert plan_kernel_ids(bin) == [expected_kid], "metal40 M=#{m}"
+      end
+
+      # bfloat and f32 stay on Safe Split-Scale NAX even at M=256 on Apple11
+      for {dtype, expected_nax} <- [{:bf16, 227}, {:f32, 231}] do
+        wt = rand_tensor(111, {64, 128}, dtype)
+        qwt = Quantization.quantize(wt, mode: :mxfp4)
+        xt = rand_tensor(112, {256, 128}, dtype)
+        {gt, _} = Dynamic.build_graph(&Mxfp4Ops.qmm/2, [xt, qwt], device: :gpu)
+
+        {:ok, pt} =
+          Metal4Plan.compile(gt,
+            staged_w4_ok: true,
+            prefill_nax_ok: true,
+            apple11: true,
+            metal41_ok: true,
+            persistent_tg_128: 96,
+            gpu_core_count: 12
+          )
+
+        {:ok, bt, _} = Metal4Plan.encode(pt, {})
+        assert plan_kernel_ids(bt) == [expected_nax]
+      end
+    end
+
+    test "Metal 4.1 tensor_blockwise f16 live GPU parity across M=8,16,64,128,256 with residual and donation" do
+      if metal4_available?() and Map.get(GPU.metal4_bridge_info(), :metal41_ok, false) do
+        {atol, rtol} = dtype_tols(:f16)
+
+        for {m, n, k} <- [{8, 64, 64}, {16, 70, 128}, {64, 96, 128}, {128, 80, 128}, {256, 70, 256}] do
+          w = rand_tensor(500 + m, {n, k}, :f16)
+          qw = Quantization.quantize(w, mode: :mxfp4)
+          x = rand_tensor(501 + m, {m, k}, :f16)
+          res = rand_tensor(502 + m, {m, n}, :f16)
+          expected = Quantization.matmul(x, qw)
+          expected_res = Nx.add(expected, res)
+
+          x_g = to_device(x, :gpu)
+          qw_g = transfer_qw(qw, :gpu)
+          res_g = to_device(res, :gpu)
+
+          if apple11_gpu?() or m >= 128 do
+            {g, _} = Dynamic.build_graph(&Mxfp4Ops.qmm/2, [x_g, qw_g], device: :gpu)
+            {:ok, plan} = Metal4Plan.compile(g)
+            {:ok, bin, _} = Metal4Plan.encode(plan, {})
+            assert plan_kernel_ids(bin) == [236]
+          end
+
+          b0 = GPU.metal4_bridge_info().exec_count
+          y_gpu = Dynamic.jit_apply(&Mxfp4Ops.qmm/2, [x_g, qw_g], device: :gpu)
+          assert GPU.metal4_bridge_info().exec_count > b0
+          assert_all_close_rel(y_gpu, expected, atol, rtol)
+
+          y_res = Dynamic.jit_apply(&Mxfp4Ops.qmm_residual/3, [x_g, qw_g, res_g], device: :gpu)
+          assert_all_close_rel(y_res, expected_res, atol, rtol)
+
+          f_inpl =
+            DarkFlameMaster.compile(
+              &Mxfp4Ops.qmm_residual/3,
+              [x_g, qw_g, Nx.donatable(res_g)],
+              device: :gpu,
+              metal4_native: true
+            )
+
+          res_don = to_device(res, :gpu)
+          y_inpl = f_inpl.(x_g, qw_g, Nx.donatable(res_don))
+          assert_all_close_rel(y_inpl, expected_res, atol, rtol)
+        end
+      end
+    end
+
     for dtype <- [:bf16, :f16, :f32] do
       test "CPU and Metal 4 matmul parity across M=1,2,4,8,16,64,135 and K=32,64,128,256 (#{dtype})" do
         dtype = unquote(dtype)
@@ -543,9 +666,25 @@ defmodule DarkFlameMaster.Mxfp4Test do
               device: :gpu
             )
 
-          assert_all_close_rel(y_gpu, ref, atol, rtol)
+          info = GPU.metal4_bridge_info()
+          hw_cut = if apple11_gpu?(), do: 8, else: 128
+          uses_hw_tb? = dtype == :f16 and Map.get(info, :metal41_ok, false) and m >= hw_cut
 
-          # Specifically verify sc=141 (row 5) produced a finite non-zero answer in f16 NAX (M=16,64)
+          if uses_hw_tb? do
+            # Hardware tensor_blockwise is exact across all 255 finite UE8M0 scales (0..254).
+            # For sc=255 (OCP NaN), macOS 27.3.1 metal_fp8_ue8m0_format lowers 0xFF as +Inf
+            # (producing +-Inf for nonzero x*w and NaN for 0*Inf).
+            assert_all_close_rel(
+              Nx.slice(y_gpu, [0, 0], [m, n - 1]),
+              Nx.slice(ref, [0, 0], [m, n - 1]),
+              atol,
+              rtol
+            )
+          else
+            assert_all_close_rel(y_gpu, ref, atol, rtol)
+          end
+
+          # Specifically verify sc=141 (row 5) produced a finite non-zero answer in f16 NAX / hw_tb (M=16,64)
           if dtype == :f16 do
             row5 =
               y_gpu
@@ -558,7 +697,7 @@ defmodule DarkFlameMaster.Mxfp4Test do
             assert Enum.any?(row5, &(abs(&1) > 1.0))
           end
 
-          # Verify sc=255 (row 9) produced NaN everywhere
+          # Verify sc=255 (row 9) behavior
           row9 =
             y_gpu
             |> Nx.backend_copy(Nx.BinaryBackend)
@@ -566,7 +705,11 @@ defmodule DarkFlameMaster.Mxfp4Test do
             |> Nx.slice([0, 9], [m, 1])
             |> Nx.to_flat_list()
 
-          assert Enum.all?(row9, &(&1 == :nan))
+          if uses_hw_tb? do
+            assert Enum.all?(row9, &(&1 in [:nan, :infinity, :neg_infinity]))
+          else
+            assert Enum.all?(row9, &(&1 == :nan))
+          end
         end
       end
     end

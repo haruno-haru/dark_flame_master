@@ -298,7 +298,11 @@ static const char *const kKernelNames[] = {
     "dfm_m4_qmm_mxfp4_nax_f32_inplace",
     "dfm_m4_quant_dequant_mxfp4_bf16",
     "dfm_m4_quant_dequant_mxfp4_f16",
-    "dfm_m4_quant_dequant_mxfp4_f32"
+    "dfm_m4_quant_dequant_mxfp4_f32",
+
+    /* 236..237: Metal 4.1 hardware tensor_blockwise OCP MXFP4 f16 */
+    "dfm_m4_qmm_mxfp4_hw_f16",
+    "dfm_m4_qmm_mxfp4_hw_f16_inplace"
 };
 
 _Static_assert(
