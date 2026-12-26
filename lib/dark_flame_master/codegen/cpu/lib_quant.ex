@@ -5288,6 +5288,23 @@ defmodule DarkFlameMaster.Codegen.CPU.LibQuant do
             exp_bits | mant_bits,
         )
         return bitcast[DType.float32, W](sign | val_bits)
+
+    @always_inline
+    def _dfm_cpu_mxfp4_f32_to_out[T: DType, W: Int](x: SIMD[DType.float32, W]) -> SIMD[T, W]:
+        comptime if T == DType.bfloat16:
+            # Exact IEEE-754 RNE bit conversion avoids x86 AVX512_BF16
+            # vcvtneps2bf16 unconditional DAZ/FTZ flushing of f32 subnormals.
+            var u = bitcast[DType.uint32, W](x)
+            var is_nan = (u & SIMD[DType.uint32, W](0x7FFFFFFF)).gt(SIMD[DType.uint32, W](0x7F800000))
+            var rne = (
+                u
+                + SIMD[DType.uint32, W](0x7FFF)
+                + ((u >> SIMD[DType.uint32, W](16)) & SIMD[DType.uint32, W](1))
+            ) >> SIMD[DType.uint32, W](16)
+            var qnan = (u >> SIMD[DType.uint32, W](16)) | SIMD[DType.uint32, W](0x0040)
+            return bitcast[T, W](is_nan.select(qnan, rne).cast[DType.uint16]())
+        else:
+            return x.cast[T]()
     """
     |> String.trim_trailing()
   end
@@ -5436,7 +5453,12 @@ defmodule DarkFlameMaster.Codegen.CPU.LibQuant do
                         var b0 = wb_ptr.unsafe_load[width=8](row_b_base + g_b + (blk << 3))
                         var lo_f = (_dfm_cpu_mxfp4_nibble_to_f32[8]((b0 & MASK0F).cast[DType.uint32]()) * s1) * s2
                         var hi_f = (_dfm_cpu_mxfp4_nibble_to_f32[8]((b0 >> SH4).cast[DType.uint32]()) * s1) * s2
-                        dp.unsafe_store[width=16](row_d_base + g_k + (blk << 4), lo_f.cast[T]().interleave(hi_f.cast[T]()))
+                        dp.unsafe_store[width=16](
+                            row_d_base + g_k + (blk << 4),
+                            _dfm_cpu_mxfp4_f32_to_out[T, 8](lo_f).interleave(
+                                _dfm_cpu_mxfp4_f32_to_out[T, 8](hi_f)
+                            ),
+                        )
 
         if rows >= 32 and nw > 1:
             var csize = max(4, (rows + nw * 4 - 1) // (nw * 4))
