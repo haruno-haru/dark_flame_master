@@ -856,6 +856,178 @@ defmodule DarkFlameMaster.TieredTableTest do
       assert st_closed.protected_bytes == 0
       assert st_closed.probationary_bytes == 0
     end
+
+    test "coalesced multi-page pread handles contiguous runs, gaps, cross-fd boundaries, fragmented slots, and partial EOF tails" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      # Three separate shard files with partial EOF tails (not multiples of 16 KiB):
+      # 1,500 rows * 1024 B/row = 1,536,000 B = 93 * 16_384 + 12_288 B (partial tail page 93).
+      rows = 1_500
+      dim = 2048
+      w_path = Path.join(dir, "coal_w.bin")
+      s_path = Path.join(dir, "coal_s.bin")
+      b_path = Path.join(dir, "coal_b.bin")
+
+      w_bin =
+        for r <- 0..(rows - 1), into: <<>> do
+          pat = rem(r * 7 + 3, 16) * 0x11111111
+          :binary.copy(<<pat::little-unsigned-32>>, 256)
+        end
+
+      # 32 groups/row * 2 B = 64 B/row -> 96,000 B = 5 * 16_384 + 14_080 B (partial tail page 5).
+      s_row =
+        for g <- 0..31, into: <<>> do
+          Nx.to_binary(Nx.tensor(0.25 + rem(g, 4) * 0.125, type: :bf16))
+        end
+
+      b_row =
+        for g <- 0..31, into: <<>> do
+          Nx.to_binary(Nx.tensor(-0.5 + rem(g, 3) * 0.25, type: :bf16))
+        end
+
+      File.write!(w_path, w_bin)
+      File.write!(s_path, :binary.copy(s_row, rows))
+      File.write!(b_path, :binary.copy(b_row, rows))
+
+      spec = %{
+        w_path: w_path,
+        w_offset: 0,
+        s_path: s_path,
+        s_offset: 0,
+        b_path: b_path,
+        b_offset: 0,
+        rows: rows,
+        dim: dim,
+        bits: 4,
+        group_size: 64,
+        mode: :affine,
+        type: :bf16
+      }
+
+      # 1) Reference serial uncached vs coalesced cached/uncached across io_threads 1 and 8:
+      #    Includes: > 16-page contiguous run (pages 0..23), 1-page gaps (25..27, 29..31),
+      #    out-of-order demand order, cross-fd boundaries (w/s/b fds all starting at page 0),
+      #    and partial EOF tail pages (pages 90..93 -> row 1499).
+      target_pages =
+        Enum.reverse(0..23) ++ [25, 26, 27, 29, 30, 31, 90, 91, 92, 93]
+
+      idx_rows =
+        Enum.map(target_pages, fn p ->
+          [min(p * 16 + 15, rows - 1)]
+        end)
+
+      idx = Nx.tensor([idx_rows], type: :s64, backend: Nx.BinaryBackend)
+
+      t_c1 = TieredTable.open!([spec], cache_mib: 4, nocache: true, io_threads: 1)
+      t_c8 = TieredTable.open!([spec], cache_mib: 4, nocache: true, io_threads: 8)
+      t_u1 = TieredTable.open!([spec], cache_mib: 0, nocache: true, io_threads: 1)
+      t_u8 = TieredTable.open!([spec], cache_mib: 0, nocache: true, io_threads: 8)
+
+      # Small 1 MiB cache (64 pages) to force post-eviction fragmented slots -> bounce scatter path
+      t_frag =
+        TieredTable.open!([spec],
+          cache_mib: 1,
+          nocache: true,
+          io_threads: 8,
+          eviction_policy: :lru
+        )
+
+      on_exit(fn ->
+        for t <- [t_c1, t_c8, t_u1, t_u8, t_frag], do: TieredTable.close(t)
+      end)
+
+      # Pre-fragment t_frag with strided accesses across the file before reading target_pages
+      frag_idx =
+        Nx.tensor([for(p <- 0..89, rem(p, 2) == 1, do: [p * 16])],
+          type: :s64,
+          backend: Nx.BinaryBackend
+        )
+
+      _ = TieredTable.gather_rows!(t_frag, frag_idx, format: :binary)
+
+      out_c1 = TieredTable.gather_rows!(t_c1, idx, format: :binary)
+      out_c8 = TieredTable.gather_rows!(t_c8, idx, format: :binary)
+      out_u1 = TieredTable.gather_rows!(t_u1, idx, format: :binary)
+      out_u8 = TieredTable.gather_rows!(t_u8, idx, format: :binary)
+      out_frag = TieredTable.gather_rows!(t_frag, idx, format: :binary)
+
+      assert out_c8 == out_c1
+      assert out_u1 == out_c1
+      assert out_u8 == out_c1
+      assert out_frag == out_c1
+
+      # Exact disk_read_bytes must match across cached/uncached/serial/parallel (no over-read of gap pages)
+      st_c1 = TieredTable.stats(t_c1)
+      st_c8 = TieredTable.stats(t_c8)
+      st_u1 = TieredTable.stats(t_u1)
+      st_u8 = TieredTable.stats(t_u8)
+      assert st_c1.misses == st_c8.misses
+      assert st_c1.disk_read_bytes == st_c8.disk_read_bytes
+      assert st_u1.disk_read_bytes == st_u8.disk_read_bytes
+      assert st_c1.disk_read_bytes == st_u1.disk_read_bytes
+
+      # 2) Coalesced background prefetch_pages across contiguous run + gaps + partial EOF tail page
+      t_pf =
+        TieredTable.open!([spec],
+          cache_mib: 4,
+          nocache: true,
+          io_threads: 8,
+          eviction_policy: :slru
+        )
+
+      on_exit(fn -> TieredTable.close(t_pf) end)
+
+      {:ok, enq} = TieredTable.prefetch_pages(t_pf, [{0, 0, 24}, {0, 25, 3}, {0, 90, 4}])
+      assert enq == 31
+
+      wait_pf = fn tbl, target ->
+        Enum.reduce_while(1..200, :timeout, fn _, _ ->
+          if TieredTable.stats(tbl).prefetches >= target do
+            {:halt, :ok}
+          else
+            Process.sleep(1)
+            {:cont, :timeout}
+          end
+        end)
+      end
+
+      assert :ok == wait_pf.(t_pf, 31)
+
+      pf_rows =
+        for p <- Enum.to_list(0..23) ++ [25, 26, 27, 90, 91, 92, 93],
+            do: [min(p * 16 + 15, rows - 1)]
+
+      pf_idx = Nx.tensor([pf_rows], type: :s64, backend: Nx.BinaryBackend)
+
+      assert TieredTable.gather_rows!(t_pf, pf_idx, format: :binary) ==
+               TieredTable.gather_rows!(t_u1, pf_idx, format: :binary)
+
+      # 3) Truncation mid-coalesced-run must return {:error, :unexpected_eof} cleanly
+      trunc_path = Path.join(dir, "coal_trunc.bin")
+      File.write!(trunc_path, :binary.copy(<<0x33>>, 64 * 16_384))
+
+      trunc_spec = %{
+        spec
+        | w_path: trunc_path,
+          w_offset: 0,
+          s_path: trunc_path,
+          s_offset: 0,
+          b_path: trunc_path,
+          b_offset: 0,
+          rows: 1000
+      }
+
+      t_trunc = TieredTable.open!([trunc_spec], cache_mib: 2, nocache: true, io_threads: 4)
+      on_exit(fn -> TieredTable.close(t_trunc) end)
+      # Truncate after open so coalesced read of pages 0..15 hits short EOF mid-run
+      File.write!(trunc_path, :binary.copy(<<0x33>>, 3 * 16_384))
+
+      trunc_idx =
+        Nx.tensor([for(p <- 0..15, do: [p * 16])], type: :s64, backend: Nx.BinaryBackend)
+
+      assert {:error, :unexpected_eof} == TieredTable.gather_rows(t_trunc, trunc_idx)
+    end
   end
 
   describe "Bit-identical GPU Metal 4 quantization parity" do
