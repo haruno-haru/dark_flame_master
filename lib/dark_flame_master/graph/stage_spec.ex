@@ -1121,6 +1121,11 @@ defmodule DarkFlameMaster.Graph.StageSpec do
   defp check_quant_mode_biases(tag, :symmetric, biases),
     do: {:error, {:quant_unexpected_biases, {tag, :symmetric, biases}}}
 
+  defp check_quant_mode_biases(_tag, :mxfp4, nil), do: :ok
+
+  defp check_quant_mode_biases(tag, :mxfp4, biases),
+    do: {:error, {:quant_unexpected_biases, {tag, :mxfp4, biases}}}
+
   defp check_quant_mode_biases(tag, mode, _biases),
     do: {:error, {:invalid_quant_mode, {tag, mode}}}
 

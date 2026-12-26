@@ -790,9 +790,9 @@ defmodule DarkFlameMaster.Graph.Partition do
         {x_id, packed_id, scales_id, rhs_id, biases_id, lhs_id} =
           case {node.mode, node.x_mode, node.args} do
             {:affine, :lhs_indexed, [xi, pi, si, ri, bi, li]} -> {xi, pi, si, ri, bi, li}
-            {:symmetric, :lhs_indexed, [xi, pi, si, ri, li]} -> {xi, pi, si, ri, nil, li}
+            {mode, :lhs_indexed, [xi, pi, si, ri, li]} when mode in [:symmetric, :mxfp4] -> {xi, pi, si, ri, nil, li}
             {:affine, _, [xi, pi, si, ri, bi]} -> {xi, pi, si, ri, bi, nil}
-            {:symmetric, _, [xi, pi, si, ri]} -> {xi, pi, si, ri, nil, nil}
+            {mode, _, [xi, pi, si, ri]} when mode in [:symmetric, :mxfp4] -> {xi, pi, si, ri, nil, nil}
           end
 
         x_node = Map.fetch!(nodes, x_id)

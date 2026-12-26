@@ -172,6 +172,18 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if(String.contains?(compiler_launches_blob, "_dfm_gpu_quant_dequantize["),
           do: LibQuant.emit_gpu_quant_dequantize_helper()
         ),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_quant_quantize_mxfp4["),
+          do: LibQuant.emit_gpu_quant_quantize_mxfp4_helper()
+        ),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_quant_dequantize_mxfp4["),
+          do: LibQuant.emit_gpu_quant_dequantize_mxfp4_helper()
+        ),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_qmm_gemv_mxfp4["),
+          do: LibQuant.emit_gpu_qmm_gemv_mxfp4_helper()
+        ),
+        if(String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemv_mxfp4["),
+          do: LibQuant.emit_gpu_moe_gemv_mxfp4_helper()
+        ),
         if(
           String.contains?(compiler_launches_blob, "_dfm_gpu_qmm_gemv_w4[") or
             String.contains?(compiler_launches_blob, "_dfm_gpu_moe_gemv_w4["),
@@ -289,6 +301,11 @@ defmodule DarkFlameMaster.Codegen.GPU do
         if(
           Regex.match?(~r/(?<![A-Za-z0-9_])_dfm_unpack_w4_mma_pair\[/, compiler_kernels_code),
           do: LibQuant.emit_gpu_unpack_w4_mma_helper()
+        ),
+        if(
+          String.contains?(compiler_kernels_code, "_dfm_gpu_mxfp4_s1(") or
+            String.contains?(compiler_kernels_code, "_dfm_gpu_mxfp4_nibble_to_f32["),
+          do: LibQuant.emit_gpu_mxfp4_common_helpers()
         ),
         if(
           String.contains?(compiler_kernels_code, "_dfm_moe_idx_valid[") or

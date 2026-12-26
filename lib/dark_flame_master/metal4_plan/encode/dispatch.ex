@@ -18,10 +18,12 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Dispatch do
   def encode_op({tag, _} = op, ctx)
       when tag in [
              :qmm,
+             :qmm_mxfp4,
              :qmm_fused,
              :qmm_swiglu_aux,
              :qmm_shortk8_gmix,
              :quant_dequant,
+             :quant_dequant_mxfp4,
              :gemm,
              :gemm_mixed,
              :quant_gather_w4

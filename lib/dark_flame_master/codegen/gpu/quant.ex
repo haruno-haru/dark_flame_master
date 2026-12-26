@@ -22,7 +22,8 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
     do: "min(192, max(32, (3 * (#{BufferPlan.to_mojo_int(e)})) // 2))"
 
   defp gather_quant_matmul_uses_grouped?(st) do
-    not SymDim.static_eq?(st.size, 0) and
+    st.mode != :mxfp4 and
+      not SymDim.static_eq?(st.size, 0) and
       not SymDim.static_eq?(st.e, 0) and
       not SymDim.static_eq?(st.k, 0) and
       not SymDim.static_eq?(st.m_lhs, 0) and
@@ -33,6 +34,7 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
 
   defp gather_quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) do
     apple_m5_mma? and
+      st.mode != :mxfp4 and
       st.bits == 4 and
       st.group_size in [32, 64, 128] and
       st.x_type == st.type and
@@ -41,6 +43,7 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
 
   defp gather_quant_matmul_uses_cuda_mma?(st, cuda_sm80_mma?) do
     cuda_sm80_mma? and
+      st.mode != :mxfp4 and
       st.bits == 4 and
       st.group_size in [32, 64, 128] and
       st.x_type == st.type and
@@ -90,6 +93,7 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
 
   defp quant_matmul_uses_apple_m5_mma?(st, apple_m5_mma?) do
     apple_m5_mma? and
+      st.mode != :mxfp4 and
       st.bits == 4 and
       st.group_size in [32, 64, 128] and
       st.x_type == st.type and
@@ -98,6 +102,7 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
 
   defp quant_matmul_uses_cuda_mma?(st, %HardwarePolicy{} = policy) do
     policy.cuda_sm80_mma? and
+      st.mode != :mxfp4 and
       st.bits == 4 and
       st.group_size in [32, 64, 128] and
       st.x_type == st.type and
@@ -437,8 +442,6 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
   @doc false
   def emit_gpu_quant_quantize(st) do
     dt = Types.mojo_dtype(st.type)
-    has_bias = if st.mode == :affine, do: "True", else: "False"
-    b_buf = if st.biases_node, do: "d_#{st.biases_node}", else: "d_#{st.scales_node}"
     rows_e = BufferPlan.to_mojo_int(st.rows)
     k_e = BufferPlan.to_mojo_int(st.k)
     num_groups = SymDim.floor_div(st.k, st.group_size)
@@ -446,8 +449,16 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
     grid = BufferPlan.to_mojo_int(SymDim.ceil_div(total_groups, @block_1d))
 
     launch =
-      "        ctx[].enqueue_function[_dfm_gpu_quant_quantize[#{dt}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.input}, d_#{st.packed_node}, d_#{st.scales_node}, #{b_buf}, Int32(#{rows_e}), Int32(#{k_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
-      |> guard_launch([st.rows, st.k])
+      if st.mode == :mxfp4 do
+        "        ctx[].enqueue_function[_dfm_gpu_quant_quantize_mxfp4[#{dt}]](d_#{st.input}, d_#{st.packed_node}, d_#{st.scales_node}, Int32(#{rows_e}), Int32(#{k_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
+        |> guard_launch([st.rows, st.k])
+      else
+        has_bias = if st.mode == :affine, do: "True", else: "False"
+        b_buf = if st.biases_node, do: "d_#{st.biases_node}", else: "d_#{st.scales_node}"
+
+        "        ctx[].enqueue_function[_dfm_gpu_quant_quantize[#{dt}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.input}, d_#{st.packed_node}, d_#{st.scales_node}, #{b_buf}, Int32(#{rows_e}), Int32(#{k_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
+        |> guard_launch([st.rows, st.k])
+      end
 
     {"", launch}
   end
@@ -455,8 +466,6 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
   @doc false
   def emit_gpu_quant_dequantize(st) do
     dt = Types.mojo_dtype(st.type)
-    has_bias = if st.mode == :affine, do: "True", else: "False"
-    b_buf = if st.biases, do: "d_#{st.biases}", else: "d_#{st.scales}"
     rows_e = BufferPlan.to_mojo_int(st.rows)
     k_e = BufferPlan.to_mojo_int(st.k)
     k_chunks = SymDim.floor_div(st.k, 16)
@@ -464,8 +473,16 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
     grid = BufferPlan.to_mojo_int(SymDim.ceil_div(total_chunks, @block_1d))
 
     launch =
-      "        ctx[].enqueue_function[_dfm_gpu_quant_dequantize[#{dt}, #{dt}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.packed}, d_#{st.scales}, #{b_buf}, d_#{st.out_node}, Int32(0), Int32(#{rows_e}), Int32(#{k_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
-      |> guard_launch([st.rows, st.k])
+      if st.mode == :mxfp4 do
+        "        ctx[].enqueue_function[_dfm_gpu_quant_dequantize_mxfp4[#{dt}]](d_#{st.packed}, d_#{st.scales}, d_#{st.out_node}, Int32(0), Int32(#{rows_e}), Int32(#{k_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
+        |> guard_launch([st.rows, st.k])
+      else
+        has_bias = if st.mode == :affine, do: "True", else: "False"
+        b_buf = if st.biases, do: "d_#{st.biases}", else: "d_#{st.scales}"
+
+        "        ctx[].enqueue_function[_dfm_gpu_quant_dequantize[#{dt}, #{dt}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.packed}, d_#{st.scales}, #{b_buf}, d_#{st.out_node}, Int32(0), Int32(#{rows_e}), Int32(#{k_e}), grid_dim=#{grid}, block_dim=#{@block_1d})"
+        |> guard_launch([st.rows, st.k])
+      end
 
     {"", launch}
   end
@@ -488,18 +505,25 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
     policy = Map.fetch!(cg_ctx, :policy)
 
     gemv_call = fn bm, m_expr, indent ->
-      nr =
-        HardwarePolicy.w4_gemv_nr(policy,
-          bits: st.bits,
-          bm: bm,
-          has_residual?: not is_nil(res_id)
-        )
+      if st.mode == :mxfp4 do
+        gx_e = "((#{n_e}) + 3) // 4"
+        gy_e = if bm == 1, do: "1", else: "min(((#{m_expr}) + #{bm - 1}) // #{bm}, 65535)"
 
-      rpb = 4 * nr
-      gx_e = "((#{n_e}) + #{rpb - 1}) // #{rpb}"
-      gy_e = if bm == 1, do: "1", else: "min(((#{m_expr}) + #{bm - 1}) // #{bm}, 65535)"
+        "#{indent}ctx[].enqueue_function[_dfm_gpu_qmm_gemv_mxfp4[#{xt}, #{ot}, #{has_res}, #{bm}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{res_buf}, d_#{st.out_node}, Int64(#{m_expr}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+      else
+        nr =
+          HardwarePolicy.w4_gemv_nr(policy,
+            bits: st.bits,
+            bm: bm,
+            has_residual?: not is_nil(res_id)
+          )
 
-      "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{st.group_size}, #{has_bias}, #{has_res}, #{nr}, #{bm}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, Int64(#{m_expr}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+        rpb = 4 * nr
+        gx_e = "((#{n_e}) + #{rpb - 1}) // #{rpb}"
+        gy_e = if bm == 1, do: "1", else: "min(((#{m_expr}) + #{bm - 1}) // #{bm}, 65535)"
+
+        "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{st.group_size}, #{has_bias}, #{has_res}, #{nr}, #{bm}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, #{res_buf}, d_#{st.out_node}, Int64(#{m_expr}), Int32(#{n_e}), Int32(#{k_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+      end
     end
 
     launch =
@@ -681,9 +705,16 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
                 indent
               )
 
+            deq_call =
+              if st.mode == :mxfp4 do
+                "#{indent}ctx[].enqueue_function[_dfm_gpu_quant_dequantize_mxfp4[#{ot}]](d_#{st.packed}, d_#{st.scales}, _qw_#{st.id}, Int32(0), Int32(#{n_e}), Int32(#{k_e}), grid_dim=#{deq_grid}, block_dim=#{@block_1d})"
+              else
+                "#{indent}ctx[].enqueue_function[_dfm_gpu_quant_dequantize[#{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.packed}, d_#{st.scales}, #{b_buf}, _qw_#{st.id}, Int32(0), Int32(#{n_e}), Int32(#{k_e}), grid_dim=#{deq_grid}, block_dim=#{@block_1d})"
+              end
+
             """
             #{indent}var _qw_#{st.id} = DeviceBuffer[#{ot}](ctx[], _sptr.unsafe_offset(#{w_off}).unsafe_bitcast[#{out_sc}](), #{w_cnt}, owning=False)#{c_decl}
-            #{indent}ctx[].enqueue_function[_dfm_gpu_quant_dequantize[#{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.packed}, d_#{st.scales}, #{b_buf}, _qw_#{st.id}, Int32(0), Int32(#{n_e}), Int32(#{k_e}), grid_dim=#{deq_grid}, block_dim=#{@block_1d})
+            #{deq_call}
             #{mm_lines}#{add_launch}
             """
             |> String.trim_trailing()
@@ -712,13 +743,20 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
                 ind2
               )
 
+            deq_chunk_call =
+              if st.mode == :mxfp4 do
+                "#{ind2}ctx[].enqueue_function[_dfm_gpu_quant_dequantize_mxfp4[#{ot}]](d_#{st.packed}, d_#{st.scales}, _qw_#{st.id}, Int32(_qn0_#{st.id}), Int32(_qcn_#{st.id}), Int32(#{k_e}), grid_dim=(_qcn_#{st.id} * #{k_chunks} + 255) // 256, block_dim=#{@block_1d})"
+              else
+                "#{ind2}ctx[].enqueue_function[_dfm_gpu_quant_dequantize[#{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.packed}, d_#{st.scales}, #{b_buf}, _qw_#{st.id}, Int32(_qn0_#{st.id}), Int32(_qcn_#{st.id}), Int32(#{k_e}), grid_dim=(_qcn_#{st.id} * #{k_chunks} + 255) // 256, block_dim=#{@block_1d})"
+              end
+
             """
             #{indent}var _qn0_#{st.id} = 0
             #{indent}while _qn0_#{st.id} < #{n_e}:
             #{ind2}var _qcn_#{st.id} = min(#{n_chunk}, (#{n_e}) - _qn0_#{st.id})
             #{ind2}var _qw_#{st.id} = DeviceBuffer[#{ot}](ctx[], _sptr.unsafe_offset(#{w_off}).unsafe_bitcast[#{out_sc}](), _qcn_#{st.id} * #{k_e}, owning=False)
             #{ind2}var _qc_#{st.id} = DeviceBuffer[#{ot}](ctx[], _sptr.unsafe_offset(#{c_off}).unsafe_bitcast[#{out_sc}](), (#{m_e}) * _qcn_#{st.id}, owning=False)
-            #{ind2}ctx[].enqueue_function[_dfm_gpu_quant_dequantize[#{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}]](d_#{st.packed}, d_#{st.scales}, #{b_buf}, _qw_#{st.id}, Int32(_qn0_#{st.id}), Int32(_qcn_#{st.id}), Int32(#{k_e}), grid_dim=(_qcn_#{st.id} * #{k_chunks} + 255) // 256, block_dim=#{@block_1d})
+            #{deq_chunk_call}
             #{mm_lines}
             #{ind2}ctx[].enqueue_function[_dfm_gpu_copy_cols_2d[#{ot}, #{has_res}]](_qc_#{st.id}, #{res_buf}, d_#{st.out_node}, Int32(#{m_e}), Int32(_qcn_#{st.id}), Int32(#{n_e}), Int32(_qn0_#{st.id}), grid_dim=((#{m_e}) * _qcn_#{st.id} + 255) // 256, block_dim=#{@block_1d})
             #{ind2}_qn0_#{st.id} += #{n_chunk}
@@ -1013,7 +1051,11 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
       gx_e = "((#{n_e}) + 3) // 4"
       gy_e = "min(#{p_expr}, 65535)"
 
-      "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{rit}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, d_#{st.rhs_indices}, #{l_buf}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+      if st.mode == :mxfp4 do
+        "#{indent}ctx[].enqueue_function[_dfm_gpu_moe_gemv_mxfp4[#{xt}, #{ot}, #{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, d_#{st.rhs_indices}, #{l_buf}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+      else
+        "#{indent}ctx[].enqueue_function[#{gemv_fn}[#{xt}, #{sct}, #{ot}, #{rit}, #{lit}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}]](d_#{st.x}, d_#{st.packed}, d_#{st.scales}, #{b_buf}, d_#{st.rhs_indices}, #{l_buf}, d_#{st.out_node}, Int32(#{p_expr}), Int32(#{e_e}), Int32(#{n_e}), Int32(#{k_e}), Int64(#{m_lhs_e}), Int32(#{t_dim_e}), grid_dim=(#{gx_e}, #{gy_e}), block_dim=128)"
+      end
     end
 
     sort_only_call = fn p_expr, indent ->

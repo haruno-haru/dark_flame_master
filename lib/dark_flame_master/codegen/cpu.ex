@@ -1567,16 +1567,28 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_cpu_quant_helpers(graph) do
     stages = Graph.all_stages(graph)
-    uses_q? = Enum.any?(stages, &match?({:quant_quantize, _}, &1))
-    uses_dq? = Enum.any?(stages, &match?({:quant_dequantize, _}, &1))
-    uses_qmm? = Enum.any?(stages, &match?({:quant_matmul, _}, &1))
-    uses_gqmm? = Enum.any?(stages, &match?({:gather_quant_matmul, _}, &1))
+
+    uses_std_q? = Enum.any?(stages, fn {:quant_quantize, st} -> st.mode != :mxfp4; _ -> false end)
+    uses_std_dq? = Enum.any?(stages, fn {:quant_dequantize, st} -> st.mode != :mxfp4; _ -> false end)
+    uses_std_qmm? = Enum.any?(stages, fn {:quant_matmul, st} -> st.mode != :mxfp4; _ -> false end)
+    uses_std_gqmm? = Enum.any?(stages, fn {:gather_quant_matmul, st} -> st.mode != :mxfp4; _ -> false end)
+
+    uses_mx_q? = Enum.any?(stages, &match?({:quant_quantize, %{mode: :mxfp4}}, &1))
+    uses_mx_dq? = Enum.any?(stages, &match?({:quant_dequantize, %{mode: :mxfp4}}, &1))
+    uses_mx_qmm? = Enum.any?(stages, &match?({:quant_matmul, %{mode: :mxfp4}}, &1))
+    uses_mx_gqmm? = Enum.any?(stages, &match?({:gather_quant_matmul, %{mode: :mxfp4}}, &1))
+    uses_mx_any? = uses_mx_q? or uses_mx_dq? or uses_mx_qmm? or uses_mx_gqmm?
 
     [
-      if(uses_q?, do: LibQuant.emit_cpu_quant_quantize_helper()),
-      if(uses_dq?, do: LibQuant.emit_cpu_quant_dequantize_helper()),
-      if(uses_qmm? or uses_gqmm?, do: LibQuant.emit_cpu_quant_matmul_helper()),
-      if(uses_gqmm?, do: LibQuant.emit_cpu_gather_quant_matmul_helper())
+      if(uses_std_q?, do: LibQuant.emit_cpu_quant_quantize_helper()),
+      if(uses_std_dq?, do: LibQuant.emit_cpu_quant_dequantize_helper()),
+      if(uses_std_qmm? or uses_std_gqmm?, do: LibQuant.emit_cpu_quant_matmul_helper()),
+      if(uses_std_gqmm?, do: LibQuant.emit_cpu_gather_quant_matmul_helper()),
+      if(uses_mx_any?, do: LibQuant.emit_cpu_mxfp4_common_helpers()),
+      if(uses_mx_q?, do: LibQuant.emit_cpu_quant_quantize_mxfp4_helper()),
+      if(uses_mx_dq?, do: LibQuant.emit_cpu_quant_dequantize_mxfp4_helper()),
+      if(uses_mx_qmm? or uses_mx_gqmm?, do: LibQuant.emit_cpu_quant_matmul_mxfp4_helper()),
+      if(uses_mx_gqmm?, do: LibQuant.emit_cpu_gather_quant_matmul_mxfp4_helper())
     ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join("\n\n")
@@ -1584,38 +1596,53 @@ defmodule DarkFlameMaster.Codegen.CPU do
 
   defp emit_cpu_quant_quantize(st) do
     dt = Types.mojo_dtype(st.type)
-    has_bias = if st.mode == :affine, do: "True", else: "False"
-    b_buf = if st.biases_node, do: "b_#{st.biases_node}", else: "b_#{st.scales_node}"
     rows_e = BufferPlan.to_mojo_int(st.rows)
     k_e = BufferPlan.to_mojo_int(st.k)
 
-    """
-        # stage #{st.id}: quant_quantize W#{st.bits} g#{st.group_size} #{st.mode}
-        _dfm_cpu_quant_quantize[#{dt}, #{st.bits}, #{st.group_size}, #{has_bias}](b_#{st.input}, b_#{st.packed_node}, b_#{st.scales_node}, #{b_buf}, #{rows_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
-    """
-    |> String.trim_trailing()
+    if st.mode == :mxfp4 do
+      """
+          # stage #{st.id}: quant_quantize MXFP4 g32
+          _dfm_cpu_quant_quantize_mxfp4[#{dt}](b_#{st.input}, b_#{st.packed_node}, b_#{st.scales_node}, #{rows_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
+      """
+      |> String.trim_trailing()
+    else
+      has_bias = if st.mode == :affine, do: "True", else: "False"
+      b_buf = if st.biases_node, do: "b_#{st.biases_node}", else: "b_#{st.scales_node}"
+
+      """
+          # stage #{st.id}: quant_quantize W#{st.bits} g#{st.group_size} #{st.mode}
+          _dfm_cpu_quant_quantize[#{dt}, #{st.bits}, #{st.group_size}, #{has_bias}](b_#{st.input}, b_#{st.packed_node}, b_#{st.scales_node}, #{b_buf}, #{rows_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
+      """
+      |> String.trim_trailing()
+    end
   end
 
   defp emit_cpu_quant_dequantize(st) do
     dt = Types.mojo_dtype(st.type)
-    has_bias = if st.mode == :affine, do: "True", else: "False"
-    b_buf = if st.biases, do: "b_#{st.biases}", else: "b_#{st.scales}"
     rows_e = BufferPlan.to_mojo_int(st.rows)
     k_e = BufferPlan.to_mojo_int(st.k)
 
-    """
-        # stage #{st.id}: quant_dequantize W#{st.bits} g#{st.group_size} #{st.mode}
-        _dfm_cpu_quant_dequantize[#{dt}, #{st.bits}, #{st.group_size}, #{has_bias}](b_#{st.packed}, b_#{st.scales}, #{b_buf}, b_#{st.out_node}, #{rows_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
-    """
-    |> String.trim_trailing()
+    if st.mode == :mxfp4 do
+      """
+          # stage #{st.id}: quant_dequantize MXFP4 g32
+          _dfm_cpu_quant_dequantize_mxfp4[#{dt}](b_#{st.packed}, b_#{st.scales}, b_#{st.out_node}, #{rows_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
+      """
+      |> String.trim_trailing()
+    else
+      has_bias = if st.mode == :affine, do: "True", else: "False"
+      b_buf = if st.biases, do: "b_#{st.biases}", else: "b_#{st.scales}"
+
+      """
+          # stage #{st.id}: quant_dequantize W#{st.bits} g#{st.group_size} #{st.mode}
+          _dfm_cpu_quant_dequantize[#{dt}, #{st.bits}, #{st.group_size}, #{has_bias}](b_#{st.packed}, b_#{st.scales}, #{b_buf}, b_#{st.out_node}, #{rows_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx)
+      """
+      |> String.trim_trailing()
+    end
   end
 
   defp emit_cpu_quant_matmul(st) do
     xt = Types.mojo_dtype(st.x_type)
-    sct = Types.mojo_dtype(st.scale_type)
     ot = Types.mojo_dtype(st.type)
-    has_bias = if st.mode == :affine, do: "True", else: "False"
-    b_buf = if st.biases, do: "b_#{st.biases}", else: "b_#{st.scales}"
     res_id = Map.get(st, :residual)
     has_res = if res_id, do: "True", else: "False"
     res_buf = if res_id, do: "b_#{res_id}", else: "b_#{st.out_node}"
@@ -1623,24 +1650,34 @@ defmodule DarkFlameMaster.Codegen.CPU do
     n_e = BufferPlan.to_mojo_int(st.n)
     k_e = BufferPlan.to_mojo_int(st.k)
 
-    """
-        # stage #{st.id}: quant_matmul W#{st.bits} g#{st.group_size} #{st.mode}
-        if _dfm_cpu_quant_matmul[#{xt}, #{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}, #{has_res}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, #{b_buf}, #{res_buf}, b_#{st.out_node}, #{m_e}, #{n_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
-            return -1
-    """
-    |> String.trim_trailing()
+    if st.mode == :mxfp4 do
+      """
+          # stage #{st.id}: quant_matmul MXFP4 g32
+          if _dfm_cpu_quant_matmul_mxfp4[#{xt}, #{ot}, #{has_res}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, #{res_buf}, b_#{st.out_node}, #{m_e}, #{n_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
+              return -1
+      """
+      |> String.trim_trailing()
+    else
+      sct = Types.mojo_dtype(st.scale_type)
+      has_bias = if st.mode == :affine, do: "True", else: "False"
+      b_buf = if st.biases, do: "b_#{st.biases}", else: "b_#{st.scales}"
+
+      """
+          # stage #{st.id}: quant_matmul W#{st.bits} g#{st.group_size} #{st.mode}
+          if _dfm_cpu_quant_matmul[#{xt}, #{sct}, #{ot}, #{st.bits}, #{st.group_size}, #{has_bias}, #{has_res}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, #{b_buf}, #{res_buf}, b_#{st.out_node}, #{m_e}, #{n_e}, #{k_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
+              return -1
+      """
+      |> String.trim_trailing()
+    end
   end
 
   defp emit_cpu_gather_quant_matmul(st) do
     xt = Types.mojo_dtype(st.x_type)
-    sct = Types.mojo_dtype(st.scale_type)
     ot = Types.mojo_dtype(st.type)
     rit = Types.mojo_dtype(st.rhs_idx_type)
     has_lhs_idx = if st.lhs_indices, do: "True", else: "False"
     lit = if st.lhs_indices, do: Types.mojo_dtype(st.lhs_idx_type), else: rit
-    has_bias = if st.mode == :affine, do: "True", else: "False"
     x_div_one = if st.x_mode == :per_pair, do: "True", else: "False"
-    b_buf = if st.biases, do: "b_#{st.biases}", else: "b_#{st.scales}"
     l_buf = if st.lhs_indices, do: "b_#{st.lhs_indices}", else: "b_#{st.rhs_indices}"
     pairs_e = BufferPlan.to_mojo_int(st.pairs)
     e_e = BufferPlan.to_mojo_int(st.e)
@@ -1649,11 +1686,24 @@ defmodule DarkFlameMaster.Codegen.CPU do
     m_lhs_e = BufferPlan.to_mojo_int(st.m_lhs)
     t_dim_e = BufferPlan.to_mojo_int(st.t_dim)
 
-    """
-        # stage #{st.id}: gather_quant_matmul W#{st.bits} g#{st.group_size} #{st.mode}
-        if _dfm_cpu_gather_quant_matmul[#{xt}, #{sct}, #{ot}, #{rit}, #{lit}, #{st.bits}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, #{b_buf}, b_#{st.rhs_indices}, #{l_buf}, b_#{st.out_node}, #{pairs_e}, #{e_e}, #{n_e}, #{k_e}, #{m_lhs_e}, #{t_dim_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
-            return -1
-    """
-    |> String.trim_trailing()
+    if st.mode == :mxfp4 do
+      """
+          # stage #{st.id}: gather_quant_matmul MXFP4 g32
+          if _dfm_cpu_gather_quant_matmul_mxfp4[#{xt}, #{ot}, #{rit}, #{lit}, #{has_lhs_idx}, #{x_div_one}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, b_#{st.rhs_indices}, #{l_buf}, b_#{st.out_node}, #{pairs_e}, #{e_e}, #{n_e}, #{k_e}, #{m_lhs_e}, #{t_dim_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
+              return -1
+      """
+      |> String.trim_trailing()
+    else
+      sct = Types.mojo_dtype(st.scale_type)
+      has_bias = if st.mode == :affine, do: "True", else: "False"
+      b_buf = if st.biases, do: "b_#{st.biases}", else: "b_#{st.scales}"
+
+      """
+          # stage #{st.id}: gather_quant_matmul W#{st.bits} g#{st.group_size} #{st.mode}
+          if _dfm_cpu_gather_quant_matmul[#{xt}, #{sct}, #{ot}, #{rit}, #{lit}, #{st.bits}, #{st.group_size}, #{has_bias}, #{has_lhs_idx}, #{x_div_one}](b_#{st.x}, b_#{st.packed}, b_#{st.scales}, #{b_buf}, b_#{st.rhs_indices}, #{l_buf}, b_#{st.out_node}, #{pairs_e}, #{e_e}, #{n_e}, #{k_e}, #{m_lhs_e}, #{t_dim_e}, _dfm_nw, _dfm_par_fn, _dfm_par_ctx) != 0:
+              return -1
+      """
+      |> String.trim_trailing()
+    end
   end
 end

@@ -505,6 +505,36 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_top_k_radix_compact, do: @k_top_k_radix_compact
   @k_top_k_radix_sort 220
   defmacro k_top_k_radix_sort, do: @k_top_k_radix_sort
+  @k_qmm_mxfp4_gemv_bf16 221
+  defmacro k_qmm_mxfp4_gemv_bf16, do: @k_qmm_mxfp4_gemv_bf16
+  @k_qmm_mxfp4_gemv_bf16_inplace 222
+  defmacro k_qmm_mxfp4_gemv_bf16_inplace, do: @k_qmm_mxfp4_gemv_bf16_inplace
+  @k_qmm_mxfp4_gemv_f16 223
+  defmacro k_qmm_mxfp4_gemv_f16, do: @k_qmm_mxfp4_gemv_f16
+  @k_qmm_mxfp4_gemv_f16_inplace 224
+  defmacro k_qmm_mxfp4_gemv_f16_inplace, do: @k_qmm_mxfp4_gemv_f16_inplace
+  @k_qmm_mxfp4_gemv_f32 225
+  defmacro k_qmm_mxfp4_gemv_f32, do: @k_qmm_mxfp4_gemv_f32
+  @k_qmm_mxfp4_gemv_f32_inplace 226
+  defmacro k_qmm_mxfp4_gemv_f32_inplace, do: @k_qmm_mxfp4_gemv_f32_inplace
+  @k_qmm_mxfp4_nax_bf16 227
+  defmacro k_qmm_mxfp4_nax_bf16, do: @k_qmm_mxfp4_nax_bf16
+  @k_qmm_mxfp4_nax_bf16_inplace 228
+  defmacro k_qmm_mxfp4_nax_bf16_inplace, do: @k_qmm_mxfp4_nax_bf16_inplace
+  @k_qmm_mxfp4_nax_f16 229
+  defmacro k_qmm_mxfp4_nax_f16, do: @k_qmm_mxfp4_nax_f16
+  @k_qmm_mxfp4_nax_f16_inplace 230
+  defmacro k_qmm_mxfp4_nax_f16_inplace, do: @k_qmm_mxfp4_nax_f16_inplace
+  @k_qmm_mxfp4_nax_f32 231
+  defmacro k_qmm_mxfp4_nax_f32, do: @k_qmm_mxfp4_nax_f32
+  @k_qmm_mxfp4_nax_f32_inplace 232
+  defmacro k_qmm_mxfp4_nax_f32_inplace, do: @k_qmm_mxfp4_nax_f32_inplace
+  @k_quant_dequant_mxfp4_bf16 233
+  defmacro k_quant_dequant_mxfp4_bf16, do: @k_quant_dequant_mxfp4_bf16
+  @k_quant_dequant_mxfp4_f16 234
+  defmacro k_quant_dequant_mxfp4_f16, do: @k_quant_dequant_mxfp4_f16
+  @k_quant_dequant_mxfp4_f32 235
+  defmacro k_quant_dequant_mxfp4_f32, do: @k_quant_dequant_mxfp4_f32
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>

@@ -160,7 +160,7 @@ defmodule DarkFlameMaster.Graph.Fuse.MatMul do
              residual: nil,
              x_shape: dot_st.lhs_shape,
              x_type: dot_st.lhs_type,
-             scale_type: dq_st.type,
+             scale_type: if(dq_st.mode == :mxfp4, do: {:u, 8}, else: dq_st.type),
              out_shape: dot_st.out_shape,
              type: dot_st.type,
              m: m,

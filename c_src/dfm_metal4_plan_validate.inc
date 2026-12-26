@@ -126,7 +126,9 @@ static int32_t dfm_m4_prepare_cmd_bindings(
                             base_meta->family == M4_FAM_QMM_W4_GEMV_G64 ||
                             base_meta->family == M4_FAM_QMM_W4_GEMV_G64X2 ||
                             base_meta->family == M4_FAM_QMM_W4_GEMV_SHORTK8 ||
-                            base_meta->family == M4_FAM_QMM_W4_GEMV_SHORTK16) &&
+                            base_meta->family == M4_FAM_QMM_W4_GEMV_SHORTK16 ||
+                            base_meta->family == M4_FAM_QMM_MXFP4_GEMV ||
+                            base_meta->family == M4_FAM_QMM_MXFP4_NAX) &&
                            cmd->params_len == sizeof(M4QmmParams)) {
                     M4QmmParams qp;
                     memcpy(&qp, cmd->params, sizeof(qp));

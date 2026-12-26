@@ -281,7 +281,24 @@ static const char *const kKernelNames[] = {
     "dfm_m4_top_k_radix_zero",
     "dfm_m4_top_k_radix_hist",
     "dfm_m4_top_k_radix_compact",
-    "dfm_m4_top_k_radix_sort"
+    "dfm_m4_top_k_radix_sort",
+
+    /* 221..235: Safe split-scale OCP MXFP4 GEMV, NAX, and dequantize */
+    "dfm_m4_qmm_mxfp4_gemv_bf16",
+    "dfm_m4_qmm_mxfp4_gemv_bf16_inplace",
+    "dfm_m4_qmm_mxfp4_gemv_f16",
+    "dfm_m4_qmm_mxfp4_gemv_f16_inplace",
+    "dfm_m4_qmm_mxfp4_gemv_f32",
+    "dfm_m4_qmm_mxfp4_gemv_f32_inplace",
+    "dfm_m4_qmm_mxfp4_nax_bf16",
+    "dfm_m4_qmm_mxfp4_nax_bf16_inplace",
+    "dfm_m4_qmm_mxfp4_nax_f16",
+    "dfm_m4_qmm_mxfp4_nax_f16_inplace",
+    "dfm_m4_qmm_mxfp4_nax_f32",
+    "dfm_m4_qmm_mxfp4_nax_f32_inplace",
+    "dfm_m4_quant_dequant_mxfp4_bf16",
+    "dfm_m4_quant_dequant_mxfp4_f16",
+    "dfm_m4_quant_dequant_mxfp4_f32"
 };
 
 _Static_assert(

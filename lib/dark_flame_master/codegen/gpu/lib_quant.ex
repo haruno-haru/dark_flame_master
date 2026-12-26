@@ -1986,4 +1986,375 @@ defmodule DarkFlameMaster.Codegen.GPU.LibQuant do
     """
     |> String.trim_trailing()
   end
+
+  def emit_gpu_mxfp4_common_helpers do
+    """
+    @always_inline
+    def _dfm_gpu_mxfp4_s1(sc: UInt8) -> Float32:
+        var u = UInt32(sc)
+        var e1 = (u >> UInt32(1)) + UInt32(64)
+        var bits = UInt32(0x7FC00000) if u == UInt32(255) else (e1 << UInt32(23))
+        return bitcast[DType.float32, 1](bits)
+
+    @always_inline
+    def _dfm_gpu_mxfp4_s2(sc: UInt8) -> Float32:
+        var u = UInt32(sc)
+        var half_u = u >> UInt32(1)
+        var e2 = (u - half_u) + UInt32(63)
+        return bitcast[DType.float32, 1](e2 << UInt32(23))
+
+    @always_inline
+    def _dfm_gpu_mxfp4_nibble_to_f32[W: Int](q: SIMD[DType.uint32, W]) -> SIMD[DType.float32, W]:
+        var sign = (q & SIMD[DType.uint32, W](8)) << SIMD[DType.uint32, W](28)
+        var mag = q & SIMD[DType.uint32, W](7)
+        var exp_bits = (SIMD[DType.uint32, W](126) + (mag >> SIMD[DType.uint32, W](1))) << SIMD[DType.uint32, W](23)
+        var mant_bits = mag.gt(SIMD[DType.uint32, W](1)).select(
+            (mag & SIMD[DType.uint32, W](1)) << SIMD[DType.uint32, W](22),
+            SIMD[DType.uint32, W](0),
+        )
+        var val_bits = mag.eq(SIMD[DType.uint32, W](0)).select(
+            SIMD[DType.uint32, W](0),
+            exp_bits | mant_bits,
+        )
+        return bitcast[DType.float32, W](sign | val_bits)
+    """
+    |> String.trim_trailing()
+  end
+
+  def emit_gpu_quant_quantize_mxfp4_helper do
+    """
+    def _dfm_gpu_quant_quantize_mxfp4[
+        T: DType,
+    ](
+        w_ptr: Pointer[Scalar[T], MutAnyOrigin],
+        packed_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[UInt8, MutAnyOrigin],
+        rows: Int32,
+        k: Int32,
+    ):
+        var g_global = Int32(block_idx.x * block_dim.x + thread_idx.x)
+        var num_groups = k >> Int32(5)
+        if g_global >= rows * num_groups:
+            return
+        var row = g_global // num_groups
+        var g = g_global - row * num_groups
+        var g_start = Int(row) * Int(k) + Int(g << Int32(5))
+        var max_abs = Float32(0.0)
+        var has_nan = False
+        for i in range(32):
+            var fv = Float32(w_ptr[unsafe_offset=g_start + i])
+            if fv != fv:
+                has_nan = True
+            else:
+                var av = abs(fv)
+                if av > max_abs:
+                    max_abs = av
+        var sc: UInt8
+        if has_nan:
+            sc = UInt8(255)
+        else:
+            var mb = bitcast[DType.uint32, 1](max_abs)
+            var bexp = (mb >> UInt32(23)) & UInt32(0xFF)
+            if bexp == UInt32(255):
+                sc = UInt8(254)
+            elif bexp <= UInt32(2):
+                sc = UInt8(0)
+            else:
+                sc = UInt8(bexp - UInt32(2))
+        s_ptr[unsafe_offset=Int(g_global)] = sc
+        var u_fin = UInt32(254) if sc == UInt8(255) else UInt32(sc)
+        var sum_e = UInt32(381) - u_fin
+        var ie1 = sum_e >> UInt32(1)
+        var ie2 = sum_e - ie1
+        var inv_s1 = bitcast[DType.float32, 1](ie1 << UInt32(23))
+        var inv_s2 = bitcast[DType.float32, 1](ie2 << UInt32(23))
+        var p_base = Int(g_global) << 2
+        for w_i in range(4):
+            var word = UInt32(0)
+            var elem_base = g_start + (w_i << 3)
+            for j in range(8):
+                var fv = Float32(w_ptr[unsafe_offset=elem_base + j])
+                var sign = (bitcast[DType.uint32, 1](fv) >> UInt32(31)) << UInt32(3)
+                var a = (abs(fv) * inv_s1) * inv_s2
+                var mag = UInt32(0)
+                if a > Float32(0.25):
+                    mag += UInt32(1)
+                if a >= Float32(0.75):
+                    mag += UInt32(1)
+                if a > Float32(1.25):
+                    mag += UInt32(1)
+                if a >= Float32(1.75):
+                    mag += UInt32(1)
+                if a > Float32(2.5):
+                    mag += UInt32(1)
+                if a >= Float32(3.5):
+                    mag += UInt32(1)
+                if a > Float32(5.0):
+                    mag += UInt32(1)
+                word |= (sign | mag) << UInt32(j << 2)
+            packed_ptr[unsafe_offset=p_base + w_i] = word
+    """
+    |> String.trim_trailing()
+  end
+
+  def emit_gpu_quant_dequantize_mxfp4_helper do
+    """
+    def _dfm_gpu_quant_dequantize_mxfp4[
+        OT: DType,
+    ](
+        packed_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[UInt8, MutAnyOrigin],
+        dst_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        row_offset: Int32,
+        chunk_rows: Int32,
+        k_in: Int32,
+    ):
+        comptime SH4_0 = SIMD[DType.uint32, 4](0, 4, 8, 12)
+        comptime SH4_1 = SIMD[DType.uint32, 4](16, 20, 24, 28)
+        comptime M4 = SIMD[DType.uint32, 4](0xF)
+        var idx = Int32(block_idx.x * block_dim.x + thread_idx.x)
+        var k_chunks = k_in >> Int32(4)
+        if idx >= chunk_rows * k_chunks:
+            return
+        var local_row = idx // k_chunks
+        var c_idx = idx - local_row * k_chunks
+        var src_row = row_offset + local_row
+        var num_groups = k_in >> Int32(5)
+        var g_idx = c_idx >> Int32(1)
+        var sc = s_ptr[unsafe_offset=Int(src_row) * Int(num_groups) + Int(g_idx)]
+        var s1 = _dfm_gpu_mxfp4_s1(sc)
+        var s2 = _dfm_gpu_mxfp4_s2(sc)
+        var k_words = k_in >> Int32(3)
+        var w_off = Int(src_row) * Int(k_words) + Int(c_idx << Int32(1))
+        var w0 = packed_ptr[unsafe_offset=w_off]
+        var w1 = packed_ptr[unsafe_offset=w_off + 1]
+        var o0 = ((_dfm_gpu_mxfp4_nibble_to_f32[4]((SIMD[DType.uint32, 4](w0) >> SH4_0) & M4) * s1) * s2).cast[OT]()
+        var o1 = ((_dfm_gpu_mxfp4_nibble_to_f32[4]((SIMD[DType.uint32, 4](w0) >> SH4_1) & M4) * s1) * s2).cast[OT]()
+        var o2 = ((_dfm_gpu_mxfp4_nibble_to_f32[4]((SIMD[DType.uint32, 4](w1) >> SH4_0) & M4) * s1) * s2).cast[OT]()
+        var o3 = ((_dfm_gpu_mxfp4_nibble_to_f32[4]((SIMD[DType.uint32, 4](w1) >> SH4_1) & M4) * s1) * s2).cast[OT]()
+        var dst_off = Int(local_row) * Int(k_in) + Int(c_idx << Int32(4))
+        dst_ptr.unsafe_store[width=4](dst_off, o0)
+        dst_ptr.unsafe_store[width=4](dst_off + 4, o1)
+        dst_ptr.unsafe_store[width=4](dst_off + 8, o2)
+        dst_ptr.unsafe_store[width=4](dst_off + 12, o3)
+    """
+    |> String.trim_trailing()
+  end
+
+  def emit_gpu_qmm_gemv_mxfp4_helper do
+    """
+    def _dfm_gpu_qmm_gemv_mxfp4[
+        XT: DType,
+        OT: DType,
+        HAS_RES: Bool,
+        BM: Int,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        w_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[UInt8, MutAnyOrigin],
+        res_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        m_total: Int64,
+        n_out: Int32,
+        k_in: Int32,
+    ):
+        comptime BLOCK = 128
+        comptime NWARPS = BLOCK // WARP_SIZE
+        comptime WARP_ITERS = 4 // NWARPS
+        comptime SH0 = SIMD[DType.uint32, 4](0, 4, 8, 12)
+        comptime SH1 = SIMD[DType.uint32, 4](16, 20, 24, 28)
+        comptime M4 = SIMD[DType.uint32, 4](0xF)
+
+        var tid = Int32(thread_idx.x)
+        var lane = tid % Int32(WARP_SIZE)
+        var warp_id = tid // Int32(WARP_SIZE)
+        var k_words = k_in >> Int32(3)
+        var num_groups = k_in >> Int32(5)
+        var m_limit = Int(m_total)
+
+        comptime if BM == 1:
+            comptime for w_iter in range(WARP_ITERS):
+                var row = Int32(block_idx.x) * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                if row < n_out:
+                    var acc = Float32(0.0)
+                    var g_idx = lane
+                    while g_idx < num_groups:
+                        var w_off = Int(row) * Int(k_words) + Int(g_idx << Int32(2))
+                        var k_off = Int(g_idx << Int32(5))
+                        var sc = s_ptr[unsafe_offset=Int(row) * Int(num_groups) + Int(g_idx)]
+                        var s1 = _dfm_gpu_mxfp4_s1(sc)
+                        var s2 = _dfm_gpu_mxfp4_s2(sc)
+                        var d = SIMD[DType.float32, 4](0.0)
+                        comptime for wi in range(4):
+                            var wd = w_ptr[unsafe_offset=w_off + wi]
+                            var x0 = x_ptr.unsafe_load[width=4](k_off + wi * 8 + 0).cast[DType.float32]()
+                            var x1 = x_ptr.unsafe_load[width=4](k_off + wi * 8 + 4).cast[DType.float32]()
+                            d += x0 * _dfm_gpu_mxfp4_nibble_to_f32[4]((SIMD[DType.uint32, 4](wd) >> SH0) & M4)
+                            d += x1 * _dfm_gpu_mxfp4_nibble_to_f32[4]((SIMD[DType.uint32, 4](wd) >> SH1) & M4)
+                        acc += (d.reduce_add() * s1) * s2
+                        g_idx += Int32(WARP_SIZE)
+                    var tot = warp_sum(acc)
+                    if lane == 0:
+                        var o0 = Int(row)
+                        comptime if HAS_RES:
+                            out_ptr[unsafe_offset=o0] = Scalar[OT](tot + Float32(res_ptr[unsafe_offset=o0]))
+                        else:
+                            out_ptr[unsafe_offset=o0] = Scalar[OT](tot)
+        else:
+            var m_base = Int(block_idx.y) * 4
+            var m_stride = Int(grid_dim.y) * 4
+            while m_base < m_limit:
+                comptime for w_iter in range(WARP_ITERS):
+                    var row = Int32(block_idx.x) * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                    if row < n_out:
+                        var a0 = Float32(0.0)
+                        var a1 = Float32(0.0)
+                        var a2 = Float32(0.0)
+                        var a3 = Float32(0.0)
+                        var g_idx = lane
+                        while g_idx < num_groups:
+                            var w_off = Int(row) * Int(k_words) + Int(g_idx << Int32(2))
+                            var k_off = Int(g_idx << Int32(5))
+                            var sc = s_ptr[unsafe_offset=Int(row) * Int(num_groups) + Int(g_idx)]
+                            var s1 = _dfm_gpu_mxfp4_s1(sc)
+                            var s2 = _dfm_gpu_mxfp4_s2(sc)
+                            var d0 = SIMD[DType.float32, 4](0.0)
+                            var d1 = SIMD[DType.float32, 4](0.0)
+                            var d2 = SIMD[DType.float32, 4](0.0)
+                            var d3 = SIMD[DType.float32, 4](0.0)
+                            comptime for wi in range(4):
+                                var wd = w_ptr[unsafe_offset=w_off + wi]
+                                var w0 = _dfm_gpu_mxfp4_nibble_to_f32[4]((SIMD[DType.uint32, 4](wd) >> SH0) & M4)
+                                var w1 = _dfm_gpu_mxfp4_nibble_to_f32[4]((SIMD[DType.uint32, 4](wd) >> SH1) & M4)
+                                var ko = k_off + wi * 8
+                                if m_base < m_limit:
+                                    var b0 = m_base * Int(k_in) + ko
+                                    d0 += x_ptr.unsafe_load[width=4](b0).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](b0 + 4).cast[DType.float32]() * w1
+                                if m_base + 1 < m_limit:
+                                    var b1 = (m_base + 1) * Int(k_in) + ko
+                                    d1 += x_ptr.unsafe_load[width=4](b1).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](b1 + 4).cast[DType.float32]() * w1
+                                if m_base + 2 < m_limit:
+                                    var b2 = (m_base + 2) * Int(k_in) + ko
+                                    d2 += x_ptr.unsafe_load[width=4](b2).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](b2 + 4).cast[DType.float32]() * w1
+                                if m_base + 3 < m_limit:
+                                    var b3 = (m_base + 3) * Int(k_in) + ko
+                                    d3 += x_ptr.unsafe_load[width=4](b3).cast[DType.float32]() * w0 + x_ptr.unsafe_load[width=4](b3 + 4).cast[DType.float32]() * w1
+                            a0 += (d0.reduce_add() * s1) * s2
+                            a1 += (d1.reduce_add() * s1) * s2
+                            a2 += (d2.reduce_add() * s1) * s2
+                            a3 += (d3.reduce_add() * s1) * s2
+                            g_idx += Int32(WARP_SIZE)
+                        var t0 = warp_sum(a0)
+                        var t1 = warp_sum(a1)
+                        var t2 = warp_sum(a2)
+                        var t3 = warp_sum(a3)
+                        if lane == 0:
+                            if m_base < m_limit:
+                                var om0 = m_base * Int(n_out) + Int(row)
+                                comptime if HAS_RES:
+                                    out_ptr[unsafe_offset=om0] = Scalar[OT](t0 + Float32(res_ptr[unsafe_offset=om0]))
+                                else:
+                                    out_ptr[unsafe_offset=om0] = Scalar[OT](t0)
+                            if m_base + 1 < m_limit:
+                                var om1 = (m_base + 1) * Int(n_out) + Int(row)
+                                comptime if HAS_RES:
+                                    out_ptr[unsafe_offset=om1] = Scalar[OT](t1 + Float32(res_ptr[unsafe_offset=om1]))
+                                else:
+                                    out_ptr[unsafe_offset=om1] = Scalar[OT](t1)
+                            if m_base + 2 < m_limit:
+                                var om2 = (m_base + 2) * Int(n_out) + Int(row)
+                                comptime if HAS_RES:
+                                    out_ptr[unsafe_offset=om2] = Scalar[OT](t2 + Float32(res_ptr[unsafe_offset=om2]))
+                                else:
+                                    out_ptr[unsafe_offset=om2] = Scalar[OT](t2)
+                            if m_base + 3 < m_limit:
+                                var om3 = (m_base + 3) * Int(n_out) + Int(row)
+                                comptime if HAS_RES:
+                                    out_ptr[unsafe_offset=om3] = Scalar[OT](t3 + Float32(res_ptr[unsafe_offset=om3]))
+                                else:
+                                    out_ptr[unsafe_offset=om3] = Scalar[OT](t3)
+                m_base += m_stride
+    """
+    |> String.trim_trailing()
+  end
+
+  def emit_gpu_moe_gemv_mxfp4_helper do
+    """
+    def _dfm_gpu_moe_gemv_mxfp4[
+        XT: DType,
+        OT: DType,
+        RIT: DType,
+        LIT: DType,
+        HAS_LHS_IDX: Bool,
+        X_DIV_ONE: Bool,
+    ](
+        x_ptr: Pointer[Scalar[XT], MutAnyOrigin],
+        w_ptr: Pointer[UInt32, MutAnyOrigin],
+        s_ptr: Pointer[UInt8, MutAnyOrigin],
+        rhs_idx_ptr: Pointer[Scalar[RIT], MutAnyOrigin],
+        lhs_idx_ptr: Pointer[Scalar[LIT], MutAnyOrigin],
+        out_ptr: Pointer[Scalar[OT], MutAnyOrigin],
+        pairs: Int32,
+        e_total: Int32,
+        n_out: Int32,
+        k_in: Int32,
+        m_lhs: Int64,
+        t_dim: Int32,
+    ):
+        comptime BLOCK = 128
+        comptime NWARPS = BLOCK // WARP_SIZE
+        comptime WARP_ITERS = 4 // NWARPS
+        comptime SH0 = SIMD[DType.uint32, 4](0, 4, 8, 12)
+        comptime SH1 = SIMD[DType.uint32, 4](16, 20, 24, 28)
+        comptime M4 = SIMD[DType.uint32, 4](0xF)
+
+        var tid = Int32(thread_idx.x)
+        var lane = tid % Int32(WARP_SIZE)
+        var warp_id = tid // Int32(WARP_SIZE)
+        var k_words = k_in >> Int32(3)
+        var num_groups = k_in >> Int32(5)
+        var w_exp_stride = Int(n_out) * Int(k_words)
+        var s_exp_stride = Int(n_out) * Int(num_groups)
+
+        var p = Int32(block_idx.y)
+        while p < pairs:
+            var e_idx = _dfm_moe_idx_valid[RIT](rhs_idx_ptr[unsafe_offset=Int(p)], Int64(e_total))
+            var x_row = _dfm_moe_x_row[LIT, HAS_LHS_IDX, X_DIV_ONE](lhs_idx_ptr, p, t_dim, m_lhs)
+            var out_row_ptr = out_ptr.unsafe_offset(Int(p) * Int(n_out))
+            if e_idx < Int64(0) or x_row < Int64(0):
+                comptime for w_iter in range(WARP_ITERS):
+                    var row = Int32(block_idx.x) * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                    if lane == 0 and row < n_out:
+                        out_row_ptr[unsafe_offset=Int(row)] = Scalar[OT](0.0)
+            else:
+                var x_row_ptr = x_ptr.unsafe_offset(Int(x_row) * Int(k_in))
+                var w_exp_ptr = w_ptr.unsafe_offset(Int(e_idx) * w_exp_stride)
+                var s_exp_ptr = s_ptr.unsafe_offset(Int(e_idx) * s_exp_stride)
+                comptime for w_iter in range(WARP_ITERS):
+                    var row = Int32(block_idx.x) * Int32(4) + warp_id + Int32(w_iter * NWARPS)
+                    if row < n_out:
+                        var acc = Float32(0.0)
+                        var g_idx = lane
+                        while g_idx < num_groups:
+                            var w_off = Int(row) * Int(k_words) + Int(g_idx << Int32(2))
+                            var k_off = Int(g_idx << Int32(5))
+                            var sc = s_exp_ptr[unsafe_offset=Int(row) * Int(num_groups) + Int(g_idx)]
+                            var s1 = _dfm_gpu_mxfp4_s1(sc)
+                            var s2 = _dfm_gpu_mxfp4_s2(sc)
+                            var d = SIMD[DType.float32, 4](0.0)
+                            comptime for wi in range(4):
+                                var wd = w_exp_ptr[unsafe_offset=w_off + wi]
+                                var x0 = x_row_ptr.unsafe_load[width=4](k_off + wi * 8 + 0).cast[DType.float32]()
+                                var x1 = x_row_ptr.unsafe_load[width=4](k_off + wi * 8 + 4).cast[DType.float32]()
+                                d += x0 * _dfm_gpu_mxfp4_nibble_to_f32[4]((SIMD[DType.uint32, 4](wd) >> SH0) & M4)
+                                d += x1 * _dfm_gpu_mxfp4_nibble_to_f32[4]((SIMD[DType.uint32, 4](wd) >> SH1) & M4)
+                            acc += (d.reduce_add() * s1) * s2
+                            g_idx += Int32(WARP_SIZE)
+                        var tot = warp_sum(acc)
+                        if lane == 0:
+                            out_row_ptr[unsafe_offset=Int(row)] = Scalar[OT](tot)
+            p += Int32(grid_dim.y)
+    """
+    |> String.trim_trailing()
+  end
 end

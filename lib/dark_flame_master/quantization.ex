@@ -13,6 +13,8 @@ defmodule DarkFlameMaster.Quantization do
       `0..255` (8-bit). Bit-compatible with MLX / EMLX affine quantization checkpoints.
     * `:symmetric` - `w = (q - half) * scale` with `half = 8` (4-bit) or `128` (8-bit) and
       no `biases` tensor.
+    * `:mxfp4` - OCP MX v1.0 `fp4_e2m1` nibbles with 8-bit `UE8M0` shared power-of-two
+      exponents (`bits: 4`, `group_size: 32`, `:u8` `scales`, no `biases`).
 
   ## Usage
 
@@ -34,7 +36,7 @@ defmodule DarkFlameMaster.Quantization do
 
   @valid_bits [4, 8]
   @valid_group_sizes [32, 64, 128]
-  @valid_modes [:affine, :symmetric]
+  @valid_modes [:affine, :symmetric, :mxfp4]
   @valid_float_types [{:f, 16}, {:bf, 16}, {:f, 32}]
 
   defmodule Quantize do
@@ -100,17 +102,37 @@ defmodule DarkFlameMaster.Quantization do
   ## Options
 
     * `:bits` - `4` (default) or `8`
-    * `:group_size` - `32`, `64` (default), or `128`
-    * `:mode` - `:affine` (default when `biases` is present) or `:symmetric` (default when `biases` is `nil`)
+    * `:group_size` - `32`, `64` (default; `32` for `:mxfp4`), or `128`
+    * `:mode` - `:affine` (default when `biases` is present), `:mxfp4` (default when
+      `scales` is `{:u, 8}` and `biases` is `nil`), or `:symmetric` (default when `biases` is `nil`)
+    * `:type` - logical floating-point type (`:f16`, `:bf16`, or `:f32`); defaults to
+      `{:bf, 16}` for `:mxfp4` and `scales.type` for `:affine` / `:symmetric`
   """
   @spec new(Nx.Tensor.t(), Nx.Tensor.t(), Nx.Tensor.t() | nil, keyword()) :: QuantizedWeight.t()
   def new(%Nx.Tensor{} = packed, %Nx.Tensor{} = scales, biases \\ nil, opts \\ [])
       when is_list(opts) do
-    default_mode = if is_nil(biases), do: :symmetric, else: :affine
-    opts = Keyword.validate!(opts, bits: 4, group_size: 64, mode: default_mode)
+    default_mode =
+      cond do
+        is_nil(biases) and scales.type == {:u, 8} -> :mxfp4
+        is_nil(biases) -> :symmetric
+        true -> :affine
+      end
+
+    inferred_mode = Keyword.get(opts, :mode, default_mode)
+    default_group_size = if inferred_mode == :mxfp4, do: 32, else: 64
+
+    opts =
+      Keyword.validate!(opts,
+        bits: 4,
+        group_size: default_group_size,
+        mode: default_mode,
+        type: nil
+      )
+
     bits = Keyword.fetch!(opts, :bits)
     group_size = Keyword.fetch!(opts, :group_size)
     mode = Keyword.fetch!(opts, :mode)
+    opt_type = Keyword.fetch!(opts, :type)
 
     validate_config!(bits, group_size, mode)
 
@@ -119,10 +141,50 @@ defmodule DarkFlameMaster.Quantization do
             "Quantization.new/4 requires packed tensor of type {:u, 32}, got #{inspect(packed.type)}"
     end
 
-    if scales.type not in @valid_float_types do
-      raise ArgumentError,
-            "Quantization.new/4 requires scales of type :f16, :bf16, or :f32, got #{inspect(scales.type)}"
-    end
+    qw_type =
+      case mode do
+        :mxfp4 ->
+          if scales.type != {:u, 8} do
+            raise ArgumentError,
+                  "Quantization.new/4 :mxfp4 mode requires scales of type {:u, 8}, got #{inspect(scales.type)}"
+          end
+
+          case opt_type do
+            nil ->
+              {:bf, 16}
+
+            t ->
+              norm = Nx.Type.normalize!(t)
+
+              unless norm in @valid_float_types do
+                raise ArgumentError,
+                      "Quantization.new/4 :type must be :f16, :bf16, or :f32, got #{inspect(t)}"
+              end
+
+              norm
+          end
+
+        _ ->
+          if scales.type not in @valid_float_types do
+            raise ArgumentError,
+                  "Quantization.new/4 requires scales of type :f16, :bf16, or :f32, got #{inspect(scales.type)}"
+          end
+
+          case opt_type do
+            nil ->
+              scales.type
+
+            t ->
+              norm = Nx.Type.normalize!(t)
+
+              if norm != scales.type do
+                raise ArgumentError,
+                      "Quantization.new/4 :type #{inspect(norm)} must match scales type #{inspect(scales.type)}"
+              end
+
+              norm
+          end
+      end
 
     packed_rank = tuple_size(packed.shape)
 
@@ -164,6 +226,12 @@ defmodule DarkFlameMaster.Quantization do
 
       {:symmetric, _} ->
         raise ArgumentError, "Quantization.new/4 :symmetric mode must not provide biases"
+
+      {:mxfp4, nil} ->
+        :ok
+
+      {:mxfp4, _} ->
+        raise ArgumentError, "Quantization.new/4 :mxfp4 mode must not provide biases"
     end
 
     %QuantizedWeight{
@@ -174,7 +242,7 @@ defmodule DarkFlameMaster.Quantization do
       bits: bits,
       group_size: group_size,
       mode: mode,
-      type: scales.type
+      type: qw_type
     }
   end
 
@@ -187,8 +255,8 @@ defmodule DarkFlameMaster.Quantization do
   ## Options
 
     * `:bits` - `4` (default) or `8`
-    * `:group_size` - `32`, `64` (default), or `128`
-    * `:mode` - `:affine` (default) or `:symmetric`
+    * `:group_size` - `32`, `64` (default; `32` for `:mxfp4`), or `128`
+    * `:mode` - `:affine` (default), `:symmetric`, or `:mxfp4`
   """
   deftransform quantize(weight, opts \\ []) do
     do_quantize(weight, opts)
@@ -196,7 +264,9 @@ defmodule DarkFlameMaster.Quantization do
 
   @doc false
   def do_quantize(%Nx.Tensor{} = weight, opts) when is_list(opts) do
-    opts = Keyword.validate!(opts, bits: 4, group_size: 64, mode: :affine)
+    inferred_mode = Keyword.get(opts, :mode, :affine)
+    default_group_size = if inferred_mode == :mxfp4, do: 32, else: 64
+    opts = Keyword.validate!(opts, bits: 4, group_size: default_group_size, mode: :affine)
     bits = Keyword.fetch!(opts, :bits)
     group_size = Keyword.fetch!(opts, :group_size)
     mode = Keyword.fetch!(opts, :mode)
@@ -462,7 +532,8 @@ defmodule DarkFlameMaster.Quantization do
 
     spec = %Quantize{bits: bits, group_size: group_size, mode: mode, out_type: out_type}
     packed_tmpl = Nx.template(packed_shape, {:u, 32})
-    scales_tmpl = Nx.template(group_shape, out_type)
+    scale_type = if mode == :mxfp4, do: {:u, 8}, else: out_type
+    scales_tmpl = Nx.template(group_shape, scale_type)
 
     case mode do
       :affine ->
@@ -484,7 +555,7 @@ defmodule DarkFlameMaster.Quantization do
           type: out_type
         }
 
-      :symmetric ->
+      mode when mode in [:symmetric, :mxfp4] ->
         {packed, scales} =
           Nx.block(spec, [weight], {packed_tmpl, scales_tmpl}, fn s, w ->
             quantize_fallback_tuple(w, s.bits, s.group_size, s.mode, s.out_type)
@@ -497,7 +568,7 @@ defmodule DarkFlameMaster.Quantization do
           shape: shape,
           bits: bits,
           group_size: group_size,
-          mode: :symmetric,
+          mode: mode,
           type: out_type
         }
     end
@@ -520,7 +591,7 @@ defmodule DarkFlameMaster.Quantization do
           dequantize_fallback(p, sc, bi, s.bits, s.group_size, s.mode, s.out_type, s.out_shape)
         end)
 
-      :symmetric ->
+      mode when mode in [:symmetric, :mxfp4] ->
         Nx.block(spec, [qw.packed, qw.scales], out_tmpl, fn s, p, sc ->
           dequantize_fallback(p, sc, nil, s.bits, s.group_size, s.mode, s.out_type, s.out_shape)
         end)
@@ -540,7 +611,7 @@ defmodule DarkFlameMaster.Quantization do
       n: n,
       k: k,
       x_type: x.type,
-      scale_type: qw.type,
+      scale_type: qw.scales.type,
       out_type: out_type
     }
 
@@ -550,7 +621,7 @@ defmodule DarkFlameMaster.Quantization do
           matmul_fallback(xv, p, sc, bi, s)
         end)
 
-      :symmetric ->
+      mode when mode in [:symmetric, :mxfp4] ->
         Nx.block(spec, [x, qw.packed, qw.scales], out_tmpl, fn s, xv, p, sc ->
           matmul_fallback(xv, p, sc, nil, s)
         end)
@@ -599,7 +670,7 @@ defmodule DarkFlameMaster.Quantization do
       m_lhs: m_lhs,
       sorted_indices: sorted_indices,
       x_type: x.type,
-      scale_type: qw.type,
+      scale_type: qw.scales.type,
       rhs_idx_type: rhs_eff.type,
       lhs_idx_type: if(lhs_eff, do: lhs_eff.type, else: nil),
       out_type: out_type
@@ -616,7 +687,7 @@ defmodule DarkFlameMaster.Quantization do
           end
         )
 
-      {:symmetric, nil} ->
+      {mode, nil} when mode in [:symmetric, :mxfp4] ->
         Nx.block(
           spec,
           [x, qw.packed, qw.scales, rhs_eff],
@@ -636,7 +707,7 @@ defmodule DarkFlameMaster.Quantization do
           end
         )
 
-      {:symmetric, %Nx.Tensor{} = li_t} ->
+      {mode, %Nx.Tensor{} = li_t} when mode in [:symmetric, :mxfp4] ->
         Nx.block(
           spec,
           [x, qw.packed, qw.scales, rhs_eff, li_t],
@@ -758,7 +829,7 @@ defmodule DarkFlameMaster.Quantization do
           n: n,
           k: k,
           x_type: x.type,
-          scale_type: qw.type,
+          scale_type: qw.scales.type,
           out_type: Nx.Type.merge(x.type, qw.type)
         }
 
@@ -872,7 +943,7 @@ defmodule DarkFlameMaster.Quantization do
           m_lhs: m_lhs,
           sorted_indices: sorted_indices,
           x_type: x.type,
-          scale_type: qw.type,
+          scale_type: qw.scales.type,
           rhs_idx_type: rhs_eff.type,
           lhs_idx_type: if(lhs_eff, do: lhs_eff.type, else: nil),
           out_type: Nx.Type.merge(x.type, qw.type)
@@ -916,7 +987,7 @@ defmodule DarkFlameMaster.Quantization do
           shape: weight.shape,
           bits: bits,
           group_size: group_size,
-          mode: :symmetric,
+          mode: mode,
           type: weight.type
         }
     end
@@ -977,6 +1048,52 @@ defmodule DarkFlameMaster.Quantization do
             |> Nx.as_type({:u, 32})
 
           {q, Nx.squeeze(scales_t, axes: [-1]), nil}
+
+        :mxfp4 ->
+          # OCP MX v1.0: shared UE8M0 exponent = floor(log2(max_abs)) - emax_elem (emax=2 for E2M1)
+          # with branch-free split inverse scaling and tie-to-even FP4 E2M1 rounding.
+          is_nan_w = Nx.is_nan(wg)
+          has_nan = Nx.any(is_nan_w, axes: [-1], keep_axes: true)
+          abs_wg = Nx.abs(wg)
+          abs_clean = Nx.select(is_nan_w, 0.0, abs_wg)
+          max_abs = Nx.reduce_max(abs_clean, axes: [-1], keep_axes: true)
+          max_bits = Nx.bitcast(max_abs, {:u, 32})
+          bexp = Nx.bitwise_and(Nx.right_shift(max_bits, 23), 0xFF)
+
+          raw_sc =
+            Nx.select(
+              Nx.equal(bexp, 255),
+              Nx.tensor(254, type: {:u, 32}),
+              Nx.select(
+                Nx.less_equal(bexp, 2),
+                Nx.tensor(0, type: {:u, 32}),
+                Nx.subtract(bexp, 2)
+              )
+            )
+
+          sc_u32 = Nx.select(has_nan, Nx.tensor(255, type: {:u, 32}), raw_sc)
+          scales_t = sc_u32 |> Nx.as_type({:u, 8}) |> Nx.squeeze(axes: [-1])
+
+          u_fin = Nx.min(sc_u32, Nx.tensor(254, type: {:u, 32}))
+          sum_e = Nx.subtract(Nx.tensor(381, type: {:u, 32}), u_fin)
+          ie1 = Nx.right_shift(sum_e, 1)
+          ie2 = Nx.subtract(sum_e, ie1)
+          inv_s1 = Nx.bitcast(Nx.left_shift(ie1, 23), :f32)
+          inv_s2 = Nx.bitcast(Nx.left_shift(ie2, 23), :f32)
+          scaled_abs = abs_wg |> Nx.multiply(inv_s1) |> Nx.multiply(inv_s2)
+
+          mag =
+            Nx.as_type(Nx.greater(scaled_abs, 0.25), {:u, 32})
+            |> Nx.add(Nx.as_type(Nx.greater_equal(scaled_abs, 0.75), {:u, 32}))
+            |> Nx.add(Nx.as_type(Nx.greater(scaled_abs, 1.25), {:u, 32}))
+            |> Nx.add(Nx.as_type(Nx.greater_equal(scaled_abs, 1.75), {:u, 32}))
+            |> Nx.add(Nx.as_type(Nx.greater(scaled_abs, 2.5), {:u, 32}))
+            |> Nx.add(Nx.as_type(Nx.greater_equal(scaled_abs, 3.5), {:u, 32}))
+            |> Nx.add(Nx.as_type(Nx.greater(scaled_abs, 5.0), {:u, 32}))
+
+          sign = Nx.left_shift(Nx.right_shift(Nx.bitcast(wg, {:u, 32}), 31), 3)
+          q = Nx.bitwise_or(sign, mag)
+          {q, scales_t, nil}
       end
 
     shifts = Nx.multiply(Nx.iota({pack_factor}, type: {:u, 32}), bits)
@@ -985,7 +1102,7 @@ defmodule DarkFlameMaster.Quantization do
 
     case mode do
       :affine -> {packed, scales_t, biases_t}
-      :symmetric -> {packed, scales_t}
+      _ -> {packed, scales_t}
     end
   end
 
@@ -999,25 +1116,58 @@ defmodule DarkFlameMaster.Quantization do
 
     shifts = Nx.multiply(Nx.iota({pack_factor}, type: {:u, 32}), bits)
 
-    unpacked =
+    unpacked_u32 =
       packed
       |> Nx.new_axis(-1)
       |> Nx.right_shift(shifts)
       |> Nx.bitwise_and(mask)
       |> Nx.reshape(List.to_tuple(leading ++ [num_groups, group_size]))
-      |> Nx.as_type(:f32)
-
-    sc = scales |> Nx.as_type(:f32) |> Nx.new_axis(-1)
 
     deq_f32 =
       case mode do
         :affine ->
+          unpacked = Nx.as_type(unpacked_u32, :f32)
+          sc = scales |> Nx.as_type(:f32) |> Nx.new_axis(-1)
           bi = biases |> Nx.as_type(:f32) |> Nx.new_axis(-1)
           Nx.add(Nx.multiply(unpacked, sc), bi)
 
         :symmetric ->
+          unpacked = Nx.as_type(unpacked_u32, :f32)
+          sc = scales |> Nx.as_type(:f32) |> Nx.new_axis(-1)
           half = Bitwise.bsl(1, bits - 1) * 1.0
           Nx.multiply(Nx.subtract(unpacked, half), sc)
+
+        :mxfp4 ->
+          # Exact safe split-scale decode across all 4,096 (fp4_e2m1, UE8M0) pairs.
+          # Build FP4 E2M1 LUT from exact IEEE-754 f32 words so code 8 preserves -0.0.
+          fp4_lut =
+            <<0x00000000::unsigned-little-32, 0x3F000000::unsigned-little-32,
+              0x3F800000::unsigned-little-32, 0x3FC00000::unsigned-little-32,
+              0x40000000::unsigned-little-32, 0x40400000::unsigned-little-32,
+              0x40800000::unsigned-little-32, 0x40C00000::unsigned-little-32,
+              0x80000000::unsigned-little-32, 0xBF000000::unsigned-little-32,
+              0xBF800000::unsigned-little-32, 0xBFC00000::unsigned-little-32,
+              0xC0000000::unsigned-little-32, 0xC0400000::unsigned-little-32,
+              0xC0800000::unsigned-little-32, 0xC0C00000::unsigned-little-32>>
+            |> Nx.from_binary(:f32)
+
+          vals = Nx.take(fp4_lut, Nx.as_type(unpacked_u32, :s32))
+          u = Nx.as_type(scales, {:u, 32})
+          half_u = Nx.right_shift(u, 1)
+          e1 = Nx.add(half_u, 64)
+          e2 = Nx.add(Nx.subtract(u, half_u), 63)
+
+          s1_bits =
+            Nx.select(
+              Nx.equal(u, 255),
+              Nx.tensor(0x7FC00000, type: {:u, 32}),
+              Nx.left_shift(e1, 23)
+            )
+
+          s2_bits = Nx.left_shift(e2, 23)
+          s1 = s1_bits |> Nx.bitcast(:f32) |> Nx.new_axis(-1)
+          s2 = s2_bits |> Nx.bitcast(:f32) |> Nx.new_axis(-1)
+          vals |> Nx.multiply(s1) |> Nx.multiply(s2)
       end
 
     deq_f32 |> Nx.reshape(out_shape) |> Nx.as_type(out_type)
@@ -1159,6 +1309,11 @@ defmodule DarkFlameMaster.Quantization do
             "Quantization.arena_layout/3 requires 1 or 2 non-negative row counts, got #{inspect(table_rows)}"
     end
 
+    unless mode in [:affine, :symmetric] do
+      raise ArgumentError,
+            "Quantization.arena_layout/3 requires :affine or :symmetric mode, got #{inspect(mode)}"
+    end
+
     validate_config!(4, group_size, mode)
 
     unless type in [{:bf, 16}, {:f, 16}] do
@@ -1214,7 +1369,8 @@ defmodule DarkFlameMaster.Quantization do
   def pack_table_arena([first | _] = qws) when length(qws) in [1, 2] do
     Enum.each(qws, &validate_quantized_weight!/1)
 
-    if first.bits != 4 or first.type not in [{:bf, 16}, {:f, 16}] or tuple_size(first.shape) != 2 do
+    if first.bits != 4 or first.mode not in [:affine, :symmetric] or
+         first.type not in [{:bf, 16}, {:f, 16}] or tuple_size(first.shape) != 2 do
       raise ArgumentError,
             "Quantization.pack_table_arena/1 requires rank-2 4-bit :bf16/:f16 QuantizedWeights"
     end
@@ -1320,7 +1476,8 @@ defmodule DarkFlameMaster.Quantization do
     {v_rows, k} = qw.shape
     out_shape = Tuple.insert_at(indices.shape, tuple_size(indices.shape), k)
 
-    if qw.bits == 4 and qw.type in [{:bf, 16}, {:f, 16}] and rem(k, 32) == 0 do
+    if qw.bits == 4 and qw.mode in [:affine, :symmetric] and qw.type in [{:bf, 16}, {:f, 16}] and
+         rem(k, 32) == 0 do
       args =
         [indices, qw.packed, qw.scales] ++
           if(qw.mode == :affine, do: [qw.biases], else: [])
@@ -1405,6 +1562,11 @@ defmodule DarkFlameMaster.Quantization do
              Enum.all?(arenas, &match?(%Nx.Tensor{type: {:u, 8}, shape: {_}}, &1)) do
       raise ArgumentError,
             "Quantization.gather_paired_tables/4 requires #{expected_arenas} rank-1 :u8 arena tensor(s)"
+    end
+
+    unless mode in [:affine, :symmetric] do
+      raise ArgumentError,
+            "Quantization.gather_paired_tables/4 requires :affine or :symmetric mode, got #{inspect(mode)}"
     end
 
     validate_config!(4, group_size, mode)
@@ -1879,7 +2041,18 @@ defmodule DarkFlameMaster.Quantization do
 
     unless mode in @valid_modes do
       raise ArgumentError,
-            "Quantization :mode must be :affine or :symmetric, got #{inspect(mode)}"
+            "Quantization :mode must be :affine, :symmetric, or :mxfp4, got #{inspect(mode)}"
+    end
+
+    if mode == :mxfp4 do
+      if bits != 4 do
+        raise ArgumentError, "Quantization :mxfp4 mode requires bits: 4, got #{inspect(bits)}"
+      end
+
+      if group_size != 32 do
+        raise ArgumentError,
+              "Quantization :mxfp4 mode requires group_size: 32, got #{inspect(group_size)}"
+      end
     end
   end
 
@@ -1916,8 +2089,21 @@ defmodule DarkFlameMaster.Quantization do
             "QuantizedWeight :packed must not have vectorized axes, got #{inspect(qw.packed.vectorized_axes)}"
     end
 
-    unless is_struct(qw.scales, Nx.Tensor) and qw.scales.type in @valid_float_types do
-      raise ArgumentError, "QuantizedWeight :scales must be an :f16, :bf16, or :f32 tensor"
+    case qw.mode do
+      :mxfp4 ->
+        unless is_struct(qw.scales, Nx.Tensor) and qw.scales.type == {:u, 8} do
+          raise ArgumentError, "mxfp4 QuantizedWeight :scales must be a {:u, 8} tensor"
+        end
+
+        unless qw.type in @valid_float_types do
+          raise ArgumentError,
+                "mxfp4 QuantizedWeight :type must be :f16, :bf16, or :f32, got #{inspect(qw.type)}"
+        end
+
+      _ ->
+        unless is_struct(qw.scales, Nx.Tensor) and qw.scales.type in @valid_float_types do
+          raise ArgumentError, "QuantizedWeight :scales must be an :f16, :bf16, or :f32 tensor"
+        end
     end
 
     if qw.scales.vectorized_axes != [] do
@@ -1953,7 +2139,7 @@ defmodule DarkFlameMaster.Quantization do
             "QuantizedWeight :scales shape #{inspect(qw.scales.shape)} does not match expected #{inspect(expected_group_shape)}"
     end
 
-    if qw.type != qw.scales.type do
+    if qw.mode != :mxfp4 and qw.type != qw.scales.type do
       raise ArgumentError,
             "QuantizedWeight :type #{inspect(qw.type)} does not match :scales type #{inspect(qw.scales.type)}"
     end
@@ -1978,6 +2164,12 @@ defmodule DarkFlameMaster.Quantization do
 
       {:symmetric, _} ->
         raise ArgumentError, "symmetric QuantizedWeight must not carry biases"
+
+      {:mxfp4, nil} ->
+        :ok
+
+      {:mxfp4, _} ->
+        raise ArgumentError, "mxfp4 QuantizedWeight must not carry biases"
     end
   end
 end

@@ -368,6 +368,129 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
     end
   end
 
+  def encode_op({:qmm_mxfp4, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+
+    if m <= 0 or n <= 0 do
+      []
+    else
+      if k < 0 or (k > 0 and rem(k, 32) != 0) do
+        throw(:metal4_encode_unsupported)
+      end
+
+      has_res? = s.res_id != nil
+      x_arg = resolve_buf(s.x_id, arg_read(), ctx)
+      res_arg = if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg())
+      out_arg = resolve_buf(s.out_id, if(has_res?, do: arg_rw(), else: arg_write()), ctx)
+
+      {kid, kid_inpl, grid, tg} =
+        if m <= 4 do
+          {k_id, k_inpl} =
+            case s.type do
+              {:bf, 16} -> {k_qmm_mxfp4_gemv_bf16(), k_qmm_mxfp4_gemv_bf16_inplace()}
+              {:f, 16} -> {k_qmm_mxfp4_gemv_f16(), k_qmm_mxfp4_gemv_f16_inplace()}
+              {:f, 32} -> {k_qmm_mxfp4_gemv_f32(), k_qmm_mxfp4_gemv_f32_inplace()}
+            end
+
+          {k_id, k_inpl, {ceil_div(n, 4), 1, 1}, {128, 1, 1}}
+        else
+          _ = i32_nonneg!(m)
+          _ = i32_nonneg!(n)
+          _ = i32_nonneg!(k)
+
+          {k_id, k_inpl, tile} =
+            case s.type do
+              {:bf, 16} -> {k_qmm_mxfp4_nax_bf16(), k_qmm_mxfp4_nax_bf16_inplace(), 64}
+              {:f, 16} -> {k_qmm_mxfp4_nax_f16(), k_qmm_mxfp4_nax_f16_inplace(), 64}
+              {:f, 32} -> {k_qmm_mxfp4_nax_f32(), k_qmm_mxfp4_nax_f32_inplace(), 32}
+            end
+
+          {k_id, k_inpl, {ceil_div(n, tile), ceil_div(m, tile), 1}, {128, 1, 1}}
+        end
+
+      args = [
+        x_arg,
+        resolve_buf(s.w_id, arg_read(), ctx),
+        resolve_buf(s.s_id, arg_read(), ctx),
+        res_arg,
+        out_arg
+      ]
+
+      params =
+        <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32,
+          u32!(k)::unsigned-little-32, 32::unsigned-little-32, 0::unsigned-little-32,
+          bool_u32(has_res?)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+
+      if has_res? do
+        [
+          pack_cmd(
+            kid,
+            kid_inpl,
+            3,
+            4,
+            flag_null_alias_a_on_inpl(),
+            grid,
+            tg,
+            args,
+            params
+          )
+        ]
+      else
+        [pack_cmd(kid, no_inplace(), no_alias(), no_alias(), 0, grid, tg, args, params)]
+      end
+    end
+  end
+
+  def encode_op({:quant_dequant_mxfp4, s}, ctx) do
+    rows = eval_dim(s.rows, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+
+    if rows <= 0 or k <= 0 do
+      []
+    else
+      if rem(k, 32) != 0 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      kid =
+        case s.type do
+          {:bf, 16} -> k_quant_dequant_mxfp4_bf16()
+          {:f, 16} -> k_quant_dequant_mxfp4_f16()
+          {:f, 32} -> k_quant_dequant_mxfp4_f32()
+        end
+
+      total_chunks = u32!(rows * div(k, 16))
+      gx = ceil_div(total_chunks, 256)
+
+      args = [
+        resolve_buf(s.w_id, arg_read(), ctx),
+        resolve_buf(s.s_id, arg_read(), ctx),
+        resolve_buf(s.out_id, arg_write(), ctx)
+      ]
+
+      params =
+        <<u32!(rows)::unsigned-little-32, u32!(k)::unsigned-little-32, 4::unsigned-little-32,
+          32::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+          0::unsigned-little-32, 0::unsigned-little-32>>
+
+      [
+        pack_cmd(
+          kid,
+          no_inplace(),
+          no_alias(),
+          no_alias(),
+          0,
+          {gx, 1, 1},
+          {256, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
+  end
+
   def encode_op({:quant_dequant, s}, ctx) do
     rows = eval_dim(s.rows, ctx.dims)
     k = eval_dim(s.k, ctx.dims)

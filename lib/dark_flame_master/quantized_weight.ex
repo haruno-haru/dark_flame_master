@@ -17,7 +17,7 @@ defmodule DarkFlameMaster.QuantizedWeight do
 
   @type bits :: 4 | 8
   @type group_size :: 32 | 64 | 128
-  @type mode :: :affine | :symmetric
+  @type mode :: :affine | :symmetric | :mxfp4
 
   @type t :: %__MODULE__{
           packed: Nx.Tensor.t(),

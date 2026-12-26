@@ -136,54 +136,90 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   end
 
   defp lower_stage({:quant_matmul, st}, _all_nodes, _aliases, _input_slots) do
-    if st.bits in [4, 8] and st.group_size in [32, 64, 128] and
-         st.mode in [:affine, :symmetric] and
-         st.type in @float_types and st.x_type == st.type and st.scale_type == st.type do
-      {:ops,
-       [
-         {:qmm,
-          %{
-            x_id: st.x,
-            w_id: st.packed,
-            s_id: st.scales,
-            b_id: st.biases,
-            res_id: Map.get(st, :residual),
-            out_id: st.out_node,
-            type: st.type,
-            bits: st.bits,
-            group_size: st.group_size,
-            has_bias?: st.mode == :affine,
-            m: st.m,
-            n: st.n,
-            k: st.k
-          }}
-       ]}
-    else
-      :unsupported
+    cond do
+      st.mode == :mxfp4 and st.bits == 4 and st.group_size == 32 and
+          st.type in @float_types and st.x_type == st.type and st.scale_type == {:u, 8} ->
+        {:ops,
+         [
+           {:qmm_mxfp4,
+            %{
+              x_id: st.x,
+              w_id: st.packed,
+              s_id: st.scales,
+              res_id: Map.get(st, :residual),
+              out_id: st.out_node,
+              type: st.type,
+              m: st.m,
+              n: st.n,
+              k: st.k
+            }}
+         ]}
+
+      st.bits in [4, 8] and st.group_size in [32, 64, 128] and
+          st.mode in [:affine, :symmetric] and
+          st.type in @float_types and st.x_type == st.type and st.scale_type == st.type ->
+        {:ops,
+         [
+           {:qmm,
+            %{
+              x_id: st.x,
+              w_id: st.packed,
+              s_id: st.scales,
+              b_id: st.biases,
+              res_id: Map.get(st, :residual),
+              out_id: st.out_node,
+              type: st.type,
+              bits: st.bits,
+              group_size: st.group_size,
+              has_bias?: st.mode == :affine,
+              m: st.m,
+              n: st.n,
+              k: st.k
+            }}
+         ]}
+
+      true ->
+        :unsupported
     end
   end
 
   defp lower_stage({:quant_dequantize, st}, _all_nodes, _aliases, _input_slots) do
-    if st.bits in [4, 8] and st.group_size in [32, 64, 128] and
-         st.mode in [:affine, :symmetric] and st.type in @float_types do
-      {:ops,
-       [
-         {:quant_dequant,
-          %{
-            w_id: st.packed,
-            s_id: st.scales,
-            b_id: st.biases,
-            out_id: st.out_node,
-            type: st.type,
-            bits: st.bits,
-            group_size: st.group_size,
-            has_bias?: st.mode == :affine,
-            rows: st.rows,
-            k: st.k
-          }}
-       ]}
-    else
-      :unsupported
+    cond do
+      st.mode == :mxfp4 and st.bits == 4 and st.group_size == 32 and st.type in @float_types ->
+        {:ops,
+         [
+           {:quant_dequant_mxfp4,
+            %{
+              w_id: st.packed,
+              s_id: st.scales,
+              out_id: st.out_node,
+              type: st.type,
+              rows: st.rows,
+              k: st.k
+            }}
+         ]}
+
+      st.bits in [4, 8] and st.group_size in [32, 64, 128] and
+          st.mode in [:affine, :symmetric] and st.type in @float_types ->
+        {:ops,
+         [
+           {:quant_dequant,
+            %{
+              w_id: st.packed,
+              s_id: st.scales,
+              b_id: st.biases,
+              out_id: st.out_node,
+              type: st.type,
+              bits: st.bits,
+              group_size: st.group_size,
+              has_bias?: st.mode == :affine,
+              rows: st.rows,
+              k: st.k
+            }}
+         ]}
+
+      true ->
+        :unsupported
     end
   end
 

@@ -12,6 +12,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
   def op_defs({:rms_norm, s}), do: [s.out_id]
   def op_defs({:qmm, s}), do: [s.out_id]
+  def op_defs({:qmm_mxfp4, s}), do: [s.out_id]
   def op_defs({:qmm_fused, s}), do: [s.out_id]
   def op_defs({:qmm_swiglu_aux, s}), do: [s.out_id, s.aux_out_id]
   def op_defs({:qmm_shortk8_gmix, s}), do: [s.out_id]
@@ -19,6 +20,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   def op_defs({:bcast_gated_add, s}), do: [s.out_id]
   def op_defs({:bcast_gated_add_rms_norm, s}), do: [s.h_out_id, s.norm_out_id]
   def op_defs({:quant_dequant, s}), do: [s.out_id]
+  def op_defs({:quant_dequant_mxfp4, s}), do: [s.out_id]
   def op_defs({:gemm, s}), do: [s.out_id]
   def op_defs({:gemm_mixed, s}), do: [s.out_id]
   def op_defs({:top_k_norm, s}), do: [s.val_id, s.idx_id]
@@ -75,6 +77,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
   def op_uses({:rms_norm, s}), do: Enum.reject([s.in_id, s.gamma_id], &is_nil/1)
   def op_uses({:qmm, s}), do: Enum.reject([s.x_id, s.w_id, s.s_id, s.b_id, s.res_id], &is_nil/1)
+  def op_uses({:qmm_mxfp4, s}), do: Enum.reject([s.x_id, s.w_id, s.s_id, s.res_id], &is_nil/1)
 
   def op_uses({:qmm_fused, s}),
     do: Enum.reject([s.x_id, s.gamma_id, s.w_id, s.s_id, s.b_id], &is_nil/1)
@@ -96,6 +99,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     do: Enum.reject([s.base_id, s.src_id, s.scale_id, s.gamma_id], &is_nil/1)
 
   def op_uses({:quant_dequant, s}), do: Enum.reject([s.w_id, s.s_id, s.b_id], &is_nil/1)
+  def op_uses({:quant_dequant_mxfp4, s}), do: [s.w_id, s.s_id]
   def op_uses({:gemm, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
   def op_uses({:gemm_mixed, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
   def op_uses({:top_k_norm, s}), do: [s.in_id]
@@ -675,6 +679,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
       Enum.any?(ops, fn
         {:qmm, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
+        {:qmm_mxfp4, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
         {:qmm_fused, _s} -> api_v4?
         {:qmm_swiglu_aux, _s} -> api_v4?
         {:gemm, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
