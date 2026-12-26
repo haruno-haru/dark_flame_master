@@ -1262,8 +1262,23 @@ defmodule DarkFlameMaster.TieredTableTest do
           gpu_bin = gpu_out |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
           tt_bin = TieredTable.gather_rows!(tbl, idx_host, format: :binary)
 
-          assert tt_bin == gpu_bin,
-                 "IEEE-754 RNE edge-case bitwise mismatch for #{dtype}"
+          # Apple10 flushes FP32 subnormals (including bf16 0x0001 = 2^-133) to 0.0 in shader FMA,
+          # whereas Apple11 and IEEE-754 CPU preserve them. Verify exact bit parity on all normal
+          # rows and accept either exact subnormal preservation or FTZ zeros on the bf16 subnormal row.
+          row_bytes = 64 * 2
+
+          for r <- 0..(n_rows - 1) do
+            tt_row = binary_part(tt_bin, r * row_bytes, row_bytes)
+            gpu_row = binary_part(gpu_bin, r * row_bytes, row_bytes)
+
+            if dtype == :bf16 and elem(Enum.at(edge_pairs, r), 0) == 0x0001 do
+              assert gpu_row == tt_row or gpu_row == :binary.copy(<<0>>, row_bytes),
+                     "bf16 subnormal row #{r} neither matched IEEE-754 nor FTZ zero"
+            else
+              assert tt_row == gpu_row,
+                     "IEEE-754 RNE edge-case bitwise mismatch for #{dtype} row #{r}"
+            end
+          end
 
           TieredTable.close(tbl)
         end
