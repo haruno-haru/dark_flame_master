@@ -974,6 +974,26 @@ defmodule DarkFlameMaster.NIF do
   def tiered_table_gather_rows(_handle, _indices_bin, _idx_dtype, _zero_oob?),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec tiered_table_gather_slabs(
+          reference(),
+          non_neg_integer(),
+          binary(),
+          :s32 | :u32 | :s64,
+          pos_integer(),
+          boolean()
+        ) ::
+          {:ok, {binary(), binary(), binary() | nil}}
+          | {:error, :closed | :unexpected_eof | {:errno, integer()} | binary()}
+  def tiered_table_gather_slabs(
+        _handle,
+        _table_idx,
+        _indices_bin,
+        _idx_dtype,
+        _slab_rows,
+        _zero_oob?
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
+
   @spec tiered_table_prefetch_rows(reference(), binary(), :s32 | :u32 | :s64, boolean()) ::
           {:ok, non_neg_integer()} | {:error, :closed | binary()}
   def tiered_table_prefetch_rows(_handle, _indices_bin, _idx_dtype, _zero_oob?),
@@ -983,6 +1003,25 @@ defmodule DarkFlameMaster.NIF do
           {:ok, non_neg_integer()} | {:error, :closed | binary()}
   def tiered_table_prefetch_pages(_handle, _page_pairs_bin),
     do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tiered_table_prefetch_slabs(
+          reference(),
+          non_neg_integer(),
+          binary(),
+          :s32 | :u32 | :s64,
+          pos_integer(),
+          boolean()
+        ) ::
+          {:ok, non_neg_integer()} | {:error, :closed | binary()}
+  def tiered_table_prefetch_slabs(
+        _handle,
+        _table_idx,
+        _indices_bin,
+        _idx_dtype,
+        _slab_rows,
+        _zero_oob?
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
 
   @spec tiered_table_stats(reference()) :: map()
   def tiered_table_stats(_handle), do: :erlang.nif_error(:nif_not_loaded)

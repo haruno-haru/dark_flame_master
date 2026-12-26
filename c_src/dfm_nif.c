@@ -141,8 +141,10 @@ static ErlNifFunc nif_funcs[] = {
     {"dlpack_import_gpu_async", 6, nif_dlpack_import_gpu_async, 0},
     {"tiered_table_open", 3, nif_tiered_table_open, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"tiered_table_gather_rows", 4, nif_tiered_table_gather_rows, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"tiered_table_gather_slabs", 6, nif_tiered_table_gather_slabs, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"tiered_table_prefetch_rows", 4, nif_tiered_table_prefetch_rows, 0},
     {"tiered_table_prefetch_pages", 2, nif_tiered_table_prefetch_pages, 0},
+    {"tiered_table_prefetch_slabs", 6, nif_tiered_table_prefetch_slabs, 0},
     {"tiered_table_stats", 1, nif_tiered_table_stats, 0},
     {"tiered_table_close", 1, nif_tiered_table_close, ERL_NIF_DIRTY_JOB_IO_BOUND}
 };

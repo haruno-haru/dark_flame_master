@@ -69,6 +69,7 @@ typedef struct {
     ERL_NIF_TERM symmetric;
     ERL_NIF_TERM bf16;
     ERL_NIF_TERM f16;
+    ERL_NIF_TERM f32;
     ERL_NIF_TERM s32;
     ERL_NIF_TERM u32;
     ERL_NIF_TERM s64;

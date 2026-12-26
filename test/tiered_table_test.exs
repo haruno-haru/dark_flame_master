@@ -1287,4 +1287,432 @@ defmodule DarkFlameMaster.TieredTableTest do
       end
     end
   end
+
+  describe "MoE cold-expert tiering (open_experts, gather_experts, prefetch_experts)" do
+    defp build_moe_qw(experts, out_features, in_features, bits, group_size, mode, type, seed) do
+      key = Nx.Random.key(seed)
+
+      {raw_f32, _} =
+        Nx.Random.normal(key, 0.0, 0.75, shape: {experts, out_features, in_features}, type: :f32)
+
+      raw = Nx.as_type(raw_f32, type)
+      Quantization.quantize(raw, bits: bits, group_size: group_size, mode: mode)
+    end
+
+    defp write_experts_to_file!(path, qws, leading_pad, trailing_pad \\ 137) do
+      pad = :binary.copy(<<0>>, leading_pad)
+
+      {specs_rev, chunks_rev, _off} =
+        Enum.reduce(qws, {[], [pad], leading_pad}, fn qw, {s_acc, c_acc, off} ->
+          w_bin = Nx.to_binary(qw.packed)
+          s_bin = Nx.to_binary(qw.scales)
+          b_bin = if qw.biases != nil, do: Nx.to_binary(qw.biases), else: nil
+
+          w_off = off
+          s_off = w_off + byte_size(w_bin)
+          b_off = if b_bin != nil, do: s_off + byte_size(s_bin), else: nil
+
+          next_off =
+            if b_bin != nil, do: b_off + byte_size(b_bin), else: s_off + byte_size(s_bin)
+
+          {experts, out_features, in_features} = qw.shape
+
+          spec = %{
+            path: path,
+            w_offset: w_off,
+            s_offset: s_off,
+            b_offset: b_off,
+            experts: experts,
+            out_features: out_features,
+            in_features: in_features,
+            bits: qw.bits,
+            group_size: qw.group_size,
+            mode: qw.mode,
+            type: qw.type
+          }
+
+          c_next =
+            if b_bin != nil do
+              [b_bin, s_bin, w_bin | c_acc]
+            else
+              [s_bin, w_bin | c_acc]
+            end
+
+          {[spec | s_acc], c_next, next_off}
+        end)
+
+      chunks = Enum.reverse([:binary.copy(<<0>>, trailing_pad) | chunks_rev])
+      File.write!(path, IO.iodata_to_binary(chunks))
+      Enum.reverse(specs_rev)
+    end
+
+    test "matches in-memory Quantization.gather_matmul bit-for-bit across modes, bit-widths, dtypes, M=1, M=16 deduplication, and OOB" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      # Matrix covering affine & symmetric, 4-bit & 8-bit, bf16 / f16 / f32, group sizes 32 / 64 / 128
+      configs = [
+        {4, 64, :affine, :bf16, 101},
+        {4, 32, :symmetric, :f16, 102},
+        {4, 128, :affine, :f32, 103},
+        {8, 64, :affine, :bf16, 104},
+        {8, 32, :symmetric, :f32, 105},
+        {8, 128, :symmetric, :f16, 106}
+      ]
+
+      experts = 16
+      out_features = 24
+      in_features = 128
+
+      for {bits, gs, mode, dtype, seed} <- configs do
+        qw_full = build_moe_qw(experts, out_features, in_features, bits, gs, mode, dtype, seed)
+        path = Path.join(dir, "moe_#{bits}b_g#{gs}_#{mode}_#{dtype}.bin")
+        [spec] = write_experts_to_file!(path, [qw_full], 512)
+
+        t_cached = TieredTable.open_experts!(spec, cache_mib: 2, nocache: true)
+        t_uncached = TieredTable.open_experts!(spec, cache_mib: 0, nocache: true)
+
+        # Single-token M=1, top_k=4 with an OOB sentinel (-1)
+        x_m1 =
+          Nx.Random.key(seed + 10)
+          |> Nx.Random.normal(0.0, 1.0, shape: {1, in_features}, type: :f32)
+          |> elem(0)
+          |> Nx.as_type(dtype)
+
+        idx_m1 = Nx.tensor([[11, 2, -1, 11]], type: :s32, backend: Nx.BinaryBackend)
+
+        ref_m1 = Quantization.gather_matmul(x_m1, qw_full, idx_m1)
+        {qw_m1, local_m1} = TieredTable.gather_experts!(t_cached, idx_m1)
+        # Deduplication collapses [11, 2, -1, 11] -> 2 unique experts [2, 11]
+        assert qw_m1.shape == {2, out_features, in_features}
+        assert Nx.to_flat_list(local_m1) == [1, 0, -1, 1]
+
+        got_m1 = Quantization.gather_matmul(x_m1, qw_m1, local_m1)
+        assert Nx.to_binary(got_m1) == Nx.to_binary(ref_m1)
+
+        # Batched M=16, top_k=8 with heavy expert duplication and OOB (-1 and >= E) sentinels
+        x_m16 =
+          Nx.Random.key(seed + 20)
+          |> Nx.Random.normal(0.0, 1.0, shape: {16, in_features}, type: :f32)
+          |> elem(0)
+          |> Nx.as_type(dtype)
+
+        rows_m16 =
+          for tok <- 0..15 do
+            for k <- 0..7 do
+              cond do
+                tok == 3 and k == 2 -> -1
+                tok == 9 and k == 5 -> experts + 4
+                # Concentrate onto 9 unique active experts across 128 routed slots
+                true -> rem(tok * 3 + k * 2, 9)
+              end
+            end
+          end
+
+        idx_m16 = Nx.tensor(rows_m16, type: :s32, backend: Nx.BinaryBackend)
+        ref_m16 = Quantization.gather_matmul(x_m16, qw_full, idx_m16)
+
+        {qw_c, local_c} = TieredTable.gather_experts!(t_cached, idx_m16)
+        {qw_u, local_u} = TieredTable.gather_experts!(t_uncached, idx_m16)
+
+        # Only 9 unique experts fetched across all 128 (M=16, top_k=8) slots
+        assert qw_c.shape == {9, out_features, in_features}
+        assert qw_u.shape == {9, out_features, in_features}
+        assert Nx.to_binary(qw_c.packed) == Nx.to_binary(qw_u.packed)
+        assert Nx.to_binary(qw_c.scales) == Nx.to_binary(qw_u.scales)
+        assert Nx.to_binary(local_c) == Nx.to_binary(local_u)
+
+        got_m16_c = Quantization.gather_matmul(x_m16, qw_c, local_c)
+        got_m16_u = Quantization.gather_matmul(x_m16, qw_u, local_u)
+        assert Nx.to_binary(got_m16_c) == Nx.to_binary(ref_m16)
+        assert Nx.to_binary(got_m16_u) == Nx.to_binary(ref_m16)
+
+        # Non-deduplicated mode & :tensors format parity
+        {qw_nd, local_nd} = TieredTable.gather_experts!(t_cached, idx_m1, deduplicate: false)
+        assert qw_nd.shape == {4, out_features, in_features}
+        got_nd = Quantization.gather_matmul(x_m1, qw_nd, local_nd)
+        assert Nx.to_binary(got_nd) == Nx.to_binary(ref_m1)
+
+        {{p_t, s_t, b_t}, _} = TieredTable.gather_experts!(t_cached, idx_m1, format: :tensors)
+        assert Nx.to_binary(p_t) == Nx.to_binary(qw_m1.packed)
+        assert Nx.to_binary(s_t) == Nx.to_binary(qw_m1.scales)
+        assert b_t == nil == (mode == :symmetric)
+
+        # All-OOB batch (0 valid unique experts): zero disk reads, exact zero gather_matmul output
+        idx_oob = Nx.tensor([[-1, experts], [experts + 2, -9]], type: :s32)
+        st_pre_oob = TieredTable.stats(t_cached)
+        {qw_oob, local_oob} = TieredTable.gather_experts!(t_cached, idx_oob)
+        assert TieredTable.stats(t_cached).disk_read_bytes == st_pre_oob.disk_read_bytes
+        assert qw_oob.shape == {1, out_features, in_features}
+        assert Nx.to_flat_list(local_oob) == [-1, -1, -1, -1]
+        x_m2 = Nx.slice_along_axis(x_m16, 0, 2, axis: 0)
+        got_oob = Quantization.gather_matmul(x_m2, qw_oob, local_oob)
+        ref_oob = Quantization.gather_matmul(x_m2, qw_full, idx_oob)
+        assert Nx.to_binary(got_oob) == Nx.to_binary(ref_oob)
+
+        TieredTable.close(t_cached)
+        TieredTable.close(t_uncached)
+        assert {:error, :closed} == TieredTable.gather_experts(t_cached, idx_m1)
+        assert {:error, :closed} == TieredTable.gather_experts(t_cached, idx_oob)
+        assert {:error, :closed} == TieredTable.prefetch_experts(t_cached, idx_m1)
+      end
+    end
+
+    test "multi-table MoE layer [gate, up, down] shares one handle and matches full FFN on CPU and Metal 4 GPU" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      experts = 16
+      hidden = 128
+      inter = 64
+
+      gate_full = build_moe_qw(experts, inter, hidden, 4, 64, :affine, :bf16, 301)
+      up_full = build_moe_qw(experts, inter, hidden, 4, 64, :affine, :bf16, 302)
+      down_full = build_moe_qw(experts, hidden, inter, 4, 64, :affine, :bf16, 303)
+
+      path = Path.join(dir, "moe_layer.bin")
+      specs = write_experts_to_file!(path, [gate_full, up_full, down_full], 777)
+
+      tbl = TieredTable.open_experts!(specs, cache_mib: 4, nocache: true)
+      on_exit(fn -> TieredTable.close(tbl) end)
+      assert TieredTable.stats(tbl).open_fds == 1
+
+      {x_f32, _} = Nx.Random.normal(Nx.Random.key(304), 0.0, 0.5, shape: {8, hidden}, type: :f32)
+      x = Nx.as_type(x_f32, :bf16)
+
+      idx =
+        Nx.tensor(
+          [
+            [0, 5, 11, 15],
+            [5, 2, 11, -1],
+            [0, 7, 5, 2],
+            [15, 0, 7, 11],
+            [2, 5, 0, 15],
+            [7, 11, 2, 5],
+            [15, 7, 0, 2],
+            [5, 11, 15, 0]
+          ],
+          type: :s32,
+          backend: Nx.BinaryBackend
+        )
+
+      moe_ffn = fn xv, g_qw, u_qw, d_qw, r_idx ->
+        g = Quantization.gather_matmul(xv, g_qw, r_idx)
+        u = Quantization.gather_matmul(xv, u_qw, r_idx)
+        mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+        Quantization.gather_matmul(mid, d_qw, r_idx)
+      end
+
+      ref_cpu = moe_ffn.(x, gate_full, up_full, down_full, idx)
+      {[g_qw, u_qw, d_qw], local_idx} = TieredTable.gather_experts!(tbl, idx)
+      assert g_qw.shape == {6, inter, hidden}
+      assert u_qw.shape == {6, inter, hidden}
+      assert d_qw.shape == {6, hidden, inter}
+      got_cpu = moe_ffn.(x, g_qw, u_qw, d_qw, local_idx)
+      assert Nx.to_binary(got_cpu) == Nx.to_binary(ref_cpu)
+
+      if metal4_enabled?() do
+        x_gpu = Nx.backend_transfer(x, @gpu_backend)
+        idx_gpu = Nx.backend_transfer(idx, @gpu_backend)
+
+        to_gpu_qw = fn %DarkFlameMaster.QuantizedWeight{} = qw ->
+          %DarkFlameMaster.QuantizedWeight{
+            qw
+            | packed: Nx.backend_transfer(qw.packed, @gpu_backend),
+              scales: Nx.backend_transfer(qw.scales, @gpu_backend),
+              biases: Nx.backend_transfer(qw.biases, @gpu_backend)
+          }
+        end
+
+        g_full_gpu = to_gpu_qw.(gate_full)
+        u_full_gpu = to_gpu_qw.(up_full)
+        d_full_gpu = to_gpu_qw.(down_full)
+
+        full_fn =
+          DarkFlameMaster.compile(
+            moe_ffn,
+            [
+              Nx.to_template(x_gpu),
+              Nx.to_template(g_full_gpu),
+              Nx.to_template(u_full_gpu),
+              Nx.to_template(d_full_gpu),
+              Nx.to_template(idx_gpu)
+            ],
+            device: :gpu,
+            metal4_native: true
+          )
+
+        ref_gpu = full_fn.(x_gpu, g_full_gpu, u_full_gpu, d_full_gpu, idx_gpu)
+        :ok = GPU.sync()
+        ref_gpu_bin = ref_gpu |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+
+        {[g_t_gpu, u_t_gpu, d_t_gpu], local_gpu} =
+          TieredTable.gather_experts!(tbl, idx, backend: @gpu_backend)
+
+        tiered_fn =
+          DarkFlameMaster.compile(
+            moe_ffn,
+            [
+              Nx.to_template(x_gpu),
+              Nx.to_template(g_t_gpu),
+              Nx.to_template(u_t_gpu),
+              Nx.to_template(d_t_gpu),
+              Nx.to_template(local_gpu)
+            ],
+            device: :gpu,
+            metal4_native: true
+          )
+
+        got_gpu = tiered_fn.(x_gpu, g_t_gpu, u_t_gpu, d_t_gpu, local_gpu)
+        :ok = GPU.sync()
+        got_gpu_bin = got_gpu |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_binary()
+
+        assert got_gpu_bin == ref_gpu_bin
+      end
+    end
+
+    test "SLRU protects hot Zipf experts from cold uniform scans and prefetch_experts warms cold slabs asynchronously" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      # 32 experts * (128 rows * 1024 B/row = 128 KiB weights = 8 pages + 8 KiB scales + 8 KiB biases = ~9 pages/expert)
+      # Total ~4.5 MiB backing file > 2 MiB cache cap (128 pages: 96 Protected + 32 Probationary)
+      experts = 32
+      out_features = 128
+      in_features = 2048
+      file_path = Path.join(dir, "moe_slru_prefetch.bin")
+
+      w_expert_bytes = out_features * div(in_features, 2)
+
+      w_bin =
+        for e <- 0..(experts - 1), into: <<>> do
+          pat = rem(e * 5 + 1, 16) * 0x11111111
+          :binary.copy(<<pat::little-unsigned-32>>, div(w_expert_bytes, 4))
+        end
+
+      s_bin =
+        :binary.copy(
+          Nx.to_binary(Nx.tensor(0.5, type: :bf16)),
+          experts * out_features * div(in_features, 64)
+        )
+
+      b_bin =
+        :binary.copy(
+          Nx.to_binary(Nx.tensor(-0.25, type: :bf16)),
+          experts * out_features * div(in_features, 64)
+        )
+
+      File.write!(file_path, w_bin <> s_bin <> b_bin)
+
+      spec = %{
+        path: file_path,
+        w_offset: 0,
+        s_offset: byte_size(w_bin),
+        b_offset: byte_size(w_bin) + byte_size(s_bin),
+        experts: experts,
+        out_features: out_features,
+        in_features: in_features,
+        bits: 4,
+        group_size: 64,
+        mode: :affine,
+        type: :bf16
+      }
+
+      t_lru =
+        TieredTable.open_experts!(spec,
+          cache_mib: 2,
+          nocache: true,
+          io_threads: 4,
+          eviction_policy: :lru
+        )
+
+      t_slru =
+        TieredTable.open_experts!(spec,
+          cache_mib: 2,
+          nocache: true,
+          io_threads: 4,
+          eviction_policy: :slru
+        )
+
+      t_pf =
+        TieredTable.open_experts!(spec,
+          cache_mib: 4,
+          nocache: true,
+          io_threads: 4,
+          eviction_policy: :slru
+        )
+
+      on_exit(fn ->
+        TieredTable.close(t_lru)
+        TieredTable.close(t_slru)
+        TieredTable.close(t_pf)
+      end)
+
+      # 1) SLRU hot-expert retention under Zipf hot set (6 experts ~54 pages < 96 Protected)
+      #    followed by a uniform cold scan of 20 experts (~180 pages > 128 total cache).
+      hot_experts = [0, 1, 2, 3, 4, 5]
+      cold_scan = Enum.to_list(10..29)
+
+      # Warm hot experts twice so SLRU promotes them to Protected
+      {ref_hot, _} = TieredTable.gather_experts!(t_lru, hot_experts)
+      {slru_hot_1, _} = TieredTable.gather_experts!(t_slru, hot_experts)
+      assert Nx.to_binary(slru_hot_1.packed) == Nx.to_binary(ref_hot.packed)
+
+      _ = TieredTable.gather_experts!(t_lru, hot_experts)
+      _ = TieredTable.gather_experts!(t_slru, hot_experts)
+      st_slru_warm = TieredTable.stats(t_slru)
+      assert st_slru_warm.protected_bytes > 0
+
+      # Uniform cold scan evicts plain LRU completely while SLRU retains Protected hot experts
+      _ = TieredTable.gather_experts!(t_lru, cold_scan)
+      _ = TieredTable.gather_experts!(t_slru, cold_scan)
+
+      st_lru_pre = TieredTable.stats(t_lru)
+      st_slru_pre = TieredTable.stats(t_slru)
+
+      {lru_hot_after, _} = TieredTable.gather_experts!(t_lru, hot_experts)
+      {slru_hot_after, _} = TieredTable.gather_experts!(t_slru, hot_experts)
+      assert Nx.to_binary(lru_hot_after.packed) == Nx.to_binary(ref_hot.packed)
+      assert Nx.to_binary(slru_hot_after.packed) == Nx.to_binary(ref_hot.packed)
+
+      st_lru_post = TieredTable.stats(t_lru)
+      st_slru_post = TieredTable.stats(t_slru)
+
+      # SLRU serves all 6 hot experts with ZERO disk misses; plain LRU re-reads all 6 (~48+ pages)
+      assert st_slru_post.misses == st_slru_pre.misses
+      assert st_slru_post.disk_read_bytes == st_slru_pre.disk_read_bytes
+      assert st_lru_post.misses >= st_lru_pre.misses + 48
+
+      # 2) Non-blocking prefetch_experts warms 8 cold experts asynchronously -> 0 demand misses
+      pf_experts = Nx.tensor([[2, 14, 7, 25, 14, 2, -1, 30]], type: :s32)
+      {:ok, enq} = TieredTable.prefetch_experts(t_pf, pf_experts)
+      assert enq >= 40
+
+      wait_pf = fn tbl, target ->
+        Enum.reduce_while(1..400, :timeout, fn _, _ ->
+          if TieredTable.stats(tbl).prefetches >= target do
+            {:halt, :ok}
+          else
+            Process.sleep(1)
+            {:cont, :timeout}
+          end
+        end)
+      end
+
+      assert :ok == wait_pf.(t_pf, enq)
+
+      st_pf_ready = TieredTable.stats(t_pf)
+      assert st_pf_ready.misses == 0
+      assert st_pf_ready.probationary_bytes == enq * 16_384
+
+      {qw_pf, local_pf} = TieredTable.gather_experts!(t_pf, pf_experts)
+      assert qw_pf.shape == {5, out_features, in_features}
+      assert Nx.to_flat_list(local_pf) == [0, 2, 1, 3, 2, 0, -1, 4]
+
+      st_pf_after = TieredTable.stats(t_pf)
+      assert st_pf_after.misses == 0
+      assert st_pf_after.disk_read_bytes == st_pf_ready.disk_read_bytes
+      assert st_pf_after.hits >= 40
+    end
+  end
 end

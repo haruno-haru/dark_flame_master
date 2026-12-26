@@ -249,6 +249,7 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.symmetric = enif_make_atom(env, "symmetric");
     g_atoms.bf16 = enif_make_atom(env, "bf16");
     g_atoms.f16 = enif_make_atom(env, "f16");
+    g_atoms.f32 = enif_make_atom(env, "f32");
     g_atoms.s32 = enif_make_atom(env, "s32");
     g_atoms.u32 = enif_make_atom(env, "u32");
     g_atoms.s64 = enif_make_atom(env, "s64");

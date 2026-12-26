@@ -14,7 +14,7 @@ defmodule DarkFlameMaster.TieredTable do
   IEEE-754 float32 FMA and round-to-nearest-even conversion to `:bf16` / `:f16`.
   """
 
-  alias DarkFlameMaster.NIF
+  alias DarkFlameMaster.{NIF, Quantization, QuantizedWeight}
 
   @enforce_keys [:ref, :num_tables, :dims, :total_dim, :type, :cache_mib, :nocache]
   defstruct [
@@ -26,12 +26,14 @@ defmodule DarkFlameMaster.TieredTable do
     :cache_mib,
     :nocache,
     io_threads: 0,
-    eviction_policy: :slru
+    eviction_policy: :slru,
+    expert_specs: nil
   ]
 
   @type quant_mode :: :affine | :symmetric
   @type eviction_policy :: :lru | :slru
   @type output_type :: :bf16 | :f16 | {:bf, 16} | {:f, 16}
+  @type expert_type :: :bf16 | :f16 | :f32 | {:bf, 16} | {:f, 16} | {:f, 32}
   @type index_type :: :s32 | :u32 | :s64 | {:s, 32} | {:u, 32} | {:s, 64}
   @type page_spec ::
           non_neg_integer()
@@ -54,6 +56,33 @@ defmodule DarkFlameMaster.TieredTable do
           optional(:b_offset) => non_neg_integer() | nil
         }
 
+  @type expert_spec :: %{
+          required(:w_offset) => non_neg_integer(),
+          required(:s_offset) => non_neg_integer(),
+          required(:experts) => pos_integer(),
+          required(:out_features) => pos_integer(),
+          required(:in_features) => pos_integer(),
+          required(:bits) => 4 | 8,
+          required(:group_size) => 32 | 64 | 128,
+          required(:mode) => quant_mode(),
+          required(:type) => expert_type(),
+          optional(:path) => binary(),
+          optional(:w_path) => binary(),
+          optional(:s_path) => binary(),
+          optional(:b_path) => binary() | nil,
+          optional(:b_offset) => non_neg_integer() | nil
+        }
+
+  @type expert_meta :: %{
+          experts: pos_integer(),
+          out_features: pos_integer(),
+          in_features: pos_integer(),
+          bits: 4 | 8,
+          group_size: 32 | 64 | 128,
+          mode: quant_mode(),
+          type: {:bf, 16} | {:f, 16} | {:f, 32}
+        }
+
   @type stats :: %{
           cache_bytes: non_neg_integer(),
           capacity_bytes: non_neg_integer(),
@@ -73,11 +102,12 @@ defmodule DarkFlameMaster.TieredTable do
           num_tables: pos_integer(),
           dims: [pos_integer()],
           total_dim: pos_integer(),
-          type: {:bf, 16} | {:f, 16},
+          type: {:bf, 16} | {:f, 16} | {:f, 32},
           cache_mib: non_neg_integer(),
           nocache: boolean(),
           io_threads: non_neg_integer(),
-          eviction_policy: eviction_policy()
+          eviction_policy: eviction_policy(),
+          expert_specs: [expert_meta()] | nil
         }
 
   @valid_bits [4, 8]
@@ -419,6 +449,338 @@ defmodule DarkFlameMaster.TieredTable do
   end
 
   @doc """
+  Opens one or more 3D stacked Mixture-of-Experts quantized weight tables
+  (`{E, N, K}`) backed by files on disk for SLRU-cached cold-expert tiering.
+
+  `expert_specs` may be a single `expert_spec` map or a non-empty list of
+  `expert_spec` maps (for example `[gate_proj, up_proj, down_proj]`) sharing
+  the same `:experts` count `E`, scale/bias `:type`, host SLRU cache, and
+  deduplicated backing file descriptors.
+
+  Each spec map contains:
+
+    * `:path` - backing file path (or per-tensor `:w_path`, `:s_path`, `:b_path`)
+    * `:w_offset` - byte offset of packed `:u32` weights (`{E, N, K_w}`)
+    * `:s_offset` - byte offset of group scales (`{E, N, K_g}`)
+    * `:b_offset` - byte offset of group biases (required for `:affine`, `nil` for `:symmetric`)
+    * `:experts` - number of experts `E` (`>= 1`)
+    * `:out_features` - output rows per expert `N` (`>= 1`)
+    * `:in_features` - input features per expert `K` (`>= 1`, divisible by `:group_size`)
+    * `:bits` - `4` or `8`
+    * `:group_size` - `32`, `64`, or `128`
+    * `:mode` - `:affine` or `:symmetric`
+    * `:type` - scale/bias float dtype: `:bf16`, `:f16`, or `:f32`
+
+  Accepts the same options as `open/2` (`:cache_mib`, `:nocache`, `:io_threads`,
+  `:eviction_policy`).
+  """
+  @spec open_experts(expert_spec() | [expert_spec()], keyword()) ::
+          {:ok, t()} | {:error, term()}
+  def open_experts(expert_specs, opts \\ [])
+
+  def open_experts(%{} = spec, opts) when is_list(opts) do
+    open_experts([spec], opts)
+  end
+
+  def open_experts(expert_specs, opts) when is_list(expert_specs) and is_list(opts) do
+    opts =
+      Keyword.validate!(opts,
+        cache_mib: 256,
+        nocache: true,
+        io_threads: 0,
+        eviction_policy: :slru
+      )
+
+    cache_mib = Keyword.fetch!(opts, :cache_mib)
+    nocache? = Keyword.fetch!(opts, :nocache)
+    io_threads_raw = Keyword.fetch!(opts, :io_threads)
+    eviction_policy = Keyword.fetch!(opts, :eviction_policy)
+
+    if expert_specs == [] do
+      raise ArgumentError, "TieredTable.open_experts/2 requires a non-empty list of expert specs"
+    end
+
+    unless is_integer(cache_mib) and cache_mib >= 0 do
+      raise ArgumentError,
+            "TieredTable.open_experts/2 :cache_mib must be a non-negative integer, got #{inspect(cache_mib)}"
+    end
+
+    unless is_boolean(nocache?) do
+      raise ArgumentError,
+            "TieredTable.open_experts/2 :nocache must be a boolean, got #{inspect(nocache?)}"
+    end
+
+    unless is_integer(io_threads_raw) and io_threads_raw >= 0 do
+      raise ArgumentError,
+            "TieredTable.open_experts/2 :io_threads must be a non-negative integer, got #{inspect(io_threads_raw)}"
+    end
+
+    unless eviction_policy in @valid_policies do
+      raise ArgumentError,
+            "TieredTable.open_experts/2 :eviction_policy must be :lru or :slru, got #{inspect(eviction_policy)}"
+    end
+
+    io_threads = min(io_threads_raw, @max_io_threads)
+    policy_code = if eviction_policy == :slru, do: 1, else: 0
+
+    {tuples_rev, dims_rev, metas_rev, common_type, common_experts} =
+      expert_specs
+      |> Enum.with_index()
+      |> Enum.reduce({[], [], [], nil, nil}, fn {spec, idx},
+                                                {t_acc, d_acc, m_acc, type_acc, exp_acc} ->
+        {tuple, meta} = validate_expert_spec!(spec, idx)
+
+        if type_acc != nil and type_acc != meta.type do
+          raise ArgumentError,
+                "TieredTable.open_experts/2 table #{idx} type #{inspect(meta.type)} does not match prior table type #{inspect(type_acc)}"
+        end
+
+        if exp_acc != nil and exp_acc != meta.experts do
+          raise ArgumentError,
+                "TieredTable.open_experts/2 table #{idx} experts #{meta.experts} does not match prior table experts #{exp_acc}"
+        end
+
+        {[tuple | t_acc], [meta.in_features | d_acc], [meta | m_acc], meta.type, meta.experts}
+      end)
+
+    _ = common_experts
+    tuples = Enum.reverse(tuples_rev)
+    dims = Enum.reverse(dims_rev)
+    metas = Enum.reverse(metas_rev)
+
+    case NIF.tiered_table_open(tuples, cache_mib, {nocache?, io_threads, policy_code}) do
+      {:ok, ref} ->
+        {:ok,
+         %__MODULE__{
+           ref: ref,
+           num_tables: length(dims),
+           dims: dims,
+           total_dim: Enum.sum(dims),
+           type: common_type,
+           cache_mib: cache_mib,
+           nocache: nocache?,
+           io_threads: io_threads,
+           eviction_policy: eviction_policy,
+           expert_specs: metas
+         }}
+
+      {:error, _reason} = err ->
+        err
+    end
+  end
+
+  @doc """
+  Same as `open_experts/2`, raising on failure.
+  """
+  @spec open_experts!(expert_spec() | [expert_spec()], keyword()) :: t()
+  def open_experts!(expert_specs, opts \\ []) do
+    case open_experts(expert_specs, opts) do
+      {:ok, handle} ->
+        handle
+
+      {:error, reason} ->
+        raise RuntimeError, "TieredTable.open_experts!/2 failed: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Gathers quantized MoE expert slabs for `expert_indices` without CPU
+  dequantization, returning `{:ok, weights, local_indices}` ready for
+  `DarkFlameMaster.Quantization.gather_matmul/4`.
+
+  With `deduplicate: true` (default), unique valid expert IDs across all
+  tokens in `expert_indices` (for example `{M, top_k}`) are sorted ascending,
+  fetched once via SLRU + coalesced reads (`pread` on macOS, `io_uring` on
+  Linux), and `local_indices` (`:s32` tensor of the same shape as
+  `expert_indices`) remaps each active expert to `0..U-1` and out-of-bounds
+  entries (`< 0` or `>= E`) to `-1`.
+
+  ## Options
+
+    * `:table` - `:auto` (default: single weight when `num_tables == 1`, list
+      when `num_tables > 1`), `:all` (always list), or an integer table index
+    * `:backend` - target `Nx` backend for returned weights and `local_indices`
+      (default `Nx.BinaryBackend`)
+    * `:format` - `:quantized_weight` (default, `%QuantizedWeight{}`) or
+      `:tensors` (`{packed, scales, biases}`)
+    * `:deduplicate` - deduplicate unique active experts across the batch
+      (default `true`)
+  """
+  @spec gather_experts(t(), Nx.Tensor.t() | [integer()], keyword()) ::
+          {:ok, QuantizedWeight.t() | [QuantizedWeight.t()] | tuple() | [tuple()], Nx.Tensor.t()}
+          | {:error, term()}
+  def gather_experts(handle, expert_indices, opts \\ [])
+
+  def gather_experts(%__MODULE__{expert_specs: nil}, _expert_indices, _opts) do
+    raise ArgumentError,
+          "TieredTable.gather_experts/3 requires a handle opened with TieredTable.open_experts/2"
+  end
+
+  def gather_experts(%__MODULE__{expert_specs: metas} = handle, expert_indices, opts)
+      when is_list(opts) do
+    opts =
+      Keyword.validate!(opts,
+        table: :auto,
+        backend: Nx.BinaryBackend,
+        format: :quantized_weight,
+        deduplicate: true
+      )
+
+    table_opt = Keyword.fetch!(opts, :table)
+    backend = Keyword.fetch!(opts, :backend)
+    format = validate_expert_format!(Keyword.fetch!(opts, :format))
+    deduplicate? = validate_bool!(Keyword.fetch!(opts, :deduplicate), :deduplicate)
+
+    {table_indices, single?} = resolve_expert_tables!(table_opt, handle.num_tables)
+    {raw_ids, idx_shape} = extract_expert_indices!(expert_indices, :gather_experts)
+    num_experts = hd(metas).experts
+
+    {fetch_ids, local_bin} =
+      if deduplicate? do
+        unique_ids =
+          raw_ids
+          |> Enum.reduce(%{}, fn eid, acc ->
+            if eid >= 0 and eid < num_experts, do: Map.put(acc, eid, true), else: acc
+          end)
+          |> Map.keys()
+          |> Enum.sort()
+
+        id_to_local =
+          unique_ids
+          |> Enum.with_index()
+          |> Map.new()
+
+        remapped =
+          for eid <- raw_ids, into: <<>> do
+            <<Map.get(id_to_local, eid, -1)::little-signed-32>>
+          end
+
+        {unique_ids, remapped}
+      else
+        remapped =
+          raw_ids
+          |> Enum.with_index()
+          |> Enum.into(<<>>, fn {eid, pos} ->
+            mapped = if eid >= 0 and eid < num_experts, do: pos, else: -1
+            <<mapped::little-signed-32>>
+          end)
+
+        {raw_ids, remapped}
+      end
+
+    fetch_count = length(fetch_ids)
+    fetch_bin = for eid <- fetch_ids, into: <<>>, do: <<eid::little-signed-64>>
+
+    gathered =
+      Enum.reduce_while(table_indices, {:ok, []}, fn t_idx, {:ok, acc} ->
+        meta = Enum.at(metas, t_idx)
+
+        case NIF.tiered_table_gather_slabs(
+               handle.ref,
+               t_idx,
+               fetch_bin,
+               :s64,
+               meta.out_features,
+               true
+             ) do
+          {:ok, {w_bin, s_bin, b_bin}} ->
+            item = build_expert_output(w_bin, s_bin, b_bin, fetch_count, meta, format, backend)
+            {:cont, {:ok, [item | acc]}}
+
+          {:error, _reason} = err ->
+            {:halt, err}
+        end
+      end)
+
+    case gathered do
+      {:ok, items_rev} ->
+        items = Enum.reverse(items_rev)
+        weights = if single?, do: hd(items), else: items
+
+        local_indices =
+          local_bin
+          |> Nx.from_binary({:s, 32}, backend: backend)
+          |> Nx.reshape(idx_shape)
+
+        {:ok, weights, local_indices}
+
+      {:error, _reason} = err ->
+        err
+    end
+  end
+
+  @doc """
+  Same as `gather_experts/3`, raising on failure.
+  """
+  @spec gather_experts!(t(), Nx.Tensor.t() | [integer()], keyword()) ::
+          {QuantizedWeight.t() | [QuantizedWeight.t()] | tuple() | [tuple()], Nx.Tensor.t()}
+  def gather_experts!(handle, expert_indices, opts \\ []) do
+    case gather_experts(handle, expert_indices, opts) do
+      {:ok, weights, local_indices} ->
+        {weights, local_indices}
+
+      {:error, reason} ->
+        raise RuntimeError, "TieredTable.gather_experts!/3 failed: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Non-blocking background prefetch for quantized MoE expert slabs.
+
+  Deduplicates unique valid expert IDs from `expert_indices`, sorts them
+  ascending, and enqueues missing weight/scale/bias pages onto the handle's
+  bounded background I/O pool (coalesced `pread` on macOS, batched `io_uring`
+  on Linux). Returns `{:ok, enqueued_pages}` immediately.
+
+  ## Options
+
+    * `:table` - `:all` (default) or an integer table index `0..num_tables-1`
+  """
+  @spec prefetch_experts(t(), Nx.Tensor.t() | [integer()], keyword()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def prefetch_experts(handle, expert_indices, opts \\ [])
+
+  def prefetch_experts(%__MODULE__{expert_specs: nil}, _expert_indices, _opts) do
+    raise ArgumentError,
+          "TieredTable.prefetch_experts/3 requires a handle opened with TieredTable.open_experts/2"
+  end
+
+  def prefetch_experts(%__MODULE__{expert_specs: metas} = handle, expert_indices, opts)
+      when is_list(opts) do
+    opts = Keyword.validate!(opts, table: :all)
+    table_opt = Keyword.fetch!(opts, :table)
+    {table_indices, _single?} = resolve_expert_tables!(table_opt, handle.num_tables)
+    {raw_ids, _idx_shape} = extract_expert_indices!(expert_indices, :prefetch_experts)
+    num_experts = hd(metas).experts
+
+    unique_ids =
+      raw_ids
+      |> Enum.reduce(%{}, fn eid, acc ->
+        if eid >= 0 and eid < num_experts, do: Map.put(acc, eid, true), else: acc
+      end)
+      |> Map.keys()
+      |> Enum.sort()
+
+    fetch_bin = for eid <- unique_ids, into: <<>>, do: <<eid::little-signed-64>>
+
+    Enum.reduce_while(table_indices, {:ok, 0}, fn t_idx, {:ok, total} ->
+      meta = Enum.at(metas, t_idx)
+
+      case NIF.tiered_table_prefetch_slabs(
+             handle.ref,
+             t_idx,
+             fetch_bin,
+             :s64,
+             meta.out_features,
+             true
+           ) do
+        {:ok, enq} -> {:cont, {:ok, total + enq}}
+        {:error, _reason} = err -> {:halt, err}
+      end
+    end)
+  end
+
+  @doc """
   Returns live host-cache and I/O statistics for `handle`:
   `%{cache_bytes, capacity_bytes, hits, misses, disk_read_bytes, open_fds,
   prefetches, protected_bytes, probationary_bytes, io_uring_enabled, io_uring_reads}`.
@@ -650,5 +1012,220 @@ defmodule DarkFlameMaster.TieredTable do
     out_bin
     |> Nx.from_binary(type, backend: backend)
     |> Nx.reshape(out_shape)
+  end
+
+  defp validate_expert_spec!(spec, idx) when is_map(spec) do
+    default_path = Map.get(spec, :path)
+    w_path = Map.get(spec, :w_path, default_path)
+    s_path = Map.get(spec, :s_path, default_path)
+    mode = Map.get(spec, :mode)
+
+    unless mode in @valid_modes do
+      raise ArgumentError,
+            "TieredTable.open_experts/2 table #{idx} :mode must be :affine or :symmetric, got #{inspect(mode)}"
+    end
+
+    validate_path!(w_path, idx, :w_path)
+    validate_path!(s_path, idx, :s_path)
+
+    w_offset = validate_non_neg_int!(Map.get(spec, :w_offset), idx, :w_offset)
+    s_offset = validate_non_neg_int!(Map.get(spec, :s_offset), idx, :s_offset)
+
+    {b_path, b_offset} =
+      case mode do
+        :affine ->
+          bp = Map.get(spec, :b_path, default_path)
+          validate_path!(bp, idx, :b_path)
+          bo = validate_non_neg_int!(Map.get(spec, :b_offset), idx, :b_offset)
+          {bp, bo}
+
+        :symmetric ->
+          raw_bo = Map.get(spec, :b_offset)
+          raw_bp = Map.get(spec, :b_path)
+
+          if raw_bo != nil do
+            raise ArgumentError,
+                  "TieredTable.open_experts/2 table #{idx} :b_offset must be nil for :symmetric mode, got #{inspect(raw_bo)}"
+          end
+
+          if raw_bp != nil do
+            raise ArgumentError,
+                  "TieredTable.open_experts/2 table #{idx} :b_path must be nil for :symmetric mode, got #{inspect(raw_bp)}"
+          end
+
+          {nil, nil}
+      end
+
+    experts = Map.get(spec, :experts)
+    out_features = Map.get(spec, :out_features)
+    in_features = Map.get(spec, :in_features)
+    bits = Map.get(spec, :bits)
+    group_size = Map.get(spec, :group_size)
+
+    unless is_integer(experts) and experts > 0 do
+      raise ArgumentError,
+            "TieredTable.open_experts/2 table #{idx} :experts must be a positive integer, got #{inspect(experts)}"
+    end
+
+    unless is_integer(out_features) and out_features > 0 do
+      raise ArgumentError,
+            "TieredTable.open_experts/2 table #{idx} :out_features must be a positive integer, got #{inspect(out_features)}"
+    end
+
+    unless bits in @valid_bits do
+      raise ArgumentError,
+            "TieredTable.open_experts/2 table #{idx} :bits must be 4 or 8, got #{inspect(bits)}"
+    end
+
+    unless group_size in @valid_group_sizes do
+      raise ArgumentError,
+            "TieredTable.open_experts/2 table #{idx} :group_size must be 32, 64, or 128, got #{inspect(group_size)}"
+    end
+
+    unless is_integer(in_features) and in_features > 0 and rem(in_features, group_size) == 0 do
+      raise ArgumentError,
+            "TieredTable.open_experts/2 table #{idx} :in_features must be a positive multiple of group_size (#{group_size}), got #{inspect(in_features)}"
+    end
+
+    {norm_type, type_atom} = normalize_expert_type!(Map.get(spec, :type), idx)
+    total_rows = experts * out_features
+
+    tuple =
+      {w_path, w_offset, s_path, s_offset, b_path, b_offset, total_rows, in_features, bits,
+       group_size, mode, type_atom}
+
+    meta = %{
+      experts: experts,
+      out_features: out_features,
+      in_features: in_features,
+      bits: bits,
+      group_size: group_size,
+      mode: mode,
+      type: norm_type
+    }
+
+    {tuple, meta}
+  end
+
+  defp validate_expert_spec!(other, idx) do
+    raise ArgumentError,
+          "TieredTable.open_experts/2 table #{idx} must be a map, got #{inspect(other)}"
+  end
+
+  defp normalize_expert_type!(type, idx) do
+    case type do
+      t when t in [:bf16, {:bf, 16}] ->
+        {{:bf, 16}, :bf16}
+
+      t when t in [:f16, {:f, 16}] ->
+        {{:f, 16}, :f16}
+
+      t when t in [:f32, {:f, 32}] ->
+        {{:f, 32}, :f32}
+
+      other ->
+        raise ArgumentError,
+              "TieredTable.open_experts/2 table #{idx} :type must be :bf16, :f16, or :f32, got #{inspect(other)}"
+    end
+  end
+
+  defp validate_expert_format!(fmt) when fmt in [:quantized_weight, :tensors], do: fmt
+
+  defp validate_expert_format!(other) do
+    raise ArgumentError,
+          "TieredTable.gather_experts/3 :format must be :quantized_weight or :tensors, got #{inspect(other)}"
+  end
+
+  defp resolve_expert_tables!(:auto, 1), do: {[0], true}
+  defp resolve_expert_tables!(:auto, n), do: {Enum.to_list(0..(n - 1)), false}
+  defp resolve_expert_tables!(:all, n), do: {Enum.to_list(0..(n - 1)), false}
+
+  defp resolve_expert_tables!(idx, n) when is_integer(idx) and idx >= 0 and idx < n do
+    {[idx], true}
+  end
+
+  defp resolve_expert_tables!(other, n) do
+    raise ArgumentError,
+          "TieredTable expert :table must be :auto, :all, or an integer in 0..#{n - 1}, got #{inspect(other)}"
+  end
+
+  defp extract_expert_indices!(%Nx.Tensor{} = tensor, fun_name) do
+    case tensor.type do
+      {kind, _bits} when kind in [:s, :u] ->
+        bin =
+          tensor
+          |> Nx.backend_copy(Nx.BinaryBackend)
+          |> Nx.as_type(:s64)
+          |> Nx.to_binary()
+
+        ids = for <<v::little-signed-64 <- bin>>, do: v
+        {ids, tensor.shape}
+
+      other ->
+        raise ArgumentError,
+              "TieredTable.#{fun_name}/3 requires integer expert_indices, got type #{inspect(other)}"
+    end
+  end
+
+  defp extract_expert_indices!(list, fun_name) when is_list(list) do
+    unless Enum.all?(list, &is_integer/1) do
+      raise ArgumentError,
+            "TieredTable.#{fun_name}/3 list expert_indices must contain only integers"
+    end
+
+    {list, {length(list)}}
+  end
+
+  defp extract_expert_indices!(other, fun_name) do
+    raise ArgumentError,
+          "TieredTable.#{fun_name}/3 expects an Nx.Tensor or list of integers, got #{inspect(other)}"
+  end
+
+  defp build_expert_output(w_bin, s_bin, b_bin, fetch_count, meta, format, backend) do
+    pack_factor = div(32, meta.bits)
+    k_words = div(meta.in_features, pack_factor)
+    k_groups = div(meta.in_features, meta.group_size)
+    elem_bytes = if meta.type == {:f, 32}, do: 4, else: 2
+
+    {eff_count, eff_w, eff_s, eff_b} =
+      if fetch_count == 0 do
+        z_w = :binary.copy(<<0>>, meta.out_features * k_words * 4)
+        z_sb = :binary.copy(<<0>>, meta.out_features * k_groups * elem_bytes)
+        z_b = if meta.mode == :affine, do: z_sb, else: nil
+        {1, z_w, z_sb, z_b}
+      else
+        {fetch_count, w_bin, s_bin, b_bin}
+      end
+
+    packed =
+      eff_w
+      |> Nx.from_binary({:u, 32}, backend: backend)
+      |> Nx.reshape({eff_count, meta.out_features, k_words})
+
+    scales =
+      eff_s
+      |> Nx.from_binary(meta.type, backend: backend)
+      |> Nx.reshape({eff_count, meta.out_features, k_groups})
+
+    biases =
+      if eff_b != nil do
+        eff_b
+        |> Nx.from_binary(meta.type, backend: backend)
+        |> Nx.reshape({eff_count, meta.out_features, k_groups})
+      else
+        nil
+      end
+
+    case format do
+      :tensors ->
+        {packed, scales, biases}
+
+      :quantized_weight ->
+        Quantization.new(packed, scales, biases,
+          bits: meta.bits,
+          group_size: meta.group_size,
+          mode: meta.mode
+        )
+    end
   end
 end

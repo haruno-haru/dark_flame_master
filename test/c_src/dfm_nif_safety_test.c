@@ -6449,6 +6449,55 @@ static void test_tiered_table_safety(void) {
 #endif
     }
 
+    /* Exercise tiered_table_gather_slabs and tiered_table_prefetch_slabs (including f32 + OOB + uncached parity). */
+    {
+        /* Table 0 has 40,000 rows -> 100 experts x 400 rows/expert (w_slab=12800 B, sb_slab=800 B). */
+        const uint64_t slab_rows = 400u;
+        ERL_NIF_TERM s_idx = 0;
+        unsigned char *s_raw = enif_make_new_binary(env, 5u * 8u, &s_idx);
+        assert(s_raw != NULL);
+        int64_t eids[5] = { 0, -1, 47, 99, 100 };
+        memcpy(s_raw, eids, sizeof(eids));
+
+        ERL_NIF_TERM pf_argv[6] = {
+            h_cached_p8, enif_make_uint(env, 0u), s_idx, g_atoms.s64,
+            enif_make_uint64(env, slab_rows), g_atoms.true_atom
+        };
+        ERL_NIF_TERM pf_res = nif_tiered_table_prefetch_slabs(env, 6, pf_argv);
+        assert(enif_get_tuple(env, pf_res, &ar, &el) && ar == 2 && enif_is_identical(el[0], g_atoms.ok));
+
+        ERL_NIF_TERM gs_c_argv[6] = {
+            h_cached_p8, enif_make_uint(env, 0u), s_idx, g_atoms.s64,
+            enif_make_uint64(env, slab_rows), g_atoms.true_atom
+        };
+        ERL_NIF_TERM gs_u_argv[6] = {
+            h_uncached, enif_make_uint(env, 0u), s_idx, g_atoms.s64,
+            enif_make_uint64(env, slab_rows), g_atoms.true_atom
+        };
+        ERL_NIF_TERM gs_c = nif_tiered_table_gather_slabs(env, 6, gs_c_argv);
+        ERL_NIF_TERM gs_u = nif_tiered_table_gather_slabs(env, 6, gs_u_argv);
+        const ERL_NIF_TERM *c_el = NULL, *u_el = NULL;
+        const ERL_NIF_TERM *c_tr = NULL, *u_tr = NULL;
+        int c_ar = 0, u_ar = 0;
+        assert(enif_get_tuple(env, gs_c, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
+        assert(enif_get_tuple(env, gs_u, &u_ar, &u_el) && u_ar == 2 && enif_is_identical(u_el[0], g_atoms.ok));
+        assert(enif_get_tuple(env, c_el[1], &c_ar, &c_tr) && c_ar == 3);
+        assert(enif_get_tuple(env, u_el[1], &u_ar, &u_tr) && u_ar == 3);
+        for (int ci = 0; ci < 3; ci++) {
+            ErlNifBinary cb, ub;
+            assert(enif_inspect_binary(env, c_tr[ci], &cb) && enif_inspect_binary(env, u_tr[ci], &ub));
+            assert(cb.size == ub.size && memcmp(cb.data, ub.data, cb.size) == 0);
+        }
+        /* Symmetric table 1 (16,000 rows -> 64 experts x 250 rows): biases must be nil. */
+        ERL_NIF_TERM gs_sym_argv[6] = {
+            h_cached_p8, enif_make_uint(env, 1u), s_idx, g_atoms.s64,
+            enif_make_uint64(env, 250u), g_atoms.true_atom
+        };
+        ERL_NIF_TERM gs_sym = nif_tiered_table_gather_slabs(env, 6, gs_sym_argv);
+        assert(enif_get_tuple(env, gs_sym, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
+        assert(enif_get_tuple(env, c_el[1], &c_ar, &c_tr) && c_ar == 3 && enif_is_identical(c_tr[2], g_atoms.nil));
+    }
+
     assert(enif_is_identical(nif_tiered_table_close(env, 1, &h_cached_s1), g_atoms.ok));
     assert(enif_is_identical(nif_tiered_table_close(env, 1, &h_uncached_s1), g_atoms.ok));
     /* Leave h_cached_p8 and h_uncached unclosed with live worker pools so GC dtor teardown is verified. */
