@@ -92,7 +92,43 @@ defmodule DarkFlameMaster.GradEquivalenceTest do
       |> Nx.tensor(type: :f32)
       |> Nx.reshape({1, 2, 5, 5})
 
-    assert_dfm_matches_evaluator(&pooling_max_grad/1, [img], atol: 1.0e-4, rtol: 1.0e-4)
+    # Nx.BinaryBackend in nx 1.1.0 pads window_scatter_max with init_value (0.0)
+    # before selecting maxima (fixed upstream in elixir-nx/nx#1987), dropping
+    # gradients for all-negative :same-padded windows. Verify exact analytical
+    # gradients on mixed-sign input and differential evaluator parity on positive
+    # input where nx 1.1.0 BinaryBackend agrees with upstream semantics.
+    expected_max_grad =
+      Nx.tensor(
+        [
+          [
+            [
+              [0.0, 0.0, 0.0, 0.0, 0.0],
+              [0.0, 1.0, 0.0, 2.0, 3.0],
+              [0.0, 0.0, 0.0, 0.0, 0.0],
+              [0.0, 4.0, 0.0, 5.0, 6.0],
+              [0.0, 7.0, 0.0, 8.0, 9.0]
+            ],
+            [
+              [0.0, 0.0, 0.0, 0.0, 0.0],
+              [0.0, 10.0, 0.0, 11.0, 12.0],
+              [0.0, 0.0, 0.0, 0.0, 0.0],
+              [0.0, 13.0, 0.0, 14.0, 15.0],
+              [0.0, 16.0, 0.0, 17.0, 18.0]
+            ]
+          ]
+        ],
+        type: :f32
+      )
+
+    for target <- default_targets() do
+      got =
+        Nx.Defn.jit_apply(&pooling_max_grad/1, [img], compiler: DarkFlameMaster, device: target)
+
+      assert_all_close(got, expected_max_grad, atol: 1.0e-4, rtol: 1.0e-4)
+    end
+
+    pos_img = Nx.add(img, 20.0)
+    assert_dfm_matches_evaluator(&pooling_max_grad/1, [pos_img], atol: 1.0e-4, rtol: 1.0e-4)
     assert_dfm_matches_evaluator(&pooling_min_grad/1, [img], atol: 1.0e-4, rtol: 1.0e-4)
     assert_dfm_matches_evaluator(&pooling_sum_grad/1, [img], atol: 1.0e-4, rtol: 1.0e-4)
   end
