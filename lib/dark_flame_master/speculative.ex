@@ -17,6 +17,12 @@ defmodule DarkFlameMaster.Speculative do
     * `DarkFlameMaster.Speculative.Shortlist` - FR-Spec frequency + prompt-unioned
       draft `lm_head` token shortlisting with lossless target verification
     * `DarkFlameMaster.Speculative.PromptLookup` - opt-in suffix-matching drafter
+    * `DarkFlameMaster.Speculative.NeuralDrafter` - pluggable drafter behaviour
+      and GPU/Nx neural drafter + `PromptLookup` adapters with `Shortlist`
+      projection and stateful path compaction
+    * `DarkFlameMaster.Speculative.DraftAhead` - 3-part pipelined speculative
+      decoding engine overlapping target verification with speculative draft-ahead
+      and closed-loop `VerifyBudget` control
   """
 
   alias DarkFlameMaster.Speculative.{VerifyBudget, VerifyTree}
