@@ -1568,10 +1568,29 @@ defmodule DarkFlameMaster.Codegen.CPU do
   defp emit_cpu_quant_helpers(graph) do
     stages = Graph.all_stages(graph)
 
-    uses_std_q? = Enum.any?(stages, fn {:quant_quantize, st} -> st.mode != :mxfp4; _ -> false end)
-    uses_std_dq? = Enum.any?(stages, fn {:quant_dequantize, st} -> st.mode != :mxfp4; _ -> false end)
-    uses_std_qmm? = Enum.any?(stages, fn {:quant_matmul, st} -> st.mode != :mxfp4; _ -> false end)
-    uses_std_gqmm? = Enum.any?(stages, fn {:gather_quant_matmul, st} -> st.mode != :mxfp4; _ -> false end)
+    uses_std_q? =
+      Enum.any?(stages, fn
+        {:quant_quantize, st} -> st.mode != :mxfp4
+        _ -> false
+      end)
+
+    uses_std_dq? =
+      Enum.any?(stages, fn
+        {:quant_dequantize, st} -> st.mode != :mxfp4
+        _ -> false
+      end)
+
+    uses_std_qmm? =
+      Enum.any?(stages, fn
+        {:quant_matmul, st} -> st.mode != :mxfp4
+        _ -> false
+      end)
+
+    uses_std_gqmm? =
+      Enum.any?(stages, fn
+        {:gather_quant_matmul, st} -> st.mode != :mxfp4
+        _ -> false
+      end)
 
     uses_mx_q? = Enum.any?(stages, &match?({:quant_quantize, %{mode: :mxfp4}}, &1))
     uses_mx_dq? = Enum.any?(stages, &match?({:quant_dequantize, %{mode: :mxfp4}}, &1))

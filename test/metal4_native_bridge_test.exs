@@ -516,7 +516,10 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
     if info.device_name == "Apple M6" do
       assert info.apple11 == true
       assert info.gpu_core_count == 12
-      assert info.persistent_tg_128 >= 96 and rem(info.persistent_tg_128, info.gpu_core_count) == 0
+
+      assert info.persistent_tg_128 >= 96 and
+               rem(info.persistent_tg_128, info.gpu_core_count) == 0
+
       assert info.metal41_ok == true
     end
 

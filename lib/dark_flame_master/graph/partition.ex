@@ -789,10 +789,17 @@ defmodule DarkFlameMaster.Graph.Partition do
       :gather_quant_matmul ->
         {x_id, packed_id, scales_id, rhs_id, biases_id, lhs_id} =
           case {node.mode, node.x_mode, node.args} do
-            {:affine, :lhs_indexed, [xi, pi, si, ri, bi, li]} -> {xi, pi, si, ri, bi, li}
-            {mode, :lhs_indexed, [xi, pi, si, ri, li]} when mode in [:symmetric, :mxfp4] -> {xi, pi, si, ri, nil, li}
-            {:affine, _, [xi, pi, si, ri, bi]} -> {xi, pi, si, ri, bi, nil}
-            {mode, _, [xi, pi, si, ri]} when mode in [:symmetric, :mxfp4] -> {xi, pi, si, ri, nil, nil}
+            {:affine, :lhs_indexed, [xi, pi, si, ri, bi, li]} ->
+              {xi, pi, si, ri, bi, li}
+
+            {mode, :lhs_indexed, [xi, pi, si, ri, li]} when mode in [:symmetric, :mxfp4] ->
+              {xi, pi, si, ri, nil, li}
+
+            {:affine, _, [xi, pi, si, ri, bi]} ->
+              {xi, pi, si, ri, bi, nil}
+
+            {mode, _, [xi, pi, si, ri]} when mode in [:symmetric, :mxfp4] ->
+              {xi, pi, si, ri, nil, nil}
           end
 
         x_node = Map.fetch!(nodes, x_id)

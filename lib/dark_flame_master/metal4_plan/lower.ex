@@ -140,7 +140,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   defp lower_stage({:quant_matmul, st}, _all_nodes, _aliases, _input_slots) do
     cond do
       st.mode == :mxfp4 and st.bits == 4 and st.group_size == 32 and
-          st.type in @float_types and st.x_type == st.type and st.scale_type == {:u, 8} ->
+        st.type in @float_types and st.x_type == st.type and st.scale_type == {:u, 8} ->
         {:ops,
          [
            {:qmm_mxfp4,
@@ -158,8 +158,8 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
          ]}
 
       st.bits in [4, 8] and st.group_size in [32, 64, 128] and
-          st.mode in [:affine, :symmetric] and
-          st.type in @float_types and st.x_type == st.type and st.scale_type == st.type ->
+        st.mode in [:affine, :symmetric] and
+        st.type in @float_types and st.x_type == st.type and st.scale_type == st.type ->
         {:ops,
          [
            {:qmm,
@@ -202,7 +202,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
          ]}
 
       st.bits in [4, 8] and st.group_size in [32, 64, 128] and
-          st.mode in [:affine, :symmetric] and st.type in @float_types ->
+        st.mode in [:affine, :symmetric] and st.type in @float_types ->
         {:ops,
          [
            {:quant_dequant,

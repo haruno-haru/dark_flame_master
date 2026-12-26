@@ -436,9 +436,9 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
       ]
 
       params =
-        <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32,
-          u32!(k)::unsigned-little-32, 32::unsigned-little-32, 0::unsigned-little-32,
-          bool_u32(has_res?)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+        <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+          32::unsigned-little-32, 0::unsigned-little-32, bool_u32(has_res?)::unsigned-little-32,
+          0::unsigned-little-32, 0::unsigned-little-32>>
 
       if has_res? do
         [
@@ -761,12 +761,11 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
         persist_tgs = min(ctx.persistent_tg_128, total_tiles)
 
         params =
-          <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32,
-            u32!(k)::unsigned-little-32, u32!(out_dtype_code)::unsigned-little-32,
-            0::unsigned-little-32, u32!(batch)::unsigned-little-32,
-            u32!(m * k)::unsigned-little-32, u32!(k * n)::unsigned-little-32,
-            u32!(m * n)::unsigned-little-32, u32!(persist_tgs)::unsigned-little-32,
-            0::unsigned-little-32, 0::unsigned-little-32>>
+          <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(out_dtype_code)::unsigned-little-32, 0::unsigned-little-32,
+            u32!(batch)::unsigned-little-32, u32!(m * k)::unsigned-little-32,
+            u32!(k * n)::unsigned-little-32, u32!(m * n)::unsigned-little-32,
+            u32!(persist_tgs)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
 
         [
           pack_cmd(
@@ -804,12 +803,11 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
           end
 
         params =
-          <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32,
-            u32!(k)::unsigned-little-32, u32!(out_dtype_code)::unsigned-little-32,
-            bool_u32(has_res?)::unsigned-little-32, u32!(batch)::unsigned-little-32,
-            u32!(m * k)::unsigned-little-32, u32!(k * n)::unsigned-little-32,
-            u32!(m * n)::unsigned-little-32, 0::unsigned-little-32,
-            0::unsigned-little-32, 0::unsigned-little-32>>
+          <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(out_dtype_code)::unsigned-little-32, bool_u32(has_res?)::unsigned-little-32,
+            u32!(batch)::unsigned-little-32, u32!(m * k)::unsigned-little-32,
+            u32!(k * n)::unsigned-little-32, u32!(m * n)::unsigned-little-32,
+            0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
 
         if has_res? do
           [

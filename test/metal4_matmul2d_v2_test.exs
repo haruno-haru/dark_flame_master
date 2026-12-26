@@ -97,7 +97,10 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
 
     if violations > 0 do
       max_d = diff |> Nx.reduce_max() |> Nx.to_number()
-      flunk("fp mismatch: #{violations} elements exceeded tol (atol=#{atol}, rtol=#{rtol}, max_diff=#{max_d})")
+
+      flunk(
+        "fp mismatch: #{violations} elements exceeded tol (atol=#{atol}, rtol=#{rtol}, max_diff=#{max_d})"
+      )
     end
   end
 
@@ -299,7 +302,10 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
 
           a = rand_fp8(200, {b_cnt, m, k}, in_dt)
           b = rand_fp8(201, if(trans_b?, do: {b_cnt, n, k}, else: {b_cnt, k, n}), in_dt)
-          {res_f, _} = Nx.Random.normal(Nx.Random.key(202), 0.0, 0.5, shape: {b_cnt, m, n}, type: :f32)
+
+          {res_f, _} =
+            Nx.Random.normal(Nx.Random.key(202), 0.0, 0.5, shape: {b_cnt, m, n}, type: :f32)
+
           ref_base = ref_fp8_dot(a, b, out_dt, trans_b?)
           ref_res = Nx.add(ref_base, res_f)
 
@@ -398,7 +404,9 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
             ] do
           a = rand_s8(400 + m + n, {m, k})
           b = rand_s8(401 + m + n, if(trans_b?, do: {n, k}, else: {k, n}))
-          {res, _} = Nx.Random.randint(Nx.Random.key(402 + m), -1000, 1000, shape: {m, n}, type: {:s, 32})
+
+          {res, _} =
+            Nx.Random.randint(Nx.Random.key(402 + m), -1000, 1000, shape: {m, n}, type: {:s, 32})
 
           ref = ref_int8_dot(a, b, trans_b?)
           ref_res = Nx.add(ref, res)
@@ -426,7 +434,9 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
           assert plan_kernel_ids(bin_res) == [expected_kid]
 
           y_res = Dynamic.jit_apply(f_res, [a_g, b_g, res_g], device: :gpu)
-          assert Nx.reduce_max(Nx.abs(Nx.subtract(to_host(y_res), ref_res))) |> Nx.to_number() == 0
+
+          assert Nx.reduce_max(Nx.abs(Nx.subtract(to_host(y_res), ref_res))) |> Nx.to_number() ==
+                   0
 
           f_inpl =
             DarkFlameMaster.compile(
@@ -437,7 +447,9 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
             )
 
           y_inpl = f_inpl.(a_g, b_g, Nx.donatable(to_gpu(res)))
-          assert Nx.reduce_max(Nx.abs(Nx.subtract(to_host(y_inpl), ref_res))) |> Nx.to_number() == 0
+
+          assert Nx.reduce_max(Nx.abs(Nx.subtract(to_host(y_inpl), ref_res))) |> Nx.to_number() ==
+                   0
         end
 
         # Batched 3D NT & NN
@@ -489,7 +501,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
           w4_vals
           |> List.flatten()
           |> Enum.chunk_every(2)
-          |> Enum.map(fn [v0, v1] -> <<((v0 &&& 0xF) ||| ((v1 &&& 0xF) <<< 4))::unsigned-8>> end)
+          |> Enum.map(fn [v0, v1] -> <<(v0 &&& 0xF) ||| (v1 &&& 0xF) <<< 4::unsigned-8>> end)
           |> IO.iodata_to_binary()
 
         # W2: signed 2-bit two's complement in [-2, 1], 4 elements/byte (LSB pair first)
@@ -505,9 +517,9 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
           |> Enum.map(fn [v0, v1, v2, v3] ->
             byte =
               (v0 &&& 0x3) |||
-                ((v1 &&& 0x3) <<< 2) |||
-                ((v2 &&& 0x3) <<< 4) |||
-                ((v3 &&& 0x3) <<< 6)
+                (v1 &&& 0x3) <<< 2 |||
+                (v2 &&& 0x3) <<< 4 |||
+                (v3 &&& 0x3) <<< 6
 
             <<byte::unsigned-8>>
           end)
@@ -522,8 +534,8 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
           params =
             <<m::unsigned-little-32, n::unsigned-little-32, k::unsigned-little-32,
               3::unsigned-little-32, 0::unsigned-little-32, 1::unsigned-little-32,
-              (m * k)::unsigned-little-32, byte_size(w_bin)::unsigned-little-32,
-              (m * n)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+              m * k::unsigned-little-32, byte_size(w_bin)::unsigned-little-32,
+              m * n::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
               0::unsigned-little-32>>
 
           args = [
@@ -556,7 +568,9 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
             NIF.gpu_exec_metal4(gpu_ctx, plan_bin, [a_bin, w_bin], [o_bytes], 0, :host)
 
           got = Nx.from_binary(out_bin, {:s, 32}) |> Nx.reshape({m, n})
-          ref = Nx.dot(Nx.tensor(a_list, type: {:s, 32}), [1], Nx.tensor(w_vals, type: {:s, 32}), [1])
+
+          ref =
+            Nx.dot(Nx.tensor(a_list, type: {:s, 32}), [1], Nx.tensor(w_vals, type: {:s, 32}), [1])
 
           assert Nx.reduce_max(Nx.abs(Nx.subtract(got, ref))) |> Nx.to_number() == 0,
                  "subbyte kernel #{kid} mismatch"

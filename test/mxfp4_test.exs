@@ -68,7 +68,11 @@ defmodule DarkFlameMaster.Mxfp4Test do
     # Nibbles 0..7 in word0, 8..15 in word1, repeated in word2, word3 (32 elements = 1 group)
     w0 = 0x76543210
     w1 = 0xFEDCBA98
-    row_bin = <<w0::unsigned-little-32, w1::unsigned-little-32, w0::unsigned-little-32, w1::unsigned-little-32>>
+
+    row_bin =
+      <<w0::unsigned-little-32, w1::unsigned-little-32, w0::unsigned-little-32,
+        w1::unsigned-little-32>>
+
     packed_bin = :binary.copy(row_bin, 256)
     packed = Nx.from_binary(packed_bin, {:u, 32}) |> Nx.reshape({256, 4})
     scales = Nx.iota({256, 1}, type: {:u, 8})
@@ -79,7 +83,7 @@ defmodule DarkFlameMaster.Mxfp4Test do
   defp exact_mxfp4_f32_bits(nib, 255) when nib in 0..15, do: :nan
 
   defp exact_mxfp4_f32_bits(nib, sc) when nib in 0..15 and sc in 0..254 do
-    sign = (nib >>> 3) &&& 1
+    sign = nib >>> 3 &&& 1
     mag = nib &&& 7
 
     if mag == 0 do
@@ -110,18 +114,18 @@ defmodule DarkFlameMaster.Mxfp4Test do
       cond do
         biased >= 255 ->
           # Overflow to +-Inf
-          (sign <<< 31) ||| (0xFF <<< 23)
+          sign <<< 31 ||| 0xFF <<< 23
 
         biased >= 1 ->
           # Normal IEEE-754 f32
-          (sign <<< 31) ||| (biased <<< 23) ||| (mant_bit <<< 22)
+          sign <<< 31 ||| biased <<< 23 ||| mant_bit <<< 22
 
         true ->
           # Subnormal IEEE-754 f32: value = (2 + mant_bit) * 2^(exp_unbiased - 1)
           # Unit of subnormal is 2^-149; shift = (exp_unbiased - 1) - (-149) = exp_unbiased + 148
           shift = exp_unbiased + 148
           mant_sub = if shift >= 0, do: (2 + mant_bit) <<< shift, else: 0
-          (sign <<< 31) ||| mant_sub
+          sign <<< 31 ||| mant_sub
       end
     end
   end
@@ -184,8 +188,8 @@ defmodule DarkFlameMaster.Mxfp4Test do
         sign_zero =
           case dtype do
             :f32 -> exp_f32 &&& 0x80000000
-            :bf16 -> (exp_f32 >>> 16) &&& 0x8000
-            :f16 -> (exp_f32 >>> 16) &&& 0x8000
+            :bf16 -> exp_f32 >>> 16 &&& 0x8000
+            :f16 -> exp_f32 >>> 16 &&& 0x8000
           end
 
         got == sign_zero
@@ -284,18 +288,74 @@ defmodule DarkFlameMaster.Mxfp4Test do
       # Tie-to-even: 0.25->0.0, 0.75->1.0, 1.25->1.0, 1.75->2.0, 2.5->2.0, 3.5->4.0, 5.0->4.0
       g0 =
         [
-          0.0, 0.25, 0.26, 0.74, 0.75, 1.25, 1.26, 1.75,
-          2.5, 2.51, 3.5, 5.0, 5.01, 6.0, -0.25, -0.75,
-          -1.25, -1.75, -2.5, -3.5, -5.0, -6.0, 0.5, 1.0,
-          1.5, 2.0, 3.0, 4.0, -0.5, -1.5, -3.0, -4.0
+          0.0,
+          0.25,
+          0.26,
+          0.74,
+          0.75,
+          1.25,
+          1.26,
+          1.75,
+          2.5,
+          2.51,
+          3.5,
+          5.0,
+          5.01,
+          6.0,
+          -0.25,
+          -0.75,
+          -1.25,
+          -1.75,
+          -2.5,
+          -3.5,
+          -5.0,
+          -6.0,
+          0.5,
+          1.0,
+          1.5,
+          2.0,
+          3.0,
+          4.0,
+          -0.5,
+          -1.5,
+          -3.0,
+          -4.0
         ]
 
       expected_g0 =
         [
-          0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.5, 2.0,
-          2.0, 3.0, 4.0, 4.0, 6.0, 6.0, 0.0, -1.0,
-          -1.0, -2.0, -2.0, -4.0, -4.0, -6.0, 0.5, 1.0,
-          1.5, 2.0, 3.0, 4.0, -0.5, -1.5, -3.0, -4.0
+          0.0,
+          0.0,
+          0.5,
+          0.5,
+          1.0,
+          1.0,
+          1.5,
+          2.0,
+          2.0,
+          3.0,
+          4.0,
+          4.0,
+          6.0,
+          6.0,
+          0.0,
+          -1.0,
+          -1.0,
+          -2.0,
+          -2.0,
+          -4.0,
+          -4.0,
+          -6.0,
+          0.5,
+          1.0,
+          1.5,
+          2.0,
+          3.0,
+          4.0,
+          -0.5,
+          -1.5,
+          -3.0,
+          -4.0
         ]
 
       # Group 1: all zeros -> sc=0, dequant all 0.0
@@ -320,15 +380,19 @@ defmodule DarkFlameMaster.Mxfp4Test do
 
       # CPU Mojo quantize must match Pure-Nx bit-for-bit
       qw_cpu = Dynamic.jit_apply(&Mxfp4Ops.quant_mxfp4/1, [to_device(w, :cpu)], device: :cpu)
+
       assert Nx.to_flat_list(Nx.backend_copy(qw_cpu.scales, Nx.BinaryBackend)) ==
                Nx.to_flat_list(qw_ref.scales)
+
       assert Nx.to_flat_list(Nx.backend_copy(qw_cpu.packed, Nx.BinaryBackend)) ==
                Nx.to_flat_list(qw_ref.packed)
 
       if gpu_available?() do
         qw_gpu = Dynamic.jit_apply(&Mxfp4Ops.quant_mxfp4/1, [to_device(w, :gpu)], device: :gpu)
+
         assert Nx.to_flat_list(Nx.backend_copy(qw_gpu.scales, Nx.BinaryBackend)) ==
                  Nx.to_flat_list(qw_ref.scales)
+
         assert Nx.to_flat_list(Nx.backend_copy(qw_gpu.packed, Nx.BinaryBackend)) ==
                  Nx.to_flat_list(qw_ref.packed)
       end
@@ -433,13 +497,29 @@ defmodule DarkFlameMaster.Mxfp4Test do
         )
 
       # Apple11: M<=4 -> GEMV (223), M=5..7 -> Safe Split-Scale NAX (229), M>=8 -> HW tensor_blockwise (236)
-      for {m, expected_kid} <- [{1, 223}, {4, 223}, {5, 229}, {7, 229}, {8, 236}, {64, 236}, {128, 236}] do
+      for {m, expected_kid} <- [
+            {1, 223},
+            {4, 223},
+            {5, 229},
+            {7, 229},
+            {8, 236},
+            {64, 236},
+            {128, 236}
+          ] do
         {:ok, bin, _} = Metal4Plan.encode(plan_a11, {m})
         assert plan_kernel_ids(bin) == [expected_kid], "apple11 M=#{m}"
       end
 
       # Apple10: M<=4 -> GEMV (223), M=5..127 -> Safe Split-Scale NAX (229), M>=128 -> HW tensor_blockwise (236)
-      for {m, expected_kid} <- [{1, 223}, {4, 223}, {8, 229}, {64, 229}, {127, 229}, {128, 236}, {256, 236}] do
+      for {m, expected_kid} <- [
+            {1, 223},
+            {4, 223},
+            {8, 229},
+            {64, 229},
+            {127, 229},
+            {128, 236},
+            {256, 236}
+          ] do
         {:ok, bin, _} = Metal4Plan.encode(plan_a10, {m})
         assert plan_kernel_ids(bin) == [expected_kid], "apple10 M=#{m}"
       end
@@ -476,7 +556,13 @@ defmodule DarkFlameMaster.Mxfp4Test do
       if metal4_available?() and Map.get(GPU.metal4_bridge_info(), :metal41_ok, false) do
         {atol, rtol} = dtype_tols(:f16)
 
-        for {m, n, k} <- [{8, 64, 64}, {16, 70, 128}, {64, 96, 128}, {128, 80, 128}, {256, 70, 256}] do
+        for {m, n, k} <- [
+              {8, 64, 64},
+              {16, 70, 128},
+              {64, 96, 128},
+              {128, 80, 128},
+              {256, 70, 256}
+            ] do
           w = rand_tensor(500 + m, {n, k}, :f16)
           qw = Quantization.quantize(w, mode: :mxfp4)
           x = rand_tensor(501 + m, {m, k}, :f16)
@@ -563,7 +649,8 @@ defmodule DarkFlameMaster.Mxfp4Test do
     end
 
     test "residual add and in-place donated residual work for GEMV (M<=4) and NAX (M>4)" do
-      for dtype <- [:bf16, :f16, :f32], {m, n, k} <- [{1, 64, 128}, {4, 70, 128}, {16, 70, 128}, {70, 80, 64}] do
+      for dtype <- [:bf16, :f16, :f32],
+          {m, n, k} <- [{1, 64, 128}, {4, 70, 128}, {16, 70, 128}, {70, 80, 64}] do
         {atol, rtol} = dtype_tols(dtype)
         w = rand_tensor(300 + m, {n, k}, dtype)
         qw = Quantization.quantize(w, mode: :mxfp4)
@@ -620,18 +707,21 @@ defmodule DarkFlameMaster.Mxfp4Test do
       # Pack nibbles: group 0 has {1,2,3,9,10,11,0,1} repeating; group 1 has {2,10,1,9,3,11,0,2}
       w_g0 = 0x10BA9321
       w_g1 = 0x20B391A2
+
       row_bin =
         <<w_g0::unsigned-little-32, w_g0::unsigned-little-32, w_g0::unsigned-little-32,
           w_g0::unsigned-little-32, w_g1::unsigned-little-32, w_g1::unsigned-little-32,
           w_g1::unsigned-little-32, w_g1::unsigned-little-32>>
 
       packed = Nx.from_binary(:binary.copy(row_bin, n), {:u, 32}) |> Nx.reshape({n, 8})
+
       # Put extreme_scales in group 0 and normal scale 127 in group 1 so NAX mixes extreme + normal K-tiles
       scales_list = Enum.flat_map(extreme_scales, fn sc -> [sc, 127] end)
       scales = Nx.tensor(scales_list, type: {:u, 8}) |> Nx.reshape({n, 2})
 
       for dtype <- [:bf16, :f16, :f32], m <- [1, 4, 16, 64] do
         qw = Quantization.new(packed, scales, nil, mode: :mxfp4, type: dtype)
+
         # Keep x tiny so sc=240, 241, 254 products remain well-defined; zero-out extreme cols only where overflow is expected
         # Specifically: x = 2^-10 (~9.76e-4) is exact in f16/bf16/f32.
         # For f16: output saturates to +-Inf at > 65504 (sc >= 141 with x=2^-10: 2^14 * 2^-10 = 16 -> FINITE!).
