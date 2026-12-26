@@ -1079,6 +1079,19 @@ defmodule DarkFlameMaster.Qwen4ParitySmokeTest do
 
               assert tree_res.spec_layer_alloc_delta == 0
 
+              # 2b. Three-part pipelined draft_ahead mode (M=12, 0 GPU allocs)
+              {ahead_res, eng} =
+                Qwen4.generate(eng, prompt, gen_n,
+                  speculative_mode: :draft_ahead,
+                  draft_len: 6,
+                  tree_nodes: 12
+                )
+
+              assert ahead_res.token_ids == ref_tokens,
+                     "#{label} draft_ahead diverged: got=#{inspect(ahead_res.token_ids)} vs ref=#{inspect(ref_tokens)}"
+
+              assert ahead_res.spec_layer_alloc_delta == 0
+
               # 3. Adversarial branching tree drafter exercising multi-token partial accepts,
               # sibling rejections, and zero-copy rollback along non-contiguous node indices
               ref_tuple = List.to_tuple(ref_tokens)

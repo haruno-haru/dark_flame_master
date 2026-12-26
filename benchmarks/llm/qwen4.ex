@@ -26,7 +26,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     TieredTable
   }
 
-  alias DarkFlameMaster.Speculative.{PromptLookup, VerifyTree}
+  alias DarkFlameMaster.Speculative.{
+    DraftAhead,
+    NeuralDrafter,
+    PromptLookup,
+    VerifyBudget,
+    VerifyTree
+  }
 
   @default_repo_id "mlx-community/Qwen4-35B-A3B-4bit-text"
   @default_gpu_memory_limit 36_000_000_000
@@ -4928,10 +4934,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   @doc """
-  Executes one end-to-end speculative tree verify + lossless greedy accept + zero-copy
-  commit step on `tree` starting at `pos_int`.
+  Launches batched GPU tree verification asynchronously (without syncing) for `tree`
+  starting at `pos_int`, returning a pending handle that can be completed with
+  `await_speculative_verify/1` and committed via `commit_speculative_verify/3`.
   """
-  def run_speculative_step(engine, %VerifyTree{} = tree, pos_int, caches, spec_tapes) do
+  def launch_speculative_verify(engine, %VerifyTree{} = tree, pos_int, caches, spec_tapes) do
     m = spec_tapes.m
     cfg = engine.model.config
 
@@ -4989,43 +4996,94 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         engine.model.lm_head
       )
 
-    {:ok, mv1} = GPU.memory_info()
-    verify_alloc_delta = mv1.alloc_seq - mv0.alloc_seq
+    # Defer mv1 read to await_speculative_verify/1 so launch_speculative_verify/5
+    # does not serialize behind stream 0 before Part 2 draft-ahead executes.
+    %{
+      engine: engine,
+      sp: sp,
+      backend: backend,
+      tree: tree,
+      m: m,
+      pos_int: pos_int,
+      ids_gpu: ids_gpu,
+      pos_and_depths_gpu: pos_and_depths_gpu,
+      caches_ver: caches_ver,
+      tapes_ver: tapes_ver,
+      target_toks_gpu: target_toks_gpu,
+      mv0_alloc_seq: mv0.alloc_seq
+    }
+  end
 
+  @doc """
+  Reads target next-token predictions from an in-flight `launch_speculative_verify/5`
+  handle.
+  """
+  def await_speculative_verify(%{target_toks_gpu: target_toks_gpu, tree: tree} = pending) do
     target_next_tokens = read_tensor_flat_list_unpinned!(target_toks_gpu)
-    greedy = Speculative.verify_greedy(tree, Enum.take(target_next_tokens, tree.size))
+    {:ok, mv1} = GPU.memory_info()
 
-    accept_path = greedy.accept_path
+    %{
+      next_tokens: Enum.take(target_next_tokens, tree.size),
+      alloc_delta: mv1.alloc_seq - pending.mv0_alloc_seq
+    }
+  end
+
+  @doc """
+  Commits `accept_path` in place across all Qwen4 KV, GDN, conv1d, and PLE states
+  from a completed `launch_speculative_verify/5` handle.
+  """
+  def commit_speculative_verify(pending, accept_path, accepted_tokens_host) do
     accept_len = length(accept_path)
-    accepted_tokens_host = VerifyTree.path_tokens(tree, accept_path)
-    padded_path = accept_path ++ List.duplicate(0, m - accept_len)
+    padded_path = accept_path ++ List.duplicate(0, pending.m - accept_len)
 
     path_with_len_gpu =
-      Nx.tensor([accept_len | padded_path], type: :s32) |> Nx.backend_transfer(backend)
+      Nx.tensor([accept_len | padded_path], type: :s32) |> Nx.backend_transfer(pending.backend)
 
     {:ok, mc0} = GPU.memory_info()
 
     caches_committed =
       run_commit_layers(
-        engine,
-        sp,
-        ids_gpu,
-        pos_and_depths_gpu,
+        pending.engine,
+        pending.sp,
+        pending.ids_gpu,
+        pending.pos_and_depths_gpu,
         path_with_len_gpu,
-        caches_ver,
-        tapes_ver,
+        pending.caches_ver,
+        pending.tapes_ver,
         accepted_tokens_host
       )
 
     {:ok, mc1} = GPU.memory_info()
     commit_alloc_delta = mc1.alloc_seq - mc0.alloc_seq
 
-    tapes_next = %{tapes_ver | target_toks_buf: target_toks_gpu}
+    tapes_next = %{pending.tapes_ver | target_toks_buf: pending.target_toks_gpu}
 
     caches_next =
-      Map.merge(caches_committed, %{pos: pos_int + accept_len, max_seq: engine.max_seq})
+      Map.merge(caches_committed, %{
+        pos: pending.pos_int + accept_len,
+        max_seq: pending.engine.max_seq
+      })
 
-    {greedy, caches_next, tapes_next, engine, verify_alloc_delta + commit_alloc_delta}
+    {caches_next, tapes_next, pending.engine, commit_alloc_delta}
+  end
+
+  @doc """
+  Executes one end-to-end speculative tree verify + lossless greedy accept + zero-copy
+  commit step on `tree` starting at `pos_int`.
+  """
+  def run_speculative_step(engine, %VerifyTree{} = tree, pos_int, caches, spec_tapes) do
+    pending = launch_speculative_verify(engine, tree, pos_int, caches, spec_tapes)
+
+    %{next_tokens: next_tokens, alloc_delta: verify_alloc_delta} =
+      await_speculative_verify(pending)
+
+    greedy = Speculative.verify_greedy(tree, next_tokens)
+    accepted_tokens_host = VerifyTree.path_tokens(tree, greedy.accept_path)
+
+    {caches_next, tapes_next, engine_next, commit_alloc_delta} =
+      commit_speculative_verify(pending, greedy.accept_path, accepted_tokens_host)
+
+    {greedy, caches_next, tapes_next, engine_next, verify_alloc_delta + commit_alloc_delta}
   end
 
   ## Prefill, Decode, Teacher-Forced Probes & Generation
@@ -6028,6 +6086,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     draft_len = Keyword.get(opts, :draft_len, 7)
     tree_nodes = Keyword.get(opts, :tree_nodes, 12)
     custom_drafter = Keyword.get(opts, :speculative_drafter)
+    verify_budget = Keyword.get(opts, :verify_budget)
+    draft_ahead_opts = Keyword.get(opts, :draft_ahead_opts, [])
 
     unless sync_mode in [:streaming, :pipelined, :batch] do
       raise ArgumentError,
@@ -6039,9 +6099,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             "invalid :prefill_mode #{inspect(prefill_mode)}; expected :oneshot or :split_last"
     end
 
-    unless speculative_mode in [:none, :prompt_lookup, :tree_lookup] do
+    unless speculative_mode in [:none, :prompt_lookup, :tree_lookup, :draft_ahead] do
       raise ArgumentError,
-            "invalid :speculative_mode #{inspect(speculative_mode)}; expected :none, :prompt_lookup, or :tree_lookup"
+            "invalid :speculative_mode #{inspect(speculative_mode)}; expected :none, :prompt_lookup, :tree_lookup, or :draft_ahead"
     end
 
     unless is_integer(draft_len) and draft_len >= 1 and draft_len <= 15 do
@@ -6199,7 +6259,97 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     ple_offload? = Map.get(engine.model, :ple_offload, false) == true
 
-    if speculative_mode != :none and decode_steps > 0 do
+    cond do
+      speculative_mode == :draft_ahead and decode_steps > 0 ->
+        pos_gpu_by_pos = Map.new(pos_pairs)
+
+        drafter_pair =
+          case custom_drafter do
+            {mod, state} when is_atom(mod) ->
+              {mod, state}
+
+            nil ->
+              NeuralDrafter.from_prompt_lookup(prompt_ids,
+                mode: :tree,
+                draft_ahead_branches: Keyword.get(draft_ahead_opts, :draft_ahead_branches, 1)
+              )
+
+            other ->
+              raise ArgumentError,
+                    "speculative_mode: :draft_ahead requires :speculative_drafter as {mod, state} or nil, got #{inspect(other)}"
+          end
+
+        budget =
+          verify_budget ||
+            VerifyBudget.new(
+              alpha: 0.75,
+              max_draft_len: min(draft_len, spec_m - 1),
+              probe_interval: 16
+            )
+
+        session =
+          DraftAhead.new(
+            drafter_pair,
+            Keyword.merge(
+              [budget: budget, max_nodes: spec_m, mode: :greedy, draft_ahead?: true],
+              draft_ahead_opts
+            )
+          )
+
+        {emitted_ids, final_session, engine_final} =
+          run_draft_ahead_generate_loop(
+            engine,
+            session,
+            spec_m,
+            first_id,
+            prompt_len,
+            decode_steps,
+            caches,
+            spec_tapes,
+            pos_gpu_by_pos,
+            backend
+          )
+
+        :ok = GPU.sync()
+        t_dec_1 = System.monotonic_time(:microsecond)
+        {:ok, mem_after_dec} = GPU.memory_info()
+        decode_ms = (t_dec_1 - t_dec_0) / 1000.0
+        st = final_session.stats
+        total_steps = st.spec_steps + st.fallback_steps
+
+        {%{
+           prompt_len: prompt_len,
+           gen_tokens: gen_tokens,
+           decode_steps: decode_steps,
+           prefill_ms: prefill_ms,
+           prefill_tok_s: prompt_len / (prefill_ms / 1000.0),
+           decode_ms: decode_ms,
+           decode_tok_s:
+             if(decode_steps > 0 and decode_ms > 0.0,
+               do: decode_steps / (decode_ms / 1000.0),
+               else: 0.0
+             ),
+           decode_alloc_delta: mem_after_dec.alloc_seq - mem_before_dec.alloc_seq,
+           speculative_mode: :draft_ahead,
+           spec_steps: st.spec_steps,
+           fallback_decode_steps: st.fallback_steps,
+           total_steps: total_steps,
+           avg_accepted: decode_steps / max(total_steps, 1),
+           spec_avg_accepted:
+             if(st.spec_steps > 0, do: st.spec_emitted / st.spec_steps, else: 0.0),
+           accept_rate:
+             if(st.proposed_depth > 0, do: st.accepted_drafts / st.proposed_depth, else: 0.0),
+           ms_per_step: decode_ms / max(total_steps, 1),
+           spec_layer_alloc_delta: st.alloc_delta_total,
+           draft_ahead_attempts: st.draft_ahead_attempts,
+           draft_ahead_hits: st.draft_ahead_hits,
+           draft_ahead_misses: st.draft_ahead_misses,
+           budget_disabled_steps: st.budget_disabled_steps,
+           budget_probe_steps: st.budget_probe_steps,
+           token_ids: [first_id | emitted_ids]
+         }, engine_final}
+
+      speculative_mode != :none and decode_steps > 0 ->
       pos_gpu_by_pos = Map.new(pos_pairs)
 
       {rev_ids, spec_stats, engine} =
@@ -6267,7 +6417,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
          spec_layer_alloc_delta: spec_stats.spec_layer_alloc_delta,
          token_ids: Enum.reverse(rev_ids)
        }, engine}
-    else
+
+      true ->
       {rev_ids, _caches_final} =
         cond do
           decode_steps == 0 ->
@@ -6360,6 +6511,144 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
          token_ids: Enum.reverse(rev_ids)
        }, engine}
     end
+  end
+
+  defp run_draft_ahead_generate_loop(
+         engine,
+         session,
+         spec_m,
+         first_id,
+         prompt_len,
+         decode_steps,
+         caches,
+         spec_tapes,
+         pos_gpu_by_pos,
+         backend
+       ) do
+    cfg = engine.model.config
+
+    target = %{
+      launch_verify: fn state, tree ->
+        pending =
+          launch_speculative_verify(
+            state.engine,
+            tree,
+            state.pos_int,
+            state.caches,
+            state.tapes
+          )
+
+        {pending, Map.put(state, :pending, pending)}
+      end,
+      await_verify: fn pending ->
+        await_speculative_verify(pending)
+      end,
+      commit_path: fn state, accept_path, accepted_tokens ->
+        {caches_next, tapes_next, engine_next, commit_alloc_delta} =
+          commit_speculative_verify(state.pending, accept_path, accepted_tokens)
+
+        next_state = %{
+          state
+          | engine: engine_next,
+            caches: caches_next,
+            tapes: tapes_next,
+            pos_int: caches_next.pos,
+            pending: nil
+        }
+
+        {:ok, next_state, commit_alloc_delta}
+      end,
+      decode_one: fn state, tok_id ->
+        t_gpu = Nx.tensor(tok_id, type: :s64) |> Nx.backend_transfer(backend)
+
+        p_gpu =
+          Map.get(pos_gpu_by_pos, state.pos_int) ||
+            Nx.tensor(state.pos_int, type: :s64) |> Nx.backend_transfer(backend)
+
+        {next_tok_gpu, caches_next} =
+          do_run_decode_step(state.engine, t_gpu, p_gpu, state.pos_int, state.caches, false, [
+            tok_id
+          ])
+
+        next_id = Nx.to_number(next_tok_gpu)
+
+        {%{next_token: next_id, alloc_delta: 0},
+         %{state | caches: caches_next, pos_int: state.pos_int + 1}}
+      end
+    }
+
+    init_state = %{
+      engine: engine,
+      caches: caches,
+      tapes: spec_tapes,
+      pos_int: prompt_len,
+      pending: nil
+    }
+
+    do_draft_ahead_qwen4_loop(
+      session,
+      target,
+      init_state,
+      first_id,
+      decode_steps,
+      spec_m,
+      cfg.indexer_budget,
+      []
+    )
+  end
+
+  defp do_draft_ahead_qwen4_loop(
+         session,
+         _target,
+         state,
+         _root,
+         remaining,
+         _spec_m,
+         _indexer_budget,
+         rev_emitted
+       )
+       when remaining <= 0 do
+    {Enum.reverse(rev_emitted), session, state.engine}
+  end
+
+  defp do_draft_ahead_qwen4_loop(
+         session,
+         target,
+         state,
+         root_tok,
+         remaining,
+         spec_m,
+         indexer_budget,
+         rev_emitted
+       ) do
+    can_verify? =
+      remaining >= 2 and state.pos_int + spec_m <= state.caches.max_seq and
+        state.pos_int + spec_m <= indexer_budget
+
+    step_opts =
+      if can_verify? do
+        [remaining: remaining]
+      else
+        # Force single-token decode cleanly once crossing sparse indexer_budget or cache tail.
+        [remaining: 1]
+      end
+
+    {step_res, next_session, next_state} =
+      DraftAhead.step(session, target, state, root_tok, step_opts)
+
+    emitted = Enum.take(step_res.committed_tokens, remaining)
+    n_emitted = length(emitted)
+
+    do_draft_ahead_qwen4_loop(
+      next_session,
+      target,
+      next_state,
+      step_res.bonus_token,
+      remaining - n_emitted,
+      spec_m,
+      indexer_budget,
+      Enum.reverse(emitted) ++ rev_emitted
+    )
   end
 
   defp run_speculative_generate_loop(

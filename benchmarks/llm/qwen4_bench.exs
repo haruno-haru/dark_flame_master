@@ -475,10 +475,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
   defp resolve_speculative_mode!("none"), do: :none
   defp resolve_speculative_mode!("prompt_lookup"), do: :prompt_lookup
   defp resolve_speculative_mode!("tree_lookup"), do: :tree_lookup
+  defp resolve_speculative_mode!("draft_ahead"), do: :draft_ahead
 
   defp resolve_speculative_mode!(other) do
     raise ArgumentError,
-          "--speculative-mode must be none, prompt_lookup, or tree_lookup, got #{inspect(other)}"
+          "--speculative-mode must be none, prompt_lookup, tree_lookup, or draft_ahead, got #{inspect(other)}"
   end
 
   @parity_probe_keys [
