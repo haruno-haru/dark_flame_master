@@ -30,21 +30,9 @@ static void dfm_qmm_nax_impl(
     uint tiles_m = (M + uint(BM) - 1u) / uint(BM);
     uint tiles_n = (N + uint(BN) - 1u) / uint(BN);
     if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
-    uint tm = tgid.y;
-    uint tn = tgid.x;
-    if (tiles_m > 1u && tiles_n > 1u) {
-        constexpr uint SWIZ = 8u;
-        uint lin = tgid.y * tiles_n + tgid.x;
-        uint chunk_size = tiles_m * SWIZ;
-        uint chunk_id = lin / chunk_size;
-        uint rem = lin % chunk_size;
-        uint n_base = chunk_id * SWIZ;
-        uint cur_swiz = min(SWIZ, tiles_n - n_base);
-        tm = rem / cur_swiz;
-        tn = n_base + (rem % cur_swiz);
-    }
-    uint m0 = tm * uint(BM);
-    uint n0 = tn * uint(BN);
+    uint2 swiz = dfm_swizzle_tile_2d(tgid, tiles_m, tiles_n, uint(BM));
+    uint m0 = swiz.y * uint(BM);
+    uint n0 = swiz.x * uint(BN);
     if (m0 >= M || n0 >= N) return;
 
     uint epilogue = INPLACE ? 2u : p.epilogue;
@@ -1016,22 +1004,10 @@ static void dfm_qmm_w4_staged64_impl(
     uint tiles_m = (uint(M) + 63u) >> 6;
     uint tiles_n = (uint(N) + 63u) >> 6;
     if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
-    uint tm = tgid.y;
-    uint tn = tgid.x;
-    if (tiles_m > 1u && tiles_n > 1u) {
-        constexpr uint BAND = 8u;
-        uint lin = tgid.y * tiles_n + tgid.x;
-        uint chunk = tiles_m * BAND;
-        uint cid = lin / chunk;
-        uint rem = lin % chunk;
-        uint n_base = cid * BAND;
-        uint cw = min(BAND, tiles_n - n_base);
-        tm = rem / cw;
-        tn = n_base + (rem % cw);
-    }
+    uint2 swiz = dfm_swizzle_tile_2d(tgid, tiles_m, tiles_n, uint(BM));
 
-    int m0 = int(tm) * BM;
-    int n0 = int(tn) * BN;
+    int m0 = int(swiz.y) * BM;
+    int n0 = int(swiz.x) * BN;
     if (m0 >= M || n0 >= N) return;
 
     int tile_rows = min(BM, M - m0);

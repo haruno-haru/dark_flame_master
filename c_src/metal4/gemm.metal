@@ -22,21 +22,9 @@ static void dfm_gemm_nax_impl(
     uint tiles_m = (M + uint(BM) - 1u) / uint(BM);
     uint tiles_n = (N + uint(BN) - 1u) / uint(BN);
     if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
-    uint tm = tgid.y;
-    uint tn = tgid.x;
-    if (tiles_m > 1u && tiles_n > 1u) {
-        constexpr uint SWIZ = 8u;
-        uint lin = tgid.y * tiles_n + tgid.x;
-        uint chunk_size = tiles_m * SWIZ;
-        uint chunk_id = lin / chunk_size;
-        uint rem = lin % chunk_size;
-        uint n_base = chunk_id * SWIZ;
-        uint cur_swiz = min(SWIZ, tiles_n - n_base);
-        tm = rem / cur_swiz;
-        tn = n_base + (rem % cur_swiz);
-    }
-    uint m0 = tm * uint(BM);
-    uint n0 = tn * uint(BN);
+    uint2 swiz = dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, uint(BM));
+    uint m0 = swiz.y * uint(BM);
+    uint n0 = swiz.x * uint(BN);
     if (m0 >= M || n0 >= N) return;
 
     const device T *Ab = A + ulong(batch) * p.a_batch_stride;
@@ -572,21 +560,9 @@ kernel void dfm_m4_bf16_gemm_f32(
     uint tiles_n = (N + 31u) / 32u;
     if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
 
-    uint tm = tgid.y;
-    uint tn = tgid.x;
-    if (tiles_m > 1u && tiles_n > 1u) {
-        constexpr uint SWIZ = 8u;
-        uint lin = tgid.y * tiles_n + tgid.x;
-        uint chunk_size = tiles_m * SWIZ;
-        uint chunk_id = lin / chunk_size;
-        uint rem = lin % chunk_size;
-        uint n_base = chunk_id * SWIZ;
-        uint cur_swiz = min(SWIZ, tiles_n - n_base);
-        tm = rem / cur_swiz;
-        tn = n_base + (rem % cur_swiz);
-    }
-    uint m0 = tm * 32u;
-    uint n0 = tn * 32u;
+    uint2 swiz = dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, 32u);
+    uint m0 = swiz.y * 32u;
+    uint n0 = swiz.x * 32u;
     if (m0 >= M || n0 >= N) return;
 
     bool x_is_f32 = (p.flags & 1u) != 0u;

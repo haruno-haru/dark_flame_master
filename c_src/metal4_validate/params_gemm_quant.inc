@@ -84,7 +84,10 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
                 }
                 uint64_t gx_need = dfm_m4_ceil_div_u64(p.N, 64u);
                 uint64_t gy_need = dfm_m4_ceil_div_u64(p.M, 64u);
-                if (cmd->grid[0] != gx_need || cmd->grid[1] != gy_need || cmd->grid[2] != 1u) {
+                uint64_t prod_tiles = 0u;
+                if (!dfm_m4_mul_u64(gy_need, gx_need, &prod_tiles) ||
+                    prod_tiles > UINT32_MAX || gy_need > UINT32_MAX / 8u ||
+                    cmd->grid[0] != gx_need || cmd->grid[1] != gy_need || cmd->grid[2] != 1u) {
                     return DFM_M4_E_BOUNDS;
                 }
                 if ((rargs[0].abs_offset & 7u) != 0u || (rargs[5].abs_offset & 7u) != 0u) {

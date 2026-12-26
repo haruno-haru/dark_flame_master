@@ -958,4 +958,46 @@ static inline float dfm_rope_pos_f32(long base_pos, ulong delta_nonneg, float ro
     return pos_f * rope_scale;
 }
 
+/*
+ * L2/SLC tile coordinate swizzle returning (tn, tm) in [0, tiles_n) x [0, tiles_m).
+ * Uses hardware-order (column-major TG dispatch on Apple GPUs) 16x8 2D super-tiles
+ * when tiles_m * bm >= 2048 to bound both A and B working sets in small SLCs, and
+ * keeps 1D N-band (width 8) swizzling for smaller M.
+ * Caller guarantees tgid.x < tiles_n, tgid.y < tiles_m, tiles_m * tiles_n <= UINT32_MAX,
+ * and tiles_m <= UINT32_MAX / 8.
+ */
+static inline uint2 dfm_swizzle_tile_2d(uint2 tgid, uint tiles_m, uint tiles_n, uint bm) {
+    if (tiles_m <= 1u || tiles_n <= 1u) {
+        return tgid;
+    }
+    if (tiles_m >= (2048u / bm)) {
+        constexpr uint SWIZ_M = 16u;
+        constexpr uint SWIZ_N = 8u;
+        /* Apple GPUs dispatch 2D grids column-major (tgid.y fastest). */
+        uint lin = tgid.x * tiles_m + tgid.y;
+        uint band_size = SWIZ_M * tiles_n;
+        uint m_band = lin / band_size;
+        uint rem_band = lin - m_band * band_size;
+        uint m_base = m_band * SWIZ_M;
+        uint cur_m = min(SWIZ_M, tiles_m - m_base);
+        uint super_size = cur_m * SWIZ_N;
+        uint n_block = rem_band / super_size;
+        uint rem_super = rem_band - n_block * super_size;
+        uint n_base = n_block * SWIZ_N;
+        uint tm = m_base + (rem_super % cur_m);
+        uint tn = n_base + (rem_super / cur_m);
+        return uint2(tn, tm);
+    }
+    constexpr uint SWIZ_N = 8u;
+    uint lin = tgid.y * tiles_n + tgid.x;
+    uint chunk_size = tiles_m * SWIZ_N;
+    uint chunk_id = lin / chunk_size;
+    uint rem = lin - chunk_id * chunk_size;
+    uint n_base = chunk_id * SWIZ_N;
+    uint cur_swiz = min(SWIZ_N, tiles_n - n_base);
+    uint tm = rem / cur_swiz;
+    uint tn = n_base + (rem % cur_swiz);
+    return uint2(tn, tm);
+}
+
 #endif /* DFM_M4_COMMON_H */
