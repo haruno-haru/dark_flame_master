@@ -63,7 +63,9 @@ defmodule DarkFlameMaster.TieredTable do
           open_fds: non_neg_integer(),
           prefetches: non_neg_integer(),
           protected_bytes: non_neg_integer(),
-          probationary_bytes: non_neg_integer()
+          probationary_bytes: non_neg_integer(),
+          io_uring_enabled: boolean(),
+          io_uring_reads: non_neg_integer()
         }
 
   @type t :: %__MODULE__{
@@ -419,7 +421,7 @@ defmodule DarkFlameMaster.TieredTable do
   @doc """
   Returns live host-cache and I/O statistics for `handle`:
   `%{cache_bytes, capacity_bytes, hits, misses, disk_read_bytes, open_fds,
-  prefetches, protected_bytes, probationary_bytes}`.
+  prefetches, protected_bytes, probationary_bytes, io_uring_enabled, io_uring_reads}`.
   """
   @spec stats(t()) :: stats()
   def stats(%__MODULE__{ref: ref}) do

@@ -6408,16 +6408,45 @@ static void test_tiered_table_safety(void) {
     assert(memcmp(out_cached.data, out_cached_p8.data, out_cached.size) == 0);
     assert(memcmp(out_cached.data, out_uncached_s1.data, out_cached.size) == 0);
 
-    /* Confirm parallel worker pool spawned lazily on p8 handles and stayed absent on s1 handles. */
+    /* Confirm parallel worker pool spawned lazily on p8 handles (or io_uring handled Linux batching)
+     * and stayed absent on s1 handles. */
     {
         DfmTieredTable *s1_ptr = NULL, *p8_ptr = NULL, *nc_p8_ptr = NULL;
         assert(enif_get_resource(env, h_cached_s1, DFM_TIERED_TABLE_TYPE, (void **)&s1_ptr) && s1_ptr != NULL);
         assert(enif_get_resource(env, h_cached_p8, DFM_TIERED_TABLE_TYPE, (void **)&p8_ptr) && p8_ptr != NULL);
         assert(enif_get_resource(env, h_uncached, DFM_TIERED_TABLE_TYPE, (void **)&nc_p8_ptr) && nc_p8_ptr != NULL);
         assert(s1_ptr->pool.num_workers == 0u);
+#ifdef DFM_TT_HAS_IO_URING
+        if (!p8_ptr->uring.active) {
+            assert(p8_ptr->pool.num_workers == 7u);
+        }
+        if (!nc_p8_ptr->uring.active) {
+            assert(nc_p8_ptr->pool.num_workers == 7u);
+        }
+#else
         assert(p8_ptr->pool.num_workers == 7u);
         assert(nc_p8_ptr->pool.num_workers == 7u);
+#endif
         assert(nc_p8_ptr->bounce_pool != NULL);
+    }
+
+    /* Verify io_uring_enabled and io_uring_reads keys in stats map. */
+    {
+        ERL_NIF_TERM st = nif_tiered_table_stats(env, 1, &h_cached_p8);
+        ERL_NIF_TERM v_en = 0, v_rd = 0;
+        ErlNifUInt64 rd = 0;
+        assert(enif_get_map_value(env, st, g_atoms.k_io_uring_enabled, &v_en));
+        assert(enif_is_identical(v_en, g_atoms.true_atom) || enif_is_identical(v_en, g_atoms.false_atom));
+        assert(enif_get_map_value(env, st, g_atoms.k_io_uring_reads, &v_rd));
+        assert(enif_get_uint64(env, v_rd, &rd));
+#ifdef DFM_TT_HAS_IO_URING
+        if (enif_is_identical(v_en, g_atoms.true_atom)) {
+            assert(rd > 0u);
+        }
+#else
+        assert(enif_is_identical(v_en, g_atoms.false_atom));
+        assert(rd == 0u);
+#endif
     }
 
     assert(enif_is_identical(nif_tiered_table_close(env, 1, &h_cached_s1), g_atoms.ok));

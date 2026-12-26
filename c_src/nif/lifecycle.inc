@@ -337,6 +337,11 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_misses = enif_make_atom(env, "misses");
     g_atoms.k_disk_read_bytes = enif_make_atom(env, "disk_read_bytes");
     g_atoms.k_open_fds = enif_make_atom(env, "open_fds");
+    g_atoms.k_prefetches = enif_make_atom(env, "prefetches");
+    g_atoms.k_protected_bytes = enif_make_atom(env, "protected_bytes");
+    g_atoms.k_probationary_bytes = enif_make_atom(env, "probationary_bytes");
+    g_atoms.k_io_uring_enabled = enif_make_atom(env, "io_uring_enabled");
+    g_atoms.k_io_uring_reads = enif_make_atom(env, "io_uring_reads");
 }
 
 static int init_resource_types(ErlNifEnv *env, int *pinned_out) {

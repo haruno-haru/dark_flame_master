@@ -235,6 +235,8 @@ defmodule DarkFlameMaster.TieredTableTest do
       assert st0.cache_bytes == 0
       assert st0.capacity_bytes == 1024 * 1024
       assert st0.hits == 0 and st0.misses == 0
+      assert is_boolean(st0.io_uring_enabled)
+      assert is_integer(st0.io_uring_reads) and st0.io_uring_reads == 0
 
       idx = Nx.tensor([[[0], [3]]], type: :s64, backend: Nx.BinaryBackend)
       {:ok, out} = TieredTable.gather_rows(tbl, idx)

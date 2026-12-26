@@ -157,6 +157,11 @@ typedef struct {
     ERL_NIF_TERM k_misses;
     ERL_NIF_TERM k_disk_read_bytes;
     ERL_NIF_TERM k_open_fds;
+    ERL_NIF_TERM k_prefetches;
+    ERL_NIF_TERM k_protected_bytes;
+    ERL_NIF_TERM k_probationary_bytes;
+    ERL_NIF_TERM k_io_uring_enabled;
+    ERL_NIF_TERM k_io_uring_reads;
 } DfmAtoms;
 
 static DfmAtoms g_atoms;

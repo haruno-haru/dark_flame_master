@@ -21,6 +21,16 @@
 #elif defined(__linux__)
 #include <elf.h>
 #include <link.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#if defined(__has_include)
+#if __has_include(<linux/io_uring.h>)
+#include <linux/io_uring.h>
+#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(IORING_OFF_SQ_RING)
+#define DFM_TT_HAS_IO_URING 1
+#endif
+#endif
+#endif
 #if defined(__GLIBC__)
 #include <gnu/libc-version.h>
 #endif
