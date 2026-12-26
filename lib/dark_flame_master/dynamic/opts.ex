@@ -207,9 +207,9 @@ defmodule DarkFlameMaster.Dynamic.Opts do
     if Keyword.has_key?(opts, :top_k_max_k) do
       top_k_max_k = Keyword.get(opts, :top_k_max_k)
 
-      unless is_integer(top_k_max_k) and top_k_max_k >= 0 and top_k_max_k <= 32 do
+      unless is_integer(top_k_max_k) and top_k_max_k >= 0 and top_k_max_k <= 64 do
         raise ArgumentError,
-              "invalid :top_k_max_k option #{inspect(top_k_max_k)}; expected an integer in 0..32"
+              "invalid :top_k_max_k option #{inspect(top_k_max_k)}; expected an integer in 0..64"
       end
     end
 
@@ -317,7 +317,7 @@ defmodule DarkFlameMaster.Dynamic.Opts do
       Keyword.get(norm_opts, :cuda_graph, true),
       Keyword.get(norm_opts, :inline_builtins, false),
       if(Keyword.fetch!(norm_opts, :device) == :gpu,
-        do: Keyword.get(norm_opts, :top_k_max_k, 32),
+        do: Keyword.get(norm_opts, :top_k_max_k, 64),
         else: 32
       ),
       Keyword.get(norm_opts, :__poison_cpu_workspace__, false),

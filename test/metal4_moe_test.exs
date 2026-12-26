@@ -356,6 +356,81 @@ defmodule DarkFlameMaster.Metal4MoeTest do
         assert to_host_list(gpu_i) == [1, 6, 5, 10, 2, 3, 7, 11]
         assert_allclose(gpu_v, ref_v, {:f, 32})
       end
+
+      # 3) Large-vocab multi-TG 11-bit radix Top-K (k up to 64, aligned & unaligned cols, bf16/f16/f32, norm modes)
+      radix_configs = [
+        {1, 129_280, 64, {:bf, 16}, :none},
+        {2, 8_195, 64, {:f, 32}, :softmax},
+        {2, 4_096, 48, {:f, 16}, :sum},
+        {1, 512, 64, {:f, 32}, :none}
+      ]
+
+      for {rows, cols, k, dtype, norm} <- radix_configs do
+        base = aperiodic_tensor({rows, cols}, dtype, rows * 53 + cols + k, 3.0)
+
+        x =
+          if norm == :sum,
+            do: Nx.add(Nx.abs(base), Nx.tensor(0.25, type: dtype, backend: Nx.BinaryBackend)),
+            else: base
+
+        fun =
+          case norm do
+            :none ->
+              fn t -> Nx.top_k(t, k: k) end
+
+            :softmax ->
+              fn t ->
+                {v, idx} = Nx.top_k(t, k: k)
+                vf = Nx.as_type(v, :f32)
+                m = Nx.reduce_max(vf, axes: [-1], keep_axes: true)
+                e = Nx.exp(Nx.subtract(vf, m))
+                {Nx.divide(e, Nx.sum(e, axes: [-1], keep_axes: true)), idx}
+              end
+
+            :sum ->
+              fn t ->
+                {v, idx} = Nx.top_k(t, k: k)
+                vf = Nx.as_type(v, :f32)
+                {Nx.divide(vf, Nx.sum(vf, axes: [-1], keep_axes: true)), idx}
+              end
+          end
+
+        {ref_v, ref_i} = fun.(x)
+        compiled = DarkFlameMaster.compile(fun, [Nx.to_template(x)], compile_opts)
+        {gpu_v, gpu_i} = compiled.(to_gpu(x))
+
+        assert to_host_list(gpu_i) == to_host_list(ref_i),
+               "radix top_k index mismatch for #{inspect({rows, cols, k, dtype, norm})}"
+
+        out_type = if norm == :none, do: dtype, else: {:f, 32}
+        tol = if out_type == {:f, 32}, do: {1.0e-5, 1.0e-5}, else: nil
+        assert_allclose(gpu_v, ref_v, out_type, tol)
+      end
+
+      # 4) Radix Top-K overflow/tie-cluster + NaN/+inf/-inf/-0.0/+0.0 exactness (cols=4096, k=64)
+      prefix = [
+        1.0,
+        :nan,
+        5.0,
+        5.0,
+        :neg_infinity,
+        :infinity,
+        :nan,
+        5.0,
+        -0.0,
+        0.0,
+        :infinity,
+        2.0
+      ]
+
+      tail = List.duplicate(5.0, 4096 - length(prefix))
+      x_tie = Nx.tensor([prefix ++ tail], type: :f32, backend: Nx.BinaryBackend)
+      fun64 = fn t -> Nx.top_k(t, k: 64) end
+      {ref_tv, ref_ti} = fun64.(x_tie)
+      compiled64 = DarkFlameMaster.compile(fun64, [Nx.to_template(x_tie)], compile_opts)
+      {gpu_tv, gpu_ti} = compiled64.(to_gpu(x_tie))
+      assert to_host_list(gpu_ti) == to_host_list(ref_ti)
+      assert_allclose(gpu_tv, ref_tv, {:f, 32})
     end
 
     @tag :gpu

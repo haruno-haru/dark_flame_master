@@ -83,7 +83,7 @@ defmodule DarkFlameMaster.Dynamic.Probe do
 
         cond do
           Keyword.get(norm_opts, :device) == :gpu and
-            Keyword.get(norm_opts, :top_k_max_k, 32) > 16 and
+            Keyword.get(norm_opts, :top_k_max_k, 64) > 16 and
               has_top_k_gt16?(all_dags) ->
             try do
               trace_and_unify_dynamic(
@@ -227,7 +227,7 @@ defmodule DarkFlameMaster.Dynamic.Probe do
 
         cond do
           Keyword.get(norm_opts, :device) == :gpu and
-            Keyword.get(norm_opts, :top_k_max_k, 32) > 16 and
+            Keyword.get(norm_opts, :top_k_max_k, 64) > 16 and
               has_top_k_gt16?(cur_dags ++ Enum.map(prior_probes, &elem(&1, 1))) ->
             try do
               trace_and_unify_dynamic(
@@ -830,7 +830,7 @@ defmodule DarkFlameMaster.Dynamic.Probe do
        ) do
     boundary_opts =
       if Keyword.get(opts, :device) == :gpu do
-        eff_max = min(Keyword.get(opts, :top_k_max_k, 32), max_top_k_k(unified_dag))
+        eff_max = min(Keyword.get(opts, :top_k_max_k, 64), max_top_k_k(unified_dag))
         Keyword.put(opts, :top_k_max_k, eff_max)
       else
         opts

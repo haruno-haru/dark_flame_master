@@ -14,7 +14,7 @@ defmodule DarkFlameMaster.Graph.Lower do
   @window_scatter_ops GraphOps.window_scatter_ops()
   @sort_ops GraphOps.sort_ops()
   @topk_gpu_types GraphOps.topk_gpu_types()
-  @native_top_k_max_k 32
+  @native_top_k_max_k 64
 
   @doc false
   def lower_dag(composite_expr, opts \\ []) do
@@ -22,10 +22,19 @@ defmodule DarkFlameMaster.Graph.Lower do
     hooks = Keyword.get(opts, :hooks, %{})
     inline_builtins? = Keyword.get(opts, :inline_builtins, false) == true
 
+    default_top_k_max =
+      if not inline_builtins? and target == :gpu and
+           Keyword.get(opts, :metal4_native, :auto) != false and
+           DarkFlameMaster.Metal4Plan.bridge_enabled?() do
+        @native_top_k_max_k
+      else
+        32
+      end
+
     top_k_max_k =
-      case Keyword.get(opts, :top_k_max_k, @native_top_k_max_k) do
-        k when is_integer(k) and k >= 0 -> min(k, @native_top_k_max_k)
-        _ -> @native_top_k_max_k
+      case Keyword.get(opts, :top_k_max_k, default_top_k_max) do
+        k when is_integer(k) and k >= 0 -> min(k, default_top_k_max)
+        _ -> default_top_k_max
       end
 
     {expr_leaves, output_template} = extract_outputs(composite_expr)

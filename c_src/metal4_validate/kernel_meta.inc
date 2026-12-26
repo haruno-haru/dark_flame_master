@@ -40,6 +40,10 @@ typedef enum {
     M4_FAM_QMM_W4_GEMV_SHORTK16,
     M4_FAM_QUANT_GATHER_W4,
     M4_FAM_TOP_K_NORM,
+    M4_FAM_TOP_K_RADIX_ZERO,
+    M4_FAM_TOP_K_RADIX_HIST,
+    M4_FAM_TOP_K_RADIX_COMPACT,
+    M4_FAM_TOP_K_RADIX_SORT,
     M4_FAM_BF16_GEMV_F32,
     M4_FAM_BF16_GEMM_F32,
     M4_FAM_WEIGHTED_COMBINE,
@@ -790,6 +794,34 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.params_len = sizeof(M4GatedDeltaCommitPathParams);
             m.elem_bytes = (kid == DFM_M4_K_GATED_DELTA_COMMIT_PATH_F32) ? 4u : 2u;
             m.write_mask = (uint16_t)(1u << 4);
+            return m;
+        case DFM_M4_K_TOP_K_RADIX_ZERO:
+            m.family = M4_FAM_TOP_K_RADIX_ZERO;
+            m.nargs = 2u;
+            m.params_len = sizeof(M4TopKRadixParams);
+            m.elem_bytes = 4u;
+            m.write_mask = (uint16_t)((1u << 0) | (1u << 1));
+            return m;
+        case DFM_M4_K_TOP_K_RADIX_HIST:
+            m.family = M4_FAM_TOP_K_RADIX_HIST;
+            m.nargs = 2u;
+            m.params_len = sizeof(M4TopKRadixParams);
+            m.elem_bytes = 4u;
+            m.write_mask = (uint16_t)(1u << 1);
+            return m;
+        case DFM_M4_K_TOP_K_RADIX_COMPACT:
+            m.family = M4_FAM_TOP_K_RADIX_COMPACT;
+            m.nargs = 5u;
+            m.params_len = sizeof(M4TopKRadixParams);
+            m.elem_bytes = 4u;
+            m.write_mask = (uint16_t)((1u << 2) | (1u << 3) | (1u << 4));
+            return m;
+        case DFM_M4_K_TOP_K_RADIX_SORT:
+            m.family = M4_FAM_TOP_K_RADIX_SORT;
+            m.nargs = 5u;
+            m.params_len = sizeof(M4TopKRadixParams);
+            m.elem_bytes = 4u;
+            m.write_mask = (uint16_t)((1u << 3) | (1u << 4));
             return m;
         default:
             return m;

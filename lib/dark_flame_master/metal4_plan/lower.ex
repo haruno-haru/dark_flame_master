@@ -585,7 +585,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
       end
 
     if st.input_type in @float_types and norm_mode != nil and val_code != nil and idx_code != nil and
-         is_integer(st.k) and st.k >= 1 and st.k <= 32 do
+         is_integer(st.k) and st.k >= 1 and st.k <= 64 do
       {:ops,
        [
          {:top_k_norm,

@@ -275,7 +275,13 @@ static const char *const kKernelNames[] = {
 
     /* 215..216: Fused GPU-sorted expert-stationary W4 g64 Gate+Up+SwiGLU */
     "dfm_m4_gather_qmm_w4g64_expert_glu_bf16",
-    "dfm_m4_gather_qmm_w4g64_expert_glu_f16"
+    "dfm_m4_gather_qmm_w4g64_expert_glu_f16",
+
+    /* 217..220: Multi-TG 11-bit radix/histogram row-wise Top-K */
+    "dfm_m4_top_k_radix_zero",
+    "dfm_m4_top_k_radix_hist",
+    "dfm_m4_top_k_radix_compact",
+    "dfm_m4_top_k_radix_sort"
 };
 
 _Static_assert(
@@ -508,6 +514,10 @@ typedef struct {
     uint32_t b, m, hk, hv, dk, dv, max_accept, pad0;
 } M4GatedDeltaCommitPathParams;
 
+typedef struct {
+    uint32_t rows, cols, k, splits, in_dtype, norm_mode, val_dtype, idx_dtype, cand_cap, pad0, pad1, pad2;
+} M4TopKRadixParams;
+
 _Static_assert(sizeof(M4QmmParams) == 32, "M4QmmParams size mismatch");
 _Static_assert(sizeof(M4GemmParams) == 32, "M4GemmParams size mismatch");
 _Static_assert(sizeof(M4RmsNormParams) == 32, "M4RmsNormParams size mismatch");
@@ -556,3 +566,4 @@ _Static_assert(sizeof(M4QmmSwigluAuxParams) == 32, "M4QmmSwigluAuxParams size mi
 _Static_assert(sizeof(M4KvCompactPathParams) == 32, "M4KvCompactPathParams size mismatch");
 _Static_assert(sizeof(M4GatedDeltaVerifyTreeParams) == 48, "M4GatedDeltaVerifyTreeParams size mismatch");
 _Static_assert(sizeof(M4GatedDeltaCommitPathParams) == 32, "M4GatedDeltaCommitPathParams size mismatch");
+_Static_assert(sizeof(M4TopKRadixParams) == 48, "M4TopKRadixParams size mismatch");

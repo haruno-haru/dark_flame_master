@@ -304,7 +304,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
             Map.update(acc, root, idx, &max(&1, idx))
           end)
 
-        # Also reserve ephemeral split/routing scratch for flash_attention, flash_gqa, parallel arg_reduce, moe_route_plan, and split-K qmm
+        # Also reserve ephemeral split/routing scratch for flash_attention, flash_gqa, parallel arg_reduce, moe_route_plan, split-K qmm, and radix top_k
         d_acc =
           case op do
             {:flash_attention, s} -> Map.put(d_acc, {:fd_tmp, s.id}, idx)
@@ -313,6 +313,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
             {:arg_reduce, s} -> Map.put(d_acc, {:arg_tmp, s.id}, idx)
             {:moe_route_plan, s} -> Map.put(d_acc, {:moe_route_tmp, s.id}, idx)
             {:qmm, s} -> Map.put(d_acc, {:qmm_splitk_tmp, s.out_id}, idx)
+            {:top_k_norm, s} -> Map.put(d_acc, {:topk_radix_tmp, s.val_id}, idx)
             _ -> d_acc
           end
 
@@ -340,6 +341,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           {:block_score_tmp, _} -> def_idx
           {:arg_tmp, _} -> def_idx
           {:qmm_splitk_tmp, _} -> def_idx
+          {:topk_radix_tmp, _} -> def_idx
           {:moe_route_tmp, _} -> max(def_idx, Map.get(uses, key, def_idx))
           nid -> max(def_idx, Map.get(uses, nid, def_idx))
         end
@@ -363,10 +365,10 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     staged_w4_ok? = Map.get(plan, :staged_w4_ok?, Map.get(plan, :fast_nax_ok?, true))
     prefill_nax_ok? = Map.get(plan, :prefill_nax_ok?, Map.get(plan, :fast_nax_ok?, true))
 
-    # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE/Indexer/SplitK plans
-    {fa_splits, fd_gqa_splits, arg_splits, moe_routes, block_scores, qmm_splitk} =
-      Enum.reduce(plan.ops, {%{}, %{}, %{}, %{}, %{}, %{}}, fn
-        {:qmm, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
+    # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE/Indexer/SplitK/TopK plans
+    {fa_splits, fd_gqa_splits, arg_splits, moe_routes, block_scores, qmm_splitk, topk_radix} =
+      Enum.reduce(plan.ops, {%{}, %{}, %{}, %{}, %{}, %{}, %{}}, fn
+        {:qmm, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
           m = eval_dim(s.m, dims_tuple)
           n = eval_dim(s.n, dims_tuple)
           k = eval_dim(s.k, dims_tuple)
@@ -396,9 +398,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               {1, 0}
             end
 
-          {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, Map.put(sk_acc, s.out_id, sk_entry)}
+          {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, Map.put(sk_acc, s.out_id, sk_entry), tk_acc}
 
-        {:flash_attention, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
+        {:flash_attention, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
           s_q = eval_dim(s.s_q, dims_tuple)
           s_kv = eval_dim(s.s_kv, dims_tuple)
           b = eval_dim(s.b, dims_tuple)
@@ -427,9 +429,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
             end
 
           {Map.put(fa_acc, s.id, {use_decode?, splits, tmp_bytes}), gqa_acc, arg_acc, moe_acc,
-           bs_acc, sk_acc}
+           bs_acc, sk_acc, tk_acc}
 
-        {:flash_gqa, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
+        {:flash_gqa, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
           b = eval_dim(s.b, dims_tuple)
           s_q = eval_dim(s.s_q, dims_tuple)
           cap = eval_dim(s.capacity, dims_tuple)
@@ -461,9 +463,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
             end
 
           {fa_acc, Map.put(gqa_acc, s.out_id, {use_prefill_d256?, splits, tmp_bytes}), arg_acc,
-           moe_acc, bs_acc, sk_acc}
+           moe_acc, bs_acc, sk_acc, tk_acc}
 
-        {:block_sparse_select, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
+        {:block_sparse_select, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
           b = eval_dim(s.b, dims_tuple)
           t = eval_dim(s.t, dims_tuple)
           cap = eval_dim(s.capacity, dims_tuple)
@@ -471,9 +473,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           sc_len = if b > 0 and t > 0 and max_blocks > 0, do: b * t * max_blocks * 4, else: 0
 
           {fa_acc, gqa_acc, arg_acc, moe_acc, Map.put(bs_acc, s.out_id, {max_blocks, sc_len}),
-           sk_acc}
+           sk_acc, tk_acc}
 
-        {:arg_reduce, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
+        {:arg_reduce, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
           outer = eval_dim(s.outer_size, dims_tuple)
           red = eval_dim(s.red_size, dims_tuple)
 
@@ -489,9 +491,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               {1, 0, 0, 0, 0}
             end
 
-          {fa_acc, gqa_acc, Map.put(arg_acc, s.id, entry), moe_acc, bs_acc, sk_acc}
+          {fa_acc, gqa_acc, Map.put(arg_acc, s.id, entry), moe_acc, bs_acc, sk_acc, tk_acc}
 
-        {:moe_route_plan, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc} ->
+        {:moe_route_plan, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
           pairs = eval_dim(s.pairs, dims_tuple)
           e = eval_dim(s.e, dims_tuple)
 
@@ -522,7 +524,42 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               {false, 0, 0, 0, 0, 0, 0, 0}
             end
 
-          {fa_acc, gqa_acc, arg_acc, Map.put(moe_acc, s.id, entry), bs_acc, sk_acc}
+          {fa_acc, gqa_acc, arg_acc, Map.put(moe_acc, s.id, entry), bs_acc, sk_acc, tk_acc}
+
+        {:top_k_norm, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
+          rows = eval_dim(s.rows, dims_tuple)
+          cols = eval_dim(s.cols, dims_tuple)
+          k = eval_dim(s.k, dims_tuple)
+
+          entry =
+            if rows > 0 and rows <= 4096 and cols >= k and k >= 1 and k <= 64 and
+                 (cols >= 2048 or k > 32) do
+              splits =
+                cond do
+                  cols < 4096 -> 1
+                  rows == 1 -> 64
+                  rows <= 4 -> 32
+                  rows <= 8 -> 16
+                  rows <= 32 -> 8
+                  true -> 1
+                end
+
+              cand_cap = max(512, splits * k)
+              hist_len = rows * 2048 * 4
+              hist_stride = align256(hist_len)
+              cnt_len = rows * 4
+              cnt_stride = align256(cnt_len)
+              cand_len = rows * cand_cap * 4
+              cand_stride = align256(cand_len)
+              tot = hist_stride + cnt_stride + cand_stride * 2
+
+              {true, splits, cand_cap, hist_len, hist_stride, cnt_len, cnt_stride, cand_len,
+               cand_stride, tot}
+            else
+              {false, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+            end
+
+          {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, Map.put(tk_acc, s.val_id, entry)}
 
         _, acc ->
           acc
@@ -558,6 +595,10 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               {_sk, tot} = Map.fetch!(qmm_splitk, oid)
               tot
 
+            {:topk_radix_tmp, oid} ->
+              {_, _, _, _, _, _, _, _, _, tot} = Map.fetch!(topk_radix, oid)
+              tot
+
             nid ->
               eval_dim(Map.fetch!(plan.node_bytes, nid), dims_tuple)
           end
@@ -587,6 +628,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
       moe_routes: moe_routes,
       block_scores: block_scores,
       qmm_splitk: qmm_splitk,
+      topk_radix: topk_radix,
       staged_w4_ok?: staged_w4_ok?,
       prefill_nax_ok?: prefill_nax_ok?
     }

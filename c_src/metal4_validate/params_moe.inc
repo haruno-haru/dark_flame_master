@@ -56,6 +56,96 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
             out_write_bytes[2] = idx_bytes;
             break;
         }
+        case M4_FAM_TOP_K_RADIX_ZERO:
+        case M4_FAM_TOP_K_RADIX_HIST:
+        case M4_FAM_TOP_K_RADIX_COMPACT:
+        case M4_FAM_TOP_K_RADIX_SORT: {
+            M4TopKRadixParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            uint32_t min_cap = p.splits * p.k;
+            if (min_cap < 512u) min_cap = 512u;
+            if (tg_total != 256u ||
+                p.rows == 0u || p.rows > 4096u ||
+                p.cols == 0u || p.cols > (uint32_t)INT32_MAX ||
+                p.k == 0u || p.k > 64u || p.k > p.cols ||
+                p.splits == 0u || p.splits > 64u ||
+                p.in_dtype > 2u || p.norm_mode > 2u || p.val_dtype > 2u || p.idx_dtype > 1u ||
+                p.cand_cap < min_cap || p.cand_cap > 4096u ||
+                p.pad0 != 0u || p.pad1 != 0u || p.pad2 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t in_eb = (p.in_dtype == 2u) ? 4u : 2u;
+            uint64_t val_eb = (p.val_dtype == 2u) ? 4u : 2u;
+            uint64_t idx_eb = (p.idx_dtype == 1u) ? 8u : 4u;
+            uint64_t hist_bytes = 0u, cnt_bytes = 0u, cand_bytes = 0u;
+            if (!dfm_m4_mul3_u64(p.rows, 2048u, 4u, &hist_bytes) ||
+                !dfm_m4_mul_u64(p.rows, 4u, &cnt_bytes) ||
+                !dfm_m4_mul3_u64(p.rows, p.cand_cap, 4u, &cand_bytes)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (meta->family == M4_FAM_TOP_K_RADIX_ZERO) {
+                if (cmd->grid[0] != (uint32_t)(p.rows * 8u) ||
+                    cmd->grid[1] != 1u || cmd->grid[2] != 1u ||
+                    !dfm_m4_need_buf(&rargs[0], hist_bytes, 4u) ||
+                    !dfm_m4_need_buf(&rargs[1], cnt_bytes, 4u)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                full_wmask |= (uint16_t)((1u << 0) | (1u << 1));
+                out_write_bytes[0] = hist_bytes;
+                out_write_bytes[1] = cnt_bytes;
+            } else if (meta->family == M4_FAM_TOP_K_RADIX_HIST) {
+                uint64_t in_bytes = 0u;
+                if (cmd->grid[0] != p.splits || cmd->grid[1] != p.rows || cmd->grid[2] != 1u ||
+                    !dfm_m4_mul3_u64(p.rows, p.cols, in_eb, &in_bytes) ||
+                    !dfm_m4_need_buf(&rargs[0], in_bytes, in_eb) ||
+                    !dfm_m4_need_buf(&rargs[1], hist_bytes, 4u)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                rmask |= (uint16_t)((1u << 0) | (1u << 1));
+                out_read_bytes[0] = in_bytes;
+                out_read_bytes[1] = hist_bytes;
+                out_write_bytes[1] = hist_bytes;
+            } else if (meta->family == M4_FAM_TOP_K_RADIX_COMPACT) {
+                uint64_t in_bytes = 0u;
+                if (cmd->grid[0] != p.splits || cmd->grid[1] != p.rows || cmd->grid[2] != 1u ||
+                    !dfm_m4_mul3_u64(p.rows, p.cols, in_eb, &in_bytes) ||
+                    !dfm_m4_need_buf(&rargs[0], in_bytes, in_eb) ||
+                    !dfm_m4_need_buf(&rargs[1], hist_bytes, 4u) ||
+                    !dfm_m4_need_buf(&rargs[2], cand_bytes, 4u) ||
+                    !dfm_m4_need_buf(&rargs[3], cand_bytes, 4u) ||
+                    !dfm_m4_need_buf(&rargs[4], cnt_bytes, 4u)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 4));
+                out_read_bytes[0] = in_bytes;
+                out_read_bytes[1] = hist_bytes;
+                out_read_bytes[4] = cnt_bytes;
+                full_wmask |= (uint16_t)((1u << 2) | (1u << 3));
+                out_write_bytes[2] = cand_bytes;
+                out_write_bytes[3] = cand_bytes;
+                out_write_bytes[4] = cnt_bytes;
+            } else {
+                uint64_t val_bytes = 0u, idx_bytes = 0u;
+                if (cmd->grid[0] != p.rows || cmd->grid[1] != 1u || cmd->grid[2] != 1u ||
+                    !dfm_m4_mul3_u64(p.rows, p.k, val_eb, &val_bytes) ||
+                    !dfm_m4_mul3_u64(p.rows, p.k, idx_eb, &idx_bytes) ||
+                    !dfm_m4_need_buf(&rargs[0], cand_bytes, 4u) ||
+                    !dfm_m4_need_buf(&rargs[1], cand_bytes, 4u) ||
+                    !dfm_m4_need_buf(&rargs[2], cnt_bytes, 4u) ||
+                    !dfm_m4_need_buf(&rargs[3], val_bytes, val_eb) ||
+                    !dfm_m4_need_buf(&rargs[4], idx_bytes, idx_eb)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2));
+                out_read_bytes[0] = cand_bytes;
+                out_read_bytes[1] = cand_bytes;
+                out_read_bytes[2] = cnt_bytes;
+                full_wmask |= (uint16_t)((1u << 3) | (1u << 4));
+                out_write_bytes[3] = val_bytes;
+                out_write_bytes[4] = idx_bytes;
+            }
+            break;
+        }
         case M4_FAM_WEIGHTED_COMBINE: {
             M4WeightedCombineParams p;
             memcpy(&p, cmd->params, sizeof(p));

@@ -304,6 +304,21 @@ struct TopKParams {
     uint pad1;
 };
 
+struct TopKRadixParams {
+    uint rows;            /* 1 <= rows <= 4096 */
+    uint cols;            /* k <= cols <= INT32_MAX */
+    uint k;               /* 1 <= k <= 64 */
+    uint splits;          /* 1 <= splits <= 64 */
+    uint in_dtype;        /* 0: bf16, 1: f16, 2: f32 */
+    uint norm_mode;       /* 0: none, 1: softmax, 2: sum */
+    uint val_dtype;       /* 0: bf16, 1: f16, 2: f32 */
+    uint idx_dtype;       /* 0: s32, 1: s64 */
+    uint cand_cap;        /* max(512, splits * k) <= 4096 */
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
 struct GemmMixedParams {
     uint M;
     uint N;

@@ -934,6 +934,480 @@ DEFINE_TOP_K_NORM(bf16, bfloat)
 DEFINE_TOP_K_NORM(f16,  half)
 
 /* =========================================================================
+ * Multi-TG 11-Bit Radix/Histogram Row-Wise Top-K (1 <= k <= 64, large cols)
+ * Exact match with dfm_topk_better_f32 (NaN highest, +/-0 canonical, tie -> low idx).
+ * ========================================================================= */
+
+static inline float dfm_rtk_load_elem(const device uchar *in, ulong pos, uint dtype) {
+    if (dtype == 0u) return float(reinterpret_cast<const device bfloat *>(in)[pos]);
+    if (dtype == 1u) return float(reinterpret_cast<const device half *>(in)[pos]);
+    return reinterpret_cast<const device float *>(in)[pos];
+}
+
+static inline float4 dfm_rtk_load_vec4(const device uchar *in, ulong pos4, uint dtype) {
+    if (dtype == 0u) return float4(reinterpret_cast<const device bfloat4 *>(in)[pos4]);
+    if (dtype == 1u) return float4(reinterpret_cast<const device half4 *>(in)[pos4]);
+    return reinterpret_cast<const device float4 *>(in)[pos4];
+}
+
+static inline uint dfm_rtk_ordered_bf16(ushort u) {
+    if ((u & 0x7FFFu) > 0x7F80u) return 0xFFFFu;
+    if ((u & 0x7FFFu) == 0u) return 0x8000u;
+    return ((u & 0x8000u) != 0u) ? uint(ushort(~u)) : uint(u ^ 0x8000u);
+}
+
+static inline uint dfm_rtk_ordered_f16(ushort u) {
+    if ((u & 0x7FFFu) > 0x7C00u) return 0xFFFFu;
+    if ((u & 0x7FFFu) == 0u) return 0x8000u;
+    return ((u & 0x8000u) != 0u) ? uint(ushort(~u)) : uint(u ^ 0x8000u);
+}
+
+static inline uint dfm_rtk_ordered_f32(float f) {
+    if (isnan(f)) return 0xFFFFFFFFu;
+    if (f == 0.0f) return 0x80000000u;
+    uint u = as_type<uint>(f);
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
+}
+
+static inline uint dfm_rtk_bucket11_elem(const device uchar *in, ulong pos, uint dtype) {
+    if (dtype == 0u) return dfm_rtk_ordered_bf16(reinterpret_cast<const device ushort *>(in)[pos]) >> 5u;
+    if (dtype == 1u) return dfm_rtk_ordered_f16(reinterpret_cast<const device ushort *>(in)[pos]) >> 5u;
+    return dfm_rtk_ordered_f32(reinterpret_cast<const device float *>(in)[pos]) >> 21u;
+}
+
+static inline uint4 dfm_rtk_bucket11_vec4(const device uchar *in, ulong pos4, uint dtype) {
+    if (dtype == 0u) {
+        ushort4 u = reinterpret_cast<const device ushort4 *>(in)[pos4];
+        return uint4(
+            dfm_rtk_ordered_bf16(u.x) >> 5u,
+            dfm_rtk_ordered_bf16(u.y) >> 5u,
+            dfm_rtk_ordered_bf16(u.z) >> 5u,
+            dfm_rtk_ordered_bf16(u.w) >> 5u
+        );
+    } else if (dtype == 1u) {
+        ushort4 u = reinterpret_cast<const device ushort4 *>(in)[pos4];
+        return uint4(
+            dfm_rtk_ordered_f16(u.x) >> 5u,
+            dfm_rtk_ordered_f16(u.y) >> 5u,
+            dfm_rtk_ordered_f16(u.z) >> 5u,
+            dfm_rtk_ordered_f16(u.w) >> 5u
+        );
+    } else {
+        float4 f = reinterpret_cast<const device float4 *>(in)[pos4];
+        return uint4(
+            dfm_rtk_ordered_f32(f.x) >> 21u,
+            dfm_rtk_ordered_f32(f.y) >> 21u,
+            dfm_rtk_ordered_f32(f.z) >> 21u,
+            dfm_rtk_ordered_f32(f.w) >> 21u
+        );
+    }
+}
+
+static inline uint dfm_rtk_next_pow2_min64(uint v) {
+    if (v <= 64u) return 64u;
+    if (v <= 128u) return 128u;
+    if (v <= 256u) return 256u;
+    return 512u;
+}
+
+static inline void dfm_rtk_bitonic_desc(
+    threadgroup float *vals,
+    threadgroup int *idxs,
+    uint n,
+    uint tid
+) {
+    for (uint size = 2u; size <= n; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint pair = tid; pair < (n >> 1); pair += 256u) {
+                uint mask = stride - 1u;
+                uint pos = ((pair & ~mask) << 1) | (pair & mask);
+                uint partner = pos | stride;
+                bool want_desc = ((pos & size) == 0u);
+                float va = vals[pos];
+                int ia = idxs[pos];
+                float vb = vals[partner];
+                int ib = idxs[partner];
+                bool a_better = dfm_topk_better_f32(va, ia, vb, ib);
+                if (want_desc ? !a_better : a_better) {
+                    vals[pos] = vb; idxs[pos] = ib;
+                    vals[partner] = va; idxs[partner] = ia;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline void dfm_rtk_stream_flush(
+    threadgroup float *sm_v,
+    threadgroup int *sm_i,
+    threadgroup atomic_uint &sm_cnt,
+    uint k_val,
+    uint k_pad,
+    uint tid,
+    thread float &th_v,
+    thread int &th_i
+) {
+    uint cur = atomic_load_explicit(&sm_cnt, memory_order_relaxed);
+    if (cur <= k_pad && th_i >= 0) return;
+    uint sort_n = dfm_rtk_next_pow2_min64(cur);
+    for (uint j = cur + tid; j < sort_n; j += 256u) {
+        sm_v[j] = 0.0f;
+        sm_i[j] = -1;
+    }
+    dfm_rtk_bitonic_desc(sm_v, sm_i, sort_n, tid);
+    th_v = sm_v[k_val - 1u];
+    th_i = sm_i[k_val - 1u];
+    if (tid == 0u) atomic_store_explicit(&sm_cnt, k_pad, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+kernel void dfm_m4_top_k_radix_zero(
+    device uint *g_hist [[buffer(0)]],
+    device uint *g_cand_cnt [[buffer(1)]],
+    constant TopKRadixParams &p [[buffer(2)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    ulong gid = ulong(tgid_x) * 256ul + ulong(tid);
+    ulong n_hist = ulong(p.rows) * 2048ul;
+    if (gid < n_hist) g_hist[gid] = 0u;
+    if (gid < ulong(p.rows)) g_cand_cnt[gid] = 0u;
+}
+
+kernel void dfm_m4_top_k_radix_hist(
+    const device uchar *in [[buffer(0)]],
+    device atomic_uint *g_hist [[buffer(1)]],
+    constant TopKRadixParams &p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint split_id = tgid.x;
+    uint row = tgid.y;
+    uint ns = p.splits;
+    if (row >= p.rows || split_id >= ns) return;
+
+    threadgroup atomic_uint sm_hist[2048];
+    for (uint b = tid; b < 2048u; b += 256u) {
+        atomic_store_explicit(&sm_hist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong cols = ulong(p.cols);
+    ulong base = ulong(row) * cols;
+    ulong align_mask = (p.in_dtype == 2u) ? 15ul : 7ul;
+    bool vec4_ok = ((cols & 3ul) == 0ul) && ((ulong(in) & align_mask) == 0ul);
+
+    if (vec4_ok) {
+        ulong chunk4 = ((cols >> 2) + ulong(ns) - 1ul) / ulong(ns);
+        ulong start4 = ulong(split_id) * chunk4;
+        ulong end4 = min(cols >> 2, start4 + chunk4);
+        ulong base4 = base >> 2;
+        for (ulong i4 = start4 + ulong(tid); i4 < end4; i4 += 256ul) {
+            uint4 bk = dfm_rtk_bucket11_vec4(in, base4 + i4, p.in_dtype);
+            atomic_fetch_add_explicit(&sm_hist[bk.x], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&sm_hist[bk.y], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&sm_hist[bk.z], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&sm_hist[bk.w], 1u, memory_order_relaxed);
+        }
+    } else {
+        ulong chunk = (cols + ulong(ns) - 1ul) / ulong(ns);
+        ulong r_start = ulong(split_id) * chunk;
+        ulong r_end = min(cols, r_start + chunk);
+        for (ulong i = r_start + ulong(tid); i < r_end; i += 256ul) {
+            uint bk = dfm_rtk_bucket11_elem(in, base + i, p.in_dtype);
+            atomic_fetch_add_explicit(&sm_hist[bk], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device atomic_uint *row_hist = g_hist + ulong(row) * 2048ul;
+    for (uint b = tid; b < 2048u; b += 256u) {
+        uint c = atomic_load_explicit(&sm_hist[b], memory_order_relaxed);
+        if (c != 0u) {
+            atomic_fetch_add_explicit(&row_hist[b], c, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void dfm_m4_top_k_radix_compact(
+    const device uchar *in [[buffer(0)]],
+    const device uint *g_hist [[buffer(1)]],
+    device float *cand_val [[buffer(2)]],
+    device int *cand_idx [[buffer(3)]],
+    device atomic_uint *g_cand_cnt [[buffer(4)]],
+    constant TopKRadixParams &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]],
+    uint lid [[thread_index_in_simdgroup]]
+) {
+    uint split_id = tgid.x;
+    uint row = tgid.y;
+    uint ns = p.splits;
+    if (row >= p.rows || split_id >= ns) return;
+    uint k_val = p.k;
+
+    threadgroup uint sm_sg[8];
+    threadgroup uint sm_win[4];
+    const device uint *row_hist = g_hist + ulong(row) * 2048ul;
+
+    uint loc[8];
+    uint loc_sum = 0u;
+    uint d0 = tid * 8u;
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; j++) {
+        uint c = row_hist[2047u - (d0 + j)];
+        loc[j] = c;
+        loc_sum += c;
+    }
+    uint sg_incl = simd_prefix_inclusive_sum(loc_sum);
+    if (lid == 31u) sm_sg[sid] = sg_incl;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_base = 0u;
+    for (uint s = 0u; s < sid; s++) sg_base += sm_sg[s];
+    uint my_excl = sg_base + sg_incl - loc_sum;
+
+    if (my_excl < k_val && my_excl + loc_sum >= k_val) {
+        uint run = my_excl;
+        for (uint j = 0u; j < 8u; j++) {
+            uint c = loc[j];
+            if (run + c >= k_val) {
+                sm_win[0] = 2047u - (d0 + j);
+                sm_win[1] = run;
+                sm_win[2] = c;
+                break;
+            }
+            run += c;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint thresh_b = sm_win[0];
+    uint gt_count = sm_win[1];
+    uint eq_cnt = sm_win[2];
+
+    ulong cols = ulong(p.cols);
+    ulong base = ulong(row) * cols;
+    ulong cand_base = ulong(row) * ulong(p.cand_cap);
+    uint cand_cap = p.cand_cap;
+    ulong align_mask = (p.in_dtype == 2u) ? 15ul : 7ul;
+    bool vec4_ok = ((cols & 3ul) == 0ul) && ((ulong(in) & align_mask) == 0ul);
+
+    if (gt_count + eq_cnt <= 512u) {
+        if (vec4_ok) {
+            ulong chunk4 = ((cols >> 2) + ulong(ns) - 1ul) / ulong(ns);
+            ulong start4 = ulong(split_id) * chunk4;
+            ulong end4 = min(cols >> 2, start4 + chunk4);
+            ulong base4 = base >> 2;
+            for (ulong i4 = start4 + ulong(tid); i4 < end4; i4 += 256ul) {
+                uint4 bk = dfm_rtk_bucket11_vec4(in, base4 + i4, p.in_dtype);
+                uint m0 = (bk.x >= thresh_b) ? 1u : 0u;
+                uint m1 = (bk.y >= thresh_b) ? 1u : 0u;
+                uint m2 = (bk.z >= thresh_b) ? 1u : 0u;
+                uint m3 = (bk.w >= thresh_b) ? 1u : 0u;
+                uint cnt = m0 + m1 + m2 + m3;
+                uint sg_tot = simd_sum(cnt);
+                if (sg_tot > 0u) {
+                    uint sg_off = simd_prefix_exclusive_sum(cnt);
+                    uint b_off = 0u;
+                    if (lid == 0u) b_off = atomic_fetch_add_explicit(&g_cand_cnt[row], sg_tot, memory_order_relaxed);
+                    b_off = simd_broadcast_first(b_off) + sg_off;
+                    if (cnt > 0u) {
+                        float4 fv = dfm_rtk_load_vec4(in, base4 + i4, p.in_dtype);
+                        int c0 = int(i4 << 2);
+                        if (m0 && b_off < cand_cap) { cand_val[cand_base + b_off] = fv.x; cand_idx[cand_base + b_off] = c0;     b_off++; }
+                        if (m1 && b_off < cand_cap) { cand_val[cand_base + b_off] = fv.y; cand_idx[cand_base + b_off] = c0 + 1; b_off++; }
+                        if (m2 && b_off < cand_cap) { cand_val[cand_base + b_off] = fv.z; cand_idx[cand_base + b_off] = c0 + 2; b_off++; }
+                        if (m3 && b_off < cand_cap) { cand_val[cand_base + b_off] = fv.w; cand_idx[cand_base + b_off] = c0 + 3; }
+                    }
+                }
+            }
+        } else {
+            ulong chunk = (cols + ulong(ns) - 1ul) / ulong(ns);
+            ulong r_start = ulong(split_id) * chunk;
+            ulong r_end = min(cols, r_start + chunk);
+            for (ulong i = r_start + ulong(tid); i < r_end; i += 256ul) {
+                uint bk = dfm_rtk_bucket11_elem(in, base + i, p.in_dtype);
+                uint take = (bk >= thresh_b) ? 1u : 0u;
+                uint sg_tot = simd_sum(take);
+                if (sg_tot > 0u) {
+                    uint sg_off = simd_prefix_exclusive_sum(take);
+                    uint b_off = 0u;
+                    if (lid == 0u) b_off = atomic_fetch_add_explicit(&g_cand_cnt[row], sg_tot, memory_order_relaxed);
+                    b_off = simd_broadcast_first(b_off) + sg_off;
+                    if (take != 0u && b_off < cand_cap) {
+                        cand_val[cand_base + b_off] = dfm_rtk_load_elem(in, base + i, p.in_dtype);
+                        cand_idx[cand_base + b_off] = int(i);
+                    }
+                }
+            }
+        }
+    } else {
+        uint k_pad = (k_val <= 8u) ? 8u : ((k_val <= 16u) ? 16u : ((k_val <= 32u) ? 32u : 64u));
+        threadgroup float sm_v[512];
+        threadgroup int sm_i[512];
+        threadgroup atomic_uint sm_cnt;
+        if (tid < k_pad) { sm_v[tid] = 0.0f; sm_i[tid] = -1; }
+        if (tid == 0u) atomic_store_explicit(&sm_cnt, k_pad, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float th_v = 0.0f;
+        int th_i = -1;
+
+        ulong chunk = (cols + ulong(ns) - 1ul) / ulong(ns);
+        ulong r_start = ulong(split_id) * chunk;
+        ulong r_end = min(cols, r_start + chunk);
+        for (ulong tile = r_start; tile < r_end; tile += 256ul) {
+            ulong c = tile + ulong(tid);
+            bool pass = false;
+            float v = 0.0f;
+            if (c < r_end) {
+                uint bk = dfm_rtk_bucket11_elem(in, base + c, p.in_dtype);
+                if (bk >= thresh_b) {
+                    v = dfm_rtk_load_elem(in, base + c, p.in_dtype);
+                    pass = (th_i < 0) || dfm_topk_better_f32(v, int(c), th_v, th_i);
+                }
+            }
+            uint pu = pass ? 1u : 0u;
+            uint sg_tot = simd_sum(pu);
+            if (sg_tot > 0u) {
+                uint sg_off = simd_prefix_exclusive_sum(pu);
+                uint b_off = 0u;
+                if (lid == 0u) b_off = atomic_fetch_add_explicit(&sm_cnt, sg_tot, memory_order_relaxed);
+                b_off = simd_broadcast_first(b_off) + sg_off;
+                if (pass) { sm_v[b_off] = v; sm_i[b_off] = int(c); }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint cur = atomic_load_explicit(&sm_cnt, memory_order_relaxed);
+            if (cur >= 256u) {
+                dfm_rtk_stream_flush(sm_v, sm_i, sm_cnt, k_val, k_pad, tid, th_v, th_i);
+            }
+        }
+        dfm_rtk_stream_flush(sm_v, sm_i, sm_cnt, k_val, k_pad, tid, th_v, th_i);
+
+        threadgroup uint sm_base;
+        if (tid == 0u) {
+            uint valid_n = 0u;
+            for (uint j = 0u; j < k_val; j++) if (sm_i[j] >= 0) valid_n++;
+            sm_base = atomic_fetch_add_explicit(&g_cand_cnt[row], valid_n, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < k_val && sm_i[tid] >= 0) {
+            uint dst = sm_base + tid;
+            if (dst < cand_cap) {
+                cand_val[cand_base + dst] = sm_v[tid];
+                cand_idx[cand_base + dst] = sm_i[tid];
+            }
+        }
+    }
+}
+
+kernel void dfm_m4_top_k_radix_sort(
+    const device float *cand_val [[buffer(0)]],
+    const device int *cand_idx [[buffer(1)]],
+    const device uint *g_cand_cnt [[buffer(2)]],
+    device uchar *val_out [[buffer(3)]],
+    device uchar *idx_out [[buffer(4)]],
+    constant TopKRadixParams &p [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]],
+    uint lid [[thread_index_in_simdgroup]]
+) {
+    if (row >= p.rows) return;
+    uint k_val = p.k;
+    uint k_pad = (k_val <= 8u) ? 8u : ((k_val <= 16u) ? 16u : ((k_val <= 32u) ? 32u : 64u));
+    uint cnt = min(g_cand_cnt[row], p.cand_cap);
+    ulong cand_base = ulong(row) * ulong(p.cand_cap);
+
+    threadgroup float sm_v[512];
+    threadgroup int sm_i[512];
+    threadgroup atomic_uint sm_cnt;
+    threadgroup float sm_norm[2];
+
+    if (cnt <= 512u) {
+        uint sort_n = dfm_rtk_next_pow2_min64(cnt);
+        for (uint j = tid; j < sort_n; j += 256u) {
+            if (j < cnt) {
+                sm_v[j] = cand_val[cand_base + j];
+                sm_i[j] = cand_idx[cand_base + j];
+            } else {
+                sm_v[j] = 0.0f;
+                sm_i[j] = -1;
+            }
+        }
+        dfm_rtk_bitonic_desc(sm_v, sm_i, sort_n, tid);
+    } else {
+        if (tid < k_pad) { sm_v[tid] = 0.0f; sm_i[tid] = -1; }
+        if (tid == 0u) atomic_store_explicit(&sm_cnt, k_pad, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float th_v = 0.0f;
+        int th_i = -1;
+        for (uint tile = 0u; tile < cnt; tile += 256u) {
+            uint j = tile + tid;
+            bool pass = false;
+            float v = 0.0f;
+            int idx = -1;
+            if (j < cnt) {
+                v = cand_val[cand_base + j];
+                idx = cand_idx[cand_base + j];
+                pass = (idx >= 0) && (th_i < 0 || dfm_topk_better_f32(v, idx, th_v, th_i));
+            }
+            uint pu = pass ? 1u : 0u;
+            uint sg_tot = simd_sum(pu);
+            if (sg_tot > 0u) {
+                uint sg_off = simd_prefix_exclusive_sum(pu);
+                uint b_off = 0u;
+                if (lid == 0u) b_off = atomic_fetch_add_explicit(&sm_cnt, sg_tot, memory_order_relaxed);
+                b_off = simd_broadcast_first(b_off) + sg_off;
+                if (pass) { sm_v[b_off] = v; sm_i[b_off] = idx; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint cur = atomic_load_explicit(&sm_cnt, memory_order_relaxed);
+            if (cur >= 256u) {
+                dfm_rtk_stream_flush(sm_v, sm_i, sm_cnt, k_val, k_pad, tid, th_v, th_i);
+            }
+        }
+        dfm_rtk_stream_flush(sm_v, sm_i, sm_cnt, k_val, k_pad, tid, th_v, th_i);
+    }
+
+    ulong out_base = ulong(row) * ulong(k_val);
+    uint norm_mode = p.norm_mode;
+    uint val_dtype = p.val_dtype;
+    uint idx_dtype = p.idx_dtype;
+
+    if (norm_mode == 0u) {
+        if (tid < k_val) {
+            dfm_topk_store_val(val_out, out_base + ulong(tid), sm_v[tid], val_dtype);
+            dfm_topk_store_idx(idx_out, out_base + ulong(tid), sm_i[tid], idx_dtype);
+        }
+    } else if (norm_mode == 1u) {
+        float row_max = sm_v[0];
+        float ev = (tid < k_val) ? exp(sm_v[tid] - row_max) : 0.0f;
+        float sg_s = simd_sum(ev);
+        if (lid == 0u && sid < 2u) sm_norm[sid] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sum_e = sm_norm[0] + sm_norm[1];
+        if (tid < k_val) {
+            dfm_topk_store_val(val_out, out_base + ulong(tid), ev / sum_e, val_dtype);
+            dfm_topk_store_idx(idx_out, out_base + ulong(tid), sm_i[tid], idx_dtype);
+        }
+    } else {
+        float fv = (tid < k_val) ? sm_v[tid] : 0.0f;
+        float sg_s = simd_sum(fv);
+        if (lid == 0u && sid < 2u) sm_norm[sid] = sg_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sum_v = sm_norm[0] + sm_norm[1];
+        if (tid < k_val) {
+            dfm_topk_store_val(val_out, out_base + ulong(tid), fv / sum_v, val_dtype);
+            dfm_topk_store_idx(idx_out, out_base + ulong(tid), sm_i[tid], idx_dtype);
+        }
+    }
+}
+
+/* =========================================================================
  * Fused Zero-Temp Weighted Combine (+ Optional Residual Add)
  * ========================================================================= */
 

@@ -175,12 +175,16 @@ defmodule DarkFlameMaster.Dynamic.Plan do
   end
 
   defp resolve_mojo_fallback_graph(graph, relower_fn, _gpu_opts) do
-    if Graph.has_builtin_custom_kernels?(graph) do
+    needs_relower? =
+      Graph.has_builtin_custom_kernels?(graph) or
+        Enum.any?(graph.stages, &match?({:top_k, %{k: k}} when is_integer(k) and k > 32, &1))
+
+    if needs_relower? do
       if is_function(relower_fn, 0) do
         relower_fn.()
       else
         raise ArgumentError,
-              "graph contains native builtin custom kernel(s) that cannot be compiled by Mojo codegen without inline_builtins: true"
+              "graph contains Metal 4 native stage(s) that cannot be compiled by Mojo codegen without inline_builtins: true"
       end
     else
       graph

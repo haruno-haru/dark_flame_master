@@ -58,8 +58,14 @@ defmodule DarkFlameMaster.Dynamic.PlanCache do
               plan
 
             fallback when fallback in [:fallback, :fallback_uncached] ->
-              fb_graph =
-                if Graph.has_builtin_custom_kernels?(graph), do: relower_fn.(), else: graph
+              needs_relower? =
+                Graph.has_builtin_custom_kernels?(graph) or
+                  Enum.any?(
+                    graph.stages,
+                    &match?({:top_k, %{k: k}} when is_integer(k) and k > 32, &1)
+                  )
+
+              fb_graph = if needs_relower?, do: relower_fn.(), else: graph
 
               if Graph.has_host_callbacks?(fb_graph) do
                 Plan.build_plan_from_graph(fb_graph, nil, gpu_opts)

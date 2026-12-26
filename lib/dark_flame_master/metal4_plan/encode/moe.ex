@@ -13,51 +13,143 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
     if rows <= 0 or k <= 0 do
       []
     else
-      if cols < k or k > 32 or rows > max_i32() or cols > max_i32() do
+      if cols < k or k > 64 or rows > max_i32() or cols > max_i32() do
         throw(:metal4_encode_unsupported)
       end
 
-      kid =
-        case s.in_type do
-          {:f, 32} -> k_top_k_norm_f32()
-          {:bf, 16} -> k_top_k_norm_bf16()
-          {:f, 16} -> k_top_k_norm_f16()
-        end
+      case Map.get(ctx.topk_radix, s.val_id) do
+        {true, splits, cand_cap, hist_len, hist_stride, cnt_len, cnt_stride, cand_len,
+         cand_stride, _tot} ->
+          in_dtype =
+            case s.in_type do
+              {:bf, 16} -> 0
+              {:f, 16} -> 1
+              {:f, 32} -> 2
+            end
 
-      {gx, tg_x} =
-        if cols <= 256 do
-          tx = if rows == 1, do: 32, else: 128
-          nwarps = div(tx, 32)
-          {min(ceil_div(rows, nwarps), 65_535), tx}
-        else
-          {min(rows, 65_535), 256}
-        end
+          {tmp_base, _} = Map.fetch!(ctx.scratch, {:topk_radix_tmp, s.val_id})
+          hist_off = tmp_base
+          cnt_off = hist_off + hist_stride
+          cv_off = cnt_off + cnt_stride
+          ci_off = cv_off + cand_stride
 
-      args = [
-        resolve_buf(s.in_id, arg_read(), ctx),
-        resolve_buf(s.val_id, arg_write(), ctx),
-        resolve_buf(s.idx_id, arg_write(), ctx)
-      ]
+          in_r = resolve_buf(s.in_id, arg_read(), ctx)
+          val_w = resolve_buf(s.val_id, arg_write(), ctx)
+          idx_w = resolve_buf(s.idx_id, arg_write(), ctx)
 
-      params =
-        <<u32!(rows)::unsigned-little-32, u32!(cols)::unsigned-little-32,
-          u32!(k)::unsigned-little-32, u32!(s.norm_mode)::unsigned-little-32,
-          u32!(s.val_dtype)::unsigned-little-32, u32!(s.idx_dtype)::unsigned-little-32,
-          0::unsigned-little-32, 0::unsigned-little-32>>
+          hist_w = make_arg(space_scratch(), arg_write(), 0, hist_off, hist_len)
+          hist_rw = make_arg(space_scratch(), arg_rw(), 0, hist_off, hist_len)
+          hist_r = make_arg(space_scratch(), arg_read(), 0, hist_off, hist_len)
+          cnt_w = make_arg(space_scratch(), arg_write(), 0, cnt_off, cnt_len)
+          cnt_rw = make_arg(space_scratch(), arg_rw(), 0, cnt_off, cnt_len)
+          cnt_r = make_arg(space_scratch(), arg_read(), 0, cnt_off, cnt_len)
+          cv_w = make_arg(space_scratch(), arg_write(), 0, cv_off, cand_len)
+          cv_r = make_arg(space_scratch(), arg_read(), 0, cv_off, cand_len)
+          ci_w = make_arg(space_scratch(), arg_write(), 0, ci_off, cand_len)
+          ci_r = make_arg(space_scratch(), arg_read(), 0, ci_off, cand_len)
 
-      [
-        pack_cmd(
-          kid,
-          no_inplace(),
-          no_alias(),
-          no_alias(),
-          0,
-          {gx, 1, 1},
-          {tg_x, 1, 1},
-          args,
-          params
-        )
-      ]
+          params =
+            <<u32!(rows)::unsigned-little-32, u32!(cols)::unsigned-little-32,
+              u32!(k)::unsigned-little-32, u32!(splits)::unsigned-little-32,
+              u32!(in_dtype)::unsigned-little-32, u32!(s.norm_mode)::unsigned-little-32,
+              u32!(s.val_dtype)::unsigned-little-32, u32!(s.idx_dtype)::unsigned-little-32,
+              u32!(cand_cap)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+              0::unsigned-little-32>>
+
+          [
+            pack_cmd(
+              k_top_k_radix_zero(),
+              no_inplace(),
+              no_alias(),
+              no_alias(),
+              0,
+              {rows * 8, 1, 1},
+              {256, 1, 1},
+              [hist_w, cnt_w],
+              params
+            ),
+            pack_cmd(
+              k_top_k_radix_hist(),
+              no_inplace(),
+              no_alias(),
+              no_alias(),
+              0,
+              {splits, rows, 1},
+              {256, 1, 1},
+              [in_r, hist_rw],
+              params
+            ),
+            pack_cmd(
+              k_top_k_radix_compact(),
+              no_inplace(),
+              no_alias(),
+              no_alias(),
+              0,
+              {splits, rows, 1},
+              {256, 1, 1},
+              [in_r, hist_r, cv_w, ci_w, cnt_rw],
+              params
+            ),
+            pack_cmd(
+              k_top_k_radix_sort(),
+              no_inplace(),
+              no_alias(),
+              no_alias(),
+              0,
+              {rows, 1, 1},
+              {256, 1, 1},
+              [cv_r, ci_r, cnt_r, val_w, idx_w],
+              params
+            )
+          ]
+
+        _ ->
+          if k > 32 do
+            throw(:metal4_encode_unsupported)
+          end
+
+          kid =
+            case s.in_type do
+              {:f, 32} -> k_top_k_norm_f32()
+              {:bf, 16} -> k_top_k_norm_bf16()
+              {:f, 16} -> k_top_k_norm_f16()
+            end
+
+          {gx, tg_x} =
+            if cols <= 256 do
+              tx = if rows == 1, do: 32, else: 128
+              nwarps = div(tx, 32)
+              {min(ceil_div(rows, nwarps), 65_535), tx}
+            else
+              {min(rows, 65_535), 256}
+            end
+
+          args = [
+            resolve_buf(s.in_id, arg_read(), ctx),
+            resolve_buf(s.val_id, arg_write(), ctx),
+            resolve_buf(s.idx_id, arg_write(), ctx)
+          ]
+
+          params =
+            <<u32!(rows)::unsigned-little-32, u32!(cols)::unsigned-little-32,
+              u32!(k)::unsigned-little-32, u32!(s.norm_mode)::unsigned-little-32,
+              u32!(s.val_dtype)::unsigned-little-32, u32!(s.idx_dtype)::unsigned-little-32,
+              0::unsigned-little-32, 0::unsigned-little-32>>
+
+          [
+            pack_cmd(
+              kid,
+              no_inplace(),
+              no_alias(),
+              no_alias(),
+              0,
+              {gx, 1, 1},
+              {tg_x, 1, 1},
+              args,
+              params
+            )
+          ]
+      end
     end
   end
 

@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            19u
+#define DFM_M4_BRIDGE_ABI            20u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -339,7 +339,13 @@ typedef enum {
     DFM_M4_K_GATHER_QMM_W4G64_EXPERT_GLU_BF16 = 215,
     DFM_M4_K_GATHER_QMM_W4G64_EXPERT_GLU_F16 = 216,
 
-    DFM_M4_KERNEL_COUNT = 217
+    /* Multi-TG 11-bit radix/histogram row-wise Top-K (k <= 64, large cols) */
+    DFM_M4_K_TOP_K_RADIX_ZERO = 217,
+    DFM_M4_K_TOP_K_RADIX_HIST = 218,
+    DFM_M4_K_TOP_K_RADIX_COMPACT = 219,
+    DFM_M4_K_TOP_K_RADIX_SORT = 220,
+
+    DFM_M4_KERNEL_COUNT = 221
 } DfmM4KernelId;
 
 typedef struct {
