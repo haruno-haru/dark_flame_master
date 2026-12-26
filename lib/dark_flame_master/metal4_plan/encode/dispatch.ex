@@ -26,6 +26,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Dispatch do
              :quant_dequant_mxfp4,
              :gemm,
              :gemm_mixed,
+             :gemm_v2,
              :quant_gather_w4
            ],
       do: GemmQuant.encode_op(op, ctx)

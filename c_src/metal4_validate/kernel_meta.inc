@@ -75,7 +75,11 @@ typedef enum {
     M4_FAM_QMM_MXFP4_GEMV,
     M4_FAM_QMM_MXFP4_NAX,
     M4_FAM_QMM_MXFP4_HW_F16,
-    M4_FAM_QUANT_DEQUANT_MXFP4
+    M4_FAM_QUANT_DEQUANT_MXFP4,
+    M4_FAM_GEMM_V2_FP8,
+    M4_FAM_GEMM_V2_INT8,
+    M4_FAM_QMM_INT8_SUBBYTE,
+    M4_FAM_GEMM_V2_FP8_PERSIST
 } M4KernelFamily;
 
 typedef struct {
@@ -892,6 +896,65 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.write_mask = (uint16_t)(1u << 4);
             m.aux0 = 64u;
             m.aux1 = 64u;
+            return m;
+        case DFM_M4_K_GEMM_FP8_E4M3_NT:
+        case DFM_M4_K_GEMM_FP8_E4M3_NT_INPLACE:
+        case DFM_M4_K_GEMM_FP8_E4M3_NN:
+        case DFM_M4_K_GEMM_FP8_E4M3_NN_INPLACE:
+        case DFM_M4_K_GEMM_FP8_E5M2_NT:
+        case DFM_M4_K_GEMM_FP8_E5M2_NT_INPLACE:
+        case DFM_M4_K_GEMM_FP8_E5M2_NN:
+        case DFM_M4_K_GEMM_FP8_E5M2_NN_INPLACE: {
+            uint16_t off = (uint16_t)(kid - DFM_M4_K_GEMM_FP8_E4M3_NT);
+            m.family = M4_FAM_GEMM_V2_FP8;
+            m.nargs = 4u;
+            m.params_len = sizeof(M4GemmV2Params);
+            m.elem_bytes = 1u;
+            m.is_inplace = (uint8_t)(off & 1u);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : (uint16_t)(kid + 1u);
+            m.alias_a = 2u;
+            m.alias_b = 3u;
+            m.write_mask = (uint16_t)(1u << 3);
+            m.aux0 = 64u;
+            m.aux1 = (uint16_t)((((off / 2u) % 2u) == 0u) ? 1u : 0u); /* 1=NT, 0=NN */
+            return m;
+        }
+        case DFM_M4_K_GEMM_INT8_NT:
+        case DFM_M4_K_GEMM_INT8_NT_INPLACE:
+        case DFM_M4_K_GEMM_INT8_NN:
+        case DFM_M4_K_GEMM_INT8_NN_INPLACE: {
+            uint16_t off = (uint16_t)(kid - DFM_M4_K_GEMM_INT8_NT);
+            m.family = M4_FAM_GEMM_V2_INT8;
+            m.nargs = 4u;
+            m.params_len = sizeof(M4GemmV2Params);
+            m.elem_bytes = 1u;
+            m.is_inplace = (uint8_t)(off & 1u);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : (uint16_t)(kid + 1u);
+            m.alias_a = 2u;
+            m.alias_b = 3u;
+            m.write_mask = (uint16_t)(1u << 3);
+            m.aux0 = 64u;
+            m.aux1 = (uint16_t)((off < 2u) ? 1u : 0u); /* 1=NT, 0=NN */
+            return m;
+        }
+        case DFM_M4_K_QMM_INT8_W4_NAX:
+        case DFM_M4_K_QMM_INT8_W2_NAX:
+            m.family = M4_FAM_QMM_INT8_SUBBYTE;
+            m.nargs = 4u;
+            m.params_len = sizeof(M4GemmV2Params);
+            m.elem_bytes = 1u;
+            m.write_mask = (uint16_t)(1u << 3);
+            m.aux0 = 64u;
+            m.aux1 = (kid == DFM_M4_K_QMM_INT8_W4_NAX) ? 4u : 2u;
+            return m;
+        case DFM_M4_K_GEMM_FP8_E4M3_NT_PERSIST:
+            m.family = M4_FAM_GEMM_V2_FP8_PERSIST;
+            m.nargs = 4u;
+            m.params_len = sizeof(M4GemmV2Params);
+            m.elem_bytes = 1u;
+            m.write_mask = (uint16_t)(1u << 3);
+            m.aux0 = 64u;
+            m.aux1 = 1u;
             return m;
         default:
             return m;

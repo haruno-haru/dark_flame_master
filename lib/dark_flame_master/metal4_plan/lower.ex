@@ -12,6 +12,8 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   def lower_stages(stages, all_nodes, input_slots, opts \\ []) do
     gpu_jit = Keyword.get(opts, :gpu_jit, :auto)
     donated_by_out = Keyword.get(opts, :donated_by_out, %{})
+    output_ids = Keyword.get(opts, :output_ids, MapSet.new())
+    stages = fuse_gemm_v2_residual_stages(stages, all_nodes, output_ids)
 
     Enum.reduce_while(stages, {:ok, %{}, []}, fn stage, {:ok, aliases, ops_rev} ->
       lowered =
@@ -268,8 +270,14 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
 
       :unsupported ->
         case classify_mixed_gemm(st) do
-          {:ok, spec} -> {:ops, [{:gemm_mixed, Map.put(spec, :res_id, nil)}]}
-          :unsupported -> :unsupported
+          {:ok, spec} ->
+            {:ops, [{:gemm_mixed, Map.put(spec, :res_id, nil)}]}
+
+          :unsupported ->
+            case classify_gemm_v2(st) do
+              {:ok, spec} -> {:ops, [{:gemm_v2, Map.put(spec, :res_id, nil)}]}
+              :unsupported -> :unsupported
+            end
         end
     end
   end
@@ -288,12 +296,28 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
         end
 
       :unsupported ->
-        with {:ok, spec} <- classify_mixed_gemm(%{dot | out_node: st.out_node}),
-             {:ok, res_id} <- extract_simple_residual_add(st, all_nodes) do
-          {:ops,
-           [{:gemm_mixed, spec |> Map.put(:res_id, res_id) |> Map.put(:out_id, st.out_node)}]}
-        else
-          _ -> :unsupported
+        case classify_mixed_gemm(%{dot | out_node: st.out_node}) do
+          {:ok, spec} ->
+            case extract_simple_residual_add(st, all_nodes) do
+              {:ok, res_id} ->
+                {:ops,
+                 [
+                   {:gemm_mixed,
+                    spec |> Map.put(:res_id, res_id) |> Map.put(:out_id, st.out_node)}
+                 ]}
+
+              :unsupported ->
+                :unsupported
+            end
+
+          :unsupported ->
+            with {:ok, spec} <- classify_gemm_v2(%{dot | out_node: st.out_node}),
+                 {:ok, res_id} <- extract_simple_residual_add(st, all_nodes) do
+              {:ops,
+               [{:gemm_v2, spec |> Map.put(:res_id, res_id) |> Map.put(:out_id, st.out_node)}]}
+            else
+              _ -> :unsupported
+            end
         end
     end
   end
@@ -3086,6 +3110,153 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
       end
     else
       _ -> :unsupported
+    end
+  end
+
+  defp classify_gemm_v2(st) do
+    fp8_ok? =
+      st.lhs_type in [{:f8_e4m3fn, 8}, {:f, 8}] and st.rhs_type == st.lhs_type and
+        st.type in @float_types
+
+    int8_ok? = st.lhs_type == {:s, 8} and st.rhs_type == {:s, 8} and st.type == {:s, 32}
+
+    with true <- fp8_ok? or int8_ok?,
+         true <- length(st.c1) == 1 and length(st.c2) == 1,
+         true <- length(st.b1) == length(st.b2) do
+      dims1 = Tuple.to_list(st.lhs_shape)
+      dims2 = Tuple.to_list(st.rhs_shape)
+      r1 = length(dims1)
+      r2 = length(dims2)
+      nb = length(st.b1)
+      c1 = hd(st.c1)
+      c2 = hd(st.c2)
+
+      cond do
+        nb == 0 and r1 == 2 and r2 == 2 and c1 == 1 and c2 in [0, 1] ->
+          m = Enum.at(dims1, 0)
+          k = Enum.at(dims1, 1)
+          trans_b? = c2 == 1
+          n = if trans_b?, do: Enum.at(dims2, 0), else: Enum.at(dims2, 1)
+
+          {:ok,
+           %{
+             a_id: st.lhs,
+             b_id: st.rhs,
+             out_id: st.out_node,
+             lhs_type: st.lhs_type,
+             rhs_type: st.rhs_type,
+             type: st.type,
+             m: m,
+             n: n,
+             k: k,
+             trans_b?: trans_b?,
+             batch: 1
+           }}
+
+        nb >= 1 and st.b1 == Enum.to_list(0..(nb - 1)//1) and st.b2 == st.b1 and
+          r1 == nb + 2 and r2 == nb + 2 and c1 == nb + 1 and c2 in [nb, nb + 1] ->
+          batch = dims1 |> Enum.take(nb) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+          m = Enum.at(dims1, nb)
+          k = Enum.at(dims1, nb + 1)
+          trans_b? = c2 == nb + 1
+          n = if trans_b?, do: Enum.at(dims2, nb), else: Enum.at(dims2, nb + 1)
+
+          {:ok,
+           %{
+             a_id: st.lhs,
+             b_id: st.rhs,
+             out_id: st.out_node,
+             lhs_type: st.lhs_type,
+             rhs_type: st.rhs_type,
+             type: st.type,
+             m: m,
+             n: n,
+             k: k,
+             trans_b?: trans_b?,
+             batch: batch
+           }}
+
+        true ->
+          :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp fuse_gemm_v2_residual_stages(stages, all_nodes, output_ids) do
+    alias DarkFlameMaster.Graph.Stage
+    consumers = Stage.count_stage_consumers(stages)
+    indexed = Enum.with_index(stages)
+
+    match =
+      Enum.find_value(indexed, fn
+        {{:dot, dot_st}, dot_idx} ->
+          dot_out = dot_st.out_node
+
+          if not MapSet.member?(output_ids, dot_out) and
+               Map.get(consumers, dot_out, 0) == 1 and
+               match?({:ok, _}, classify_gemm_v2(dot_st)) do
+            Enum.find_value(indexed, fn
+              {{:fused_elem, elem_st}, elem_idx} when elem_idx > dot_idx ->
+                out_nodes = Map.get(elem_st, :out_nodes, [elem_st.out_node])
+
+                with [out_id] <- out_nodes,
+                     [%{id: ^out_id, op: :add, args: [a, b], shape: out_shape, type: out_type}] <-
+                       elem_st.nodes,
+                     true <- out_shape == dot_st.out_shape and out_type == dot_st.type,
+                     res_id when is_integer(res_id) and res_id != dot_out <-
+                       (cond do
+                          a == dot_out and b != dot_out -> b
+                          b == dot_out and a != dot_out -> a
+                          true -> nil
+                        end),
+                     true <- res_id in elem_st.inputs,
+                     %{shape: ^out_shape, type: ^out_type} <- Map.get(all_nodes, res_id) do
+                  {dot_idx, elem_idx}
+                else
+                  _ -> nil
+                end
+
+              _ ->
+                nil
+            end)
+          end
+
+        _ ->
+          nil
+      end)
+
+    case match do
+      nil ->
+        stages
+
+      {dot_idx, elem_idx} ->
+        {:dot, dot_st} = Enum.at(stages, dot_idx)
+        {:fused_elem, elem_st} = Enum.at(stages, elem_idx)
+
+        fused =
+          {:dot_fused,
+           %{
+             id: elem_st.id,
+             out_node: elem_st.out_node,
+             dot: dot_st,
+             epilogue: elem_st,
+             out_shape: elem_st.shape,
+             type: elem_st.type,
+             size: elem_st.size
+           }}
+
+        stages
+        |> Enum.with_index()
+        |> Enum.flat_map(fn {st, idx} ->
+          cond do
+            idx == dot_idx -> []
+            idx == elem_idx -> [fused]
+            true -> [st]
+          end
+        end)
+        |> fuse_gemm_v2_residual_stages(all_nodes, output_ids)
     end
   end
 

@@ -697,6 +697,153 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
     end
   end
 
+  def encode_op({:gemm_v2, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    batch = eval_dim(s.batch, ctx.dims)
+
+    if m <= 0 or n <= 0 or batch <= 0 do
+      []
+    else
+      if not ctx.metal41_ok? or k < 32 or rem(k, 32) != 0 or
+           (not s.trans_b? and rem(n, 32) != 0) do
+        throw(:metal4_encode_unsupported)
+      end
+
+      m_cut =
+        case s.lhs_type do
+          {:s, 8} -> 16
+          _ -> if(ctx.apple11?, do: 16, else: 128)
+        end
+
+      if m < m_cut do
+        throw(:metal4_encode_unsupported)
+      end
+
+      _ = i32_nonneg!(m)
+      _ = i32_nonneg!(n)
+      _ = i32_nonneg!(k)
+
+      a_arg = resolve_buf(s.a_id, arg_read(), ctx)
+      b_arg = resolve_buf(s.b_id, arg_read(), ctx)
+
+      if rem(arg_offset(a_arg), 16) != 0 or rem(arg_offset(b_arg), 16) != 0 do
+        throw(:metal4_encode_unsupported)
+      end
+
+      has_res? = s.res_id != nil
+      res_arg = if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg())
+      out_arg = resolve_buf(s.out_id, if(has_res?, do: arg_rw(), else: arg_write()), ctx)
+
+      out_dtype_code =
+        case s.type do
+          {:bf, 16} -> 0
+          {:f, 16} -> 1
+          {:f, 32} -> 2
+          {:s, 32} -> 3
+        end
+
+      tiles_n = ceil_div(n, 64)
+      tiles_m = ceil_div(m, 64)
+      total_tiles = tiles_m * tiles_n * batch
+      persist_env = System.get_env("DFM_M4_PERSISTENT")
+
+      use_persist? =
+        ctx.apple11? and ctx.persistent_tg_128 > 0 and
+          s.lhs_type == {:f8_e4m3fn, 8} and s.trans_b? and not has_res? and
+          persist_env != "0" and
+          (persist_env == "1" or (m <= 128 and total_tiles <= ctx.persistent_tg_128 * 2))
+
+      args = [a_arg, b_arg, res_arg, out_arg]
+
+      if use_persist? do
+        persist_tgs = min(ctx.persistent_tg_128, total_tiles)
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32,
+            u32!(k)::unsigned-little-32, u32!(out_dtype_code)::unsigned-little-32,
+            0::unsigned-little-32, u32!(batch)::unsigned-little-32,
+            u32!(m * k)::unsigned-little-32, u32!(k * n)::unsigned-little-32,
+            u32!(m * n)::unsigned-little-32, u32!(persist_tgs)::unsigned-little-32,
+            0::unsigned-little-32, 0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            k_gemm_fp8_e4m3_nt_persist(),
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {persist_tgs, 1, 1},
+            {128, 1, 1},
+            args,
+            params
+          )
+        ]
+      else
+        {kid, kid_inpl} =
+          case {s.lhs_type, s.trans_b?} do
+            {{:f8_e4m3fn, 8}, true} ->
+              {k_gemm_fp8_e4m3_nt(), k_gemm_fp8_e4m3_nt_inplace()}
+
+            {{:f8_e4m3fn, 8}, false} ->
+              {k_gemm_fp8_e4m3_nn(), k_gemm_fp8_e4m3_nn_inplace()}
+
+            {{:f, 8}, true} ->
+              {k_gemm_fp8_e5m2_nt(), k_gemm_fp8_e5m2_nt_inplace()}
+
+            {{:f, 8}, false} ->
+              {k_gemm_fp8_e5m2_nn(), k_gemm_fp8_e5m2_nn_inplace()}
+
+            {{:s, 8}, true} ->
+              {k_gemm_int8_nt(), k_gemm_int8_nt_inplace()}
+
+            {{:s, 8}, false} ->
+              {k_gemm_int8_nn(), k_gemm_int8_nn_inplace()}
+          end
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32,
+            u32!(k)::unsigned-little-32, u32!(out_dtype_code)::unsigned-little-32,
+            bool_u32(has_res?)::unsigned-little-32, u32!(batch)::unsigned-little-32,
+            u32!(m * k)::unsigned-little-32, u32!(k * n)::unsigned-little-32,
+            u32!(m * n)::unsigned-little-32, 0::unsigned-little-32,
+            0::unsigned-little-32, 0::unsigned-little-32>>
+
+        if has_res? do
+          [
+            pack_cmd(
+              kid,
+              kid_inpl,
+              2,
+              3,
+              flag_null_alias_a_on_inpl(),
+              {tiles_n, tiles_m, batch},
+              {128, 1, 1},
+              args,
+              params
+            )
+          ]
+        else
+          [
+            pack_cmd(
+              kid,
+              no_inplace(),
+              no_alias(),
+              no_alias(),
+              0,
+              {tiles_n, tiles_m, batch},
+              {128, 1, 1},
+              args,
+              params
+            )
+          ]
+        end
+      end
+    end
+  end
+
   def encode_op({:quant_gather_w4, s}, ctx) do
     n_tok = eval_dim(s.n_tok, ctx.dims)
     dim = eval_dim(s.dim, ctx.dims)

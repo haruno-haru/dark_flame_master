@@ -62,6 +62,10 @@ static void init_fake_ctx(DfmM4Ctx *ctx) {
     ctx->fast_nax_ok = 1;
     ctx->staged_w4_ok = 1;
     ctx->prefill_nax_ok = 1;
+    ctx->apple11 = 1;
+    ctx->metal41_ok = 1;
+    ctx->persistent_tg_128 = 96u;
+    ctx->gpu_core_count = 12u;
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         ctx->psos[i] = &g_fake_pso_objs[i];
         ctx->max_tg_threads[i] = 1024u;
@@ -296,7 +300,7 @@ static DfmM4Cmd make_qmm_fused_cmd(
 
 static void test_kernel_metadata_table(void) {
     CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
-    uint8_t fam_seen[M4_FAM_QUANT_DEQUANT_MXFP4 + 1];
+    uint8_t fam_seen[M4_FAM_GEMM_V2_FP8_PERSIST + 1];
     memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
@@ -306,7 +310,7 @@ static void test_kernel_metadata_table(void) {
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
         CHECK(m.family != M4_FAM_UNKNOWN);
-        CHECK((unsigned)m.family <= (unsigned)M4_FAM_QUANT_DEQUANT_MXFP4);
+        CHECK((unsigned)m.family <= (unsigned)M4_FAM_GEMM_V2_FP8_PERSIST);
         fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
@@ -321,7 +325,7 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
-    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_QUANT_DEQUANT_MXFP4; f++) {
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_GEMM_V2_FP8_PERSIST; f++) {
         CHECK(fam_seen[f] == 1u);
     }
     uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
@@ -353,7 +357,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
 
     M4KernelFamily bad_fams[] = {
         M4_FAM_UNKNOWN,
-        (M4KernelFamily)(M4_FAM_QUANT_DEQUANT_MXFP4 + 1),
+        (M4KernelFamily)(M4_FAM_GEMM_V2_FP8_PERSIST + 1),
         (M4KernelFamily)999,
         (M4KernelFamily)-1
     };
@@ -362,7 +366,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
         memset(&meta, 0, sizeof(meta));
         meta.family = bad_fams[i];
         int32_t rc = dfm_m4_validate_kernel_params(
-            &meta, &cmd, 64u, rargs, &eff_rmask, &eff_wmask, &full_wmask, rbytes, wbytes
+            &ctx, &meta, &cmd, 64u, rargs, &eff_rmask, &eff_wmask, &full_wmask, rbytes, wbytes
         );
         CHECK(rc == DFM_M4_E_UNSUPPORTED);
     }
@@ -2788,6 +2792,60 @@ static void build_valid_plan_for_kid(
             memcpy(cmds[0].params, &p, sizeof(p));
             break;
         }
+        case M4_FAM_GEMM_V2_FP8:
+        case M4_FAM_GEMM_V2_INT8:
+        case M4_FAM_QMM_INT8_SUBBYTE:
+        case M4_FAM_GEMM_V2_FP8_PERSIST: {
+            uint32_t M = 64u, N = 64u, K = 64u, batch = 1u;
+            uint32_t out_dt = (bm.family == M4_FAM_GEMM_V2_FP8 || bm.family == M4_FAM_GEMM_V2_FP8_PERSIST) ? 2u : 3u;
+            uint64_t o_eb = (out_dt >= 2u) ? 4u : 2u;
+            uint64_t a_b = (uint64_t)M * K;
+            uint64_t b_b = (bm.family == M4_FAM_QMM_INT8_SUBBYTE)
+                ? ((uint64_t)N * (K / ((bm.aux1 == 4u) ? 2u : 4u)))
+                : ((uint64_t)K * N);
+            uint64_t o_b = (uint64_t)M * N * o_eb;
+            ins[0] = make_binding(0u, 0u, a_b, 65536u);
+            ins[1] = make_binding(1u, 0u, b_b, 65536u);
+            ins[2] = make_binding(2u, 0u, o_b, 65536u);
+            outs[0] = want_inpl ? ins[2] : make_binding(10u, 0u, o_b, 65536u);
+            *out_num_in = 3u; *out_num_out = 1u; *out_ncmd = 1u;
+            cmds[0].kernel_id = base_kid;
+            cmds[0].kernel_inplace = want_inpl ? kid : 0xFFFFu;
+            cmds[0].nargs = 4u;
+            cmds[0].params_len = sizeof(M4GemmV2Params);
+            cmds[0].alias_a = want_inpl ? 2u : 0xFFu;
+            cmds[0].alias_b = want_inpl ? 3u : 0xFFu;
+            cmds[0].cmd_flags = want_inpl ? DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL : 0u;
+            if (bm.family == M4_FAM_GEMM_V2_FP8_PERSIST) {
+                cmds[0].grid[0] = 16u; cmds[0].grid[1] = 1u; cmds[0].grid[2] = 1u;
+            } else {
+                cmds[0].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(N, 64u);
+                cmds[0].grid[1] = (uint32_t)dfm_m4_ceil_div_u64(M, 64u);
+                cmds[0].grid[2] = batch;
+            }
+            cmds[0].tg[0] = 128u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
+            cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, a_b);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, b_b);
+            cmds[0].args[2] = want_inpl
+                ? make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, o_b)
+                : make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+            cmds[0].args[3] = make_arg(
+                DFM_M4_SPACE_OUT,
+                want_inpl ? (DFM_M4_ARG_READ | DFM_M4_ARG_WRITE) : DFM_M4_ARG_WRITE,
+                0u, 0u, o_b
+            );
+            M4GemmV2Params p;
+            memset(&p, 0, sizeof(p));
+            p.M = M; p.N = N; p.K = K; p.out_dtype = out_dt;
+            p.epilogue = want_inpl ? 1u : 0u;
+            p.batch_count = batch;
+            p.a_batch_stride = M * K;
+            p.b_batch_stride = (uint32_t)b_b;
+            p.out_batch_stride = M * N;
+            p.persist_tgs = (bm.family == M4_FAM_GEMM_V2_FP8_PERSIST) ? 16u : 0u;
+            memcpy(cmds[0].params, &p, sizeof(p));
+            break;
+        }
         default:
             CHECK(0);
             break;
@@ -3549,6 +3607,41 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.has_bias = 0u;
         c->tg[0] = 256u;
         c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64((uint64_t)p.rows * (p.k_in / 16u), 256u);
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_GEMM_V2_FP8 ||
+               m->family == M4_FAM_GEMM_V2_INT8 ||
+               m->family == M4_FAM_QMM_INT8_SUBBYTE ||
+               m->family == M4_FAM_GEMM_V2_FP8_PERSIST) {
+        M4GemmV2Params p;
+        memset(&p, 0, sizeof(p));
+        p.M = 16u + rng_u32(96u);
+        p.N = (m->aux1 == 0u) ? ((1u + rng_u32(4u)) * 32u) : (1u + rng_u32(96u));
+        p.K = (1u + rng_u32(4u)) * 32u;
+        p.out_dtype = (m->family == M4_FAM_GEMM_V2_FP8 || m->family == M4_FAM_GEMM_V2_FP8_PERSIST)
+            ? rng_u32(3u) : 3u;
+        p.epilogue = (m->family == M4_FAM_GEMM_V2_FP8_PERSIST)
+            ? 0u : ((c->kernel_inplace != 0xFFFFu) ? 1u : rng_u32(2u));
+        p.batch_count = 1u + rng_u32(2u);
+        p.a_batch_stride = p.M * p.K;
+        if (m->family == M4_FAM_QMM_INT8_SUBBYTE) {
+            uint32_t k_div = (m->aux1 == 4u) ? 2u : 4u;
+            p.b_batch_stride = (p.N * (p.K / k_div) + 15u) & ~15u;
+        } else {
+            p.b_batch_stride = p.K * p.N;
+        }
+        p.out_batch_stride = p.M * p.N;
+        c->tg[0] = 128u;
+        if (m->family == M4_FAM_GEMM_V2_FP8_PERSIST) {
+            p.persist_tgs = 1u + rng_u32(96u);
+            c->grid[0] = p.persist_tgs;
+            c->grid[1] = 1u;
+            c->grid[2] = 1u;
+        } else {
+            p.persist_tgs = 0u;
+            c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, 64u);
+            c->grid[1] = (uint32_t)dfm_m4_ceil_div_u64(p.M, 64u);
+            c->grid[2] = p.batch_count;
+        }
         memcpy(c->params, &p, sizeof(p));
     }
 }
@@ -6763,6 +6856,217 @@ static void test_mxfp4_validation(void) {
     printf("PASS: test_mxfp4_validation\n");
 }
 
+static void test_gemm_v2_validation(void) {
+    DfmM4Ctx ctx;
+    init_fake_ctx(&ctx);
+    uint8_t plan[sizeof(DfmM4PlanHdr) + sizeof(DfmM4Cmd)];
+
+    /* 1) FP8 E4M3 & E5M2 (NT + NN, bf16/f16/f32, batched, residual + donated inplace) */
+    const uint16_t fp8_kids[4] = {
+        DFM_M4_K_GEMM_FP8_E4M3_NT,
+        DFM_M4_K_GEMM_FP8_E4M3_NN,
+        DFM_M4_K_GEMM_FP8_E5M2_NT,
+        DFM_M4_K_GEMM_FP8_E5M2_NN
+    };
+    const uint16_t fp8_inpl[4] = {
+        DFM_M4_K_GEMM_FP8_E4M3_NT_INPLACE,
+        DFM_M4_K_GEMM_FP8_E4M3_NN_INPLACE,
+        DFM_M4_K_GEMM_FP8_E5M2_NT_INPLACE,
+        DFM_M4_K_GEMM_FP8_E5M2_NN_INPLACE
+    };
+
+    for (int i = 0; i < 4; i++) {
+        int is_nn = (i & 1) != 0;
+        uint32_t M = 70u, N = is_nn ? 96u : 70u, K = 64u, B = 2u;
+        for (uint32_t dt = 0u; dt <= 2u; dt++) {
+            uint64_t o_eb = (dt == 2u) ? 4u : 2u;
+            uint64_t a_b = (uint64_t)B * M * K;
+            uint64_t b_b = (uint64_t)B * K * N;
+            uint64_t o_b = (uint64_t)B * M * N * o_eb;
+
+            DfmM4BufBinding ins[3] = {
+                make_binding(0u, 0u, a_b, 131072u),
+                make_binding(1u, 0u, b_b, 131072u),
+                make_binding(2u, 0u, o_b, 131072u)
+            };
+            DfmM4BufBinding outs[1] = { make_binding(3u, 0u, o_b, 131072u) };
+
+            DfmM4Cmd cmd;
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.kernel_id = fp8_kids[i];
+            cmd.kernel_inplace = fp8_inpl[i];
+            cmd.nargs = 4u;
+            cmd.params_len = sizeof(M4GemmV2Params);
+            cmd.alias_a = 2u; cmd.alias_b = 3u;
+            cmd.cmd_flags = DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL;
+            cmd.grid[0] = (N + 63u) / 64u;
+            cmd.grid[1] = (M + 63u) / 64u;
+            cmd.grid[2] = B;
+            cmd.tg[0] = 128u; cmd.tg[1] = 1u; cmd.tg[2] = 1u;
+            cmd.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, a_b);
+            cmd.args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, b_b);
+            cmd.args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, o_b);
+            cmd.args[3] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 0u, 0u, o_b);
+
+            M4GemmV2Params p;
+            memset(&p, 0, sizeof(p));
+            p.M = M; p.N = N; p.K = K; p.out_dtype = dt; p.epilogue = 1u;
+            p.batch_count = B;
+            p.a_batch_stride = M * K;
+            p.b_batch_stride = K * N;
+            p.out_batch_stride = M * N;
+            memcpy(cmd.params, &p, sizeof(p));
+            size_t plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+            CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 3u, outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+            DfmM4BufBinding outs_don[1] = { ins[2] };
+            CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 3u, outs_don, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+            /* Reject out_dtype == 3 (s32) for FP8 */
+            p.out_dtype = 3u;
+            memcpy(cmd.params, &p, sizeof(p));
+            plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+            CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 3u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+            /* Reject K % 32 != 0 */
+            p.out_dtype = dt; p.K = 48u;
+            memcpy(cmd.params, &p, sizeof(p));
+            plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+            CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 3u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+            /* Reject NN N % 32 != 0 */
+            if (is_nn) {
+                p.K = K; p.N = 80u;
+                cmd.grid[0] = (p.N + 63u) / 64u;
+                memcpy(cmd.params, &p, sizeof(p));
+                plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+                CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 3u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+                p.N = N; cmd.grid[0] = (N + 63u) / 64u;
+            }
+
+            /* Reject unaligned 16B A/B binding */
+            p.K = K;
+            memcpy(cmd.params, &p, sizeof(p));
+            plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+            DfmM4BufBinding bad_a[3] = { make_binding(0u, 8u, a_b, 131072u), ins[1], ins[2] };
+            CHECK(validate_plan_no_jit(&ctx, plan, plen, bad_a, 3u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        }
+    }
+
+    /* 2) INT8 x INT8 -> INT32 (NT & NN) + INT8 x {W4, W2} -> INT32 */
+    const uint16_t int_kids[4] = {
+        DFM_M4_K_GEMM_INT8_NT,
+        DFM_M4_K_GEMM_INT8_NN,
+        DFM_M4_K_QMM_INT8_W4_NAX,
+        DFM_M4_K_QMM_INT8_W2_NAX
+    };
+    for (int i = 0; i < 4; i++) {
+        uint32_t M = 32u, N = 64u, K = 64u;
+        uint64_t a_b = (uint64_t)M * K;
+        uint64_t b_b = (i == 2) ? ((uint64_t)N * (K / 2u))
+                     : ((i == 3) ? ((uint64_t)N * (K / 4u)) : ((uint64_t)K * N));
+        uint64_t o_b = (uint64_t)M * N * 4u;
+
+        DfmM4BufBinding ins[2] = {
+            make_binding(0u, 0u, a_b, 65536u),
+            make_binding(1u, 0u, b_b, 65536u)
+        };
+        DfmM4BufBinding outs[1] = { make_binding(3u, 0u, o_b, 65536u) };
+
+        DfmM4Cmd cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.kernel_id = int_kids[i];
+        cmd.kernel_inplace = 0xFFFFu;
+        cmd.nargs = 4u;
+        cmd.params_len = sizeof(M4GemmV2Params);
+        cmd.alias_a = 0xFFu; cmd.alias_b = 0xFFu;
+        cmd.grid[0] = 1u; cmd.grid[1] = 1u; cmd.grid[2] = 1u;
+        cmd.tg[0] = 128u; cmd.tg[1] = 1u; cmd.tg[2] = 1u;
+        cmd.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, a_b);
+        cmd.args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, b_b);
+        cmd.args[2] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+        cmd.args[3] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, o_b);
+
+        M4GemmV2Params p;
+        memset(&p, 0, sizeof(p));
+        p.M = M; p.N = N; p.K = K; p.out_dtype = 3u; p.epilogue = 0u;
+        p.batch_count = 1u; p.a_batch_stride = M * K; p.b_batch_stride = (uint32_t)b_b; p.out_batch_stride = M * N;
+        memcpy(cmd.params, &p, sizeof(p));
+        size_t plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        /* Reject non-s32 out_dtype for INT8/sub-byte */
+        p.out_dtype = 2u;
+        memcpy(cmd.params, &p, sizeof(p));
+        plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
+    /* 3) Persistent-TG FP8 E4M3 NT: bounds on persist_tgs and persistent_tg_128 */
+    {
+        uint32_t M = 128u, N = 128u, K = 64u;
+        uint64_t a_b = (uint64_t)M * K;
+        uint64_t b_b = (uint64_t)N * K;
+        uint64_t o_b = (uint64_t)M * N * 4u;
+        DfmM4BufBinding ins[2] = {
+            make_binding(0u, 0u, a_b, 65536u),
+            make_binding(1u, 0u, b_b, 65536u)
+        };
+        DfmM4BufBinding outs[1] = { make_binding(3u, 0u, o_b, 65536u) };
+
+        DfmM4Cmd cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.kernel_id = DFM_M4_K_GEMM_FP8_E4M3_NT_PERSIST;
+        cmd.kernel_inplace = 0xFFFFu;
+        cmd.nargs = 4u;
+        cmd.params_len = sizeof(M4GemmV2Params);
+        cmd.alias_a = 0xFFu; cmd.alias_b = 0xFFu;
+        cmd.grid[0] = 96u; cmd.grid[1] = 1u; cmd.grid[2] = 1u;
+        cmd.tg[0] = 128u; cmd.tg[1] = 1u; cmd.tg[2] = 1u;
+        cmd.args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, a_b);
+        cmd.args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, b_b);
+        cmd.args[2] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+        cmd.args[3] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, o_b);
+
+        M4GemmV2Params p;
+        memset(&p, 0, sizeof(p));
+        p.M = M; p.N = N; p.K = K; p.out_dtype = 2u; p.epilogue = 0u;
+        p.batch_count = 1u; p.a_batch_stride = M * K; p.b_batch_stride = N * K; p.out_batch_stride = M * N;
+        p.persist_tgs = 96u;
+        memcpy(cmd.params, &p, sizeof(p));
+        size_t plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        /* Reject persist_tgs > ctx.persistent_tg_128 */
+        p.persist_tgs = 97u; cmd.grid[0] = 97u;
+        memcpy(cmd.params, &p, sizeof(p));
+        plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        /* Reject persist_tgs == 0 */
+        p.persist_tgs = 0u; cmd.grid[0] = 1u;
+        memcpy(cmd.params, &p, sizeof(p));
+        plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        /* Reject when ctx.persistent_tg_128 == 0 (e.g. Apple10) */
+        p.persist_tgs = 16u; cmd.grid[0] = 16u;
+        memcpy(cmd.params, &p, sizeof(p));
+        plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        ctx.persistent_tg_128 = 0u;
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        ctx.persistent_tg_128 = 96u;
+
+        /* Reject epilogue != 0 for persistent kernel */
+        p.epilogue = 1u;
+        memcpy(cmd.params, &p, sizeof(p));
+        plen = pack_plan(plan, sizeof(plan), &cmd, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 2u, outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
+    printf("PASS: test_gemm_v2_validation\n");
+}
+
 int main(void) {
     test_kernel_metadata_table();
     test_unknown_kernel_and_family_rejection();
@@ -6789,6 +7093,7 @@ int main(void) {
     test_moe_expert_glu_validation();
     test_top_k_radix_validation();
     test_mxfp4_validation();
+    test_gemm_v2_validation();
     test_all_extended_opcodes_accept_and_unsupported();
     test_fuzz_malformed_pod_20000();
     printf("ALL METAL 4 PURE-C VALIDATOR & 20K FUZZ TESTS PASSED\n");

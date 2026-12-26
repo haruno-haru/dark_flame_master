@@ -26,6 +26,7 @@
  * initialization and plan-wide donation liveness tracking.
  */
 static int32_t dfm_m4_validate_kernel_params(
+    const DfmM4Ctx *ctx,
     const M4KernelMeta *meta,
     const DfmM4Cmd *cmd,
     uint64_t tg_total,
@@ -47,6 +48,7 @@ static int32_t dfm_m4_validate_kernel_params(
     }
 
     M4ParamValCtx vc;
+    vc.ctx = ctx;
     vc.meta = meta;
     vc.cmd = cmd;
     vc.tg_total = tg_total;
@@ -141,6 +143,14 @@ static int32_t dfm_m4_prepare_cmd_bindings(
                     M4GemmParams gp;
                     memcpy(&gp, cmd->params, sizeof(gp));
                     if (gp.epilogue != 1u) {
+                        allow_inplace = 0;
+                    }
+                } else if ((base_meta->family == M4_FAM_GEMM_V2_FP8 ||
+                            base_meta->family == M4_FAM_GEMM_V2_INT8) &&
+                           cmd->params_len == sizeof(M4GemmV2Params)) {
+                    M4GemmV2Params vp;
+                    memcpy(&vp, cmd->params, sizeof(vp));
+                    if (vp.epilogue != 1u) {
                         allow_inplace = 0;
                     }
                 } else if (base_meta->family == M4_FAM_WEIGHTED_COMBINE &&
@@ -532,7 +542,7 @@ static int32_t dfm_m4_validate_plan_internal(
             facts.pso = ctx->psos[eff_kernel];
             facts.max_tg = max_tpg;
             rc = dfm_m4_validate_kernel_params(
-                &eff_meta, &cmd, tg_total, rargs,
+                ctx, &eff_meta, &cmd, tg_total, rargs,
                 &facts.eff_rmask, &facts.eff_wmask, &facts.full_wmask,
                 facts.read_bytes, facts.write_bytes
             );

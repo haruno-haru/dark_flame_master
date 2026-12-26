@@ -37,6 +37,21 @@ struct GemmParams {
     uint out_batch_stride;
 };
 
+struct GemmV2Params {
+    uint M;
+    uint N;
+    uint K;
+    uint out_dtype;        /* 0: bf16, 1: f16, 2: f32, 3: s32 */
+    uint epilogue;         /* 0: none, 1: separate residual, 2: in-place residual */
+    uint batch_count;
+    uint a_batch_stride;
+    uint b_batch_stride;
+    uint out_batch_stride;
+    uint persist_tgs;      /* 0 for non-persistent; 1..persistent_tg_128 for persistent */
+    uint pad0;
+    uint pad1;
+};
+
 struct RmsNormParams {
     uint rows;
     uint cols;

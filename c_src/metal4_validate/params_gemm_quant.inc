@@ -348,6 +348,134 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             }
             break;
         }
+        case M4_FAM_GEMM_V2_FP8:
+        case M4_FAM_GEMM_V2_INT8:
+        case M4_FAM_QMM_INT8_SUBBYTE:
+        case M4_FAM_GEMM_V2_FP8_PERSIST: {
+            M4GemmV2Params p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (tg_total != 128u || p.M == 0u || p.N == 0u || p.K < 32u || (p.K % 32u) != 0u ||
+                p.batch_count == 0u || p.epilogue > 2u || p.pad0 != 0u || p.pad1 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (p.M > (uint32_t)INT32_MAX || p.N > (uint32_t)INT32_MAX ||
+                p.K > (uint32_t)INT32_MAX) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (meta->is_inplace && p.epilogue == 0u) return DFM_M4_E_BOUNDS;
+            if (!meta->is_inplace && p.epilogue == 2u) return DFM_M4_E_BOUNDS;
+            if (!meta->is_inplace && p.epilogue == 0u && cmd->kernel_inplace != 0xFFFFu) {
+                return DFM_M4_E_BOUNDS;
+            }
+
+            uint64_t o_eb = 0u;
+            uint64_t tiles_n = dfm_m4_ceil_div_u64(p.N, 64u);
+            uint64_t tiles_m = dfm_m4_ceil_div_u64(p.M, 64u);
+            uint64_t prod_tiles = 0u;
+            if (!dfm_m4_mul_u64(tiles_m, tiles_n, &prod_tiles) ||
+                prod_tiles > UINT32_MAX || tiles_m > UINT32_MAX / 8u) {
+                return DFM_M4_E_BOUNDS;
+            }
+
+            if (meta->family == M4_FAM_GEMM_V2_FP8) {
+                if (p.out_dtype > 2u || p.persist_tgs != 0u) return DFM_M4_E_BOUNDS;
+                if (meta->aux1 == 0u && (p.N % 32u) != 0u) return DFM_M4_E_BOUNDS;
+                o_eb = (p.out_dtype == 2u) ? 4u : 2u;
+                if (cmd->grid[0] != tiles_n || cmd->grid[1] != tiles_m ||
+                    cmd->grid[2] != p.batch_count) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            } else if (meta->family == M4_FAM_GEMM_V2_FP8_PERSIST) {
+                if (p.out_dtype > 2u || p.epilogue != 0u) return DFM_M4_E_BOUNDS;
+                if (vc->ctx == NULL || vc->ctx->persistent_tg_128 == 0u ||
+                    p.persist_tgs == 0u || p.persist_tgs > vc->ctx->persistent_tg_128) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                o_eb = (p.out_dtype == 2u) ? 4u : 2u;
+                if (cmd->grid[0] != p.persist_tgs || cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            } else if (meta->family == M4_FAM_GEMM_V2_INT8) {
+                if (p.out_dtype != 3u || p.persist_tgs != 0u) return DFM_M4_E_BOUNDS;
+                if (meta->aux1 == 0u && (p.N % 32u) != 0u) return DFM_M4_E_BOUNDS;
+                o_eb = 4u;
+                if (cmd->grid[0] != tiles_n || cmd->grid[1] != tiles_m ||
+                    cmd->grid[2] != p.batch_count) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            } else {
+                /* M4_FAM_QMM_INT8_SUBBYTE (W4 / W2 packed NT -> s32) */
+                if (p.out_dtype != 3u || p.epilogue > 1u || p.persist_tgs != 0u) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                o_eb = 4u;
+                if (cmd->grid[0] != tiles_n || cmd->grid[1] != tiles_m ||
+                    cmd->grid[2] != p.batch_count) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            }
+
+            uint64_t mk = 0u, b_slice_bytes = 0u, mn = 0u;
+            if (!dfm_m4_mul_u64(p.M, p.K, &mk) || !dfm_m4_mul_u64(p.M, p.N, &mn)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (meta->family == M4_FAM_QMM_INT8_SUBBYTE) {
+                uint32_t k_div = (meta->aux1 == 4u) ? 2u : 4u;
+                if (!dfm_m4_mul_u64(p.N, p.K / k_div, &b_slice_bytes)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            } else {
+                if (!dfm_m4_mul_u64(p.K, p.N, &b_slice_bytes)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            }
+
+            if (p.batch_count > 1u) {
+                if ((uint64_t)p.out_batch_stride < mn) return DFM_M4_E_BOUNDS;
+                if ((p.a_batch_stride % 16u) != 0u || (p.b_batch_stride % 16u) != 0u) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            }
+
+            uint64_t a_bytes = mk, b_bytes = b_slice_bytes, o_elems = mn;
+            if (p.batch_count > 1u) {
+                uint64_t bm1 = (uint64_t)(p.batch_count - 1u);
+                uint64_t sa = 0u, sb = 0u, so = 0u;
+                if (!dfm_m4_mul_u64(bm1, p.a_batch_stride, &sa) || !dfm_m4_add_u64(sa, mk, &a_bytes) ||
+                    !dfm_m4_mul_u64(bm1, p.b_batch_stride, &sb) || !dfm_m4_add_u64(sb, b_slice_bytes, &b_bytes) ||
+                    !dfm_m4_mul_u64(bm1, p.out_batch_stride, &so) || !dfm_m4_add_u64(so, mn, &o_elems)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            }
+
+            if (!dfm_m4_need_buf(&rargs[0], a_bytes, 16u) ||
+                !dfm_m4_need_buf(&rargs[1], b_bytes, 16u)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1));
+            out_read_bytes[0] = a_bytes;
+            out_read_bytes[1] = b_bytes;
+
+            uint64_t o_req = 0u;
+            if (!dfm_m4_mul_u64(o_elems, o_eb, &o_req) || !dfm_m4_need_buf(&rargs[3], o_req, o_eb)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (meta->is_inplace) {
+                rmask |= (uint16_t)(1u << 3);
+                out_read_bytes[3] = o_req;
+            } else if (p.epilogue == 1u) {
+                if (!dfm_m4_need_buf(&rargs[2], o_req, o_eb)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 2);
+                out_read_bytes[2] = o_req;
+            }
+            uint64_t contig_out = 0u;
+            if (dfm_m4_mul3_u64(p.batch_count, mn, o_eb, &contig_out) &&
+                (p.batch_count == 1u || (uint64_t)p.out_batch_stride == mn)) {
+                full_wmask |= (uint16_t)(1u << 3);
+                out_write_bytes[3] = contig_out;
+            }
+            break;
+        }
         case M4_FAM_QUANT_DEQUANT: {
             M4QuantDequantParams p;
             memcpy(&p, cmd->params, sizeof(p));

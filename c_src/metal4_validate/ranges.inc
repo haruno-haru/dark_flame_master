@@ -321,6 +321,7 @@ static inline uint32_t dfm_m4_arg_in_eb(uint32_t code) {
 }
 
 typedef struct {
+    const DfmM4Ctx *ctx;
     const M4KernelMeta *meta;
     const DfmM4Cmd *cmd;
     uint64_t tg_total;

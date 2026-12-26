@@ -539,6 +539,36 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_qmm_mxfp4_hw_f16, do: @k_qmm_mxfp4_hw_f16
   @k_qmm_mxfp4_hw_f16_inplace 237
   defmacro k_qmm_mxfp4_hw_f16_inplace, do: @k_qmm_mxfp4_hw_f16_inplace
+  @k_gemm_fp8_e4m3_nt 238
+  defmacro k_gemm_fp8_e4m3_nt, do: @k_gemm_fp8_e4m3_nt
+  @k_gemm_fp8_e4m3_nt_inplace 239
+  defmacro k_gemm_fp8_e4m3_nt_inplace, do: @k_gemm_fp8_e4m3_nt_inplace
+  @k_gemm_fp8_e4m3_nn 240
+  defmacro k_gemm_fp8_e4m3_nn, do: @k_gemm_fp8_e4m3_nn
+  @k_gemm_fp8_e4m3_nn_inplace 241
+  defmacro k_gemm_fp8_e4m3_nn_inplace, do: @k_gemm_fp8_e4m3_nn_inplace
+  @k_gemm_fp8_e5m2_nt 242
+  defmacro k_gemm_fp8_e5m2_nt, do: @k_gemm_fp8_e5m2_nt
+  @k_gemm_fp8_e5m2_nt_inplace 243
+  defmacro k_gemm_fp8_e5m2_nt_inplace, do: @k_gemm_fp8_e5m2_nt_inplace
+  @k_gemm_fp8_e5m2_nn 244
+  defmacro k_gemm_fp8_e5m2_nn, do: @k_gemm_fp8_e5m2_nn
+  @k_gemm_fp8_e5m2_nn_inplace 245
+  defmacro k_gemm_fp8_e5m2_nn_inplace, do: @k_gemm_fp8_e5m2_nn_inplace
+  @k_gemm_int8_nt 246
+  defmacro k_gemm_int8_nt, do: @k_gemm_int8_nt
+  @k_gemm_int8_nt_inplace 247
+  defmacro k_gemm_int8_nt_inplace, do: @k_gemm_int8_nt_inplace
+  @k_gemm_int8_nn 248
+  defmacro k_gemm_int8_nn, do: @k_gemm_int8_nn
+  @k_gemm_int8_nn_inplace 249
+  defmacro k_gemm_int8_nn_inplace, do: @k_gemm_int8_nn_inplace
+  @k_qmm_int8_w4_nax 250
+  defmacro k_qmm_int8_w4_nax, do: @k_qmm_int8_w4_nax
+  @k_qmm_int8_w2_nax 251
+  defmacro k_qmm_int8_w2_nax, do: @k_qmm_int8_w2_nax
+  @k_gemm_fp8_e4m3_nt_persist 252
+  defmacro k_gemm_fp8_e4m3_nt_persist, do: @k_gemm_fp8_e4m3_nt_persist
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>

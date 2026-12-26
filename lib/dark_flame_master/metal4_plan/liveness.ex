@@ -23,6 +23,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   def op_defs({:quant_dequant_mxfp4, s}), do: [s.out_id]
   def op_defs({:gemm, s}), do: [s.out_id]
   def op_defs({:gemm_mixed, s}), do: [s.out_id]
+  def op_defs({:gemm_v2, s}), do: [s.out_id]
   def op_defs({:top_k_norm, s}), do: [s.val_id, s.idx_id]
   def op_defs({:weighted_combine, s}), do: [s.out_id]
   def op_defs({:gather_qmm, s}), do: [s.out_id]
@@ -102,6 +103,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   def op_uses({:quant_dequant_mxfp4, s}), do: [s.w_id, s.s_id]
   def op_uses({:gemm, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
   def op_uses({:gemm_mixed, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
+  def op_uses({:gemm_v2, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
   def op_uses({:top_k_norm, s}), do: [s.in_id]
 
   def op_uses({:weighted_combine, s}),
@@ -692,6 +694,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
         {:qmm_swiglu_aux, _s} -> api_v4?
         {:gemm, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
         {:gemm_mixed, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
+        {:gemm_v2, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
         {:gather_qmm, s} -> api_v4? or eval_dim(s.pairs, dims_tuple) > 8
         {:gather_qmm_glu, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
         {:gather_qmm_combine, _s} -> api_v4?

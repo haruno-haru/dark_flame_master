@@ -340,11 +340,16 @@ static uint32_t dfm_m4_read_gpu_core_count(id<MTLDevice> dev) {
     return core_count;
 }
 
-static uint32_t dfm_m4_probe_persistent_tg_128(id<MTLDevice> dev, id<MTLLibrary> lib) {
-    if (dev == nil || lib == nil) return 0u;
+static uint32_t dfm_m4_probe_persistent_tg_128(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLLibrary> lib41) {
+    if (dev == nil) return 0u;
 #if defined(__MAC_27_0)
     if (@available(macOS 27.0, *)) {
-        id<MTLFunction> fn = [lib newFunctionWithName:@"dfm_m4_gemm_nt_bf16"];
+        id<MTLFunction> fn = (lib41 != nil)
+            ? [lib41 newFunctionWithName:@"dfm_m4_gemm_fp8_e4m3_nt_persist"]
+            : nil;
+        if (fn == nil && lib != nil) {
+            fn = [lib newFunctionWithName:@"dfm_m4_gemm_nt_bf16"];
+        }
         if (fn == nil) return 0u;
         MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
         cpd.computeFunction = fn;
@@ -575,8 +580,9 @@ static void dfm_m4_run_global_probe(void) {
                     g_m4_probe_available = 1;
                     g_m4_probe_jit_ok = 1;
                     g_m4_probe_jit_lang = dfm_m4_detect_jit_lang();
-                    g_m4_probe_metal41_ok = dfm_m4_load_metallib41(dev, g_m4_probe_jit_lang, NULL);
-                    g_m4_probe_persistent_tg_128 = dfm_m4_probe_persistent_tg_128(dev, lib);
+                    id<MTLLibrary> lib41 = nil;
+                    g_m4_probe_metal41_ok = dfm_m4_load_metallib41(dev, g_m4_probe_jit_lang, &lib41);
+                    g_m4_probe_persistent_tg_128 = dfm_m4_probe_persistent_tg_128(dev, lib, lib41);
                     g_m4_probe_api_version =
                         (dfm_m4_env_api_version() == DFM_M4_API_METAL4 && dfm_m4_probe_mtl4_api(dev))
                             ? DFM_M4_API_METAL4
@@ -1072,7 +1078,7 @@ DfmM4Ctx *dfm_m4_ctx_create(
         if (lib41 != nil) {
             ctx->library41 = (void *)CFBridgingRetain(lib41);
         }
-        ctx->persistent_tg_128 = dfm_m4_probe_persistent_tg_128(dev, lib);
+        ctx->persistent_tg_128 = 0u;
         ctx->api_version =
             (dfm_m4_env_api_version() == DFM_M4_API_METAL4 && dfm_m4_probe_mtl4_api(dev))
                 ? DFM_M4_API_METAL4
@@ -1146,7 +1152,20 @@ DfmM4Ctx *dfm_m4_ctx_create(
                         break;
                     }
                     NSError *psoErr = nil;
-                    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&psoErr];
+                    id<MTLComputePipelineState> pso = nil;
+                    if (i == DFM_M4_K_GEMM_FP8_E4M3_NT_PERSIST) {
+                        MTLComputePipelineDescriptor *cpd = [[MTLComputePipelineDescriptor alloc] init];
+                        cpd.computeFunction = fn;
+                        cpd.optimizeForPersistentKernel = YES;
+                        cpd.forwardProgressUsage = MTLForwardProgressUsageSIMDGroupParallel;
+                        cpd.contentionRelief = MTLContentionReliefNone;
+                        pso = [dev newComputePipelineStateWithDescriptor:cpd
+                                                                 options:0
+                                                              reflection:nil
+                                                                   error:&psoErr];
+                    } else {
+                        pso = [dev newComputePipelineStateWithFunction:fn error:&psoErr];
+                    }
                     if (pso == nil) {
                         all_m41_ok = 0;
                         break;
@@ -1160,6 +1179,10 @@ DfmM4Ctx *dfm_m4_ctx_create(
                     ctx->psos[i] = (void *)CFBridgingRetain(pso);
                     NSUInteger max_t = [pso maxTotalThreadsPerThreadgroup];
                     ctx->max_tg_threads[i] = (max_t > 1024u) ? 1024u : (uint32_t)max_t;
+                    if (i == DFM_M4_K_GEMM_FP8_E4M3_NT_PERSIST) {
+                        NSUInteger rec = [pso recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        ctx->persistent_tg_128 = (rec > (NSUInteger)UINT32_MAX) ? UINT32_MAX : (uint32_t)rec;
+                    }
                 }
                 if (!all_m41_ok) {
                     for (uint32_t i = DFM_M4_M41_KERNEL_BASE; i < DFM_M4_KERNEL_COUNT; i++) {
@@ -1170,15 +1193,19 @@ DfmM4Ctx *dfm_m4_ctx_create(
                         ctx->max_tg_threads[i] = 0u;
                     }
                     ctx->metal41_ok = 0;
+                    ctx->persistent_tg_128 = dfm_m4_probe_persistent_tg_128(dev, lib, nil);
                 }
             } else {
                 ctx->metal41_ok = 0;
+                ctx->persistent_tg_128 = 0u;
             }
 #else
             ctx->metal41_ok = 0;
+            ctx->persistent_tg_128 = 0u;
 #endif
         } else if (DFM_M4_KERNEL_COUNT > DFM_M4_M41_KERNEL_BASE) {
             ctx->metal41_ok = 0;
+            ctx->persistent_tg_128 = dfm_m4_probe_persistent_tg_128(dev, lib, nil);
         }
 
         dfm_m4_run_lane_self_test(ctx, dev);

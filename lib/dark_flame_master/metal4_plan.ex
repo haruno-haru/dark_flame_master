@@ -72,7 +72,12 @@ defmodule DarkFlameMaster.Metal4Plan do
 
     gpu_jit = Keyword.get(opts, :gpu_jit, :auto)
     donated_by_out = build_donated_by_out(graph)
-    lower_opts = [gpu_jit: gpu_jit, donated_by_out: donated_by_out]
+
+    lower_opts = [
+      gpu_jit: gpu_jit,
+      donated_by_out: donated_by_out,
+      output_ids: MapSet.new(Map.keys(output_primary))
+    ]
 
     with {:ok, aliases, ops} <-
            Lower.lower_stages(graph.stages, graph.nodes, input_slots, lower_opts) do

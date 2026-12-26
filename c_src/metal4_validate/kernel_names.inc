@@ -302,7 +302,24 @@ static const char *const kKernelNames[] = {
 
     /* 236..237: Metal 4.1 hardware tensor_blockwise OCP MXFP4 f16 */
     "dfm_m4_qmm_mxfp4_hw_f16",
-    "dfm_m4_qmm_mxfp4_hw_f16_inplace"
+    "dfm_m4_qmm_mxfp4_hw_f16_inplace",
+
+    /* 238..252: Metal 4.1 matmul2d_v2 FP8, INT8, sub-byte INT4/INT2, and persistent TG */
+    "dfm_m4_gemm_fp8_e4m3_nt",
+    "dfm_m4_gemm_fp8_e4m3_nt_inplace",
+    "dfm_m4_gemm_fp8_e4m3_nn",
+    "dfm_m4_gemm_fp8_e4m3_nn_inplace",
+    "dfm_m4_gemm_fp8_e5m2_nt",
+    "dfm_m4_gemm_fp8_e5m2_nt_inplace",
+    "dfm_m4_gemm_fp8_e5m2_nn",
+    "dfm_m4_gemm_fp8_e5m2_nn_inplace",
+    "dfm_m4_gemm_int8_nt",
+    "dfm_m4_gemm_int8_nt_inplace",
+    "dfm_m4_gemm_int8_nn",
+    "dfm_m4_gemm_int8_nn_inplace",
+    "dfm_m4_qmm_int8_w4_nax",
+    "dfm_m4_qmm_int8_w2_nax",
+    "dfm_m4_gemm_fp8_e4m3_nt_persist"
 };
 
 _Static_assert(
@@ -318,6 +335,12 @@ typedef struct {
 typedef struct {
     uint32_t M, N, K, epilogue, batch_count, a_batch_stride, b_batch_stride, out_batch_stride;
 } M4GemmParams;
+
+typedef struct {
+    uint32_t M, N, K, out_dtype, epilogue, batch_count;
+    uint32_t a_batch_stride, b_batch_stride, out_batch_stride;
+    uint32_t persist_tgs, pad0, pad1;
+} M4GemmV2Params;
 
 typedef struct {
     uint32_t rows, cols, has_gamma, cast_before_gamma, eps_bits, denom_bits, gamma_shift_bits, round_shift;
@@ -541,6 +564,7 @@ typedef struct {
 
 _Static_assert(sizeof(M4QmmParams) == 32, "M4QmmParams size mismatch");
 _Static_assert(sizeof(M4GemmParams) == 32, "M4GemmParams size mismatch");
+_Static_assert(sizeof(M4GemmV2Params) == 48, "M4GemmV2Params size mismatch");
 _Static_assert(sizeof(M4RmsNormParams) == 32, "M4RmsNormParams size mismatch");
 _Static_assert(sizeof(M4QkvPostParams) == 128, "M4QkvPostParams size mismatch");
 _Static_assert(sizeof(M4FlashDecodeParams) == 48, "M4FlashDecodeParams size mismatch");

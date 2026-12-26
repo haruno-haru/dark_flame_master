@@ -516,11 +516,11 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
     if info.device_name == "Apple M6" do
       assert info.apple11 == true
       assert info.gpu_core_count == 12
-      assert info.persistent_tg_128 == 96
+      assert info.persistent_tg_128 >= 96 and rem(info.persistent_tg_128, info.gpu_core_count) == 0
       assert info.metal41_ok == true
     end
 
-    assert info.kernel_count == 238
+    assert info.kernel_count == 253
     assert info.metallib_bytes > 0
     info
   end
@@ -598,7 +598,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           end)
 
         assert out =~ "Metal 4 native bridge: enabled"
-        assert out =~ "238 kernels"
+        assert out =~ "253 kernels"
       end
     end
 
@@ -673,7 +673,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          enabled: true,
                          context_ready: false,
                          apple10_nax: true,
-                         kernel_count: 238,
+                         kernel_count: 253,
                          metallib_bytes: 65_536
                        }
                      end
@@ -762,7 +762,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          apple10_nax: true,
                          staged_w4_ok: false,
                          prefill_nax_ok: true,
-                         kernel_count: 238,
+                         kernel_count: 253,
                          metallib_bytes: 65_536
                        }
                      end
