@@ -594,7 +594,8 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
         _ = i32_nonneg!(m)
         _ = i32_nonneg!(n)
         _ = i32_nonneg!(k)
-        {kid, kid_inpl, bm, bn} = select_gemm_kernel(s.type, s.trans_b?)
+        wide? = wide_tile_ok?(m, n, batch, ctx)
+        {kid, kid_inpl, bm, bn} = select_gemm_kernel(s.type, s.trans_b?, wide?)
         gx = ceil_div(n, bn)
         gy = ceil_div(m, bm)
 
@@ -749,11 +750,14 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
       total_tiles = tiles_m * tiles_n * batch
       persist_env = System.get_env("DFM_M4_PERSISTENT")
 
+      wide_ok? = wide_tile_ok?(m, n, batch, ctx)
+
       use_persist? =
         ctx.apple11? and ctx.persistent_tg_128 > 0 and
           s.lhs_type == {:f8_e4m3fn, 8} and s.trans_b? and not has_res? and
           persist_env != "0" and
-          (persist_env == "1" or (m <= 128 and total_tiles <= ctx.persistent_tg_128 * 2))
+          (persist_env == "1" or
+             (not wide_ok? and m <= 128 and total_tiles <= ctx.persistent_tg_128 * 2))
 
       args = [a_arg, b_arg, res_arg, out_arg]
 
@@ -781,26 +785,15 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
           )
         ]
       else
-        {kid, kid_inpl} =
+        use_wide? =
           case {s.lhs_type, s.trans_b?} do
-            {{:f8_e4m3fn, 8}, true} ->
-              {k_gemm_fp8_e4m3_nt(), k_gemm_fp8_e4m3_nt_inplace()}
-
-            {{:f8_e4m3fn, 8}, false} ->
-              {k_gemm_fp8_e4m3_nn(), k_gemm_fp8_e4m3_nn_inplace()}
-
-            {{:f, 8}, true} ->
-              {k_gemm_fp8_e5m2_nt(), k_gemm_fp8_e5m2_nt_inplace()}
-
-            {{:f, 8}, false} ->
-              {k_gemm_fp8_e5m2_nn(), k_gemm_fp8_e5m2_nn_inplace()}
-
-            {{:s, 8}, true} ->
-              {k_gemm_int8_nt(), k_gemm_int8_nt_inplace()}
-
-            {{:s, 8}, false} ->
-              {k_gemm_int8_nn(), k_gemm_int8_nn_inplace()}
+            {{:f8_e4m3fn, 8}, false} -> ctx.apple11? and wide_tile_ok?(m, n, batch, ctx)
+            {{:f, 8}, false} -> ctx.apple11? and wide_tile_ok?(m, n, batch, ctx)
+            _ -> wide_tile_ok?(m, n, batch, ctx)
           end
+
+        {kid, kid_inpl, bn} = select_gemm_v2_kernel(s.lhs_type, s.trans_b?, use_wide?)
+        grid_n = ceil_div(n, bn)
 
         params =
           <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
@@ -817,7 +810,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
               2,
               3,
               flag_null_alias_a_on_inpl(),
-              {tiles_n, tiles_m, batch},
+              {grid_n, tiles_m, batch},
               {128, 1, 1},
               args,
               params
@@ -831,7 +824,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
               no_alias(),
               no_alias(),
               0,
-              {tiles_n, tiles_m, batch},
+              {grid_n, tiles_m, batch},
               {128, 1, 1},
               args,
               params
@@ -1079,14 +1072,74 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
     end
   end
 
-  defp select_gemm_kernel({:bf, 16}, true),
+  defp wide_tile_ok?(m, n, batch, ctx) do
+    min_tgs = max(ctx.gpu_core_count * 2, 1)
+    n >= 128 and ceil_div(m, 64) * ceil_div(n, 128) * batch >= min_tgs
+  end
+
+  defp select_gemm_kernel({:bf, 16}, true, true),
+    do: {k_gemm_nt_bf16_64x128(), k_gemm_nt_bf16_64x128_inplace(), 64, 128}
+
+  defp select_gemm_kernel({:bf, 16}, false, true),
+    do: {k_gemm_nn_bf16_64x128(), k_gemm_nn_bf16_64x128_inplace(), 64, 128}
+
+  defp select_gemm_kernel({:f, 16}, true, true),
+    do: {k_gemm_nt_f16_64x128(), k_gemm_nt_f16_64x128_inplace(), 64, 128}
+
+  defp select_gemm_kernel({:f, 16}, false, true),
+    do: {k_gemm_nn_f16_64x128(), k_gemm_nn_f16_64x128_inplace(), 64, 128}
+
+  defp select_gemm_kernel({:bf, 16}, true, _),
     do: {k_gemm_nt_bf16(), k_gemm_nt_bf16_inplace(), 64, 64}
 
-  defp select_gemm_kernel({:bf, 16}, false),
+  defp select_gemm_kernel({:bf, 16}, false, _),
     do: {k_gemm_nn_bf16(), k_gemm_nn_bf16_inplace(), 64, 64}
 
-  defp select_gemm_kernel({:f, 16}, true), do: {k_gemm_nt_f16(), k_gemm_nt_f16_inplace(), 64, 64}
-  defp select_gemm_kernel({:f, 16}, false), do: {k_gemm_nn_f16(), k_gemm_nn_f16_inplace(), 64, 64}
-  defp select_gemm_kernel({:f, 32}, true), do: {k_gemm_nt_f32(), k_gemm_nt_f32_inplace(), 32, 32}
-  defp select_gemm_kernel({:f, 32}, false), do: {k_gemm_nn_f32(), k_gemm_nn_f32_inplace(), 32, 32}
+  defp select_gemm_kernel({:f, 16}, true, _),
+    do: {k_gemm_nt_f16(), k_gemm_nt_f16_inplace(), 64, 64}
+
+  defp select_gemm_kernel({:f, 16}, false, _),
+    do: {k_gemm_nn_f16(), k_gemm_nn_f16_inplace(), 64, 64}
+
+  defp select_gemm_kernel({:f, 32}, true, _),
+    do: {k_gemm_nt_f32(), k_gemm_nt_f32_inplace(), 32, 32}
+
+  defp select_gemm_kernel({:f, 32}, false, _),
+    do: {k_gemm_nn_f32(), k_gemm_nn_f32_inplace(), 32, 32}
+
+  defp select_gemm_v2_kernel({:f8_e4m3fn, 8}, true, true),
+    do: {k_gemm_fp8_e4m3_nt_64x128(), k_gemm_fp8_e4m3_nt_64x128_inplace(), 128}
+
+  defp select_gemm_v2_kernel({:f8_e4m3fn, 8}, false, true),
+    do: {k_gemm_fp8_e4m3_nn_64x128(), k_gemm_fp8_e4m3_nn_64x128_inplace(), 128}
+
+  defp select_gemm_v2_kernel({:f, 8}, true, true),
+    do: {k_gemm_fp8_e5m2_nt_64x128(), k_gemm_fp8_e5m2_nt_64x128_inplace(), 128}
+
+  defp select_gemm_v2_kernel({:f, 8}, false, true),
+    do: {k_gemm_fp8_e5m2_nn_64x128(), k_gemm_fp8_e5m2_nn_64x128_inplace(), 128}
+
+  defp select_gemm_v2_kernel({:s, 8}, true, true),
+    do: {k_gemm_int8_nt_64x128(), k_gemm_int8_nt_64x128_inplace(), 128}
+
+  defp select_gemm_v2_kernel({:s, 8}, false, true),
+    do: {k_gemm_int8_nn_64x128(), k_gemm_int8_nn_64x128_inplace(), 128}
+
+  defp select_gemm_v2_kernel({:f8_e4m3fn, 8}, true, false),
+    do: {k_gemm_fp8_e4m3_nt(), k_gemm_fp8_e4m3_nt_inplace(), 64}
+
+  defp select_gemm_v2_kernel({:f8_e4m3fn, 8}, false, false),
+    do: {k_gemm_fp8_e4m3_nn(), k_gemm_fp8_e4m3_nn_inplace(), 64}
+
+  defp select_gemm_v2_kernel({:f, 8}, true, false),
+    do: {k_gemm_fp8_e5m2_nt(), k_gemm_fp8_e5m2_nt_inplace(), 64}
+
+  defp select_gemm_v2_kernel({:f, 8}, false, false),
+    do: {k_gemm_fp8_e5m2_nn(), k_gemm_fp8_e5m2_nn_inplace(), 64}
+
+  defp select_gemm_v2_kernel({:s, 8}, true, false),
+    do: {k_gemm_int8_nt(), k_gemm_int8_nt_inplace(), 64}
+
+  defp select_gemm_v2_kernel({:s, 8}, false, false),
+    do: {k_gemm_int8_nn(), k_gemm_int8_nn_inplace(), 64}
 end

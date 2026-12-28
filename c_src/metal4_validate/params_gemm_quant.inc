@@ -289,7 +289,7 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             if (p.M > (uint32_t)INT32_MAX || p.N > (uint32_t)INT32_MAX || p.K > (uint32_t)INT32_MAX) {
                 return DFM_M4_E_BOUNDS;
             }
-            uint64_t tiles_n = dfm_m4_ceil_div_u64(p.N, meta->aux0);
+            uint64_t tiles_n = dfm_m4_ceil_div_u64(p.N, meta->aux1);
             uint64_t tiles_m = dfm_m4_ceil_div_u64(p.M, meta->aux0);
             uint64_t prod_tiles = 0;
             if (!dfm_m4_mul_u64(tiles_m, tiles_n, &prod_tiles) ||
@@ -369,7 +369,7 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             }
 
             uint64_t o_eb = 0u;
-            uint64_t tiles_n = dfm_m4_ceil_div_u64(p.N, 64u);
+            uint64_t tiles_n = dfm_m4_ceil_div_u64(p.N, meta->aux0);
             uint64_t tiles_m = dfm_m4_ceil_div_u64(p.M, 64u);
             uint64_t prod_tiles = 0u;
             if (!dfm_m4_mul_u64(tiles_m, tiles_n, &prod_tiles) ||

@@ -169,49 +169,174 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
       {:ok, p_m40_nt} = Metal4Plan.compile(g_nt, m40_opts)
       {:ok, p_a11_nn} = Metal4Plan.compile(g_nn, a11_opts)
 
-      # Apple11: M < 16 unsupported; M in 16..128 within 2 persistent waves -> 252 (persist);
-      # M > 128 -> 238 (standard) to avoid persistent-kernel NAX throttling at large M
+      # Apple11: M < 16 unsupported; M in 16..128 within 2 persistent waves -> persist;
+      # M > 128 at N=128 stays on 64x64 (only 8 TGs < 24), while large grids switch to 64x128
+      k_fp8_nt = ABI.k_gemm_fp8_e4m3_nt()
+      k_fp8_nt_wide = ABI.k_gemm_fp8_e4m3_nt_64x128()
+      k_fp8_nn = ABI.k_gemm_fp8_e4m3_nn()
+      k_fp8_pers = ABI.k_gemm_fp8_e4m3_nt_persist()
       prev_env = System.get_env("DFM_M4_PERSISTENT")
 
       try do
         System.delete_env("DFM_M4_PERSISTENT")
         assert :unsupported == Metal4Plan.encode(p_a11_nt, {15})
         {:ok, bin16, _} = Metal4Plan.encode(p_a11_nt, {16})
-        assert plan_kernel_ids(bin16) == [252]
+        assert plan_kernel_ids(bin16) == [k_fp8_pers]
         {:ok, bin128, _} = Metal4Plan.encode(p_a11_nt, {128})
-        assert plan_kernel_ids(bin128) == [252]
+        assert plan_kernel_ids(bin128) == [k_fp8_pers]
         {:ok, bin512, _} = Metal4Plan.encode(p_a11_nt, {512})
-        assert plan_kernel_ids(bin512) == [238]
+        assert plan_kernel_ids(bin512) == [k_fp8_nt]
+        {:ok, bin2048, _} = Metal4Plan.encode(p_a11_nt, {2048})
+        assert plan_kernel_ids(bin2048) == [k_fp8_nt_wide]
 
         # DFM_M4_PERSISTENT=0 forces standard kernel even at small M
         System.put_env("DFM_M4_PERSISTENT", "0")
         {:ok, bin_no_pers, _} = Metal4Plan.encode(p_a11_nt, {64})
-        assert plan_kernel_ids(bin_no_pers) == [238]
+        assert plan_kernel_ids(bin_no_pers) == [k_fp8_nt]
 
         # DFM_M4_PERSISTENT=1 forces persistent kernel even at large M
         System.put_env("DFM_M4_PERSISTENT", "1")
         {:ok, bin_force_pers, _} = Metal4Plan.encode(p_a11_nt, {512})
-        assert plan_kernel_ids(bin_force_pers) == [252]
+        assert plan_kernel_ids(bin_force_pers) == [k_fp8_pers]
       after
         if prev_env,
           do: System.put_env("DFM_M4_PERSISTENT", prev_env),
           else: System.delete_env("DFM_M4_PERSISTENT")
       end
 
-      # NN uses 240
+      # NN uses 64x64 on small grid
       {:ok, bin_nn, _} = Metal4Plan.encode(p_a11_nn, {16})
-      assert plan_kernel_ids(bin_nn) == [240]
+      assert plan_kernel_ids(bin_nn) == [k_fp8_nn]
 
-      # Apple10: M < 128 unsupported, M >= 128 -> 238 (never persistent since persistent_tg_128 == 0)
+      # Apple10: M < 128 unsupported; M=128 stays 64x64; M=6144 (96 TGs >= 80) uses 64x128
       assert :unsupported == Metal4Plan.encode(p_a10_nt, {16})
       assert :unsupported == Metal4Plan.encode(p_a10_nt, {127})
       {:ok, bin_a10, _} = Metal4Plan.encode(p_a10_nt, {128})
-      assert plan_kernel_ids(bin_a10) == [238]
+      assert plan_kernel_ids(bin_a10) == [k_fp8_nt]
       {:ok, bin_a10_lg, _} = Metal4Plan.encode(p_a10_nt, {6144})
-      assert plan_kernel_ids(bin_a10_lg) == [238]
+      assert plan_kernel_ids(bin_a10_lg) == [k_fp8_nt_wide]
 
       # Metal 4.0 host (metal41_ok: false): always unsupported
       assert :unsupported == Metal4Plan.encode(p_m40_nt, {128})
+    end
+
+    test "occupancy-gated 64x128 tile policy across Apple11 (12c) and Apple10 (40c) for FP8, INT8, and BF16" do
+      a11_opts = [
+        staged_w4_ok: true,
+        prefill_nax_ok: true,
+        apple11: true,
+        metal41_ok: true,
+        persistent_tg_128: 96,
+        gpu_core_count: 12
+      ]
+
+      a10_opts = [
+        staged_w4_ok: true,
+        prefill_nax_ok: true,
+        apple11: false,
+        metal41_ok: true,
+        persistent_tg_128: 0,
+        gpu_core_count: 40
+      ]
+
+      # N=4096 -> 32 wide N-tiles; Apple11 (24 min TGs) takes 64x128 at M=64..4096,
+      # while Apple10 (80 min TGs) preserves 64x64 at M=128 (64 wide TGs) and switches at M=256 (128 wide TGs).
+      a_fp8 = DarkFlameMaster.dyn({:m, 128}, :f8_e4m3fn)
+      b_fp8_nt = Nx.template({4096, 128}, :f8_e4m3fn)
+      b_fp8_nn = Nx.template({128, 4096}, :f8_e4m3fn)
+
+      {g_fp8_nt, _} =
+        Dynamic.build_graph(
+          fn a, b ->
+            Nx.Defn.Expr.dot(
+              Nx.template({elem(Nx.shape(a), 0), 4096}, :bf16),
+              a,
+              [1],
+              [],
+              b,
+              [1],
+              []
+            )
+          end,
+          [a_fp8, b_fp8_nt],
+          device: :gpu
+        )
+
+      {g_fp8_nn, _} =
+        Dynamic.build_graph(
+          fn a, b ->
+            Nx.Defn.Expr.dot(
+              Nx.template({elem(Nx.shape(a), 0), 4096}, :bf16),
+              a,
+              [1],
+              [],
+              b,
+              [0],
+              []
+            )
+          end,
+          [a_fp8, b_fp8_nn],
+          device: :gpu
+        )
+
+      {:ok, p_fp8_nt_a11} = Metal4Plan.compile(g_fp8_nt, a11_opts)
+      {:ok, p_fp8_nt_a10} = Metal4Plan.compile(g_fp8_nt, a10_opts)
+      {:ok, p_fp8_nn_a11} = Metal4Plan.compile(g_fp8_nn, a11_opts)
+      {:ok, p_fp8_nn_a10} = Metal4Plan.compile(g_fp8_nn, a10_opts)
+
+      prev_env = System.get_env("DFM_M4_PERSISTENT")
+
+      try do
+        System.put_env("DFM_M4_PERSISTENT", "0")
+        {:ok, b11_64, _} = Metal4Plan.encode(p_fp8_nt_a11, {64})
+        assert plan_kernel_ids(b11_64) == [ABI.k_gemm_fp8_e4m3_nt_64x128()]
+
+        {:ok, b10_128, _} = Metal4Plan.encode(p_fp8_nt_a10, {128})
+        assert plan_kernel_ids(b10_128) == [ABI.k_gemm_fp8_e4m3_nt()]
+
+        {:ok, b10_256, _} = Metal4Plan.encode(p_fp8_nt_a10, {256})
+        assert plan_kernel_ids(b10_256) == [ABI.k_gemm_fp8_e4m3_nt_64x128()]
+
+        # FP8 NN uses 64x128 on Apple11, stays 64x64 on Apple10
+        {:ok, bnn_11, _} = Metal4Plan.encode(p_fp8_nn_a11, {512})
+        assert plan_kernel_ids(bnn_11) == [ABI.k_gemm_fp8_e4m3_nn_64x128()]
+        {:ok, bnn_10, _} = Metal4Plan.encode(p_fp8_nn_a10, {512})
+        assert plan_kernel_ids(bnn_10) == [ABI.k_gemm_fp8_e4m3_nn()]
+      after
+        if prev_env,
+          do: System.put_env("DFM_M4_PERSISTENT", prev_env),
+          else: System.delete_env("DFM_M4_PERSISTENT")
+      end
+
+      # Dense BF16 NT: same occupancy cutoff (Apple10 preserves 64x64 at M=128, takes 64x128 at M=256)
+      a_bf = DarkFlameMaster.dyn({:m, 128}, :bf16)
+      b_bf = Nx.template({4096, 128}, :bf16)
+
+      {g_bf, _} =
+        Dynamic.build_graph(
+          fn a, b ->
+            Nx.Defn.Expr.dot(
+              Nx.template({elem(Nx.shape(a), 0), 4096}, :bf16),
+              a,
+              [1],
+              [],
+              b,
+              [1],
+              []
+            )
+          end,
+          [a_bf, b_bf],
+          device: :gpu
+        )
+
+      {:ok, p_bf_a11} = Metal4Plan.compile(g_bf, a11_opts)
+      {:ok, p_bf_a10} = Metal4Plan.compile(g_bf, a10_opts)
+      {:ok, bf11_64, _} = Metal4Plan.encode(p_bf_a11, {64})
+      assert plan_kernel_ids(bf11_64) == [ABI.k_gemm_nt_bf16_64x128()]
+      {:ok, bf10_128, _} = Metal4Plan.encode(p_bf_a10, {128})
+      assert plan_kernel_ids(bf10_128) == [ABI.k_gemm_nt_bf16()]
+      {:ok, bf10_256, _} = Metal4Plan.encode(p_bf_a10, {256})
+      assert plan_kernel_ids(bf10_256) == [ABI.k_gemm_nt_bf16_64x128()]
     end
 
     test "INT8 x INT8 -> INT32 enables at M>=16 on both Apple10 and Apple11" do
@@ -241,7 +366,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
 
         assert :unsupported == Metal4Plan.encode(plan, {15})
         {:ok, bin16, _} = Metal4Plan.encode(plan, {16})
-        assert plan_kernel_ids(bin16) == [246]
+        assert plan_kernel_ids(bin16) == [ABI.k_gemm_int8_nt()]
       end
     end
   end
@@ -251,8 +376,8 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
     test "FP8 E4M3 and E5M2 2D NT/NN across f32, f16, bf16 outputs match exact f32 reference" do
       if metal41_available?() do
         for {in_dt, expected_nt, expected_nn} <- [
-              {:f8_e4m3fn, 238, 240},
-              {{:f, 8}, 242, 244}
+              {:f8_e4m3fn, ABI.k_gemm_fp8_e4m3_nt(), ABI.k_gemm_fp8_e4m3_nn()},
+              {{:f, 8}, ABI.k_gemm_fp8_e5m2_nt(), ABI.k_gemm_fp8_e5m2_nn()}
             ],
             out_dt <- [:f32, :f16, :bf16] do
           {atol, rtol} = fp_tols(out_dt)
@@ -363,7 +488,12 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
               {g_std, _} = Dynamic.build_graph(f, [a_g, b_g], device: :gpu)
               {:ok, p_std} = Metal4Plan.compile(g_std)
               {:ok, bin_std, _} = Metal4Plan.encode(p_std, {})
-              assert plan_kernel_ids(bin_std) == [238]
+
+              assert plan_kernel_ids(bin_std) in [
+                       [ABI.k_gemm_fp8_e4m3_nt()],
+                       [ABI.k_gemm_fp8_e4m3_nt_64x128()]
+                     ]
+
               f_std = DarkFlameMaster.compile(f, [a_g, b_g], device: :gpu, metal4_native: true)
               out_std = f_std.(a_g, b_g)
 
@@ -371,7 +501,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
               {g_pers, _} = Dynamic.build_graph(f, [a_g, b_g], device: :gpu)
               {:ok, p_pers} = Metal4Plan.compile(g_pers)
               {:ok, bin_pers, _} = Metal4Plan.encode(p_pers, {})
-              assert plan_kernel_ids(bin_pers) == [252]
+              assert plan_kernel_ids(bin_pers) == [ABI.k_gemm_fp8_e4m3_nt_persist()]
               f_pers = DarkFlameMaster.compile(f, [a_g, b_g], device: :gpu, metal4_native: true)
               out_pers = f_pers.(a_g, b_g)
 
@@ -397,10 +527,10 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
       if metal41_available?() do
         # 2D NT & NN
         for {trans_b?, m, n, k, expected_kid} <- [
-              {true, 16, 70, 32, 246},
-              {true, 70, 96, 128, 246},
-              {false, 16, 64, 32, 248},
-              {false, 70, 96, 128, 248}
+              {true, 16, 70, 32, ABI.k_gemm_int8_nt()},
+              {true, 70, 96, 128, ABI.k_gemm_int8_nt()},
+              {false, 16, 64, 32, ABI.k_gemm_int8_nn()},
+              {false, 70, 96, 128, ABI.k_gemm_int8_nn()}
             ] do
           a = rand_s8(400 + m + n, {m, k})
           b = rand_s8(401 + m + n, if(trans_b?, do: {n, k}, else: {k, n}))
@@ -453,7 +583,10 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
         end
 
         # Batched 3D NT & NN
-        for {trans_b?, expected_kid} <- [{true, 246}, {false, 248}] do
+        for {trans_b?, expected_kid} <- [
+              {true, ABI.k_gemm_int8_nt()},
+              {false, ABI.k_gemm_int8_nn()}
+            ] do
           b_cnt = 3
           m = 32
           n = if trans_b?, do: 70, else: 64
@@ -480,7 +613,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
 
   describe "INT8 x {INT4, INT2} -> INT32 direct bridge execution" do
     @tag :gpu
-    test "QMM_INT8_W4_NAX (250) and QMM_INT8_W2_NAX (251) execute cleanly with exact int32 parity" do
+    test "QMM_INT8_W4_NAX and QMM_INT8_W2_NAX execute cleanly with exact int32 parity" do
       if metal41_available?() do
         {:ok, gpu_ctx} = GPU.context()
         m = 64
@@ -526,8 +659,8 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
           |> IO.iodata_to_binary()
 
         for {kid, w_vals, w_bin} <- [
-              {250, w4_vals, w4_bin},
-              {251, w2_vals, w2_bin}
+              {ABI.k_qmm_int8_w4_nax(), w4_vals, w4_bin},
+              {ABI.k_qmm_int8_w2_nax(), w2_vals, w2_bin}
             ] do
           o_bytes = m * n * 4
 
@@ -574,6 +707,143 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
 
           assert Nx.reduce_max(Nx.abs(Nx.subtract(got, ref))) |> Nx.to_number() == 0,
                  "subbyte kernel #{kid} mismatch"
+        end
+      end
+    end
+  end
+
+  defp cpu_dot_f32(a, b, trans_b?) do
+    af = a |> to_host() |> Nx.as_type(:f32) |> Nx.backend_transfer({Backend, device: :cpu})
+    bf = b |> to_host() |> Nx.as_type(:f32) |> Nx.backend_transfer({Backend, device: :cpu})
+    c2 = if trans_b?, do: [1], else: [0]
+    Dynamic.jit_apply(&Nx.dot(&1, [1], [], &2, c2, []), [af, bf], device: :cpu) |> to_host()
+  end
+
+  defp assert_dot_epilogues(a, b, res, out_dt, trans_b?, opts) do
+    {m, n} = Nx.shape(res)
+    ref = Keyword.fetch!(opts, :ref)
+    ref_res = Nx.add(ref, res)
+    {a_g, b_g, res_g} = {to_gpu(a), to_gpu(b), to_gpu(res)}
+    f = dot_fun({m, n}, out_dt, trans_b?)
+    f_res = dot_res_fun({m, n}, out_dt, trans_b?)
+
+    if expected_kid = Keyword.get(opts, :expected_kid) do
+      {g, _} = Dynamic.build_graph(f, [a_g, b_g], device: :gpu)
+      {:ok, p} = Metal4Plan.compile(g)
+      {:ok, bin, _} = Metal4Plan.encode(p, {})
+      assert plan_kernel_ids(bin) == [expected_kid]
+    end
+
+    y = Dynamic.jit_apply(f, [a_g, b_g], device: :gpu)
+    y_res = Dynamic.jit_apply(f_res, [a_g, b_g, res_g], device: :gpu)
+
+    f_inpl =
+      DarkFlameMaster.compile(f_res, [a_g, b_g, Nx.donatable(res_g)],
+        device: :gpu,
+        metal4_native: true
+      )
+
+    y_inpl = f_inpl.(a_g, b_g, Nx.donatable(to_gpu(res)))
+
+    if out_dt == {:s, 32} do
+      assert Nx.reduce_max(Nx.abs(Nx.subtract(to_host(y), ref))) |> Nx.to_number() == 0
+      assert Nx.reduce_max(Nx.abs(Nx.subtract(to_host(y_res), ref_res))) |> Nx.to_number() == 0
+      assert Nx.reduce_max(Nx.abs(Nx.subtract(to_host(y_inpl), ref_res))) |> Nx.to_number() == 0
+    else
+      {atol, rtol} = fp_tols(out_dt)
+      assert_fp_close(y, ref, atol, rtol)
+      assert_fp_close(y_res, ref_res, atol, rtol)
+      assert_fp_close(y_inpl, ref_res, atol, rtol)
+    end
+  end
+
+  describe "wide-tile (64x128) and unaligned edge-tile cooperative store/load parity" do
+    @tag :gpu
+    test "FP8 unaligned edge shapes and wide 64x128 tiles match reference across dtypes and epilogues" do
+      if metal41_available?() do
+        min_m = if GPU.metal4_bridge_info().apple11, do: 16, else: 128
+
+        for {m, n, k} <- [{17, 130, 96}, {65, 257, 160}, {131, 130, 96}],
+            m >= min_m,
+            out_dt <- [:bf16, :f16, :f32] do
+          a = rand_fp8(600 + m + n, {m, k}, :f8_e4m3fn)
+          b = rand_fp8(601 + m + n, {n, k}, :f8_e4m3fn)
+          {r_f, _} = Nx.Random.normal(Nx.Random.key(602 + m), 0.0, 0.5, shape: {m, n}, type: :f32)
+          ref = ref_fp8_dot(a, b, out_dt, true)
+          assert_dot_epilogues(a, b, Nx.as_type(r_f, out_dt), out_dt, true, ref: ref)
+        end
+
+        a_w = rand_fp8(650, {513, 32}, :f8_e4m3fn)
+        b_w = rand_fp8(651, {1281, 32}, :f8_e4m3fn)
+        ref_f32 = cpu_dot_f32(a_w, b_w, true)
+
+        for out_dt <- [:bf16, :f16, :f32] do
+          {r_f, _} =
+            Nx.Random.normal(Nx.Random.key(652), 0.0, 0.5, shape: {513, 1281}, type: :f32)
+
+          assert_dot_epilogues(a_w, b_w, Nx.as_type(r_f, out_dt), out_dt, true,
+            ref: Nx.as_type(ref_f32, out_dt),
+            expected_kid: ABI.k_gemm_fp8_e4m3_nt_64x128()
+          )
+        end
+      end
+    end
+
+    @tag :gpu
+    test "INT8 NT/NN unaligned edge shapes and wide 64x128 tiles have exact max_diff == 0" do
+      if metal41_available?() do
+        for {trans_b?, m, n, k, kid} <- [
+              {true, 17, 130, 96, nil},
+              {true, 65, 257, 160, nil},
+              {true, 513, 1281, 32, ABI.k_gemm_int8_nt_64x128()},
+              {false, 65, 160, 96, nil},
+              {false, 513, 1280, 32, ABI.k_gemm_int8_nn_64x128()}
+            ] do
+          a = rand_s8(700 + m + n, {m, k})
+          b = rand_s8(701 + m + n, if(trans_b?, do: {n, k}, else: {k, n}))
+
+          {res, _} =
+            Nx.Random.randint(Nx.Random.key(702 + m), -500, 500, shape: {m, n}, type: {:s, 32})
+
+          ref =
+            if kid,
+              do: cpu_dot_f32(a, b, trans_b?) |> Nx.as_type({:s, 32}),
+              else: ref_int8_dot(a, b, trans_b?)
+
+          assert_dot_epilogues(a, b, res, {:s, 32}, trans_b?, ref: ref, expected_kid: kid)
+        end
+      end
+    end
+
+    @tag :gpu
+    test "dense BF16/F16/F32 NT/NN unaligned edge shapes and wide 64x128 tiles match reference" do
+      if metal41_available?() do
+        wide_kid = fn
+          {:bf16, true} -> ABI.k_gemm_nt_bf16_64x128()
+          {:bf16, false} -> ABI.k_gemm_nn_bf16_64x128()
+          {:f16, true} -> ABI.k_gemm_nt_f16_64x128()
+          {:f16, false} -> ABI.k_gemm_nn_f16_64x128()
+          {:f32, _} -> nil
+        end
+
+        for dtype <- [:bf16, :f16, :f32],
+            trans_b? <- [true, false],
+            {m, n, k, check_wide?} <- [{17, 130, 96, false}, {513, 1281, 32, true}] do
+          {a_f, _} =
+            Nx.Random.normal(Nx.Random.key(800 + m), 0.0, 0.25, shape: {m, k}, type: :f32)
+
+          b_shape = if trans_b?, do: {n, k}, else: {k, n}
+
+          {b_f, _} =
+            Nx.Random.normal(Nx.Random.key(801 + n), 0.0, 0.25, shape: b_shape, type: :f32)
+
+          {r_f, _} =
+            Nx.Random.normal(Nx.Random.key(802 + k), 0.0, 0.25, shape: {m, n}, type: :f32)
+
+          {a, b, res} = {Nx.as_type(a_f, dtype), Nx.as_type(b_f, dtype), Nx.as_type(r_f, dtype)}
+          ref = cpu_dot_f32(a, b, trans_b?) |> Nx.as_type(dtype)
+          kid = if check_wide?, do: wide_kid.({dtype, trans_b?})
+          assert_dot_epilogues(a, b, res, dtype, trans_b?, ref: ref, expected_kid: kid)
         end
       end
     end

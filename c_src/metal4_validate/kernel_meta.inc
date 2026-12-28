@@ -186,7 +186,7 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
         m.alias_b = 3u;
         m.write_mask = (uint16_t)(1u << 3);
         m.aux0 = (kid >= 40u) ? 32u : 64u;
-        m.aux1 = (uint16_t)((((kid - 32u) / 2u) % 2u) == 0u ? 1u : 0u); /* 1=NT, 0=NN */
+        m.aux1 = (kid >= 40u) ? 32u : 64u;
         return m;
     }
     switch (kid) {
@@ -883,6 +883,28 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.elem_bytes = (kid == DFM_M4_K_QUANT_DEQUANT_MXFP4_F32) ? 4u : 2u;
             m.write_mask = (uint16_t)(1u << 2);
             return m;
+        case DFM_M4_K_GEMM_NT_BF16_64X128:
+        case DFM_M4_K_GEMM_NT_BF16_64X128_INPLACE:
+        case DFM_M4_K_GEMM_NN_BF16_64X128:
+        case DFM_M4_K_GEMM_NN_BF16_64X128_INPLACE:
+        case DFM_M4_K_GEMM_NT_F16_64X128:
+        case DFM_M4_K_GEMM_NT_F16_64X128_INPLACE:
+        case DFM_M4_K_GEMM_NN_F16_64X128:
+        case DFM_M4_K_GEMM_NN_F16_64X128_INPLACE: {
+            uint16_t off = (uint16_t)(kid - DFM_M4_K_GEMM_NT_BF16_64X128);
+            m.family = M4_FAM_GEMM;
+            m.nargs = 4u;
+            m.params_len = sizeof(M4GemmParams);
+            m.elem_bytes = 2u;
+            m.is_inplace = (uint8_t)(off & 1u);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : (uint16_t)(kid + 1u);
+            m.alias_a = 2u;
+            m.alias_b = 3u;
+            m.write_mask = (uint16_t)(1u << 3);
+            m.aux0 = 64u;
+            m.aux1 = 128u;
+            return m;
+        }
         case DFM_M4_K_QMM_MXFP4_HW_F16:
         case DFM_M4_K_QMM_MXFP4_HW_F16_INPLACE:
             m.family = M4_FAM_QMM_MXFP4_HW_F16;
@@ -904,8 +926,18 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
         case DFM_M4_K_GEMM_FP8_E5M2_NT:
         case DFM_M4_K_GEMM_FP8_E5M2_NT_INPLACE:
         case DFM_M4_K_GEMM_FP8_E5M2_NN:
-        case DFM_M4_K_GEMM_FP8_E5M2_NN_INPLACE: {
-            uint16_t off = (uint16_t)(kid - DFM_M4_K_GEMM_FP8_E4M3_NT);
+        case DFM_M4_K_GEMM_FP8_E5M2_NN_INPLACE:
+        case DFM_M4_K_GEMM_FP8_E4M3_NT_64X128:
+        case DFM_M4_K_GEMM_FP8_E4M3_NT_64X128_INPLACE:
+        case DFM_M4_K_GEMM_FP8_E4M3_NN_64X128:
+        case DFM_M4_K_GEMM_FP8_E4M3_NN_64X128_INPLACE:
+        case DFM_M4_K_GEMM_FP8_E5M2_NT_64X128:
+        case DFM_M4_K_GEMM_FP8_E5M2_NT_64X128_INPLACE:
+        case DFM_M4_K_GEMM_FP8_E5M2_NN_64X128:
+        case DFM_M4_K_GEMM_FP8_E5M2_NN_64X128_INPLACE: {
+            int is_wide = (kid >= DFM_M4_K_GEMM_FP8_E4M3_NT_64X128);
+            uint16_t base = is_wide ? DFM_M4_K_GEMM_FP8_E4M3_NT_64X128 : DFM_M4_K_GEMM_FP8_E4M3_NT;
+            uint16_t off = (uint16_t)(kid - base);
             m.family = M4_FAM_GEMM_V2_FP8;
             m.nargs = 4u;
             m.params_len = sizeof(M4GemmV2Params);
@@ -915,15 +947,21 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.alias_a = 2u;
             m.alias_b = 3u;
             m.write_mask = (uint16_t)(1u << 3);
-            m.aux0 = 64u;
+            m.aux0 = is_wide ? 128u : 64u;
             m.aux1 = (uint16_t)((((off / 2u) % 2u) == 0u) ? 1u : 0u); /* 1=NT, 0=NN */
             return m;
         }
         case DFM_M4_K_GEMM_INT8_NT:
         case DFM_M4_K_GEMM_INT8_NT_INPLACE:
         case DFM_M4_K_GEMM_INT8_NN:
-        case DFM_M4_K_GEMM_INT8_NN_INPLACE: {
-            uint16_t off = (uint16_t)(kid - DFM_M4_K_GEMM_INT8_NT);
+        case DFM_M4_K_GEMM_INT8_NN_INPLACE:
+        case DFM_M4_K_GEMM_INT8_NT_64X128:
+        case DFM_M4_K_GEMM_INT8_NT_64X128_INPLACE:
+        case DFM_M4_K_GEMM_INT8_NN_64X128:
+        case DFM_M4_K_GEMM_INT8_NN_64X128_INPLACE: {
+            int is_wide = (kid >= DFM_M4_K_GEMM_INT8_NT_64X128);
+            uint16_t base = is_wide ? DFM_M4_K_GEMM_INT8_NT_64X128 : DFM_M4_K_GEMM_INT8_NT;
+            uint16_t off = (uint16_t)(kid - base);
             m.family = M4_FAM_GEMM_V2_INT8;
             m.nargs = 4u;
             m.params_len = sizeof(M4GemmV2Params);
@@ -933,7 +971,7 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.alias_a = 2u;
             m.alias_b = 3u;
             m.write_mask = (uint16_t)(1u << 3);
-            m.aux0 = 64u;
+            m.aux0 = is_wide ? 128u : 64u;
             m.aux1 = (uint16_t)((off < 2u) ? 1u : 0u); /* 1=NT, 0=NN */
             return m;
         }

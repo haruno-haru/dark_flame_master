@@ -5,6 +5,8 @@ defmodule DarkFlameMaster.Mxfp4Test do
   import Nx.Defn
 
   alias DarkFlameMaster.{Backend, Dynamic, GPU, Metal4Plan, Quantization, QuantizedWeight}
+  alias DarkFlameMaster.Metal4Plan.ABI
+  require ABI
 
   defmodule Mxfp4Ops do
     import Nx.Defn
@@ -496,36 +498,40 @@ defmodule DarkFlameMaster.Mxfp4Test do
           gpu_core_count: 12
         )
 
-      # Apple11: M<=4 -> GEMV (223), M=5..7 -> Safe Split-Scale NAX (229), M>=8 -> HW tensor_blockwise (236)
+      # Apple11: M<=4 -> GEMV, M=5..7 -> Safe Split-Scale NAX, M>=8 -> HW tensor_blockwise
+      k_gemv = ABI.k_qmm_mxfp4_gemv_f16()
+      k_nax = ABI.k_qmm_mxfp4_nax_f16()
+      k_hw = ABI.k_qmm_mxfp4_hw_f16()
+
       for {m, expected_kid} <- [
-            {1, 223},
-            {4, 223},
-            {5, 229},
-            {7, 229},
-            {8, 236},
-            {64, 236},
-            {128, 236}
+            {1, k_gemv},
+            {4, k_gemv},
+            {5, k_nax},
+            {7, k_nax},
+            {8, k_hw},
+            {64, k_hw},
+            {128, k_hw}
           ] do
         {:ok, bin, _} = Metal4Plan.encode(plan_a11, {m})
         assert plan_kernel_ids(bin) == [expected_kid], "apple11 M=#{m}"
       end
 
-      # Apple10: M<=4 -> GEMV (223), M=5..127 -> Safe Split-Scale NAX (229), M>=128 -> HW tensor_blockwise (236)
+      # Apple10: M<=4 -> GEMV, M=5..127 -> Safe Split-Scale NAX, M>=128 -> HW tensor_blockwise
       for {m, expected_kid} <- [
-            {1, 223},
-            {4, 223},
-            {8, 229},
-            {64, 229},
-            {127, 229},
-            {128, 236},
-            {256, 236}
+            {1, k_gemv},
+            {4, k_gemv},
+            {8, k_nax},
+            {64, k_nax},
+            {127, k_nax},
+            {128, k_hw},
+            {256, k_hw}
           ] do
         {:ok, bin, _} = Metal4Plan.encode(plan_a10, {m})
         assert plan_kernel_ids(bin) == [expected_kid], "apple10 M=#{m}"
       end
 
-      # Metal 4.0 fallback (metal41_ok: false): never emits 236
-      for {m, expected_kid} <- [{4, 223}, {8, 229}, {128, 229}] do
+      # Metal 4.0 fallback (metal41_ok: false): never emits hw tensor_blockwise
+      for {m, expected_kid} <- [{4, k_gemv}, {8, k_nax}, {128, k_nax}] do
         {:ok, bin, _} = Metal4Plan.encode(plan_m40, {m})
         assert plan_kernel_ids(bin) == [expected_kid], "metal40 M=#{m}"
       end
@@ -578,7 +584,7 @@ defmodule DarkFlameMaster.Mxfp4Test do
             {g, _} = Dynamic.build_graph(&Mxfp4Ops.qmm/2, [x_g, qw_g], device: :gpu)
             {:ok, plan} = Metal4Plan.compile(g)
             {:ok, bin, _} = Metal4Plan.encode(plan, {})
-            assert plan_kernel_ids(bin) == [236]
+            assert plan_kernel_ids(bin) == [ABI.k_qmm_mxfp4_hw_f16()]
           end
 
           b0 = GPU.metal4_bridge_info().exec_count

@@ -2792,11 +2792,54 @@ static void build_valid_plan_for_kid(
             memcpy(cmds[0].params, &p, sizeof(p));
             break;
         }
+        case M4_FAM_GEMM: {
+            uint32_t M = 64u, N = 128u, K = 64u, batch = 1u;
+            uint64_t eb = bm.elem_bytes;
+            uint64_t a_b = (uint64_t)M * K * eb;
+            uint64_t b_b = (uint64_t)K * N * eb;
+            uint64_t o_b = (uint64_t)M * N * eb;
+            ins[0] = make_binding(0u, 0u, a_b, 65536u);
+            ins[1] = make_binding(1u, 0u, b_b, 65536u);
+            ins[2] = make_binding(2u, 0u, o_b, 65536u);
+            outs[0] = want_inpl ? ins[2] : make_binding(10u, 0u, o_b, 65536u);
+            *out_num_in = 3u; *out_num_out = 1u; *out_ncmd = 1u;
+            cmds[0].kernel_id = base_kid;
+            cmds[0].kernel_inplace = want_inpl ? kid : 0xFFFFu;
+            cmds[0].nargs = 4u;
+            cmds[0].params_len = sizeof(M4GemmParams);
+            cmds[0].alias_a = want_inpl ? 2u : 0xFFu;
+            cmds[0].alias_b = want_inpl ? 3u : 0xFFu;
+            cmds[0].cmd_flags = want_inpl ? DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL : 0u;
+            cmds[0].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(N, bm.aux1);
+            cmds[0].grid[1] = (uint32_t)dfm_m4_ceil_div_u64(M, bm.aux0);
+            cmds[0].grid[2] = batch;
+            cmds[0].tg[0] = 128u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
+            cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, a_b);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, b_b);
+            cmds[0].args[2] = want_inpl
+                ? make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, o_b)
+                : make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+            cmds[0].args[3] = make_arg(
+                DFM_M4_SPACE_OUT,
+                want_inpl ? (DFM_M4_ARG_READ | DFM_M4_ARG_WRITE) : DFM_M4_ARG_WRITE,
+                0u, 0u, o_b
+            );
+            M4GemmParams p;
+            memset(&p, 0, sizeof(p));
+            p.M = M; p.N = N; p.K = K;
+            p.epilogue = want_inpl ? 1u : 0u;
+            p.batch_count = batch;
+            p.a_batch_stride = M * K;
+            p.b_batch_stride = K * N;
+            p.out_batch_stride = M * N;
+            memcpy(cmds[0].params, &p, sizeof(p));
+            break;
+        }
         case M4_FAM_GEMM_V2_FP8:
         case M4_FAM_GEMM_V2_INT8:
         case M4_FAM_QMM_INT8_SUBBYTE:
         case M4_FAM_GEMM_V2_FP8_PERSIST: {
-            uint32_t M = 64u, N = 64u, K = 64u, batch = 1u;
+            uint32_t M = 64u, N = 128u, K = 64u, batch = 1u;
             uint32_t out_dt = (bm.family == M4_FAM_GEMM_V2_FP8 || bm.family == M4_FAM_GEMM_V2_FP8_PERSIST) ? 2u : 3u;
             uint64_t o_eb = (out_dt >= 2u) ? 4u : 2u;
             uint64_t a_b = (uint64_t)M * K;
@@ -2819,7 +2862,7 @@ static void build_valid_plan_for_kid(
             if (bm.family == M4_FAM_GEMM_V2_FP8_PERSIST) {
                 cmds[0].grid[0] = 16u; cmds[0].grid[1] = 1u; cmds[0].grid[2] = 1u;
             } else {
-                cmds[0].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(N, 64u);
+                cmds[0].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(N, bm.aux0);
                 cmds[0].grid[1] = (uint32_t)dfm_m4_ceil_div_u64(M, 64u);
                 cmds[0].grid[2] = batch;
             }

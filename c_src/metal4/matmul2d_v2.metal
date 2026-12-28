@@ -4,6 +4,162 @@
  * Metal 4.1 matmul2d_v2 Hardware-Native Kernels (-std=metal4.1, macOS 27+)
  * ========================================================================= */
 
+template <typename OutT, typename OpT, typename AType, typename BType, typename CCoopT, bool INPLACE>
+__attribute__((always_inline)) static inline void dfm_v2_store_fp_typed(
+    thread OpT &op,
+    thread CCoopT &c_coop,
+    const device OutT *Rb,
+    device OutT *Ob,
+    uint M,
+    uint N,
+    uint m0,
+    uint n0,
+    uint epilogue
+) {
+    auto tC = tensor<device OutT, dextents<int32_t, 2>, tensor_inline>(
+        Ob, dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+    );
+    auto mC = tC.slice(int32_t(n0), int32_t(m0));
+
+    if constexpr (is_same_v<OutT, float>) {
+        if constexpr (INPLACE) {
+            auto r_coop = op.template get_destination_cooperative_tensor<AType, BType, float>();
+            r_coop.load(mC);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                if (c_coop.is_valid_element(i)) c_coop[i] += r_coop[i];
+            }
+        } else if (epilogue == 1u) {
+            auto tR = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device float *>(Rb), dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+            );
+            auto r_coop = op.template get_destination_cooperative_tensor<AType, BType, float>();
+            r_coop.load(tR.slice(int32_t(n0), int32_t(m0)));
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                if (c_coop.is_valid_element(i)) c_coop[i] += r_coop[i];
+            }
+        }
+        c_coop.store(mC);
+    } else {
+        auto outT = op.template get_destination_cooperative_tensor<AType, BType, OutT>();
+        if (c_coop.get_capacity() == outT.get_capacity()) {
+            if constexpr (INPLACE) {
+                outT.load(mC);
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                    if (c_coop.is_valid_element(i)) outT[i] = OutT(c_coop[i] + float(outT[i]));
+                }
+            } else if (epilogue == 1u) {
+                auto tR = tensor<device OutT, dextents<int32_t, 2>, tensor_inline>(
+                    const_cast<device OutT *>(Rb), dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+                );
+                outT.load(tR.slice(int32_t(n0), int32_t(m0)));
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                    if (c_coop.is_valid_element(i)) outT[i] = OutT(c_coop[i] + float(outT[i]));
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                    if (c_coop.is_valid_element(i)) outT[i] = OutT(c_coop[i]);
+                }
+            }
+            outT.store(mC);
+        } else {
+            for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
+                if (c_coop.is_valid_element(i)) {
+                    auto idx = c_coop.get_multidimensional_index(i);
+                    uint r = m0 + uint(idx[1]);
+                    uint c = n0 + uint(idx[0]);
+                    if (r < M && c < N) {
+                        ulong o_idx = ulong(r) * ulong(N) + ulong(c);
+                        float v = c_coop[i];
+                        if constexpr (INPLACE) v += float(Ob[o_idx]);
+                        else if (epilogue == 1u) v += float(Rb[o_idx]);
+                        Ob[o_idx] = OutT(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <typename OpT, typename AType, typename BType, typename CCoopT, bool INPLACE>
+__attribute__((always_inline)) static inline void dfm_v2_store_fp_dispatch(
+    thread OpT &op,
+    thread CCoopT &c_coop,
+    const device uchar *Rb,
+    device uchar *Ob,
+    uint M,
+    uint N,
+    uint m0,
+    uint n0,
+    uint out_dtype,
+    uint epilogue
+) {
+    if (out_dtype == 0u) {
+        dfm_v2_store_fp_typed<bfloat, OpT, AType, BType, CCoopT, INPLACE>(
+            op, c_coop,
+            reinterpret_cast<const device bfloat *>(Rb),
+            reinterpret_cast<device bfloat *>(Ob),
+            M, N, m0, n0, epilogue
+        );
+    } else if (out_dtype == 1u) {
+        dfm_v2_store_fp_typed<half, OpT, AType, BType, CCoopT, INPLACE>(
+            op, c_coop,
+            reinterpret_cast<const device half *>(Rb),
+            reinterpret_cast<device half *>(Ob),
+            M, N, m0, n0, epilogue
+        );
+    } else {
+        dfm_v2_store_fp_typed<float, OpT, AType, BType, CCoopT, INPLACE>(
+            op, c_coop,
+            reinterpret_cast<const device float *>(Rb),
+            reinterpret_cast<device float *>(Ob),
+            M, N, m0, n0, epilogue
+        );
+    }
+}
+
+template <typename OpT, typename AType, typename BType, typename CCoopT, bool INPLACE>
+__attribute__((always_inline)) static inline void dfm_v2_store_i32(
+    thread OpT &op,
+    thread CCoopT &c_coop,
+    const device int *Rb,
+    device int *Ob,
+    uint M,
+    uint N,
+    uint m0,
+    uint n0,
+    uint epilogue
+) {
+    auto tC = tensor<device int, dextents<int32_t, 2>, tensor_inline>(
+        Ob, dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+    );
+    auto mC = tC.slice(int32_t(n0), int32_t(m0));
+
+    if constexpr (INPLACE) {
+        auto r_coop = op.template get_destination_cooperative_tensor<AType, BType, int32_t>();
+        r_coop.load(mC);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+            if (c_coop.is_valid_element(i)) c_coop[i] = int(uint(c_coop[i]) + uint(r_coop[i]));
+        }
+    } else if (epilogue == 1u) {
+        auto tR = tensor<device int, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device int *>(Rb), dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+        );
+        auto r_coop = op.template get_destination_cooperative_tensor<AType, BType, int32_t>();
+        r_coop.load(tR.slice(int32_t(n0), int32_t(m0)));
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+            if (c_coop.is_valid_element(i)) c_coop[i] = int(uint(c_coop[i]) + uint(r_coop[i]));
+        }
+    }
+    c_coop.store(mC);
+}
+
 /*
  * Hardware tensor_blockwise OCP MXFP4 (half x fp4_e2m1 + UE8M0 group_size=32).
  * Contract: transpose_left=false, transpose_right=true, K >= 32, K % 32 == 0,
@@ -77,20 +233,9 @@ static void dfm_qmm_mxfp4_hw_f16_impl(
     auto c_coop = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), float>();
     op.run(A_tile, B_tile, c_coop);
 
-    for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
-        if (c_coop.is_valid_element(i)) {
-            auto idx = c_coop.get_multidimensional_index(i);
-            uint r = m0 + uint(idx[1]);
-            uint c = n0 + uint(idx[0]);
-            if (r < M && c < N) {
-                ulong o_idx = ulong(r) * N + c;
-                float v = c_coop[i];
-                if constexpr (INPLACE) v += float(out[o_idx]);
-                else if (epilogue == 1u) v += float(res[o_idx]);
-                out[o_idx] = half(v);
-            }
-        }
-    }
+    dfm_v2_store_fp_typed<half, decltype(op), decltype(A_tile), decltype(B_tile), decltype(c_coop), INPLACE>(
+        op, c_coop, res, out, M, N, m0, n0, epilogue
+    );
 }
 
 kernel void dfm_m4_qmm_mxfp4_hw_f16(
@@ -120,37 +265,10 @@ kernel void dfm_m4_qmm_mxfp4_hw_f16_inplace(
 }
 
 /* =========================================================================
- * FP8 x FP8 -> {BF16, F16, F32} matmul2d (E4M3 & E5M2, NT & NN)
+ * FP8 x FP8 -> {BF16, F16, F32} matmul2d (E4M3 & E5M2, NT & NN, 64x64/64x128)
  * ========================================================================= */
 
-template <bool INPLACE>
-static inline void dfm_gemm_v2_store_fp(
-    const device uchar *res_b,
-    device uchar *out_b,
-    ulong o_idx,
-    float v,
-    uint out_dtype,
-    uint epilogue
-) {
-    if (out_dtype == 0u) {
-        device bfloat *ob = reinterpret_cast<device bfloat *>(out_b);
-        if constexpr (INPLACE) v += float(ob[o_idx]);
-        else if (epilogue == 1u) v += float(reinterpret_cast<const device bfloat *>(res_b)[o_idx]);
-        ob[o_idx] = bfloat(v);
-    } else if (out_dtype == 1u) {
-        device half *ob = reinterpret_cast<device half *>(out_b);
-        if constexpr (INPLACE) v += float(ob[o_idx]);
-        else if (epilogue == 1u) v += float(reinterpret_cast<const device half *>(res_b)[o_idx]);
-        ob[o_idx] = half(v);
-    } else {
-        device float *ob = reinterpret_cast<device float *>(out_b);
-        if constexpr (INPLACE) v += ob[o_idx];
-        else if (epilogue == 1u) v += reinterpret_cast<const device float *>(res_b)[o_idx];
-        ob[o_idx] = v;
-    }
-}
-
-template <typename Fp8Fmt, bool TRANS_B, bool INPLACE>
+template <typename Fp8Fmt, int BM, int BN, bool TRANS_B, bool INPLACE>
 static void dfm_gemm_fp8_impl(
     const device uchar *A,
     const device uchar *B,
@@ -159,8 +277,6 @@ static void dfm_gemm_fp8_impl(
     constant GemmV2Params &p,
     uint3 tgid
 ) {
-    constexpr int BM = 64;
-    constexpr int BN = 64;
     uint M = p.M;
     uint N = p.N;
     uint K = p.K;
@@ -171,7 +287,9 @@ static void dfm_gemm_fp8_impl(
     uint tiles_n = (N + uint(BN) - 1u) / uint(BN);
     if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
 
-    uint2 swiz = (tiles_m >= 32u) ? dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, uint(BM)) : tgid.xy;
+    uint2 swiz = (tiles_m >= (2048u / uint(BM)))
+        ? dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, uint(BM))
+        : tgid.xy;
     uint m0 = swiz.y * uint(BM);
     uint n0 = swiz.x * uint(BN);
     if (m0 >= M || n0 >= N) return;
@@ -205,20 +323,12 @@ static void dfm_gemm_fp8_impl(
     auto c_coop = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), float>();
     op.run(A_tile, B_tile, c_coop);
 
-    for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
-        if (c_coop.is_valid_element(i)) {
-            auto idx = c_coop.get_multidimensional_index(i);
-            uint r = m0 + uint(idx[1]);
-            uint c = n0 + uint(idx[0]);
-            if (r < M && c < N) {
-                ulong o_idx = ulong(r) * ulong(N) + ulong(c);
-                dfm_gemm_v2_store_fp<INPLACE>(Rb, Ob, o_idx, c_coop[i], p.out_dtype, epilogue);
-            }
-        }
-    }
+    dfm_v2_store_fp_dispatch<decltype(op), decltype(A_tile), decltype(B_tile), decltype(c_coop), INPLACE>(
+        op, c_coop, Rb, Ob, M, N, m0, n0, p.out_dtype, epilogue
+    );
 }
 
-#define DEFINE_GEMM_V2_FP8_PAIR(NAME, FMT, TB)                                            \
+#define DEFINE_GEMM_V2_FP8_PAIR(NAME, FMT, BM, BN, TB)                                    \
 kernel void dfm_m4_gemm_##NAME(                                                           \
     const device uchar *A [[buffer(0)]],                                                  \
     const device uchar *B [[buffer(1)]],                                                  \
@@ -227,7 +337,7 @@ kernel void dfm_m4_gemm_##NAME(                                                 
     constant GemmV2Params &p [[buffer(4)]],                                               \
     uint3 tgid [[threadgroup_position_in_grid]]                                           \
 ) {                                                                                       \
-    dfm_gemm_fp8_impl<FMT, TB, false>(A, B, res, out, p, tgid);                           \
+    dfm_gemm_fp8_impl<FMT, BM, BN, TB, false>(A, B, res, out, p, tgid);                   \
 }                                                                                         \
 kernel void dfm_m4_gemm_##NAME##_inplace(                                                 \
     const device uchar *A [[buffer(0)]],                                                  \
@@ -237,19 +347,23 @@ kernel void dfm_m4_gemm_##NAME##_inplace(                                       
     constant GemmV2Params &p [[buffer(4)]],                                               \
     uint3 tgid [[threadgroup_position_in_grid]]                                           \
 ) {                                                                                       \
-    dfm_gemm_fp8_impl<FMT, TB, true>(A, B, res, out, p, tgid);                            \
+    dfm_gemm_fp8_impl<FMT, BM, BN, TB, true>(A, B, res, out, p, tgid);                    \
 }
 
-DEFINE_GEMM_V2_FP8_PAIR(fp8_e4m3_nt, metal_fp8_e4m3_format, true)
-DEFINE_GEMM_V2_FP8_PAIR(fp8_e4m3_nn, metal_fp8_e4m3_format, false)
-DEFINE_GEMM_V2_FP8_PAIR(fp8_e5m2_nt, metal_fp8_e5m2_format, true)
-DEFINE_GEMM_V2_FP8_PAIR(fp8_e5m2_nn, metal_fp8_e5m2_format, false)
+DEFINE_GEMM_V2_FP8_PAIR(fp8_e4m3_nt,        metal_fp8_e4m3_format, 64,  64, true)
+DEFINE_GEMM_V2_FP8_PAIR(fp8_e4m3_nn,        metal_fp8_e4m3_format, 64,  64, false)
+DEFINE_GEMM_V2_FP8_PAIR(fp8_e5m2_nt,        metal_fp8_e5m2_format, 64,  64, true)
+DEFINE_GEMM_V2_FP8_PAIR(fp8_e5m2_nn,        metal_fp8_e5m2_format, 64,  64, false)
+DEFINE_GEMM_V2_FP8_PAIR(fp8_e4m3_nt_64x128, metal_fp8_e4m3_format, 64, 128, true)
+DEFINE_GEMM_V2_FP8_PAIR(fp8_e4m3_nn_64x128, metal_fp8_e4m3_format, 64, 128, false)
+DEFINE_GEMM_V2_FP8_PAIR(fp8_e5m2_nt_64x128, metal_fp8_e5m2_format, 64, 128, true)
+DEFINE_GEMM_V2_FP8_PAIR(fp8_e5m2_nn_64x128, metal_fp8_e5m2_format, 64, 128, false)
 
 /* =========================================================================
- * INT8 x INT8 -> INT32 matmul2d (NT & NN)
+ * INT8 x INT8 -> INT32 matmul2d (NT & NN, 64x64 / 64x128)
  * ========================================================================= */
 
-template <bool TRANS_B, bool INPLACE>
+template <int BM, int BN, bool TRANS_B, bool INPLACE>
 static void dfm_gemm_int8_impl(
     const device int8_t *A,
     const device int8_t *B,
@@ -258,8 +372,6 @@ static void dfm_gemm_int8_impl(
     constant GemmV2Params &p,
     uint3 tgid
 ) {
-    constexpr int BM = 64;
-    constexpr int BN = 64;
     uint M = p.M;
     uint N = p.N;
     uint K = p.K;
@@ -270,7 +382,9 @@ static void dfm_gemm_int8_impl(
     uint tiles_n = (N + uint(BN) - 1u) / uint(BN);
     if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
 
-    uint2 swiz = (tiles_m >= 32u) ? dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, uint(BM)) : tgid.xy;
+    uint2 swiz = (tiles_m >= (2048u / uint(BM)))
+        ? dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, uint(BM))
+        : tgid.xy;
     uint m0 = swiz.y * uint(BM);
     uint n0 = swiz.x * uint(BN);
     if (m0 >= M || n0 >= N) return;
@@ -303,23 +417,12 @@ static void dfm_gemm_int8_impl(
     auto c_coop = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), int32_t>();
     op.run(A_tile, B_tile, c_coop);
 
-    for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
-        if (c_coop.is_valid_element(i)) {
-            auto idx = c_coop.get_multidimensional_index(i);
-            uint r = m0 + uint(idx[1]);
-            uint c = n0 + uint(idx[0]);
-            if (r < M && c < N) {
-                ulong o_idx = ulong(r) * ulong(N) + ulong(c);
-                uint acc = uint(c_coop[i]);
-                if constexpr (INPLACE) acc += uint(Ob[o_idx]);
-                else if (epilogue == 1u) acc += uint(Rb[o_idx]);
-                Ob[o_idx] = int(acc);
-            }
-        }
-    }
+    dfm_v2_store_i32<decltype(op), decltype(A_tile), decltype(B_tile), decltype(c_coop), INPLACE>(
+        op, c_coop, Rb, Ob, M, N, m0, n0, epilogue
+    );
 }
 
-#define DEFINE_GEMM_V2_INT8_PAIR(NAME, TB)                                                \
+#define DEFINE_GEMM_V2_INT8_PAIR(NAME, BM, BN, TB)                                        \
 kernel void dfm_m4_gemm_##NAME(                                                           \
     const device int8_t *A [[buffer(0)]],                                                 \
     const device int8_t *B [[buffer(1)]],                                                 \
@@ -328,7 +431,7 @@ kernel void dfm_m4_gemm_##NAME(                                                 
     constant GemmV2Params &p [[buffer(4)]],                                               \
     uint3 tgid [[threadgroup_position_in_grid]]                                           \
 ) {                                                                                       \
-    dfm_gemm_int8_impl<TB, false>(A, B, res, out, p, tgid);                               \
+    dfm_gemm_int8_impl<BM, BN, TB, false>(A, B, res, out, p, tgid);                       \
 }                                                                                         \
 kernel void dfm_m4_gemm_##NAME##_inplace(                                                 \
     const device int8_t *A [[buffer(0)]],                                                 \
@@ -338,11 +441,13 @@ kernel void dfm_m4_gemm_##NAME##_inplace(                                       
     constant GemmV2Params &p [[buffer(4)]],                                               \
     uint3 tgid [[threadgroup_position_in_grid]]                                           \
 ) {                                                                                       \
-    dfm_gemm_int8_impl<TB, true>(A, B, res, out, p, tgid);                                \
+    dfm_gemm_int8_impl<BM, BN, TB, true>(A, B, res, out, p, tgid);                        \
 }
 
-DEFINE_GEMM_V2_INT8_PAIR(int8_nt, true)
-DEFINE_GEMM_V2_INT8_PAIR(int8_nn, false)
+DEFINE_GEMM_V2_INT8_PAIR(int8_nt,        64,  64, true)
+DEFINE_GEMM_V2_INT8_PAIR(int8_nn,        64,  64, false)
+DEFINE_GEMM_V2_INT8_PAIR(int8_nt_64x128, 64, 128, true)
+DEFINE_GEMM_V2_INT8_PAIR(int8_nn_64x128, 64, 128, false)
 
 /* =========================================================================
  * INT8 x {INT4, INT2} -> INT32 matmul2d Building-Block Kernels (NT)
@@ -400,19 +505,9 @@ static void dfm_qmm_int8_subbyte_impl(
     auto c_coop = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), int32_t>();
     op.run(A_tile, B_tile, c_coop);
 
-    for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
-        if (c_coop.is_valid_element(i)) {
-            auto idx = c_coop.get_multidimensional_index(i);
-            uint r = m0 + uint(idx[1]);
-            uint c = n0 + uint(idx[0]);
-            if (r < M && c < N) {
-                ulong o_idx = ulong(r) * ulong(N) + ulong(c);
-                uint acc = uint(c_coop[i]);
-                if (p.epilogue == 1u) acc += uint(Rb[o_idx]);
-                Ob[o_idx] = int(acc);
-            }
-        }
-    }
+    dfm_v2_store_i32<decltype(op), decltype(A_tile), decltype(B_tile), decltype(c_coop), false>(
+        op, c_coop, Rb, Ob, M, N, m0, n0, p.epilogue
+    );
 }
 
 kernel void dfm_m4_qmm_int8_w4_nax(
@@ -505,16 +600,8 @@ kernel void dfm_m4_gemm_fp8_e4m3_nt_persist(
         auto c_coop = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), float>();
         op.run(A_tile, B_tile, c_coop);
 
-        for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
-            if (c_coop.is_valid_element(i)) {
-                auto idx = c_coop.get_multidimensional_index(i);
-                uint r = m0 + uint(idx[1]);
-                uint c = n0 + uint(idx[0]);
-                if (r < M && c < N) {
-                    ulong o_idx = ulong(r) * ulong(N) + ulong(c);
-                    dfm_gemm_v2_store_fp<false>(res, Ob, o_idx, c_coop[i], p.out_dtype, 0u);
-                }
-            }
-        }
+        dfm_v2_store_fp_dispatch<decltype(op), decltype(A_tile), decltype(B_tile), decltype(c_coop), false>(
+            op, c_coop, res, Ob, M, N, m0, n0, p.out_dtype, 0u
+        );
     }
 }

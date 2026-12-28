@@ -5,7 +5,7 @@
  * ========================================================================= */
 
 template <typename T, int BM, int BN, bool TRANS_B, bool INPLACE>
-static void dfm_gemm_nax_impl(
+__attribute__((always_inline)) static inline void dfm_gemm_nax_impl(
     const device T *A,
     const device T *B,
     const device T *res,
@@ -22,7 +22,9 @@ static void dfm_gemm_nax_impl(
     uint tiles_m = (M + uint(BM) - 1u) / uint(BM);
     uint tiles_n = (N + uint(BN) - 1u) / uint(BN);
     if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
-    uint2 swiz = dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, uint(BM));
+    uint2 swiz = (tiles_m >= (2048u / uint(BM)))
+        ? dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, uint(BM))
+        : tgid.xy;
     uint m0 = swiz.y * uint(BM);
     uint n0 = swiz.x * uint(BN);
     if (m0 >= M || n0 >= N) return;
@@ -71,17 +73,70 @@ static void dfm_gemm_nax_impl(
     auto c_coop = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), float>();
     op.run(A_tile, B_tile, c_coop);
 
-    for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
-        if (c_coop.is_valid_element(i)) {
-            auto idx = c_coop.get_multidimensional_index(i);
-            uint r = m0 + uint(idx[1]);
-            uint c = n0 + uint(idx[0]);
-            if (r < M && c < N) {
-                ulong o_idx = ulong(r) * N + c;
-                float v = c_coop[i];
-                if constexpr (INPLACE) v += float(Ob[o_idx]);
-                else if (epilogue == 1u) v += float(Rb[o_idx]);
-                Ob[o_idx] = T(v);
+    auto C_dev = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
+        Ob, dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+    );
+    auto mC = C_dev.slice(int32_t(n0), int32_t(m0));
+
+    if constexpr (is_same_v<T, float>) {
+        if constexpr (INPLACE) {
+            auto r_coop = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), float>();
+            r_coop.load(mC);
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                if (c_coop.is_valid_element(i)) c_coop[i] += r_coop[i];
+            }
+        } else if (epilogue == 1u) {
+            auto R_dev = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device float *>(Rb), dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+            );
+            auto r_coop = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), float>();
+            r_coop.load(R_dev.slice(int32_t(n0), int32_t(m0)));
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                if (c_coop.is_valid_element(i)) c_coop[i] += r_coop[i];
+            }
+        }
+        c_coop.store(mC);
+    } else {
+        auto outT = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), T>();
+        if (c_coop.get_capacity() == outT.get_capacity()) {
+            if constexpr (INPLACE) {
+                outT.load(mC);
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                    if (c_coop.is_valid_element(i)) outT[i] = T(c_coop[i] + float(outT[i]));
+                }
+            } else if (epilogue == 1u) {
+                auto R_dev = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
+                    const_cast<device T *>(Rb), dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+                );
+                outT.load(R_dev.slice(int32_t(n0), int32_t(m0)));
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                    if (c_coop.is_valid_element(i)) outT[i] = T(c_coop[i] + float(outT[i]));
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                    if (c_coop.is_valid_element(i)) outT[i] = T(c_coop[i]);
+                }
+            }
+            outT.store(mC);
+        } else {
+            for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
+                if (c_coop.is_valid_element(i)) {
+                    auto idx = c_coop.get_multidimensional_index(i);
+                    uint r = m0 + uint(idx[1]);
+                    uint c = n0 + uint(idx[0]);
+                    if (r < M && c < N) {
+                        ulong o_idx = ulong(r) * N + c;
+                        float v = c_coop[i];
+                        if constexpr (INPLACE) v += float(Ob[o_idx]);
+                        else if (epilogue == 1u) v += float(Rb[o_idx]);
+                        Ob[o_idx] = T(v);
+                    }
+                }
             }
         }
     }
@@ -111,12 +166,16 @@ kernel void dfm_m4_gemm_##NAME##_inplace(                                       
     dfm_gemm_nax_impl<T, BM, BN, TB, true>(A, B, res, out, p, tgid, tid);                 \
 }
 
-DEFINE_GEMM_PAIR(nt_bf16, bfloat, 64, 64, true)
-DEFINE_GEMM_PAIR(nn_bf16, bfloat, 64, 64, false)
-DEFINE_GEMM_PAIR(nt_f16,  half,   64, 64, true)
-DEFINE_GEMM_PAIR(nn_f16,  half,   64, 64, false)
-DEFINE_GEMM_PAIR(nt_f32,  float,  32, 32, true)
-DEFINE_GEMM_PAIR(nn_f32,  float,  32, 32, false)
+DEFINE_GEMM_PAIR(nt_bf16,        bfloat, 64,  64, true)
+DEFINE_GEMM_PAIR(nn_bf16,        bfloat, 64,  64, false)
+DEFINE_GEMM_PAIR(nt_f16,         half,   64,  64, true)
+DEFINE_GEMM_PAIR(nn_f16,         half,   64,  64, false)
+DEFINE_GEMM_PAIR(nt_f32,         float,  32,  32, true)
+DEFINE_GEMM_PAIR(nn_f32,         float,  32,  32, false)
+DEFINE_GEMM_PAIR(nt_bf16_64x128, bfloat, 64, 128, true)
+DEFINE_GEMM_PAIR(nn_bf16_64x128, bfloat, 64, 128, false)
+DEFINE_GEMM_PAIR(nt_f16_64x128,  half,   64, 128, true)
+DEFINE_GEMM_PAIR(nn_f16_64x128,  half,   64, 128, false)
 
 /* =========================================================================
  * Group B2: Dense Mixed-Precision BF16/F16-Weight GEMV & GEMM (-> F32 / BF16)

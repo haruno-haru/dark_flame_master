@@ -300,11 +300,21 @@ static const char *const kKernelNames[] = {
     "dfm_m4_quant_dequant_mxfp4_f16",
     "dfm_m4_quant_dequant_mxfp4_f32",
 
-    /* 236..237: Metal 4.1 hardware tensor_blockwise OCP MXFP4 f16 */
+    /* 236..243: Wide-tile (64x128) dense BF16/F16 NAX matmul2d */
+    "dfm_m4_gemm_nt_bf16_64x128",
+    "dfm_m4_gemm_nt_bf16_64x128_inplace",
+    "dfm_m4_gemm_nn_bf16_64x128",
+    "dfm_m4_gemm_nn_bf16_64x128_inplace",
+    "dfm_m4_gemm_nt_f16_64x128",
+    "dfm_m4_gemm_nt_f16_64x128_inplace",
+    "dfm_m4_gemm_nn_f16_64x128",
+    "dfm_m4_gemm_nn_f16_64x128_inplace",
+
+    /* 244..245: Metal 4.1 hardware tensor_blockwise OCP MXFP4 f16 */
     "dfm_m4_qmm_mxfp4_hw_f16",
     "dfm_m4_qmm_mxfp4_hw_f16_inplace",
 
-    /* 238..252: Metal 4.1 matmul2d_v2 FP8, INT8, sub-byte INT4/INT2, and persistent TG */
+    /* 246..260: Metal 4.1 matmul2d_v2 FP8, INT8, sub-byte INT4/INT2, and persistent TG */
     "dfm_m4_gemm_fp8_e4m3_nt",
     "dfm_m4_gemm_fp8_e4m3_nt_inplace",
     "dfm_m4_gemm_fp8_e4m3_nn",
@@ -319,7 +329,21 @@ static const char *const kKernelNames[] = {
     "dfm_m4_gemm_int8_nn_inplace",
     "dfm_m4_qmm_int8_w4_nax",
     "dfm_m4_qmm_int8_w2_nax",
-    "dfm_m4_gemm_fp8_e4m3_nt_persist"
+    "dfm_m4_gemm_fp8_e4m3_nt_persist",
+
+    /* 261..272: Metal 4.1 matmul2d_v2 wide-tile (64x128) FP8 and INT8 */
+    "dfm_m4_gemm_fp8_e4m3_nt_64x128",
+    "dfm_m4_gemm_fp8_e4m3_nt_64x128_inplace",
+    "dfm_m4_gemm_fp8_e4m3_nn_64x128",
+    "dfm_m4_gemm_fp8_e4m3_nn_64x128_inplace",
+    "dfm_m4_gemm_fp8_e5m2_nt_64x128",
+    "dfm_m4_gemm_fp8_e5m2_nt_64x128_inplace",
+    "dfm_m4_gemm_fp8_e5m2_nn_64x128",
+    "dfm_m4_gemm_fp8_e5m2_nn_64x128_inplace",
+    "dfm_m4_gemm_int8_nt_64x128",
+    "dfm_m4_gemm_int8_nt_64x128_inplace",
+    "dfm_m4_gemm_int8_nn_64x128",
+    "dfm_m4_gemm_int8_nn_64x128_inplace"
 };
 
 _Static_assert(
