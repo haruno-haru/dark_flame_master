@@ -52,7 +52,8 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Dispatch do
              :moe_route_plan,
              :gather_qmm,
              :gather_qmm_glu,
-             :gather_qmm_combine
+             :gather_qmm_combine,
+             :gather_qmm_combine_shared
            ],
       do: Moe.encode_op(op, ctx)
 

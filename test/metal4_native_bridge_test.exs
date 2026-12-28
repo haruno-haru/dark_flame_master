@@ -523,7 +523,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
       assert info.metal41_ok == true
     end
 
-    assert info.kernel_count == 273
+    assert info.kernel_count == 277
     assert info.metallib_bytes > 0
     info
   end
@@ -601,7 +601,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           end)
 
         assert out =~ "Metal 4 native bridge: enabled"
-        assert out =~ "273 kernels"
+        assert out =~ "277 kernels"
       end
     end
 
@@ -676,7 +676,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          enabled: true,
                          context_ready: false,
                          apple10_nax: true,
-                         kernel_count: 273,
+                         kernel_count: 277,
                          metallib_bytes: 65_536
                        }
                      end
@@ -765,7 +765,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          apple10_nax: true,
                          staged_w4_ok: false,
                          prefill_nax_ok: true,
-                         kernel_count: 273,
+                         kernel_count: 277,
                          metallib_bytes: 65_536
                        }
                      end

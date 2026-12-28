@@ -3,7 +3,7 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
 
   import DarkFlameMaster.Metal4Plan.ABI, only: [cast_type_code: 1]
 
-  alias DarkFlameMaster.Metal4Plan.{Lower, Peephole}
+  alias DarkFlameMaster.Metal4Plan.{Liveness, Lower, Peephole}
   alias DarkFlameMaster.Metal4Plan
   alias DarkFlameMaster.SymDim
 
@@ -13,6 +13,7 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
     ops
     |> fuse_moe_glu_ops(input_slots, output_primary, aliases, donated_by_out)
     |> fuse_moe_combine_ops(input_slots, output_primary, aliases, donated_by_out)
+    |> fuse_moe_combine_shared_ops(input_slots, output_primary, aliases, donated_by_out)
   end
 
   defp fuse_moe_glu_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
@@ -457,6 +458,320 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
         |> Enum.reject(fn {_op, idx} -> MapSet.member?(dropped, idx) end)
         |> Enum.map(&elem(&1, 0))
       end
+    end
+  end
+
+  defp fuse_moe_combine_shared_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    has_comb? = Enum.any?(ops, &match?({:gather_qmm_combine, _}, &1))
+    has_qmm? = Enum.any?(ops, &match?({:qmm, _}, &1))
+
+    if not (has_comb? and has_qmm?) do
+      ops
+    else
+      fctx = Peephole.build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+
+      sh_qmms =
+        ops
+        |> Enum.with_index()
+        |> Enum.reduce(%{}, fn
+          {{:qmm, q}, idx}, acc ->
+            if q.type in [{:bf, 16}, {:f, 16}] and q.bits == 4 and q.group_size == 64 and
+                 is_nil(q.res_id) and
+                 SymDim.static_int?(q.m) and q.m >= 1 and q.m <= 8 and
+                 SymDim.static_int?(q.n) and q.n > 0 and
+                 SymDim.static_int?(q.k) and q.k >= 64 and rem(q.k, 64) == 0 and
+                 Peephole.aligned16_static?(q.w_id, fctx.aliases) and
+                 Peephole.scratch_single_use?(q.out_id, fctx) do
+              Map.put(acc, q.out_id, {idx, q})
+            else
+              acc
+            end
+
+          _, acc ->
+            acc
+        end)
+
+      if map_size(sh_qmms) == 0 do
+        ops
+      else
+        {rewritten_rev, dropped} =
+          ops
+          |> Enum.with_index()
+          |> Enum.reduce({[], MapSet.new()}, fn
+            {{:gather_qmm_combine, c} = op, c_idx}, {acc, drop} when c.res_id != nil ->
+              {res_root, res_off} = Lower.resolve_alias_chain(c.res_id, fctx.aliases)
+
+              with true <- SymDim.static_eq?(res_off, 0),
+                   {p_idx, q} <- Map.get(sh_qmms, res_root),
+                   true <- p_idx < c_idx and not MapSet.member?(drop, p_idx),
+                   true <- q.type == c.type and c.res_type == c.type,
+                   true <- SymDim.static_eq?(q.m, c.m) and SymDim.static_eq?(q.n, c.n),
+                   sh_reads <- Enum.reject([q.x_id, q.w_id, q.s_id, q.b_id], &is_nil/1),
+                   all_reads <-
+                     Enum.reject(
+                       [
+                         c.mid_id,
+                         c.w_id,
+                         c.s_id,
+                         c.b_id,
+                         c.rhs_idx_id,
+                         c.w_route_id,
+                         Map.get(c, :res_gate_id)
+                       ] ++ sh_reads,
+                       &is_nil/1
+                     ),
+                   true <- not Peephole.donation_conflicts?(c.out_id, all_reads, fctx),
+                   true <- Peephole.no_intervening_writes?(ops, p_idx, c_idx, sh_reads, fctx) do
+                fused =
+                  {:gather_qmm_combine_shared,
+                   %{
+                     type: c.type,
+                     mid_id: c.mid_id,
+                     w_id: c.w_id,
+                     s_id: c.s_id,
+                     b_id: c.b_id,
+                     rhs_idx_id: c.rhs_idx_id,
+                     w_route_id: c.w_route_id,
+                     w_dtype: c.w_dtype,
+                     sh_x_id: q.x_id,
+                     sh_w_id: q.w_id,
+                     sh_s_id: q.s_id,
+                     sh_b_id: q.b_id,
+                     sh_has_bias?: q.has_bias?,
+                     res_gate_id: Map.get(c, :res_gate_id),
+                     res_gate_type: Map.get(c, :res_gate_type),
+                     res_gate_mode: Map.get(c, :res_gate_mode, :none),
+                     res_gate_bcast?: Map.get(c, :res_gate_bcast?, false),
+                     res_gate_round?: Map.get(c, :res_gate_round?, false),
+                     res_round_acc?: Map.get(c, :res_round_acc?, false),
+                     has_hc?: false,
+                     hc_base_id: nil,
+                     hc_scale_id: nil,
+                     hc_g: 0,
+                     hc_s_stride: 0,
+                     hc_s_off: 0,
+                     hc_act_mode: 0,
+                     hc_scale_div: 1.0,
+                     hc_scale_mul: 1.0,
+                     hc_round_act?: false,
+                     out_id: c.out_id,
+                     m: c.m,
+                     k_top: c.k_top,
+                     e: c.e,
+                     n: c.n,
+                     k: c.k,
+                     k_sh: q.k,
+                     has_bias?: c.has_bias?,
+                     idx_is_s32?: c.idx_is_s32?
+                   }}
+
+                {[fused | acc], MapSet.put(drop, p_idx)}
+              else
+                _ -> {[op | acc], drop}
+              end
+
+            {op, _c_idx}, {acc, drop} ->
+              {[op | acc], drop}
+          end)
+
+        if MapSet.size(dropped) == 0 do
+          ops
+        else
+          rewritten_rev
+          |> Enum.reverse()
+          |> Enum.with_index()
+          |> Enum.reject(fn {_op, idx} -> MapSet.member?(dropped, idx) end)
+          |> Enum.map(&elem(&1, 0))
+        end
+      end
+    end
+  end
+
+  def fuse_moe_combine_shared_hc_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    has_cs? = Enum.any?(ops, &match?({:gather_qmm_combine_shared, %{has_hc?: false}}, &1))
+    has_bga? = Enum.any?(ops, &match?({:bcast_gated_add, _}, &1))
+
+    if not (has_cs? and has_bga?) do
+      ops
+    else
+      fctx = Peephole.build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+
+      producers =
+        ops
+        |> Enum.with_index()
+        |> Enum.reduce(%{}, fn
+          {{:gather_qmm_combine_shared, %{has_hc?: false} = cs}, idx}, acc ->
+            if Peephole.scratch_single_use?(cs.out_id, fctx) do
+              Map.put(acc, cs.out_id, {idx, cs})
+            else
+              acc
+            end
+
+          _, acc ->
+            acc
+        end)
+
+      if map_size(producers) == 0 do
+        ops
+      else
+        {rewritten_rev, dropped} =
+          ops
+          |> Enum.with_index()
+          |> Enum.reduce({[], MapSet.new()}, fn
+            {{:bcast_gated_add, b} = op, c_idx}, {acc, drop} ->
+              {src_root, src_off} = Lower.resolve_alias_chain(b.src_id, fctx.aliases)
+
+              with true <- SymDim.static_eq?(src_off, 0),
+                   {p_idx, cs} <- Map.get(producers, src_root),
+                   true <- p_idx < c_idx and not MapSet.member?(drop, p_idx),
+                   true <- b.type == cs.type,
+                   true <- SymDim.static_eq?(b.m, cs.m) and SymDim.static_eq?(b.d, cs.n),
+                   true <- SymDim.static_int?(b.g) and b.g >= 1 and b.g <= 64,
+                   true <- b.act_mode in [0, 1],
+                   true <- not Map.has_key?(fctx.aliases, b.out_id),
+                   cs_reads <-
+                     Enum.reject(
+                       [
+                         cs.mid_id,
+                         cs.w_id,
+                         cs.s_id,
+                         cs.b_id,
+                         cs.rhs_idx_id,
+                         cs.w_route_id,
+                         cs.sh_x_id,
+                         cs.sh_w_id,
+                         cs.sh_s_id,
+                         cs.sh_b_id,
+                         Map.get(cs, :res_gate_id)
+                       ],
+                       &is_nil/1
+                     ),
+                   conflict_reads <- [b.scale_id | cs_reads],
+                   true <- not Peephole.donation_conflicts?(b.out_id, conflict_reads, fctx),
+                   true <- Peephole.no_intervening_writes?(ops, p_idx, c_idx, cs_reads, fctx) do
+                fused =
+                  {:gather_qmm_combine_shared,
+                   %{
+                     cs
+                     | has_hc?: true,
+                       hc_base_id: b.base_id,
+                       hc_scale_id: b.scale_id,
+                       hc_g: b.g,
+                       hc_s_stride: b.s_stride,
+                       hc_s_off: b.s_off,
+                       hc_act_mode: b.act_mode,
+                       hc_scale_div: b.scale_div,
+                       hc_scale_mul: b.scale_mul,
+                       hc_round_act?: b.round_act?,
+                       out_id: b.out_id
+                   }}
+
+                {[fused | acc], MapSet.put(drop, p_idx)}
+              else
+                _ -> {[op | acc], drop}
+              end
+
+            {op, _c_idx}, {acc, drop} ->
+              {[op | acc], drop}
+          end)
+
+        if MapSet.size(dropped) == 0 do
+          ops
+        else
+          rewritten_rev
+          |> Enum.reverse()
+          |> Enum.with_index()
+          |> Enum.reject(fn {_op, idx} -> MapSet.member?(dropped, idx) end)
+          |> Enum.map(&elem(&1, 0))
+        end
+      end
+    end
+  end
+
+  ## Dependency-Safe Decode top_k_norm Sibling Co-Scheduling (Hides 1-Warp top_k Behind Shared GLU)
+
+  def co_schedule_topk_siblings(ops, aliases, donated_by_out) do
+    has_tk? = Enum.any?(ops, &match?({:top_k_norm, _}, &1))
+
+    has_sib? =
+      Enum.any?(ops, fn op ->
+        match?({:qmm_swiglu_aux, _}, op) or match?({:qmm_fused, _}, op)
+      end)
+
+    if not (has_tk? and has_sib?) do
+      ops
+    else
+      do_co_schedule_topk(ops, 0, aliases, donated_by_out)
+    end
+  end
+
+  defp do_co_schedule_topk(ops, idx, aliases, donated_by_out) do
+    n = length(ops)
+
+    if idx >= n - 2 do
+      ops
+    else
+      case Enum.at(ops, idx) do
+        {:top_k_norm, _} ->
+          max_look = min(n - 1, idx + 6)
+
+          case find_hoistable_sibling(ops, idx, max_look, aliases, donated_by_out) do
+            nil ->
+              do_co_schedule_topk(ops, idx + 1, aliases, donated_by_out)
+
+            s_idx ->
+              {sib, without_sib} = List.pop_at(ops, s_idx)
+              reordered = List.insert_at(without_sib, idx + 1, sib)
+              do_co_schedule_topk(reordered, idx + 2, aliases, donated_by_out)
+          end
+
+        _ ->
+          do_co_schedule_topk(ops, idx + 1, aliases, donated_by_out)
+      end
+    end
+  end
+
+  defp find_hoistable_sibling(ops, t_idx, max_look, aliases, donated_by_out) do
+    Enum.find((t_idx + 2)..max_look//1, fn s_idx ->
+      s_op = Enum.at(ops, s_idx)
+
+      if match?({:qmm_swiglu_aux, _}, s_op) or match?({:qmm_fused, _}, s_op) do
+        {s_r, s_w} = op_rw_roots(s_op, aliases, donated_by_out)
+
+        Enum.all?(t_idx..(s_idx - 1), fn m_idx ->
+          {m_r, m_w} = op_rw_roots(Enum.at(ops, m_idx), aliases, donated_by_out)
+
+          MapSet.disjoint?(s_r, m_w) and MapSet.disjoint?(s_w, m_r) and
+            MapSet.disjoint?(s_w, m_w)
+        end)
+      else
+        false
+      end
+    end)
+  end
+
+  defp op_rw_roots(op, aliases, donated_by_out) do
+    reads =
+      op
+      |> Liveness.op_uses()
+      |> Enum.flat_map(&expand_root_and_donation(&1, aliases, donated_by_out))
+      |> MapSet.new()
+
+    writes =
+      op
+      |> Liveness.op_defs()
+      |> Enum.flat_map(&expand_root_and_donation(&1, aliases, donated_by_out))
+      |> MapSet.new()
+
+    {reads, writes}
+  end
+
+  defp expand_root_and_donation(nid, aliases, donated_by_out) do
+    {root, _} = Lower.resolve_alias_chain(nid, aliases)
+
+    case Map.get(donated_by_out, root) do
+      nil -> [root]
+      don_in -> [root, don_in]
     end
   end
 

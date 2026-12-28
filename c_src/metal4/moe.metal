@@ -696,6 +696,247 @@ DEFINE_GATHER_QMM_W4G64_COMBINE(bf16, bfloat)
 DEFINE_GATHER_QMM_W4G64_COMBINE(f16,  half)
 
 /* =========================================================================
+ * 3b. Fused Zero-SMEM Decode: Routed Down+Combine + Shared Down (+ HC Inject)
+ * ========================================================================= */
+
+template <typename T, bool INPLACE, uint LANES_PER_ROW>
+static inline void dfm_gather_qmm_combine_shared_lanes(
+    const device T *mid,
+    const device uint *down_w,
+    const device T *down_s,
+    const device T *down_b,
+    const device uchar *rhs_idx,
+    const device uchar *w_route,
+    const device T *sh_x,
+    const device uint *sh_w,
+    const device T *sh_s,
+    const device T *sh_b,
+    const device uchar *sh_gate,
+    const device T *hc_base,
+    const device T *hc_scale,
+    device T *out,
+    constant GatherQmmCombineSharedParams &p,
+    uint2 tgid,
+    uint sid,
+    uint lid,
+    uint num_sgs
+) {
+    constexpr uint ROWS_PER_SG = 32u / LANES_PER_ROW;
+    uint rows_per_tg = num_sgs * ROWS_PER_SG;
+    uint row_in_sg = lid / LANES_PER_ROW;
+    uint lane_in_row = lid & (LANES_PER_ROW - 1u);
+    uint r = tgid.x * rows_per_tg + sid * ROWS_PER_SG + row_in_sg;
+    uint m = tgid.y;
+    if (m >= p.M || r >= p.N) return;
+
+    uint K = p.K;
+    uint k_words = K >> 3;
+    uint num_groups = K >> 6;
+    bool has_bias = (p.flags & 1u) != 0u;
+    bool sh_has_bias = (p.flags & 2u) != 0u;
+    uint idx_is_s32 = (p.flags >> 2) & 1u;
+    bool has_hc = INPLACE || ((p.flags & 8u) != 0u);
+    bool hc_round_act = (p.flags & 16u) != 0u;
+
+    float total = 0.0f;
+    ulong pair_base = ulong(m) * ulong(p.K_top);
+
+    for (uint k_i = 0u; k_i < p.K_top; k_i++) {
+        ulong pair = pair_base + ulong(k_i);
+        long raw_e = dfm_moe_read_idx(rhs_idx, pair, idx_is_s32);
+        bool ok = (raw_e >= 0L) && (ulong(raw_e) < ulong(p.E));
+        if (!ok) {
+            if (lane_in_row == 0u) {
+                float w = dfm_moe_read_f32(w_route, pair, p.w_dtype);
+                total = fma(w, 0.0f, total);
+            }
+            continue;
+        }
+
+        uint e = uint(raw_e);
+        ulong e_row = ulong(e) * ulong(p.N) + ulong(r);
+        const device uint4 *w4 = reinterpret_cast<const device uint4 *>(down_w + e_row * ulong(k_words));
+        const device T *s_r = down_s + e_row * ulong(num_groups);
+        const device T *b_r = has_bias ? (down_b + e_row * ulong(num_groups)) : s_r;
+        const device T *x_row = mid + pair * ulong(K);
+
+        float acc = dfm_moe_dot_w4g64_row<T, LANES_PER_ROW>(x_row, w4, s_r, b_r, K, has_bias, lane_in_row);
+        if (lane_in_row == 0u) {
+            float w = dfm_moe_read_f32(w_route, pair, p.w_dtype);
+            total = fma(w, float(T(acc)), total);
+        }
+    }
+
+    /* Shared expert down_proj using identical lane reduction order. */
+    uint K_sh = p.K_sh;
+    uint sh_k_words = K_sh >> 3;
+    uint sh_num_groups = K_sh >> 6;
+    const device uint4 *sh_w4 = reinterpret_cast<const device uint4 *>(sh_w + ulong(r) * ulong(sh_k_words));
+    const device T *sh_s_r = sh_s + ulong(r) * ulong(sh_num_groups);
+    const device T *sh_b_r = sh_has_bias ? (sh_b + ulong(r) * ulong(sh_num_groups)) : sh_s_r;
+    const device T *sh_x_row = sh_x + ulong(m) * ulong(K_sh);
+
+    float sh_acc = dfm_moe_dot_w4g64_row<T, LANES_PER_ROW>(sh_x_row, sh_w4, sh_s_r, sh_b_r, K_sh, sh_has_bias, lane_in_row);
+
+    float mlp_v = 0.0f;
+    if (lane_in_row == 0u) {
+        ulong o_idx = ulong(m) * ulong(p.N) + ulong(r);
+        float rv = float(T(sh_acc));
+        uint rg_fl = p.res_gate_flags;
+        uint rg_mode = rg_fl & 3u;
+        if (rg_mode != 0u) {
+            bool rg_bcast = ((rg_fl >> 2) & 1u) != 0u;
+            uint rg_dt = (rg_fl >> 3) & 3u;
+            bool rg_round = ((rg_fl >> 5) & 1u) != 0u;
+            ulong g_idx = rg_bcast ? ulong(m) : o_idx;
+            float gv = dfm_moe_read_f32(sh_gate, g_idx, rg_dt);
+            if (rg_mode == 2u) {
+                gv = 1.0f / (1.0f + exp(-gv));
+                if (rg_round) gv = dfm_moe_round_dtype(gv, rg_dt);
+            }
+            rv = rv * gv;
+            if (rg_round) rv = float(T(rv));
+        }
+        if (((rg_fl >> 6) & 1u) != 0u) total = float(T(total));
+        mlp_v = float(T(total + rv));
+        if (!has_hc) {
+            out[o_idx] = T(mlp_v);
+        }
+    }
+
+    if (has_hc) {
+        float src_v = simd_shuffle(mlp_v, row_in_sg * LANES_PER_ROW);
+        uint G = p.hc_G;
+        float s_div = (p.hc_act_mode == 1u)
+            ? (hc_round_act ? float(T(as_type<float>(p.hc_sdiv_bits))) : as_type<float>(p.hc_sdiv_bits))
+            : 1.0f;
+        float s_mul = (p.hc_act_mode == 1u)
+            ? (hc_round_act ? float(T(as_type<float>(p.hc_smul_bits))) : as_type<float>(p.hc_smul_bits))
+            : 1.0f;
+        ulong s_base = ulong(m) * ulong(p.hc_s_stride) + ulong(p.hc_s_off);
+        ulong bg_base = ulong(m) * ulong(G) * ulong(p.N) + ulong(r);
+
+        for (uint g = lane_in_row; g < G; g += LANES_PER_ROW) {
+            float gv = float(hc_scale[s_base + ulong(g)]);
+            if (p.hc_act_mode == 1u) {
+                float sc = hc_round_act ? float(T(gv / s_div)) : (gv / s_div);
+                float sg = 1.0f / (1.0f + exp(-sc));
+                if (hc_round_act) sg = float(T(sg));
+                gv = s_mul * sg;
+                if (hc_round_act) gv = float(T(gv));
+            }
+            ulong h_off = bg_base + ulong(g) * ulong(p.N);
+            float bv = INPLACE ? float(out[h_off]) : float(hc_base[h_off]);
+            float prod = hc_round_act ? float(T(src_v * gv)) : (src_v * gv);
+            out[h_off] = T(bv + prod);
+        }
+    }
+}
+
+template <typename T, bool INPLACE>
+static void dfm_gather_qmm_w4g64_combine_shared_impl(
+    const device T *mid,
+    const device uint *down_w,
+    const device T *down_s,
+    const device T *down_b,
+    const device uchar *rhs_idx,
+    const device uchar *w_route,
+    const device T *sh_x,
+    const device uint *sh_w,
+    const device T *sh_s,
+    const device T *sh_b,
+    const device uchar *sh_gate,
+    const device T *hc_base,
+    const device T *hc_scale,
+    device T *out,
+    constant GatherQmmCombineSharedParams &p,
+    uint2 tgid,
+    uint sid,
+    uint lid,
+    uint tg_size
+) {
+    uint num_sgs = tg_size >> 5;
+    if (p.lanes_per_row == 8u) {
+        dfm_gather_qmm_combine_shared_lanes<T, INPLACE, 8u>(
+            mid, down_w, down_s, down_b, rhs_idx, w_route,
+            sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,
+            tgid, sid, lid, num_sgs
+        );
+    } else if (p.lanes_per_row == 16u) {
+        dfm_gather_qmm_combine_shared_lanes<T, INPLACE, 16u>(
+            mid, down_w, down_s, down_b, rhs_idx, w_route,
+            sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,
+            tgid, sid, lid, num_sgs
+        );
+    } else {
+        dfm_gather_qmm_combine_shared_lanes<T, INPLACE, 32u>(
+            mid, down_w, down_s, down_b, rhs_idx, w_route,
+            sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,
+            tgid, sid, lid, num_sgs
+        );
+    }
+}
+
+#define DEFINE_GATHER_QMM_W4G64_COMBINE_SHARED(SFX, T)                                    \
+kernel void dfm_m4_gather_qmm_w4g64_combine_shared_##SFX(                                 \
+    const device T *mid [[buffer(0)]],                                                    \
+    const device uint *down_w [[buffer(1)]],                                              \
+    const device T *down_s [[buffer(2)]],                                                 \
+    const device T *down_b [[buffer(3)]],                                                 \
+    const device uchar *rhs_idx [[buffer(4)]],                                            \
+    const device uchar *w_route [[buffer(5)]],                                            \
+    const device T *sh_x [[buffer(6)]],                                                   \
+    const device uint *sh_w [[buffer(7)]],                                                \
+    const device T *sh_s [[buffer(8)]],                                                   \
+    const device T *sh_b [[buffer(9)]],                                                   \
+    const device uchar *sh_gate [[buffer(10)]],                                           \
+    const device T *hc_base [[buffer(11)]],                                               \
+    const device T *hc_scale [[buffer(12)]],                                              \
+    device T *out [[buffer(13)]],                                                         \
+    constant GatherQmmCombineSharedParams &p [[buffer(14)]],                              \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]],                                               \
+    uint2 tg_size [[threads_per_threadgroup]]                                             \
+) {                                                                                       \
+    dfm_gather_qmm_w4g64_combine_shared_impl<T, false>(                                   \
+        mid, down_w, down_s, down_b, rhs_idx, w_route,                                    \
+        sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,                       \
+        tgid, sid, lid, tg_size.x                                                         \
+    );                                                                                    \
+}                                                                                         \
+kernel void dfm_m4_gather_qmm_w4g64_combine_shared_##SFX##_inplace(                       \
+    const device T *mid [[buffer(0)]],                                                    \
+    const device uint *down_w [[buffer(1)]],                                              \
+    const device T *down_s [[buffer(2)]],                                                 \
+    const device T *down_b [[buffer(3)]],                                                 \
+    const device uchar *rhs_idx [[buffer(4)]],                                            \
+    const device uchar *w_route [[buffer(5)]],                                            \
+    const device T *sh_x [[buffer(6)]],                                                   \
+    const device uint *sh_w [[buffer(7)]],                                                \
+    const device T *sh_s [[buffer(8)]],                                                   \
+    const device T *sh_b [[buffer(9)]],                                                   \
+    const device uchar *sh_gate [[buffer(10)]],                                           \
+    const device T *hc_base [[buffer(11)]],                                               \
+    const device T *hc_scale [[buffer(12)]],                                              \
+    device T *out [[buffer(13)]],                                                         \
+    constant GatherQmmCombineSharedParams &p [[buffer(14)]],                              \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]],                                               \
+    uint2 tg_size [[threads_per_threadgroup]]                                             \
+) {                                                                                       \
+    dfm_gather_qmm_w4g64_combine_shared_impl<T, true>(                                    \
+        mid, down_w, down_s, down_b, rhs_idx, w_route,                                    \
+        sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,                       \
+        tgid, sid, lid, tg_size.x                                                         \
+    );                                                                                    \
+}
+
+DEFINE_GATHER_QMM_W4G64_COMBINE_SHARED(bf16, bfloat)
+DEFINE_GATHER_QMM_W4G64_COMBINE_SHARED(f16,  half)
+
+/* =========================================================================
  * 4. GPU Counting Sort & Static-Upper-Bound Tile Planner (E <= 1024)
  * ========================================================================= */
 

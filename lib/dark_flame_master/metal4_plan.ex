@@ -159,6 +159,13 @@ defmodule DarkFlameMaster.Metal4Plan do
             aliases,
             donated_by_out
           )
+          |> MoePeephole.fuse_moe_combine_shared_hc_ops(
+            input_slots,
+            output_primary,
+            aliases,
+            donated_by_out
+          )
+          |> MoePeephole.co_schedule_topk_siblings(aliases, donated_by_out)
           |> Peephole.fuse_gated_delta_norm_ops(
             input_slots,
             output_primary,

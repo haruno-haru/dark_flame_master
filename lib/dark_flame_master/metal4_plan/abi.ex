@@ -551,63 +551,77 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_gemm_nn_f16_64x128, do: @k_gemm_nn_f16_64x128
   @k_gemm_nn_f16_64x128_inplace 243
   defmacro k_gemm_nn_f16_64x128_inplace, do: @k_gemm_nn_f16_64x128_inplace
-  @k_qmm_mxfp4_hw_f16 244
+  @k_gather_qmm_w4g64_combine_shared_bf16 244
+  defmacro k_gather_qmm_w4g64_combine_shared_bf16, do: @k_gather_qmm_w4g64_combine_shared_bf16
+  @k_gather_qmm_w4g64_combine_shared_bf16_inplace 245
+
+  defmacro k_gather_qmm_w4g64_combine_shared_bf16_inplace,
+    do: @k_gather_qmm_w4g64_combine_shared_bf16_inplace
+
+  @k_gather_qmm_w4g64_combine_shared_f16 246
+  defmacro k_gather_qmm_w4g64_combine_shared_f16, do: @k_gather_qmm_w4g64_combine_shared_f16
+  @k_gather_qmm_w4g64_combine_shared_f16_inplace 247
+
+  defmacro k_gather_qmm_w4g64_combine_shared_f16_inplace,
+    do: @k_gather_qmm_w4g64_combine_shared_f16_inplace
+
+  @k_qmm_mxfp4_hw_f16 248
   defmacro k_qmm_mxfp4_hw_f16, do: @k_qmm_mxfp4_hw_f16
-  @k_qmm_mxfp4_hw_f16_inplace 245
+  @k_qmm_mxfp4_hw_f16_inplace 249
   defmacro k_qmm_mxfp4_hw_f16_inplace, do: @k_qmm_mxfp4_hw_f16_inplace
-  @k_gemm_fp8_e4m3_nt 246
+  @k_gemm_fp8_e4m3_nt 250
   defmacro k_gemm_fp8_e4m3_nt, do: @k_gemm_fp8_e4m3_nt
-  @k_gemm_fp8_e4m3_nt_inplace 247
+  @k_gemm_fp8_e4m3_nt_inplace 251
   defmacro k_gemm_fp8_e4m3_nt_inplace, do: @k_gemm_fp8_e4m3_nt_inplace
-  @k_gemm_fp8_e4m3_nn 248
+  @k_gemm_fp8_e4m3_nn 252
   defmacro k_gemm_fp8_e4m3_nn, do: @k_gemm_fp8_e4m3_nn
-  @k_gemm_fp8_e4m3_nn_inplace 249
+  @k_gemm_fp8_e4m3_nn_inplace 253
   defmacro k_gemm_fp8_e4m3_nn_inplace, do: @k_gemm_fp8_e4m3_nn_inplace
-  @k_gemm_fp8_e5m2_nt 250
+  @k_gemm_fp8_e5m2_nt 254
   defmacro k_gemm_fp8_e5m2_nt, do: @k_gemm_fp8_e5m2_nt
-  @k_gemm_fp8_e5m2_nt_inplace 251
+  @k_gemm_fp8_e5m2_nt_inplace 255
   defmacro k_gemm_fp8_e5m2_nt_inplace, do: @k_gemm_fp8_e5m2_nt_inplace
-  @k_gemm_fp8_e5m2_nn 252
+  @k_gemm_fp8_e5m2_nn 256
   defmacro k_gemm_fp8_e5m2_nn, do: @k_gemm_fp8_e5m2_nn
-  @k_gemm_fp8_e5m2_nn_inplace 253
+  @k_gemm_fp8_e5m2_nn_inplace 257
   defmacro k_gemm_fp8_e5m2_nn_inplace, do: @k_gemm_fp8_e5m2_nn_inplace
-  @k_gemm_int8_nt 254
+  @k_gemm_int8_nt 258
   defmacro k_gemm_int8_nt, do: @k_gemm_int8_nt
-  @k_gemm_int8_nt_inplace 255
+  @k_gemm_int8_nt_inplace 259
   defmacro k_gemm_int8_nt_inplace, do: @k_gemm_int8_nt_inplace
-  @k_gemm_int8_nn 256
+  @k_gemm_int8_nn 260
   defmacro k_gemm_int8_nn, do: @k_gemm_int8_nn
-  @k_gemm_int8_nn_inplace 257
+  @k_gemm_int8_nn_inplace 261
   defmacro k_gemm_int8_nn_inplace, do: @k_gemm_int8_nn_inplace
-  @k_qmm_int8_w4_nax 258
+  @k_qmm_int8_w4_nax 262
   defmacro k_qmm_int8_w4_nax, do: @k_qmm_int8_w4_nax
-  @k_qmm_int8_w2_nax 259
+  @k_qmm_int8_w2_nax 263
   defmacro k_qmm_int8_w2_nax, do: @k_qmm_int8_w2_nax
-  @k_gemm_fp8_e4m3_nt_persist 260
+  @k_gemm_fp8_e4m3_nt_persist 264
   defmacro k_gemm_fp8_e4m3_nt_persist, do: @k_gemm_fp8_e4m3_nt_persist
-  @k_gemm_fp8_e4m3_nt_64x128 261
+  @k_gemm_fp8_e4m3_nt_64x128 265
   defmacro k_gemm_fp8_e4m3_nt_64x128, do: @k_gemm_fp8_e4m3_nt_64x128
-  @k_gemm_fp8_e4m3_nt_64x128_inplace 262
+  @k_gemm_fp8_e4m3_nt_64x128_inplace 266
   defmacro k_gemm_fp8_e4m3_nt_64x128_inplace, do: @k_gemm_fp8_e4m3_nt_64x128_inplace
-  @k_gemm_fp8_e4m3_nn_64x128 263
+  @k_gemm_fp8_e4m3_nn_64x128 267
   defmacro k_gemm_fp8_e4m3_nn_64x128, do: @k_gemm_fp8_e4m3_nn_64x128
-  @k_gemm_fp8_e4m3_nn_64x128_inplace 264
+  @k_gemm_fp8_e4m3_nn_64x128_inplace 268
   defmacro k_gemm_fp8_e4m3_nn_64x128_inplace, do: @k_gemm_fp8_e4m3_nn_64x128_inplace
-  @k_gemm_fp8_e5m2_nt_64x128 265
+  @k_gemm_fp8_e5m2_nt_64x128 269
   defmacro k_gemm_fp8_e5m2_nt_64x128, do: @k_gemm_fp8_e5m2_nt_64x128
-  @k_gemm_fp8_e5m2_nt_64x128_inplace 266
+  @k_gemm_fp8_e5m2_nt_64x128_inplace 270
   defmacro k_gemm_fp8_e5m2_nt_64x128_inplace, do: @k_gemm_fp8_e5m2_nt_64x128_inplace
-  @k_gemm_fp8_e5m2_nn_64x128 267
+  @k_gemm_fp8_e5m2_nn_64x128 271
   defmacro k_gemm_fp8_e5m2_nn_64x128, do: @k_gemm_fp8_e5m2_nn_64x128
-  @k_gemm_fp8_e5m2_nn_64x128_inplace 268
+  @k_gemm_fp8_e5m2_nn_64x128_inplace 272
   defmacro k_gemm_fp8_e5m2_nn_64x128_inplace, do: @k_gemm_fp8_e5m2_nn_64x128_inplace
-  @k_gemm_int8_nt_64x128 269
+  @k_gemm_int8_nt_64x128 273
   defmacro k_gemm_int8_nt_64x128, do: @k_gemm_int8_nt_64x128
-  @k_gemm_int8_nt_64x128_inplace 270
+  @k_gemm_int8_nt_64x128_inplace 274
   defmacro k_gemm_int8_nt_64x128_inplace, do: @k_gemm_int8_nt_64x128_inplace
-  @k_gemm_int8_nn_64x128 271
+  @k_gemm_int8_nn_64x128 275
   defmacro k_gemm_int8_nn_64x128, do: @k_gemm_int8_nn_64x128
-  @k_gemm_int8_nn_64x128_inplace 272
+  @k_gemm_int8_nn_64x128_inplace 276
   defmacro k_gemm_int8_nn_64x128_inplace, do: @k_gemm_int8_nn_64x128_inplace
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,

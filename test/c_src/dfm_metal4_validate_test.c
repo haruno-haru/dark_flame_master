@@ -2043,6 +2043,59 @@ static void build_valid_plan_for_kid(
             memcpy(cmds[0].params, &p, sizeof(p));
             break;
         }
+        case M4_FAM_GATHER_QMM_COMBINE_SHARED: {
+            ins[0] = make_binding(0u, 0u, 512u, 4096u);
+            ins[1] = make_binding(1u, 0u, 2048u, 8192u);
+            ins[2] = make_binding(2u, 0u, 128u, 4096u);
+            ins[3] = make_binding(3u, 0u, 128u, 4096u);
+            ins[4] = make_binding(4u, 0u, 16u, 4096u);
+            ins[5] = make_binding(5u, 0u, 16u, 4096u);
+            ins[6] = make_binding(6u, 0u, 256u, 4096u);
+            ins[7] = make_binding(7u, 0u, 512u, 4096u);
+            ins[8] = make_binding(8u, 0u, 32u, 4096u);
+            ins[9] = make_binding(9u, 0u, 32u, 4096u);
+            ins[10] = make_binding(10u, 0u, 4u, 4096u);
+            ins[11] = make_binding(11u, 0u, 256u, 4096u);
+            ins[12] = make_binding(12u, 0u, 32u, 4096u);
+            outs[0] = want_inpl ? ins[11] : make_binding(20u, 0u, 64u, 4096u);
+            *out_num_in = 13u; *out_num_out = 1u;
+            cmds[0].kernel_id = base_kid;
+            cmds[0].kernel_inplace = want_inpl ? kid : 0xFFFFu;
+            cmds[0].nargs = 14u; cmds[0].params_len = sizeof(M4GatherQmmCombineSharedParams);
+            cmds[0].alias_a = want_inpl ? 11u : 0xFFu; cmds[0].alias_b = want_inpl ? 13u : 0xFFu;
+            cmds[0].cmd_flags = want_inpl ? DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL : 0u;
+            cmds[0].grid[0] = 2u; cmds[0].grid[1] = 2u; cmds[0].grid[2] = 1u;
+            cmds[0].tg[0] = 128u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
+            cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 512u);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 2048u);
+            cmds[0].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 128u);
+            cmds[0].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 128u);
+            cmds[0].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, 16u);
+            cmds[0].args[5] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 5u, 0u, 16u);
+            cmds[0].args[6] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 6u, 0u, 256u);
+            cmds[0].args[7] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 7u, 0u, 512u);
+            cmds[0].args[8] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 8u, 0u, 32u);
+            cmds[0].args[9] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 9u, 0u, 32u);
+            cmds[0].args[10] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 10u, 0u, 4u);
+            cmds[0].args[11] = want_inpl
+                ? make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 11u, 0u, 256u)
+                : make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+            cmds[0].args[12] = want_inpl
+                ? make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 12u, 0u, 32u)
+                : make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+            cmds[0].args[13] = make_arg(DFM_M4_SPACE_OUT, want_inpl ? (DFM_M4_ARG_READ | DFM_M4_ARG_WRITE) : DFM_M4_ARG_WRITE, 0u, 0u, want_inpl ? 256u : 64u);
+            M4GatherQmmCombineSharedParams p;
+            memset(&p, 0, sizeof(p));
+            p.M = 2u; p.K_top = 2u; p.E = 4u; p.N = 16u; p.K = 64u; p.K_sh = 64u;
+            p.flags = 1u | 2u | 4u | (want_inpl ? 8u : 0u);
+            p.w_dtype = 2u; p.lanes_per_row = 16u;
+            p.res_gate_flags = 2u | (1u << 2) | (bm.aux0 << 3) | (1u << 5);
+            if (want_inpl) {
+                p.hc_G = 4u; p.hc_s_stride = 8u; p.hc_s_off = 4u; p.hc_act_mode = 0u;
+            }
+            memcpy(cmds[0].params, &p, sizeof(p));
+            break;
+        }
         case M4_FAM_MOE_ROUTE_PLAN:
         case M4_FAM_GATHER_QMM_EXPERT: {
             uint32_t pairs = 128u, E = 8u, N = 96u, K = 64u, bm_t = 32u;
@@ -3246,6 +3299,39 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, c->tg[0] / p.lanes_per_row);
         c->grid[1] = p.M;
         memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_GATHER_QMM_COMBINE_SHARED) {
+        M4GatherQmmCombineSharedParams p;
+        memset(&p, 0, sizeof(p));
+        uint32_t lpr_opts[3] = { 8u, 16u, 32u };
+        p.M = 1u + rng_u32(4u);
+        p.K_top = 1u + rng_u32(4u);
+        p.E = 1u + rng_u32(8u);
+        p.N = 1u + rng_u32(32u);
+        p.K = (1u + rng_u32(4u)) * 64u;
+        p.K_sh = (1u + rng_u32(4u)) * 64u;
+        uint32_t has_hc = m->is_inplace ? 1u : rng_u32(2u);
+        p.flags = rng_u32(2u) | (rng_u32(2u) << 1) | (rng_u32(2u) << 2) | (has_hc << 3);
+        if (has_hc) {
+            p.flags |= (rng_u32(2u) << 4);
+            p.hc_G = 1u + rng_u32(8u);
+            p.hc_s_off = rng_u32(4u);
+            p.hc_s_stride = p.hc_s_off + p.hc_G + rng_u32(4u);
+            p.hc_act_mode = rng_u32(2u);
+            if (p.hc_act_mode == 1u) {
+                p.hc_sdiv_bits = 0x40800000u; /* 4.0f */
+                p.hc_smul_bits = 0x40000000u; /* 2.0f */
+            }
+        }
+        p.w_dtype = rng_u32(3u);
+        if (rng_u32(2u) == 0u) {
+            uint32_t rg_m = 1u + rng_u32(2u);
+            p.res_gate_flags = rg_m | (rng_u32(2u) << 2) | (rng_u32(3u) << 3) | (rng_u32(2u) << 5);
+        }
+        p.lanes_per_row = lpr_opts[rng_u32(3u)];
+        c->tg[0] = rng_u32(2u) ? 128u : 64u;
+        c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, c->tg[0] / p.lanes_per_row);
+        c->grid[1] = p.M;
+        memcpy(c->params, &p, sizeof(p));
     } else if (m->family == M4_FAM_MOE_ROUTE_PLAN) {
         M4MoeRoutePlanParams p;
         memset(&p, 0, sizeof(p));
@@ -3708,7 +3794,7 @@ static DfmM4JitKernelDesc gen_random_valid_jit_desc(uint32_t seed_tag) {
 static void test_fuzz_malformed_pod_20000(void) {
     enum { FUZZ_ITERS = 20000 };
     uint8_t plan_buf[sizeof(DfmM4PlanHdr) + 8u * sizeof(DfmM4Cmd)];
-    DfmM4BufBinding ins[12];
+    DfmM4BufBinding ins[16];
     DfmM4BufBinding outs[8];
     DfmM4BufBinding scr;
     DfmM4JitKernelDesc jit_descs[4];
@@ -5882,7 +5968,7 @@ static void test_all_extended_opcodes_accept_and_unsupported(void) {
     init_fake_ctx(&ctx);
     uint8_t plan[sizeof(DfmM4PlanHdr) + 3u * sizeof(DfmM4Cmd)];
     DfmM4Cmd cmds[3];
-    DfmM4BufBinding ins[12];
+    DfmM4BufBinding ins[16];
     DfmM4BufBinding outs[8];
     DfmM4BufBinding scr;
 
@@ -5924,7 +6010,7 @@ static void test_overflow_and_flag_guards(void) {
     init_fake_ctx(&ctx);
     uint8_t plan[sizeof(DfmM4PlanHdr) + 3u * sizeof(DfmM4Cmd)];
     DfmM4Cmd cmds[3];
-    DfmM4BufBinding ins[12];
+    DfmM4BufBinding ins[16];
     DfmM4BufBinding outs[8];
     DfmM4BufBinding scr;
     uint32_t ncmd = 0u, num_in = 0u, num_out = 0u;

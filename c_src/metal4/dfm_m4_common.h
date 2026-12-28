@@ -403,6 +403,25 @@ struct GatherQmmCombineParams {
     uint res_gate_flags;  /* bits0..1:mode(0:none,1:mul,2:sigmoid_mul), bit2:bcast, bits3..4:g_dtype, bit5:round */
 };
 
+struct GatherQmmCombineSharedParams {
+    uint M;
+    uint K_top;
+    uint E;
+    uint N;
+    uint K;
+    uint K_sh;
+    uint flags;           /* bit0:has_bias, bit1:sh_has_bias, bit2:idx_is_s32, bit3:has_hc, bit4:hc_round_act */
+    uint w_dtype;         /* 0: bf16, 1: f16, 2: f32 */
+    uint lanes_per_row;   /* 8, 16, or 32 */
+    uint res_gate_flags;  /* bits0..1:mode(0:none,1:mul,2:sigmoid_mul), bit2:bcast, bits3..4:g_dtype, bit5:round, bit6:round_acc */
+    uint hc_G;            /* 1..64 if has_hc, else 0 */
+    uint hc_s_stride;     /* >= hc_s_off + hc_G if has_hc, else 0 */
+    uint hc_s_off;
+    uint hc_act_mode;     /* 0: identity, 1: scale_mul * sigmoid(x / scale_div) */
+    uint hc_sdiv_bits;
+    uint hc_smul_bits;
+};
+
 struct MoeRoutePlanParams {
     uint pairs;
     uint E;

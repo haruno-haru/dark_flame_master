@@ -50,6 +50,7 @@ typedef enum {
     M4_FAM_GATHER_QMM_DEC,
     M4_FAM_GATHER_QMM_GLU,
     M4_FAM_GATHER_QMM_COMBINE,
+    M4_FAM_GATHER_QMM_COMBINE_SHARED,
     M4_FAM_MOE_ROUTE_PLAN,
     M4_FAM_GATHER_QMM_EXPERT,
     M4_FAM_GATHER_QMM_EXPERT_GLU,
@@ -598,6 +599,21 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.alias_b = 7u;
             m.write_mask = (uint16_t)(1u << 7);
             m.aux0 = (uint16_t)((kid - DFM_M4_K_GATHER_QMM_W4G64_COMBINE_BF16) / 2u); /* 0:bf16, 1:f16 */
+            return m;
+        case DFM_M4_K_GATHER_QMM_W4G64_COMBINE_SHARED_BF16:
+        case DFM_M4_K_GATHER_QMM_W4G64_COMBINE_SHARED_BF16_INPLACE:
+        case DFM_M4_K_GATHER_QMM_W4G64_COMBINE_SHARED_F16:
+        case DFM_M4_K_GATHER_QMM_W4G64_COMBINE_SHARED_F16_INPLACE:
+            m.family = M4_FAM_GATHER_QMM_COMBINE_SHARED;
+            m.nargs = 14u;
+            m.params_len = sizeof(M4GatherQmmCombineSharedParams);
+            m.elem_bytes = 2u;
+            m.is_inplace = (uint8_t)((kid - DFM_M4_K_GATHER_QMM_W4G64_COMBINE_SHARED_BF16) & 1u);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : (uint16_t)(kid + 1u);
+            m.alias_a = 11u;
+            m.alias_b = 13u;
+            m.write_mask = (uint16_t)(1u << 13);
+            m.aux0 = (uint16_t)((kid - DFM_M4_K_GATHER_QMM_W4G64_COMBINE_SHARED_BF16) / 2u); /* 0:bf16, 1:f16 */
             return m;
         case DFM_M4_K_MOE_ROUTE_PLAN:
             m.family = M4_FAM_MOE_ROUTE_PLAN;

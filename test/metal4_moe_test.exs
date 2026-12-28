@@ -2,6 +2,7 @@ defmodule DarkFlameMaster.Metal4MoeTest do
   use ExUnit.Case, async: false
 
   alias DarkFlameMaster.{Backend, Donation, Dynamic, GPU, Metal4Plan, Quantization}
+  require DarkFlameMaster.Metal4Plan.ABI, as: ABI
 
   defp metal4_enabled? do
     _ = GPU.context()
@@ -687,7 +688,74 @@ defmodule DarkFlameMaster.Metal4MoeTest do
         Nx.to_template(make_qw({128, 128}, :bf16, 9, 0.2))
       ]
 
-      assert compile_plan_kids(shared, tmpls_sh) == [139, 136, 149, 126, 151]
+      assert compile_plan_kids(shared, tmpls_sh) == [
+               139,
+               136,
+               149,
+               ABI.k_gather_qmm_w4g64_combine_shared_bf16()
+             ]
+    end
+
+    test "fuses MoE combine_shared with trailing broadcast_gated_add and co-schedules top_k_norm sibling" do
+      {e, h, inter, g_hc} = {16, 128, 64, 4}
+      g_qw = make_qw({e, inter, h}, :bf16, 21, 0.2)
+      u_qw = make_qw({e, inter, h}, :bf16, 22, 0.2)
+      d_qw = make_qw({e, h, inter}, :bf16, 23, 0.2)
+      sgu_qw = make_qw({2 * inter, h}, :bf16, 24, 0.2)
+      sdw_qw = make_qw({h, inter}, :bf16, 25, 0.2)
+      sgw_qw = make_qw({1, h}, :bf16, 26, 0.2)
+
+      moe_hc = fn x, hyper, inj, rw, gq, uq, dq, sgu, sdw, sgw ->
+        {wts, idx} = route_top_k(x, rw, 4)
+        gu = Quantization.matmul(x, sgu)
+        sg = Nx.slice_along_axis(gu, 0, inter, axis: -1)
+        su = Nx.slice_along_axis(gu, inter, inter, axis: -1)
+        sh_mid = Nx.multiply(Nx.multiply(sg, Nx.sigmoid(sg)), su)
+        sh_out = Quantization.matmul(sh_mid, sdw)
+        sh_gate = Nx.sigmoid(Quantization.matmul(x, sgw))
+        sh_gated = Nx.multiply(sh_gate, sh_out)
+
+        g = Quantization.gather_matmul(x, gq, idx)
+        u = Quantization.gather_matmul(x, uq, idx)
+        mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
+        down = Quantization.gather_matmul(mid, dq, idx)
+
+        comb =
+          Nx.sum(Nx.multiply(Nx.as_type(down, :f32), Nx.new_axis(wts, -1)), axes: [1])
+          |> Nx.as_type(:bf16)
+
+        mlp_out = Nx.add(comb, sh_gated) |> Nx.reshape({1, 1, h})
+
+        DarkFlameMaster.NN.broadcast_gated_add(hyper, mlp_out, inj, g_hc,
+          offset: 8,
+          activation: :sigmoid_scale,
+          scale_div: g_hc * 1.0,
+          scale_mul: 2.0,
+          round_act: true
+        )
+      end
+
+      tmpls = [
+        Nx.template({1, h}, :bf16),
+        Nx.donatable(Nx.template({1, 1, g_hc * h}, :bf16)),
+        Nx.template({1, 1, 8 + g_hc}, :bf16),
+        Nx.template({e, h}, :bf16),
+        Nx.to_template(g_qw),
+        Nx.to_template(u_qw),
+        Nx.to_template(d_qw),
+        Nx.to_template(sgu_qw),
+        Nx.to_template(sdw_qw),
+        Nx.to_template(sgw_qw)
+      ]
+
+      # Co-schedules 204 directly after 136 and fuses 130+151+181 into combine_shared
+      assert compile_plan_kids(moe_hc, tmpls) == [
+               139,
+               136,
+               204,
+               149,
+               ABI.k_gather_qmm_w4g64_combine_shared_bf16()
+             ]
     end
   end
 
@@ -1302,7 +1370,10 @@ defmodule DarkFlameMaster.Metal4MoeTest do
       staged_w4_ok? = staged_w4_enabled?()
       {e, h, inter} = {12, 128, 64}
 
-      for {dtype, dec_kid, pre_kid} <- [{{:bf, 16}, 151, 141}, {{:f, 16}, 153, 143}] do
+      for {dtype, dec_kid, pre_kid} <- [
+            {{:bf, 16}, ABI.k_gather_qmm_w4g64_combine_shared_bf16(), 141},
+            {{:f, 16}, ABI.k_gather_qmm_w4g64_combine_shared_f16(), 143}
+          ] do
         rw = aperiodic_tensor({e, h}, dtype, 1501, 0.25)
         gq = make_qw({e, inter, h}, dtype, 1502, 0.2)
         uq = make_qw({e, inter, h}, dtype, 1503, 0.2)
@@ -1751,6 +1822,117 @@ defmodule DarkFlameMaster.Metal4MoeTest do
           nil -> System.delete_env("DFM_M4_MOE_EXPERT_GLU")
           val -> System.put_env("DFM_M4_MOE_EXPERT_GLU", val)
         end
+      end
+    end
+
+    @tag :gpu
+    test "fused combine_shared with broadcast_gated_add epilogue matches CPU across dtypes, modes, and donation" do
+      opts = decode_compile_opts()
+      {e, h, inter, g_hc} = {12, 128, 64, 4}
+
+      for {dtype, mode, m, act, donate?} <- [
+            {{:bf, 16}, :affine, 1, :sigmoid_scale, true},
+            {{:bf, 16}, :symmetric, 1, :none, false},
+            {{:f, 16}, :affine, 4, :sigmoid_scale, true},
+            {{:f, 16}, :symmetric, 1, :none, true}
+          ] do
+        x = aperiodic_tensor({m, h}, dtype, 2101 + m, 0.45)
+        hyper = aperiodic_tensor({1, m, g_hc * h}, dtype, 2102 + m, 0.35)
+        inj = aperiodic_tensor({1, m, 8 + g_hc}, dtype, 2103 + m, 0.5)
+        rw = aperiodic_tensor({e, h}, dtype, 2104, 0.25)
+        gq = make_qw({e, inter, h}, dtype, 2105, 0.2, mode)
+        uq = make_qw({e, inter, h}, dtype, 2106, 0.2, mode)
+        dq = make_qw({e, h, inter}, dtype, 2107, 0.2, mode)
+        sguq = make_qw({2 * inter, h}, dtype, 2108, 0.3, mode)
+        sdwq = make_qw({h, inter}, dtype, 2109, 0.3, mode)
+        sgwq = make_qw({1, h}, dtype, 2110, 0.7, mode)
+
+        bga_opts =
+          if act == :sigmoid_scale do
+            [
+              offset: 8,
+              activation: :sigmoid_scale,
+              scale_div: g_hc * 1.0,
+              scale_mul: 2.0,
+              round_act: true
+            ]
+          else
+            [offset: 8, activation: :none, round_act: false]
+          end
+
+        fun = fn xv, hv, injv, rwv, g, u, d, sgu, sdw, sgw ->
+          {wts, idx} = route_top_k(xv, rwv, 4)
+          gu = Quantization.matmul(xv, sgu)
+          sg = Nx.slice_along_axis(gu, 0, inter, axis: -1)
+          su = Nx.slice_along_axis(gu, inter, inter, axis: -1)
+          sh_mid = Nx.multiply(Nx.multiply(sg, Nx.sigmoid(sg)), su)
+          sh_out = Quantization.matmul(sh_mid, sdw)
+          sh_gate = Nx.sigmoid(Quantization.matmul(xv, sgw))
+          sh_gated = Nx.multiply(sh_gate, sh_out)
+
+          gv = Quantization.gather_matmul(xv, g, idx)
+          uv = Quantization.gather_matmul(xv, u, idx)
+          mid = Nx.multiply(Nx.multiply(gv, Nx.sigmoid(gv)), uv)
+          down = Quantization.gather_matmul(mid, d, idx)
+
+          comb =
+            Nx.sum(Nx.multiply(Nx.as_type(down, :f32), Nx.new_axis(wts, -1)), axes: [1])
+            |> Nx.as_type(dtype)
+
+          mlp_out = Nx.add(comb, sh_gated) |> Nx.reshape({1, m, h})
+          DarkFlameMaster.NN.broadcast_gated_add(hv, mlp_out, injv, g_hc, bga_opts)
+        end
+
+        ref = fun.(x, hyper, inj, rw, gq, uq, dq, sguq, sdwq, sgwq)
+
+        h_tmpl =
+          if donate?,
+            do: Nx.donatable(Nx.to_template(hyper)),
+            else: Nx.to_template(hyper)
+
+        tmpls = [
+          Nx.to_template(x),
+          h_tmpl,
+          Nx.to_template(inj),
+          Nx.to_template(rw),
+          Nx.to_template(gq),
+          Nx.to_template(uq),
+          Nx.to_template(dq),
+          Nx.to_template(sguq),
+          Nx.to_template(sdwq),
+          Nx.to_template(sgwq)
+        ]
+
+        if metal4_enabled?() do
+          kids = compile_plan_kids(fun, tmpls)
+
+          exp_kid =
+            if dtype == {:bf, 16},
+              do: ABI.k_gather_qmm_w4g64_combine_shared_bf16(),
+              else: ABI.k_gather_qmm_w4g64_combine_shared_f16()
+
+          assert exp_kid in kids and Enum.all?(kids, &(&1 < 32_768))
+        end
+
+        c = DarkFlameMaster.compile(fun, tmpls, opts)
+        h_g = to_gpu(hyper)
+        h_arg = if donate?, do: Nx.donatable(h_g), else: h_g
+
+        got =
+          c.(
+            to_gpu(x),
+            h_arg,
+            to_gpu(inj),
+            to_gpu(rw),
+            transfer_qw(gq),
+            transfer_qw(uq),
+            transfer_qw(dq),
+            transfer_qw(sguq),
+            transfer_qw(sdwq),
+            transfer_qw(sgwq)
+          )
+
+        assert_allclose(got, ref, dtype)
       end
     end
   end

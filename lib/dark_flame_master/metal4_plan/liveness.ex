@@ -29,6 +29,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   def op_defs({:gather_qmm, s}), do: [s.out_id]
   def op_defs({:gather_qmm_glu, s}), do: [s.out_id]
   def op_defs({:gather_qmm_combine, s}), do: [s.out_id]
+  def op_defs({:gather_qmm_combine_shared, s}), do: [s.out_id]
   def op_defs({:moe_route_plan, _s}), do: []
 
   def op_defs({:qkv_post, s}) do
@@ -139,6 +140,27 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
         s.w_route_id,
         s.res_id,
         Map.get(s, :res_gate_id)
+      ],
+      &is_nil/1
+    )
+  end
+
+  def op_uses({:gather_qmm_combine_shared, s}) do
+    Enum.reject(
+      [
+        s.mid_id,
+        s.w_id,
+        s.s_id,
+        s.b_id,
+        s.rhs_idx_id,
+        s.w_route_id,
+        s.sh_x_id,
+        s.sh_w_id,
+        s.sh_s_id,
+        s.sh_b_id,
+        Map.get(s, :res_gate_id),
+        Map.get(s, :hc_base_id),
+        Map.get(s, :hc_scale_id)
       ],
       &is_nil/1
     )
@@ -698,6 +720,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
         {:gather_qmm, s} -> api_v4? or eval_dim(s.pairs, dims_tuple) > 8
         {:gather_qmm_glu, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
         {:gather_qmm_combine, _s} -> api_v4?
+        {:gather_qmm_combine_shared, _s} -> api_v4?
         {:flash_attention, s} -> api_v4? or eval_dim(s.s_q, dims_tuple) > 8
         {:flash_gqa, s} -> api_v4? or eval_dim(s.s_q, dims_tuple) > 8
         {:gated_delta_step, s} -> api_v4? or eval_dim(s.t, dims_tuple) > 8

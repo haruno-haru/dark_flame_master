@@ -680,6 +680,119 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
     end
   end
 
+  def encode_op({:gather_qmm_combine_shared, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    k_top = eval_dim(s.k_top, ctx.dims)
+    e = eval_dim(s.e, ctx.dims)
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    k_sh = eval_dim(s.k_sh, ctx.dims)
+    has_hc? = Map.get(s, :has_hc?, false)
+    hc_g = if has_hc?, do: eval_dim(s.hc_g, ctx.dims), else: 0
+
+    cond do
+      m <= 0 or n <= 0 ->
+        []
+
+      m > 8 or k_top <= 0 or e <= 0 or k <= 0 or rem(k, 64) != 0 or k_sh <= 0 or
+          rem(k_sh, 64) != 0 ->
+        throw(:metal4_encode_unsupported)
+
+      has_hc? and (hc_g < 1 or hc_g > 64) ->
+        throw(:metal4_encode_unsupported)
+
+      true ->
+        {kid, kid_inpl_base} =
+          case s.type do
+            {:bf, 16} ->
+              {k_gather_qmm_w4g64_combine_shared_bf16(),
+               k_gather_qmm_w4g64_combine_shared_bf16_inplace()}
+
+            {:f, 16} ->
+              {k_gather_qmm_w4g64_combine_shared_f16(),
+               k_gather_qmm_w4g64_combine_shared_f16_inplace()}
+          end
+
+        w_arg = resolve_buf(s.w_id, arg_read(), ctx)
+        sh_w_arg = resolve_buf(s.sh_w_id, arg_read(), ctx)
+
+        if rem(arg_offset(w_arg), 16) != 0 or rem(arg_offset(sh_w_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        rg_flags = pack_res_gate_flags(Map.put(s, :res_id, :shared))
+        has_rg? = Map.get(s, :res_gate_mode, :none) != :none
+        w_dtype = s.w_dtype
+
+        if w_dtype not in [0, 1, 2] do
+          throw(:metal4_encode_unsupported)
+        end
+
+        {lanes_per_row, tg_x} = select_moe_decode_lanes(k, n)
+        rows_per_tg = div(tg_x, lanes_per_row)
+        gx = ceil_div(n, rows_per_tg)
+
+        hc_act_mode = if has_hc?, do: s.hc_act_mode, else: 0
+        hc_round_act? = has_hc? and s.hc_round_act?
+
+        {hc_sdiv_u32, hc_smul_u32} =
+          if has_hc? and hc_act_mode == 1 do
+            {f32_bits(s.hc_scale_div), f32_bits(s.hc_scale_mul)}
+          else
+            {0, 0}
+          end
+
+        flags =
+          bit(s.has_bias?, 0) |||
+            bit(s.sh_has_bias?, 1) |||
+            bit(s.idx_is_s32?, 2) |||
+            bit(has_hc?, 3) |||
+            bit(hc_round_act?, 4)
+
+        args = [
+          resolve_buf(s.mid_id, arg_read(), ctx),
+          w_arg,
+          resolve_buf(s.s_id, arg_read(), ctx),
+          if(s.has_bias?, do: resolve_buf(s.b_id, arg_read(), ctx), else: null_arg()),
+          resolve_buf(s.rhs_idx_id, arg_read(), ctx),
+          resolve_buf(s.w_route_id, arg_read(), ctx),
+          resolve_buf(s.sh_x_id, arg_read(), ctx),
+          sh_w_arg,
+          resolve_buf(s.sh_s_id, arg_read(), ctx),
+          if(s.sh_has_bias?, do: resolve_buf(s.sh_b_id, arg_read(), ctx), else: null_arg()),
+          if(has_rg?, do: resolve_buf(s.res_gate_id, arg_read(), ctx), else: null_arg()),
+          if(has_hc?, do: resolve_buf(s.hc_base_id, arg_read(), ctx), else: null_arg()),
+          if(has_hc?, do: resolve_buf(s.hc_scale_id, arg_read(), ctx), else: null_arg()),
+          resolve_buf(s.out_id, if(has_hc?, do: arg_rw(), else: arg_write()), ctx)
+        ]
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(k_top)::unsigned-little-32,
+            u32!(e)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(k_sh)::unsigned-little-32, u32!(flags)::unsigned-little-32,
+            u32!(w_dtype)::unsigned-little-32, u32!(lanes_per_row)::unsigned-little-32,
+            u32!(rg_flags)::unsigned-little-32, u32!(hc_g)::unsigned-little-32,
+            u32!(if(has_hc?, do: s.hc_s_stride, else: 0))::unsigned-little-32,
+            u32!(if(has_hc?, do: s.hc_s_off, else: 0))::unsigned-little-32,
+            u32!(hc_act_mode)::unsigned-little-32, hc_sdiv_u32::unsigned-little-32,
+            hc_smul_u32::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            if(has_hc?, do: kid_inpl_base, else: no_inplace()),
+            if(has_hc?, do: 11, else: no_alias()),
+            if(has_hc?, do: 13, else: no_alias()),
+            if(has_hc?, do: flag_null_alias_a_on_inpl(), else: 0),
+            {gx, m, 1},
+            {tg_x, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
   defp select_moe_decode_lanes(k, _n) do
     cond do
       k <= 256 -> {8, 64}

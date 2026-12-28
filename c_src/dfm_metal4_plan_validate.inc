@@ -167,6 +167,13 @@ static int32_t dfm_m4_prepare_cmd_bindings(
                     if (cp.epilogue != 1u || cp.res_dtype != base_meta->aux0) {
                         allow_inplace = 0;
                     }
+                } else if (base_meta->family == M4_FAM_GATHER_QMM_COMBINE_SHARED &&
+                           cmd->params_len == sizeof(M4GatherQmmCombineSharedParams)) {
+                    M4GatherQmmCombineSharedParams csp;
+                    memcpy(&csp, cmd->params, sizeof(csp));
+                    if ((csp.flags & 8u) == 0u) {
+                        allow_inplace = 0;
+                    }
                 } else if (base_meta->family == M4_FAM_SPLITK_REDUCE &&
                            cmd->params_len == sizeof(M4SplitkReduceParams)) {
                     M4SplitkReduceParams sp;

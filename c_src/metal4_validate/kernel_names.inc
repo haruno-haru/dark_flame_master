@@ -310,11 +310,17 @@ static const char *const kKernelNames[] = {
     "dfm_m4_gemm_nn_f16_64x128",
     "dfm_m4_gemm_nn_f16_64x128_inplace",
 
-    /* 244..245: Metal 4.1 hardware tensor_blockwise OCP MXFP4 f16 */
+    /* 244..247: Fused MoE routed down+combine + shared down_proj (+ optional HC inject) */
+    "dfm_m4_gather_qmm_w4g64_combine_shared_bf16",
+    "dfm_m4_gather_qmm_w4g64_combine_shared_bf16_inplace",
+    "dfm_m4_gather_qmm_w4g64_combine_shared_f16",
+    "dfm_m4_gather_qmm_w4g64_combine_shared_f16_inplace",
+
+    /* 248..249: Metal 4.1 hardware tensor_blockwise OCP MXFP4 f16 */
     "dfm_m4_qmm_mxfp4_hw_f16",
     "dfm_m4_qmm_mxfp4_hw_f16_inplace",
 
-    /* 246..260: Metal 4.1 matmul2d_v2 FP8, INT8, sub-byte INT4/INT2, and persistent TG */
+    /* 250..264: Metal 4.1 matmul2d_v2 FP8, INT8, sub-byte INT4/INT2, and persistent TG */
     "dfm_m4_gemm_fp8_e4m3_nt",
     "dfm_m4_gemm_fp8_e4m3_nt_inplace",
     "dfm_m4_gemm_fp8_e4m3_nn",
@@ -331,7 +337,7 @@ static const char *const kKernelNames[] = {
     "dfm_m4_qmm_int8_w2_nax",
     "dfm_m4_gemm_fp8_e4m3_nt_persist",
 
-    /* 261..272: Metal 4.1 matmul2d_v2 wide-tile (64x128) FP8 and INT8 */
+    /* 265..276: Metal 4.1 matmul2d_v2 wide-tile (64x128) FP8 and INT8 */
     "dfm_m4_gemm_fp8_e4m3_nt_64x128",
     "dfm_m4_gemm_fp8_e4m3_nt_64x128_inplace",
     "dfm_m4_gemm_fp8_e4m3_nn_64x128",
@@ -494,6 +500,11 @@ typedef struct {
 } M4GatherQmmCombineParams;
 
 typedef struct {
+    uint32_t M, K_top, E, N, K, K_sh, flags, w_dtype, lanes_per_row, res_gate_flags;
+    uint32_t hc_G, hc_s_stride, hc_s_off, hc_act_mode, hc_sdiv_bits, hc_smul_bits;
+} M4GatherQmmCombineSharedParams;
+
+typedef struct {
     uint32_t pairs, E, bm, max_tiles, idx_is_s32, pad0, pad1, pad2;
 } M4MoeRoutePlanParams;
 
@@ -616,6 +627,7 @@ _Static_assert(sizeof(M4WeightedCombineParams) == 32, "M4WeightedCombineParams s
 _Static_assert(sizeof(M4GatherQmmDecParams) == 48, "M4GatherQmmDecParams size mismatch");
 _Static_assert(sizeof(M4GatherQmmGluParams) == 56, "M4GatherQmmGluParams size mismatch");
 _Static_assert(sizeof(M4GatherQmmCombineParams) == 48, "M4GatherQmmCombineParams size mismatch");
+_Static_assert(sizeof(M4GatherQmmCombineSharedParams) == 64, "M4GatherQmmCombineSharedParams size mismatch");
 _Static_assert(sizeof(M4MoeRoutePlanParams) == 32, "M4MoeRoutePlanParams size mismatch");
 _Static_assert(sizeof(M4GatherQmmExpertParams) == 48, "M4GatherQmmExpertParams size mismatch");
 _Static_assert(sizeof(M4GatherQmmExpertGluParams) == 56, "M4GatherQmmExpertGluParams size mismatch");
