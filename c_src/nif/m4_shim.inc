@@ -78,6 +78,13 @@ typedef struct {
     int32_t (*stream_sync)(DfmM4Stream *stream, uint64_t *out_completed_seq);
     uint64_t (*stream_retired_seq)(const DfmM4Stream *stream);
     int32_t (*stream_reset)(DfmM4Stream *stream, uint64_t resume_seq);
+    void *(*event_create)(DfmM4Ctx *ctx);
+    void (*event_destroy)(void *mtl_event);
+    void (*event_signal_host)(void *mtl_event, uint64_t value);
+    uint64_t (*event_signaled_value)(void *mtl_event);
+    int32_t (*stream_wait_event)(
+        DfmM4Stream *stream, void *mtl_event, uint64_t value, uint64_t *out_completed_seq
+    );
     void (*record_fallback)(void);
     void (*record_queue_switch)(void);
 } DfmM4TestOps;
@@ -299,6 +306,26 @@ static int32_t dfm_m4_call_stream_reset(DfmM4Stream *st, uint64_t resume_seq) {
     if (!st) return DFM_M4_OK;
     return g_dfm_m4_test_ops.stream_reset ? g_dfm_m4_test_ops.stream_reset(st, resume_seq) : DFM_M4_OK;
 }
+static void *dfm_m4_call_event_create(DfmM4Ctx *ctx) {
+    return (ctx && g_dfm_m4_test_ops.event_create) ? g_dfm_m4_test_ops.event_create(ctx) : NULL;
+}
+static void dfm_m4_call_event_destroy(void *ev) {
+    if (ev && g_dfm_m4_test_ops.event_destroy) g_dfm_m4_test_ops.event_destroy(ev);
+}
+static void dfm_m4_call_event_signal_host(void *ev, uint64_t val) {
+    if (ev && g_dfm_m4_test_ops.event_signal_host) g_dfm_m4_test_ops.event_signal_host(ev, val);
+}
+static uint64_t dfm_m4_call_event_signaled_value(void *ev) {
+    return (ev && g_dfm_m4_test_ops.event_signaled_value) ? g_dfm_m4_test_ops.event_signaled_value(ev) : 0u;
+}
+static int32_t dfm_m4_call_stream_wait_event(
+    DfmM4Stream *st, void *ev, uint64_t val, uint64_t *out_comp
+) {
+    if (out_comp) *out_comp = 0u;
+    return (st && ev && g_dfm_m4_test_ops.stream_wait_event)
+        ? g_dfm_m4_test_ops.stream_wait_event(st, ev, val, out_comp)
+        : DFM_M4_E_UNSUPPORTED;
+}
 #elif defined(DFM_METAL4_BRIDGE)
 #define dfm_m4_call_global_info(c, out)                 dfm_m4_global_info(c, out)
 #define dfm_m4_call_ctx_create(name, c, er, ec)         dfm_m4_ctx_create(name, c, er, ec)
@@ -332,6 +359,11 @@ static int32_t dfm_m4_call_stream_reset(DfmM4Stream *st, uint64_t resume_seq) {
 #define dfm_m4_call_stream_sync(st, oc)                 dfm_m4_stream_sync(st, oc)
 #define dfm_m4_call_stream_retired_seq(st)              dfm_m4_stream_retired_seq(st)
 #define dfm_m4_call_stream_reset(st, rseq)              dfm_m4_stream_reset(st, rseq)
+#define dfm_m4_call_event_create(ctx)                   dfm_m4_event_create(ctx)
+#define dfm_m4_call_event_destroy(ev)                   dfm_m4_event_destroy(ev)
+#define dfm_m4_call_event_signal_host(ev, val)          dfm_m4_event_signal_host(ev, val)
+#define dfm_m4_call_event_signaled_value(ev)            dfm_m4_event_signaled_value(ev)
+#define dfm_m4_call_stream_wait_event(st, ev, val, oc)  dfm_m4_stream_wait_event(st, ev, val, oc)
 #else
 static inline void dfm_m4_call_global_info(const DfmM4Counters *counters, DfmM4Info *out) {
     memset(out, 0, sizeof(*out));
@@ -468,5 +500,16 @@ static inline uint64_t dfm_m4_call_stream_retired_seq(const DfmM4Stream *s) {
 static inline int32_t dfm_m4_call_stream_reset(DfmM4Stream *s, uint64_t rseq) {
     (void)s; (void)rseq;
     return DFM_M4_OK;
+}
+static inline void *dfm_m4_call_event_create(DfmM4Ctx *c) { (void)c; return NULL; }
+static inline void dfm_m4_call_event_destroy(void *ev) { (void)ev; }
+static inline void dfm_m4_call_event_signal_host(void *ev, uint64_t val) { (void)ev; (void)val; }
+static inline uint64_t dfm_m4_call_event_signaled_value(void *ev) { (void)ev; return 0u; }
+static inline int32_t dfm_m4_call_stream_wait_event(
+    DfmM4Stream *s, void *ev, uint64_t val, uint64_t *oc
+) {
+    (void)s; (void)ev; (void)val;
+    if (oc) *oc = 0u;
+    return DFM_M4_E_UNSUPPORTED;
 }
 #endif

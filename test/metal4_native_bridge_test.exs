@@ -4905,7 +4905,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         assert r4_con.api_version == 4
 
         for r <- [r_def, r3_ser, r4_ser, r4_con] do
-          assert r.bridge_abi == 23
+          assert r.bridge_abi == 24
           assert r.exec_delta >= 15
           assert r.fallback_delta == 0
           assert r.commit_delta >= 1

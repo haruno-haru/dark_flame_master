@@ -14,7 +14,7 @@ defmodule DarkFlameMaster.TieredTable do
   IEEE-754 float32 FMA and round-to-nearest-even conversion to `:bf16` / `:f16`.
   """
 
-  alias DarkFlameMaster.{NIF, Quantization, QuantizedWeight}
+  alias DarkFlameMaster.{Backend, NIF, Quantization, QuantizedWeight}
 
   @enforce_keys [:ref, :num_tables, :dims, :total_dim, :type, :cache_mib, :nocache]
   defstruct [
@@ -781,6 +781,360 @@ defmodule DarkFlameMaster.TieredTable do
   end
 
   @doc """
+  Allocates reusable zero-copy GPU `QuantizedWeight` slot buffers sized for
+  `max_experts` experts per table, for direct-to-GPU slab gathering and
+  asynchronous GPU/NVMe overlap.
+
+  ## Options
+
+    * `:table` - `:auto` (default), `:all`, or an integer table index
+    * `:device_id` - GPU device index (default `0`)
+  """
+  @spec allocate_expert_slots(t(), pos_integer(), keyword()) ::
+          {:ok, QuantizedWeight.t() | [QuantizedWeight.t()]}
+  def allocate_expert_slots(handle, max_experts, opts \\ [])
+
+  def allocate_expert_slots(%__MODULE__{expert_specs: nil}, _max_experts, _opts) do
+    raise ArgumentError,
+          "TieredTable.allocate_expert_slots/3 requires a handle opened with TieredTable.open_experts/2"
+  end
+
+  def allocate_expert_slots(%__MODULE__{expert_specs: metas} = handle, max_experts, opts)
+      when is_integer(max_experts) and max_experts > 0 and is_list(opts) do
+    opts = Keyword.validate!(opts, table: :auto, device_id: 0)
+    table_opt = Keyword.fetch!(opts, :table)
+    device_id = Keyword.fetch!(opts, :device_id)
+    {table_indices, single?} = resolve_expert_tables!(table_opt, handle.num_tables)
+    backend = {Backend, device: :gpu, device_id: device_id}
+
+    items =
+      Enum.map(table_indices, fn t_idx ->
+        meta = Enum.at(metas, t_idx)
+        pack_factor = div(32, meta.bits)
+        k_words = div(meta.in_features, pack_factor)
+        k_groups = div(meta.in_features, meta.group_size)
+        elem_bytes = if meta.type == {:f, 32}, do: 4, else: 2
+
+        w_bytes = max_experts * meta.out_features * k_words * 4
+        sb_bytes = max_experts * meta.out_features * k_groups * elem_bytes
+
+        packed =
+          :binary.copy(<<0>>, w_bytes)
+          |> Nx.from_binary({:u, 32}, backend: backend)
+          |> Nx.reshape({max_experts, meta.out_features, k_words})
+
+        scales =
+          :binary.copy(<<0>>, sb_bytes)
+          |> Nx.from_binary(meta.type, backend: backend)
+          |> Nx.reshape({max_experts, meta.out_features, k_groups})
+
+        biases =
+          if meta.mode == :affine do
+            :binary.copy(<<0>>, sb_bytes)
+            |> Nx.from_binary(meta.type, backend: backend)
+            |> Nx.reshape({max_experts, meta.out_features, k_groups})
+          else
+            nil
+          end
+
+        Quantization.new(packed, scales, biases,
+          bits: meta.bits,
+          group_size: meta.group_size,
+          mode: meta.mode
+        )
+      end)
+
+    {:ok, if(single?, do: hd(items), else: items)}
+  end
+
+  @doc """
+  Same as `allocate_expert_slots/3`, raising on failure.
+  """
+  @spec allocate_expert_slots!(t(), pos_integer(), keyword()) ::
+          QuantizedWeight.t() | [QuantizedWeight.t()]
+  def allocate_expert_slots!(handle, max_experts, opts \\ []) do
+    {:ok, slots} = allocate_expert_slots(handle, max_experts, opts)
+    slots
+  end
+
+  @doc """
+  Classifies active experts in `expert_indices` into SLRU-resident (`:resident`)
+  and cold-on-storage (`:missing`) subsets without issuing any disk I/O.
+
+  Returns `{:ok, split}` with:
+
+    * `:unique_ids` - sorted unique valid expert IDs across `expert_indices`
+    * `:resident_ids` - sorted unique expert IDs fully cached in SLRU
+    * `:missing_ids` - sorted unique expert IDs with at least one cold page
+    * `:resident_local_indices` - `:s32` tensor mapping resident slots to `0..U_res-1`
+      and missing/OOB slots to `-1`
+    * `:missing_local_indices` - `:s32` tensor mapping missing slots to `0..U_miss-1`
+      and resident/OOB slots to `-1`
+
+  ## Options
+
+    * `:table` - `:all` (default), `:auto`, or an integer table index
+    * `:backend` - target `Nx` backend for local index tensors (default `Nx.BinaryBackend`)
+  """
+  @spec classify_experts(t(), Nx.Tensor.t() | [integer()], keyword()) ::
+          {:ok,
+           %{
+             unique_ids: [non_neg_integer()],
+             resident_ids: [non_neg_integer()],
+             missing_ids: [non_neg_integer()],
+             resident_local_indices: Nx.Tensor.t(),
+             missing_local_indices: Nx.Tensor.t()
+           }}
+          | {:error, term()}
+  def classify_experts(handle, expert_indices, opts \\ [])
+
+  def classify_experts(%__MODULE__{expert_specs: nil}, _expert_indices, _opts) do
+    raise ArgumentError,
+          "TieredTable.classify_experts/3 requires a handle opened with TieredTable.open_experts/2"
+  end
+
+  def classify_experts(%__MODULE__{expert_specs: metas} = handle, expert_indices, opts)
+      when is_list(opts) do
+    opts = Keyword.validate!(opts, table: :all, backend: Nx.BinaryBackend)
+    table_opt = Keyword.fetch!(opts, :table)
+    backend = Keyword.fetch!(opts, :backend)
+    {table_indices, _single?} = resolve_expert_tables!(table_opt, handle.num_tables)
+    {raw_ids, idx_shape} = extract_expert_indices!(expert_indices, :classify_experts)
+    num_experts = hd(metas).experts
+
+    unique_ids =
+      raw_ids
+      |> Enum.reduce(%{}, fn eid, acc ->
+        if eid >= 0 and eid < num_experts, do: Map.put(acc, eid, true), else: acc
+      end)
+      |> Map.keys()
+      |> Enum.sort()
+
+    {tbl_bin, rows_bin} = pack_table_specs(table_indices, metas)
+    eid_bin = for eid <- unique_ids, into: <<>>, do: <<eid::little-signed-64>>
+
+    case NIF.tiered_table_classify_slabs(handle.ref, tbl_bin, eid_bin, rows_bin) do
+      {:ok, mask_bin} ->
+        {res_rev, miss_rev} =
+          unique_ids
+          |> Enum.with_index()
+          |> Enum.reduce({[], []}, fn {eid, i}, {r_acc, m_acc} ->
+            if :binary.at(mask_bin, i) == 1 do
+              {[eid | r_acc], m_acc}
+            else
+              {r_acc, [eid | m_acc]}
+            end
+          end)
+
+        resident_ids = Enum.reverse(res_rev)
+        missing_ids = Enum.reverse(miss_rev)
+
+        res_map = resident_ids |> Enum.with_index() |> Map.new()
+        miss_map = missing_ids |> Enum.with_index() |> Map.new()
+
+        res_local_bin =
+          for eid <- raw_ids, into: <<>>, do: <<Map.get(res_map, eid, -1)::little-signed-32>>
+
+        miss_local_bin =
+          for eid <- raw_ids, into: <<>>, do: <<Map.get(miss_map, eid, -1)::little-signed-32>>
+
+        res_local =
+          res_local_bin |> Nx.from_binary({:s, 32}, backend: backend) |> Nx.reshape(idx_shape)
+
+        miss_local =
+          miss_local_bin |> Nx.from_binary({:s, 32}, backend: backend) |> Nx.reshape(idx_shape)
+
+        {:ok,
+         %{
+           unique_ids: unique_ids,
+           resident_ids: resident_ids,
+           missing_ids: missing_ids,
+           resident_local_indices: res_local,
+           missing_local_indices: miss_local
+         }}
+
+      {:error, _reason} = err ->
+        err
+    end
+  end
+
+  @doc """
+  Asynchronously gathers quantized expert slabs for `expert_indices` directly
+  into pre-allocated unified-memory GPU `QuantizedWeight` slot buffers
+  `dst_weights`, signaling `event` to `signal_val` upon completion of the last
+  cold storage read.
+
+  Already SLRU-resident pages are copied immediately; missing pages are fetched
+  in parallel via `16 KiB`-aligned `F_NOCACHE` / `O_DIRECT` coalesced reads on
+  the handle's I/O threadpool without blocking the caller.
+
+  Returns `{:ok, ticket, local_indices}` where `ticket` can be polled with
+  `async_done?/1` or synchronized with `await_async/1`.
+
+  ## Options
+
+    * `:table` - `:auto` (default), `:all`, or an integer table index
+    * `:backend` - target `Nx` backend for `local_indices` (default `Nx.BinaryBackend`)
+    * `:deduplicate` - deduplicate unique active experts (default `true`)
+  """
+  @spec gather_experts_async(
+          t(),
+          Nx.Tensor.t() | [integer()],
+          QuantizedWeight.t() | [QuantizedWeight.t()],
+          reference() | nil,
+          non_neg_integer(),
+          keyword()
+        ) :: {:ok, reference(), Nx.Tensor.t()} | {:error, term()}
+  def gather_experts_async(
+        handle,
+        expert_indices,
+        dst_weights,
+        event \\ nil,
+        signal_val \\ 0,
+        opts \\ []
+      )
+
+  def gather_experts_async(
+        %__MODULE__{expert_specs: nil},
+        _expert_indices,
+        _dst_weights,
+        _event,
+        _signal_val,
+        _opts
+      ) do
+    raise ArgumentError,
+          "TieredTable.gather_experts_async/6 requires a handle opened with TieredTable.open_experts/2"
+  end
+
+  def gather_experts_async(
+        %__MODULE__{expert_specs: metas} = handle,
+        expert_indices,
+        dst_weights,
+        event,
+        signal_val,
+        opts
+      )
+      when (is_nil(event) or is_reference(event)) and is_integer(signal_val) and signal_val >= 0 and
+             is_list(opts) do
+    opts =
+      Keyword.validate!(opts,
+        table: :auto,
+        backend: Nx.BinaryBackend,
+        deduplicate: true
+      )
+
+    table_opt = Keyword.fetch!(opts, :table)
+    backend = Keyword.fetch!(opts, :backend)
+    deduplicate? = validate_bool!(Keyword.fetch!(opts, :deduplicate), :deduplicate)
+
+    {table_indices, single?} = resolve_expert_tables!(table_opt, handle.num_tables)
+
+    dst_list =
+      if single? and match?(%QuantizedWeight{}, dst_weights) do
+        [dst_weights]
+      else
+        List.wrap(dst_weights)
+      end
+
+    if length(dst_list) != length(table_indices) do
+      raise ArgumentError,
+            "TieredTable.gather_experts_async/6 expected #{length(table_indices)} destination QuantizedWeight(s), got #{length(dst_list)}"
+    end
+
+    {raw_ids, idx_shape} = extract_expert_indices!(expert_indices, :gather_experts_async)
+    num_experts = hd(metas).experts
+
+    {fetch_ids, local_bin} =
+      if deduplicate? do
+        unique_ids =
+          raw_ids
+          |> Enum.reduce(%{}, fn eid, acc ->
+            if eid >= 0 and eid < num_experts, do: Map.put(acc, eid, true), else: acc
+          end)
+          |> Map.keys()
+          |> Enum.sort()
+
+        id_to_local = unique_ids |> Enum.with_index() |> Map.new()
+
+        remapped =
+          for eid <- raw_ids, into: <<>>, do: <<Map.get(id_to_local, eid, -1)::little-signed-32>>
+
+        {unique_ids, remapped}
+      else
+        remapped =
+          raw_ids
+          |> Enum.with_index()
+          |> Enum.into(<<>>, fn {eid, pos} ->
+            mapped = if eid >= 0 and eid < num_experts, do: pos, else: -1
+            <<mapped::little-signed-32>>
+          end)
+
+        {raw_ids, remapped}
+      end
+
+    {tbl_bin, rows_bin} = pack_table_specs(table_indices, metas)
+    eid_bin = for eid <- fetch_ids, into: <<>>, do: <<eid::little-signed-64>>
+    dst_bufs = extract_dst_gpu_bufs!(dst_list, table_indices, metas)
+
+    case NIF.tiered_table_gather_slabs_gpu_async(
+           handle.ref,
+           tbl_bin,
+           eid_bin,
+           rows_bin,
+           dst_bufs,
+           event,
+           signal_val
+         ) do
+      {:ok, ticket} ->
+        local_indices =
+          local_bin
+          |> Nx.from_binary({:s, 32}, backend: backend)
+          |> Nx.reshape(idx_shape)
+
+        {:ok, ticket, local_indices}
+
+      {:error, _reason} = err ->
+        err
+    end
+  end
+
+  @doc """
+  Synchronously gathers quantized expert slabs directly into pre-allocated
+  unified-memory GPU `QuantizedWeight` slot buffers `dst_weights`.
+  """
+  @spec gather_experts_into_gpu(
+          t(),
+          Nx.Tensor.t() | [integer()],
+          QuantizedWeight.t() | [QuantizedWeight.t()],
+          keyword()
+        ) :: {:ok, Nx.Tensor.t()} | {:error, term()}
+  def gather_experts_into_gpu(handle, expert_indices, dst_weights, opts \\ []) do
+    with {:ok, ticket, local_indices} <-
+           gather_experts_async(handle, expert_indices, dst_weights, nil, 0, opts),
+         :ok <- await_async(ticket) do
+      {:ok, local_indices}
+    end
+  end
+
+  @doc """
+  Lock-free check returning `true` once an asynchronous gather `ticket` has
+  completed all storage reads and cache commits.
+  """
+  @spec async_done?(reference()) :: boolean()
+  def async_done?(ticket) when is_reference(ticket) do
+    NIF.tiered_table_async_done(ticket)
+  end
+
+  @doc """
+  Waits for an asynchronous gather `ticket` to complete and surfaces any I/O
+  error encountered by the background workers.
+  """
+  @spec await_async(reference()) :: :ok | {:error, term()}
+  def await_async(ticket) when is_reference(ticket) do
+    NIF.tiered_table_async_wait(ticket)
+  end
+
+  @doc """
   Returns live host-cache and I/O statistics for `handle`:
   `%{cache_bytes, capacity_bytes, hits, misses, disk_read_bytes, open_fds,
   prefetches, protected_bytes, probationary_bytes, io_uring_enabled, io_uring_reads}`.
@@ -1179,6 +1533,50 @@ defmodule DarkFlameMaster.TieredTable do
   defp extract_expert_indices!(other, fun_name) do
     raise ArgumentError,
           "TieredTable.#{fun_name}/3 expects an Nx.Tensor or list of integers, got #{inspect(other)}"
+  end
+
+  defp pack_table_specs(table_indices, metas) do
+    tbl_bin = for t_idx <- table_indices, into: <<>>, do: <<t_idx::little-unsigned-32>>
+
+    rows_bin =
+      for t_idx <- table_indices, into: <<>> do
+        <<Enum.at(metas, t_idx).out_features::little-unsigned-64>>
+      end
+
+    {tbl_bin, rows_bin}
+  end
+
+  defp extract_dst_gpu_bufs!(dst_list, table_indices, metas) do
+    Enum.zip(dst_list, table_indices)
+    |> Enum.map(fn {%QuantizedWeight{} = qw, t_idx} ->
+      meta = Enum.at(metas, t_idx)
+      w_ref = extract_gpu_ref!(qw.packed, :packed)
+      s_ref = extract_gpu_ref!(qw.scales, :scales)
+
+      b_ref =
+        if meta.mode == :affine do
+          extract_gpu_ref!(qw.biases, :biases)
+        else
+          if qw.biases != nil do
+            raise ArgumentError,
+                  "TieredTable.gather_experts_async/6 table #{t_idx} is :symmetric and requires nil biases"
+          end
+
+          nil
+        end
+
+      {w_ref, s_ref, b_ref}
+    end)
+  end
+
+  defp extract_gpu_ref!(%Nx.Tensor{data: %Backend{device: :gpu, ref: ref}}, _field)
+       when is_reference(ref) do
+    ref
+  end
+
+  defp extract_gpu_ref!(other, field) do
+    raise ArgumentError,
+          "TieredTable.gather_experts_async/6 destination :#{field} must be a GPU tensor on DarkFlameMaster.Backend, got #{inspect(other)}"
   end
 
   defp build_expert_output(w_bin, s_bin, b_bin, fetch_count, meta, format, backend) do

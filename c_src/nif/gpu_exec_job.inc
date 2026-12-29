@@ -705,6 +705,65 @@ static void dfm_gpu_exec_job(
             break;
         }
 
+        case DFM_JOB_WAIT_EVENT_M4: {
+            DfmGpuEvent *ev = job->u.wait_event.event;
+            uint64_t val = job->u.wait_event.value;
+            if (!ev) {
+                reply_val = make_error_binary(reply_env, "invalid event");
+                break;
+            }
+            if (inline_env == NULL && d->m4_ctx != NULL && ev->m4_event != NULL) {
+                if (s->m4_stream == NULL) {
+                    s->m4_stream = dfm_m4_call_stream_create(d->m4_ctx);
+                }
+                if (s->m4_stream != NULL) {
+                    if (s->inflight_q == DFM_Q_MOJO) {
+                        int32_t mrc = gpu_sync_stream(s);
+                        if (mrc != 0) {
+                            reply_val = make_error_tagged(
+                                reply_env, g_atoms.kernel_error, enif_make_int(reply_env, mrc)
+                            );
+                            enif_release_resource(ev);
+                            job->u.wait_event.event = NULL;
+                            break;
+                        }
+                    }
+                    uint64_t m4_comp = 0u;
+                    int32_t wrc = dfm_m4_call_stream_wait_event(
+                        s->m4_stream, ev->m4_event, val, &m4_comp
+                    );
+                    (void)dfm_stream_advance_m4_completed(s, m4_comp);
+                    if (wrc != DFM_M4_OK) {
+                        if (wrc == DFM_M4_E_GPU) {
+                            dfm_stream_mark_m4_failed(s, m4_comp + 1u);
+                        }
+                        reply_val = make_error_tagged(
+                            reply_env, g_atoms.kernel_error, enif_make_int(reply_env, -wrc)
+                        );
+                    } else {
+                        s->inflight_q = DFM_Q_M4;
+                        reply_val = g_atoms.ok;
+                    }
+                    enif_release_resource(ev);
+                    job->u.wait_event.event = NULL;
+                    break;
+                }
+            }
+            /* Software fallback when Metal 4 shared event is unavailable: block worker until signaled. */
+            if (ev->sync_init) {
+                pthread_mutex_lock(&ev->wait_lock);
+                while (atomic_load_explicit(&ev->soft_val, memory_order_acquire) < val &&
+                       !atomic_load_explicit(&s->shutdown_atomic, memory_order_acquire)) {
+                    pthread_cond_wait(&ev->wait_cv, &ev->wait_lock);
+                }
+                pthread_mutex_unlock(&ev->wait_lock);
+            }
+            enif_release_resource(ev);
+            job->u.wait_event.event = NULL;
+            reply_val = g_atoms.ok;
+            break;
+        }
+
         case DFM_JOB_RESET_M4: {
             if (s->m4_stream == NULL) {
                 reply_val = g_atoms.ok;

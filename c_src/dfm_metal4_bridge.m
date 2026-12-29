@@ -2631,3 +2631,82 @@ int32_t dfm_m4_stream_exec(
         return DFM_M4_OK;
     }
 }
+
+void *dfm_m4_event_create(DfmM4Ctx *ctx) {
+    if (!ctx || !ctx->device) return NULL;
+    @autoreleasepool {
+        __unsafe_unretained id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->device;
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        if (ev == nil) return NULL;
+        return (void *)CFBridgingRetain(ev);
+    }
+}
+
+void dfm_m4_event_destroy(void *mtl_event) {
+    if (mtl_event == NULL) return;
+    @autoreleasepool {
+        CFRelease(mtl_event);
+    }
+}
+
+void dfm_m4_event_signal_host(void *mtl_event, uint64_t value) {
+    if (mtl_event == NULL) return;
+    @autoreleasepool {
+        __unsafe_unretained id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)mtl_event;
+        ev.signaledValue = value;
+    }
+}
+
+uint64_t dfm_m4_event_signaled_value(void *mtl_event) {
+    if (mtl_event == NULL) return 0u;
+    @autoreleasepool {
+        __unsafe_unretained id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)mtl_event;
+        return ev.signaledValue;
+    }
+}
+
+int32_t dfm_m4_stream_wait_event(
+    DfmM4Stream *st,
+    void *mtl_event,
+    uint64_t value,
+    uint64_t *out_completed_seq
+) {
+    if (out_completed_seq) *out_completed_seq = st ? st->last_valid_seq : 0u;
+    if (!st || !mtl_event) return DFM_M4_E_BOUNDS;
+    if (st->first_failed_seq != 0u) return DFM_M4_E_GPU;
+    @autoreleasepool {
+        if (st->m4_q != NULL) {
+            return dfm_m4_q4_wait_event(st, mtl_event, value, out_completed_seq);
+        }
+        if (st->open_cb != NULL) {
+            int32_t frc = dfm_m4_stream_flush(st, out_completed_seq);
+            if (frc != DFM_M4_OK) {
+                return frc;
+            }
+        }
+        while (st->inflight_count >= DFM_M4_MAX_INFLIGHT_CBS) {
+            dfm_m4_wait_oldest_inflight(st);
+        }
+        if (st->first_failed_seq != 0u) {
+            if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+            return DFM_M4_E_GPU;
+        }
+        __unsafe_unretained id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)st->queue;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        if (cb == nil) {
+            return DFM_M4_E_ENCODE;
+        }
+        __unsafe_unretained id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)mtl_event;
+        [cb encodeWaitForEvent:ev value:value];
+        st->open_cb = (void *)CFBridgingRetain(cb);
+        st->open_enc = NULL;
+        st->open_concurrent = 0;
+        st->open_dispatches = 0u;
+        st->open_min_seq = 0u;
+        st->open_max_seq = 0u;
+        st->hazard_read_count = 0u;
+        st->hazard_write_count = 0u;
+        if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+        return DFM_M4_OK;
+    }
+}

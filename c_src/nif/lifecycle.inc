@@ -359,9 +359,12 @@ static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
     ErlNifResourceType *t_dlpack_cap = enif_open_resource_type(env, NULL, "dfm_dlpack_capsule", dfm_dlpack_capsule_dtor, flags, NULL);
     ErlNifResourceType *t_dlpack_cpu = enif_open_resource_type(env, NULL, "dfm_dlpack_cpu_buf", dfm_dlpack_cpu_buf_dtor, flags, NULL);
     ErlNifResourceType *t_tiered = enif_open_resource_type(env, NULL, "dfm_tiered_table", dfm_tiered_table_dtor, flags, NULL);
+    ErlNifResourceType *t_tt_async = enif_open_resource_type(env, NULL, "dfm_tiered_async_ticket", dfm_tt_async_ticket_dtor, flags, NULL);
+    ErlNifResourceType *t_gpu_event = enif_open_resource_type(env, NULL, "dfm_gpu_event", dfm_gpu_event_dtor, flags, NULL);
 
     if (!t_kernel || !t_rt || !t_cpu_ctx || !t_gpu_ctx || !t_gpu_stream ||
-        !t_gpu_buf || !t_gpu_kernel || !t_gpu_jit || !t_dlpack_cap || !t_dlpack_cpu || !t_tiered) {
+        !t_gpu_buf || !t_gpu_kernel || !t_gpu_jit || !t_dlpack_cap || !t_dlpack_cpu ||
+        !t_tiered || !t_tt_async || !t_gpu_event) {
         return -1;
     }
 
@@ -376,6 +379,8 @@ static int init_resource_types(ErlNifEnv *env, int *pinned_out) {
     if (DFM_DLPACK_CAPSULE_TYPE != t_dlpack_cap) DFM_DLPACK_CAPSULE_TYPE = t_dlpack_cap;
     if (DFM_DLPACK_CPU_BUF_TYPE != t_dlpack_cpu) DFM_DLPACK_CPU_BUF_TYPE = t_dlpack_cpu;
     if (DFM_TIERED_TABLE_TYPE != t_tiered) DFM_TIERED_TABLE_TYPE = t_tiered;
+    if (DFM_TIERED_ASYNC_TICKET_TYPE != t_tt_async) DFM_TIERED_ASYNC_TICKET_TYPE = t_tt_async;
+    if (DFM_GPU_EVENT_TYPE != t_gpu_event) DFM_GPU_EVENT_TYPE = t_gpu_event;
 
     int pinned = 0;
     Dl_info self_info;

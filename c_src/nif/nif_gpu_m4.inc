@@ -626,3 +626,118 @@ fail:
     free(job);
     return err_result;
 }
+
+static void dfm_gpu_event_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    DfmGpuEvent *ev = (DfmGpuEvent *)obj;
+    if (ev->m4_event != NULL) {
+        dfm_m4_call_event_destroy(ev->m4_event);
+        ev->m4_event = NULL;
+    }
+    if (ev->sync_init) {
+        pthread_cond_destroy(&ev->wait_cv);
+        pthread_mutex_destroy(&ev->wait_lock);
+        ev->sync_init = 0;
+    }
+    if (ev->dev != NULL) {
+        enif_release_resource(ev->dev);
+        ev->dev = NULL;
+    }
+}
+
+static ERL_NIF_TERM nif_gpu_event_create(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) return enif_make_badarg(env);
+    DfmGpuDevice *d = NULL;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d) {
+        return enif_make_badarg(env);
+    }
+
+    DfmGpuEvent *ev = (DfmGpuEvent *)enif_alloc_resource(DFM_GPU_EVENT_TYPE, sizeof(DfmGpuEvent));
+    if (!ev) return make_error_binary(env, "out of memory");
+    memset(ev, 0, sizeof(*ev));
+    atomic_init(&ev->soft_val, 0u);
+    if (pthread_mutex_init(&ev->wait_lock, NULL) != 0) {
+        enif_release_resource(ev);
+        return make_error_binary(env, "event mutex init failed");
+    }
+    if (pthread_cond_init(&ev->wait_cv, NULL) != 0) {
+        pthread_mutex_destroy(&ev->wait_lock);
+        enif_release_resource(ev);
+        return make_error_binary(env, "event cond init failed");
+    }
+    ev->sync_init = 1;
+    if (d->m4_ctx != NULL) {
+        ev->m4_event = dfm_m4_call_event_create(d->m4_ctx);
+    }
+    enif_keep_resource(d);
+    ev->dev = d;
+
+    ERL_NIF_TERM term = enif_make_resource(env, ev);
+    enif_release_resource(ev);
+    return enif_make_tuple2(env, g_atoms.ok, term);
+}
+
+static ERL_NIF_TERM nif_gpu_event_signal(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 2) return enif_make_badarg(env);
+    DfmGpuEvent *ev = NULL;
+    ErlNifUInt64 val = 0u;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_EVENT_TYPE, (void **)&ev) || !ev ||
+        !enif_get_uint64(env, argv[1], &val)) {
+        return enif_make_badarg(env);
+    }
+    dfm_gpu_event_signal_internal(ev, (uint64_t)val);
+    return g_atoms.ok;
+}
+
+static ERL_NIF_TERM nif_gpu_event_value(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 1) return enif_make_badarg(env);
+    DfmGpuEvent *ev = NULL;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_EVENT_TYPE, (void **)&ev) || !ev) {
+        return enif_make_badarg(env);
+    }
+    return enif_make_uint64(env, dfm_gpu_event_signaled_internal(ev));
+}
+
+static ERL_NIF_TERM nif_gpu_stream_wait_event_async(
+    ErlNifEnv *env,
+    int argc,
+    const ERL_NIF_TERM argv[]
+) {
+    if (argc != 5) return enif_make_badarg(env);
+    DfmGpuDevice *d = NULL;
+    DfmGpuEvent *ev = NULL;
+    ErlNifUInt64 val = 0u;
+    int stream_idx = 0;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d ||
+        !enif_get_resource(env, argv[1], DFM_GPU_EVENT_TYPE, (void **)&ev) || !ev ||
+        !enif_get_uint64(env, argv[2], &val) ||
+        !enif_get_int(env, argv[3], &stream_idx) || stream_idx < 0 ||
+        !enif_is_ref(env, argv[4])) {
+        return enif_make_badarg(env);
+    }
+    if (ev->dev != d) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.device_mismatch);
+    }
+    int ns = atomic_load_explicit(&d->num_streams, memory_order_acquire);
+    if (stream_idx >= ns || !d->streams[stream_idx]) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_stream);
+    }
+
+    DfmGpuJob *job = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+    ErlNifEnv *jenv = job ? enif_alloc_env() : NULL;
+    if (!job || !jenv) {
+        if (jenv) enif_free_env(jenv);
+        free(job);
+        return make_error_binary(env, "out of memory");
+    }
+    enif_keep_resource(d);
+    enif_keep_resource(ev);
+    job->kind = DFM_JOB_WAIT_EVENT_M4;
+    job->dev = d;
+    job->env = jenv;
+    enif_self(env, &job->caller);
+    job->ref = enif_make_copy(jenv, argv[4]);
+    job->u.wait_event.event = ev;
+    job->u.wait_event.value = (uint64_t)val;
+    return dfm_gpu_submit_job(env, d->streams[stream_idx], job);
+}

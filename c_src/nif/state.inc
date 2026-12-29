@@ -431,6 +431,41 @@ typedef struct {
     uint64_t row_count;
 } DfmFileRange;
 
+typedef struct {
+    DfmGpuDevice *dev;
+    void *m4_event;          /* Retained id<MTLSharedEvent> (NULL on non-Metal4) */
+    _Atomic uint64_t soft_val;
+    pthread_mutex_t wait_lock;
+    pthread_cond_t wait_cv;
+    int sync_init;
+} DfmGpuEvent;
+
+static inline void dfm_gpu_event_signal_internal(DfmGpuEvent *ev, uint64_t value) {
+    if (!ev) return;
+    uint64_t cur = atomic_load_explicit(&ev->soft_val, memory_order_relaxed);
+    while (value > cur &&
+           !atomic_compare_exchange_weak_explicit(
+               &ev->soft_val, &cur, value, memory_order_acq_rel, memory_order_relaxed)) {
+    }
+    if (ev->m4_event != NULL) {
+        atomic_thread_fence(memory_order_release);
+        dfm_m4_call_event_signal_host(ev->m4_event, value);
+    }
+    if (ev->sync_init) {
+        pthread_mutex_lock(&ev->wait_lock);
+        pthread_cond_broadcast(&ev->wait_cv);
+        pthread_mutex_unlock(&ev->wait_lock);
+    }
+}
+
+static inline uint64_t dfm_gpu_event_signaled_internal(const DfmGpuEvent *ev) {
+    if (!ev) return 0u;
+    if (ev->m4_event != NULL) {
+        return dfm_m4_call_event_signaled_value(ev->m4_event);
+    }
+    return atomic_load_explicit(&ev->soft_val, memory_order_acquire);
+}
+
 typedef enum {
     DFM_JOB_LOAD_KERNEL_INIT = 0,
     DFM_JOB_FROM_BINARY = 1,
@@ -447,7 +482,8 @@ typedef enum {
     DFM_JOB_FROM_DLPACK = 12,
     DFM_JOB_METAL4 = 13,
     DFM_JOB_RESET_M4 = 14,
-    DFM_JOB_FROM_FILE_RANGES = 15
+    DFM_JOB_FROM_FILE_RANGES = 15,
+    DFM_JOB_WAIT_EVENT_M4 = 16
 } DfmGpuJobKind;
 
 struct DfmGpuJob {
@@ -534,6 +570,11 @@ struct DfmGpuJob {
         } sync;
 
         struct {
+            DfmGpuEvent *event;
+            uint64_t value;
+        } wait_event;
+
+        struct {
             DfmGpuBacking *backing;
             int64_t nbytes;
             int do_sync;
@@ -585,8 +626,12 @@ static ErlNifResourceType *DFM_GPU_JIT_KERNEL_TYPE = NULL;
 static ErlNifResourceType *DFM_DLPACK_CAPSULE_TYPE = NULL;
 static ErlNifResourceType *DFM_DLPACK_CPU_BUF_TYPE = NULL;
 static ErlNifResourceType *DFM_TIERED_TABLE_TYPE = NULL;
+static ErlNifResourceType *DFM_TIERED_ASYNC_TICKET_TYPE = NULL;
+static ErlNifResourceType *DFM_GPU_EVENT_TYPE = NULL;
 
 static void dfm_tiered_table_dtor(ErlNifEnv *env, void *obj);
+static void dfm_tt_async_ticket_dtor(ErlNifEnv *env, void *obj);
+static void dfm_gpu_event_dtor(ErlNifEnv *env, void *obj);
 
 /*
  * Process-lifetime Mojo runtime lock & hot-upgrade ABI contract.
@@ -596,7 +641,7 @@ static void dfm_tiered_table_dtor(ErlNifEnv *env, void *obj);
  * DfmMetalSlab, DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  23u
+#define DFM_NIF_STATE_ABI  24u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -758,8 +803,8 @@ typedef struct {
     DfmRtState *rt;
 } DfmNifPriv;
 
-/* Compile-time ABI v23 layout & constant pins (portable across LP64 targets). */
-_Static_assert(DFM_NIF_STATE_ABI == 23u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
+/* Compile-time ABI v24 layout & constant pins (portable across LP64 targets). */
+_Static_assert(DFM_NIF_STATE_ABI == 24u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
 _Static_assert(DFM_MAX_STREAMS == 8, "DFM_MAX_STREAMS changes DfmGpuDevice/Backing/Kernel ABI");
 _Static_assert(DFM_DEFERRED_INLINE_CAP == 16, "DFM_DEFERRED_INLINE_CAP changes DfmGpuDevice ABI");
 _Static_assert(DFM_POOL_WAKE_SLOTS == 64, "DFM_POOL_WAKE_SLOTS changes DfmCpuPool ABI");

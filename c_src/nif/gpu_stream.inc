@@ -412,6 +412,11 @@ static ERL_NIF_TERM dfm_gpu_submit_job(ErlNifEnv *caller_env, DfmGpuStream *s, D
                 }
                 if (job->u.invoke.kernel) enif_release_resource(job->u.invoke.kernel);
                 free(job->u.invoke.slab_mem);
+            } else if (job->kind == DFM_JOB_WAIT_EVENT_M4) {
+                if (job->u.wait_event.event) {
+                    enif_release_resource(job->u.wait_event.event);
+                    job->u.wait_event.event = NULL;
+                }
             }
             if (job->dev) enif_release_resource(job->dev);
             free(job);

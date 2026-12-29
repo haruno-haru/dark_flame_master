@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            23u
+#define DFM_M4_BRIDGE_ABI            24u
 #define DFM_M4_BASE_KERNEL_COUNT     248u
 #define DFM_M4_M41_KERNEL_BASE       248u
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
@@ -736,6 +736,23 @@ uint64_t dfm_m4_stream_retired_seq(const DfmM4Stream *stream);
 
 /* Drain all in-flight work, recreate the Metal command queue, and clear sticky stream poison. */
 int32_t dfm_m4_stream_reset(DfmM4Stream *stream, uint64_t reset_seq);
+
+/* Cross-thread CPU/GPU shared event lifecycle and host signaling (MTLSharedEvent). */
+void *dfm_m4_event_create(DfmM4Ctx *ctx);
+void dfm_m4_event_destroy(void *mtl_event);
+void dfm_m4_event_signal_host(void *mtl_event, uint64_t value);
+uint64_t dfm_m4_event_signaled_value(void *mtl_event);
+
+/*
+ * Flush any open command buffer on stream and schedule a GPU-side wait for
+ * mtl_event to reach value before subsequent work executes on stream.
+ */
+int32_t dfm_m4_stream_wait_event(
+    DfmM4Stream *stream,
+    void *mtl_event,
+    uint64_t value,
+    uint64_t *out_completed_seq
+);
 
 #ifdef __cplusplus
 }

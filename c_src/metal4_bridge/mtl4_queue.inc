@@ -64,6 +64,7 @@ struct DfmM4QueueState {
     int attached_ctx_rset;
     uint64_t signal_seq;
     int open_slot_idx;        /* -1 when no command buffer is open */
+    int pending_wait_event;   /* 1 when waitForEvent has no subsequent CB signal yet */
     uint64_t bound_addr[DFM_M4_ARG_TABLE_SLOTS];
     void *last_pso;
     DfmM4Slot slots[DFM_M4_RING_CAP];
@@ -572,6 +573,7 @@ static int32_t dfm_m4_q4_flush(DfmM4Stream *st, uint64_t *out_completed_seq) {
         memset(q4->bound_addr, 0, sizeof(q4->bound_addr));
 
         if (q4->open_slot_idx >= 0) {
+            q4->pending_wait_event = 0;
             int sidx = q4->open_slot_idx;
             q4->open_slot_idx = -1;
             DfmM4Slot *slot = &q4->slots[sidx];
@@ -656,6 +658,28 @@ static int32_t dfm_m4_q4_flush(DfmM4Stream *st, uint64_t *out_completed_seq) {
             if (st->ctx && st->ctx->counters) {
                 atomic_fetch_add_explicit(&st->ctx->counters->cb_commit_count, 1, memory_order_relaxed);
             }
+        } else if (q4->pending_wait_event != 0) {
+            q4->pending_wait_event = 0;
+            while (st->inflight_count >= DFM_M4_MAX_INFLIGHT_CBS) {
+                dfm_m4_q4_wait_oldest_inflight(st);
+            }
+            __unsafe_unretained id<MTL4CommandQueue> q =
+                (__bridge id<MTL4CommandQueue>)q4->queue;
+            __unsafe_unretained id<MTLSharedEvent> ev =
+                (__bridge id<MTLSharedEvent>)q4->event;
+            uint64_t sig = ++q4->signal_seq;
+            [q signalEvent:ev value:sig];
+
+            uint32_t ring_slot = (st->inflight_head + st->inflight_count) % DFM_M4_RING_CAP;
+            q4->inflight_slot_idx[ring_slot] = -1;
+            q4->inflight_signal[ring_slot] = sig;
+            q4->inflight_fb[ring_slot] = NULL;
+            st->inflight[ring_slot] = NULL;
+            st->inflight_jit_hold[ring_slot] = st->open_jit_hold;
+            st->inflight_min_seq[ring_slot] = 0u;
+            st->inflight_max_seq[ring_slot] = 0u;
+            st->inflight_count++;
+            st->open_jit_hold = NULL;
         } else if (st->open_jit_hold != NULL) {
             CFRelease(st->open_jit_hold);
             st->open_jit_hold = NULL;
@@ -751,6 +775,7 @@ static int32_t dfm_m4_q4_reset(DfmM4Stream *st, uint64_t reset_seq) {
         q4->event = (void *)CFBridgingRetain(new_ev);
         q4->signal_seq = 0u;
         q4->open_slot_idx = -1;
+        q4->pending_wait_event = 0;
         q4->last_pso = NULL;
         memset(q4->bound_addr, 0, sizeof(q4->bound_addr));
 
@@ -1169,6 +1194,37 @@ static int32_t dfm_m4_q4_exec_encode(
             st->open_dispatches >= DFM_M4_MAX_DISPATCHES_PER_CB) {
             return dfm_m4_q4_flush(st, out_completed_seq);
         }
+        if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+        return DFM_M4_OK;
+    }
+    return DFM_M4_E_UNSUPPORTED;
+}
+
+static int32_t dfm_m4_q4_wait_event(
+    DfmM4Stream *st,
+    void *mtl_event,
+    uint64_t value,
+    uint64_t *out_completed_seq
+) {
+    struct DfmM4QueueState *q4 = st->m4_q;
+    if (!q4 || !mtl_event) return DFM_M4_E_BOUNDS;
+    if (st->first_failed_seq != 0u) {
+        if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+        return DFM_M4_E_GPU;
+    }
+    if (@available(macOS 26.0, *)) {
+        if (q4->open_slot_idx >= 0) {
+            int32_t frc = dfm_m4_q4_flush(st, out_completed_seq);
+            if (frc != DFM_M4_OK) {
+                return frc;
+            }
+        }
+        __unsafe_unretained id<MTL4CommandQueue> q =
+            (__bridge id<MTL4CommandQueue>)q4->queue;
+        __unsafe_unretained id<MTLSharedEvent> ev =
+            (__bridge id<MTLSharedEvent>)mtl_event;
+        [q waitForEvent:ev value:value];
+        q4->pending_wait_event = 1;
         if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
         return DFM_M4_OK;
     }

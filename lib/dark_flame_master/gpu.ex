@@ -1095,6 +1095,49 @@ defmodule DarkFlameMaster.GPU do
     end
   end
 
+  @doc """
+  Creates a reusable cross-thread CPU/GPU shared event (`MTLSharedEvent` on
+  Apple Metal 4/3, software fallback elsewhere) for asynchronous I/O overlap.
+  """
+  @spec create_event(keyword()) :: {:ok, reference()} | {:error, term()}
+  def create_event(opts \\ []) when is_list(opts) do
+    with {:ok, ctx} <- context(opts) do
+      NIF.gpu_event_create(ctx)
+    end
+  end
+
+  @doc """
+  Signals `event` from the host CPU to `value`, waking any GPU stream waiting
+  on `value` or lower.
+  """
+  @spec signal_event(reference(), non_neg_integer()) :: :ok
+  def signal_event(event, value)
+      when is_reference(event) and is_integer(value) and value >= 0 do
+    NIF.gpu_event_signal(event, value)
+  end
+
+  @doc """
+  Returns the current signaled value of `event`.
+  """
+  @spec event_value(reference()) :: non_neg_integer()
+  def event_value(event) when is_reference(event) do
+    NIF.gpu_event_value(event)
+  end
+
+  @doc """
+  Flushes any open work on the target stream and schedules a GPU-side wait on
+  `event` reaching `value` before subsequent dispatches execute on that stream.
+  """
+  @spec stream_wait_event(reference(), non_neg_integer(), keyword()) :: :ok | {:error, term()}
+  def stream_wait_event(event, value, opts \\ [])
+      when is_reference(event) and is_integer(value) and value >= 0 and is_list(opts) do
+    stream_idx = Keyword.get(opts, :stream_idx, 0)
+
+    with {:ok, ctx} <- context(opts) do
+      NIF.gpu_stream_wait_event(ctx, event, value, stream_idx)
+    end
+  end
+
   @doc false
   @spec jit_compile(
           reference(),

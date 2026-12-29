@@ -587,6 +587,36 @@ defmodule DarkFlameMaster.NIF do
   def gpu_reset_metal4_stream_async(_gpu_ctx, _stream_idx, _ref),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec gpu_event_create(reference()) :: {:ok, reference()} | {:error, term()}
+  def gpu_event_create(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_event_signal(reference(), non_neg_integer()) :: :ok
+  def gpu_event_signal(_event, _value), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_event_value(reference()) :: non_neg_integer()
+  def gpu_event_value(_event), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_stream_wait_event(reference(), reference(), non_neg_integer(), non_neg_integer()) ::
+          :ok
+          | {:error, :device_mismatch | :invalid_stream | {:kernel_error, integer()} | binary()}
+  def gpu_stream_wait_event(gpu_ctx, event, value, stream_idx \\ 0) do
+    ref = make_ref()
+
+    case gpu_stream_wait_event_async(gpu_ctx, event, value, stream_idx, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_stream_wait_event_async(_gpu_ctx, _event, _value, _stream_idx, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @spec gpu_sync(reference()) :: :ok | {:error, {:kernel_error, integer()} | :invalid_stream}
   def gpu_sync(dev_or_kernel) do
     ns = gpu_stream_count(dev_or_kernel)
@@ -1022,6 +1052,38 @@ defmodule DarkFlameMaster.NIF do
         _zero_oob?
       ),
       do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tiered_table_classify_slabs(reference(), binary(), binary(), binary()) ::
+          {:ok, binary()} | {:error, :closed | binary()}
+  def tiered_table_classify_slabs(_handle, _table_indices_bin, _expert_ids_bin, _slab_rows_bin),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tiered_table_gather_slabs_gpu_async(
+          reference(),
+          binary(),
+          binary(),
+          binary(),
+          [{reference(), reference(), reference() | nil}],
+          reference() | nil,
+          non_neg_integer()
+        ) :: {:ok, reference()} | {:error, term()}
+  def tiered_table_gather_slabs_gpu_async(
+        _handle,
+        _table_indices_bin,
+        _expert_ids_bin,
+        _slab_rows_bin,
+        _dst_bufs,
+        _event_or_nil,
+        _signal_val
+      ),
+      do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tiered_table_async_done(reference()) :: boolean()
+  def tiered_table_async_done(_ticket), do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec tiered_table_async_wait(reference()) ::
+          :ok | {:error, :closed | :unexpected_eof | {:errno, integer()} | binary()}
+  def tiered_table_async_wait(_ticket), do: :erlang.nif_error(:nif_not_loaded)
 
   @spec tiered_table_stats(reference()) :: map()
   def tiered_table_stats(_handle), do: :erlang.nif_error(:nif_not_loaded)

@@ -96,6 +96,12 @@ static void dfm_job_drop_dead_caller(DfmGpuJob *job) {
             job->u.from_file_ranges.fds = NULL;
             job->u.from_file_ranges.ranges = NULL;
             break;
+        case DFM_JOB_WAIT_EVENT_M4:
+            if (job->u.wait_event.event != NULL) {
+                enif_release_resource(job->u.wait_event.event);
+                job->u.wait_event.event = NULL;
+            }
+            break;
         case DFM_JOB_TO_BINARY:
             if (job->u.to_bin.backing != NULL) {
                 pthread_mutex_lock(&d->retire_lock);

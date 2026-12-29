@@ -110,6 +110,10 @@ static ErlNifFunc nif_funcs[] = {
     {"gpu_exec_metal4_async", 10, nif_gpu_exec_metal4_async, 0},
     {"gpu_jit_compile", 5, nif_gpu_jit_compile, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_reset_metal4_stream_async", 3, nif_gpu_reset_metal4_stream_async, 0},
+    {"gpu_event_create", 1, nif_gpu_event_create, 0},
+    {"gpu_event_signal", 2, nif_gpu_event_signal, 0},
+    {"gpu_event_value", 1, nif_gpu_event_value, 0},
+    {"gpu_stream_wait_event_async", 5, nif_gpu_stream_wait_event_async, 0},
     {"gpu_metal4_bridge_info", 0, nif_gpu_metal4_bridge_info, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_sync_to_seq_async", 4, nif_gpu_sync_to_seq_async, 0},
     {"gpu_clear_cache_async", 3, nif_gpu_clear_cache_async, 0},
@@ -145,6 +149,10 @@ static ErlNifFunc nif_funcs[] = {
     {"tiered_table_prefetch_rows", 4, nif_tiered_table_prefetch_rows, 0},
     {"tiered_table_prefetch_pages", 2, nif_tiered_table_prefetch_pages, 0},
     {"tiered_table_prefetch_slabs", 6, nif_tiered_table_prefetch_slabs, 0},
+    {"tiered_table_classify_slabs", 4, nif_tiered_table_classify_slabs, 0},
+    {"tiered_table_gather_slabs_gpu_async", 7, nif_tiered_table_gather_slabs_gpu_async, 0},
+    {"tiered_table_async_done", 1, nif_tiered_table_async_done, 0},
+    {"tiered_table_async_wait", 1, nif_tiered_table_async_wait, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"tiered_table_stats", 1, nif_tiered_table_stats, 0},
     {"tiered_table_close", 1, nif_tiered_table_close, ERL_NIF_DIRTY_JOB_IO_BOUND}
 };

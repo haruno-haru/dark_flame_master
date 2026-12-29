@@ -1922,8 +1922,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-23 atexit registration state + on_upgrade ABI gating (reject ABI 11..22, accept ABI 23). */
-    assert(DFM_NIF_STATE_ABI == 23u);
+    /* Subtest 5D: ABI-24 atexit registration state + on_upgrade ABI gating (reject ABI 11..23, accept ABI 24). */
+    assert(DFM_NIF_STATE_ABI == 24u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
@@ -1987,6 +1987,11 @@ static void test_teardown_and_atexit_drain_safety(void) {
         void *old_ptr22_old = &old_abi22_old;
         int upg22_old = on_upgrade(uenv, &new_priv, &old_ptr22_old, 0);
         assert(upg22_old != 0);
+
+        DfmNifPriv old_abi23_old = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 23u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr23_old = &old_abi23_old;
+        int upg23_old = on_upgrade(uenv, &new_priv, &old_ptr23_old, 0);
+        assert(upg23_old != 0);
 
         DfmNifPriv old_abi_cur = {
             .magic = DFM_NIF_PRIV_MAGIC,
@@ -6496,6 +6501,110 @@ static void test_tiered_table_safety(void) {
         ERL_NIF_TERM gs_sym = nif_tiered_table_gather_slabs(env, 6, gs_sym_argv);
         assert(enif_get_tuple(env, gs_sym, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
         assert(enif_get_tuple(env, c_el[1], &c_ar, &c_tr) && c_ar == 3 && enif_is_identical(c_tr[2], g_atoms.nil));
+
+        /* Exercise classify_slabs + direct-to-GPU async slab gather + shared event signaling under ASan/TSan. */
+        {
+            ErlNifEnv *ga_env = enif_alloc_env();
+            assert(ga_env != NULL);
+            DfmGpuDevice *mock_dev = (DfmGpuDevice *)enif_alloc_resource(DFM_GPU_CTX_TYPE, sizeof(DfmGpuDevice));
+            assert(mock_dev != NULL);
+            memset(mock_dev, 0, sizeof(*mock_dev));
+            assert(pthread_mutex_init(&mock_dev->retire_lock, NULL) == 0);
+            assert(pthread_mutex_init(&mock_dev->pool_lock, NULL) == 0);
+            assert(pthread_mutex_init(&mock_dev->stream_init_lock, NULL) == 0);
+            mock_dev->locks_initialized = 1;
+            ERL_NIF_TERM mock_dev_term = enif_make_resource(ga_env, mock_dev);
+            enif_release_resource(mock_dev);
+
+            ERL_NIF_TERM ev_res = nif_gpu_event_create(ga_env, 1, &mock_dev_term);
+            assert(enif_get_tuple(ga_env, ev_res, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
+            ERL_NIF_TERM ev_term = c_el[1];
+            ErlNifUInt64 ev_val0 = 99u;
+            assert(enif_get_uint64(ga_env, nif_gpu_event_value(ga_env, 1, &ev_term), &ev_val0) && ev_val0 == 0u);
+
+            ERL_NIF_TERM tbl_bin_t = 0, rows_bin_t = 0;
+            unsigned char *tb = enif_make_new_binary(ga_env, 4u, &tbl_bin_t);
+            unsigned char *rb = enif_make_new_binary(ga_env, 8u, &rows_bin_t);
+            uint32_t t0_id = 0u;
+            uint64_t t0_sr = slab_rows;
+            memcpy(tb, &t0_id, 4u);
+            memcpy(rb, &t0_sr, 8u);
+
+            ERL_NIF_TERM cls_argv[4] = { h_cached_p8, tbl_bin_t, s_idx, rows_bin_t };
+            ERL_NIF_TERM cls_res = nif_tiered_table_classify_slabs(ga_env, 4, cls_argv);
+            assert(enif_get_tuple(ga_env, cls_res, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
+            ErlNifBinary mask_b;
+            assert(enif_inspect_binary(ga_env, c_el[1], &mask_b) && mask_b.size == 5u);
+            assert(mask_b.data[1] == 1u && mask_b.data[4] == 1u); /* OOB sentinels classified resident */
+
+            /* Allocate 3 page-aligned mock unified DfmGpuBufs for table 0 (w, s, b). */
+            const size_t w_sz = 5u * (size_t)slab_rows * 32u;
+            const size_t sb_sz = 5u * (size_t)slab_rows * 2u;
+            void *w_mem = NULL, *s_mem = NULL, *b_mem = NULL;
+            assert(posix_memalign(&w_mem, 16384u, (w_sz + 16383u) & ~16383u) == 0);
+            assert(posix_memalign(&s_mem, 16384u, (sb_sz + 16383u) & ~16383u) == 0);
+            assert(posix_memalign(&b_mem, 16384u, (sb_sz + 16383u) & ~16383u) == 0);
+            memset(w_mem, 0, w_sz);
+            memset(s_mem, 0, sb_sz);
+            memset(b_mem, 0, sb_sz);
+
+            DfmGpuBacking bk_w = { .dev = mock_dev, .host_mem = w_mem, .alloc_bytes = (int64_t)w_sz, .origin = DFM_BACKING_OWNED, .writable = 1 };
+            DfmGpuBacking bk_s = { .dev = mock_dev, .host_mem = s_mem, .alloc_bytes = (int64_t)sb_sz, .origin = DFM_BACKING_OWNED, .writable = 1 };
+            DfmGpuBacking bk_b = { .dev = mock_dev, .host_mem = b_mem, .alloc_bytes = (int64_t)sb_sz, .origin = DFM_BACKING_OWNED, .writable = 1 };
+            atomic_init(&bk_w.refcount, 1);
+            atomic_init(&bk_s.refcount, 1);
+            atomic_init(&bk_b.refcount, 1);
+
+            DfmGpuBuf *gb_w = (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf));
+            DfmGpuBuf *gb_s = (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf));
+            DfmGpuBuf *gb_b = (DfmGpuBuf *)enif_alloc_resource(DFM_GPU_BUF_TYPE, sizeof(DfmGpuBuf));
+            assert(gb_w && gb_s && gb_b);
+            memset(gb_w, 0, sizeof(*gb_w));
+            memset(gb_s, 0, sizeof(*gb_s));
+            memset(gb_b, 0, sizeof(*gb_b));
+            gb_w->dev = mock_dev; gb_w->backing = &bk_w; gb_w->nbytes = (int64_t)w_sz;
+            gb_s->dev = mock_dev; gb_s->backing = &bk_s; gb_s->nbytes = (int64_t)sb_sz;
+            gb_b->dev = mock_dev; gb_b->backing = &bk_b; gb_b->nbytes = (int64_t)sb_sz;
+            ERL_NIF_TERM tw = enif_make_resource(ga_env, gb_w); enif_release_resource(gb_w);
+            ERL_NIF_TERM ts_t = enif_make_resource(ga_env, gb_s); enif_release_resource(gb_s);
+            ERL_NIF_TERM tb_t = enif_make_resource(ga_env, gb_b); enif_release_resource(gb_b);
+            ERL_NIF_TERM dst_tup = enif_make_tuple3(ga_env, tw, ts_t, tb_t);
+            ERL_NIF_TERM dst_list = enif_make_list_from_array(ga_env, &dst_tup, 1u);
+
+            ERL_NIF_TERM ga_argv[7] = {
+                h_uncached, tbl_bin_t, s_idx, rows_bin_t, dst_list, ev_term, enif_make_uint64(ga_env, 7u)
+            };
+            ERL_NIF_TERM ga_res = nif_tiered_table_gather_slabs_gpu_async(ga_env, 7, ga_argv);
+            assert(enif_get_tuple(ga_env, ga_res, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
+            ERL_NIF_TERM tk_term = c_el[1];
+            assert(enif_is_identical(nif_tiered_table_async_wait(ga_env, 1, &tk_term), g_atoms.ok));
+            assert(enif_is_identical(nif_tiered_table_async_done(ga_env, 1, &tk_term), g_atoms.true_atom));
+            ErlNifUInt64 ev_val1 = 0u;
+            assert(enif_get_uint64(ga_env, nif_gpu_event_value(ga_env, 1, &ev_term), &ev_val1) && ev_val1 == 7u);
+
+            /* Verify exact bitwise match against synchronous tiered_table_gather_slabs output. */
+            assert(enif_get_tuple(env, gs_u, &u_ar, &u_el) && u_ar == 2);
+            assert(enif_get_tuple(env, u_el[1], &u_ar, &u_tr) && u_ar == 3);
+            ErlNifBinary ref_w, ref_s, ref_b;
+            assert(enif_inspect_binary(env, u_tr[0], &ref_w));
+            assert(enif_inspect_binary(env, u_tr[1], &ref_s));
+            assert(enif_inspect_binary(env, u_tr[2], &ref_b));
+            assert(ref_w.size == w_sz && memcmp(w_mem, ref_w.data, w_sz) == 0);
+            assert(ref_s.size == sb_sz && memcmp(s_mem, ref_s.data, sb_sz) == 0);
+            assert(ref_b.size == sb_sz && memcmp(b_mem, ref_b.data, sb_sz) == 0);
+
+            /* Mark mock bufs deallocated before freeing ga_env so ticket dtor unpins backings cleanly. */
+            gb_w->deallocated = 1; gb_w->backing = NULL; gb_w->dev = NULL;
+            gb_s->deallocated = 1; gb_s->backing = NULL; gb_s->dev = NULL;
+            gb_b->deallocated = 1; gb_b->backing = NULL; gb_b->dev = NULL;
+            enif_free_env(ga_env);
+            assert(atomic_load_explicit(&bk_w.refcount, memory_order_acquire) == 1);
+            assert(atomic_load_explicit(&bk_s.refcount, memory_order_acquire) == 1);
+            assert(atomic_load_explicit(&bk_b.refcount, memory_order_acquire) == 1);
+            free(w_mem);
+            free(s_mem);
+            free(b_mem);
+        }
     }
 
     assert(enif_is_identical(nif_tiered_table_close(env, 1, &h_cached_s1), g_atoms.ok));
