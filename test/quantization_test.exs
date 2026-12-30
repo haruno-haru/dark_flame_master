@@ -185,7 +185,7 @@ defmodule DarkFlameMaster.QuantizationTest do
         assert_all_close(restored.scales, qw.scales, 0.0)
       end
 
-      assert_raise ArgumentError, ~r/bits must be 4 or 8/, fn ->
+      assert_raise ArgumentError, ~r/bits must be 3, 4, 6, or 8/, fn ->
         Quantization.new(packed, scales, biases, bits: 2, group_size: 64)
       end
 

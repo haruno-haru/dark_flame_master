@@ -1951,8 +1951,11 @@ static void build_valid_plan_for_kid(
             break;
         }
         case M4_FAM_GATHER_QMM_DEC: {
+            uint32_t bits = bm.aux1;
+            uint32_t gs = (bits == 4u) ? 64u : 64u;
+            uint64_t w_b = (uint64_t)4u * 16u * ((64u * bits) / 32u) * 4u;
             ins[0] = make_binding(0u, 0u, 128u, 4096u);
-            ins[1] = make_binding(1u, 0u, 2048u, 8192u);
+            ins[1] = make_binding(1u, 0u, w_b, 8192u);
             ins[2] = make_binding(2u, 0u, 128u, 4096u);
             ins[3] = make_binding(3u, 0u, 128u, 4096u);
             ins[4] = make_binding(4u, 0u, 8u, 4096u);
@@ -1964,7 +1967,7 @@ static void build_valid_plan_for_kid(
             cmds[0].grid[0] = 1u; cmds[0].grid[1] = 2u; cmds[0].grid[2] = 1u;
             cmds[0].tg[0] = 128u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
             cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 128u);
-            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 2048u);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, w_b);
             cmds[0].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 128u);
             cmds[0].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 128u);
             cmds[0].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, 8u);
@@ -1974,15 +1977,18 @@ static void build_valid_plan_for_kid(
             memset(&p, 0, sizeof(p));
             p.pairs = 2u; p.E = 4u; p.N = 16u; p.K = 64u; p.m_lhs = 1u; p.t_dim = 2u;
             p.has_bias = 1u; p.rhs_idx_is_s32 = 1u; p.lanes_per_row = 8u;
+            p.pad0 = (bits == 4u) ? 0u : gs;
             memcpy(cmds[0].params, &p, sizeof(p));
             break;
         }
         case M4_FAM_GATHER_QMM_GLU: {
+            uint32_t bits = bm.aux1;
+            uint64_t w_b = (uint64_t)4u * 8u * ((64u * bits) / 32u) * 4u;
             ins[0] = make_binding(0u, 0u, 256u, 4096u);
-            ins[1] = make_binding(1u, 0u, 1024u, 8192u);
+            ins[1] = make_binding(1u, 0u, w_b, 8192u);
             ins[2] = make_binding(2u, 0u, 64u, 4096u);
             ins[3] = make_binding(3u, 0u, 64u, 4096u);
-            ins[4] = make_binding(4u, 0u, 1024u, 8192u);
+            ins[4] = make_binding(4u, 0u, w_b, 8192u);
             ins[5] = make_binding(5u, 0u, 64u, 4096u);
             ins[6] = make_binding(6u, 0u, 64u, 4096u);
             ins[7] = make_binding(7u, 0u, 16u, 4096u);
@@ -1994,10 +2000,10 @@ static void build_valid_plan_for_kid(
             cmds[0].grid[0] = 1u; cmds[0].grid[1] = 4u; cmds[0].grid[2] = 1u;
             cmds[0].tg[0] = 128u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
             cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 256u);
-            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 1024u);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, w_b);
             cmds[0].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 64u);
             cmds[0].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 64u);
-            cmds[0].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, 1024u);
+            cmds[0].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, w_b);
             cmds[0].args[5] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 5u, 0u, 64u);
             cmds[0].args[6] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 6u, 0u, 64u);
             cmds[0].args[7] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 7u, 0u, 16u);
@@ -2006,12 +2012,15 @@ static void build_valid_plan_for_kid(
             memset(&p, 0, sizeof(p));
             p.M = 2u; p.K_top = 2u; p.E = 4u; p.N = 8u; p.K = 64u; p.w_rows = 8u;
             p.has_bias = 1u; p.is_paired = 1u; p.idx_is_s32 = 1u; p.lanes_per_row = 16u;
+            p.pad0 = (bits == 4u) ? 0u : 64u;
             memcpy(cmds[0].params, &p, sizeof(p));
             break;
         }
         case M4_FAM_GATHER_QMM_COMBINE: {
+            uint32_t bits = bm.aux1;
+            uint64_t w_b = (uint64_t)4u * 16u * ((64u * bits) / 32u) * 4u;
             ins[0] = make_binding(0u, 0u, 512u, 4096u);
-            ins[1] = make_binding(1u, 0u, 2048u, 8192u);
+            ins[1] = make_binding(1u, 0u, w_b, 8192u);
             ins[2] = make_binding(2u, 0u, 128u, 4096u);
             ins[3] = make_binding(3u, 0u, 128u, 4096u);
             ins[4] = make_binding(4u, 0u, 16u, 4096u);
@@ -2027,7 +2036,7 @@ static void build_valid_plan_for_kid(
             cmds[0].grid[0] = 2u; cmds[0].grid[1] = 2u; cmds[0].grid[2] = 1u;
             cmds[0].tg[0] = 128u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
             cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 512u);
-            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 2048u);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, w_b);
             cmds[0].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 128u);
             cmds[0].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 128u);
             cmds[0].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, 16u);
@@ -2038,20 +2047,24 @@ static void build_valid_plan_for_kid(
             M4GatherQmmCombineParams p;
             memset(&p, 0, sizeof(p));
             p.M = 2u; p.K_top = 2u; p.E = 4u; p.N = 16u; p.K = 64u;
-            p.has_bias = 1u; p.idx_is_s32 = 1u; p.w_dtype = 2u; p.res_dtype = bm.aux0;
+            p.has_bias = (bits == 4u) ? 1u : (1u | (1u << 1));
+            p.idx_is_s32 = 1u; p.w_dtype = 2u; p.res_dtype = bm.aux0;
             p.epilogue = 1u; p.lanes_per_row = 16u;
             memcpy(cmds[0].params, &p, sizeof(p));
             break;
         }
         case M4_FAM_GATHER_QMM_COMBINE_SHARED: {
+            uint32_t bits = bm.aux1;
+            uint64_t dw_b = (uint64_t)4u * 16u * ((64u * bits) / 32u) * 4u;
+            uint64_t shw_b = (uint64_t)16u * ((64u * 4u) / 32u) * 4u;
             ins[0] = make_binding(0u, 0u, 512u, 4096u);
-            ins[1] = make_binding(1u, 0u, 2048u, 8192u);
+            ins[1] = make_binding(1u, 0u, dw_b, 8192u);
             ins[2] = make_binding(2u, 0u, 128u, 4096u);
             ins[3] = make_binding(3u, 0u, 128u, 4096u);
             ins[4] = make_binding(4u, 0u, 16u, 4096u);
             ins[5] = make_binding(5u, 0u, 16u, 4096u);
             ins[6] = make_binding(6u, 0u, 256u, 4096u);
-            ins[7] = make_binding(7u, 0u, 512u, 4096u);
+            ins[7] = make_binding(7u, 0u, shw_b, 4096u);
             ins[8] = make_binding(8u, 0u, 32u, 4096u);
             ins[9] = make_binding(9u, 0u, 32u, 4096u);
             ins[10] = make_binding(10u, 0u, 4u, 4096u);
@@ -2067,13 +2080,13 @@ static void build_valid_plan_for_kid(
             cmds[0].grid[0] = 2u; cmds[0].grid[1] = 2u; cmds[0].grid[2] = 1u;
             cmds[0].tg[0] = 128u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
             cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 512u);
-            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 2048u);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, dw_b);
             cmds[0].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 128u);
             cmds[0].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, 128u);
             cmds[0].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, 16u);
             cmds[0].args[5] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 5u, 0u, 16u);
             cmds[0].args[6] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 6u, 0u, 256u);
-            cmds[0].args[7] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 7u, 0u, 512u);
+            cmds[0].args[7] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 7u, 0u, shw_b);
             cmds[0].args[8] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 8u, 0u, 32u);
             cmds[0].args[9] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 9u, 0u, 32u);
             cmds[0].args[10] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 10u, 0u, 4u);
@@ -2087,7 +2100,8 @@ static void build_valid_plan_for_kid(
             M4GatherQmmCombineSharedParams p;
             memset(&p, 0, sizeof(p));
             p.M = 2u; p.K_top = 2u; p.E = 4u; p.N = 16u; p.K = 64u; p.K_sh = 64u;
-            p.flags = 1u | 2u | 4u | (want_inpl ? 8u : 0u);
+            uint32_t extra_fl = (bits == 4u) ? 0u : ((1u << 5) | (1u << 7) | (1u << 9));
+            p.flags = 1u | 2u | 4u | (want_inpl ? 8u : 0u) | extra_fl;
             p.w_dtype = 2u; p.lanes_per_row = 16u;
             p.res_gate_flags = 2u | (1u << 2) | (bm.aux0 << 3) | (1u << 5);
             if (want_inpl) {
@@ -2102,8 +2116,10 @@ static void build_valid_plan_for_kid(
             uint32_t max_tiles = (pairs / bm_t) + E + 1u;
             uint64_t sp_b = (uint64_t)pairs * 4u, td_b = (uint64_t)max_tiles * 16u;
             uint16_t exp_kid = (bm.family == M4_FAM_MOE_ROUTE_PLAN) ? DFM_M4_K_GATHER_QMM_W4G64_EXPERT_BF16 : base_kid;
+            uint32_t bits = (bm.family == M4_FAM_MOE_ROUTE_PLAN) ? 4u : bm.aux1;
+            uint64_t w_b = (uint64_t)E * N * ((K * bits) / 32u) * 4u;
             ins[0] = make_binding(0u, 0u, 16u * K * 2u, 4096u);
-            ins[1] = make_binding(1u, 0u, E * N * (K / 8u) * 4u, 65536u);
+            ins[1] = make_binding(1u, 0u, w_b, 65536u);
             ins[2] = make_binding(2u, 0u, E * N * (K / 64u) * 2u, 4096u);
             ins[3] = make_binding(3u, 0u, E * N * (K / 64u) * 2u, 4096u);
             ins[4] = make_binding(4u, 0u, pairs * 4u, 4096u);
@@ -2132,7 +2148,7 @@ static void build_valid_plan_for_kid(
             cmds[1].grid[0] = max_tiles; cmds[1].grid[1] = 2u; cmds[1].grid[2] = 1u;
             cmds[1].tg[0] = 128u; cmds[1].tg[1] = 1u; cmds[1].tg[2] = 1u;
             cmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 16u * K * 2u);
-            cmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, E * N * (K / 8u) * 4u);
+            cmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, w_b);
             cmds[1].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, E * N * (K / 64u) * 2u);
             cmds[1].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, E * N * (K / 64u) * 2u);
             cmds[1].args[4] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_READ, 0u, 0u, sp_b);
@@ -2144,6 +2160,7 @@ static void build_valid_plan_for_kid(
             memset(&ep, 0, sizeof(ep));
             ep.pairs = pairs; ep.E = E; ep.N = N; ep.K = K; ep.m_lhs = 16u; ep.t_dim = 8u;
             ep.bm = bm_t; ep.max_tiles = max_tiles; ep.has_bias = 1u;
+            ep.pad0 = (bits == 4u) ? 0u : 64u;
             memcpy(cmds[1].params, &ep, sizeof(ep));
             break;
         }
@@ -2772,6 +2789,60 @@ static void build_valid_plan_for_kid(
             memcpy(cmds[1].params, &p, sizeof(p));
             break;
         }
+        case M4_FAM_QMM_W3_GEMV:
+        case M4_FAM_QMM_W6_GEMV:
+        case M4_FAM_QMM_W3_NAX:
+        case M4_FAM_QMM_W6_NAX: {
+            int is_gemv = (bm.family == M4_FAM_QMM_W3_GEMV || bm.family == M4_FAM_QMM_W6_GEMV);
+            uint32_t bits = (bm.family == M4_FAM_QMM_W3_GEMV || bm.family == M4_FAM_QMM_W3_NAX) ? 3u : 6u;
+            uint32_t M = is_gemv ? 2u : 64u;
+            uint32_t N = 64u, K = 64u, gs = 64u;
+            uint64_t x_b = (uint64_t)M * K * eb;
+            uint64_t w_b = (uint64_t)N * ((K * bits) / 32u) * 4u;
+            uint64_t s_b = (uint64_t)N * (K / gs) * eb;
+            uint64_t o_b = (uint64_t)M * N * eb;
+            ins[0] = make_binding(0u, 0u, x_b, 65536u);
+            ins[1] = make_binding(1u, 0u, w_b, 65536u);
+            ins[2] = make_binding(2u, 0u, s_b, 4096u);
+            ins[3] = make_binding(3u, 0u, s_b, 4096u);
+            ins[4] = make_binding(4u, 0u, o_b, 65536u);
+            outs[0] = want_inpl ? ins[4] : make_binding(10u, 0u, o_b, 65536u);
+            *out_num_in = 5u; *out_num_out = 1u; *out_ncmd = 1u;
+            cmds[0].kernel_id = base_kid;
+            cmds[0].kernel_inplace = want_inpl ? kid : 0xFFFFu;
+            cmds[0].nargs = 6u;
+            cmds[0].params_len = sizeof(M4QmmParams);
+            cmds[0].alias_a = want_inpl ? 4u : 0xFFu;
+            cmds[0].alias_b = want_inpl ? 5u : 0xFFu;
+            cmds[0].cmd_flags = want_inpl ? DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL : 0u;
+            if (is_gemv) {
+                cmds[0].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(N, 4u);
+                cmds[0].grid[1] = 1u;
+            } else {
+                cmds[0].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(N, bm.aux1);
+                cmds[0].grid[1] = (uint32_t)dfm_m4_ceil_div_u64(M, bm.aux0);
+            }
+            cmds[0].grid[2] = 1u;
+            cmds[0].tg[0] = 128u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
+            cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, x_b);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, w_b);
+            cmds[0].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, s_b);
+            cmds[0].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, s_b);
+            cmds[0].args[4] = want_inpl
+                ? make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 4u, 0u, o_b)
+                : make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+            cmds[0].args[5] = make_arg(
+                DFM_M4_SPACE_OUT,
+                want_inpl ? (DFM_M4_ARG_READ | DFM_M4_ARG_WRITE) : DFM_M4_ARG_WRITE,
+                0u, 0u, o_b
+            );
+            M4QmmParams p;
+            memset(&p, 0, sizeof(p));
+            p.M = M; p.N = N; p.K = K; p.group_size = gs; p.has_bias = 1u;
+            p.epilogue = want_inpl ? 1u : 0u;
+            memcpy(cmds[0].params, &p, sizeof(p));
+            break;
+        }
         case M4_FAM_QMM_MXFP4_GEMV:
         case M4_FAM_QMM_MXFP4_NAX:
         case M4_FAM_QMM_MXFP4_HW_F16: {
@@ -2990,7 +3061,9 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         memcpy(c->params + i * 4u, &w, sizeof(w));
     }
     if (m->family == M4_FAM_QMM_W4_GEMV || m->family == M4_FAM_QMM_W8_GEMV ||
+        m->family == M4_FAM_QMM_W3_GEMV || m->family == M4_FAM_QMM_W6_GEMV ||
         m->family == M4_FAM_QMM_W4_NAX || m->family == M4_FAM_QMM_W8_NAX ||
+        m->family == M4_FAM_QMM_W3_NAX || m->family == M4_FAM_QMM_W6_NAX ||
         m->family == M4_FAM_QMM_W4_STAGED64 || m->family == M4_FAM_QMM_W4_GEMV_G64 ||
         m->family == M4_FAM_QMM_W4_GEMV_G64X2 || m->family == M4_FAM_QMM_W4_GEMV_SHORTK8 ||
         m->family == M4_FAM_QMM_W4_GEMV_SHORTK16) {
@@ -3250,6 +3323,9 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.rhs_idx_is_s32 = rng_u32(2u);
         p.lhs_idx_is_s32 = rng_u32(2u);
         p.lanes_per_row = lpr_opts[rng_u32(3u)];
+        uint32_t gs_opts[3] = { 32u, 64u, 128u };
+        p.pad0 = (m->aux1 == 4u) ? 0u : gs_opts[rng_u32(3u)];
+        if (m->aux1 != 4u && p.pad0 == 128u) p.K = (1u + rng_u32(2u)) * 128u;
         c->tg[0] = rng_u32(2u) ? 128u : 64u;
         c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, c->tg[0] / p.lanes_per_row);
         c->grid[1] = p.pairs;
@@ -3271,6 +3347,9 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.idx_is_s32 = rng_u32(2u);
         p.flags = rng_u32(2u);
         p.lanes_per_row = lpr_opts[rng_u32(3u)];
+        uint32_t gs_opts[3] = { 32u, 64u, 128u };
+        p.pad0 = (m->aux1 == 4u) ? 0u : gs_opts[rng_u32(3u)];
+        if (m->aux1 != 4u && p.pad0 == 128u) p.K = (1u + rng_u32(2u)) * 128u;
         c->tg[0] = rng_u32(2u) ? 128u : 64u;
         c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, c->tg[0] / p.lanes_per_row);
         c->grid[1] = p.M * p.K_top;
@@ -3285,6 +3364,11 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.N = 1u + rng_u32(32u);
         p.K = (1u + rng_u32(4u)) * 64u;
         p.has_bias = rng_u32(2u);
+        if (m->aux1 != 4u) {
+            uint32_t gc = rng_u32(3u);
+            p.has_bias |= (gc << 1);
+            if (gc == 2u) p.K = (1u + rng_u32(2u)) * 128u;
+        }
         p.idx_is_s32 = rng_u32(2u);
         p.w_dtype = rng_u32(3u);
         p.res_dtype = rng_u32(3u);
@@ -3311,6 +3395,14 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.K_sh = (1u + rng_u32(4u)) * 64u;
         uint32_t has_hc = m->is_inplace ? 1u : rng_u32(2u);
         p.flags = rng_u32(2u) | (rng_u32(2u) << 1) | (rng_u32(2u) << 2) | (has_hc << 3);
+        if (m->aux1 != 4u) {
+            uint32_t rgc = rng_u32(3u);
+            uint32_t shbc = rng_u32(4u);
+            uint32_t shgc = rng_u32(3u);
+            p.flags |= (rgc << 5) | (shbc << 7) | (shgc << 9);
+            if (rgc == 2u) p.K = (1u + rng_u32(2u)) * 128u;
+            if (shgc == 2u) p.K_sh = (1u + rng_u32(2u)) * 128u;
+        }
         if (has_hc) {
             p.flags |= (rng_u32(2u) << 4);
             p.hc_G = 1u + rng_u32(8u);
@@ -3358,6 +3450,9 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.lhs_idx_is_s32 = rng_u32(2u);
         p.bm = (rng_u32(2u) == 0u) ? 16u : 32u;
         p.max_tiles = (p.pairs / p.bm) + p.E + 1u;
+        uint32_t gs_opts[3] = { 32u, 64u, 128u };
+        p.pad0 = (m->aux1 == 4u) ? 0u : gs_opts[rng_u32(3u)];
+        if (m->aux1 != 4u && p.pad0 == 128u) p.K = (1u + rng_u32(2u)) * 128u;
         c->tg[0] = 128u;
         c->grid[0] = p.max_tiles;
         c->grid[1] = (uint32_t)dfm_m4_ceil_div_u64(p.N, 64u);

@@ -235,12 +235,23 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
         case M4_FAM_GATHER_QMM_DEC: {
             M4GatherQmmDecParams p;
             memcpy(&p, cmd->params, sizeof(p));
+            uint32_t bits = meta->aux1;
+            uint32_t gs = (bits == 4u) ? 64u : p.pad0;
+            uint64_t w_align = (bits == 4u) ? 16u : 4u;
             if ((tg_total != 64u && tg_total != 128u) ||
                 (p.lanes_per_row != 8u && p.lanes_per_row != 16u && p.lanes_per_row != 32u) ||
-                p.pairs == 0u || p.E == 0u || p.N == 0u || p.K == 0u || (p.K % 64u) != 0u ||
+                p.pairs == 0u || p.E == 0u || p.N == 0u || p.K == 0u ||
                 p.m_lhs == 0u || p.x_mode > 2u || p.has_bias > 1u ||
-                p.rhs_idx_is_s32 > 1u || p.lhs_idx_is_s32 > 1u || p.pad0 != 0u) {
+                p.rhs_idx_is_s32 > 1u || p.lhs_idx_is_s32 > 1u) {
                 return DFM_M4_E_BOUNDS;
+            }
+            if (bits == 4u) {
+                if ((p.K % 64u) != 0u || p.pad0 != 0u) return DFM_M4_E_BOUNDS;
+            } else {
+                if ((gs != 32u && gs != 64u && gs != 128u) ||
+                    (p.K % 32u) != 0u || (p.K % gs) != 0u) {
+                    return DFM_M4_E_BOUNDS;
+                }
             }
             if (p.x_mode == 0u && p.t_dim == 0u) return DFM_M4_E_BOUNDS;
             uint64_t rows_per_tg = tg_total / (uint64_t)p.lanes_per_row;
@@ -250,15 +261,16 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
                 cmd->grid[0] != gx_need || cmd->grid[1] != p.pairs || cmd->grid[2] != 1u) {
                 return DFM_M4_E_BOUNDS;
             }
+            uint64_t k_words = ((uint64_t)p.K * (uint64_t)bits) / 32u;
             uint64_t x_req = 0u, w_req = 0u, s_req = 0u, rhs_req = 0u, out_req = 0u;
             uint64_t rhs_eb = p.rhs_idx_is_s32 ? 4u : 8u;
             if (!dfm_m4_mul3_u64(p.m_lhs, p.K, eb, &x_req) ||
-                !dfm_m4_mul4_u64(p.E, p.N, p.K / 8u, 4u, &w_req) ||
-                !dfm_m4_mul4_u64(p.E, p.N, p.K / 64u, eb, &s_req) ||
+                !dfm_m4_mul4_u64(p.E, p.N, k_words, 4u, &w_req) ||
+                !dfm_m4_mul4_u64(p.E, p.N, p.K / gs, eb, &s_req) ||
                 !dfm_m4_mul_u64(p.pairs, rhs_eb, &rhs_req) ||
                 !dfm_m4_mul3_u64(p.pairs, p.N, eb, &out_req) ||
                 !dfm_m4_need_buf(&rargs[0], x_req, eb) ||
-                !dfm_m4_need_buf(&rargs[1], w_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[1], w_req, w_align) ||
                 !dfm_m4_need_buf(&rargs[2], s_req, eb) ||
                 !dfm_m4_need_buf(&rargs[4], rhs_req, rhs_eb) ||
                 !dfm_m4_need_buf(&rargs[6], out_req, eb)) {
@@ -291,13 +303,24 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
         case M4_FAM_GATHER_QMM_GLU: {
             M4GatherQmmGluParams p;
             memcpy(&p, cmd->params, sizeof(p));
+            uint32_t bits = meta->aux1;
+            uint32_t gs = (bits == 4u) ? 64u : p.pad0;
+            uint64_t w_align = (bits == 4u) ? 16u : 4u;
             if ((tg_total != 64u && tg_total != 128u) ||
                 (p.lanes_per_row != 8u && p.lanes_per_row != 16u && p.lanes_per_row != 32u) ||
                 p.M == 0u || p.M > 8u || p.K_top == 0u || p.E == 0u || p.N == 0u ||
-                p.K == 0u || (p.K % 64u) != 0u || p.w_rows == 0u ||
+                p.K == 0u || p.w_rows == 0u ||
                 p.has_bias > 1u || p.is_paired > 1u || p.idx_is_s32 > 1u ||
-                (p.flags & ~3u) != 0u || p.pad0 != 0u) {
+                (p.flags & ~3u) != 0u) {
                 return DFM_M4_E_BOUNDS;
+            }
+            if (bits == 4u) {
+                if ((p.K % 64u) != 0u || p.pad0 != 0u) return DFM_M4_E_BOUNDS;
+            } else {
+                if ((gs != 32u && gs != 64u && gs != 128u) ||
+                    (p.K % 32u) != 0u || (p.K % gs) != 0u) {
+                    return DFM_M4_E_BOUNDS;
+                }
             }
             if (p.is_paired) {
                 if (p.w_rows != p.N || p.gate_off != 0u || p.up_off != 0u) return DFM_M4_E_BOUNDS;
@@ -317,15 +340,16 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
                 cmd->grid[0] != gx_need || cmd->grid[1] != pairs || cmd->grid[2] != 1u) {
                 return DFM_M4_E_BOUNDS;
             }
+            uint64_t k_words = ((uint64_t)p.K * (uint64_t)bits) / 32u;
             uint64_t x_req = 0u, gw_req = 0u, gs_req = 0u, idx_req = 0u, out_req = 0u;
             uint64_t idx_eb = p.idx_is_s32 ? 4u : 8u;
             if (!dfm_m4_mul3_u64(p.M, p.K, eb, &x_req) ||
-                !dfm_m4_mul4_u64(p.E, p.w_rows, p.K / 8u, 4u, &gw_req) ||
-                !dfm_m4_mul4_u64(p.E, p.w_rows, p.K / 64u, eb, &gs_req) ||
+                !dfm_m4_mul4_u64(p.E, p.w_rows, k_words, 4u, &gw_req) ||
+                !dfm_m4_mul4_u64(p.E, p.w_rows, p.K / gs, eb, &gs_req) ||
                 !dfm_m4_mul_u64(pairs, idx_eb, &idx_req) ||
                 !dfm_m4_mul3_u64(pairs, p.N, eb, &out_req) ||
                 !dfm_m4_need_buf(&rargs[0], x_req, eb) ||
-                !dfm_m4_need_buf(&rargs[1], gw_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[1], gw_req, w_align) ||
                 !dfm_m4_need_buf(&rargs[2], gs_req, eb) ||
                 !dfm_m4_need_buf(&rargs[7], idx_req, idx_eb) ||
                 !dfm_m4_need_buf(&rargs[8], out_req, eb)) {
@@ -342,7 +366,7 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
                 out_read_bytes[3] = gs_req;
             }
             if (p.is_paired) {
-                if (!dfm_m4_need_buf(&rargs[4], gw_req, 16u) ||
+                if (!dfm_m4_need_buf(&rargs[4], gw_req, w_align) ||
                     !dfm_m4_need_buf(&rargs[5], gs_req, eb)) {
                     return DFM_M4_E_BOUNDS;
                 }
@@ -362,6 +386,10 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
         case M4_FAM_GATHER_QMM_COMBINE: {
             M4GatherQmmCombineParams p;
             memcpy(&p, cmd->params, sizeof(p));
+            uint32_t bits = meta->aux1;
+            uint32_t gs = 64u;
+            uint32_t has_bias = p.has_bias & 1u;
+            uint64_t w_align = (bits == 4u) ? 16u : 4u;
             uint32_t rg_fl = p.res_gate_flags;
             uint32_t rg_mode = rg_fl & 3u;
             uint32_t rg_bcast = (rg_fl >> 2) & 1u;
@@ -370,10 +398,18 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
             if ((tg_total != 64u && tg_total != 128u) ||
                 (p.lanes_per_row != 8u && p.lanes_per_row != 16u && p.lanes_per_row != 32u) ||
                 p.M == 0u || p.M > 8u || p.K_top == 0u || p.E == 0u || p.N == 0u ||
-                p.K == 0u || (p.K % 64u) != 0u || p.has_bias > 1u || p.idx_is_s32 > 1u ||
+                p.K == 0u || p.idx_is_s32 > 1u ||
                 p.w_dtype > 2u || p.res_dtype > 2u || p.epilogue > 2u ||
                 (rg_fl & ~0x7Fu) != 0u || rg_mode > 2u) {
                 return DFM_M4_E_BOUNDS;
+            }
+            if (bits == 4u) {
+                if (p.has_bias > 1u || (p.K % 64u) != 0u) return DFM_M4_E_BOUNDS;
+            } else {
+                uint32_t gcode = (p.has_bias >> 1) & 3u;
+                if ((p.has_bias & ~7u) != 0u || gcode > 2u) return DFM_M4_E_BOUNDS;
+                gs = (gcode == 0u) ? 32u : ((gcode == 1u) ? 64u : 128u);
+                if ((p.K % 32u) != 0u || (p.K % gs) != 0u) return DFM_M4_E_BOUNDS;
             }
             if (rg_round_acc != 0u && p.epilogue == 0u) return DFM_M4_E_BOUNDS;
             if (rg_mode == 0u) {
@@ -399,18 +435,19 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
                 cmd->grid[0] != gx_need || cmd->grid[1] != p.M || cmd->grid[2] != 1u) {
                 return DFM_M4_E_BOUNDS;
             }
+            uint64_t k_words = ((uint64_t)p.K * (uint64_t)bits) / 32u;
             uint64_t idx_eb = p.idx_is_s32 ? 4u : 8u;
             uint64_t w_eb = (p.w_dtype == 2u) ? 4u : 2u;
             uint64_t r_eb = (p.res_dtype == 2u) ? 4u : 2u;
             uint64_t mid_req = 0u, dw_req = 0u, ds_req = 0u, idx_req = 0u, wr_req = 0u, out_req = 0u;
             if (!dfm_m4_mul3_u64(pairs, p.K, eb, &mid_req) ||
-                !dfm_m4_mul4_u64(p.E, p.N, p.K / 8u, 4u, &dw_req) ||
-                !dfm_m4_mul4_u64(p.E, p.N, p.K / 64u, eb, &ds_req) ||
+                !dfm_m4_mul4_u64(p.E, p.N, k_words, 4u, &dw_req) ||
+                !dfm_m4_mul4_u64(p.E, p.N, p.K / gs, eb, &ds_req) ||
                 !dfm_m4_mul_u64(pairs, idx_eb, &idx_req) ||
                 !dfm_m4_mul_u64(pairs, w_eb, &wr_req) ||
                 !dfm_m4_mul3_u64(p.M, p.N, eb, &out_req) ||
                 !dfm_m4_need_buf(&rargs[0], mid_req, eb) ||
-                !dfm_m4_need_buf(&rargs[1], dw_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[1], dw_req, w_align) ||
                 !dfm_m4_need_buf(&rargs[2], ds_req, eb) ||
                 !dfm_m4_need_buf(&rargs[4], idx_req, idx_eb) ||
                 !dfm_m4_need_buf(&rargs[5], wr_req, w_eb) ||
@@ -423,7 +460,7 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
             out_read_bytes[2] = ds_req;
             out_read_bytes[4] = idx_req;
             out_read_bytes[5] = wr_req;
-            if (p.has_bias) {
+            if (has_bias) {
                 if (!dfm_m4_need_buf(&rargs[3], ds_req, eb)) return DFM_M4_E_BOUNDS;
                 rmask |= (uint16_t)(1u << 3);
                 out_read_bytes[3] = ds_req;
@@ -459,6 +496,12 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
         case M4_FAM_GATHER_QMM_COMBINE_SHARED: {
             M4GatherQmmCombineSharedParams p;
             memcpy(&p, cmd->params, sizeof(p));
+            uint32_t bits = meta->aux1;
+            uint32_t gs = 64u;
+            uint32_t sh_bits = 4u;
+            uint32_t sh_gs = 64u;
+            uint64_t w_align = (bits == 4u) ? 16u : 4u;
+            uint64_t shw_align = (bits == 4u) ? 16u : 4u;
             uint32_t fl = p.flags;
             uint32_t has_bias = fl & 1u;
             uint32_t sh_has_bias = (fl >> 1) & 1u;
@@ -472,10 +515,29 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
             if ((tg_total != 64u && tg_total != 128u) ||
                 (p.lanes_per_row != 8u && p.lanes_per_row != 16u && p.lanes_per_row != 32u) ||
                 p.M == 0u || p.M > 8u || p.K_top == 0u || p.E == 0u || p.N == 0u ||
-                p.K == 0u || (p.K % 64u) != 0u || p.K_sh == 0u || (p.K_sh % 64u) != 0u ||
-                (fl & ~0x1Fu) != 0u || p.w_dtype > 2u ||
+                p.K == 0u || p.K_sh == 0u ||
+                p.w_dtype > 2u ||
                 (rg_fl & ~0x7Fu) != 0u || rg_mode > 2u) {
                 return DFM_M4_E_BOUNDS;
+            }
+            if (bits == 4u) {
+                if ((fl & ~0x1Fu) != 0u || (p.K % 64u) != 0u || (p.K_sh % 64u) != 0u) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            } else {
+                uint32_t r_gcode = (fl >> 5) & 3u;
+                uint32_t sh_bcode = (fl >> 7) & 3u;
+                uint32_t sh_gcode = (fl >> 9) & 3u;
+                if ((fl & ~0x7FFu) != 0u || r_gcode > 2u || sh_gcode > 2u) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                gs = (r_gcode == 0u) ? 32u : ((r_gcode == 1u) ? 64u : 128u);
+                sh_bits = (sh_bcode == 0u) ? 3u : ((sh_bcode == 1u) ? 4u : ((sh_bcode == 2u) ? 6u : 8u));
+                sh_gs = (sh_gcode == 0u) ? 32u : ((sh_gcode == 1u) ? 64u : 128u);
+                if ((p.K % 32u) != 0u || (p.K % gs) != 0u ||
+                    (p.K_sh % 32u) != 0u || (p.K_sh % sh_gs) != 0u) {
+                    return DFM_M4_E_BOUNDS;
+                }
             }
             if (rg_mode == 0u) {
                 if ((rg_fl & 0x3Fu) != 0u) return DFM_M4_E_BOUNDS;
@@ -517,6 +579,8 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
                 cmd->grid[0] != gx_need || cmd->grid[1] != p.M || cmd->grid[2] != 1u) {
                 return DFM_M4_E_BOUNDS;
             }
+            uint64_t k_words = ((uint64_t)p.K * (uint64_t)bits) / 32u;
+            uint64_t sh_k_words = ((uint64_t)p.K_sh * (uint64_t)sh_bits) / 32u;
             uint64_t idx_eb = idx_is_s32 ? 4u : 8u;
             uint64_t w_eb = (p.w_dtype == 2u) ? 4u : 2u;
             uint64_t mid_req = 0u, dw_req = 0u, ds_req = 0u, idx_req = 0u, wr_req = 0u;
@@ -526,20 +590,20 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
                 : dfm_m4_mul3_u64(p.M, p.N, eb, &out_req);
             if (!out_ok ||
                 !dfm_m4_mul3_u64(pairs, p.K, eb, &mid_req) ||
-                !dfm_m4_mul4_u64(p.E, p.N, p.K / 8u, 4u, &dw_req) ||
-                !dfm_m4_mul4_u64(p.E, p.N, p.K / 64u, eb, &ds_req) ||
+                !dfm_m4_mul4_u64(p.E, p.N, k_words, 4u, &dw_req) ||
+                !dfm_m4_mul4_u64(p.E, p.N, p.K / gs, eb, &ds_req) ||
                 !dfm_m4_mul_u64(pairs, idx_eb, &idx_req) ||
                 !dfm_m4_mul_u64(pairs, w_eb, &wr_req) ||
                 !dfm_m4_mul3_u64(p.M, p.K_sh, eb, &shx_req) ||
-                !dfm_m4_mul3_u64(p.N, p.K_sh / 8u, 4u, &shw_req) ||
-                !dfm_m4_mul3_u64(p.N, p.K_sh / 64u, eb, &shs_req) ||
+                !dfm_m4_mul3_u64(p.N, sh_k_words, 4u, &shw_req) ||
+                !dfm_m4_mul3_u64(p.N, p.K_sh / sh_gs, eb, &shs_req) ||
                 !dfm_m4_need_buf(&rargs[0], mid_req, eb) ||
-                !dfm_m4_need_buf(&rargs[1], dw_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[1], dw_req, w_align) ||
                 !dfm_m4_need_buf(&rargs[2], ds_req, eb) ||
                 !dfm_m4_need_buf(&rargs[4], idx_req, idx_eb) ||
                 !dfm_m4_need_buf(&rargs[5], wr_req, w_eb) ||
                 !dfm_m4_need_buf(&rargs[6], shx_req, eb) ||
-                !dfm_m4_need_buf(&rargs[7], shw_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[7], shw_req, shw_align) ||
                 !dfm_m4_need_buf(&rargs[8], shs_req, eb) ||
                 !dfm_m4_need_buf(&rargs[13], out_req, eb)) {
                 return DFM_M4_E_BOUNDS;
@@ -632,13 +696,24 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
         case M4_FAM_GATHER_QMM_EXPERT: {
             M4GatherQmmExpertParams p;
             memcpy(&p, cmd->params, sizeof(p));
+            uint32_t bits = meta->aux1;
+            uint32_t gs = (bits == 4u) ? 64u : p.pad0;
+            uint64_t w_align = (bits == 4u) ? 16u : 4u;
             if (tg_total != 128u || p.pairs == 0u || p.pairs > (uint32_t)INT32_MAX ||
                 p.E == 0u || p.E > 1024u || p.N == 0u ||
-                p.K == 0u || p.K > (uint32_t)INT32_MAX || (p.K % 64u) != 0u ||
+                p.K == 0u || p.K > (uint32_t)INT32_MAX ||
                 p.m_lhs == 0u || p.x_mode > 2u ||
                 p.has_bias > 1u || p.lhs_idx_is_s32 > 1u || (p.bm != 16u && p.bm != 32u) ||
-                p.max_tiles == 0u || p.pad0 != 0u) {
+                p.max_tiles == 0u) {
                 return DFM_M4_E_BOUNDS;
+            }
+            if (bits == 4u) {
+                if ((p.K % 64u) != 0u || p.pad0 != 0u) return DFM_M4_E_BOUNDS;
+            } else {
+                if ((gs != 32u && gs != 64u && gs != 128u) ||
+                    (p.K % 32u) != 0u || (p.K % gs) != 0u) {
+                    return DFM_M4_E_BOUNDS;
+                }
             }
             uint64_t expected_max_tiles = (uint64_t)(p.pairs / p.bm) + (uint64_t)p.E + 1u;
             if (expected_max_tiles > UINT32_MAX || p.max_tiles != expected_max_tiles) {
@@ -651,15 +726,16 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
                 cmd->grid[0] != p.max_tiles || cmd->grid[1] != gy_need || cmd->grid[2] != 1u) {
                 return DFM_M4_E_BOUNDS;
             }
+            uint64_t k_words = ((uint64_t)p.K * (uint64_t)bits) / 32u;
             uint64_t x_req = 0u, w_req = 0u, s_req = 0u, sp_req = 0u, td_req = 0u, out_req = 0u;
             if (!dfm_m4_mul3_u64(p.m_lhs, p.K, eb, &x_req) ||
-                !dfm_m4_mul4_u64(p.E, p.N, p.K / 8u, 4u, &w_req) ||
-                !dfm_m4_mul4_u64(p.E, p.N, p.K / 64u, eb, &s_req) ||
+                !dfm_m4_mul4_u64(p.E, p.N, k_words, 4u, &w_req) ||
+                !dfm_m4_mul4_u64(p.E, p.N, p.K / gs, eb, &s_req) ||
                 !dfm_m4_mul_u64(p.pairs, 4u, &sp_req) ||
                 !dfm_m4_mul_u64(p.max_tiles, 16u, &td_req) ||
                 !dfm_m4_mul3_u64(p.pairs, p.N, eb, &out_req) ||
                 !dfm_m4_need_buf(&rargs[0], x_req, eb) ||
-                !dfm_m4_need_buf(&rargs[1], w_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[1], w_req, w_align) ||
                 !dfm_m4_need_buf(&rargs[2], s_req, eb) ||
                 !dfm_m4_need_buf(&rargs[4], sp_req, 4u) ||
                 !dfm_m4_need_buf(&rargs[5], td_req, 16u) ||

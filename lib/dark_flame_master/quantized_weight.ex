@@ -1,10 +1,11 @@
 defmodule DarkFlameMaster.QuantizedWeight do
   @moduledoc """
-  Container representing a group-wise quantized weight tensor (`W4A16` or `W8A16`).
+  Container representing a group-wise quantized weight tensor (`W3`, `W4`, `W6`, or `W8`).
 
   Stores packed `u32` quantized weights along the last (`in_features`) dimension in LSB-first
-  order (8x 4-bit nibbles or 4x 8-bit bytes per `u32` word), paired with per-group `scales`
-  and optional `biases` (`nil` for `:symmetric` mode).
+  bitstream order (3-bit: 8 weights per 3 bytes / 3 words per 32 weights; 4-bit: 8 nibbles
+  per word; 6-bit: 4 weights per 3 bytes / 6 words per 32 weights; 8-bit: 4 bytes per word),
+  paired with per-group `scales` and optional `biases` (`nil` for `:symmetric` / `:mxfp4`).
 
   This layout matches MLX / EMLX affine group-wise quantization (`w = q * scale + bias`)
   directly, allowing zero-conversion interoperability with pre-packed checkpoints while
@@ -15,7 +16,7 @@ defmodule DarkFlameMaster.QuantizedWeight do
   @enforce_keys [:packed, :scales, :shape, :bits, :group_size, :mode, :type]
   defstruct [:packed, :scales, :biases, :shape, :bits, :group_size, :mode, :type]
 
-  @type bits :: 4 | 8
+  @type bits :: 3 | 4 | 6 | 8
   @type group_size :: 32 | 64 | 128
   @type mode :: :affine | :symmetric | :mxfp4
 

@@ -837,6 +837,52 @@ static inline float4 dfm_unpack_w8_4(uint w, float sub_bias) {
     ) - sub_bias;
 }
 
+static inline float4 dfm_unpack_w3_lo4(uint v) {
+    return float4(
+        float(v & 7u),
+        float((v >> 3) & 7u),
+        float((v >> 6) & 7u),
+        float((v >> 9) & 7u)
+    );
+}
+
+static inline float4 dfm_unpack_w3_hi4(uint v) {
+    return float4(
+        float((v >> 12) & 7u),
+        float((v >> 15) & 7u),
+        float((v >> 18) & 7u),
+        float((v >> 21) & 7u)
+    );
+}
+
+static inline float4 dfm_unpack_w6_4(uint v) {
+    return float4(
+        float(v & 0x3Fu),
+        float((v >> 6) & 0x3Fu),
+        float((v >> 12) & 0x3Fu),
+        float((v >> 18) & 0x3Fu)
+    );
+}
+
+static inline void dfm_split_3words_to_4x24(
+    uint w0,
+    uint w1,
+    uint w2,
+    thread uint &v0,
+    thread uint &v1,
+    thread uint &v2,
+    thread uint &v3
+) {
+    v0 = w0;
+    v1 = (w0 >> 24) | (w1 << 8);
+    v2 = (w1 >> 16) | (w2 << 16);
+    v3 = w2 >> 8;
+}
+
+static inline uint dfm_decode_gsize_code(uint code) {
+    return (code == 0u) ? 32u : ((code == 1u) ? 64u : 128u);
+}
+
 static inline uint dfm_qg_shift_w4(uint group_size) {
     return (group_size == 32u) ? 0u : ((group_size == 64u) ? 1u : 2u);
 }

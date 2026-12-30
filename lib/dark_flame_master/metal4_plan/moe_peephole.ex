@@ -100,25 +100,47 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
   end
 
   defp eligible_moe_glu_gather?(q, fctx) do
+    bits = Map.get(q, :bits, 4)
+    gs = Map.get(q, :group_size, 64)
     allow_mid_batch_glu? = moe_expert_glu_enabled?()
 
-    m_ok? =
-      if SymDim.static_int?(q.m_lhs) do
-        q.m_lhs >= 1 and
-          (q.m_lhs <= 8 or
-             (allow_mid_batch_glu? and SymDim.static_int?(q.e) and q.e <= 1024))
-      else
-        allow_mid_batch_glu? and SymDim.static_int?(q.e) and q.e <= 1024
+    {bits_ok?, m_ok?, k_ok?} =
+      case bits do
+        4 ->
+          m_ok =
+            if SymDim.static_int?(q.m_lhs) do
+              q.m_lhs >= 1 and
+                (q.m_lhs <= 8 or
+                   (allow_mid_batch_glu? and SymDim.static_int?(q.e) and q.e <= 1024))
+            else
+              allow_mid_batch_glu? and SymDim.static_int?(q.e) and q.e <= 1024
+            end
+
+          {gs == 64, m_ok, SymDim.static_int?(q.k) and q.k > 0 and rem(q.k, 64) == 0}
+
+        3 ->
+          m_ok =
+            SymDim.static_int?(q.m_lhs) and q.m_lhs >= 1 and q.m_lhs <= 8 and
+              SymDim.static_int?(q.t_dim) and q.m_lhs * q.t_dim <= 256
+
+          k_ok =
+            SymDim.static_int?(q.k) and q.k > 0 and rem(q.k, 32) == 0 and rem(q.k, gs) == 0
+
+          {gs in [32, 64, 128], m_ok, k_ok}
+
+        _ ->
+          {false, false, false}
       end
 
-    q.x_mode == :broadcast_t and
+    bits_ok? and
+      q.x_mode == :broadcast_t and
       q.type in [{:bf, 16}, {:f, 16}] and
       m_ok? and
       SymDim.static_int?(q.t_dim) and q.t_dim >= 1 and
       q.pairs == SymDim.mul(q.m_lhs, q.t_dim) and
       SymDim.static_int?(q.e) and q.e > 0 and
       SymDim.static_int?(q.n) and q.n > 0 and
-      SymDim.static_int?(q.k) and q.k > 0 and rem(q.k, 64) == 0 and
+      k_ok? and
       Peephole.scratch_single_use?(q.out_id, fctx)
   end
 
@@ -145,6 +167,8 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
          %{
            id: q.id,
            type: q.type,
+           bits: Map.get(q, :bits, 4),
+           group_size: Map.get(q, :group_size, 64),
            x_id: q.x_id,
            gate_w_id: q.w_id,
            gate_s_id: q.s_id,
@@ -294,6 +318,9 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
          true <- g_idx < c_idx and u_idx < c_idx,
          true <- not MapSet.member?(drop, g_idx) and not MapSet.member?(drop, u_idx),
          true <- gq.type == dtype and uq.type == dtype,
+         true <-
+           Map.get(gq, :bits, 4) == Map.get(uq, :bits, 4) and
+             Map.get(gq, :group_size, 64) == Map.get(uq, :group_size, 64),
          true <- gq.has_bias? == uq.has_bias? and gq.rhs_idx_is_s32? == uq.rhs_idx_is_s32?,
          true <- gq.e == uq.e and gq.n == uq.n and gq.k == uq.k,
          true <- gq.m_lhs == uq.m_lhs and gq.t_dim == uq.t_dim and gq.pairs == uq.pairs,
@@ -321,6 +348,8 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
          %{
            id: gq.id,
            type: gq.type,
+           bits: Map.get(gq, :bits, 4),
+           group_size: Map.get(gq, :group_size, 64),
            x_id: gq.x_id,
            gate_w_id: gq.w_id,
            gate_s_id: gq.s_id,
@@ -360,10 +389,17 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
       |> Enum.with_index()
       |> Enum.reduce(%{}, fn
         {{:gather_qmm, q}, idx}, acc ->
-          if q.x_mode == :per_pair and q.type in [{:bf, 16}, {:f, 16}] and
+          bits = Map.get(q, :bits, 4)
+          gs = Map.get(q, :group_size, 64)
+
+          bits_k_ok? =
+            (bits == 4 and gs == 64 and SymDim.static_int?(q.k) and q.k > 0 and rem(q.k, 64) == 0) or
+              (bits == 3 and gs in [32, 64, 128] and SymDim.static_int?(q.k) and q.k > 0 and
+                 rem(q.k, 32) == 0 and rem(q.k, gs) == 0)
+
+          if bits_k_ok? and q.x_mode == :per_pair and q.type in [{:bf, 16}, {:f, 16}] and
                SymDim.static_int?(q.e) and q.e > 0 and
                SymDim.static_int?(q.n) and q.n > 0 and
-               SymDim.static_int?(q.k) and q.k > 0 and rem(q.k, 64) == 0 and
                SymDim.static_int?(q.pairs) and q.pairs > 0 and
                SymDim.static_eq?(q.m_lhs, q.pairs) and
                Peephole.scratch_single_use?(q.out_id, fctx) do
@@ -415,6 +451,8 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
                 {:gather_qmm_combine,
                  %{
                    type: dq.type,
+                   bits: Map.get(dq, :bits, 4),
+                   group_size: Map.get(dq, :group_size, 64),
                    mid_id: dq.x_id,
                    w_id: dq.w_id,
                    s_id: dq.s_id,
@@ -475,12 +513,13 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
         |> Enum.with_index()
         |> Enum.reduce(%{}, fn
           {{:qmm, q}, idx}, acc ->
-            if q.type in [{:bf, 16}, {:f, 16}] and q.bits == 4 and q.group_size == 64 and
+            if q.type in [{:bf, 16}, {:f, 16}] and q.bits in [3, 4, 6, 8] and
+                 q.group_size in [32, 64, 128] and
                  is_nil(q.res_id) and
                  SymDim.static_int?(q.m) and q.m >= 1 and q.m <= 8 and
                  SymDim.static_int?(q.n) and q.n > 0 and
-                 SymDim.static_int?(q.k) and q.k >= 64 and rem(q.k, 64) == 0 and
-                 Peephole.aligned16_static?(q.w_id, fctx.aliases) and
+                 SymDim.static_int?(q.k) and q.k >= 32 and
+                 rem(q.k, 32) == 0 and rem(q.k, q.group_size) == 0 and
                  Peephole.scratch_single_use?(q.out_id, fctx) do
               Map.put(acc, q.out_id, {idx, q})
             else
@@ -500,10 +539,15 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
           |> Enum.reduce({[], MapSet.new()}, fn
             {{:gather_qmm_combine, c} = op, c_idx}, {acc, drop} when c.res_id != nil ->
               {res_root, res_off} = Lower.resolve_alias_chain(c.res_id, fctx.aliases)
+              c_bits = Map.get(c, :bits, 4)
 
               with true <- SymDim.static_eq?(res_off, 0),
                    {p_idx, q} <- Map.get(sh_qmms, res_root),
                    true <- p_idx < c_idx and not MapSet.member?(drop, p_idx),
+                   true <-
+                     (c_bits == 4 and q.bits == 4 and q.group_size == 64 and
+                        rem(q.k, 64) == 0 and Peephole.aligned16_static?(q.w_id, fctx.aliases)) or
+                       c_bits == 3,
                    true <- q.type == c.type and c.res_type == c.type,
                    true <- SymDim.static_eq?(q.m, c.m) and SymDim.static_eq?(q.n, c.n),
                    sh_reads <- Enum.reject([q.x_id, q.w_id, q.s_id, q.b_id], &is_nil/1),
@@ -526,6 +570,10 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
                   {:gather_qmm_combine_shared,
                    %{
                      type: c.type,
+                     bits: c_bits,
+                     group_size: Map.get(c, :group_size, 64),
+                     sh_bits: q.bits,
+                     sh_group_size: q.group_size,
                      mid_id: c.mid_id,
                      w_id: c.w_id,
                      s_id: c.s_id,
@@ -801,7 +849,11 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
                  if(q.x_mode == :broadcast_t, do: q.t_dim, else: nil)}
 
               {:gather_qmm_glu, g} ->
-                {:ok, g.id, g.rhs_idx_id, g.idx_is_s32?, g.e, g.pairs, g.k_top}
+                if Map.get(g, :bits, 4) == 4 do
+                  {:ok, g.id, g.rhs_idx_id, g.idx_is_s32?, g.e, g.pairs, g.k_top}
+                else
+                  :none
+                end
 
               _ ->
                 :none

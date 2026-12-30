@@ -157,7 +157,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
             }}
          ]}
 
-      st.bits in [4, 8] and st.group_size in [32, 64, 128] and
+      st.bits in [3, 4, 6, 8] and st.group_size in [32, 64, 128] and
         st.mode in [:affine, :symmetric] and
         st.type in @float_types and st.x_type == st.type and st.scale_type == st.type ->
         {:ops,
@@ -201,7 +201,7 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
             }}
          ]}
 
-      st.bits in [4, 8] and st.group_size in [32, 64, 128] and
+      st.bits in [3, 4, 6, 8] and st.group_size in [32, 64, 128] and
         st.mode in [:affine, :symmetric] and st.type in @float_types ->
         {:ops,
          [
@@ -226,7 +226,11 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   end
 
   defp lower_stage({:gather_quant_matmul, st}, _all_nodes, _aliases, _input_slots) do
-    if st.bits == 4 and st.group_size == 64 and
+    bits_gs_ok? =
+      (st.bits == 4 and st.group_size == 64) or
+        (st.bits in [3, 6] and st.group_size in [32, 64, 128])
+
+    if bits_gs_ok? and
          st.mode in [:affine, :symmetric] and
          st.type in [{:bf, 16}, {:f, 16}] and
          st.x_type == st.type and st.scale_type == st.type and
@@ -246,6 +250,8 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
             lhs_idx_id: st.lhs_indices,
             out_id: st.out_node,
             type: st.type,
+            bits: st.bits,
+            group_size: st.group_size,
             has_bias?: st.mode == :affine,
             rhs_idx_is_s32?: st.rhs_idx_type == {:s, 32},
             lhs_idx_is_s32?: st.lhs_idx_type == {:s, 32},

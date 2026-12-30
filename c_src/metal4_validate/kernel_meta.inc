@@ -7,8 +7,12 @@ typedef enum {
     M4_FAM_UNKNOWN = 0,
     M4_FAM_QMM_W4_GEMV,
     M4_FAM_QMM_W8_GEMV,
+    M4_FAM_QMM_W3_GEMV,
+    M4_FAM_QMM_W6_GEMV,
     M4_FAM_QMM_W4_NAX,
     M4_FAM_QMM_W8_NAX,
+    M4_FAM_QMM_W3_NAX,
+    M4_FAM_QMM_W6_NAX,
     M4_FAM_QMM_W4_STAGED64,
     M4_FAM_QMM_W4_GEMV_G64,
     M4_FAM_QMM_W4_GEMV_G64X2,
@@ -576,6 +580,7 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.params_len = sizeof(M4GatherQmmDecParams);
             m.elem_bytes = 2u;
             m.write_mask = (uint16_t)(1u << 6);
+            m.aux1 = 4u;
             return m;
         case DFM_M4_K_GATHER_QMM_W4G64_GLU_BF16:
         case DFM_M4_K_GATHER_QMM_W4G64_GLU_F16:
@@ -584,6 +589,7 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.params_len = sizeof(M4GatherQmmGluParams);
             m.elem_bytes = 2u;
             m.write_mask = (uint16_t)(1u << 8);
+            m.aux1 = 4u;
             return m;
         case DFM_M4_K_GATHER_QMM_W4G64_COMBINE_BF16:
         case DFM_M4_K_GATHER_QMM_W4G64_COMBINE_BF16_INPLACE:
@@ -599,6 +605,7 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.alias_b = 7u;
             m.write_mask = (uint16_t)(1u << 7);
             m.aux0 = (uint16_t)((kid - DFM_M4_K_GATHER_QMM_W4G64_COMBINE_BF16) / 2u); /* 0:bf16, 1:f16 */
+            m.aux1 = 4u;
             return m;
         case DFM_M4_K_GATHER_QMM_W4G64_COMBINE_SHARED_BF16:
         case DFM_M4_K_GATHER_QMM_W4G64_COMBINE_SHARED_BF16_INPLACE:
@@ -614,6 +621,7 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.alias_b = 13u;
             m.write_mask = (uint16_t)(1u << 13);
             m.aux0 = (uint16_t)((kid - DFM_M4_K_GATHER_QMM_W4G64_COMBINE_SHARED_BF16) / 2u); /* 0:bf16, 1:f16 */
+            m.aux1 = 4u;
             return m;
         case DFM_M4_K_MOE_ROUTE_PLAN:
             m.family = M4_FAM_MOE_ROUTE_PLAN;
@@ -629,6 +637,7 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.params_len = sizeof(M4GatherQmmExpertParams);
             m.elem_bytes = 2u;
             m.write_mask = (uint16_t)(1u << 8);
+            m.aux1 = 4u;
             return m;
         case DFM_M4_K_GATHER_QMM_W4G64_EXPERT_GLU_BF16:
         case DFM_M4_K_GATHER_QMM_W4G64_EXPERT_GLU_F16:
@@ -921,6 +930,124 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.aux1 = 128u;
             return m;
         }
+        case DFM_M4_K_QMM_W3_GEMV_BF16:
+        case DFM_M4_K_QMM_W3_GEMV_BF16_INPLACE:
+        case DFM_M4_K_QMM_W3_GEMV_F16:
+        case DFM_M4_K_QMM_W3_GEMV_F16_INPLACE:
+        case DFM_M4_K_QMM_W3_GEMV_F32:
+        case DFM_M4_K_QMM_W3_GEMV_F32_INPLACE:
+        case DFM_M4_K_QMM_W6_GEMV_BF16:
+        case DFM_M4_K_QMM_W6_GEMV_BF16_INPLACE:
+        case DFM_M4_K_QMM_W6_GEMV_F16:
+        case DFM_M4_K_QMM_W6_GEMV_F16_INPLACE:
+        case DFM_M4_K_QMM_W6_GEMV_F32:
+        case DFM_M4_K_QMM_W6_GEMV_F32_INPLACE: {
+            int is_w6 = (kid >= DFM_M4_K_QMM_W6_GEMV_BF16);
+            uint16_t base = is_w6 ? DFM_M4_K_QMM_W6_GEMV_BF16 : DFM_M4_K_QMM_W3_GEMV_BF16;
+            uint16_t off = (uint16_t)(kid - base);
+            m.family = is_w6 ? M4_FAM_QMM_W6_GEMV : M4_FAM_QMM_W3_GEMV;
+            m.nargs = 6u;
+            m.params_len = sizeof(M4QmmParams);
+            m.elem_bytes = (off >= 4u) ? 4u : 2u;
+            m.is_inplace = (uint8_t)(off & 1u);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : (uint16_t)(kid + 1u);
+            m.alias_a = 4u;
+            m.alias_b = 5u;
+            m.write_mask = (uint16_t)(1u << 5);
+            m.aux0 = 4u;
+            return m;
+        }
+        case DFM_M4_K_QMM_W3_NAX_BF16:
+        case DFM_M4_K_QMM_W3_NAX_BF16_INPLACE:
+        case DFM_M4_K_QMM_W3_NAX_F16:
+        case DFM_M4_K_QMM_W3_NAX_F16_INPLACE:
+        case DFM_M4_K_QMM_W3_NAX_F32:
+        case DFM_M4_K_QMM_W3_NAX_F32_INPLACE:
+        case DFM_M4_K_QMM_W6_NAX_BF16:
+        case DFM_M4_K_QMM_W6_NAX_BF16_INPLACE:
+        case DFM_M4_K_QMM_W6_NAX_F16:
+        case DFM_M4_K_QMM_W6_NAX_F16_INPLACE:
+        case DFM_M4_K_QMM_W6_NAX_F32:
+        case DFM_M4_K_QMM_W6_NAX_F32_INPLACE: {
+            int is_w6 = (kid >= DFM_M4_K_QMM_W6_NAX_BF16);
+            uint16_t base = is_w6 ? DFM_M4_K_QMM_W6_NAX_BF16 : DFM_M4_K_QMM_W3_NAX_BF16;
+            uint16_t off = (uint16_t)(kid - base);
+            m.family = is_w6 ? M4_FAM_QMM_W6_NAX : M4_FAM_QMM_W3_NAX;
+            m.nargs = 6u;
+            m.params_len = sizeof(M4QmmParams);
+            m.elem_bytes = (off >= 4u) ? 4u : 2u;
+            m.is_inplace = (uint8_t)(off & 1u);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : (uint16_t)(kid + 1u);
+            m.alias_a = 4u;
+            m.alias_b = 5u;
+            m.write_mask = (uint16_t)(1u << 5);
+            m.aux0 = (off >= 4u) ? 32u : 64u;
+            m.aux1 = 64u;
+            return m;
+        }
+        case DFM_M4_K_GATHER_QMM_W3_DEC_BF16:
+        case DFM_M4_K_GATHER_QMM_W3_DEC_F16:
+        case DFM_M4_K_GATHER_QMM_W6_DEC_BF16:
+        case DFM_M4_K_GATHER_QMM_W6_DEC_F16:
+            m.family = M4_FAM_GATHER_QMM_DEC;
+            m.nargs = 7u;
+            m.params_len = sizeof(M4GatherQmmDecParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 6);
+            m.aux1 = (kid >= DFM_M4_K_GATHER_QMM_W6_DEC_BF16) ? 6u : 3u;
+            return m;
+        case DFM_M4_K_GATHER_QMM_W3_GLU_BF16:
+        case DFM_M4_K_GATHER_QMM_W3_GLU_F16:
+            m.family = M4_FAM_GATHER_QMM_GLU;
+            m.nargs = 9u;
+            m.params_len = sizeof(M4GatherQmmGluParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 8);
+            m.aux1 = 3u;
+            return m;
+        case DFM_M4_K_GATHER_QMM_W3_COMBINE_BF16:
+        case DFM_M4_K_GATHER_QMM_W3_COMBINE_BF16_INPLACE:
+        case DFM_M4_K_GATHER_QMM_W3_COMBINE_F16:
+        case DFM_M4_K_GATHER_QMM_W3_COMBINE_F16_INPLACE:
+            m.family = M4_FAM_GATHER_QMM_COMBINE;
+            m.nargs = 9u;
+            m.params_len = sizeof(M4GatherQmmCombineParams);
+            m.elem_bytes = 2u;
+            m.is_inplace = (uint8_t)((kid - DFM_M4_K_GATHER_QMM_W3_COMBINE_BF16) & 1u);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : (uint16_t)(kid + 1u);
+            m.alias_a = 6u;
+            m.alias_b = 7u;
+            m.write_mask = (uint16_t)(1u << 7);
+            m.aux0 = (uint16_t)((kid - DFM_M4_K_GATHER_QMM_W3_COMBINE_BF16) / 2u); /* 0:bf16, 1:f16 */
+            m.aux1 = 3u;
+            return m;
+        case DFM_M4_K_GATHER_QMM_W3_COMBINE_SHARED_BF16:
+        case DFM_M4_K_GATHER_QMM_W3_COMBINE_SHARED_BF16_INPLACE:
+        case DFM_M4_K_GATHER_QMM_W3_COMBINE_SHARED_F16:
+        case DFM_M4_K_GATHER_QMM_W3_COMBINE_SHARED_F16_INPLACE:
+            m.family = M4_FAM_GATHER_QMM_COMBINE_SHARED;
+            m.nargs = 14u;
+            m.params_len = sizeof(M4GatherQmmCombineSharedParams);
+            m.elem_bytes = 2u;
+            m.is_inplace = (uint8_t)((kid - DFM_M4_K_GATHER_QMM_W3_COMBINE_SHARED_BF16) & 1u);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : (uint16_t)(kid + 1u);
+            m.alias_a = 11u;
+            m.alias_b = 13u;
+            m.write_mask = (uint16_t)(1u << 13);
+            m.aux0 = (uint16_t)((kid - DFM_M4_K_GATHER_QMM_W3_COMBINE_SHARED_BF16) / 2u); /* 0:bf16, 1:f16 */
+            m.aux1 = 3u;
+            return m;
+        case DFM_M4_K_GATHER_QMM_W3_EXPERT_BF16:
+        case DFM_M4_K_GATHER_QMM_W3_EXPERT_F16:
+        case DFM_M4_K_GATHER_QMM_W6_EXPERT_BF16:
+        case DFM_M4_K_GATHER_QMM_W6_EXPERT_F16:
+            m.family = M4_FAM_GATHER_QMM_EXPERT;
+            m.nargs = 9u;
+            m.params_len = sizeof(M4GatherQmmExpertParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 8);
+            m.aux1 = (kid >= DFM_M4_K_GATHER_QMM_W6_EXPERT_BF16) ? 6u : 3u;
+            return m;
         case DFM_M4_K_QMM_MXFP4_HW_F16:
         case DFM_M4_K_QMM_MXFP4_HW_F16_INPLACE:
             m.family = M4_FAM_QMM_MXFP4_HW_F16;

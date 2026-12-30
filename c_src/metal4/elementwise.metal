@@ -87,7 +87,35 @@ static void dfm_quant_dequant_impl(
     float bi = has_bias ? float(biases[g_off]) : 0.0f;
     ulong dst_off = ulong(row) * p.k_in + ulong(c_idx << 4);
 
-    if (p.bits == 4u) {
+    if (p.bits == 3u) {
+        uint k_words = (p.k_in * 3u) >> 5;
+        uint blk32 = c_idx >> 1;
+        ulong w_off = ulong(row) * k_words + ulong(blk32) * 3ul;
+        uint v0, v1;
+        if ((c_idx & 1u) == 0u) {
+            uint w0 = packed[w_off];
+            uint w1 = packed[w_off + 1ul];
+            v0 = w0;
+            v1 = (w0 >> 24) | (w1 << 8);
+        } else {
+            uint w1 = packed[w_off + 1ul];
+            uint w2 = packed[w_off + 2ul];
+            v0 = (w1 >> 16) | (w2 << 16);
+            v1 = w2 >> 8;
+        }
+        float4 q0 = dfm_unpack_w3_lo4(v0);
+        float4 q1 = dfm_unpack_w3_hi4(v0);
+        float4 q2 = dfm_unpack_w3_lo4(v1);
+        float4 q3 = dfm_unpack_w3_hi4(v1);
+        float4 o0 = has_bias ? fma(q0, sc, bi) : ((q0 - 4.0f) * sc);
+        float4 o1 = has_bias ? fma(q1, sc, bi) : ((q1 - 4.0f) * sc);
+        float4 o2 = has_bias ? fma(q2, sc, bi) : ((q2 - 4.0f) * sc);
+        float4 o3 = has_bias ? fma(q3, sc, bi) : ((q3 - 4.0f) * sc);
+        dst[dst_off + 0]  = T(o0.x); dst[dst_off + 1]  = T(o0.y); dst[dst_off + 2]  = T(o0.z); dst[dst_off + 3]  = T(o0.w);
+        dst[dst_off + 4]  = T(o1.x); dst[dst_off + 5]  = T(o1.y); dst[dst_off + 6]  = T(o1.z); dst[dst_off + 7]  = T(o1.w);
+        dst[dst_off + 8]  = T(o2.x); dst[dst_off + 9]  = T(o2.y); dst[dst_off + 10] = T(o2.z); dst[dst_off + 11] = T(o2.w);
+        dst[dst_off + 12] = T(o3.x); dst[dst_off + 13] = T(o3.y); dst[dst_off + 14] = T(o3.z); dst[dst_off + 15] = T(o3.w);
+    } else if (p.bits == 4u) {
         uint k_words = p.k_in >> 3;
         ulong w_off = ulong(row) * k_words + ulong(c_idx << 1);
         float sub_bias = has_bias ? 128.0f : 136.0f;
@@ -97,6 +125,23 @@ static void dfm_quant_dequant_impl(
         float4 o1 = has_bias ? fma(dfm_unpack_w4_hi4(w0, sub_bias), sc, bi) : (dfm_unpack_w4_hi4(w0, sub_bias) * sc);
         float4 o2 = has_bias ? fma(dfm_unpack_w4_lo4(w1, sub_bias), sc, bi) : (dfm_unpack_w4_lo4(w1, sub_bias) * sc);
         float4 o3 = has_bias ? fma(dfm_unpack_w4_hi4(w1, sub_bias), sc, bi) : (dfm_unpack_w4_hi4(w1, sub_bias) * sc);
+        dst[dst_off + 0]  = T(o0.x); dst[dst_off + 1]  = T(o0.y); dst[dst_off + 2]  = T(o0.z); dst[dst_off + 3]  = T(o0.w);
+        dst[dst_off + 4]  = T(o1.x); dst[dst_off + 5]  = T(o1.y); dst[dst_off + 6]  = T(o1.z); dst[dst_off + 7]  = T(o1.w);
+        dst[dst_off + 8]  = T(o2.x); dst[dst_off + 9]  = T(o2.y); dst[dst_off + 10] = T(o2.z); dst[dst_off + 11] = T(o2.w);
+        dst[dst_off + 12] = T(o3.x); dst[dst_off + 13] = T(o3.y); dst[dst_off + 14] = T(o3.z); dst[dst_off + 15] = T(o3.w);
+    } else if (p.bits == 6u) {
+        uint k_words = (p.k_in * 6u) >> 5;
+        ulong w_off = ulong(row) * k_words + ulong(c_idx) * 3ul;
+        uint v0, v1, v2, v3;
+        dfm_split_3words_to_4x24(packed[w_off], packed[w_off + 1ul], packed[w_off + 2ul], v0, v1, v2, v3);
+        float4 q0 = dfm_unpack_w6_4(v0);
+        float4 q1 = dfm_unpack_w6_4(v1);
+        float4 q2 = dfm_unpack_w6_4(v2);
+        float4 q3 = dfm_unpack_w6_4(v3);
+        float4 o0 = has_bias ? fma(q0, sc, bi) : ((q0 - 32.0f) * sc);
+        float4 o1 = has_bias ? fma(q1, sc, bi) : ((q1 - 32.0f) * sc);
+        float4 o2 = has_bias ? fma(q2, sc, bi) : ((q2 - 32.0f) * sc);
+        float4 o3 = has_bias ? fma(q3, sc, bi) : ((q3 - 32.0f) * sc);
         dst[dst_off + 0]  = T(o0.x); dst[dst_off + 1]  = T(o0.y); dst[dst_off + 2]  = T(o0.z); dst[dst_off + 3]  = T(o0.w);
         dst[dst_off + 4]  = T(o1.x); dst[dst_off + 5]  = T(o1.y); dst[dst_off + 6]  = T(o1.z); dst[dst_off + 7]  = T(o1.w);
         dst[dst_off + 8]  = T(o2.x); dst[dst_off + 9]  = T(o2.y); dst[dst_off + 10] = T(o2.z); dst[dst_off + 11] = T(o2.w);

@@ -465,6 +465,11 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
 
   @doc false
   def emit_gpu_quant_dequantize(st) do
+    if st.bits not in [4, 8] do
+      raise ArgumentError,
+            "Mojo GPU codegen quant_dequantize requires bits in [4, 8], got #{inspect(st.bits)} (use Metal 4 native path for 3-bit/6-bit)"
+    end
+
     dt = Types.mojo_dtype(st.type)
     rows_e = BufferPlan.to_mojo_int(st.rows)
     k_e = BufferPlan.to_mojo_int(st.k)
@@ -489,6 +494,11 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
 
   @doc false
   def emit_gpu_quant_matmul(st, scratch, cg_ctx) do
+    if st.bits not in [4, 8] do
+      raise ArgumentError,
+            "Mojo GPU codegen quant_matmul requires bits in [4, 8], got #{inspect(st.bits)} (use Metal 4 native path for 3-bit/6-bit)"
+    end
+
     xt = Types.mojo_dtype(st.x_type)
     sct = Types.mojo_dtype(st.scale_type)
     ot = Types.mojo_dtype(st.type)
@@ -1033,6 +1043,11 @@ defmodule DarkFlameMaster.Codegen.GPU.Quant do
     red_dims =
       [st.e, st.k, st.m_lhs] ++
         if(st.x_mode == :broadcast_t, do: [st.t_dim], else: [])
+
+    if st.bits not in [4, 8] do
+      raise ArgumentError,
+            "Mojo GPU codegen gather_quant_matmul requires bits in [4, 8], got #{inspect(st.bits)} (use Metal 4 native path for 3-bit/6-bit)"
+    end
 
     gemv_fn = if st.bits == 4, do: "_dfm_gpu_moe_gemv_w4", else: "_dfm_gpu_moe_gemv_w8"
 

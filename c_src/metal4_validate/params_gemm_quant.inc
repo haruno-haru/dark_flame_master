@@ -19,8 +19,12 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
     switch (meta->family) {
         case M4_FAM_QMM_W4_GEMV:
         case M4_FAM_QMM_W8_GEMV:
+        case M4_FAM_QMM_W3_GEMV:
+        case M4_FAM_QMM_W6_GEMV:
         case M4_FAM_QMM_W4_NAX:
         case M4_FAM_QMM_W8_NAX:
+        case M4_FAM_QMM_W3_NAX:
+        case M4_FAM_QMM_W6_NAX:
         case M4_FAM_QMM_W4_STAGED64:
         case M4_FAM_QMM_W4_GEMV_G64:
         case M4_FAM_QMM_W4_GEMV_G64X2:
@@ -36,8 +40,11 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             if (!meta->is_inplace && p.epilogue == 2u) return DFM_M4_E_BOUNDS;
             if (!meta->is_inplace && p.epilogue == 0u && cmd->kernel_inplace != 0xFFFFu) return DFM_M4_E_BOUNDS;
             int is_w8 = (meta->family == M4_FAM_QMM_W8_GEMV || meta->family == M4_FAM_QMM_W8_NAX);
-            uint32_t k_pack_div = is_w8 ? 4u : 8u;
+            int is_w3 = (meta->family == M4_FAM_QMM_W3_GEMV || meta->family == M4_FAM_QMM_W3_NAX);
+            int is_w6 = (meta->family == M4_FAM_QMM_W6_GEMV || meta->family == M4_FAM_QMM_W6_NAX);
+            uint32_t bits = is_w3 ? 3u : (is_w6 ? 6u : (is_w8 ? 8u : 4u));
             uint32_t k_align = is_w8 ? 16u : 32u;
+            uint64_t w_align = (is_w3 || is_w6) ? 4u : 16u;
             if (p.K > 0u && ((p.K % p.group_size) != 0u || (p.K % k_align) != 0u)) {
                 return DFM_M4_E_BOUNDS;
             }
@@ -66,7 +73,8 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
                     return DFM_M4_E_BOUNDS;
                 }
                 if ((rargs[0].abs_offset & 7u) != 0u) return DFM_M4_E_BOUNDS;
-            } else if (meta->family == M4_FAM_QMM_W4_GEMV || meta->family == M4_FAM_QMM_W8_GEMV) {
+            } else if (meta->family == M4_FAM_QMM_W4_GEMV || meta->family == M4_FAM_QMM_W8_GEMV ||
+                       meta->family == M4_FAM_QMM_W3_GEMV || meta->family == M4_FAM_QMM_W6_GEMV) {
                 if (tg_total != 128u || p.M > 8u) return DFM_M4_E_BOUNDS;
                 uint64_t rows_per_tg = (p.M == 1u && is_w8) ? 8u : 4u;
                 uint64_t gx_need = dfm_m4_ceil_div_u64(p.N, rows_per_tg);
@@ -121,10 +129,11 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             }
             if (p.K > 0u) {
                 uint64_t x_req = 0, w_req = 0, s_req = 0;
+                uint64_t k_words = ((uint64_t)p.K * (uint64_t)bits) / 32u;
                 if (!dfm_m4_mul3_u64(p.M, p.K, eb, &x_req) || !dfm_m4_need_buf(&rargs[0], x_req, eb)) {
                     return DFM_M4_E_BOUNDS;
                 }
-                if (!dfm_m4_mul3_u64(p.N, p.K / k_pack_div, 4u, &w_req) || !dfm_m4_need_buf(&rargs[1], w_req, 16u)) {
+                if (!dfm_m4_mul3_u64(p.N, k_words, 4u, &w_req) || !dfm_m4_need_buf(&rargs[1], w_req, w_align)) {
                     return DFM_M4_E_BOUNDS;
                 }
                 if (!dfm_m4_mul3_u64(p.N, p.K / p.group_size, eb, &s_req) || !dfm_m4_need_buf(&rargs[2], s_req, eb)) {
@@ -479,9 +488,13 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
         case M4_FAM_QUANT_DEQUANT: {
             M4QuantDequantParams p;
             memcpy(&p, cmd->params, sizeof(p));
-            if (p.rows == 0u || p.k_in == 0u || (p.bits != 4u && p.bits != 8u) ||
+            if (p.rows == 0u || p.k_in == 0u ||
+                (p.bits != 3u && p.bits != 4u && p.bits != 6u && p.bits != 8u) ||
                 (p.group_size != 32u && p.group_size != 64u && p.group_size != 128u) ||
                 p.has_bias > 1u || (p.k_in % 16u) != 0u || (p.k_in % p.group_size) != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if ((p.bits == 3u || p.bits == 6u) && (p.k_in % 32u) != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
             uint64_t chunks = 0, gx_tot = 0;
@@ -493,9 +506,9 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
                 cmd->grid[0] != gx_need || cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
                 return DFM_M4_E_BOUNDS;
             }
-            uint32_t k_div = (p.bits == 4u) ? 8u : 4u;
+            uint64_t k_words = ((uint64_t)p.k_in * (uint64_t)p.bits) / 32u;
             uint64_t w_bytes = 0, sg_bytes = 0, dst_bytes = 0;
-            if (!dfm_m4_mul3_u64(p.rows, p.k_in / k_div, 4u, &w_bytes) ||
+            if (!dfm_m4_mul3_u64(p.rows, k_words, 4u, &w_bytes) ||
                 !dfm_m4_mul3_u64(p.rows, p.k_in / p.group_size, eb, &sg_bytes) ||
                 !dfm_m4_mul3_u64(p.rows, p.k_in, eb, &dst_bytes) ||
                 !dfm_m4_need_buf(&rargs[0], w_bytes, 4u) ||

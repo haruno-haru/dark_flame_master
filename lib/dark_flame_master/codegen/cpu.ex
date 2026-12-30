@@ -1637,6 +1637,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
   end
 
   defp emit_cpu_quant_dequantize(st) do
+    if st.bits not in [4, 8] do
+      raise ArgumentError,
+            "Mojo CPU codegen quant_dequantize requires bits in [4, 8], got #{inspect(st.bits)}"
+    end
+
     dt = Types.mojo_dtype(st.type)
     rows_e = BufferPlan.to_mojo_int(st.rows)
     k_e = BufferPlan.to_mojo_int(st.k)
@@ -1660,6 +1665,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
   end
 
   defp emit_cpu_quant_matmul(st) do
+    if st.bits not in [4, 8] do
+      raise ArgumentError,
+            "Mojo CPU codegen quant_matmul requires bits in [4, 8], got #{inspect(st.bits)}"
+    end
+
     xt = Types.mojo_dtype(st.x_type)
     ot = Types.mojo_dtype(st.type)
     res_id = Map.get(st, :residual)
@@ -1691,6 +1701,11 @@ defmodule DarkFlameMaster.Codegen.CPU do
   end
 
   defp emit_cpu_gather_quant_matmul(st) do
+    if st.bits not in [4, 8] do
+      raise ArgumentError,
+            "Mojo CPU codegen gather_quant_matmul requires bits in [4, 8], got #{inspect(st.bits)}"
+    end
+
     xt = Types.mojo_dtype(st.x_type)
     ot = Types.mojo_dtype(st.type)
     rit = Types.mojo_dtype(st.rhs_idx_type)

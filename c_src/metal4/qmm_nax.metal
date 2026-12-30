@@ -83,8 +83,11 @@ static void dfm_qmm_nax_impl(
     }
 
     bool has_bias = (p.has_bias != 0u);
-    uint num_groups = K / p.group_size;
-    uint k_words = (BITS == 4) ? (K >> 3) : (K >> 2);
+    uint gs_shift = (p.group_size == 32u) ? 5u : ((p.group_size == 64u) ? 6u : 7u);
+    uint num_groups = K >> gs_shift;
+    uint k_words = (BITS == 3) ? ((K * 3u) >> 5)
+                 : ((BITS == 4) ? (K >> 3)
+                 : ((BITS == 6) ? ((K * 6u) >> 5) : (K >> 2)));
     float sub_bias = (BITS == 4) ? (has_bias ? 128.0f : 136.0f) : (has_bias ? 0.0f : 128.0f);
 
     /* 128 threads cooperatively dequantize BN x BK into smem_b each K-tile */
@@ -99,7 +102,110 @@ static void dfm_qmm_nax_impl(
         threadgroup T *dst_row = smem_b + lr * uint(B_STRIDE) + lc;
 
         if (gn < N && gk < K) {
-            if constexpr (BITS == 4) {
+            if constexpr (BITS == 3) {
+                uint g_idx = gk >> gs_shift;
+                float sc = float(scales[ulong(gn) * num_groups + g_idx]);
+                float bi = has_bias ? float(biases[ulong(gn) * num_groups + g_idx]) : 0.0f;
+                const device uint *wp = w_packed + ulong(gn) * k_words + (gk >> 5) * 3u;
+                if constexpr (ELEMS_PER_T == 32u && !is_same_v<T, float>) {
+                    using Vec4 = vec<T, 4>;
+                    uint v0, v1, v2, v3;
+                    dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                    threadgroup Vec4 *dst4 = reinterpret_cast<threadgroup Vec4 *>(dst_row);
+                    if (has_bias) {
+                        dst4[0] = Vec4(fma(dfm_unpack_w3_lo4(v0), sc, bi));
+                        dst4[1] = Vec4(fma(dfm_unpack_w3_hi4(v0), sc, bi));
+                        dst4[2] = Vec4(fma(dfm_unpack_w3_lo4(v1), sc, bi));
+                        dst4[3] = Vec4(fma(dfm_unpack_w3_hi4(v1), sc, bi));
+                        dst4[4] = Vec4(fma(dfm_unpack_w3_lo4(v2), sc, bi));
+                        dst4[5] = Vec4(fma(dfm_unpack_w3_hi4(v2), sc, bi));
+                        dst4[6] = Vec4(fma(dfm_unpack_w3_lo4(v3), sc, bi));
+                        dst4[7] = Vec4(fma(dfm_unpack_w3_hi4(v3), sc, bi));
+                    } else {
+                        dst4[0] = Vec4((dfm_unpack_w3_lo4(v0) - 4.0f) * sc);
+                        dst4[1] = Vec4((dfm_unpack_w3_hi4(v0) - 4.0f) * sc);
+                        dst4[2] = Vec4((dfm_unpack_w3_lo4(v1) - 4.0f) * sc);
+                        dst4[3] = Vec4((dfm_unpack_w3_hi4(v1) - 4.0f) * sc);
+                        dst4[4] = Vec4((dfm_unpack_w3_lo4(v2) - 4.0f) * sc);
+                        dst4[5] = Vec4((dfm_unpack_w3_hi4(v2) - 4.0f) * sc);
+                        dst4[6] = Vec4((dfm_unpack_w3_lo4(v3) - 4.0f) * sc);
+                        dst4[7] = Vec4((dfm_unpack_w3_hi4(v3) - 4.0f) * sc);
+                    }
+                } else {
+                    /* ELEMS_PER_T == 16 (f32 BK=32) */
+                    uint v0, v1;
+                    if ((gk & 16u) == 0u) {
+                        uint w0 = wp[0];
+                        uint w1 = wp[1];
+                        v0 = w0;
+                        v1 = (w0 >> 24) | (w1 << 8);
+                    } else {
+                        uint w1 = wp[1];
+                        uint w2 = wp[2];
+                        v0 = (w1 >> 16) | (w2 << 16);
+                        v1 = w2 >> 8;
+                    }
+                    float4 q0 = dfm_unpack_w3_lo4(v0);
+                    float4 q1 = dfm_unpack_w3_hi4(v0);
+                    float4 q2 = dfm_unpack_w3_lo4(v1);
+                    float4 q3 = dfm_unpack_w3_hi4(v1);
+                    float4 f0 = has_bias ? fma(q0, sc, bi) : ((q0 - 4.0f) * sc);
+                    float4 f1 = has_bias ? fma(q1, sc, bi) : ((q1 - 4.0f) * sc);
+                    float4 f2 = has_bias ? fma(q2, sc, bi) : ((q2 - 4.0f) * sc);
+                    float4 f3 = has_bias ? fma(q3, sc, bi) : ((q3 - 4.0f) * sc);
+                    dst_row[0]  = T(f0.x); dst_row[1]  = T(f0.y); dst_row[2]  = T(f0.z); dst_row[3]  = T(f0.w);
+                    dst_row[4]  = T(f1.x); dst_row[5]  = T(f1.y); dst_row[6]  = T(f1.z); dst_row[7]  = T(f1.w);
+                    dst_row[8]  = T(f2.x); dst_row[9]  = T(f2.y); dst_row[10] = T(f2.z); dst_row[11] = T(f2.w);
+                    dst_row[12] = T(f3.x); dst_row[13] = T(f3.y); dst_row[14] = T(f3.z); dst_row[15] = T(f3.w);
+                }
+            } else if constexpr (BITS == 6) {
+                uint g_idx = gk >> gs_shift;
+                float sc = float(scales[ulong(gn) * num_groups + g_idx]);
+                float bi = has_bias ? float(biases[ulong(gn) * num_groups + g_idx]) : 0.0f;
+                const device uint *wp = w_packed + ulong(gn) * k_words + (gk >> 4) * 3u;
+                if constexpr (ELEMS_PER_T == 32u && !is_same_v<T, float>) {
+                    using Vec4 = vec<T, 4>;
+                    uint v0, v1, v2, v3, v4, v5, v6, v7;
+                    dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                    dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
+                    threadgroup Vec4 *dst4 = reinterpret_cast<threadgroup Vec4 *>(dst_row);
+                    if (has_bias) {
+                        dst4[0] = Vec4(fma(dfm_unpack_w6_4(v0), sc, bi));
+                        dst4[1] = Vec4(fma(dfm_unpack_w6_4(v1), sc, bi));
+                        dst4[2] = Vec4(fma(dfm_unpack_w6_4(v2), sc, bi));
+                        dst4[3] = Vec4(fma(dfm_unpack_w6_4(v3), sc, bi));
+                        dst4[4] = Vec4(fma(dfm_unpack_w6_4(v4), sc, bi));
+                        dst4[5] = Vec4(fma(dfm_unpack_w6_4(v5), sc, bi));
+                        dst4[6] = Vec4(fma(dfm_unpack_w6_4(v6), sc, bi));
+                        dst4[7] = Vec4(fma(dfm_unpack_w6_4(v7), sc, bi));
+                    } else {
+                        dst4[0] = Vec4((dfm_unpack_w6_4(v0) - 32.0f) * sc);
+                        dst4[1] = Vec4((dfm_unpack_w6_4(v1) - 32.0f) * sc);
+                        dst4[2] = Vec4((dfm_unpack_w6_4(v2) - 32.0f) * sc);
+                        dst4[3] = Vec4((dfm_unpack_w6_4(v3) - 32.0f) * sc);
+                        dst4[4] = Vec4((dfm_unpack_w6_4(v4) - 32.0f) * sc);
+                        dst4[5] = Vec4((dfm_unpack_w6_4(v5) - 32.0f) * sc);
+                        dst4[6] = Vec4((dfm_unpack_w6_4(v6) - 32.0f) * sc);
+                        dst4[7] = Vec4((dfm_unpack_w6_4(v7) - 32.0f) * sc);
+                    }
+                } else {
+                    /* ELEMS_PER_T == 16 (f32 BK=32) */
+                    uint v0, v1, v2, v3;
+                    dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                    float4 q0 = dfm_unpack_w6_4(v0);
+                    float4 q1 = dfm_unpack_w6_4(v1);
+                    float4 q2 = dfm_unpack_w6_4(v2);
+                    float4 q3 = dfm_unpack_w6_4(v3);
+                    float4 f0 = has_bias ? fma(q0, sc, bi) : ((q0 - 32.0f) * sc);
+                    float4 f1 = has_bias ? fma(q1, sc, bi) : ((q1 - 32.0f) * sc);
+                    float4 f2 = has_bias ? fma(q2, sc, bi) : ((q2 - 32.0f) * sc);
+                    float4 f3 = has_bias ? fma(q3, sc, bi) : ((q3 - 32.0f) * sc);
+                    dst_row[0]  = T(f0.x); dst_row[1]  = T(f0.y); dst_row[2]  = T(f0.z); dst_row[3]  = T(f0.w);
+                    dst_row[4]  = T(f1.x); dst_row[5]  = T(f1.y); dst_row[6]  = T(f1.z); dst_row[7]  = T(f1.w);
+                    dst_row[8]  = T(f2.x); dst_row[9]  = T(f2.y); dst_row[10] = T(f2.z); dst_row[11] = T(f2.w);
+                    dst_row[12] = T(f3.x); dst_row[13] = T(f3.y); dst_row[14] = T(f3.z); dst_row[15] = T(f3.w);
+                }
+            } else if constexpr (BITS == 4) {
                 uint g_idx = gk / p.group_size;
                 float sc = float(scales[ulong(gn) * num_groups + g_idx]);
                 float bi = has_bias ? float(biases[ulong(gn) * num_groups + g_idx]) : 0.0f;
@@ -283,6 +389,12 @@ DEFINE_QMM_NAX_PAIR(w8_nax_64x64_bf16,  bfloat,  64, 64, 64, 2, 2, 8)
 DEFINE_QMM_NAX_PAIR(w8_nax_64x64_f16,   half,    64, 64, 64, 2, 2, 8)
 DEFINE_QMM_NAX_PAIR(w4_nax_32x64_f32,   float,   32, 64, 32, 1, 4, 4)
 DEFINE_QMM_NAX_PAIR(w8_nax_32x64_f32,   float,   32, 64, 32, 1, 4, 8)
+DEFINE_QMM_NAX_PAIR(w3_nax_bf16,        bfloat,  64, 64, 64, 2, 2, 3)
+DEFINE_QMM_NAX_PAIR(w3_nax_f16,         half,    64, 64, 64, 2, 2, 3)
+DEFINE_QMM_NAX_PAIR(w3_nax_f32,         float,   32, 64, 32, 1, 4, 3)
+DEFINE_QMM_NAX_PAIR(w6_nax_bf16,        bfloat,  64, 64, 64, 2, 2, 6)
+DEFINE_QMM_NAX_PAIR(w6_nax_f16,         half,    64, 64, 64, 2, 2, 6)
+DEFINE_QMM_NAX_PAIR(w6_nax_f32,         float,   32, 64, 32, 1, 4, 6)
 
 /* =========================================================================
  * Register-Decode W4 g64 NAX Helpers (Zero K-Loop SMEM / Barriers)

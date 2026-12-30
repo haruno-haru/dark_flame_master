@@ -128,7 +128,15 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
               ctx.staged_w4_ok?
             )
 
-          if m > 8 or kid in [k_qmm_w4_nax_32x64_bf16(), k_qmm_w4_nax_32x64_f16()] do
+          if m > 8 or
+               kid in [
+                 k_qmm_w4_nax_32x64_bf16(),
+                 k_qmm_w4_nax_32x64_f16(),
+                 k_qmm_w3_nax_bf16(),
+                 k_qmm_w3_nax_f16(),
+                 k_qmm_w6_nax_bf16(),
+                 k_qmm_w6_nax_f16()
+               ] do
             _ = i32_nonneg!(m)
             _ = i32_nonneg!(n)
             _ = i32_nonneg!(k)
@@ -997,6 +1005,33 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
 
         bn = if m <= 16, do: 16, else: 32
         {kid, inpl, {ceil_div(n, bn), 1, 1}, {128, 1, 1}}
+
+      bits in [3, 6] and
+          ((type in [{:bf, 16}, {:f, 16}] and m <= 4) or (type == {:f, 32} and m <= 8)) ->
+        {kid, inpl} =
+          case {bits, type} do
+            {3, {:bf, 16}} -> {k_qmm_w3_gemv_bf16(), k_qmm_w3_gemv_bf16_inplace()}
+            {3, {:f, 16}} -> {k_qmm_w3_gemv_f16(), k_qmm_w3_gemv_f16_inplace()}
+            {3, {:f, 32}} -> {k_qmm_w3_gemv_f32(), k_qmm_w3_gemv_f32_inplace()}
+            {6, {:bf, 16}} -> {k_qmm_w6_gemv_bf16(), k_qmm_w6_gemv_bf16_inplace()}
+            {6, {:f, 16}} -> {k_qmm_w6_gemv_f16(), k_qmm_w6_gemv_f16_inplace()}
+            {6, {:f, 32}} -> {k_qmm_w6_gemv_f32(), k_qmm_w6_gemv_f32_inplace()}
+          end
+
+        {kid, inpl, {ceil_div(n, 4), 1, 1}, {128, 1, 1}}
+
+      bits in [3, 6] ->
+        {kid, inpl, bm} =
+          case {bits, type} do
+            {3, {:bf, 16}} -> {k_qmm_w3_nax_bf16(), k_qmm_w3_nax_bf16_inplace(), 64}
+            {3, {:f, 16}} -> {k_qmm_w3_nax_f16(), k_qmm_w3_nax_f16_inplace(), 64}
+            {3, {:f, 32}} -> {k_qmm_w3_nax_f32(), k_qmm_w3_nax_f32_inplace(), 32}
+            {6, {:bf, 16}} -> {k_qmm_w6_nax_bf16(), k_qmm_w6_nax_bf16_inplace(), 64}
+            {6, {:f, 16}} -> {k_qmm_w6_nax_f16(), k_qmm_w6_nax_f16_inplace(), 64}
+            {6, {:f, 32}} -> {k_qmm_w6_nax_f32(), k_qmm_w6_nax_f32_inplace(), 32}
+          end
+
+        {kid, inpl, {ceil_div(n, 64), ceil_div(m, bm), 1}, {128, 1, 1}}
 
       m <= 8 ->
         {kid, inpl} =

@@ -1,18 +1,19 @@
 defmodule DarkFlameMaster.Quantization do
   @moduledoc """
-  Group-wise `W4A16` (4-bit) and `W8A16` (8-bit) weight quantization and fused
-  dequantize-matmul operations for CPU SIMD and GPU accelerators (Apple Silicon Metal,
-  NVIDIA CUDA, AMD ROCm).
+  Group-wise `W3`, `W4`, `W6`, and `W8` weight quantization and fused dequantize-matmul
+  operations for CPU SIMD and GPU accelerators (Apple Silicon Metal, NVIDIA CUDA, AMD ROCm).
 
   ## Modes and Packing
 
   Weights are quantized along the last (`in_features`) axis in groups of `32`, `64` (default),
-  or `128`, packed LSB-first into `:u32` words (8x 4-bit nibbles or 4x 8-bit bytes per word):
+  or `128`, packed LSB-first into `:u32` words (matching MLX bit-packing: 3-bit packs 8 weights
+  per 3 bytes / 3 words per 32 weights; 4-bit packs 8 nibbles per word; 6-bit packs 4 weights
+  per 3 bytes / 6 words per 32 weights; 8-bit packs 4 bytes per word):
 
-    * `:affine` (default) - `w = q * scale + bias` with unsigned `q` in `0..15` (4-bit) or
-      `0..255` (8-bit). Bit-compatible with MLX / EMLX affine quantization checkpoints.
-    * `:symmetric` - `w = (q - half) * scale` with `half = 8` (4-bit) or `128` (8-bit) and
-      no `biases` tensor.
+    * `:affine` (default) - `w = q * scale + bias` with unsigned `q` in `0..(2^bits - 1)`.
+      Bit-compatible with MLX / EMLX affine quantization checkpoints.
+    * `:symmetric` - `w = (q - half) * scale` with `half = 2^(bits - 1)` (`4` for 3-bit,
+      `8` for 4-bit, `32` for 6-bit, `128` for 8-bit) and no `biases` tensor.
     * `:mxfp4` - OCP MX v1.0 `fp4_e2m1` nibbles with 8-bit `UE8M0` shared power-of-two
       exponents (`bits: 4`, `group_size: 32`, `:u8` `scales`, no `biases`).
 
@@ -34,7 +35,7 @@ defmodule DarkFlameMaster.Quantization do
 
   alias DarkFlameMaster.{Backend, CustomKernel.Builtin, Dynamic, QuantizedWeight, Toolchain}
 
-  @valid_bits [4, 8]
+  @valid_bits [3, 4, 6, 8]
   @valid_group_sizes [32, 64, 128]
   @valid_modes [:affine, :symmetric, :mxfp4]
   @valid_float_types [{:f, 16}, {:bf, 16}, {:f, 32}]
@@ -101,7 +102,7 @@ defmodule DarkFlameMaster.Quantization do
 
   ## Options
 
-    * `:bits` - `4` (default) or `8`
+    * `:bits` - `3`, `4` (default), `6`, or `8`
     * `:group_size` - `32`, `64` (default; `32` for `:mxfp4`), or `128`
     * `:mode` - `:affine` (default when `biases` is present), `:mxfp4` (default when
       `scales` is `{:u, 8}` and `biases` is `nil`), or `:symmetric` (default when `biases` is `nil`)
@@ -193,11 +194,10 @@ defmodule DarkFlameMaster.Quantization do
             "Quantization.new/4 requires packed tensor of rank >= 2, got shape #{inspect(packed.shape)}"
     end
 
-    pack_factor = div(32, bits)
     packed_dims = Tuple.to_list(packed.shape)
     leading = Enum.drop(packed_dims, -1)
     k_words = List.last(packed_dims)
-    k = k_words * pack_factor
+    k = k_from_packed_words!(k_words, bits)
 
     if rem(k, group_size) != 0 do
       raise ArgumentError,
@@ -254,7 +254,7 @@ defmodule DarkFlameMaster.Quantization do
 
   ## Options
 
-    * `:bits` - `4` (default) or `8`
+    * `:bits` - `3`, `4` (default), `6`, or `8`
     * `:group_size` - `32`, `64` (default; `32` for `:mxfp4`), or `128`
     * `:mode` - `:affine` (default), `:symmetric`, or `:mxfp4`
   """
@@ -525,8 +525,7 @@ defmodule DarkFlameMaster.Quantization do
     dims = Tuple.to_list(shape)
     leading = Enum.drop(dims, -1)
     k = List.last(dims)
-    pack_factor = div(32, bits)
-    packed_shape = List.to_tuple(leading ++ [div(k, pack_factor)])
+    packed_shape = List.to_tuple(leading ++ [packed_words!(k, bits)])
     group_shape = List.to_tuple(leading ++ [div(k, group_size)])
     out_type = weight.type
 
@@ -998,7 +997,6 @@ defmodule DarkFlameMaster.Quantization do
     leading = Enum.drop(dims, -1)
     k = List.last(dims)
     num_groups = div(k, group_size)
-    pack_factor = div(32, bits)
     q_max = Bitwise.bsl(1, bits) - 1
 
     wg =
@@ -1096,9 +1094,7 @@ defmodule DarkFlameMaster.Quantization do
           {q, scales_t, nil}
       end
 
-    shifts = Nx.multiply(Nx.iota({pack_factor}, type: {:u, 32}), bits)
-    q_words = Nx.reshape(q_u32, List.to_tuple(leading ++ [div(k, pack_factor), pack_factor]))
-    packed = q_words |> Nx.left_shift(shifts) |> Nx.sum(axes: [-1])
+    packed = pack_quantized_u32(q_u32, leading, k, bits)
 
     case mode do
       :affine -> {packed, scales_t, biases_t}
@@ -1111,17 +1107,8 @@ defmodule DarkFlameMaster.Quantization do
     leading = Enum.drop(dims, -1)
     k = List.last(dims)
     num_groups = div(k, group_size)
-    pack_factor = div(32, bits)
-    mask = Bitwise.bsl(1, bits) - 1
 
-    shifts = Nx.multiply(Nx.iota({pack_factor}, type: {:u, 32}), bits)
-
-    unpacked_u32 =
-      packed
-      |> Nx.new_axis(-1)
-      |> Nx.right_shift(shifts)
-      |> Nx.bitwise_and(mask)
-      |> Nx.reshape(List.to_tuple(leading ++ [num_groups, group_size]))
+    unpacked_u32 = unpack_quantized_u32(packed, leading, k, num_groups, group_size, bits)
 
     deq_f32 =
       case mode do
@@ -2027,11 +2014,114 @@ defmodule DarkFlameMaster.Quantization do
     List.to_tuple(merged)
   end
 
+  defp pack_quantized_u32(q_u32, leading, k, bits) when bits in [4, 8] do
+    pack_factor = div(32, bits)
+    shifts = Nx.multiply(Nx.iota({pack_factor}, type: {:u, 32}), bits)
+    q_words = Nx.reshape(q_u32, List.to_tuple(leading ++ [div(k, pack_factor), pack_factor]))
+    q_words |> Nx.left_shift(shifts) |> Nx.sum(axes: [-1])
+  end
+
+  defp pack_quantized_u32(q_u32, leading, k, bits) when bits in [3, 6] do
+    per_v24 = div(24, bits)
+    per_3w = per_v24 * 4
+    n_blocks = div(k, per_3w)
+    shifts = Nx.multiply(Nx.iota({per_v24}, type: {:u, 32}), bits)
+
+    v =
+      q_u32
+      |> Nx.reshape(List.to_tuple(leading ++ [n_blocks, 4, per_v24]))
+      |> Nx.left_shift(shifts)
+      |> Nx.sum(axes: [-1])
+
+    v0 = Nx.slice_along_axis(v, 0, 1, axis: -1)
+    v1 = Nx.slice_along_axis(v, 1, 1, axis: -1)
+    v2 = Nx.slice_along_axis(v, 2, 1, axis: -1)
+    v3 = Nx.slice_along_axis(v, 3, 1, axis: -1)
+
+    u0 = Nx.bitwise_or(v0, Nx.left_shift(Nx.bitwise_and(v1, 0xFF), 24))
+    u1 = Nx.bitwise_or(Nx.right_shift(v1, 8), Nx.left_shift(Nx.bitwise_and(v2, 0xFFFF), 16))
+    u2 = Nx.bitwise_or(Nx.right_shift(v2, 16), Nx.left_shift(v3, 8))
+
+    Nx.concatenate([u0, u1, u2], axis: -1)
+    |> Nx.reshape(List.to_tuple(leading ++ [div(k * bits, 32)]))
+  end
+
+  defp unpack_quantized_u32(packed, leading, _k, num_groups, group_size, bits)
+       when bits in [4, 8] do
+    pack_factor = div(32, bits)
+    mask = Bitwise.bsl(1, bits) - 1
+    shifts = Nx.multiply(Nx.iota({pack_factor}, type: {:u, 32}), bits)
+
+    packed
+    |> Nx.new_axis(-1)
+    |> Nx.right_shift(shifts)
+    |> Nx.bitwise_and(mask)
+    |> Nx.reshape(List.to_tuple(leading ++ [num_groups, group_size]))
+  end
+
+  defp unpack_quantized_u32(packed, leading, k, num_groups, group_size, bits)
+       when bits in [3, 6] do
+    per_v24 = div(24, bits)
+    per_3w = per_v24 * 4
+    n_blocks = div(k, per_3w)
+    mask = Bitwise.bsl(1, bits) - 1
+    shifts = Nx.multiply(Nx.iota({per_v24}, type: {:u, 32}), bits)
+
+    p3 = Nx.reshape(packed, List.to_tuple(leading ++ [n_blocks, 3]))
+    u0 = Nx.slice_along_axis(p3, 0, 1, axis: -1)
+    u1 = Nx.slice_along_axis(p3, 1, 1, axis: -1)
+    u2 = Nx.slice_along_axis(p3, 2, 1, axis: -1)
+
+    v0 = Nx.bitwise_and(u0, 0xFFFFFF)
+    v1 = Nx.bitwise_or(Nx.right_shift(u0, 24), Nx.left_shift(Nx.bitwise_and(u1, 0xFFFF), 8))
+    v2 = Nx.bitwise_or(Nx.right_shift(u1, 16), Nx.left_shift(Nx.bitwise_and(u2, 0xFF), 16))
+    v3 = Nx.right_shift(u2, 8)
+
+    Nx.concatenate([v0, v1, v2, v3], axis: -1)
+    |> Nx.new_axis(-1)
+    |> Nx.right_shift(shifts)
+    |> Nx.bitwise_and(mask)
+    |> Nx.reshape(List.to_tuple(leading ++ [num_groups, group_size]))
+  end
+
+  @doc false
+  def packed_words!(k, bits) when is_integer(k) and k >= 0 and bits in [3, 4, 6, 8] do
+    if bits in [3, 6] and rem(k, 32) != 0 do
+      raise ArgumentError,
+            "Quantization #{bits}-bit packing requires K (#{k}) to be divisible by 32"
+    end
+
+    if rem(k * bits, 32) != 0 do
+      raise ArgumentError,
+            "Quantization #{bits}-bit packing requires K * bits (#{k} * #{bits}) to be divisible by 32"
+    end
+
+    div(k * bits, 32)
+  end
+
+  @doc false
+  def k_from_packed_words!(k_words, bits)
+      when is_integer(k_words) and k_words >= 0 and bits in [3, 4, 6, 8] do
+    if rem(k_words * 32, bits) != 0 do
+      raise ArgumentError,
+            "Quantization #{bits}-bit packed last dimension (#{k_words}) is not divisible by #{div(bits, Integer.gcd(32, bits))}"
+    end
+
+    k = div(k_words * 32, bits)
+
+    if bits in [3, 6] and rem(k, 32) != 0 do
+      raise ArgumentError,
+            "Quantization #{bits}-bit reconstructed in_features (#{k}) must be divisible by 32"
+    end
+
+    k
+  end
+
   ## Validation Helpers
 
   defp validate_config!(bits, group_size, mode) do
     unless bits in @valid_bits do
-      raise ArgumentError, "Quantization :bits must be 4 or 8, got #{inspect(bits)}"
+      raise ArgumentError, "Quantization :bits must be 3, 4, 6, or 8, got #{inspect(bits)}"
     end
 
     unless group_size in @valid_group_sizes do
@@ -2119,14 +2209,13 @@ defmodule DarkFlameMaster.Quantization do
     dims = Tuple.to_list(qw.shape)
     leading = Enum.drop(dims, -1)
     k = List.last(dims)
-    pack_factor = div(32, qw.bits)
 
     if rem(k, qw.group_size) != 0 do
       raise ArgumentError,
             "QuantizedWeight last axis (#{k}) must be divisible by group_size (#{qw.group_size})"
     end
 
-    expected_packed_shape = List.to_tuple(leading ++ [div(k, pack_factor)])
+    expected_packed_shape = List.to_tuple(leading ++ [packed_words!(k, qw.bits)])
     expected_group_shape = List.to_tuple(leading ++ [div(k, qw.group_size)])
 
     if qw.packed.shape != expected_packed_shape do

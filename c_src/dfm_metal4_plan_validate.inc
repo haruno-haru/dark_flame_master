@@ -122,8 +122,12 @@ static int32_t dfm_m4_prepare_cmd_bindings(
                     }
                 } else if ((base_meta->family == M4_FAM_QMM_W4_GEMV ||
                             base_meta->family == M4_FAM_QMM_W8_GEMV ||
+                            base_meta->family == M4_FAM_QMM_W3_GEMV ||
+                            base_meta->family == M4_FAM_QMM_W6_GEMV ||
                             base_meta->family == M4_FAM_QMM_W4_NAX ||
                             base_meta->family == M4_FAM_QMM_W8_NAX ||
+                            base_meta->family == M4_FAM_QMM_W3_NAX ||
+                            base_meta->family == M4_FAM_QMM_W6_NAX ||
                             base_meta->family == M4_FAM_QMM_W4_STAGED64 ||
                             base_meta->family == M4_FAM_QMM_W4_GEMV_G64 ||
                             base_meta->family == M4_FAM_QMM_W4_GEMV_G64X2 ||

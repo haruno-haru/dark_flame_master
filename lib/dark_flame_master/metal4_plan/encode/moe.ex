@@ -279,13 +279,18 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
     k = eval_dim(s.k, ctx.dims)
     m_lhs = eval_dim(s.m_lhs, ctx.dims)
     t_dim = eval_dim(s.t_dim, ctx.dims)
+    bits = Map.get(s, :bits, 4)
+    gs = Map.get(s, :group_size, 64)
+    k_align = if bits == 4, do: 64, else: 32
+    w_align = if bits == 4, do: 16, else: 4
+    pad0 = if bits == 4, do: 0, else: gs
     route_entry = Map.get(ctx.moe_routes, Map.get(s, :route_id))
 
     cond do
       pairs <= 0 or n <= 0 ->
         []
 
-      e <= 0 or k <= 0 or rem(k, 64) != 0 or m_lhs <= 0 ->
+      e <= 0 or k <= 0 or rem(k, k_align) != 0 or rem(k, gs) != 0 or m_lhs <= 0 ->
         throw(:metal4_encode_unsupported)
 
       s.x_mode == :broadcast_t and t_dim <= 0 ->
@@ -299,14 +304,18 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
         end
 
         kid =
-          case s.type do
-            {:bf, 16} -> k_gather_qmm_w4g64_expert_bf16()
-            {:f, 16} -> k_gather_qmm_w4g64_expert_f16()
+          case {bits, s.type} do
+            {4, {:bf, 16}} -> k_gather_qmm_w4g64_expert_bf16()
+            {4, {:f, 16}} -> k_gather_qmm_w4g64_expert_f16()
+            {3, {:bf, 16}} -> k_gather_qmm_w3_expert_bf16()
+            {3, {:f, 16}} -> k_gather_qmm_w3_expert_f16()
+            {6, {:bf, 16}} -> k_gather_qmm_w6_expert_bf16()
+            {6, {:f, 16}} -> k_gather_qmm_w6_expert_f16()
           end
 
         w_arg = resolve_buf(s.w_id, arg_read(), ctx)
 
-        if rem(arg_offset(w_arg), 16) != 0 do
+        if rem(arg_offset(w_arg), w_align) != 0 do
           throw(:metal4_encode_unsupported)
         end
 
@@ -343,7 +352,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
             u32!(m_lhs)::unsigned-little-32, u32!(max(t_dim, 1))::unsigned-little-32,
             u32!(x_mode_code)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
             bool_u32(s.lhs_idx_is_s32?)::unsigned-little-32, u32!(bm)::unsigned-little-32,
-            u32!(max_tiles)::unsigned-little-32, 0::unsigned-little-32>>
+            u32!(max_tiles)::unsigned-little-32, u32!(pad0)::unsigned-little-32>>
 
         [
           pack_cmd(
@@ -367,14 +376,18 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
 
       true ->
         kid =
-          case s.type do
-            {:bf, 16} -> k_gather_qmm_w4g64_dec_bf16()
-            {:f, 16} -> k_gather_qmm_w4g64_dec_f16()
+          case {bits, s.type} do
+            {4, {:bf, 16}} -> k_gather_qmm_w4g64_dec_bf16()
+            {4, {:f, 16}} -> k_gather_qmm_w4g64_dec_f16()
+            {3, {:bf, 16}} -> k_gather_qmm_w3_dec_bf16()
+            {3, {:f, 16}} -> k_gather_qmm_w3_dec_f16()
+            {6, {:bf, 16}} -> k_gather_qmm_w6_dec_bf16()
+            {6, {:f, 16}} -> k_gather_qmm_w6_dec_f16()
           end
 
         w_arg = resolve_buf(s.w_id, arg_read(), ctx)
 
-        if rem(arg_offset(w_arg), 16) != 0 do
+        if rem(arg_offset(w_arg), w_align) != 0 do
           throw(:metal4_encode_unsupported)
         end
 
@@ -409,7 +422,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
             u32!(x_mode_code)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
             bool_u32(s.rhs_idx_is_s32?)::unsigned-little-32,
             bool_u32(s.lhs_idx_is_s32?)::unsigned-little-32,
-            u32!(lanes_per_row)::unsigned-little-32, 0::unsigned-little-32>>
+            u32!(lanes_per_row)::unsigned-little-32, u32!(pad0)::unsigned-little-32>>
 
         [
           pack_cmd(
@@ -434,13 +447,18 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
     n = eval_dim(s.n, ctx.dims)
     k = eval_dim(s.k, ctx.dims)
     w_rows = eval_dim(s.w_rows, ctx.dims)
-    route_entry = Map.get(ctx.moe_routes, Map.get(s, :route_id))
+    bits = Map.get(s, :bits, 4)
+    gs = Map.get(s, :group_size, 64)
+    k_align = if bits == 4, do: 64, else: 32
+    w_align = if bits == 4, do: 16, else: 4
+    pad0 = if bits == 4, do: 0, else: gs
+    route_entry = if bits == 4, do: Map.get(ctx.moe_routes, Map.get(s, :route_id)), else: nil
 
     cond do
       m <= 0 or k_top <= 0 or n <= 0 ->
         []
 
-      e <= 0 or k <= 0 or rem(k, 64) != 0 ->
+      e <= 0 or k <= 0 or rem(k, k_align) != 0 or rem(k, gs) != 0 ->
         throw(:metal4_encode_unsupported)
 
       match?({true, _, _, _, _, _, _, _}, route_entry) ->
@@ -527,14 +545,16 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
 
       true ->
         kid =
-          case s.type do
-            {:bf, 16} -> k_gather_qmm_w4g64_glu_bf16()
-            {:f, 16} -> k_gather_qmm_w4g64_glu_f16()
+          case {bits, s.type} do
+            {4, {:bf, 16}} -> k_gather_qmm_w4g64_glu_bf16()
+            {4, {:f, 16}} -> k_gather_qmm_w4g64_glu_f16()
+            {3, {:bf, 16}} -> k_gather_qmm_w3_glu_bf16()
+            {3, {:f, 16}} -> k_gather_qmm_w3_glu_f16()
           end
 
         gw_arg = resolve_buf(s.gate_w_id, arg_read(), ctx)
 
-        if rem(arg_offset(gw_arg), 16) != 0 do
+        if rem(arg_offset(gw_arg), w_align) != 0 do
           throw(:metal4_encode_unsupported)
         end
 
@@ -542,7 +562,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
           if s.paired? do
             arg = resolve_buf(s.up_w_id, arg_read(), ctx)
 
-            if rem(arg_offset(arg), 16) != 0 do
+            if rem(arg_offset(arg), w_align) != 0 do
               throw(:metal4_encode_unsupported)
             end
 
@@ -580,7 +600,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
             u32!(s.up_off)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
             bool_u32(s.paired?)::unsigned-little-32, bool_u32(s.idx_is_s32?)::unsigned-little-32,
             u32!(flags)::unsigned-little-32, u32!(lanes_per_row)::unsigned-little-32,
-            0::unsigned-little-32>>
+            u32!(pad0)::unsigned-little-32>>
 
         [
           pack_cmd(
@@ -604,27 +624,37 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
     e = eval_dim(s.e, ctx.dims)
     n = eval_dim(s.n, ctx.dims)
     k = eval_dim(s.k, ctx.dims)
+    bits = Map.get(s, :bits, 4)
+    gs = Map.get(s, :group_size, 64)
+    k_align = if bits == 4, do: 64, else: 32
+    w_align = if bits == 4, do: 16, else: 4
 
     cond do
       m <= 0 or n <= 0 ->
         []
 
-      m > 8 or k_top <= 0 or e <= 0 or k <= 0 or rem(k, 64) != 0 ->
+      m > 8 or k_top <= 0 or e <= 0 or k <= 0 or rem(k, k_align) != 0 or rem(k, gs) != 0 ->
         throw(:metal4_encode_unsupported)
 
       true ->
         {kid, kid_inpl_base} =
-          case s.type do
-            {:bf, 16} ->
+          case {bits, s.type} do
+            {4, {:bf, 16}} ->
               {k_gather_qmm_w4g64_combine_bf16(), k_gather_qmm_w4g64_combine_bf16_inplace()}
 
-            {:f, 16} ->
+            {4, {:f, 16}} ->
               {k_gather_qmm_w4g64_combine_f16(), k_gather_qmm_w4g64_combine_f16_inplace()}
+
+            {3, {:bf, 16}} ->
+              {k_gather_qmm_w3_combine_bf16(), k_gather_qmm_w3_combine_bf16_inplace()}
+
+            {3, {:f, 16}} ->
+              {k_gather_qmm_w3_combine_f16(), k_gather_qmm_w3_combine_f16_inplace()}
           end
 
         w_arg = resolve_buf(s.w_id, arg_read(), ctx)
 
-        if rem(arg_offset(w_arg), 16) != 0 do
+        if rem(arg_offset(w_arg), w_align) != 0 do
           throw(:metal4_encode_unsupported)
         end
 
@@ -644,6 +674,11 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
         rows_per_tg = div(tg_x, lanes_per_row)
         gx = ceil_div(n, rows_per_tg)
 
+        has_bias_field =
+          if bits == 4,
+            do: bool_u32(s.has_bias?),
+            else: bool_u32(s.has_bias?) ||| encode_gsize_code(gs) <<< 1
+
         args = [
           resolve_buf(s.mid_id, arg_read(), ctx),
           w_arg,
@@ -659,10 +694,10 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
         params =
           <<u32!(m)::unsigned-little-32, u32!(k_top)::unsigned-little-32,
             u32!(e)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
-            bool_u32(s.has_bias?)::unsigned-little-32,
-            bool_u32(s.idx_is_s32?)::unsigned-little-32, u32!(w_dtype)::unsigned-little-32,
-            u32!(res_dtype)::unsigned-little-32, u32!(epilogue)::unsigned-little-32,
-            u32!(lanes_per_row)::unsigned-little-32, u32!(rg_flags)::unsigned-little-32>>
+            u32!(has_bias_field)::unsigned-little-32, bool_u32(s.idx_is_s32?)::unsigned-little-32,
+            u32!(w_dtype)::unsigned-little-32, u32!(res_dtype)::unsigned-little-32,
+            u32!(epilogue)::unsigned-little-32, u32!(lanes_per_row)::unsigned-little-32,
+            u32!(rg_flags)::unsigned-little-32>>
 
         [
           pack_cmd(
@@ -687,6 +722,12 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
     n = eval_dim(s.n, ctx.dims)
     k = eval_dim(s.k, ctx.dims)
     k_sh = eval_dim(s.k_sh, ctx.dims)
+    bits = Map.get(s, :bits, 4)
+    gs = Map.get(s, :group_size, 64)
+    sh_bits = Map.get(s, :sh_bits, 4)
+    sh_gs = Map.get(s, :sh_group_size, 64)
+    k_align = if bits == 4, do: 64, else: 32
+    w_align = if bits == 4, do: 16, else: 4
     has_hc? = Map.get(s, :has_hc?, false)
     hc_g = if has_hc?, do: eval_dim(s.hc_g, ctx.dims), else: 0
 
@@ -694,8 +735,8 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
       m <= 0 or n <= 0 ->
         []
 
-      m > 8 or k_top <= 0 or e <= 0 or k <= 0 or rem(k, 64) != 0 or k_sh <= 0 or
-          rem(k_sh, 64) != 0 ->
+      m > 8 or k_top <= 0 or e <= 0 or k <= 0 or rem(k, k_align) != 0 or rem(k, gs) != 0 or
+        k_sh <= 0 or rem(k_sh, k_align) != 0 or rem(k_sh, sh_gs) != 0 ->
         throw(:metal4_encode_unsupported)
 
       has_hc? and (hc_g < 1 or hc_g > 64) ->
@@ -703,20 +744,27 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
 
       true ->
         {kid, kid_inpl_base} =
-          case s.type do
-            {:bf, 16} ->
+          case {bits, s.type} do
+            {4, {:bf, 16}} ->
               {k_gather_qmm_w4g64_combine_shared_bf16(),
                k_gather_qmm_w4g64_combine_shared_bf16_inplace()}
 
-            {:f, 16} ->
+            {4, {:f, 16}} ->
               {k_gather_qmm_w4g64_combine_shared_f16(),
                k_gather_qmm_w4g64_combine_shared_f16_inplace()}
+
+            {3, {:bf, 16}} ->
+              {k_gather_qmm_w3_combine_shared_bf16(),
+               k_gather_qmm_w3_combine_shared_bf16_inplace()}
+
+            {3, {:f, 16}} ->
+              {k_gather_qmm_w3_combine_shared_f16(), k_gather_qmm_w3_combine_shared_f16_inplace()}
           end
 
         w_arg = resolve_buf(s.w_id, arg_read(), ctx)
         sh_w_arg = resolve_buf(s.sh_w_id, arg_read(), ctx)
 
-        if rem(arg_offset(w_arg), 16) != 0 or rem(arg_offset(sh_w_arg), 16) != 0 do
+        if rem(arg_offset(w_arg), w_align) != 0 or rem(arg_offset(sh_w_arg), w_align) != 0 do
           throw(:metal4_encode_unsupported)
         end
 
@@ -742,12 +790,22 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
             {0, 0}
           end
 
+        extra_flags =
+          if bits == 4 do
+            0
+          else
+            encode_gsize_code(gs) <<< 5 |||
+              encode_bits_code(sh_bits) <<< 7 |||
+              encode_gsize_code(sh_gs) <<< 9
+          end
+
         flags =
           bit(s.has_bias?, 0) |||
             bit(s.sh_has_bias?, 1) |||
             bit(s.idx_is_s32?, 2) |||
             bit(has_hc?, 3) |||
-            bit(hc_round_act?, 4)
+            bit(hc_round_act?, 4) |||
+            extra_flags
 
         args = [
           resolve_buf(s.mid_id, arg_read(), ctx),
@@ -792,6 +850,15 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
         ]
     end
   end
+
+  defp encode_gsize_code(32), do: 0
+  defp encode_gsize_code(64), do: 1
+  defp encode_gsize_code(128), do: 2
+
+  defp encode_bits_code(3), do: 0
+  defp encode_bits_code(4), do: 1
+  defp encode_bits_code(6), do: 2
+  defp encode_bits_code(8), do: 3
 
   defp select_moe_decode_lanes(k, _n) do
     cond do

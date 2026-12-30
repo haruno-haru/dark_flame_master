@@ -1758,3 +1758,559 @@ kernel void dfm_m4_qmm_w4_gemv_g64_swiglu_aux_##SFX(                            
 
 DEFINE_W4_GEMV_G64_SWIGLU_AUX(bf16, bfloat)
 DEFINE_W4_GEMV_G64_SWIGLU_AUX(f16,  half)
+
+/* =========================================================================
+ * Group A1b: W3 & W6 MLX Bitstream Quantized Decode GEMV (M <= 8)
+ *   - 3-bit: 32 weights = 3 uint words (12 bytes), 8 weights per 24-bit chunk
+ *   - 6-bit: 32 weights = 6 uint words (24 bytes), 4 weights per 24-bit chunk
+ * ========================================================================= */
+
+template <typename T, bool INPLACE>
+static void dfm_qmm_w3_gemv_impl(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device T *res,
+    device T *out,
+    constant QmmParams &p,
+    uint tgid_x,
+    uint sid,
+    uint lid
+) {
+    uint M = p.M;
+    uint N = p.N;
+    uint K = p.K;
+    bool has_bias = (p.has_bias != 0u);
+    uint epilogue = INPLACE ? 2u : p.epilogue;
+
+    uint r = tgid_x * 4u + sid;
+    if (r >= N) return;
+
+    if (K == 0u) {
+        if (lid == 0u) {
+            for (uint m = 0u; m < M; m++) {
+                ulong o_idx = ulong(m) * N + r;
+                float v = 0.0f;
+                if constexpr (INPLACE) v += float(out[o_idx]);
+                else if (epilogue == 1u) v += float(res[o_idx]);
+                out[o_idx] = T(v);
+            }
+        }
+        return;
+    }
+
+    uint k_words = (K * 3u) >> 5;
+    uint k_blks = K >> 5;
+    uint num_groups = K / p.group_size;
+    uint qg_shift = dfm_qg_shift_w4(p.group_size);
+
+    const device uint *w_r = w_packed + ulong(r) * k_words;
+    const device T *s_r = scales + ulong(r) * num_groups;
+    const device T *b_r = has_bias ? (biases + ulong(r) * num_groups) : s_r;
+
+    if (M == 1u) {
+        float acc0 = 0.0f;
+        if constexpr (!is_same_v<T, float>) {
+            if ((ulong(x) & 7ul) == 0ul) {
+                using Vec4 = vec<T, 4>;
+                const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x);
+                float4 acc4 = float4(0.0f);
+                if (has_bias) {
+                    for (uint q = lid; q < k_blks; q += 32u) {
+                        uint g = q >> qg_shift;
+                        float sc = float(s_r[g]);
+                        float bi = float(b_r[g]);
+                        const device uint *wp = w_r + q * 3u;
+                        uint v0, v1, v2, v3;
+                        dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                        uint xb = q << 3;
+                        acc4 = fma(float4(x4[xb + 0u]), fma(dfm_unpack_w3_lo4(v0), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 1u]), fma(dfm_unpack_w3_hi4(v0), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 2u]), fma(dfm_unpack_w3_lo4(v1), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 3u]), fma(dfm_unpack_w3_hi4(v1), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 4u]), fma(dfm_unpack_w3_lo4(v2), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 5u]), fma(dfm_unpack_w3_hi4(v2), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 6u]), fma(dfm_unpack_w3_lo4(v3), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 7u]), fma(dfm_unpack_w3_hi4(v3), sc, bi), acc4);
+                    }
+                } else {
+                    for (uint q = lid; q < k_blks; q += 32u) {
+                        uint g = q >> qg_shift;
+                        float sc = float(s_r[g]);
+                        const device uint *wp = w_r + q * 3u;
+                        uint v0, v1, v2, v3;
+                        dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                        uint xb = q << 3;
+                        acc4 = fma(float4(x4[xb + 0u]), (dfm_unpack_w3_lo4(v0) - 4.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 1u]), (dfm_unpack_w3_hi4(v0) - 4.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 2u]), (dfm_unpack_w3_lo4(v1) - 4.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 3u]), (dfm_unpack_w3_hi4(v1) - 4.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 4u]), (dfm_unpack_w3_lo4(v2) - 4.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 5u]), (dfm_unpack_w3_hi4(v2) - 4.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 6u]), (dfm_unpack_w3_lo4(v3) - 4.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 7u]), (dfm_unpack_w3_hi4(v3) - 4.0f) * sc, acc4);
+                    }
+                }
+                acc0 = (acc4.x + acc4.y) + (acc4.z + acc4.w);
+            } else {
+                for (uint q = lid; q < k_blks; q += 32u) {
+                    uint k_off = q << 5;
+                    uint g = q >> qg_shift;
+                    float sc = float(s_r[g]);
+                    float bi = has_bias ? float(b_r[g]) : 0.0f;
+                    const device uint *wp = w_r + q * 3u;
+                    uint v0, v1, v2, v3;
+                    dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                    float4 w0 = has_bias ? fma(dfm_unpack_w3_lo4(v0), sc, bi) : ((dfm_unpack_w3_lo4(v0) - 4.0f) * sc);
+                    float4 w1 = has_bias ? fma(dfm_unpack_w3_hi4(v0), sc, bi) : ((dfm_unpack_w3_hi4(v0) - 4.0f) * sc);
+                    float4 w2 = has_bias ? fma(dfm_unpack_w3_lo4(v1), sc, bi) : ((dfm_unpack_w3_lo4(v1) - 4.0f) * sc);
+                    float4 w3 = has_bias ? fma(dfm_unpack_w3_hi4(v1), sc, bi) : ((dfm_unpack_w3_hi4(v1) - 4.0f) * sc);
+                    float4 w4 = has_bias ? fma(dfm_unpack_w3_lo4(v2), sc, bi) : ((dfm_unpack_w3_lo4(v2) - 4.0f) * sc);
+                    float4 w5 = has_bias ? fma(dfm_unpack_w3_hi4(v2), sc, bi) : ((dfm_unpack_w3_hi4(v2) - 4.0f) * sc);
+                    float4 w6 = has_bias ? fma(dfm_unpack_w3_lo4(v3), sc, bi) : ((dfm_unpack_w3_lo4(v3) - 4.0f) * sc);
+                    float4 w7 = has_bias ? fma(dfm_unpack_w3_hi4(v3), sc, bi) : ((dfm_unpack_w3_hi4(v3) - 4.0f) * sc);
+                    float4 d = float4(x[k_off + 0],  x[k_off + 1],  x[k_off + 2],  x[k_off + 3]) * w0;
+                    d = fma(float4(x[k_off + 4],  x[k_off + 5],  x[k_off + 6],  x[k_off + 7]),  w1, d);
+                    d = fma(float4(x[k_off + 8],  x[k_off + 9],  x[k_off + 10], x[k_off + 11]), w2, d);
+                    d = fma(float4(x[k_off + 12], x[k_off + 13], x[k_off + 14], x[k_off + 15]), w3, d);
+                    d = fma(float4(x[k_off + 16], x[k_off + 17], x[k_off + 18], x[k_off + 19]), w4, d);
+                    d = fma(float4(x[k_off + 20], x[k_off + 21], x[k_off + 22], x[k_off + 23]), w5, d);
+                    d = fma(float4(x[k_off + 24], x[k_off + 25], x[k_off + 26], x[k_off + 27]), w6, d);
+                    d = fma(float4(x[k_off + 28], x[k_off + 29], x[k_off + 30], x[k_off + 31]), w7, d);
+                    acc0 += (d.x + d.y) + (d.z + d.w);
+                }
+            }
+        } else {
+            for (uint q = lid; q < k_blks; q += 32u) {
+                uint k_off = q << 5;
+                uint g = q >> qg_shift;
+                float sc = float(s_r[g]);
+                float bi = has_bias ? float(b_r[g]) : 0.0f;
+                const device uint *wp = w_r + q * 3u;
+                uint v0, v1, v2, v3;
+                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                float4 w0 = has_bias ? fma(dfm_unpack_w3_lo4(v0), sc, bi) : ((dfm_unpack_w3_lo4(v0) - 4.0f) * sc);
+                float4 w1 = has_bias ? fma(dfm_unpack_w3_hi4(v0), sc, bi) : ((dfm_unpack_w3_hi4(v0) - 4.0f) * sc);
+                float4 w2 = has_bias ? fma(dfm_unpack_w3_lo4(v1), sc, bi) : ((dfm_unpack_w3_lo4(v1) - 4.0f) * sc);
+                float4 w3 = has_bias ? fma(dfm_unpack_w3_hi4(v1), sc, bi) : ((dfm_unpack_w3_hi4(v1) - 4.0f) * sc);
+                float4 w4 = has_bias ? fma(dfm_unpack_w3_lo4(v2), sc, bi) : ((dfm_unpack_w3_lo4(v2) - 4.0f) * sc);
+                float4 w5 = has_bias ? fma(dfm_unpack_w3_hi4(v2), sc, bi) : ((dfm_unpack_w3_hi4(v2) - 4.0f) * sc);
+                float4 w6 = has_bias ? fma(dfm_unpack_w3_lo4(v3), sc, bi) : ((dfm_unpack_w3_lo4(v3) - 4.0f) * sc);
+                float4 w7 = has_bias ? fma(dfm_unpack_w3_hi4(v3), sc, bi) : ((dfm_unpack_w3_hi4(v3) - 4.0f) * sc);
+                float4 d = float4(x[k_off + 0],  x[k_off + 1],  x[k_off + 2],  x[k_off + 3]) * w0;
+                d = fma(float4(x[k_off + 4],  x[k_off + 5],  x[k_off + 6],  x[k_off + 7]),  w1, d);
+                d = fma(float4(x[k_off + 8],  x[k_off + 9],  x[k_off + 10], x[k_off + 11]), w2, d);
+                d = fma(float4(x[k_off + 12], x[k_off + 13], x[k_off + 14], x[k_off + 15]), w3, d);
+                d = fma(float4(x[k_off + 16], x[k_off + 17], x[k_off + 18], x[k_off + 19]), w4, d);
+                d = fma(float4(x[k_off + 20], x[k_off + 21], x[k_off + 22], x[k_off + 23]), w5, d);
+                d = fma(float4(x[k_off + 24], x[k_off + 25], x[k_off + 26], x[k_off + 27]), w6, d);
+                d = fma(float4(x[k_off + 28], x[k_off + 29], x[k_off + 30], x[k_off + 31]), w7, d);
+                acc0 += (d.x + d.y) + (d.z + d.w);
+            }
+        }
+        acc0 = simd_sum(acc0);
+        if (lid == 0u) {
+            if constexpr (INPLACE) acc0 += float(out[r]);
+            else if (epilogue == 1u) acc0 += float(res[r]);
+            out[r] = T(acc0);
+        }
+        return;
+    }
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if constexpr (!is_same_v<T, float>) {
+        if ((ulong(x) & 7ul) == 0ul) {
+            using Vec4 = vec<T, 4>;
+            uint k_vec4 = K >> 2;
+            const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x);
+            for (uint q = lid; q < k_blks; q += 32u) {
+                uint xb = q << 3;
+                uint g = q >> qg_shift;
+                float sc = float(s_r[g]);
+                float bi = has_bias ? float(b_r[g]) : 0.0f;
+                const device uint *wp = w_r + q * 3u;
+                uint v0, v1, v2, v3;
+                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                float4 w0 = has_bias ? fma(dfm_unpack_w3_lo4(v0), sc, bi) : ((dfm_unpack_w3_lo4(v0) - 4.0f) * sc);
+                float4 w1 = has_bias ? fma(dfm_unpack_w3_hi4(v0), sc, bi) : ((dfm_unpack_w3_hi4(v0) - 4.0f) * sc);
+                float4 w2 = has_bias ? fma(dfm_unpack_w3_lo4(v1), sc, bi) : ((dfm_unpack_w3_lo4(v1) - 4.0f) * sc);
+                float4 w3 = has_bias ? fma(dfm_unpack_w3_hi4(v1), sc, bi) : ((dfm_unpack_w3_hi4(v1) - 4.0f) * sc);
+                float4 w4 = has_bias ? fma(dfm_unpack_w3_lo4(v2), sc, bi) : ((dfm_unpack_w3_lo4(v2) - 4.0f) * sc);
+                float4 w5 = has_bias ? fma(dfm_unpack_w3_hi4(v2), sc, bi) : ((dfm_unpack_w3_hi4(v2) - 4.0f) * sc);
+                float4 w6 = has_bias ? fma(dfm_unpack_w3_lo4(v3), sc, bi) : ((dfm_unpack_w3_lo4(v3) - 4.0f) * sc);
+                float4 w7 = has_bias ? fma(dfm_unpack_w3_hi4(v3), sc, bi) : ((dfm_unpack_w3_hi4(v3) - 4.0f) * sc);
+                for (uint m = 0u; m < M; m++) {
+                    const device Vec4 *xm4 = x4 + ulong(m) * k_vec4 + xb;
+                    float4 d = float4(xm4[0]) * w0;
+                    d = fma(float4(xm4[1]), w1, d);
+                    d = fma(float4(xm4[2]), w2, d);
+                    d = fma(float4(xm4[3]), w3, d);
+                    d = fma(float4(xm4[4]), w4, d);
+                    d = fma(float4(xm4[5]), w5, d);
+                    d = fma(float4(xm4[6]), w6, d);
+                    d = fma(float4(xm4[7]), w7, d);
+                    acc[m] += (d.x + d.y) + (d.z + d.w);
+                }
+            }
+            for (uint m = 0u; m < M; m++) {
+                float v = simd_sum(acc[m]);
+                if (lid == 0u) {
+                    ulong o_idx = ulong(m) * N + r;
+                    if constexpr (INPLACE) v += float(out[o_idx]);
+                    else if (epilogue == 1u) v += float(res[o_idx]);
+                    out[o_idx] = T(v);
+                }
+            }
+            return;
+        }
+    }
+    for (uint q = lid; q < k_blks; q += 32u) {
+        uint k_off = q << 5;
+        uint g = q >> qg_shift;
+        float sc = float(s_r[g]);
+        float bi = has_bias ? float(b_r[g]) : 0.0f;
+        const device uint *wp = w_r + q * 3u;
+        uint v0, v1, v2, v3;
+        dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+        float4 w0 = has_bias ? fma(dfm_unpack_w3_lo4(v0), sc, bi) : ((dfm_unpack_w3_lo4(v0) - 4.0f) * sc);
+        float4 w1 = has_bias ? fma(dfm_unpack_w3_hi4(v0), sc, bi) : ((dfm_unpack_w3_hi4(v0) - 4.0f) * sc);
+        float4 w2 = has_bias ? fma(dfm_unpack_w3_lo4(v1), sc, bi) : ((dfm_unpack_w3_lo4(v1) - 4.0f) * sc);
+        float4 w3 = has_bias ? fma(dfm_unpack_w3_hi4(v1), sc, bi) : ((dfm_unpack_w3_hi4(v1) - 4.0f) * sc);
+        float4 w4 = has_bias ? fma(dfm_unpack_w3_lo4(v2), sc, bi) : ((dfm_unpack_w3_lo4(v2) - 4.0f) * sc);
+        float4 w5 = has_bias ? fma(dfm_unpack_w3_hi4(v2), sc, bi) : ((dfm_unpack_w3_hi4(v2) - 4.0f) * sc);
+        float4 w6 = has_bias ? fma(dfm_unpack_w3_lo4(v3), sc, bi) : ((dfm_unpack_w3_lo4(v3) - 4.0f) * sc);
+        float4 w7 = has_bias ? fma(dfm_unpack_w3_hi4(v3), sc, bi) : ((dfm_unpack_w3_hi4(v3) - 4.0f) * sc);
+        for (uint m = 0u; m < M; m++) {
+            const device T *xm = x + ulong(m) * K + k_off;
+            float4 d = float4(xm[0], xm[1], xm[2], xm[3]) * w0;
+            d = fma(float4(xm[4],  xm[5],  xm[6],  xm[7]),  w1, d);
+            d = fma(float4(xm[8],  xm[9],  xm[10], xm[11]), w2, d);
+            d = fma(float4(xm[12], xm[13], xm[14], xm[15]), w3, d);
+            d = fma(float4(xm[16], xm[17], xm[18], xm[19]), w4, d);
+            d = fma(float4(xm[20], xm[21], xm[22], xm[23]), w5, d);
+            d = fma(float4(xm[24], xm[25], xm[26], xm[27]), w6, d);
+            d = fma(float4(xm[28], xm[29], xm[30], xm[31]), w7, d);
+            acc[m] += (d.x + d.y) + (d.z + d.w);
+        }
+    }
+
+    for (uint m = 0u; m < M; m++) {
+        float v = simd_sum(acc[m]);
+        if (lid == 0u) {
+            ulong o_idx = ulong(m) * N + r;
+            if constexpr (INPLACE) v += float(out[o_idx]);
+            else if (epilogue == 1u) v += float(res[o_idx]);
+            out[o_idx] = T(v);
+        }
+    }
+}
+
+template <typename T, bool INPLACE>
+static void dfm_qmm_w6_gemv_impl(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device T *res,
+    device T *out,
+    constant QmmParams &p,
+    uint tgid_x,
+    uint sid,
+    uint lid
+) {
+    uint M = p.M;
+    uint N = p.N;
+    uint K = p.K;
+    bool has_bias = (p.has_bias != 0u);
+    uint epilogue = INPLACE ? 2u : p.epilogue;
+
+    uint r = tgid_x * 4u + sid;
+    if (r >= N) return;
+
+    if (K == 0u) {
+        if (lid == 0u) {
+            for (uint m = 0u; m < M; m++) {
+                ulong o_idx = ulong(m) * N + r;
+                float v = 0.0f;
+                if constexpr (INPLACE) v += float(out[o_idx]);
+                else if (epilogue == 1u) v += float(res[o_idx]);
+                out[o_idx] = T(v);
+            }
+        }
+        return;
+    }
+
+    uint k_words = (K * 6u) >> 5;
+    uint k_blks = K >> 5;
+    uint num_groups = K / p.group_size;
+    uint qg_shift = dfm_qg_shift_w4(p.group_size);
+
+    const device uint *w_r = w_packed + ulong(r) * k_words;
+    const device T *s_r = scales + ulong(r) * num_groups;
+    const device T *b_r = has_bias ? (biases + ulong(r) * num_groups) : s_r;
+
+    if (M == 1u) {
+        float acc0 = 0.0f;
+        if constexpr (!is_same_v<T, float>) {
+            if ((ulong(x) & 7ul) == 0ul) {
+                using Vec4 = vec<T, 4>;
+                const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x);
+                float4 acc4 = float4(0.0f);
+                if (has_bias) {
+                    for (uint q = lid; q < k_blks; q += 32u) {
+                        uint g = q >> qg_shift;
+                        float sc = float(s_r[g]);
+                        float bi = float(b_r[g]);
+                        const device uint *wp = w_r + q * 6u;
+                        uint v0, v1, v2, v3, v4, v5, v6, v7;
+                        dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                        dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
+                        uint xb = q << 3;
+                        acc4 = fma(float4(x4[xb + 0u]), fma(dfm_unpack_w6_4(v0), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 1u]), fma(dfm_unpack_w6_4(v1), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 2u]), fma(dfm_unpack_w6_4(v2), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 3u]), fma(dfm_unpack_w6_4(v3), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 4u]), fma(dfm_unpack_w6_4(v4), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 5u]), fma(dfm_unpack_w6_4(v5), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 6u]), fma(dfm_unpack_w6_4(v6), sc, bi), acc4);
+                        acc4 = fma(float4(x4[xb + 7u]), fma(dfm_unpack_w6_4(v7), sc, bi), acc4);
+                    }
+                } else {
+                    for (uint q = lid; q < k_blks; q += 32u) {
+                        uint g = q >> qg_shift;
+                        float sc = float(s_r[g]);
+                        const device uint *wp = w_r + q * 6u;
+                        uint v0, v1, v2, v3, v4, v5, v6, v7;
+                        dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                        dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
+                        uint xb = q << 3;
+                        acc4 = fma(float4(x4[xb + 0u]), (dfm_unpack_w6_4(v0) - 32.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 1u]), (dfm_unpack_w6_4(v1) - 32.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 2u]), (dfm_unpack_w6_4(v2) - 32.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 3u]), (dfm_unpack_w6_4(v3) - 32.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 4u]), (dfm_unpack_w6_4(v4) - 32.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 5u]), (dfm_unpack_w6_4(v5) - 32.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 6u]), (dfm_unpack_w6_4(v6) - 32.0f) * sc, acc4);
+                        acc4 = fma(float4(x4[xb + 7u]), (dfm_unpack_w6_4(v7) - 32.0f) * sc, acc4);
+                    }
+                }
+                acc0 = (acc4.x + acc4.y) + (acc4.z + acc4.w);
+            } else {
+                for (uint q = lid; q < k_blks; q += 32u) {
+                    uint k_off = q << 5;
+                    uint g = q >> qg_shift;
+                    float sc = float(s_r[g]);
+                    float bi = has_bias ? float(b_r[g]) : 0.0f;
+                    const device uint *wp = w_r + q * 6u;
+                    uint v0, v1, v2, v3, v4, v5, v6, v7;
+                    dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                    dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
+                    float4 w0 = has_bias ? fma(dfm_unpack_w6_4(v0), sc, bi) : ((dfm_unpack_w6_4(v0) - 32.0f) * sc);
+                    float4 w1 = has_bias ? fma(dfm_unpack_w6_4(v1), sc, bi) : ((dfm_unpack_w6_4(v1) - 32.0f) * sc);
+                    float4 w2 = has_bias ? fma(dfm_unpack_w6_4(v2), sc, bi) : ((dfm_unpack_w6_4(v2) - 32.0f) * sc);
+                    float4 w3 = has_bias ? fma(dfm_unpack_w6_4(v3), sc, bi) : ((dfm_unpack_w6_4(v3) - 32.0f) * sc);
+                    float4 w4 = has_bias ? fma(dfm_unpack_w6_4(v4), sc, bi) : ((dfm_unpack_w6_4(v4) - 32.0f) * sc);
+                    float4 w5 = has_bias ? fma(dfm_unpack_w6_4(v5), sc, bi) : ((dfm_unpack_w6_4(v5) - 32.0f) * sc);
+                    float4 w6 = has_bias ? fma(dfm_unpack_w6_4(v6), sc, bi) : ((dfm_unpack_w6_4(v6) - 32.0f) * sc);
+                    float4 w7 = has_bias ? fma(dfm_unpack_w6_4(v7), sc, bi) : ((dfm_unpack_w6_4(v7) - 32.0f) * sc);
+                    float4 d = float4(x[k_off + 0],  x[k_off + 1],  x[k_off + 2],  x[k_off + 3]) * w0;
+                    d = fma(float4(x[k_off + 4],  x[k_off + 5],  x[k_off + 6],  x[k_off + 7]),  w1, d);
+                    d = fma(float4(x[k_off + 8],  x[k_off + 9],  x[k_off + 10], x[k_off + 11]), w2, d);
+                    d = fma(float4(x[k_off + 12], x[k_off + 13], x[k_off + 14], x[k_off + 15]), w3, d);
+                    d = fma(float4(x[k_off + 16], x[k_off + 17], x[k_off + 18], x[k_off + 19]), w4, d);
+                    d = fma(float4(x[k_off + 20], x[k_off + 21], x[k_off + 22], x[k_off + 23]), w5, d);
+                    d = fma(float4(x[k_off + 24], x[k_off + 25], x[k_off + 26], x[k_off + 27]), w6, d);
+                    d = fma(float4(x[k_off + 28], x[k_off + 29], x[k_off + 30], x[k_off + 31]), w7, d);
+                    acc0 += (d.x + d.y) + (d.z + d.w);
+                }
+            }
+        } else {
+            for (uint q = lid; q < k_blks; q += 32u) {
+                uint k_off = q << 5;
+                uint g = q >> qg_shift;
+                float sc = float(s_r[g]);
+                float bi = has_bias ? float(b_r[g]) : 0.0f;
+                const device uint *wp = w_r + q * 6u;
+                uint v0, v1, v2, v3, v4, v5, v6, v7;
+                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
+                float4 w0 = has_bias ? fma(dfm_unpack_w6_4(v0), sc, bi) : ((dfm_unpack_w6_4(v0) - 32.0f) * sc);
+                float4 w1 = has_bias ? fma(dfm_unpack_w6_4(v1), sc, bi) : ((dfm_unpack_w6_4(v1) - 32.0f) * sc);
+                float4 w2 = has_bias ? fma(dfm_unpack_w6_4(v2), sc, bi) : ((dfm_unpack_w6_4(v2) - 32.0f) * sc);
+                float4 w3 = has_bias ? fma(dfm_unpack_w6_4(v3), sc, bi) : ((dfm_unpack_w6_4(v3) - 32.0f) * sc);
+                float4 w4 = has_bias ? fma(dfm_unpack_w6_4(v4), sc, bi) : ((dfm_unpack_w6_4(v4) - 32.0f) * sc);
+                float4 w5 = has_bias ? fma(dfm_unpack_w6_4(v5), sc, bi) : ((dfm_unpack_w6_4(v5) - 32.0f) * sc);
+                float4 w6 = has_bias ? fma(dfm_unpack_w6_4(v6), sc, bi) : ((dfm_unpack_w6_4(v6) - 32.0f) * sc);
+                float4 w7 = has_bias ? fma(dfm_unpack_w6_4(v7), sc, bi) : ((dfm_unpack_w6_4(v7) - 32.0f) * sc);
+                float4 d = float4(x[k_off + 0],  x[k_off + 1],  x[k_off + 2],  x[k_off + 3]) * w0;
+                d = fma(float4(x[k_off + 4],  x[k_off + 5],  x[k_off + 6],  x[k_off + 7]),  w1, d);
+                d = fma(float4(x[k_off + 8],  x[k_off + 9],  x[k_off + 10], x[k_off + 11]), w2, d);
+                d = fma(float4(x[k_off + 12], x[k_off + 13], x[k_off + 14], x[k_off + 15]), w3, d);
+                d = fma(float4(x[k_off + 16], x[k_off + 17], x[k_off + 18], x[k_off + 19]), w4, d);
+                d = fma(float4(x[k_off + 20], x[k_off + 21], x[k_off + 22], x[k_off + 23]), w5, d);
+                d = fma(float4(x[k_off + 24], x[k_off + 25], x[k_off + 26], x[k_off + 27]), w6, d);
+                d = fma(float4(x[k_off + 28], x[k_off + 29], x[k_off + 30], x[k_off + 31]), w7, d);
+                acc0 += (d.x + d.y) + (d.z + d.w);
+            }
+        }
+        acc0 = simd_sum(acc0);
+        if (lid == 0u) {
+            if constexpr (INPLACE) acc0 += float(out[r]);
+            else if (epilogue == 1u) acc0 += float(res[r]);
+            out[r] = T(acc0);
+        }
+        return;
+    }
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if constexpr (!is_same_v<T, float>) {
+        if ((ulong(x) & 7ul) == 0ul) {
+            using Vec4 = vec<T, 4>;
+            uint k_vec4 = K >> 2;
+            const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x);
+            for (uint q = lid; q < k_blks; q += 32u) {
+                uint xb = q << 3;
+                uint g = q >> qg_shift;
+                float sc = float(s_r[g]);
+                float bi = has_bias ? float(b_r[g]) : 0.0f;
+                const device uint *wp = w_r + q * 6u;
+                uint v0, v1, v2, v3, v4, v5, v6, v7;
+                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
+                float4 w0 = has_bias ? fma(dfm_unpack_w6_4(v0), sc, bi) : ((dfm_unpack_w6_4(v0) - 32.0f) * sc);
+                float4 w1 = has_bias ? fma(dfm_unpack_w6_4(v1), sc, bi) : ((dfm_unpack_w6_4(v1) - 32.0f) * sc);
+                float4 w2 = has_bias ? fma(dfm_unpack_w6_4(v2), sc, bi) : ((dfm_unpack_w6_4(v2) - 32.0f) * sc);
+                float4 w3 = has_bias ? fma(dfm_unpack_w6_4(v3), sc, bi) : ((dfm_unpack_w6_4(v3) - 32.0f) * sc);
+                float4 w4 = has_bias ? fma(dfm_unpack_w6_4(v4), sc, bi) : ((dfm_unpack_w6_4(v4) - 32.0f) * sc);
+                float4 w5 = has_bias ? fma(dfm_unpack_w6_4(v5), sc, bi) : ((dfm_unpack_w6_4(v5) - 32.0f) * sc);
+                float4 w6 = has_bias ? fma(dfm_unpack_w6_4(v6), sc, bi) : ((dfm_unpack_w6_4(v6) - 32.0f) * sc);
+                float4 w7 = has_bias ? fma(dfm_unpack_w6_4(v7), sc, bi) : ((dfm_unpack_w6_4(v7) - 32.0f) * sc);
+                for (uint m = 0u; m < M; m++) {
+                    const device Vec4 *xm4 = x4 + ulong(m) * k_vec4 + xb;
+                    float4 d = float4(xm4[0]) * w0;
+                    d = fma(float4(xm4[1]), w1, d);
+                    d = fma(float4(xm4[2]), w2, d);
+                    d = fma(float4(xm4[3]), w3, d);
+                    d = fma(float4(xm4[4]), w4, d);
+                    d = fma(float4(xm4[5]), w5, d);
+                    d = fma(float4(xm4[6]), w6, d);
+                    d = fma(float4(xm4[7]), w7, d);
+                    acc[m] += (d.x + d.y) + (d.z + d.w);
+                }
+            }
+            for (uint m = 0u; m < M; m++) {
+                float v = simd_sum(acc[m]);
+                if (lid == 0u) {
+                    ulong o_idx = ulong(m) * N + r;
+                    if constexpr (INPLACE) v += float(out[o_idx]);
+                    else if (epilogue == 1u) v += float(res[o_idx]);
+                    out[o_idx] = T(v);
+                }
+            }
+            return;
+        }
+    }
+    for (uint q = lid; q < k_blks; q += 32u) {
+        uint k_off = q << 5;
+        uint g = q >> qg_shift;
+        float sc = float(s_r[g]);
+        float bi = has_bias ? float(b_r[g]) : 0.0f;
+        const device uint *wp = w_r + q * 6u;
+        uint v0, v1, v2, v3, v4, v5, v6, v7;
+        dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+        dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
+        float4 w0 = has_bias ? fma(dfm_unpack_w6_4(v0), sc, bi) : ((dfm_unpack_w6_4(v0) - 32.0f) * sc);
+        float4 w1 = has_bias ? fma(dfm_unpack_w6_4(v1), sc, bi) : ((dfm_unpack_w6_4(v1) - 32.0f) * sc);
+        float4 w2 = has_bias ? fma(dfm_unpack_w6_4(v2), sc, bi) : ((dfm_unpack_w6_4(v2) - 32.0f) * sc);
+        float4 w3 = has_bias ? fma(dfm_unpack_w6_4(v3), sc, bi) : ((dfm_unpack_w6_4(v3) - 32.0f) * sc);
+        float4 w4 = has_bias ? fma(dfm_unpack_w6_4(v4), sc, bi) : ((dfm_unpack_w6_4(v4) - 32.0f) * sc);
+        float4 w5 = has_bias ? fma(dfm_unpack_w6_4(v5), sc, bi) : ((dfm_unpack_w6_4(v5) - 32.0f) * sc);
+        float4 w6 = has_bias ? fma(dfm_unpack_w6_4(v6), sc, bi) : ((dfm_unpack_w6_4(v6) - 32.0f) * sc);
+        float4 w7 = has_bias ? fma(dfm_unpack_w6_4(v7), sc, bi) : ((dfm_unpack_w6_4(v7) - 32.0f) * sc);
+        for (uint m = 0u; m < M; m++) {
+            const device T *xm = x + ulong(m) * K + k_off;
+            float4 d = float4(xm[0], xm[1], xm[2], xm[3]) * w0;
+            d = fma(float4(xm[4],  xm[5],  xm[6],  xm[7]),  w1, d);
+            d = fma(float4(xm[8],  xm[9],  xm[10], xm[11]), w2, d);
+            d = fma(float4(xm[12], xm[13], xm[14], xm[15]), w3, d);
+            d = fma(float4(xm[16], xm[17], xm[18], xm[19]), w4, d);
+            d = fma(float4(xm[20], xm[21], xm[22], xm[23]), w5, d);
+            d = fma(float4(xm[24], xm[25], xm[26], xm[27]), w6, d);
+            d = fma(float4(xm[28], xm[29], xm[30], xm[31]), w7, d);
+            acc[m] += (d.x + d.y) + (d.z + d.w);
+        }
+    }
+
+    for (uint m = 0u; m < M; m++) {
+        float v = simd_sum(acc[m]);
+        if (lid == 0u) {
+            ulong o_idx = ulong(m) * N + r;
+            if constexpr (INPLACE) v += float(out[o_idx]);
+            else if (epilogue == 1u) v += float(res[o_idx]);
+            out[o_idx] = T(v);
+        }
+    }
+}
+
+#define DEFINE_QMM_W36_GEMV_KERNELS(SFX, T)                                               \
+kernel void dfm_m4_qmm_w3_gemv_##SFX(                                                     \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *res [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmParams &p [[buffer(6)]],                                                  \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    dfm_qmm_w3_gemv_impl<T, false>(x, w, s, b, res, out, p, tgid_x, sid, lid);            \
+}                                                                                         \
+kernel void dfm_m4_qmm_w3_gemv_##SFX##_inplace(                                           \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *res [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmParams &p [[buffer(6)]],                                                  \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    dfm_qmm_w3_gemv_impl<T, true>(x, w, s, b, res, out, p, tgid_x, sid, lid);             \
+}                                                                                         \
+kernel void dfm_m4_qmm_w6_gemv_##SFX(                                                     \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *res [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmParams &p [[buffer(6)]],                                                  \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    dfm_qmm_w6_gemv_impl<T, false>(x, w, s, b, res, out, p, tgid_x, sid, lid);            \
+}                                                                                         \
+kernel void dfm_m4_qmm_w6_gemv_##SFX##_inplace(                                           \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *res [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmParams &p [[buffer(6)]],                                                  \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    dfm_qmm_w6_gemv_impl<T, true>(x, w, s, b, res, out, p, tgid_x, sid, lid);             \
+}
+
+DEFINE_QMM_W36_GEMV_KERNELS(bf16, bfloat)
+DEFINE_QMM_W36_GEMV_KERNELS(f16,  half)
+DEFINE_QMM_W36_GEMV_KERNELS(f32,  float)

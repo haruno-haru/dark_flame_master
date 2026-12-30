@@ -1057,64 +1057,82 @@ defmodule DarkFlameMaster.Graph.Lower do
         end
 
       %Quantization.Dequantize{} = spec ->
-        Types.validate_target_type!(t.type, state.target)
+        if spec.bits in [3, 6] and state.target != :gpu do
+          lower_inlined_block_body(traced_res, arg_ids, eid, state)
+        else
+          Types.validate_target_type!(t.type, state.target)
 
-        add_node(
-          eid,
-          %{
-            op: :quant_dequantize,
-            bits: spec.bits,
-            group_size: spec.group_size,
-            mode: spec.mode,
-            args: arg_ids,
-            shape: t.shape,
-            type: t.type
-          },
-          state
-        )
+          add_node(
+            eid,
+            %{
+              op: :quant_dequantize,
+              bits: spec.bits,
+              group_size: spec.group_size,
+              mode: spec.mode,
+              args: arg_ids,
+              shape: t.shape,
+              type: t.type
+            },
+            state
+          )
+        end
 
       %Quantization.MatMul{} = spec ->
-        Types.validate_target_type!(t.type, state.target)
+        if spec.bits in [3, 6] and
+             (state.target != :gpu or spec.x_type != spec.scale_type or
+                spec.out_type != spec.scale_type) do
+          lower_inlined_block_body(traced_res, arg_ids, eid, state)
+        else
+          Types.validate_target_type!(t.type, state.target)
 
-        add_node(
-          eid,
-          %{
-            op: :quant_matmul,
-            bits: spec.bits,
-            group_size: spec.group_size,
-            mode: spec.mode,
-            n: spec.n,
-            k: spec.k,
-            args: arg_ids,
-            shape: t.shape,
-            type: t.type
-          },
-          state
-        )
+          add_node(
+            eid,
+            %{
+              op: :quant_matmul,
+              bits: spec.bits,
+              group_size: spec.group_size,
+              mode: spec.mode,
+              n: spec.n,
+              k: spec.k,
+              args: arg_ids,
+              shape: t.shape,
+              type: t.type
+            },
+            state
+          )
+        end
 
       %Quantization.GatherMatMul{} = spec ->
-        Types.validate_target_type!(t.type, state.target)
+        if spec.bits in [3, 6] and
+             (state.target != :gpu or spec.out_type not in [{:bf, 16}, {:f, 16}] or
+                spec.x_type != spec.out_type or spec.scale_type != spec.out_type or
+                spec.rhs_idx_type not in [{:s, 32}, {:s, 64}] or
+                spec.lhs_idx_type not in [nil, {:s, 32}, {:s, 64}]) do
+          lower_inlined_block_body(traced_res, arg_ids, eid, state)
+        else
+          Types.validate_target_type!(t.type, state.target)
 
-        add_node(
-          eid,
-          %{
-            op: :gather_quant_matmul,
-            bits: spec.bits,
-            group_size: spec.group_size,
-            mode: spec.mode,
-            e: spec.e,
-            n: spec.n,
-            k: spec.k,
-            x_mode: spec.x_mode,
-            t_dim: spec.t_dim,
-            m_lhs: spec.m_lhs,
-            sorted_indices: spec.sorted_indices,
-            args: arg_ids,
-            shape: t.shape,
-            type: t.type
-          },
-          state
-        )
+          add_node(
+            eid,
+            %{
+              op: :gather_quant_matmul,
+              bits: spec.bits,
+              group_size: spec.group_size,
+              mode: spec.mode,
+              e: spec.e,
+              n: spec.n,
+              k: spec.k,
+              x_mode: spec.x_mode,
+              t_dim: spec.t_dim,
+              m_lhs: spec.m_lhs,
+              sorted_indices: spec.sorted_indices,
+              args: arg_ids,
+              shape: t.shape,
+              type: t.type
+            },
+            state
+          )
+        end
 
       %Nx.Block.CumulativeSum{axis: axis, reverse: reverse} ->
         lower_cumulative_scan_block(:sum, axis, reverse, arg_ids, traced_res, eid, t, state)
@@ -1450,41 +1468,47 @@ defmodule DarkFlameMaster.Graph.Lower do
               end
 
             %Quantization.Quantize{} = spec ->
-              Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
-              k_outs = length(tuple_list)
-              base_id = state.next_id
-              all_out_ids = Enum.to_list(base_id..(base_id + k_outs - 1))
+              if spec.bits in [3, 6] do
+                {ids, state} = lower_inlined_block_tuple(tuple_list, arg_ids, state)
+                state = put_in(state.block_tuple_outputs[block_eid], ids)
+                {ids, state}
+              else
+                Enum.each(tuple_list, &Types.validate_target_type!(&1.type, state.target))
+                k_outs = length(tuple_list)
+                base_id = state.next_id
+                all_out_ids = Enum.to_list(base_id..(base_id + k_outs - 1))
 
-              state =
-                tuple_list
-                |> Enum.with_index()
-                |> Enum.reduce(state, fn {leaf, idx}, acc ->
-                  nid = base_id + idx
+                state =
+                  tuple_list
+                  |> Enum.with_index()
+                  |> Enum.reduce(state, fn {leaf, idx}, acc ->
+                    nid = base_id + idx
 
-                  node = %{
-                    id: nid,
-                    op: :quant_quantize,
-                    bits: spec.bits,
-                    group_size: spec.group_size,
-                    mode: spec.mode,
-                    group_id: block_eid,
-                    output_index: idx,
-                    output_ids: all_out_ids,
-                    args: arg_ids,
-                    shape: leaf.shape,
-                    type: leaf.type
-                  }
+                    node = %{
+                      id: nid,
+                      op: :quant_quantize,
+                      bits: spec.bits,
+                      group_size: spec.group_size,
+                      mode: spec.mode,
+                      group_id: block_eid,
+                      output_index: idx,
+                      output_ids: all_out_ids,
+                      args: arg_ids,
+                      shape: leaf.shape,
+                      type: leaf.type
+                    }
 
-                  %{
-                    acc
-                    | next_id: nid + 1,
-                      nodes: Map.put(acc.nodes, nid, node),
-                      order: [nid | acc.order]
-                  }
-                end)
+                    %{
+                      acc
+                      | next_id: nid + 1,
+                        nodes: Map.put(acc.nodes, nid, node),
+                        order: [nid | acc.order]
+                    }
+                  end)
 
-              state = put_in(state.block_tuple_outputs[block_eid], all_out_ids)
-              {all_out_ids, state}
+                state = put_in(state.block_tuple_outputs[block_eid], all_out_ids)
+                {all_out_ids, state}
+              end
 
             %Nx.Block.TopK{k: k}
             when state.target == :gpu and is_integer(k) and k >= 1 and k <= state.top_k_max_k and

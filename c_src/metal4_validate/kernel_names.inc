@@ -316,11 +316,59 @@ static const char *const kKernelNames[] = {
     "dfm_m4_gather_qmm_w4g64_combine_shared_f16",
     "dfm_m4_gather_qmm_w4g64_combine_shared_f16_inplace",
 
-    /* 248..249: Metal 4.1 hardware tensor_blockwise OCP MXFP4 f16 */
+    /* 248..259: MLX 3-bit and 6-bit quantized decode GEMV */
+    "dfm_m4_qmm_w3_gemv_bf16",
+    "dfm_m4_qmm_w3_gemv_bf16_inplace",
+    "dfm_m4_qmm_w3_gemv_f16",
+    "dfm_m4_qmm_w3_gemv_f16_inplace",
+    "dfm_m4_qmm_w3_gemv_f32",
+    "dfm_m4_qmm_w3_gemv_f32_inplace",
+    "dfm_m4_qmm_w6_gemv_bf16",
+    "dfm_m4_qmm_w6_gemv_bf16_inplace",
+    "dfm_m4_qmm_w6_gemv_f16",
+    "dfm_m4_qmm_w6_gemv_f16_inplace",
+    "dfm_m4_qmm_w6_gemv_f32",
+    "dfm_m4_qmm_w6_gemv_f32_inplace",
+
+    /* 260..271: MLX 3-bit and 6-bit quantized prefill NAX matmul2d */
+    "dfm_m4_qmm_w3_nax_bf16",
+    "dfm_m4_qmm_w3_nax_bf16_inplace",
+    "dfm_m4_qmm_w3_nax_f16",
+    "dfm_m4_qmm_w3_nax_f16_inplace",
+    "dfm_m4_qmm_w3_nax_f32",
+    "dfm_m4_qmm_w3_nax_f32_inplace",
+    "dfm_m4_qmm_w6_nax_bf16",
+    "dfm_m4_qmm_w6_nax_bf16_inplace",
+    "dfm_m4_qmm_w6_nax_f16",
+    "dfm_m4_qmm_w6_nax_f16_inplace",
+    "dfm_m4_qmm_w6_nax_f32",
+    "dfm_m4_qmm_w6_nax_f32_inplace",
+
+    /* 272..289: MLX 3-bit and 6-bit MoE gather, fused GLU, combine/shared, and expert NAX */
+    "dfm_m4_gather_qmm_w3_dec_bf16",
+    "dfm_m4_gather_qmm_w3_dec_f16",
+    "dfm_m4_gather_qmm_w3_glu_bf16",
+    "dfm_m4_gather_qmm_w3_glu_f16",
+    "dfm_m4_gather_qmm_w3_combine_bf16",
+    "dfm_m4_gather_qmm_w3_combine_bf16_inplace",
+    "dfm_m4_gather_qmm_w3_combine_f16",
+    "dfm_m4_gather_qmm_w3_combine_f16_inplace",
+    "dfm_m4_gather_qmm_w3_combine_shared_bf16",
+    "dfm_m4_gather_qmm_w3_combine_shared_bf16_inplace",
+    "dfm_m4_gather_qmm_w3_combine_shared_f16",
+    "dfm_m4_gather_qmm_w3_combine_shared_f16_inplace",
+    "dfm_m4_gather_qmm_w3_expert_bf16",
+    "dfm_m4_gather_qmm_w3_expert_f16",
+    "dfm_m4_gather_qmm_w6_dec_bf16",
+    "dfm_m4_gather_qmm_w6_dec_f16",
+    "dfm_m4_gather_qmm_w6_expert_bf16",
+    "dfm_m4_gather_qmm_w6_expert_f16",
+
+    /* 290..291: Metal 4.1 hardware tensor_blockwise OCP MXFP4 f16 */
     "dfm_m4_qmm_mxfp4_hw_f16",
     "dfm_m4_qmm_mxfp4_hw_f16_inplace",
 
-    /* 250..264: Metal 4.1 matmul2d_v2 FP8, INT8, sub-byte INT4/INT2, and persistent TG */
+    /* 292..306: Metal 4.1 matmul2d_v2 FP8, INT8, sub-byte INT4/INT2, and persistent TG */
     "dfm_m4_gemm_fp8_e4m3_nt",
     "dfm_m4_gemm_fp8_e4m3_nt_inplace",
     "dfm_m4_gemm_fp8_e4m3_nn",
@@ -337,7 +385,7 @@ static const char *const kKernelNames[] = {
     "dfm_m4_qmm_int8_w2_nax",
     "dfm_m4_gemm_fp8_e4m3_nt_persist",
 
-    /* 265..276: Metal 4.1 matmul2d_v2 wide-tile (64x128) FP8 and INT8 */
+    /* 307..318: Metal 4.1 matmul2d_v2 wide-tile (64x128) FP8 and INT8 */
     "dfm_m4_gemm_fp8_e4m3_nt_64x128",
     "dfm_m4_gemm_fp8_e4m3_nt_64x128_inplace",
     "dfm_m4_gemm_fp8_e4m3_nn_64x128",
