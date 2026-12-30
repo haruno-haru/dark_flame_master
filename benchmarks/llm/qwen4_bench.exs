@@ -5,7 +5,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
   @moduledoc false
 
   alias Benchmarks.LLM.Safetensors
-  alias DarkFlameMaster.{GPU, Metal4Plan, TieredTable}
+  alias DarkFlameMaster.{GPU, Metal4Plan, Pftrace}
   alias DarkFlameMaster.Benchmarks.LLM.Qwen4
 
   def main(argv) do
@@ -31,11 +31,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
           sync_mode: :string,
           gpu_memory_limit_gb: :float,
           show_all_tokens: :boolean,
+          ple_mode: :string,
           ple_offload: :boolean,
           ple_cache_mib: :integer,
           speculative_mode: :string,
           draft_len: :integer,
-          tree_nodes: :integer
+          tree_nodes: :integer,
+          pftrace: :string
         ]
       )
 
@@ -55,12 +57,14 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     spec_mode = resolve_speculative_mode!(Keyword.get(opts, :speculative_mode, "none"))
     draft_len = Keyword.get(opts, :draft_len, 7)
     tree_nodes = Keyword.get(opts, :tree_nodes, 12)
+    pftrace_path = Keyword.get(opts, :pftrace)
+    ple_mode = resolve_ple_mode!(Keyword.get(opts, :ple_mode))
+    ple_offload_opt = Keyword.get(opts, :ple_offload)
+    ple_cache_opt = Keyword.get(opts, :ple_cache_mib)
 
-    {ple_offload?, ple_cache_mib} =
-      Qwen4.resolve_ple_offload_opts!(
-        Keyword.get(opts, :ple_offload),
-        Keyword.get(opts, :ple_cache_mib)
-      )
+    if ple_mode == nil and (ple_offload_opt != nil or ple_cache_opt != nil) do
+      _ = Qwen4.resolve_ple_offload_opts!(ple_offload_opt, ple_cache_opt)
+    end
 
     if gen_tokens < 1, do: raise(ArgumentError, "--gen-tokens must be >= 1, got #{gen_tokens}")
     if runs < 1, do: raise(ArgumentError, "--runs must be >= 1, got #{runs}")
@@ -126,7 +130,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       end
 
     IO.puts("======================================================================")
-    IO.puts("DarkFlameMaster Qwen4-35B-A3B (4-bit affine, g=#{cfg.group_size}, Metal 4 native)")
+    IO.puts("DarkFlameMaster Qwen4-35B-A3B (#{format_quant_banner(cfg)}, Metal 4 native)")
     IO.puts("======================================================================")
     IO.puts("Model dir     : #{Path.basename(model_dir)} (#{repo_id})")
 
@@ -139,21 +143,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         "E=#{cfg.num_experts}/top#{cfg.num_experts_per_tok}, D_qsa=#{cfg.head_dim} (rot=#{cfg.rotary_dim})"
     )
 
-    ple_mode_str =
-      if ple_offload?,
-        do: "offloaded (TieredTable, cache=#{ple_cache_mib} MiB)",
-        else: "GPU-resident"
-
     spec_str =
       case spec_mode do
         :none -> ""
         :prompt_lookup -> " | spec=prompt_lookup(K=#{draft_len}, M=#{draft_len + 1})"
         :tree_lookup -> " | spec=tree_lookup(K=#{draft_len}, M=#{tree_nodes})"
+        :draft_ahead -> " | spec=draft_ahead(K=#{draft_len}, M=#{tree_nodes})"
       end
-
-    IO.puts(
-      "Block layers  : #{block_layers} | max_seq=#{max_seq} | gen_tokens=#{gen_tokens} | runs=#{runs} | PLE=#{ple_mode_str}#{spec_str}"
-    )
 
     load_opts =
       case Keyword.get(opts, :gpu_memory_limit_gb) do
@@ -161,11 +157,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         gb -> [gpu_memory_limit: trunc(gb * 1_000_000_000)]
       end
       |> then(fn lo ->
-        if ple_offload? do
-          Keyword.merge(lo, ple_offload: true, ple_cache_mib: ple_cache_mib)
-        else
-          lo
-        end
+        lo = if ple_mode != nil, do: Keyword.put(lo, :ple_mode, ple_mode), else: lo
+
+        lo =
+          if ple_offload_opt != nil, do: Keyword.put(lo, :ple_offload, ple_offload_opt), else: lo
+
+        if ple_cache_opt != nil, do: Keyword.put(lo, :ple_cache_mib, ple_cache_opt), else: lo
       end)
 
     info_opts =
@@ -182,11 +179,37 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
           raise RuntimeError, "failed to read initial GPU memory_info: #{inspect(reason)}"
       end
 
+    trace =
+      if is_binary(pftrace_path) and pftrace_path != "" do
+        Pftrace.new(root_name: "DarkFlameMaster Qwen4")
+      else
+        nil
+      end
+
     try do
       :ok = GPU.reset_peak_memory()
-      model = Qwen4.load_model!(model_dir, load_opts)
+
+      {model, trace} =
+        if trace != nil do
+          {trace, life_uuid} = Pftrace.define_track(trace, "Lifecycle")
+
+          Pftrace.span(trace, life_uuid, "load_model", [category: "lifecycle"], fn ->
+            Qwen4.load_model!(model_dir, load_opts)
+          end)
+        else
+          {Qwen4.load_model!(model_dir, load_opts), nil}
+        end
 
       try do
+        ple_mode_str =
+          if model.ple_offload,
+            do: "offloaded (TieredTable, cache=#{model.ple_cache_mib} MiB)",
+            else: "GPU-resident"
+
+        IO.puts(
+          "Block layers  : #{block_layers} | max_seq=#{max_seq} | gen_tokens=#{gen_tokens} | runs=#{runs} | PLE=#{ple_mode_str}#{spec_str}"
+        )
+
         IO.puts(
           "Load time     : #{fmt1(model.load_ms)} ms (#{fmt2(model.load_ms / 1000.0)} s) | " <>
             "weights=#{fmt3(model.weight_bytes / 1.0e9)} GB (PLE=#{fmt3(model.ple_bytes / 1.0e9)} GB, " <>
@@ -249,25 +272,29 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         m4_info_before = Metal4Plan.bridge_info()
         fb_before = fetch_fallback_count!(m4_info_before)
 
-        cond do
-          parity? ->
-            run_parity(engine, decoder, parity_ref, gen_tokens, sync_modes)
+        trace =
+          cond do
+            parity? ->
+              _ = run_parity(engine, decoder, parity_ref, gen_tokens, sync_modes)
+              trace
 
-          profile? ->
-            run_profile(engine, max_seq)
+            profile? ->
+              _ = run_profile(engine, max_seq)
+              trace
 
-          true ->
-            run_benchmarks(
-              engine,
-              decoder,
-              prompt_lens,
-              gen_tokens,
-              runs,
-              sync_modes,
-              show_all?,
-              spec_opts
-            )
-        end
+            true ->
+              run_benchmarks(
+                engine,
+                decoder,
+                prompt_lens,
+                gen_tokens,
+                runs,
+                sync_modes,
+                show_all?,
+                spec_opts,
+                trace
+              )
+          end
 
         m4_info_after = Metal4Plan.bridge_info()
         fb_after = fetch_fallback_count!(m4_info_after)
@@ -288,9 +315,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
             "device=#{mem.device_name} (#{mem.device_api})"
         )
 
-        if ple_offload? do
+        if model.ple_offload do
           for {layer_idx, ple_entry} <- Enum.sort_by(model.ple, &elem(&1, 0)) do
-            st = TieredTable.stats(ple_entry.tiered_table)
+            st = Qwen4.ple_tiered_stats(ple_entry)
 
             IO.puts(
               "PLE@L#{layer_idx + 1} cache : cache=#{fmt2(st.cache_bytes / (1024 * 1024))} / " <>
@@ -298,6 +325,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
                 "disk_read=#{fmt2(st.disk_read_bytes / (1024 * 1024))} MiB | fds=#{st.open_fds}"
             )
           end
+        end
+
+        if trace != nil do
+          Pftrace.write!(trace, pftrace_path)
+          sz = File.stat!(pftrace_path).size
+          IO.puts("Pftrace       : wrote #{pftrace_path} (#{sz} bytes)")
         end
       after
         Qwen4.close_model(model)
@@ -377,7 +410,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     parents_gpu = Nx.tensor(parents_m, type: :s32) |> Nx.backend_transfer(backend)
     pd_gpu = Nx.tensor([warm_pos | depths_m], type: :s32) |> Nx.backend_transfer(backend)
     tm_gpu = Nx.tensor(masks_m, type: :u32) |> Nx.backend_transfer(backend)
-    pl_gpu = Nx.tensor([2, 0, 1 | List.duplicate(0, m - 2)], type: :s32) |> Nx.backend_transfer(backend)
+
+    pl_gpu =
+      Nx.tensor([2, 0, 1 | List.duplicate(0, m - 2)], type: :s32) |> Nx.backend_transfer(backend)
 
     # Warm one verify + commit pass to stabilize scratch arena
     h0 = sp.embed_ver_fn.(ids_gpu, Nx.donatable(tapes.h_buf), engine.model.embed)
@@ -470,6 +505,31 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     IO.puts(
       "Spec alloc    : PASS (0 GPU buffer allocations across #{cfg.num_hidden_layers}L verify+commit, M=#{m})"
     )
+  end
+
+  defp resolve_ple_mode!(nil), do: nil
+  defp resolve_ple_mode!("auto"), do: :auto
+  defp resolve_ple_mode!("offload"), do: :offload
+  defp resolve_ple_mode!("gpu"), do: :gpu
+
+  defp resolve_ple_mode!(other) do
+    raise ArgumentError, "--ple-mode must be auto, offload, or gpu, got #{inspect(other)}"
+  end
+
+  defp format_quant_banner(cfg) do
+    overrides = Map.get(cfg, :quant_overrides, %{})
+
+    if map_size(overrides) > 0 do
+      all_bits =
+        [cfg.bits | Enum.map(Map.values(overrides), & &1.bits)]
+        |> Enum.uniq()
+        |> Enum.sort()
+        |> Enum.map_join("/", &Integer.to_string/1)
+
+      "mixed #{all_bits}-bit #{cfg.quant_mode}"
+    else
+      "#{cfg.bits}-bit #{cfg.quant_mode}, g=#{cfg.group_size}"
+    end
   end
 
   defp resolve_speculative_mode!("none"), do: :none
@@ -1109,10 +1169,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
          runs,
          sync_modes,
          show_all?,
-         spec_opts
+         spec_opts,
+         trace
        ) do
     vocab_size = engine.model.config.vocab_size
     spec_mode = Keyword.get(spec_opts, :speculative_mode, :none)
+    ple_first = engine.model.ple |> Enum.sort_by(&elem(&1, 0)) |> List.first()
 
     # Warmup every prompt length + short decode
     engine =
@@ -1127,22 +1189,34 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
 
     {_res, engine} =
       Qwen4.generate(engine, warm_p, warm_gen, Keyword.merge([sync_mode: :streaming], spec_opts))
+
     :ok = GPU.sync()
     :erlang.garbage_collect(self())
     :ok = GPU.free_pooled_memory()
     :ok = GPU.reset_peak_memory()
 
     # Prefill measurements
-    engine =
-      Enum.reduce(prompt_lens, engine, fn plen, eng_acc ->
+    {engine, trace} =
+      Enum.reduce(prompt_lens, {engine, trace}, fn plen, {eng_acc, tr_acc} ->
         prompt_ids = default_prompt_ids(plen, vocab_size)
 
-        {pre_runs, eng_next} =
-          Enum.map_reduce(1..runs, eng_acc, fn _, e ->
+        {pre_runs, {eng_next, tr_next}} =
+          Enum.map_reduce(1..runs, {eng_acc, tr_acc}, fn run_i, {e, tr} ->
             :erlang.garbage_collect(self())
             :ok = GPU.free_pooled_memory()
-            {res, e2} = Qwen4.generate(e, prompt_ids, 1, sync_mode: :streaming)
-            {{res.prefill_ms, res.prefill_tok_s, hd(res.token_ids)}, e2}
+
+            {{res, e2}, tr2} =
+              trace_bench_op(
+                tr,
+                "prefill_pp#{plen}_r#{run_i}",
+                ple_first,
+                [prompt_len: plen],
+                fn ->
+                  Qwen4.generate(e, prompt_ids, 1, sync_mode: :streaming)
+                end
+              )
+
+            {{res.prefill_ms, res.prefill_tok_s, hd(res.token_ids)}, {e2, tr2}}
           end)
 
         med_ms = pre_runs |> Enum.map(&elem(&1, 0)) |> median()
@@ -1159,7 +1233,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
             "#{fmt1(med_tps)} tok/s | first_tok=#{first_tok}"
         )
 
-        eng_next
+        {eng_next, tr_next}
       end)
 
     # Decode measurements
@@ -1174,8 +1248,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
           resolve_sync_modes!(sync_modes)
         end
 
-      {mode_tokens, _eng_final} =
-        Enum.map_reduce(modes, engine, fn mode, eng_acc ->
+      {mode_tokens, {_eng_final, trace_final}} =
+        Enum.map_reduce(modes, {engine, trace}, fn mode, {eng_acc, tr_acc} ->
           label =
             cond do
               spec_mode != :none -> "speculative/#{spec_mode}"
@@ -1183,11 +1257,28 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
               true -> "pipelined/1-step"
             end
 
-          {results, eng_next} =
-            Enum.map_reduce(1..runs, eng_acc, fn _, e ->
+          {results, {eng_next, tr_next}} =
+            Enum.map_reduce(1..runs, {eng_acc, tr_acc}, fn run_i, {e, tr} ->
               :erlang.garbage_collect(self())
               :ok = GPU.free_pooled_memory()
-              Qwen4.generate(e, dec_prompt, gen_tokens, Keyword.merge([sync_mode: mode], spec_opts))
+
+              {{res, e2}, tr2} =
+                trace_bench_op(
+                  tr,
+                  "decode_tg#{gen_tokens}_#{mode}_r#{run_i}",
+                  ple_first,
+                  [prompt_len: dec_plen, gen_tokens: gen_tokens, mode: Atom.to_string(mode)],
+                  fn ->
+                    Qwen4.generate(
+                      e,
+                      dec_prompt,
+                      gen_tokens,
+                      Keyword.merge([sync_mode: mode], spec_opts)
+                    )
+                  end
+                )
+
+              {res, {e2, tr2}}
             end)
 
           dec_ms_list = Enum.map(results, & &1.decode_ms)
@@ -1228,7 +1319,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
             IO.puts("Decoded text  :\n#{Safetensors.decode_tokens(decoder, Enum.take(toks, 64))}")
           end
 
-          {{mode, toks}, eng_next}
+          {{mode, toks}, {eng_next, tr_next}}
         end)
 
       case mode_tokens do
@@ -1238,6 +1329,53 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         _ ->
           :ok
       end
+
+      trace_final
+    else
+      trace
+    end
+  end
+
+  defp trace_bench_op(nil, _label, _ple_first, _annots, fun), do: {fun.(), nil}
+
+  defp trace_bench_op(%Pftrace{} = trace, label, ple_first, annots, fun) do
+    case ple_first do
+      {_idx, %{offloaded?: true} = ple_entry} ->
+        st0 = Qwen4.ple_tiered_stats(ple_entry)
+        {res, tr1} = Pftrace.trace_metal4_plan(trace, label, fun, annotations: annots)
+        st1 = Qwen4.ple_tiered_stats(ple_entry)
+        key = {:dfm_pftrace_ple_snap, make_ref()}
+        Process.put(key, st0)
+
+        stats_fn = fn _ ->
+          case Process.get(key) do
+            ^st0 ->
+              Process.put(key, st1)
+              st0
+
+            _ ->
+              st1
+          end
+        end
+
+        {_, tr2} =
+          try do
+            Pftrace.trace_tiered_table(
+              tr1,
+              ple_entry,
+              label <> "_ple",
+              fn -> :ok end,
+              stats_fun: stats_fn,
+              annotations: annots
+            )
+          after
+            Process.delete(key)
+          end
+
+        {res, tr2}
+
+      _ ->
+        Pftrace.trace_metal4_plan(trace, label, fun, annotations: annots)
     end
   end
 

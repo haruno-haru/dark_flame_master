@@ -195,6 +195,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     ple_embed_dim = Map.fetch!(text, "ple_embed_dim")
     ple_conv_kernel_size = json_get(text, "ple_conv_kernel_size", 4)
     ple_layer_ids = json_get(text, "ple_layer_ids", [])
+    ple_storage = json_get(text, "ple_storage")
     seed = json_get(text, "seed", 1234)
     ngram_vocab_size_base = Map.fetch!(text, "ngram_vocab_size_base")
     vocab_size = Map.fetch!(text, "vocab_size")
@@ -205,13 +206,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     indexer_kv_heads = Map.fetch!(text, "indexer_kv_heads")
     bits = json_get(quant, "bits", 4)
     group_size = json_get(quant, "group_size", 64)
-
-    quant_mode =
-      case json_get(quant, "mode", "affine") do
-        "affine" -> :affine
-        "symmetric" -> :symmetric
-        other -> raise ArgumentError, "unsupported quantization mode #{inspect(other)}"
-      end
+    quant_mode = parse_quant_mode!(json_get(quant, "mode", "affine"))
+    quant_overrides = parse_quant_overrides!(quant, bits, group_size, quant_mode)
 
     cfg = %{
       model_type: json_get(raw, "model_type", "qwen4_moe"),
@@ -247,6 +243,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       moe_intermediate_size: Map.fetch!(text, "moe_intermediate_size"),
       shared_expert_intermediate_size: Map.fetch!(text, "shared_expert_intermediate_size"),
       ple_layer_ids: ple_layer_ids,
+      ple_storage: ple_storage,
       ple_embed_dim: ple_embed_dim,
       ple_conv_kernel_size: ple_conv_kernel_size,
       ngram_size: ngram_size,
@@ -255,10 +252,82 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       seed: seed,
       bits: bits,
       group_size: group_size,
-      quant_mode: quant_mode
+      quant_mode: quant_mode,
+      quant_overrides: quant_overrides
     }
 
     validate_config!(cfg)
+  end
+
+  defp parse_quant_mode!("affine"), do: :affine
+  defp parse_quant_mode!(:affine), do: :affine
+  defp parse_quant_mode!("symmetric"), do: :symmetric
+  defp parse_quant_mode!(:symmetric), do: :symmetric
+
+  defp parse_quant_mode!(other) do
+    raise ArgumentError, "unsupported quantization mode #{inspect(other)}"
+  end
+
+  defp parse_quant_overrides!(quant, default_bits, default_group_size, default_mode)
+       when is_map(quant) do
+    Enum.reduce(quant, %{}, fn
+      {k, v}, acc when is_binary(k) and is_map(v) ->
+        case normalize_checkpoint_key(k) do
+          :ignore ->
+            acc
+
+          {:ok, norm_key} ->
+            spec = %{
+              bits: json_get(v, "bits", default_bits),
+              group_size: json_get(v, "group_size", default_group_size),
+              mode: parse_quant_mode!(json_get(v, "mode", default_mode))
+            }
+
+            Map.put(acc, norm_key, spec)
+        end
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  @doc false
+  def normalize_checkpoint_key(key) when is_binary(key) do
+    cond do
+      String.starts_with?(key, "vision_tower.") or
+        String.starts_with?(key, "visual.") or
+        String.starts_with?(key, "model.visual.") or
+        String.starts_with?(key, "model.vision_tower.") or
+        String.starts_with?(key, "mtp.") or
+          String.starts_with?(key, "language_model.mtp.") ->
+        :ignore
+
+      String.starts_with?(key, "model.language_model.") ->
+        {:ok, "model." <> String.replace_prefix(key, "model.language_model.", "")}
+
+      String.starts_with?(key, "language_model.") ->
+        {:ok, String.replace_prefix(key, "language_model.", "")}
+
+      true ->
+        {:ok, key}
+    end
+  end
+
+  @doc false
+  def tensor_quant_spec(cfg, prefix) when is_map(cfg) and is_binary(prefix) do
+    overrides = Map.get(cfg, :quant_overrides, %{})
+
+    case Map.get(overrides, prefix) do
+      %{bits: _, group_size: _, mode: _} = spec ->
+        spec
+
+      nil ->
+        %{
+          bits: Map.get(cfg, :bits, 4),
+          group_size: Map.get(cfg, :group_size, 64),
+          mode: Map.get(cfg, :quant_mode, :affine)
+        }
+    end
   end
 
   @doc false
@@ -307,14 +376,31 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       raise ArgumentError, "invalid seed #{inspect(cfg.seed)} (expected integer)"
     end
 
-    unless cfg.bits == 4 do
+    unless cfg.bits in [3, 4, 6, 8] do
       raise ArgumentError,
-            "unsupported quantization bits #{inspect(cfg.bits)} (Qwen4 Metal 4 MoE requires bits == 4)"
+            "unsupported quantization bits #{inspect(cfg.bits)} (expected 3, 4, 6, or 8)"
     end
 
-    unless cfg.group_size == 64 do
+    unless cfg.group_size in [32, 64, 128] do
       raise ArgumentError,
-            "unsupported quantization group_size #{inspect(cfg.group_size)} (Qwen4 Metal 4 MoE requires group_size == 64)"
+            "unsupported quantization group_size #{inspect(cfg.group_size)} (expected 32, 64, or 128)"
+    end
+
+    for {mod_key, spec} <- Map.get(cfg, :quant_overrides, %{}) do
+      unless spec.bits in [3, 4, 6, 8] do
+        raise ArgumentError,
+              "unsupported quantization bits #{inspect(spec.bits)} for #{mod_key} (expected 3, 4, 6, or 8)"
+      end
+
+      unless spec.group_size in [32, 64, 128] do
+        raise ArgumentError,
+              "unsupported quantization group_size #{inspect(spec.group_size)} for #{mod_key} (expected 32, 64, or 128)"
+      end
+
+      unless spec.mode in [:affine, :symmetric] do
+        raise ArgumentError,
+              "unsupported quantization mode #{inspect(spec.mode)} for #{mod_key}"
+      end
     end
 
     unless rem(cfg.linear_num_value_heads, cfg.linear_num_key_heads) == 0 do
@@ -365,11 +451,6 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             "unsupported ngram_size #{inspect(cfg.ngram_size)} (PLE requires ngram_size == 3)"
     end
 
-    if cfg.ple_layer_ids != [] and cfg.bits != 4 do
-      raise ArgumentError,
-            "unsupported quantization bits #{inspect(cfg.bits)} for PLE (PLE requires bits == 4)"
-    end
-
     if cfg.heads_per_ngram > 16 do
       raise ArgumentError,
             "invalid heads_per_ngram #{inspect(cfg.heads_per_ngram)} (expected 1..16)"
@@ -389,10 +470,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     ple_head_dim = div(cfg.ple_embed_dim, ngram_heads)
 
-    if cfg.ple_layer_ids != [] and
-         (rem(ple_head_dim, 32) != 0 or rem(ple_head_dim, cfg.group_size) != 0) do
+    if cfg.ple_layer_ids != [] and rem(ple_head_dim, 32) != 0 do
       raise ArgumentError,
-            "invalid ple_head_dim #{ple_head_dim}: PLE requires divisibility by 32 and group_size (#{cfg.group_size})"
+            "invalid ple_head_dim #{ple_head_dim}: PLE requires divisibility by 32"
     end
 
     ple_layers =
@@ -497,15 +577,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     gpu_cache_limit = Keyword.get(opts, :gpu_cache_limit, 0)
     io_concurrency = Keyword.get(opts, :io_concurrency, 4)
 
-    {ple_offload?, ple_cache_mib} =
-      resolve_ple_offload_opts!(
-        Keyword.get(opts, :ple_offload),
-        Keyword.get(opts, :ple_cache_mib)
-      )
-
     cfg = read_config!(model_dir)
-    store = Safetensors.open!(model_dir)
-    validate_converted_checkpoint!(store, cfg)
+    store = model_dir |> Safetensors.open!() |> normalize_store()
+    ple_store = read_ple_store_manifest!(store.model_dir, cfg)
 
     gpu_limit_opts = [
       device_id: device_id,
@@ -513,15 +587,26 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       gpu_cache_limit: gpu_cache_limit
     ]
 
-    orig_limits =
+    {orig_limits, device_total} =
       case GPU.memory_info(gpu_limit_opts) do
         {:ok, info} ->
-          {info.memory_limit, info.cache_limit}
+          {{info.memory_limit, info.cache_limit}, Map.get(info, :device_total, 0)}
 
         {:error, reason} ->
           raise RuntimeError,
                 "failed to query GPU memory info before loading model: #{inspect(reason)}"
       end
+
+    {ple_offload?, ple_cache_mib} =
+      resolve_effective_ple_offload!(
+        opts,
+        cfg,
+        store,
+        ple_store,
+        device_total
+      )
+
+    validate_converted_checkpoint!(store, cfg, ple_store)
 
     :ok =
       Safetensors.configure_gpu_memory_limits!(
@@ -535,7 +620,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         embed_qw = load_qw_gpu!(store, "model.embed_tokens", cfg, gpu_opts)
 
         try do
-          final_hc = load_hc_gpu!(store, "model.hyper_connection_mixer", cfg, gpu_opts)
+          final_hc = load_hc_gpu!(store, "model.hyper_connection_mixer", cfg, gpu_opts, true)
 
           try do
             lm_head_qw =
@@ -553,10 +638,32 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
                 |> Enum.reduce(%{}, fn {layer_idx, ple_idx}, acc ->
                   try do
                     entry =
-                      if ple_offload? do
-                        load_ple_tiered!(store, layer_idx, ple_idx, cfg, gpu_opts, ple_cache_mib)
-                      else
-                        load_ple_gpu!(store, layer_idx, ple_idx, cfg, gpu_opts, io_concurrency)
+                      cond do
+                        ple_offload? and match?({:ple_store, _}, ple_store) ->
+                          {:ple_store, manifest} = ple_store
+
+                          load_ple_store_tiered!(
+                            store,
+                            layer_idx,
+                            ple_idx,
+                            cfg,
+                            manifest,
+                            gpu_opts,
+                            ple_cache_mib
+                          )
+
+                        ple_offload? ->
+                          load_ple_tiered!(
+                            store,
+                            layer_idx,
+                            ple_idx,
+                            cfg,
+                            gpu_opts,
+                            ple_cache_mib
+                          )
+
+                        true ->
+                          load_ple_gpu!(store, layer_idx, ple_idx, cfg, gpu_opts, io_concurrency)
                       end
 
                     Map.put(acc, layer_idx, entry)
@@ -626,7 +733,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           :erlang.raise(kind, reason, __STACKTRACE__)
       end
 
-    {decode_weight_bytes, ple_bytes} = compute_active_decode_bytes(store, cfg)
+    {decode_weight_bytes, ple_bytes} = compute_active_decode_bytes(store, cfg, ple_store)
     t1 = System.monotonic_time(:microsecond)
 
     %{
@@ -645,6 +752,256 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       decode_weight_bytes: decode_weight_bytes,
       load_ms: (t1 - t0) / 1000.0
     }
+  end
+
+  defp normalize_store(%{entries: entries} = store) do
+    has_vlm_prefix? =
+      Enum.any?(Map.keys(entries), fn k ->
+        String.starts_with?(k, "language_model.") or
+          String.starts_with?(k, "model.language_model.")
+      end)
+
+    needs_norm? =
+      Enum.any?(Map.keys(entries), fn k ->
+        normalize_checkpoint_key(k) != {:ok, k}
+      end)
+
+    store =
+      if needs_norm? do
+        {norm_entries, total_bytes} =
+          Enum.reduce(entries, {%{}, 0}, fn {k, meta}, {acc, bytes} ->
+            case normalize_checkpoint_key(k) do
+              :ignore ->
+                {acc, bytes}
+
+              {:ok, norm_k} ->
+                if Map.has_key?(acc, norm_k) do
+                  raise ArgumentError,
+                        "checkpoint prefix normalization collision on #{inspect(norm_k)} (from #{inspect(k)})"
+                end
+
+                {Map.put(acc, norm_k, meta), bytes + meta.byte_len}
+            end
+          end)
+
+        %{store | entries: norm_entries, total_bytes: total_bytes}
+      else
+        store
+      end
+
+    has_sep_block_inject? =
+      Enum.any?(Map.keys(store.entries), &String.ends_with?(&1, ".block_inject_weight.weight"))
+
+    Map.put(store, :fold_one?, has_vlm_prefix? or has_sep_block_inject?)
+  end
+
+  @doc false
+  def read_ple_store_manifest!(model_dir, cfg) do
+    manifest_rel =
+      case Map.get(cfg, :ple_storage) do
+        %{"manifest" => m} when is_binary(m) and m != "" -> m
+        _ -> "ple-store.json"
+      end
+
+    validate_relative_file_path!(manifest_rel, "ple_storage.manifest")
+    manifest_path = Path.join(model_dir, manifest_rel)
+
+    if File.regular?(manifest_path) do
+      raw = manifest_path |> File.read!() |> :json.decode()
+
+      unless is_map(raw) do
+        raise ArgumentError, "ple-store manifest #{manifest_path} must decode to a JSON object"
+      end
+
+      layout = json_get(raw, "layout", "safetensors_ranges")
+
+      unless layout == "safetensors_ranges" do
+        raise ArgumentError,
+              "unsupported ple-store layout #{inspect(layout)} in #{manifest_path}"
+      end
+
+      source_root = json_get(raw, "source_root", ".")
+      validate_relative_dir_path!(source_root, "ple-store.source_root")
+      base_dir = Path.expand(source_root, model_dir)
+
+      row_width = Map.fetch!(raw, "row_width")
+      row_count = Map.fetch!(raw, "row_count")
+      q = Map.fetch!(raw, "quantization")
+      bits = Map.fetch!(q, "bits")
+      group_size = Map.fetch!(q, "group_size")
+      mode = parse_quant_mode!(Map.fetch!(q, "mode"))
+
+      unless bits in [4, 8] and group_size in [32, 64, 128] do
+        raise ArgumentError,
+              "unsupported ple-store quantization bits=#{inspect(bits)} group_size=#{inspect(group_size)}"
+      end
+
+      unless is_integer(row_width) and row_width > 0 and rem(row_width, group_size) == 0 do
+        raise ArgumentError,
+              "invalid ple-store row_width=#{inspect(row_width)} for group_size=#{group_size}"
+      end
+
+      unless is_integer(row_count) and row_count > 0 do
+        raise ArgumentError, "invalid ple-store row_count=#{inspect(row_count)}"
+      end
+
+      raw_shards = Map.fetch!(raw, "shards")
+
+      unless is_list(raw_shards) and raw_shards != [] do
+        raise ArgumentError, "ple-store shards must be a non-empty list"
+      end
+
+      {shards_rev, cursor} =
+        Enum.reduce(raw_shards, {[], 0}, fn sh, {acc, exp_start} ->
+          rs = Map.fetch!(sh, "row_start")
+          rc = Map.fetch!(sh, "row_count")
+
+          unless is_integer(rs) and is_integer(rc) and rs == exp_start and rc > 0 do
+            raise ArgumentError,
+                  "non-contiguous ple-store shard row_start=#{inspect(rs)} row_count=#{inspect(rc)} (expected start #{exp_start})"
+          end
+
+          w_info = Map.fetch!(sh, "weight")
+          s_info = Map.fetch!(sh, "scales")
+          b_info = Map.get(sh, "biases")
+
+          w_path = resolve_manifest_shard_path!(base_dir, Map.fetch!(w_info, "file"))
+          s_path = resolve_manifest_shard_path!(base_dir, Map.fetch!(s_info, "file"))
+          w_off = Map.fetch!(w_info, "offset")
+          s_off = Map.fetch!(s_info, "offset")
+
+          {b_path, b_off} =
+            if mode == :affine do
+              unless is_map(b_info) do
+                raise ArgumentError, "missing biases in :affine ple-store shard at row #{rs}"
+              end
+
+              {resolve_manifest_shard_path!(base_dir, Map.fetch!(b_info, "file")),
+               Map.fetch!(b_info, "offset")}
+            else
+              {nil, nil}
+            end
+
+          parsed = %{
+            row_start: rs,
+            row_end: rs + rc,
+            row_count: rc,
+            w_path: w_path,
+            w_offset: w_off,
+            s_path: s_path,
+            s_offset: s_off,
+            b_path: b_path,
+            b_offset: b_off
+          }
+
+          {[parsed | acc], rs + rc}
+        end)
+
+      if cursor != row_count do
+        raise ArgumentError,
+              "ple-store shard coverage #{cursor} does not match row_count #{row_count}"
+      end
+
+      {:ple_store,
+       %{
+         manifest_path: manifest_path,
+         row_width: row_width,
+         row_count: row_count,
+         bits: bits,
+         group_size: group_size,
+         mode: mode,
+         shards: Enum.reverse(shards_rev)
+       }}
+    else
+      :legacy_tables
+    end
+  end
+
+  defp validate_relative_file_path!(rel, label) do
+    if not is_binary(rel) or rel == "" or Path.type(rel) != :relative or
+         String.contains?(rel, <<0>>) or String.contains?(rel, "\\") or
+         Enum.any?(Path.split(rel), &(&1 in ["..", "."])) do
+      raise ArgumentError, "unsafe #{label} path #{inspect(rel)}"
+    end
+  end
+
+  defp validate_relative_dir_path!(".", _label), do: :ok
+
+  defp validate_relative_dir_path!(rel, label) do
+    if not is_binary(rel) or rel == "" or Path.type(rel) != :relative or
+         String.contains?(rel, <<0>>) or String.contains?(rel, "\\") or
+         Enum.any?(Path.split(rel), &(&1 == "..")) do
+      raise ArgumentError, "unsafe #{label} path #{inspect(rel)}"
+    end
+  end
+
+  defp resolve_manifest_shard_path!(base_dir, rel) do
+    validate_relative_file_path!(rel, "ple-store shard")
+    full = Path.join(base_dir, rel)
+
+    unless File.regular?(full) do
+      raise ArgumentError, "ple-store shard file does not exist: #{full}"
+    end
+
+    full
+  end
+
+  defp resolve_effective_ple_offload!(opts, cfg, store, ple_store, device_total) do
+    ple_mode = Keyword.get(opts, :ple_mode)
+    ple_offload_opt = Keyword.get(opts, :ple_offload)
+    ple_cache_opt = Keyword.get(opts, :ple_cache_mib)
+    has_ple? = map_size(cfg.ple_layers) > 0
+
+    {offload?, cache_mib} =
+      case ple_mode do
+        :offload ->
+          resolve_ple_offload_opts!(true, ple_cache_opt)
+
+        :gpu ->
+          resolve_ple_offload_opts!(false, ple_cache_opt)
+
+        :auto ->
+          auto_select_ple_offload!(
+            has_ple?,
+            ple_store,
+            store.total_bytes,
+            device_total,
+            ple_cache_opt
+          )
+
+        nil ->
+          if ple_offload_opt == nil and ple_cache_opt == nil do
+            auto_select_ple_offload!(has_ple?, ple_store, store.total_bytes, device_total, nil)
+          else
+            resolve_ple_offload_opts!(ple_offload_opt, ple_cache_opt)
+          end
+
+        other ->
+          raise ArgumentError,
+                "invalid :ple_mode #{inspect(other)} (expected :auto, :offload, or :gpu)"
+      end
+
+    if has_ple? and ple_store != :legacy_tables and not offload? do
+      raise ArgumentError,
+            "checkpoint uses ple-store.json super-shard layout which requires ple_offload: true or ple_mode: :auto / :offload"
+    end
+
+    {offload?, cache_mib}
+  end
+
+  defp auto_select_ple_offload!(false, _ple_store, _total_bytes, _device_total, _cache_opt),
+    do: {false, 0}
+
+  defp auto_select_ple_offload!(true, ple_store, total_bytes, device_total, cache_opt) do
+    exceeds_working_set? =
+      is_integer(device_total) and device_total > 0 and
+        total_bytes > trunc(device_total * 0.80)
+
+    if ple_store != :legacy_tables or exceeds_working_set? do
+      resolve_ple_offload_opts!(true, cache_opt)
+    else
+      {false, 0}
+    end
   end
 
   defp restore_gpu_limits({orig_mem, orig_cache}, device_id) do
@@ -671,27 +1028,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     :ok
   end
 
-  defp validate_converted_checkpoint!(store, cfg) do
+  defp validate_converted_checkpoint!(store, cfg, ple_store) do
     entries = store.entries
-
-    if Enum.any?(Map.keys(entries), fn k ->
-         String.starts_with?(k, "model.language_model.") or
-           String.starts_with?(k, "language_model.")
-       end) do
-      raise ArgumentError,
-            "checkpoint uses unconverted language_model.* layout; expected converted MLX checkpoint (fold=false)"
-    end
-
-    if cfg.quant_mode == :symmetric do
-      case Enum.find(Map.keys(entries), &String.ends_with?(&1, ".biases")) do
-        nil ->
-          :ok
-
-        bias_key ->
-          raise ArgumentError,
-                "unexpected #{bias_key} tensor in :symmetric quantized checkpoint"
-      end
-    end
 
     unless Map.has_key?(entries, "model.embed_tokens.weight") do
       raise ArgumentError, "missing model.embed_tokens.weight in checkpoint"
@@ -731,12 +1069,17 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       mp = "#{p}.mlp"
 
       router_type =
-        validate_dense_meta!(
-          entries,
-          "#{mp}.gate.weight",
-          {exp, h},
-          if(router_dtype, do: [router_dtype], else: [{:bf, 16}, {:f, 32}])
-        )
+        if Map.has_key?(entries, "#{mp}.gate.scales") do
+          validate_qw_meta!(entries, "#{mp}.gate", cfg, {exp, h})
+          {:bf, 16}
+        else
+          validate_dense_meta!(
+            entries,
+            "#{mp}.gate.weight",
+            {exp, h},
+            if(router_dtype, do: [router_dtype], else: [{:bf, 16}, {:f, 32}])
+          )
+        end
 
       validate_qw_meta!(entries, "#{mp}.switch_mlp.gate_proj", cfg, {exp, moe_inter, h})
       validate_qw_meta!(entries, "#{mp}.switch_mlp.up_proj", cfg, {exp, moe_inter, h})
@@ -751,16 +1094,21 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       )
 
       validate_qw_meta!(entries, "#{mp}.shared_expert.down_proj", cfg, {h, sh_inter})
-      validate_qw_meta!(entries, "#{mp}.shared_expert_gate", cfg, {1, h})
+
+      if Map.has_key?(entries, "#{mp}.shared_expert_gate.scales") do
+        validate_qw_meta!(entries, "#{mp}.shared_expert_gate", cfg, {1, h})
+      else
+        validate_dense_meta!(entries, "#{mp}.shared_expert_gate.weight", {1, h}, [{:bf, 16}])
+      end
 
       next_alog_dtype =
         case layer_type do
           :linear_attention ->
             lp = "#{p}.linear_attn"
 
-            validate_fused_qw_metas!(
+            validate_gdn_in_proj_metas!(
               entries,
-              ["#{lp}.in_proj_qkv", "#{lp}.in_proj_z", "#{lp}.in_proj_a", "#{lp}.in_proj_b"],
+              lp,
               cfg,
               [expected_c, val_dim, cfg.linear_num_value_heads, cfg.linear_num_value_heads],
               h
@@ -795,9 +1143,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           :full_attention ->
             ap = "#{p}.self_attn"
 
-            validate_fused_qw_metas!(
+            validate_qsa_in_proj_metas!(
               entries,
-              ["#{ap}.q_proj", "#{ap}.k_proj", "#{ap}.v_proj", "#{ap}.indexer.index_qk_proj"],
+              ap,
               cfg,
               [q_rows, kv_rows, kv_rows, idx_qk_rows],
               h
@@ -836,13 +1184,18 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     for {layer_idx, ple_idx} <- cfg.ple_layers do
       pp = "model.layers.#{layer_idx}.ple"
 
-      validate_fused_qw_metas!(
-        entries,
-        ["#{pp}.key_proj", "#{pp}.value_proj"],
-        cfg,
-        [cfg.hc_dim, h],
-        cfg.ple_embed_dim
-      )
+      if tensor_quant_spec(cfg, "#{pp}.key_proj") == tensor_quant_spec(cfg, "#{pp}.value_proj") do
+        validate_fused_qw_metas!(
+          entries,
+          ["#{pp}.key_proj", "#{pp}.value_proj"],
+          cfg,
+          [cfg.hc_dim, h],
+          cfg.ple_embed_dim
+        )
+      else
+        validate_qw_meta!(entries, "#{pp}.key_proj", cfg, {cfg.hc_dim, cfg.ple_embed_dim})
+        validate_qw_meta!(entries, "#{pp}.value_proj", cfg, {h, cfg.ple_embed_dim})
+      end
 
       validate_dense_meta!(entries, "#{pp}.norm_key.weight", {cfg.hc_dim}, [{:bf, 16}])
       validate_dense_meta!(entries, "#{pp}.norm_query.weight", {cfg.hc_dim}, [{:bf, 16}])
@@ -858,21 +1211,107 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       expected_sizes = ngram_head_vocab_sizes(cfg, ple_idx)
       head_dim = cfg.ple_head_dim
 
-      for {expected_rows, head_i} <- Enum.with_index(expected_sizes) do
-        base = "#{pp}.ple_embedding.ngram_embedding.#{head_i}"
+      case ple_store do
+        {:ple_store, manifest} ->
+          if manifest.row_width != head_dim do
+            raise ArgumentError,
+                  "ple-store row_width #{manifest.row_width} does not match ple_head_dim #{head_dim}"
+          end
 
-        validate_ple_table_meta!(
-          entries,
-          base,
-          expected_rows,
-          head_dim,
-          cfg.group_size,
-          cfg.quant_mode
-        )
+          total_head_rows = Enum.sum(expected_sizes)
+
+          if total_head_rows > manifest.row_count do
+            raise ArgumentError,
+                  "ple-store row_count #{manifest.row_count} is smaller than total N-gram head rows #{total_head_rows}"
+          end
+
+          if ple_idx > 0 do
+            raise ArgumentError,
+                  "ple-store.json single manifest supports a single PLE layer; got ple_idx=#{ple_idx}"
+          end
+
+        :legacy_tables ->
+          for {expected_rows, head_i} <- Enum.with_index(expected_sizes) do
+            base = "#{pp}.ple_embedding.ngram_embedding.#{head_i}"
+            spec = tensor_quant_spec(cfg, base)
+
+            validate_ple_table_meta!(
+              entries,
+              base,
+              expected_rows,
+              head_dim,
+              spec.group_size,
+              spec.mode
+            )
+          end
       end
     end
 
     :ok
+  end
+
+  defp validate_gdn_in_proj_metas!(entries, lp, cfg, [c_rows, z_rows, a_rows, b_rows], h) do
+    p_qkv = "#{lp}.in_proj_qkv"
+    p_z = "#{lp}.in_proj_z"
+    p_a = "#{lp}.in_proj_a"
+    p_b = "#{lp}.in_proj_b"
+    s_qkv = tensor_quant_spec(cfg, p_qkv)
+    s_z = tensor_quant_spec(cfg, p_z)
+    s_a = tensor_quant_spec(cfg, p_a)
+    s_b = tensor_quant_spec(cfg, p_b)
+
+    cond do
+      s_qkv == s_z and s_z == s_a and s_a == s_b ->
+        validate_fused_qw_metas!(
+          entries,
+          [p_qkv, p_z, p_a, p_b],
+          cfg,
+          [c_rows, z_rows, a_rows, b_rows],
+          h
+        )
+
+      s_qkv == s_z and s_a == s_b ->
+        validate_fused_qw_metas!(entries, [p_qkv, p_z], cfg, [c_rows, z_rows], h)
+        validate_fused_qw_metas!(entries, [p_a, p_b], cfg, [a_rows, b_rows], h)
+
+      true ->
+        validate_qw_meta!(entries, p_qkv, cfg, {c_rows, h})
+        validate_qw_meta!(entries, p_z, cfg, {z_rows, h})
+        validate_qw_meta!(entries, p_a, cfg, {a_rows, h})
+        validate_qw_meta!(entries, p_b, cfg, {b_rows, h})
+    end
+  end
+
+  defp validate_qsa_in_proj_metas!(entries, ap, cfg, [q_rows, k_rows, v_rows, idx_rows], h) do
+    p_q = "#{ap}.q_proj"
+    p_k = "#{ap}.k_proj"
+    p_v = "#{ap}.v_proj"
+    p_idx = "#{ap}.indexer.index_qk_proj"
+    s_q = tensor_quant_spec(cfg, p_q)
+    s_k = tensor_quant_spec(cfg, p_k)
+    s_v = tensor_quant_spec(cfg, p_v)
+    s_idx = tensor_quant_spec(cfg, p_idx)
+
+    cond do
+      s_q == s_k and s_k == s_v and s_v == s_idx ->
+        validate_fused_qw_metas!(
+          entries,
+          [p_q, p_k, p_v, p_idx],
+          cfg,
+          [q_rows, k_rows, v_rows, idx_rows],
+          h
+        )
+
+      s_q == s_k and s_k == s_v ->
+        validate_fused_qw_metas!(entries, [p_q, p_k, p_v], cfg, [q_rows, k_rows, v_rows], h)
+        validate_qw_meta!(entries, p_idx, cfg, {idx_rows, h})
+
+      true ->
+        validate_qw_meta!(entries, p_q, cfg, {q_rows, h})
+        validate_qw_meta!(entries, p_k, cfg, {k_rows, h})
+        validate_qw_meta!(entries, p_v, cfg, {v_rows, h})
+        validate_qw_meta!(entries, p_idx, cfg, {idx_rows, h})
+    end
   end
 
   defp validate_dense_meta!(entries, key, expected_shape, allowed_types) do
@@ -898,6 +1337,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   defp validate_qw_meta!(entries, prefix, cfg, expected_shape) do
+    spec = tensor_quant_spec(cfg, prefix)
     w_key = prefix <> ".weight"
     s_key = prefix <> ".scales"
 
@@ -923,7 +1363,6 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             "quantized weight #{s_key} must have dtype {:bf, 16}, got #{inspect(s_meta.nx_type)}"
     end
 
-    pack_ratio = div(32, cfg.bits)
     exp_rank = tuple_size(expected_shape)
 
     unless tuple_size(w_meta.shape) == exp_rank and tuple_size(s_meta.shape) == exp_rank do
@@ -936,18 +1375,18 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     s_dims = Tuple.to_list(s_meta.shape)
     w_cols = List.last(w_dims)
     s_cols = List.last(s_dims)
-    logical_k = w_cols * pack_ratio
+    logical_k = Quantization.k_from_packed_words!(w_cols, spec.bits)
     logical_shape = (Enum.drop(w_dims, -1) ++ [logical_k]) |> List.to_tuple()
 
     if logical_shape != expected_shape or Enum.drop(s_dims, -1) != Enum.drop(w_dims, -1) or
-         s_cols <= 0 or logical_k != s_cols * cfg.group_size do
+         s_cols <= 0 or logical_k != s_cols * spec.group_size do
       raise ArgumentError,
-            "#{prefix} shape mismatch: got #{inspect(logical_shape)}, expected #{inspect(expected_shape)}"
+            "#{prefix} shape mismatch: got #{inspect(logical_shape)} (bits=#{spec.bits}, g=#{spec.group_size}), expected #{inspect(expected_shape)}"
     end
 
     b_key = prefix <> ".biases"
 
-    if cfg.quant_mode == :affine do
+    if spec.mode == :affine do
       b_meta =
         case Map.fetch(entries, b_key) do
           {:ok, m} -> m
@@ -963,7 +1402,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     else
       if Map.has_key?(entries, b_key) do
         raise ArgumentError,
-              "unexpected #{b_key} tensor in #{inspect(cfg.quant_mode)} quantized checkpoint"
+              "unexpected #{b_key} tensor in #{inspect(spec.mode)} quantized checkpoint"
       end
     end
 
@@ -981,25 +1420,40 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     end
 
     down_prefix = prefix <> ".input_mix_weight_down"
-    down_meta = Map.fetch!(entries, down_prefix <> ".weight")
-    expected_down_rows = cfg.hc_lowrank + cfg.hc_count
+    inj_prefix = prefix <> ".block_inject_weight"
+    has_sep_inj? = not final? and Map.has_key?(entries, inj_prefix <> ".weight")
 
-    allowed_down_rows =
-      if final?, do: [cfg.hc_lowrank, expected_down_rows], else: [expected_down_rows]
+    if has_sep_inj? do
+      validate_qw_meta!(entries, down_prefix, cfg, {cfg.hc_lowrank, cfg.hc_dim})
 
-    unless tuple_size(down_meta.shape) == 2 and elem(down_meta.shape, 0) in allowed_down_rows do
-      raise ArgumentError,
-            "unexpected #{down_prefix}.weight rows #{inspect(down_meta.shape)}, " <>
-              "expected #{inspect(allowed_down_rows)}"
+      if Map.has_key?(entries, inj_prefix <> ".scales") do
+        validate_qw_meta!(entries, inj_prefix, cfg, {cfg.hc_count, cfg.hc_dim})
+      else
+        validate_dense_meta!(entries, inj_prefix <> ".weight", {cfg.hc_count, cfg.hc_dim}, [
+          {:bf, 16}
+        ])
+      end
+    else
+      down_meta = Map.fetch!(entries, down_prefix <> ".weight")
+      expected_down_rows = cfg.hc_lowrank + cfg.hc_count
+
+      allowed_down_rows =
+        if final?, do: [cfg.hc_lowrank, expected_down_rows], else: [expected_down_rows]
+
+      unless tuple_size(down_meta.shape) == 2 and elem(down_meta.shape, 0) in allowed_down_rows do
+        raise ArgumentError,
+              "unexpected #{down_prefix}.weight rows #{inspect(down_meta.shape)}, " <>
+                "expected #{inspect(allowed_down_rows)}"
+      end
+
+      validate_fused_qw_metas!(
+        entries,
+        [down_prefix],
+        cfg,
+        [elem(down_meta.shape, 0)],
+        cfg.hc_dim
+      )
     end
-
-    validate_fused_qw_metas!(
-      entries,
-      [down_prefix],
-      cfg,
-      [elem(down_meta.shape, 0)],
-      cfg.hc_dim
-    )
 
     validate_fused_qw_metas!(
       entries,
@@ -1067,9 +1521,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   defp load_qw_gpu!(store, prefix, cfg, gpu_opts) do
-    if cfg.quant_mode != :affine and Map.has_key?(store.entries, prefix <> ".biases") do
+    spec = tensor_quant_spec(cfg, prefix)
+
+    if spec.mode != :affine and Map.has_key?(store.entries, prefix <> ".biases") do
       raise ArgumentError,
-            "unexpected #{prefix}.biases tensor in #{inspect(cfg.quant_mode)} quantized checkpoint"
+            "unexpected #{prefix}.biases tensor in #{inspect(spec.mode)} quantized checkpoint"
     end
 
     s_meta = Map.fetch!(store.entries, prefix <> ".scales")
@@ -1086,7 +1542,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
       try do
         biases =
-          if cfg.quant_mode == :affine do
+          if spec.mode == :affine do
             Safetensors.load_tensor_to_gpu!(store, prefix <> ".biases", gpu_opts)
           else
             nil
@@ -1094,9 +1550,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
         try do
           Quantization.new(packed, scales, biases,
-            bits: cfg.bits,
-            group_size: cfg.group_size,
-            mode: cfg.quant_mode
+            bits: spec.bits,
+            group_size: spec.group_size,
+            mode: spec.mode
           )
         rescue
           e ->
@@ -1127,6 +1583,20 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     end
   end
 
+  defp load_dense_or_dequant_gpu!(store, prefix, cfg, gpu_opts) do
+    if Map.has_key?(store.entries, prefix <> ".scales") do
+      qw = load_qw_gpu!(store, prefix, cfg, gpu_opts)
+
+      try do
+        Quantization.dequantize(qw)
+      after
+        deallocate_loaded_tensors(qw)
+      end
+    else
+      Safetensors.load_tensor_to_gpu!(store, prefix <> ".weight", gpu_opts)
+    end
+  end
+
   @doc false
   def validate_fused_qw_metas!(
         entries,
@@ -1142,7 +1612,17 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             "expected_rows must be nil or a list matching prefixes length #{length(prefixes)}, got #{inspect(expected_rows)}"
     end
 
-    pack_ratio = div(32, cfg.bits)
+    spec0 = tensor_quant_spec(cfg, hd(prefixes))
+
+    Enum.each(tl(prefixes), fn p ->
+      sp = tensor_quant_spec(cfg, p)
+
+      if sp != spec0 do
+        raise ArgumentError,
+              "fused quantized projection #{p} quant spec #{inspect(sp)} does not match #{hd(prefixes)} #{inspect(spec0)}"
+      end
+    end)
+
     row_specs = expected_rows || Enum.map(prefixes, &infer_expected_proj_rows(&1, cfg))
 
     Enum.zip(prefixes, row_specs)
@@ -1179,14 +1659,15 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
               "fused quantized projection #{prefix} axis-0 row mismatch: got #{w_rows}, expected #{exp_rows}"
       end
 
-      if w_rows != s_rows or s_cols <= 0 or w_cols * pack_ratio != s_cols * cfg.group_size do
+      actual_k = Quantization.k_from_packed_words!(w_cols, spec0.bits)
+
+      if w_rows != s_rows or s_cols <= 0 or actual_k != s_cols * spec0.group_size do
         raise ArgumentError,
               "fused quantized projection #{prefix} shape mismatch between .weight #{inspect(w_meta.shape)} and .scales #{inspect(s_meta.shape)} " <>
-                "for bits=#{cfg.bits}, group_size=#{cfg.group_size}"
+                "for bits=#{spec0.bits}, group_size=#{spec0.group_size}"
       end
 
       exp_k = expected_k || infer_expected_proj_k(prefix, cfg)
-      actual_k = w_cols * pack_ratio
 
       if exp_k != nil and actual_k != exp_k do
         raise ArgumentError,
@@ -1203,7 +1684,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
                 "(got scales #{inspect(s_meta.nx_type)} tail #{inspect(s_tail)}, weight tail #{inspect(w_tail)})"
       end
 
-      if cfg.quant_mode == :affine do
+      if spec0.mode == :affine do
         b_key = prefix <> ".biases"
         b_meta = Map.fetch!(entries, b_key)
 
@@ -1218,7 +1699,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
         if Map.has_key?(entries, b_key) do
           raise ArgumentError,
-                "unexpected #{b_key} tensor in #{inspect(cfg.quant_mode)} quantized checkpoint"
+                "unexpected #{b_key} tensor in #{inspect(spec0.mode)} quantized checkpoint"
         end
       end
 
@@ -1315,6 +1796,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   defp load_fused_qw_gpu!(store, prefixes, cfg, gpu_opts, expected_rows, expected_k) do
+    spec = tensor_quant_spec(cfg, hd(prefixes))
+
     validate_fused_qw_metas!(
       Map.fetch!(store, :entries),
       prefixes,
@@ -1340,7 +1823,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
       try do
         biases =
-          if cfg.quant_mode == :affine do
+          if spec.mode == :affine do
             Safetensors.load_axis0_concat_to_gpu!(
               store,
               Enum.map(prefixes, &(&1 <> ".biases")),
@@ -1352,9 +1835,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
         try do
           Quantization.new(packed, scales, biases,
-            bits: cfg.bits,
-            group_size: cfg.group_size,
-            mode: cfg.quant_mode
+            bits: spec.bits,
+            group_size: spec.group_size,
+            mode: spec.mode
           )
         rescue
           e ->
@@ -1385,32 +1868,72 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     end
   end
 
-  defp load_hc_gpu!(store, prefix, cfg, gpu_opts) do
-    hc_norm = Safetensors.load_tensor_to_gpu!(store, prefix <> ".hc_norm.weight", gpu_opts)
+  defp load_norm_gpu!(store, key, gpu_opts) do
+    if Map.get(store, :fold_one?, false) do
+      meta = Map.fetch!(store.entries, key)
+      real_path = Map.get(meta, :real_path, meta.shard)
+      {:ok, fd} = :file.open(real_path, [:read, :raw, :binary])
 
-    try do
-      w_down = load_qw_gpu!(store, prefix <> ".input_mix_weight_down", cfg, gpu_opts)
+      bin =
+        try do
+          {:ok, data} = :file.pread(fd, meta.offset, meta.byte_len)
+          data
+        after
+          :file.close(fd)
+        end
 
-      try do
-        w_up = load_qw_gpu!(store, prefix <> ".input_mix_weight_up", cfg, gpu_opts)
-        {hc_norm, w_down, w_up}
-      rescue
-        e ->
-          deallocate_loaded_tensors(w_down)
-          reraise e, __STACKTRACE__
-      catch
-        kind, reason ->
-          deallocate_loaded_tensors(w_down)
-          :erlang.raise(kind, reason, __STACKTRACE__)
-      end
-    rescue
-      e ->
-        deallocate_loaded_tensors(hc_norm)
-        reraise e, __STACKTRACE__
-    catch
-      kind, reason ->
-        deallocate_loaded_tensors(hc_norm)
-        :erlang.raise(kind, reason, __STACKTRACE__)
+      backend = {Backend, device: :gpu, device_id: Keyword.get(gpu_opts, :device_id, 0)}
+
+      bin
+      |> Nx.from_binary(meta.nx_type, backend: Nx.BinaryBackend)
+      |> Nx.reshape(meta.shape)
+      |> Nx.as_type(:f32)
+      |> Nx.add(1.0)
+      |> Nx.as_type(meta.nx_type)
+      |> Nx.backend_transfer(backend)
+    else
+      Safetensors.load_tensor_to_gpu!(store, key, gpu_opts)
+    end
+  end
+
+  defp load_hc_gpu!(store, prefix, cfg, gpu_opts, final? \\ false) do
+    down_prefix = prefix <> ".input_mix_weight_down"
+    inj_prefix = prefix <> ".block_inject_weight"
+    has_sep_inj? = not final? and Map.has_key?(store.entries, inj_prefix <> ".weight")
+
+    fuse_inj? =
+      has_sep_inj? and Map.has_key?(store.entries, inj_prefix <> ".scales") and
+        tensor_quant_spec(cfg, down_prefix) == tensor_quant_spec(cfg, inj_prefix)
+
+    loaders = [
+      fn -> load_norm_gpu!(store, prefix <> ".hc_norm.weight", gpu_opts) end,
+      fn ->
+        if fuse_inj? do
+          load_fused_qw_gpu!(
+            store,
+            [down_prefix, inj_prefix],
+            cfg,
+            gpu_opts,
+            [cfg.hc_lowrank, cfg.hc_count],
+            cfg.hc_dim
+          )
+        else
+          load_qw_gpu!(store, down_prefix, cfg, gpu_opts)
+        end
+      end,
+      fn -> load_qw_gpu!(store, prefix <> ".input_mix_weight_up", cfg, gpu_opts) end
+    ]
+
+    if has_sep_inj? and not fuse_inj? do
+      [hc_norm, w_down, w_up, w_inj] =
+        load_seq_with_rollback!(
+          loaders ++ [fn -> load_dense_or_dequant_gpu!(store, inj_prefix, cfg, gpu_opts) end]
+        )
+
+      {hc_norm, w_down, w_up, w_inj}
+    else
+      [hc_norm, w_down, w_up] = load_seq_with_rollback!(loaders)
+      {hc_norm, w_down, w_up}
     end
   end
 
@@ -1418,7 +1941,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     [router_w, gate_qw, up_qw, down_qw, shared_gate_up_qw, shared_down_qw, shared_gate_qw] =
       loaded =
       load_seq_with_rollback!([
-        fn -> Safetensors.load_tensor_to_gpu!(store, prefix <> ".gate.weight", gpu_opts) end,
+        fn -> load_dense_or_dequant_gpu!(store, prefix <> ".gate", cfg, gpu_opts) end,
         fn -> load_qw_gpu!(store, prefix <> ".switch_mlp.gate_proj", cfg, gpu_opts) end,
         fn -> load_qw_gpu!(store, prefix <> ".switch_mlp.up_proj", cfg, gpu_opts) end,
         fn -> load_qw_gpu!(store, prefix <> ".switch_mlp.down_proj", cfg, gpu_opts) end,
@@ -1433,7 +1956,17 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           )
         end,
         fn -> load_qw_gpu!(store, prefix <> ".shared_expert.down_proj", cfg, gpu_opts) end,
-        fn -> load_qw_gpu!(store, prefix <> ".shared_expert_gate", cfg, gpu_opts) end
+        fn ->
+          if Map.has_key?(store.entries, prefix <> ".shared_expert_gate.scales") do
+            load_qw_gpu!(store, prefix <> ".shared_expert_gate", cfg, gpu_opts)
+          else
+            Safetensors.load_tensor_to_gpu!(
+              store,
+              prefix <> ".shared_expert_gate.weight",
+              gpu_opts
+            )
+          end
+        end
       ])
 
     try do
@@ -1511,9 +2044,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       fn -> load_hc_gpu!(store, "#{p}.mlp_hyper_connection", cfg, gpu_opts) end,
       fn -> load_moe_gpu!(store, "#{p}.mlp", cfg, gpu_opts) end,
       fn ->
-        load_fused_qw_gpu!(
+        load_gdn_in_proj_gpu!(
           store,
-          ["#{lp}.in_proj_qkv", "#{lp}.in_proj_z", "#{lp}.in_proj_a", "#{lp}.in_proj_b"],
+          lp,
           cfg,
           gpu_opts,
           [conv_dim, val_dim, cfg.linear_num_value_heads, cfg.linear_num_value_heads],
@@ -1543,23 +2076,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       fn -> load_hc_gpu!(store, "#{p}.mlp_hyper_connection", cfg, gpu_opts) end,
       fn -> load_moe_gpu!(store, "#{p}.mlp", cfg, gpu_opts) end,
       fn ->
-        load_fused_qw_gpu!(
+        load_qsa_in_proj_gpu!(
           store,
-          ["#{ap}.q_proj", "#{ap}.k_proj", "#{ap}.v_proj", "#{ap}.indexer.index_qk_proj"],
+          ap,
           cfg,
           gpu_opts,
           [q_rows, kv_rows, kv_rows, idx_qk_rows],
           cfg.hidden_size
         )
       end,
-      fn -> Safetensors.load_tensor_to_gpu!(store, "#{ap}.q_norm.weight", gpu_opts) end,
-      fn -> Safetensors.load_tensor_to_gpu!(store, "#{ap}.k_norm.weight", gpu_opts) end,
-      fn ->
-        Safetensors.load_tensor_to_gpu!(store, "#{ap}.indexer.q_layernorm.weight", gpu_opts)
-      end,
-      fn ->
-        Safetensors.load_tensor_to_gpu!(store, "#{ap}.indexer.k_layernorm.weight", gpu_opts)
-      end,
+      fn -> load_norm_gpu!(store, "#{ap}.q_norm.weight", gpu_opts) end,
+      fn -> load_norm_gpu!(store, "#{ap}.k_norm.weight", gpu_opts) end,
+      fn -> load_norm_gpu!(store, "#{ap}.indexer.q_layernorm.weight", gpu_opts) end,
+      fn -> load_norm_gpu!(store, "#{ap}.indexer.k_layernorm.weight", gpu_opts) end,
       fn -> load_qw_gpu!(store, "#{ap}.o_proj", cfg, gpu_opts) end
     ])
     |> then(fn [
@@ -1577,12 +2106,137 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     end)
   end
 
+  defp load_gdn_in_proj_gpu!(store, lp, cfg, gpu_opts, [c_rows, z_rows, a_rows, b_rows], h) do
+    p_qkv = "#{lp}.in_proj_qkv"
+    p_z = "#{lp}.in_proj_z"
+    p_a = "#{lp}.in_proj_a"
+    p_b = "#{lp}.in_proj_b"
+    s_qkv = tensor_quant_spec(cfg, p_qkv)
+    s_z = tensor_quant_spec(cfg, p_z)
+    s_a = tensor_quant_spec(cfg, p_a)
+    s_b = tensor_quant_spec(cfg, p_b)
+
+    cond do
+      s_qkv == s_z and s_z == s_a and s_a == s_b ->
+        load_fused_qw_gpu!(
+          store,
+          [p_qkv, p_z, p_a, p_b],
+          cfg,
+          gpu_opts,
+          [c_rows, z_rows, a_rows, b_rows],
+          h
+        )
+
+      s_qkv == s_z and s_a == s_b ->
+        [qkvz_qw, ab_qw] =
+          load_seq_with_rollback!([
+            fn -> load_fused_qw_gpu!(store, [p_qkv, p_z], cfg, gpu_opts, [c_rows, z_rows], h) end,
+            fn -> load_fused_qw_gpu!(store, [p_a, p_b], cfg, gpu_opts, [a_rows, b_rows], h) end
+          ])
+
+        {qkvz_qw, ab_qw}
+
+      true ->
+        [qkv_qw, z_qw, a_qw, b_qw] =
+          load_seq_with_rollback!([
+            fn -> load_qw_gpu!(store, p_qkv, cfg, gpu_opts) end,
+            fn -> load_qw_gpu!(store, p_z, cfg, gpu_opts) end,
+            fn -> load_qw_gpu!(store, p_a, cfg, gpu_opts) end,
+            fn -> load_qw_gpu!(store, p_b, cfg, gpu_opts) end
+          ])
+
+        {qkv_qw, z_qw, a_qw, b_qw}
+    end
+  end
+
+  defp load_qsa_in_proj_gpu!(store, ap, cfg, gpu_opts, [q_rows, k_rows, v_rows, idx_rows], h) do
+    p_q = "#{ap}.q_proj"
+    p_k = "#{ap}.k_proj"
+    p_v = "#{ap}.v_proj"
+    p_idx = "#{ap}.indexer.index_qk_proj"
+    s_q = tensor_quant_spec(cfg, p_q)
+    s_k = tensor_quant_spec(cfg, p_k)
+    s_v = tensor_quant_spec(cfg, p_v)
+    s_idx = tensor_quant_spec(cfg, p_idx)
+
+    cond do
+      s_q == s_k and s_k == s_v and s_v == s_idx ->
+        load_fused_qw_gpu!(
+          store,
+          [p_q, p_k, p_v, p_idx],
+          cfg,
+          gpu_opts,
+          [q_rows, k_rows, v_rows, idx_rows],
+          h
+        )
+
+      s_q == s_k and s_k == s_v ->
+        [qkv_qw, idx_qw] =
+          load_seq_with_rollback!([
+            fn ->
+              load_fused_qw_gpu!(
+                store,
+                [p_q, p_k, p_v],
+                cfg,
+                gpu_opts,
+                [q_rows, k_rows, v_rows],
+                h
+              )
+            end,
+            fn -> load_qw_gpu!(store, p_idx, cfg, gpu_opts) end
+          ])
+
+        {qkv_qw, idx_qw}
+
+      true ->
+        [q_qw, k_qw, v_qw, idx_qw] =
+          load_seq_with_rollback!([
+            fn -> load_qw_gpu!(store, p_q, cfg, gpu_opts) end,
+            fn -> load_qw_gpu!(store, p_k, cfg, gpu_opts) end,
+            fn -> load_qw_gpu!(store, p_v, cfg, gpu_opts) end,
+            fn -> load_qw_gpu!(store, p_idx, cfg, gpu_opts) end
+          ])
+
+        {q_qw, k_qw, v_qw, idx_qw}
+    end
+  end
+
+  defp load_ple_kv_proj_gpu!(store, pp, cfg, gpu_opts) do
+    p_k = "#{pp}.key_proj"
+    p_v = "#{pp}.value_proj"
+
+    if tensor_quant_spec(cfg, p_k) == tensor_quant_spec(cfg, p_v) do
+      load_fused_qw_gpu!(
+        store,
+        [p_k, p_v],
+        cfg,
+        gpu_opts,
+        [cfg.hc_dim, cfg.hidden_size],
+        cfg.ple_embed_dim
+      )
+    else
+      [k_qw, v_qw] =
+        load_seq_with_rollback!([
+          fn -> load_qw_gpu!(store, p_k, cfg, gpu_opts) end,
+          fn -> load_qw_gpu!(store, p_v, cfg, gpu_opts) end
+        ])
+
+      {k_qw, v_qw}
+    end
+  end
+
   @doc false
   def load_ple_gpu!(store, layer_idx, ple_idx, cfg, gpu_opts, io_concurrency) do
     pp = "model.layers.#{layer_idx}.ple"
     table_rows = ngram_head_vocab_sizes(cfg, ple_idx)
     mults = ngram_multipliers(cfg, ple_idx)
     head_dim = cfg.ple_head_dim
+    ple_spec = tensor_quant_spec(cfg, "#{pp}.ple_embedding.ngram_embedding.0")
+
+    unless ple_spec.bits == 4 and rem(head_dim, ple_spec.group_size) == 0 do
+      raise ArgumentError,
+            "GPU-resident PLE requires 4-bit tables with ple_head_dim (#{head_dim}) divisible by group_size (#{ple_spec.group_size}), got #{inspect(ple_spec)}"
+    end
 
     # Pack 16 tables in exact numeric order 0..15 into 8 contiguous 16B-aligned :u8 arenas
     # directly from safetensors shards via DirtyIO pread.
@@ -1594,14 +2248,20 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       layout =
         Quantization.arena_layout(pair_rows, head_dim,
           type: :bf16,
-          group_size: cfg.group_size,
-          mode: cfg.quant_mode
+          group_size: ple_spec.group_size,
+          mode: ple_spec.mode
         )
 
       {ranges_rev, metas_rev} =
         Enum.zip([pair_ids, pair_rows, layout.tables])
         |> Enum.reduce({[], []}, fn {h, expected_rows, seg}, {r_acc, m_acc} ->
           base = "#{pp}.ple_embedding.ngram_embedding.#{h}"
+          h_spec = tensor_quant_spec(cfg, base)
+
+          if h_spec != ple_spec do
+            raise ArgumentError,
+                  "GPU-resident PLE table #{base} spec #{inspect(h_spec)} does not match table 0 #{inspect(ple_spec)}"
+          end
 
           {mw, ms, mb} =
             validate_ple_table_meta!(
@@ -1609,15 +2269,15 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
               base,
               expected_rows,
               head_dim,
-              cfg.group_size,
-              cfg.quant_mode,
+              ple_spec.group_size,
+              ple_spec.mode,
               seg
             )
 
           r_w = {Map.get(mw, :real_path, mw.shard), mw.offset, seg.w_off, seg.w_len}
           r_s = {Map.get(ms, :real_path, ms.shard), ms.offset, seg.s_off, seg.s_len}
 
-          if cfg.quant_mode == :affine do
+          if ple_spec.mode == :affine do
             r_b = {Map.get(mb, :real_path, mb.shard), mb.offset, seg.b_off, seg.b_len}
             {[r_b, r_s, r_w | r_acc], [mb, ms, mw | m_acc]}
           else
@@ -1639,19 +2299,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     [kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w] =
       try do
         load_seq_with_rollback!([
-          fn ->
-            load_fused_qw_gpu!(
-              store,
-              ["#{pp}.key_proj", "#{pp}.value_proj"],
-              cfg,
-              gpu_opts,
-              [cfg.hc_dim, cfg.hidden_size],
-              cfg.ple_embed_dim
-            )
-          end,
-          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.norm_key.weight", gpu_opts) end,
-          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.norm_query.weight", gpu_opts) end,
-          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.norm_conv.weight", gpu_opts) end,
+          fn -> load_ple_kv_proj_gpu!(store, pp, cfg, gpu_opts) end,
+          fn -> load_norm_gpu!(store, "#{pp}.norm_key.weight", gpu_opts) end,
+          fn -> load_norm_gpu!(store, "#{pp}.norm_query.weight", gpu_opts) end,
+          fn -> load_norm_gpu!(store, "#{pp}.norm_conv.weight", gpu_opts) end,
           fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.conv1d.weight", gpu_opts) end
         ])
       rescue
@@ -1667,6 +2318,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     %{
       ple_idx: ple_idx,
       offloaded?: false,
+      ple_format: :legacy_tables,
+      ple_quant: ple_spec,
       table_rows: table_rows,
       multipliers: mults,
       weights: {List.to_tuple(arenas), kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w}
@@ -1685,6 +2338,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       |> Enum.with_index()
       |> Enum.map(fn {expected_rows, head_i} ->
         base = "#{pp}.ple_embedding.ngram_embedding.#{head_i}"
+        spec = tensor_quant_spec(cfg, base)
 
         {mw, ms, mb} =
           validate_ple_table_meta!(
@@ -1692,8 +2346,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             base,
             expected_rows,
             head_dim,
-            cfg.group_size,
-            cfg.quant_mode
+            spec.group_size,
+            spec.mode
           )
 
         w_path = Map.get(mw, :real_path, mw.shard)
@@ -1710,9 +2364,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
           b_offset: if(mb != nil, do: mb.offset, else: nil),
           rows: expected_rows,
           dim: head_dim,
-          bits: cfg.bits,
-          group_size: cfg.group_size,
-          mode: cfg.quant_mode,
+          bits: spec.bits,
+          group_size: spec.group_size,
+          mode: spec.mode,
           type: :bf16
         }
       end)
@@ -1722,19 +2376,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     [kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w] =
       try do
         load_seq_with_rollback!([
-          fn ->
-            load_fused_qw_gpu!(
-              store,
-              ["#{pp}.key_proj", "#{pp}.value_proj"],
-              cfg,
-              gpu_opts,
-              [cfg.hc_dim, cfg.hidden_size],
-              cfg.ple_embed_dim
-            )
-          end,
-          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.norm_key.weight", gpu_opts) end,
-          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.norm_query.weight", gpu_opts) end,
-          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.norm_conv.weight", gpu_opts) end,
+          fn -> load_ple_kv_proj_gpu!(store, pp, cfg, gpu_opts) end,
+          fn -> load_norm_gpu!(store, "#{pp}.norm_key.weight", gpu_opts) end,
+          fn -> load_norm_gpu!(store, "#{pp}.norm_query.weight", gpu_opts) end,
+          fn -> load_norm_gpu!(store, "#{pp}.norm_conv.weight", gpu_opts) end,
           fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.conv1d.weight", gpu_opts) end
         ])
       rescue
@@ -1750,11 +2395,159 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     %{
       ple_idx: ple_idx,
       offloaded?: true,
+      ple_format: :legacy_tables,
       tiered_table: tiered_table,
+      tiered_tables: [tiered_table],
       table_rows: table_rows,
       multipliers: mults,
       weights: {kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w}
     }
+  end
+
+  @doc false
+  def load_ple_store_tiered!(store, layer_idx, ple_idx, cfg, manifest, gpu_opts, cache_mib) do
+    pp = "model.layers.#{layer_idx}.ple"
+    table_rows = ngram_head_vocab_sizes(cfg, ple_idx)
+    mults = ngram_multipliers(cfg, ple_idx)
+
+    {head_offsets, _total} =
+      Enum.map_reduce(table_rows, 0, fn sz, off -> {off, off + sz} end)
+
+    shard_mibs = split_cache_mib(cache_mib, length(manifest.shards))
+
+    opened_shards =
+      Enum.zip(manifest.shards, shard_mibs)
+      |> Enum.reduce([], fn {sh, sh_mib}, acc ->
+        spec = %{
+          w_path: sh.w_path,
+          w_offset: sh.w_offset,
+          s_path: sh.s_path,
+          s_offset: sh.s_offset,
+          b_path: sh.b_path,
+          b_offset: sh.b_offset,
+          rows: sh.row_count,
+          dim: manifest.row_width,
+          bits: manifest.bits,
+          group_size: manifest.group_size,
+          mode: manifest.mode,
+          type: :bf16
+        }
+
+        try do
+          tt = TieredTable.open!([spec], cache_mib: sh_mib, nocache: true, io_threads: 4)
+
+          [
+            %{
+              row_start: sh.row_start,
+              row_end: sh.row_end,
+              row_count: sh.row_count,
+              tiered_table: tt
+            }
+            | acc
+          ]
+        rescue
+          e ->
+            Enum.each(acc, &TieredTable.close(&1.tiered_table))
+            reraise e, __STACKTRACE__
+        catch
+          kind, reason ->
+            Enum.each(acc, &TieredTable.close(&1.tiered_table))
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+      end)
+      |> Enum.reverse()
+
+    tiered_tables = Enum.map(opened_shards, & &1.tiered_table)
+
+    [kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w] =
+      try do
+        load_seq_with_rollback!([
+          fn -> load_ple_kv_proj_gpu!(store, pp, cfg, gpu_opts) end,
+          fn -> load_norm_gpu!(store, "#{pp}.norm_key.weight", gpu_opts) end,
+          fn -> load_norm_gpu!(store, "#{pp}.norm_query.weight", gpu_opts) end,
+          fn -> load_norm_gpu!(store, "#{pp}.norm_conv.weight", gpu_opts) end,
+          fn -> Safetensors.load_tensor_to_gpu!(store, "#{pp}.conv1d.weight", gpu_opts) end
+        ])
+      rescue
+        e ->
+          Enum.each(tiered_tables, &TieredTable.close/1)
+          reraise e, __STACKTRACE__
+      catch
+        kind, reason ->
+          Enum.each(tiered_tables, &TieredTable.close/1)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    %{
+      ple_idx: ple_idx,
+      offloaded?: true,
+      ple_format: :ple_store,
+      tiered_table: nil,
+      tiered_tables: tiered_tables,
+      ple_shards: List.to_tuple(opened_shards),
+      head_offsets: List.to_tuple(head_offsets),
+      ple_quant: %{bits: manifest.bits, group_size: manifest.group_size, mode: manifest.mode},
+      table_rows: table_rows,
+      multipliers: mults,
+      weights: {kv_proj_qw, norm_key, norm_query, norm_conv, conv1d_w}
+    }
+  end
+
+  defp split_cache_mib(0, n), do: List.duplicate(0, n)
+
+  defp split_cache_mib(total_mib, n) when is_integer(total_mib) and total_mib > 0 and n >= 1 do
+    base = div(total_mib, n)
+    rem_m = rem(total_mib, n)
+    for i <- 0..(n - 1), do: base + if(i < rem_m, do: 1, else: 0)
+  end
+
+  @doc """
+  Returns aggregated `TieredTable.stats/1` across all backing tables of an offloaded PLE entry.
+  """
+  def ple_tiered_stats(ple_entry) when is_map(ple_entry) do
+    tables =
+      case Map.get(ple_entry, :tiered_tables) do
+        list when is_list(list) and list != [] ->
+          list
+
+        _ ->
+          case Map.get(ple_entry, :tiered_table) do
+            %TieredTable{} = tt -> [tt]
+            _ -> []
+          end
+      end
+
+    init = %{
+      cache_bytes: 0,
+      capacity_bytes: 0,
+      hits: 0,
+      misses: 0,
+      disk_read_bytes: 0,
+      open_fds: 0,
+      prefetches: 0,
+      protected_bytes: 0,
+      probationary_bytes: 0,
+      io_uring_enabled: false,
+      io_uring_reads: 0
+    }
+
+    Enum.reduce(tables, init, fn tt, acc ->
+      st = TieredTable.stats(tt)
+
+      %{
+        cache_bytes: acc.cache_bytes + st.cache_bytes,
+        capacity_bytes: acc.capacity_bytes + st.capacity_bytes,
+        hits: acc.hits + st.hits,
+        misses: acc.misses + st.misses,
+        disk_read_bytes: acc.disk_read_bytes + st.disk_read_bytes,
+        open_fds: acc.open_fds + st.open_fds,
+        prefetches: acc.prefetches + st.prefetches,
+        protected_bytes: acc.protected_bytes + st.protected_bytes,
+        probationary_bytes: acc.probationary_bytes + st.probationary_bytes,
+        io_uring_enabled: acc.io_uring_enabled or st.io_uring_enabled,
+        io_uring_reads: acc.io_uring_reads + st.io_uring_reads
+      }
+    end)
   end
 
   @doc false
@@ -1783,10 +2576,22 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     model
     |> Map.get(:ple, %{})
     |> Enum.each(fn {_idx, entry} ->
-      case Map.get(entry, :tiered_table) do
+      tables =
+        case Map.get(entry, :tiered_tables) do
+          list when is_list(list) and list != [] ->
+            list
+
+          _ ->
+            case Map.get(entry, :tiered_table) do
+              %TieredTable{} = tt -> [tt]
+              _ -> []
+            end
+        end
+
+      Enum.each(tables, fn
         %TieredTable{} = tt -> TieredTable.close(tt)
         _ -> :ok
-      end
+      end)
     end)
 
     :ok
@@ -1917,7 +2722,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   end
 
   @doc false
-  def compute_active_decode_bytes(store, cfg) do
+  def compute_active_decode_bytes(store, cfg, ple_store \\ :legacy_tables) do
     entries = store.entries
 
     {embed_bytes, ple_ngram_bytes, switch_bytes} =
@@ -1942,8 +2747,17 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     active_switch = div(switch_bytes * cfg.num_experts_per_tok, cfg.num_experts)
     embed_row = div(embed_bytes, cfg.vocab_size)
 
-    # PLE active row bytes per step: 4 B/group (scale + bias) for affine, 2 B/group (scale) for symmetric
-    meta_bytes_per_group = if Map.get(cfg, :quant_mode, :affine) == :symmetric, do: 2, else: 4
+    {ple_bits, ple_gs, ple_mode} =
+      case ple_store do
+        {:ple_store, m} ->
+          {m.bits, m.group_size, m.mode}
+
+        _ ->
+          {Map.get(cfg, :bits, 4), Map.get(cfg, :group_size, 64),
+           Map.get(cfg, :quant_mode, :affine)}
+      end
+
+    meta_bytes_per_group = if ple_mode == :symmetric, do: 2, else: 4
 
     ple_count =
       case Map.fetch(cfg, :ple_layer_ids) do
@@ -1951,9 +2765,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         _ -> if(ple_ngram_bytes > 0, do: 1, else: 0)
       end
 
+    ple_weight_bytes_per_row = div(cfg.ple_head_dim * ple_bits, 8)
+
     ple_row =
       ple_count * cfg.ngram_heads *
-        (div(cfg.ple_head_dim, 2) + div(cfg.ple_head_dim, cfg.group_size) * meta_bytes_per_group)
+        (ple_weight_bytes_per_row + div(cfg.ple_head_dim, ple_gs) * meta_bytes_per_group)
 
     {non_sparse + tied_lm_head_bytes + active_switch + embed_row + ple_row, ple_ngram_bytes}
   end
@@ -1995,21 +2811,144 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     g * Nx.sigmoid(g) * u
   end
 
-  defnp gated_residual_combine(hyper, {hc_norm_w, w_down, w_up}, opts) do
+  deftransformp(hc_norm_weight({hc_norm_w, _w_down, _w_up}), do: hc_norm_w)
+  deftransformp(hc_norm_weight({hc_norm_w, _w_down, _w_up, _w_inj}), do: hc_norm_w)
+
+  deftransformp(hc_up_weight({_hc_norm_w, _w_down, w_up}), do: w_up)
+  deftransformp(hc_up_weight({_hc_norm_w, _w_down, w_up, _w_inj}), do: w_up)
+
+  deftransformp project_hc_down(normed, {_hc_norm_w, w_down, _w_up}) do
+    Quantization.matmul(normed, w_down)
+  end
+
+  deftransformp project_hc_down(normed, {_hc_norm_w, w_down, _w_up, w_inj}) do
+    down_low = Quantization.matmul(normed, w_down)
+    inj = Nx.dot(normed, [-1], w_inj, [-1])
+    Nx.concatenate([down_low, inj], axis: -1)
+  end
+
+  deftransformp project_shared_gate(x2d, %DarkFlameMaster.QuantizedWeight{} = qw) do
+    Quantization.matmul(x2d, qw)
+  end
+
+  deftransformp project_shared_gate(x2d, %Nx.Tensor{} = w) do
+    Nx.dot(x2d, [-1], w, [-1])
+  end
+
+  deftransformp split_gdn_projs(
+                  x,
+                  %DarkFlameMaster.QuantizedWeight{} = in_proj_qw,
+                  conv_dim,
+                  val_dim,
+                  n_v,
+                  dv,
+                  b,
+                  t
+                ) do
+    proj = Quantization.matmul(x, in_proj_qw)
+    mixed_qkv = Nx.slice_along_axis(proj, 0, conv_dim, axis: -1)
+    z = Nx.slice_along_axis(proj, conv_dim, val_dim, axis: -1) |> Nx.reshape({b, t, n_v, dv})
+    a = Nx.slice_along_axis(proj, conv_dim + val_dim, n_v, axis: -1)
+    b_in = Nx.slice_along_axis(proj, conv_dim + val_dim + n_v, n_v, axis: -1)
+    {mixed_qkv, z, a, b_in}
+  end
+
+  deftransformp split_gdn_projs(x, {qkvz_qw, ab_qw}, conv_dim, val_dim, n_v, dv, b, t) do
+    proj_qkvz = Quantization.matmul(x, qkvz_qw)
+    mixed_qkv = Nx.slice_along_axis(proj_qkvz, 0, conv_dim, axis: -1)
+    z = Nx.slice_along_axis(proj_qkvz, conv_dim, val_dim, axis: -1) |> Nx.reshape({b, t, n_v, dv})
+    proj_ab = Quantization.matmul(x, ab_qw)
+    a = Nx.slice_along_axis(proj_ab, 0, n_v, axis: -1)
+    b_in = Nx.slice_along_axis(proj_ab, n_v, n_v, axis: -1)
+    {mixed_qkv, z, a, b_in}
+  end
+
+  deftransformp split_gdn_projs(x, {qkv_qw, z_qw, a_qw, b_qw}, _conv_dim, _val_dim, n_v, dv, b, t) do
+    mixed_qkv = Quantization.matmul(x, qkv_qw)
+    z = Quantization.matmul(x, z_qw) |> Nx.reshape({b, t, n_v, dv})
+    a = Quantization.matmul(x, a_qw)
+    b_in = Quantization.matmul(x, b_qw)
+    {mixed_qkv, z, a, b_in}
+  end
+
+  deftransformp split_qsa_projs(
+                  x,
+                  %DarkFlameMaster.QuantizedWeight{} = qkv_idx_qw,
+                  h_q,
+                  h_kv,
+                  d,
+                  idx_heads,
+                  idx_dim
+                ) do
+    q_elems = h_q * 2 * d
+    kv_elems = h_kv * d
+    k_off = q_elems
+    v_off = k_off + kv_elems
+    idx_q_off = v_off + kv_elems
+    idx_k_off = idx_q_off + idx_heads * idx_dim
+    proj = Quantization.matmul(x, qkv_idx_qw)
+    {proj, k_off, v_off, proj, idx_q_off, idx_k_off}
+  end
+
+  deftransformp split_qsa_projs(x, {qkv_qw, idx_qk_qw}, h_q, h_kv, d, idx_heads, idx_dim) do
+    q_elems = h_q * 2 * d
+    kv_elems = h_kv * d
+    k_off = q_elems
+    v_off = k_off + kv_elems
+    proj_qkv = Quantization.matmul(x, qkv_qw)
+    proj_idx = Quantization.matmul(x, idx_qk_qw)
+    {proj_qkv, k_off, v_off, proj_idx, 0, idx_heads * idx_dim}
+  end
+
+  deftransformp split_qsa_projs(
+                  x,
+                  {q_qw, k_qw, v_qw, idx_qk_qw},
+                  h_q,
+                  h_kv,
+                  d,
+                  idx_heads,
+                  idx_dim
+                ) do
+    q_elems = h_q * 2 * d
+    kv_elems = h_kv * d
+    k_off = q_elems
+    v_off = k_off + kv_elems
+    proj_q = Quantization.matmul(x, q_qw)
+    proj_k = Quantization.matmul(x, k_qw)
+    proj_v = Quantization.matmul(x, v_qw)
+    proj_qkv = Nx.concatenate([proj_q, proj_k, proj_v], axis: -1)
+    proj_idx = Quantization.matmul(x, idx_qk_qw)
+    {proj_qkv, k_off, v_off, proj_idx, 0, idx_heads * idx_dim}
+  end
+
+  deftransformp project_ple_kv(emb, %DarkFlameMaster.QuantizedWeight{} = kv_proj_qw, hc_dim, d) do
+    kv = Quantization.matmul(emb, kv_proj_qw)
+    key_raw = Nx.slice_along_axis(kv, 0, hc_dim, axis: -1)
+    value = Nx.slice_along_axis(kv, hc_dim, d, axis: -1)
+    {key_raw, value}
+  end
+
+  deftransformp project_ple_kv(emb, {key_proj_qw, value_proj_qw}, _hc_dim, _d) do
+    {Quantization.matmul(emb, key_proj_qw), Quantization.matmul(emb, value_proj_qw)}
+  end
+
+  defnp gated_residual_combine(hyper, hc_w, opts) do
     hc = opts[:hc_count]
     d = opts[:hidden_size]
     lowrank = opts[:hc_lowrank]
     eps = opts[:rms_norm_eps]
 
-    normed = NN.grouped_rms_norm(hyper, hc_norm_w, d, eps: eps, cast_before_gamma: true)
-    down = Quantization.matmul(normed, w_down)
+    normed =
+      NN.grouped_rms_norm(hyper, hc_norm_weight(hc_w), d, eps: eps, cast_before_gamma: true)
+
+    down = project_hc_down(normed, hc_w)
 
     down_low = Nx.slice_along_axis(down, 0, lowrank, axis: -1)
     hc_bf16 = const_tensor(hc * 1.0, :bf16)
     scaled = Nx.divide(down_low, hc_bf16)
     act = Nx.multiply(scaled, Nx.sigmoid(scaled))
 
-    up = Quantization.matmul(act, w_up)
+    up = Quantization.matmul(act, hc_up_weight(hc_w))
     mixed = NN.gated_group_mix(up, normed, hc, reduce: :mean, round_intermediate: true)
     {mixed, down}
   end
@@ -2061,14 +3000,14 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     ve = Nx.exp(Nx.subtract(vals, vm))
     wts = Nx.divide(ve, Nx.sum(ve, axes: [-1], keep_axes: true))
 
-    # Shared expert: merged gate+up hits QMM_W4_GEMV_G64_SWIGLU at M=1
+    # Shared expert: merged gate+up hits fused SwiGLU GEMV at M=1
     sh_mid = Quantization.matmul(x2d, shared_gate_up_qw) |> split_swiglu()
     sh_out = Quantization.matmul(sh_mid, shared_down_qw)
-    sh_gate = Nx.sigmoid(Quantization.matmul(x2d, shared_gate_qw))
+    sh_gate = Nx.sigmoid(project_shared_gate(x2d, shared_gate_qw))
     sh_gated = Nx.multiply(sh_gate, sh_out)
 
     # Routed experts: M<=8 fuses into 2-dispatch GLU + COMBINE (with sh_gated residual);
-    # M>8 uses shared MOE_ROUTE_PLAN + GATHER_QMM_W4G64_EXPERT + WEIGHTED_COMBINE.
+    # M>8 uses shared MOE_ROUTE_PLAN + GATHER_QMM_EXPERT + WEIGHTED_COMBINE.
     g = Quantization.gather_matmul(x2d, gate_qw, idx)
     u = Quantization.gather_matmul(x2d, up_qw, idx)
     mid = Nx.multiply(Nx.multiply(g, Nx.sigmoid(g)), u)
@@ -2100,11 +3039,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     gate_act = opts[:output_gate_type]
     {b, t, _} = Nx.shape(x)
 
-    proj = Quantization.matmul(x, in_proj_qw)
-    mixed_qkv = Nx.slice_along_axis(proj, 0, conv_dim, axis: -1)
-    z = Nx.slice_along_axis(proj, conv_dim, val_dim, axis: -1) |> Nx.reshape({b, t, n_v, dv})
-    a = Nx.slice_along_axis(proj, conv_dim + val_dim, n_v, axis: -1)
-    b_in = Nx.slice_along_axis(proj, conv_dim + val_dim + n_v, n_v, axis: -1)
+    {mixed_qkv, z, a, b_in} = split_gdn_projs(x, in_proj_qw, conv_dim, val_dim, n_v, dv, b, t)
 
     {conv_out, conv_state_new} =
       NN.causal_depthwise_conv1d(mixed_qkv, conv1d_w, conv_state,
@@ -2177,17 +3112,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     sparse? = opts[:sparse?]
     {b, t, _} = Nx.shape(x)
 
-    q_bytes_elems = h_q * 2 * d
-    kv_elems = h_kv * d
-    k_off = q_bytes_elems
-    v_off = k_off + kv_elems
-    idx_q_off = v_off + kv_elems
-    idx_k_off = idx_q_off + idx_heads * idx_dim
-
-    proj = Quantization.matmul(x, qkv_idx_qw)
+    {proj_qkv, k_off, v_off, proj_idx, idx_q_off, idx_k_off} =
+      split_qsa_projs(x, qkv_idx_qw, h_q, h_kv, d, idx_heads, idx_dim)
 
     {q, gate, k_cache_new, v_cache_new} =
-      Attention.qkv_post_ex(proj, proj, proj, k_cache, v_cache,
+      Attention.qkv_post_ex(proj_qkv, proj_qkv, proj_qkv, k_cache, v_cache,
         num_heads: h_q,
         rotary_dim: rot_dim,
         rope_theta: rope_theta,
@@ -2207,7 +3136,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       )
 
     {raw_k_new, blk_k_new} =
-      qsa_key_compress_append(proj, raw_k_cache, blk_k_cache, pos,
+      qsa_key_compress_append(proj_idx, raw_k_cache, blk_k_cache, pos,
         raw_off: idx_k_off,
         compress_ratio: comp_r,
         rotary_dim: rot_dim,
@@ -2221,7 +3150,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     attn_out =
       if sparse? do
         sel_idx =
-          qsa_block_sparse_select(proj, idx_q_norm, blk_k_new, pos,
+          qsa_block_sparse_select(proj_idx, idx_q_norm, blk_k_new, pos,
             num_heads: idx_heads,
             q_off: idx_q_off,
             compress_ratio: comp_r,
@@ -2392,11 +3321,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     rows_bin =
       ple_ngram_rows_tree_cpu(tokens_list, parents_list, hist_pair, ple_opts_for(cfg, ple_entry))
 
-    emb_bin =
-      TieredTable.gather_rows!(ple_entry.tiered_table, rows_bin,
-        index_type: :s32,
-        zero_oob: true
-      )
+    emb_bin = gather_ple_rows_tiered!(ple_entry, rows_bin, cfg)
 
     emb_bin
     |> Nx.from_binary({:bf, 16}, backend: Nx.BinaryBackend)
@@ -2487,11 +3412,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     {rows_bin, next_hist} =
       ple_ngram_rows_cpu(token_ids, hist_pair, ple_opts_for(cfg, ple_entry))
 
-    emb_bin =
-      TieredTable.gather_rows!(ple_entry.tiered_table, rows_bin,
-        index_type: :s32,
-        zero_oob: true
-      )
+    emb_bin = gather_ple_rows_tiered!(ple_entry, rows_bin, cfg)
 
     emb =
       emb_bin
@@ -2499,6 +3420,142 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       |> Nx.reshape({1, length(token_ids), cfg.ple_embed_dim})
 
     {emb, Map.put(ple_hist_cpu, layer_idx, {ph_key, next_hist})}
+  end
+
+  defp gather_ple_rows_tiered!(%{ple_format: :ple_store} = ple_entry, rows_bin, cfg) do
+    shards = ple_entry.ple_shards
+    num_shards = tuple_size(shards)
+    head_offsets = ple_entry.head_offsets
+    ngram_heads = cfg.ngram_heads
+    row_bytes = cfg.ple_head_dim * 2
+
+    {shard_lists, shard_counts, slot_map_rev} =
+      partition_ple_store_rows(
+        rows_bin,
+        0,
+        ngram_heads,
+        head_offsets,
+        shards,
+        num_shards,
+        Map.new(0..(num_shards - 1), &{&1, []}),
+        Map.new(0..(num_shards - 1), &{&1, 0}),
+        []
+      )
+
+    shard_bins =
+      Enum.reduce(0..(num_shards - 1), %{}, fn s_idx, acc ->
+        case Map.fetch!(shard_counts, s_idx) do
+          0 ->
+            acc
+
+          _count ->
+            idx_bin =
+              shard_lists
+              |> Map.fetch!(s_idx)
+              |> Enum.reverse()
+              |> IO.iodata_to_binary()
+
+            sh = elem(shards, s_idx)
+
+            out_bin =
+              TieredTable.gather_rows!(sh.tiered_table, idx_bin,
+                index_type: :s32,
+                zero_oob: true
+              )
+
+            Map.put(acc, s_idx, out_bin)
+        end
+      end)
+
+    zero_row = :binary.copy(<<0>>, row_bytes)
+
+    slot_map_rev
+    |> Enum.reverse()
+    |> Enum.map(fn
+      :oob ->
+        zero_row
+
+      {s_idx, pos} ->
+        :binary.part(Map.fetch!(shard_bins, s_idx), pos * row_bytes, row_bytes)
+    end)
+    |> IO.iodata_to_binary()
+  end
+
+  defp gather_ple_rows_tiered!(ple_entry, rows_bin, _cfg) do
+    TieredTable.gather_rows!(ple_entry.tiered_table, rows_bin,
+      index_type: :s32,
+      zero_oob: true
+    )
+  end
+
+  defp partition_ple_store_rows(
+         <<>>,
+         _slot_idx,
+         _ngram_heads,
+         _head_offsets,
+         _shards,
+         _num_shards,
+         lists,
+         counts,
+         slot_map_rev
+       ) do
+    {lists, counts, slot_map_rev}
+  end
+
+  defp partition_ple_store_rows(
+         <<local_row::little-signed-32, rest::binary>>,
+         slot_idx,
+         ngram_heads,
+         head_offsets,
+         shards,
+         num_shards,
+         lists,
+         counts,
+         slot_map_rev
+       ) do
+    head_i = rem(slot_idx, ngram_heads)
+
+    {lists, counts, slot_entry} =
+      if local_row < 0 do
+        {lists, counts, :oob}
+      else
+        global_row = elem(head_offsets, head_i) + local_row
+
+        case find_ple_shard(shards, 0, num_shards, global_row) do
+          {s_idx, shard_local} ->
+            pos = Map.fetch!(counts, s_idx)
+
+            {Map.update!(lists, s_idx, &[<<shard_local::little-signed-32>> | &1]),
+             Map.put(counts, s_idx, pos + 1), {s_idx, pos}}
+
+          :oob ->
+            {lists, counts, :oob}
+        end
+      end
+
+    partition_ple_store_rows(
+      rest,
+      slot_idx + 1,
+      ngram_heads,
+      head_offsets,
+      shards,
+      num_shards,
+      lists,
+      counts,
+      [slot_entry | slot_map_rev]
+    )
+  end
+
+  defp find_ple_shard(_shards, idx, num_shards, _global_row) when idx >= num_shards, do: :oob
+
+  defp find_ple_shard(shards, idx, num_shards, global_row) do
+    sh = elem(shards, idx)
+
+    if global_row >= sh.row_start and global_row < sh.row_end do
+      {idx, global_row - sh.row_start}
+    else
+      find_ple_shard(shards, idx + 1, num_shards, global_row)
+    end
   end
 
   defnp ple_sublayer_from_emb(
@@ -2514,9 +3571,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     eps = opts[:rms_norm_eps]
     {b, t, _} = Nx.shape(emb)
 
-    kv = Quantization.matmul(emb, kv_proj_qw)
-    key_raw = Nx.slice_along_axis(kv, 0, hc_dim, axis: -1)
-    value = Nx.slice_along_axis(kv, hc_dim, d, axis: -1)
+    {key_raw, value} = project_ple_kv(emb, kv_proj_qw, hc_dim, d)
 
     key =
       NN.grouped_rms_norm(key_raw, norm_key, d, eps: eps, cast_before_gamma: true)
@@ -2606,9 +3661,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     eps = opts[:rms_norm_eps]
     {b, m, _} = Nx.shape(emb)
 
-    kv = Quantization.matmul(emb, kv_proj_qw)
-    key_raw = Nx.slice_along_axis(kv, 0, hc_dim, axis: -1)
-    value = Nx.slice_along_axis(kv, hc_dim, d, axis: -1)
+    {key_raw, value} = project_ple_kv(emb, kv_proj_qw, hc_dim, d)
 
     key =
       NN.grouped_rms_norm(key_raw, norm_key, d, eps: eps, cast_before_gamma: true)
@@ -2701,11 +3754,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     gate_act = opts[:output_gate_type]
     {b, m, _} = Nx.shape(x)
 
-    proj = Quantization.matmul(x, in_proj_qw)
-    mixed_qkv = Nx.slice_along_axis(proj, 0, conv_dim, axis: -1)
-    z = Nx.slice_along_axis(proj, conv_dim, val_dim, axis: -1) |> Nx.reshape({b, m, n_v, dv})
-    a = Nx.slice_along_axis(proj, conv_dim + val_dim, n_v, axis: -1)
-    b_in = Nx.slice_along_axis(proj, conv_dim + val_dim + n_v, n_v, axis: -1)
+    {mixed_qkv, z, a, b_in} = split_gdn_projs(x, in_proj_qw, conv_dim, val_dim, n_v, dv, b, m)
 
     conv_out =
       NN.causal_depthwise_conv1d(mixed_qkv, conv1d_w, conv_state,
@@ -2767,17 +3816,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     idx_dim = opts[:indexer_head_dim]
     {b, m, _} = Nx.shape(x)
 
-    q_bytes_elems = h_q * 2 * d
-    kv_elems = h_kv * d
-    k_off = q_bytes_elems
-    v_off = k_off + kv_elems
-    idx_q_off = v_off + kv_elems
-    idx_k_off = idx_q_off + idx_heads * idx_dim
-
-    proj = Quantization.matmul(x, qkv_idx_qw)
+    {proj_qkv, k_off, v_off, proj_idx, _idx_q_off, idx_k_off} =
+      split_qsa_projs(x, qkv_idx_qw, h_q, h_kv, d, idx_heads, idx_dim)
 
     {q, gate, k_cache_new, v_cache_new} =
-      Attention.qkv_post_ex(proj, proj, proj, k_cache, v_cache,
+      Attention.qkv_post_ex(proj_qkv, proj_qkv, proj_qkv, k_cache, v_cache,
         num_heads: h_q,
         rotary_dim: rot_dim,
         rope_theta: rope_theta,
@@ -2796,7 +3839,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         kv_layout: :bhsd
       )
 
-    raw_k_nodes = Nx.slice_along_axis(proj, idx_k_off, idx_dim, axis: -1)
+    raw_k_nodes = Nx.slice_along_axis(proj_idx, idx_k_off, idx_dim, axis: -1)
     pos_scalar = pos_and_depths |> Nx.slice([0], [1]) |> Nx.reshape({})
 
     attn_out =
@@ -3905,9 +4948,20 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
             "PLE requires ngram_size == 3 and 3 multipliers, got ngram_size=#{inspect(cfg.ngram_size)}, multipliers=#{inspect(ple_entry.multipliers)}"
     end
 
-    base_opts(cfg)
-    |> Keyword.put(:ple_table_rows, ple_entry.table_rows)
-    |> Keyword.put(:ple_multipliers, ple_entry.multipliers)
+    opts =
+      base_opts(cfg)
+      |> Keyword.put(:ple_table_rows, ple_entry.table_rows)
+      |> Keyword.put(:ple_multipliers, ple_entry.multipliers)
+
+    case Map.get(ple_entry, :ple_quant) do
+      %{group_size: gs, mode: mode} ->
+        opts
+        |> Keyword.put(:group_size, gs)
+        |> Keyword.put(:quant_mode, mode)
+
+      _ ->
+        opts
+    end
   end
 
   defp layer_state_templates(cfg, max_seq) do
@@ -6350,166 +7404,166 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
          }, engine_final}
 
       speculative_mode != :none and decode_steps > 0 ->
-      pos_gpu_by_pos = Map.new(pos_pairs)
+        pos_gpu_by_pos = Map.new(pos_pairs)
 
-      {rev_ids, spec_stats, engine} =
-        run_speculative_generate_loop(
-          engine,
-          speculative_mode,
-          spec_m,
-          draft_len,
-          custom_drafter,
-          prompt_ids ++ [first_id],
-          [first_id],
-          first_tok,
-          first_id,
-          prompt_len,
-          decode_steps,
-          caches,
-          spec_tapes,
-          pos_gpu_by_pos,
-          backend,
-          %{
-            spec_steps: 0,
-            fallback_decode_steps: 0,
-            spec_emitted: 0,
-            spec_accepted_drafts: 0,
-            spec_proposed_depth: 0,
-            spec_layer_alloc_delta: 0
-          }
-        )
+        {rev_ids, spec_stats, engine} =
+          run_speculative_generate_loop(
+            engine,
+            speculative_mode,
+            spec_m,
+            draft_len,
+            custom_drafter,
+            prompt_ids ++ [first_id],
+            [first_id],
+            first_tok,
+            first_id,
+            prompt_len,
+            decode_steps,
+            caches,
+            spec_tapes,
+            pos_gpu_by_pos,
+            backend,
+            %{
+              spec_steps: 0,
+              fallback_decode_steps: 0,
+              spec_emitted: 0,
+              spec_accepted_drafts: 0,
+              spec_proposed_depth: 0,
+              spec_layer_alloc_delta: 0
+            }
+          )
 
-      :ok = GPU.sync()
-      t_dec_1 = System.monotonic_time(:microsecond)
-      {:ok, mem_after_dec} = GPU.memory_info()
-      decode_ms = (t_dec_1 - t_dec_0) / 1000.0
-      total_steps = spec_stats.spec_steps + spec_stats.fallback_decode_steps
+        :ok = GPU.sync()
+        t_dec_1 = System.monotonic_time(:microsecond)
+        {:ok, mem_after_dec} = GPU.memory_info()
+        decode_ms = (t_dec_1 - t_dec_0) / 1000.0
+        total_steps = spec_stats.spec_steps + spec_stats.fallback_decode_steps
 
-      {%{
-         prompt_len: prompt_len,
-         gen_tokens: gen_tokens,
-         decode_steps: decode_steps,
-         prefill_ms: prefill_ms,
-         prefill_tok_s: prompt_len / (prefill_ms / 1000.0),
-         decode_ms: decode_ms,
-         decode_tok_s:
-           if(decode_steps > 0 and decode_ms > 0.0,
-             do: decode_steps / (decode_ms / 1000.0),
-             else: 0.0
-           ),
-         decode_alloc_delta: mem_after_dec.alloc_seq - mem_before_dec.alloc_seq,
-         speculative_mode: speculative_mode,
-         spec_steps: spec_stats.spec_steps,
-         fallback_decode_steps: spec_stats.fallback_decode_steps,
-         total_steps: total_steps,
-         avg_accepted: decode_steps / max(total_steps, 1),
-         spec_avg_accepted:
-           if(spec_stats.spec_steps > 0,
-             do: spec_stats.spec_emitted / spec_stats.spec_steps,
-             else: 0.0
-           ),
-         accept_rate:
-           if(spec_stats.spec_proposed_depth > 0,
-             do: spec_stats.spec_accepted_drafts / spec_stats.spec_proposed_depth,
-             else: 0.0
-           ),
-         ms_per_step: decode_ms / max(total_steps, 1),
-         spec_layer_alloc_delta: spec_stats.spec_layer_alloc_delta,
-         token_ids: Enum.reverse(rev_ids)
-       }, engine}
+        {%{
+           prompt_len: prompt_len,
+           gen_tokens: gen_tokens,
+           decode_steps: decode_steps,
+           prefill_ms: prefill_ms,
+           prefill_tok_s: prompt_len / (prefill_ms / 1000.0),
+           decode_ms: decode_ms,
+           decode_tok_s:
+             if(decode_steps > 0 and decode_ms > 0.0,
+               do: decode_steps / (decode_ms / 1000.0),
+               else: 0.0
+             ),
+           decode_alloc_delta: mem_after_dec.alloc_seq - mem_before_dec.alloc_seq,
+           speculative_mode: speculative_mode,
+           spec_steps: spec_stats.spec_steps,
+           fallback_decode_steps: spec_stats.fallback_decode_steps,
+           total_steps: total_steps,
+           avg_accepted: decode_steps / max(total_steps, 1),
+           spec_avg_accepted:
+             if(spec_stats.spec_steps > 0,
+               do: spec_stats.spec_emitted / spec_stats.spec_steps,
+               else: 0.0
+             ),
+           accept_rate:
+             if(spec_stats.spec_proposed_depth > 0,
+               do: spec_stats.spec_accepted_drafts / spec_stats.spec_proposed_depth,
+               else: 0.0
+             ),
+           ms_per_step: decode_ms / max(total_steps, 1),
+           spec_layer_alloc_delta: spec_stats.spec_layer_alloc_delta,
+           token_ids: Enum.reverse(rev_ids)
+         }, engine}
 
       true ->
-      {rev_ids, _caches_final} =
-        cond do
-          decode_steps == 0 ->
-            {[first_id], caches}
+        {rev_ids, _caches_final} =
+          cond do
+            decode_steps == 0 ->
+              {[first_id], caches}
 
-          sync_mode == :streaming ->
-            Enum.reduce(pos_pairs, {[first_id], first_tok, first_id, caches}, fn {p_int, p_gpu},
-                                                                                 {ids, tok_gpu,
-                                                                                  tok_id, c} ->
-              {next_tok, c_next} =
-                do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false, [tok_id])
-
-              next_id = Nx.to_number(next_tok)
-              {[next_id | ids], next_tok, next_id, c_next}
-            end)
-            |> then(fn {ids, _tok, _id, c} -> {ids, c} end)
-
-          sync_mode == :pipelined and ple_offload? ->
-            [{p0_int, p0_gpu} | rest_pairs] = pos_pairs
-
-            {next_tok, c_cur} =
-              do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false, [first_id])
-
-            {ids_acc, last_tok, c_final} =
-              Enum.reduce(rest_pairs, {[first_id], next_tok, c_cur}, fn {p_int, p_gpu},
-                                                                        {ids, prev_tok, c} ->
-                prev_id = Nx.to_number(prev_tok)
-
-                {cur_tok, c_next} =
-                  do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false, [prev_id])
-
-                {[prev_id | ids], cur_tok, c_next}
-              end)
-
-            {[Nx.to_number(last_tok) | ids_acc], c_final}
-
-          sync_mode == :pipelined ->
-            [{p0_int, p0_gpu} | rest_pairs] = pos_pairs
-
-            {next_tok, c_cur} =
-              do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false, nil)
-
-            {ids_acc, last_tok, c_final} =
-              Enum.reduce(rest_pairs, {[first_id], next_tok, c_cur}, fn {p_int, p_gpu},
-                                                                        {ids, prev_tok, c} ->
-                {cur_tok, c_next} =
-                  do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false, nil)
-
-                prev_id = Nx.to_number(prev_tok)
-                {[prev_id | ids], cur_tok, c_next}
-              end)
-
-            {[Nx.to_number(last_tok) | ids_acc], c_final}
-
-          sync_mode == :batch ->
-            {tok_tensors_rev, _last_tok, _last_id, c_final} =
-              Enum.reduce(pos_pairs, {[], first_tok, first_id, caches}, fn {p_int, p_gpu},
-                                                                           {toks, tok_gpu, tok_id,
-                                                                            c} ->
-                step_ids_host = if is_integer(tok_id), do: [tok_id], else: nil
-
+            sync_mode == :streaming ->
+              Enum.reduce(pos_pairs, {[first_id], first_tok, first_id, caches}, fn {p_int, p_gpu},
+                                                                                   {ids, tok_gpu,
+                                                                                    tok_id, c} ->
                 {next_tok, c_next} =
-                  do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false, step_ids_host)
+                  do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false, [tok_id])
 
-                {[next_tok | toks], next_tok, nil, c_next}
+                next_id = Nx.to_number(next_tok)
+                {[next_id | ids], next_tok, next_id, c_next}
               end)
+              |> then(fn {ids, _tok, _id, c} -> {ids, c} end)
 
-            :ok = GPU.sync()
-            rest_rev = Enum.map(tok_tensors_rev, &Nx.to_number/1)
-            {rest_rev ++ [first_id], c_final}
-        end
+            sync_mode == :pipelined and ple_offload? ->
+              [{p0_int, p0_gpu} | rest_pairs] = pos_pairs
 
-      t_dec_1 = System.monotonic_time(:microsecond)
-      {:ok, mem_after_dec} = GPU.memory_info()
-      decode_ms = (t_dec_1 - t_dec_0) / 1000.0
+              {next_tok, c_cur} =
+                do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false, [first_id])
 
-      {%{
-         prompt_len: prompt_len,
-         gen_tokens: gen_tokens,
-         decode_steps: decode_steps,
-         prefill_ms: prefill_ms,
-         prefill_tok_s: prompt_len / (prefill_ms / 1000.0),
-         decode_ms: decode_ms,
-         decode_tok_s:
-           if(decode_steps > 0 and decode_ms > 0.0,
-             do: decode_steps / (decode_ms / 1000.0),
-             else: 0.0
-           ),
-         decode_alloc_delta: mem_after_dec.alloc_seq - mem_before_dec.alloc_seq,
-         token_ids: Enum.reverse(rev_ids)
-       }, engine}
+              {ids_acc, last_tok, c_final} =
+                Enum.reduce(rest_pairs, {[first_id], next_tok, c_cur}, fn {p_int, p_gpu},
+                                                                          {ids, prev_tok, c} ->
+                  prev_id = Nx.to_number(prev_tok)
+
+                  {cur_tok, c_next} =
+                    do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false, [prev_id])
+
+                  {[prev_id | ids], cur_tok, c_next}
+                end)
+
+              {[Nx.to_number(last_tok) | ids_acc], c_final}
+
+            sync_mode == :pipelined ->
+              [{p0_int, p0_gpu} | rest_pairs] = pos_pairs
+
+              {next_tok, c_cur} =
+                do_run_decode_step(engine, first_tok, p0_gpu, p0_int, caches, false, nil)
+
+              {ids_acc, last_tok, c_final} =
+                Enum.reduce(rest_pairs, {[first_id], next_tok, c_cur}, fn {p_int, p_gpu},
+                                                                          {ids, prev_tok, c} ->
+                  {cur_tok, c_next} =
+                    do_run_decode_step(engine, prev_tok, p_gpu, p_int, c, false, nil)
+
+                  prev_id = Nx.to_number(prev_tok)
+                  {[prev_id | ids], cur_tok, c_next}
+                end)
+
+              {[Nx.to_number(last_tok) | ids_acc], c_final}
+
+            sync_mode == :batch ->
+              {tok_tensors_rev, _last_tok, _last_id, c_final} =
+                Enum.reduce(pos_pairs, {[], first_tok, first_id, caches}, fn {p_int, p_gpu},
+                                                                             {toks, tok_gpu,
+                                                                              tok_id, c} ->
+                  step_ids_host = if is_integer(tok_id), do: [tok_id], else: nil
+
+                  {next_tok, c_next} =
+                    do_run_decode_step(engine, tok_gpu, p_gpu, p_int, c, false, step_ids_host)
+
+                  {[next_tok | toks], next_tok, nil, c_next}
+                end)
+
+              :ok = GPU.sync()
+              rest_rev = Enum.map(tok_tensors_rev, &Nx.to_number/1)
+              {rest_rev ++ [first_id], c_final}
+          end
+
+        t_dec_1 = System.monotonic_time(:microsecond)
+        {:ok, mem_after_dec} = GPU.memory_info()
+        decode_ms = (t_dec_1 - t_dec_0) / 1000.0
+
+        {%{
+           prompt_len: prompt_len,
+           gen_tokens: gen_tokens,
+           decode_steps: decode_steps,
+           prefill_ms: prefill_ms,
+           prefill_tok_s: prompt_len / (prefill_ms / 1000.0),
+           decode_ms: decode_ms,
+           decode_tok_s:
+             if(decode_steps > 0 and decode_ms > 0.0,
+               do: decode_steps / (decode_ms / 1000.0),
+               else: 0.0
+             ),
+           decode_alloc_delta: mem_after_dec.alloc_seq - mem_before_dec.alloc_seq,
+           token_ids: Enum.reverse(rev_ids)
+         }, engine}
     end
   end
 
