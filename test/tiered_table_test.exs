@@ -2,6 +2,7 @@ defmodule DarkFlameMaster.TieredTableTest do
   use ExUnit.Case, async: false
 
   alias DarkFlameMaster.{Backend, GPU, Quantization, TieredTable}
+  alias DarkFlameMaster.TieredTable.ExpertSelection
 
   @gpu_backend {Backend, device: :gpu}
 
@@ -1713,6 +1714,138 @@ defmodule DarkFlameMaster.TieredTableTest do
       assert st_pf_after.misses == 0
       assert st_pf_after.disk_read_bytes == st_pf_ready.disk_read_bytes
       assert st_pf_after.hits >= 40
+    end
+
+    test "supports MLX W3 (3b_g128) and W6 (6b_g64) expert slabs with exact parity and rejects gather_rows" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      configs = [
+        {3, 128, :affine, :bf16, 401},
+        {3, 64, :symmetric, :f16, 402},
+        {6, 64, :affine, :bf16, 403},
+        {6, 128, :symmetric, :f32, 404}
+      ]
+
+      experts = 12
+      out_features = 32
+      in_features = 128
+
+      for {bits, gs, mode, dtype, seed} <- configs do
+        qw_full = build_moe_qw(experts, out_features, in_features, bits, gs, mode, dtype, seed)
+        path = Path.join(dir, "moe_w#{bits}_g#{gs}_#{mode}_#{dtype}.bin")
+        [spec] = write_experts_to_file!(path, [qw_full], 333)
+
+        assert_raise ArgumentError, ~r/:bits/, fn ->
+          TieredTable.open_experts([%{spec | bits: 5}])
+        end
+
+        t_cached = TieredTable.open_experts!(spec, cache_mib: 2, nocache: true)
+        t_uncached = TieredTable.open_experts!(spec, cache_mib: 0, nocache: true)
+
+        # CPU row dequantization MUST reject 3/6-bit tables cleanly (no silent W8 fallback).
+        if dtype != :f32 do
+          assert {:error, :unsupported_dtype} ==
+                   TieredTable.gather_rows(t_cached, Nx.tensor([[0]], type: :s64))
+        end
+
+        {x_f32, _} =
+          Nx.Random.normal(Nx.Random.key(seed + 11), 0.0, 0.5,
+            shape: {4, in_features},
+            type: :f32
+          )
+
+        x = Nx.as_type(x_f32, dtype)
+        idx = Nx.tensor([[9, 2, -1, 9], [0, 11, 2, 12], [5, 5, 0, 9], [11, 2, 0, -3]], type: :s32)
+
+        ref = Quantization.gather_matmul(x, qw_full, idx)
+        {qw_c, local_c} = TieredTable.gather_experts!(t_cached, idx)
+        {qw_u, local_u} = TieredTable.gather_experts!(t_uncached, idx)
+
+        assert qw_c.bits == bits
+        assert qw_c.shape == {5, out_features, in_features}
+        assert Nx.to_binary(qw_c.packed) == Nx.to_binary(qw_u.packed)
+        assert Nx.to_binary(qw_c.scales) == Nx.to_binary(qw_u.scales)
+        assert Nx.to_binary(local_c) == Nx.to_binary(local_u)
+
+        assert Nx.to_binary(Quantization.gather_matmul(x, qw_c, local_c)) == Nx.to_binary(ref)
+        assert Nx.to_binary(Quantization.gather_matmul(x, qw_u, local_u)) == Nx.to_binary(ref)
+
+        assert {:ok, _enq} = TieredTable.prefetch_experts(t_cached, [1, 3, 4])
+
+        TieredTable.close(t_cached)
+        TieredTable.close(t_uncached)
+      end
+    end
+
+    test "ExpertSelection.prepare/3 performs single-pass dedup, residency split, and local remapping" do
+      dir = make_tmp_dir!()
+      on_exit(fn -> File.rm_rf!(dir) end)
+
+      experts = 16
+      qw = build_moe_qw(experts, 128, 128, 4, 64, :affine, :bf16, 511)
+      [spec] = write_experts_to_file!(Path.join(dir, "sel_test.bin"), [qw], 0)
+      tbl = TieredTable.open_experts!(spec, cache_mib: 4, nocache: true)
+      on_exit(fn -> TieredTable.close(tbl) end)
+
+      # 1. All-cold selection with duplicates and OOB sentinels
+      idx_cold = Nx.tensor([[10, 3, -1, 10], [3, 16, 7, 10]], type: :s32)
+      {:ok, sel_cold} = ExpertSelection.prepare(tbl, idx_cold)
+      assert sel_cold.unique_ids == [3, 7, 10]
+      assert sel_cold.resident_ids == []
+      assert sel_cold.missing_ids == [3, 7, 10]
+      assert ExpertSelection.all_missing?(sel_cold)
+      refute ExpertSelection.all_resident?(sel_cold)
+      refute ExpertSelection.empty?(sel_cold)
+      assert sel_cold.eid_bin == sel_cold.missing_eid_bin
+      assert sel_cold.resident_eid_bin == <<>>
+      assert Nx.to_flat_list(sel_cold.all_local_indices) == [2, 0, -1, 2, 0, -1, 1, 2]
+      assert Nx.to_flat_list(sel_cold.missing_local_indices) == [2, 0, -1, 2, 0, -1, 1, 2]
+      assert Nx.to_flat_list(sel_cold.resident_local_indices) == [-1, -1, -1, -1, -1, -1, -1, -1]
+
+      # Warm experts 0..3 into SLRU
+      _ = TieredTable.gather_experts!(tbl, [0, 1, 2, 3])
+
+      # 2. All-resident selection
+      idx_hot = Nx.tensor([[3, 0, 3, -1]], type: :s32)
+      {:ok, sel_hot} = ExpertSelection.prepare(tbl, idx_hot)
+      assert sel_hot.unique_ids == [0, 3]
+      assert sel_hot.resident_ids == [0, 3]
+      assert sel_hot.missing_ids == []
+      assert ExpertSelection.all_resident?(sel_hot)
+      refute ExpertSelection.all_missing?(sel_hot)
+      assert sel_hot.eid_bin == sel_hot.resident_eid_bin
+      assert sel_hot.missing_eid_bin == <<>>
+      assert Nx.to_flat_list(sel_hot.all_local_indices) == [1, 0, 1, -1]
+      assert Nx.to_flat_list(sel_hot.resident_local_indices) == [1, 0, 1, -1]
+      assert Nx.to_flat_list(sel_hot.missing_local_indices) == [-1, -1, -1, -1]
+
+      # 3. Mixed selection (2 resident + 2 cold + duplicates + OOB)
+      idx_mix = Nx.tensor([[12, 1, 12, 3], [14, -2, 1, 99]], type: :s32)
+      {:ok, sel_mix} = ExpertSelection.prepare(tbl, idx_mix)
+      assert sel_mix.unique_ids == [1, 3, 12, 14]
+      assert sel_mix.resident_ids == [1, 3]
+      assert sel_mix.missing_ids == [12, 14]
+      refute ExpertSelection.all_resident?(sel_mix)
+      refute ExpertSelection.all_missing?(sel_mix)
+      assert Nx.to_flat_list(sel_mix.all_local_indices) == [2, 0, 2, 1, 3, -1, 0, -1]
+      assert Nx.to_flat_list(sel_mix.resident_local_indices) == [-1, 0, -1, 1, -1, -1, 0, -1]
+      assert Nx.to_flat_list(sel_mix.missing_local_indices) == [0, -1, 0, -1, 1, -1, -1, -1]
+
+      # 4. Empty list and all-OOB selections
+      {:ok, sel_empty} = ExpertSelection.prepare(tbl, [])
+      assert ExpertSelection.empty?(sel_empty)
+      assert sel_empty.shape == {0}
+      assert sel_empty.eid_bin == <<>>
+
+      {:ok, sel_oob} = ExpertSelection.prepare(tbl, [-1, 16, 100])
+      assert ExpertSelection.empty?(sel_oob)
+      assert ExpertSelection.all_resident?(sel_oob)
+      assert Nx.to_flat_list(sel_oob.all_local_indices) == [-1, -1, -1]
+
+      # 5. Closed table returns {:error, :closed}
+      :ok = TieredTable.close(tbl)
+      assert {:error, :closed} == ExpertSelection.prepare(tbl, [0, 1])
     end
   end
 end
