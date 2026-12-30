@@ -73,6 +73,8 @@
 #include "nif/nif_gpu_buf.inc"
 #include "nif/nif_gpu_file_loader.inc"
 #include "nif/tiered_table.inc"
+#include "nif/tiered_slab.inc"
+#include "nif/tiered_async.inc"
 #include "nif/nif_gpu_invoke.inc"
 #include "nif/nif_gpu_m4.inc"
 #include "nif/nif_gpu_jit.inc"
@@ -149,8 +151,8 @@ static ErlNifFunc nif_funcs[] = {
     {"tiered_table_prefetch_rows", 4, nif_tiered_table_prefetch_rows, 0},
     {"tiered_table_prefetch_pages", 2, nif_tiered_table_prefetch_pages, 0},
     {"tiered_table_prefetch_slabs", 6, nif_tiered_table_prefetch_slabs, 0},
-    {"tiered_table_classify_slabs", 4, nif_tiered_table_classify_slabs, 0},
-    {"tiered_table_gather_slabs_gpu_async", 7, nif_tiered_table_gather_slabs_gpu_async, 0},
+    {"tiered_table_classify_slabs", 4, nif_tiered_table_classify_slabs, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"tiered_table_gather_slabs_gpu_async", 7, nif_tiered_table_gather_slabs_gpu_async, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"tiered_table_async_done", 1, nif_tiered_table_async_done, 0},
     {"tiered_table_async_wait", 1, nif_tiered_table_async_wait, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"tiered_table_stats", 1, nif_tiered_table_stats, 0},

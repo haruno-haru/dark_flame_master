@@ -6593,6 +6593,44 @@ static void test_tiered_table_safety(void) {
             assert(ref_s.size == sb_sz && memcmp(s_mem, ref_s.data, sb_sz) == 0);
             assert(ref_b.size == sb_sz && memcmp(b_mem, ref_b.data, sb_sz) == 0);
 
+            /* Exercise inline fallback (!queued when pool failed to spawn) + concurrent close race. */
+            {
+                ERL_NIF_TERM opt_inline = enif_make_tuple2(ga_env, g_atoms.true_atom, enif_make_uint64(ga_env, 1u));
+                ERL_NIF_TERM inline_argv[3] = { spec_list, enif_make_uint64(ga_env, 0u), opt_inline };
+                ERL_NIF_TERM inline_res = nif_tiered_table_open(ga_env, 3, inline_argv);
+                assert(enif_get_tuple(ga_env, inline_res, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
+                ERL_NIF_TERM h_inline = c_el[1];
+                DfmTieredTable *inline_ptr = NULL;
+                assert(enif_get_resource(ga_env, h_inline, DFM_TIERED_TABLE_TYPE, (void **)&inline_ptr) && inline_ptr != NULL);
+                /* Simulate worker pool creation failure so gather_slabs_gpu_async runs inline fallback. */
+                inline_ptr->pool.init_attempted = 1;
+                inline_ptr->pool.num_workers = 0u;
+
+                memset(w_mem, 0, w_sz);
+                memset(s_mem, 0, sb_sz);
+                memset(b_mem, 0, sb_sz);
+
+                ERL_NIF_TERM ga_in_argv[7] = {
+                    h_inline, tbl_bin_t, s_idx, rows_bin_t, dst_list, ev_term, enif_make_uint64(ga_env, 11u)
+                };
+                ERL_NIF_TERM ga_in_res = nif_tiered_table_gather_slabs_gpu_async(ga_env, 7, ga_in_argv);
+                assert(enif_get_tuple(ga_env, ga_in_res, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
+                ERL_NIF_TERM tk_in = c_el[1];
+                assert(enif_is_identical(nif_tiered_table_async_done(ga_env, 1, &tk_in), g_atoms.true_atom));
+                assert(enif_is_identical(nif_tiered_table_async_wait(ga_env, 1, &tk_in), g_atoms.ok));
+                assert(inline_ptr->inline_async_inflight == 0u);
+                ErlNifUInt64 ev_val2 = 0u;
+                assert(enif_get_uint64(ga_env, nif_gpu_event_value(ga_env, 1, &ev_term), &ev_val2) && ev_val2 == 11u);
+                assert(memcmp(w_mem, ref_w.data, w_sz) == 0);
+                assert(memcmp(s_mem, ref_s.data, sb_sz) == 0);
+                assert(memcmp(b_mem, ref_b.data, sb_sz) == 0);
+
+                assert(enif_is_identical(nif_tiered_table_close(ga_env, 1, &h_inline), g_atoms.ok));
+                ERL_NIF_TERM closed_res = nif_tiered_table_gather_slabs_gpu_async(ga_env, 7, ga_in_argv);
+                assert(enif_get_tuple(ga_env, closed_res, &c_ar, &c_el) && c_ar == 2 &&
+                       enif_is_identical(c_el[0], g_atoms.error) && enif_is_identical(c_el[1], g_atoms.closed));
+            }
+
             /* Mark mock bufs deallocated before freeing ga_env so ticket dtor unpins backings cleanly. */
             gb_w->deallocated = 1; gb_w->backing = NULL; gb_w->dev = NULL;
             gb_s->deallocated = 1; gb_s->backing = NULL; gb_s->dev = NULL;
@@ -6604,6 +6642,93 @@ static void test_tiered_table_safety(void) {
             free(w_mem);
             free(s_mem);
             free(b_mem);
+        }
+
+        /* Verify W3/W6 packed row width checks, raw slab gather, and gather_rows rejection. */
+        {
+            uint32_t rw = 0u;
+            assert(dfm_tt_packed_row_bytes(128u, 3u, &rw) && rw == 48u);
+            assert(dfm_tt_packed_row_bytes(128u, 6u, &rw) && rw == 96u);
+            assert(dfm_tt_packed_row_bytes(128u, 4u, &rw) && rw == 64u);
+            assert(dfm_tt_packed_row_bytes(128u, 8u, &rw) && rw == 128u);
+            assert(!dfm_tt_packed_row_bytes(48u, 3u, &rw));
+            assert(!dfm_tt_packed_row_bytes(48u, 6u, &rw));
+            assert(!dfm_tt_packed_row_bytes(128u, 5u, &rw));
+
+            ERL_NIF_TERM w3_specs[2];
+            w3_specs[0] = dfm_tt_make_spec_tuple(
+                env, data_path, 512u, data_path, 512u + 32u * 48u, data_path, 512u + 32u * 48u + 32u * 2u,
+                32u, 128u, 3u, 128u, g_atoms.affine, g_atoms.bf16
+            );
+            w3_specs[1] = dfm_tt_make_spec_tuple(
+                env, data_path, 4096u, data_path, 4096u + 32u * 96u, NULL, 0u,
+                32u, 128u, 6u, 64u, g_atoms.symmetric, g_atoms.bf16
+            );
+            ERL_NIF_TERM w3_list = enif_make_list_from_array(env, w3_specs, 2u);
+            ERL_NIF_TERM w3_open_argv[3] = { w3_list, enif_make_uint64(env, 1u), g_atoms.true_atom };
+            ERL_NIF_TERM w3_open_res = nif_tiered_table_open(env, 3, w3_open_argv);
+            assert(enif_get_tuple(env, w3_open_res, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
+            ERL_NIF_TERM h_w36 = c_el[1];
+
+            /* gather_rows MUST reject 3/6-bit tables cleanly with {:error, :unsupported_dtype}. */
+            ERL_NIF_TERM row_idx_t = 0;
+            unsigned char *ri = enif_make_new_binary(env, 2u * 8u, &row_idx_t);
+            memset(ri, 0, 16u);
+            ERL_NIF_TERM gr_argv[4] = { h_w36, row_idx_t, g_atoms.s64, g_atoms.true_atom };
+            ERL_NIF_TERM gr_res = nif_tiered_table_gather_rows(env, 4, gr_argv);
+            assert(enif_get_tuple(env, gr_res, &c_ar, &c_el) && c_ar == 2 &&
+                   enif_is_identical(c_el[0], g_atoms.error) && enif_is_identical(c_el[1], g_atoms.unsupported_dtype));
+
+            /* Raw slab gather succeeds with exact byte widths for W3 (48 B/row) & W6 (96 B/row). */
+            ERL_NIF_TERM one_eid = 0;
+            unsigned char *oe = enif_make_new_binary(env, 8u, &one_eid);
+            int64_t eid1 = 1;
+            memcpy(oe, &eid1, 8u);
+            ERL_NIF_TERM gs3_argv[6] = {
+                h_w36, enif_make_uint(env, 0u), one_eid, g_atoms.s64,
+                enif_make_uint64(env, 8u), g_atoms.true_atom
+            };
+            ERL_NIF_TERM gs3_res = nif_tiered_table_gather_slabs(env, 6, gs3_argv);
+            assert(enif_get_tuple(env, gs3_res, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
+            assert(enif_get_tuple(env, c_el[1], &c_ar, &c_tr) && c_ar == 3);
+            ErlNifBinary w3_out;
+            assert(enif_inspect_binary(env, c_tr[0], &w3_out) && w3_out.size == 8u * 48u);
+            assert(memcmp(w3_out.data, file_buf + 512u + 8u * 48u, 8u * 48u) == 0);
+
+            ERL_NIF_TERM gs6_argv[6] = {
+                h_w36, enif_make_uint(env, 1u), one_eid, g_atoms.s64,
+                enif_make_uint64(env, 8u), g_atoms.true_atom
+            };
+            ERL_NIF_TERM gs6_res = nif_tiered_table_gather_slabs(env, 6, gs6_argv);
+            assert(enif_get_tuple(env, gs6_res, &c_ar, &c_el) && c_ar == 2 && enif_is_identical(c_el[0], g_atoms.ok));
+            assert(enif_get_tuple(env, c_el[1], &c_ar, &c_tr) && c_ar == 3 && enif_is_identical(c_tr[2], g_atoms.nil));
+            ErlNifBinary w6_out;
+            assert(enif_inspect_binary(env, c_tr[0], &w6_out) && w6_out.size == 8u * 96u);
+            assert(memcmp(w6_out.data, file_buf + 4096u + 8u * 96u, 8u * 96u) == 0);
+
+            assert(enif_is_identical(nif_tiered_table_close(env, 1, &h_w36), g_atoms.ok));
+        }
+
+        /* Verify DirtyIO scheduler flags on async/classify slab NIF entries. */
+        {
+            int found_cls = 0, found_ga = 0, found_done = 0, found_wait = 0;
+            size_t n_funcs = sizeof(nif_funcs) / sizeof(nif_funcs[0]);
+            for (size_t fi = 0u; fi < n_funcs; fi++) {
+                if (strcmp(nif_funcs[fi].name, "tiered_table_classify_slabs") == 0) {
+                    assert(nif_funcs[fi].flags == ERL_NIF_DIRTY_JOB_IO_BOUND);
+                    found_cls = 1;
+                } else if (strcmp(nif_funcs[fi].name, "tiered_table_gather_slabs_gpu_async") == 0) {
+                    assert(nif_funcs[fi].flags == ERL_NIF_DIRTY_JOB_IO_BOUND);
+                    found_ga = 1;
+                } else if (strcmp(nif_funcs[fi].name, "tiered_table_async_done") == 0) {
+                    assert(nif_funcs[fi].flags == 0u);
+                    found_done = 1;
+                } else if (strcmp(nif_funcs[fi].name, "tiered_table_async_wait") == 0) {
+                    assert(nif_funcs[fi].flags == ERL_NIF_DIRTY_JOB_IO_BOUND);
+                    found_wait = 1;
+                }
+            }
+            assert(found_cls && found_ga && found_done && found_wait);
         }
     }
 
