@@ -7,6 +7,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
   alias Benchmarks.LLM.Safetensors
   alias DarkFlameMaster.{GPU, Metal4Plan, Pftrace}
   alias DarkFlameMaster.Benchmarks.LLM.Qwen4
+  alias DarkFlameMaster.Benchmarks.LLM.Qwen4.PLE
 
   def main(argv) do
     argv =
@@ -1340,37 +1341,27 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
 
   defp trace_bench_op(%Pftrace{} = trace, label, ple_first, annots, fun) do
     case ple_first do
-      {_idx, %{offloaded?: true} = ple_entry} ->
-        st0 = Qwen4.ple_tiered_stats(ple_entry)
-        {res, tr1} = Pftrace.trace_metal4_plan(trace, label, fun, annotations: annots)
-        st1 = Qwen4.ple_tiered_stats(ple_entry)
-        key = {:dfm_pftrace_ple_snap, make_ref()}
-        Process.put(key, st0)
+      {_idx, %{offloaded?: true}} ->
+        {{res, tr1}, ple_spans} =
+          PLE.collect_gather_spans(fn ->
+            Pftrace.trace_metal4_plan(trace, label, fun, annotations: annots)
+          end)
 
-        stats_fn = fn _ ->
-          case Process.get(key) do
-            ^st0 ->
-              Process.put(key, st1)
-              st0
+        tr2 =
+          Enum.reduce(ple_spans, tr1, fn {t0_mono, t1_mono, st0, st1}, tr_acc ->
+            t0 = Pftrace.relative_ns(tr_acc, t0_mono)
+            t1 = max(t0, Pftrace.relative_ns(tr_acc, t1_mono))
 
-            _ ->
-              st1
-          end
-        end
-
-        {_, tr2} =
-          try do
-            Pftrace.trace_tiered_table(
-              tr1,
-              ple_entry,
+            Pftrace.record_tiered_table_span(
+              tr_acc,
               label <> "_ple",
-              fn -> :ok end,
-              stats_fun: stats_fn,
+              t0,
+              t1,
+              st0,
+              st1,
               annotations: annots
             )
-          after
-            Process.delete(key)
-          end
+          end)
 
         {res, tr2}
 
