@@ -15,6 +15,7 @@ defmodule DarkFlameMaster.Pftrace do
   import Bitwise
 
   alias DarkFlameMaster.{GPU, Metal4Plan, NIF, TieredTable}
+  alias DarkFlameMaster.Metal4Plan.Inspect, as: PlanInspect
 
   @u32_max 0xFFFFFFFF
   @u64_max 0xFFFFFFFFFFFFFFFF
@@ -61,15 +62,6 @@ defmodule DarkFlameMaster.Pftrace do
   @wire_varint 0
   @wire_fixed64 1
   @wire_len_delim 2
-
-  @plan_magic 0x344D4644
-  @plan_abi 2
-  @plan_flag_flush 1
-  @plan_flag_concurrent 2
-  @plan_hdr_bytes 24
-  @plan_cmd_bytes 504
-  @plan_max_args 14
-  @plan_jit_base 0x8000
 
   @type track_uuid :: pos_integer()
   @type annotation_value :: boolean() | integer() | float() | String.t() | atom() | nil
@@ -442,6 +434,45 @@ defmodule DarkFlameMaster.Pftrace do
     t1 = max(t0, relative_now_ns(trace))
     after_stats = stats_fn.(table)
 
+    trace =
+      record_tiered_table_span(trace, label, t0, t1, before_stats, after_stats,
+        category: category,
+        annotations: extra_annots
+      )
+
+    {result, trace}
+  end
+
+  @doc """
+  Records a `TieredTable` I/O span and counter deltas on `trace` from explicit
+  relative start/end timestamps (`t0`, `t1` in nanoseconds) and before/after
+  `TieredTable.stats/1` snapshots.
+  """
+  @spec record_tiered_table_span(
+          t(),
+          String.t(),
+          non_neg_integer(),
+          non_neg_integer(),
+          map(),
+          map(),
+          keyword()
+        ) :: t()
+  def record_tiered_table_span(
+        %__MODULE__{} = trace,
+        label,
+        t0,
+        t1,
+        before_stats,
+        after_stats,
+        opts \\ []
+      )
+      when is_binary(label) and is_integer(t0) and t0 >= 0 and is_integer(t1) and t1 >= t0 and
+             is_map(before_stats) and is_map(after_stats) and is_list(opts) do
+    validate_utf8!(label, :label)
+    opts = Keyword.validate!(opts, category: "tiered_io", annotations: [])
+    category = opts[:category]
+    extra_annots = normalize_annotations_list!(opts[:annotations])
+
     hits_delta = counter_delta(before_stats, after_stats, :hits)
     misses_delta = counter_delta(before_stats, after_stats, :misses)
     disk_bytes_delta = counter_delta(before_stats, after_stats, :disk_read_bytes)
@@ -476,56 +507,27 @@ defmodule DarkFlameMaster.Pftrace do
         counter: [unit: :bytes]
       )
 
-    trace =
-      trace
-      |> slice(io_uuid, label, t0, t1, category: category, annotations: annots)
-      |> counter(disk_uuid, t1, disk_bytes_delta, category: category)
-      |> counter(miss_uuid, t1, misses_delta, category: category)
-      |> counter(occ_uuid, t1, cache_bytes, category: category)
-
-    {result, trace}
+    trace
+    |> slice(io_uuid, label, t0, t1, category: category, annotations: annots)
+    |> counter(disk_uuid, t1, disk_bytes_delta, category: category)
+    |> counter(miss_uuid, t1, misses_delta, category: category)
+    |> counter(occ_uuid, t1, cache_bytes, category: category)
   end
+
+  @doc """
+  Converts a monotonic nanosecond timestamp into a trace-relative nanosecond offset.
+  """
+  @spec relative_ns(t(), integer()) :: non_neg_integer()
+  def relative_ns(%__MODULE__{base_ns: base_ns}, monotonic_ns) when is_integer(monotonic_ns),
+    do: max(monotonic_ns - base_ns, 0)
 
   @doc """
   Decodes header, commands, and hazard-separated concurrent batches from an
   encoded `Metal4Plan` binary.
   """
   @spec inspect_metal4_plan(binary()) :: {:ok, map()} | {:error, term()}
-  def inspect_metal4_plan(
-        <<@plan_magic::unsigned-little-32, abi::unsigned-little-32, ncmd::unsigned-little-32,
-          flags::unsigned-little-32, scratch_bytes::unsigned-little-64, rest::binary>>
-      ) do
-    expected_bytes = ncmd * @plan_cmd_bytes
-
-    cond do
-      abi != @plan_abi ->
-        {:error, {:unsupported_plan_abi, abi}}
-
-      byte_size(rest) != expected_bytes ->
-        {:error, {:invalid_plan_size, byte_size(rest), expected_bytes}}
-
-      true ->
-        concurrent? = (flags &&& @plan_flag_concurrent) != 0
-        raw_cmds = decode_plan_cmds(rest, ncmd, [])
-        {commands, batch_count} = assign_hazard_batches(raw_cmds, concurrent?)
-
-        {:ok,
-         %{
-           abi: abi,
-           command_count: ncmd,
-           concurrent?: concurrent?,
-           flush?: (flags &&& @plan_flag_flush) != 0,
-           scratch_bytes: scratch_bytes,
-           batch_count: batch_count,
-           commands: commands
-         }}
-    end
-  end
-
   def inspect_metal4_plan(bin) when is_binary(bin) do
-    if byte_size(bin) < @plan_hdr_bytes,
-      do: {:error, :truncated_plan_header},
-      else: {:error, :invalid_plan_magic}
+    PlanInspect.inspect_plan(bin)
   end
 
   @doc """
@@ -741,104 +743,6 @@ defmodule DarkFlameMaster.Pftrace do
       {"plan_jit_commands", Enum.count(summary.commands, & &1.jit?)},
       {"plan_kernel_ids", unique_kernels}
     ]
-  end
-
-  defp decode_plan_cmds(<<>>, 0, acc), do: Enum.reverse(acc)
-
-  defp decode_plan_cmds(
-         <<kid::unsigned-little-16, _kip::unsigned-little-16, nargs::unsigned-8,
-           _plen::unsigned-8, _aa::unsigned-8, _ab::unsigned-8, _cf::unsigned-little-32,
-           _res::unsigned-little-32, gx::unsigned-little-32, gy::unsigned-little-32,
-           gz::unsigned-little-32, tx::unsigned-little-32, ty::unsigned-little-32,
-           tz::unsigned-little-32, args_bin::binary-size(336), _params::binary-size(128),
-           rest::binary>>,
-         rem_cmds,
-         acc
-       )
-       when rem_cmds > 0 do
-    clamped = min(nargs, @plan_max_args)
-
-    cmd = %{
-      kernel_id: kid,
-      jit?: kid >= @plan_jit_base,
-      nargs: clamped,
-      grid: {gx, gy, gz},
-      tg: {tx, ty, tz},
-      args: decode_plan_args(args_bin, clamped, [])
-    }
-
-    decode_plan_cmds(rest, rem_cmds - 1, [cmd | acc])
-  end
-
-  defp decode_plan_args(_bin, 0, acc), do: Enum.reverse(acc)
-
-  defp decode_plan_args(
-         <<space::unsigned-8, flags::unsigned-8, slot::unsigned-little-16,
-           _pad::unsigned-little-32, offset::unsigned-little-64, length::unsigned-little-64,
-           rest::binary>>,
-         rem_args,
-         acc
-       ) do
-    decode_plan_args(rest, rem_args - 1, [
-      %{space: space, flags: flags, slot: slot, offset: offset, length: length} | acc
-    ])
-  end
-
-  defp assign_hazard_batches([], _concurrent?), do: {[], 0}
-
-  defp assign_hazard_batches(cmds, false) do
-    annotated =
-      cmds
-      |> Enum.with_index()
-      |> Enum.map(fn {cmd, idx} -> cmd |> Map.delete(:args) |> Map.put(:batch_index, idx) end)
-
-    {annotated, length(annotated)}
-  end
-
-  defp assign_hazard_batches(cmds, true) do
-    {rev_cmds, batch_idx, _reads, _writes} =
-      Enum.reduce(cmds, {[], 0, [], []}, fn cmd, {acc, cur_batch, reads, writes} ->
-        {cmd_r, cmd_w} = split_cmd_ranges(cmd.args)
-
-        hazard? =
-          ranges_conflict?(cmd_r, writes) or
-            ranges_conflict?(cmd_w, writes) or
-            ranges_conflict?(cmd_w, reads)
-
-        {next_batch, next_r, next_w} =
-          if hazard?,
-            do: {cur_batch + 1, cmd_r, cmd_w},
-            else: {cur_batch, cmd_r ++ reads, cmd_w ++ writes}
-
-        entry = cmd |> Map.delete(:args) |> Map.put(:batch_index, next_batch)
-        {[entry | acc], next_batch, next_r, next_w}
-      end)
-
-    {Enum.reverse(rev_cmds), batch_idx + 1}
-  end
-
-  defp split_cmd_ranges(args) do
-    Enum.reduce(args, {[], []}, fn arg, {reads, writes} ->
-      if arg.space == 0 or arg.length == 0 do
-        {reads, writes}
-      else
-        range = {arg.space, arg.slot, arg.offset, arg.offset + arg.length}
-        reads = if (arg.flags &&& 1) != 0, do: [range | reads], else: reads
-        writes = if (arg.flags &&& 2) != 0, do: [range | writes], else: writes
-        {reads, writes}
-      end
-    end)
-  end
-
-  defp ranges_conflict?([], _rhs), do: false
-  defp ranges_conflict?(_lhs, []), do: false
-
-  defp ranges_conflict?(lhs, rhs) do
-    Enum.any?(lhs, fn {sp1, sl1, s1, e1} ->
-      Enum.any?(rhs, fn {sp2, sl2, s2, e2} ->
-        sp1 == sp2 and sl1 == sl2 and s1 < e2 and s2 < e1
-      end)
-    end)
   end
 
   defp counter_delta(before_map, after_map, key) do
