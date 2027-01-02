@@ -5275,6 +5275,10 @@ defmodule DarkFlameMaster.Codegen.CPU.LibQuant do
         return bitcast[DType.float32, 1](e2 << UInt32(23))
 
     @always_inline
+    def _dfm_cpu_mxfp4_s_normal(sc: UInt8) -> Float32:
+        return bitcast[DType.float32, 1](UInt32(sc) << UInt32(23))
+
+    @always_inline
     def _dfm_cpu_mxfp4_nibble_to_f32[W: Int](q: SIMD[DType.uint32, W]) -> SIMD[DType.float32, W]:
         var sign = (q & SIMD[DType.uint32, W](8)) << SIMD[DType.uint32, W](28)
         var mag = q & SIMD[DType.uint32, W](7)
@@ -5288,6 +5292,78 @@ defmodule DarkFlameMaster.Codegen.CPU.LibQuant do
             exp_bits | mant_bits,
         )
         return bitcast[DType.float32, W](sign | val_bits)
+
+    @always_inline
+    def _dfm_x86_mxfp4_permps_512(
+        lut: SIMD[DType.float32, 16],
+        idx: SIMD[DType.int32, 16],
+    ) -> SIMD[DType.float32, 16]:
+        comptime if CompilationTarget.is_x86() and CompilationTarget.has_avx512f():
+            return llvm_intrinsic["llvm.x86.avx512.permvar.sf.512", SIMD[DType.float32, 16]](lut, idx)
+        else:
+            return lut
+
+    @always_inline
+    def _dfm_x86_mxfp4_permw_512(
+        lut: SIMD[DType.int16, 32],
+        idx: SIMD[DType.int16, 32],
+    ) -> SIMD[DType.int16, 32]:
+        comptime if CompilationTarget.is_x86() and CompilationTarget.has_avx512f() and CompilationTarget._has_feature["avx512bw"]():
+            return llvm_intrinsic["llvm.x86.avx512.permvar.hi.512", SIMD[DType.int16, 32]](lut, idx)
+        else:
+            return lut
+
+    @always_inline
+    def _dfm_x86_mxfp4_dpbf16ps_512(
+        acc: SIMD[DType.float32, 16],
+        a: SIMD[DType.bfloat16, 32],
+        b: SIMD[DType.bfloat16, 32],
+    ) -> SIMD[DType.float32, 16]:
+        comptime if CompilationTarget.is_x86() and CompilationTarget.has_avx512f() and CompilationTarget._has_feature["avx512bf16"]():
+            return llvm_intrinsic["llvm.x86.avx512bf16.dpbf16ps.512", SIMD[DType.float32, 16]](acc, a, b)
+        else:
+            return acc
+
+    @always_inline
+    def _dfm_x86_mxfp4_dec_bf16_32(
+        wp: Pointer[UInt8, MutAnyOrigin],
+        off: Int,
+        lut: SIMD[DType.int16, 32],
+    ) -> SIMD[DType.bfloat16, 32]:
+        comptime MASK0F_16 = SIMD[DType.uint8, 16](0x0F)
+        comptime SH4_16 = SIMD[DType.uint8, 16](4)
+        var b = wp.unsafe_load[width=16](off)
+        var idx = (b & MASK0F_16).join(b >> SH4_16).cast[DType.int16]()
+        return bitcast[DType.bfloat16, 32](_dfm_x86_mxfp4_permw_512(lut, idx))
+
+    @always_inline
+    def _dfm_x86_mxfp4_haddps_128(
+        a: SIMD[DType.float32, 4],
+        b: SIMD[DType.float32, 4],
+    ) -> SIMD[DType.float32, 4]:
+        comptime if CompilationTarget.is_x86() and CompilationTarget.has_avx512f():
+            return llvm_intrinsic["llvm.x86.sse3.hadd.ps", SIMD[DType.float32, 4]](a, b)
+        else:
+            return SIMD[DType.float32, 4](a[0] + a[1], a[2] + a[3], b[0] + b[1], b[2] + b[3])
+
+    @always_inline
+    def _dfm_x86_mxfp4_hsum4_512(
+        a0: SIMD[DType.float32, 16],
+        a1: SIMD[DType.float32, 16],
+        a2: SIMD[DType.float32, 16],
+        a3: SIMD[DType.float32, 16],
+    ) -> SIMD[DType.float32, 4]:
+        var y0 = a0.slice[8, offset=0]() + a0.slice[8, offset=8]()
+        var y1 = a1.slice[8, offset=0]() + a1.slice[8, offset=8]()
+        var y2 = a2.slice[8, offset=0]() + a2.slice[8, offset=8]()
+        var y3 = a3.slice[8, offset=0]() + a3.slice[8, offset=8]()
+        var x0 = y0.slice[4, offset=0]() + y0.slice[4, offset=4]()
+        var x1 = y1.slice[4, offset=0]() + y1.slice[4, offset=4]()
+        var x2 = y2.slice[4, offset=0]() + y2.slice[4, offset=4]()
+        var x3 = y3.slice[4, offset=0]() + y3.slice[4, offset=4]()
+        var p01 = _dfm_x86_mxfp4_haddps_128(x0, x1)
+        var p23 = _dfm_x86_mxfp4_haddps_128(x2, x3)
+        return _dfm_x86_mxfp4_haddps_128(p01, p23)
 
     @always_inline
     def _dfm_cpu_mxfp4_f32_to_out[T: DType, W: Int](x: SIMD[DType.float32, W]) -> SIMD[T, W]:
@@ -5431,34 +5507,63 @@ defmodule DarkFlameMaster.Codegen.CPU.LibQuant do
         var pa_p = Pointer[Int64, MutAnyOrigin](unsafe_from_address=Int(pa))
 
         def _dq_mxfp4_cb(rs64: Int64, re64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
-            comptime MASK0F = SIMD[DType.uint8, 8](0x0F)
-            comptime SH4 = SIMD[DType.uint8, 8](4)
             var wb_ptr = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
             var sp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
             var dp = Pointer[Scalar[T], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=2]))
             var kk = Int(ua[unsafe_offset=3])
             var num_groups = kk >> 5
             var half_k = kk >> 1
-            for r in range(Int(rs64), Int(re64)):
-                var row_g_base = r * num_groups
-                var row_b_base = r * half_k
-                var row_d_base = r * kk
-                for g in range(num_groups):
-                    var sc = sp[unsafe_offset=row_g_base + g]
-                    var s1 = _dfm_cpu_mxfp4_s1(sc)
-                    var s2 = _dfm_cpu_mxfp4_s2(sc)
-                    var g_k = g << 5
-                    var g_b = g << 4
-                    comptime for blk in range(2):
-                        var b0 = wb_ptr.unsafe_load[width=8](row_b_base + g_b + (blk << 3))
-                        var lo_f = (_dfm_cpu_mxfp4_nibble_to_f32[8]((b0 & MASK0F).cast[DType.uint32]()) * s1) * s2
-                        var hi_f = (_dfm_cpu_mxfp4_nibble_to_f32[8]((b0 >> SH4).cast[DType.uint32]()) * s1) * s2
-                        dp.unsafe_store[width=16](
-                            row_d_base + g_k + (blk << 4),
-                            _dfm_cpu_mxfp4_f32_to_out[T, 8](lo_f).interleave(
-                                _dfm_cpu_mxfp4_f32_to_out[T, 8](hi_f)
+            comptime if CompilationTarget.is_x86() and CompilationTarget.has_avx512f():
+                comptime MASK0F_16 = SIMD[DType.uint8, 16](0x0F)
+                comptime SH4_16 = SIMD[DType.uint8, 16](4)
+                var lut_f32 = bitcast[DType.float32, 16](
+                    SIMD[DType.uint32, 16](
+                        0x00000000, 0x3F000000, 0x3F800000, 0x3FC00000,
+                        0x40000000, 0x40400000, 0x40800000, 0x40C00000,
+                        0x80000000, 0xBF000000, 0xBF800000, 0xBFC00000,
+                        0xC0000000, 0xC0400000, 0xC0800000, 0xC0C00000,
+                    )
+                )
+                for r in range(Int(rs64), Int(re64)):
+                    var row_g_base = r * num_groups
+                    var row_b_base = r * half_k
+                    var row_d_base = r * kk
+                    for g in range(num_groups):
+                        var sc = sp[unsafe_offset=row_g_base + g]
+                        var s1 = _dfm_cpu_mxfp4_s1(sc)
+                        var s2 = _dfm_cpu_mxfp4_s2(sc)
+                        var b16 = wb_ptr.unsafe_load[width=16](row_b_base + (g << 4))
+                        var lo_f = (_dfm_x86_mxfp4_permps_512(lut_f32, (b16 & MASK0F_16).cast[DType.int32]()) * s1) * s2
+                        var hi_f = (_dfm_x86_mxfp4_permps_512(lut_f32, (b16 >> SH4_16).cast[DType.int32]()) * s1) * s2
+                        dp.unsafe_store[width=32](
+                            row_d_base + (g << 5),
+                            _dfm_cpu_mxfp4_f32_to_out[T, 16](lo_f).interleave(
+                                _dfm_cpu_mxfp4_f32_to_out[T, 16](hi_f)
                             ),
                         )
+            else:
+                comptime MASK0F = SIMD[DType.uint8, 8](0x0F)
+                comptime SH4 = SIMD[DType.uint8, 8](4)
+                for r in range(Int(rs64), Int(re64)):
+                    var row_g_base = r * num_groups
+                    var row_b_base = r * half_k
+                    var row_d_base = r * kk
+                    for g in range(num_groups):
+                        var sc = sp[unsafe_offset=row_g_base + g]
+                        var s1 = _dfm_cpu_mxfp4_s1(sc)
+                        var s2 = _dfm_cpu_mxfp4_s2(sc)
+                        var g_k = g << 5
+                        var g_b = g << 4
+                        comptime for blk in range(2):
+                            var b0 = wb_ptr.unsafe_load[width=8](row_b_base + g_b + (blk << 3))
+                            var lo_f = (_dfm_cpu_mxfp4_nibble_to_f32[8]((b0 & MASK0F).cast[DType.uint32]()) * s1) * s2
+                            var hi_f = (_dfm_cpu_mxfp4_nibble_to_f32[8]((b0 >> SH4).cast[DType.uint32]()) * s1) * s2
+                            dp.unsafe_store[width=16](
+                                row_d_base + g_k + (blk << 4),
+                                _dfm_cpu_mxfp4_f32_to_out[T, 8](lo_f).interleave(
+                                    _dfm_cpu_mxfp4_f32_to_out[T, 8](hi_f)
+                                ),
+                            )
 
         if rows >= 32 and nw > 1:
             var csize = max(4, (rows + nw * 4 - 1) // (nw * 4))
@@ -5503,6 +5608,542 @@ defmodule DarkFlameMaster.Codegen.CPU.LibQuant do
         var half_k = k_in >> 1
         var wb_ptr = packed_ptr.unsafe_bitcast[UInt8]()
         var nw = max(1, max_nw)
+
+        comptime if CompilationTarget.is_x86() and CompilationTarget.has_avx512f():
+            comptime HAS_BF16_DP = (
+                XT == DType.bfloat16
+                and CompilationTarget._has_feature["avx512bw"]()
+                and CompilationTarget._has_feature["avx512bf16"]()
+            )
+            var x_elems = m_total * k_in
+            var x_stk = stack_allocation[4096, Float32]()
+
+            comptime if HAS_BF16_DP:
+                var use_bf16_stk = x_elems <= 8192
+                var heap_xb = _DfmCpuBuf[UInt16]()
+                var xb_ptr = x_stk.unsafe_origin_cast[MutAnyOrigin]().unsafe_bitcast[UInt16]()
+                if not use_bf16_stk:
+                    heap_xb = _DfmCpuBuf[UInt16](x_elems, False)
+                    if heap_xb.addr == 0:
+                        return -1
+                    xb_ptr = heap_xb.ptr()
+                var x_raw = x_ptr.unsafe_bitcast[UInt16]()
+                var x_bf16_ok = True
+                for m in range(m_total):
+                    var x_base = m * k_in
+                    var i = 0
+                    while i < k_in:
+                        var v = x_raw.unsafe_load[width=32](x_base + i)
+                        var abs_u = v & SIMD[DType.uint16, 32](0x7FFF)
+                        var is_sub = (v & SIMD[DType.uint16, 32](0x7F80)).eq(SIMD[DType.uint16, 32](0)) & (v & SIMD[DType.uint16, 32](0x007F)).ne(SIMD[DType.uint16, 32](0))
+                        if abs_u.gt(SIMD[DType.uint16, 32](0x477F)).reduce_or() or is_sub.reduce_or():
+                            x_bf16_ok = False
+                        var dd = v.deinterleave()
+                        xb_ptr.unsafe_store[width=32](x_base + i, dd[0].join(dd[1]))
+                        i += 32
+
+                if x_bf16_ok:
+                    var da_b = stack_allocation[9, Int64]()
+                    da_b[unsafe_offset=0] = Int64(Int(xb_ptr))
+                    da_b[unsafe_offset=1] = Int64(Int(wb_ptr))
+                    da_b[unsafe_offset=2] = Int64(Int(s_ptr))
+                    da_b[unsafe_offset=3] = Int64(Int(res_ptr))
+                    da_b[unsafe_offset=4] = Int64(Int(out_ptr))
+                    da_b[unsafe_offset=5] = Int64(m_total)
+                    da_b[unsafe_offset=6] = Int64(n_out)
+                    da_b[unsafe_offset=7] = Int64(k_in)
+                    da_b[unsafe_offset=8] = Int64(num_groups)
+                    var da_bp = da_b.unsafe_origin_cast[MutAnyOrigin]()
+
+                    def _mxfp4_avx512_bf16_cb(ns64: Int64, ne64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
+                        comptime MASK0F_16 = SIMD[DType.uint8, 16](0x0F)
+                        comptime SH4_16 = SIMD[DType.uint8, 16](4)
+                        comptime Z16 = SIMD[DType.float32, 16](0.0)
+                        comptime Z4 = SIMD[DType.float32, 4](0.0)
+                        var lut_bf16 = SIMD[DType.int16, 32](
+                            0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0,
+                            Int16(-32768), Int16(-16640), Int16(-16512), Int16(-16448),
+                            Int16(-16384), Int16(-16320), Int16(-16256), Int16(-16192),
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        )
+                        var xbp = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
+                        var wbp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
+                        var sp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=2]))
+                        var rp = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=3]))
+                        var op = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=4]))
+                        var mt = Int(ua[unsafe_offset=5])
+                        var no = Int(ua[unsafe_offset=6])
+                        var ki = Int(ua[unsafe_offset=7])
+                        var ng = Int(ua[unsafe_offset=8])
+                        var hk = ki >> 1
+                        var ns = Int(ns64)
+                        var ne = Int(ne64)
+
+                        var m = 0
+                        while m + 4 <= mt:
+                            var x0_off = (m + 0) * ki
+                            var x1_off = (m + 1) * ki
+                            var x2_off = (m + 2) * ki
+                            var x3_off = (m + 3) * ki
+                            var n = ns
+                            while n + 4 <= ne:
+                                var wb0 = (n + 0) * hk; var wb1 = (n + 1) * hk
+                                var wb2 = (n + 2) * hk; var wb3 = (n + 3) * hk
+                                var g0 = (n + 0) * ng; var g1 = (n + 1) * ng
+                                var g2 = (n + 2) * ng; var g3 = (n + 3) * ng
+                                var c00 = Z16; var c01 = Z16; var c02 = Z16; var c03 = Z16
+                                var c10 = Z16; var c11 = Z16; var c12 = Z16; var c13 = Z16
+                                var c20 = Z16; var c21 = Z16; var c22 = Z16; var c23 = Z16
+                                var c30 = Z16; var c31 = Z16; var c32 = Z16; var c33 = Z16
+                                var e0 = Z4; var e1 = Z4; var e2 = Z4; var e3 = Z4
+                                for g in range(ng):
+                                    var gb = g << 4
+                                    var gk = g << 5
+                                    var sc0 = sp[unsafe_offset=g0 + g]; var sc1 = sp[unsafe_offset=g1 + g]
+                                    var sc2 = sp[unsafe_offset=g2 + g]; var sc3 = sp[unsafe_offset=g3 + g]
+                                    var xv0 = bitcast[DType.bfloat16, 32](xbp.unsafe_load[width=32](x0_off + gk))
+                                    var xv1 = bitcast[DType.bfloat16, 32](xbp.unsafe_load[width=32](x1_off + gk))
+                                    var xv2 = bitcast[DType.bfloat16, 32](xbp.unsafe_load[width=32](x2_off + gk))
+                                    var xv3 = bitcast[DType.bfloat16, 32](xbp.unsafe_load[width=32](x3_off + gk))
+                                    var wv0 = _dfm_x86_mxfp4_dec_bf16_32(wbp, wb0 + gb, lut_bf16)
+                                    var wv1 = _dfm_x86_mxfp4_dec_bf16_32(wbp, wb1 + gb, lut_bf16)
+                                    var wv2 = _dfm_x86_mxfp4_dec_bf16_32(wbp, wb2 + gb, lut_bf16)
+                                    var wv3 = _dfm_x86_mxfp4_dec_bf16_32(wbp, wb3 + gb, lut_bf16)
+                                    var sc_ok = (
+                                        (UInt32(sc0) - UInt32(64))
+                                        | (UInt32(sc1) - UInt32(64))
+                                        | (UInt32(sc2) - UInt32(64))
+                                        | (UInt32(sc3) - UInt32(64))
+                                    ) <= UInt32(127)
+                                    if sc_ok:
+                                        var sf0 = SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc0))
+                                        var sf1 = SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc1))
+                                        var sf2 = SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc2))
+                                        var sf3 = SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc3))
+                                        c00 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv0, wv0).fma(sf0, c00)
+                                        c10 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv1, wv0).fma(sf0, c10)
+                                        c20 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv2, wv0).fma(sf0, c20)
+                                        c30 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv3, wv0).fma(sf0, c30)
+                                        c01 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv0, wv1).fma(sf1, c01)
+                                        c11 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv1, wv1).fma(sf1, c11)
+                                        c21 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv2, wv1).fma(sf1, c21)
+                                        c31 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv3, wv1).fma(sf1, c31)
+                                        c02 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv0, wv2).fma(sf2, c02)
+                                        c12 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv1, wv2).fma(sf2, c12)
+                                        c22 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv2, wv2).fma(sf2, c22)
+                                        c32 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv3, wv2).fma(sf2, c32)
+                                        c03 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv0, wv3).fma(sf3, c03)
+                                        c13 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv1, wv3).fma(sf3, c13)
+                                        c23 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv2, wv3).fma(sf3, c23)
+                                        c33 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv3, wv3).fma(sf3, c33)
+                                    else:
+                                        var sv1 = SIMD[DType.float32, 4](_dfm_cpu_mxfp4_s1(sc0), _dfm_cpu_mxfp4_s1(sc1), _dfm_cpu_mxfp4_s1(sc2), _dfm_cpu_mxfp4_s1(sc3))
+                                        var sv2 = SIMD[DType.float32, 4](_dfm_cpu_mxfp4_s2(sc0), _dfm_cpu_mxfp4_s2(sc1), _dfm_cpu_mxfp4_s2(sc2), _dfm_cpu_mxfp4_s2(sc3))
+                                        var d0 = _dfm_x86_mxfp4_hsum4_512(_dfm_x86_mxfp4_dpbf16ps_512(Z16, xv0, wv0), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv0, wv1), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv0, wv2), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv0, wv3))
+                                        var d1 = _dfm_x86_mxfp4_hsum4_512(_dfm_x86_mxfp4_dpbf16ps_512(Z16, xv1, wv0), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv1, wv1), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv1, wv2), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv1, wv3))
+                                        var d2 = _dfm_x86_mxfp4_hsum4_512(_dfm_x86_mxfp4_dpbf16ps_512(Z16, xv2, wv0), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv2, wv1), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv2, wv2), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv2, wv3))
+                                        var d3 = _dfm_x86_mxfp4_hsum4_512(_dfm_x86_mxfp4_dpbf16ps_512(Z16, xv3, wv0), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv3, wv1), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv3, wv2), _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv3, wv3))
+                                        e0 += (d0 * sv1) * sv2
+                                        e1 += (d1 * sv1) * sv2
+                                        e2 += (d2 * sv1) * sv2
+                                        e3 += (d3 * sv1) * sv2
+                                var r0 = _dfm_x86_mxfp4_hsum4_512(c00, c01, c02, c03) + e0
+                                var r1 = _dfm_x86_mxfp4_hsum4_512(c10, c11, c12, c13) + e1
+                                var r2 = _dfm_x86_mxfp4_hsum4_512(c20, c21, c22, c23) + e2
+                                var r3 = _dfm_x86_mxfp4_hsum4_512(c30, c31, c32, c33) + e3
+                                var ob0 = (m + 0) * no + n; var ob1 = (m + 1) * no + n
+                                var ob2 = (m + 2) * no + n; var ob3 = (m + 3) * no + n
+                                comptime if HAS_RES:
+                                    r0 += rp.unsafe_load[width=4](ob0).cast[DType.float32]()
+                                    r1 += rp.unsafe_load[width=4](ob1).cast[DType.float32]()
+                                    r2 += rp.unsafe_load[width=4](ob2).cast[DType.float32]()
+                                    r3 += rp.unsafe_load[width=4](ob3).cast[DType.float32]()
+                                op.unsafe_store[width=4](ob0, _dfm_cpu_mxfp4_f32_to_out[OT, 4](r0))
+                                op.unsafe_store[width=4](ob1, _dfm_cpu_mxfp4_f32_to_out[OT, 4](r1))
+                                op.unsafe_store[width=4](ob2, _dfm_cpu_mxfp4_f32_to_out[OT, 4](r2))
+                                op.unsafe_store[width=4](ob3, _dfm_cpu_mxfp4_f32_to_out[OT, 4](r3))
+                                n += 4
+                            while n < ne:
+                                var wb_b = n * hk; var g_b = n * ng
+                                var a0 = Z16; var a1 = Z16; var a2 = Z16; var a3 = Z16
+                                var ex0 = Float32(0.0); var ex1 = Float32(0.0); var ex2 = Float32(0.0); var ex3 = Float32(0.0)
+                                for g in range(ng):
+                                    var gk = g << 5
+                                    var sc = sp[unsafe_offset=g_b + g]
+                                    var wv = _dfm_x86_mxfp4_dec_bf16_32(wbp, wb_b + (g << 4), lut_bf16)
+                                    var xv0 = bitcast[DType.bfloat16, 32](xbp.unsafe_load[width=32](x0_off + gk))
+                                    var xv1 = bitcast[DType.bfloat16, 32](xbp.unsafe_load[width=32](x1_off + gk))
+                                    var xv2 = bitcast[DType.bfloat16, 32](xbp.unsafe_load[width=32](x2_off + gk))
+                                    var xv3 = bitcast[DType.bfloat16, 32](xbp.unsafe_load[width=32](x3_off + gk))
+                                    if (UInt32(sc) - UInt32(64)) <= UInt32(127):
+                                        var sf = SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc))
+                                        a0 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv0, wv).fma(sf, a0)
+                                        a1 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv1, wv).fma(sf, a1)
+                                        a2 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv2, wv).fma(sf, a2)
+                                        a3 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv3, wv).fma(sf, a3)
+                                    else:
+                                        var s1 = _dfm_cpu_mxfp4_s1(sc); var s2 = _dfm_cpu_mxfp4_s2(sc)
+                                        ex0 += (_dfm_x86_mxfp4_dpbf16ps_512(Z16, xv0, wv).reduce_add() * s1) * s2
+                                        ex1 += (_dfm_x86_mxfp4_dpbf16ps_512(Z16, xv1, wv).reduce_add() * s1) * s2
+                                        ex2 += (_dfm_x86_mxfp4_dpbf16ps_512(Z16, xv2, wv).reduce_add() * s1) * s2
+                                        ex3 += (_dfm_x86_mxfp4_dpbf16ps_512(Z16, xv3, wv).reduce_add() * s1) * s2
+                                var vals = _dfm_x86_mxfp4_hsum4_512(a0, a1, a2, a3) + SIMD[DType.float32, 4](ex0, ex1, ex2, ex3)
+                                comptime for mi in range(4):
+                                    var ob = (m + mi) * no + n
+                                    var v = vals[mi]
+                                    comptime if HAS_RES:
+                                        v += Float32(rp[unsafe_offset=ob])
+                                    op[unsafe_offset=ob] = _dfm_cpu_mxfp4_f32_to_out[OT, 1](SIMD[DType.float32, 1](v))[0]
+                                n += 1
+                            m += 4
+
+                        while m < mt:
+                            var xm_off = m * ki
+                            var n = ns
+                            while n + 4 <= ne:
+                                var wb0 = (n + 0) * hk; var wb1 = (n + 1) * hk
+                                var wb2 = (n + 2) * hk; var wb3 = (n + 3) * hk
+                                var g0 = (n + 0) * ng; var g1 = (n + 1) * ng
+                                var g2 = (n + 2) * ng; var g3 = (n + 3) * ng
+                                var a0 = Z16; var a1 = Z16; var a2 = Z16; var a3 = Z16
+                                var ex = Z4
+                                for g in range(ng):
+                                    var gb = g << 4
+                                    var xv = bitcast[DType.bfloat16, 32](xbp.unsafe_load[width=32](xm_off + (g << 5)))
+                                    var sc0 = sp[unsafe_offset=g0 + g]; var sc1 = sp[unsafe_offset=g1 + g]
+                                    var sc2 = sp[unsafe_offset=g2 + g]; var sc3 = sp[unsafe_offset=g3 + g]
+                                    var d0 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv, _dfm_x86_mxfp4_dec_bf16_32(wbp, wb0 + gb, lut_bf16))
+                                    var d1 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv, _dfm_x86_mxfp4_dec_bf16_32(wbp, wb1 + gb, lut_bf16))
+                                    var d2 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv, _dfm_x86_mxfp4_dec_bf16_32(wbp, wb2 + gb, lut_bf16))
+                                    var d3 = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv, _dfm_x86_mxfp4_dec_bf16_32(wbp, wb3 + gb, lut_bf16))
+                                    var sc_ok = (
+                                        (UInt32(sc0) - UInt32(64))
+                                        | (UInt32(sc1) - UInt32(64))
+                                        | (UInt32(sc2) - UInt32(64))
+                                        | (UInt32(sc3) - UInt32(64))
+                                    ) <= UInt32(127)
+                                    if sc_ok:
+                                        a0 = d0.fma(SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc0)), a0)
+                                        a1 = d1.fma(SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc1)), a1)
+                                        a2 = d2.fma(SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc2)), a2)
+                                        a3 = d3.fma(SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc3)), a3)
+                                    else:
+                                        var sv1 = SIMD[DType.float32, 4](_dfm_cpu_mxfp4_s1(sc0), _dfm_cpu_mxfp4_s1(sc1), _dfm_cpu_mxfp4_s1(sc2), _dfm_cpu_mxfp4_s1(sc3))
+                                        var sv2 = SIMD[DType.float32, 4](_dfm_cpu_mxfp4_s2(sc0), _dfm_cpu_mxfp4_s2(sc1), _dfm_cpu_mxfp4_s2(sc2), _dfm_cpu_mxfp4_s2(sc3))
+                                        ex += (_dfm_x86_mxfp4_hsum4_512(d0, d1, d2, d3) * sv1) * sv2
+                                var rv = _dfm_x86_mxfp4_hsum4_512(a0, a1, a2, a3) + ex
+                                var ob = m * no + n
+                                comptime if HAS_RES:
+                                    rv += rp.unsafe_load[width=4](ob).cast[DType.float32]()
+                                op.unsafe_store[width=4](ob, _dfm_cpu_mxfp4_f32_to_out[OT, 4](rv))
+                                n += 4
+                            while n < ne:
+                                var wb_b = n * hk; var g_b = n * ng
+                                var acc = Z16
+                                var ex = Float32(0.0)
+                                for g in range(ng):
+                                    var xv = bitcast[DType.bfloat16, 32](xbp.unsafe_load[width=32](xm_off + (g << 5)))
+                                    var d = _dfm_x86_mxfp4_dpbf16ps_512(Z16, xv, _dfm_x86_mxfp4_dec_bf16_32(wbp, wb_b + (g << 4), lut_bf16))
+                                    var sc = sp[unsafe_offset=g_b + g]
+                                    if (UInt32(sc) - UInt32(64)) <= UInt32(127):
+                                        acc = d.fma(SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc)), acc)
+                                    else:
+                                        ex += (d.reduce_add() * _dfm_cpu_mxfp4_s1(sc)) * _dfm_cpu_mxfp4_s2(sc)
+                                var v = acc.reduce_add() + ex
+                                var ob = m * no + n
+                                comptime if HAS_RES:
+                                    v += Float32(rp[unsafe_offset=ob])
+                                op[unsafe_offset=ob] = _dfm_cpu_mxfp4_f32_to_out[OT, 1](SIMD[DType.float32, 1](v))[0]
+                                n += 1
+                            m += 1
+
+                    if n_out >= 16 and nw > 1:
+                        var chunk_rows = max(8, (((n_out // (nw * 8)) + 3) // 4) * 4)
+                        _dfm_cpu_par_range(par_fn, par_ctx, n_out, chunk_rows, min(nw, max(1, (n_out + chunk_rows - 1) // chunk_rows)), _mxfp4_avx512_bf16_cb, da_bp)
+                    else:
+                        _mxfp4_avx512_bf16_cb(0, Int64(n_out), da_bp)
+                    _ = heap_xb^
+                    return 0
+                _ = heap_xb^
+
+            # Universal AVX-512F vpermps + 512-bit FP32 FMA path (exact for f32, f16, and bf16)
+            var use_stk = x_elems <= 4096
+            var heap_x = _DfmCpuBuf[Float32]()
+            var x0_ptr = x_stk.unsafe_origin_cast[MutAnyOrigin]()
+            var x1_ptr = x0_ptr.unsafe_offset(m_total * half_k)
+            if not use_stk:
+                heap_x = _DfmCpuBuf[Float32](x_elems, False)
+                if heap_x.addr == 0:
+                    return -1
+                var base_addr = heap_x.addr
+                x0_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=base_addr)
+                x1_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=base_addr + (m_total * half_k) * 4)
+
+            var x_safe = True
+            for m in range(m_total):
+                var x_base = m * k_in
+                var xm_half = m * half_k
+                var i = 0
+                while i < k_in:
+                    var v = x_ptr.unsafe_load[width=32](x_base + i)
+                    var dd = v.deinterleave()
+                    var fe = dd[0].cast[DType.float32]()
+                    var fo = dd[1].cast[DType.float32]()
+                    if not (abs(fe).le(SIMD[DType.float32, 16](65504.0)).reduce_and() and abs(fo).le(SIMD[DType.float32, 16](65504.0)).reduce_and()):
+                        x_safe = False
+                    var boff = i >> 1
+                    x0_ptr.unsafe_store[width=16](xm_half + boff, fe)
+                    x1_ptr.unsafe_store[width=16](xm_half + boff, fo)
+                    i += 32
+
+            var da = stack_allocation[11, Int64]()
+            da[unsafe_offset=0] = Int64(Int(x0_ptr))
+            da[unsafe_offset=1] = Int64(Int(x1_ptr))
+            da[unsafe_offset=2] = Int64(Int(wb_ptr))
+            da[unsafe_offset=3] = Int64(Int(s_ptr))
+            da[unsafe_offset=4] = Int64(Int(res_ptr))
+            da[unsafe_offset=5] = Int64(Int(out_ptr))
+            da[unsafe_offset=6] = Int64(m_total)
+            da[unsafe_offset=7] = Int64(n_out)
+            da[unsafe_offset=8] = Int64(k_in)
+            da[unsafe_offset=9] = Int64(num_groups)
+            da[unsafe_offset=10] = Int64(1) if x_safe else Int64(0)
+            var da_p = da.unsafe_origin_cast[MutAnyOrigin]()
+
+            def _mxfp4_avx512_f32_cb(ns64: Int64, ne64: Int64, ua: Pointer[Int64, MutAnyOrigin]):
+                comptime MASK0F_16 = SIMD[DType.uint8, 16](0x0F)
+                comptime SH4_16 = SIMD[DType.uint8, 16](4)
+                comptime Z16 = SIMD[DType.float32, 16](0.0)
+                comptime Z4 = SIMD[DType.float32, 4](0.0)
+                var lut_f32 = bitcast[DType.float32, 16](
+                    SIMD[DType.uint32, 16](
+                        0x00000000, 0x3F000000, 0x3F800000, 0x3FC00000,
+                        0x40000000, 0x40400000, 0x40800000, 0x40C00000,
+                        0x80000000, 0xBF000000, 0xBF800000, 0xBFC00000,
+                        0xC0000000, 0xC0400000, 0xC0800000, 0xC0C00000,
+                    )
+                )
+                var xe_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=0]))
+                var xo_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=1]))
+                var wbp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=2]))
+                var sp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=3]))
+                var rp = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=4]))
+                var op = Pointer[Scalar[OT], MutAnyOrigin](unsafe_from_address=Int(ua[unsafe_offset=5]))
+                var mt = Int(ua[unsafe_offset=6])
+                var no = Int(ua[unsafe_offset=7])
+                var ki = Int(ua[unsafe_offset=8])
+                var ng = Int(ua[unsafe_offset=9])
+                var xs_ok = ua[unsafe_offset=10] != Int64(0)
+                var hk = ki >> 1
+                var ns = Int(ns64)
+                var ne = Int(ne64)
+
+                var m = 0
+                while m + 4 <= mt:
+                    var x0_h = (m + 0) * hk; var x1_h = (m + 1) * hk
+                    var x2_h = (m + 2) * hk; var x3_h = (m + 3) * hk
+                    var n = ns
+                    while n + 4 <= ne:
+                        var wb0 = (n + 0) * hk; var wb1 = (n + 1) * hk
+                        var wb2 = (n + 2) * hk; var wb3 = (n + 3) * hk
+                        var g0 = (n + 0) * ng; var g1 = (n + 1) * ng
+                        var g2 = (n + 2) * ng; var g3 = (n + 3) * ng
+                        var c00 = Z16; var c01 = Z16; var c02 = Z16; var c03 = Z16
+                        var c10 = Z16; var c11 = Z16; var c12 = Z16; var c13 = Z16
+                        var c20 = Z16; var c21 = Z16; var c22 = Z16; var c23 = Z16
+                        var c30 = Z16; var c31 = Z16; var c32 = Z16; var c33 = Z16
+                        var e0 = Z4; var e1 = Z4; var e2 = Z4; var e3 = Z4
+                        for g in range(ng):
+                            var gb = g << 4
+                            var xe0 = xe_p.unsafe_load[width=16](x0_h + gb); var xo0 = xo_p.unsafe_load[width=16](x0_h + gb)
+                            var xe1 = xe_p.unsafe_load[width=16](x1_h + gb); var xo1 = xo_p.unsafe_load[width=16](x1_h + gb)
+                            var xe2 = xe_p.unsafe_load[width=16](x2_h + gb); var xo2 = xo_p.unsafe_load[width=16](x2_h + gb)
+                            var xe3 = xe_p.unsafe_load[width=16](x3_h + gb); var xo3 = xo_p.unsafe_load[width=16](x3_h + gb)
+                            var sc0 = sp[unsafe_offset=g0 + g]; var sc1 = sp[unsafe_offset=g1 + g]
+                            var sc2 = sp[unsafe_offset=g2 + g]; var sc3 = sp[unsafe_offset=g3 + g]
+                            var sc_ok = xs_ok and (
+                                (
+                                    (UInt32(sc0) - UInt32(64))
+                                    | (UInt32(sc1) - UInt32(64))
+                                    | (UInt32(sc2) - UInt32(64))
+                                    | (UInt32(sc3) - UInt32(64))
+                                ) <= UInt32(127)
+                            )
+                            if sc_ok:
+                                var b0 = wbp.unsafe_load[width=16](wb0 + gb)
+                                var sf0 = SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc0))
+                                var wl0 = _dfm_x86_mxfp4_permps_512(lut_f32, (b0 & MASK0F_16).cast[DType.int32]()) * sf0
+                                var wh0 = _dfm_x86_mxfp4_permps_512(lut_f32, (b0 >> SH4_16).cast[DType.int32]()) * sf0
+                                c00 = xo0.fma(wh0, xe0.fma(wl0, c00)); c10 = xo1.fma(wh0, xe1.fma(wl0, c10))
+                                c20 = xo2.fma(wh0, xe2.fma(wl0, c20)); c30 = xo3.fma(wh0, xe3.fma(wl0, c30))
+
+                                var b1 = wbp.unsafe_load[width=16](wb1 + gb)
+                                var sf1 = SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc1))
+                                var wl1 = _dfm_x86_mxfp4_permps_512(lut_f32, (b1 & MASK0F_16).cast[DType.int32]()) * sf1
+                                var wh1 = _dfm_x86_mxfp4_permps_512(lut_f32, (b1 >> SH4_16).cast[DType.int32]()) * sf1
+                                c01 = xo0.fma(wh1, xe0.fma(wl1, c01)); c11 = xo1.fma(wh1, xe1.fma(wl1, c11))
+                                c21 = xo2.fma(wh1, xe2.fma(wl1, c21)); c31 = xo3.fma(wh1, xe3.fma(wl1, c31))
+
+                                var b2 = wbp.unsafe_load[width=16](wb2 + gb)
+                                var sf2 = SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc2))
+                                var wl2 = _dfm_x86_mxfp4_permps_512(lut_f32, (b2 & MASK0F_16).cast[DType.int32]()) * sf2
+                                var wh2 = _dfm_x86_mxfp4_permps_512(lut_f32, (b2 >> SH4_16).cast[DType.int32]()) * sf2
+                                c02 = xo0.fma(wh2, xe0.fma(wl2, c02)); c12 = xo1.fma(wh2, xe1.fma(wl2, c12))
+                                c22 = xo2.fma(wh2, xe2.fma(wl2, c22)); c32 = xo3.fma(wh2, xe3.fma(wl2, c32))
+
+                                var b3 = wbp.unsafe_load[width=16](wb3 + gb)
+                                var sf3 = SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc3))
+                                var wl3 = _dfm_x86_mxfp4_permps_512(lut_f32, (b3 & MASK0F_16).cast[DType.int32]()) * sf3
+                                var wh3 = _dfm_x86_mxfp4_permps_512(lut_f32, (b3 >> SH4_16).cast[DType.int32]()) * sf3
+                                c03 = xo0.fma(wh3, xe0.fma(wl3, c03)); c13 = xo1.fma(wh3, xe1.fma(wl3, c13))
+                                c23 = xo2.fma(wh3, xe2.fma(wl3, c23)); c33 = xo3.fma(wh3, xe3.fma(wl3, c33))
+                            else:
+                                var b0 = wbp.unsafe_load[width=16](wb0 + gb)
+                                var wl0 = _dfm_x86_mxfp4_permps_512(lut_f32, (b0 & MASK0F_16).cast[DType.int32]())
+                                var wh0 = _dfm_x86_mxfp4_permps_512(lut_f32, (b0 >> SH4_16).cast[DType.int32]())
+                                var b1 = wbp.unsafe_load[width=16](wb1 + gb)
+                                var wl1 = _dfm_x86_mxfp4_permps_512(lut_f32, (b1 & MASK0F_16).cast[DType.int32]())
+                                var wh1 = _dfm_x86_mxfp4_permps_512(lut_f32, (b1 >> SH4_16).cast[DType.int32]())
+                                var b2 = wbp.unsafe_load[width=16](wb2 + gb)
+                                var wl2 = _dfm_x86_mxfp4_permps_512(lut_f32, (b2 & MASK0F_16).cast[DType.int32]())
+                                var wh2 = _dfm_x86_mxfp4_permps_512(lut_f32, (b2 >> SH4_16).cast[DType.int32]())
+                                var b3 = wbp.unsafe_load[width=16](wb3 + gb)
+                                var wl3 = _dfm_x86_mxfp4_permps_512(lut_f32, (b3 & MASK0F_16).cast[DType.int32]())
+                                var wh3 = _dfm_x86_mxfp4_permps_512(lut_f32, (b3 >> SH4_16).cast[DType.int32]())
+                                var sv1 = SIMD[DType.float32, 4](_dfm_cpu_mxfp4_s1(sc0), _dfm_cpu_mxfp4_s1(sc1), _dfm_cpu_mxfp4_s1(sc2), _dfm_cpu_mxfp4_s1(sc3))
+                                var sv2 = SIMD[DType.float32, 4](_dfm_cpu_mxfp4_s2(sc0), _dfm_cpu_mxfp4_s2(sc1), _dfm_cpu_mxfp4_s2(sc2), _dfm_cpu_mxfp4_s2(sc3))
+                                e0 += (_dfm_x86_mxfp4_hsum4_512(xo0.fma(wh0, xe0 * wl0), xo0.fma(wh1, xe0 * wl1), xo0.fma(wh2, xe0 * wl2), xo0.fma(wh3, xe0 * wl3)) * sv1) * sv2
+                                e1 += (_dfm_x86_mxfp4_hsum4_512(xo1.fma(wh0, xe1 * wl0), xo1.fma(wh1, xe1 * wl1), xo1.fma(wh2, xe1 * wl2), xo1.fma(wh3, xe1 * wl3)) * sv1) * sv2
+                                e2 += (_dfm_x86_mxfp4_hsum4_512(xo2.fma(wh0, xe2 * wl0), xo2.fma(wh1, xe2 * wl1), xo2.fma(wh2, xe2 * wl2), xo2.fma(wh3, xe2 * wl3)) * sv1) * sv2
+                                e3 += (_dfm_x86_mxfp4_hsum4_512(xo3.fma(wh0, xe3 * wl0), xo3.fma(wh1, xe3 * wl1), xo3.fma(wh2, xe3 * wl2), xo3.fma(wh3, xe3 * wl3)) * sv1) * sv2
+                        var r0 = _dfm_x86_mxfp4_hsum4_512(c00, c01, c02, c03) + e0
+                        var r1 = _dfm_x86_mxfp4_hsum4_512(c10, c11, c12, c13) + e1
+                        var r2 = _dfm_x86_mxfp4_hsum4_512(c20, c21, c22, c23) + e2
+                        var r3 = _dfm_x86_mxfp4_hsum4_512(c30, c31, c32, c33) + e3
+                        var ob0 = (m + 0) * no + n; var ob1 = (m + 1) * no + n
+                        var ob2 = (m + 2) * no + n; var ob3 = (m + 3) * no + n
+                        comptime if HAS_RES:
+                            r0 += rp.unsafe_load[width=4](ob0).cast[DType.float32]()
+                            r1 += rp.unsafe_load[width=4](ob1).cast[DType.float32]()
+                            r2 += rp.unsafe_load[width=4](ob2).cast[DType.float32]()
+                            r3 += rp.unsafe_load[width=4](ob3).cast[DType.float32]()
+                        op.unsafe_store[width=4](ob0, _dfm_cpu_mxfp4_f32_to_out[OT, 4](r0))
+                        op.unsafe_store[width=4](ob1, _dfm_cpu_mxfp4_f32_to_out[OT, 4](r1))
+                        op.unsafe_store[width=4](ob2, _dfm_cpu_mxfp4_f32_to_out[OT, 4](r2))
+                        op.unsafe_store[width=4](ob3, _dfm_cpu_mxfp4_f32_to_out[OT, 4](r3))
+                        n += 4
+                    while n < ne:
+                        var wb_b = n * hk; var g_b = n * ng
+                        var a0 = Z16; var a1 = Z16; var a2 = Z16; var a3 = Z16
+                        var ex0 = Float32(0.0); var ex1 = Float32(0.0); var ex2 = Float32(0.0); var ex3 = Float32(0.0)
+                        for g in range(ng):
+                            var gb = g << 4
+                            var b = wbp.unsafe_load[width=16](wb_b + gb)
+                            var wl = _dfm_x86_mxfp4_permps_512(lut_f32, (b & MASK0F_16).cast[DType.int32]())
+                            var wh = _dfm_x86_mxfp4_permps_512(lut_f32, (b >> SH4_16).cast[DType.int32]())
+                            var xe0 = xe_p.unsafe_load[width=16](x0_h + gb); var xo0 = xo_p.unsafe_load[width=16](x0_h + gb)
+                            var xe1 = xe_p.unsafe_load[width=16](x1_h + gb); var xo1 = xo_p.unsafe_load[width=16](x1_h + gb)
+                            var xe2 = xe_p.unsafe_load[width=16](x2_h + gb); var xo2 = xo_p.unsafe_load[width=16](x2_h + gb)
+                            var xe3 = xe_p.unsafe_load[width=16](x3_h + gb); var xo3 = xo_p.unsafe_load[width=16](x3_h + gb)
+                            var sc = sp[unsafe_offset=g_b + g]
+                            if xs_ok and (UInt32(sc) - UInt32(64)) <= UInt32(127):
+                                var sf = SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc))
+                                wl *= sf; wh *= sf
+                                a0 = xo0.fma(wh, xe0.fma(wl, a0)); a1 = xo1.fma(wh, xe1.fma(wl, a1))
+                                a2 = xo2.fma(wh, xe2.fma(wl, a2)); a3 = xo3.fma(wh, xe3.fma(wl, a3))
+                            else:
+                                var s1 = _dfm_cpu_mxfp4_s1(sc); var s2 = _dfm_cpu_mxfp4_s2(sc)
+                                ex0 += (xo0.fma(wh, xe0 * wl).reduce_add() * s1) * s2
+                                ex1 += (xo1.fma(wh, xe1 * wl).reduce_add() * s1) * s2
+                                ex2 += (xo2.fma(wh, xe2 * wl).reduce_add() * s1) * s2
+                                ex3 += (xo3.fma(wh, xe3 * wl).reduce_add() * s1) * s2
+                        var vals = _dfm_x86_mxfp4_hsum4_512(a0, a1, a2, a3) + SIMD[DType.float32, 4](ex0, ex1, ex2, ex3)
+                        comptime for mi in range(4):
+                            var ob = (m + mi) * no + n
+                            var v = vals[mi]
+                            comptime if HAS_RES:
+                                v += Float32(rp[unsafe_offset=ob])
+                            op[unsafe_offset=ob] = _dfm_cpu_mxfp4_f32_to_out[OT, 1](SIMD[DType.float32, 1](v))[0]
+                        n += 1
+                    m += 4
+
+                while m < mt:
+                    var xm_half = m * hk
+                    var n = ns
+                    while n + 4 <= ne:
+                        var wb0 = (n + 0) * hk; var wb1 = (n + 1) * hk
+                        var wb2 = (n + 2) * hk; var wb3 = (n + 3) * hk
+                        var g0 = (n + 0) * ng; var g1 = (n + 1) * ng
+                        var g2 = (n + 2) * ng; var g3 = (n + 3) * ng
+                        var a0 = Z16; var a1 = Z16; var a2 = Z16; var a3 = Z16
+                        var ex = Z4
+                        for g in range(ng):
+                            var gb = g << 4
+                            var xe = xe_p.unsafe_load[width=16](xm_half + gb)
+                            var xo = xo_p.unsafe_load[width=16](xm_half + gb)
+                            var b0 = wbp.unsafe_load[width=16](wb0 + gb)
+                            var b1 = wbp.unsafe_load[width=16](wb1 + gb)
+                            var b2 = wbp.unsafe_load[width=16](wb2 + gb)
+                            var b3 = wbp.unsafe_load[width=16](wb3 + gb)
+                            var d0 = xo.fma(_dfm_x86_mxfp4_permps_512(lut_f32, (b0 >> SH4_16).cast[DType.int32]()), xe * _dfm_x86_mxfp4_permps_512(lut_f32, (b0 & MASK0F_16).cast[DType.int32]()))
+                            var d1 = xo.fma(_dfm_x86_mxfp4_permps_512(lut_f32, (b1 >> SH4_16).cast[DType.int32]()), xe * _dfm_x86_mxfp4_permps_512(lut_f32, (b1 & MASK0F_16).cast[DType.int32]()))
+                            var d2 = xo.fma(_dfm_x86_mxfp4_permps_512(lut_f32, (b2 >> SH4_16).cast[DType.int32]()), xe * _dfm_x86_mxfp4_permps_512(lut_f32, (b2 & MASK0F_16).cast[DType.int32]()))
+                            var d3 = xo.fma(_dfm_x86_mxfp4_permps_512(lut_f32, (b3 >> SH4_16).cast[DType.int32]()), xe * _dfm_x86_mxfp4_permps_512(lut_f32, (b3 & MASK0F_16).cast[DType.int32]()))
+                            var sc0 = sp[unsafe_offset=g0 + g]; var sc1 = sp[unsafe_offset=g1 + g]
+                            var sc2 = sp[unsafe_offset=g2 + g]; var sc3 = sp[unsafe_offset=g3 + g]
+                            var sc_ok = xs_ok and (
+                                (
+                                    (UInt32(sc0) - UInt32(64))
+                                    | (UInt32(sc1) - UInt32(64))
+                                    | (UInt32(sc2) - UInt32(64))
+                                    | (UInt32(sc3) - UInt32(64))
+                                ) <= UInt32(127)
+                            )
+                            if sc_ok:
+                                a0 = d0.fma(SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc0)), a0)
+                                a1 = d1.fma(SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc1)), a1)
+                                a2 = d2.fma(SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc2)), a2)
+                                a3 = d3.fma(SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc3)), a3)
+                            else:
+                                var sv1 = SIMD[DType.float32, 4](_dfm_cpu_mxfp4_s1(sc0), _dfm_cpu_mxfp4_s1(sc1), _dfm_cpu_mxfp4_s1(sc2), _dfm_cpu_mxfp4_s1(sc3))
+                                var sv2 = SIMD[DType.float32, 4](_dfm_cpu_mxfp4_s2(sc0), _dfm_cpu_mxfp4_s2(sc1), _dfm_cpu_mxfp4_s2(sc2), _dfm_cpu_mxfp4_s2(sc3))
+                                ex += (_dfm_x86_mxfp4_hsum4_512(d0, d1, d2, d3) * sv1) * sv2
+                        var rv = _dfm_x86_mxfp4_hsum4_512(a0, a1, a2, a3) + ex
+                        var ob = m * no + n
+                        comptime if HAS_RES:
+                            rv += rp.unsafe_load[width=4](ob).cast[DType.float32]()
+                        op.unsafe_store[width=4](ob, _dfm_cpu_mxfp4_f32_to_out[OT, 4](rv))
+                        n += 4
+                    while n < ne:
+                        var wb_b = n * hk; var g_b = n * ng
+                        var acc = Z16
+                        var ex = Float32(0.0)
+                        for g in range(ng):
+                            var gb = g << 4
+                            var xe = xe_p.unsafe_load[width=16](xm_half + gb)
+                            var xo = xo_p.unsafe_load[width=16](xm_half + gb)
+                            var b = wbp.unsafe_load[width=16](wb_b + gb)
+                            var d = xo.fma(_dfm_x86_mxfp4_permps_512(lut_f32, (b >> SH4_16).cast[DType.int32]()), xe * _dfm_x86_mxfp4_permps_512(lut_f32, (b & MASK0F_16).cast[DType.int32]()))
+                            var sc = sp[unsafe_offset=g_b + g]
+                            if xs_ok and (UInt32(sc) - UInt32(64)) <= UInt32(127):
+                                acc = d.fma(SIMD[DType.float32, 16](_dfm_cpu_mxfp4_s_normal(sc)), acc)
+                            else:
+                                ex += (d.reduce_add() * _dfm_cpu_mxfp4_s1(sc)) * _dfm_cpu_mxfp4_s2(sc)
+                        var v = acc.reduce_add() + ex
+                        var ob = m * no + n
+                        comptime if HAS_RES:
+                            v += Float32(rp[unsafe_offset=ob])
+                        op[unsafe_offset=ob] = _dfm_cpu_mxfp4_f32_to_out[OT, 1](SIMD[DType.float32, 1](v))[0]
+                        n += 1
+                    m += 1
+
+            if n_out >= 16 and nw > 1:
+                var chunk_rows = max(8, (((n_out // (nw * 8)) + 3) // 4) * 4)
+                _dfm_cpu_par_range(par_fn, par_ctx, n_out, chunk_rows, min(nw, max(1, (n_out + chunk_rows - 1) // chunk_rows)), _mxfp4_avx512_f32_cb, da_p)
+            else:
+                _mxfp4_avx512_f32_cb(0, Int64(n_out), da_p)
+            _ = heap_x^
+            return 0
 
         var x_elems = m_total * k_in
         var x_stk = stack_allocation[4096, Float32]()
