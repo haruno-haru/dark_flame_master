@@ -23,6 +23,8 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter do
       re-synchronize lazily after `VerifyBudget` temporarily drops to `T = 1`).
     * `fork/1` (optional) - returns an isolated copy/view of drafter state for
       speculative draft-ahead so cache misses leave committed state untouched.
+    * `release/1` (optional) - deterministic cleanup hook invoked on discarded
+      speculative forks or cache entries.
   """
 
   alias DarkFlameMaster.Speculative.{Shortlist, VerifyTree}
@@ -34,7 +36,8 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter do
           optional(:draft_probs) => Nx.Tensor.t() | [[float()]] | nil,
           optional(:draft_indexing) => :parent | :child,
           optional(:shortlist) => Shortlist.t() | nil,
-          optional(:continuations) => [continuation()]
+          optional(:continuations) => [continuation()],
+          optional(:alloc_delta) => integer()
         }
 
   @callback draft(state :: term(), root_token :: non_neg_integer(), opts :: keyword()) ::
@@ -51,7 +54,9 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter do
 
   @callback fork(state :: term()) :: {:ok, state :: term()}
 
-  @optional_callbacks fork: 1
+  @callback release(state :: term()) :: :ok
+
+  @optional_callbacks fork: 1, release: 1
 
   @doc """
   Invokes `mod.draft(state, root_token, opts)` and normalizes optional keys in the
@@ -67,7 +72,8 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter do
       draft_probs: Map.get(raw, :draft_probs),
       draft_indexing: Map.get(raw, :draft_indexing, :parent),
       shortlist: Map.get(raw, :shortlist),
-      continuations: Map.get(raw, :continuations, [])
+      continuations: Map.get(raw, :continuations, []),
+      alloc_delta: Map.get(raw, :alloc_delta, 0)
     }
 
     {:ok, normalized, next_state}
@@ -107,12 +113,44 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter do
   end
 
   @doc """
+  Releases a discarded drafter state if `mod` implements `release/1`.
+  """
+  @spec release(module(), term()) :: :ok
+  def release(mod, state) when is_atom(mod) do
+    if function_exported?(mod, :release, 1) do
+      _ = mod.release(state)
+    end
+
+    :ok
+  end
+
+  @doc """
+  Returns the GPU allocation delta reported by the most recent `commit_path/4` or
+  `advance/3` call on `state` (`0` when not tracked).
+  """
+  @spec last_alloc_delta(term()) :: integer()
+  def last_alloc_delta(%{last_alloc_delta: delta}) when is_integer(delta), do: delta
+  def last_alloc_delta(_state), do: 0
+
+  @doc """
   Builds a `{DarkFlameMaster.Speculative.NeuralDrafter.Model, state}` pair for an
   external GPU or CPU neural draft model.
   """
   @spec from_model(keyword()) :: {module(), DarkFlameMaster.Speculative.NeuralDrafter.Model.t()}
   def from_model(opts) when is_list(opts) do
     {__MODULE__.Model, __MODULE__.Model.new(opts)}
+  end
+
+  @doc """
+  Builds a `{DarkFlameMaster.Speculative.NeuralDrafter.Model, state}` pair backed by
+  a compiled GPU `DarkFlameMaster.Speculative.NeuralDrafter.Transformer` draft model.
+  """
+  @spec from_transformer(
+          DarkFlameMaster.Speculative.NeuralDrafter.Transformer.t(),
+          keyword()
+        ) :: {module(), DarkFlameMaster.Speculative.NeuralDrafter.Model.t()}
+  def from_transformer(transformer, opts \\ []) when is_list(opts) do
+    __MODULE__.Transformer.to_drafter(transformer, opts)
   end
 
   @doc """
@@ -140,6 +178,13 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
     * `DarkFlameMaster.Speculative.VerifyTree.from_mass/3` - builds a cumulative-mass
       pruned verification tree (`M <= 32`) with `u32` ancestor masks, evaluating
       `step_fn` at most once per expanded node.
+    * Explicit branch-local KV snapshot/restore contract (`:snapshot_fn` /
+      `:restore_fn`): keeps `model_state` (the committed prefix) strictly
+      immutable during multi-branch sibling tree expansion. Before stepping any
+      child node, `restore_fn.(committed_state, parent_snapshot)` materializes
+      an isolated branch view and `snapshot_fn.(stepped_state)` captures the
+      branch-private delta, preventing rejected siblings from corrupting parent
+      or sibling KV state.
     * Exact stateful rollback / compaction via `commit_path/3`: functional states
       select the cached state along `accept_path` with zero prefix recomputation,
       and mutable GPU KV/recurrent caches may supply `:commit_fn` (e.g. delegating
@@ -163,6 +208,9 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
     :lm_head,
     :shortlist,
     :short_lm_head,
+    :snapshot_fn,
+    :restore_fn,
+    :release_fn,
     :commit_fn,
     :advance_fn,
     :fork_fn,
@@ -172,6 +220,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
     :max_nodes,
     :max_depth,
     :draft_ahead_branches,
+    :last_alloc_delta,
     :pending
   ]
   defstruct [
@@ -181,6 +230,9 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
     :lm_head,
     :shortlist,
     :short_lm_head,
+    :snapshot_fn,
+    :restore_fn,
+    :release_fn,
     :commit_fn,
     :advance_fn,
     :fork_fn,
@@ -190,6 +242,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
     :max_nodes,
     :max_depth,
     :draft_ahead_branches,
+    :last_alloc_delta,
     :pending
   ]
 
@@ -200,22 +253,31 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
           | {:probs, Nx.Tensor.t() | [number()]}
           | {:top_k_logits, [{non_neg_integer(), number()}]}
           | {:top_k_probs, [{non_neg_integer(), number()}]}
+          | {:top_k_logits, Nx.Tensor.t(), Nx.Tensor.t()}
+          | {:top_k_probs, Nx.Tensor.t(), Nx.Tensor.t()}
+
+  @type step_return ::
+          {step_output(), term()}
+          | {step_output(), term(), %{optional(:alloc_delta) => integer()}}
 
   @type t :: %__MODULE__{
-          step_fn: (term(), non_neg_integer() -> {step_output(), term()}),
+          step_fn: (term(), non_neg_integer() -> step_return()),
           model_state: term(),
           vocab_size: pos_integer(),
           lm_head: Nx.Tensor.t() | nil,
           shortlist: Shortlist.t() | nil,
           short_lm_head: Nx.Tensor.t() | nil,
+          snapshot_fn: (term() -> term()) | nil,
+          restore_fn: (term(), term() -> term()) | nil,
+          release_fn: (term() -> term()) | nil,
           commit_fn:
             (term(),
              %{optional(non_neg_integer()) => term()},
              [non_neg_integer()],
              [non_neg_integer()] ->
-               term())
+               term() | {:ok, term(), integer()})
             | nil,
-          advance_fn: (term(), [non_neg_integer()] -> term()) | nil,
+          advance_fn: (term(), [non_neg_integer()] -> term() | {:ok, term(), integer()}) | nil,
           fork_fn: (term() -> term()) | nil,
           temperature: float(),
           top_k: pos_integer(),
@@ -223,6 +285,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
           max_nodes: pos_integer(),
           max_depth: non_neg_integer() | nil,
           draft_ahead_branches: pos_integer(),
+          last_alloc_delta: integer(),
           pending:
             %{
               tree: VerifyTree.t(),
@@ -236,18 +299,28 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
 
   ## Options
 
-    * `:step_fn` (required) - `(model_state, token_id) -> {output, next_model_state}`.
+    * `:step_fn` (required) - `(model_state, token_id) -> {output, next_model_state}`
+      or `{output, next_model_state, %{alloc_delta: delta}}`.
       When `:lm_head` is supplied, `output` is a hidden state tensor `{H}` or `{1, H}`
       projected against `short_lm_head` (if `:shortlist` is set) or full `lm_head`.
       Otherwise `output` is a logits tensor/list (`{S}` when `:shortlist` is set,
-      or `{V}`), `{:logits, vals}`, or `{:probs, vals}`.
+      or `{V}`), `{:logits, vals}`, `{:probs, vals}`, `{:top_k_logits, pairs}`,
+      `{:top_k_probs, pairs}`, `{:top_k_logits, idx_tensor, val_tensor}`, or
+      `{:top_k_probs, idx_tensor, val_tensor}`.
     * `:model_state` - initial committed drafter state (default `nil`)
     * `:vocab_size` - full target vocabulary size `V` (inferred from `:lm_head` or
       `:shortlist` when omitted)
     * `:lm_head` - optional `{V, H}` float `Nx.Tensor` for draft output projection
     * `:shortlist` - optional `%Shortlist{}` for FR-Spec shortlisted draft projection
-    * `:commit_fn` - optional `(model_state, node_states, accept_path, accepted_tokens) -> next_model_state`
-    * `:advance_fn` - optional `(model_state, tokens) -> next_model_state`
+    * `:snapshot_fn` - optional `(branch_state -> snapshot)` capturing an immutable
+      branch-local KV delta/snapshot (must be paired with `:restore_fn`)
+    * `:restore_fn` - optional `(committed_state, snapshot -> branch_state)` restoring
+      an isolated branch view from immutable committed prefix + parent snapshot
+      before every child expansion (must be paired with `:snapshot_fn`)
+    * `:release_fn` - optional `(snapshot_or_state -> term())` called to release
+      discarded branch snapshots or forked states
+    * `:commit_fn` - optional `(model_state, node_states, accept_path, accepted_tokens) -> next_model_state | {:ok, next_model_state, alloc_delta}`
+    * `:advance_fn` - optional `(model_state, tokens) -> next_model_state | {:ok, next_model_state, alloc_delta}`
     * `:fork_fn` - optional `(model_state) -> forked_model_state`
     * `:temperature` - positive softmax temperature (default `1.0`)
     * `:top_k` - per-node branching cap passed to `VerifyTree.from_mass/3` (default `4`)
@@ -266,6 +339,9 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
         vocab_size: nil,
         lm_head: nil,
         shortlist: nil,
+        snapshot_fn: nil,
+        restore_fn: nil,
+        release_fn: nil,
         commit_fn: nil,
         advance_fn: nil,
         fork_fn: nil,
@@ -318,6 +394,15 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
         nil
       end
 
+    validate_optional_fn!(opts[:snapshot_fn], 1, ":snapshot_fn")
+    validate_optional_fn!(opts[:restore_fn], 2, ":restore_fn")
+    validate_optional_fn!(opts[:release_fn], 1, ":release_fn")
+
+    if opts[:snapshot_fn] == nil != (opts[:restore_fn] == nil) do
+      raise ArgumentError,
+            "NeuralDrafter.Model.new/1 requires :snapshot_fn and :restore_fn to be provided together"
+    end
+
     validate_optional_fn!(opts[:commit_fn], 4, ":commit_fn")
     validate_optional_fn!(opts[:advance_fn], 2, ":advance_fn")
     validate_optional_fn!(opts[:fork_fn], 1, ":fork_fn")
@@ -351,6 +436,9 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
       lm_head: lm_head,
       shortlist: shortlist,
       short_lm_head: short_lm_head,
+      snapshot_fn: opts[:snapshot_fn],
+      restore_fn: opts[:restore_fn],
+      release_fn: opts[:release_fn],
       commit_fn: opts[:commit_fn],
       advance_fn: opts[:advance_fn],
       fork_fn: opts[:fork_fn],
@@ -365,6 +453,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
           opts[:draft_ahead_branches],
           "NeuralDrafter.Model.new/1 :draft_ahead_branches"
         ),
+      last_alloc_delta: 0,
       pending: nil
     }
   end
@@ -394,6 +483,11 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
   @impl true
   def draft(%__MODULE__{} = model, root_token, opts \\ [])
       when is_integer(root_token) and root_token >= 0 and is_list(opts) do
+    if root_token >= model.vocab_size do
+      raise ArgumentError,
+            "NeuralDrafter.Model.draft/3 root_token #{root_token} out of range for vocab_size #{model.vocab_size}"
+    end
+
     opts =
       Keyword.validate!(opts,
         max_nodes: model.max_nodes,
@@ -441,11 +535,14 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
         "NeuralDrafter.Model.draft/3 :draft_ahead_branches"
       )
 
+    # Keep committed prefix state strictly immutable across sibling branch expansion.
+    root_entry = capture_branch_snapshot(model, model.model_state)
     cache_key = {__MODULE__, make_ref()}
 
     Process.put(cache_key, %{
-      path_states: %{[] => model.model_state},
-      path_top_k: %{}
+      path_states: %{[] => root_entry},
+      path_top_k: %{},
+      alloc_delta: 0
     })
 
     try do
@@ -453,14 +550,15 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
         acc = Process.get(cache_key)
         parent_path = Enum.drop(path_tokens, -1)
         tok = List.last(path_tokens)
-        parent_state = Map.fetch!(acc.path_states, parent_path)
+        parent_entry = Map.fetch!(acc.path_states, parent_path)
 
-        {sparse_top_k, next_state} =
-          eval_step(model, parent_state, tok, temperature, top_k)
+        {sparse_top_k, next_entry, step_alloc} =
+          eval_branch_step(model, parent_entry, tok, temperature, top_k)
 
         next_acc = %{
-          path_states: Map.put(acc.path_states, path_tokens, next_state),
-          path_top_k: Map.put(acc.path_top_k, path_tokens, sparse_top_k)
+          path_states: Map.put(acc.path_states, path_tokens, next_entry),
+          path_top_k: Map.put(acc.path_top_k, path_tokens, sparse_top_k),
+          alloc_delta: acc.alloc_delta + step_alloc
         }
 
         Process.put(cache_key, next_acc)
@@ -483,12 +581,13 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
         if Map.has_key?(acc_after.path_states, [root_token]) do
           acc_after
         else
-          {sparse_top_k, root_state} =
-            eval_step(model, model.model_state, root_token, temperature, top_k)
+          {sparse_top_k, root_next_entry, step_alloc} =
+            eval_branch_step(model, root_entry, root_token, temperature, top_k)
 
           %{
-            path_states: Map.put(acc_after.path_states, [root_token], root_state),
-            path_top_k: Map.put(acc_after.path_top_k, [root_token], sparse_top_k)
+            path_states: Map.put(acc_after.path_states, [root_token], root_next_entry),
+            path_top_k: Map.put(acc_after.path_top_k, [root_token], sparse_top_k),
+            alloc_delta: acc_after.alloc_delta + step_alloc
           }
         end
 
@@ -505,7 +604,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
           end
         end)
 
-      {continuations, node_states} =
+      {continuations, node_states, cont_alloc} =
         build_continuations(
           model,
           tree,
@@ -529,11 +628,22 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
         draft_probs: draft_probs,
         draft_indexing: :child,
         shortlist: model.shortlist,
-        continuations: continuations
+        continuations: continuations,
+        alloc_delta: acc_with_root.alloc_delta + cont_alloc
       }
 
-      next_model = %{model | pending: %{tree: tree, node_states: node_states}}
+      next_model = %{
+        model
+        | pending: %{tree: tree, node_states: node_states},
+          last_alloc_delta: 0
+      }
+
       {:ok, result, next_model}
+    catch
+      kind, reason ->
+        stack = __STACKTRACE__
+        release_cached_path_states(model, Process.get(cache_key))
+        :erlang.raise(kind, reason, stack)
     after
       Process.delete(cache_key)
     end
@@ -543,41 +653,64 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
   def commit_path(%__MODULE__{} = model, accept_path, accepted_tokens)
       when is_list(accept_path) and is_list(accepted_tokens) and
              length(accept_path) == length(accepted_tokens) and accept_path != [] do
+    Enum.each(accepted_tokens, fn tok ->
+      unless is_integer(tok) and tok >= 0 and tok < model.vocab_size do
+        raise ArgumentError,
+              "NeuralDrafter.Model.commit_path/3 token #{inspect(tok)} out of range for vocab_size #{model.vocab_size}"
+      end
+    end)
+
     node_states =
       case model.pending do
         %{node_states: ns} -> ns
         nil -> %{}
       end
 
-    next_model_state =
+    {next_model_state, commit_alloc} =
       if model.commit_fn != nil do
-        model.commit_fn.(model.model_state, node_states, accept_path, accepted_tokens)
+        unwrap_state_alloc(
+          model.commit_fn.(model.model_state, node_states, accept_path, accepted_tokens)
+        )
       else
         resolve_committed_state(model, node_states, accept_path, accepted_tokens)
       end
 
-    {:ok, %{model | model_state: next_model_state, pending: nil}}
+    release_pending_states(model, node_states, accept_path)
+
+    {:ok, %{model | model_state: next_model_state, last_alloc_delta: commit_alloc, pending: nil}}
   end
 
   @impl true
-  def advance(%__MODULE__{} = model, []), do: {:ok, %{model | pending: nil}}
+  def advance(%__MODULE__{} = model, []), do: {:ok, %{model | last_alloc_delta: 0, pending: nil}}
 
   def advance(%__MODULE__{} = model, committed_tokens) when is_list(committed_tokens) do
-    next_ms =
+    Enum.each(committed_tokens, fn tok ->
+      unless is_integer(tok) and tok >= 0 and tok < model.vocab_size do
+        raise ArgumentError,
+              "NeuralDrafter.Model.advance/2 token #{inspect(tok)} out of range for vocab_size #{model.vocab_size}"
+      end
+    end)
+
+    {next_ms, adv_alloc} =
       if model.advance_fn != nil do
-        model.advance_fn.(model.model_state, committed_tokens)
+        unwrap_state_alloc(model.advance_fn.(model.model_state, committed_tokens))
       else
-        Enum.reduce(committed_tokens, model.model_state, fn tok, ms ->
-          {_out, ms_next} = model.step_fn.(ms, tok)
-          ms_next
+        Enum.reduce(committed_tokens, {model.model_state, 0}, fn tok, {ms, alloc} ->
+          {_out, ms_next, step_alloc} = invoke_step_fn(model.step_fn, ms, tok)
+          {ms_next, alloc + step_alloc}
         end)
       end
 
-    {:ok, %{model | model_state: next_ms, pending: nil}}
+    {:ok, %{model | model_state: next_ms, last_alloc_delta: adv_alloc, pending: nil}}
   end
 
   @impl true
-  def fork(%__MODULE__{fork_fn: nil} = model), do: {:ok, model}
+  def fork(%__MODULE__{fork_fn: nil, snapshot_fn: nil} = model), do: {:ok, model}
+
+  def fork(%__MODULE__{fork_fn: nil, snapshot_fn: snap_fn, restore_fn: rest_fn} = model) do
+    forked_ms = rest_fn.(model.model_state, snap_fn.(model.model_state))
+    {:ok, %{model | model_state: forked_ms}}
+  end
 
   def fork(%__MODULE__{fork_fn: fork_fn} = model) do
     forked_ms = fork_fn.(model.model_state)
@@ -588,13 +721,95 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
           nil
 
         %{tree: tree, node_states: ns} ->
-          %{tree: tree, node_states: Map.new(ns, fn {k, v} -> {k, fork_fn.(v)} end)}
+          # When snapshot_fn/restore_fn is active, node_states hold immutable branch
+          # snapshots that do not require deep-forking.
+          if model.snapshot_fn != nil do
+            %{tree: tree, node_states: ns}
+          else
+            %{tree: tree, node_states: Map.new(ns, fn {k, v} -> {k, fork_fn.(v)} end)}
+          end
       end
 
     {:ok, %{model | model_state: forked_ms, pending: forked_pending}}
   end
 
+  @impl true
+  def release(%__MODULE__{release_fn: nil}), do: :ok
+
+  def release(%__MODULE__{release_fn: release_fn} = model) do
+    case model.pending do
+      %{node_states: ns} ->
+        Enum.each(ns, fn {_k, v} -> safe_release(release_fn, v) end)
+
+      nil ->
+        :ok
+    end
+
+    safe_release(release_fn, model.model_state)
+    :ok
+  end
+
   ## Private helpers
+
+  defp capture_branch_snapshot(%__MODULE__{snapshot_fn: nil}, state), do: state
+  defp capture_branch_snapshot(%__MODULE__{snapshot_fn: snap_fn}, state), do: snap_fn.(state)
+
+  defp restore_branch_state(%__MODULE__{restore_fn: nil}, state), do: state
+
+  defp restore_branch_state(%__MODULE__{restore_fn: rest_fn, model_state: committed}, snapshot) do
+    rest_fn.(committed, snapshot)
+  end
+
+  defp invoke_step_fn(step_fn, state, token_id) do
+    case step_fn.(state, token_id) do
+      {raw_out, next_state, %{alloc_delta: delta}} when is_integer(delta) ->
+        {raw_out, next_state, delta}
+
+      {raw_out, next_state, meta} when is_map(meta) ->
+        {raw_out, next_state, Map.get(meta, :alloc_delta, 0)}
+
+      {raw_out, next_state} ->
+        {raw_out, next_state, 0}
+    end
+  end
+
+  defp unwrap_state_alloc({:ok, next_state, alloc}) when is_integer(alloc),
+    do: {next_state, alloc}
+
+  defp unwrap_state_alloc(next_state), do: {next_state, 0}
+
+  defp safe_release(release_fn, val) do
+    try do
+      release_fn.(val)
+    catch
+      _, _ -> :ok
+    end
+
+    :ok
+  end
+
+  defp release_cached_path_states(%__MODULE__{release_fn: nil}, _acc), do: :ok
+  defp release_cached_path_states(_model, nil), do: :ok
+
+  defp release_cached_path_states(%__MODULE__{release_fn: release_fn}, %{path_states: ps}) do
+    Enum.each(ps, fn {path, st} ->
+      if path != [], do: safe_release(release_fn, st)
+    end)
+
+    :ok
+  end
+
+  defp release_pending_states(%__MODULE__{release_fn: nil}, _ns, _accept_path), do: :ok
+
+  defp release_pending_states(%__MODULE__{release_fn: release_fn}, node_states, accept_path) do
+    keep_idx = List.last(accept_path)
+
+    Enum.each(node_states, fn {idx, st} ->
+      if idx != keep_idx, do: safe_release(release_fn, st)
+    end)
+
+    :ok
+  end
 
   defp resolve_committed_state(model, node_states, accept_path, accepted_tokens) do
     # Walk from the deepest node in accept_path backwards to find the last cached state,
@@ -609,74 +824,144 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
       |> Enum.reverse()
       |> Enum.find_value({0, model.model_state}, fn {{node_idx, _tok}, pos} ->
         case Map.fetch(node_states, node_idx) do
-          {:ok, st} -> {pos + 1, st}
+          {:ok, st} -> {pos + 1, restore_branch_state(model, st)}
           :error -> nil
         end
       end)
 
     if start_pos >= total do
-      base_state
+      {base_state, 0}
     else
       pairs
       |> Enum.drop(start_pos)
-      |> Enum.reduce(base_state, fn {_node_idx, tok}, ms ->
-        {_out, ms_next} = model.step_fn.(ms, tok)
-        ms_next
+      |> Enum.reduce({base_state, 0}, fn {_node_idx, tok}, {ms, alloc} ->
+        {_out, ms_next, step_alloc} = invoke_step_fn(model.step_fn, ms, tok)
+        {ms_next, alloc + step_alloc}
       end)
     end
   end
 
-  defp eval_step(model, parent_state, token_id, temperature, top_k) do
-    {raw_out, next_state} = model.step_fn.(parent_state, token_id)
+  defp eval_branch_step(model, parent_entry, token_id, temperature, top_k) do
+    branch_input = restore_branch_state(model, parent_entry)
+    {raw_out, stepped_state, step_alloc} = invoke_step_fn(model.step_fn, branch_input, token_id)
+    next_entry = capture_branch_snapshot(model, stepped_state)
+    dist_len = expected_dist_len(model)
 
     sparse_top_k =
       case raw_out do
+        {:top_k_probs, %Nx.Tensor{} = idx_t, %Nx.Tensor{} = val_t} ->
+          zip_top_k_tensors!(idx_t, val_t)
+          |> normalize_sparse_top_k_probs!(model.shortlist, dist_len, top_k)
+
+        {:top_k_logits, %Nx.Tensor{} = idx_t, %Nx.Tensor{} = val_t} ->
+          zip_top_k_tensors!(idx_t, val_t)
+          |> normalize_sparse_top_k_logits!(model.shortlist, dist_len, temperature, top_k)
+
         {:top_k_probs, pairs} ->
-          normalize_sparse_top_k_probs!(pairs, model.shortlist, top_k)
+          normalize_sparse_top_k_probs!(pairs, model.shortlist, dist_len, top_k)
 
         {:top_k_logits, pairs} ->
-          normalize_sparse_top_k_logits!(pairs, model.shortlist, temperature, top_k)
+          normalize_sparse_top_k_logits!(pairs, model.shortlist, dist_len, temperature, top_k)
 
         {:probs, vals} ->
           vals
-          |> normalize_prob_vec!(expected_dist_len(model))
+          |> normalize_prob_vec!(dist_len)
           |> extract_top_k_full(model.shortlist, top_k)
 
         {:logits, vals} ->
           vals
-          |> softmax_vec!(expected_dist_len(model), temperature)
+          |> softmax_vec!(dist_len, temperature)
           |> extract_top_k_full(model.shortlist, top_k)
 
         other ->
           logits_vec = if model.lm_head != nil, do: project_hidden(other, model), else: other
 
           logits_vec
-          |> softmax_vec!(expected_dist_len(model), temperature)
+          |> softmax_vec!(dist_len, temperature)
           |> extract_top_k_full(model.shortlist, top_k)
       end
 
-    {sparse_top_k, next_state}
+    {sparse_top_k, next_entry, step_alloc}
   end
 
-  defp normalize_sparse_top_k_probs!(pairs, shortlist, top_k) when is_list(pairs) do
-    pairs
-    |> Enum.filter(fn {_id, p} -> is_number(p) and p > 0.0 end)
-    |> Enum.sort_by(fn {id, p} -> {p * 1.0, -id} end, :desc)
-    |> Enum.take(top_k)
-    |> Enum.map(fn {id, p} ->
-      full_tok = if shortlist != nil, do: Shortlist.to_full_id(shortlist, id), else: id
-      {full_tok, p * 1.0}
-    end)
+  defp zip_top_k_tensors!(%Nx.Tensor{type: {ik, _}} = idx_t, %Nx.Tensor{type: {vk, _}} = val_t)
+       when ik in [:s, :u] and vk in [:f, :bf] do
+    idxs = idx_t |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.to_flat_list()
+    vals = val_t |> Nx.backend_copy(Nx.BinaryBackend) |> Nx.as_type(:f32) |> Nx.to_flat_list()
+
+    if length(idxs) != length(vals) do
+      raise ArgumentError,
+            "NeuralDrafter.Model top_k tensor length mismatch: #{length(idxs)} indices vs #{length(vals)} values"
+    end
+
+    Enum.zip(idxs, vals)
   end
 
-  defp normalize_sparse_top_k_logits!(pairs, shortlist, temperature, top_k) when is_list(pairs) do
+  defp zip_top_k_tensors!(idx_t, val_t) do
+    raise ArgumentError,
+          "NeuralDrafter.Model top_k tensors must be (integer indices, float values), got #{inspect(idx_t.type)} and #{inspect(val_t.type)}"
+  end
+
+  defp normalize_sparse_top_k_probs!(pairs, shortlist, dist_len, top_k) when is_list(pairs) do
     if pairs == [] do
       []
     else
-      scaled = Enum.map(pairs, fn {id, v} -> {id, v * 1.0 / temperature} end)
+      {validated_rev, sum} =
+        Enum.reduce(pairs, {[], 0.0}, fn
+          {id, p}, {acc, s} ->
+            validate_dist_id!(id, dist_len, "top_k_probs")
+
+            unless is_number(p) and p >= 0.0 do
+              raise ArgumentError,
+                    "NeuralDrafter.Model top_k_probs requires finite non-negative probabilities, got #{inspect(p)} for id #{id}"
+            end
+
+            f = p * 1.0
+            if f > 0.0, do: {[{id, f} | acc], s + f}, else: {acc, s}
+
+          other, _acc ->
+            raise ArgumentError,
+                  "NeuralDrafter.Model top_k_probs entries must be {id, prob}, got #{inspect(other)}"
+        end)
+
+      if sum <= 0.0 do
+        raise ArgumentError,
+              "NeuralDrafter.Model top_k_probs must contain positive probability mass"
+      end
+
+      validated_rev
+      |> Enum.sort_by(fn {id, p} -> {p, -id} end, :desc)
+      |> Enum.take(top_k)
+      |> Enum.map(fn {id, p} ->
+        full_tok = if shortlist != nil, do: Shortlist.to_full_id(shortlist, id), else: id
+        {full_tok, p}
+      end)
+    end
+  end
+
+  defp normalize_sparse_top_k_logits!(pairs, shortlist, dist_len, temperature, top_k)
+       when is_list(pairs) do
+    if pairs == [] do
+      []
+    else
+      scaled =
+        Enum.map(pairs, fn
+          {id, v} ->
+            validate_dist_id!(id, dist_len, "top_k_logits")
+            {id, safe_scale_logit!(v, temperature, "top_k_logits")}
+
+          other ->
+            raise ArgumentError,
+                  "NeuralDrafter.Model top_k_logits entries must be {id, logit}, got #{inspect(other)}"
+        end)
+
       max_v = scaled |> Enum.map(&elem(&1, 1)) |> Enum.max()
       exps = Enum.map(scaled, fn {id, v} -> {id, :math.exp(v - max_v)} end)
       sum = exps |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+
+      if not is_number(sum) or sum <= 0.0 do
+        raise ArgumentError, "NeuralDrafter.Model top_k_logits produced non-positive softmax sum"
+      end
 
       exps
       |> Enum.map(fn {id, e} -> {id, e / sum} end)
@@ -686,6 +971,32 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
         full_tok = if shortlist != nil, do: Shortlist.to_full_id(shortlist, id), else: id
         {full_tok, p}
       end)
+    end
+  end
+
+  defp validate_dist_id!(id, dist_len, label) do
+    unless is_integer(id) and id >= 0 and id < dist_len do
+      raise ArgumentError,
+            "NeuralDrafter.Model #{label} token id #{inspect(id)} out of range 0..#{dist_len - 1}"
+    end
+
+    :ok
+  end
+
+  defp safe_scale_logit!(v, temperature, label) do
+    unless is_number(v) do
+      raise ArgumentError,
+            "NeuralDrafter.Model #{label} requires finite numeric logits, got #{inspect(v)}"
+    end
+
+    try do
+      scaled = v * 1.0 / temperature
+      _ = scaled - scaled
+      scaled
+    rescue
+      ArithmeticError ->
+        raise ArgumentError,
+              "NeuralDrafter.Model #{label} logit #{inspect(v)} overflowed scaling by temperature #{temperature}"
     end
   end
 
@@ -744,34 +1055,34 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
       )
       |> Enum.take(max(branches, 1))
 
-    {scored_rev, final_node_states} =
-      Enum.reduce(candidates, {[], node_states}, fn leaf_idx, {acc, ns} ->
+    {scored_rev, final_node_states, total_alloc} =
+      Enum.reduce(candidates, {[], node_states, 0}, fn leaf_idx, {acc, ns, alloc_acc} ->
         accept_path = VerifyTree.ancestors(tree, leaf_idx)
         leaf_mass = Map.fetch!(masses, leaf_idx)
 
-        {leaf_top_k, ns_next} =
+        {leaf_top_k, ns_next, step_alloc} =
           case Map.fetch(ns, leaf_idx) do
             {:ok, _st} ->
               path = Map.fetch!(idx_to_path, leaf_idx)
 
               case Map.fetch(path_top_k, path) do
                 {:ok, tk} ->
-                  {tk, ns}
+                  {tk, ns, 0}
 
                 :error ->
                   parent_idx = Enum.at(tree.parents, leaf_idx)
                   parent_st = Map.fetch!(ns, parent_idx)
                   tok = Enum.at(tree.tokens, leaf_idx)
-                  {tk, st} = eval_step(model, parent_st, tok, temperature, top_k)
-                  {tk, Map.put(ns, leaf_idx, st)}
+                  {tk, st, da} = eval_branch_step(model, parent_st, tok, temperature, top_k)
+                  {tk, Map.put(ns, leaf_idx, st), da}
               end
 
             :error ->
               parent_idx = Enum.at(tree.parents, leaf_idx)
               parent_st = Map.fetch!(ns, parent_idx)
               tok = Enum.at(tree.tokens, leaf_idx)
-              {tk, st} = eval_step(model, parent_st, tok, temperature, top_k)
-              {tk, Map.put(ns, leaf_idx, st)}
+              {tk, st, da} = eval_branch_step(model, parent_st, tok, temperature, top_k)
+              {tk, Map.put(ns, leaf_idx, st), da}
           end
 
         new_entries =
@@ -781,7 +1092,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
             {leaf_mass * p_bonus, accept_path, bonus_tok}
           end)
 
-        {new_entries ++ acc, ns_next}
+        {new_entries ++ acc, ns_next, alloc_acc + step_alloc}
       end)
 
     continuations =
@@ -791,7 +1102,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
       |> Enum.uniq()
       |> Enum.take(branches)
 
-    {continuations, final_node_states}
+    {continuations, final_node_states, total_alloc}
   end
 
   defp compute_tree_masses(%VerifyTree{size: size} = tree, idx_to_path, path_top_k) do
@@ -848,10 +1159,15 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
 
   defp softmax_vec!(vec, expected_len, temperature) do
     raw = to_flat_floats!(vec, expected_len)
-    scaled = Enum.map(raw, &(&1 / temperature))
+    scaled = Enum.map(raw, &safe_scale_logit!(&1, temperature, "logits"))
     max_v = Enum.max(scaled)
     exps = Enum.map(scaled, &:math.exp(&1 - max_v))
     sum = Enum.sum(exps)
+
+    if not is_number(sum) or sum <= 0.0 do
+      raise ArgumentError, "NeuralDrafter.Model logits produced non-positive softmax sum"
+    end
+
     Enum.map(exps, &(&1 / sum))
   end
 
@@ -867,7 +1183,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
         acc + v
       end)
 
-    if sum <= 0.0 do
+    if not is_number(sum) or sum <= 0.0 do
       raise ArgumentError, "NeuralDrafter.Model probabilities must have positive sum"
     end
 
@@ -886,7 +1202,14 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
             "NeuralDrafter.Model expected distribution length #{expected_len}, got #{length(list)}"
     end
 
-    list
+    Enum.map(list, fn v ->
+      unless is_number(v) do
+        raise ArgumentError,
+              "NeuralDrafter.Model expected finite numeric tensor entries, got #{inspect(v)}"
+      end
+
+      v * 1.0
+    end)
   end
 
   defp to_flat_floats!(list, expected_len) when is_list(list) do
@@ -897,11 +1220,17 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
 
     Enum.map(list, fn v ->
       unless is_number(v) do
-        raise ArgumentError, "NeuralDrafter.Model expected numeric entries, got #{inspect(v)}"
+        raise ArgumentError,
+              "NeuralDrafter.Model expected finite numeric entries, got #{inspect(v)}"
       end
 
       v * 1.0
     end)
+  end
+
+  defp to_flat_floats!(other, _expected_len) do
+    raise ArgumentError,
+          "NeuralDrafter.Model expected distribution list or Nx.Tensor, got #{inspect(other)}"
   end
 
   defp resolve_vocab_size!(v, _lm_head, _shortlist) when is_integer(v) and v >= 1, do: v

@@ -364,6 +364,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.SpeculativeTarget do
         engine.model.lm_head
       )
 
+    {:ok, mv_launch_end} = GPU.memory_info()
+
     %{
       engine: engine,
       sp: sp,
@@ -376,7 +378,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.SpeculativeTarget do
       caches_ver: caches_ver,
       tapes_ver: tapes_ver,
       target_toks_gpu: target_toks_gpu,
-      mv0_alloc_seq: mv0.alloc_seq
+      launch_alloc_delta: mv_launch_end.alloc_seq - mv0.alloc_seq
     }
   end
 
@@ -385,12 +387,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.SpeculativeTarget do
   handle.
   """
   def await_speculative_verify(%{target_toks_gpu: target_toks_gpu, tree: tree} = pending) do
+    {:ok, ma0} = GPU.memory_info()
     target_next_tokens = BufferChecks.read_tensor_flat_list_unpinned!(target_toks_gpu)
-    {:ok, mv1} = GPU.memory_info()
+    {:ok, ma1} = GPU.memory_info()
 
     %{
       next_tokens: Enum.take(target_next_tokens, tree.size),
-      alloc_delta: mv1.alloc_seq - pending.mv0_alloc_seq
+      alloc_delta: pending.launch_alloc_delta + (ma1.alloc_seq - ma0.alloc_seq)
     }
   end
 

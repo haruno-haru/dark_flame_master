@@ -182,7 +182,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   `metal4_native: true, gpu_jit: :auto, sync: false`.
   """
   def compile_engine(model, max_seq, opts \\ []),
-    do: Schedule.compile_engine(model, max_seq, Keyword.put_new(opts, :kernels, kernel_entrypoints()))
+    do:
+      Schedule.compile_engine(
+        model,
+        max_seq,
+        Keyword.put_new(opts, :kernels, kernel_entrypoints())
+      )
 
   @doc """
   Compiles (or retrieves from `engine.prefill_cache`) static-`seq` prefill functions for `seq`.
@@ -266,7 +271,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   Qwen4 templates, returning kernel-ID and donation summaries.
   """
   def audit_plans!(model, max_seq, opts \\ []),
-    do: Schedule.audit_plans!(model, max_seq, Keyword.put_new(opts, :kernels, kernel_entrypoints()))
+    do:
+      Schedule.audit_plans!(model, max_seq, Keyword.put_new(opts, :kernels, kernel_entrypoints()))
 
   defp kernel_entrypoints do
     %{
@@ -2329,7 +2335,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     layer_alloc_delta = m1.alloc_seq - m0.alloc_seq
 
     next_tok = engine.lm_dec_fn.(h_final, engine.model.final_hc, engine.model.lm_head)
-    {next_tok, Map.merge(new_caches, %{pos: pos_int + 1, max_seq: engine.max_seq}), layer_alloc_delta}
+
+    {next_tok, Map.merge(new_caches, %{pos: pos_int + 1, max_seq: engine.max_seq}),
+     layer_alloc_delta}
   end
 
   defp validate_token_gpu!(
@@ -2747,6 +2755,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
              if(st.proposed_depth > 0, do: st.accepted_drafts / st.proposed_depth, else: 0.0),
            ms_per_step: decode_ms / max(total_steps, 1),
            spec_layer_alloc_delta: st.alloc_delta_total,
+           target_alloc_delta: st.target_alloc_delta_total,
+           drafter_alloc_delta: st.drafter_alloc_delta_total,
+           target_verify_ms: st.verify_ms_total,
+           target_launch_ms: st.target_launch_ms_total,
+           target_await_ms: st.target_await_ms_total,
+           target_commit_ms: st.commit_ms_total,
+           drafter_ms: st.draft_ms_total + st.draft_ahead_ms_total + st.drafter_commit_ms_total,
            draft_ahead_attempts: st.draft_ahead_attempts,
            draft_ahead_hits: st.draft_ahead_hits,
            draft_ahead_misses: st.draft_ahead_misses,
