@@ -765,6 +765,14 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_gdn_scan_bf16, do: @k_gdn_scan_bf16
   @k_gdn_scan_f16 343
   defmacro k_gdn_scan_f16, do: @k_gdn_scan_f16
+  @k_qmm_w4g64_nax_gmix_bf16 344
+  defmacro k_qmm_w4g64_nax_gmix_bf16, do: @k_qmm_w4g64_nax_gmix_bf16
+  @k_qmm_w4g64_nax_gmix_f16 345
+  defmacro k_qmm_w4g64_nax_gmix_f16, do: @k_qmm_w4g64_nax_gmix_f16
+  @k_qmm_w8g64_nax_gmix_bf16 346
+  defmacro k_qmm_w8g64_nax_gmix_bf16, do: @k_qmm_w8g64_nax_gmix_bf16
+  @k_qmm_w8g64_nax_gmix_f16 347
+  defmacro k_qmm_w8g64_nax_gmix_f16, do: @k_qmm_w8g64_nax_gmix_f16
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>

@@ -376,6 +376,101 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
     end
   end
 
+  def encode_op({:qmm_nax_gmix, s}, ctx) do
+    m = eval_dim(s.m, ctx.dims)
+    d = eval_dim(s.d, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    g = eval_dim(s.g, ctx.dims)
+
+    cond do
+      m <= 0 or d <= 0 or k <= 0 or g <= 0 ->
+        []
+
+      m == 1 and s.bits == 4 and k <= 256 and g <= 8 ->
+        encode_op(
+          {:qmm_shortk8_gmix,
+           %{
+             type: s.type,
+             x_id: s.x_id,
+             x_off: 0,
+             w_id: s.w_id,
+             s_id: s.s_id,
+             b_id: s.b_id,
+             aux_id: s.aux_id,
+             out_id: s.out_id,
+             n_out: d,
+             k: k,
+             g: g,
+             has_bias?: s.has_bias?,
+             pro_silu?: false,
+             pro_div_bits: 0,
+             out_mean?: s.out_mean?,
+             round_inter?: s.round_inter?
+           }},
+          ctx
+        )
+
+      true ->
+        if not ctx.staged_w4_ok? or s.bits not in [4, 8] or k < 64 or rem(k, 64) != 0 or g > 8 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        _ = i32_nonneg!(m)
+        _ = i32_nonneg!(d)
+        _ = i32_nonneg!(k)
+        _ = i32_nonneg!(g * d)
+
+        x_arg = resolve_buf(s.x_id, arg_read(), ctx)
+        w_arg = resolve_buf(s.w_id, arg_read(), ctx)
+
+        if rem(arg_offset(x_arg), 8) != 0 or rem(arg_offset(w_arg), 16) != 0 do
+          throw(:metal4_encode_unsupported)
+        end
+
+        kid =
+          case {s.bits, s.type} do
+            {4, {:bf, 16}} -> k_qmm_w4g64_nax_gmix_bf16()
+            {4, {:f, 16}} -> k_qmm_w4g64_nax_gmix_f16()
+            {8, {:bf, 16}} -> k_qmm_w8g64_nax_gmix_bf16()
+            {8, {:f, 16}} -> k_qmm_w8g64_nax_gmix_f16()
+          end
+
+        flags = bit(s.round_inter?, 0) ||| bit(s.out_mean?, 1)
+        out_div_u32 = if s.out_mean?, do: f32_bits(g * 1.0), else: 0
+        gx = ceil_div(d, 64)
+        gy = ceil_div(m, 32)
+
+        args = [
+          x_arg,
+          w_arg,
+          resolve_buf(s.s_id, arg_read(), ctx),
+          if(s.has_bias?, do: resolve_buf(s.b_id, arg_read(), ctx), else: null_arg()),
+          resolve_buf(s.aux_id, arg_read(), ctx),
+          resolve_buf(s.out_id, arg_write(), ctx)
+        ]
+
+        params =
+          <<u32!(m)::unsigned-little-32, u32!(d)::unsigned-little-32, u32!(k)::unsigned-little-32,
+            u32!(g)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
+            u32!(flags)::unsigned-little-32, out_div_u32::unsigned-little-32,
+            0::unsigned-little-32>>
+
+        [
+          pack_cmd(
+            kid,
+            no_inplace(),
+            no_alias(),
+            no_alias(),
+            0,
+            {gx, gy, 1},
+            {128, 1, 1},
+            args,
+            params
+          )
+        ]
+    end
+  end
+
   def encode_op({:qmm_mxfp4, s}, ctx) do
     m = eval_dim(s.m, ctx.dims)
     n = eval_dim(s.n, ctx.dims)

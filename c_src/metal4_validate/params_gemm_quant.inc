@@ -907,6 +907,63 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             out_write_bytes[5] = out_req;
             break;
         }
+        case M4_FAM_QMM_NAX_GMIX: {
+            M4QmmNaxGmixParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (tg_total != 128u || p.M == 0u || p.D == 0u || p.K < 64u ||
+                (p.K % 64u) != 0u || p.G == 0u || p.G > 8u ||
+                p.has_bias > 1u || (p.flags & ~3u) != 0u || p.pad0 != 0u ||
+                p.M > (uint32_t)INT32_MAX || p.D > (uint32_t)INT32_MAX ||
+                p.K > (uint32_t)INT32_MAX) {
+                return DFM_M4_E_BOUNDS;
+            }
+            int is_f16 = (kid == DFM_M4_K_QMM_W4G64_NAX_GMIX_F16 ||
+                          kid == DFM_M4_K_QMM_W8G64_NAX_GMIX_F16);
+            if ((p.flags & 2u) != 0u) {
+                if (is_f16 ? !dfm_m4_f32_is_pos_normal_f16(p.out_div_bits)
+                           : !dfm_m4_f32_is_pos_finite(p.out_div_bits)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            } else if (p.out_div_bits != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t tiles_d = dfm_m4_ceil_div_u64(p.D, 64u);
+            uint64_t tiles_m = dfm_m4_ceil_div_u64(p.M, 32u);
+            uint64_t prod_tiles = 0u, w_rows = 0u;
+            if (!dfm_m4_mul_u64(tiles_m, tiles_d, &prod_tiles) ||
+                prod_tiles > UINT32_MAX || tiles_m > UINT32_MAX / 8u ||
+                cmd->grid[0] != tiles_d || cmd->grid[1] != tiles_m || cmd->grid[2] != 1u ||
+                !dfm_m4_mul_u64(p.G, p.D, &w_rows) || w_rows > (uint64_t)INT32_MAX) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t k_words = ((uint64_t)p.K * (uint64_t)meta->aux0) / 32u;
+            uint64_t x_req = 0u, w_req = 0u, s_req = 0u, aux_req = 0u, out_req = 0u;
+            if (!dfm_m4_mul3_u64(p.M, p.K, eb, &x_req) ||
+                !dfm_m4_mul3_u64(w_rows, k_words, 4u, &w_req) ||
+                !dfm_m4_mul3_u64(w_rows, p.K / 64u, eb, &s_req) ||
+                !dfm_m4_mul3_u64(p.M, w_rows, eb, &aux_req) ||
+                !dfm_m4_mul3_u64(p.M, p.D, eb, &out_req) ||
+                !dfm_m4_need_buf(&rargs[0], x_req, 8u) ||
+                !dfm_m4_need_buf(&rargs[1], w_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[2], s_req, eb) ||
+                !dfm_m4_need_buf(&rargs[4], aux_req, eb) ||
+                !dfm_m4_need_buf(&rargs[5], out_req, eb)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 4));
+            out_read_bytes[0] = x_req;
+            out_read_bytes[1] = w_req;
+            out_read_bytes[2] = s_req;
+            out_read_bytes[4] = aux_req;
+            if (p.has_bias) {
+                if (!dfm_m4_need_buf(&rargs[3], s_req, eb)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 3);
+                out_read_bytes[3] = s_req;
+            }
+            full_wmask |= (uint16_t)(1u << 5);
+            out_write_bytes[5] = out_req;
+            break;
+        }
         case M4_FAM_QMM_W4_STAGED64_PART: {
             M4QmmParams p;
             memcpy(&p, cmd->params, sizeof(p));

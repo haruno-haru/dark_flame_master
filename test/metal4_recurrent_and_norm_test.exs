@@ -1072,6 +1072,130 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
     end
 
     @tag :gpu
+    test "fused prefill W4/W8 g64 NAX + gated group mix fires 344..347 and matches unfused parity" do
+      if metal4_enabled?() do
+        {:ok, _} = GPU.context()
+        staged_ok? = Map.get(GPU.metal4_bridge_info(), :staged_w4_ok, false)
+
+        if staged_ok? do
+          for {bits, type, expected_kid} <- [
+                {4, {:bf, 16}, 344},
+                {4, {:f, 16}, 345},
+                {8, {:bf, 16}, 346},
+                {8, {:f, 16}, 347}
+              ],
+              {m, d, k, g, mode, reduce, round_inter?} <- [
+                {16, 64, 64, 4, :affine, :mean, true},
+                {17, 65, 64, 4, :affine, :mean, true},
+                {65, 131, 128, 2, :symmetric, :sum, false},
+                {131, 128, 256, 4, :affine, :mean, true}
+              ] do
+            x_h = aperiodic_tensor({1, m, k}, type, 1240 + m + bits, 0.4)
+            aux_h = aperiodic_tensor({1, m, g * d}, type, 1241 + d + bits, 0.5)
+            w_h = aperiodic_tensor({g * d, k}, type, 1242 + k + bits, 0.25)
+            qw_h = Quantization.quantize(w_h, bits: bits, group_size: 64, mode: mode)
+
+            fun = fn xv, qwv, auxv ->
+              NN.gated_group_mix(Quantization.matmul(xv, qwv), auxv, g,
+                reduce: reduce,
+                round_intermediate: round_inter?
+              )
+            end
+
+            t_list = tmpls([x_h, qw_h, aux_h])
+            {graph, _} = Dynamic.build_graph(fun, t_list, device: :gpu)
+            {:ok, plan} = Metal4Plan.compile(graph)
+            {:ok, bin, scr} = Metal4Plan.encode(plan, {})
+
+            <<_::binary-size(8), ncmd::unsigned-little-32, _::binary-size(12), cmds::binary>> =
+              bin
+
+            assert ncmd == 1
+            assert scr == 0
+
+            assert for(<<kid::unsigned-little-16, _::binary-size(502) <- cmds>>, do: kid) == [
+                     expected_kid
+                   ]
+
+            {:ok, unfused_plan} = Metal4Plan.compile(graph, staged_w4_ok: false)
+            {:ok, ubin, _} = Metal4Plan.encode(unfused_plan, {})
+            <<_::binary-size(8), uncmd::unsigned-little-32, _::binary-size(12), _::binary>> = ubin
+            assert uncmd == 2
+
+            c = compile_m4(fun, t_list)
+            got = c.(to_gpu(x_h), transfer_qw(qw_h), to_gpu(aux_h))
+            ref = fun.(x_h, qw_h, aux_h)
+            assert_allclose(got, ref, type)
+          end
+
+          # Dynamic M across decode (M=1), tree-verify (M=12), unaligned (M=17, 65), and prefill (M=128)
+          for {bits, type} <- [{4, {:bf, 16}}, {4, {:f, 16}}, {8, {:bf, 16}}] do
+            g = 4
+            d = 67
+            k = 64
+            w_h = aperiodic_tensor({g * d, k}, type, 1270 + bits, 0.25)
+            qw_h = Quantization.quantize(w_h, bits: bits, group_size: 64, mode: :affine)
+            qw_g = transfer_qw(qw_h)
+
+            dyn_fn =
+              jit_m4(
+                fn xv, qwv, auxv ->
+                  NN.gated_group_mix(Quantization.matmul(xv, qwv), auxv, g,
+                    reduce: :mean,
+                    round_intermediate: true
+                  )
+                end,
+                dynamic: [{0, 1, :m}, {2, 1, :m}]
+              )
+
+            for m <- [1, 12, 16, 17, 65, 128] do
+              x_h = aperiodic_tensor({1, m, k}, type, 1280 + m, 0.4)
+              aux_h = aperiodic_tensor({1, m, g * d}, type, 1290 + m, 0.5)
+
+              ref =
+                NN.gated_group_mix(Quantization.matmul(x_h, qw_h), aux_h, g,
+                  reduce: :mean,
+                  round_intermediate: true
+                )
+
+              got = dyn_fn.(to_gpu(x_h), qw_g, to_gpu(aux_h))
+              assert_allclose(got, ref, type)
+            end
+          end
+
+          # Extreme F16 scale triggering F32 overflow fallback path cleanly
+          for bits <- [4, 8] do
+            m = 17
+            d = 64
+            k = 64
+            g = 4
+            x_h = aperiodic_tensor({1, m, k}, {:f, 16}, 1310 + bits, 0.01)
+            aux_h = aperiodic_tensor({1, m, g * d}, {:f, 16}, 1311 + bits, 0.5)
+            w_h = aperiodic_tensor({g * d, k}, {:f, 16}, 1312 + bits, 50.0)
+            qw0 = Quantization.quantize(w_h, bits: bits, group_size: 64, mode: :affine)
+            big_s = Nx.broadcast(Nx.tensor(5000.0, type: {:f, 16}), Nx.shape(qw0.scales))
+            qw_h = %{qw0 | scales: big_s}
+
+            fun = fn xv, qwv, auxv ->
+              NN.gated_group_mix(Quantization.matmul(xv, qwv), auxv, g,
+                reduce: :mean,
+                round_intermediate: true
+              )
+            end
+
+            c = compile_m4(fun, tmpls([x_h, qw_h, aux_h]))
+
+            assert_allclose(
+              c.(to_gpu(x_h), transfer_qw(qw_h), to_gpu(aux_h)),
+              fun.(x_h, qw_h, aux_h),
+              {:f, 16}
+            )
+          end
+        end
+      end
+    end
+
+    @tag :gpu
     test "staged64 arbitrary N and Split-K W4 NAX partial + reduce match reference" do
       if metal4_enabled?() do
         {:ok, _} = GPU.context()

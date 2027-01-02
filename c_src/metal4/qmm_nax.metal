@@ -1574,3 +1574,527 @@ kernel void dfm_m4_qmm_w4_nax_staged64_part_##SFX(                              
 
 DEFINE_QMM_STAGED64_PART(bf16, bfloat)
 DEFINE_QMM_STAGED64_PART(f16,  half)
+
+/* =========================================================================
+ * Fused Prefill 0-SMEM Register-Decode W4/W8 g64 NAX + Sigmoid-Gated Group Mix
+ * ========================================================================= */
+
+template <typename T>
+__attribute__((always_inline)) static vec<T, 4> dfm_unpack_w8_subnorm(
+    uint u,
+    float sc24,
+    float bi_eff
+) {
+    ushort4 b = ushort4(u & 0xFFu, (u >> 8) & 0xFFu, (u >> 16) & 0xFFu, u >> 24);
+    float4 q = float4(as_type<half4>(b));
+    return vec<T, 4>(fma(q, sc24, bi_eff));
+}
+
+template <typename T>
+__attribute__((always_inline)) static bool dfm_w8_g64_lane_ovf(
+    bool active,
+    T sc_t,
+    T bi_t,
+    bool has_bias
+) {
+    constexpr float k_max_fin = is_same_v<T, half> ? 65504.0f : 3.38953139e38f;
+    float sc_f = float(sc_t);
+    float bi_f = has_bias ? float(bi_t) : 0.0f;
+    return active && !(fabs(sc_f) * 255.0f + fabs(bi_f) <= k_max_fin && fabs(sc_f) <= 1e30f);
+}
+
+template <typename T>
+__attribute__((always_inline)) static void dfm_transpose_sb_4rows_g64_v(
+    T sc_t,
+    T bi_t,
+    bool has_bias,
+    float sym_off,
+    uint lid,
+    thread float4 &sc24,
+    thread float4 &bi_eff
+) {
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+    uint sb = uint(as_type<ushort>(sc_t)) | (uint(as_type<ushort>(bi_t)) << 16);
+    uint sb_p1 = simd_shuffle_xor(sb, 1);
+    uint sb_e = b0 ? sb_p1 : sb;
+    uint sb_o = b0 ? sb : sb_p1;
+    uint sb_e2 = simd_shuffle_xor(sb_e, 8);
+    uint sb_o2 = simd_shuffle_xor(sb_o, 8);
+    uint s0 = b3 ? sb_e2 : sb_e;
+    uint s1 = b3 ? sb_o2 : sb_o;
+    uint s2 = b3 ? sb_e : sb_e2;
+    uint s3 = b3 ? sb_o : sb_o2;
+
+    float sr0 = float(as_type<T>(ushort(s0 & 0xFFFFu)));
+    float sr1 = float(as_type<T>(ushort(s1 & 0xFFFFu)));
+    float sr2 = float(as_type<T>(ushort(s2 & 0xFFFFu)));
+    float sr3 = float(as_type<T>(ushort(s3 & 0xFFFFu)));
+    sc24 = float4(sr0, sr1, sr2, sr3) * 0x1p24f;
+    bi_eff = has_bias
+        ? float4(
+            float(as_type<T>(ushort(s0 >> 16))),
+            float(as_type<T>(ushort(s1 >> 16))),
+            float(as_type<T>(ushort(s2 >> 16))),
+            float(as_type<T>(ushort(s3 >> 16)))
+          )
+        : (float4(sr0, sr1, sr2, sr3) * sym_off);
+}
+
+template <typename T>
+__attribute__((always_inline)) static void dfm_transpose_w4_32x64_regs_v(
+    uint4 w0,
+    uint4 w1,
+    T sc_t,
+    T bi_t,
+    bool has_bias,
+    uint lid,
+    thread uint2 &rp0,
+    thread uint2 &rp1,
+    thread uint2 &rp2,
+    thread uint2 &rp3,
+    thread float4 &sc24,
+    thread float4 &bi_eff
+) {
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+    dfm_transpose_sb_4rows_g64_v<T>(sc_t, bi_t, has_bias, -8.0f, lid, sc24, bi_eff);
+
+    uint4 ev = uint4(w0.x, w0.z, w1.x, w1.z);
+    uint4 od = uint4(w0.y, w0.w, w1.y, w1.w);
+    uint4 send8 = b3 ? ev : od;
+    uint4 keep8 = b3 ? od : ev;
+    uint4 recv8 = uint4(
+        simd_shuffle_xor(send8.x, 8),
+        simd_shuffle_xor(send8.y, 8),
+        simd_shuffle_xor(send8.z, 8),
+        simd_shuffle_xor(send8.w, 8)
+    );
+    uint4 rA = b3 ? recv8 : keep8;
+    uint4 rB = b3 ? keep8 : recv8;
+
+    uint2 loA = uint2((rA.x & 0xFFFFu) | (rA.y << 16), (rA.z & 0xFFFFu) | (rA.w << 16));
+    uint2 hiA = uint2((rA.x >> 16) | (rA.y & 0xFFFF0000u), (rA.z >> 16) | (rA.w & 0xFFFF0000u));
+    uint2 loB = uint2((rB.x & 0xFFFFu) | (rB.y << 16), (rB.z & 0xFFFFu) | (rB.w << 16));
+    uint2 hiB = uint2((rB.x >> 16) | (rB.y & 0xFFFF0000u), (rB.z >> 16) | (rB.w & 0xFFFF0000u));
+
+    uint2 send1A = b0 ? loA : hiA;
+    uint2 send1B = b0 ? loB : hiB;
+    uint2 keep1A = b0 ? hiA : loA;
+    uint2 keep1B = b0 ? hiB : loB;
+    uint2 recv1A = uint2(simd_shuffle_xor(send1A.x, 1), simd_shuffle_xor(send1A.y, 1));
+    uint2 recv1B = uint2(simd_shuffle_xor(send1B.x, 1), simd_shuffle_xor(send1B.y, 1));
+    rp0 = b0 ? recv1A : keep1A;
+    rp1 = b0 ? keep1A : recv1A;
+    rp2 = b0 ? recv1B : keep1B;
+    rp3 = b0 ? keep1B : recv1B;
+}
+
+/*
+ * Transpose a 32x16 W8 sub-tile in registers across 32 lanes (1 uint4 per lane).
+ * Lane lid with fm=(b4,b2,b1), q=(b3<<1)|b0 provides row (fm + 8*q), K=0..15.
+ * Returns uint4(row_fm, row_fm+8, row_fm+16, row_fm+24) at K-quad fn=4*q.
+ */
+__attribute__((always_inline)) static uint4 dfm_transpose_w8_32x16_regs(uint4 w, uint lid) {
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+    uint2 lo = uint2(w.x, w.y);
+    uint2 hi = uint2(w.z, w.w);
+    uint2 send8 = b3 ? lo : hi;
+    uint2 keep8 = b3 ? hi : lo;
+    uint2 recv8 = uint2(simd_shuffle_xor(send8.x, 8), simd_shuffle_xor(send8.y, 8));
+    uint2 rA = b3 ? recv8 : keep8;
+    uint2 rB = b3 ? keep8 : recv8;
+    uint2 send1 = b0 ? uint2(rA.x, rB.x) : uint2(rA.y, rB.y);
+    uint2 keep1 = b0 ? uint2(rA.y, rB.y) : uint2(rA.x, rB.x);
+    uint2 recv1 = uint2(simd_shuffle_xor(send1.x, 1), simd_shuffle_xor(send1.y, 1));
+    uint row0 = b0 ? recv1.x : keep1.x;
+    uint row1 = b0 ? keep1.x : recv1.x;
+    uint row2 = b0 ? recv1.y : keep1.y;
+    uint row3 = b0 ? keep1.y : recv1.y;
+    return uint4(row0, row1, row2, row3);
+}
+
+template <typename T, int BITS>
+__attribute__((noinline)) static void dfm_qmm_gmix_k64_f32_fallback_sg(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    int r0,
+    int r1,
+    bool has_r1,
+    int sd,
+    ulong grp_row_base,
+    uint k0,
+    int D,
+    int K,
+    uint k_words,
+    uint num_groups,
+    bool has_bias,
+    short2 sc,
+    thread float4 &c0_lo,
+    thread float4 &c0_hi,
+    thread float4 &c1_lo,
+    thread float4 &c1_hi
+) {
+    const device T *xr0 = x + ulong(r0) * ulong(K) + ulong(k0);
+    const device T *xr1 = has_r1 ? (x + ulong(r1) * ulong(K) + ulong(k0)) : xr0;
+    ulong g = ulong(k0 >> 6);
+    #pragma clang loop unroll(full)
+    for (short n = 0; n < 2; n++) {
+        int oc_base = sd + int(n) * 16 + int(sc.x);
+        float4 d0 = float4(0.0f);
+        float4 d1 = float4(0.0f);
+        #pragma clang loop unroll(full)
+        for (short c = 0; c < 4; c++) {
+            int col = oc_base + int(c);
+            if (col < D) {
+                ulong w_row_base = grp_row_base + ulong(col);
+                float sc_c = float(scales[w_row_base * ulong(num_groups) + g]);
+                float bi_c = has_bias ? float(biases[w_row_base * ulong(num_groups) + g]) : 0.0f;
+                float a0 = 0.0f;
+                float a1 = 0.0f;
+                if constexpr (BITS == 4) {
+                    float sub_bias = has_bias ? 128.0f : 136.0f;
+                    const device uint *wp_c = w_packed + w_row_base * ulong(k_words) + ulong(k0 >> 3);
+                    for (uint wi = 0u; wi < 8u; wi++) {
+                        uint raw_w = wp_c[wi];
+                        float4 qlo = dfm_unpack_w4_lo4(raw_w, sub_bias);
+                        float4 qhi = dfm_unpack_w4_hi4(raw_w, sub_bias);
+                        float4 wlo = has_bias ? fma(qlo, sc_c, bi_c) : (qlo * sc_c);
+                        float4 whi = has_bias ? fma(qhi, sc_c, bi_c) : (qhi * sc_c);
+                        uint bk = wi * 8u;
+                        float4 x0_lo = float4(float(xr0[bk + 0u]), float(xr0[bk + 1u]), float(xr0[bk + 2u]), float(xr0[bk + 3u]));
+                        float4 x0_hi = float4(float(xr0[bk + 4u]), float(xr0[bk + 5u]), float(xr0[bk + 6u]), float(xr0[bk + 7u]));
+                        a0 += dot(x0_lo, wlo) + dot(x0_hi, whi);
+                        if (has_r1) {
+                            float4 x1_lo = float4(float(xr1[bk + 0u]), float(xr1[bk + 1u]), float(xr1[bk + 2u]), float(xr1[bk + 3u]));
+                            float4 x1_hi = float4(float(xr1[bk + 4u]), float(xr1[bk + 5u]), float(xr1[bk + 6u]), float(xr1[bk + 7u]));
+                            a1 += dot(x1_lo, wlo) + dot(x1_hi, whi);
+                        }
+                    }
+                } else {
+                    float sub_bias = has_bias ? 0.0f : 128.0f;
+                    const device uint *wp_c = w_packed + w_row_base * ulong(k_words) + ulong(k0 >> 2);
+                    for (uint wi = 0u; wi < 16u; wi++) {
+                        float4 q0 = dfm_unpack_w8_4(wp_c[wi], sub_bias);
+                        float4 w0 = has_bias ? fma(q0, sc_c, bi_c) : (q0 * sc_c);
+                        uint bk = wi * 4u;
+                        float4 x0_v = float4(float(xr0[bk + 0u]), float(xr0[bk + 1u]), float(xr0[bk + 2u]), float(xr0[bk + 3u]));
+                        a0 += dot(x0_v, w0);
+                        if (has_r1) {
+                            float4 x1_v = float4(float(xr1[bk + 0u]), float(xr1[bk + 1u]), float(xr1[bk + 2u]), float(xr1[bk + 3u]));
+                            a1 += dot(x1_v, w0);
+                        }
+                    }
+                }
+                d0[c] = a0;
+                if (has_r1) d1[c] = a1;
+            }
+        }
+        if (n == 0) {
+            c0_lo += d0;
+            c0_hi += d1;
+        } else {
+            c1_lo += d0;
+            c1_hi += d1;
+        }
+    }
+}
+
+template <typename T>
+__attribute__((always_inline)) static float4 dfm_gmix_accum4(
+    float4 acc,
+    float4 up_f32,
+    float4 xv,
+    bool round_inter
+) {
+    using Vec4 = vec<T, 4>;
+    float4 wv = float4(Vec4(up_f32));
+    float4 sv = float4(1.0f) / (float4(1.0f) + exp(-wv));
+    if (round_inter) {
+        sv = float4(Vec4(sv));
+        return acc + float4(Vec4(sv * xv));
+    }
+    return fma(sv, xv, acc);
+}
+
+template <typename T>
+__attribute__((always_inline)) static float4 dfm_gmix_load_aux4(
+    const device T *aux,
+    ulong base_off,
+    int oc,
+    int D
+) {
+    using Vec4 = vec<T, 4>;
+    ulong off = base_off + ulong(oc);
+    if ((oc + 4 <= D) && ((ulong(aux + off) & 7ul) == 0ul)) {
+        return float4(*reinterpret_cast<const device Vec4 *>(aux + off));
+    }
+    float4 v = float4(0.0f);
+    if (oc + 0 < D) v.x = float(aux[off + 0ul]);
+    if (oc + 1 < D) v.y = float(aux[off + 1ul]);
+    if (oc + 2 < D) v.z = float(aux[off + 2ul]);
+    if (oc + 3 < D) v.w = float(aux[off + 3ul]);
+    return v;
+}
+
+template <typename T>
+__attribute__((always_inline)) static void dfm_gmix_store_out4(
+    device T *out,
+    ulong row_off,
+    int oc,
+    int D,
+    float4 v,
+    bool out_mean,
+    bool round_inter,
+    float out_div
+) {
+    using Vec4 = vec<T, 4>;
+    if (out_mean) {
+        if (round_inter) v = float4(Vec4(v));
+        v = v / out_div;
+    }
+    ulong off = row_off + ulong(oc);
+    if ((oc + 4 <= D) && ((ulong(out + off) & 7ul) == 0ul)) {
+        *reinterpret_cast<device Vec4 *>(out + off) = Vec4(v);
+    } else {
+        if (oc + 0 < D) out[off + 0ul] = T(v.x);
+        if (oc + 1 < D) out[off + 1ul] = T(v.y);
+        if (oc + 2 < D) out[off + 2ul] = T(v.z);
+        if (oc + 3 < D) out[off + 3ul] = T(v.w);
+    }
+}
+
+template <typename T, int BITS>
+static void dfm_qmm_nax_gmix_impl(
+    const device T *x,
+    const device uint *w_packed,
+    const device T *scales,
+    const device T *biases,
+    const device T *aux,
+    device T *out,
+    constant QmmNaxGmixParams &p,
+    uint2 tgid,
+    uint sid,
+    uint lid
+) {
+    using Vec4 = vec<T, 4>;
+    int M = int(p.M);
+    int D = int(p.D);
+    int K = int(p.K);
+    uint G = p.G;
+    if (M <= 0 || D <= 0) return;
+
+    bool has_bias = (p.has_bias != 0u);
+    bool round_inter = (p.flags & 1u) != 0u;
+    bool out_mean = (p.flags & 2u) != 0u;
+    float out_div = out_mean ? float(T(as_type<float>(p.out_div_bits))) : 1.0f;
+
+    uint tiles_m = (uint(M) + 31u) >> 5;
+    uint tiles_d = (uint(D) + 63u) >> 6;
+    if (tgid.x >= tiles_d || tgid.y >= tiles_m) return;
+    uint2 swiz = dfm_swizzle_tile_2d(tgid, tiles_m, tiles_d, 32u);
+    int m0 = int(swiz.y) * 32;
+    int d0 = int(swiz.x) * 64;
+
+    uint sg_m = sid >> 1;
+    uint sg_d = sid & 1u;
+    int sm = m0 + int(sg_m) * 16;
+    int sd = d0 + int(sg_d) * 32;
+    if (sm >= M || sd >= D) return;
+
+    short2 sc = dfm_nax_16x32_coord(lid);
+    bool has_r1 = (sm + 8 < M);
+    int r0 = min(sm + int(sc.y), M - 1);
+    int r1 = min(sm + int(sc.y) + 8, M - 1);
+    int or0 = sm + int(sc.y);
+    int or1 = or0 + 8;
+    const device T *x0 = x + ulong(r0) * ulong(K) + uint(sc.x);
+    const device T *x1 = x + ulong(r1) * ulong(K) + uint(sc.x);
+
+    uint b0 = lid & 1u;
+    uint b3 = (lid >> 3) & 1u;
+    int gd_i = sd + int(sc.y) + int(((b3 << 1) | b0) * 8u);
+    bool gd_ok = (gd_i < D);
+    uint k_words = (BITS == 4) ? uint(K >> 3) : uint(K >> 2);
+    uint num_groups = uint(K >> 6);
+
+    constexpr auto desc = matmul2d_descriptor(
+        16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroup> op;
+
+    float4 mix0_lo = float4(0.0f);
+    float4 mix0_hi = float4(0.0f);
+    float4 mix1_lo = float4(0.0f);
+    float4 mix1_hi = float4(0.0f);
+
+    for (uint grp = 0u; grp < G; grp++) {
+        auto ct_c = op.template get_destination_cooperative_tensor<
+            decltype(op.template get_left_input_cooperative_tensor<T, T, float>()),
+            decltype(op.template get_right_input_cooperative_tensor<T, T, float>()),
+            float
+        >();
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 16; i++) ct_c[i] = 0.0f;
+
+        ulong grp_row_base = ulong(grp) * ulong(D);
+        ulong w_row_idx = gd_ok ? (grp_row_base + ulong(gd_i)) : 0ul;
+        const device uint4 *w_row = reinterpret_cast<const device uint4 *>(w_packed + w_row_idx * ulong(k_words));
+        const device T *s_row = scales + w_row_idx * ulong(num_groups);
+        const device T *b_row = has_bias ? (biases + w_row_idx * ulong(num_groups)) : s_row;
+
+        for (uint g = 0u; g < num_groups; g++) {
+            uint k0 = g << 6;
+            T sc_t = gd_ok ? s_row[g] : T(0.0f);
+            T bi_t = (gd_ok && has_bias) ? b_row[g] : T(0.0f);
+            bool lane_ovf = (BITS == 4)
+                ? dfm_w4_g64_lane_ovf<T>(gd_ok, sc_t, bi_t, has_bias)
+                : dfm_w8_g64_lane_ovf<T>(gd_ok, sc_t, bi_t, has_bias);
+            bool any_ovf = (simd_or(uint(lane_ovf)) != 0u);
+
+            if (__builtin_expect(any_ovf, 0)) {
+                float4 c0_lo = float4(ct_c[0], ct_c[1], ct_c[2], ct_c[3]);
+                float4 c0_hi = float4(ct_c[4], ct_c[5], ct_c[6], ct_c[7]);
+                float4 c1_lo = float4(ct_c[8], ct_c[9], ct_c[10], ct_c[11]);
+                float4 c1_hi = float4(ct_c[12], ct_c[13], ct_c[14], ct_c[15]);
+                dfm_qmm_gmix_k64_f32_fallback_sg<T, BITS>(
+                    x, w_packed, scales, biases, r0, r1, has_r1, sd, grp_row_base,
+                    k0, D, K, k_words, num_groups, has_bias, sc,
+                    c0_lo, c0_hi, c1_lo, c1_hi
+                );
+                ct_c[0] = c0_lo.x; ct_c[1] = c0_lo.y; ct_c[2] = c0_lo.z; ct_c[3] = c0_lo.w;
+                ct_c[4] = c0_hi.x; ct_c[5] = c0_hi.y; ct_c[6] = c0_hi.z; ct_c[7] = c0_hi.w;
+                ct_c[8] = c1_lo.x; ct_c[9] = c1_lo.y; ct_c[10] = c1_lo.z; ct_c[11] = c1_lo.w;
+                ct_c[12] = c1_hi.x; ct_c[13] = c1_hi.y; ct_c[14] = c1_hi.z; ct_c[15] = c1_hi.w;
+            } else if constexpr (BITS == 4) {
+                uint4 w0 = gd_ok ? w_row[g * 2u + 0u] : uint4(0u);
+                uint4 w1 = gd_ok ? w_row[g * 2u + 1u] : uint4(0u);
+                uint2 rp0, rp1, rp2, rp3;
+                float4 sc24, bi_eff;
+                dfm_transpose_w4_32x64_regs_v<T>(w0, w1, sc_t, bi_t, has_bias, lid, rp0, rp1, rp2, rp3, sc24, bi_eff);
+
+                #pragma clang loop unroll(full)
+                for (short s = 0; s < 4; s++) {
+                    ushort u0 = (s == 0) ? ushort(rp0.x) : ((s == 1) ? ushort(rp0.x >> 16) : ((s == 2) ? ushort(rp0.y) : ushort(rp0.y >> 16)));
+                    ushort u1 = (s == 0) ? ushort(rp1.x) : ((s == 1) ? ushort(rp1.x >> 16) : ((s == 2) ? ushort(rp1.y) : ushort(rp1.y >> 16)));
+                    ushort u2 = (s == 0) ? ushort(rp2.x) : ((s == 1) ? ushort(rp2.x >> 16) : ((s == 2) ? ushort(rp2.y) : ushort(rp2.y >> 16)));
+                    ushort u3 = (s == 0) ? ushort(rp3.x) : ((s == 1) ? ushort(rp3.x >> 16) : ((s == 2) ? ushort(rp3.y) : ushort(rp3.y >> 16)));
+
+                    Vec4 b00 = dfm_unpack_w4_subnorm<T>(u0, sc24.x, bi_eff.x);
+                    Vec4 b01 = dfm_unpack_w4_subnorm<T>(u1, sc24.y, bi_eff.y);
+                    Vec4 b10 = dfm_unpack_w4_subnorm<T>(u2, sc24.z, bi_eff.z);
+                    Vec4 b11 = dfm_unpack_w4_subnorm<T>(u3, sc24.w, bi_eff.w);
+
+                    auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) {
+                        ct_b[c] = b00[c]; ct_b[4 + c] = b01[c];
+                        ct_b[8 + c] = b10[c]; ct_b[12 + c] = b11[c];
+                    }
+
+                    uint ks = k0 + uint(s * 16);
+                    Vec4 a0 = *reinterpret_cast<const device Vec4 *>(x0 + ks);
+                    Vec4 a1 = has_r1 ? *reinterpret_cast<const device Vec4 *>(x1 + ks) : Vec4(T(0.0f));
+                    auto ct_a = op.template get_left_input_cooperative_tensor<T, T, float>();
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) { ct_a[c] = a0[c]; ct_a[4 + c] = a1[c]; }
+                    op.run(ct_a, ct_b, ct_c);
+                }
+            } else {
+                float4 sc24, bi_eff;
+                dfm_transpose_sb_4rows_g64_v<T>(sc_t, bi_t, has_bias, -128.0f, lid, sc24, bi_eff);
+
+                #pragma clang loop unroll(full)
+                for (short s = 0; s < 4; s++) {
+                    uint4 wq = gd_ok ? w_row[g * 4u + uint(s)] : uint4(0u);
+                    uint4 tr = dfm_transpose_w8_32x16_regs(wq, lid);
+
+                    Vec4 b00 = dfm_unpack_w8_subnorm<T>(tr.x, sc24.x, bi_eff.x);
+                    Vec4 b01 = dfm_unpack_w8_subnorm<T>(tr.y, sc24.y, bi_eff.y);
+                    Vec4 b10 = dfm_unpack_w8_subnorm<T>(tr.z, sc24.z, bi_eff.z);
+                    Vec4 b11 = dfm_unpack_w8_subnorm<T>(tr.w, sc24.w, bi_eff.w);
+
+                    auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) {
+                        ct_b[c] = b00[c]; ct_b[4 + c] = b01[c];
+                        ct_b[8 + c] = b10[c]; ct_b[12 + c] = b11[c];
+                    }
+
+                    uint ks = k0 + uint(s * 16);
+                    Vec4 a0 = *reinterpret_cast<const device Vec4 *>(x0 + ks);
+                    Vec4 a1 = has_r1 ? *reinterpret_cast<const device Vec4 *>(x1 + ks) : Vec4(T(0.0f));
+                    auto ct_a = op.template get_left_input_cooperative_tensor<T, T, float>();
+                    #pragma clang loop unroll(full)
+                    for (short c = 0; c < 4; c++) { ct_a[c] = a0[c]; ct_a[4 + c] = a1[c]; }
+                    op.run(ct_a, ct_b, ct_c);
+                }
+            }
+        }
+
+        ulong ag0 = (ulong(or0) * ulong(G) + ulong(grp)) * ulong(D);
+        ulong ag1 = (ulong(or1) * ulong(G) + ulong(grp)) * ulong(D);
+        int oc0 = sd + int(sc.x);
+        int oc1 = sd + 16 + int(sc.x);
+
+        if (oc0 < D) {
+            if (or0 < M) {
+                float4 up0 = float4(ct_c[0], ct_c[1], ct_c[2], ct_c[3]);
+                float4 xv0 = dfm_gmix_load_aux4<T>(aux, ag0, oc0, D);
+                mix0_lo = dfm_gmix_accum4<T>(mix0_lo, up0, xv0, round_inter);
+            }
+            if (or1 < M) {
+                float4 up1 = float4(ct_c[4], ct_c[5], ct_c[6], ct_c[7]);
+                float4 xv1 = dfm_gmix_load_aux4<T>(aux, ag1, oc0, D);
+                mix0_hi = dfm_gmix_accum4<T>(mix0_hi, up1, xv1, round_inter);
+            }
+        }
+        if (oc1 < D) {
+            if (or0 < M) {
+                float4 up0 = float4(ct_c[8], ct_c[9], ct_c[10], ct_c[11]);
+                float4 xv0 = dfm_gmix_load_aux4<T>(aux, ag0, oc1, D);
+                mix1_lo = dfm_gmix_accum4<T>(mix1_lo, up0, xv0, round_inter);
+            }
+            if (or1 < M) {
+                float4 up1 = float4(ct_c[12], ct_c[13], ct_c[14], ct_c[15]);
+                float4 xv1 = dfm_gmix_load_aux4<T>(aux, ag1, oc1, D);
+                mix1_hi = dfm_gmix_accum4<T>(mix1_hi, up1, xv1, round_inter);
+            }
+        }
+    }
+
+    int oc0 = sd + int(sc.x);
+    int oc1 = sd + 16 + int(sc.x);
+    if (oc0 < D) {
+        if (or0 < M) dfm_gmix_store_out4<T>(out, ulong(or0) * ulong(D), oc0, D, mix0_lo, out_mean, round_inter, out_div);
+        if (or1 < M) dfm_gmix_store_out4<T>(out, ulong(or1) * ulong(D), oc0, D, mix0_hi, out_mean, round_inter, out_div);
+    }
+    if (oc1 < D) {
+        if (or0 < M) dfm_gmix_store_out4<T>(out, ulong(or0) * ulong(D), oc1, D, mix1_lo, out_mean, round_inter, out_div);
+        if (or1 < M) dfm_gmix_store_out4<T>(out, ulong(or1) * ulong(D), oc1, D, mix1_hi, out_mean, round_inter, out_div);
+    }
+}
+
+#define DEFINE_QMM_NAX_GMIX(NAME, T, BITS)                                                \
+kernel void dfm_m4_qmm_##NAME(                                                            \
+    const device T *x [[buffer(0)]],                                                      \
+    const device uint *w [[buffer(1)]],                                                   \
+    const device T *s [[buffer(2)]],                                                      \
+    const device T *b [[buffer(3)]],                                                      \
+    const device T *aux [[buffer(4)]],                                                    \
+    device T *out [[buffer(5)]],                                                          \
+    constant QmmNaxGmixParams &p [[buffer(6)]],                                           \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    dfm_qmm_nax_gmix_impl<T, BITS>(x, w, s, b, aux, out, p, tgid, sid, lid);              \
+}
+
+DEFINE_QMM_NAX_GMIX(w4g64_nax_gmix_bf16, bfloat, 4)
+DEFINE_QMM_NAX_GMIX(w4g64_nax_gmix_f16,  half,   4)
+DEFINE_QMM_NAX_GMIX(w8g64_nax_gmix_bf16, bfloat, 8)
+DEFINE_QMM_NAX_GMIX(w8g64_nax_gmix_f16,  half,   8)

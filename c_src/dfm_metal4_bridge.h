@@ -17,8 +17,8 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            28u
-#define DFM_M4_BASE_KERNEL_COUNT     315u
+#define DFM_M4_BRIDGE_ABI            29u
+#define DFM_M4_BASE_KERNEL_COUNT     319u
 #define DFM_M4_M41_KERNEL_BASE       290u
 #define DFM_M4_M41_KERNEL_END        319u
 #define DFM_M4_M41_KERNEL_COUNT      (DFM_M4_M41_KERNEL_END - DFM_M4_M41_KERNEL_BASE)
@@ -497,7 +497,13 @@ typedef enum {
     DFM_M4_K_GDN_SCAN_BF16 = 342,
     DFM_M4_K_GDN_SCAN_F16 = 343,
 
-    DFM_M4_KERNEL_COUNT = 344
+    /* Fused prefill W4/W8 g64 NAX projection + sigmoid-gated group mix */
+    DFM_M4_K_QMM_W4G64_NAX_GMIX_BF16 = 344,
+    DFM_M4_K_QMM_W4G64_NAX_GMIX_F16 = 345,
+    DFM_M4_K_QMM_W8G64_NAX_GMIX_BF16 = 346,
+    DFM_M4_K_QMM_W8G64_NAX_GMIX_F16 = 347,
+
+    DFM_M4_KERNEL_COUNT = 348
 } DfmM4KernelId;
 
 typedef struct {

@@ -775,6 +775,17 @@ struct Q2ShortlistParams {
     uint pad1;
 };
 
+struct QmmNaxGmixParams {
+    uint M;               /* rows (> 0, <= INT32_MAX) */
+    uint D;               /* output width per group (> 0, <= INT32_MAX) */
+    uint K;               /* reduction dim (>= 64, K % 64 == 0, <= INT32_MAX) */
+    uint G;               /* group count (1 <= G <= 8), W_rows = G * D */
+    uint has_bias;        /* 0: symmetric, 1: affine */
+    uint flags;           /* bit0: ROUND_INTERMEDIATE, bit1: OUT_MEAN */
+    uint out_div_bits;    /* f32 bits of output divisor when OUT_MEAN, else 0 */
+    uint pad0;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)

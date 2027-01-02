@@ -428,7 +428,13 @@ static const char *const kKernelNames[] = {
     "dfm_m4_gdn_precompute_bf16",
     "dfm_m4_gdn_precompute_f16",
     "dfm_m4_gdn_scan_bf16",
-    "dfm_m4_gdn_scan_f16"
+    "dfm_m4_gdn_scan_f16",
+
+    /* 344..347: Fused prefill W4/W8 g64 NAX projection + sigmoid-gated group mix */
+    "dfm_m4_qmm_w4g64_nax_gmix_bf16",
+    "dfm_m4_qmm_w4g64_nax_gmix_f16",
+    "dfm_m4_qmm_w8g64_nax_gmix_bf16",
+    "dfm_m4_qmm_w8g64_nax_gmix_f16"
 };
 
 _Static_assert(
@@ -689,6 +695,10 @@ typedef struct {
     uint32_t N, K, rows_per_sg, top_k, num_cands, flags, pad0, pad1;
 } M4Q2ShortlistParams;
 
+typedef struct {
+    uint32_t M, D, K, G, has_bias, flags, out_div_bits, pad0;
+} M4QmmNaxGmixParams;
+
 _Static_assert(sizeof(M4QmmParams) == 32, "M4QmmParams size mismatch");
 _Static_assert(sizeof(M4GemmParams) == 32, "M4GemmParams size mismatch");
 _Static_assert(sizeof(M4GemmV2Params) == 48, "M4GemmV2Params size mismatch");
@@ -742,3 +752,4 @@ _Static_assert(sizeof(M4GatedDeltaCommitPathParams) == 32, "M4GatedDeltaCommitPa
 _Static_assert(sizeof(M4TopKRadixParams) == 48, "M4TopKRadixParams size mismatch");
 _Static_assert(sizeof(M4PrefaultPagesParams) == 16, "M4PrefaultPagesParams size mismatch");
 _Static_assert(sizeof(M4Q2ShortlistParams) == 32, "M4Q2ShortlistParams size mismatch");
+_Static_assert(sizeof(M4QmmNaxGmixParams) == 32, "M4QmmNaxGmixParams size mismatch");

@@ -142,10 +142,48 @@ defmodule DarkFlameMaster.Metal4Plan do
       if not all_outs_covered? do
         :unsupported
       else
+        info =
+          if Keyword.has_key?(opts, :staged_w4_ok) and Keyword.has_key?(opts, :prefill_nax_ok) and
+               Keyword.has_key?(opts, :apple11) and Keyword.has_key?(opts, :metal41_ok) and
+               Keyword.has_key?(opts, :persistent_tg_128) and
+               Keyword.has_key?(opts, :gpu_core_count) do
+            nil
+          else
+            bridge_info()
+          end
+
+        default_cap = fn key ->
+          if is_map(info) and Map.get(info, :context_ready, false) do
+            Map.get(info, key, Map.get(info, :fast_nax_ok, false)) == true
+          else
+            true
+          end
+        end
+
+        staged_w4_ok? =
+          cond do
+            Keyword.has_key?(opts, :staged_w4_ok) -> Keyword.get(opts, :staged_w4_ok) == true
+            Keyword.has_key?(opts, :fast_nax_ok) -> Keyword.get(opts, :fast_nax_ok) == true
+            true -> default_cap.(:staged_w4_ok)
+          end
+
         fused_ops =
           all_ops
           |> Peephole.fuse_cast_gemm_ops(input_slots, output_primary, aliases, donated_by_out)
           |> Peephole.fuse_gemv_ops(input_slots, output_primary, aliases, donated_by_out)
+          |> then(fn cur_ops ->
+            if staged_w4_ok? do
+              Peephole.fuse_qmm_nax_gmix_ops(
+                cur_ops,
+                input_slots,
+                output_primary,
+                aliases,
+                donated_by_out
+              )
+            else
+              cur_ops
+            end
+          end)
           |> DecodePeephole.fuse_swiglu_aux_ops(
             input_slots,
             output_primary,
@@ -184,31 +222,6 @@ defmodule DarkFlameMaster.Metal4Plan do
         with {:ok, jit_refs, jit_metas} <- compile_jit_kernels(jit_kernels, opts, gpu_jit) do
           scratch_intervals =
             Liveness.compute_scratch_intervals(indexed_ops, input_slots, output_primary, aliases)
-
-          info =
-            if Keyword.has_key?(opts, :staged_w4_ok) and Keyword.has_key?(opts, :prefill_nax_ok) and
-                 Keyword.has_key?(opts, :apple11) and Keyword.has_key?(opts, :metal41_ok) and
-                 Keyword.has_key?(opts, :persistent_tg_128) and
-                 Keyword.has_key?(opts, :gpu_core_count) do
-              nil
-            else
-              bridge_info()
-            end
-
-          default_cap = fn key ->
-            if is_map(info) and Map.get(info, :context_ready, false) do
-              Map.get(info, key, Map.get(info, :fast_nax_ok, false)) == true
-            else
-              true
-            end
-          end
-
-          staged_w4_ok? =
-            cond do
-              Keyword.has_key?(opts, :staged_w4_ok) -> Keyword.get(opts, :staged_w4_ok) == true
-              Keyword.has_key?(opts, :fast_nax_ok) -> Keyword.get(opts, :fast_nax_ok) == true
-              true -> default_cap.(:staged_w4_ok)
-            end
 
           prefill_nax_ok? =
             cond do

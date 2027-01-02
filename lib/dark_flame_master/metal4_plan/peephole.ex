@@ -412,6 +412,110 @@ defmodule DarkFlameMaster.Metal4Plan.Peephole do
       same_root_zero_off?(gm.w_id, q.out_id, fctx.aliases)
   end
 
+  ## Fused Prefill W4/W8 g64 NAX Projection + Sigmoid-Gated Group Mix
+
+  def fuse_qmm_nax_gmix_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    has_qmm? = Enum.any?(ops, &match?({:qmm, _}, &1))
+    has_gm? = Enum.any?(ops, &match?({:gated_group_mean, _}, &1))
+
+    if not (has_qmm? and has_gm?) do
+      ops
+    else
+      fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+      indexed = Enum.with_index(ops)
+
+      gms_by_w_root =
+        Enum.reduce(indexed, %{}, fn
+          {{:gated_group_mean, gm}, c_idx}, acc ->
+            {w_root, w_off} = Lower.resolve_alias_chain(gm.w_id, fctx.aliases)
+
+            if SymDim.static_eq?(w_off, 0) do
+              Map.put_new(acc, w_root, {c_idx, gm})
+            else
+              acc
+            end
+
+          _, acc ->
+            acc
+        end)
+
+      if map_size(gms_by_w_root) == 0 do
+        ops
+      else
+        {rewritten_rev, dropped} =
+          Enum.reduce(indexed, {[], MapSet.new()}, fn
+            {{:qmm, q} = op, p_idx}, {acc, drop} ->
+              case match_qmm_nax_gmix(q, p_idx, ops, gms_by_w_root, drop, fctx) do
+                {:ok, fused, c_idx} -> {[fused | acc], MapSet.put(drop, c_idx)}
+                :nomatch -> {[op | acc], drop}
+              end
+
+            {op, _idx}, {acc, drop} ->
+              {[op | acc], drop}
+          end)
+
+        if MapSet.size(dropped) == 0 do
+          ops
+        else
+          rewritten_rev
+          |> Enum.reverse()
+          |> Enum.with_index()
+          |> Enum.reject(fn {_op, idx} -> MapSet.member?(dropped, idx) end)
+          |> Enum.map(&elem(&1, 0))
+        end
+      end
+    end
+  end
+
+  defp match_qmm_nax_gmix(q, p_idx, ops, gms_by_w_root, drop, fctx) do
+    m_ok? = not SymDim.static_int?(q.m) or q.m >= 16
+
+    with {c_idx, gm} <- Map.get(gms_by_w_root, q.out_id),
+         true <- p_idx < c_idx and not MapSet.member?(drop, c_idx),
+         true <- m_ok?,
+         true <- q.type in [{:bf, 16}, {:f, 16}],
+         true <- q.bits in [4, 8] and q.group_size == 64 and is_nil(q.res_id),
+         true <- SymDim.static_int?(q.k) and q.k >= 64 and rem(q.k, 64) == 0,
+         true <- SymDim.static_int?(q.n) and q.n > 0,
+         true <- gm.type == q.type and SymDim.sub(q.m, gm.m) == 0,
+         true <- SymDim.static_int?(gm.g) and gm.g >= 1 and gm.g <= 8,
+         true <- SymDim.static_int?(gm.d) and gm.d > 0 and gm.g * gm.d == q.n,
+         true <- aligned8_static?(q.x_id, fctx.aliases),
+         true <- aligned16_static?(q.w_id, fctx.aliases),
+         true <- scratch_single_use?(q.out_id, fctx),
+         true <- not Map.has_key?(fctx.aliases, gm.out_id),
+         {out_root, _} <- Lower.resolve_alias_chain(gm.out_id, fctx.aliases),
+         don_out <- Map.get(fctx.donated_by_out, out_root),
+         true <-
+           not donation_conflicts?(gm.out_id, [q.x_id, q.w_id, q.s_id, q.b_id, gm.x_id], fctx),
+         true <- no_intervening_writes?(ops, p_idx - 1, c_idx, [gm.x_id], fctx),
+         true <- no_intervening_touches?(ops, p_idx, c_idx, [gm.out_id, don_out], fctx) do
+      fused =
+        {:qmm_nax_gmix,
+         %{
+           type: q.type,
+           bits: q.bits,
+           x_id: q.x_id,
+           w_id: q.w_id,
+           s_id: q.s_id,
+           b_id: q.b_id,
+           aux_id: gm.x_id,
+           out_id: gm.out_id,
+           m: q.m,
+           d: gm.d,
+           k: q.k,
+           g: gm.g,
+           has_bias?: q.has_bias?,
+           out_mean?: gm.out_mean?,
+           round_inter?: gm.round_inter?
+         }}
+
+      {:ok, fused, c_idx}
+    else
+      _ -> :nomatch
+    end
+  end
+
   def donation_conflicts?(out_id, read_ids, fctx) do
     {out_root, _} = Lower.resolve_alias_chain(out_id, fctx.aliases)
 

@@ -22,6 +22,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Dispatch do
              :qmm_fused,
              :qmm_swiglu_aux,
              :qmm_shortk8_gmix,
+             :qmm_nax_gmix,
              :quant_dequant,
              :quant_dequant_mxfp4,
              :gemm,

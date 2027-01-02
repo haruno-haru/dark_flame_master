@@ -31,6 +31,7 @@ import time
 ALLOWED_NOINLINE_PATTERNS = {
     "qmm_nax.metal": (
         "dfm_qmm_w4_k64_f32_fallback_sg",
+        "dfm_qmm_gmix_k64_f32_fallback_sg",
     ),
     "moe.metal": (
         "dfm_moe_w4_full_f32_fallback_16",

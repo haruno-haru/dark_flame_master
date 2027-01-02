@@ -19,6 +19,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     qmm_fused: {[:out_id], false},
     qmm_swiglu_aux: {[:out_id, :aux_out_id], false},
     qmm_shortk8_gmix: {[:out_id], false},
+    qmm_nax_gmix: {[:out_id], false},
     gated_group_mean: {[:out_id], false},
     bcast_gated_add: {[:out_id], false},
     bcast_gated_add_rms_norm: {[:h_out_id, :norm_out_id], false},
@@ -69,6 +70,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     qmm_swiglu_aux:
       {[:x_id, :w_main_id, :s_main_id, :b_main_id, :w_aux_id, :s_aux_id, :b_aux_id], [], true},
     qmm_shortk8_gmix: {[:x_id, :w_id, :s_id, :b_id, :aux_id], [], true},
+    qmm_nax_gmix: {[:x_id, :w_id, :s_id, :b_id, :aux_id], [], true},
     gated_group_mean: {[:w_id, :x_id], [], false},
     bcast_gated_add: {[:base_id, :src_id, :scale_id], [], false},
     bcast_gated_add_rms_norm: {[:base_id, :src_id, :scale_id, :gamma_id], [], true},
@@ -699,6 +701,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
       Enum.any?(ops, fn
         {:qmm, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
+        {:qmm_nax_gmix, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
         {:qmm_mxfp4, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
         {:qmm_fused, _s} -> api_v4?
         {:qmm_swiglu_aux, _s} -> api_v4?
